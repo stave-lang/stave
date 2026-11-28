@@ -1,0 +1,268 @@
+//~ CHECK-ONLY
+// The `stave loops` verdict golden (loops_verdicts.expected.json,
+// crates/stave-cli/tests/loops_report.rs), built against the pinned stand-in library: a range loop
+// is `ready` when its body passes the lane check with each `s[i]` as a source, `blocked` with the
+// first construct outside the lane subset, or `sequential` when it is not lane-shaped.
+
+const K: u32 = 3u32;
+
+struct Pt {
+    x: f32,
+    y: f32,
+}
+
+struct Lim {
+    hi: u32,
+}
+
+fn helper(x: u32) -> u32 {
+    return x +% 1;
+}
+
+// uniforms, a value `if`, `select`, casts, a scalar method, an indexed read and `len` of a
+// uniform slice
+fn map(xs: &[u32], ys: &[u32], t: &[u32], out: &mut [u32], k: u32) {
+    for i in 0..out.len() {
+        let x = xs[i] +% k;
+        let y = if ys[i] > K then ys[i] else 0u32;
+        let g = t[(x % 4u32) as usize];
+        let c = (x > y).select(x, y);
+        out[i] = (x +% y +% g +% c).popcount() +% (t.len() as% u32);
+    }
+}
+
+// every fold form, one under `if`
+fn folds(xs: &[u32], fs: &[f32], bs: &[bool]) -> u32 {
+    let mut a = 0u32;
+    let mut w = 0u32;
+    let mut m = 0u32;
+    let mut o = 0u32;
+    let mut e = 0u32;
+    let mut all = true;
+    let mut s: f32 = -0.0;
+    let mut d: f32 = 0.0;
+    for i in 0..xs.len() {
+        a += xs[i];
+        w = w +% xs[i];
+        m &= xs[i];
+        o = o | xs[i];
+        e ^= xs[i];
+        all = all & bs[i];
+        if fs[i] > 0.0 {
+            s = s + fs[i];
+        }
+        d -= fs[i];
+    }
+    if all && s > d {
+        return a +% w +% m +% o +% e;
+    }
+    return 0;
+}
+
+// an exit block sets an outer local; `continue`
+fn find(xs: &[u32], k: u32) -> usize {
+    let mut at = xs.len();
+    let mut hits = 0u32;
+    for i in 0..xs.len() {
+        if xs[i] == k {
+            at = i;
+            break;
+        }
+        if xs[i] == 0 {
+            continue;
+        }
+        hits += 1;
+    }
+    return at + (hits as usize);
+}
+
+// `a..=b` and a range value are no lane loop heads
+fn heads(xs: &mut [u32]) {
+    for i in 0..=1usize {
+        xs[i] = 0;
+    }
+    let r = 0..xs.len();
+    for i in r {
+        xs[i] = 1;
+    }
+}
+
+fn calls(xs: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = helper(xs[i]);
+    }
+}
+
+fn matches(xs: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = match xs[i] {
+            0 => 1u32,
+            _ => 2u32,
+        };
+    }
+}
+
+fn nested(xs: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        let mut v = xs[i];
+        while v > 9 {
+            v = v / 10;
+        }
+        out[i] = v;
+    }
+}
+
+fn returns(xs: &[u32]) -> u32 {
+    for i in 0..xs.len() {
+        if xs[i] == 0 {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// a field of a uniform struct is no outer local
+fn fields(lim: &Lim, xs: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = if xs[i] > lim.hi then lim.hi else xs[i];
+    }
+}
+
+fn blocks(xs: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        strict {
+            out[i] = xs[i];
+        }
+    }
+}
+
+fn scatter(idx: &[u32], hist: &mut [u32]) {
+    for i in 0..idx.len() {
+        hist[idx[i] as usize] +%= 1;
+    }
+}
+
+// a maximum written as a value `if` and as an `if` statement: no fold form
+fn maxes(xs: &[u32]) -> u32 {
+    let mut m = 0u32;
+    for i in 0..xs.len() {
+        m = if xs[i] > m then xs[i] else m;
+    }
+    let mut b = 0u32;
+    for i in 0..xs.len() {
+        if xs[i] > b {
+            b = xs[i];
+        }
+    }
+    return m +% b;
+}
+
+fn twice(xs: &[u32]) -> u32 {
+    let mut s = 0u32;
+    for i in 0..xs.len() {
+        if xs[i] > 4 {
+            s += xs[i];
+        } else {
+            s += 1;
+        }
+    }
+    return s;
+}
+
+fn prefix(xs: &[u32], out: &mut [u32]) {
+    let mut s = 0u32;
+    for i in 0..out.len() {
+        s += xs[i];
+        out[i] = s;
+    }
+}
+
+fn bindings(xs: &[u32], lim: &mut Lim) {
+    for i in 0..xs.len() {
+        lim.hi = xs[i];
+    }
+}
+
+fn diffs(xs: &[u32], out: &mut [u32]) {
+    for i in 1..xs.len() {
+        out[i] = xs[i] -% xs[i - 1];
+    }
+}
+
+// an exit block takes `g = e;` only
+fn exits(xs: &[u32]) -> u32 {
+    let mut n = 0u32;
+    for i in 0..xs.len() {
+        if xs[i] == 0 {
+            n += 1;
+            break;
+        }
+    }
+    return n;
+}
+
+fn deltas(xs: &[u32], out: &mut [u32]) {
+    let mut prev = 0u32;
+    for i in 0..out.len() {
+        out[i] = xs[i] -% prev;
+        prev = xs[i];
+    }
+}
+
+fn norms(ps: &[Pt], out: &mut [f32]) {
+    for i in 0..out.len() {
+        out[i] = ps[i].x * ps[i].x + ps[i].y * ps[i].y;
+    }
+}
+
+// a variant value is a value of no lane element type, not a call
+enum Tag {
+    Hit(u32),
+    Miss,
+}
+
+fn variants(xs: &[u32]) {
+    for i in 0..xs.len() {
+        let t = Tag.Hit(xs[i]);
+    }
+}
+
+// a `static` is no uniform, read by its name or through an index
+static LIMIT: u32 = 7u32;
+static TABLE: [u32; 4] = [1u32, 2u32, 3u32, 4u32];
+
+fn static_name(xs: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = xs[i] +% LIMIT;
+    }
+}
+
+fn static_index(xs: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = TABLE[(xs[i] % 4u32) as usize];
+    }
+}
+
+// a block inside an exit block is no exit block: it takes no write of an outer local, neither
+// `g = e;` nor a fold
+fn nested_exit(xs: &[u32], k: u32) -> usize {
+    let mut at = xs.len();
+    for i in 0..xs.len() {
+        if xs[i] == k {
+            if k > 2u32 {
+                at = i;
+            }
+            break;
+        }
+    }
+    let mut n = 0usize;
+    for i in 0..xs.len() {
+        if xs[i] == k {
+            if k > 2u32 {
+                n += 1;
+            }
+            break;
+        }
+    }
+    return at + n;
+}

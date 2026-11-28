@@ -48,9 +48,10 @@ every fn), nothing on stdout, exit 3.
 **Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
 run in stage0, whatever `--compiler` says. They compile no program and print no summary line.
 `stave fix` checks in stage0 too (its rounds check edits that are not written yet); it takes no
-`--compiler` and prints no summary line.
+`--compiler` and prints no summary line. So does `stave run --interp` (the interpreter runs a
+module with the borrow side table, which stage0 lowers).
 
-**Summary line** (always printed, except under `--diagnostics json`):
+**Summary line** (always printed by a compiling command, except under `--diagnostics json`):
 - `compiled on GPU (stage1, NVIDIA RTX A6000) in 412 ms`
 - `compiled on CPU (no usable GPU: <reason>)`, where `<reason>` is one of `stage1 image missing`,
   `no NVIDIA driver`, `no device`, `compute capability 7.5 < 8.6`, `daemon not reachable`, or

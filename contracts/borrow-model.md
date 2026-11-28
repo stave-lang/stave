@@ -835,10 +835,11 @@ does without, is in "Side table".
 ## Side table
 
 The tracking mode runs a module lowered for it (`Options::borrow_marks` of the driver's
-pipeline; `Options::tracked`, the default under `STAVE_INTERP_CHECK=borrow`, lowers it beside
-the canonical module; no `stave` command asks for it). That lowering differs from the canonical
-one in what this section lists, and in nothing else. Its module is not the canonical checked IR:
-it is not dumped, not compared with a golden, and not given to a backend.
+pipeline, which of the `stave` commands only `stave run --interp` asks for;
+`Options::tracked`, the default under `STAVE_INTERP_CHECK=borrow`, lowers it beside the
+canonical module). That lowering differs from the canonical one in what this section lists, and
+in nothing else. Its module is not the canonical checked IR: it is not dumped, not compared with
+a golden, and not given to a backend.
 
 - **A borrow is a value of its own.** In the canonical IR `&x` is the `slot` value of `x`, and
   `&*r` is `r`: the same value names the reference and the place, so no table beside the

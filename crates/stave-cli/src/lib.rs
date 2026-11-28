@@ -22,6 +22,8 @@
 //!   (`stave_driver::exec::Executable`: no file is written), then runs it with ARGS and the
 //!   inherited stdio; the exit status is the program's (`128 + signal` if killed). A target the
 //!   host cannot run is E1001 (exit 1), checked before building.
+//! - `run --interp [PKG_DIR [ARGS]] [-- ARGS]`: checks and lowers, then runs the program in the
+//!   reference interpreter with its memory checks and borrow tracking ([`run_interp`]).
 //! - `test [DIR]`: the conformance runner over DIR with the stage0 test compiler (builds and runs
 //!   run tests, natively or through `--runner`; `--target` applies to tests without `TARGET`);
 //!   when DIR is a package, also its `test fn`s (stave_driver::harness).
@@ -47,6 +49,7 @@ pub mod fmt;
 pub mod ir;
 pub mod loops_report;
 pub mod lowering;
+pub mod run_interp;
 pub mod unsafe_report;
 
 use std::io::Write;
@@ -110,6 +113,9 @@ fn dispatch(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         && verb != IrVerb::Emit
     {
         return ir::run(a, verb, out, err);
+    }
+    if a.interp {
+        return run_interp::run(a, out, err);
     }
     if let Some(command) = a.cmd.compile_command() {
         if a.target.features != a.target.triple.baseline() {
@@ -335,21 +341,14 @@ fn compile_steps(
     opts.release = a.release;
     opts.lower = a.cmd == Cmd::Ir || a.dump.iter().any(|d| matches!(*d, "lir" | "ir" | "opt"));
     opts.keep_lowered = a.dump.contains(&"lir");
-    opts.emit_ir = a.cmd == Cmd::Ir;
+    opts.needs_main = a.cmd == Cmd::Ir;
     opts.borrow_dump = a.dump.contains(&"borrow");
     opts.mir_dump = a.dump.contains(&"mir");
     prof::mark("setup");
     let output = pipeline::run_on(&pool, &path, &lib, &opts);
 
-    let text = match a.diagnostics {
-        DiagFormat::Human => stave_diag::emit_human(&output.diagnostics, output.files()),
-        DiagFormat::Json => stave_diag::emit_json(&output.diagnostics, output.files()),
-    };
-    match text {
-        Ok(t) => {
-            let _ = err.write_all(t.as_bytes());
-        }
-        Err(e) => return internal_error(&e.to_string(), err),
+    if let Err(code) = emit_diagnostics(&output, a.diagnostics, err) {
+        return code;
     }
     prof::mark("emit-diagnostics");
 
@@ -368,29 +367,11 @@ fn compile_steps(
         }
     }
 
-    let lib_pkg = output.program.packages.iter().any(|p| p.is_root && p.kind == PackageKind::Lib);
     let mut program: Option<Executable> = None;
-    let code = if let Some(f @ Failure::Internal { .. }) = &output.failure {
-        // a compiler bug fails the run even beside error diagnostics (a dropped one may be the
-        // only real error)
-        let _ = internal_error(&f.to_string(), err);
-        EXIT_ICE
-    } else if output.has_errors() {
-        EXIT_USER
-    } else if goal == Goal::Build && lib_pkg {
-        let _ = writeln!(err, "stave: building a library (`kind = \"lib\"`) is not implemented yet");
-        EXIT_USAGE
-    } else if let Some(f) = &output.failure {
-        match f {
-            Failure::Internal { .. } => {
-                let _ = internal_error(&f.to_string(), err);
-                EXIT_ICE
-            }
-            _ => {
-                let _ = writeln!(err, "stave: {f}");
-                EXIT_USAGE
-            }
-        }
+    let no_lib =
+        (goal == Goal::Build).then_some("building a library (`kind = \"lib\"`) is not implemented yet");
+    let code = if let Some(code) = stopped(&output, no_lib, err) {
+        code
     } else if let Some(img) = &output.image {
         let done = if a.cmd == Cmd::Run {
             // The program is named like the file `build` would write, and refused the same way.
@@ -449,6 +430,42 @@ fn compile_steps(
             EXIT_USAGE
         }
     }
+}
+
+/// The diagnostics of `output` on `err` in `format`. `Err`: the exit status when they cannot be
+/// rendered (a compiler bug).
+fn emit_diagnostics(output: &Output, format: DiagFormat, err: &mut dyn Write) -> Result<(), i32> {
+    let text = match format {
+        DiagFormat::Human => stave_diag::emit_human(&output.diagnostics, output.files()),
+        DiagFormat::Json => stave_diag::emit_json(&output.diagnostics, output.files()),
+    };
+    match text {
+        Ok(t) => {
+            let _ = err.write_all(t.as_bytes());
+            Ok(())
+        }
+        Err(e) => Err(internal_error(&e.to_string(), err)),
+    }
+}
+
+/// The exit status of a run that ends with the pipeline: on a compiler bug (it wins over error
+/// diagnostics: a dropped one may be the only real error), on error diagnostics, on a library
+/// root when `no_lib` says why one is refused, and on any other failure. A reason that is no
+/// diagnostic goes to `err`. `None`: the output can be used.
+fn stopped(output: &Output, no_lib: Option<&str>, err: &mut dyn Write) -> Option<i32> {
+    if let Some(f @ Failure::Internal { .. }) = &output.failure {
+        return Some(internal_error(&f.to_string(), err));
+    }
+    if output.has_errors() {
+        return Some(EXIT_USER);
+    }
+    let lib_root = output.program.packages.iter().any(|p| p.is_root && p.kind == PackageKind::Lib);
+    let why = match no_lib.filter(|_| lib_root) {
+        Some(why) => why.to_string(),
+        None => output.failure.as_ref()?.to_string(),
+    };
+    let _ = writeln!(err, "stave: {why}");
+    Some(EXIT_USAGE)
 }
 
 /// `stave ir emit`: the IR text of the lowered program, in the emit form, to `-o FILE` or stdout.

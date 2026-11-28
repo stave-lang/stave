@@ -8,7 +8,8 @@
 //!
 //! Also the rows of the loop report ([`report`], contracts/cli.md `stave loops`): the form of
 //! each loop statement, recorded by the type checker, and for a range loop the places it indexes
-//! with its variable, read from the typed body.
+//! with its variable, read from the typed body, and the lane check's verdict on it
+//! ([`crate::lanecheck`]).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use stave_diag::Span;
@@ -18,6 +19,7 @@ use crate::decls::{DeclFlags, DeclKind};
 use crate::ids::{BindingRef, DeclId};
 use crate::itemcx::{Brackets, ItemCx};
 use crate::known::builtin_module;
+use crate::lanecheck::LaneVerdict;
 use crate::resolve::{Res, TypeHead, Use};
 use crate::traits::{Adjust, MethodRef};
 use crate::typeck::{Coercion, Target, Typeck, TypedBody};
@@ -172,6 +174,8 @@ pub struct LoopSource {
     pub place: String,
     /// Some use writes the element or borrows it `&mut`.
     pub written: bool,
+    /// The `[` token of every element use, sorted.
+    pub opens: Vec<u32>,
 }
 
 /// The element accesses of a range loop at its variable.
@@ -193,12 +197,15 @@ pub struct LoopInfo {
     pub form: LoopForm,
     /// Empty unless the form is [`LoopForm::Range`].
     pub access: IndexedAccess,
+    /// The lane check's verdict: present exactly when the form is [`LoopForm::Range`].
+    pub verdict: Option<LaneVerdict>,
 }
 
 /// The loops of the checked bodies in the files `include` accepts, one per loop statement (a
 /// generic fn's loops once, whatever its instances), in canonical (file, offset) order.
 pub fn report(prog: &Program, tc: &Typeck, include: impl Fn(&File) -> bool) -> Vec<LoopInfo> {
     let views = slice_views(prog);
+    let push = vec_method(prog, "push");
     // per item: an impl holds many bodies
     let mut brackets: FxHashMap<u32, Brackets> = FxHashMap::default();
     let mut out = Vec::new();
@@ -217,12 +224,16 @@ pub fn report(prog: &Program, tc: &Typeck, include: impl Fn(&File) -> bool) -> V
         let Some(icx) = ItemCx::new(prog, body.item, br) else { continue };
         let func = crate::lower::fn_path(prog, &tc.sigs, body.decl);
         for row in &body.loop_rows {
-            let access = match row.form {
-                LoopForm::Range => indexed_access(&icx, body, row.node, &views),
-                _ => IndexedAccess::default(),
+            let (access, verdict) = match row.form {
+                LoopForm::Range => {
+                    let access = indexed_access(&icx, body, row.node, &views);
+                    let v = crate::lanecheck::range_verdict(&icx, tc, body, row.node, &access, push);
+                    (access, Some(v))
+                }
+                _ => (IndexedAccess::default(), None),
             };
             let span = icx.tok_span(icx.a(row.node));
-            out.push(LoopInfo { span, func: func.clone(), form: row.form, access });
+            out.push(LoopInfo { span, func: func.clone(), form: row.form, access, verdict });
         }
     }
     out.sort_by_key(|l| (l.span.file, l.span.offset));
@@ -232,26 +243,25 @@ pub fn report(prog: &Program, tc: &Typeck, include: impl Fn(&File) -> bool) -> V
 /// `vec.Vec`'s `as_slice` and `as_mut_slice`, found by identity: the calls a place may go
 /// through, since each gives the vector's own elements.
 fn slice_views(prog: &Program) -> Vec<DeclId> {
+    ["as_slice", "as_mut_slice"].into_iter().filter_map(|n| vec_method(prog, n)).collect()
+}
+
+/// The inherent method `name` of `std.vec.Vec`, found by identity.
+fn vec_method(prog: &Program, name: &str) -> Option<DeclId> {
     let sym = |s: &str| prog.strings.lookup(s);
-    let Some(vec) = builtin_module(&prog.modules, &prog.packages, &prog.strings, "std.vec")
-        .and_then(|m| prog.module_item(m, sym("Vec")?))
-    else {
-        return Vec::new();
-    };
-    ["as_slice", "as_mut_slice"]
-        .into_iter()
-        .filter_map(|n| prog.methods.inherent.get(&(TypeHead::Adt(vec), sym(n)?))?.first().copied())
-        .collect()
+    let vec = builtin_module(&prog.modules, &prog.packages, &prog.strings, "std.vec")
+        .and_then(|m| prog.module_item(m, sym("Vec")?))?;
+    prog.methods.inherent.get(&(TypeHead::Adt(vec), sym(name)?))?.first().copied()
 }
 
 /// Where a place starts: a binding, or a const or `static`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Root {
+pub(crate) enum Root {
     Local(BindingRef),
     Global(DeclId),
 }
 
-fn root_of(prog: &Program, res: Res) -> Option<Root> {
+pub(crate) fn root_of(prog: &Program, res: Res) -> Option<Root> {
     match res {
         Res::Local(b) | Res::SelfValue(b) => Some(Root::Local(b)),
         Res::Decl(d) => prog
@@ -273,19 +283,20 @@ fn is_fixed_global(prog: &Program, d: DeclId) -> bool {
 
 /// One step of a postfix chain, as written.
 #[derive(Clone, Copy)]
-enum RawStep {
+pub(crate) enum RawStep {
     /// `.name` or `.0`: the token after the dot.
     Field(u32),
     /// `.name(..)`: the name token.
     Method(u32),
     /// `[..]`: the `[` token.
     Index(u32),
-    /// A call, struct literal, `?`, or turbofish step.
-    Other,
+    /// A call, struct literal, `?`, or turbofish step: its first token (the `(`, `.{`, or `?`;
+    /// the name of a turbofish step).
+    Other(u32),
 }
 
 /// The steps of a chain from token `p` through token `end`.
-fn chain_steps(icx: &ItemCx<'_>, mut p: u32, end: u32) -> Vec<RawStep> {
+pub(crate) fn chain_steps(icx: &ItemCx<'_>, mut p: u32, end: u32) -> Vec<RawStep> {
     let mut out = Vec::new();
     while p <= end {
         if icx.is(p, Term::Dot) && icx.is(p + 1, Term::Ident) {
@@ -299,7 +310,7 @@ fn chain_steps(icx: &ItemCx<'_>, mut p: u32, end: u32) -> Vec<RawStep> {
                 out.push(RawStep::Method(p + 1));
                 p = icx.close(q) + 1;
             } else {
-                out.push(if turbofish { RawStep::Other } else { RawStep::Field(p + 1) });
+                out.push(if turbofish { RawStep::Other(p + 1) } else { RawStep::Field(p + 1) });
                 p = q;
             }
         } else if icx.is(p, Term::Dot) && icx.is(p + 1, Term::IntLit) {
@@ -309,10 +320,10 @@ fn chain_steps(icx: &ItemCx<'_>, mut p: u32, end: u32) -> Vec<RawStep> {
             out.push(RawStep::Index(p));
             p = icx.close(p) + 1;
         } else if icx.is(p, Term::LParen) || icx.is(p, Term::DotLBrace) {
-            out.push(RawStep::Other);
+            out.push(RawStep::Other(p));
             p = icx.close(p) + 1;
         } else {
-            out.push(RawStep::Other);
+            out.push(RawStep::Other(p));
             p += 1;
         }
     }
@@ -350,6 +361,8 @@ struct Place<'p> {
     element: Option<(u32, u32)>,
     /// The same of the first use of that step that writes.
     written: Option<(u32, u32)>,
+    /// The `[` token of every use of that step.
+    var_opens: Vec<u32>,
 }
 
 fn child<'p>(places: &mut Vec<Place<'p>>, at: usize, step: Step<'p>) -> usize {
@@ -507,7 +520,7 @@ fn indexed_access<'p>(icx: &ItemCx<'p>, body: &TypedBody, f: u32, views: &[DeclI
                 {
                     Step::View
                 }
-                RawStep::Method(_) | RawStep::Other => Step::Other,
+                RawStep::Method(_) | RawStep::Other(_) => Step::Other,
             })
             .collect();
         out.indexed |= classes.contains(&Step::Var);
@@ -522,6 +535,7 @@ fn indexed_access<'p>(icx: &ItemCx<'p>, body: &TypedBody, f: u32, views: &[DeclI
                     || calls_mut_method(body, &steps[k + 1..]);
                 let here = (open, icx.a(prim));
                 let place = &mut places[at];
+                place.var_opens.push(open);
                 place.element = Some(place.element.map_or(here, |first| first.min(here)));
                 if writes {
                     place.written = Some(place.written.map_or(here, |first| first.min(here)));
@@ -550,8 +564,9 @@ fn indexed_access<'p>(icx: &ItemCx<'p>, body: &TypedBody, f: u32, views: &[DeclI
         })
         .map(|(_, &at)| at)
         .collect();
-    // (written, first element use, the `[` and the first token of the use the text is taken from)
-    let mut found: Vec<(bool, u32, (u32, u32))> = Vec::new();
+    // (written, first element use, the `[` and the first token of the use the text is taken from,
+    // the place)
+    let mut found: Vec<(bool, u32, (u32, u32), usize)> = Vec::new();
     while let Some(at) = stack.pop() {
         let place = &places[at];
         if place.whole {
@@ -563,7 +578,7 @@ fn indexed_access<'p>(icx: &ItemCx<'p>, body: &TypedBody, f: u32, views: &[DeclI
                 Step::Var => {
                     if only && let Some(first) = place.element {
                         let shown = place.written.unwrap_or(first);
-                        found.push((place.written.is_some(), first.0, shown));
+                        found.push((place.written.is_some(), first.0, shown, at));
                     }
                 }
                 Step::Field(_) if only || place.non_fields == 0 => stack.push(next),
@@ -577,9 +592,10 @@ fn indexed_access<'p>(icx: &ItemCx<'p>, body: &TypedBody, f: u32, views: &[DeclI
     found.sort_unstable_by_key(|x| (x.0, x.1));
     out.sources = found
         .into_iter()
-        .map(|(written, _, (open, from))| LoopSource {
-            place: (from..open).map(|t| icx.tok_str(t)).collect(),
-            written,
+        .map(|(written, _, (open, from), at)| {
+            let mut opens = places[at].var_opens.clone();
+            opens.sort_unstable();
+            LoopSource { place: (from..open).map(|t| icx.tok_str(t)).collect(), written, opens }
         })
         .collect();
     out
@@ -600,7 +616,7 @@ fn calls_mut_method(body: &TypedBody, after: &[RawStep]) -> bool {
                     )
                 );
             }
-            RawStep::Other => return false,
+            RawStep::Other(_) => return false,
         }
     }
     false
