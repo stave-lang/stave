@@ -1,0 +1,58 @@
+#!/bin/sh
+# The house rules of stage1 source (every `.stv` file below stage1/), checked by search:
+#   - no parameter `from` clause (a result's `-> R from x` is allowed);
+#   - no stored borrow: no `Vec` of references (ids and spans instead);
+#   - no recursion: no `rec fn` beyond the ones listed below (explicit stacks instead).
+# Comments and the contents of string and char literals are cut before the search; Stave has no
+# block comments and no literal spans lines.
+#   tools/ci-step/run.sh stage1-rules
+set -eu
+cd "$(dirname "$0")/../.."
+OUT="target/stage1-rules"
+mkdir -p "$OUT"
+
+cat > "$OUT/cut.sed" <<'EOF'
+s/"([^"\\]|\\.)*"|'([^'\\]|\\.)[^']*'/""/g
+s|//.*||
+EOF
+# FILE:LINE:CODE of every source line
+grep -rn --include='*.stv' '' stage1 | LC_ALL=C sort -t: -k1,1 -k2,2n |
+  LC_ALL=C sed -E -f "$OUT/cut.sed" > "$OUT/code.txt"
+[ -s "$OUT/code.txt" ] || { echo "stage1-rules: no stage1 source found" >&2; exit 1; }
+
+fail=0
+# rule WHAT PATTERN: no line of code matches PATTERN.
+rule() {
+  if grep -E -- "$2" "$OUT/code.txt" > "$OUT/hits.txt"; then
+    echo "stage1-rules: $1:"
+    cat "$OUT/hits.txt"
+    fail=1
+  fi
+}
+name='[A-Za-z_][A-Za-z0-9_]*'
+origin="(copy +)?$name"
+# a `from` clause that `,` or `)` follows is a parameter's: a result's is followed by the body, a
+# clause of the fn, or `;`
+rule 'parameter `from` clause' "(^|[^A-Za-z0-9_])from +$origin( *\+ *$origin)* *[,)]"
+rule 'stored borrow (a `Vec` of references)' '(^|[^A-Za-z0-9_])Vec(::)?<[^>;{]*&'
+
+# The recursion stage1 still has, as `FILE COUNT` in file order. A new `rec fn` fails, and so
+# does a count that dropped, so the list only shrinks.
+cat > "$OUT/rec.want" <<'EOF'
+stage1/src/consteval.stv 2
+stage1/src/files.stv 1
+stage1/src/manifest.stv 1
+EOF
+{ grep -E '(^|[^A-Za-z0-9_])rec +fn([^A-Za-z0-9_]|$)' "$OUT/code.txt" || true; } |
+  cut -d: -f1 | uniq -c | awk '{ print $2, $1 }' > "$OUT/rec.got"
+if ! cmp -s "$OUT/rec.want" "$OUT/rec.got"; then
+  echo "stage1-rules: \`rec fn\` counts differ from the list in $0 (< listed, > found):"
+  diff "$OUT/rec.want" "$OUT/rec.got" || true
+  fail=1
+fi
+
+if [ "$fail" != 0 ]; then
+  echo "stage1-rules: FAILED" >&2
+  exit 1
+fi
+echo "stage1-rules: ok ($(wc -l < "$OUT/code.txt") lines of stage1 source)"

@@ -32,6 +32,8 @@ Each step can be run alone (`run.sh test -p stave-cli`; extra arguments go to ca
 - Files under `*/generated/` are never edited by hand. Change the source in `contracts/` and run
   `tools/ci-step/run.sh gen`.
 - Golden files: `STAVE_BLESS=1` rewrites them. Review the diff before committing it.
+- Sources below `stage1/` have no parameter `from` clause, no `Vec` of references, and no new
+  `rec fn` (`tools/ci-step/run.sh stage1-rules`).
 - Comments say only what the code cannot: invariants, reasons, non-obvious constraints. They do
   not refer to tasks, issues, milestones, or history, and there is no commented-out code.
 

@@ -15,19 +15,28 @@ cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|stage1-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
+}
+# One tree always tests the same random cases in `test` and `test-shard`: proptest draws them from
+# this seed (the `rand` step draws fresh ones). PROPTEST_RNG_SEED overrides it.
+fixed_seed() { export PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-1}"; }
+# rand_part CASES ARGS..: `cargo test ARGS` with $scale times CASES cases per property.
+rand_part() {
+  cases=$(($1 * scale)); shift
+  PROPTEST_CASES="$cases" cargo test --locked "$@" || rc=1
 }
 case "$step" in
   fmt)     cargo fmt --all --check ;;
   stave-fmt) cargo run -q --locked -p stave-cli -- fmt --check std runtime stage1/src stage1/prims stage1/ir stage1/opt ;;
   clippy)  cargo clippy --locked --workspace --all-targets -- -D warnings ;;
   build)   cargo build --locked --workspace "$@" ;;
-  test)    cargo test --locked --workspace "$@" ;;
+  test)    fixed_seed; cargo test --locked --workspace "$@" ;;
   # `test` in four shards: each builds every test binary and starts its own binaries or tests
   # (tools/ci-step/test-shard.sh). Extra arguments go to cargo.
   test-shard)
            case "${1:-}" in 1|2|3|4) shard="$1"; shift ;; *) usage ;; esac
+           fixed_seed
            STAVE_TEST_SHARD="$shard" cargo test --locked --workspace \
              --config "target.'cfg(unix)'.runner=['sh', '$PWD/tools/ci-step/test-shard.sh']" "$@" ;;
   # The accepted programs under borrow tracking (minutes);
@@ -39,6 +48,23 @@ case "$step" in
   interp-gate-slow)
            cargo test --locked -p stave-driver --test interp_gate -- --ignored --nocapture --exact \
              with_the_slow_programs ;;
+  # The random programs, IR bodies, and encoder inputs at STAVE_RAND_SCALE (default 50) times
+  # their usual case counts, from a fresh proptest seed that is printed first: the same
+  # PROPTEST_RNG_SEED and scale repeat a run (nightly). Every part runs even when one fails.
+  rand)
+           scale="${STAVE_RAND_SCALE:-50}"
+           PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
+           export PROPTEST_RNG_SEED
+           echo "run.sh rand: PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED STAVE_RAND_SCALE=$scale"
+           rc=0
+           rand_part 200 -p stave-codegen-x64 --lib debug::tests::props::
+           rand_part 200 -p stave-codegen-a64 --test random
+           rand_part 2000 -p stave-codegen-x64 --lib enc::tests::props::
+           rand_part 3000 -p stave-codegen-a64 --lib enc::tests::props::
+           rand_part 3000 -p stave-ir --test fuzz
+           exit "$rc" ;;
+  # The house rules of stage1 source, by search (no build).
+  stage1-rules) sh tools/ci-step/stage1-rules.sh ;;
   gen-check)
            cargo run -q --locked -p ll1gen -- --check
            cargo run -q --locked -p diaggen -- --check
@@ -53,7 +79,7 @@ case "$step" in
   stage1-ir-gate) sh tools/ci-step/stage1-ir-gate.sh "$@" ;;
   # stage1 optimizing itself: `ir emit --release`, `stage1 ir opt`, `ir build` make `stage1-fast`; its
   # output is the normal stage1's, and the conformance run programs built through the optimizer behave
-  # as the plain release builds. Prints counts and times; not part of `check`.
+  # as the plain release builds. Prints counts and times (no time is judged).
   stage1-opt-gate) sh tools/ci-step/stage1-opt-gate.sh ;;
   # The unit tests of the stage1 library packages and of stage1 itself.
   stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1 ;;
@@ -70,8 +96,8 @@ case "$step" in
              cargo run -q --locked -p stave-cli -- "$@" --baseline tools/ci-step/dup-baseline.txt
            fi ;;
   # `check` in parts that need nothing from each other, so each can run on its own machine:
-  # `check-test` (whole, or shard 1 with the lints and shards 2 to 4), `check-gates-rest`, and
-  # `stage1-ir-gate` (whole or in shards).
+  # `check-test` (whole, or shard 1 with the lints and shards 2 to 4), `check-gates-rest`,
+  # `stage1-ir-gate` (whole or in shards), and `stage1-opt-gate`.
   check-test)
            case "${1:-}" in
              ''|1) "$0" fmt; "$0" stave-fmt; "$0" clippy ;;
@@ -80,9 +106,9 @@ case "$step" in
            esac
            if [ -n "${1:-}" ]; then "$0" test-shard "$1"; else "$0" test; fi ;;
   check-gates-rest)
-           "$0" interp-gate; "$0" stage1-gate; "$0" stage1-test; "$0" gen-check; "$0" lang-budget; "$0" dup-gate ;;
+           "$0" stage1-rules; "$0" interp-gate; "$0" stage1-gate; "$0" stage1-test; "$0" gen-check; "$0" lang-budget; "$0" dup-gate ;;
   check-gates)
-           "$0" check-gates-rest; "$0" stage1-ir-gate ;;
+           "$0" check-gates-rest; "$0" stage1-ir-gate; "$0" stage1-opt-gate ;;
   check)   "$0" check-test; "$0" check-gates ;;
   unsafe-diff) sh tools/ci-step/unsafe-diff.sh ;;
   # Scores a directory of answers (`--answers DIR`, `DIR/<task>/answer.stv`) against
