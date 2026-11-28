@@ -1,0 +1,257 @@
+// Tests of closure captures (`captures`) over programs with a stand-in std core: the bodies of a
+// decl in `fn` / `spawn` token order with their parents, the captured locals sorted by binding,
+// each one's mode (reads by value, through `&`, a `&self` or built-in receiver, a scrutinee, a
+// `for` source; writes by assignment, `&mut`, a `&mut self` receiver, a `&mut` source; a `&mut`
+// local by its type), first use and first mutating construct, `self` in a chain and in an
+// f-string hole, and bodies made unknown by a fact the checker did not decide, with the bodies
+// around them.
+import captures;
+import decls;
+import dump;
+import files;
+import generated.node_kinds;
+import kinds;
+import sigs;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import typeck;
+import prims.search;
+import std.debug;
+import std.mem;
+
+const NONE: u32 = captures.NONE;
+
+const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Display {\n    fn fmt(&self);\n}\nimpl Display for u32 {\n    fn fmt(&self) {}\n}\n";
+
+// A program through the body checker, and its captures.
+struct Run {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    cs: captures.Captures,
+}
+
+fn run(main_src: &str) -> Run {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    k.file(s, "string", "pub struct String { n: usize }\n");
+    let o = k.run();
+    let mut fl = files.FileList.empty();
+    fl.pkg_builtin.push(false);
+    fl.pkg_builtin.push(true);
+    fl.pkg_root.push(true);
+    fl.pkg_root.push(false);
+    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let cs = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    return Run.{ o: o, sg: sg, tc: tc, cs: cs };
+}
+
+// The captures again, after a test changed the checker's facts.
+fn again(r: &Run) -> captures.Captures {
+    return captures.build(&r.sg, &r.o.ds, &r.o.set, &r.o.toks, &r.o.cut, &r.o.tree, &r.tc);
+}
+
+// The global token starting at byte d of the k-th `pat` of the main file (NONE: none).
+fn tok_at(o: &test_kit.Out, pat: &str, k: usize, d: u32) -> u32 {
+    let ft = o.toks.file_tok.as_slice();
+    let lo = ft[0] as usize;
+    let starts = &o.toks.start.as_slice()[lo..ft[1] as usize];
+    let off = o.at(0, pat, k) + d;
+    let j = search.lower_bound(starts, off);
+    return if j < starts.len() && starts[j] == off then (lo + j) as% u32 else NONE;
+}
+
+// The node row of kind kd starting at that token (NONE: none).
+fn node_at(o: &test_kit.Out, kd: u8, pat: &str, d: u32) -> u32 {
+    let t = tok_at(o, pat, 0, d);
+    let mut g = o.tree.nodes();
+    while g > 0 {
+        g = g - 1;
+        if o.tree.tok.as_slice()[g] == t && o.tree.kind.as_slice()[g] == kd { return g as% u32; }
+    }
+    return NONE;
+}
+
+// The `let` binding of the first `pat` (its pattern at byte d).
+fn bound(o: &test_kit.Out, pat: &str, d: u32) -> u32 {
+    return node_at(o, node_kinds.KIND_PATTERN, pat, d);
+}
+
+// The last decl of kind k named name (NONE: none).
+fn named(o: &test_kit.Out, k: u8, name: &str) -> u32 {
+    let s = o.sym(name);
+    let mut d = o.ds.decls();
+    while d > 0 {
+        d = d - 1;
+        if o.ds.kind.as_slice()[d] == k && o.ds.name.as_slice()[d] == s { return d as% u32; }
+    }
+    return NONE;
+}
+
+// Capture i of body row b.
+fn cap(cs: &captures.Captures, b: usize, i: usize) -> captures.Capture {
+    return cs.caps.row(b)[i];
+}
+
+// Whether body row b holds exactly n captures and is known.
+fn shape(cs: &captures.Captures, b: usize, n: usize) -> bool {
+    return cs.caps.row_len(b) == n && cs.known.as_slice()[b];
+}
+
+const MODES: &str = "struct P { a: u32 }\nstruct W { p: P }\nimpl P {\n    fn get(&self) -> u32 { return self.a; }\n    fn put(&mut self, x: u32) { self.a = x; }\n}\nfn main() {\n    let a: u32 = 1;\n    let mut n: u32 = 0;\n    let p = P.{ a: 1 };\n    let mut w = W.{ p: P.{ a: 2 } };\n    let mut v: u32 = 5;\n    let q = &mut v;\n    let t = (1u32, 2u32);\n    let r = fn() -> u32 { return a + a; };\n    let s = fn() { n = n + 1; };\n    let g = fn() -> u32 { return p.get(); };\n    let h = fn() { w.p.put(a); };\n    let k = fn() -> u32 { return *q; };\n    let m = fn() -> u32 { let (x, y) = t; return x + y; };\n    let z = fn(c: u32) -> u32 { let d = c; return d; };\n    let b = fn() { let y = &mut v; *y = 1; };\n    let b2 = fn() -> u32 { let y = &a; return *y; };\n}\n";
+
+test fn modes() {
+    let r = run(MODES);
+    let o = &r.o;
+    let cs = &r.cs;
+    let (lo, hi) = cs.bodies(named(o, decls.DK_FN, "main"));
+    debug.assert(hi - lo == 9, "nine closure literals in main");
+    debug.assert(cs.kind.as_slice()[lo] == captures.CK_LITERAL && cs.tok.as_slice()[lo] == tok_at(o, "fn() -> u32 { return a + a", 0, 0), "a literal, at its `fn`");
+    for j in lo..hi {
+        debug.assert(cs.parent.as_slice()[j] == NONE, "no body inside another");
+    }
+    let ba = bound(o, "let a:", 4);
+    let bn = bound(o, "let mut n", 4);
+    let bp = bound(o, "let p =", 4);
+    let bw = bound(o, "let mut w", 4);
+    let bv = bound(o, "let mut v", 4);
+    let bq = bound(o, "let q =", 4);
+    let bt = bound(o, "let t =", 4);
+    // r: `a + a`, operands by value
+    debug.assert(shape(cs, lo, 1), "r: one capture");
+    let k1 = cap(cs, lo, 0);
+    debug.assert(k1.binding == ba && k1.mode == captures.M_REF, "r: `a` read");
+    debug.assert(k1.first_use == tok_at(o, "return a + a", 0, 7) && k1.first_mut == k1.first_use, "r: the first of its uses");
+    // s: an assignment target
+    let k2 = cap(cs, lo + 1, 0);
+    debug.assert(shape(cs, lo + 1, 1) && k2.binding == bn && k2.mode == captures.M_MUT, "s: `n` written");
+    debug.assert(k2.first_mut == tok_at(o, "n = n + 1", 0, 0) && k2.first_use == k2.first_mut, "s: at the assignment");
+    // g: a `&self` receiver
+    let k3 = cap(cs, lo + 2, 0);
+    debug.assert(shape(cs, lo + 2, 1) && k3.binding == bp && k3.mode == captures.M_REF, "g: `p.get()` reads");
+    // h: a field, then a `&mut self` receiver; an argument
+    debug.assert(shape(cs, lo + 3, 2), "h: two captures");
+    let c0 = cap(cs, lo + 3, 0);
+    let c1 = cap(cs, lo + 3, 1);
+    debug.assert(c0.binding == ba && c0.mode == captures.M_REF && c0.first_use == tok_at(o, "w.p.put(a)", 0, 8), "h: the argument read, sorted by binding");
+    debug.assert(c1.binding == bw && c1.mode == captures.M_MUT && c1.first_mut == tok_at(o, "w.p.put(a)", 0, 0), "h: `w.p.put` mutates at the chain");
+    // k: a `&mut u32` local, only read through `*`
+    let k4 = cap(cs, lo + 4, 0);
+    debug.assert(shape(cs, lo + 4, 1) && k4.binding == bq && k4.mode == captures.M_MUT, "k: `&mut` by its type");
+    debug.assert(k4.first_mut == k4.first_use && k4.first_use == tok_at(o, "return *q", 0, 8), "k: no mutating use: its first use");
+    // m: a destructuring `let` of a tuple of u32
+    let k5 = cap(cs, lo + 5, 0);
+    debug.assert(shape(cs, lo + 5, 1) && k5.binding == bt && k5.mode == captures.M_REF, "m: the scrutinee holds no `&mut`");
+    // z: params and its own locals are no captures
+    debug.assert(shape(cs, lo + 6, 0), "z: none");
+    // b: `&mut v`; b2: `&a`
+    let k6 = cap(cs, lo + 7, 0);
+    debug.assert(shape(cs, lo + 7, 1) && k6.binding == bv && k6.mode == captures.M_MUT, "b: `&mut v` mutates");
+    debug.assert(k6.first_mut == tok_at(o, "y = &mut v;", 0, 4) && k6.first_use == tok_at(o, "y = &mut v;", 0, 9), "b: at the `&`, used at `v`");
+    let k7 = cap(cs, lo + 8, 0);
+    debug.assert(shape(cs, lo + 8, 1) && k7.binding == ba && k7.mode == captures.M_REF, "b2: `&a` reads");
+}
+
+const NESTED: &str = "fn walk(xs: &[u32], ys: &mut [u32], o: Option<u32>, om: Option<&mut u32>) {\n    let lim: u32 = 3;\n    let outer = fn() -> u32 {\n        let inner = fn() -> u32 { return lim; };\n        let mut c: u32 = 0;\n        for x in xs { c = c + *x; }\n        return c;\n    };\n    let fm = fn() { for y in ys { *y = 0; } };\n    let mo = fn() -> u32 { let r = match o { Option.Some(v) => v, Option.None => 0u32 }; return r; };\n    let mm = fn() { match om { Option.Some(r) => { *r = 1; } Option.None => {} } };\n}\nfn par(xs: &[u32]) {\n    let mut a: u32 = 0;\n    scope {\n        spawn { a = xs.len() as% u32; }\n    }\n}\n";
+
+test fn nested_loops_matches() {
+    let r = run(NESTED);
+    let o = &r.o;
+    let cs = &r.cs;
+    let (lo, hi) = cs.bodies(named(o, decls.DK_FN, "walk"));
+    debug.assert(hi - lo == 5, "five bodies, the nested one counted");
+    debug.assert(cs.tok.as_slice()[lo + 1] == tok_at(o, "fn() -> u32 { return lim", 0, 0), "k 1: the inner body, after its outer one's `fn`");
+    debug.assert(cs.parent.as_slice()[lo + 1] == lo as% u32 && cs.parent.as_slice()[lo] == NONE && cs.parent.as_slice()[lo + 2] == NONE, "the inner body's parent is the outer one");
+    let pxs = node_at(o, node_kinds.KIND_PARAM, "xs: &[u32], ys", 0);
+    let bl = bound(o, "let lim", 4);
+    // the outer body captures what its nested body does
+    debug.assert(shape(cs, lo, 2), "outer: `xs` and `lim`");
+    let c0 = cap(cs, lo, 0);
+    let c1 = cap(cs, lo, 1);
+    debug.assert(c0.binding == pxs && c0.mode == captures.M_REF, "outer: a `for` over `&[u32]` binding `&u32` reads");
+    debug.assert(c1.binding == bl && c1.mode == captures.M_REF && c1.first_use == tok_at(o, "return lim", 0, 7), "outer: `lim`, first used in the inner body");
+    let k1 = cap(cs, lo + 1, 0);
+    debug.assert(shape(cs, lo + 1, 1) && k1.binding == bl, "inner: `lim`");
+    // fm: a `for` over `&mut [u32]`
+    let k2 = cap(cs, lo + 2, 0);
+    debug.assert(shape(cs, lo + 2, 1) && k2.mode == captures.M_MUT, "fm: `ys` mutated");
+    debug.assert(k2.first_mut == tok_at(o, "for y in ys", 0, 0) && k2.first_use == tok_at(o, "for y in ys", 0, 9), "fm: at the `for`");
+    // mo / mm: a scrutinee without and with a `&mut` inside
+    let k3 = cap(cs, lo + 3, 0);
+    debug.assert(shape(cs, lo + 3, 1) && k3.mode == captures.M_REF, "mo: `Option<u32>` matched: read");
+    let k4 = cap(cs, lo + 4, 0);
+    debug.assert(shape(cs, lo + 4, 1) && k4.mode == captures.M_MUT && k4.first_mut == tok_at(o, "match om", 0, 6), "mm: `Option<&mut u32>` matched: at the scrutinee");
+    // a `spawn` body
+    let (sl, sh) = cs.bodies(named(o, decls.DK_FN, "par"));
+    debug.assert(sh - sl == 1 && cs.kind.as_slice()[sl] == captures.CK_SPAWN && cs.tok.as_slice()[sl] == tok_at(o, "spawn {", 0, 0), "a spawn body, at its `spawn`");
+    debug.assert(cs.caps.row_len(sl) == 2, "spawn: `xs` and `a`");
+    let s0 = cap(cs, sl, 0);
+    let s1 = cap(cs, sl, 1);
+    debug.assert(s0.binding == node_at(o, node_kinds.KIND_PARAM, "xs: &[u32]) {", 0) && s0.mode == captures.M_REF, "spawn: a built-in receiver reads");
+    debug.assert(s1.binding == bound(o, "let mut a", 4) && s1.mode == captures.M_MUT, "spawn: `a` written");
+}
+
+const SELFS: &str = "struct C { n: u32 }\nimpl C {\n    fn show(&self) -> u32 {\n        let f = fn() -> u32 { let s = f\"{self.n}\"; return self.n; };\n        return 0;\n    }\n    fn bump(&mut self) {\n        let g = fn() { self.n = 1; };\n    }\n}\n";
+
+test fn self_captures() {
+    let r = run(SELFS);
+    let o = &r.o;
+    let cs = &r.cs;
+    let (lo, hi) = cs.bodies(named(o, decls.DK_METHOD, "show"));
+    debug.assert(hi - lo == 1 && shape(cs, lo, 1), "show: one body capturing `self`");
+    let k1 = cap(cs, lo, 0);
+    debug.assert(k1.binding == node_at(o, node_kinds.KIND_SELF_PARAM, "&self) -> u32", 0), "the `SelfParam` row");
+    debug.assert(k1.mode == captures.M_REF && k1.first_use == tok_at(o, "f\"{self.n}\"", 0, 0), "a hole and a field read: first used at the f-string");
+    let (bl, bh) = cs.bodies(named(o, decls.DK_METHOD, "bump"));
+    debug.assert(bh - bl == 1 && shape(cs, bl, 1), "bump: one body capturing `self`");
+    let k2 = cap(cs, bl, 0);
+    debug.assert(k2.binding == node_at(o, node_kinds.KIND_SELF_PARAM, "&mut self)", 0), "bump's `SelfParam` row");
+    debug.assert(k2.mode == captures.M_MUT && k2.first_mut == tok_at(o, "self.n = 1", 0, 0), "a field assigned: at the assignment");
+}
+
+test fn unknown_facts() {
+    let mut r = run(MODES);
+    let main = named(&r.o, decls.DK_FN, "main");
+    let (lo, _) = r.cs.bodies(main);
+    debug.assert(r.cs.known.as_slice()[lo] && r.cs.known.as_slice()[lo + 2], "all decided");
+    // the operand `a` of r's `a + a` not typed
+    let pa = node_at(&r.o, node_kinds.KIND_PRIMARY, "return a + a", 7);
+    r.tc.nty.as_mut_slice()[pa as usize] = tc_rows.UNK;
+    // g's method step without a decided target
+    let gt = tok_at(&r.o, "p.get()", 0, 2);
+    let gr = r.tc.fx.find(gt);
+    debug.assert(gr != NONE, "the method's row");
+    r.tc.fx.kind.as_mut_slice()[gr as usize] = tc_facts.T_UNK;
+    // k's `&mut u32` local not typed
+    let bq = bound(&r.o, "let q =", 4);
+    r.tc.loc.as_mut_slice()[bq as usize] = tc_rows.UNK;
+    let cs = again(&r);
+    debug.assert(!cs.known.as_slice()[lo], "r: an operand of no type");
+    debug.assert(!cs.known.as_slice()[lo + 2], "g: a step of no target");
+    debug.assert(!cs.known.as_slice()[lo + 4], "k: a capture of no type");
+    debug.assert(cs.known.as_slice()[lo + 1] && cs.known.as_slice()[lo + 3], "the others stay known");
+    debug.assert(cap(&cs, lo + 2, 0).mode == captures.M_MUT, "an undecided use counts as mutating");
+}
+
+const NEST: &str = "fn nest() {\n    let outer = fn() -> u32 {\n        let z: u32 = 1;\n        let inner = fn() -> u32 { return z; };\n        return 0;\n    };\n    let other = fn() -> u32 { return 2; };\n}\n";
+
+test fn unknown_nested() {
+    let mut r = run(NEST);
+    let (lo, hi) = r.cs.bodies(named(&r.o, decls.DK_FN, "nest"));
+    debug.assert(hi - lo == 3 && r.cs.known.as_slice()[lo] && r.cs.known.as_slice()[lo + 1], "all decided");
+    // inner's capture `z`, a local of outer, not typed
+    let bz = bound(&r.o, "let z", 4);
+    r.tc.loc.as_mut_slice()[bz as usize] = tc_rows.UNK;
+    let cs = again(&r);
+    debug.assert(!cs.known.as_slice()[lo + 1] && cap(&cs, lo + 1, 0).binding == bz, "inner: a capture of no type");
+    debug.assert(!cs.known.as_slice()[lo] && cs.caps.row_len(lo) == 0, "outer: no capture, but it makes inner's loans");
+    debug.assert(cs.known.as_slice()[lo + 2], "the sibling stays known");
+}

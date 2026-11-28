@@ -1,0 +1,731 @@
+// Closure captures (stage0's `closures`): the closure bodies of every checked body, and the outer
+// locals each one captures with how it holds them, decided once from the syntax, the resolver's
+// uses, and the checker's facts (`tc_facts`), for every pass after the checker.
+//
+// A closure body is a closure literal (a `Primary` starting with `fn`) or a `spawn` body (a
+// `Stmt` starting with `spawn`). The bodies of decl d are rows `lo[d]..lo[d + 1]` in the order of
+// their `fn` / `spawn` token: row `lo[d] + k` is `@d.k`, nested bodies counted in the same
+// sequence. `parent` is the row of the smallest body around it (NONE: the fn itself).
+//
+// A capture is an outer local (a binding of the enclosing fn or of an enclosing closure body;
+// `self` is its `SelfParam` row) used anywhere in the body, nested bodies included, so a body
+// captures everything its nested bodies capture from outside it. Captures are sorted by binding
+// row. `M_REF` (a shared loan): every use is a proven read; `M_MUT` (a unique loan): any other,
+// also every capture of a `&mut T` local. `first_use` is the token of the first use; `first_mut`
+// the first token of a construct that may mutate it (the `&` of a `&mut`, the chain of a `&mut
+// self` call, the assignment, the `for`), else `first_use`.
+//
+// A use is the head of a place: the local, then field, soa column, tuple element, index and
+// sub-slice steps, `*`, `unsafe(..)` and parentheses, in any mix (auto-derefs included). It is a
+// read when that place is: the receiver of a built-in method or of a `&self` or `self` method;
+// called as a fn value (a fn-valued field too); the operand of `&` (not `&mut`) or of `?`; an
+// f-string hole; used by value (an operand, an argument, a literal's field or element, a
+// returned value, a condition, an index, a value arm, the initializer of a `let` binding one
+// name or `_`) where its type is not `&mut T` or is one passed as `&T`; the scrutinee of a
+// `match` or of any other `let` whose type holds no `&mut` (a `&mut`, a view, a generic param, or
+// `Self` outside a `&`, a raw pointer, or a fn type); the source of a `for` over a range, an
+// array value, or `&[T]` / `&[T; N]` whose bindings hold no `&mut`. Every other use mutates: an
+// assignment target, the operand of `&mut`, a `&mut self` receiver, a `for` over `&mut` or an
+// iterator, any position not listed.
+//
+// A body is `known` only when every fact its verdicts read was decided. It is not known for a use
+// whose answer needs a type the checker left `UNK`, a step without a single target row or with a
+// `T_UNK` one, a coercion `C_UNK`, a `for` kind `FK_NONE`, or a binding not typed (such a use
+// counts as mutating, at its own token); for a captured local of type `UNK`; and for a use
+// resolved to a node that binds nothing (no capture is noted for it). The bodies around an
+// unknown one are unknown too: the loans of its captures are made in the body around it, also
+// for a local declared there. A reader builds no body that is not known, beside the body flags
+// of `tc_facts`.
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import items;
+import lex;
+import resolve;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import prims.col;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+// What introduced a closure body.
+pub const CK_LITERAL: u8 = 0;
+pub const CK_SPAWN: u8 = 1;
+const CK_NONE: u8 = 255;
+
+// How a body holds a capture.
+pub const M_REF: u8 = 0;
+pub const M_MUT: u8 = 1;
+
+// A use's verdict: a read, an answer not decided, a chain whose steps are all place steps; any
+// other value is the token of the construct that may mutate the local.
+const V_READ: u32 = 0xffff_ffff;
+const V_UNK: u32 = 0xffff_fffd;
+const V_PLACE: u32 = 0xffff_fffc;
+// a use row whose verdict is not computed yet
+const V_TODO: u32 = 0xffff_fffb;
+
+// Whether a value of a type may hold a `&mut` a pattern or a copy reaches: no, yes, not decided.
+const H_NO: u8 = 0;
+const H_YES: u8 = 1;
+const H_UNK: u8 = 2;
+
+// What a pattern binds: not the whole value, the whole value to `_`, the whole value to one name.
+const W_PART: u8 = 0;
+const W_WILD: u8 = 1;
+const W_NAME: u8 = 2;
+
+const K_ADD: u8 = node_kinds.KIND_ADD;
+const K_AND: u8 = node_kinds.KIND_AND_EXPR;
+const K_ARGS: u8 = node_kinds.KIND_ARGS;
+const K_BIT_AND: u8 = node_kinds.KIND_BIT_AND;
+const K_BIT_OR: u8 = node_kinds.KIND_BIT_OR;
+const K_BIT_XOR: u8 = node_kinds.KIND_BIT_XOR;
+const K_CAST: u8 = node_kinds.KIND_CAST;
+const K_CMP: u8 = node_kinds.KIND_CMP_EXPR;
+const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
+const K_EXPR_ARM: u8 = node_kinds.KIND_EXPR_ARM;
+const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
+const K_FIELD_PAT: u8 = node_kinds.KIND_FIELD_PAT;
+const K_FOR: u8 = node_kinds.KIND_FOR_STMT;
+const K_GENERIC_ARGS: u8 = node_kinds.KIND_GENERIC_ARGS;
+const K_GENERIC_PARAM: u8 = node_kinds.KIND_GENERIC_PARAM;
+const K_IF_EXPR: u8 = node_kinds.KIND_IF_EXPR;
+const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+const K_MATCH: u8 = node_kinds.KIND_MATCH_EXPR;
+const K_MUL: u8 = node_kinds.KIND_MUL;
+const K_OR: u8 = node_kinds.KIND_OR_EXPR;
+const K_PARAM: u8 = node_kinds.KIND_PARAM;
+const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
+const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_RANGE: u8 = node_kinds.KIND_RANGE_EXPR;
+const K_SELF_PARAM: u8 = node_kinds.KIND_SELF_PARAM;
+const K_SHIFT: u8 = node_kinds.KIND_SHIFT;
+const K_STMT: u8 = node_kinds.KIND_STMT;
+const K_STMT_ARM: u8 = node_kinds.KIND_STMT_ARM;
+const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
+const K_TAIL_BIND: u8 = node_kinds.KIND_TAIL_BIND;
+const K_TAIL_CLAUSE: u8 = node_kinds.KIND_TAIL_CLAUSE;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+
+// One captured outer local: its binding row, `M_*`, and the global tokens above.
+pub struct Capture {
+    pub binding: u32,
+    pub mode: u8,
+    pub first_use: u32,
+    pub first_mut: u32,
+}
+
+impl Copy for Capture {}
+
+pub struct Captures {
+    // per decl, and one more: the bodies of decl d are rows `lo[d]..lo[d + 1]`
+    pub lo: vec.Vec<u32>,
+    // per body: its `Primary` or `Stmt` row, `CK_*`, its `fn` / `spawn` token (where its loans
+    // are made), the row of the body around it, every fact its captures read decided
+    pub node: vec.Vec<u32>,
+    pub kind: vec.Vec<u8>,
+    pub tok: vec.Vec<u32>,
+    pub parent: vec.Vec<u32>,
+    pub known: vec.Vec<bool>,
+    // per body: its captures, by binding row
+    pub caps: ragged.Ragged<Capture>,
+}
+
+impl Captures {
+    pub fn len(&self) -> usize {
+        return self.node.len();
+    }
+
+    // The bodies of decl d: rows lo..hi (`@d.k` is row lo + k).
+    pub fn bodies(&self, d: u32) -> (usize, usize) {
+        let l = self.lo.as_slice();
+        return (l[d as usize] as usize, l[d as usize + 1] as usize);
+    }
+
+    // The row of decl d's body at node row n, NONE when n starts none.
+    pub fn row_of(&self, d: u32, n: u32) -> u32 {
+        let (a, b) = self.bodies(d);
+        for r in a..b {
+            if self.node.as_slice()[r] == n { return r as% u32; }
+        }
+        return NONE;
+    }
+}
+
+// Scratch of `build`, reused across bodies.
+struct Work {
+    rows: vec.Vec<u32>,
+    toks: vec.Vec<u32>,
+    open: vec.Vec<u32>,
+    verdict: vec.Vec<u32>,
+    // the captures of the body being listed, in the order first met
+    cb: vec.Vec<u32>,
+    cm: vec.Vec<u8>,
+    cu: vec.Vec<u32>,
+    cf: vec.Vec<u32>,
+}
+
+// What the verdicts of one checked body read: its rows `lo..=hi` (item base `base`), the node
+// parents, types, and facts.
+view struct In {
+    tree: &ast.Ast,
+    t: &lex.Tokens,
+    mate: &[u32],
+    flags: &[u16],
+    tab: &types.Table,
+    parent: &[u32],
+    nty: &[u32],
+    loc: &[u32],
+    fx: &tc_facts.Facts,
+    base: usize,
+    lo: usize,
+    hi: usize,
+}
+
+// The closure bodies and captures of every body the checker checked (its facts finished).
+pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck) -> Captures {
+    let mut out = Captures.{
+        lo: vec.Vec::<u32>.new(),
+        node: vec.Vec::<u32>.new(),
+        kind: vec.Vec::<u8>.new(),
+        tok: vec.Vec::<u32>.new(),
+        parent: vec.Vec::<u32>.new(),
+        known: vec.Vec::<bool>.new(),
+        caps: ragged.Ragged::<Capture>.new(),
+    };
+    let mut ws = Work.{
+        rows: vec.Vec::<u32>.new(),
+        toks: vec.Vec::<u32>.new(),
+        open: vec.Vec::<u32>.new(),
+        verdict: vec.Vec::<u32>.new(),
+        cb: vec.Vec::<u32>.new(),
+        cm: vec.Vec::<u8>.new(),
+        cu: vec.Vec::<u32>.new(),
+        cf: vec.Vec::<u32>.new(),
+    };
+    for d in 0..ds.decls() {
+        out.lo.push(out.node.len() as% u32);
+        if tc.fx.body.as_slice()[d] & tc_facts.B_CHECKED == 0 { continue; }
+        let it = ds.item.as_slice()[d];
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let g = base + ds.node.as_slice()[d] as usize;
+        let x = In.{
+            tree: tree,
+            t: t,
+            mate: cut.mate.as_slice(),
+            flags: ds.flags.as_slice(),
+            tab: &sg.cx.tab,
+            parent: sg.cx.parent.as_slice(),
+            nty: tc.nty.as_slice(),
+            loc: tc.loc.as_slice(),
+            fx: &tc.fx,
+            base: base,
+            lo: g - tree.size.as_slice()[g] as usize,
+            hi: g,
+        };
+        let src = set.file(cut.file.as_slice()[it as usize] as usize);
+        add_body(&mut out, &mut ws, &x, &sg.cx.uses, src, it);
+    }
+    out.lo.push(out.node.len() as% u32);
+    return out;
+}
+
+// Appends the closure bodies of the body x (item it, source text src) with their captures.
+fn add_body(out: &mut Captures, ws: &mut Work, x: &In, uses: &consteval.Uses, src: &[u8], it: u32) {
+    let tree = x.tree;
+    let size = tree.size.as_slice();
+    ws.rows.clear();
+    ws.toks.clear();
+    for r in x.lo..x.hi + 1 {
+        if x.closure_kind(r) == CK_NONE { continue; }
+        ws.rows.push(r as% u32);
+        ws.toks.push(tree.tok.as_slice()[r]);
+    }
+    if ws.rows.len() == 0 { return; }
+    let first = out.node.len();
+    // In token order a body comes before the bodies inside it; the open bodies form a stack, the
+    // innermost holding the next body on top.
+    let order = sort.sort_perm(ws.toks.as_slice());
+    ws.open.clear();
+    for j in 0..order.len() {
+        let r = ws.rows.as_slice()[order.as_slice()[j] as usize] as usize;
+        let s = r - size[r] as usize;
+        while ws.open.len() > 0 {
+            let top = ws.open.as_slice()[ws.open.len() - 1] as usize;
+            let tn = out.node.as_slice()[top] as usize;
+            if tn - size[tn] as usize <= s && r < tn { break; }
+            ws.open.truncate(ws.open.len() - 1);
+        }
+        let parent = if ws.open.len() == 0 then NONE else ws.open.as_slice()[ws.open.len() - 1];
+        ws.open.push(out.node.len() as% u32);
+        out.node.push(r as% u32);
+        out.kind.push(x.closure_kind(r));
+        out.tok.push(tree.tok.as_slice()[r]);
+        out.parent.push(parent);
+        out.known.push(true);
+    }
+    // the uses keyed in the body, each verdict computed once for every body holding it
+    let keys = uses.key.as_slice();
+    let ulo = search.lower_bound(keys, search.pair(it, (x.lo - x.base) as% u32));
+    let uhi = search.lower_bound(keys, search.pair(it, (x.hi + 1 - x.base) as% u32));
+    ws.verdict = col.filled(uhi - ulo, V_TODO);
+    let self_b = x.self_binding();
+    for c in first..out.node.len() {
+        let n = out.node.as_slice()[c] as usize;
+        let s = n - size[n] as usize;
+        ws.cb.clear();
+        ws.cm.clear();
+        ws.cu.clear();
+        ws.cf.clear();
+        let mut known = true;
+        let a = search.lower_bound(keys, search.pair(it, (s - x.base) as% u32));
+        let b = search.lower_bound(keys, search.pair(it, (n - x.base) as% u32));
+        for u in a..b {
+            if uses.tag.as_slice()[u] != resolve.TAG_LOCAL { continue; }
+            let bg = x.base + uses.target.as_slice()[u] as usize;
+            let bk = tree.kind.as_slice()[bg];
+            // a generic param and `result` are no locals
+            if bk == K_GENERIC_PARAM || bk == K_ENSURES { continue; }
+            if bk != K_PARAM && bk != K_PATTERN && bk != K_FIELD_PAT && bk != K_TAIL_BIND {
+                known = false;
+                continue;
+            }
+            // declared inside the body
+            if bg >= s && bg <= n { continue; }
+            let key = x.base + (keys[u] & 0xffff_ffff) as usize;
+            let tok = x.use_tok(key, uses.off.as_slice()[u]);
+            let i = u - ulo;
+            if ws.verdict.as_slice()[i] == V_TODO { ws.verdict.as_mut_slice()[i] = x.reads(key, tok); }
+            let v = ws.verdict.as_slice()[i];
+            if v == V_UNK { known = false; }
+            note(ws, bg as% u32, tok, v);
+        }
+        // `self` has no resolver row: a `self` primary, or an f-string hole headed by it (a read)
+        if self_b != NONE {
+            for m in s..n {
+                if tree.kind.as_slice()[m] != K_PRIMARY { continue; }
+                let ta = tree.tok.as_slice()[m];
+                let tka = consteval.tk(x.t, ta);
+                if tka == terminals.T_KW_SELF {
+                    let v = x.reads(m, ta);
+                    if v == V_UNK { known = false; }
+                    note(ws, self_b, ta, v);
+                } else if tka == terminals.T_FMT_LIT && self_hole(src, x.t.start.as_slice()[ta as usize] as usize) {
+                    note(ws, self_b, ta, V_READ);
+                }
+            }
+        }
+        // a `&mut T` local is held by `&mut` whatever its uses
+        for i in 0..ws.cb.len() {
+            let lt = x.loc[ws.cb.as_slice()[i] as usize];
+            if lt == UNK || tc_rows.is_lit(lt) {
+                known = false;
+            } else if lt != ERR && lt != NONE && x.tab.tag_of(lt) == types.TK_REF && x.tab.a_of(lt) == 1 {
+                ws.cm.as_mut_slice()[i] = M_MUT;
+            }
+            if ws.cf.as_slice()[i] == NONE { ws.cf.as_mut_slice()[i] = ws.cu.as_slice()[i]; }
+        }
+        let by = sort.sort_perm(ws.cb.as_slice());
+        for j in 0..by.len() {
+            let i = by.as_slice()[j] as usize;
+            out.caps.push(Capture.{ binding: ws.cb.as_slice()[i], mode: ws.cm.as_slice()[i], first_use: ws.cu.as_slice()[i], first_mut: ws.cf.as_slice()[i] });
+        }
+        out.caps.end_row();
+        out.known.as_mut_slice()[c] = known;
+    }
+    // a body comes after the body around it: from the last one back, an unknown body leaves its
+    // parent unknown before the parent passes it on
+    let mut k = out.node.len();
+    while k > first {
+        k = k - 1;
+        let p = out.parent.as_slice()[k];
+        if p != NONE && !out.known.as_slice()[k] { out.known.as_mut_slice()[p as usize] = false; }
+    }
+}
+
+// Notes a use at token tok of the local bound at row b with verdict v.
+fn note(ws: &mut Work, b: u32, tok: u32, v: u32) {
+    let mut i = ws.cb.len();
+    for j in 0..ws.cb.len() {
+        if ws.cb.as_slice()[j] == b { i = j; }
+    }
+    if i == ws.cb.len() {
+        ws.cb.push(b);
+        ws.cm.push(M_REF);
+        ws.cu.push(tok);
+        ws.cf.push(NONE);
+    }
+    if tok < ws.cu.as_slice()[i] { ws.cu.as_mut_slice()[i] = tok; }
+    if v == V_READ { return; }
+    ws.cm.as_mut_slice()[i] = M_MUT;
+    // an undecided use mutates at its own token
+    let m = if v == V_UNK then tok else v;
+    if m < ws.cf.as_slice()[i] { ws.cf.as_mut_slice()[i] = m; }
+}
+
+// Whether the f-string whose token starts at byte start of src has a hole (`{` names `.`-separated
+// `}`) whose first name is `self`.
+fn self_hole(src: &[u8], start: usize) -> bool {
+    let n = src.len();
+    let mut j = start + 2;
+    while j < n {
+        let c = src[j];
+        if c == 34 { return false; }
+        if c == 92 {
+            j = j + 2;
+            continue;
+        }
+        if c != 123 {
+            j = j + 1;
+            continue;
+        }
+        let mut k = j + 1;
+        let mut head = false;
+        let mut names: usize = 0;
+        let mut closed = false;
+        loop {
+            let s0 = k;
+            while k < n && ((src[k] >= 48 && src[k] <= 57) || (src[k] >= 65 && src[k] <= 90) || (src[k] >= 97 && src[k] <= 122) || src[k] == 95) { k = k + 1; }
+            if k == s0 { break; }
+            if names == 0 { head = src[s0..k].eq(mem.str_bytes("self")); }
+            names = names + 1;
+            if k < n && src[k] == 46 {
+                k = k + 1;
+                continue;
+            }
+            closed = k < n && src[k] == 125;
+            if closed { k = k + 1; }
+            break;
+        }
+        if closed && head { return true; }
+        j = if k > j + 1 then k else j + 1;
+    }
+    return false;
+}
+
+impl In {
+    fn kind(&self, g: usize) -> u8 {
+        return self.tree.kind.as_slice()[g];
+    }
+
+    fn first(&self, g: usize) -> u32 {
+        return self.tree.tok.as_slice()[g];
+    }
+
+    // Whether row r starts a closure body (`CK_*`, `CK_NONE`: no).
+    fn closure_kind(&self, r: usize) -> u8 {
+        let k = self.kind(r);
+        let a = consteval.tk(self.t, self.first(r));
+        if k == K_PRIMARY && a == terminals.T_KW_FN { return CK_LITERAL; }
+        if k == K_STMT && a == terminals.T_KW_SPAWN { return CK_SPAWN; }
+        return CK_NONE;
+    }
+
+    // The `SelfParam` row of the body's fn, NONE: none.
+    fn self_binding(&self) -> u32 {
+        let ps = consteval.child(self.tree, self.base, self.hi, K_PARAMS);
+        if ps == NONE { return NONE; }
+        let ks = self.tree.kids.row(ps as usize);
+        for j in 0..ks.len() {
+            let p = self.base + ks[j] as usize;
+            if self.kind(p) != K_PARAM { continue; }
+            let sp = consteval.child(self.tree, self.base, p, K_SELF_PARAM);
+            if sp != NONE { return sp; }
+        }
+        return NONE;
+    }
+
+    // The token of the use keyed at row key whose identifier starts at byte off (an f-string
+    // hole's: the f-string).
+    fn use_tok(&self, key: usize, off: u32) -> u32 {
+        let a = self.first(key);
+        if consteval.tk(self.t, a) == terminals.T_FMT_LIT { return a; }
+        let e = self.tree.tok_end.as_slice()[key];
+        let mut q = a;
+        while q < e {
+            if self.t.start.as_slice()[q as usize] == off { return q; }
+            q = q + 1;
+        }
+        return a;
+    }
+
+    // The single target row at token tok: its kind, `T_UNK` when none or several.
+    fn step(&self, tok: u32) -> u8 {
+        let r = self.fx.find(tok);
+        return if r == NONE then tc_facts.T_UNK else self.fx.kind.as_slice()[r as usize];
+    }
+
+    // The verdict of the use at token tok keyed at row key (see the top).
+    fn reads(&self, key: usize, tok: u32) -> u32 {
+        if self.kind(key) != K_PRIMARY { return tok; }
+        let a = self.first(key);
+        let ak = consteval.tk(self.t, a);
+        // an f-string hole is formatted through `&`
+        if ak == terminals.T_FMT_LIT { return V_READ; }
+        if a != tok || (ak != terminals.T_IDENT && ak != terminals.T_KW_SELF) || self.tree.tok_end.as_slice()[key] != a + 1 { return tok; }
+        let mut cur = key;
+        loop {
+            let p0 = self.parent[cur];
+            if p0 == NONE || (p0 as usize) < self.lo || (p0 as usize) > self.hi { return self.first(cur); }
+            let p = p0 as usize;
+            let pa = self.first(p);
+            let pt = consteval.tk(self.t, pa);
+            let pk = self.kind(p);
+            let ks = self.tree.kids.row(p);
+            let head = ks.len() > 0 && self.base + ks[0] as usize == cur;
+            if pk == K_POSTFIX {
+                // not the head: an index operand
+                if !head { return self.by_value(cur); }
+                let v = self.chain(p, cur);
+                if v != V_PLACE { return v; }
+                cur = p;
+            } else if pk == K_UNARY {
+                if pt == terminals.T_STAR {
+                    cur = p;
+                } else if pt == terminals.T_AMP || pt == terminals.T_AMP_AMP {
+                    // `&&x` is `& &x`: the outer half when the child is a `Unary` at the same token
+                    let outer = pt == terminals.T_AMP_AMP && self.kind(cur) == K_UNARY && self.first(cur) == pa;
+                    return if !outer && consteval.tk(self.t, pa + 1) == terminals.T_KW_MUT then pa else V_READ;
+                } else if pt == terminals.T_KW_UNSAFE {
+                    if self.base + ks[ks.len() - 1] as usize != cur { return self.first(cur); }
+                    cur = p;
+                } else {
+                    return self.by_value(cur);
+                }
+            } else if pk == K_PRIMARY {
+                let group = pt == terminals.T_L_PAREN && ks.len() == 1 && consteval.tk(self.t, self.mate[pa as usize] - 1) != terminals.T_COMMA;
+                if group {
+                    cur = p;
+                } else if pt == terminals.T_L_PAREN || pt == terminals.T_L_BRACKET {
+                    return self.by_value(cur);
+                } else {
+                    return self.first(cur);
+                }
+            } else if pk == K_ARGS || pk == K_STRUCT_LIT || pk == K_ADD || pk == K_MUL || pk == K_SHIFT || pk == K_BIT_AND || pk == K_BIT_OR || pk == K_BIT_XOR || pk == K_CMP || pk == K_AND || pk == K_OR || pk == K_RANGE || pk == K_CAST || pk == K_IF_EXPR || pk == K_IF_STMT || pk == K_EXPR_ARM || pk == K_STMT_ARM {
+                return self.by_value(cur);
+            } else if pk == K_MATCH && head {
+                return self.scrutinee(cur);
+            } else if pk == K_EXPR_STMT {
+                // the target of an assignment
+                if ks.len() >= 3 && head { return pa; }
+                return self.by_value(cur);
+            } else if pk == K_STMT {
+                if pt == terminals.T_KW_LET {
+                    let whole = ks.len() > 0 && self.binds_whole(self.base + ks[0] as usize) != W_PART;
+                    return if whole then self.by_value(cur) else self.scrutinee(cur);
+                }
+                if pt == terminals.T_KW_RETURN || pt == terminals.T_KW_WHILE { return self.by_value(cur); }
+                if pt == terminals.T_KW_MATCH { return self.scrutinee(cur); }
+                return self.first(cur);
+            } else if pk == K_FOR {
+                return self.for_reads(p, cur);
+            } else {
+                return self.first(cur);
+            }
+        }
+    }
+
+    // The steps of postfix chain n after its head row head (a place of the local): `V_PLACE`
+    // when every step is a field, column, element, index, or sub-slice; else the chain's verdict.
+    fn chain(&self, n: usize, head: usize) -> u32 {
+        let at = self.first(n);
+        let end = self.tree.tok_end.as_slice()[n];
+        let mut p = self.tree.tok_end.as_slice()[head];
+        while p < end {
+            let k = consteval.tk(self.t, p);
+            if k == terminals.T_DOT && consteval.tk(self.t, p + 1) == terminals.T_IDENT {
+                let seg = p + 1;
+                let mut q = p + 2;
+                if consteval.tk(self.t, q) == terminals.T_COLON_COLON {
+                    q = self.targs_end(n, q + 1);
+                    if q == NONE { return V_UNK; }
+                }
+                let sk = self.step(seg);
+                if sk == tc_facts.T_UNK { return V_UNK; }
+                if consteval.tk(self.t, q) == terminals.T_L_PAREN {
+                    // a built-in takes its receiver by value (a scalar, vector, or pointer) or by `&`
+                    if sk == tc_facts.T_BUILTIN { return V_READ; }
+                    if sk == tc_facts.T_METHOD {
+                        let adj = self.fx.adj.as_slice()[self.fx.find(seg) as usize];
+                        return if adj & (tc_facts.A_MUT | tc_facts.A_REBORROW) != 0 then at else V_READ;
+                    }
+                    if sk == tc_facts.T_FIELD {
+                        let ck = self.step(q);
+                        if ck == tc_facts.T_FN_VALUE { return V_READ; }
+                        if ck == tc_facts.T_UNK { return V_UNK; }
+                    }
+                    return at;
+                }
+                if sk != tc_facts.T_FIELD && sk != tc_facts.T_COLUMN { return at; }
+                p = q;
+            } else if k == terminals.T_DOT && consteval.tk(self.t, p + 1) == terminals.T_INT_LIT {
+                let sk = self.step(p + 1);
+                if sk == tc_facts.T_UNK { return V_UNK; }
+                if sk != tc_facts.T_TUPLE { return at; }
+                p = p + 2;
+            } else if k == terminals.T_L_BRACKET {
+                let sk = self.step(p);
+                if sk == tc_facts.T_UNK { return V_UNK; }
+                if sk != tc_facts.T_INDEX && sk != tc_facts.T_SLICE { return at; }
+                p = self.mate[p as usize] + 1;
+            } else if k == terminals.T_L_PAREN {
+                let sk = self.step(p);
+                if sk == tc_facts.T_FN_VALUE { return V_READ; }
+                return if sk == tc_facts.T_UNK then V_UNK else at;
+            } else if k == terminals.T_QUESTION {
+                // by value: a copy, or a move out of the capture (the borrow checker's E0504)
+                return V_READ;
+            } else {
+                return at;
+            }
+        }
+        return V_PLACE;
+    }
+
+    // The token just past the generic arguments of chain n opening at token lt, NONE: none.
+    fn targs_end(&self, n: usize, lt: u32) -> u32 {
+        let ks = self.tree.kids.row(n);
+        for j in 0..ks.len() {
+            let c = self.base + ks[j] as usize;
+            if self.kind(c) == K_GENERIC_ARGS && self.first(c) == lt { return self.tree.tok_end.as_slice()[c]; }
+        }
+        return NONE;
+    }
+
+    // Place n used by value: a read unless it is a `&mut T` (a reborrow or a move of it) not
+    // passed as `&T`. A non-Copy place moves out of the capture: the borrow checker's E0504.
+    fn by_value(&self, n: usize) -> u32 {
+        let ty = self.nty[n];
+        if ty == UNK || tc_rows.is_lit(ty) { return V_UNK; }
+        if ty == NONE || ty == ERR { return self.first(n); }
+        if self.tab.tag_of(ty) == types.TK_REF && self.tab.a_of(ty) == 1 {
+            let c = self.fx.co.as_slice()[n] & tc_facts.C_KIND;
+            if c == tc_facts.C_UNK { return V_UNK; }
+            return if c == tc_facts.C_MUT_SHARED then V_READ else self.first(n);
+        }
+        return V_READ;
+    }
+
+    // Place n matched against patterns, which bind through the references they peel.
+    fn scrutinee(&self, n: usize) -> u32 {
+        let h = self.holds_mut(self.nty[n]);
+        return if h == H_YES then self.first(n) else if h == H_UNK then V_UNK else V_READ;
+    }
+
+    // Whether a value of type ty may hold a `&mut` that a pattern or a copy reaches without a
+    // `&`: a `&mut`, a view ADT, a generic param, `Self`, or no type, at any depth outside a
+    // shared reference, a raw pointer, or a fn type. Each distinct component once.
+    fn holds_mut(&self, ty: u32) -> u8 {
+        let mut todo = vec.Vec::<u32>.new();
+        let mut seen = vec.Vec::<u32>.new();
+        let mut kids = vec.Vec::<u32>.new();
+        let mut unk = false;
+        todo.push(ty);
+        while todo.len() > 0 {
+            let y = todo.as_slice()[todo.len() - 1];
+            todo.truncate(todo.len() - 1);
+            if y == NONE || y == ERR { return H_YES; }
+            if y == UNK || tc_rows.is_lit(y) {
+                unk = true;
+                continue;
+            }
+            let mut again = false;
+            for i in 0..seen.len() {
+                if seen.as_slice()[i] == y { again = true; }
+            }
+            if again { continue; }
+            seen.push(y);
+            let tag = self.tab.tag_of(y);
+            if tag == types.TK_REF {
+                if self.tab.a_of(y) == 1 { return H_YES; }
+                continue;
+            }
+            if tag == types.TK_PARAM || tag == types.TK_SELF { return H_YES; }
+            if tag == types.TK_PTR || tag == types.TK_FN { continue; }
+            if tag == types.TK_ADT && self.flags[self.tab.a_of(y) as usize] & decls.F_VIEW != 0 { return H_YES; }
+            self.tab.kids(y, &mut kids);
+            todo.extend_from_slice(kids.as_slice());
+        }
+        return if unk then H_UNK else H_NO;
+    }
+
+    // What pattern row pat binds (`W_*`).
+    fn binds_whole(&self, pat: usize) -> u8 {
+        if self.kind(pat) != K_PATTERN || self.tree.size.as_slice()[pat] != 0 { return W_PART; }
+        let a = self.first(pat);
+        let k = consteval.tk(self.t, a);
+        if k == terminals.T_UNDERSCORE { return W_WILD; }
+        if k == terminals.T_KW_MUT { return W_NAME; }
+        if k != terminals.T_IDENT || consteval.path_end(self.t, a) != a { return W_PART; }
+        let nk = consteval.tk(self.t, a + 1);
+        return if nk == terminals.T_L_PAREN || nk == terminals.T_DOT_L_BRACE then W_PART else W_NAME;
+    }
+
+    // Whether the binding at row b may hold a `&mut` (`H_*`; `H_NO` for a row that binds nothing).
+    fn binding_holds(&self, b: usize) -> u8 {
+        if self.fx.bm.as_slice()[b] != tc_facts.BM_NONE { return self.holds_mut(self.loc[b]); }
+        let k = self.kind(b);
+        // a binding the checker gave no mode was not bound
+        if k == K_PATTERN && self.binds_whole(b) == W_NAME { return H_UNK; }
+        if k == K_FIELD_PAT && consteval.child(self.tree, self.base, b, K_PATTERN) == NONE && consteval.tk(self.t, self.first(b)) == terminals.T_IDENT { return H_UNK; }
+        return H_NO;
+    }
+
+    // Place n as the source of `for` loop f.
+    fn for_reads(&self, f: usize, n: usize) -> u32 {
+        let at = self.first(f);
+        let ks = self.tree.kids.row(f);
+        let mut src = NONE as usize;
+        for j in 0..ks.len() {
+            let c = self.base + ks[j] as usize;
+            if consteval.is_expr_kind(self.kind(c)) {
+                src = c;
+                break;
+            }
+        }
+        if src != n { return at; }
+        // the loop's bindings (pattern and tail): a `&mut` element or chunk writes the source
+        let mut unk = false;
+        if ks.len() > 0 {
+            let pat = self.base + ks[0] as usize;
+            for b in pat - self.tree.size.as_slice()[pat] as usize..pat + 1 {
+                let h = self.binding_holds(b);
+                if h == H_YES { return at; }
+                if h == H_UNK { unk = true; }
+            }
+        }
+        for j in 0..ks.len() {
+            let cl = self.base + ks[j] as usize;
+            if self.kind(cl) != K_TAIL_CLAUSE { continue; }
+            let ts = self.tree.kids.row(cl);
+            for i in 0..ts.len() {
+                let b = self.base + ts[i] as usize;
+                if self.kind(b) != K_TAIL_BIND { continue; }
+                let h = self.holds_mut(self.loc[b]);
+                if h == H_YES { return at; }
+                if h == H_UNK { unk = true; }
+            }
+        }
+        // the loop's kind, as the checker decided it
+        let fk = self.fx.fk.as_slice()[f] & tc_facts.FK_KIND;
+        if fk == tc_facts.FK_SEQ_MUT || fk == tc_facts.FK_ITER || fk == tc_facts.FK_ITER_MUT { return at; }
+        if unk || fk == tc_facts.FK_NONE { return V_UNK; }
+        return V_READ;
+    }
+}

@@ -1759,6 +1759,17 @@ fn is_body(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, x86: bool
     return built_on(sg.feats.as_slice()[d], x86);
 }
 
+// Whether decl d is a body the borrow checker builds a CFG for: a fn or method body the checker
+// visits, with a built signature and a body block. Const and static initializers are not.
+pub fn is_cfg_body(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, x86: bool) -> bool {
+    let k = ds.kind.as_slice()[d];
+    if k != decls.DK_FN && k != decls.DK_METHOD { return false; }
+    if !is_body(sg, ds, tree, d, x86) || sg.sflags.as_slice()[d] & sigs.SF_BUILT == 0 { return false; }
+    let base = tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize;
+    let g = base + ds.node.as_slice()[d] as usize;
+    return consteval.child(tree, base, g, K_BLOCK) != NONE;
+}
+
 pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, base_feats: u64) -> tc_rows.Typeck {
     let n = tree.nodes();
     let tab = &mut sg.cx.tab;

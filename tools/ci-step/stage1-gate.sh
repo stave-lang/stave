@@ -1,10 +1,11 @@
 #!/bin/sh
-# stage1 `tokens`, `items`, `ast`, `strings`, `names`, `sigs`, `kinds`, `types`, and `diags`
-# equivalence gate (contracts/stage-gates.md): builds stage0 (the debug build `test` leaves, or
-# STAVE_GATE_PROFILE=release), builds stage1 with it, then runs both once per root of the corpus
-# with `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,diags` and compares the
-# `tokens.txt`, `items.txt`, `ast.txt`, `strings.txt`, `names.txt`, `sigs.txt`, and `kinds.txt` of
-# the two byte for byte, `types.txt` by key (below), and stage1's `diags.txt` with stage0's
+# stage1 `tokens`, `items`, `ast`, `strings`, `names`, `sigs`, `kinds`, `types`, `mir`, and
+# `diags` equivalence gate (contracts/stage-gates.md): builds stage0 (the debug build `test`
+# leaves, or STAVE_GATE_PROFILE=release), builds stage1 with it, then runs both once per root of
+# the corpus with `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags` and
+# compares the `tokens.txt`, `items.txt`, `ast.txt`, `strings.txt`, `names.txt`, `sigs.txt`, and
+# `kinds.txt` of the two byte for byte, `types.txt` by key and `mir.txt` by section (below), and
+# stage1's `diags.txt` with stage0's
 # restricted to the codes of the stages stage1 has (S1_CODES: read, lex, item cut, parse, modules,
 # decls, resolve, manifests, signatures, impl checks, types that hold themselves by value (E0423),
 # and the body checker's E0201 E0202 E0203
@@ -35,6 +36,29 @@
 # with each root added. With no `?` line left, the key rewrite and the count go: every
 # `types.txt` must be stage0's bytes, as for the other dumps.
 #
+# `mir.txt`: sections keyed by the header's `d<D>[.<k>]`. A section whose stage0 header is `error`
+# (a type error: stage1 may lack the code, and such a program never builds) is not compared,
+# nor are its nested sections or stage1's sections for it. Of every other stage0 section, stage1
+# has the section with the same `body d<D>[.<k>] I N`, and:
+# - stage1 STATE `?` (a top body it does not build yet: the header alone, no nested sections; a
+#   nested section is never `?`): the section and its nested sections are counted, not compared;
+# - stage0 `internal`: stage1's is `internal` too, the reason not compared (each compiler words
+#   its own bug);
+# - else the header and every line are stage0's, except that a `drop` line of stage1 may end in
+#   RUNS `?` (the init dataflow's answer not taken yet; nothing after it): it matches stage0's
+#   line whose words before RUNS are its own, whatever RUNS and its suffix (` due`, ` undue`,
+#   ` holder ..`) are, and is counted.
+# stage1 `error` where stage0 is not, a section only one side has, or two with one key fail.
+# Three ratchets, each moved only toward completion: at least MIR_EXACT_MIN roots have a
+# `mir.txt` byte-equal to stage0's; at most MIR_UNKNOWN_PPM of every million compared stage0
+# sections (those not `error`) are `?` in stage1; at most MIR_RUNS_UNKNOWN_PPM of every million
+# `drop` lines of the sections compared line by line end in RUNS `?` (each rounded up, a share as
+# for `types`). With no `?` left, the keyed compare and the counts go: every `mir.txt` must be
+# stage0's bytes. Cost: `cmp` first; while stage1 has no line but `?`, `unsupported`, `internal`,
+# and `error` headers, only stage0's header lines are read (`grep`); stage0's file is streamed,
+# stage1's held. A root's `mir.txt` files are removed once it passes (about 4.8 times the bytes of
+# `types.txt` in stage0), unless STAVE_GATE_KEEP=1.
+#
 # Exit status: stage1 exits 1 exactly when it printed a diagnostic, else 0 (a root with an error
 # of a stage stage1 lacks still exits 0 there). Where stage0's diagnostics are all stage1's and
 # there is one, stage0's exit status must be stage1's.
@@ -62,6 +86,9 @@ export STAVE_STD_DIR="$ROOT"
 # as the bracket depth form (the item cut); its expression and type forms are later stages'.
 TYPES_EXACT_MIN=1075
 TYPES_UNKNOWN_PPM=6
+MIR_EXACT_MIN=0
+MIR_UNKNOWN_PPM=1000000
+MIR_RUNS_UNKNOWN_PPM=1000000
 S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0514|E0515|E0520|E0521|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type, or with a const pattern of a type the evaluator gives no value (`char`,
@@ -121,23 +148,132 @@ types_keyed() {
   fi
 }
 
+# mir_keyed DIR: compares DIR/0/mir.txt and DIR/1/mir.txt by section (above); writes DIR/mir.count
+# (`SECTIONS UNKNOWN DROPS RUNS_UNKNOWN EXACT`: stage0's sections not `error`, those `?` in
+# stage1, the `drop` lines compared, those with RUNS `?`) and, on a difference, DIR/mir.diff (its
+# first line).
+mir_keyed() {
+  rm -f "$1/mir.diff" "$1/mir.count"
+  if cmp -s "$1/0/mir.txt" "$1/1/mir.txt"; then
+    awk -v cnt="$1/mir.count" '
+      $1 == "body" && $5 != "error" { s++ }
+      $1 == "drop" { r++ }
+      END { print s + 0, 0, r + 0, 0, 1 > cnt }' "$1/0/mir.txt"
+    return 0
+  fi
+  # an `ok` section of stage1 is compared line by line, so stage0's lines are read whole
+  full=0
+  if grep -qv '^body ' "$1/1/mir.txt" || grep -q '^body .* ok$' "$1/1/mir.txt"; then full=1; fi
+  { if [ "$full" = 1 ]; then cat "$1/0/mir.txt"; else grep '^body ' "$1/0/mir.txt" || true; fi; } | awk -v s1="$1/1/mir.txt" -v cnt="$1/mir.count" -v diff="$1/mir.diff" '
+    function fail(m) { if (bad == "") bad = m }
+    function top(k,    t) { t = k; sub(/\..*$/, "", t); return t }
+    # the words before RUNS equal, stage0 has a RUNS there and after it only what follows a RUNS
+    # (a `temp -` OWNER has a `-` where a RUNS could stand: its A:B comes next)
+    function runs_q(a, b,    x, y, n, m, j) {
+      n = split(a, x, " ")
+      m = split(b, y, " ")
+      if (x[n] != "?" || m < n) return 0
+      for (j = 1; j < n; j++) if (x[j] != y[j]) return 0
+      if (m > n && y[n + 1] != "due" && y[n + 1] != "undue" && y[n + 1] != "holder") return 0
+      return y[n] == "always" || y[n] == "never" || y[n] == "flag" || y[n] == "-"
+    }
+    function close_sec() {
+      if (mode == "cmp" && i != n1[key]) fail("section " key ": stage0 " i " lines, stage1 " n1[key])
+      mode = "skip"
+    }
+    BEGIN {
+      cur = ""
+      while ((getline l < s1) > 0) {
+        nw = split(l, w, " ")
+        if (w[1] == "body") {
+          cur = w[2]
+          if (cur in h1) fail("stage1 has two sections " cur)
+          h1[cur] = l
+          st1[cur] = w[5]
+          if (w[5] == "?" && nw != 5) fail("stage1 ? header with more words: " l)
+          pre1[cur] = w[1] " " w[2] " " w[3] " " w[4]
+          n1[cur] = 0
+          keys[++nk] = cur
+        } else if (cur == "") {
+          fail("stage1 line before any header: " l)
+        } else {
+          n1[cur]++
+          ln1[cur, n1[cur]] = l
+        }
+      }
+      close(s1)
+      mode = "skip"
+    }
+    bad != "" { next }
+    $1 == "body" {
+      close_sec()
+      key = $2
+      i = 0
+      if (key in seen0) { fail("stage0 has two sections " key); next }
+      seen0[key] = 1
+      if ($5 == "error") { err0[key] = 1; next }
+      sec++
+      t = top(key)
+      if (t != key && (t in st1) && st1[t] == "?") {
+        unk++
+        if (key in h1) fail("stage1 has a section nested in a ? body: " h1[key])
+        next
+      }
+      if (!(key in h1)) { fail("only stage0 has " $0); next }
+      if (pre1[key] != $1 " " $2 " " $3 " " $4) { fail("stage0 " $0 ", stage1 " h1[key]); next }
+      if (st1[key] == "?") {
+        if (t != key) fail("stage1 ? on a nested section: " h1[key])
+        unk++
+        next
+      }
+      if (st1[key] == "error") { fail("stage0 " $0 ", stage1 " h1[key]); next }
+      if ($5 == "internal") {
+        if (st1[key] != "internal") fail("stage0 " $0 ", stage1 " h1[key])
+      } else if (h1[key] != $0) {
+        fail("stage0 " $0 ", stage1 " h1[key])
+      }
+      mode = "cmp"
+      next
+    }
+    mode == "cmp" {
+      i++
+      if ($1 == "drop") drops++
+      if (i > n1[key]) { fail("section " key " line " i ": stage0 " $0 ", stage1 none"); next }
+      l = ln1[key, i]
+      if (l == $0) next
+      if ($1 == "drop" && runs_q(l, $0)) { runk++; next }
+      fail("section " key " line " i ": stage0 " $0 ", stage1 " l)
+    }
+    END {
+      if (bad == "") close_sec()
+      for (j = 1; j <= nk && bad == ""; j++) {
+        k = keys[j]
+        t = top(k)
+        if (!(k in seen0) && !(t in err0)) fail("only stage1 has " h1[k])
+        if (st1[k] == "?" && n1[k] > 0) fail("stage1 ? section with lines: " h1[k])
+      }
+      print sec + 0, unk + 0, drops + 0, runk + 0, 0 > cnt
+      if (bad != "") { print bad > diff; exit 1 }
+    }' || return 1
+}
+
 if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   mkdir -p "$d"
   for k in 0 1; do
-    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/diags.txt"
+    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/diags.txt"
   done
   if [ -n "${4:-}" ]; then set -- "$2" "$3" --target "$4"; else set -- "$2" "$3"; fi
   root="$2"
   shift 2
   s0=0
   s1=0
-  dumps=tokens,items,ast,strings,names,sigs,kinds,types,diags
+  dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags
   "$S0" build "$root" "$@" -o "$d/exe" --dump=$dumps --dump-dir "$d/0" >/dev/null 2>&1 || s0=$?
   "$S1" build "$root" "$@" --dump=$dumps --dump-dir "$d/1" >"$d/stage1.err" 2>&1 || s1=$?
   if [ "$s1" -gt 1 ]; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
-  elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || [ ! -f "$d/0/sigs.txt" ] || [ ! -f "$d/0/kinds.txt" ] || [ ! -f "$d/0/types.txt" ] || [ ! -f "$d/0/diags.txt" ]; then
+  elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || [ ! -f "$d/0/sigs.txt" ] || [ ! -f "$d/0/kinds.txt" ] || [ ! -f "$d/0/types.txt" ] || [ ! -f "$d/0/mir.txt" ] || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
   elif [ ! -f "$d/1/strings.txt" ] || [ ! -f "$d/1/names.txt" ] || [ ! -f "$d/1/diags.txt" ]; then
     echo "FAIL no stage1 dump: $root $* ($(head -c 200 "$d/stage1.err"))"
@@ -161,6 +297,10 @@ if [ "${1:-}" = "--one" ]; then
     echo "FAIL no stage1 types: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
   elif ! types_keyed "$d"; then
     echo "DIFF types $root $* (first: $(head -c 300 "$d/types.diff"))"
+  elif [ ! -f "$d/1/mir.txt" ]; then
+    echo "FAIL no stage1 mir: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
+  elif ! mir_keyed "$d"; then
+    echo "DIFF mir $root $* (first: $(head -c 300 "$d/mir.diff"))"
   else
     sigs="$(wc -l < "$d/0/sigs.txt") $(wc -l < "$d/0/kinds.txt")"
     plain='^{"kind":"diagnostic","code":"E0208","severity":"error","message":"no method or field `'
@@ -187,7 +327,8 @@ if [ "${1:-}" = "--one" ]; then
     elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
     else
-      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count")"
+      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count")"
+      [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/0/mir.txt" "$d/1/mir.txt"
     fi
   fi
   exit 0
@@ -245,13 +386,25 @@ klines=$(awk '$1 == "SAME" { s += $9 } END { print s + 0 }' "$OUT/result.txt")
 ylines=$(awk '$1 == "SAME" { s += $10 } END { print s + 0 }' "$OUT/result.txt")
 yunk=$(awk '$1 == "SAME" { s += $11 } END { print s + 0 }' "$OUT/result.txt")
 yexact=$(awk '$1 == "SAME" { s += $12 } END { print s + 0 }' "$OUT/result.txt")
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, diags $dlines lines), $((end - start)) s"
+msec=$(awk '$1 == "SAME" { s += $13 } END { print s + 0 }' "$OUT/result.txt")
+munk=$(awk '$1 == "SAME" { s += $14 } END { print s + 0 }' "$OUT/result.txt")
+mdrops=$(awk '$1 == "SAME" { s += $15 } END { print s + 0 }' "$OUT/result.txt")
+mrunk=$(awk '$1 == "SAME" { s += $16 } END { print s + 0 }' "$OUT/result.txt")
+mexact=$(awk '$1 == "SAME" { s += $17 } END { print s + 0 }' "$OUT/result.txt")
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, diags $dlines lines), $((end - start)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
 yppm=0
 if [ "$ylines" -gt 0 ]; then yppm=$(( (yunk * 1000000 + ylines - 1) / ylines )); fi
 if [ "$yppm" -gt "$TYPES_UNKNOWN_PPM" ]; then echo "stage1-gate: types: $yunk ? of $ylines lines = $yppm per million, more than $TYPES_UNKNOWN_PPM"; fail=1; fi
+if [ "$mexact" -lt "$MIR_EXACT_MIN" ]; then echo "stage1-gate: mir: $mexact roots exact, fewer than $MIR_EXACT_MIN"; fail=1; fi
+mppm=0
+if [ "$msec" -gt 0 ]; then mppm=$(( (munk * 1000000 + msec - 1) / msec )); fi
+if [ "$mppm" -gt "$MIR_UNKNOWN_PPM" ]; then echo "stage1-gate: mir: $munk ? of $msec sections = $mppm per million, more than $MIR_UNKNOWN_PPM"; fail=1; fi
+rppm=0
+if [ "$mdrops" -gt 0 ]; then rppm=$(( (mrunk * 1000000 + mdrops - 1) / mdrops )); fi
+if [ "$rppm" -gt "$MIR_RUNS_UNKNOWN_PPM" ]; then echo "stage1-gate: mir: $mrunk runs ? of $mdrops drops = $rppm per million, more than $MIR_RUNS_UNKNOWN_PPM"; fail=1; fi
 if [ "$fail" = 1 ]; then
   echo "stage1-gate: FAILED" >&2
   exit 1
