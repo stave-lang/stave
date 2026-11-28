@@ -48,9 +48,10 @@ case "$step" in
   interp-gate-slow)
            cargo test --locked -p stave-driver --test interp_gate -- --ignored --nocapture --exact \
              with_the_slow_programs ;;
-  # The random programs, IR bodies, and encoder inputs at STAVE_RAND_SCALE (default 50) times
-  # their usual case counts, from a fresh proptest seed that is printed first: the same
-  # PROPTEST_RNG_SEED and scale repeat a run (nightly). Every part runs even when one fails.
+  # Every property test at STAVE_RAND_SCALE (default 50) times its usual case count, from a fresh
+  # proptest seed that is printed first: the same PROPTEST_RNG_SEED and scale repeat a run
+  # (nightly). `test` keeps one seed, so a property suite without a part here never sees new
+  # cases. Every part runs even when one fails.
   rand)
            scale="${STAVE_RAND_SCALE:-50}"
            PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
@@ -63,6 +64,12 @@ case "$step" in
            rand_part 3000 -p stave-codegen-a64 --lib enc::tests::props::
            rand_part 3000 -p stave-ir --test fuzz never_panic
            rand_part 2000 -p stave-ir --test fuzz int_chain_matches_rust
+           rand_part 256 -p stave-syntax --test roundtrip
+           rand_part 400 -p stave-syntax --test fmt
+           rand_part 256 -p stave-sema --test program fuzz::
+           rand_part 128 -p stave-diag --test order
+           rand_part 128 -p stave-obj --test static_elf props::
+           rand_part 256 -p stave-intern --lib
            exit "$rc" ;;
   # The house rules of stage1 source, by search (no build).
   stage1-rules) sh tools/ci-step/stage1-rules.sh ;;
