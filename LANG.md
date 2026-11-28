@@ -200,7 +200,7 @@ The tail runs after the full chunks and only when elements remain (`masked`: onc
 dispatch fn sum(xs: &[f32]) -> f32 { v4 => sum_v4, avx2 => sum_v3, sve => sum_sve, _ => sum_base, }
 ```
 - An arm may name several features: `avx2 + fma => sum_fma,`. The dispatch fn may have its own `needs(..)`. An arm whose features (implied ones counted) include an earlier arm's is never picked (E0718): `avx2 => a, avx512f => b`.
-- Each arm target is a fn with a body (not a `dispatch`) of the dispatch's signature, needs = dispatch needs + the arm's features (else E0705). The `_` target needs ⊆ dispatch needs ∪ the target baseline (E0706).
+- Each arm target is a fn with a body (not a `dispatch`, a fn that cannot be a fn value, or a fn the compiler knows by path) of the dispatch's signature, needs = dispatch needs + the arm's features (else E0705). The `_` target needs ⊆ dispatch needs ∪ the target baseline (E0706).
 - CPU features are read once at start; an arm the `--target` baseline (plus the dispatch's needs) covers ends the chain at compile time. At run time `STAVE_CPU=-avx2,-fma` hides features above the baseline; `STAVE_DISPATCH_TRACE=1` traces picks to stderr (contracts/intrinsics.md).
 - Arms of another arch are dropped. A `cuda` arm picks a GPU path when a usable NVIDIA device exists (planned, §7).
 

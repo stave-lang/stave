@@ -1648,7 +1648,7 @@ fix = { description = "add `needs({feature})` to the caller, or make the call in
 code = "E0705"
 severity = "error"
 area = "features"
-rule = "dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`"
+rule = "dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`. Case `known`: the target is a fn the compiler knows by path, whose calls it checks by that path"
 holes = { expected = "type", found = "type", target = "path" }
 message = "dispatch arm has type `{found}`, expected `{expected}`"
 labels = [{ at = "primary", text = "this arm's function" }, { at = "dispatch", text = "dispatch signature" }]
@@ -1658,6 +1658,11 @@ fix = { description = "give the arm's function the type `{expected}` (the dispat
 message = "dispatch arm names `dispatch fn` `{target}`: an arm target is a fn with a body"
 labels = [{ at = "primary", text = "a `dispatch fn`" }, { at = "dispatch", text = "this dispatch" }]
 fix = { description = "name the arms of `{target}` in this dispatch directly, each fn that has the features of its arm" }
+
+[diag.cases.known]
+message = "dispatch arm names `{target}`, a fn the compiler checks at each call by its path: a call of the dispatch would skip those checks"
+labels = [{ at = "primary", text = "a fn with checks at its calls" }, { at = "dispatch", text = "this dispatch" }]
+fix = { description = "call `{target}` directly, where its checks see the arguments" }
 
 [[diag]]
 code = "E0706"
@@ -1883,7 +1888,7 @@ fix = { description = "pass a closure literal or a fn item directly to {callee}"
 code = "E0807"
 severity = "error"
 area = "threads-unsafe-ffi"
-rule = "an `unsafe` fn coerced to a fn value (fn types carry no `unsafe` marker, so a call through the value would skip E0803). Case `thread`: `thread.join`, `thread.par_for`, or `thread.par_for_mut` used as a fn value (a call through the value would skip E0802 and E0806). Case `extern`: an `extern \"C\"` export used as a fn value (its convention is C, not Stave's). Case `param-from`: a fn with a parameter `from` clause used as a fn value (fn types carry no clause, and a call through a fn value stores nothing)"
+rule = "an `unsafe` fn coerced to a fn value (fn types carry no `unsafe` marker, so a call through the value would skip E0803). Case `thread`: `thread.join`, `thread.par_for`, or `thread.par_for_mut` used as a fn value (a call through the value would skip E0802 and E0806). Case `extern`: an `extern \"C\"` export used as a fn value (its convention is C, not Stave's). Case `param-from`: a fn with a parameter `from` clause used as a fn value (fn types carry no clause, and a call through a fn value stores nothing). A `dispatch` arm target is named as a value too: every case but `param-from` (the dispatch has the arm's clauses) applies to it"
 holes = { name = "path" }
 message = "unsafe fn `{name}` cannot become a fn value"
 labels = [{ at = "primary", text = "unsafe fn used as a fn value" }]
@@ -2128,7 +2133,7 @@ fix = { description = "keep one of the two bounds or impls, or advance it throug
 code = "E0909"
 severity = "error"
 area = "generics"
-rule = "explicit call of `Drop.drop` (as `x.drop()`, `Drop.drop(&mut x)`, `S.drop(&mut x)`) or a `Drop` impl method used as a fn value (`let f = S.drop;`): drop runs only automatically, at scope end and when a place is overwritten"
+rule = "explicit call of `Drop.drop` (as `x.drop()`, `Drop.drop(&mut x)`, `S.drop(&mut x)`) or a `Drop` impl method used as a fn value (`let f = S.drop;`) or named as a `dispatch` arm target: drop runs only automatically, at scope end and when a place is overwritten"
 message = "`drop` cannot be called explicitly"
 labels = [{ at = "primary", text = "explicit `drop` call" }]
 fix = { description = "remove the call: the value is dropped when it goes out of scope or is overwritten; to end its life early, move it into `std.mem.drop(x)`" }

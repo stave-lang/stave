@@ -1,0 +1,149 @@
+//~ STDOUT assign_right_side_first.stdout
+// `x = e;` evaluates `e`, drops the value `x` holds, then writes. A right side that moves `x`
+// itself leaves no old value: `x = x` drops nothing and keeps the value, also for a heap value,
+// in parentheses, in a loop and in a fn that returns it. Every other old value is dropped once
+// at the assignment, through a field, an array element and a dereference too, and an old value
+// whose destructor writes through a borrow of something other than the right side runs it.
+import std.env;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+struct D { pub id: u32 }
+
+impl Drop for D {
+    fn drop(&mut self) {
+        let i = self.id;
+        io.print(f"drop {i}\n");
+    }
+}
+
+struct P { pub a: D, pub n: u32 }
+
+view struct W { r: &mut u64, n: u64 }
+
+impl Drop for W {
+    fn drop(&mut self) { *self.r = *self.r + 100; }
+}
+
+fn id(d: D) -> D { return d; }
+
+fn no() -> bool { return env.count() > 100; }
+
+fn self_assign() {
+    let mut x = D.{ id: 1 };
+    x = x;
+    io.print("self\n");
+    x = (x);
+    io.print("paren\n");
+}
+
+fn self_assign_heap() {
+    let mut s = string.String.from_str("0123456789abcdef0123456789abcdef");
+    s = s;
+    s.push_str("!");
+    io.print(s.as_str());
+    io.print("\n");
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1);
+    v.push(2);
+    v = v;
+    v.push(3);
+    let n = v.len();
+    io.print(f"len {n}\n");
+}
+
+fn pass(v0: vec.Vec<u32>) -> vec.Vec<u32> {
+    let mut v = v0;
+    v = v;
+    return v;
+}
+
+fn self_assign_loop() {
+    let mut x = D.{ id: 2 };
+    let mut i: u32 = 0;
+    while i < 3 {
+        x = x;
+        i = i + 1;
+    }
+    io.print("loop\n");
+}
+
+fn other_local() {
+    let mut x = D.{ id: 3 };
+    let y = D.{ id: 4 };
+    x = y;
+    io.print("other\n");
+}
+
+fn through_local() {
+    let mut x = D.{ id: 5 };
+    let t = x;
+    x = t;
+    io.print("through local\n");
+}
+
+fn value_if() {
+    let mut x = D.{ id: 6 };
+    x = if no() then x else x;
+    io.print("value if\n");
+}
+
+fn through_call() {
+    let mut x = D.{ id: 7 };
+    x = id(x);
+    io.print("call\n");
+}
+
+fn part_targets() {
+    let mut p = P.{ a: D.{ id: 8 }, n: 0 };
+    p.a = D.{ id: 9 };
+    let mut a = [D.{ id: 10 }, D.{ id: 11 }];
+    let y = D.{ id: 12 };
+    a[1] = y;
+    let mut z = D.{ id: 13 };
+    let r = &mut z;
+    *r = D.{ id: 14 };
+    io.print("parts\n");
+}
+
+fn old_borrows_other() {
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    {
+        let y = W.{ r: &mut a, n: 1 };
+        let mut x = W.{ r: &mut b, n: 2 };
+        x = y;
+        let k = x.n;
+        io.print(f"other borrow n {k}\n");
+    }
+    io.print(f"a {a} b {b}\n");
+}
+
+fn old_moved_first() {
+    let mut a: u64 = 0;
+    let mut y = W.{ r: &mut a, n: 1 };
+    let mut x = W.{ r: &mut y.n, n: 2 };
+    mem.drop(x);
+    x = y;
+    let k = x.n;
+    io.print(f"moved first n {k}\n");
+}
+
+fn main() -> i32 {
+    self_assign();
+    self_assign_heap();
+    let w = pass(vec.Vec::<u32>.new());
+    let n = w.len();
+    io.print(f"pass {n}\n");
+    self_assign_loop();
+    other_local();
+    through_local();
+    value_if();
+    through_call();
+    part_targets();
+    old_borrows_other();
+    old_moved_first();
+    return 0;
+}

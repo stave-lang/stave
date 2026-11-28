@@ -1931,7 +1931,15 @@ impl<'a, 'b> Builder<'a, 'b> {
                 None
             };
             let rv = self.expr(rhs);
-            let Some(r) = self.operand(rv, rhs) else { return };
+            let Some(mut r) = self.operand(rv, rhs) else { return };
+            if self.tys.needs_drop(lp.ty) && !lp.has_deref() {
+                // the old value's drop below is a statement of its own, and the code reads the
+                // right side before it: a move of a place is taken here, so the drop sees the
+                // place moved (`x = x` leaves no old value) and is a use of the old value
+                // after the move (`x = y` while the old `x` borrows `y` conflicts)
+                let whole = self.span(es);
+                r = self.hold(r, whole);
+            }
             let rv = match old {
                 Some(o) => {
                     let user = self.tb.target(icx.a(op)).cloned();
@@ -1943,9 +1951,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 None => Rvalue::Use(r),
             };
             let span = self.span(lhs);
-            // The value the write replaces is dropped first, after the right side: a use of
-            // what it borrows. Behind a dereference the assignment itself stands for that drop
-            // (it uses the pointer, and the lock check reads it as the drop).
+            // The value the write replaces is dropped after the right side, before the write: a
+            // use of what it borrows. Behind a dereference the assignment itself stands for that
+            // drop (it reads its operands first, uses the pointer, and the lock check reads it as
+            // the drop).
             if self.tys.needs_drop(lp.ty) {
                 if lp.has_deref() {
                     self.note_deep_drop(lp.ty);

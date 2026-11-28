@@ -1,0 +1,75 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+// A call of a dispatch runs its arm without naming it, as a call through a fn value does: a fn
+// that may not be a fn value is no arm target, with the diagnostic of the fn value. Each refusal
+// as an arm, then as a fn value: a `Drop` impl method of the program and of std (E0909), an
+// `unsafe` fn, an `extern "C"` export, a thread fn (E0807). A parameter `from` clause is kept by
+// the dispatch's own signature: an arm with one needs a dispatch with the same clause (E0705).
+import std.arena;
+import std.string;
+import std.thread;
+
+struct D { pub s: string.String }
+
+impl Drop for D {
+    fn drop(&mut self) { }
+}
+
+view struct Pick { best: &u32, count: usize }
+
+unsafe("x is below 10") fn below(x: u32) -> u32 {
+    return x;
+}
+
+extern "C" fn exported(x: u64) -> u64 {
+    return x + 1;
+}
+
+fn put_base(dst: &mut Pick from x, x: &u32) {
+    dst.best = x;
+}
+
+dispatch fn kill(d: &mut D) {
+    _ => D.drop, //~ ERROR E0909
+}
+
+dispatch fn kill_arena(a: &mut arena.Arena) {
+    _ => arena.Arena.drop, //~ ERROR E0909
+}
+
+dispatch fn kill_late(d: &mut D) {
+    avx2 => kill_v3,
+    _ => D.drop, //~ ERROR E0909
+}
+
+fn kill_v3(d: &mut D) needs(avx2) { }
+
+dispatch fn run_below(x: u32) -> u32 {
+    _ => below, //~ ERROR E0807
+}
+
+dispatch fn run_exported(x: u64) -> u64 {
+    _ => exported, //~ ERROR E0807
+}
+
+dispatch fn fan(lo: usize, hi: usize, body: fn(usize)) {
+    _ => thread.par_for, //~ ERROR E0807
+}
+
+dispatch fn put_no_clause(dst: &mut Pick, x: &u32) {
+    _ => put_base, //~ ERROR E0705
+}
+
+fn main() -> i32 {
+    let mut d = D.{ s: string.String.from_str("d") };
+    kill(&mut d);
+    let mut a = arena.Arena.new(4096);
+    kill_arena(&mut a);
+    let f = D.drop; //~ ERROR E0909
+    let g = arena.Arena.drop; //~ ERROR E0909
+    let h = below; //~ ERROR E0807
+    let e = exported; //~ ERROR E0807
+    let p = thread.par_for; //~ ERROR E0807
+    let q = put_base; //~ ERROR E0807
+    return 0;
+}

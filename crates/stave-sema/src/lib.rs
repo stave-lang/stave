@@ -46,6 +46,7 @@ mod dispatch;
 pub mod drops;
 pub mod effects;
 mod ffi;
+mod fnvalue;
 pub mod gates;
 mod inherit;
 pub mod itemcx;

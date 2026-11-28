@@ -159,6 +159,25 @@ fn check_arm(
         out.extend(mk("E0705", Some("dispatch"), &[("target", &found)], at, &roles));
         return;
     }
+    // A call of the dispatch runs the arm without naming it, as a call through a fn value does:
+    // a fn that may not be named as a value is no arm target, but where the dispatch's own
+    // signature keeps what the value would lose (its parameter clauses: `same_shape` below).
+    if let Some(sig) = sigs.fn_sig(t)
+        && let Some(r) =
+            crate::fnvalue::refusals(prog, sigs, t, sig).into_iter().find(|r| !r.kept_by_dispatch())
+    {
+        let path = crate::lower::fn_path(prog, sigs, t);
+        out.extend(r.diag(&path, at));
+        return;
+    }
+    // A rule the compiler keys on a callee's path (the capture checks of `thread.par_for`) sees
+    // a call of the dispatch, never its arm: no fn it knows by path is an arm target, also one
+    // no such rule names, so a rule added for one cannot be skipped through a dispatch.
+    if prog.known.of(t).is_some() {
+        let found = crate::lower::fn_path(prog, sigs, t);
+        out.extend(mk("E0705", Some("known"), &[("target", &found)], at, &roles));
+        return;
+    }
     let Some(ts) = target.filter(|x| x.has_body()).and_then(|_| sigs.fn_sig(t)) else {
         let found = match sigs.fn_sig(t) {
             Some(s) => fn_type_text(prog, tys, s, s.features),

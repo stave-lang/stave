@@ -1,0 +1,21 @@
+//~ BORROWCHECK ok
+// `x = x;` takes the value of `x` and writes it back: nothing is dropped at the assignment, the
+// value stays usable, and the scope end drops it once.
+import std.string;
+import std.vec;
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(7);
+    v = v;
+    v = (v);
+    v.push(8);
+    let mut s = string.String.from_str("0123456789abcdef0123456789abcdef");
+    s = s;
+    s.push_str("!");
+    let got = v.as_slice()[0] + v.as_slice()[1];
+    if got != 15 {
+        return 1;
+    }
+    return 0;
+}

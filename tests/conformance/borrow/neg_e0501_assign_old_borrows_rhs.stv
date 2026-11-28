@@ -1,0 +1,90 @@
+//~ CHECK-ONLY
+// E0501: `x = y;` takes `y` before it drops the value `x` holds, so the move of `y` conflicts
+// with a borrow of `y` that the old value's destructor uses: a bare place on the right as a
+// call on the right, also with a heap value behind the borrow and through a field or a
+// dereference. A self assignment of a moved local is E0502, of a part E0504.
+import std.string;
+
+struct D { pub id: u32 }
+
+impl Drop for D {
+    fn drop(&mut self) { }
+}
+
+struct P { pub a: D, pub n: u32 }
+
+view struct W { r: &mut u64, n: u64 }
+
+impl Drop for W {
+    fn drop(&mut self) { *self.r = 99; }
+}
+
+view struct S { r: &mut string.String, name: string.String }
+
+impl Drop for S {
+    fn drop(&mut self) { *self.r = string.String.from_str("fresh"); }
+}
+
+view struct H { w: W }
+
+fn idw(w: W) -> W from w { return w; }
+
+fn eat(d: D) { }
+
+fn plain() {
+    let mut a: u64 = 1;
+    let mut y = W.{ r: &mut a, n: 7 };
+    let mut x = W.{ r: &mut y.n, n: 0 };
+    x = y; //~ ERROR E0501
+}
+
+fn paren() {
+    let mut a: u64 = 1;
+    let mut y = W.{ r: &mut a, n: 7 };
+    let mut x = W.{ r: &mut y.n, n: 0 };
+    x = (y); //~ ERROR E0501
+}
+
+fn heap() {
+    let mut s = string.String.from_str("s");
+    let mut y = S.{ r: &mut s, name: string.String.from_str("y") };
+    let mut x = S.{ r: &mut y.name, name: string.String.from_str("x") };
+    x = y; //~ ERROR E0501
+}
+
+fn through_call() {
+    let mut a: u64 = 1;
+    let mut y = W.{ r: &mut a, n: 7 };
+    let mut x = W.{ r: &mut y.n, n: 0 };
+    x = idw(y); //~ ERROR E0501
+}
+
+fn field_target() {
+    let mut a: u64 = 1;
+    let mut y = W.{ r: &mut a, n: 7 };
+    let mut h = H.{ w: W.{ r: &mut y.n, n: 0 } };
+    h.w = y; //~ ERROR E0501
+}
+
+fn deref_target() {
+    let mut a: u64 = 1;
+    let mut y = W.{ r: &mut a, n: 7 };
+    let mut x = W.{ r: &mut y.n, n: 0 };
+    let p = &mut x;
+    *p = y; //~ ERROR E0501
+}
+
+fn self_moved() {
+    let mut x = D.{ id: 1 };
+    eat(x);
+    x = x; //~ ERROR E0502
+}
+
+fn self_part() {
+    let mut p = P.{ a: D.{ id: 2 }, n: 0 };
+    p.a = p.a; //~ ERROR E0504
+}
+
+fn main() -> i32 {
+    return 0;
+}

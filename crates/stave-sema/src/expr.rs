@@ -1937,33 +1937,9 @@ impl<'a> Ck<'a> {
         self.coerce_note(n, Coercion::FnItem);
         self.fn_items.push(n);
         self.valued.push((tok, sig.deny, n));
-        if self.is_drop_method(decl) {
-            // a call through the value would run the destructor of a value that is still owned
-            let d = mk("E0909", None, &[], self.icx.node_span(n), &[]);
-            self.report(d);
-        } else if self.prog.decl(decl).is_some_and(|d| d.flags.has(DeclFlags::EXTERN_EXPORT)) {
-            // an export has the C convention, a fn value the Stave one
-            let path = self.prog.decl_path(decl);
-            let d = mk("E0807", Some("extern"), &[("name", &path)], self.icx.node_span(n), &[]);
-            self.report(d);
-        } else if sig.is_unsafe {
-            // E0807: fn types carry no `unsafe` marker, so a call through the value
-            // would skip E0803 (also for `extern` imports, whose calls are unsafe).
-            let path = self.prog.decl_path(decl);
-            let d = mk("E0807", None, &[("name", &path)], self.icx.node_span(n), &[]);
-            self.report(d);
-        } else if crate::threads::is_checked_thread_fn(self.prog, decl) {
-            // a call through the value would skip the capture checks of crate::threads
-            let path = self.prog.decl_path(decl);
-            let d = mk("E0807", Some("thread"), &[("name", &path)], self.icx.node_span(n), &[]);
-            self.report(d);
-        } else if !sig.param_origins.is_empty() {
-            // fn types carry no parameter clause: the caller of the value would not learn
-            // what the fn stores into its `&mut` view arguments. The coercion is never
-            // accepted for a case the templates lack: the code's base shape reports it then
-            let (path, at) = (self.prog.decl_path(decl), self.icx.node_span(n));
-            let d = mk("E0807", Some("param-from"), &[("name", &path)], at, &[])
-                .or_else(|| mk("E0807", None, &[("name", &path)], at, &[]));
+        if let Some(&r) = crate::fnvalue::refusals(self.prog, self.sigs, decl, sig).first() {
+            let path = crate::lower::fn_path(self.prog, self.sigs, decl);
+            let d = r.diag(&path, self.icx.node_span(n));
             self.report(d);
         }
         Ty::T(t)
@@ -3508,15 +3484,7 @@ impl<'a> Ck<'a> {
     }
 
     fn is_drop_method(&self, method: DeclId) -> bool {
-        let drop = self.sigs.lang.drop;
-        let Some(md) = self.prog.decl(method) else { return false };
-        drop.is_some()
-            && (md.parent == drop
-                || self
-                    .sigs
-                    .impl_def(md.parent)
-                    .and_then(|i| i.trait_ref.as_ref())
-                    .is_some_and(|t| t.trait_decl == drop))
+        crate::fnvalue::is_drop_method(self.prog, self.sigs, method)
     }
 
     /// A call of method `m` (as lookup resolved it) with generic args `gargs` (the container's,
