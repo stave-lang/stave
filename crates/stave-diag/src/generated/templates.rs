@@ -4185,7 +4185,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0705",
         severity: Severity::Error,
         area: "features",
-        rule: "dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`",
+        rule: "dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`. Case `known`: the target is a fn the compiler knows by path, whose calls it checks by that path",
         retired: false,
         located: true,
         holes: &[
@@ -4216,6 +4216,19 @@ pub(super) static ENTRIES: &[Entry] = &[
                 ],
                 fix: Some(FixTemplate {
                     description: "name the arms of `{target}` in this dispatch directly, each fn that has the features of its arm",
+                    applicability: Applicability::Placeholder,
+                    edits: &[],
+                }),
+            },
+            Shape {
+                case: "known",
+                message: "dispatch arm names `{target}`, a fn the compiler checks at each call by its path: a call of the dispatch would skip those checks",
+                labels: &[
+                    LabelTemplate { at: "primary", text: "a fn with checks at its calls" },
+                    LabelTemplate { at: "dispatch", text: "this dispatch" },
+                ],
+                fix: Some(FixTemplate {
+                    description: "call `{target}` directly, where its checks see the arguments",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
@@ -4785,7 +4798,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0807",
         severity: Severity::Error,
         area: "threads-unsafe-ffi",
-        rule: "an `unsafe` fn coerced to a fn value (fn types carry no `unsafe` marker, so a call through the value would skip E0803). Case `thread`: `thread.join`, `thread.par_for`, or `thread.par_for_mut` used as a fn value (a call through the value would skip E0802 and E0806). Case `extern`: an `extern \"C\"` export used as a fn value (its convention is C, not Stave's). Case `param-from`: a fn with a parameter `from` clause used as a fn value (fn types carry no clause, and a call through a fn value stores nothing)",
+        rule: "an `unsafe` fn coerced to a fn value (fn types carry no `unsafe` marker, so a call through the value would skip E0803). Case `thread`: `thread.join`, `thread.par_for`, or `thread.par_for_mut` used as a fn value (a call through the value would skip E0802 and E0806). Case `extern`: an `extern \"C\"` export used as a fn value (its convention is C, not Stave's). Case `param-from`: a fn with a parameter `from` clause used as a fn value (fn types carry no clause, and a call through a fn value stores nothing). A `dispatch` arm target is named as a value too: every case but `param-from` (the dispatch has the arm's clauses) applies to it",
         retired: false,
         located: true,
         holes: &[
@@ -5427,7 +5440,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0909",
         severity: Severity::Error,
         area: "generics",
-        rule: "explicit call of `Drop.drop` (as `x.drop()`, `Drop.drop(&mut x)`, `S.drop(&mut x)`) or a `Drop` impl method used as a fn value (`let f = S.drop;`): drop runs only automatically, at scope end and when a place is overwritten",
+        rule: "explicit call of `Drop.drop` (as `x.drop()`, `Drop.drop(&mut x)`, `S.drop(&mut x)`) or a `Drop` impl method used as a fn value (`let f = S.drop;`) or named as a `dispatch` arm target: drop runs only automatically, at scope end and when a place is overwritten",
         retired: false,
         located: true,
         holes: &[],

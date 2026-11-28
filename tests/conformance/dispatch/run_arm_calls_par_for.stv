@@ -1,0 +1,44 @@
+//~ STDOUT run_arm_calls_par_for.stdout
+// An arm target of your own may call `thread.par_for`: the capture checks see that call. A
+// dispatch over plain fns takes a closure that captures by `&mut`.
+import std.atomic;
+import std.io;
+import std.thread;
+
+fn each_plain(lo: usize, hi: usize, body: fn(usize)) {
+    for i in lo..hi { body(i); }
+}
+
+fn each_back(lo: usize, hi: usize, body: fn(usize)) {
+    let mut i = hi;
+    while i > lo {
+        i = i - 1;
+        body(i);
+    }
+}
+
+fn each_back_v3(lo: usize, hi: usize, body: fn(usize)) needs(avx2) {
+    each_back(lo, hi, body);
+}
+
+dispatch fn each(lo: usize, hi: usize, body: fn(usize)) { avx2 => each_back_v3, _ => each_plain, }
+
+fn sum_par(n: usize) -> u64 {
+    let total = atomic.U64.new(0);
+    thread.par_for(0, n, fn(i: usize) { let was = total.fetch_add(i as u64); });
+    return total.load();
+}
+
+fn sum_par_v3(n: usize) -> u64 needs(avx2) {
+    return sum_par(n);
+}
+
+dispatch fn sum_any(n: usize) -> u64 { avx2 => sum_par_v3, _ => sum_par, }
+
+fn main() -> i32 {
+    let mut a: u64 = 0;
+    each(0, 10, fn(i: usize) { a = a + (i as u64); });
+    let c = sum_any(100);
+    io.print(f"{a} {c}\n");
+    return 0;
+}

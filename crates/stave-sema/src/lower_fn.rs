@@ -1591,6 +1591,19 @@ impl<'a> FnCx<'a> {
                 self.write(p, v);
             }
             Some(l) if self.locals[l].drop => {
+                // the right side is read before the old value is dropped: an owner it moved out
+                // holds no old value, and the checks must find it gone too
+                if p.proj.is_empty()
+                    && self.st(l) == Init::Gone
+                    && self.needs_drop(p.ty)
+                    && self.open()
+                    && self.runs(l, key).0 == Runs::Always
+                {
+                    let (point, owner) = key;
+                    let e = format!("an old value the code moved out is dropped: {owner:?} at {point:?}");
+                    self.fail_at(None, e);
+                    return;
+                }
                 self.drop_if_held(l, p, key);
                 self.write(p, v);
                 if p.proj.is_empty() {

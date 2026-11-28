@@ -1,0 +1,22 @@
+//~ BORROWCHECK use-after-referent 10 18
+// `x = y;` while the old `x` holds `&mut y.n` (E0501): the code reads `y`, then drops the old
+// `x`, whose destructor writes through the borrow into the slot `y` was moved out of.
+import std.io;
+
+view struct W { pub n: u32, pub r: &mut u32 }
+
+impl Drop for W {
+    fn drop(&mut self) {
+        *self.r = *self.r + 100;
+    }
+}
+
+fn main() -> i32 {
+    let mut a: u32 = 0;
+    let mut y = W.{ n: 1, r: &mut a };
+    let mut x = W.{ n: 2, r: &mut y.n };
+    x = y;
+    let n = x.n;
+    io.print(f"n = {n}\n");
+    return 0;
+}

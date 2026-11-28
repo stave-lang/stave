@@ -1,0 +1,47 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+// E0705 case `known`: an arm target is no fn the compiler knows by path (`atomic.U64.new`, a
+// method). `thread.par_for` may not be a fn value either, and that check comes first (E0807 case
+// `thread`): a call of the dispatch names the dispatch, so the capture checks of `par_for`
+// (E0802, E0806, E0807) would see neither the closure, nor a fn value passed on, nor the
+// dispatch made a fn value.
+import std.atomic;
+import std.thread;
+
+dispatch fn mk(v: u64) -> atomic.U64 {
+    _ => atomic.U64.new, //~ ERROR E0705
+}
+
+fn serial(lo: usize, hi: usize, body: fn(usize)) {
+    for i in lo..hi { body(i); }
+}
+
+dispatch fn fan(lo: usize, hi: usize, body: fn(usize)) {
+    _ => thread.par_for, //~ ERROR E0807
+}
+
+dispatch fn fan_feature(lo: usize, hi: usize, body: fn(usize)) needs(avx2) {
+    _ => thread.par_for, //~ ERROR E0807
+}
+
+dispatch fn fan_late(lo: usize, hi: usize, body: fn(usize)) {
+    avx2 => serial_v3,
+    _ => thread.par_for, //~ ERROR E0807
+}
+
+fn serial_v3(lo: usize, hi: usize, body: fn(usize)) needs(avx2) {
+    serial(lo, hi, body);
+}
+
+fn relay(n: usize, body: fn(usize)) {
+    fan(0, n, body);
+}
+
+fn main() -> i32 {
+    let mut n: u64 = 0;
+    fan(0, 10, fn(i: usize) { n = n + 1; });
+    fan_late(0, 10, fn(i: usize) { n = n + 1; });
+    let run: fn(usize, usize, fn(usize)) = fan;
+    relay(10, fn(i: usize) { });
+    return 0;
+}
