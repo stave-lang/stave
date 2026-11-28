@@ -1,11 +1,11 @@
-body d16 44 18 ok
+body d16 45 18 ok
 t0 ref mut t1
 t1 adt d7 t2 constparam 1
 t2 param 0
 local l0 param0 15 t0 - - - -
 block b0 return
   18 return const 18
-body d34 32 17 ok
+body d34 33 17 ok
 t0 int s 32
 t1 ref t0
 t2 ref mut t3
@@ -14,7 +14,7 @@ local l0 param0 9 t1 - - - -
 local l1 param1 14 t2 - - - -
 block b0 return
   17 return const 17
-body d36 33 23 ok
+body d36 34 23 ok
 t0 str
 t1 ref t0
 t2 ref mut t4
@@ -33,7 +33,7 @@ block b0 return
   19 activate l2 L0 L1
   19 assign l4 init call[move l2 19, copy l3 17] tok 151 flows - stores[]
   23 return const 23
-body d40 37 13 ok
+body d40 38 13 ok
 t0 str
 t1 ref t0
 t2 ref mut t3
@@ -42,7 +42,7 @@ local l0 param0 5 t2 - - - -
 local l1 param1 10 t1 - - - -
 block b0 return
   13 return const 13
-body d41 34 7 ok
+body d41 35 7 ok
 t0 str
 t1 ref t0
 local l0 param0 4 t1 - - - -
@@ -50,18 +50,18 @@ block b0 return
   7 return const 7
 body d42 17 13 ok
 t0 ref t1
-t1 adt d50
+t1 adt d51
 local l0 param0 4 t0 - - - -
 block b0 return
   10 return copy l0.*:t1 10
 find move 0 2459 l0.*:t1 behind
 body d43 5 5 ok
-t0 adt d50
+t0 adt d51
 local l0 param0 2 t0 - - - -
 block b0 return
   2 drop l0
   5 return const 5
-drop end local 2 d50 always
+drop end local 2 d51 always
 body d44 15 27 ok
 t0 int u 32
 t1 ref t3
@@ -146,11 +146,46 @@ block b7 goto b1
   48 assign l17 init use copy l16 48
   44 assign l4 set use copy l17 48
 loop b1 b6 [b1 b2 b3 b4 b5 b7]
-body d48 6 16 ok
+body d48 22 31 ok
 t0 int u 32
 t1 bool
 t2 ref t3
-t3 adt d50
+t3 param 0
+local l0 param0 4 t3 - - - -
+local l1 param1 7 t0 - - - -
+local l2 temp - t2 29 stmt - -
+local l3 bind 13 t3 - - - guard
+local l4 temp 15 t0 18 guard - -
+local l5 temp 18 t1 18 guard - -
+local l6 bind 13 t3 - - - matched
+loan L0 12 l0 - -
+block b0 branch b1 b3
+block b1 branch b2 b3
+  - assign l2 init ref l0 L0
+  13 assign l3 init use copy l0 13
+  15 assign l4 init use copy l1 15
+  18 assign l5 init pure[copy l4 15, const 17]
+  18 read copy l5 18
+  - read copy l2 -
+block b2 return
+  13 assign l6 init use move l0 13
+  19 return const 19
+  13 drop l6
+  13 dead l6
+  4 drop l0
+block b3 return
+  25 return const 25
+  4 drop l0
+block b4 unreachable
+drop return 731 local 4 any never
+drop return 731 local 13 any always
+drop return 738 local 4 any always
+find guard 0 3082 bind l3
+body d49 6 16 ok
+t0 int u 32
+t1 bool
+t2 ref t3
+t3 adt d51
 local l0 param0 4 t2 - - - -
 local l1 temp 10 t0 14 stmt - -
 local l2 temp 13 t1 14 stmt - -
@@ -158,14 +193,14 @@ block b0 return
   10 assign l1 init use copy l0.*.f0:t0 10
   13 assign l2 init pure[copy l1 10, const 12]
   13 return copy l2 13
-body d49 7 10 ok
-t0 adt d50
+body d50 7 10 ok
+t0 adt d51
 local l0 param0 2 t0 - - - -
 block b0 return
   7 return const 7
   2 drop l0
-drop return 129 local 2 d50 always
-body d52 13 27 ok
+drop return 129 local 2 d51 always
+body d53 13 27 ok
 t0 int u 32
 t1 ref t0
 t2 ref mut t0
@@ -188,7 +223,7 @@ block b0 return
   23 assign l2.f0:- init agg[copy l4 23, move l5 23]
   25 read copy l2 25
   27 return const 27
-body d52.0 13 15 ok
+body d53.0 13 15 ok
 t0 int u 32
 local l0 capture 2 t0 - - - -
 local l1 temp 10 t0 13 stmt - -
@@ -202,7 +237,7 @@ block b0 return
   9 assign l4 init use copy l3 9
   9 dead l4
   15 return const 15
-body d52.1 13 23 ok
+body d53.1 13 23 ok
 t0 int u 32
 t1 ref mut t0
 local l0 capture 2 t0 - - - -
@@ -210,7 +245,7 @@ local l1 capture 7 t1 - - - capture-mut
 block b0 return
   17 assign l1.*m:t0 set use copy l0 19
   23 return const 23
-body d54 9 16 ok
+body d55 9 16 ok
 t0 int u 32
 t1 ref t3
 t2 ref mut t3
@@ -230,14 +265,14 @@ block b0 return
   13 activate l1 L0 L2
   13 assign l4 init call[move l1 13, copy l3 11] tok 167 flows - stores[]
   13 return copy l4 13
-body d55 11 45 ok
+body d56 11 45 ok
 t0 int u 32
 t1 bool
 t2 ref t5
 t3 ref t6
 t4 tuple
 t5 adt d21 t6
-t6 adt d50
+t6 adt d51
 local l0 param0 5 t5 - - - -
 local l1 temp - t2 43 stmt - -
 local l2 bind 11 t6 - - - guard
@@ -280,15 +315,15 @@ block b4 return
   5 drop l0
 block b5 unreachable
 drop return 276 local 5 d21 never
-drop return 276 local 11 d50 never
+drop return 276 local 11 d51 never
 drop return 288 local 5 d21 never
-drop return 288 local 29 d50 always
+drop return 288 local 29 d51 always
 drop return 299 local 5 d21 always
-body d56 18 30 ok
+body d57 18 30 ok
 t0 int u 32
 t1 bool
 t2 ref t0
-t3 adt d50
+t3 adt d51
 local l0 param0 2 t0 - - - -
 local l1 param1 5 t3 - - - -
 local l2 temp - t2 28 stmt - -
@@ -309,22 +344,22 @@ block b3 return
   24 return const 24
   5 drop l1
 block b4 unreachable
-drop return 582 local 5 d50 never
-drop return 589 local 5 d50 flag
+drop return 582 local 5 d51 never
+drop return 589 local 5 d51 flag
 find guard 0 2557 move l1
-body d57 20 6 error
-body d58 8 13 ok
+body d58 20 6 error
+body d59 8 13 ok
 t0 int u 32
-t1 adt d50
+t1 adt d51
 local l0 param0 2 t0 - - - -
 local l1 temp 10 t1 11 stmt 144:149 -
 block b0 return
   10 assign l1 init agg[copy l0 8]
   10 return move l1 10
-body d59 16 37 ok
+body d60 16 37 ok
 t0 int u 32
 t1 bool
-t2 adt d50
+t2 adt d51
 local l0 param0 2 t0 - - - -
 local l1 temp 11 t2 12 stmt 510:513 -
 local l2 bind 7 t2 - - - mut
@@ -352,11 +387,11 @@ block b2 return
   23 assign l2 set use move l8 30
   34 return copy l2.f0:t0 34
   7 drop l2
-drop end local 7 d50 -
-drop return 520 local 7 d50 always
-drop return 535 local 7 d50 always
-drop assign 23 old d50 always holder local 7
-body d60 12 34 ok
+drop end local 7 d51 -
+drop return 520 local 7 d51 always
+drop return 535 local 7 d51 always
+drop assign 23 old d51 always holder local 7
+body d61 12 34 ok
 t0 int u 32
 t1 bool
 t2 ref mut t3
@@ -392,7 +427,7 @@ block b0 return
   26 assign l12 init pure[copy l9 17, copy l11 25]
   26 read copy l12 26
   31 return copy l8 31
-body d61 21 60 ok
+body d62 21 60 ok
 t0 int u 32
 t1 int s 32
 t2 ref mut t0
@@ -400,7 +435,7 @@ t3 ref mut t6
 t4 tuple
 t5 adt d21 t7
 t6 adt d45
-t7 adt d50
+t7 adt d51
 local l0 temp 7 t6 8 stmt 632:637 -
 local l1 bind 3 t6 - - - mut
 local l2 temp 12 t0 13 stmt - -
@@ -459,9 +494,9 @@ block b0 return
   22 assign l23 init use copy l22 22
   57 assign l24 init pure[copy l23 54]
   57 return copy l24 57
-body d62 19 9 ok
+body d63 19 9 ok
 t0 int u 32
-t1 adt d50
+t1 adt d51
 local l0 temp 3 t1 7 stmt 600:603 -
 block b0 return
   3 assign l0 init call[const 1] tok 601 flows - stores[]
@@ -469,9 +504,9 @@ block b0 return
   3 drop l0
   3 dead l0
   9 return const 9
-drop end temp 7 600:603 d50 always
+drop end temp 7 600:603 d51 always
 find temp-write 0 2695
-body d63 14 56 ok
+body d64 14 56 ok
 t0 int u 32
 t1 ref t0
 t2 ref t4
@@ -503,7 +538,7 @@ block b0 return
   53 assign l9 init use copy l8 53
   53 assign l10 init call[copy l9 53, const 51] tok 452 flows - stores[]
   53 return copy l10 53
-body d63.0 14 48 ok
+body d64.0 14 48 ok
 t0 int u 32
 t1 fntype t0 -> t0
 local l0 param0 15 t0 - - - -
@@ -532,7 +567,7 @@ block b0 return
   45 assign l11 init pure[copy l10 43, copy l1 44]
   45 assign l12 init use copy l11 45
   45 return copy l12 45
-body d63.1 14 31 ok
+body d64.1 14 31 ok
 t0 int u 32
 local l0 param0 22 t0 - - - -
 local l1 temp 26 t0 29 stmt - -
@@ -543,13 +578,13 @@ block b0 return
   28 assign l2 init pure[copy l1 26, copy l0 27]
   28 assign l3 init use copy l2 28
   28 return copy l3 28
-body d65 1 8 ok
+body d66 1 8 ok
 t0 ref mut t1
-t1 adt d50
+t1 adt d51
 local l0 param0 5 t0 - - - -
 block b0 return
   8 return const 8
-body d67 3 24 ok
+body d68 3 24 ok
 t0 int u 32
 t1 ref mut t2
 t2 adt d45
@@ -564,7 +599,7 @@ block b0 return
   17 assign l4 init use copy l3 17
   12 assign l0.*m.f0:t0 set use copy l4 17
   21 return copy l0.*m.f0:t0 21
-body d68 3 35 ok
+body d69 3 35 ok
 t0 int u 32
 t1 ref t2
 t2 adt d45
