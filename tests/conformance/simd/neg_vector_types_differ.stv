@@ -1,0 +1,22 @@
+//~ CHECK-ONLY
+// E0603: the vector operands of an operator, a comparison, or a mask `select` have one type:
+// lane type and lane count both match.
+fn lane_types(a: i32x4, b: u32x4) -> i32x4 {
+    return a +% b; //~ ERROR E0603
+}
+
+fn lane_counts(a: u16x8, b: u16x4) -> u16x8 {
+    return a & b; //~ ERROR E0603
+}
+
+fn comparison(a: f32x4, b: f64x2) {
+    let m = a < b; //~ ERROR E0603
+}
+
+fn selection(m: mask32x4, a: f32x4, b: i32x4) -> f32x4 {
+    return m.select(a, b); //~ ERROR E0603
+}
+
+fn main() -> i32 {
+    return 0;
+}
