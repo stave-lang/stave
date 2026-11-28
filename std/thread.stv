@@ -6,11 +6,11 @@
 //   par_for(lo, hi, body)   body(i) for i in lo..hi on cpu_count() workers (this thread is one),
 //                           in unspecified order; returns when all calls have returned.
 //   par_for_mut(xs, body)   body(i, &mut xs[i]) for every index, each element borrowed by one call.
-// CPU backend: one worker per CPU in the sched_getaffinity mask (runtime.thread.cpu_count), no
-// flag or variable. Workers claim index chunks from one atomic counter. Threads are created per
-// call (runtime.thread: clone3 + guard page + altstack; the stack sized from the compiler's
-// bound for the closure it runs) and joined before the call returns, so a body may borrow the
-// caller's stack.
+// CPU backend: one worker per CPU in the sched_getaffinity mask, at most the cgroup v2 CPU quota
+// rounded up (runtime.thread.cpu_count), no flag or variable. Workers claim index chunks from one
+// atomic counter. Threads are created per call (runtime.thread: clone3 + guard page + altstack;
+// the stack sized from the compiler's bound for the closure it runs) and joined before the call
+// returns, so a body may borrow the caller's stack.
 // Error traces (runtime.errtrace) are per task: each `join` arm and each body call starts with an
 // empty trace, and the caller's trace is the same after the call as before it, on every target
 // (the caller runs `a` and one par_for worker itself; the IR interpreter runs every other body
@@ -34,7 +34,8 @@ pub fn join<A: core.Send, B: core.Send>(a: fn() -> A, b: fn() -> B) -> (A, B) {
     return (ra, rb.unwrap());
 }
 
-// The number of workers par_for uses: CPUs in the affinity mask.
+// The number of workers par_for uses: CPUs in the affinity mask, at most the cgroup CPU quota.
+// It opens and reads the cgroup files (once: the count is cached), so it has the `block` effect.
 pub fn workers() -> usize {
     return rt.cpu_count();
 }

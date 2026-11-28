@@ -49,6 +49,7 @@ pub const SYS_CLONE: usize = 34;
 pub const SYS_EXIT: usize = 35;
 
 // ---- Linux ABI constants (identical on x86-64 and AArch64) ----
+pub const EPERM: isize = 1;
 pub const ENOENT: isize = 2;
 pub const EINTR: isize = 4;
 pub const EACCES: isize = 13;
@@ -267,22 +268,31 @@ fn futex(uaddr: *mut u32, op: i32, val: u32, timeout: usize, uaddr2: usize, val3
     return unsafe("uaddr, and uaddr2 and timeout where op uses them, are valid for op (this fn's obligation)") sys.sc6(SYS_FUTEX, uaddr as usize, op as% usize, val as usize, timeout, uaddr2, val3 as usize);
 }
 
+// FUTEX_WAIT | FUTEX_PRIVATE on uaddr while it holds val, without a timeout. It calls the kernel
+// by number (arch.sys.futex_wait), so nothing on its path traps: runtime.panic.begin waits here.
+pub unsafe("uaddr is a u32 word that stays mapped while the call waits")
+fn futex_wait(uaddr: *mut u32, val: u32) -> isize {
+    return unsafe("uaddr is a u32 word mapped while the call waits (this fn's obligation); the op is FUTEX_WAIT | FUTEX_PRIVATE") sys.futex_wait(uaddr as usize, (FUTEX_WAIT | FUTEX_PRIVATE) as% usize, val as usize);
+}
+
 pub unsafe("mask..mask+len is writable")
 fn sched_getaffinity(pid: i32, len: usize, mask: *mut u8) -> isize {
     return unsafe("sched_getaffinity writes at most len bytes at mask, writable (this fn's obligation)") sys.sc3(SYS_SCHED_GETAFFINITY, pid as% usize, len, mut_arg(mask));
 }
 
 // A thread running runtime.thread.entry(arg) on the stack [stack, stack + size): clone3, or
-// `clone` where clone3 is missing (ENOSYS: older kernels, qemu-user). `tid` receives the
-// thread's id and is cleared (with a futex wake) when it exits; `tls` is its thread pointer (a
-// runtime.state Block). Returns the id or -errno.
+// `clone` where clone3 is missing (ENOSYS: older kernels, qemu-user) or refused (EPERM: a seccomp
+// policy that predates clone3; the flags need no privilege, and where threads are forbidden
+// `clone` fails too and its error is returned). `tid` receives the thread's id and is cleared
+// (with a futex wake) when it exits; `tls` is its thread pointer (a runtime.state Block).
+// Returns the id or -errno.
 pub unsafe("stack..stack+size is a fresh 16-byte aligned stack used by nothing else; tid is a u32 word and tls a runtime.state Block that outlive the thread; arg is what runtime.thread.entry expects")
 fn spawn_thread(stack: usize, size: usize, tid: *mut u32, tls: usize, arg: usize) -> isize {
     let t = tid as usize;
     let args: [u64; 8] = [CLONE_THREAD_FLAGS, 0, t as u64, t as u64, 0, stack as u64, size as u64, tls as u64];
     let ap = &args as *const [u64; 8] as usize;
     let r = unsafe("args is the local clone_args (VER0, 64 bytes) that lives through the call, naming the fresh stack [stack, stack + size) of this fn's obligation; arg is the record entry expects") sys.clone3_thread(ap, CLONE_ARGS_SIZE, arg);
-    if r != -ENOSYS { return r; }
+    if r != -ENOSYS && r != -EPERM { return r; }
     return unsafe("stack + size is the 16-byte aligned top of the fresh stack, t the tid word for ptid and ctid, tls the block, all of this fn's obligation") sys.clone_thread(CLONE_THREAD_FLAGS as usize, stack + size, t, t, tls, arg);
 }
 

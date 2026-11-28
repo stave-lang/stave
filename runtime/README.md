@@ -16,7 +16,7 @@ Option, Result, or std traits (only the built-in type names and `size_of`/`align
 | `runtime.state` | `state.stv` | the process-wide state block, one `static mut`; allocator lock, thread registry; the per-thread `Block` behind the thread pointer (`block()`: thread id, user site, error trace) |
 | `runtime.errtrace` | `errtrace.stv` | the calling thread's error trace in its `state.Block`: `restart`, `push` (the compiler's hooks of `Result.Err(..)` and `?`), `clear`, `save` / `restore` (a `Trace` copy), all trap-free |
 | `runtime.atomic` | `atomic.stv` | CPU atomic intrinsics (load/xchg/add/cas u32/u64) and a three-state futex lock |
-| `runtime.thread` | `thread.stv` | threads: mapping = guard + stack + altstack + record, clone3 (clone if ENOSYS), futex join on CLEARTID, ids, registry; `scope_spawn`/`scope_join` for `scope { spawn { } }`; `start`/`join`/`cpu_count` for std.thread |
+| `runtime.thread` | `thread.stv` | threads: mapping = guard + stack + altstack + record, clone3 (clone if ENOSYS or EPERM), futex join on CLEARTID, ids, registry; `scope_spawn`/`scope_join` for `scope { spawn { } }`; `start`/`join`/`cpu_count` for std.thread |
 | `runtime.config` | `config.stv` | per-binary settings (`[run] stack`) |
 | `runtime.cpu` | `cpu.stv` | feature word (contracts/intrinsics.md "CPU feature detection"): `detect()` probes (through `arch.cpu`) and closes under implication; `init()` checks it against the target baseline (`cpu_baseline()`; UnsupportedCpu), applies `STAVE_CPU` and `STAVE_DISPATCH_TRACE`, and stores it once in `WORD`, a `static mut` (start code, through the `cpu_init` intrinsic, only in programs that read the word, a dispatch body or `features()`, or whose baseline is above the arch's lowest); dispatch bodies load `WORD` directly, `features()` returns it, `trace(line)` writes a dispatch trace line |
 | `runtime_x86_64.cpu`, `runtime_aarch64.cpu` | `{x86_64,aarch64}/cpu.stv` | `probe(hwcap, hwcap2)`: raw feature bits from CPUID + XCR0 (x86-64) or AT_HWCAP/AT_HWCAP2 (AArch64); imported only by `runtime.cpu` |
@@ -156,7 +156,7 @@ and `realloc` as roots; std's calls still go to `runtime.alloc`.
 - **Threads**: main runs on the start thread, switched onto its own mmap'd stack by
   `call_on_stack` (id 0, not in the registry). Other threads: runtime/thread.stv header. The
   allocator's shared lists are guarded by one futex lock (`state.alloc_lock`); `panicking` is
-  process-wide (a second concurrent panic waits for the first report's exit). Each thread's id,
+  process-wide (a second concurrent panic sleeps until the first report's exit). Each thread's id,
   user site, and error trace are in its own `state.Block`, found through the thread pointer
   (contracts/intrinsics.md "Thread pointer"): main's in `STATE`, set first by `start.entry`; a
   thread's in its record page, set by `CLONE_SETTLS`. If a thread cannot be created (no memory, the

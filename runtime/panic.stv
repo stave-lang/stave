@@ -180,7 +180,7 @@ impl Line {
 
 // &str -> its UTF-8 bytes. ASSUMPTION (runtime/README.md): `&str` and `&[u8]` share the
 // (data, len) representation. std.mem.str_bytes is the std copy of this helper.
-fn str_bytes(s: &str) -> &[u8] from s {
+pub fn str_bytes(s: &str) -> &[u8] from s {
     return unsafe("&str and &[u8] are both (data pointer, byte length); str holds UTF-8 bytes") *(&s as *const &str as *const &[u8]);
 }
 
@@ -245,15 +245,21 @@ pub fn site_row(site: u32) -> usize {
 // handler) exits 101 at once, without a second report; a panic in another thread meanwhile
 // waits for the first report's exit_group. Nothing begin calls traps (the compiler's stack bound
 // checks it), so a trap during a report ends here, one frame chain deep.
+// The owner is the full u64 id + 1: ids are never reused, so no thread's word is 0 or another
+// live thread's.
 fn begin() {
     let st = state.get();
-    let me = (thread_id() +% 1) as% u32;
-    let w = unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).panicking as *mut u32;
-    let prev = unsafe("w is the panicking word of the state block") atomic.cas_u32(w, 0, me);
+    let me = thread_id() +% 1;
+    let w = unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).panicking as *mut u64;
+    let prev = unsafe("w is the panicking word of the state block, 8-byte aligned") atomic.cas_u64(w, 0, me);
     if prev == 0 { return; }
     if prev == me { os.exit_group(EXIT_PANIC); }
+    // The first report always ends in exit_group and nothing wakes this thread: it sleeps on a
+    // word of its own stack that stays 0, until the process exits. The loop covers EINTR and
+    // spurious returns. os.futex_wait, not os.futex: the latter's syscall-table lookup may trap.
+    let mut z: u32 = 0;
     loop {
-        let r = os.sched_yield();
+        let r = unsafe("z is a u32 on this thread's stack that lives as long as the loop, which never ends") os.futex_wait(&mut z as *mut u32, 0);
     }
 }
 
@@ -485,9 +491,9 @@ fn on_signal(sig: usize, info: usize, uctx: usize) -> never {
     // A fault while this thread reports (its report overran the report stack into the guard,
     // or any other): the report cannot finish, and a second one would start over.
     let st = state.get();
-    let w = unsafe("st is runtime.state.STATE; only the field address is taken") &(*st).panicking as *const u32;
-    let p = unsafe("w is the panicking word of the state block") atomic.load_u32(w);
-    if p == (thread_id() +% 1) as% u32 { os.exit_group(EXIT_PANIC); }
+    let w = unsafe("st is runtime.state.STATE; only the field address is taken") &(*st).panicking as *const u64;
+    let p = unsafe("w is the panicking word of the state block, 8-byte aligned") atomic.load_u64(w);
+    if p == thread_id() +% 1 { os.exit_group(EXIT_PANIC); }
     // siginfo_t.si_addr is at offset 16 on x86-64 and AArch64
     let addr = unsafe("info is the kernel's siginfo_t") ld64(info + 16) as usize;
     if sig == (os.SIGSEGV as% usize) && in_guard(addr) {
