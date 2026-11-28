@@ -1,0 +1,28 @@
+// `mir` (contracts/stage-gates.md): one section per body the borrow checker builds a CFG for, by
+// decl D. stage1 builds no CFG yet, so each section is its header alone with the state `?`
+// (unknown), `body d<D> I N ?`: I the item, N its `FnDecl` node. A `?` section stands for the
+// body's closure and `spawn` bodies too, so they have none of their own. stage0 never prints `?`;
+// the gate counts these sections instead of comparing them.
+import ast;
+import decls;
+import sigs;
+import text;
+import typeck;
+import std.mem;
+import std.vec;
+
+pub fn mir_txt(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x86: bool) -> vec.Vec<u8> {
+    let n = ds.decls();
+    let mut buf = vec.Vec::<u8>.new();
+    for d in 0..n {
+        if !typeck.is_cfg_body(sg, ds, tree, d, x86) { continue; }
+        buf.extend_from_slice(mem.str_bytes("body d"));
+        text.push_u32(&mut buf, d as% u32);
+        buf.push(32);
+        text.push_u32(&mut buf, ds.item.as_slice()[d]);
+        buf.push(32);
+        text.push_u32(&mut buf, ds.node.as_slice()[d]);
+        buf.extend_from_slice(mem.str_bytes(" ?\n"));
+    }
+    return buf;
+}

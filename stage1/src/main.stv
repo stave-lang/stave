@@ -3,7 +3,7 @@
 // it keeps on the GPU.
 //
 // Command line (a subset of stage0's): `stage1 build|check [PATH]
-// [--dump=tokens,items,ast,strings,names,sigs,kinds,types,diags --dump-dir DIR] [--diagnostics human|json]
+// [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags --dump-dir DIR] [--diagnostics human|json]
 // [--target T] [-o OUT]`, `stage1 ir check|fmt FILE`, and
 // `stage1 ir opt --dump=inline [--limit NAME=N]... FILE` (`ir_cmd`). PATH (default `.`) is a
 // `.stv` file or a package directory; the build
@@ -26,6 +26,7 @@ import diag_out;
 import diag_syn;
 import diag_tc;
 import dump;
+import dump_mir;
 import files;
 import holds;
 import intern;
@@ -73,6 +74,7 @@ struct Cli {
     want_sigs: bool,
     want_kinds: bool,
     want_types: bool,
+    want_mir: bool,
     want_diags: bool,
 }
 
@@ -94,7 +96,7 @@ fn split_flag(a: &string.String) -> (string.String, Option<string.String>) {
 
 fn parse_args(cli: &mut Cli) -> Result<(), string.String> {
     let n = env.count();
-    if n < 2 { return Result.Err(string.String.from_str("usage: stage1 build|check [PATH] [--dump=tokens,items,ast,strings,names,sigs,kinds,types,diags --dump-dir DIR]")); }
+    if n < 2 { return Result.Err(string.String.from_str("usage: stage1 build|check [PATH] [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags --dump-dir DIR]")); }
     let cmd = arg(1);
     if !text.eq_str(cmd.as_bytes(), "build") && !text.eq_str(cmd.as_bytes(), "check") {
         return Result.Err(f"unknown command `{cmd}` (stage1 runs build and check)");
@@ -162,6 +164,8 @@ fn parse_args(cli: &mut Cli) -> Result<(), string.String> {
                 cli.want_kinds = true;
             } else if text.eq_str(st.as_bytes(), "types") {
                 cli.want_types = true;
+            } else if text.eq_str(st.as_bytes(), "mir") {
+                cli.want_mir = true;
             } else if text.eq_str(st.as_bytes(), "diags") {
                 cli.want_diags = true;
             } else if d.len() > 0 {
@@ -258,7 +262,7 @@ fn root_dir(root: &str) -> string.String {
 
 fn main() -> i32 {
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "ir") { return ir_cmd.run(); }
-    let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_diags: false };
+    let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_diags: false };
     match parse_args(&mut cli) {
         Result.Ok(_) => {}
         Result.Err(m) => { return usage(m.as_str()); }
@@ -397,6 +401,13 @@ fn main() -> i32 {
                 }
                 Option.None => {}
             }
+        }
+        // written when the body checker ran, as stage0 writes it when its borrow checker ran
+        if cli.want_mir && tc.is_some() {
+            let x86 = target.alias.as_bytes()[0] == 120;
+            let out = dump_mir.mir_txt(&sg, &ds, &tree, x86);
+            let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
+            if code != EXIT_OK { return code; }
         }
         if cli.want_diags {
             let out = dump.diags(&d, rows.as_slice(), &ft, &set);
