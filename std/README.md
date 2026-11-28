@@ -97,8 +97,8 @@ it: `let s = f"..";` (a `String`), then pass `&s`.
 - `needs_drop::<T>()` (built-in, a constant per instance): `Vec.truncate` / `clear` / drop
   loop over the elements only when it is true; an `if` on it compiles the taken arm only.
 - Raw pointers: `*p = v` drops the old pointee (a place assignment); `p.write(v)`
-  stores without dropping (Vec fills uninitialized slots with it); `p.read()` moves the pointee
-  out bitwise (Vec `pop`, `clear`). Both are unsafe.
+  stores without dropping (Vec fills uninitialized slots with it); `p.read()` copies the pointee
+  out bitwise, a move unless its type is Copy (Vec `pop`, `clear`). Both are unsafe.
 - `Drop` runs at scope end and on overwrite, never explicitly (E0909); `mem.drop(x)`
   ends a value's life early.
 - `-> never`: `runtime.panic.trap`/`trap_msg`/`abort` and `runtime.os.exit_group`

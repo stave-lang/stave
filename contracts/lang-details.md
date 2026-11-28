@@ -579,11 +579,23 @@ and fn ABI are unchanged, and it has no effect (`without`).
 
 - Slice methods of `std.slice` are SIMD inside: regular code, explicit SIMD stays in std, no
   auto-vectorization cliffs.
-- Borrow rules are free optimizer facts. Planned: release builds treat `&mut T` as noalias and
-  `&T` (T `Frozen`) as read-only; no release pass uses either yet. One fact is used today, in
-  every build: the removal of checks (bounds and contract checks) reads an int field behind a
-  `&` param (T not `UnsafeCell`) as fixed while the fn runs (soundness.md "Removed checks: the
-  first failure").
+- Borrow rules are free optimizer facts, as far as the aliasing rule goes: a pass may assume
+  the seven facts of borrow-model.md "What a pass may assume" and no other rule of the borrow
+  model, which stays the definition of undefined behaviour. The rule is shallow and per byte:
+  the bytes a param points at, by its type (for a `&`, outside `UnsafeCell`); not whether the
+  type is `Frozen`, and not what those bytes point to in turn (the buffer of a `&vec.Vec<T>`
+  param is not covered, its pointer and length are). So each fact can be read off the IR and
+  checked on one execution. A reference param must point to live memory of its full size whether the fn
+  uses it or not: a load the fn does not make may then be added. No release pass uses a fact
+  yet. One is used today, in every build: the removal of checks (bounds and contract checks)
+  reads an int field behind a `&` param (T not `UnsafeCell`) as fixed while the fn runs
+  (soundness.md "Removed checks: the first failure").
+- A trap never returns to the program: no handler, no unwinding, no drop, no hook that reads
+  the program's memory. So on a CPU target the trapping thread reads no memory after a trap,
+  and the other threads read only what they could read before it; a release pass may delay a
+  store past a trap, or drop it, when only the running fn can reach the bytes
+  (soundness.md "Memory facts"). GPU kernels are excluded: the host reads the buffers after a
+  failed check.
 
 ## §3 Unspecified results
 

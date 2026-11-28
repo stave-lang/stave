@@ -32,8 +32,11 @@ connection, started with `--stdio`.
   `50%` of free device memory), so the daemon never takes the `gpu-sm86` default of 90%. The shim
   resolves it before launch. The daemon reads the resolved cap from the runtime config
   (`RuntimeConfig.heap_max`) and free memory through the `mem_info` service (opcode 24) for E1301,
-  `HelloOk`, and `StatusOk`. An evicted session's memory is returned through the non-blocking
-  release path (opcode 31), so other sessions keep running. Run `stave daemon stop` before GPU benchmarks.
+  `HelloOk`, and `StatusOk`. Evicting a session frees its memory to the daemon's device heap,
+  where later builds reuse it; other sessions keep running. Free chunks go back to the driver only
+  through `heap_release` (opcode 31, [host-channel.md](host-channel.md)), which the runtime does
+  not send until it is validated there. Until then the heap does not shrink while the daemon runs.
+  Run `stave daemon stop` before GPU benchmarks.
 - One daemon per user per GPU. Concurrent requests are serialized per session and may overlap
   across sessions, if device memory allows. Two builds at the same time both stay correct,
   because sessions share no mutable state.
@@ -49,7 +52,7 @@ connection, started with `--stdio`.
 | `Fail` | daemon → client | `exit: 3`, `report` (device panic report, [gpu-program.md](gpu-program.md) "Exit status"). No partial artifact is ever written. Sent by the shim's panic sink (below) |
 | `Status` | client → daemon | — |
 | `StatusOk` | daemon → client | `build_id`, `device`, `heap_max`, `heap_used`, `sessions`, `idle_s`, `gpu_mem`, `idle_exit` (the values the daemon started with) |
-| `Evict` | client → daemon | `root`. Drops every session of that root (memory through the non-blocking release path); answered with `Done{exit: 0, summary: "evicted <n> sessions"}` |
+| `Evict` | client → daemon | `root`. Drops every session of that root (memory: "Memory" above); answered with `Done{exit: 0, summary: "evicted <n> sessions"}` |
 | `Shutdown` | client → daemon | — |
 
 While stage1 implements no stage yet, `Build` is answered with

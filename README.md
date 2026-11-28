@@ -5,11 +5,11 @@ lifetimes. Compiles to static ELF for x86-64 and AArch64 Linux; a PTX backend fo
 designed. Goal: whole programs, and the compiler itself, run on the GPU.
 
 **Status: pre-alpha, an experiment.** Not for production use. The stage0 compiler (Rust) builds and
-runs programs on x86-64 and AArch64: front end, borrow checker, views, closures, threads, debug code
-generation. SIMD code is only partly type-checked; vector code is generated for x86-64
-(SSE4.2 and AVX2 levels) and AArch64 (Advanced SIMD). The optimizer is not started. GPU support is design
-only. Parts of `contracts/` and `LANG.md` describe designed but unbuilt things (the GPU runtime,
-optimizer rules, planned diagnostics); they say so where they do.
+runs programs on x86-64 and AArch64: front end, borrow checker, views, closures, threads, debug and
+release code generation. SIMD code is only partly type-checked; vector code is generated for x86-64
+(SSE4.2 and AVX2 levels) and AArch64 (Advanced SIMD). `--release` optimizes little. GPU support is
+design only. Parts of `contracts/` and `LANG.md` describe designed but unbuilt things (the GPU
+runtime, optimizer rules, planned diagnostics); they say so where they do.
 
 ## Goals
 
@@ -23,10 +23,10 @@ optimizer rules, planned diagnostics); they say so where they do.
 - **The GPU as a runtime target.** Whole programs run on the GPU, not only kernels: heap,
   recursion, function values, and I/O through a thin host shim. First target: PTX for NVIDIA.
   *Status: design.*
-- **The GPU as a compilation backend.** The stage1 compiler is to be written in Stave as a
-  data-parallel program and run on the GPU itself; stage0 stays as the bootstrap and the reference
-  it is checked against. This already constrains the language: syntax and data model must be
-  parallel-parseable. *Status: design.*
+- **The GPU as a compilation backend.** The stage1 compiler, written in Stave as a data-parallel
+  program, is to run on the GPU itself; stage0 stays as the bootstrap and the reference it is
+  checked against. This already constrains the language: syntax and data model must be
+  parallel-parseable. *Status: stage1 is partly written and runs on the CPU.*
 - **Safe and small.** Memory safety without lifetime annotations, and a reference short enough
   for a coding agent to load whole (`LANG.md`).
 
@@ -47,8 +47,8 @@ The full list, with examples and rewrites, is in
 ## Roadmap
 
 In order: checker soundness (adversarial testing, fuzzing) → the rest of vector code generation
-(CPU dispatch) and a release back end → GPU kernels → whole programs on the GPU → the
-compiler on the GPU.
+and an optimizing release back end → GPU kernels → whole programs on the GPU → the compiler on the
+GPU.
 
 ## Benchmark
 
@@ -190,7 +190,8 @@ tools/ci-step/run.sh check                           # fmt, clippy, tests, gener
 - `LANG.md`: language reference. `contracts/`: grammar, diagnostic registry, file formats.
 - `crates/`: stage0, the compiler in Rust (bootstrap and reference). `crates/stave-opt` holds the IR
   passes and the register assignment of `--release`. `std/`, `runtime/`: Stave sources.
-- `stage1/`: the planned compiler written in Stave; only generated tables so far, no compiler yet.
+- `stage1/`: the compiler written in Stave, unfinished. It parses, resolves and type-checks (not yet
+  every diagnostic) and optimizes IR text; it has no borrow checker and generates no machine code.
 - `tests/conformance/`: language conformance suite. `fuzz/`: cargo-fuzz targets for the front end.
   `tools/`: generators and CI steps.
 

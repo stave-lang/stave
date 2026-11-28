@@ -10,7 +10,15 @@ A *violation* is an event a rule below forbids. Safe code never reaches one. In 
 it is undefined behaviour (the reference cases of the closed list of `LANG.md` §3 are these
 rules). An event no rule forbids is allowed. Only uses count: a
 reference that is never used again conflicts with nothing, except a param while its fn runs
-(M23).
+(M15, M23) and a source of a lane loop while the loop runs (M25).
+
+This text is the whole definition of the reference cases of undefined behaviour. A compiler
+pass may assume much less: the facts O1 to O7 of "What a pass may assume", and no other rule of
+this file. A rule that no tool checks yet says so: "Not enforced yet" lists them.
+LANG.md §3 and "Obligations of `unsafe` code" state the rules in plain words and ask for a
+little more in places (a pointee made of atomics may be freed under a `&` param, M23;
+arithmetic may leave an allocation and come back, M20). Where the two differ, the events of
+this file decide.
 
 ## State
 
@@ -22,9 +30,15 @@ reference that is never used again conflicts with nothing, except a param while 
 | temporary | at each evaluation of its expression | the end of its statement (after its drop when its type has drop glue), also on a `break`, `continue`, `return`, or `?` that leaves the statement; frame exit |
 | heap block | `try_alloc` or `try_realloc` returns it | `free`; a `try_realloc` of it that succeeds, also when the address stays (the new block takes the old bytes with their tags and initialization) |
 | `static`, string literal data | program start | never |
+| OS memory: a mapping the kernel made (the result of `mmap`; the initial stack with the argument, environment, and auxiliary vectors; a signal frame) | when the kernel makes it | `munmap`; the return of the signal handler; never for the initial stack |
 
 A `let` that runs again (a loop) begins a new allocation, whatever its address. Two expressions
-never share a temporary. A fn value is not an allocation (M18).
+never share a temporary. A fn value is not an allocation (M18). Two allocations that are live at
+one time share no byte, with one exception: a heap block, and a local or temporary of a thread
+whose stack is a mapping, lie inside OS memory. While such an allocation is live, its bytes
+belong to it and not to the mapping; the mapping is the bytes around them. OS memory is
+*exposed* from its begin (M20): the address the kernel gives for it is an untagged word. Its
+root is `Active`, or `Frozen` where the mapping is not writable.
 
 **Tags.** A tag is an id made by one event and never reused. The tags of an allocation form a
 tree. The root is made with the allocation and stands for the place itself: an access that names
@@ -38,6 +52,12 @@ fat reference has none). The tag belongs to the 64-bit word, not to its type: a 
 integer made from the word keeps it (M20). Memory keeps the tag of each stored word, and a load
 returns it; a byte copy (`copy_bytes`, M20) moves it with the word. A view value (view struct,
 tuple, `Option<&T>`) is the words of its fields and has no tag of its own.
+A word is *made from* a reference when it carries the reference's tag or a tag below it:
+"a pointer made from a `&` never writes outside `UnsafeCell`" (LANG.md §3) speaks of such
+words. A word that lost its tag (M20) is made from no reference, whatever it was computed
+from. The reach rule says what it may touch, and M1 to M3 and M23 judge its accesses like any
+other: it writes the bytes a `&` pointed at only when that `&` is not protected and is never
+used again.
 
 **Permissions.** A tag has one permission per byte of its range.
 
@@ -97,13 +117,15 @@ fn frozen() -> u32 {
 
 ## Events
 
-References M4 to M7, values M8 to M12, scope M13 and M14, calls M15 to M17 and M23, closures
-M18 and M19, unsafe code M20 and M21, threads M22. M24 is the oracle's check of signatures.
+References M4 to M7, values M8 to M12, scope M13 and M14, calls M15 to M17 and M23, lane loops
+M25, closures M18 and M19, unsafe code M20 and M21, threads M22. M24 is the oracle's check of
+signatures.
 
 - **M4 (borrow).** `&p` and `&mut p` make a tag. Its parent is the tag `p` is reached through:
   the root when the path of `p` has no dereference, else the tag of the last reference the path
   dereferences; when that tag's range does not hold the bytes of `p` (a raw pointer moved past
-  it, M20), the nearest ancestor whose range holds them. Its range is the bytes of `p`: of a
+  it, M20), the nearest ancestor whose range holds them (past a `&` only a `&` is made, M20
+  "Reach"). Its range is the bytes of `p`: of a
   slice place its elements, of a zero-sized place none. Its permission is `Reserved` for
   `&mut`, `Frozen` for `&`, and `Cell` on the bytes that are inside an `UnsafeCell` by the type
   of `p` (M21). The parent and its ancestors must not be `Dead` on the range. A borrow is not an
@@ -168,7 +190,7 @@ fn child(p: &mut u32) -> u32 {
   read through a `&` as a raw pointer or an integer keeps its tag, also when unsafe code reads a
   `&mut` word with a raw-pointer type; so does a word copied by bytes (`copy_bytes`, which safe
   code reaches through `copy_from` and `Vec.extend_from_slice` of raw-pointer or integer
-  elements). A vector lane holds no tag: a pointer made from it is used as the root (M20). What
+  elements). A vector lane holds no tag: a pointer made from it is untagged (M20). What
   is written through such a word is judged by the tag it has, and stays the unsafe block's
   obligation toward every `&` that can see the bytes. A fn value read
   through a `&` keeps its capture tags, `&mut` ones included (M19). A read or a `&` reborrow
@@ -194,7 +216,9 @@ fn shared_mut(m: &mut u32) -> u32 {
   bytes of the place through the tag it is reached by; the bytes are then moved-out. The value
   keeps the tags of its words: moving a view moves its references unchanged. Any read of a
   moved-out byte is a violation; a write (assignment, `p.write(v)`) initializes it again.
-  `p.read()` is this event through a raw pointer.
+  `p.read()` is this event through a raw pointer when the pointee type is not Copy. Of a Copy
+  pointee it is `*p` read by value (M8): the bytes stay initialized. An instance of a generic
+  body goes by its own pointee type.
 ```stave
 struct S { a: u32 }
 fn moved_under() -> u32 {
@@ -290,8 +314,38 @@ fn temp_end() -> u32 {
 - **M15 (call).** Arguments are evaluated left to right and passed by copy or move with their
   tags; `&mut` places are reborrowed (M6). A by-value argument (the receiver too) is a use of
   its place when it is evaluated (M8, M9), before the arguments after it. A param is a local of the callee that holds the
-  argument. A call makes no other tag. The references it passes are protected until it returns
-  (M23, with the example). A call through a fn value is the same.
+  argument. A call through a fn value is the same.
+  *Entry.* When the callee is entered, after every argument is evaluated, each *protected word*
+  is reborrowed (M6): each `&T` / `&mut T` param and each reference word inside a by-value view
+  param (found by its type; of an enum the live variant). The reborrow has the kind of the
+  param's type, `&` or `&mut`, whatever tag the argument's word holds: a `&T` param whose
+  argument holds a `&mut` tag is read-only in the callee. Its parent is the tag of the argument's
+  word (M4), its range the pointee by the param's type (a slice: its length times the element
+  size). The param holds the new tag and no other word of the program does: two words of one
+  view param that held one tag hold two after the entry. The reborrow is no access and changes
+  no permission, but it is checked on its whole range as an access would be: every byte lies in
+  one allocation that has not ended; no byte is `Dead` for the argument's tag or an ancestor of
+  it; for a `&mut` param, none is `Frozen` for the argument's tag or an ancestor of it (a `&mut`
+  made below a `&`, or to an immutable `static` outside `UnsafeCell`, fails here though it is
+  never written through). A range of no bytes (an empty slice, a zero-sized pointee) is checked
+  for nothing: its pointer may be any aligned address. Whether a byte is moved-out is not
+  checked. A raw pointer, a reference reached only through a pointer, and a capture are not
+  reborrowed. The tags made here are protected until the callee returns (M23, with the
+  examples). A call makes no other tag.
+```stave
+fn never_read(r: &u32) -> u32 { return 0; }
+fn dangling() -> u32 {
+    let p = 8usize as *const u32;
+    return never_read(unsafe("deliberate") &*p);   // M15: the range of `r` is in no allocation
+}
+view struct Pair { a: &mut u32, b: &mut u32 }
+fn both(p: Pair) -> u32 {
+    *p.a = 1;               // M23 when unsafe code made both words from one `&mut`: a foreign
+                            // write for the entry tag of `p.b`
+    *p.b = 2;
+    return *p.a;
+}
+```
 - **M16 (store into a view).** Writing a reference into a view reached through `&mut V` is a
   write (M2) of the view's bytes; the stored word keeps its tag and stays under every rule. A
   parameter `from` clause has no run-time effect: the callee may store any reference it holds,
@@ -327,19 +381,22 @@ fn caller(zero: &u32) -> u32 {
     return *local(zero);    // M1: read after the end of the referent
 }
 ```
-- **M23 (protection).** From the entry of a call to the callee's return, the references passed
-  are *protected*: the tag of each `&T` / `&mut T` param (of a reborrowed `&mut` argument: the
-  reborrow's tag, M6) and of each reference word inside a by-value view param (found by its
-  type; of an enum the live variant). Not protected: raw pointers; references reached only
+- **M23 (protection).** From the entry of a call to the callee's return, the tags its entry
+  made (M15) are *protected*: one per `&T` / `&mut T` param and per reference word inside a
+  by-value view param. Not protected: raw pointers; references reached only
   through a pointer (what the view behind a `&mut V` param holds); the captures of a fn value,
   when it is passed and when its body runs (a fn type does not show them; the params of the
   body are protected like any). While a tag is protected, an access or end that would make it
   `Dead` on a byte, and a foreign read of a `&mut` that is `Reserved` or `Active`, are violations
-  at that access, whether or not the param is used again. Arguments are evaluated before the
-  entry: in `v.push(v.len())` the read of `v` meets no protection. What this gives an optimizer:
-  from entry to return, not only up to the last use, the bytes of a `&` param outside
-  `UnsafeCell` are not written and stay allocated, and the bytes of a `&mut` param are read and
-  written through it alone.
+  at that access, whether or not the param is used again. An access through the argument's own
+  tag, by a word that kept it (a raw pointer made before the call, another thread), is foreign
+  for the entry tag like any other. One end is allowed: of bytes on which a protected `&` is
+  `Cell`. A pointee made only of `UnsafeCell` bytes (atomics) may be freed while the call runs,
+  as when another thread drops the last count of a shared object; the callee's own later use is
+  then M1 or M2. Arguments are evaluated before the
+  entry: in `v.push(v.len())` the read of `v` meets no protection. A call that never returns
+  protects to the end of the execution. What this gives an optimizer is O1 to O3 of "What a
+  pass may assume".
 ```stave
 fn quiet(m: &mut u32, r: &u32) -> u32 {
     let a: u32 = *r;        // M23 when `r` covers the bytes of `m`: a foreign read of the
@@ -352,6 +409,17 @@ fn caller() -> u32 {
     return quiet(&mut x, &x);
 }
 ```
+- **M25 (loop scope).** Planned with the lane loop (`for lanes`), which is not in the language
+  yet. The slices a lane loop lists as its sources are protected (M23) from the first test of
+  its head until the loop is left (its end, `break`, `return`, `?`). At that first test each is
+  reborrowed and checked as a param is at an entry (M15): a `&` source as a `&` param, a `&mut`
+  source as a `&mut` param. The accesses the loop makes to the elements of a source go through
+  its new tag. So a `&mut` source shares no byte with another source or with a slice the body
+  reads by index, in whatever order the loop reads and writes. M1 to M3 alone do not give this:
+  a loop that reads one element ahead of its write leaves every tag usable. A `&` source listed
+  twice is two `&` tags and no conflict. The loop makes no test of its own for an overlap;
+  whether its first test should trap on one instead (a range compare per pair that has a
+  `&mut` source) is open.
 - **M18 (closure literal).** Evaluating a closure literal borrows (M4) each captured local once:
   `&` when every use in the body is a read, through any dereference (contracts/lang-details.md
   §1 Closure capture modes), else `&mut` (a write, a `&mut` borrow, a `&mut self` receiver, a
@@ -391,17 +459,67 @@ fn widened() -> u32 {
 }
 ```
 - **M20 (raw pointers).** A raw pointer has no kind and no tag of its own: it carries the tag
-  of the word it was made from. A cast keeps the tag (M11); so do `+` and `-` of a tagged word
-  and an untagged integer; other arithmetic gives an untagged word. An allocator result carries
-  the root of its block. `*p`, `p.read()`, `p.write(v)`, and the intrinsics that take a pointer
-  are accesses through that tag (M1, M2, M9); a byte outside the tag's range is accessed through
-  the nearest ancestor whose range holds it. `&*p` and `&mut *p` are borrows (M4) through it. A
+  of the word it was made from. `*p`, `p.read()`, `p.write(v)`, and the intrinsics that take a
+  pointer are accesses through that tag (M1, M2, M9). `&*p` and `&mut *p` are borrows (M4)
+  through it.
+  *Which words keep a tag.* A cast between pointers and 64-bit integers keeps it (M11). A typed
+  address step (a field, an element, the parts of a slice) keeps the tag of its pointer operand,
+  whatever its index holds. `+` and `-` of a tagged word and an untagged integer keep it,
+  whatever the result. Any other operation on 64-bit integers (`& | ^`, shifts, `* / %`, `!`,
+  unary `-`, in every wrap and saturate form) with exactly one tagged operand keeps the tag
+  when its result equals that operand or is an address of the tag's allocation, from its first
+  byte to one past its last: `((p as usize + 15) & !15) as *mut T` is `p` moved, not a new
+  pointer. With two tagged operands (`+` and `-` too) the result has the tag of the operand
+  whose allocation holds it, when that names one tag. In every other case it is untagged:
+  `p as usize & 31`, a distance `p - q`, `p ^ q`, and a hash of `p` are plain numbers, and
+  adding one to another pointer gives that pointer's tag, also when the number happens to lie
+  in the allocation it came from and so still carries a tag.
+  A value that is no 64-bit word holds no tag (a narrower integer, a float, a
+  `bool`, a vector lane), nor does a word put together from bytes that were read apart. In
+  memory a stored word keeps its tag until one of its bytes is written again.
+  *Reach.* A tagged word accesses only the allocation of its tag: an access of a byte outside
+  that allocation is a violation, also when the byte lies in another live allocation. Inside
+  it, a byte outside the tag's range is accessed through the nearest ancestor whose range holds
+  it. When the word's tag, or a tag between it and that ancestor, is a `&`, the byte is only
+  read: a write of it and a move out of it (M9) are violations, no `&mut` tag is made on it
+  (the borrow, entry, or load that would make one is a violation), and a `&` tag made on it is
+  `Frozen` there, also inside an `UnsafeCell`. So a pointer made from a `&` reads the memory
+  around its pointee and writes none of it, whatever the ancestor allows; one made from a
+  `&mut` moves along the allocation and writes.
+  An untagged word accesses only an *exposed* allocation, as its root; its access to any
+  other is a violation. An allocation is exposed from the first time a word that carries one of
+  its tags is
+  (1) read from memory in part, or as vector lanes: a load of some of its bytes, a vector load
+  or gather over it;
+  (2) passed to foreign code or a system call, as an argument or inside memory handed over, or
+  to an intrinsic that keeps it outside memory (the thread pointer).
+  OS memory is exposed from its begin. Nothing that only computes exposes: no arithmetic or
+  bit operation, no cast, no compare, no move of a word into a vector lane, whether its result
+  keeps the tag or not. Such an operation changes no state of this model: deleting one whose
+  result is unused, and replacing one by another that gives the same word, changes nothing
+  that is defined. So an address that was never given (a constant, a distance from another
+  local) or was learned only by comparing reaches nothing, and a local whose address is used
+  only to load, store, and compute is reached by no other word. A word whose tag was lost by
+  computing (bits moved out of the allocation and back, the xor of two pointers, a narrower
+  integer widened again, a lane) reaches only what an event above exposed. To use such an
+  address `a`, add its distance from a pointer `q` that kept the tag: `q +% (a -% q)`.
+  *Allocator.* An allocator result carries the root of its block. `try_alloc`, `try_realloc`,
+  and `free` are primitive events: what their bodies do to the memory they manage (a header
+  beside a block, a list through ended blocks) is not judged, and inside them a block is no
+  allocation of its own: the unit there is the OS memory they cut. A
   value read through a raw pointer gets a new tag for each reference in it, a child of the tag
   stored there. The byte copy `copy_bytes(dst, src, n)` (intrinsics.md "Untyped copy") is a read
   of `src..src+n` through the tag of `src`, then a write of `dst..dst+n` through the tag of
   `dst`; it reads no value, so it makes no tag: each stored word it copies whole keeps its tag
-  at its new address, and a word of the destination it overwrites or cuts into loses its own. An untagged word, and a word whose tag belongs to another allocation, is used
-  as the root of the allocation that holds its address. Nothing is suspended in `unsafe` code:
+  at its new address, and a word of the destination it overwrites or cuts into loses its own.
+  A source word its range cuts is read in part (exposed, above). The copy stays this one event
+  wherever it is called from: its native body moves lanes and single bytes, which are not
+  judged one by one.
+  *Foreign code.* What `extern "C"` code or a system call does to memory while the call runs is
+  an access through the word it was given, with that word's tag: a `read` into the buffer of a
+  `&mut [u8]` param writes through that param. What it does after the call returned, and what
+  the kernel writes on its own, is an access through an untagged word.
+  Nothing is suspended in `unsafe` code:
   M1 to M3 and M9 stay errors. What the model stops tracking is the pointer's type: a
   `*const T` made from a `&mut T` may write, and a `*mut T` made from a `&T` may not, outside
   `Cell` bytes.
@@ -498,7 +616,7 @@ the first tag from the accessing tag towards the root whose permission forbids t
 protection violation (M23) has the class its tag and the access give (a `&` written: (a); a
 `&mut` read or written: (b); an end: (c)); its two sites are the call that protects the tag and
 the access. The site of a frame exit as a cause is the last instruction the returning frame
-ran.
+ran. The entry check of M15 and the reach rule of M20 have no report yet ("Not enforced yet").
 
 | Class | Violation | Cause | Rules |
 |---|---|---|---|
@@ -526,7 +644,7 @@ hole. The model never reads a static rule to decide.
 | E0501: a local dies, or a temporary's statement ends (case `temporary`), under a live loan | M13, M14 |
 | E0501 case `place`: a later operand of a place changes a reference or Soa header the place read first | M7, M3 |
 | E0501 after a storing call, after a write through `&mut V`, for a view that borrows itself | M16 with M2, M13 |
-| E0501 at a call: an argument's referent reachable by the callee another way (a second argument, a capture of a fn-value argument, a thread) | M23 |
+| E0501 at a call: an argument's referent reachable by the callee another way (a second argument, a capture of a fn-value argument, a thread) | M15 (entry), M23 |
 | two-phase receiver borrows | M4 (a borrow is not an access), M23 (protection starts at the entry) |
 | E0502: use after move (also by a later operand of the expression that moved it, M15); assignment into a part of a moved value (a value moves whole) | M9 |
 | E0503: assignment through `&`; `&mut` of a place behind `&`; writes of a `static` | M2 on `Frozen` |
@@ -544,8 +662,8 @@ hole. The model never reads a static rule to decide.
 | E0211: an `ensures` reads no param whose `&mut` the result holds; no clause writes | M1 (the clause's read would freeze the result's tag before the caller writes through it) |
 | E0801, E0808, `scope` / `join` structure | M13, M22 (threads end before the captured locals) |
 | E0802, E0806, E0417, E1405, E1406 | none (data races and deadlocks, not tags) |
-| E0803: unsafe operations | marks where M1 to M23 are the author's obligation |
-| `Frozen` (E1410) | M21, M2 (which `&` are read-only) |
+| E0803: unsafe operations | marks where M1 to M23 and M25 are the author's obligation |
+| `Frozen` (E1410) | none: which bytes a `&` may not write is per byte (M21, M2), whatever the bound says of the type; the bound is what contract clauses ask for |
 
 Precision notes that follow from the model, each accepted by it: borrows of disjoint elements
 or sub-slices of one array; a `&mut` made under a live `&` and never written through; a view
@@ -584,7 +702,111 @@ a clause a trait impl drops) has no violating execution until a caller uses the 
 reference: the model then rejects that execution by the rows above. Before that, M24 reports
 the call of the body.
 
+## What a pass may assume
+
+The rules above define undefined behaviour. A compiler pass (the removal of checks, a release
+pass, a back end) may assume only the facts below, each about an execution without undefined
+behaviour, and reads no other rule of this file. The brackets name the rules a fact follows
+from. Everything else stays undefined behaviour that no pass uses; a later pass may be licensed
+for more of it, never for less. The arguments built on these facts are in
+[soundness.md](soundness.md) "Memory facts".
+
+*C* is one call of a fn F, from its entry to its return, or to the end of the execution when
+it does not return. A *protected param* is a `&T` (`r`) or `&mut T` (`w`) param of F itself.
+ρ(p) is the byte range the entry of C checked for the protected param `p` (M15): of a thin
+reference the pointee's size, of a slice its length at the entry times the element size; for an
+`r` param without the bytes its type puts inside an `UnsafeCell` (M21: every byte of an enum
+with such a payload).
+
+- **O1 (shared).** During C no byte of ρ(p), `p` an `r` param, is written, by any thread.
+  [M23; through the entry tag itself M2]
+- **O2 (exclusive).** During C every read and every write of a byte of ρ(p), `p` a `w` param,
+  goes through a word that carries the entry tag of `p` or a tag below it. The tag is made at
+  the entry: every such word is `p` or was derived from `p` during C, and no word that existed
+  before carries it. [M15, M23]
+- **O3 (allocated).** During C every byte of ρ(p) lies in one live allocation: a read of it
+  does not fault, and for a `w` param a write does not. [M15, M23] The `UnsafeCell` bytes of an
+  `r` param are outside ρ and may end during C.
+- **O4 (frozen).** A word that carries the tag of a `&`, or a tag below it, writes no byte but
+  those of that `&` that its type puts inside an `UnsafeCell`, during C or after it: not its
+  other bytes, and no byte outside its range. [M2, M7, M20 "Reach"]
+- **O5 (reach).** An access through a tagged word touches only the allocation of its tag; an
+  access through an untagged word touches only exposed allocations, and only a read of a
+  stored word in part or as lanes, or a word given to foreign code, a system call, or an
+  intrinsic, exposes one: no instruction that only computes does. A local or temporary, a
+  `static`, and each block an allocator call returns are allocations of their own. The bytes of
+  an immutable `static` outside `UnsafeCell`, and string literal data, are never written. The
+  `UnsafeCell` bytes of a `static` are written through `&` (a `Mutex`, `Once`, or atomic in a
+  `static`): no fact covers them, and a target places every `static` that holds one in writable
+  memory. [M20, State]
+- **O6 (no race).** Two threads do not use one byte at one time, one of them writing, other
+  than by atomic operations. [LANG.md §3; Limits]
+- **O7 (trap).** On a CPU target a trap ends the process and never returns: the thread that
+  traps runs no code of the program after it (no handler, no unwinding, no drop), and the
+  runtime's report reads only its own buffers, static data, and what the trapping call was
+  given (the message of `debug.assert`: a read of that call, before the trap). The other
+  threads run until the process exits and see memory as at any other moment. [LANG.md §3]
+  This is not so in a GPU `kernel`: a failed check ends one device thread, the launch reports it at `wait`, and
+  the host may then read the buffers (gpu-lang.md). There no store is delayed past a check, or
+  removed because a check follows.
+
+O1 to O3 also hold for the sources of a lane loop from the first test of its head to its exit
+(M25, planned). For the `gpu.In` and `gpu.Out` params of a kernel from launch to completion
+they are a design, not a rule of this file: device memory has no tags, and the claim rests on
+the launch keeping its buffers borrowed and on two `gpu.Buf` owning disjoint memory.
+
+No fact covers:
+- a capture, or the environment param of a closure body (M23 does not protect them);
+- a reference word inside a by-value view param: M23 protects it, the IR has no row for it;
+- a word loaded from memory, and a call result;
+- what the pointee points to in turn: of a `&vec.Vec<T>` or `&soa.Soa<T>` param ρ is the header
+  (pointer, length, capacity), never the buffer or a column;
+- a reference that is not a protected param: M1 to M3 judge it use by use.
+
+Which params are protected is decided once, by lowering, and carried by the checked IR as
+`prot` rows (planned: checked-ir.md "Protection rows"). Until the rows exist the one fact in
+use is O1 for a `&T` param of the entry block (the `Field` nodes of the removal of checks).
+
 ## Obligations of `unsafe` code
+
+The rules in plain words, for the author of `unsafe` code:
+
+1. Never write memory a `&` can see, through any pointer, outside `UnsafeCell`, while that `&`
+   is still used or was given to a fn that has not returned. A pointer made from a `&` is
+   read-only for good, on the bytes around its pointee too: to write along a buffer, start
+   from a `&mut` or from the buffer's own pointer, never from a `&` to one element.
+2. A `&mut` given to a fn is that fn's alone until it returns: no other pointer, yours or
+   another thread's, reads or writes that memory meanwhile, the pointer the `&mut` was made
+   from included. Two `&mut` that are both still used never share a byte, and neither do two
+   copies of one `&mut` word given to one fn.
+3. Make a reference only to live memory of its full size (a slice: `len` elements), writable
+   for `&mut`, and give no other to a fn, whether the fn uses it or not. A reference is not a
+   "maybe" pointer: use a raw pointer for that. An empty slice and a zero-sized pointee may
+   have any aligned address.
+4. Pointer arithmetic stays inside the allocation it started in. Do not compute an address you
+   were never given. A masked pointer (`p & !15`) is still `p` while it stays in that
+   allocation; one that leaves it (the page base under a small block), or one put together from
+   two pointers or from single bytes, is a new, anonymous pointer: it reaches only memory that
+   was exposed (M20: a pointer to it was handed to foreign code or the kernel, or read as
+   bytes or lanes), and never the memory of a `&mut` that a running fn was given. Computing
+   exposes nothing: a tag kept in the high bits, an xor of two pointers, or a pointer taken
+   out of a vector lane is a number until its distance is added back to a pointer that stayed
+   whole (`q +% (a -% q)`).
+5. Memory the kernel gives (`mmap`, the initial stack) is one allocation per mapping. Give a
+   reference into it only the access the mapping allows.
+6. Memory that the kernel, a device, or another process writes on its own (a word the kernel
+   clears when a thread exits, a shared mapping) is reached through raw pointers, or through a
+   `&` whose type puts it inside `UnsafeCell`. It is never behind a `&mut`, or among the plain
+   bytes of a `&`, that is used or given to a fn while such a write can happen. A value that a
+   device or another process must see at a given moment is written with a volatile store (none
+   exists yet): a plain store may be delayed or removed.
+7. An allocator (`runtime.alloc`, or the module an `allocator` declaration names): a block it
+   returns shares no byte with a live block, a local, a `static`, or memory it uses itself,
+   until that block is freed. It reaches its own headers and lists from a block's address only
+   inside `try_alloc`, `try_realloc`, `free`, and what they call.
+8. No data races.
+9. The other rules of this file (a use after a foreign write, a moved-out place) stay undefined
+   behaviour though no pass uses them: a later pass may.
 
 Each shape below has an execution with a violation that the static rules do not see, because
 it goes through a raw pointer. A checker may accept it; the author of the `unsafe` code must
@@ -709,6 +931,34 @@ What the tracking mode does not see, or sees later than the rules say:
   store. It does not end the run: a run
   without a violation fails with its signature reports at its end.
 
+## Not enforced yet
+
+Rules of this file that no tool checks. Until one does, a program that breaks them is
+undefined and nothing says so.
+
+- **Entry (M15).** The tracking mode protects the tag the argument's word holds, by the param's
+  type. It makes no entry tag and checks no range. It therefore accepts: two words of one view
+  param that hold one `&mut` tag; a raw pointer that kept the tag of a moved-in `&mut` and is
+  written through during the call; a `&T` param to no allocation or to an ended local that is
+  never read; a `&mut T` param to an immutable `static`, or made below a `&`, that is never
+  written.
+- **The end of `Cell` bytes (M23).** The tracking mode reports the end of any byte of a
+  protected tag.
+- **Past a `&` (M20 "Reach").** The tracking mode judges an access outside the range of a
+  tag through the ancestor alone: it accepts a write, and a `&mut`, past a `&`.
+- **Tags through arithmetic, reach, exposure (M20).** The tracking mode keeps a tag through `+`
+  and `-` only, and uses an untagged word, and a word whose tag belongs to another allocation,
+  as the root of whatever allocation holds its address, exposed or not.
+- **OS memory.** No mode has mappings as allocations, their access rights, or the writes of the
+  kernel.
+- **Loop scope (M25).** The form does not exist.
+- **The facts on compiled code.** The tracking mode runs only the module lowered for it ("Side
+  table"). It cannot run a canonical or `opt` module, so it cannot show that the output of a
+  pass still has an execution without a violation. No `prot` row exists.
+- **Placement of statics.** No gate checks that a `static` holding an `UnsafeCell` is in
+  writable memory.
+- **Obligations 5 to 7** of "Obligations of `unsafe` code".
+
 ## Limits
 
 - **Data races.** Two threads that use one tag, or two `Cell` permissions, at once are outside
@@ -717,13 +967,22 @@ What the tracking mode does not see, or sees later than the rules say:
   M24 reports a broken clause only for a call that breaks it, and not through raw pointers.
 - **Captures.** The captures of a fn value are not protected (M23): a fact about one holds up
   to its last use.
-- **Untagged pointers.** A word that lost its tag (arithmetic other than `+` / `-` with an
-  integer, bytes of a reference copied one by one, a pointer from `extern "C"` or a system call)
-  acts as the root of its allocation: its accesses kill references a finer rule would keep,
-  and two such pointers are never in conflict with each other.
-- **Memory errors.** Out-of-bounds accesses, reads of bytes never written, leaks, and a second
+- **Untagged pointers.** A word that lost its tag (M20: arithmetic that leaves its allocation
+  or mixes two tags, bytes of a reference copied one by one, a vector lane, a pointer
+  from `extern "C"` or a system call) acts as the root of an exposed allocation, and reaches
+  no other: its accesses
+  kill references a finer rule would keep, two such pointers are never in conflict with each
+  other, and under a protected `&mut` (M23) its access is a violation. A pointer combined out of
+  two and taken apart again (`a ^ b`, later `^ b`) is untagged, or carries the tag of `b` when
+  both lie in one allocation: it never gets its own tag back.
+- **Tags by address.** Whether a computed word keeps a tag depends on the addresses of the
+  run (M20): a number made from a pointer carries its tag when it happens to lie in that
+  pointer's allocation. That is harmless while it is used as a number, and when it is added to
+  a pointer whose allocation holds the sum. One case is left: a sum of the two that leaves the
+  other pointer's allocation on the way is untagged, where a plain number would have kept that
+  pointer's tag.
+- **Memory errors.** An access outside every allocation, reads of bytes never written, leaks, and a second
   `free` are the memory checking mode's, not this model's. Neither mode reports a misaligned
-  plain load or store, or a read of a slot that a `p.read()` of a Copy type left uninitialized,
-  though both are undefined behaviour (LANG.md §3). The interpreter itself, in every mode,
-  faults a misaligned atomic, aligned vector access, or streaming store.
+  plain load or store, though it is undefined behaviour (LANG.md §3). The interpreter itself,
+  in every mode, faults a misaligned atomic, aligned vector access, or streaming store.
 - **Foreign code.** Accesses made by `extern "C"` code and by the kernel are not seen.

@@ -24,7 +24,7 @@ built program's exit codes are in LANG.md §3 (101 on a panic).
 | `stave ir check\|fmt\|opt\|run\|build FILE ...`, `stave ir emit [PKG_DIR] ...` | Load, check, reprint, optimize, interpret, or build IR text ([checked-ir.md](checked-ir.md)); print a program's IR text with its stack section |
 | `stave grammar [--format ebnf\|lark\|gbnf]` | Planned: print the grammar for constrained decoding |
 | `stave lowering --target T [--op OP]` | Print the lowering-class table |
-| `stave explain EXXXX` | Long-form text for a diagnostic code (registry: `diagnostic-codes.md` ∪ `gpu-diagnostics.md` ∪ `gpu-program-diagnostics.md`) |
+| `stave explain EXXXX` | Planned: long-form text for a diagnostic code (registry: `diagnostic-codes.md` ∪ `gpu-diagnostics.md` ∪ `gpu-program-diagnostics.md`) |
 | `stave build --watch` | Resident incremental mode (build-time targets are measured warm) |
 | `stave daemon status\|stop\|evict [PKG_DIR]` | Show or stop the resident stage1 daemon, or drop its sessions for one package root ([resident-protocol.md](resident-protocol.md) `Evict`). With no daemon running, `status` and `stop` print `daemon: not running` and exit 0 |
 
@@ -446,6 +446,13 @@ program the interpreter does not run as written fails it too, unless the gate na
 reason; the number of such programs has a ceiling. The fuzzer `tools/fuzz-classes` runs its
 interpreter leg in the mode of `STAVE_INTERP_CHECK`, `borrow` when unset: a report on an
 accepted program is an `oracle` finding.
+
+**Build model**: a package is distributed as source, and a program is compiled whole. Every build
+reads the root package, its path dependencies, `std` and `runtime`, and stage0 keeps no cache
+between builds. There is no separate compilation: no interface files, no binary packages, and no
+stable Stave ABI (calling convention, symbol names). The binary interface with other code is C's:
+`extern "C"` and the struct layout rule (LANG.md §2). `extern "C"` imports check but cannot be
+linked yet. The planned `kind = "lib"` output is for C hosts, not for other Stave programs.
 
 Package layout: `stave.toml` plus `src/main.stv` (`kind = "bin"`) or
 `src/lib.stv` (`kind = "lib"`: a static `.a` plus a C header for `extern "C"` exports). Module path

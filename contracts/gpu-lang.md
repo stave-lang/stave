@@ -157,7 +157,7 @@ operations: `gpu.fast_exp`, `gpu.fast_rsqrt`, and so on ([gpu-ops.md](gpu-ops.md
 |---|---|---|---|
 | `kernel fn` | O(1) parse; kernel signature check O(params) | PTX `.entry`, with `.maxntid N` when every launch passes the same constant block size N | 120 |
 | Thread witness | View rules (`LANG.md` §3), O(1) per use | `%tid`/`%ctaid`/`%ntid` reads | 120 |
-| `gpu.In/Out/AtomicOut` | Type check O(1) per access | `ld.global.nc` / `st.global` / `atom.global` | 200 |
+| `gpu.In/Out/AtomicOut` | Type check O(1) per access | `ld.global.nc` (`gpu-sm86`: `ld.global`, [gpu-ops.md](gpu-ops.md) "Device memory") / `st.global` / `atom.global` | 200 |
 | Generated launcher | O(params) per kernel | `cuLaunchKernel` with a packed parameter array | 150 |
 | `gpu.Launch` view + must-consume | Existing origin analysis + one "no implicit drop" check per local | Stream event and error-record read at `wait` | 150 |
 | Uniformity analysis | Linear in function size (graph reachability, callee summaries) | None | 150 |
