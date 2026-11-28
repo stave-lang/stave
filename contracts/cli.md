@@ -441,9 +441,11 @@ The `check` CI step runs every positive run test of `tests/conformance/` and eve
 `tests/borrowcheck/` with borrow tracking (`crates/stave-driver/tests/interp_gate.rs`). A report
 on a program whose own packages have no site in the unsafe inventory (`stave unsafe-report`
 without `std`, `runtime`) fails it; a program with such sites runs clean or ends with the report
-it declares (`INTERP-REPORT`, [conformance-annotations.md](conformance-annotations.md)). The
-fuzzer `tools/fuzz-classes` runs its interpreter leg in the mode of `STAVE_INTERP_CHECK`,
-`borrow` when unset: a report on an accepted program is an `oracle` finding.
+it declares (`INTERP-REPORT`, [conformance-annotations.md](conformance-annotations.md)). A
+program the interpreter does not run as written fails it too, unless the gate names it with the
+reason; the number of such programs has a ceiling. The fuzzer `tools/fuzz-classes` runs its
+interpreter leg in the mode of `STAVE_INTERP_CHECK`, `borrow` when unset: a report on an
+accepted program is an `oracle` finding.
 
 Package layout: `stave.toml` plus `src/main.stv` (`kind = "bin"`) or
 `src/lib.stv` (`kind = "lib"`: a static `.a` plus a C header for `extern "C"` exports). Module path

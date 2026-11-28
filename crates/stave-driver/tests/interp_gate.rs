@@ -15,10 +15,12 @@
 //! - **Not runnable**: the interpreter did not run the program as written: no CPU target, a
 //!   pipeline failure, an interpreter error that is no report (step limit, an operation it does
 //!   not support), or a run whose exit status, stdout, or stderr differs from the program's
-//!   expectations (no `[run] stack` limit; thread ids in panic lines are not compared), or, in
-//!   `check`, a program listed in [`SLOW`], or one listed in [`ONE_THREAD`] (it waits for a
-//!   spawned body before the join, which the interpreter runs only at the join). Counted and listed with the reason, never passed
-//!   silently.
+//!   expectations (thread ids in panic lines are not compared), or, in `check`, a program listed
+//!   in [`SLOW`], or one listed in [`ONE_THREAD`] (it waits for a spawned body before the join,
+//!   which the interpreter runs only at the join). Such a program passes only when [`SLOW`],
+//!   [`ONE_THREAD`], or [`NOT_AS_WRITTEN`] names it, the last with the very reason it gives; any
+//!   other one fails the test. A program [`NOT_AS_WRITTEN`] names that behaves as written fails
+//!   too, and at most [`MAX_NOT_RUNNABLE`] programs are not runnable.
 //! - **Open finding**: a report on a program without unsafe that is known and not fixed yet
 //!   ([`OPEN`]). Printed with the counts; an entry whose program no longer gives that report
 //!   fails the test, so the list only shrinks.
@@ -47,7 +49,7 @@ const JOBS: usize = 4;
 const STACK: usize = 64 << 20;
 /// Programs that take most of the wall time, started first (scheduling only).
 const FIRST: &[&str] = &["conformance/run/num_float_long.stv"];
-/// Programs too slow for the gate of `check`, with the reason: listed as not runnable there, run by
+/// Programs too slow for the gate of `check`, with the reason: not runnable there, run by
 /// [`with_the_slow_programs`] (the nightly `run.sh interp-gate-slow`).
 const SLOW: &[(&str, &str)] = &[(
     "conformance/std/num_float_exp7.stv",
@@ -55,8 +57,8 @@ const SLOW: &[(&str, &str)] = &[(
 )];
 
 /// Programs whose spawning thread waits for its child before the join, with the reason: the
-/// interpreter runs a spawned body at the join (one thread), so they never end there. Listed as
-/// not runnable, never run.
+/// interpreter runs a spawned body at the join (one thread), so they never end there. Not
+/// runnable, never run.
 const ONE_THREAD: &[(&str, &str)] = &[
     (
         "conformance/std/one_thread_spin_scope.stv",
@@ -67,6 +69,29 @@ const ONE_THREAD: &[(&str, &str)] = &[
         "`thread.join` arm `a` spins until arm `b` acts: one thread runs `b` only at the join",
     ),
 ];
+
+/// Programs that run and do not behave as written, because the interpreter lacks what they
+/// need: (program, the reason the gate finds, what is missing).
+const NOT_AS_WRITTEN: &[(&str, &str, &str)] = &[
+    (
+        "conformance/run/stack_rec_reserve",
+        "the run differs from its expectations: exit 0, want 101",
+        "the interpreter has no `[run] stack` limit",
+    ),
+    (
+        "conformance/std/io_dirs",
+        "the run differs from its expectations: stdout differs from the golden file",
+        "the interpreter's files are read-only and in memory: no directories",
+    ),
+    (
+        "conformance/std/time_monotonic.stv",
+        "the run differs from its expectations: exit 101, want 0",
+        "the interpreter has no clock: `clock_gettime` fails, on which `std.time` traps",
+    ),
+];
+
+/// The most programs that may be not runnable. It only goes down.
+const MAX_NOT_RUNNABLE: usize = 6;
 
 /// Reports on programs without unsafe that are known and not fixed yet: (program, class).
 const OPEN: &[(&str, &str)] = &[];
@@ -99,6 +124,9 @@ enum Verdict {
     Clean,
     Expected(String),
     Open(String),
+    /// Never run: [`SLOW`] (in `check`) or [`ONE_THREAD`] names it.
+    NotRun(String),
+    /// Not run as written, which passes only as [`NOT_AS_WRITTEN`] allows.
     NotRunnable(String),
     Fail(String),
 }
@@ -271,16 +299,29 @@ fn judge(c: &Case, lib: &Library, slow: bool) -> (Verdict, Duration, u64) {
         )),
         (v, None) => v,
     };
+    let v = match (v, NOT_AS_WRITTEN.iter().find(|e| e.0 == c.name)) {
+        (Verdict::NotRunnable(why), Some(e)) if why == e.1 => {
+            Verdict::NotRunnable(format!("{why} ({})", e.2))
+        }
+        (Verdict::NotRunnable(why), _) => Verdict::Fail(format!(
+            "not runnable, and NOT_AS_WRITTEN does not list it with this reason: {why}"
+        )),
+        (v @ (Verdict::NotRun(_) | Verdict::Fail(_)), _) => v,
+        (_, Some(_)) => {
+            Verdict::Fail("behaves as written now: remove its entry from NOT_AS_WRITTEN".to_string())
+        }
+        (v, None) => v,
+    };
     (v, took, steps)
 }
 
 fn judge_run(c: &Case, lib: &Library, slow: bool) -> (Verdict, Duration, u64) {
     let none = Duration::ZERO;
     if let Some(s) = SLOW.iter().find(|s| !slow && s.0 == c.name) {
-        return (Verdict::NotRunnable(s.1.to_string()), none, 0);
+        return (Verdict::NotRun(s.1.to_string()), none, 0);
     }
     if let Some(s) = ONE_THREAD.iter().find(|s| s.0 == c.name) {
-        return (Verdict::NotRunnable(s.1.to_string()), none, 0);
+        return (Verdict::NotRun(s.1.to_string()), none, 0);
     }
     let target = match &c.target {
         Ok(t) => *t,
@@ -396,11 +437,17 @@ fn gate(slow: bool) {
             Verdict::Clean => clean += 1,
             Verdict::Expected(class) => expected.push(format!("{}: [{class}]", c.name)),
             Verdict::Open(class) => open.push(format!("{}: [{class}]", c.name)),
-            Verdict::NotRunnable(why) => skipped.push(format!("{}: {why}", c.name)),
+            Verdict::NotRun(why) | Verdict::NotRunnable(why) => skipped.push(format!("{}: {why}", c.name)),
             Verdict::Fail(why) => failed.push(format!("{}: {why}", c.name)),
         }
     }
-    for o in OPEN.iter().map(|o| o.0).chain(SLOW.iter().map(|s| s.0)).chain(ONE_THREAD.iter().map(|s| s.0)) {
+    let listed = OPEN
+        .iter()
+        .map(|o| o.0)
+        .chain(SLOW.iter().map(|s| s.0))
+        .chain(ONE_THREAD.iter().map(|s| s.0))
+        .chain(NOT_AS_WRITTEN.iter().map(|e| e.0));
+    for o in listed {
         assert!(cases.iter().any(|c| c.name == o), "{o} is listed, but it is not a program here");
     }
     let mut slow: Vec<(Duration, u64, &str)> =
@@ -425,4 +472,9 @@ fn gate(slow: bool) {
         .collect();
     println!("--- slowest runs\n{}", slow.join("\n"));
     assert!(failed.is_empty(), "{} failed:\n{}", failed.len(), failed.join("\n"));
+    assert!(
+        skipped.len() <= MAX_NOT_RUNNABLE,
+        "{} programs not runnable, more than {MAX_NOT_RUNNABLE}",
+        skipped.len()
+    );
 }
