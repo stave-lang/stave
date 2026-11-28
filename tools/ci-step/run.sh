@@ -61,7 +61,8 @@ case "$step" in
            rand_part 200 -p stave-codegen-a64 --test random
            rand_part 2000 -p stave-codegen-x64 --lib enc::tests::props::
            rand_part 3000 -p stave-codegen-a64 --lib enc::tests::props::
-           rand_part 3000 -p stave-ir --test fuzz
+           rand_part 3000 -p stave-ir --test fuzz never_panic
+           rand_part 2000 -p stave-ir --test fuzz int_chain_matches_rust
            exit "$rc" ;;
   # The house rules of stage1 source, by search (no build).
   stage1-rules) sh tools/ci-step/stage1-rules.sh ;;
