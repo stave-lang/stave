@@ -116,10 +116,12 @@ fn roles(d: &mut diag.Diags, rows: &resdiag.Rows, r: usize, role: &str) {
     }
 }
 
-fn not_found(d: &mut diag.Diags, rows: &resdiag.Rows, nm: &intern.Interned, r: usize) {
+fn not_found(d: &mut diag.Diags, rows: &resdiag.Rows, md: &modules.Modules, nm: &intern.Interned, r: usize) {
     let b = rows.b.as_slice()[r];
     let s = rows.a.as_slice()[r];
-    d.begin(101, "");
+    let unimported = b == resdiag.NOT_FOUND_UNIMPORTED;
+    d.begin(101, if unimported then "unimported" else "");
+    if unimported { d.arg("module", module_text(md, rows.c.as_slice()[r]).as_slice()); }
     if b == 1 {
         d.arg("name", mem.str_bytes("self"));
     } else if b == 2 {
@@ -178,7 +180,7 @@ pub fn names(d: &mut diag.Diags, rows: &resdiag.Rows, md: &modules.Modules, ds: 
         let code = rows.code.as_slice()[r];
         let a = rows.a.as_slice()[r];
         if code == resdiag.E0101 {
-            not_found(d, rows, nm, r);
+            not_found(d, rows, md, nm, r);
         } else if code == resdiag.E0102 {
             d.begin(102, "");
             d.arg("module", module_text(md, a).as_slice());

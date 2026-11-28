@@ -26,6 +26,8 @@ const LAYOUT: &str = "\
 //            SHAPE_FIX_APPLICABILITY: 0 exact, 1 maybe, 2 placeholder (also without a fix).
 //   LABEL_*  labels of each shape, in print order; LABEL_AT is \"primary\" or a role.
 //   EDIT_*   fix edits of each shape.
+// The advisory `help` templates are stage0's alone and not here; the holes and cases they use
+// are listed like any other.
 // Templates: {hole} inserts a hole's value; {{ and }} are literal braces.
 ";
 

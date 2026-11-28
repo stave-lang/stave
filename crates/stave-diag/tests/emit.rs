@@ -2,7 +2,10 @@
 
 mod common;
 
-use stave_diag::{Diagnostic, LineIndex, RenderError, Span, emit_human, emit_json, render, spelled};
+use stave_diag::{
+    Diagnostic, LineIndex, RenderError, Span, canonical_order, emit_human, emit_json, emit_json_without_help,
+    render, spelled,
+};
 
 #[test]
 fn human_form_with_related_and_fix() {
@@ -37,10 +40,26 @@ fn locationless_human_and_json() {
     assert_eq!(
         emit_json(&[d], &files).expect("json"),
         "{\"kind\":\"diagnostic\",\"code\":\"E1302\",\"severity\":\"error\",\
-         \"message\":\"`--compiler gpu`: no usable GPU (compute capability 7.5 < 8.6)\",\"related\":[],\
+         \"message\":\"`--compiler gpu`: no usable GPU (compute capability 7.5 < 8.6)\",\"case\":\"cc\",\
+         \"related\":[],\
          \"fix\":{\"description\":\"use `--compiler auto` or `--compiler cpu`: stage1 needs compute \
          capability 8.6 or higher\",\"applicability\":\"placeholder\",\"edits\":[]}}\n"
     );
+}
+
+#[test]
+fn json_names_the_case_and_the_byte_offset() {
+    let (files, file) = common::sample_files();
+    let holes = [("expected", "i64"), ("found", "i32"), ("operand", "1")];
+    let at = Span::new(file, 37, 1);
+    let d = Diagnostic::new("E0201", None, &holes, Some(at), &[]).expect("E0201");
+    assert_eq!(d.case(), "");
+    let json = emit_json(&[d], &files).expect("json");
+    assert!(json.contains("\",\"case\":\"\",\"primary\":{"), "{json}");
+    let span = r#"{"file":"src/main.stv","line":2,"col":19,"len":1,"offset":37}"#;
+    assert!(json.contains(&format!("\"primary\":{span}")), "{json}");
+    let d = Diagnostic::new("E1302", Some("cc"), &[("major", "7"), ("minor", "5")], None, &[]);
+    assert_eq!(d.expect("E1302").case(), "cc");
 }
 
 #[test]
@@ -78,6 +97,33 @@ fn repeated_roles_print_in_given_order_and_missing_roles_are_left_out() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn help_prints_only_with_all_its_holes_and_last() {
+    let (files, file) = common::sample_files();
+    let at = Some(Span::new(file, 37, 1));
+    let base = [("name", "unwrap"), ("type", "&u32")];
+    let without = Diagnostic::new("E0208", None, &base, at, &[]).expect("E0208");
+    assert_eq!(without.help(), None);
+    // one of the two holes the help names is not enough
+    let half = [base[0], base[1], ("callee", "app.first")];
+    assert_eq!(Diagnostic::new("E0208", None, &half, at, &[]).expect("E0208").help(), None);
+    let signature = ("signature", "fn first(\n    v: &u32) -> &u32");
+    let d = Diagnostic::new("E0208", None, &[base[0], base[1], half[2], signature], at, &[]).expect("E0208");
+    let help = "`app.first` is declared `fn first( v: &u32) -> &u32`";
+    assert_eq!(d.help(), Some(help));
+    assert_eq!(d.message(), without.message());
+    let (one, plain) = (std::slice::from_ref(&d), std::slice::from_ref(&without));
+    let human = emit_human(one, &files).expect("human");
+    assert_eq!(human, format!("{}  help: {help}\n", emit_human(plain, &files).expect("human")));
+    let json = emit_json(one, &files).expect("json");
+    assert!(json.ends_with(&format!(",\"help\":\"{help}\"}}\n")), "{json}");
+    assert_eq!(emit_json_without_help(one, &files).expect("json"), emit_json(plain, &files).expect("json"));
+    // of two diagnostics that differ in nothing else, the one with help is kept
+    for both in [vec![without.clone(), d.clone()], vec![d.clone(), without.clone()]] {
+        assert_eq!(canonical_order(both, &files), one);
+    }
 }
 
 #[test]

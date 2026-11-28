@@ -414,13 +414,12 @@ fn mismatch_pat(ck: &mut Ck<'_>, p: u32, found: TypeId, want: TypeId) {
     }
     let (e, f) = (ck.show(want), ck.show(found));
     let text = ck.icx.node_text(p).to_string();
-    let d = mk(
-        "E0201",
-        Some("no-cast"),
-        &[("expected", &e), ("found", &f), ("operand", &text)],
-        ck.icx.node_span(p),
-        &[],
-    );
+    let help = ck.signature_help(ck.help_callee);
+    let mut holes = vec![("expected", e.as_str()), ("found", f.as_str()), ("operand", text.as_str())];
+    if let Some(h) = &help {
+        holes.extend(h.holes());
+    }
+    let d = mk("E0201", Some("no-cast"), &holes, ck.icx.node_span(p), &[]);
     ck.report(d);
 }
 

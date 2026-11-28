@@ -176,6 +176,17 @@ fn errors_need_message_and_fix() {
 }
 
 #[test]
+fn help_is_optional_inherited_by_cases_and_checked() {
+    let cases = "[diag.cases.c]\nfix = { description = \"d\" }\n[diag.cases.d]\nhelp = \"i\"";
+    let with = two(&format!("{OK2}\nhelp = \"h\"\n{cases}"));
+    let reg = check(&with, &[("codes.md", MD)]).unwrap_or_else(|e| panic!("{e}"));
+    let help: Vec<Option<&str>> = reg.entries[1].shapes.iter().map(|s| s.help.as_deref()).collect();
+    assert_eq!(help, [Some("h"), Some("h"), Some("i")]);
+    fails_with(&two(&format!("{OK2}\nhelp = \"\"")), "help is empty");
+    fails_with(&two(&format!("{OK2}\nhelp = \"{{x}}\"")), "hole {x} is not declared");
+}
+
+#[test]
 fn fix_applicability() {
     use diaggen::registry::Applicability::{Exact, Maybe, Placeholder};
     let edits = "edits = [{ at = \"primary\", replacement = \"x\" }]";

@@ -1007,6 +1007,47 @@ fn e0208_reserved_first_fault_load_names_the_masked_load() {
     assert_eq!(got.len(), 2, "{got:?}");
 }
 
+/// The advisory `help` line shows the declaration of the fn whose call made the value, takes the
+/// arguments, or made what a pattern takes apart, and writes the comparison for a scalar `max`.
+#[test]
+fn help_shows_the_declaration_to_match() {
+    let src = "import std.vec;\n\
+         struct Stack { items: vec.Vec<u32> }\n\
+         impl Stack { fn peek(&self) -> Option<&u32> from self { return self.items.get_ref(0); } }\n\
+         fn take(a: u32, // first\n    b: [u8; 2]) -> u32 { return a; }\n\
+         fn member(v: &vec.Vec<u32>) { let x = v.get_ref(0).unwrap(); }\n\
+         fn arity() { let x = take(1); }\n\
+         fn argument(x: bool, y: [u8; 2]) { let z = take(x, y); }\n\
+         fn matched(v: &vec.Vec<u32>) { match (v.get_ref(0)) { Option.Some(x) => {} _ => {} } }\n\
+         fn larger(a: u32, b: u32) -> u32 { return a.max(b); }\n\
+         fn plain(x: bool) -> u32 { return x; }\n\
+         fn main() -> i32 { return 0; }\n";
+    let (_, tc) = mem(src);
+    let got: Vec<(&str, &str)> = tc.diagnostics.iter().map(|d| (d.code(), d.help().unwrap_or(""))).collect();
+    let get_ref = "`std.vec.Vec.get_ref` is declared `fn get_ref(&self, i: usize) -> &T from self`";
+    // a local fn's path starts with its module
+    let take = "take` is declared `fn take(a: u32, b: [u8; 2]) -> u32`";
+    let max = "scalars have no `max`: write `if a > b then a else b`, in parentheses where it is an operand";
+    let want = [
+        ("E0201", get_ref),
+        ("E0208", get_ref),
+        ("E0201", take),
+        ("E0201", take),
+        ("E0201", get_ref),
+        ("E0208", max),
+        ("E0201", ""),
+    ];
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for ((code, help), (want_code, want_help)) in got.iter().zip(want) {
+        assert_eq!(*code, want_code, "{got:?}");
+        if want_help == take {
+            assert!(help.ends_with(take), "{got:?}");
+        } else {
+            assert_eq!(*help, want_help, "{got:?}");
+        }
+    }
+}
+
 /// E0201 for value arms of fn types that differ only in `needs` / `without` names a change that
 /// compiles, never an `as` (E0204 for fn types): with no wanted type the fn type both arms
 /// convert to; with one, the arm not usable as it, converted alone first (in a `match`, also an

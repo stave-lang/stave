@@ -8,6 +8,7 @@
 //!   multiset exactly; `note`s are ignored.
 //! - **positive**: exit 0 and exactly the annotated `WARNING`s. With `STDOUT`, `STDERR-CONTAINS`,
 //!   `EXIT`, or `expected.*` files it is a run test: the binary runs and every expectation holds.
+//!   A run past [`Config::timeout`] is killed and fails.
 //!   A target the host cannot run (without `--runner`) is E1001: "not run", never "passed".
 //!
 //! - **stage not implemented**: a build that stopped before a stage it needed (stage0: a
@@ -29,6 +30,7 @@ pub mod stage0;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use stave_target::Triple;
 
@@ -112,6 +114,8 @@ pub struct RunRequest<'a> {
     pub artifact: Option<&'a Path>,
     /// `--runner CMD` of `stave test`.
     pub runner: Option<&'a str>,
+    /// The time limit of the run ([`Config::timeout`]).
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -119,6 +123,8 @@ pub struct RunOutcome {
     pub exit: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// The limit, when the run passed it and was killed.
+    pub timed_out: Option<Duration>,
 }
 
 /// The compile/run callback. `Err` = the harness could not do the step (the test fails).
@@ -142,6 +148,8 @@ pub struct Config {
     pub known_codes: Option<BTreeSet<Code>>,
     /// `--target T`: the target of tests without a `TARGET` annotation (`None`: host baseline).
     pub target: Option<Triple>,
+    /// The time limit of each run test's process; `None`: no limit.
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,11 +413,16 @@ fn run_one(
             "E1001: target {t} is not runnable on this host (binary built; pass --runner to run it)"
         ));
     }
-    let ran =
-        match compiler.run(&RunRequest { test: case, target, artifact: built.artifact.as_deref(), runner }) {
-            Ok(r) => r,
-            Err(e) => return Outcome::Failed(vec![format!("harness: {e}")]),
-        };
+    let artifact = built.artifact.as_deref();
+    let request = RunRequest { test: case, target, artifact, runner, timeout: cfg.timeout };
+    let ran = match compiler.run(&request) {
+        Ok(r) => r,
+        Err(e) => return Outcome::Failed(vec![format!("harness: {e}")]),
+    };
+    // a killed run has no status or output to compare
+    if let Some(limit) = ran.timed_out {
+        return Outcome::Failed(vec![format!("timed out: killed after {} s", limit.as_secs())]);
+    }
     let want = i32::from(spec.exit.unwrap_or(0));
     if ran.exit != want {
         fails.push(format!("exit status {}, expected {want}", ran.exit));

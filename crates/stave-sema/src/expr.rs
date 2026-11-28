@@ -2049,8 +2049,8 @@ impl<'a> Ck<'a> {
                     _ => {
                         let tn = self.show(recv);
                         let nm = icx.tok_str(p + 1).to_string();
-                        let d = mk("E0208", None, &[("name", &nm), ("type", &tn)], icx.tok_span(p + 1), &[]);
-                        self.report(d);
+                        let callee = self.call_ending_at(p.saturating_sub(1));
+                        self.no_member(&nm, &tn, icx.tok_span(p + 1), callee);
                         ids::ERROR
                     }
                 };
@@ -2410,11 +2410,25 @@ impl<'a> Ck<'a> {
             return ft;
         }
         let tn = self.show(t);
-        let nm = self.prog.strings.get(name);
+        let prog = self.prog;
+        let nm = prog.strings.get(name);
         let nm = if nm.is_empty() { "_" } else { nm };
-        let d = mk("E0208", None, &[("name", nm), ("type", &tn)], at, &[]);
-        self.report(d);
+        // `key`: the name token of `recv.name`, two past the receiver's last token
+        let callee = key.and_then(|k| self.call_ending_at(k.saturating_sub(2)));
+        self.no_member(nm, &tn, at, callee);
         ids::ERROR
+    }
+
+    /// E0208 (the base shape) at `at`: a value of the type shown as `ty` has no member `name`.
+    /// `callee`: the fn or method whose declaration the `help` line shows.
+    fn no_member(&mut self, name: &str, ty: &str, at: Span, callee: Option<DeclId>) {
+        let help = self.signature_help(callee);
+        let mut holes = vec![("name", name), ("type", ty)];
+        if let Some(h) = &help {
+            holes.extend(h.holes());
+        }
+        let d = mk("E0208", None, &holes, at, &[]);
+        self.report(d);
     }
 
     /// Column `name` of `soa` (a `std.soa.Soa<T>` outside `std.soa`): field `name` of the struct T
@@ -2566,13 +2580,13 @@ impl<'a> Ck<'a> {
             let expected = self.show(ret);
             let found = self.show(base);
             let roles: Vec<(&str, Span)> = rspan.map(|s| ("expected", s)).into_iter().collect();
-            let d = mk(
-                "E0201",
-                Some("no-cast"),
-                &[("expected", &expected), ("found", &found), ("operand", "?")],
-                self.icx.tok_span(tok),
-                &roles,
-            );
+            let help = self.signature_help(self.call_ending_at(tok.saturating_sub(1)));
+            let mut holes =
+                vec![("expected", expected.as_str()), ("found", found.as_str()), ("operand", "?")];
+            if let Some(h) = &help {
+                holes.extend(h.holes());
+            }
+            let d = mk("E0201", Some("no-cast"), &holes, self.icx.tok_span(tok), &roles);
             self.report(d);
         }
         inner
@@ -2678,6 +2692,7 @@ impl<'a> Ck<'a> {
     fn check_args(
         &mut self,
         at: u32,
+        callee: Option<DeclId>,
         params: &[TypeId],
         spans: &[Span],
         binds: &mut [Option<GArg>],
@@ -2705,7 +2720,7 @@ impl<'a> Ck<'a> {
             if !self.unresolved(p, binds) {
                 let want = self.subst_binds(p, binds);
                 let t = self.expr(a, Some(want));
-                let t = self.coerce(a, t, want, why);
+                let t = self.coerce_arg(callee, a, t, want, why);
                 self.note_reborrow(a, t, want);
             } else {
                 let t = self.expr(a, None);
@@ -2742,7 +2757,7 @@ impl<'a> Ck<'a> {
                 continue;
             }
             let want = self.subst_binds(p, binds);
-            let t2 = self.coerce(a, t, want, why);
+            let t2 = self.coerce_arg(callee, a, t, want, why);
             self.note_reborrow(a, t2, want);
         }
         if binds.iter().any(|b| b.is_none()) {
@@ -2755,6 +2770,21 @@ impl<'a> Ck<'a> {
                 }
             }
         }
+    }
+
+    /// [`Ck::coerce`] of argument `a` of a call of `callee`.
+    fn coerce_arg(
+        &mut self,
+        callee: Option<DeclId>,
+        a: u32,
+        got: Ty,
+        want: TypeId,
+        why: Option<Span>,
+    ) -> TypeId {
+        self.help_callee = callee;
+        let t = self.coerce(a, got, want, why);
+        self.help_callee = None;
+        t
     }
 
     fn note_reborrow(&mut self, a: u32, t: TypeId, want: TypeId) {
@@ -2915,7 +2945,7 @@ impl<'a> Ck<'a> {
         match st {
             St::Fn { decl, targs } => {
                 let Some(sig) = self.sigs.fn_sig(decl) else { return self.args_only(args) };
-                if !self.arity(n, paren, sig.params.len(), args.len(), sig.variadic) {
+                if !self.decl_arity(decl, n, paren, sig.params.len(), args.len(), sig.variadic) {
                     return self.args_only(args);
                 }
                 if sig.is_unsafe {
@@ -2935,17 +2965,19 @@ impl<'a> Ck<'a> {
                     }
                 }
                 let params = sig.params.clone();
-                self.check_args(n, &params, &sig.param_spans, &mut binds, args, sig.ret, hint);
+                let spans = &sig.param_spans;
+                self.check_args(n, Some(decl), &params, spans, &mut binds, args, sig.ret, hint);
                 let gargs: Vec<GArg> = binds.into_iter().flatten().collect();
                 if sig.abi != crate::sigs::Abi::Intrinsic {
                     self.target(paren, Target::Fn { decl, args: gargs.clone() });
                 }
                 self.site(paren, cspan, decl, &gargs);
+                self.called(paren, decl);
                 Ty::T(self.tys.subst(sig.ret, &gargs, None))
             }
             St::Assoc { method, impl_args, targs } => {
                 let Some(sig) = self.sigs.fn_sig(method) else { return self.args_only(args) };
-                if !self.arity(n, paren, sig.params.len(), args.len(), false) {
+                if !self.decl_arity(method, n, paren, sig.params.len(), args.len(), false) {
                     return self.args_only(args);
                 }
                 self.method_checks(method, cspan);
@@ -2964,10 +2996,12 @@ impl<'a> Ck<'a> {
                     }
                 }
                 let params = sig.params.clone();
-                self.check_args(n, &params, &sig.param_spans, &mut binds, args, sig.ret, hint);
+                let spans = &sig.param_spans;
+                self.check_args(n, Some(method), &params, spans, &mut binds, args, sig.ret, hint);
                 let gargs: Vec<GArg> = binds.into_iter().flatten().collect();
                 self.target(paren, Target::Fn { decl: method, args: gargs.clone() });
                 self.site(paren, cspan, method, &gargs);
+                self.called(paren, method);
                 Ty::T(self.tys.subst(sig.ret, &gargs, None))
             }
             St::TraitMethod { method, trait_decl, trait_args, targs } => {
@@ -3020,7 +3054,7 @@ impl<'a> Ck<'a> {
                     }
                 }
                 let ret = self.adt_self_type(adt, adef.generics.len());
-                self.check_args(n, &params, &spans, &mut binds, args, ret, hint);
+                self.check_args(n, None, &params, &spans, &mut binds, args, ret, hint);
                 let gargs: Vec<GArg> = binds.into_iter().flatten().collect();
                 let gens = adef.generics.clone();
                 self.check_bounds(cspan, adt, &gens, &gargs, None);
@@ -3221,15 +3255,32 @@ impl<'a> Ck<'a> {
             return true;
         }
         let text = self.icx.span_text(self.call_text_span(n, paren)).to_string();
-        let d = mk(
-            "E0201",
-            Some("arity"),
-            &[("operand", &text), ("count", &want.to_string()), ("given", &got.to_string())],
-            self.icx.tok_span(paren),
-            &[],
-        );
+        let (count, given) = (want.to_string(), got.to_string());
+        let help = self.signature_help(self.help_callee);
+        let mut holes =
+            vec![("operand", text.as_str()), ("count", count.as_str()), ("given", given.as_str())];
+        if let Some(h) = &help {
+            holes.extend(h.holes());
+        }
+        let d = mk("E0201", Some("arity"), &holes, self.icx.tok_span(paren), &[]);
         self.report(d);
         false
+    }
+
+    /// [`Ck::arity`] of a call of declared fn or method `callee`.
+    fn decl_arity(
+        &mut self,
+        callee: DeclId,
+        n: u32,
+        paren: u32,
+        want: usize,
+        got: usize,
+        variadic: bool,
+    ) -> bool {
+        self.help_callee = Some(callee);
+        let ok = self.arity(n, paren, want, got, variadic);
+        self.help_callee = None;
+        ok
     }
 
     /// `old(e)` (resolution gives the name this meaning only inside a contract clause): the type
@@ -3567,7 +3618,7 @@ impl<'a> Ck<'a> {
         let ctok = self.callee_tok(n, paren);
         let cspan = self.icx.tok_span(ctok);
         let Some(sig) = self.sigs.fn_sig(method) else { return self.args_only(args) };
-        if !self.arity(n, paren, sig.params.len(), args.len(), false) {
+        if !self.decl_arity(method, n, paren, sig.params.len(), args.len(), false) {
             return self.args_only(args);
         }
         self.method_checks(method, cspan);
@@ -3593,7 +3644,7 @@ impl<'a> Ck<'a> {
             binds[ng] = Some(GArg::Type(s));
         }
         let spans = sig.param_spans.clone();
-        self.check_args(n, &params, &spans, &mut binds, args, ret, hint);
+        self.check_args(n, Some(method), &params, &spans, &mut binds, args, ret, hint);
         let all: Vec<GArg> = binds.into_iter().flatten().collect();
         let s = match all.get(ng) {
             Some(GArg::Type(t)) => *t,
@@ -3617,6 +3668,7 @@ impl<'a> Ck<'a> {
         let mut site_args = targs_all.clone();
         site_args.push(GArg::Type(s));
         self.site(paren, cspan, method, &site_args);
+        self.called(paren, method);
         let r = self.tys.subst(ret, &all, None);
         Ty::T(r)
     }
@@ -3681,8 +3733,8 @@ impl<'a> Ck<'a> {
                     else {
                         let tn = self.show(recv);
                         let nm = self.prog.strings.get(name).to_string();
-                        let d = mk("E0208", None, &[("name", &nm), ("type", &tn)], sspan, &[]);
-                        self.report(d);
+                        let callee = self.call_ending_at(seg.saturating_sub(2));
+                        self.no_member(&nm, &tn, sspan, callee);
                         return self.args_only(args);
                     };
                     if b.is_unsafe {
@@ -3725,11 +3777,11 @@ impl<'a> Ck<'a> {
                     let Some(sk) = sig.self_kind else {
                         let tn = self.show(recv);
                         let nm = self.prog.strings.get(name).to_string();
-                        let d = mk("E0208", None, &[("name", &nm), ("type", &tn)], sspan, &[]);
-                        self.report(d);
+                        // the declaration shows that it takes no receiver
+                        self.no_member(&nm, &tn, sspan, Some(method));
                         return self.args_only(args);
                     };
-                    if !self.arity(n, paren, sig.params.len() - 1, args.len(), false) {
+                    if !self.decl_arity(method, n, paren, sig.params.len() - 1, args.len(), false) {
                         return self.args_only(args);
                     }
                     let np = sig.n_parent as usize;
@@ -3748,10 +3800,11 @@ impl<'a> Ck<'a> {
                     }
                     let params: Vec<TypeId> = sig.params[1..].to_vec();
                     let spans: Vec<Span> = sig.param_spans.get(1..).unwrap_or(&[]).to_vec();
-                    self.check_args(n, &params, &spans, &mut binds, args, sig.ret, hint);
+                    self.check_args(n, Some(method), &params, &spans, &mut binds, args, sig.ret, hint);
                     let gargs: Vec<GArg> = binds.into_iter().flatten().collect();
                     let adjust = self.adjust_for(level, sk);
                     self.method_target(seg, false, m.clone(), gargs.clone(), adjust, sspan);
+                    self.called(paren, method);
                     Ty::T(self.tys.subst(sig.ret, &gargs, None))
                 }
                 MethodRef::Bound { method, ref trait_args, self_ty } => {
@@ -3759,11 +3812,10 @@ impl<'a> Ck<'a> {
                     let Some(sk) = sig.self_kind else {
                         let tn = self.show(recv);
                         let nm = self.prog.strings.get(name).to_string();
-                        let d = mk("E0208", None, &[("name", &nm), ("type", &tn)], sspan, &[]);
-                        self.report(d);
+                        self.no_member(&nm, &tn, sspan, Some(method));
                         return self.args_only(args);
                     };
-                    if !self.arity(n, paren, sig.params.len() - 1, args.len(), false) {
+                    if !self.decl_arity(method, n, paren, sig.params.len() - 1, args.len(), false) {
                         return self.args_only(args);
                     }
                     let np = sig.n_parent as usize;
@@ -3784,10 +3836,11 @@ impl<'a> Ck<'a> {
                         sig.params[1..].iter().map(|&p| self.tys.subst(p, &[], Some(self_ty))).collect();
                     let ret = self.tys.subst(sig.ret, &[], Some(self_ty));
                     let spans: Vec<Span> = sig.param_spans.get(1..).unwrap_or(&[]).to_vec();
-                    self.check_args(n, &params, &spans, &mut binds, args, ret, hint);
+                    self.check_args(n, Some(method), &params, &spans, &mut binds, args, ret, hint);
                     let gargs: Vec<GArg> = binds.into_iter().flatten().collect();
                     let adjust = self.adjust_for(level, sk);
                     self.method_target(seg, false, m.clone(), gargs.clone(), adjust, sspan);
+                    self.called(paren, method);
                     Ty::T(self.tys.subst(ret, &gargs, None))
                 }
             },
@@ -3805,8 +3858,25 @@ impl<'a> Ck<'a> {
                 }
                 let tn = self.show(recv);
                 let nm = self.prog.strings.get(name).to_string();
-                let d = mk("E0208", None, &[("name", &nm), ("type", &tn)], sspan, &[]);
-                self.report(d);
+                let (value, _) = self.tys.peel_refs(recv);
+                let scalar = self.tys.int(value).is_some() || self.tys.is_float(value);
+                // a scalar has no `max` or `min`: the help writes the comparison instead
+                let cmp = match nm.as_str() {
+                    "max" if scalar => Some(">"),
+                    "min" if scalar => Some("<"),
+                    _ => None,
+                };
+                match cmp {
+                    Some(cmp) => {
+                        let holes = [("name", nm.as_str()), ("type", tn.as_str()), ("cmp", cmp)];
+                        let d = mk("E0208", Some("scalar-order"), &holes, sspan, &[]);
+                        self.report(d);
+                    }
+                    None => {
+                        let callee = self.call_ending_at(seg.saturating_sub(2));
+                        self.no_member(&nm, &tn, sspan, callee);
+                    }
+                }
                 self.args_only(args)
             }
         }
@@ -4019,7 +4089,7 @@ impl<'a> Ck<'a> {
             }
         }
         let ret = self.adt_self_type(adt, ng);
-        self.check_args(n, &params, &spans, &mut binds, &nodes, ret, hint);
+        self.check_args(n, None, &params, &spans, &mut binds, &nodes, ret, hint);
         let gargs: Vec<GArg> = binds.into_iter().flatten().collect();
         let t = self.tys.mk_adt(adt, gargs.clone());
         for (fi, f) in v.fields.iter().enumerate() {
@@ -4062,6 +4132,7 @@ impl<'a> Ck<'a> {
         };
         let st = self.expr(scrut, None);
         let st = self.force(st);
+        let source = self.call_of_expr(scrut);
         let before = self.diverges;
         let mut all_div = true;
         let mut result: Option<Ty> = None;
@@ -4072,7 +4143,9 @@ impl<'a> Ck<'a> {
             let ak = icx.kids_vec(arm);
             let Some(&ap) = ak.first() else { continue };
             let guard = if ak.len() >= 3 { Some(ak[1]) } else { None };
+            self.help_callee = source;
             crate::patterns::check_arm(self, ap, st, guard.is_some(), k as u32, &mut rows);
+            self.help_callee = None;
             if let Some(g) = guard {
                 self.check_expr(g, ids::BOOL, None);
             }
@@ -4107,6 +4180,7 @@ impl<'a> Ck<'a> {
         self.diverges = false;
         let st = self.expr(scrut, None);
         let st = self.force(st);
+        let source = self.call_of_expr(scrut);
         let scrut_div = std::mem::take(&mut self.diverges);
         let mut rows = Vec::new();
         let mut all_div = true;
@@ -4116,7 +4190,9 @@ impl<'a> Ck<'a> {
             let ak = icx.kids_vec(arm);
             let Some(&ap) = ak.first() else { continue };
             let guard = if ak.len() >= 3 { Some(ak[1]) } else { None };
+            self.help_callee = source;
             crate::patterns::check_arm(self, ap, st, guard.is_some(), k as u32, &mut rows);
+            self.help_callee = None;
             if let Some(g) = guard {
                 self.check_expr(g, ids::BOOL, None);
             }

@@ -470,6 +470,25 @@ fn prelude_only_for_packages_depending_on_std() {
     assert!(d[0].contains("x.stv"), "{d:?}");
 }
 
+/// `vec.X` for a `pub` item of `std.vec` without the import is E0101 naming the import, in a
+/// type and before a turbofish alike; the other steps after a built-in type keep the plain
+/// message.
+#[test]
+fn unimported_std_vec_names_the_import() {
+    let main = "fn f(x: vec.Vec<u8>) {\n    let v = vec.Vec::<u8>.new();\n}\n\
+        fn g(a: vec.helper, b: vec.Nope, c: u32.Vec) {\n}\n\
+        fn main() -> i32 {\n    return 0;\n}\n";
+    let p = mem(&[
+        ("stave.toml", TOML),
+        ("/std/vec.stv", "pub struct Vec {}\nfn helper() {\n}\n"),
+        ("src/main.stv", main),
+    ]);
+    let d = diag_lines(&p);
+    assert_eq!(codes(&p), ["E0101"; 5], "{d:?}");
+    let named = "cannot find `Vec` in this scope: `vec` here is the built-in type, not the module `std.vec`";
+    assert_eq!(d.iter().filter(|l| l.contains(named)).count(), 2, "{d:?}");
+}
+
 /// An unreadable source file is E1003 at its offset 0, never a crash.
 #[test]
 fn unreadable_source_file_is_e1003() {

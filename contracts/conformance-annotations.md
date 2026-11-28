@@ -49,7 +49,8 @@ number) gets the same meaning as `STDOUT expected.stdout` / `EXIT n`.
   equals the annotated multiset exactly. `note` diagnostics are ignored.
 - **Positive**: no `ERROR` annotation. The build must exit 0 and emit exactly the annotated
   `WARNING`s (none if unannotated). With `STDOUT`, `STDERR-CONTAINS`, `EXIT`, or `expected.*`
-  files it is a **run test**: the binary runs and every stated expectation must hold.
+  files it is a **run test**: the binary runs and every stated expectation must hold. A run past
+  the `stave test` time limit ([cli.md](cli.md) "Time limit") is killed and fails the test.
 - A target the host cannot run (without `--runner`) is E1001 for run tests: reported as "not run",
   never "passed". Check-only and negative tests are not affected.
 - Every code in an annotation must exist in the registry: the union of

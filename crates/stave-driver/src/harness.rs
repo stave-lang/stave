@@ -6,7 +6,8 @@
 //! ([`crate::exec::test_fns`]). Each entry is linked as its own executable whose `__stave_main`
 //! calls that test (one process per test, so a panic, exit 101, fails only that test), and run
 //! from memory ([`crate::exec::Executable`]) with the package directory as the working
-//! directory. A test passes iff it exits 0.
+//! directory. A test passes iff it exits 0 within [`Selection::timeout`]; the report of a failed
+//! one shows the end of its stdout.
 //!
 //! A `test fn` with parameters is called by a generated fn instead ([`add_caller`]): one call per
 //! input of [`stave_sema::testgen::inputs`], in order, all in one process. Scalars are constants;
@@ -18,15 +19,25 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use stave_ir::layout::{Layouts, Shape};
 use stave_ir::{Const, FuncBuilder, FuncId, InstanceId, Module, Op, Operand, Static, TypeId, TypeKey};
 use stave_sema::testgen::{Domain, Gen, Value};
 
 use crate::build::{self, Failure};
-use crate::exec::{self, Executable, RunSpec};
+use crate::exec::{self, Executable, Limited, RunSpec};
 use crate::pipeline::{self, Goal, Options};
 use crate::shipped::Library;
+
+/// The time limit of one test process unless `stave test --timeout` says otherwise.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The most lines of a failed test's output that its report shows (stdout, and the stderr of a
+/// test that ran out of time).
+pub const TAIL_LINES: usize = 20;
+/// The most bytes of those lines.
+pub const TAIL_BYTES: usize = 4096;
 
 /// The stdout line a `test fn` with parameters writes as an input starts
 /// (`runtime.panic.test_input`).
@@ -47,16 +58,30 @@ pub struct TestFnResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TestFnOutcome {
     Passed,
-    /// Exit status and stderr of the test process.
+    /// The test process did not exit with status 0 in time. `stdout` is the end of what it wrote
+    /// ([`tail`], without the input markers); `stderr` is all of it, after a timeout its end.
     Failed {
-        exit: i32,
+        ending: Ending,
+        stdout: String,
         stderr: String,
     },
     /// Built but not runnable here (E1001).
     NotRun,
     /// A `test fn` with parameters that ran no input, or whose process stopped before its last
-    /// input with status 0 (the reason): a failure.
-    Incomplete(String),
+    /// input with status 0 (`why`): a failure. `stdout` as for `Failed`.
+    Incomplete {
+        why: String,
+        stdout: String,
+    },
+}
+
+/// How the process of a failed test ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// With this exit status.
+    Exit(i32),
+    /// Killed: it ran past this time limit.
+    TimedOut(Duration),
 }
 
 /// What happened to the inputs of a `test fn` with parameters.
@@ -88,7 +113,7 @@ impl TestFnReport {
     pub fn failed(&self) -> usize {
         self.results
             .iter()
-            .filter(|r| matches!(r.outcome, TestFnOutcome::Failed { .. } | TestFnOutcome::Incomplete(_)))
+            .filter(|r| matches!(r.outcome, TestFnOutcome::Failed { .. } | TestFnOutcome::Incomplete { .. }))
             .count()
     }
 
@@ -122,22 +147,28 @@ impl TestFnReport {
                 TestFnOutcome::NotRun => {
                     let _ = writeln!(s, "not run   test {}: E1001: target not runnable on this host", r.name);
                 }
-                TestFnOutcome::Incomplete(why) => {
+                TestFnOutcome::Incomplete { why, stdout } => {
                     let _ = writeln!(s, "FAILED    test {}: {why}", r.name);
+                    push_stdout(&mut s, stdout);
                 }
-                TestFnOutcome::Failed { exit, stderr } => {
+                TestFnOutcome::Failed { ending, stdout, stderr } => {
+                    let (tag, how) = match ending {
+                        Ending::Exit(exit) => ("FAILED", format!("(exit {exit})")),
+                        Ending::TimedOut(limit) => ("TIMEOUT", format!("after {} s", limit.as_secs())),
+                    };
                     match r.inputs.as_ref().and_then(|i| i.failing.as_ref().map(|f| (i, f))) {
                         Some((i, (k, _))) => {
                             let _ = writeln!(
                                 s,
-                                "FAILED    test {} (exit {exit}) at input {k} ({} of {} started)",
+                                "{tag:<9} test {} {how} at input {k} ({} of {} started)",
                                 r.name, i.started, i.total
                             );
                         }
                         None => {
-                            let _ = writeln!(s, "FAILED    test {} (exit {exit})", r.name);
+                            let _ = writeln!(s, "{tag:<9} test {} {how}", r.name);
                         }
                     }
+                    push_stdout(&mut s, stdout);
                     for l in stderr.lines() {
                         let _ = writeln!(s, "    {l}");
                     }
@@ -163,6 +194,54 @@ impl TestFnReport {
     }
 }
 
+/// The lines of a failed test's stdout, marked apart from its stderr.
+fn push_stdout(s: &mut String, stdout: &str) {
+    for l in stdout.lines() {
+        let _ = writeln!(s, "    stdout: {l}");
+    }
+}
+
+/// The end of `bytes` as text: its last [`TAIL_LINES`] lines, of at most [`TAIL_BYTES`] bytes (a
+/// longer end starts inside a line, at a character boundary).
+pub fn tail(bytes: &[u8]) -> String {
+    let mut end = &bytes[bytes.len().saturating_sub(TAIL_BYTES)..];
+    if end.len() < bytes.len() {
+        while let [0x80..=0xBF, rest @ ..] = end {
+            end = rest;
+        }
+    }
+    // a final newline ends the last line, it starts none
+    let body = end.strip_suffix(b"\n").unwrap_or(end);
+    let newlines = body.iter().enumerate().rev().filter(|(_, b)| **b == b'\n');
+    let start = newlines.map(|(i, _)| i + 1).nth(TAIL_LINES - 1).unwrap_or(0);
+    String::from_utf8_lossy(&end[start..]).into_owned()
+}
+
+/// `stdout` without the input markers of a `test fn` with parameters.
+fn without_markers(stdout: &[u8]) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(stdout.len());
+    let mut rest = stdout;
+    while let Some((&first, after)) = rest.split_first() {
+        match [INPUT_MARKER, SKIP_MARKER].into_iter().find(|m| rest.starts_with(m)) {
+            Some(marker) => rest = &rest[marker.len()..],
+            None => {
+                kept.push(first);
+                rest = after;
+            }
+        }
+    }
+    kept
+}
+
+/// The failure of a test process that ran as `r`.
+fn failed(r: &Limited) -> TestFnOutcome {
+    let (ending, stderr) = match r.timed_out {
+        Some(limit) => (Ending::TimedOut(limit), tail(&r.ran.stderr)),
+        None => (Ending::Exit(r.ran.exit), String::from_utf8_lossy(&r.ran.stderr).into_owned()),
+    };
+    TestFnOutcome::Failed { ending, stdout: tail(&without_markers(&r.ran.stdout)), stderr }
+}
+
 /// Why the harness could not run.
 #[derive(Debug)]
 pub enum HarnessError {
@@ -175,7 +254,7 @@ pub enum HarnessError {
     Selection(String),
 }
 
-/// Which tests and inputs to run.
+/// Which tests and inputs to run, and how long each may take.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Selection<'a> {
     /// A substring of the test's path, or (`exact`) the whole path.
@@ -186,6 +265,8 @@ pub struct Selection<'a> {
     pub runner: Option<&'a str>,
     /// `--input N`: only input N of the one selected `test fn`, which must have parameters.
     pub input: Option<usize>,
+    /// The time limit of each test process, over all its inputs; `None`: no limit.
+    pub timeout: Option<Duration>,
 }
 
 impl Selection<'_> {
@@ -270,16 +351,9 @@ pub fn run(
             } else {
                 let spec = RunSpec { args: &[], runner, cwd: Some(&cwd), inherit: false };
                 let r = Executable::new(&format!("test{k}"), built.image.bytes())
-                    .and_then(|mut x| x.run(&spec))
+                    .and_then(|mut x| x.run_within(&spec, sel.timeout))
                     .map_err(|e| HarnessError::Io(format!("test {name}: {e}")))?;
-                if r.exit == 0 {
-                    TestFnOutcome::Passed
-                } else {
-                    TestFnOutcome::Failed {
-                        exit: r.exit,
-                        stderr: String::from_utf8_lossy(&r.stderr).into_owned(),
-                    }
-                }
+                if r.timed_out.is_none() && r.ran.exit == 0 { TestFnOutcome::Passed } else { failed(&r) }
             };
             report.results.push(TestFnResult { name, outcome, inputs: None });
             continue;
@@ -293,18 +367,16 @@ pub fn run(
                     all.len(),
                     all.len().max(1) - 1
                 );
-                report.results.push(TestFnResult {
-                    name,
-                    outcome: TestFnOutcome::Incomplete(why),
-                    inputs: None,
-                });
+                let outcome = TestFnOutcome::Incomplete { why, stdout: String::new() };
+                report.results.push(TestFnResult { name, outcome, inputs: None });
                 continue;
             }
             None => (0..all.len()).collect(),
         };
         if chosen.is_empty() {
             let why = "its `requires` ranges admit no input".to_string();
-            report.results.push(TestFnResult { name, outcome: TestFnOutcome::Incomplete(why), inputs: None });
+            let outcome = TestFnOutcome::Incomplete { why, stdout: String::new() };
+            report.results.push(TestFnResult { name, outcome, inputs: None });
             continue;
         }
         let picked: Vec<&[Value]> = chosen.iter().map(|&i| all[i].as_slice()).collect();
@@ -321,25 +393,29 @@ pub fn run(
         }
         let spec = RunSpec { args: &[], runner, cwd: Some(&cwd), inherit: false };
         let r = Executable::new(&format!("test{k}"), built.image.bytes())
-            .and_then(|mut x| x.run(&spec))
+            .and_then(|mut x| x.run_within(&spec, sel.timeout))
             .map_err(|e| HarnessError::Io(format!("test {name}: {e}")))?;
-        let (started, skipped) = (count(&r.stdout, INPUT_MARKER), count(&r.stdout, SKIP_MARKER));
+        let (started, skipped) = (count(&r.ran.stdout, INPUT_MARKER), count(&r.ran.stdout, SKIP_MARKER));
         let mut inputs = InputReport { total: chosen.len(), started, skipped, failing: None, replay: None };
-        let outcome = if r.exit == 0 {
+        let incomplete = |why: String| {
+            let stdout = tail(&without_markers(&r.ran.stdout));
+            TestFnOutcome::Incomplete { why, stdout }
+        };
+        let outcome = if r.timed_out.is_none() && r.ran.exit == 0 {
             if started != chosen.len() {
                 // The process ended with status 0 before its last input (an explicit exit).
-                TestFnOutcome::Incomplete(format!("exited after {started} of {} inputs", chosen.len()))
+                incomplete(format!("exited after {started} of {} inputs", chosen.len()))
             } else if started == skipped {
-                TestFnOutcome::Incomplete(format!("`requires` skipped all {skipped} inputs"))
+                incomplete(format!("`requires` skipped all {skipped} inputs"))
             } else {
                 TestFnOutcome::Passed
             }
         } else {
             if let Some(&i) = started.checked_sub(1).and_then(|s| chosen.get(s)) {
                 inputs.failing = Some((i, domain.show(&all[i])));
-                inputs.replay = Some(replay(root, &name, i, opts, triple, runner));
+                inputs.replay = Some(replay(root, &name, i, opts, triple, &sel));
             }
-            TestFnOutcome::Failed { exit: r.exit, stderr: String::from_utf8_lossy(&r.stderr).into_owned() }
+            failed(&r)
         };
         report.results.push(TestFnResult { name, outcome, inputs: Some(inputs) });
     }
@@ -369,7 +445,7 @@ fn replay(
     i: usize,
     opts: &Options,
     triple: stave_target::Triple,
-    runner: Option<&str>,
+    sel: &Selection<'_>,
 ) -> String {
     let mut c = format!(
         "stave test {} --filter {} --exact --input {i}",
@@ -380,8 +456,12 @@ fn replay(
         c.push_str(" --release");
     }
     let _ = write!(c, " --target {triple}");
-    if let Some(r) = runner {
+    if let Some(r) = sel.runner {
         let _ = write!(c, " --runner {}", word(r));
+    }
+    if sel.timeout != Some(DEFAULT_TIMEOUT) {
+        // `--timeout 0`: no limit
+        let _ = write!(c, " --timeout {}", sel.timeout.map_or(0, |t| t.as_secs()));
     }
     c
 }
@@ -536,4 +616,72 @@ fn encode(lay: &Layouts, t: TypeId, v: &Value, out: &mut [u8], off: usize) -> Re
         _ => return Err(format!("no encoding of {v:?} in {:?}", l.shape)),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_keeps_the_last_lines_and_bytes() {
+        assert_eq!(tail(b""), "");
+        assert_eq!(tail(b"a\nb\n"), "a\nb\n");
+        let all: String = (0..30).map(|i| format!("{i}\n")).collect();
+        let last: String = (10..30).map(|i| format!("{i}\n")).collect();
+        assert_eq!(tail(all.as_bytes()), last);
+        // the same lines without the final newline
+        assert_eq!(tail(all.trim_end().as_bytes()), last.trim_end());
+        // empty lines count
+        assert_eq!(tail(&[b'\n'; 40]), "\n".repeat(TAIL_LINES));
+        // one long line: its end, starting at a character boundary
+        let long = "é".repeat(TAIL_BYTES);
+        assert_eq!(tail(format!("{long}x").as_bytes()), format!("{}x", "é".repeat(TAIL_BYTES / 2 - 1)));
+    }
+
+    #[test]
+    fn markers_leave_the_output() {
+        let out = [b"a".as_slice(), INPUT_MARKER, b"b\n", SKIP_MARKER, INPUT_MARKER, b"\x01c"].concat();
+        assert_eq!(without_markers(&out), b"ab\n\x01c");
+    }
+
+    #[test]
+    fn failure_reports() {
+        let ran = exec::Ran { exit: 137, stdout: b"dbg\n".to_vec(), stderr: b"err\n".to_vec() };
+        let limit = Duration::from_secs(2);
+        let report = TestFnReport {
+            results: vec![TestFnResult {
+                name: "main.spin".to_string(),
+                outcome: failed(&Limited { ran: ran.clone(), timed_out: Some(limit) }),
+                inputs: None,
+            }],
+        };
+        assert_eq!(
+            report.render(),
+            "TIMEOUT   test main.spin after 2 s\n    stdout: dbg\n    err\n\
+             test fns: 0 passed, 1 failed, 0 not run\n"
+        );
+        let exited = failed(&Limited { ran, timed_out: None });
+        assert_eq!(
+            exited,
+            TestFnOutcome::Failed {
+                ending: Ending::Exit(137),
+                stdout: "dbg\n".to_string(),
+                stderr: "err\n".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn replay_repeats_a_limit_that_is_not_the_default() {
+        let opts = Options::new(Goal::Check);
+        let triple = stave_target::Triple::GpuSm86;
+        let line = |timeout: Option<Duration>| {
+            let sel = Selection { timeout, ..Selection::default() };
+            replay(Path::new("."), "main.t", 3, &opts, triple, &sel)
+        };
+        let base = format!("stave test . --filter main.t --exact --input 3 --target {triple}");
+        assert_eq!(line(Some(DEFAULT_TIMEOUT)), base);
+        assert_eq!(line(Some(Duration::from_secs(5))), format!("{base} --timeout 5"));
+        assert_eq!(line(None), format!("{base} --timeout 0"));
+    }
 }

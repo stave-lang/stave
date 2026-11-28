@@ -52,15 +52,19 @@
 #             whose edit roles the compiler does not supply carries no edits and is "placeholder".
 #             An edit at a role may be an insertion: the compiler supplies a span of length 0
 #   Codes whose rule ends "(planned)" are registered before the compiler emits them.
-#   cases     optional { case-name = { message, labels, fix } } for a code with several shapes;
-#             the compiler picks the case, keys not given in a case come from the entry (each key
-#             is replaced whole: a case `fix` replaces the entry's description, applicability, and
-#             edits)
+#   help      optional template: one advisory line, a fix hint or the signature the program has
+#             to match. It prints only when the compiler supplies every hole it names. stage0
+#             only: the stage1 table has the holes but no `help`, and no dump holds the line, so
+#             the stage1 gate does not compare it. It never replaces `message` or `fix`
+#   cases     optional { case-name = { message, labels, fix, help } } for a code with several
+#             shapes; the compiler picks the case, keys not given in a case come from the entry
+#             (each key is replaced whole: a case `fix` replaces the entry's description,
+#             applicability, and edits)
 # Template syntax: {hole} inserts a hole; {{ and }} are literal braces; backticks are literal.
 # Style: types, code (names, paths, operators, source text, target and feature names), and flags
 # are always in backticks in message, label, and fix text, e.g. "expected `{expected}`",
 # "`--compiler gpu`: ...". Holes of kind text-literal whose choices are prose stay bare.
-# Rendered message, label, and fix description text is one line. In those positions a `source`
+# Rendered message, label, fix description, and help text is one line. In those positions a `source`
 # hole value is normalized: every run of whitespace (space, tab, LF, VT, FF, CR; newlines
 # included) becomes one space, and leading and trailing whitespace is removed. Any other hole value
 # with a newline there is a render error. Edit replacements take hole values unchanged (they may
@@ -366,8 +370,8 @@ fix = { description = "write `-> (fn(..) {kw}(..))` for the returned fn type's c
 code = "E0101"
 severity = "error"
 area = "resolve"
-rule = "unresolved name"
-holes = { name = "name" }
+rule = "unresolved name; case `unimported`: a path step after the built-in type `vec` that names a `pub` item of `std.vec`, in a module that may import it (the import is missing; nothing else is reported for the path)"
+holes = { name = "name", module = "path" }
 message = "cannot find `{name}` in this scope"
 labels = [{ at = "primary", text = "not found" }]
 fix = { description = "declare `{name}`, import the module that defines it, or correct the spelling" }
@@ -381,6 +385,10 @@ fix = { description = "name a struct, enum, type alias, generic parameter, or bu
 message = "`{name}` is not a trait"
 labels = [{ at = "primary", text = "expected a trait here" }]
 fix = { description = "name a trait in the bound or after `impl`" }
+
+[diag.cases.unimported]
+message = "cannot find `{name}` in this scope: `vec` here is the built-in type, not the module `{module}`"
+fix = { description = "add `import {module};`" }
 
 [[diag]]
 code = "E0102"
@@ -485,11 +493,12 @@ code = "E0201"
 severity = "error"
 area = "types"
 rule = "mismatched types, with no implicit conversion; cases `fn-arms`, `fn-arms-wanted`: value `if` / `match` arms of fn types that differ only in `needs` or `without`; the fix names a form that converts (cases `cast-marked`, `some`, `ok`, `unwrap-option`, `unwrap-result`, `borrow`, `borrow-mut`, `deref`), plain `as` only where the cast table admits it, else case `no-cast`"
-holes = { expected = "type", found = "type", operand = "source", count = "int", given = "int", common = "type", cast = "text-literal" }
+holes = { expected = "type", found = "type", operand = "source", count = "int", given = "int", common = "type", cast = "text-literal", callee = "path", signature = "source" }
 choices = { cast = ["as%", "as|", "as~"] }
 message = "mismatched types: expected `{expected}`, found `{found}`"
 labels = [{ at = "primary", text = "this is `{found}`" }, { at = "expected", text = "`{expected}` required by this" }]
 fix = { description = "convert explicitly: `{operand} as {expected}` (or `as%`, `as|`, `as?`, `as~` when lossy)", edits = [{ at = "primary", replacement = "{operand} as {expected}" }] }
+help = "`{callee}` is declared `{signature}`"
 
 [diag.cases.cast-marked]
 fix = { description = "convert explicitly: `{operand} {cast} {expected}` (plain `as` from `{found}` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)", edits = [{ at = "primary", replacement = "{operand} {cast} {expected}" }] }
@@ -689,11 +698,16 @@ fix = { description = "end every path of `{name}` with a call of a `-> never` fn
 code = "E0208"
 severity = "error"
 area = "types"
-rule = "no method or field `<name>` on type `<T>`; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)"
-holes = { name = "name", type = "type", missing = "pattern", added = "pattern", mask = "type" }
+rule = "no method or field `<name>` on type `<T>`; case `scalar-order`: `max` or `min` on an int or float, the base text with a `help` that writes the comparison; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)"
+holes = { name = "name", type = "type", missing = "pattern", added = "pattern", mask = "type", callee = "path", signature = "source", cmp = "text-literal" }
+choices = { cmp = [">", "<"] }
 message = "no method or field `{name}` on type `{type}`"
 labels = [{ at = "primary", text = "`{type}` has no `{name}`" }]
 fix = { description = "correct the spelling, or convert the value to a type that has `{name}` (`stave explain E0208`)" }
+help = "`{callee}` is declared `{signature}`"
+
+[diag.cases.scalar-order]
+help = "scalars have no `{name}`: write `if a {cmp} b then a else b`, in parentheses where it is an operand"
 
 [diag.cases.missing-field]
 message = "missing field `{name}` in a literal of `{type}`"
@@ -728,11 +742,14 @@ fix = { description = "use `never` only after `->` of a fn signature or a fn typ
 code = "E0210"
 severity = "error"
 area = "types"
-rule = "expression statement whose type is not `()` or `never` (a discarded value); discard explicitly with `let _ = e;`"
+rule = "expression statement whose type is not `()` or `never` (a discarded value); discard explicitly with `let _ = e;`; case `result`: the value is a `std.core.Result`, so the discard is no `exact` fix"
 holes = { type = "type" }
 message = "unused value of type `{type}`"
 labels = [{ at = "primary", text = "value discarded here" }]
 fix = { description = "use the value, or discard it explicitly with `let _ = ..;`", applicability = "exact", edits = [{ at = "start", replacement = "let _ = " }] }
+
+[diag.cases.result]
+fix = { description = "handle the error (`?` in a fn returning `Result`, `match`, or `.unwrap()`), or discard it on purpose with `let _ = ..;`", applicability = "maybe", edits = [{ at = "start", replacement = "let _ = " }] }
 
 [[diag]]
 code = "E0211"

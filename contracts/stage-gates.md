@@ -25,7 +25,7 @@ Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in 
 | `lir` | IR text line | the IR text at level `lowered` ([checked-ir.md](checked-ir.md): after lowering and the IR verifier, before the removal of proven checks) | section order (checked-ir.md "Sections"), then instance id, block, inst |
 | `ir` | IR text line | the IR text at level `checked` (checked-ir.md: after the removal of the checks that have a witness, before the release passes) | as `lir` |
 | `opt` | IR text line | the IR text at level `opt` (checked-ir.md: after the release passes; release builds only) | as `lir` |
-| `diags` | diagnostic | the JSON line of `diagnostics.schema.json` | canonical diagnostic order (`diagnostics.schema.json`) |
+| `diags` | diagnostic | the JSON line of `diagnostics.schema.json`, without `help` | canonical diagnostic order (`diagnostics.schema.json`) |
 | `stats` | stage | `STAGE ms items rounds fallbacks peak_bytes` (informational, never compared) | pipeline order |
 
 **Field rules** (both compilers):
@@ -41,7 +41,8 @@ Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in 
   them with stage0's lines of the codes those stages report (`Stage::of_code`, driver
   `pipeline.rs`); the exit status (1 with any diagnostic, else 0) is compared where all of stage0's
   diagnostics are of those codes. E0005 counts only as the bracket depth form (the item cut); its
-  expression and type forms come from later stages.
+  expression and type forms come from later stages. No line holds the advisory `help` key that
+  `--diagnostics json` may print: the gate does not compare it, and stage1 need not print it.
 - `ast` `KIND`: the grammar rule name of the node. A node of a pass-through rule (the expression
   levels `Expr` .. `Postfix`, grammar.ebnf header) with exactly one child node and no token of its
   own does not exist: its child takes its place, in `N` numbering and in every other dump.

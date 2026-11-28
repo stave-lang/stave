@@ -223,6 +223,9 @@ pub(crate) struct Tables<'a> {
     /// Module `soa` of the built-in `std` package: the only one that sees the row built-ins (a
     /// user module may also be spelled `std.soa`).
     pub soa_module: Option<ModuleId>,
+    /// Module `vec` of the built-in `std` package: its last segment is also the name of a
+    /// built-in type.
+    pub vec_module: Option<ModuleId>,
     /// (parent, name) → member: variants of enums, fields, trait methods.
     pub members: &'a FxHashMap<(DeclId, Sym), DeclId>,
     pub methods: &'a MethodTable,
@@ -424,6 +427,27 @@ impl<'t, 'a> W<'t, 'a> {
         self.diag(d);
     }
 
+    /// `std.vec`, when step `sym` after head `base` can only mean its item with the import
+    /// missing: `base` is the built-in `vec`, which has no members, `sym` is a `pub` item of
+    /// that module, and this module may import it.
+    fn unimported(&self, base: Res, sym: Sym) -> Option<ModuleId> {
+        let sees_std = self.t.prelude_ok.get(self.module.idx()).copied().unwrap_or(false);
+        if base != Res::Prim(Prim::VecGeneric) || !sees_std {
+            return None;
+        }
+        let m = self.t.vec_module?;
+        let d = self.t.module_item(m, sym)?;
+        self.t.decl(d).is_some_and(|d| d.is_pub()).then_some(m)
+    }
+
+    /// E0101 case `unimported`: segment `seg` is an item of module `m`, which the path does not
+    /// name.
+    fn e0101_unimported(&mut self, seg: &Seg, m: ModuleId) {
+        let holes = [("name", self.name(seg.sym)), ("module", self.t.module_path(m))];
+        let d = mk("E0101", Some("unimported"), &holes, self.seg_span(seg), &[]);
+        self.diag(d);
+    }
+
     fn scope_text(&self) -> String {
         let mut s = self.t.module_path(self.module).to_string();
         for &n in self.names.iter().filter(|n| n.is_some()) {
@@ -588,7 +612,10 @@ impl<'t, 'a> W<'t, 'a> {
                     break;
                 }
                 St::TypeRel(base) => {
-                    if ns == Ns::Type {
+                    if let Some(m) = self.unimported(base, s.sym) {
+                        self.e0101_unimported(s, m);
+                        self.record(node, s, Res::Unresolved, in_fmt);
+                    } else if ns == Ns::Type {
                         self.e0101(s);
                     } else {
                         self.defer(node, s, DeferKind::TypeRelative, base);

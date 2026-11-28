@@ -24,9 +24,11 @@
 //!   host cannot run is E1001 (exit 1), checked before building.
 //! - `test [DIR]`: the conformance runner over DIR with the stage0 test compiler (builds and runs
 //!   run tests, natively or through `--runner`; `--target` applies to tests without `TARGET`);
-//!   when DIR is a package, also its `test fn`s (stave_driver::harness).
+//!   when DIR is a package, also its `test fn`s (stave_driver::harness). Each test process may
+//!   run `--timeout` seconds (default 60, 0: no limit).
 //! - `fix [--dry-run]`: `check` in rounds, applying the `exact` fixes between them ([`fix`]).
 //! - `lowering --target T [--op OP]`: the lowering table of the target's tier ([`lowering`]).
+//! - `explain EXXXX [--json]`: the registry entry of a diagnostic code ([`explain`]).
 //! - `ir emit [PKG_DIR] [--release] [--target T] [-o FILE]`: the program's IR text with its
 //!   stack section, as a build up to the removal of proven checks (diagnostics, exit codes, and
 //!   summary line of `build`).
@@ -42,6 +44,7 @@
 pub mod args;
 pub mod dup;
 pub mod effects_report;
+pub mod explain;
 pub mod fix;
 pub mod fmt;
 pub mod ir;
@@ -52,7 +55,7 @@ pub mod unsafe_report;
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use args::{Args, Cmd, DaemonCmd, DiagFormat, IrVerb, Parsed, USAGE};
 use stave_driver::build::Failure;
@@ -165,6 +168,7 @@ fn dispatch(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         (Cmd::Fix, _) => fix::run(a, out, err),
         (Cmd::Fmt, _) => fmt::run(a, out, err),
         (Cmd::Lowering, _) => lowering::run(a, out, err),
+        (Cmd::Explain, _) => explain::run(a, out, err),
         (cmd, _) => not_implemented(cmd.name(), "planned", err),
     }
 }
@@ -554,12 +558,18 @@ fn test(
         }
     };
     let target = a.explicit_target.then_some(a.target.triple);
+    // `--timeout 0`: no limit
+    let timeout = match a.timeout {
+        None => Some(harness::DEFAULT_TIMEOUT),
+        Some(s) => (s > 0).then(|| Duration::from_secs(s)),
+    };
     let cfg = Config {
         filter: a.filter.clone(),
         exact: a.exact,
         runner: a.runner.clone(),
         known_codes: Some(stage0::registry_codes()),
         target,
+        timeout,
     };
     let report = match conformance::run_suite(&root, &cfg, &mut compiler) {
         Ok(r) => r,
@@ -588,6 +598,7 @@ fn test(
             exact: a.exact,
             runner: a.runner.as_deref(),
             input: a.input,
+            timeout,
         };
         match harness::run(&pool, &root, &lib, &opts, sel) {
             Ok(r) => {
@@ -712,7 +723,8 @@ mod tests {
         let (c, _, err) = stave("test /nonexistent/stave-tests --compiler cpu");
         assert_eq!(c, EXIT_USAGE);
         assert!(err.starts_with("stave: /nonexistent/stave-tests: "), "{err}");
-        assert_eq!(stave("explain E0201").0, EXIT_USAGE);
+        assert_eq!(stave("explain E0201").0, EXIT_OK);
+        assert_eq!(stave("explain E9999").0, EXIT_USAGE);
         assert_eq!(stave("daemon stop"), (EXIT_OK, "daemon: not running\n".to_string(), String::new()));
         assert_eq!(stave("daemon status"), (EXIT_OK, "daemon: not running\n".to_string(), String::new()));
     }
@@ -729,7 +741,7 @@ mod tests {
         let (c, _, err) = stave("check --compiler gpu --diagnostics json");
         assert_eq!(c, EXIT_USER);
         assert!(
-            err.starts_with(r#"{"kind":"diagnostic","code":"E1302","severity":"error","message":"`--compiler gpu`: no usable GPU (stage1 image missing)","related":[],"fix":{"description":"use `--compiler auto`"#),
+            err.starts_with(r#"{"kind":"diagnostic","code":"E1302","severity":"error","message":"`--compiler gpu`: no usable GPU (stage1 image missing)","case":"","related":[],"fix":{"description":"use `--compiler auto`"#),
             "{err}"
         );
         assert!(err.ends_with("\"edits\":[]}}\n") && err.lines().count() == 1, "{err}");
@@ -741,7 +753,7 @@ mod tests {
         // auto falls back to stage0 (no package in the crate directory: usage error).
         assert_eq!(stave("build --compiler auto").0, EXIT_USAGE);
         // Commands that always run in stage0 ignore --compiler gpu.
-        assert_eq!(stave("explain E0201 --compiler gpu").0, EXIT_USAGE);
+        assert_eq!(stave("explain E0201 --compiler gpu").0, EXIT_OK);
     }
 
     #[test]

@@ -1,0 +1,15 @@
+//~ CHECK-ONLY
+// `vec.X` for a `pub` item `X` of `std.vec`, in a module without `import std.vec;`, is one
+// E0101 at `X` that names the import, in a type and in a value alike, with nothing after it.
+struct S {
+    items: vec.Vec<u32>, //~ ERROR E0101
+}
+
+fn in_value() -> usize {
+    let v = vec.Vec.new(); //~ ERROR E0101
+    return v.len();
+}
+
+fn main() -> i32 {
+    return 0;
+}

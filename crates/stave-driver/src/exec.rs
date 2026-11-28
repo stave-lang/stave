@@ -17,14 +17,18 @@
 //!   status. A kernel without `memfd_create` (ENOSYS, nothing else) or a system without
 //!   `/proc/self/fd` makes this process fall back to a temporary file per program
 //!   ([`fallback_note`]); other systems always use the file.
+//!   [`Executable::run_within`] adds a time limit: past it the started process (the runner, when
+//!   one is given) is killed. Processes that one started are not.
 //! - [`test_fns`]: the `test fn`s of the root package, in canonical decl order.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use stave_ir::{FuncId, Module};
 use stave_sema::{DeclFlags, DeclKind, Program};
@@ -69,6 +73,17 @@ pub struct Ran {
     pub exit: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+/// What a run under a time limit produced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Limited {
+    /// The exit status and captured output. After a kill, the status is not the program's and
+    /// the output is what it wrote until then.
+    pub ran: Ran,
+    /// The limit, when it passed before the process had exited and closed its captured output:
+    /// it was killed.
+    pub timed_out: Option<Duration>,
 }
 
 /// How to run one binary.
@@ -123,13 +138,28 @@ pub fn run(bin: &Path, spec: &RunSpec<'_>) -> io::Result<Ran> {
     run_command(|| command(bin, spec), spec)
 }
 
-/// Starts the command `make` builds and waits for it, with the stdio of `spec`; ETXTBSY is
-/// retried with a new command.
-fn run_command(mut make: impl FnMut() -> io::Result<Command>, spec: &RunSpec<'_>) -> io::Result<Ran> {
+/// Hands the command `make` builds to `start`; ETXTBSY is retried with a new command.
+fn retry_busy<T>(
+    mut make: impl FnMut() -> io::Result<Command>,
+    mut start: impl FnMut(&mut Command) -> io::Result<T>,
+) -> io::Result<T> {
     let mut tries = 0;
     loop {
         let mut cmd = make()?;
-        let r = if spec.inherit {
+        match start(&mut cmd) {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Starts the command `make` builds and waits for it, with the stdio of `spec`.
+fn run_command(make: impl FnMut() -> io::Result<Command>, spec: &RunSpec<'_>) -> io::Result<Ran> {
+    retry_busy(make, |cmd| {
+        if spec.inherit {
             cmd.status().map(|s| Ran { exit: status_code(s), ..Ran::default() })
         } else {
             cmd.stdin(Stdio::null()).output().map(|o| Ran {
@@ -137,15 +167,107 @@ fn run_command(mut make: impl FnMut() -> io::Result<Command>, spec: &RunSpec<'_>
                 stdout: o.stdout,
                 stderr: o.stderr,
             })
-        };
-        match r {
-            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            r => return r,
         }
+    })
+}
+
+/// How long a killed process's captured output is still read: a process it started may hold the
+/// pipes open for ever.
+const KILLED_OUTPUT_WAIT: Duration = Duration::from_secs(1);
+
+/// Collects what `pipe` yields on a thread of its own, so the child never blocks on a full pipe
+/// while it is awaited. The thread drops `open` at the end of the pipe.
+fn collect(
+    pipe: Option<impl Read + Send + 'static>,
+    open: mpsc::Sender<()>,
+) -> io::Result<Arc<Mutex<Vec<u8>>>> {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    if let Some(mut pipe) = pipe {
+        let into = Arc::clone(&bytes);
+        let read = move || {
+            let _open = open;
+            let mut chunk = vec![0u8; 1 << 16];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut held = into.lock().unwrap_or_else(PoisonError::into_inner);
+                        held.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        };
+        // the thread is not joined: the channel tells when it has ended
+        let _ = std::thread::Builder::new().name("capture".to_string()).spawn(read)?;
     }
+    Ok(bytes)
+}
+
+/// What `bytes` holds, leaving it empty.
+fn take(bytes: &Mutex<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(&mut *bytes.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Waits for `child` and the end of its captured output, at most `limit`; then kills it.
+fn await_within(child: &mut Child, limit: Duration) -> io::Result<Limited> {
+    let start = Instant::now();
+    // every sender is held by a collecting thread: the channel disconnects when all have ended
+    let (open, closed) = mpsc::channel::<()>();
+    let stdout = collect(child.stdout.take(), open.clone())?;
+    let stderr = collect(child.stderr.take(), open)?;
+    let mut status = None;
+    // std has no wait with a deadline: the child is polled, quickly at first
+    let mut pause = Duration::from_micros(50);
+    let timed_out = loop {
+        if status.is_none() {
+            status = child.try_wait()?;
+        }
+        if status.is_some() && closed.try_recv() == Err(TryRecvError::Disconnected) {
+            break None;
+        }
+        if start.elapsed() >= limit {
+            break Some(limit);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(5));
+    };
+    if timed_out.is_some() {
+        // no effect on a child that has been waited for
+        child.kill()?;
+    }
+    let status = match status {
+        Some(s) => s,
+        None => child.wait()?,
+    };
+    if timed_out.is_some() {
+        // returns early when the pipes close
+        let _ = closed.recv_timeout(KILLED_OUTPUT_WAIT);
+    }
+    let ran = Ran { exit: status_code(status), stdout: take(&stdout), stderr: take(&stderr) };
+    Ok(Limited { ran, timed_out })
+}
+
+/// [`run_command`] under a time limit.
+fn run_command_within(
+    make: impl FnMut() -> io::Result<Command>,
+    spec: &RunSpec<'_>,
+    limit: Duration,
+) -> io::Result<Limited> {
+    let mut child = retry_busy(make, |cmd| {
+        if !spec.inherit {
+            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        cmd.spawn()
+    })?;
+    let done = await_within(&mut child, limit);
+    if done.is_err() {
+        // never leave the program running behind an error; the first error is the one to report
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    done
 }
 
 /// What this system lacks, once that made this process run programs from temporary files.
@@ -204,6 +326,17 @@ impl Executable {
         match &self.image {
             Image::OnDisk { path, .. } => run(path, spec),
             Image::Memory(f) => run_command(|| sys::command(f, &self.name, spec), spec),
+        }
+    }
+
+    /// [`Executable::run`] under a time limit (`None`: no limit).
+    pub fn run_within(&mut self, spec: &RunSpec<'_>, limit: Option<Duration>) -> io::Result<Limited> {
+        let Some(limit) = limit else {
+            return self.run(spec).map(|ran| Limited { ran, timed_out: None });
+        };
+        match &self.image {
+            Image::OnDisk { path, .. } => run_command_within(|| command(path, spec), spec, limit),
+            Image::Memory(f) => run_command_within(|| sys::command(f, &self.name, spec), spec, limit),
         }
     }
 }
@@ -504,6 +637,31 @@ mod tests {
         let bad = ["a\0b".to_string()];
         assert!(x.run(&RunSpec { args: &bad, ..RunSpec::default() }).is_err());
         assert!(run(sh, &RunSpec { args: &bad, ..RunSpec::default() }).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn a_run_past_its_limit_is_killed() {
+        let Ok(elf) = std::fs::read("/bin/sh") else { return };
+        let mut x = Executable::new("sh", &elf).unwrap();
+        let args = ["-c", "echo out; echo err >&2; exit 3"].map(String::from);
+        let spec = RunSpec { args: &args, ..RunSpec::default() };
+        let done = x.run_within(&spec, Some(Duration::from_secs(60))).unwrap();
+        assert_eq!((done.timed_out, &done.ran), (None, &x.run(&spec).unwrap()));
+        let limit = Duration::from_secs(2);
+        // a shell that spins: the kill closes its pipes
+        let args = ["-c", "echo out; while :; do :; done"].map(String::from);
+        let spec = RunSpec { args: &args, ..RunSpec::default() };
+        let killed = x.run_within(&spec, Some(limit)).unwrap();
+        assert_eq!(killed.timed_out, Some(limit));
+        assert_eq!((killed.ran.exit, killed.ran.stdout.as_slice()), (128 + 9, &b"out\n"[..]));
+        // a shell waiting for a process of its own, which keeps the pipes open after the kill
+        let args = ["-c", "echo out; sleep 20; echo late"].map(String::from);
+        let spec = RunSpec { args: &args, ..RunSpec::default() };
+        let start = Instant::now();
+        let held = x.run_within(&spec, Some(limit)).unwrap();
+        assert_eq!((held.timed_out, held.ran.stdout.as_slice()), (Some(limit), &b"out\n"[..]));
+        assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
     }
 
     #[test]

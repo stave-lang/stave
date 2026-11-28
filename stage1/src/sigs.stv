@@ -571,8 +571,11 @@ fn path_res(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
         let s = nm.tok_str.as_slice()[a as usize];
         if s == NONE { return (R_UNRES, NONE); }
         // A built-in type name has no members: `u32.X` resolves no further, and the head names
-        // the type.
-        if ds.is_prim.as_slice()[s as usize] { return (R_PRIM, s); }
+        // the type, unless the resolver records the path as unresolved.
+        if ds.is_prim.as_slice()[s as usize] {
+            if cx.uses.unresolved(it, (g - base) as% u32) { return (R_UNRES, NONE); }
+            return (R_PRIM, s);
+        }
         if last != a { return (R_UNRES, NONE); }
         if ds.builtin.as_slice()[s as usize] != 0 { return (R_BUILTIN, s); }
         return (R_UNRES, NONE);
