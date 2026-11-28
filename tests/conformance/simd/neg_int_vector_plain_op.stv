@@ -1,0 +1,28 @@
+//~ CHECK-ONLY
+// E0604: a plain `+ - *` on an integer vector chooses no overflow behaviour, in a compound
+// assignment too. Wrapping and saturating operators are accepted.
+fn signed(a: i32x4, b: i32x4) -> i32x4 {
+    let x = a + b; //~ ERROR E0604
+    let y = a - b; //~ ERROR E0604
+    let z = a * b; //~ ERROR E0604
+    return a +% b;
+}
+
+fn unsigned(a: u8x16, b: u8x16) -> u8x16 {
+    let x = a + b; //~ ERROR E0604
+    return a +| b;
+}
+
+fn compound(a: i32x4, b: i32x4) -> i32x4 {
+    let mut w = a;
+    w += b; //~ ERROR E0604
+    w -= b; //~ ERROR E0604
+    w *= b; //~ ERROR E0604
+    w +%= b;
+    w -%= b;
+    return w;
+}
+
+fn main() -> i32 {
+    return 0;
+}
