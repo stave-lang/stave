@@ -14,7 +14,7 @@ verification; not the removal of proven checks or the bounds audit) with stage1'
 (`FILE:LINE:COL: error: MSG`, `FILE:LINE: verify: MSG`, at most 100) and exit 1; an unreadable
 FILE or a bad command line exits 2. The stage1 IR gate (`tools/ci-step/run.sh stage1-ir-gate`)
 holds `fmt` to stage0's printed text byte for byte and both verbs to stage0's verdict on mutated
-text.
+text; a stage0 run behind those texts that ends in an internal compiler error or a crash fails it.
 
 **`stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
 [--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer, run directly; `stave ir opt` stays

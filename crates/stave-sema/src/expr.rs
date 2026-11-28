@@ -585,9 +585,16 @@ impl<'a> Ck<'a> {
                 let int_lane = self.tys.int(lane).is_some();
                 if int_lane {
                     if is_plain(op) {
-                        let o = self.icx.tok_str(tok).to_string();
+                        // the plain operator, also where `tok` is a compound `+=`, `-=`, `*=`
+                        let o = if op == Term::Plus as u8 {
+                            "+"
+                        } else if op == Term::Minus as u8 {
+                            "-"
+                        } else {
+                            "*"
+                        };
                         let tn = self.show(t);
-                        let d = mk("E0604", None, &[("op", &o), ("type", &tn)], self.icx.tok_span(tok), &[]);
+                        let d = mk("E0604", None, &[("op", o), ("type", &tn)], self.icx.tok_span(tok), &[]);
                         self.report(d);
                         return Ty::ERR;
                     }

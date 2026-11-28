@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       # AArch64 programs built by the tests run under user-mode emulation.
@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [check-gates-rest, stage1-ir-gate 1/2, stage1-ir-gate 2/2]
+        step: [check-gates-rest, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate]
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu

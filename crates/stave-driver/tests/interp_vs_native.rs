@@ -136,79 +136,88 @@ fn show(r: &Ran) -> String {
 }
 
 #[test]
-fn native_equals_interpreter_on_both_arches() {
+fn native_equals_interpreter_on_x86_64() {
+    native_equals_interpreter("x86_64-linux");
+}
+
+#[test]
+fn native_equals_interpreter_on_aarch64() {
+    native_equals_interpreter("aarch64-linux");
+}
+
+/// Every run program for `target`, in the interpreter and, where the host can run it, natively as
+/// a debug and as a release build. Each target is its own test, so the two run side by side.
+fn native_equals_interpreter(target: &str) {
+    let target = Triple::parse(target).unwrap();
     let progs = programs();
     assert!(progs.len() >= 19, "run programs: {progs:?}");
     let tmp = TempDir::new("ivn").unwrap();
     let mut failures = Vec::new();
     let mut native_runs = 0;
-    for target in ["x86_64-linux", "aarch64-linux"].map(|t| Triple::parse(t).unwrap()) {
-        let how = runner(target);
-        if how.is_none() {
-            eprintln!(
-                "note: {target} binaries cannot run here (no native CPU, no qemu-aarch64): interpreter only"
-            );
-        }
-        for p in &progs {
-            let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            let out = build(p, target, false);
-            let (m, img) = (out.module.as_ref().unwrap(), out.image.as_ref().unwrap());
+    let how = runner(target);
+    if how.is_none() {
+        eprintln!(
+            "note: {target} binaries cannot run here (no native CPU, no qemu-aarch64): interpreter only"
+        );
+    }
+    for p in &progs {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        let out = build(p, target, false);
+        let (m, img) = (out.module.as_ref().unwrap(), out.image.as_ref().unwrap());
+        assert_static(img.bytes(), target, &name);
+        let main_path = m.func(m.main.unwrap()).unwrap().path.clone();
+        let lim = Limits::default();
+        let want = match interp::run(out.for_interp().unwrap(), &main_path, target, &[], &data_files(p), lim)
+        {
+            Ok(r) => {
+                let allowed = listed_numbers(target);
+                for nr in &r.syscalls {
+                    if !allowed.contains(nr) {
+                        failures
+                            .push(format!("{name} [{target}]: syscall {nr} is not in runtime/syscalls.list"));
+                    }
+                }
+                r.ran
+            }
+            Err(e) => {
+                failures.push(format!("{name} [{target}]: interpreter: {e}"));
+                continue;
+            }
+        };
+        let Some(runner) = how else { continue };
+        for release in [false, true] {
+            let bin = tmp.path().join(format!("{name}-{target}-{release}"));
+            let rel = release.then(|| build(p, target, true));
+            let img = rel.as_ref().map_or(img, |r| r.image.as_ref().unwrap());
             assert_static(img.bytes(), target, &name);
-            let main_path = m.func(m.main.unwrap()).unwrap().path.clone();
-            let lim = Limits::default();
-            let want =
-                match interp::run(out.for_interp().unwrap(), &main_path, target, &[], &data_files(p), lim) {
-                    Ok(r) => {
-                        let allowed = listed_numbers(target);
-                        for nr in &r.syscalls {
-                            if !allowed.contains(nr) {
-                                failures.push(format!(
-                                    "{name} [{target}]: syscall {nr} is not in runtime/syscalls.list"
-                                ));
-                            }
-                        }
-                        r.ran
-                    }
-                    Err(e) => {
-                        failures.push(format!("{name} [{target}]: interpreter: {e}"));
-                        continue;
-                    }
-                };
-            let Some(runner) = how else { continue };
-            for release in [false, true] {
-                let bin = tmp.path().join(format!("{name}-{target}-{release}"));
-                let rel = release.then(|| build(p, target, true));
-                let img = rel.as_ref().map_or(img, |r| r.image.as_ref().unwrap());
-                assert_static(img.bytes(), target, &name);
-                img.write_file(&bin).unwrap();
-                let spec = RunSpec { args: &[], runner, cwd: Some(&base_dir(p)), inherit: false };
-                let got = exec::run(&bin, &spec).unwrap_or_else(|e| panic!("{}: {e}", bin.display()));
-                native_runs += 1;
-                let mut held = Executable::new(&name, img.bytes()).unwrap();
-                assert!(held.in_memory(), "{name}: {:?}", exec::fallback_note());
-                let from_memory = held.run(&spec).unwrap_or_else(|e| panic!("{name} from memory: {e}"));
-                if from_memory != got {
-                    failures.push(format!(
-                        "{name} [{target}{}]: the run from memory differs from the file's\n== memory\n{}== file\n{}",
-                        if release { ", release" } else { "" },
-                        show(&from_memory),
-                        show(&got)
-                    ));
-                }
-                // The interpreter's status is the full `exit_group` argument; the kernel keeps 8 bits.
-                let want = Ran { exit: want.exit & 0xff, ..want.clone() };
-                if got != want {
-                    failures.push(format!(
-                        "{name} [{target}{}]: native differs from the interpreter\n== native\n{}== interpreter\n{}",
-                        if release { ", release" } else { "" },
-                        show(&got),
-                        show(&want)
-                    ));
-                }
+            img.write_file(&bin).unwrap();
+            let spec = RunSpec { args: &[], runner, cwd: Some(&base_dir(p)), inherit: false };
+            let got = exec::run(&bin, &spec).unwrap_or_else(|e| panic!("{}: {e}", bin.display()));
+            native_runs += 1;
+            let mut held = Executable::new(&name, img.bytes()).unwrap();
+            assert!(held.in_memory(), "{name}: {:?}", exec::fallback_note());
+            let from_memory = held.run(&spec).unwrap_or_else(|e| panic!("{name} from memory: {e}"));
+            if from_memory != got {
+                failures.push(format!(
+                    "{name} [{target}{}]: the run from memory differs from the file's\n== memory\n{}== file\n{}",
+                    if release { ", release" } else { "" },
+                    show(&from_memory),
+                    show(&got)
+                ));
+            }
+            // The interpreter's status is the full `exit_group` argument; the kernel keeps 8 bits.
+            let want = Ran { exit: want.exit & 0xff, ..want.clone() };
+            if got != want {
+                failures.push(format!(
+                    "{name} [{target}{}]: native differs from the interpreter\n== native\n{}== interpreter\n{}",
+                    if release { ", release" } else { "" },
+                    show(&got),
+                    show(&want)
+                ));
             }
         }
     }
-    eprintln!("{native_runs} native runs compared");
+    eprintln!("{target}: {native_runs} native runs compared");
     assert!(failures.is_empty(), "{} failure(s):\n{}", failures.len(), failures.join("\n"));
 }
 

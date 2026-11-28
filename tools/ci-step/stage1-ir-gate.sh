@@ -8,7 +8,9 @@
 # `stave check --dump=lir,ir` and `stave check --release --dump=lir,ir,opt`, and `stage1 ir fmt`
 # on every text written (a root with error diagnostics writes none): its output must be the input.
 # Counts per target, mode, and level. An empty file is no text: stage0 writes one for a program
-# whose lowering it does not implement; such files are counted apart.
+# whose lowering it does not implement; such files are counted apart. A stage0 run may exit 0, 1
+# (error diagnostics), or 2 (not implemented): any other status is a compiler bug (3, or a crash)
+# and fails the gate, whether the run wrote a text or not.
 #
 # Mutants: STAVE_IR_MUTANTS (default 4000) mutants of the round trip's texts of at most 64 KiB,
 # written with stage0's verdicts by the ignored stave-ir test `ir_text_mutants` (the reader fuzz
@@ -60,8 +62,20 @@ if [ "${1:-}" = "--one" ]; then
       mkdir -p "$d/$t-$m"
       rm -f "$d/$t-$m/lir.txt" "$d/$t-$m/ir.txt" "$d/$t-$m/opt.txt"
     done
-    "$S0" check "$root" --target "$t" --dump=lir,ir --dump-dir "$d/$t-debug" >/dev/null 2>&1 || true
-    "$S0" check "$root" --target "$t" --release --dump=lir,ir,opt --dump-dir "$d/$t-release" >/dev/null 2>&1 || true
+    for m in debug release; do
+      if [ "$m" = release ]; then flags="--release --dump=lir,ir,opt"; else flags="--dump=lir,ir"; fi
+      err="$d/$t-$m/stage0.err"
+      status=0
+      # shellcheck disable=SC2086
+      "$S0" check "$root" --target "$t" $flags --dump-dir "$d/$t-$m" >/dev/null 2>"$err" || status=$?
+      case "$status" in
+        0 | 1 | 2) ;;
+        *)
+          why=$({ grep -m1 -E 'internal compiler error|overflowed its stack' "$err" || tail -n 3 "$err"; } | tr '\n' ' ' | head -c 300)
+          echo "ICE $t $m $root: stage0 exit $status ($why)"
+          ;;
+      esac
+    done
     for m in debug release; do
       for lv in lir ir opt; do
         f="$d/$t-$m/$lv.txt"
@@ -277,11 +291,12 @@ for t in x86_64-linux aarch64-linux; do
     done
   done
 done
-total=$(grep -vc '^EMPTY' "$OUT/result.txt" || true)
+total=$(grep -vc '^EMPTY\|^ICE' "$OUT/result.txt" || true)
 empty=$(grep -c '^EMPTY' "$OUT/result.txt" || true)
+ices=$(grep -c '^ICE' "$OUT/result.txt" || true)
 same=$(grep -c '^SAME' "$OUT/result.txt" || true)
 bytes=$(awk '$1 == "SAME" { s += $5 } END { print s + 0 }' "$OUT/result.txt")
-echo "stage1-ir-gate: round trip $same / $total texts equal ($bytes bytes) from $runs roots (shard $SHARD), $((end - start)) s; $empty empty files stage0 wrote (no text)"
+echo "stage1-ir-gate: round trip $same / $total texts equal ($bytes bytes) from $runs roots (shard $SHARD), $((end - start)) s; $empty empty files stage0 wrote (no text); $ices stage0 runs ended in a compiler bug"
 if grep -v '^SAME\|^EMPTY' "$OUT/result.txt"; then fail=1; fi
 
 # Base passes (opt-passes.md section 9 "Base"): `stage1 ir opt --passes=base` on every `release`

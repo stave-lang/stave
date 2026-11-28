@@ -11,6 +11,12 @@ on:
         description: seconds of fuzzing
         required: false
         default: "600"
+      rand_seed:
+        description: "proptest seed of the random tests (default: a fresh one, printed in the log)"
+        required: false
+      rand_scale:
+        description: "case count of the random tests, in multiples of the usual one (default: 50)"
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -47,6 +53,21 @@ jobs:
             fuzz-out/summary.txt
             fuzz-out/programs.tsv
           if-no-files-found: ignore
+  # The randomized tests of `check` with many more cases, from a new seed per run (`check` always
+  # uses one seed).
+  random:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CI: "1"
+      STAVE_REQUIRE_LEGS: v2,v3,aarch64
+      PROPTEST_RNG_SEED: ${{ github.event.inputs.rand_seed }}
+      STAVE_RAND_SCALE: ${{ github.event.inputs.rand_scale }}
+    steps:
+      - uses: actions/checkout@v4
+      # AArch64 programs run under user-mode emulation.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+      - run: sh tools/ci-step/run.sh rand
   # The interpreter gate of `check` with the programs too slow for it (debug build).
   interp-gate-slow:
     runs-on: ubuntu-24.04
