@@ -1,0 +1,132 @@
+//~ CHECK-ONLY
+// A place that only decides where control goes is read where it is evaluated: the condition of
+// an `if`, `while`, or value `if`, an operand of `&&` / `||`, a guard, the range a `for` counts
+// through. The read is an access of the place and a use of the reference it is reached through.
+import std.mem;
+import std.vec;
+
+struct S { ok: bool, v: vec.Vec<u8> }
+
+fn eat(s: S) {}
+
+// The last use of `r` is a condition: the vector may not be freed before it.
+fn freed_before_condition() -> i32 {
+    let mut v = vec.Vec::<bool>.new();
+    v.push(true);
+    let r: &bool = v.get_ref(0);
+    mem.drop(v); //~ ERROR E0501
+    if *r { return 1; }
+    return 0;
+}
+
+// The same with the referent ending at its block.
+fn ended_before_condition() -> i32 {
+    let zero: bool = false;
+    let mut r: &bool = &zero;
+    {
+        let x: bool = true;
+        r = &x;
+    } //~ ERROR E0501
+    if *r { return 1; }
+    return 0;
+}
+
+fn moved_before_condition() -> i32 {
+    let s = S.{ ok: true, v: vec.Vec::<u8>.new() };
+    eat(s);
+    if s.ok { return 1; } //~ ERROR E0502
+    return 0;
+}
+
+fn if_condition() -> i32 {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = false;
+    if x { return 1; } //~ ERROR E0501
+    *m = true;
+    return 0;
+}
+
+fn else_if_condition(c: bool) -> i32 {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = false;
+    if c {
+        return 2;
+    } else if x { //~ ERROR E0501
+        return 1;
+    }
+    *m = true;
+    return 0;
+}
+
+fn while_condition() {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = false;
+    while x { break; } //~ ERROR E0501
+    *m = true;
+}
+
+fn value_if_condition() -> u32 {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = false;
+    let y: u32 = if x then 1 else 2; //~ ERROR E0501
+    *m = true;
+    return y;
+}
+
+fn and_left(c: bool) -> bool {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = false;
+    let b: bool = x && c; //~ ERROR E0501
+    *m = true;
+    return b;
+}
+
+fn and_right(c: bool) -> bool {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = false;
+    let b: bool = c && x; //~ ERROR E0501
+    *m = true;
+    return b;
+}
+
+fn or_right(c: bool) -> bool {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = false;
+    let b: bool = c || x; //~ ERROR E0501
+    *m = true;
+    return b;
+}
+
+fn guard(k: u32) -> u32 {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = false;
+    let mut n: u32 = 0;
+    match k {
+        1 if x => { n = 1; } //~ ERROR E0501
+        _ => {}
+    }
+    *m = true;
+    return n;
+}
+
+fn for_range() -> u32 {
+    let mut r = 0u32..3u32;
+    let m = &mut r;
+    *m = 1u32..2u32;
+    let mut n: u32 = 0;
+    for i in r { //~ ERROR E0501
+        n = n + i;
+    }
+    *m = 0u32..1u32;
+    return n;
+}
+
+fn main() {}

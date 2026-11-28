@@ -16,13 +16,15 @@ t4 param 0
 local l0 param0 9 t1 - - - -
 local l1 param1 14 t2 - - - -
 local l2 temp - t2 21 stmt - -
-local l3 temp 19 t3 21 stmt 108:113 -
+local l3 temp 17 t1 21 stmt - -
+local l4 temp 19 t3 21 stmt 108:113 -
 loan L0 19 l1.*m:t4 - reserved
 loan L1 19 l1.*m:t4 - mut
 block b0 return
   19 assign l2 init ref-mut l1.*m:t4 L0
+  17 assign l3 init use copy l0 17
   19 activate l2 L0 L1
-  19 assign l3 init call[move l2 19, copy l0 17] tok 110 flows - stores[]
+  19 assign l4 init call[move l2 19, copy l3 17] tok 110 flows - stores[]
   23 return const 23
 body d20 11 13 ok
 t0 str
@@ -57,16 +59,20 @@ local l5 bind 19 t2 - - - mut
 local l6 temp - t4 63 stmt - -
 local l7 temp 27 t6 63 stmt - -
 local l8 bind 24 t6 - - - matched
-local l9 temp 34 t7 43 stmt - -
-local l10 temp 36 t1 43 stmt 47:55 -
-local l11 temp 36 t1 43 stmt 47:59 -
-local l12 temp 39 t2 43 stmt - -
-local l13 temp 41 t2 43 stmt - -
-local l14 temp 41 t2 43 stmt - -
-local l15 bind 45 t0 - - - matched
-local l16 temp 49 t3 49 cond - -
-local l17 temp 54 t2 56 stmt - -
-local l18 temp 54 t2 56 stmt - -
+local l9 temp 30 t2 43 stmt - -
+local l10 temp 31 t6 43 stmt - -
+local l11 temp 34 t7 43 stmt - -
+local l12 temp 36 t1 43 stmt 47:55 -
+local l13 temp 36 t1 43 stmt 47:59 -
+local l14 temp 39 t2 43 stmt - -
+local l15 temp 41 t2 43 stmt - -
+local l16 temp 41 t2 43 stmt - -
+local l17 bind 45 t0 - - - matched
+local l18 temp 46 t0 49 cond - -
+local l19 temp 49 t3 49 cond - -
+local l20 temp 52 t2 56 stmt - -
+local l21 temp 54 t2 56 stmt - -
+local l22 temp 54 t2 56 stmt - -
 loan L0 27 l0.*:t5 - -
 block b0 goto b1
   17 assign l2 init call[copy l1 15] tok 23 flows - stores[]
@@ -79,27 +85,32 @@ block b2 goto b1
   27 read copy l6.*.[]:t0 27
   27 assign l7 init use const 27
   24 assign l8 init use copy l7 24
-  34 assign l9 init pure[copy l8 31, copy l3 33]
-  36 assign l10 init call[copy l9 36] tok 53 flows - stores[]
-  36 assign l11 init call[copy l10 36] tok 57 flows - stores[]
-  39 assign l12 init pure[copy l11 36]
-  41 assign l13 init pure[copy l5 30, copy l12 40]
-  41 assign l14 init use copy l13 41
-  28 assign l5 set use copy l14 41
+  30 assign l9 init use copy l5 30
+  31 assign l10 init use copy l8 31
+  34 assign l11 init pure[copy l10 31, copy l3 33]
+  36 assign l12 init call[copy l11 36] tok 53 flows - stores[]
+  36 assign l13 init call[copy l12 36] tok 57 flows - stores[]
+  39 assign l14 init pure[copy l13 36]
+  41 assign l15 init pure[copy l9 30, copy l14 40]
+  41 assign l16 init use copy l15 41
+  28 assign l5 set use copy l16 41
   24 dead l8
 block b3 branch b4 b10
 block b4 goto b5
 block b5 branch b6 b9
 block b6 branch b7 b8
   27 read copy l6.*.[]:t0 27
-  45 assign l15 init use const 45
-  49 assign l16 init pure[copy l15 46, copy l1 48]
+  45 assign l17 init use const 45
+  46 assign l18 init use copy l17 46
+  49 assign l19 init pure[copy l18 46, copy l1 48]
+  49 read copy l19 49
 block b7 goto b8
-  54 assign l17 init pure[copy l5 52, const 53]
-  54 assign l18 init use copy l17 54
-  50 assign l5 set use copy l18 54
+  52 assign l20 init use copy l5 52
+  54 assign l21 init pure[copy l20 52, const 53]
+  54 assign l22 init use copy l21 54
+  50 assign l5 set use copy l22 54
 block b8 goto b5
-  45 dead l15
+  45 dead l17
 block b9 goto b10
 block b10 return
   64 return copy l5 64

@@ -16,13 +16,15 @@ t4 param 0
 local l0 param0 9 t1 - - - -
 local l1 param1 14 t2 - - - -
 local l2 temp - t2 21 stmt - -
-local l3 temp 19 t3 21 stmt 108:113 -
+local l3 temp 17 t1 21 stmt - -
+local l4 temp 19 t3 21 stmt 108:113 -
 loan L0 19 l1.*m:t4 - reserved
 loan L1 19 l1.*m:t4 - mut
 block b0 return
   19 assign l2 init ref-mut l1.*m:t4 L0
+  17 assign l3 init use copy l0 17
   19 activate l2 L0 L1
-  19 assign l3 init call[move l2 19, copy l0 17] tok 110 flows - stores[]
+  19 assign l4 init call[move l2 19, copy l3 17] tok 110 flows - stores[]
   23 return const 23
 body d20 15 13 ok
 t0 str
@@ -50,11 +52,13 @@ t1 ptr mut t0
 t2 tuple
 local l0 param0 4 t1 - - - -
 local l1 param1 7 t0 - - - -
-local l2 temp 13 t2 15 stmt 161:166 -
-local l3 temp 17 t2 19 stmt 168:170 -
+local l2 temp 13 t1 15 stmt 161:161 -
+local l3 temp 13 t2 15 stmt 161:166 -
+local l4 temp 17 t2 19 stmt 168:170 -
 block b0 return
-  13 assign l2 init call[copy l0 13, copy l1 11] tok 163 flows - stores[]
-  17 assign l3 init call[] tok 169 flows - stores[]
+  13 assign l2 init use copy l0 13
+  13 assign l3 init call[copy l2 13, copy l1 11] tok 163 flows - stores[]
+  17 assign l4 init call[] tok 169 flows - stores[]
   23 return const 23
 body d24 1 76 ok
 t0 int u size
@@ -72,18 +76,23 @@ local l3 temp 19 t0 20 stmt - -
 local l4 bind 16 t0 - - - mut
 local l5 temp 24 t1 25 stmt - -
 local l6 bind 21 t1 - - - mut
-local l7 temp 28 t0 32 cond - -
+local l7 temp 26 t0 32 cond - -
 local l8 temp 28 t0 32 cond - -
-local l9 temp - t3 32 cond - -
-local l10 temp 31 t0 32 cond 59:63 -
-local l11 temp 32 t2 32 cond - -
-local l12 temp - t4 39 stmt - -
-local l13 temp 37 t6 39 stmt 65:72 -
-local l14 temp 43 t2 43 cond - -
-local l15 temp 49 t1 51 stmt 81:84 -
-local l16 temp 58 t2 58 cond - -
-local l17 temp 68 t0 70 stmt - -
-local l18 temp 68 t0 70 stmt - -
+local l9 temp 28 t0 32 cond - -
+local l10 temp - t3 32 cond - -
+local l11 temp 31 t0 32 cond 59:63 -
+local l12 temp 32 t2 32 cond - -
+local l13 temp 37 t7 39 stmt 65:65 -
+local l14 temp - t4 39 stmt - -
+local l15 temp 37 t6 39 stmt 65:72 -
+local l16 temp 40 t0 43 cond - -
+local l17 temp 43 t2 43 cond - -
+local l18 temp 49 t1 51 stmt 81:84 -
+local l19 temp 55 t1 58 cond - -
+local l20 temp 58 t2 58 cond - -
+local l21 temp 66 t0 70 stmt - -
+local l22 temp 68 t0 70 stmt - -
+local l23 temp 68 t0 70 stmt - -
 loan L0 31 l0.*m:t5 - -
 loan L1 34 l0.*m:t5 - mut
 block b0 goto b1
@@ -92,26 +101,34 @@ block b0 goto b1
   24 assign l5 init use const 24
   21 assign l6 init use copy l5 21
 block b1 branch b2 b7
-  28 assign l7 init pure[copy l4 26, const 27]
-  28 assign l8 init use copy l7 28
-  31 assign l9 init ref l0.*m:t5 L0
-  31 assign l10 init call[copy l9 31] tok 61 flows - stores[]
-  32 assign l11 init pure[copy l8 28, copy l10 31]
+  26 assign l7 init use copy l4 26
+  28 assign l8 init pure[copy l7 26, const 27]
+  28 assign l9 init use copy l8 28
+  31 assign l10 init ref l0.*m:t5 L0
+  31 assign l11 init call[copy l10 31] tok 61 flows - stores[]
+  32 assign l12 init pure[copy l9 28, copy l11 31]
+  32 read copy l12 32
 block b2 branch b3 b4
-  34 assign l12 init ref-mut l0.*m:t5 L1
-  37 assign l13 init call[copy l1 37, move l12 34, copy l4 35] tok 67 flows - stores[]
-  43 assign l14 init pure[copy l4 40, const 42]
+  37 assign l13 init use copy l1 37
+  34 assign l14 init ref-mut l0.*m:t5 L1
+  37 assign l15 init call[copy l13 37, move l14 34, copy l4 35] tok 67 flows - stores[]
+  40 assign l16 init use copy l4 40
+  43 assign l17 init pure[copy l16 40, const 42]
+  43 read copy l17 43
 block b3 goto b4
-  49 assign l15 init call[copy l2 47] tok 82 flows - stores[]
-  44 assign l6 set use copy l15 49
+  49 assign l18 init call[copy l2 47] tok 82 flows - stores[]
+  44 assign l6 set use copy l18 49
 block b4 branch b5 b6
-  58 assign l16 init pure[copy l6 55, const 57]
+  55 assign l19 init use copy l6 55
+  58 assign l20 init pure[copy l19 55, const 57]
+  58 read copy l20 58
 block b5 return
   59 return copy l6 59
 block b6 goto b1
-  68 assign l17 init pure[copy l4 66, const 67]
-  68 assign l18 init use copy l17 68
-  64 assign l4 set use copy l18 68
+  66 assign l21 init use copy l4 66
+  68 assign l22 init pure[copy l21 66, const 67]
+  68 assign l23 init use copy l22 68
+  64 assign l4 set use copy l23 68
 block b7 return
   73 return copy l6 73
 loop b1 b7 [b1 b2 b3 b4 b5 b6]
@@ -122,17 +139,21 @@ t2 slice t0
 t3 tuple
 local l0 param0 5 t1 - - - -
 local l1 param1 8 t0 - - - -
-local l2 temp - t1 16 stmt - -
-local l3 temp 14 t3 16 stmt 123:130 -
-local l4 temp - t1 23 stmt - -
-local l5 temp 21 t3 23 stmt 132:139 -
+local l2 temp 14 t0 16 stmt 123:123 -
+local l3 temp - t1 16 stmt - -
+local l4 temp 14 t3 16 stmt 123:130 -
+local l5 temp 21 t0 23 stmt 132:132 -
+local l6 temp - t1 23 stmt - -
+local l7 temp 21 t3 23 stmt 132:139 -
 loan L0 11 l0.*m:t2 - mut
 loan L1 18 l0.*m:t2 - mut
 block b0 return
-  11 assign l2 init ref-mut l0.*m:t2 L0
-  14 assign l3 init call[copy l1 14, move l2 11, const 12] tok 125 flows - stores[]
-  18 assign l4 init ref-mut l0.*m:t2 L1
-  21 assign l5 init call[copy l1 21, move l4 18, const 19] tok 134 flows - stores[]
+  14 assign l2 init use copy l1 14
+  11 assign l3 init ref-mut l0.*m:t2 L0
+  14 assign l4 init call[copy l2 14, move l3 11, const 12] tok 125 flows - stores[]
+  21 assign l5 init use copy l1 21
+  18 assign l6 init ref-mut l0.*m:t2 L1
+  21 assign l7 init call[copy l5 21, move l6 18, const 19] tok 134 flows - stores[]
   25 return const 25
 body d26 4 23 ok
 t0 int u 8

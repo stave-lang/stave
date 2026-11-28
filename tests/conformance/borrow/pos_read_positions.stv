@@ -1,0 +1,86 @@
+//~ CHECK-ONLY
+// A Copy operand is read where it stands, so what it was read through is free for the operands
+// after it and for the call: they may borrow the place mutably, move it, or activate a `&mut`
+// receiver. A `&mut` whose last use comes before a read, in an earlier operand too, does not
+// meet it.
+import std.vec;
+
+struct S { n: u32, v: vec.Vec<u32> }
+
+view struct H { r: &vec.Vec<u32>, n: u32 }
+
+fn bump(m: &mut u32) -> u32 {
+    *m = *m +% 1;
+    return *m;
+}
+
+fn pair(a: u32, b: u32) -> u32 {
+    return a *% 10 +% b;
+}
+
+fn add_to(a: u32, m: &mut u32) -> u32 {
+    *m = *m +% a;
+    return *m;
+}
+
+fn count(v: vec.Vec<u32>) -> u32 {
+    return v.len() as% u32;
+}
+
+fn size(s: S) -> u32 {
+    return s.n;
+}
+
+fn push_own_element(v: &mut vec.Vec<u32>) {
+    v.push(*v.get_ref(0));
+    v.push(v.as_slice()[0]);
+}
+
+fn push_view_part(v: &mut vec.Vec<u32>) {
+    let h = H.{ r: &*v, n: 3 };
+    v.push(h.n);
+}
+
+fn element_then_move() -> u32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1);
+    return pair(*v.get_ref(0), count(v));
+}
+
+fn part_then_move() -> u32 {
+    let s = S.{ n: 1, v: vec.Vec::<u32>.new() };
+    return pair(s.n, size(s));
+}
+
+fn value_then_mut_borrow() -> u32 {
+    let mut x: u32 = 1;
+    return add_to(x, &mut x);
+}
+
+fn old_value_then_write() -> u32 {
+    let mut x: u32 = 1;
+    x +%= bump(&mut x);
+    return x +% bump(&mut x);
+}
+
+fn last_use_in_an_earlier_operand() -> u32 {
+    let mut x: u32 = 1;
+    let m: &mut u32 = &mut x;
+    *m = 5;
+    return pair(bump(m), x);
+}
+
+fn last_use_before_the_condition(c: bool) -> u32 {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = c;
+    if x {
+        return 1;
+    }
+    while x && c {
+        return 2;
+    }
+    return if x || c then 3 else 4;
+}
+
+fn main() {}

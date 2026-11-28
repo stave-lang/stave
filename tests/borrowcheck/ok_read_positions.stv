@@ -1,0 +1,54 @@
+//~ BORROWCHECK ok
+// A Copy operand is read where it is evaluated, so what comes after it in the expression may
+// borrow its place mutably, move it, or activate a `&mut` receiver of it: a value read through
+// the receiver of `push`, through a view of it, a part of a value that a later argument moves,
+// a local that a later argument borrows mutably, and the old value of `x += e`.
+import std.vec;
+
+struct S { n: u32, v: vec.Vec<u32> }
+view struct H { r: &vec.Vec<u32>, n: u32 }
+
+fn bump(m: &mut u32) -> u32 {
+    *m = *m + 1u32;
+    return *m;
+}
+
+fn pair(a: u32, b: u32) -> u32 { return a * 10u32 + b; }
+
+fn add_to(a: u32, m: &mut u32) -> u32 {
+    *m = *m + a;
+    return *m;
+}
+
+fn count(v: vec.Vec<u32>) -> u32 { return v.len() as% u32; }
+
+fn size(s: S) -> u32 { return s.n; }
+
+fn push_own_element(v: &mut vec.Vec<u32>) {
+    v.push(*v.get_ref(0));
+    v.push(v.as_slice()[1]);
+}
+
+fn push_view_part(v: &mut vec.Vec<u32>) {
+    let h = H.{ r: &*v, n: 7u32 };
+    v.push(h.n);
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(4u32);
+    push_own_element(&mut v);
+    push_view_part(&mut v);
+    if v.len() != 4 { return 1; }
+    if *v.get_ref(3) != 7u32 { return 2; }
+    let k: u32 = pair(*v.get_ref(2), count(v));
+    if k != 44u32 { return 3; }
+    let s = S.{ n: 5u32, v: vec.Vec::<u32>.new() };
+    let j: u32 = pair(s.n, size(s));
+    if j != 55u32 { return 4; }
+    let mut x: u32 = 1u32;
+    if add_to(x, &mut x) != 2u32 { return 5; }
+    x += bump(&mut x);
+    if x != 5u32 { return 6; }
+    return 0;
+}

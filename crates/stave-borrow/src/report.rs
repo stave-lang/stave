@@ -13,10 +13,13 @@
 
 use rustc_hash::FxHashMap;
 use stave_diag::{Diagnostic, Span};
+use stave_sema::traits::{Derived, FlatWitness, NotFlat};
 use stave_sema::types::{GArg, Interner, TypeId, TypeKind};
 
-use crate::cfg::{Body, GuardEffect, LoanId, MoveOut, OpKind, PartFix, Place, Proj, StmtKind, TempEnd};
-use crate::check::{Access, Finding, Unfit};
+use crate::cfg::{
+    Body, GuardEffect, LoanId, MoveOut, OpKind, PartFix, Place, Proj, Rvalue, StmtKind, TempEnd,
+};
+use crate::check::{Access, Finding, Fixed, Unfit};
 use crate::ty::Tys;
 
 /// The loan an E0501 names.
@@ -147,6 +150,43 @@ fn mk(
     }
 }
 
+/// E0505 case `binding` / `binding-self`: the name a guarded arm binds by value (`p`: the
+/// guard's local of it) has a type that is not `Frozen`; `wit` names its first component that
+/// is not. A witness that stops at an ADT without a signature comes after an earlier error
+/// and is not reported, as for E1410. A finding is never lost to a case the templates lack:
+/// the base shape of the code, which needs the name only, reports it then.
+fn guard_binding(
+    body: &Body,
+    tys: &mut Tys<'_>,
+    p: &Place,
+    wit: &FlatWitness,
+    span: Span,
+) -> Option<Diagnostic> {
+    let name = place_text(body, tys, p);
+    let tn = tys.show(p.ty);
+    let own = |r: &str| {
+        let holes = [("place", name.as_str()), ("type", tn.as_str()), ("reason", r)];
+        mk("E0505", Some("binding-self"), &holes, span, &[])
+    };
+    let d = match wit.why {
+        NotFlat::Unknown => return None,
+        NotFlat::Depth => own("nested deeper than the limit of the `Frozen` check"),
+        why if wit.path.is_empty() => own(why.text_for(Derived::Frozen)),
+        why => {
+            let pn = tys.show(wit.part);
+            let holes = [
+                ("place", name.as_str()),
+                ("type", tn.as_str()),
+                ("path", wit.path.as_str()),
+                ("part", pn.as_str()),
+                ("reason", why.text_for(Derived::Frozen)),
+            ];
+            mk("E0505", Some("binding"), &holes, span, &[])
+        }
+    };
+    d.or_else(|| mk("E0505", None, &[("place", &name)], span, &[]))
+}
+
 static FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Diagnostics that could not be built from their templates since process start (tests assert 0).
@@ -254,9 +294,31 @@ pub fn diagnostics(
             _ => None,
         })
         .collect();
+    // The read a place's evaluation makes of a prefix (a `resolved` loan's creation) conflicts
+    // with a live `&mut` loan only where the place's own access, or an earlier such read, may
+    // too: it is reported only when nothing else names that loan.
+    let resolving = |b: u32, s: u32| {
+        body.blocks.get(b as usize).and_then(|x| x.stmts.get(s as usize)).is_some_and(|x| {
+            matches!(&x.kind, StmtKind::Assign { rv: Rvalue::Ref { loan, .. }, .. }
+                if body.loans.get(*loan as usize).is_some_and(|l| l.resolved))
+        })
+    };
+    let mut named: Vec<LoanId> = Vec::new();
+    for f in &findings {
+        if let Finding::Conflict { block, stmt, loans, .. } = f
+            && !resolving(*block, *stmt)
+        {
+            named.extend_from_slice(loans);
+        }
+    }
     for f in findings {
         match f {
+            Finding::Conflict { block, stmt, loans, .. }
+                if resolving(block, stmt) && loans.iter().any(|l| named.contains(l)) => {}
             Finding::Conflict { block, stmt, access, place, span, loans } => {
+                if resolving(block, stmt) {
+                    named.extend(loans.iter().copied());
+                }
                 let access = match (access, paired(body, block, stmt, &place)) {
                     (Access::Drop | Access::DeepDrop, Some((j, _))) if hit.contains(&(block, j)) => continue,
                     (Access::Drop | Access::DeepDrop, Some((_, true))) => Access::Write,
@@ -281,7 +343,11 @@ pub fn diagnostics(
                     ("loaned", &loaned),
                     ("later", if again { "here, in the next iteration" } else { "later here" }),
                 ];
-                if crate::check::temp_end(body, access, &place) {
+                if loan.resolved {
+                    // a place evaluated before this access read `loaned` to find its target and
+                    // is used after it
+                    out.extend(mk("E0501", Some("place"), &holes, span, &roles));
+                } else if crate::check::temp_end(body, access, &place) {
                     // the temporary is where it was made, also when a `break` / `continue` ends it
                     let t = &body.locals[place.local as usize];
                     let (case, stmt) = temp_case(t.end);
@@ -323,14 +389,21 @@ pub fn diagnostics(
                 }
             }
             Finding::Moved { .. } => {}
-            Finding::Immutable { place, span, shared, blame, cast } => {
+            Finding::Immutable { place, span, why, blame, cast } => {
+                let case = match (why, cast) {
+                    (Fixed::Static, _) => {
+                        // named by the static, whatever part of it the place is: the fix
+                        // changes the static's type
+                        let name = local_name(body, tys, place.local);
+                        out.extend(mk("E0503", Some("static"), &[("place", &name)], span, &[]));
+                        continue;
+                    }
+                    (Fixed::Shared, true) => Some("shared-ref-cast"),
+                    (Fixed::Shared, false) => Some("shared-ref"),
+                    (Fixed::Binding, _) => None,
+                };
                 let text = place_text(body, tys, &place);
                 let bspan = body.locals[blame as usize].span;
-                let case = match (shared, cast) {
-                    (true, true) => Some("shared-ref-cast"),
-                    (true, false) => Some("shared-ref"),
-                    (false, _) => None,
-                };
                 out.extend(mk("E0503", case, &[("place", &text)], span, &[("binding", bspan)]));
             }
             Finding::Escape { span, loan } => {
@@ -400,6 +473,10 @@ pub fn diagnostics(
                     GuardEffect::Assign(p) => ("assign", Some(p)),
                     GuardEffect::MutBorrow(p) => ("mut-borrow", Some(p)),
                     GuardEffect::Try => ("try", None),
+                    GuardEffect::Bind(p, wit) => {
+                        out.extend(guard_binding(body, tys, &p, &wit, span));
+                        continue;
+                    }
                 };
                 match place {
                     Some(p) => {
@@ -484,6 +561,7 @@ mod tests {
             bad_moves: Vec::new(),
             guard_effects: Vec::new(),
             temp_writes: Vec::new(),
+            static_borrows: Vec::new(),
             operand_moves: Vec::new(),
             ret: RetCheck::None,
             declared: Vec::new(),
@@ -511,6 +589,7 @@ mod tests {
             capture: true,
             whole: None,
             cast: false,
+            resolved: false,
         }
     }
 

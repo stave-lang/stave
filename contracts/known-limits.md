@@ -116,8 +116,6 @@ generated programs under it: it is the oracle that finds checker holes. Its limi
 
 ## 3. Valid programs the checker rejects
 
-- `v.push(*v.get_ref(0));` (a Copy read in the argument of a `&mut self` call) is E0501. Write
-  `let x = *v.get_ref(0); v.push(x);`.
 - `*g.get_mut() = *g.get() + 1;` on a `MutexGuard` is E0501: the left place is borrowed before the
   right side is read. Write `let x = *g.get(); *g.get_mut() = x + 1;`.
 - Lock holding is judged per local type, not per value (E1405). A local whose type can hold a guard
@@ -254,6 +252,14 @@ that would run.
   array value; an array or slice place is E0219: write `for x in &arr` or `for x in &mut arr`.
   A chunk binding borrows a per-block copy of the chunk and cannot leave its block.
 - **A `match` guard only reads**: no move, no assignment, no `&mut` borrow, no `?` (E0505).
+  An arm with a guard binds a non-Copy part by value only if its type is `Frozen` (E0505
+  `binding`): generic code that matches a `T` part under a guard needs `T: Frozen` (or
+  `T: Copy`), and the bound spreads to its callers. `Frozen` asks for more than the rule needs
+  (no `UnsafeCell` in the part's own bytes): a non-Copy part that points to interior
+  mutability (a `&mut` to it, a `vec.Vec<atomic.U32>` buffer, a non-Copy view holding a `&` to
+  a `Cell`) and a view that holds a fn value are rejected although binding them is safe: the
+  copy and the part share what they point to. Match on a reference (`match &x`), ignore the
+  part, or test in the arm.
 - **A temporary ends with its statement; there is no constant promotion.** `let r = &f();` is
   E0501: write `let t = f(); let r = &t;`. `&4u32` cannot be returned.
 - **A write through a reference to a temporary is not an error.** An assignment to a temporary or

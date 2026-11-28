@@ -1,0 +1,12 @@
+//~ BORROWCHECK use-after-referent 10 8
+// A `&` of a local read as a bare condition after the local's block was left.
+fn main() -> i32 {
+    let zero: bool = false;
+    let mut r: &bool = &zero;
+    {
+        let x: bool = true;
+        r = &x;
+    }
+    if *r { return 1; }
+    return 0;
+}

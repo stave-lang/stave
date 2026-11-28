@@ -1163,7 +1163,7 @@ fix = { description = "declare a struct or enum for the recursive type, holding 
 code = "E0501"
 severity = "error"
 area = "borrow"
-rule = "borrow conflict (borrow site, conflicting access, later use: the first use after the access, in the order the code runs); case `temporary`: a borrow of a temporary used after the statement that made it (every temporary ends with its statement: a statement, an `if` / `while` condition, a guard, a value-`if` branch, a value-`match` arm, a contract check); `temporary-branch`, `temporary-arm`: the statement is a value-`if` branch or a value-`match` arm; `temporary-clause`: a contract check; `temporary-old`: the operand `e` of an `old(e)`, which ends where it is evaluated, at fn entry; `temporary-loop`: the iterator value of a `for`, which ends with the loop; case `thread`: the later use is by a thread of a `scope`, which runs until the scope is left (also on a path that never leaves it); case `exit-temp`: an exit (`return`, `?`, `break`, `continue`) ends a local of a block inside a statement it leaves, and a temporary of that statement (the holder), dropped after it on the way out, reads a borrow of it in its drop; case `exit-local`: the holder is a local declared before the borrowed one; cases `exit-temp-binding`, `exit-local-binding`: the same, with the borrowed local bound by a `match` arm, `for`, or tail pattern, which binds it where its block begins (it cannot be declared earlier)"
+rule = "borrow conflict (borrow site, conflicting access, later use: the first use after the access, in the order the code runs); case `temporary`: a borrow of a temporary used after the statement that made it (every temporary ends with its statement: a statement, an `if` / `while` condition, a guard, a value-`if` branch, a value-`match` arm, a contract check); `temporary-branch`, `temporary-arm`: the statement is a value-`if` branch or a value-`match` arm; `temporary-clause`: a contract check; `temporary-old`: the operand `e` of an `old(e)`, which ends where it is evaluated, at fn entry; `temporary-loop`: the iterator value of a `for`, which ends with the loop; case `thread`: the later use is by a thread of a `scope`, which runs until the scope is left (also on a path that never leaves it); case `exit-temp`: an exit (`return`, `?`, `break`, `continue`) ends a local of a block inside a statement it leaves, and a temporary of that statement (the holder), dropped after it on the way out, reads a borrow of it in its drop; case `exit-local`: the holder is a local declared before the borrowed one; cases `exit-temp-binding`, `exit-local-binding`: the same, with the borrowed local bound by a `match` arm, `for`, or tail pattern, which binds it where its block begins (it cannot be declared earlier); case `place`: the access changes what a place evaluated before it read to find its target (a reference it dereferences, a Soa whose column it takes), and the place is used after it: the access is in the right side of the place's assignment (`=` or `op=`) or in a later index or range of the place"
 holes = { access = "text-literal", place = "place", loan = "text-literal", loaned = "place", stmt = "text-literal", bind = "text-literal", tref = "text-literal", later = "text-literal", holder = "place", before = "text-literal" }
 choices = { access = ["borrow mutably", "borrow", "move", "assign to", "drop"], loan = ["`&mut`", "`&`"], stmt = ["statement", "condition", "guard", "branch", "arm", "check", "loop"], bind = ["let t", "let mut t"], tref = ["&t", "&mut t"], later = ["later here", "here, in the next iteration"], before = ["the `match`", "the `for`", "the `let`", "the statement"] }
 message = "cannot {access} `{place}`: it has a live {loan} borrow"
@@ -1194,6 +1194,11 @@ fix = { description = "`{place}` is bound by its pattern, where its block begins
 message = "cannot {access} `{place}`: it has a live {loan} borrow"
 labels = [{ at = "primary", text = "{access} here: this exit leaves the block of `{place}`" }, { at = "loan", text = "{loan} borrow of `{loaned}` created here" }, { at = "use", text = "borrow used later here: `{holder}` is dropped after `{place}` on this exit, and its drop reads the borrow" }]
 fix = { description = "`{place}` is bound by its pattern, where its block begins: declare an initialized local before `{holder}`, copy `{place}` into it (or move it in, which drops the first value), and borrow that local, so that it is dropped after `{holder}`" }
+
+[diag.cases.place]
+message = "cannot {access} `{place}`: a place evaluated before this read `{loaned}` to find its target, and is used after it"
+labels = [{ at = "primary", text = "{access} here" }, { at = "loan", text = "this place reads `{loaned}` here, before its later operands run" }, { at = "use", text = "the place is used {later}, through what it read" }]
+fix = { description = "compute this operand into a `let` before the statement and use that local: the place reads `{loaned}` before the operand runs" }
 
 [diag.cases.temporary]
 message = "the temporary `{place}` ends with its {stmt}, but a {loan} borrow of it is used later"
@@ -1244,7 +1249,7 @@ fix = { description = "compute the operand that uses `{place}` into a `let` befo
 code = "E0503"
 severity = "error"
 area = "borrow"
-rule = "assignment to an immutable binding or through `&` (case `shared-ref` also: `&mut` of a place behind `&`, a `&mut` chunk binding over a `&` source); a cast to `*mut T` of a `&mut` place behind `&` (case `shared-ref-cast`); assignment to, `&mut` of, or a `&mut self` call on a `static` or a part of one (case `static`); case `temporary`: an assignment (`=` or a compound `op=`) whose target is not a place rooted in a local, a `static`, or a dereference: a part of a call result, literal, `const`, value `if` / `match`, or other temporary, which the statement drops (a `&mut` of a temporary is a borrow, not a target)"
+rule = "assignment to an immutable binding or through `&` (case `shared-ref` also: `&mut` of a place behind `&`, a `&mut` chunk binding over a `&` source); a cast to `*mut T` of a `&mut` place behind `&` (case `shared-ref-cast`); assignment to, `&mut` of, or a `&mut self` call on a `static` or a part of one, whatever expression names it (parentheses, `unsafe(..) e`) (case `static`); case `temporary`: an assignment (`=` or a compound `op=`) whose target is not a place rooted in a local, a `static`, or a dereference: a part of a call result, literal, `const`, value `if` / `match`, or other temporary, which the statement drops (a `&mut` of a temporary is a borrow, not a target)"
 holes = { place = "place" }
 message = "cannot assign to `{place}`: the binding is not `mut`"
 labels = [{ at = "primary", text = "assignment here" }, { at = "binding", text = "declared without `mut` here" }]
@@ -1314,8 +1319,9 @@ fix = { description = "borrow it instead (`&{place}`): a `static` is never moved
 code = "E0505"
 severity = "error"
 area = "borrow"
-rule = "in a match guard, and in a closure written in it: no by-value use of a non-Copy value (a call may take arguments by copy or `&` only), no assignment, no `&mut` borrow (also of a receiver), no `?`; changes through `&` (cells, atomics, locks) and calls of fn values made outside are not covered"
-holes = { place = "place" }
+rule = "in a match guard, and in a closure written in it: no by-value use of a non-Copy value (a call may take arguments by copy or `&` only), no assignment, no `&mut` borrow (also of a receiver), no `?`; an arm with a guard binds a non-Copy part by value only if its type is `Frozen` (the name is a copy of the part made before the guard runs, and a change through `&` would leave the two different): case `binding` names the first component that is `UnsafeCell`, a fn value, or a generic param without a `Frozen` (or `Flat`) bound, and its path, case `binding-self` the type itself, or a path longer than the type depth limit; other changes through `&` (cells, atomics, locks) and calls of fn values made outside are not covered"
+holes = { place = "place", type = "type", path = "place", part = "type", reason = "text-literal" }
+choices = { reason = ["`UnsafeCell` (interior mutability)", "a fn value (its captures are not in its type)", "a generic parameter without a `Frozen` bound", "nested deeper than the limit of the `Frozen` check"] }
 message = "a match guard only reads: it may not move `{place}`"
 labels = [{ at = "primary", text = "moved in the guard" }]
 fix = { description = "test in the arm instead: `P => {{ if cond {{ .. }} else {{ .. }} }}` (the `else` branch replaces the later arms), or pass `&{place}`" }
@@ -1337,6 +1343,16 @@ fix = { description = "pass `&{place}`, or test in the arm instead: `P => {{ if 
 message = "a match guard only reads: `?` may leave the fn from inside it"
 labels = [{ at = "primary", text = "`?` in the guard" }]
 fix = { description = "evaluate the fallible value before the `match`, or test in the arm: `P => {{ if cond? {{ .. }} else {{ .. }} }}` (the `else` branch replaces the later arms)" }
+
+[diag.cases.binding]
+message = "a match guard only reads: `{place}` is bound by value before the guard runs, and `{type}` is not `Frozen`: component `{path}` has type `{part}`, {reason}"
+labels = [{ at = "primary", text = "bound by value in an arm with a guard" }]
+fix = { description = "match on a reference (`match &x {{ .. }}`: the name is then a reference to its part), or test in the arm instead: `P => {{ if cond {{ .. }} else {{ .. }} }}` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound" }
+
+[diag.cases.binding-self]
+message = "a match guard only reads: `{place}` is bound by value before the guard runs, and `{type}` is not `Frozen`: it is {reason}"
+labels = [{ at = "primary", text = "bound by value in an arm with a guard" }]
+fix = { description = "match on a reference (`match &x {{ .. }}`: the name is then a reference to its part), or test in the arm instead: `P => {{ if cond {{ .. }} else {{ .. }} }}` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound" }
 
 [[diag]]
 code = "E0510"

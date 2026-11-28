@@ -2776,7 +2776,6 @@ impl<'a> Ck<'a> {
             self.assign_lhs.push(lhs);
             let lt = self.expr(lhs, None);
             let lt = self.force(lt);
-            self.assign_target(lhs);
             let opt = icx.tk(icx.a(op));
             if opt == Term::Eq as u8 {
                 self.check_expr(rhs, lt, Some(icx.node_span(lhs)));
@@ -2797,13 +2796,6 @@ impl<'a> Ck<'a> {
         }
         self.free_kids(kids);
         std::mem::take(&mut self.diverges)
-    }
-
-    /// E0803 for a `static mut` written through an assignment is reported by the path use itself;
-    /// an assignment into an immutable `static` is E0503.
-    fn assign_target(&mut self, lhs: u32) {
-        let at = self.icx.node_span(lhs);
-        self.static_mutation(lhs, at);
     }
 
     fn return_stmt(&mut self, s: u32, e: Option<u32>) {

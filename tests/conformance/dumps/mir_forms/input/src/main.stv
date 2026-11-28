@@ -153,3 +153,14 @@ fn main() -> i32 {
     let s = two_phase(&mut c) + loops(5) + arms(Option.Some(mk(2))) + clauses(&mut c, 1) + closures(2);
     return s as% i32;
 }
+
+fn guard_bind<T>(x: T, k: u32) -> u32 {
+    match x {
+        y if k > 1 => { //~ ERROR E0505
+            return 1;
+        }
+        _ => {
+            return 0;
+        }
+    }
+}

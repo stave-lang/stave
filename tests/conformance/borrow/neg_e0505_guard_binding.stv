@@ -1,0 +1,146 @@
+//~ CHECK-ONLY
+// A name that an arm with a guard binds by value is a copy of its part, made before the guard
+// runs. A guard only reads, but a part with interior mutability can change through `&` while it
+// runs, in the copy or in the scrutinee, and the arm (or the next one) would own a stale value.
+// So such a name has a Copy or `Frozen` type (E0505), whatever the guard does. A name bound by
+// reference, a part the pattern ignores, and a test in the arm are fine.
+import std.atomic;
+import std.sync;
+import std.vec;
+
+struct W { pub m: sync.Mutex<u32, 1>, pub tag: u32 }
+struct C { pub n: atomic.U64 }
+enum E { One(atomic.U64), Two(atomic.U64), No }
+struct G<T> { pub a: T, pub k: u32 }
+view struct Cb { pub f: fn() -> u32, pub k: u32 }
+
+fn poke(m: &sync.Mutex<u32, 1>) -> bool {
+    m.with_lock(fn(v: &mut u32) { *v = 1; });
+    return false;
+}
+
+fn bump(a: &atomic.U64) -> bool {
+    let _ = a.fetch_add(1);
+    return false;
+}
+
+// the guard writes the copy, then fails: the scrutinee would keep the old value
+fn whole_name(o: sync.Mutex<u32, 1>) -> u32 {
+    match o {
+        m if poke(&m) => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+// the guard writes the scrutinee through a reference made before the `match`, then passes: the
+// arm would own the copy from before the write
+fn field_alias(o: W) -> u32 {
+    let alias = &o;
+    match o {
+        W.{ m, tag: _ } if poke(&alias.m) => { return 1; } //~ ERROR E0505
+        W.{ m: _, tag } => { return tag; }
+    }
+}
+
+fn atomic_field(c: C) -> u64 {
+    match c {
+        C.{ n } if bump(&n) => { return 1; } //~ ERROR E0505
+        C.{ n: _ } => { return c.n.load(); }
+    }
+}
+
+// one name of an or-pattern: reported once, at the first alternative
+fn payload(e: E) -> u64 {
+    match e {
+        E.One(a) | E.Two(a) if a.load() == 0 => { return 1; } //~ ERROR E0505
+        E.One(_) => { return 2; }
+        E.Two(_) => { return 3; }
+        E.No => { return 4; }
+    }
+}
+
+// a type parameter is `Frozen` only under a bound
+fn generic_part<T>(x: G<T>, c: bool) -> u32 {
+    match x {
+        G.{ a, k: _ } if c => { return 1; } //~ ERROR E0505
+        G.{ a: _, k } => { return k; }
+    }
+}
+
+// the rule does not look at what the guard does
+fn untouched(o: sync.Mutex<u32, 1>, c: bool) -> u32 {
+    match o {
+        m if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+// `Frozen` follows pointers and has no fn value: these are rejected too
+fn mut_ref(r: &mut sync.Mutex<u32, 1>, c: bool) -> u32 {
+    match r {
+        m if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn fn_value(x: Cb, c: bool) -> u32 {
+    match x {
+        y if c => { return y.k; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn by_reference(o: &sync.Mutex<u32, 1>) -> u32 {
+    match o {
+        m if poke(m) => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn field_by_reference(o: &W) -> u32 {
+    match o {
+        W.{ m, tag: _ } if poke(m) => { return 1; }
+        W.{ m: _, tag } => { return *tag; }
+    }
+}
+
+fn frozen_bound<T: Frozen>(x: G<T>, c: bool) -> u32 {
+    match x {
+        G.{ a, k: _ } if c => { return 1; }
+        G.{ a: _, k } => { return k; }
+    }
+}
+
+fn copy_bound<T: Copy>(x: G<T>, c: bool) -> u32 {
+    match x {
+        G.{ a, k: _ } if c => { return 1; }
+        G.{ a: _, k } => { return k; }
+    }
+}
+
+fn frozen_owner(v: vec.Vec<u32>) -> usize {
+    match v {
+        w if w.len() > 0 => { return w.len(); }
+        _ => { return 0; }
+    }
+}
+
+fn ignored_part(o: W) -> u32 {
+    match o {
+        W.{ m: _, tag } if tag > 0 => { return tag; }
+        W.{ m: _, tag: _ } => { return 0; }
+    }
+}
+
+fn in_the_arm(o: sync.Mutex<u32, 1>) -> u32 {
+    match o {
+        m => {
+            if poke(&m) { return 1; }
+            return 0;
+        }
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}

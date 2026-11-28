@@ -16,13 +16,15 @@ t4 param 0
 local l0 param0 9 t1 - - - -
 local l1 param1 14 t2 - - - -
 local l2 temp - t2 21 stmt - -
-local l3 temp 19 t3 21 stmt 108:113 -
+local l3 temp 17 t1 21 stmt - -
+local l4 temp 19 t3 21 stmt 108:113 -
 loan L0 19 l1.*m:t4 - reserved
 loan L1 19 l1.*m:t4 - mut
 block b0 return
   19 assign l2 init ref-mut l1.*m:t4 L0
+  17 assign l3 init use copy l0 17
   19 activate l2 L0 L1
-  19 assign l3 init call[move l2 19, copy l0 17] tok 110 flows - stores[]
+  19 assign l4 init call[move l2 19, copy l3 17] tok 110 flows - stores[]
   23 return const 23
 body d20 10 13 ok
 t0 str
@@ -55,13 +57,14 @@ local l8 temp 26 t0 27 stmt - -
 local l9 bind 23 t0 - - - -
 local l10 temp 29 t2 30 stmt - -
 local l11 bind 28 t2 - - - -
-local l12 temp 36 t0 43 stmt - -
+local l12 temp 31 t0 43 stmt - -
 local l13 temp 36 t0 43 stmt - -
 local l14 temp 36 t0 43 stmt - -
 local l15 temp 36 t0 43 stmt - -
 local l16 temp 36 t0 43 stmt - -
-local l17 temp 39 t1 43 stmt - -
-local l18 temp 42 t0 43 stmt - -
+local l17 temp 36 t0 43 stmt - -
+local l18 temp 39 t1 43 stmt - -
+local l19 temp 42 t0 43 stmt - -
 block b0 branch b1 b3
   6 assign l0 init use const 6
   3 assign l1 init use copy l0 3
@@ -80,15 +83,17 @@ block b0 branch b1 b3
   29 read copy l3 29
   29 assign l10 init pure[]
   28 assign l11 init use move l10 28
-  36 assign l12 init pure[copy l5 31, copy l1 32]
-  36 assign l13 init pure[copy l12 36, copy l9 33]
-  36 assign l14 init pure[copy l13 36, copy l3 34]
-  36 assign l15 init pure[copy l14 36, copy l7 35]
-  36 assign l16 init use copy l15 36
-  39 assign l17 init pure[copy l16 36, const 38]
+  31 assign l12 init use copy l5 31
+  36 assign l13 init pure[copy l12 31, copy l1 32]
+  36 assign l14 init pure[copy l13 36, copy l9 33]
+  36 assign l15 init pure[copy l14 36, copy l3 34]
+  36 assign l16 init pure[copy l15 36, copy l7 35]
+  36 assign l17 init use copy l16 36
+  39 assign l18 init pure[copy l17 36, const 38]
+  39 read copy l18 39
 block b1 goto b2
-  40 assign l18 init use const 40
+  40 assign l19 init use const 40
 block b2 return
-  42 return copy l18 42
+  42 return copy l19 42
 block b3 goto b2
-  41 assign l18 init use const 41
+  41 assign l19 init use const 41

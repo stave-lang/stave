@@ -211,7 +211,10 @@ impl Find<'_> {
                 _ => [Some(*p), None],
             },
             Find::Guard(_, e) => match e {
-                GuardEffect::Move(p) | GuardEffect::Assign(p) | GuardEffect::MutBorrow(p) => [Some(p), None],
+                GuardEffect::Move(p)
+                | GuardEffect::Assign(p)
+                | GuardEffect::MutBorrow(p)
+                | GuardEffect::Bind(p, _) => [Some(p), None],
                 GuardEffect::Try => [None, None],
             },
             Find::TempWrite(_) => [None, None],
@@ -414,6 +417,7 @@ fn body_text(out: &mut String, ov: &Overlay<'_>, b: &Body) {
                 (loan.reserved, "reserved"),
                 (loan.capture, "capture"),
                 (loan.cast, "cast"),
+                (loan.resolved, "resolved"),
             ],
         );
         out.push('\n');
@@ -570,6 +574,10 @@ fn find_text(f: &Find<'_>, num: &Num) -> String {
             }
             GuardEffect::MutBorrow(p) => {
                 s.push_str(" mut-borrow ");
+                place(&mut s, num, p);
+            }
+            GuardEffect::Bind(p, _) => {
+                s.push_str(" bind ");
                 place(&mut s, num, p);
             }
             GuardEffect::Try => s.push_str(" try"),

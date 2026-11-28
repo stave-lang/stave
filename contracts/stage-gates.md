@@ -251,7 +251,8 @@ Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in 
     `- - -`. FLAGS joined by `,` in this order, or `-`: `mut capture-mut guard matched
     static-root`.
   - `loan L<j> N PLACE WHOLE FLAGS`, by j: the creation node, the borrowed place, the loan it
-    reborrows whole (`L<k>` or `-`), FLAGS `mut reserved capture cast` or `-`.
+    reborrows whole (`L<k>` or `-`), FLAGS `mut reserved capture cast resolved` or `-`
+    (`resolved`: a hold of what evaluating a place read, E0501 case `place`).
   - `block b<j> TERM`, by j, TERM `goto b<j>`, `branch b<j> ..` (successors in order),
     `return`, `unreachable`; then one line per statement, in order, two spaces then
     `N KIND ..`, N the statement's node or `-`: `assign PLACE init|set RV`, `activate l<j>
@@ -291,8 +292,10 @@ Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in 
     checks
     report, at the start `F O` of its span: `move F O PLACE WHY` (E0504; WHY `behind`,
     `capture F O`, `drop PLACE`, `static`, `part PLACE reborrow|pattern|replace`), `guard F O
-    move|assign|mut-borrow PLACE` or `guard F O try` (E0505), `temp-write F O` (E0503 case
-    `temporary`).
+    move|assign|mut-borrow|bind PLACE` or `guard F O try` (E0505; `bind`: one per name, at the
+    name in the first alternative of an or-pattern, PLACE the guard's local of the name; the
+    component that is not `Frozen`, and with it case `binding` or `binding-self`, is wording),
+    `temp-write F O` (E0503 case `temporary`).
   - `deep t<j> ..`: the dropped types whose drop may run a destructor on a value holding
     references, by j; absent when there is none.
   - Not printed, and not gated here: what only chooses or words a diagnostic, the spans of
