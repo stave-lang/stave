@@ -1,0 +1,126 @@
+//~ STDOUT fstring_hole_place.stdout
+//~ EXIT 0
+// An f-string hole formats the place it names: `Display.fmt` gets `&self` on that place, never
+// on a copy, so a write it makes through interior mutability (a `Cell` counter here) is seen by
+// later reads of the place. Each line prints how many `fmt` calls the value saw: a `let` local,
+// a binding of a destructured tuple, a field path, a by-value param, `self`, a local formatted
+// in a loop, a `match` binding, a generic param, a local also borrowed by `&`, a hole naming a
+// reference. Plain-data and scalar holes print their values.
+import std.cell;
+import std.io;
+
+struct C { n: cell.Cell<u32> }
+impl Display for C {
+    fn fmt<W: Write>(&self, w: &mut W) {
+        self.n.set(self.n.get() + 1);
+        w.write_str("C");
+    }
+}
+struct Two { c: C, k: u32 }
+struct P { a: u32, b: u32 }
+impl Copy for P {}
+impl Display for P {
+    fn fmt<W: Write>(&self, w: &mut W) {
+        w.write_str("P");
+    }
+}
+fn count(c: C) -> u32 {
+    let C.{ n } = c;
+    return n.get();
+}
+fn peek(c: &C) -> u32 { return c.n.get(); }
+fn new_c() -> C { return C.{ n: cell.Cell.new(0) }; }
+
+fn hole_local() -> u32 {
+    let c = new_c();
+    let s = f"{c}{c}";
+    return count(c) * 10 + s.len() as% u32;
+}
+fn hole_tuple_part() -> u32 {
+    let t = (new_c(), 1u32);
+    let (c, one) = t;
+    io.print(f"{c}");
+    return count(c) * one;
+}
+fn hole_field() -> u32 {
+    let t = Two.{ c: new_c(), k: 1 };
+    io.print(f"{t.c}");
+    let Two.{ c, k } = t;
+    return count(c) * k;
+}
+fn hole_param(c: C) -> u32 {
+    io.print(f"{c}");
+    return count(c);
+}
+impl C {
+    fn hole_self(self) -> u32 {
+        io.print(f"{self}");
+        return count(self);
+    }
+}
+fn hole_loop() -> u32 {
+    let c = new_c();
+    for i in 0..3u32 {
+        io.print(f"{c}");
+    }
+    return count(c);
+}
+fn hole_match(o: Option<C>) -> u32 {
+    match o {
+        Option.Some(c) => {
+            io.print(f"{c}");
+            return count(c);
+        }
+        Option.None => { return 0; }
+    }
+}
+fn twice<T: Display>(x: T) -> T {
+    io.print(f"{x}{x}");
+    return x;
+}
+fn hole_generic() -> u32 {
+    return count(twice(new_c()));
+}
+fn hole_borrowed() -> u32 {
+    let c = new_c();
+    io.print(f"{c}");
+    let k = peek(&c);
+    return count(c) * k;
+}
+fn hole_ref() -> u32 {
+    let c = new_c();
+    let r = &c;
+    io.print(f"{r}");
+    return r.n.get();
+}
+fn plain() -> u32 {
+    let p = P.{ a: 3, b: 4 };
+    let x: u32 = 5;
+    io.print(f"{p}{p.a}{p.b}{x}");
+    return p.a + x;
+}
+fn main() -> i32 {
+    let a = hole_local();
+    io.print(f" local {a}\n");
+    let b = hole_tuple_part();
+    io.print(f" tuple_part {b}\n");
+    let c = hole_field();
+    io.print(f" field {c}\n");
+    let d = hole_param(new_c());
+    io.print(f" param {d}\n");
+    let e = new_c().hole_self();
+    io.print(f" self {e}\n");
+    let f = hole_loop();
+    io.print(f" loop {f}\n");
+    let g = hole_match(Option.Some(new_c()));
+    io.print(f" match {g}\n");
+    let h = hole_generic();
+    io.print(f" generic {h}\n");
+    let i = hole_borrowed();
+    io.print(f" borrowed {i}\n");
+    let j = hole_ref();
+    io.print(f" ref {j}\n");
+    let k = plain();
+    io.print(f" plain {k}\n");
+    return 0;
+}

@@ -1376,12 +1376,11 @@ impl<'a> FnCx<'a> {
                 }
                 (s, st)
             }
-            Base::Local(l) => {
-                let l = *l;
-                // an SSA local has no address: copy it (read-only uses)
-                let v = self.f.env.vals.get(l).copied().flatten()?;
-                let t = self.locals[l].ty;
-                self.spill(v, t)
+            Base::Local(_) => {
+                // every form that takes the address of a local gives it a slot in `setup`: a
+                // copy here would be read and written in the local's stead
+                self.fail_at(None, "the address of a local kept as an SSA value");
+                return None;
             }
         };
         let n = p.proj.len();
