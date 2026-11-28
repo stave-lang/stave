@@ -69,7 +69,7 @@ pub enum SelfKind {
 /// A `from` origin: parameter index, `copy` mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Origin {
-    pub param: u8,
+    pub param: u32,
     pub copy: bool,
 }
 
@@ -77,8 +77,8 @@ pub struct Origin {
 /// the origins of the view `source` points to) into what `target` points to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ParamOrigin {
-    pub target: u8,
-    pub source: u8,
+    pub target: u32,
+    pub source: u32,
     pub copy: bool,
 }
 
@@ -675,7 +675,7 @@ fn lower_base<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32, ret_pos: bool) -
         Res::Unresolved => h.error_ty(),
         Res::Prim(p) => lower_prim(h, env, n, p, gargs_node, ret_pos),
         Res::Generic(g) => {
-            let idx = if g.level == 0 { g.index as u32 } else { env.n_parent + g.index as u32 };
+            let idx = if g.level == 0 { g.index } else { env.n_parent + g.index };
             if g.is_const {
                 not_a_type(h, &icx, n);
                 return h.error_ty();
@@ -955,8 +955,7 @@ pub(crate) fn lower_garg<H: LowerHost>(
                     if let Some(u) = icx.uses(c).last() {
                         match u.res {
                             Res::Generic(g) if g.is_const => {
-                                let idx =
-                                    if g.level == 0 { g.index as u32 } else { env.n_parent + g.index as u32 };
+                                let idx = if g.level == 0 { g.index } else { env.n_parent + g.index };
                                 if declared.is_none() {
                                     return GArg::Const(ConstArg::Param(idx));
                                 }
@@ -1775,7 +1774,7 @@ impl<'p> SigBuilder<'p> {
                     .iter()
                     .position(|&p| p == bnode || icx.child(p, NodeKind::SelfParam) == Some(bnode));
                 if let Some(i) = idx {
-                    origins.push(Origin { param: i.min(255) as u8, copy });
+                    origins.push(Origin { param: crate::origins::idx(i), copy });
                     let name_tok = if copy { a + 1 } else { a };
                     origin_at.push((icx.node_span(o), icx.tok_str(name_tok).to_string()));
                 }
@@ -1858,7 +1857,7 @@ impl<'p> SigBuilder<'p> {
                 if let Some(i) = idx {
                     let name_tok = if copy { a + 1 } else { a };
                     entries.push(crate::origins::ClauseEntry {
-                        source: i.min(255) as u8,
+                        source: crate::origins::idx(i),
                         copy,
                         span: icx.node_span(o),
                         name: icx.tok_str(name_tok).to_string(),
@@ -1866,7 +1865,7 @@ impl<'p> SigBuilder<'p> {
                 }
             }
             clauses.push(crate::origins::ParamClause {
-                target: ti.min(255) as u8,
+                target: crate::origins::idx(ti),
                 name,
                 span: icx.node_span(pf),
                 entries,

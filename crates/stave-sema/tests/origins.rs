@@ -75,7 +75,7 @@ fn sig_origins_follow_the_table() {
     let (p, tc) = mem(SRC);
     assert!(codes(&p, &tc).is_empty(), "{:?}", codes(&p, &tc));
     let of = |name: &str| origins::of_sig(&p, &tc.types, tc.sigs.fn_sig(root_fn(&p, name)).unwrap());
-    let arg = |i: u8| ResultOrigin { param: i, flow: Flow::Arg };
+    let arg = |i: u32| ResultOrigin { param: i, flow: Flow::Arg };
     let r = of("by_ref");
     assert!(r.ret_view && !r.error);
     assert_eq!(r.origins, [arg(1)], "deduplicated");
@@ -109,7 +109,7 @@ fn fn_value_calls_borrow_from_every_ref_or_view_arg() {
     let params = [by_ref.params[0], sig.params[1], by_view.params[0], sig.params[0]];
     let f = origins::of_fn_type(&p, &tc.types, &params, by_ref.ret, &[]);
     assert!(f.ret_view && !f.error);
-    let ps: Vec<(u8, Flow)> = f.origins.iter().map(|o| (o.param, o.flow)).collect();
+    let ps: Vec<(u32, Flow)> = f.origins.iter().map(|o| (o.param, o.flow)).collect();
     assert_eq!(ps, [(0, Flow::Arg), (2, Flow::Arg), (3, Flow::Arg)]);
     let none = origins::of_fn_type(&p, &tc.types, &params, sig.params[1], &[]);
     assert!(!none.ret_view && none.origins.is_empty());
@@ -141,7 +141,7 @@ fn param_clauses_are_sorted_entries() {
          fn none(a: &mut Two, x: &u32) { }\n");
     assert!(codes(&p, &tc).is_empty(), "{:?}", codes(&p, &tc));
     let po = |name: &str| tc.sigs.fn_sig(root_fn(&p, name)).unwrap().param_origins.clone();
-    let e = |target: u8, source: u8, copy: bool| ParamOrigin { target, source, copy };
+    let e = |target: u32, source: u32, copy: bool| ParamOrigin { target, source, copy };
     assert_eq!(po("set"), [e(0, 1, false), e(0, 2, true)], "sorted, deduplicated");
     assert_eq!(po("late"), [e(0, 1, false)], "a clause may name a later parameter");
     assert_eq!(po("both"), [e(0, 1, false), e(2, 1, false)]);
@@ -198,4 +198,31 @@ fn kinds_of_types() {
     // str: unsized
     let TypeKind::Ref { inner, .. } = *tys.kind(sig.ret) else { panic!("&str") };
     assert!(!k(&mut tys, inner).sized);
+}
+
+/// `n` params `a0: u8, ..., a{n-1}: u8, ` followed by `rest`.
+fn wide_params(n: usize, rest: &str) -> String {
+    let mut s: String = (0..n).map(|i| format!("a{i}: u8, ")).collect();
+    s.push_str(rest);
+    s
+}
+
+#[test]
+fn param_indices_past_255_are_kept_whole() {
+    let src = format!(
+        "view struct Two {{ a: &u32, b: &u32 }}\n\
+         fn ret(r0: &u32, {}) -> &u32 from r {{ return r; }}\n\
+         fn store({}) {{ dst.a = x; }}\n",
+        wide_params(299, "r: &u32"),
+        wide_params(300, "dst: &mut Two from x, x: &u32"),
+    );
+    let (p, tc) = mem(&src);
+    assert!(codes(&p, &tc).is_empty(), "{:?}", codes(&p, &tc));
+    let ret = tc.sigs.fn_sig(root_fn(&p, "ret")).unwrap();
+    assert_eq!(origins::of_sig(&p, &tc.types, ret).origins, [ResultOrigin { param: 300, flow: Flow::Arg }]);
+    let f = origins::of_fn_type(&p, &tc.types, &ret.params, ret.ret, &[]);
+    let ps: Vec<u32> = f.origins.iter().map(|o| o.param).collect();
+    assert_eq!(ps, [0, 300], "a fn value borrows from both refs, each at its own index");
+    let store = tc.sigs.fn_sig(root_fn(&p, "store")).unwrap();
+    assert_eq!(store.param_origins, [ParamOrigin { target: 300, source: 301, copy: false }]);
 }

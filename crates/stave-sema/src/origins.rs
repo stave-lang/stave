@@ -75,7 +75,7 @@ pub enum Flow {
 /// One resolved `from` entry: parameter index (methods: the receiver is 0) and flow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResultOrigin {
-    pub param: u8,
+    pub param: u32,
     pub flow: Flow,
 }
 
@@ -162,6 +162,13 @@ pub fn of_sig<I: Interner + ?Sized>(prog: &Program, tys: &I, sig: &FnSig) -> Sig
     SigOrigins { ret_view, origins, error }
 }
 
+/// A parameter index as stored in an origin. Never clamped: a clamped index names another
+/// parameter. Every parameter takes at least one byte of source and source offsets are `u32`,
+/// so the index fits.
+pub(crate) fn idx(i: usize) -> u32 {
+    u32::try_from(i).expect("a parameter index fits a source offset")
+}
+
 /// The origins of a call through a fn value of type `fn(params) -> ret` (module docs).
 pub fn of_fn_type<I: Interner + ?Sized>(
     prog: &Program,
@@ -178,7 +185,7 @@ pub fn of_fn_type<I: Interner + ?Sized>(
                 classify(prog, tys, p, generics),
                 Some(ParamClass::Ref | ParamClass::RefView | ParamClass::View)
             ) {
-                origins.push(ResultOrigin { param: i.min(255) as u8, flow: Flow::Arg });
+                origins.push(ResultOrigin { param: idx(i), flow: Flow::Arg });
             }
         }
     }
@@ -214,7 +221,7 @@ pub(crate) fn check_sig<I: Interner + ?Sized>(
 /// One entry of a parameter's `from` clause as written: the source parameter, `copy`, the
 /// entry's span and written name.
 pub(crate) struct ClauseEntry {
-    pub source: u8,
+    pub source: u32,
     pub copy: bool,
     pub span: Span,
     pub name: String,
@@ -223,7 +230,7 @@ pub(crate) struct ClauseEntry {
 /// A parameter's `from` clause as written: the parameter it stands on, that parameter's name,
 /// and the clause's span.
 pub(crate) struct ParamClause {
-    pub target: u8,
+    pub target: u32,
     pub name: String,
     pub span: Span,
     pub entries: Vec<ClauseEntry>,

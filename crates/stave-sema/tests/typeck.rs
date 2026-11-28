@@ -1188,3 +1188,18 @@ fn trait_queries_are_answered_once_per_type() {
     assert_eq!(codes(&mutual("", false)), none);
     assert_eq!(stave_sema::diagnostic_build_failures(), 0);
 }
+
+/// A generic param past the 65536th is a param of its own: its index is not saturated onto the
+/// one before it.
+#[test]
+fn generic_param_indices_are_kept_whole() {
+    let gs: String = (0..65536).map(|i| format!("T{i}, ")).collect();
+    let args: String = (0..65535).map(|_| "u8, ").collect();
+    let (p, tc) = mem(&format!(
+        "fn alias<{gs}U>(t: T65535) -> U {{ return t; }}\n\
+         fn pass<{gs}U>(u: U) -> U {{ return u; }}\n\
+         fn main() -> i32 {{ let k: u32 = pass::<{args}u64, u32>(5); return k as% i32; }}\n"
+    ));
+    let codes: Vec<String> = tc.all_diagnostics(&p).iter().map(|d| d.code().to_string()).collect();
+    assert_eq!(codes, ["E0201"], "only `alias` returns a `T65535` as a `U`");
+}

@@ -916,7 +916,7 @@ impl<'t, 'a> W<'t, 'a> {
     fn generics(&mut self, g: u32) {
         let kids = self.ast.children(g);
         let start = self.generics.len();
-        let mut index = 0u16;
+        let mut index = 0u32;
         for &c in &kids {
             if self.ast.kind(c) != Some(NodeKind::GenericParam) {
                 continue;
@@ -932,7 +932,7 @@ impl<'t, 'a> W<'t, 'a> {
                 self.e0105(sym, ps, fs);
             }
             self.generics.push((sym, GenericRef { node: c, index, level: self.level, is_const }));
-            index = index.saturating_add(1);
+            index += 1;
         }
         for &c in kids.iter().rev() {
             self.stack.push(Task::Visit(c));

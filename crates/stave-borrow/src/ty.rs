@@ -62,11 +62,8 @@ fn named(o: &stave_sema::origins::SigOrigins, shift: u32) -> Flows {
     if o.origins.is_empty() {
         return Flows::None;
     }
-    let v = o
-        .origins
-        .iter()
-        .map(|r| (u32::from(r.param) + shift, r.flow == stave_sema::origins::Flow::Pointee))
-        .collect();
+    let v =
+        o.origins.iter().map(|r| (r.param + shift, r.flow == stave_sema::origins::Flow::Pointee)).collect();
     Flows::Named(v)
 }
 
