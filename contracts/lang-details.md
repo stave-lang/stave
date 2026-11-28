@@ -228,11 +228,20 @@ then the arguments), a struct, tuple, array, or variant literal (fields in sourc
 binary operator (left, then right), `c.select(a, b)`, and `p op= e` (below). A by-value
 operand whose type is not Copy is moved when it is evaluated, so every later operand sees the
 place moved: using it again, a part of it (`s.n`, Copy or not), or borrowing it there is
-E0502 (case `operand`), also inside a nested call, a closure literal, or an f-string hole. A
-Copy operand does not move: a later operand may still use the place (`f(s.n, s)` is fine; the
-checker takes the Copy value as read at the call, which may report a conflict a later operand
-makes with it).
-The fix names the value first: `let n = s.n; f(s, n);`.
+E0502 (case `operand`), also inside a nested call, a closure literal, or an f-string hole. The
+fix names the value first: `let n = s.n; f(s, n);`. A Copy operand does not move; it is read
+when it is evaluated, like `let n = s.n;` before the expression. So a later operand may use the
+place, move it, or borrow it mutably (`f(s.n, s)`, `f(s.n, eat(s))`, `add(x, &mut x)`), and a
+`&mut self` call may take a value read through its own receiver (`v.push(*v.get_ref(0))`). A
+`&mut` of the place that is live at the read conflicts there (E0501), also when its last use is
+a later operand: `f(x, bump(m))` with `m = &mut x` reads `x` and then writes through `m`. The
+same holds for the fn value of a call through one, a by-value receiver, the left side of an
+operator or comparison, and the start of a range.
+
+A value that only decides where control goes is read where it is evaluated too: the condition
+of an `if`, `while`, or value `if`, each operand of `&&` and `||`, a guard, the range a `for`
+counts through. `if *r { .. }` is a use of `r`, and `if s.ok { .. }` after `let t = s;` is
+E0502.
 
 An assignment `p = e` evaluates the operands of the place `p` first (an index `xs[i]`, the call
 a dereference `*pick(&mut a)` or a field `sref(&mut s).f` goes through), then `e`, then makes
@@ -241,6 +250,17 @@ the moves of `e` and writes `p`: `xs[i] = bump(&mut i)` writes the element of th
 by-value operand evaluated after the place's operands and before `e`. It is a copy (§2
 Operator traits), so `e` may use `p` and may change it: `c += set(&mut c, 4)` adds the old value
 of `c`.
+Evaluating a place also reads what its path goes through: each reference it dereferences
+(`r.f`, `*r`, `v[i]` with `v: &mut [T]`) and the `ptr`, `len`, `cap` of each Soa whose column it
+takes (`ps.x[i]`); the place is then reached through the words read. From that read to the use
+of the place, a later operand of it (the right side of its assignment, `=` or `op=`, or a later
+index or range of the place) may not change those words: assigning, `&mut`-borrowing, moving,
+or dropping the reference or Soa, or a place that holds it, is E0501 case `place`
+(`ps.x[0] = grow(&mut ps)`, `ps.x[grow(&mut ps)]`, `r.a = retarget(&mut r)`, `self.out[i] =
+self.next()` with `out: &mut [u8]` a field and `next` a `&mut self` method). Reading them, and
+any access through them, is fine: `self.n = self.next()`, `*r = f(&mut *r)`, `ps.x[0] =
+f(&mut ps.y)`, `ps.x[0] = ps.len() as% u32`. The fix computes the operand first: `let v =
+grow(&mut ps); ps.x[0] = v;`.
 
 ## §3 Whole moves and destructuring patterns
 
@@ -284,10 +304,15 @@ in place of its field (depth first); of an enum, only the matched variant's payl
 2. `match s { S.{ a, b: _ } => .., other => .. }`: in the first arm `b` is dropped at arm entry
    and `s` is moved; the second arm moves `s` into `other`. A temporary scrutinee: the same;
    an arm that does not move it leaves it to be dropped at the end of the `match` statement.
-3. With a guard (`S.{ a, b: _ } if p(&a) => ..`): inside the guard the names are read-only
-   views of the scrutinee, nothing is moved or dropped; if the guard fails the value is intact
-   for the next arm; the move and the drop of `b` happen only when it passes. A guard only
-   reads (E0505), so the value it sees is the value the arm takes. A guard that would move,
+3. With a guard (`S.{ a, b: _ } if p(&a) => ..`): the names are bound before the guard runs,
+   a name bound by value as a copy of its part. Inside the guard they are read-only, nothing
+   is moved or dropped; if the guard fails the value is intact for the next arm; the move and
+   the drop of `b` happen only when it passes. A guard only reads (E0505), and a name that
+   takes a non-Copy part by value has a `Frozen` type (E0505 case `binding`; a generic `T`
+   needs a `Frozen` or `Copy` bound), so nothing reached through `&` changes the copy or its
+   part while the guard runs: the value the guard sees is the value the arm takes. A part
+   with interior mutability (`sync.Mutex<T, R>`, an atomic, a `Cell`) is bound by reference
+   (`match &s { .. }`), ignored (`m: _`), or tested in the arm. A guard that would move,
    write, or `?` is a test in the arm: `3 if eat(o) => a` is `3 => { if eat(o) { a } else {
    .. } }`, the `else` standing for the later arms.
 4. Nested patterns and payloads: `E.Two(a, _)` drops the second payload at arm entry;
@@ -325,9 +350,11 @@ A `&` of an immutable `static` or a part of it (`&A`, `&T[i]`, `&S.f`, the auto-
 changes only through interior mutability, so the reference is a constant like a string literal,
 wherever it flows: returned without `from`, stored through a `&mut` param, into a captured
 reference, a struct field, an `Option`, or a value another thread reads. Still rejected: `&mut A`
-(E0503), a `static mut` (E0809), a local or param that shadows the static, and a `const` (a
-temporary) are borrows of locals (E0512, E0513). A by-value use of a non-Copy static or a part
-of one moves out of it and is E0504: `let o = O;`, `M.into_inner()`, `A[0]`.
+(E0503: decided on the place, so `&mut (A)` and `&mut unsafe("..") A` are the same error, and
+so are an assignment to and a `&mut self` call on a part of `A`), a `static mut` (E0809), a
+local or param that shadows the static, and a `const` (a temporary) are borrows of locals
+(E0512, E0513). A by-value use of a non-Copy static or a part of one moves out of it and is
+E0504: `let o = O;`, `M.into_inner()`, `A[0]`.
 
 ## §3 Drops
 

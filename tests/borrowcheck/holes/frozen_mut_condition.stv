@@ -1,0 +1,10 @@
+//~ BORROWCHECK two-exclusive 8 7
+// A local read as a bare condition between two writes through one `&mut` of it.
+fn main() -> i32 {
+    let mut x: bool = true;
+    let m: &mut bool = &mut x;
+    *m = false;
+    if x { return 1; }
+    *m = true;
+    return 0;
+}

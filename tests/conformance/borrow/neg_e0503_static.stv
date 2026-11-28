@@ -1,6 +1,8 @@
 //~ CHECK-ONLY
 // E0503: a `static` is immutable. Assigning to it or to a part of it, borrowing it with
-// `&mut`, and calling a `&mut self` method on it are errors, inside `unsafe(..)` too.
+// `&mut`, and calling a `&mut self` method on it are errors, whatever expression names the
+// static: in parentheses, in an `unsafe(..)` block, and behind `unsafe(..) e` too (no obligation
+// covers the write).
 import std.atomic;
 import std.sync;
 
@@ -31,6 +33,10 @@ fn main() -> i32 {
     P.bump(); //~ ERROR E0503
     let g: &mut u32 = M.get_mut(); //~ ERROR E0503
     unsafe("no obligation makes a `static` writable") { N = 3; } //~ ERROR E0503
+    let w: &mut u32 = &mut unsafe("no obligation makes a `static` writable") N; //~ ERROR E0503
+    (unsafe("no obligation makes a `static` writable") P).y = 5; //~ ERROR E0503
+    (unsafe("no obligation makes a `static` writable") P).bump(); //~ ERROR E0503
+    (unsafe("no obligation makes a `static` writable") T)[1] = 3; //~ ERROR E0503
     S = "t"; //~ ERROR E0503
     let rs: &mut &str = &mut S; //~ ERROR E0503
     // reads, `&`, and `&self` methods are fine

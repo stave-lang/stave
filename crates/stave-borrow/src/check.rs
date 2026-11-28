@@ -25,9 +25,12 @@
 //! references, [`Access::DeepDrop`], also checked against the loans of the value its block
 //! returned; a loan of a place behind a pointer held in a local `x` is not checked against an
 //! access that every path from its creation reaches through a redefinition of `x`,
-//! `Cx::detached`); reads and moves against the
+//! `Cx::detached`; a loan a place's evaluation holds on what it read to find its target
+//! ([`crate::cfg::Loan::resolved`]) meets only the accesses of that prefix's own bytes, not the
+//! ones behind its dereferences and columns, [`behind`]); reads and moves against the
 //! maybe-moved sites (E0502); writes and `&mut` borrows against binding and reference mutability
-//! (E0503); stores of a ref-like value (an assignment through a dereference, a call whose
+//! and the storage of an immutable `static` (E0503, `mutability`); stores of a ref-like value
+//! (an assignment through a dereference, a call whose
 //! callee has a `from` clause on a `&mut` param) against the view objects the pointer may point
 //! to (E0513, [`crate::loans`] **Stores**); returns against the `from` clause (E0510), local
 //! borrows, and a closure's borrows of its `&mut` captures (E0512).
@@ -109,9 +112,9 @@ pub enum Finding {
     Conflict { block: u32, stmt: u32, access: Access, place: Place, span: Span, loans: Vec<LoanId> },
     /// E0502: a use of a moved place (the move site).
     Moved { site: u32, place: Place, span: Span },
-    /// E0503: an assignment or `&mut` borrow of an immutable place; `shared`: through `&`;
-    /// `cast`: the borrow is a `&mut` place cast to `*mut`.
-    Immutable { place: Place, span: Span, shared: bool, blame: LocalId, cast: bool },
+    /// E0503: an assignment or `&mut` borrow of an immutable place; `cast`: the borrow is a
+    /// `&mut` place cast to `*mut`.
+    Immutable { place: Place, span: Span, why: Fixed, blame: LocalId, cast: bool },
     /// E0512: a returned value borrows local storage, or a closure's returned value borrows a
     /// capture the closure holds by `&mut` (the loan).
     Escape { span: Span, loan: LoanId },
@@ -128,6 +131,17 @@ pub enum Finding {
     /// E0513: a ref-like value written through a dereference, or stored by a call through a
     /// `&mut` argument, has origins a view object it may land in cannot take.
     ViewWrite { place: Place, span: Span, why: Unfit },
+}
+
+/// Why a place may not be written or mutably borrowed (E0503).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixed {
+    /// A binding declared without `mut`.
+    Binding,
+    /// Reached through a `&`, or a binding as a match guard sees it.
+    Shared,
+    /// The storage of an immutable `static`.
+    Static,
 }
 
 /// Why a store is E0513.
@@ -236,6 +250,16 @@ pub fn places_conflict(p: &Place, q: &Place, kind: Access) -> bool {
     }
 }
 
+/// Whether place `p` lies below place `q` past a dereference or a column: it names storage `q`
+/// points to, not bytes of `q` itself, so no access of `p` changes the pointer, or the Soa's
+/// `ptr`, `len`, `cap`, that `q` holds.
+pub fn behind(p: &Place, q: &Place) -> bool {
+    p.local == q.local
+        && p.proj.len() > q.proj.len()
+        && p.proj[..q.proj.len()] == q.proj[..]
+        && p.proj[q.proj.len()..].iter().any(|x| matches!(x, Proj::Deref(_) | Proj::Column(_)))
+}
+
 /// Whether an access that conflicts with a live loan is the end of a temporary (its drop or
 /// storage-dead where its statement ends, or where a `break` / `continue` leaves it): the
 /// borrow outlives the temporary (E0501 case `temporary`).
@@ -244,11 +268,16 @@ pub fn temp_end(body: &Body, kind: Access, p: &Place) -> bool {
     kind.ends() && p.proj.is_empty() && l.temp && !l.static_root
 }
 
-/// E0503: whether `p` may be written (or mutably borrowed); `Err((shared, blame))` otherwise.
-pub(crate) fn mutability(body: &Body, p: &Place) -> Result<(), (bool, LocalId)> {
+/// E0503: whether `p` may be written (or mutably borrowed); `Err((why, blame))` otherwise.
+///
+/// The one answer to "is this the storage of an immutable `static`": the place is rooted in the
+/// static's local ([`crate::cfg::Local::static_root`]) and reaches no dereference, whatever
+/// expression names it (a field, an element, parentheses, `unsafe(..) e`). The builder asks here
+/// too ([`Body::static_borrows`]).
+pub(crate) fn mutability(body: &Body, p: &Place) -> Result<(), (Fixed, LocalId)> {
     let raw = p.proj.iter().any(|x| matches!(x, Proj::Deref(DerefKind::Raw)));
     if body.locals[p.local as usize].guard && !raw {
-        return Err((true, p.local));
+        return Err((Fixed::Shared, p.local));
     }
     let mut saw_deref = false;
     for pr in p.proj.iter().rev() {
@@ -256,7 +285,7 @@ pub(crate) fn mutability(body: &Body, p: &Place) -> Result<(), (bool, LocalId)> 
             saw_deref = true;
             match k {
                 DerefKind::Raw => return Ok(()),
-                DerefKind::Shared => return Err((true, p.local)),
+                DerefKind::Shared => return Err((Fixed::Shared, p.local)),
                 DerefKind::Mut => {}
             }
         }
@@ -265,7 +294,10 @@ pub(crate) fn mutability(body: &Body, p: &Place) -> Result<(), (bool, LocalId)> 
         return Ok(());
     }
     let l = &body.locals[p.local as usize];
-    if l.mutable || l.temp { Ok(()) } else { Err((false, p.local)) }
+    if l.static_root {
+        return Err((Fixed::Static, p.local));
+    }
+    if l.mutable || l.temp { Ok(()) } else { Err((Fixed::Binding, p.local)) }
 }
 
 pub struct Checked {
@@ -644,6 +676,24 @@ impl Cx<'_, '_> {
         node: u32,
         exclude: &[LoanId],
     ) {
+        self.access_in(st, at, kind, place, span, node, exclude, false);
+    }
+
+    /// [`Self::access`]; `resolving`: the access is the read a place's evaluation makes of
+    /// `place` to find its target (the creation of a [`crate::cfg::Loan::resolved`] loan),
+    /// which reads only the bytes of `place`.
+    #[allow(clippy::too_many_arguments)]
+    fn access_in(
+        &mut self,
+        st: &State,
+        at: (u32, u32),
+        kind: Access,
+        place: &Place,
+        span: Span,
+        node: u32,
+        exclude: &[LoanId],
+        resolving: bool,
+    ) {
         if self.stale {
             self.search(st);
         }
@@ -656,7 +706,12 @@ impl Cx<'_, '_> {
             }
             let mut l = self.first[2 * place.local as usize + usize::from(of_mut)];
             while l != u32::MAX {
-                if !exclude.contains(&l) && places_conflict(place, &self.flow.loan(l).place, kind) {
+                let loan = self.flow.loan(l);
+                if !exclude.contains(&l)
+                    && places_conflict(place, &loan.place, kind)
+                    && !(loan.resolved && behind(place, &loan.place))
+                    && !(resolving && behind(&loan.place, place))
+                {
                     loans.push(l);
                 }
                 l = self.next[l as usize];
@@ -844,16 +899,16 @@ impl Cx<'_, '_> {
                         } else {
                             Access::SharedBorrow
                         };
-                        let (capture, cast) = (l.capture, l.cast);
-                        self.access(st, at, kind, place, s.span, s.node, &[]);
+                        let (capture, cast, resolving) = (l.capture, l.cast, l.resolved);
+                        self.access_in(st, at, kind, place, s.span, s.node, &[], resolving);
                         if *mutable
                             && !capture
-                            && let Err((shared, blame)) = mutability(body, place)
+                            && let Err((why, blame)) = mutability(body, place)
                         {
                             self.findings.push(Finding::Immutable {
                                 place: place.clone(),
                                 span: s.span,
-                                shared,
+                                why,
                                 blame,
                                 cast,
                             });
@@ -890,11 +945,11 @@ impl Cx<'_, '_> {
                         self.access(st, at, Access::DeepDrop, dest, s.span, s.node, &[]);
                     }
                     self.access(st, at, Access::Write, dest, s.span, s.node, &[]);
-                    if let Err((shared, blame)) = mutability(body, dest) {
+                    if let Err((why, blame)) = mutability(body, dest) {
                         self.findings.push(Finding::Immutable {
                             place: dest.clone(),
                             span: s.span,
-                            shared,
+                            why,
                             blame,
                             cast: false,
                         });
@@ -1041,12 +1096,12 @@ pub fn check(flow: &mut Flow<'_>, want_dump: bool) -> Checked {
             }
             for s in &blk.stmts {
                 if let StmtKind::Assign { dest, init: false, .. } = &s.kind
-                    && let Err((shared, blame)) = mutability(body, dest)
+                    && let Err((why, blame)) = mutability(body, dest)
                 {
                     findings.push(Finding::Immutable {
                         place: dest.clone(),
                         span: s.span,
-                        shared,
+                        why,
                         blame,
                         cast: false,
                     });
@@ -1056,6 +1111,7 @@ pub fn check(flow: &mut Flow<'_>, want_dump: bool) -> Checked {
         bad_moves(body, &mut findings);
         guard_effects(body, &mut findings);
         temp_writes(body, &mut findings);
+        static_borrows(body, &mut findings);
         return Checked { findings, dump: Vec::new() };
     }
     let (nt, nloans) = (flow.ntracked, flow.atoms.nloans);
@@ -1138,6 +1194,7 @@ pub fn check(flow: &mut Flow<'_>, want_dump: bool) -> Checked {
     bad_moves(body, &mut findings);
     guard_effects(body, &mut findings);
     temp_writes(body, &mut findings);
+    static_borrows(body, &mut findings);
     Checked { findings, dump: dumped.into_iter().flat_map(|x| x.1).collect() }
 }
 
@@ -1145,6 +1202,25 @@ pub fn check(flow: &mut Flow<'_>, want_dump: bool) -> Checked {
 pub(crate) fn temp_writes(body: &Body, findings: &mut Vec<Finding>) {
     for (span, text) in &body.temp_writes {
         findings.push(Finding::TempWrite { span: *span, text: text.clone() });
+    }
+}
+
+/// E0503 case `static`: one finding per span of the `&mut` borrows of an immutable static's
+/// storage (a contract clause is built at every return).
+pub(crate) fn static_borrows(body: &Body, findings: &mut Vec<Finding>) {
+    let mut seen: Vec<Span> = Vec::new();
+    for (span, place) in &body.static_borrows {
+        if seen.contains(span) {
+            continue;
+        }
+        seen.push(*span);
+        findings.push(Finding::Immutable {
+            place: place.clone(),
+            span: *span,
+            why: Fixed::Static,
+            blame: place.local,
+            cast: false,
+        });
     }
 }
 

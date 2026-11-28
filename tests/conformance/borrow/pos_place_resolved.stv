@@ -1,0 +1,109 @@
+//~ CHECK-ONLY
+// What a place read to find its target (the references it dereferences, a Soa whose column it
+// takes) may be read, and accessed through, by its later operands: writing through `*self`,
+// `*r`, or another column, reading the Soa, and changing the index operand are fine. A place
+// that dereferences nothing (a local, its fields and array elements) has nothing read, so its
+// right side may borrow it whole. A `&mut` of a part behind the reference may be live across
+// the assignment.
+import std.soa;
+
+struct P {
+    pub x: u32,
+    pub y: u32,
+}
+
+impl Copy for P {}
+
+struct C {
+    n: u32,
+    data: [u32; 4],
+}
+
+impl C {
+    fn bump(&mut self) -> u32 {
+        self.n += 1;
+        return self.n;
+    }
+}
+
+struct T {
+    a: u32,
+    b: u32,
+}
+
+fn inc(p: &mut u32) -> u32 {
+    *p += 1;
+    return *p;
+}
+
+fn take(c: &mut [u32]) -> u32 {
+    c[0] = 5u32;
+    return 9u32;
+}
+
+fn sum(a: &mut [u32; 4]) -> u32 {
+    a[1] = 2u32;
+    return a[0] + a[1];
+}
+
+fn set(c: &mut u32, k: u32) -> u32 {
+    *c = k;
+    return k;
+}
+
+fn grow(ps: &mut soa.Soa<P>) -> u32 {
+    ps.push(P.{ x: 0u32, y: 0u32 });
+    return 7u32;
+}
+
+fn through_self(c: &mut C) -> u32 {
+    c.n = c.bump();
+    c.data[1] = c.bump();
+    c.data[2] += c.bump();
+    return c.n;
+}
+
+fn through_ref(r: &mut u32) -> u32 {
+    *r = inc(&mut *r);
+    return *r;
+}
+
+fn bump_index(xs: &mut [u32], i: usize) -> u32 {
+    let mut j = i;
+    xs[j] = set_index(&mut j);
+    xs[j] = xs[0] + xs[1];
+    return xs[j];
+}
+
+fn set_index(j: &mut usize) -> u32 {
+    *j = 0;
+    return 3u32;
+}
+
+fn part_live(t: &mut T) -> u32 {
+    let m = &mut t.a;
+    t.b = inc(&mut t.b);
+    *m = 2u32;
+    return t.a + t.b;
+}
+
+fn main() -> i32 {
+    let mut ps = soa.Soa::<P>.new();
+    ps.push(P.{ x: 1u32, y: 2u32 });
+    ps.x[0] = take(&mut ps.y);
+    ps.x[0] = ps.len() as% u32;
+    ps.x[0] += ps.y[0];
+    let e3 = ps.x[0] + grow(&mut ps);
+    let v = grow(&mut ps);
+    ps.x[0] = v;
+    let mut arr: [u32; 4] = [1u32, 0u32, 0u32, 0u32];
+    arr[0] = sum(&mut arr);
+    let mut c = 3u32;
+    c += set(&mut c, 4u32);
+    let mut cc = C.{ n: 0u32, data: [0u32, 0u32, 0u32, 0u32] };
+    let mut q = 1u32;
+    let mut xs: [u32; 2] = [1u32, 2u32];
+    let mut t = T.{ a: 1u32, b: 2u32 };
+    let k = through_self(&mut cc) + through_ref(&mut q) + bump_index(&mut xs, 1) + part_live(&mut t);
+    return if k + e3 + c + arr[0] == 0u32 then 1 else 0;
+}

@@ -1,0 +1,12 @@
+//~ BORROWCHECK second-owner 10 9
+// A field of a local read as a bare condition after the local was moved.
+struct S { ok: bool }
+
+fn take(s: S) -> bool { return s.ok; }
+
+fn main() -> i32 {
+    let s = S.{ ok: true };
+    let n: bool = take(s);
+    if s.ok { return 1; }
+    return 0;
+}

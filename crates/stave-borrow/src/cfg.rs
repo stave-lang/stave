@@ -4,18 +4,21 @@
 //! Places are `local.(field|deref|index)*` ([`Place`]). Every statement is one of: an assignment
 //! of an rvalue to a place (a `&`/`&mut` rvalue creates a loan, [`Rvalue::Ref`]), the activation
 //! of a two-phase loan ([`StmtKind::Activate`]), an explicit read (a pattern test, an f-string
-//! hole, an index operand), an implicit drop, a storage-dead, or a return. Operands are copies or
-//! moves of places, or constants (string literals have the static origin: no origins at all).
+//! hole, an index operand, a condition: `Builder::read_here`), an implicit drop, a storage-dead,
+//! or a return. Operands are copies or moves of places, or constants (string literals have the
+//! static origin: no origins at all).
 //! Accesses (read, write, move, drop, storage-dead) follow from the statement shapes
 //! ([`crate::check`]).
 //!
 //! The CFG shape follows the syntax nesting (Stave has no goto): `if`, `while`, `loop`, `for`,
 //! `match`, `&&`/`||`, value `if`, `?`, `break`/`continue`/`return`, and calls to `-> never`
 //! fns. Evaluation order is the lowering's (stave-sema `lower_*`): left to right, the receiver
-//! first, a call's arguments before the call; a by-value operand moves its place when it is
-//! evaluated, before the operands after it (`Builder::hold`). Every temporary ends with its
-//! statement, after the drops of the ones with drop glue (`Builder::end_stmt_temps`), as
-//! lowered.
+//! first, a call's arguments before the call; an operand takes its value when it is evaluated,
+//! before the operands after it: a by-value one moves its place there, a Copy one is read there
+//! (`Builder::hold`). A place reads the pointers and Soa headers on its path where it is
+//! evaluated, so its later operands (an index, a range, its assignment's right side) run under a
+//! hold of them (`Builder::hold_resolved`). Every temporary ends with its statement, after the
+//! drops of the ones with drop glue (`Builder::end_stmt_temps`), as lowered.
 //!
 //! **Drops.** Every drop statement is made by `Builder::drop_at`, with its row in the body's drop
 //! schedule ([`Body::schedule`], [`stave_sema::drops`]): what the checks read as dropped is what
@@ -50,7 +53,7 @@ use stave_diag::Span;
 use stave_sema::drops::{Leave, Made, Owner, Point, Row, Runs, Schedule};
 use stave_sema::itemcx::ItemCx;
 use stave_sema::loops::ForKind;
-use stave_sema::traits::{Adjust, World};
+use stave_sema::traits::{Adjust, FlatWitness, World};
 use stave_sema::types::{GArg, Interner, TypeId, TypeKind};
 use stave_sema::{BindingRef, Coercion, DeclKind, Res, Target, TypedBody};
 use stave_syntax::{NodeKind, Term};
@@ -65,6 +68,61 @@ pub type LoanId = u32;
 /// Nesting limit of the builder's recursion: the type checker's (a deeper body is E0005 and is
 /// skipped for its type error).
 pub const MAX_DEPTH: u32 = stave_sema::typeck::MAX_DEPTH;
+
+/// The tokens of an expression that only reads ([`Builder::may_write`]). `,` and `;` occur there
+/// only in array literals and generic arguments; `(` and `{` are not here.
+const READ_ONLY_TOKENS: &[Term] = &[
+    Term::Ident,
+    Term::KwSelf,
+    Term::KwSelfType,
+    Term::IntLit,
+    Term::FloatLit,
+    Term::CharLit,
+    Term::StrLit,
+    Term::FmtLit,
+    Term::KwTrue,
+    Term::KwFalse,
+    Term::Dot,
+    Term::ColonColon,
+    Term::LBracket,
+    Term::RBracket,
+    Term::Comma,
+    Term::Semi,
+    Term::DotDot,
+    Term::DotDotEq,
+    Term::Amp,
+    Term::AmpAmp,
+    Term::PipePipe,
+    Term::Bang,
+    Term::Tilde,
+    Term::Star,
+    Term::StarPercent,
+    Term::StarPipe,
+    Term::Plus,
+    Term::PlusPercent,
+    Term::PlusPipe,
+    Term::Minus,
+    Term::MinusPercent,
+    Term::MinusPipe,
+    Term::Slash,
+    Term::Percent,
+    Term::Caret,
+    Term::Pipe,
+    Term::LtLt,
+    Term::LtLtPercent,
+    Term::GtGt,
+    Term::EqEq,
+    Term::BangEq,
+    Term::Lt,
+    Term::LtEq,
+    Term::Gt,
+    Term::GtEq,
+    Term::KwAs,
+    Term::AsPercent,
+    Term::AsPipe,
+    Term::AsTilde,
+    Term::AsQuestion,
+];
 
 /// One projection step of a place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -244,6 +302,10 @@ pub struct Loan {
     pub whole: Option<LoanId>,
     /// The reborrow a `&mut` place cast to `*mut` stands for.
     pub cast: bool,
+    /// The hold of a prefix a place's evaluation read to find its target
+    /// ([`Builder::resolved_prefixes`]): a `&` loan that only an access of the prefix's own
+    /// bytes meets (not one behind its dereferences and columns, [`crate::check::behind`]).
+    pub resolved: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -264,8 +326,9 @@ pub struct Local {
     pub capture_mut: bool,
     pub temp: bool,
     /// A binding as seen by a match guard: the guard runs after the arm's bindings are bound
-    /// from the scrutinee, so inside it they are read-only views of the scrutinee (no move, no
-    /// write, no `&mut`).
+    /// from the scrutinee, so inside it they are read-only (no move, no write, no `&mut`). A
+    /// by-value one is a copy of its part; it stands for the part because its type is Copy or
+    /// `Frozen` ([`GuardEffect::Bind`]).
     pub guard: bool,
     /// The binding node (a temporary: its expression node; borrow dump `N` of drops).
     pub node: u32,
@@ -324,6 +387,12 @@ pub enum GuardEffect {
     MutBorrow(Place),
     /// A `?`.
     Try,
+    /// The arm binds a non-Copy part by value (the guard's local of the name) and the part's
+    /// type is not `Frozen` (the witness). The code copies the part into the name before the
+    /// guard runs and never again, so a change the guard makes through `&`, to the copy or to
+    /// the scrutinee, would leave the two different: the arm, or the next one, would own a
+    /// stale value.
+    Bind(Place, FlatWitness),
 }
 
 /// Why a by-value use of a non-Copy place is E0504.
@@ -372,6 +441,10 @@ pub struct Body {
     /// E0503 case `temporary`: assignments whose target is not rooted in a local, a static, or
     /// a dereference ([`Builder::assign_root`]): the target's span and text.
     pub temp_writes: Vec<(Span, String)>,
+    /// E0503 case `static`: the `&mut` borrows of an immutable static's storage (the borrow's
+    /// span, the place). Each is a constant in the CFG, as a `&` of that storage is: no loan, so
+    /// nothing is reported for where the rejected reference flows.
+    pub static_borrows: Vec<(Span, Place)>,
     pub ret: RetCheck,
     /// The `from` clauses of the fn's params (a nested body: none).
     pub declared: Vec<Store>,
@@ -593,6 +666,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             bad_moves: Vec::new(),
             guard_effects: Vec::new(),
             temp_writes: Vec::new(),
+            static_borrows: Vec::new(),
             operand_moves: Vec::new(),
             ret: RetCheck::None,
             declared: Vec::new(),
@@ -938,6 +1012,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             capture: false,
             whole: None,
             cast: false,
+            resolved: false,
         });
         (self.body.loans.len() - 1) as LoanId
     }
@@ -961,8 +1036,14 @@ impl<'a, 'b> Builder<'a, 'b> {
         let ty = self.tys.ov.mk_ref(mutable, place.ty);
         // A `&` of an immutable static's storage (it never ends, is never moved from, and is
         // written only through interior mutability) borrows nothing: the reference is a
-        // constant, as a string literal is, wherever it flows.
-        if !mutable && self.body.locals.get(place.local as usize).is_some_and(|l| l.static_root) {
+        // constant, as a string literal is, wherever it flows. A `&mut` of that storage is
+        // E0503 and a constant too.
+        let fixed = mutable && self.static_storage(&place);
+        if fixed {
+            self.body.static_borrows.push((span, place.clone()));
+        }
+        let shared = !mutable && self.body.locals.get(place.local as usize).is_some_and(|l| l.static_root);
+        if fixed || shared {
             let t = self.new_local(ty, false, span, String::new(), Some(n));
             let c = Operand {
                 kind: OpKind::Const,
@@ -993,12 +1074,113 @@ impl<'a, 'b> Builder<'a, 'b> {
         (V::P(Place::local(t, ty)), act.map(|a| (t, res, a)))
     }
 
-    /// A write or `&mut` of `p` in a guard that is reported otherwise: of a guard binding (E0503),
-    /// of the guard's scrutinee (E0501), or the reborrow of a temporary `&mut` (the borrow or
-    /// call that made it is).
+    /// The prefixes of place `p` that evaluating it reads to find what it names, with their
+    /// types: the pointer before each dereference, the Soa before each column (its `ptr`, `len`,
+    /// `cap`). The lowering reads them where it evaluates the step, before the place's later
+    /// operands (stave-sema `lower_expr`: `derefs`, `column_step`), and reaches the place through
+    /// the words read. A field, variant field, or index step is an offset into the storage its
+    /// prefix names and reads nothing (a slice's length is read with the pointer to it); every
+    /// other step reads. A place rooted in a temporary or an immutable `static` lists none: no
+    /// operand can change those.
+    fn resolved_prefixes(&mut self, p: &Place) -> Vec<Place> {
+        let Some(root) = self.body.locals.get(p.local as usize) else { return Vec::new() };
+        if root.temp && !(root.static_item && !root.static_root) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut q = Place::local(p.local, root.ty);
+        for &x in &p.proj {
+            if !matches!(x, Proj::Field(_) | Proj::EnumField(..) | Proj::Index) {
+                out.push(q.clone());
+            }
+            let t = self.step_ty(q.ty, x);
+            q = q.with(x, t);
+        }
+        out
+    }
+
+    /// The type of the place one step `x` below a place of type `t` (`NONE` if unknown).
+    fn step_ty(&mut self, t: TypeId, x: Proj) -> TypeId {
+        match x {
+            Proj::Deref(_) => self.tys.deref(t).map_or(TypeId::NONE, |d| d.0),
+            Proj::Field(i) => self.tys.field_ty(t, 0, i),
+            Proj::EnumField(v, f) => self.tys.field_ty(t, v, f),
+            Proj::Index => self.tys.elem(t),
+            Proj::Column(c) => {
+                let row = match self.tys.kind(t) {
+                    TypeKind::Adt { args, .. } => match args.first() {
+                        Some(GArg::Type(r)) => *r,
+                        _ => TypeId::NONE,
+                    },
+                    _ => TypeId::NONE,
+                };
+                let et = self.tys.field_ty(row, 0, c);
+                self.tys.ov.intern(TypeKind::Slice { elem: et, align: 0 })
+            }
+        }
+    }
+
+    /// Holds what evaluating place `p` read to find its target ([`Self::resolved_prefixes`])
+    /// until [`Self::release_resolved`]: a `&` loan of each prefix, marked [`Loan::resolved`], in
+    /// a temporary of node `n`. In between, an access that changes a prefix's own bytes (a write,
+    /// `&mut`, move, or drop of it or of a place holding it) is E0501 case `place`; an access
+    /// through its dereferences and columns is not. The loans are made where the lowering reads
+    /// the prefixes, so a `&mut` of one that is live there and used later conflicts too.
+    fn hold_resolved(&mut self, p: &Place, span: Span, n: u32) -> Vec<Place> {
+        if !self.open() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for q in self.resolved_prefixes(p) {
+            let ty = self.tys.ov.mk_ref(false, q.ty);
+            let loan = self.new_loan(&q, false, span, n, false);
+            self.body.loans[loan as usize].resolved = true;
+            let t = self.new_local(ty, false, span, String::new(), Some(n));
+            let rv = Rvalue::Ref { place: q, mutable: false, loan };
+            let dest = Place::local(t, ty);
+            self.push(StmtKind::Assign { dest, rv, init: true }, span, u32::MAX);
+            out.push(Place::local(t, ty));
+        }
+        out
+    }
+
+    /// The use of the holds [`Self::hold_resolved`] made, where the place is used (`span`).
+    fn release_resolved(&mut self, holds: Vec<Place>, span: Span) {
+        for h in holds {
+            let r = self.op_of_place(h, span, u32::MAX, false);
+            self.push(StmtKind::Read(r), span, u32::MAX);
+        }
+    }
+
+    /// Whether evaluating expression `n` may change a place, decided on its tokens: literals,
+    /// names, paths, field and index steps, `&`, casts, and operators only read (an operator's
+    /// operands are Copy values, E0422, so a user operator gets copies); any other token (a
+    /// call's `(`, `mut`, `fn`, a block, `?`, a keyword) may. Where it cannot, a place evaluated
+    /// before `n` needs no hold across it: nothing in `n` can meet one.
+    fn may_write(&self, n: u32) -> bool {
+        let icx = self.icx;
+        let (a, z) = (icx.a(n), icx.end_tok(n));
+        z < a
+            || (a..=z).any(|t| {
+                let k = icx.tk(t);
+                !READ_ONLY_TOKENS.iter().any(|&r| r as u8 == k)
+            })
+    }
+
+    /// Whether `p` is storage of an immutable `static`, which no code may write or borrow
+    /// mutably (E0503 case `static`): the answer of [`crate::check::mutability`].
+    fn static_storage(&self, p: &Place) -> bool {
+        (p.local as usize) < self.body.locals.len()
+            && matches!(crate::check::mutability(&self.body, p), Err((crate::check::Fixed::Static, _)))
+    }
+
+    /// A write or `&mut` of `p` in a guard that is reported otherwise: of a guard binding or
+    /// of a static's storage (E0503), of the guard's scrutinee (E0501), or the reborrow of a
+    /// temporary `&mut` (the borrow or call that made it is).
     fn guard_reported(&self, p: &Place) -> bool {
         let Some(l) = self.body.locals.get(p.local as usize) else { return false };
         l.guard
+            || self.static_storage(p)
             || (l.temp && matches!(p.proj.as_slice(), [Proj::Deref(_)]))
             || self
                 .guard_scruts
@@ -1204,25 +1386,37 @@ impl<'a, 'b> Builder<'a, 'b> {
         owner
     }
 
-    /// Operand `o` of an expression whose later operands are still to be evaluated. Operands are
-    /// evaluated left to right and a by-value operand takes its value when it is evaluated, so
-    /// a move of a named place is made here, into a temporary the expression then consumes: the
-    /// later operands, and the statements they make (nested calls, borrows), see the place
-    /// moved.
+    /// Operand `o` of an expression in which something is still to be evaluated after it: a
+    /// later operand, or the activation of the receiver's `&mut`. Operands are evaluated left to
+    /// right and each takes its value when it is evaluated, as the lowering loads it (stave-sema
+    /// `lower_expr`, `operand_held`). So the value of a place is taken here, into a temporary
+    /// the expression then consumes: a move is made here and a copy is read here, and what
+    /// follows (the later operands and the statements they make: nested calls, borrows) sees
+    /// the place moved, or no longer read by this expression. A read left to the consuming
+    /// statement would be checked after a `&mut` of the place whose last use is a later operand,
+    /// and would keep what the operand borrows borrowed across the later operands. A constant
+    /// is a value already. So is a temporary, taken by the statement that made it; a part of
+    /// one is copied like any place.
     fn hold(&mut self, o: Operand, whole: Span) -> Operand {
-        if o.kind != OpKind::Move || !self.open() || self.body.locals[o.place.local as usize].temp {
+        if o.kind == OpKind::Const || !self.open() {
+            return o;
+        }
+        let moved = o.kind == OpKind::Move;
+        if self.body.locals[o.place.local as usize].temp && (moved || o.place.proj.is_empty()) {
             return o;
         }
         let ty = o.place.ty;
         let (span, node) = (o.span, o.node);
-        self.body.operand_moves.push((o.site, whole));
+        if moved {
+            self.body.operand_moves.push((o.site, whole));
+        }
         let t = self.new_local(ty, false, span, String::new(), Some(node));
         self.body.locals[t as usize].node = node;
         self.push(StmtKind::Assign { dest: Place::local(t, ty), rv: Rvalue::Use(o), init: true }, span, node);
-        if self.tys.needs_drop(ty) {
+        if moved && self.tys.needs_drop(ty) {
             self.temps.push(t);
         }
-        self.op_of_place(Place::local(t, ty), span, node, true)
+        self.op_of_place(Place::local(t, ty), span, node, moved)
     }
 
     /// The operands of expressions `ns` of the expression at `whole`, each held
@@ -1240,7 +1434,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         Some(out)
     }
 
-    /// A non-consuming read of `v`.
+    /// A non-consuming read of `v`, as an operand: nothing is read until a statement takes it.
+    #[must_use = "an operand no statement takes is no read: the place is neither accessed nor used"]
     fn read(&mut self, v: V, n: u32) -> Option<Operand> {
         match v {
             V::P(p) => {
@@ -1250,6 +1445,22 @@ impl<'a, 'b> Builder<'a, 'b> {
             V::Const => Some(self.const_op(n)),
             V::Never => None,
         }
+    }
+
+    /// The read of a value that no other statement takes: one that only decides where control
+    /// goes (the condition of an `if`, `while`, or value `if`, an operand of `&&` / `||`, a
+    /// guard), a check of a clause, an index, the range a `for` counts through. It is a
+    /// statement of its own, where the value is evaluated: a place is accessed there, and what
+    /// it was reached through is used there. A branch carries no operand, so without the
+    /// statement a reference last used as a condition would be dead before it. `false`: `v`
+    /// never comes.
+    fn read_here(&mut self, v: V, n: u32) -> bool {
+        let Some(op) = self.read(v, n) else { return false };
+        if op.kind != OpKind::Const {
+            let span = op.span;
+            self.push(StmtKind::Read(op), span, n);
+        }
+        true
     }
 
     // ---------- scopes ----------
@@ -1533,12 +1744,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             let mark = self.open_stmt(e);
             let v = self.expr(e);
-            if let Some(op) = self.read(v, e)
-                && op.kind != OpKind::Const
-            {
-                let span = op.span;
-                self.push(StmtKind::Read(op), span, e);
-            }
+            self.read_here(v, e);
             self.end_stmt_temps(mark);
         }
     }
@@ -1705,10 +1911,25 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 return;
             };
+            // The place is evaluated before `e` (`=` and `op=` alike): what it read to find its
+            // target stays as read until the write.
+            let holds = if self.may_write(rhs) {
+                let span = self.span(lhs);
+                self.hold_resolved(&lp, span, lhs)
+            } else {
+                Vec::new()
+            };
             // `p op= e` is `p = p op e`: the left operand is a copy of `p` read before `e` (the
             // type checker accepts an operator only on operands that are Copy where it is used,
             // E0422), and the write replaces `p`.
-            let old = if compound { self.read(V::P(lp.clone()), lhs) } else { None };
+            let old = if compound {
+                self.read(V::P(lp.clone()), lhs).map(|o| {
+                    let at = o.span;
+                    self.hold(o, at)
+                })
+            } else {
+                None
+            };
             let rv = self.expr(rhs);
             let Some(r) = self.operand(rv, rhs) else { return };
             let rv = match old {
@@ -1738,6 +1959,8 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
             }
             self.push(StmtKind::Assign { dest: lp, rv, init: false }, span, lhs);
+            let at = icx.tok_span(icx.a(op));
+            self.release_resolved(holds, at);
             return;
         }
         let Some(&e) = kids.first() else { return };
@@ -1766,7 +1989,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let els = kids.get(2).copied();
         let mark = self.open_stmt(c);
         let cv = self.expr(c);
-        let _ = self.read(cv, c);
+        self.read_here(cv, c);
         self.end_stmt_temps(mark);
         if !self.open() {
             return;
@@ -1798,7 +2021,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.switch_to(head);
         let mark = self.open_stmt(c);
         let cv = self.expr(c);
-        let _ = self.read(cv, c);
+        self.read_here(cv, c);
         self.end_stmt_temps(mark);
         self.terminate(Terminator::Branch(vec![body, exit]));
         self.switch_to(body);
@@ -1895,8 +2118,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         let iv = self.expr(iter);
         let src = match self.tb.for_kind(f) {
+            // the range is read once, before the first iteration
             Some(ForKind::Range) => {
-                let _ = self.read(iv, iter);
+                self.read_here(iv, iter);
                 Src::Range
             }
             // The source is read once, at the head, as the code does: the loop holds a reborrow
@@ -2298,7 +2522,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.in_guard += 1;
                 self.guard_scruts.push(sp.clone());
                 let gv = self.expr(g);
-                let _ = self.read(gv, g);
+                self.read_here(gv, g);
                 self.guard_scruts.pop();
                 self.in_guard -= 1;
                 self.end_stmt_temps(mark);
@@ -2621,6 +2845,15 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
         };
         let by_ref = ty != src.ty && matches!(self.tys.kind(ty), TypeKind::Ref { .. });
+        // The type checker's answer to "takes a non-Copy value by value", which the code reads
+        // too: such a name is a copy of its part from before the guard. Only a `Frozen` type
+        // keeps the copy and the part equal until the guard ends.
+        if first == b
+            && self.tb.binds_by_move(b)
+            && let Some(why) = self.tys.not_frozen(ty)
+        {
+            self.body.guard_effects.push((span, GuardEffect::Bind(Place::local(g, ty), why)));
+        }
         let rv = if by_ref {
             let loan = self.new_loan(&src, false, span, b, false);
             Rvalue::Ref { place: src, mutable: false, loan }
@@ -3115,12 +3348,18 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
     }
 
-    /// Operands read, a result without origins.
+    /// Operands read left to right, each where it stands ([`Self::hold`]); a result without
+    /// origins.
     fn pure_kids(&mut self, n: u32) -> V {
-        let mut ops = Vec::new();
+        let whole = self.span(n);
+        let mut ops: Vec<Operand> = Vec::new();
         for c in self.icx.kids_vec(n) {
             if self.icx.kind(c) == Some(NodeKind::CmpOp) {
                 continue;
+            }
+            if let Some(prev) = ops.pop() {
+                let h = self.hold(prev, whole);
+                ops.push(h);
             }
             let v = self.expr(c);
             match self.read(v, c) {
@@ -3134,7 +3373,8 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     /// A binary operator chain: operands are read left to right, each a copy (the type checker
     /// accepts an operator only on operands that are Copy where it is used, E0422), so none
-    /// moves and none is held for the later ones.
+    /// moves. The left one is read where it stands, before the right one is evaluated
+    /// ([`Self::hold`]); from the second operator on it is the temporary of the one before.
     fn binary(&mut self, n: u32) -> V {
         let icx = self.icx;
         let kids = icx.kids_vec(n);
@@ -3142,8 +3382,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         let v = self.expr(first);
         let Some(mut acc) = self.read(v, first) else { return V::Never };
         let ty = self.nty(n);
+        let whole = self.span(n);
         for &c in &kids[1..] {
             let optok = icx.a(c).saturating_sub(1);
+            acc = self.hold(acc, whole);
             let v = self.expr(c);
             let Some(r) = self.read(v, c) else { return V::Never };
             let rv = match self.tb.target(optok) {
@@ -3162,8 +3404,9 @@ impl<'a, 'b> Builder<'a, 'b> {
         let ty = self.nty(n);
         let join = self.new_block();
         for (i, &c) in kids.iter().enumerate() {
+            // each operand decides a branch: it is read before the block ends
             let v = self.expr(c);
-            let _ = self.read(v, c);
+            self.read_here(v, c);
             if !self.open() {
                 break;
             }
@@ -3186,7 +3429,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         };
         let ty = self.nty(n);
         let cv = self.expr(c);
-        let _ = self.read(cv, c);
+        self.read_here(cv, c);
         if !self.open() {
             return V::Never;
         }
@@ -3659,17 +3902,25 @@ impl<'a, 'b> Builder<'a, 'b> {
             _ => (0, false),
         };
         let Some(p) = self.place_of(base, n) else { return V::Never };
+        // the base, its dereferences applied, is evaluated before the index or range: what it
+        // read to find its target stays as read until the step is taken
+        let holds = match ie {
+            Some(ie) if self.may_write(ie) => {
+                let dp = self.apply_derefs(p.clone(), derefs);
+                let icx = self.icx;
+                let span = icx.range_span(icx.a(n), tok.saturating_sub(1));
+                self.hold_resolved(&dp, span, n)
+            }
+            _ => Vec::new(),
+        };
         if let Some(ie) = ie {
             let iv = self.expr(ie);
-            match self.read(iv, ie) {
-                Some(op) if op.kind != OpKind::Const => {
-                    let span = op.span;
-                    self.push(StmtKind::Read(op), span, ie);
-                }
-                Some(_) => {}
-                None => return V::Never,
+            if !self.read_here(iv, ie) {
+                return V::Never;
             }
         }
+        let at = self.icx.tok_span(self.icx.close(tok));
+        self.release_resolved(holds, at);
         let p = self.apply_derefs(p, derefs);
         let et = self.tys.elem(p.ty);
         // a sub-slice is any element (no range reasoning), typed as the slice: never Copy
@@ -3761,6 +4012,17 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let Some(fp) = self.place_of(fv, n) else { return V::Never };
                 let ft = fp.ty;
                 let fop = self.op_of_place(fp, span, n, false);
+                // the fn value is evaluated before the arguments
+                let fop = if args.is_empty() {
+                    fop
+                } else {
+                    let from = self.body.locals.len();
+                    let h = self.hold(fop, span);
+                    if h.place.local as usize >= from {
+                        self.body.locals[h.place.local as usize].made = Some(rk);
+                    }
+                    h
+                };
                 let ret = if last {
                     node_ty
                 } else {
@@ -3938,10 +4200,17 @@ impl<'a, 'b> Builder<'a, 'b> {
             h
         };
         let Some(mut ops) = self.args(args, span) else { return V::Never };
-        ops.insert(0, rop);
         if let Some((t, res, a)) = act {
+            // The call starts once every argument has its value: the last one is read before
+            // the receiver's `&mut` becomes active, as the ones before it were. A moved one
+            // conflicts with the reservation as it does with the active loan.
+            if let Some(last) = ops.pop() {
+                let h = if last.kind == OpKind::Copy { self.hold(last, span) } else { last };
+                ops.push(h);
+            }
             self.push(StmtKind::Activate { local: t, reserved: res, active: a }, rspan, n);
         }
+        ops.insert(0, rop);
         let (flows, stores) = match sig {
             Some(s) => (self.sig_flows(ret, s), self.sig_stores(s, &ops)),
             None => (self.flows_if(ret, || Flows::AllArgs), Vec::new()),

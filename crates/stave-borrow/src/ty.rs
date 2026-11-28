@@ -13,10 +13,10 @@
 //! distinct component type once).
 
 use rustc_hash::FxHashMap;
-use stave_sema::Program;
 use stave_sema::sigs::{FnSig, GenericParam, Sigs};
-use stave_sema::traits::World;
+use stave_sema::traits::{Derived, FlatWitness, World};
 use stave_sema::types::{GArg, Interner, Overlay, TypeId, TypeKind, TypeTable};
+use stave_sema::{DeclId, Program};
 
 /// How a dereference reaches its pointee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,6 +68,25 @@ fn named(o: &stave_sema::origins::SigOrigins, shift: u32) -> Flows {
         .map(|r| (u32::from(r.param) + shift, r.flow == stave_sema::origins::Flow::Pointee))
         .collect();
     Flows::Named(v)
+}
+
+/// Type names for diagnostics: an ADT by its declared name, a param by the body's generics.
+struct Names<'a> {
+    prog: &'a Program,
+    env: &'a [GenericParam],
+}
+
+impl stave_sema::types::Names for Names<'_> {
+    fn adt_name(&self, d: DeclId) -> String {
+        self.prog.decl(d).map_or_else(|| "_".to_string(), |x| self.prog.strings.get(x.name).to_string())
+    }
+
+    fn param_name(&self, i: u32) -> String {
+        match self.env.get(i as usize) {
+            Some(g) => self.prog.strings.get(g.name).to_string(),
+            None => format!("T{i}"),
+        }
+    }
 }
 
 /// Per-body type queries over an overlay of the canonical table.
@@ -413,6 +432,24 @@ impl<'a> Tys<'a> {
         };
         self.hot_copy[h] = (t, b);
         b
+    }
+
+    /// Why `t` is not `Frozen` under the body's generic params: its first component that is
+    /// `UnsafeCell`, a fn value, or a param without the bound ([`World::derived_witness`]).
+    /// `None`: it is Frozen, or unknown (nothing is reported for an unknown type), or the
+    /// program has no `Frozen` trait (then it has no `UnsafeCell` either: both are items of the
+    /// built-in packages).
+    pub fn not_frozen(&mut self, t: TypeId) -> Option<FlatWitness> {
+        if self.is_unknown(t) {
+            return None;
+        }
+        let w = World { prog: self.prog, sigs: self.sigs };
+        w.derived_witness(&mut self.ov, t, self.env, Derived::Frozen)
+    }
+
+    /// The spelling of `t` in a diagnostic ([`stave_sema::types::display`]).
+    pub fn show(&self, t: TypeId) -> String {
+        stave_sema::types::display(&self.ov, &Names { prog: self.prog, env: self.env }, t)
     }
 
     /// Whether dropping a value of `t` runs code ([`stave_sema::mono::needs_drop`] under the

@@ -244,6 +244,33 @@ Copy where it is used (E0422 case `operand`; a bound `T: Add` without `Copy` is 
 an operator trait is implemented only for Copy types (E0422), so the CFG takes every operator
 operand as a copy and `p op= e` overwrites a value without drop glue.
 
+## Reads: a place is accessed where it is evaluated
+
+**Claim.** In an accepted program every load of a place happens at a point where the checker
+made an access of that place: under the loans live there, against the moves made before it, and
+as a use of every reference the place is reached through.
+
+**Assumptions.** The lowering loads a by-value operand where the operand is evaluated, before
+the operands after it (the operands of the section above, the fn value of a call through one,
+a by-value receiver, both sides of a comparison, both ends of a range). It loads the value an
+`if`, `while`, value `if`, `&&`, `||`, or guard branches on, and the range a `for` counts
+through, where that value is evaluated.
+
+**Argument.** Accesses and uses come from statements only: a branch of the CFG has no operand.
+The builder makes the read of every such value a statement at the position of the load. An
+operand that has an operand or the activation of a `&mut` receiver after it is copied into a
+temporary there, which the expression consumes (the same step that makes a move, above); a
+value that only decides a branch, a check of a clause, and an index are read by a statement of
+their own (`Builder::read_here`). So a `&mut` of the place that is live at the load meets the
+read, also when its last use is a later operand, and a reference whose last use is a condition
+is live up to it. The reverse error is excluded as well: nothing the operand was read through
+stays borrowed past the load on its account.
+
+**What would break it.** A value the builder evaluates and takes into no statement (an operand
+dropped after `Builder::read`); an expression kind that keeps a place as an operand of its
+final statement across the evaluation of a later operand; a lowering that loads at another
+point than the CFG reads.
+
 ## Drops: one schedule for the checks and the code
 
 **Claim.** Every drop the generated code runs in a checked body is a drop the checks read: a
@@ -398,7 +425,9 @@ for its storage; field, tuple, and index steps are places under it.
 `static`, at the same builder step as every other move, so `let o = O;`, `O.into_inner()`, an
 argument, a literal field, a match or `let` pattern binding by value, a `for` over a static
 array, and a use inside a closure are all rejected. A Copy read copies bytes and leaves the
-static's value whole; a borrow is a loan of the temporary that never conflicts with a move.
+static's value whole; a `&` of its storage is a constant that borrows nothing, and a `&mut` of
+its storage, a write to it, or a `&mut self` call on it is E0503 case `static` (decided on the
+place, whatever expression names it), so no `&mut` to the static exists to move out through.
 `const` items are not places: each use is a fresh value.
 
 **What would break it.** A path to a static that the builder takes as a constant; a `static
@@ -406,12 +435,17 @@ mut` (unsafe, std and runtime only: not covered).
 
 ## Match guards only read
 
-**Claim.** Running a guard leaves every place as it was, so an arm reached after a guard was
-false sees the state from before the match.
+**Claim.** Running a guard leaves every place as it was, and each name its arm binds by value
+holds what its part of the scrutinee holds. So an arm reached after a guard was false sees the
+state from before the match, and an arm whose guard was true owns the value the scrutinee held
+when the guard ended.
 
-**Assumptions.** A guard is evaluated after its arm's pattern is tested; when it is false the
-next arm is tested on the same scrutinee and the same locals. The lowering and the borrow CFG
-start every arm from the state before the match.
+**Assumptions.** A guard is evaluated after its arm's pattern is tested and its names are
+bound; when it is false the next arm is tested on the same scrutinee and the same locals. The
+lowering and the borrow CFG start every arm from the state before the match. A name bound by
+value is a copy of its part made before the guard runs: the code binds it once, and when the
+guard holds the arm keeps that copy as the moved value. No Copy type holds an `UnsafeCell`
+inline (Copy needs Copy fields, E0415, and `UnsafeCell` is not Copy).
 
 **Argument.** The CFG builder marks the evaluation of a guard expression (and of every
 closure body written in it) and rejects there (E0505) each step that can change a place: a
@@ -422,9 +456,27 @@ of the arm's own bindings is E0503 and of the scrutinee E0501, as before. What i
 places and makes temporaries, which are dropped at the guard's end on both edges. So no move
 or write made by a guard is undone or repeated by the next arm.
 
-**What would break it.** Interior mutability (`Cell`, atomics, a `Mutex` locked in a guard):
-a write through `&` is not a change this rule sees, and it is not unsound (no place is moved
-or dropped twice); an unsafe write through a raw pointer (its obligation).
+The copies. A name bound by reference is no copy. A name bound by value whose type is Copy has
+no `UnsafeCell` in its own bytes, and neither has its part: no `&` to either changes them, so
+they are equal when the guard ends, and neither has drop glue. A name that takes a non-Copy
+part by value must have a `Frozen` type (E0505 cases `binding`, `binding-self`; the builder
+decides it where it binds the guard's view of the name, from the type checker's answer to
+"binds by move", whatever the guard does): no `UnsafeCell` is reachable from the copy or from
+the part, so no call given a `&` to the name, or to the scrutinee through a reference made
+before the `match`, changes a byte of either. The copy the arm keeps is then the part as it is
+at the commit, and the copy a failed guard leaves behind (never dropped) is equal to the part
+the next arm sees: no buffer has two owners, and none is freed under a live one.
+
+**What would break it.** A by-value binding of a part with an `UnsafeCell` inline that the rule
+let through: with `m if poke(&m) => ..` over a `sync.Mutex<String, R>` the guard replaces the
+string inside the copy and frees the buffer the scrutinee still owns (use after free, double
+free); written through a reference to the scrutinee instead, the arm owns the freed buffer.
+`Frozen` is wider than this needs (it follows pointers and has no fn value), so a `&mut` to a
+`Mutex` is rejected too. A Copy type that holds an `UnsafeCell`. Interior mutability anywhere
+else (`Cell`, atomics, a `Mutex` locked in a guard: reached through a reference, or in a part
+the pattern does not bind by value) is a write through `&` this rule does not see, and it is
+not unsound: no copy of the changed bytes exists, and no place is moved or dropped twice. An
+unsafe write through a raw pointer (its obligation).
 
 ## The whole-program rules: what the call graph must show
 

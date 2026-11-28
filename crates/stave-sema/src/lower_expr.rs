@@ -1280,7 +1280,10 @@ impl<'a> FnCx<'a> {
         }
     }
 
-    /// Applies `derefs` auto-derefs to a place.
+    /// Applies `derefs` auto-derefs to a place. Each pointer is read here, before the place's
+    /// later operands (an index, a range, an assignment's right side), and the place is reached
+    /// through the value read: the borrow checker keeps those operands from changing what is
+    /// read here (stave-borrow `Builder::resolved_prefixes`, E0501 case `place`).
     fn derefs(&mut self, mut p: Place, k: u32) -> Option<Place> {
         for _ in 0..k {
             let v = self.peek(&p)?;
@@ -1367,7 +1370,8 @@ impl<'a> FnCx<'a> {
     /// Column `index` of a `std.soa.Soa<T>` place: the `len` rows of field `index` of T, a `[F]`
     /// place. Layout (std/soa.stv): one buffer `ptr` of `cap` rows, column k at byte
     /// `cap * (sizes of fields 0..k)`; the products cannot overflow (the buffer holds
-    /// `cap * row size` bytes), so they wrap.
+    /// `cap * row size` bytes), so they wrap. `ptr`, `len`, `cap` are read here, as a
+    /// dereference's pointer is ([`Self::derefs`]).
     fn column_step(&mut self, recv: E, tok: u32, index: u32, derefs: u32, rk: Made) -> E {
         let Some(p) = self.place_of(recv) else { return E::Never };
         let p = self.own_temp(p, rk);

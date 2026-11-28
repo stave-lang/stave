@@ -3,7 +3,8 @@
 // parameter without a `Copy` bound takes its part by value in every instance, so the parts the
 // pattern ignores are dropped at the binding point for `T = u32` as for `T = D`, and a lock
 // guard among them is released there. With a `Copy` bound, or with the type written out, the
-// pattern only reads.
+// pattern only reads. An arm with a guard binds such a part by value only under a `Frozen`
+// bound (E0505): the bound changes nothing about what moves.
 import std.io;
 import std.sync;
 
@@ -32,7 +33,7 @@ fn match_pat<T>(x: GH<T>) {
     io.print("after match\n");
 }
 
-fn guard_pat<T>(x: GH<T>, c: bool) {
+fn guard_pat<T: Frozen>(x: GH<T>, c: bool) {
     match x {
         GH.{ a, d: _ } if c => { io.print("arm\n"); }
         _ => { io.print("other\n"); }
