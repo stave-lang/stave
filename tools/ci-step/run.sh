@@ -15,7 +15,7 @@ cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|interp-gate|interp-gate-slow|stage1-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|stage1-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 case "$step" in
@@ -24,12 +24,12 @@ case "$step" in
   clippy)  cargo clippy --locked --workspace --all-targets -- -D warnings ;;
   build)   cargo build --locked --workspace "$@" ;;
   test)    cargo test --locked --workspace "$@" ;;
-  # `test` in two shards: each builds every test binary and starts its own
-  # (tools/ci-step/test-shard.sh).
+  # `test` in four shards: each builds every test binary and starts its own binaries or tests
+  # (tools/ci-step/test-shard.sh). Extra arguments go to cargo.
   test-shard)
-           case "${1:-}" in 1|2) ;; *) usage ;; esac
-           STAVE_TEST_SHARD="$1" cargo test --locked --workspace \
-             --config "target.'cfg(unix)'.runner=['sh', '$PWD/tools/ci-step/test-shard.sh']" ;;
+           case "${1:-}" in 1|2|3|4) shard="$1"; shift ;; *) usage ;; esac
+           STAVE_TEST_SHARD="$shard" cargo test --locked --workspace \
+             --config "target.'cfg(unix)'.runner=['sh', '$PWD/tools/ci-step/test-shard.sh']" "$@" ;;
   # The accepted programs under borrow tracking (minutes);
   # `test` leaves this ignored test out.
   interp-gate)
@@ -70,12 +70,12 @@ case "$step" in
              cargo run -q --locked -p stave-cli -- "$@" --baseline tools/ci-step/dup-baseline.txt
            fi ;;
   # `check` in parts that need nothing from each other, so each can run on its own machine:
-  # `check-test` (whole, or shard 1 with the lints and shard 2), `check-gates-rest`, and
+  # `check-test` (whole, or shard 1 with the lints and shards 2 to 4), `check-gates-rest`, and
   # `stage1-ir-gate` (whole or in shards).
   check-test)
            case "${1:-}" in
              ''|1) "$0" fmt; "$0" stave-fmt; "$0" clippy ;;
-             2) ;;
+             2|3|4) ;;
              *) usage ;;
            esac
            if [ -n "${1:-}" ]; then "$0" test-shard "$1"; else "$0" test; fi ;;
