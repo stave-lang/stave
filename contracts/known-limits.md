@@ -57,6 +57,21 @@ The checker computes a stack size for every thread whose calls cannot reach a ca
   and traps `StackOverflow` in a `test fn`; with `[run] stack = "64KiB"` and `depth(50000)` the
   program traps and the test passes. Keep a test's recursion within 8 MiB and run the deep case in
   `main`.
+- The `StackOverflow` report covers the stack of `main` and of at most 1,024 spawned threads that
+  are started and not yet joined. A thread started past that runs, but an overflow of its stack
+  ends the process by SIGSEGV: no report line, no exit 101. The guard region below the stack still
+  faults. A `par_for` inside a `par_for` body can pass the limit from 33 CPUs on.
+
+### Allocation failure
+
+The heap reports a failure (`OutOfMemory`, or `Result.Err` from a `try_` method) when the kernel
+refuses a mapping or a size overflows `usize`, not when memory runs short. It maps memory with
+`MAP_NORESERVE`, so under Linux's default overcommit a request for more than the free memory can
+succeed. When its pages are written and no memory is left, the kernel's out-of-memory killer may
+end the process with SIGKILL: no report, no exit 101. A cgroup memory limit does the same, and the
+runtime has no heap cap. An address-space limit (`ulimit -v`) or strict accounting
+(`vm.overcommit_memory=2`) makes the mapping itself fail. The capacity of a `std.arena.Arena` is a
+limit of its own and is reported exactly.
 
 ### Effects and `without(..)`
 
@@ -91,11 +106,10 @@ generated programs under it: it is the oracle that finds checker holes. Its limi
   never ends there; the gate lists such programs as not runnable.
 - Leaks, destructors that never run, and hangs are reported by neither mode.
 - The memory mode, not the tracker, finds out-of-bounds accesses, reads of bytes never written,
-  and a second `free`. Neither finds a misaligned plain load or store, or a read of a slot that
-  a `p.read()` of a Copy type left uninitialised. In every mode the interpreter faults a
-  misaligned atomic, `load_aligned`, `store_aligned` or streaming store, a call through a
-  function value at other params or another return type than it was made at, and a call of
-  words that no function was made into.
+  and a second `free`. Neither finds a misaligned plain load or store. In every mode the
+  interpreter faults a misaligned atomic, `load_aligned`, `store_aligned` or streaming store, a
+  call through a function value at other params or another return type than it was made at, and
+  a call of words that no function was made into.
 - The captures of a function value are not walked: a function value that is a param, a field or a
   result is not judged for what it captures, and its captures are not protected by a call. A value
   with more than 4096 reference words is not judged for a `from` clause.
@@ -307,6 +321,14 @@ that would run.
     `check --target aarch64-linux`, and the AArch64 build fails with "reference to fn `main.w`
     without a body". A written `fn(f32x8) -> f32 needs(avx2)` type is E0702 there. Call `w`
     where the fn has `needs(avx2)`, or use `f32x4` (a value of it builds).
+- stage1 (the compiler written in Stave, not the one `stave` runs) checks a body at most 64 times:
+  each check collects the trait questions it can ask, and the next one starts with their answers. A
+  body that still waits after the 64th leaves the expressions that depend on a missing answer
+  untyped (`?` in the `types` dump), and stage1 reports no diagnostic for them.
+- `thread.par_for` and `par_for_mut` start their threads at every call and join them before
+  returning; there is no pool. A call uses one worker per CPU of the affinity mask, the caller
+  included, and at most one per index. A call in a loop pays the thread starts every time, and a
+  `par_for` inside a `par_for` body starts threads of its own, so the counts multiply.
 - Generated code is slow next to `-O2`: `--release` assigns registers and cleans up slice
   accesses, but nothing is inlined, hoisted out of loops, or vectorized.
 - Two searches of `--release` give up on a huge function. The result is the same program, slower:
@@ -320,5 +342,4 @@ that would run.
     `add 8` appears once in the code, with 4,500 twice.
 - No C interop yet: `extern "C"` imports check, but a program that reaches one cannot be built
   (there is no C linker step), and `[target.<T>.link]` is reserved ([cli.md](cli.md)).
-- GPU: design only. There is no PTX back end and no kernel checks beyond the front end. The
-  optimizer is not started.
+- GPU: design only. There is no PTX back end and no kernel checks beyond the front end.

@@ -15,9 +15,24 @@
 #     rewrite to trapping ops at the same site (`mul x 8 => shl` is illegal, the `.wrap` forms are
 #     legal);
 #   - it reassociates or contracts float ops (IEEE, no fast-math);
-#   - it touches memory ops (loads and stores stay in the CFG; borrow-derived alias facts are separate).
+#   - it touches memory ops: no rule adds, removes, or moves a load or a store. A memory pass is
+#     not a rule of this file; it adds a load or a store only where contracts/soundness.md
+#     "Memory facts" (uses 3 and 4) allows one: allocated memory that no other thread writes,
+#     and for a store memory no other word reads or writes;
+#   - it replaces a 64-bit word (an int or a pointer) by another word that only a compare shows
+#     equal, as `(select (eq a b) a b) => b` does: the two may carry different pointer tags
+#     (contracts/borrow-model.md M20), and every alias fact is about which word an access goes
+#     through;
+#   - on a 64-bit int type its two sides can give words with different tags, for some values and
+#     some tagging of its variables (each untagged or tagged, any two with one tag or with two;
+#     the tag of a result by M20).
 # Each rule is tested against the IR interpreter oracle: exhaustively on 8-bit types, randomly on
-# wider ones. Rule order is the file order (determinism).
+# wider ones. Rule order is the file order (determinism). The oracle compares values and sees no
+# tag: the last two rejections are planned and nothing checks them yet. A tag depends on the
+# address (M20), so the check is by enumeration like the value check: small words, every place
+# of an allocation among them, every tagging. The four rules below keep the tag (a no-op keeps
+# it, `x - x` is in no allocation, `mul` and `shl` give one word). No rule can change what is
+# exposed: an op that only computes exposes nothing (M20), which is also why a dead one may go.
 #
 # If-conversion: the optimizer may turn a value `if` (a diamond that joins one value) whose two
 # arms are pure (no store, no call with an effect) and trap-free into a `select`, by a per-target

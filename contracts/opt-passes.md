@@ -1469,3 +1469,85 @@ site @2 b0 0 @1 9 budget
 site @2 b0 1 @0 8 inline
 site @2 b0 2 @0 8 inline
 ```
+
+## 11. Memory passes (planned)
+
+Nothing in this section is implemented, and no pass of sections 3 to 6 forwards, moves, or adds
+a memory access. The rules bind every pass that will: a pass enters this file with its exact
+text (so that two implementations print equal `opt` text), its argument in
+[soundness.md](soundness.md) "Memory facts", and the gates of A7. The facts named O1 to O7 here
+are those of [borrow-model.md](borrow-model.md) "What a pass may assume", not O1 and O2 of
+section 7.
+
+**A1. Licence.** A memory pass may assume the facts O1 to O7 and no other rule of
+borrow-model.md, and only through the lemmas of soundness.md "Memory facts". Its analysis may
+conclude less than the analysis there, never more.
+
+**A2. What carries the facts.** The `prot` rows of a fn (checked-ir.md "Protection rows"), its
+`slot` instructions, the `cell` line, and, with lane loops, their marker. No instruction carries
+alias data. P2 keeps the rows of every fn through every phase.
+
+**A3. Place.** A memory phase runs on each fn before `X` of a round. `X` drops the facts of an
+expanded callee: its rows say nothing about the merged body, and no marker is left where the
+call was. The caller's rows still cover everything that runs during its call, the expanded code
+included. A scope marker for an expanded call is added only when a measurement shows what the
+loss costs.
+
+**A4. Primitives.** No pass expands `intrinsic.copy_bytes` or inlines an allocator fn
+(`runtime.alloc`, or the module an `allocator` declaration names) into a fn outside it. Today
+F8 gives this for `runtime.alloc` and `std.slice.copy_raw`: they are known items that are not
+marked `inline`. Inside an allocator fn no pass reads a block as an allocation of its own.
+
+**A5. A memory pass never**
+- moves an access out of the call or loop whose scope justifies it;
+- adds a load or a store, except where soundness.md "Memory facts" (uses 3 and 4) allows one:
+  a load of bytes that are allocated and that no other thread writes, a store of bytes that
+  are allocated and exclusive;
+- replaces a 64-bit word by another one that only a compare shows equal (opt-rules.txt);
+- removes a read that exposes an allocation (borrow-model.md M20: a read, in part or as lanes,
+  of bytes that may hold a stored 64-bit word), unless a read that stays exposes the same
+  words before it on every path. The other instructions that expose are calls and
+  intrinsics, which are not removable (K2). So C6 and the rules of opt-rules.txt, which
+  delete and fold instructions that only compute, change nothing that is defined;
+- reads a capture, the environment param of a closure body, a word loaded from memory, or a
+  call result as protected;
+- moves a store across a trap source, or removes one because a trap follows, in a fn compiled
+  for a GPU kernel; on a CPU target only for bytes of a `w` param or of a slot with no escape
+  (O7);
+- treats the `UnsafeCell` bytes of a `static` or of an `r` param as fixed.
+
+**A6. Summaries.** Whether a callee keeps an argument is computed (soundness.md "Capture
+summaries"), as a least fixpoint over the direct calls of the module, never taken from a type or
+assumed by a rule of the language. A `call.ind` and a fn without a body keep every argument.
+A summary speaks of the param's own word, not of the words stored where it points: a slot
+that may hold a member of a root has none, and a call given its address is an escape.
+
+**A7. Gates.** A memory pass has, besides the gates of section 9:
+- **Premise**: the Behaviour gate runs the `checked` text under the borrow-tracking mode, once
+  that mode has the rules borrow-model.md "Not enforced yet" lists, and a case counts only when
+  that run has no violation: a memory pass is right for executions without undefined behaviour
+  only. The same mode on the `opt` text shows that later passes still have their premise; it
+  cannot show that this pass is right, since a load forwarded wrongly breaks no protection.
+  Equal stdout, stderr, and exit status of the two runs is what does.
+- **Aliasing corpus**: the Behaviour gate's cases include programs that alias on purpose, each
+  with a legal twin: two words of one `&mut` tag given to one call; a `&mut` and a raw pointer
+  to the same bytes; a param to memory that is not allocated, ended, or not writable; a pointer
+  that leaves its allocation; a masked pointer; a pointer rebuilt from bits that left its
+  allocation, with and without its distance added back to a pointer that kept the tag;
+  a lane loop over overlapping sources; a
+  `static` holding a `Mutex` or an atomic written during a call; a write under a `&` param
+  inside and outside `UnsafeCell`; a write past the range of a `&` through a pointer made
+  from it; a pointer kept by a callee and used after it returned. The
+  twin with undefined behaviour must be reported by the premise run; the legal twin must give
+  equal output at both levels.
+- **Mutants**: per memory pass a fixed list of seeded faults, each killed: one per row D1 to
+  D10 of the analysis it uses (a row dropped, an escape not recorded, a slot read as holding
+  nothing), a missing in-bounds proof, a `prot` row read off a type, a store moved across a
+  trap, a load added without O3.
+- **Rows**: both compilers print equal `prot` rows for every case of the stage1 IR corpus.
+
+**A8. Order.** The first memory pass uses O1 and O3 on `r` params alone: the fact the removal
+of checks already rests on. A pass that uses O2 (a `w` param: stores, bytes kept in a register,
+summaries) is added only after a measurement on the bench programs shows its gain: counts of
+executed loads and stores, and the C twins of the kernels with `restrict` against without.
+The lane-loop expander rests on M25, not on this order.

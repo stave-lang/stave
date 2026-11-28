@@ -36,12 +36,18 @@ Horizontal operations (`reduce_*`, `permute`, `compress`) are M.
 
 | Op | Syntax | sm_86 | Lowering notes |
 |---|---|---|---|
-| read input | `x[i]` on `gpu.In<T>` | N | `ld.global.nc`, plus a bounds check (hoisted when possible) |
-| vector read input | `f32x4.load_in(x, i)` | N | `ld.global.nc.v4.f32`, alignment from the buffer type |
+| read input | `x[i]` on `gpu.In<T>` | N | `ld.global.nc` (`gpu-sm86`: `ld.global`, below), plus a bounds check (hoisted when possible) |
+| vector read input | `f32x4.load_in(x, i)` | N | `ld.global.nc.v4.f32` (`gpu-sm86`: `ld.global.v4.f32`), alignment from the buffer type |
 | per-thread write | `*y.at(t) = v` | N | `st.global`. The `at` check is one compare against the length. `Thread2`: index `gy * nx + gx`, compares against `nx`, `ny`, and the length (gpu-lang.md "2-D grids") |
 | atomic add i32/u32/f32/i64/u64 | `h.atomic_add(i, v)` | N | `red.global.add` when the result is unused, else `atom.global.add`. f32 sums in hardware order: not reproducible (see below) |
 | atomic min/max i32/u32/i64/u64 | `h.atomic_min(i, v)` | N | `atom.global.min/max` |
 | atomic min/max f32 | `h.atomic_min(i, v)` | M | CAS loop (no native float min/max on sm_86) |
+
+An `ld.global.nc` load is outside the PTX memory consistency model: it is valid only for memory that
+nothing writes while the PTX kernel runs. A kernel launched from a CPU program is one PTX kernel
+per launch, and the launch borrows its `gpu.In` buffers until `wait`. On `gpu-sm86` a launch is a
+virtual grid inside the one resident kernel ([gpu-program.md](gpu-program.md)), and the buffer it
+reads may have been written earlier in that same kernel, so a `gpu-sm86` module has no `.nc` access.
 
 ## Cooperative operations (checked, safe; `std.gpu`)
 

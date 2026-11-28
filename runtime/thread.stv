@@ -281,7 +281,7 @@ fn reg_lock() -> *mut u32 {
 }
 
 // Enters [lo, hi) (guard [lo, guard_hi)) with thread id `id`; returns the entry or MAX_THREADS
-// when the registry is full (the thread then reports id 0 and its overflows are plain faults).
+// when the registry is full (the thread then runs, but its overflows are plain faults).
 fn register(lo: usize, hi: usize, guard_hi: usize, id: u64) -> usize {
     let st = state.get();
     let w = reg_lock();

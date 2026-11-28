@@ -1,0 +1,86 @@
+//~ STDOUT ptr_read_copy.stdout
+// `p.read()` of a Copy pointee is `*p`: nothing is moved out, so the slot stays initialized and
+// may be read again, through the pointer or by name. An instance of a generic body goes by its
+// own pointee type. Under borrow tracking in the interpreter the run ends clean.
+import std.io;
+
+struct Pair {
+    a: u32,
+    b: u64,
+}
+
+impl Copy for Pair {}
+
+unsafe("`p` is valid for reads and `T` is Copy") fn read_twice<T>(p: *const T) -> (T, T) {
+    let first = unsafe("the caller: `p` is valid for reads") p.read();
+    let second = unsafe("the caller: `T` is Copy, so the first read left the slot as it was") p.read();
+    return (first, second);
+}
+
+fn int_slot() {
+    let mut x: u32 = 7;
+    let p = &mut x as *mut u32;
+    let a = unsafe("`p` points to the live local `x`") p.read();
+    let b = unsafe("a `u32` is Copy: the read left `x` initialized") *p;
+    let c = unsafe("`x` is still initialized") p.read();
+    unsafe("`p` points to the live local `x`") { *p = 8u32; }
+    let d = unsafe("`x` was just written") p.read();
+    let e = x;
+    io.print(f"int {a} {b} {c} {d} {e}\n");
+}
+
+fn struct_slot() {
+    let mut s = Pair.{ a: 1u32, b: 2u64 };
+    let p = &mut s as *mut Pair;
+    let r = unsafe("`p` points to the live local `s`") p.read();
+    let d = unsafe("`Pair` is Copy: the read left `s` initialized") *p;
+    unsafe("`p` points to the live local `s`") { p.write(Pair.{ a: 3u32, b: 4u64 }); }
+    let w = unsafe("`s` was just written") p.read();
+    let sa = s.a;
+    let sb = s.b;
+    io.print(f"struct {r.a} {r.b} {d.a} {d.b} {w.a} {w.b} {sa} {sb}\n");
+}
+
+fn array_slot() {
+    let mut xs: [u16; 3] = [1, 2, 3];
+    let p = &mut xs as *mut [u16; 3];
+    let a = unsafe("`p` points to the live local `xs`") p.read();
+    let b = unsafe("an array of `u16` is Copy: the read left `xs` initialized") *p;
+    let a2 = a[2];
+    let b2 = b[2];
+    let x2 = xs[2];
+    io.print(f"array {a2} {b2} {x2}\n");
+}
+
+fn ref_slot() {
+    let k: u32 = 5;
+    let r: &u32 = &k;
+    let p = &r as *const &u32;
+    let a = unsafe("`p` points to the live local `r`") p.read();
+    let b = unsafe("a `&u32` is Copy: the read left `r` initialized") *p;
+    let sum = *a + *b + *r;
+    io.print(f"ref {sum}\n");
+}
+
+fn generic_slot() {
+    let n: u32 = 9;
+    let pn = &n as *const u32;
+    let (a, b) = unsafe("`pn` points to the live local `n`, a `u32`") read_twice(pn);
+    let c = unsafe("both reads were of a `u32`: `n` is still initialized") *pn;
+    io.print(f"generic int {a} {b} {c} {n}\n");
+    let q = Pair.{ a: 10u32, b: 11u64 };
+    let pq = &q as *const Pair;
+    let (d, e) = unsafe("`pq` points to the live local `q`, a `Pair`") read_twice(pq);
+    let g = unsafe("both reads were of a `Pair`: `q` is still initialized") *pq;
+    let qa = q.a;
+    io.print(f"generic struct {d.a} {e.b} {g.a} {qa}\n");
+}
+
+fn main() -> i32 {
+    int_slot();
+    struct_slot();
+    array_slot();
+    ref_slot();
+    generic_slot();
+    return 0;
+}

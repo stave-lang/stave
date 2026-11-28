@@ -502,6 +502,36 @@ them as their source does:
   pattern) chose that variant, or in an enum of one variant; the verifier does not track tags,
   and refusing an enum whose variants hold both mutabilities would refuse valid source.
 
+## Protection rows (planned)
+
+Not printed and not read yet: ir-text.ebnf has no such line, no pass uses one, and the place of
+the row in the text is fixed with the grammar.
+
+A fn carries one row per protected param: `prot <i> r|w`, `<i>` the index of the param, `r` for
+a `&T` param and `w` for a `&mut T` param of the source fn (borrow-model.md M15, M23). A row
+says that in every call of the fn the facts O1 to O3 of borrow-model.md "What a pass may
+assume" hold for the bytes the param points at when the fn is entered: by the pointee type of
+the param, for a slice its length at the entry, for `r` without the bytes the `cell` decl puts
+inside an `UnsafeCell`.
+
+- Lowering decides the rows once, from the source signature. Nothing derives a row from an IR
+  type: the environment param of a closure body ("Closures") has a reference type and no row.
+  No row either for a raw pointer, for a by-value view param (its reference words are
+  protected by the model, and no pass has a fact about them), or for a fn without a body.
+- A row is trusted, like a `claim` row of a loaded text: a wrong one is a miscompile. Both
+  compilers print equal rows for one source, under the gates that compare their texts.
+- No instruction carries alias data, and an expanded call leaves no marker. At level `opt` the
+  rows of a fn speak of its own params; the rows of an inlined callee went with its header.
+- The second carrier of a scope is the marker of a lane loop, planned with that form
+  (borrow-model.md M25).
+- The fact about an immutable `static` (borrow-model.md O5) needs a `static` line that says
+  its decl is not `static mut`; the line does not say so today. Every target places a `static`
+  whose type holds an `UnsafeCell` in writable memory: safe code writes it through `&`.
+- With rows, the tracking interpreter can run a loaded `checked` or `opt` text without the
+  side table of borrow-model.md: its tags then come from the rows at each entry, from `slot`,
+  and from the allocator calls. That is what shows that the output of a pass still has an
+  execution without a violation (opt-passes.md "Memory passes").
+
 ## TypeKey text (canonical type-key printer)
 
 One printer, used by `type` lines here and by the `types` dump (stage-gates). It prints the

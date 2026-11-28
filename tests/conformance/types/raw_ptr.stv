@@ -1,6 +1,6 @@
 //~ CHECK-ONLY
-// Raw pointers: `*p = v` drops the old pointee, `p.write(v)` does not, `p.read()` moves
-// the pointee out (the slot is then logically uninitialized). All three are unsafe.
+// Raw pointers: `*p = v` drops the old pointee, `p.write(v)` does not, `p.read()` of a non-Copy
+// pointee moves it out (the slot is then logically uninitialized). All three are unsafe.
 import std.string;
 
 fn first(p: *const u32) -> u32 {

@@ -42,7 +42,9 @@ one value (`Field` nodes, checked-ir.md "Bounds checks"). It holds because nothi
 bytes while the call runs: safe code cannot (a `&mut` to them would conflict with the live `&`,
 E0501; a private field such as `Soa.len` is written only by `&mut self` methods), and such a write
 by unsafe code is undefined behaviour (LANG.md §3, the protected `&` param; borrow-model.md M21,
-M23: the tracking interpreter reports it as `write-under-shared`). So the claim holds for every
+M23: the tracking interpreter reports it as `write-under-shared`). This is fact O1 of
+borrow-model.md "What a pass may assume", which is per byte: T may hold an `UnsafeCell` in
+another field. So the claim holds for every
 execution without undefined behaviour; one with it has no meaning to keep.
 
 **Argument.** Suppose some execution of the program with checks removed differs from the
@@ -834,3 +836,191 @@ store back.
 **What would break it.** A `for` source form the CFG models as a copy and the code reads in
 place (as an array place was before E0219), or a binding the code points into memory the CFG
 does not model as borrowed.
+
+## Memory facts: which accesses a pass may tell apart
+
+**Status.** Planned, but for one use: the removal of checks reads an int field behind a `&`
+param as fixed ("Removed checks", by LB below). No other pass uses a fact of this section, the
+analysis below has no implementation, and none of it has been run against seeded faults. A pass
+that uses it enters opt-passes.md "Memory passes" with its own argument here and with the gates
+named there.
+
+**Assumptions.** The execution has no undefined behaviour, so the facts O1 to O7 of
+borrow-model.md "What a pass may assume" hold, with its terms: a call C of a fn F, a protected
+param `p` (`r` or `w`), its bytes ρ(p). A pass knows the protected params of F from the `prot`
+rows of the IR and from nothing else: not from a type, since the environment param of a closure
+body has a reference type and is not protected. An address is *inside* ρ(p) when it is `p`
+moved by field steps of the pointee's type and by element steps whose index is proved below
+the length `p` had at the entry. Nothing below holds for an access through a word made from
+`p` that is not proved inside ρ(p): it may be to other bytes of the same allocation.
+
+**Claim.** For every call C of F, with the sets M and E of the analysis below:
+
+- **LB.** No instruction of any thread writes a byte of ρ(p), `p` an `r` param, during C. [O1]
+- **LA.** A memory access of F through an address that is not in M(p), `p` a `w` param, touches
+  no byte of ρ(p). [O2]
+- **LD.** A call or intrinsic of F that has no operand in M(p) and is not after an escape of
+  `p`, `p` a `w` param, touches no byte of ρ(p), in the callee or in anything the callee runs.
+  After read-only escapes alone it may read ρ(p) and write only the `UnsafeCell` bytes the
+  callees were shown. [O2, O4]
+- **LC.** Let `s` be a slot of F and `i` an instruction of F that is not after an escape of
+  `s`. Until `i` has run, the bytes of `s` are read and written only by instructions of this
+  call of F whose address is in M(s), and by calls of F that were given a member of M(s) while
+  they run: by no other callee, by no other thread, and through no untagged word. [O5]
+- **LR.** Take two instructions of one thread with no call and no intrinsic between them. A
+  write by another thread to bytes the second one reads is a data race. [O6: nothing between
+  the two can order the other thread's write before the second]
+
+**The analysis.** Input: the body of F as canonical checked IR, at level `checked` or `opt`,
+and its `prot` rows. A *root* is a protected param of F or a `slot` instruction of F. For each
+root `r` it gives a set M(r) of values of F (*members*: every value that may hold a word made
+from `r`, or bits of one), a set H(r) of slots of F that may hold a member of `r`, and a set
+E(r) of instructions (*escapes*). An instruction is *after an escape of `r`* when it is some
+`e` in E(r) or can be reached from one along the control-flow graph. The sets are the least
+ones closed under D1 to D10. Two kinds of address are told apart by how they are made:
+
+- *based on a slot `s`*: the result of the `slot` instruction; `addr.field`,
+  `addr.enum_field`, `addr.elem`, and `slice.make` of a pointer based on `s`; `slice.ptr` of
+  such a `slice.make`; a `cast` between pointer types of a pointer based on `s`. Such a word
+  carries the tag of `s` and no other, so an access through it is to `s` (O5).
+- *field-exact for `s`*: the result of the `slot` instruction; `addr.field` of a field-exact
+  pointer; `addr.elem` of a field-exact pointer to an array, with an int constant index below
+  the array's length. A `load` or `store` through it reads or writes whole fields of the
+  slot's type, so it never cuts a stored word.
+
+| | Instruction | Members | Escapes |
+|---|---|---|---|
+| D1 | the root | `r` is in M(r) | |
+| D2 | `eq ne lt le gt ge`, `check.bounds`, with an operand in M(r) | none | none: a compare gives no word and exposes nothing |
+| D3 | `cast` between pointers and 64-bit ints; `addr.*`, `slice.make`, `slice.ptr`, `slice.len`; `select`, `make`, `get`, `set`, `enum.make`, `enum.get`, `enum.tag`, `fn.make`; `add`, `sub`, `add.wrap`, `sub.wrap` of a member and an int constant; with an operand in M(r) | the result is in M(r) | none: the word keeps its tag |
+| D4 | a block param with an incoming argument in M(r) | the param is in M(r) | none |
+| D5 | every other instruction with a result and an operand in M(r) that is no memory access, call, or intrinsic (the other arithmetic and bit ops, the other casts, every `vec.*` and `mask.*` op) | the result is in M(r) | none: the tag may be lost, but an instruction that only computes exposes nothing (O5), so the word that lost it reaches no slot that has not escaped |
+| D6 | `store a v`, `v` in M(r) | | `a` based on a slot `s`: `s` is in H(r), and for a slot root `r` with `a` not field-exact the store is in E(r) besides. `a` not based on a slot: the store is in E(r) |
+| D7 | `load a` | the result is in M(r) when `a` is in M(s) for a slot `s` in H(r), or the load is after an escape of `r` | a slot root `r`, `a` in M(s) for a slot `s` in H(r), `a` not field-exact for `s`: the load is in E(r) (it may read a word in part) |
+| D8 | every other instruction that reads or writes memory (`vec.load*`, `vec.gather`, `vec.store*`, `vec.scatter`, `mem.store_stream`, `intrinsic.copy_bytes`, the atomic intrinsics, any intrinsic that takes a pointer) | a result is in M(r) under the condition of D7 on a pointer or slice operand, or with an operand in M(r) | a value operand in M(r), and a source that may hold a member (the condition of D7 on the source pointer), count as a `store` of a member through each pointer the instruction writes (D6); for a slot root the instruction is in E(r) besides |
+| D9 | `call`, `call.ind` (its fn value counts as an argument), every intrinsic not named above; with an operand in M(r) | the result is in M(r) (for reads only, when the call is a read-only escape) | the instruction is in E(r). Exception, for a param root only: a direct `call` whose every operand in M(r) meets a `prot r` param of the callee is a *read-only escape* |
+| D10 | a slot `s` in H(r) | | E(s) is a subset of E(r): when the holding slot escapes, what it holds escapes |
+
+An instruction that is after an escape of `r` gives a member of `r` when it is a `load`, an
+instruction of D8 with a result, a call, or an intrinsic. After read-only escapes alone such a
+value is a member *for reads*: the callee got a `&` tag of its own (M15), and by O4 a word
+that carries that tag or one below it writes only the `UnsafeCell` bytes of the type it was
+passed at, also when the `&` covered a part of ρ(p) and the word was moved past it. So for LA
+a load through such a value may be an access of ρ(p), and a store through it only of those
+bytes. A form the table does not list is
+read by D5 or D9: the fallback is a member and an escape.
+
+**Argument.** *Params.* The entry tag of `p` is made at the entry (O2), and at that moment one
+word holds it: `p`. A word that carries it, or a tag below it, comes from such a word in one of
+four ways: as the result of an instruction that takes one; by a load of one that was stored;
+from a callee or thread that was given one; by a borrow through one, which the canonical IR
+does not show as an instruction (`&*r` is `r`). The first is a member by D3 to D5, whatever
+the instruction does to the tag. The second: the word was stored into a slot that is in H(p)
+(D6, D8), and a load from that slot through a word of the slot is a member (D7; a word that is
+not of the slot cannot read it while the slot has not escaped, LC, and once it has, D10 makes
+`p` escaped too); or it was stored elsewhere, which is an escape, and every load after an
+escape is a member. The third is an escape (D9), and every call result and load after it is a
+member. So a word of F outside M(p) does not carry the tag, and by O2 an access through it is
+to no byte of ρ(p): LA. A callee holds such a word only when F gave it one, or when one is in
+memory the callee can reach, which takes an escape before the call: LD. An untagged word is no
+exception: its access is through a root, never through the entry tag (O5), so by O2 it is to no
+byte of ρ(p). LB is O1.
+*Slots.* The address of `s` is made by its `slot` instruction, so every word with the tag of
+`s` comes from that value in the four ways above, and the same reading of D3 to D9 puts it in
+M(s) until an escape. A word without the tag reaches `s` only when `s` is exposed (O5). That
+takes a read of a stored word of `s` in part or as lanes (D7, D8; a field-exact load reads
+whole words, because D6 let only field-exact stores of a word of `s` stay without an escape),
+or a pass to foreign code, a system call, or an intrinsic (D9). Each is in E(s). An
+arithmetic or bit op or a cast may lose the tag and exposes nothing (D5): its result is a
+number that reaches no slot before an escape. A callee that was given a word of `s` may do any of
+these and may keep the word: D9. So before the first escape of `s` runs, only what LC names
+touches `s`.
+
+**Uses.** What each planned pass must show; no pass does today. `a` and `b` are addresses.
+
+1. *A load replaced by an earlier value.* `L2 = load a` takes the value of a dominating
+   `L1 = load a` or `store a v` when no instruction on a path between them may write the bytes
+   of `a`. A store through `b` cannot when: `a` and `b` have one base and disjoint constant
+   extents; `a` is inside ρ of an `r` param (LB); `a` is inside ρ of a `w` param `p` and `b` is
+   not in M(p) (LA); `b` is inside ρ of a `w` param `q` and `a` is not in M(q) (LA, the load
+   being the foreign access); one of the two is based on a slot `s`, neither instruction is
+   after an escape of `s`, and the other is not in M(s) (LC). A call cannot by LB, LD, LC.
+   Another thread cannot on protected or private bytes (O1, O2, LC), nor on other bytes when
+   the path holds no call and no intrinsic (LR). A load is no trap, so no trap is removed.
+2. *A store removed.* `store a v` goes when every path from it reaches a store that covers its
+   bytes, or, for a slot with no escape, the return of F, with no read of those bytes between:
+   the conditions of 1 with reads for writes, where a call given a `&` made from the param
+   counts as a read. Across a trap, or a loop that may not end, only for bytes inside ρ of a
+   `w` param or of a slot with no escape, and only on a CPU target: no other thread reads them
+   (O2, LC) and nothing reads them after the trap (O7).
+3. *A load moved out of a loop.* The load of an invariant address moves to the preheader when
+   no instruction of the loop may write its bytes (as in 1, calls included) and either the
+   bytes are inside ρ of a protected param, or in a slot with no escape, or among the bytes of
+   an immutable `static` outside `UnsafeCell`; or the load runs in every iteration before any
+   exit or trap and the preheader is reached only when the loop runs once. The first group
+   rests on O3 and LC: a load the program did not make must not fault and must race with
+   nobody. Bytes inside an `UnsafeCell` never qualify, in a `static` or behind a param.
+4. *Bytes kept in a register over a loop.* Bytes `[a, a+n)`, `a` invariant, are loaded in the
+   preheader and stored at each exit that is no trap, when every access to them in the loop is
+   a load or store through `a`, nothing else in the loop may touch them (calls: LD, LC), and
+   they are inside ρ of a `w` param or in a slot with no escape. The added load and store do
+   not fault (O3) and are seen by nobody (O2, LC). A trap in the loop leaves the last values
+   unwritten, which is O7: a CPU target only. For no other memory: the store at the exit is a
+   write the program did not make.
+5. *Lane loops.* The sources are a scope of their own (borrow-model.md M25), so within a step
+   no load reads a byte that a store of the step writes, and loads of elements the sequential
+   loop would not reach before a trap or `break` do not fault. This is for a body without
+   calls and borrows, and is redone when a body may hold them.
+6. *GPU.* Reading `gpu.In` as never written during a launch is a design (borrow-model.md "What
+   a pass may assume"). In a `kernel` no store moves across a check: 2 and 4 stop at every trap
+   source there.
+
+**Capture summaries.** Planned. "The callee does not keep this argument" is computed, never a
+rule of the language: `runtime.thread.start` keeps its fn value after it returns. *keeps* is
+the least relation on (fn, param) such that keeps(g, j) holds when `g` has no body, or when the
+analysis on the body of `g`, with param `j` as a root under the rules for a slot root, puts in
+E an instruction other than a direct call, or a direct call that gives a member to a param `k`
+of a callee `h` with keeps(h, k). So a param that is not kept is neither stored nor exposed.
+That says nothing of the words stored where the param points: the callee reads them through
+it, and may write through them and keep them, without keeping the param. So a summary is
+used only for a root whose memory holds no member: never for a slot that is in H(r) of some
+root `r`, itself included. A call given a word of such a slot is an escape of the slot as
+before (D9), and D10 carries it to every root the slot holds a member of. For any other root
+`r`, D9 reads a direct call whose every operand in M(r) meets a param that is
+not kept as no escape; its result stays a member.
+
+**What would break it.** An instruction that only computes and yet exposes an allocation: C6
+deletes it when its result is unused, the slot then looks private to the next round, and an
+untagged word that the program could use before reaches nothing after. A pass that removes a
+read which exposes (opt-passes.md A5).
+A `prot` row on a param the model does not protect (an environment
+param), or a row the two compilers decide differently. An access taken as inside ρ(p) by a
+length other than the one at the entry. A rule that replaces a 64-bit word by another one that
+only a compare shows equal: the two may carry different tags, and every lemma above is about
+which word an access goes through (opt-rules.txt). A read-only escape decided by the type of
+the callee's param instead of its `prot` row. A write past the range of a `&` that the model
+allowed (borrow-model.md M20 "Reach" forbids it): a callee given `&p[0]` could keep the
+pointer, and a later write of `p[1]` through it would go through the tag of `p` itself. The
+inlined body of an allocator fn, or an expanded `intrinsic.copy_bytes`, in a fn these lemmas
+are used on: the model does not judge their accesses one by one. A use of 2 or 4 across a
+check in the code of a GPU kernel.
+
+**Not claimed.**
+- The analysis is argued, not mechanized and not tested: each row of the table needs a seeded
+  fault that a gate kills before a pass relies on it.
+- A block an allocator call returns is no root yet: nothing is claimed about what reaches it.
+- A slot whose address was given only to `prot r` params is not private after the call: the
+  callee may expose it, and an untagged word acts as the root, which may write. A finer rule
+  for untagged words would give this fact back; none is adopted.
+- A reference word inside a by-value view param, a capture, a word loaded from memory, and a
+  call result have no fact.
+- A summary for a slot that holds a member (a view or an iterator in a local, given by
+  reference to a fn that is not expanded). It needs two rules together: *keeps* follows every
+  word the callee reads through its param, at any depth, and the caller counts the address of
+  a holding slot as a member of what the slot holds. The second alone is unsound: the callee
+  may store the word it read, which is no word of its param. Neither is adopted.
+- An enum in a slot: `addr.enum_field` is not field-exact, so a slot whose address is stored
+  in an enum payload escapes at the first read of that payload in place; a load of the whole
+  enum value does not.
+- Whether the two compilers compute equal sets is for the pass's own text in opt-passes.md:
+  this section bounds what a pass may conclude, and a pass may conclude less.
