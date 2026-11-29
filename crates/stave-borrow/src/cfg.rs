@@ -755,6 +755,20 @@ impl<'a, 'b> Builder<'a, 'b> {
         TypeId::NONE
     }
 
+    /// A form that no body without a type error has: the builder disagrees with the stages
+    /// before it. A constant, an invented place, or a missing binding in its stead would hide
+    /// what the code borrows, so the body is not checked, and the run fails.
+    fn disagree(&mut self, why: &'static str) {
+        self.body.internal.get_or_insert(why);
+    }
+
+    /// [`Self::disagree`] for an expression: it has no value, and its path ends.
+    fn no_value(&mut self, why: &'static str) -> V {
+        self.disagree(why);
+        self.terminate(Terminator::Unreachable);
+        V::Never
+    }
+
     // ---------- CFG primitives ----------
 
     fn new_block(&mut self) -> BlockId {
@@ -2765,6 +2779,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             return;
         }
         if !icx.is(a, Term::Ident) {
+            self.disagree("a pattern of no known form");
             return;
         }
         let e = icx.chain_end(a);
@@ -2774,8 +2789,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.bind_name(p, src, mode);
             return;
         }
-        let Some(u) = icx.uses(p).last() else { return };
-        let Res::Decl(d) = u.res else { return };
+        let Some(Res::Decl(d)) = icx.uses(p).last().map(|u| u.res) else {
+            self.disagree("a pattern whose path names no declaration");
+            return;
+        };
         let (dp, pm) = self.peel(src, mode);
         let dk = self.tys.prog.decl(d).map(|x| x.kind);
         match dk {
@@ -2823,7 +2840,8 @@ impl<'a, 'b> Builder<'a, 'b> {
                     }
                 }
             }
-            _ => self.test_read(&dp, p),
+            Some(DeclKind::Const) => self.test_read(&dp, p),
+            _ => self.disagree("a pattern that names no struct, variant, or const"),
         }
     }
 
@@ -3050,7 +3068,9 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     fn closure(&mut self, n: u32) -> V {
         let icx = self.icx;
-        let Some(blk) = icx.child(n, NodeKind::Block) else { return V::Const };
+        let Some(blk) = icx.child(n, NodeKind::Block) else {
+            return self.no_value("a closure without a block");
+        };
         let caps = self.nested(n, blk, icx.child(n, NodeKind::Params), true);
         let ty = self.nty(n);
         let mut ops = self.capture_ops(caps, n);
@@ -3313,7 +3333,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     fn expr_node(&mut self, n: u32) -> V {
-        let Some(k) = self.icx.kind(n) else { return V::Const };
+        let Some(k) = self.icx.kind(n) else { return self.no_value("an expression without a node") };
         match k {
             NodeKind::IfExpr => self.if_expr(n),
             NodeKind::MatchExpr => {
@@ -3363,7 +3383,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             // a bare name is a path with no steps
             NodeKind::Primary if self.icx.is_path_head(n) => self.postfix(n),
             NodeKind::Primary => self.primary(n),
-            _ => V::Const,
+            _ => self.no_value("an expression of no known kind"),
         }
     }
 
@@ -3875,11 +3895,19 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.put_temp(Rvalue::Agg(ops), ty, n)
     }
 
-    fn apply_derefs(&mut self, mut p: Place, k: u32) -> Place {
+    /// `*` applied `k` times to `p`, the auto-derefs the type checker recorded, each of a place
+    /// whose type is a reference. `constant`: `p` is the temporary of a `V::Const`, which has
+    /// the type of its chain, not its own. A `V::Const` is a literal, a constant, or a name that
+    /// a pattern over a part of a constant did not bind (that part is typed by its chain too);
+    /// none holds a borrow, so a deref that its type does not show hides none.
+    fn apply_derefs(&mut self, mut p: Place, k: u32, constant: bool) -> Place {
         for _ in 0..k {
             match self.tys.deref(p.ty) {
                 Some((inner, dk)) => p = p.with(Proj::Deref(dk), inner),
                 None => {
+                    if !constant {
+                        self.disagree("an auto-deref of a value that is not a reference");
+                    }
                     p = p.with(Proj::Deref(DerefKind::Shared), TypeId::NONE);
                 }
             }
@@ -3888,13 +3916,14 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     fn field_step(&mut self, recv: V, tok: u32, n: u32) -> V {
+        let constant = matches!(recv, V::Const);
         let (index, derefs) = match self.tb.target(tok) {
             Some(Target::Field { index, derefs, .. }) => (*index, *derefs),
             Some(Target::TupleField { index, derefs }) => (*index, *derefs),
             Some(Target::Column { index, derefs }) => {
                 let (index, derefs) = (*index, *derefs);
                 let Some(p) = self.place_of(recv, n) else { return V::Never };
-                let p = self.apply_derefs(p, derefs);
+                let p = self.apply_derefs(p, derefs, constant);
                 let row = match self.tys.kind(p.ty) {
                     TypeKind::Adt { args, .. } => match args.first() {
                         Some(GArg::Type(t)) => *t,
@@ -3906,10 +3935,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let st = self.tys.ov.intern(TypeKind::Slice { elem: et, align: 0 });
                 return V::P(p.with(Proj::Column(index), st));
             }
-            _ => return V::Const,
+            _ => return self.no_value("a field step without a target"),
         };
         let Some(p) = self.place_of(recv, n) else { return V::Never };
-        let p = self.apply_derefs(p, derefs);
+        let p = self.apply_derefs(p, derefs, constant);
         let ft = self.tys.field_ty(p.ty, 0, index);
         V::P(p.with(Proj::Field(index), ft))
     }
@@ -3925,17 +3954,14 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     fn index_step(&mut self, base: V, ie: Option<u32>, tok: u32, n: u32) -> V {
         // the type checker's answer, read once: which kind of step this `[` is (the lowering
-        // reads the same one). A step without one would be taken as a plain index, with no
-        // dereference and no Vec read to hold: the body is not checked.
+        // reads the same one)
+        let constant = matches!(base, V::Const);
         let (derefs, slice, vec) = match self.tb.target(tok) {
             Some(Target::Index { derefs }) => (*derefs, false, false),
             Some(Target::Slice { derefs }) => (*derefs, true, false),
             Some(Target::VecIndex { derefs }) => (*derefs, false, true),
             Some(Target::VecSlice { derefs }) => (*derefs, true, true),
-            _ => {
-                self.body.internal.get_or_insert("an index step without a target");
-                (0, false, false)
-            }
+            _ => return self.no_value("an index step without a target"),
         };
         let Some(p) = self.place_of(base, n) else { return V::Never };
         // the base, its dereferences applied, is evaluated before the index or range (of a Vec:
@@ -3943,7 +3969,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         // until the step is taken
         let holds = match ie {
             Some(ie) if self.may_write(ie) => {
-                let dp = self.apply_derefs(p.clone(), derefs);
+                let dp = self.apply_derefs(p.clone(), derefs, constant);
                 let dp = self.elems_step(dp, vec);
                 let icx = self.icx;
                 let span = icx.range_span(icx.a(n), tok.saturating_sub(1));
@@ -3959,7 +3985,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         let at = self.icx.tok_span(self.icx.close(tok));
         self.release_resolved(holds, at);
-        let p = self.apply_derefs(p, derefs);
+        let p = self.apply_derefs(p, derefs, constant);
         let p = self.elems_step(p, vec);
         let et = self.tys.elem(p.ty);
         // a sub-slice is any element (no range reasoning), typed as the slice: never Copy
@@ -4173,7 +4199,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             // the temporary is the receiver's value, named by the receiver's text
             self.body.locals[p.local as usize].span = rspan;
         }
-        let p = self.apply_derefs(p, adj.derefs);
+        let p = self.apply_derefs(p, adj.derefs, constant);
         match adj.autoref {
             Some(m) => {
                 let (v, act) = self.borrow(p, m, m, rspan, n);

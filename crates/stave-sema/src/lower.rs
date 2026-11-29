@@ -1384,15 +1384,22 @@ fn assemble(
     // 7. statics
     let layouts = stave_ir::layout::Layouts::compute(&module.types);
     for &d in statics_list {
-        let Some(c) = sigs.konst(d) else { continue };
-        let ty = ty_final(c.ty, &mut tr, table);
-        let size = layouts.size_of(ty).unwrap_or(0) as usize;
-        let mut init = vec![0u8; size];
+        let fail = |(kind, msg): NoImage| LowerError {
+            kind,
+            func: prog.decl_path(d),
+            at: decl_at(prog, d),
+            msg: msg.to_string(),
+        };
+        let konst = sigs.konst(d).and_then(|c| c.value.as_ref().map(|v| (c.ty, v)));
+        let Some((sema_ty, v)) = konst else { return Err(fail(internal("a static without a value"))) };
+        let ty = ty_final(sema_ty, &mut tr, table);
+        let Some(size) = layouts.size_of(ty) else {
+            return Err(fail(internal("a static's type has no layout")));
+        };
+        let mut init = vec![0u8; size as usize];
         let mut refs = Vec::new();
-        if let Some(v) = &c.value {
-            let mut out = ValOut { bytes: &mut init, refs: &mut refs, strs: &str_index };
-            write_val(&module.types, &layouts, ty, v, &mut out, 0);
-        }
+        let mut out = ValOut { bytes: &mut init, refs: &mut refs, strs: &str_index };
+        write_val(&module.types, &layouts, ty, v, &mut out, 0).map_err(fail)?;
         refs.sort_by_key(|r: &stave_ir::DataRef| r.offset);
         module.statics.push(Static { path: prog.decl_path(d), ty, init, refs });
     }
@@ -1435,6 +1442,20 @@ fn str_bytes(v: &crate::consteval::Val, out: &mut Vec<Vec<u8>>, seen: &mut FxHas
     }
 }
 
+/// `file:line:col` of the name of decl `d`.
+fn decl_at(prog: &Program, d: DeclId) -> String {
+    let at = prog.decl(d).and_then(|x| prog.source_map.locate(x.name_span).ok());
+    at.map_or_else(|| "?".to_string(), |l| format!("{}:{}:{}", l.path, l.line, l.col))
+}
+
+/// Why a const value has no image.
+type NoImage = (LowerErrorKind, &'static str);
+
+/// A value, type, or table that disagrees with the stages before: a compiler bug.
+fn internal(why: &'static str) -> NoImage {
+    (LowerErrorKind::Internal, why)
+}
+
 /// Where [`write_val`] writes a static's image: its bytes, its address words, and the string
 /// table ([`str_bytes`] put every string of the value in it).
 struct ValOut<'a> {
@@ -1443,8 +1464,41 @@ struct ValOut<'a> {
     strs: &'a FxHashMap<&'a [u8], u32>,
 }
 
+impl ValOut<'_> {
+    /// Writes the low `n` bytes of `bits` at `at`.
+    fn put(&mut self, at: usize, n: usize, bits: u64) -> Result<(), NoImage> {
+        let le = bits.to_le_bytes();
+        let to = self.bytes.get_mut(at..at.saturating_add(n));
+        let (Some(to), Some(from)) = (to, le.get(..n)) else {
+            return Err(internal("a scalar that does not fit a static's image"));
+        };
+        to.copy_from_slice(from);
+        Ok(())
+    }
+}
+
+/// The bits of scalar const value `v` of a type with key `key`.
+fn scalar_bits(key: Option<&TypeKey>, v: &crate::consteval::Val) -> Result<u64, NoImage> {
+    use crate::consteval::Val;
+    use stave_ir::FloatBits;
+    Ok(match (key, v) {
+        (Some(TypeKey::Int { .. }), Val::Int(i)) => *i as u64,
+        (Some(TypeKey::Float(FloatBits::F32)), Val::Int(i)) => u64::from((*i as f32).to_bits()),
+        (Some(TypeKey::Float(FloatBits::F64)), Val::Int(i)) => (*i as f64).to_bits(),
+        (Some(TypeKey::Float(FloatBits::F32)), Val::Float(x)) => u64::from((*x as f32).to_bits()),
+        (Some(TypeKey::Float(FloatBits::F64)), Val::Float(x)) => x.to_bits(),
+        (Some(TypeKey::Float(FloatBits::F16 | FloatBits::B16)), Val::Int(_) | Val::Float(_)) => {
+            return Err((LowerErrorKind::Unsupported, "f16/bf16 constants are not supported"));
+        }
+        (Some(TypeKey::Bool), Val::Bool(b)) => u64::from(*b),
+        (Some(TypeKey::Char), Val::Char(c)) => u64::from(*c),
+        _ => return Err(internal("a const's scalar value is not of its type")),
+    })
+}
+
 /// Writes a const value's bytes at `off` (stave-ir layout); a string is an address word (to
-/// its bytes in the string table) and its length.
+/// its bytes in the string table) and its length. Only a value of its type's shape has an
+/// image: nothing is skipped or left zero in its place.
 fn write_val(
     types: &IrTypes,
     lay: &stave_ir::layout::Layouts,
@@ -1452,70 +1506,59 @@ fn write_val(
     v: &crate::consteval::Val,
     out: &mut ValOut<'_>,
     off: usize,
-) {
+) -> Result<(), NoImage> {
     use crate::consteval::Val;
     use stave_ir::layout::Shape;
-    let Ok(l) = lay.get_layout(t) else { return };
+    let Ok(l) = lay.get_layout(t) else { return Err(internal("a const's type has no layout")) };
     // nothing to write; and a zero-size value may have any number of leaves
     if l.size == 0 {
-        return;
+        return Ok(());
     }
-    let put = |out: &mut ValOut<'_>, at: usize, n: usize, bits: u64| {
-        for (k, byte) in bits.to_le_bytes().iter().enumerate().take(n.min(8)) {
-            if let Some(x) = out.bytes.get_mut(at + k) {
-                *x = *byte;
-            }
-        }
-    };
     match (&l.shape, v) {
-        (Shape::Scalar, Val::Int(i)) => match types.key(t) {
-            Some(TypeKey::Float(stave_ir::FloatBits::F32)) => put(out, off, 4, (*i as f32).to_bits() as u64),
-            Some(TypeKey::Float(stave_ir::FloatBits::F64)) => put(out, off, 8, (*i as f64).to_bits()),
-            _ => put(out, off, l.size as usize, *i as u64),
-        },
-        (Shape::Scalar, Val::Float(x)) => match types.key(t) {
-            Some(TypeKey::Float(stave_ir::FloatBits::F32)) => put(out, off, 4, (*x as f32).to_bits() as u64),
-            _ => put(out, off, 8, x.to_bits()),
-        },
-        (Shape::Scalar, Val::Bool(b)) => put(out, off, 1, *b as u64),
-        (Shape::Scalar, Val::Char(c)) => put(out, off, 4, *c as u64),
+        (Shape::Scalar, _) => {
+            let bits = scalar_bits(types.key(t), v)?;
+            out.put(off, l.size as usize, bits)
+        }
         (Shape::Fat, Val::Str(s)) => {
-            if let Some(&sid) = out.strs.get(&s[..]) {
-                let target = stave_ir::DataTarget::Str(stave_ir::StrId(sid));
-                out.refs.push(stave_ir::DataRef { offset: off as u32, target, addend: 0 });
-            }
-            put(out, off + 8, 8, s.len() as u64);
+            let Some(&sid) = out.strs.get(&s[..]) else {
+                return Err(internal("a const's string is not in the string table"));
+            };
+            let target = stave_ir::DataTarget::Str(stave_ir::StrId(sid));
+            out.refs.push(stave_ir::DataRef { offset: off as u32, target, addend: 0 });
+            out.put(off + 8, 8, s.len() as u64)
         }
-        (Shape::Fields(fs), Val::Agg(vs)) => {
+        (Shape::Fields(fs), Val::Agg(vs)) if vs.len() == fs.len() => {
             for ((fo, ft), fv) in fs.iter().zip(vs.iter()) {
-                write_val(types, lay, *ft, fv, out, off + *fo as usize);
+                write_val(types, lay, *ft, fv, out, off + *fo as usize)?;
             }
+            Ok(())
         }
-        (Shape::Array { elem, stride, .. }, Val::Agg(vs)) => {
+        (Shape::Array { elem, stride, len }, Val::Agg(vs)) if vs.len() as u64 == *len => {
             for (k, fv) in vs.iter().enumerate() {
-                write_val(types, lay, *elem, fv, out, off + k * *stride as usize);
+                write_val(types, lay, *elem, fv, out, off + k * *stride as usize)?;
             }
+            Ok(())
         }
-        (Shape::Array { elem, stride, .. }, Val::Rep(v, n)) => {
+        (Shape::Array { elem, stride, len }, Val::Rep(v, n)) if n == len => {
             // the element once, then its bytes (and address words) copied: the buffer starts
             // zeroed, so an all-zero element needs nothing more
             let (stride, n) = (*stride as usize, *n as usize);
             let refs0 = out.refs.len();
-            write_val(types, lay, *elem, v, out, off);
+            write_val(types, lay, *elem, v, out, off)?;
             let new_refs: Vec<stave_ir::DataRef> = out.refs[refs0..].to_vec();
             let end = (off + stride).min(out.bytes.len());
             if n < 2
                 || stride == 0
                 || (new_refs.is_empty() && out.bytes[off.min(end)..end].iter().all(|b| *b == 0))
             {
-                return;
+                return Ok(());
             }
             let mut done = 1;
             while done < n {
                 let k = done.min(n - done);
                 let (src, dst) = (off, off + done * stride);
                 if dst + k * stride > out.bytes.len() {
-                    break;
+                    return Err(internal("an array that does not fit a static's image"));
                 }
                 out.bytes.copy_within(src..src + k * stride, dst);
                 done += k;
@@ -1525,16 +1568,19 @@ fn write_val(
                     out.refs.push(stave_ir::DataRef { offset: r.offset + (i * stride) as u32, ..*r });
                 }
             }
+            Ok(())
         }
         (Shape::Enum(vs), Val::Variant(vi, fs)) => {
-            put(out, off, 4, *vi as u64);
-            if let Some(fl) = vs.get(*vi as usize) {
-                for ((fo, ft), fv) in fl.iter().zip(fs.iter()) {
-                    write_val(types, lay, *ft, fv, out, off + *fo as usize);
-                }
+            let Some(fl) = vs.get(*vi as usize).filter(|fl| fl.len() == fs.len()) else {
+                return Err(internal("a const's variant is not one of its type"));
+            };
+            out.put(off, 4, u64::from(*vi))?;
+            for ((fo, ft), fv) in fl.iter().zip(fs.iter()) {
+                write_val(types, lay, *ft, fv, out, off + *fo as usize)?;
             }
+            Ok(())
         }
-        _ => {}
+        _ => Err(internal("a const value that does not have the shape of its type")),
     }
 }
 
