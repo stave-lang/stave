@@ -115,14 +115,20 @@ fn sc0(id: usize) -> isize {
     return unsafe("id is a syscalls.list index, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall0(NR[id]);
 }
 
-// exit_group and sched_yield name their number directly, so no trapping operation (the NR
-// lookup) is on runtime.panic.begin's path, where a trap would start the report again.
+// exit_group, sched_yield, and futex_wait name their number directly, so no trapping operation
+// (the NR lookup) is on runtime.panic.begin's path, where a trap would start the report again.
 pub fn exit_group(code: usize) -> isize {
     return unsafe("exit_group takes no memory") syscall1(NR_EXIT_GROUP, code);
 }
 
 pub fn sched_yield() -> isize {
     return unsafe("sched_yield takes no memory") syscall0(NR_SCHED_YIELD);
+}
+
+// futex(uaddr, op, val) without a timeout.
+pub unsafe("uaddr is a 4-byte aligned u32 that stays mapped while the call waits; op is FUTEX_WAIT, maybe with FUTEX_PRIVATE")
+fn futex_wait(uaddr: usize, op: usize, val: usize) -> isize {
+    return unsafe("a FUTEX_WAIT without a timeout reads only the u32 at uaddr, mapped while it waits (this fn's obligation)") syscall4(NR_FUTEX, uaddr, op, val, 0);
 }
 
 pub unsafe("id is a syscalls.list index; every address among a1.. is valid for the accesses of the call id names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")

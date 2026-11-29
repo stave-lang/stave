@@ -613,8 +613,8 @@ fn runtime_syscalls_match_the_list() {
         assert_eq!(nr_array(&text), list, "{dir}: NR[id] follows the list order");
         assert!(text.contains(&format!("pub const NCALLS: usize = {};", list.len())), "{dir}: NCALLS");
         // Every raw syscall takes its number from the NR table, `syscallN(NR[id], ..)`, or names
-        // one of its NR_* constants (`exit_group`, `sched_yield`: the panic path, which must not
-        // trap, so no table lookup).
+        // one of its NR_* constants (`exit_group`, `sched_yield`, `futex_wait`: the panic path,
+        // which must not trap, so no table lookup).
         let mut calls = 0;
         let mut direct = 0;
         for l in
@@ -640,7 +640,7 @@ fn runtime_syscalls_match_the_list() {
             }
         }
         assert_eq!(calls, 7, "{dir}: one wrapper per syscall0..syscall6");
-        assert_eq!(direct, 2 + mine.len(), "{dir}: exit_group, sched_yield, and the arch-only calls");
+        assert_eq!(direct, 3 + mine.len(), "{dir}: exit_group, sched_yield, futex_wait, arch-only calls");
     }
     // Cross-check x86-64 against the host's kernel headers when installed.
     if let Ok(h) = std::fs::read_to_string("/usr/include/x86_64-linux-gnu/asm/unistd_64.h") {

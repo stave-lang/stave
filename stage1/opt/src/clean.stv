@@ -586,12 +586,16 @@ impl Body {
                 let one = off.as_slice()[x + 1] == off.as_slice()[x] + 1;
                 if x == 0 || x == p || !one || self.t_n.as_slice()[g] != 0 || self.p_n.as_slice()[x] != 0 { break; }
                 debug.assert(rows.as_slice()[off.as_slice()[x] as usize] as usize == g, "the one edge into X is P's");
-                let at = col.ids(self.il.len());
                 let plo = self.l_lo.as_slice()[p] as usize;
                 let pn = self.l_n.as_slice()[p] as usize;
-                for j in plo..plo + pn {
-                    let i = self.il.as_slice()[j];
-                    self.il.push(i);
+                // P's rows end `il` after its first merge: X's rows then follow them in place, so a
+                // chain of k merges into P copies each row once, not k times
+                if plo + pn != self.il.len() {
+                    self.l_lo.as_mut_slice()[p] = col.ids(self.il.len());
+                    for j in plo..plo + pn {
+                        let i = self.il.as_slice()[j];
+                        self.il.push(i);
+                    }
                 }
                 let xlo = self.l_lo.as_slice()[x] as usize;
                 let xn = self.l_n.as_slice()[x] as usize;
@@ -599,7 +603,6 @@ impl Body {
                     let i = self.il.as_slice()[j];
                     self.il.push(i);
                 }
-                self.l_lo.as_mut_slice()[p] = at;
                 self.l_n.as_mut_slice()[p] = (pn + xn) as% u32;
                 let (k, top, glo, gn) = (self.tk.as_slice()[x], self.top.as_slice()[x], self.g_lo.as_slice()[x], self.g_n.as_slice()[x]);
                 self.tk.as_mut_slice()[p] = k;

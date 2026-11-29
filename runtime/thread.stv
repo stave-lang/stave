@@ -7,7 +7,7 @@
 // threads started with that fn, else `[run] stack`.
 // The record (one page) holds the futex word `tid`, the fn value, the mapping, and the thread's
 // block (runtime.state Block: its thread pointer, set by the clone). The thread
-// is created with clone3 (or `clone` where clone3 is ENOSYS: qemu-user), sharing the address
+// is created with clone3 (or `clone` where clone3 is ENOSYS or EPERM), sharing the address
 // space, files, and signal handlers (runtime.os.spawn_thread); the kernel writes its tid into
 // `tid` and, when it exits, clears `tid` and wakes the futex: that is the join. The child starts
 // in `entry` (through the compiler's `__stave_thread_start` stub and the `thread_clone`
@@ -253,7 +253,8 @@ fn entry(arg: usize) -> usize {
 
 // ---- CPUs ----
 
-// The number of CPUs in this process's sched_getaffinity mask (at least 1), cached.
+// The number of CPUs in this process's sched_getaffinity mask, at most its cgroup's CPU quota
+// (cgroup_cpus), at least 1; cached.
 pub fn cpu_count() -> usize {
     let st = state.get();
     let np = unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).ncpu as *mut u64;
@@ -269,8 +270,107 @@ pub fn cpu_count() -> usize {
         }
     }
     if n == 0 { n = 1; }
+    let q = cgroup_cpus();
+    if q != 0 && q < n { n = q; }
     let old = unsafe("np is the CPU count word of the state block") atomic.swap_u64(np, n);
     return n as usize;
+}
+
+const CG_FILE: usize = 1024;
+const CG_PATH: usize = 1024;
+// dec_at takes another digit only while its value is at most this, so ten times the value plus a
+// digit fits a u64; a longer quota or period number is malformed.
+const CG_BIG: u64 = 1_000_000_000_000_000;
+
+// The CPUs this process's cgroup v2 quotas allow: the smallest ceil(quota / period) of the
+// `cpu.max` files of its cgroup (the `0::<path>` line of /proc/self/cgroup, under /sys/fs/cgroup)
+// and of each ancestor up to the root; 0 for no limit. A file that is missing, unreadable,
+// malformed, or `max` limits nothing; cgroup v1 is not read.
+fn cgroup_cpus() -> u64 {
+    let mut file: [u8; CG_FILE] = [0u8; CG_FILE];
+    let mut path: [u8; CG_PATH] = [0u8; CG_PATH];
+    let name = panic.str_bytes("/proc/self/cgroup\0");
+    for j in 0..name.len() { path[j] = name[j]; }
+    let n = unsafe("path holds a NUL-terminated name; file is CG_FILE writable bytes") read_small(&path as *const [u8; CG_PATH] as *const u8, &mut file as *mut [u8; CG_FILE] as *mut u8, CG_FILE);
+    // [s, e): the path of the `0::` line, which must end in a newline (a cut file may not)
+    let mut s = n;
+    let mut i: usize = 0;
+    while i < n {
+        if i + 2 < n && file[i] == 48 && file[i + 1] == 58 && file[i + 2] == 58 {
+            s = i + 3;
+            break;
+        }
+        while i < n && file[i] != 10 { i = i + 1; }
+        i = i + 1;
+    }
+    let mut e = s;
+    while e < n && file[e] != 10 { e = e + 1; }
+    if e >= n || e == s || file[s] != 47 { return 0; }
+    let root = panic.str_bytes("/sys/fs/cgroup");
+    let leaf = panic.str_bytes("/cpu.max\0");
+    let r0 = root.len();
+    let pn = e - s;
+    if r0 + pn + leaf.len() > CG_PATH { return 0; }
+    for j in 0..r0 { path[j] = root[j]; }
+    for j in 0..pn { path[r0 + j] = file[s + j]; }
+    // k: the length of the cgroup path read next, without a trailing `/` (0: the root)
+    let mut k = pn;
+    while k > 0 && path[r0 + k - 1] == 47 { k = k - 1; }
+    let mut best: u64 = 0;
+    loop {
+        for j in 0..leaf.len() { path[r0 + k + j] = leaf[j]; }
+        let m = unsafe("path holds a NUL-terminated name; file is CG_FILE writable bytes") read_small(&path as *const [u8; CG_PATH] as *const u8, &mut file as *mut [u8; CG_FILE] as *mut u8, CG_FILE);
+        let c = quota_cpus(&file[0..m]);
+        if c != 0 && (best == 0 || c < best) { best = c; }
+        if k == 0 { break; }
+        // the parent: the path up to its last `/`
+        k = k - 1;
+        while k > 0 && path[r0 + k] != 47 { k = k - 1; }
+    }
+    return best;
+}
+
+// ceil(quota / period) of a `cpu.max` text `<quota> <period>`; 0 for `max <period>` or anything
+// malformed.
+fn quota_cpus(b: &[u8]) -> u64 {
+    let (q, i) = dec_at(b, 0);
+    if i == 0 || i >= b.len() || b[i] != 32 { return 0; }
+    let (p, j) = dec_at(b, i + 1);
+    if j == i + 1 || p == 0 { return 0; }
+    let c = (q + p - 1) / p;
+    return if c == 0 then 1 else c;
+}
+
+// The decimal number at b[at..] and the index after its digits; the index is at when no digit is
+// there or the number is above 10 * CG_BIG + 9.
+fn dec_at(b: &[u8], at: usize) -> (u64, usize) {
+    let mut v: u64 = 0;
+    let mut i = at;
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        if v > CG_BIG { return (0, at); }
+        v = v * 10 + ((b[i] - 48) as u64);
+        i = i + 1;
+    }
+    return (v, i);
+}
+
+// The file at the NUL-terminated path z, read into buf..buf+cap: its byte count, 0 when it cannot
+// be opened or read. A longer file is cut at cap.
+unsafe("z is a NUL-terminated path; buf..buf+cap is writable") fn read_small(z: *const u8, buf: *mut u8, cap: usize) -> usize {
+    let fd = unsafe("z is NUL-terminated (this fn's obligation)") os.openat(os.AT_FDCWD, z, os.O_RDONLY | os.O_CLOEXEC, 0);
+    if fd < 0 { return 0; }
+    let f = fd as% i32;
+    let mut n: usize = 0;
+    while n < cap {
+        let q = ((buf as usize) + n) as *mut u8;
+        let r = unsafe("q..q+(cap-n) lies inside buf..buf+cap, writable (this fn's obligation)") os.read(f, q, cap - n);
+        if r == -os.EINTR { continue; }
+        if r < 0 { n = 0; }
+        if r <= 0 { break; }
+        n = n + (r as% usize);
+    }
+    let c = os.close(f);
+    return n;
 }
 
 // ---- registry (state.reg) ----
