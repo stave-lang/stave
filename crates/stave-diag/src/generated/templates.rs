@@ -1844,7 +1844,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "missing-field",
@@ -1857,7 +1857,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "pattern-missing-field",
@@ -1870,7 +1870,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "reserved",
@@ -1883,7 +1883,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "scalar-order",

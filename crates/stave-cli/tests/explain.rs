@@ -25,6 +25,47 @@ fn a_code_with_cases() {
     assert!(out.contains("\n  fix (maybe): "), "{out}");
 }
 
+/// A case the compiler never gives the entry's `help` holes prints no help; the base shape and the
+/// case with its own help keep theirs.
+#[test]
+fn a_case_without_help_prints_none() {
+    let (c, out, _) = stave(&["explain", "E0208"]);
+    assert_eq!(c, 0);
+    let helps: Vec<(&str, bool)> = out
+        .split("\n\n")
+        .filter(|b| b.starts_with("base shape") || b.starts_with("case "))
+        .map(|b| (b.lines().next().unwrap(), b.contains("\n  help: ")))
+        .collect();
+    let want = [
+        ("base shape", true),
+        ("case column", false),
+        ("case missing-field", false),
+        ("case pattern-missing-field", false),
+        ("case reserved", false),
+        ("case scalar-order", true),
+    ];
+    assert_eq!(helps, want, "{out}");
+    assert!(out.contains("\n  help: `<callee>` is declared `<signature>`\n"), "{out}");
+    let (c, json, _) = stave(&["explain", "E0208", "--json"]);
+    assert_eq!(c, 0);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let json_help: Vec<(&str, bool)> = v["shapes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["case"].as_str().unwrap(), s.get("help").is_some()))
+        .collect();
+    let want_json = [
+        ("", true),
+        ("column", false),
+        ("missing-field", false),
+        ("pattern-missing-field", false),
+        ("reserved", false),
+        ("scalar-order", true),
+    ];
+    assert_eq!(json_help, want_json, "{json}");
+}
+
 #[test]
 fn literal_braces_and_choices() {
     let (c, out, _) = stave(&["explain", "E0014"]);
