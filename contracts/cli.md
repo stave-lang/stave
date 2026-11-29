@@ -10,6 +10,7 @@ built program's exit codes are in LANG.md §3 (101 on a panic).
 |---|---|
 | `stave build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT]` | Build an executable or static library |
 | `stave run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]` | Build, then exec. `--target` only the host's targets (the triples of the host's arch, at any level the host CPU supports) or `gpu-sm86`; otherwise E1001 |
+| `stave run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human\|json] [-- ARGS...]` | Run in the reference interpreter with memory checks and borrow tracking, which report undefined behaviour of `unsafe` code that they see. Any CPU target, on any host |
 | `stave check [PKG_DIR]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen |
 | `stave test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]` | Build and run `test fn`s and the conformance files. `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps execution (e.g. `sde64 -icx --`, `qemu-aarch64 -cpu max,...`). `--timeout S` limits the run time of each test process (default 60 s). A target the host cannot run without a runner is E1001: reported as not run, never as passed |
 | `stave unsafe-report [PKG_DIR] [--json]` | List the unsafe inventory |
@@ -44,6 +45,21 @@ Outputs and statuses of the code-generating commands:
   when killed by signal `n`). A target the host cannot run is E1001 (exit 1) before anything is
   built. `ARGS` are the words after `PKG_DIR` that are not flags, then everything after `--` (an
   argument starting with `-` must come after `--`).
+- `stave run --interp`: checks and lowers the program (always stage0, no code generation, no file
+  written), then runs its `main` in the stave-ir reference interpreter ("Interpreter" below) with
+  the checking mode and borrow tracking both on, whatever `STAVE_INTERP_CHECK` says. `ARGS` as
+  for `stave run`. `--target` takes every CPU target on every host; `gpu-sm86` is E1001 (exit 1).
+  `--release` lowers what a release build lowers; no release pass runs. Besides `--interp` it
+  takes `--release`, `--target`, and `--diagnostics`: any other flag is a usage error (exit 2).
+  Diagnostics and their exit codes are those of `stave build` (a program without `fn main` is
+  E0108); `kind = "lib"` is exit 2. No summary, `stack:`, or `emulated:` line is printed. A
+  program that ends exits with its status (101 on a panic). A run that ends in a report of either
+  mode, that does what the interpreter cannot run (an `extern "C"` call), or that exceeds
+  20,000,000,000 interpreted instructions prints `stave: interp: ...` as the last text on stderr
+  (plain text in either `--diagnostics` format) and exits 1. The program's output is buffered:
+  it is written when the run ends, stdout, then stderr, then the report. A run without a report
+  says nothing about other inputs or interleavings, nor about the undefined behaviour no mode
+  finds ([known-limits.md](known-limits.md) section 2).
 - Scripts: `PKG_DIR` may be one `.stv` file, a program without a manifest, in every command. Its
   first line may be a shebang line (LANG.md §2), so an executable file starting with
   `#!/usr/bin/env -S stave run` runs directly: `./hello.stv a b` is `stave run ./hello.stv a b`.
@@ -169,18 +185,19 @@ Outputs and statuses of the code-generating commands:
   line per loop statement of the root package (`--all`: of every package, dependencies, `std`, and
   `runtime` included), in canonical (file F, offset) order, then a summary line. A generic fn's
   loops are listed once, whatever its instances; a fn the target does not build has none. Human:
-  `<file>:<line>:<col> <fn> <form> <class>[ <reason>]`; `--json`: one object per line,
-  `{"file":"src/a.stv","line":12,"col":5,"fn":"a.norm","form":"range","class":"indexed","reason":"","sources":["xs","ys","&mut out"],"folds":[]}`.
+  `<file>:<line>:<col> <fn> <form> <class>[ <reason>][ <detail>]`; `--json`: one object per line,
+  `{"file":"src/a.stv","line":12,"col":5,"fn":"a.norm","form":"range","class":"ready","reason":"","detail":"","sources":["xs","ys","&mut out"],"folds":["s"]}`.
   `file` as in `unsafe-report`; `line`, `col` locate the `for`, `while`, or `loop` keyword; `fn`
   is the checked-IR path of the enclosing fn (a closure's loops: of the fn that holds it).
 
   | Field | Values |
   |---|---|
   | `form` | `chunk` (a chunk loop); `range` (a `for` over a range); `element` (over an array or `[T]`); `iter` (over an iterator); `while`; `loop` |
-  | `class` | `chunk`; `indexed`: a `range` loop that reads or writes an element of an array or `[T]` at exactly its loop variable (nothing more of its body is judged); `sequential`: a `range` loop that does not, or an `element` loop; `unread`: `while`, `loop`, `iter` (not analysed) |
-  | `reason` | `sequential`: `not-indexed`; else empty |
-  | `sources` | the places of an `indexed` loop (below), `&mut ` before a written one; else empty |
-  | `folds` | empty |
+  | `class` | `chunk`; for a `range` loop the lane check's verdict (below): `ready` (it passes), `blocked` (it would pass but for `reason`), `sequential` (not lane-shaped); an `element` loop is `sequential`; `unread`: `while`, `loop`, `iter` (not analysed) |
+  | `reason` | `blocked`: `source`, `call`, `match`, `loop`, `return`, `borrow`, `type`, `block`, `index-write`, `not-fold`, `twice`, `read`, `binding`, `neighbor`, `push`; `sequential`: `carried`, `element-type`, `not-indexed`; else empty |
+  | `detail` | `blocked call`: the callee's checked-IR path (a built-in method or fn: its name); else empty |
+  | `sources` | `ready` and `blocked`: the places of the loop (below), `&mut ` before a written one; else empty |
+  | `folds` | `ready` and `blocked`: the fold locals (below), in order of their first fold statement; else empty |
 
   An array, slice, or column place is a **source** of a `range` loop over `i` when it does not
   change in the loop and every use of it in the body is `place[i]`. The place starts at a local or
@@ -196,8 +213,42 @@ Outputs and statuses of the code-generating commands:
   use; the read sources come first, then the written ones, each group in order of first element
   use. A `mut` loop variable gives no source; other uses of `i` change nothing.
 
-  The last line: `loops: <n> chunk, <n> indexed, <n> sequential, <n> unread`; `--json`:
-  `{"summary":true,"chunk":1,"indexed":17,"sequential":5,"unread":3}`.
+  **Lane check** of a `range` loop over `i`. No element of an array or `[T]` read or written at
+  exactly `i`: `sequential not-indexed`. Otherwise every `place[i]` of a source stands for its
+  element, and the body is checked; of the reasons found, a `sequential` one wins, then the
+  first in source order. The loop is `ready` when none is found.
+  - Head: the range written `a..b` (else `source`: `a..=b`, a range value).
+  - Statements: `let` of a name (`mut` or not) of a lane element type (ints, `isize`, `usize`,
+    `f32`, `f64`, `bool`), `if` / `else if` / `else`, a block, `break`, `continue`, assignments
+    below. `while`, `loop`, `for`: `loop`; `match`: `match`; `return`: `return`; `unsafe`,
+    `strict`, `emulate`, `scope`, `spawn`: `block`.
+  - Expressions, each of a lane element type (else `type`; a closure too): literals, body locals,
+    `i`, source elements, outer locals, params, and consts (read only), unary `-` `!` `~`, every
+    binary operator, casts, value `if`, `c.select(a, b)` on a `bool`, the built-in scalar methods
+    `popcount` `clz` `ctz` `mul_hi`, an indexed read of an outer array, `[T]`, or column place
+    (through fields and indices, no method) at any `usize` index except `i + c`, `i - c`, `c + i`
+    (`c` a literal or an outer name: `neighbor`), and `len()` of such a place. A field read of an
+    outer value that is not indexed is `type`; `&`, `&mut`: `borrow`; `?`: `return`; `unsafe(..) e`:
+    `block`; a `vec.Vec` `push`: `push`; any other call, method (a vector view outside a source's
+    place included), or user index operator: `call`. A source element that is no lane element type,
+    or one with a field, index, or method other than a built-in scalar one: `element-type`.
+  - Writes: to a source element at `i`, a body local: allowed. Through an index of an outer
+    place: `index-write`; to `i`, through a field or `*` of an outer place: `binding`.
+  - A `static` read in the body is `type`, also as an index inside a source's place; the root
+    of a source's place may be one.
+  - An outer local `a` written in an exit block (a block whose last statement is `break;`) takes
+    `a = e;` only (else `not-fold`). A block inside an exit block that does not end in `break;`
+    itself takes no write of an outer local (`not-fold`). Outside every exit block a write is a fold
+    when it has one of the forms `a += e;`, `a = a + e;` (ints, `f32`, `f64`), `a -= e;`,
+    `a = a - e;` (floats), `a +%= e;`, `a = a +% e;` (ints), `&=`, `|=`, `^=`, `a = a & e;`,
+    `a = a | e;`, `a = a ^ e;` (ints, `bool`), `a = a.min(e);`, `a = a.max(e);` (ints, floats, with
+    a built-in scalar `min` / `max`). A second write of a fold's local: `twice`; a fold's local read
+    anywhere else in the body: `read`. Any other write is `carried` when the local is read in
+    another statement, not counting the conditions of the `if`s on the path to the write, else
+    `not-fold` (`m = if x > m then x else m;`, `if x > m { m = x; }`).
+
+  The last line: `loops: <n> chunk, <n> ready, <n> blocked, <n> sequential, <n> unread`; `--json`:
+  `{"summary":true,"chunk":1,"ready":5,"blocked":8,"sequential":9,"unread":3}`.
 
 - `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]`: checks the program as
   `stave check` does (always stage0; `--target` selects the arch packages and the fns built,
@@ -307,10 +358,12 @@ Outputs and statuses of the code-generating commands:
     removal of proven checks adds. The header must say `release` and a level other than `opt`
     (exit 1 otherwise). The full
     pipeline, inlining included, is stage1's `stage1 ir opt` (cli-stage1.md).
-  - `run [-- ARGS...]`: runs the loaded module's `main` in the stave-ir interpreter with `ARGS`
-    and the inherited stdio, and exits with the program's status, as `stave run`. A file without
-    a `main` line is exit 1. `STAVE_INTERP_CHECK` works as below, except that borrow tracking is
-    never on: the text has no borrow side table.
+  - `run [-- ARGS...]`: runs the loaded module's `main` in the stave-ir interpreter
+    ("Interpreter" below) with `ARGS`, writes the program's buffered output, and exits with the
+    program's status. A run without a status prints only `stave: interp: ...` and exits 1. A file
+    without a `main` line is exit 1. `STAVE_INTERP_CHECK` works as below, except that borrow
+    tracking is never on: the text has no borrow side table (`stave run --interp` tracks the
+    borrows of a program).
   - `build [-o OUT]`: builds the static executable for the header's target, as `stave build`
     does from the loaded module: a `release` file at level `lowered` or `checked` goes through
     the release passes and their IR verifier; at level `opt` it skips the passes and still runs
@@ -428,7 +481,8 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 `compiled on CPU (no usable GPU: <reason>)`; for steps 1 and 1a the reason stands alone,
 `compiled on CPU (target aarch64-linux not supported by stage1)`. It is never part of a compared
 dump. `stave run` of a file whose first line is a shebang line prints no summary line: the stderr
-of a script holds only diagnostics and what the program writes. With `--diagnostics json` the summary, the `emulated:` lines, and the stack lines are left out:
+of a script holds only diagnostics and what the program writes. `stave run --interp` prints none
+either. With `--diagnostics json` the summary, the `emulated:` lines, and the stack lines are left out:
 stderr holds only the JSON objects.
 
 **Shipped library**: the built-in packages `std` and `runtime` are read from a *library
@@ -440,23 +494,32 @@ of the binary's directory that holds a `Cargo.toml` and is a library directory (
 root, for `target/<profile>/stave`). None found: usage error (exit 2) naming the places tried.
 Every dump covers the whole program, `std` and `runtime` included.
 
-**Interpreter checking mode**: of the `stave` commands only `stave ir run` runs the stave-ir
-reference interpreter; the test harness does too (`stave_driver::interp::run`: the interpreter legs
-of the run, SIMD, dispatch, and differential suites). `STAVE_INTERP_CHECK=1` in the environment of
-that process turns on its checking mode for every run that takes the default limits (`Limits::check`
-in code). A memory error then ends the run as a failure whose text starts `interp: memory error
-[<class>]`, class one of `use-after-free double-free uninit-read out-of-bounds invalid-free
-free-size-mismatch copy-overlap` (a `copy_bytes` whose ranges share a byte, intrinsics.md "Untyped
-copy"), then the access, the allocation (id, kind `heap stack host`, size, state), and the access,
-allocation, and free traces (fn, instruction index, `file:line:col`, `near` for an instruction
-without a site of its own). Off, the interpreter behaves as without the switch.
+**Interpreter**: of the `stave` commands `stave run --interp` and `stave ir run` run the
+stave-ir reference interpreter; the test harness does too (`stave_driver::interp::run`: the
+interpreter legs of the run, SIMD, dispatch, and differential suites). The host it gives a
+program from either command: the arguments, an empty environment, an empty standard input,
+standard output and error collected in memory, no file to open, anonymous memory maps, one thread
+(a spawned body runs at its join), no CPU feature detected (a `dispatch` the target baseline does
+not decide takes its `_` arm), and `ENOSYS` from other system calls (`stave_ir::BufferHost`). It
+does not read `[run] stack` ([known-limits.md](known-limits.md) section 2).
+
+**Interpreter checking mode**: `stave run --interp` turns it on; `STAVE_INTERP_CHECK=1` in the
+environment of the process turns it on for every run that takes the default limits
+(`Limits::check` in code). A memory error then ends the run as a failure whose text starts
+`interp: memory error [<class>]`, class one of `use-after-free double-free uninit-read
+out-of-bounds invalid-free free-size-mismatch copy-overlap` (a `copy_bytes` whose ranges share a
+byte, intrinsics.md "Untyped copy"), then the access, the allocation (id, kind `heap stack host`,
+size, state), and the access, allocation, and free traces (fn, instruction index,
+`file:line:col`, `near` for an instruction without a site of its own). Off, the interpreter
+behaves as without the switch.
 
 **Borrow tracking** (`borrow-model.md`) is a further mode of the same interpreter, on top of the
 checking mode: `Limits::borrow` in code, on a module lowered with the borrow side table ("Side
-table" there). `STAVE_INTERP_CHECK=borrow` turns on both modes for every run that takes the
-default limits; the pipeline then lowers each program a second time, with the side table, for the
-interpreter legs (`Options::tracked`, `Output::for_interp`). Dumps, goldens, and the backends get
-the canonical module in every case. A violation ends the run as a failure
+table" there). `stave run --interp` turns it on. `STAVE_INTERP_CHECK=borrow` turns on both
+modes for every run that takes the default limits; the pipeline then lowers each program a second
+time, with the side table, for the interpreter legs (`Options::tracked`, `Output::for_interp`).
+Dumps, goldens, and the backends get the canonical module in every case. A violation ends the run
+as a failure
 whose text starts `interp: borrow violation [<class>] <rule>`, class one of `write-under-shared
 two-exclusive use-after-referent second-owner`, rule `M1`..`M4`, `M9`, `M10`, or `M23`; then the
 event, its bytes, the allocation, the permission and kind of the failing tag; then three lines:

@@ -138,7 +138,7 @@ impl Stage {
     /// | resolve | E0101–E0107 |
     /// | typeck | E0005 (bracket depth from the item cut, cases `expr` and `type` from typeck),E02xx E03xx (case `limit` included) E04xx E06xx, E0700–E0718 (the lowering-class gates E0700 E0701 included), E08xx (E0807 case `thread` included), E09xx (E0902: the instantiation depth check runs with typeck), E1404 (deny clause names); the signature's `from` clauses E0514 E0515 E0520 E0521 |
     /// | borrowck | E05xx except E0514 E0515 E0520 E0521 (accesses, loans, returned origins) |
-    /// | lower | E0108 (no `fn main`, builds only, reported before lowering); E1401 E1403 (the effect pass), E1405 E1406 (the rank pass), after borrowck on programs without errors, in checks and builds |
+    /// | lower | E0108 (no `fn main`, builds and [`Options::needs_main`] only, reported before lowering); E1401 E1403 (the effect pass), E1405 E1406 (the rank pass), after borrowck on programs without errors, in checks and builds |
     /// | (none) | retired codes: E0511 |
     pub fn of_code(code: &str) -> Option<Stage> {
         match code {
@@ -222,9 +222,9 @@ pub struct Options {
     /// Keep the module as lowering leaves it, before the removal of proven checks
     /// ([`Output::lowered`]; the `lir` dump). Needs [`Options::lower`] or a build.
     pub keep_lowered: bool,
-    /// `stave ir emit`: a check that is also a build's front end (E0108: no `main`) and lowers,
-    /// without code generation.
-    pub emit_ir: bool,
+    /// A check that is also the front end of what prints or runs the program without code
+    /// generation (`stave ir emit`, `stave run --interp`): E0108 without `main`, as for a build.
+    pub needs_main: bool,
     /// Collect the borrow checker's per-access lines (the `borrow` dump).
     pub borrow_dump: bool,
     /// Print the borrow CFG of every body (the `mir` dump).
@@ -259,7 +259,7 @@ impl Options {
             tests: false,
             lower: false,
             keep_lowered: false,
-            emit_ir: false,
+            needs_main: false,
             borrow_dump: false,
             mir_dump: false,
             borrow_marks: false,
@@ -587,7 +587,7 @@ fn run_stages(root: &Path, lib: &Library, opts: &Options) -> Output {
     let mut has_errors = diagnostics.iter().any(|d| d.severity() == Severity::Error);
     // E0108: a build needs `main` (reported only without other errors: a dropped or invalid item
     // may be `main`)
-    if (opts.goal == Goal::Build || opts.emit_ir)
+    if (opts.goal == Goal::Build || opts.needs_main)
         && !has_errors
         && let Some(d) = build::no_main(&program)
     {

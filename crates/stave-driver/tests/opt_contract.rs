@@ -425,7 +425,7 @@ fn emitted(dir: &Path, target: Triple, program: &str) -> (String, String) {
     std::fs::write(&src, program).unwrap();
     let mut o = Options::new(Goal::Check).threads(Some(2));
     o.lower = true;
-    o.emit_ir = true;
+    o.needs_main = true;
     o.release = true;
     o.target = Some(target);
     let out = pipeline::run(&src, &Library::in_dir(&repo()), &o).unwrap();

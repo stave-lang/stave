@@ -53,6 +53,7 @@ mod inherit;
 pub mod itemcx;
 pub mod kinds;
 pub mod known;
+pub mod lanecheck;
 pub mod literals;
 pub mod loops;
 pub mod lower;

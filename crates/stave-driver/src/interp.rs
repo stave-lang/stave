@@ -18,12 +18,13 @@
 //! ([`crate::pipeline::Output::for_interp`]).
 //!
 //! Files: the in-memory file system of [`stave_ir::BufferHost`] (`files`, relative paths), so a
-//! program reading `input.txt` from its working directory gets the same bytes.
+//! program reading `input.txt` from its working directory gets the same bytes. Output is
+//! buffered: [`run`] returns it with the exit status, [`run_keeping_output`] also with a failure.
 
 use stave_ir::interp::{Config, Interp, Outcome, Val};
 use stave_ir::memcheck::MemReport;
 use stave_ir::text::Level;
-use stave_ir::{BufferHost, Known, Module, PanicKind, Site, SyscallAbi};
+use stave_ir::{BufferHost, FuncId, Known, Module, PanicKind, Site, SyscallAbi};
 use stave_target::{Arch, Triple};
 
 use crate::exec::Ran;
@@ -78,6 +79,24 @@ pub struct Interpreted {
     pub leaks: Vec<(u64, String)>,
 }
 
+/// A run without an exit status: a report of a checking mode, a program the interpreter cannot
+/// run, or a limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stopped {
+    /// Why: the text [`run`] fails with.
+    pub error: String,
+    /// What the program had written to fd 1 and to fd 2.
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// An error from before the program started: it wrote nothing.
+impl From<String> for Stopped {
+    fn from(error: String) -> Stopped {
+        Stopped { error, ..Stopped::default() }
+    }
+}
+
 /// Runs `m` (a module lowered for `target`) with `main_path` as `main`, argv `[prog, args..]`,
 /// and `files` (relative path → bytes) readable through `openat`.
 pub fn run(
@@ -88,10 +107,22 @@ pub fn run(
     files: &[(String, Vec<u8>)],
     limits: Limits,
 ) -> Result<Interpreted, String> {
+    run_keeping_output(m, main_path, target, args, files, limits).map_err(|s| s.error)
+}
+
+/// [`run`], whose failure also holds what the program wrote before it.
+pub fn run_keeping_output(
+    m: &Module,
+    main_path: &str,
+    target: Triple,
+    args: &[&[u8]],
+    files: &[(String, Vec<u8>)],
+    limits: Limits,
+) -> Result<Interpreted, Stopped> {
     let abi = match target.arch() {
         Arch::X86_64 => SyscallAbi::X86_64,
         Arch::Aarch64 => SyscallAbi::Aarch64,
-        Arch::Gpu => return Err(format!("no interpreter host for {target}")),
+        Arch::Gpu => return Err(format!("no interpreter host for {target}").into()),
     };
     let mut m = m.clone();
     let stub =
@@ -114,9 +145,40 @@ pub fn run(
         ..Config::default()
     };
     let mut it = Interp::new(&m, host, cfg).map_err(|e| format!("interp: {e:?}"))?;
-    let n = stave_sema::lower::site_table_bytes(&m, 0).len() as u64;
+    let exit = match to_exit(&mut it, &m, entry, trap, args) {
+        Ok(exit) => exit,
+        Err(error) => {
+            let h = it.into_host();
+            return Err(Stopped { error, stdout: h.stdout, stderr: h.stderr });
+        }
+    };
+    let steps = it.steps();
+    let leaks = it
+        .live_heap_blocks()
+        .into_iter()
+        .map(|(_, size, at)| (size, MemReport::trace_text(&m, &at)))
+        .collect();
+    let h = it.into_host();
+    Ok(Interpreted {
+        ran: Ran { exit, stdout: h.stdout, stderr: h.stderr },
+        syscalls: h.log.iter().map(|l| l.0).collect(),
+        steps,
+        leaks,
+    })
+}
+
+/// Sets up what `_start` hands the runtime, runs `entry` (and after a trap the handler `trap`),
+/// and returns the program's exit status; the error is why the run has none.
+fn to_exit(
+    it: &mut Interp<'_, BufferHost>,
+    m: &Module,
+    entry: FuncId,
+    trap: FuncId,
+    args: &[&[u8]],
+) -> Result<i32, String> {
+    let n = stave_sema::lower::site_table_bytes(m, 0).len() as u64;
     let st = it.mem.alloc(n.max(8), 8).ok_or("interp: no memory for the site table")?;
-    let bytes = stave_sema::lower::site_table_bytes(&m, st);
+    let bytes = stave_sema::lower::site_table_bytes(m, st);
     it.mem.write(st, &bytes).map_err(|e| format!("interp: site table: {e:?}"))?;
     let pc = it.mem.alloc(8, 8).ok_or("interp: no memory for the PC table")?;
     it.host.values.insert(stave_ir::intrinsics::Kind::SiteTable, st);
@@ -138,8 +200,8 @@ pub fn run(
     }
     let exit = match out {
         Outcome::Exit(c) => c,
-        Outcome::MemError(r) => return Err(format!("interp: {}", r.render(&m))),
-        Outcome::BorrowError(r) => return Err(format!("interp: {}", r.render(&m))),
+        Outcome::MemError(r) => return Err(format!("interp: {}", r.render(m))),
+        Outcome::BorrowError(r) => return Err(format!("interp: {}", r.render(m))),
         o => return Err(format!("interp: the program did not exit: {o:?}")),
     };
     // a `from` clause a call did not keep is no violation: the run went on to its end, and
@@ -152,17 +214,5 @@ pub fn run(
         };
         return Err(format!("interp: {first}{more}"));
     }
-    let steps = it.steps();
-    let leaks = it
-        .live_heap_blocks()
-        .into_iter()
-        .map(|(_, size, at)| (size, MemReport::trace_text(&m, &at)))
-        .collect();
-    let h = it.into_host();
-    Ok(Interpreted {
-        ran: Ran { exit, stdout: h.stdout, stderr: h.stderr },
-        syscalls: h.log.iter().map(|l| l.0).collect(),
-        steps,
-        leaks,
-    })
+    Ok(exit)
 }

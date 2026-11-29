@@ -96,7 +96,9 @@ program that does not run it.
 The test harness and the fuzzer run programs in the IR interpreter with borrow tracking (a tag per
 reference, a permission per byte) and a memory mode (use after free, double free, out of bounds,
 uninitialised reads). `check` runs the positive conformance programs under it and the fuzzer runs
-generated programs under it: it is the oracle that finds checker holes. Its limits:
+generated programs under it: it is the oracle that finds checker holes. `stave run --interp` runs
+a program under it, with the host [cli.md](cli.md) "Interpreter" describes (empty standard input,
+no files). Its limits:
 
 - A verdict covers the run it saw: this input, this schedule. Other inputs and interleavings are
   not judged. A broken `from` clause is reported only for a call that breaks it, and not through

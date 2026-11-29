@@ -188,6 +188,8 @@ pub struct Args {
     pub daemon: Option<DaemonCmd>,
     /// `run PKG_DIR ARGS... -- ARGS...`: the program's arguments.
     pub run_args: Vec<String>,
+    /// `run --interp`: in the reference interpreter, not natively.
+    pub interp: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +221,10 @@ commands:
   run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]
                         (host targets only, else E1001; ARGS go to the program,
                         those starting with `-` only after `--`)
+  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]
+      [-- ARGS...]      (in the reference interpreter with memory checks and borrow
+                        tracking: a report of undefined behaviour is exit 1; any CPU
+                        target; empty stdin, no files, one thread; output at the end)
   check [PKG_DIR]
   test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
        [--timeout S]
@@ -282,7 +288,8 @@ fn allowed(cmd: Cmd, flag: &str) -> bool {
     ];
     match cmd {
         Cmd::Build => COMPILE.contains(&flag) || matches!(flag, "-o" | "--watch"),
-        Cmd::Run | Cmd::Check => COMPILE.contains(&flag),
+        Cmd::Run => COMPILE.contains(&flag) || flag == "--interp",
+        Cmd::Check => COMPILE.contains(&flag),
         Cmd::Test => {
             COMPILE.contains(&flag)
                 || matches!(flag, "--filter" | "--exact" | "--runner" | "--input" | "--timeout")
@@ -353,7 +360,11 @@ const KNOWN_FLAGS: [&str; 26] = [
     "--min-size",
     "--baseline",
     "--write-baseline",
+    "--interp",
 ];
+
+/// All the flags `stave run --interp` takes: it always runs stage0 and makes no code and no dump.
+const INTERP_FLAGS: [&str; 4] = ["--interp", "--release", "--target", "--diagnostics"];
 
 fn set_once<T>(slot: &mut Option<T>, v: T, flag: &str) -> Result<(), UsageError> {
     if slot.is_some() {
@@ -402,6 +413,9 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
         (false, false, false, false, false, false, false);
     let mut exact = false;
     let mut all = false;
+    let mut interp = false;
+    // Every flag given, for the rules about the whole set.
+    let mut given: Vec<&str> = Vec::new();
     let mut min_size: Option<u32> = None;
     let (mut baseline, mut write_baseline): (Option<PathBuf>, Option<PathBuf>) = (None, None);
 
@@ -433,6 +447,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
         if !allowed(cmd, flag) {
             return err(format!("`stave {}` does not take {flag}", cmd.name()));
         }
+        given.push(flag);
         let value = if takes_value(flag) {
             let v = match inline {
                 Some(v) => v.to_string(),
@@ -464,6 +479,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
             "--check" => set_flag(&mut check, flag)?,
             "--exact" => set_flag(&mut exact, flag)?,
             "--all" => set_flag(&mut all, flag)?,
+            "--interp" => set_flag(&mut interp, flag)?,
             "--min-size" => {
                 let Ok(n) = value.parse::<u32>() else {
                     return err(format!("--min-size takes a number, not `{value}`"));
@@ -582,6 +598,9 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
     }
 
     // Cross-flag rules.
+    if interp && let Some(flag) = given.iter().find(|f| !INTERP_FLAGS.contains(f)) {
+        return err(format!("`stave run --interp` does not take {flag}"));
+    }
     let feature_refs: Vec<&str> = features.iter().map(String::as_str).collect();
     let tgt = Target::from_cli(target.as_deref(), &feature_refs).map_err(|e| UsageError(e.to_string()))?;
     if cmd == Cmd::Lowering && target.is_none() {
@@ -657,6 +676,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
         code,
         daemon,
         run_args,
+        interp,
     })))
 }
 
@@ -793,6 +813,36 @@ mod tests {
         assert!(usage("dup --json --baseline b").contains("exclude each other"));
         assert!(usage("dup --min-size x").contains("takes a number"));
         assert!(usage("check --all").contains("does not take --all"));
+    }
+
+    #[test]
+    fn run_interp_flags() {
+        let a = args("run --interp s.stv a --release --target aarch64-linux --diagnostics json -- -b");
+        assert_eq!((a.cmd, a.interp, a.release, a.explicit_target), (Cmd::Run, true, true, true));
+        assert_eq!(a.pkg_dir, Some(PathBuf::from("s.stv")));
+        assert_eq!(a.run_args, ["a", "-b"]);
+        assert!(!args("run s.stv").interp);
+        // After `--` it is the program's word.
+        let a = args("run s.stv -- --interp");
+        assert_eq!((a.interp, a.run_args), (false, vec!["--interp".to_string()]));
+        for flags in [
+            "--compiler cpu",
+            "--features avx2",
+            "--dump=ir --dump-dir d",
+            "--timings",
+            "--cache c",
+            "--alloc-check",
+        ] {
+            let flag = flags.split([' ', '=']).next().unwrap_or_default();
+            let want = format!("`stave run --interp` does not take {flag}");
+            assert_eq!(usage(&format!("run --interp {flags}")), want);
+            assert_eq!(usage(&format!("run {flags} --interp")), want);
+        }
+        assert!(usage("run --interp --interp").contains("--interp given twice"));
+        assert!(usage("run --interp=borrow").contains("takes no value"));
+        for cmd in ["build", "check", "test"] {
+            assert!(usage(&format!("{cmd} --interp")).contains("does not take --interp"));
+        }
     }
 
     #[test]
