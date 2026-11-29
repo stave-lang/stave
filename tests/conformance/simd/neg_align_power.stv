@@ -1,0 +1,22 @@
+//~ CHECK-ONLY
+// E0606 case `power`: the A of `[T align A]` and of `align_to::<A>` is a power of two, so an
+// address that is a multiple of A is one of every vector size up to A.
+fn f(s: &[u8 align 24]) -> u8 { //~ ERROR E0606
+    return s[0];
+}
+
+fn g(s: &[u8 align 16]) -> u8 {
+    return s[0];
+}
+
+fn main() -> i32 {
+    let buf: [u8; 64] = [0u8; 64];
+    let s = &buf[0..64];
+    let a: Option<&[u8 align 48]> = Option.None; //~ ERROR E0606
+    let b = s.align_to::<24>(); //~ ERROR E0606
+    let c = s.align_to::<0>(); //~ ERROR E0606
+    let d = s.align_to::<32>();
+    let e = s.align_to::<1>();
+    let t: &[u8 align 0] = s; //~ ERROR E0606
+    return 0;
+}

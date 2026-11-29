@@ -12,9 +12,11 @@
 //! stack), plus each direct call of the module (and the calls of the `cpu_init` and `copy_bytes`
 //! intrinsics) that the call graph has no edge for at the caller's node: the runtime helpers
 //! lowering inserts and calls an optimized body makes directly. A call through a fn value takes
-//! the call graph's targets; a node of a function that has one but no such edge, or any such call
-//! when a function made into a fn value has no node, is unresolved, and so is one that calls C
-//! code (`ccall`, or an `extern "C"` import). A node is a *member* when its strongly connected
+//! the call graph's targets and the node of each function made into a fn value that no
+//! call-graph node stands for (a `dispatch` body, whose arms the call graph's targets name); a
+//! node of a function that has one but no such call-graph edge, or any such call when a function
+//! made into a fn value has no node at all, is unresolved, and so is one that calls C code
+//! (`ccall`, or an `extern "C"` import). A node is a *member* when its strongly connected
 //! component is a cycle (more than one node, or a self-edge): a call cycle (named by its
 //! `rec fn`), a drop cycle of a recursive type, or one the added edges close.
 //!
@@ -64,7 +66,8 @@
 //! `__stave_thread_start` stub, `runtime.thread.entry`, and the fn value it was started with; each
 //! function a call-graph [`EdgeKind::Spawn`] edge reaches (`spawn` bodies, the closures `std.thread`
 //! starts, every fn value `runtime.thread.start` can be given) gets a row keyed by its code
-//! address. The fn-value call of `runtime.thread.run_queued` is left out: it runs a queued value
+//! address, from the nodes main reaches over the call graph's own edges (not the ones added for
+//! uncovered calls), and its bound covers the nodes such an edge reaches. The fn-value call of `runtime.thread.run_queued` is left out: it runs a queued value
 //! at a join only in an image without a stack table (the IR interpreter; a native image fails to
 //! create the thread instead, so a spawn body never runs on the joiner's bounded stack). A stack
 //! with a bound gets it plus [`MARGIN`]. A stack that reaches a cycle gets `[run] stack` plus
@@ -650,7 +653,14 @@ pub fn graph(m: &Module, input: &Input) -> Graph {
         IntrinsicCalls { cpu_init: m.known_body(Known::CpuInit), copy_raw: m.known_body(Known::CopyRaw) };
     let mut made = vec![false; nf];
     let calls: Vec<Calls> = (0..nf).map(|f| calls_of(m, FuncId(f as u32), &called, &mut made)).collect();
-    let unmapped_values = (0..nf).any(|f| made[f] && ids[f].iter().all(|&x| x as usize >= n));
+    // a function made into a fn value that no call-graph node stands for (a `dispatch` body):
+    // every fn-value call may reach its own node; one without any node leaves them unresolved
+    let mut own_values: Vec<u32> = Vec::new();
+    let mut unmapped_values = false;
+    for f in (0..nf).filter(|&f| made[f] && ids[f].iter().all(|&x| x as usize >= n)) {
+        unmapped_values |= ids[f].is_empty();
+        own_values.extend_from_slice(&ids[f]);
+    }
     for (f, c) in calls.iter().enumerate() {
         for &x in &ids[f] {
             let graph = (x as usize) < n;
@@ -667,6 +677,9 @@ pub fn graph(m: &Module, input: &Input) -> Graph {
             }
             if c.foreign && poison[x as usize].is_none() {
                 poison[x as usize] = Some(Why::Foreign(at(x)));
+            }
+            if c.indirect && Some(FuncId(f as u32)) != queued {
+                edges.extend(own_values.iter().map(|&y| (x, y, true)));
             }
             if c.indirect
                 && Some(FuncId(f as u32)) != queued
@@ -933,18 +946,18 @@ pub fn compute(bg: &Graph, m: &Module, input: &Input, uses: &[StackUse], main: F
         _ => None,
     };
 
-    // what can run: reachable from main over the calls and the spawn edges (a call-graph node
-    // exists for every non-generic fn, called or not)
-    let mut live = vec![false; total];
-    let mut work: Vec<u32> = ids[main.index()].clone();
+    // what can run: reachable from main over the call graph's edges, spawns included (a
+    // call-graph node exists for every non-generic fn, called or not). The edges added for
+    // uncovered calls are left out: an optimized body's direct call is code of a callee the
+    // call graph reaches already, and they lead to every node of the callee, so an inlined
+    // `scope_spawn` would make the nodes of never-called unspecialized spawners thread starts.
+    let mut live = vec![false; n];
+    let mut work: Vec<u32> = ids[main.index()].iter().copied().filter(|&x| (x as usize) < n).collect();
     while let Some(x) = work.pop() {
         if std::mem::replace(&mut live[x as usize], true) {
             continue;
         }
-        work.extend_from_slice(bg.succ(x));
-        if (x as usize) < n {
-            work.extend(g.succ(x).iter().filter(|e| e.kind == EdgeKind::Spawn).map(|e| e.to));
-        }
+        work.extend(g.succ(x).iter().map(|e| e.to));
     }
 
     // threads: the functions live spawn edges reach (a node of `runtime.thread.start` has one to

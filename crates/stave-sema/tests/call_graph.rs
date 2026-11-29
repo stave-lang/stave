@@ -363,7 +363,7 @@ fn main() {
 
 #[test]
 fn spawn_join_and_par_for_bodies_are_roots() {
-    let (_p, tc, d) = dump(
+    let (p, tc, d) = dump(
         "import std.thread;
 fn work(i: usize) { }
 fn one() -> u64 { return 1u64; }
@@ -386,6 +386,13 @@ fn main() {
     has(&d, "node 0 ");
     has(&d, "edge main.main -> main.main.0 spawn @7:9");
     assert!(d.contains("main.main.0 spawn\n"), "{}", own(&d));
+    // the `scope_spawn` call lowering emits for the statement is an edge, to the node
+    // specialized on the body, which starts that body alone
+    let raw = tc.call_graph.dump(&p, &tc);
+    let has_raw = |l: &str| assert!(raw.lines().any(|x| x.starts_with(l)), "no `{l}` in:\n{raw}");
+    has_raw("edge main.main -> runtime.thread.scope_spawn{1=main.main.0} call @7:9");
+    has_raw("edge runtime.thread.scope_spawn{1=main.main.0} -> runtime.thread.start{0=main.main.0} call");
+    has_raw("edge runtime.thread.start{0=main.main.0} -> main.main.0 spawn");
     // a spawn body runs as a `fn()` value: runtime.thread.entry calls it through the table
     has(&d, "edge table fn() -> main.main.0 member");
     has(&d, "edge runtime.thread.entry -> table fn() indirect");

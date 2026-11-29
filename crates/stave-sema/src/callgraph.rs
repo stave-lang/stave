@@ -13,8 +13,9 @@
 //! **Edges**, one per (caller, callee) at the first site in source order:
 //! - [`EdgeKind::Call`]: a call the source spells (fn, method, trait method through a bound or
 //!   qualified, user-type operator) or one it implies: a `for` loop's `next`, an f-string's
-//!   `String.new` and `String.push_str` and each hole's `Display.fmt`, and `String.as_str` for a
-//!   `&String` or f-string used as `&str`;
+//!   `String.new` and `String.push_str` and each hole's `Display.fmt`, `String.as_str` for a
+//!   `&String` or f-string used as `&str`, and a `spawn` statement's `runtime.thread.scope_spawn`
+//!   (the node specialized on its body);
 //! - [`EdgeKind::Dispatch`]: a call of a dispatch fn, to each of its arm targets;
 //! - [`EdgeKind::Indirect`]: a call through a fn value (or a built-in method's call of a fn value
 //!   it is passed), to each value that can flow there, or to the table of its fn type where an
@@ -32,10 +33,9 @@
 //!   part (field, element) that needs dropping, as lowering's drop glue does. A recursive value's
 //!   drop is then a cycle through glue: [`CallGraph::is_drop_cycle`].
 //!
-//! Calls of runtime helpers lowering inserts are not edges (`set_user_site`, the error-trace
-//! hooks `runtime.errtrace.push` / `restart`, `scope_spawn` / `scope_join`, traps, CPU
-//! detection), nor is the backend's thread start stub calling
-//! `runtime.thread.entry`.
+//! Other calls of runtime helpers lowering inserts are not edges (`set_user_site`, the
+//! error-trace hooks `runtime.errtrace.push` / `restart`, `scope_join`, traps, CPU detection),
+//! nor is the backend's thread start stub calling `runtime.thread.entry`.
 //!
 //! **Dead arms.** Expanding a fn instance decides its answer to each constant condition of its
 //! body once ([`crate::constcond`], [`CallGraph::taken`]). Nothing in the arm it never runs, of
@@ -1814,11 +1814,19 @@ impl<'a> Walk<'a> {
                     }
                     let tb = if c.kind == ClosureKind::Spawn {
                         self.edges.push((from, n, EdgeKind::Spawn, ev.site, 0));
-                        if let Some(d) = self.scope_spawn
-                            && let Some(ss) = self.node_for(InstKey { decl: d, args: Vec::new() }, i)
-                            && let Some(p) = self.param_slot(ss, 1)
-                        {
-                            self.flow.add(&Val::Nodes(vec![n]), p);
+                        // the call of `scope_spawn` lowering emits here, at the node
+                        // specialized on this body: it delivers both params
+                        if let Some(d) = self.scope_spawn {
+                            self.spec_hint = vec![Vec::new(), vec![n]];
+                            let ss = self.node_for(InstKey { decl: d, args: Vec::new() }, i);
+                            self.spec_hint = Vec::new();
+                            if let Some(ss) = ss {
+                                self.edges.push((from, ss, EdgeKind::Call, ev.site, 0));
+                                self.covers.push((from, ss, COVER_ALL));
+                                if let Some(p) = self.param_slot(ss, 1) {
+                                    self.flow.add(&Val::Nodes(vec![n]), p);
+                                }
+                            }
                         }
                         let unit = self.cx.mk_tuple(Vec::new());
                         let t = self.cx.intern(TypeKind::Fn {

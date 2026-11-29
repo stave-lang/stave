@@ -1,0 +1,51 @@
+// A `par_for` body and a fn reached through a fn-value array each need 128 KiB of stack, twice
+// `[run] stack` (64 KiB), with no recursion anywhere: a `spawn` statement in the same program
+// and a `dispatch fn` among the array's values leave every stack bounded, so each runs with
+// the stack the compiler computed for it.
+import std.atomic;
+import std.io;
+import std.thread;
+
+static DONE: atomic.U64 = atomic.U64.new(0);
+
+fn body(i: usize) without(trap) {
+    let mut a: [u8; 131072] = [1u8; 131072];
+    a[i % 131072] = 1;
+    let _ = DONE.fetch_add(a[131071] as u64);
+}
+
+fn heavy(k: u64) -> u64 {
+    let mut a: [u64; 16384] = [0u64; 16384];
+    let i = (k % 16384) as usize;
+    a[i] = k;
+    return a[i] + 1;
+}
+
+fn base(k: u64) -> u64 {
+    return k + 2;
+}
+
+dispatch fn disp(k: u64) -> u64 {
+    _ => base,
+}
+
+fn spawned() -> u32 {
+    let mut x: u32 = 0;
+    scope {
+        spawn { x = 1; }
+    }
+    return x;
+}
+
+fn main() {
+    let s = spawned();
+    io.print(f"spawn {s}\n");
+    thread.par_for(0, 4, body);
+    let d = DONE.load();
+    io.print(f"par_for {d}\n");
+    let fs: [fn(u64) -> u64; 2] = [heavy, disp];
+    let f = fs[0];
+    let g = fs[1];
+    let v = f(2) + g(1);
+    io.print(f"value {v}\n");
+}

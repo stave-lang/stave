@@ -205,7 +205,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   - Gather traps if any active index is ≥ len. Scatter traps on an out-of-range active index. On
     duplicate indices the highest lane wins (defined, not UB).
   - Aligned forms require `s: &[T align A]` with A ≥ the vector size in bytes (E0606), obtained
-    through `s.align_to::<A>() -> Option<&[T align A]>`.
+    through `s.align_to::<A>() -> Option<&[T align A]>`. A is a power of two, in a written
+    `[T align A]` and in `align_to::<A>` alike (E0606 case `power`): vector sizes are powers of
+    two too, so an address that is a multiple of A is one of the vector size.
 
 ## Chunk loops and tails
 
