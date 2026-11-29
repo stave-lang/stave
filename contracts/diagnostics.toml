@@ -1215,8 +1215,8 @@ code = "E0501"
 severity = "error"
 area = "borrow"
 rule = "borrow conflict (borrow site, conflicting access, later use: the first use after the access, in the order the code runs); case `temporary`: a borrow of a temporary used after the statement that made it (every temporary ends with its statement: a statement, an `if` / `while` condition, a guard, a value-`if` branch, a value-`match` arm, a contract check); `temporary-branch`, `temporary-arm`: the statement is a value-`if` branch or a value-`match` arm; `temporary-clause`: a contract check; `temporary-old`: the operand `e` of an `old(e)`, which ends where it is evaluated, at fn entry; `temporary-loop`: the iterator value of a `for`, which ends with the loop; case `thread`: the later use is by a thread of a `scope`, which runs until the scope is left (also on a path that never leaves it); case `exit-temp`: an exit (`return`, `?`, `break`, `continue`) ends a local of a block inside a statement it leaves, and a temporary of that statement (the holder), dropped after it on the way out, reads a borrow of it in its drop; case `exit-local`: the holder is a local declared before the borrowed one; cases `exit-temp-binding`, `exit-local-binding`: the same, with the borrowed local bound by a `match` arm, `for`, or tail pattern, which binds it where its block begins (it cannot be declared earlier); case `place`: the access changes what a place evaluated before it read to find its target (a reference it dereferences, a Soa whose column it takes, a `vec.Vec` whose element it takes), and the place is used after it: the access is in the right side of the place's assignment (`=` or `op=`) or in a later index or range of the place"
-holes = { access = "text-literal", place = "place", loan = "text-literal", loaned = "place", stmt = "text-literal", bind = "text-literal", tref = "text-literal", later = "text-literal", holder = "place", before = "text-literal" }
-choices = { access = ["borrow mutably", "borrow", "move", "assign to", "drop"], loan = ["`&mut`", "`&`"], stmt = ["statement", "condition", "guard", "branch", "arm", "check", "loop"], bind = ["let t", "let mut t"], tref = ["&t", "&mut t"], later = ["later here", "here, in the next iteration"], before = ["the `match`", "the `for`", "the `let`", "the statement"] }
+holes = { access = "text-literal", place = "place", loan = "text-literal", loaned = "place", stmt = "text-literal", bind = "text-literal", tref = "text-literal", tail = "source", later = "text-literal", holder = "place", before = "text-literal" }
+choices = { access = ["borrow mutably", "borrow", "move", "assign to", "drop"], loan = ["`&mut`", "`&`"], stmt = ["statement", "condition", "guard", "branch", "arm", "check", "loop"], bind = ["let t", "let mut t"], tref = ["&t", "&mut t", "t"], later = ["later here", "here, in the next iteration"], before = ["the `match`", "the `for`", "the `let`", "the statement"] }
 message = "cannot {access} `{place}`: it has a live {loan} borrow"
 labels = [{ at = "primary", text = "{access} here" }, { at = "loan", text = "{loan} borrow of `{loaned}` created here" }, { at = "use", text = "borrow used {later}" }]
 fix = { description = "end the borrow before this point: move the later use before it, or copy the value out first" }
@@ -1254,17 +1254,17 @@ fix = { description = "compute this operand into a `let` before the statement an
 [diag.cases.temporary]
 message = "the temporary `{place}` ends with its {stmt}, but a {loan} borrow of it is used later"
 labels = [{ at = "primary", text = "temporary made here: it ends at the end of its {stmt}" }, { at = "loan", text = "{loan} borrow of `{loaned}` created here" }, { at = "use", text = "borrow used {later}" }]
-fix = { description = "bind the value to a local first and borrow the local: `{bind} = {place};`, then `{tref}`" }
+fix = { description = "bind the value to a local first and borrow the local: `{bind} = {place};`, then `{tref}{tail}`" }
 
 [diag.cases.temporary-branch]
 message = "the temporary `{place}` ends with its {stmt}, but a {loan} borrow of it is used later"
 labels = [{ at = "primary", text = "temporary made here: it ends at the end of its {stmt}" }, { at = "loan", text = "{loan} borrow of `{loaned}` created here" }, { at = "use", text = "borrow used {later}" }]
-fix = { description = "bind it with `let` before the `if`: `{bind} = {place};`, then `{tref}` in the branch" }
+fix = { description = "bind it with `let` before the `if`: `{bind} = {place};`, then `{tref}{tail}` in the branch" }
 
 [diag.cases.temporary-arm]
 message = "the temporary `{place}` ends with its {stmt}, but a {loan} borrow of it is used later"
 labels = [{ at = "primary", text = "temporary made here: it ends at the end of its {stmt}" }, { at = "loan", text = "{loan} borrow of `{loaned}` created here" }, { at = "use", text = "borrow used {later}" }]
-fix = { description = "bind it with `let` before the `match`: `{bind} = {place};`, then `{tref}` in the arm" }
+fix = { description = "bind it with `let` before the `match`: `{bind} = {place};`, then `{tref}{tail}` in the arm" }
 
 [diag.cases.temporary-clause]
 message = "the temporary `{place}` ends with its {stmt}, but a {loan} borrow of it is used later"
