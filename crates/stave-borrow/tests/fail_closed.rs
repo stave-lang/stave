@@ -1,13 +1,15 @@
 //! The borrow CFG builder fails closed: a body whose typed form lacks what a step of its code
-//! needs is internal (the run fails), never checked and found fine. Constants, whose places the
-//! builder types by their chain, stay accepted.
+//! needs is internal (the run fails), never checked and found fine. A name the builder made no
+//! place for is such a gap, never a constant. Constants, whose places have the type the type
+//! checker gave them, stay accepted.
 
 use std::path::Path;
 
 use stave_borrow::Options;
-use stave_sema::{Config, DeclId, DeclKind, Program, Target, Typeck, TypedBody};
+use stave_sema::{BindingRef, Config, DeclId, DeclKind, Program, Res, Target, Typeck, TypedBody};
 
-/// `through_const` reads a field through a binding of a pattern over a field of a const.
+/// `through_const` reads a field through a binding of a pattern over a field of a const;
+/// `moved` and `hole` read locals (`hole` in an f-string).
 const SRC: &str = "struct Inner { x: u32 }
 struct Limits { inner: Inner }
 struct Settings { limits: Limits }
@@ -27,6 +29,17 @@ fn through_const() -> u32 {
         Limits.{ inner } => { n = inner.x; }
     }
     return n;
+}
+
+fn moved(s: Inner) -> u32 {
+    let t = s;
+    return t.x;
+}
+
+fn hole(s: Inner) -> usize {
+    let v = s.x;
+    let m = f\"{v}\";
+    return m.len();
 }
 
 fn main() -> i32 { return 0; }
@@ -106,4 +119,33 @@ fn a_body_that_disagrees_with_its_code_is_internal() {
         tc.bodies[i].targets = targets;
         tc.bodies[i].node = node;
     }
+}
+
+/// A use of a local the builder bound no place for (its resolution names a node that binds
+/// nothing) is internal: the local is not taken for a constant, in a path or an f-string hole.
+#[test]
+fn a_local_without_a_place_is_internal() {
+    let (mut p, tc) = load();
+    let cases: [(&str, bool, &str); 2] = [
+        ("moved", false, "a local the builder made no place for"),
+        ("hole", true, "an f-string hole the builder made no place for"),
+    ];
+    for (name, in_fmt, why) in cases {
+        let d = root_fn(&p, name);
+        let item = p.decl(d).expect(name).item.idx();
+        let saved = p.res[item].uses.clone();
+        let mut hit = false;
+        for u in &mut p.res[item].uses {
+            if matches!(u.res, Res::Local(_)) && u.in_fmt == in_fmt {
+                u.res = Res::Local(BindingRef { node: u.node });
+                hit = true;
+            }
+        }
+        assert!(hit, "{name}: no local use");
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert_eq!(bc.internal, [(d, why)], "{name}: {why}");
+        p.res[item].uses = saved;
+    }
+    let bc = stave_borrow::check(&p, &tc, Options::default());
+    assert!(bc.internal.is_empty(), "{:?}", bc.internal);
 }
