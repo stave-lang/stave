@@ -1980,6 +1980,9 @@ impl<'a> Ck<'a> {
             St::Val(t)
         };
         let mut p = prim_end + 1;
+        // the `(` the last name leads to, and that name's token: the callee token of a call there
+        // (`TypedBody::callees`), read from the steps, never by scanning back over a turbofish
+        let mut named = (p, if icx.is(pa, Term::Ident) { pa } else { prim_end });
         for _ in 0..10_000_000 {
             let t = icx.tk(p);
             if t == Term::Dot as u8 && icx.is(p + 1, Term::Ident) {
@@ -1992,6 +1995,7 @@ impl<'a> Ck<'a> {
                     let (e, partial) = icx.angle_end(q + 1);
                     q = if partial { e - 1 } else { e };
                 }
+                named = (q, seg);
                 if let Some(u) = icx.use_at(prim, seg) {
                     st = self.step_path(st, u.res, targs_node, seg);
                     p = q;
@@ -2020,6 +2024,7 @@ impl<'a> Ck<'a> {
                         a.map(|a| icx.kids_vec(a)).unwrap_or_default()
                     };
                     let h = if close == pend { hint } else { None };
+                    self.callees.insert(q, seg);
                     let r = self.method_call(n, recv, seg, targs_node, &args, h);
                     if self.resolve(r) == Ty::T(ids::NEVER) {
                         self.diverges = true;
@@ -2081,6 +2086,7 @@ impl<'a> Ck<'a> {
                     a.map(|a| icx.kids_vec(a)).unwrap_or_default()
                 };
                 let h = if close == pend { hint } else { None };
+                self.callees.insert(p, if named.0 == p { named.1 } else { p - 1 });
                 let r = self.call(n, st, p, &args, h);
                 if self.resolve(r) == Ty::T(ids::NEVER) {
                     self.diverges = true;
@@ -2931,27 +2937,17 @@ impl<'a> Ck<'a> {
         self.icx.range_span(self.icx.a(n), paren.saturating_sub(1))
     }
 
-    /// The callee name token of a call whose `(` is at `paren` (the token before `(`, or before
-    /// its `::<..>`).
-    fn callee_tok(&self, n: u32, paren: u32) -> u32 {
-        let icx = self.icx;
-        let mut t = paren.saturating_sub(1);
-        if icx.is(t, Term::Gt) || icx.is(t, Term::GtGt) {
-            // back over `::<..>`
-            let mut k = t;
-            while k > icx.a(n) && !icx.is(k, Term::ColonColon) {
-                k -= 1;
-            }
-            t = k.saturating_sub(1);
-        }
-        t
+    /// The callee name token of a call whose `(` is at `paren`, recorded by `postfix` before the
+    /// call is checked ([`crate::typeck::TypedBody::callees`]).
+    fn callee_tok(&self, paren: u32) -> u32 {
+        self.callees.get(&paren).copied().unwrap_or(paren.saturating_sub(1))
     }
 
     /// A call `(args)` on state `st`.
     fn call(&mut self, n: u32, st: St, paren: u32, args: &[u32], hint: Option<TypeId>) -> Ty {
         self.call_args.push((paren, args.to_vec()));
         let icx = self.icx;
-        let ctok = self.callee_tok(n, paren);
+        let ctok = self.callee_tok(paren);
         let cspan = icx.tok_span(ctok);
         match st {
             St::Fn { decl, targs } => {
@@ -3626,7 +3622,7 @@ impl<'a> Ck<'a> {
         args: &[u32],
         hint: Option<TypeId>,
     ) -> Ty {
-        let ctok = self.callee_tok(n, paren);
+        let ctok = self.callee_tok(paren);
         let cspan = self.icx.tok_span(ctok);
         let Some(sig) = self.sigs.fn_sig(method) else { return self.args_only(args) };
         if !self.decl_arity(method, n, paren, sig.params.len(), args.len(), false) {

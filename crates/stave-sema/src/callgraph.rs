@@ -541,7 +541,8 @@ enum What<'b> {
     Call(&'b Target, u8),
     /// A call through a fn value of type `ty` coming from `callee`.
     ValueCall { ty: TypeId, callee: Src<'b> },
-    /// A built-in method calling a fn value it is passed (a slice predicate).
+    /// A built-in method calling a fn value it is passed (a slice predicate); also a call no other
+    /// event stands for, which may call each fn value it is passed.
     ValueUse { ty: TypeId, src: Src<'b> },
     /// Argument `idx` (receiver = 0 for methods) of the call at the same token is a fn value.
     Arg { idx: u32, src: Src<'b> },
@@ -627,22 +628,6 @@ fn owner_of(cl: &[Closure], t: u32) -> u32 {
         j = c.owner;
     }
     0
-}
-
-/// The callee's last token of a call whose `(` is `paren`: before the turbofish, if any.
-fn callee_tok(icx: &ItemCx<'_>, paren: u32) -> u32 {
-    let t = paren.saturating_sub(1);
-    if icx.is(t, Term::Gt) || icx.is(t, Term::GtGt) {
-        let stop = t.saturating_sub(512);
-        let mut k = t;
-        while k > stop && !icx.is(k, Term::ColonColon) {
-            k -= 1;
-        }
-        if icx.is(k, Term::ColonColon) {
-            return k.saturating_sub(1);
-        }
-    }
-    t
 }
 
 /// The param binding nodes of the fn or closure node `n`.
@@ -965,7 +950,8 @@ fn flow_events<'b>(
                     }
                     let lp = t;
                     t = icx.close(lp) + 1;
-                    let seg = callee_tok(icx, lp);
+                    // typeck's callee token, where a method's target is keyed
+                    let seg = body.callee(lp);
                     if let Some(&k) = kids.iter().skip(1).find(|&&k| icx.a(k) == lp + 1) {
                         for &e in icx.kids_vec(k).iter() {
                             mark(icx, lo, &mut pos, e, READ);
@@ -974,20 +960,24 @@ fn flow_events<'b>(
                     if lp == prim_end + 1 && matches!(body.target(lp), Some(Target::FnValue { .. })) {
                         mark(icx, lo, &mut pos, prim, READ);
                     }
-                    let (tok, offset, builtin) = match (body.target(lp), body.target(seg)) {
+                    let (tok, offset, builtin) = match (body.target(lp), seg.and_then(|s| body.target(s))) {
                         (Some(Target::Fn { .. } | Target::TraitMethod { .. }), _) => (lp, 0, false),
-                        (Some(Target::FnValue { ty }), _) => {
-                            let callee = match body.target(seg) {
+                        (Some(Target::FnValue { ty }), named) => {
+                            let callee = match named {
                                 Some(Target::Field { decl, index, .. }) => Src::Field(*decl, *index),
-                                _ if seg == prim_end => classify(icx, body, closures, prim),
+                                _ if seg == Some(prim_end) => classify(icx, body, closures, prim),
                                 _ => Src::Top,
                             };
-                            push(lp, seg, What::ValueCall { ty: *ty, callee });
+                            push(lp, seg.unwrap_or(lp), What::ValueCall { ty: *ty, callee });
                             (lp, 0, false)
                         }
-                        (_, Some(Target::Method { .. })) => (seg, 1, false),
-                        (_, Some(Target::Builtin { .. })) => (seg, 1, true),
-                        _ => continue,
+                        (_, Some(Target::Method { .. })) => (seg.unwrap_or(lp), 1, false),
+                        (_, Some(Target::Builtin { .. })) => (seg.unwrap_or(lp), 1, true),
+                        // a payload is read back only untracked (a pattern, a call's result): the
+                        // whole table
+                        (Some(Target::Variant { .. }), _) => continue,
+                        // any other call may call each fn value it is passed
+                        _ => (lp, 0, true),
                     };
                     let Some(&k) = kids.iter().skip(1).find(|&&k| icx.a(k) == lp + 1) else {
                         continue;
@@ -1124,7 +1114,7 @@ fn extract<'b>(
         match t {
             Target::Fn { decl, args } => {
                 if icx.is(tok, Term::LParen) {
-                    push(tok, callee_tok(icx, tok), What::Call(t, COVER_ALL));
+                    push(tok, body.callee(tok).unwrap_or(tok), What::Call(t, COVER_ALL));
                 } else {
                     let what = What::FnItem { decl: *decl, args, root: root_at(tok) };
                     push(tok, tok, what);
@@ -1134,7 +1124,7 @@ fn extract<'b>(
             Target::Op { .. } => push(tok, tok, What::Call(t, COVER_NONE)),
             Target::TraitMethod { .. } => {
                 let cover = if icx.is(tok, Term::LParen) { COVER_ALL } else { COVER_NONE };
-                push(tok, callee_tok(icx, tok), What::Call(t, cover));
+                push(tok, body.callee(tok).unwrap_or(tok), What::Call(t, cover));
             }
             _ => {}
         }
@@ -1189,7 +1179,7 @@ fn extract<'b>(
         .drops
         .iter()
         .map(|&(tok, ty)| {
-            let site = if icx.is(tok, Term::LParen) { callee_tok(icx, tok) } else { tok };
+            let site = body.callee(tok).unwrap_or(tok);
             (owner_of(&closures, tok), ty, site)
         })
         .collect();
