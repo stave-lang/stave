@@ -38,10 +38,13 @@
 # tests/conformance), the bench programs, and the stage1 package itself (the largest text: its
 # read + print time is printed against stage0's `stave ir fmt`).
 #
-# Shards: with K/N the round trip takes every N-th root, starting at root K, and the base passes,
-# the pipeline, and the mutants run on the texts of those roots: the N shards together cover every
-# root. Each shard runs all the optimizer goldens and command line cases, and its own
-# STAVE_IR_MUTANTS mutants.
+# Shards: with K/N the round trip takes the roots dealt to shard K, and the base passes, the
+# pipeline, and the mutants run on the texts of those roots: the N shards together cover every
+# root, each in exactly one. Roots are dealt in list order, each to the shard with the least load
+# (the lowest number on a tie); a root weighs 1 and the stage1 package, whose texts are about a
+# sixth of all bytes and which alone runs for minutes, weighs 250. It is dealt first and starts
+# first, so the other roots run beside it. Each shard runs all the optimizer goldens and command
+# line cases, and its own STAVE_IR_MUTANTS mutants.
 #   tools/ci-step/run.sh stage1-ir-gate [K/N]
 # Internal: stage1-ir-gate.sh --one N ROOT compares one root (run in parallel by xargs).
 set -eu
@@ -273,7 +276,21 @@ find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | sort > "$OUT/pkgs.txt"
     if [ -f "$b/stave.toml" ] || { [ -f "$b" ] && [ "${b%.stv}" != "$b" ]; }; then echo "$b"; fi
   done
   echo "$ROOT/stage1"
-} | awk -v k="$K" -v n="$N" '(NR - k) % n == 0 { print NR, $0 }' > "$LIST"
+} | awk -v k="$K" -v n="$N" -v heavy="$ROOT/stage1" -v hw=250 '
+  { root[NR] = $0; if ($0 == heavy) h = NR }
+  END {
+    for (i = 1; i <= n; i++) load[i] = 0
+    if (h == "") h = 0
+    for (j = 0; j <= NR; j++) {
+      r = j
+      if (j == 0) r = h
+      if (r == 0 || (j > 0 && r == h)) continue
+      b = 1
+      for (i = 2; i <= n; i++) if (load[i] < load[b]) b = i
+      load[b] += (r == h) ? hw : 1
+      if (b == k) print r, root[r]
+    }
+  }' > "$LIST"
 
 # the later stages find their inputs below w/: nothing of an earlier run may be left there
 rm -rf "$OUT/w"
