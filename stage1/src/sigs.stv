@@ -757,16 +757,20 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
         return;
     }
     if r == R_BUILTIN {
+        not_type(cx, tree, t, cut, it, g);
         lw.vals.push(ERR);
         return;
     }
     if r == R_GENERIC {
         let gp = base + id as usize;
         if kind(tree, gp) != K_GENERIC_PARAM {
+            // a local
+            not_type(cx, tree, t, cut, it, g);
             lw.vals.push(ERR);
             return;
         }
         let (idx, is_const, _) = consteval.generic_index(cx, tree, t, ds, it, gp, sc);
+        if is_const { not_type(cx, tree, t, cut, it, g); }
         if is_const || idx == NONE {
             lw.vals.push(ERR);
             return;
@@ -856,7 +860,15 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
         }
         return;
     }
+    if dk != decls.DK_ERROR { not_type(cx, tree, t, cut, it, g); }
     lw.vals.push(ERR);
+}
+
+// E0101 case `not-type` (a `consteval.Reports` row): row g of item it, a path or a generic
+// argument, names no type.
+fn not_type(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, it: u32, g: usize) {
+    let (a, b) = span_of(tree, t, cut, g);
+    cx.rep.add(consteval.EV_NOT_TYPE, it, a, b, NONE, NONE);
 }
 
 // One generic argument at row ga: a type (`is_const` 0), or a const of type `want`.
@@ -941,6 +953,8 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
         lw.frame(OP_TY, e as usize, 0, 0);
         return;
     }
+    // a literal or `{const-expr}` where a type is taken
+    not_type(cx, tree, t, cut, it, ga);
     lw.garg(types.GA_TYPE, ERR, 0);
 }
 
@@ -1678,7 +1692,8 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
 // requests that wait on themselves: they fail (no layout), and the next round sees that.
 pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, res: &resolve.Names) -> Sigs {
     let mut lay = consteval.Lay.new();
-    // E0606 met lowering a request's type argument: a later round does not lower it again
+    // what lowering a request's type argument reports (`consteval.from_lowering`): a later round
+    // does not lower it again
     let mut carry = consteval.Reports.new();
     loop {
         lay.new_round();
@@ -1693,8 +1708,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         let decided = settle(&mut sg, ds, nm, set, t, cut, tree);
         let r = &sg.cx.rep;
         for k in n0..r.len() {
-            let c = r.code.as_slice()[k];
-            if c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX { carry.copy_row(r, k); }
+            if consteval.from_lowering(r.code.as_slice()[k]) { carry.copy_row(r, k); }
         }
         lay = mem.replace(&mut sg.cx.lay, consteval.Lay.new());
         if decided == 0 { lay.fail_pending(); }

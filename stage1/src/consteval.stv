@@ -246,7 +246,9 @@ pub fn evaluable(cx: &mut Cx, ds: &decls.Decls, t: u32) -> bool {
 //   information: from type `ty` to type x;
 // - `EV_ALIGN_POWER`, `EV_ALIGN_MAX` (E0606 cases `power`, `max`): the slice alignment A at the
 //   span (`sigs.slice_align`), `ty` its high and x its low 32 bits; a span that is one int
-//   literal is A itself, which may exceed 64 bits.
+//   literal is A itself, which may exceed 64 bits;
+// - `EV_NOT_TYPE` (E0101 case `not-type`): the path or generic argument at the span names no
+//   type.
 pub struct Reports {
     pub code: vec.Vec<u8>,
     pub item: vec.Vec<u32>,
@@ -288,6 +290,13 @@ pub const EV_INFER: u8 = 5;
 pub const EV_LOSSY: u8 = 6;
 pub const EV_ALIGN_POWER: u8 = 7;
 pub const EV_ALIGN_MAX: u8 = 8;
+pub const EV_NOT_TYPE: u8 = 9;
+
+// Whether a `Reports` row of code c comes from lowering a written type (E0606, E0101
+// `not-type`): such a row is met each time that type is lowered, and is one diagnostic per span.
+pub fn from_lowering(c: u8) -> bool {
+    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE;
+}
 pub const LIT_INT: u32 = 0xffff_fff0;
 
 // The first failure of an evaluation that reports nothing, as a `Reports` row (`code` 0: none).

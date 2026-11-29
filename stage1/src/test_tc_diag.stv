@@ -421,3 +421,14 @@ test fn slice_alignment() {
     debug.assert(test_kit.has(ms, "slice alignment 9223372036854775808 is above the largest supported, 1048576\n"), "an `align_to` literal");
     debug.assert(d.len() == 5, "one E0606 per alignment, none for 16, 0x20, 2^20");
 }
+
+test fn not_a_type() {
+    let (d, _) = check("const N: usize = 3;\nstruct W<T> {\n    x: T,\n}\nfn h() {}\nfn a<const K: usize>(x: K) {}\nfn b(x: W<4>, y: W<{ N\n    + 1 }>, z: W<h>) {}\nfn c(s: &[u8]) {\n    let p: N = 1;\n    let q = s.align_to::<N>();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`K` is not a type\n"), "a const generic param");
+    debug.assert(test_kit.has(ms, "`4` is not a type\n"), "a literal for a type param");
+    debug.assert(test_kit.has(ms, "`{ N + 1` is not a type\n"), "a const-expr, spelled on one line up to its last child");
+    debug.assert(test_kit.has(ms, "`h` is not a type\n"), "a fn");
+    debug.assert(d.len() == 6, "one each, also a `let` type and a turbofish of the body");
+}
