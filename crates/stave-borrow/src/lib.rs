@@ -233,7 +233,7 @@ fn check_body(
             .and_then(|rc| icx.child(rc, NodeKind::From))
             .map(|n| icx.node_span(n));
         let from = clause.or(sig.ret_span);
-        let list: Vec<(u32, bool)> = sig.origins.iter().map(|o| (u32::from(o.param), o.copy)).collect();
+        let list: Vec<(u32, bool)> = sig.origins.iter().map(|o| (o.param, o.copy)).collect();
         match from {
             Some(s) => cfg::RetCheck::From(list, s, clause.is_some()),
             None => cfg::RetCheck::None,
@@ -244,12 +244,7 @@ fn check_body(
     let declared: Vec<cfg::Store> = sig
         .param_origins
         .iter()
-        .map(|o| cfg::Store {
-            target: u32::from(o.target),
-            source: u32::from(o.source),
-            copy: o.copy,
-            into_view: true,
-        })
+        .map(|o| cfg::Store { target: o.target, source: o.source, copy: o.copy, into_view: true })
         .collect();
     let t0 = Instant::now();
     let body = cfg::build_fn(icx, tb, &mut tys, tb.node, (&sig.params, sig.ret), ret, declared);

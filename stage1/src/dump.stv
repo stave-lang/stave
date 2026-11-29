@@ -684,17 +684,17 @@ fn decl_line(buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modul
             let ro = sg.rfrom.row(d);
             for j in 0..ro.len() {
                 if j > 0 { push_str(buf, ", "); }
-                if ro[j] >> 8 == 1 { push_str(buf, "copy "); }
-                text.push_u32(buf, ro[j] & 0xff);
+                if ro[j] >> 32 == 1 { push_str(buf, "copy "); }
+                text.push_u64(buf, ro[j] & 0xffff_ffffu64);
             }
             push_str(buf, "] pfrom[");
             let po = sg.pfrom.row(d);
             for j in 0..po.len() {
                 if j > 0 { push_str(buf, ", "); }
-                text.push_u32(buf, po[j] >> 16);
+                text.push_u64(buf, po[j] >> 33);
                 buf.push(60);
                 if po[j] & 1 == 1 { push_str(buf, "copy "); }
-                text.push_u32(buf, (po[j] >> 8) & 0xff);
+                text.push_u64(buf, (po[j] >> 1) & 0xffff_ffffu64);
             }
             buf.push(93);
         }

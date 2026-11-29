@@ -411,10 +411,12 @@ pub struct Sigs {
     pub feats: vec.Vec<u64>,
     pub deny: vec.Vec<u8>,
     pub params: ragged.Ragged<u32>,
-    // the `from` entries of the return (param | copy << 8), in source order; the parameter
-    // clauses' entries (target << 16 | source << 8 | copy), sorted, unique
-    pub rfrom: ragged.Ragged<u32>,
-    pub pfrom: ragged.Ragged<u32>,
+    // the `from` entries of the return (param | copy << 32), in source order; the parameter
+    // clauses' entries (target << 33 | source << 1 | copy), sorted, unique. A param index is
+    // stored whole (a clamped one names another param); it is below 2^30, every param taking
+    // at least four bytes of source.
+    pub rfrom: ragged.Ragged<u64>,
+    pub pfrom: ragged.Ragged<u64>,
     // impl: its trait ref (a row of `bounds`), NONE for an inherent impl or no trait
     pub trait_ref: vec.Vec<u32>,
     // per generic param row: its bounds (rows of `bounds`)
@@ -1328,17 +1330,19 @@ fn valid(c: u8, cp: bool) -> bool {
     return c != 4;
 }
 
+const NO_PARAM: u64 = 0xffff_ffff_ffff_ffffu64;
+
 // The param index of local binding row b among the param rows ps (a param or its `self`).
-fn param_index(tree: &ast.Ast, base: usize, ps: &[u32], b: usize) -> u32 {
+fn param_index(tree: &ast.Ast, base: usize, ps: &[u32], b: usize) -> u64 {
     for k in 0..ps.len() {
         let p = ps[k] as usize;
-        if p == b || child(tree, base, p, K_SELF_PARAM) == b as% u32 { return if k > 255 then 255u32 else k as% u32; }
+        if p == b || child(tree, base, p, K_SELF_PARAM) == b as% u32 { return k as u64; }
     }
-    return NONE;
+    return NO_PARAM;
 }
 
-// The `Origin` entries of a `From` row: (param index, copy) as `index | copy << 8`.
-fn origins(sg: &Sigs, tree: &ast.Ast, t: &lex.Tokens, it: u32, base: usize, f: usize, ps: &[u32], out: &mut vec.Vec<u32>, at: &mut vec.Vec<u32>) {
+// The `Origin` entries of a `From` row: (param index, copy) as `index | copy << 32`.
+fn origins(sg: &Sigs, tree: &ast.Ast, t: &lex.Tokens, it: u32, base: usize, f: usize, ps: &[u32], out: &mut vec.Vec<u64>, at: &mut vec.Vec<u32>) {
     out.clear();
     at.clear();
     let ks = tree.kids.row(f);
@@ -1351,7 +1355,7 @@ fn origins(sg: &Sigs, tree: &ast.Ast, t: &lex.Tokens, it: u32, base: usize, f: u
         if tk(t, if cp then a + 1 else a) == terminals.T_KW_SELF {
             for k in 0..ps.len() {
                 if child(tree, base, ps[k] as usize, K_SELF_PARAM) != NONE {
-                    out.push((if k > 255 then 255u32 else k as% u32) | (if cp then 0x100u32 else 0u32));
+                    out.push(k as u64 | (if cp then 1u64 << 32 else 0u64));
                     at.push(o as% u32);
                     break;
                 }
@@ -1362,8 +1366,8 @@ fn origins(sg: &Sigs, tree: &ast.Ast, t: &lex.Tokens, it: u32, base: usize, f: u
         if lo == hi || sg.cx.uses.tag.as_slice()[lo] != resolve.TAG_LOCAL { continue; }
         let b = base + sg.cx.uses.target.as_slice()[lo] as usize;
         let i = param_index(tree, base, ps, b);
-        if i != NONE {
-            out.push(i | (if cp then 0x100u32 else 0u32));
+        if i != NO_PARAM {
+            out.push(i | (if cp then 1u64 << 32 else 0u64));
             at.push(o as% u32);
         }
     }
@@ -1518,7 +1522,7 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
         ret_n = child(tree, base, g, K_TYPE);
     }
     let ret = if ret_n == NONE then sg.cx.tab.unit() else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, ret_n as usize, true, sc);
-    let mut ro = vec.Vec::<u32>.new();
+    let mut ro = vec.Vec::<u64>.new();
     let mut ro_at = vec.Vec::<u32>.new();
     if from_n != NONE { origins(sg, tree, t, it, base, from_n as usize, ps.as_slice(), &mut ro, &mut ro_at); }
     let nd = child(tree, base, g, K_NEEDS);
@@ -1547,8 +1551,8 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
     // E0520 E0521: a return `from` entry outside the origin table
     if stave_abi {
         for j in 0..ro.len() {
-            let src = ro.as_slice()[j] & 0xff;
-            let cp = ro.as_slice()[j] >> 8 == 1;
+            let src = ro.as_slice()[j] & 0xffff_ffffu64;
+            let cp = ro.as_slice()[j] >> 32 == 1;
             let pt = tys.as_slice()[src as usize];
             if valid(classify(&sg.cx, ds, pt, sc), cp) { continue; }
             let o = ro_at.as_slice()[j] as usize;
@@ -1559,8 +1563,8 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
     }
     // the parameters' `from` clauses: legal only on a `&mut` param of a view (any `&mut` in a
     // trait impl's method) of a Stave-ABI fn that is no kernel
-    let mut po = vec.Vec::<u32>.new();
-    let mut ent = vec.Vec::<u32>.new();
+    let mut po = vec.Vec::<u64>.new();
+    let mut ent = vec.Vec::<u64>.new();
     let mut ent_at = vec.Vec::<u32>.new();
     let par = ds.parent.as_slice()[d as usize];
     let mirrors = ds.kind.as_slice()[d as usize] == decls.DK_METHOD && par != NONE && sg.trait_ref.as_slice()[par as usize] != NONE;
@@ -1584,11 +1588,11 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
         let fr = child(tree, base, pf as usize, K_FROM);
         origins(sg, tree, t, it, base, if fr == NONE then pf as usize else fr as usize, ps.as_slice(), &mut ent, &mut ent_at);
         for e in 0..ent.len() {
-            let src = ent.as_slice()[e] & 0xff;
-            let cp = ent.as_slice()[e] >> 8 == 1;
+            let src = ent.as_slice()[e] & 0xffff_ffffu64;
+            let cp = ent.as_slice()[e] >> 32 == 1;
             let o = ent_at.as_slice()[e] as usize;
             let (lo, hi) = span_of(tree, t, cut, o);
-            if src == j as% u32 {
+            if src == j as u64 {
                 sg.rows.add(D_E0515, it, lo, hi, pname, NONE, ERR, sc);
                 continue;
             }
@@ -1598,11 +1602,11 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
                 sg.rows.add(if cp then D_E0521 else D_E0520, it, lo, hi, if cp then a + 1 else a, NONE, st2, sc);
                 continue;
             }
-            po.push(((j as% u32) << 16) | (src << 8) | (if cp then 1u32 else 0u32));
+            po.push((j as u64) << 33 | src << 1 | (if cp then 1u64 else 0u64));
         }
     }
     // sorted by (target, source, copy), unique
-    let mut sorted = vec.Vec::<u32>.new();
+    let mut sorted = vec.Vec::<u64>.new();
     for a in 0..po.len() {
         let v = po.as_slice()[a];
         let mut dup = false;
@@ -1742,8 +1746,8 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         feats: col.filled(n, 0u64),
         deny: col.filled(n, 0u8),
         params: ragged.Ragged::<u32>.new(),
-        rfrom: ragged.Ragged::<u32>.new(),
-        pfrom: ragged.Ragged::<u32>.new(),
+        rfrom: ragged.Ragged::<u64>.new(),
+        pfrom: ragged.Ragged::<u64>.new(),
         trait_ref: col.filled(n, NONE),
         gp_bounds: ragged.Ragged::<u32>.new(),
         b_trait: vec.Vec::<u32>.new(),
@@ -1904,6 +1908,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     }
     // 6. fn signatures, field types, variant payloads
     let empty = vec.Vec::<u32>.new();
+    let empty64 = vec.Vec::<u64>.new();
     for d in 0..n {
         let k = ds.kind.as_slice()[d];
         let g = decl_row(tree, ds, d);
@@ -1919,8 +1924,8 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
             if ds.flags.as_slice()[d] & decls.F_TUPLE != 0 && k == decls.DK_VARIANT { continue; }
         }
         sg.params.push_row(empty.as_slice());
-        sg.rfrom.push_row(empty.as_slice());
-        sg.pfrom.push_row(empty.as_slice());
+        sg.rfrom.push_row(empty64.as_slice());
+        sg.pfrom.push_row(empty64.as_slice());
     }
     // 7. names in fn types and dispatch arms, `from` clauses of closure params
     syntactic(&mut sg, tree, t, nm, cut);
@@ -1952,6 +1957,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
 fn field_or_variant(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: usize, g: u32) {
     let k = ds.kind.as_slice()[d];
     let empty = vec.Vec::<u32>.new();
+    let empty64 = vec.Vec::<u64>.new();
     let it = ds.item.as_slice()[d];
     let base = tree.item_node.as_slice()[it as usize] as usize;
     // the struct or enum whose params are in scope
@@ -1983,8 +1989,8 @@ fn field_or_variant(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.In
         }
         sg.sflags.as_mut_slice()[d] = SF_BUILT;
         sg.params.push_row(pl.as_slice());
-        sg.rfrom.push_row(empty.as_slice());
-        sg.pfrom.push_row(empty.as_slice());
+        sg.rfrom.push_row(empty64.as_slice());
+        sg.pfrom.push_row(empty64.as_slice());
     }
 }
 

@@ -1002,7 +1002,7 @@ impl<'a> FnCx<'a> {
         match res {
             Res::Generic(g) if g.is_const => {
                 let sig_np = self.cur_n_parent;
-                let idx = if g.level == 0 { g.index as u32 } else { sig_np + g.index as u32 };
+                let idx = if g.level == 0 { g.index } else { sig_np + g.index };
                 let ct = self.cur_generic_const_ty(idx);
                 match self.args.get(idx as usize) {
                     Some(GArg::Const(ConstArg::Value(v))) => {

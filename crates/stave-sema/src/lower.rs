@@ -1353,12 +1353,8 @@ fn assemble(
                 (Job::Inst(key), None) => match sigs.fn_sig(key.decl) {
                     Some(s) => stave_ir::Clauses {
                         kind: stave_ir::ClauseKind::Item,
-                        result: s.origins.iter().map(|o| (u32::from(o.param), o.copy)).collect(),
-                        params: s
-                            .param_origins
-                            .iter()
-                            .map(|p| (u32::from(p.target), u32::from(p.source), p.copy))
-                            .collect(),
+                        result: s.origins.iter().map(|o| (o.param, o.copy)).collect(),
+                        params: s.param_origins.iter().map(|p| (p.target, p.source, p.copy)).collect(),
                     },
                     None => stave_ir::Clauses::default(),
                 },

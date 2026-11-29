@@ -80,7 +80,7 @@ pub struct BindingRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GenericRef {
     pub node: u32,
-    pub index: u16,
+    pub index: u32,
     pub level: u8,
     pub is_const: bool,
 }

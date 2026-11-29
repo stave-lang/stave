@@ -3974,7 +3974,7 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn sig_stores(&mut self, sig: &stave_sema::sigs::FnSig, ops: &[Operand]) -> Vec<Store> {
         let mut out = Vec::new();
         for o in &sig.param_origins {
-            let (target, source) = (u32::from(o.target), u32::from(o.source));
+            let (target, source) = (o.target, o.source);
             let (Some(t), Some(s)) = (ops.get(target as usize), ops.get(source as usize)) else { continue };
             if t.kind == OpKind::Const || s.kind == OpKind::Const {
                 continue;

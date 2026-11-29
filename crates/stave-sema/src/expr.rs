@@ -1663,7 +1663,7 @@ impl<'a> Ck<'a> {
                 None => St::Err,
             },
             Res::Generic(g) => {
-                let idx = if g.level == 0 { g.index as u32 } else { self.n_parent + g.index as u32 };
+                let idx = if g.level == 0 { g.index } else { self.n_parent + g.index };
                 if g.is_const {
                     let t = self.genv().get(idx as usize).map_or(ids::ERROR, |p| p.const_ty);
                     St::Val(Ty::T(t))

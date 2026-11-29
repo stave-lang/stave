@@ -302,7 +302,7 @@ fn const_param_path(te: &TyEnv<'_>, n: u32) -> Option<u32> {
     let u = icx.uses(n).first()?;
     match u.res {
         Res::Generic(g) if g.is_const && icx.primary_end(n) == icx.a(n) => {
-            Some(if g.level == 0 { g.index as u32 } else { te.n_parent + g.index as u32 })
+            Some(if g.level == 0 { g.index } else { te.n_parent + g.index })
         }
         _ => None,
     }
