@@ -1,0 +1,97 @@
+//~ CHECK-ONLY
+// A Vec element is a place found through the Vec's `ptr` and `len`. The index operand and the
+// right side of an assignment may read the Vec and may reach its elements, also by `&mut` (an
+// element write changes neither word); two Vec fields of one struct are disjoint; a borrow that
+// is no longer used does not conflict. A Vec of references takes `v[i] = &x` as an array of
+// references does, and through `&mut` when the fn declares the store.
+import std.string;
+import std.vec;
+
+struct Two {
+    pub a: vec.Vec<u32>,
+    pub b: vec.Vec<u32>,
+    pub n: u32,
+}
+
+impl Two {
+    fn get(&self, k: usize) -> u32 {
+        return self.a[k];
+    }
+
+    fn put(&mut self, k: usize) {
+        self.b[k] = self.get(k);
+        self.a[self.a.len() - 1] = self.b[k] + self.n;
+        self.a[k] += self.b[k];
+    }
+}
+
+fn set(r: &mut u32) -> u32 {
+    *r = 7;
+    return 1;
+}
+
+fn sum(v: &vec.Vec<u32>) -> u32 {
+    let mut s = 0u32;
+    for i in 0..v.len() {
+        s = s + v[i];
+    }
+    return s;
+}
+
+fn reads(v: &mut vec.Vec<u32>) {
+    v[0] = v[1] + 1;
+    v[0] += v[0];
+    v[v.len() - 1] = 7;
+    v[v[0] as usize] = 1;
+    v[0] = sum(v);
+    v[0] = set(&mut v[1]);
+    v[set(&mut v[1]) as usize] = 2;
+}
+
+fn disjoint_fields(t: &mut Two) -> u32 {
+    let x = &mut t.a[0];
+    let y = &t.b[0];
+    *x = *y;
+    t.a[0] = set(&mut t.b[0]);
+    return t.n;
+}
+
+fn nested_rows(rows: &mut vec.Vec<vec.Vec<u32>>) {
+    rows[0][0] = set(&mut rows[0][1]);
+    rows[1].push(rows[0][0]);
+}
+
+fn ended_borrows(v: &mut vec.Vec<u32>) -> u32 {
+    let r = &v[0];
+    let x = *r;
+    v.push(x);
+    let m = &mut v[0..1];
+    m[0] = 2;
+    v.clear();
+    return x;
+}
+
+fn strings(names: &mut vec.Vec<string.String>) -> usize {
+    names[0] = string.String.from_str("a");
+    names[1].push_str("b");
+    let first = &names[0];
+    return first.len() + names[1].len();
+}
+
+fn views() -> u32 {
+    let a: u32 = 1;
+    let b: u32 = 2;
+    let mut v: vec.Vec<&u32> = vec.Vec::<&u32>.new();
+    v.push(&a);
+    v[0] = &b;
+    let r: &u32 = v[0];
+    return *r + *v[0];
+}
+
+fn view_param(p: &mut vec.Vec<&u32> from x, x: &u32) {
+    p[0] = x;
+}
+
+fn main() -> i32 {
+    return 0;
+}

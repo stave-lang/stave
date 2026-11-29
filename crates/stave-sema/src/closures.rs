@@ -448,7 +448,16 @@ fn chain_reads<I: Interner + ?Sized>(cx: &UseCx<'_, '_, I>, n: u32, head: u32) -
             }
             p += 2;
         } else if t == Term::LBracket as u8 {
-            if !matches!(tb.target(p), Some(Target::Index { .. } | Target::Slice { .. })) {
+            let place = matches!(
+                tb.target(p),
+                Some(
+                    Target::Index { .. }
+                        | Target::Slice { .. }
+                        | Target::VecIndex { .. }
+                        | Target::VecSlice { .. }
+                )
+            );
+            if !place {
                 return Chain::Mut(at);
             }
             p = icx.close(p) + 1;
@@ -532,7 +541,12 @@ fn for_reads<I: Interner + ?Sized>(cx: &UseCx<'_, '_, I>, f: u32, n: u32) -> Opt
     }
     // the loop's kind, as the type checker decided it (crate::loops)
     match tb.for_kind(f) {
-        Some(ForKind::Range | ForKind::Array | ForKind::Seq { mutable: false }) => None,
+        Some(
+            ForKind::Range
+            | ForKind::Array
+            | ForKind::Seq { mutable: false }
+            | ForKind::VecSeq { mutable: false },
+        ) => None,
         // `&mut` elements, an iterator (`next(&mut self)`), or no source
         _ => at,
     }

@@ -1,7 +1,7 @@
 //~ CHECK-ONLY
 // A range in index brackets slices an array or slice: `&xs[a..b]` is `&[T]`, `&mut xs[a..b]`
-// is `&mut [T]`. Both ends are `usize` (E0201); only arrays and slices are indexed (E0206); a
-// range held in a local is not an index (E0201).
+// is `&mut [T]`. Both ends are `usize` (E0201); only arrays, slices, and `vec.Vec` are indexed
+// (E0206); a range held in a local is not an index (E0201).
 import std.vec;
 
 fn ok(xs: &[u8], a: [u8; 4], m: &mut [u8], v: &vec.Vec<u8>) -> usize {
@@ -17,8 +17,8 @@ fn bad_end(xs: &[u8], n: u32) -> usize {
     return xs[0..n].len(); //~ ERROR E0201
 }
 
-fn bad_operand(v: vec.Vec<u8>) -> usize {
-    let r = v[0..1]; //~ ERROR E0206
+fn bad_operand(v: &str) -> usize {
+    let r = &v[0..1]; //~ ERROR E0206
     return 0;
 }
 

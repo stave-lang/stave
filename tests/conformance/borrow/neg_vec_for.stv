@@ -1,0 +1,68 @@
+//~ CHECK-ONLY
+// A `for` over a reference to a `vec.Vec` reads the Vec's `ptr` and `len` once, at its head, and
+// holds the Vec to the loop's end: the body may not grow, clear, or replace it, or write an
+// element of it past the loop's own binding (E0501). A `&` source gives `&T` elements (E0503 to
+// write one), and an element reference may not outlive the Vec it points into.
+import std.vec;
+
+fn grows(v: &mut vec.Vec<u32>) {
+    for x in &*v {
+        v.push(*x); //~ ERROR E0501
+    }
+}
+
+fn grows_local() {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1);
+    for x in &v {
+        v.push(*x); //~ ERROR E0501
+    }
+}
+
+fn clears_under_mut() {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1);
+    for x in &mut v {
+        // the receiver is reserved (`&`), then borrowed `&mut`: each meets the loop's `&mut`
+        v.clear(); //~ ERROR E0501
+        //~^ ERROR E0501
+        *x = 1;
+    }
+}
+
+fn replaces(v: &mut vec.Vec<u32>) {
+    for x in v {
+        *v = vec.Vec::<u32>.new(); //~ ERROR E0501
+        *x = 1;
+    }
+}
+
+fn indexes_under_mut(v: &mut vec.Vec<u32>) {
+    for x in &mut *v {
+        v[0] = 1; //~ ERROR E0501
+        *x = 2;
+    }
+}
+
+fn writes_shared(v: &vec.Vec<u32>) {
+    for x in v {
+        *x = 1; //~ ERROR E0503
+    }
+}
+
+fn escapes() -> u32 {
+    let first = 0u32;
+    let mut keep = &first;
+    {
+        let mut v = vec.Vec::<u32>.new();
+        v.push(1);
+        for x in &v {
+            keep = x;
+        }
+    } //~ ERROR E0501
+    return *keep;
+}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -274,6 +274,8 @@ fn held_values<I: Interner + ?Sized>(
             | Target::Column { .. }
             | Target::Index { .. }
             | Target::Slice { .. }
+            | Target::VecIndex { .. }
+            | Target::VecSlice { .. }
             | Target::Global { .. }
             | Target::SoaRow { .. }
             | Target::TypeQuery { .. }

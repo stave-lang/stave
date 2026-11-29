@@ -2531,10 +2531,21 @@ impl<'a> Ck<'a> {
                 self.target(tok, Target::Index { derefs });
                 elem
             }
+            // the one indexed type that is no array or slice: the element type is its argument
+            TypeKind::Adt { def, args } if def.is_some() && def == self.sigs.lang.vec => {
+                let Some(GArg::Type(elem)) = args.first().copied() else { return ids::ERROR };
+                if range.is_some() {
+                    self.target(tok, Target::VecSlice { derefs });
+                    self.tys.intern(TypeKind::Slice { elem, align: 0 })
+                } else {
+                    self.target(tok, Target::VecIndex { derefs });
+                    elem
+                }
+            }
             _ => {
                 let d = mk(
                     "E0206",
-                    None,
+                    Some("index"),
                     &[("op", "[]"), ("type", &self.show(base))],
                     self.icx.tok_span(tok),
                     &[],
@@ -4230,7 +4241,7 @@ impl<'a> Ck<'a> {
         };
         let it = self.expr(iter, it_hint);
         let it = self.force(it);
-        let src = crate::loops::for_source(&self.tys, it);
+        let src = crate::loops::for_source(&self.tys, it, self.sigs.lang.vec);
         let chunk = bt_pre.is_some_and(|b| {
             let v = match self.tys.kind(b) {
                 TypeKind::Ref { inner, .. } => *inner,
@@ -4255,6 +4266,7 @@ impl<'a> Ck<'a> {
                         .is_some_and(|b| matches!(self.tys.kind(b), TypeKind::Ref { mutable: true, .. }));
                     Some(if mut_binding { "mut-binding" } else { "" })
                 }
+                ForSource::VecValue => Some("vec-value"),
                 ForSource::SharedIter if self.has_as_slice(it) => Some("as-slice"),
                 ForSource::SharedIter => Some("shared-iter"),
                 ForSource::RefRef => Some("ref-ref"),
@@ -4284,6 +4296,7 @@ impl<'a> Ck<'a> {
                     _ => (Some(elem), None),
                 }
             }
+            (ForSource::VecSeq { elem, .. }, _) => (Some(elem), None),
             _ => (None, None),
         };
         let elem_t = if let Some(b) = bt_pre {
@@ -4305,7 +4318,10 @@ impl<'a> Ck<'a> {
                 };
                 if tail.is_none()
                     && !multiple
-                    && matches!(src, ForSource::Array { .. } | ForSource::Seq { .. })
+                    && matches!(
+                        src,
+                        ForSource::Array { .. } | ForSource::Seq { .. } | ForSource::VecSeq { .. }
+                    )
                 {
                     let tn = self.show(it);
                     let d = mk("E0601", None, &[("type", &tn)], icx.node_span(iter), &[]);
@@ -4316,7 +4332,7 @@ impl<'a> Ck<'a> {
                     let text = icx.node_spelled(iter);
                     let at = icx.node_span(iter);
                     match src {
-                        ForSource::Seq { mutable: false, .. } => {
+                        ForSource::Seq { mutable: false, .. } | ForSource::VecSeq { mutable: false, .. } => {
                             let d = mk("E0503", Some("shared-ref"), &[("place", &text)], at, &[]);
                             self.report(d);
                         }
@@ -4400,10 +4416,12 @@ impl<'a> Ck<'a> {
         if it == ids::ERROR || self.tys.has_error(it) {
             return ids::ERROR;
         }
-        let src = crate::loops::for_source(&self.tys, it);
+        let src = crate::loops::for_source(&self.tys, it, self.sigs.lang.vec);
         match src {
             ForSource::Range { elem } | ForSource::Array { elem } => return elem,
-            ForSource::Seq { mutable, elem } => return self.tys.mk_ref(mutable, elem),
+            ForSource::Seq { mutable, elem } | ForSource::VecSeq { mutable, elem } => {
+                return self.tys.mk_ref(mutable, elem);
+            }
             ForSource::Iter | ForSource::IterMut { .. } => {}
             // reported by `for_stmt`
             _ => return ids::ERROR,

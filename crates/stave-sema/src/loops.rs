@@ -18,12 +18,11 @@ use stave_syntax::{NodeKind, Term};
 use crate::decls::{DeclFlags, DeclKind};
 use crate::ids::{BindingRef, DeclId};
 use crate::itemcx::{Brackets, ItemCx};
-use crate::known::builtin_module;
 use crate::lanecheck::LaneVerdict;
 use crate::resolve::{Res, TypeHead, Use};
 use crate::traits::{Adjust, MethodRef};
 use crate::typeck::{Coercion, Target, Typeck, TypedBody};
-use crate::types::{Interner, TypeId, TypeKind};
+use crate::types::{GArg, Interner, TypeId, TypeKind};
 use crate::{File, Program};
 
 /// What a `for` loop does with a source of a given type.
@@ -37,6 +36,11 @@ pub enum ForSource {
     SlicePlace,
     /// `&[T]`, `&mut [T]`, `&[T; N]`, `&mut [T; N]`: element `i` of `*s` borrowed per iteration.
     Seq { mutable: bool, elem: TypeId },
+    /// `&vec.Vec<T>`, `&mut vec.Vec<T>`: element `i` of the Vec's `[T]`, read once at the head,
+    /// borrowed per iteration.
+    VecSeq { mutable: bool, elem: TypeId },
+    /// A `vec.Vec<T>` by value: no source (E0219 `vec-value`).
+    VecValue,
     /// An iterator value (a struct, enum, or generic type: `next(&mut self)` must exist): moved
     /// into the loop, which owns it.
     Iter,
@@ -66,6 +70,7 @@ impl ForSource {
             ForSource::Range { .. } => Some(ForKind::Range),
             ForSource::Array { .. } => Some(ForKind::Array),
             ForSource::Seq { mutable, .. } => Some(ForKind::Seq { mutable }),
+            ForSource::VecSeq { mutable, .. } => Some(ForKind::VecSeq { mutable }),
             ForSource::Iter => Some(ForKind::Iter),
             ForSource::IterMut { .. } => Some(ForKind::IterMut),
             _ => None,
@@ -77,21 +82,26 @@ impl ForSource {
 /// definition ([`for_source`]) and stored with the body
 /// ([`crate::typeck::TypedBody::for_kind`]): the borrow checker, the capture analysis, and the
 /// lowering of every instance read it, never an instance type. An iterator kind calls the `next`
-/// the type checker resolved (for a generic source: the bound's).
+/// the type checker resolved (for a generic source: the bound's). `VecSeq` is a reference to a
+/// `std.vec.Vec`: the loop reads the Vec's `ptr` and `len` once, at its head, and iterates that
+/// `[T]` as `Seq` does a slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForKind {
     Range,
     Array,
     Seq { mutable: bool },
+    VecSeq { mutable: bool },
     Iter,
     IterMut,
 }
 
-/// The kind of a `for` source of type `t` in `tys`.
-pub fn for_source<I: Interner + ?Sized>(tys: &I, t: TypeId) -> ForSource {
+/// The kind of a `for` source of type `t` in `tys`; `vec`: `std.vec.Vec` (`NONE` when the
+/// program has none).
+pub fn for_source<I: Interner + ?Sized>(tys: &I, t: TypeId, vec: DeclId) -> ForSource {
     if t.is_none() || tys.is_error_ty(t) {
         return ForSource::Error;
     }
+    let is_vec = |d: DeclId| vec.is_some() && d == vec;
     match tys.kind(t) {
         // a counted loop steps an integer; a range of `char` (or of any other type) is none
         TypeKind::Range { elem, .. } if matches!(tys.kind(*elem), TypeKind::Int { .. }) => {
@@ -100,11 +110,16 @@ pub fn for_source<I: Interner + ?Sized>(tys: &I, t: TypeId) -> ForSource {
         TypeKind::Range { elem, .. } if elem.is_none() || tys.is_error_ty(*elem) => ForSource::Error,
         TypeKind::Array { elem, .. } => ForSource::Array { elem: *elem },
         TypeKind::Slice { .. } => ForSource::SlicePlace,
+        TypeKind::Adt { def, .. } if is_vec(*def) => ForSource::VecValue,
         TypeKind::Adt { .. } | TypeKind::Param(_) => ForSource::Iter,
         TypeKind::Ref { mutable, inner } => match tys.kind(*inner) {
             TypeKind::Array { elem, .. } | TypeKind::Slice { elem, .. } => {
                 ForSource::Seq { mutable: *mutable, elem: *elem }
             }
+            TypeKind::Adt { def, args } if is_vec(*def) => match args.first() {
+                Some(GArg::Type(elem)) => ForSource::VecSeq { mutable: *mutable, elem: *elem },
+                _ => ForSource::Error,
+            },
             TypeKind::Ref { .. } => ForSource::RefRef,
             TypeKind::Adt { .. } | TypeKind::Param(_) if *mutable => ForSource::IterMut { inner: *inner },
             TypeKind::Adt { .. } | TypeKind::Param(_) => ForSource::SharedIter,
@@ -140,7 +155,7 @@ impl LoopForm {
         }
         match kind {
             ForKind::Range => LoopForm::Range,
-            ForKind::Array | ForKind::Seq { .. } => LoopForm::Element,
+            ForKind::Array | ForKind::Seq { .. } | ForKind::VecSeq { .. } => LoopForm::Element,
             ForKind::Iter | ForKind::IterMut => LoopForm::Iter,
         }
     }
@@ -249,8 +264,7 @@ fn slice_views(prog: &Program) -> Vec<DeclId> {
 /// The inherent method `name` of `std.vec.Vec`, found by identity.
 fn vec_method(prog: &Program, name: &str) -> Option<DeclId> {
     let sym = |s: &str| prog.strings.lookup(s);
-    let vec = builtin_module(&prog.modules, &prog.packages, &prog.strings, "std.vec")
-        .and_then(|m| prog.module_item(m, sym("Vec")?))?;
+    let vec = prog.known.decl(stave_ir::Known::Vec)?;
     prog.methods.inherent.get(&(TypeHead::Adt(vec), sym(name)?))?.first().copied()
 }
 

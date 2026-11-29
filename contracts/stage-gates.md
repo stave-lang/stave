@@ -260,6 +260,7 @@ Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in 
     L<reserved> L<active>`, `read OPND`, `drop PLACE`, `dead l<j>`, `return OPND`.
     PLACE: `l<j>` then per projection `.*` `.*m` `.*r` (deref of `&`, `&mut`, raw), `.f<i>`
     (field), `.v<v>:<i>` (field i of variant v), `.[]` (an element), `.c<i>` (an SoA column),
+    `.e` (the elements of a `vec.Vec`),
     then `:t<j>` (`:-`: no type), the place's type, when it has a projection or a type other
     than its local's: the checks read it (a drop or a write through a dereference of a type
     whose drop reaches references accesses what it reaches).

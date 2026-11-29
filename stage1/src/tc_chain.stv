@@ -1896,19 +1896,27 @@ impl tc_rows.Typeck {
         return tab.key(types.TK_RANGE, us, if incl then 1u32 else 0u32);
     }
 
-    // `base[e]`: an element of an array or slice (through references), a slice place for a range.
+    // `base[e]`: an element of an array, slice, or `std.vec.Vec` (through references), a slice
+    // place for a range.
     fn index_value(&mut self, tab: &mut types.Table, tree: &ast.Ast, base: u32, e: usize) -> u32 {
         if base == UNK { return UNK; }
         if base == NONE { return self.err(); }
         let inner = peel_refs(tab, base);
         let tag = tab.tag_of(inner);
-        if tag != types.TK_ARRAY && tag != types.TK_SLICE {
+        let mut elem = NONE;
+        if tag == types.TK_ARRAY || tag == types.TK_SLICE {
+            elem = tab.a_of(inner);
+        } else if tag == types.TK_ADT && self.vec_item != NONE && tab.a_of(inner) == self.vec_item {
+            // the element type is the Vec's argument
+            let xs = tab.x(inner);
+            if xs.len() != 3 || xs[0] != types.GA_TYPE { return UNK; }
+            elem = xs[1];
+        } else {
             // E0206 `[]` at the `[`
             let at = tree.tok.as_slice()[e] - 1;
             self.report_span(206, tc_rows.C_INDEX, at, at, NONE, base, NONE, NONE);
             return UNK;
         }
-        let elem = tab.a_of(inner);
         if kind(tree, e) == K_RANGE { return tab.key(types.TK_SLICE, elem, 0); }
         return elem;
     }

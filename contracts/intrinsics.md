@@ -335,6 +335,9 @@ list):
   fields), unsafe `soa_read::<T>(base: *const u8, cap: usize, i: usize) -> T` and
   `soa_write::<T>(base: *mut u8, cap: usize, i: usize, x: T)` move row `i` between a T and
   columns of that layout (one load or store per field; a non-struct T is one column);
+- `std.vec.Vec<T>` with fields `ptr: *mut T`, `len: usize`: `v[i]` and `v[a..b]` are places in
+  the `[T]` of the first `len` slots of `ptr`, read by the compiler where the index step is
+  evaluated (in `std.vec` too);
 - language items of std: the prelude module `std.core` and its
   traits `Copy`, `Send`, `Sync`, `Drop`, `Display`, `Write`, and the operator traits (`Add` …
   `Not`); `std.string.String` (f-string values, the `String` → `str` deref through

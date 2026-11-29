@@ -1,0 +1,61 @@
+//~ CHECK-ONLY
+// `v[i]` on a `std.vec.Vec<T>` is a place of type `T`, `v[a..b]` / `v[a..=b]` a `[T]` place,
+// through any `&` / `&mut` and on every base a slice index takes: a local, a field, a call
+// result, `*r`, an element of a Vec of Vecs, a generic element type. The index is `usize`.
+import std.string;
+import std.vec;
+
+struct Tally {
+    counts: vec.Vec<u32>,
+    seen: u32,
+}
+
+impl Tally {
+    fn add(&mut self, k: usize) {
+        self.counts[k] += 1;
+        self.counts[self.counts.len() - 1] = 0;
+        self.seen = self.counts[k];
+    }
+}
+
+fn mk() -> vec.Vec<u32> {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(4);
+    return v;
+}
+
+fn total(v: &vec.Vec<u32>) -> u32 {
+    let mut s = 0u32;
+    for i in 0..v.len() {
+        s = s + v[i];
+    }
+    let part: &[u32] = &v[1..3];
+    let incl: &[u32] = &v[0..=1];
+    let n: usize = v[0..2].len();
+    return s + part[0] + incl[1] + v[1..3][0] + (n as% u32);
+}
+
+fn through(r: &mut vec.Vec<u32>) -> u32 {
+    r[0] = 1;
+    (*r)[1] = r[0] + 1;
+    let m: &mut [u32] = &mut r[0..1];
+    m[0] = 2;
+    let e: &mut u32 = &mut r[0];
+    *e = 3;
+    return mk()[0];
+}
+
+fn nested(rows: &mut vec.Vec<vec.Vec<u32>>, names: &vec.Vec<string.String>) -> usize {
+    rows[0][1] = 1;
+    rows[1].push(rows[0][0]);
+    let n: &string.String = &names[0];
+    return n.len() + names[1].len();
+}
+
+fn generic<T: Copy>(v: &vec.Vec<T>, i: usize) -> T {
+    return v[i];
+}
+
+fn main() -> i32 {
+    return 0;
+}

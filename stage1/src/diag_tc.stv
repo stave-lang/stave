@@ -228,7 +228,7 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             if get_mut != NONE { d.arg("get_mut", nm.tab.text(ds.name.as_slice()[get_mut as usize] as usize)); }
         } else if code == 206 {
             let pat = case == tc_rows.C_PATTERN || case == tc_rows.C_PATTERN_STR;
-            d.begin(206, if case == tc_rows.C_REF_OPERAND then "ref-operand" else if case == tc_rows.C_PATTERN then "pattern" else if case == tc_rows.C_PATTERN_STR then "pattern-str" else "");
+            d.begin(206, if case == tc_rows.C_REF_OPERAND then "ref-operand" else if case == tc_rows.C_PATTERN then "pattern" else if case == tc_rows.C_PATTERN_STR then "pattern-str" else if case == tc_rows.C_INDEX then "index" else "");
             if pat {
                 d.arg("op", mem.str_bytes("=="));
             } else if case == tc_rows.C_INDEX {

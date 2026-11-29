@@ -1,0 +1,48 @@
+//~ CHECK-ONLY
+// Only arrays, slices, and `std.vec.Vec` have an index (E0206 case `index`): not a `String`, a
+// `str`, a `soa.Soa` (its columns are indexed), or a user type that holds a Vec. A Vec index is
+// `usize`, a range in the brackets has `usize` ends, and the element has the Vec's element type
+// (E0201).
+import std.soa;
+import std.string;
+import std.vec;
+
+struct P {
+    pub x: u32,
+}
+
+struct Bag {
+    pub items: vec.Vec<u32>,
+}
+
+fn string_index(s: &string.String) -> u8 {
+    return s[0]; //~ ERROR E0206
+}
+
+fn str_index(s: &str) -> u8 {
+    return s[0]; //~ ERROR E0206
+}
+
+fn soa_index(ps: &soa.Soa<P>) -> u32 {
+    return ps[0].x; //~ ERROR E0206
+}
+
+fn user_index(b: &Bag) -> u32 {
+    return b[0]; //~ ERROR E0206
+}
+
+fn bad_index(v: &vec.Vec<u32>, i: u32) -> u32 {
+    return v[i]; //~ ERROR E0201
+}
+
+fn bad_range(v: &vec.Vec<u32>, n: u32) -> usize {
+    return v[0..n].len(); //~ ERROR E0201
+}
+
+fn elem_type(v: &vec.Vec<u32>) -> u64 {
+    return v[0]; //~ ERROR E0201
+}
+
+fn main() -> i32 {
+    return 0;
+}

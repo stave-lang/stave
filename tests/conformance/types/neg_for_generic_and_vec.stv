@@ -1,7 +1,8 @@
 //~ CHECK-ONLY
 // A generic source is an iterator only through a bound that gives `next`: without one it is
-// E0219 `not-source` at the definition, whatever the instances. A `vec.Vec` is no iterator:
-// E0219 `as-slice` (iterate `.as_slice()` / `.as_mut_slice()`).
+// E0219 `not-source` at the definition, whatever the instances. A reference to a `vec.Vec` is a
+// source (its elements, `&T` or `&mut T`); a `vec.Vec` by value is none (E0219 `vec-value`:
+// iterate `&v` / `&mut v`), nor is a reference to a reference to one (E0219 `ref-ref`).
 import std.vec;
 
 fn unbounded<T>(t: T) {
@@ -18,14 +19,15 @@ fn vecs(v: vec.Vec<u32>, r: &vec.Vec<u32>, m: &mut vec.Vec<u32>) -> u32 {
     let mut s: u32 = 0;
     for x in v { //~ ERROR E0219
     }
-    for x in r { //~ ERROR E0219
+    for x in &r { //~ ERROR E0219
     }
-    for x in m { //~ ERROR E0219
+    for x in r {
+        s = s + *x;
     }
     for x in r.as_slice() {
         s = s + *x;
     }
-    for x in m.as_mut_slice() {
+    for x in m {
         *x = 0;
     }
     return s;

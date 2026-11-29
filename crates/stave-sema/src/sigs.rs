@@ -239,6 +239,9 @@ pub struct LangItems {
     /// `std.soa.Soa<T>` (fixed path): its fields, outside `std.soa`, are the columns of T, one per
     /// field of the struct T (crate::expr `field_of`).
     pub soa: DeclId,
+    /// `std.vec.Vec<T>` (fixed path): `v[i]` and `v[a..b]` are places in the `[T]` its fields `ptr`
+    /// and `len` name (crate::expr `index`), and a reference to it is a `for` source.
+    pub vec: DeclId,
     /// Operator traits by name (`Add`, `WrapAdd`, ...).
     pub ops: FxHashMap<&'static str, DeclId>,
     /// The constructors a const-expr may call (fixed paths): `new` of `std.cell.UnsafeCell`,
@@ -290,6 +293,7 @@ impl Default for LangItems {
             write: DeclId::NONE,
             unsafe_cell: DeclId::NONE,
             soa: DeclId::NONE,
+            vec: DeclId::NONE,
             ops: FxHashMap::default(),
             const_ctors: Vec::new(),
             locks: LockItems::default(),
@@ -1311,6 +1315,7 @@ impl<'p> SigBuilder<'p> {
         self.lang.string = find(Known::String);
         self.lang.unsafe_cell = find(Known::UnsafeCell);
         self.lang.soa = find(Known::Soa);
+        self.lang.vec = find(Known::Vec);
         for k in stave_ir::known::OP_TRAITS {
             if let Some(d) = known.decl(k) {
                 self.lang.ops.insert(k.name(), d);

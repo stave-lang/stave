@@ -1,0 +1,14 @@
+//~ CHECK-ONLY
+// `v[i]` in `for i in 0..v.len()` on a `&vec.Vec` param keeps no bounds check: the Vec's `len`
+// behind a `&` param reads the same at the loop head and at the index. So the fn cannot trap.
+import std.vec;
+
+fn total(v: &vec.Vec<u32>) -> u32 without(trap) {
+    let mut s = 0u32;
+    for i in 0..v.len() {
+        s = s +% v[i];
+    }
+    return s;
+}
+
+fn main() {}

@@ -252,15 +252,31 @@ Operator traits), so `e` may use `p` and may change it: `c += set(&mut c, 4)` ad
 of `c`.
 Evaluating a place also reads what its path goes through: each reference it dereferences
 (`r.f`, `*r`, `v[i]` with `v: &mut [T]`) and the `ptr`, `len`, `cap` of each Soa whose column it
-takes (`ps.x[i]`); the place is then reached through the words read. From that read to the use
+takes (`ps.x[i]`), and the `ptr` and `len` of each `vec.Vec` it indexes (`v[i]`, `v[a..b]`); the
+place is then reached through the words read. From that read to the use
 of the place, a later operand of it (the right side of its assignment, `=` or `op=`, or a later
 index or range of the place) may not change those words: assigning, `&mut`-borrowing, moving,
-or dropping the reference or Soa, or a place that holds it, is E0501 case `place`
-(`ps.x[0] = grow(&mut ps)`, `ps.x[grow(&mut ps)]`, `r.a = retarget(&mut r)`, `self.out[i] =
+or dropping the reference, Soa, or Vec, or a place that holds it, is E0501 case `place`
+(`ps.x[0] = grow(&mut ps)`, `ps.x[grow(&mut ps)]`, `v[0] = grow(&mut v)`, `v[grow(&mut v)]`,
+`r.a = retarget(&mut r)`, `self.out[i] =
 self.next()` with `out: &mut [u8]` a field and `next` a `&mut self` method). Reading them, and
 any access through them, is fine: `self.n = self.next()`, `*r = f(&mut *r)`, `ps.x[0] =
-f(&mut ps.y)`, `ps.x[0] = ps.len() as% u32`. The fix computes the operand first: `let v =
+f(&mut ps.y)`, `ps.x[0] = ps.len() as% u32`, `v[v.len() - 1] = v[0] + 1`, `v[0] =
+f(&mut v[1])`. The fix computes the operand first: `let v =
 grow(&mut ps); ps.x[0] = v;`.
+
+An index on a `std.vec.Vec<T>` (through any `&` / `&mut`, on any base a slice index takes) is a
+step of the place, not a call: the step reads `ptr` and `len`, then the index or range operand
+is evaluated, then the `Bounds` test runs against the `len` read. The elements are part of the
+Vec value: a borrow of `v[i]` or `v[a..b]` conflicts with a `&mut` use, move, drop, or assignment
+of `v` (`let r = &v[0]; v.push(1);` with `r` used later = E0501) and with a borrow of any
+element of the other kind; the element is writable when the Vec place is (behind `&`: E0503);
+a non-Copy element is never moved out (E0504), and `v[i] = x` drops the old element, then
+writes. A Vec whose elements hold borrows takes `v[i] = &x` as an array of references does: the
+Vec holds the borrow from then on, as after `push`; a write through the result of `get_mut` or
+`as_mut_slice` stores into the Vec too.
+No other type has an index: `[]` on a `String`, `str`, `soa.Soa`, or user type is E0206 case
+`index`.
 
 ## §3 Whole moves and destructuring patterns
 
@@ -616,6 +632,8 @@ resolved `next`), never the instance type. The list is closed: a type not listed
 |---|---|---|
 | a range `a..b`, `a..=b` | the values | E0219 `not-source` |
 | `&a`, `&mut a`, a `&[T]` / `&mut [T]` / `&[T; N]` value | element `i` of `*s` borrowed per iteration: `&T` / `&mut T` | the chunks of `*s`; `&mut v` needs a `&mut` source (E0503 over `&`) |
+| `&v`, `&mut v` of a `vec.Vec<T>`, a `&vec.Vec<T>` / `&mut vec.Vec<T>` value | the Vec's `ptr` and `len` are read once, at the head; element `i` of that `[T]` borrowed per iteration: `&T` / `&mut T`. The Vec is borrowed for the whole loop: growing, clearing, or replacing it in the body is E0501 | the chunks of that `[T]`; `&mut v` needs a `&mut` source (E0503 over `&`) |
+| a `vec.Vec` by value | E0219 `vec-value`: write `&v` / `&mut v` | E0219 `vec-value` |
 | an array value (a temporary: a call, a literal, a const, a value `if` / `match`, a cast) | the loop's temporary: each element is moved out to its iteration, the ones not reached are dropped right after the loop on every path out (end, `break`, `return`, `?`) | the temporary, read only (`&mut v`: E0219 `mut-chunk`) |
 | an iterator value or place (`it`, `mk()`, `s.it`: a type with `next(&mut self)`) | moved into the loop (copied if Copy) at the head; the loop owns it, advances it, and drops it right after the loop on every path out (end, `break`, `return`, `?`); a place is unusable after, as after any move (E0502, E0504 behind a reference) | not a chunk source |
 | `&mut it`, `r: &mut It` (also a `&mut It` view field) | `*r` advanced in place: after the loop (also after `break`) the iterator has moved on; the loop drops nothing | not a chunk source |
@@ -642,8 +660,8 @@ between).
 An iterator type is a struct, enum, or generic parameter whose `next` (method lookup, for `T`
 its bounds) is exactly `fn next(&mut self) -> Option<X>`: the loop passes the source and nothing
 else. Another receiver (`&self`, `self`, none), another param, generic params of its own, or
-another result is E0219 `next-shape`; no `next` at all is E0219 `not-source` (a `vec.Vec` or a
-reference to one: `as-slice`, iterate `.as_slice()`). Two `next`s (two traits, or two instances
+another result is E0219 `next-shape`; no `next` at all is E0219 `not-source` (a `&` reference to
+a container with an `as_slice` method: `as-slice`, iterate `.as_slice()`). Two `next`s (two traits, or two instances
 of one trait: `T: Nx<u8> + Nx<u16>`) are E0908, as for a call, when one of them has that shape.
 The loop's call of `next` is checked as `recv.next()` is, through the same check of a method
 call: its `needs` against the enclosing fn's (E0704), its privacy (E0106), an `unsafe fn next`

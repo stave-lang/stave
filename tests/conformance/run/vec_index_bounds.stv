@@ -1,0 +1,23 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at vec_index_bounds.stv:20:"
+// A Vec holds `len` elements, not `capacity`: an index at `len` panics `Bounds`. The index
+// operand runs before the test, and the test before the write: nothing is stored.
+import std.io;
+import std.vec;
+
+fn next(n: &mut usize) -> usize {
+    *n = *n + 1;
+    io.print("index\n");
+    return *n;
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u32>.with_capacity(8);
+    v.push(1);
+    let a = v[0];
+    let mut n: usize = 0;
+    // prints, then traps: element 1 is past `len`
+    v[next(&mut n)] = a;
+    io.print("unreachable\n");
+    return 0;
+}

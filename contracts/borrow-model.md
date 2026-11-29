@@ -142,7 +142,8 @@ fn through_dead() -> u32 {
 ```
 - **M5 (projection).** `&p.f`, `&p[i]`, `&p[a..b]`, `&mut ps.x` (a column), and a pattern that
   binds a field or payload of a borrowed scrutinee are borrows (M4) of exactly those bytes; a
-  column is reached through the tag of the `Soa`'s block pointer. Borrows of disjoint bytes
+  column is reached through the tag of the `Soa`'s block pointer, an element of a `vec.Vec`
+  (`v[i]`, `v[a..b]`) through the tag of the Vec's buffer pointer. Borrows of disjoint bytes
   never meet: two fields, two elements, two halves of a slice, two columns.
 ```stave
 fn overlap(xs: &mut [u32]) -> u32 {
@@ -171,7 +172,8 @@ fn child(p: &mut u32) -> u32 {
   writes, through the tag the place is reached by (as in M4): a field its bytes, `xs[i]` one
   element, a vector load or store its lanes, a masked form its active lanes, `fill`, `copy_from`,
   `sum` the elements they touch, `xs.len()` none. A reference the path dereferences is first
-  read from its own place, and a column first reads the Soa's `ptr`, `len`, `cap`: when that
+  read from its own place, a column first reads the Soa's `ptr`, `len`, `cap`, and an element of
+  a `vec.Vec` first reads the Vec's `ptr` and `len`: when that
   step of the place is evaluated, before the place's later operands (a later index or range,
   the right side of its assignment); the access then goes through the words read. A chunk loop
   with a `&mut` binding reads the chunk when its block is entered and writes it when the block
@@ -642,7 +644,7 @@ hole. The model never reads a static rule to decide.
 |---|---|
 | E0501: an access, borrow, move, drop, or assignment under a live loan | M1, M2, M3, M4, M9, M12 |
 | E0501: a local dies, or a temporary's statement ends (case `temporary`), under a live loan | M13, M14 |
-| E0501 case `place`: a later operand of a place changes a reference or Soa header the place read first | M7, M3 |
+| E0501 case `place`: a later operand of a place changes a reference, or a Soa or Vec header, the place read first | M7, M3 |
 | E0501 after a storing call, after a write through `&mut V`, for a view that borrows itself | M16 with M2, M13 |
 | E0501 at a call: an argument's referent reachable by the callee another way (a second argument, a capture of a fn-value argument, a thread) | M15 (entry), M23 |
 | two-phase receiver borrows | M4 (a borrow is not an access), M23 (protection starts at the entry) |
@@ -692,7 +694,7 @@ The oracle's regression set holds one program per shape. The rule that rejects t
 | a `&mut` source stored in a view; the source's local and the view's pointer both used | M16 with M2 | (b); (a) when the stale user is a `&` of the local |
 | a storing call stores `&n` and its result is assigned to `n` | M16 with M2 | (a) |
 | an assignment whose new value borrows the value it replaces (`x = V.{ r: &x.f }`, `*q = ..`, `w.h = ..`); with a heap buffer in the old value | M12 with M2; M12 with `free` | (a); (c) |
-| a place's later operand (its assignment's right side, a later index) grows, clears, or replaces a Soa whose column the place takes (`ps.x[0] = grow(&mut ps)`), or drops what holds a reference the place dereferences; the place then used | M7 with M3 / `free` | (c) |
+| a place's later operand (its assignment's right side, a later index) grows, clears, or replaces a Soa whose column the place takes (`ps.x[0] = grow(&mut ps)`) or a Vec whose element it takes (`v[0] = grow(&mut v)`), or drops what holds a reference the place dereferences; the place then used | M7 with M3 / `free` | (c) |
 | a temporary borrowed by a storing call and read after the statement | M14 | (c) |
 | a `&mut` pointer exchanged out of a view through raw `read` / `write`, then split and stored into itself | M20, M16 with M2 | (a) |
 | a write through a `&mut` reached through a `&` (`**r = v` with `r: &&mut T`, also `r` from a `vec.Vec<&mut T>`) | M7 with M2 | (a) |
