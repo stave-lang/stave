@@ -3892,7 +3892,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 continue;
             }
             if t == Term::Question as u8 {
-                let base = self.cur_value(cur, n, rk);
+                let base = self.step_recv(cur, n, rk, (prim, p == prim_end + 1, p));
                 let last = p == pend;
                 cur = Cur::Val(self.try_step(n, base, p, last));
                 p += 1;
@@ -3954,9 +3954,10 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// chain's primary, `first` whether the step is the chain's first, `p` the step's first
     /// token. A constant taken there is put in a temporary of the type the type checker gave it
     /// (a const's declared type, a payload-free variant's enum, or the type of the primary that
-    /// is the constant), named by the text before the step, so the step's dereferences and
-    /// fields are those of its own type. A constant made by a step (a type query's value) keeps
-    /// the type of its chain.
+    /// is the constant), so the step's dereferences and fields are those of its own type. It is
+    /// named by the text before the step, in the drop schedule too (`rk`, the key the lowering
+    /// gives the receiver), never by the step's value. A step makes no constant a later step
+    /// takes (a type query's value is a temporary there), so any other constant is internal.
     fn step_recv(&mut self, cur: Cur, n: u32, rk: Made, (prim, first, p): (u32, bool, u32)) -> V {
         let path = match cur {
             Cur::Path(r, _) => Some(r),
@@ -3983,14 +3984,15 @@ impl<'a, 'b> Builder<'a, 'b> {
         let ty = match declared {
             Some(t) => t,
             None if first => self.nty(prim),
-            None => return v,
+            None => return self.no_value("a constant without a type of its own taken by a step"),
         };
         let ty = if ty == TypeId::NONE || self.tys.is_unknown(ty) { self.untyped() } else { ty };
         let op = self.const_op(n);
         let v = self.put_temp(Rvalue::Use(op), ty, n);
         if let V::P(tp) = &v {
-            // the temporary is the constant's value, named by its text
-            self.body.locals[tp.local as usize].span = self.icx.range_span(self.icx.a(n), p - 1);
+            let l = &mut self.body.locals[tp.local as usize];
+            l.span = self.icx.range_span(self.icx.a(n), p - 1);
+            l.made = Some(rk);
         }
         v
     }
@@ -4183,7 +4185,11 @@ impl<'a, 'b> Builder<'a, 'b> {
                 self.direct_call(method, &ga, Some(self_ty), args, last, n, (span, paren))
             }
             Some(Target::FnValue { .. }) => {
-                let fv = self.cur_value(cur, n, rk);
+                let Some(prim) = icx.chain_head(n) else {
+                    return self.no_value("a call without a chain head");
+                };
+                let first = paren == icx.primary_end(prim) + 1;
+                let fv = self.step_recv(cur, n, rk, (prim, first, paren));
                 let Some(fp) = self.place_of(fv, n) else { return V::Never };
                 let ft = fp.ty;
                 let fop = self.op_of_place(fp, span, n, false);
@@ -4223,6 +4229,18 @@ impl<'a, 'b> Builder<'a, 'b> {
                     _ => Flows::None,
                 };
                 self.call_result(Rvalue::call(ops, flows, paren), ret, n, span)
+            }
+            // a later step takes the value in a temporary of the query's type, named by the
+            // chain up to the call as the lowering names it: the chain's node has the type of
+            // the last step only
+            Some(Target::TypeQuery { op, .. }) if !last => {
+                let ty = op.query_ty(&self.tys.ov);
+                let c = self.const_op(n);
+                let v = self.put_temp(Rvalue::Use(c), ty, n);
+                if let V::P(tp) = &v {
+                    self.body.locals[tp.local as usize].span = span;
+                }
+                v
             }
             Some(Target::TypeQuery { .. }) => V::Const,
             Some(Target::Old) => match self.olds.get(&paren) {
@@ -4295,7 +4313,8 @@ impl<'a, 'b> Builder<'a, 'b> {
         v
     }
 
-    /// The receiver operand after typeck's adjustment, and a two-phase activation.
+    /// The receiver operand after typeck's adjustment, and a two-phase activation. A constant
+    /// receiver is in a temporary of its own type already ([`Self::step_recv`]).
     fn receiver(
         &mut self,
         recv: V,
@@ -4303,12 +4322,14 @@ impl<'a, 'b> Builder<'a, 'b> {
         n: u32,
         rspan: Span,
     ) -> Option<(Operand, Option<Activation>)> {
-        let constant = matches!(recv, V::Const);
-        let p = self.place_of(recv, n)?;
-        if constant {
-            // the temporary is the receiver's value, named by the receiver's text
-            self.body.locals[p.local as usize].span = rspan;
-        }
+        let p = match recv {
+            V::P(p) => p,
+            V::Const => {
+                self.no_value("a constant receiver without a temporary of its own");
+                return None;
+            }
+            V::Never => return None,
+        };
         let p = self.apply_derefs(p, adj.derefs);
         match adj.autoref {
             Some(m) => {

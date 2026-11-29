@@ -3154,7 +3154,7 @@ impl<'a> Ck<'a> {
                     return Ty::ERR;
                 }
                 self.target(paren, Target::TypeQuery { ty: t, op: b });
-                Ty::T(if b == Builtin::NeedsDrop { ids::BOOL } else { ids::USIZE })
+                Ty::T(b.query_ty(&self.tys))
             }
             St::TypeAssoc { ty, name, tok } => {
                 let text = self.prog.strings.get(name);
