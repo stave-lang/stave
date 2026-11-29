@@ -1,5 +1,6 @@
 //! Dump goldens: `tests/conformance/dumps/<case>/input` is a package; the expected `tokens.txt
-//! items.txt ast.txt strings.txt names.txt sigs.txt kinds.txt types.txt mir.txt diags.txt` sit next to it
+//! items.txt ast.txt strings.txt names.txt sigs.txt kinds.txt types.txt mir.txt borrow.txt
+//! diags.txt` sit next to it
 //! (formats: contracts/stage-gates.md). `stats.txt` must be written and is never compared. Dumps
 //! cover the whole program, so the cases build against the pinned stand-in library
 //! `tests/conformance/dumps/_lib` (`std/`, an empty `runtime/`; the CLI test uses it through
@@ -12,7 +13,8 @@
 //! `ir.release.txt` of a `--release` lowering (instance root sets; the `ir_bounds_*` cases: the
 //! bounds checks left in each mode, which must be the same ones) and `opt.release.txt` (its
 //! `--dump=opt`). A case whose input has an error diagnostic has none of them, and none may be
-//! written for it. Every `ir_` case also has the `sigs.txt`, `kinds.txt`, and `mir.txt` of a check.
+//! written for it. Every `ir_` case also has the `sigs.txt`, `kinds.txt`, `mir.txt`, and
+//! `borrow.txt` of a check.
 //!
 //! `STAVE_BLESS=1` rewrites the expected files from the current output (review the diff!). No
 //! case has a diagnostic pointing into a library file ([`golden_paths`]).
@@ -49,7 +51,7 @@ const RELEASE_CASES: [&str; 3] = ["ir_bounds_kept", "ir_bounds_removed", "ir_roo
 /// The `ir_` cases that also have the golden of the release passes' output (`opt.release.txt`).
 const OPT_CASES: [&str; 5] =
     ["ir_bounds_kept", "ir_bounds_removed", "ir_roots", "ir_for_range", "ir_for_chunk_scalar"];
-const COMPARED: [DumpStage; 10] = [
+const COMPARED: [DumpStage; 11] = [
     DumpStage::Tokens,
     DumpStage::Items,
     DumpStage::Ast,
@@ -59,6 +61,7 @@ const COMPARED: [DumpStage; 10] = [
     DumpStage::Kinds,
     DumpStage::Types,
     DumpStage::Mir,
+    DumpStage::Borrow,
     DumpStage::Diags,
 ];
 
@@ -81,6 +84,7 @@ fn golden_std(case: &str) -> Library {
 fn output(case: &str, threads: usize) -> Output {
     let mut opts = Options::new(Goal::Check).threads(Some(threads));
     opts.mir_dump = true;
+    opts.borrow_dump = true;
     pipeline::run(&dumps_dir(case).join("input"), &golden_std(case), &opts).unwrap()
 }
 
@@ -812,14 +816,15 @@ fn kinds_lines_and_ir_layouts() {
     assert!(compared > 150 && compared_records > 20, "{compared} types, {compared_records} records compared");
 }
 
-/// `sigs.txt`, `kinds.txt`, and `mir.txt` of every `ir_` case (a check, the pinned library).
+/// `sigs.txt`, `kinds.txt`, `mir.txt`, and `borrow.txt` of every `ir_` case (a check, the pinned
+/// library).
 #[test]
 fn sigs_kinds_and_mir_goldens_of_ir_cases() {
     let bless = std::env::var_os("STAVE_BLESS").is_some();
     let mut failures = Vec::new();
     for case in ir_cases() {
         let out = output(&case, 2);
-        for stage in [DumpStage::Sigs, DumpStage::Kinds, DumpStage::Mir] {
+        for stage in [DumpStage::Sigs, DumpStage::Kinds, DumpStage::Mir, DumpStage::Borrow] {
             let got = String::from_utf8(render_to_vec(stage, &out).unwrap()).unwrap();
             let file = stage.file_name();
             let want_path = dumps_dir(&case).join(&file);

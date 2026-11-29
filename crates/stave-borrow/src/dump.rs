@@ -101,13 +101,15 @@ pub fn sections(
     }
 }
 
-/// Canonical numbers of one body's blocks, locals, loans, and types.
-struct Num {
-    block: Vec<u32>,
+/// Canonical numbers of one body's blocks, locals, loans, and types: the ids of its `mir`
+/// section, which the `borrow` and `flow` dumps print too.
+pub(crate) struct Num {
+    /// By block, local, loan of the body: its number (`u32::MAX`: none).
+    pub(crate) block: Vec<u32>,
     blocks: Vec<u32>,
-    local: Vec<u32>,
+    pub(crate) local: Vec<u32>,
     locals: Vec<LocalId>,
-    loan: Vec<u32>,
+    pub(crate) loan: Vec<u32>,
     loans: Vec<LoanId>,
     /// By local: its type.
     lty: Vec<TypeId>,
@@ -261,54 +263,69 @@ fn number_blocks(b: &Body, num: &mut Num) {
     }
 }
 
-/// The lines of one body after its header.
-fn body_text(out: &mut String, ov: &Overlay<'_>, b: &Body) {
-    let mut num = Num {
-        block: vec![u32::MAX; b.blocks.len()],
-        blocks: Vec::new(),
-        local: vec![u32::MAX; b.locals.len()],
-        locals: Vec::new(),
-        loan: vec![u32::MAX; b.loans.len()],
-        loans: Vec::new(),
-        lty: b.locals.iter().map(|l| l.ty).collect(),
-        place_tys: Vec::new(),
-        tnum: None,
-    };
-    number_blocks(b, &mut num);
-    let mut params: Vec<(u32, LocalId)> = Vec::new();
-    let mut caps: Vec<(u32, LocalId)> = Vec::new();
-    for (i, l) in b.locals.iter().enumerate() {
-        match (l.param, l.capture) {
-            (Some(_), Some(_)) => caps.push((l.node, i as LocalId)),
-            (Some(p), None) => params.push((p, i as LocalId)),
-            _ => {}
-        }
-    }
-    params.sort_unstable();
-    caps.sort_unstable();
-    for &(_, l) in params.iter().chain(&caps) {
-        num.local(l);
-    }
-    for k in 0..num.blocks.len() {
-        let blk = &b.blocks[num.blocks[k] as usize];
-        for s in &blk.stmts {
-            num.stmt(b, &s.kind);
-        }
-    }
+/// The builder findings of `b`, in the order the `find` indices of [`Num::of`] refer to.
+fn finds(b: &Body) -> Vec<Find<'_>> {
     let mut finds: Vec<Find<'_>> = Vec::new();
     finds.extend(b.bad_moves.iter().map(|(p, s, w)| Find::Move(p, *s, w)));
     finds.extend(b.guard_effects.iter().map(|(s, e)| Find::Guard(*s, e)));
     finds.extend(b.temp_writes.iter().map(|(s, _)| Find::TempWrite(*s)));
-    // by (kind, file, offset), then by the text with every local not yet numbered as `l?`
-    let mut keyed: Vec<((u8, u32, u32), String, usize)> =
-        finds.iter().enumerate().map(|(i, f)| (f.key(), find_text(f, &num), i)).collect();
-    keyed.sort();
-    let find_order: Vec<usize> = keyed.into_iter().map(|x| x.2).collect();
-    for &i in &find_order {
-        for p in finds[i].places().into_iter().flatten() {
-            num.place(p);
+    finds
+}
+
+impl Num {
+    /// The numbers of body `b`'s blocks, locals, and loans; the order of its `find` lines.
+    pub(crate) fn of(b: &Body) -> (Num, Vec<usize>) {
+        let mut num = Num {
+            block: vec![u32::MAX; b.blocks.len()],
+            blocks: Vec::new(),
+            local: vec![u32::MAX; b.locals.len()],
+            locals: Vec::new(),
+            loan: vec![u32::MAX; b.loans.len()],
+            loans: Vec::new(),
+            lty: b.locals.iter().map(|l| l.ty).collect(),
+            place_tys: Vec::new(),
+            tnum: None,
+        };
+        number_blocks(b, &mut num);
+        let mut params: Vec<(u32, LocalId)> = Vec::new();
+        let mut caps: Vec<(u32, LocalId)> = Vec::new();
+        for (i, l) in b.locals.iter().enumerate() {
+            match (l.param, l.capture) {
+                (Some(_), Some(_)) => caps.push((l.node, i as LocalId)),
+                (Some(p), None) => params.push((p, i as LocalId)),
+                _ => {}
+            }
         }
+        params.sort_unstable();
+        caps.sort_unstable();
+        for &(_, l) in params.iter().chain(&caps) {
+            num.local(l);
+        }
+        for k in 0..num.blocks.len() {
+            let blk = &b.blocks[num.blocks[k] as usize];
+            for s in &blk.stmts {
+                num.stmt(b, &s.kind);
+            }
+        }
+        let finds = finds(b);
+        // by (kind, file, offset), then by the text with every local not yet numbered as `l?`
+        let mut keyed: Vec<((u8, u32, u32), String, usize)> =
+            finds.iter().enumerate().map(|(i, f)| (f.key(), find_text(f, &num), i)).collect();
+        keyed.sort();
+        let find_order: Vec<usize> = keyed.into_iter().map(|x| x.2).collect();
+        for &i in &find_order {
+            for p in finds[i].places().into_iter().flatten() {
+                num.place(p);
+            }
+        }
+        (num, find_order)
     }
+}
+
+/// The lines of one body after its header.
+fn body_text(out: &mut String, ov: &Overlay<'_>, b: &Body) {
+    let (mut num, find_order) = Num::of(b);
+    let finds = finds(b);
 
     // the type table: what the local lines and the `deep` line name, closed over key components
     let mut deep: Vec<TypeId> = b.deep_drops.iter().copied().collect();

@@ -167,12 +167,14 @@ impl Unfit {
     }
 }
 
-/// One borrow-dump line of an access: node, kind, verdict code, reported loan's node.
+/// One borrow-dump line of an access: node, kind, verdict code, reported loan.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DumpAccess {
     pub node: u32,
     pub kind: &'static str,
     pub verdict: Option<&'static str>,
+    /// The loan E0501 reports: its [`LoanId`] in the body as [`check`] returns it, its number in
+    /// the body's `mir` section in [`crate::Borrowck::dump`].
     pub loan: Option<u32>,
 }
 
@@ -739,7 +741,7 @@ impl Cx<'_, '_> {
         let mut reported = None;
         if !loans.is_empty() {
             verdict = Some("E0501");
-            reported = crate::report::pick_loan(self.flow.body, &loans).map(|l| self.flow.loan(l).node);
+            reported = crate::report::pick_loan(self.flow.body, &loans);
             self.findings.push(Finding::Conflict {
                 block: at.0,
                 stmt: at.1,

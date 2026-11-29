@@ -7,8 +7,9 @@ compares stage1 against stage0 with `cmp`.
 
 Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in the file,
 `S` = string id (rank of (hash, bytes)), `D` = decl id, `T` = type id, `N` = AST node index
-(per item, postorder), `I` = item index (rank of (F, start offset)), `L` = loan id (rank of
-(fn decl id, creation offset)).
+(per item, postorder), `I` = item index (rank of (F, start offset)). A body's blocks, locals,
+and loans are `b<j>`, `l<j>`, `L<j>`, the numbers its `mir` section fixes, in every dump that
+names them.
 
 | STAGE | One line per | Format | Order |
 |---|---|---|---|
@@ -21,7 +22,7 @@ Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in 
 | `kinds` | `sigs` table type, impl, (type, trait) with a candidate impl | `t<T> FLAGS depth D SIZE`, `impl d<D> trait .. head .. gen N methods[..]`, `apply t<T> d<D> [d<D> ..]` | T, then (trait, head, I), then (T, trait D) |
 | `types` | expression node | `I N T` and, once, the type table `T key` | T table, then I, N |
 | `mir` | body, then its types, locals, loans, blocks, statements, loops, drops, findings | `body d<D>[.<k>] I N STATE`, then the body's lines (below) | D, k |
-| `borrow` | access | `I N access-kind verdict loan` | I, N, access-kind |
+| `borrow` | access | `I N access-kind verdict loan` | I, N, access-kind, verdict, loan |
 | `lir` | IR text line | the IR text at level `lowered` ([checked-ir.md](checked-ir.md): after lowering and the IR verifier, before the removal of proven checks) | section order (checked-ir.md "Sections"), then instance id, block, inst |
 | `ir` | IR text line | the IR text at level `checked` (checked-ir.md: after the removal of the checks that have a witness, before the release passes) | as `lir` |
 | `opt` | IR text line | the IR text at level `opt` (checked-ir.md: after the release passes; release builds only) | as `lir` |
@@ -309,8 +310,8 @@ Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in 
     of the drops at one point is the order of their `drop` statements in the blocks; the
     lowering's use of it is gated by `lir`. A body's `from` returns and param stores are
     signature facts (`sigs`).
-- `borrow`: one line per access of the borrow checker in every body that was borrow
-  checked (bodies with a type error are skipped).
+- `borrow`: one line per access of the borrow checker that has a node, in every body that was
+  borrow checked (bodies with a type error are skipped); equal lines print once.
   - `N` is the node of the access: the place expression for `read`, `write`, `move`; for an
     implicit `drop` or `storage-dead` at the end of a scope, the binding node of the local (a
     temporary: its expression node). A temporary that some loan borrows has a `storage-dead`
@@ -318,9 +319,11 @@ Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in 
     the temporary's expression node.
   - `access-kind` is one of `read write move drop storage-dead`; on one node they are listed in
     that order.
-  - `verdict` is `ok` or the diagnostic code reported for this access (`E0501`, `E0502`, `E0503`,
-    `E0512`, `E0513`).
-  - `loan` is the conflicting loan `L` reported (smallest creation offset), or `-`.
+  - `verdict` is `ok`, `E0501` (the access conflicts with a live loan), or `E0502` (it uses a
+    maybe-moved place); `E0501` when both. The other borrow codes (E0503-E0505, E0510, E0512,
+    E0513) are not verdicts of an access: `diags` gates them.
+  - `loan` is `L<j>`, the loan the E0501 diagnostic names, by its number in the `mir` section
+    of the body the access is in (N fixes the body), or `-`.
 - `lir`, `ir`, `opt`: the gate form of the IR text (checked-ir.md "Levels and forms"): the emit
   form with the stack-section lines filtered out. Each file is absent (not written) when the build has error diagnostics; `opt.txt`
   is written only by a `--release` build (cli.md). `lir` gates the lowering alone, `ir` adds the

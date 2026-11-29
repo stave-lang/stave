@@ -29,8 +29,7 @@
 //! place behind `&` is E0503 `shared-ref`; a move out of a dereference, an index, or a closure
 //! capture is E0504 and is then checked as a copy (no E0502 cascade); temporaries without
 //! drop glue live to the end of the fn;
-//! `&mut` receivers passed on (`reborrow`) are two-phase like auto-referenced ones; the `borrow`
-//! dump's `loan` column is the creation node of the reported loan.
+//! `&mut` receivers passed on (`reborrow`) are two-phase like auto-referenced ones.
 
 pub mod bits;
 pub mod cfg;
@@ -59,7 +58,8 @@ pub use report::failures as diagnostic_build_failures;
 pub struct Borrowck {
     /// In body order; the driver puts them into canonical order.
     pub diagnostics: Vec<Diagnostic>,
-    /// `borrow` dump lines per item: (item, access), sorted.
+    /// `borrow` dump lines per item: (item, access), sorted, each once; the loan by its number
+    /// in the body's `mir` section.
     pub dump: Vec<(u32, DumpAccess)>,
     /// Bodies checked.
     pub checked: u64,
@@ -320,7 +320,11 @@ fn check_body_flow(body: &cfg::Body, tys: &mut ty::Tys<'_>, opts: Options, item:
     let l = locks::scan(body, &flow.rpo, &|t| flow.is_ref_like(t), tys);
     one.rounds = one.rounds.max(flow.rounds);
     one.diags.extend(diags);
-    one.dump.extend(c.dump.into_iter().map(|d| (item, d)));
+    if !c.dump.is_empty() {
+        let (num, _) = dump::Num::of(body);
+        let mir_no = |l: u32| num.loan.get(l as usize).copied().unwrap_or(u32::MAX);
+        one.dump.extend(c.dump.into_iter().map(|d| (item, DumpAccess { loan: d.loan.map(mir_no), ..d })));
+    }
     one.locks.holds |= l.holds;
     one.locks.sites.extend(l.sites);
     one.locks.any.extend(l.any);
