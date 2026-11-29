@@ -608,15 +608,26 @@ fn lower_array<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32) -> TypeId {
         }
         return h.intern(TypeKind::Array { elem, len });
     }
-    let mut align = 0u32;
-    if close >= 2 && icx.is(close - 2, Term::KwAlign) && icx.is(close - 1, Term::IntLit) {
-        align =
-            crate::literals::parse_int_text(icx.tok_str(close - 1)).map_or(0, |(v, _)| v.min(1 << 20) as u32);
-    }
+    let align = slice_align(h, &icx, close);
     if h.is_error_ty(elem) {
         return h.error_ty();
     }
     h.intern(TypeKind::Slice { elem, align })
+}
+
+/// The alignment of the slice type `[T]` / `[T align A]` that closes at token `close`: 0 without
+/// one, else A clamped to 2^20. An A that is no power of two is E0606 case `power` at its literal
+/// (the type keeps it: the build stops there).
+fn slice_align<H: LowerHost>(h: &mut H, icx: &ItemCx<'_>, close: u32) -> u32 {
+    if close < 2 || !icx.is(close - 2, Term::KwAlign) || !icx.is(close - 1, Term::IntLit) {
+        return 0;
+    }
+    let Some((v, _)) = crate::literals::parse_int_text(icx.tok_str(close - 1)) else { return 0 };
+    if !v.is_power_of_two() {
+        let a = v.to_string();
+        h.report(mk("E0606", Some("power"), &[("align", &a)], icx.tok_span(close - 1), &[]));
+    }
+    v.min(1 << 20) as u32
 }
 
 fn lower_base<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32, ret_pos: bool) -> TypeId {
@@ -997,12 +1008,7 @@ pub(crate) fn lower_garg<H: LowerHost>(
                 }
                 return GArg::Type(h.intern(TypeKind::Array { elem, len }));
             }
-            let close = icx.close(a);
-            let mut align = 0u32;
-            if close >= 2 && icx.is(close - 2, Term::KwAlign) {
-                align = crate::literals::parse_int_text(icx.tok_str(close - 1))
-                    .map_or(0, |(v, _)| v.min(1 << 20) as u32);
-            }
+            let align = slice_align(h, &icx, icx.close(a));
             if h.is_error_ty(elem) {
                 return GArg::Type(h.error_ty());
             }

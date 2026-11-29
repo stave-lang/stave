@@ -4123,7 +4123,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0606",
         severity: Severity::Error,
         area: "simd",
-        rule: "aligned load or store on a slice whose type lacks that alignment (use `align_to`)",
+        rule: "aligned load or store on a slice whose type lacks that alignment (use `align_to`); case `power`: the A of a written `[T align A]` or of `align_to::<A>` is not a power of two",
         retired: false,
         located: true,
         holes: &[
@@ -4139,6 +4139,19 @@ pub(super) static ENTRIES: &[Entry] = &[
                 ],
                 fix: Some(FixTemplate {
                     description: "get an aligned slice with `s.align_to::<{align}>()`, or use the unaligned `load`/`store`",
+                    applicability: Applicability::Placeholder,
+                    edits: &[],
+                }),
+                help: None,
+            },
+            Shape {
+                case: "power",
+                message: "slice alignment {align} is not a power of two",
+                labels: &[
+                    LabelTemplate { at: "primary", text: "not a power of two" },
+                ],
+                fix: Some(FixTemplate {
+                    description: "use a power of two at least the vector's size in bytes (16, 32, 64)",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
