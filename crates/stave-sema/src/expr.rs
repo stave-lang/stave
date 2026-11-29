@@ -3739,12 +3739,12 @@ impl<'a> Ck<'a> {
                     // size, such an address is aligned for the vector too
                     if b.name == "align_to"
                         && let [GArg::Const(ConstArg::Value(a))] = gargs[..]
-                        && !a.is_power_of_two()
+                        && let Some(case) = crate::types::slice_align_error(u128::from(a))
                         && let Some(g) = targs_node
                     {
                         let at = icx.kids_vec(g).first().map_or(icx.node_span(g), |&x| icx.node_span(x));
                         let a = a.to_string();
-                        self.report(mk("E0606", Some("power"), &[("align", &a)], at, &[]));
+                        self.report(mk("E0606", Some(case), &[("align", &a)], at, &[]));
                     }
                     let opt = self.sigs.lang.option;
                     let Some((ps, ret)) = builtins::builtin_method_sig(&mut self.tys, opt, &b, c, &gargs)

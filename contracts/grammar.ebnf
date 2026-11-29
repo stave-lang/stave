@@ -151,7 +151,7 @@ DispArm      = Feature ("+" Feature)* "=>" Name "," ;
 Name         = Ident ("." Ident)* ;
 
 (* ---------- types ---------- *)
-Type         = "[" Type ( ";" Expr | "align" IntLit )? "]"   (* [T; N] / [T] / [T align A]; N is a const-expr; A a power of two (E0606) *)
+Type         = "[" Type ( ";" Expr | "align" IntLit )? "]"   (* [T; N] / [T] / [T align A]; N is a const-expr; A a power of two, at most 2^20 (E0606) *)
              | TypeBase ;
 TypeBase     = "&" "mut"? Type                         (* placement rules: LANG.md §3 *)
              | "*" ("const" | "mut") Type              (* raw pointer; deref is unsafe *)

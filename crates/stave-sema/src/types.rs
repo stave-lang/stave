@@ -100,6 +100,21 @@ pub enum GArg {
     Const(ConstArg),
 }
 
+/// The largest A of `[T align A]` and `align_to::<A>`.
+pub const MAX_SLICE_ALIGN: u64 = 1 << 20;
+
+/// The E0606 case of slice alignment A, written as `[T align A]` or `align_to::<A>`: `power` if
+/// A is no power of two, `max` if it is one above [`MAX_SLICE_ALIGN`]; `None` if A is valid.
+pub fn slice_align_error(a: u128) -> Option<&'static str> {
+    if !a.is_power_of_two() {
+        Some("power")
+    } else if a > u128::from(MAX_SLICE_ALIGN) {
+        Some("max")
+    } else {
+        None
+    }
+}
+
 /// The type key. The variant order is the canonical key order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TypeKind {

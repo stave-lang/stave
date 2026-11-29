@@ -207,7 +207,8 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   - Aligned forms require `s: &[T align A]` with A ≥ the vector size in bytes (E0606), obtained
     through `s.align_to::<A>() -> Option<&[T align A]>`. A is a power of two, in a written
     `[T align A]` and in `align_to::<A>` alike (E0606 case `power`): vector sizes are powers of
-    two too, so an address that is a multiple of A is one of the vector size.
+    two too, so an address that is a multiple of A is one of the vector size. A is at most 2^20
+    (1048576); a larger power of two is E0606 case `max`, never a smaller alignment.
 
 ## Chunk loops and tails
 

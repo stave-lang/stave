@@ -1548,7 +1548,7 @@ fix = { description = "convert the mask to {width}-bit lanes with `m.rewiden::<{
 code = "E0606"
 severity = "error"
 area = "simd"
-rule = "aligned load or store on a slice whose type lacks that alignment (use `align_to`); case `power`: the A of a written `[T align A]` or of `align_to::<A>` is not a power of two"
+rule = "aligned load or store on a slice whose type lacks that alignment (use `align_to`); case `power`: the A of a written `[T align A]` or of `align_to::<A>` is not a power of two; case `max`: that A is a power of two above 2^20 (1048576)"
 holes = { type = "type", align = "int" }
 message = "aligned access needs a slice aligned to {align} bytes, found `{type}`"
 labels = [{ at = "primary", text = "slice without the alignment" }]
@@ -1558,6 +1558,11 @@ fix = { description = "get an aligned slice with `s.align_to::<{align}>()`, or u
 message = "slice alignment {align} is not a power of two"
 labels = [{ at = "primary", text = "not a power of two" }]
 fix = { description = "use a power of two at least the vector's size in bytes (16, 32, 64)" }
+
+[diag.cases.max]
+message = "slice alignment {align} is above the largest supported, 1048576"
+labels = [{ at = "primary", text = "above 2^20" }]
+fix = { description = "use a power of two of at most 1048576 bytes; a vector needs at most 64" }
 
 [[diag]]
 code = "E0607"

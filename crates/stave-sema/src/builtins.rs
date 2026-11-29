@@ -235,7 +235,9 @@ pub fn builtin_method_sig<I: Interner + ?Sized>(
                 [GArg::Const(ConstArg::Value(a))] => *a,
                 _ => return None,
             };
-            let s = cx.intern(TypeKind::Slice { elem: *elem, align: a.min(1 << 20) as u32 });
+            // an A above the maximum is E0606 at the call (expr.rs): the build stops there
+            let align = a.min(crate::types::MAX_SLICE_ALIGN) as u32;
+            let s = cx.intern(TypeKind::Slice { elem: *elem, align });
             let r = cx.mk_ref(false, s);
             (vec![], opt(cx, r))
         }

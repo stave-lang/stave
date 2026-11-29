@@ -12,6 +12,8 @@
 //! - each `spawn` body is a root with its own bound (`stack_spawn.stv`);
 //! - a `spawn` statement beside `par_for`, and a `dispatch fn` made into a fn value, leave the
 //!   worker and main bounded (`stack_par_for_spawn`);
+//! - a call through a fn value reaches a dispatch body only at the dispatch fn's params and
+//!   return type: an arm's call of another fn type closes no cycle through it;
 //! - a trap in the deepest frame of a bounded chain, on main and on a spawned thread, still
 //!   prints the whole panic report (`run/stack_trap_main`, `borrow/stack_trap_spawn`);
 //! - a `rec fn` whose only calls off its cycle are traps gets no probe; recursing without end
@@ -834,6 +836,69 @@ fn spawn_beside_par_for_and_a_dispatch_value_stay_bounded() {
                 String::from_utf8_lossy(&got.stderr)
             );
         }
+    }
+}
+
+/// A dispatch arm with a 32 KiB frame that calls a `fn(u32) -> u32` value, under a dispatch fn
+/// used as a `fn(u64) -> u64` value. ARM names the arm's own fn-value call, VALUE the fn put
+/// into main's array, both the dispatch fn `disp` or its arm.
+const DISPATCH_SHAPE: &str = r#"import std.io;
+
+fn one(k: u32) -> u32 {
+    return k + 1;
+}
+
+fn arm(k: u64) -> u64 {
+    let mut t: [u64; 4096] = [0u64; 4096];
+    t[(k % 4096) as usize] = k;
+    ARM
+}
+
+dispatch fn disp(k: u64) -> u64 {
+    _ => arm,
+}
+
+fn base(k: u64) -> u64 {
+    return k;
+}
+
+fn main() {
+    let vs: [fn(u64) -> u64; 2] = [VALUE, base];
+    let v = vs[0];
+    let w = v(3);
+    io.print(f"{w}\n");
+}
+"#;
+
+/// A call through a fn value reaches a dispatch body only if the dispatch fn's params and return
+/// type are the call's: an arm calling a `fn(u32) -> u32` value closes no cycle through the
+/// `fn(u64) -> u64` dispatch body, so main is bounded, one dispatch frame above the same program
+/// with the arm in the array; a `fn(u64) -> u64` call in the arm still reaches the dispatch body
+/// (a real cycle: no bound).
+#[test]
+fn a_fn_value_call_reaches_only_dispatch_bodies_of_its_shape() {
+    let tmp = TempDir::new("stks").unwrap();
+    let other = "let fs: [fn(u32) -> u32; 2] = [one, one];\n    let g = fs[(k % 2) as usize];\n    \
+                 return g(t[3] as% u32) as u64;";
+    let same = "let fs: [fn(u64) -> u64; 2] = [disp, base];\n    let g = fs[(k % 2) as usize];\n    \
+                return g(t[3] % 1u64);";
+    for target in targets() {
+        for release in [false, true] {
+            let what = format!("[{target}, release {release}]");
+            let src = |arm: &str, value: &str| DISPATCH_SHAPE.replace("ARM", arm).replace("VALUE", value);
+            let via_disp = build_src(&tmp, "shape_disp", &src(other, "disp"), target, release);
+            let direct = build_src(&tmp, "shape_arm", &src(other, "arm"), target, release);
+            let d = bytes(via_disp.stack.as_ref().unwrap().main, &format!("{what} disp"));
+            let a = bytes(direct.stack.as_ref().unwrap().main, &format!("{what} arm"));
+            assert!(a > 32 << 10 && d > a && d - a <= 64, "{what}: via disp {d}, arm {a}");
+            let Some(got) = run(&via_disp, target, "shape_disp", tmp.path()) else { continue };
+            assert_eq!((got.exit, got.stdout.as_slice()), (0, &b"4\n"[..]), "{what}");
+        }
+        let src =
+            DISPATCH_SHAPE.replace("fn arm", "rec fn arm").replace("ARM", same).replace("VALUE", "disp");
+        let out = build_src(&tmp, "shape_same", &src, target, false);
+        let main = out.stack.as_ref().unwrap().main;
+        assert!(matches!(main, Err(Why::Rec(_) | Why::Cycle(_))), "{target}: {main:?}");
     }
 }
 

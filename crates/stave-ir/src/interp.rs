@@ -1269,12 +1269,7 @@ impl<'m, H: Host> Interp<'m, H> {
     /// of `f`, without its trailing environment param if the value has an environment. The
     /// features of the two may differ.
     fn made_at(&self, f: FuncId, env: bool, t: TypeId) -> bool {
-        let (Some(g), Some(TypeKey::FnType { params, ret, .. })) = (self.m.func(f), self.m.types.key(t))
-        else {
-            return false;
-        };
-        let own = g.params.len().checked_sub(usize::from(env)).and_then(|n| g.params.get(..n));
-        own == Some(params.as_slice()) && verify::ret_matches(&self.m.types, g.ret, *ret)
+        self.m.func(f).is_some_and(|g| verify::made_at(&self.m.types, g, env, t))
     }
 
     /// Faults an access at `addr` that needs a multiple of `align` bytes and is not at one.

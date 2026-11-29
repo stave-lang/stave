@@ -362,6 +362,18 @@ pub(crate) fn pointee(types: &TypeTable, t: TypeId) -> Option<TypeId> {
     }
 }
 
+/// Whether `g`'s code was made a fn value of type `t`: `t` has `g`'s params (`env`: all but its
+/// trailing environment param, as `fn.make` makes a closure) and its return type. Features are
+/// not compared: fn types that differ only in them share one representation. Every fn value is
+/// made so (a fn item operand, `fn.make`) and moves only between fn types of equal params and
+/// return; a call through a value of `t` whose code `g` was made at another shape is undefined
+/// behaviour, so no such call reaches `g`.
+pub fn made_at(types: &TypeTable, g: &Func, env: bool, t: TypeId) -> bool {
+    let Some(TypeKey::FnType { params, ret, .. }) = types.key(t) else { return false };
+    let own = g.params.len().checked_sub(usize::from(env)).and_then(|n| g.params.get(..n));
+    own == Some(params.as_slice()) && ret_matches(types, g.ret, *ret)
+}
+
 /// Whether a fn with return `r` (`None`: unit) has the return type `t` of a fn type.
 pub(crate) fn ret_matches(types: &TypeTable, r: Option<TypeId>, t: TypeId) -> bool {
     match r {
