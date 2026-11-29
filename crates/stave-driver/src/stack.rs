@@ -13,7 +13,10 @@
 //! intrinsics) that the call graph has no edge for at the caller's node: the runtime helpers
 //! lowering inserts and calls an optimized body makes directly. A call through a fn value takes
 //! the call graph's targets and the node of each function made into a fn value that no
-//! call-graph node stands for (a `dispatch` body, whose arms the call graph's targets name); a
+//! call-graph node stands for (a `dispatch` body, whose arms the call graph's targets name) and
+//! that can have been made a value of the call's fn type: its params, or all but its trailing
+//! environment param, and its return type are the type's (a callee whose type is no fn type
+//! reaches each such node; [`stave_ir::verify::made_at`]); a
 //! node of a function that has one but no such call-graph edge, or any such call when a function
 //! made into a fn value has no node at all, is unresolved, and so is one that calls C code
 //! (`ccall`, or an `extern "C"` import). A node is a *member* when its strongly connected
@@ -79,7 +82,7 @@
 
 use stave_ir::intrinsics::Kind as IntrKind;
 use stave_ir::text::{EdgeKind, StackEdge, StackInput};
-use stave_ir::{FuncId, Known, Module, Op, Operand, Term};
+use stave_ir::{FuncId, Known, Module, Op, Operand, Term, TypeId, TypeKey};
 use stave_obj::{DataObj, StackUse, SymbolId};
 use stave_sema::callgraph::{CallGraph, EdgeKind as GraphEdge, NodeKind};
 
@@ -351,6 +354,11 @@ fn trapping_node(start: &[u32], to: &[u32], traps: &[bool], from: &[u32]) -> Opt
 struct Calls {
     direct: Vec<FuncId>,
     indirect: bool,
+    /// The fn types of its calls through fn values (sorted, deduplicated).
+    value_types: Vec<TypeId>,
+    /// A call through a fn value whose type is not a fn type of the module: it may reach any
+    /// function made into a fn value.
+    untyped: bool,
     foreign: bool,
 }
 
@@ -389,7 +397,19 @@ fn calls_of(m: &Module, f: FuncId, called: &IntrinsicCalls, made: &mut [bool]) -
                     }
                     c.direct.push(g);
                 }
-                (Some(Op::CallInd), None) => c.indirect = true,
+                (Some(Op::CallInd), None) => {
+                    c.indirect = true;
+                    let t = match args.first() {
+                        Some(Operand::Value(v)) => b.value_ty(*v),
+                        _ => None,
+                    };
+                    match t {
+                        Some(t) if matches!(m.types.key(t), Some(TypeKey::FnType { .. })) => {
+                            c.value_types.push(t);
+                        }
+                        _ => c.untyped = true,
+                    }
+                }
                 (Some(Op::Intrinsic(id)), _) => match m.intrinsic_kind(id) {
                     Some(IntrKind::CpuInit) => c.direct.extend(called.cpu_init),
                     Some(IntrKind::CopyBytes) => c.direct.extend(called.copy_raw),
@@ -446,6 +466,8 @@ fn calls_of(m: &Module, f: FuncId, called: &IntrinsicCalls, made: &mut [bool]) -
     }
     c.direct.sort_unstable();
     c.direct.dedup();
+    c.value_types.sort_unstable();
+    c.value_types.dedup();
     c
 }
 
@@ -654,13 +676,25 @@ pub fn graph(m: &Module, input: &Input) -> Graph {
     let mut made = vec![false; nf];
     let calls: Vec<Calls> = (0..nf).map(|f| calls_of(m, FuncId(f as u32), &called, &mut made)).collect();
     // a function made into a fn value that no call-graph node stands for (a `dispatch` body):
-    // every fn-value call may reach its own node; one without any node leaves them unresolved
-    let mut own_values: Vec<u32> = Vec::new();
+    // a fn-value call of a type it can have been made at may reach its own node; one without
+    // any node leaves every fn-value call unresolved
+    let mut own_values: Vec<(FuncId, u32)> = Vec::new();
     let mut unmapped_values = false;
     for f in (0..nf).filter(|&f| made[f] && ids[f].iter().all(|&x| x as usize >= n)) {
         unmapped_values |= ids[f].is_empty();
-        own_values.extend_from_slice(&ids[f]);
+        own_values.extend(ids[f].iter().map(|&y| (FuncId(f as u32), y)));
     }
+    // only the shape decides: a value made at other params or another return type is never
+    // called through these types (`stave_ir::verify::made_at`), with or without an environment
+    let reaches = |c: &Calls, g: FuncId| {
+        c.untyped
+            || m.func(g).is_none_or(|g| {
+                c.value_types.iter().any(|&t| {
+                    stave_ir::verify::made_at(&m.types, g, false, t)
+                        || stave_ir::verify::made_at(&m.types, g, true, t)
+                })
+            })
+    };
     for (f, c) in calls.iter().enumerate() {
         for &x in &ids[f] {
             let graph = (x as usize) < n;
@@ -679,7 +713,7 @@ pub fn graph(m: &Module, input: &Input) -> Graph {
                 poison[x as usize] = Some(Why::Foreign(at(x)));
             }
             if c.indirect && Some(FuncId(f as u32)) != queued {
-                edges.extend(own_values.iter().map(|&y| (x, y, true)));
+                edges.extend(own_values.iter().filter(|&&(g, _)| reaches(c, g)).map(|&(_, y)| (x, y, true)));
             }
             if c.indirect
                 && Some(FuncId(f as u32)) != queued

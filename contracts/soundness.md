@@ -709,7 +709,10 @@ stack), plus a node per lowered function the call graph has none for and each di
 lowered module that no edge covers (the runtime helpers lowering inserts). A node weighs the largest
 frame the backend reports for its functions. A fn-value call takes the call graph's targets and
 the node of each function made into a value that no call-graph node stands for (a `dispatch` body,
-which calls its arms directly). No bound for a node that calls C code, for one with a fn-value call
+which calls its arms directly) and whose params (or all but a trailing environment param) and
+return type are those of the call's fn type: a call through a value made at another shape is UB
+(LANG.md §3), and a value moves only between fn types of equal params and return.
+No bound for a node that calls C code, for one with a fn-value call
 but no such edge (or any fn-value call while some function made into a value has no node at all;
 the call in `runtime.thread.run_queued` is
 left out: it runs a queued spawn body at the join only in an image without a stack table, the IR
