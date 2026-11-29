@@ -1200,6 +1200,14 @@ fn generic_param_indices_are_kept_whole() {
          fn pass<{gs}U>(u: U) -> U {{ return u; }}\n\
          fn main() -> i32 {{ let k: u32 = pass::<{args}u64, u32>(5); return k as% i32; }}\n"
     ));
-    let codes: Vec<String> = tc.all_diagnostics(&p).iter().map(|d| d.code().to_string()).collect();
-    assert_eq!(codes, ["E0201"], "only `alias` returns a `T65535` as a `U`");
+    let found: Vec<(String, u32)> = tc
+        .all_diagnostics(&p)
+        .iter()
+        .map(|d| {
+            let line = d.primary().map_or(0, |s| p.source_map.locate(s).map_or(0, |l| l.line));
+            (d.code().to_string(), line)
+        })
+        .collect();
+    // A truncated index moves the error from `alias` to the call in `main`.
+    assert_eq!(found, [("E0201".to_string(), 1)], "only `alias` returns a `T65535` as a `U`");
 }
