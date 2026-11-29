@@ -10,6 +10,8 @@
 //!   overflows in its own entry, which probes the chain's reserve, not in the chain
 //!   (`stack_rec_reserve`);
 //! - each `spawn` body is a root with its own bound (`stack_spawn.stv`);
+//! - a `spawn` statement beside `par_for`, and a `dispatch fn` made into a fn value, leave the
+//!   worker and main bounded (`stack_par_for_spawn`);
 //! - a trap in the deepest frame of a bounded chain, on main and on a spawned thread, still
 //!   prints the whole panic report (`run/stack_trap_main`, `borrow/stack_trap_spawn`);
 //! - a `rec fn` whose only calls off its cycle are traps gets no probe; recursing without end
@@ -795,6 +797,36 @@ fn spawn_bodies_get_their_own_bound() {
             b.sort_unstable();
             assert!(b[0] < 32768 && b[1] > 3 * 16384, "{what}: {b:?}");
             let Some(got) = run(&out, target, "stack_spawn", &run_dir()) else { continue };
+            assert_eq!(
+                (got.exit, &got.stdout),
+                (0, &want),
+                "{what}: {}",
+                String::from_utf8_lossy(&got.stderr)
+            );
+        }
+    }
+}
+
+/// A `spawn` statement beside `par_for`, and a `dispatch fn` made into a fn value in an array:
+/// main, the spawn body, and the `par_for` worker each get a bound that covers their 128 KiB
+/// frame, above `[run] stack` (64 KiB), and the program runs.
+#[test]
+fn spawn_beside_par_for_and_a_dispatch_value_stay_bounded() {
+    let p = run_dir().join("stack_par_for_spawn");
+    let want = std::fs::read(p.join("expected.stdout")).unwrap();
+    for target in targets() {
+        for release in [false, true] {
+            let out = build(&p, target, release);
+            let r = out.stack.as_ref().unwrap();
+            let what = format!("stack_par_for_spawn [{target}, release {release}]: {:?}", out.stack_lines());
+            assert_eq!(r.run_stack, Some(64 << 10), "{what}");
+            assert!(bytes(r.main, &what) > 128 << 10, "{what}");
+            let rows: Vec<u64> = r.threads.iter().map(|t| bytes(t.depth, &what)).collect();
+            assert_eq!(rows.len(), 2, "{what}");
+            assert_eq!(rows.iter().filter(|&&b| b > 128 << 10).count(), 1, "{what}");
+            let lines = out.stack_lines();
+            assert!(lines.iter().any(|l| l.starts_with("stack: thread `std.thread.run.0`: ")), "{what}");
+            let Some(got) = run(&out, target, "stack_par_for_spawn", &p) else { continue };
             assert_eq!(
                 (got.exit, &got.stdout),
                 (0, &want),

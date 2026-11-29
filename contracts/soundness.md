@@ -490,9 +490,10 @@ table per fn type keyed by params and return type (every fn item and closure of 
 value anywhere). An edge is each call the source spells or implies (a `for` loop's `next`, an
 f-string's `String` calls and `Display.fmt`, `String.as_str` of a coercion), each arm of a `dispatch
 fn` the target's arch owns, each value a fn-value call can reach (the whole table where an untracked
-value can), each `spawn` body, and each drop (glue to the `Drop` impl and to the glue of each part).
-The calls lowering inserts (user site, error trace, `scope_spawn` / `scope_join`, traps, CPU
-detection) are no edges: they run no user code, and a `spawn` body has its own edge. The values a
+value can), each `spawn` body and the `scope_spawn` call lowering emits for it (to the node
+specialized on that body), and each drop (glue to the `Drop` impl and to the glue of each part).
+The other calls lowering inserts (user site, error trace, `scope_join`, traps, CPU detection) are no
+edges: they run no user code. The values a
 call through a fn value reaches are the solution of copy constraints between slots (each local and
 param of an instance, each struct field declared with a fn type), fed by `let x = e`, `x = e`, `s.f
 = e`, struct literals, and the arguments of direct and fn-value calls; a local fed once, by a fn
@@ -706,9 +707,11 @@ cycles, and each member probes the stack below it (The stack bound).
 **Assumes.** The bound's graph is the call graph without `Spawn` edges (a spawn body runs on its own
 stack), plus a node per lowered function the call graph has none for and each direct call of the
 lowered module that no edge covers (the runtime helpers lowering inserts). A node weighs the largest
-frame the backend reports for its functions. A fn-value call takes the call graph's targets. No
-bound for a node that calls C code, for one with a fn-value call but no such edge (or any fn-value
-call while some function made into a value has no node; the call in `runtime.thread.run_queued` is
+frame the backend reports for its functions. A fn-value call takes the call graph's targets and
+the node of each function made into a value that no call-graph node stands for (a `dispatch` body,
+which calls its arms directly). No bound for a node that calls C code, for one with a fn-value call
+but no such edge (or any fn-value call while some function made into a value has no node at all;
+the call in `runtime.thread.run_queued` is
 left out: it runs a queued spawn body at the join only in an image without a stack table, the IR
 interpreter; natively a failed thread creation panics, so no spawn body runs on the joiner's
 stack), or for one on or above a cycle. The panic report entries (`runtime.panic.trap` and the
