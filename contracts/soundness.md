@@ -731,7 +731,10 @@ goes, stands for the call, and its targets count below the caller), or has a cal
 are not known; it probes the largest of its members' reserves: its entry, after the frame, reads one word at most every 60 KiB from the stack
 pointer down to the reserve below the frame's lowest byte, and that byte; each node of such a function adds the
 reserve as a leaf, which the bound and every reserve above it count (repeated until no reserve
-grows). Main's stack and each thread start function's get the bound plus 4 KiB, rounded up to the
+grows). A thread start function is one a `Spawn` edge of a node reachable from main over the call
+graph's edges leads to (an uncovered call adds no thread start: an optimized body calls directly
+only code of callees the call graph already reaches), and its bound is over the nodes such edges
+lead to. Main's stack and each thread start function's get the bound plus 4 KiB, rounded up to the
 page, above a `PROT_NONE` guard of `runtime.config.GUARD` (64 KiB, rounded up to the page:
 `runtime.start.entry` maps main's, `runtime.thread.start` each thread's; a test keeps the probe's
 stride a page below it); a stack that reaches a cycle gets `[run] stack` plus its

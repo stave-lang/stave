@@ -66,7 +66,8 @@
 //! `__stave_thread_start` stub, `runtime.thread.entry`, and the fn value it was started with; each
 //! function a call-graph [`EdgeKind::Spawn`] edge reaches (`spawn` bodies, the closures `std.thread`
 //! starts, every fn value `runtime.thread.start` can be given) gets a row keyed by its code
-//! address. The fn-value call of `runtime.thread.run_queued` is left out: it runs a queued value
+//! address, from the nodes main reaches over the call graph's own edges (not the ones added for
+//! uncovered calls), and its bound covers the nodes such an edge reaches. The fn-value call of `runtime.thread.run_queued` is left out: it runs a queued value
 //! at a join only in an image without a stack table (the IR interpreter; a native image fails to
 //! create the thread instead, so a spawn body never runs on the joiner's bounded stack). A stack
 //! with a bound gets it plus [`MARGIN`]. A stack that reaches a cycle gets `[run] stack` plus
@@ -945,18 +946,18 @@ pub fn compute(bg: &Graph, m: &Module, input: &Input, uses: &[StackUse], main: F
         _ => None,
     };
 
-    // what can run: reachable from main over the calls and the spawn edges (a call-graph node
-    // exists for every non-generic fn, called or not)
-    let mut live = vec![false; total];
-    let mut work: Vec<u32> = ids[main.index()].clone();
+    // what can run: reachable from main over the call graph's edges, spawns included (a
+    // call-graph node exists for every non-generic fn, called or not). The edges added for
+    // uncovered calls are left out: an optimized body's direct call is code of a callee the
+    // call graph reaches already, and they lead to every node of the callee, so an inlined
+    // `scope_spawn` would make the nodes of never-called unspecialized spawners thread starts.
+    let mut live = vec![false; n];
+    let mut work: Vec<u32> = ids[main.index()].iter().copied().filter(|&x| (x as usize) < n).collect();
     while let Some(x) = work.pop() {
         if std::mem::replace(&mut live[x as usize], true) {
             continue;
         }
-        work.extend_from_slice(bg.succ(x));
-        if (x as usize) < n {
-            work.extend(g.succ(x).iter().filter(|e| e.kind == EdgeKind::Spawn).map(|e| e.to));
-        }
+        work.extend(g.succ(x).iter().map(|e| e.to));
     }
 
     // threads: the functions live spawn edges reach (a node of `runtime.thread.start` has one to
