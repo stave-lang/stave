@@ -452,7 +452,12 @@ fn check_entry(raw: RawEntry, errs: &mut Vec<String>) -> Option<Entry> {
                 Some(f) => Some(convert_fix(f, name, &mut c)),
                 None => base.fix.clone(),
             },
-            help: case.help.clone().or_else(|| base.help.clone()),
+            // `help = ""` in a case: the case has none, though the entry does
+            help: match case.help.as_deref() {
+                Some("") => None,
+                Some(h) => Some(h.to_string()),
+                None => base.help.clone(),
+            },
         };
         c.shape(name, &shape, located, &declared, &mut used);
         shapes.push(shape);

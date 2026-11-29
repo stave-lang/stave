@@ -59,7 +59,8 @@
 #   cases     optional { case-name = { message, labels, fix, help } } for a code with several
 #             shapes; the compiler picks the case, keys not given in a case come from the entry
 #             (each key is replaced whole: a case `fix` replaces the entry's description,
-#             applicability, and edits)
+#             applicability, and edits; a case `help = ""` has no help, for a case the compiler
+#             never gives the entry's help holes)
 # Template syntax: {hole} inserts a hole; {{ and }} are literal braces; backticks are literal.
 # Style: types, code (names, paths, operators, source text, target and feature names), and flags
 # are always in backticks in message, label, and fix text, e.g. "expected `{expected}`",
@@ -718,21 +719,25 @@ help = "scalars have no `{name}`: write `if a {cmp} b then a else b`, in parenth
 message = "missing field `{name}` in a literal of `{type}`"
 labels = [{ at = "primary", text = "`{name}` not given" }]
 fix = { description = "give every field: `{name}: <value>`" }
+help = ""
 
 [diag.cases.pattern-missing-field]
 message = "a pattern of `{type}` leaves fields out: `{missing}`"
 labels = [{ at = "primary", text = "a pattern names every field of `{type}`" }]
 fix = { description = "name each field, `f: _` for one the pattern ignores: add `{added}`" }
+help = ""
 
 [diag.cases.column]
 message = "`{type}` has no column `{name}`: its columns are the fields of its row struct"
 labels = [{ at = "primary", text = "no field `{name}` in the row type" }]
 fix = { description = "name a field of the row struct, or add field `{name}` to it" }
+help = ""
 
 [diag.cases.reserved]
 message = "`{type}.{name}` is reserved: first-fault loads are not available yet"
 labels = [{ at = "primary", text = "reserved name" }]
 fix = { description = "load the lanes in bounds with a masked load: `{type}.load_masked(s, i, {mask}.first_n(s.len() -| i))` (inactive lanes read 0)" }
+help = ""
 
 [[diag]]
 code = "E0209"

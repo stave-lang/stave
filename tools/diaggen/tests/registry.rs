@@ -183,6 +183,11 @@ fn help_is_optional_inherited_by_cases_and_checked() {
     let help: Vec<Option<&str>> = reg.entries[1].shapes.iter().map(|s| s.help.as_deref()).collect();
     assert_eq!(help, [Some("h"), Some("h"), Some("i")]);
     fails_with(&two(&format!("{OK2}\nhelp = \"\"")), "help is empty");
+    let none = "[diag.cases.c]\nhelp = \"\"\n[diag.cases.d]\nfix = { description = \"d\" }";
+    let reg = check(&two(&format!("{OK2}\nhelp = \"h\"\n{none}")), &[("codes.md", MD)])
+        .unwrap_or_else(|e| panic!("{e}"));
+    let help: Vec<Option<&str>> = reg.entries[1].shapes.iter().map(|s| s.help.as_deref()).collect();
+    assert_eq!(help, [Some("h"), None, Some("h")]);
     fails_with(&two(&format!("{OK2}\nhelp = \"{{x}}\"")), "hole {x} is not declared");
 }
 
