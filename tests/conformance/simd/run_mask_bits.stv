@@ -1,0 +1,82 @@
+//~ CHECK-ONLY
+// A mask lane read from memory is set iff any of its bits is. Every typed load of a mask (`*p`,
+// `p.read()`, a local, an array element, a field) and of an aggregate holding one makes each lane
+// all ones or all zeros, so a copy holds the canonical lanes. Only `unsafe` code writes other bit
+// patterns. Run by the interpreter harness (crates/stave-driver/tests/interp_vs_native.rs) against
+// run_mask_bits.stdout, and natively on x86-64 and AArch64.
+import std.io;
+
+fn show(w: [u32; 4]) {
+    let a = w[0];
+    let b = w[1];
+    let c = w[2];
+    let d = w[3];
+    io.print(f"{a} {b} {c} {d}\n");
+}
+
+// The bytes of the mask at `p` as its four 32-bit lanes.
+fn lanes(p: *const mask32x4) -> [u32; 4] {
+    return unsafe("p points to a live mask32x4, 16 bytes aligned for u32") *(p as *const [u32; 4]);
+}
+
+// Writes the lane bits `w` into `m`: the sign bit, nothing, the low bit, a middle bit.
+fn forge(m: &mut mask32x4) {
+    let w: [u32; 4] = [2147483648, 0, 1, 65536];
+    unsafe("m is a live mask32x4: 16 bytes, aligned for u32") { *(m as *mut mask32x4 as *mut [u32; 4]) = w; }
+}
+
+fn main() -> i32 {
+    // a local read, and a copy of it
+    let mut cell = mask32x4.none();
+    forge(&mut cell);
+    let m = cell;
+    let b = m.to_bits();
+    io.print(f"{b}\n");
+    let c = m;
+    show(lanes(&c as *const mask32x4));
+    let s = m.select(u32x4.splat(1), u32x4.splat(0)).reduce_add_wrap();
+    io.print(f"{s}\n");
+    // `*p` and `p.read()`
+    let mut at = mask32x4.none();
+    forge(&mut at);
+    let p = &at as *const mask32x4;
+    let d = unsafe("p points to the live local at") *p;
+    let e = unsafe("p points to the live local at, not read again") p.read();
+    let bd = d.to_bits();
+    let be = e.to_bits();
+    io.print(f"{bd} {be}\n");
+    // an array element, and a copy of the array
+    let mut ms: [mask32x4; 2] = [mask32x4.all(), mask32x4.none()];
+    forge(&mut ms[1]);
+    let b0 = ms[0].to_bits();
+    let b1 = ms[1].to_bits();
+    io.print(f"{b0} {b1}\n");
+    let dup = ms;
+    show(lanes(&dup[1] as *const mask32x4));
+    // a tuple field, and a copy of the tuple
+    let mut t: (u32, mask32x4) = (7, mask32x4.none());
+    forge(&mut t.1);
+    let u = t;
+    let k = u.0;
+    let um = u.1;
+    let bu = um.to_bits();
+    io.print(f"{k} {bu}\n");
+    show(lanes(&u.1 as *const mask32x4));
+    // `load_masked` reads the lanes that are set
+    let xs: [u32; 4] = [10, 20, 30, 40];
+    let sum = u32x4.load_masked(&xs, 0, m).reduce_add_wrap();
+    io.print(f"{sum}\n");
+    // 16- and 64-bit lanes
+    let mut h = mask16x8.none();
+    let hw: [u16; 8] = [1, 0, 32768, 0, 256, 0, 0, 65535];
+    unsafe("h is a live mask16x8: 16 bytes, aligned for u16") { *(&mut h as *mut mask16x8 as *mut [u16; 8]) = hw; }
+    let hm = h;
+    let bh = hm.to_bits();
+    let mut q = mask64x2.none();
+    let qw: [u64; 2] = [0, 4294967296];
+    unsafe("q is a live mask64x2: 16 bytes, aligned for u64") { *(&mut q as *mut mask64x2 as *mut [u64; 2]) = qw; }
+    let qm = q;
+    let bq = qm.to_bits();
+    io.print(f"{bh} {bq}\n");
+    return 0;
+}

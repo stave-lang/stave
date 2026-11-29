@@ -26,10 +26,10 @@ const F16: TypeKey = TypeKey::Float(FloatBits::F16);
 
 fn vk(m: &mut Module, lane: TypeKey, n: u8) -> TypeKey {
     let l = m.types.intern(lane);
-    TypeKey::Vec { lane: l, n: Lanes::Fixed(n) }
+    TypeKey::Vec { lane: l, n: Lanes(n) }
 }
 fn mk(w: u8, n: u8) -> TypeKey {
-    TypeKey::Mask { width: w, n: Lanes::Fixed(n) }
+    TypeKey::Mask { width: w, n: Lanes(n) }
 }
 fn option(m: &mut Module, t: TypeId) -> TypeId {
     record_decl(m, DeclId(0), stave_ir::types::AdtKind::Enum, "t.Option");

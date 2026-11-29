@@ -1,4 +1,5 @@
-//! The v4 column of the lowering table against the code K mode emits.
+//! The v4 column of the lowering table against the code K mode emits: per row, the cell the v4
+//! baseline picks (a `v4+bmi2` cell over the floor cell).
 //!
 //! For every row of `stave-target/tables/x86.toml` whose op K mode lowers, and every lane type
 //! of the row, a function applying the op once to 512-bit operands is compiled as a release
@@ -354,7 +355,7 @@ fn v4_recipes_are_the_emitted_code() {
     let mut failures = Vec::new();
     let mut total = 0;
     for e in Tier::V4.entries() {
-        let Some(cell) = e.baseline(Tier::V4) else { continue };
+        let Some(cell) = e.cell(Tier::V4, v4()) else { continue };
         total += 1;
         let Some(&op) = VecOp::ALL.iter().find(|o| o.name() == e.op) else { continue };
         let row = format!("{} {} {}", e.op, e.ty, e.form).trim_end().to_owned();

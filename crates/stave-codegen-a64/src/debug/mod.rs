@@ -121,7 +121,7 @@
 //! - With stave-obj's jump table (debug [`stave_obj::Options`]), every function reference resolves
 //!   to the function's jump-table stub, except the `pc_lo` words of the PC table
 //!   ([`stave_obj::RelocKind::Abs64Body`]: the body's first instruction).
-//! - Vectors and masks wider than 128 bits, sizeless vectors, f16/bf16 values and lanes:
+//! - Vectors and masks wider than 128 bits, f16/bf16 values and lanes:
 //!   [`ErrorKind::Unsupported`].
 
 mod abi;

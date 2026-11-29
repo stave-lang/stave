@@ -47,10 +47,4 @@ fn sum_v3(xs: &[f32]) -> f32 needs(avx2) {
     return acc.reduce_add();
 }
 
-fn sum_sve(xs: &[f32]) -> f32 needs(sve) {  // sequential (L = 1): other bits than sum
-    let mut acc: f32 = -0.0;
-    for v: f32xn in xs { acc = v.reduce_add_ordered(acc); }
-    return acc;
-}
-
 dispatch fn sum(xs: &[f32]) -> f32 { avx2 => sum_v3, _ => sum_base, }

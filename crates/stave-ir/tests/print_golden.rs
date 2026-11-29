@@ -499,10 +499,8 @@ fn type_key_text() {
         k(t, TypeKey::FnType { params: vec![], ret: us, features: v4 }),
         format!("fntype -> t{} bmi2 avx512f", us.0)
     );
-    assert_eq!(k(t, TypeKey::Vec { lane: i32t, n: stave_ir::Lanes::Fixed(8) }), format!("vec t{} 8", i32t.0));
-    assert_eq!(k(t, TypeKey::Vec { lane: i32t, n: stave_ir::Lanes::Native }), format!("vec t{} n", i32t.0));
-    assert_eq!(k(t, TypeKey::Mask { width: 32, n: stave_ir::Lanes::Fixed(8) }), "mask 32 8");
-    assert_eq!(k(t, TypeKey::Mask { width: 16, n: stave_ir::Lanes::Native }), "mask 16 n");
+    assert_eq!(k(t, TypeKey::Vec { lane: i32t, n: stave_ir::Lanes(8) }), format!("vec t{} 8", i32t.0));
+    assert_eq!(k(t, TypeKey::Mask { width: 32, n: stave_ir::Lanes(8) }), "mask 32 8");
     assert_eq!(k(t, TypeKey::Param(0)), "param 0");
     assert_eq!(k(t, TypeKey::ConstParam(2)), "constparam 2");
 }

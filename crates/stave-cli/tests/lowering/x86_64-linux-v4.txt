@@ -418,13 +418,13 @@ vec.splat               f64                         N    1  vbroadcastsd
 vec.bitcast             any                         N    0  none
 vec.split               any                         N    1  vextracti64x4
 vec.join                any                         N    1  vinserti64x4
-mask.first_n            m8                          M    4  cmp; cmova; bzhi; kmovq  | note: k is clamped to the lane count first
-mask.first_n            m16                         M    4  cmp; cmova; bzhi; kmovq  | note: k is clamped to the lane count first
-mask.first_n            m32                         M    4  cmp; cmova; bzhi; kmovq  | note: k is clamped to the lane count first
-mask.first_n            m64                         M    4  cmp; cmova; bzhi; kmovq  | note: k is clamped to the lane count first
+mask.first_n            m8                          M    4  cmp; cmova; bzhi; kmovq  | -bmi2: M 7 cmp; cmova; shl; sub; cmp; cmovb; kmovq (note: k is clamped to the lane count first; a count of 64 takes all ones) (unverified)  | note: k is clamped to the lane count first
+mask.first_n            m16                         M    4  cmp; cmova; bzhi; kmovq  | -bmi2: M 7 cmp; cmova; shl; sub; cmp; cmovb; kmovq (note: k is clamped to the lane count first; a count of 64 takes all ones) (unverified)  | note: k is clamped to the lane count first
+mask.first_n            m32                         M    4  cmp; cmova; bzhi; kmovq  | -bmi2: M 7 cmp; cmova; shl; sub; cmp; cmovb; kmovq (note: k is clamped to the lane count first; a count of 64 takes all ones) (unverified)  | note: k is clamped to the lane count first
+mask.first_n            m64                         M    4  cmp; cmova; bzhi; kmovq  | -bmi2: M 7 cmp; cmova; shl; sub; cmp; cmovb; kmovq (note: k is clamped to the lane count first; a count of 64 takes all ones) (unverified)  | note: k is clamped to the lane count first
 loop.chunk              any                         N    1  vmovdqu64
-loop.tail_masked        any32/any64                 M    3  bzhi; kmovq; vmovdqu# {k}{z}
-loop.tail_masked        any8/any16                  M    3  bzhi; kmovq; vmovdqu# {k}{z}
+loop.tail_masked        any32/any64                 M    3  bzhi; kmovq; vmovdqu# {k}{z}  | -bmi2: M 6 shl; sub; cmp; cmovb; kmovq; vmovdqu# {k}{z} (unverified)
+loop.tail_masked        any8/any16                  M    3  bzhi; kmovq; vmovdqu# {k}{z}  | -bmi2: M 6 shl; sub; cmp; cmovb; kmovq; vmovdqu# {k}{z} (unverified)
 loop.tail_masked_mut    any32/any64                 N    1  vmovdqu# {k}
 loop.tail_masked_mut    any8/any16                  N    1  vmovdqu# {k}
 loop.tail_scalar        any                         N    0  none

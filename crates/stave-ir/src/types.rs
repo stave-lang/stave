@@ -83,12 +83,10 @@ impl FloatBits {
     }
 }
 
-/// Vector / mask lane count: fixed, or the sizeless SVE count (`n`). `Fixed` sorts first.
+/// Vector / mask lane count, a literal (a power of two from 2 to 64 in verified IR). Its own type
+/// so it cannot be swapped with a mask's lane width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Lanes {
-    Fixed(u8),
-    Native,
-}
+pub struct Lanes(pub u8);
 
 /// A generic argument of an ADT: a type, or a const value (printed as a decimal integer).
 /// Types sort before consts at the same position.
@@ -642,10 +640,6 @@ pub fn key_text(k: &TypeKey) -> String {
 /// [`key_text`] with each component type spelled by `spell` (`key_text` spells `t<N>`).
 pub fn key_text_with(k: &TypeKey, spell: &mut dyn FnMut(&mut String, TypeId)) -> String {
     let mut s = String::new();
-    let lanes = |n: &Lanes| match n {
-        Lanes::Fixed(k) => k.to_string(),
-        Lanes::Native => String::from("n"),
-    };
     match k {
         TypeKey::Int { signed, bits } => {
             let _ = write!(s, "int {} {}", if *signed { "s" } else { "u" }, bits.text());
@@ -712,10 +706,10 @@ pub fn key_text_with(k: &TypeKey, spell: &mut dyn FnMut(&mut String, TypeId)) ->
         TypeKey::Vec { lane, n } => {
             s.push_str("vec ");
             spell(&mut s, *lane);
-            let _ = write!(s, " {}", lanes(n));
+            let _ = write!(s, " {}", n.0);
         }
         TypeKey::Mask { width, n } => {
-            let _ = write!(s, "mask {} {}", width, lanes(n));
+            let _ = write!(s, "mask {} {}", width, n.0);
         }
         TypeKey::Param(i) => {
             let _ = write!(s, "param {i}");

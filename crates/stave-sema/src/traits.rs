@@ -219,7 +219,7 @@ fn lay_enter<E: LayoutEnv + ?Sized>(
                 TypeKind::Array { elem, len: ConstArg::Value(_) } | TypeKind::Range { elem, .. } => {
                     vec![*elem]
                 }
-                TypeKind::Vector { lane, n: crate::prim::Lanes::Fixed(_) } => vec![*lane],
+                TypeKind::Vector { lane, .. } => vec![*lane],
                 TypeKind::Tuple(ts) => ts.to_vec(),
                 _ => Vec::new(),
             };
@@ -269,12 +269,12 @@ pub fn scalar_layout(
             let f = sub(*elem)?;
             struct_layout(&[f, f], 0)?
         }
-        TypeKind::Vector { lane, n: crate::prim::Lanes::Fixed(n) } => {
+        TypeKind::Vector { lane, n: crate::prim::Lanes(n) } => {
             let (s, _) = sub(*lane)?;
             let total = s.checked_mul(*n as u64).ok_or(NoLayout::Overflow)?;
             (total, total)
         }
-        TypeKind::Mask { width, n: crate::prim::Lanes::Fixed(n) } => {
+        TypeKind::Mask { width, n: crate::prim::Lanes(n) } => {
             let total = (*width as u64 / 8) * (*n as u64);
             (total, total)
         }
@@ -288,7 +288,7 @@ pub fn scalar_layout(
 pub enum Unlaid {
     /// A generic param, `Self`, or an array whose length is a const param.
     Param,
-    /// `str`, a slice, or a sizeless vector or mask by value.
+    /// `str` or a slice by value.
     Unsized,
     /// A type that holds itself by value, one nested past the type depth limit, or an ADT
     /// without a definition.
@@ -309,8 +309,6 @@ pub fn unlaid<E: LayoutEnv + ?Sized>(env: &mut E, t: TypeId) -> Unlaid {
         let parts: Vec<TypeId> = match env.kind(t).clone() {
             TypeKind::Param(_) | TypeKind::ConstParam(_) | TypeKind::SelfTy => return Unlaid::Param,
             TypeKind::Str | TypeKind::Slice { .. } => return Unlaid::Unsized,
-            TypeKind::Vector { n: crate::prim::Lanes::Native, .. }
-            | TypeKind::Mask { n: crate::prim::Lanes::Native, .. } => return Unlaid::Unsized,
             TypeKind::Array { len: ConstArg::Param(_), .. } => return Unlaid::Param,
             TypeKind::Array { elem, len: ConstArg::Value(_) } | TypeKind::Range { elem, .. } => vec![elem],
             TypeKind::Vector { lane, .. } => vec![lane],

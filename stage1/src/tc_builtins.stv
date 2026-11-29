@@ -216,9 +216,9 @@ fn lane_ok(tab: &types.Table, t: u32) -> bool {
     return (tag == types.TK_INT && tab.b_of(t) != types.W_SIZE) || tag == types.TK_FLOAT;
 }
 
-// Whether n is the lane count of a vector or mask: a literal count or the sizeless one.
+// Whether n is the lane count of a vector or mask.
 fn lanes_ok(n: u32) -> bool {
-    return n == types.LANES_N || n == 2 || n == 4 || n == 8 || n == 16 || n == 32 || n == 64;
+    return n == 2 || n == 4 || n == 8 || n == 16 || n == 32 || n == 64;
 }
 
 // The bits of lane type t.
@@ -233,9 +233,9 @@ fn width_code(bits: u32) -> u32 {
     return if bits == 8 then types.W_8 else if bits == 16 then types.W_16 else if bits == 32 then types.W_32 else types.W_64;
 }
 
-// The vector `lane x n` has a half (`split`, `widen_*`): fixed and at least 4 lanes.
+// The vector `lane x n` has a half (`split`, `widen_*`): at least 4 lanes.
 fn half_ok(n: u32) -> bool {
-    return n != types.LANES_N && n >= 4;
+    return n >= 4;
 }
 
 // Whether lane type t has a lane type of twice its bits (`widen_lo`).
@@ -267,10 +267,9 @@ fn narrow_lane(tab: &mut types.Table, t: u32) -> u32 {
     return tab.int(s, w);
 }
 
-// The bytes of vector c (stage0 `vec_bytes`): 0 for a sizeless one.
+// The bytes of vector c (stage0 `vec_bytes`).
 fn vec_bytes(tab: &types.Table, c: u32) -> u32 {
-    let n = tab.b_of(c);
-    return if n == types.LANES_N then 0u32 else lane_bits(tab, tab.a_of(c)) / 8 * n;
+    return lane_bits(tab, tab.a_of(c)) / 8 * tab.b_of(c);
 }
 
 // The mask of the lanes of vector c.
@@ -314,16 +313,15 @@ fn vector_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     if k == K_ABS_WRAP { return tab.is_signed(lane); }
     if k == K_SPLIT { return half_ok(n); }
     if k == K_WIDEN_LO || k == K_WIDEN_HI { return half_ok(n) && widen_ok(tab, lane); }
-    if k == K_NARROW_WRAP || k == K_NARROW_SAT { return n != types.LANES_N && n <= 32 && narrow_ok(tab, lane); }
+    if k == K_NARROW_WRAP || k == K_NARROW_SAT { return n <= 32 && narrow_ok(tab, lane); }
     return k == K_COMPRESS || k == K_EXPAND || k == K_STORE || k == K_STORE_MASKED || k == K_SCATTER || k == K_STORE_STREAM || k == K_STORE_ALIGNED || k == K_PERMUTE || k == K_BITCAST;
 }
 
-// `&[lane align A]` (`&mut` when `mutable`) of vector c, A its bytes (0 for a sizeless one): the
-// least aligned slice an aligned load or store of c takes.
+// `&[lane align A]` (`&mut` when `mutable`) of vector c, A its bytes: the least aligned slice an
+// aligned load or store of c takes.
 fn aligned_slice(tab: &mut types.Table, c: u32, mutable: bool) -> u32 {
     let l = tab.a_of(c);
-    let n = tab.b_of(c);
-    let bytes = if n == types.LANES_N then 0u32 else lane_bits(tab, l) / 8 * n;
+    let bytes = vec_bytes(tab, c);
     let s = tab.key(types.TK_SLICE, l, bytes);
     return tab.mk_ref(mutable, s);
 }

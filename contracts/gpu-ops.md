@@ -29,7 +29,7 @@ are supported.
 
 Fixed vectors up to 128 bits (`f32x4`, `i32x4`, `u8x16`, `f16x8`, …) are allowed in registers. Lane
 operations lower to per-lane scalar instructions, plus `ld.v2`/`ld.v4` and `st.v2`/`st.v4` for
-aligned loads and stores. Wider vectors and sizeless vectors in device code are E0702/E0710.
+aligned loads and stores. Wider vectors in device code are E0702.
 Horizontal operations (`reduce_*`, `permute`, `compress`) are M.
 
 ## Device memory
@@ -118,8 +118,8 @@ error-record path is PTX lowering, not checked IR.
 ## Unavailable in device code (E1101 / E1102)
 
 Heap allocation (`Vec`, `String`, `Map`, allocator), file and console I/O, threads and `scope`,
-`extern "C"` calls, `dispatch`, recursion, calls through fn values, `f"…"` strings, and sizeless
-vectors. Closures that are inlined are allowed.
+`extern "C"` calls, `dispatch`, recursion, calls through fn values, and `f"…"` strings.
+Closures that are inlined are allowed.
 
 ## Host operations (`std.gpu`; all return `Result`)
 

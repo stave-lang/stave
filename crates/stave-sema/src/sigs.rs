@@ -1056,16 +1056,12 @@ fn lower_prim<H: LowerHost>(
         }
         Prim::Vector { lane, n: lanes } => {
             let l = h.scalar_ty(lane);
-            if let Lanes::Fixed(k) = lanes {
-                let bits = types::lane_bits(h.kind(l)) * k as u32;
-                h.vector_width(icx.node_span(n), icx.tok_str(icx.a(n)), bits);
-            }
+            let bits = types::lane_bits(h.kind(l)) * lanes.0 as u32;
+            h.vector_width(icx.node_span(n), icx.tok_str(icx.a(n)), bits);
             h.intern(TypeKind::Vector { lane: l, n: lanes })
         }
         Prim::Mask { width, n: lanes } => {
-            if let Lanes::Fixed(k) = lanes {
-                h.vector_width(icx.node_span(n), icx.tok_str(icx.a(n)), width as u32 * k as u32);
-            }
+            h.vector_width(icx.node_span(n), icx.tok_str(icx.a(n)), width as u32 * lanes.0 as u32);
             h.intern(TypeKind::Mask { width, n: lanes })
         }
         Prim::VecGeneric | Prim::MaskGeneric => {
@@ -1092,9 +1088,7 @@ fn lower_prim<H: LowerHost>(
                 h.error_ty()
             };
             let lanes = match second {
-                GArg::Const(ConstArg::Value(v)) if matches!(v, 2 | 4 | 8 | 16 | 32 | 64) => {
-                    Lanes::Fixed(v as u8)
-                }
+                GArg::Const(ConstArg::Value(v)) if matches!(v, 2 | 4 | 8 | 16 | 32 | 64) => Lanes(v as u8),
                 GArg::Const(ConstArg::Error) => return h.error_ty(),
                 _ => return not_fixed(h, kids[1]),
             };
@@ -1126,8 +1120,7 @@ fn lower_prim<H: LowerHost>(
                     if !lane_ok {
                         let spelled = icx.node_text(n).to_string();
                         let shown = types::display(h, &NameCx { prog: h.prog(), generics: &[] }, lane);
-                        let Lanes::Fixed(k) = lanes else { return h.error_ty() };
-                        let k = k.to_string();
+                        let k = lanes.0.to_string();
                         let d = mk(
                             "E0609",
                             Some("lane-type"),

@@ -402,8 +402,8 @@ impl Rng {
         (0..vt.n).map(|_| self.lane(vt.l)).collect()
     }
 
-    /// A mask as raw lane values: all, none, or a random mix. A lane is all zeros or all ones: any
-    /// other pattern is undefined behaviour.
+    /// A mask as raw lane values: all, none, or a random mix. A lane is all zeros or all ones, as
+    /// in every mask value (a load makes it so).
     pub fn mask(&mut self, w: u32, n: u32) -> Vec<u64> {
         let ones = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
         let kind = self.below(6);
@@ -521,11 +521,11 @@ impl Cx {
     pub fn vty(&mut self, vt: VT) -> TypeId {
         assert!(vt.fits(), "{vt:?}");
         let lane = self.lane(vt.l);
-        self.p.m.types.intern(TypeKey::Vec { lane, n: Lanes::Fixed(vt.n as u8) })
+        self.p.m.types.intern(TypeKey::Vec { lane, n: Lanes(vt.n as u8) })
     }
 
     pub fn mty(&mut self, w: u32, n: u32) -> TypeId {
-        self.p.m.types.intern(TypeKey::Mask { width: w as u8, n: Lanes::Fixed(n as u8) })
+        self.p.m.types.intern(TypeKey::Mask { width: w as u8, n: Lanes(n as u8) })
     }
 
     /// The mask type of compares on `vt`.

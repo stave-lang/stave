@@ -410,14 +410,6 @@ fn push_gargs(buf: &mut vec.Vec<u8>, xs: &[u32], num: &[u32], nt: u32) {
     }
 }
 
-fn push_lanes(buf: &mut vec.Vec<u8>, l: u32) {
-    if l == types.LANES_N {
-        buf.push(110);
-    } else {
-        text.push_u32(buf, l);
-    }
-}
-
 // The checked-IR `TypeKey` text of type t, components numbered by `num`.
 fn key_text(buf: &mut vec.Vec<u8>, tab: &types.Table, t: u32, num: &[u32], nt: u32) {
     let tag = tab.tag_of(t);
@@ -483,12 +475,12 @@ fn key_text(buf: &mut vec.Vec<u8>, tab: &types.Table, t: u32, num: &[u32], nt: u
         push_str(buf, "vec ");
         push_ty(buf, a, num, nt);
         buf.push(32);
-        push_lanes(buf, b);
+        text.push_u32(buf, b);
     } else if tag == types.TK_MASK {
         push_str(buf, "mask ");
         text.push_u32(buf, a);
         buf.push(32);
-        push_lanes(buf, b);
+        text.push_u32(buf, b);
     } else if tag == types.TK_PARAM {
         push_str(buf, "param ");
         text.push_u32(buf, a);

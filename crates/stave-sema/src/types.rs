@@ -1070,10 +1070,6 @@ fn display_into<I: Interner + ?Sized>(cx: &I, names: &dyn Names, t: TypeId, s: &
         return;
     }
     let rec = |t: TypeId, s: &mut String| display_into(cx, names, t, s, depth + 1);
-    let lanes = |n: &Lanes| match n {
-        Lanes::Fixed(k) => k.to_string(),
-        Lanes::Native => "n".to_string(),
-    };
     match cx.kind(t) {
         k @ (TypeKind::Int { .. } | TypeKind::Float(_) | TypeKind::Bool | TypeKind::Char | TypeKind::Str) => {
             s.push_str(type_scalar(k).map_or("?", |x| x.name()))
@@ -1170,9 +1166,9 @@ fn display_into<I: Interner + ?Sized>(cx: &I, names: &dyn Names, t: TypeId, s: &
         }
         TypeKind::Vector { lane, n } => {
             let l = type_scalar(cx.kind(*lane)).map_or("?", |x| x.name());
-            s.push_str(&format!("{l}x{}", lanes(n)));
+            s.push_str(&format!("{l}x{}", n.0));
         }
-        TypeKind::Mask { width, n } => s.push_str(&format!("mask{width}x{}", lanes(n))),
+        TypeKind::Mask { width, n } => s.push_str(&format!("mask{width}x{}", n.0)),
         TypeKind::Param(i) | TypeKind::ConstParam(i) => s.push_str(&names.param_name(*i)),
         TypeKind::Never => s.push_str("never"),
         TypeKind::Range { elem, inclusive } => {
@@ -1203,10 +1199,6 @@ pub fn type_key_text(table: &TypeTable, t: TypeId) -> String {
 /// numbers a subset of the table by rank).
 pub fn type_key_text_as<I: Interner + ?Sized>(table: &I, t: TypeId, num: &dyn Fn(TypeId) -> u32) -> String {
     let tid = |x: &TypeId| format!("t{}", num(*x));
-    let lanes = |n: &Lanes| match n {
-        Lanes::Fixed(k) => k.to_string(),
-        Lanes::Native => "n".to_string(),
-    };
     let carg = |c: &ConstArg| const_arg_text(*c);
     match table.kind(t) {
         TypeKind::Int { signed, bits } => {
@@ -1279,8 +1271,8 @@ pub fn type_key_text_as<I: Interner + ?Sized>(table: &I, t: TypeId, num: &dyn Fn
             }
             s
         }
-        TypeKind::Vector { lane, n } => format!("vec {} {}", tid(lane), lanes(n)),
-        TypeKind::Mask { width, n } => format!("mask {width} {}", lanes(n)),
+        TypeKind::Vector { lane, n } => format!("vec {} {}", tid(lane), n.0),
+        TypeKind::Mask { width, n } => format!("mask {width} {}", n.0),
         TypeKind::Param(i) => format!("param {i}"),
         TypeKind::ConstParam(i) => format!("constparam {i}"),
         TypeKind::Never => "never".into(),

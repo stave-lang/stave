@@ -95,27 +95,15 @@ impl<H: Host> Interp<'_, H> {
         }
         if let Some((bits, n)) = simd::mask_shape(&self.m.types, t) {
             let w = (bits / 8) as u64;
-            let ones = u64::MAX >> (64 - bits);
             let mut out = Vec::with_capacity(n as usize);
             for k in 0..n as u64 {
-                let at = addr.wrapping_add(k * w);
-                let raw = self.mem.read_uint(at, w).map_err(Self::fault(func, site))?;
-                // a mask lane is all zeros or all ones; any other pattern is undefined behaviour
-                if raw != 0 && raw != ones {
-                    return Err(InterpError::MaskLaneFault {
-                        addr: at,
-                        lane: k as u32,
-                        bits,
-                        value: raw,
-                        func,
-                        site,
-                    });
-                }
+                let raw = self.mem.read_uint(addr.wrapping_add(k * w), w).map_err(Self::fault(func, site))?;
+                // a mask lane read from memory is set iff any of its bits is
                 out.push(raw != 0);
             }
             return Ok(mask_val(out));
         }
-        Err(unsupported("sizeless vector in memory".into()))
+        Err(malformed("vector or mask type expected"))
     }
 
     pub(super) fn store_bytes(&mut self, t: TypeId, addr: u64, v: &Val, func: FuncId, site: Site) -> R<()> {
@@ -140,7 +128,7 @@ impl<H: Host> Interp<'_, H> {
             }
             return Ok(());
         }
-        Err(unsupported("sizeless vector in memory".into()))
+        Err(malformed("vector or mask type expected"))
     }
 
     #[allow(clippy::too_many_arguments)]

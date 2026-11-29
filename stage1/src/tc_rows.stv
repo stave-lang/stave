@@ -860,7 +860,6 @@ impl Typeck {
         }
         // `permute::<[i0, ..]>`: one index per lane, each a plain int literal below the lanes
         let n = tab.b_of(c);
-        if n == types.LANES_N { return self.bt.ret(tab, m, c); }
         let ks = tree.kids.row(ga as usize);
         if ks.len() != 1 { return self.err(); }
         let a = tree.tok.as_slice()[self.base + ks[0] as usize];
@@ -905,9 +904,9 @@ pub fn headless_impls(ds: &decls.Decls) -> (vec.Vec<u32>, vec.Vec<u32>) {
 }
 
 // Whether v (decided) is a gather / scatter index for want as it is: a vector of unsigned lanes
-// with want's fixed lane count.
+// with want's lane count.
 fn index_ok(tab: &types.Table, v: u32, want: u32) -> bool {
-    if v == NONE || tab.tag_of(v) != types.TK_VECTOR || tab.b_of(want) == types.LANES_N || tab.b_of(v) != tab.b_of(want) { return false; }
+    if v == NONE || tab.tag_of(v) != types.TK_VECTOR || tab.b_of(v) != tab.b_of(want) { return false; }
     let l = tab.a_of(v);
     return tab.tag_of(l) == types.TK_INT && !tab.is_signed(l);
 }

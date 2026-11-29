@@ -1629,12 +1629,17 @@ fix = { description = "use an array `[{lane}; {n}]`, or a vector of a lane type 
 code = "E0700"
 severity = "error"
 area = "features"
-rule = "operation unavailable (class U) on the target, outside `emulate { }`"
-holes = { op = "name", type = "type", target = "text-literal" }
+rule = "operation unavailable (class U) for the function's features (the target baseline plus its `needs`), outside `emulate { }`. Case `needs`: in a function with `needs(..)`"
+holes = { op = "name", type = "type", target = "text-literal", features = "name" }
 choices = { target = ["x86_64-linux", "x86_64-linux-v2", "x86_64-linux-v3", "x86_64-linux-v4", "aarch64-linux", "aarch64-linux+sve", "aarch64-linux+sve2", "gpu-sm86"] }
 message = "`{op}` on `{type}` is not available on target `{target}`"
 labels = [{ at = "primary", text = "class U on `{target}`" }]
 fix = { description = "wrap the code in `emulate {{ ... }}`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target {target} --op {op}`)" }
+
+[diag.cases.needs]
+message = "`{op}` on `{type}` is not available with `needs({features})` on target `{target}`"
+labels = [{ at = "primary", text = "class U with these features" }]
+fix = { description = "add a feature that lowers `{op}` to the `needs(...)` list (`stave lowering --op {op}` shows the cells that need one), or wrap the code in `emulate {{ ... }}`" }
 
 [[diag]]
 code = "E0701"
@@ -1769,83 +1774,43 @@ fix = { description = "remove `needs(...)`: move the body to a fn with `needs(..
 
 [[diag]]
 code = "E0710"
-severity = "error"
-area = "features"
-rule = "sizeless vector used without `needs(sve)` (planned)"
-holes = { type = "type" }
-message = "sizeless vector `{type}` used without `needs(sve)`"
-labels = [{ at = "primary", text = "sizeless vector" }]
-fix = { description = "add `needs(sve)` to the enclosing function" }
+rule = "retired: a sizeless vector used without `needs(sve)`; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"
+retired = true
 
 [[diag]]
 code = "E0711"
-severity = "error"
-area = "features"
-rule = "sizeless vector as an ADT field (planned)"
-holes = { type = "type" }
-message = "sizeless vector `{type}` cannot be a field"
-labels = [{ at = "primary", text = "sizeless field type" }]
-fix = { description = "store the lanes in a slice or a fixed-size vector, and load `{type}` inside the function" }
+rule = "retired: a sizeless vector as an ADT field; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"
+retired = true
 
 [[diag]]
 code = "E0712"
-severity = "error"
-area = "features"
-rule = "sizeless vector as an array element (planned)"
-holes = { type = "type" }
-message = "sizeless vector `{type}` cannot be an array element"
-labels = [{ at = "primary", text = "sizeless element type" }]
-fix = { description = "use an array or slice of the lane type, and load `{type}` from it" }
+rule = "retired: a sizeless vector as an array element; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"
+retired = true
 
 [[diag]]
 code = "E0713"
-severity = "error"
-area = "features"
-rule = "sizeless vector as a global or const (planned)"
-holes = { type = "type" }
-message = "sizeless vector `{type}` cannot be a const"
-labels = [{ at = "primary", text = "sizeless const type" }]
-fix = { description = "keep a scalar const and build the vector inside the function with `splat`" }
+rule = "retired: a sizeless vector as a global or const; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"
+retired = true
 
 [[diag]]
 code = "E0714"
-severity = "error"
-area = "features"
-rule = "`size_of` or pointer arithmetic on a sizeless type (planned)"
-holes = { type = "type" }
-message = "`size_of` or pointer arithmetic on sizeless type `{type}`"
-labels = [{ at = "primary", text = "size unknown at compile time" }]
-fix = { description = "compute with the lane type's size times the run-time lane count instead" }
+rule = "retired: `size_of` or pointer arithmetic on a sizeless type; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"
+retired = true
 
 [[diag]]
 code = "E0715"
-severity = "error"
-area = "features"
-rule = "sizeless vector captured by a closure (planned)"
-holes = { name = "name", type = "type" }
-message = "closure captures `{name}` of sizeless vector type `{type}`"
-labels = [{ at = "primary", text = "captured here" }]
-fix = { description = "pass `{name}` to the closure as a parameter instead of capturing it" }
+rule = "retired: a sizeless vector captured by a closure; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"
+retired = true
 
 [[diag]]
 code = "E0716"
-severity = "error"
-area = "features"
-rule = "sizeless vector as a generic argument that needs a size (planned)"
-holes = { type = "type", generic = "path" }
-message = "sizeless vector `{type}` as a type argument of `{generic}`, which needs a sized type"
-labels = [{ at = "primary", text = "sizeless type argument" }]
-fix = { description = "use a fixed-size vector type here, or pass the lanes as a slice" }
+rule = "retired: a sizeless vector as a generic argument that needs a size; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"
+retired = true
 
 [[diag]]
 code = "E0717"
-severity = "error"
-area = "features"
-rule = "VL-dependent float reduction on a sizeless vector (use `reduce_add_ordered`) (planned)"
-holes = { op = "name", type = "type" }
-message = "`{op}` on sizeless `{type}` gives a result that depends on the vector length"
-labels = [{ at = "primary", text = "vector-length-dependent reduction" }]
-fix = { description = "use `acc = v.reduce_add_ordered(acc);`, whose result does not depend on the vector length" }
+rule = "retired: a vector-length-dependent float reduction on a sizeless vector; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"
+retired = true
 
 [[diag]]
 code = "E0718"

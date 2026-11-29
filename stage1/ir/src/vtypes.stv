@@ -554,7 +554,6 @@ impl Layouts {
             return (L_OK, size, al);
         }
         if tag == types.TK_VECTOR {
-            if b == types.LANES_N { return (L_UNSIZED, 0, 0); }
             let (e, ls, _) = self.get(st, a, depth);
             if e != L_OK { return (e, 0, 0); }
             let (ok, size) = mul_ok(ls, b as u64);
@@ -562,7 +561,6 @@ impl Layouts {
             return (L_OK, size, if size == 0 then 1u64 else size);
         }
         if tag == types.TK_MASK {
-            if b == types.LANES_N { return (L_UNSIZED, 0, 0); }
             let w = (a / 8) as u64;
             let size = (if w == 0 then 1u64 else w) * (b as u64);
             return (L_OK, size, if size == 0 then 1u64 else size);

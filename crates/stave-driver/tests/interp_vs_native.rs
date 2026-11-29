@@ -424,33 +424,15 @@ fn simd_programs_run_in_the_interpreter() {
     assert!(failures.is_empty(), "{} failure(s):\n{}", failures.len(), failures.join("\n"));
 }
 
-/// A mask loaded from memory with a lane that is neither all zeros nor all ones is undefined
-/// behaviour: the interpreter reports a fault at the load that names the lane.
-#[test]
-fn malformed_mask_load_is_an_interpreter_fault() {
-    let p = repo().join("tests/conformance/simd/ub_mask_bits.stv");
-    for target in ["x86_64-linux", "aarch64-linux"].map(|t| Triple::parse(t).unwrap()) {
-        let out = lower_only(&p, target);
-        let m = out.for_interp().unwrap();
-        match interp::run(m, "main.main", target, &[], &[], Limits::default()) {
-            Err(e) => assert!(
-                e.contains("MaskLaneFault") && e.contains("lane: 2, bits: 32, value: 1,"),
-                "{target}: {e}"
-            ),
-            Ok(r) => panic!("{target}: ran to the end\n{}", show(&r.ran)),
-        }
-    }
-}
-
 /// (lane bits, lanes): a sample of the vectors that `load_masked` reads lane by lane on some
 /// x86-64 level (128 bits or less before AVX; 8- and 16-bit lanes at every level below the v4
 /// set).
 const MASKED_LOAD_SHAPES: &[(u32, u32)] =
     &[(8, 2), (8, 16), (8, 32), (16, 8), (16, 16), (32, 2), (32, 4), (64, 2)];
 
-/// A program that loads through a mask whose lane 0 is all ones, whose last lane is `bad`, and
-/// whose other lanes are zero: first from a slice that holds every lane, then from a slice of one
-/// element. Element 0 is 7, the others 99.
+/// A program that loads through a mask whose lane 0 is all ones, whose last lane holds the bits
+/// `bad`, and whose other lanes are zero: first from a slice that holds every lane, then from a
+/// slice of one element. Element 0 is 7, the others 99.
 fn masked_load_source(bits: u32, n: u32, bad: u64) -> String {
     let (t, ones, last) = (format!("u{bits}"), u64::MAX >> (64 - bits), n - 1);
     format!(
@@ -472,8 +454,10 @@ fn main() -> i32 {{
     let mut raw: [{t}; {n}] = [0; {n}];
     raw[0] = {ones};
     raw[{last}] = {bad};
-    let p = &raw as *const [{t}; {n}] as *const mask{bits}x{n};
-    let m = unsafe("the last lane is neither all zeros nor all ones: undefined behaviour") *p;
+    let mut m = mask{bits}x{n}.none();
+    unsafe("m is a live mask{bits}x{n}, aligned for {t}") {{
+        *(&mut m as *mut mask{bits}x{n} as *mut [{t}; {n}]) = raw;
+    }}
     show({t}x{n}.load_masked(&xs, 0, m));
     show({t}x{n}.load_masked(&xs[0..1], 0, m));
     return 0;
@@ -482,39 +466,35 @@ fn main() -> i32 {{
     )
 }
 
-/// Which bit of an ill-formed mask lane a backend tests is open, but `load_masked` bounds-checks
-/// and reads the same lanes, so it never reads past its slice. The interpreter faults at the mask
-/// load. A native build takes the lane as active (the load of the short slice traps `Bounds`) or
-/// as inactive (neither load reads it).
+/// A mask lane read from memory is set iff any of its bits is, at every lane width and vector
+/// level: the last lane, with one bit set, is active, so the load from the short slice traps
+/// `Bounds` after the first line, in the interpreter and in native debug and release builds.
 #[test]
-fn malformed_mask_load_masked_reads_only_checked_lanes() {
+fn mask_lanes_with_any_bit_set_are_active() {
     struct Case {
         name: String,
         path: PathBuf,
         vector_bits: u32,
-        /// The accepted (exit status, stdout) pairs.
-        accepted: Vec<(i32, String)>,
+        /// What the first load prints.
+        stdout: String,
     }
     let tmp = TempDir::new("ivn-mask").unwrap();
-    // `u32x4`, lane 1 = 1, a slice of one element: the exit status is the sum of the lanes read
-    let probe = repo().join("tests/conformance/simd/ub_mask_load_masked.stv");
-    let mut cases = vec![Case {
-        name: "ub_mask_load_masked".into(),
-        path: probe,
-        vector_bits: 128,
-        accepted: vec![(10, String::new()), (101, String::new())],
-    }];
+    let mut cases = Vec::new();
     for &(bits, n) in MASKED_LOAD_SHAPES {
         // the lowest bit alone, and the sign bit alone (the same pattern kind in 8-bit lanes)
         for bad in [1u64, 1 << (bits - 1)] {
             let name = format!("mask{bits}x{n}_{bad:#x}");
             let path = tmp.path().join(format!("{name}.stv"));
             std::fs::write(&path, masked_load_source(bits, n, bad)).unwrap();
-            let line = |last: u32| format!(" 7{} {last}\n", " 0".repeat(n as usize - 2));
-            let accepted = vec![(101, line(99)), (0, line(0).repeat(2))];
-            cases.push(Case { name, path, vector_bits: bits * n, accepted });
+            let stdout = format!(" 7{} 99\n", " 0".repeat(n as usize - 2));
+            cases.push(Case { name, path, vector_bits: bits * n, stdout });
         }
     }
+    let ok = |r: &Ran, want: &str| {
+        r.exit & 0xff == 101
+            && r.stdout == want.as_bytes()
+            && String::from_utf8_lossy(&r.stderr).starts_with("panic: Bounds ")
+    };
     let mut failures = Vec::new();
     for target in ["x86_64-linux", "x86_64-linux-v3", "aarch64-linux"].map(|t| Triple::parse(t).unwrap()) {
         let how = runner(target);
@@ -523,9 +503,9 @@ fn malformed_mask_load_masked_reads_only_checked_lanes() {
             let name = &c.name;
             let out = lower_only(&c.path, target);
             match interp::run(out.for_interp().unwrap(), "main.main", target, &[], &[], Limits::default()) {
-                Err(e) if e.contains("MaskLaneFault") => {}
+                Ok(r) if ok(&r.ran, &c.stdout) => {}
+                Ok(r) => failures.push(format!("{name} [{target}]: interpreter\n{}", show(&r.ran))),
                 Err(e) => failures.push(format!("{name} [{target}]: interpreter: {e}")),
-                Ok(r) => failures.push(format!("{name} [{target}]: interpreter ran on\n{}", show(&r.ran))),
             }
             let Some(runner) = how else { continue };
             for (release, mode) in [(false, "debug"), (true, "release")] {
@@ -534,13 +514,65 @@ fn malformed_mask_load_masked_reads_only_checked_lanes() {
                 built.image.as_ref().unwrap().write_file(&bin).unwrap();
                 let spec = RunSpec { args: &[], runner, cwd: Some(tmp.path()), inherit: false };
                 let got = exec::run(&bin, &spec).unwrap_or_else(|e| panic!("{}: {e}", bin.display()));
-                let trap = String::from_utf8_lossy(&got.stderr).starts_with("panic: Bounds ");
-                let ok = c.accepted.iter().any(|(exit, stdout)| {
-                    got.exit == *exit && got.stdout == stdout.as_bytes() && trap == (*exit == 101)
-                });
-                if !ok {
+                if !ok(&got, &c.stdout) {
                     failures.push(format!("{name} [{target} {mode}]\n{}", show(&got)));
                 }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failure(s):\n{}", failures.len(), failures.join("\n"));
+}
+
+/// An `Option<mask32x4>` read from bytes laid out as stave-ir `layout` places it (the `u32` tag at
+/// 0, `Some` = 1; the payload at 16): the load makes the payload's lanes all ones or all zeros, in
+/// the copy's bytes too.
+const ENUM_MASK_SOURCE: &str = r#"import std.io;
+
+fn main() -> i32 {
+    let tag: [u32; 4] = [1, 0, 0, 0];
+    let bits: [u32; 4] = [2147483648, 0, 1, 0];
+    let buf: [u32x4; 2] = [u32x4.load(&tag, 0), u32x4.load(&bits, 0)];
+    let o = unsafe("buf holds an Option<mask32x4>: 32 bytes, aligned, every byte written") *(&buf as *const [u32x4; 2] as *const Option<mask32x4>);
+    let b = match o {
+        Option.Some(m) => m.to_bits(),
+        Option.None => 99,
+    };
+    let w = unsafe("o is a live local of 32 bytes") *(&o as *const Option<mask32x4> as *const [u32x4; 2]);
+    let mut out: [u32; 4] = [0, 0, 0, 0];
+    w[1].store(&mut out, 0);
+    let x = out[0];
+    let y = out[1];
+    let z = out[2];
+    io.print(f"{b} {x} {y} {z}\n");
+    return 0;
+}
+"#;
+
+/// The masks inside an aggregate are normalized by its load, under an enum's tag test too: the
+/// interpreter and native debug and release builds print the same canonical lanes.
+#[test]
+fn mask_lanes_in_a_loaded_enum_are_normalized() {
+    let tmp = TempDir::new("ivn-mask-enum").unwrap();
+    let path = tmp.path().join("enum_mask.stv");
+    std::fs::write(&path, ENUM_MASK_SOURCE).unwrap();
+    let want = "5 4294967295 0 4294967295\n";
+    let mut failures = Vec::new();
+    for target in ["x86_64-linux", "x86_64-linux-v3", "aarch64-linux"].map(|t| Triple::parse(t).unwrap()) {
+        let out = lower_only(&path, target);
+        match interp::run(out.for_interp().unwrap(), "main.main", target, &[], &[], Limits::default()) {
+            Ok(r) if r.ran.exit == 0 && r.ran.stdout == want.as_bytes() => {}
+            Ok(r) => failures.push(format!("[{target}]: interpreter\n{}", show(&r.ran))),
+            Err(e) => failures.push(format!("[{target}]: interpreter: {e}")),
+        }
+        let Some(how) = runner(target) else { continue };
+        for (release, mode) in [(false, "debug"), (true, "release")] {
+            let built = build(&path, target, release);
+            let bin = tmp.path().join(format!("enum_mask-{target}-{mode}"));
+            built.image.as_ref().unwrap().write_file(&bin).unwrap();
+            let spec = RunSpec { args: &[], runner: how, cwd: Some(tmp.path()), inherit: false };
+            let got = exec::run(&bin, &spec).unwrap_or_else(|e| panic!("{}: {e}", bin.display()));
+            if got.exit != 0 || got.stdout != want.as_bytes() {
+                failures.push(format!("[{target} {mode}]\n{}", show(&got)));
             }
         }
     }

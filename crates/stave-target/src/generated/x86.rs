@@ -1110,7 +1110,9 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["f32", "f64"],
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::U, cost: 0, recipe: "", recipes: &["", ""], note: "", unverified: false },
-            Cell { tier: Tier::V3, feature: None, class: Class::N, cost: 1, recipe: "vfmadd213p%", recipes: &["vfmadd213ps", "vfmadd213pd"], note: "", unverified: false },
+            Cell { tier: Tier::V2, feature: Some("fma"), class: Class::N, cost: 1, recipe: "vfmadd213p%", recipes: &["vfmadd213ps", "vfmadd213pd"], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: None, class: Class::U, cost: 0, recipe: "", recipes: &["", ""], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: Some("fma"), class: Class::N, cost: 1, recipe: "vfmadd213p%", recipes: &["vfmadd213ps", "vfmadd213pd"], note: "", unverified: false },
             Cell { tier: Tier::V4, feature: None, class: Class::N, cost: 1, recipe: "vfmadd213p%", recipes: &["vfmadd213ps", "vfmadd213pd"], note: "", unverified: false },
         ],
     },
@@ -1550,7 +1552,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["m16"],
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 3, recipe: "packsswb; pmovmskb; and", recipes: &["packsswb; pmovmskb; and"], note: "packsswb leaves two bits per lane: masked to the lane count", unverified: false },
-            Cell { tier: Tier::V3, feature: None, class: Class::N, cost: 2, recipe: "vpmovmskb; pext", recipes: &["vpmovmskb; pext"], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 3, recipe: "vextracti128; vpacksswb; vpmovmskb", recipes: &["vextracti128; vpacksswb; vpmovmskb"], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: Some("bmi2"), class: Class::N, cost: 2, recipe: "vpmovmskb; pext", recipes: &["vpmovmskb; pext"], note: "", unverified: false },
             Cell { tier: Tier::V4, feature: None, class: Class::N, cost: 1, recipe: "kmovd", recipes: &["kmovd"], note: "", unverified: false },
         ],
     },
@@ -1759,7 +1762,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["i16", "u16", "f16", "bf16"],
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 51, recipe: "packsswb; pmovmskb; and; lea x16; test x8; cmovne x8; movx x8; mov x8", recipes: &["packsswb; pmovmskb; and; lea x16; test x8; cmovne x8; movx x8; mov x8", "packsswb; pmovmskb; and; lea x16; test x8; cmovne x8; movx x8; mov x8", "packsswb; pmovmskb; and; lea x16; test x8; cmovne x8; movx x8; mov x8", "packsswb; pmovmskb; and; lea x16; test x8; cmovne x8; movx x8; mov x8"], note: "up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits", unverified: false },
-            Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 12, recipe: "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", recipes: &["vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp"], note: "up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits", unverified: false },
+            Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 13, recipe: "vextracti128; vpacksswb; vpmovmskb; lea x3; test; je; bsf; movx; mov; and; jmp", recipes: &["vextracti128; vpacksswb; vpmovmskb; lea x3; test; je; bsf; movx; mov; and; jmp", "vextracti128; vpacksswb; vpmovmskb; lea x3; test; je; bsf; movx; mov; and; jmp", "vextracti128; vpacksswb; vpmovmskb; lea x3; test; je; bsf; movx; mov; and; jmp", "vextracti128; vpacksswb; vpmovmskb; lea x3; test; je; bsf; movx; mov; and; jmp"], note: "up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits", unverified: false },
+            Cell { tier: Tier::V3, feature: Some("bmi2"), class: Class::M, cost: 12, recipe: "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", recipes: &["vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp"], note: "up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits", unverified: false },
             Cell { tier: Tier::V4, feature: None, class: Class::N, cost: 1, recipe: "vmovdqu# {k}", recipes: &["vmovdqu16 {k}", "vmovdqu16 {k}", "vmovdqu16 {k}", "vmovdqu16 {k}"], note: "", unverified: false },
         ],
     },
@@ -1847,7 +1851,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["i16", "u16", "f16", "bf16"],
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 5, recipe: "packsswb; pmovmskb; and; shl; pshufb", recipes: &["packsswb; pmovmskb; and; shl; pshufb", "packsswb; pmovmskb; and; shl; pshufb", "packsswb; pmovmskb; and; shl; pshufb", "packsswb; pmovmskb; and; shl; pshufb"], note: "", unverified: false },
-            Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 17, recipe: "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", recipes: &["vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128"], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 18, recipe: "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", recipes: &["vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128"], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: Some("bmi2"), class: Class::M, cost: 17, recipe: "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", recipes: &["vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128"], note: "", unverified: false },
             Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 10, recipe: "vpmovzxwd x2; kshiftrd; vpcompressd {z} x2; kmovd; shl; popcnt; vpmovdw x2", recipes: &["vpmovzxwd x2; kshiftrd; vpcompressd {z} x2; kmovd; shl; popcnt; vpmovdw x2", "vpmovzxwd x2; kshiftrd; vpcompressd {z} x2; kmovd; shl; popcnt; vpmovdw x2", "vpmovzxwd x2; kshiftrd; vpcompressd {z} x2; kmovd; shl; popcnt; vpmovdw x2", "vpmovzxwd x2; kshiftrd; vpcompressd {z} x2; kmovd; shl; popcnt; vpmovdw x2"], note: "", unverified: false },
             Cell { tier: Tier::V4, feature: Some("avx512vbmi2"), class: Class::N, cost: 1, recipe: "vpcompress* {z}", recipes: &["vpcompressw {z}", "vpcompressw {z}", "vpcompressw {z}", "vpcompressw {z}"], note: "", unverified: false },
         ],
@@ -1893,7 +1898,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["i16", "u16", "f16", "bf16"],
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 5, recipe: "packsswb; pmovmskb; and; shl; pshufb", recipes: &["packsswb; pmovmskb; and; shl; pshufb", "packsswb; pmovmskb; and; shl; pshufb", "packsswb; pmovmskb; and; shl; pshufb", "packsswb; pmovmskb; and; shl; pshufb"], note: "", unverified: false },
-            Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 16, recipe: "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", recipes: &["vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128"], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 17, recipe: "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", recipes: &["vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128"], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: Some("bmi2"), class: Class::M, cost: 16, recipe: "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", recipes: &["vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128", "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128"], note: "", unverified: false },
             Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 10, recipe: "vpmovzxwd x2; kshiftrd; vpexpandd {z} x2; kmovd; shl; popcnt; vpmovdw x2", recipes: &["vpmovzxwd x2; kshiftrd; vpexpandd {z} x2; kmovd; shl; popcnt; vpmovdw x2", "vpmovzxwd x2; kshiftrd; vpexpandd {z} x2; kmovd; shl; popcnt; vpmovdw x2", "vpmovzxwd x2; kshiftrd; vpexpandd {z} x2; kmovd; shl; popcnt; vpmovdw x2", "vpmovzxwd x2; kshiftrd; vpexpandd {z} x2; kmovd; shl; popcnt; vpmovdw x2"], note: "vpexpandw needs avx512vbmi2: dword expands", unverified: false },
             Cell { tier: Tier::V4, feature: Some("avx512vbmi2"), class: Class::N, cost: 1, recipe: "vpexpand* {z}", recipes: &["vpexpandw {z}", "vpexpandw {z}", "vpexpandw {z}", "vpexpandw {z}"], note: "", unverified: false },
         ],
@@ -4486,7 +4492,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["f16>f32"],
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::U, cost: 0, recipe: "", recipes: &[""], note: "", unverified: false },
-            Cell { tier: Tier::V3, feature: None, class: Class::N, cost: 1, recipe: "vcvtph2ps", recipes: &["vcvtph2ps"], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: None, class: Class::U, cost: 0, recipe: "", recipes: &[""], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: Some("f16c"), class: Class::N, cost: 1, recipe: "vcvtph2ps", recipes: &["vcvtph2ps"], note: "", unverified: false },
             Cell { tier: Tier::V4, feature: None, class: Class::N, cost: 1, recipe: "vcvtph2ps", recipes: &["vcvtph2ps"], note: "", unverified: false },
         ],
     },
@@ -4497,7 +4504,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["f32>f16"],
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::U, cost: 0, recipe: "", recipes: &[""], note: "", unverified: false },
-            Cell { tier: Tier::V3, feature: None, class: Class::N, cost: 1, recipe: "vcvtps2ph 0", recipes: &["vcvtps2ph 0"], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: None, class: Class::U, cost: 0, recipe: "", recipes: &[""], note: "", unverified: false },
+            Cell { tier: Tier::V3, feature: Some("f16c"), class: Class::N, cost: 1, recipe: "vcvtps2ph 0", recipes: &["vcvtps2ph 0"], note: "", unverified: false },
             Cell { tier: Tier::V4, feature: None, class: Class::N, cost: 1, recipe: "vcvtps2ph 0", recipes: &["vcvtps2ph 0"], note: "", unverified: false },
         ],
     },
@@ -4608,7 +4616,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 5, recipe: "cmp; cmovb; movd; pshufb; pcmpgtb", recipes: &["cmp; cmovb; movd; pshufb; pcmpgtb"], note: "", unverified: false },
             Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 5, recipe: "cmp; cmovb; vmovd; vpbroadcastb; vpcmpgtb", recipes: &["cmp; cmovb; vmovd; vpbroadcastb; vpcmpgtb"], note: "", unverified: false },
-            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 4, recipe: "cmp; cmova; bzhi; kmovq", recipes: &["cmp; cmova; bzhi; kmovq"], note: "k is clamped to the lane count first", unverified: false },
+            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 7, recipe: "cmp; cmova; shl; sub; cmp; cmovb; kmovq", recipes: &["cmp; cmova; shl; sub; cmp; cmovb; kmovq"], note: "k is clamped to the lane count first; a count of 64 takes all ones", unverified: true },
+            Cell { tier: Tier::V4, feature: Some("bmi2"), class: Class::M, cost: 4, recipe: "cmp; cmova; bzhi; kmovq", recipes: &["cmp; cmova; bzhi; kmovq"], note: "k is clamped to the lane count first", unverified: false },
         ],
     },
     Entry {
@@ -4619,7 +4628,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 6, recipe: "cmp; cmovb; movd; pshuflw; punpcklqdq; pcmpgtw", recipes: &["cmp; cmovb; movd; pshuflw; punpcklqdq; pcmpgtw"], note: "", unverified: false },
             Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 5, recipe: "cmp; cmovb; vmovd; vpbroadcastw; vpcmpgtw", recipes: &["cmp; cmovb; vmovd; vpbroadcastw; vpcmpgtw"], note: "", unverified: false },
-            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 4, recipe: "cmp; cmova; bzhi; kmovq", recipes: &["cmp; cmova; bzhi; kmovq"], note: "k is clamped to the lane count first", unverified: false },
+            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 7, recipe: "cmp; cmova; shl; sub; cmp; cmovb; kmovq", recipes: &["cmp; cmova; shl; sub; cmp; cmovb; kmovq"], note: "k is clamped to the lane count first; a count of 64 takes all ones", unverified: true },
+            Cell { tier: Tier::V4, feature: Some("bmi2"), class: Class::M, cost: 4, recipe: "cmp; cmova; bzhi; kmovq", recipes: &["cmp; cmova; bzhi; kmovq"], note: "k is clamped to the lane count first", unverified: false },
         ],
     },
     Entry {
@@ -4630,7 +4640,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 5, recipe: "cmp; cmovb; movd; pshufd; pcmpgtd", recipes: &["cmp; cmovb; movd; pshufd; pcmpgtd"], note: "", unverified: false },
             Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 5, recipe: "cmp; cmovb; vmovd; vpbroadcastd; vpcmpgtd", recipes: &["cmp; cmovb; vmovd; vpbroadcastd; vpcmpgtd"], note: "", unverified: false },
-            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 4, recipe: "cmp; cmova; bzhi; kmovq", recipes: &["cmp; cmova; bzhi; kmovq"], note: "k is clamped to the lane count first", unverified: false },
+            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 7, recipe: "cmp; cmova; shl; sub; cmp; cmovb; kmovq", recipes: &["cmp; cmova; shl; sub; cmp; cmovb; kmovq"], note: "k is clamped to the lane count first; a count of 64 takes all ones", unverified: true },
+            Cell { tier: Tier::V4, feature: Some("bmi2"), class: Class::M, cost: 4, recipe: "cmp; cmova; bzhi; kmovq", recipes: &["cmp; cmova; bzhi; kmovq"], note: "k is clamped to the lane count first", unverified: false },
         ],
     },
     Entry {
@@ -4641,7 +4652,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 5, recipe: "cmp; cmovb; movd; punpcklqdq; pcmpgtq", recipes: &["cmp; cmovb; movd; punpcklqdq; pcmpgtq"], note: "", unverified: false },
             Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 5, recipe: "cmp; cmovb; vmovd; vpbroadcastq; vpcmpgtq", recipes: &["cmp; cmovb; vmovd; vpbroadcastq; vpcmpgtq"], note: "", unverified: false },
-            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 4, recipe: "cmp; cmova; bzhi; kmovq", recipes: &["cmp; cmova; bzhi; kmovq"], note: "k is clamped to the lane count first", unverified: false },
+            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 7, recipe: "cmp; cmova; shl; sub; cmp; cmovb; kmovq", recipes: &["cmp; cmova; shl; sub; cmp; cmovb; kmovq"], note: "k is clamped to the lane count first; a count of 64 takes all ones", unverified: true },
+            Cell { tier: Tier::V4, feature: Some("bmi2"), class: Class::M, cost: 4, recipe: "cmp; cmova; bzhi; kmovq", recipes: &["cmp; cmova; bzhi; kmovq"], note: "k is clamped to the lane count first", unverified: false },
         ],
     },
     Entry {
@@ -4663,7 +4675,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 8, recipe: "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", recipes: &["movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu"], note: "", unverified: false },
             Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 3, recipe: "neg; vmovdqu; vpmaskmov*", recipes: &["neg; vmovdqu; vpmaskmovd", "neg; vmovdqu; vpmaskmovd", "neg; vmovdqu; vpmaskmovd", "neg; vmovdqu; vpmaskmovq", "neg; vmovdqu; vpmaskmovq", "neg; vmovdqu; vpmaskmovq"], note: "", unverified: false },
-            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 3, recipe: "bzhi; kmovq; vmovdqu# {k}{z}", recipes: &["bzhi; kmovq; vmovdqu32 {k}{z}", "bzhi; kmovq; vmovdqu32 {k}{z}", "bzhi; kmovq; vmovdqu32 {k}{z}", "bzhi; kmovq; vmovdqu64 {k}{z}", "bzhi; kmovq; vmovdqu64 {k}{z}", "bzhi; kmovq; vmovdqu64 {k}{z}"], note: "", unverified: false },
+            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 6, recipe: "shl; sub; cmp; cmovb; kmovq; vmovdqu# {k}{z}", recipes: &["shl; sub; cmp; cmovb; kmovq; vmovdqu32 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu32 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu32 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu64 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu64 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu64 {k}{z}"], note: "", unverified: true },
+            Cell { tier: Tier::V4, feature: Some("bmi2"), class: Class::M, cost: 3, recipe: "bzhi; kmovq; vmovdqu# {k}{z}", recipes: &["bzhi; kmovq; vmovdqu32 {k}{z}", "bzhi; kmovq; vmovdqu32 {k}{z}", "bzhi; kmovq; vmovdqu32 {k}{z}", "bzhi; kmovq; vmovdqu64 {k}{z}", "bzhi; kmovq; vmovdqu64 {k}{z}", "bzhi; kmovq; vmovdqu64 {k}{z}"], note: "", unverified: false },
         ],
     },
     Entry {
@@ -4674,7 +4687,8 @@ pub(super) static ENTRIES: &[Entry] = &[
         cells: &[
             Cell { tier: Tier::V2, feature: None, class: Class::M, cost: 8, recipe: "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", recipes: &["movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu", "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu"], note: "", unverified: false },
             Cell { tier: Tier::V3, feature: None, class: Class::M, cost: 8, recipe: "vmovdqa; mov; lea x2; rep movsb; vmovdqa; neg; vmovdqu", recipes: &["vmovdqa; mov; lea x2; rep movsb; vmovdqa; neg; vmovdqu", "vmovdqa; mov; lea x2; rep movsb; vmovdqa; neg; vmovdqu", "vmovdqa; mov; lea x2; rep movsb; vmovdqa; neg; vmovdqu", "vmovdqa; mov; lea x2; rep movsb; vmovdqa; neg; vmovdqu", "vmovdqa; mov; lea x2; rep movsb; vmovdqa; neg; vmovdqu", "vmovdqa; mov; lea x2; rep movsb; vmovdqa; neg; vmovdqu"], note: "", unverified: false },
-            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 3, recipe: "bzhi; kmovq; vmovdqu# {k}{z}", recipes: &["bzhi; kmovq; vmovdqu8 {k}{z}", "bzhi; kmovq; vmovdqu8 {k}{z}", "bzhi; kmovq; vmovdqu16 {k}{z}", "bzhi; kmovq; vmovdqu16 {k}{z}", "bzhi; kmovq; vmovdqu16 {k}{z}", "bzhi; kmovq; vmovdqu16 {k}{z}"], note: "", unverified: false },
+            Cell { tier: Tier::V4, feature: None, class: Class::M, cost: 6, recipe: "shl; sub; cmp; cmovb; kmovq; vmovdqu# {k}{z}", recipes: &["shl; sub; cmp; cmovb; kmovq; vmovdqu8 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu8 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu16 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu16 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu16 {k}{z}", "shl; sub; cmp; cmovb; kmovq; vmovdqu16 {k}{z}"], note: "", unverified: true },
+            Cell { tier: Tier::V4, feature: Some("bmi2"), class: Class::M, cost: 3, recipe: "bzhi; kmovq; vmovdqu# {k}{z}", recipes: &["bzhi; kmovq; vmovdqu8 {k}{z}", "bzhi; kmovq; vmovdqu8 {k}{z}", "bzhi; kmovq; vmovdqu16 {k}{z}", "bzhi; kmovq; vmovdqu16 {k}{z}", "bzhi; kmovq; vmovdqu16 {k}{z}", "bzhi; kmovq; vmovdqu16 {k}{z}"], note: "", unverified: false },
         ],
     },
     Entry {

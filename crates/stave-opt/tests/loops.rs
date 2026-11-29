@@ -52,7 +52,7 @@ fn count(b: &Body, op: Op) -> usize {
 fn double() -> (Module, FuncId, FuncId) {
     let mut m = Module::new();
     let (u32_, usize_, bool_) = (m.types.u32(), m.types.usize(), m.types.bool());
-    let v4 = m.types.intern(TypeKey::Vec { lane: u32_, n: Lanes::Fixed(4) });
+    let v4 = m.types.intern(TypeKey::Vec { lane: u32_, n: Lanes(4) });
     let arr = m.types.array(u32_, 8);
     let parr = m.types.ref_(true, arr);
     let pel = m.types.ref_(true, u32_);

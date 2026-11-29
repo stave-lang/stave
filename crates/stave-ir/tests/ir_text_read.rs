@@ -140,9 +140,9 @@ type t16 adt d0 t0 3
 type t17 fntype t0 t1 -> t15 sve2
 type t18 fntype -> t0
 type t19 vec t3 4
-type t20 vec t3 n
+type t20 vec t3 2
 type t21 mask 32 8
-type t22 mask 64 n
+type t22 mask 64 2
 type t23 adt d3 t0
 type t24 float 16
 type t25 float 32
@@ -185,10 +185,10 @@ fn every_type_key_decl_and_shape() {
         }
     );
     assert_eq!(k(18), TypeKey::FnType { params: vec![], ret: TypeId(0), features: FeatureSet::EMPTY });
-    assert_eq!(k(19), TypeKey::Vec { lane: TypeId(3), n: Lanes::Fixed(4) });
-    assert_eq!(k(20), TypeKey::Vec { lane: TypeId(3), n: Lanes::Native });
-    assert_eq!(k(21), TypeKey::Mask { width: 32, n: Lanes::Fixed(8) });
-    assert_eq!(k(22), TypeKey::Mask { width: 64, n: Lanes::Native });
+    assert_eq!(k(19), TypeKey::Vec { lane: TypeId(3), n: Lanes(4) });
+    assert_eq!(k(20), TypeKey::Vec { lane: TypeId(3), n: Lanes(2) });
+    assert_eq!(k(21), TypeKey::Mask { width: 32, n: Lanes(8) });
+    assert_eq!(k(22), TypeKey::Mask { width: 64, n: Lanes(2) });
     assert_eq!(m.types.shape(TypeId(16)), Some(&AdtShape::structure(vec![TypeId(0), TypeId(1)])));
     assert_eq!(m.types.shape(TypeId(23)), Some(&AdtShape::enumeration(vec![vec![], vec![TypeId(0)]])));
     assert_eq!(m.decls.len(), 2);

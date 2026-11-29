@@ -224,20 +224,12 @@ pub fn key_text(m: &model.Module, t: u32, o: &mut vec.Vec<u8>) {
         bytes.push_str(o, "vec t");
         bytes.push_u32(o, a);
         o.push(32);
-        lanes(o, b);
+        bytes.push_u32(o, b);
     } else {
         bytes.push_str(o, "mask ");
         bytes.push_u32(o, a);
         o.push(32);
-        lanes(o, b);
-    }
-}
-
-fn lanes(o: &mut vec.Vec<u8>, n: u32) {
-    if n == types.LANES_N {
-        o.push(110);
-    } else {
-        bytes.push_u32(o, n);
+        bytes.push_u32(o, b);
     }
 }
 

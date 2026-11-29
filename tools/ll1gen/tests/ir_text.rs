@@ -389,7 +389,7 @@ const VALID: &[(&str, &str)] = &[
     ("TypeLine", "type t16 fntype t0 t1 -> t2 avx2 bf16"),
     ("TypeLine", "type t17 fntype -> t0"),
     ("TypeLine", "type t18 vec t3 4"),
-    ("TypeLine", "type t19 vec t3 n"),
+    ("TypeLine", "type t19 vec t3 2"),
     ("TypeLine", "type t20 mask 32 8"),
     ("ShapeLine", "shape t15 struct t0 t1"),
     ("ShapeLine", "shape t21 enum | t0 | | t1 t2"),
@@ -451,6 +451,7 @@ const INVALID: &[(&str, &str, &str)] = &[
     ("a bare Name where a TId belongs", "type t0 ref mut foo", "expected \"TId\", got \"AnyWord\""),
     ("missing closing parenthesis", "b0(%0: t0:", "cannot start with \":\""),
     ("an Int where a path belongs", "decl d0 struct 5", "Path cannot start with \"Int\""),
+    ("a lane count that is no Int", "type t0 vec t1 n", "Lanes cannot start with \"AnyWord\""),
     ("trailing token", "main @0 @1", "trailing tokens at 2"),
 ];
 

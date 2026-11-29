@@ -615,6 +615,29 @@ impl Cg<'_, '_> {
         self.vb(gt, wide, d, XS1)
     }
 
+    /// Makes each lane (`w` bytes) of the `size`-byte mask in `x` all ones if any of its bits is
+    /// set, else zero, as a load of a mask does; zero bytes above `size` stay zero. Clobbers
+    /// `XS1`; `x` is not `XS1`.
+    pub(crate) fn vmask_norm(&mut self, x: Xmm, size: u32, w: u32) -> Res<()> {
+        let wide = size > 16;
+        if wide && !self.fx.avx2 {
+            // no 256-bit integer compare without AVX2: each half against pool constants (VEX
+            // memory operands, so no second scratch register)
+            let zero = self.vpool_mem(vec![0; 16]);
+            let ones = self.vpool_mem(vec![0xff; 16]);
+            self.vhigh(XS1, x)?;
+            for h in [x, XS1] {
+                self.vb_rm(by_w(w, PCMPEQ), false, h, VSrc::M(zero))?;
+                self.vb_rm(VBin::Pxor, false, h, VSrc::M(ones))?;
+            }
+            return self.vset_high(x, XS1);
+        }
+        self.vzero(XS1)?;
+        self.vb(by_w(w, PCMPEQ), wide, x, XS1)?;
+        self.vones(wide, XS1)?;
+        self.vb(VBin::Pxor, wide, x, XS1)
+    }
+
     // ---------------------------------------------------------------- dispatch
 
     pub(crate) fn vec_op(

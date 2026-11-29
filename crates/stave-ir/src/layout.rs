@@ -9,11 +9,13 @@
 //! like a struct starting at offset 4; size = the largest variant, rounded up. Vectors: lanes ×
 //! lane size, aligned to their size.
 
+use std::collections::HashMap;
+
 use crate::types::{AdtKind, IntBits, Lanes, MAX_TYPE_DEPTH, TypeId, TypeKey, TypeTable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutError {
-    /// `str`, `[T]`, or a sizeless vector by value.
+    /// `str` or `[T]` by value.
     Unsized,
     /// An ADT type without a shape.
     NoShape,
@@ -169,6 +171,79 @@ impl Layouts {
         self.get_layout(t).ok().map(|l| l.size)
     }
 
+    /// What a typed load of `t` does to the masks it holds, a mask lane being set iff any of its
+    /// bits in memory is: the steps that make every lane all ones or all zeros, in order, at
+    /// offsets from the value's address. Empty when `t` holds no mask. The masks of an enum
+    /// variant follow the [`MaskStep::IfTag`] of the variant. `None` when `t` has no layout or
+    /// needs more than about `limit` steps. Types are walked with an explicit stack.
+    pub fn mask_steps(&self, types: &TypeTable, t: TypeId, limit: usize) -> Option<Vec<MaskStep>> {
+        let mut memo: HashMap<TypeId, Vec<MaskStep>> = HashMap::new();
+        // (type, the steps of its parts are in `memo`)
+        let mut stack: Vec<(TypeId, bool)> = vec![(t, false)];
+        while let Some((u, ready)) = stack.pop() {
+            if memo.contains_key(&u) {
+                continue;
+            }
+            let l = self.get_layout(u).ok()?;
+            if !ready {
+                stack.push((u, true));
+                let parts: Vec<TypeId> = match &l.shape {
+                    Shape::Fields(fs) => fs.iter().map(|f| f.1).collect(),
+                    Shape::Array { elem, .. } => vec![*elem],
+                    Shape::Enum(vs) => vs.iter().flatten().map(|f| f.1).collect(),
+                    Shape::Scalar | Shape::Fat | Shape::Bytes => Vec::new(),
+                };
+                stack.extend(parts.into_iter().filter(|p| !memo.contains_key(p)).map(|p| (p, false)));
+                continue;
+            }
+            let mut out = Vec::new();
+            match &l.shape {
+                Shape::Bytes => {
+                    if matches!(types.key(u), Some(TypeKey::Mask { .. })) {
+                        out.push(MaskStep::Lanes { off: 0, ty: u });
+                    }
+                }
+                Shape::Fields(fs) => {
+                    for &(off, ft) in fs {
+                        append_steps(&mut out, memo.get(&ft)?, off, limit)?;
+                    }
+                }
+                Shape::Array { elem, stride, len } => {
+                    let e = memo.get(elem)?;
+                    if !e.is_empty() {
+                        for k in 0..*len {
+                            append_steps(&mut out, e, k.checked_mul(*stride)?, limit)?;
+                        }
+                    }
+                }
+                Shape::Enum(vs) => {
+                    for (tag, fs) in vs.iter().enumerate() {
+                        let at = out.len();
+                        out.push(MaskStep::IfTag { off: 0, tag: u32::try_from(tag).ok()?, skip: 0 });
+                        for &(off, ft) in fs {
+                            append_steps(&mut out, memo.get(&ft)?, off, limit)?;
+                        }
+                        let n = out.len() - at - 1;
+                        if n == 0 {
+                            out.pop();
+                        } else if let Some(MaskStep::IfTag { skip, .. }) = out.get_mut(at) {
+                            *skip = n;
+                        }
+                    }
+                }
+                Shape::Scalar | Shape::Fat => {}
+            }
+            memo.insert(u, out);
+        }
+        memo.remove(&t)
+    }
+
+    /// Whether a typed load of `t` may have masks to normalize: [`Layouts::mask_steps`] finds
+    /// some, or gives no answer within [`MASK_STEPS_MAX`].
+    pub fn may_hold_mask(&self, types: &TypeTable, t: TypeId) -> bool {
+        self.mask_steps(types, t, MASK_STEPS_MAX).is_none_or(|s| !s.is_empty())
+    }
+
     fn get(types: &TypeTable, st: &mut [St], t: TypeId, depth: usize) -> Result<Layout, LayoutError> {
         match st.get(t.index()) {
             None => return Err(LayoutError::BadType),
@@ -247,20 +322,46 @@ impl Layouts {
                     }
                 }
             }
-            TypeKey::Vec { lane, n } => {
-                let Lanes::Fixed(n) = n else { return Err(LayoutError::Unsized) };
+            TypeKey::Vec { lane, n: Lanes(n) } => {
                 let l = Self::get(types, st, *lane, depth)?;
                 let size = l.size.checked_mul(u64::from(*n)).ok_or(LayoutError::Overflow)?;
                 Ok(Layout { size, align: size.max(1), shape: Shape::Bytes })
             }
-            TypeKey::Mask { width, n } => {
-                let Lanes::Fixed(n) = n else { return Err(LayoutError::Unsized) };
+            TypeKey::Mask { width, n: Lanes(n) } => {
                 let size = (*width as u64 / 8).max(1) * *n as u64;
                 Ok(Layout { size, align: size.max(1), shape: Shape::Bytes })
             }
             TypeKey::Param(_) | TypeKey::ConstParam(_) => Err(LayoutError::NotMonomorphic),
         }
     }
+}
+
+/// The `limit` of [`Layouts::mask_steps`] for a backend: a load of an aggregate that needs more
+/// steps is not compiled.
+pub const MASK_STEPS_MAX: usize = 4096;
+
+/// One step of [`Layouts::mask_steps`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskStep {
+    /// The mask of type `ty` at `off`: each lane becomes all ones if any of its bits is set, else
+    /// all zeros.
+    Lanes { off: u64, ty: TypeId },
+    /// The next `skip` steps run only if the `u32` enum tag at `off` is `tag`.
+    IfTag { off: u64, tag: u32, skip: usize },
+}
+
+/// Appends `src` to `out` with `base` added to every offset; `None` past `limit` steps.
+fn append_steps(out: &mut Vec<MaskStep>, src: &[MaskStep], base: u64, limit: usize) -> Option<()> {
+    if out.len().saturating_add(src.len()) > limit {
+        return None;
+    }
+    for s in src {
+        out.push(match *s {
+            MaskStep::Lanes { off, ty } => MaskStep::Lanes { off: off.checked_add(base)?, ty },
+            MaskStep::IfTag { off, tag, skip } => MaskStep::IfTag { off: off.checked_add(base)?, tag, skip },
+        });
+    }
+    Some(())
 }
 
 /// The types whose layouts the layout of `t` is made of, into `out` (cleared first).
@@ -318,6 +419,24 @@ mod tests {
         assert_eq!(l.get_layout(TypeId(0)), Err(LayoutError::TooDeep));
         assert_eq!(l.get_layout(TypeId(n)), Err(LayoutError::TooDeep));
         assert_eq!(l.size_of(TypeId(n + 1)), Some(4));
+    }
+
+    /// The masks of a tuple and of an array of tuples, at their offsets; none in a mask-free type.
+    #[test]
+    fn mask_steps_find_every_mask() {
+        let mut types = TypeTable::new();
+        let u32t = types.intern(TypeKey::Int { signed: false, bits: IntBits::B32 });
+        let m = types.intern(TypeKey::Mask { width: 32, n: Lanes(4) });
+        let pair = types.intern(TypeKey::Tuple(vec![u32t, m]));
+        let arr = types.intern(TypeKey::Array { elem: pair, len: 2 });
+        let plain = types.intern(TypeKey::Array { elem: u32t, len: 1 << 20 });
+        let l = Layouts::compute(&types);
+        let lanes = |off| MaskStep::Lanes { off, ty: m };
+        assert_eq!(l.mask_steps(&types, m, 8), Some(vec![lanes(0)]));
+        assert_eq!(l.mask_steps(&types, pair, 8), Some(vec![lanes(16)]));
+        assert_eq!(l.mask_steps(&types, arr, 8), Some(vec![lanes(16), lanes(48)]));
+        assert_eq!(l.mask_steps(&types, arr, 1), None);
+        assert_eq!(l.mask_steps(&types, plain, 8), Some(vec![]));
     }
 
     /// A type that contains itself has no layout.

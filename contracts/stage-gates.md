@@ -149,9 +149,9 @@ Common fields: `F` = file index (rank of (package, path)), `O` = byte offset in 
       aligned to it, the size rounded up to the largest alignment; an enum: tag, then each
       variant's fields from offset 4, the largest variant rounded up. No layout: the first part
       without one, in that order (variants, fields, elements), decides: `size param` (a generic
-      param, `Self`, an array of const-param length), `size unsized` (`str`, a slice, a sizeless
-      vector or mask), `size none` (a type that holds itself by value, one nested past the depth
-      limit, an ADT without a definition); `size overflow`: the size does not fit in 64 bits.
+      param, `Self`, an array of const-param length), `size unsized` (`str`, a slice), `size none`
+      (a type that holds itself by value, one nested past the depth limit, an ADT without a
+      definition); `size overflow`: the size does not fit in 64 bits.
       The same on every target (each has 8-byte pointers): the dump takes no target. A
       `size_of::<X>()` / `align_of::<X>()` in a `sigs` array length or const argument is X's `S`
       / `A` here.

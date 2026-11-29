@@ -170,7 +170,7 @@ TypeBase     = "&" "mut"? Type                         (* placement rules: LANG.
              | "*" ("const" | "mut") Type              (* raw pointer; deref is unsafe *)
              | "(" ( Type ( "," (Type ("," Type)* ","?)? )? )? ")"   (* () unit, (T) = T, (T,) 1-tuple *)
              | "fn" "(" (Type ("," Type)*)? ")" ("->" Type)? Needs? Without?   (* fn value; features and deny clause are part of the type (D5). No `from`: a call borrows from all ref/view args *)
-             | Ident ("." Ident)* GenericArgs?         (* f32x8, mask32x8, f32xn, vec<T, N> (generic only) *)
+             | Ident ("." Ident)* GenericArgs?         (* f32x8, mask32x8, vec<T, N> (generic only) *)
              | "Self" ;
 GenericArgs  = "<" GenericArg ("," GenericArg)* ">" ;   (* D3 *)
 GenericArg   = TypeBase | IntLit | "{" Expr "}" | "[" ArrOrIdx "]" ;

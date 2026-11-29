@@ -77,8 +77,8 @@
 //! across calls (`abi`), where the function converts. Every EVEX and mask-register instruction
 //! records its AVX-512 features like the others.
 //!
-//! Not implemented (clean [`Error::Unsupported`]): sizeless vectors, vectors with f16 / bf16
-//! lanes, 256-bit vectors in a function without `avx`, 256-bit ops whose instructions need a
+//! Not implemented (clean [`Error::Unsupported`]): vectors with f16 / bf16 lanes, 256-bit
+//! vectors in a function without `avx`, 256-bit ops whose instructions need a
 //! feature the function lacks, vectors wider than 256 bits outside K mode, the ops K mode does
 //! not lower (`simd::k`), conversions *to* f16 / bf16,
 //! alignment above the widest vector, intrinsics outside the x86-64 table, references to
@@ -228,7 +228,7 @@ impl Default for Options {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     Verify(Vec<VerifyError>),
-    /// Valid IR this backend does not implement yet (sizeless vectors, f16 rounding casts, ...).
+    /// Valid IR this backend does not implement yet (f16 / bf16 lanes, f16 rounding casts, ...).
     Unsupported {
         func: Option<FuncId>,
         what: String,

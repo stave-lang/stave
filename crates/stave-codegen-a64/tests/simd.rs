@@ -1259,7 +1259,7 @@ fn wide_vectors_are_unsupported() {
     for (lane_bits, n) in [(8u32, 32u8), (32, 8), (64, 4)] {
         let mut p = Prog::new();
         let lane = L::I(lane_bits as u8, false).tid(&p.t);
-        let v = p.m.types.intern(TypeKey::Vec { lane, n: Lanes::Fixed(n) });
+        let v = p.m.types.intern(TypeKey::Vec { lane, n: Lanes(n) });
         let f = p.m.declare(inst(), "t.wide", vec![lane], None);
         let mut b = FuncBuilder::new(&[lane]);
         let x = b.param(0).unwrap();

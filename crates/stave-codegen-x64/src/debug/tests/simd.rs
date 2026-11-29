@@ -432,11 +432,11 @@ impl Sp {
 
     pub fn vt(&mut self, s: Shape) -> TypeId {
         let lane = self.lane_t(s.lane);
-        self.p.m.types.intern(TypeKey::Vec { lane, n: Lanes::Fixed(s.n as u8) })
+        self.p.m.types.intern(TypeKey::Vec { lane, n: Lanes(s.n as u8) })
     }
 
     pub fn mt(&mut self, w: u32, n: u32) -> TypeId {
-        self.p.m.types.intern(TypeKey::Mask { width: w as u8, n: Lanes::Fixed(n as u8) })
+        self.p.m.types.intern(TypeKey::Mask { width: w as u8, n: Lanes(n as u8) })
     }
 
     pub fn res_t(&mut self, r: Res) -> TypeId {
@@ -890,12 +890,12 @@ fn max_bits(m: &stave_ir::Module) -> u32 {
     let mut out = 0;
     for k in m.types.keys() {
         let b = match k {
-            TypeKey::Vec { lane, n: Lanes::Fixed(n) } => match m.types.key(*lane) {
+            TypeKey::Vec { lane, n: Lanes(n) } => match m.types.key(*lane) {
                 Some(TypeKey::Int { bits, .. }) => bits.width() as u32 * *n as u32,
                 Some(TypeKey::Float(f)) => f.width() as u32 * *n as u32,
                 _ => 0,
             },
-            TypeKey::Mask { width, n: Lanes::Fixed(n) } => *width as u32 * *n as u32,
+            TypeKey::Mask { width, n: Lanes(n) } => *width as u32 * *n as u32,
             _ => 0,
         };
         out = out.max(b);
@@ -1522,33 +1522,28 @@ fn comparator() {
 }
 
 /// Vector types the backend does not generate code for yield `Error::Unsupported`: f16 lanes,
-/// sizeless vectors, vectors and masks wider than the registers of the function's features.
+/// vectors and masks wider than the registers of the function's features.
 #[test]
 fn unsupported_shapes() {
     use stave_ir::types::TypeTable;
     type Mk = fn(&mut TypeTable) -> TypeId;
     let f16x8: Mk = |t| {
         let l = t.intern(TypeKey::Float(FloatBits::F16));
-        t.intern(TypeKey::Vec { lane: l, n: Lanes::Fixed(8) })
-    };
-    let sizeless: Mk = |t| {
-        let l = t.f32();
-        t.intern(TypeKey::Vec { lane: l, n: Lanes::Native })
+        t.intern(TypeKey::Vec { lane: l, n: Lanes(8) })
     };
     let f32x16: Mk = |t| {
         let l = t.f32();
-        t.intern(TypeKey::Vec { lane: l, n: Lanes::Fixed(16) })
+        t.intern(TypeKey::Vec { lane: l, n: Lanes(16) })
     };
     let i64x4: Mk = |t| {
         let l = t.i64();
-        t.intern(TypeKey::Vec { lane: l, n: Lanes::Fixed(4) })
+        t.intern(TypeKey::Vec { lane: l, n: Lanes(4) })
     };
-    let mask32x8: Mk = |t| t.intern(TypeKey::Mask { width: 32, n: Lanes::Fixed(8) });
+    let mask32x8: Mk = |t| t.intern(TypeKey::Mask { width: 32, n: Lanes(8) });
     // (type, baseline: v3 or v2)
-    let cases: [(&str, Mk, bool); 7] = [
+    let cases: [(&str, Mk, bool); 6] = [
         ("f16x8", f16x8, false),
         ("f16x8", f16x8, true),
-        ("f32xN", sizeless, true),
         ("f32x16", f32x16, true),
         ("f32x16", f32x16, false),
         ("i64x4", i64x4, false),

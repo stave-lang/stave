@@ -253,7 +253,7 @@ fn mutate(m: &mut Module, r: &mut Rng) -> String {
         let t = match r.below(5) {
             0 => m.types.array(u8t, 1 << 40),
             1 => m.types.array(big, 8),
-            2 => m.types.intern(stave_ir::TypeKey::Vec { lane: big, n: stave_ir::Lanes::Fixed(8) }),
+            2 => m.types.intern(stave_ir::TypeKey::Vec { lane: big, n: stave_ir::Lanes(8) }),
             3 => m.types.array(u8t, 1 << 28),
             _ => m.types.tuple(vec![big, big, big]),
         };

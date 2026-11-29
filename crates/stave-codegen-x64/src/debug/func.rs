@@ -4,7 +4,7 @@
 
 use stave_ir::arith::IntTy;
 use stave_ir::ir::{Target, ValueDef};
-use stave_ir::layout::Layout;
+use stave_ir::layout::{Layout, MASK_STEPS_MAX, MaskStep};
 use stave_ir::simd::VecOp;
 use stave_ir::{
     Body, Const, FloatBits, Func, FuncId, Op, Operand, PanicKind, Site, StrId, Term, TypeId, TypeKey, Value,
@@ -623,8 +623,12 @@ fn compile_with(cx: &Ctx<'_>, fid: FuncId, release: bool) -> Res<(FuncCode, Stac
     a.set_vex_scalars(fx.avx && (release || !cx.baseline.contains(stave_target::Feature::Avx)));
     let epilogue = a.new_label();
     let labels = (0..b.blocks.len()).map(|_| a.new_label()).collect();
-    let in_place = stave_opt::inplace::in_place_loads(b);
-    for (v, s) in in_place.iter().enumerate() {
+    let mut in_place = stave_opt::inplace::in_place_loads(b);
+    for (v, s) in in_place.iter_mut().enumerate() {
+        // a load that normalizes masks writes its own copy, never the slot
+        if s.is_some() && b.values.get(v).is_some_and(|d| cx.layouts.may_hold_mask(&cx.m.types, d.ty)) {
+            *s = None;
+        }
         // its home is the slot's bytes, which later stores rewrite
         if s.is_some() {
             stable[v] = false;
@@ -772,7 +776,7 @@ impl<'a, 'm> Cg<'a, 'm> {
                             )
                         };
                         unsup(format!(
-                            "vector type {text}: sizeless, f16 / bf16 lanes, or wider than the fn's {}-bit vector registers{more}",
+                            "vector type {text}: f16 / bf16 lanes, or wider than the fn's {}-bit vector registers{more}",
                             8 * self.fx.vector_bytes()
                         ))
                     }
@@ -2053,9 +2057,13 @@ impl<'a, 'm> Cg<'a, 'm> {
                 self.a.movs(p, x, src)?;
                 self.bind(res, R::X(x))
             }
+            // a mask lane read from memory is set iff any of its bits is (`kmask_load` too)
             VCls::V { size } if self.rel => {
                 let x = self.alloc_x()?;
                 self.vload(x, src, size)?;
+                if let Some(w) = self.mask_lane_bytes(res)? {
+                    self.vmask_norm(x, size, w)?;
+                }
                 self.bind(res, R::X(x))
             }
             VCls::K { n, w } => {
@@ -2063,11 +2071,74 @@ impl<'a, 'm> Cg<'a, 'm> {
                 self.kmask_load(k, src, n, w)?;
                 self.bind(res, R::K(k))
             }
-            VCls::M { size, .. } | VCls::V { size } => {
+            VCls::V { size } => {
+                let d = self.def_mem(res)?;
+                let Some(w) = self.mask_lane_bytes(res)? else {
+                    return self.copy_mem(d, MSrc::Mem(src), size);
+                };
+                self.vload(XS0, src, size)?;
+                self.vmask_norm(XS0, size, w)?;
+                self.vstore(d, XS0, size)?;
+                self.vclean();
+                Ok(())
+            }
+            VCls::M { size, .. } => {
                 let d = self.def_mem(res)?;
                 self.copy_mem(d, MSrc::Mem(src), size)
             }
         }
+    }
+
+    /// The lane bytes of `v` when it is a mask.
+    fn mask_lane_bytes(&self, v: Value) -> Res<Option<u32>> {
+        Ok(match self.key(self.vty(v)?) {
+            Some(TypeKey::Mask { width, .. }) => Some(u32::from(*width) / 8),
+            _ => None,
+        })
+    }
+
+    /// Makes every lane of the masks inside the aggregate of type `t` at `at` all ones or all
+    /// zeros, as a typed load does (stave-ir `Layouts::mask_steps`). Clobbers `XS0`, `XS1`, `S0`.
+    pub fn norm_masks(&mut self, t: TypeId, at: Mem) -> Res<()> {
+        let cx: &'a Ctx<'m> = self.cx;
+        let steps = cx
+            .layouts
+            .mask_steps(&cx.m.types, t, MASK_STEPS_MAX)
+            .ok_or_else(|| unsup("a load of an aggregate holding too many masks"))?;
+        let part = |o: u64| i64::try_from(o).map_err(|_| bad("mask offset")).and_then(|o| disp(at, o));
+        // (the index of the first step past a variant's steps, the label there)
+        let mut ends: Vec<(usize, Label)> = Vec::new();
+        for (k, s) in steps.iter().enumerate() {
+            match *s {
+                MaskStep::Lanes { off, ty } => {
+                    let Some((bits, n)) = stave_ir::simd::mask_shape(&cx.m.types, ty) else {
+                        return Err(bad("mask step of a non-mask type"));
+                    };
+                    // 16 bytes at a time, whatever the function's vector width: no lane is
+                    // wider than 8 bytes
+                    let (w, size) = (bits / 8, bits / 8 * n);
+                    for c in (0..size).step_by(16) {
+                        let m = disp(part(off)?, i64::from(c))?;
+                        self.vload(XS0, m, size.min(16))?;
+                        self.vmask_norm(XS0, size.min(16), w)?;
+                        self.vstore(m, XS0, size.min(16))?;
+                    }
+                }
+                MaskStep::IfTag { off, tag, skip } => {
+                    let m = part(off)?;
+                    let l = self.a.new_label();
+                    self.a.alu_mi(AluOp::Cmp, Size::D, m, i64::from(tag))?;
+                    self.a.jcc(Cond::Ne, l)?;
+                    ends.push((k + 1 + skip, l));
+                }
+            }
+            while ends.last().is_some_and(|e| e.0 == k + 1) {
+                if let Some((_, l)) = ends.pop() {
+                    self.a.bind(l)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     // ---------------------------------------------------------------- traps

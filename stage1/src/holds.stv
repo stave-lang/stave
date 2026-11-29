@@ -1082,10 +1082,9 @@ fn lay(e: &mut Ens, tab: &types.Table, sh: &layout.Shapes, ty: u32, s: u32, dept
         return;
     }
     let tag = tab.tag_of(ty);
-    if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN || tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_NEVER {
+    if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN || tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_NEVER || tag == types.TK_MASK {
         return;
     }
-    if tag == types.TK_MASK && tab.b_of(ty) != types.LANES_N { return; }
     let start = e.op.len();
     if tag == types.TK_ADT && sh.kind_of(tab.a_of(ty)) != layout.SK_NONE {
         let def = tab.a_of(ty);
@@ -1101,7 +1100,7 @@ fn lay(e: &mut Ens, tab: &types.Table, sh: &layout.Shapes, ty: u32, s: u32, dept
         e.reverse_from(start);
         return;
     }
-    let ok = tag == types.TK_RANGE || tag == types.TK_TUPLE || (tag == types.TK_VECTOR && tab.b_of(ty) != types.LANES_N) || (tag == types.TK_ARRAY && tab.x(ty)[0] == types.GA_VALUE);
+    let ok = tag == types.TK_RANGE || tag == types.TK_TUPLE || tag == types.TK_VECTOR || (tag == types.TK_ARRAY && tab.x(ty)[0] == types.GA_VALUE);
     if !ok {
         e.fail(s);
         return;

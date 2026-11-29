@@ -233,17 +233,15 @@ pub(crate) fn classify(types: &TypeTable, layouts: &Layouts, t: TypeId) -> Ty {
 /// The class of a vector or mask type.
 fn vector(types: &TypeTable, t: TypeId) -> Ty {
     let (bits, n, kind) = match types.key(t) {
-        Some(TypeKey::Vec { lane, n: Lanes::Fixed(n) }) => match simd::lane_ty(types, *lane) {
+        Some(TypeKey::Vec { lane, n: Lanes(n) }) => match simd::lane_ty(types, *lane) {
             Some(LaneTy::Int(it)) => (u32::from(it.bits), u32::from(*n), LaneKind::Int { signed: it.signed }),
             Some(LaneTy::Float(FloatBits::F32)) => (32, u32::from(*n), LaneKind::Float),
             Some(LaneTy::Float(FloatBits::F64)) => (64, u32::from(*n), LaneKind::Float),
             Some(LaneTy::Float(_)) => return Ty::Bad("f16/bf16 vector lanes"),
             None => return Ty::Bad("vector lane type"),
         },
-        Some(TypeKey::Mask { width, n: Lanes::Fixed(n) }) => {
-            (u32::from(*width), u32::from(*n), LaneKind::Mask)
-        }
-        _ => return Ty::Bad("sizeless vectors"),
+        Some(TypeKey::Mask { width, n: Lanes(n) }) => (u32::from(*width), u32::from(*n), LaneKind::Mask),
+        _ => return Ty::Bad("not a vector or mask type"),
     };
     if !simd::valid_lanes(n) || !matches!(bits, 8 | 16 | 32 | 64) {
         return Ty::Bad("vector shape");

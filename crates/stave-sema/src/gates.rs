@@ -1,17 +1,17 @@
-//! SIMD lowering gates (contracts/simd-ops.md). The class of an op on the build target is its
-//! row of the target's lowering table at the target's baseline features
-//! (`stave_target::lowering`):
+//! SIMD lowering gates (contracts/simd-ops.md). The class of an op in a fn is its row of the
+//! lowering table for the fn's features, the target baseline and its `needs` (the column of
+//! `Tier::for_features`, the cell of `Entry::cell`, `stave_target::lowering`):
 //! - E0700: a class U op outside every `emulate { }` block;
 //! - E0701: an op inside a `strict { }` block that is class M or U, or that the table does not list;
 //! - E0702: a vector or mask wider than the target's vector registers (128 bits; 256 on
 //!   `x86_64-linux-v3`, 512 on `x86_64-linux-v4`), where a type is written and where a built-in
 //!   returns a value wider than its receiver.
 //!
-//! The blocks are lexical: a closure inside one is inside it. A fn with `needs(...)` is not gated
-//! here: its features, not the target baseline, decide what it may use (the values its body holds:
-//! [`crate::inherit::gate_bodies`]). Ops on a vector with a generic
-//! lane or a sizeless lane count are not gated. A gather or scatter with 8- or 16-bit data or
-//! index lanes is class U; otherwise it takes the worse class of its data and index lane widths.
+//! The blocks are lexical: a closure inside one is inside it, and has its fn's features. E0702 is
+//! for fns without `needs(...)`; the values a body with `needs` holds are gated by
+//! [`crate::inherit::gate_bodies`]. Ops on a vector with a generic lane are not gated. A gather or
+//! scatter with 8- or 16-bit data or index lanes is class U; otherwise it takes the worse class of
+//! its data and index lane widths.
 //! On `gpu-sm86` only E0702 applies (at 128 bits). A class U op inside `emulate` is recorded for
 //! the build summary ([`Emulated`]).
 
@@ -97,13 +97,13 @@ pub(crate) fn wide_part<I: Interner + ?Sized>(cx: &I, t: TypeId, max: u32) -> Op
             continue;
         }
         match cx.kind(t) {
-            TypeKind::Vector { lane, n: Lanes::Fixed(k) } => {
+            TypeKind::Vector { lane, n: Lanes(k) } => {
                 let bits = types::lane_bits(cx.kind(*lane)) * *k as u32;
                 if bits > max {
                     return Some((t, bits));
                 }
             }
-            TypeKind::Mask { width, n: Lanes::Fixed(k) } => {
+            TypeKind::Mask { width, n: Lanes(k) } => {
                 let bits = *width as u32 * *k as u32;
                 if bits > max {
                     return Some((t, bits));
@@ -244,22 +244,25 @@ fn rank(c: Option<Class>) -> u8 {
 }
 
 impl Ck<'_> {
-    /// The tier whose table gates this body: `None` in a `needs(...)` fn and on the GPU.
-    fn gate_tier(&self) -> Option<Tier> {
-        if self.features != 0 { None } else { Tier::of(self.prog.target) }
+    /// The column that gates this body and the features that pick its cells: the target baseline
+    /// and the fn's `needs`. `None` on the GPU.
+    fn gate_tier(&self) -> Option<(Tier, FeatureSet)> {
+        let target = self.prog.target;
+        let fs = FeatureSet::from_bits(self.proven_features()).unwrap_or(target.baseline());
+        Some((Tier::for_features(target, fs)?, fs))
     }
 
-    /// The table key of fixed vector or mask type `t` (`f32`, `m32`).
+    /// The table key of vector or mask type `t` (`f32`, `m32`).
     pub(crate) fn vec_key(&self, t: TypeId) -> Option<String> {
         match self.tys.kind(t) {
-            TypeKind::Vector { lane, n: Lanes::Fixed(_) } => lane_key(self.tys.kind(*lane)),
-            TypeKind::Mask { width, n: Lanes::Fixed(_) } => Some(format!("m{width}")),
+            TypeKind::Vector { lane, .. } => lane_key(self.tys.kind(*lane)),
+            TypeKind::Mask { width, .. } => Some(format!("m{width}")),
             _ => None,
         }
     }
 
-    fn table_class(&self, tier: Tier, op: &str, key: &str, form: &str) -> Option<Class> {
-        lowering::lookup_with(op, key, form, tier, self.prog.target.baseline()).map(|l| l.class)
+    fn table_class(&self, (tier, fs): (Tier, FeatureSet), op: &str, key: &str, form: &str) -> Option<Class> {
+        lowering::lookup_with(op, key, form, tier, fs).map(|l| l.class)
     }
 
     /// Gates op `op` (IR name) at token `tok` on fixed vector or mask type `t` (keyed by its lane
@@ -387,7 +390,15 @@ impl Ck<'_> {
                 self.gates.emulated.push(Emulated { span, op: op.to_string(), ty: tn });
             } else {
                 let target = self.prog.target.name();
-                let d = mk("E0700", None, &[("op", op), ("type", &tn), ("target", target)], span, &[]);
+                let needs = types::feature_names(self.features).join(", ");
+                let mut holes = vec![("op", op), ("type", tn.as_str()), ("target", target)];
+                let case = if needs.is_empty() {
+                    None
+                } else {
+                    holes.push(("features", needs.as_str()));
+                    Some("needs")
+                };
+                let d = mk("E0700", case, &holes, span, &[]);
                 self.report(d);
             }
         }
@@ -400,13 +411,11 @@ impl Ck<'_> {
         self.gate_width_of(span, &tn, bits);
     }
 
-    /// The bits of a fixed vector or mask type (0 for any other type).
+    /// The bits of a vector or mask type (0 for any other type).
     pub(crate) fn vec_bits(&self, t: TypeId) -> u32 {
         match self.tys.kind(t) {
-            TypeKind::Vector { lane, n: Lanes::Fixed(k) } => {
-                types::lane_bits(self.tys.kind(*lane)) * *k as u32
-            }
-            TypeKind::Mask { width, n: Lanes::Fixed(k) } => *width as u32 * *k as u32,
+            TypeKind::Vector { lane, n: Lanes(k) } => types::lane_bits(self.tys.kind(*lane)) * *k as u32,
+            TypeKind::Mask { width, n: Lanes(k) } => *width as u32 * *k as u32,
             _ => 0,
         }
     }

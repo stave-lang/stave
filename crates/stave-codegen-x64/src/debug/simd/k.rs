@@ -44,6 +44,7 @@ const KPMINU: [EOp; 4] = [EOp::Pminub, EOp::Pminuw, EOp::Pminud, EOp::Pminuq];
 const KPMAXS: [EOp; 4] = [EOp::Pmaxsb, EOp::Pmaxsw, EOp::Pmaxsd, EOp::Pmaxsq];
 const KPMAXU: [EOp; 4] = [EOp::Pmaxub, EOp::Pmaxuw, EOp::Pmaxud, EOp::Pmaxuq];
 const KPCMPEQ: [EOp; 4] = [EOp::Pcmpeqb, EOp::Pcmpeqw, EOp::Pcmpeqd, EOp::Pcmpeqq];
+const KPTESTM: [EOp; 4] = [EOp::Ptestmb, EOp::Ptestmw, EOp::Ptestmd, EOp::Ptestmq];
 const KPCMPGT: [EOp; 4] = [EOp::Pcmpgtb, EOp::Pcmpgtw, EOp::Pcmpgtd, EOp::Pcmpgtq];
 const KPCMP: [EOp; 4] = [EOp::Pcmpb, EOp::Pcmpw, EOp::Pcmpd, EOp::Pcmpq];
 const KPCMPU: [EOp; 4] = [EOp::Pcmpub, EOp::Pcmpuw, EOp::Pcmpud, EOp::Pcmpuq];
@@ -140,10 +141,11 @@ impl Cg<'_, '_> {
         Ok(())
     }
 
-    /// Loads the mask stored at `src` as the vector of its lanes into `k`. Clobbers `XS0`.
+    /// Loads the mask stored at `src` as the vector of its lanes into `k`: a lane is set iff any
+    /// of its bits is (`vptestm`). Clobbers `XS0`.
     pub(crate) fn kmask_load(&mut self, k: KReg, src: Mem, n: u32, w: u32) -> Res<()> {
         self.vload(XS0, src, n * w)?;
-        self.kmask_from_vec(k, XS0, n, w)?;
+        self.kcmp(by_w(w, KPTESTM), n * w, k, XS0, XS0, None)?;
         if !self.rel {
             self.vclean();
         }

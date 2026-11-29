@@ -1,0 +1,17 @@
+//~ CHECK-ONLY
+// A mask lane read from memory is set iff any of its bits is: lane 1 below holds 1, so
+// `load_masked` reads it, and from a slice of one element it traps `Bounds` instead of reading
+// past the end. Run by the interpreter harness (crates/stave-driver/tests/interp_vs_native.rs):
+// exit 101, run_mask_load_masked_trap.stderr.
+import std.io;
+
+fn main() -> i32 {
+    let xs: [u32; 4] = [10, 77, 0, 0];
+    let mut m = mask32x4.none();
+    let w: [u32; 4] = [4294967295, 1, 0, 0];
+    unsafe("m is a live mask32x4: 16 bytes, aligned for u32") { *(&mut m as *mut mask32x4 as *mut [u32; 4]) = w; }
+    let s = u32x4.load_masked(&xs, 0, m).reduce_add_wrap();
+    io.print(f"{s}\n");
+    let v = u32x4.load_masked(&xs[0..1], 0, m);
+    return v.reduce_add_wrap() as% i32;
+}

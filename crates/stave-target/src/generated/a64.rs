@@ -1240,7 +1240,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["f32"],
         cells: &[
             Cell { tier: Tier::Neon, feature: None, class: Class::M, cost: 4, recipe: "ext; fadd; ushr; fadd", recipes: &["ext; fadd; ushr; fadd"], note: "", unverified: false },
-            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 3, recipe: "ext; fadd; faddp", recipes: &["ext; fadd; faddp"], note: "NEON; sizeless vectors: E0717", unverified: false },
+            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 3, recipe: "ext; fadd; faddp", recipes: &["ext; fadd; faddp"], note: "NEON", unverified: false },
         ],
     },
     Entry {
@@ -1250,7 +1250,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["f64"],
         cells: &[
             Cell { tier: Tier::Neon, feature: None, class: Class::N, cost: 2, recipe: "ext; fadd", recipes: &["ext; fadd"], note: "", unverified: false },
-            Cell { tier: Tier::Sve, feature: None, class: Class::N, cost: 1, recipe: "faddp", recipes: &["faddp"], note: "NEON; sizeless vectors: E0717", unverified: false },
+            Cell { tier: Tier::Sve, feature: None, class: Class::N, cost: 1, recipe: "faddp", recipes: &["faddp"], note: "NEON", unverified: false },
         ],
     },
     Entry {
@@ -1480,7 +1480,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["f32"],
         cells: &[
             Cell { tier: Tier::Neon, feature: None, class: Class::M, cost: 10, recipe: "dup x4; fadd x3; ins x3", recipes: &["dup x4; fadd x3; ins x3"], note: "", unverified: false },
-            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 9, recipe: "dup; fadd; dup; fadd; dup; fadd; ins x3", recipes: &["dup; fadd; dup; fadd; dup; fadd; ins x3"], note: "NEON; sizeless vectors take log2(VL) steps", unverified: false },
+            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 9, recipe: "dup; fadd; dup; fadd; dup; fadd; ins x3", recipes: &["dup; fadd; dup; fadd; dup; fadd; ins x3"], note: "NEON", unverified: false },
         ],
     },
     Entry {
@@ -1490,7 +1490,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["f64"],
         cells: &[
             Cell { tier: Tier::Neon, feature: None, class: Class::M, cost: 4, recipe: "dup x2; fadd; ins", recipes: &["dup x2; fadd; ins"], note: "", unverified: false },
-            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 3, recipe: "dup; fadd; ins", recipes: &["dup; fadd; ins"], note: "NEON; sizeless vectors take log2(VL) steps", unverified: false },
+            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 3, recipe: "dup; fadd; ins", recipes: &["dup; fadd; ins"], note: "NEON", unverified: false },
         ],
     },
     Entry {
@@ -1500,7 +1500,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["i8", "u8"],
         cells: &[
             Cell { tier: Tier::Neon, feature: None, class: Class::M, cost: 8, recipe: "ext; add; ext; add; ext; add; ext; add", recipes: &["ext; add; ext; add; ext; add; ext; add", "ext; add; ext; add; ext; add; ext; add"], note: "", unverified: false },
-            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 8, recipe: "ext; add; ext; add; ext; add; ext; add", recipes: &["ext; add; ext; add; ext; add; ext; add", "ext; add; ext; add; ext; add; ext; add"], note: "NEON; sizeless vectors take log2(VL) steps", unverified: false },
+            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 8, recipe: "ext; add; ext; add; ext; add; ext; add", recipes: &["ext; add; ext; add; ext; add; ext; add", "ext; add; ext; add; ext; add; ext; add"], note: "NEON", unverified: false },
         ],
     },
     Entry {
@@ -1510,7 +1510,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["i16", "u16"],
         cells: &[
             Cell { tier: Tier::Neon, feature: None, class: Class::M, cost: 6, recipe: "ext; add; ext; add; ext; add", recipes: &["ext; add; ext; add; ext; add", "ext; add; ext; add; ext; add"], note: "", unverified: false },
-            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 6, recipe: "ext; add; ext; add; ext; add", recipes: &["ext; add; ext; add; ext; add", "ext; add; ext; add; ext; add"], note: "NEON; sizeless vectors take log2(VL) steps", unverified: false },
+            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 6, recipe: "ext; add; ext; add; ext; add", recipes: &["ext; add; ext; add; ext; add", "ext; add; ext; add; ext; add"], note: "NEON", unverified: false },
         ],
     },
     Entry {
@@ -1520,7 +1520,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["i32", "u32"],
         cells: &[
             Cell { tier: Tier::Neon, feature: None, class: Class::M, cost: 4, recipe: "ext; add; ext; add", recipes: &["ext; add; ext; add", "ext; add; ext; add"], note: "", unverified: false },
-            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 4, recipe: "ext; add; ext; add", recipes: &["ext; add; ext; add", "ext; add; ext; add"], note: "NEON; sizeless vectors take log2(VL) steps", unverified: false },
+            Cell { tier: Tier::Sve, feature: None, class: Class::M, cost: 4, recipe: "ext; add; ext; add", recipes: &["ext; add; ext; add", "ext; add; ext; add"], note: "NEON", unverified: false },
         ],
     },
     Entry {
@@ -1530,7 +1530,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         keys: &["i64", "u64"],
         cells: &[
             Cell { tier: Tier::Neon, feature: None, class: Class::N, cost: 2, recipe: "ext; add", recipes: &["ext; add", "ext; add"], note: "", unverified: false },
-            Cell { tier: Tier::Sve, feature: None, class: Class::N, cost: 2, recipe: "ext; add", recipes: &["ext; add", "ext; add"], note: "NEON; sizeless vectors take log2(VL) steps", unverified: false },
+            Cell { tier: Tier::Sve, feature: None, class: Class::N, cost: 2, recipe: "ext; add", recipes: &["ext; add", "ext; add"], note: "NEON", unverified: false },
         ],
     },
     Entry {

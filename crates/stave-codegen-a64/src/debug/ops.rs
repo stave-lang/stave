@@ -358,10 +358,17 @@ impl<'a, 'm> Gen<'a, 'm> {
                 if self.an.in_place.get(v.index()).copied().unwrap_or(false) {
                     return Ok(());
                 }
-                let t = ty.ok_or_else(|| bad("load type"))?;
+                let tid = ty.ok_or_else(|| bad("load type"))?;
                 let rp = self.use_g(arg(0)?)?;
-                let t = self.cg.ty(t);
-                self.take(v, t, rp, 0)
+                let t = self.cg.ty(tid);
+                self.take(v, t, rp, 0)?;
+                if matches!(t, Ty::Mem { .. }) {
+                    // a mask lane read from memory is set iff any of its bits is (a mask
+                    // value itself is normalized by `take`)
+                    let h = self.home(v);
+                    self.norm_masks(tid, SP, h)?;
+                }
+                Ok(())
             }
             // AArch64 has no single-register non-temporal store, and `stnp` is not used: a
             // streaming store is the plain store, so it needs no fence

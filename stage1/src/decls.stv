@@ -787,12 +787,12 @@ fn bits_for(x: u32) -> u64 {
 }
 
 // The built-in type names: the scalars, `vec`, `mask`, `never`, a vector `TxN` of a lane type,
-// a mask `maskWxN` (N a power of two from 2 to 64, or `n`); and the built-in fns (1; 2: of
+// a mask `maskWxN` (N a power of two from 2 to 64); and the built-in fns (1; 2: of
 // `std.soa` only). They are few, so each is looked up in the string table.
 fn mark_builtins(nm: &intern.Interned, is_prim: &mut [bool], builtin: &mut [u8]) {
     let names = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "bf16", "f32", "f64", "bool", "char", "str", "vec", "mask", "never"];
     let lane_types = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "bf16", "f32", "f64"];
-    let lanes = ["n", "2", "4", "8", "16", "32", "64"];
+    let lanes = ["2", "4", "8", "16", "32", "64"];
     let widths = ["8", "16", "32", "64"];
     for k in 0..names.len() {
         mark(nm, is_prim, mem.str_bytes(names[k]));

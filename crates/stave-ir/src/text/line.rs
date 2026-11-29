@@ -1067,10 +1067,7 @@ impl<'a> Extract<'a> {
 
     fn lanes(&mut self, c: &mut Cur<'a>) -> Result<Lanes, LineErr> {
         let t = c.node(K::Lanes)?.tok()?;
-        if t.term == Term::KwN {
-            return Ok(Lanes::Native);
-        }
-        Ok(Lanes::Fixed(self.uint(t, u8::MAX as u128, "a lane count")? as u8))
+        Ok(Lanes(self.uint(t, u8::MAX as u128, "a lane count")? as u8))
     }
 
     fn garg(&mut self, g: &mut Cur<'a>) -> Result<GenericArg, LineErr> {
