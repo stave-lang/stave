@@ -67,10 +67,17 @@ impl Pk for usize {
     }
 }
 
+impl Pk for u32 {
+    fn pk(&self) -> u32 {
+        return *self + 200;
+    }
+}
+
 const KP: P = P.{ a: 1 };
 const KW: W = W.{ inner: P.{ a: 3 }, ps: [P.{ a: 4 }, P.{ a: 5 }] };
 const TABLE: [P; 2] = [P.{ a: 6 }, P.{ a: 7 }];
 const KO: Option<u32> = Option.Some(3);
+const KOO: Option<Option<u32>> = Option.Some(Option.Some(6));
 
 fn f() -> u32 {
     let d = KP.mk_d();
@@ -88,6 +95,18 @@ fn inc(x: u32) -> u32 {
 fn g() -> Option<u32> {
     let x = KO?;
     return Option.Some(x + 1);
+}
+
+fn mo() -> Option<u32> {
+    return Option.Some(2);
+}
+
+// a later step takes the payload of `?` on a constant, or the value of a fn-value call
+fn g2() -> Option<u32> {
+    let y = KO?.pk();
+    let z = KOO??;
+    let w = (mo)()?;
+    return Option.Some(y + z + w + (inc)(1).pk());
 }
 
 fn main() -> i32 {
@@ -121,6 +140,14 @@ fn main() -> i32 {
     match g() {
         Option.Some(v) => {
             io.print(f"try {v}\n");
+        }
+        Option.None => {
+            io.print("none\n");
+        }
+    }
+    match g2() {
+        Option.Some(v) => {
+            io.print(f"try2 {v}\n");
         }
         Option.None => {
             io.print("none\n");
