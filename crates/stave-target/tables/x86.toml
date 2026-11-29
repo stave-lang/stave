@@ -12,8 +12,11 @@
 #         (every lane type of W bits), int sint uint float any; masks m8 m16 m32 m64 or mask;
 #         casts S>D.
 #   form  for shifts: the amount, `const` or `vector`.
-# Per tier `{ class, recipe, note, unverified }`: class N, M or U; no recipe for U. A key
-# `tier+feature` is the cell with that feature on top of the tier baseline.
+# Per tier `{ class, recipe, note, unverified }`: class N, M or U; no recipe for U. The tier cell
+# is the lowering with the tier's floor, the features of its width: v2 sse42, v3 avx2, v4 the
+# AVX-512 five (not bmi2). A key `tier+feature` is the cell with that feature on top of the
+# floor: the v3 group's fma, bmi2 and f16c have their own cells, so target v3 and a fn with
+# `needs(avx2)` read one column.
 #
 # Recipe: the instructions for one vector of the tier's full width, "; " separated; "xK" repeats
 # one K times (a long repeated group may be listed as its instruction counts); "none" is no
@@ -795,7 +798,9 @@ v4 = { class = "U" }
 op = "vec.fma"
 ty = ["float"]
 v2 = { class = "U" }
-v3 = { class = "N", recipe = "vfmadd213p%" }
+"v2+fma" = { class = "N", recipe = "vfmadd213p%" }
+v3 = { class = "U" }
+"v3+fma" = { class = "N", recipe = "vfmadd213p%" }
 v4 = { class = "N", recipe = "vfmadd213p%" }
 
 [[op]]
@@ -1079,7 +1084,8 @@ v4 = { class = "N", recipe = "kmovq" }
 op = "mask.to_bits"
 ty = ["m16"]
 v2 = { class = "M", recipe = "packsswb; pmovmskb; and", note = "packsswb leaves two bits per lane: masked to the lane count" }
-v3 = { class = "N", recipe = "vpmovmskb; pext" }
+v3 = { class = "M", recipe = "vextracti128; vpacksswb; vpmovmskb" }
+"v3+bmi2" = { class = "N", recipe = "vpmovmskb; pext" }
 v4 = { class = "N", recipe = "kmovd" }
 
 [[op]]
@@ -1218,7 +1224,8 @@ v4 = { class = "N", recipe = "vmovdqu# {k}" }
 op = "vec.store_masked"
 ty = ["any16"]
 v2 = { class = "M", recipe = "packsswb; pmovmskb; and; lea x16; test x8; cmovne x8; movx x8; mov x8", note = "up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits" }
-v3 = { class = "M", recipe = "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", note = "up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits" }
+v3 = { class = "M", recipe = "vextracti128; vpacksswb; vpmovmskb; lea x3; test; je; bsf; movx; mov; and; jmp", note = "up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits" }
+"v3+bmi2" = { class = "M", recipe = "vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp", note = "up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits" }
 v4 = { class = "N", recipe = "vmovdqu# {k}" }
 
 [[op]]
@@ -1279,7 +1286,8 @@ v4 = { class = "N", recipe = "vpcompressq {z}" }
 op = "vec.compress"
 ty = ["any16"]
 v2 = { class = "M", recipe = "packsswb; pmovmskb; and; shl; pshufb" }
-v3 = { class = "M", recipe = "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128" }
+v3 = { class = "M", recipe = "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128" }
+"v3+bmi2" = { class = "M", recipe = "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128" }
 v4 = { class = "M", recipe = "vpmovzxwd x2; kshiftrd; vpcompressd {z} x2; kmovd; shl; popcnt; vpmovdw x2" }
 "v4+avx512vbmi2" = { class = "N", recipe = "vpcompress* {z}" }
 
@@ -1309,7 +1317,8 @@ v4 = { class = "N", recipe = "vpexpandq {z}" }
 op = "vec.expand"
 ty = ["any16"]
 v2 = { class = "M", recipe = "packsswb; pmovmskb; and; shl; pshufb" }
-v3 = { class = "M", recipe = "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128" }
+v3 = { class = "M", recipe = "vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128" }
+"v3+bmi2" = { class = "M", recipe = "vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128" }
 v4 = { class = "M", recipe = "vpmovzxwd x2; kshiftrd; vpexpandd {z} x2; kmovd; shl; popcnt; vpmovdw x2", note = "vpexpandw needs avx512vbmi2: dword expands" }
 "v4+avx512vbmi2" = { class = "N", recipe = "vpexpand* {z}" }
 
@@ -2982,14 +2991,16 @@ v4 = { class = "N", recipe = "none" }
 op = "vec.cast"
 ty = ["f16>f32"]
 v2 = { class = "U" }
-v3 = { class = "N", recipe = "vcvtph2ps" }
+v3 = { class = "U" }
+"v3+f16c" = { class = "N", recipe = "vcvtph2ps" }
 v4 = { class = "N", recipe = "vcvtph2ps" }
 
 [[op]]
 op = "vec.cast.round"
 ty = ["f32>f16"]
 v2 = { class = "U" }
-v3 = { class = "N", recipe = "vcvtps2ph 0" }
+v3 = { class = "U" }
+"v3+f16c" = { class = "N", recipe = "vcvtps2ph 0" }
 v4 = { class = "N", recipe = "vcvtps2ph 0" }
 
 # splat, bitcast, split, join
@@ -3062,28 +3073,32 @@ op = "mask.first_n"
 ty = ["m8"]
 v2 = { class = "M", recipe = "cmp; cmovb; movd; pshufb; pcmpgtb" }
 v3 = { class = "M", recipe = "cmp; cmovb; vmovd; vpbroadcastb; vpcmpgtb" }
-v4 = { class = "M", recipe = "cmp; cmova; bzhi; kmovq", note = "k is clamped to the lane count first" }
+v4 = { class = "M", recipe = "cmp; cmova; shl; sub; cmp; cmovb; kmovq", note = "k is clamped to the lane count first; a count of 64 takes all ones", unverified = true }
+"v4+bmi2" = { class = "M", recipe = "cmp; cmova; bzhi; kmovq", note = "k is clamped to the lane count first" }
 
 [[op]]
 op = "mask.first_n"
 ty = ["m16"]
 v2 = { class = "M", recipe = "cmp; cmovb; movd; pshuflw; punpcklqdq; pcmpgtw" }
 v3 = { class = "M", recipe = "cmp; cmovb; vmovd; vpbroadcastw; vpcmpgtw" }
-v4 = { class = "M", recipe = "cmp; cmova; bzhi; kmovq", note = "k is clamped to the lane count first" }
+v4 = { class = "M", recipe = "cmp; cmova; shl; sub; cmp; cmovb; kmovq", note = "k is clamped to the lane count first; a count of 64 takes all ones", unverified = true }
+"v4+bmi2" = { class = "M", recipe = "cmp; cmova; bzhi; kmovq", note = "k is clamped to the lane count first" }
 
 [[op]]
 op = "mask.first_n"
 ty = ["m32"]
 v2 = { class = "M", recipe = "cmp; cmovb; movd; pshufd; pcmpgtd" }
 v3 = { class = "M", recipe = "cmp; cmovb; vmovd; vpbroadcastd; vpcmpgtd" }
-v4 = { class = "M", recipe = "cmp; cmova; bzhi; kmovq", note = "k is clamped to the lane count first" }
+v4 = { class = "M", recipe = "cmp; cmova; shl; sub; cmp; cmovb; kmovq", note = "k is clamped to the lane count first; a count of 64 takes all ones", unverified = true }
+"v4+bmi2" = { class = "M", recipe = "cmp; cmova; bzhi; kmovq", note = "k is clamped to the lane count first" }
 
 [[op]]
 op = "mask.first_n"
 ty = ["m64"]
 v2 = { class = "M", recipe = "cmp; cmovb; movd; punpcklqdq; pcmpgtq" }
 v3 = { class = "M", recipe = "cmp; cmovb; vmovd; vpbroadcastq; vpcmpgtq" }
-v4 = { class = "M", recipe = "cmp; cmova; bzhi; kmovq", note = "k is clamped to the lane count first" }
+v4 = { class = "M", recipe = "cmp; cmova; shl; sub; cmp; cmovb; kmovq", note = "k is clamped to the lane count first; a count of 64 takes all ones", unverified = true }
+"v4+bmi2" = { class = "M", recipe = "cmp; cmova; bzhi; kmovq", note = "k is clamped to the lane count first" }
 
 # chunk loops and tails
 
@@ -3099,14 +3114,16 @@ op = "loop.tail_masked"
 ty = ["any32", "any64"]
 v2 = { class = "M", recipe = "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu" }
 v3 = { class = "M", recipe = "neg; vmovdqu; vpmaskmov*" }
-v4 = { class = "M", recipe = "bzhi; kmovq; vmovdqu# {k}{z}" }
+v4 = { class = "M", recipe = "shl; sub; cmp; cmovb; kmovq; vmovdqu# {k}{z}", unverified = true }
+"v4+bmi2" = { class = "M", recipe = "bzhi; kmovq; vmovdqu# {k}{z}" }
 
 [[op]]
 op = "loop.tail_masked"
 ty = ["any8", "any16"]
 v2 = { class = "M", recipe = "movdqa; mov; lea x2; rep movsb; movdqa; neg; movdqu" }
 v3 = { class = "M", recipe = "vmovdqa; mov; lea x2; rep movsb; vmovdqa; neg; vmovdqu" }
-v4 = { class = "M", recipe = "bzhi; kmovq; vmovdqu# {k}{z}" }
+v4 = { class = "M", recipe = "shl; sub; cmp; cmovb; kmovq; vmovdqu# {k}{z}", unverified = true }
+"v4+bmi2" = { class = "M", recipe = "bzhi; kmovq; vmovdqu# {k}{z}" }
 
 [[op]]
 op = "loop.tail_masked_mut"

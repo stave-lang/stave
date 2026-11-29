@@ -515,17 +515,17 @@ fn vector_shapes_and_sizes() {
         (m, u8t)
     };
     let (mut m, u8t) = base();
-    m.types.intern(TypeKey::Vec { lane: u8t, n: Lanes::Fixed(16) });
+    m.types.intern(TypeKey::Vec { lane: u8t, n: Lanes(16) });
     assert!(errs(&m).is_empty(), "{:#?}", errs(&m));
     let (mut m, u8t) = base();
     let huge = m.types.array(u8t, 1 << 62);
-    m.types.intern(TypeKey::Vec { lane: huge, n: Lanes::Fixed(8) });
+    m.types.intern(TypeKey::Vec { lane: huge, n: Lanes(8) });
     has(&m, "not a vector or mask shape");
     let (mut m, u8t) = base();
-    m.types.intern(TypeKey::Vec { lane: u8t, n: Lanes::Fixed(3) });
+    m.types.intern(TypeKey::Vec { lane: u8t, n: Lanes(3) });
     has(&m, "not a vector or mask shape");
     let (mut m, _) = base();
-    m.types.intern(TypeKey::Mask { width: 12, n: Lanes::Fixed(4) });
+    m.types.intern(TypeKey::Mask { width: 12, n: Lanes(4) });
     has(&m, "not a vector or mask shape");
     let (mut m, u8t) = base();
     let big = m.types.array(u8t, 1 << 62);

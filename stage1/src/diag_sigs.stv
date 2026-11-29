@@ -142,14 +142,6 @@ fn scalar_name(out: &mut vec.Vec<u8>, tab: &types.Table, t: u32) {
     }
 }
 
-fn push_lanes(out: &mut vec.Vec<u8>, l: u32) {
-    if l == types.LANES_N {
-        out.push(110);
-    } else {
-        text.push_u32(out, l);
-    }
-}
-
 // A const argument (3 words) as `display` writes it: the value, the param's name, or `_`.
 fn push_const(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, nm: &intern.Interned, sc: &[u32], k: u32, x: u32, y: u32) {
     if k == types.GA_VALUE {
@@ -315,12 +307,12 @@ pub fn display(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
         } else if tag == types.TK_VECTOR {
             scalar_name(out, tab, a);
             out.push(120);
-            push_lanes(out, b);
+            text.push_u32(out, b);
         } else if tag == types.TK_MASK {
             out.extend_from_slice(mem.str_bytes("mask"));
             text.push_u32(out, a);
             out.push(120);
-            push_lanes(out, b);
+            text.push_u32(out, b);
         } else if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM {
             param_name(out, sg, nm, sc, a);
         } else if tag == types.TK_NEVER {

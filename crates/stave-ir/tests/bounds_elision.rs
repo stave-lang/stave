@@ -253,7 +253,7 @@ fn stypes(m: &mut Module) -> S {
     let sl = m.types.slice(u32t);
     let psl = m.types.ref_(false, sl);
     let pce = m.types.ref_(false, u32t);
-    let v4 = m.types.intern(TypeKey::Vec { lane: u32t, n: Lanes::Fixed(4) });
+    let v4 = m.types.intern(TypeKey::Vec { lane: u32t, n: Lanes(4) });
     S { u8t, u32t, us, i64t, bt, parr8, pe, psl, pce, v4 }
 }
 

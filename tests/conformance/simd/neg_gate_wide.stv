@@ -19,7 +19,8 @@ fn f(a: f32x4, m: mask8x16) -> f32x4 {
     return a;
 }
 
-// A fn with `needs(...)` is not gated.
+// A fn with `needs(...)` holds the vectors its features give registers for (E0702 does not
+// apply); on AArch64 a fn that needs `avx2` is not built.
 fn wide(v: u8x32) -> u8x32 needs(avx2) {
     let w: u8x32 = u8x32.splat(1);
     return v +% w;

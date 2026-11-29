@@ -1,0 +1,19 @@
+//~ CHECK-ONLY
+//~ TARGET aarch64-linux+sve
+// There are no sizeless vector types: `f32xn` and `mask32xn` are ordinary names, unresolved
+// here (E0101), under `needs(sve)` too. SVE code uses the fixed types.
+fn f(v: f32xn) -> u32 needs(sve) { //~ ERROR E0101
+    return 0;
+}
+
+fn g(m: mask32xn) -> u32 needs(sve) { //~ ERROR E0101
+    return 0;
+}
+
+fn fixed(v: f32x4, m: mask32x4) -> f32 needs(sve) {
+    return m.select(v, f32x4.splat(-0.0)).reduce_add_ordered(-0.0);
+}
+
+fn main() -> i32 {
+    return 0;
+}

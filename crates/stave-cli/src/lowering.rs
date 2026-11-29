@@ -2,10 +2,12 @@
 //! target's tier (`stave_target::lowering`), three header lines starting with `#`, then one line
 //! per (op, type class) in table order:
 //!
-//! `op  types  class  cost  recipe[  | +feature: class cost recipe]...[  | note: ...][  | unverified]`
+//! `op  types  class  cost  recipe[  | ±feature: class cost recipe]...[  | note: ...][  | unverified]`
 //!
-//! A shift's types end in `by const` / `by vector`. A U line has `-` for cost and recipe. The op
-//! and types columns are padded to the widest entry of the tier's whole table, so a line is the
+//! The first cell is the one the target baseline picks. `+feature` is a cell that needs one more
+//! feature; `-feature` the tier's cell without the feature of the first one (on v3 `vec.fma` is
+//! N, `-fma` U: what a fn with `needs(avx2)` gets). A shift's types end in `by const` /
+//! `by vector`. A U line has `-` for cost and recipe. The op and types columns are padded to the widest entry of the tier's whole table, so a line is the
 //! same with or without `--op`. `--op` takes the IR name (`vec.gather`) or the name after its
 //! first dot (`gather`). Always stage0 (`--compiler` is accepted and ignored).
 
@@ -67,24 +69,28 @@ pub fn render(triple: Triple, tier: Tier, op: Option<&str>) -> Result<String, St
     o.push_str("# recipe placeholders: * lane size letter, # lane bits, % float letter, ? s or u\n");
     let mut any = false;
     for e in entries.iter().filter(|e| op.is_none_or(|op| matches(e, op))) {
-        let Some(base) = e.baseline(tier) else { continue };
+        let Some(pick) = e.cell(tier, triple.baseline()) else { continue };
         any = true;
-        let (cost, recipe) = cost_recipe(base);
-        let _ = write!(o, "{:<wop$}  {:<wty$}  {}  {cost:>3}  {recipe}", e.op, types(e), base.class.name());
-        for v in e.variants(tier) {
-            let (cost, recipe) = cost_recipe(v);
-            let _ = write!(o, "  | +{}: {} {cost} {recipe}", v.feature.unwrap_or(""), v.class.name());
-            if !v.note.is_empty() {
-                let _ = write!(o, " (note: {})", v.note);
+        let (cost, recipe) = cost_recipe(pick);
+        let _ = write!(o, "{:<wop$}  {:<wty$}  {}  {cost:>3}  {recipe}", e.op, types(e), pick.class.name());
+        for c in e.cells.iter().filter(|c| c.tier == tier && !std::ptr::eq(*c, pick)) {
+            let (cost, recipe) = cost_recipe(c);
+            let (sign, f) = match c.feature {
+                Some(f) => ('+', f),
+                None => ('-', pick.feature.unwrap_or("")),
+            };
+            let _ = write!(o, "  | {sign}{f}: {} {cost} {recipe}", c.class.name());
+            if !c.note.is_empty() {
+                let _ = write!(o, " (note: {})", c.note);
             }
-            if v.unverified {
+            if c.unverified {
                 o.push_str(" (unverified)");
             }
         }
-        if !base.note.is_empty() {
-            let _ = write!(o, "  | note: {}", base.note);
+        if !pick.note.is_empty() {
+            let _ = write!(o, "  | note: {}", pick.note);
         }
-        if base.unverified {
+        if pick.unverified {
             o.push_str("  | unverified");
         }
         o.push('\n');
@@ -120,5 +126,15 @@ mod tests {
         );
         let shl = render(t, Tier::Neon, Some("vec.shl")).unwrap();
         assert!(shl.contains(" by const ") && shl.contains(" by vector "), "{shl}");
+    }
+
+    #[test]
+    fn the_target_baseline_cell_comes_first() {
+        let v3 = Triple::X86_64(stave_target::X86Level::V3);
+        let fma = render(v3, Tier::V3, Some("fma")).unwrap();
+        assert!(fma.contains("  N    1  vfmadd213p%  | -fma: U - -\n"), "{fma}");
+        let v2 = Triple::X86_64(stave_target::X86Level::V2);
+        let fma = render(v2, Tier::V2, Some("fma")).unwrap();
+        assert!(fma.contains("  U    -  -  | +fma: N 1 vfmadd213p%\n"), "{fma}");
     }
 }

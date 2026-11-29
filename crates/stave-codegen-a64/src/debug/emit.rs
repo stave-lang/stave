@@ -2,13 +2,15 @@
 //! helpers, prologue/epilogue, blocks, terminators with block-argument copies, calls.
 
 use stave_ir::ir::{Target, ValueDef};
-use stave_ir::{Body, Const, Func, Op, Operand, PanicKind, Site, Term, Value};
+use stave_ir::layout::{MASK_STEPS_MAX, MaskStep};
+use stave_ir::simd::mask_shape;
+use stave_ir::{Body, Const, Func, Op, Operand, PanicKind, Site, Term, TypeId, Value};
 use stave_obj::{FuncCode, SymbolId};
 
 use super::abi::{self, Loc, Ret};
 use super::analysis::{Analysis, NONE, Vk};
 use super::support::Codegen;
-use super::ty::{LaneKind, Sc, Ty, VTy};
+use super::ty::{LaneKind, Sc, Ty, VTy, lane_of};
 use super::{R, bad, unsupported};
 use crate::enc::{
     AddSub, Addr, Arr, Asm, Cond, Fp, Label, MemSize, Reg, Shift, VBin, VReg, VecSize, Width, encode_fp8,
@@ -1026,6 +1028,52 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             Ty::Bad(why) => Err(unsupported(why)),
         }
+    }
+
+    /// Makes every lane of the masks inside the aggregate of type `t` at `[base, #off]` all ones
+    /// or all zeros, as a typed load does (stave-ir `Layouts::mask_steps`). Uses `x15`, `x16`,
+    /// `x17`, `v31`; `base` is none of them.
+    pub fn norm_masks(&mut self, t: TypeId, base: Reg, off: i64) -> R<()> {
+        let cg = self.cg;
+        let steps = cg
+            .layouts
+            .mask_steps(&cg.m.types, t, MASK_STEPS_MAX)
+            .ok_or_else(|| unsupported("a load of an aggregate holding too many masks"))?;
+        let at = |o: u64| i64::try_from(o).ok().and_then(|o| o.checked_add(off)).ok_or(bad("mask offset"));
+        // (the index of the first step past a variant's steps, the label there)
+        let mut ends: Vec<(usize, Label)> = Vec::new();
+        for (k, s) in steps.iter().enumerate() {
+            match *s {
+                MaskStep::Lanes { off: o, ty } => {
+                    let Some((bits, n)) = mask_shape(&cg.m.types, ty) else {
+                        return Err(bad("mask step of a non-mask type"));
+                    };
+                    // 16 bytes at a time: no lane is wider than 8 bytes
+                    let size = bits / 8 * n;
+                    let vt = VTy { size: size.min(16) as u8, lane: lane_of(bits / 8), kind: LaneKind::Mask };
+                    for c in (0..size).step_by(16) {
+                        let a = at(o)? + i64::from(c);
+                        self.ld_bytes(V31, vt.size, base, a)?;
+                        self.a.vbin(VBin::Cmtst, vt.arr(), V31, V31, V31)?;
+                        self.st_bytes(V31, vt.size, base, a)?;
+                    }
+                }
+                MaskStep::IfTag { off: o, tag, skip } => {
+                    self.ld(MemSize::W, false, S15, base, at(o)?)?;
+                    self.a.mov_imm(W, S16, u64::from(tag))?;
+                    self.a.cmp(W, S15, S16)?;
+                    let l = self.a.new_label();
+                    self.a.b_cond(Cond::Ne, l)?;
+                    ends.push((k + 1 + skip, l));
+                }
+            }
+            while ends.last().is_some_and(|e| e.0 == k + 1) {
+                if let Some((_, l)) = ends.pop() {
+                    self.a.bind(l)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Vector operand `o` into `vd`: from the register holding it, else from its home.

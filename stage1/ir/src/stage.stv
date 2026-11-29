@@ -813,7 +813,6 @@ impl Stage {
     }
 
     fn lanes(&mut self, src: &[u8], lx: &lexer.Lexed, k: usize) -> (bool, u32) {
-        if lx.term.as_slice()[k] == ir_text_terminals.IR_T_KW_N { return (true, types.LANES_N); }
         let (ok, v) = self.uint(src, lx, k, 255, "a lane count");
         return (ok, v as% u32);
     }

@@ -157,14 +157,6 @@ fn scalar_name(tab: &types.Table, t: u32, buf: &mut vec.Vec<u8>) {
     }
 }
 
-fn push_lanes(buf: &mut vec.Vec<u8>, n: u32) {
-    if n == types.LANES_N {
-        buf.push(110);
-    } else {
-        push_u32(buf, n);
-    }
-}
-
 // The spelling of head h (`-`, `d<D>` for an ADT, else the built-in type's name).
 pub fn head_text(tab: &types.Table, h: u64, buf: &mut vec.Vec<u8>) {
     if h == H_NONE {
@@ -181,12 +173,12 @@ pub fn head_text(tab: &types.Table, h: u64, buf: &mut vec.Vec<u8>) {
     if tag == types.TK_VECTOR {
         scalar_name(tab, tab.a_of(t), buf);
         buf.push(120);
-        push_lanes(buf, tab.b_of(t));
+        push_u32(buf, tab.b_of(t));
     } else if tag == types.TK_MASK {
         push_str(buf, "mask");
         push_u32(buf, tab.a_of(t));
         buf.push(120);
-        push_lanes(buf, tab.b_of(t));
+        push_u32(buf, tab.b_of(t));
     } else {
         scalar_name(tab, t, buf);
     }

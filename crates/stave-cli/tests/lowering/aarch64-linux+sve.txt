@@ -124,8 +124,8 @@ vec.expand              any32                       M    5  compact; cntp; while
 vec.expand              any64                       M    5  compact; cntp; whilelo; st1*; ld1*
 vec.expand              any16                       M   15  punpklo; punpkhi; compact x2; cntp x2; whilelo x2; st1h; ld1h; uunpklo x2; st1h x2; ld1h  | unverified
 vec.expand              any8                        M   37  punpklo x3; punpkhi x3; compact x4; cntp x4; whilelo x4; st1b; ld1b x3; uunpklo x8; add x2; st1b x4; ld1b  | unverified
-vec.reduce_add          f32                         M    3  ext; fadd; faddp  | note: NEON; sizeless vectors: E0717
-vec.reduce_add          f64                         N    1  faddp  | note: NEON; sizeless vectors: E0717
+vec.reduce_add          f32                         M    3  ext; fadd; faddp  | note: NEON
+vec.reduce_add          f64                         N    1  faddp  | note: NEON
 vec.reduce_add_wrap     int8/int16/int32            N    2  uaddv; fmov
 vec.reduce_add_wrap     int64                       N    2  uaddv; fmov
 vec.reduce_min          f32                         N    1  fminv
@@ -148,12 +148,12 @@ vec.reduce_or           int32                       N    2  orv; fmov
 vec.reduce_or           int64                       N    2  orv; fmov
 vec.reduce_add_ordered  f32                         N    1  fadda
 vec.reduce_add_ordered  f64                         N    1  fadda
-vec.scan_add            f32                         M    9  dup; fadd; dup; fadd; dup; fadd; ins x3  | note: NEON; sizeless vectors take log2(VL) steps
-vec.scan_add            f64                         M    3  dup; fadd; ins  | note: NEON; sizeless vectors take log2(VL) steps
-vec.scan_add_wrap       int8                        M    8  ext; add; ext; add; ext; add; ext; add  | note: NEON; sizeless vectors take log2(VL) steps
-vec.scan_add_wrap       int16                       M    6  ext; add; ext; add; ext; add  | note: NEON; sizeless vectors take log2(VL) steps
-vec.scan_add_wrap       int32                       M    4  ext; add; ext; add  | note: NEON; sizeless vectors take log2(VL) steps
-vec.scan_add_wrap       int64                       N    2  ext; add  | note: NEON; sizeless vectors take log2(VL) steps
+vec.scan_add            f32                         M    9  dup; fadd; dup; fadd; dup; fadd; ins x3  | note: NEON
+vec.scan_add            f64                         M    3  dup; fadd; ins  | note: NEON
+vec.scan_add_wrap       int8                        M    8  ext; add; ext; add; ext; add; ext; add  | note: NEON
+vec.scan_add_wrap       int16                       M    6  ext; add; ext; add; ext; add  | note: NEON
+vec.scan_add_wrap       int32                       M    4  ext; add; ext; add  | note: NEON
+vec.scan_add_wrap       int64                       N    2  ext; add  | note: NEON
 vec.permute             any                         N    1  tbl
 vec.lookup              int8                        N    1  tbl  | note: NEON tbl for a 16-byte table
 vec.lookup              int16                       N    1  tbl  | unverified

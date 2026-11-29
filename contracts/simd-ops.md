@@ -48,8 +48,8 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   - `fma`, `bmi2`, `f16c`: their instructions; without them the baseline sequence (software
     `fma`).
 - A function never contains an instruction outside F. An op with no lowering under F (a 256-bit
-  integer op with `avx` alone) is a code generation error, never another instruction. The tier
-  columns of the generated table describe functions whose F is a tier baseline.
+  integer op with `avx` alone) is a code generation error, never another instruction. Which cell
+  of the generated table describes a function: "Lowering class of a function" below.
 - The calling convention follows the types of the signature only, never F: a caller and a callee
   with different feature sets agree. A 256-bit vector travels in a `ymm` register, so a signature
   with one needs `avx` on both sides (E0703).
@@ -67,9 +67,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 - In K mode every mask value is one bit per lane in a mask register `k1`–`k7` (`k0` is never a
   write mask; all are caller-saved; a spilled mask is its bits in 8 bytes). Bit j is lane j;
   the bits from the lane count up are unspecified, and what reads a mask as an integer
-  (`to_bits`, a bounds check) narrows first. Every vector op is the v4 recipe of the generated
-  table, EVEX-encoded at the length of the value (`xmm`, `ymm`, `zmm`; VEX on `xmm` where the
-  recipe names it). Vectors use `zmm0`–`zmm13`, numbered as the `xmm` / `ymm` registers of the
+  (`to_bits`, a bounds check) narrows first. Every vector op is the recipe of the v4 cell F picks
+  in the generated table, EVEX-encoded at the length of the value (`xmm`, `ymm`, `zmm`; VEX on
+  `xmm` where the recipe names it). Vectors use `zmm0`–`zmm13`, numbered as the `xmm` / `ymm` registers of the
   other functions; `zmm16`–`zmm31` are not used.
 - The mask ABI follows the type, so K-mode and other functions share signatures. A mask whose
   lanes fill at most 256 bits crosses a call as the vector of its lanes (all ones or all
@@ -89,6 +89,18 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 - Test leg `v4`: binaries with AVX-512 code run natively on a CPU with the v4 set, else under
   Intel SDE when the environment variable `STAVE_SDE` names its `sde64` (`$STAVE_SDE -icx --
   program`), else the leg is skipped (a failure when `STAVE_REQUIRE_LEGS` lists `v4`).
+
+### Lowering class of a function
+
+- Every function, with or without `needs(..)`, takes its classes (and so E0700 / E0701) from the
+  table for its F (the target baseline ∪ its `needs`). The column is the widest tier of the
+  target's arch whose **floor** F has: v2 `sse42`, v3 `avx2`, v4 the five AVX-512 features of
+  `v4` (not `bmi2`), neon `neon`, sve `sve`. In that column the cell is the first `tier+feature`
+  cell whose feature F has, else the tier cell, which assumes the floor alone.
+- `fma`, `bmi2` and `f16c` have cells of their own on v3 (and `bmi2` on v4), so target v3 and a
+  function with `needs(avx2)` read one column: with `avx2` alone, `fma` and the f16 casts are
+  class U, as on v2; with `needs(avx2, fma)` or `needs(v3)`, N. A tier column of the operation
+  table below is that tier's target baseline.
 
 ## Types
 
@@ -111,8 +123,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
     `maskWxN.all()`, `maskWxN.none()`.
 - Generic spelling: `vec<T, N>` / `mask<W, N>` is E0609 (write `f32x8` / `mask32x8`); a generic lane
   type T is planned (case `generic-lane` today).
-- `Txn` / `maskWxn` (sizeless) need `needs(sve)` in v1 (E0710). Restrictions are
-  E0711–E0716 (see diagnostic-codes.md).
+- Every lane count is a literal: there are no vector-length-agnostic (sizeless) types. `sve` and
+  `sve2` select SVE instructions for these fixed-width types (128 bits at most, the vector length
+  every SVE CPU has).
 - **ABI rule:** a vector type in a signature (fn, fn type, closure) requires `needs` covering
   its width, the target baseline counting (E0703). Every function and `dispatch` arm of one signature has one ABI. `extern "C"`
   signatures may not contain vectors (E0804).
@@ -129,9 +142,12 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   signaling NaN keeps its signaling bit and payload.
 - `min_num`/`max_num`: a NaN operand, quiet or signaling, is missing, and the result is the other
   operand bit for bit; two NaNs give a quiet NaN.
-- A mask lane is all zeros (clear) or all ones (set). Any other bit pattern, which only `unsafe`
-  code can make (reading a mask from memory), is undefined behaviour: a backend may test any bit
-  of the lane, and the IR interpreter stops with a fault when it loads one.
+- A mask lane is all zeros (clear) or all ones (set). A lane read from memory is set iff any of
+  its bits is: every typed load of a mask, or of an aggregate holding masks (`*p`, `p.read()`, a
+  local, an element, a field), makes each lane all ones or all zeros, and a copy holds those
+  lanes. Only `unsafe` code writes other bit patterns, and no op sees one. Natively this is
+  one compare per mask load (`pcmpeq` with zero and an inversion on x86-64 before the v4 set,
+  `vptestm` in K mode, `cmtst` on AArch64); a mask that stays in a register costs nothing.
 - `select`: one method spelling, `m.select(a, b)` on a mask (lanes of `a` where `m` is set,
   else `b`; planned) and `c.select(a, b)` on a `bool` (any type; implemented). Both operands are
   evaluated first. It is always branchless: v2 `pblendvb`/`blendvps` (class N), v3 `vblendv*`, v4
@@ -143,8 +159,7 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   `scan_add_wrap` (wrapping, as `+%`). `reduce_add_ordered` is float-only: a wrapping integer sum
   does not depend on the order (`init +% v.reduce_add_wrap()`).
   `v.reduce_add_ordered(init)` is strictly sequential (`init + v[0] + v[1] + …`). Threading the
-  accumulator through a loop makes a whole-slice sum independent of chunk boundaries, and so of
-  VL. On sizeless vectors, float `reduce_add` is E0717.
+  accumulator through a loop makes a whole-slice sum independent of chunk boundaries.
 - **Logical-lane rule** (whole-slice float sums; normative for std and every backend). A sum of
   terms t_0 .. t_(n-1) over L logical lanes (L a power of two) is:
   1. lane l = `((-0.0 + t_l) + t_(l+L)) + …`, every i < n with i % L == l, in increasing i;
@@ -196,8 +211,7 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
     proved (chunk loops prove them).
   - The index vector of `TxN.gather(s, idx)` / `v.scatter(s, idx)` is any unsigned-int vector with
     N lanes (`f64x4.gather(s, idx: u32x4)`, `u8x16.gather(s, idx: u16x16)`); each lane is
-    zero-extended to `usize`. A sizeless `Txn` takes `uWxn` of its own lane width W. Another index
-    type is E0201.
+    zero-extended to `usize`. Another index type is E0201.
   - `TxN.load_masked(s, i, m)` / `v.store_masked(s, i, m)` touch active lanes only: inactive lanes
     read 0, are never written, and are not checked. If an active lane is out of range
     (`i + k ≥ s.len()`), the op traps `Bounds`; a masked store checks every active lane before it
@@ -226,9 +240,6 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 - (b) The result vector is stored to the stack buffer, and only the active elements are copied
   back. Inactive lanes are never written to the slice. A `&mut` chunk binding in a masked tail
   therefore cannot cause an out-of-bounds store.
-- `for v: Txn in s` (sizeless) uses `whilelt` predicates and needs no separate tail (the predicate
-  covers it). A `tail` clause on a sizeless loop is optional and, when present, receives the last
-  partial predicate.
 
 ## Operation table
 
@@ -258,7 +269,7 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | shift by vector amount (8) | `v << s`, `v >> s`, `v <<% s` | M | M | M | N | N |
 | int div by const splat | `a.div_const(k)` | M | M | M | M | M |
 | int div by vector | `a.div_lanes(b)` | U | U | U | U | N (i32/i64), M (i8/i16) |
-| fma | `a.fma(b, c)` | U | N | N | N | N |
+| fma | `a.fma(b, c)` | U, N (+fma) | N (+fma) | N | N | N |
 | min/max (IEEE minimum, NaN propagates) | `a.min(b)`, `a.max(b)` | M | M | M | N | N |
 | min_num/max_num (NaN = missing) | `a.min_num(b)` | M | M | M | M | N |
 | min/max x86 semantics (named, order-dependent) | `a.min_x86(b)` | N | N | N | M | N |

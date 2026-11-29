@@ -189,12 +189,20 @@ impl Cg<'_, '_> {
             }
             Op::Load => {
                 let v = rv?;
-                let c = self.vcls(rt?)?;
+                let t = rt?;
+                let c = self.vcls(t)?;
                 if matches!(c, VCls::M { .. }) && self.load_in_place(v, arg(0)?) {
                     return Ok(());
                 }
                 let m = self.ptr_mem(arg(0)?)?;
-                self.load_cls(v, c, m)
+                self.load_cls(v, c, m)?;
+                // a mask lane read from memory is set iff any of its bits is (`load_cls`
+                // normalizes a mask value itself)
+                if matches!(c, VCls::M { .. }) {
+                    let d = self.hmem(v)?;
+                    self.norm_masks(t, d)?;
+                }
+                Ok(())
             }
             Op::Store => {
                 let p = arg(0)?;

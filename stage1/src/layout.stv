@@ -323,12 +323,10 @@ fn lay_parts(tab: &types.Table, sh: &Shapes, pa: &Parts, t: u32, out: &mut vec.V
     }
     if tag == types.TK_FN { return (LS_OK, 16, 8, false); }
     if tag == types.TK_MASK {
-        if b == types.LANES_N { return (LS_UNK, 0, 0, false); }
         let s = (a as u64 / 8) * (b as u64);
         return (LS_OK, s, s, false);
     }
     if tag == types.TK_VECTOR {
-        if b == types.LANES_N { return (LS_UNK, 0, 0, false); }
         out.push(a);
         return (LS_OK, 0, 0, true);
     }
@@ -522,7 +520,6 @@ pub fn unlaid(tab: &types.Table, sh: &Shapes, pa: &Parts, ly: &Lay, t0: u32) -> 
         ps.clear();
         if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF { return NL_PARAM; }
         if tag == types.TK_STR || tag == types.TK_SLICE { return NL_UNSIZED; }
-        if (tag == types.TK_VECTOR || tag == types.TK_MASK) && tab.b_of(t) == types.LANES_N { return NL_UNSIZED; }
         if tag == types.TK_ARRAY {
             let k = tab.x(t)[0];
             if k == types.GA_PARAM { return NL_PARAM; }

@@ -402,7 +402,7 @@ instructions; the trap kind is the matching panic kind (`Overflow`, `Bounds`, `D
 | `get` † / `set` † | `agg idx` / `agg idx v` | field (constant index) or array element; `set` yields the updated aggregate; an array index that is no constant below the length is checked: out of range it traps `Bounds` |
 | `enum.make` / `enum.tag` / `enum.get` | `v fields..` / `e` / `e v f` | enum value of variant `v` (constant) with its fields; its variant index (result `u32`; the verifier accepts any int type holding the variant count); field `f` of variant `v` |
 | `slot` | — | `%k = slot t<ref mut T>`: a stack slot for a local of type T that lives in memory (SSA rule), result `&mut T` |
-| `load` / `store` | `p` / `p v` | memory read / write (`store` has no result); a `bool` byte read from memory is `1` iff nonzero |
+| `load` / `store` | `p` / `p v` | memory read / write (`store` has no result); a `bool` byte read from memory is `1` iff nonzero; a mask lane read from memory, also inside a loaded aggregate, is set iff any of its bits is |
 | `addr.field` / `addr.enum_field` / `addr.elem` | `p i` / `p v f` / `p i` | address arithmetic, unchecked (wrapping: `p + i * size` mod 2^64) |
 | `slice.make` / `slice.len` / `slice.ptr` | `p n` / `s` / `s` | fat pointer (`&[T]`, `&str`) parts |
 | `check.bounds` † | `i n` | `i ≥ n` (unsigned) traps `Bounds` |
@@ -438,7 +438,7 @@ ops take the lane semantics of the scalar op; V = the vector result type, M = `m
 | `vec.store_stream` † | `s i v` | `vec.store_aligned` with a non-temporal hint, after the same `check.bounds` |
 | `vec.load_masked` † / `vec.store_masked` † | `s i m` / `s i v m` | active lanes only (inactive read 0); an active lane past the end traps `Bounds` before any lane is written |
 | `vec.gather` † / `vec.scatter` † | `s idx` / `s idx v` | `idx`: unsigned lanes of any width, N of them, zero-extended; any index ≥ len traps `Bounds` before any write; duplicate indices: highest lane wins |
-| `mask.and or xor not select to_bits to_vec first_n rewiden all none` | | mask ops (`mask.select m a b`); a mask lane is all zeros or all ones, a load of any other pattern is undefined behaviour (the interpreter faults) |
+| `mask.and or xor not select to_bits to_vec first_n rewiden all none` | | mask ops (`mask.select m a b`); a mask lane is all zeros or all ones (`load` makes it so) |
 
 Vector and mask ops are ops of their own, not intrinsics: `vec.*` and `mask.*` are not intrinsic
 names (`intrinsic.vec.add` is rejected).
@@ -550,8 +550,8 @@ spaces. Component types print as `t<T>` (canonical type id); decls as `d<D>`.
 | `Tuple[..]` | `tuple` then ` t<T>` per element; unit is `tuple` | `tuple t3 t9` |
 | `Adt{def, args}` | `adt d<D>` then ` t<T>` per type argument, a decimal integer per const argument | `adt d17 t4 8` |
 | `FnType{params, ret, features}` | `fntype` then ` t<T>` per param, ` -> t<T>`, then ` <feature>` per feature in contracts/simd-ops.md §Features order | `fntype t4 t5 -> t2 avx2` |
-| `Vec{lane, n}` | `vec t<T> <n>` or `vec t<T> n` (sizeless) | `vec t3 8` |
-| `Mask{width, n}` | `mask <W> <n>` or `mask <W> n` | `mask 32 8` |
+| `Vec{lane, n}` | `vec t<T> <n>` | `vec t3 8` |
+| `Mask{width, n}` | `mask <W> <n>` | `mask 32 8` |
 | `Param(idx)`, `ConstParam(idx)` | `param <idx>`, `constparam <idx>` (`types` dump only) | `param 0` |
 | `Never` | `never` (return type of a fn that never returns; `types` dump only) | |
 

@@ -259,7 +259,7 @@ fn tables_and_sites() {
 fn clean_errors() {
     let mut p = Prog::new();
     let f16 = p.m.types.intern(TypeKey::Float(stave_ir::FloatBits::F16));
-    let v4 = p.m.types.intern(TypeKey::Vec { lane: f16, n: Lanes::Fixed(4) });
+    let v4 = p.m.types.intern(TypeKey::Vec { lane: f16, n: Lanes(4) });
     let pv = p.m.types.ref_(true, v4);
     let f = p.decl("t.vec", &[pv], None);
     let mut b = FuncBuilder::new(&[pv]);

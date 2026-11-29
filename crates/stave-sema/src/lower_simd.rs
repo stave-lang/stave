@@ -17,14 +17,6 @@ impl FnCx<'_> {
         matches!(self.kind(t), TypeKind::Vector { .. } | TypeKind::Mask { .. })
     }
 
-    /// A vector or mask type of a fixed lane count (sizeless ones are not lowered yet).
-    fn fixed_simd(&self, t: Ty) -> bool {
-        matches!(
-            self.kind(t),
-            TypeKind::Vector { n: Lanes::Fixed(_), .. } | TypeKind::Mask { n: Lanes::Fixed(_), .. }
-        )
-    }
-
     /// Emits vector op `v` with result type `ty`; a trapping op gets the site of `tok`.
     pub fn vop(&mut self, tok: u32, v: VecOp, ty: Option<Ty>, args: &[Operand]) -> Option<Operand> {
         let op = Op::Vec(v);
@@ -42,16 +34,8 @@ impl FnCx<'_> {
         }
     }
 
-    fn sizeless(&mut self, tok: u32) -> E {
-        self.vector_unsupported(Some(tok), "sizeless vectors")
-    }
-
     /// `a op b` on vectors or masks of type `ty` (scalar op `o` of the operator).
     pub fn vec_binop(&mut self, tok: u32, o: Op, a: Operand, b: Operand, ty: Ty) -> Option<Operand> {
-        if !self.fixed_simd(ty) {
-            self.sizeless(tok);
-            return None;
-        }
         let mask = matches!(self.kind(ty), TypeKind::Mask { .. });
         let v = match o {
             Op::Add => VecOp::Add,
@@ -83,9 +67,6 @@ impl FnCx<'_> {
 
     /// `-v` / `~v` on a vector or mask.
     pub fn vec_unop(&mut self, tok: u32, o: Op, v: Operand, ty: Ty) -> E {
-        if !self.fixed_simd(ty) {
-            return self.sizeless(tok);
-        }
         let op = match (o, self.kind(ty)) {
             (Op::Neg, _) => VecOp::Neg,
             (_, TypeKind::Mask { .. }) => VecOp::MaskNot,
@@ -96,9 +77,6 @@ impl FnCx<'_> {
 
     /// `a op b` compare of vectors (or masks, `==`/`!=` only) of type `ot`, result mask `rt`.
     pub fn vec_compare(&mut self, tok: u32, o: Op, a: Operand, b: Operand, ot: Ty, rt: Ty) -> E {
-        if !self.fixed_simd(ot) {
-            return self.sizeless(tok);
-        }
         if matches!(self.kind(ot), TypeKind::Mask { .. }) {
             let Some(x) = self.vop(tok, VecOp::MaskXor, Some(rt), &[a, b]) else { return E::Never };
             return if o == Op::Ne { E::V(x, rt) } else { self.vval(tok, VecOp::MaskNot, rt, &[x]) };
@@ -119,10 +97,10 @@ impl FnCx<'_> {
         self.vop(tok, VecOp::Cast(kind), Some(rt), &[v])
     }
 
-    /// The lane type and lane count of a fixed vector type.
+    /// The lane type and lane count of a vector type.
     fn lanes_of(&self, t: Ty) -> Option<(Ty, u32)> {
         match self.kind(t) {
-            TypeKind::Vector { lane, n: Lanes::Fixed(k) } => Some((lane, k as u32)),
+            TypeKind::Vector { lane, n: Lanes(k) } => Some((lane, k as u32)),
             _ => None,
         }
     }
@@ -144,9 +122,6 @@ impl FnCx<'_> {
     /// A built-in method of a vector or mask receiver `p` (result type `rt`, name token `seg`).
     pub fn vec_method(&mut self, rt: Ty, p: Place, name: &str, args: &[u32], seg: u32, consts: &[u64]) -> E {
         let t = p.ty;
-        if !self.fixed_simd(t) || (self.is_simd(rt) && !self.fixed_simd(rt)) {
-            return self.sizeless(seg);
-        }
         let Some(recv) = self.read(&p) else { return E::Never };
         let arg = |s: &mut Self, k: usize, want: Option<Ty>| -> Option<Operand> {
             let a = *args.get(k)?;
@@ -169,7 +144,7 @@ impl FnCx<'_> {
             };
             return self.vval(seg, op, rt, &[recv]);
         }
-        let Some((lane, lanes)) = self.lanes_of(t) else { return self.sizeless(seg) };
+        let Some((lane, lanes)) = self.lanes_of(t) else { return self.fail_at(Some(seg), "receiver type") };
         let unary = match name {
             "sqrt" => Some(VecOp::Sqrt),
             "abs" => Some(VecOp::Abs),
@@ -288,9 +263,6 @@ impl FnCx<'_> {
 
     /// A type-relative built-in of vector or mask type `t` (`f32x4.splat(x)`) with result type `rt`.
     pub fn vec_assoc(&mut self, rt: Ty, t: Ty, name: &str, args: &[u32], tok: u32) -> E {
-        if !self.fixed_simd(t) {
-            return self.sizeless(tok);
-        }
         let arg = |s: &mut Self, k: usize, want: Option<Ty>| -> Option<Operand> {
             let a = *args.get(k)?;
             s.val(a, want)
@@ -307,7 +279,7 @@ impl FnCx<'_> {
                 _ => self.unsupported_at(Some(tok), format!("mask fn `{name}` is not supported yet")),
             };
         }
-        let Some((lane, lanes)) = self.lanes_of(t) else { return self.sizeless(tok) };
+        let Some((lane, lanes)) = self.lanes_of(t) else { return self.fail_at(Some(tok), "vector type") };
         let us = self.t_usize();
         match name {
             "splat" => {

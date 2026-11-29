@@ -263,15 +263,15 @@ fn static_refs(m: &model.Module, st_size: &[u64], st_line: &[u32], me: &mut errs
     }
 }
 
-// Vector types have a lane type and a valid or native lane count; mask types a width of 8, 16,
-// 32, or 64 bits and such a count.
+// Vector types have a lane type and a valid lane count; mask types a width of 8, 16, 32, or 64
+// bits and such a count.
 fn lanes(m: &model.Module, ty_line: &[u32], me: &mut errs.Errs) {
     let mut e = vec.Vec::<u8>.new();
     for t in 0..m.types.len() {
         let id = t as% u32;
         let tag = m.types.tag_of(id);
         let n = m.types.b_of(id);
-        let count_ok = n == types.LANES_N || vtypes.valid_lanes(n);
+        let count_ok = vtypes.valid_lanes(n);
         let mut ok = true;
         if tag == types.TK_VECTOR {
             let (lo, _) = vtypes.lane_cls(m, m.types.a_of(id));

@@ -270,7 +270,7 @@ impl FnVerifier<'_> {
                 let t = res()?;
                 let vt = self.value_ty(b, args[0])?;
                 let (lane, _, k) = self.vshape(vt)?;
-                let h = self.find_ty(TypeKey::Vec { lane, n: Lanes::Fixed((k / 2) as u8) })?;
+                let h = self.find_ty(TypeKey::Vec { lane, n: Lanes((k / 2) as u8) })?;
                 if k < 4 || self.key(t) != Some(&TypeKey::Tuple(vec![h, h])) {
                     return Err("split result must be the pair of half vectors".into());
                 }
@@ -280,7 +280,7 @@ impl FnVerifier<'_> {
                 arity(2)?;
                 let t = res()?;
                 let (lane, _, k) = self.vshape(t)?;
-                let h = self.find_ty(TypeKey::Vec { lane, n: Lanes::Fixed((k / 2) as u8) })?;
+                let h = self.find_ty(TypeKey::Vec { lane, n: Lanes((k / 2) as u8) })?;
                 if k < 4 {
                     return Err("join of 1-lane halves".into());
                 }

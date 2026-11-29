@@ -46,10 +46,10 @@ pub(crate) fn held_wide<I: Interner + ?Sized>(cx: &mut I, sigs: &Sigs, t: TypeId
             continue;
         }
         let bits = match cx.kind(t).clone() {
-            TypeKind::Vector { lane, n: crate::prim::Lanes::Fixed(k) } => {
+            TypeKind::Vector { lane, n: crate::prim::Lanes(k) } => {
                 crate::types::lane_bits(cx.kind(lane)) * k as u32
             }
-            TypeKind::Mask { width, n: crate::prim::Lanes::Fixed(k) } => width as u32 * k as u32,
+            TypeKind::Mask { width, n: crate::prim::Lanes(k) } => width as u32 * k as u32,
             TypeKind::Tuple(ts) => {
                 stack.extend(ts.iter().rev());
                 continue;

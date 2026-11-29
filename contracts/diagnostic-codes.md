@@ -26,7 +26,7 @@ terminal order of the generated parse table (`tools/ll1gen`).
 | E04xx | kinds: views, Copy, sized |
 | E05xx | ownership, borrowing, origins |
 | E06xx | SIMD value typing and chunk loops |
-| E07xx | target features, lowering classes, dispatch, sizeless vectors |
+| E07xx | target features, lowering classes, dispatch |
 | E08xx | threads, unsafe, FFI, allocator |
 | E09xx | generics, traits, const evaluation |
 | E10xx | build and driver (packages, targets, cache) |
@@ -129,7 +129,7 @@ terminal order of the generated parse table (`tools/ll1gen`).
 | E0607 | vector integer division by a non-constant: `a / b`, or `a.div_const(k)` with `k` not a const-expr (use `div_lanes`). Case `zero`: `a.div_const(k)` with `k` = 0 |
 | E0608 | permute or table index out of range at compile time |
 | E0609 | generic vector spelling `vec<T, N>` / `mask<W, N>` with no generic argument. Write `f32x8` / `mask32x8`. Case `lanes`: N or W is not a literal lane count (2..64, a power of two) or mask width (8, 16, 32, 64), e.g. a const param. Case `generic-lane`: T is a generic param (a generic lane type is planned). Case `lane-type`: T is no lane type (`bool`, `usize`, `char`, a struct, ..), so no `TxN` spelling exists |
-| E0700 | operation unavailable (class U) on the target, outside `emulate { }` |
+| E0700 | operation unavailable (class U) for the function's features (the target baseline plus its `needs`), outside `emulate { }`. Case `needs`: in a function with `needs(..)` |
 | E0701 | class M or U operation inside `strict { }` |
 | E0702 | vector type wider than the target's register; in a fn body, a value (written or inferred type) holding a vector wider than the registers of the fn's `needs` plus the target baseline. Case `inherited`: a generic instance (or a drop) holds such a vector for a type argument, and no feature of the target holds it |
 | E0703 | vector in the signature of a fn, fn type, or closure whose `needs` (plus the target baseline) do not cover its width (`extern "C"` signatures: E0804) |
@@ -139,14 +139,14 @@ terminal order of the generated parse table (`tools/ll1gen`).
 | E0707 | fn value coercion would drop features not proven where it happens (by the `needs` of the enclosing fn or the target baseline) |
 | E0708 | unknown feature name, or a feature not owned by any arch (`cuda` is owned by x86-64, AArch64, and `gpu-sm86`) |
 | E0709 | an entry point (`main`, a `test fn`, an `extern` export, an allocator fn, a runtime entry fn: code that runs with no typed call site, on any CPU of the target) or a trait method declares `needs`. Case `test`: a `test fn` |
-| E0710 | sizeless vector used without `needs(sve)`. Planned |
-| E0711 | sizeless vector as an ADT field. Planned |
-| E0712 | sizeless vector as an array element. Planned |
-| E0713 | sizeless vector as a global or const. Planned |
-| E0714 | `size_of` or pointer arithmetic on a sizeless type. Planned |
-| E0715 | sizeless vector captured by a closure. Planned |
-| E0716 | sizeless vector as a generic argument that needs a size. Planned |
-| E0717 | VL-dependent float reduction on a sizeless vector (use `reduce_add_ordered`). Planned |
+| E0710 | retired: a sizeless vector used without `needs(sve)`; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal |
+| E0711 | retired: a sizeless vector as an ADT field; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal |
+| E0712 | retired: a sizeless vector as an array element; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal |
+| E0713 | retired: a sizeless vector as a global or const; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal |
+| E0714 | retired: `size_of` or pointer arithmetic on a sizeless type; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal |
+| E0715 | retired: a sizeless vector captured by a closure; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal |
+| E0716 | retired: a sizeless vector as a generic argument that needs a size; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal |
+| E0717 | retired: a vector-length-dependent float reduction on a sizeless vector; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal |
 | E0718 | dispatch arm never picked: its features (implied ones counted, with the dispatch's) include those of an earlier arm |
 | E0801 | `spawn` outside a `scope` block |
 | E0802 | captured value is not `Send` (by value or `&mut`) or not `Sync` (`&`); for a `par_for`/`par_for_mut` body (shared by many threads): a capture that is not `Sync`, or a `&mut` capture (any use not proven a read, through any dereference, captures by `&mut`) |

@@ -136,10 +136,10 @@ impl Stage {
     /// | items | E0016 |
     /// | parse | E0004 E0011–E0014 E0019–E0023 E0025–E0028 |
     /// | resolve | E0101–E0107 |
-    /// | typeck | E0005 (bracket depth from the item cut, cases `expr` and `type` from typeck),E02xx E03xx (case `limit` included) E04xx E06xx, E0700–E0718 (the lowering-class gates E0700 E0701 included), E08xx (E0807 case `thread` included), E09xx (E0902: the instantiation depth check runs with typeck), E1404 (deny clause names); the signature's `from` clauses E0514 E0515 E0520 E0521 |
+    /// | typeck | E0005 (bracket depth from the item cut, cases `expr` and `type` from typeck),E02xx E03xx (case `limit` included) E04xx E06xx, E0700–E0709 and E0718 (the lowering-class gates E0700 E0701 included), E08xx (E0807 case `thread` included), E09xx (E0902: the instantiation depth check runs with typeck), E1404 (deny clause names); the signature's `from` clauses E0514 E0515 E0520 E0521 |
     /// | borrowck | E05xx except E0514 E0515 E0520 E0521 (accesses, loans, returned origins) |
     /// | lower | E0108 (no `fn main`, builds and [`Options::needs_main`] only, reported before lowering); E1401 E1403 (the effect pass), E1405 E1406 (the rank pass), after borrowck on programs without errors, in checks and builds |
-    /// | (none) | retired codes: E0511 |
+    /// | (none) | retired codes: E0511, E0710–E0717 |
     pub fn of_code(code: &str) -> Option<Stage> {
         match code {
             "E0001" | "E0002" | "E0003" | "E0006" | "E0015" | "E0017" | "E0018" | "E0024" | "E0029" => {
@@ -165,6 +165,8 @@ impl Stage {
             "E0514" | "E0515" | "E0520" | "E0521" => return Some(Stage::Typeck),
             // retired: a missing `from` declares the empty origin set
             "E0511" => return None,
+            // retired: there are no sizeless vectors
+            "E0710" | "E0711" | "E0712" | "E0713" | "E0714" | "E0715" | "E0716" | "E0717" => return None,
             _ => {}
         }
         let digits =
@@ -848,6 +850,7 @@ mod tests {
         assert_eq!(of("E0510"), Some(Stage::Borrowck));
         assert_eq!(of("E0513"), Some(Stage::Borrowck));
         assert_eq!(of("E0511"), None, "retired");
+        assert_eq!(of("E0714"), None, "retired");
         assert_eq!(of("E0807"), Some(Stage::Typeck));
         for c in ["E0514", "E0515", "E0520", "E0521"] {
             assert_eq!(of(c), Some(Stage::Typeck), "{c}");

@@ -184,8 +184,7 @@ pub enum ArgTy {
     /// A mask of exactly this type; another mask is E0605.
     Mask(TypeId),
     /// The index vector of a gather / scatter: an unsigned-lane vector with the lane count of this
-    /// type (same-width unsigned lanes, the expected type of a mismatch). A sizeless index takes
-    /// exactly this type, as sizeless lane counts differ by lane width.
+    /// type (same-width unsigned lanes, the expected type of a mismatch).
     Index(TypeId),
     /// `&[T align A]` (`&mut` when `mutable`) with A ≥ `bytes`; a smaller alignment is E0606.
     Aligned {
@@ -302,12 +301,9 @@ fn index_vec<I: Interner + ?Sized>(cx: &mut I, lane: TypeId, n: Lanes) -> TypeId
     cx.intern(TypeKind::Vector { lane: u, n })
 }
 
-/// Bytes of `lane x n` (0 for a sizeless vector).
+/// Bytes of `lane x n`.
 pub fn vec_bytes<I: Interner + ?Sized>(cx: &I, lane: TypeId, n: Lanes) -> u32 {
-    match n {
-        Lanes::Fixed(k) => types::lane_bits(cx.kind(lane)) / 8 * k as u32,
-        Lanes::Native => 0,
-    }
+    types::lane_bits(cx.kind(lane)) / 8 * n.0 as u32
 }
 
 fn vector_method<I: Interner + ?Sized>(
@@ -326,7 +322,7 @@ fn vector_method<I: Interner + ?Sized>(
     let float = matches!(cx.kind(lane), TypeKind::Float(_));
     let signed = matches!(cx.kind(lane), TypeKind::Int { signed: true, .. });
     let half = |cx: &mut I, lane: TypeId| match n {
-        Lanes::Fixed(k) if k >= 4 => Some(cx.intern(TypeKind::Vector { lane, n: Lanes::Fixed(k / 2) })),
+        Lanes(k) if k >= 4 => Some(cx.intern(TypeKind::Vector { lane, n: Lanes(k / 2) })),
         _ => None,
     };
     Some(match name {
@@ -387,11 +383,11 @@ fn vector_method<I: Interner + ?Sized>(
         }
         "narrow_wrap" | "narrow_sat" => {
             let l = narrow_lane(cx, lane)?;
-            let Lanes::Fixed(k) = n else { return None };
+            let Lanes(k) = n;
             if k > 32 {
                 return None;
             }
-            let r = cx.intern(TypeKind::Vector { lane: l, n: Lanes::Fixed(k * 2) });
+            let r = cx.intern(TypeKind::Vector { lane: l, n: Lanes(k * 2) });
             (vec![ArgTy::Is(t)], r)
         }
         _ => return None,
@@ -409,10 +405,7 @@ fn mask_method<I: Interner + ?Sized>(
     Some(match name {
         "select" => (vec![ArgTy::AnyVec, ArgTy::AnyVec], cx.error_ty()),
         "to_bits" => {
-            let bits = match n {
-                Lanes::Fixed(k) => k as u32,
-                Lanes::Native => 64,
-            };
+            let bits = n.0 as u32;
             let u = match bits {
                 0..=8 => cx.fixed_ty(ids::U8),
                 9..=16 => cx.fixed_ty(ids::U16),
@@ -481,11 +474,11 @@ pub fn builtin_assoc<I: Interner + ?Sized>(
                     (vec![ArgTy::Is(rs), ArgTy::Index(idx)], t)
                 }
                 "join" => {
-                    let Lanes::Fixed(k) = n else { return None };
+                    let Lanes(k) = n;
                     if k < 4 {
                         return None;
                     }
-                    let h = cx.intern(TypeKind::Vector { lane, n: Lanes::Fixed(k / 2) });
+                    let h = cx.intern(TypeKind::Vector { lane, n: Lanes(k / 2) });
                     (vec![ArgTy::Is(h), ArgTy::Is(h)], t)
                 }
                 _ => return None,

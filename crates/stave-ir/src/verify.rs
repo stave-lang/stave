@@ -155,14 +155,10 @@ pub(crate) fn module_faults(m: &Module) -> Vec<String> {
 }
 
 /// A vector type has a lane type ([`crate::simd::lane_ty`]) and a lane count of
-/// [`crate::simd::valid_lanes`] or the native one; a mask type a lane width of 8, 16, 32, or 64
-/// bits and such a count.
+/// [`crate::simd::valid_lanes`]; a mask type a lane width of 8, 16, 32, or 64 bits and such a
+/// count.
 fn verify_lanes(types: &TypeTable) -> Vec<String> {
-    use crate::types::Lanes;
-    let count_ok = |n: &Lanes| match n {
-        Lanes::Fixed(n) => crate::simd::valid_lanes(u32::from(*n)),
-        Lanes::Native => true,
-    };
+    let count_ok = |n: &crate::types::Lanes| crate::simd::valid_lanes(u32::from(n.0));
     let mut errs = Vec::new();
     for i in 0..types.len() {
         let ok = match types.key(TypeId(i as u32)) {

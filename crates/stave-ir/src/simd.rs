@@ -52,7 +52,8 @@
 //! Floats are IEEE 754 binary16/32/64 and bfloat16, round to nearest even, no flush to zero, no
 //! contraction. A NaN produced by an arithmetic lane op is quiet (sign and payload unspecified);
 //! `neg abs copysign select bitcast`, loads, stores, and a float cast to its own type are bit-exact.
-//! A mask lane is all zeros or all ones; loading any other pattern is undefined behaviour.
+//! A mask lane is all zeros or all ones. A load (also of an aggregate holding masks) sets a lane
+//! iff any of its bits in memory is set ([`crate::layout::Layouts::mask_steps`]).
 
 use crate::arith::{self, CastTy, IntTy};
 use crate::ir::{CastKind, Op, PanicKind};
@@ -736,7 +737,7 @@ pub fn lane_ty(types: &TypeTable, lane: TypeId) -> Option<LaneTy> {
 /// A fixed-size vector type: (lane type, lane class, lane count).
 pub fn vec_shape(types: &TypeTable, t: TypeId) -> Option<(TypeId, LaneTy, u32)> {
     match types.key(t)? {
-        TypeKey::Vec { lane, n: Lanes::Fixed(n) } if valid_lanes(*n as u32) => {
+        TypeKey::Vec { lane, n: Lanes(n) } if valid_lanes(*n as u32) => {
             Some((*lane, lane_ty(types, *lane)?, *n as u32))
         }
         _ => None,
@@ -746,7 +747,7 @@ pub fn vec_shape(types: &TypeTable, t: TypeId) -> Option<(TypeId, LaneTy, u32)> 
 /// A fixed-size mask type: (lane width in bits, lane count).
 pub fn mask_shape(types: &TypeTable, t: TypeId) -> Option<(u32, u32)> {
     match types.key(t)? {
-        TypeKey::Mask { width, n: Lanes::Fixed(n) }
+        TypeKey::Mask { width, n: Lanes(n) }
             if valid_lanes(*n as u32) && matches!(width, 8 | 16 | 32 | 64) =>
         {
             Some((*width as u32, *n as u32))

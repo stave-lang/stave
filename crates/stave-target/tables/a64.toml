@@ -1,9 +1,10 @@
 # AArch64 lowering table (contracts/simd-ops.md: classes, operation table, chunk loops, memory hints).
 # tools/gen-tables turns it into src/generated/a64.rs.
 #
-# Tiers: neon = baseline AdvSIMD, 128-bit; sve = SVE (also the sve2 target), scalable, ops under a
-# governing predicate (an all-true ptrue, hoisted). On neon a mask is a vector of all-ones lanes,
-# on sve a predicate register. An sve recipe marked "NEON" covers fixed 128-bit vectors only.
+# Tiers: neon = baseline AdvSIMD, 128-bit; sve = SVE (also the sve2 target) on the same fixed
+# 128-bit types, ops under a governing predicate (a `ptrue` of the type's lane count, hoisted). On
+# neon a mask is a vector of all-ones lanes, on sve a predicate register. An sve recipe marked
+# "NEON" uses Advanced SIMD instructions.
 #
 # Schema, placeholders and counting rules: as in x86.toml. Here `*` is the SVE size letter
 # (b h w d), `?` s or u, `#` bits. A per-lane sequence lists each instruction with its count over
@@ -799,13 +800,13 @@ sve = { class = "M", recipe = "punpklo x3; punpkhi x3; compact x4; cntp x4; whil
 op = "vec.reduce_add"
 ty = ["f32"]
 neon = { class = "M", recipe = "ext; fadd; ushr; fadd" }
-sve = { class = "M", recipe = "ext; fadd; faddp", note = "NEON; sizeless vectors: E0717" }
+sve = { class = "M", recipe = "ext; fadd; faddp", note = "NEON" }
 
 [[op]]
 op = "vec.reduce_add"
 ty = ["f64"]
 neon = { class = "N", recipe = "ext; fadd" }
-sve = { class = "N", recipe = "faddp", note = "NEON; sizeless vectors: E0717" }
+sve = { class = "N", recipe = "faddp", note = "NEON" }
 
 [[op]]
 op = "vec.reduce_add_wrap"
@@ -945,37 +946,37 @@ sve = { class = "N", recipe = "fadda" }
 op = "vec.scan_add"
 ty = ["f32"]
 neon = { class = "M", recipe = "dup x4; fadd x3; ins x3" }
-sve = { class = "M", recipe = "dup; fadd; dup; fadd; dup; fadd; ins x3", note = "NEON; sizeless vectors take log2(VL) steps" }
+sve = { class = "M", recipe = "dup; fadd; dup; fadd; dup; fadd; ins x3", note = "NEON" }
 
 [[op]]
 op = "vec.scan_add"
 ty = ["f64"]
 neon = { class = "M", recipe = "dup x2; fadd; ins" }
-sve = { class = "M", recipe = "dup; fadd; ins", note = "NEON; sizeless vectors take log2(VL) steps" }
+sve = { class = "M", recipe = "dup; fadd; ins", note = "NEON" }
 
 [[op]]
 op = "vec.scan_add_wrap"
 ty = ["int8"]
 neon = { class = "M", recipe = "ext; add; ext; add; ext; add; ext; add" }
-sve = { class = "M", recipe = "ext; add; ext; add; ext; add; ext; add", note = "NEON; sizeless vectors take log2(VL) steps" }
+sve = { class = "M", recipe = "ext; add; ext; add; ext; add; ext; add", note = "NEON" }
 
 [[op]]
 op = "vec.scan_add_wrap"
 ty = ["int16"]
 neon = { class = "M", recipe = "ext; add; ext; add; ext; add" }
-sve = { class = "M", recipe = "ext; add; ext; add; ext; add", note = "NEON; sizeless vectors take log2(VL) steps" }
+sve = { class = "M", recipe = "ext; add; ext; add; ext; add", note = "NEON" }
 
 [[op]]
 op = "vec.scan_add_wrap"
 ty = ["int32"]
 neon = { class = "M", recipe = "ext; add; ext; add" }
-sve = { class = "M", recipe = "ext; add; ext; add", note = "NEON; sizeless vectors take log2(VL) steps" }
+sve = { class = "M", recipe = "ext; add; ext; add", note = "NEON" }
 
 [[op]]
 op = "vec.scan_add_wrap"
 ty = ["int64"]
 neon = { class = "N", recipe = "ext; add" }
-sve = { class = "N", recipe = "ext; add", note = "NEON; sizeless vectors take log2(VL) steps" }
+sve = { class = "N", recipe = "ext; add", note = "NEON" }
 
 # permute, lookup, bit counts
 

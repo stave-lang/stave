@@ -101,7 +101,7 @@ vec.div_const           i8                          M   16  vpsraw x6; vpsllw x2
 vec.div_const           u64                         M   32  mov x12; mul x4; sub x4; shr x8; add x4
 vec.div_const           i64                         M   32  mov x12; imul x4; add x4; sar x8; sub x4
 vec.div_lanes           int                         U    -  -
-vec.fma                 float                       N    1  vfmadd213p%
+vec.fma                 float                       N    1  vfmadd213p%  | -fma: U - -
 vec.min                 float                       M    5  vminp%; vcmpunordp%; vminp%; vpor x2
 vec.max                 float                       M    5  vmaxp%; vcmpunordp%; vmaxp%; vpand; vpor
 vec.min_num             float                       M   13  vminp% x2; vpor; vcmpunordp% x2; vpxor; vpand; vpxor x2; vpand; vpxor; vpand; vpor
@@ -141,7 +141,7 @@ mask.none               mask                        N    1  vpxor
 mask.to_vec             mask                        N    0  none
 mask.rewiden            mask                        M    3  vpshufb; vextracti128; vpunpcklwd  | note: narrowing a 256-bit mask (m64 to m8 shown); a 128-bit source takes one vpshufb to narrow, one vpmovsx to widen
 mask.to_bits            m8                          N    1  vpmovmskb
-mask.to_bits            m16                         N    2  vpmovmskb; pext
+mask.to_bits            m16                         N    2  vpmovmskb; pext  | -bmi2: M 3 vextracti128; vpacksswb; vpmovmskb
 mask.to_bits            m32                         N    1  vmovmskps
 mask.to_bits            m64                         N    1  vmovmskpd
 mask.select             any                         N    1  vpblendvb
@@ -160,7 +160,7 @@ vec.store_masked        f64                         N    1  vmaskmovpd
 vec.load_masked         any8                        M  132  mov x36; cmp x32; je x32; movx x32  | note: copies the active lanes into a zeroed home
 vec.load_masked         any16                       M   68  mov x20; cmp x16; je x16; movx x16  | note: copies the active lanes into a zeroed home
 vec.store_masked        any8                        M   11  vpmovmskb; lea x3; test; je; bsf; movx; mov; and; jmp  | note: up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits
-vec.store_masked        any16                       M   12  vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp  | note: up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits
+vec.store_masked        any16                       M   12  vpmovmskb; pext; lea x3; test; je; bsf; movx; mov; and; jmp  | -bmi2: M 13 vextracti128; vpacksswb; vpmovmskb; lea x3; test; je; bsf; movx; mov; and; jmp (note: up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits)  | note: up to 8 lanes: every lane is stored, an inactive one back to its own bytes; more: a loop over the set mask bits
 vec.load_first_fault    any                         U    -  -
 vec.gather              any32                       M    8  vextracti128; vpmovzxdq x2; vpcmpeqd x2; vpgatherqd x2; vinserti128  | note: 32-bit indices into a slice go through 64-bit indices, two gathers of four; a fixed-length array of at most 2^31 elements takes them directly: vpcmpeqd; vpgatherdd (N)
 vec.gather              any64                       N    2  vpcmpeqd; vpgatherqq
@@ -168,11 +168,11 @@ vec.scatter             any32                       U    -  -
 vec.scatter             any64                       U    -  -
 vec.compress            any32                       M    5  vmovmskps; vpmovsxbd; vpermd; vpsrad; vpandn
 vec.compress            any64                       M    5  vmovmskpd; vpmovsxbd; vpermd; vpsrad; vpandn
-vec.compress            any16                       M   17  vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128
+vec.compress            any16                       M   17  vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128  | -bmi2: M 18 vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; shl; vpshufb; neg; vmovdqu; vpshufb; vpor; vmovdqu; vpshufb; vinserti128
 vec.compress            any8                        M   40  vpmovmskb; shr x3; and; popcnt x3; vextracti128; movzx x2; vmovq x8; vpshufb x8; vpsrldq x2; neg x3; vmovdqu x4; vpor x3; vinserti128
 vec.expand              any32                       M    5  vmovmskps; vpmovsxbd; vpermd; vpsrad; vpandn
 vec.expand              any64                       M    5  vmovmskpd; vpmovsxbd; vpermd; vpsrad; vpandn
-vec.expand              any16                       M   16  vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128
+vec.expand              any16                       M   16  vpmovmskb; pext; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128  | -bmi2: M 17 vextracti128; vpacksswb; vpmovmskb; shr; and; popcnt; vextracti128; shl; vpshufb; vmovdqu; vpshufb; vmovdqu; vpshufb; vpor; shl; vpshufb; vinserti128
 vec.expand              any8                        M   29  vpmovmskb; shr x3; and; popcnt x3; vextracti128; movzx x2; imul x2; add x2; vmovq x4; vpunpcklqdq x2; vpshufb x4; vmovdqu x2; vpor; vinserti128
 vec.reduce_add          f32                         M    6  vextracti128; vaddp%; vpsrldq; vaddp%; vpsrldq; vaddp%
 vec.reduce_add          f64                         M    4  vextracti128; vaddp%; vpsrldq; vaddp%
@@ -407,8 +407,8 @@ vec.cast.try            f64>u8/f64>u16              M   67  vmovsd x4; vucomisd 
 vec.cast.try            f64>u32                     M   67  vmovsd x4; vucomisd x12; jb x4; jae x4; vcvttsd2si x4; vcvtsi2sd x4; jne x4; cmp x8; jcc x8; jmp x9; mov x6
 vec.cast.try            f64>f32                     M   23  vcvtsd2ss x4; vcvtss2sd x4; vucomisd x4; jne x4; vmovss x4; mov x2; jmp
 vec.cast.try            f64>f64                     M   11  vmovs% x8; mov x2; jmp
-vec.cast                f16>f32                     N    1  vcvtph2ps
-vec.cast.round          f32>f16                     N    1  vcvtps2ph 0
+vec.cast                f16>f32                     N    1  vcvtph2ps  | -f16c: U - -
+vec.cast.round          f32>f16                     N    1  vcvtps2ph 0  | -f16c: U - -
 vec.splat               any8                        N    2  vmovd; vpbroadcastb
 vec.splat               any16                       N    2  vmovd; vpbroadcastw
 vec.splat               int32                       N    2  vmovd; vpbroadcastd

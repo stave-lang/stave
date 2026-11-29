@@ -3,7 +3,7 @@
 //! `Term as u16` is the terminal id of `ir_text_ll1_table`.
 
 /// Number of terminals.
-pub const NTERM: usize = 284;
+pub const NTERM: usize = 283;
 
 /// A terminal of the grammar.
 #[repr(u16)]
@@ -265,318 +265,316 @@ pub enum Term {
     MulDotWrap = 126,
     /// `mut`
     KwMut = 127,
-    /// `n`
-    KwN = 128,
     /// `ne`
-    KwNe = 129,
+    KwNe = 128,
     /// `needs`
-    KwNeeds = 130,
+    KwNeeds = 129,
     /// `neg`
-    KwNeg = 131,
+    KwNeg = 130,
     /// `neon`
-    KwNeon = 132,
+    KwNeon = 131,
     /// `node`
-    KwNode = 133,
+    KwNode = 132,
     /// `nodes`
-    KwNodes = 134,
+    KwNodes = 133,
     /// `not`
-    KwNot = 135,
+    KwNot = 134,
     /// `opt`
-    KwOpt = 136,
+    KwOpt = 135,
     /// `or`
-    KwOr = 137,
+    KwOr = 136,
     /// `p`
-    KwP = 138,
+    KwP = 137,
     /// `panic.assert`
-    PanicDotAssert = 139,
+    PanicDotAssert = 138,
     /// `panic.bounds`
-    PanicDotBounds = 140,
+    PanicDotBounds = 139,
     /// `panic.contract`
-    PanicDotContract = 141,
+    PanicDotContract = 140,
     /// `panic.deadlock`
-    PanicDotDeadlock = 142,
+    PanicDotDeadlock = 141,
     /// `panic.div_by_zero`
-    PanicDotDivByZero = 143,
+    PanicDotDivByZero = 142,
     /// `panic.out_of_memory`
-    PanicDotOutOfMemory = 144,
+    PanicDotOutOfMemory = 143,
     /// `panic.overflow`
-    PanicDotOverflow = 145,
+    PanicDotOverflow = 144,
     /// `panic.stack_overflow`
-    PanicDotStackOverflow = 146,
+    PanicDotStackOverflow = 145,
     /// `panic.unsupported_cpu`
-    PanicDotUnsupportedCpu = 147,
+    PanicDotUnsupportedCpu = 146,
     /// `panic.unwrap`
-    PanicDotUnwrap = 148,
+    PanicDotUnwrap = 147,
     /// `popcount`
-    KwPopcount = 149,
+    KwPopcount = 148,
     /// `post`
-    KwPost = 150,
+    KwPost = 149,
     /// `pre`
-    KwPre = 151,
+    KwPre = 150,
     /// `ptr`
-    KwPtr = 152,
+    KwPtr = 151,
     /// `rec`
-    KwRec = 153,
+    KwRec = 152,
     /// `ref`
-    KwRef = 154,
+    KwRef = 153,
     /// `release`
-    KwRelease = 155,
+    KwRelease = 154,
     /// `rem`
-    KwRem = 156,
+    KwRem = 155,
     /// `result`
-    KwResult = 157,
+    KwResult = 156,
     /// `ret`
-    KwRet = 158,
+    KwRet = 157,
     /// `runstack`
-    KwRunstack = 159,
+    KwRunstack = 158,
     /// `s`
-    KwS = 160,
+    KwS = 159,
     /// `select`
-    KwSelect = 161,
+    KwSelect = 160,
     /// `set`
-    KwSet = 162,
+    KwSet = 161,
     /// `shape`
-    KwShape = 163,
+    KwShape = 162,
     /// `shl`
-    KwShl = 164,
+    KwShl = 163,
     /// `shl.wrap`
-    ShlDotWrap = 165,
+    ShlDotWrap = 164,
     /// `shr`
-    KwShr = 166,
+    KwShr = 165,
     /// `site`
-    KwSite = 167,
+    KwSite = 166,
     /// `size`
-    KwSize = 168,
+    KwSize = 167,
     /// `slice`
-    KwSlice = 169,
+    KwSlice = 168,
     /// `slice.len`
-    SliceDotLen = 170,
+    SliceDotLen = 169,
     /// `slice.make`
-    SliceDotMake = 171,
+    SliceDotMake = 170,
     /// `slice.ptr`
-    SliceDotPtr = 172,
+    SliceDotPtr = 171,
     /// `slot`
-    KwSlot = 173,
+    KwSlot = 172,
     /// `spawn`
-    KwSpawn = 174,
+    KwSpawn = 173,
     /// `sse42`
-    KwSse42 = 175,
+    KwSse42 = 174,
     /// `static`
-    KwStatic = 176,
+    KwStatic = 175,
     /// `stave.ir`
-    StaveDotIr = 177,
+    StaveDotIr = 176,
     /// `store`
-    KwStore = 178,
+    KwStore = 177,
     /// `str`
-    KwStr = 179,
+    KwStr = 178,
     /// `struct`
-    KwStruct = 180,
+    KwStruct = 179,
     /// `sub`
-    KwSub = 181,
+    KwSub = 180,
     /// `sub.sat`
-    SubDotSat = 182,
+    SubDotSat = 181,
     /// `sub.wrap`
-    SubDotWrap = 183,
+    SubDotWrap = 182,
     /// `sve`
-    KwSve = 184,
+    KwSve = 183,
     /// `sve2`
-    KwSve2 = 185,
+    KwSve2 = 184,
     /// `switch`
-    KwSwitch = 186,
+    KwSwitch = 185,
     /// `symbol`
-    KwSymbol = 187,
+    KwSymbol = 186,
     /// `truncated`
-    KwTruncated = 188,
+    KwTruncated = 187,
     /// `tuple`
-    KwTuple = 189,
+    KwTuple = 188,
     /// `type`
-    KwType = 190,
+    KwType = 189,
     /// `u`
-    KwU = 191,
+    KwU = 190,
     /// `unbuilt`
-    KwUnbuilt = 192,
+    KwUnbuilt = 191,
     /// `unreachable`
-    KwUnreachable = 193,
+    KwUnreachable = 192,
     /// `variadic`
-    KwVariadic = 194,
+    KwVariadic = 193,
     /// `vec`
-    KwVec = 195,
+    KwVec = 194,
     /// `vec.abs`
-    VecDotAbs = 196,
+    VecDotAbs = 195,
     /// `vec.abs_wrap`
-    VecDotAbsWrap = 197,
+    VecDotAbsWrap = 196,
     /// `vec.add`
-    VecDotAdd = 198,
+    VecDotAdd = 197,
     /// `vec.add.sat`
-    VecDotAddDotSat = 199,
+    VecDotAddDotSat = 198,
     /// `vec.add.wrap`
-    VecDotAddDotWrap = 200,
+    VecDotAddDotWrap = 199,
     /// `vec.and`
-    VecDotAnd = 201,
+    VecDotAnd = 200,
     /// `vec.andnot`
-    VecDotAndnot = 202,
+    VecDotAndnot = 201,
     /// `vec.bitcast`
-    VecDotBitcast = 203,
+    VecDotBitcast = 202,
     /// `vec.cast`
-    VecDotCast = 204,
+    VecDotCast = 203,
     /// `vec.cast.round`
-    VecDotCastDotRound = 205,
+    VecDotCastDotRound = 204,
     /// `vec.cast.sat`
-    VecDotCastDotSat = 206,
+    VecDotCastDotSat = 205,
     /// `vec.cast.try`
-    VecDotCastDotTry = 207,
+    VecDotCastDotTry = 206,
     /// `vec.cast.wrap`
-    VecDotCastDotWrap = 208,
+    VecDotCastDotWrap = 207,
     /// `vec.ceil`
-    VecDotCeil = 209,
+    VecDotCeil = 208,
     /// `vec.checked_add`
-    VecDotCheckedAdd = 210,
+    VecDotCheckedAdd = 209,
     /// `vec.checked_mul`
-    VecDotCheckedMul = 211,
+    VecDotCheckedMul = 210,
     /// `vec.checked_sub`
-    VecDotCheckedSub = 212,
+    VecDotCheckedSub = 211,
     /// `vec.clz`
-    VecDotClz = 213,
+    VecDotClz = 212,
     /// `vec.compress`
-    VecDotCompress = 214,
+    VecDotCompress = 213,
     /// `vec.copysign`
-    VecDotCopysign = 215,
+    VecDotCopysign = 214,
     /// `vec.div`
-    VecDotDiv = 216,
+    VecDotDiv = 215,
     /// `vec.div_const`
-    VecDotDivConst = 217,
+    VecDotDivConst = 216,
     /// `vec.div_lanes`
-    VecDotDivLanes = 218,
+    VecDotDivLanes = 217,
     /// `vec.eq`
-    VecDotEq = 219,
+    VecDotEq = 218,
     /// `vec.expand`
-    VecDotExpand = 220,
+    VecDotExpand = 219,
     /// `vec.floor`
-    VecDotFloor = 221,
+    VecDotFloor = 220,
     /// `vec.fma`
-    VecDotFma = 222,
+    VecDotFma = 221,
     /// `vec.gather`
-    VecDotGather = 223,
+    VecDotGather = 222,
     /// `vec.ge`
-    VecDotGe = 224,
+    VecDotGe = 223,
     /// `vec.gt`
-    VecDotGt = 225,
+    VecDotGt = 224,
     /// `vec.join`
-    VecDotJoin = 226,
+    VecDotJoin = 225,
     /// `vec.le`
-    VecDotLe = 227,
+    VecDotLe = 226,
     /// `vec.load`
-    VecDotLoad = 228,
+    VecDotLoad = 227,
     /// `vec.load_aligned`
-    VecDotLoadAligned = 229,
+    VecDotLoadAligned = 228,
     /// `vec.load_masked`
-    VecDotLoadMasked = 230,
+    VecDotLoadMasked = 229,
     /// `vec.lookup`
-    VecDotLookup = 231,
+    VecDotLookup = 230,
     /// `vec.lt`
-    VecDotLt = 232,
+    VecDotLt = 231,
     /// `vec.max`
-    VecDotMax = 233,
+    VecDotMax = 232,
     /// `vec.max_num`
-    VecDotMaxNum = 234,
+    VecDotMaxNum = 233,
     /// `vec.max_x86`
-    VecDotMaxX86 = 235,
+    VecDotMaxX86 = 234,
     /// `vec.min`
-    VecDotMin = 236,
+    VecDotMin = 235,
     /// `vec.min_num`
-    VecDotMinNum = 237,
+    VecDotMinNum = 236,
     /// `vec.min_x86`
-    VecDotMinX86 = 238,
+    VecDotMinX86 = 237,
     /// `vec.mul`
-    VecDotMul = 239,
+    VecDotMul = 238,
     /// `vec.mul.sat`
-    VecDotMulDotSat = 240,
+    VecDotMulDotSat = 239,
     /// `vec.mul.wrap`
-    VecDotMulDotWrap = 241,
+    VecDotMulDotWrap = 240,
     /// `vec.mul_hi`
-    VecDotMulHi = 242,
+    VecDotMulHi = 241,
     /// `vec.narrow_sat`
-    VecDotNarrowSat = 243,
+    VecDotNarrowSat = 242,
     /// `vec.narrow_wrap`
-    VecDotNarrowWrap = 244,
+    VecDotNarrowWrap = 243,
     /// `vec.ne`
-    VecDotNe = 245,
+    VecDotNe = 244,
     /// `vec.neg`
-    VecDotNeg = 246,
+    VecDotNeg = 245,
     /// `vec.not`
-    VecDotNot = 247,
+    VecDotNot = 246,
     /// `vec.or`
-    VecDotOr = 248,
+    VecDotOr = 247,
     /// `vec.permute`
-    VecDotPermute = 249,
+    VecDotPermute = 248,
     /// `vec.popcount`
-    VecDotPopcount = 250,
+    VecDotPopcount = 249,
     /// `vec.reduce_add`
-    VecDotReduceAdd = 251,
+    VecDotReduceAdd = 250,
     /// `vec.reduce_add_ordered`
-    VecDotReduceAddOrdered = 252,
+    VecDotReduceAddOrdered = 251,
     /// `vec.reduce_add_wrap`
-    VecDotReduceAddWrap = 253,
+    VecDotReduceAddWrap = 252,
     /// `vec.reduce_and`
-    VecDotReduceAnd = 254,
+    VecDotReduceAnd = 253,
     /// `vec.reduce_max`
-    VecDotReduceMax = 255,
+    VecDotReduceMax = 254,
     /// `vec.reduce_min`
-    VecDotReduceMin = 256,
+    VecDotReduceMin = 255,
     /// `vec.reduce_or`
-    VecDotReduceOr = 257,
+    VecDotReduceOr = 256,
     /// `vec.round`
-    VecDotRound = 258,
+    VecDotRound = 257,
     /// `vec.scan_add`
-    VecDotScanAdd = 259,
+    VecDotScanAdd = 258,
     /// `vec.scan_add_wrap`
-    VecDotScanAddWrap = 260,
+    VecDotScanAddWrap = 259,
     /// `vec.scatter`
-    VecDotScatter = 261,
+    VecDotScatter = 260,
     /// `vec.shl`
-    VecDotShl = 262,
+    VecDotShl = 261,
     /// `vec.shl.wrap`
-    VecDotShlDotWrap = 263,
+    VecDotShlDotWrap = 262,
     /// `vec.shr`
-    VecDotShr = 264,
+    VecDotShr = 263,
     /// `vec.splat`
-    VecDotSplat = 265,
+    VecDotSplat = 264,
     /// `vec.split`
-    VecDotSplit = 266,
+    VecDotSplit = 265,
     /// `vec.sqrt`
-    VecDotSqrt = 267,
+    VecDotSqrt = 266,
     /// `vec.store`
-    VecDotStore = 268,
+    VecDotStore = 267,
     /// `vec.store_aligned`
-    VecDotStoreAligned = 269,
+    VecDotStoreAligned = 268,
     /// `vec.store_masked`
-    VecDotStoreMasked = 270,
+    VecDotStoreMasked = 269,
     /// `vec.store_stream`
-    VecDotStoreStream = 271,
+    VecDotStoreStream = 270,
     /// `vec.sub`
-    VecDotSub = 272,
+    VecDotSub = 271,
     /// `vec.sub.sat`
-    VecDotSubDotSat = 273,
+    VecDotSubDotSat = 272,
     /// `vec.sub.wrap`
-    VecDotSubDotWrap = 274,
+    VecDotSubDotWrap = 273,
     /// `vec.trunc`
-    VecDotTrunc = 275,
+    VecDotTrunc = 274,
     /// `vec.widen_hi`
-    VecDotWidenHi = 276,
+    VecDotWidenHi = 275,
     /// `vec.widen_lo`
-    VecDotWidenLo = 277,
+    VecDotWidenLo = 276,
     /// `vec.xor`
-    VecDotXor = 278,
+    VecDotXor = 277,
     /// `xor`
-    KwXor = 279,
+    KwXor = 278,
     /// `zero`
-    KwZero = 280,
+    KwZero = 279,
     /// `{`
-    LBrace = 281,
+    LBrace = 280,
     /// `|`
-    Pipe = 282,
+    Pipe = 281,
     /// `}`
-    RBrace = 283,
+    RBrace = 282,
 }
 
 impl Term {
@@ -606,42 +604,42 @@ impl Term {
         Term::MemDotPrefetchReadL1, Term::MemDotPrefetchReadL2, Term::MemDotPrefetchReadL3,
         Term::MemDotPrefetchReadNta, Term::MemDotPrefetchWriteL1, Term::MemDotPrefetchWriteL2,
         Term::MemDotPrefetchWriteL3, Term::MemDotPrefetchWriteNta, Term::MemDotStoreStream,
-        Term::KwMul, Term::MulDotSat, Term::MulDotWide, Term::MulDotWrap, Term::KwMut, Term::KwN,
-        Term::KwNe, Term::KwNeeds, Term::KwNeg, Term::KwNeon, Term::KwNode, Term::KwNodes,
-        Term::KwNot, Term::KwOpt, Term::KwOr, Term::KwP, Term::PanicDotAssert,
-        Term::PanicDotBounds, Term::PanicDotContract, Term::PanicDotDeadlock,
-        Term::PanicDotDivByZero, Term::PanicDotOutOfMemory, Term::PanicDotOverflow,
-        Term::PanicDotStackOverflow, Term::PanicDotUnsupportedCpu, Term::PanicDotUnwrap,
-        Term::KwPopcount, Term::KwPost, Term::KwPre, Term::KwPtr, Term::KwRec, Term::KwRef,
-        Term::KwRelease, Term::KwRem, Term::KwResult, Term::KwRet, Term::KwRunstack, Term::KwS,
-        Term::KwSelect, Term::KwSet, Term::KwShape, Term::KwShl, Term::ShlDotWrap, Term::KwShr,
-        Term::KwSite, Term::KwSize, Term::KwSlice, Term::SliceDotLen, Term::SliceDotMake,
-        Term::SliceDotPtr, Term::KwSlot, Term::KwSpawn, Term::KwSse42, Term::KwStatic,
-        Term::StaveDotIr, Term::KwStore, Term::KwStr, Term::KwStruct, Term::KwSub, Term::SubDotSat,
-        Term::SubDotWrap, Term::KwSve, Term::KwSve2, Term::KwSwitch, Term::KwSymbol,
-        Term::KwTruncated, Term::KwTuple, Term::KwType, Term::KwU, Term::KwUnbuilt,
-        Term::KwUnreachable, Term::KwVariadic, Term::KwVec, Term::VecDotAbs, Term::VecDotAbsWrap,
-        Term::VecDotAdd, Term::VecDotAddDotSat, Term::VecDotAddDotWrap, Term::VecDotAnd,
-        Term::VecDotAndnot, Term::VecDotBitcast, Term::VecDotCast, Term::VecDotCastDotRound,
-        Term::VecDotCastDotSat, Term::VecDotCastDotTry, Term::VecDotCastDotWrap, Term::VecDotCeil,
-        Term::VecDotCheckedAdd, Term::VecDotCheckedMul, Term::VecDotCheckedSub, Term::VecDotClz,
-        Term::VecDotCompress, Term::VecDotCopysign, Term::VecDotDiv, Term::VecDotDivConst,
-        Term::VecDotDivLanes, Term::VecDotEq, Term::VecDotExpand, Term::VecDotFloor,
-        Term::VecDotFma, Term::VecDotGather, Term::VecDotGe, Term::VecDotGt, Term::VecDotJoin,
-        Term::VecDotLe, Term::VecDotLoad, Term::VecDotLoadAligned, Term::VecDotLoadMasked,
-        Term::VecDotLookup, Term::VecDotLt, Term::VecDotMax, Term::VecDotMaxNum,
-        Term::VecDotMaxX86, Term::VecDotMin, Term::VecDotMinNum, Term::VecDotMinX86,
-        Term::VecDotMul, Term::VecDotMulDotSat, Term::VecDotMulDotWrap, Term::VecDotMulHi,
-        Term::VecDotNarrowSat, Term::VecDotNarrowWrap, Term::VecDotNe, Term::VecDotNeg,
-        Term::VecDotNot, Term::VecDotOr, Term::VecDotPermute, Term::VecDotPopcount,
-        Term::VecDotReduceAdd, Term::VecDotReduceAddOrdered, Term::VecDotReduceAddWrap,
-        Term::VecDotReduceAnd, Term::VecDotReduceMax, Term::VecDotReduceMin, Term::VecDotReduceOr,
-        Term::VecDotRound, Term::VecDotScanAdd, Term::VecDotScanAddWrap, Term::VecDotScatter,
-        Term::VecDotShl, Term::VecDotShlDotWrap, Term::VecDotShr, Term::VecDotSplat,
-        Term::VecDotSplit, Term::VecDotSqrt, Term::VecDotStore, Term::VecDotStoreAligned,
-        Term::VecDotStoreMasked, Term::VecDotStoreStream, Term::VecDotSub, Term::VecDotSubDotSat,
-        Term::VecDotSubDotWrap, Term::VecDotTrunc, Term::VecDotWidenHi, Term::VecDotWidenLo,
-        Term::VecDotXor, Term::KwXor, Term::KwZero, Term::LBrace, Term::Pipe, Term::RBrace,
+        Term::KwMul, Term::MulDotSat, Term::MulDotWide, Term::MulDotWrap, Term::KwMut, Term::KwNe,
+        Term::KwNeeds, Term::KwNeg, Term::KwNeon, Term::KwNode, Term::KwNodes, Term::KwNot,
+        Term::KwOpt, Term::KwOr, Term::KwP, Term::PanicDotAssert, Term::PanicDotBounds,
+        Term::PanicDotContract, Term::PanicDotDeadlock, Term::PanicDotDivByZero,
+        Term::PanicDotOutOfMemory, Term::PanicDotOverflow, Term::PanicDotStackOverflow,
+        Term::PanicDotUnsupportedCpu, Term::PanicDotUnwrap, Term::KwPopcount, Term::KwPost,
+        Term::KwPre, Term::KwPtr, Term::KwRec, Term::KwRef, Term::KwRelease, Term::KwRem,
+        Term::KwResult, Term::KwRet, Term::KwRunstack, Term::KwS, Term::KwSelect, Term::KwSet,
+        Term::KwShape, Term::KwShl, Term::ShlDotWrap, Term::KwShr, Term::KwSite, Term::KwSize,
+        Term::KwSlice, Term::SliceDotLen, Term::SliceDotMake, Term::SliceDotPtr, Term::KwSlot,
+        Term::KwSpawn, Term::KwSse42, Term::KwStatic, Term::StaveDotIr, Term::KwStore, Term::KwStr,
+        Term::KwStruct, Term::KwSub, Term::SubDotSat, Term::SubDotWrap, Term::KwSve, Term::KwSve2,
+        Term::KwSwitch, Term::KwSymbol, Term::KwTruncated, Term::KwTuple, Term::KwType, Term::KwU,
+        Term::KwUnbuilt, Term::KwUnreachable, Term::KwVariadic, Term::KwVec, Term::VecDotAbs,
+        Term::VecDotAbsWrap, Term::VecDotAdd, Term::VecDotAddDotSat, Term::VecDotAddDotWrap,
+        Term::VecDotAnd, Term::VecDotAndnot, Term::VecDotBitcast, Term::VecDotCast,
+        Term::VecDotCastDotRound, Term::VecDotCastDotSat, Term::VecDotCastDotTry,
+        Term::VecDotCastDotWrap, Term::VecDotCeil, Term::VecDotCheckedAdd, Term::VecDotCheckedMul,
+        Term::VecDotCheckedSub, Term::VecDotClz, Term::VecDotCompress, Term::VecDotCopysign,
+        Term::VecDotDiv, Term::VecDotDivConst, Term::VecDotDivLanes, Term::VecDotEq,
+        Term::VecDotExpand, Term::VecDotFloor, Term::VecDotFma, Term::VecDotGather, Term::VecDotGe,
+        Term::VecDotGt, Term::VecDotJoin, Term::VecDotLe, Term::VecDotLoad,
+        Term::VecDotLoadAligned, Term::VecDotLoadMasked, Term::VecDotLookup, Term::VecDotLt,
+        Term::VecDotMax, Term::VecDotMaxNum, Term::VecDotMaxX86, Term::VecDotMin,
+        Term::VecDotMinNum, Term::VecDotMinX86, Term::VecDotMul, Term::VecDotMulDotSat,
+        Term::VecDotMulDotWrap, Term::VecDotMulHi, Term::VecDotNarrowSat, Term::VecDotNarrowWrap,
+        Term::VecDotNe, Term::VecDotNeg, Term::VecDotNot, Term::VecDotOr, Term::VecDotPermute,
+        Term::VecDotPopcount, Term::VecDotReduceAdd, Term::VecDotReduceAddOrdered,
+        Term::VecDotReduceAddWrap, Term::VecDotReduceAnd, Term::VecDotReduceMax,
+        Term::VecDotReduceMin, Term::VecDotReduceOr, Term::VecDotRound, Term::VecDotScanAdd,
+        Term::VecDotScanAddWrap, Term::VecDotScatter, Term::VecDotShl, Term::VecDotShlDotWrap,
+        Term::VecDotShr, Term::VecDotSplat, Term::VecDotSplit, Term::VecDotSqrt, Term::VecDotStore,
+        Term::VecDotStoreAligned, Term::VecDotStoreMasked, Term::VecDotStoreStream,
+        Term::VecDotSub, Term::VecDotSubDotSat, Term::VecDotSubDotWrap, Term::VecDotTrunc,
+        Term::VecDotWidenHi, Term::VecDotWidenLo, Term::VecDotXor, Term::KwXor, Term::KwZero,
+        Term::LBrace, Term::Pipe, Term::RBrace,
     ];
 
     /// The terminal id.
@@ -682,8 +680,8 @@ pub const TERM_TEXT: [&str; NTERM] = [
     "mem.prefetch_read_l1", "mem.prefetch_read_l2", "mem.prefetch_read_l3",
     "mem.prefetch_read_nta", "mem.prefetch_write_l1", "mem.prefetch_write_l2",
     "mem.prefetch_write_l3", "mem.prefetch_write_nta", "mem.store_stream", "mul", "mul.sat",
-    "mul.wide", "mul.wrap", "mut", "n", "ne", "needs", "neg", "neon", "node", "nodes", "not",
-    "opt", "or", "p", "panic.assert", "panic.bounds", "panic.contract", "panic.deadlock",
+    "mul.wide", "mul.wrap", "mut", "ne", "needs", "neg", "neon", "node", "nodes", "not", "opt",
+    "or", "p", "panic.assert", "panic.bounds", "panic.contract", "panic.deadlock",
     "panic.div_by_zero", "panic.out_of_memory", "panic.overflow", "panic.stack_overflow",
     "panic.unsupported_cpu", "panic.unwrap", "popcount", "post", "pre", "ptr", "rec", "ref",
     "release", "rem", "result", "ret", "runstack", "s", "select", "set", "shape", "shl",
@@ -730,7 +728,7 @@ pub const TERM_IS_CLASS: [bool; NTERM] = [
     false, false, false, false, false, false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false,
 ];
 
 /// A token of the terminal has the Word shape `[A-Za-z_][A-Za-z0-9_.]*`: a keyword spelled in
@@ -755,5 +753,5 @@ pub const TERM_IS_WORD: [bool; NTERM] = [
     true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
     true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
     true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
-    true, true, true, true, true, true, true, true, true, true, true, true, false, false, false,
+    true, true, true, true, true, true, true, true, true, true, true, false, false, false,
 ];

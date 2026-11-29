@@ -17,7 +17,7 @@ fn f(a: f32x4, s: &[u32], d: &mut [u32], k: u32x4, j: u16x4) -> u32x4 {
     return q +% h;
 }
 
-// A fn with `needs(...)` is not gated: its features decide.
+// A fn with `needs(...)` is gated for the baseline plus its features: `fma` lowers `fma`.
 fn fused(a: f32x4) -> f32x4 needs(fma) {
     return a.fma(a, a);
 }

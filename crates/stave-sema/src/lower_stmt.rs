@@ -1772,9 +1772,9 @@ impl<'a> FnCx<'a> {
             _ => (bind_t, false),
         };
         let (lane, lanes) = match self.kind(vt) {
-            TypeKind::Vector { lane, n: crate::prim::Lanes::Fixed(k) } => (lane, k as u32),
+            TypeKind::Vector { lane, n: crate::prim::Lanes(k) } => (lane, k as u32),
             _ => {
-                self.vector_unsupported(Some(icx.a(f)), "sizeless chunk loops");
+                self.fail_at(Some(icx.a(f)), "chunk loop binding of no vector type");
                 return;
             }
         };
@@ -1906,8 +1906,7 @@ impl<'a> FnCx<'a> {
                 self.f.b.cbr(any, tm, &[], eb, &args);
                 self.f.b.switch_to(tm);
                 let w = crate::types::lane_bits(&self.kind(lane)) as u8;
-                let mt =
-                    self.tys.intern(TypeKind::Mask { width: w, n: crate::prim::Lanes::Fixed(lanes as u8) });
+                let mt = self.tys.intern(TypeKind::Mask { width: w, n: crate::prim::Lanes(lanes as u8) });
                 let Some(m) = self.vop(ttok, VecOp::FirstN, Some(mt), &[r]) else { return };
                 let Some(x) = self.vop(ttok, VecOp::LoadMasked, Some(vt), &[s, i, m]) else { return };
                 self.push_scope();

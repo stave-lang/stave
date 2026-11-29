@@ -125,10 +125,8 @@ fn types(m: &mut Module) -> Ty {
     let opt = t.adt(DeclId(1), vec![GenericArg::Type(u8)], AdtShape::enumeration(vec![vec![], vec![u8]]));
     t.fn_type(vec![i32, i32], i32, FeatureSet::EMPTY);
     let fnty = t.fn_type(vec![], unit, FeatureSet::of(Feature::Avx2).union(FeatureSet::of(Feature::Fma)));
-    t.intern(TypeKey::Vec { lane: f32, n: Lanes::Fixed(8) });
-    t.intern(TypeKey::Vec { lane: f32, n: Lanes::Native });
-    t.intern(TypeKey::Mask { width: 32, n: Lanes::Fixed(8) });
-    t.intern(TypeKey::Mask { width: 8, n: Lanes::Native });
+    t.intern(TypeKey::Vec { lane: f32, n: Lanes(8) });
+    t.intern(TypeKey::Mask { width: 32, n: Lanes(8) });
     Ty { i32, bool: bool_, f32, unit, u8, usize, slice_u8, ptr_u8, pair, opt, fnty }
 }
 
@@ -390,16 +388,14 @@ const WHERE: &[(&str, &[&str])] = &[
             "fntype -> t",
             "fntype t",
             "vec t",
-            " n\n",
             "mask 32 8\n",
-            "mask 8 n\n",
         ],
     ),
     ("Sign", &["int s ", "int u "]),
     ("IntW", &["int s 8\n", "int s 16\n", "int s 32\n", "int s 64\n", "int s size\n"]),
     ("FloatW", &["float 16\n", "float 32\n", "float 64\n", "float b16\n"]),
     ("PtrMut", &["ptr const t", "ptr mut t"]),
-    ("Lanes", &["vec t", " 8\n", " n\n"]),
+    ("Lanes", &["vec t", " 8\n"]),
     ("GArg", &["adt d1 t", " 8 -3\n"]),
     ("Feature", &["needs(avx2, fma)", "avx2 fma\n"]),
     ("ShapeLine", &["shape t"]),

@@ -481,16 +481,6 @@ pub enum InterpError {
         func: FuncId,
         site: Site,
     },
-    /// A load of a mask whose lane number `lane` (`bits` wide, at `addr`) holds `value`, neither
-    /// all zeros nor all ones: undefined behaviour.
-    MaskLaneFault {
-        addr: u64,
-        lane: u32,
-        bits: u32,
-        value: u64,
-        func: FuncId,
-        site: Site,
-    },
     /// An atomic, an aligned or streaming vector access, or a streaming store at `addr`, which
     /// is not a multiple of the `align` bytes it needs: undefined behaviour.
     MisalignedFault {

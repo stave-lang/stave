@@ -9,13 +9,16 @@
 //! constructs are `loop.*`, and memory hints and ops without an IR op are named by their method
 //! (`mem.prefetch_read_l1`, `vec.store_stream`). `keys` are the concrete types the entry covers:
 //! lane types (`i32`, `f64`), masks (`m16`), casts (`i32>f32`). `form` is the shift amount
-//! (`const`, `vector`) or empty. Each tier has one baseline cell and optional cells that need a
-//! feature beyond the tier baseline. A recipe is the instruction sequence for one full-width
-//! vector of the tier, `; ` separated: `recipe` keeps the table's placeholders (`*` lane size
-//! letter, `#` lane bits, `%` float letter, `?` s or u), `recipes` has it expanded per key. The
-//! cost is the number of instructions in the recipe.
+//! (`const`, `vector`) or empty. Each tier has one baseline cell, the lowering with the tier's
+//! floor ([`Tier::floor`]: the features that give its register width), and optional cells that
+//! need one more feature: on v3 `fma`, `bmi2`, `f16c` have cells of their own, so the target v3
+//! (avx2 + fma + bmi2 + f16c) and a fn with `needs(avx2)` read one column. Code with features F
+//! takes the column of [`Tier::for_features`] and the cell [`Entry::cell`] picks for F. A recipe
+//! is the instruction sequence for one full-width vector of the tier, `; ` separated: `recipe`
+//! keeps the table's placeholders (`*` lane size letter, `#` lane bits, `%` float letter, `?` s or
+//! u), `recipes` has it expanded per key. The cost is the number of instructions in the recipe.
 
-use crate::features::{Feature, FeatureSet};
+use crate::features::{Arch, Feature, FeatureGroup, FeatureSet};
 use crate::triple::{A64Ext, Triple, X86Level};
 
 #[rustfmt::skip]
@@ -44,7 +47,7 @@ impl Class {
     }
 }
 
-/// A target tier: the feature baseline a table column describes.
+/// A table column: its baseline cells assume the tier's floor ([`Tier::floor`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tier {
     V2,
@@ -70,14 +73,32 @@ impl Tier {
     /// The tier of a CPU target (`aarch64-linux+sve2` uses the sve column); `None` for `gpu-sm86`,
     /// whose table is gpu-ops.md.
     pub fn of(t: Triple) -> Option<Tier> {
-        Some(match t {
-            Triple::X86_64(X86Level::V2) => Tier::V2,
-            Triple::X86_64(X86Level::V3) => Tier::V3,
-            Triple::X86_64(X86Level::V4) => Tier::V4,
-            Triple::Aarch64(A64Ext::Base) => Tier::Neon,
-            Triple::Aarch64(A64Ext::Sve | A64Ext::Sve2) => Tier::Sve,
-            Triple::GpuSm86 => return None,
-        })
+        Tier::for_features(t, t.baseline())
+    }
+
+    /// The features a baseline cell of this tier assumes: those that give the tier its register
+    /// width (v3: `avx2`; v4: the AVX-512 members of `v4`, not `bmi2`; sve: `sve`), with what
+    /// they imply.
+    pub fn floor(self) -> FeatureSet {
+        match self {
+            Tier::V2 => FeatureSet::of(Feature::Sse42),
+            Tier::V3 => FeatureSet::of(Feature::Avx2),
+            Tier::V4 => FeatureSet::from_features(FeatureGroup::V4.own_members().iter().copied()),
+            Tier::Neon => FeatureSet::of(Feature::Neon),
+            Tier::Sve => FeatureSet::of(Feature::Sve),
+        }
+    }
+
+    /// The tier whose column lowers code with features `fs` (the target baseline included) on
+    /// target `t`: the widest tier of `t`'s arch whose floor `fs` has, else the lowest one;
+    /// `None` on `gpu-sm86`.
+    pub fn for_features(t: Triple, fs: FeatureSet) -> Option<Tier> {
+        let tiers: &[Tier] = match t.arch() {
+            Arch::X86_64 => &[Tier::V4, Tier::V3, Tier::V2],
+            Arch::Aarch64 => &[Tier::Sve, Tier::Neon],
+            Arch::Gpu => return None,
+        };
+        tiers.iter().copied().find(|k| k.floor().is_subset(fs)).or(tiers.last().copied())
     }
 
     /// The target whose baseline is this tier.
@@ -104,7 +125,7 @@ impl Tier {
 #[derive(Debug)]
 pub struct Cell {
     pub tier: Tier,
-    /// The feature this cell needs beyond the tier baseline; `None` for the baseline cell.
+    /// The feature this cell needs beyond the tier's floor; `None` for the baseline cell.
     pub feature: Option<&'static str>,
     pub class: Class,
     pub cost: u32,
@@ -135,6 +156,13 @@ impl Entry {
     /// The cells of `tier` that need an extra feature.
     pub fn variants(&self, tier: Tier) -> impl Iterator<Item = &'static Cell> + use<> {
         self.cells.iter().filter(move |c| c.tier == tier && c.feature.is_some())
+    }
+
+    /// The cell of `tier` for code with `features` (a superset of the tier's floor): the first
+    /// cell whose extra feature `features` has, else the baseline cell.
+    pub fn cell(&self, tier: Tier, features: FeatureSet) -> Option<&'static Cell> {
+        let has = |f: &str| Feature::from_name(f).is_some_and(|f| features.contains(f));
+        self.variants(tier).find(|c| c.feature.is_some_and(has)).or_else(|| self.baseline(tier))
     }
 }
 
@@ -171,21 +199,16 @@ pub fn find(op: &str, key: &str, form: &str, tier: Tier) -> Option<(&'static Ent
         .find_map(|e| e.keys.iter().position(|k| *k == key).map(|i| (e, i)))
 }
 
-/// The baseline lowering of (`op`, `key`, `form`) on `tier`.
+/// The baseline lowering of (`op`, `key`, `form`) on `tier`: with the tier's floor alone.
 pub fn lookup(op: &str, key: &str, form: &str, tier: Tier) -> Option<Lowering> {
     let (e, i) = find(op, key, form, tier)?;
     e.baseline(tier).map(|c| Lowering::of(c, i))
 }
 
-/// The lowering with `features` (a superset of the tier baseline): the first cell whose feature is
-/// in `features`, else the baseline.
+/// The lowering with `features` (a superset of the tier's floor): [`Entry::cell`].
 pub fn lookup_with(op: &str, key: &str, form: &str, tier: Tier, features: FeatureSet) -> Option<Lowering> {
     let (e, i) = find(op, key, form, tier)?;
-    let has = |f: &str| Feature::from_name(f).is_some_and(|f| features.contains(f));
-    e.variants(tier)
-        .find(|c| c.feature.is_some_and(has))
-        .or_else(|| e.baseline(tier))
-        .map(|c| Lowering::of(c, i))
+    e.cell(tier, features).map(|c| Lowering::of(c, i))
 }
 
 #[cfg(test)]
@@ -218,22 +241,74 @@ mod tests {
     }
 
     #[test]
+    fn tier_of_a_feature_set() {
+        let v2 = Triple::X86_64(X86Level::V2);
+        let fs = |names: &str| v2.baseline().union(FeatureSet::parse_list(names).unwrap());
+        assert_eq!(Tier::for_features(v2, fs("fma")), Some(Tier::V2));
+        assert_eq!(Tier::for_features(v2, fs("avx2")), Some(Tier::V3));
+        assert_eq!(Tier::for_features(v2, fs("avx512f")), Some(Tier::V3));
+        let five = "avx512f,avx512bw,avx512vl,avx512dq,avx512cd";
+        assert_eq!(Tier::for_features(v2, fs(five)), Some(Tier::V4));
+        assert!(!fs(five).contains(Feature::Bmi2));
+        let a64 = Triple::Aarch64(A64Ext::Base);
+        assert_eq!(Tier::for_features(a64, a64.baseline().with(Feature::Dotprod)), Some(Tier::Neon));
+        assert_eq!(Tier::for_features(a64, a64.baseline().with(Feature::Sve)), Some(Tier::Sve));
+        assert_eq!(Tier::for_features(Triple::GpuSm86, Triple::GpuSm86.baseline()), None);
+        for t in Tier::ALL {
+            assert!(t.floor().is_subset(t.triple().baseline()), "{}", t.name());
+        }
+    }
+
+    #[test]
+    fn group_members_beyond_the_floor_pick_their_cells() {
+        let avx2 = FeatureSet::of(Feature::Avx2);
+        let v3 = Tier::V3.triple().baseline();
+        assert_eq!(lookup_with("vec.fma", "f32", "", Tier::V3, avx2).unwrap().class, Class::U);
+        assert_eq!(lookup_with("vec.fma", "f32", "", Tier::V3, v3).unwrap().class, Class::N);
+        let fma = Tier::V2.triple().baseline().with(Feature::Fma);
+        assert_eq!(lookup_with("vec.fma", "f64", "", Tier::V2, fma).unwrap().class, Class::N);
+        assert_eq!(lookup_with("vec.cast", "f16>f32", "", Tier::V3, avx2).unwrap().class, Class::U);
+        assert_eq!(lookup_with("vec.cast", "f16>f32", "", Tier::V3, v3).unwrap().class, Class::N);
+        assert_eq!(lookup_with("mask.to_bits", "m16", "", Tier::V3, avx2).unwrap().class, Class::M);
+        assert_eq!(lookup_with("mask.to_bits", "m16", "", Tier::V3, v3).unwrap().class, Class::N);
+        let v4 = Tier::V4.triple().baseline();
+        let l = lookup_with("mask.first_n", "m32", "", Tier::V4, Tier::V4.floor()).unwrap();
+        assert!(!l.recipe.contains("bzhi"), "{}", l.recipe);
+        assert!(lookup_with("mask.first_n", "m32", "", Tier::V4, v4).unwrap().recipe.contains("bzhi"));
+    }
+
+    #[test]
     fn every_entry_has_one_baseline_per_tier_and_known_features() {
         for t in Tier::ALL {
             for e in t.entries() {
-                assert!(e.baseline(t).is_some(), "{} {}: no {} cell", e.op, e.ty, t.name());
+                // `baseline` and `cell` take the first match: a second baseline, or a second
+                // cell of one extra feature, would never be picked
+                let base = e.cells.iter().filter(|c| c.tier == t && c.feature.is_none()).count();
+                assert_eq!(base, 1, "{} {}: {base} {} baseline cells", e.op, e.ty, t.name());
+                let mut seen: Vec<&str> = Vec::new();
+                for f in e.variants(t).filter_map(|c| c.feature) {
+                    assert!(!seen.contains(&f), "{} {}: two {} cells for {f}", e.op, e.ty, t.name());
+                    seen.push(f);
+                }
+                // the x86 tiers share one entry list: each cell is checked against its own tier,
+                // so a cell of a tier of the other architecture would be checked by none
                 for c in e.cells {
+                    assert!(
+                        std::ptr::eq(c.tier.entries(), t.entries()),
+                        "{} {}: a {} cell in the {} list",
+                        e.op,
+                        e.ty,
+                        c.tier.name(),
+                        t.name()
+                    );
+                }
+                for c in e.cells.iter().filter(|c| c.tier == t) {
                     assert_eq!(c.recipes.len(), e.keys.len(), "{} {}", e.op, e.ty);
                     if let Some(f) = c.feature {
                         let f =
                             Feature::from_name(f).unwrap_or_else(|| panic!("{}: unknown feature {f}", e.op));
                         assert!(f.is_owned_by(t.triple().arch()), "{}: {f} is foreign", e.op);
-                        assert!(
-                            !t.triple().baseline().contains(f),
-                            "{}: {f} is in the {} baseline",
-                            e.op,
-                            t.name()
-                        );
+                        assert!(!t.floor().contains(f), "{}: {f} is in the {} floor", e.op, t.name());
                     }
                 }
             }

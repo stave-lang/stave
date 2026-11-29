@@ -881,8 +881,8 @@ impl Tr {
                     features: FeatureSet::from_bits(features).unwrap_or(FeatureSet::EMPTY),
                 }
             }
-            TypeKind::Vector { lane, n } => TypeKey::Vec { lane: self.tr(table, lane, d), n: lanes(n) },
-            TypeKind::Mask { width, n } => TypeKey::Mask { width, n: lanes(n) },
+            TypeKind::Vector { lane, n } => TypeKey::Vec { lane: self.tr(table, lane, d), n: IrLanes(n.0) },
+            TypeKind::Mask { width, n } => TypeKey::Mask { width, n: IrLanes(n.0) },
             TypeKind::Param(i) => TypeKey::Param(i),
             TypeKind::ConstParam(i) => TypeKey::ConstParam(i),
             TypeKind::Range { elem, .. } => {
@@ -898,13 +898,6 @@ impl Tr {
         }
         self.memo.insert(t, r);
         r
-    }
-}
-
-fn lanes(n: crate::prim::Lanes) -> IrLanes {
-    match n {
-        crate::prim::Lanes::Fixed(k) => IrLanes::Fixed(k),
-        crate::prim::Lanes::Native => IrLanes::Native,
     }
 }
 

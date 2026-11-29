@@ -4339,10 +4339,11 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0700",
         severity: Severity::Error,
         area: "features",
-        rule: "operation unavailable (class U) on the target, outside `emulate { }`",
+        rule: "operation unavailable (class U) for the function's features (the target baseline plus its `needs`), outside `emulate { }`. Case `needs`: in a function with `needs(..)`",
         retired: false,
         located: true,
         holes: &[
+            Hole { name: "features", kind: HoleKind::Name, choices: &[] },
             Hole { name: "op", kind: HoleKind::Name, choices: &[] },
             Hole { name: "target", kind: HoleKind::TextLiteral, choices: &["x86_64-linux", "x86_64-linux-v2", "x86_64-linux-v3", "x86_64-linux-v4", "aarch64-linux", "aarch64-linux+sve", "aarch64-linux+sve2", "gpu-sm86"] },
             Hole { name: "type", kind: HoleKind::Type, choices: &[] },
@@ -4356,6 +4357,19 @@ pub(super) static ENTRIES: &[Entry] = &[
                 ],
                 fix: Some(FixTemplate {
                     description: "wrap the code in `emulate {{ ... }}`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target {target} --op {op}`)",
+                    applicability: Applicability::Placeholder,
+                    edits: &[],
+                }),
+                help: None,
+            },
+            Shape {
+                case: "needs",
+                message: "`{op}` on `{type}` is not available with `needs({features})` on target `{target}`",
+                labels: &[
+                    LabelTemplate { at: "primary", text: "class U with these features" },
+                ],
+                fix: Some(FixTemplate {
+                    description: "add a feature that lowers `{op}` to the `needs(...)` list (`stave lowering --op {op}` shows the cells that need one), or wrap the code in `emulate {{ ... }}`",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
@@ -4725,213 +4739,82 @@ pub(super) static ENTRIES: &[Entry] = &[
     Entry {
         code: "E0710",
         severity: Severity::Error,
-        area: "features",
-        rule: "sizeless vector used without `needs(sve)` (planned)",
-        retired: false,
+        area: "",
+        rule: "retired: a sizeless vector used without `needs(sve)`; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal",
+        retired: true,
         located: true,
-        holes: &[
-            Hole { name: "type", kind: HoleKind::Type, choices: &[] },
-        ],
-        shapes: &[
-            Shape {
-                case: "",
-                message: "sizeless vector `{type}` used without `needs(sve)`",
-                labels: &[
-                    LabelTemplate { at: "primary", text: "sizeless vector" },
-                ],
-                fix: Some(FixTemplate {
-                    description: "add `needs(sve)` to the enclosing function",
-                    applicability: Applicability::Placeholder,
-                    edits: &[],
-                }),
-                help: None,
-            },
-        ],
+        holes: &[],
+        shapes: &[],
     },
     Entry {
         code: "E0711",
         severity: Severity::Error,
-        area: "features",
-        rule: "sizeless vector as an ADT field (planned)",
-        retired: false,
+        area: "",
+        rule: "retired: a sizeless vector as an ADT field; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal",
+        retired: true,
         located: true,
-        holes: &[
-            Hole { name: "type", kind: HoleKind::Type, choices: &[] },
-        ],
-        shapes: &[
-            Shape {
-                case: "",
-                message: "sizeless vector `{type}` cannot be a field",
-                labels: &[
-                    LabelTemplate { at: "primary", text: "sizeless field type" },
-                ],
-                fix: Some(FixTemplate {
-                    description: "store the lanes in a slice or a fixed-size vector, and load `{type}` inside the function",
-                    applicability: Applicability::Placeholder,
-                    edits: &[],
-                }),
-                help: None,
-            },
-        ],
+        holes: &[],
+        shapes: &[],
     },
     Entry {
         code: "E0712",
         severity: Severity::Error,
-        area: "features",
-        rule: "sizeless vector as an array element (planned)",
-        retired: false,
+        area: "",
+        rule: "retired: a sizeless vector as an array element; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal",
+        retired: true,
         located: true,
-        holes: &[
-            Hole { name: "type", kind: HoleKind::Type, choices: &[] },
-        ],
-        shapes: &[
-            Shape {
-                case: "",
-                message: "sizeless vector `{type}` cannot be an array element",
-                labels: &[
-                    LabelTemplate { at: "primary", text: "sizeless element type" },
-                ],
-                fix: Some(FixTemplate {
-                    description: "use an array or slice of the lane type, and load `{type}` from it",
-                    applicability: Applicability::Placeholder,
-                    edits: &[],
-                }),
-                help: None,
-            },
-        ],
+        holes: &[],
+        shapes: &[],
     },
     Entry {
         code: "E0713",
         severity: Severity::Error,
-        area: "features",
-        rule: "sizeless vector as a global or const (planned)",
-        retired: false,
+        area: "",
+        rule: "retired: a sizeless vector as a global or const; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal",
+        retired: true,
         located: true,
-        holes: &[
-            Hole { name: "type", kind: HoleKind::Type, choices: &[] },
-        ],
-        shapes: &[
-            Shape {
-                case: "",
-                message: "sizeless vector `{type}` cannot be a const",
-                labels: &[
-                    LabelTemplate { at: "primary", text: "sizeless const type" },
-                ],
-                fix: Some(FixTemplate {
-                    description: "keep a scalar const and build the vector inside the function with `splat`",
-                    applicability: Applicability::Placeholder,
-                    edits: &[],
-                }),
-                help: None,
-            },
-        ],
+        holes: &[],
+        shapes: &[],
     },
     Entry {
         code: "E0714",
         severity: Severity::Error,
-        area: "features",
-        rule: "`size_of` or pointer arithmetic on a sizeless type (planned)",
-        retired: false,
+        area: "",
+        rule: "retired: `size_of` or pointer arithmetic on a sizeless type; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal",
+        retired: true,
         located: true,
-        holes: &[
-            Hole { name: "type", kind: HoleKind::Type, choices: &[] },
-        ],
-        shapes: &[
-            Shape {
-                case: "",
-                message: "`size_of` or pointer arithmetic on sizeless type `{type}`",
-                labels: &[
-                    LabelTemplate { at: "primary", text: "size unknown at compile time" },
-                ],
-                fix: Some(FixTemplate {
-                    description: "compute with the lane type's size times the run-time lane count instead",
-                    applicability: Applicability::Placeholder,
-                    edits: &[],
-                }),
-                help: None,
-            },
-        ],
+        holes: &[],
+        shapes: &[],
     },
     Entry {
         code: "E0715",
         severity: Severity::Error,
-        area: "features",
-        rule: "sizeless vector captured by a closure (planned)",
-        retired: false,
+        area: "",
+        rule: "retired: a sizeless vector captured by a closure; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal",
+        retired: true,
         located: true,
-        holes: &[
-            Hole { name: "name", kind: HoleKind::Name, choices: &[] },
-            Hole { name: "type", kind: HoleKind::Type, choices: &[] },
-        ],
-        shapes: &[
-            Shape {
-                case: "",
-                message: "closure captures `{name}` of sizeless vector type `{type}`",
-                labels: &[
-                    LabelTemplate { at: "primary", text: "captured here" },
-                ],
-                fix: Some(FixTemplate {
-                    description: "pass `{name}` to the closure as a parameter instead of capturing it",
-                    applicability: Applicability::Placeholder,
-                    edits: &[],
-                }),
-                help: None,
-            },
-        ],
+        holes: &[],
+        shapes: &[],
     },
     Entry {
         code: "E0716",
         severity: Severity::Error,
-        area: "features",
-        rule: "sizeless vector as a generic argument that needs a size (planned)",
-        retired: false,
+        area: "",
+        rule: "retired: a sizeless vector as a generic argument that needs a size; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal",
+        retired: true,
         located: true,
-        holes: &[
-            Hole { name: "generic", kind: HoleKind::Path, choices: &[] },
-            Hole { name: "type", kind: HoleKind::Type, choices: &[] },
-        ],
-        shapes: &[
-            Shape {
-                case: "",
-                message: "sizeless vector `{type}` as a type argument of `{generic}`, which needs a sized type",
-                labels: &[
-                    LabelTemplate { at: "primary", text: "sizeless type argument" },
-                ],
-                fix: Some(FixTemplate {
-                    description: "use a fixed-size vector type here, or pass the lanes as a slice",
-                    applicability: Applicability::Placeholder,
-                    edits: &[],
-                }),
-                help: None,
-            },
-        ],
+        holes: &[],
+        shapes: &[],
     },
     Entry {
         code: "E0717",
         severity: Severity::Error,
-        area: "features",
-        rule: "VL-dependent float reduction on a sizeless vector (use `reduce_add_ordered`) (planned)",
-        retired: false,
+        area: "",
+        rule: "retired: a vector-length-dependent float reduction on a sizeless vector; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal",
+        retired: true,
         located: true,
-        holes: &[
-            Hole { name: "op", kind: HoleKind::Name, choices: &[] },
-            Hole { name: "type", kind: HoleKind::Type, choices: &[] },
-        ],
-        shapes: &[
-            Shape {
-                case: "",
-                message: "`{op}` on sizeless `{type}` gives a result that depends on the vector length",
-                labels: &[
-                    LabelTemplate { at: "primary", text: "vector-length-dependent reduction" },
-                ],
-                fix: Some(FixTemplate {
-                    description: "use `acc = v.reduce_add_ordered(acc);`, whose result does not depend on the vector length",
-                    applicability: Applicability::Placeholder,
-                    edits: &[],
-                }),
-                help: None,
-            },
-        ],
+        holes: &[],
+        shapes: &[],
     },
     Entry {
         code: "E0718",

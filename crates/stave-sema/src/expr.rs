@@ -3381,12 +3381,12 @@ impl<'a> Ck<'a> {
         self.coerce(a, Ty::T(t), want, None)
     }
 
-    /// A gather / scatter index ([`ArgTy::Index`]): an unsigned-lane vector of `want`'s fixed lane
-    /// count as is, anything else coerced to `want`.
+    /// A gather / scatter index ([`ArgTy::Index`]): an unsigned-lane vector of `want`'s lane count
+    /// as is, anything else coerced to `want`.
     fn index_arg(&mut self, a: u32, want: TypeId) -> TypeId {
         let t = self.expr(a, Some(want));
         let t = self.force(t);
-        if let (TypeKind::Vector { lane, n: Lanes::Fixed(k) }, TypeKind::Vector { n: Lanes::Fixed(wk), .. }) =
+        if let (TypeKind::Vector { lane, n: Lanes(k) }, TypeKind::Vector { n: Lanes(wk), .. }) =
             (self.tys.kind(t).clone(), self.tys.kind(want).clone())
             && k == wk
             && matches!(self.tys.kind(lane), TypeKind::Int { signed: false, .. })
@@ -3483,7 +3483,7 @@ impl<'a> Ck<'a> {
     fn permute_indices(&mut self, g: u32, v: TypeId) -> Option<Vec<u64>> {
         let icx = self.icx;
         let n = match self.tys.kind(v) {
-            TypeKind::Vector { n: Lanes::Fixed(k), .. } => *k as u64,
+            TypeKind::Vector { n: Lanes(k), .. } => *k as u64,
             _ => return Some(Vec::new()),
         };
         let kids = icx.kids_vec(g);
@@ -4330,11 +4330,7 @@ impl<'a> Ck<'a> {
                     let want = self.tys.mk_ref(false, s);
                     self.mismatch(iter, Ty::T(it), want, None);
                 }
-                let multiple = match (arr_len, n) {
-                    (Some(len), Lanes::Fixed(k)) => len % (k as u64) == 0,
-                    (_, Lanes::Native) => true,
-                    _ => false,
-                };
+                let multiple = arr_len.is_some_and(|len| len % u64::from(n.0) == 0);
                 if tail.is_none()
                     && !multiple
                     && matches!(
@@ -4539,7 +4535,7 @@ impl<'a> Ck<'a> {
     fn element_loop_tail(&mut self, tc: u32) {
         let d = mk("E0601", Some("element-loop"), &[], self.icx.node_span(tc), &[]);
         self.report(d);
-        self.tail_clause(tc, ids::ERROR, ids::ERROR, Lanes::Fixed(1));
+        self.tail_clause(tc, ids::ERROR, ids::ERROR, Lanes(1));
     }
 
     fn tail_clause(&mut self, tc: u32, bind: TypeId, lane: TypeId, n: Lanes) {

@@ -1,9 +1,10 @@
 //! The lowering tables against contracts/simd-ops.md: every row of the operation table and of the
 //! chunk-loop table is mapped below to (ops, form, types); for each tier the class the contract
-//! cell gives each type must be the table's, and a cell part that needs a feature (`N (+avx512vbmi)`)
+//! cell gives each type must be the one the table gives the tier's target baseline (a `v3+fma`
+//! cell on v3), and a cell part that needs a feature (`N (+avx512vbmi)`)
 //! must match the table's cell for that feature. Every table op must come from some contract row.
 //!
-//! Cell grammar: parts separated by `, `, each a class (N M U, `else M`, `E0717` = no class) with
+//! Cell grammar: parts separated by `, `, each a class (N M U, `else M`) with
 //! qualifiers: lane widths (`8/16`, `8–32`, `≤32`, `16/32/64`), typed widths (`i32/i64`, `u8`:
 //! by width, or by width and sign in rows marked signed; `f32`, `f64`: float lanes), `int` / `fp`, a feature in parentheses
 //! (`(+f16c)`; a feature in the tier baseline counts as baseline), and notes (`(a)`, `(movmsk)`,
@@ -230,13 +231,6 @@ fn table(text: &str, heading: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Want {
-    Class(Class),
-    /// `E0717`: the contract gives no class.
-    Any,
-}
-
 /// What a type is, for qualifier matching: lane bits, float, signed (the integer side of a cast).
 struct TypeInfo {
     bits: u32,
@@ -301,7 +295,7 @@ fn qualifier(word: &str, signed_row: bool) -> Option<Test> {
 }
 
 struct Part {
-    want: Want,
+    want: Class,
     /// No type qualifier: matches every type.
     any_type: bool,
     test: Test,
@@ -316,10 +310,9 @@ fn parse_cell(cell: &str, signed_row: bool) -> Vec<Part> {
             words.next();
         }
         let want = match words.next() {
-            Some("N") => Want::Class(Class::N),
-            Some("M") => Want::Class(Class::M),
-            Some("U") => Want::Class(Class::U),
-            Some("E0717") => Want::Any,
+            Some("N") => Class::N,
+            Some("M") => Class::M,
+            Some("U") => Class::U,
             other => panic!("cell `{cell}`: no class in `{raw}` ({other:?})"),
         };
         let mut tests = Vec::new();
@@ -352,7 +345,7 @@ fn parse_cell(cell: &str, signed_row: bool) -> Vec<Part> {
 }
 
 /// The contract class of `key` for the baseline parts.
-fn baseline_want(parts: &[&Part], key: &str) -> Want {
+fn baseline_want(parts: &[&Part], key: &str) -> Class {
     let t = info(key);
     parts
         .iter()
@@ -375,20 +368,19 @@ fn check_rows(kind: &str, rows: &[Vec<String>], map: &[Row], first_tier: usize, 
         for (ti, &tier) in TIERS.iter().enumerate() {
             let cell = &cells[first_tier + ti];
             let parts = parse_cell(cell, r.signed);
-            let in_base = |f: &str| {
-                stave_target::Feature::from_name(f).is_some_and(|f| tier.triple().baseline().contains(f))
-            };
+            let target = tier.triple().baseline();
+            let in_base = |f: &str| stave_target::Feature::from_name(f).is_some_and(|f| target.contains(f));
             let base: Vec<&Part> =
                 parts.iter().filter(|p| p.feature.as_deref().is_none_or(in_base)).collect();
             for &(ops, form, keys) in r.groups {
                 for op in ops {
                     for key in keys {
-                        let Some(got) = lowering::lookup(op, key, form, tier) else {
+                        let Some(got) = lowering::lookup_with(op, key, form, tier, target) else {
                             failures.push(format!("{label}: {op} {key} {form}: no {} entry", tier.name()));
                             continue;
                         };
                         let want = baseline_want(&base, key);
-                        if want != Want::Any && want != Want::Class(got.class) {
+                        if want != got.class {
                             failures.push(format!(
                                 "{label}: {op} {key} {form} on {}: contract `{cell}`, table {}",
                                 tier.name(),
@@ -402,9 +394,9 @@ fn check_rows(kind: &str, rows: &[Vec<String>], map: &[Row], first_tier: usize, 
                             let f = p.feature.as_deref().unwrap();
                             let feat = stave_target::Feature::from_name(f)
                                 .unwrap_or_else(|| panic!("{label}: unknown feature {f}"));
-                            let with = tier.triple().baseline().with(feat);
+                            let with = target.with(feat);
                             let got = lowering::lookup_with(op, key, form, tier, with).unwrap();
-                            if Want::Class(got.class) != p.want || got.feature != Some(f) {
+                            if got.class != p.want || got.feature != Some(f) {
                                 failures.push(format!(
                                     "{label}: {op} {key} on {}+{f}: contract `{cell}`, table {} ({:?})",
                                     tier.name(),

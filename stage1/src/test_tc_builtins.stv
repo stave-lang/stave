@@ -72,13 +72,11 @@ test fn type_heads() {
     let bt = tc_builtins.table(&st, OPT);
     let mut tab = types.Table.new();
     let f32_ = tab.key(types.TK_FLOAT, 1, 0);
-    let u8_ = tab.int(false, types.W_8);
     let v = bt.type_head(&mut tab, mem.str_bytes("f32x8"));
     debug.assert(v == tab.key(types.TK_VECTOR, f32_, 8), "f32x8 is a vector");
     let m = bt.type_head(&mut tab, mem.str_bytes("mask32x4"));
     debug.assert(m == tab.key(types.TK_MASK, 32, 4), "mask32x4 is a mask");
-    let n = bt.type_head(&mut tab, mem.str_bytes("u8xn"));
-    debug.assert(n == tab.key(types.TK_VECTOR, u8_, types.LANES_N), "u8xn is sizeless");
+    debug.assert(bt.type_head(&mut tab, mem.str_bytes("u8xn")) == UNK, "no sizeless vectors");
     debug.assert(bt.type_head(&mut tab, mem.str_bytes("u32")) == UNK, "a scalar is not decided");
     debug.assert(bt.type_head(&mut tab, mem.str_bytes("usizex4")) == UNK, "usize is no lane");
     debug.assert(bt.type_head(&mut tab, mem.str_bytes("Foo")) == UNK, "not a built-in");
@@ -298,7 +296,6 @@ test fn mask_methods() {
     let m16 = tab.key(types.TK_MASK, 8, 16);
     let m32 = tab.key(types.TK_MASK, 8, 32);
     let m64 = tab.key(types.TK_MASK, 8, 64);
-    let mn = tab.key(types.TK_MASK, 32, types.LANES_N);
     let (n, r) = sig(&st, &mut tab, m4, "to_bits", &mut a);
     debug.assert(n == 0 && r == u8_, "4 lanes in a u8");
     let (_, r) = sig(&st, &mut tab, m16, "to_bits", &mut a);
@@ -307,8 +304,6 @@ test fn mask_methods() {
     debug.assert(r == u32_, "32 lanes in a u32");
     let (_, r) = sig(&st, &mut tab, m64, "to_bits", &mut a);
     debug.assert(r == u64_, "64 lanes in a u64");
-    let (_, r) = sig(&st, &mut tab, mn, "to_bits", &mut a);
-    debug.assert(r == u64_, "a sizeless mask in a u64");
     let (n, r) = sig(&st, &mut tab, m4, "select", &mut a);
     debug.assert(n == 2 && r == UNK, "mask select's result is its operands'");
 }

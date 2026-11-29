@@ -1,0 +1,45 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux
+// E0700 / E0701 in a fn with `needs(..)`: the class is the table's for the target baseline plus
+// the fn's features. `avx2` reads the v3 column, whose `fma` and f16 casts need `fma` / `f16c`
+// as well: with `avx2` alone they are class U, as on v2. A closure has its fn's features.
+fn avx2_only(a: f32x8, h: f16x8, s: &[u32], d: &mut [u32], k: u32x8) -> f32x8 needs(avx2) {
+    let x = a.fma(a, a); //~ ERROR E0700
+    let w = h as f32x8; //~ ERROR E0700
+    let g = u32x8.gather(s, k);
+    g.scatter(d, k); //~ ERROR E0700
+    let c = fn(v: f32x4) -> f32x4 { return v.fma(v, v); }; //~ ERROR E0700
+    strict {
+        let m = mask32x8.first_n(2); //~ ERROR E0701
+    }
+    emulate {
+        let y = a.fma(a, a);
+    }
+    return x + w;
+}
+
+// The cells of `fma` and `f16c` are native once the fn has them, at 128 bits too.
+fn v3_set(a: f32x8, h: f16x8) -> f32x8 needs(avx2, fma, f16c) {
+    strict {
+        let x = a.fma(a, a);
+        let w = h as f32x8;
+    }
+    return a;
+}
+
+fn fma_128(a: f32x4) -> f32x4 needs(fma) {
+    strict {
+        let y = a.fma(a, a);
+    }
+    return a;
+}
+
+// `v4` reads the v4 column: scatter is native there, `div_lanes` is unavailable on every x86 tier.
+fn wide(v: u32x16, d: &mut [u32], k: u32x16) needs(v4) {
+    v.scatter(d, k);
+    let q = k.div_lanes(k); //~ ERROR E0700
+}
+
+fn main() -> i32 {
+    return 0;
+}

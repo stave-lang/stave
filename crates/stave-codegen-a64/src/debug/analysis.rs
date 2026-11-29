@@ -766,8 +766,10 @@ impl Analysis {
         self.in_place.clear();
         self.in_place.resize(nv, false);
         for (v, s) in in_place.iter().enumerate() {
+            // a load that normalizes masks writes its own copy, never the slot
             if let Some(s) = s
                 && matches!(self.kind[v], Vk::Mem(Ty::Mem { .. }))
+                && body.values.get(v).is_some_and(|d| !cg.layouts.may_hold_mask(&cg.m.types, d.ty))
             {
                 self.in_place[v] = true;
                 self.home[v] = self.home[s.index()];

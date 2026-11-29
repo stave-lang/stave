@@ -117,9 +117,9 @@ impl VCls {
 const MAX_VALUE_SIZE: u64 = 1 << 28;
 
 /// The class of every type of the table (`None`: no value of the type can be held: unsized,
-/// generic, too large, a vector wider than `vmax` bytes or with f16 / bf16 lanes, a sizeless
-/// vector). `vmax`: the widest vector register of the function in bytes (16, 32, or 64); `kmask`:
-/// masks live in mask registers ([`VCls::K`]).
+/// generic, too large, a vector wider than `vmax` bytes or with f16 / bf16 lanes). `vmax`: the
+/// widest vector register of the function in bytes (16, 32, or 64); `kmask`: masks live in mask
+/// registers ([`VCls::K`]).
 pub(crate) fn classify_all(
     types: &TypeTable,
     layouts: &Layouts,
