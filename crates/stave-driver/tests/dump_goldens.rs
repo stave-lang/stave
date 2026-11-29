@@ -1,10 +1,10 @@
 //! Dump goldens: `tests/conformance/dumps/<case>/input` is a package; the expected `tokens.txt
-//! items.txt ast.txt strings.txt names.txt sigs.txt kinds.txt types.txt mir.txt borrow.txt
-//! diags.txt` sit next to it
+//! items.txt ast.txt strings.txt names.txt sigs.txt kinds.txt types.txt mir.txt flow.txt
+//! borrow.txt diags.txt` sit next to it
 //! (formats: contracts/stage-gates.md). `stats.txt` must be written and is never compared. Dumps
 //! cover the whole program, so the cases build against the pinned stand-in library
 //! `tests/conformance/dumps/_lib` (`std/`, an empty `runtime/`; the CLI test uses it through
-//! `STAVE_STD_DIR`), the `kinds_` and `mir_` cases and `ir_drop_flags` against `_lib_kinds` (`_lib` plus
+//! `STAVE_STD_DIR`), the `kinds_`, `mir_`, and `flow_` cases and `ir_drop_flags` against `_lib_kinds` (`_lib` plus
 //! the marker traits, `std.cell`, and `std.sync`): the goldens do not move with the shipped std/.
 //!
 //! IR text goldens (contracts/checked-ir.md): every `ir_<construct>/` case is a package `input`
@@ -13,8 +13,8 @@
 //! `ir.release.txt` of a `--release` lowering (instance root sets; the `ir_bounds_*` cases: the
 //! bounds checks left in each mode, which must be the same ones) and `opt.release.txt` (its
 //! `--dump=opt`). A case whose input has an error diagnostic has none of them, and none may be
-//! written for it. Every `ir_` case also has the `sigs.txt`, `kinds.txt`, `mir.txt`, and
-//! `borrow.txt` of a check.
+//! written for it. Every `ir_` case also has the `sigs.txt`, `kinds.txt`, `mir.txt`, `flow.txt`,
+//! and `borrow.txt` of a check.
 //!
 //! `STAVE_BLESS=1` rewrites the expected files from the current output (review the diff!). No
 //! case has a diagnostic pointing into a library file ([`golden_paths`]).
@@ -34,7 +34,7 @@ use stave_driver::dump::{DumpStage, emit_text, render_to_vec, write_dumps};
 use stave_driver::pipeline::{self, Goal, Options, Output};
 use stave_driver::shipped::Library;
 
-const CASES: [&str; 10] = [
+const CASES: [&str; 11] = [
     "valid_small",
     "dropped_item",
     "unbalanced",
@@ -45,13 +45,14 @@ const CASES: [&str; 10] = [
     "kinds_layout",
     "kinds_errors",
     "mir_forms",
+    "flow_forms",
 ];
 /// The `ir_` cases that also have a golden of the release lowering.
 const RELEASE_CASES: [&str; 3] = ["ir_bounds_kept", "ir_bounds_removed", "ir_roots"];
 /// The `ir_` cases that also have the golden of the release passes' output (`opt.release.txt`).
 const OPT_CASES: [&str; 5] =
     ["ir_bounds_kept", "ir_bounds_removed", "ir_roots", "ir_for_range", "ir_for_chunk_scalar"];
-const COMPARED: [DumpStage; 11] = [
+const COMPARED: [DumpStage; 12] = [
     DumpStage::Tokens,
     DumpStage::Items,
     DumpStage::Ast,
@@ -61,6 +62,7 @@ const COMPARED: [DumpStage; 11] = [
     DumpStage::Kinds,
     DumpStage::Types,
     DumpStage::Mir,
+    DumpStage::Flow,
     DumpStage::Borrow,
     DumpStage::Diags,
 ];
@@ -73,10 +75,10 @@ fn dumps_dir(case: &str) -> PathBuf {
     repo().join("tests/conformance/dumps").join(case)
 }
 
-/// The pinned library of `case`: `_lib_kinds` for the `kinds_` and `mir_` cases and for
+/// The pinned library of `case`: `_lib_kinds` for the `kinds_`, `mir_`, and `flow_` cases and for
 /// `ir_drop_flags` (their owners need the `Drop` trait), else `_lib`.
 fn golden_std(case: &str) -> Library {
-    let kinds = case.starts_with("kinds_") || case.starts_with("mir_") || case == "ir_drop_flags";
+    let kinds = ["kinds_", "mir_", "flow_"].iter().any(|p| case.starts_with(p)) || case == "ir_drop_flags";
     let lib = if kinds { "_lib_kinds" } else { "_lib" };
     Library::in_dir(&repo().join("tests/conformance/dumps").join(lib))
 }
@@ -84,6 +86,7 @@ fn golden_std(case: &str) -> Library {
 fn output(case: &str, threads: usize) -> Output {
     let mut opts = Options::new(Goal::Check).threads(Some(threads));
     opts.mir_dump = true;
+    opts.flow_dump = true;
     opts.borrow_dump = true;
     pipeline::run(&dumps_dir(case).join("input"), &golden_std(case), &opts).unwrap()
 }
@@ -238,6 +241,14 @@ fn golden_properties() {
                 for code in ["E0201", "E0503", "E0504", "E0505"] {
                     assert!(d.contains(&format!("\"code\":\"{code}\"")), "{code}: {d}");
                 }
+            }
+            "flow_forms" => {
+                let d = read(&dir.join("diags.txt"));
+                for code in ["E0501", "E0502"] {
+                    assert!(d.contains(&format!("\"code\":\"{code}\"")), "{code}: {d}");
+                }
+                let b = read(&dir.join("borrow.txt"));
+                assert!(b.contains(" E0501 L") && b.contains(" E0502 -"), "{b}");
             }
             "sigs_errors" => {
                 let d = read(&dir.join("diags.txt"));
@@ -816,15 +827,15 @@ fn kinds_lines_and_ir_layouts() {
     assert!(compared > 150 && compared_records > 20, "{compared} types, {compared_records} records compared");
 }
 
-/// `sigs.txt`, `kinds.txt`, `mir.txt`, and `borrow.txt` of every `ir_` case (a check, the pinned
-/// library).
+/// `sigs.txt`, `kinds.txt`, `mir.txt`, `flow.txt`, and `borrow.txt` of every `ir_` case (a check,
+/// the pinned library).
 #[test]
 fn sigs_kinds_and_mir_goldens_of_ir_cases() {
     let bless = std::env::var_os("STAVE_BLESS").is_some();
     let mut failures = Vec::new();
     for case in ir_cases() {
         let out = output(&case, 2);
-        for stage in [DumpStage::Sigs, DumpStage::Kinds, DumpStage::Mir, DumpStage::Borrow] {
+        for stage in [DumpStage::Sigs, DumpStage::Kinds, DumpStage::Mir, DumpStage::Flow, DumpStage::Borrow] {
             let got = String::from_utf8(render_to_vec(stage, &out).unwrap()).unwrap();
             let file = stage.file_name();
             let want_path = dumps_dir(&case).join(&file);
@@ -1148,6 +1159,7 @@ fn deep_program(name: &str, src: &str) -> (Output, Vec<(DumpStage, String)>) {
     std::fs::write(&path, format!("{DEEP_BASE}{src}")).unwrap();
     let mut opts = Options::new(Goal::Check).threads(Some(2));
     opts.mir_dump = true;
+    opts.flow_dump = true;
     let out = pipeline::run(&path, &golden_std("kinds_"), &opts).unwrap();
     let dumps = dumps_on_small_stack(&out);
     (out, dumps)
@@ -1329,6 +1341,7 @@ fn deep_types_on_a_small_stack() {
         let path = repo().join("tests/conformance/types").join(format!("{f}.stv"));
         let mut opts = Options::new(Goal::Check).threads(Some(2));
         opts.mir_dump = true;
+        opts.flow_dump = true;
         let out = pipeline::run(&path, &Library::in_dir(&repo()), &opts).unwrap();
         let dumps = dumps_on_small_stack(&out);
         let kinds = stage(&dumps, DumpStage::Kinds);
@@ -1337,4 +1350,205 @@ fn deep_types_on_a_small_stack() {
         let want = format!(" {flat} depth over size none");
         assert!(over.iter().all(|l| l.ends_with(&want)), "{f}: {:?}", over.first());
     }
+}
+
+/// One `ok` section of `mir`, as `flow_dump_properties` reads it: the locals that are params or
+/// captures, the number of loans, and the statements per block.
+struct MirBody {
+    params: Vec<bool>,
+    loans: usize,
+    stmts: Vec<usize>,
+}
+
+/// The `ok` sections of a `mir` dump by header key (`d<D>[.<k>]`), in order.
+fn mir_bodies(text: &str) -> Vec<(String, MirBody)> {
+    let mut out: Vec<(String, MirBody)> = Vec::new();
+    let mut open = false;
+    for l in text.lines() {
+        if let Some(h) = l.strip_prefix("body ") {
+            let f: Vec<&str> = h.splitn(4, ' ').collect();
+            open = f[3] == "ok";
+            if open {
+                out.push((f[0].to_string(), MirBody { params: Vec::new(), loans: 0, stmts: Vec::new() }));
+            }
+            continue;
+        }
+        let Some((_, b)) = out.last_mut().filter(|_| open) else { continue };
+        if let Some(rest) = l.strip_prefix("local ") {
+            let role = rest.split(' ').nth(1).unwrap();
+            b.params.push(role.starts_with("param") || role == "capture");
+        } else if l.starts_with("loan ") {
+            b.loans += 1;
+        } else if l.starts_with("block ") {
+            b.stmts.push(0);
+        } else if l.starts_with("  ") {
+            *b.stmts.last_mut().unwrap() += 1;
+        }
+    }
+    out
+}
+
+/// The words of a `flow` line: split at the spaces outside a set's braces.
+fn flow_words(l: &str) -> Vec<&str> {
+    let (mut out, mut start, mut depth) = (Vec::new(), 0, 0);
+    for (i, c) in l.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ' ' if depth == 0 => {
+                out.push(&l[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&l[start..]);
+    out
+}
+
+/// The atoms of a printed set `{A A ..}` as (kind, number): `L` 0, `p` 1, `c` 2.
+fn flow_set(s: &str) -> Vec<(u8, u32)> {
+    let inner = s.strip_prefix('{').and_then(|x| x.strip_suffix('}')).unwrap_or_else(|| panic!("set {s}"));
+    inner
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let kind = match w.as_bytes()[0] {
+                b'L' => 0,
+                b'p' => 1,
+                b'c' => 2,
+                _ => panic!("atom {w} in {s}"),
+            };
+            (kind, w[1..].parse().unwrap())
+        })
+        .collect()
+}
+
+/// `flow` field rules, checked independently of the golden text: one section per `ok` section
+/// of `mir`, in its order, with the header key; every id a line names is one of that section; a
+/// set lists its loans by number, then per local its `p` before its `c`, and only params and
+/// captures have those; `loan` lines first, by number, never empty; then per block in number
+/// order its `in` line (locals by number, no item equal to its default) and its statements in
+/// order; a change part names a loan at most once, and replaying the changes from the loans the
+/// `in` sets hold never starts a live loan nor ends a dead one.
+#[test]
+fn flow_dump_properties() {
+    let mut cases: Vec<String> = CASES.iter().map(|c| c.to_string()).collect();
+    cases.extend(ir_cases());
+    let (mut sections, mut changes) = (0, 0);
+    for case in &cases {
+        let out = output(case, 1);
+        let mir = String::from_utf8(render_to_vec(DumpStage::Mir, &out).unwrap()).unwrap();
+        let flow = String::from_utf8(render_to_vec(DumpStage::Flow, &out).unwrap()).unwrap();
+        check_lines(&format!("{case}/flow.txt"), &flow);
+        let bodies = mir_bodies(&mir);
+        let mut k = 0;
+        let mut body: Option<&MirBody> = None;
+        // the last (block, statement) of the section, the statement `in` stands before
+        let mut at: Option<(u32, i64)> = None;
+        let mut live: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut loans_done = false;
+        let mut last_loan: Option<u32> = None;
+        for l in flow.lines() {
+            let check_set = |b: &MirBody, s: &str| {
+                let atoms = flow_set(s);
+                let key = |&(kind, n): &(u8, u32)| if kind == 0 { (0, n, 0) } else { (1, n, kind) };
+                assert!(atoms.windows(2).all(|w| key(&w[0]) < key(&w[1])), "{case}: set order {l}");
+                for &(kind, n) in &atoms {
+                    match kind {
+                        0 => assert!((n as usize) < b.loans, "{case}: no loan L{n}: {l}"),
+                        _ => assert!(b.params.get(n as usize) == Some(&true), "{case}: l{n} no param: {l}"),
+                    }
+                }
+                atoms
+            };
+            if let Some(h) = l.strip_prefix("flow ") {
+                let (key, state) = h.split_once(' ').unwrap();
+                assert!(k < bodies.len(), "{case}: flow section {key} without a mir one");
+                assert_eq!(key, bodies[k].0, "{case}: flow sections in mir order");
+                assert!(state == "ok" || state == "grown", "{case}: {l}");
+                body = (state == "ok").then_some(&bodies[k].1);
+                k += 1;
+                sections += 1;
+                (at, loans_done, last_loan) = (None, false, None);
+                live.clear();
+                continue;
+            }
+            let b = body.unwrap_or_else(|| panic!("{case}: line outside an ok section: {l}"));
+            let mut words = flow_words(l).into_iter();
+            let first = words.next().unwrap();
+            if first == "loan" {
+                assert!(!loans_done, "{case}: loan line after a block line: {l}");
+                let n: u32 = words.next().unwrap().strip_prefix('L').unwrap().parse().unwrap();
+                assert!(last_loan.is_none_or(|p| p < n) && (n as usize) < b.loans, "{case}: {l}");
+                last_loan = Some(n);
+                let set = words.next().unwrap();
+                assert!(words.next().is_none() && !check_set(b, set).is_empty(), "{case}: {l}");
+                continue;
+            }
+            loans_done = true;
+            if first == "in" {
+                let j: u32 = words.next().unwrap().strip_prefix('b').unwrap().parse().unwrap();
+                assert!((j as usize) < b.stmts.len(), "{case}: {l}");
+                assert!(at.is_none_or(|(pj, _)| pj < j), "{case}: blocks out of order at {l}");
+                at = Some((j, -1));
+                live.clear();
+                let mut last: Option<u32> = None;
+                let items: Vec<&str> = words.collect();
+                assert!(!items.is_empty(), "{case}: {l}");
+                for it in items {
+                    let (loc, set) = it.split_at(it.find('{').unwrap());
+                    let n: u32 = loc.strip_prefix('l').unwrap().parse().unwrap();
+                    assert!(last.is_none_or(|p| p < n), "{case}: locals out of order: {l}");
+                    last = Some(n);
+                    let atoms = check_set(b, set);
+                    let param = b.params.get(n as usize) == Some(&true);
+                    assert!(
+                        if param { atoms != [(1, n)] } else { !atoms.is_empty() },
+                        "{case}: default: {l}"
+                    );
+                    live.extend(atoms.iter().filter(|a| a.0 == 0).map(|a| a.1));
+                }
+                continue;
+            }
+            let (bj, i) = first.split_once('.').unwrap_or_else(|| panic!("{case}: {l}"));
+            let j: u32 = bj.strip_prefix('b').unwrap().parse().unwrap();
+            let i: i64 = i.parse().unwrap();
+            assert!((i as usize) < b.stmts[j as usize], "{case}: no statement {first}");
+            match at {
+                Some((pj, pi)) if pj == j => assert!(pi < i, "{case}: statements out of order at {l}"),
+                Some((pj, _)) => {
+                    assert!(pj < j, "{case}: blocks out of order at {l}");
+                    live.clear();
+                }
+                None => {}
+            }
+            at = Some((j, i));
+            let mut named = std::collections::BTreeSet::new();
+            let mut phase = 0;
+            for w in words {
+                if let Some(n) = w.strip_prefix("+L") {
+                    assert!(phase <= 1, "{case}: {l}");
+                    phase = 1;
+                    let n: u32 = n.parse().unwrap();
+                    assert!(named.insert(n) && live.insert(n), "{case}: +L{n} live already: {l}");
+                    changes += 1;
+                } else if let Some(n) = w.strip_prefix("-L") {
+                    phase = 2;
+                    let n: u32 = n.parse().unwrap();
+                    assert!(named.insert(n) && live.remove(&n), "{case}: -L{n} not live: {l}");
+                    changes += 1;
+                } else {
+                    assert_eq!(phase, 0, "{case}: set part after a change: {l}");
+                    phase = 1;
+                    let (loc, set) = w.split_at(w.find('{').unwrap());
+                    let n: u32 = loc.strip_prefix('l').unwrap().parse().unwrap();
+                    assert!((n as usize) < b.params.len(), "{case}: {l}");
+                    check_set(b, set);
+                }
+            }
+        }
+        assert_eq!(k, bodies.len(), "{case}: mir sections without a flow one");
+    }
+    assert!(sections > 100 && changes > 50, "{sections} sections, {changes} changes");
 }

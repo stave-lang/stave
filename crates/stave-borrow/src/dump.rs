@@ -1,5 +1,6 @@
 //! The `mir` dump (stage-gates.md): each borrow-checkable body's CFG as the builder leaves it,
-//! one section per body.
+//! one section per body. The `flow` dump ([`Trace`]) names blocks, locals, and loans by the
+//! numbers fixed here.
 //!
 //! Every id the text shows is the rank of a key the printed text itself fixes, never a creation
 //! or recursion order of the builder, so a second builder with other data structures prints the
@@ -32,6 +33,7 @@ use crate::cfg::{
     Body, GuardEffect, LoanId, LocalId, MoveOut, OpKind, Operand, PartFix, Place, Proj, Rvalue, StmtKind,
     TempEnd, Terminator,
 };
+use crate::set::Set;
 use crate::ty::{DerefKind, Flows};
 
 /// What a section's header says of its body.
@@ -79,23 +81,7 @@ pub fn sections(
     }
     header(out, decl, None, item, fn_node, State::Ok);
     body_text(out, ov, body);
-    if body.nested.is_empty() {
-        return;
-    }
-    // k: the closure body's index by its first token; a body nested in a nested body is
-    // numbered among the fn's closure bodies too
-    let nodes = stave_sema::closures::closure_nodes(icx, fn_node);
-    let at: Vec<Span> = nodes.iter().map(|&(n, _)| icx.tok_span(icx.a(n))).collect();
-    let mut all: Vec<(u32, &Body)> = Vec::new();
-    let mut todo: Vec<&Body> = body.nested.iter().rev().collect();
-    while let Some(b) = todo.pop() {
-        let k = b.at.and_then(|s| at.iter().position(|x| *x == s)).map_or(u32::MAX, |k| k as u32);
-        all.push((k, b));
-        todo.extend(b.nested.iter().rev());
-    }
-    all.sort_by_key(|x| x.0);
-    for (k, b) in all {
-        let node = nodes.get(k as usize).map_or(u32::MAX, |x| x.0);
+    for (k, node, b) in nested_by_k(icx, fn_node, body) {
         header(out, decl, Some(k), item, node, State::Ok);
         body_text(out, ov, b);
     }
@@ -261,6 +247,250 @@ fn number_blocks(b: &Body, num: &mut Num) {
         let start = pool.iter().copied().min_by_key(|&x| key(x)).unwrap_or(left[0]);
         walk(num, start as u32);
     }
+}
+
+/// What an assignment's set part leaves out (the `flow` dump's default): the set of its own loan
+/// alone, the empty set, or nothing (`activate`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LeftOut {
+    Loan(LoanId),
+    Empty,
+    None,
+}
+
+/// The `flow` lines of one body (stage-gates.md), written by the checker's own walk
+/// ([`crate::check`]) as it goes, in the ids of the body's `mir` section.
+pub(crate) struct Trace {
+    num: Num,
+    /// By param index: the number of the param's local (a capture's, in a nested body).
+    param_local: Vec<u32>,
+    nloans: usize,
+    /// By block number: the block's lines.
+    blocks: Vec<String>,
+    /// By loan: 0, or 1 plus whether it was live before the statement being stepped, once its
+    /// count reached or left zero in it.
+    pub(crate) was: Vec<u8>,
+    /// The loans `was` marks, in order.
+    pub(crate) changed: Vec<LoanId>,
+    keys: Vec<(u32, u32, bool)>,
+}
+
+impl Trace {
+    pub(crate) fn new(b: &Body) -> Trace {
+        let (num, _) = Num::of(b);
+        let mut param_local = vec![u32::MAX; b.n_params()];
+        for (i, l) in b.locals.iter().enumerate() {
+            if let Some(x) = l.param.and_then(|p| param_local.get_mut(p as usize)) {
+                *x = num.local[i];
+            }
+        }
+        Trace {
+            param_local,
+            nloans: b.loans.len(),
+            blocks: vec![String::new(); b.blocks.len()],
+            was: vec![0; b.loans.len()],
+            changed: Vec::new(),
+            keys: Vec::new(),
+            num,
+        }
+    }
+
+    /// `{A A ..}`: the loans by number, then per local by number its `p` and then its `c`.
+    fn set(&mut self, out: &mut String, s: &Set) {
+        self.keys.clear();
+        for a in s.iter() {
+            if a < self.nloans {
+                self.keys.push((0, self.num.loan[a], false));
+            } else {
+                let k = a - self.nloans;
+                let l = self.param_local.get(k / 2).copied().unwrap_or(u32::MAX);
+                self.keys.push((1, l, k % 2 == 1));
+            }
+        }
+        self.keys.sort_unstable();
+        out.push('{');
+        for (i, &(kind, n, copy)) in self.keys.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push(match (kind, copy) {
+                (0, _) => 'L',
+                (_, false) => 'p',
+                (_, true) => 'c',
+            });
+            opt_or(out, n, '?');
+        }
+        out.push('}');
+    }
+
+    /// Whether `s` is what local `l` holds where nothing borrowed into it: `{p<own>}` for a
+    /// param or capture, `{}` for any other local.
+    fn entry_default(&self, body: &Body, l: LocalId, s: &Set) -> bool {
+        match body.locals[l as usize].param {
+            Some(p) => s.len() == 1 && s.contains(self.nloans + 2 * p as usize),
+            None => s.is_empty(),
+        }
+    }
+
+    /// The `in` line of block `b`: `items` are the tracked locals live or counted at its entry,
+    /// each with its set there.
+    pub(crate) fn entry(&mut self, body: &Body, b: usize, items: &mut [(LocalId, &Set)]) {
+        items.sort_by_key(|x| self.num.local[x.0 as usize]);
+        let mut line = String::new();
+        for &(l, s) in items.iter() {
+            if self.entry_default(body, l, s) {
+                continue;
+            }
+            line.push_str(" l");
+            opt_or(&mut line, self.num.local[l as usize], '?');
+            self.set(&mut line, s);
+        }
+        if line.is_empty() {
+            return;
+        }
+        let j = self.num.block[b];
+        let out = &mut self.blocks[j as usize];
+        let _ = write!(out, "in b{j}");
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    /// The line of statement `i` of block `b`: the set it writes (`set`: the local, its set
+    /// after the statement, what is left out), then the loans `changed` whose liveness the
+    /// statement changed, by `holders` after it. Clears `changed`.
+    pub(crate) fn stmt(
+        &mut self,
+        b: usize,
+        i: usize,
+        set: Option<(LocalId, &Set, LeftOut)>,
+        holders: &[u32],
+    ) {
+        let mut line = String::new();
+        if let Some((l, s, d)) = set {
+            let left_out = match d {
+                LeftOut::Loan(own) => s.len() == 1 && s.contains(own as usize),
+                LeftOut::Empty => s.is_empty(),
+                LeftOut::None => false,
+            };
+            if !left_out {
+                line.push_str(" l");
+                opt_or(&mut line, self.num.local[l as usize], '?');
+                self.set(&mut line, s);
+            }
+        }
+        let mut plus: Vec<u32> = Vec::new();
+        let mut minus: Vec<u32> = Vec::new();
+        for &l in &self.changed {
+            let (was, now) = (self.was[l as usize] == 2, holders[l as usize] > 0);
+            self.was[l as usize] = 0;
+            match (was, now) {
+                (false, true) => plus.push(self.num.loan[l as usize]),
+                (true, false) => minus.push(self.num.loan[l as usize]),
+                _ => {}
+            }
+        }
+        self.changed.clear();
+        plus.sort_unstable();
+        minus.sort_unstable();
+        for (sign, v) in [('+', &plus), ('-', &minus)] {
+            for &n in v {
+                line.push(' ');
+                line.push(sign);
+                line.push('L');
+                opt_or(&mut line, n, '?');
+            }
+        }
+        if line.is_empty() {
+            return;
+        }
+        let j = self.num.block[b];
+        let out = &mut self.blocks[j as usize];
+        let _ = write!(out, "b{j}.{i}");
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    /// The section's lines: the `loan` lines of the loans with `contents`, then the blocks'.
+    pub(crate) fn finish(mut self, contents: &[Set]) -> String {
+        let mut out = String::new();
+        let mut ls: Vec<(u32, usize)> =
+            (0..self.nloans).filter(|&l| !contents[l].is_empty()).map(|l| (self.num.loan[l], l)).collect();
+        ls.sort_unstable();
+        for (n, l) in ls {
+            out.push_str("loan L");
+            opt_or(&mut out, n, '?');
+            out.push(' ');
+            self.set(&mut out, &contents[l]);
+            out.push('\n');
+        }
+        for b in &self.blocks {
+            out.push_str(b);
+        }
+        out
+    }
+}
+
+/// `flow d<D>[.<k>] STATE`.
+fn flow_header(out: &mut String, decl: DeclId, k: Option<u32>, state: &str) {
+    let _ = write!(out, "flow d{}", decl.0);
+    if let Some(k) = k {
+        let _ = write!(out, ".{k}");
+    }
+    let _ = writeln!(out, " {state}");
+}
+
+/// The `flow` sections of top body `body` of decl `decl`, whose `mir` section is `ok`: its own,
+/// then those of the bodies nested in it by `k`. `lines` holds per body checked whether a store
+/// grew a local (state `grown`, no more lines) and its lines. `failed`: the fn is internal after
+/// its CFG was built (its dataflow reached no fixpoint): only the fn's header, with the reason.
+pub(crate) fn flow_sections(
+    out: &mut String,
+    icx: &ItemCx<'_>,
+    decl: DeclId,
+    fn_node: u32,
+    body: &Body,
+    lines: &[(&Body, bool, String)],
+    failed: Option<&str>,
+) {
+    if let Some(why) = failed {
+        return flow_header(out, decl, None, &format!("internal \"{why}\""));
+    }
+    let section = |out: &mut String, k: Option<u32>, b: &Body| {
+        match lines.iter().find(|x| std::ptr::eq(x.0, b)) {
+            Some((_, false, text)) => {
+                flow_header(out, decl, k, "ok");
+                out.push_str(text);
+            }
+            Some((_, true, _)) => flow_header(out, decl, k, "grown"),
+            // every body of a fn that is not internal is checked
+            None => flow_header(out, decl, k, "internal \"a body the checker did not walk\""),
+        }
+    };
+    section(out, None, body);
+    for (k, _, b) in nested_by_k(icx, fn_node, body) {
+        section(out, Some(k), b);
+    }
+}
+
+/// The bodies nested in top body `body` (fn node `fn_node`), with their `k` and node, by `k`.
+fn nested_by_k<'b>(icx: &ItemCx<'_>, fn_node: u32, body: &'b Body) -> Vec<(u32, u32, &'b Body)> {
+    if body.nested.is_empty() {
+        return Vec::new();
+    }
+    // k: the closure body's index by its first token; a body nested in a nested body is
+    // numbered among the fn's closure bodies too
+    let nodes = stave_sema::closures::closure_nodes(icx, fn_node);
+    let at: Vec<Span> = nodes.iter().map(|&(n, _)| icx.tok_span(icx.a(n))).collect();
+    let mut all: Vec<(u32, u32, &Body)> = Vec::new();
+    let mut todo: Vec<&Body> = body.nested.iter().rev().collect();
+    while let Some(b) = todo.pop() {
+        let k = b.at.and_then(|s| at.iter().position(|x| *x == s)).map_or(u32::MAX, |k| k as u32);
+        let node = nodes.get(k as usize).map_or(u32::MAX, |x| x.0);
+        all.push((k, node, b));
+        todo.extend(b.nested.iter().rev());
+    }
+    all.sort_by_key(|x| x.0);
+    all
 }
 
 /// The builder findings of `b`, in the order the `find` indices of [`Num::of`] refer to.

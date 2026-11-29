@@ -231,6 +231,8 @@ pub struct Options {
     pub borrow_dump: bool,
     /// Print the borrow CFG of every body (the `mir` dump).
     pub mir_dump: bool,
+    /// Print the origin sets and live loans of the borrow checker's walk (the `flow` dump).
+    pub flow_dump: bool,
     /// Lower with the borrow side table (`Body::borrows`), for the interpreter's borrow
     /// tracking. The module is then not the canonical checked IR.
     pub borrow_marks: bool,
@@ -264,6 +266,7 @@ impl Options {
             needs_main: false,
             borrow_dump: false,
             mir_dump: false,
+            flow_dump: false,
             borrow_marks: false,
             tracked: crate::interp::borrow_from_env(),
             unchecked_borrows: false,
@@ -574,7 +577,12 @@ fn run_stages(root: &Path, lib: &Library, opts: &Options) -> Output {
     let bc = stave_borrow::check(
         &program,
         &tc,
-        stave_borrow::Options { dump: opts.borrow_dump, mir: opts.mir_dump, ..Default::default() },
+        stave_borrow::Options {
+            dump: opts.borrow_dump,
+            mir: opts.mir_dump,
+            flow: opts.flow_dump,
+            ..Default::default()
+        },
     );
     timings.push(timing(Stage::Borrowck, ms(t0.elapsed()), bc.checked));
     prof::part(".cfg-cpu", bc.phases[0]);
@@ -751,10 +759,7 @@ fn unchecked_failure(
     if let Some(&(d, why)) = bc.internal.first() {
         return Some(Failure::Internal {
             stage: Stage::Borrowck,
-            message: format!(
-                "the borrow checker failed on `{}` ({why})",
-                path(d)
-            ),
+            message: format!("the borrow checker failed on `{}` ({why})", path(d)),
         });
     }
     let (d, why) = bc.unchecked()?;

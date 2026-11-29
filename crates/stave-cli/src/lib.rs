@@ -348,6 +348,7 @@ fn compile_steps(
     opts.needs_main = a.cmd == Cmd::Ir;
     opts.borrow_dump = a.dump.contains(&"borrow");
     opts.mir_dump = a.dump.contains(&"mir");
+    opts.flow_dump = a.dump.contains(&"flow");
     prof::mark("setup");
     let output = pipeline::run_on(&pool, &path, &lib, &opts);
 

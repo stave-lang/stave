@@ -87,6 +87,9 @@ pub struct Borrowck {
     pub cost: loans::Cost,
     /// With [`Options::mir`]: the `mir` dump sections of each top body by decl ([`dump`]), sorted.
     pub mir: Option<Vec<(stave_sema::DeclId, String)>>,
+    /// With [`Options::flow`]: the `flow` dump sections of each top body whose `mir` section is
+    /// `ok`, by decl ([`dump::Trace`]), sorted.
+    pub flow: Option<Vec<(stave_sema::DeclId, String)>>,
 }
 
 impl Borrowck {
@@ -104,6 +107,8 @@ pub struct Options {
     pub dump: bool,
     /// Collect the `mir` dump.
     pub mir: bool,
+    /// Collect the `flow` dump.
+    pub flow: bool,
     /// The dataflow rounds a body may take before it fails as internal; `None`:
     /// [`loans::MAX_ROUNDS`]. Lower only in tests.
     pub max_rounds: Option<u32>,
@@ -127,6 +132,8 @@ struct One {
     cost: loans::Cost,
     /// With [`Options::mir`]: the body's `mir` sections, printed while its type overlay lives.
     mir: Option<String>,
+    /// With [`Options::flow`]: the body's `flow` sections.
+    flow: Option<String>,
 }
 
 impl One {
@@ -183,9 +190,15 @@ pub fn check(prog: &Program, tc: &Typeck, opts: Options) -> Borrowck {
         }
         out.mir = Some(mir);
     }
+    if opts.flow {
+        out.flow = Some(Vec::new());
+    }
     for (tb, mut r) in todo.iter().zip(results) {
         if let (Some(mir), Some(s)) = (&mut out.mir, r.mir.take()) {
             mir.push((tb.decl, s));
+        }
+        if let (Some(flow), Some(s)) = (&mut out.flow, r.flow.take()) {
+            flow.push((tb.decl, s));
         }
         out.checked += 1;
         out.schedules.insert(tb.decl, std::mem::take(&mut r.schedule));
@@ -224,6 +237,9 @@ pub fn check(prog: &Program, tc: &Typeck, opts: Options) -> Borrowck {
     out.dump.dedup();
     if let Some(mir) = &mut out.mir {
         mir.sort_by_key(|x| x.0);
+    }
+    if let Some(flow) = &mut out.flow {
+        flow.sort_by_key(|x| x.0);
     }
     out.time = t0.elapsed();
     out
@@ -280,9 +296,15 @@ fn check_body(prog: &Program, tc: &Typeck, tb: &TypedBody, br: &Brackets, opts: 
             dump::sections(&mut s, &icx, &tys.ov, tb.decl, tb.node, &body);
             s
         }),
+        flow: None,
     };
     if body.unsupported.is_none() && body.internal.is_none() {
-        check_tree(&body, &mut tys, opts, tb.item.0, &mut one);
+        let lines = check_tree(&body, &mut tys, opts, tb.item.0, &mut one);
+        if opts.flow {
+            let mut s = String::new();
+            dump::flow_sections(&mut s, &icx, tb.decl, tb.node, &body, &lines, one.internal);
+            one.flow = Some(s);
+        }
         if one.locks.holds {
             one.locks.types = tys.ov.local.clone();
         }
@@ -306,25 +328,39 @@ fn schedule_of(body: &cfg::Body) -> stave_sema::drops::Schedule {
 
 /// Checks `root` and then the bodies nested in it, each before the ones nested in it, in order.
 /// A body whose dataflow reaches no fixpoint makes the fn internal: nothing more is checked.
-fn check_tree(root: &cfg::Body, tys: &mut ty::Tys<'_>, opts: Options, item: u32, one: &mut One) {
+/// With [`Options::flow`]: per body checked, whether a store grew a local and its `flow` lines.
+fn check_tree<'b>(
+    root: &'b cfg::Body,
+    tys: &mut ty::Tys<'_>,
+    opts: Options,
+    item: u32,
+    one: &mut One,
+) -> Vec<(&'b cfg::Body, bool, String)> {
+    let mut lines = Vec::new();
     let mut todo: Vec<&cfg::Body> = vec![root];
     while let Some(body) = todo.pop() {
-        if !check_body_flow(body, tys, opts, item, one) {
-            one.internal = Some(NO_FIXPOINT);
-            return;
+        match check_body_flow(body, tys, opts, item, one) {
+            Err(()) => {
+                one.internal = Some(NO_FIXPOINT);
+                return lines;
+            }
+            Ok(Some((grown, text))) => lines.push((body, grown, text)),
+            Ok(None) => {}
         }
         todo.extend(body.nested.iter().rev());
     }
+    lines
 }
 
-/// Solves and checks one body; `false`: its dataflow reached no fixpoint and it is not checked.
+/// Solves and checks one body; with [`Options::flow`] returns whether a store grew a local and
+/// the body's `flow` lines. `Err`: its dataflow reached no fixpoint and it is not checked.
 fn check_body_flow(
     body: &cfg::Body,
     tys: &mut ty::Tys<'_>,
     opts: Options,
     item: u32,
     one: &mut One,
-) -> bool {
+) -> Result<Option<(bool, String)>, ()> {
     let t0 = Instant::now();
     let mut flow = loans::Flow::new(body, tys);
     flow.max_rounds = opts.max_rounds.unwrap_or(loans::MAX_ROUNDS);
@@ -332,10 +368,10 @@ fn check_body_flow(
     one.rounds = one.rounds.max(flow.rounds);
     if flow.unsolved {
         one.phases[1] += t0.elapsed();
-        return false;
+        return Err(());
     }
     let t1 = Instant::now();
-    let c = check::check(&mut flow, opts.dump);
+    let c = check::check(&mut flow, opts.dump, opts.flow);
     let diags =
         report::diagnostics(body, tys, c.findings, &mut |at, loan| check::later_use(&mut flow, at, loan));
     one.phases[1] += t1 - t0;
@@ -357,7 +393,7 @@ fn check_body_flow(
         None => one.locks.drops = l.drops,
         Some(at) => one.closures.push((at, l.drops)),
     }
-    true
+    Ok(c.flow.map(|text| (flow.grown, text)))
 }
 
 // ---------- big-stack workers (the builder recurses over expression nesting) ----------

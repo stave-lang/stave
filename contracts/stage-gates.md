@@ -22,6 +22,7 @@ names them.
 | `kinds` | `sigs` table type, impl, (type, trait) with a candidate impl | `t<T> FLAGS depth D SIZE`, `impl d<D> trait .. head .. gen N methods[..]`, `apply t<T> d<D> [d<D> ..]` | T, then (trait, head, I), then (T, trait D) |
 | `types` | expression node | `I N T` and, once, the type table `T key` | T table, then I, N |
 | `mir` | body, then its types, locals, loans, blocks, statements, loops, drops, findings | `body d<D>[.<k>] I N STATE`, then the body's lines (below) | D, k |
+| `flow` | body, then its loans, block entries, statements | `flow d<D>[.<k>] STATE`, then the body's lines (below) | D, k |
 | `borrow` | access | `I N access-kind verdict loan` | I, N, access-kind, verdict, loan |
 | `lir` | IR text line | the IR text at level `lowered` ([checked-ir.md](checked-ir.md): after lowering and the IR verifier, before the removal of proven checks) | section order (checked-ir.md "Sections"), then instance id, block, inst |
 | `ir` | IR text line | the IR text at level `checked` (checked-ir.md: after the removal of the checks that have a witness, before the release passes) | as `lir` |
@@ -310,6 +311,45 @@ names them.
     of the drops at one point is the order of their `drop` statements in the blocks; the
     lowering's use of it is gated by `lir`. A body's `from` returns and param stores are
     signature facts (`sigs`).
+- `flow`: the origin sets and the live loans the borrow checker's walk has, one section per body
+  whose `mir` section is `ok`, in the order of `mir`. Ids are the section's `mir` ids; statement
+  `b<j>.<i>` is line i (from 0) of block j there.
+  - Header `flow d<D>[.<k>] STATE`. STATE `ok`; `grown` (a store added origins to what a loan
+    borrows: the live loans are then closed under what the borrowed places hold, and the section
+    has no more lines); `internal "<why>"` (the dataflow reached no fixpoint within the round
+    bound: the fn's header only, no nested sections; the program is not accepted).
+  - Atoms: `L<j>` a loan; `p<j>` what param or capture `l<j>` borrows at entry; `c<j>` what
+    the view behind it holds. A set `{A A ..}`: loans by number, then per local by number its
+    `p`, then its `c`; `{}` is empty.
+  - `loan L<j> SET`, by j, first: the origins of the value in the borrowed place, when not empty.
+  - Then per block the entry reaches, by j: `in b<j> l<a>SET ..`, the tracked locals (those of a
+    ref-like type) live at its entry, by number, each with its set there, an item equal to its
+    default left out (`{p<own>}` for a param or capture, `{}` for any other local), no line
+    without items; then per statement `b<j>.<i> [l<a>SET] [+L<x> ..] [-L<y> ..]`, no line
+    without parts. The set part: for an `assign` to a place without a dereference of a tracked
+    local, and for an `activate`, that local's set after the statement, when it is live after
+    it; left out when it is `{L<own>}` for a `ref` / `ref-mut` assign, `{}` for any other assign
+    (never for `activate`). The change part: the loans live after and not before the statement
+    (`+`), then those live before and not after (`-`), each by number; before statement 0 is
+    the entry. A loan is live at a point when a tracked local live there holds it.
+  - Liveness: a tracked local is live at a point when a path from it reaches a use of it before
+    a whole redefinition (an `assign` of the whole local, its `dead`). A statement uses the local
+    of every operand that is not `const`, of a borrowed place, of an `assign` target through a
+    dereference, of an `activate`, of a dropped place.
+  - Sets: the least fixpoint, union at joins. A param or capture starts with `{p<own>}`. The value
+    set of a place: its local's set, and per dereference the contents of that set (of `L` its
+    `loan` set, of `p<j>` and `c<j>`: `c<j>`); a raw dereference gives `{}`. `ref P L`: `{L}`,
+    plus the sets of the pointers P goes through (every dereference after its last `&` one, and
+    that one), plus P's value set when P's type is ref-like (L's `loan` set gains it). `use X`:
+    X's value set (`{}` for `const`). `agg`: the union of the operands'. `call`: flows `-`
+    `{}`, `all` the union of the arguments', a list per entry the argument's set (`copy`: its
+    contents). `pure`: `{}`. A target that is not ref-like gets `{}`. A whole write replaces
+    the local's set, a write of a part adds to it, a write through a dereference changes no
+    local's (a section where it would is `grown`). Then a `move` operand that is a whole tracked
+    local empties its set. `activate l Lr La`: when l's set holds Lr, Lr leaves it and La joins;
+    La's `loan` set gains Lr's. `dead l` empties l's set.
+  - Not printed: moved marks, place overlap, round counts. `borrow` gates the access test that
+    reads these sets.
 - `borrow`: one line per access of the borrow checker that has a node, in every body that was
   borrow checked (bodies with a type error are skipped); equal lines print once.
   - `N` is the node of the access: the place expression for `read`, `write`, `move`; for an

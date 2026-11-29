@@ -212,6 +212,7 @@ fn dump_inputs_as_conformance_tests() {
         names,
         [
             ("dropped_item/input", &Outcome::Passed),
+            ("flow_forms/input", &Outcome::Passed),
             ("intern_collision/input", &Outcome::Passed),
             ("kinds_errors/input", &Outcome::Passed),
             ("kinds_layout/input", &Outcome::Passed),

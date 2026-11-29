@@ -8,18 +8,21 @@
 //! packages (`F` = rank of (package, path), `I` numbered file after file, `S`/`D`/`T` the
 //! canonical stave-sema ids).
 //!
-//! Implemented: `tokens items ast strings names sigs kinds types mir borrow lir ir opt diags stats`
+//! Implemented: `tokens items ast strings names sigs kinds types mir flow borrow lir ir opt diags
+//! stats`
 //! (`sigs` is [`stave_sema::dump_sigs`], the printer of the decl table and signature types;
 //! `kinds` is [`stave_sema::dump_kinds`], the kinds, layouts, and impls of those types; `types` is
 //! [`stave_sema::dump_types`], the one printer of the expression-node set and TypeKey text; `lir`,
 //! `ir`, and `opt` are [`stave_ir::print_module`] of the module at level `lowered`, `checked`,
 //! and `opt` (module `ir`), and none of those files exists when the build has error
 //! diagnostics). `mir` is stave-borrow's [`stave_borrow::dump`] of the borrow CFG of every body
-//! (module `mir`); `borrow` is stave-borrow's per-access lines (module `borrow`).
+//! (module `mir`); `flow` the origin sets and live loans of the checker's walk (module `flow`);
+//! `borrow` is stave-borrow's per-access lines (module `borrow`).
 
 mod ast;
 mod borrow;
 mod diags;
+mod flow;
 mod ir;
 mod items;
 mod kinds;
@@ -53,6 +56,7 @@ pub enum DumpStage {
     Kinds,
     Types,
     Mir,
+    Flow,
     Borrow,
     Lir,
     Ir,
@@ -62,7 +66,7 @@ pub enum DumpStage {
 }
 
 impl DumpStage {
-    pub const ALL: [DumpStage; 15] = [
+    pub const ALL: [DumpStage; 16] = [
         DumpStage::Tokens,
         DumpStage::Items,
         DumpStage::Ast,
@@ -72,6 +76,7 @@ impl DumpStage {
         DumpStage::Kinds,
         DumpStage::Types,
         DumpStage::Mir,
+        DumpStage::Flow,
         DumpStage::Borrow,
         DumpStage::Lir,
         DumpStage::Ir,
@@ -91,6 +96,7 @@ impl DumpStage {
             DumpStage::Kinds => "kinds",
             DumpStage::Types => "types",
             DumpStage::Mir => "mir",
+            DumpStage::Flow => "flow",
             DumpStage::Borrow => "borrow",
             DumpStage::Lir => "lir",
             DumpStage::Ir => "ir",
@@ -158,6 +164,7 @@ pub fn render(stage: DumpStage, out: &Output, w: &mut dyn Write) -> Result<(), D
         DumpStage::Diags => diags::write(out, w),
         DumpStage::Stats => stats::write(out, w).map_err(io),
         DumpStage::Mir => mir::write(out, w),
+        DumpStage::Flow => flow::write(out, w),
         DumpStage::Borrow => borrow::write(out, w),
         // Callers skip the IR dumps when there are error diagnostics ([`write_dumps`]).
         DumpStage::Lir => ir::write(Level::Lowered, out, w),
@@ -270,8 +277,8 @@ mod tests {
         assert_eq!(
             all,
             [
-                "tokens", "items", "ast", "strings", "names", "sigs", "kinds", "types", "mir", "borrow",
-                "lir", "ir", "opt", "diags", "stats"
+                "tokens", "items", "ast", "strings", "names", "sigs", "kinds", "types", "mir", "flow",
+                "borrow", "lir", "ir", "opt", "diags", "stats"
             ]
         );
     }
