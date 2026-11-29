@@ -69,11 +69,14 @@ pub struct Fix {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     code: &'static str,
+    /// The registry case of the shape; `""` for the base shape.
+    case: &'static str,
     severity: Severity,
     primary: Option<Span>,
     related: Vec<Related>,
     message: String,
     fix: Option<Fix>,
+    help: Option<String>,
 }
 
 /// Why a diagnostic could not be built. Each is a compiler bug at the call site.
@@ -174,16 +177,23 @@ impl Diagnostic {
         }
         Ok(Diagnostic {
             code: entry.code,
+            case: r.case,
             severity: entry.severity,
             primary,
             related,
             message: r.message,
             fix,
+            help: r.help,
         })
     }
 
     pub fn code(&self) -> &'static str {
         self.code
+    }
+
+    /// The registry case of the shape the diagnostic was built from; `""` for the base shape.
+    pub fn case(&self) -> &'static str {
+        self.case
     }
 
     pub fn severity(&self) -> Severity {
@@ -204,5 +214,11 @@ impl Diagnostic {
 
     pub fn fix(&self) -> Option<&Fix> {
         self.fix.as_ref()
+    }
+
+    /// The advisory line, one line. Only stage0 prints it: nothing may depend on it, and the
+    /// output the compilers are compared on leaves it out ([`crate::emit_json_without_help`]).
+    pub fn help(&self) -> Option<&str> {
+        self.help.as_deref()
     }
 }

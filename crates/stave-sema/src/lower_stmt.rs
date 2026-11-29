@@ -732,16 +732,19 @@ impl<'a> FnCx<'a> {
         let line = crate::contracts::clause_line(self.icx.span_text(cl.span));
         let s = Operand::Str(self.string(line.as_bytes()));
         let decl = if at.is_some() { self.g.lang.ensures_failed } else { self.g.lang.requires_failed };
+        let first = self.icx.a(e);
+        // an internal error always has a position: a `requires` passes no row, but its check does
+        let err_at = Some(at.unwrap_or(first));
         let Some(d) = decl else {
-            self.fail_at(at, "`runtime.panic` has no contract failure fn");
+            self.fail_at(err_at, "`runtime.panic` has no contract failure fn");
             return;
         };
         self.f.last_site = None;
-        let here = self.site(self.icx.a(e));
+        let here = self.site(first);
         let saved = self.f.b.site();
         self.f.b.set_site(here);
         let row = at.map(|tok| self.site(tok));
-        self.call_runtime(d, &[s], row, at);
+        self.call_runtime(d, &[s], row, err_at);
         self.f.b.unreachable();
         self.f.b.set_site(saved);
     }

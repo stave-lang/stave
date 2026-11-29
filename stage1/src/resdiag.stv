@@ -4,7 +4,8 @@
 // (`rel`: (F, offset, length) triples, in stage0's label order).
 //
 // The ids by code (NONE where unused):
-// - E0101 not found: a = the name S (NONE for `self` / `Self`), b = 1 for `self`, 2 for `Self`, else 0.
+// - E0101 not found: a = the name S (NONE for `self` / `Self`), b = 1 for `self`, 2 for `Self`,
+//   `NOT_FOUND_UNIMPORTED` for case `unimported` (c = the module M the path leaves out), else 0.
 // - E0102 import cycle: a = the module M the message names; the primary span is its import of
 //   the next module, `rel` the other imports of the loop in order.
 // - E0103 unqualified variant: a = the name S, b = the enum D whose variant it is.
@@ -40,6 +41,9 @@ pub const SCOPE_MODULE: u32 = 0;
 pub const SCOPE_DECL: u32 = 1;
 pub const SCOPE_IMPL: u32 = 2;
 pub const SCOPE_ITEM: u32 = 3;
+
+// The E0101 value of b for case `unimported`.
+pub const NOT_FOUND_UNIMPORTED: u32 = 3;
 
 pub const CASE_DOTTED: u32 = 1;
 pub const CASE_BUILTIN: u32 = 2;

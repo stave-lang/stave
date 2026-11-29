@@ -1306,7 +1306,12 @@ fn follow(v: &UseV, bnode: &[u32], ds: &decls.Decls, md: &modules.Modules, nm: &
         let slen = v.seg_len[q];
         if st == ST_STOP { break; }
         if st == ST_VALUE || st == ST_TYPE_REL {
-            if ns == NS_TYPE { rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE); }
+            if r == R_PRIM && unimported(ds, md, nm, m, hs, s) {
+                rows.add(resdiag.E0101, file, soff, slen, s, resdiag.NOT_FOUND_UNIMPORTED, md.vec_mod);
+                out.unres.push(search.pair(item, node));
+            } else if ns == NS_TYPE {
+                rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
+            }
             break;
         }
         if st == ST_MODULE {
@@ -1352,6 +1357,15 @@ fn follow(v: &UseV, bnode: &[u32], ds: &decls.Decls, md: &modules.Modules, nm: &
         }
         break;
     }
+}
+
+// Whether step s after the built-in type head hs, in module m, can only mean an item of
+// `std.vec` with the import missing: the head is `vec`, which has no members, s is a `pub` item
+// of that module, and m may import it.
+fn unimported(ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, m: u32, hs: u32, s: u32) -> bool {
+    if !md.prelude_ok.as_slice()[m as usize] || !nm.tab.text(hs as usize).eq(mem.str_bytes("vec")) { return false; }
+    let d = ds.module_item(md.vec_mod, s);
+    return d != NONE && ds.flags.as_slice()[d as usize] & decls.F_PUB != 0;
 }
 
 // E0103 for an unresolved head a visible enum has a variant of, else E0101; the enum is looked

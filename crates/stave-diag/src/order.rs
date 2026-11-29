@@ -80,6 +80,10 @@ fn cmp_full(files: &SourceFiles, a: &Diagnostic, b: &Diagnostic) -> Ordering {
         .then_with(|| a.severity().cmp(&b.severity()))
         .then_with(|| cmp_related(files, a.related(), b.related()))
         .then_with(|| cmp_fix(files, a.fix(), b.fix()))
+        .then_with(|| a.case().cmp(b.case()))
+        // last, so `help` never picks between diagnostics that differ elsewhere; reversed, so of
+        // two that differ only here the one with `help` is the one kept
+        .then_with(|| b.help().cmp(&a.help()))
 }
 
 /// Sorts `diags` into the canonical order and removes duplicates (the smallest of each group

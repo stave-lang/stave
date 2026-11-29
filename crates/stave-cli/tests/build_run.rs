@@ -744,6 +744,63 @@ fn test_fns_of_a_package() {
     assert!(out.ends_with("test fns: 1 passed, 1 failed, 0 not run\n"), "{out}");
 }
 
+/// A test process that runs past `--timeout` is killed and fails, whether a run test or a
+/// `test fn`; the report of a failed `test fn` shows the end of its stdout.
+#[test]
+fn test_timeout_and_stdout() {
+    let d = tmp("testfn_timeout");
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("stave.toml"), "name = \"slow\"\nkind = \"bin\"\n").unwrap();
+    std::fs::write(
+        d.join("src/main.stv"),
+        "import std.debug;
+import std.io;
+
+fn main() -> i32 {
+    return 0;
+}
+
+test fn fails() {
+    io.print(\"before the assert\\n\");
+    debug.assert(false, \"boom\");
+}
+
+test fn spins() {
+    io.print(\"spinning\\n\");
+    loop { }
+}
+
+test fn hangs_at_three(a: u8) requires(a < 10) {
+    if a == 3 {
+        loop { }
+    }
+}
+",
+    )
+    .unwrap();
+    let (c, out, err) = stave_in(&d, &["test", ".", "--timeout", "2"]);
+    if !host_runs() {
+        return;
+    }
+    assert_eq!(c, 1, "{out}{err}");
+    let failed = "FAILED    test main.fails (exit 101)\n    stdout: before the assert\n    panic: Assert at src/main.stv:10:";
+    assert!(out.contains(failed), "{out}");
+    assert!(out.contains("TIMEOUT   test main.spins after 2 s\n    stdout: spinning\n"), "{out}");
+    let at = "TIMEOUT   test main.hangs_at_three after 2 s at input 3 (4 of ";
+    assert!(out.contains(at), "{out}");
+    assert!(out.contains("    input 3: a = 3u8\n"), "{out}");
+    assert!(!out.contains("stave-test input"), "no marker in a report: {out}");
+    let replay = out.lines().find(|l| l.starts_with("    replay: ")).unwrap_or_else(|| panic!("{out}"));
+    assert!(replay.ends_with(" --timeout 2"), "{replay}");
+    assert!(out.ends_with("test fns: 0 passed, 3 failed, 0 not run\n"), "{out}");
+
+    let run = tmp("run_timeout");
+    std::fs::write(run.join("spin.stv"), "//~ EXIT 0\nfn main() -> i32 {\n    loop { }\n}\n").unwrap();
+    let (c, out, err) = stave_in(&run, &["test", ".", "--timeout", "2"]);
+    assert_eq!(c, 1, "{out}{err}");
+    assert!(out.contains("FAILED    spin.stv\n    timed out: killed after 2 s\n"), "{out}");
+}
+
 /// A directory with its own `stave.toml` below a package is another package (a path dependency):
 /// `stave test OUTER` neither reads its directives nor runs its `test fn`s; `stave test INNER`
 /// does both, and a malformed annotation in it fails only that run.

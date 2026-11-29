@@ -50,6 +50,7 @@ struct RawEntry {
     message: Option<String>,
     labels: Option<Vec<RawLabel>>,
     fix: Option<RawFix>,
+    help: Option<String>,
     cases: Option<BTreeMap<String, RawCase>>,
 }
 
@@ -82,6 +83,7 @@ struct RawCase {
     message: Option<String>,
     labels: Option<Vec<RawLabel>>,
     fix: Option<RawFix>,
+    help: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +148,8 @@ pub struct Shape {
     pub message: String,
     pub labels: Vec<Label>,
     pub fix: Option<Fix>,
+    /// The advisory line (stage0 only).
+    pub help: Option<String>,
 }
 
 /// A checked entry. Retired entries have no holes or shapes.
@@ -266,6 +270,12 @@ impl Checker<'_> {
                 self.template(&what("edit"), &e.replacement, declared, used);
             }
         }
+        if let Some(h) = &shape.help {
+            if h.is_empty() {
+                self.err(what("help is empty"));
+            }
+            self.template(&what("help"), h, declared, used);
+        }
     }
 
     fn at(&mut self, what: &str, at: &str, located: bool) {
@@ -340,6 +350,7 @@ fn check_entry(raw: RawEntry, errs: &mut Vec<String>) -> Option<Entry> {
             ("message", raw.message.is_some()),
             ("labels", raw.labels.is_some()),
             ("fix", raw.fix.is_some()),
+            ("help", raw.help.is_some()),
             ("cases", raw.cases.is_some()),
         ];
         for (k, present) in extra {
@@ -421,7 +432,8 @@ fn check_entry(raw: RawEntry, errs: &mut Vec<String>) -> Option<Entry> {
     if severity == Severity::Error && base_fix.is_none() {
         c.err("error entry has no `fix`".to_string());
     }
-    let base = Shape { case: String::new(), message, labels: base_labels, fix: base_fix };
+    let base =
+        Shape { case: String::new(), message, labels: base_labels, fix: base_fix, help: raw.help.clone() };
     let mut used = BTreeSet::new();
     c.shape("", &base, located, &declared, &mut used);
     let mut shapes = vec![base.clone()];
@@ -429,7 +441,7 @@ fn check_entry(raw: RawEntry, errs: &mut Vec<String>) -> Option<Entry> {
         if !is_role(name) {
             c.err(format!("bad case name {name:?} (lower-case letters, digits, `-`)"));
         }
-        if case.message.is_none() && case.labels.is_none() && case.fix.is_none() {
+        if case.message.is_none() && case.labels.is_none() && case.fix.is_none() && case.help.is_none() {
             c.err(format!("case {name} gives no key"));
         }
         let shape = Shape {
@@ -440,6 +452,7 @@ fn check_entry(raw: RawEntry, errs: &mut Vec<String>) -> Option<Entry> {
                 Some(f) => Some(convert_fix(f, name, &mut c)),
                 None => base.fix.clone(),
             },
+            help: case.help.clone().or_else(|| base.help.clone()),
         };
         c.shape(name, &shape, located, &declared, &mut used);
         shapes.push(shape);

@@ -174,9 +174,10 @@ impl tc_rows.Typeck {
                 let s = nm.tok_str.as_slice()[a as usize];
                 if ty != UNK {
                     self.set_chain(r, S_TYPE, ty);
-                } else if s != NONE && !ds.is_prim.as_slice()[s as usize] && ds.builtin.as_slice()[s as usize] == 0 {
-                    // no decl, local, generic param, built-in type, or built-in fn takes the name:
-                    // the resolver's E0101 / E0103, a value of the error type
+                } else if (s != NONE && !ds.is_prim.as_slice()[s as usize] && ds.builtin.as_slice()[s as usize] == 0) || sg.cx.uses.unresolved(self.it, (head - self.base) as% u32) {
+                    // no decl, local, generic param, built-in type, or built-in fn takes the name,
+                    // or the resolver records the path as unresolved: its E0101 / E0103, a value
+                    // of the error type
                     self.set_chain(r, S_VAL, ERR);
                 }
             }

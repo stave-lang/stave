@@ -1,7 +1,9 @@
 //! JSON form (`--diagnostics json`): one object per line, per `contracts/diagnostics.schema.json`
-//! (`$defs/diagnostic`). Keys in a fixed order: kind, code, severity, message, primary, related,
-//! fix (description, applicability, edits). `primary` is absent only for location-less codes;
-//! `related` is always present.
+//! (`$defs/diagnostic`). Keys in a fixed order: kind, code, severity, message, case, primary,
+//! related, fix (description, applicability, edits), help; in a span: file, line, col, len,
+//! offset. `case` is `""` for the base shape of a code. `primary` is absent only for
+//! location-less codes; `related` is always present; `help` is advisory and only some
+//! diagnostics have it.
 
 use std::fmt::Write;
 
@@ -39,11 +41,24 @@ pub fn json_string(s: &str) -> String {
 fn push_span(out: &mut String, loc: &Location<'_>) {
     out.push_str("{\"file\":");
     push_json_string(out, loc.path);
-    let _ = write!(out, ",\"line\":{},\"col\":{},\"len\":{}}}", loc.line, loc.col, loc.len);
+    let _ = write!(
+        out,
+        ",\"line\":{},\"col\":{},\"len\":{},\"offset\":{}}}",
+        loc.line, loc.col, loc.len, loc.offset
+    );
 }
 
 /// Appends one diagnostic as a JSON object followed by a newline.
 pub fn write_json(out: &mut String, d: &Diagnostic, files: &SourceFiles) -> Result<(), LocateError> {
+    write_object(out, d, d.help(), files)
+}
+
+fn write_object(
+    out: &mut String,
+    d: &Diagnostic,
+    help: Option<&str>,
+    files: &SourceFiles,
+) -> Result<(), LocateError> {
     let primary = d.primary().map(|s| files.locate(s)).transpose()?;
     let related = d.related().iter().map(|r| files.locate(r.span)).collect::<Result<Vec<_>, _>>()?;
     let edits = match d.fix() {
@@ -56,6 +71,8 @@ pub fn write_json(out: &mut String, d: &Diagnostic, files: &SourceFiles) -> Resu
     push_json_string(out, d.severity().as_str());
     out.push_str(",\"message\":");
     push_json_string(out, d.message());
+    out.push_str(",\"case\":");
+    push_json_string(out, d.case());
     if let Some(loc) = &primary {
         out.push_str(",\"primary\":");
         push_span(out, loc);
@@ -90,6 +107,10 @@ pub fn write_json(out: &mut String, d: &Diagnostic, files: &SourceFiles) -> Resu
         }
         out.push_str("]}");
     }
+    if let Some(h) = help {
+        out.push_str(",\"help\":");
+        push_json_string(out, h);
+    }
     out.push_str("}\n");
     Ok(())
 }
@@ -100,6 +121,15 @@ pub fn emit_json(diags: &[Diagnostic], files: &SourceFiles) -> Result<String, Lo
     let mut out = String::new();
     for d in diags {
         write_json(&mut out, d, files)?;
+    }
+    Ok(out)
+}
+
+/// [`emit_json`] without the advisory `help` key: the lines both compilers must agree on.
+pub fn emit_json_without_help(diags: &[Diagnostic], files: &SourceFiles) -> Result<String, LocateError> {
+    let mut out = String::new();
+    for d in diags {
+        write_object(&mut out, d, None, files)?;
     }
     Ok(out)
 }

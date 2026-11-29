@@ -164,6 +164,30 @@ fn other_fixes_are_left_to_the_user() {
     assert!(err.starts_with("left.stv:1:12: error[E0026]: "), "{err}");
 }
 
+/// A discarded `Result` is E0210 case `result`: its edit is `maybe`, so `stave fix` leaves it.
+#[test]
+fn a_discarded_result_is_left_to_the_user() {
+    let dir = tmp("result");
+    let file = dir.join("res.stv");
+    let path = file.to_str().unwrap();
+    let text = format!(
+        "fn digit(x: u32) -> Result<u32, u32> {{\n    return Result.Ok(x);\n}}\n\n\
+         fn user() {{\n    digit(7);\n}}\n\n{MAIN}"
+    );
+    write(&file, &text);
+    let before = check_json(path);
+    assert_eq!(codes(&before), ["E0210"]);
+    assert_eq!(before[0]["case"], "result");
+    assert_eq!(before[0]["primary"]["offset"], text.find("digit(7);").unwrap());
+    assert_eq!(before[0]["fix"]["applicability"], "maybe");
+    assert_eq!(before[0]["fix"]["edits"][0]["replacement"], "let _ = ");
+
+    let (c, out, err) = stave(&["fix", path]);
+    assert_eq!((c, out.as_str()), (1, ""), "{err}");
+    assert!(err.starts_with("res.stv:6:5: error[E0210]: "), "{err}");
+    assert_eq!(read(&file), text);
+}
+
 #[test]
 fn rounds_repeat_and_stop_after_eight() {
     assert_eq!(MAX_ROUNDS, 8);

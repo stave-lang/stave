@@ -160,9 +160,11 @@ pub struct Args {
     pub exact: bool,
     /// `test --input N`: only input N of the one selected `test fn`, which has parameters.
     pub input: Option<usize>,
+    /// `test --timeout S`: the time limit of each test process in seconds; 0: no limit.
+    pub timeout: Option<u64>,
     pub watch: bool,
     pub alloc_check: bool,
-    /// `unsafe-report --json`, `effects --json`, `loops --json`, `dup --json`.
+    /// `unsafe-report --json`, `effects --json`, `loops --json`, `dup --json`, `explain --json`.
     pub json: bool,
     /// `dup --all`: also the classes inside the built-in packages. `loops --all`: the loops of
     /// every package.
@@ -219,8 +221,10 @@ commands:
                         those starting with `-` only after `--`)
   check [PKG_DIR]
   test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
+       [--timeout S]
                         (--filter S: tests whose name contains S; --exact: named S;
-                        --input N: only input N of the one selected test fn)
+                        --input N: only input N of the one selected test fn;
+                        --timeout S: seconds each test process may run, default 60, 0: no limit)
   fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]
                         (apply the exact fixes, re-check, repeat; --dry-run prints a diff)
   unsafe-report [PKG_DIR] [--json]
@@ -237,7 +241,8 @@ commands:
                         rewrite sources in the canonical layout (a directory: every
                         .stv file below it; --check: list the files that would change)
   lowering --target T [--op OP]
-  explain EXXXX
+  explain EXXXX [--json]
+                        (the rule and the message templates of a diagnostic code)
   daemon status|stop|evict [PKG_DIR]
   ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
   ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
@@ -279,7 +284,8 @@ fn allowed(cmd: Cmd, flag: &str) -> bool {
         Cmd::Build => COMPILE.contains(&flag) || matches!(flag, "-o" | "--watch"),
         Cmd::Run | Cmd::Check => COMPILE.contains(&flag),
         Cmd::Test => {
-            COMPILE.contains(&flag) || matches!(flag, "--filter" | "--exact" | "--runner" | "--input")
+            COMPILE.contains(&flag)
+                || matches!(flag, "--filter" | "--exact" | "--runner" | "--input" | "--timeout")
         }
         // Always stage0: the check of a round reads edits that are not written yet.
         Cmd::Fix => matches!(flag, "--dry-run" | "--target" | "--diagnostics"),
@@ -292,7 +298,7 @@ fn allowed(cmd: Cmd, flag: &str) -> bool {
         ),
         Cmd::Fmt => flag == "--check",
         Cmd::Lowering => matches!(flag, "--target" | "--op" | "--compiler"),
-        Cmd::Explain => flag == "--compiler",
+        Cmd::Explain => matches!(flag, "--json" | "--compiler"),
         Cmd::Daemon => false,
         Cmd::Ir => matches!(flag, "--release" | "--target" | "-o"),
     }
@@ -312,6 +318,7 @@ fn takes_value(flag: &str) -> bool {
             | "--runner"
             | "--filter"
             | "--input"
+            | "--timeout"
             | "--op"
             | "--min-size"
             | "--baseline"
@@ -319,7 +326,7 @@ fn takes_value(flag: &str) -> bool {
     )
 }
 
-const KNOWN_FLAGS: [&str; 25] = [
+const KNOWN_FLAGS: [&str; 26] = [
     "--release",
     "--target",
     "--features",
@@ -334,6 +341,7 @@ const KNOWN_FLAGS: [&str; 25] = [
     "--filter",
     "--exact",
     "--input",
+    "--timeout",
     "--watch",
     "--alloc-check",
     "--json",
@@ -389,6 +397,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
         (None, None, None, None, None, None);
     let (mut runner, mut filter, mut op) = (None, None, None);
     let mut input: Option<usize> = None;
+    let mut timeout: Option<u64> = None;
     let (mut release, mut timings, mut watch, mut alloc_check, mut json, mut dry_run, mut check) =
         (false, false, false, false, false, false, false);
     let mut exact = false;
@@ -491,6 +500,12 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
                     return err(format!("--input takes an input number, not `{value}`"));
                 };
                 set_once(&mut input, n, flag)?;
+            }
+            "--timeout" => {
+                let Ok(s) = value.parse::<u64>() else {
+                    return err(format!("--timeout takes a number of seconds, not `{value}`"));
+                };
+                set_once(&mut timeout, s, flag)?;
             }
             "--op" => set_once(&mut op, value, flag)?,
             _ => return err(format!("unknown flag `{flag}`")),
@@ -627,6 +642,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
         filter,
         exact,
         input,
+        timeout,
         watch,
         alloc_check,
         json,
@@ -763,6 +779,7 @@ mod tests {
         let a = args("lowering --target aarch64-linux --op gather");
         assert_eq!(a.op.as_deref(), Some("gather"));
         assert_eq!(args("explain E0201").code.as_deref(), Some("E0201"));
+        assert!(args("explain E0201 --json").json && !args("explain E0201").json);
         assert_eq!(args("daemon status").daemon, Some(DaemonCmd::Status));
         let a = args("daemon evict pkg");
         assert_eq!((a.daemon, a.pkg_dir), (Some(DaemonCmd::Evict), Some(PathBuf::from("pkg"))));
@@ -811,6 +828,11 @@ mod tests {
         assert!(usage("check -o x").contains("does not take -o"));
         assert!(usage("run --filter x").contains("does not take --filter"));
         assert!(usage("test --input x").contains("--input takes an input number"));
+        assert_eq!((args("test").timeout, args("test --timeout 0").timeout), (None, Some(0)));
+        assert_eq!(args("test t --timeout=90").timeout, Some(90));
+        assert!(usage("test --timeout 1.5").contains("--timeout takes a number of seconds"));
+        assert!(usage("test --timeout 1 --timeout 2").contains("--timeout given twice"));
+        assert!(usage("run --timeout 1").contains("does not take --timeout"));
         assert!(usage("build --input 1").contains("does not take --input"));
         assert!(usage("test --exact").contains("--exact needs --filter NAME"));
         assert!(usage("test --filter a --exact --exact").contains("--exact given twice"));

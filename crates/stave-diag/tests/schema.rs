@@ -303,24 +303,29 @@ fn validator_rejects_bad_lines() {
     let schema = schema();
     let bad = [
         // error without fix
-        r#"{"kind":"diagnostic","code":"E0101","severity":"error","message":"m"}"#,
+        r#"{"kind":"diagnostic","code":"E0101","severity":"error","message":"m","case":""}"#,
         // fix without applicability
-        r#"{"kind":"diagnostic","code":"E0101","severity":"error","message":"m","fix":{"description":"d","edits":[]}}"#,
+        r#"{"kind":"diagnostic","code":"E0101","severity":"error","message":"m","case":"","fix":{"description":"d","edits":[]}}"#,
         // unknown applicability
-        r#"{"kind":"diagnostic","code":"E0101","severity":"error","message":"m","fix":{"description":"d","applicability":"sure","edits":[]}}"#,
+        r#"{"kind":"diagnostic","code":"E0101","severity":"error","message":"m","case":"","fix":{"description":"d","applicability":"sure","edits":[]}}"#,
         // bad code
-        r#"{"kind":"diagnostic","code":"X0101","severity":"warning","message":"m"}"#,
+        r#"{"kind":"diagnostic","code":"X0101","severity":"warning","message":"m","case":""}"#,
         // unknown key
-        r#"{"kind":"diagnostic","code":"E0101","severity":"warning","message":"m","extra":1}"#,
+        r#"{"kind":"diagnostic","code":"E0101","severity":"warning","message":"m","case":"","extra":1}"#,
+        // no case
+        r#"{"kind":"diagnostic","code":"E0101","severity":"warning","message":"m"}"#,
         // col 0
-        r#"{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","primary":{"file":"a","line":1,"col":0,"len":0}}"#,
+        r#"{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","case":"","primary":{"file":"a","line":1,"col":0,"len":0,"offset":0}}"#,
+        // span without offset
+        r#"{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","case":"","primary":{"file":"a","line":1,"col":1,"len":0}}"#,
     ];
     for line in bad {
         assert!(validate_line(&schema, line).is_err(), "accepted: {line}");
     }
     let good = [
-        r#"{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m"}"#,
-        r#"{"kind":"diagnostic","code":"E0101","severity":"error","message":"m","fix":{"description":"d","applicability":"placeholder","edits":[]}}"#,
+        r#"{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","case":""}"#,
+        r#"{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","case":"","primary":{"file":"a","line":1,"col":1,"len":0,"offset":0}}"#,
+        r#"{"kind":"diagnostic","code":"E0101","severity":"error","message":"m","case":"","fix":{"description":"d","applicability":"placeholder","edits":[]}}"#,
         r#"{"kind":"timings","stages":[{"stage":"lex","ms":1.5,"items":10}]}"#,
     ];
     for line in good {

@@ -6,7 +6,7 @@
 //     edit src/a.stv:3:5 (1 byte): ""
 //
 // and one JSON object per line (contracts/diagnostics.schema.json). Line and column count bytes
-// from 1; lines end at `\n` only.
+// from 1; lines end at `\n` only. stage0's advisory `help` is not printed.
 import diag;
 import diag_reg;
 import files;
@@ -282,7 +282,7 @@ impl Printer {
         text.push_u32(out, col);
     }
 
-    // `{"file":"..","line":L,"col":C,"len":N}`
+    // `{"file":"..","line":L,"col":C,"len":N,"offset":O}`
     fn push_span(&self, out: &mut vec.Vec<u8>, ft: &FileTable, file: u32, start: u32, size: u32) {
         let (line, col) = self.lines.line_col(file as usize, start);
         push_str(out, "{\"file\":");
@@ -293,6 +293,8 @@ impl Printer {
         text.push_u32(out, col);
         push_str(out, ",\"len\":");
         text.push_u32(out, size);
+        push_str(out, ",\"offset\":");
+        text.push_u32(out, start);
         out.push(125);
     }
 
@@ -341,6 +343,8 @@ impl Printer {
         push_json_string(out, mem.str_bytes(sev));
         push_str(out, ",\"message\":");
         push_json_string(out, p.msg.as_slice());
+        push_str(out, ",\"case\":");
+        push_json_string(out, d.reg.shape_case.get(d.shape.as_slice()[i] as usize));
         let f = d.file.as_slice()[i];
         if f != idx.NONE {
             push_str(out, ",\"primary\":");

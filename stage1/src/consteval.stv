@@ -136,12 +136,17 @@ impl Uses {
         return (hi - 1) as% u32;
     }
 
+    // Whether a chain keyed at node n of item i ends unresolved.
+    pub fn unresolved(&self, i: u32, n: u32) -> bool {
+        return search.contains(self.unres.as_slice(), search.pair(i, n));
+    }
+
     // stage0's last use of the chain keyed at node n of item i: its last row, or NONE when it has
     // none or its walk ended at a segment recorded as unresolved (a walk that stops where the
     // resolver records nothing keeps its last resolved segment's).
     pub fn last(&self, i: u32, n: u32) -> u32 {
         let (lo, hi) = self.range(i, n);
-        if lo == hi || search.contains(self.unres.as_slice(), search.pair(i, n)) { return NONE; }
+        if lo == hi || self.unresolved(i, n) { return NONE; }
         return (hi - 1) as% u32;
     }
 }

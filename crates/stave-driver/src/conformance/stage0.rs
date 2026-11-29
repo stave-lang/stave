@@ -186,10 +186,10 @@ impl TestCompiler for Stage0 {
             .ok_or_else(|| format!("{}: not the latest build", bin.display()))?;
         let base = req.test.base_dir();
         let spec = RunSpec { args: &[], runner: req.runner, cwd: Some(&base), inherit: false };
-        let r = Executable::new(&bin.to_string_lossy(), &elf)
-            .and_then(|mut x| x.run(&spec))
+        let exec::Limited { ran, timed_out } = Executable::new(&bin.to_string_lossy(), &elf)
+            .and_then(|mut x| x.run_within(&spec, req.timeout))
             .map_err(|e| format!("cannot run {}: {e}", bin.display()))?;
-        Ok(RunOutcome { exit: r.exit, stdout: r.stdout, stderr: r.stderr })
+        Ok(RunOutcome { exit: ran.exit, stdout: ran.stdout, stderr: ran.stderr, timed_out })
     }
 }
 

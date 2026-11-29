@@ -11,7 +11,7 @@ built program's exit codes are in LANG.md §3 (101 on a panic).
 | `stave build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT]` | Build an executable or static library |
 | `stave run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]` | Build, then exec. `--target` only the host's targets (the triples of the host's arch, at any level the host CPU supports) or `gpu-sm86`; otherwise E1001 |
 | `stave check [PKG_DIR]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen |
-| `stave test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]` | Build and run `test fn`s and the conformance files. `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps execution (e.g. `sde64 -icx --`, `qemu-aarch64 -cpu max,...`). A target the host cannot run without a runner is E1001: reported as not run, never as passed |
+| `stave test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]` | Build and run `test fn`s and the conformance files. `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps execution (e.g. `sde64 -icx --`, `qemu-aarch64 -cpu max,...`). `--timeout S` limits the run time of each test process (default 60 s). A target the host cannot run without a runner is E1001: reported as not run, never as passed |
 | `stave unsafe-report [PKG_DIR] [--json]` | List the unsafe inventory |
 | `stave effects [PKG_DIR] [--json]` | List the effect set of each fn of the program's own packages |
 | `stave loops [PKG_DIR] [--json] [--all]` | List the loops of the root package with their form and class |
@@ -24,7 +24,7 @@ built program's exit codes are in LANG.md §3 (101 on a panic).
 | `stave ir check\|fmt\|opt\|run\|build FILE ...`, `stave ir emit [PKG_DIR] ...` | Load, check, reprint, optimize, interpret, or build IR text ([checked-ir.md](checked-ir.md)); print a program's IR text with its stack section |
 | `stave grammar [--format ebnf\|lark\|gbnf]` | Planned: print the grammar for constrained decoding |
 | `stave lowering --target T [--op OP]` | Print the lowering-class table |
-| `stave explain EXXXX` | Planned: long-form text for a diagnostic code (registry: `diagnostic-codes.md` ∪ `gpu-diagnostics.md` ∪ `gpu-program-diagnostics.md`) |
+| `stave explain EXXXX [--json]` | Print the registry entry of a diagnostic code: its rule, holes, and the templates of each case (registry: `diagnostic-codes.md` ∪ `gpu-diagnostics.md` ∪ `gpu-program-diagnostics.md`) |
 | `stave build --watch` | Resident incremental mode (build-time targets are measured warm) |
 | `stave daemon status\|stop\|evict [PKG_DIR]` | Show or stop the resident stage1 daemon, or drop its sessions for one package root ([resident-protocol.md](resident-protocol.md) `Evict`). With no daemon running, `status` and `stop` print `daemon: not running` and exit 0 |
 
@@ -51,11 +51,21 @@ Outputs and statuses of the code-generating commands:
   `--target T` applies to tests without a `TARGET` annotation, `--runner CMD` (split at
   whitespace, the binary and its arguments appended) runs every binary. When DIR is a package,
   its `test fn`s run too, each as its own executable from the package directory, passing iff it
-  exits 0; their summary line is `test fns: P passed, F failed, N not run`. A `test fn` with
-  parameters runs over its inputs (below).
+  exits 0 within the time limit (below); their summary line is `test fns: P passed, F failed, N
+  not run`. A `test fn` with parameters runs over its inputs (below).
   A directory below DIR with its own `stave.toml` is another package (a path dependency): its
   `test fn`s and its directives (a library's `CHECK-ONLY`) belong to `stave test` of that
   package, which also reads them; `stave test DIR` runs and reads only DIR's own.
+- **Time limit.** `--timeout S` bounds each test process, of a run test and of a `test fn` alike,
+  to S seconds (default 60; 0: no limit). A `test fn` with parameters is one process, so the limit
+  covers all its inputs together. A process that has not exited and closed its captured stdout and
+  stderr after S seconds is killed (with `--runner`: the runner; processes that one started are
+  not), and its test fails: a run test with `timed out: killed after S s` under its `FAILED`
+  line, a `test fn` with `TIMEOUT   test T after S s`, counted as failed. Builds are not bounded.
+- **Failed `test fn` reports.** `FAILED    test T (exit E)`, then the last 20 lines of its stdout
+  (at most 4096 bytes, markers removed), each as `    stdout: <line>`, then its stderr lines,
+  indented by four spaces. A `TIMEOUT` report has the same form, with only the end of stderr
+  (the same two bounds).
 - **Test fn inputs.** A `test fn` with parameters is a harness: one process calls it once per
   input, in input order, and passes iff it exits 0. The runner is the caller: it passes only
   inputs within the ranges below, and the test fn evaluates all its `requires` clauses at entry,
@@ -103,15 +113,17 @@ Outputs and statuses of the code-generating commands:
     the harness counts them and never shows them.
   - Report lines: `ok        test T: R inputs run, S skipped` (`1 input run`), then `    note:
     ...` when fewer than one input in ten ran; `FAILED    test T (exit E) at input N (K of M
-    started)`, the stderr lines, `    input N: p = <literal>, ...` (Stave literals: suffixed ints
+    started)` (or `TIMEOUT   test T after S s at input N (K of M started)`), the stdout and
+    stderr lines (above), `    input N: p = <literal>, ...` (Stave literals: suffixed ints
     and floats, a float with no literal as `mem.f32_from_bits(0x..)` / `mem.f64_from_bits(0x..)`,
     `'c'` with `\u{..}` escapes, `[..]`, `(..)`, `&[..]`, `S.{ f: .. }` with `S` as the test's
     module names it: `S` if declared there, else through the import binding its module
     (`geo.Point`), else its full module path, generic arguments as `S::<u32>`), and `    replay: stave test DIR
-    --filter T --exact --input N --target TRIPLE` (plus `--release`, `--runner CMD` when given).
+    --filter T --exact --input N --target TRIPLE` (plus `--release`, `--runner CMD` when given,
+    and `--timeout S` when the limit is not the default).
     `FAILED    test T: ...` with no exit status: no input ran (an empty range; `requires` skipped
     all; `--input N` past the last input), or the process exited with status 0 before its last
-    input.
+    input (then the stdout lines follow).
 - In-memory execution (`stave run`, `stave test`, on x86-64 and AArch64 Linux): the ELF image is
   held in an anonymous memory file (`memfd_create`, close-on-exec) and a child process starts it
   as `/proc/self/fd/N`; `argv[0]` is the program's name. With `--runner CMD` the child runs
@@ -250,6 +262,19 @@ Outputs and statuses of the code-generating commands:
   prints, in place of the `fixed` lines, the edits as a unified diff (`--- a/<file>`,
   `+++ b/<file>`, three context lines); the remaining diagnostics and the exit status are those
   of the run without it.
+- `stave explain EXXXX [--json]`: prints the entry of a code from the registry the diagnostics
+  are built from ([diagnostics.toml](diagnostics.toml)); it reads no package and needs no library.
+  stdout: `<code>: <severity> (<area>)`, `rule: <rule>`, `location: none` for a location-less
+  code, one `hole <name>: <kind>` line per hole (a `text-literal` hole: `, one of "a", "b"`),
+  then per shape a blank line, `base shape` or `case <name>`, and indented `message:`,
+  `label at <role>:`, `fix (<applicability>):`, `edit at <role>:` (the replacement quoted), and
+  `help:` lines. In these templates a hole is written `<name>` and braces are literal. A retired
+  code prints `<code>: retired` and its rule. `--json`: one object,
+  `{"code","retired","rule","severity","area","located","holes":[{"name","kind","choices"}],
+  "shapes":[{"case","message","labels":[{"at","text"}],"fix":{"description","applicability",
+  "edits":[{"at","replacement"}]},"help"}]}` on one line, templates as the registry writes them
+  (`{name}` a hole, `{{` and `}}` literal braces), `fix` and `help` absent for a shape without
+  one, and a retired code only `code`, `retired`, `rule`. An unregistered code is exit 2.
 - `stave fmt [PKG_DIR | FILE...] [--check]`: rewrites each source file in the canonical
   layout printed by `stave-syntax`'s round-trip printer. There are no options: the rules are the
   module documentation of `crates/stave-syntax/src/print.rs`, fixed by the golden tests in
@@ -364,7 +389,13 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   IR text at the levels `lowered`, `checked`, and `opt` of [checked-ir.md](checked-ir.md). stage0
   implements every stage.
 - `--diagnostics human|json`: JSON emits one object per line, following
-  `diagnostics.schema.json`.
+  `diagnostics.schema.json`. A diagnostic may add one advisory line (human `help:`, JSON key
+  `help`), which only stage0 prints and no dump holds. E0201 shows the declaration of the fn or
+  method whose call made the mismatched value, takes the mismatched or miscounted arguments, or
+  made the value a pattern takes apart. E0208 shows it for a member of a call's result and for a
+  method that takes no receiver; for `max` / `min` on a scalar it writes the comparison. Built-in
+  methods, variant constructors, and calls through fn values have no declaration to show, and a
+  result bound to a local first is not traced back.
 - `--timings`: per-stage wall time and throughput on stderr, in execution order, by the
   schema stage names; stage0 reports `read lex items parse intern resolve typeck` and, for builds,
   `lower` (mono and lowering fused), `codegen`, `link` (DWARF line tables fused). It also names the compiler

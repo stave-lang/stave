@@ -132,13 +132,15 @@ impl SourceFiles {
     }
 }
 
-/// A span resolved for printing: file path, 1-based line and column (UTF-8 bytes), length.
+/// A span resolved for printing: file path, 1-based line and column (UTF-8 bytes), length, and
+/// the byte offset in the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Location<'a> {
     pub path: &'a str,
     pub line: u32,
     pub col: u32,
     pub len: u32,
+    pub offset: u32,
 }
 
 /// A span that cannot be printed: its file is not in the table, or its offset lies past the end
@@ -171,6 +173,6 @@ impl SourceFiles {
             offset: span.offset,
             len: f.lines.len(),
         })?;
-        Ok(Location { path: &f.path, line, col, len: span.len })
+        Ok(Location { path: &f.path, line, col, len: span.len, offset: span.offset })
     }
 }

@@ -123,6 +123,12 @@ pub fn emit(reg: &Registry) -> String {
                         o.push_str("                }),\n");
                     }
                 }
+                match &s.help {
+                    None => o.push_str("                help: None,\n"),
+                    Some(h) => {
+                        let _ = writeln!(o, "                help: Some({}),", lit(h));
+                    }
+                }
                 o.push_str("            },\n");
             }
             o.push_str("        ],\n");

@@ -1213,6 +1213,13 @@ pub(crate) struct Ck<'a> {
     /// Per call step (the token its target is keyed at: the `(`, or a method's name): its
     /// argument nodes, each passed by value as a copy ([`Ck::value_sizes`]).
     pub call_args: Vec<(u32, Vec<u32>)>,
+    /// Per checked call of a declared fn or method, by its closing `)`: the callee
+    /// ([`Ck::called`]). Read by `help` lines only.
+    pub call_results: FxHashMap<u32, DeclId>,
+    /// The declared fn or method behind the type wanted by the check in progress: the callee
+    /// while its argument count or an argument is checked, the callee whose result a pattern
+    /// takes apart while the pattern is typed. Read by `help` lines only.
+    pub help_callee: Option<DeclId>,
     /// Where a dereference is read in place: the left side of an assignment (a place written),
     /// the initializer of a binding of one name (loaded into the binding's slot).
     pub assign_lhs: Vec<u32>,
@@ -1301,6 +1308,8 @@ fn check_body(w: World<'_>, global: &TypeTable, icx: ItemCx<'_>, j: Job) -> Body
         loop_rows: Vec::new(),
         selects: Vec::new(),
         call_args: Vec::new(),
+        call_results: FxHashMap::default(),
+        help_callee: None,
         assign_lhs: Vec::new(),
         moves: Vec::new(),
         drops: Vec::new(),
@@ -1939,8 +1948,13 @@ impl<'a> Ck<'a> {
         let operand = self.icx.node_text(n).to_string();
         let roles: Vec<(&str, Span)> = why.map(|s| ("expected", s)).into_iter().collect();
         let fix = self.mismatch_fix(got, want);
+        // the call that made the value says more than the one that wants it
+        let help = self.signature_help(self.call_of_expr(n).or(self.help_callee));
         let mut holes =
             vec![("expected", expected.as_str()), ("found", found.as_str()), ("operand", operand.as_str())];
+        if let Some(h) = &help {
+            holes.extend(h.holes());
+        }
         let case = match fix {
             MismatchFix::Cast => None,
             MismatchFix::Marked(op) => {
@@ -2755,7 +2769,12 @@ impl<'a> Ck<'a> {
             (None, None) => ids::ERROR,
         };
         let div = std::mem::take(&mut self.diverges);
+        self.help_callee = match (ty_node, init) {
+            (None, Some(e)) => self.call_of_expr(e),
+            _ => None,
+        };
         let p = self.pattern(pat, t, crate::patterns::Mode::Move);
+        self.help_callee = None;
         crate::patterns::irrefutable(self, pat, &p, t);
         // a value bound whole by one name is made in that binding's slot
         if let Some(e) = init
@@ -2790,7 +2809,12 @@ impl<'a> Ck<'a> {
                 let at = icx.node_span(e);
                 let ty = self.show(t);
                 let insert = Span::new(at.file, at.offset, 0);
-                let d = mk("E0210", None, &[("type", &ty)], at, &[("start", insert)]);
+                // a discarded `Result` hides its error, so that shape has no `exact` fix
+                let result = self.sigs.lang.result;
+                let is_result =
+                    matches!(self.tys.kind(t), TypeKind::Adt { def, .. } if *def == result && !def.is_none());
+                let case = is_result.then_some("result");
+                let d = mk("E0210", case, &[("type", &ty)], at, &[("start", insert)]);
                 self.report(d);
             }
         }

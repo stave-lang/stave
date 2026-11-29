@@ -57,6 +57,7 @@ struct Fake {
     runnable: bool,
     builds: Vec<(String, BuildCommand, Option<Triple>, Vec<String>)>,
     runs: Vec<(String, Option<Triple>, Option<String>)>,
+    run_limits: Vec<Option<std::time::Duration>>,
 }
 
 impl Fake {
@@ -73,11 +74,12 @@ impl Fake {
             runnable: true,
             builds: Vec::new(),
             runs: Vec::new(),
+            run_limits: Vec::new(),
         }
     }
 
     fn ran(mut self, exit: i32, stdout: &str, stderr: &str) -> Fake {
-        self.run = RunOutcome { exit, stdout: stdout.into(), stderr: stderr.into() };
+        self.run = RunOutcome { exit, stdout: stdout.into(), stderr: stderr.into(), timed_out: None };
         self
     }
 }
@@ -94,6 +96,7 @@ impl TestCompiler for Fake {
 
     fn run(&mut self, req: &RunRequest<'_>) -> Result<RunOutcome, String> {
         self.runs.push((req.test.name.clone(), req.target, req.runner.map(str::to_string)));
+        self.run_limits.push(req.timeout);
         Ok(self.run.clone())
     }
 }
@@ -433,6 +436,19 @@ fn golden_stdout_and_exit() {
     let mut fake = Fake::new(1, vec![diag(E, "E0201", Some((f, 6)))]).ran(3, "fib 55\n", "");
     assert_failed(&outcome(f, &mut fake), "compiler exit 1");
     assert!(fake.runs.is_empty());
+}
+
+#[test]
+fn a_run_past_its_limit_fails() {
+    let f = "run_golden.stv";
+    let limit = Some(std::time::Duration::from_secs(5));
+    // The expected status and output: the kill alone fails the test.
+    let mut fake = Fake::new(0, vec![]).ran(3, "fib 55\n", "");
+    fake.run.timed_out = limit;
+    let cfg = Config { timeout: limit, ..config() };
+    let r = run_tests(&[case(f)], &cfg, &mut fake);
+    assert_eq!(r.results[0].outcome, Outcome::Failed(vec!["timed out: killed after 5 s".to_string()]));
+    assert_eq!(fake.run_limits, [limit]);
 }
 
 #[test]

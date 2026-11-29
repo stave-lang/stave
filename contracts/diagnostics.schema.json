@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "stave/diagnostic-stream/v1",
+  "$id": "stave/diagnostic-stream/v2",
   "title": "stave --diagnostics json stream: one object per line on stderr",
   "oneOf": [
     {
@@ -20,7 +20,8 @@
         "kind",
         "code",
         "severity",
-        "message"
+        "message",
+        "case"
       ],
       "additionalProperties": false,
       "properties": {
@@ -42,6 +43,10 @@
         "message": {
           "type": "string",
           "description": "one line, no trailing period"
+        },
+        "case": {
+          "type": "string",
+          "description": "the shape of the code, a case name of diagnostics.toml; empty for the base shape. `stave explain` lists the shapes of a code"
         },
         "primary": {
           "$ref": "#/$defs/span",
@@ -105,6 +110,10 @@
               }
             }
           }
+        },
+        "help": {
+          "type": "string",
+          "description": "advisory and optional, one line: a fix hint or the signature the program has to match; it never replaces `fix`. stage0 only: the `diags` dump leaves it out"
         }
       },
       "allOf": [
@@ -204,7 +213,8 @@
         "file",
         "line",
         "col",
-        "len"
+        "len",
+        "offset"
       ],
       "additionalProperties": false,
       "properties": {
@@ -223,6 +233,11 @@
         "len": {
           "type": "integer",
           "minimum": 0
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "byte offset of the start of the span in the file"
         }
       }
     },

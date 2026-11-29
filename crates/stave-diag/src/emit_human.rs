@@ -6,10 +6,12 @@
 //!   src/a.stv:2:12: `i64` required by this
 //!   fix: convert explicitly: `x as i64` (or `as%`, `as|`, `as?`, `as~` when lossy)
 //!   edit src/a.stv:3:5 (1 byte): "x as i64"
+//!   help: `app.count` is declared `fn count() -> i32`
 //! ```
 //!
-//! A location-less diagnostic starts with `error[EXXXX]: `. Edit replacements are printed as
-//! JSON-style quoted strings, so the output keeps one line per item.
+//! The `help` line is advisory and only some diagnostics have it. A location-less diagnostic
+//! starts with `error[EXXXX]: `. Edit replacements are printed as JSON-style quoted strings, so
+//! the output keeps one line per item.
 
 use std::fmt::Write;
 
@@ -51,6 +53,9 @@ pub fn write_human(out: &mut String, d: &Diagnostic, files: &SourceFiles) -> Res
             push_json_string(out, &e.replacement);
             out.push('\n');
         }
+    }
+    if let Some(h) = d.help() {
+        let _ = writeln!(out, "  help: {h}");
     }
     Ok(())
 }

@@ -77,6 +77,8 @@ pub struct Shape {
     pub message: &'static str,
     pub labels: &'static [LabelTemplate],
     pub fix: Option<FixTemplate>,
+    /// The advisory line; rendered only when every hole it names is given.
+    pub help: Option<&'static str>,
 }
 
 /// One registry entry. A retired entry has no holes and no shapes; its `severity` is a
@@ -144,8 +146,8 @@ pub enum RenderError {
         kind: HoleKind,
         value: String,
     },
-    /// A rendered message, label, or fix description would span several lines (a hole value other
-    /// than `source` with a newline; `source` values are collapsed to one line instead).
+    /// A rendered message, label, fix description, or help would span several lines (a hole value
+    /// other than `source` with a newline; `source` values are collapsed to one line instead).
     NotOneLine {
         code: &'static str,
         hole: &'static str,
@@ -205,14 +207,18 @@ pub struct RenderedFix {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
     pub entry: &'static Entry,
+    /// The shape's case; `""` for the base shape.
+    pub case: &'static str,
     pub message: String,
     pub labels: Vec<RenderedLabel>,
     pub fix: Option<RenderedFix>,
+    pub help: Option<String>,
 }
 
 /// Fills the templates of `code` (shape `case`, `None` for the base) with `holes`
-/// (`(name, value)` pairs). Every hole the shape uses must be given; extra declared holes are
-/// allowed; undeclared ones are an error. Values are checked against their hole kind.
+/// (`(name, value)` pairs). Every hole the message, labels, and fix use must be given; extra
+/// declared holes are allowed; undeclared ones are an error. Values are checked against their hole
+/// kind. A `help` that names a hole not given is left out.
 pub fn render(code: &str, case: Option<&str>, holes: &[(&str, &str)]) -> Result<Rendered, RenderError> {
     let entry = entry(code).ok_or_else(|| RenderError::UnknownCode(code.to_string()))?;
     if entry.retired {
@@ -251,7 +257,20 @@ pub fn render(code: &str, case: Option<&str>, holes: &[(&str, &str)]) -> Result<
                 .collect::<Result<Vec<_>, RenderError>>()?,
         }),
     };
-    Ok(Rendered { entry, message, labels, fix })
+    let help = match shape.help.map(one_line) {
+        None | Some(Err(RenderError::MissingHole { .. })) => None,
+        Some(text) => Some(text?),
+    };
+    Ok(Rendered { entry, case: shape.case, message, labels, fix, help })
+}
+
+/// `template` of `entry` for a reader, outside any diagnostic: each hole as `<name>`, `{{` and
+/// `}}` as the literal braces they stand for.
+pub fn outline(entry: &'static Entry, template: &'static str) -> Result<String, RenderError> {
+    let marks: Vec<String> = entry.holes.iter().map(|h| format!("<{}>", h.name)).collect();
+    let holes: Vec<(&str, &str)> =
+        entry.holes.iter().zip(&marks).map(|(h, m)| (h.name, m.as_str())).collect();
+    expand(entry, template, &holes, false)
 }
 
 fn check_value(code: &'static str, hole: &'static Hole, value: &str) -> Result<(), RenderError> {
