@@ -266,3 +266,38 @@ fn nested_exit(xs: &[u32], k: u32) -> usize {
     }
     return at + n;
 }
+
+// a call through a type path with generic args: named by its callee, a variant constructor stays
+// a value of no lane element type
+enum Opt<T> {
+    Some(T),
+    None,
+}
+
+struct Pick {
+    n: u32,
+}
+
+impl Pick {
+    fn one<T: Copy>(x: T) -> T {
+        return x;
+    }
+}
+
+fn path_turbofish(xs: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = Pick.one::<u32>(xs[i]);
+    }
+}
+
+fn nested_turbofish(xs: &[u32], out: &mut [u32]) {
+    for i in 0..out.len() {
+        out[i] = (xs[i] > 3u32).select(Pick.one::<u32>(xs[i]), xs[i]);
+    }
+}
+
+fn variant_turbofish(xs: &[u32]) {
+    for i in 0..xs.len() {
+        let t = Opt.Some::<u32>(xs[i]);
+    }
+}

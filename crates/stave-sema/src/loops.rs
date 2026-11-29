@@ -300,8 +300,8 @@ fn is_fixed_global(prog: &Program, d: DeclId) -> bool {
 pub(crate) enum RawStep {
     /// `.name` or `.0`: the token after the dot.
     Field(u32),
-    /// `.name(..)`: the name token.
-    Method(u32),
+    /// `.name(..)`: the name token and the call's `(`.
+    Method(u32, u32),
     /// `[..]`: the `[` token.
     Index(u32),
     /// A call, struct literal, `?`, or turbofish step: its first token (the `(`, `.{`, or `?`;
@@ -321,7 +321,7 @@ pub(crate) fn chain_steps(icx: &ItemCx<'_>, mut p: u32, end: u32) -> Vec<RawStep
                 q = if partial { e - 1 } else { e };
             }
             if icx.is(q, Term::LParen) {
-                out.push(RawStep::Method(p + 1));
+                out.push(RawStep::Method(p + 1, q));
                 p = icx.close(q) + 1;
             } else {
                 out.push(if turbofish { RawStep::Other(p + 1) } else { RawStep::Field(p + 1) });
@@ -525,7 +525,7 @@ fn indexed_access<'p>(icx: &ItemCx<'p>, body: &TypedBody, f: u32, views: &[DeclI
             .map(|&s| match s {
                 RawStep::Field(t) => Step::Field(icx.tok_str(t)),
                 RawStep::Index(open) => step_at(open),
-                RawStep::Method(name)
+                RawStep::Method(name, _)
                     if matches!(
                         body.target(name),
                         Some(Target::Method { method: MethodRef::Impl { method, .. }, .. })
@@ -534,7 +534,7 @@ fn indexed_access<'p>(icx: &ItemCx<'p>, body: &TypedBody, f: u32, views: &[DeclI
                 {
                     Step::View
                 }
-                RawStep::Method(_) | RawStep::Other(_) => Step::Other,
+                RawStep::Method(..) | RawStep::Other(_) => Step::Other,
             })
             .collect();
         out.indexed |= classes.contains(&Step::Var);
@@ -621,7 +621,7 @@ fn calls_mut_method(body: &TypedBody, after: &[RawStep]) -> bool {
     for &s in after {
         match s {
             RawStep::Field(_) | RawStep::Index(_) => {}
-            RawStep::Method(name) => {
+            RawStep::Method(name, _) => {
                 return matches!(
                     body.target(name),
                     Some(

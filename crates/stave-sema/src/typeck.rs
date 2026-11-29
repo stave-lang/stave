@@ -268,6 +268,13 @@ impl TypedBody {
         self.callees.binary_search_by_key(&paren, |x| x.0).ok().map(|i| self.callees[i].1)
     }
 
+    /// The target of the call whose `(` is `paren`: the one keyed at the `(` (a fn, a fn value, a
+    /// variant constructor, a type query), else the one keyed at its callee token (a method, a
+    /// built-in method).
+    pub fn call_target(&self, paren: u32) -> Option<&Target> {
+        self.target(paren).or_else(|| self.target(self.callee(paren)?))
+    }
+
     /// The kind of the `for` loop at node `f` (`None`: its source is no source, an error).
     pub fn for_kind(&self, f: u32) -> Option<crate::loops::ForKind> {
         self.for_kinds.binary_search_by_key(&f, |x| x.0).ok().map(|i| self.for_kinds[i].1)
