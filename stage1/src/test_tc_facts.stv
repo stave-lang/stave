@@ -20,7 +20,7 @@ import std.vec;
 
 const NONE: u32 = tc_facts.NONE;
 
-const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Add {\n    fn add(self, rhs: Self) -> Self;\n}\npub trait Display {\n    fn fmt(&self);\n}\nimpl Display for u32 {\n    fn fmt(&self) {}\n}\n";
+const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Add {\n    fn add(self, rhs: Self) -> Self;\n}\npub trait Neg {\n    fn neg(self) -> Self;\n}\npub trait Display {\n    fn fmt(&self);\n}\nimpl Display for u32 {\n    fn fmt(&self) {}\n}\n";
 
 const STRING: &str = "pub struct String { n: usize }\n";
 
@@ -221,7 +221,7 @@ test fn loops() {
     debug.assert(nr != NONE as usize && fx.kind.as_slice()[nr] == tc_facts.T_NEXT && fx.decl.as_slice()[nr] == decl_named(&o, decls.DK_METHOD, "next"), "an iterator's `next` at the `for`");
 }
 
-const OPS: &str = "struct V { x: u32 }\nimpl Copy for V {}\nimpl Add for V {\n    fn add(self, rhs: Self) -> Self { return V.{ x: self.x + rhs.x }; }\n}\ntrait Tr {\n    fn m(&self) -> u32;\n}\nfn gb<T: Tr>(x: &T) -> u32 { return x.m() + Tr.m(x); }\nfn tq(o: Option<u32>) -> Option<u32> {\n    let v = o?;\n    return Option.Some(v);\n}\nfn addv(a: V, b: V) -> V { return a + b; }\n";
+const OPS: &str = "struct V { x: u32 }\nimpl Copy for V {}\nimpl Add for V {\n    fn add(self, rhs: Self) -> Self { return V.{ x: self.x + rhs.x }; }\n}\ntrait Tr {\n    fn m(&self) -> u32;\n}\nfn gb<T: Tr>(x: &T) -> u32 { return x.m() + Tr.m(x); }\nfn tq(o: Option<u32>) -> Option<u32> {\n    let v = o?;\n    return Option.Some(v);\n}\nfn addv(a: V, b: V) -> V { return a + b; }\nimpl Neg for V {\n    fn neg(self) -> Self { return self; }\n}\nstruct G<T> { v: T }\nimpl<T: Copy> Copy for G<T> {}\nimpl<T: Copy> Add for G<T> {\n    fn add(self, rhs: Self) -> Self { return rhs; }\n}\nfn addg(g1: G<u32>, g2: G<u32>) -> G<u32> { return g1 + g2; }\nfn addp<T: Add + Copy>(p1: T, p2: T) -> T { return p1 + p2; }\nfn addc(a: V, b: V) -> V {\n    let mut c = a;\n    c += b;\n    return -c;\n}\n";
 
 test fn operators_traits_try() {
     let (o, mut sg, tc) = check(OPS);
@@ -229,6 +229,19 @@ test fn operators_traits_try() {
     let u32t = u32_t(&mut sg);
     let pr = row(&o, &tc, "a + b", 0, 2);
     debug.assert(pr != NONE as usize && fx.kind.as_slice()[pr] == tc_facts.T_OP && fx.decl.as_slice()[pr] == decl_named(&o, decls.DK_TRAIT, "Add") && fx.idx.as_slice()[pr] == 0, "a user operator: its trait");
+    let vadd = decl_named(&o, decls.DK_METHOD, "add");
+    debug.assert(fx.meth.as_slice()[pr] == vadd && fx.blo.as_slice()[pr] == NONE && fx.adj.as_slice()[pr] == 0, "its impl's method, no bindings, the operands by value");
+    let gr = row(&o, &tc, "g1 + g2", 0, 3);
+    let gm = fx.meth.as_slice()[gr];
+    debug.assert(gm != NONE && gm != vadd && o.ds.kind.as_slice()[gm as usize] == decls.DK_METHOD && o.ds.name.as_slice()[gm as usize] == o.sym("add"), "a generic impl's method");
+    let (gk, gx, _) = fx.binding(gr, 0);
+    debug.assert(gk == types.GA_TYPE && gx == u32t, "the impl's argument as its binding");
+    let ar = row(&o, &tc, "p1 + p2", 0, 3);
+    debug.assert(fx.meth.as_slice()[ar] == decl_named(&o, decls.DK_TRAIT_METHOD, "add") && fx.blo.as_slice()[ar] == NONE, "a generic param: the bound trait's method");
+    let cr = row(&o, &tc, "c += b", 0, 2);
+    debug.assert(fx.kind.as_slice()[cr] == tc_facts.T_OP && fx.meth.as_slice()[cr] == vadd, "a compound assignment: at the `+=`, the impl's method");
+    let nr = row(&o, &tc, "-c;", 0, 0);
+    debug.assert(fx.kind.as_slice()[nr] == tc_facts.T_OP && fx.meth.as_slice()[nr] == decl_named(&o, decls.DK_METHOD, "neg"), "a unary operator: the impl's method");
     let m = decl_named(&o, decls.DK_TRAIT_METHOD, "m");
     let br = row(&o, &tc, "x.m()", 0, 2);
     debug.assert(fx.kind.as_slice()[br] == tc_facts.T_METHOD && fx.decl.as_slice()[br] == m && fx.derefs.as_slice()[br] == 1 && fx.adj.as_slice()[br] == tc_facts.A_AUTOREF, "a bound's method through `&T`");

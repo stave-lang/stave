@@ -91,6 +91,11 @@ pub struct Typeck {
     pub soa_mod: u32,
     // `std.vec.Vec` (NONE without one): the one indexed type that is no array or slice
     pub vec_item: u32,
+    // per operator trait (`traits.OPS` order): its method (NONE: none); the trait impls of
+    // operator traits, sorted, and the method of each the operator calls (`tc_ops.op_methods`)
+    pub op_tm: vec.Vec<u32>,
+    pub op_imp: vec.Vec<u32>,
+    pub op_im: vec.Vec<u32>,
     // the name `old` (NONE: not in the program); the contract clause being checked (`CL_*`), the
     // `old(..)` calls open in it
     pub old_s: u32,

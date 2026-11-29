@@ -6,13 +6,18 @@
 // stage0's: E0206 without an impl, E0422 when the operand is not Copy (a generic param without
 // the operator's bound is stage0's E0901, not reported here). A goal not answered yet leaves the
 // operator unknown for this round (`tc_traits`). An operator through its trait has a target
-// (`tc_facts.T_OP`): the trait and the operand type.
+// (`tc_facts.T_OP`): the trait, the operand type, and the method it calls, as stage0's `Op`: for a
+// generic param the trait's method, else the method of the impl stage0's `find_impl` takes (the
+// first candidate that applies) with the impl's arguments as its bindings.
+import decls;
 import generated.terminals;
 import sigs;
 import tc_facts;
 import tc_rows;
 import tc_traits;
 import ir.types;
+import prims.col;
+import prims.search;
 import std.vec;
 
 const NONE: u32 = tc_rows.NONE;
@@ -80,9 +85,44 @@ impl tc_rows.Typeck {
         }
         if a == tc_traits.A_WAIT || c == tc_traits.A_WAIT { return UNK; }
         if c == tc_traits.A_NO { return self.e0422_operand(sg, e, k, tr, t, tok); }
-        let x = self.fact(tok, tc_facts.T_OP, tr, k as% u32, 0, 0, NONE, t);
+        let (m, b) = if param then (self.op_tm.as_slice()[k], NONE) else self.op_impl(sg, e, tr, t);
+        let x = self.fact(tok, tc_facts.T_OP, tr, k as% u32, 0, 0, b, t);
+        self.fx.set_meth(x, m);
         self.fx.set_val(x, t);
         return t;
+    }
+
+    // The impl method an operator of trait tr on type t (no generic param) calls: of the
+    // candidate impls (in item order) the first that applies, its bindings row the impl's
+    // arguments (NONE: none). NONE twice while an answer is not given (the body is checked
+    // again) or when no impl applies.
+    fn op_impl(&mut self, sg: &mut sigs.Sigs, e: u32, tr: u32, t: u32) -> (u32, u32) {
+        let pos = self.tq.tr.im.trait_pos(tr);
+        if pos == NONE { return (NONE, NONE); }
+        let mut cands = vec.Vec::<u32>.new();
+        self.tq.tr.candidates_at(&sg.cx.tab, pos, t, &mut cands);
+        for j in 0..cands.len() {
+            let i = cands.as_slice()[j];
+            let ap = self.tq.applies(sg, e, i, t);
+            if ap == tc_traits.A_WAIT { return (NONE, NONE); }
+            if ap != tc_traits.A_YES { continue; }
+            let p = search.lower_bound(self.op_imp.as_slice(), i);
+            if p == self.op_imp.len() || self.op_imp.as_slice()[p] != i { return (NONE, NONE); }
+            let b = self.binds.len();
+            let nq = self.tq.qargs.len() / 3;
+            for q in 0..nq {
+                let w = self.tq.qargs.as_slice();
+                let (gk, x, y) = (w[3 * q], w[3 * q + 1], w[3 * q + 2]);
+                if gk == types.GA_ERROR || gk == types.GA_TYPE && (x == ERR || x == NONE) {
+                    self.binds.truncate(b);
+                    return (NONE, NONE);
+                }
+                let v = self.bind_of(gk, x, y);
+                self.binds.push(v);
+            }
+            return (self.op_im.as_slice()[p], if nq == 0 then NONE else b as% u32);
+        }
+        return (NONE, NONE);
     }
 
     // E0422 at operator token tok of trait k (decl tr) whose operand type t implements tr but
@@ -114,4 +154,41 @@ impl tc_rows.Typeck {
         self.dg.x.as_mut_slice()[r] = x;
         return ERR;
     }
+}
+
+// Per operator trait of ops (`traits.OPS` order) its method (NONE: none); the trait impls of those
+// traits in decl order, and per impl its first method named as the trait's (stage0's `user_op`).
+pub fn op_methods(ds: &decls.Decls, ops: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u32>) {
+    let mut tm = col.filled(ops.len(), NONE);
+    for d in 0..ds.decls() {
+        if ds.kind.as_slice()[d] != decls.DK_TRAIT_METHOD { continue; }
+        let k = op_pos(ops, ds.parent.as_slice()[d]);
+        if k != NONE as usize && tm.as_slice()[k] == NONE { tm.as_mut_slice()[k] = d as% u32; }
+    }
+    let mut imp = vec.Vec::<u32>.new();
+    let mut im = vec.Vec::<u32>.new();
+    // an impl's methods follow it in decl order
+    for d in 0..ds.decls() {
+        if ds.kind.as_slice()[d] != decls.DK_METHOD { continue; }
+        let p = ds.parent.as_slice()[d];
+        if p == NONE || ds.kind.as_slice()[p as usize] != decls.DK_IMPL { continue; }
+        let k = op_pos(ops, ds.impl_trait.as_slice()[p as usize]);
+        if k == NONE as usize { continue; }
+        let m = tm.as_slice()[k];
+        if m == NONE || ds.name.as_slice()[d] != ds.name.as_slice()[m as usize] { continue; }
+        let n = imp.len();
+        if n > 0 && imp.as_slice()[n - 1] == p { continue; }
+        imp.push(p);
+        im.push(d as% u32);
+    }
+    return (tm, imp, im);
+}
+
+// The position of trait tr among ops, NONE as usize for none.
+fn op_pos(ops: &[u32], tr: u32) -> usize {
+    if tr == NONE { return NONE as usize; }
+    for k in 0..ops.len() {
+        if ops[k] == tr { return k; }
+    }
+    return NONE as usize;
 }
