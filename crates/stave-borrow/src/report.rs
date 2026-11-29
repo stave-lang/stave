@@ -44,6 +44,7 @@ fn place_key(p: &Place) -> (u32, Vec<(u8, u32, u32)>) {
             Proj::EnumField(v, f) => (1, *f, *v),
             Proj::Index => (2, 0, 0),
             Proj::Column(i) => (3, *i, 0),
+            Proj::Elems => (4, 0, 0),
         })
         .collect();
     (p.local, proj)
@@ -129,6 +130,8 @@ pub fn place_text(body: &Body, tys: &mut Tys<'_>, p: &Place) -> String {
                 let et = tys.field_ty(row, 0, i);
                 ty = tys.ov.intern(TypeKind::Slice { elem: et, align: 0 });
             }
+            // the elements are written as the Vec is: the index after it names one
+            Proj::Elems => ty = tys.elems_ty(ty),
         }
     }
     s

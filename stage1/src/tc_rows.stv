@@ -89,6 +89,8 @@ pub struct Typeck {
     // `std.soa.Soa` (NONE without one), its module
     pub soa: u32,
     pub soa_mod: u32,
+    // `std.vec.Vec` (NONE without one): the one indexed type that is no array or slice
+    pub vec_item: u32,
     // the name `old` (NONE: not in the program); the contract clause being checked (`CL_*`), the
     // `old(..)` calls open in it
     pub old_s: u32,
@@ -241,7 +243,7 @@ pub const C_FN_ARMS_WANTED: u8 = 14;
 pub const C_REF_OPERAND: u8 = 1;
 pub const C_PATTERN: u8 = 2;
 pub const C_PATTERN_STR: u8 = 3;
-// E0206 base case for indexing (`[]`) a value that is no array or slice.
+// E0206 case `index`: `[]` on a value that is no array, slice, or `std.vec.Vec`.
 pub const C_INDEX: u8 = 4;
 // E0206 cases `deref`, `deref-read`, `deref-write`, `deref-accessors`: unary `*` on operand row n
 // of type a that is no reference or pointer; b the type's read accessor, x its write accessor

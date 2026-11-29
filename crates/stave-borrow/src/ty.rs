@@ -559,6 +559,19 @@ impl<'a> Tys<'a> {
         }
     }
 
+    /// The `[T]` of the elements of a `std.vec.Vec<T>` type `t` (`NONE` for a type without a
+    /// first type argument).
+    pub fn elems_ty(&mut self, t: TypeId) -> TypeId {
+        let elem = match self.ov.kind(t) {
+            TypeKind::Adt { args, .. } => match args.first() {
+                Some(GArg::Type(e)) => *e,
+                _ => return TypeId::NONE,
+            },
+            _ => return TypeId::NONE,
+        };
+        self.ov.intern(TypeKind::Slice { elem, align: 0 })
+    }
+
     /// Field `index` of variant `variant` of `t` (struct: variant 0; tuple element; range end).
     pub fn field_ty(&mut self, t: TypeId, variant: u32, index: u32) -> TypeId {
         match self.kind(t) {

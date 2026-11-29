@@ -1,0 +1,168 @@
+//~ STDOUT vec_index.stdout
+// `v[i]` on a `vec.Vec` is a place in the Vec's buffer: reads, writes, `op=`, borrows, and
+// sub-slices reach the element itself. The index operand and the right side may read the Vec
+// and write its elements. A by-value operand is read before a later operand grows the Vec. An
+// assignment drops the old element once, then writes. A zero-sized element type has no storage
+// and still checks its bounds.
+import std.io;
+import std.string;
+import std.vec;
+
+struct D {
+    pub id: u32,
+}
+
+impl Drop for D {
+    fn drop(&mut self) {
+        let id = self.id;
+        io.print(f"drop {id}\n");
+    }
+}
+
+struct Z {}
+
+impl Copy for Z {}
+
+struct Tally {
+    pub counts: vec.Vec<u32>,
+}
+
+impl Tally {
+    fn bump(&mut self, k: usize) {
+        self.counts[k] += 1;
+        self.counts[self.counts.len() - 1] = self.counts[k] + 10;
+    }
+}
+
+fn mk() -> vec.Vec<u32> {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(4);
+    return v;
+}
+
+fn set(r: &mut u32) -> u32 {
+    *r = 70;
+    return 1;
+}
+
+fn grow(v: &mut vec.Vec<u32>) -> u32 {
+    for i in 0u32..4000 { v.push(i); }
+    return 1;
+}
+
+fn two(a: u32, b: u32) -> u32 {
+    return a * 1000 + b;
+}
+
+fn sum(xs: &[u32]) -> u32 {
+    let mut s = 0u32;
+    for x in xs {
+        s = s + *x;
+    }
+    return s;
+}
+
+fn total(v: &vec.Vec<u32>) -> u32 {
+    let mut s = 0u32;
+    for i in 0..v.len() {
+        s = s + v[i];
+    }
+    return s;
+}
+
+fn scalars() {
+    let mut v = vec.Vec::<u32>.new();
+    for i in 0u32..4 {
+        v.push(i);
+    }
+    v[1] = v[1] + 1;
+    v[2] += 5;
+    v[v.len() - 1] = 9;
+    v[v[0] as usize] = 40;
+    v[1] = set(&mut v[2]);
+    let a = v[0];
+    let b = v[1];
+    let c = v[2];
+    let d = v[3];
+    io.print(f"{a} {b} {c} {d}\n");
+    let t = total(&v);
+    let part = sum(&v[1..3]);
+    let incl = sum(&v[0..=1]);
+    let none = v[2..2].len();
+    io.print(f"{t} {part} {incl} {none}\n");
+    let m = &mut v[1..3];
+    m[0] = 100;
+    let e = &mut v[3];
+    *e = *e + 1;
+    let s2 = v[1] + v[3];
+    io.print(f"{s2}\n");
+    let get = fn(i: usize) -> u32 { return v[i]; };
+    let g = get(2);
+    let k = mk()[0];
+    io.print(f"{g} {k}\n");
+    let o = two(v[0], grow(&mut v));
+    let last = v[v.len() - 1];
+    io.print(f"{o} {last}\n");
+}
+
+fn fields() {
+    let mut t = Tally.{ counts: vec.Vec::<u32>.new() };
+    t.counts.push(0);
+    t.counts.push(0);
+    t.counts.push(0);
+    t.bump(1);
+    let x = t.counts[1];
+    let y = t.counts[2];
+    io.print(f"{x} {y}\n");
+}
+
+fn dropped() {
+    let mut ds = vec.Vec::<D>.new();
+    ds.push(D.{ id: 1 });
+    ds.push(D.{ id: 2 });
+    ds[0] = D.{ id: 3 };
+    io.print("assigned\n");
+    let id0 = ds[0].id;
+    ds[1].id = 5;
+    io.print(f"{id0}\n");
+}
+
+fn owned() {
+    let mut names = vec.Vec::<string.String>.new();
+    names.push(string.String.from_str("a"));
+    names.push(string.String.from_str("bc"));
+    names[0] = string.String.from_str("xyz");
+    names[1].push_str("d");
+    let n0 = names[0].len();
+    let n1 = names[1].len();
+    io.print(f"{n0} {n1}\n");
+    let first = &names[0];
+    io.print(f"{first}\n");
+    let mut rows = vec.Vec::<vec.Vec<u32>>.new();
+    rows.push(vec.Vec::<u32>.new());
+    rows.push(vec.Vec::<u32>.new());
+    rows[0].push(3);
+    rows[1].push(rows[0][0] + 1);
+    rows[1][0] += rows[0][0];
+    let r = rows[1][0];
+    io.print(f"{r}\n");
+}
+
+fn zero_sized() {
+    let mut zs = vec.Vec::<Z>.new();
+    zs.push(Z.{});
+    zs.push(Z.{});
+    zs[1] = zs[0];
+    let zl = zs[0..2].len();
+    io.print(f"{zl}\n");
+}
+
+fn main() -> i32 {
+    scalars();
+    fields();
+    dropped();
+    io.print("end\n");
+    owned();
+    zero_sized();
+    return 0;
+}

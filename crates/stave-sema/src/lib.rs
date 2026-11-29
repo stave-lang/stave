@@ -989,7 +989,7 @@ impl Program {
             })
             .collect();
         let soa_module = known::builtin_module(&modules, &packages, &strings, stave_ir::Known::Soa.module());
-        let vec_module = known::builtin_module(&modules, &packages, &strings, "std.vec");
+        let vec_module = known::builtin_module(&modules, &packages, &strings, stave_ir::Known::Vec.module());
         let prims: FxHashMap<Sym, Prim> =
             strings.iter().filter_map(|(s, text)| Prim::from_name(text).map(|p| (s, p))).collect();
         let builtins: FxHashMap<Sym, Builtin> =

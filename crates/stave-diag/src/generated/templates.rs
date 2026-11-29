@@ -1632,7 +1632,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0206",
         severity: Severity::Error,
         area: "types",
-        rule: "operator not defined for type (e.g. `+%` on a float); case `ref-operand`: an operand of reference type; cases `deref`, `deref-read`, `deref-write`, `deref-accessors`: unary `*` on a value that is no reference or raw pointer, the fix naming the type's methods that take `&self` / `&mut self` alone and return a reference; case `pattern`: a literal or const pattern tests `==`, so its type must have `==` (a const of a struct, enum, tuple, or array type); case `pattern-str`: the same for a string literal or `&str` const pattern",
+        rule: "operator not defined for type (e.g. `+%` on a float); case `ref-operand`: an operand of reference type; cases `deref`, `deref-read`, `deref-write`, `deref-accessors`: unary `*` on a value that is no reference or raw pointer, the fix naming the type's methods that take `&self` / `&mut self` alone and return a reference; case `pattern`: a literal or const pattern tests `==`, so its type must have `==` (a const of a struct, enum, tuple, or array type); case `pattern-str`: the same for a string literal or `&str` const pattern; case `index`: `[]` on a type that is no array, slice, or `std.vec.Vec` (through any `&` / `&mut`)",
         retired: false,
         located: true,
         holes: &[
@@ -1703,6 +1703,19 @@ pub(super) static ENTRIES: &[Entry] = &[
                 ],
                 fix: Some(FixTemplate {
                     description: "`{type}` gives a `&mut` from its method `{get_mut}`: `let r = {operand}.{get_mut}();`, then `*r` for every read and write",
+                    applicability: Applicability::Placeholder,
+                    edits: &[],
+                }),
+                help: None,
+            },
+            Shape {
+                case: "index",
+                message: "`[]` is not defined for `{type}`: only arrays, slices, and `vec.Vec` are indexed",
+                labels: &[
+                    LabelTemplate { at: "primary", text: "`[]` on `{type}`" },
+                ],
+                fix: Some(FixTemplate {
+                    description: "index a `[T]` the value gives: `s.as_bytes()[i]` for a `String`, `mem.str_bytes(s)[i]` for a `str`, a column `ps.x[i]` of a `soa.Soa`, `.as_slice()[i]` of another container",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
@@ -2371,7 +2384,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0219",
         severity: Severity::Error,
         area: "types",
-        rule: "the source of a `for` loop is an array or `[T]` that is not a temporary: a local, param, `self`, or `static`; `*e`; an expression whose last step is a field, tuple field, element, sub-slice, or `std.soa` column (of any base, a call result too); such an expression in parentheses: iterate `&a` or `&mut a` (case `mut-binding`: under a `&mut` chunk binding, whose fix is `&mut a`); case `mut-chunk`: a `&mut` chunk binding over an array value (a temporary), which needs a `&mut` source; case `shared-iter`: an iterator behind a `&` reference (`next` takes `&mut self`); case `ref-ref`: a reference to a reference (`&mut &mut It`, `& &[T]`, ..); case `as-slice`: a container with an `as_slice` view (`vec.Vec`, a reference to one), which is no iterator; case `next-shape`: the source type's `next` (a generic type's from its bounds; of two ambiguous ones, when neither fits) is not exactly `fn next(&mut self) -> Option<T>`: another receiver, other params, generic params of its own, or another result (the call itself is then checked as `recv.next()` is: E0704, E0106, E0803, ..); case `not-source`: any other type (a scalar, vector, mask, `str`, tuple, raw pointer, fn value, a range of a non-integer type such as `char`, a reference to one; a struct, enum, or generic type without a `next`), and a range or iterator as a chunk source",
+        rule: "the source of a `for` loop is an array or `[T]` that is not a temporary: a local, param, `self`, or `static`; `*e`; an expression whose last step is a field, tuple field, element, sub-slice, or `std.soa` column (of any base, a call result too); such an expression in parentheses: iterate `&a` or `&mut a` (case `mut-binding`: under a `&mut` chunk binding, whose fix is `&mut a`); case `mut-chunk`: a `&mut` chunk binding over an array value (a temporary), which needs a `&mut` source; case `shared-iter`: an iterator behind a `&` reference (`next` takes `&mut self`); case `ref-ref`: a reference to a reference (`&mut &mut It`, `& &[T]`, ..); case `vec-value`: a `vec.Vec` by value (a reference to one is a source: `&v`, `&mut v`); case `as-slice`: a `&` reference to another container with an `as_slice` view, which is no iterator; case `next-shape`: the source type's `next` (a generic type's from its bounds; of two ambiguous ones, when neither fits) is not exactly `fn next(&mut self) -> Option<T>`: another receiver, other params, generic params of its own, or another result (the call itself is then checked as `recv.next()` is: E0704, E0106, E0803, ..); case `not-source`: any other type (a scalar, vector, mask, `str`, tuple, raw pointer, fn value, a range of a non-integer type such as `char`, a reference to one; a struct, enum, or generic type without a `next`), and a range or iterator as a chunk source",
         retired: false,
         located: true,
         holes: &[
@@ -2479,6 +2492,19 @@ pub(super) static ENTRIES: &[Entry] = &[
                 ],
                 fix: Some(FixTemplate {
                     description: "iterate a `&mut` of the iterator (the loop advances it in place), or the iterator by value (moved into the loop, or copied if it is `Copy`)",
+                    applicability: Applicability::Placeholder,
+                    edits: &[],
+                }),
+                help: None,
+            },
+            Shape {
+                case: "vec-value",
+                message: "`for` cannot iterate the `vec.Vec` `{place}` by value: iterate a reference to it",
+                labels: &[
+                    LabelTemplate { at: "primary", text: "a `vec.Vec`, not a reference to one" },
+                ],
+                fix: Some(FixTemplate {
+                    description: "write `&{place}` (elements bound as `&T`), or `&mut {place}` to change them in place; a value that is a reference already (`r: &vec.Vec<T>`) is iterated as `r`; to move the elements out, `pop()` them in a `loop`",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
@@ -3111,7 +3137,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0501",
         severity: Severity::Error,
         area: "borrow",
-        rule: "borrow conflict (borrow site, conflicting access, later use: the first use after the access, in the order the code runs); case `temporary`: a borrow of a temporary used after the statement that made it (every temporary ends with its statement: a statement, an `if` / `while` condition, a guard, a value-`if` branch, a value-`match` arm, a contract check); `temporary-branch`, `temporary-arm`: the statement is a value-`if` branch or a value-`match` arm; `temporary-clause`: a contract check; `temporary-old`: the operand `e` of an `old(e)`, which ends where it is evaluated, at fn entry; `temporary-loop`: the iterator value of a `for`, which ends with the loop; case `thread`: the later use is by a thread of a `scope`, which runs until the scope is left (also on a path that never leaves it); case `exit-temp`: an exit (`return`, `?`, `break`, `continue`) ends a local of a block inside a statement it leaves, and a temporary of that statement (the holder), dropped after it on the way out, reads a borrow of it in its drop; case `exit-local`: the holder is a local declared before the borrowed one; cases `exit-temp-binding`, `exit-local-binding`: the same, with the borrowed local bound by a `match` arm, `for`, or tail pattern, which binds it where its block begins (it cannot be declared earlier); case `place`: the access changes what a place evaluated before it read to find its target (a reference it dereferences, a Soa whose column it takes), and the place is used after it: the access is in the right side of the place's assignment (`=` or `op=`) or in a later index or range of the place",
+        rule: "borrow conflict (borrow site, conflicting access, later use: the first use after the access, in the order the code runs); case `temporary`: a borrow of a temporary used after the statement that made it (every temporary ends with its statement: a statement, an `if` / `while` condition, a guard, a value-`if` branch, a value-`match` arm, a contract check); `temporary-branch`, `temporary-arm`: the statement is a value-`if` branch or a value-`match` arm; `temporary-clause`: a contract check; `temporary-old`: the operand `e` of an `old(e)`, which ends where it is evaluated, at fn entry; `temporary-loop`: the iterator value of a `for`, which ends with the loop; case `thread`: the later use is by a thread of a `scope`, which runs until the scope is left (also on a path that never leaves it); case `exit-temp`: an exit (`return`, `?`, `break`, `continue`) ends a local of a block inside a statement it leaves, and a temporary of that statement (the holder), dropped after it on the way out, reads a borrow of it in its drop; case `exit-local`: the holder is a local declared before the borrowed one; cases `exit-temp-binding`, `exit-local-binding`: the same, with the borrowed local bound by a `match` arm, `for`, or tail pattern, which binds it where its block begins (it cannot be declared earlier); case `place`: the access changes what a place evaluated before it read to find its target (a reference it dereferences, a Soa whose column it takes, a `vec.Vec` whose element it takes), and the place is used after it: the access is in the right side of the place's assignment (`=` or `op=`) or in a later index or range of the place",
         retired: false,
         located: true,
         holes: &[

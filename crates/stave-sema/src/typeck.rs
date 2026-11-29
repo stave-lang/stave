@@ -100,6 +100,12 @@ pub enum Target {
     Index { derefs: u32 },
     /// Sub-slice `xs[a..b]` / `xs[a..=b]` of an array or slice (after `derefs` auto-derefs).
     Slice { derefs: u32 },
+    /// Element access on a `std.vec.Vec<T>` (after `derefs` auto-derefs): the Vec's `ptr` and
+    /// `len` are read where the step is taken, and the element is one of the `[T]` they name.
+    VecIndex { derefs: u32 },
+    /// Sub-slice `v[a..b]` / `v[a..=b]` of a `std.vec.Vec<T>` (after `derefs` auto-derefs), its
+    /// `ptr` and `len` read as for [`Target::VecIndex`].
+    VecSlice { derefs: u32 },
     /// `old(e)` in an `ensures` clause: the value of `e` at entry
     /// ([`crate::contracts::Contracts::olds`]).
     Old,

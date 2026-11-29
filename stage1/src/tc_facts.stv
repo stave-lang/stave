@@ -136,7 +136,9 @@ pub const FK_SEQ: u8 = 3;
 pub const FK_SEQ_MUT: u8 = 4;
 pub const FK_ITER: u8 = 5;
 pub const FK_ITER_MUT: u8 = 6;
-pub const FK_KIND: u8 = 7;
+pub const FK_VEC_SEQ: u8 = 7;
+pub const FK_VEC_SEQ_MUT: u8 = 8;
+pub const FK_KIND: u8 = 0x0F;
 pub const FK_CHUNK: u8 = 0x80;
 
 // Body flags: checked; a type error of its last check (a row, or a node or pattern binding of
@@ -418,8 +420,9 @@ pub fn ref_depth(tab: &types.Table, ty: u32) -> u32 {
 // The kind of a `for` loop over a source of type src (decided, not the error type) with chunk
 // annotation or not, stage0's `for_source` without its E0219 cases: an array only when value
 // (the source a value no place can be: an array literal or a call's result); an iterator by its
-// `next` (`FK_NONE` here, the caller decides).
-pub fn for_kind(tab: &types.Table, src: u32, chunk: bool, value: bool) -> u8 {
+// `next` (`FK_NONE` here, the caller decides). vec_item: `std.vec.Vec` (NONE without one), a
+// reference to which is a source.
+pub fn for_kind(tab: &types.Table, src: u32, chunk: bool, value: bool, vec_item: u32) -> u8 {
     let tag = tab.tag_of(src);
     let c = if chunk then FK_CHUNK else 0u8;
     if tag == types.TK_RANGE {
@@ -428,7 +431,9 @@ pub fn for_kind(tab: &types.Table, src: u32, chunk: bool, value: bool) -> u8 {
     }
     if tag == types.TK_ARRAY { return if value then FK_ARRAY | c else FK_NONE; }
     if tag != types.TK_REF { return FK_NONE; }
-    let it = tab.tag_of(tab.b_of(src));
+    let inner = tab.b_of(src);
+    let it = tab.tag_of(inner);
     if it == types.TK_ARRAY || it == types.TK_SLICE { return (if tab.a_of(src) == 1 then FK_SEQ_MUT else FK_SEQ) | c; }
+    if it == types.TK_ADT && vec_item != NONE && tab.a_of(inner) == vec_item { return (if tab.a_of(src) == 1 then FK_VEC_SEQ_MUT else FK_VEC_SEQ) | c; }
     return FK_NONE;
 }

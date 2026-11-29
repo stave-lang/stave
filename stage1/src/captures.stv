@@ -24,9 +24,9 @@
 // name or `_`) where its type is not `&mut T` or is one passed as `&T`; the scrutinee of a
 // `match` or of any other `let` whose type holds no `&mut` (a `&mut`, a view, a generic param, or
 // `Self` outside a `&`, a raw pointer, or a fn type); the source of a `for` over a range, an
-// array value, or `&[T]` / `&[T; N]` whose bindings hold no `&mut`. Every other use mutates: an
-// assignment target, the operand of `&mut`, a `&mut self` receiver, a `for` over `&mut` or an
-// iterator, any position not listed.
+// array value, `&[T]`, `&[T; N]`, or `&vec.Vec<T>` whose bindings hold no `&mut`. Every other use
+// mutates: an assignment target, the operand of `&mut`, a `&mut self` receiver, a `for` over
+// `&mut` or an iterator, any position not listed.
 //
 // A body is `known` only when every fact its verdicts read was decided. It is not known for a use
 // whose answer needs a type the checker left `UNK`, a step without a single target row or with a
@@ -722,9 +722,10 @@ impl In {
                 if h == H_UNK { unk = true; }
             }
         }
-        // the loop's kind, as the checker decided it
+        // the loop's kind, as the checker decided it: a kind not listed as reading mutates
         let fk = self.fx.fk.as_slice()[f] & tc_facts.FK_KIND;
-        if fk == tc_facts.FK_SEQ_MUT || fk == tc_facts.FK_ITER || fk == tc_facts.FK_ITER_MUT { return at; }
+        let reads = fk == tc_facts.FK_RANGE || fk == tc_facts.FK_ARRAY || fk == tc_facts.FK_SEQ || fk == tc_facts.FK_VEC_SEQ;
+        if fk != tc_facts.FK_NONE && !reads { return at; }
         if unk || fk == tc_facts.FK_NONE { return V_UNK; }
         return V_READ;
     }

@@ -1515,7 +1515,7 @@ impl tc_rows.Typeck {
         let k = kind(tree, n);
         let last = tree.tok_end.as_slice()[n] - 1;
         let value = (k == K_PRIMARY && tk(t, first_tok(tree, n)) == terminals.T_L_BRACKET) || (k == K_POSTFIX && tk(t, last) == terminals.T_R_PAREN);
-        let mut fk = tc_facts.for_kind(tab, src, chunk, value);
+        let mut fk = tc_facts.for_kind(tab, src, chunk, value, self.vec_item);
         if next {
             fk = if tab.tag_of(src) == types.TK_REF then tc_facts.FK_ITER_MUT else tc_facts.FK_ITER;
         }
@@ -1541,6 +1541,13 @@ impl tc_rows.Typeck {
             let inner = tab.b_of(src);
             let it = tab.tag_of(inner);
             if it == types.TK_ARRAY || it == types.TK_SLICE { return tab.mk_ref(tab.a_of(src) == 1, tab.a_of(inner)); }
+            if it == types.TK_ADT && self.vec_item != NONE && tab.a_of(inner) == self.vec_item {
+                // a reference to a `std.vec.Vec<T>`: its elements, as a reference to its `[T]`
+                let xs = tab.x(inner);
+                if xs.len() != 3 || xs[0] != types.GA_TYPE { return UNK; }
+                let el = xs[1];
+                return tab.mk_ref(tab.a_of(src) == 1, el);
+            }
             iter = (it == types.TK_ADT || it == types.TK_PARAM) && tab.a_of(src) == 1;
         }
         if !iter { return self.err(); }
@@ -1787,6 +1794,8 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
     let res = if md.core_mod == NONE || res_s == NONE then NONE else ds.module_item(md.core_mod, res_s);
     let string_s = modules.lookup(&nm.tab, mem.str_bytes("String"));
     let string = if md.string_mod == NONE || string_s == NONE then NONE else ds.module_item(md.string_mod, string_s);
+    let vec_s = modules.lookup(&nm.tab, mem.str_bytes("Vec"));
+    let vec_item = if md.vec_mod == NONE || vec_s == NONE then NONE else ds.module_item(md.vec_mod, vec_s);
     let (hl_name, hl_m) = tc_rows.headless_impls(ds);
     let mut tc = tc_rows.Typeck.{
         nty: col.filled(n, NONE),
@@ -1812,6 +1821,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         lw: sigs.Lw.new(),
         soa: soa,
         soa_mod: md.soa_mod,
+        vec_item: vec_item,
         old_s: modules.lookup(&nm.tab, mem.str_bytes("old")),
         fmt_s: modules.lookup(&nm.tab, mem.str_bytes("fmt")),
         clause: tc_rows.CL_NONE,

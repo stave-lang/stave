@@ -38,6 +38,7 @@ known_items! {
     UnsafeCell = "std.cell" "UnsafeCell";
     UnsafeCellNew = "std.cell" "UnsafeCell"."new";
     Soa = "std.soa" "Soa";
+    Vec = "std.vec" "Vec";
     AtomicU32New = "std.atomic" "U32"."new";
     AtomicU64New = "std.atomic" "U64"."new";
     AtomicUsizeNew = "std.atomic" "Usize"."new";

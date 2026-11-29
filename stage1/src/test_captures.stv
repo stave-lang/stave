@@ -33,6 +33,11 @@ struct Run {
 }
 
 fn run(main_src: &str) -> Run {
+    return run_with(main_src, "");
+}
+
+// `run` with a std module `vec` of source vec_src (none when empty).
+fn run_with(main_src: &str, vec_src: &str) -> Run {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -40,6 +45,7 @@ fn run(main_src: &str) -> Run {
     k.file(m, "main", main_src);
     k.file(s, "core", CORE);
     k.file(s, "string", "pub struct String { n: usize }\n");
+    if vec_src.len() > 0 { k.file(s, "vec", vec_src); }
     let o = k.run();
     let mut fl = files.FileList.empty();
     fl.pkg_builtin.push(false);
@@ -254,4 +260,22 @@ test fn unknown_nested() {
     debug.assert(!cs.known.as_slice()[lo + 1] && cap(&cs, lo + 1, 0).binding == bz, "inner: a capture of no type");
     debug.assert(!cs.known.as_slice()[lo] && cs.caps.row_len(lo) == 0, "outer: no capture, but it makes inner's loans");
     debug.assert(cs.known.as_slice()[lo + 2], "the sibling stays known");
+}
+
+const VEC: &str = "pub struct Vec<T: view> {\n    ptr: *mut T,\n    len: usize,\n}\n";
+
+const VECS: &str = "import std.vec;\nview struct W {\n    pub r: &mut vec.Vec<u32>,\n}\nfn f(w: W, v: vec.Vec<u32>) {\n    let a = fn() { for _ in w.r {} };\n    let b = fn() -> u32 {\n        let mut s: u32 = 0;\n        for x in &v { s = s + *x; }\n        return s + v[0];\n    };\n}\n";
+
+test fn vec_sources() {
+    let r = run_with(VECS, VEC);
+    let o = &r.o;
+    let cs = &r.cs;
+    let (lo, hi) = cs.bodies(named(o, decls.DK_FN, "f"));
+    debug.assert(hi - lo == 2, "two closure literals in f");
+    // a `for` over a `&mut vec.Vec` mutates its source, also when the binding holds nothing
+    let k0 = cap(cs, lo, 0);
+    debug.assert(shape(cs, lo, 1) && k0.mode == captures.M_MUT && k0.first_mut == tok_at(o, "for _ in w.r", 0, 0), "a: `w.r` mutated at the `for`");
+    // a `for` over `&v` binding `&u32` and an element read only read the Vec
+    let k1 = cap(cs, lo + 1, 0);
+    debug.assert(shape(cs, lo + 1, 1) && k1.mode == captures.M_REF, "b: `v` read");
 }

@@ -640,6 +640,7 @@ fn place(out: &mut String, num: &Num, p: &Place) {
             Proj::EnumField(v, f) => write!(out, ".v{v}:{f}"),
             Proj::Index => write!(out, ".[]"),
             Proj::Column(c) => write!(out, ".c{c}"),
+            Proj::Elems => write!(out, ".e"),
         };
     }
     if let Some(tnum) = &num.tnum

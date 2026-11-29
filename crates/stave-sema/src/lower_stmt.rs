@@ -197,6 +197,7 @@ impl<'a> FnCx<'a> {
                             out.push(r);
                         }
                     }
+                    // an element of a `std.vec.Vec` is in its buffer, never in the root's storage
                     _ => root = None,
                 }
                 p = icx.close(p) + 1;
@@ -636,6 +637,8 @@ impl<'a> FnCx<'a> {
                     | Target::Column { .. }
                     | Target::Index { .. }
                     | Target::Slice { .. }
+                    | Target::VecIndex { .. }
+                    | Target::VecSlice { .. }
                     | Target::Global { .. }
                     | Target::TypeQuery { .. }
                     | Target::Old
@@ -1604,6 +1607,19 @@ impl<'a> FnCx<'a> {
                 let z = self.int(0);
                 self.counted_loop(f, pat, body, us, z, n, false, Some(Seq::Ref(v, pt)));
             }
+            // a reference to a Vec: its `ptr` and `len` are read here, once, and the loop runs
+            // over that slice whatever the body does (the borrow checker holds the Vec)
+            ForKind::VecSeq { mutable } => {
+                if !matches!(self.kind(p.ty), TypeKind::Ref { mutable: m, .. } if m == mutable) {
+                    self.fail(f, "a `for` over a reference to a Vec whose instance type is none");
+                    return;
+                }
+                let Some((s, st)) = self.vec_ref_elems(&p, icx.a(f)) else { return };
+                let us = self.t_usize();
+                let n = self.op1(Op::SliceLen, us, s);
+                let z = self.int(0);
+                self.counted_loop(f, pat, body, us, z, n, false, Some(Seq::Ref(s, st)));
+            }
             // an array value (a place is E0219): the loop's temporary
             ForKind::Array => {
                 let TypeKind::Array { len, elem } = self.kind(p.ty) else {
@@ -1784,6 +1800,11 @@ impl<'a> FnCx<'a> {
                         return;
                     }
                 }
+            }
+            // a reference to a Vec: the `[lane]` its `ptr` and `len` name, read here, once
+            (Some(ForKind::VecSeq { mutable: km }), TypeKind::Ref { mutable, .. }) if km == mutable => {
+                let Some((s, _)) = self.vec_ref_elems(&p, icx.a(f)) else { return };
+                (s, mutable)
             }
             // an array value (a place is E0219, a `&mut` binding over a value too): the loop's
             // temporary, read only

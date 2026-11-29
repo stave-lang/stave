@@ -1,0 +1,17 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at vec_slice_bounds.stv:15:"
+// A sub-slice of a Vec is tested against `len`: a range that ends past it panics `Bounds`, also
+// when the capacity would hold it and when the element type is zero-sized.
+import std.vec;
+
+struct Z {}
+
+impl Copy for Z {}
+
+fn main() -> i32 {
+    let mut zs = vec.Vec::<Z>.new();
+    zs.push(Z.{});
+    let ok = zs[0..1].len();
+    let past = zs[0..=1].len();
+    return 0;
+}

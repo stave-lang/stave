@@ -35,6 +35,8 @@ impl core.Display for AllocError {
     }
 }
 
+// The compiler reads the fields `ptr` and `len` by name: `v[i]` and `v[a..b]` are places in the
+// `len` slots behind `ptr` (contracts/intrinsics.md).
 pub struct Vec<T: view> {
     ptr: *mut T,
     len: usize,

@@ -137,6 +137,10 @@ pub enum Proj {
     /// Column `.0` of a `std.soa.Soa<T>` (field `.0` of T): disjoint from the other columns,
     /// inside the whole value (so a `&mut self` method call conflicts with it).
     Column(u32),
+    /// The elements of a `std.vec.Vec<T>`, a `[T]`: inside the whole value (a `&mut` use, move,
+    /// drop, or assignment of the Vec conflicts with it), in storage the Vec's `ptr` and `len`
+    /// name. Followed by [`Proj::Index`], or borrowed whole by a `for` loop over the Vec.
+    Elems,
 }
 
 /// `local.(field|deref|index)*` with the type of the whole place.
@@ -1076,12 +1080,13 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     /// The prefixes of place `p` that evaluating it reads to find what it names, with their
     /// types: the pointer before each dereference, the Soa before each column (its `ptr`, `len`,
-    /// `cap`). The lowering reads them where it evaluates the step, before the place's later
-    /// operands (stave-sema `lower_expr`: `derefs`, `column_step`), and reaches the place through
-    /// the words read. A field, variant field, or index step is an offset into the storage its
-    /// prefix names and reads nothing (a slice's length is read with the pointer to it); every
-    /// other step reads. A place rooted in a temporary or an immutable `static` lists none: no
-    /// operand can change those.
+    /// `cap`), the Vec before its elements (its `ptr`, `len`). The lowering reads them where it
+    /// evaluates the step, before the place's later operands (stave-sema `lower_expr`: `derefs`,
+    /// `column_step`, `vec_elems`), and reaches the place through the words read. A field,
+    /// variant field, or index step is an offset into the storage its prefix names and reads
+    /// nothing (a slice's length is read with the pointer to it); every other step reads. A
+    /// place rooted in a temporary or an immutable `static` lists none: no operand can change
+    /// those.
     fn resolved_prefixes(&mut self, p: &Place) -> Vec<Place> {
         let Some(root) = self.body.locals.get(p.local as usize) else { return Vec::new() };
         if root.temp && !(root.static_item && !root.static_root) {
@@ -1117,6 +1122,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let et = self.tys.field_ty(row, 0, c);
                 self.tys.ov.intern(TypeKind::Slice { elem: et, align: 0 })
             }
+            Proj::Elems => self.tys.elems_ty(t),
         }
     }
 
@@ -1124,8 +1130,9 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// until [`Self::release_resolved`]: a `&` loan of each prefix, marked [`Loan::resolved`], in
     /// a temporary of node `n`. In between, an access that changes a prefix's own bytes (a write,
     /// `&mut`, move, or drop of it or of a place holding it) is E0501 case `place`; an access
-    /// through its dereferences and columns is not. The loans are made where the lowering reads
-    /// the prefixes, so a `&mut` of one that is live there and used later conflicts too.
+    /// through its dereferences, columns, and Vec elements is not. The loans are made where the
+    /// lowering reads the prefixes, so a `&mut` of one that is live there and used later
+    /// conflicts too.
     fn hold_resolved(&mut self, p: &Place, span: Span, n: u32) -> Vec<Place> {
         if !self.open() {
             return Vec::new();
@@ -1262,8 +1269,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let l = self.body.locals.get(p.local as usize)?;
         let (capture, guard, stat, lty) = (l.capture, l.guard, l.static_root, l.ty);
         let from = usize::from(self.owned_elem(p));
-        let behind =
-            p.proj[from..].iter().any(|x| matches!(x, Proj::Deref(_) | Proj::Index | Proj::Column(_)));
+        let behind = p.proj[from..].iter().any(|x| !matches!(x, Proj::Field(_) | Proj::EnumField(..)));
         if stat {
             Some(MoveOut::Static)
         } else if let Some(c) = capture.filter(|_| !behind) {
@@ -2136,14 +2142,18 @@ impl<'a, 'b> Builder<'a, 'b> {
             // of the referent to its end (every iteration and the tail), whatever the body then
             // does to the place it was read from. The hold is `&mut` when the loop writes
             // through it (an element loop over a `&mut` source, `&mut` chunks); a loop that only
-            // reads a `&mut` source holds a `&`.
-            Some(ForKind::Seq { mutable }) => {
+            // reads a `&mut` source holds a `&`. Of a reference to a Vec the loop holds the
+            // elements, whose `ptr` and `len` the head read: the Vec they are inside stays
+            // as read to the loop's end.
+            Some(kind @ (ForKind::Seq { mutable } | ForKind::VecSeq { mutable })) => {
                 let Some(p) = self.place_of(iv, iter) else { return };
                 let k = if mutable { DerefKind::Mut } else { DerefKind::Shared };
                 let inner = self.tys.deref(p.ty).map_or(TypeId::NONE, |x| x.0);
                 let span = self.span(iter);
                 let writes = mutable && (!chunk || chunk_mut);
-                let (rv, _) = self.borrow(p.with(Proj::Deref(k), inner), writes, false, span, iter);
+                let seq = p.with(Proj::Deref(k), inner);
+                let seq = self.elems_step(seq, matches!(kind, ForKind::VecSeq { .. }));
+                let (rv, _) = self.borrow(seq, writes, false, span, iter);
                 let V::P(h) = rv else { return };
                 Src::Elems(h, Some(if writes { DerefKind::Mut } else { DerefKind::Shared }))
             }
@@ -3904,18 +3914,37 @@ impl<'a, 'b> Builder<'a, 'b> {
         V::P(p.with(Proj::Field(index), ft))
     }
 
+    /// `p`, a `std.vec.Vec<T>` place when `vec`, stepped to its elements; any other `p` as is.
+    fn elems_step(&mut self, p: Place, vec: bool) -> Place {
+        if !vec {
+            return p;
+        }
+        let st = self.tys.elems_ty(p.ty);
+        p.with(Proj::Elems, st)
+    }
+
     fn index_step(&mut self, base: V, ie: Option<u32>, tok: u32, n: u32) -> V {
-        let (derefs, slice) = match self.tb.target(tok) {
-            Some(Target::Index { derefs }) => (*derefs, false),
-            Some(Target::Slice { derefs }) => (*derefs, true),
-            _ => (0, false),
+        // the type checker's answer, read once: which kind of step this `[` is (the lowering
+        // reads the same one). A step without one would be taken as a plain index, with no
+        // dereference and no Vec read to hold: the body is not checked.
+        let (derefs, slice, vec) = match self.tb.target(tok) {
+            Some(Target::Index { derefs }) => (*derefs, false, false),
+            Some(Target::Slice { derefs }) => (*derefs, true, false),
+            Some(Target::VecIndex { derefs }) => (*derefs, false, true),
+            Some(Target::VecSlice { derefs }) => (*derefs, true, true),
+            _ => {
+                self.body.internal.get_or_insert("an index step without a target");
+                (0, false, false)
+            }
         };
         let Some(p) = self.place_of(base, n) else { return V::Never };
-        // the base, its dereferences applied, is evaluated before the index or range: what it
-        // read to find its target stays as read until the step is taken
+        // the base, its dereferences applied, is evaluated before the index or range (of a Vec:
+        // its `ptr` and `len` are read too): what it read to find its target stays as read
+        // until the step is taken
         let holds = match ie {
             Some(ie) if self.may_write(ie) => {
                 let dp = self.apply_derefs(p.clone(), derefs);
+                let dp = self.elems_step(dp, vec);
                 let icx = self.icx;
                 let span = icx.range_span(icx.a(n), tok.saturating_sub(1));
                 self.hold_resolved(&dp, span, n)
@@ -3931,6 +3960,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let at = self.icx.tok_span(self.icx.close(tok));
         self.release_resolved(holds, at);
         let p = self.apply_derefs(p, derefs);
+        let p = self.elems_step(p, vec);
         let et = self.tys.elem(p.ty);
         // a sub-slice is any element (no range reasoning), typed as the slice: never Copy
         let t = if slice { self.tys.ov.intern(TypeKind::Slice { elem: et, align: 0 }) } else { et };

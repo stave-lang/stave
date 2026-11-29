@@ -1467,19 +1467,88 @@ impl<'a> FnCx<'a> {
         }
     }
 
+    /// The element type of a `std.vec.Vec<T>` instance and its `ptr`, `len` fields (index,
+    /// type).
+    fn vec_parts(&mut self, t: Ty) -> Option<(Ty, [(u32, Ty); 2])> {
+        let TypeKind::Adt { def, args } = self.kind(t) else { return None };
+        if def.is_none() || def != self.g.sigs.lang.vec {
+            return None;
+        }
+        let Some(GArg::Type(elem)) = args.first().copied() else { return None };
+        let names: Vec<crate::ids::Sym> =
+            self.g.sigs.adt(def)?.variants.first()?.fields.iter().map(|f| f.name).collect();
+        let tys = self.adt_fields(t)?.into_iter().next()?;
+        let mut out = [(0u32, TypeId::NONE); 2];
+        for (k, want) in ["ptr", "len"].into_iter().enumerate() {
+            let s = self.g.prog.strings.lookup(want)?;
+            let i = names.iter().position(|&n| n == s)?;
+            out[k] = (i as u32, *tys.get(i)?);
+        }
+        Some((elem, out))
+    }
+
+    /// The elements of a `std.vec.Vec<T>` place: the `[T]` place of the first `len` slots
+    /// behind `ptr` (std/vec.stv), writable when the Vec place is. `ptr` and `len` are read
+    /// here, as a dereference's pointer is ([`Self::derefs`]): before the index or range
+    /// operands of the step, which the borrow checker keeps from changing the Vec.
+    fn vec_elems(&mut self, p: Place, tok: u32) -> Option<Place> {
+        let Some((elem, [ptr, len])) = self.vec_parts(p.ty) else {
+            let _ = self.fail_at(Some(tok), "element of a non-Vec value");
+            return None;
+        };
+        let mut vals = Vec::with_capacity(2);
+        for (i, t) in [ptr, len] {
+            let mut q = p.clone();
+            q.proj.push(Proj::Field(i, t));
+            q.ty = t;
+            vals.push(self.peek(&q)?);
+        }
+        let mutable = match &p.base {
+            Base::Mem(_, t) => self.pointee(*t).is_none_or(|x| x.1),
+            _ => true,
+        };
+        // `ptr` is a `*mut T`: behind a `&` the elements are reached through a `*const T`
+        let ept = self.t_ptr(mutable, elem);
+        let ep = if ept == ptr.1 { vals[0] } else { self.op1(Op::Cast(CastKind::Exact), ept, vals[0]) };
+        let st = self.tys.intern(TypeKind::Slice { elem, align: 0 });
+        let srt = self.t_ref(mutable, st);
+        let s = self.op2(Op::SliceMake, srt, ep, vals[1]);
+        Some(Place { base: Base::Mem(s, srt), proj: Vec::new(), ty: st, root: None })
+    }
+
+    /// The elements of the `std.vec.Vec<T>` behind reference place `p` (a `&Vec<T>` or
+    /// `&mut Vec<T>`), as a slice reference and its type: what a `for` loop over the reference
+    /// iterates. The reference, then the Vec's `ptr` and `len`, are read here, once.
+    pub(crate) fn vec_ref_elems(&mut self, p: &Place, tok: u32) -> Option<(Operand, Ty)> {
+        let v = self.peek(p)?;
+        let vp = self.deref(v, p.ty);
+        let q = self.vec_elems(vp, tok)?;
+        match q.base {
+            Base::Mem(s, st) => Some((s, st)),
+            _ => None,
+        }
+    }
+
     fn index_step(&mut self, base: E, ie: Option<u32>, tok: u32, rk: Made) -> E {
-        let derefs = match self.target(tok) {
-            Some(Target::Index { derefs }) => *derefs,
-            Some(Target::Slice { derefs }) => {
-                let d = *derefs;
-                return self.slice_step(base, ie, tok, d, rk);
-            }
+        // the type checker's answer, read once: which kind of step this `[` is
+        let (derefs, vec, slice) = match self.target(tok) {
+            Some(Target::Index { derefs }) => (*derefs, false, false),
+            Some(Target::Slice { derefs }) => (*derefs, false, true),
+            Some(Target::VecIndex { derefs }) => (*derefs, true, false),
+            Some(Target::VecSlice { derefs }) => (*derefs, true, true),
             _ => return self.fail_at(Some(tok), "index without a target"),
         };
+        if slice {
+            return self.slice_step(base, ie, tok, derefs, vec, rk);
+        }
         let Some(ie) = ie else { return self.fail_at(Some(tok), "index") };
         let Some(p) = self.place_of(base) else { return E::Never };
         let p = self.own_temp(p, rk);
         let Some(mut p) = self.derefs(p, derefs) else { return E::Never };
+        if vec {
+            let Some(q) = self.vec_elems(p, tok) else { return E::Never };
+            p = q;
+        }
         let us = self.t_usize();
         let Some(i) = self.val(ie, Some(us)) else { return E::Never };
         let (et, len) = match self.kind(p.ty) {
@@ -1503,11 +1572,15 @@ impl<'a> FnCx<'a> {
     /// overflow) and `a <= end`, each a branch to `panic.bounds`. Constant operands are tested
     /// here: a range out of a constant length is an unconditional `panic.bounds`, and the code
     /// after it takes the empty slice at the start ([`FnCx::after_trap`]).
-    fn slice_step(&mut self, base: E, ie: Option<u32>, tok: u32, derefs: u32, rk: Made) -> E {
+    fn slice_step(&mut self, base: E, ie: Option<u32>, tok: u32, derefs: u32, vec: bool, rk: Made) -> E {
         let Some(ie) = ie else { return self.fail_at(Some(tok), "slice") };
         let Some(p) = self.place_of(base) else { return E::Never };
         let p = self.own_temp(p, rk);
-        let Some(p) = self.derefs(p, derefs) else { return E::Never };
+        let Some(mut p) = self.derefs(p, derefs) else { return E::Never };
+        if vec {
+            let Some(q) = self.vec_elems(p, tok) else { return E::Never };
+            p = q;
+        }
         let rt = self.nty(ie);
         let inclusive = matches!(self.kind(rt), TypeKind::Range { inclusive: true, .. });
         if self.icx.kind(ie) != Some(NodeKind::RangeExpr) {

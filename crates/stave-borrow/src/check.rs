@@ -250,14 +250,14 @@ pub fn places_conflict(p: &Place, q: &Place, kind: Access) -> bool {
     }
 }
 
-/// Whether place `p` lies below place `q` past a dereference or a column: it names storage `q`
-/// points to, not bytes of `q` itself, so no access of `p` changes the pointer, or the Soa's
-/// `ptr`, `len`, `cap`, that `q` holds.
+/// Whether place `p` lies below place `q` past a dereference, a column, or the elements of a
+/// Vec: it names storage `q` points to, not bytes of `q` itself, so no access of `p` changes
+/// the pointer, or the `ptr`, `len`, `cap` of the Soa or Vec, that `q` holds.
 pub fn behind(p: &Place, q: &Place) -> bool {
     p.local == q.local
         && p.proj.len() > q.proj.len()
         && p.proj[..q.proj.len()] == q.proj[..]
-        && p.proj[q.proj.len()..].iter().any(|x| matches!(x, Proj::Deref(_) | Proj::Column(_)))
+        && p.proj[q.proj.len()..].iter().any(|x| matches!(x, Proj::Deref(_) | Proj::Column(_) | Proj::Elems))
 }
 
 /// Whether an access that conflicts with a live loan is the end of a temporary (its drop or

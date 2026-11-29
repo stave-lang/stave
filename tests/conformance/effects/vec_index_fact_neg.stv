@@ -1,0 +1,19 @@
+//~ CHECK-ONLY
+// The mirror of `vec_index_fact_ok.stv`: behind `&mut` the `len` the loop head read is not known
+// to be the one the index reads, and an index no test covers is checked: the check stays and
+// the fn can trap (E1401).
+import std.vec;
+
+fn total_mut(v: &mut vec.Vec<u32>) -> u32 without(trap) { //~ ERROR E1401
+    let mut s = 0u32;
+    for i in 0..v.len() {
+        s = s +% v[i];
+    }
+    return s;
+}
+
+fn first(v: &vec.Vec<u32>) -> u32 without(trap) { //~ ERROR E1401
+    return v[0];
+}
+
+fn main() {}
