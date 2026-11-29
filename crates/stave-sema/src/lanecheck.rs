@@ -584,8 +584,8 @@ impl Ck<'_, '_> {
                     return None;
                 }
                 let steps = chain_steps(icx, icx.primary_end(prim) + 1, icx.postfix_end(r));
-                let [RawStep::Method(t)] = *steps.as_slice() else { return None };
-                let o = match self.body.target(t) {
+                let [RawStep::Method(_, open)] = *steps.as_slice() else { return None };
+                let o = match self.body.call_target(open) {
                     Some(Target::Builtin { name: "min", .. }) => FoldOp::Min,
                     Some(Target::Builtin { name: "max", .. }) => FoldOp::Max,
                     _ => return None,
@@ -769,12 +769,12 @@ impl Ck<'_, '_> {
         let (mut field, mut gathered) = (false, false);
         for &step in steps.iter().skip(src.map_or(0, |k| k + 1)) {
             let next = match (st, step) {
-                (St::Elem, RawStep::Method(t)) => self.elem_method(t),
+                (St::Elem, RawStep::Method(t, open)) => self.elem_method(t, open),
                 (St::Elem, s) => {
                     self.flag(Reason::ElementType, step_tok(s), String::new());
                     None
                 }
-                (St::Value, RawStep::Method(t)) => self.scalar_method(t),
+                (St::Value, RawStep::Method(t, open)) => self.scalar_method(t, open),
                 (St::Value | St::Other, s) => {
                     self.flag(Reason::Type, step_tok(s), String::new());
                     None
@@ -787,14 +787,14 @@ impl Ck<'_, '_> {
                     field = true;
                     Some(St::Place)
                 }
-                (St::Place, RawStep::Method(t)) => self.place_method(t),
+                (St::Place, RawStep::Method(t, open)) => self.place_method(t, open),
                 (St::Place, RawStep::Index(open)) => {
                     gathered = true;
                     self.gather(n, open, write)
                 }
                 (St::Path, RawStep::Field(_)) => Some(St::Path),
-                (St::Path, RawStep::Method(t)) => {
-                    self.call_step(t);
+                (St::Path, RawStep::Method(t, open)) => {
+                    self.call_step(t, open);
                     None
                 }
                 (St::Place | St::Path, RawStep::Other(t)) => {
@@ -828,9 +828,9 @@ impl Ck<'_, '_> {
         }
     }
 
-    /// A method of a source element.
-    fn elem_method(&mut self, t: u32) -> Option<St> {
-        match self.body.target(t) {
+    /// A method of a source element: name token `t`, call `(` at `open`.
+    fn elem_method(&mut self, t: u32, open: u32) -> Option<St> {
+        match self.body.call_target(open) {
             Some(Target::Builtin { name, recv, .. }) => {
                 if !self.lane(*recv) {
                     self.flag(Reason::ElementType, t, String::new());
@@ -856,7 +856,7 @@ impl Ck<'_, '_> {
                     _ => false,
                 };
                 if on_scalar {
-                    let d = self.callee(t);
+                    let d = self.callee(open);
                     self.flag(Reason::Call, t, d);
                 } else {
                     self.flag(Reason::ElementType, t, String::new());
@@ -867,19 +867,19 @@ impl Ck<'_, '_> {
     }
 
     /// A method of a lane value.
-    fn scalar_method(&mut self, t: u32) -> Option<St> {
-        if matches!(self.body.target(t), Some(Target::Builtin { name, .. }) if SCALAR_METHODS.contains(name))
+    fn scalar_method(&mut self, t: u32, open: u32) -> Option<St> {
+        if matches!(self.body.call_target(open), Some(Target::Builtin { name, .. }) if SCALAR_METHODS.contains(name))
         {
             return Some(St::Value);
         }
-        let d = self.callee(t);
+        let d = self.callee(open);
         self.flag(Reason::Call, t, d);
         None
     }
 
     /// A method of a uniform place: `len` of a slice or array; else a call.
-    fn place_method(&mut self, t: u32) -> Option<St> {
-        match self.body.target(t) {
+    fn place_method(&mut self, t: u32, open: u32) -> Option<St> {
+        match self.body.call_target(open) {
             Some(Target::Builtin { name: "len", recv, .. })
                 if !recv.is_none()
                     && matches!(
@@ -895,7 +895,7 @@ impl Ck<'_, '_> {
                 self.flag(Reason::Push, t, String::new());
             }
             _ => {
-                let d = self.callee(t);
+                let d = self.callee(open);
                 self.flag(Reason::Call, t, d);
             }
         }
@@ -910,8 +910,8 @@ impl Ck<'_, '_> {
                 self.flag(Reason::Type, open, String::new());
                 return None;
             }
-            _ => {
-                let d = self.callee(open);
+            t => {
+                let d = self.target_name(t).unwrap_or_else(|| self.icx.tok_str(open).to_string());
                 self.flag(Reason::Call, open, d);
                 return None;
             }
@@ -957,12 +957,12 @@ impl Ck<'_, '_> {
         ((plus || minus) && is_var(x) && uniform(y)) || (plus && uniform(x) && is_var(y))
     }
 
-    /// A method step of a module or type path.
-    fn call_step(&mut self, t: u32) {
-        if matches!(self.call_target(t), Some(Target::Variant { .. })) {
+    /// A call step of a module or type path: flagged at `t`, its `(` at `open`.
+    fn call_step(&mut self, t: u32, open: u32) {
+        if matches!(self.body.call_target(open), Some(Target::Variant { .. })) {
             self.flag(Reason::Type, t, String::new());
         } else {
-            let d = self.callee(t);
+            let d = self.callee(open);
             self.flag(Reason::Call, t, d);
         }
     }
@@ -973,41 +973,37 @@ impl Ck<'_, '_> {
         if icx.is(t, Term::Question) {
             self.flag(Reason::Return, t, String::new());
         } else if icx.is(t, Term::LParen) {
-            self.call_step(t);
+            self.call_step(t, t);
         } else {
             self.flag(Reason::Type, t, String::new());
         }
     }
 
-    /// The callee at step token `t`: a fn's or method's checked-IR path, a built-in's name, else
-    /// the name the source writes.
-    fn callee(&self, t: u32) -> String {
-        let (prog, sigs) = (self.icx.prog, &self.tc.sigs);
-        match self.call_target(t) {
-            Some(
-                Target::Fn { decl, .. }
-                | Target::Intrinsic { decl }
-                | Target::TraitMethod { method: decl, .. }
-                | Target::Method {
-                    method: MethodRef::Impl { method: decl, .. } | MethodRef::Bound { method: decl, .. },
-                    ..
-                },
-            ) => crate::lower::fn_path(prog, sigs, *decl),
-            Some(Target::Method { method: MethodRef::Builtin(b), .. }) => b.name.to_string(),
-            Some(Target::Builtin { name, .. }) => name.to_string(),
-            Some(Target::TypeQuery { op, .. } | Target::SoaRow { op, .. }) => op.name().to_string(),
-            Some(Target::FenceStream) => "fence_stream".to_string(),
-            _ if self.icx.is(t, Term::LParen) && t > 0 => self.icx.tok_str(t - 1).to_string(),
-            _ => self.icx.tok_str(t).to_string(),
-        }
+    /// The callee of the call whose `(` is `open`: its target's name, else the callee token's
+    /// text, else nothing (still a call).
+    fn callee(&self, open: u32) -> String {
+        self.target_name(self.body.call_target(open))
+            .or_else(|| Some(self.icx.tok_str(self.body.callee(open)?).to_string()))
+            .unwrap_or_default()
     }
 
-    /// The target of the call at step token `t`; a path step's call (a fn, a variant
-    /// constructor) is recorded at the `(` after its name.
-    fn call_target(&self, t: u32) -> Option<&Target> {
-        self.body.target(t).or_else(|| {
-            let open = t + 1;
-            if self.icx.is(open, Term::LParen) { self.body.target(open) } else { None }
+    /// The name of target `t` when it is a fn, method, or built-in: a fn's or method's
+    /// checked-IR path, a built-in's name.
+    fn target_name(&self, t: Option<&Target>) -> Option<String> {
+        let (prog, sigs) = (self.icx.prog, &self.tc.sigs);
+        Some(match t? {
+            Target::Fn { decl, .. }
+            | Target::Intrinsic { decl }
+            | Target::TraitMethod { method: decl, .. }
+            | Target::Method {
+                method: MethodRef::Impl { method: decl, .. } | MethodRef::Bound { method: decl, .. },
+                ..
+            } => crate::lower::fn_path(prog, sigs, *decl),
+            Target::Method { method: MethodRef::Builtin(b), .. } => b.name.to_string(),
+            Target::Builtin { name, .. } => name.to_string(),
+            Target::TypeQuery { op, .. } | Target::SoaRow { op, .. } => op.name().to_string(),
+            Target::FenceStream => "fence_stream".to_string(),
+            _ => return None,
         })
     }
 }
@@ -1015,7 +1011,7 @@ impl Ck<'_, '_> {
 /// The token of a chain step.
 fn step_tok(s: RawStep) -> u32 {
     match s {
-        RawStep::Field(t) | RawStep::Method(t) | RawStep::Index(t) | RawStep::Other(t) => t,
+        RawStep::Field(t) | RawStep::Method(t, _) | RawStep::Index(t) | RawStep::Other(t) => t,
     }
 }
 
