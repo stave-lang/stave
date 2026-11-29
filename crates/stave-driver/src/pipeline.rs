@@ -574,7 +574,7 @@ fn run_stages(root: &Path, lib: &Library, opts: &Options) -> Output {
     let bc = stave_borrow::check(
         &program,
         &tc,
-        stave_borrow::Options { dump: opts.borrow_dump, mir: opts.mir_dump },
+        stave_borrow::Options { dump: opts.borrow_dump, mir: opts.mir_dump, ..Default::default() },
     );
     timings.push(timing(Stage::Borrowck, ms(t0.elapsed()), bc.checked));
     prof::part(".cfg-cpu", bc.phases[0]);
@@ -752,7 +752,7 @@ fn unchecked_failure(
         return Some(Failure::Internal {
             stage: Stage::Borrowck,
             message: format!(
-                "the borrow checker disagrees with the stages before it on `{}` ({why})",
+                "the borrow checker failed on `{}` ({why})",
                 path(d)
             ),
         });
@@ -821,8 +821,7 @@ mod tests {
         assert!(matches!(&f, Failure::Internal { stage: Stage::Borrowck, .. }));
         assert_eq!(
             f.to_string(),
-            "borrowck failed: the borrow checker disagrees with the stages before it on `pkg.f8` \
-             (a capture held by `&` is mutated)"
+            "borrowck failed: the borrow checker failed on `pkg.f8` (a capture held by `&` is mutated)"
         );
     }
 

@@ -10,7 +10,7 @@ use stave_sema::{BindingRef, Config, DeclId, DeclKind, Program, Res, Target, Typ
 
 /// `through_const` reads a field through a binding of a pattern over a field of a const;
 /// `moved` and `hole` read locals (`hole` in an f-string); `module_hole` names a const of another
-/// module in an f-string.
+/// module in an f-string; `joined` reaches its fixpoint in its second round.
 const SRC: &str = "import std.fmt;
 
 struct Inner { x: u32 }
@@ -48,6 +48,14 @@ fn hole(s: Inner) -> usize {
 fn module_hole() -> usize {
     let m = f\"{fmt.TEXT_CAP}\";
     return m.len();
+}
+
+fn joined(a: &u32, b: &u32, k: bool) -> u32 {
+    let mut r = a;
+    if k {
+        r = b;
+    }
+    return *r;
 }
 
 fn main() -> i32 { return 0; }
@@ -192,4 +200,18 @@ fn a_hole_naming_a_const_through_its_module_is_checked() {
     let d = root_fn(&p, "module_hole");
     let bc = stave_borrow::check(&p, &tc, Options::default());
     assert!(!bc.internal.iter().any(|(at, _)| *at == d), "{:?}", bc.internal);
+}
+
+/// A body whose origin sets reach no fixpoint within the round bound is internal, never checked
+/// with the sets of its last round: `joined` still changes an entry state in its first round.
+#[test]
+fn no_fixpoint_within_the_round_bound_is_internal() {
+    let (p, tc) = load();
+    let d = root_fn(&p, "joined");
+    let bc = stave_borrow::check(&p, &tc, Options { max_rounds: Some(1), ..Options::default() });
+    assert!(bc.internal.contains(&(d, stave_borrow::NO_FIXPOINT)), "{:?}", bc.internal);
+    let bc = stave_borrow::check(&p, &tc, Options { max_rounds: Some(2), ..Options::default() });
+    assert!(bc.internal.iter().all(|x| x.0 != d), "{:?}", bc.internal);
+    let bc = stave_borrow::check(&p, &tc, Options::default());
+    assert!(bc.internal.is_empty(), "{:?}", bc.internal);
 }

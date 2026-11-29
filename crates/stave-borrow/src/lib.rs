@@ -67,8 +67,9 @@ pub struct Borrowck {
     pub skipped: u64,
     /// Bodies the builder could not model (nothing reported for them), with the reason.
     pub unsupported: Vec<(stave_sema::DeclId, &'static str)>,
-    /// Bodies not checked because the builder found it disagrees with stave-sema (a compiler
-    /// bug), with the reason.
+    /// Bodies not checked because the builder found it disagrees with stave-sema, or because
+    /// their origin sets reached no fixpoint within the round bound (a compiler bug), with the
+    /// reason.
     pub internal: Vec<(stave_sema::DeclId, &'static str)>,
     /// The largest number of dataflow rounds of one body.
     pub max_rounds: u32,
@@ -103,7 +104,13 @@ pub struct Options {
     pub dump: bool,
     /// Collect the `mir` dump.
     pub mir: bool,
+    /// The dataflow rounds a body may take before it fails as internal; `None`:
+    /// [`loans::MAX_ROUNDS`]. Lower only in tests.
+    pub max_rounds: Option<u32>,
 }
+
+/// The reason of a body whose origin sets reached no fixpoint within the round bound.
+pub const NO_FIXPOINT: &str = "the origin sets reach no fixpoint within the round bound";
 
 #[derive(Default)]
 struct One {
@@ -298,18 +305,35 @@ fn schedule_of(body: &cfg::Body) -> stave_sema::drops::Schedule {
 }
 
 /// Checks `root` and then the bodies nested in it, each before the ones nested in it, in order.
+/// A body whose dataflow reaches no fixpoint makes the fn internal: nothing more is checked.
 fn check_tree(root: &cfg::Body, tys: &mut ty::Tys<'_>, opts: Options, item: u32, one: &mut One) {
     let mut todo: Vec<&cfg::Body> = vec![root];
     while let Some(body) = todo.pop() {
-        check_body_flow(body, tys, opts, item, one);
+        if !check_body_flow(body, tys, opts, item, one) {
+            one.internal = Some(NO_FIXPOINT);
+            return;
+        }
         todo.extend(body.nested.iter().rev());
     }
 }
 
-fn check_body_flow(body: &cfg::Body, tys: &mut ty::Tys<'_>, opts: Options, item: u32, one: &mut One) {
+/// Solves and checks one body; `false`: its dataflow reached no fixpoint and it is not checked.
+fn check_body_flow(
+    body: &cfg::Body,
+    tys: &mut ty::Tys<'_>,
+    opts: Options,
+    item: u32,
+    one: &mut One,
+) -> bool {
     let t0 = Instant::now();
     let mut flow = loans::Flow::new(body, tys);
+    flow.max_rounds = opts.max_rounds.unwrap_or(loans::MAX_ROUNDS);
     flow.solve();
+    one.rounds = one.rounds.max(flow.rounds);
+    if flow.unsolved {
+        one.phases[1] += t0.elapsed();
+        return false;
+    }
     let t1 = Instant::now();
     let c = check::check(&mut flow, opts.dump);
     let diags =
@@ -318,7 +342,6 @@ fn check_body_flow(body: &cfg::Body, tys: &mut ty::Tys<'_>, opts: Options, item:
     one.phases[2] += t1.elapsed();
     one.cost.add(flow.cost());
     let l = locks::scan(body, &flow.rpo, &|t| flow.is_ref_like(t), tys);
-    one.rounds = one.rounds.max(flow.rounds);
     one.diags.extend(diags);
     if !c.dump.is_empty() {
         let (num, _) = dump::Num::of(body);
@@ -334,6 +357,7 @@ fn check_body_flow(body: &cfg::Body, tys: &mut ty::Tys<'_>, opts: Options, item:
         None => one.locks.drops = l.drops,
         Some(at) => one.closures.push((at, l.drops)),
     }
+    true
 }
 
 // ---------- big-stack workers (the builder recurses over expression nesting) ----------

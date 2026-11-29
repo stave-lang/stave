@@ -79,7 +79,7 @@ fn a_constant_a_step_takes_has_its_own_type_and_key() {
     let tc = stave_sema::check(&p);
     let d = tc.all_diagnostics(&p);
     assert!(d.is_empty(), "{}", stave_diag::emit_human(&d, &p.source_map).unwrap_or_default());
-    let bc = stave_borrow::check(&p, &tc, Options { dump: false, mir: true });
+    let bc = stave_borrow::check(&p, &tc, Options { mir: true, ..Options::default() });
     assert!(bc.internal.is_empty(), "{:?}", bc.internal);
     assert!(bc.unsupported.is_empty(), "{:?}", bc.unsupported);
     let mir: BTreeMap<DeclId, String> = bc.mir.expect("mir dump").into_iter().collect();

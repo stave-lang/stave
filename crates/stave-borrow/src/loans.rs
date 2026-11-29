@@ -92,7 +92,8 @@
 //! **Fixpoint.** Forward dataflow in reverse postorder to a fixpoint (union at joins). The
 //! usual bound (loop depth + 1 rounds) holds for gen/kill problems; copies between locals
 //! inside a loop can need more, so the iteration runs to the fixpoint (finite) and the round
-//! count is reported ([`Flow::rounds`]).
+//! count is reported ([`Flow::rounds`]). A solve that reaches no fixpoint within
+//! [`MAX_ROUNDS`] leaves the body [`Flow::unsolved`].
 //!
 //! **Storage.** One [`State`] is walked through the blocks and changed in place by
 //! [`Flow::apply`]; an origin set is an ascending list of atoms ([`Set`]) that a state names by
@@ -136,6 +137,12 @@ use crate::live::{Liveness, liveness};
 use crate::set::{Set, SetTable};
 use crate::ty::{DerefKind, Flows, Tys};
 use stave_sema::types::TypeId;
+
+/// The rounds [`Flow::solve`] takes at most. Every step only adds to the sets until a store
+/// grows a local, so a body without one reaches its fixpoint long before; a body that has not
+/// reached it by then is not checked (an internal error), never checked with the sets of the
+/// last round.
+pub const MAX_ROUNDS: u32 = 100_000;
 
 /// Origin atoms of one body: loans first, then two per param.
 #[derive(Clone, Copy, Debug)]
@@ -413,6 +420,11 @@ pub struct Flow<'b> {
     /// Per block: its position in `rpo` (`u32::MAX`: unreachable).
     rpo_at: Vec<u32>,
     pub rounds: u32,
+    /// The rounds a solve may take ([`MAX_ROUNDS`] unless a test lowers it).
+    pub max_rounds: u32,
+    /// Whether a solve ended at `max_rounds` with a round that still changed something: the
+    /// sets are then no fixpoint, and the body must not be checked with them.
+    pub unsolved: bool,
     pub cost: Cost,
     /// A state no walk uses now.
     spare: Option<State>,
@@ -539,6 +551,8 @@ impl<'b> Flow<'b> {
             rpo,
             rpo_at,
             rounds: 0,
+            max_rounds: MAX_ROUNDS,
+            unsolved: false,
             cost: Cost::default(),
             spare: None,
             kept: Saved::default(),
@@ -647,7 +661,7 @@ impl<'b> Flow<'b> {
         }
         self.iterate();
         self.cost.grown = u64::from(self.grown);
-        if !(self.grown && self.short.get()) {
+        if self.unsolved || !(self.grown && self.short.get()) {
             return;
         }
         // a round after the store read less than one before it found: only an entry state per
@@ -737,7 +751,8 @@ impl<'b> Flow<'b> {
         self.save(0, &st);
         let order = self.rpo.clone();
         self.watch = true;
-        for round in 1..=100_000u32 {
+        self.unsolved = true;
+        for round in 1..=self.max_rounds {
             self.rounds = round;
             self.short.set(false);
             let mut changed = false;
@@ -765,6 +780,7 @@ impl<'b> Flow<'b> {
                 }
             }
             if !changed {
+                self.unsolved = false;
                 break;
             }
         }
