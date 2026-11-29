@@ -109,6 +109,16 @@ fn g2() -> Option<u32> {
     return Option.Some(y + z + w + (inc)(1).pk());
 }
 
+// a parenthesized constant under `?`; a payload-free variant written with type arguments
+// taken by a method
+fn g3() -> Option<u32> {
+    let x = (KO)?;
+    if Option::<u32>.None.is_none() {
+        return Option.Some(x);
+    }
+    return Option.None;
+}
+
 fn main() -> i32 {
     let a = f();
     io.print(f"f {a}\n");
@@ -148,6 +158,14 @@ fn main() -> i32 {
     match g2() {
         Option.Some(v) => {
             io.print(f"try2 {v}\n");
+        }
+        Option.None => {
+            io.print("none\n");
+        }
+    }
+    match g3() {
+        Option.Some(v) => {
+            io.print(f"try3 {v}\n");
         }
         Option.None => {
             io.print("none\n");
