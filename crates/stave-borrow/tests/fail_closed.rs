@@ -149,3 +149,24 @@ fn a_local_without_a_place_is_internal() {
     let bc = stave_borrow::check(&p, &tc, Options::default());
     assert!(bc.internal.is_empty(), "{:?}", bc.internal);
 }
+
+/// A use of a local that the resolver recorded no resolution for (the use is missing) is
+/// internal, in a path or an f-string hole: the name is not taken for a constant.
+#[test]
+fn a_name_without_a_resolution_is_internal() {
+    let (mut p, tc) = load();
+    let cases: [(&str, bool, &str); 2] = [
+        ("moved", false, "a name with no resolution, or a type-relative path, as a value"),
+        ("hole", true, "an f-string hole with no resolution"),
+    ];
+    for (name, in_fmt, why) in cases {
+        let d = root_fn(&p, name);
+        let item = p.decl(d).expect(name).item.idx();
+        let saved = p.res[item].uses.clone();
+        p.res[item].uses.retain(|u| !(matches!(u.res, Res::Local(_)) && u.in_fmt == in_fmt));
+        assert_ne!(p.res[item].uses.len(), saved.len(), "{name}: no local use");
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert_eq!(bc.internal, [(d, why)], "{name}: {why}");
+        p.res[item].uses = saved;
+    }
+}

@@ -3700,7 +3700,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
         }
         for (off, segs) in holes {
-            let Some(u) = icx.use_at_offset(n, off) else { continue };
+            let Some(u) = icx.use_at_offset(n, off) else {
+                self.disagree("an f-string hole with no resolution");
+                continue;
+            };
             let r = u.res;
             let Some(l) = self.local_of(r) else {
                 // a hole naming a const, a static, or a const generic param reads no local
@@ -3880,7 +3883,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         match cur {
             Cur::Val(v) => v,
             Cur::Path(r, tok) => self.path_val(r, tok, n, pend),
-            Cur::TypeRel => V::Const,
+            Cur::TypeRel => self.type_rel_value(),
         }
     }
 
@@ -3912,8 +3915,16 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 v
             }
-            Cur::TypeRel => V::Const,
+            Cur::TypeRel => self.type_rel_value(),
         }
+    }
+
+    /// The value of a chain head the resolver recorded no use for, or of a type-relative path
+    /// that no step called. Neither is a value in a body without a type error (a type-relative
+    /// fn is only called, through the call's target), so it is never taken for a constant: a
+    /// name without a resolution would hide what it reads and moves.
+    fn type_rel_value(&mut self) -> V {
+        self.no_value("a name with no resolution, or a type-relative path, as a value")
     }
 
     /// The value a field, index, or method step of the chain of node `n` takes: `prim` is the
