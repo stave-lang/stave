@@ -138,11 +138,16 @@ fix = { description = "nest the type less deeply: hold the inner part behind a r
 code = "E0006"
 severity = "error"
 area = "lex-parse"
-rule = "f-string interpolation is not a name or field path"
+rule = "f-string interpolation is not a name or field path; case `brace`: the hole starts `{{` (a literal `{` is written `\\{`)"
 holes = { hole = "source" }
 message = "f-string hole `{{{hole}}}` is not a name or field path"
 labels = [{ at = "primary", text = "only a name, `self`, or a field path may appear here" }]
 fix = { description = "bind the value to a local first (`let v = {hole};`), then write `{{v}}` in the f-string" }
+
+[diag.cases.brace]
+message = "`{{{{` does not escape a brace in an f-string"
+labels = [{ at = "primary", text = "this `{{` opens a hole" }]
+fix = { description = "write `\\{{` for a literal `{{`; a `}}` is literal on its own, so `}}}}` is two braces" }
 
 [[diag]]
 code = "E0011"
@@ -593,7 +598,7 @@ fix = { description = "give them with `::<..>` or annotate the binding: `let x: 
 code = "E0203"
 severity = "error"
 area = "types"
-rule = "literal out of range for its type; also overflow, division by zero, `MIN / -1`, and `MIN % -1` of an operation a const-expr evaluates (each in the operation's own type: a literal takes it from its chain), and case `index`: a const-expr index past the end of its const array; case `index-empty`: an index into an empty const array"
+rule = "literal out of range for its type; also overflow, division by zero, `MIN / -1`, and `MIN % -1` of an operation a const-expr evaluates (each in the operation's own type: a literal takes it from its chain), and case `index`: a const-expr index past the end of its const array; case `index-empty`: an index into an empty const array; case `malformed`: bad digits or suffix, an escape outside rule `Escape` of the grammar (`\\x80` and up included), or a char literal of other than one char"
 holes = { literal = "source", type = "type", min = "int", max = "int" }
 message = "literal `{literal}` is out of range for `{type}`"
 labels = [{ at = "primary", text = "does not fit in `{type}`" }]
@@ -615,7 +620,7 @@ fix = { description = "write a value within the finite range of `{type}`, or use
 [diag.cases.malformed]
 message = "literal `{literal}` is malformed"
 labels = [{ at = "primary", text = "bad digits, suffix, or escape" }]
-fix = { description = "write digits of the literal's base and an int or float type suffix (`5u8`, `1.0f32`), or a valid escape" }
+fix = { description = "write digits of the literal's base and an int or float type suffix (`5u8`, `1.0f32`), or an escape: `\\n \\t \\r \\0 \\\\ \\' \\\" \\{{ \\}}`, `\\x00` to `\\x7F`, `\\u{{H}}` with 1 to 6 hex digits (not in an f-string)" }
 
 [[diag]]
 code = "E0204"
@@ -704,8 +709,8 @@ fix = { description = "end every path of `{name}` with a call of a `-> never` fn
 code = "E0208"
 severity = "error"
 area = "types"
-rule = "no method or field `<name>` on type `<T>`; case `scalar-order`: `max` or `min` on an int or float, the base text with a `help` that writes the comparison; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)"
-holes = { name = "name", type = "type", missing = "pattern", added = "pattern", mask = "type", callee = "path", signature = "source", cmp = "text-literal" }
+rule = "no method or field `<name>` on type `<T>`; case `scalar-order`: `max` or `min` on an int or float, the base text with a `help` that writes the comparison; case `dependency`: only a trait impl of a package that takes no part in the call (not the calling package, `std`, a direct dependency, or the package of the receiver type at that level, of `T` for `&T` and `&mut T`) has the method, and the fix names the package to add; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)"
+holes = { name = "name", type = "type", missing = "pattern", added = "pattern", mask = "type", callee = "path", signature = "source", cmp = "text-literal", package = "name" }
 choices = { cmp = [">", "<"] }
 message = "no method or field `{name}` on type `{type}`"
 labels = [{ at = "primary", text = "`{type}` has no `{name}`" }]
@@ -714,6 +719,12 @@ help = "`{callee}` is declared `{signature}`"
 
 [diag.cases.scalar-order]
 help = "scalars have no `{name}`: write `if a {cmp} b then a else b`, in parentheses where it is an operand"
+
+[diag.cases.dependency]
+message = "no method `{name}` on type `{type}` here: package `{package}` supplies one, but it is no direct dependency of this package"
+labels = [{ at = "primary", text = "the trait impls of `{package}` take no part in this call" }]
+fix = { description = "add `{package}` to `[dependencies]` in `stave.toml`" }
+help = ""
 
 [diag.cases.missing-field]
 message = "missing field `{name}` in a literal of `{type}`"
@@ -2145,7 +2156,7 @@ fix = { description = "remove `pub`: `{name}` is visible wherever its trait is",
 code = "E0908"
 severity = "error"
 area = "generics"
-rule = "ambiguous method call: method lookup (inherent impls first, then every trait impl of the receiver type in the calling package and its dependencies; for a generic type, its bounds) finds the method in two traits, or (case `impls`, `impls-static` for a fn without `self`) in two instances of one trait with other trait args: two impls, or two bounds `T: Tr<u8> + Tr<u16>` (impls with the same trait args are E0903, not this); case `for`, `for-mut` for a `&mut` source: two traits, or two instances of one trait (named with their args), give the `next` of a `for` source, which the loop calls unqualified (when neither `next` has the iterator shape: E0219 `next-shape`). The fix names each trait instance as the calling module does: by its name, or through an import of its module (with the `import` to add when there is none), with its trait args"
+rule = "ambiguous method call: method lookup (the inherent and built-in methods of every deref level first, then the trait methods of each level: trait impls of the calling package, `std`, its direct dependencies, and the receiver type's package; for a generic type, its bounds) finds the method in two traits, or (case `impls`, `impls-static` for a fn without `self`) in two instances of one trait with other trait args: two impls, or two bounds `T: Tr<u8> + Tr<u16>` (impls with the same trait args are E0903, not this); case `for`, `for-mut` for a `&mut` source: two traits, or two instances of one trait (named with their args), give the `next` of a `for` source, which the loop calls unqualified (when neither `next` has the iterator shape: E0219 `next-shape`). The fix names each trait instance as the calling module does: by its name, or through an import of its module (with the `import` to add when there is none), with its trait args"
 holes = { name = "name", type = "type", first = "path", second = "path", place = "place", qual = "source", qual2 = "source", imports = "source", bound = "type", params = "source", ret = "type", args = "source" }
 message = "method `{name}` of `{type}` is ambiguous: both `{first}` and `{second}` supply it"
 labels = [{ at = "primary", text = "ambiguous call" }, { at = "first", text = "`{first}.{name}` declared here" }, { at = "second", text = "`{second}.{name}` declared here" }]

@@ -876,18 +876,26 @@ impl tc_rows.Typeck {
         let ft = tk(t, a);
         if ft == terminals.T_INT_LIT || ft == terminals.T_FLOAT_LIT { return self.literal(&mut sg.cx.tab, set, t, cut, a, false, h); }
         if ft == terminals.T_KW_TRUE || ft == terminals.T_KW_FALSE { return self.t_bool; }
+        // a bad escape, or a char literal of other than one char, is E0203 `malformed` (stage0's
+        // `primary`)
         if ft == terminals.T_CHAR_LIT {
             let q = tc_rows.quoted_text(t, set, cut, self.it, a);
             if q.len() < 2 { return UNK; }
             let (nc, _) = tc_rows.unescape(&q[1..q.len() - 1]);
-            if nc != 1 { return UNK; }
+            if nc != 1 {
+                self.report(203, tc_rows.C_MALFORMED, r as% u32, NONE, NONE, NONE);
+                return ERR;
+            }
             return self.t_char;
         }
         if ft == terminals.T_STR_LIT {
             let q = tc_rows.quoted_text(t, set, cut, self.it, a);
             if q.len() < 2 { return UNK; }
             let (nc, _) = tc_rows.unescape(&q[1..q.len() - 1]);
-            if nc == NONE { return UNK; }
+            if nc == NONE {
+                self.report(203, tc_rows.C_MALFORMED, r as% u32, NONE, NONE, NONE);
+                return ERR;
+            }
             return self.t_ref_str;
         }
         if ft == terminals.T_KW_SELF {
@@ -1827,7 +1835,6 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         clause: tc_rows.CL_NONE,
         old_depth: 0,
         args: vec.Vec::<u32>.new(),
-        headless: tc_chain.headless_names(ds),
         hl_name: hl_name,
         hl_m: hl_m,
         pat_row: vec.Vec::<u32>.new(),

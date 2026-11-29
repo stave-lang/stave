@@ -796,26 +796,20 @@ impl<'a> FnCx<'a> {
             let v = if neg { -(mag as i128) } else { mag as i128 };
             return E::V(self.int(v), ty);
         }
-        // float (or an int literal with a float suffix)
-        let body: String = text.chars().filter(|&c| c != '_').collect();
-        let cut = body.find(['f', 'b']).unwrap_or(body.len());
-        let digits = &body[..cut];
-        match k {
-            TypeKind::Float(FloatBits::F32) => {
-                let Ok(x) = digits.parse::<f32>() else {
-                    return self.fail_at(Some(tok), "malformed literal");
-                };
-                let x = if neg { -x } else { x };
-                E::V(self.f.b.f32(x), ty)
-            }
-            TypeKind::Float(FloatBits::F64) => {
-                let Ok(x) = digits.parse::<f64>() else {
-                    return self.fail_at(Some(tok), "malformed literal");
-                };
-                let x = if neg { -x } else { x };
-                E::V(self.f.b.f64(x), ty)
-            }
-            _ => self.unsupported_at(Some(tok), "f16/bf16 literals are not supported by the IR yet"),
+        // float (or an int literal with a float suffix): the bits const evaluation gives it too
+        let fb = match k {
+            TypeKind::Float(fb @ (FloatBits::F32 | FloatBits::F64)) => fb,
+            _ => return self.unsupported_at(Some(tok), "f16/bf16 literals are not supported by the IR yet"),
+        };
+        let Some(bits) = crate::literals::float_bits(text, fb) else {
+            return self.fail_at(Some(tok), "malformed literal");
+        };
+        if fb == FloatBits::F32 {
+            let x = f32::from_bits(bits as u32);
+            E::V(self.f.b.f32(if neg { -x } else { x }), ty)
+        } else {
+            let x = f64::from_bits(bits);
+            E::V(self.f.b.f64(if neg { -x } else { x }), ty)
         }
     }
 

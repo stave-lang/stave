@@ -403,7 +403,8 @@ fn int_to_float(v: i128, f: FloatBits) -> u64 {
     }
 }
 
-fn f64_to_float(x: f64, f: FloatBits) -> u64 {
+/// Rounds an f64 to format `f` (nearest even), as bits; exact for a value of `f`.
+pub fn f64_to_float(x: f64, f: FloatBits) -> u64 {
     match f {
         FloatBits::F64 => x.to_bits(),
         FloatBits::F32 => (x as f32).to_bits() as u64,

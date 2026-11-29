@@ -50,7 +50,9 @@ fn one(d: &mut diag.Diags, f: u32, src: &[u8], code: u16, s: usize, t: usize) {
         d.end(f, a, n);
     } else if code == lex.E_BAD_HOLE {
         let (text_end, _) = lex.hole_end(src, s);
-        d.begin(code, "");
+        // `{{` is Rust's literal brace; here it opens a hole
+        let case = if s + 1 < src.len() && src[s + 1] == 123 then "brace" else "";
+        d.begin(code, case);
         d.arg("hole", &src[(s + 1)..text_end]);
         d.end(f, a, n);
     } else if code == lex.E_LIFETIME {

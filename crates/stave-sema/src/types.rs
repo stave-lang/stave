@@ -83,6 +83,18 @@ pub enum FloatBits {
     B16,
 }
 
+impl FloatBits {
+    /// The same format in the checked IR.
+    pub fn ir(self) -> stave_ir::FloatBits {
+        match self {
+            FloatBits::F16 => stave_ir::FloatBits::F16,
+            FloatBits::F32 => stave_ir::FloatBits::F32,
+            FloatBits::F64 => stave_ir::FloatBits::F64,
+            FloatBits::B16 => stave_ir::FloatBits::B16,
+        }
+    }
+}
+
 /// A const value in a type (array length, const generic argument).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConstArg {

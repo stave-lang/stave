@@ -38,7 +38,7 @@ use crate::lower_fn::{FnCx, FnOut, G, JobOut};
 pub use crate::lower_fn::{LowerError, LowerErrorKind};
 use crate::mono::{InstKey, LangFns, Req, RootMode};
 use crate::typeck::Typeck;
-use crate::types::{ConstArg, FloatBits, GArg, IntBits, Interner, Overlay, TypeId, TypeKind, TypeTable};
+use crate::types::{ConstArg, GArg, IntBits, Interner, Overlay, TypeId, TypeKind, TypeTable};
 
 /// Which build to lower for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -844,12 +844,7 @@ impl Tr {
                     IntBits::Size => stave_ir::IntBits::Size,
                 },
             },
-            TypeKind::Float(f) => TypeKey::Float(match f {
-                FloatBits::F16 => stave_ir::FloatBits::F16,
-                FloatBits::F32 => stave_ir::FloatBits::F32,
-                FloatBits::F64 => stave_ir::FloatBits::F64,
-                FloatBits::B16 => stave_ir::FloatBits::B16,
-            }),
+            TypeKind::Float(f) => TypeKey::Float(f.ir()),
             TypeKind::Bool => TypeKey::Bool,
             TypeKind::Char => TypeKey::Char,
             TypeKind::Str => TypeKey::Str,

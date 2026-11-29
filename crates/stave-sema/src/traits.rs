@@ -1711,12 +1711,7 @@ impl<'a> World<'a> {
     ) -> Option<(DeclId, Vec<GArg>)> {
         let mut c = recv;
         loop {
-            let head = self.head(cx, c);
-            let lists: [&[DeclId]; 2] = [
-                head.and_then(|h| self.sigs.impls_by_head.get(&h)).map_or(&[][..], |v| &v[..]),
-                &self.sigs.headless_impls[..],
-            ];
-            for list in lists {
+            for list in self.impl_lists(cx, c) {
                 for &i in list {
                     let Some(imp) = self.sigs.impl_def(i) else { continue };
                     if !imp.methods.iter().any(|&m| self.prog.decl(m).is_some_and(|d| d.name == name)) {
@@ -1913,9 +1908,11 @@ impl<'a> World<'a> {
         out
     }
 
-    /// Method lookup for receiver type `recv`.
-    /// `from`: the package of the call; only impls of packages it sees take part (see
-    /// [`incoherent`]).
+    /// Method lookup for receiver type `recv`: first the inherent and built-in methods of every
+    /// deref level, outside in, then the trait methods of every level (a generic param's bounds,
+    /// trait impls), so a trait never changes what a call of an inherent or built-in method
+    /// means. `from`: the package of the call; inherent impls of the packages it sees and trait
+    /// impls of the packages [`trait_candidate`] admits take part.
     pub fn lookup_method<I: Interner + ?Sized>(
         &self,
         cx: &mut I,
@@ -1924,6 +1921,22 @@ impl<'a> World<'a> {
         env: &[GenericParam],
         from: Option<crate::PackageId>,
     ) -> Lookup {
+        let mut c = recv;
+        for level in 0..64u32 {
+            if cx.is_error_ty(c) || matches!(cx.kind(c), TypeKind::Param(_)) {
+                break;
+            }
+            if let Some(m) = self.inherent_at(cx, c, name, env, from) {
+                return Lookup::Found { m, level, recv: c };
+            }
+            if let Some(b) = crate::builtins::builtin_method(cx, c, self.prog.strings.get(name)) {
+                return Lookup::Found { m: MethodRef::Builtin(b), level, recv: c };
+            }
+            match cx.kind(c) {
+                TypeKind::Ref { inner, .. } => c = *inner,
+                _ => break,
+            }
+        }
         let mut c = recv;
         for level in 0..64u32 {
             if cx.is_error_ty(c) {
@@ -1959,14 +1972,11 @@ impl<'a> World<'a> {
                     }
                 }
             }
-            if let Some(r) = self.lookup_at(cx, c, name, env, from) {
+            if let Some(r) = self.trait_at(cx, c, name, env, from) {
                 return match r {
                     Ok(m) => Lookup::Found { m, level, recv: c },
                     Err((traits, methods, refs)) => Lookup::Ambiguous { traits, methods, refs, recv: c },
                 };
-            }
-            if let Some(b) = crate::builtins::builtin_method(cx, c, self.prog.strings.get(name)) {
-                return Lookup::Found { m: MethodRef::Builtin(b), level, recv: c };
             }
             match cx.kind(c) {
                 TypeKind::Ref { inner, .. } => c = *inner,
@@ -2002,27 +2012,29 @@ impl<'a> World<'a> {
         out
     }
 
-    /// Methods named `name` of exactly type `c`: inherent first, then trait impls.
-    #[allow(clippy::type_complexity)]
-    fn lookup_at<I: Interner + ?Sized>(
+    /// The impls whose self type may be exactly type `c`: those of its head, then those with
+    /// none.
+    fn impl_lists<I: Interner + ?Sized>(&self, cx: &I, c: TypeId) -> [&'a [DeclId]; 2] {
+        let sigs = self.sigs;
+        let head = self.head(cx, c);
+        [head.and_then(|h| sigs.impls_by_head.get(&h)).map_or(&[][..], |v| &v[..]), &sigs.headless_impls[..]]
+    }
+
+    /// The inherent method named `name` of exactly type `c`: the first of the impls of the
+    /// packages `from` sees that applies.
+    fn inherent_at<I: Interner + ?Sized>(
         &self,
         cx: &mut I,
         c: TypeId,
         name: Sym,
         env: &[GenericParam],
         from: Option<crate::PackageId>,
-    ) -> Option<Result<MethodRef, ([DeclId; 2], [DeclId; 2], Box<[MethodRef; 2]>)>> {
+    ) -> Option<MethodRef> {
         let seen = |i: DeclId| match (from, package_of(self.prog, i)) {
             (Some(f), Some(p)) => package_sees(self.prog, f, p),
             _ => true,
         };
-        let head = self.head(cx, c);
-        let lists: [&[DeclId]; 2] = [
-            head.and_then(|h| self.sigs.impls_by_head.get(&h)).map_or(&[][..], |v| &v[..]),
-            &self.sigs.headless_impls[..],
-        ];
-        // inherent
-        for list in lists {
+        for list in self.impl_lists(cx, c) {
             for &i in list {
                 let Some(imp) = self.sigs.impl_def(i) else { continue };
                 if imp.trait_ref.is_some() || !seen(i) {
@@ -2034,17 +2046,37 @@ impl<'a> World<'a> {
                     continue;
                 };
                 if let Some(args) = self.impl_applies(cx, imp, c, env) {
-                    return Some(Ok(MethodRef::Impl { method: m, impl_decl: i, impl_args: args }));
+                    return Some(MethodRef::Impl { method: m, impl_decl: i, impl_args: args });
                 }
             }
         }
-        // trait impls
+        None
+    }
+
+    /// The trait method named `name` of exactly type `c`, from the trait impls that take part in
+    /// a call of package `from` ([`trait_candidate`]); `Err`: two traits, or two instances of one
+    /// trait, supply it.
+    #[allow(clippy::type_complexity)]
+    fn trait_at<I: Interner + ?Sized>(
+        &self,
+        cx: &mut I,
+        c: TypeId,
+        name: Sym,
+        env: &[GenericParam],
+        from: Option<crate::PackageId>,
+    ) -> Option<Result<MethodRef, ([DeclId; 2], [DeclId; 2], Box<[MethodRef; 2]>)>> {
+        let std_pkg = std_package(self.prog, self.sigs);
+        let owner = lookup_package(self.prog, std_pkg, &*cx, c);
+        let takes_part = |i: DeclId| match (from, package_of(self.prog, i)) {
+            (Some(f), Some(p)) => trait_candidate(self.prog, std_pkg, f, p, owner),
+            _ => true,
+        };
         let mut found: Vec<(DeclId, MethodRef, DeclId)> = Vec::new();
-        for list in lists {
+        for list in self.impl_lists(cx, c) {
             for &i in list {
                 let Some(imp) = self.sigs.impl_def(i) else { continue };
                 let Some(tr) = &imp.trait_ref else { continue };
-                if !seen(i) {
+                if !takes_part(i) {
                     continue;
                 }
                 let Some(m) =
@@ -2104,6 +2136,49 @@ impl<'a> World<'a> {
                 Some(Err(([found[0].0, found[1].0], [found[0].2, found[1].2], refs)))
             }
         }
+    }
+
+    /// Why a method lookup of package `from` found nothing (E0208 case `dependency`): the package
+    /// of a trait impl it sees that has a method `name`, applies at a deref level of `recv`, and
+    /// takes no part ([`trait_candidate`]).
+    pub fn method_beyond_deps<I: Interner + ?Sized>(
+        &self,
+        cx: &mut I,
+        recv: TypeId,
+        name: Sym,
+        env: &[GenericParam],
+        from: Option<crate::PackageId>,
+    ) -> Option<crate::PackageId> {
+        let f = from?;
+        let std_pkg = std_package(self.prog, self.sigs);
+        let mut c = recv;
+        for _ in 0..64u32 {
+            if cx.is_error_ty(c) || matches!(cx.kind(c), TypeKind::Param(_)) {
+                return None;
+            }
+            let owner = lookup_package(self.prog, std_pkg, &*cx, c);
+            for list in self.impl_lists(cx, c) {
+                for &i in list {
+                    let Some(imp) = self.sigs.impl_def(i) else { continue };
+                    let Some(p) = package_of(self.prog, i) else { continue };
+                    if imp.trait_ref.is_none()
+                        || !package_sees(self.prog, f, p)
+                        || trait_candidate(self.prog, std_pkg, f, p, owner)
+                        || !imp.methods.iter().any(|&m| self.prog.decl(m).is_some_and(|d| d.name == name))
+                    {
+                        continue;
+                    }
+                    if self.impl_applies(cx, imp, c, env).is_some() {
+                        return Some(p);
+                    }
+                }
+            }
+            match cx.kind(c) {
+                TypeKind::Ref { inner, .. } => c = *inner,
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The signature of a method ref, instantiated: params, ret (with `Self` replaced), and the
@@ -2546,13 +2621,61 @@ pub(crate) fn package_sees(prog: &Program, from: crate::PackageId, to: crate::Pa
     false
 }
 
-/// E0420, coherence by package: an inherent impl is in the package that declares its self type;
-/// a trait impl is in the package of the trait or in that of the self type's head. A struct or
-/// enum belongs to the package that declares it; the built-in types (scalars, vectors, masks,
-/// `str`, references, raw pointers, slices, arrays, tuples, fn types, ranges) belong to `std`; a
-/// generic param belongs to none. So for one type and one trait the impls a package may see come
-/// from that package and its dependencies only, and one package never changes what a method
-/// call in another one means.
+/// The package of `std`: that of the lang item `Copy` (none without `std.core`).
+fn std_package(prog: &Program, sigs: &Sigs) -> Option<crate::PackageId> {
+    if sigs.lang.copy.is_some() { package_of(prog, sigs.lang.copy) } else { None }
+}
+
+/// The package a type belongs to, for coherence (E0420): a struct or enum belongs to the
+/// package that declares it; the built-in types (scalars, vectors, masks, `str`, references, raw
+/// pointers, slices, arrays, tuples, fn types, ranges) belong to `std`; a generic param belongs
+/// to none.
+fn type_package(prog: &Program, std_pkg: Option<crate::PackageId>, k: &TypeKind) -> Option<crate::PackageId> {
+    match k {
+        TypeKind::Adt { def, .. } => package_of(prog, *def),
+        TypeKind::Param(_) | TypeKind::ConstParam(_) | TypeKind::SelfTy | TypeKind::Error => None,
+        _ => std_pkg,
+    }
+}
+
+/// The package type `c` belongs to for the trait impls of a method call ([`trait_candidate`]):
+/// that of [`type_package`], except that a reference `&T` or `&mut T` belongs to the package of
+/// `T`, through any number of references.
+fn lookup_package<I: Interner + ?Sized>(
+    prog: &Program,
+    std_pkg: Option<crate::PackageId>,
+    cx: &I,
+    mut c: TypeId,
+) -> Option<crate::PackageId> {
+    while let TypeKind::Ref { inner, .. } = cx.kind(c) {
+        c = *inner;
+    }
+    type_package(prog, std_pkg, cx.kind(c))
+}
+
+/// Whether a trait impl of package `p` takes part in a method call of package `from` on a value
+/// of a type that belongs to package `owner` ([`lookup_package`]): `from` sees `p`, and `p` is `from`, a direct
+/// dependency of `from`, `std`, or `owner`. A collision of trait method names is then always one
+/// between packages the calling package's manifest names (or the receiver type's); a bound
+/// method, a `Trait.m(x)` call, and the impl that answers a bound are not filtered so.
+pub(crate) fn trait_candidate(
+    prog: &Program,
+    std_pkg: Option<crate::PackageId>,
+    from: crate::PackageId,
+    p: crate::PackageId,
+    owner: Option<crate::PackageId>,
+) -> bool {
+    if from == p {
+        return true;
+    }
+    let direct = prog.packages.get(from.idx()).is_some_and(|pk| pk.deps.iter().any(|&(_, q)| q == p));
+    direct || ((Some(p) == std_pkg || Some(p) == owner) && package_sees(prog, from, p))
+}
+
+/// E0420, coherence by package: an inherent impl is in the package its self type belongs to
+/// ([`type_package`]); a trait impl is in the package of the trait or in that of the self
+/// type's head. So for one type and one trait the impls a package may see come from that
+/// package and its dependencies only.
 fn incoherent(
     prog: &Program,
     sigs: &Sigs,
@@ -2566,12 +2689,8 @@ fn incoherent(
     }
     let at = prog.decl(d)?.name_span;
     let pkg = package_of(prog, d);
-    let std_pkg = if sigs.lang.copy.is_some() { package_of(prog, sigs.lang.copy) } else { None };
-    let head_local = match tys.kind(imp.self_ty) {
-        TypeKind::Adt { def, .. } => package_of(prog, *def) == pkg,
-        TypeKind::Param(_) | TypeKind::ConstParam(_) | TypeKind::SelfTy | TypeKind::Error => false,
-        _ => pkg.is_some() && std_pkg == pkg,
-    };
+    let owner = type_package(prog, std_package(prog, sigs), tys.kind(imp.self_ty));
+    let head_local = pkg.is_some() && owner == pkg;
     match &imp.trait_ref {
         None if !head_local => mk("E0420", Some("inherent"), &[("type", self_text)], at, &[]),
         Some(tr) if !head_local && package_of(prog, tr.trait_decl) != pkg => {

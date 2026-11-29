@@ -1,10 +1,14 @@
 // Method lookup on a receiver value of the body checker (types/check, see `typeck`), as stage0's
-// `lookup_method` decides it, at the level the receiver reaches through references:
+// `lookup_method` decides it (`tc_chain.recv_method` walks the levels: inherent and built-in
+// methods of every level first, then trait methods), at the level the receiver reaches through
+// references:
 // - a generic param: the one trait method of the name its bounds in the body's environment give
 //   (`traits.bound_methods`), `Self` the param;
 // - a struct or enum: the first inherent impl with a head that has the method and applies, else
 //   the one trait impl with a head that has it and applies (impl-applies questions of
 //   `tc_traits`, answered in rounds).
+// A trait impl takes part only when its package is the calling one, a direct dependency, `std`, or
+// that of the level's type, a reference counting as its pointee (`traits.Pkgs.takes_part`).
 // The call then infers the method's generic arguments as a generic call (`tc_chain.gen_call`):
 // its bindings row holds the impl's (or the bound trait's) arguments, then the method's own
 // generics unbound (a const param binds as `tc_rows.CB`); `self` is the receiver, not an
@@ -97,9 +101,10 @@ impl tc_rows.Typeck {
         return (m, tc_rows.SELF_VAR, b as% u32);
     }
 
-    // Method s on a receiver whose level is struct or enum type c: (method, `Self`, bindings row),
-    // or NONE three times.
-    pub fn adt_method(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, c: u32, s: u32) -> (u32, u32, u32) {
+    // The inherent method s of struct or enum type c, from the impls with its head: (method,
+    // `Self`, bindings row, true) when found; NONE three times and whether the lookup is open (an
+    // answer not given yet, a method `impl_method` does not take), false when no impl has it.
+    pub fn adt_inherent(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, c: u32, s: u32) -> (u32, u32, u32, bool) {
         let e = self.tq.env_of(sg, self.sc);
         let key = search.pair(sg.cx.tab.a_of(c), s);
         // every candidate is asked in the same round, also after one that waits
@@ -115,21 +120,36 @@ impl tc_rows.Typeck {
             prev = imp;
             let a = self.tq.applies(sg, e, imp, c);
             if a == tc_traits.A_WAIT { wait = true; }
-            if a == tc_traits.A_YES && !wait { return self.impl_method(sg, ds, m, c); }
+            if a == tc_traits.A_YES && !wait {
+                let (x, y, z) = self.impl_method(sg, ds, m, c);
+                return (x, y, z, true);
+            }
         }
-        // a method of the name in an impl with no struct or enum head may come first
-        if search.contains(self.headless.as_slice(), s) { return self.waited(wait); }
+        return (NONE, NONE, NONE, wait);
+    }
+
+    // The trait method s of struct or enum type c, once no level of the receiver has an inherent
+    // or built-in one: (method, `Self`, bindings row), or NONE three times.
+    pub fn adt_trait(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, c: u32, s: u32) -> (u32, u32, u32) {
+        // a trait impl with no struct or enum head may supply the method as well
+        let h = self.headless_trait_applies(sg, ds, c, s);
+        if h != tc_traits.A_NO { return self.waited(h == tc_traits.A_WAIT); }
+        let e = self.tq.env_of(sg, self.sc);
+        let key = search.pair(sg.cx.tab.a_of(c), s);
+        let owner = self.owner_pkg(sg, ds, c);
+        let mut wait = false;
         let mut found = NONE;
         let mut fargs = vec.Vec::<u32>.new();
         let mut two = false;
         let mut t = search.lower_bound(ds.tr_key.as_slice(), key);
-        prev = NONE;
+        let mut prev = NONE;
         while t < ds.tr_key.len() && ds.tr_key.as_slice()[t] == key {
             let m = ds.tr_decl.as_slice()[t];
             let imp = ds.parent.as_slice()[m as usize];
             t = t + 1;
             if imp == prev { continue; }
             prev = imp;
+            if !self.takes_part(ds, imp, owner) { continue; }
             let a = self.tq.applies(sg, e, imp, c);
             if a == tc_traits.A_WAIT { wait = true; }
             if a != tc_traits.A_YES { continue; }
@@ -144,13 +164,37 @@ impl tc_rows.Typeck {
         return self.impl_method(sg, ds, found, c);
     }
 
-    // Method s at level c (a type with no struct or enum head: a built-in type, a reference, a
-    // slice, a tuple) from the impls with no struct or enum head, as stage0's `lookup_at` takes
-    // them: the first inherent impl that has the method and applies, else the one trait impl
-    // that has it and applies. (method, `Self`, bindings row, true) when found; NONE three times
-    // and whether the lookup is open (an answer not given yet, two trait impls, an impl whose
-    // self type did not lower, a method `impl_method` does not take), false when no impl has it.
-    pub fn headless_method(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, c: u32, s: u32) -> (u32, u32, u32, bool) {
+    // Whether a trait impl with no struct or enum head that takes part in the call has method s
+    // and applies to struct or enum type c: `tc_traits.A_NO`, `A_YES`, or `A_WAIT` (an answer not
+    // given yet, or an impl whose self type did not lower).
+    fn headless_trait_applies(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, c: u32, s: u32) -> u8 {
+        let e = self.tq.env_of(sg, self.sc);
+        let owner = self.owner_pkg(sg, ds, c);
+        let mut r = tc_traits.A_NO;
+        let mut k = search.lower_bound(self.hl_name.as_slice(), s);
+        // every candidate is asked in the same round, also after one that waits
+        while k < self.hl_name.len() && self.hl_name.as_slice()[k] == s {
+            let m = self.hl_m.as_slice()[k];
+            k = k + 1;
+            let imp = ds.parent.as_slice()[m as usize];
+            if ds.impl_trait_ty.as_slice()[imp as usize] == NONE || !self.takes_part(ds, imp, owner) { continue; }
+            let st = sg.cx.ty.as_slice()[imp as usize];
+            if st == NONE || st == ERR { return tc_traits.A_WAIT; }
+            let a = self.tq.applies(sg, e, imp, c);
+            if a == tc_traits.A_YES { return a; }
+            if a == tc_traits.A_WAIT { r = a; }
+        }
+        return r;
+    }
+
+    // Method s at level c from the impls with no struct or enum head (c a built-in type, a
+    // reference, a slice, a tuple; or a struct or enum, which only an impl in error applies to),
+    // as stage0 takes them: `inherent` the first inherent impl that has the method and applies
+    // (`inherent_at`), else the one trait impl of a package the call takes part in that has it and
+    // applies (`trait_at`). (method, `Self`, bindings row, true) when found; NONE three times and
+    // whether the lookup is open (an answer not given yet, two trait impls, an impl whose self type
+    // did not lower, a method `impl_method` does not take), false when no impl has it.
+    pub fn headless_method(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, c: u32, s: u32, inherent: bool) -> (u32, u32, u32, bool) {
         let lo = search.lower_bound(self.hl_name.as_slice(), s);
         let mut hi = lo;
         while hi < self.hl_name.len() && self.hl_name.as_slice()[hi] == s {
@@ -158,44 +202,57 @@ impl tc_rows.Typeck {
         }
         if lo == hi { return (NONE, NONE, NONE, false); }
         let e = self.tq.env_of(sg, self.sc);
+        let owner = if inherent then NONE else self.owner_pkg(sg, ds, c);
         let mut wait = false;
         let mut found = NONE;
         let mut fargs = vec.Vec::<u32>.new();
         let mut two = false;
-        // inherent impls first, then trait impls; an impl's first method of the name is the one
-        for pass in 0..2usize {
-            let mut prev = NONE;
-            for k in lo..hi {
-                let m = self.hl_m.as_slice()[k];
-                let imp = ds.parent.as_slice()[m as usize];
-                if (ds.impl_trait_ty.as_slice()[imp as usize] == NONE) != (pass == 0) || imp == prev { continue; }
-                prev = imp;
-                let st = sg.cx.ty.as_slice()[imp as usize];
-                if st == NONE || st == ERR { return (NONE, NONE, NONE, true); }
-                let a = self.tq.applies(sg, e, imp, c);
-                if a == tc_traits.A_WAIT { wait = true; }
-                if a != tc_traits.A_YES { continue; }
-                if pass == 0 && !wait {
-                    let (x, y, z) = self.impl_method(sg, ds, m, c);
-                    return (x, y, z, true);
-                }
-                if found != NONE { two = true; }
-                found = m;
-                fargs.clear();
-                fargs.extend_from_slice(self.tq.qargs.as_slice());
-            }
-            if wait {
-                let (x, y, z) = self.waited(true);
+        // an impl's first method of the name is the one
+        let mut prev = NONE;
+        for k in lo..hi {
+            let m = self.hl_m.as_slice()[k];
+            let imp = ds.parent.as_slice()[m as usize];
+            if (ds.impl_trait_ty.as_slice()[imp as usize] == NONE) != inherent || imp == prev { continue; }
+            prev = imp;
+            if !inherent && !self.takes_part(ds, imp, owner) { continue; }
+            let st = sg.cx.ty.as_slice()[imp as usize];
+            if st == NONE || st == ERR { return (NONE, NONE, NONE, true); }
+            let a = self.tq.applies(sg, e, imp, c);
+            if a == tc_traits.A_WAIT { wait = true; }
+            if a != tc_traits.A_YES { continue; }
+            if inherent && !wait {
+                let (x, y, z) = self.impl_method(sg, ds, m, c);
                 return (x, y, z, true);
             }
-            if pass == 0 { found = NONE; }
+            if found != NONE { two = true; }
+            found = m;
+            fargs.clear();
+            fargs.extend_from_slice(self.tq.qargs.as_slice());
         }
+        if wait {
+            let (x, y, z) = self.waited(true);
+            return (x, y, z, true);
+        }
+        if inherent || found == NONE { return (NONE, NONE, NONE, false); }
         if two { return (NONE, NONE, NONE, true); }
-        if found == NONE { return (NONE, NONE, NONE, false); }
         self.tq.qargs.clear();
         self.tq.qargs.extend_from_slice(fargs.as_slice());
         let (x, y, z) = self.impl_method(sg, ds, found, c);
         return (x, y, z, true);
+    }
+
+    // The package type c belongs to for trait impls (`traits.lookup_pkg`).
+    fn owner_pkg(&self, sg: &sigs.Sigs, ds: &decls.Decls, c: u32) -> u32 {
+        let pk = &self.tq.tr.pk;
+        return traits.lookup_pkg(&sg.cx.tab, ds, pk.mod_pkg.as_slice(), pk.std_pkg, c);
+    }
+
+    // Whether trait impl imp takes part in a method call of the body being checked on a value of
+    // a type of package owner (`traits.Pkgs.takes_part`).
+    fn takes_part(&self, ds: &decls.Decls, imp: u32, owner: u32) -> bool {
+        let pk = &self.tq.tr.pk;
+        let caller = if self.module == NONE then NONE else pk.mod_pkg.as_slice()[self.module as usize];
+        return pk.takes_part(caller, traits.decl_pkg(ds, pk.mod_pkg.as_slice(), imp), owner);
     }
 
     // A lookup that is not decided (waiting for an answer, or one this stage does not take): the

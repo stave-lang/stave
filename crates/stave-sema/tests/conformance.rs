@@ -187,3 +187,22 @@ fn types_suite() {
     assert!(failures.is_empty(), "{} failing:\n{}", failures.len(), failures.join("\n"));
     assert_eq!(stave_sema::diagnostic_build_failures(), 0);
 }
+
+/// A method only a trait impl of a package two dependencies away supplies is E0208 case
+/// `dependency`: the message and the fix name that package.
+#[test]
+fn e0208_dependency_names_the_package() {
+    let test = repo().join("tests/conformance/types/neg_method_dep_scope");
+    let cfg = Config::new(test).with_shipped(repo().join("std"), repo().join("runtime"));
+    let prog = Program::load(&cfg);
+    let tc = stave_sema::check(&prog);
+    let diags = tc.all_diagnostics(&prog);
+    let got: Vec<(&str, &str)> = diags
+        .iter()
+        .filter(|d| d.code() == "E0208")
+        .map(|d| (d.message(), d.fix().map_or("", |f| f.description.as_str())))
+        .collect();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].0.contains("package `c` supplies one"), "{got:?}");
+    assert_eq!(got[0].1, "add `c` to `[dependencies]` in `stave.toml`", "{got:?}");
+}

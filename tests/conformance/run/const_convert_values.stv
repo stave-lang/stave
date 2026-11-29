@@ -1,0 +1,45 @@
+//~ STDOUT const_convert_values.stdout
+//~ EXIT 0
+// A const-expr converts a value as the run time does: an int or a decimal literal rounds to f32
+// once, and `as?` from a float to a 64-bit int is `None` at 2^64 and 2^63, the values the type's
+// maximum rounds to. The twins compute each value with nothing folded.
+import std.io;
+import std.mem;
+
+// 2^63 + 2^39 + 1: through f64 it is the f32 midpoint 2^63 + 2^39, whose tie goes to 2^63
+const A: f32 = 9223372586610589697u64 as~ f32;
+const A_LIT: f32 = 9223372586610589697f32;
+// just above the f32 midpoint 1 + 2^-24
+const C: f32 = 1.00000005960464477539062500001;
+const B: Option<u64> = 18446744073709551616.0f64 as? u64;
+const B_I64: Option<i64> = 9223372036854775808.0f64 as? i64;
+// the largest f64 below 2^64 converts
+const D: Option<u64> = 18446744073709549568.0f64 as? u64;
+
+fn id_u64(x: u64) -> u64 {
+    return x;
+}
+
+fn id_f64(x: f64) -> f64 {
+    return x;
+}
+
+fn id_f32(x: f32) -> f32 {
+    return x;
+}
+
+fn main() -> i32 {
+    let (ca, cal, cc) = (mem.f32_bits(A), mem.f32_bits(A_LIT), mem.f32_bits(C));
+    let (b, bi, d) = (B, B_I64, D);
+    let (cb, cbi, cd) = (b.is_some(), bi.is_some(), d.unwrap_or(0));
+    io.print(f"{ca} {cal} {cc} {cb} {cbi} {cd}\n");
+    let ra = mem.f32_bits(id_u64(9223372586610589697) as~ f32);
+    let ral = mem.f32_bits(id_f32(9223372586610589697f32));
+    let rc = mem.f32_bits(id_f32(1.00000005960464477539062500001));
+    let ob = id_f64(18446744073709551616.0) as? u64;
+    let obi = id_f64(9223372036854775808.0) as? i64;
+    let od = id_f64(18446744073709549568.0) as? u64;
+    let (rb, rbi, rd) = (ob.is_some(), obi.is_some(), od.unwrap_or(0));
+    io.print(f"{ra} {ral} {rc} {rb} {rbi} {rd}\n");
+    return 0;
+}

@@ -1558,6 +1558,10 @@ impl<'a> Ck<'a> {
         let icx = self.icx;
         let text = icx.tok_text(tok);
         let base = icx.toks.get(tok as usize).map_or(0, |t| t.start);
+        // the lexer checked the holes: what lowering cannot split is a bad escape
+        if crate::lower_expr::fmt_parts(text, base).is_none() {
+            return self.malformed(n);
+        }
         let holes = crate::scan::fmt_holes(text, base);
         for h in holes {
             let Some(&(off0, s0)) = h.segs.first() else { continue };
@@ -3536,7 +3540,7 @@ impl<'a> Ck<'a> {
     }
 
     /// `Drop.drop` itself or a method of a `Drop` impl: run only by the compiler's drop glue.
-    /// The package of the checked body (method lookup sees its impls and its dependencies').
+    /// The package of the checked body: the calling package of method lookup.
     fn package(&self) -> Option<crate::PackageId> {
         self.prog.module(self.icx.res_module()).map(|m| m.package)
     }
@@ -3876,6 +3880,8 @@ impl<'a> Ck<'a> {
                 }
                 let tn = self.show(recv);
                 let nm = self.prog.strings.get(name).to_string();
+                let genv = self.genv();
+                let beyond = self.w.method_beyond_deps(&mut self.tys, recv, name, genv, from);
                 let (value, _) = self.tys.peel_refs(recv);
                 let scalar = self.tys.int(value).is_some() || self.tys.is_float(value);
                 // a scalar has no `max` or `min`: the help writes the comparison instead
@@ -3884,13 +3890,19 @@ impl<'a> Ck<'a> {
                     "min" if scalar => Some("<"),
                     _ => None,
                 };
-                match cmp {
-                    Some(cmp) => {
+                let owner = beyond.and_then(|p| self.prog.packages.get(p.idx())).map(|pk| pk.name.clone());
+                match (owner, cmp) {
+                    (Some(pn), _) => {
+                        let holes = [("name", nm.as_str()), ("type", tn.as_str()), ("package", pn.as_str())];
+                        let d = mk("E0208", Some("dependency"), &holes, sspan, &[]);
+                        self.report(d);
+                    }
+                    (None, Some(cmp)) => {
                         let holes = [("name", nm.as_str()), ("type", tn.as_str()), ("cmp", cmp)];
                         let d = mk("E0208", Some("scalar-order"), &holes, sspan, &[]);
                         self.report(d);
                     }
-                    None => {
+                    (None, None) => {
                         let callee = self.call_ending_at(seg.saturating_sub(2));
                         self.no_member(&nm, &tn, sspan, callee);
                     }

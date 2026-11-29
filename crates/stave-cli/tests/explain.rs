@@ -39,6 +39,7 @@ fn a_case_without_help_prints_none() {
     let want = [
         ("base shape", true),
         ("case column", false),
+        ("case dependency", false),
         ("case missing-field", false),
         ("case pattern-missing-field", false),
         ("case reserved", false),
@@ -58,6 +59,7 @@ fn a_case_without_help_prints_none() {
     let want_json = [
         ("", true),
         ("column", false),
+        ("dependency", false),
         ("missing-field", false),
         ("pattern-missing-field", false),
         ("reserved", false),
@@ -75,6 +77,34 @@ fn literal_braces_and_choices() {
     assert_eq!(c, 0);
     let choices = "\nhole <what>: text-literal, one of \"string\", \"f-string\", \"char\"\n";
     assert!(out.contains(choices), "{out}");
+}
+
+#[test]
+fn help_lines_in_both_forms() {
+    let (c, out, err) = stave(&["explain", "E0201"]);
+    assert_eq!((c, err.as_str()), (0, ""));
+    let base = out.split("\ncase ").next().unwrap_or_default();
+    assert!(base.ends_with("\n  help: `<callee>` is declared `<signature>`\n"), "{out}");
+    let (c, out, _) = stave(&["explain", "E0208"]);
+    assert_eq!(c, 0);
+    let order = "\ncase scalar-order\n  message: no method or field `<name>` on type `<type>`\n";
+    let at = out.find(order).unwrap_or_else(|| panic!("{out}"));
+    let line = "  help: scalars have no `<name>`: write `if a <cmp> b then a else b`, in parentheses";
+    assert!(out[at..].lines().any(|l| l.starts_with(line)), "{out}");
+    let (c, out, _) = stave(&["explain", "E0208", "--json"]);
+    assert_eq!(c, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let shapes = v["shapes"].as_array().unwrap();
+    assert_eq!(shapes[0]["help"], "`{callee}` is declared `{signature}`", "{out}");
+    let order = shapes.iter().find(|s| s["case"] == "scalar-order").unwrap();
+    assert!(
+        order["help"].as_str().unwrap().starts_with("scalars have no `{name}`: write `if a {cmp} b"),
+        "{out}"
+    );
+    let (c, out, _) = stave(&["explain", "E0210", "--json"]);
+    assert_eq!(c, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v["shapes"].as_array().unwrap().iter().all(|s| s.get("help").is_none()), "{out}");
 }
 
 #[test]

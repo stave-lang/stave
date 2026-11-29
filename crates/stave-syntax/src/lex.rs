@@ -483,7 +483,9 @@ fn pending_diag(src: &[u8], file: FileId, p: Pending) -> Option<Diagnostic> {
         }
         Pending::Hole { start, end, text, text_end } => {
             let hole = String::from_utf8_lossy(src.get(text..text_end).unwrap_or_default());
-            make_diag("E0006", None, &[("hole", &hole)], span(start, end), &[])
+            // `{{` is Rust's literal brace; here it opens a hole
+            let case = (src.get(start + 1) == Some(&b'{')).then_some("brace");
+            make_diag("E0006", case, &[("hole", &hole)], span(start, end), &[])
         }
         Pending::BadChar { start, end } => make_diag("E0018", None, &[], span(start, end), &[]),
         Pending::Lifetime { start, end } => {

@@ -93,6 +93,50 @@ unsized is E0911 `instance-layout` at the generic fn.
 - Any other condition is computed at run time and both arms are code, even where its value is
   known: `const OFF: bool = false; if OFF { return xs[i]; }` in a `without(trap)` fn is E1401.
 
+## §1 Method lookup
+
+`x.m()` walks the deref levels of the receiver type, outside in (`&&S`, `&S`, `S`), twice:
+
+- First pass: at each level, an inherent method of an impl that applies to exactly that type,
+  else a built-in method of it (`len` on a slice, array, or `str`; `read` / `write` on a raw
+  pointer; the int, vector, and mask methods). The first level with one decides.
+- Second pass, only when the first found nothing: at each level, a generic param's bounds
+  (none with `m` is E0901), else the trait impls that apply to exactly that type. One trait
+  instance decides; two are E0908.
+
+So a trait never changes a call that an inherent or built-in method answers:
+`impl Evil for [u8] { fn len(&self) -> usize { .. } }` leaves `s.len()` on a `&[u8]` the
+built-in, and `impl<T: view> Evil for T` leaves `v.len()` on a `&vec.Vec<u8>` the inherent
+`Vec.len`; such a trait method is called as `Evil.len(s)`.
+
+Trait impls of a package P take part in a call of package C only when C sees P and P is C, `std`,
+a direct dependency of C, or the package of the type at that level. A struct or enum belongs to
+the package that declares it; a reference `&T` or `&mut T` to that of `T` (so `impl c.Show for
+&c.T` takes part wherever `c.T` does); the other built-in types (scalars, vectors, masks, `str`,
+raw pointers, slices, arrays, tuples, fn types, ranges) belong to `std`; a generic param belongs
+to none. E0420 places impls by the same rule, except that a reference belongs to `std` there. A
+trait impl of a package two dependencies away is no candidate, so a name collision (E0908) is
+always between packages C's manifest names; a call that only such an impl would answer is E0208
+case `dependency`, naming the package to add. The filter is for method-call syntax only:
+`Trait.m(x)`, bound methods, and the impl that satisfies a bound (`T: Tr` instantiated) are
+found by the full trait ref, wherever the impl is.
+
+## §2 Escapes
+
+- Rule `Escape` of `grammar.ebnf` is the whole set, the same in `"…"`, `f"…"`, and `'…'`: `\n \t
+  \r \0 \\ \' \" \{ \}`; `\x` and two hex digits up to `7F`; `\u{..}` with one to six hex digits
+  naming a Unicode scalar value (at most `10FFFF`, not `D800`-`DFFF`). Digits only: `\x+f`,
+  `\u{+41}`, and `\u{4_1}` are no escape. Any other `\` sequence is E0203 case `malformed` at the
+  literal; the lexer only pairs a `\` with the next byte, so the literal stays one token.
+- `\x80` and up are no escape because a `str` holds UTF-8 bytes, which std's unsafe code relies
+  on. A non-ASCII char is written as itself or as `\u{..}`; other bytes go in a `[u8]` value
+  (`[0xffu8]`).
+- A char literal holds exactly one scalar value (`'a'`, `'\x41'`, `'\u{e9}'`, `'é'`); `'ab'` is
+  E0203 `malformed`.
+- In an f-string a `{` opens a hole, so `\{` is a literal `{` and the `\u{..}` form is not
+  available there: its `{` opens a hole too. A `}` alone is literal. Rust's `{{` opens a hole that
+  starts no name: E0006 case `brace`.
+
 ## §2 Type nesting depth
 
 - A type without components (a scalar, `str`, a mask, a generic parameter) is 1 level deep. A

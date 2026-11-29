@@ -48,10 +48,7 @@ fn tk(t: &lex.Tokens, tok: u32) -> u8 {
 }
 
 fn pkg_of(ds: &decls.Decls, md: &modules.Modules, d: u32) -> u32 {
-    if d == NONE || d as usize >= ds.decls() { return NONE; }
-    let m = ds.module.as_slice()[d as usize];
-    if m == NONE { return NONE; }
-    return md.mod_pkg.as_slice()[m as usize];
+    return traits.decl_pkg(ds, md.mod_pkg.as_slice(), d);
 }
 
 // The dotted path of decl d (`main.Area`, `std.core.Copy`, `main.S.impl`).
@@ -552,8 +549,7 @@ fn incoherent(tab: &types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.
     if st == ERR { return false; }
     let pkg = pkg_of(ds, md, d);
     let std_pkg = if lang.copy_tr == NONE then NONE else pkg_of(ds, md, lang.copy_tr);
-    let tag = tab.tag_of(st);
-    let local = if tag == types.TK_ADT then pkg_of(ds, md, tab.a_of(st)) == pkg else if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF then false else pkg != NONE && std_pkg == pkg;
+    let local = pkg != NONE && traits.type_pkg(tab, ds, md.mod_pkg.as_slice(), std_pkg, st) == pkg;
     if tr == NONE { return !local; }
     return !local && pkg_of(ds, md, tr) != pkg;
 }

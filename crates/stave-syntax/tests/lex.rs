@@ -101,6 +101,28 @@ fn fstring_holes_e0006() {
 }
 
 #[test]
+fn fstring_double_brace_e0006_brace() {
+    // Rust's `{{n}}`: one bad hole `{{n}`, case `brace`; the last `}` is literal
+    let l = lex(br#"f"{{n}}""#, F);
+    assert_eq!(l.tokens[0].kind, KIND_ERROR);
+    assert_eq!(l.diagnostics.len(), 1);
+    let d = &l.diagnostics[0];
+    assert_eq!(d.code(), "E0006");
+    assert_eq!(d.message(), "`{{` does not escape a brace in an f-string");
+    let s = d.primary().unwrap();
+    assert_eq!((s.offset, s.len), (2, 4));
+    let fix = d.fix().unwrap();
+    assert_eq!(
+        fix.description,
+        "write `\\{` for a literal `{`; a `}` is literal on its own, so `}}` is two braces"
+    );
+    // a single `{` that starts no name keeps the base case; `\{` is a literal brace
+    let base = &lex(br#"f"{1}""#, F).diagnostics[0];
+    assert_eq!(base.message(), "f-string hole `{1}` is not a name or field path");
+    assert!(lex(br#"f"\{n} {n}""#, F).diagnostics.is_empty());
+}
+
+#[test]
 fn unterminated_e0003_vs_newline_e0015() {
     for (src, what) in [("\"abc", "string"), ("'+", "char"), ("f\"abc", "f-string"), ("x = \"a\\", "string")]
     {

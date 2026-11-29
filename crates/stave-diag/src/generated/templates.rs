@@ -165,7 +165,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0006",
         severity: Severity::Error,
         area: "lex-parse",
-        rule: "f-string interpolation is not a name or field path",
+        rule: "f-string interpolation is not a name or field path; case `brace`: the hole starts `{{` (a literal `{` is written `\\{`)",
         retired: false,
         located: true,
         holes: &[
@@ -180,6 +180,19 @@ pub(super) static ENTRIES: &[Entry] = &[
                 ],
                 fix: Some(FixTemplate {
                     description: "bind the value to a local first (`let v = {hole};`), then write `{{v}}` in the f-string",
+                    applicability: Applicability::Placeholder,
+                    edits: &[],
+                }),
+                help: None,
+            },
+            Shape {
+                case: "brace",
+                message: "`{{{{` does not escape a brace in an f-string",
+                labels: &[
+                    LabelTemplate { at: "primary", text: "this `{{` opens a hole" },
+                ],
+                fix: Some(FixTemplate {
+                    description: "write `\\{{` for a literal `{{`; a `}}` is literal on its own, so `}}}}` is two braces",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
@@ -1482,7 +1495,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0203",
         severity: Severity::Error,
         area: "types",
-        rule: "literal out of range for its type; also overflow, division by zero, `MIN / -1`, and `MIN % -1` of an operation a const-expr evaluates (each in the operation's own type: a literal takes it from its chain), and case `index`: a const-expr index past the end of its const array; case `index-empty`: an index into an empty const array",
+        rule: "literal out of range for its type; also overflow, division by zero, `MIN / -1`, and `MIN % -1` of an operation a const-expr evaluates (each in the operation's own type: a literal takes it from its chain), and case `index`: a const-expr index past the end of its const array; case `index-empty`: an index into an empty const array; case `malformed`: bad digits or suffix, an escape outside rule `Escape` of the grammar (`\\x80` and up included), or a char literal of other than one char",
         retired: false,
         located: true,
         holes: &[
@@ -1551,7 +1564,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     LabelTemplate { at: "primary", text: "bad digits, suffix, or escape" },
                 ],
                 fix: Some(FixTemplate {
-                    description: "write digits of the literal's base and an int or float type suffix (`5u8`, `1.0f32`), or a valid escape",
+                    description: "write digits of the literal's base and an int or float type suffix (`5u8`, `1.0f32`), or an escape: `\\n \\t \\r \\0 \\\\ \\' \\\" \\{{ \\}}`, `\\x00` to `\\x7F`, `\\u{{H}}` with 1 to 6 hex digits (not in an f-string)",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
@@ -1806,7 +1819,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0208",
         severity: Severity::Error,
         area: "types",
-        rule: "no method or field `<name>` on type `<T>`; case `scalar-order`: `max` or `min` on an int or float, the base text with a `help` that writes the comparison; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)",
+        rule: "no method or field `<name>` on type `<T>`; case `scalar-order`: `max` or `min` on an int or float, the base text with a `help` that writes the comparison; case `dependency`: only a trait impl of a package that takes no part in the call (not the calling package, `std`, a direct dependency, or the package of the receiver type at that level, of `T` for `&T` and `&mut T`) has the method, and the fix names the package to add; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)",
         retired: false,
         located: true,
         holes: &[
@@ -1816,6 +1829,7 @@ pub(super) static ENTRIES: &[Entry] = &[
             Hole { name: "mask", kind: HoleKind::Type, choices: &[] },
             Hole { name: "missing", kind: HoleKind::Pattern, choices: &[] },
             Hole { name: "name", kind: HoleKind::Name, choices: &[] },
+            Hole { name: "package", kind: HoleKind::Name, choices: &[] },
             Hole { name: "signature", kind: HoleKind::Source, choices: &[] },
             Hole { name: "type", kind: HoleKind::Type, choices: &[] },
         ],
@@ -1841,6 +1855,19 @@ pub(super) static ENTRIES: &[Entry] = &[
                 ],
                 fix: Some(FixTemplate {
                     description: "name a field of the row struct, or add field `{name}` to it",
+                    applicability: Applicability::Placeholder,
+                    edits: &[],
+                }),
+                help: None,
+            },
+            Shape {
+                case: "dependency",
+                message: "no method `{name}` on type `{type}` here: package `{package}` supplies one, but it is no direct dependency of this package",
+                labels: &[
+                    LabelTemplate { at: "primary", text: "the trait impls of `{package}` take no part in this call" },
+                ],
+                fix: Some(FixTemplate {
+                    description: "add `{package}` to `[dependencies]` in `stave.toml`",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
@@ -5730,7 +5757,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0908",
         severity: Severity::Error,
         area: "generics",
-        rule: "ambiguous method call: method lookup (inherent impls first, then every trait impl of the receiver type in the calling package and its dependencies; for a generic type, its bounds) finds the method in two traits, or (case `impls`, `impls-static` for a fn without `self`) in two instances of one trait with other trait args: two impls, or two bounds `T: Tr<u8> + Tr<u16>` (impls with the same trait args are E0903, not this); case `for`, `for-mut` for a `&mut` source: two traits, or two instances of one trait (named with their args), give the `next` of a `for` source, which the loop calls unqualified (when neither `next` has the iterator shape: E0219 `next-shape`). The fix names each trait instance as the calling module does: by its name, or through an import of its module (with the `import` to add when there is none), with its trait args",
+        rule: "ambiguous method call: method lookup (the inherent and built-in methods of every deref level first, then the trait methods of each level: trait impls of the calling package, `std`, its direct dependencies, and the receiver type's package; for a generic type, its bounds) finds the method in two traits, or (case `impls`, `impls-static` for a fn without `self`) in two instances of one trait with other trait args: two impls, or two bounds `T: Tr<u8> + Tr<u16>` (impls with the same trait args are E0903, not this); case `for`, `for-mut` for a `&mut` source: two traits, or two instances of one trait (named with their args), give the `next` of a `for` source, which the loop calls unqualified (when neither `next` has the iterator shape: E0219 `next-shape`). The fix names each trait instance as the calling module does: by its name, or through an import of its module (with the `import` to add when there is none), with its trait args",
         retired: false,
         located: true,
         holes: &[

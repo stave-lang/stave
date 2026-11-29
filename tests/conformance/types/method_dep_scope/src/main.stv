@@ -1,0 +1,28 @@
+//~ STDOUT expected_stdout.txt
+import std.io;
+import a;
+
+trait Mine {
+    fn show(&self) -> u32;
+}
+
+impl Mine for u32 {
+    fn show(&self) -> u32 {
+        return 2;
+    }
+}
+
+fn main() -> i32 {
+    let x: u32 = 5;
+    let own: u32 = x.show();
+    let dep: u32 = a.via_a(x);
+    let t = a.make(3);
+    let typ: u32 = t.show();
+    let r = &t;
+    let by_ref: u32 = r.peek();
+    let mut u = a.make(4);
+    let m = &mut u;
+    let by_mut: u32 = m.poke();
+    io.print(f"{own} {dep} {typ} {by_ref} {by_mut}\n");
+    return 0;
+}
