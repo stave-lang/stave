@@ -4102,14 +4102,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let ty = if last {
                     node_ty
                 } else {
-                    let mut name = paren.saturating_sub(1);
-                    if icx.is(name, Term::Gt) || icx.is(name, Term::GtGt) {
-                        while name > icx.a(n) && !icx.is(name, Term::ColonColon) {
-                            name -= 1;
-                        }
-                        name = name.saturating_sub(1);
-                    }
-                    match self.tb.target(name) {
+                    match self.tb.callee(paren).and_then(|name| self.tb.target(name)) {
                         Some(Target::Builtin { ret, .. }) => *ret,
                         _ => TypeId::NONE,
                     }

@@ -165,6 +165,11 @@ pub struct TypedBody {
     /// token of a field, method, or path step, the `(` of a call, the `[` of an index, the `.{`
     /// of a struct literal, the operator token of a user-type operator), sorted by token.
     pub targets: Vec<(u32, Target)>,
+    /// Per call, by its `(`, sorted: the token naming its callee (a method's or path step's name,
+    /// a path's head before its `::<..>`, else the token before `(`), where a [`Target::Method`]
+    /// or [`Target::Builtin`] of the call is keyed. Read from the chain's steps: a turbofish's
+    /// args may hold any tokens, `::` too.
+    pub callees: Vec<(u32, u32)>,
     /// The operand type of each `?`, keyed by its token, sorted: a value the step reads whole that
     /// has no node of its own when `?` follows another step.
     pub tries: Vec<(u32, TypeId)>,
@@ -256,6 +261,11 @@ impl TypedBody {
     /// The target recorded at token `tok`.
     pub fn target(&self, tok: u32) -> Option<&Target> {
         self.targets.binary_search_by_key(&tok, |x| x.0).ok().map(|i| &self.targets[i].1)
+    }
+
+    /// The token naming the callee of the call whose `(` is `paren` ([`TypedBody::callees`]).
+    pub fn callee(&self, paren: u32) -> Option<u32> {
+        self.callees.binary_search_by_key(&paren, |x| x.0).ok().map(|i| self.callees[i].1)
     }
 
     /// The kind of the `for` loop at node `f` (`None`: its source is no source, an error).
@@ -960,6 +970,7 @@ fn empty_body(j: Job) -> TypedBody {
         node_types: Vec::new(),
         locals: Vec::new(),
         targets: Vec::new(),
+        callees: Vec::new(),
         tries: Vec::new(),
         coercions: Vec::new(),
         sites: Vec::new(),
@@ -1219,6 +1230,8 @@ pub(crate) struct Ck<'a> {
     /// Per call step (the token its target is keyed at: the `(`, or a method's name): its
     /// argument nodes, each passed by value as a copy ([`Ck::value_sizes`]).
     pub call_args: Vec<(u32, Vec<u32>)>,
+    /// Per call, by its `(`: the token naming its callee ([`TypedBody::callees`]).
+    pub callees: FxHashMap<u32, u32>,
     /// Per checked call of a declared fn or method, by its closing `)`: the callee
     /// ([`Ck::called`]). Read by `help` lines only.
     pub call_results: FxHashMap<u32, DeclId>,
@@ -1314,6 +1327,7 @@ fn check_body(w: World<'_>, global: &TypeTable, icx: ItemCx<'_>, j: Job) -> Body
         loop_rows: Vec::new(),
         selects: Vec::new(),
         call_args: Vec::new(),
+        callees: FxHashMap::default(),
         call_results: FxHashMap::default(),
         help_callee: None,
         assign_lhs: Vec::new(),
@@ -2319,6 +2333,11 @@ impl<'a> Ck<'a> {
             node_types,
             locals,
             targets: std::mem::take(&mut self.targets),
+            callees: {
+                let mut c: Vec<(u32, u32)> = self.callees.drain().collect();
+                c.sort_unstable();
+                c
+            },
             tries: {
                 let mut t = std::mem::take(&mut self.tries);
                 t.sort_by_key(|x| x.0);

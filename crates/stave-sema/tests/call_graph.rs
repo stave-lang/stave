@@ -760,3 +760,35 @@ fn main() {
     assert!(!d.lines().any(|l| l.starts_with("cycle") && !l.ends_with(" drop")), "{}", own(&d));
     check_invariants(&tc.call_graph);
 }
+
+/// A method call's fn-valued args reach the callee's param whatever its turbofish holds: 300
+/// type args, or a const arg that spells `::` itself.
+#[test]
+fn method_turbofish_args_flow_to_the_callee() {
+    let params: Vec<String> = (0..300).map(|i| format!("T{i}")).collect();
+    let args = vec!["u8"; 300].join(", ");
+    let src = format!(
+        "struct S {{ k: u32 }}
+impl S {{
+    fn many<{}>(&self, f: fn() -> u32) -> u32 {{ return f(); }}
+    fn sized<const N: usize>(&self, f: fn() -> u32) -> u32 {{ return f(); }}
+}}
+fn leaf() -> u32 {{ return 1u32; }}
+fn main() {{
+    let s = S.{{ k: 0u32 }};
+    let a = s.many::<{args}>(leaf);
+    let b = s.sized::<{{size_of::<u8>()}}>(fn() -> u32 {{ return 2u32; }});
+}}
+",
+        params.join(", ")
+    );
+    let (_p, tc, d) = dump(&src);
+    let edge = |from: &str, to: &str| {
+        let hit =
+            |l: &str| l.starts_with(&format!("edge {from}")) && l.contains(&format!("> -> {to} indirect"));
+        assert!(d.lines().any(hit), "no `{from}..> -> {to} indirect` in:\n{}", own(&d));
+    };
+    edge("main.S.many<", "main.leaf");
+    edge("main.S.sized<", "main.main.0");
+    check_invariants(&tc.call_graph);
+}

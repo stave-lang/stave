@@ -1244,7 +1244,7 @@ impl<'a> FnCx<'a> {
                     kid += 1;
                     a.map(|a| icx.kids_vec(a)).unwrap_or_default()
                 };
-                cur = Cur::Val(self.call(n, cur, prim, p, &args));
+                cur = Cur::Val(self.call(cur, prim, p, &args));
                 p = close + 1;
                 continue;
             }
@@ -1774,19 +1774,8 @@ impl<'a> FnCx<'a> {
         Some(out)
     }
 
-    fn call(&mut self, n: u32, cur: Cur, prim: u32, paren: u32, args: &[u32]) -> E {
-        let icx = self.icx;
-        let ctok = {
-            let mut t = paren.saturating_sub(1);
-            if icx.is(t, Term::Gt) || icx.is(t, Term::GtGt) {
-                let mut k = t;
-                while k > icx.a(n) && !icx.is(k, Term::ColonColon) {
-                    k -= 1;
-                }
-                t = k.saturating_sub(1);
-            }
-            t
-        };
+    fn call(&mut self, cur: Cur, prim: u32, paren: u32, args: &[u32]) -> E {
+        let ctok = self.tb().callee(paren).unwrap_or(paren.saturating_sub(1));
         self.cur_tok = ctok;
         let tgt = self.target(paren).cloned();
         match tgt {
