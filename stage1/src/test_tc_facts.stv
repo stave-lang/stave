@@ -166,6 +166,24 @@ test fn bindings_per_body() {
     debug.assert(fx.cw.as_slice()[arg] == u32_t(&mut sg), "an argument's wanted type: its param with the call's bindings");
 }
 
+const SILENT: &str = "fn ends(c: bool) -> u32 {\n    if c {\n        return 1;\n    }\n}\nfn all(c: bool) -> u32 {\n    if c {\n        return 1;\n    } else {\n        return 2;\n    }\n}\nfn spin() -> u32 {\n    loop {}\n}\nfn arms(o: Option<u32>) -> u32 {\n    match o {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn left(x: u32) {\n    x;\n}\nfn far(x: u32) -> u32 { return x << 40; }\nfn near(x: u32) -> u32 { return x << (3); }\nfn alone() {\n    spawn {}\n}\nfn inside() {\n    scope {\n        spawn {}\n    }\n}\nfn rep() -> [Option<u32>; 2] { return [Option.None; 2]; }\nfn raw(p: *const u32) -> u32 { return *p; }\nfn raw_ok(p: *const u32) -> u32 { return unsafe(\"p is valid\") *p; }\nstruct S2 { v: u32 }\nfn gen<T: Copy>(x: T) -> T { return x; }\nfn bad_bound(s: S2) -> S2 { return gen(s); }\nfn ok_bound() -> u32 { return gen(1u32); }\n";
+
+// Bodies where stage0 may report a code the checker does not: flagged, the others not.
+test fn silent_forms() {
+    let (o, _, tc) = check(SILENT);
+    let fx = &tc.fx;
+    let names = ["ends", "left", "far", "alone", "rep", "raw", "bad_bound"];
+    for i in 0..names.len() {
+        let d = item(&o, names[i]) as usize;
+        debug.assert(fx.body.as_slice()[d] & tc_facts.B_ERROR_UNK != 0, "a form where stage0 may report: error state unknown");
+    }
+    let clean = ["all", "spin", "arms", "near", "inside", "raw_ok", "ok_bound"];
+    for i in 0..clean.len() {
+        let d = item(&o, clean[i]) as usize;
+        debug.assert(fx.body.as_slice()[d] == tc_facts.B_CHECKED, "every path ends, a small shift, a spawn in a scope: no flag");
+    }
+}
+
 const COERCE: &str = "fn take(s: &[u32]) {}\nfn rd(m: &u32) {}\nfn wr(m: &mut u32) {}\nfn ts(s: &str) {}\nfn nv() -> never { loop {} }\nfn run(q: &mut u32, c: bool) {\n    let a = [1u32, 2u32];\n    take(&a);\n    let mut x: u32 = 1;\n    rd(&mut x);\n    wr(q);\n    ts(f\"{x}\");\n    if c {\n        let n: u32 = nv();\n    }\n}\n";
 
 test fn coercions() {

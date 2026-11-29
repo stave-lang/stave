@@ -1,0 +1,498 @@
+// The checker diagnostics of stage0 this stage does not report (types/facts). A body in which
+// stage0 may report one gets `tc_facts.B_ERROR_UNK`: its error state is not known here, so a
+// later pass treats it as stage0 treats a body with an error (it is not built). The bit is set at
+// a site the checker passes over without reporting (`stage0_only`), and after a body's check by
+// its forms (`silent_scan`), each form a superset of where stage0 reports the code:
+// - not a fn or method (a const or static initializer: E0205, E0417, E0809, E0904 of the
+//   evaluator);
+// - a `kernel` or `dispatch` fn, a `test fn` with params (E0214 and the rules of those forms);
+// - a `requires` / `ensures` clause (E0211, E0212, E0213);
+// - E0207: a fn whose return type is not `()` and whose block does not surely end every path,
+//   or a `-> never` fn with a `return`; a block surely ends every path when one of its statements
+//   does: `return`, `break`, `continue`, an expression statement of type `never`, a `loop` no
+//   `break` leaves, an `if` with an `else` whose blocks all do, a `match` whose arms all do,
+//   an `unsafe`, `strict`, `emulate`, `scope`, or plain block that does (stage0's `diverges`
+//   says so in each of these, and in more);
+// - E0210: an expression statement without assignment whose type is not `()` or `never`;
+// - E0801 / E0808: a `spawn` with no `scope` around it in its fn, closure, or `spawn` body;
+// - E0219, E0503, E0601: a `for` loop of no decided kind, a chunk loop without a tail clause,
+//   or one that binds `&mut` lanes from a source that is not a `&mut` sequence;
+// - E0205: a shift `<<` / `>>` (also `<<=` / `>>=`) by an int literal (through parentheses) no
+//   smaller than the bits of its left operand's int or lane type, or by anything that names a
+//   const;
+// - E0418: an array repeat `[e; n]` of a length other than 1 whose element type is not Copy in
+//   the body's environment;
+// - a fn item made a value that is `unsafe`, `extern`, has a param `from` clause or a fn-typed
+//   param (`thread.join`, `par_for`, `par_for_mut` among those: E0807); a step whose callee is
+//   variadic (E0813), a `Drop` method (E0909), or needs a target feature the body has not
+//   proven (E0704), or a call through a fn value whose type needs one (E0704).
+// - a node, binding, param, or return whose type holds a vector, mask, aligned slice, or fn type
+//   that needs a feature (the SIMD rules and lowering gates of the checker: E0601 to E0609,
+//   E0701 to E0704);
+//   a `for` loop with a type annotation that is no chunk loop, or with a tail clause (E0601,
+//   E0609);
+// - a field, column, struct literal, or inherent method without `pub` of another module
+//   (E0106, which this stage reports for patterns only);
+// - a `from` clause or a feature name inside the block (a closure's or a fn type's: E0514,
+//   E0515, E0708);
+// - an `unsafe` fn or `extern` import called, a raw pointer dereferenced, or a built-in method
+//   on a raw pointer, outside an `unsafe` block or expression (E0803); a `static` named (E0809);
+// - a step binding generic params (`silent_bounds`).
+// Not covered (bodies that may still differ): see `tc_facts.B_ERROR_UNK`.
+import ast;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import items;
+import lex;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import consteval;
+import ir.types;
+import prims.col;
+import std.vec;
+
+const NONE: u32 = tc_rows.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
+const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
+const K_FN_DECL: u8 = node_kinds.KIND_FN_DECL;
+const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
+const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
+const K_SHIFT: u8 = node_kinds.KIND_SHIFT;
+const K_STMT: u8 = node_kinds.KIND_STMT;
+const K_STMT_ARM: u8 = node_kinds.KIND_STMT_ARM;
+const K_TAIL_CLAUSE: u8 = node_kinds.KIND_TAIL_CLAUSE;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+const K_TYPE: u8 = node_kinds.KIND_TYPE;
+const K_FROM: u8 = node_kinds.KIND_FROM;
+const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
+const K_PARAM_FROM: u8 = node_kinds.KIND_PARAM_FROM;
+
+impl tc_rows.Typeck {
+    // The body being checked may have a stage0 diagnostic this stage does not report.
+    pub fn stage0_only(&mut self) {
+        self.fx.silent(self.cur_d, self.pass);
+    }
+
+    // After the check of body d (decl node g, rows lo..=g, item rows from base): its forms where
+    // stage0 may report a code this stage does not.
+    pub fn silent_scan(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) {
+        // the token ranges of `unsafe` blocks and expressions
+        let mut ua = vec.Vec::<u32>.new();
+        let mut ub = vec.Vec::<u32>.new();
+        for r in lo..g + 1 {
+            let a = tree.tok.as_slice()[r];
+            if tk(t, a) == terminals.T_KW_UNSAFE {
+                ua.push(a);
+                ub.push(tree.tok_end.as_slice()[r]);
+            }
+        }
+        if self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g, ua.as_slice(), ub.as_slice()) || self.silent_steps(sg, ds, t, ua.as_slice(), ub.as_slice()) { self.stage0_only(); }
+    }
+
+    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize, ua: &[u32], ub: &[u32]) -> bool {
+        let dk = ds.kind.as_slice()[d as usize];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD { return true; }
+        let tab = &sg.cx.tab;
+        let fl = ds.flags.as_slice()[d as usize];
+        let ps = sg.params.row(d as usize);
+        for j in 0..ps.len() + 1 {
+            let x = if j < ps.len() then ps[j] else sg.cx.ty.as_slice()[d as usize];
+            if simd_ty(tab, x) { return true; }
+        }
+        let blk = consteval.child(tree, base, g, K_BLOCK);
+        let (blo, bhi) = if blk == NONE then (0u32, 0u32) else (tree.tok.as_slice()[blk as usize], tree.tok_end.as_slice()[blk as usize]);
+        if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 || (fl & decls.F_TEST != 0 && (sg.params.row(d as usize).len() > 0 || sg.feats.as_slice()[d as usize] != 0)) { return true; }
+        let mut div = col.filled(g + 1 - lo, false);
+        // per `loop`: a `break` of its own (one whose innermost loop it is)
+        let mut brk = col.filled(g + 1 - lo, false);
+        for r in lo..g + 1 {
+            if consteval.kind(tree, r) != K_STMT || tk(t, tree.tok.as_slice()[r]) != terminals.T_KW_BREAK { continue; }
+            let l = own_loop(sg, t, tree, r);
+            if l != NONE && l as usize >= lo && l as usize <= g { brk.as_mut_slice()[l as usize - lo] = true; }
+        }
+        let mut has_return = false;
+        for r in lo..g + 1 {
+            let k = consteval.kind(tree, r);
+            let a = tree.tok.as_slice()[r];
+            let ks = tree.kids.row(r);
+            let mut dv = false;
+            if k == K_REQUIRES || k == K_ENSURES { return true; }
+            if simd_ty(tab, self.nty.as_slice()[r]) || simd_ty(tab, self.loc.as_slice()[r]) { return true; }
+            if (k == K_FROM || k == K_PARAM_FROM || k == K_FEATURE) && a >= blo && a < bhi { return true; }
+            if k == K_UNARY && tk(t, a) == terminals.T_STAR && ks.len() == 1 {
+                let o = self.nty.as_slice()[base + ks[0] as usize];
+                if o != NONE && o != UNK && o != ERR && !tc_rows.is_lit(o) && tab.tag_of(o) == types.TK_PTR && !inside(ua, ub, a) { return true; }
+            }
+            if k == K_EXPR_STMT {
+                let e = base + ks[ks.len() - 1] as usize;
+                let v = self.nty.as_slice()[e];
+                if ks.len() == 1 && v != self.t_unit && v != self.t_never { return true; }
+                dv = v == self.t_never;
+                if ks.len() == 3 {
+                    let op = tk(t, tree.tok.as_slice()[base + ks[1] as usize]);
+                    let lt = self.nty.as_slice()[base + ks[0] as usize];
+                    if (op == terminals.T_LT_LT_EQ || op == terminals.T_GT_GT_EQ) && self.big_shift(tab, set, t, cut, tree, base, lt, e) { return true; }
+                }
+            } else if k == K_STMT {
+                let kw = tk(t, a);
+                if kw == terminals.T_KW_RETURN { has_return = true; }
+                if kw == terminals.T_KW_RETURN || kw == terminals.T_KW_BREAK || kw == terminals.T_KW_CONTINUE {
+                    dv = true;
+                } else if kw == terminals.T_KW_LOOP {
+                    dv = !brk.as_slice()[r - lo];
+                } else if kw == terminals.T_KW_MATCH {
+                    let mut arms: u32 = 0;
+                    dv = true;
+                    for j in 0..ks.len() {
+                        let c = base + ks[j] as usize;
+                        if consteval.kind(tree, c) != K_STMT_ARM { continue; }
+                        arms = arms + 1;
+                        if !div.as_slice()[c - lo] { dv = false; }
+                    }
+                    dv = dv && arms > 0;
+                } else if kw == terminals.T_KW_SPAWN {
+                    if !in_scope(sg, t, tree, r) { return true; }
+                } else if kw != terminals.T_KW_LET && kw != terminals.T_KW_WHILE {
+                    // `if`, an expression statement, a block of any kind: its first kid's
+                    for j in 0..ks.len() {
+                        let c = base + ks[j] as usize;
+                        let ck = consteval.kind(tree, c);
+                        if ck == K_IF_STMT || ck == K_EXPR_STMT || ck == K_BLOCK {
+                            dv = div.as_slice()[c - lo];
+                            break;
+                        }
+                    }
+                }
+            } else if k == K_IF_STMT {
+                dv = ks.len() == 3 && div.as_slice()[base + ks[1] as usize - lo] && div.as_slice()[base + ks[2] as usize - lo];
+            } else if k == K_STMT_ARM {
+                dv = div.as_slice()[base + ks[ks.len() - 1] as usize - lo];
+            } else if k == K_BLOCK {
+                for j in 0..ks.len() {
+                    if div.as_slice()[base + ks[j] as usize - lo] { dv = true; }
+                }
+            } else if k == K_FOR_STMT {
+                if self.silent_for(tab, tree, base, r) { return true; }
+            } else if k == K_SHIFT {
+                let lt = self.nty.as_slice()[r];
+                for j in 1..ks.len() {
+                    let c = base + ks[j] as usize;
+                    let op = tk(t, tree.tok.as_slice()[c] - 1);
+                    if (op == terminals.T_LT_LT || op == terminals.T_GT_GT) && self.big_shift(tab, set, t, cut, tree, base, lt, c) { return true; }
+                }
+            } else if k == K_PRIMARY && tk(t, a) == terminals.T_L_BRACKET && ks.len() == 2 && tk(t, tree.tok_end.as_slice()[base + ks[0] as usize]) == terminals.T_SEMI {
+                if self.silent_repeat(sg, r, base + ks[0] as usize) { return true; }
+            }
+            div.as_mut_slice()[r - lo] = dv;
+        }
+        let ret = sg.cx.ty.as_slice()[d as usize];
+        if ret == self.t_never && has_return { return true; }
+        if ret == self.t_unit || ret == ERR { return false; }
+        let b = consteval.child(tree, base, g, K_BLOCK);
+        return b == NONE || !div.as_slice()[b as usize - lo];
+    }
+
+    // `for` row r: no kind decided, or a chunk loop stage0 may refuse.
+    fn silent_for(&self, tab: &types.Table, tree: &ast.Ast, base: usize, r: usize) -> bool {
+        let fk = self.fx.fk.as_slice()[r];
+        if fk & tc_facts.FK_KIND == tc_facts.FK_NONE { return true; }
+        let tl = consteval.child(tree, base, r, K_TAIL_CLAUSE) != NONE;
+        if fk & tc_facts.FK_CHUNK == 0 { return tl || consteval.child(tree, base, r, K_TYPE) != NONE; }
+        if !tl { return true; }
+        let b = self.acc.as_slice()[r];
+        let mb = b != NONE && b != UNK && b != ERR && tab.tag_of(b) == types.TK_REF && tab.a_of(b) == 1;
+        let kk = fk & tc_facts.FK_KIND;
+        return mb && kk != tc_facts.FK_SEQ_MUT && kk != tc_facts.FK_VEC_SEQ_MUT;
+    }
+
+    // Whether amount row c of a shift of a value of type lt may be stage0's E0205: an int literal
+    // (through parentheses) no smaller than lt's bits, or a form that names a const.
+    fn big_shift(&self, tab: &types.Table, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, base: usize, lt: u32, c: usize) -> bool {
+        let mut x = c;
+        while consteval.kind(tree, x) == K_PRIMARY && tk(t, tree.tok.as_slice()[x]) == terminals.T_L_PAREN && tree.kids.row(x).len() == 1 {
+            x = base + tree.kids.row(x)[0] as usize;
+        }
+        let a = tree.tok.as_slice()[x];
+        if consteval.kind(tree, x) == K_PRIMARY && tk(t, a) == terminals.T_INT_LIT && tree.tok_end.as_slice()[x] == a + 1 {
+            if lt == NONE || lt == UNK || lt == ERR { return false; }
+            let el = if tab.tag_of(lt) == types.TK_VECTOR then tab.a_of(lt) else lt;
+            if tab.tag_of(el) != types.TK_INT { return false; }
+            let (mag, big, _) = consteval.parse_int(tc_rows.tok_text(t, set, cut, self.it, a, false));
+            return big || mag >= tab.int_bits(el) as u64;
+        }
+        for r in self.fx_lo..self.fx.rows() {
+            let tok = self.fx.tok.as_slice()[r];
+            if tok >= tree.tok.as_slice()[c] && tok < tree.tok_end.as_slice()[c] && self.fx.kind.as_slice()[r] == tc_facts.T_GLOBAL { return true; }
+        }
+        return false;
+    }
+
+    // Array repeat row r with element row e: stage0's E0418 unless the length is 1 or the
+    // element is Copy in the body's environment (a question not answered yet: the body is
+    // checked again; in the last round it stays marked).
+    fn silent_repeat(&mut self, sg: &sigs.Sigs, r: usize, e: usize) -> bool {
+        let tab = &sg.cx.tab;
+        let at = self.nty.as_slice()[r];
+        let et = self.nty.as_slice()[e];
+        if at == NONE || at == UNK || at == ERR || tab.tag_of(at) != types.TK_ARRAY { return false; }
+        let xs = tab.x(at);
+        if xs[0] == types.GA_VALUE && xs[1] == 1 && xs[2] == 0 { return false; }
+        if et == NONE || et == UNK || et == ERR { return false; }
+        let tag = tab.tag_of(et);
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_PTR { return false; }
+        if tag == types.TK_REF && tab.a_of(et) == 0 { return false; }
+        let cp = self.tq.tr.lang.copy_tr;
+        if cp == NONE { return true; }
+        let env = self.tq.env_of(sg, self.sc);
+        return self.tq.holds(sg, env, et, cp) != tc_traits.A_YES;
+    }
+
+    // The steps of the check: a callee stage0 refuses or gates at a call or as a value.
+    fn silent_steps(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, ua: &[u32], ub: &[u32]) -> bool {
+        let tab = &sg.cx.tab;
+        for r in self.fx_lo..self.fx.rows() {
+            let k = self.fx.kind.as_slice()[r];
+            let tok = self.fx.tok.as_slice()[r];
+            if self.silent_bounds(sg, ds, r) { return true; }
+            if k == tc_facts.T_BUILTIN {
+                let rt = self.fx.ty.as_slice()[r];
+                if rt != NONE && rt != UNK && rt != ERR && tab.tag_of(rt) == types.TK_PTR && !inside(ua, ub, tok) { return true; }
+                continue;
+            }
+            if self.private_step(ds, r) { return true; }
+            if k == tc_facts.T_GLOBAL {
+                let c = self.fx.decl.as_slice()[r];
+                if c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_STATIC { return true; }
+                continue;
+            }
+            if k == tc_facts.T_FN_VALUE {
+                let ft = self.fx.ty.as_slice()[r];
+                if ft == NONE || ft == UNK || ft == ERR || tab.tag_of(ft) != types.TK_FN { continue; }
+                let n = tab.a_of(ft) as usize;
+                let xs = tab.x(ft);
+                let need = (xs[n + 1] as u64) << 32 | xs[n + 2] as u64;
+                if need & ~self.proven != 0 { return true; }
+                continue;
+            }
+            let c = if k == tc_facts.T_OP then self.fx.meth.as_slice()[r] else self.fx.decl.as_slice()[r];
+            if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_OP && k != tc_facts.T_NEXT { continue; }
+            if c == NONE || c as usize >= ds.decls() { continue; }
+            let ci = c as usize;
+            let fl = sg.sflags.as_slice()[ci];
+            if (fl & sigs.SF_UNSAFE != 0 || ds.flags.as_slice()[ci] & decls.F_EXTERN_IMPORT != 0) && !inside(ua, ub, tok) { return true; }
+            let value = k == tc_facts.T_FN && tk(t, tok) != terminals.T_L_PAREN;
+            if value && (fl & (sigs.SF_UNSAFE | sigs.SF_ABI_C) != 0 || sg.pfrom.row(ci).len() > 0 || in_thread(ds, sg, c)) { return true; }
+            if fl & sigs.SF_VARIADIC != 0 { return true; }
+            if sg.feats.as_slice()[ci] & ~self.proven != 0 { return true; }
+            let p = ds.parent.as_slice()[ci];
+            let drop = self.tq.tr.lang.drop;
+            if drop != NONE && (p == drop || p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_IMPL && ds.impl_trait.as_slice()[p as usize] == drop) { return true; }
+        }
+        return false;
+    }
+}
+
+impl tc_rows.Typeck {
+    // Whether target row r of the check names a member stage0 refuses as private here (E0106): a
+    // field or column without `pub` of a struct of another module, a struct literal of one with
+    // such a field, an inherent method without `pub` of another module.
+    fn private_step(&self, ds: &decls.Decls, r: usize) -> bool {
+        let k = self.fx.kind.as_slice()[r];
+        let c = self.fx.decl.as_slice()[r];
+        if c == NONE || c as usize >= ds.decls() || ds.module.as_slice()[c as usize] == self.module { return false; }
+        let n = ds.decls();
+        if k == tc_facts.T_FIELD || k == tc_facts.T_COLUMN || k == tc_facts.T_STRUCT {
+            // the fields follow their struct, in order
+            let ix = self.fx.idx.as_slice()[r];
+            let mut f = c as usize + 1;
+            while f < n && ds.parent.as_slice()[f] == c && ds.kind.as_slice()[f] == decls.DK_FIELD {
+                let private = ds.flags.as_slice()[f] & decls.F_PUB == 0;
+                if private && (k == tc_facts.T_STRUCT || ds.index.as_slice()[f] == ix) { return true; }
+                f = f + 1;
+            }
+            return false;
+        }
+        if k != tc_facts.T_METHOD && k != tc_facts.T_NEXT && k != tc_facts.T_FN { return false; }
+        if ds.kind.as_slice()[c as usize] != decls.DK_METHOD { return false; }
+        let p = ds.parent.as_slice()[c as usize];
+        let inherent = p != NONE && ds.impl_trait.as_slice()[p as usize] == NONE;
+        return inherent && ds.flags.as_slice()[c as usize] & decls.F_PUB == 0;
+    }
+
+    // Whether target row r of the check binds generic params whose bounds stage0 checks at the
+    // step (E0901 `unsatisfied`, E1407, E1410, E0910) or a view to a param without `view`
+    // (E0412, E0414): a binding a bound of which does not hold in the body's environment (a
+    // question not answered yet: the body is checked again; in the last round it stays marked),
+    // a bound with trait arguments, or a type that may be a view for a param without `view`.
+    fn silent_bounds(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, r: usize) -> bool {
+        let k = self.fx.kind.as_slice()[r];
+        let b = self.fx.blo.as_slice()[r];
+        if b == NONE { return false; }
+        let c = if k == tc_facts.T_OP then self.fx.meth.as_slice()[r] else self.fx.decl.as_slice()[r];
+        if c == NONE || c as usize >= ds.decls() { return false; }
+        // the decls whose generic params the bindings fill, in order
+        let mut owners = vec.Vec::<u32>.new();
+        let ck = ds.kind.as_slice()[c as usize];
+        let p = ds.parent.as_slice()[c as usize];
+        if ck == decls.DK_METHOD || ck == decls.DK_TRAIT_METHOD || ck == decls.DK_VARIANT {
+            if p != NONE { owners.push(p); }
+        }
+        if ck != decls.DK_VARIANT && k != tc_facts.T_OP { owners.push(c); }
+        let gl = sg.cx.gens.lo.as_slice();
+        let mut i = b as usize;
+        for j in 0..owners.len() {
+            let o = owners.as_slice()[j] as usize;
+            for gp in gl[o] as usize..gl[o + 1] as usize {
+                if i >= self.binds.len() { return true; }
+                let v = self.binds.as_slice()[i];
+                i = i + 1;
+                if v == NONE || v == ERR || v == UNK || v & 0xc000_0000 == 0x4000_0000 { continue; }
+                if !sg.cx.gens.is_view.as_slice()[gp] && self.may_view(sg, ds, v) { return true; }
+                let bs = sg.gp_bounds.row(gp);
+                for q in 0..bs.len() {
+                    let x = bs[q] as usize;
+                    if sg.b_args.row(x).len() > 0 { return true; }
+                    let env = self.tq.env_of(sg, self.sc);
+                    if self.tq.holds(sg, env, v, sg.b_trait.as_slice()[x]) != tc_traits.A_YES { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Whether a value of type v may be a view: it holds a reference, a fn value, a view struct or
+    // enum, or a generic param of the body's with `view`, at any depth; any type this does not
+    // take apart.
+    fn may_view(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> bool {
+        let tab = &sg.cx.tab;
+        let mut st = vec.Vec::<u32>.new();
+        st.push(v);
+        while st.len() > 0 {
+            let x = st.as_slice()[st.len() - 1];
+            st.truncate(st.len() - 1);
+            if x == NONE || x == ERR || x == UNK { return true; }
+            let tag = tab.tag_of(x);
+            if tag == types.TK_REF || tag == types.TK_FN || tag == types.TK_SELF { return true; }
+            if tag == types.TK_PARAM {
+                let gp = self.sc.row(tab.a_of(x));
+                if gp == NONE || sg.cx.gens.is_view.as_slice()[gp as usize] { return true; }
+                continue;
+            }
+            if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
+                st.push(tab.a_of(x));
+                continue;
+            }
+            if tag == types.TK_TUPLE {
+                st.extend_from_slice(tab.x(x));
+                continue;
+            }
+            if tag == types.TK_ADT {
+                if ds.flags.as_slice()[tab.a_of(x) as usize] & decls.F_VIEW != 0 { return true; }
+                let xs = tab.x(x);
+                let mut j: usize = 0;
+                while j + 2 < xs.len() {
+                    if xs[j] == types.GA_TYPE { st.push(xs[j + 1]); }
+                    j = j + 3;
+                }
+                continue;
+            }
+            if tag != types.TK_INT && tag != types.TK_FLOAT && tag != types.TK_BOOL && tag != types.TK_CHAR && tag != types.TK_STR && tag != types.TK_PTR && tag != types.TK_VECTOR && tag != types.TK_MASK && tag != types.TK_NEVER { return true; }
+        }
+        return false;
+    }
+}
+
+// Whether type x0 holds, at any depth, a vector, a mask, a slice with an alignment, or a fn type
+// that needs a target feature (the SIMD rules of the checker and its lowering gates).
+fn simd_ty(tab: &types.Table, x0: u32) -> bool {
+    let mut st = vec.Vec::<u32>.new();
+    st.push(x0);
+    while st.len() > 0 {
+        let x = st.as_slice()[st.len() - 1];
+        st.truncate(st.len() - 1);
+        if x == NONE || x == UNK || x == ERR || tc_rows.is_lit(x) { continue; }
+        let tag = tab.tag_of(x);
+        if tag == types.TK_VECTOR || tag == types.TK_MASK || (tag == types.TK_SLICE && tab.b_of(x) != 0) { return true; }
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            st.push(tab.b_of(x));
+        } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
+            st.push(tab.a_of(x));
+        } else if tag == types.TK_TUPLE {
+            st.extend_from_slice(tab.x(x));
+        } else if tag == types.TK_ADT {
+            let xs = tab.x(x);
+            let mut j: usize = 0;
+            while j + 2 < xs.len() {
+                if xs[j] == types.GA_TYPE { st.push(xs[j + 1]); }
+                j = j + 3;
+            }
+        } else if tag == types.TK_FN {
+            let n = tab.a_of(x) as usize;
+            let xs = tab.x(x);
+            if xs[n + 1] != 0 || xs[n + 2] != 0 { return true; }
+            st.extend_from_slice(&xs[0..n + 1]);
+        }
+    }
+    return false;
+}
+
+// Whether token a is inside one of the ranges ua[i]..ub[i].
+fn inside(ua: &[u32], ub: &[u32], a: u32) -> bool {
+    for i in 0..ua.len() {
+        if a >= ua[i] && a < ub[i] { return true; }
+    }
+    return false;
+}
+
+// Whether fn decl c is one of std's thread fns (`thread.join`, `par_for`, `par_for_mut`), never
+// a fn value: a fn of std with a fn-typed param.
+fn in_thread(ds: &decls.Decls, sg: &sigs.Sigs, c: u32) -> bool {
+    let _ = ds;
+    let ps = sg.params.row(c as usize);
+    for j in 0..ps.len() {
+        if ps[j] != NONE && ps[j] != ERR && sg.cx.tab.tag_of(ps[j]) == types.TK_FN { return true; }
+    }
+    return false;
+}
+
+// The loop a `break` statement row r leaves: its innermost `loop`, `while`, or `for` in its own
+// fn, closure, or `spawn` body (NONE: none).
+fn own_loop(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> u32 {
+    let mut p = sg.cx.parent.as_slice()[r];
+    while p != NONE {
+        let k = consteval.kind(tree, p as usize);
+        let a = tk(t, tree.tok.as_slice()[p as usize]);
+        if k == K_FOR_STMT || (k == K_STMT && (a == terminals.T_KW_WHILE || a == terminals.T_KW_LOOP)) { return p; }
+        if (k == K_STMT && a == terminals.T_KW_SPAWN) || (k == K_PRIMARY && a == terminals.T_KW_FN) || k == K_FN_DECL { return NONE; }
+        p = sg.cx.parent.as_slice()[p as usize];
+    }
+    return NONE;
+}
+
+// Whether `spawn` statement row r has a `scope` statement around it before its fn, closure, or
+// an enclosing `spawn` body.
+fn in_scope(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> bool {
+    let mut p = sg.cx.parent.as_slice()[r];
+    while p != NONE {
+        let k = consteval.kind(tree, p as usize);
+        let a = tk(t, tree.tok.as_slice()[p as usize]);
+        if k == K_STMT && a == terminals.T_KW_SCOPE { return true; }
+        if (k == K_STMT && a == terminals.T_KW_SPAWN) || (k == K_PRIMARY && a == terminals.T_KW_FN) || k == K_FN_DECL { return false; }
+        p = sg.cx.parent.as_slice()[p as usize];
+    }
+    return false;
+}
+
+fn tk(t: &lex.Tokens, tok: u32) -> u8 {
+    return consteval.tk(t, tok);
+}

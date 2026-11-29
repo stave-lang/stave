@@ -71,6 +71,7 @@ import tc_facts;
 import tc_ops;
 import tc_pat;
 import tc_rows;
+import tc_silent;
 import tc_traits;
 import tc_useful;
 import ir.types;
@@ -166,6 +167,7 @@ impl tc_rows.Typeck {
         self.ms_row.clear();
         self.ms_pool.clear();
         self.cur_d = d;
+        self.fx_lo = self.fx.rows();
         self.pass = self.pass + 1;
         self.last_pass.as_mut_slice()[d as usize] = self.pass;
         if k == decls.DK_FN || k == decls.DK_METHOD {
@@ -232,6 +234,7 @@ impl tc_rows.Typeck {
             }
         }
         self.fn_coercions(&sg.cx.tab, t, tree);
+        self.silent_scan(sg, ds, set, t, cut, tree, d, base, lo, g);
         self.fx.keep_binds(d, self.binds.as_slice(), self.cargs.as_slice());
     }
 
@@ -245,6 +248,12 @@ impl tc_rows.Typeck {
                 let o = self.fx.body.as_slice()[d as usize];
                 self.fx.body.as_mut_slice()[d as usize] = o | tc_facts.B_ERROR;
             }
+        }
+        for i in 0..self.fx.su_d.len() {
+            let d = self.fx.su_d.as_slice()[i] as usize;
+            if self.fx.su_pass.as_slice()[i] != self.last_pass.as_slice()[d] { continue; }
+            let o = self.fx.body.as_slice()[d];
+            self.fx.body.as_mut_slice()[d] = o | tc_facts.B_ERROR_UNK;
         }
         for d in 0..ds.decls() {
             if self.last_pass.as_slice()[d] == 0 { continue; }
@@ -1894,6 +1903,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         fc_why: vec.Vec::<u32>.new(),
         dg: tc_rows.rows(),
         cur_d: NONE,
+        fx_lo: 0,
         pass: 0,
         last_pass: col.filled(ds.decls(), 0u32),
         fx: tc_facts.new(n, ds.decls()),

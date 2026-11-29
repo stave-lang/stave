@@ -32,6 +32,12 @@
 // row an `Args` or `StructLit` row's call fills, and a chain's pending method.
 //
 // Per decl, after the rounds: `body` flags (`B_*`).
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import lex;
+import resdiag;
 import sigs;
 import tc_builtins;
 import ir.types;
@@ -150,6 +156,12 @@ pub const FK_CHUNK: u8 = 0x80;
 pub const B_CHECKED: u8 = 1;
 pub const B_ERROR: u8 = 2;
 pub const B_UNKNOWN: u8 = 4;
+// Stage0 may report a checker diagnostic in the body of a code this stage does not report
+// (`tc_silent`): its error state is not known, and a pass after the checker treats it as one
+// with an error. The codes `tc_silent` does not cover are bodies whose state may still differ:
+// E0911 cases `size`, `overflow`, `frame` (a value or frame past the byte limits, sizes this
+// stage does not compute) and E0902 (an unbounded instantiation).
+pub const B_ERROR_UNK: u8 = 8;
 
 pub struct Facts {
     pub tok: vec.Vec<u32>,
@@ -179,6 +191,9 @@ pub struct Facts {
     pub c_n: vec.Vec<u32>,
     pub cw3: vec.Vec<u32>,
     pub body: vec.Vec<u8>,
+    // the checks (decl, pass) that met a form `tc_silent` marks
+    pub su_d: vec.Vec<u32>,
+    pub su_pass: vec.Vec<u32>,
 }
 
 // The facts of a program of n node rows and nd decls, none recorded.
@@ -209,6 +224,8 @@ pub fn new(n: usize, nd: usize) -> Facts {
         c_n: col.filled(nd, 0u32),
         cw3: vec.Vec::<u32>.new(),
         body: col.filled(nd, 0u8),
+        su_d: vec.Vec::<u32>.new(),
+        su_pass: vec.Vec::<u32>.new(),
     };
 }
 
@@ -273,6 +290,54 @@ impl Facts {
     pub fn reborrow(&mut self, e: usize) {
         let o = self.co.as_slice()[e];
         self.co.as_mut_slice()[e] = o | C_REBORROW;
+    }
+
+    // Check pass of body d met a form where stage0 may report a code this stage does not.
+    pub fn silent(&mut self, d: u32, pass: u32) {
+        let n = self.su_d.len();
+        if n > 0 && self.su_d.as_slice()[n - 1] == d && self.su_pass.as_slice()[n - 1] == pass { return; }
+        self.su_d.push(d);
+        self.su_pass.push(pass);
+    }
+
+    // The checked fn bodies (flags `body`) with a name resolution diagnostic (rows) at a token of
+    // their block: stage0's checker reports those codes in the body. One in a signature is the
+    // signature's; an initializer's state is unknown already (`B_ERROR_UNK`).
+    pub fn name_errors(&mut self, rows: &resdiag.Rows, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast) {
+        let mut lo = vec.Vec::<u32>.new();
+        let mut hi = vec.Vec::<u32>.new();
+        let mut dd = vec.Vec::<u32>.new();
+        for d in 0..ds.decls() {
+            if self.body.as_slice()[d] & B_CHECKED == 0 { continue; }
+            let base = tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize;
+            let g = base + ds.node.as_slice()[d] as usize;
+            let k = ds.kind.as_slice()[d];
+            if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+            let b = consteval.child(tree, base, g, node_kinds.KIND_BLOCK);
+            if b == NONE { continue; }
+            lo.push(tree.tok.as_slice()[b as usize]);
+            hi.push(tree.tok_end.as_slice()[b as usize]);
+            dd.push(d as% u32);
+        }
+        let perm = sort.sort_perm(lo.as_slice());
+        let mut slo = vec.Vec::<u32>.new();
+        for k in 0..perm.len() {
+            slo.push(lo.as_slice()[perm.as_slice()[k] as usize]);
+        }
+        for i in 0..rows.code.len() {
+            let f = rows.file.as_slice()[i] as usize;
+            if f + 1 >= t.file_tok.len() { continue; }
+            let a = t.file_tok.as_slice()[f] as usize;
+            let z = t.file_tok.as_slice()[f + 1] as usize;
+            let tok = (a + search.lower_bound(&t.start.as_slice()[a..z], rows.off.as_slice()[i])) as% u32;
+            let p = search.upper_bound(slo.as_slice(), tok);
+            if p == 0 { continue; }
+            let j = perm.as_slice()[p - 1] as usize;
+            if tok >= hi.as_slice()[j] { continue; }
+            let d = dd.as_slice()[j] as usize;
+            let o = self.body.as_slice()[d];
+            self.body.as_mut_slice()[d] = o | B_ERROR;
+        }
     }
 
     // Keeps the bindings pool and const arguments of body d's check that ends.

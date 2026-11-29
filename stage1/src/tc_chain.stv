@@ -32,6 +32,7 @@ import tc_builtins;
 import tc_facts;
 import tc_method;
 import tc_rows;
+import tc_silent;
 import tc_traits;
 import ir.types;
 import prims.search;
@@ -1244,6 +1245,7 @@ impl tc_rows.Typeck {
         let e = self.tq.env_of(sg, self.sc);
         // the value is a `String` whatever the answer (stage0's E0208 / E0901, not reported here)
         let a = self.tq.holds(sg, e, inner, disp);
+        if a != tc_traits.A_YES { self.stage0_only(); }
         // the hole calls `Display.fmt` on its value with its references peeled
         let fmt = search.pair(disp, self.fmt_s);
         let k = search.lower_bound(ds.mem_key.as_slice(), fmt);
