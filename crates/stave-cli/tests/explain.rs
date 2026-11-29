@@ -39,6 +39,7 @@ fn a_case_without_help_prints_none() {
     let want = [
         ("base shape", true),
         ("case column", false),
+        ("case dependency", false),
         ("case missing-field", false),
         ("case pattern-missing-field", false),
         ("case reserved", false),
@@ -58,6 +59,7 @@ fn a_case_without_help_prints_none() {
     let want_json = [
         ("", true),
         ("column", false),
+        ("dependency", false),
         ("missing-field", false),
         ("pattern-missing-field", false),
         ("reserved", false),

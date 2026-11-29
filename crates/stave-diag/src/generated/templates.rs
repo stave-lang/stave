@@ -1871,7 +1871,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "missing-field",
