@@ -1252,7 +1252,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "const-param-type",
@@ -1265,7 +1265,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "deref",
@@ -1295,7 +1295,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "fn-arms-wanted",
@@ -1309,7 +1309,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "no-cast",
@@ -1336,7 +1336,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "not-in-loop",
@@ -1349,7 +1349,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "not-value",
@@ -1362,7 +1362,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "ok",
@@ -1407,7 +1407,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
-                help: Some("`{callee}` is declared `{signature}`"),
+                help: None,
             },
             Shape {
                 case: "unwrap-option",
