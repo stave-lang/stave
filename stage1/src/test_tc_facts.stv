@@ -24,6 +24,8 @@ const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {
 
 const STRING: &str = "pub struct String { n: usize }\n";
 
+const VEC: &str = "pub struct Vec<T: view> { p: *const T, n: usize }\n";
+
 // The program through the body checker, over the stand-in core and `std.string`.
 fn check(main_src: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck) {
     let mut k = test_kit.kit();
@@ -33,6 +35,7 @@ fn check(main_src: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck) {
     k.file(m, "main", main_src);
     k.file(s, "core", CORE);
     k.file(s, "string", STRING);
+    k.file(s, "vec", VEC);
     let o = k.run();
     let mut fl = files.FileList.empty();
     fl.pkg_builtin.push(false);
@@ -164,6 +167,28 @@ test fn bindings_per_body() {
     debug.assert(fx.body.as_slice()[bad] & tc_facts.B_ERROR != 0, "a type error: the error flag");
     let arg = node(&o, "id(x)", 0, 3, node_kinds.KIND_PRIMARY);
     debug.assert(fx.cw.as_slice()[arg] == u32_t(&mut sg), "an argument's wanted type: its param with the call's bindings");
+}
+
+const VECS: &str = "import std.vec;\nfn vi(v: &vec.Vec<u32>, w: &mut vec.Vec<u32>, q: &&vec.Vec<u32>) -> u32 {\n    let s = &v[0..1];\n    w[0] = 2;\n    for x in v {\n        let _ = x;\n    }\n    for y in w {\n        let _ = y;\n    }\n    let arr = [1u32, 2u32];\n    return v[0] + s[0] + q[1] + arr[1];\n}\n";
+
+// Index and sub-slice steps on a `std.vec.Vec` are the Vec ones (their own kinds), with the
+// derefs before them; an array's stay `T_INDEX`; `for` over `&Vec` / `&mut Vec`.
+test fn vec_steps() {
+    let (o, mut sg, tc) = check(VECS);
+    let fx = &tc.fx;
+    let u32t = u32_t(&mut sg);
+    let ir = row(&o, &tc, "v[0] +", 0, 1);
+    debug.assert(ir != NONE as usize && fx.kind.as_slice()[ir] == tc_facts.T_VEC_INDEX && fx.derefs.as_slice()[ir] == 1 && fx.val.as_slice()[ir] == u32t, "`v[i]` on `&Vec<u32>`: the Vec index, one deref, the element");
+    let sr = row(&o, &tc, "v[0..1]", 0, 1);
+    debug.assert(fx.kind.as_slice()[sr] == tc_facts.T_VEC_SLICE && fx.derefs.as_slice()[sr] == 1 && sg.cx.tab.tag_of(fx.val.as_slice()[sr]) == types.TK_SLICE, "`v[a..b]`: the Vec sub-slice, a `[T]` place");
+    let wr = row(&o, &tc, "w[0]", 0, 1);
+    debug.assert(fx.kind.as_slice()[wr] == tc_facts.T_VEC_INDEX && fx.derefs.as_slice()[wr] == 1, "through `&mut`");
+    let qr = row(&o, &tc, "q[1]", 0, 1);
+    debug.assert(fx.kind.as_slice()[qr] == tc_facts.T_VEC_INDEX && fx.derefs.as_slice()[qr] == 2, "through two references");
+    let ar = row(&o, &tc, "arr[1]", 0, 3);
+    debug.assert(fx.kind.as_slice()[ar] == tc_facts.T_INDEX, "an array's index");
+    let k = node_kinds.KIND_FOR_STMT;
+    debug.assert(fx.fk.as_slice()[node(&o, "for x", 0, 0, k)] == tc_facts.FK_VEC_SEQ && fx.fk.as_slice()[node(&o, "for y", 0, 0, k)] == tc_facts.FK_VEC_SEQ_MUT, "`for` over `&Vec`, `&mut Vec`");
 }
 
 const SILENT: &str = "fn ends(c: bool) -> u32 {\n    if c {\n        return 1;\n    }\n}\nfn all(c: bool) -> u32 {\n    if c {\n        return 1;\n    } else {\n        return 2;\n    }\n}\nfn spin() -> u32 {\n    loop {}\n}\nfn arms(o: Option<u32>) -> u32 {\n    match o {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn left(x: u32) {\n    x;\n}\nfn far(x: u32) -> u32 { return x << 40; }\nfn near(x: u32) -> u32 { return x << (3); }\nfn alone() {\n    spawn {}\n}\nfn inside() {\n    scope {\n        spawn {}\n    }\n}\nfn rep() -> [Option<u32>; 2] { return [Option.None; 2]; }\nfn raw(p: *const u32) -> u32 { return *p; }\nfn raw_ok(p: *const u32) -> u32 { return unsafe(\"p is valid\") *p; }\nstruct S2 { v: u32 }\nfn gen<T: Copy>(x: T) -> T { return x; }\nfn bad_bound(s: S2) -> S2 { return gen(s); }\nfn ok_bound() -> u32 { return gen(1u32); }\n";

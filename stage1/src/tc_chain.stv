@@ -996,7 +996,11 @@ impl tc_rows.Typeck {
             // an element of a value of the error type is of it
             let v = if base == ERR then ERR else self.index_value(&mut sg.cx.tab, tree, base, c);
             if base != UNK && base != NONE && v != UNK && v != ERR {
-                let kd = if kind(tree, c) == K_RANGE then tc_facts.T_SLICE else tc_facts.T_INDEX;
+                let tab = &sg.cx.tab;
+                let inner = peel_refs(tab, base);
+                let on_vec = tab.tag_of(inner) == types.TK_ADT && self.vec_item != NONE && tab.a_of(inner) == self.vec_item;
+                let rng = kind(tree, c) == K_RANGE;
+                let kd = if on_vec then (if rng then tc_facts.T_VEC_SLICE else tc_facts.T_VEC_INDEX) else if rng then tc_facts.T_SLICE else tc_facts.T_INDEX;
                 let x = self.fact(tree.tok.as_slice()[c] - 1, kd, NONE, 0, tc_facts.ref_depth(&sg.cx.tab, base), 0, NONE, NONE);
                 self.fx.set_val(x, v);
             }

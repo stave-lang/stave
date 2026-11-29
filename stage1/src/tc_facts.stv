@@ -81,7 +81,9 @@ const CB: u32 = 0x4000_0000;
 // - `T_BIFN` (a built-in fn, at the `(`): decl its name's string, ty the type in its turbofish
 //   (NONE: none).
 // - `T_FN_VALUE` (a call through a fn value, at the `(`): ty the fn type.
-// - `T_INDEX`, `T_SLICE` (at the `[`): derefs.
+// - `T_INDEX`, `T_SLICE` (at the `[`, on an array or slice): derefs. `T_VEC_INDEX`,
+//   `T_VEC_SLICE` (at the `[`, on a `std.vec.Vec<T>`: its `ptr` and `len` read at the step, the
+//   element one of the `[T]` they name): derefs; val the element, or the `[T]` place.
 // - `T_OLD` (`old(..)`, at the `(`).
 // - `T_TRY` (`?`): ty the operand's type.
 // - `T_NEXT` (a `for` loop's `next`, at the `for`): decl the method, ty as `T_METHOD`, blo; no
@@ -108,6 +110,8 @@ pub const T_OLD: u8 = 16;
 pub const T_TRY: u8 = 17;
 pub const T_NEXT: u8 = 18;
 pub const T_DISPLAY: u8 = 19;
+pub const T_VEC_INDEX: u8 = 20;
+pub const T_VEC_SLICE: u8 = 21;
 
 // The receiver adjustment of a method call (stage0's `Adjust`): after `derefs` dereferences, a
 // borrow (`A_AUTOREF`, `&mut` with `A_MUT`); a `&mut` receiver passed on to `&mut self` is
