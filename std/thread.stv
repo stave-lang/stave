@@ -35,7 +35,8 @@ pub fn join<A: core.Send, B: core.Send>(a: fn() -> A, b: fn() -> B) -> (A, B) {
 }
 
 // The number of workers par_for uses: CPUs in the affinity mask, at most the cgroup CPU quota.
-// It opens and reads the cgroup files (once: the count is cached), so it has the `block` effect.
+// It opens and reads the cgroup files (once: the count is cached), so it has the `io` and
+// `block` effects.
 pub fn workers() -> usize {
     return rt.cpu_count();
 }
