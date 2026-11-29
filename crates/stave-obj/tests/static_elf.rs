@@ -575,6 +575,37 @@ fn nr_array(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `text` without `//` comments (string literals are kept whole), so a call can be scanned across
+/// line breaks.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_str = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            out.push(c);
+            if c == '\\' {
+                out.extend(chars.next());
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            while chars.next_if(|&n| n != '\n').is_some() {}
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `s` ends with the whole word `word` (ignoring trailing whitespace).
+fn ends_with_word(s: &str, word: &str) -> bool {
+    s.trim_end().strip_suffix(word).is_some_and(|p| !p.ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
 /// Every syscall the runtime can make is in runtime/syscalls.list, with this arch's kernel
 /// number, in list order (call id = line), and nothing else. A row naming an arch directory
 /// (`arch_prctl x86_64`) is that arch's own: an `NR_*` constant after the shared ones, no call id.
@@ -615,29 +646,27 @@ fn runtime_syscalls_match_the_list() {
         // Every raw syscall takes its number from the NR table, `syscallN(NR[id], ..)`, or names
         // one of its NR_* constants (`exit_group`, `sched_yield`, `futex_wait`: the panic path,
         // which must not trap, so no table lookup).
+        let code = without_comments(&text);
         let mut calls = 0;
         let mut direct = 0;
-        for l in
-            text.lines().filter(|l| !l.trim_start().starts_with("fn ") && !l.trim_start().starts_with("//"))
-        {
-            let mut rest = l;
-            while let Some(i) = rest.find("syscall") {
-                rest = &rest[i + 7..];
-                let Some(d) = rest.bytes().next().filter(u8::is_ascii_digit) else { continue };
-                if rest.as_bytes().get(1) != Some(&b'(') || d > b'6' {
-                    continue;
-                }
-                let arg0 = rest[2..].split([',', ')']).next().unwrap_or("").trim();
-                if arg0 == "NR[id]" {
-                    calls += 1;
-                    continue;
-                }
-                let named = arg0
-                    .strip_prefix("NR_")
-                    .is_some_and(|n| names.contains(&n.to_ascii_lowercase().as_str()));
-                assert!(named, "{dir}: syscall number not from the table in `{}`", l.trim());
-                direct += 1;
+        let mut rest = code.as_str();
+        while let Some(i) = rest.find("syscall") {
+            let declared = ends_with_word(&rest[..i], "fn");
+            rest = &rest[i + 7..];
+            let Some(d) = rest.bytes().next().filter(u8::is_ascii_digit) else { continue };
+            if declared || rest.as_bytes().get(1) != Some(&b'(') || d > b'6' {
+                continue;
             }
+            let arg0 = rest[2..].split([',', ')']).next().unwrap_or("").trim();
+            if arg0 == "NR[id]" {
+                calls += 1;
+                continue;
+            }
+            let named =
+                arg0.strip_prefix("NR_").is_some_and(|n| names.contains(&n.to_ascii_lowercase().as_str()));
+            let shown: String = rest.chars().take(60).collect();
+            assert!(named, "{dir}: syscall number not from the table in `syscall{shown}`");
+            direct += 1;
         }
         assert_eq!(calls, 7, "{dir}: one wrapper per syscall0..syscall6");
         assert_eq!(direct, 3 + mine.len(), "{dir}: exit_group, sched_yield, futex_wait, arch-only calls");
