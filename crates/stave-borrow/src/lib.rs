@@ -105,6 +105,7 @@ pub struct Options {
     pub mir: bool,
 }
 
+#[derive(Default)]
 struct One {
     diags: Vec<Diagnostic>,
     dump: Vec<(u32, DumpAccess)>,
@@ -121,15 +122,25 @@ struct One {
     mir: Option<String>,
 }
 
+impl One {
+    /// A body that the type checker checked and that no CFG can be built for: a compiler bug.
+    /// It counts as internal, never as a body that was checked and found fine.
+    fn broken(why: &'static str) -> One {
+        One { internal: Some(why), ..One::default() }
+    }
+}
+
 /// Borrow-checks every fn body of the program without a type error.
 pub fn check(prog: &Program, tc: &Typeck, opts: Options) -> Borrowck {
     let t0 = Instant::now();
     static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let jobs: Vec<&TypedBody> = tc.bodies.iter().filter(|b| tc.sigs.fn_sig(b.decl).is_some()).collect();
+    // the fn bodies: a const or `static` initializer is not checked
+    let jobs: Vec<&TypedBody> =
+        tc.bodies.iter().filter(|b| prog.decl(b.decl).is_none_or(|d| d.has_body())).collect();
     let skipped = jobs.iter().filter(|b| b.has_error).count() as u64;
     let todo: Vec<&TypedBody> = jobs.into_iter().filter(|b| !b.has_error).collect();
-    let results: Vec<Option<One>> = on_big_stacks(|| {
+    let results: Vec<One> = on_big_stacks(|| {
         // bracket tables once per item (an impl's methods share theirs)
         let mut items: Vec<u32> = todo.iter().map(|b| b.item.0).collect();
         items.sort_unstable();
@@ -148,8 +159,10 @@ pub fn check(prog: &Program, tc: &Typeck, opts: Options) -> Borrowck {
         todo.par_iter()
             .map(|tb| {
                 let k = brs.partition_point(|x| x.0 < tb.item.0);
-                let br = brs.get(k).filter(|x| x.0 == tb.item.0).and_then(|x| x.1.as_ref())?;
-                check_body(prog, tc, tb, br, opts, run)
+                match brs.get(k).filter(|x| x.0 == tb.item.0).and_then(|x| x.1.as_ref()) {
+                    Some(br) => check_body(prog, tc, tb, br, opts, run),
+                    None => One::broken("a body without a bracket table"),
+                }
             })
             .collect()
     });
@@ -163,8 +176,7 @@ pub fn check(prog: &Program, tc: &Typeck, opts: Options) -> Borrowck {
         }
         out.mir = Some(mir);
     }
-    for (tb, r) in todo.iter().zip(results) {
-        let Some(mut r) = r else { continue };
+    for (tb, mut r) in todo.iter().zip(results) {
         if let (Some(mir), Some(s)) = (&mut out.mir, r.mir.take()) {
             mir.push((tb.decl, s));
         }
@@ -210,17 +222,14 @@ pub fn check(prog: &Program, tc: &Typeck, opts: Options) -> Borrowck {
     out
 }
 
-fn check_body(
-    prog: &Program,
-    tc: &Typeck,
-    tb: &TypedBody,
-    br: &Brackets,
-    opts: Options,
-    run: u64,
-) -> Option<One> {
-    let sig = tc.sigs.fn_sig(tb.decl)?;
-    let icx = ItemCx::new(prog, tb.item, br)?;
-    icx.child(tb.node, NodeKind::Block)?;
+fn check_body(prog: &Program, tc: &Typeck, tb: &TypedBody, br: &Brackets, opts: Options, run: u64) -> One {
+    let Some(sig) = tc.sigs.fn_sig(tb.decl) else { return One::broken("a body without a fn signature") };
+    let Some(icx) = ItemCx::new(prog, tb.item, br) else {
+        return One::broken("a body without a syntax tree");
+    };
+    if icx.child(tb.node, NodeKind::Block).is_none() {
+        return One::broken("a fn body without a block");
+    }
     let mut tys = ty::Tys::new(prog, &tc.sigs, &tc.types, &sig.generics, run);
     // A ref/view return is checked against the declared origin set (no `from` clause:
     // the empty set); a signature with an invalid `from` entry (E0520, E0521) is not (no cascade)
@@ -271,7 +280,7 @@ fn check_body(
             one.locks.types = tys.ov.local.clone();
         }
     }
-    Some(one)
+    one
 }
 
 /// The drop schedule of `body` and the bodies nested in it, sorted.

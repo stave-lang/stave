@@ -331,6 +331,58 @@ fn variadic_import_calls_lower_and_verify() {
     }
 }
 
+/// Every shape of const value has an image: scalars, strings, records, arrays (listed,
+/// repeated, of a zero-size element), enum variants, `const` ctors, and a const large enough to
+/// be read from its image.
+#[test]
+fn static_images_of_every_value_shape_lower_and_verify() {
+    let src = r#"import std.atomic;
+import std.sync;
+
+struct P { a: u8, f: f32, d: f64, c: char, b: bool, i: i64 }
+enum E { A, B(u8, u64), C { x: u16 } }
+
+static S: P = P.{ a: 1, f: 2.5, d: 3.5, c: 'x', b: true, i: -4 };
+static VARIANTS: [E; 3] = [E.A, E.B(1, 2), E.C.{ x: 3 }];
+static REPEATED: [(u32, f64); 4] = [(1, 2.5); 4];
+static EMPTY: [(); 4] = [(); 4];
+static NAME: &str = "stave";
+static SIZE: usize = size_of::<P>();
+static LOCKED: sync.Mutex<[u32; 2], 1> = sync.Mutex::<[u32; 2], 1>.new([3, 4]);
+static ONCE: sync.Once<u32, 2> = sync.Once::<u32, 2>.new();
+static FLAG: atomic.Bool = atomic.Bool.new(true);
+const IMAGE: [Option<u32>; 70] = [Option.Some(3); 70];
+
+fn main() -> i32 { return 0; }
+"#;
+    let dir = temp_pkg("images", src);
+    let m = lowered(&dir, "x86_64-linux", Mode::Debug, None);
+    let own = m.statics.iter().filter(|s| s.path.starts_with("main.")).count();
+    assert_eq!(own, 10);
+}
+
+/// An f16 or bf16 value in a static, or in a const read from its image, has no image: the
+/// lowering stops as for any other construct it does not support.
+#[test]
+fn half_float_static_data_is_unsupported() {
+    let cases = [
+        ("halfscalar", "static H: f16 = 1.5;\n"),
+        ("halffield", "struct S { a: u32, h: bf16 }\nstatic H: S = S.{ a: 1, h: 0.0 };\n"),
+        ("halfimage", "const H: [f16; 65] = [1.5; 65];\n"),
+    ];
+    for (name, decls) in cases {
+        let dir = temp_pkg(name, &format!("{decls}fn main() -> i32 {{ return 0; }}\n"));
+        let p = Program::load(&config(&dir, "x86_64-linux", None));
+        let tc = stave_sema::check(&p);
+        assert!(tc.all_diagnostics(&p).is_empty(), "{name}");
+        let es = stave_sema::lower(&p, &tc, Mode::Debug).expect_err(name);
+        assert_eq!(es.len(), 1, "{name}: {es:?}");
+        assert_eq!(es[0].kind, stave_sema::LowerErrorKind::Unsupported, "{name}: {es:?}");
+        assert_eq!(es[0].msg, "f16/bf16 constants are not supported", "{name}");
+        assert_eq!(es[0].func, "main.H", "{name}");
+    }
+}
+
 /// A golden for the construct table and SSA rule on a small fn (contracts/checked-ir.md).
 #[test]
 fn checked_ir_of_small_fns() {
