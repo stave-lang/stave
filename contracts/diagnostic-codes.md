@@ -125,7 +125,7 @@ terminal order of the generated parse table (`tools/ll1gen`).
 | E0603 | vector types differ in lane type or count (use widen/narrow/split/join/bitcast) |
 | E0604 | plain `+ - *` on an integer vector (choose `+%`, `+|`, or `checked_add`) |
 | E0605 | mask width or count does not match the vector (use `m.rewiden::<W>()`) |
-| E0606 | aligned load or store on a slice whose type lacks that alignment (use `align_to`); case `power`: the A of a written `[T align A]` or of `align_to::<A>` is not a power of two |
+| E0606 | aligned load or store on a slice whose type lacks that alignment (use `align_to`); case `power`: the A of a written `[T align A]` or of `align_to::<A>` is not a power of two; case `max`: that A is a power of two above 2^20 (1048576) |
 | E0607 | vector integer division by a non-constant: `a / b`, or `a.div_const(k)` with `k` not a const-expr (use `div_lanes`). Case `zero`: `a.div_const(k)` with `k` = 0 |
 | E0608 | permute or table index out of range at compile time |
 | E0609 | generic vector spelling `vec<T, N>` / `mask<W, N>` with no generic argument. Write `f32x8` / `mask32x8`. Case `lanes`: N or W is not a literal lane count (2..64, a power of two) or mask width (8, 16, 32, 64), e.g. a const param. Case `generic-lane`: T is a generic param (a generic lane type is planned). Case `lane-type`: T is no lane type (`bool`, `usize`, `char`, a struct, ..), so no `TxN` spelling exists |

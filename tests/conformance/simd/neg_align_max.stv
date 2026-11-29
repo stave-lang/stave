@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+// E0606 case `max`: the A of `[T align A]` and of `align_to::<A>` is at most 2^20; a larger
+// power of two is an error, never a smaller alignment.
+fn f(s: &[u8 align 2097152]) -> u8 { //~ ERROR E0606
+    return s[0];
+}
+
+fn g(s: &[u8 align 1048576]) -> u8 {
+    return s[0];
+}
+
+fn main() -> i32 {
+    let buf: [u8; 64] = [0u8; 64];
+    let s = &buf[0..64];
+    let a: Option<&[u8 align 4294967296]> = Option.None; //~ ERROR E0606
+    let b = s.align_to::<2097152>(); //~ ERROR E0606
+    let c = s.align_to::<9223372036854775808>(); //~ ERROR E0606
+    let d = s.align_to::<1048576>();
+    return 0;
+}

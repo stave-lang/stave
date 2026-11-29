@@ -4123,7 +4123,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0606",
         severity: Severity::Error,
         area: "simd",
-        rule: "aligned load or store on a slice whose type lacks that alignment (use `align_to`); case `power`: the A of a written `[T align A]` or of `align_to::<A>` is not a power of two",
+        rule: "aligned load or store on a slice whose type lacks that alignment (use `align_to`); case `power`: the A of a written `[T align A]` or of `align_to::<A>` is not a power of two; case `max`: that A is a power of two above 2^20 (1048576)",
         retired: false,
         located: true,
         holes: &[
@@ -4139,6 +4139,19 @@ pub(super) static ENTRIES: &[Entry] = &[
                 ],
                 fix: Some(FixTemplate {
                     description: "get an aligned slice with `s.align_to::<{align}>()`, or use the unaligned `load`/`store`",
+                    applicability: Applicability::Placeholder,
+                    edits: &[],
+                }),
+                help: None,
+            },
+            Shape {
+                case: "max",
+                message: "slice alignment {align} is above the largest supported, 1048576",
+                labels: &[
+                    LabelTemplate { at: "primary", text: "above 2^20" },
+                ],
+                fix: Some(FixTemplate {
+                    description: "use a power of two of at most 1048576 bytes; a vector needs at most 64",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),

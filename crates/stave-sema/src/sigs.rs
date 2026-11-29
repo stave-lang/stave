@@ -616,18 +616,19 @@ fn lower_array<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32) -> TypeId {
 }
 
 /// The alignment of the slice type `[T]` / `[T align A]` that closes at token `close`: 0 without
-/// one, else A clamped to 2^20. An A that is no power of two is E0606 case `power` at its literal
-/// (the type keeps it: the build stops there).
+/// one, else A. An A that is no power of two or above [`types::MAX_SLICE_ALIGN`] is E0606 at its
+/// literal ([`types::slice_align_error`]); the type then keeps A capped at that maximum (the
+/// build stops there).
 fn slice_align<H: LowerHost>(h: &mut H, icx: &ItemCx<'_>, close: u32) -> u32 {
     if close < 2 || !icx.is(close - 2, Term::KwAlign) || !icx.is(close - 1, Term::IntLit) {
         return 0;
     }
     let Some((v, _)) = crate::literals::parse_int_text(icx.tok_str(close - 1)) else { return 0 };
-    if !v.is_power_of_two() {
+    if let Some(case) = types::slice_align_error(v) {
         let a = v.to_string();
-        h.report(mk("E0606", Some("power"), &[("align", &a)], icx.tok_span(close - 1), &[]));
+        h.report(mk("E0606", Some(case), &[("align", &a)], icx.tok_span(close - 1), &[]));
     }
-    v.min(1 << 20) as u32
+    v.min(u128::from(types::MAX_SLICE_ALIGN)) as u32
 }
 
 fn lower_base<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32, ret_pos: bool) -> TypeId {
