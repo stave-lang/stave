@@ -1,0 +1,62 @@
+//~ STDOUT ssa_local_address.stdout
+//~ EXIT 0
+// Every implicit address-of a local reaches the local itself, also for a local that is
+// otherwise kept as an SSA value: an auto-referenced `&mut self` receiver on an int local,
+// through parentheses, on a tuple element, a struct field, an array element, in a loop with a
+// join; a sub-slice of a local array.
+import std.io;
+
+trait Bump { fn bump(&mut self); }
+impl Bump for u32 {
+    fn bump(&mut self) { *self = *self + 1; }
+}
+struct P { a: u32, b: u32 }
+impl Copy for P {}
+
+fn arr_fill() -> u32 {
+    let mut a: [u32; 4] = [0; 4];
+    a[0..4].fill(7);
+    return a[0] + a[3];
+}
+fn int_bump() -> u32 {
+    let mut x: u32 = 1;
+    x.bump();
+    (x).bump();
+    return x;
+}
+fn tuple_bump() -> u32 {
+    let mut t: (u32, u32) = (1, 10);
+    t.0.bump();
+    t.1.bump();
+    return t.0 + t.1;
+}
+fn field_bump() -> u32 {
+    let mut p = P.{ a: 1, b: 10 };
+    p.a.bump();
+    let q = p;
+    p.b.bump();
+    return p.a + p.b + q.b;
+}
+fn elem_bump(i: usize) -> u32 {
+    let mut a: [u32; 3] = [1, 2, 3];
+    a[i].bump();
+    return a[0] + a[1] + a[2];
+}
+fn loop_bump(n: u32) -> u32 {
+    let mut x: u32 = 0;
+    let mut y: u32 = 0;
+    for i in 0..n {
+        if i % 2 == 0 { x.bump(); } else { y = y + x; }
+    }
+    return x * 100 + y;
+}
+fn main() -> i32 {
+    let c = arr_fill();
+    let d = int_bump();
+    let e = tuple_bump();
+    let f = field_bump();
+    let g = elem_bump(1);
+    let h = loop_bump(5);
+    io.print(f"arr_fill {c}\nint_bump {d}\ntuple_bump {e}\nfield_bump {f}\nelem_bump {g}\nloop_bump {h}\n");
+    return 0;
+}

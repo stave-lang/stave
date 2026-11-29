@@ -2329,26 +2329,11 @@ impl<'a> FnCx<'a> {
                 let t = p.ty;
                 p = self.deref(v, t);
             }
-            let TypeKind::Adt { def, .. } = self.kind(p.ty) else {
-                self.fail_at(Some(tok), "f-string field of a non-struct");
-                return false;
-            };
-            let sym = self.g.prog.strings.lookup(name);
-            let Some(fi) = self
-                .g
-                .sigs
-                .adt(def)
-                .and_then(|a| a.variants.first())
-                .and_then(|v| v.fields.iter().position(|f| Some(f.name) == sym))
-            else {
+            let Some((fi, ft)) = self.hole_field(p.ty, name) else {
                 self.fail_at(Some(tok), "f-string field");
                 return false;
             };
-            let Some(ft) = self.adt_fields(p.ty).and_then(|v| v.first().and_then(|f| f.get(fi).copied()))
-            else {
-                return false;
-            };
-            p.proj.push(Proj::Field(fi as u32, ft));
+            p.proj.push(Proj::Field(fi, ft));
             p.ty = ft;
             e = E::P(p);
         }
@@ -2362,18 +2347,16 @@ impl<'a> FnCx<'a> {
         }
         let rd = self.t_ref(false, d);
         let ptr = if refs == 0 {
-            match &p.base {
-                Base::Mem(..) => {
-                    let Some(a) = self.addr(&p, Some(rd)) else { return false };
-                    a
-                }
-                _ => {
-                    // a copy of the value, borrowed
-                    let Some(v) = self.read(&p) else { return false };
-                    let (s, mt) = self.spill(v, d);
-                    self.convert_ptr(s, mt, rd)
-                }
-            }
+            let a = match &p.base {
+                // a value without a home (a constant), or a scalar: a copy of it, borrowed
+                Base::Val(..) => self.hole_copy(&p, d, rd),
+                Base::Local(_) if self.display_by_copy(d) => self.hole_copy(&p, d, rd),
+                // `fmt` takes `&self` on the place itself: the local has a slot
+                // (`hole_in_place`), an SSA local here is an internal error in `addr`
+                _ => self.addr(&p, Some(rd)),
+            };
+            let Some(a) = a else { return false };
+            a
         } else {
             let Some(mut v) = self.peek(&p) else { return false };
             let mut t = p.ty;
@@ -2402,6 +2385,77 @@ impl<'a> FnCx<'a> {
         args.push(GArg::Type(st));
         let e = self.call_inst(InstKey { decl: m, args }, &[ptr, ts], tok);
         !matches!(e, E::Never)
+    }
+
+    /// A pointer `rd` to a copy of the value of `p` (type `d`).
+    fn hole_copy(&mut self, p: &Place, d: Ty, rd: Ty) -> Option<Operand> {
+        let v = self.read(p)?;
+        let (s, mt) = self.spill(v, d);
+        Some(self.convert_ptr(s, mt, rd))
+    }
+
+    /// The index and type of the struct field `name` of `t` (an f-string field step).
+    fn hole_field(&mut self, t: Ty, name: &str) -> Option<(u32, Ty)> {
+        let TypeKind::Adt { def, .. } = self.kind(t) else { return None };
+        let sym = self.g.prog.strings.lookup(name);
+        let fi = self
+            .g
+            .sigs
+            .adt(def)
+            .and_then(|a| a.variants.first())
+            .and_then(|v| v.fields.iter().position(|f| Some(f.name) == sym))?;
+        let ft = self.adt_fields(t).and_then(|v| v.first().and_then(|f| f.get(fi).copied()))?;
+        Some((fi as u32, ft))
+    }
+
+    /// Whether `fmt` on a pointer to a copy of a `t` behaves as on a pointer to the value: a
+    /// scalar or another `Frozen` type, whose bytes a `&self` method cannot write.
+    pub(crate) fn display_by_copy(&mut self, t: Ty) -> bool {
+        let scalar = matches!(
+            self.kind(t),
+            TypeKind::Int { .. } | TypeKind::Float(_) | TypeKind::Bool | TypeKind::Char
+        );
+        if scalar {
+            return true;
+        }
+        if self.g.sigs.lang.frozen.is_none() {
+            return false;
+        }
+        let w = self.g.world();
+        w.derived_witness(&mut self.tys, t, &[], crate::traits::Derived::Frozen).is_none()
+    }
+
+    /// Whether the f-string hole `{root.fields..}` on a local of type `root` takes the address of
+    /// the local's own bytes (`fmt_hole`), so that the local needs a slot: not when a step
+    /// reaches a reference (the hole formats the pointee) or the value is formatted from a copy
+    /// ([`FnCx::display_by_copy`]). A step that does not resolve answers yes.
+    pub(crate) fn hole_in_place(&mut self, root: Ty, fields: &[&str]) -> bool {
+        let mut t = root;
+        for name in fields {
+            if matches!(self.kind(t), TypeKind::Ref { .. }) {
+                return false;
+            }
+            let Some((_, ft)) = self.hole_field(t, name) else { return true };
+            t = ft;
+        }
+        !matches!(self.kind(t), TypeKind::Ref { .. }) && !self.display_by_copy(t)
+    }
+
+    /// The locals the f-string `FmtLit` token `tok` (Primary `n`) formats in place
+    /// ([`FnCx::hole_in_place`]).
+    pub(crate) fn hole_roots(&mut self, n: u32, tok: u32, out: &mut Vec<usize>) {
+        let icx = self.icx;
+        let text = icx.tok_text(tok);
+        let base = icx.toks.get(tok as usize).map_or(0, |t| t.start);
+        for h in crate::scan::fmt_holes(text, base) {
+            let Some(&(off, _)) = h.segs.first() else { continue };
+            let Some(l) = icx.use_at_offset(n, off).and_then(|u| self.local_of(u.res)) else { continue };
+            let fields: Vec<&str> = h.segs[1..].iter().map(|s| s.1).collect();
+            let t = self.locals[l].ty;
+            if self.hole_in_place(t, &fields) {
+                out.push(l);
+            }
+        }
     }
 
     // ---------- types ----------

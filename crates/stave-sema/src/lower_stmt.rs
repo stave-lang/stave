@@ -275,16 +275,29 @@ impl<'a> FnCx<'a> {
             matches!(t, Target::Method { adjust, .. } if adjust.autoref.is_some() && adjust.derefs == 0)
                 || matches!(t, Target::Slice { derefs: 0 })
         });
-        // the three kinds of interest are picked by their raw ids
+        // the four kinds of interest are picked by their raw ids
         let hi = (root as usize + 1).min(icx.ast.nodes.len());
         let nodes = &icx.ast.nodes[(lo as usize).min(hi)..hi];
-        let (unary, postfix, expr_stmt) =
-            (NodeKind::Unary as u8, NodeKind::Postfix as u8, NodeKind::ExprStmt as u8);
+        let (unary, postfix, expr_stmt, primary) = (
+            NodeKind::Unary as u8,
+            NodeKind::Postfix as u8,
+            NodeKind::ExprStmt as u8,
+            NodeKind::Primary as u8,
+        );
+        let fmt_lit = Term::FmtLit as u8;
         for (i, node) in nodes.iter().enumerate() {
+            let m = lo + i as u32;
+            if node.kind == primary {
+                // an f-string hole is a `&self` call on the place it names
+                let a = icx.a(m);
+                if icx.tk(a) == fmt_lit {
+                    self.hole_roots(m, a, &mut in_mem);
+                }
+                continue;
+            }
             if node.kind != unary && node.kind != postfix && node.kind != expr_stmt {
                 continue;
             }
-            let m = lo + i as u32;
             match icx.kind(m) {
                 Some(NodeKind::Unary) => {
                     let a = icx.a(m);
