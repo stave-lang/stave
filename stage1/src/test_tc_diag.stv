@@ -441,3 +441,12 @@ test fn not_a_type_builtin_names() {
     debug.assert(!test_kit.has(ms, "soa_row_size"), "a row built-in outside `std.soa` is a name not found, no E0101 `not-type`");
     debug.assert(d.len() == 1, "the built-in fn alone");
 }
+
+test fn fence_stream_turbofish() {
+    let (d, _) = check("fn main() {\n    unsafe(\"t\") {\n        fence_stream::<3>();\n        fence_stream::<u8, 3>();\n    }\n}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`<3>` takes 0 generic arguments, found 1\n"), "a literal");
+    debug.assert(test_kit.has(ms, "`<u8, 3>` takes 0 generic arguments, found 2\n"), "two arguments");
+    debug.assert(d.len() == 2, "the arguments are not lowered: no E0101 `not-type`");
+}

@@ -170,6 +170,11 @@ fn lookups(tab: &intern.Table, w: &[u8]) -> vec.Vec<u32> {
 }
 
 impl Builtins {
+    // Whether built-in fn s is `fence_stream`, which has no generic params.
+    pub fn is_fence(&self, s: u32) -> bool {
+        return s != NONE && self.fns.as_slice()[F_FENCE] == s;
+    }
+
     // Whether built-in fn s asks a question of the type in its turbofish (`size_of`,
     // `align_of`, `needs_drop`): a concrete type must have a layout there.
     pub fn is_type_query(&self, s: u32) -> bool {

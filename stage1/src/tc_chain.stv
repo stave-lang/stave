@@ -235,6 +235,16 @@ impl tc_rows.Typeck {
     // call's target row pending in `fx.call`).
     fn builtin_fn_state(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, s: u32, ga: u32, q: u32) {
         let mut ty = NONE;
+        if ga != NONE && self.bt.is_fence(s) {
+            // `fence_stream` has no generic params: E0201 case `type-args` at its turbofish,
+            // whose arguments are not lowered (stage0 checks their count first)
+            let lo = tree.tok.as_slice()[ga as usize];
+            let hi = tree.tok_end.as_slice()[ga as usize] - 1;
+            self.report_span(201, tc_rows.C_TYPE_ARGS, lo, hi, NONE, 0, tree.kids.row(ga as usize).len() as% u32, NONE);
+            let e = self.err();
+            self.set_chain(r, S_ERR, e);
+            return;
+        }
         if ga != NONE {
             let mut out = vec.Vec::<u32>.new();
             sigs.lower_type_args(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, ga, self.sc, false, &mut out);
@@ -266,15 +276,8 @@ impl tc_rows.Typeck {
         }
         let ft = self.bt.fn_type(&mut sg.cx.tab, s, ty);
         if ft == ERR {
-            // no turbofish where one is needed: E0202 case `infer` at the chain; a turbofish on
-            // `fence_stream`: E0201 case `type-args` at it
-            if ty == NONE {
-                self.report(202, tc_rows.C_INFER, r as% u32, NONE, NONE, NONE);
-            } else {
-                let lo = tree.tok.as_slice()[ga as usize];
-                let hi = tree.tok_end.as_slice()[ga as usize] - 1;
-                self.report_span(201, tc_rows.C_TYPE_ARGS, lo, hi, NONE, 0, 1, NONE);
-            }
+            // no turbofish where one is needed: E0202 case `infer` at the chain
+            self.report(202, tc_rows.C_INFER, r as% u32, NONE, NONE, NONE);
             let e = self.err();
             self.set_chain(r, S_ERR, e);
         } else if ft == UNK {
