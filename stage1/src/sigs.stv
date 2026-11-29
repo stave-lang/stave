@@ -615,7 +615,8 @@ fn path_res(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
             return (R_PRIM, s);
         }
         if last != a { return (R_UNRES, NONE); }
-        if ds.builtin.as_slice()[s as usize] != 0 { return (R_BUILTIN, s); }
+        // a row built-in outside `std.soa` is a name the resolver did not find
+        if ds.builtin.as_slice()[s as usize] != 0 && !cx.uses.unresolved(it, (g - base) as% u32) { return (R_BUILTIN, s); }
         return (R_UNRES, NONE);
     }
     let r = hi - 1;

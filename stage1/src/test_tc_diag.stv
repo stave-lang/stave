@@ -432,3 +432,12 @@ test fn not_a_type() {
     debug.assert(test_kit.has(ms, "`h` is not a type\n"), "a fn");
     debug.assert(d.len() == 6, "one each, also a `let` type and a turbofish of the body");
 }
+
+test fn not_a_type_builtin_names() {
+    let (d, _) = check("fn f(x: soa_row_size, y: size_of) {}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`size_of` is not a type\n"), "a built-in fn");
+    debug.assert(!test_kit.has(ms, "soa_row_size"), "a row built-in outside `std.soa` is a name not found, no E0101 `not-type`");
+    debug.assert(d.len() == 1, "the built-in fn alone");
+}
