@@ -433,6 +433,16 @@ test fn not_a_type() {
     debug.assert(d.len() == 6, "one each, also a `let` type and a turbofish of the body");
 }
 
+test fn lowering_reports_once() {
+    let (d, _) = check("const N: usize = 3;\nstruct L {\n    a: [u8; size_of::<&[u8 align 3]>()],\n}\nfn g(s: &[u8], x: [u8; size_of::<N>()]) {\n    let a = s.align_to::<{1 << 40}>();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "slice alignment 3 is not a power of two\n"), "a type of a layout request settled in a later round");
+    debug.assert(test_kit.has(ms, "`N` is not a type\n"), "a type argument of a signature's array length");
+    debug.assert(test_kit.has(ms, "slice alignment 1099511627776 is above the largest supported, 1048576\n"), "a const-expr `align_to` argument above 32 bits");
+    debug.assert(d.len() == 3, "each once, however often its type is lowered");
+}
+
 test fn not_a_type_builtin_names() {
     let (d, _) = check("fn f(x: soa_row_size, y: size_of) {}\nfn main() {}\n");
     let m = messages(&d);
