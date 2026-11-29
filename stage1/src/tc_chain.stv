@@ -618,6 +618,7 @@ impl tc_rows.Typeck {
                         let m = if m0 == NOT_FOUND then NONE else m0;
                         let mut xs = vec.Vec::<u32>.new();
                         if self.bt.shaped_targs(m) { sigs.lower_type_args(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, c, self.sc, true, &mut xs); }
+                        if self.bt.is_align_to(m) && tk(t, tree.tok_end.as_slice()[c as usize]) == terminals.T_L_PAREN { sigs.align_to_arg(&mut sg.cx, tree, t, cut, self.it, c as usize, xs.as_slice()); }
                         let v = self.bi_targs(&mut sg.cx.tab, t, set, cut, tree, m, inst, c, seg, xs.as_slice());
                         if v != NONE {
                             // a built-in's generic arguments are followed by its `()`

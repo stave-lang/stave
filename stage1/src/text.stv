@@ -73,6 +73,28 @@ pub fn push_u64(buf: &mut vec.Vec<u8>, n: u64) {
     buf.extend_from_slice(&tmp[i..20]);
 }
 
+// Appends the decimal form of the 128-bit number hi:lo.
+pub fn push_u128(buf: &mut vec.Vec<u8>, hi: u64, lo: u64) {
+    // long division by 10 over four 32-bit limbs, most significant first
+    let mut w = [hi >> 32, hi & 0xffff_ffff, lo >> 32, lo & 0xffff_ffff];
+    let mut tmp = [0u8; 39];
+    let mut i: usize = 39;
+    loop {
+        let mut r: u64 = 0;
+        let mut rest: u64 = 0;
+        for k in 0..4usize {
+            let cur = (r << 32) | w[k];
+            w[k] = cur / 10;
+            r = cur % 10;
+            rest = rest | w[k];
+        }
+        i = i - 1;
+        tmp[i] = 48 + (r as% u8);
+        if rest == 0 { break; }
+    }
+    buf.extend_from_slice(&tmp[i..39]);
+}
+
 // The UTF-8 check of `std::str::from_utf8`: (offset of the first invalid sequence or b.len(),
 // length of that sequence; 0 when valid, the rest of the input when it is cut short).
 pub fn utf8_valid_up_to(b: &[u8]) -> (usize, usize) {

@@ -410,3 +410,14 @@ test fn search_limits() {
     debug.assert(test_kit.has(m.as_slice(), "pattern on `(bool, bool,"), "E0300 `limit-split`");
     debug.assert(d.len() == 1, "the limit alone: no arm reported unreachable");
 }
+
+test fn slice_alignment() {
+    let (d, _) = check("fn f(s: &[u8 align 24]) -> u8 {\n    return s[0];\n}\ntype A = [u8 align 2097152];\nfn g(s: &[u8 align 16], t: &[u8 align 0x20]) {\n    let a: Option<&[u8 align 48]> = Option.None;\n    let b = s.align_to::<{3 * 8}>();\n    let c = s.align_to::<9223372036854775808>();\n    let e = s.align_to::<1048576>();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "slice alignment 24 is not a power of two\n"), "a written slice type and a const-expr `align_to` argument");
+    debug.assert(test_kit.has(ms, "slice alignment 2097152 is above the largest supported, 1048576\n"), "an alias target");
+    debug.assert(test_kit.has(ms, "slice alignment 48 is not a power of two\n"), "a `let` type");
+    debug.assert(test_kit.has(ms, "slice alignment 9223372036854775808 is above the largest supported, 1048576\n"), "an `align_to` literal");
+    debug.assert(d.len() == 5, "one E0606 per alignment, none for 16, 0x20, 2^20");
+}

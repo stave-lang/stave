@@ -406,7 +406,7 @@ impl tc_rows.Typeck {
                 let b = tc_rows.tok_text(t, set, cut, self.it, tok, false);
                 let (mg, bg, suf) = consteval.parse_int(b);
                 ok = suf != 255;
-                let (mh, ml) = if bg then mag128(b) else (0u64, mg);
+                let (mh, ml) = if bg then consteval.parse_wide(b) else (0u64, mg);
                 let (ch, cl) = if mh > I128_MAX_HI then (I128_MAX_HI, tc_useful.ONES) else (mh, ml);
                 let (h, l2) = tc_useful.signed(ng, ch, cl);
                 kind[j] = L_INT;
@@ -943,42 +943,6 @@ fn peel(tab: &types.Table, ty: u32, m: u8) -> (u32, u8) {
 fn scalar_eq(tab: &types.Table, ty: u32) -> bool {
     let tag = tab.tag_of(ty);
     return tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_PTR || tag == types.TK_FN;
-}
-
-// The magnitude of int literal text b (digits after a radix prefix, `_` skipped, up to the
-// suffix) as two words, saturating at `u128::MAX` (stage0's `parse_int`).
-fn mag128(b: &[u8]) -> (u64, u64) {
-    let mut radix: u64 = 10;
-    let mut i: usize = 0;
-    if b.len() >= 2 && b[0] == 48 && (b[1] == 120 || b[1] == 98 || b[1] == 111) {
-        radix = if b[1] == 120 then 16u64 else if b[1] == 98 then 2u64 else 8u64;
-        i = 2;
-    }
-    let mut h: u64 = 0;
-    let mut l: u64 = 0;
-    let mut full = false;
-    while i < b.len() {
-        let c = b[i];
-        i = i + 1;
-        if c == 95 { continue; }
-        let d: u64 = if c >= 48 && c <= 57 then (c - 48) as u64 else if c >= 97 && c <= 102 then (c - 87) as u64 else if c >= 65 && c <= 70 then (c - 55) as u64 else 99u64;
-        if d >= radix { break; }
-        if full { continue; }
-        let nh = (h *% radix) +% l.mul_hi(radix);
-        let over = h.mul_hi(radix) != 0 || nh < h *% radix;
-        let nl = (l *% radix) +% d;
-        let carry = if nl < l *% radix then 1u64 else 0u64;
-        let nh2 = nh +% carry;
-        if over || nh2 < nh {
-            full = true;
-            h = tc_useful.ONES;
-            l = tc_useful.ONES;
-        } else {
-            h = nh2;
-            l = nl;
-        }
-    }
-    return (h, l);
 }
 
 // The FNV-1a hash of the source text of pattern row n (stage0's opaque constructor), and

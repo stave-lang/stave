@@ -472,6 +472,10 @@ impl Builtins {
         return is_builtin(b) && b - B_BASE >= K_BITCAST && b - B_BASE <= K_ALIGN_TO;
     }
 
+    pub fn is_align_to(&self, b: u32) -> bool {
+        return is_builtin(b) && b - B_BASE == K_ALIGN_TO;
+    }
+
     // The result of built-in b (`shaped_targs`) on c with the generic arguments xs (3 words
     // each), as stage0's `builtin_method_sig`: `bitcast::<U>` a vector U of c's bytes, `to_vec::<L>`
     // the vector of int lane L of the mask's lane bits, `rewiden::<W>` the mask of lane bits W
@@ -491,7 +495,7 @@ impl Builtins {
         let v = (gx as u64) << 32 | gy as u64;
         if k == K_REWIDEN { return if v == 8 || v == 16 || v == 32 || v == 64 then tab.key(types.TK_MASK, gy, tab.b_of(c)) else NONE; }
         if self.opt == NONE { return NONE; }
-        let al = if v > 1u64 << 20 then 1u32 << 20 else gy;
+        let al = sigs.align_kept(0, v);
         let sl = tab.key(types.TK_SLICE, tab.a_of(c), al);
         let r = tab.mk_ref(false, sl);
         tab.begin();
