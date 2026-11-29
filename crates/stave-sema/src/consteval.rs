@@ -33,9 +33,14 @@
 //! amount outside `0..bits` is E0205 (the body checker reports a literal or const amount).
 //! An array literal of more than [`MAX_DATA_BYTES`] bytes is E0904 case `size`; `[e; n]` is one
 //! value repeated ([`Val::Rep`]), never `n` values.
+//! A cast is the run time's conversion ([`stave_ir::arith::cast`]) and a float literal has the
+//! bits the lowering gives it ([`literals::float_bits`]): neither is computed a second way here.
+//! A [`Val::Float`] holds a value of its type exactly.
 
 use rustc_hash::FxHashMap;
 use stave_diag::Diagnostic;
+use stave_ir::CastKind;
+use stave_ir::arith::{CastTy, IntTy};
 use stave_syntax::{NodeKind, Term};
 
 use crate::decls::DeclKind;
@@ -128,13 +133,15 @@ struct Grp {
     first: u32,
 }
 
-/// A literal: magnitude (ints) or value (floats), and a folded unary minus.
+/// A literal: magnitude (ints) or value (floats, for the range check), and a folded unary minus.
+/// The value of a literal of a float type is read from its token `tok` in that type.
 #[derive(Clone, Copy)]
 struct Lit {
     mag: u128,
     fval: f64,
     neg: bool,
     float: bool,
+    tok: u32,
 }
 
 /// A rule an operator node needs of its operand type, checked once every group has its type.
@@ -181,7 +188,8 @@ struct Ev<'e, 'a, E: CEnv> {
     lit_order: Vec<u32>,
     rules: Vec<(u32, Rule)>,
     steps: FxHashMap<u32, Vec<Step>>,
-    casts: FxHashMap<u32, Vec<(u8, TypeId)>>,
+    /// The steps of a cast chain: operator, source type, target type.
+    casts: FxHashMap<u32, Vec<(u8, TypeId, TypeId)>>,
     /// The first internal error: a node `value` reached without a decided type.
     internal: Option<String>,
 }
@@ -900,7 +908,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                         let d = mk("E0204", None, &[("from", &f), ("to", &t)], sp, &[]);
                         return self.defer(d);
                     }
-                    steps.push((op, to));
+                    steps.push((op, from, to));
                     from = if op == Term::AsQuestion as u8 { self.option_of(to)? } else { to };
                 }
                 self.casts.insert(n, steps);
@@ -981,10 +989,10 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         };
         let (lit, suffix) = if icx.is(tok, Term::IntLit) {
             let Some((mag, suf)) = literals::parse_int(text) else { return malformed(self) };
-            (Lit { mag, fval: mag as f64, neg, float: false }, suf)
+            (Lit { mag, fval: mag as f64, neg, float: false, tok }, suf)
         } else {
             let Some((v, suf)) = literals::parse_float(text) else { return malformed(self) };
-            (Lit { mag: 0, fval: v, neg, float: true }, suf)
+            (Lit { mag: 0, fval: v, neg, float: true, tok }, suf)
         };
         let mut lit = lit;
         let t = match suffix {
@@ -1529,9 +1537,16 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         let bool_t = self.fx(ids::BOOL);
         if let Some(&l) = self.lits.get(&n) {
             let t = self.ty_of(n)?;
-            let v = if self.env.is_float(t) {
-                let f = if l.neg { -l.fval } else { l.fval };
-                Val::Float(round_float(f, self.env.kind(t)))
+            let fb = match self.env.kind(t) {
+                TypeKind::Float(fb) => Some(*fb),
+                _ => None,
+            };
+            let v = if let Some(fb) = fb {
+                let Some(bits) = literals::float_bits(icx.tok_str(l.tok), fb) else {
+                    return self.ice(n, "a float literal that does not parse");
+                };
+                let f = stave_ir::arith::to_f64(fb.ir(), bits);
+                Val::Float(if l.neg { -f } else { f })
             } else {
                 Val::Int(if l.neg { -(l.mag as i128) } else { l.mag as i128 })
             };
@@ -1617,8 +1632,8 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                 }
                 let mut acc = self.value(kids[0])?;
                 let steps = self.casts.remove(&n)?;
-                for (op, to) in steps {
-                    acc = self.cast(n, op, acc, to)?;
+                for (op, from, to) in steps {
+                    acc = self.cast(n, op, from, acc.1, to)?;
                 }
                 Some(acc)
             }
@@ -1901,7 +1916,11 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                 }
             }
             (Val::Float(x), Val::Float(y)) => {
-                let f32_ = matches!(self.env.kind(t), TypeKind::Float(FloatBits::F32));
+                let fb = match self.env.kind(t) {
+                    TypeKind::Float(fb) => fb.ir(),
+                    _ => return self.ice(at, "float operands of a type that is not a float"),
+                };
+                let f32_ = fb == stave_ir::FloatBits::F32;
                 let f = |a: f64, b: f64, o: fn(f64, f64) -> f64, o32: fn(f32, f32) -> f32| {
                     if f32_ { o32(a as f32, b as f32) as f64 } else { o(a, b) }
                 };
@@ -1918,7 +1937,9 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                 } else {
                     return self.ice(at, "a float operator without a rule");
                 };
-                Some(Val::Float(v))
+                // an f16 / bf16 result: the f64 one rounded to the format, which is the format's
+                // own result (53 bits are more than twice its significand plus two)
+                Some(Val::Float(stave_ir::arith::to_f64(fb, stave_ir::arith::f64_to_float(v, fb))))
             }
             (Val::Bool(x), Val::Bool(y)) => {
                 if op == Term::Amp as u8 {
@@ -1935,107 +1956,44 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         }
     }
 
-    fn cast(&mut self, n: u32, op: u8, (t, v): (TypeId, Val), to: TypeId) -> R {
-        let tk = self.env.kind(to).clone();
-        let saturating = op == Term::AsPipe as u8;
+    /// `v`, of type `from`, cast to `to` by operator `op`: the run time's conversion
+    /// ([`stave_ir::arith::cast`]), so a const has the value the same cast has in a fn body.
+    fn cast(&mut self, n: u32, op: u8, from: TypeId, v: Val, to: TypeId) -> R {
         let checked = op == Term::AsQuestion as u8;
-        let wrapping = op == Term::AsPercent as u8;
-        let int_of = |v: &Val| -> Option<i128> {
-            match v {
-                Val::Int(i) => Some(*i),
-                Val::Bool(b) => Some(*b as i128),
-                Val::Char(c) => Some(*c as i128),
-                _ => None,
-            }
+        if from == to {
+            // a bit copy, whatever the operator (the checker's identity cast)
+            return if checked { self.some_of(to, v) } else { Some((to, v)) };
+        }
+        let kind = if op == Term::AsPercent as u8 {
+            CastKind::Wrap
+        } else if op == Term::AsPipe as u8 {
+            CastKind::Sat
+        } else if op == Term::AsTilde as u8 {
+            CastKind::Round
+        } else if checked {
+            CastKind::Try
+        } else {
+            CastKind::Exact
         };
-        let _ = t;
-        match tk {
-            TypeKind::Int { signed, bits } => {
-                let (lo, hi) = self.int_range(to)?;
-                let res: i128 = match &v {
-                    Val::Float(f) => {
-                        if f.is_nan() {
-                            if checked {
-                                return self.none_of(to);
-                            }
-                            0
-                        } else if checked {
-                            if f.fract() == 0.0 && *f >= lo as f64 && *f <= hi as f64 {
-                                *f as i128
-                            } else {
-                                return self.none_of(to);
-                            }
-                        } else {
-                            // `as|`: the checker allows no other cast from a float to an int
-                            (f.trunc() as i128).clamp(lo, hi)
-                        }
-                    }
-                    other => {
-                        let Some(i) = int_of(other) else {
-                            return self.ice(n, "a cast of a value without one");
-                        };
-                        if wrapping {
-                            wrap_int(i, signed, bits.bits())
-                        } else if saturating {
-                            i.clamp(lo, hi)
-                        } else if checked {
-                            if i < lo || i > hi {
-                                return self.none_of(to);
-                            }
-                            i
-                        } else if i < lo || i > hi {
-                            // a plain `as` is lossless by its types
-                            return self.ice(n, "a plain `as` that loses the value");
-                        } else {
-                            i
-                        }
-                    }
+        let (Some(src), Some(dst)) = (cast_ty(self.env.kind(from)), cast_ty(self.env.kind(to))) else {
+            return self.ice(n, "a cast between types that are not scalars");
+        };
+        let Some(bits) = scalar_bits(src, &v) else {
+            return self.ice(n, "a cast of a value that is not one of its type");
+        };
+        let Ok(r) = stave_ir::arith::cast(kind, src, dst, bits) else {
+            return self.ice(n, "a cast the run time has no rule for");
+        };
+        match r {
+            Some(b) => {
+                let Some(v) = scalar_val(dst, b) else {
+                    return self.ice(n, "a cast to a type without a value");
                 };
-                if checked { self.some_of(to, Val::Int(res)) } else { Some((to, Val::Int(res))) }
+                if checked { self.some_of(to, v) } else { Some((to, v)) }
             }
-            TypeKind::Float(fb) => {
-                let (f, from_int) = match &v {
-                    Val::Float(f) => (*f, None),
-                    other => match int_of(other) {
-                        Some(i) => (i as f64, Some(i)),
-                        None => return self.ice(n, "a cast of a value without one"),
-                    },
-                };
-                let r = match fb {
-                    FloatBits::F32 => (f as f32) as f64,
-                    _ => f,
-                };
-                if checked {
-                    let lost = match from_int {
-                        Some(i) => r as i128 != i || r >= 2f64.powi(127),
-                        None => r != f && !f.is_nan(),
-                    };
-                    if lost {
-                        return self.none_of(to);
-                    }
-                    return self.some_of(to, Val::Float(r));
-                }
-                Some((to, Val::Float(r)))
-            }
-            TypeKind::Char => {
-                let Some(i) = int_of(&v) else { return self.ice(n, "a cast of a value without one") };
-                let ok = u32::try_from(i).ok().and_then(char::from_u32).is_some();
-                if checked {
-                    if !ok {
-                        return self.none_of(to);
-                    }
-                    return self.some_of(to, Val::Char(i as u32));
-                }
-                if !ok {
-                    return self.ice(n, "a plain `as char` of a value that is no char");
-                }
-                Some((to, Val::Char(i as u32)))
-            }
-            TypeKind::Bool => match v {
-                Val::Bool(b) => Some((to, Val::Bool(b))),
-                _ => self.ice(n, "a cast to bool of a value that is not a bool"),
-            },
-            _ => self.ice(n, "a cast to a type that is not a scalar"),
+            None if checked => self.none_of(to),
+            // `as` is lossless by its types, and `u8 as char` always a char
+            None => self.ice(n, "a cast that loses the value"),
         }
     }
 
@@ -2067,8 +2025,38 @@ fn down_to_primary(icx: &ItemCx<'_>, n: u32) -> Option<u32> {
     }
 }
 
-fn round_float(f: f64, k: &TypeKind) -> f64 {
-    if matches!(k, TypeKind::Float(FloatBits::F32)) { (f as f32) as f64 } else { f }
+/// The cast class of a scalar type, `None` for any other.
+fn cast_ty(k: &TypeKind) -> Option<CastTy> {
+    Some(match *k {
+        TypeKind::Int { signed, bits } => CastTy::Int(IntTy::new(bits.bits() as u8, signed)),
+        TypeKind::Float(f) => CastTy::Float(f.ir()),
+        TypeKind::Bool => CastTy::Bool,
+        TypeKind::Char => CastTy::Char,
+        _ => return None,
+    })
+}
+
+/// The bits of `v` as a value of class `c`; `None` if `v` is no value of it. A float value is
+/// exact in its format, so its bits round nothing.
+fn scalar_bits(c: CastTy, v: &Val) -> Option<u64> {
+    match (c, v) {
+        (CastTy::Int(t), Val::Int(i)) => t.exact(*i),
+        (CastTy::Bool, Val::Bool(b)) => Some(u64::from(*b)),
+        (CastTy::Char, Val::Char(ch)) => Some(u64::from(*ch)),
+        (CastTy::Float(f), Val::Float(x)) => Some(stave_ir::arith::f64_to_float(*x, f)),
+        _ => None,
+    }
+}
+
+/// The value of bits `b` of class `c`.
+fn scalar_val(c: CastTy, b: u64) -> Option<Val> {
+    Some(match c {
+        CastTy::Int(t) => Val::Int(t.value(b)),
+        CastTy::Float(f) => Val::Float(stave_ir::arith::to_f64(f, b)),
+        CastTy::Bool => Val::Bool(b != 0),
+        CastTy::Char => Val::Char(b as u32),
+        CastTy::Ptr => return None,
+    })
 }
 
 /// Reads a const value as a `u64` (array lengths, patterns).

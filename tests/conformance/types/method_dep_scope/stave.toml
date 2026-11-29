@@ -1,0 +1,10 @@
+# A method call takes trait impls of its own package, `std`, its direct dependencies, and the
+# package of the receiver's type: `c`, a dependency of the dependency `a`, supplies `show` for
+# `u32` to `a` but not to this package, whose own trait `Mine` answers `x.show()` alone (no
+# E0908); for `c.T`, whose package is `c`, `c`'s impl takes part here too, and so do its impls
+# for `&c.T` and `&mut c.T`: a reference belongs to its pointee's package.
+name = "method_dep_scope"
+kind = "bin"
+
+[dependencies]
+a = { path = "a" }

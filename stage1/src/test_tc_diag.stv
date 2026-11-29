@@ -238,6 +238,18 @@ test fn literals() {
     debug.assert(test_kit.has(ms, "literal `12abc` is malformed\n"), "a bad suffix");
 }
 
+test fn literal_escapes() {
+    let (d, _, ty) = run("fn f(n: u32) {\n    let a: &str = \"\\x41\\u{e9}\\{\\}\";\n    let b: &str = \"\\xff\";\n    let c: char = '\\u{+41}';\n    let e: &str = \"\\u{0000041}\";\n    let s = f\"{n}\\xff\";\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 4, "one E0203 per bad literal");
+    debug.assert(test_kit.has(ms, "literal `\"\\xff\"` is malformed\n"), "`\\x` above 7F");
+    debug.assert(test_kit.has(ms, "literal `'\\u{+41}'` is malformed\n"), "a sign is no digit");
+    debug.assert(test_kit.has(ms, "literal `\"\\u{0000041}\"` is malformed\n"), "at most six digits");
+    debug.assert(test_kit.has(ms, "literal `f\"{n}\\xff\"` is malformed\n"), "a bad escape in an f-string");
+    debug.assert(decided(ty.as_slice()), "a malformed literal is of the error type, not unknown");
+}
+
 test fn globals_with_views_or_drop_glue() {
     let (d, _) = check(GLOBALS);
     let m = messages(&d);

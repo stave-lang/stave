@@ -1,0 +1,12 @@
+//~ CHECK-ONLY
+// A literal `{` in an f-string is `\{`; a `}` alone is literal. Rust's `{{` opens a hole that
+// starts no name: E0006 (case `brace`), one per hole.
+import std.io;
+
+fn rust_braces(n: i32) {
+    io.print(f"{{n}}\n"); //~ ERROR E0006
+}
+
+fn json(n: i32) {
+    io.print(f"{{\"n\": {n}}}\n"); //~ ERROR E0006
+}

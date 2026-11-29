@@ -1,0 +1,34 @@
+//~ CHECK-ONLY
+// Escapes, rule `Escape` of the grammar: `\n \t \r \0 \\ \' \" \{ \}`, `\x` up to `7F` (a `str` is
+// UTF-8), `\u{..}` of one to six hex digits naming a scalar value; digits only. Any other `\` in a
+// string, char, or f-string literal is E0203 `malformed`, once per literal.
+import std.io;
+
+fn good(n: i32) {
+    let s: &str = "\n\t\r\0\\\'\"\{\}\x00\x41\x7f\x7F\u{41}\u{e9}\u{10ffff}é";
+    let c: char = '\u{1F600}';
+    let d: char = '\x7f';
+    let q: char = '\'';
+    io.print(s);
+    io.print(f"\{n} = {n}\x21\}\n");
+}
+
+fn bad(n: i32) {
+    let a: &str = "\xff"; //~ ERROR E0203
+    let b: &str = "\x80"; //~ ERROR E0203
+    let c: &str = "\x+f"; //~ ERROR E0203
+    let d: char = '\u{+41}'; //~ ERROR E0203
+    let e: &str = "\u{0000041}"; //~ ERROR E0203
+    let f: &str = "\u{d800}"; //~ ERROR E0203
+    let g: &str = "\u{110000}"; //~ ERROR E0203
+    let h: &str = "\q"; //~ ERROR E0203
+    let i: char = '\xff'; //~ ERROR E0203
+    let j: &str = "\x41\xff\x80"; //~ ERROR E0203
+    let k: char = 'ab'; //~ ERROR E0203
+    io.print(f"{n}\xff\n"); //~ ERROR E0203
+    io.print(f"\x+1 {n}\n"); //~ ERROR E0203
+}
+
+fn main() -> i32 {
+    return 0;
+}

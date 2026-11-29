@@ -1,0 +1,27 @@
+//~ CHECK-ONLY
+// A trait method named like a built-in one does not take its place: `p.read()` stays the
+// unsafe built-in read (E0803 outside `unsafe(..)`); the trait's `read` is called qualified.
+trait Peek {
+    fn read(self) -> u8;
+}
+
+impl Peek for *const u8 {
+    fn read(self) -> u8 {
+        return 7;
+    }
+}
+
+fn plain(p: *const u8) -> u8 {
+    return p.read(); //~ ERROR E0803
+}
+
+fn peek(p: *const u8) -> u8 {
+    return Peek.read(p);
+}
+
+fn main() -> i32 {
+    let x: u8 = 1;
+    let p = &x as *const u8;
+    let a: u8 = unsafe("p points to the live local x") p.read();
+    return (a + peek(p)) as i32;
+}

@@ -10,7 +10,7 @@
 //! The lexer accepts any `idcont*` tail on a number (`5abc`, `0xZZ`); validity is checked here:
 //! a malformed literal is E0203 case `malformed` (no code of its own; added as a case).
 
-use crate::types::{IntBits, TypeId, TypeKind, ids};
+use crate::types::{FloatBits, IntBits, TypeId, TypeKind, ids};
 
 /// A literal suffix. Its types are the well-known ids of a fresh table ([`crate::types::ids`]);
 /// on a canonical table map them with [`crate::types::Interner::fixed_ty`].
@@ -110,9 +110,33 @@ pub fn parse_int_text(text: &str) -> Option<(u128, Suffix)> {
     parse_int(text)
 }
 
-/// Parses a `FloatLit` token: (value as f64, suffix). An f32/f16 suffix parses the decimal
-/// directly at that precision (`value` then holds the exactly widened result).
+/// Parses a `FloatLit` token: (value as f64, suffix). An f32 suffix parses the decimal directly
+/// at that precision (`value` then holds the exactly widened result).
 pub fn parse_float(text: &str) -> Option<(f64, Suffix)> {
+    let (clean, suffix) = split_float(text)?;
+    let v = match suffix {
+        Suffix::Float(t) if t == ids::F32 => clean.parse::<f32>().ok()? as f64,
+        _ => clean.parse::<f64>().ok()?,
+    };
+    Some((v, suffix))
+}
+
+/// The bits in format `f` of a float literal (a `FloatLit`, or an `IntLit` with a float
+/// suffix), without its sign: the value of a literal of type `f` wherever it is written, in a
+/// const-expr or a fn body. f32 and f64 round the decimal once, to `f` itself; f16 and bf16
+/// round its f64 value. `None`: malformed.
+pub fn float_bits(text: &str, f: FloatBits) -> Option<u64> {
+    let (clean, _) = split_float(text)?;
+    Some(match f {
+        FloatBits::F32 => clean.parse::<f32>().ok()?.to_bits() as u64,
+        FloatBits::F64 => clean.parse::<f64>().ok()?.to_bits(),
+        FloatBits::F16 => stave_ir::arith::f64_to_small(clean.parse::<f64>().ok()?, 5, 10) as u64,
+        FloatBits::B16 => stave_ir::arith::f64_to_small(clean.parse::<f64>().ok()?, 8, 7) as u64,
+    })
+}
+
+/// A float literal's number without `_`, and its suffix.
+fn split_float(text: &str) -> Option<(String, Suffix)> {
     let b = text.as_bytes();
     // number part: digits, '.', digits, exponent
     let mut i = 0;
@@ -142,11 +166,7 @@ pub fn parse_float(text: &str) -> Option<(f64, Suffix)> {
     let (num, suf) = text.split_at(i);
     let clean: String = num.chars().filter(|&c| c != '_').collect();
     let suffix = if suf.is_empty() { Suffix::None } else { Suffix::Float(float_suffix(suf)?) };
-    let v = match suffix {
-        Suffix::Float(t) if t == ids::F32 => clean.parse::<f32>().ok()? as f64,
-        _ => clean.parse::<f64>().ok()?,
-    };
-    Some((v, suffix))
+    Some((clean, suffix))
 }
 
 /// The value range of an int type key: `(min, max)` (any table).
@@ -199,7 +219,20 @@ pub fn float_fits(v: f64, t: TypeId) -> bool {
     }
 }
 
-/// Decodes the escapes of a quoted literal body (`\n \t \r \0 \\ \' \" \xHH \u{H..}`).
+/// The value of hex digit `c`.
+fn hex_digit(c: u8) -> Option<u32> {
+    match c {
+        b'0'..=b'9' => Some((c - b'0') as u32),
+        b'a'..=b'f' => Some((c - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((c - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+/// Decodes the escapes of a quoted literal body, rule `Escape` of the grammar: `\n \t \r \0 \\
+/// \' \" \{ \}`, `\x` with two hex digits up to `7F` (a byte above it would leave a `str` that is
+/// not UTF-8), `\u{..}` with one to six hex digits naming a Unicode scalar value. Digits only: no
+/// sign, no `_`.
 fn unescape(body: &str) -> Option<Vec<u8>> {
     let b = body.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -223,8 +256,12 @@ fn unescape(body: &str) -> Option<Vec<u8>> {
             b'{' => out.push(b'{'),
             b'}' => out.push(b'}'),
             b'x' => {
-                let h = body.get(i..i + 2)?;
-                out.push(u8::from_str_radix(h, 16).ok()?);
+                let hi = hex_digit(*b.get(i)?)?;
+                let lo = hex_digit(*b.get(i + 1)?)?;
+                if hi > 7 {
+                    return None;
+                }
+                out.push((hi * 16 + lo) as u8);
                 i += 2;
             }
             b'u' => {
@@ -232,7 +269,14 @@ fn unescape(body: &str) -> Option<Vec<u8>> {
                     return None;
                 }
                 let end = body[i..].find('}')? + i;
-                let cp = u32::from_str_radix(&body[i + 1..end], 16).ok()?;
+                let digits = &b[i + 1..end];
+                if digits.is_empty() || digits.len() > 6 {
+                    return None;
+                }
+                let mut cp = 0u32;
+                for &d in digits {
+                    cp = cp * 16 + hex_digit(d)?;
+                }
                 let ch = char::from_u32(cp)?;
                 let mut buf = [0u8; 4];
                 out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
@@ -291,10 +335,44 @@ mod tests {
         assert_eq!(parse_float("6_577.0625"), Some((6577.0625, Suffix::None)));
         assert_eq!(parse_float("1.0u8"), None);
         assert!(!float_fits(1e39, ids::F32));
+        // one rounding, to the literal's own format: just above the f32 midpoint 1 + 2^-24, and
+        // 2^63 + 2^39 + 1 (an f64 rounds both to the midpoint, whose tie goes down)
+        assert_eq!(float_bits("1.00000005960464477539062500001", FloatBits::F32), Some(0x3f80_0001));
+        assert_eq!(float_bits("9223372586610589697f32", FloatBits::F32), Some(0x5f00_0001));
+        assert_eq!(float_bits("1_0.5e1f64", FloatBits::F64), Some(105f64.to_bits()));
+        assert_eq!(float_bits("1.5", FloatBits::F16), Some(0x3e00));
+        assert_eq!(float_bits("1.0u8", FloatBits::F32), None);
         assert_eq!(parse_char("'a'"), Some(97));
         assert_eq!(parse_char("'\\n'"), Some(10));
         assert_eq!(parse_char("'ab'"), None);
         assert_eq!(parse_char("'é'"), Some(0xe9));
         assert_eq!(parse_str("\"a\\\"b\\n\""), Some(b"a\"b\n".to_vec()));
+    }
+
+    #[test]
+    fn escapes() {
+        assert_eq!(parse_str(r#""\x41\x7f\x7F""#), Some(b"A\x7f\x7f".to_vec()));
+        assert_eq!(parse_str(r#""\u{41}\u{e9}\u{10ffff}""#), Some("A\u{e9}\u{10ffff}".as_bytes().to_vec()));
+        assert_eq!(parse_str(r#""\{\}\0\r\t\\\'""#), Some(b"{}\0\r\t\\'".to_vec()));
+        // a byte above 7F would make a `str` that is not UTF-8
+        assert_eq!(parse_str(r#""\x80""#), None);
+        assert_eq!(parse_str(r#""\xff""#), None);
+        assert_eq!(parse_char(r"'\xff'"), None);
+        // digits only: no sign, no `_`, no other byte
+        assert_eq!(parse_str(r#""\x+f""#), None);
+        assert_eq!(parse_str(r#""\x-1""#), None);
+        assert_eq!(parse_str(r#""\x4""#), None);
+        assert_eq!(parse_str(r#""\x4g""#), None);
+        assert_eq!(parse_char(r"'\u{+41}'"), None);
+        assert_eq!(parse_str(r#""\u{4_1}""#), None);
+        // one to six digits, a scalar value
+        assert_eq!(parse_str(r#""\u{}""#), None);
+        assert_eq!(parse_str(r#""\u{0000041}""#), None);
+        assert_eq!(parse_str(r#""\u{110000}""#), None);
+        assert_eq!(parse_str(r#""\u{d800}""#), None);
+        assert_eq!(parse_str(r#""\u41""#), None);
+        assert_eq!(parse_str(r#""\u{41""#), None);
+        assert_eq!(parse_str(r#""\q""#), None);
+        assert_eq!(parse_str(r#""\""#), None);
     }
 }

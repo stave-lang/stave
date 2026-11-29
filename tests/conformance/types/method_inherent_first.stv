@@ -1,0 +1,70 @@
+//~ STDOUT method_inherent_first.stdout
+// Method lookup takes the inherent and built-in methods of every deref level before any trait
+// method, so a trait never changes such a call: the trait impl for `[u8]` leaves `s.len()` the
+// built-in, and the blanket impl, which applies to every reference at the first level, leaves
+// `v.len()` on a `&vec.Vec<u8>` and `b.get()` on a `&Held` their inherent methods. A trait
+// method of such a name stays callable qualified.
+import std.io;
+import std.vec;
+
+trait Evil {
+    fn len(&self) -> usize;
+}
+
+impl Evil for [u8] {
+    fn len(&self) -> usize {
+        return 0;
+    }
+}
+
+trait Wide {
+    fn len(&self) -> usize;
+    fn get(&self) -> u32;
+}
+
+impl<T: view> Wide for T {
+    fn len(&self) -> usize {
+        return 99;
+    }
+
+    fn get(&self) -> u32 {
+        return 99;
+    }
+}
+
+struct Held {
+    n: u32,
+}
+
+impl Held {
+    fn get(&self) -> u32 {
+        return self.n;
+    }
+}
+
+fn slice_len(s: &[u8]) -> usize {
+    return s.len();
+}
+
+fn vec_len(v: &vec.Vec<u8>) -> usize {
+    return v.len();
+}
+
+fn held_get(b: &Held) -> u32 {
+    return b.get();
+}
+
+fn main() -> i32 {
+    let a: [u8; 3] = [1, 2, 3];
+    let s: &[u8] = &a;
+    let mut v = vec.Vec::<u8>.new();
+    v.push(1);
+    let h = Held.{ n: 4 };
+    let n1: usize = slice_len(s);
+    let n2: usize = vec_len(&v);
+    let n3: usize = v.len();
+    let g: u32 = held_get(&h);
+    let q: usize = Evil.len(s);
+    io.print(f"{n1} {n2} {n3} {g} {q}\n");
+    return 0;
+}

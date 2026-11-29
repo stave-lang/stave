@@ -439,6 +439,7 @@ impl Comp {
 pub struct Traits {
     pub lang: Lang,
     pub im: Impls,
+    pub pk: Pkgs,
     pub comp: Comp,
     // per decl: a `view` struct or enum
     adt_view: vec.Vec<bool>,
@@ -494,11 +495,13 @@ pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileL
             if own_package(ds, md, is[j], d) { adt_drop.as_mut_slice()[d as usize] = true; }
         }
     }
+    let pk = pkgs(fl, md, ds, lang.copy_tr);
     return Traits.{
         adt_view: adt_view,
         adt_drop: adt_drop,
         lang: lang,
         im: im,
+        pk: pk,
         comp: Comp.new(),
         keys: Keys.new(),
         co: vec.Vec::<bool>.new(),
@@ -529,6 +532,93 @@ pub fn own_package(ds: &decls.Decls, md: &modules.Modules, a: u32, b: u32) -> bo
     let mb = ds.module.as_slice()[b as usize];
     if ma == NONE || mb == NONE { return ma == mb; }
     return md.mod_pkg.as_slice()[ma as usize] == md.mod_pkg.as_slice()[mb as usize];
+}
+
+// The package of decl d, NONE for a decl of no module; `mod_pkg`: the package of each module.
+pub fn decl_pkg(ds: &decls.Decls, mod_pkg: &[u32], d: u32) -> u32 {
+    if d == NONE || d as usize >= ds.decls() { return NONE; }
+    let m = ds.module.as_slice()[d as usize];
+    if m == NONE { return NONE; }
+    return mod_pkg[m as usize];
+}
+
+// The package type t belongs to, for coherence (E0420) (stage0's `type_package`): a struct or
+// enum to the package that declares it; a generic param, `Self`, or the error type to none; any
+// other type to `std` (std_pkg).
+pub fn type_pkg(tab: &types.Table, ds: &decls.Decls, mod_pkg: &[u32], std_pkg: u32, t: u32) -> u32 {
+    if t == ERR || t == NONE { return NONE; }
+    let tag = tab.tag_of(t);
+    if tag == types.TK_ADT { return decl_pkg(ds, mod_pkg, tab.a_of(t)); }
+    if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF { return NONE; }
+    return std_pkg;
+}
+
+// The package type t belongs to for the trait impls of a method call (stage0's
+// `lookup_package`): that of `type_pkg`, except that `&T` and `&mut T` belong to T's package,
+// through any number of references.
+pub fn lookup_pkg(tab: &types.Table, ds: &decls.Decls, mod_pkg: &[u32], std_pkg: u32, t: u32) -> u32 {
+    let mut c = t;
+    while c != ERR && c != NONE && tab.tag_of(c) == types.TK_REF { c = tab.b_of(c); }
+    return type_pkg(tab, ds, mod_pkg, std_pkg, c);
+}
+
+// The packages of the build as method lookup takes trait impls from them (stage0's
+// `trait_candidate`): the package of each module, `std` (the package of `Copy`), and per pair of
+// packages (row `caller`, column `to`, n each) whether `caller` sees `to` (itself or a dependency
+// at any depth) and whether `to` is a direct dependency of `caller`.
+pub struct Pkgs {
+    pub mod_pkg: vec.Vec<u32>,
+    pub std_pkg: u32,
+    n: usize,
+    sees: vec.Vec<bool>,
+    direct: vec.Vec<bool>,
+}
+
+pub fn pkgs(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, copy_tr: u32) -> Pkgs {
+    let n = fl.pkg_name.len();
+    let mut direct = col.filled(n * n, false);
+    let mut sees = col.filled(n * n, false);
+    let o = fl.dep_off.as_slice();
+    for p in 0..n {
+        for k in o[p] as usize..o[p + 1] as usize {
+            let q = fl.dep_pkg.as_slice()[k] as usize;
+            if q < n { direct.as_mut_slice()[p * n + q] = true; }
+        }
+    }
+    let mut work = vec.Vec::<u32>.new();
+    for p in 0..n {
+        sees.as_mut_slice()[p * n + p] = true;
+        work.clear();
+        work.push(p as% u32);
+        let mut i: usize = 0;
+        while i < work.len() {
+            let x = work.as_slice()[i] as usize;
+            i = i + 1;
+            for q in 0..n {
+                if direct.as_slice()[x * n + q] && !sees.as_slice()[p * n + q] {
+                    sees.as_mut_slice()[p * n + q] = true;
+                    work.push(q as% u32);
+                }
+            }
+        }
+    }
+    let mut mod_pkg = vec.Vec::<u32>.new();
+    mod_pkg.extend_from_slice(md.mod_pkg.as_slice());
+    let std_pkg = decl_pkg(ds, md.mod_pkg.as_slice(), copy_tr);
+    return Pkgs.{ mod_pkg: mod_pkg, std_pkg: std_pkg, n: n, sees: sees, direct: direct };
+}
+
+impl Pkgs {
+    // Whether a trait impl of package p takes part in a method call of package caller on a value
+    // of a type of package owner: caller sees p, and p is caller, a direct dependency of caller,
+    // `std`, or owner. An unknown package (NONE) takes part, as in stage0.
+    pub fn takes_part(&self, caller: u32, p: u32, owner: u32) -> bool {
+        let n = self.n;
+        if caller == NONE || p == NONE || caller as usize >= n || p as usize >= n || caller == p { return true; }
+        let k = caller as usize * n + p as usize;
+        if self.direct.as_slice()[k] { return true; }
+        return (p == self.std_pkg || p == owner) && self.sees.as_slice()[k];
+    }
 }
 
 fn real(t: u32) -> bool {

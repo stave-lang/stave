@@ -35,7 +35,6 @@ import tc_rows;
 import tc_traits;
 import ir.types;
 import prims.search;
-import prims.sort;
 import std.mem;
 import std.vec;
 
@@ -1138,12 +1137,17 @@ impl tc_rows.Typeck {
     // then fields) must have a type whose references peeled implement `Display`; a hole whose
     // value this stage does not know decides nothing.
     pub fn fstring_value(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize) -> u32 {
-        if self.string == NONE { return self.err(); }
         let a = tree.tok.as_slice()[r];
         let src = set.file(cut.file.as_slice()[self.it as usize] as usize);
+        let mut j = t.start.as_slice()[a as usize] as usize + 2;
+        // a bad escape is E0203 `malformed`, and its holes are not checked (stage0's `fstring`)
+        if !tc_rows.fmt_escapes_ok(src, j) {
+            self.report(203, tc_rows.C_MALFORMED, r as% u32, NONE, NONE, NONE);
+            return ERR;
+        }
+        if self.string == NONE { return self.err(); }
         let mut h = search.lower_bound(nm.hole_tok.as_slice(), a);
         let mut segs = vec.Vec::<u32>.new();
-        let mut j = t.start.as_slice()[a as usize] as usize + 2;
         while j < src.len() {
             let b = src[j];
             if b == 34 { break; }
@@ -1845,9 +1849,9 @@ impl tc_rows.Typeck {
     }
 
     // Method `seg` on a receiver of type recv, as stage0's lookup finds it: (callee, the type
-    // instantiating it, NONE) for a built-in of `tc_builtins` on a receiver no impl shadows
-    // (instantiated by the receiver) or a type-relative built-in when chain r is at a built-in
-    // type; (method, its `Self`, its bindings row) for a method of an impl or a bound
+    // instantiating it, NONE) for a built-in of `tc_builtins` on a receiver no inherent impl
+    // shadows (instantiated by the receiver) or a type-relative built-in when chain r is at a
+    // built-in type; (method, its `Self`, its bindings row) for a method of an impl or a bound
     // (`tc_method`). Every other lookup is not checked yet: NONE three times.
     fn method_of(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, r: usize, recv: u32, seg: u32) -> (u32, u32, u32) {
         if self.chain.as_slice()[r] == S_TYPE {
@@ -1865,24 +1869,43 @@ impl tc_rows.Typeck {
     pub fn recv_method(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, recv: u32, s: u32) -> (u32, u32, u32) {
         self.lv = 0;
         if s == NONE || recv == UNK || recv == NONE { return (NONE, NONE, NONE); }
-        // stage0's `lookup_method`: at each level the impls that apply, then the built-ins, then
-        // through a reference
+        // stage0's `lookup_method`: the inherent impls and built-ins of every level, outside in
+        // (a reference has no built-in), then the trait impls of every level, a param's bounds
+        // at the last
         let mut c = recv;
         while sg.cx.tab.tag_of(c) == types.TK_REF {
-            let (m, i, b, open) = self.headless_method(sg, ds, c, s);
+            let (m, i, b, open) = self.headless_method(sg, ds, c, s, true);
             if m != NONE || open { return (m, i, b); }
             c = sg.cx.tab.b_of(c);
             self.lv = self.lv + 1;
         }
-        let ct = sg.cx.tab.tag_of(c);
-        if ct == types.TK_PARAM { return self.bound_method(sg, ds, c, s); }
-        if ct == types.TK_ADT { return self.adt_method(sg, ds, c, s); }
-        let (m, i, b, open) = self.headless_method(sg, ds, c, s);
+        let last = c;
+        let ct = sg.cx.tab.tag_of(last);
+        if ct == types.TK_ADT {
+            let (m, i, b, open) = self.adt_inherent(sg, ds, last, s);
+            if m != NONE || open { return (m, i, b); }
+        }
+        if ct != types.TK_PARAM {
+            let (m, i, b, open) = self.headless_method(sg, ds, last, s, true);
+            if m != NONE || open { return (m, i, b); }
+        }
+        if ct != types.TK_PARAM && ct != types.TK_ADT {
+            let (bi, bc) = builtin_callee(self.bt.method(&sg.cx.tab, last, s), last);
+            if bi != NONE { return (bi, bc, NONE); }
+        }
+        c = recv;
+        while sg.cx.tab.tag_of(c) == types.TK_REF {
+            let (m, i, b, open) = self.headless_method(sg, ds, c, s, false);
+            if m != NONE || open { return (m, i, b); }
+            c = sg.cx.tab.b_of(c);
+        }
+        if ct == types.TK_PARAM { return self.bound_method(sg, ds, last, s); }
+        if ct == types.TK_ADT { return self.adt_trait(sg, ds, last, s); }
+        let (m, i, b, open) = self.headless_method(sg, ds, last, s, false);
         if m != NONE || open { return (m, i, b); }
-        let (bi, bc) = builtin_callee(self.bt.method(&sg.cx.tab, c, s), c);
         // a built-in type: no impl and no built-in has the method
-        if bi == NONE && builtin_kind(ct) { return (NOT_FOUND, NONE, NONE); }
-        return (bi, bc, NONE);
+        if builtin_kind(ct) { return (NOT_FOUND, NONE, NONE); }
+        return (NONE, NONE, NONE);
     }
 
     // The context of an index (row e): `usize`, or `Range<usize>` for a range written there.
@@ -1984,23 +2007,6 @@ fn builtin_kind(tag: u8) -> bool {
 fn builtin_callee(b: u32, c: u32) -> (u32, u32) {
     if tc_builtins.is_builtin(b) { return (b, c); }
     return (NONE, NONE);
-}
-
-// The names of the methods of impls with no struct or enum head, sorted.
-pub fn headless_names(ds: &decls.Decls) -> vec.Vec<u32> {
-    let mut xs = vec.Vec::<u32>.new();
-    for m in 0..ds.decls() {
-        if ds.kind.as_slice()[m] != decls.DK_METHOD { continue; }
-        let p = ds.parent.as_slice()[m];
-        if p == NONE || ds.kind.as_slice()[p as usize] != decls.DK_IMPL || ds.impl_head.as_slice()[p as usize] != NONE { continue; }
-        xs.push(ds.name.as_slice()[m]);
-    }
-    let perm = sort.sort_perm(xs.as_slice());
-    let mut out = vec.Vec::<u32>.with_capacity(xs.len());
-    for k in 0..perm.len() {
-        out.push(xs.as_slice()[perm.as_slice()[k] as usize]);
-    }
-    return out;
 }
 
 fn is_idcont(b: u8) -> bool {

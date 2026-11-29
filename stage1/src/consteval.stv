@@ -48,6 +48,8 @@ import items;
 import lex;
 import resolve;
 import source;
+import ir.arith as iarith;
+import ir.generated.ir_text_terminals as irt;
 import ir.types;
 import prims.col;
 import prims.search;
@@ -567,6 +569,19 @@ fn in_range(tab: &types.Table, t: u32, neg: bool, mag: u64) -> bool {
 // Two's complement word of (neg, mag).
 fn word(neg: bool, mag: u64) -> u64 {
     return if neg then 0u64 -% mag else mag;
+}
+
+// The bits in int type `to` of the int value (neg, mag) cast by `as`, `as%`, or `as|`: the IR's
+// conversion (`arith.int_cast`), the one the run time computes. `as` reads the value in `to`
+// itself (the decided types make it lossless); `as%` and `as|` read it as a 64-bit int, signed
+// iff it is negative, which holds every int value.
+fn cast_bits(tab: &types.Table, op: u8, to: u32, neg: bool, mag: u64) -> Result<u64, u8> {
+    let dst = iarith.CastTy.int(iarith.IntTy.new(tab.int_bits(to) as% u8, tab.is_signed(to)));
+    let wide = iarith.CastTy.int(iarith.IntTy.new(64, neg));
+    let w = word(neg, mag);
+    if op == terminals.T_AS_PERCENT { return iarith.int_cast(irt.IR_T_CAST_DOT_WRAP, wide, dst, w); }
+    if op == terminals.T_AS_PIPE { return iarith.int_cast(irt.IR_T_CAST_DOT_SAT, wide, dst, w); }
+    return iarith.int_cast(irt.IR_T_KW_CAST, dst, dst, w);
 }
 
 // The value of the low `bits` of word w in a signed or unsigned type: (neg, mag).
@@ -2293,9 +2308,16 @@ rec fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, ds: &decls.Decls, ev: 
                 let tn = base + ks[j] as usize;
                 let to = ev.cast_to.as_slice()[tn - ev.lo];
                 let op = tk(t, tree.tok.as_slice()[tn] - 1);
-                let (sn, sm) = if op == terminals.T_AS_PERCENT then wrap(word(rn, rm), cx.tab.is_signed(to), cx.tab.int_bits(to)) else clamp(&cx.tab, to, rn, rm, false);
-                rn = sn;
-                rm = sm;
+                match cast_bits(&cx.tab, op, to, rn, rm) {
+                    Result.Ok(v) => {
+                        let (sn, sm) = wrap(v, cx.tab.is_signed(to), cx.tab.int_bits(to));
+                        rn = sn;
+                        rm = sm;
+                    }
+                    Result.Err(_) => {
+                        return CV_UNSUP;
+                    }
+                }
             }
             ev.vneg.as_mut_slice()[x] = rn;
             ev.vmag.as_mut_slice()[x] = rm;

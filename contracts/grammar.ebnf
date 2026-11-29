@@ -53,10 +53,23 @@ FloatLit     = Dec "." Dec Exp? FSuffix? | Dec Exp FSuffix? ;
                   produces IntLit only, so `t.0.1` is two tuple-field steps *)
 StrLit       = '"' StrChar* '"' ;                     (* StrChar excludes a raw newline: write \n (E0015). Every newline
                                                          is a resynchronisation point for the parallel lexer *)
-FmtLit       = 'f"' (StrChar | "{" (Ident | "self") ("." Ident)* "}")* '"' ;
+StrChar      = ~('"' | "\" | "\n") | Escape ;
+FmtLit       = 'f"' (FmtChar | "{" (Ident | "self") ("." Ident)* "}")* '"' ;
                (* names/fields only, no exprs. The head may be `self`: f"{self.x}". Tuple
                   steps (`.0`) are excluded: bind to a local first *)
+FmtChar      = ~('"' | "\" | "{" | "\n") | Escape ;  (* not the `\u{..}` form: its `{` opens a hole. A `}` alone is
+                                                         literal; a literal `{` is `\{`, and `{{` is a bad hole (E0006
+                                                         case `brace`) *)
 CharLit      = "'" Char "'" ;
+Char         = ~("'" | "\" | "\n") | Escape ;          (* exactly one Unicode scalar value *)
+Escape       = "\" ("n" | "t" | "r" | "0" | "\" | "'" | '"' | "{" | "}")
+             | "\x" [0-7] Hex                          (* at most 7F, so a `str` literal is UTF-8 *)
+             | "\u{" Hex Hex? Hex? Hex? Hex? Hex? "}" ; (* a Unicode scalar value: at most 10FFFF, not D800-DFFF.
+                                                         Escapes take digits only: no sign, no `_` *)
+Hex          = [0-9A-Fa-f] ;
+               (* The lexer only pairs `\` with the next byte and runs a char literal to its closing `'`,
+                  so a literal whose `\` starts no Escape, or a char literal of other than one Char, is
+                  one token; the checker reports it, E0203 case `malformed` *)
 LineComment  = "//" ~"\n"* ;                           (* no block comments: no nesting state. `/*` is an error
                                                          token through the first `*/` on its line, else the
                                                          end of the line (E0029) *)

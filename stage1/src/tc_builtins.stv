@@ -356,8 +356,8 @@ impl Builtins {
     }
 
     // The built-in method named s of a receiver of type c at one level of auto-deref (c is no
-    // reference, struct, enum, or generic param; no impl has a method of that name for it): a
-    // callee, or `UNK`.
+    // reference, struct, enum, or generic param; no inherent impl has a method of that name for
+    // it, and trait impls come after it): a callee, or `UNK`.
     pub fn method(&self, tab: &types.Table, c: u32, s: u32) -> u32 {
         if s == NONE { return UNK; }
         let k = self.find(s);
