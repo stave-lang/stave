@@ -333,7 +333,7 @@ fn takes_value(flag: &str) -> bool {
     )
 }
 
-const KNOWN_FLAGS: [&str; 26] = [
+const KNOWN_FLAGS: [&str; 27] = [
     "--release",
     "--target",
     "--features",
