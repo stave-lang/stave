@@ -9,9 +9,14 @@
 # restricted to the codes of the stages stage1 has (S1_CODES: read, lex, item cut, parse, modules,
 # decls, resolve, manifests, signatures, impl checks, types that hold themselves by value (E0423),
 # and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0413, its pattern checks E0300
-# E0301 E0302, its nesting limit E0005 `expr`) and the shapes of other codes it has (S1_SHAPES).
-# Every dump covers the whole program, so each root also compares std, runtime, and the arch
-# package.
+# E0301 E0302, its nesting limit E0005 `expr`, the init dataflow's E0502) and the shapes of other
+# codes it has (S1_SHAPES). Every dump covers the whole program, so each root also compares std,
+# runtime, and the arch package.
+#
+# E0502: stage1 writes beside `diags.txt` the spans of the fns whose E0502 reports it does not
+# decide (`diags.undecided`: a fn it does not build yet, or one with reports whose error state its
+# checker does not know); stage0's E0502 lines inside them are not compared (counted), every
+# other E0502 line of either compiler is.
 #
 # Stage0 raises some of those codes in other stages too (a trait expected: E0101; a field
 # given twice in a struct literal: E0105; a private field or column: E0106; a view argument for a
@@ -90,7 +95,7 @@ TYPES_UNKNOWN_PPM=6
 MIR_EXACT_MIN=0
 MIR_UNKNOWN_PPM=1840
 MIR_RUNS_UNKNOWN_PPM=0
-S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0514|E0515|E0520|E0521|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
+S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0502|E0514|E0515|E0520|E0521|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type, or with a const pattern of a type the evaluator gives no value (`char`,
 # float, pointer, fn); it reports neither there.
@@ -259,11 +264,36 @@ mir_keyed() {
     }' || return 1
 }
 
+# undecided IN UND COUNT: the lines of IN but stage0's E0502 lines whose primary span starts
+# inside a span of stage1's UND (`START END "FILE"`); writes COUNT (`COMPARED EXCUSED`: the E0502
+# lines kept and dropped).
+undecided() {
+  awk -v und="$2" -v cnt="$3" '
+    BEGIN {
+      while ((getline l < und) > 0) {
+        split(l, w, " ")
+        n++
+        lo[n] = w[1] + 0
+        hi[n] = w[2] + 0
+        f[n] = substr(l, length(w[1]) + length(w[2]) + 3)
+      }
+    }
+    /^\{"kind":"diagnostic","code":"E0502",/ {
+      r = substr($0, index($0, "\"primary\":{\"file\":") + 18)
+      file = substr(r, 1, index(r, "\",\"line\":"))
+      off = substr(r, index(r, "\"offset\":") + 9) + 0
+      for (i = 1; i <= n; i++) if (f[i] == file && lo[i] <= off && off < hi[i]) { exc++; next }
+      kept++
+    }
+    { print }
+    END { print kept + 0, exc + 0 > cnt }' "$1"
+}
+
 if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   mkdir -p "$d"
   for k in 0 1; do
-    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/diags.txt"
+    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/diags.txt" "$d/$k/diags.undecided"
   done
   if [ -n "${4:-}" ]; then set -- "$2" "$3" --target "$4"; else set -- "$2" "$3"; fi
   root="$2"
@@ -277,7 +307,7 @@ if [ "${1:-}" = "--one" ]; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || [ ! -f "$d/0/sigs.txt" ] || [ ! -f "$d/0/kinds.txt" ] || [ ! -f "$d/0/types.txt" ] || [ ! -f "$d/0/mir.txt" ] || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
-  elif [ ! -f "$d/1/strings.txt" ] || [ ! -f "$d/1/names.txt" ] || [ ! -f "$d/1/diags.txt" ]; then
+  elif [ ! -f "$d/1/strings.txt" ] || [ ! -f "$d/1/names.txt" ] || [ ! -f "$d/1/diags.txt" ] || [ ! -f "$d/1/diags.undecided" ]; then
     echo "FAIL no stage1 dump: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif ! cmp -s "$d/0/tokens.txt" "$d/1/tokens.txt"; then
     echo "DIFF tokens $root $* (first: $(cmp "$d/0/tokens.txt" "$d/1/tokens.txt" 2>&1 | head -1))"
@@ -311,7 +341,8 @@ if [ "${1:-}" = "--one" ]; then
     # stage0's order and count
     { grep -nE "^\{\"kind\":\"diagnostic\",(\"code\":\"(($S1_CODES)\"|E0005\",\"severity\":\"error\",\"message\":\"(brackets|expression))|$S1_SHAPES)" "$d/0/diags.txt" | grep -vE "$LATER" || true
       grep -nxFf "$d/1/diags.plain" "$d/0/diags.txt" || true
-    } | sort -t: -k1,1n | cut -d: -f2- > "$d/0/diags.in"
+    } | sort -t: -k1,1n | cut -d: -f2- > "$d/0/diags.all"
+    undecided "$d/0/diags.all" "$d/1/diags.undecided" "$d/e0502.count" > "$d/0/diags.in"
     priv='^{"kind":"diagnostic","code":"E0106"'
     grep -v "$priv" "$d/0/diags.in" > "$d/0/diags.rest" || true
     grep -v "$priv" "$d/1/diags.txt" > "$d/1/diags.rest" || true
@@ -329,7 +360,7 @@ if [ "${1:-}" = "--one" ]; then
     elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
     else
-      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count")"
+      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $(cat "$d/e0502.count")"
       [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/0/mir.txt" "$d/1/mir.txt"
     fi
   fi
@@ -393,7 +424,9 @@ munk=$(awk '$1 == "SAME" { s += $14 } END { print s + 0 }' "$OUT/result.txt")
 mdrops=$(awk '$1 == "SAME" { s += $15 } END { print s + 0 }' "$OUT/result.txt")
 mrunk=$(awk '$1 == "SAME" { s += $16 } END { print s + 0 }' "$OUT/result.txt")
 mexact=$(awk '$1 == "SAME" { s += $17 } END { print s + 0 }' "$OUT/result.txt")
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, diags $dlines lines), $((end - start)) s"
+ekept=$(awk '$1 == "SAME" { s += $18 } END { print s + 0 }' "$OUT/result.txt")
+eexc=$(awk '$1 == "SAME" { s += $19 } END { print s + 0 }' "$OUT/result.txt")
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, diags $dlines lines, E0502 $ekept lines compared and $eexc undecided), $((end - start)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi

@@ -47,6 +47,14 @@ const OM_MAKE: u32 = 1;
 const OM_CALL: u32 = 2;
 pub const OM_LIST: u32 = 3;
 
+// The last token of the expression of row n whose operands are the children of row list, made
+// as `mode` says (row: the target row): a literal or struct value its node's, a call or variant
+// its `)`.
+fn opnds_end(x: &mb.In, n: usize, list: usize, mode: u32, row: u32) -> u32 {
+    if mode == OM_AGG || (mode == OM_MAKE && x.fx.kind.as_slice()[row as usize] == tc_facts.T_STRUCT) { return x.tree.tok_end.as_slice()[n] - 1; }
+    return x.mate[(x.tree.tok.as_slice()[list] - 1) as usize];
+}
+
 // Whether t is a type of the table.
 pub fn is_ty(t: u32) -> bool {
     return t != NONE && t != UNK && t != ERR;
@@ -284,7 +292,7 @@ impl mb.Builder {
             if compound {
                 let ty = self.v_ty.as_slice()[i];
                 self.op_of_place(x, m, local, 0, 0, ty, lhs as% u32, false);
-                self.hold(x, m);
+                self.hold(x, m, self.last_tok(x, lhs));
             }
             self.f_ph.as_mut_slice()[top] = 2;
             self.f_a.as_mut_slice()[top] = if compound then 1u32 else 0u32;
@@ -303,7 +311,7 @@ impl mb.Builder {
         let ty = self.v_ty.as_slice()[i];
         self.pop_value();
         let glue = ty != NONE && self.needs_drop(x, ty);
-        if glue { self.hold(x, m); }
+        if glue { self.hold(x, m, self.last_tok(x, es)); }
         let mut rv = mir.RV_USE;
         let mut k: usize = 1;
         if compound {
@@ -623,7 +631,7 @@ impl mb.Builder {
             i = i + 1;
         }
         if i < ks.len() {
-            if self.f_a.as_slice()[top] > 0 { self.hold(x, m); }
+            if self.f_a.as_slice()[top] > 0 { self.hold(x, m, self.last_tok(x, n)); }
             self.f_ph.as_mut_slice()[top] = (i + 1) as% u32;
             self.f_b.as_mut_slice()[top] = 1;
             self.frame(mb.F_EXPR, self.base + ks[i] as usize);
@@ -666,7 +674,7 @@ impl mb.Builder {
             self.op_of_place(x, m, t, 0, 0, ty, n as% u32, false);
         }
         if j + 1 < ks.len() {
-            self.hold(x, m);
+            self.hold(x, m, self.last_tok(x, n));
             self.f_a.as_mut_slice()[top] = (j + 1) as% u32;
             self.frame(mb.F_EXPR, self.base + ks[j + 1] as usize);
             return;
@@ -842,7 +850,7 @@ impl mb.Builder {
             i = i + 1;
         }
         if i < count {
-            if i > 0 { self.hold(x, m); }
+            if i > 0 { self.hold(x, m, opnds_end(x, n, list, mode, self.f_c.as_slice()[top])); }
             self.f_ph.as_mut_slice()[top] = (2 * i + 1) as% u32;
             self.frame(mb.F_EXPR, self.base + x.tree.kids.row(list)[i] as usize);
             return;

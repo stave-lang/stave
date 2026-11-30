@@ -132,7 +132,7 @@ impl mb.Builder {
 
     // The place of projection rows (plo, pn) one projection (kind, a, b) further, a place of
     // type ty: the first of its pn + 1 rows. Every projection row of a body is made here, with
-    // its type in `ps.jty`; a run that is not the pool's last is copied first.
+    // its type in `ps.jty` and `m.j_ty`; a run that is not the pool's last is copied first.
     pub fn extend(&mut self, m: &mut mir.Mir, plo: u32, pn: u32, kind: u8, a: u32, b: u32, ty: u32) -> u32 {
         let j0 = m.lo(self.body, mir.P_PROJ);
         let end = (m.j_kind.len() - j0) as% u32;
@@ -147,6 +147,7 @@ impl mb.Builder {
                 m.j_kind.push(jk);
                 m.j_a.push(ja);
                 m.j_b.push(jb);
+                m.j_ty.push(jt);
                 self.ps.jty.push(jt);
             }
             at = end;
@@ -154,6 +155,7 @@ impl mb.Builder {
         m.j_kind.push(kind);
         m.j_a.push(a);
         m.j_b.push(b);
+        m.j_ty.push(ty);
         self.ps.jty.push(ty);
         return at;
     }
@@ -443,7 +445,7 @@ impl mb.Builder {
         let compound = consteval.tk(x.t, x.tree.tok.as_slice()[op]) != terminals.T_EQ;
         if compound {
             self.op_of_place(x, m, local, plo, pn, ty, lhs as% u32, false);
-            self.hold(x, m);
+            self.hold(x, m, self.last_tok(x, lhs));
         }
         self.f_a.as_mut_slice()[top] = holds;
         self.f_b.as_mut_slice()[top] = if compound then 1u32 else 0u32;
@@ -474,7 +476,7 @@ impl mb.Builder {
         let glue = mb_core.is_ty(ty) && self.needs_drop(x, ty);
         let behind = self.has_deref(m, plo, pn);
         // the old value's drop is a statement of its own: the right side is taken before it
-        if glue && !behind { self.hold(x, m); }
+        if glue && !behind { self.hold(x, m, self.last_tok(x, es)); }
         let mut rv = mir.RV_USE;
         let mut k: usize = 1;
         if compound {
@@ -599,10 +601,11 @@ impl mb.Builder {
         return true;
     }
 
-    // Holds the last waiting operand (`hold`); the temporary it makes holds the value (k0, k1).
-    fn hold_named(&mut self, x: &mb.In, m: &mut mir.Mir, k0: u32, k1: u32) {
+    // Holds the last waiting operand (`hold`) before the rest of the call that ends at token
+    // close; the temporary it makes holds the value (k0, k1).
+    fn hold_named(&mut self, x: &mb.In, m: &mut mir.Mir, k0: u32, k1: u32, close: u32) {
         let l0 = self.local_count(m);
-        self.hold(x, m);
+        self.hold(x, m, close);
         let i = self.p_mode.len() - 1;
         let l = self.p_local.as_slice()[i];
         if self.p_mode.as_slice()[i] == mir.O_CONST || l < l0 { return; }
@@ -1032,6 +1035,7 @@ impl mb.Builder {
         let i = self.v_tag.len() - 1;
         let bt = self.v_ty.as_slice()[i];
         self.op_of_place(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], bt, n as% u32, true);
+        self.pending_span(p, p);
         self.pop_value();
         let _ = self.put_temp(x, m, mir.RV_USE, 1, bt, n);
         let j = self.v_tag.len() - 1;
@@ -1046,6 +1050,7 @@ impl mb.Builder {
         self.terminate(mir.T_BRANCH, cont, err);
         self.switch_to(err);
         self.op_of_place(x, m, hold, 0, 0, bt, n as% u32, true);
+        self.pending_span(p, p);
         let top = self.f_op.len() - 1;
         self.leave(x, m, mir.DP_TRY, p);
         self.set_cw(c, C_T, cont);
@@ -1069,6 +1074,7 @@ impl mb.Builder {
         let last = p == x.tree.tok_end.as_slice()[n] - 1;
         let pt = if last then x.nty[n] else x.fx.val.as_slice()[x.fx.find(p) as usize];
         self.op_of_place(x, m, hold, 0, 0, bt, n as% u32, true);
+        self.pending_span(p, p);
         let _ = self.put_temp(x, m, mir.RV_USE, 1, pt, n);
         self.set_cw(c, C_VAL, 1);
         return self.state != mir.S_UNKNOWN;
@@ -1119,6 +1125,7 @@ impl mb.Builder {
                 let _ = self.deref_top(x, m);
                 mutable = true;
             }
+            let s0 = self.stm.len();
             let (res, act) = self.borrow(x, m, n, mutable, mutable);
             if self.state == mir.S_UNKNOWN { return false; }
             let i = self.v_tag.len() - 1;
@@ -1126,17 +1133,21 @@ impl mb.Builder {
                 self.chain_never(c, true);
                 return false;
             }
+            // the borrow is at the receiver's span
+            for s in s0..self.stm.len() {
+                self.stmt_span(s as% u32, x.tree.tok.as_slice()[n], seg - 2);
+            }
             if act != NONE {
                 self.set_cw(c, C_T, self.v_local.as_slice()[i]);
                 self.set_cw(c, C_RES, res);
                 self.set_cw(c, C_ACT, act);
             }
         }
-        let _ = self.operand(x, m, n, true);
+        if self.operand(x, m, n, true) { self.pending_span(x.tree.tok.as_slice()[n], seg - 2); }
         self.set_cw(c, C_VAL, 0);
         if self.state == mir.S_UNKNOWN { return false; }
         if count > 0 {
-            self.hold_named(x, m, k0, k1);
+            self.hold_named(x, m, k0, k1, close);
             self.f_ph.as_mut_slice()[top] = PH_METHOD;
             self.operands(n, list, count, mb_core.OM_LIST, NONE);
             return false;
@@ -1154,11 +1165,12 @@ impl mb.Builder {
         let act = self.cw(c, C_ACT);
         if act != NONE {
             // the last argument is read before the activation, as the ones before it were
-            if count > 0 && self.p_mode.as_slice()[self.p_mode.len() - 1] == mir.O_COPY { self.hold(x, m); }
+            if count > 0 && self.p_mode.as_slice()[self.p_mode.len() - 1] == mir.O_COPY { self.hold(x, m, close); }
             if self.cur != NONE {
                 let t = self.cw(c, C_T);
                 let res = self.cw(c, C_RES);
                 let s = self.stm.add(mir.K_ACTIVATE, n as% u32, self.cur);
+                self.stmt_span(s as% u32, x.tree.tok.as_slice()[n], x.fx.tok.as_slice()[row] - 2);
                 self.stm.local.as_mut_slice()[s] = t;
                 self.stm.loan.as_mut_slice()[s] = res;
                 self.stm.x.as_mut_slice()[s] = act;
@@ -1199,7 +1211,7 @@ impl mb.Builder {
         let _ = self.operand(x, m, n, false);
         self.set_cw(c, C_VAL, 0);
         if count > 0 {
-            self.hold_named(x, m, k0, k1);
+            self.hold_named(x, m, k0, k1, x.mate[self.cw(c, C_P) as usize]);
             self.f_ph.as_mut_slice()[top] = PH_FN_VALUE;
             self.operands(n, list, count, mb_core.OM_LIST, NONE);
             return false;

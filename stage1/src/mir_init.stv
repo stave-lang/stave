@@ -422,10 +422,12 @@ fn settle(m: &mut mir.Mir, b: usize, c: &mir_set.Cfg, runs: &[u8]) -> bool {
 }
 
 // Decides the drops of body b, the last body of m and just laid out: the dataflow in reverse
-// postorder, the answers into the drop rows and local flags, the drops that never run of
-// replaced values removed. False, with the body as it was, when the pass does not know one of
-// its statements or a scheduled drop has two holders: the body is not analysed.
-pub fn decide(m: &mut mir.Mir, b: usize) -> bool {
+// postorder, the uses after a move a report names into the `moved` rows, the answers into the
+// drop rows and local flags, the drops that never run of replaced values removed. `okey`,
+// `skey`: per operand and statement of the body, the byte offset its span starts at. False,
+// with the body as it was, when the pass does not know one of its statements or a scheduled
+// drop has two holders: the body is not analysed.
+pub fn decide(m: &mut mir.Mir, b: usize, okey: &[u32], skey: &[u32]) -> bool {
     debug.assert(b + 1 == m.bodies(), "mir_init: not the last body");
     let c = mir_set.of_body(m, b);
     let got = atoms_of(m, b);
@@ -433,7 +435,18 @@ pub fn decide(m: &mut mir.Mir, b: usize) -> bool {
         Option.Some(at) => {
             let mut sol = solve(m, b, &c, &at, c.order.as_slice());
             let runs = answers(m, b, &c, &at, &mut sol);
-            return settle(m, b, &c, runs.as_slice());
+            let v0 = m.pool_len(mir.P_MOVED);
+            report_moved(m, b, &c, &at, &mut sol, okey, skey);
+            if settle(m, b, &c, runs.as_slice()) { return true; }
+            m.mv_use.truncate(v0);
+            m.mv_node.truncate(v0);
+            m.mv_sa.truncate(v0);
+            m.mv_sb.truncate(v0);
+            m.mv_local.truncate(v0);
+            m.mv_plo.truncate(v0);
+            m.mv_pn.truncate(v0);
+            m.mv_site.truncate(v0);
+            return false;
         }
         Option.None => {
             return false;
@@ -611,6 +624,41 @@ fn seen_moved(cs: &Cols, w: &mut Walk, okey: &[u32], av: &[u32], rows: &mir_set.
     let a = av[l as usize];
     if a == NONE || !rows.has(r + MOVED, a) { return NONE; }
     return site_of(cs, w, okey, x, i, l);
+}
+
+// The uses after a move of body b that a report names (`moved_uses`, `first_uses`) as its
+// `moved` rows, in the order of their use's key: per use, the operand that is it or the
+// statement's own access, the place used (an activation's: its reservation's), and the move.
+fn report_moved(m: &mut mir.Mir, b: usize, c: &mir_set.Cfg, at: &Atoms, sol: &mut Sol, okey: &[u32], skey: &[u32]) {
+    let u = moved_uses(m, b, c, at, sol, okey);
+    if u.len() == 0 { return; }
+    let s0 = m.lo(b, mir.P_STMT);
+    let o0 = m.lo(b, mir.P_OPND);
+    let mut ukey = vec.Vec::<u32>.with_capacity(u.len());
+    for i in 0..u.len() {
+        let o = u.opnd.as_slice()[i];
+        ukey.push(if o == NONE then skey[u.stmt.as_slice()[i] as usize] else okey[o as usize]);
+    }
+    let first = first_uses(&u, ukey.as_slice());
+    for j in 0..first.len() {
+        let i = first.as_slice()[j] as usize;
+        let s = s0 + u.stmt.as_slice()[i] as usize;
+        let o = u.opnd.as_slice()[i];
+        let site = u.site.as_slice()[i];
+        let k = m.stm.kind.as_slice()[s];
+        if o != NONE {
+            let r = o0 + o as usize;
+            m.moved(o, s, m.o_local.as_slice()[r], m.o_plo.as_slice()[r], m.o_pn.as_slice()[r], site);
+        } else if k == mir.K_ACTIVATE {
+            let n = m.lo(b, mir.P_LOAN) + m.stm.loan.as_slice()[s] as usize;
+            m.moved(NONE, s, m.n_local.as_slice()[n], m.n_plo.as_slice()[n], m.n_pn.as_slice()[n], site);
+        } else if m.stm.rv.as_slice()[s] == mir.RV_REF || m.stm.rv.as_slice()[s] == mir.RV_REF_MUT {
+            let r = o0 + m.stm.opd_lo.as_slice()[s] as usize;
+            m.moved(NONE, s, m.o_local.as_slice()[r], m.o_plo.as_slice()[r], m.o_pn.as_slice()[r], site);
+        } else {
+            m.moved(NONE, s, m.stm.local.as_slice()[s], m.stm.plo.as_slice()[s], m.stm.pn.as_slice()[s], site);
+        }
+    }
 }
 
 // The uses a report names, stage0's choice: of the uses of one move the one with the least key

@@ -1,0 +1,111 @@
+// Tests of the E0502 reports (`diag_moved`) over a program with a stand-in std core: every
+// report of the program's fns is stage0's (its message, the use's span, the move's span), in
+// stage0's order: the base case and case `operand` (a later argument, a field, a borrow, a
+// method's receiver and arguments, a closure that captures the moved place, a tuple element, an
+// index, a dereference, a struct literal), loops (the move itself next time round, a held one
+// too), branches, a value reinitialised on one path, parts read and written after a move,
+// `match` arms and scrutinees, `?`, a use inside a closure body. A fn the builder does not build
+// (`select` of a value with drop glue) and a fn with reports whose error state the checker does
+// not know (a contract) report nothing and are listed undecided; a fn without a use after a
+// move is neither.
+import bkinds;
+import captures;
+import diag;
+import diag_moved;
+import dump;
+import kinds;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import test_kit;
+import text;
+import typeck;
+import prims.col;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub enum Option<T> { None, Some(T) }\n";
+
+// stage0's E0502 diagnostics of SRC, `message|use|move` (spans `offset+len`), in its order; those
+// of `select_glue` and `contract` are not stage1's
+const SRC: &str = "struct D { pub id: u32 }\n\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\n\nstruct S { pub d: D, pub n: u32 }\n\nimpl S {\n    pub fn with(self, k: u32) -> u32 { return k; }\n    pub fn len(&self) -> u32 { return self.n; }\n}\n\nenum E { A, B(D) }\n\nfn mk(id: u32) -> D { return D.{ id: id }; }\nfn mks(n: u32) -> S { return S.{ d: mk(n), n: n }; }\nfn take(d: D) -> u32 { return d.id; }\nfn take2(a: D, b: D) -> u32 { return a.id + b.id; }\nfn peek(d: &D) -> u32 { return d.id; }\nfn sn(s: S, n: u32) -> u32 { return n; }\nfn sd(s: S, d: &D) -> u32 { return d.id; }\nfn rn(r: &mut S, n: u32) -> u32 { return n; }\nfn pn(p: (D, u32), n: u32) -> u32 { return n; }\nfn an(a: [D; 2], n: u32) -> u32 { return n; }\nfn call(k: fn() -> u32) -> u32 { return k(); }\n\nfn twice(d: D) -> u32 { let a = take(d); return a + take(d); }\nfn same_call(d: D) -> u32 { return take2(d, d); }\nfn whole_then_field(s: S) -> u32 { return sn(s, s.n); }\nfn whole_then_borrow(s: S) -> u32 { return sd(s, &s.d); }\nfn receiver(s: S) -> u32 { return s.with(s.n); }\nfn receiver_method(s: S) -> u32 { return s.with(s.len()); }\nfn receiver_later(s: S) -> u32 { let a = s.with(1); return a + s.n; }\nfn in_loop(n: u32) -> u32 { let d = mk(1); let mut i: u32 = 0; while i < n { let k = take(d); i = i + 1; } return i; }\nfn loop_late(n: u32) -> u32 { let mut d = mk(1); let mut i: u32 = 0; while i < n { if i == 1 { let k = peek(&d); } let j = take(d); if i == 7 { d = mk(2); } i = i + 1; } return i; }\nfn branch(c: bool) -> u32 { let d = mk(1); if c { let n = take(d); } return peek(&d); }\nfn two_sites(c: bool) -> u32 { let d = mk(1); if c { let n = take(d); } else { let k = take(d); } return take(d); }\nfn reinit_one_path(c: bool) -> u32 { let mut d = mk(1); let n = take(d); if c { d = mk(2); } return n + peek(&d); }\nfn reinit(c: bool) -> u32 { let mut d = mk(1); let n = take(d); d = mk(2); return n + take(d); }\nfn part_write() -> u32 { let mut s = mks(1); let t = s; s.n = 3; return t.n; }\nfn part_glue_write() -> u32 { let mut s = mks(1); let t = s; s.d = mk(3); return t.n; }\nfn part_read() -> u32 { let s = mks(1); let t = s; return s.n + t.n; }\nfn two_uses() -> u32 { let d = mk(1); let n = take(d); let a = peek(&d); let b = peek(&d); return n + a + b; }\nfn closure_after(s: S) -> u32 { return sn(s, call(fn() -> u32 { return s.n; })); }\nfn in_closure() -> u32 { let f = fn() -> u32 { let d = mk(1); let a = take(d); return a + take(d); }; return f(); }\nfn arms(e: E) -> u32 { let d = mk(1); match e { E.A => { let n = take(d); } E.B(x) => { let m = take(x); } } return peek(&d); }\nfn arm_value(e: E) -> u32 { let d = mk(1); let n = match e { E.A => take(d), E.B(x) => take(x) }; return n + peek(&d); }\nfn scrutinee(e: E) -> u32 { let f = e; match e { E.A => { return 0; } E.B(x) => { return take(x); } } }\nfn tuple_op(p: (D, u32)) -> u32 { return pn(p, p.1); }\nfn tuple_later(p: (D, u32)) -> u32 { let q = p; return p.1; }\nfn deref_op(r: &mut S) -> u32 { return rn(r, r.n); }\nfn index_op(a: [D; 2]) -> u32 { return an(a, a[0].id); }\nfn literal(d: D) -> u32 { let t = (d, peek(&d)); return t.1; }\nfn struct_lit(s: S) -> u32 { let w = S.{ d: mk(1), n: sn(s, s.n) }; return w.n; }\nfn select_glue(d: D, c: bool) -> u32 { let x = c.select(d, d); return 0; }\nfn contract(d: D, n: u32) -> u32 requires(n > 0) { let a = take(d); return a + take(d); }\nfn quiet(d: D) -> u32 { let n = peek(&d); return n + take(d); }\nfn loop_held(n: u32) -> u32 { let d = mk(1); let mut i: u32 = 0; while i < n { let k = take2(d, mk(2)); i = i + 1; } return i; }\nfn deref_tuple(r: &mut S) -> u32 { let t = (r, r.n); return t.1; }\nfn try_after(c: bool) -> Option<u32> { let o = Option.Some(mk(1)); let p = o; let d = o?; return Option.Some(take(d)); }\n\nfn main() -> i32 { return 0; }\n";
+const WANT: &str = "use of moved value `d`|795+1|775+1\n`d` is used after an earlier operand of the same expression moved `d`|845+1|842+1\n`s.n` is used after an earlier operand of the same expression moved `s`|899+3|896+1\n`s.d` is used after an earlier operand of the same expression moved `s`|956+4|953+1\n`s.n` is used after an earlier operand of the same expression moved `s`|1006+3|999+1\n`s` is used after an earlier operand of the same expression moved `s`|1062+1|1055+1\nuse of moved value `s`|1137+3|1115+1\nuse of moved value `d`|1234+1|1234+1\nuse of moved value `d`|1371+2|1391+1\nuse of moved value `d`|1526+2|1508+1\nuse of moved value `d`|1643+1|1599+1\nuse of moved value `d`|1758+2|1718+1\nuse of moved value `s`|1918+3|1911+1\nuse of moved value `s`|2002+3|1995+1\nuse of moved value `s`|2087+3|2073+1\nuse of moved value `d`|2168+2|2151+1\n`s` is used after an earlier operand of the same expression moved `s`|2261+27|2253+1\nuse of moved value `d`|2389+1|2369+1\nuse of moved value `d`|2531+2|2480+1\nuse of moved value `d`|2652+2|2611+1\nuse of moved value `e`|2704+1|2691+1\n`p.1` is used after an earlier operand of the same expression moved `p`|2810+3|2807+1\nuse of moved value `p`|2873+3|2859+1\n`a[_].id` is used after an earlier operand of the same expression moved `a`|2978+7|2975+1\n`d` is used after an earlier operand of the same expression moved `d`|3033+2|3025+1\n`s.n` is used after an earlier operand of the same expression moved `s`|3113+3|3110+1\nuse of moved value `d`|3457+1|3457+1\n`*r.n` is used after an earlier operand of the same expression moved `r`|3540+3|3537+1\nuse of moved value `o`|3647+1|3631+1\n";
+// the spans of `select_glue` and `contract`, by start
+const UNDECIDED: &str = "3135:3209 3210:3299 ";
+
+// SRC's E0502 diagnostics as `message|use|move` lines in canonical order, and its undecided
+// spans in the main file as `start:end ` by start.
+fn reports(src: &str) -> (vec.Vec<u8>, vec.Vec<u8>) {
+    let mut k = test_kit.kit();
+    let p = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(p, "std", s);
+    k.file(p, "main", src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let m = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let mut d = diag.Diags.new();
+    let src_ = diag_moved.Src.{ m: &m, tc: &tc, ds: &o.ds, nm: &o.nm, tab: &sg.cx.tab, tree: &o.tree, t: &o.toks, lx: &o.lx, set: &o.set };
+    let und = diag_moved.moved_diags(&mut d, &src_);
+    debug.assert(!d.bad.get(), "every report is built from its template");
+    let rows = d.order(col.iota(o.set.files()).as_slice());
+    let mut out = vec.Vec::<u8>.new();
+    let mut buf = vec.Vec::<u8>.new();
+    for j in 0..rows.len() {
+        let i = rows.as_slice()[j] as usize;
+        debug.assert(d.code.as_slice()[i] == 502 && d.rel_hi.as_slice()[i] == d.rel_lo.as_slice()[i] + 1, "an E0502 with its move");
+        buf.clear();
+        d.message(i, &mut buf);
+        out.extend_from_slice(buf.as_slice());
+        out.push(124);
+        text.push_u32(&mut out, d.start.as_slice()[i]);
+        out.push(43);
+        text.push_u32(&mut out, d.size.as_slice()[i]);
+        out.push(124);
+        let r = d.rel_lo.as_slice()[i] as usize;
+        text.push_u32(&mut out, d.rel_start.as_slice()[r]);
+        out.push(43);
+        text.push_u32(&mut out, d.rel_size.as_slice()[r]);
+        out.push(10);
+    }
+    let main_file = d.file.as_slice()[0];
+    let mut starts = vec.Vec::<u32>.new();
+    for i in 0..und.len() {
+        let (f, a, _) = *und.get_ref(i);
+        if f == main_file { starts.push(a); }
+    }
+    let mut spans = vec.Vec::<u8>.new();
+    let mut last: u32 = 0;
+    for _k in 0..starts.len() {
+        let mut best = 0xffff_ffffu32;
+        let mut end: u32 = 0;
+        for i in 0..und.len() {
+            let (f, a, z) = *und.get_ref(i);
+            if f == main_file && a >= last && a < best {
+                best = a;
+                end = a + z;
+            }
+        }
+        text.push_u32(&mut spans, best);
+        spans.push(58);
+        text.push_u32(&mut spans, end);
+        spans.push(32);
+        last = best + 1;
+    }
+    return (out, spans);
+}
+
+test fn stage0_reports() {
+    let (got, und) = reports(SRC);
+    debug.assert(text.eq_str(got.as_slice(), WANT), "stage0's E0502 diagnostics");
+    debug.assert(text.eq_str(und.as_slice(), UNDECIDED), "the undecided fns");
+}
