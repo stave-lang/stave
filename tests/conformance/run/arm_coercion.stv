@@ -1,0 +1,90 @@
+//~ STDOUT arm_coercion.stdout
+//~ EXIT 0
+// Each arm of a value `if` / `match` is a coercion site of the type the node has: arms that are
+// references of other pointee forms (`&[T; N]` of other lengths, `&String`) all convert to the
+// wanted `&[T]` / `&str`, at a `let`, an argument, a field, an element, an assignment, and a
+// `return`, through nesting and parentheses. A `&mut` arm given where a `&` is wanted is `&*r`:
+// the source is usable again once the value is dead.
+import std.io;
+import std.string;
+
+view struct Hold { s: &[u32] }
+
+fn look(s: &[u32]) -> u32 {
+    return s[0];
+}
+
+fn slen(s: &str) -> usize {
+    return s.len();
+}
+
+fn pick(c: bool, r: &mut [u32; 4]) -> &[u32] from r {
+    return if c then r else &r[1..3];
+}
+
+fn main() -> i32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let z: [u32; 1] = [7];
+    let w: [u32; 2] = [5, 6];
+    let k: u32 = 1;
+    // two lengths: `z`
+    let s1: &[u32] = if z[0] == 7 then &z else &w;
+    let x1 = s1[0];
+    let n1 = s1.len();
+    // three lengths: `w`
+    let s2: &[u32] = match k {
+        0 => &z,
+        1 => &w,
+        _ => &a,
+    };
+    let x2 = s2[0];
+    let n2 = s2.len();
+    // nested, in parentheses: `w`
+    let s3: &[u32] = if k == 1 then (if z[0] == 0 then &a else (&w)) else &z;
+    let x3 = s3[1];
+    // an argument: `z`
+    let x4 = look(if k == 0 then &a else &z);
+    // a field: `a`
+    let h = Hold.{ s: match k {
+        0 => &z,
+        _ => &a,
+    } };
+    let x5 = h.s[3];
+    // an element: `w`, then `a`
+    let xs: [&[u32]; 2] = [if k == 1 then &w else &z, &a];
+    let x6 = xs[0][1];
+    let y6 = xs[1][2];
+    // an assignment: `z`
+    let mut s7: &[u32] = &a;
+    let y7 = s7[0];
+    s7 = if k == 1 then &z else &a;
+    let x7 = s7[0];
+    // `&mut` arms: `&*r`, then `r` writes
+    let r = &mut a;
+    let s8: &[u32] = if k == 1 then r else &z;
+    let x8 = s8[2];
+    r[2] = 30;
+    let s9 = pick(false, r);
+    let x9 = s9[1] + s9.len() as% u32;
+    r[0] = 10;
+    let a0 = a[0];
+    let a2 = a[2];
+    // `&mut String` given as `&str`: `&*rt`, then `rt` writes
+    let mut t = string.String.new();
+    t.push_str("abc");
+    let rt = &mut t;
+    let s10: &str = if k == 1 then rt else "zz";
+    let n10 = slen(s10);
+    rt.push_str("d");
+    let n11 = slen(&t);
+    io.print(f"{x1} {n1}\n");
+    io.print(f"{x2} {n2}\n");
+    io.print(f"{x3}\n");
+    io.print(f"{x4}\n");
+    io.print(f"{x5}\n");
+    io.print(f"{x6} {y6}\n");
+    io.print(f"{y7} {x7}\n");
+    io.print(f"{x8} {x9} {a0} {a2}\n");
+    io.print(f"{n10} {n11}\n");
+    return 0;
+}

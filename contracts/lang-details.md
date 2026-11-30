@@ -648,10 +648,19 @@ and fn ABI are unchanged, and it has no effect (`without`).
 - The coercions that change what a reference points to (`[T; N]` to `[T]`, `[T align A]` to
   `[T]`, `String` to `str`) take a `&mut` place `p` as a `&mut T` given where `&T` or `&mut T`
   is wanted is taken (borrow-model M6). Where a `&` is wanted it is `&*p`, at every site: an
-  argument, a `let` with a type, an assignment, a `return`, a literal's field or element. Where
+  argument, a `let` with a type, an assignment, a `return`, a literal's field or element, an
+  arm of a value `if` / `match`. Where
   a `&mut` is wanted it is `&mut *p` as the argument of a fn, method, closure, built-in, or
   variant constructor and as a struct literal's field, and a move of `p` anywhere else:
   `let s: &mut [u32] = p;` moves `p`, as `let s: &mut [u32; 4] = p;` does.
+- An arm of a value `if` / `match` is a coercion site of the type the `if` / `match` has: each
+  arm converts where it is made, through nesting and parentheses. Arms of other reference types
+  take the wanted type when every arm converts to it (`if c then &a else &z` with `a: [u32; 4]`,
+  `z: [u32; 1]` as a `&[u32]`), and a value `if` / `match` coerced to a reference type converts
+  arm by arm, the node then having the wanted type. So a `&mut` arm given where a `&` is wanted
+  is `&*p` (`&mut u32` as `&u32` too: M6), and one given where a `&mut` is wanted is moved, also
+  when the `if` / `match` is an argument (`bump(if c then p else q)` moves `p`; the argument is
+  `&mut *` the value).
 - `look(p); look(p);` with `p: &mut [u32; 4]` and `fn look(s: &[u32])` is accepted; `p` is
   usable again once the slice is dead, and a write through `p` while it lives is E0501. The
   slice is a loan of the fn that made it: stored into the view a parameter points to it is

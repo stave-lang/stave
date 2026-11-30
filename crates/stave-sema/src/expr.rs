@@ -380,11 +380,28 @@ impl<'a> Ck<'a> {
                     return self.lit_with_vector(r, g, b);
                 }
                 if self.fix(g, b) {
-                    Ty::T(b)
-                } else {
-                    self.mismatch(r, Ty::T(b), self.lit_kind_type(g), None);
-                    Ty::ERR
+                    return Ty::T(b);
                 }
+                // the left literal's kind is the expected type, as for two literals
+                let float = self.lit_root(g).1.float;
+                let _ = self.fix(g, ids::ERROR);
+                if b.is_none() || self.tys.has_error(b) {
+                    return Ty::ERR;
+                }
+                let found = self.show(b);
+                let d = mk(
+                    "E0201",
+                    Some("no-cast"),
+                    &[
+                        ("expected", if float { "{float}" } else { "{integer}" }),
+                        ("found", &found),
+                        ("operand", self.icx.node_text(r)),
+                    ],
+                    self.icx.node_span(r),
+                    &[],
+                );
+                self.report(d);
+                Ty::ERR
             }
             (Ty::T(a), Ty::Lit(g)) => {
                 if a == ids::ERROR {
@@ -446,12 +463,6 @@ impl<'a> Ck<'a> {
         );
         self.report(d);
         Ty::ERR
-    }
-
-    /// A stand-in for printing a pending group's kind in E0201 (`{integer}` is printed by
-    /// `show_ty`; this only selects a type the group cannot take).
-    fn lit_kind_type(&self, _g: u32) -> TypeId {
-        ids::ERROR
     }
 
     fn binary_chain(&mut self, n: u32, hint: Option<TypeId>) -> Ty {
@@ -1142,7 +1153,9 @@ impl<'a> Ck<'a> {
         let bt = self.expr(b, bh);
         let db = self.diverges;
         self.diverges = before || (da && db);
-        self.arms_unify(Some(a), b, at, bt, hint)
+        let t = self.arms_unify(Some(a), b, at, bt, hint);
+        self.convert_arms(&[(a, at), (b, bt)], t);
+        t
     }
 
     /// Unifies two arm types (rule 4), with the expected type when given. `a`: an earlier arm of
@@ -1159,7 +1172,8 @@ impl<'a> Ck<'a> {
             && let (Ty::T(x), Ty::T(y)) = (at, bt)
             && x != y
         {
-            // each arm is coerced at the site; keep the expected type if both can take it
+            // the expected type if both arms convert to it: each arm is converted where it is
+            // made (`Ck::convert_arms`)
             if (x == h || self.coercible(x, h).is_some()) && (y == h || self.coercible(y, h).is_some()) {
                 return Ty::T(h);
             }
@@ -4226,7 +4240,9 @@ impl<'a> Ck<'a> {
         self.free_kids(kids);
         self.diverges = before || (all_div && !arm_ts.is_empty());
         crate::patterns::check_match(self, scrut, st, &rows);
-        result.unwrap_or(Ty::T(ids::NEVER))
+        let t = result.unwrap_or(Ty::T(ids::NEVER));
+        self.convert_arms(&arm_ts, t);
+        t
     }
 
     /// A `match` statement: whether it diverges (exhaustive and every arm diverges).

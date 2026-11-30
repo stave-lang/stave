@@ -1,0 +1,98 @@
+//~ EXIT 35
+// An arm of a value `if` / `match` is a coercion site: a `&mut` arm given where a `&` is wanted
+// is `&*r` there (of the same pointee form or another), not a move of `r`. The source is usable
+// again once the value is dead, in every arm form: `if`, `match`, nested, in parentheses, and
+// at every site: a `let`, an argument, a field, an assignment, a `return`.
+import std.string;
+
+view struct Hold { s: &[u32] }
+
+fn look(s: &[u32]) -> u32 {
+    return s[0];
+}
+
+fn size(s: &str) -> usize {
+    return s.len();
+}
+
+// `&mut u32` as `&u32` in an arm, then a write through the source: 1 + 9
+fn plain(z: &u32) -> u32 {
+    let mut a: u32 = 1;
+    let r = &mut a;
+    let s: &u32 = if *z == 0 then r else z;
+    let x = *s;
+    *r = 9;
+    return x + a;
+}
+
+// `&mut [T; N]` as `&[T]` in a `match` arm, twice as an argument: 1 + 1
+fn match_arg(k: u32, z: &[u32; 1]) -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let r = &mut a;
+    let x = look(match k {
+        0 => r,
+        _ => z,
+    });
+    let y = look(match k {
+        0 => r,
+        _ => z,
+    });
+    return x + y;
+}
+
+// both arms `&mut`, nested and in parentheses, then both sources written: 1 + 2 + 3
+fn nested(c: bool) -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let mut b: [u32; 2] = [5, 6];
+    let r1 = &mut a;
+    let r2 = &mut b;
+    let s: &[u32] = if c then (if r1[0] == 1 then r1 else r2) else (r2);
+    let x = s[0];
+    r1[0] = 2;
+    r2[0] = 3;
+    return x + a[0] + b[0];
+}
+
+// a field and an assignment: 4 + 4
+fn field_assign(z: &[u32; 1]) -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let r = &mut a;
+    let h = Hold.{ s: if z[0] == 0 then r else z };
+    let x = h.s[3];
+    let mut s: &[u32] = z;
+    s = if z[0] == 0 then r else z;
+    let y = s[3];
+    r[3] = 0;
+    return x + y;
+}
+
+// returned from the arms, then the source written: 2 + 3
+fn ret(c: bool, r: &mut [u32; 4]) -> &[u32] from r {
+    return if c then r else &r[1..3];
+}
+
+fn ret_twice() -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let r = &mut a;
+    let s = ret(false, r);
+    let x = s[0];
+    r[1] = 0;
+    let t = ret(false, r);
+    return x + t[1];
+}
+
+// `&mut String` as `&str` in an arm, twice: 2 + 2
+fn string_twice() -> usize {
+    let mut t = string.String.new();
+    t.push_str("ab");
+    let r = &mut t;
+    let x = size(if r.len() == 0 then "" else r);
+    let y = size(if r.len() == 0 then "" else r);
+    return x + y;
+}
+
+fn main() -> i32 {
+    let z: [u32; 1] = [0];
+    let n = plain(&z[0]) + match_arg(0, &z) + nested(true) + field_assign(&z) + ret_twice();
+    return (n as% i32) + (string_twice() as% i32);
+}

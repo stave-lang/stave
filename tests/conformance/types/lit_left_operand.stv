@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+// E0201: a literal before an operand or value arm of a type the literal cannot take. The
+// literal's kind is the expected type; the later operand or arm is the one reported.
+struct P { n: u32 }
+
+fn arms(k: u32, z: &[u32; 1], p: P, x: &u32) {
+    let s: &[u32] = if k == 1 then 5 else z; //~ ERROR E0201
+    let f: &[u32] = if k == 1 then 1.5 else z; //~ ERROR E0201
+    let q = match k { 0 => 5, _ => p }; //~ ERROR E0201
+    let r = if k == 1 then 7 else x; //~ ERROR E0201
+}
+
+fn operands(z: &[u32; 1], t: bool) {
+    let c = 5 + z; //~ ERROR E0201
+    let d = 5 < t; //~ ERROR E0201
+    let e = 0 == t; //~ ERROR E0201
+}
+
+fn main() -> i32 {
+    return 0;
+}
