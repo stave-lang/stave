@@ -1585,7 +1585,24 @@ impl<'a> Ck<'a> {
                         _ => break,
                     }
                 }
-                let v = self.value_of(st, n, None);
+                // A hole names a local, a const generic param, or a const or static (through
+                // modules); a module, type or trait is not a value (E0201) as in an expression.
+                // Any other path (a variant, a fn, a method, a builtin) is no name a hole may hold.
+                let v = match st {
+                    St::Val(_) | St::Err | St::NoVal | St::Adt { .. } | St::TypeVal(_) | St::Trait { .. } => {
+                        self.value_of(st, n, None)
+                    }
+                    _ => {
+                        let last = h.segs.last().copied().unwrap_or((off0, s0));
+                        let end = last.0 + last.1.len() as u32;
+                        // the span of the whole hole, braces included, as the lexer's E0006
+                        let sp = Span::new(icx.fid(), off0 - 1, end + 2 - off0);
+                        let text: Vec<&str> = h.segs.iter().map(|s| s.1).collect();
+                        let d = mk("E0006", None, &[("hole", &text.join("."))], sp, &[]);
+                        self.report(d);
+                        continue;
+                    }
+                };
                 let mut t = self.force(v);
                 for &(off, seg) in &h.segs[k..] {
                     let sym = self.prog.strings.lookup(seg).unwrap_or(Sym::NONE);

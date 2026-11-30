@@ -2367,13 +2367,12 @@ impl<'a> FnCx<'a> {
                 Res::Decl(d) if self.decl_kind(d) == Some(crate::decls::DeclKind::Static) => {
                     self.static_place(d, tok)
                 }
-                r => match self.local_of(r) {
-                    Some(l) => E::P(self.local_place(l)),
-                    None => {
-                        self.fail_at(Some(tok), "f-string hole is not a value");
-                        return false;
-                    }
-                },
+                // a local, `self`, or a const generic param: the value a path naming it has
+                Res::Local(_) | Res::SelfValue(_) | Res::Generic(_) => self.path_val(res, tok, n),
+                _ => {
+                    self.fail_at(Some(tok), "f-string hole is not a value");
+                    return false;
+                }
             }
         };
         // field steps (auto-deref through references)
