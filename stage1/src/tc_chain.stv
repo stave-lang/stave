@@ -1920,11 +1920,14 @@ impl tc_rows.Typeck {
             let (bi, bc) = builtin_callee(self.bt.method(&sg.cx.tab, last, s), last);
             if bi != NONE { return (bi, bc, NONE); }
         }
+        // the trait levels are counted from the receiver again
         c = recv;
+        self.lv = 0;
         while sg.cx.tab.tag_of(c) == types.TK_REF {
             let (m, i, b, open) = self.headless_method(sg, ds, c, s, false);
             if m != NONE || open { return (m, i, b); }
             c = sg.cx.tab.b_of(c);
+            self.lv = self.lv + 1;
         }
         if ct == types.TK_PARAM { return self.bound_method(sg, ds, last, s); }
         if ct == types.TK_ADT { return self.adt_trait(sg, ds, last, s); }

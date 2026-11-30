@@ -292,6 +292,24 @@ test fn operators_traits_try() {
     debug.assert(fx.kind.as_slice()[qr] == tc_facts.T_TRY && fx.val.as_slice()[qr] == u32t && sg.cx.tab.tag_of(fx.ty.as_slice()[qr]) == types.TK_ADT, "`?`: the operand's type and the value");
 }
 
+const REF_IMPL: &str = "struct V { x: u32 }\ntrait Pk {\n    fn pk(&self) -> u32;\n}\nimpl Pk for &V {\n    fn pk(&self) -> u32 { return 7; }\n}\nfn f(v: V) -> u32 {\n    let r = &v;\n    let rr = &r;\n    return r.pk() + rr.pk();\n}\n";
+
+// A trait impl for a reference type is found at the level of the receiver that is that type,
+// counted from the receiver as the inherent levels are.
+test fn trait_impl_for_reference() {
+    let (o, mut sg, tc) = check(REF_IMPL);
+    let fx = &tc.fx;
+    let u32t = u32_t(&mut sg);
+    let pk = decl_named(&o, decls.DK_METHOD, "pk");
+    let r1 = row(&o, &tc, "r.pk()", 0, 2);
+    debug.assert(r1 != NONE as usize && fx.kind.as_slice()[r1] == tc_facts.T_METHOD && fx.decl.as_slice()[r1] == pk, "the impl's method");
+    debug.assert(fx.derefs.as_slice()[r1] == 0 && fx.adj.as_slice()[r1] == tc_facts.A_AUTOREF, "on `&V`, the impl's self type: no deref, auto-ref");
+    debug.assert(fx.val.as_slice()[r1] == u32t, "the call's result");
+    let r2 = row(&o, &tc, "rr.pk()", 0, 3);
+    debug.assert(r2 != NONE as usize && fx.kind.as_slice()[r2] == tc_facts.T_METHOD && fx.decl.as_slice()[r2] == pk, "the impl's method through `&&V`");
+    debug.assert(fx.derefs.as_slice()[r2] == 1 && fx.adj.as_slice()[r2] == tc_facts.A_AUTOREF, "on `&&V`: one deref to `&V`, auto-ref");
+}
+
 test fn unknown_and_duplicates() {
     let mut f = tc_facts.new(4, 2);
     let r = f.target(7, 0, 1, tc_facts.T_FIELD, 3, 0, 0, 0, NONE, NONE);
