@@ -830,7 +830,7 @@ impl tc_rows.Typeck {
             self.match_close(&mut sg.cx.tab, tree, r);
             return;
         }
-        if (a == terminals.T_KW_BREAK || a == terminals.T_KW_CONTINUE) && !in_loop(sg, t, tree, r) {
+        if (a == terminals.T_KW_BREAK || a == terminals.T_KW_CONTINUE) && tc_silent.own_loop(sg, t, tree, r) == NONE {
             let at = first_tok(tree, r);
             self.report_span(201, tc_rows.C_NOT_IN_LOOP, at, at, NONE, NONE, NONE, NONE);
             return;
@@ -1953,20 +1953,6 @@ fn lane_bits(tab: &types.Table, lane: u32) -> u32 {
 fn folded(t: &lex.Tokens, tree: &ast.Ast, u: usize, lit: u8) -> bool {
     let a = first_tok(tree, u);
     return tk(t, a) == terminals.T_MINUS && tk(t, a + 1) == lit && kind(tree, u - 1) == K_PRIMARY && first_tok(tree, u - 1) == a + 1;
-}
-
-// Whether `break` / `continue` statement row r is inside a `loop`, `while`, or `for` of its own
-// fn, closure, or `spawn` body.
-fn in_loop(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> bool {
-    let mut p = sg.cx.parent.as_slice()[r];
-    while p != NONE {
-        let k = kind(tree, p as usize);
-        let a = tk(t, first_tok(tree, p as usize));
-        if k == K_FOR_STMT || (k == K_STMT && (a == terminals.T_KW_WHILE || a == terminals.T_KW_LOOP)) { return true; }
-        if (k == K_STMT && a == terminals.T_KW_SPAWN) || (k == K_PRIMARY && a == terminals.T_KW_FN) || k == K_FN_DECL || k == K_CONST_DECL || k == K_STATIC_DECL { return false; }
-        p = sg.cx.parent.as_slice()[p as usize];
-    }
-    return false;
 }
 
 // The context of expression row c when stage0's is the error type: none for a form that reads a

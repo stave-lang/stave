@@ -214,6 +214,18 @@ test fn mismatches_and_their_fixes() {
     debug.assert(fixes == 4, "`as%` for u32 to u16 and u64 to u32, unwrap for `Option<u32>` to u32, `Some` for u32 to `Option<u32>`");
 }
 
+test fn break_in_a_tail_clause() {
+    let (d, _) = check("fn f(xs: &[u32]) {\n    for v: u32x4 in xs {} tail scalar (z) {\n        break;\n    }\n}\nfn main() {}\n");
+    let m = messages(&d);
+    debug.assert(test_kit.has(m.as_slice(), "`break` outside of a loop\n"), "a tail clause is outside the loop it ends");
+    let (e, _) = check("fn f(xs: &[u32]) {\n    loop {\n        for v: u32x4 in xs {} tail scalar (z) {\n            break;\n        }\n    }\n}\nfn main() {}\n");
+    let n = messages(&e);
+    debug.assert(!test_kit.has(n.as_slice(), "outside of a loop"), "a loop around the `for` takes the `break`");
+    let (f, _) = check("fn f(xs: &[u32]) {\n    for v: u32x4 in xs {\n        break;\n    } tail scalar (z) {}\n}\nfn main() {}\n");
+    let o = messages(&f);
+    debug.assert(!test_kit.has(o.as_slice(), "outside of a loop"), "the body of the `for` is inside it");
+}
+
 test fn casts_operators_and_patterns() {
     let (d, _) = check("struct P { x: u32 }\nfn f(a: u64, b: f32, p: P, q: P, s: &str) {\n    let c = a as u32;\n    let e = b +% b;\n    let g = p == q;\n    let h = a[0];\n    match s {\n        \"x\" => {}\n        _ => {}\n    }\n}\nfn main() {}\n");
     let m = messages(&d);
