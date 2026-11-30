@@ -422,15 +422,15 @@ pub fn generate(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
             Err(e) => errors.push(e),
         }
     }
-    type Gen = fn(&str) -> Result<Vec<(&'static str, String)>, String>;
+    type Gen = fn(&Path, &str) -> Result<Vec<(&'static str, String)>, String>;
     let tables: [(&str, Gen); 3] = [
         (known::TABLE, known::generate),
-        (intrinsics::TABLE, intrinsics::generate),
-        (opt::TABLE, opt::generate),
+        (intrinsics::TABLE, |_, t| intrinsics::generate(t)),
+        (opt::TABLE, |_, t| opt::generate(t)),
     ];
     for (table, generate) in tables {
         match std::fs::read_to_string(root.join(table)) {
-            Ok(t) => match generate(&t) {
+            Ok(t) => match generate(root, &t) {
                 Ok(files) => out.extend(files),
                 Err(e) => errors.push(e),
             },
