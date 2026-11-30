@@ -476,14 +476,18 @@ fn in_thread(ds: &decls.Decls, sg: &sigs.Sigs, c: u32) -> bool {
 }
 
 // The loop a `break` statement row r leaves: its innermost `loop`, `while`, or `for` in its own
-// fn, closure, or `spawn` body (NONE: none).
+// fn, closure, or `spawn` body (NONE: none). A `for` loop's tail clause is not inside that loop:
+// a `break` there leaves the loop around it.
 fn own_loop(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> u32 {
+    let mut from = r as% u32;
     let mut p = sg.cx.parent.as_slice()[r];
     while p != NONE {
         let k = consteval.kind(tree, p as usize);
         let a = tk(t, tree.tok.as_slice()[p as usize]);
-        if k == K_FOR_STMT || (k == K_STMT && (a == terminals.T_KW_WHILE || a == terminals.T_KW_LOOP)) { return p; }
+        let in_tail = k == K_FOR_STMT && consteval.kind(tree, from as usize) == K_TAIL_CLAUSE;
+        if (k == K_FOR_STMT && !in_tail) || (k == K_STMT && (a == terminals.T_KW_WHILE || a == terminals.T_KW_LOOP)) { return p; }
         if (k == K_STMT && a == terminals.T_KW_SPAWN) || (k == K_PRIMARY && a == terminals.T_KW_FN) || k == K_FN_DECL { return NONE; }
+        from = p;
         p = sg.cx.parent.as_slice()[p as usize];
     }
     return NONE;
