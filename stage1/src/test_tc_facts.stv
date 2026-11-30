@@ -2,8 +2,11 @@
 // of path, field, tuple, index, call, method, operator, and `?` steps (receiver adjustments,
 // auto-derefs, variant and field positions, values after the step), the bindings kept per body
 // across bodies and rounds, the coercion at each site with its wanted type, binding modes and
-// or-pattern bindings, `for` loop kinds with their `next`, f-string holes, and body flags.
+// or-pattern bindings, `for` loop kinds with their `next`, f-string holes (E0006 for one that
+// names no value), and body flags.
 import decls;
+import diag;
+import diag_tc;
 import dump;
 import generated.node_kinds;
 import kinds;
@@ -249,6 +252,32 @@ test fn coercion_takes() {
     let mv = node(&o, "= r;", 0, 2, node_kinds.KIND_PRIMARY);
     debug.assert(fx.co.as_slice()[mv] == tc_facts.C_ARRAY_SLICE, "`&mut` to `&mut [u32]` outside an argument: moved");
     debug.assert(tc_facts.taken(fx.co.as_slice()[mv]) == tc_facts.TAKE_NONE, "moved");
+}
+
+const HOLES: &str = "enum Dir { Up, Down }\nstruct S {}\nimpl S {\n    fn m() -> u32 { return 1; }\n}\nfn g() -> u32 { return 2; }\nfn run(x: u32) {\n    let s = f\"{x}{Dir.Up}{g}{S.m}\";\n}\n";
+
+// An f-string hole names a value: a variant, a fn, or a method is E0006 over the hole, braces
+// included, as stage0 reports it.
+test fn fstring_holes_name_values_only() {
+    let (o, sg, tc) = check(HOLES);
+    let mut d = diag.Diags.new();
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(d.len() == 3, "one E0006 per hole that names no value, none for `{x}`");
+    let holes = ["{Dir.Up}", "{g}", "{S.m}"];
+    for j in 0..holes.len() {
+        let at = o.at(0, holes[j], 0);
+        let mut found = false;
+        for i in 0..d.len() {
+            if d.code.as_slice()[i] == 6 && d.start.as_slice()[i] == at && d.size.as_slice()[i] as usize == holes[j].len() { found = true; }
+        }
+        debug.assert(found, "E0006 at the hole, braces included");
+    }
+    let mut ms = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut ms);
+        ms.push(10);
+    }
+    debug.assert(test_kit.has(ms.as_slice(), "f-string hole `{Dir.Up}` is not a name or field path\n"), "the hole's text in the message");
 }
 
 const PATS: &str = "enum Sh { A(u32), B(u32), C }\nfn m(s: Sh, r: &Sh) -> u32 {\n    let (a, mut b) = (1u32, 2u32);\n    match s {\n        Sh.A(x) | Sh.B(x) => { b = x; }\n        Sh.C => {}\n    }\n    match r {\n        Sh.A(y) => { return *y; }\n        _ => {}\n    }\n    return a + b;\n}\n";

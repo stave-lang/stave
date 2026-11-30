@@ -1,0 +1,40 @@
+//~ CHECK-ONLY
+// An f-string hole names a value: a local, `self`, a const generic param, or a const or static
+// through modules, then fields. A variant, a fn, or a method is no such name (E0006), each hole
+// on its own.
+import std.io;
+
+enum Dir { Up, Down }
+
+struct S {}
+
+impl S {
+    fn m() -> u32 {
+        return 1;
+    }
+}
+
+fn g() -> u32 {
+    return 2;
+}
+
+fn variant(n: u32) {
+    io.print(f"{n} {Dir.Up}\n"); //~ ERROR E0006
+}
+
+fn fn_item() {
+    io.print(f"{g}\n"); //~ ERROR E0006
+}
+
+fn method() {
+    io.print(f"{S.m}\n"); //~ ERROR E0006
+}
+
+fn two() {
+    io.print(f"{Dir.Down}{g}\n"); //~ ERROR E0006
+    //~^ ERROR E0006
+}
+
+fn main() -> i32 {
+    return 0;
+}
