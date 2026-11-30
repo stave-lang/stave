@@ -1,0 +1,26 @@
+//~ STDOUT dead_closure_call.stdout
+// A closure literal after one in code that never runs calls its own body. `h` is the fn ranked
+// right after `f` (top-level names rank by their hash) and has the closure's type, so a call of
+// any body but the closure's own prints another line instead of failing to verify.
+import std.io;
+
+fn f(c: bool) -> u32 {
+    if c {
+        return 0;
+        let d = fn(x: u32) -> u32 { return x; };
+        return d(0);
+    }
+    let a = fn(x: u32) -> u32 { return x + 1; };
+    return a(1);
+}
+
+fn h(x: u32) -> u32 {
+    return x * 100;
+}
+
+fn main() -> i32 {
+    let r = f(false);
+    let s = h(3);
+    io.print(f"{r} {s}\n");
+    return 0;
+}
