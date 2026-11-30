@@ -14,9 +14,10 @@
 # runtime, and the arch package.
 #
 # E0502: stage1 writes beside `diags.txt` the spans of the fns whose E0502 reports it does not
-# decide (`diags.undecided`: a fn it does not build yet, or one with reports whose error state its
-# checker does not know); stage0's E0502 lines inside them are not compared (counted), every
-# other E0502 line of either compiler is.
+# decide (`diags.undecided`: a fn it does not build yet, one with reports whose error state its
+# checker does not know, or one with a report whose span or place text it does not give);
+# stage0's E0502 lines inside them are not compared, every other E0502 line of either compiler
+# is. A ratchet, moved only down: at most E0502_UNDECIDED_MAX such lines over the corpus.
 #
 # Stage0 raises some of those codes in other stages too (a trait expected: E0101; a field
 # given twice in a struct literal: E0105; a private field or column: E0106; a view argument for a
@@ -95,6 +96,7 @@ TYPES_UNKNOWN_PPM=6
 MIR_EXACT_MIN=0
 MIR_UNKNOWN_PPM=1840
 MIR_RUNS_UNKNOWN_PPM=0
+E0502_UNDECIDED_MAX=9
 S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0502|E0514|E0515|E0520|E0521|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type, or with a const pattern of a type the evaluator gives no value (`char`,
@@ -440,6 +442,7 @@ if [ "$mppm" -gt "$MIR_UNKNOWN_PPM" ]; then echo "stage1-gate: mir: $munk ? of $
 rppm=0
 if [ "$mdrops" -gt 0 ]; then rppm=$(( (mrunk * 1000000 + mdrops - 1) / mdrops )); fi
 if [ "$rppm" -gt "$MIR_RUNS_UNKNOWN_PPM" ]; then echo "stage1-gate: mir: $mrunk runs ? of $mdrops drops = $rppm per million, more than $MIR_RUNS_UNKNOWN_PPM"; fail=1; fi
+if [ "$eexc" -gt "$E0502_UNDECIDED_MAX" ]; then echo "stage1-gate: E0502: $eexc lines undecided, more than $E0502_UNDECIDED_MAX"; fail=1; fi
 if [ "$fail" = 1 ]; then
   echo "stage1-gate: FAILED" >&2
   exit 1
