@@ -197,6 +197,56 @@ pub fn failures() -> u64 {
     FAILURES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How the fix writes the loan of a temporary once the value is bound to the local `t`: the
+/// loan's source text with the temporary's own text replaced by `t`. Returns the borrow (`&t`,
+/// `&mut t`; plain `t` when the loan has no `&` of its own, as the receiver of a method call
+/// does, or when its text does not have the shape of the temporary inside the loan) and the
+/// source text that follows the temporary inside the loan (`[1]`, `.a`, `[i].name`), so
+/// `&TABLE[1]` is fixed by `let t = TABLE;` and `&t[1]`. Parentheses the loan puts around the
+/// temporary go with it.
+fn temp_borrow(tys: &Tys<'_>, loan: Span, temp: Span, mutable: bool) -> (&'static str, String) {
+    let bare = ("t", String::new());
+    if loan.file != temp.file || temp.offset < loan.offset {
+        return bare;
+    }
+    let Some(file) = tys.prog.file(loan.file) else { return bare };
+    let (lo, hi) = (loan.offset as usize, (loan.offset + loan.len) as usize);
+    let (from, to) = (temp.offset as usize, (temp.offset + temp.len) as usize);
+    if to > hi {
+        return bare;
+    }
+    let (Some(before), Some(after)) = (file.bytes.get(lo..from), file.bytes.get(to..hi)) else {
+        return bare;
+    };
+    let (Ok(before), Ok(after)) = (std::str::from_utf8(before), std::str::from_utf8(after)) else {
+        return bare;
+    };
+    let before = before.trim_start();
+    let (borrow, before) = match before.strip_prefix('&') {
+        Some(rest) => {
+            let rest = rest.trim_start();
+            let rest = match rest.strip_prefix("mut") {
+                Some(r) if r.starts_with(|c: char| c.is_whitespace() || c == '(') => r,
+                _ => rest,
+            };
+            (if mutable { "&mut t" } else { "&t" }, rest)
+        }
+        None => ("t", before),
+    };
+    let opened = before.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    if !opened.bytes().all(|b| b == b'(') {
+        return bare;
+    }
+    let mut tail = after;
+    for _ in 0..opened.len() {
+        match tail.trim_start().strip_prefix(')') {
+            Some(r) => tail = r,
+            None => return bare,
+        }
+    }
+    (borrow, stave_diag::spelled(tail))
+}
+
 /// The E0501 case of a temporary that ends with live loans, and the word for what it ends with.
 fn temp_case(end: Option<TempEnd>) -> (&'static str, &'static str) {
     use stave_sema::temps::Bound;
@@ -355,10 +405,12 @@ pub fn diagnostics(
                     let t = &body.locals[place.local as usize];
                     let (case, stmt) = temp_case(t.end);
                     let m = loan.mutable && !loan.reserved;
+                    let (tref, tail) = temp_borrow(tys, loan.span, t.span, m);
                     let more = [
                         ("stmt", stmt),
                         ("bind", if m { "let mut t" } else { "let t" }),
-                        ("tref", if m { "&mut t" } else { "&t" }),
+                        ("tref", tref),
+                        ("tail", &tail),
                     ];
                     let all: Vec<(&str, &str)> = holes.iter().chain(&more).copied().collect();
                     out.extend(mk("E0501", Some(case), &all, t.span, &roles));

@@ -3177,7 +3177,8 @@ pub(super) static ENTRIES: &[Entry] = &[
             Hole { name: "loaned", kind: HoleKind::Place, choices: &[] },
             Hole { name: "place", kind: HoleKind::Place, choices: &[] },
             Hole { name: "stmt", kind: HoleKind::TextLiteral, choices: &["statement", "condition", "guard", "branch", "arm", "check", "loop"] },
-            Hole { name: "tref", kind: HoleKind::TextLiteral, choices: &["&t", "&mut t"] },
+            Hole { name: "tail", kind: HoleKind::Source, choices: &[] },
+            Hole { name: "tref", kind: HoleKind::TextLiteral, choices: &["&t", "&mut t", "t"] },
         ],
         shapes: &[
             Shape {
@@ -3279,7 +3280,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     LabelTemplate { at: "use", text: "borrow used {later}" },
                 ],
                 fix: Some(FixTemplate {
-                    description: "bind the value to a local first and borrow the local: `{bind} = {place};`, then `{tref}`",
+                    description: "bind the value to a local first and borrow the local: `{bind} = {place};`, then `{tref}{tail}`",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
@@ -3294,7 +3295,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     LabelTemplate { at: "use", text: "borrow used {later}" },
                 ],
                 fix: Some(FixTemplate {
-                    description: "bind it with `let` before the `match`: `{bind} = {place};`, then `{tref}` in the arm",
+                    description: "bind it with `let` before the `match`: `{bind} = {place};`, then `{tref}{tail}` in the arm",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
@@ -3309,7 +3310,7 @@ pub(super) static ENTRIES: &[Entry] = &[
                     LabelTemplate { at: "use", text: "borrow used {later}" },
                 ],
                 fix: Some(FixTemplate {
-                    description: "bind it with `let` before the `if`: `{bind} = {place};`, then `{tref}` in the branch",
+                    description: "bind it with `let` before the `if`: `{bind} = {place};`, then `{tref}{tail}` in the branch",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),
