@@ -330,6 +330,11 @@ impl tc_rows.Typeck {
             return;
         }
         let dk = ds.kind.as_slice()[target as usize];
+        if dk == decls.DK_ERROR {
+            // the name of a dropped item or a failed import: a value of the error type
+            self.set_chain(r, S_VAL, ERR);
+            return;
+        }
         if dk == decls.DK_MODULE {
             if ga == NONE { self.set_chain(r, S_NOVAL, NONE); }
             return;
@@ -472,17 +477,20 @@ impl tc_rows.Typeck {
     }
 
     // Binds callee's own generic params, from row slot at in `binds`, to the generic arguments
-    // written at `GenericArgs` row ga (a const param to its value or const param); false when
-    // they do not lower (a wrong count, an error, a type for a const param or a value for a
-    // type param).
+    // written at `GenericArgs` row ga (a const param to its value or const param). An argument
+    // that is wrong for its param (an error, a type for a const param, a value for a type param)
+    // binds the param to the error, as stage0's `lower_garg` makes it a `GArg::Type` of the error
+    // type or a `GArg::Const` error; false when an argument does not lower at all (a wrong count,
+    // a type this lowering does not give).
     fn own_targs(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, callee: u32, ga: u32, at: usize) -> bool {
         let mut out = vec.Vec::<u32>.new();
         if !sigs.lower_gargs(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, ga, callee, self.sc, &mut out) { return false; }
         let lo = sg.cx.gens.lo.as_slice()[callee as usize] as usize;
         for i in 0..own_count(sg, callee) {
             let (k, x, y) = (out.as_slice()[3 * i], out.as_slice()[3 * i + 1], out.as_slice()[3 * i + 2]);
-            if k == types.GA_ERROR || x == ERR || k == types.GA_TYPE && x == NONE || (k != types.GA_TYPE) != sg.cx.gens.is_const.as_slice()[lo + i] { return false; }
-            let v = self.bind_of(k, x, y);
+            if k == types.GA_TYPE && x == NONE { return false; }
+            let is_const = sg.cx.gens.is_const.as_slice()[lo + i];
+            let v = if is_const then (if k == types.GA_TYPE then self.cbind(types.GA_ERROR, 0, 0) else self.bind_of(k, x, y)) else if k == types.GA_TYPE then x else ERR;
             self.binds.as_mut_slice()[at + i] = v;
         }
         return true;
@@ -630,11 +638,21 @@ impl tc_rows.Typeck {
                     // value with them is not checked yet
                     if c == NONE || kind(tree, c as usize) != node_kinds.KIND_GENERIC_ARGS { return self.chain_lost(r); }
                     let u = self.use_at(sg, t, head, seg);
-                    if u == NONE {
-                        let recv0 = if self.chain.as_slice()[r] == S_VAL then self.acc.as_slice()[r] else UNK;
+                    let recv0 = if self.chain.as_slice()[r] == S_VAL then self.acc.as_slice()[r] else UNK;
+                    if u == NONE && (self.path_lost(sg, r, head) || self.force_e(recv0) == ERR) {
+                        // an unresolved path or a value of the error type: its steps are of it
+                        self.set_chain(r, S_VAL, ERR);
+                    } else if u == NONE {
                         let recv = self.force(recv0);
                         let (m0, inst, b) = self.method_of(sg, ds, nm, r, recv, seg);
-                        let m = if m0 == NOT_FOUND then NONE else m0;
+                        if m0 == NOT_FOUND {
+                            // no method: the value is of the error type, whatever arguments follow
+                            self.set_chain(r, S_VAL, ERR);
+                            self.pos.as_mut_slice()[r] = tree.tok_end.as_slice()[c as usize];
+                            self.pend.as_mut_slice()[r] = P_TARGS;
+                            return false;
+                        }
+                        let m = m0;
                         let mut xs = vec.Vec::<u32>.new();
                         if self.bt.shaped_targs(m) { sigs.lower_type_args(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, c, self.sc, true, &mut xs); }
                         if self.bt.is_align_to(m) && tk(t, tree.tok_end.as_slice()[c as usize]) == terminals.T_L_PAREN { sigs.align_to_arg(&mut sg.cx, tree, t, cut, self.it, c as usize, xs.as_slice()); }
@@ -680,6 +698,11 @@ impl tc_rows.Typeck {
                 let u = self.use_at(sg, t, head, seg);
                 if u != NONE {
                     self.path_state(sg, ds, nm, set, t, cut, tree, r, u as usize, NONE, false, seg);
+                    p = q;
+                    continue;
+                }
+                if self.path_lost(sg, r, head) {
+                    self.set_chain(r, S_VAL, ERR);
                     p = q;
                     continue;
                 }
@@ -770,6 +793,14 @@ impl tc_rows.Typeck {
             if ty == terminals.T_DOT_L_BRACE {
                 if c == NONE || kind(tree, c as usize) != K_STRUCT_LIT { return self.chain_lost(r); }
                 let close = close_of(cut, p);
+                if self.chain.as_slice()[r] == S_VAL && self.resolve_acc_e(r) == ERR {
+                    // a literal of a value of the error type: its fields are checked without a context
+                    self.set_chain(r, S_VAL, ERR);
+                    self.pos.as_mut_slice()[r] = close + 1;
+                    self.pend.as_mut_slice()[r] = P_STRUCT;
+                    self.acc.as_mut_slice()[c as usize] = ERR_CALL;
+                    return true;
+                }
                 let ch = if close + 1 == end then self.hint.as_slice()[r] else NONE;
                 let (d0, b0, closed) = self.lit_binds(sg, ds, nm, t, tree, r, c as usize, ch);
                 let mut x = NONE;
@@ -973,6 +1004,13 @@ impl tc_rows.Typeck {
         return true;
     }
 
+    // Whether chain r (head row `head`), at a step no use names, is on a path the resolver
+    // recorded as unresolved (its E0101 is reported there): stage0's path state `Err`, so the
+    // chain is of the error type from here on.
+    fn path_lost(&self, sg: &sigs.Sigs, r: usize, head: usize) -> bool {
+        return self.chain.as_slice()[r] != S_VAL && sg.cx.uses.unresolved(self.it, (head - self.base) as% u32);
+    }
+
     // A chain whose steps do not match its children: not modeled (a call of a `-> never` fn may
     // be among them).
     fn chain_lost(&mut self, r: usize) -> bool {
@@ -1036,6 +1074,15 @@ impl tc_rows.Typeck {
         }
         if p == P_STRUCT {
             let d = self.acc.as_slice()[c];
+            if d == ERR_CALL {
+                let ks = tree.kids.row(c);
+                for j in 0..ks.len() {
+                    let a = self.nty.as_slice()[self.base + ks[j] as usize];
+                    self.fix_err(a);
+                }
+                self.set_chain(r, S_VAL, ERR);
+                return;
+            }
             let b = self.blo.as_slice()[c];
             let ch = self.hint.as_slice()[c];
             let mut v = UNK;
@@ -1879,6 +1926,12 @@ impl tc_rows.Typeck {
             return ERR;
         }
         let rt = self.subst_binds(sg, ret, bs, n);
+        // a result that holds a param bound to the error type is of it
+        if rt == ERR && ret != ERR && ret != NONE {
+            for i in 0..n {
+                if self.binds.as_slice()[bs + i] == ERR { return ERR; }
+            }
+        }
         return self.known(rt);
     }
 

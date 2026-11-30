@@ -359,6 +359,23 @@ test fn names_that_resolve_to_nothing() {
     debug.assert(decided(ty.as_slice()), "a name no scope has is of the error type, a built-in type's is not; so is `old` outside `ensures`");
 }
 
+test fn unresolved_paths_are_of_the_error_type() {
+    let (_, _, ty) = run("struct Pair<T> { a: T, b: T }\nfn f() -> u32 {\n    let a = vec.nothing::<u32>();\n    let b = Pair.nothing();\n    let c = Pair.nothing::<u32>(1, 2);\n    let d = vec.Nothing.{ x: 1 };\n    let e = Pair.Nothing.{ x: 1 }.y;\n    let g = nowhere.at.all(1);\n    return 0;\n}\nfn main() {}\n");
+    debug.assert(decided(ty.as_slice()), "a path that stops at a step nothing names, called, given arguments or a literal, is of the error type");
+}
+
+test fn dropped_names_are_of_the_error_type() {
+    let (_, _, ty) = run("struct Gone { a: u32 b: u32 }\nfn broken() -> u32 { return 1 + ; }\nimpl Gone { fn get(&self) -> { return 1; } }\nfn f() -> u32 {\n    let g = Gone.{ a: 1, b: 2 };\n    let h = broken();\n    let k = Gone.get(&g);\n    return 0;\n}\nfn main() {}\n");
+    debug.assert(decided(ty.as_slice()), "the name of a dropped item, called or in a literal, is of the error type, the fields of the literal too");
+}
+
+test fn failed_generic_arguments_bind_the_error_type() {
+    let (_, _, ty) = run("struct Pair<T> { a: T, b: T }\nfn pick<T>() -> u32 { return 0; }\nfn id<T>(x: T) -> T { return x; }\nfn mk<T>() -> Pair<T> { return mk(); }\nfn arr<T, const N: usize>() -> [T; N] { return arr(); }\nfn cst<const N: usize>() -> u8 { return 0; }\nfn f() -> u32 {\n    let a = pick::<Nope>();\n    let b = id::<Nope>(1);\n    let c = mk::<Nope>();\n    let d = arr::<u8, Nope>();\n    let e = cst::<Nope>();\n    let g = pick::<vec.Thing<u32>>;\n    return a;\n}\nfn main() {}\n");
+    let t = ty.as_slice();
+    debug.assert(decided(t), "a call or fn item whose generic argument does not lower takes the type its other arguments give");
+    debug.assert(test_kit.has(t, " -\n"), "a result that holds the param bound to the error type is of it");
+}
+
 // A const `B` of n `!`s before `true`, its value in a repeat count: the dump of the program.
 fn negations(n: u32) -> vec.Vec<u8> {
     let mut s = string.String.from_str("const B: bool = ");

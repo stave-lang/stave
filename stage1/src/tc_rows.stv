@@ -541,6 +541,12 @@ impl Typeck {
         self.poison(v);
     }
 
+    // The value in row r's `acc` with its pending group resolved, the error type kept.
+    pub fn resolve_acc_e(&mut self, r: usize) -> u32 {
+        let v = self.acc.as_slice()[r];
+        return self.resolve_e(v);
+    }
+
     pub fn resolve_acc(&mut self, r: usize) -> u32 {
         let v = self.acc.as_slice()[r];
         return self.resolve(v);
