@@ -1309,8 +1309,9 @@ fn follow(v: &UseV, bnode: &[u32], ds: &decls.Decls, md: &modules.Modules, nm: &
             if r == R_PRIM && unimported(ds, md, nm, m, hs, s) {
                 rows.add(resdiag.E0101, file, soff, slen, s, resdiag.NOT_FOUND_UNIMPORTED, md.vec_mod);
                 out.unres.push(search.pair(item, node));
-            } else if ns == NS_TYPE {
+            } else if ns == NS_TYPE || (st == ST_TYPE_REL && r == R_PRIM && memberless(nm, hs)) {
                 rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
+                out.unres.push(search.pair(item, node));
             }
             break;
         }
@@ -1331,6 +1332,7 @@ fn follow(v: &UseV, bnode: &[u32], ds: &decls.Decls, md: &modules.Modules, nm: &
         // a struct, enum, or trait
         if ns == NS_TYPE {
             rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
+            out.unres.push(search.pair(item, node));
             break;
         }
         let mem = ds.step_member(sid, s);
@@ -1357,6 +1359,13 @@ fn follow(v: &UseV, bnode: &[u32], ds: &decls.Decls, md: &modules.Modules, nm: &
         }
         break;
     }
+}
+
+// The built-in `vec` and `mask` (the generic spellings, always an error as types) have no
+// members, so a step after one finds nothing whatever it is.
+fn memberless(nm: &intern.Interned, hs: u32) -> bool {
+    let t = nm.tab.text(hs as usize);
+    return t.eq(mem.str_bytes("vec")) || t.eq(mem.str_bytes("mask"));
 }
 
 // Whether step s after the built-in type head hs, in module m, can only mean an item of

@@ -238,6 +238,12 @@ pub(crate) struct Tables<'a> {
     pub variant_names: &'a FxHashMap<Sym, Vec<DeclId>>,
 }
 
+/// The built-in `vec` and `mask` (the generic spellings, always an error as types) have no
+/// members, so a step after one finds nothing whatever it is.
+fn base_has_no_members(base: Res) -> bool {
+    matches!(base, Res::Prim(Prim::VecGeneric | Prim::MaskGeneric))
+}
+
 impl Tables<'_> {
     pub fn global(&self, module: ModuleId, sym: Sym) -> Option<Res> {
         if let Some(e) = self.scopes.get(module.idx()).and_then(|s| s.get(&sym)) {
@@ -600,12 +606,16 @@ impl<'t, 'a> W<'t, 'a> {
         };
         self.record(node, &h, head_res, in_fmt);
         let mut st = self.classify(head_res);
+        // A step that fails is recorded `Unresolved`: type lowering reads the last use of a path,
+        // and with the head there instead it would check the head's generic arguments against
+        // a path that never named it.
         for s in &segs[1..] {
             match st {
                 St::Stop => break,
                 St::Value(base) => {
                     if ns == Ns::Type {
                         self.e0101(s);
+                        self.record(node, s, Res::Unresolved, in_fmt);
                     } else {
                         self.defer(node, s, DeferKind::Member, base);
                     }
@@ -615,8 +625,9 @@ impl<'t, 'a> W<'t, 'a> {
                     if let Some(m) = self.unimported(base, s.sym) {
                         self.e0101_unimported(s, m);
                         self.record(node, s, Res::Unresolved, in_fmt);
-                    } else if ns == Ns::Type {
+                    } else if ns == Ns::Type || base_has_no_members(base) {
                         self.e0101(s);
+                        self.record(node, s, Res::Unresolved, in_fmt);
                     } else {
                         self.defer(node, s, DeferKind::TypeRelative, base);
                     }
@@ -638,6 +649,7 @@ impl<'t, 'a> W<'t, 'a> {
                     if ns == Ns::Type {
                         // Types have no member types.
                         self.e0101(s);
+                        self.record(node, s, Res::Unresolved, in_fmt);
                         break;
                     }
                     let Some(decl) = self.t.decl(d).copied() else { break };

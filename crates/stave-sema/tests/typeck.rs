@@ -189,6 +189,31 @@ fn reports_core_errors() {
     assert_eq!(codes, ["E0201", "E0202", "E0207"]);
 }
 
+/// A path step that finds nothing is E0101 once, and the path is unresolved from there on: no
+/// later pass reports about it, and no body fails without a diagnostic. Built-in `vec` / `mask`
+/// have no members, a declared type has no such member, and `sync` is no name in scope.
+#[test]
+fn failed_step_in_a_value_path_is_only_e0101() {
+    let (p, tc) = mem("struct S<T> { a: T }\n\
+         fn main() -> i32 {\n\
+         \x20   let a = vec.nothing(1);\n\
+         \x20   let b = vec.NOTHING;\n\
+         \x20   let c = vec.nothing::<i32>();\n\
+         \x20   let d = vec.Nothing.{ x: 1 };\n\
+         \x20   let e = mask.nothing(1);\n\
+         \x20   let f = mask.Nothing.{ x: 1 };\n\
+         \x20   let g = Option.nothing(1);\n\
+         \x20   let h = S.nothing(1);\n\
+         \x20   let i = sync.nothing(1);\n\
+         \x20   let j = sync.Nothing.{ x: 1 };\n\
+         \x20   let k = vec.Nothing.bar(1).baz;\n\
+         \x20   return 0;\n\
+         }\n");
+    let d = describe(&p, &tc);
+    let codes: Vec<&str> = tc.all_diagnostics(&p).iter().map(|d| d.code()).collect();
+    assert_eq!(codes, ["E0101"; 11], "{d:?}");
+}
+
 /// Or-pattern diagnostics are located at the alternative: E0302 names the binding and has the
 /// first alternative as related span; E0301 (case `alternative`) has the covering pattern. Only
 /// the first alternative's bindings are locals, with a resolver alias from each later one.

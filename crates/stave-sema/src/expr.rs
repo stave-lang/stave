@@ -4061,6 +4061,7 @@ impl<'a> Ck<'a> {
                 }
             },
             St::Err => return self.struct_fields_only(sl),
+            St::Val(t) if self.resolve(t) == Ty::ERR => return self.struct_fields_only(sl),
             _ => {
                 self.not_value(n);
                 return self.struct_fields_only(sl);
