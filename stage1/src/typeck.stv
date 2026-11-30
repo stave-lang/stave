@@ -117,6 +117,7 @@ const K_SELF_PARAM: u8 = node_kinds.KIND_SELF_PARAM;
 const K_SHIFT: u8 = node_kinds.KIND_SHIFT;
 const K_STATIC_DECL: u8 = node_kinds.KIND_STATIC_DECL;
 const K_STMT: u8 = node_kinds.KIND_STMT;
+const K_TAIL_CLAUSE: u8 = node_kinds.KIND_TAIL_CLAUSE;
 const K_TYPE: u8 = node_kinds.KIND_TYPE;
 const K_RET_CLAUSE: u8 = node_kinds.KIND_RET_CLAUSE;
 const K_UNARY: u8 = node_kinds.KIND_UNARY;
@@ -840,7 +841,7 @@ impl tc_rows.Typeck {
             self.match_close(&mut sg.cx.tab, tree, r);
             return;
         }
-        if (a == terminals.T_KW_BREAK || a == terminals.T_KW_CONTINUE) && tc_silent.own_loop(sg, t, tree, r) == NONE {
+        if (a == terminals.T_KW_BREAK || a == terminals.T_KW_CONTINUE) && own_loop(sg, t, tree, r) == NONE {
             let at = first_tok(tree, r);
             self.report_span(201, tc_rows.C_NOT_IN_LOOP, at, at, NONE, NONE, NONE, NONE);
             return;
@@ -932,9 +933,9 @@ impl tc_rows.Typeck {
             return tc_rows.DV_YES;
         }
         if a == terminals.T_KW_BREAK {
-            // the loop it leaves is the one E0201 and the silent scan read; only a `loop` keeps
-            // the mark (a `while` or `for` never ends a path)
-            let lp = tc_silent.own_loop(sg, t, tree, r);
+            // the loop it leaves is the one E0201 reads; only a `loop` keeps the mark (a `while`
+            // or `for` never ends a path)
+            let lp = own_loop(sg, t, tree, r);
             if lp != NONE && kind(tree, lp as usize) == K_STMT && tk(t, first_tok(tree, lp as usize)) == terminals.T_KW_LOOP {
                 let o = self.dv.as_slice()[lp as usize];
                 self.dv.as_mut_slice()[lp as usize] = o | tc_rows.DV_BREAK;
@@ -2121,6 +2122,25 @@ fn has_chain(tree: &ast.Ast, c: usize) -> bool {
         if kind(tree, x) == K_POSTFIX { return true; }
     }
     return false;
+}
+
+// The loop a `break` or `continue` statement row r leaves (E0201, and the `loop` a `break` ends
+// for E0207): its innermost `loop`, `while`, or `for` in its own fn, closure, or `spawn` body
+// (NONE: none). A `for` loop's tail clause is not inside that loop: a `break` there leaves the
+// loop around it.
+fn own_loop(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> u32 {
+    let mut from = r as% u32;
+    let mut p = sg.cx.parent.as_slice()[r];
+    while p != NONE {
+        let k = kind(tree, p as usize);
+        let a = tk(t, first_tok(tree, p as usize));
+        let in_tail = k == K_FOR_STMT && kind(tree, from as usize) == K_TAIL_CLAUSE;
+        if (k == K_FOR_STMT && !in_tail) || (k == K_STMT && (a == terminals.T_KW_WHILE || a == terminals.T_KW_LOOP)) { return p; }
+        if (k == K_STMT && a == terminals.T_KW_SPAWN) || (k == K_PRIMARY && a == terminals.T_KW_FN) || k == K_FN_DECL { return NONE; }
+        from = p;
+        p = sg.cx.parent.as_slice()[p as usize];
+    }
+    return NONE;
 }
 
 // The context of expression row c when stage0's is the error type: none for a form that reads a
