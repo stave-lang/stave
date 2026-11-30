@@ -208,6 +208,15 @@ test fn silent_forms() {
     }
 }
 
+const DEFERRED: &str = "trait Tr {\n    fn mk() -> u32;\n}\nstruct S<T> { x: T }\nimpl Tr for S<u8> {\n    fn mk() -> u32 { return 80; }\n}\nimpl Tr for S<u16> {\n    fn mk() -> u32 { return 160; }\n}\nstruct B { n: u32 }\nfn eat(b: B) -> u32 { return b.n; }\nfn uses() -> u32 {\n    let b = B.{ n: 1 };\n    let a: u32 = S::<u8>.mk();\n    let c = eat(b);\n    return eat(b);\n}\nfn main() {}\n";
+
+test fn deferred_step_leaves_the_body_undecided() {
+    let (o, _, tc) = check(DEFERRED);
+    let fl = tc.fx.body.as_slice()[item(&o, "uses") as usize];
+    debug.assert(fl & tc_facts.B_UNKNOWN != 0, "a method two impls supply for different instances is a node not decided");
+    debug.assert(fl & tc_facts.B_ERROR == 0, "and no type error: the step has no resolver record, so it is not the error type");
+}
+
 const COERCE: &str = "fn take(s: &[u32]) {}\nfn rd(m: &u32) {}\nfn wr(m: &mut u32) {}\nfn ts(s: &str) {}\nfn nv() -> never { loop {} }\nfn run(q: &mut u32, c: bool) {\n    let a = [1u32, 2u32];\n    take(&a);\n    let mut x: u32 = 1;\n    rd(&mut x);\n    wr(q);\n    ts(f\"{x}\");\n    if c {\n        let n: u32 = nv();\n    }\n}\n";
 
 test fn coercions() {
