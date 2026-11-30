@@ -156,9 +156,9 @@ fn overlap(xs: &mut [u32]) -> u32 {
 - **M6 (reborrow).** `&*r`, `&mut *r`, `&r.f` are borrows (M4) through the tag of `r`. The
   implicit forms are the same event: a `&mut T` place given where a `&mut T` parameter (fn,
   method receiver, closure, built-in), variant constructor argument, or struct literal field
-  takes it is `&mut *p`; a `&mut T` given where `&T` is expected is `&*p`; a `&mut T` place
-  cast to a raw pointer is `&mut *p` (M11). Every other by-value use of a `&mut T` place moves
-  it (M9).
+  takes it is `&mut *p`; a `&mut T` given where `&T` is expected is `&*p`; the same holds when
+  a coercion changes the pointee type as well (M11); a `&mut T` place cast to a raw pointer is
+  `&mut *p` (M11). Every other by-value use of a `&mut T` place moves it (M9).
 ```stave
 fn child(p: &mut u32) -> u32 {
     let c: &mut u32 = &mut *p;
@@ -251,7 +251,8 @@ fn twice(x: &mut u32) -> u32 {
 | `&x as *const T`, `&mut x as *mut T`, pointer to pointer, pointer to and from a 64-bit integer, a `&T` to a raw pointer | the same word with the same tag (M20) |
 | `&mut T` to `&T` | a reborrow (M6) |
 | `&[T; N]` to `&[T]`, `&[T align A]` to `&[T]` | the same tag and range |
-| `&String` to `&str`, an f-string to `&str` | a call of `as_str` (the f-string is a temporary with drop glue) |
+| `&mut [T; N]` / `&mut [T align A]` to `&[T]`; to `&mut [T]` at the positions of M6 | a reborrow (M6) of the same range; elsewhere `&mut` to `&mut [T]` moves the source (M9): the same tag and range |
+| `&String` to `&str`, an f-string to `&str` | a call of `as_str` (the f-string is a temporary with drop glue); a `&mut String` is reborrowed `&*p` (M6) first |
 | a closure or fn item to a fn type; a fn type to one with other `needs` / `without` | the same fn value with the same capture tags (M19) |
 
 ```stave

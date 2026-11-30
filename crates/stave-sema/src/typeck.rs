@@ -111,27 +111,61 @@ pub enum Target {
     Old,
 }
 
+/// What a coercion that changes the pointee type of a reference does with the reference `a` it
+/// is given. The rule is the one of the coercions that change no pointee type
+/// ([`Coercion::MutToShared`], [`Coercion::Reborrow`]), decided here for every reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// The reference is the value: a `&` is copied, and a `&mut` given where a `&mut` is
+    /// wanted is moved unless it is an argument ([`Taken::Mut`]).
+    Whole,
+    /// A `&mut` given where a `&` is wanted, at any coercion site: `&*a`.
+    Shared,
+    /// A `&mut` argument (of a call, a variant constructor, a struct literal) to a `&mut`
+    /// parameter or field: `&mut *a`.
+    Mut,
+}
+
 /// An implicit conversion made explicit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Coercion {
     /// `never` to the expected type.
     NeverToAny,
-    /// `&mut T` passed as `&T`.
+    /// `&mut T` passed as `&T`: `&*a`.
     MutToShared,
     /// `&mut T` argument to a `&mut T` parameter: `&mut *a`.
     Reborrow,
-    /// `&[T; N]` (or `&mut`) to `&[T]`.
-    ArrayToSlice,
-    /// `&[T align A]` (or `&mut`) to `&[T]`.
-    Unalign,
-    /// `&String` to `&str` (`String.as_str`).
-    StringToStr,
+    /// `&[T; N]` to `&[T]`; `&mut [T; N]` to `&[T]` or `&mut [T]`.
+    ArrayToSlice(Taken),
+    /// `&[T align A]` to `&[T]`; `&mut [T align A]` to `&[T]` or `&mut [T]`.
+    Unalign(Taken),
+    /// `&String` or `&mut String` to `&str` (`String.as_str`).
+    StringToStr(Taken),
     /// An f-string temporary borrowed as `&str` (`String.as_str`, lives to the end of the statement).
     FmtToStr,
     /// A fn value's type changes to the wanted fn type (features dropped to those proven, or a
     /// deny clause changed): at the node naming a fn item ([`TypedBody::fn_items`]) also with no
     /// change, and at a value `if` / `match` or parentheses only after each arm got its own.
     FnItem,
+}
+
+impl Coercion {
+    /// The reborrow the coercion makes of the reference it is given: `&mut *a` (`true`) or
+    /// `&*a`. `None`: it makes none, and a reference is the value as it stands. The loan of the
+    /// borrow checker, the read or write of a capture, and the write of a loop's element are
+    /// all this answer.
+    pub fn reborrow(&self) -> Option<bool> {
+        match self {
+            Coercion::MutToShared => Some(false),
+            Coercion::Reborrow => Some(true),
+            Coercion::ArrayToSlice(t) | Coercion::Unalign(t) | Coercion::StringToStr(t) => match t {
+                Taken::Whole => None,
+                Taken::Shared => Some(false),
+                Taken::Mut => Some(true),
+            },
+            Coercion::NeverToAny | Coercion::FmtToStr | Coercion::FnItem => None,
+        }
+    }
 }
 
 /// A generic instantiation (mono input): decl and canonical args.
@@ -173,7 +207,9 @@ pub struct TypedBody {
     /// The operand type of each `?`, keyed by its token, sorted: a value the step reads whole that
     /// has no node of its own when `?` follows another step.
     pub tries: Vec<(u32, TypeId)>,
-    /// Implicit coercions keyed by the node of the coerced expression, sorted.
+    /// Implicit coercions keyed by the node of the coerced expression, sorted. One per node: an
+    /// argument's reborrow is part of the coercion that changes its pointee type
+    /// ([`Taken::Mut`]).
     pub coercions: Vec<(u32, Coercion)>,
     pub sites: Vec<CallSite>,
     /// Calls the source does not spell, keyed by the token of their construct, sorted: a `for`
@@ -296,8 +332,11 @@ impl TypedBody {
         self.moves.binary_search(&b).is_ok()
     }
 
+    /// The coercion of node `n`. Were several recorded there, the last: the answer does not
+    /// depend on which of equal keys a search finds.
     pub fn coercion(&self, n: u32) -> Option<&Coercion> {
-        self.coercions.binary_search_by_key(&n, |x| x.0).ok().map(|i| &self.coercions[i].1)
+        let end = self.coercions.partition_point(|x| x.0 <= n);
+        self.coercions[..end].last().filter(|x| x.0 == n).map(|x| &x.1)
     }
 
     /// Whether node `n` names a fn item as a value ([`TypedBody::fn_items`]).
@@ -1902,12 +1941,14 @@ impl<'a> Ck<'a> {
                 if ti == wi && *tm {
                     return Some(Coercion::MutToShared);
                 }
+                // a `&mut` given where a `&` is wanted is `&*a`, whatever else changes
+                let taken = if *tm { Taken::Shared } else { Taken::Whole };
                 // &[T; N] -> &[T]
                 if let (TypeKind::Array { elem, .. }, TypeKind::Slice { elem: we, align: 0 }) =
                     (self.tys.kind(*ti), self.tys.kind(*wi))
                     && elem == we
                 {
-                    return Some(Coercion::ArrayToSlice);
+                    return Some(Coercion::ArrayToSlice(taken));
                 }
                 // &[T align A] -> &[T]
                 if let (TypeKind::Slice { elem, align }, TypeKind::Slice { elem: we, align: 0 }) =
@@ -1915,7 +1956,7 @@ impl<'a> Ck<'a> {
                     && elem == we
                     && *align != 0
                 {
-                    return Some(Coercion::Unalign);
+                    return Some(Coercion::Unalign(taken));
                 }
                 // &String -> &str
                 if *wi == ids::STR
@@ -1923,23 +1964,25 @@ impl<'a> Ck<'a> {
                     && *def == self.sigs.lang.string
                     && def.is_some()
                 {
-                    return Some(Coercion::StringToStr);
+                    return Some(Coercion::StringToStr(taken));
                 }
                 None
             }
+            // `&mut` to `&mut`: moved, as a `&mut T` given where `&mut T` is wanted is; an
+            // argument position makes it `&mut *a` (`Ck::note_reborrow`)
             (TypeKind::Ref { mutable: true, inner: ti }, TypeKind::Ref { mutable: true, inner: wi }) => {
                 if let (TypeKind::Array { elem, .. }, TypeKind::Slice { elem: we, align: 0 }) =
                     (self.tys.kind(*ti), self.tys.kind(*wi))
                     && elem == we
                 {
-                    return Some(Coercion::ArrayToSlice);
+                    return Some(Coercion::ArrayToSlice(Taken::Whole));
                 }
                 if let (TypeKind::Slice { elem, align }, TypeKind::Slice { elem: we, align: 0 }) =
                     (self.tys.kind(*ti), self.tys.kind(*wi))
                     && elem == we
                     && *align != 0
                 {
-                    return Some(Coercion::Unalign);
+                    return Some(Coercion::Unalign(Taken::Whole));
                 }
                 None
             }

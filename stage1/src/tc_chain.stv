@@ -1238,7 +1238,14 @@ impl tc_rows.Typeck {
             ty = self.resolve(sv);
         } else {
             let u = self.use_off(sg, r, segs[0]);
-            if u == NONE { return h; }
+            if u == NONE {
+                // no decl, local, or generic param takes the head: a built-in fn is no name a
+                // hole may hold (E0006 over the hole, as below)
+                if ds.builtin_fn(syms.as_slice()[0], self.module == self.soa_mod) {
+                    self.report(6, 0, r as% u32, segs[0] - 1, segs[2 * n - 1] + 1, NONE);
+                }
+                return h;
+            }
             self.set_chain(r, S_ERR, UNK);
             self.path_state(sg, ds, nm, set, t, cut, tree, r, u as usize, NONE, true, NONE);
             while k < n && self.chain.as_slice()[r] != S_VAL {
@@ -1251,6 +1258,13 @@ impl tc_rows.Typeck {
             if st == S_NOVAL {
                 let _ = self.err();
                 return h;
+            }
+            // A hole names a local, a const generic param, or a const or static (through
+            // modules); a module, type or trait is not a value (stage0's E0201). Any other path
+            // (a variant, a fn, a method, a built-in) is no name a hole may hold: E0006 over the
+            // hole, braces included, with its bytes in a and b.
+            if st != S_VAL && st != S_ERR && st != S_ADT && st != S_TYPE && st != S_TRAIT {
+                self.report(6, 0, r as% u32, segs[0] - 1, segs[2 * n - 1] + 1, NONE);
             }
             if st != S_VAL { return h; }
             let v = self.acc.as_slice()[r];

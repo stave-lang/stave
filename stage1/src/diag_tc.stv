@@ -162,9 +162,15 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             debug.assert(code == 202, "a type error row without a span");
             continue;
         }
-        let (f, s, z) = if lo == NONE then node_span(tree, lx, set, t, n) else tok_range(lx, set, t, lo, g.hi.as_slice()[k]);
+        let (f, s1, z1) = if lo == NONE then node_span(tree, lx, set, t, n) else tok_range(lx, set, t, lo, g.hi.as_slice()[k]);
+        // an f-string hole's E0006: its bytes (braces included) inside the literal, in a and b
+        let s = if code == 6 then g.a.as_slice()[k] else s1;
+        let z = if code == 6 then g.b.as_slice()[k] - s else z1;
         let case = g.case.as_slice()[k];
-        if code == 201 && case == tc_rows.C_NOT_IN_LOOP {
+        if code == 6 {
+            d.begin(6, "");
+            d.arg("hole", &set.file(f as usize)[(s + 1) as usize..(s + z - 1) as usize]);
+        } else if code == 201 && case == tc_rows.C_NOT_IN_LOOP {
             d.begin(201, "not-in-loop");
             d.arg("operand", &set.file(f as usize)[s as usize..(s + z) as usize]);
         } else if code == 201 && case == tc_rows.C_NOT_VALUE {

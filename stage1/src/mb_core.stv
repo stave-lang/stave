@@ -518,7 +518,7 @@ impl mb.Builder {
         let co = x.fx.co.as_slice()[n];
         let ck = co & tc_facts.C_KIND;
         // a coercion that borrows is `mb_place`'s; every other one leaves the value as it is
-        if co & tc_facts.C_REBORROW != 0 || ck == tc_facts.C_MUT_SHARED || ck == tc_facts.C_FMT_STR || ck == tc_facts.C_UNK { self.coerce(x, m, n, co); }
+        if tc_facts.taken(co) != tc_facts.TAKE_NONE || ck == tc_facts.C_FMT_STR { self.coerce(x, m, n, co); }
         self.depth = self.depth - 1;
         let ty = x.nty[n];
         if self.open() && is_ty(ty) && x.sg.cx.tab.tag_of(ty) == types.TK_NEVER {

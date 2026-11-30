@@ -2,8 +2,11 @@
 // of path, field, tuple, index, call, method, operator, and `?` steps (receiver adjustments,
 // auto-derefs, variant and field positions, values after the step), the bindings kept per body
 // across bodies and rounds, the coercion at each site with its wanted type, binding modes and
-// or-pattern bindings, `for` loop kinds with their `next`, f-string holes, and body flags.
+// or-pattern bindings, `for` loop kinds with their `next`, f-string holes (E0006 for one that
+// names no value), and body flags.
 import decls;
+import diag;
+import diag_tc;
 import dump;
 import generated.node_kinds;
 import kinds;
@@ -225,6 +228,56 @@ test fn coercions() {
     debug.assert(hr != NONE as usize && fx.kind.as_slice()[hr] == tc_facts.T_DISPLAY && fx.decl.as_slice()[hr] == decl_named(&o, decls.DK_TRAIT_METHOD, "fmt") && fx.ty.as_slice()[hr] == u32t, "a hole: `Display.fmt` on its value");
     let n = node(&o, "nv()", 1, 0, node_kinds.KIND_POSTFIX);
     debug.assert(fx.co.as_slice()[n] == tc_facts.C_NEVER, "`never` to any type");
+}
+
+const TAKES: &str = "import std.string;\nfn take(s: &[u32]) {}\nfn bump(s: &mut [u32]) {}\nfn ts(s: &str) {}\nfn nv() -> never { loop {} }\nfn run(r: &mut [u32; 2], q: &[u32; 2], st: &mut string.String, c: bool) {\n    take(r);\n    bump(r);\n    take(q);\n    ts(st);\n    if c {\n        bump(nv());\n    }\n    let w: &mut [u32] = r;\n}\n";
+
+// What each coercion makes of the reference it is given: a `&mut` given as a `&` of another
+// pointee form is `&*r`, as a `&mut` argument `&mut *r`, elsewhere moved; a `&` is copied.
+test fn coercion_takes() {
+    let (o, _, tc) = check(TAKES);
+    let fx = &tc.fx;
+    let sh = node(&o, "take(r)", 0, 5, node_kinds.KIND_PRIMARY);
+    debug.assert(fx.co.as_slice()[sh] == tc_facts.C_ARRAY_SLICE | tc_facts.C_SHARED, "`&mut [u32; 2]` as `&[u32]`: a shared take");
+    debug.assert(tc_facts.taken(fx.co.as_slice()[sh]) == tc_facts.TAKE_SHARED, "`&*r`");
+    let mu = node(&o, "bump(r)", 0, 5, node_kinds.KIND_PRIMARY);
+    debug.assert(fx.co.as_slice()[mu] == tc_facts.C_ARRAY_SLICE | tc_facts.C_REBORROW, "`&mut [u32; 2]` as a `&mut [u32]` argument: the shape coercion reborrowed");
+    debug.assert(tc_facts.taken(fx.co.as_slice()[mu]) == tc_facts.TAKE_MUT, "`&mut *r`");
+    let cp = node(&o, "take(q)", 0, 5, node_kinds.KIND_PRIMARY);
+    debug.assert(tc_facts.taken(fx.co.as_slice()[cp]) == tc_facts.TAKE_NONE, "a `&` source: copied");
+    let ss = node(&o, "ts(st)", 0, 3, node_kinds.KIND_PRIMARY);
+    debug.assert(fx.co.as_slice()[ss] == tc_facts.C_STRING_STR | tc_facts.C_SHARED, "`&mut String` as `&str`: a shared take");
+    let nv = node(&o, "nv()", 1, 0, node_kinds.KIND_POSTFIX);
+    debug.assert(fx.co.as_slice()[nv] == tc_facts.C_NEVER, "a `never` argument of a `&mut` param: no value to reborrow");
+    let mv = node(&o, "= r;", 0, 2, node_kinds.KIND_PRIMARY);
+    debug.assert(fx.co.as_slice()[mv] == tc_facts.C_ARRAY_SLICE, "`&mut` to `&mut [u32]` outside an argument: moved");
+    debug.assert(tc_facts.taken(fx.co.as_slice()[mv]) == tc_facts.TAKE_NONE, "moved");
+}
+
+const HOLES: &str = "enum Dir { Up, Down }\nstruct S {}\nimpl S {\n    fn m() -> u32 { return 1; }\n}\nfn g() -> u32 { return 2; }\nfn run(x: u32) {\n    let s = f\"{x}{Dir.Up}{g}{S.m}{size_of}\";\n}\n";
+
+// An f-string hole names a value: a variant, a fn (a built-in one too), or a method is E0006 over
+// the hole, braces included, as stage0 reports it.
+test fn fstring_holes_name_values_only() {
+    let (o, sg, tc) = check(HOLES);
+    let mut d = diag.Diags.new();
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(d.len() == 4, "one E0006 per hole that names no value (a built-in fn too), none for `{x}`");
+    let holes = ["{Dir.Up}", "{g}", "{S.m}", "{size_of}"];
+    for j in 0..holes.len() {
+        let at = o.at(0, holes[j], 0);
+        let mut found = false;
+        for i in 0..d.len() {
+            if d.code.as_slice()[i] == 6 && d.start.as_slice()[i] == at && d.size.as_slice()[i] as usize == holes[j].len() { found = true; }
+        }
+        debug.assert(found, "E0006 at the hole, braces included");
+    }
+    let mut ms = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut ms);
+        ms.push(10);
+    }
+    debug.assert(test_kit.has(ms.as_slice(), "f-string hole `{Dir.Up}` is not a name or field path\n"), "the hole's text in the message");
 }
 
 const PATS: &str = "enum Sh { A(u32), B(u32), C }\nfn m(s: Sh, r: &Sh) -> u32 {\n    let (a, mut b) = (1u32, 2u32);\n    match s {\n        Sh.A(x) | Sh.B(x) => { b = x; }\n        Sh.C => {}\n    }\n    match r {\n        Sh.A(y) => { return *y; }\n        _ => {}\n    }\n    return a + b;\n}\n";

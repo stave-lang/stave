@@ -17,8 +17,8 @@
 // Not built (the body is refused): a by-value use of a part of a non-Copy value and an
 // assignment to a value no binding holds (findings), a step on a unit variant's value or on a
 // constant with no type of its own, a name found through a type that no call takes, a
-// `bool.select` of a type with drop glue, two coercions at one node, and what the other modules
-// own (statics, `old`, f-strings).
+// `bool.select` of a type with drop glue, a coercion the type checker leaves undecided, and
+// what the other modules own (statics, `old`, f-strings).
 import consteval;
 import decls;
 import generated.node_kinds;
@@ -370,16 +370,16 @@ impl mb.Builder {
     }
 
     // The coercion co (`tc_facts.C_*`) of the value on top of the value stack at row n, one
-    // that borrows: `&mut` to `&` and the reborrow of a `&mut` argument are `&*v` / `&mut *v`;
-    // the reborrow of a temporary a borrow just made is of the whole of that loan's place.
+    // that borrows: the reference it takes (`tc_facts.taken`) is `&*v` / `&mut *v`; the
+    // reborrow of a temporary a borrow just made is of the whole of that loan's place.
     pub fn coerce(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, co: u8) {
         let ck = co & tc_facts.C_KIND;
-        let reborrow = co & tc_facts.C_REBORROW != 0;
-        // two coercions at one node: which of them the node has is not stored
-        if ck == tc_facts.C_UNK || (reborrow && ck != tc_facts.C_NONE) {
+        let t = tc_facts.taken(co);
+        if t == tc_facts.TAKE_UNK {
             self.unknown(mir.Q_COERCION);
             return;
         }
+        let reborrow = t == tc_facts.TAKE_MUT;
         if ck == tc_facts.C_FMT_STR {
             self.fmt_str(x, m, n);
             return;

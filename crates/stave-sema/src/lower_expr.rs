@@ -13,7 +13,7 @@ use crate::mono::{InstKey, Req, Resolved};
 use crate::resolve::{DeferKind, Res};
 use crate::sigs::TraitRef;
 use crate::traits::Adjust;
-use crate::typeck::{Coercion, Target};
+use crate::typeck::{Coercion, Taken, Target};
 use crate::types::{ConstArg, FloatBits, GArg, Interner, TypeId, TypeKind};
 
 /// The longest array repeat `[e; n]` lowered as one `make` of `n` operands; a longer one is
@@ -263,7 +263,7 @@ impl<'a> FnCx<'a> {
                 let r = self.convert_ptr(v, t, w);
                 E::V(self.borrowed(r, w), w)
             }
-            Coercion::ArrayToSlice => {
+            Coercion::ArrayToSlice(_) => {
                 let t = self.e_ty(&e);
                 let Some(v) = self.ref_operand(e) else { return E::Never };
                 let Some((inner, m, _)) = self.pointee(t) else { return E::V(v, t) };
@@ -281,9 +281,9 @@ impl<'a> FnCx<'a> {
                 let p = self.op2(Op::ElemAddr, ep, v, z);
                 let n = self.int(n as i128);
                 let r = self.op2(Op::SliceMake, w, p, n);
-                E::V(r, w)
+                E::V(self.reborrowed(r, c, want), w)
             }
-            Coercion::Unalign => {
+            Coercion::Unalign(_) => {
                 let t = self.e_ty(&e);
                 let Some(v) = self.ref_operand(e) else { return E::Never };
                 let Some((inner, m, _)) = self.pointee(t) else { return E::V(v, t) };
@@ -296,14 +296,15 @@ impl<'a> FnCx<'a> {
                     }
                 };
                 let r = self.convert_ptr(v, t, w);
-                E::V(r, w)
+                E::V(self.reborrowed(r, c, want), w)
             }
-            Coercion::StringToStr => {
+            Coercion::StringToStr(_) => {
                 let t = self.e_ty(&e);
                 let Some(v) = self.ref_operand(e) else { return E::Never };
                 let s = self.string_ty();
                 let want_ref = self.t_ref(false, s);
                 let v = self.convert_ptr(v, t, want_ref);
+                let v = self.reborrowed(v, c, Some(want_ref));
                 self.as_str(v)
             }
             Coercion::FmtToStr => {
@@ -327,8 +328,9 @@ impl<'a> FnCx<'a> {
                 self.as_str(ptr)
             }
             Coercion::Reborrow => {
-                // `&mut [T; N]` reborrowed for a `&mut [T]` param: typeck records one coercion
-                // per node, so the array-to-slice part is applied here
+                // The type checker saw no change of pointee type here. A wanted type of another
+                // form all the same (`&mut [T]` for a `&mut [T; N]`) is met as that coercion
+                // would meet it.
                 let t = self.e_ty(&e);
                 let to_slice = want.is_some_and(|w| w != t)
                     && self
@@ -343,9 +345,9 @@ impl<'a> FnCx<'a> {
                         |(i, _, _)| matches!(self.kind(i), TypeKind::Slice { align, .. } if align != 0),
                     );
                 if to_slice {
-                    self.coerce(e, &Coercion::ArrayToSlice, want)
+                    self.coerce(e, &Coercion::ArrayToSlice(Taken::Mut), want)
                 } else if unalign {
-                    self.coerce(e, &Coercion::Unalign, want)
+                    self.coerce(e, &Coercion::Unalign(Taken::Mut), want)
                 } else if self.g.borrows && matches!(self.kind(t), TypeKind::Ref { .. }) {
                     // an implicit reborrow is a borrow through the reference given (M6)
                     let Some(v) = self.ref_operand(e) else { return E::Never };
@@ -595,6 +597,17 @@ impl<'a> FnCx<'a> {
             self.f.borrows.push(stave_ir::BorrowMark { value, mutable });
         }
         c
+    }
+
+    /// The reference `r` a coercion that changes the pointee type made, as a borrow of its own
+    /// where the type checker says the coercion reborrows the reference it is given
+    /// ([`Coercion::reborrow`], M6). Without a wanted type the mutability of `r`'s type is the
+    /// source's, not the reborrow's: `r` keeps the source's tag.
+    fn reborrowed(&mut self, r: Operand, c: &Coercion, want: Option<Ty>) -> Operand {
+        match (c.reborrow(), want) {
+            (Some(_), Some(w)) => self.borrowed(r, w),
+            _ => r,
+        }
     }
 
     fn unop(&mut self, tok: u32, trait_name: &str, op: Op, v: Operand, ty: Ty) -> E {

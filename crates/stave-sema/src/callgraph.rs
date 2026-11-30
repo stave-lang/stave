@@ -1133,7 +1133,7 @@ fn extract<'b>(
         push(*tok, *tok, What::Call(t, COVER_NONE));
     }
     for (n, c) in &body.coercions {
-        if matches!(c, Coercion::StringToStr | Coercion::FmtToStr) {
+        if matches!(c, Coercion::StringToStr(_) | Coercion::FmtToStr) {
             let a = icx.a(*n);
             push(a, a, What::AsStr);
         }

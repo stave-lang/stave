@@ -1,0 +1,79 @@
+//~ CHECK-ONLY
+// More places where a `&mut` is given and a `&` of another pointee form is wanted (`&*r`),
+// and the `&mut [T align A]` forms.
+import std.string;
+
+view struct Hold { s: &[u32] }
+
+view struct Buf { xs: &mut [u32; 4] }
+
+fn look(s: &[u32]) -> u32 {
+    return s[0];
+}
+
+fn bump(s: &mut [u32]) {
+    s[0] = s[0] + 1;
+}
+
+// `&mut [T align A]` given as `&[T]` twice, then to a `&mut [T]` parameter twice
+fn unalign(s: &mut [u32 align 16]) -> u32 {
+    let x = look(s);
+    let y = look(s);
+    bump(s);
+    bump(s);
+    return x + y + s[0];
+}
+
+// a `let` with a type on an aligned slice: the source is written once the slice is dead
+fn unalign_let(s: &mut [u32 align 16]) -> u32 {
+    let t: &[u32] = s;
+    let x = t[0];
+    s[0] = 7;
+    return x;
+}
+
+// `&mut String` given as `&str` in a `let`
+fn string_let(t: &mut string.String) -> usize {
+    let s: &str = t;
+    let n = s.len();
+    t.push_str("x");
+    return n;
+}
+
+// a closure that only reads a `&mut` field through the coercion holds the view by `&`: the
+// view is read beside the closure (a local of type `&mut T` is held by `&mut` whatever its uses)
+fn captured(r: &mut [u32; 4]) -> u32 {
+    let b = Buf.{ xs: r };
+    let f = fn() -> u32 { return look(b.xs); };
+    let x = b.xs[0];
+    return f() + x;
+}
+
+// in a match guard it is a read, not a move
+fn guard(r: &mut [u32; 4], k: u32) -> u32 {
+    let mut n: u32 = 0;
+    match k {
+        0 if look(r) == 1 => { n = 1; }
+        _ => { n = look(r); }
+    }
+    return n;
+}
+
+// stored into a view of this body, twice: the source is written once the view is dead
+fn stored(r: &mut [u32; 4]) -> u32 {
+    let mut h = Hold.{ s: r };
+    let x = h.s[0];
+    h.s = r;
+    let y = h.s[1];
+    r[0] = x + y;
+    return r[0];
+}
+
+// returned: the slice borrows what the parameter borrows
+fn all(p: &mut [u32; 4]) -> &[u32] from p {
+    return p;
+}
+
+fn main() -> i32 {
+    return 0;
+}
