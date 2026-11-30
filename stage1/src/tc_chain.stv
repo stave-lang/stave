@@ -1054,14 +1054,16 @@ impl tc_rows.Typeck {
         self.set_chain(r, S_VAL, e);
     }
 
-    // Whether chain r (head row `head`), at a step no use names, is on a path that stops there:
-    // after a struct, enum, module, or trait no member is a step (a name it lacks is the
-    // resolver's E0101, a method of a dropped impl is none), and the resolver may record the path
-    // unresolved. Stage0's path state is `Err`, so the chain is of the error type from here on.
+    // Whether chain r (head row `head`), at a step no use names, is on a path the resolver
+    // records as ending in an error: unresolved (its E0101 is reported there), or at a member only
+    // a dropped impl could have. Stage0's path state is `Err`, so the chain is of the error type
+    // from here on. A step no use names and the resolver does not record is deferred (a method two
+    // trait impls supply for different instances of one type): not an error, the chain stays
+    // unknown.
     fn path_lost(&self, sg: &sigs.Sigs, r: usize, head: usize) -> bool {
-        let st = self.chain.as_slice()[r];
-        if st == S_ADT || st == S_NOVAL || st == S_TRAIT { return true; }
-        return st != S_VAL && sg.cx.uses.unresolved(self.it, (head - self.base) as% u32);
+        if self.chain.as_slice()[r] == S_VAL { return false; }
+        let h = (head - self.base) as% u32;
+        return sg.cx.uses.unresolved(self.it, h) || sg.cx.uses.lost(self.it, h);
     }
 
     // A chain whose steps do not match its children: not modeled (a call of a `-> never` fn may

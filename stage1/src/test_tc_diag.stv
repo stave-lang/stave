@@ -362,18 +362,23 @@ test fn names_that_resolve_to_nothing() {
 test fn unresolved_paths_are_of_the_error_type() {
     let (_, _, ty) = run("struct Pair<T> { a: T, b: T }\nfn f() -> u32 {\n    let a = vec.nothing::<u32>();\n    let b = Pair.nothing();\n    let c = Pair.nothing::<u32>(1, 2);\n    let d = vec.Nothing.{ x: 1 };\n    let e = Pair.Nothing.{ x: 1 }.y;\n    let g = nowhere.at.all(1);\n    return 0;\n}\nfn main() {}\n");
     debug.assert(decided(ty.as_slice()), "a path that stops at a step nothing names, called, given arguments or a literal, is of the error type");
+    let (d, _, _) = run("struct Pair<T> { a: T, b: T }\nfn f() {\n    let a: u8 = vec.nothing::<u32>();\n    let b: u8 = Pair.nothing();\n    let c: u8 = Pair.nothing::<u32>(1, 2);\n    let e: u8 = Pair.Nothing.{ x: 1 }.y;\n}\nfn main() {}\n");
+    debug.assert(occurrences(messages(&d).as_slice(), "expected `u8`") == 0, "the error type is no mismatch against any annotation");
 }
 
 test fn dropped_names_are_of_the_error_type() {
-    let (_, _, ty) = run("struct Gone { a: u32 b: u32 }\nfn broken() -> u32 { return 1 + ; }\nimpl Gone { fn get(&self) -> { return 1; } }\nfn f() -> u32 {\n    let g = Gone.{ a: 1, b: 2 };\n    let h = broken();\n    let k = Gone.get(&g);\n    return 0;\n}\nfn main() {}\n");
-    debug.assert(decided(ty.as_slice()), "the name of a dropped item, called or in a literal, is of the error type, the fields of the literal too");
+    let (d, _, ty) = run("struct Gone { a: u32 b: u32 }\nfn broken() -> u32 { return 1 + ; }\nstruct Thing { v: u32 }\nimpl Thing { fn get(&self) -> { return 1; } }\nfn f() {\n    let g = Gone.{ a: 1, b: 2 };\n    let h: u8 = broken();\n    let t = Thing.{ v: 1 };\n    let k: u8 = Thing.get(&t);\n    let m: u8 = Gone.{ a: 1, b: 2 };\n}\nfn main() {}\n");
+    debug.assert(decided(ty.as_slice()), "the name of a dropped item, called or in a literal, the member of a dropped impl, and the fields of the literal are of the error type");
+    debug.assert(occurrences(messages(&d).as_slice(), "expected `u8`") == 0, "the error type is no mismatch against any annotation");
 }
 
 test fn failed_generic_arguments_bind_the_error_type() {
-    let (_, _, ty) = run("struct Pair<T> { a: T, b: T }\nfn pick<T>() -> u32 { return 0; }\nfn id<T>(x: T) -> T { return x; }\nfn mk<T>() -> Pair<T> { return mk(); }\nfn arr<T, const N: usize>() -> [T; N] { return arr(); }\nfn cst<const N: usize>() -> u8 { return 0; }\nfn f() -> u32 {\n    let a = pick::<Nope>();\n    let b = id::<Nope>(1);\n    let c = mk::<Nope>();\n    let d = arr::<u8, Nope>();\n    let e = cst::<Nope>();\n    let g = pick::<vec.Thing<u32>>;\n    return a;\n}\nfn main() {}\n");
-    let t = ty.as_slice();
-    debug.assert(decided(t), "a call or fn item whose generic argument does not lower takes the type its other arguments give");
-    debug.assert(test_kit.has(t, " -\n"), "a result that holds the param bound to the error type is of it");
+    let (d, _, ty) = run("struct Pair<T> { a: T, b: T }\nfn pick<T>() -> u32 { return 0; }\nfn id<T>(x: T) -> T { return x; }\nfn mk<T>() -> Pair<T> { return mk(); }\nfn arr<T, const N: usize>() -> [T; N] { return arr(); }\nfn cst<const N: usize>() -> u8 { return 0; }\nfn f(n: u32) {\n    let a: u8 = pick::<Nope>();\n    let b: u8 = id::<Nope>(n);\n    let c: u8 = mk::<Nope>();\n    let d = arr::<u8, Nope>();\n    let e: u16 = cst::<Nope>();\n    let g = pick::<vec.Thing<u32>>;\n}\nfn main() {}\n");
+    debug.assert(decided(ty.as_slice()), "a call or fn item whose generic argument does not lower is typed");
+    let m = messages(&d);
+    debug.assert(occurrences(m.as_slice(), "expected `u8`, found `u32`\n") == 1, "the call takes the type its other arguments give");
+    debug.assert(occurrences(m.as_slice(), "expected `u16`, found `u8`\n") == 1, "a const param bound to the error leaves the declared result");
+    debug.assert(occurrences(m.as_slice(), "expected `u8`") == 1, "a result that holds the param bound to the error type is of it: no mismatch");
 }
 
 test fn methods_through_types_and_variant_receivers() {
@@ -381,13 +386,21 @@ test fn methods_through_types_and_variant_receivers() {
     debug.assert(d.len() == 0, "no error");
     debug.assert(decided(ty.as_slice()), "a method named through its type is a fn value, a unit variant is a receiver");
     debug.assert(test_kit.has(ty.as_slice(), " fntype t"), "the method's fn type");
+    let (d2, _, _) = run("struct S { v: u32 }\nimpl S {\n    fn get(&self) -> u32 { return self.v; }\n}\nfn f() {\n    let m: fn(&S) -> u8 = S.get;\n}\nfn main() {}\n");
+    debug.assert(occurrences(messages(&d2).as_slice(), "expected `fn(&S) -> u8`, found `fn(&S) -> u32`") == 1, "the method value has the signature's fn type");
 }
 
 test fn calls_around_errors_are_typed() {
-    let (_, _, ty) = run("fn g(x: Nope) -> u32 { return 0; }\nfn h(x: u32) -> Nope { return x; }\nfn f(a: i32x4, n: u32) -> u32 {\n    let v = g(n);\n    let w = h(n);\n    let q = a.div_const::<7>(3);\n    fence_stream::<u8>();\n    return v;\n}\nfn main() {}\n");
-    let t = ty.as_slice();
-    debug.assert(decided(t), "a call whose parameter is of the error type has its return type, one whose return type is of it is of it");
-    debug.assert(test_kit.has(t, " -\n"), "a call of the error type, a built-in given generic arguments it does not take");
+    let (d, _, ty) = run("fn g(x: Nope) -> u32 { return 0; }\nfn h(x: u32) -> Nope { return x; }\nfn f(a: i32x4, n: u32) -> u32 {\n    let v: u8 = g(n);\n    let w: u8 = h(n);\n    let q: u8 = a.div_const::<7>(3);\n    fence_stream::<u8>();\n    return 0;\n}\nfn main() {}\n");
+    debug.assert(decided(ty.as_slice()), "a call whose parameter is of the error type has its return type, one whose return type is of it is of it");
+    let m = messages(&d);
+    debug.assert(occurrences(m.as_slice(), "expected `u8`, found `u32`\n") == 1, "the call of a param of the error type is `u32`; the others are of the error type");
+}
+
+test fn a_step_the_resolver_does_not_record_is_unknown() {
+    let (d, _, ty) = run("trait Tr {\n    fn mk() -> u32;\n}\nstruct S<T> { x: T }\nimpl Tr for S<u8> {\n    fn mk() -> u32 { return 80; }\n}\nimpl Tr for S<u16> {\n    fn mk() -> u32 { return 160; }\n}\nfn f() {\n    let a = S::<u8>.mk();\n    let b: u8 = S::<u16>.mk();\n}\nfn main() {}\n");
+    debug.assert(d.len() == 0, "a method two impls supply for different instances is no error");
+    debug.assert(test_kit.has(ty.as_slice(), " ?\n"), "the step is deferred, not the error type: the call stays unknown");
 }
 
 test fn types_after_errors_are_the_declared_ones() {
