@@ -326,19 +326,22 @@ fn main() -> i32 {
     let mut kd: Option<kinds.Kinds> = Option.None;
     let mut tc: Option<tc_rows.Typeck> = Option.None;
     let mut typing = vec.Vec::<u64>.new();
+    // the bytes and alignment of each type `kinds` laid out, for the call graph
+    let mut sizes = vec.Vec::<u64>.new();
+    let mut aligns = vec.Vec::<u64>.new();
     if sigs_ok {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, &fl, &md, &nm, order.as_slice());
         diag_kinds.const_drops(&mut d, &k, order.as_slice(), &sg, &ds, &nm, &lx, &set, &toks, &tree);
-        let (sizes, aligns) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+        let (sz, al) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+        sizes = sz;
+        aligns = al;
         kd = Option.Some(k);
         let x86 = target.alias.as_bytes()[0] == 120;
         let base = sigs.baseline(target.name.as_bytes());
         let mut c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
         c.fx.name_errors(&rows, &ds, &toks, &tree);
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
-        let cg = callgraph.build(&sg, &ds, &fl, &md, &toks, &tree, &c, sizes.as_slice(), aligns.as_slice(), x86);
-        recursion.check(&mut d, &cg, &ds, &md, &nm, &lx, &set, &toks);
         typing = holds.typing_errors(&c, &ds, &tree);
         tc = Option.Some(c);
     }
@@ -420,6 +423,9 @@ fn main() -> i32 {
             let st = stmts.build(&nm, &toks, &cut, &tree);
             let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
             let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
+            // the call graph reads the kinds of the bodies' types (drop glue)
+            let cg = callgraph.build(&sg, &ds, &fl, &md, &toks, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+            recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);
             let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
             let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
             undecided = diag_moved.moved_diags(&mut d, &src);

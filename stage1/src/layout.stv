@@ -206,6 +206,12 @@ impl Parts {
         self.v_n.as_mut_slice()[i] = (vhi - vlo) as% u32;
     }
 
+    // Whether the fields of t were made.
+    pub fn made(&self, t: u32) -> bool {
+        let i = t as usize;
+        return i < self.f_at.len() && self.f_at.as_slice()[i] != NONE;
+    }
+
     // The fields of t, all variants in order (made before).
     pub fn fields(&self, t: u32) -> &[u32] from self {
         let i = t as usize;

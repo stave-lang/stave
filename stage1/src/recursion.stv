@@ -4,12 +4,16 @@
 // A cycle is a strongly connected component with more than one node or a self-edge. Its answer
 // is the instance graph's when no node of it reaches an open node (its paths are all known) or is
 // reached from an entry (no path leaves the user nodes and comes back), and no entry reaches an
-// open node (else an unknown path may come back anywhere): then the component is the instance
-// graph's. E1402, one per component with a fn not declared `rec fn`: at the call that leaves its
+// open node whose unknown calls may reach any node (else an unknown path may come back
+// anywhere; a `narrow` glue's reach only entries): then the component is the instance graph's.
+// E1402, one per component with a fn not declared `rec fn`: at the call that leaves its
 // unmarked fn with the smallest path, the cycle listed from there along a shortest path (calls in
 // order, the first fn again last), a `call` label at each later call, an `unmarked` label at the
 // name of every other unmarked fn. A start whose path two fns share, two shortest cycles, or two
-// other unmarked fns of one path have an order this graph does not fix: no diagnostic.
+// other unmarked fns of one path have an order this graph does not fix: no diagnostic. A glue on
+// the cycle is listed as `drop of T`, its call at its own site; a glue whose site is not known
+// (`callgraph.SITE_UNKNOWN`) on it, or a call at such a site: no diagnostic. A component of glue
+// only (dropping a recursive value) needs no marker: it has no unmarked fn.
 //
 // E1411 (warning): a `rec fn` whose body was checked without an error, on no cycle, decided as
 // above. A cycle through a closure literal (E1409) needs the fn-value flow: not reported.
@@ -17,9 +21,11 @@ import callgraph;
 import decls;
 import diag;
 import diag_kinds;
+import diag_sigs;
 import intern;
 import lex;
 import modules;
+import sigs;
 import source;
 import text;
 import prims.col;
@@ -61,6 +67,8 @@ pub fn fn_path(out: &mut vec.Vec<u8>, ds: &decls.Decls, md: &modules.Modules, nm
 // reaches, the components.
 struct Cx {
     bad: vec.Vec<bool>,
+    // reaches an open node whose unknown calls may reach any node (not a `narrow` glue)
+    far: vec.Vec<bool>,
     from_entry: vec.Vec<bool>,
     comp: vec.Vec<u32>,
     // the members of component c: `m_lo[c]..m_lo[c + 1]` of `m_node` (ascending)
@@ -74,6 +82,11 @@ fn context(g: &callgraph.Graph) -> Cx {
     let to = g.to.as_slice();
     let (ilo, src) = callgraph.transpose(n, lo, to);
     let bad = callgraph.reach(n, ilo.as_slice(), src.as_slice(), g.open.as_slice());
+    let mut wide = col.filled(n, false);
+    for i in 0..n {
+        wide.as_mut_slice()[i] = g.open.as_slice()[i] && !g.narrow.as_slice()[i];
+    }
+    let far = callgraph.reach(n, ilo.as_slice(), src.as_slice(), wide.as_slice());
     let from_entry = callgraph.reach(n, lo, to, g.entry.as_slice());
     let (comp, count) = callgraph.sccs(n, lo, to);
     let mut m_lo = col.filled(count as usize + 1, 0u32);
@@ -96,7 +109,7 @@ fn context(g: &callgraph.Graph) -> Cx {
         let k = fill.as_slice()[c] + 1;
         fill.as_mut_slice()[c] = k;
     }
-    return Cx.{ bad: bad, from_entry: from_entry, comp: comp, m_lo: m_lo, m_node: m_node };
+    return Cx.{ bad: bad, far: far, from_entry: from_entry, comp: comp, m_lo: m_lo, m_node: m_node };
 }
 
 impl Cx {
@@ -213,20 +226,48 @@ pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) 
     return out;
 }
 
+// The names and spans the diagnostics are written with.
+view struct Names {
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    t: &lex.Tokens,
+}
+
+impl Names {
+    // The name of node v on a cycle: a fn's path, a glue's `drop of T`.
+    fn node(&self, out: &mut vec.Vec<u8>, g: &callgraph.Graph, v: u32) {
+        let ty = g.gty.as_slice()[v as usize];
+        if ty == NONE {
+            fn_path(out, self.ds, self.md, self.nm, g.decl.as_slice()[v as usize]);
+            return;
+        }
+        out.extend_from_slice(mem.str_bytes("drop of "));
+        // a type's text is cut past a length of its own (`display`), not of the cycle's text
+        let mut one = vec.Vec::<u8>.new();
+        diag_sigs.display(&mut one, self.sg, self.ds, self.nm, &[0u32, 0, 0, 0], ty);
+        out.extend_from_slice(one.as_slice());
+    }
+}
+
 // E1402 and E1411 of graph g into d.
-pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+    let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
     if !g.whole { return; }
     let n = g.nodes();
     let cx = context(g);
     for i in 0..n {
-        if g.entry.as_slice()[i] && cx.bad.as_slice()[i] { return; }
+        if g.entry.as_slice()[i] && cx.far.as_slice()[i] { return; }
     }
     let count = cx.m_lo.len() - 1;
     let mut buf = vec.Vec::<u8>.new();
     let mut sc = bfs(n);
     for c in 0..count {
         if !cx.cyclic(g, c) || !cx.decided(c) { continue; }
-        unmarked_cycle(d, g, &cx, c, ds, md, nm, lx, set, t, &mut buf, &mut sc);
+        unmarked_cycle(d, g, &cx, c, &nms, &mut buf, &mut sc);
     }
     for i in 0..n {
         let v = i as% u32;
@@ -241,16 +282,20 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md: &mod
     }
 }
 
-// E1402 for cycle component c, if it has an unmarked fn and its order is fixed.
-fn unmarked_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, buf: &mut vec.Vec<u8>, sc: &mut Bfs) {
+// E1402 for cycle component c, if it has an unmarked fn and its order and sites are fixed.
+fn unmarked_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, nms: &Names, buf: &mut vec.Vec<u8>, sc: &mut Bfs) {
+    let ds = nms.ds;
+    let md = nms.md;
+    let nm = nms.nm;
     let ms = cx.members(c);
     // the unmarked fns, their paths in `names` (ends in `ends`)
     let mut um = vec.Vec::<u32>.new();
     let mut names = vec.Vec::<u8>.new();
     let mut ends = vec.Vec::<u32>.new();
     for j in 0..ms.len() {
-        if g.decl.as_slice()[ms[j] as usize] == NONE { return; }
-        if is_rec(g, ds, ms[j]) { continue; }
+        // a closure or `spawn` body: E1409, not decided here
+        if g.decl.as_slice()[ms[j] as usize] == NONE && g.gty.as_slice()[ms[j] as usize] == NONE { return; }
+        if g.decl.as_slice()[ms[j] as usize] == NONE || is_rec(g, ds, ms[j]) { continue; }
         um.push(ms[j]);
         fn_path(&mut names, ds, md, nm, g.decl.as_slice()[ms[j] as usize]);
         ends.push(names.len() as% u32);
@@ -273,21 +318,28 @@ fn unmarked_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, ds
     if path.len() == 0 { return; }
     let who = name_at(nb, eb, best);
     let others = &os[1..os.len()];
-    buf.clear();
     let pl = path.len();
+    // the site of the call leaving each node of the cycle
+    let mut sites = vec.Vec::<u32>.with_capacity(pl);
+    for k in 0..pl {
+        let s = g.site_of(path.as_slice()[k], path.as_slice()[(k + 1) % pl]);
+        if s == NONE || s == callgraph.SITE_UNKNOWN { return; }
+        sites.push(s);
+    }
+    buf.clear();
     for k in 0..pl + 1 {
         if k > 0 { buf.extend_from_slice(mem.str_bytes(" -> ")); }
-        let v = path.as_slice()[k % pl];
-        fn_path(buf, ds, md, nm, g.decl.as_slice()[v as usize]);
+        nms.node(buf, g, path.as_slice()[k % pl]);
     }
-    let s0 = g.site_of(start, path.as_slice()[1 % pl]);
-    let (pf, ps, pz) = modules.tok_span(lx, set, t, s0);
+    let lx = nms.lx;
+    let set = nms.set;
+    let t = nms.t;
+    let (pf, ps, pz) = modules.tok_span(lx, set, t, sites.as_slice()[0]);
     d.begin(1402, "");
     d.arg("name", who);
     d.arg("cycle", buf.as_slice());
     for k in 1..pl {
-        let s = g.site_of(path.as_slice()[k], path.as_slice()[(k + 1) % pl]);
-        let (f, a, z) = modules.tok_span(lx, set, t, s);
+        let (f, a, z) = modules.tok_span(lx, set, t, sites.as_slice()[k]);
         d.role("call", f, a, z);
     }
     for j in 0..others.len() {
