@@ -4,12 +4,18 @@
 // site in source order, a closure's calls kept apart from its holder's, the forms that leave a
 // node open or the program undecided (a fn value, a generic fn, a constant condition, a body with
 // an error, a body that may pass stage0's byte limits, a long chain of parts, a generic type),
-// two shortest cycles, a call of a std generic over built-in types, and paths of 100000 nodes.
+// two shortest cycles, a call of a std generic over built-in types, and paths of 100000 nodes;
+// drop glue: a `Drop` impl on a cycle through its type's glue, edges that do not follow control
+// flow, the glue of parts, the glue's site (the first fn by declaration order, or not known),
+// std's `Drop` code over a user type (an open glue that reaches only entries), the glue of types
+// std's code holds (entries), and std `Drop` impls whose bounds have methods.
+import bkinds;
 import callgraph;
 import decls;
 import diag;
 import dump;
 import kinds;
+import modules;
 import recursion;
 import sigs;
 import tc_rows;
@@ -32,6 +38,8 @@ struct Run {
     o: test_kit.Out,
     g: callgraph.Graph,
     d: diag.Diags,
+    // per node: the name of the struct or enum a glue drops (NONE)
+    gname: vec.Vec<u32>,
 }
 
 // The program main_src (package `main`) over the stand-in std, through the body checker, the call
@@ -55,14 +63,54 @@ fn run_std(main_src: &str, extra: &str) -> Run {
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
-    let tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.toks, &o.tree, &tc, sizes.as_slice(), aligns.as_slice(), true);
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.toks, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let mut d = diag.Diags.new();
-    recursion.check(&mut d, &g, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
-    return Run.{ o: o, g: g, d: d };
+    recursion.check(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
+    let mut gname = vec.Vec::<u32>.new();
+    for n in 0..g.nodes() {
+        let t = g.gty.as_slice()[n];
+        let adt = t != NONE && sg.cx.tab.tag_of(t) == types.TK_ADT;
+        gname.push(if adt then o.ds.name.as_slice()[sg.cx.tab.a_of(t) as usize] else NONE);
+    }
+    return Run.{ o: o, g: g, d: d, gname: gname };
 }
 
 impl Run {
+    // The glue node of the struct or enum named name (NONE).
+    fn glue(&self, name: &str) -> u32 {
+        let s = self.o.sym(name);
+        for n in 0..self.g.nodes() {
+            if self.gname.as_slice()[n] == s { return n as% u32; }
+        }
+        return NONE;
+    }
+
+    // The offset of the site of glue node n (NONE: not known).
+    fn site(&self, n: u32) -> u32 {
+        let t = self.g.tok.as_slice()[n as usize];
+        if t == callgraph.SITE_UNKNOWN { return NONE; }
+        let (_, a, _) = modules.tok_span(&self.o.lx, &self.o.set, &self.o.toks, t);
+        return a;
+    }
+
+    // Whether node a has an edge to node b.
+    fn edge(&self, a: u32, b: u32) -> bool {
+        return a != NONE && b != NONE && self.g.site_of(a, b) != NONE;
+    }
+
+    // The start of role k of the first diagnostic of code c, NONE: none.
+    fn role(&self, c: u16, k: usize) -> u32 {
+        for i in 0..self.d.len() {
+            if self.d.code.as_slice()[i] != c { continue; }
+            let a = self.d.rel_lo.as_slice()[i] as usize + k;
+            if a >= self.d.rel_hi.as_slice()[i] as usize { return NONE; }
+            return self.d.rel_start.as_slice()[a];
+        }
+        return NONE;
+    }
+
     // The node of the fn or method named name (NONE).
     fn node(&self, name: &str) -> u32 {
         let s = self.o.sym(name);
@@ -297,6 +345,8 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
     let mut g = callgraph.Graph.{
         decl: vec.Vec::<u32>.new(),
         tok: vec.Vec::<u32>.new(),
+        gty: vec.Vec::<u32>.new(),
+        narrow: vec.Vec::<bool>.new(),
         open: vec.Vec::<bool>.new(),
         root: vec.Vec::<bool>.new(),
         entry: vec.Vec::<bool>.new(),
@@ -310,6 +360,8 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
     for i in 0..n {
         g.decl.push(i as% u32);
         g.tok.push(NONE);
+        g.gty.push(NONE);
+        g.narrow.push(false);
         g.open.push(false);
         g.root.push(true);
         g.entry.push(false);
@@ -390,4 +442,150 @@ test fn many_cycles() {
     s.push_str("fn main() { f0(3); }\n");
     let r = run(s.as_str());
     debug.assert(r.count(1402) == (n / 2) as usize, "50000 cycles of two: one E1402 each, each search costs what it reaches");
+}
+
+const REMAKE: &str = "struct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        if self.k > 0 {\n            let n = N.{ k: self.k - 1 };\n        }\n    }\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";
+
+const REMAKE_REC: &str = "struct N {\n    k: u64,\n}\nimpl Drop for N {\n    rec fn drop(&mut self) {\n        if self.k > 0 {\n            let n = N.{ k: self.k - 1 };\n        }\n    }\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";
+
+test fn drop_cycle() {
+    let r = run(REMAKE);
+    let m = r.messages(1402);
+    debug.assert(r.count(1402) == 1 && has(&m, "recursive call cycle `main.N.drop -> drop of N -> main.N.drop`: `main.N.drop` is not a `rec fn`"), "a `Drop` impl that makes a value of its type: a cycle through the type's glue");
+    debug.assert(r.primary(1402, "main.N.drop ->") == r.o.at(0, "n = N.{", 0), "the drop's site: the local's first token");
+    debug.assert(r.role(1402, 0) == r.o.at(0, "m = N.{", 0), "the glue's call: at the first token asking for it in the first fn by declaration order (`main` before the impl's `drop`)");
+    let n = r.glue("N");
+    debug.assert(r.edge(n, r.node("drop")) && !r.g.entry.as_slice()[n as usize], "a glue calls its type's `Drop` impl; a glue no std code may call is no entry");
+    let s = run(REMAKE_REC);
+    debug.assert(s.d.len() == 0, "the `drop` marked: no E1402, and on a cycle: no E1411");
+}
+
+const MOVED: &str = "struct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        if self.k == 7 {\n            let n = N.{ k: 0u64 };\n            take(n);\n            return;\n        }\n    }\n}\nfn take(n: N) {\n    let j = n.k;\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";
+
+test fn drops_do_not_follow_flow() {
+    let r = run(MOVED);
+    let m = r.messages(1402);
+    debug.assert(r.edge(r.node("drop"), r.glue("N")) && r.edge(r.node("take"), r.glue("N")), "a local moved out and a by-value param: each an edge to the glue");
+    debug.assert(r.count(1402) == 1 && has(&m, "recursive call cycle `main.N.drop -> drop of N -> main.N.drop`: `main.N.drop` is not a `rec fn`"), "the shortest cycle from the unmarked fn with the smallest path");
+    debug.assert(r.role(1402, 1) == r.o.at(0, "take(n: N)", 0), "the other unmarked fn of the component: labeled at its name");
+}
+
+const PARTS: &str = "struct N {\n    k: u64,\n}\nstruct W {\n    n: N,\n    j: u32,\n}\nenum E {\n    A(N),\n    B,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nfn parts(w: W, t: (u32, N), xs: [N; 2]) {\n}\nfn payload(e: E) {\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";
+
+test fn glue_parts() {
+    let r = run(PARTS);
+    let n = r.glue("N");
+    debug.assert(r.edge(r.glue("W"), n) && r.edge(r.glue("E"), n), "a struct's glue calls its fields' glue, an enum's its payloads'");
+    let mut into: u32 = 0;
+    for v in 0..r.g.nodes() {
+        if r.g.gty.as_slice()[v] != NONE && r.gname.as_slice()[v] == NONE && r.edge(v as% u32, n) { into = into + 1; }
+    }
+    debug.assert(into == 2, "a tuple's glue calls its elements', an array's its element's");
+    debug.assert(r.site(r.glue("W")) == r.o.at(0, "w: W", 0), "a glue asked for by a param: its site the param's first token");
+    debug.assert(r.site(n) == r.o.at(0, "m = N.{", 0), "`main` asks for N itself; `parts` only through its params' parts");
+}
+
+const FIRST: &str = "struct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let n = N.{ k: 0u64 };\n    }\n}\nfn zzz() {\n    let z = N.{ k: 9u64 };\n}\nfn main() {\n    zzz();\n    aaa();\n}\nfn aaa() {\n    let a = N.{ k: 8u64 };\n}\n";
+
+test fn glue_site_by_declaration_order() {
+    let r = run(FIRST);
+    debug.assert(r.count(1402) == 1 && r.role(1402, 0) == r.o.at(0, "a = N.{", 0), "the first fn asking for a glue is the first by stage0's decl ids (`aaa` before `zzz` here), not by source order");
+}
+
+const PARTS_ONLY: &str = "struct N {\n    k: u64,\n}\nenum E {\n    A(N),\n    B,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let e = E.B;\n    }\n}\nfn main() {\n    let e = E.B;\n}\n";
+
+const BIG_FIRST: &str = "fn aaa() {\n    let big: [u8; 300000000] = [0u8; 300000000];\n    let a = N.{ k: 8u64 };\n}\n";
+
+test fn glue_site_not_known() {
+    let r = run(PARTS_ONLY);
+    let n = r.glue("N");
+    debug.assert(n != NONE && r.g.tok.as_slice()[n as usize] == callgraph.SITE_UNKNOWN && r.count(1402) == 0, "a glue only another glue asks for: no known site, a cycle through it is not reported");
+    let mut src = string.String.new();
+    src.push_str(REMAKE);
+    src.push_str(BIG_FIRST);
+    let s = run(src.as_str());
+    let sn = s.glue("N");
+    debug.assert(sn != NONE && s.g.tok.as_slice()[sn as usize] == callgraph.SITE_UNKNOWN && s.count(1402) == 0, "the first fn asking for a glue may have an error stage0 reports (its byte limits): no known site");
+}
+
+const BAG: &str = "import std.core;\npub struct Bag<T> {\n    v: T,\n}\nimpl<T> core.Drop for Bag<T> {\n    fn drop(&mut self) {\n    }\n}\npub fn bag<T>(v: T) -> Bag<T> {\n    return Bag.{ v: v };\n}\n";
+
+const BAG_USE: &str = "import std.extra;\nstruct D {\n    k: u64,\n}\nimpl Drop for D {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nfn f(b: extra.Bag<D>, n: u32) {\n    if n == 0 { return; }\n    g(b, n - 1);\n}\nfn g(b: extra.Bag<D>, n: u32) {\n    f(b, n);\n}\nfn ping(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return pong(n - 1);\n}\nfn pong(n: u32) -> u32 {\n    return ping(n);\n}\nfn main() {\n    let b = extra.bag(D.{ k: 1u64 });\n    f(b, 3u32);\n    let p = ping(2u32);\n}\n";
+
+test fn std_drop_code() {
+    let r = run_std(BAG_USE, BAG);
+    let b = r.glue("Bag");
+    debug.assert(b != NONE && r.g.open.as_slice()[b as usize] && r.g.narrow.as_slice()[b as usize], "std's `Drop` impl over a user type that needs dropping: the glue is open, its unknown calls reach only glue");
+    debug.assert(r.g.entry.as_slice()[r.glue("D") as usize], "a type std's generic code holds: its glue is an entry");
+    let m = r.messages(1402);
+    debug.assert(r.count(1402) == 1 && has(&m, "recursive call cycle `main.ping -> main.pong -> main.ping`: `main.ping` is not a `rec fn`"), "fns reaching the open glue: not decided; an entry reaching only that glue leaves the rest decided");
+}
+
+const BAG_REMAKE: &str = "import std.extra;\nstruct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let n = N.{ k: 0u64 };\n    }\n}\nfn main() {\n    let b = extra.bag(N.{ k: 1u64 });\n}\n";
+
+test fn held_glue_entry() {
+    let r = run_std(BAG_REMAKE, BAG);
+    debug.assert(r.g.entry.as_slice()[r.glue("N") as usize] && r.count(1402) == 0, "a cycle through the glue of a type std's code may drop: reached from an entry, not reported");
+}
+
+test fn long_glue_cycle() {
+    // 300 types, each `drop` making the next: a cycle of 600 nodes, its text past 4096 bytes
+    let n: u32 = 300;
+    let mut s = string.String.new();
+    for k in 0..n {
+        let j = (k + 1) % n;
+        let line = f"struct T{k} \{\n    k: u64,\n\}\nimpl Drop for T{k} \{\n    fn drop(&mut self) \{\n        let x = T{j}.\{ k: self.k \};\n    \}\n\}\n";
+        s.push_str(line.as_str());
+    }
+    s.push_str("fn main() {\n    let t = T0.{ k: 1u64 };\n}\n");
+    let r = run(s.as_str());
+    let m = r.messages(1402);
+    debug.assert(r.count(1402) == 1 && test_kit.has(m.as_slice(), "-> drop of T299 -> main.T299.drop -> drop of T0 -> main.T0.drop`") && !test_kit.has(m.as_slice(), "drop of .."), "each glue's type is written whole: a type's text is cut by its own length, not the cycle's");
+}
+
+const TURBOFISH: &str = "import std.extra;\nfn main() {\n    let a = extra.bag::<u32>(1u32);\n    let b = extra.bag(2u64);\n}\n";
+
+test fn turbofish_site() {
+    let r = run_std(TURBOFISH, BAG);
+    let main = r.node("main");
+    let mut unknown: u32 = 0;
+    let mut known: u32 = 0;
+    for v in 0..r.g.nodes() {
+        if r.gname.as_slice()[v] != r.o.sym("Bag") || !r.edge(main, v as% u32) { continue; }
+        if r.g.site_of(main, v as% u32) == callgraph.SITE_UNKNOWN { unknown = unknown + 1; } else { known = known + 1; }
+    }
+    debug.assert(unknown == 1 && known == 1, "a call result after a turbofish: stage0's site is the name before it, not known here; without one, the token before the `(`");
+}
+
+const TWO_DROPS: &str = "struct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let n = N.{ k: 0u64 };\n    }\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";
+
+test fn two_drop_impls() {
+    let r = run(TWO_DROPS);
+    let n = r.glue("N");
+    debug.assert(n == NONE || r.g.open.as_slice()[n as usize], "two `Drop` impls name one type: which one the glue calls is not known, it is open");
+    debug.assert(r.count(1402) == 0, "no cycle through it is reported");
+}
+
+const HOOK: &str = "import std.core;\npub trait Hook {\n    fn hook(&self);\n}\npub struct Bag<T> {\n    v: T,\n}\nimpl<T: Hook> core.Drop for Bag<T> {\n    fn drop(&mut self) {\n        self.v.hook();\n    }\n}\n";
+
+test fn std_drop_bounds() {
+    let r = run_std(STALE, HOOK);
+    debug.assert(!r.g.whole && r.g.why == callgraph.W_STD && r.d.len() == 0, "a std `Drop` impl bounded by a trait with methods may call user code: no answer");
+    let s = run_std(STALE, BAG);
+    debug.assert(s.g.whole && s.count(1411) == 1, "bounds without methods: answered");
+}
+
+const POISON_FIRST: &str = "struct Bad {\n    x: Nope,\n}\nstruct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let n = N.{ k: 0u64 };\n    }\n}\nfn aaa(b: Bad) {\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";
+
+const POISON_LAST: &str = "struct Bad {\n    x: Nope,\n}\nstruct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let n = N.{ k: 0u64 };\n    }\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\nfn zz(b: Bad) {\n}\n";
+
+test fn drop_of_unknown_kinds() {
+    let r = run(POISON_FIRST);
+    // decls of one module are ordered by their names' ids, which rank by hash
+    debug.assert(r.node("aaa") < r.node("main"), "`aaa` is before `main` in decl order");
+    debug.assert(r.g.open.as_slice()[r.node("aaa") as usize], "a body that may drop a type whose kinds are not known: open");
+    debug.assert(r.count(1402) == 0, "a glue first asked for after it: its site is not known, no diagnostic");
+    let s = run(POISON_LAST);
+    debug.assert(s.node("main") < s.node("zz"), "`zz` is after `main` in decl order");
+    debug.assert(s.count(1402) == 1, "a glue first asked for before it: its site is known");
 }
