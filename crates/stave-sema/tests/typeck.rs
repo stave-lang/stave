@@ -214,6 +214,31 @@ fn failed_step_in_a_value_path_is_only_e0101() {
     assert_eq!(codes, ["E0101"; 11], "{d:?}");
 }
 
+/// A built-in type name alone is no value (E0201), also `vec`, `mask`, and `never`, which name no
+/// type of their own; in an f-string hole too. A step after those three is the resolver's E0101.
+#[test]
+fn built_in_type_name_as_a_value_is_e0201() {
+    let (p, tc) = mem("fn take(x: u32) -> u32 { return x; }\n\
+         fn main() -> i32 {\n\
+         \x20   let a = u32;\n\
+         \x20   let b = vec;\n\
+         \x20   let c = mask;\n\
+         \x20   let d = never;\n\
+         \x20   let e = take(vec);\n\
+         \x20   let f = f\"{vec}\";\n\
+         \x20   let g = f\"{mask}\";\n\
+         \x20   let h = f\"{u32}\";\n\
+         \x20   let i = never.x;\n\
+         \x20   return 0;\n\
+         }\n");
+    let d = describe(&p, &tc);
+    let mut codes: Vec<&str> = tc.all_diagnostics(&p).iter().map(|d| d.code()).collect();
+    codes.sort_unstable();
+    let mut want = vec!["E0101"];
+    want.extend(["E0201"; 8]);
+    assert_eq!(codes, want, "{d:?}");
+}
+
 /// A pattern path step after a scalar, vector, or mask type is looked up as in an expression: a
 /// name the type lacks is E0208 at the step (never a body that fails without a diagnostic); a
 /// built-in the type has, or a type with no step, is no pattern (E0201).

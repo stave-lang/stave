@@ -1103,6 +1103,11 @@ impl tc_rows.Typeck {
             // no decl, local, generic param, built-in type, or built-in fn takes the name: the
             // resolver's E0101 / E0103, a value of the error type
             let s = nm.tok_str.as_slice()[first_tok(tree, r) as usize];
+            if tree.kids.row(r).len() == 0 && s != NONE && ds.is_prim.as_slice()[s as usize] && !sg.cx.uses.unresolved(self.it, n) {
+                // a built-in type name alone is no value (E0201), whatever it names
+                self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
+                return ERR;
+            }
             let bare = tree.kids.row(r).len() == 0 && s != NONE && !ds.is_prim.as_slice()[s as usize] && ds.builtin.as_slice()[s as usize] == 0;
             return if bare then ERR else UNK;
         }

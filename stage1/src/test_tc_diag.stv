@@ -453,6 +453,13 @@ test fn pattern_step_after_a_built_in_type() {
     debug.assert(occurrences(ms, "is not a value\n") == 2, "a built-in the type has, or no step, is no pattern");
 }
 
+test fn built_in_type_name_as_a_value() {
+    let (d, _) = check("fn take(x: u32) -> u32 {\n    return x;\n}\nfn main() {\n    let a = u32;\n    let b = f32x4;\n    let c = vec;\n    let e = mask;\n    let f = never;\n    let g = take(vec);\n}\n");
+    let m = messages(&d);
+    debug.assert(d.len() == 6, "one report per name");
+    debug.assert(occurrences(m.as_slice(), "is not a value\n") == 6, "a type name alone is no value");
+}
+
 // The number of times needle occurs in hay.
 fn occurrences(hay: &[u8], needle: &str) -> u32 {
     let n = mem.str_bytes(needle);

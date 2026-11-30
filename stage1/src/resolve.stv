@@ -1370,11 +1370,11 @@ fn follow(v: &UseV, bnode: &[u32], ds: &decls.Decls, md: &modules.Modules, nm: &
     }
 }
 
-// The built-in `vec` and `mask` (the generic spellings, always an error as types) have no
-// members, so a step after one finds nothing whatever it is.
+// The built-in `vec`, `mask` (the generic spellings, always an error as types), and `never` have
+// no members, so a step after one finds nothing whatever it is.
 fn memberless(nm: &intern.Interned, hs: u32) -> bool {
     let t = nm.tab.text(hs as usize);
-    return t.eq(mem.str_bytes("vec")) || t.eq(mem.str_bytes("mask"));
+    return t.eq(mem.str_bytes("vec")) || t.eq(mem.str_bytes("mask")) || t.eq(mem.str_bytes("never"));
 }
 
 // Whether step s after the built-in type head hs, in module m, can only mean an item of

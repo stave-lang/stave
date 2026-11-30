@@ -238,10 +238,10 @@ pub(crate) struct Tables<'a> {
     pub variant_names: &'a FxHashMap<Sym, Vec<DeclId>>,
 }
 
-/// The built-in `vec` and `mask` (the generic spellings, always an error as types) have no
-/// members, so a step after one finds nothing whatever it is.
+/// The built-in `vec`, `mask` (the generic spellings, always an error as types), and `never` have
+/// no members, so a step after one finds nothing whatever it is.
 fn base_has_no_members(base: Res) -> bool {
-    matches!(base, Res::Prim(Prim::VecGeneric | Prim::MaskGeneric))
+    matches!(base, Res::Prim(Prim::VecGeneric | Prim::MaskGeneric | Prim::Never))
 }
 
 impl Tables<'_> {

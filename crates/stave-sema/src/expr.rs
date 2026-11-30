@@ -1726,7 +1726,9 @@ impl<'a> Ck<'a> {
                     self.gate_width(icx.tok_span(tok), t);
                     St::TypeVal(t)
                 }
-                _ => St::Err,
+                // `vec`, `mask`, and `never` name no type here: used as a value they are a type
+                // name like any other (E0201), and a step after them is the resolver's E0101
+                Prim::VecGeneric | Prim::MaskGeneric | Prim::Never => St::TypeVal(ids::ERROR),
             },
             Res::Builtin(b) => {
                 if b == Builtin::FenceStream {

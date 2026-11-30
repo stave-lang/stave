@@ -1,0 +1,44 @@
+//~ CHECK-ONLY
+// A built-in type name alone is no value (E0201 `not-value`): scalars, vector and mask types
+// like `vec`, `mask`, and `never`, which name no type of their own. A step after the last three
+// has no member to find (E0101 at the step).
+fn take(x: u32) -> u32 {
+    return x;
+}
+
+fn integer() -> u32 {
+    let a = u32; //~ ERROR E0201
+    return 0;
+}
+
+fn vector() -> u32 {
+    let a = f32x4; //~ ERROR E0201
+    let b = mask32x4; //~ ERROR E0201
+    return 0;
+}
+
+fn generic_spellings() -> u32 {
+    let a = vec; //~ ERROR E0201
+    let b = mask; //~ ERROR E0201
+    let c = never; //~ ERROR E0201
+    return 0;
+}
+
+fn as_argument() -> u32 {
+    return take(vec); //~ ERROR E0201
+}
+
+fn as_statement() -> u32 {
+    mask; //~ ERROR E0201
+    return 0;
+}
+
+fn step() -> u32 {
+    let a = never.x; //~ ERROR E0101
+    let b = vec.x; //~ ERROR E0101
+    return 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}
