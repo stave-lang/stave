@@ -67,7 +67,9 @@
 #
 # The recursion check's codes (S1_SOME: E1402 E1409 E1411) stage1 reports only where its call
 # graph over source items decides them (stage1 `recursion`): each such line of stage1 must be one
-# of stage0's lines; stage0's lines it lacks are counted. A ratchet, moved only toward
+# of stage0's lines, and stage1's lines keep stage0's order and count among the lines compared
+# (those lines of stage0 stage1 has are kept, as the plain E0208 lines); stage0's lines it lacks
+# are counted. A ratchet, moved only toward
 # completion: at least REC_MATCH_MIN of stage0's lines of those codes, over the corpus, are
 # stage1's too. When stage1 decides every one, they move to S1_CODES.
 #
@@ -104,7 +106,7 @@ MIR_UNKNOWN_PPM=400
 MIR_RUNS_UNKNOWN_PPM=0
 E0502_UNDECIDED_MAX=9
 REC_MATCH_MIN=5
-S1_SOME='"code":"E14(02|09|11)"'
+S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0502|E0514|E0515|E0520|E0521|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type, or with a const pattern of a type the evaluator gives no value (`char`,
@@ -347,16 +349,17 @@ if [ "${1:-}" = "--one" ]; then
     sigs="$(wc -l < "$d/0/sigs.txt") $(wc -l < "$d/0/kinds.txt")"
     plain='^{"kind":"diagnostic","code":"E0208","severity":"error","message":"no method or field `'
     grep "$plain" "$d/1/diags.txt" > "$d/1/diags.plain" || true
-    # stage0's lines of stage1's codes and shapes, and its plain E0208 lines stage1 also has, in
-    # stage0's order and count
+    grep -E "$S1_SOME" "$d/1/diags.txt" > "$d/1/diags.rec" || true
+    # stage0's lines of stage1's codes and shapes, and its plain E0208 and recursion lines stage1
+    # also has, in stage0's order and count
     { grep -nE "^\{\"kind\":\"diagnostic\",(\"code\":\"(($S1_CODES)\"|E0005\",\"severity\":\"error\",\"message\":\"(brackets|expression))|$S1_SHAPES)" "$d/0/diags.txt" | grep -vE "$LATER" || true
       grep -nxFf "$d/1/diags.plain" "$d/0/diags.txt" || true
+      grep -nxFf "$d/1/diags.rec" "$d/0/diags.txt" || true
     } | sort -t: -k1,1n | cut -d: -f2- > "$d/0/diags.all"
     undecided "$d/0/diags.all" "$d/1/diags.undecided" "$d/e0502.count" > "$d/0/diags.in"
     priv='^{"kind":"diagnostic","code":"E0106"'
     grep -v "$priv" "$d/0/diags.in" > "$d/0/diags.rest" || true
-    grep -v "$priv" "$d/1/diags.txt" | grep -vE "$S1_SOME" > "$d/1/diags.rest" || true
-    grep -E "$S1_SOME" "$d/1/diags.txt" > "$d/1/diags.rec" || true
+    grep -v "$priv" "$d/1/diags.txt" > "$d/1/diags.rest" || true
     rec_extra=$(grep -cvxFf "$d/0/diags.txt" "$d/1/diags.rec" || true)
     rec_ours=$(wc -l < "$d/1/diags.rec")
     rec_all=$(grep -cE "$S1_SOME" "$d/0/diags.txt" || true)
@@ -366,12 +369,12 @@ if [ "${1:-}" = "--one" ]; then
     extra=$(grep -cvxFf "$d/0/diags.priv" "$d/1/diags.priv" || true)
     ours=$(wc -l < "$d/1/diags.txt")
     all=$(wc -l < "$d/0/diags.txt")
-    if ! cmp -s "$d/0/diags.rest" "$d/1/diags.rest"; then
+    if [ "$rec_extra" -gt 0 ]; then
+      echo "DIFF diags recursion of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.rec" | head -1 | head -c 300))"
+    elif ! cmp -s "$d/0/diags.rest" "$d/1/diags.rest"; then
       echo "DIFF diags $root $* (first: $(cmp "$d/0/diags.rest" "$d/1/diags.rest" 2>&1 | head -1))"
     elif [ "$extra" -gt 0 ]; then
       echo "DIFF diags E0106 of stage1 not among stage0's: $root $*"
-    elif [ "$rec_extra" -gt 0 ]; then
-      echo "DIFF diags recursion of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.rec" | head -1 | head -c 300))"
     elif [ "$s1" != "$([ "$errs" -gt 0 ] && echo 1 || echo 0)" ]; then
       echo "FAIL stage1 exit $s1 with $errs errors: $root $*"
     elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
