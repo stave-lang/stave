@@ -1252,3 +1252,44 @@ fn generic_param_indices_are_kept_whole() {
     // A truncated index moves the error from `alias` to the call in `main`.
     assert_eq!(found, [("E0201".to_string(), 1)], "only `alias` returns a `T65535` as a `U`");
 }
+
+/// An f-string hole names a value: a local, a const generic param, a const through its module.
+/// A variant, a fn item, or a method path is E0006 at the hole, braces included, as a hole the
+/// lexer rejects; a type is not a value (E0201), as in an expression.
+#[test]
+fn fstring_holes_name_values_only() {
+    let src = "import std.fmt;\n\
+         import std.io;\n\
+         enum Dir { Up, Down }\n\
+         impl Display for Dir { fn fmt<W: Write>(&self, w: &mut W) { w.write_str(\"d\"); } }\n\
+         struct S {}\n\
+         impl S { fn m() -> u32 { return 1; } }\n\
+         fn g() -> u32 { return 2; }\n\
+         fn h<const N: usize>() { io.print(f\"{N}{fmt.TEXT_CAP}\"); }\n\
+         fn main() -> i32 {\n\
+         let d = Dir.Down;\n\
+         io.print(f\"{d}{Dir.Up}{g}{S.m}\");\n\
+         io.print(f\"{Dir}\");\n\
+         return 0;\n\
+         }\n";
+    let (_, tc) = mem(src);
+    let errs: Vec<&stave_diag::Diagnostic> =
+        tc.diagnostics.iter().filter(|d| d.severity() == stave_diag::Severity::Error).collect();
+    let mut found: Vec<(&str, &str)> = errs
+        .iter()
+        .map(|d| {
+            let at = d.primary().map_or("", |s| &src[s.offset as usize..(s.offset + s.len) as usize]);
+            (d.code(), at)
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [("E0006", "{Dir.Up}"), ("E0006", "{S.m}"), ("E0006", "{g}"), ("E0201", "f\"{Dir}\"")],
+        "{errs:#?}"
+    );
+    assert!(
+        errs.iter().any(|d| d.message() == "f-string hole `{Dir.Up}` is not a name or field path"),
+        "{errs:#?}"
+    );
+}
