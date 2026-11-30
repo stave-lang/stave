@@ -308,7 +308,7 @@ impl tc_rows.Typeck {
             let fl = sg.sflags.as_slice()[ci];
             if (fl & sigs.SF_UNSAFE != 0 || ds.flags.as_slice()[ci] & decls.F_EXTERN_IMPORT != 0) && !inside(ua, ub, tok) { return true; }
             let value = k == tc_facts.T_FN && tk(t, tok) != terminals.T_L_PAREN;
-            if value && (fl & (sigs.SF_UNSAFE | sigs.SF_ABI_C) != 0 || sg.pfrom.row(ci).len() > 0 || in_thread(ds, sg, c)) { return true; }
+            if value && (fl & (sigs.SF_UNSAFE | sigs.SF_ABI_C) != 0 || sg.pfrom.row(ci).len() > 0 || in_thread(sg, c)) { return true; }
             if fl & sigs.SF_VARIADIC != 0 { return true; }
             if sg.feats.as_slice()[ci] & ~self.proven != 0 { return true; }
             let p = ds.parent.as_slice()[ci];
@@ -483,10 +483,9 @@ fn inside(ua: &[u32], ub: &[u32], a: u32) -> bool {
     return false;
 }
 
-// Whether fn decl c is one of std's thread fns (`thread.join`, `par_for`, `par_for_mut`), never
-// a fn value: a fn of std with a fn-typed param.
-fn in_thread(ds: &decls.Decls, sg: &sigs.Sigs, c: u32) -> bool {
-    let _ = ds;
+// Whether fn decl c has a fn-typed param: every one of std's thread fns (`thread.join`,
+// `par_for`, `par_for_mut`), which are never fn values, has one.
+fn in_thread(sg: &sigs.Sigs, c: u32) -> bool {
     let ps = sg.params.row(c as usize);
     for j in 0..ps.len() {
         if ps[j] != NONE && ps[j] != ERR && sg.cx.tab.tag_of(ps[j]) == types.TK_FN { return true; }
