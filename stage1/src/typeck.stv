@@ -955,9 +955,12 @@ impl tc_rows.Typeck {
 
     // E0207 case `never` at `return` row r when the innermost body returns `never` and the
     // `return` is reached: no statement before it in an enclosing block of that body ends the
-    // path (not reported when that is not known).
+    // path. Where that or the return type is not known, nothing is reported and the body's error
+    // state is unknown (`stage0_only`).
     fn never_return(&mut self, t: &lex.Tokens, tree: &ast.Ast, r: usize) {
-        if self.rets.len() == 0 || self.rets.as_slice()[self.rets.len() - 1] != self.t_never { return; }
+        if self.rets.len() == 0 { return; }
+        let ret = self.rets.as_slice()[self.rets.len() - 1];
+        if ret != self.t_never && ret != UNK { return; }
         let mut dead = tc_rows.DV_NO;
         let mut j = self.st_row.len();
         while j > 0 {
@@ -967,16 +970,27 @@ impl tc_rows.Typeck {
             if pk == K_BLOCK { dead = tc_rows.dv_or(dead, self.dv_at(p)); }
             if pk == K_FN_DECL || (pk == K_PRIMARY && tk(t, first_tok(tree, p)) == terminals.T_KW_FN) { break; }
         }
-        if dead != tc_rows.DV_NO { return; }
+        if dead == tc_rows.DV_YES { return; }
+        if dead == tc_rows.DV_UNK || ret == UNK {
+            self.stage0_only();
+            return;
+        }
         let at = first_tok(tree, r);
         self.report_span(207, tc_rows.C_NEVER_RETURN, at, at, NONE, NONE, NONE, NONE);
     }
 
     // E0207 at the `}` of body block b (NONE: none) of a fn or closure returning ret when its end
     // is reached (case `never` for a `-> never` one); a `()` body ends in an implicit `return;`.
+    // Where whether the end is reached or the return type is not known, nothing is reported and
+    // the body's error state is unknown (`stage0_only`).
     fn body_end(&mut self, tree: &ast.Ast, b: u32, ret: u32) {
-        if b == NONE || ret == self.t_unit || ret == ERR || ret == UNK || ret == NONE { return; }
-        if self.dv_at(b as usize) != tc_rows.DV_NO { return; }
+        if b == NONE || ret == self.t_unit || ret == ERR || ret == NONE { return; }
+        let v = self.dv_at(b as usize);
+        if v == tc_rows.DV_YES { return; }
+        if v == tc_rows.DV_UNK || ret == UNK {
+            self.stage0_only();
+            return;
+        }
         let close = tree.tok_end.as_slice()[b as usize] - 1;
         let case = if ret == self.t_never then tc_rows.C_NEVER_END else 0u8;
         self.report_span(207, case, close, close, NONE, ret, NONE, NONE);

@@ -191,11 +191,13 @@ const SILENT: &str = "fn ends(c: bool) -> u32 {\n    if c {\n        return 1;\n
 test fn silent_forms() {
     let (o, _, tc) = check(SILENT);
     let fx = &tc.fx;
-    let names = ["ends", "left", "far", "alone", "rep", "raw", "bad_bound"];
+    let names = ["left", "far", "alone", "rep", "raw", "bad_bound"];
     for i in 0..names.len() {
         let d = item(&o, names[i]) as usize;
         debug.assert(fx.body.as_slice()[d] & tc_facts.B_ERROR_UNK != 0, "a form where stage0 may report: error state unknown");
     }
+    let ends = item(&o, "ends") as usize;
+    debug.assert(fx.body.as_slice()[ends] == tc_facts.B_CHECKED | tc_facts.B_ERROR, "an end that is reached: the checker's E0207, an error, not an unknown state");
     let clean = ["all", "spin", "arms", "near", "inside", "raw_ok", "ok_bound"];
     for i in 0..clean.len() {
         let d = item(&o, clean[i]) as usize;

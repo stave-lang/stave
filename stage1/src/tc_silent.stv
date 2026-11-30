@@ -7,12 +7,8 @@
 //   evaluator);
 // - a `kernel` or `dispatch` fn, a `test fn` with params (E0214 and the rules of those forms);
 // - a `requires` / `ensures` clause (E0211, E0212, E0213);
-// - E0207: a fn whose return type is not `()` and whose block does not surely end every path,
-//   or a `-> never` fn with a `return`; a block surely ends every path when one of its statements
-//   does: `return`, `break`, `continue`, an expression statement of type `never`, a `loop` no
-//   `break` leaves, an `if` with an `else` whose blocks all do, a `match` whose arms all do,
-//   an `unsafe`, `strict`, `emulate`, `scope`, or plain block that does (stage0's `diverges`
-//   says so in each of these, and in more);
+// - E0207: a body end or a `return` of a `-> never` body where the checker's path rule leaves
+//   unknown whether the path ends (`typeck.body_end`, `never_return`, marked there);
 // - E0210: an expression statement without assignment whose type is not `()` or `never`;
 // - E0801 / E0808: a `spawn` with no `scope` around it in its fn, closure, or `spawn` body;
 // - E0219, E0503, E0601: a `for` loop of no decided kind, a chunk loop without a tail clause,
@@ -53,7 +49,6 @@ import tc_traits;
 import consteval;
 import ir.types;
 import ir.umap;
-import prims.col;
 import std.vec;
 
 const NONE: u32 = tc_rows.NONE;
@@ -65,12 +60,10 @@ const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
 const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
 const K_FN_DECL: u8 = node_kinds.KIND_FN_DECL;
 const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
-const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
 const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
 const K_SHIFT: u8 = node_kinds.KIND_SHIFT;
 const K_STMT: u8 = node_kinds.KIND_STMT;
-const K_STMT_ARM: u8 = node_kinds.KIND_STMT_ARM;
 const K_TAIL_CLAUSE: u8 = node_kinds.KIND_TAIL_CLAUSE;
 const K_UNARY: u8 = node_kinds.KIND_UNARY;
 const K_TYPE: u8 = node_kinds.KIND_TYPE;
@@ -120,21 +113,11 @@ impl tc_rows.Typeck {
         let blk = consteval.child(tree, base, g, K_BLOCK);
         let (blo, bhi) = if blk == NONE then (0u32, 0u32) else (tree.tok.as_slice()[blk as usize], tree.tok_end.as_slice()[blk as usize]);
         if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 || (fl & decls.F_TEST != 0 && (sg.params.row(d as usize).len() > 0 || sg.feats.as_slice()[d as usize] != 0)) { return true; }
-        let mut div = col.filled(g + 1 - lo, false);
-        // per `loop`: a `break` of its own (one whose innermost loop it is)
-        let mut brk = col.filled(g + 1 - lo, false);
-        for r in lo..g + 1 {
-            if consteval.kind(tree, r) != K_STMT || tk(t, tree.tok.as_slice()[r]) != terminals.T_KW_BREAK { continue; }
-            let l = own_loop(sg, t, tree, r);
-            if l != NONE && l as usize >= lo && l as usize <= g { brk.as_mut_slice()[l as usize - lo] = true; }
-        }
-        let mut has_return = false;
         let mut hit = false;
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
             let a = tree.tok.as_slice()[r];
             let ks = tree.kids.row(r);
-            let mut dv = false;
             if k == K_REQUIRES || k == K_ENSURES { return true; }
             if simd_ty(tab, self.nty.as_slice()[r]) || simd_ty(tab, self.loc.as_slice()[r]) { return true; }
             if (k == K_FROM || k == K_PARAM_FROM || k == K_FEATURE) && a >= blo && a < bhi { return true; }
@@ -146,50 +129,13 @@ impl tc_rows.Typeck {
                 let e = base + ks[ks.len() - 1] as usize;
                 let v = self.nty.as_slice()[e];
                 if ks.len() == 1 && v != self.t_unit && v != self.t_never { return true; }
-                dv = v == self.t_never;
                 if ks.len() == 3 {
                     let op = tk(t, tree.tok.as_slice()[base + ks[1] as usize]);
                     let lt = self.nty.as_slice()[base + ks[0] as usize];
                     if (op == terminals.T_LT_LT_EQ || op == terminals.T_GT_GT_EQ) && self.big_shift(tab, set, t, cut, tree, base, lt, e) { return true; }
                 }
-            } else if k == K_STMT {
-                let kw = tk(t, a);
-                if kw == terminals.T_KW_RETURN { has_return = true; }
-                if kw == terminals.T_KW_RETURN || kw == terminals.T_KW_BREAK || kw == terminals.T_KW_CONTINUE {
-                    dv = true;
-                } else if kw == terminals.T_KW_LOOP {
-                    dv = !brk.as_slice()[r - lo];
-                } else if kw == terminals.T_KW_MATCH {
-                    let mut arms: u32 = 0;
-                    dv = true;
-                    for j in 0..ks.len() {
-                        let c = base + ks[j] as usize;
-                        if consteval.kind(tree, c) != K_STMT_ARM { continue; }
-                        arms = arms + 1;
-                        if !div.as_slice()[c - lo] { dv = false; }
-                    }
-                    dv = dv && arms > 0;
-                } else if kw == terminals.T_KW_SPAWN {
-                    if !in_scope(sg, t, tree, r) { return true; }
-                } else if kw != terminals.T_KW_LET && kw != terminals.T_KW_WHILE {
-                    // `if`, an expression statement, a block of any kind: its first kid's
-                    for j in 0..ks.len() {
-                        let c = base + ks[j] as usize;
-                        let ck = consteval.kind(tree, c);
-                        if ck == K_IF_STMT || ck == K_EXPR_STMT || ck == K_BLOCK {
-                            dv = div.as_slice()[c - lo];
-                            break;
-                        }
-                    }
-                }
-            } else if k == K_IF_STMT {
-                dv = ks.len() == 3 && div.as_slice()[base + ks[1] as usize - lo] && div.as_slice()[base + ks[2] as usize - lo];
-            } else if k == K_STMT_ARM {
-                dv = div.as_slice()[base + ks[ks.len() - 1] as usize - lo];
-            } else if k == K_BLOCK {
-                for j in 0..ks.len() {
-                    if div.as_slice()[base + ks[j] as usize - lo] { dv = true; }
-                }
+            } else if k == K_STMT && tk(t, a) == terminals.T_KW_SPAWN {
+                if !in_scope(sg, t, tree, r) { return true; }
             } else if k == K_FOR_STMT {
                 if self.silent_for(tab, tree, base, r) { return true; }
             } else if k == K_SHIFT {
@@ -205,14 +151,8 @@ impl tc_rows.Typeck {
                     hit = true;
                 }
             }
-            div.as_mut_slice()[r - lo] = dv;
         }
-        if hit { return true; }
-        let ret = sg.cx.ty.as_slice()[d as usize];
-        if ret == self.t_never && has_return { return true; }
-        if ret == self.t_unit || ret == ERR { return false; }
-        let b = consteval.child(tree, base, g, K_BLOCK);
-        return b == NONE || !div.as_slice()[b as usize - lo];
+        return hit;
     }
 
     // `for` row r: no kind decided, or a chunk loop stage0 may refuse.
