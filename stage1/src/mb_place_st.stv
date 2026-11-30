@@ -1,0 +1,86 @@
+// The scratch of the places of the MIR builder (`mb_place`), one body at a time.
+import generated.terminals;
+import prims.col;
+import std.vec;
+
+pub struct PlaceSt {
+    // per projection row of the body: the type of the place after it
+    pub jty: vec.Vec<u32>,
+    // the temporaries that hold what the places being evaluated read (`hold_resolved`), until
+    // their release
+    pub holds: vec.Vec<u32>,
+    // the words of the chains being built, `mb_place.CW` per chain frame
+    pub cs: vec.Vec<u32>,
+    // per token kind: an expression made of such tokens only reads (`may_write`)
+    pub reads: vec.Vec<bool>,
+}
+
+pub fn new() -> PlaceSt {
+    let mut reads = col.filled(256, false);
+    // `,` and `;` occur in an expression only in array literals and generic arguments; `(`,
+    // `{`, and every keyword but the ones here are not read-only
+    let ro = [
+        terminals.T_IDENT,
+        terminals.T_KW_SELF,
+        terminals.T_KW_SELF_TYPE,
+        terminals.T_INT_LIT,
+        terminals.T_FLOAT_LIT,
+        terminals.T_CHAR_LIT,
+        terminals.T_STR_LIT,
+        terminals.T_FMT_LIT,
+        terminals.T_KW_TRUE,
+        terminals.T_KW_FALSE,
+        terminals.T_DOT,
+        terminals.T_COLON_COLON,
+        terminals.T_L_BRACKET,
+        terminals.T_R_BRACKET,
+        terminals.T_COMMA,
+        terminals.T_SEMI,
+        terminals.T_DOT_DOT,
+        terminals.T_DOT_DOT_EQ,
+        terminals.T_AMP,
+        terminals.T_AMP_AMP,
+        terminals.T_PIPE_PIPE,
+        terminals.T_BANG,
+        terminals.T_TILDE,
+        terminals.T_STAR,
+        terminals.T_STAR_PERCENT,
+        terminals.T_STAR_PIPE,
+        terminals.T_PLUS,
+        terminals.T_PLUS_PERCENT,
+        terminals.T_PLUS_PIPE,
+        terminals.T_MINUS,
+        terminals.T_MINUS_PERCENT,
+        terminals.T_MINUS_PIPE,
+        terminals.T_SLASH,
+        terminals.T_PERCENT,
+        terminals.T_CARET,
+        terminals.T_PIPE,
+        terminals.T_LT_LT,
+        terminals.T_LT_LT_PERCENT,
+        terminals.T_GT_GT,
+        terminals.T_EQ_EQ,
+        terminals.T_BANG_EQ,
+        terminals.T_LT,
+        terminals.T_LT_EQ,
+        terminals.T_GT,
+        terminals.T_GT_EQ,
+        terminals.T_KW_AS,
+        terminals.T_AS_PERCENT,
+        terminals.T_AS_PIPE,
+        terminals.T_AS_TILDE,
+        terminals.T_AS_QUESTION,
+    ];
+    for i in 0..ro.len() {
+        reads.as_mut_slice()[ro[i] as usize] = true;
+    }
+    return PlaceSt.{ jty: vec.Vec::<u32>.new(), holds: vec.Vec::<u32>.new(), cs: vec.Vec::<u32>.new(), reads: reads };
+}
+
+impl PlaceSt {
+    pub fn reset(&mut self) {
+        self.jty.clear();
+        self.holds.clear();
+        self.cs.clear();
+    }
+}

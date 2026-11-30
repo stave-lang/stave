@@ -14,6 +14,8 @@
 // dump whose signatures need a const form stage1 does not evaluate yet is not written; one line
 // on stderr says so. Exit codes: 0 done,
 // 1 diagnostics, 2 usage, 3 internal error (a diagnostic the registry cannot build).
+import bkinds;
+import captures;
 import consteval;
 import decls;
 import diag;
@@ -34,6 +36,7 @@ import ir_cmd;
 import items;
 import kinds;
 import lex;
+import mb;
 import modules;
 import parse;
 import paths;
@@ -41,6 +44,7 @@ import resdiag;
 import resolve;
 import sigs;
 import source;
+import stmts;
 import text;
 import tc_rows;
 import typeck;
@@ -324,7 +328,8 @@ fn main() -> i32 {
         kd = Option.Some(k);
         let x86 = target.alias.as_bytes()[0] == 120;
         let base = sigs.baseline(target.name.as_bytes());
-        let c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
+        let mut c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
+        c.fx.name_errors(&rows, &ds, &toks, &tree);
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         tc = Option.Some(c);
@@ -403,11 +408,22 @@ fn main() -> i32 {
             }
         }
         // written when the body checker ran, as stage0 writes it when its borrow checker ran
-        if cli.want_mir && tc.is_some() {
-            let x86 = target.alias.as_bytes()[0] == 120;
-            let out = dump_mir.mir_txt(&sg, &ds, &tree, x86);
-            let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
-            if code != EXIT_OK { return code; }
+        // The kinds of the bodies' types grow the type table, so the MIR is built after every
+        // dump that numbers types.
+        if cli.want_mir {
+            match &mut tc {
+                Option.Some(c) => {
+                    let x86 = target.alias.as_bytes()[0] == 120;
+                    let st = stmts.build(&nm, &toks, &cut, &tree);
+                    let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
+                    let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
+                    let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
+                    let out = dump_mir.mir_txt(&m, &sg, &ds, &cut, &toks, &tree);
+                    let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
+                    if code != EXIT_OK { return code; }
+                }
+                Option.None => {}
+            }
         }
         if cli.want_diags {
             let out = dump.diags(&d, rows.as_slice(), &ft, &set);

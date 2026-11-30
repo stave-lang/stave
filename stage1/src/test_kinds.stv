@@ -8,7 +8,6 @@ import diag_kinds;
 import diag_out;
 import diag_reg;
 import dump;
-import files;
 import kinds;
 import sigs;
 import test_kit;
@@ -24,15 +23,6 @@ const NONE: u32 = idx.NONE;
 const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub unsafe(\"x\") trait Send {}\npub unsafe(\"x\") trait Sync {}\npub trait Flat {}\npub trait Frozen {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Add {\n    fn add(self, rhs: Self) -> Self;\n}\n";
 
 const MAIN: &str = "import std.cell;\nimport std.sync;\nstruct Z {}\nstruct Pad { a: u8, b: u64, c: u8 }\nenum In { A, B(u16) }\nenum Out { X(In), Y(u8, In) }\nstruct Big { a: [[u64; 4294967296]; 4294967296] }\nstruct Loop { next: Loop, n: u32 }\nstruct HoldsLoop { l: Loop }\nstruct Cpy { a: u32 }\nimpl Copy for Cpy {}\nstruct Res { fd: i32 }\nimpl Drop for Res {\n    fn drop(&mut self) {}\n}\nstruct HasRes { r: Res, n: u8 }\nstruct Guarded { g: sync.MutexGuard<u32, 1> }\nstruct PtrGuard { p: *const sync.MutexGuard<u32, 1> }\nstruct Shared { c: cell.UnsafeCell<u32> }\nstruct SyncShared { c: cell.UnsafeCell<u32> }\nunsafe(\"x\") impl Sync for SyncShared {}\ntrait Area {\n    fn area(&self) -> u64;\n}\nimpl Area for Pad {\n    fn area(&self) -> u64 { return 0; }\n}\nimpl Area for Pad {\n    fn area(&self) -> u64 { return 1; }\n}\nfn use_all(a: Z, b: Pad, c: Out, d: &Big, e: &HoldsLoop, f: Cpy, g: HasRes, h: Guarded, i: PtrGuard, j: Shared, k: SyncShared) {}\nfn main() -> i32 { return 0; }\n";
-
-fn std_files() -> files.FileList {
-    let mut fl = files.FileList.empty();
-    fl.pkg_builtin.push(false);
-    fl.pkg_builtin.push(true);
-    fl.pkg_root.push(true);
-    fl.pkg_root.push(false);
-    return fl;
-}
 
 fn program(main_src: &str, core: &str) -> test_kit.Out {
     let mut k = test_kit.kit();
@@ -62,10 +52,9 @@ fn has(kd: &kinds.Kinds, k: usize, bit: u16) -> bool {
 
 test fn layouts_and_flags() {
     let o = program(MAIN, CORE);
-    let fl = std_files();
-    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
-    let kd = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let ord = order.as_slice();
     let z = k_of(&o, &sg, ord, "Z");
     debug.assert(kd.sz.as_slice()[z] == kinds.SZ_OK && kd.size.as_slice()[z] == 0 && kd.aln.as_slice()[z] == 1, "a struct without fields: size 0, align 1");
@@ -104,7 +93,7 @@ test fn layouts_and_flags() {
     }
     debug.assert(both, "overlapping impls: both listed");
     let mut d = diag.Diags.new();
-    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &fl, &o.lx, &o.set, &o.toks, &o.tree);
+    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
     let mut found = false;
     let mut msg = vec.Vec::<u8>.new();
     for i in 0..d.len() {
@@ -132,10 +121,9 @@ test fn operator_impl_beside_builtin() {
     }
     core.extend_from_slice(mem.str_bytes("impl Add for u32 {\n    fn add(self, rhs: Self) -> Self {\n        return self;\n    }\n}\n"));
     let o = program("fn main() -> i32 { return 0; }\n", text.string_of(core.as_slice()).as_str());
-    let fl = std_files();
-    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let mut d = diag.Diags.new();
-    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &fl, &o.lx, &o.set, &o.toks, &o.tree);
+    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
     debug.assert(d.len() == 1, "one diagnostic: E0903 against the built-in operator");
     let mut ft = diag_out.FileTable.sources();
     for f in 0..o.set.files() {
@@ -150,10 +138,9 @@ test fn operator_impl_beside_builtin() {
 
 test fn copy_under_the_impl_bounds() {
     let o = program("struct C { a: u32 }\nimpl Copy for C {}\nstruct D { x: u8 }\nstruct W { c: C, d: D }\nimpl Copy for W {}\nstruct G<T> { t: T }\nimpl<T> Copy for G<T> {}\nstruct G2<T> { t: T }\nimpl<T: Copy> Copy for G2<T> {}\nimpl Add for D {\n    fn add(self, rhs: Self) -> Self { return rhs; }\n}\nimpl Add for C {\n    fn add(self, rhs: Self) -> Self { return rhs; }\n}\nfn main() -> i32 { return 0; }\n", CORE);
-    let fl = std_files();
-    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let mut d = diag.Diags.new();
-    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &fl, &o.lx, &o.set, &o.toks, &o.tree);
+    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
     let mut m = vec.Vec::<u8>.new();
     for i in 0..d.len() {
         d.message(i, &mut m);
@@ -168,10 +155,9 @@ test fn copy_under_the_impl_bounds() {
 
 test fn method_signature_against_the_trait() {
     let o = program("trait Conv<T> {\n    fn c(&self) -> T;\n}\ntrait Tr<T> {\n    fn f(&self, x: T) -> Self;\n    fn g<U: Conv<T>>(u: &U) -> u32;\n    fn h(&mut self);\n}\nstruct S {}\nimpl Tr<u8> for S {\n    fn f(&self, x: u8) -> S { return S.{}; }\n    fn g<U: Conv<u8>>(u: &U) -> u32 { return 0; }\n    fn h(&mut self) {}\n}\nstruct B {}\nimpl Tr<u8> for B {\n    fn f(&self, x: u16) -> B { return B.{}; }\n    fn g<U: Conv<u16>>(u: &U) -> u32 { return 0; }\n    fn h(&self) {}\n}\nfn main() -> i32 { return 0; }\n", CORE);
-    let fl = std_files();
-    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let mut d = diag.Diags.new();
-    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &fl, &o.lx, &o.set, &o.toks, &o.tree);
+    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
     debug.assert(d.len() == 3, "E0905 for each method of `B`, none for `S` (`Self` and `T` substituted)");
     let mut m = vec.Vec::<u8>.new();
     for i in 0..d.len() {

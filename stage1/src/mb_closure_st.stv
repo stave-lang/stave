@@ -1,0 +1,110 @@
+// The scratch of the closures and threads of the MIR builder (`mb_closure`): what the bodies of
+// one fn share (which of its closure bodies were evaluated, and where), and what the body being
+// built keeps (its place among them, its captures, environments, and open `scope`s).
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+// The words of one environment: the closure literal's row, the environment's local, the loan
+// every fn value made from the literal holds, and the loan of `*env` that stands for it where a
+// value cannot reach a fn value.
+pub const EW: usize = 4;
+pub const E_NODE: usize = 0;
+pub const E_LOCAL: usize = 1;
+pub const E_LOAN: usize = 2;
+pub const E_PASSIVE: usize = 3;
+
+// The words of one open `scope`: the depth of its scope, its join local, and the loops made
+// before it.
+pub const JW: usize = 3;
+pub const J_DEPTH: usize = 0;
+pub const J_LOCAL: usize = 1;
+pub const J_LOOPS: usize = 2;
+
+pub struct ClosureSt {
+    // the closure bodies of the fn: rows `lo..hi` of the capture table (`@d.k` is row `lo + k`)
+    pub lo: u32,
+    pub hi: u32,
+    // per closure body of the fn, by k: a built body evaluates it; the expression depth there;
+    // the `Mir` body that evaluates it
+    pub reached: vec.Vec<bool>,
+    pub depth: vec.Vec<u32>,
+    pub around: vec.Vec<u32>,
+    // the k of the next closure body to build
+    pub next: u32,
+    // a closure body is refused as stage0 refuses it (`unsupported`)
+    pub unsupported: bool,
+    // the body being built: its row of the capture table (NONE: the fn's own), and for a closure
+    // body its rows `first..=last`
+    pub row: u32,
+    pub first: u32,
+    pub last: u32,
+    // the captures of the body being built that it holds by `&`: their locals
+    pub shared: vec.Vec<u32>,
+    // the environments of the closure literals the body being built evaluates, `EW` words each
+    pub envs: vec.Vec<u32>,
+    // the open `scope` statements of the body being built, `JW` words each
+    pub joins: vec.Vec<u32>,
+    pub work: vec.Vec<u32>,
+    pub seen: vec.Vec<bool>,
+}
+
+pub fn new() -> ClosureSt {
+    return ClosureSt.{
+        lo: 0,
+        hi: 0,
+        reached: vec.Vec::<bool>.new(),
+        depth: vec.Vec::<u32>.new(),
+        around: vec.Vec::<u32>.new(),
+        next: 0,
+        unsupported: false,
+        row: NONE,
+        first: 0,
+        last: 0,
+        shared: vec.Vec::<u32>.new(),
+        envs: vec.Vec::<u32>.new(),
+        joins: vec.Vec::<u32>.new(),
+        work: vec.Vec::<u32>.new(),
+        seen: vec.Vec::<bool>.new(),
+    };
+}
+
+impl ClosureSt {
+    // No closure body evaluated yet, for a fn whose closure bodies are rows lo..hi.
+    pub fn begin_fn(&mut self, lo: u32, hi: u32) {
+        self.lo = lo;
+        self.hi = hi;
+        self.reached.clear();
+        self.depth.clear();
+        self.around.clear();
+        for _k in lo..hi {
+            self.reached.push(false);
+            self.depth.push(0);
+            self.around.push(NONE);
+        }
+        self.next = 0;
+        self.unsupported = false;
+    }
+
+    // The k of the next closure body to build: the first from `next` on that a built body
+    // evaluates, NONE when none is left.
+    pub fn next_reached(&self) -> u32 {
+        let mut k = self.next as usize;
+        while k < self.reached.len() {
+            if self.reached.as_slice()[k] { return k as% u32; }
+            k = k + 1;
+        }
+        return NONE;
+    }
+
+    // The scratch of one body: the body of row `row` (NONE: the fn's own), rows first..=last.
+    pub fn begin_body(&mut self, row: u32, first: u32, last: u32) {
+        self.row = row;
+        self.first = first;
+        self.last = last;
+        self.shared.clear();
+        self.envs.clear();
+        self.joins.clear();
+    }
+}

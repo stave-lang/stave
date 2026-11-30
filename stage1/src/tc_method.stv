@@ -18,7 +18,7 @@
 // Not decided here (the call is unknown): an impl without a struct or enum head with the name on
 // a struct or enum receiver (it may come first), two trait impls or bound traits with the name
 // (ambiguous), an impl param the self type does not bind, a method without `self`, a question
-// not answered yet.
+// not answered yet, a trait impl met while the body's or the impl's package is not known.
 import decls;
 import sigs;
 import tc_rows;
@@ -149,7 +149,9 @@ impl tc_rows.Typeck {
             t = t + 1;
             if imp == prev { continue; }
             prev = imp;
-            if !self.takes_part(ds, imp, owner) { continue; }
+            let tp = self.takes_part(ds, imp, owner);
+            if tp == tc_traits.A_WAIT { wait = true; }
+            if tp != tc_traits.A_YES { continue; }
             let a = self.tq.applies(sg, e, imp, c);
             if a == tc_traits.A_WAIT { wait = true; }
             if a != tc_traits.A_YES { continue; }
@@ -166,7 +168,7 @@ impl tc_rows.Typeck {
 
     // Whether a trait impl with no struct or enum head that takes part in the call has method s
     // and applies to struct or enum type c: `tc_traits.A_NO`, `A_YES`, or `A_WAIT` (an answer not
-    // given yet, or an impl whose self type did not lower).
+    // given yet, an impl whose self type did not lower, or one of no known package).
     fn headless_trait_applies(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, c: u32, s: u32) -> u8 {
         let e = self.tq.env_of(sg, self.sc);
         let owner = self.owner_pkg(sg, ds, c);
@@ -177,7 +179,12 @@ impl tc_rows.Typeck {
             let m = self.hl_m.as_slice()[k];
             k = k + 1;
             let imp = ds.parent.as_slice()[m as usize];
-            if ds.impl_trait_ty.as_slice()[imp as usize] == NONE || !self.takes_part(ds, imp, owner) { continue; }
+            if ds.impl_trait_ty.as_slice()[imp as usize] == NONE { continue; }
+            let tp = self.takes_part(ds, imp, owner);
+            if tp != tc_traits.A_YES {
+                if tp == tc_traits.A_WAIT { r = tp; }
+                continue;
+            }
             let st = sg.cx.ty.as_slice()[imp as usize];
             if st == NONE || st == ERR { return tc_traits.A_WAIT; }
             let a = self.tq.applies(sg, e, imp, c);
@@ -214,7 +221,11 @@ impl tc_rows.Typeck {
             let imp = ds.parent.as_slice()[m as usize];
             if (ds.impl_trait_ty.as_slice()[imp as usize] == NONE) != inherent || imp == prev { continue; }
             prev = imp;
-            if !inherent && !self.takes_part(ds, imp, owner) { continue; }
+            if !inherent {
+                let tp = self.takes_part(ds, imp, owner);
+                if tp == tc_traits.A_WAIT { wait = true; }
+                if tp != tc_traits.A_YES { continue; }
+            }
             let st = sg.cx.ty.as_slice()[imp as usize];
             if st == NONE || st == ERR { return (NONE, NONE, NONE, true); }
             let a = self.tq.applies(sg, e, imp, c);
@@ -248,11 +259,14 @@ impl tc_rows.Typeck {
     }
 
     // Whether trait impl imp takes part in a method call of the body being checked on a value of
-    // a type of package owner (`traits.Pkgs.takes_part`).
-    fn takes_part(&self, ds: &decls.Decls, imp: u32, owner: u32) -> bool {
+    // a type of package owner (`traits.Pkgs.takes_part`): `tc_traits.A_YES`, `A_NO`, or `A_WAIT`
+    // when the body's or the impl's package is not known (the lookup is not decided).
+    fn takes_part(&self, ds: &decls.Decls, imp: u32, owner: u32) -> u8 {
         let pk = &self.tq.tr.pk;
         let caller = if self.module == NONE then NONE else pk.mod_pkg.as_slice()[self.module as usize];
-        return pk.takes_part(caller, traits.decl_pkg(ds, pk.mod_pkg.as_slice(), imp), owner);
+        let p = traits.decl_pkg(ds, pk.mod_pkg.as_slice(), imp);
+        if !pk.has(caller) || !pk.has(p) { return tc_traits.A_WAIT; }
+        return if pk.takes_part(caller, p, owner) then tc_traits.A_YES else tc_traits.A_NO;
     }
 
     // A lookup that is not decided (waiting for an answer, or one this stage does not take): the

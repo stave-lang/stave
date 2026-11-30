@@ -8,7 +8,6 @@
 import captures;
 import decls;
 import dump;
-import files;
 import generated.node_kinds;
 import kinds;
 import sigs;
@@ -47,15 +46,10 @@ fn run_with(main_src: &str, vec_src: &str) -> Run {
     k.file(s, "string", "pub struct String { n: usize }\n");
     if vec_src.len() > 0 { k.file(s, "vec", vec_src); }
     let o = k.run();
-    let mut fl = files.FileList.empty();
-    fl.pkg_builtin.push(false);
-    fl.pkg_builtin.push(true);
-    fl.pkg_root.push(true);
-    fl.pkg_root.push(false);
-    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
-    let _ = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
-    let tc = typeck.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     let cs = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
     return Run.{ o: o, sg: sg, tc: tc, cs: cs };
 }

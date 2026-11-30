@@ -34,6 +34,8 @@ pub struct Out {
     pub ds: decls.Decls,
     pub res: resolve.Names,
     pub rows: resdiag.Rows,
+    // the package table the files were registered in
+    pub fl: files.FileList,
 }
 
 pub fn kit() -> Kit {
@@ -95,8 +97,8 @@ impl Kit {
         let md = modules.build(&k.fl, &nm, &lx, &k.set, &toks, &cut, &tree, &mut rows);
         let ds = decls.build(&md, &nm, &lx, &k.set, &toks, &cut, &tree, &mut rows);
         let res = resolve.build(&md, &ds, &nm, &lx, &k.set, &toks, &cut, &tree, &mut rows);
-        let Kit.{ fl: _, set, dep_counts: _ } = k;
-        return Out.{ set: set, lx: lx, toks: toks, cut: cut, tree: tree, nm: nm, md: md, ds: ds, res: res, rows: rows };
+        let Kit.{ fl, set, dep_counts: _ } = k;
+        return Out.{ set: set, lx: lx, toks: toks, cut: cut, tree: tree, nm: nm, md: md, ds: ds, res: res, rows: rows, fl: fl };
     }
 }
 

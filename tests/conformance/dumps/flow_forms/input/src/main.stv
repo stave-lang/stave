@@ -1,0 +1,117 @@
+//~ CHECK-ONLY
+// Dump golden (flow, borrow): the origin sets and the live loans of each body. A join of two
+// borrows, a copy chain around a loop, a two-phase `&mut self` call, a reborrow through a `&mut`,
+// a `from copy` result, a closure with captures, a view moved and then assigned again, a write to
+// a part of a view, and the two verdicts of an access: a write while lent (E0501) and a read of a
+// moved value (E0502).
+struct Counter {
+    pub n: u32,
+}
+
+impl Counter {
+    pub fn bump(&mut self, by: u32) -> u32 {
+        self.n = self.n + by;
+        return self.n;
+    }
+
+    pub fn get(&self) -> u32 {
+        return self.n;
+    }
+}
+
+view struct Pair {
+    pub a: &u32,
+    pub b: &u32,
+}
+
+fn first(p: &Pair) -> &u32 from copy p {
+    return p.a;
+}
+
+fn consume(p: Pair) -> u32 {
+    return *p.a;
+}
+
+fn join(k: bool) -> u32 {
+    let x: u32 = 1;
+    let y: u32 = 2;
+    let mut r: &u32 = &x;
+    if k {
+        r = &y;
+    }
+    return *r;
+}
+
+fn chain(n: u32) -> u32 {
+    let x: u32 = 1;
+    let y: u32 = 2;
+    let mut a: &u32 = &x;
+    let mut b: &u32 = &y;
+    let mut i: u32 = 0;
+    while i < n {
+        let t: &u32 = a;
+        a = b;
+        b = t;
+        i = i + 1;
+    }
+    return *a + *b;
+}
+
+fn two_phase(c: &mut Counter) -> u32 {
+    return c.bump(c.get());
+}
+
+fn reborrow(c: &mut Counter) -> u32 {
+    let r: &mut Counter = &mut *c;
+    r.n = 1;
+    return c.n;
+}
+
+fn from_copy(x: &u32, y: &u32) -> u32 {
+    let p: Pair = Pair.{ a: x, b: y };
+    let q: &u32 = first(&p);
+    return *q;
+}
+
+fn capture(k: u32) -> u32 {
+    let mut n: u32 = 0;
+    let add = fn(x: u32) -> u32 {
+        n = n + x;
+        return n + k;
+    };
+    let v: u32 = add(1);
+    return v + n;
+}
+
+fn moved() -> u32 {
+    let a: u32 = 1;
+    let b: u32 = 2;
+    let mut p: Pair = Pair.{ a: &a, b: &a };
+    let s: u32 = consume(p);
+    p = Pair.{ a: &b, b: &b };
+    return s + *p.a;
+}
+
+fn part(x: &u32) -> u32 {
+    let a: u32 = 1;
+    let mut p: Pair = Pair.{ a: x, b: x };
+    p.b = &a;
+    return *p.a + *p.b;
+}
+
+fn conflict() -> u32 {
+    let mut a: u32 = 1;
+    let r: &u32 = &a;
+    a = 2; //~ ERROR E0501
+    return *r;
+}
+
+fn moved_use(x: &u32) -> u32 {
+    let p: Pair = Pair.{ a: x, b: x };
+    let s: u32 = consume(p);
+    return s + *p.a; //~ ERROR E0502
+}
+
+fn main() -> i32 {
+    return 0;
+}

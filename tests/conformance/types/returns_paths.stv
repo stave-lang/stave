@@ -1,0 +1,57 @@
+//~ CHECK-ONLY
+// The path rule of E0207 beyond `if` and `loop`: `&&` / `||` end a path by their first operand
+// only; a value `if` or `match` by its condition or scrutinee, or by every arm; a `match`
+// statement only when it covers every value; a `break` leaves the innermost loop whose body
+// holds it (a `for`'s `tail` is not its body); a closure's body is checked on its own and named
+// by its fn; a `return` after a call of a `-> never` fn is not reached.
+fn halt() -> never {
+    loop { }
+}
+
+fn inner_break() -> u32 {
+    loop {
+        while true { break; }
+    }
+}
+
+fn tail_break(xs: &[u8]) -> u32 {
+    loop {
+        for v: u8x16 in xs {
+        } tail scalar (x) {
+            break;
+        }
+    }
+} //~ ERROR E0207
+
+fn logic(c: bool) -> u32 {
+    let b = c && halt();
+} //~ ERROR E0207
+
+fn first(c: bool) -> u32 {
+    let b = halt() || c;
+}
+
+fn arms(x: u32) -> u32 {
+    let y: u32 = match x { 0 => halt(), _ => halt() };
+}
+
+fn partial(x: u8) -> u32 {
+    match x { //~ ERROR E0300
+        0 => { return 1; }
+        1..=254 => { halt(); }
+    }
+} //~ ERROR E0207
+
+fn closure() -> u32 {
+    let f = fn(x: u32) -> u32 { if x > 0 { return x; } }; //~ ERROR E0207
+    return f(1);
+}
+
+fn dead() -> never {
+    halt();
+    return;
+}
+
+fn main() -> i32 {
+    return (inner_break() + logic(true) + first(false) + arms(1) + partial(2) + closure()) as% i32 + tail_break(&[1u8]) as% i32;
+}

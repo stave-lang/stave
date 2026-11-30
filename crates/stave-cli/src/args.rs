@@ -128,9 +128,9 @@ pub enum DiagFormat {
 }
 
 /// `--dump` stages, in contract order (stage-gates.md).
-pub const DUMP_STAGES: [&str; 15] = [
-    "tokens", "items", "ast", "strings", "names", "sigs", "kinds", "types", "mir", "borrow", "lir", "ir",
-    "opt", "diags", "stats",
+pub const DUMP_STAGES: [&str; 16] = [
+    "tokens", "items", "ast", "strings", "names", "sigs", "kinds", "types", "mir", "flow", "borrow", "lir",
+    "ir", "opt", "diags", "stats",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,7 +263,8 @@ flags of build, run, check, test:
   --compiler auto|cpu|gpu
   --dump=STAGE,... --dump-dir DIR
                         stages: tokens items ast strings names sigs kinds types
-                        borrow lir ir opt diags stats (opt: with --release only)
+                        mir flow borrow lir ir opt diags stats (opt: with --release
+                        only)
   --diagnostics human|json
   --timings             per-stage times on stderr
   --cache DIR           incremental cache (not implemented yet)
@@ -865,6 +866,10 @@ mod tests {
         assert!(usage("build --dump-dir d").contains("--dump=STAGE"));
         assert!(usage("build --dump=lex --dump-dir d").contains("unknown --dump stage"));
         assert_eq!(args("check --dump=tokens,borrow --dump-dir d").dump, ["tokens", "borrow"]);
+        assert_eq!(args("check --dump=mir,flow --dump-dir d").dump, ["mir", "flow"]);
+        // the stages the driver prints, in its order
+        let driver: Vec<&str> = stave_driver::dump::DumpStage::ALL.iter().map(|s| s.name()).collect();
+        assert_eq!(DUMP_STAGES[..], driver[..]);
         assert_eq!(args("build --dump=ir,types --dump-dir d").dump, ["ir", "types"]);
         assert_eq!(args("build --dump=lir,opt --release --dump-dir d").dump, ["lir", "opt"]);
         assert!(usage("build --dump=opt --dump-dir d").contains("--release"));

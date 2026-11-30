@@ -1,0 +1,88 @@
+//~ CHECK-ONLY
+// A constant a step takes is a temporary that ends with its statement: a method result that
+// borrows from it, used after the statement, is E0501 (case `temporary`), whether the constant
+// is a const item, a part of one, a type query's value, or a const generic param.
+
+struct P {
+    pub a: u32,
+}
+
+impl Copy for P {}
+
+impl P {
+    pub fn ra(&self) -> &u32 from self {
+        return &self.a;
+    }
+
+    pub fn ma(&mut self) -> &mut u32 from self {
+        return &mut self.a;
+    }
+}
+
+struct W {
+    pub inner: P,
+}
+
+trait Peek {
+    fn peek(&self) -> &usize from self;
+}
+
+impl Peek for usize {
+    fn peek(&self) -> &usize from self {
+        return self;
+    }
+}
+
+trait Peek32 {
+    fn peek32(&self) -> &u32 from self;
+}
+
+impl Peek32 for u32 {
+    fn peek32(&self) -> &u32 from self {
+        return self;
+    }
+}
+
+const KP: P = P.{ a: 1 };
+const KW: W = W.{ inner: P.{ a: 2 } };
+const TABLE: [P; 2] = [P.{ a: 3 }, P.{ a: 4 }];
+
+fn field_then_method() -> u32 {
+    let r = KW.inner.ra(); //~ ERROR E0501
+    return *r;
+}
+
+fn index_then_method() -> u32 {
+    let r = TABLE[1].ra(); //~ ERROR E0501
+    return *r;
+}
+
+fn mut_method() {
+    let r = KP.ma(); //~ ERROR E0501
+    *r = 5;
+}
+
+fn type_query() -> usize {
+    let r = size_of::<u64>().peek(); //~ ERROR E0501
+    return *r;
+}
+
+fn const_param<const N: u32>() -> u32 {
+    let r = N.peek32(); //~ ERROR E0501
+    return *r;
+}
+
+fn within_statement() -> u32 {
+    let a = *KW.inner.ra() + *TABLE[0].ra();
+    let s = *size_of::<u64>().peek();
+    return a + (s as% u32) + const_param::<7>();
+}
+
+fn main() -> i32 {
+    let _ = field_then_method();
+    let _ = index_then_method();
+    mut_method();
+    let _ = type_query();
+    let _ = within_statement();
+    return 0;
+}

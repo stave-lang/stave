@@ -9,11 +9,11 @@ import diag_kinds;
 import diag_sigs;
 import diag_tc;
 import dump;
-import files;
 import kinds;
 import sigs;
 import tc_rows;
 import test_kit;
+import text;
 import typeck;
 import std.debug;
 import std.mem;
@@ -65,18 +65,13 @@ fn run_with(main_src: &str, core_src: &str) -> (diag.Diags, tc_rows.Typeck, vec.
     k.file(s, "core", core_src);
     k.file(s, "soa", SOA);
     let o = k.run();
-    let mut fl = files.FileList.empty();
-    fl.pkg_builtin.push(false);
-    fl.pkg_builtin.push(true);
-    fl.pkg_root.push(true);
-    fl.pkg_root.push(false);
     let mut d = diag.Diags.new();
-    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
-    let kd = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     diag_kinds.const_drops(&mut d, &kd, order.as_slice(), &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    let tc = typeck.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     let ty = dump.types_txt(&tc, &sg.cx.tab, &o.tree);
@@ -181,16 +176,33 @@ test fn trait_method_is_no_value() {
     debug.assert(decided(ty.as_slice()), "no value is of the error type");
 }
 
+test fn trait_method_turbofish() {
+    let (d, _, _) = run("trait Tg {\n    fn g<T>(&self, x: T) -> T;\n}\nfn f<S: Tg>(s: &S) -> u32 {\n    return Tg.g::<u32, u32>(s, 1u32);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    debug.assert(test_kit.has(m.as_slice(), "takes 1 generic arguments, found 2"), "a trait method's own written arguments are counted");
+}
+
 test fn nesting_past_the_limit() {
     let mut s = string.String.from_str("fn f(b: bool) -> bool {\n    return ");
     for _ in 0..20005u32 {
         s.push_str("!");
     }
-    s.push_str("b;\n}\nfn main() {}\n");
-    let (_, _, ty) = run(s.as_str());
+    s.push_str("b;\n}\nfn g(b: bool) -> bool {\n");
+    for i in 0..2u32 {
+        s.push_str(if i == 0 then "    let x = " else "    let y = ");
+        for _ in 0..20005u32 {
+            s.push_str("!");
+        }
+        s.push_str("b;\n");
+    }
+    s.push_str("    return b;\n}\nfn main() {}\n");
+    let (d, _, ty) = run(s.as_str());
     let t = ty.as_slice();
     debug.assert(decided(t), "the levels within the limit are typed");
     debug.assert(test_kit.has(t, " -\n"), "the levels past it are of the error type");
+    let m = messages(&d);
+    debug.assert(occurrences(m.as_slice(), "expression nested deeper than 20000 levels\n") == 2, "E0005 case `expr` once per body, at its first node past the limit");
+    debug.assert(d.len() == 2, "nothing past the limit is checked");
 }
 
 test fn mismatches_and_their_fixes() {
@@ -212,6 +224,22 @@ test fn mismatches_and_their_fixes() {
         debug.assert(c != tc_rows.C_PENDING, "every fix is decided");
     }
     debug.assert(fixes == 4, "`as%` for u32 to u16 and u64 to u32, unwrap for `Option<u32>` to u32, `Some` for u32 to `Option<u32>`");
+}
+
+test fn break_in_a_tail_clause() {
+    let (d, _) = check("fn f(xs: &[u32]) {\n    for v: u32x4 in xs {} tail scalar (z) {\n        break;\n    }\n}\nfn main() {}\n");
+    let m = messages(&d);
+    debug.assert(test_kit.has(m.as_slice(), "`break` outside of a loop\n"), "a tail clause is outside the loop it ends");
+    let (e, _) = check("fn f(xs: &[u32]) {\n    loop {\n        for v: u32x4 in xs {} tail scalar (z) {\n            break;\n        }\n    }\n}\nfn main() {}\n");
+    let n = messages(&e);
+    debug.assert(!test_kit.has(n.as_slice(), "outside of a loop"), "a loop around the `for` takes the `break`");
+    let (f, _) = check("fn f(xs: &[u32]) {\n    for v: u32x4 in xs {\n        break;\n    } tail scalar (z) {}\n}\nfn main() {}\n");
+    let o = messages(&f);
+    debug.assert(!test_kit.has(o.as_slice(), "outside of a loop"), "the body of the `for` is inside it");
+    let (g, _) = check("fn leaves(xs: &[u32]) -> u32 {\n    loop {\n        for v: u32x4 in xs {} tail scalar (z) {\n            break;\n        }\n    }\n}\nfn stays(xs: &[u32]) -> u32 {\n    loop {\n        for v: u32x4 in xs {\n            break;\n        } tail scalar (z) {}\n    }\n}\nfn main() {}\n");
+    let q = messages(&g);
+    debug.assert(test_kit.has(q.as_slice(), "function `leaves` can reach its end without returning `u32`\n"), "a tail clause's `break` leaves the `loop` around the `for`");
+    debug.assert(occurrences(q.as_slice(), "can reach its end without returning") == 1, "a `break` in the body of the `for` leaves only the `for`");
 }
 
 test fn casts_operators_and_patterns() {
@@ -393,6 +421,22 @@ test fn pattern_errors() {
     debug.assert(test_kit.has(ms, "field `a` of `main.S` is named twice in one pattern\n"), "a field named twice");
 }
 
+test fn paths_that_reach_the_end() {
+    let (d, _) = check("fn halt() -> never {\n    loop {}\n}\nfn missing(c: bool) -> u32 {\n    if c { return 1; }\n}\nfn after_break() -> u32 {\n    loop { break; }\n}\nfn looped() -> u32 {\n    loop {\n        while true { break; }\n    }\n}\nfn both(c: bool) -> u32 {\n    if c { return 1; } else { return 2; }\n}\nfn matched(x: Option<u32>) -> u32 {\n    match x {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn partial(x: u8) -> u32 {\n    match x {\n        0 => { return 1; }\n        1..=254 => { return 2; }\n    }\n}\nfn called(x: u32) -> u32 {\n    if x < 10 { return x; }\n    halt();\n}\nfn valued(x: u32) -> u32 {\n    let y: u32 = if x < 10 then halt() else halt();\n}\nfn closure() -> u32 {\n    let f = fn(x: u32) -> u32 { if x > 0 { return x; } };\n    return f(1);\n}\nfn logic(c: bool) -> u32 {\n    let b = c && halt();\n}\nfn leaks() -> never { let a: u32 = 1; }\nfn returns(c: bool) -> never { if c { return; } loop { } }\nfn dead() -> never { halt(); return; }\nfn breaks() -> never { loop { break; } }\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "function `missing` can reach its end without returning `u32`\n"), "an `if` without `else`");
+    debug.assert(test_kit.has(ms, "function `after_break` can reach its end without returning `u32`\n"), "a `loop` a `break` leaves");
+    debug.assert(test_kit.has(ms, "function `partial` can reach its end without returning `u32`\n"), "a `match` that leaves 255");
+    debug.assert(test_kit.has(ms, "function `closure` can reach its end without returning `u32`\n"), "a closure's body, named by its fn");
+    debug.assert(test_kit.has(ms, "function `logic` can reach its end without returning `u32`\n"), "`&&` by its first operand");
+    debug.assert(occurrences(ms, "can reach its end without returning") == 5, "a `break` of an inner `while`, both arms of a value `if`, a `-> never` call end the path");
+    debug.assert(test_kit.has(ms, "function `leaks` returns `never` but can return\n"), "a `-> never` body's end");
+    debug.assert(test_kit.has(ms, "function `breaks` returns `never` but can return\n"), "a `-> never` body's `loop` a `break` leaves");
+    debug.assert(occurrences(ms, "returns `never` but can return\n") == 3, "the reached `return` in `returns`, not the one after a call of `halt`");
+    debug.assert(d.len() == 9, "and E0300 in `partial`");
+}
+
 test fn search_limits() {
     // 24 `bool` columns, one arm testing each: past the step limit, a final `_` is no help
     let mut s = string.String.from_str("fn pick(x: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool)) -> u32 {\n    match x {\n");
@@ -409,4 +453,101 @@ test fn search_limits() {
     let m = messages(&d);
     debug.assert(test_kit.has(m.as_slice(), "pattern on `(bool, bool,"), "E0300 `limit-split`");
     debug.assert(d.len() == 1, "the limit alone: no arm reported unreachable");
+}
+
+// A match on `u16`: one arm of the n alternatives `0 | 1 | .. | n - 1`, the arms `rest`, `_`.
+fn literal_arms(n: u32, rest: &[u8]) -> string.String {
+    let mut b = vec.Vec::<u8>.new();
+    b.extend_from_slice(mem.str_bytes("fn f(x: u16) -> u32 {\n    return match x {\n        0"));
+    for i in 1..n {
+        b.extend_from_slice(mem.str_bytes(" | "));
+        text.push_u32(&mut b, i);
+    }
+    b.extend_from_slice(mem.str_bytes(" => 1,\n"));
+    b.extend_from_slice(rest);
+    b.extend_from_slice(mem.str_bytes("        _ => 3,\n    };\n}\nfn main() {}\n"));
+    return text.string_of(b.as_slice());
+}
+
+test fn int_and_char_literal_arms() {
+    let (d, _) = check("fn a(x: u8) -> u32 {\n    return match x {\n        0..=99 => 1,\n        100..=199 | 250 => 2,\n        200..=255 => 3,\n        7 => 4,\n        150..=160 => 5,\n    };\n}\nfn b(x: i8, g: bool) -> u32 {\n    return match x {\n        -128..=-1 => 1,\n        0 | 1 if g => 2,\n        0 => 3,\n        1..=126 => 4,\n    };\n}\nfn c(x: char) -> u32 {\n    return match x {\n        'a'..='z' => 1,\n        'q' => 2,\n        '\\0'..='`' => 3,\n        '{'..='\\u{10ffff}' => 4,\n    };\n}\nfn e(x: u32) -> u32 {\n    return match x {\n        5 => 1,\n        5 => 2,\n        _ => 3,\n    };\n}\nfn h(x: u8) -> u32 {\n    return match x {\n        _ => 1,\n        3 => 2,\n    };\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "unreachable match arm\n") == 5, "`7` and `150..=160` in `a`, `'q'`, the second `5`, the `3` after `_`");
+    debug.assert(occurrences(ms, "non-exhaustive match on `i8`\n") == 1, "127 is left in `b`: the guarded arm covers nothing after it");
+    debug.assert(d.len() == 6, "`a` and `c` cover every value");
+}
+
+test fn literal_arms_past_the_step_limit() {
+    // each `0..=299` costs 46050 calls, most of them in its covering row's search: the 22nd
+    // passes the limit there, so the later ones are not reported and the match is too large
+    let mut rest = vec.Vec::<u8>.new();
+    for _ in 0..25u32 {
+        rest.extend_from_slice(mem.str_bytes("        0..=299 => 2,\n"));
+    }
+    let s = literal_arms(300, rest.as_slice());
+    let (d, _) = check(s.as_str());
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "unreachable match arm\n") == 22, "the ranges up to the limit");
+    debug.assert(occurrences(ms, "pattern on `u16` is too large to check for exhaustiveness\n") == 1, "E0300 `limit-split`: the match ends with `_`");
+    debug.assert(d.len() == 23, "nothing else");
+}
+
+test fn many_literal_arms() {
+    let s = literal_arms(8000, mem.str_bytes("        5 => 2,\n"));
+    let (d, _) = check(s.as_str());
+    let m = messages(&d);
+    debug.assert(occurrences(m.as_slice(), "unreachable match arm\n") == 1, "the `5` after the 8000 values");
+    debug.assert(d.len() == 1, "the `_` covers the rest of `u16`");
+}
+
+test fn slice_alignment() {
+    let (d, _) = check("fn f(s: &[u8 align 24]) -> u8 {\n    return s[0];\n}\ntype A = [u8 align 2097152];\nfn g(s: &[u8 align 16], t: &[u8 align 0x20]) {\n    let a: Option<&[u8 align 48]> = Option.None;\n    let b = s.align_to::<{3 * 8}>();\n    let c = s.align_to::<9223372036854775808>();\n    let e = s.align_to::<1048576>();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "slice alignment 24 is not a power of two\n"), "a written slice type and a const-expr `align_to` argument");
+    debug.assert(test_kit.has(ms, "slice alignment 2097152 is above the largest supported, 1048576\n"), "an alias target");
+    debug.assert(test_kit.has(ms, "slice alignment 48 is not a power of two\n"), "a `let` type");
+    debug.assert(test_kit.has(ms, "slice alignment 9223372036854775808 is above the largest supported, 1048576\n"), "an `align_to` literal");
+    debug.assert(d.len() == 5, "one E0606 per alignment, none for 16, 0x20, 2^20");
+}
+
+test fn not_a_type() {
+    let (d, _) = check("const N: usize = 3;\nstruct W<T> {\n    x: T,\n}\nfn h() {}\nfn a<const K: usize>(x: K) {}\nfn b(x: W<4>, y: W<{ N\n    + 1 }>, z: W<h>) {}\nfn c(s: &[u8]) {\n    let p: N = 1;\n    let q = s.align_to::<N>();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`K` is not a type\n"), "a const generic param");
+    debug.assert(test_kit.has(ms, "`4` is not a type\n"), "a literal for a type param");
+    debug.assert(test_kit.has(ms, "`{ N + 1` is not a type\n"), "a const-expr, spelled on one line up to its last child");
+    debug.assert(test_kit.has(ms, "`h` is not a type\n"), "a fn");
+    debug.assert(d.len() == 6, "one each, also a `let` type and a turbofish of the body");
+}
+
+test fn lowering_reports_once() {
+    let (d, _) = check("const N: usize = 3;\nstruct L {\n    a: [u8; size_of::<&[u8 align 3]>()],\n}\nfn g(s: &[u8], x: [u8; size_of::<N>()]) {\n    let a = s.align_to::<{1 << 40}>();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "slice alignment 3 is not a power of two\n"), "a type of a layout request settled in a later round");
+    debug.assert(test_kit.has(ms, "`N` is not a type\n"), "a type argument of a signature's array length");
+    debug.assert(test_kit.has(ms, "slice alignment 1099511627776 is above the largest supported, 1048576\n"), "a const-expr `align_to` argument above 32 bits");
+    debug.assert(d.len() == 3, "each once, however often its type is lowered");
+}
+
+test fn not_a_type_builtin_names() {
+    let (d, _) = check("fn f(x: soa_row_size, y: size_of) {}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`size_of` is not a type\n"), "a built-in fn");
+    debug.assert(!test_kit.has(ms, "soa_row_size"), "a row built-in outside `std.soa` is a name not found, no E0101 `not-type`");
+    debug.assert(d.len() == 1, "the built-in fn alone");
+}
+
+test fn fence_stream_turbofish() {
+    let (d, _) = check("fn main() {\n    unsafe(\"t\") {\n        fence_stream::<3>();\n        fence_stream::<u8, 3>();\n    }\n}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`<3>` takes 0 generic arguments, found 1\n"), "a literal");
+    debug.assert(test_kit.has(ms, "`<u8, 3>` takes 0 generic arguments, found 2\n"), "two arguments");
+    debug.assert(d.len() == 2, "the arguments are not lowered: no E0101 `not-type`");
 }

@@ -8,12 +8,12 @@
 # stage1's `diags.txt` with stage0's
 # restricted to the codes of the stages stage1 has (S1_CODES: read, lex, item cut, parse, modules,
 # decls, resolve, manifests, signatures, impl checks, types that hold themselves by value (E0423),
-# and the body checker's E0201 E0202 E0203
-# E0204 E0206 E0413, its pattern checks E0300 E0301 E0302) and the shapes of other codes it has
-# (S1_SHAPES). Every dump covers the whole program, so each root also compares std, runtime, and
-# the arch package.
+# and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0413, its pattern checks E0300
+# E0301 E0302, its nesting limit E0005 `expr`) and the shapes of other codes it has (S1_SHAPES).
+# Every dump covers the whole program, so each root also compares std, runtime, and the arch
+# package.
 #
-# Stage0 raises some of those codes in other stages too (a type or trait expected: E0101; a field
+# Stage0 raises some of those codes in other stages too (a trait expected: E0101; a field
 # given twice in a struct literal: E0105; a private field or column: E0106; a view argument for a
 # param without `view`: E0414 outside its `drop` case). The shapes with a message of their
 # own (LATER) are cut from stage0's lines; a private field or method reached by a value has
@@ -83,21 +83,23 @@ S0="$ROOT/target/$PROFILE/stave"
 S1="$OUT/stage1"
 export STAVE_STD_DIR="$ROOT"
 # Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's only
-# as the bracket depth form (the item cut); its expression and type forms are later stages'.
+# as the bracket depth form (the item cut) and the expression form (the body checker); its type
+# form is a later stage's.
 TYPES_EXACT_MIN=1075
 TYPES_UNKNOWN_PPM=6
 MIR_EXACT_MIN=0
-MIR_UNKNOWN_PPM=1000000
-MIR_RUNS_UNKNOWN_PPM=1000000
-S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0514|E0515|E0520|E0521|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
+MIR_UNKNOWN_PPM=1840
+MIR_RUNS_UNKNOWN_PPM=0
+S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0514|E0515|E0520|E0521|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type, or with a const pattern of a type the evaluator gives no value (`char`,
 # float, pointer, fn); it reports neither there.
 # Shapes of codes outside S1_CODES that stage1 has (E0208's pattern that leaves fields out; its
-# plain shape, shared with member lookups, is kept where stage1 has the same line, below).
-S1_SHAPES='"code":"E0208".*"message":"a pattern of `'
+# plain shape, shared with member lookups, is kept where stage1 has the same line, below; E0606's
+# cases `power` and `max`, a slice alignment out of range, not an aligned access).
+S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment '
 # Messages of the shapes of those codes that later stages raise.
-LATER='"code":"E0101".*"message":"[^"]*` is not a (type|trait)"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
+LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
 
 # types_keyed DIR: compares DIR/0/types.txt and DIR/1/types.txt by key (above); writes
 # DIR/types.count (`LINES UNKNOWN EXACT`) and, on a difference, DIR/types.diff (its first line).
@@ -307,7 +309,7 @@ if [ "${1:-}" = "--one" ]; then
     grep "$plain" "$d/1/diags.txt" > "$d/1/diags.plain" || true
     # stage0's lines of stage1's codes and shapes, and its plain E0208 lines stage1 also has, in
     # stage0's order and count
-    { grep -nE "^\{\"kind\":\"diagnostic\",(\"code\":\"(($S1_CODES)\"|E0005\",\"severity\":\"error\",\"message\":\"brackets)|$S1_SHAPES)" "$d/0/diags.txt" | grep -vE "$LATER" || true
+    { grep -nE "^\{\"kind\":\"diagnostic\",(\"code\":\"(($S1_CODES)\"|E0005\",\"severity\":\"error\",\"message\":\"(brackets|expression))|$S1_SHAPES)" "$d/0/diags.txt" | grep -vE "$LATER" || true
       grep -nxFf "$d/1/diags.plain" "$d/0/diags.txt" || true
     } | sort -t: -k1,1n | cut -d: -f2- > "$d/0/diags.in"
     priv='^{"kind":"diagnostic","code":"E0106"'

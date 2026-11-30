@@ -6,6 +6,7 @@ import ast;
 import consteval;
 import decls;
 import diag;
+import generated.terminals;
 import intern;
 import items;
 import lex;
@@ -13,6 +14,8 @@ import sigs;
 import source;
 import text;
 import ir.types;
+import prims.col;
+import prims.sort;
 import std.debug;
 import std.idx;
 import std.mem;
@@ -364,7 +367,20 @@ pub fn eval_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
     let r = &sg.cx.rep;
     let sc = [0u32, 0u32, 0u32, 0u32];
     let mut buf = vec.Vec::<u8>.new();
+    // a row of lowering once per span (`consteval.from_lowering`)
+    let mut at = vec.Vec::<u64>.with_capacity(r.len());
     for k in 0..r.len() {
+        let c = r.code.as_slice()[k];
+        at.push(if consteval.from_lowering(c) then ((r.lo.as_slice()[k] as u64) << 8) | (c as u64) else (1u64 << 40) + k as u64);
+    }
+    let perm = sort.sort_perm(at.as_slice());
+    let mut dup = col.filled(r.len(), false);
+    for j in 1..perm.len() {
+        let x = perm.as_slice()[j] as usize;
+        if at.as_slice()[x] == at.as_slice()[perm.as_slice()[j - 1] as usize] { dup.as_mut_slice()[x] = true; }
+    }
+    for k in 0..r.len() {
+        if dup.as_slice()[k] { continue; }
         let code = r.code.as_slice()[k];
         let f = cut.file.as_slice()[r.item.as_slice()[k] as usize] as usize;
         let s = t.start.as_slice()[r.lo.as_slice()[k] as usize];
@@ -406,6 +422,23 @@ pub fn eval_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
                 text.push_u32(&mut buf, x - 1);
                 d.arg("max", buf.as_slice());
             }
+        } else if code == consteval.EV_ALIGN_POWER || code == consteval.EV_ALIGN_MAX {
+            d.begin(606, if code == consteval.EV_ALIGN_POWER then "power" else "max");
+            buf.clear();
+            let lo = r.lo.as_slice()[k];
+            if lo == r.hi.as_slice()[k] && consteval.tk(t, lo) == terminals.T_INT_LIT {
+                let (h, l) = consteval.parse_wide(src);
+                text.push_u128(&mut buf, h, l);
+            } else {
+                text.push_u64(&mut buf, ((ty as u64) << 32) | (x as u64));
+            }
+            d.arg("align", buf.as_slice());
+        } else if code == consteval.EV_NOT_TYPE {
+            d.begin(101, "not-type");
+            buf.clear();
+            diag.push_collapsed(&mut buf, src);
+            if buf.len() == 0 { buf.push(95); }
+            d.arg("name", buf.as_slice());
         } else {
             debug.assert(false, "a const evaluation report with no diagnostic");
         }

@@ -243,7 +243,12 @@ pub fn evaluable(cx: &mut Cx, ds: &decls.Decls, t: u32) -> bool {
 // - `EV_NO_TYPE` (E0202): nothing gives the literal at the span a type;
 // - `EV_INFER` (E0202 case `infer`): nothing gives the array literal `[]` at the span its type;
 // - `EV_LOSSY` (E0204): the `as` at the span (the operator through the type) can lose
-//   information: from type `ty` to type x.
+//   information: from type `ty` to type x;
+// - `EV_ALIGN_POWER`, `EV_ALIGN_MAX` (E0606 cases `power`, `max`): the slice alignment A at the
+//   span (`sigs.slice_align`), `ty` its high and x its low 32 bits; a span that is one int
+//   literal is A itself, which may exceed 64 bits;
+// - `EV_NOT_TYPE` (E0101 case `not-type`): the path or generic argument at the span names no
+//   type.
 pub struct Reports {
     pub code: vec.Vec<u8>,
     pub item: vec.Vec<u32>,
@@ -270,6 +275,11 @@ impl Reports {
         self.ty.push(ty);
         self.x.push(x);
     }
+
+    // Adds row k of src.
+    pub fn copy_row(&mut self, src: &Reports, k: usize) {
+        self.add(src.code.as_slice()[k], src.item.as_slice()[k], src.lo.as_slice()[k], src.hi.as_slice()[k], src.ty.as_slice()[k], src.x.as_slice()[k]);
+    }
 }
 
 pub const EV_RANGE: u8 = 1;
@@ -278,6 +288,15 @@ pub const EV_MISMATCH: u8 = 3;
 pub const EV_NO_TYPE: u8 = 4;
 pub const EV_INFER: u8 = 5;
 pub const EV_LOSSY: u8 = 6;
+pub const EV_ALIGN_POWER: u8 = 7;
+pub const EV_ALIGN_MAX: u8 = 8;
+pub const EV_NOT_TYPE: u8 = 9;
+
+// Whether a `Reports` row of code c comes from lowering a written type (E0606, E0101
+// `not-type`): such a row is met each time that type is lowered, and is one diagnostic per span.
+pub fn from_lowering(c: u8) -> bool {
+    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE;
+}
 pub const LIT_INT: u32 = 0xffff_fff0;
 
 // The first failure of an evaluation that reports nothing, as a `Reports` row (`code` 0: none).
@@ -527,6 +546,42 @@ pub fn parse_int(b: &[u8]) -> (u64, bool, u8) {
     if k != 0 { return (v, big, k); }
     if radix == 10 && (suf.eq(std_bytes("f32")) || suf.eq(std_bytes("f64")) || suf.eq(std_bytes("f16")) || suf.eq(std_bytes("bf16"))) { return (v, big, 100u8); }
     return (v, big, 0xffu8);
+}
+
+// The magnitude of int literal text b (digits after a radix prefix, `_` skipped, up to the
+// suffix) as two words, saturating at `u128::MAX` (stage0's `parse_int`).
+pub fn parse_wide(b: &[u8]) -> (u64, u64) {
+    let mut radix: u64 = 10;
+    let mut i: usize = 0;
+    if b.len() >= 2 && b[0] == 48 && (b[1] == 120 || b[1] == 98 || b[1] == 111) {
+        radix = if b[1] == 120 then 16u64 else if b[1] == 98 then 2u64 else 8u64;
+        i = 2;
+    }
+    let mut h: u64 = 0;
+    let mut l: u64 = 0;
+    let mut full = false;
+    while i < b.len() {
+        let c = b[i];
+        i = i + 1;
+        if c == 95 { continue; }
+        let d: u64 = if c >= 48 && c <= 57 then (c - 48) as u64 else if c >= 97 && c <= 102 then (c - 87) as u64 else if c >= 65 && c <= 70 then (c - 55) as u64 else 99u64;
+        if d >= radix { break; }
+        if full { continue; }
+        let nh = (h *% radix) +% l.mul_hi(radix);
+        let over = h.mul_hi(radix) != 0 || nh < h *% radix;
+        let nl = (l *% radix) +% d;
+        let carry = if nl < l *% radix then 1u64 else 0u64;
+        let nh2 = nh +% carry;
+        if over || nh2 < nh {
+            full = true;
+            h = 0xffff_ffff_ffff_ffff;
+            l = 0xffff_ffff_ffff_ffff;
+        } else {
+            h = nh2;
+            l = nl;
+        }
+    }
+    return (h, l);
 }
 
 // The suffix code of an int type name (1 ..= 10, as `suffix_ty`), 0 for none.

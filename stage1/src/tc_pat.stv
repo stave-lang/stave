@@ -125,8 +125,9 @@ impl tc_rows.Typeck {
     // One pattern node n against a value of type ty bound in mode m, lowered into row slot
     // (`NONE`: a pattern whose lowering stage0 discards) at nesting level lvl.
     fn pattern(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, n: usize, ty: u32, m: u8, slot: u32, lvl: u32) {
-        // past the nesting limit the pattern is rejected (E0005 case `expr`, a later stage's)
+        // past the nesting limit the pattern is rejected (E0005 case `expr`)
         if lvl > tc_rows.MAX_DEPTH {
+            self.deep_at(tree, n);
             self.rejected(slot);
             return;
         }
@@ -406,7 +407,7 @@ impl tc_rows.Typeck {
                 let b = tc_rows.tok_text(t, set, cut, self.it, tok, false);
                 let (mg, bg, suf) = consteval.parse_int(b);
                 ok = suf != 255;
-                let (mh, ml) = if bg then mag128(b) else (0u64, mg);
+                let (mh, ml) = if bg then consteval.parse_wide(b) else (0u64, mg);
                 let (ch, cl) = if mh > I128_MAX_HI then (I128_MAX_HI, tc_useful.ONES) else (mh, ml);
                 let (h, l2) = tc_useful.signed(ng, ch, cl);
                 kind[j] = L_INT;
@@ -747,12 +748,17 @@ impl tc_rows.Typeck {
         self.ms_pool.truncate(top);
         let st = self.acc.as_slice()[r];
         let mut decided = st != UNK && st != NONE && st != ERR;
+        let mut err = st == ERR;
         for i in lo..self.mr_pat.len() {
             if self.mr_pat.as_slice()[i] == NONE || self.mr_fl.as_slice()[i] & R_ERR != 0 { decided = false; }
+            if self.mr_fl.as_slice()[i] & R_ERR != 0 { err = true; }
         }
+        // a match on the error type or with a rejected pattern counts as covering every value
+        self.exh = if err then tc_rows.DV_YES else tc_rows.DV_UNK;
         if decided {
             let s = self.base + tree.kids.row(r)[0] as usize;
-            self.check_rows(tab, lo, s, st);
+            let all = self.check_rows(tab, lo, s, st);
+            self.exh = if all then tc_rows.DV_YES else tc_rows.DV_NO;
         }
         self.mr_pat.truncate(lo);
         self.mr_node.truncate(lo);
@@ -764,18 +770,16 @@ impl tc_rows.Typeck {
     // stage0's `check_match` over rows lo.. of `mr_*` (scrutinee row s of type st): E0301 at each
     // alternative earlier rows cover (a guarded arm covers nothing for later arms, its own
     // alternatives still count), E0300 when some value is left (`limit` / `limit-split` past the
-    // search limit).
-    fn check_rows(&mut self, tab: &mut types.Table, lo: usize, s: usize, st: u32) {
+    // search limit); whether every value is covered.
+    fn check_rows(&mut self, tab: &mut types.Table, lo: usize, s: usize, st: u32) -> bool {
         self.srch.begin();
         let hi = self.mr_pat.len();
+        self.srch.fast_begin(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, &self.mr_pat.as_slice()[lo..hi], st);
         let mut arm_start: usize = 0;
         for i in lo..hi {
             let fl = self.mr_fl.as_slice()[i];
             if i > lo && self.mr_arm.as_slice()[i - 1] != self.mr_arm.as_slice()[i] {
-                if self.mr_fl.as_slice()[i - 1] & R_GUARDED != 0 {
-                    self.srch.prev.truncate(arm_start);
-                    self.srch.prev_node.truncate(arm_start);
-                }
+                if self.mr_fl.as_slice()[i - 1] & R_GUARDED != 0 { self.srch.truncate_prev(&self.pats, arm_start); }
                 arm_start = self.srch.prev.len();
             }
             let p = self.mr_pat.as_slice()[i];
@@ -792,15 +796,11 @@ impl tc_rows.Typeck {
                 self.report(301, if fl & R_ALT != 0 then tc_rows.C_ALTERNATIVE else 0u8, node, NONE, NONE, cover);
             }
             if fl & R_GUARDED == 0 || fl & R_ALT != 0 {
-                self.srch.prev.push(p);
                 let node = self.mr_node.as_slice()[i];
-                self.srch.prev_node.push(node);
+                self.srch.push_prev(&self.pats, p, node);
             }
         }
-        if hi > lo && self.mr_fl.as_slice()[hi - 1] & R_GUARDED != 0 {
-            self.srch.prev.truncate(arm_start);
-            self.srch.prev_node.truncate(arm_start);
-        }
+        if hi > lo && self.mr_fl.as_slice()[hi - 1] & R_GUARDED != 0 { self.srch.truncate_prev(&self.pats, arm_start); }
         let k = self.srch.prev.len();
         let open = self.srch.useful_row(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, k, 0, st);
         if self.srch.exceeded {
@@ -810,6 +810,7 @@ impl tc_rows.Typeck {
         } else if open {
             self.report(300, 0, s as% u32, st, NONE, NONE);
         }
+        return !self.srch.exceeded && !open;
     }
 }
 
@@ -943,42 +944,6 @@ fn peel(tab: &types.Table, ty: u32, m: u8) -> (u32, u8) {
 fn scalar_eq(tab: &types.Table, ty: u32) -> bool {
     let tag = tab.tag_of(ty);
     return tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_PTR || tag == types.TK_FN;
-}
-
-// The magnitude of int literal text b (digits after a radix prefix, `_` skipped, up to the
-// suffix) as two words, saturating at `u128::MAX` (stage0's `parse_int`).
-fn mag128(b: &[u8]) -> (u64, u64) {
-    let mut radix: u64 = 10;
-    let mut i: usize = 0;
-    if b.len() >= 2 && b[0] == 48 && (b[1] == 120 || b[1] == 98 || b[1] == 111) {
-        radix = if b[1] == 120 then 16u64 else if b[1] == 98 then 2u64 else 8u64;
-        i = 2;
-    }
-    let mut h: u64 = 0;
-    let mut l: u64 = 0;
-    let mut full = false;
-    while i < b.len() {
-        let c = b[i];
-        i = i + 1;
-        if c == 95 { continue; }
-        let d: u64 = if c >= 48 && c <= 57 then (c - 48) as u64 else if c >= 97 && c <= 102 then (c - 87) as u64 else if c >= 65 && c <= 70 then (c - 55) as u64 else 99u64;
-        if d >= radix { break; }
-        if full { continue; }
-        let nh = (h *% radix) +% l.mul_hi(radix);
-        let over = h.mul_hi(radix) != 0 || nh < h *% radix;
-        let nl = (l *% radix) +% d;
-        let carry = if nl < l *% radix then 1u64 else 0u64;
-        let nh2 = nh +% carry;
-        if over || nh2 < nh {
-            full = true;
-            h = tc_useful.ONES;
-            l = tc_useful.ONES;
-        } else {
-            h = nh2;
-            l = nl;
-        }
-    }
-    return (h, l);
 }
 
 // The FNV-1a hash of the source text of pattern row n (stage0's opaque constructor), and

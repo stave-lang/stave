@@ -159,6 +159,13 @@ impl Builtin {
         }
     }
 
+    /// The type in `tys` of the value of type query `self` ([`crate::Target::TypeQuery`]): the
+    /// one answer the type checker, the lowering, and the borrow checker read.
+    pub fn query_ty(self, tys: &impl crate::types::Interner) -> crate::types::TypeId {
+        use crate::types::ids;
+        tys.fixed_ty(if self == Builtin::NeedsDrop { ids::BOOL } else { ids::USIZE })
+    }
+
     /// The row built-ins of `std.soa`, resolved in that module only.
     pub fn soa_only(self) -> bool {
         matches!(self, Builtin::SoaRowSize | Builtin::SoaRead | Builtin::SoaWrite)

@@ -1,0 +1,113 @@
+// Tests of the MIR builder's patterns over places (`mb_pat` with `mb_place`) on a program with a
+// stand-in std core: the sections, byte for byte what stage0 prints for the same source (the
+// decl ids of the program's ADTs filled in, the init dataflow's answers left `?`), of a `match`
+// on a part of a place behind a reference (by value, by reference, guarded, with
+// alternatives), a `match` as a method's receiver and argument, a `let` that binds by
+// reference into a part, an arm that assigns into parts; a constant a method or field step
+// takes, in a temporary of its own type; and the bodies refused: a guard's `&mut` borrows
+// (finding), a move out from behind a reference (finding).
+import mir;
+import test_mir_build;
+import text;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const SRC: &str = "struct D { pub id: u32 }\n\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\n\nstruct S { pub a: u32, pub b: u32 }\n\nimpl Copy for S {}\n\nenum E { A, B(D), C(u32, u32), R { x: u32, d: D } }\n\nstruct Q { pub e: E, pub n: u32, pub d: D, pub s: S }\n\nstruct W { pub q: Q, pub pr: (D, u32) }\n\nimpl S {\n    pub fn sum(&self) -> u32 { return self.a + self.b; }\n    pub fn set(&mut self, v: u32) { self.a = v; }\n    pub fn bump(&mut self) -> u32 { self.a = self.a + 1; return self.a; }\n    pub fn mk_d(&self) -> D { return D.{ id: self.a }; }\n}\n\nconst KS: S = S.{ a: 1, b: 2 };\n\nconst N: u32 = 7;\n\nfn rdd(x: &D) -> u32 { return x.id; }\n\nfn wr2(x: &mut u32) -> u32 { *x = 2; return 1; }\n\nfn take(d: D) -> u32 { return d.id; }\n\nfn scrut_field(q: &Q) -> u32 {\n    match q.e {\n        E.C(a, b) => { return a + b; }\n        _ => { return 0; }\n    }\n}\n\nfn scrut_field_ref(q: &Q) -> u32 {\n    match &q.e {\n        E.B(d) => { return rdd(d); }\n        E.R.{ x: x, d: d } => { return *x + rdd(d); }\n        _ => { return 0; }\n    }\n}\n\nfn guard_scrut_field(q: &Q) -> u32 {\n    match q.e {\n        E.C(a, _) if a > q.s.sum() => { return a; }\n        _ => { return 0; }\n    }\n}\n\nfn alts_field(q: &Q) -> u32 {\n    match q.e {\n        E.C(a, _) | E.R.{ x: a, d: _ } => { return a; }\n        _ => { return 0; }\n    }\n}\n\nfn match_recv(c: bool, p: S, q: S) -> u32 {\n    return (match c { true => p, false => q }).sum();\n}\n\nfn match_arg(c: bool, p: &mut S) {\n    p.set(match c { true => 1, false => 2 });\n}\n\nfn let_ref_field(w: &W) -> u32 {\n    let (d, n) = &w.pr;\n    return rdd(d) + *n;\n}\n\nfn arm_assign_field(q: &mut Q, e: E) {\n    match e {\n        E.C(a, _) => { q.n = a; }\n        _ => { q.s.b = 0; }\n    }\n}\n\nfn r_guard_mut_method(e: E, p: &mut S) -> u32 {\n    match e {\n        E.C(a, _) if p.bump() > a => { return 1; }\n        _ => { return 0; }\n    }\n}\n\nfn r_guard_reborrow(e: E, x: &mut u32) -> u32 {\n    match e {\n        E.C(a, _) if wr2(x) > a => { return 1; }\n        _ => { return 0; }\n    }\n}\n\nfn r_move_behind_ref(q: &Q) -> u32 {\n    match q.e {\n        E.B(d) => { return take(d); }\n        _ => { return 0; }\n    }\n}\n\nfn const_recv_same() -> u32 {\n    return N.popcount() + 3u32.popcount();\n}\n\nfn const_recv_other() -> u32 {\n    let d = KS.mk_d();\n    return d.id;\n}\n\nfn const_recv_ref() -> u32 {\n    return KS.sum();\n}\n\nfn const_field() -> u32 {\n    return KS.a + KS.b;\n}\n\nfn main() {}\n";
+const X_SCRUT_FIELD: &str = "t0 int u 32\nt1 ref t2\nt2 adt @Q\nt3 adt @E\nlocal l0 param0 4 t1 - - - -\nlocal l1 bind 11 t0 - - - matched\nlocal l2 bind 12 t0 - - - matched\nlocal l3 temp 15 t0 18 stmt - -\nlocal l4 temp 17 t0 18 stmt - -\nlocal l5 temp 17 t0 18 stmt - -\nblock b0 branch b1 b2\nblock b1 return\n  13 read copy l0.*.f0:t3 13\n  11 assign l1 init use copy l0.*.f0.v2:0:t0 11\n  12 assign l2 init use copy l0.*.f0.v2:1:t0 12\n  15 assign l3 init use copy l1 15\n  17 assign l4 init pure[copy l3 15, copy l2 16]\n  17 assign l5 init use copy l4 17\n  17 return copy l5 17\n  12 dead l2\n  11 dead l1\nblock b2 return\n  23 return const 23\nblock b3 unreachable\n";
+const X_SCRUT_FIELD_REF: &str = "t0 int u 32\nt1 ref t0\nt2 ref t5\nt3 ref t6\nt4 ref t7\nt5 adt @Q\nt6 adt @E\nt7 adt @D\nlocal l0 param0 4 t2 - - - -\nlocal l1 temp - t3 44 stmt - -\nlocal l2 bind 12 t4 - - - matched\nlocal l3 temp 18 t0 19 stmt 346:349 -\nlocal l4 bind 22 t1 - - - matched\nlocal l5 bind 24 t4 - - - matched\nlocal l6 temp 29 t0 35 stmt - -\nlocal l7 temp 33 t0 35 stmt 370:373 -\nlocal l8 temp 34 t0 35 stmt - -\nlocal l9 temp 34 t0 35 stmt - -\nloan L0 11 l0.*.f0:t6 - -\nloan L1 12 l1.*.v1:0:t7 - -\nloan L2 22 l1.*.v3:0:t0 - -\nloan L3 24 l1.*.v3:1:t7 - -\nblock b0 branch b1 b2 b3\n  11 assign l1 init ref l0.*.f0:t6 L0\nblock b1 return\n  13 read copy l1.*:t6 13\n  12 assign l2 init ref l1.*.v1:0:t7 L1\n  18 assign l3 init call[copy l2 16] tok 347 flows - stores[]\n  18 return copy l3 18\n  12 dead l2\nblock b2 return\n  26 read copy l1.*:t6 26\n  22 assign l4 init ref l1.*.v3:0:t0 L2\n  24 assign l5 init ref l1.*.v3:1:t7 L3\n  29 assign l6 init use copy l4.*:t0 29\n  33 assign l7 init call[copy l5 31] tok 371 flows - stores[]\n  34 assign l8 init pure[copy l6 29, copy l7 33]\n  34 assign l9 init use copy l8 34\n  34 return copy l9 34\n  24 dead l5\n  22 dead l4\nblock b3 return\n  40 return const 40\nblock b4 unreachable\n";
+const X_GUARD_SCRUT_FIELD: &str = "t0 int u 32\nt1 bool\nt2 ref t5\nt3 ref t6\nt4 ref t7\nt5 adt @Q\nt6 adt @E\nt7 adt @S\nlocal l0 param0 4 t2 - - - -\nlocal l1 temp - t3 30 stmt - -\nlocal l2 bind 11 t0 - - - guard\nlocal l3 temp 15 t0 19 guard - -\nlocal l4 temp - t4 19 guard - -\nlocal l5 temp 18 t0 19 guard 412:418 -\nlocal l6 temp 19 t1 19 guard - -\nlocal l7 bind 11 t0 - - - matched\nloan L0 10 l0.*.f0:t6 - -\nloan L1 18 l0.*.f3:t7 - -\nblock b0 branch b1 b3\nblock b1 branch b2 b3\n  - assign l1 init ref l0.*.f0:t6 L0\n  13 read copy l0.*.f0:t6 13\n  11 assign l2 init use copy l0.*.f0.v2:0:t0 11\n  15 assign l3 init use copy l2 15\n  18 assign l4 init ref l0.*.f3:t7 L1\n  18 assign l5 init call[copy l4 18] tok 416 flows - stores[]\n  19 assign l6 init pure[copy l3 15, copy l5 18]\n  19 read copy l6 19\n  - read copy l1 -\nblock b2 return\n  13 read copy l0.*.f0:t6 13\n  11 assign l7 init use copy l0.*.f0.v2:0:t0 11\n  20 return copy l7 20\n  11 dead l7\nblock b3 return\n  26 return const 26\nblock b4 unreachable\n";
+const X_ALTS_FIELD: &str = "t0 int u 32\nt1 ref t2\nt2 adt @Q\nt3 adt @E\nlocal l0 param0 4 t1 - - - -\nlocal l1 bind 11 t0 - - - matched\nblock b0 branch b1 b5\nblock b1 branch b2 b4\nblock b2 goto b3\n  13 read copy l0.*.f0:t3 13\n  11 assign l1 init use copy l0.*.f0.v2:0:t0 11\nblock b3 return\n  20 return copy l1 20\n  11 dead l1\nblock b4 goto b3\n  18 read copy l0.*.f0:t3 18\n  14 assign l1 init use copy l0.*.f0.v3:0:t0 14\nblock b5 return\n  26 return const 26\nblock b6 unreachable\n";
+const X_MATCH_RECV: &str = "t0 int u 32\nt1 bool\nt2 ref t3\nt3 adt @S\nlocal l0 param0 2 t1 - - - -\nlocal l1 param1 5 t3 - - - -\nlocal l2 param2 8 t3 - - - -\nlocal l3 temp 24 t3 27 stmt - -\nlocal l4 temp - t2 27 stmt - -\nlocal l5 temp 26 t0 27 stmt 505:521 -\nloan L0 26 l3 - -\nblock b0 branch b1 b3\nblock b1 goto b2\n  15 read copy l0 15\n  17 assign l3 init use copy l1 17\nblock b2 return\n  26 assign l4 init ref l3 L0\n  26 assign l5 init call[copy l4 26] tok 519 flows - stores[]\n  26 return copy l5 26\n  24 dead l3\nblock b3 goto b2\n  20 read copy l0 20\n  22 assign l3 init use copy l2 22\n";
+const X_MATCH_ARG: &str = "t0 int u 32\nt1 bool\nt2 ref mut t4\nt3 tuple\nt4 adt @S\nlocal l0 param0 2 t1 - - - -\nlocal l1 param1 7 t2 - - - -\nlocal l2 temp - t2 25 stmt - -\nlocal l3 temp 21 t0 25 stmt - -\nlocal l4 temp 23 t3 25 stmt 538:553 -\nloan L0 23 l1.*m:t4 - reserved\nloan L1 23 l1.*m:t4 - mut\nblock b0 branch b1 b3\n  23 assign l2 init ref-mut l1.*m:t4 L0\nblock b1 goto b2\n  12 read copy l0 12\n  14 assign l3 init use const 14\nblock b2 return\n  23 activate l2 L0 L1\n  23 assign l4 init call[move l2 23, copy l3 21] tok 540 flows - stores[]\n  27 return const 27\nblock b3 goto b2\n  17 read copy l0 17\n  19 assign l3 init use const 19\n";
+const X_LET_REF_FIELD: &str = "t0 int u 32\nt1 ref t0\nt2 ref t5\nt3 ref t6\nt4 ref t7\nt5 tuple t6 t0\nt6 adt @D\nt7 adt @W\nlocal l0 param0 4 t4 - - - -\nlocal l1 temp - t2 15 stmt - -\nlocal l2 bind 9 t3 - - - -\nlocal l3 bind 10 t1 - - - -\nlocal l4 temp 19 t0 23 stmt 580:583 -\nlocal l5 temp 22 t0 23 stmt - -\nlocal l6 temp 22 t0 23 stmt - -\nloan L0 14 l0.*.f1:t5 - -\nloan L1 9 l1.*.f0:t6 - -\nloan L2 10 l1.*.f1:t0 - -\nblock b0 return\n  14 assign l1 init ref l0.*.f1:t5 L0\n  9 assign l2 init ref l1.*.f0:t6 L1\n  10 assign l3 init ref l1.*.f1:t0 L2\n  19 assign l4 init call[copy l2 17] tok 581 flows - stores[]\n  22 assign l5 init pure[copy l4 19, copy l3.*:t0 21]\n  22 assign l6 init use copy l5 22\n  22 return copy l6 22\n";
+const X_ARM_ASSIGN_FIELD: &str = "t0 int u 32\nt1 ref mut t2\nt2 adt @Q\nt3 adt @E\nlocal l0 param0 4 t1 - - - -\nlocal l1 param1 7 t3 - - - -\nlocal l2 bind 10 t0 - - - matched\nblock b0 branch b1 b3\nblock b1 goto b2\n  12 read copy l1 12\n  10 assign l2 init use copy l1.v2:0:t0 10\n  15 assign l0.*m.f1:t0 set use copy l2 17\n  10 dead l2\nblock b2 return\n  7 drop l1\n  34 return const 34\nblock b3 goto b2\n  25 assign l0.*m.f3.f1:t0 set use const 27\ndrop end local 7 @E always\n";
+const X_CONST_RECV_SAME: &str = "t0 int u 32\nlocal l0 temp 4 t0 8 stmt 784:784 -\nlocal l1 temp 4 t0 8 stmt 784:788 -\nlocal l2 temp 6 t0 8 stmt 790:790 -\nlocal l3 temp 6 t0 8 stmt 790:794 -\nlocal l4 temp 7 t0 8 stmt - -\nlocal l5 temp 7 t0 8 stmt - -\nblock b0 return\n  4 assign l0 init use const 4\n  4 assign l1 init call[copy l0 4] tok 786 flows - stores[]\n  6 assign l2 init use const 6\n  6 assign l3 init call[copy l2 6] tok 792 flows - stores[]\n  7 assign l4 init pure[copy l1 4, copy l3 6]\n  7 assign l5 init use copy l4 7\n  7 return copy l5 7\n";
+
+test fn patterns_over_places() {
+    let r = test_mir_build.run_src(SRC);
+    debug.assert(test_mir_build.built(&r, "scrut_field", X_SCRUT_FIELD), "a variant of a field behind a reference: copies of its parts");
+    debug.assert(test_mir_build.built(&r, "scrut_field_ref", X_SCRUT_FIELD_REF), "`&` of a field: names by reference");
+    debug.assert(test_mir_build.built(&r, "guard_scrut_field", X_GUARD_SCRUT_FIELD), "a guard on a projected scrutinee that calls a method on a part");
+    debug.assert(test_mir_build.built(&r, "alts_field", X_ALTS_FIELD), "alternatives over a projected scrutinee");
+    debug.assert(test_mir_build.built(&r, "let_ref_field", X_LET_REF_FIELD), "a `let` pattern over `&` of a field");
+    debug.assert(test_mir_build.built(&r, "arm_assign_field", X_ARM_ASSIGN_FIELD), "arms that assign into parts behind a reference");
+}
+
+test fn matches_in_chains() {
+    let r = test_mir_build.run_src(SRC);
+    debug.assert(test_mir_build.built(&r, "match_recv", X_MATCH_RECV), "a value `match` as a method's receiver");
+    debug.assert(test_mir_build.built(&r, "match_arg", X_MATCH_ARG), "a value `match` as the argument of a two-phase call");
+    debug.assert(test_mir_build.built(&r, "const_recv_same", X_CONST_RECV_SAME), "constant receivers of the chain's type");
+}
+
+// Whether t has the line l (with its newline).
+fn has_line(t: &[u8], l: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < t.len() {
+        let mut e = i;
+        while t[e] != 10 {
+            e = e + 1;
+        }
+        if text.eq(&t[i..e + 1], l) { return true; }
+        i = e + 1;
+    }
+    return false;
+}
+
+// Whether fn `name` is built and its local `l0` is a temporary of the type its table writes
+// `ty` (`@X` filled in), named by one token: a constant the chain's first step takes, held in
+// a temporary of its own type that the head's text names.
+fn const_temp(r: &test_mir_build.Run, name: &str, ty: &str) -> bool {
+    let (lines, state) = test_mir_build.section(r, name);
+    if !text.eq_str(state.as_slice(), "ok") { return false; }
+    let t = lines.as_slice();
+    let mut tyw = vec.Vec::<u8>.new();
+    let mut made = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+    while i < t.len() {
+        let mut e = i;
+        while t[e] != 10 {
+            e = e + 1;
+        }
+        if text.starts_with(&t[i..e], mem.str_bytes("local l0 temp ")) {
+            // local l0 temp NODE TYPE STMT END MADE FLAGS
+            let mut w: usize = 0;
+            let mut a = i;
+            for q in i..e {
+                if t[q] != 32 { continue; }
+                if w == 4 { tyw.extend_from_slice(&t[a..q]); }
+                if w == 7 { made.extend_from_slice(&t[a..q]); }
+                w = w + 1;
+                a = q + 1;
+            }
+        }
+        i = e + 1;
+    }
+    if tyw.len() == 0 { return false; }
+    let mut want = vec.Vec::<u8>.new();
+    want.extend_from_slice(tyw.as_slice());
+    want.push(32);
+    want.extend_from_slice(test_mir_build.filled(r, ty).as_slice());
+    want.push(10);
+    let mk = made.as_slice();
+    let mut colon = mk.len();
+    for j in 0..mk.len() {
+        if mk[j] == 58 { colon = j; }
+    }
+    return has_line(t, want.as_slice()) && colon < mk.len() && text.eq(&mk[0..colon], &mk[colon + 1..mk.len()]);
+}
+
+test fn constants_taken_by_steps() {
+    let r = test_mir_build.run_src(SRC);
+    debug.assert(const_temp(&r, "const_recv_other", "adt @S"), "a constant receiver of another type than the chain's");
+    debug.assert(const_temp(&r, "const_recv_ref", "adt @S"), "a constant receiver borrowed for `&self`, the chain a `u32`");
+    debug.assert(const_temp(&r, "const_field", "adt @S"), "a field of a constant");
+}
+
+test fn refused_over_places() {
+    let r = test_mir_build.run_src(SRC);
+    debug.assert(test_mir_build.refused(&r, "r_guard_mut_method", mir.Q_FINDING), "a guard that calls a `&mut self` method");
+    debug.assert(test_mir_build.refused(&r, "r_guard_reborrow", mir.Q_FINDING), "a guard that reborrows a `&mut` param");
+    debug.assert(test_mir_build.refused(&r, "r_move_behind_ref", mir.Q_FINDING), "a name that moves a part from behind a reference");
+}

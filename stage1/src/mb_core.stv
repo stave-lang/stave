@@ -1,0 +1,1128 @@
+// The core forms of the MIR builder (`mb`): the fn body with its params, blocks and scopes,
+// statements with their temporaries, `let` of one name, assignments, `if`, `while`, `loop`,
+// `break`, `continue`, `return`, literals, paths, operators, casts, tuple and array values,
+// variant and struct values, and direct calls with their flows and stores. Each frame handler
+// follows the stage0 `cfg` fn of its form step by step; what it calls of another module's
+// (`mb_place`, `mb_pat`, `mb_for`, `mb_closure`, `mb_contract`) is a form of that module.
+//
+// A postfix chain is built here when it is a path (every step a segment the resolver took),
+// alone or called once as the chain's last step, or ends in a struct literal; any other chain
+// is `mb_place.chain_step`. A user operator is refused (`Q_USER_OP`): its target row names the
+// trait, not the impl method a reader of the statement needs.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import mb;
+import mir;
+import resolve;
+import sigs;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import prims.search;
+import prims.sort;
+
+const NONE: u32 = mb.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+const K_ARGS: u8 = node_kinds.KIND_ARGS;
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_CMP_OP: u8 = node_kinds.KIND_CMP_OP;
+const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
+const K_GENERIC_ARGS: u8 = node_kinds.KIND_GENERIC_ARGS;
+const K_GENERIC_PARAM: u8 = node_kinds.KIND_GENERIC_PARAM;
+const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_SELF_PARAM: u8 = node_kinds.KIND_SELF_PARAM;
+const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
+
+// What an operand list makes (`F_OPNDS`): a tuple or array value of the node's type, a variant
+// or struct value of its target row's type, a direct call; `OM_LIST`: nothing, the operands wait
+// for the caller's statement and a constant stands for the list on the value stack.
+const OM_AGG: u32 = 0;
+const OM_MAKE: u32 = 1;
+const OM_CALL: u32 = 2;
+pub const OM_LIST: u32 = 3;
+
+// Whether t is a type of the table.
+pub fn is_ty(t: u32) -> bool {
+    return t != NONE && t != UNK && t != ERR;
+}
+
+impl mb.Builder {
+    pub fn core_frame(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, op: u8) {
+        if op == mb.F_EXPR {
+            self.f_expr(x, m, top);
+        } else if op == mb.F_STMT {
+            self.f_stmt(x, m, top);
+        } else if op == mb.F_BLOCK {
+            self.f_block(x, m, top);
+        } else if op == mb.F_OPNDS {
+            self.f_opnds(x, m, top);
+        } else if op == mb.F_BINARY {
+            self.f_binary(x, m, top);
+        } else if op == mb.F_PURE {
+            self.f_pure(x, m, top);
+        } else if op == mb.F_LET {
+            self.f_let(x, m, top);
+        } else if op == mb.F_EXPR_STMT {
+            self.f_expr_stmt(x, m, top);
+        } else if op == mb.F_IF {
+            self.f_if(x, m, top);
+        } else if op == mb.F_RETURN {
+            self.f_return(x, m, top);
+        } else if op == mb.F_WHILE {
+            self.f_while(x, m, top);
+        } else if op == mb.F_LOOP {
+            self.f_loop(x, m, top);
+        } else if op == mb.F_LOGIC {
+            self.f_logic(x, m, top);
+        } else if op == mb.F_IF_EXPR {
+            self.f_if_expr(x, m, top);
+        } else if op == mb.F_CAST {
+            self.f_cast(x, m, top);
+        } else if op == mb.F_UNARY {
+            self.f_unary(x, m, top);
+        } else if op == mb.F_BODY {
+            self.f_body(x, m, top);
+        } else {
+            self.unknown(mir.Q_FORM);
+        }
+    }
+
+    // ---------- body, blocks, statements ----------
+
+    // The fn body: its params as locals of the outermost scope, its block, then the end of the
+    // body: the params' drops and the return of a unit value.
+    fn f_body(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let g = self.f_n.as_slice()[top] as usize;
+        if self.f_ph.as_slice()[top] == 0 {
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.push_scope();
+            let ps = consteval.child(x.tree, self.base, g, K_PARAMS);
+            if ps != NONE {
+                let ks = x.tree.kids.row(ps as usize);
+                let tys = x.sg.params.row(self.d as usize);
+                for i in 0..ks.len() {
+                    let p = self.base + ks[i] as usize;
+                    let ty = if i < tys.len() then tys[i] else NONE;
+                    let l = self.named_local(m, ty, mir.R_PARAM, p as% u32, 0);
+                    let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
+                    m.l_param.as_mut_slice()[row] = i as% u32;
+                    self.by_node.as_mut_slice()[p - self.lo] = l;
+                    let sp = consteval.child(x.tree, self.base, p, K_SELF_PARAM);
+                    if sp != NONE {
+                        self.by_node.as_mut_slice()[sp as usize - self.lo] = l;
+                        self.self_row = sp;
+                    }
+                    self.sc_local.push(l);
+                }
+            }
+            // the clauses at entry go first; their frame then builds the block
+            if x.st.contract(g as% u32) != NONE {
+                self.contract_entry(x, m, g);
+                return;
+            }
+            let b = consteval.child(x.tree, self.base, g, K_BLOCK);
+            if b != NONE { self.frame(mb.F_BLOCK, b as usize); }
+            return;
+        }
+        self.pop_frame();
+        if !self.open() { return; }
+        if self.end_with_result(x, m, g) { return; }
+        self.exit_path(x, m, 0, 0, 0, 0, true, mir.DP_END, NONE);
+        self.pending(mir.O_CONST, 0, 0, 0, NONE, g as% u32);
+        self.use_stmt(m, mir.K_RETURN, g as% u32);
+        self.terminate(mir.T_RETURN, NONE, NONE);
+    }
+
+    // A block: a scope of its own, its statements while the path is open.
+    fn f_block(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let b = self.f_n.as_slice()[top] as usize;
+        if self.f_a.as_slice()[top] == 0 {
+            self.f_a.as_mut_slice()[top] = 1;
+            self.push_scope();
+        }
+        let ks = x.tree.kids.row(b);
+        let i = self.f_ph.as_slice()[top] as usize;
+        if i < ks.len() && self.open() {
+            self.f_ph.as_mut_slice()[top] = (i + 1) as% u32;
+            self.frame(mb.F_STMT, self.base + ks[i] as usize);
+            return;
+        }
+        self.pop_frame();
+        self.pop_scope(x, m);
+    }
+
+    // A statement: opened, its form, then its temporaries end (a closed path forgets them).
+    fn f_stmt(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let s = self.f_n.as_slice()[top] as usize;
+        if self.f_ph.as_slice()[top] == 0 {
+            let i = self.open_stmt(x, s);
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.f_c.as_mut_slice()[top] = i;
+            self.enter_stmt(x, m, s);
+            return;
+        }
+        let i = self.f_c.as_slice()[top];
+        self.pop_frame();
+        if self.open() {
+            self.end_stmt_temps(x, m, i);
+        } else {
+            self.forget_stmt_temps(i);
+        }
+    }
+
+    // `let pat = init;`: the initializer, then the pattern bound to its value by move. `let _`
+    // moves nothing.
+    fn f_let(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let s = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(s);
+        if self.f_ph.as_slice()[top] == 0 {
+            let mut init = NONE;
+            for j in 0..ks.len() {
+                let c = self.base + ks[j] as usize;
+                if init == NONE && consteval.is_expr_kind(consteval.kind(x.tree, c)) { init = c as% u32; }
+            }
+            if init == NONE {
+                self.pop_frame();
+                return;
+            }
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.f_a.as_mut_slice()[top] = init;
+            self.frame(mb.F_EXPR, init as usize);
+            return;
+        }
+        let init = self.f_a.as_slice()[top] as usize;
+        let pat = self.base + ks[0] as usize;
+        self.pop_frame();
+        let tag = self.v_tag.as_slice()[self.v_tag.len() - 1];
+        if tag == mb.V_NEVER || !self.open() || consteval.tk(x.t, x.tree.tok.as_slice()[pat]) == terminals.T_UNDERSCORE {
+            self.pop_value();
+            return;
+        }
+        if !self.place_of(x, m, init) { return; }
+        let i = self.v_tag.len() - 1;
+        let local = self.v_local.as_slice()[i];
+        let plo = self.v_plo.as_slice()[i];
+        let pn = self.v_pn.as_slice()[i];
+        let ty = self.v_ty.as_slice()[i];
+        self.pop_value();
+        let a = x.tree.tok.as_slice()[pat];
+        let ak = consteval.tk(x.t, a);
+        if ak != terminals.T_KW_MUT && (ak != terminals.T_IDENT || x.tree.tok_end.as_slice()[pat] != a + 1) {
+            self.bind_pattern(x, m, pat, local, plo, pn, ty, init);
+            return;
+        }
+        if self.depth + 1 > tc_rows.MAX_DEPTH {
+            self.unsupported(mir.U_PAT_DEEP);
+            return;
+        }
+        // one name: the value moves into its local
+        let l = self.binding_local(x, m, pat, false);
+        let lt = self.local_ty(m, l);
+        self.op_of_place(x, m, local, plo, pn, ty, pat as% u32, true);
+        let _ = self.assign(m, pat as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+    }
+
+    // Whether the operator at token tok is a user one (its target row), which is not built: the
+    // body is refused.
+    pub fn user_op(&mut self, x: &mb.In, tok: u32) -> bool {
+        let (lo, hi) = x.fx.at(tok);
+        if lo == hi { return false; }
+        self.unknown(if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_OP then mir.Q_USER_OP else mir.Q_TARGET);
+        return true;
+    }
+
+    // An expression statement: `place = e`, `place op= e`, or an expression alone. The place is
+    // evaluated first; `op=` reads it there; the value the write replaces is dropped after the
+    // right side, before the write.
+    fn f_expr_stmt(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let es = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(es);
+        let ph = self.f_ph.as_slice()[top];
+        if ph == 0 {
+            if ks.len() == 0 {
+                self.pop_frame();
+                return;
+            }
+            self.f_ph.as_mut_slice()[top] = if ks.len() >= 3 then 1u32 else 9u32;
+            self.frame(mb.F_EXPR, self.base + ks[0] as usize);
+            return;
+        }
+        if ph == 9 {
+            self.pop_frame();
+            self.pop_value();
+            return;
+        }
+        let lhs = self.base + ks[0] as usize;
+        let op = self.base + ks[1] as usize;
+        let rhs = self.base + ks[2] as usize;
+        if ph == 1 {
+            let i = self.v_tag.len() - 1;
+            let tag = self.v_tag.as_slice()[i];
+            if tag == mb.V_NEVER {
+                self.pop_frame();
+                self.pop_value();
+                return;
+            }
+            let local = self.v_local.as_slice()[i];
+            let pn = self.v_pn.as_slice()[i];
+            // a target no binding holds is a finding; a part of a place is `mb_place`'s
+            if tag == mb.V_CONST || (pn == 0 && self.local_role(m, local) == mir.R_TEMP) {
+                self.unknown(mir.Q_FINDING);
+                return;
+            }
+            if pn != 0 || self.local_role(m, local) == mir.R_STATIC {
+                self.assign_place(x, m, es);
+                return;
+            }
+            let compound = consteval.tk(x.t, x.tree.tok.as_slice()[op]) != terminals.T_EQ;
+            if compound {
+                let ty = self.v_ty.as_slice()[i];
+                self.op_of_place(x, m, local, 0, 0, ty, lhs as% u32, false);
+                self.hold(x, m);
+            }
+            self.f_ph.as_mut_slice()[top] = 2;
+            self.f_a.as_mut_slice()[top] = if compound then 1u32 else 0u32;
+            self.frame(mb.F_EXPR, rhs);
+            return;
+        }
+        let compound = self.f_a.as_slice()[top] == 1;
+        self.pop_frame();
+        if !self.operand(x, m, rhs, true) {
+            if compound { self.drop_pending(1); }
+            self.pop_value();
+            return;
+        }
+        let i = self.v_tag.len() - 1;
+        let local = self.v_local.as_slice()[i];
+        let ty = self.v_ty.as_slice()[i];
+        self.pop_value();
+        let glue = ty != NONE && self.needs_drop(x, ty);
+        if glue { self.hold(x, m); }
+        let mut rv = mir.RV_USE;
+        let mut k: usize = 1;
+        if compound {
+            if self.user_op(x, x.tree.tok.as_slice()[op]) { return; }
+            rv = mir.RV_PURE;
+            k = 2;
+        }
+        if glue { self.drop_at(x, m, local, 0, 0, ty, mir.DP_ASSIGN, lhs as% u32, mir.DO_OLD, NONE, lhs as% u32); }
+        let _ = self.assign(m, lhs as% u32, local, 0, 0, ty, false, rv, k);
+    }
+
+    // `if c { .. } else ..`: the condition a statement of its own, read where it is evaluated.
+    fn f_if(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(n);
+        let ph = self.f_ph.as_slice()[top];
+        if ks.len() < 2 {
+            self.pop_frame();
+            return;
+        }
+        let c = self.base + ks[0] as usize;
+        if ph == 0 {
+            let i = self.open_stmt(x, c);
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.f_c.as_mut_slice()[top] = i;
+            self.frame(mb.F_EXPR, c);
+            return;
+        }
+        if ph == 1 {
+            let _ = self.read_here(x, m, c);
+            self.end_stmt_temps(x, m, self.f_c.as_slice()[top]);
+            if !self.open() {
+                self.pop_frame();
+                return;
+            }
+            let bt = self.new_block();
+            let join = self.new_block();
+            let be = if ks.len() > 2 then self.new_block() else join;
+            self.terminate(mir.T_BRANCH, bt, be);
+            self.switch_to(bt);
+            self.f_ph.as_mut_slice()[top] = 2;
+            self.f_a.as_mut_slice()[top] = join;
+            self.f_b.as_mut_slice()[top] = be;
+            self.frame(mb.F_BLOCK, self.base + ks[1] as usize);
+            return;
+        }
+        let join = self.f_a.as_slice()[top];
+        self.goto(join);
+        if ph == 2 && ks.len() > 2 {
+            let e = self.base + ks[2] as usize;
+            self.switch_to(self.f_b.as_slice()[top]);
+            self.f_ph.as_mut_slice()[top] = 3;
+            self.frame(if consteval.kind(x.tree, e) == K_IF_STMT then mb.F_IF else mb.F_BLOCK, e);
+            return;
+        }
+        self.pop_frame();
+        self.switch_to(join);
+    }
+
+    pub fn push_loop(&mut self, head: u32, exit: u32) {
+        self.lp_head.push(head);
+        self.lp_exit.push(exit);
+        self.lp_scopes.push(self.sc_lo.len() as% u32);
+        self.lp_drops.push(self.temps.len() as% u32);
+        self.lp_made.push(self.made.len() as% u32);
+        self.lp_open.push(self.os_node.len() as% u32);
+    }
+
+    // The innermost loop ends: its row (head, exit, the first block after its blocks).
+    pub fn pop_loop(&mut self, m: &mut mir.Mir, head: u32, exit: u32) {
+        let n = self.lp_head.len() - 1;
+        self.lp_head.truncate(n);
+        self.lp_exit.truncate(n);
+        self.lp_scopes.truncate(n);
+        self.lp_drops.truncate(n);
+        self.lp_made.truncate(n);
+        self.lp_open.truncate(n);
+        m.lp_head.push(head);
+        m.lp_exit.push(exit);
+        m.lp_end.push(self.k_term.len() as% u32);
+    }
+
+    // `while c { .. }`: head (the condition, a statement of its own), body, exit.
+    fn f_while(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let s = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(s);
+        let c = self.base + ks[0] as usize;
+        let ph = self.f_ph.as_slice()[top];
+        if ph == 0 {
+            let head = self.new_block();
+            let _ = self.new_block();
+            let _ = self.new_block();
+            self.goto(head);
+            self.switch_to(head);
+            let i = self.open_stmt(x, c);
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.f_a.as_mut_slice()[top] = head;
+            self.f_c.as_mut_slice()[top] = i;
+            self.frame(mb.F_EXPR, c);
+            return;
+        }
+        let head = self.f_a.as_slice()[top];
+        if ph == 1 {
+            let _ = self.read_here(x, m, c);
+            self.end_stmt_temps(x, m, self.f_c.as_slice()[top]);
+            self.terminate(mir.T_BRANCH, head + 1, head + 2);
+            self.switch_to(head + 1);
+            self.push_loop(head, head + 2);
+            self.f_ph.as_mut_slice()[top] = 2;
+            self.frame(mb.F_BLOCK, self.base + ks[1] as usize);
+            return;
+        }
+        self.pop_frame();
+        self.goto(head);
+        self.pop_loop(m, head, head + 2);
+        self.switch_to(head + 2);
+    }
+
+    // `loop { .. }`: body (its own head), exit.
+    fn f_loop(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let s = self.f_n.as_slice()[top] as usize;
+        if self.f_ph.as_slice()[top] == 0 {
+            let body = self.new_block();
+            let exit = self.new_block();
+            self.goto(body);
+            self.switch_to(body);
+            self.push_loop(body, exit);
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.f_a.as_mut_slice()[top] = body;
+            self.frame(mb.F_BLOCK, self.base + x.tree.kids.row(s)[0] as usize);
+            return;
+        }
+        let body = self.f_a.as_slice()[top];
+        self.pop_frame();
+        self.goto(body);
+        self.pop_loop(m, body, body + 1);
+        self.switch_to(body + 1);
+    }
+
+    // `break;` / `continue;` at statement row s: the drops of what the jump leaves, then the
+    // jump to the innermost loop's exit or head.
+    pub fn break_continue(&mut self, x: &mb.In, m: &mut mir.Mir, s: usize, is_break: bool) {
+        let n = self.lp_head.len();
+        if n == 0 {
+            self.terminate(mir.T_UNREACHABLE, NONE, NONE);
+            return;
+        }
+        let target = if is_break then self.lp_exit.as_slice()[n - 1] else self.lp_head.as_slice()[n - 1];
+        let scopes = self.lp_scopes.as_slice()[n - 1] as usize;
+        let first = self.lp_open.as_slice()[n - 1] as usize;
+        let drops = self.lp_drops.as_slice()[n - 1] as usize;
+        let made = self.lp_made.as_slice()[n - 1] as usize;
+        self.exit_path(x, m, scopes, first, drops, made, false, mir.DP_JUMP, x.tree.tok.as_slice()[s]);
+        self.goto(target);
+    }
+
+    // Returns the last waiting operand from the fn at exit (point, at): the return, then the
+    // drops of everything the frame exit leaves. A fn with an `ensures` returns through its
+    // `result` (`leave_result`).
+    pub fn leave(&mut self, x: &mb.In, m: &mut mir.Mir, point: u8, at: u32) {
+        self.env_free(x, m);
+        if self.leave_result(x, m, point, at) { return; }
+        let node = self.p_node.as_slice()[self.p_node.len() - 1];
+        self.use_stmt(m, mir.K_RETURN, node);
+        self.exit_path(x, m, 0, 0, 0, 0, true, point, at);
+        self.terminate(mir.T_RETURN, NONE, NONE);
+    }
+
+    // `return e;` / `return;`.
+    fn f_return(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let s = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(s);
+        if self.f_ph.as_slice()[top] == 0 && ks.len() > 0 {
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.frame(mb.F_EXPR, self.base + ks[0] as usize);
+            return;
+        }
+        self.pop_frame();
+        if ks.len() > 0 {
+            if !self.operand(x, m, self.base + ks[0] as usize, true) { return; }
+        } else {
+            self.pending(mir.O_CONST, 0, 0, 0, NONE, s as% u32);
+        }
+        self.leave(x, m, mir.DP_RETURN, x.tree.tok.as_slice()[s]);
+    }
+
+    // ---------- expressions ----------
+
+    // An expression: its form's value, the coercion made at it, and the end of the path when
+    // its type is `never`. A closed path gives a value that never comes.
+    fn f_expr(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        if self.f_ph.as_slice()[top] == 0 {
+            if !self.open() {
+                self.pop_frame();
+                self.value(mb.V_NEVER, 0, 0, 0, NONE);
+                return;
+            }
+            if self.depth + 1 > tc_rows.MAX_DEPTH {
+                self.pop_frame();
+                self.unsupported(mir.U_EXPR_DEEP);
+                self.terminate(mir.T_UNREACHABLE, NONE, NONE);
+                self.value(mb.V_NEVER, 0, 0, 0, NONE);
+                return;
+            }
+            self.depth = self.depth + 1;
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.enter_expr(x, m, n);
+            return;
+        }
+        self.pop_frame();
+        let co = x.fx.co.as_slice()[n];
+        let ck = co & tc_facts.C_KIND;
+        // a coercion that borrows is `mb_place`'s; every other one leaves the value as it is
+        if co & tc_facts.C_REBORROW != 0 || ck == tc_facts.C_MUT_SHARED || ck == tc_facts.C_FMT_STR || ck == tc_facts.C_UNK { self.coerce(x, m, n, co); }
+        self.depth = self.depth - 1;
+        let ty = x.nty[n];
+        if self.open() && is_ty(ty) && x.sg.cx.tab.tag_of(ty) == types.TK_NEVER {
+            self.terminate(mir.T_UNREACHABLE, NONE, NONE);
+            self.never_value();
+        }
+    }
+
+    // A value `if`: the condition read, a temporary of the node, each branch a statement of
+    // its own that assigns it.
+    fn f_if_expr(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(n);
+        let ph = self.f_ph.as_slice()[top];
+        if ks.len() < 3 {
+            self.unknown(mir.Q_FORM);
+            return;
+        }
+        let c = self.base + ks[0] as usize;
+        if ph == 0 {
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.frame(mb.F_EXPR, c);
+            return;
+        }
+        let ty = x.nty[n];
+        if ph == 1 {
+            let _ = self.read_here(x, m, c);
+            if !self.open() {
+                self.pop_frame();
+                self.value(mb.V_NEVER, 0, 0, 0, NONE);
+                return;
+            }
+            let t = self.temp(x, m, ty, n as% u32, n as% u32);
+            let b0 = self.new_block();
+            let _ = self.new_block();
+            let _ = self.new_block();
+            self.terminate(mir.T_BRANCH, b0, b0 + 1);
+            self.switch_to(b0);
+            let e = self.base + ks[1] as usize;
+            let _ = self.open_stmt(x, e);
+            self.f_ph.as_mut_slice()[top] = 2;
+            self.f_a.as_mut_slice()[top] = t;
+            self.f_b.as_mut_slice()[top] = b0;
+            self.frame(mb.F_EXPR, e);
+            return;
+        }
+        let t = self.f_a.as_slice()[top];
+        let b0 = self.f_b.as_slice()[top];
+        let e = self.base + ks[(ph - 1) as usize] as usize;
+        if self.operand(x, m, e, true) {
+            let _ = self.assign(m, e as% u32, t, 0, 0, ty, true, mir.RV_USE, 1);
+        }
+        // every statement opened inside the branch is closed: the innermost open is the branch
+        let os = self.os_node.len();
+        if os == 0 || self.os_node.as_slice()[os - 1] != e as% u32 {
+            self.unknown(mir.Q_SELF_CHECK);
+            return;
+        }
+        self.end_stmt_temps(x, m, (os - 1) as% u32);
+        if self.open() { self.f_c.as_mut_slice()[top] = 1; }
+        self.goto(b0 + 2);
+        if ph == 2 {
+            self.switch_to(b0 + 1);
+            let e2 = self.base + ks[2] as usize;
+            let _ = self.open_stmt(x, e2);
+            self.f_ph.as_mut_slice()[top] = 3;
+            self.frame(mb.F_EXPR, e2);
+            return;
+        }
+        let reached = self.f_c.as_slice()[top] == 1;
+        self.pop_frame();
+        self.switch_to(b0 + 2);
+        if !reached {
+            self.terminate(mir.T_UNREACHABLE, NONE, NONE);
+            self.value(mb.V_NEVER, 0, 0, 0, NONE);
+            return;
+        }
+        if ty != NONE && self.needs_drop(x, ty) { self.temps.push(t); }
+        self.value(mb.V_PLACE, t, 0, 0, ty);
+    }
+
+    // A comparison or range: the operands read left to right, each where it stands; a value
+    // without origins.
+    fn f_pure(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(n);
+        let mut i = self.f_ph.as_slice()[top] as usize;
+        if self.f_b.as_slice()[top] == 1 {
+            self.f_b.as_mut_slice()[top] = 0;
+            let c = self.base + ks[i - 1] as usize;
+            if !self.operand(x, m, c, false) {
+                let k = self.f_a.as_slice()[top] as usize;
+                self.pop_frame();
+                self.drop_pending(k);
+                self.value(mb.V_NEVER, 0, 0, 0, NONE);
+                return;
+            }
+            let k = self.f_a.as_slice()[top] + 1;
+            self.f_a.as_mut_slice()[top] = k;
+        }
+        while i < ks.len() && consteval.kind(x.tree, self.base + ks[i] as usize) == K_CMP_OP {
+            i = i + 1;
+        }
+        if i < ks.len() {
+            if self.f_a.as_slice()[top] > 0 { self.hold(x, m); }
+            self.f_ph.as_mut_slice()[top] = (i + 1) as% u32;
+            self.f_b.as_mut_slice()[top] = 1;
+            self.frame(mb.F_EXPR, self.base + ks[i] as usize);
+            return;
+        }
+        let k = self.f_a.as_slice()[top] as usize;
+        self.pop_frame();
+        let _ = self.put_temp(x, m, mir.RV_PURE, k, x.nty[n], n);
+    }
+
+    // A binary operator chain: the operands are copies read left to right, the left one where
+    // it stands; from the second operator on it is the temporary of the one before.
+    fn f_binary(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(n);
+        let ty = x.nty[n];
+        if self.f_ph.as_slice()[top] == 0 {
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.frame(mb.F_EXPR, self.base + ks[0] as usize);
+            return;
+        }
+        let j = self.f_a.as_slice()[top] as usize;
+        let c = self.base + ks[j] as usize;
+        if !self.operand(x, m, c, false) {
+            self.pop_frame();
+            if j > 0 { self.drop_pending(1); }
+            self.value(mb.V_NEVER, 0, 0, 0, NONE);
+            return;
+        }
+        if j > 0 {
+            if self.user_op(x, x.tree.tok.as_slice()[c] - 1) { return; }
+            let _ = self.put_temp(x, m, mir.RV_PURE, 2, ty, n);
+            let i = self.v_tag.len() - 1;
+            if self.v_tag.as_slice()[i] != mb.V_PLACE {
+                self.pop_frame();
+                return;
+            }
+            let t = self.v_local.as_slice()[i];
+            self.pop_value();
+            self.op_of_place(x, m, t, 0, 0, ty, n as% u32, false);
+        }
+        if j + 1 < ks.len() {
+            self.hold(x, m);
+            self.f_a.as_mut_slice()[top] = (j + 1) as% u32;
+            self.frame(mb.F_EXPR, self.base + ks[j + 1] as usize);
+            return;
+        }
+        self.pop_frame();
+        let _ = self.put_temp(x, m, mir.RV_USE, 1, ty, n);
+    }
+
+    // `a && b`, `a || b`: each operand decides a branch and is read before its block ends.
+    fn f_logic(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(n);
+        if self.f_ph.as_slice()[top] == 0 {
+            let join = self.new_block();
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.f_a.as_mut_slice()[top] = join;
+            self.frame(mb.F_EXPR, self.base + ks[0] as usize);
+            return;
+        }
+        let join = self.f_a.as_slice()[top];
+        let i = self.f_b.as_slice()[top] as usize;
+        let _ = self.read_here(x, m, self.base + ks[i] as usize);
+        if self.open() {
+            if i + 1 < ks.len() {
+                let nx = self.new_block();
+                self.terminate(mir.T_BRANCH, nx, join);
+                self.switch_to(nx);
+                self.f_b.as_mut_slice()[top] = (i + 1) as% u32;
+                self.frame(mb.F_EXPR, self.base + ks[i + 1] as usize);
+                return;
+            }
+            self.goto(join);
+        }
+        self.pop_frame();
+        self.switch_to(join);
+        let _ = self.put_temp(x, m, mir.RV_PURE, 0, x.nty[n], n);
+    }
+
+    // A cast: a use of the operand when the result can hold borrows or is not Copy, else a
+    // value without origins.
+    fn f_cast(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let first = self.base + x.tree.kids.row(n)[0] as usize;
+        if self.f_ph.as_slice()[top] == 0 {
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.frame(mb.F_EXPR, first);
+            return;
+        }
+        self.pop_frame();
+        let ty = x.nty[n];
+        let tab = &x.sg.cx.tab;
+        let i = self.v_tag.len() - 1;
+        if self.v_tag.as_slice()[i] == mb.V_PLACE && is_ty(ty) && tab.tag_of(ty) == types.TK_PTR && tab.a_of(ty) == 1 {
+            // a `&mut T` place cast to `*mut` is a reborrow of it
+            let pt = self.v_ty.as_slice()[i];
+            let fresh = self.v_pn.as_slice()[i] == 0 && self.is_temp(m, self.v_local.as_slice()[i]);
+            if is_ty(pt) && tab.tag_of(pt) == types.TK_REF && tab.a_of(pt) == 1 && !fresh {
+                self.cast_ptr(x, m, n);
+                return;
+            }
+        }
+        let by_value = self.ref_like(x, ty) || !self.is_copy(x, ty);
+        if !self.operand(x, m, first, by_value) {
+            self.value(mb.V_NEVER, 0, 0, 0, NONE);
+            return;
+        }
+        let _ = self.put_temp(x, m, if by_value then mir.RV_USE else mir.RV_PURE, 1, ty, n);
+    }
+
+    // The form of unary expression row n.
+    pub fn enter_unary(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize) {
+        let a = consteval.tk(x.t, x.tree.tok.as_slice()[n]);
+        let ks = x.tree.kids.row(n);
+        if ks.len() == 0 {
+            self.unknown(mir.Q_FORM);
+        } else if a == terminals.T_KW_UNSAFE {
+            self.frame(mb.F_EXPR, self.base + ks[ks.len() - 1] as usize);
+        } else if a == terminals.T_STAR {
+            self.enter_deref(x, m, n);
+        } else if a == terminals.T_AMP || a == terminals.T_AMP_AMP {
+            self.enter_borrow(x, m, n);
+        } else {
+            self.frame(mb.F_UNARY, n);
+        }
+    }
+
+    // `-e`, `!e`, `~e`: the operand a copy, a value without origins.
+    fn f_unary(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(n);
+        let c = self.base + ks[ks.len() - 1] as usize;
+        if self.f_ph.as_slice()[top] == 0 {
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.frame(mb.F_EXPR, c);
+            return;
+        }
+        self.pop_frame();
+        if !self.operand(x, m, c, false) {
+            self.value(mb.V_NEVER, 0, 0, 0, NONE);
+            return;
+        }
+        if self.user_op(x, x.tree.tok.as_slice()[n]) { return; }
+        let _ = self.put_temp(x, m, mir.RV_PURE, 1, x.nty[n], n);
+    }
+
+    // The form of primary row n that is no path head: a literal, `self`, parentheses, a tuple,
+    // an array, an f-string, a closure.
+    pub fn enter_primary(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize) {
+        let a = x.tree.tok.as_slice()[n];
+        let k = consteval.tk(x.t, a);
+        let ks = x.tree.kids.row(n);
+        if k == terminals.T_INT_LIT || k == terminals.T_FLOAT_LIT || k == terminals.T_KW_TRUE || k == terminals.T_KW_FALSE || k == terminals.T_CHAR_LIT || k == terminals.T_STR_LIT {
+            self.value(mb.V_CONST, 0, 0, 0, NONE);
+        } else if k == terminals.T_FMT_LIT {
+            self.enter_fstring(x, m, n);
+        } else if k == terminals.T_KW_SELF {
+            if self.self_row == NONE {
+                self.unknown(mir.Q_PATH);
+                return;
+            }
+            let l = self.local_at(x, m, self.self_row as usize);
+            if l == NONE {
+                self.unknown(mir.Q_PATH);
+                return;
+            }
+            self.value(mb.V_PLACE, l, 0, 0, self.local_ty(m, l));
+        } else if k == terminals.T_L_PAREN {
+            if ks.len() == 0 {
+                self.value(mb.V_CONST, 0, 0, 0, NONE);
+            } else if ks.len() == 1 && consteval.tk(x.t, x.mate[a as usize] - 1) != terminals.T_COMMA {
+                self.frame(mb.F_EXPR, self.base + ks[0] as usize);
+            } else {
+                self.operands(n, n, ks.len(), OM_AGG, NONE);
+            }
+        } else if k == terminals.T_L_BRACKET {
+            // `[e; n]` evaluates `e` alone
+            let rep = ks.len() == 2 && consteval.tk(x.t, x.tree.tok_end.as_slice()[self.base + ks[0] as usize]) == terminals.T_SEMI;
+            self.operands(n, n, if rep then 1usize else ks.len(), OM_AGG, NONE);
+        } else if k == terminals.T_KW_FN {
+            self.enter_closure(x, m, n);
+        } else {
+            self.unknown(mir.Q_FORM);
+        }
+    }
+
+    // The first `count` children of row list are evaluated in order as by-value operands of
+    // the value of row n, made as `mode` says (row: the target row of a call or literal).
+    pub fn operands(&mut self, n: usize, list: usize, count: usize, mode: u32, row: u32) {
+        self.frame(mb.F_OPNDS, n);
+        let top = self.f_op.len() - 1;
+        self.f_a.as_mut_slice()[top] = list as% u32;
+        self.f_b.as_mut_slice()[top] = count as% u32 | (mode << 24);
+        self.f_c.as_mut_slice()[top] = row;
+    }
+
+    // Operands in order: each takes its value where it is evaluated (the one before is held
+    // until the next is evaluated), then the statement that takes them all.
+    fn f_opnds(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let list = self.f_a.as_slice()[top] as usize;
+        let count = (self.f_b.as_slice()[top] & 0xff_ffff) as usize;
+        let mode = self.f_b.as_slice()[top] >> 24;
+        let ph = self.f_ph.as_slice()[top];
+        let mut i = (ph / 2) as usize;
+        if ph % 2 == 1 {
+            let c = self.base + x.tree.kids.row(list)[i] as usize;
+            if !self.operand(x, m, c, true) {
+                self.pop_frame();
+                self.drop_pending(i);
+                self.value(mb.V_NEVER, 0, 0, 0, NONE);
+                return;
+            }
+            i = i + 1;
+        }
+        if i < count {
+            if i > 0 { self.hold(x, m); }
+            self.f_ph.as_mut_slice()[top] = (2 * i + 1) as% u32;
+            self.frame(mb.F_EXPR, self.base + x.tree.kids.row(list)[i] as usize);
+            return;
+        }
+        let row = self.f_c.as_slice()[top];
+        self.pop_frame();
+        if mode == OM_AGG {
+            let _ = self.put_temp(x, m, mir.RV_AGG, count, x.nty[n], n);
+        } else if mode == OM_MAKE {
+            let ty = x.fx.val.as_slice()[row as usize];
+            if !is_ty(ty) {
+                self.unknown(mir.Q_TARGET);
+                return;
+            }
+            let _ = self.put_temp(x, m, mir.RV_AGG, count, ty, n);
+            self.name_step(x, m, n, x.mate[x.fx.tok.as_slice()[row as usize] as usize]);
+        } else if mode == OM_LIST {
+            self.value(mb.V_CONST, 0, 0, 0, NONE);
+        } else {
+            let paren = x.fx.tok.as_slice()[row as usize];
+            self.call_finish(x, m, n, row as usize, count, x.nty[n], x.mate[paren as usize]);
+            self.drop_env(x, x.nty[n]);
+        }
+    }
+
+    // The temporary on top of the value stack, made by a step of the chain of row n, holds the
+    // chain up to the step's last token `end`.
+    fn name_step(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, end: u32) {
+        let i = self.v_tag.len() - 1;
+        if self.v_tag.as_slice()[i] != mb.V_PLACE { return; }
+        let row = m.lo(self.body, mir.P_LOCAL) + self.v_local.as_slice()[i] as usize;
+        m.l_mfrom.as_mut_slice()[row] = x.tree.tok.as_slice()[n];
+        m.l_mto.as_mut_slice()[row] = end;
+    }
+
+    // The call of target row `row` (a fn, a method named through its type or trait, a method
+    // of the receiver that is the first operand) with the last k waiting operands, a step of
+    // the chain of row n: its flows when the result (of type ret) carries origins, its stores,
+    // its result in a temporary of row n, which holds the chain up to token end (NONE: named
+    // by the caller).
+    pub fn call_finish(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, row: usize, k: usize, ret: u32, end: u32) {
+        let decl = x.fx.decl.as_slice()[row] as usize;
+        let paren = x.fx.tok.as_slice()[row];
+        if decl >= x.sg.sflags.len() || x.sg.sflags.as_slice()[decl] & sigs.SF_BUILT == 0 {
+            self.unknown(mir.Q_CALLEE);
+            return;
+        }
+        if !self.open() {
+            self.drop_pending(k);
+            self.value(mb.V_NEVER, 0, 0, 0, NONE);
+            return;
+        }
+        let first = self.p_mode.len() - k;
+        self.tmp.clear();
+        let mut nf: u32 = 0;
+        let rf = x.sg.rfrom.row(decl);
+        if is_ty(ret) && rf.len() > 0 && self.ref_like(x, ret) {
+            // every entry is one the signature check accepted: by param, `copy` last, each once
+            if search.contains(x.bad_from, x.ds.item.as_slice()[decl]) {
+                self.unknown(mir.Q_CALLEE);
+                return;
+            }
+            self.tmp64.clear();
+            for j in 0..rf.len() {
+                self.tmp64.push(((rf[j] & 0xffff_ffff) << 1) | (rf[j] >> 32));
+            }
+            let perm = sort.sort_perm(self.tmp64.as_slice());
+            for j in 0..perm.len() {
+                let w = self.tmp64.as_slice()[perm.as_slice()[j] as usize] as% u32;
+                if nf > 0 && self.tmp.as_slice()[self.tmp.len() - 1] == w { continue; }
+                self.tmp.push(w);
+                nf = nf + 1;
+            }
+        }
+        let mut ns: u32 = 0;
+        let pf = x.sg.pfrom.row(decl);
+        for j in 0..pf.len() {
+            let target = (pf[j] >> 33) as usize;
+            let source = ((pf[j] >> 1) & 0xffff_ffff) as usize;
+            if target >= k || source >= k { continue; }
+            if self.p_mode.as_slice()[first + target] == mir.O_CONST || self.p_mode.as_slice()[first + source] == mir.O_CONST { continue; }
+            let tt = self.p_ty.as_slice()[first + target];
+            let mut into = !is_ty(tt);
+            if is_ty(tt) && (x.sg.cx.tab.tag_of(tt) == types.TK_REF || x.sg.cx.tab.tag_of(tt) == types.TK_PTR) { into = self.ref_like(x, x.sg.cx.tab.b_of(tt)); }
+            if !self.ref_like(x, self.p_ty.as_slice()[first + source]) { continue; }
+            self.tmp.push((target as% u32) << 1 | (if into then 1u32 else 0u32));
+            self.tmp.push((source as% u32) << 1 | (pf[j] & 1) as% u32);
+            ns = ns + 1;
+        }
+        let s = self.put_temp(x, m, mir.RV_CALL, k, ret, n);
+        if s != NONE {
+            let si = s as usize;
+            self.stm.x.as_mut_slice()[si] = paren;
+            self.stm.aux.as_mut_slice()[si] = row as% u32;
+            if nf > 0 {
+                let f = self.stm.flags.as_slice()[si];
+                self.stm.flags.as_mut_slice()[si] = f | mir.SF_NAMED;
+            }
+            self.stm.w_lo.as_mut_slice()[si] = (m.words.len() - m.lo(self.body, mir.P_WORD)) as% u32;
+            self.stm.nf.as_mut_slice()[si] = nf;
+            self.stm.ns.as_mut_slice()[si] = ns;
+            m.words.extend_from_slice(self.tmp.as_slice());
+        }
+        if end != NONE { self.name_step(x, m, n, end); }
+        if is_ty(ret) && x.sg.cx.tab.tag_of(ret) == types.TK_NEVER {
+            self.terminate(mir.T_UNREACHABLE, NONE, NONE);
+            self.never_value();
+        }
+    }
+
+    // ---------- chains ----------
+
+    // The row of the use keyed at the chain's head (rows ulo..uhi) whose identifier starts at
+    // byte off, or NONE.
+    pub fn use_at(&self, x: &mb.In, ulo: usize, uhi: usize, off: u32) -> u32 {
+        for u in ulo..uhi {
+            if x.sg.cx.uses.off.as_slice()[u] == off { return u as% u32; }
+        }
+        return NONE;
+    }
+
+    // The postfix chain at row n (a `Postfix`, or a `Primary` that is a path head). Built
+    // here: a path, alone or with one call or struct literal as its last step.
+    pub fn enter_chain(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize) {
+        let post = consteval.kind(x.tree, n) == K_POSTFIX;
+        let ks = x.tree.kids.row(n);
+        let prim = if post then self.base + ks[0] as usize else n;
+        let pa = x.tree.tok.as_slice()[prim];
+        let hk = consteval.tk(x.t, pa);
+        if hk != terminals.T_IDENT && hk != terminals.T_KW_SELF_TYPE {
+            self.chain_step(x, m, n, x.tree.tok_end.as_slice()[prim], NONE, 0);
+            return;
+        }
+        let pend = x.tree.tok_end.as_slice()[n] - 1;
+        let (ulo, uhi) = x.sg.cx.uses.range(self.it, (prim - self.base) as% u32);
+        let start = x.t.start.as_slice();
+        let mut u = self.use_at(x, ulo, uhi, start[pa as usize]);
+        let mut p = x.tree.tok_end.as_slice()[prim];
+        let mut kid: usize = 1;
+        while p <= pend {
+            let pk = consteval.tk(x.t, p);
+            if pk == terminals.T_DOT && consteval.tk(x.t, p + 1) == terminals.T_IDENT {
+                let seg = p + 1;
+                let mut q = p + 2;
+                let kid0 = kid;
+                if consteval.tk(x.t, q) == terminals.T_COLON_COLON {
+                    if !post || kid >= ks.len() || consteval.kind(x.tree, self.base + ks[kid] as usize) != K_GENERIC_ARGS {
+                        self.unknown(mir.Q_CHAIN);
+                        return;
+                    }
+                    q = x.tree.tok_end.as_slice()[self.base + ks[kid] as usize];
+                    kid = kid + 1;
+                }
+                let su = self.use_at(x, ulo, uhi, start[seg as usize]);
+                if su != NONE {
+                    u = su;
+                    p = q;
+                    continue;
+                }
+                // no path step: a name found through a type when the call it names is a
+                // direct one, else a member of a value
+                if consteval.tk(x.t, q) == terminals.T_L_PAREN && self.direct_call(x, q) {
+                    u = NONE;
+                    p = q;
+                    continue;
+                }
+                self.chain_step(x, m, n, p, u, kid0);
+                return;
+            }
+            let close = if pk == terminals.T_L_PAREN || pk == terminals.T_DOT_L_BRACE then x.mate[p as usize] else NONE;
+            if close != pend {
+                self.chain_step(x, m, n, p, u, kid);
+                return;
+            }
+            // the last step: a call or a struct literal; its list is the next child
+            let has = close != p + 1;
+            if has && (!post || kid >= ks.len()) {
+                self.unknown(mir.Q_CHAIN);
+                return;
+            }
+            let list = if has then self.base + ks[kid] as usize else n;
+            let count = if has then x.tree.kids.row(list).len() else 0usize;
+            if has && consteval.kind(x.tree, list) != (if pk == terminals.T_L_PAREN then K_ARGS else K_STRUCT_LIT) {
+                self.unknown(mir.Q_CHAIN);
+                return;
+            }
+            self.enter_call(x, m, n, p, list, count, u, kid);
+            return;
+        }
+        self.path_value(x, m, n, u, pend);
+    }
+
+    // Whether the call at `(` token q is of a fn the checker named directly.
+    fn direct_call(&self, x: &mb.In, q: u32) -> bool {
+        let r = x.fx.find(q);
+        if r == NONE { return false; }
+        let k = x.fx.kind.as_slice()[r as usize];
+        return k == tc_facts.T_FN || k == tc_facts.T_TRAIT;
+    }
+
+    // The call or struct literal at token p that ends the chain of row n, its `count` operands
+    // the children of row list: by the target the checker recorded at p. u, kid: the path
+    // before p (its last use row) and the chain's next child, for a step `mb_place` builds.
+    fn enter_call(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, p: u32, list: usize, count: usize, u: u32, kid: usize) {
+        let r = x.fx.find(p);
+        if r == NONE {
+            self.unknown(mir.Q_TARGET);
+            return;
+        }
+        let k = x.fx.kind.as_slice()[r as usize];
+        if k == tc_facts.T_FN || k == tc_facts.T_TRAIT {
+            self.operands(n, list, count, OM_CALL, r);
+        } else if k == tc_facts.T_VARIANT || k == tc_facts.T_STRUCT {
+            self.operands(n, list, count, OM_MAKE, r);
+        } else if k == tc_facts.T_BIFN {
+            // a type query evaluates nothing
+            let s = x.fx.decl.as_slice()[r as usize];
+            if s != NONE && count == 0 && (s == x.q_size || s == x.q_align || s == x.q_drop) {
+                self.value(mb.V_CONST, 0, 0, 0, NONE);
+            } else {
+                self.chain_step(x, m, n, p, u, kid);
+            }
+        } else if k == tc_facts.T_FN_VALUE {
+            self.chain_step(x, m, n, p, u, kid);
+        } else if k == tc_facts.T_OLD {
+            self.old_value(x, m, n);
+        } else {
+            self.unknown(mir.Q_TARGET);
+        }
+    }
+
+    // The value of the path that is the chain of row n, its last segment's use row u (NONE: a
+    // segment the resolver did not take), its last token pend: a local is its place, a unit
+    // variant of a type with drop glue a temporary; a const, a fn, a method, a const generic
+    // param, and any other unit variant a constant; any other name is refused.
+    pub fn path_value(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, u: u32, pend: u32) {
+        if u == NONE {
+            self.unknown(mir.Q_PATH);
+            return;
+        }
+        let target = x.sg.cx.uses.target.as_slice()[u as usize];
+        if x.sg.cx.uses.tag.as_slice()[u as usize] == resolve.TAG_LOCAL {
+            let bg = self.base + target as usize;
+            let bk = consteval.kind(x.tree, bg);
+            if bk == K_GENERIC_PARAM {
+                if consteval.tk(x.t, x.tree.tok.as_slice()[bg]) != terminals.T_KW_CONST {
+                    self.unknown(mir.Q_PATH);
+                    return;
+                }
+                self.value(mb.V_CONST, 0, 0, 0, NONE);
+            } else if bk == K_ENSURES {
+                self.result_value(x, m, n);
+            } else if bg < self.lo || bg > self.g || self.local_at(x, m, bg) == NONE {
+                self.unknown(mir.Q_PATH);
+            } else {
+                let l = self.by_node.as_slice()[bg - self.lo];
+                self.value(mb.V_PLACE, l, 0, 0, self.local_ty(m, l));
+            }
+            return;
+        }
+        let dk = x.ds.kind.as_slice()[target as usize];
+        if dk == decls.DK_STATIC {
+            self.static_value(x, m, n, target);
+        } else if dk == decls.DK_VARIANT {
+            let r = x.fx.find(pend);
+            if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_VARIANT || !is_ty(x.fx.val.as_slice()[r as usize]) {
+                self.unknown(mir.Q_TARGET);
+                return;
+            }
+            let ty = x.fx.val.as_slice()[r as usize];
+            if self.needs_drop(x, ty) {
+                let _ = self.put_temp(x, m, mir.RV_AGG, 0, ty, n);
+            } else {
+                self.value(mb.V_CONST, 0, 0, 0, NONE);
+            }
+        } else if dk == decls.DK_CONST || dk == decls.DK_FN || dk == decls.DK_METHOD {
+            self.value(mb.V_CONST, 0, 0, 0, NONE);
+        } else {
+            // a name of no value: stage0's builder takes it for its own bug (internal)
+            self.unknown(mir.Q_PATH);
+        }
+    }
+}

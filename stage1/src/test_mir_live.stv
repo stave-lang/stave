@@ -1,0 +1,691 @@
+// Tests of liveness (`mir_live`): hand-built bodies with their live sets written out, and a
+// self-check over built bodies (`check_body`, `check_all`): the same sets in forward, reverse,
+// and shuffled round orders and from a second algorithm (each local walked backward from its
+// uses, as stage0's `live.rs`), a use before a definition in a block is live at its entry, only
+// params, captures, the environment, and statics are live at the body's entry, each block's
+// entry set lies in every predecessor's end set, and both sets solve the block equations.
+import bkinds;
+import captures;
+import dump;
+import kinds;
+import mb;
+import mir;
+import mir_live;
+import mir_set;
+import sigs;
+import stmts;
+import test_kit;
+import typeck;
+import prims.col;
+import prims.sort;
+import prims.test_util;
+import std.debug;
+import std.io;
+import std.mem;
+import std.time;
+import std.vec;
+
+const NONE: u32 = mir_set.NONE;
+
+// A body built by hand in a one-body `Mir`: locals first, then each block followed by its
+// statements. Shared with the tests of the other passes over hand-built bodies.
+pub struct H {
+    pub m: mir.Mir,
+    pub blk: u32,
+}
+
+// A body of nl locals, the first np of them params.
+pub fn body(nl: usize, np: usize) -> H {
+    let mut m = mir.new(1);
+    let _ = m.begin(0, NONE, NONE, 0);
+    for l in 0..nl {
+        let id = m.local(0, if l < np then mir.R_PARAM else mir.R_BIND, NONE, 0);
+        if l < np { m.l_param.as_mut_slice()[id as usize] = id; }
+    }
+    return H.{ m: m, blk: NONE };
+}
+
+impl H {
+    // Opens the next block.
+    pub fn block(&mut self, term: u8, succs: &[u32]) {
+        self.m.block(term, succs, 0);
+        self.blk = (self.m.b_term.len() - 1) as% u32;
+    }
+
+    pub fn stmt(&mut self, k: u8, local: u32) -> usize {
+        let s = self.m.stm.add(k, 0, self.blk);
+        self.m.stm.local.as_mut_slice()[s] = local;
+        let b = self.blk as usize;
+        let n = self.m.b_nstm.as_slice()[b] + 1;
+        self.m.b_nstm.as_mut_slice()[b] = n;
+        return s;
+    }
+
+    // The operands of statement s: modes[i] of locals[i].
+    pub fn ops(&mut self, s: usize, modes: &[u8], locals: &[u32]) {
+        self.m.stm.opd_lo.as_mut_slice()[s] = self.m.o_mode.len() as% u32;
+        self.m.stm.opd_n.as_mut_slice()[s] = modes.len() as% u32;
+        for i in 0..modes.len() {
+            let _ = self.m.opnd(modes[i], locals[i], 0, 0, 0, 0);
+        }
+    }
+
+    // `d = rv[modes[i] xs[i] ..]`.
+    pub fn assign(&mut self, d: u32, rv: u8, modes: &[u8], xs: &[u32]) -> usize {
+        let s = self.stmt(mir.K_ASSIGN, d);
+        self.m.stm.rv.as_mut_slice()[s] = rv;
+        self.ops(s, modes, xs);
+        return s;
+    }
+
+    // `d = pure[copy xs ..]`.
+    pub fn set(&mut self, d: u32, xs: &[u32]) -> usize {
+        let modes = col.filled(xs.len(), mir.O_COPY);
+        return self.assign(d, mir.RV_PURE, modes.as_slice(), xs);
+    }
+
+    // `d = use const`.
+    pub fn konst(&mut self, d: u32) -> usize {
+        return self.assign(d, mir.RV_USE, &[mir.O_CONST], &[NONE]);
+    }
+
+    // The target of statement s goes through one projection of kind k.
+    pub fn through(&mut self, s: usize, k: u8) {
+        self.m.stm.plo.as_mut_slice()[s] = self.m.j_kind.len() as% u32;
+        self.m.stm.pn.as_mut_slice()[s] = 1;
+        self.m.j_kind.push(k);
+        self.m.j_a.push(0);
+        self.m.j_b.push(0);
+    }
+
+    pub fn loan(&mut self, x: u32, flags: u8) -> u32 {
+        let id = self.m.n_local.len() as% u32;
+        self.m.n_local.push(x);
+        self.m.n_plo.push(0);
+        self.m.n_pn.push(0);
+        self.m.n_ty.push(0);
+        self.m.n_node.push(0);
+        self.m.n_whole.push(NONE);
+        self.m.n_flags.push(flags);
+        return id;
+    }
+
+    // `d = ref x` (`ref-mut` when flags has `NF_MUT`) under a new loan; the loan.
+    pub fn lend(&mut self, d: u32, x: u32, flags: u8) -> u32 {
+        let l = self.loan(x, flags);
+        let s = self.assign(d, if flags & mir.NF_MUT != 0 then mir.RV_REF_MUT else mir.RV_REF, &[mir.O_COPY], &[x]);
+        self.m.stm.loan.as_mut_slice()[s] = l;
+        return l;
+    }
+
+    pub fn activate(&mut self, t: u32, res: u32, act: u32) {
+        let s = self.stmt(mir.K_ACTIVATE, t);
+        self.m.stm.loan.as_mut_slice()[s] = res;
+        self.m.stm.x.as_mut_slice()[s] = act;
+    }
+
+    // `read` / `return` of local x (NONE: a constant).
+    pub fn use_stmt(&mut self, k: u8, x: u32) {
+        let s = self.stmt(k, NONE);
+        let mode = if x == NONE then mir.O_CONST else mir.O_COPY;
+        self.ops(s, &[mode], &[x]);
+    }
+
+    pub fn read(&mut self, x: u32) {
+        self.use_stmt(mir.K_READ, x);
+    }
+
+    pub fn ret(&mut self, x: u32) {
+        self.use_stmt(mir.K_RETURN, x);
+    }
+
+    pub fn drop(&mut self, x: u32) {
+        let _ = self.stmt(mir.K_DROP, x);
+    }
+
+    pub fn dead(&mut self, x: u32) {
+        let _ = self.stmt(mir.K_DEAD, x);
+    }
+}
+
+// Tracked indices of nl locals: those of `ls`.
+fn trk_of(nl: usize, ls: &[u32]) -> vec.Vec<u32> {
+    let mut t = col.filled(nl, NONE);
+    for i in 0..ls.len() {
+        t.as_mut_slice()[ls[i] as usize] = i as% u32;
+    }
+    return t;
+}
+
+// Whether table p holds, for block b, the n[b] next locals of xs.
+fn table_is(p: &mir_set.Pairs, n: &[u32], xs: &[u32]) -> bool {
+    if p.blocks() != n.len() { return false; }
+    let mut at: usize = 0;
+    for b in 0..n.len() {
+        if !p.of(b as% u32).eq(&xs[at..at + n[b] as usize]) { return false; }
+        at = at + n[b] as usize;
+    }
+    return at == xs.len();
+}
+
+// Whether body h with tracked locals trk has the entry sets (ni, xi) and end sets (no, xo), and
+// the self-check finds nothing.
+fn live_is(h: &H, trk: &[u32], ni: &[u32], xi: &[u32], no: &[u32], xo: &[u32]) -> bool {
+    match mir_live.live(&h.m, 0, trk) {
+        Option.Some(lv) => {
+            if !table_is(&lv.ins, ni, xi) || !table_is(&lv.outs, no, xo) { return false; }
+        }
+        Option.None => {
+            return false;
+        }
+    }
+    let mut st = stats();
+    check_body(&h.m, 0, trk, 99, &mut st);
+    return st.bodies == 1 && bad(&st) == 0;
+}
+
+test fn mir_live_two_phase_borrow() {
+    // l3 is not tracked. b0: l1 = ref l0; l2 = ref-mut l1 (a reservation); read l3.
+    // b1: activate l2; l3 = call[move l2]; return l3.
+    let mut h = body(4, 1);
+    h.block(mir.T_GOTO, &[1u32]);
+    let _ = h.lend(1, 0, 0);
+    let res = h.lend(2, 1, mir.NF_MUT | mir.NF_RESERVED);
+    h.read(3);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let act = h.loan(1, mir.NF_MUT);
+    h.activate(2, res, act);
+    let _ = h.assign(3, mir.RV_CALL, &[mir.O_MOVE], &[2u32]);
+    h.ret(3);
+    let trk = trk_of(4, &[0u32, 1, 2]);
+    // b0: only l0 is read before it is written (by the first ref). b1: the activation reads
+    // l2, so the reservation's local is live from the ref across the edge; the call's move is
+    // its last use. l1 is never used after the second ref.
+    debug.assert(live_is(&h, trk.as_slice(), &[1u32, 1], &[0u32, 2], &[1u32, 0], &[2u32]), "two-phase");
+    // the activation alone reads its local: b0: l1 = ref-mut l0 (a reservation). b1: activate
+    // l1; return.
+    let mut g = body(2, 1);
+    g.block(mir.T_GOTO, &[1u32]);
+    let r = g.lend(1, 0, mir.NF_MUT | mir.NF_RESERVED);
+    g.block(mir.T_RETURN, &[0u32; 0]);
+    let a = g.loan(0, mir.NF_MUT);
+    g.activate(1, r, a);
+    g.ret(NONE);
+    debug.assert(live_is(&g, trk_of(2, &[0u32, 1]).as_slice(), &[1u32, 1], &[0u32, 1], &[1u32, 0], &[1u32]), "an activation is a use");
+}
+
+test fn mir_live_loop_back_edge() {
+    // b0: l1 = ref l0. b1 (head): read l1; branch b2 b3. b2: l1 = ref l0; goto b1. b3: return.
+    let mut h = body(2, 1);
+    h.block(mir.T_GOTO, &[1u32]);
+    let _ = h.lend(1, 0, 0);
+    h.block(mir.T_BRANCH, &[2u32, 3]);
+    h.read(1);
+    h.block(mir.T_GOTO, &[1u32]);
+    let _ = h.lend(1, 0, 0);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    h.ret(NONE);
+    let trk = trk_of(2, &[0u32, 1]);
+    // b1 reads l1, and l0 reaches b1's entry over the back edge from b2, which reads it. b2
+    // redefines l1 before b1 reads it again, so l1 is not live at b2's entry but is at its end.
+    debug.assert(live_is(&h, trk.as_slice(), &[1u32, 2, 1, 0], &[0u32, 0, 1, 0], &[2u32, 1, 2, 0], &[0u32, 1, 0, 0, 1]), "loop");
+}
+
+test fn mir_live_writes_through_a_deref_and_to_a_part() {
+    // b0: l1 = ref-mut l0. b1: *l1 = const; l2.f = pure[copy l0]. b2: read l2; return.
+    let mut h = body(3, 1);
+    h.block(mir.T_GOTO, &[1u32]);
+    let _ = h.lend(1, 0, mir.NF_MUT);
+    h.block(mir.T_GOTO, &[2u32]);
+    let s = h.konst(1);
+    h.through(s, mir.PJ_DEREF_MUT);
+    let p = h.set(2, &[0u32]);
+    h.through(p, mir.PJ_FIELD);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    h.read(2);
+    h.ret(NONE);
+    let trk = trk_of(3, &[0u32, 1, 2]);
+    // The write through *l1 reads l1 and defines nothing; the write to l2.f is neither a use
+    // nor a definition of l2, so l2, read in b2, is live back to the body's entry (the
+    // self-check counts it among the entry's non-params).
+    match mir_live.live(&h.m, 0, trk.as_slice()) {
+        Option.Some(lv) => {
+            debug.assert(table_is(&lv.ins, &[2u32, 3, 1], &[0u32, 2, 0, 1, 2, 2]), "entry sets");
+            debug.assert(table_is(&lv.outs, &[3u32, 1, 0], &[0u32, 1, 2, 2]), "end sets");
+        }
+        Option.None => {
+            debug.assert(false, "analysed");
+        }
+    }
+    let mut st = stats();
+    check_body(&h.m, 0, trk.as_slice(), 5, &mut st);
+    debug.assert(st.bad_entry == 1 && st.bad_entry + bad(&st) == 1, "only the entry rule fails");
+}
+
+test fn mir_live_drop_and_dead() {
+    // b0: l1 = ref l0; branch b1 b2. b1: drop l1; dead l1. b2: dead l1. b3: read l1, a read
+    // after the end of storage, so that only `dead` keeps l1 from being live at b2's entry.
+    let mut h = body(2, 1);
+    h.block(mir.T_BRANCH, &[1u32, 2]);
+    let _ = h.lend(1, 0, 0);
+    h.block(mir.T_GOTO, &[3u32]);
+    h.drop(1);
+    h.dead(1);
+    h.block(mir.T_GOTO, &[3u32]);
+    h.dead(1);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    h.read(1);
+    let trk = trk_of(2, &[0u32, 1]);
+    // b1: the drop reads l1 before `dead` defines it. b2: `dead` defines l1 first.
+    debug.assert(live_is(&h, trk.as_slice(), &[1u32, 1, 0, 1], &[0u32, 1, 1], &[1u32, 1, 1, 0], &[1u32, 1, 1]), "drop and dead");
+}
+
+test fn mir_live_n_way_branch() {
+    // b0: l2 = ref l0; l3 = ref l0; l4 = ref l0; branch b1 b2 b3 b4. b1..b4 read l2, l3, l4,
+    // and the param l1; each goes to b5: return.
+    let mut h = body(5, 2);
+    h.block(mir.T_BRANCH, &[1u32, 2, 3, 4]);
+    let _ = h.lend(2, 0, 0);
+    let _ = h.lend(3, 0, 0);
+    let _ = h.lend(4, 0, 0);
+    let reads = [2u32, 3, 4, 1];
+    for i in 0..4usize {
+        h.block(mir.T_GOTO, &[5u32]);
+        h.read(reads[i]);
+    }
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    h.ret(NONE);
+    let trk = trk_of(5, &[0u32, 1, 2, 3, 4]);
+    // the end of b0 is the union over all four successors
+    debug.assert(live_is(&h, trk.as_slice(), &[2u32, 1, 1, 1, 1, 0], &[0u32, 1, 2, 3, 4, 1], &[4u32, 0, 0, 0, 0, 0], &[1u32, 2, 3, 4]), "N-way");
+}
+
+test fn mir_live_self_loop_and_unreached_block() {
+    // b0: goto b1. b1: l2 = pure[copy l1]; read l2; branch b1 b2. b2: return l0. b3 (not
+    // reached): read l2; goto b1.
+    let mut h = body(3, 2);
+    h.block(mir.T_GOTO, &[1u32]);
+    h.block(mir.T_BRANCH, &[1u32, 2]);
+    let _ = h.set(2, &[1u32]);
+    h.read(2);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    h.ret(0);
+    h.block(mir.T_GOTO, &[1u32]);
+    h.read(2);
+    let trk = trk_of(3, &[0u32, 1, 2]);
+    // l2 is defined before each read; l0 and l1 live around the self-loop; b3 has no pairs
+    // and is no predecessor of b1.
+    debug.assert(live_is(&h, trk.as_slice(), &[2u32, 2, 1, 0], &[0u32, 1, 0, 1, 0], &[2u32, 2, 0, 0], &[0u32, 1, 0, 1]), "self-loop");
+}
+
+test fn mir_live_one_block_and_untracked() {
+    // b0: l1 = ref l0; read l1; l2 = use move l0; return.
+    let mut h = body(3, 1);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let _ = h.lend(1, 0, 0);
+    h.read(1);
+    let _ = h.assign(2, mir.RV_USE, &[mir.O_MOVE], &[0u32]);
+    h.ret(NONE);
+    debug.assert(live_is(&h, trk_of(3, &[0u32, 1, 2]).as_slice(), &[1u32], &[0u32], &[0u32], &[0u32; 0]), "one block");
+    // with nothing tracked there is nothing live
+    debug.assert(live_is(&h, trk_of(3, &[0u32; 0]).as_slice(), &[0u32], &[0u32; 0], &[0u32], &[0u32; 0]), "nothing tracked");
+}
+
+test fn mir_live_unknown_statement_kind() {
+    let mut h = body(1, 1);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let _ = h.stmt(9, 0);
+    let r = mir_live.live(&h.m, 0, trk_of(1, &[0u32]).as_slice());
+    let known = match r {
+        Option.Some(_) => true,
+        Option.None => false,
+    };
+    debug.assert(!known, "a statement kind the pass does not know leaves the body unanalysed");
+}
+
+// Counts of the self-check over many bodies.
+pub struct Stats {
+    pub bodies: u32,
+    pub unknown: u32,
+    pub blocks: u64,
+    pub reached: u64,
+    pub locals: u64,
+    pub tracked: u64,
+    pub ins: u64,
+    pub outs: u64,
+    // the most locals live at one block entry, atoms of one body, rounds of one body
+    pub widest: u32,
+    pub atoms: u32,
+    pub rounds: u32,
+    pub visits: u64,
+    pub bad_order: u32,
+    pub bad_ref: u32,
+    pub bad_use: u32,
+    pub bad_entry: u32,
+    pub bad_pred: u32,
+    pub bad_eq: u32,
+    pub bad_unreached: u32,
+    // per role (`mir.R_*`): locals live at a body's entry
+    pub entry_role: [u32; 9],
+    // per class of reached block count (1, 2-7, 8-63, 64 and more): bodies and the pass's time
+    pub n_class: [u32; 4],
+    pub ns_class: [u64; 4],
+    pub ns_max: u64,
+}
+
+pub fn stats() -> Stats {
+    return Stats.{ bodies: 0, unknown: 0, blocks: 0, reached: 0, locals: 0, tracked: 0, ins: 0, outs: 0, widest: 0, atoms: 0, rounds: 0, visits: 0, bad_order: 0, bad_ref: 0, bad_use: 0, bad_entry: 0, bad_pred: 0, bad_eq: 0, bad_unreached: 0, entry_role: [0u32; 9], n_class: [0u32; 4], ns_class: [0u64; 4], ns_max: 0 };
+}
+
+// The failed checks except the entry rule.
+fn bad(st: &Stats) -> u32 {
+    return st.bad_order + st.bad_ref + st.bad_use + st.bad_pred + st.bad_eq + st.bad_unreached;
+}
+
+// Pairs from keys (block << 32 | local), over nb blocks.
+fn pairs_of(keys: &[u64], nb: usize) -> mir_set.Pairs {
+    let t = mir_live.by_block(keys, nb);
+    let n = t.data().len();
+    return mir_set.Pairs.{ t: t, row: col.filled(n, 0u32) };
+}
+
+// The second algorithm: per tracked local, the blocks are marked walking backward from the
+// blocks that use it before defining it, through predecessors, stopping at a block that
+// defines it. Entry and end tables.
+fn reference(c: &mir_set.Cfg, u: &mir_live.Uses) -> (mir_set.Pairs, mir_set.Pairs) {
+    let nb = c.blocks();
+    let mut uk = vec.Vec::<u64>.new();
+    let mut dk = vec.Vec::<u64>.new();
+    for b in 0..nb {
+        if !c.reached(b as% u32) { continue; }
+        let us = u.used(b as% u32);
+        for i in 0..us.len() {
+            uk.push(((us[i] as u64) << 32) | b as u64);
+        }
+        let ds = u.defined(b as% u32);
+        for i in 0..ds.len() {
+            dk.push(((ds[i] as u64) << 32) | b as u64);
+        }
+    }
+    let up = sort.sort_perm(uk.as_slice());
+    let dp = sort.sort_perm(dk.as_slice());
+    let mut in_at = col.filled(nb, NONE);
+    let mut out_at = col.filled(nb, NONE);
+    let mut kill_at = col.filled(nb, NONE);
+    let mut ik = vec.Vec::<u64>.new();
+    let mut ok = vec.Vec::<u64>.new();
+    let mut work = vec.Vec::<u32>.new();
+    let mut e: usize = 0;
+    let mut k: usize = 0;
+    while e < up.len() {
+        let x = (uk.as_slice()[up.as_slice()[e] as usize] >> 32) as% u32;
+        while k < dp.len() && ((dk.as_slice()[dp.as_slice()[k] as usize] >> 32) as% u32) < x {
+            k = k + 1;
+        }
+        while k < dp.len() && (dk.as_slice()[dp.as_slice()[k] as usize] >> 32) as% u32 == x {
+            kill_at.as_mut_slice()[(dk.as_slice()[dp.as_slice()[k] as usize] as% u32) as usize] = x;
+            k = k + 1;
+        }
+        while e < up.len() && (uk.as_slice()[up.as_slice()[e] as usize] >> 32) as% u32 == x {
+            let b = uk.as_slice()[up.as_slice()[e] as usize] as% u32;
+            in_at.as_mut_slice()[b as usize] = x;
+            ik.push(((b as u64) << 32) | x as u64);
+            work.push(b);
+            e = e + 1;
+        }
+        while work.len() > 0 {
+            let b = work.as_slice()[work.len() - 1];
+            work.truncate(work.len() - 1);
+            let ps = c.preds(b);
+            for j in 0..ps.len() {
+                let p = ps[j] as usize;
+                if out_at.as_slice()[p] == x { continue; }
+                out_at.as_mut_slice()[p] = x;
+                ok.push(((p as u64) << 32) | x as u64);
+                if kill_at.as_slice()[p] != x && in_at.as_slice()[p] != x {
+                    in_at.as_mut_slice()[p] = x;
+                    ik.push(((p as u64) << 32) | x as u64);
+                    work.push(p as% u32);
+                }
+            }
+        }
+    }
+    return (pairs_of(ik.as_slice(), nb), pairs_of(ok.as_slice(), nb));
+}
+
+// Whether sorted list a is a subset of sorted list b.
+fn within(a: &[u32], b: &[u32]) -> bool {
+    let mut j: usize = 0;
+    for i in 0..a.len() {
+        while j < b.len() && b[j] < a[i] {
+            j = j + 1;
+        }
+        if j == b.len() || b[j] != a[i] { return false; }
+    }
+    return true;
+}
+
+// Whether sorted list xs is (a without d) with u added, all sorted.
+fn solves(xs: &[u32], u: &[u32], a: &[u32], d: &[u32]) -> bool {
+    let mut want = vec.Vec::<u32>.new();
+    for i in 0..a.len() {
+        if !within(&a[i..i + 1], d) { want.push(a[i]); }
+    }
+    for i in 0..u.len() {
+        want.push(u[i]);
+    }
+    let perm = sort.sort_perm(want.as_slice());
+    let mut w = vec.Vec::<u32>.new();
+    for i in 0..perm.len() {
+        let x = want.as_slice()[perm.as_slice()[i] as usize];
+        if w.len() == 0 || w.as_slice()[w.len() - 1] != x { w.push(x); }
+    }
+    return xs.eq(w.as_slice());
+}
+
+// The self-check of body b of m with tracked locals trk, added to st (seed: the shuffled order).
+pub fn check_body(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats) {
+    let t0 = time.now_ns();
+    let r = mir_live.live(m, b, trk);
+    let ns = time.now_ns() - t0;
+    match r {
+        Option.Some(lv) => {
+            check_live(m, b, trk, seed, st, &lv, ns);
+        }
+        Option.None => {
+            st.unknown = st.unknown + 1;
+        }
+    }
+}
+
+fn check_live(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv: &mir_live.Live, ns: u64) {
+    let c = mir_set.of_body(m, b);
+    match mir_live.uses_of(m, b, trk) {
+        Option.Some(u) => {
+            check_uses(m, b, trk, seed, st, lv, ns, &c, &u);
+        }
+        Option.None => {
+            st.bad_eq = st.bad_eq + 1;
+        }
+    }
+}
+
+fn check_uses(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv: &mir_live.Live, ns: u64, c: &mir_set.Cfg, u: &mir_live.Uses) {
+    let nb = c.blocks();
+    let nr = c.order.len();
+    st.bodies = st.bodies + 1;
+    st.blocks = st.blocks + nb as u64;
+    st.reached = st.reached + nr as u64;
+    st.locals = st.locals + trk.len() as u64;
+    for l in 0..trk.len() {
+        if trk[l] != NONE { st.tracked = st.tracked + 1; }
+    }
+    st.ins = st.ins + lv.ins.len() as u64;
+    st.outs = st.outs + lv.outs.len() as u64;
+    st.visits = st.visits + lv.visits as u64;
+    if lv.rounds > st.rounds { st.rounds = lv.rounds; }
+    let at = mir_set.atoms_of(m, b, trk);
+    if at.n > st.atoms { st.atoms = at.n; }
+    let cl = if nr <= 1 then 0usize else if nr < 8 then 1usize else if nr < 64 then 2usize else 3usize;
+    st.n_class[cl] = st.n_class[cl] + 1;
+    st.ns_class[cl] = st.ns_class[cl] + ns;
+    if ns > st.ns_max { st.ns_max = ns; }
+    // the same tables in reverse postorder, postorder, and a shuffled order
+    let fwd = mir_live.solve(c, u, c.order.as_slice());
+    let mut sh = vec.Vec::<u32>.new();
+    sh.extend_from_slice(c.order.as_slice());
+    let mut g = test_util.Rng.new(seed);
+    for i in 0..sh.len() {
+        let j = i + g.below((sh.len() - i) as u64) as usize;
+        sh.swap(i, j);
+    }
+    let shf = mir_live.solve(c, u, sh.as_slice());
+    if !fwd.ins.same(&lv.ins) || !fwd.outs.same(&lv.outs) || !shf.ins.same(&lv.ins) || !shf.outs.same(&lv.outs) { st.bad_order = st.bad_order + 1; }
+    let (ri, ro) = reference(c, u);
+    if !ri.same(&lv.ins) || !ro.same(&lv.outs) { st.bad_ref = st.bad_ref + 1; }
+    let l0 = m.lo(b, mir.P_LOCAL);
+    for x in 0..nb {
+        let bx = x as% u32;
+        let li = lv.ins.of(bx);
+        let lo = lv.outs.of(bx);
+        if li.len() > st.widest as usize { st.widest = li.len() as% u32; }
+        if !c.reached(bx) {
+            if li.len() != 0 || lo.len() != 0 { st.bad_unreached = st.bad_unreached + 1; }
+            continue;
+        }
+        if !within(u.used(bx), li) { st.bad_use = st.bad_use + 1; }
+        if !solves(li, u.used(bx), lo, u.defined(bx)) { st.bad_eq = st.bad_eq + 1; }
+        // the end set is the union of the successors' entry sets
+        let ss = c.succs(bx);
+        let mut all = vec.Vec::<u32>.new();
+        for i in 0..ss.len() {
+            let si = lv.ins.of(ss[i]);
+            if !within(si, lo) { st.bad_eq = st.bad_eq + 1; }
+            all.extend_from_slice(si);
+        }
+        let every = sorted(all.as_slice());
+        if !within(lo, every.as_slice()) { st.bad_eq = st.bad_eq + 1; }
+        let ps = c.preds(bx);
+        for i in 0..ps.len() {
+            if !within(li, lv.outs.of(ps[i])) { st.bad_pred = st.bad_pred + 1; }
+        }
+        if x == 0 {
+            for i in 0..li.len() {
+                let role = m.l_role.as_slice()[l0 + li[i] as usize];
+                if (role as usize) < 9 { st.entry_role[role as usize] = st.entry_role[role as usize] + 1; }
+                if role != mir.R_PARAM && role != mir.R_CAPTURE && role != mir.R_ENV && role != mir.R_STATIC { st.bad_entry = st.bad_entry + 1; }
+            }
+        }
+    }
+}
+
+fn sorted(xs: &[u32]) -> vec.Vec<u32> {
+    let perm = sort.sort_perm(xs);
+    let mut out = vec.Vec::<u32>.with_capacity(xs.len());
+    for i in 0..perm.len() {
+        out.push(xs[perm.as_slice()[i] as usize]);
+    }
+    return out;
+}
+
+// The self-check of every built body of m: with the locals whose type carries an origin set
+// tracked (`refs`), and with every local tracked (`all`).
+pub fn check_all(m: &mir.Mir, bk: &bkinds.BKinds, refs: &mut Stats, all: &mut Stats) {
+    for b in 0..m.bodies() {
+        if m.state.as_slice()[b] != mir.S_OK { continue; }
+        match mir_live.tracked(m, b, bk) {
+            Option.Some(trk) => {
+                check_body(m, b, trk.as_slice(), 17 + b as u64, refs);
+            }
+            Option.None => {
+                refs.unknown = refs.unknown + 1;
+            }
+        }
+        let n = m.hi(b, mir.P_LOCAL) - m.lo(b, mir.P_LOCAL);
+        let every = col.iota(n);
+        check_body(m, b, every.as_slice(), 23 + b as u64, all);
+    }
+}
+
+// The counts of st on stderr, one line.
+pub fn print(name: &str, st: &Stats) {
+    let a = st.bodies;
+    let u = st.unknown;
+    let bl = st.blocks;
+    let re = st.reached;
+    let lc = st.locals;
+    let tr = st.tracked;
+    let i = st.ins;
+    let o = st.outs;
+    let w = st.widest;
+    let at = st.atoms;
+    let r = st.rounds;
+    let v = st.visits;
+    io.eprint(f"live {name}: bodies {a} unknown {u} blocks {bl} reached {re} locals {lc} tracked {tr} in-pairs {i} out-pairs {o} widest {w} atoms-max {at} rounds-max {r} visits {v}\n");
+    let b1 = st.bad_order;
+    let b2 = st.bad_ref;
+    let b3 = st.bad_use;
+    let b4 = st.bad_entry;
+    let b5 = st.bad_pred;
+    let b6 = st.bad_eq;
+    let b7 = st.bad_unreached;
+    io.eprint(f"live {name}: bad order {b1} reference {b2} use {b3} entry {b4} pred {b5} equation {b6} unreached {b7}\n");
+    let p = st.entry_role[0];
+    let cp = st.entry_role[1];
+    let bd = st.entry_role[2];
+    let tm = st.entry_role[3];
+    let ev = st.entry_role[4];
+    let jn = st.entry_role[5];
+    let sc = st.entry_role[6];
+    let rs = st.entry_role[7];
+    let an = st.entry_role[8];
+    io.eprint(f"live {name}: entry param {p} capture {cp} bind {bd} temp {tm} env {ev} join {jn} static {sc} result {rs} anon {an}\n");
+    let n0 = st.n_class[0];
+    let n1 = st.n_class[1];
+    let n2 = st.n_class[2];
+    let n3 = st.n_class[3];
+    let t0 = st.ns_class[0];
+    let t1 = st.ns_class[1];
+    let t2 = st.ns_class[2];
+    let t3 = st.ns_class[3];
+    let mx = st.ns_max;
+    io.eprint(f"live {name}: class 1 block {n0} bodies {t0} ns; 2-7 {n1} bodies {t1} ns; 8-63 {n2} bodies {t2} ns; 64+ {n3} bodies {t3} ns; slowest body {mx} ns\n");
+}
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+const SRC: &str = "struct P { pub x: u32 }\n\nimpl P {\n    fn bump(&mut self) {\n        self.x = self.x + 1;\n    }\n\n    fn get(&self) -> u32 {\n        return self.x;\n    }\n}\n\nenum E { A, B(u32) }\n\nfn pick(a: &u32, b: &u32, c: bool) -> u32 {\n    let r = if c then a else b;\n    return *r;\n}\n\nfn sum(xs: &[u32]) -> u32 {\n    let mut s: u32 = 0;\n    let mut i: usize = 0;\n    while i < xs.len() {\n        let x = &xs[i];\n        s = s + *x;\n        i = i + 1;\n    }\n    return s;\n}\n\nfn two_phase(p: &mut P) -> u32 {\n    p.bump();\n    let q = &mut *p;\n    q.bump();\n    return p.get();\n}\n\nfn arms(e: &E, a: &u32) -> u32 {\n    let mut r = a;\n    match e {\n        E.A => { return *r; }\n        E.B(v) => { r = v; }\n    }\n    return *r;\n}\n\nfn nested(n: u32) -> u32 {\n    let mut t: u32 = 0;\n    for i in 0..n {\n        let mut j: u32 = 0;\n        while j < i {\n            let r = &t;\n            t = *r + 1;\n            j = j + 1;\n        }\n    }\n    return t;\n}\n\nfn main() -> i32 {\n    return 0;\n}\n";
+
+struct Built {
+    m: mir.Mir,
+    bk: bkinds.BKinds,
+}
+
+// The MIR and body kinds of program src (with a stand-in std core).
+fn build_src(src: &str) -> Built {
+    let mut k = test_kit.kit();
+    let p = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(p, "std", s);
+    k.file(p, "main", src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let m = mb.build(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true);
+    return Built.{ m: m, bk: bk };
+}
+
+test fn mir_live_self_check_on_built_bodies() {
+    let r = build_src(SRC);
+    let mut refs = stats();
+    let mut all = stats();
+    check_all(&r.m, &r.bk, &mut refs, &mut all);
+    debug.assert(refs.bodies >= 7 && refs.unknown == 0 && bad(&refs) == 0 && refs.bad_entry == 0, "every body with its reference locals tracked");
+    debug.assert(all.bodies == refs.bodies && bad(&all) == 0 && all.bad_entry == 0, "every body with every local tracked");
+    debug.assert(refs.tracked > 0 && refs.ins > 0 && all.ins > refs.ins, "references are live somewhere");
+}

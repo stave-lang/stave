@@ -5,7 +5,6 @@
 // or-pattern bindings, `for` loop kinds with their `next`, f-string holes, and body flags.
 import decls;
 import dump;
-import files;
 import generated.node_kinds;
 import kinds;
 import sigs;
@@ -20,9 +19,11 @@ import std.vec;
 
 const NONE: u32 = tc_facts.NONE;
 
-const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Add {\n    fn add(self, rhs: Self) -> Self;\n}\npub trait Display {\n    fn fmt(&self);\n}\nimpl Display for u32 {\n    fn fmt(&self) {}\n}\n";
+const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Add {\n    fn add(self, rhs: Self) -> Self;\n}\npub trait Neg {\n    fn neg(self) -> Self;\n}\npub trait Display {\n    fn fmt(&self);\n}\nimpl Display for u32 {\n    fn fmt(&self) {}\n}\n";
 
 const STRING: &str = "pub struct String { n: usize }\n";
+
+const VEC: &str = "pub struct Vec<T: view> { p: *const T, n: usize }\n";
 
 // The program through the body checker, over the stand-in core and `std.string`.
 fn check(main_src: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck) {
@@ -33,16 +34,12 @@ fn check(main_src: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck) {
     k.file(m, "main", main_src);
     k.file(s, "core", CORE);
     k.file(s, "string", STRING);
+    k.file(s, "vec", VEC);
     let o = k.run();
-    let mut fl = files.FileList.empty();
-    fl.pkg_builtin.push(false);
-    fl.pkg_builtin.push(true);
-    fl.pkg_root.push(true);
-    fl.pkg_root.push(false);
-    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
-    let _ = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
-    let tc = typeck.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     return (o, sg, tc);
 }
 
@@ -166,6 +163,48 @@ test fn bindings_per_body() {
     debug.assert(fx.cw.as_slice()[arg] == u32_t(&mut sg), "an argument's wanted type: its param with the call's bindings");
 }
 
+const VECS: &str = "import std.vec;\nfn vi(v: &vec.Vec<u32>, w: &mut vec.Vec<u32>, q: &&vec.Vec<u32>) -> u32 {\n    let s = &v[0..1];\n    w[0] = 2;\n    for x in v {\n        let _ = x;\n    }\n    for y in w {\n        let _ = y;\n    }\n    let arr = [1u32, 2u32];\n    return v[0] + s[0] + q[1] + arr[1];\n}\n";
+
+// Index and sub-slice steps on a `std.vec.Vec` are the Vec ones (their own kinds), with the
+// derefs before them; an array's stay `T_INDEX`; `for` over `&Vec` / `&mut Vec`.
+test fn vec_steps() {
+    let (o, mut sg, tc) = check(VECS);
+    let fx = &tc.fx;
+    let u32t = u32_t(&mut sg);
+    let ir = row(&o, &tc, "v[0] +", 0, 1);
+    debug.assert(ir != NONE as usize && fx.kind.as_slice()[ir] == tc_facts.T_VEC_INDEX && fx.derefs.as_slice()[ir] == 1 && fx.val.as_slice()[ir] == u32t, "`v[i]` on `&Vec<u32>`: the Vec index, one deref, the element");
+    let sr = row(&o, &tc, "v[0..1]", 0, 1);
+    debug.assert(fx.kind.as_slice()[sr] == tc_facts.T_VEC_SLICE && fx.derefs.as_slice()[sr] == 1 && sg.cx.tab.tag_of(fx.val.as_slice()[sr]) == types.TK_SLICE, "`v[a..b]`: the Vec sub-slice, a `[T]` place");
+    let wr = row(&o, &tc, "w[0]", 0, 1);
+    debug.assert(fx.kind.as_slice()[wr] == tc_facts.T_VEC_INDEX && fx.derefs.as_slice()[wr] == 1, "through `&mut`");
+    let qr = row(&o, &tc, "q[1]", 0, 1);
+    debug.assert(fx.kind.as_slice()[qr] == tc_facts.T_VEC_INDEX && fx.derefs.as_slice()[qr] == 2, "through two references");
+    let ar = row(&o, &tc, "arr[1]", 0, 3);
+    debug.assert(fx.kind.as_slice()[ar] == tc_facts.T_INDEX, "an array's index");
+    let k = node_kinds.KIND_FOR_STMT;
+    debug.assert(fx.fk.as_slice()[node(&o, "for x", 0, 0, k)] == tc_facts.FK_VEC_SEQ && fx.fk.as_slice()[node(&o, "for y", 0, 0, k)] == tc_facts.FK_VEC_SEQ_MUT, "`for` over `&Vec`, `&mut Vec`");
+}
+
+const SILENT: &str = "fn ends(c: bool) -> u32 {\n    if c {\n        return 1;\n    }\n}\nfn all(c: bool) -> u32 {\n    if c {\n        return 1;\n    } else {\n        return 2;\n    }\n}\nfn spin() -> u32 {\n    loop {}\n}\nfn arms(o: Option<u32>) -> u32 {\n    match o {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn left(x: u32) {\n    x;\n}\nfn far(x: u32) -> u32 { return x << 40; }\nfn near(x: u32) -> u32 { return x << (3); }\nfn alone() {\n    spawn {}\n}\nfn inside() {\n    scope {\n        spawn {}\n    }\n}\nfn rep() -> [Option<u32>; 2] { return [Option.None; 2]; }\nfn raw(p: *const u32) -> u32 { return *p; }\nfn raw_ok(p: *const u32) -> u32 { return unsafe(\"p is valid\") *p; }\nstruct S2 { v: u32 }\nfn gen<T: Copy>(x: T) -> T { return x; }\nfn bad_bound(s: S2) -> S2 { return gen(s); }\nfn ok_bound() -> u32 { return gen(1u32); }\n";
+
+// Bodies where stage0 may report a code the checker does not: flagged, the others not.
+test fn silent_forms() {
+    let (o, _, tc) = check(SILENT);
+    let fx = &tc.fx;
+    let names = ["left", "far", "alone", "rep", "raw", "bad_bound"];
+    for i in 0..names.len() {
+        let d = item(&o, names[i]) as usize;
+        debug.assert(fx.body.as_slice()[d] & tc_facts.B_ERROR_UNK != 0, "a form where stage0 may report: error state unknown");
+    }
+    let ends = item(&o, "ends") as usize;
+    debug.assert(fx.body.as_slice()[ends] == tc_facts.B_CHECKED | tc_facts.B_ERROR, "an end that is reached: the checker's E0207, an error, not an unknown state");
+    let clean = ["all", "spin", "arms", "near", "inside", "raw_ok", "ok_bound"];
+    for i in 0..clean.len() {
+        let d = item(&o, clean[i]) as usize;
+        debug.assert(fx.body.as_slice()[d] == tc_facts.B_CHECKED, "every path ends, a small shift, a spawn in a scope: no flag");
+    }
+}
+
 const COERCE: &str = "fn take(s: &[u32]) {}\nfn rd(m: &u32) {}\nfn wr(m: &mut u32) {}\nfn ts(s: &str) {}\nfn nv() -> never { loop {} }\nfn run(q: &mut u32, c: bool) {\n    let a = [1u32, 2u32];\n    take(&a);\n    let mut x: u32 = 1;\n    rd(&mut x);\n    wr(q);\n    ts(f\"{x}\");\n    if c {\n        let n: u32 = nv();\n    }\n}\n";
 
 test fn coercions() {
@@ -221,7 +260,7 @@ test fn loops() {
     debug.assert(nr != NONE as usize && fx.kind.as_slice()[nr] == tc_facts.T_NEXT && fx.decl.as_slice()[nr] == decl_named(&o, decls.DK_METHOD, "next"), "an iterator's `next` at the `for`");
 }
 
-const OPS: &str = "struct V { x: u32 }\nimpl Copy for V {}\nimpl Add for V {\n    fn add(self, rhs: Self) -> Self { return V.{ x: self.x + rhs.x }; }\n}\ntrait Tr {\n    fn m(&self) -> u32;\n}\nfn gb<T: Tr>(x: &T) -> u32 { return x.m() + Tr.m(x); }\nfn tq(o: Option<u32>) -> Option<u32> {\n    let v = o?;\n    return Option.Some(v);\n}\nfn addv(a: V, b: V) -> V { return a + b; }\n";
+const OPS: &str = "struct V { x: u32 }\nimpl Copy for V {}\nimpl Add for V {\n    fn add(self, rhs: Self) -> Self { return V.{ x: self.x + rhs.x }; }\n}\ntrait Tr {\n    fn m(&self) -> u32;\n}\nfn gb<T: Tr>(x: &T) -> u32 { return x.m() + Tr.m(x); }\nfn tq(o: Option<u32>) -> Option<u32> {\n    let v = o?;\n    return Option.Some(v);\n}\nfn addv(a: V, b: V) -> V { return a + b; }\nimpl Neg for V {\n    fn neg(self) -> Self { return self; }\n}\nstruct G<T> { v: T }\nimpl<T: Copy> Copy for G<T> {}\nimpl<T: Copy> Add for G<T> {\n    fn add(self, rhs: Self) -> Self { return rhs; }\n}\nfn addg(g1: G<u32>, g2: G<u32>) -> G<u32> { return g1 + g2; }\nfn addp<T: Add + Copy>(p1: T, p2: T) -> T { return p1 + p2; }\nfn addc(a: V, b: V) -> V {\n    let mut c = a;\n    c += b;\n    return -c;\n}\n";
 
 test fn operators_traits_try() {
     let (o, mut sg, tc) = check(OPS);
@@ -229,6 +268,19 @@ test fn operators_traits_try() {
     let u32t = u32_t(&mut sg);
     let pr = row(&o, &tc, "a + b", 0, 2);
     debug.assert(pr != NONE as usize && fx.kind.as_slice()[pr] == tc_facts.T_OP && fx.decl.as_slice()[pr] == decl_named(&o, decls.DK_TRAIT, "Add") && fx.idx.as_slice()[pr] == 0, "a user operator: its trait");
+    let vadd = decl_named(&o, decls.DK_METHOD, "add");
+    debug.assert(fx.meth.as_slice()[pr] == vadd && fx.blo.as_slice()[pr] == NONE && fx.adj.as_slice()[pr] == 0, "its impl's method, no bindings, the operands by value");
+    let gr = row(&o, &tc, "g1 + g2", 0, 3);
+    let gm = fx.meth.as_slice()[gr];
+    debug.assert(gm != NONE && gm != vadd && o.ds.kind.as_slice()[gm as usize] == decls.DK_METHOD && o.ds.name.as_slice()[gm as usize] == o.sym("add"), "a generic impl's method");
+    let (gk, gx, _) = fx.binding(gr, 0);
+    debug.assert(gk == types.GA_TYPE && gx == u32t, "the impl's argument as its binding");
+    let ar = row(&o, &tc, "p1 + p2", 0, 3);
+    debug.assert(fx.meth.as_slice()[ar] == decl_named(&o, decls.DK_TRAIT_METHOD, "add") && fx.blo.as_slice()[ar] == NONE, "a generic param: the bound trait's method");
+    let cr = row(&o, &tc, "c += b", 0, 2);
+    debug.assert(fx.kind.as_slice()[cr] == tc_facts.T_OP && fx.meth.as_slice()[cr] == vadd, "a compound assignment: at the `+=`, the impl's method");
+    let nr = row(&o, &tc, "-c;", 0, 0);
+    debug.assert(fx.kind.as_slice()[nr] == tc_facts.T_OP && fx.meth.as_slice()[nr] == decl_named(&o, decls.DK_METHOD, "neg"), "a unary operator: the impl's method");
     let m = decl_named(&o, decls.DK_TRAIT_METHOD, "m");
     let br = row(&o, &tc, "x.m()", 0, 2);
     debug.assert(fx.kind.as_slice()[br] == tc_facts.T_METHOD && fx.decl.as_slice()[br] == m && fx.derefs.as_slice()[br] == 1 && fx.adj.as_slice()[br] == tc_facts.A_AUTOREF, "a bound's method through `&T`");
@@ -238,6 +290,24 @@ test fn operators_traits_try() {
     debug.assert(sg.cx.tab.tag_of(fx.ty.as_slice()[tr]) == types.TK_PARAM, "its `Self` from the call");
     let qr = row(&o, &tc, "o?", 0, 1);
     debug.assert(fx.kind.as_slice()[qr] == tc_facts.T_TRY && fx.val.as_slice()[qr] == u32t && sg.cx.tab.tag_of(fx.ty.as_slice()[qr]) == types.TK_ADT, "`?`: the operand's type and the value");
+}
+
+const REF_IMPL: &str = "struct V { x: u32 }\ntrait Pk {\n    fn pk(&self) -> u32;\n}\nimpl Pk for &V {\n    fn pk(&self) -> u32 { return 7; }\n}\nfn f(v: V) -> u32 {\n    let r = &v;\n    let rr = &r;\n    return r.pk() + rr.pk();\n}\n";
+
+// A trait impl for a reference type is found at the level of the receiver that is that type,
+// counted from the receiver as the inherent levels are.
+test fn trait_impl_for_reference() {
+    let (o, mut sg, tc) = check(REF_IMPL);
+    let fx = &tc.fx;
+    let u32t = u32_t(&mut sg);
+    let pk = decl_named(&o, decls.DK_METHOD, "pk");
+    let r1 = row(&o, &tc, "r.pk()", 0, 2);
+    debug.assert(r1 != NONE as usize && fx.kind.as_slice()[r1] == tc_facts.T_METHOD && fx.decl.as_slice()[r1] == pk, "the impl's method");
+    debug.assert(fx.derefs.as_slice()[r1] == 0 && fx.adj.as_slice()[r1] == tc_facts.A_AUTOREF, "on `&V`, the impl's self type: no deref, auto-ref");
+    debug.assert(fx.val.as_slice()[r1] == u32t, "the call's result");
+    let r2 = row(&o, &tc, "rr.pk()", 0, 3);
+    debug.assert(r2 != NONE as usize && fx.kind.as_slice()[r2] == tc_facts.T_METHOD && fx.decl.as_slice()[r2] == pk, "the impl's method through `&&V`");
+    debug.assert(fx.derefs.as_slice()[r2] == 1 && fx.adj.as_slice()[r2] == tc_facts.A_AUTOREF, "on `&&V`: one deref to `&V`, auto-ref");
 }
 
 test fn unknown_and_duplicates() {

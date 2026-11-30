@@ -43,7 +43,9 @@ use crate::cfg::{
     Body, GuardEffect, LoanId, LocalId, MoveOut, OpKind, Operand, Place, Proj, RetCheck, Rvalue, Stmt,
     StmtKind,
 };
+use crate::dump::{LeftOut, Trace};
 use crate::loans::{CallStore, Flow, Misfit, Saved, State, for_each_op};
+use crate::set::Set;
 use crate::ty::DerefKind;
 
 /// The kind of an access.
@@ -167,12 +169,14 @@ impl Unfit {
     }
 }
 
-/// One borrow-dump line of an access: node, kind, verdict code, reported loan's node.
+/// One borrow-dump line of an access: node, kind, verdict code, reported loan.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DumpAccess {
     pub node: u32,
     pub kind: &'static str,
     pub verdict: Option<&'static str>,
+    /// The loan E0501 reports: its [`LoanId`] in the body as [`check`] returns it, its number in
+    /// the body's `mir` section in [`crate::Borrowck::dump`].
     pub loan: Option<u32>,
 }
 
@@ -303,6 +307,8 @@ pub(crate) fn mutability(body: &Body, p: &Place) -> Result<(), (Fixed, LocalId)>
 pub struct Checked {
     pub findings: Vec<Finding>,
     pub dump: Vec<DumpAccess>,
+    /// With the `flow` dump: the body's lines after its header (none when a store grew a local).
+    pub flow: Option<String>,
 }
 
 struct Cx<'f, 'b> {
@@ -370,6 +376,10 @@ struct Cx<'f, 'b> {
     last_uses: Vec<(u32, u32)>,
     dies: Vec<u32>,
     born: Vec<u32>,
+    /// With the `flow` dump: its lines so far, and whether a statement is being stepped (the
+    /// counts that reach or leave zero then are the statement's).
+    trace: Option<Trace>,
+    tracing: bool,
 }
 
 /// The chain of loan `l`'s local that the loan is in while it is live ([`Cx::first`]).
@@ -412,6 +422,9 @@ impl Cx<'_, '_> {
         if self.holders[l] > 1 {
             return;
         }
+        if self.tracing {
+            self.note(l, false);
+        }
         if self.grown && self.leads[l] {
             self.roots.push(l as LoanId);
             self.root_at[l] = self.roots.len() as u32;
@@ -429,6 +442,9 @@ impl Cx<'_, '_> {
         if self.holders[l] > 0 {
             return;
         }
+        if self.tracing {
+            self.note(l, true);
+        }
         if self.grown && self.leads[l] {
             let at = self.root_at[l] as usize - 1;
             let last = self.roots.pop().unwrap_or(l as LoanId);
@@ -441,6 +457,67 @@ impl Cx<'_, '_> {
         }
         if !(self.grown && self.reached[l]) {
             self.unlink(l);
+        }
+    }
+
+    /// The count of loan `l` reached or left zero in the statement being stepped; `was`: the
+    /// loan was live before. The first such move in a statement tells what was before it.
+    fn note(&mut self, l: usize, was: bool) {
+        if let Some(t) = &mut self.trace
+            && t.was[l] == 0
+        {
+            t.was[l] = 1 + u8::from(was);
+            t.changed.push(l as LoanId);
+        }
+    }
+
+    /// The `flow` line of statement `i`, `s`, of the block being checked, stepped to state `st`:
+    /// the set of the local it writes whole or in part (not through a dereference) or activates,
+    /// when that local is live after it, and the loans its step made live or dead.
+    fn trace_stmt(&mut self, st: &State, s: &Stmt, i: usize) {
+        let (local, left_out) = match &s.kind {
+            StmtKind::Assign { dest, rv, .. } if !dest.has_deref() => {
+                let left_out = match rv {
+                    Rvalue::Ref { loan, .. } => LeftOut::Loan(*loan),
+                    _ => LeftOut::Empty,
+                };
+                (Some(dest.local), left_out)
+            }
+            StmtKind::Activate { local, .. } => (Some(*local), LeftOut::None),
+            _ => (None, LeftOut::Empty),
+        };
+        let mut id = None;
+        if let Some(l) = local {
+            let t = self.flow.tracked[l as usize];
+            if t != u32::MAX && self.alive(t) {
+                id = Some((l, st.id(t)));
+            }
+        }
+        let sets = &self.flow.sets;
+        if let Some(tr) = &mut self.trace {
+            tr.stmt(self.block, i, id.map(|(l, id)| (l, sets.get(id), left_out)), &self.holders);
+        }
+    }
+
+    /// The `flow` line of the entry of block `b`: the sets counted after [`Self::recount`], of
+    /// every tracked local counted or live there.
+    fn trace_entry(&mut self, b: usize) {
+        let body = self.flow.body;
+        let mut ids: Vec<(LocalId, u32)> = Vec::new();
+        for l in 0..body.locals.len() {
+            let t = self.flow.tracked[l];
+            if t == u32::MAX {
+                continue;
+            }
+            let id = self.counted_id[t as usize];
+            if id != 0 || self.alive(t) {
+                ids.push((l as LocalId, id));
+            }
+        }
+        let sets = &self.flow.sets;
+        let mut items: Vec<(LocalId, &Set)> = ids.into_iter().map(|(l, id)| (l, sets.get(id))).collect();
+        if let Some(tr) = &mut self.trace {
+            tr.entry(body, b, &mut items);
         }
     }
 
@@ -541,6 +618,7 @@ impl Cx<'_, '_> {
     fn step(&mut self, st: &mut State, s: &Stmt, i: usize) {
         let (lo, hi) = self.last_uses[i];
         let born = self.born[i];
+        self.tracing = self.trace.is_some();
         st.record();
         self.flow.apply(&s.kind, st);
         for k in lo..hi {
@@ -563,6 +641,10 @@ impl Cx<'_, '_> {
         }
         if born != u32::MAX {
             self.count(born, st.id(born));
+        }
+        if self.tracing {
+            self.tracing = false;
+            self.trace_stmt(st, s, i);
         }
     }
 
@@ -620,6 +702,9 @@ impl Cx<'_, '_> {
             }
         }
         self.recount(st, b);
+        if self.trace.is_some() {
+            self.trace_entry(b);
+        }
         let body = self.flow.body;
         for (i, s) in body.blocks[b].stmts.iter().enumerate() {
             self.pending.clear();
@@ -739,7 +824,7 @@ impl Cx<'_, '_> {
         let mut reported = None;
         if !loans.is_empty() {
             verdict = Some("E0501");
-            reported = crate::report::pick_loan(self.flow.body, &loans).map(|l| self.flow.loan(l).node);
+            reported = crate::report::pick_loan(self.flow.body, &loans);
             self.findings.push(Finding::Conflict {
                 block: at.0,
                 stmt: at.1,
@@ -1082,8 +1167,8 @@ impl Cx<'_, '_> {
     }
 }
 
-/// Checks a solved body.
-pub fn check(flow: &mut Flow<'_>, want_dump: bool) -> Checked {
+/// Checks a solved body; `want_flow`: with the `flow` dump's lines ([`Checked::flow`]).
+pub fn check(flow: &mut Flow<'_>, want_dump: bool, want_flow: bool) -> Checked {
     let body = flow.body;
     if flow.stateless() && !want_dump {
         // Nothing is tracked ([`Flow::stateless`]): the only findings left are the ones that need
@@ -1112,7 +1197,8 @@ pub fn check(flow: &mut Flow<'_>, want_dump: bool) -> Checked {
         guard_effects(body, &mut findings);
         temp_writes(body, &mut findings);
         static_borrows(body, &mut findings);
-        return Checked { findings, dump: Vec::new() };
+        // nothing is tracked: no set, no live loan, no loan with contents
+        return Checked { findings, dump: Vec::new(), flow: want_flow.then(String::new) };
     }
     let (nt, nloans) = (flow.ntracked, flow.atoms.nloans);
     // after a store has grown a local: the loans whose places or contents lead to more loans
@@ -1150,6 +1236,9 @@ pub fn check(flow: &mut Flow<'_>, want_dump: bool) -> Checked {
         last_uses: Vec::new(),
         dies: Vec::new(),
         born: Vec::new(),
+        // after a store has grown a local the section has no lines
+        trace: (want_flow && !grown).then(|| Trace::new(body)),
+        tracing: false,
         flow,
         findings: Vec::new(),
         dump: Vec::new(),
@@ -1186,6 +1275,10 @@ pub fn check(flow: &mut Flow<'_>, want_dump: bool) -> Checked {
         }
     }
     cx.flow.recycle(st);
+    let flow_text = match cx.trace.take() {
+        Some(t) => Some(t.finish(&cx.flow.contents)),
+        None => want_flow.then(String::new),
+    };
     cx.flow.cost.counted += cx.counted_loans;
     cx.flow.cost.rebuilt += cx.rebuilt;
     found.sort_by_key(|x| x.0);
@@ -1195,7 +1288,7 @@ pub fn check(flow: &mut Flow<'_>, want_dump: bool) -> Checked {
     guard_effects(body, &mut findings);
     temp_writes(body, &mut findings);
     static_borrows(body, &mut findings);
-    Checked { findings, dump: dumped.into_iter().flat_map(|x| x.1).collect() }
+    Checked { findings, dump: dumped.into_iter().flat_map(|x| x.1).collect(), flow: flow_text }
 }
 
 /// E0503 case `temporary`: one finding per assignment to a part of a temporary.

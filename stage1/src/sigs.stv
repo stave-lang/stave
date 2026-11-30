@@ -535,8 +535,9 @@ fn close_of(cut: &items.Items, tok: u32) -> u32 {
     return if m == NONE then tok else m;
 }
 
-// The int value of the literal at token tok (`align` sizes), capped at 2^20; 0 if malformed.
-fn int_lit(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, tok: u32) -> (bool, u64, bool) {
+// The value of the int literal at token tok, saturating at `u128::MAX`: (well formed, high
+// word, low word).
+fn int_lit(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, tok: u32) -> (bool, u64, u64) {
     let f = cut.file.as_slice()[it as usize] as usize;
     let src = set.file(f);
     let s = t.start.as_slice()[tok as usize] as usize;
@@ -547,8 +548,44 @@ fn int_lit(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, t
         if !ok { break; }
         e = e + 1;
     }
-    let (v, big, suf) = consteval.parse_int(&src[s..e]);
-    return (suf != 255, v, big);
+    let (_, _, suf) = consteval.parse_int(&src[s..e]);
+    let (h, l) = consteval.parse_wide(&src[s..e]);
+    return (suf != 255, h, l);
+}
+
+// The largest A of `[T align A]` and `align_to::<A>`.
+pub const MAX_SLICE_ALIGN: u64 = 1048576;
+
+// The E0606 case of slice alignment A = hi:lo, written as `[T align A]` or `align_to::<A>`:
+// `EV_ALIGN_POWER` if A is no power of two, `EV_ALIGN_MAX` if it is one above
+// `MAX_SLICE_ALIGN`, 0 if A is valid.
+pub fn align_case(hi: u64, lo: u64) -> u8 {
+    if hi.popcount() + lo.popcount() != 1 { return consteval.EV_ALIGN_POWER; }
+    return if hi != 0 || lo > MAX_SLICE_ALIGN then consteval.EV_ALIGN_MAX else 0u8;
+}
+
+// The alignment a slice type of written alignment A = hi:lo has: A, capped at `MAX_SLICE_ALIGN`
+// (an A above it is E0606; the build stops there).
+pub fn align_kept(hi: u64, lo: u64) -> u32 {
+    return if hi != 0 || lo > MAX_SLICE_ALIGN then MAX_SLICE_ALIGN as% u32 else lo as% u32;
+}
+
+// The slice alignment A = hi:lo written at global tokens a..=b of item it: E0606 there (a
+// `consteval.Reports` row) when `align_case` rejects it; the alignment the type has.
+pub fn slice_align(cx: &mut consteval.Cx, it: u32, a: u32, b: u32, hi: u64, lo: u64) -> u32 {
+    let c = align_case(hi, lo);
+    if c != 0 { cx.rep.add(c, it, a, b, (lo >> 32) as% u32, lo as% u32); }
+    return align_kept(hi, lo);
+}
+
+// `align_to::<A>` with the generic arguments at `GenericArgs` row ga of item it, lowered to xs
+// (3 words each): E0606 at the argument when it is one const A that `align_case` rejects.
+pub fn align_to_arg(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, it: u32, ga: usize, xs: &[u32]) {
+    if xs.len() != 3 || xs[0] != types.GA_VALUE { return; }
+    let ks = tree.kids.row(ga);
+    if ks.len() == 0 { return; }
+    let (a, b) = span_of(tree, t, cut, item_base(tree, ga) + ks[0] as usize);
+    let _ = slice_align(cx, it, a, b, 0, ((xs[1] as u64) << 32) | (xs[2] as u64));
 }
 
 // What the last resolved segment of the path at TypeBase or BoundItem row g names: (R_*, id).
@@ -578,7 +615,8 @@ fn path_res(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
             return (R_PRIM, s);
         }
         if last != a { return (R_UNRES, NONE); }
-        if ds.builtin.as_slice()[s as usize] != 0 { return (R_BUILTIN, s); }
+        // a row built-in outside `std.soa` is a name the resolver did not find
+        if ds.builtin.as_slice()[s as usize] != 0 && !cx.uses.unresolved(it, (g - base) as% u32) { return (R_BUILTIN, s); }
         return (R_UNRES, NONE);
     }
     let r = hi - 1;
@@ -720,16 +758,20 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
         return;
     }
     if r == R_BUILTIN {
+        not_type(cx, tree, t, cut, it, g);
         lw.vals.push(ERR);
         return;
     }
     if r == R_GENERIC {
         let gp = base + id as usize;
         if kind(tree, gp) != K_GENERIC_PARAM {
+            // a local
+            not_type(cx, tree, t, cut, it, g);
             lw.vals.push(ERR);
             return;
         }
         let (idx, is_const, _) = consteval.generic_index(cx, tree, t, ds, it, gp, sc);
+        if is_const { not_type(cx, tree, t, cut, it, g); }
         if is_const || idx == NONE {
             lw.vals.push(ERR);
             return;
@@ -819,7 +861,15 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
         }
         return;
     }
+    if dk != decls.DK_ERROR { not_type(cx, tree, t, cut, it, g); }
     lw.vals.push(ERR);
+}
+
+// E0101 case `not-type` (a `consteval.Reports` row): row g of item it, a path or a generic
+// argument, names no type.
+fn not_type(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, it: u32, g: usize) {
+    let (a, b) = span_of(tree, t, cut, g);
+    cx.rep.add(consteval.EV_NOT_TYPE, it, a, b, NONE, NONE);
 }
 
 // One generic argument at row ga: a type (`is_const` 0), or a const of type `want`.
@@ -833,14 +883,14 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
         }
         let cty = if want == NONE then cx.tab.usize_t() else want;
         if tk(t, a) == terminals.T_INT_LIT {
-            let (ok, v, big) = int_lit(t, set, cut, it, a);
+            let (ok, vh, v) = int_lit(t, set, cut, it, a);
             if !ok {
                 lw.garg(types.GA_ERROR, 0, 0);
                 return;
             }
             let bits = cx.tab.int_bits(cty);
             let hi: u64 = if bits == 0 || bits == 64 then (if cx.tab.is_signed(cty) then 0x7fff_ffff_ffff_ffffu64 else 0xffff_ffff_ffff_ffffu64) else if cx.tab.is_signed(cty) then (1u64 << (bits - 1) as u64) - 1 else (1u64 << bits as u64) - 1;
-            if big || v > hi {
+            if vh != 0 || v > hi {
                 lw.ev_it.push(it);
                 lw.ev_tok.push(a);
                 lw.ev_ty.push(cty);
@@ -904,6 +954,8 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
         lw.frame(OP_TY, e as usize, 0, 0);
         return;
     }
+    // a literal or `{const-expr}` where a type is taken
+    not_type(cx, tree, t, cut, it, ga);
     lw.garg(types.GA_TYPE, ERR, 0);
 }
 
@@ -932,8 +984,8 @@ fn array_of(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
     let close = close_of(cut, open);
     let mut al: u32 = 0;
     if close >= 2 && tk(t, close - 2) == terminals.T_KW_ALIGN && (!need_lit || tk(t, close - 1) == terminals.T_INT_LIT) {
-        let (ok, v, big) = int_lit(t, set, cut, it, close - 1);
-        if ok { al = if big || v > 1048576 then 1048576u32 else v as% u32; }
+        let (ok, h, l) = int_lit(t, set, cut, it, close - 1);
+        if ok { al = slice_align(cx, it, close - 1, close - 1, h, l); }
     }
     if elem == ERR { return ERR; }
     return cx.tab.key(types.TK_SLICE, elem, al);
@@ -1641,11 +1693,24 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
 // requests that wait on themselves: they fail (no layout), and the next round sees that.
 pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, res: &resolve.Names) -> Sigs {
     let mut lay = consteval.Lay.new();
+    // what lowering a request's type argument reports (`consteval.from_lowering`): a later round
+    // does not lower it again
+    let mut carry = consteval.Reports.new();
     loop {
         lay.new_round();
         let mut sg = build_round(fl, md, ds, nm, set, t, cut, tree, res, lay);
-        if sg.cx.lay.pending() == 0 { return sg; }
+        if sg.cx.lay.pending() == 0 {
+            for k in 0..carry.len() {
+                sg.cx.rep.copy_row(&carry, k);
+            }
+            return sg;
+        }
+        let n0 = sg.cx.rep.len();
         let decided = settle(&mut sg, ds, nm, set, t, cut, tree);
+        let r = &sg.cx.rep;
+        for k in n0..r.len() {
+            if consteval.from_lowering(r.code.as_slice()[k]) { carry.copy_row(r, k); }
+        }
         lay = mem.replace(&mut sg.cx.lay, consteval.Lay.new());
         if decided == 0 { lay.fail_pending(); }
     }

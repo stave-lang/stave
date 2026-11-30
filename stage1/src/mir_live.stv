@@ -1,0 +1,405 @@
+// Liveness (mir/live): per MIR body, the tracked locals live at the entry and at the end of each
+// block the entry reaches. A local is live at a point when some path from the point reaches a
+// use of it before a statement that redefines it whole.
+//
+// Per statement, its uses come before its definition:
+// - `assign`: the local of every operand that is no constant (a `ref`'s operand is the place
+//   borrowed), and the target's local when the target goes through a dereference; it defines
+//   the target's local when the target is the whole local. A write to a part is neither.
+// - `activate l`, `drop P`: l, P's local. `read`, `return`: the operand's local, unless constant.
+// - `dead l`: defines l.
+// A terminator uses nothing (a branch's value is a `read` before it). Locals are tracked by a
+// per-local index (NONE: not tracked); the borrow passes track the locals whose type carries an
+// origin set (`bkinds.B_REF`).
+//
+// The answer is the least solution of in(b) = use(b) + (out(b) - def(b)), out(b) = the union of
+// in(s) over b's successors, where use(b) are the locals b uses before defining them and def(b)
+// those it defines. It is computed in rounds over the reached blocks in a given order, a block
+// visited when it was never visited or a successor's set grew since, until a round changes
+// nothing. Every step only adds (a set that shrinks traps `Assert`), so the answer is the same
+// for every order and a block is visited at most once more than its successors' sets grow in
+// all; postorder, the default, visits successors first. A set is a sorted list of live locals,
+// so a visit costs the sizes of its successors' sets and its own lists, never the body's local
+// count.
+import bkinds;
+import mir;
+import mir_set;
+import prims.col;
+import prims.ragged;
+import prims.sort;
+import std.debug;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = mir_set.NONE;
+
+// Per block, the tracked locals it uses before defining them (`u`) and those it defines (`d`),
+// ascending, each once: row b of each is block b's.
+pub struct Uses {
+    pub u: ragged.Ragged<u32>,
+    pub d: ragged.Ragged<u32>,
+}
+
+impl Uses {
+    pub fn used(&self, b: u32) -> &[u32] from self {
+        return self.u.row(b as usize);
+    }
+
+    pub fn defined(&self, b: u32) -> &[u32] from self {
+        return self.d.row(b as usize);
+    }
+}
+
+// The liveness of one body: the live pairs at block entries (`ins`) and ends (`outs`), in block
+// order, none for a block the entry does not reach; the rounds and visits it took.
+pub struct Live {
+    pub ins: mir_set.Pairs,
+    pub outs: mir_set.Pairs,
+    pub rounds: u32,
+    pub visits: u32,
+}
+
+// The statement, operand, and projection columns of one body, read by `stmt_uses`.
+pub view struct Cols {
+    kind: &[u8],
+    local: &[u32],
+    plo: &[u32],
+    pn: &[u32],
+    opd_lo: &[u32],
+    opd_n: &[u32],
+    // the body's operands and projections, from its first
+    o_mode: &[u8],
+    o_local: &[u32],
+    j_kind: &[u8],
+}
+
+pub fn cols(m: &mir.Mir, b: usize) -> Cols from m {
+    return Cols.{
+        kind: m.stm.kind.as_slice(),
+        local: m.stm.local.as_slice(),
+        plo: m.stm.plo.as_slice(),
+        pn: m.stm.pn.as_slice(),
+        opd_lo: m.stm.opd_lo.as_slice(),
+        opd_n: m.stm.opd_n.as_slice(),
+        o_mode: &m.o_mode.as_slice()[m.lo(b, mir.P_OPND)..m.hi(b, mir.P_OPND)],
+        o_local: &m.o_local.as_slice()[m.lo(b, mir.P_OPND)..m.hi(b, mir.P_OPND)],
+        j_kind: &m.j_kind.as_slice()[m.lo(b, mir.P_PROJ)..m.hi(b, mir.P_PROJ)],
+    };
+}
+
+// Appends to out the locals statement row s uses (a local may come more than once). False for a
+// statement kind this pass does not know: its body is not analysed.
+pub fn stmt_uses(c: &Cols, s: usize, out: &mut vec.Vec<u32>) -> bool {
+    let k = c.kind[s];
+    if k == mir.K_ASSIGN || k == mir.K_READ || k == mir.K_RETURN {
+        let o0 = c.opd_lo[s] as usize;
+        for o in o0..o0 + c.opd_n[s] as usize {
+            if c.o_mode[o] != mir.O_CONST { out.push(c.o_local[o]); }
+        }
+        if k == mir.K_ASSIGN {
+            let j0 = c.plo[s] as usize;
+            for j in j0..j0 + c.pn[s] as usize {
+                let p = c.j_kind[j];
+                if p == mir.PJ_DEREF || p == mir.PJ_DEREF_MUT || p == mir.PJ_DEREF_RAW {
+                    out.push(c.local[s]);
+                    return true;
+                }
+            }
+        }
+        return true;
+    }
+    if k == mir.K_ACTIVATE || k == mir.K_DROP {
+        out.push(c.local[s]);
+        return true;
+    }
+    return k == mir.K_DEAD;
+}
+
+// The local statement row s redefines whole (NONE: none).
+pub fn stmt_def(c: &Cols, s: usize) -> u32 {
+    let k = c.kind[s];
+    if k == mir.K_DEAD || (k == mir.K_ASSIGN && c.pn[s] == 0) { return c.local[s]; }
+    return NONE;
+}
+
+// The uses and definitions of the blocks of body b, for the locals trk tracks (none: a
+// statement of a kind `stmt_uses` does not know).
+pub fn uses_of(m: &mir.Mir, b: usize, trk: &[u32]) -> Option<Uses> {
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let nb = m.hi(b, mir.P_BLOCK) - k0;
+    let st0 = m.lo(b, mir.P_STMT);
+    let first = &m.b_stm.as_slice()[k0..k0 + nb];
+    let count = &m.b_nstm.as_slice()[k0..k0 + nb];
+    let c = cols(m, b);
+    let nl = trk.len();
+    // per local: 1 + the last block that used it before defining it, that defined it
+    let mut used = col.filled(nl, 0u32);
+    let mut defd = col.filled(nl, 0u32);
+    let us = used.as_mut_slice();
+    let ds = defd.as_mut_slice();
+    let mut uk = vec.Vec::<u64>.new();
+    let mut dk = vec.Vec::<u64>.new();
+    let mut scratch = vec.Vec::<u32>.new();
+    for x in 0..nb {
+        let mark = col.ids(x + 1);
+        let s0 = st0 + first[x] as usize;
+        for s in s0..s0 + count[x] as usize {
+            scratch.clear();
+            if !stmt_uses(&c, s, &mut scratch) { return Option.None; }
+            let sc = scratch.as_slice();
+            for i in 0..sc.len() {
+                let l = sc[i] as usize;
+                debug.assert(l < nl, "mir_live: a use of no local");
+                if trk[l] == NONE || us[l] == mark || ds[l] == mark { continue; }
+                us[l] = mark;
+                uk.push(key(x, l));
+            }
+            let d = stmt_def(&c, s);
+            if d == NONE { continue; }
+            debug.assert((d as usize) < nl, "mir_live: a definition of no local");
+            if trk[d as usize] == NONE || ds[d as usize] == mark { continue; }
+            ds[d as usize] = mark;
+            dk.push(key(x, d as usize));
+        }
+    }
+    return Option.Some(Uses.{ u: by_block(uk.as_slice(), nb), d: by_block(dk.as_slice(), nb) });
+}
+
+fn key(x: usize, l: usize) -> u64 {
+    return ((x as u64) << 32) | (l as u64);
+}
+
+// Keys (block << 32 | local) as rows over nb blocks: row b holds the locals of block b's keys,
+// ascending.
+pub fn by_block(keys: &[u64], nb: usize) -> ragged.Ragged<u32> {
+    let perm = sort.sort_perm(keys);
+    let ps = perm.as_slice();
+    let mut out = ragged.Ragged::<u32>.new();
+    let mut i: usize = 0;
+    for x in 0..nb {
+        while i < ps.len() && (keys[ps[i] as usize] >> 32) as usize == x {
+            out.push(keys[ps[i] as usize] as% u32);
+            i = i + 1;
+        }
+        out.end_row();
+    }
+    return out;
+}
+
+// out = the union of the sorted lists a and b.
+fn merge(a: &[u32], b: &[u32], out: &mut vec.Vec<u32>) {
+    out.clear();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() && j < b.len() {
+        let x = a[i];
+        let y = b[j];
+        if x <= y {
+            out.push(x);
+            i = i + 1;
+            if x == y { j = j + 1; }
+        } else {
+            out.push(y);
+            j = j + 1;
+        }
+    }
+    out.extend_from_slice(&a[i..a.len()]);
+    out.extend_from_slice(&b[j..b.len()]);
+}
+
+// out = the sorted list a without the members of the sorted list b.
+fn minus(a: &[u32], b: &[u32], out: &mut vec.Vec<u32>) {
+    out.clear();
+    let mut j: usize = 0;
+    for i in 0..a.len() {
+        let x = a[i];
+        while j < b.len() && b[j] < x {
+            j = j + 1;
+        }
+        if j < b.len() && b[j] == x { continue; }
+        out.push(x);
+    }
+}
+
+// The entry sets being solved: block b's is pool[lo[b]..lo[b] + n[b]], in a slot of cap[b]
+// words. A set that outgrows its slot moves to a new one of twice the size at the pool's end, so
+// the pool holds at most four words per live pair, whatever the order of the rounds.
+struct Sets {
+    lo: vec.Vec<u32>,
+    n: vec.Vec<u32>,
+    cap: vec.Vec<u32>,
+    pool: vec.Vec<u32>,
+}
+
+impl Sets {
+    fn of(&self, b: u32) -> &[u32] from self {
+        let a = self.lo.as_slice()[b as usize] as usize;
+        return &self.pool.as_slice()[a..a + self.n.as_slice()[b as usize] as usize];
+    }
+
+    // Block b's set becomes xs.
+    fn put(&mut self, b: u32, xs: &[u32]) {
+        let x = b as usize;
+        let c = self.cap.as_slice()[x] as usize;
+        if xs.len() > c {
+            let want = if 2 * c > xs.len() then 2 * c else xs.len();
+            self.lo.as_mut_slice()[x] = col.ids(self.pool.len());
+            self.cap.as_mut_slice()[x] = col.ids(want);
+            self.pool.extend_from_slice(xs);
+            for _i in xs.len()..want {
+                self.pool.push(0);
+            }
+        } else {
+            let a = self.lo.as_slice()[x] as usize;
+            let ps = self.pool.as_mut_slice();
+            for i in 0..xs.len() {
+                ps[a + i] = xs[i];
+            }
+        }
+        self.n.as_mut_slice()[x] = col.ids(xs.len());
+    }
+}
+
+// out = the union of the entry sets of block x's successors; tmp is scratch.
+fn out_of(c: &mir_set.Cfg, e: &Sets, x: u32, out: &mut vec.Vec<u32>, tmp: &mut vec.Vec<u32>) {
+    out.clear();
+    let ss = c.succs(x);
+    if ss.len() == 1 { out.extend_from_slice(e.of(ss[0])); }
+    if ss.len() < 2 { return; }
+    merge(e.of(ss[0]), e.of(ss[1]), out);
+    for i in 2..ss.len() {
+        merge(out.as_slice(), e.of(ss[i]), tmp);
+        mem.swap(out, tmp);
+    }
+}
+
+// The liveness of the CFG c with uses u, in rounds over `order`, which must hold every reached
+// block once (else `Assert`).
+pub fn solve(c: &mir_set.Cfg, u: &Uses, order: &[u32]) -> Live {
+    let nb = c.blocks();
+    debug.assert(order.len() == c.order.len(), "mir_live: the order is not the reached blocks");
+    let mut dirty = col.filled(nb, false);
+    let dv = dirty.as_mut_slice();
+    for i in 0..order.len() {
+        let x = order[i] as usize;
+        debug.assert(x < nb && c.reached(order[i]) && !dv[x], "mir_live: the order is not the reached blocks");
+        dv[x] = true;
+    }
+    let mut e = Sets.{ lo: col.filled(nb, 0u32), n: col.filled(nb, 0u32), cap: col.filled(nb, 0u32), pool: vec.Vec::<u32>.new() };
+    let mut left = order.len();
+    let mut rounds: u32 = 0;
+    let mut visits: u32 = 0;
+    let mut a = vec.Vec::<u32>.new();
+    let mut t = vec.Vec::<u32>.new();
+    while left > 0 {
+        rounds = rounds + 1;
+        for i in 0..order.len() {
+            let x = order[i];
+            if !dv[x as usize] { continue; }
+            dv[x as usize] = false;
+            left = left - 1;
+            visits = visits + 1;
+            let ss = c.succs(x);
+            if ss.len() == 1 {
+                minus(e.of(ss[0]), u.defined(x), &mut t);
+            } else {
+                out_of(c, &e, x, &mut a, &mut t);
+                minus(a.as_slice(), u.defined(x), &mut t);
+            }
+            if u.used(x).len() == 0 {
+                mem.swap(&mut a, &mut t);
+            } else {
+                merge(t.as_slice(), u.used(x), &mut a);
+            }
+            let old = e.n.as_slice()[x as usize] as usize;
+            if a.len() == old { continue; }
+            debug.assert(a.len() > old, "mir_live: an entry set shrank");
+            e.put(x, a.as_slice());
+            let ps = c.preds(x);
+            for j in 0..ps.len() {
+                let p = ps[j] as usize;
+                if dv[p] { continue; }
+                dv[p] = true;
+                left = left + 1;
+            }
+        }
+    }
+    let mut ins = mir_set.pairs();
+    let mut outs = mir_set.pairs();
+    for x in 0..nb {
+        let b = x as% u32;
+        if c.reached(b) {
+            let xs = e.of(b);
+            for i in 0..xs.len() {
+                ins.push(xs[i]);
+            }
+            out_of(c, &e, b, &mut a, &mut t);
+            for i in 0..a.len() {
+                outs.push(a.as_slice()[i]);
+            }
+        }
+        ins.end_block();
+        outs.end_block();
+    }
+    return Live.{ ins: ins, outs: outs, rounds: rounds, visits: visits };
+}
+
+// The postorder of c: its reverse postorder reversed.
+pub fn postorder(c: &mir_set.Cfg) -> vec.Vec<u32> {
+    let n = c.order.len();
+    let mut out = vec.Vec::<u32>.with_capacity(n);
+    for i in 0..n {
+        out.push(c.order.as_slice()[n - 1 - i]);
+    }
+    return out;
+}
+
+// The liveness of body b of m for the locals trk tracks, in postorder rounds (none: a statement
+// of a kind this pass does not know).
+pub fn live(m: &mir.Mir, b: usize, trk: &[u32]) -> Option<Live> {
+    let c = mir_set.of_body(m, b);
+    let u = uses_of(m, b, trk);
+    match u {
+        Option.Some(us) => {
+            let order = postorder(&c);
+            return Option.Some(solve(&c, &us, order.as_slice()));
+        }
+        Option.None => {
+            return Option.None;
+        }
+    }
+}
+
+// Per local of body b of m: its tracked index when its type carries an origin set (NONE when it
+// does not); none when a local's kind is unknown or the body has no kind environment, so the
+// body is not analysed.
+pub fn tracked(m: &mir.Mir, b: usize, bk: &bkinds.BKinds) -> Option<vec.Vec<u32>> {
+    let mut top = b;
+    while m.k.as_slice()[top] != NONE {
+        top = m.parent.as_slice()[top] as usize;
+    }
+    let env = bk.env.as_slice()[m.decl.as_slice()[top] as usize];
+    if env == NONE { return Option.None; }
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let l1 = m.hi(b, mir.P_LOCAL);
+    let mut trk = vec.Vec::<u32>.with_capacity(l1 - l0);
+    let mut n: u32 = 0;
+    let tys = &m.l_ty.as_slice()[l0..l1];
+    // consecutive locals mostly have one type: the last one's bits are not looked up again
+    let mut last = NONE;
+    let mut bits: u16 = 0;
+    for l in 0..tys.len() {
+        if tys[l] != last {
+            last = tys[l];
+            bits = bk.at(env, last);
+        }
+        if bits & bkinds.B_KNOWN == 0 { return Option.None; }
+        if bits & bkinds.B_REF != 0 {
+            trk.push(n);
+            n = n + 1;
+        } else {
+            trk.push(NONE);
+        }
+    }
+    return Option.Some(trk);
+}

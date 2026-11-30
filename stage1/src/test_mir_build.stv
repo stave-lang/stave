@@ -1,0 +1,185 @@
+// Tests of the MIR builder (`mb`, `mb_core`) over a program with a stand-in std core: the
+// sections of its core forms, byte for byte what stage0 prints for the same source (the decl
+// ids of the program's two ADTs filled in, the init dataflow's answers left `?`): operators,
+// compound assignment, casts, `&&` / `||`, `while`, `loop`, `break`, `continue`, value `if`,
+// tuples, arrays, ranges, blocks, calls, struct and variant values, the drops of locals and
+// temporaries at scope ends, statement ends, returns, and jumps; and the bodies it refuses,
+// each with its reason and no rows. The harness (`run_src`, `built`, `refused`) is shared by the
+// tests of the builder's other modules.
+import bkinds;
+import captures;
+import dump;
+import dump_mir;
+import kinds;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import test_kit;
+import text;
+import typeck;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+const SRC: &str = "struct D { pub id: u32 }\n\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\n\nenum E { A, B(D) }\n\nfn mk(id: u32) -> D {\n    return D.{ id: id };\n}\n\nfn take(d: D) -> u32 {\n    return 1;\n}\n\nfn stop() -> never {\n    loop {}\n}\n\nfn arith(a: u32, b: u32) -> u32 {\n    let mut x: u32 = a + b * 2;\n    x = x - 1;\n    x += a;\n    return -(x as i64) as% u32;\n}\n\nfn logic(a: bool, b: bool, c: u32) -> bool {\n    if a && b || c > 3 { return true; }\n    return !a;\n}\n\nfn loops(n: u32) -> u32 {\n    let mut i: u32 = 0;\n    let mut s: u32 = 0;\n    while i < n {\n        i = i + 1;\n        if i == 3 { continue; }\n        if i > 100 { break; }\n        s = s + i;\n    }\n    loop {\n        if s > 10 { break; }\n        s = s + 1;\n    }\n    return s;\n}\n\nfn value_if(c: bool, a: u32) -> u32 {\n    let v = if c then a + 1 else if a > 2 then 7 else a;\n    return v;\n}\n\nfn drops(c: bool) -> u32 {\n    let a = mk(1);\n    let b = mk(2);\n    if c {\n        let k = take(a);\n        return k;\n    }\n    let t = (mk(3), 4u32);\n    return take(b) + take(mk(5));\n}\n\nfn early(n: u32) -> u32 {\n    let d = mk(n);\n    let mut i: u32 = 0;\n    while i < n {\n        let e = mk(i);\n        if i == 2 { break; }\n        if i == 3 { return take(e); }\n        i = i + 1;\n    }\n    return i;\n}\n\nfn unit_variant(c: bool) -> E {\n    let e = E.A;\n    if c { return E.B(mk(1)); }\n    return e;\n}\n\nfn dead(c: bool) -> u32 {\n    if c { return 1; } else { return 2; }\n}\n\nfn arrays(a: u32) -> u32 {\n    let t = (a, a + 1, true);\n    let xs = [a, 2, 3];\n    let r = 1u32..a;\n    if a > 9 { stop(); }\n    { let y = a; }\n    unsafe(\"nothing unsafe\") { let z = a; }\n    let _ = mk(9);\n    return a;\n}\n\nfn r_match(e: E) -> u32 {\n    match e {\n        E.A => { return 1; }\n        E.B(d) => { return 2; }\n    }\n}\n\nfn r_for(n: u32) -> u32 {\n    let mut s: u32 = 0;\n    for i in 0..n { s = s + i; }\n    return s;\n}\n\nfn r_borrow(a: u32) -> u32 {\n    let r = &a;\n    return a;\n}\n\nfn r_field(d: D) -> u32 {\n    return d.id;\n}\n\nfn r_closure(a: u32) -> u32 {\n    let f = fn(x: u32) -> u32 { return x; };\n    return a;\n}\n\nfn r_init(c: bool) -> u32 {\n    let mut d = mk(1);\n    d = mk(2);\n    return take(d);\n}\n\nfn r_pattern(t: (u32, u32)) -> u32 {\n    let (a, b) = t;\n    return a;\n}\n\nfn r_error(a: u32) -> bool {\n    return a;\n}\n\nfn main() -> i32 {\n    return 0;\n}\n";
+const X_ARITH: &str = "t0 int u 32\nt1 int s 64\nlocal l0 param0 2 t0 - - - -\nlocal l1 param1 5 t0 - - - -\nlocal l2 temp 13 t0 18 stmt - -\nlocal l3 temp 14 t0 18 stmt - -\nlocal l4 temp 16 t0 18 stmt - -\nlocal l5 temp 16 t0 18 stmt - -\nlocal l6 temp 17 t0 18 stmt - -\nlocal l7 temp 17 t0 18 stmt - -\nlocal l8 bind 10 t0 - - - mut\nlocal l9 temp 21 t0 25 stmt - -\nlocal l10 temp 23 t0 25 stmt - -\nlocal l11 temp 23 t0 25 stmt - -\nlocal l12 temp 26 t0 30 stmt - -\nlocal l13 temp 34 t1 40 stmt - -\nlocal l14 temp 36 t1 40 stmt - -\nlocal l15 temp 39 t0 40 stmt - -\nblock b0 return\n  13 assign l2 init use copy l0 13\n  14 assign l3 init use copy l1 14\n  16 assign l4 init pure[copy l3 14, const 15]\n  16 assign l5 init use copy l4 16\n  17 assign l6 init pure[copy l2 13, copy l5 16]\n  17 assign l7 init use copy l6 17\n  10 assign l8 init use copy l7 10\n  21 assign l9 init use copy l8 21\n  23 assign l10 init pure[copy l9 21, const 22]\n  23 assign l11 init use copy l10 23\n  19 assign l8 set use copy l11 23\n  26 assign l12 init use copy l8 26\n  26 assign l8 set pure[copy l12 26, copy l0 28]\n  34 assign l13 init pure[copy l8 31]\n  36 assign l14 init pure[copy l13 35]\n  39 assign l15 init pure[copy l14 36]\n  39 return copy l15 39\n";
+const X_LOGIC: &str = "t0 int u 32\nt1 bool\nlocal l0 param0 2 t1 - - - -\nlocal l1 param1 5 t1 - - - -\nlocal l2 param2 8 t0 - - - -\nlocal l3 temp 15 t1 20 cond - -\nlocal l4 temp 16 t0 20 cond - -\nlocal l5 temp 19 t1 20 cond - -\nlocal l6 temp 20 t1 20 cond - -\nlocal l7 temp 27 t1 28 stmt - -\nblock b0 branch b1 b2\n  13 read copy l0 13\nblock b1 goto b2\n  14 read copy l1 14\nblock b2 branch b3 b4\n  15 assign l3 init pure[]\n  15 read copy l3 15\nblock b3 goto b4\n  16 assign l4 init use copy l2 16\n  19 assign l5 init pure[copy l4 16, const 18]\n  19 read copy l5 19\nblock b4 branch b5 b6\n  20 assign l6 init pure[]\n  20 read copy l6 20\nblock b5 return\n  21 return const 21\nblock b6 return\n  27 assign l7 init pure[copy l0 26]\n  27 return copy l7 27\n";
+const X_LOOPS: &str = "t0 int u 32\nt1 bool\nlocal l0 param0 2 t0 - - - -\nlocal l1 temp 10 t0 11 stmt - -\nlocal l2 bind 7 t0 - - - mut\nlocal l3 temp 15 t0 16 stmt - -\nlocal l4 bind 12 t0 - - - mut\nlocal l5 temp 17 t0 20 cond - -\nlocal l6 temp 20 t1 20 cond - -\nlocal l7 temp 23 t0 27 stmt - -\nlocal l8 temp 25 t0 27 stmt - -\nlocal l9 temp 25 t0 27 stmt - -\nlocal l10 temp 28 t0 31 cond - -\nlocal l11 temp 31 t1 31 cond - -\nlocal l12 temp 36 t0 39 cond - -\nlocal l13 temp 39 t1 39 cond - -\nlocal l14 temp 53 t0 56 cond - -\nlocal l15 temp 56 t1 56 cond - -\nlocal l16 temp 63 t0 67 stmt - -\nlocal l17 temp 65 t0 67 stmt - -\nlocal l18 temp 65 t0 67 stmt - -\nlocal l19 temp 46 t0 50 stmt - -\nlocal l20 temp 48 t0 50 stmt - -\nlocal l21 temp 48 t0 50 stmt - -\nblock b0 goto b1\n  10 assign l1 init use const 10\n  7 assign l2 init use copy l1 7\n  15 assign l3 init use const 15\n  12 assign l4 init use copy l3 12\nblock b1 branch b2 b6\n  17 assign l5 init use copy l2 17\n  20 assign l6 init pure[copy l5 17, copy l0 19]\n  20 read copy l6 20\nblock b2 branch b3 b4\n  23 assign l7 init use copy l2 23\n  25 assign l8 init pure[copy l7 23, const 24]\n  25 assign l9 init use copy l8 25\n  21 assign l2 set use copy l9 25\n  28 assign l10 init use copy l2 28\n  31 assign l11 init pure[copy l10 28, const 30]\n  31 read copy l11 31\nblock b3 goto b1\nblock b4 branch b5 b11\n  36 assign l12 init use copy l2 36\n  39 assign l13 init pure[copy l12 36, const 38]\n  39 read copy l13 39\nblock b5 goto b6\nblock b6 goto b7\nblock b7 branch b8 b10\n  53 assign l14 init use copy l4 53\n  56 assign l15 init pure[copy l14 53, const 55]\n  56 read copy l15 56\nblock b8 goto b9\nblock b9 return\n  70 return copy l4 70\nblock b10 goto b7\n  63 assign l16 init use copy l4 63\n  65 assign l17 init pure[copy l16 63, const 64]\n  65 assign l18 init use copy l17 65\n  61 assign l4 set use copy l18 65\nblock b11 goto b1\n  46 assign l19 init use copy l4 46\n  48 assign l20 init pure[copy l19 46, copy l2 47]\n  48 assign l21 init use copy l20 48\n  44 assign l4 set use copy l21 48\nloop b1 b6 [b1 b2 b3 b4 b5 b11]\nloop b7 b9 [b7 b8 b10]\n";
+const X_VALUE_IF: &str = "t0 int u 32\nt1 bool\nlocal l0 param0 2 t1 - - - -\nlocal l1 param1 5 t0 - - - -\nlocal l2 temp 12 t0 14 branch - -\nlocal l3 temp 14 t0 14 branch - -\nlocal l4 temp 14 t0 14 branch - -\nlocal l5 temp 22 t0 23 stmt - -\nlocal l6 bind 10 t0 - - - -\nlocal l7 temp 15 t0 21 branch - -\nlocal l8 temp 18 t1 21 branch - -\nlocal l9 temp 21 t0 21 branch - -\nblock b0 branch b1 b3\n  11 read copy l0 11\nblock b1 goto b2\n  12 assign l2 init use copy l1 12\n  14 assign l3 init pure[copy l2 12, const 13]\n  14 assign l4 init use copy l3 14\n  14 assign l5 init use copy l4 14\nblock b2 return\n  10 assign l6 init use copy l5 10\n  24 return copy l6 24\nblock b3 branch b4 b6\n  15 assign l7 init use copy l1 15\n  18 assign l8 init pure[copy l7 15, const 17]\n  18 read copy l8 18\nblock b4 goto b5\n  19 assign l9 init use const 19\nblock b5 goto b2\n  21 assign l5 init use copy l9 21\nblock b6 goto b5\n  20 assign l9 init use copy l1 20\n";
+const X_DEAD: &str = "t0 bool\nlocal l0 param0 2 t0 - - - -\nblock b0 branch b1 b2\n  7 read copy l0 7\nblock b1 return\n  8 return const 8\nblock b2 return\n  11 return const 11\nblock b3 return\n  17 return const 17\n";
+const X_ARRAYS: &str = "t0 int u 32\nt1 bool\nt2 array t0 3\nt3 tuple t0 t0 t1\nt4 adt @D\nt5 never\nt6 range t0\nlocal l0 param0 2 t0 - - - -\nlocal l1 temp 8 t0 14 stmt - -\nlocal l2 temp 9 t0 14 stmt - -\nlocal l3 temp 11 t0 14 stmt - -\nlocal l4 temp 11 t0 14 stmt - -\nlocal l5 temp 13 t3 14 stmt - -\nlocal l6 bind 7 t3 - - - -\nlocal l7 temp 16 t0 20 stmt - -\nlocal l8 temp 19 t2 20 stmt - -\nlocal l9 bind 15 t2 - - - -\nlocal l10 temp 24 t6 25 stmt - -\nlocal l11 bind 21 t6 - - - -\nlocal l12 temp 26 t0 29 cond - -\nlocal l13 temp 29 t1 29 cond - -\nlocal l14 temp 31 t5 33 stmt 522:524 -\nlocal l15 bind 37 t0 - - - -\nlocal l16 bind 43 t0 - - - -\nlocal l17 temp 52 t4 53 stmt 548:551 -\nblock b0 branch b1 b2\n  8 assign l1 init use copy l0 8\n  9 assign l2 init use copy l0 9\n  11 assign l3 init pure[copy l2 9, const 10]\n  11 assign l4 init use copy l3 11\n  13 assign l5 init agg[copy l1 8, copy l4 11, const 12]\n  7 assign l6 init use copy l5 7\n  16 assign l7 init use copy l0 16\n  19 assign l8 init agg[copy l7 16, const 17, const 18]\n  15 assign l9 init use copy l8 15\n  24 assign l10 init pure[const 22, copy l0 23]\n  21 assign l11 init use copy l10 21\n  26 assign l12 init use copy l0 26\n  29 assign l13 init pure[copy l12 26, const 28]\n  29 read copy l13 29\nblock b1 unreachable\n  31 assign l14 init call[] tok 523 flows - stores[]\nblock b2 return\n  37 assign l15 init use copy l0 37\n  37 dead l15\n  43 assign l16 init use copy l0 43\n  43 dead l16\n  52 assign l17 init call[const 50] tok 549 flows - stores[]\n  52 drop l17\n  52 dead l17\n  54 return copy l0 54\ndrop end temp 53 548:551 @D always\n";
+const X_MK: &str = "t0 int u 32\nt1 adt @D\nlocal l0 param0 2 t0 - - - -\nlocal l1 temp 10 t1 11 stmt 44:49 -\nblock b0 return\n  10 assign l1 init agg[copy l0 8]\n  10 return move l1 10\n";
+const X_TAKE: &str = "t0 adt @D\nlocal l0 param0 2 t0 - - - -\nblock b0 return\n  7 return const 7\n  2 drop l0\ndrop return 62 local 2 @D always\n";
+const X_DROPS: &str = "t0 int u 32\nt1 bool\nt2 tuple t3 t0\nt3 adt @D\nlocal l0 param0 2 t1 - - - -\nlocal l1 temp 11 t3 12 stmt 291:294 -\nlocal l2 bind 7 t3 - - - -\nlocal l3 temp 17 t3 18 stmt 299:302 -\nlocal l4 bind 13 t3 - - - -\nlocal l5 temp 24 t0 25 stmt 310:313 -\nlocal l6 bind 20 t0 - - - -\nlocal l7 temp 35 t3 38 stmt 323:326 -\nlocal l8 temp 37 t2 38 stmt - -\nlocal l9 bind 31 t2 - - - -\nlocal l10 temp 42 t0 51 stmt 332:335 -\nlocal l11 temp 47 t3 51 stmt 339:342 -\nlocal l12 temp 49 t0 51 stmt 337:343 -\nlocal l13 temp 50 t0 51 stmt - -\nlocal l14 temp 50 t0 51 stmt - -\nblock b0 branch b1 b2\n  11 assign l1 init call[const 9] tok 292 flows - stores[]\n  7 assign l2 init use move l1 7\n  17 assign l3 init call[const 15] tok 300 flows - stores[]\n  13 assign l4 init use move l3 13\n  19 read copy l0 19\nblock b1 return\n  24 assign l5 init call[move l2 22] tok 311 flows - stores[]\n  20 assign l6 init use copy l5 20\n  26 return copy l6 26\n  20 dead l6\n  13 drop l4\n  7 drop l2\nblock b2 return\n  35 assign l7 init call[const 33] tok 324 flows - stores[]\n  37 assign l8 init agg[move l7 35, const 36]\n  31 assign l9 init use move l8 31\n  42 assign l10 init call[move l4 40] tok 333 flows - stores[]\n  47 assign l11 init call[const 45] tok 340 flows - stores[]\n  49 assign l12 init call[move l11 47] tok 338 flows - stores[]\n  50 assign l13 init pure[copy l10 42, copy l12 49]\n  50 assign l14 init use copy l13 50\n  50 return copy l14 50\n  31 drop l9\n  13 drop l4\n  7 drop l2\ndrop end local 7 @D -\ndrop end local 13 @D -\ndrop end local 31 tuple2 -\ndrop return 315 local 7 @D never\ndrop return 315 local 13 @D always\ndrop return 331 local 7 @D always\ndrop return 331 local 13 @D never\ndrop return 331 local 31 tuple2 always\n";
+const X_EARLY: &str = "t0 int u 32\nt1 bool\nt2 adt @D\nlocal l0 param0 2 t0 - - - -\nlocal l1 temp 11 t2 12 stmt 359:362 -\nlocal l2 bind 7 t2 - - - -\nlocal l3 temp 16 t0 17 stmt - -\nlocal l4 bind 13 t0 - - - mut\nlocal l5 temp 18 t0 21 cond - -\nlocal l6 temp 21 t1 21 cond - -\nlocal l7 temp 26 t2 27 stmt 380:383 -\nlocal l8 bind 22 t2 - - - -\nlocal l9 temp 28 t0 31 cond - -\nlocal l10 temp 31 t1 31 cond - -\nlocal l11 temp 36 t0 39 cond - -\nlocal l12 temp 39 t1 39 cond - -\nlocal l13 temp 43 t0 44 stmt 399:402 -\nlocal l14 temp 50 t0 54 stmt - -\nlocal l15 temp 52 t0 54 stmt - -\nlocal l16 temp 52 t0 54 stmt - -\nblock b0 goto b1\n  11 assign l1 init call[copy l0 9] tok 360 flows - stores[]\n  7 assign l2 init use move l1 7\n  16 assign l3 init use const 16\n  13 assign l4 init use copy l3 13\nblock b1 branch b2 b4\n  18 assign l5 init use copy l4 18\n  21 assign l6 init pure[copy l5 18, copy l0 20]\n  21 read copy l6 21\nblock b2 branch b3 b5\n  26 assign l7 init call[copy l4 24] tok 381 flows - stores[]\n  22 assign l8 init use move l7 22\n  28 assign l9 init use copy l4 28\n  31 assign l10 init pure[copy l9 28, const 30]\n  31 read copy l10 31\nblock b3 goto b4\n  22 drop l8\n  22 dead l8\nblock b4 return\n  57 return copy l4 57\n  7 drop l2\nblock b5 branch b6 b7\n  36 assign l11 init use copy l4 36\n  39 assign l12 init pure[copy l11 36, const 38]\n  39 read copy l12 39\nblock b6 return\n  43 assign l13 init call[move l8 41] tok 400 flows - stores[]\n  43 return copy l13 43\n  22 drop l8\n  22 dead l8\n  7 drop l2\nblock b7 goto b1\n  50 assign l14 init use copy l4 50\n  52 assign l15 init pure[copy l14 50, const 51]\n  52 assign l16 init use copy l15 52\n  48 assign l4 set use copy l16 52\n  22 drop l8\n  22 dead l8\nloop b1 b4 [b1 b2 b3 b5 b6 b7]\ndrop end local 7 @D -\ndrop end local 22 @D always\ndrop return 398 local 7 @D always\ndrop return 398 local 22 @D never\ndrop return 412 local 7 @D always\ndrop jump 390 local 22 @D always\n";
+const X_UNIT_VARIANT: &str = "t0 bool\nt1 adt @E\nt2 adt @D\nlocal l0 param0 2 t0 - - - -\nlocal l1 temp 9 t1 10 stmt - -\nlocal l2 bind 7 t1 - - - -\nlocal l3 temp 16 t2 19 stmt 441:444 -\nlocal l4 temp 18 t1 19 stmt 437:445 -\nblock b0 branch b1 b2\n  9 assign l1 init agg[]\n  7 assign l2 init use move l1 7\n  11 read copy l0 11\nblock b1 return\n  16 assign l3 init call[const 14] tok 442 flows - stores[]\n  18 assign l4 init agg[move l3 16]\n  18 return move l4 18\n  7 drop l2\nblock b2 return\n  23 return move l2 23\n  7 drop l2\ndrop end local 7 @E -\ndrop return 436 local 7 @E always\ndrop return 448 local 7 @E never\n";
+
+const X_R_INIT: &str = "t0 int u 32\nt1 bool\nt2 adt @D\nlocal l0 param0 2 t1 - - - -\nlocal l1 temp 11 t2 12 stmt 710:713 -\nlocal l2 bind 7 t2 - - - mut\nlocal l3 temp 18 t2 20 stmt 717:720 -\nlocal l4 temp 24 t0 25 stmt 723:726 -\nblock b0 return\n  11 assign l1 init call[const 9] tok 711 flows - stores[]\n  7 assign l2 init use move l1 7\n  18 assign l3 init call[const 16] tok 718 flows - stores[]\n  13 drop l2\n  13 assign l2 set use move l3 18\n  24 assign l4 init call[move l2 22] tok 724 flows - stores[]\n  24 return copy l4 24\n  7 drop l2\ndrop end local 7 @D -\ndrop return 722 local 7 @D never\ndrop assign 13 old @D always holder local 7\n";
+const X_R_MATCH: &str = "t0 adt @E\nt1 adt @D\nlocal l0 param0 2 t0 - - - -\nlocal l1 bind 14 t1 - - - matched\nblock b0 branch b1 b2\nblock b1 return\n  8 read copy l0 8\n  10 return const 10\n  2 drop l0\nblock b2 return\n  15 read copy l0 15\n  14 assign l1 init use copy l0.v1:0:t1 14\n  7 read move l0 7\n  17 return const 17\n  14 drop l1\n  14 dead l1\n  2 drop l0\nblock b3 unreachable\ndrop return 575 local 2 @E always\ndrop return 587 local 2 @E never\ndrop return 587 local 14 @D always\n";
+const X_R_PATTERN: &str = "t0 int u 32\nt1 tuple t0 t0\nlocal l0 param0 6 t1 - - - -\nlocal l1 bind 11 t0 - - - -\nlocal l2 bind 12 t0 - - - -\nblock b0 return\n  11 assign l1 init use copy l0.f0:t0 11\n  12 assign l2 init use copy l0.f1:t0 12\n  16 return copy l1 16\n";
+
+pub struct Run {
+    pub o: test_kit.Out,
+    pub m: mir.Mir,
+    pub txt: vec.Vec<u8>,
+}
+
+fn run() -> Run {
+    return run_src(SRC);
+}
+
+// The program of source src (with the stand-in std core) through the checker, the kinds, and
+// the builder, with its `mir` dump.
+pub fn run_src(src: &str) -> Run {
+    let mut k = test_kit.kit();
+    let p = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(p, "std", s);
+    k.file(p, "main", src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let m = mb.build(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true);
+    let txt = dump_mir.mir_txt(&m, &sg, &o.ds, &o.cut, &o.toks, &o.tree);
+    return Run.{ o: o, m: m, txt: txt };
+}
+
+pub fn decl(r: &Run, name: &str) -> u32 {
+    return r.o.item(r.o.module("main"), name);
+}
+
+// The lines of the section of fn `name` after its header, and the header's state word.
+pub fn section(r: &Run, name: &str) -> (vec.Vec<u8>, vec.Vec<u8>) {
+    let mut head = vec.Vec::<u8>.new();
+    head.extend_from_slice(mem.str_bytes("body d"));
+    text.push_u32(&mut head, decl(r, name));
+    head.push(32);
+    let t = r.txt.as_slice();
+    let mut lines = vec.Vec::<u8>.new();
+    let mut state = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+    let mut inside = false;
+    while i < t.len() {
+        let mut e = i;
+        while t[e] != 10 {
+            e = e + 1;
+        }
+        if text.starts_with(&t[i..e], mem.str_bytes("body ")) {
+            inside = text.starts_with(&t[i..e], head.as_slice());
+            if inside {
+                // the fifth word on
+                let mut w: usize = 0;
+                let mut q = i;
+                while w < 4 {
+                    if t[q] == 32 { w = w + 1; }
+                    q = q + 1;
+                }
+                state.extend_from_slice(&t[q..e]);
+            }
+        } else if inside {
+            lines.extend_from_slice(&t[i..e + 1]);
+        }
+        i = e + 1;
+    }
+    return (lines, state);
+}
+
+// tpl with every `@X` as the decl of the program's struct or enum of that one-letter name.
+pub fn filled(r: &Run, tpl: &str) -> vec.Vec<u8> {
+    let b = mem.str_bytes(tpl);
+    let mut out = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == 64 {
+            out.push(100);
+            let c = b[i + 1];
+            text.push_u32(&mut out, decl(r, if c == 68 then "D" else if c == 69 then "E" else if c == 81 then "Q" else if c == 83 then "S" else "W"));
+            i = i + 2;
+        } else {
+            out.push(b[i]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// Whether fn `name` is built and its section is `want`.
+pub fn built(r: &Run, name: &str, want: &str) -> bool {
+    let (lines, state) = section(r, name);
+    return text.eq_str(state.as_slice(), "ok") && text.eq(lines.as_slice(), filled(r, want).as_slice());
+}
+
+// Whether fn `name` is refused for reason q, its section the header alone.
+pub fn refused(r: &Run, name: &str, q: u8) -> bool {
+    let b = r.m.of_decl.as_slice()[decl(r, name) as usize] as usize;
+    let (lines, state) = section(r, name);
+    return r.m.state.as_slice()[b] == mir.S_UNKNOWN && r.m.why.as_slice()[b] == q && r.m.lo(b, mir.P_LOCAL) == r.m.hi(b, mir.P_LOCAL) && r.m.lo(b, mir.P_STMT) == r.m.hi(b, mir.P_STMT) && lines.len() == 0 && text.eq_str(state.as_slice(), "?");
+}
+
+test fn operators_and_control_flow() {
+    let r = run();
+    debug.assert(built(&r, "arith", X_ARITH), "arith");
+    debug.assert(built(&r, "logic", X_LOGIC), "logic");
+    debug.assert(built(&r, "loops", X_LOOPS), "loops");
+    debug.assert(built(&r, "value_if", X_VALUE_IF), "value_if");
+    debug.assert(built(&r, "dead", X_DEAD), "dead");
+    debug.assert(built(&r, "arrays", X_ARRAYS), "arrays");
+}
+
+test fn values_with_drop_glue() {
+    let r = run();
+    debug.assert(built(&r, "mk", X_MK), "mk");
+    debug.assert(built(&r, "take", X_TAKE), "take");
+    debug.assert(built(&r, "drops", X_DROPS), "drops");
+    debug.assert(built(&r, "early", X_EARLY), "early");
+    debug.assert(built(&r, "unit_variant", X_UNIT_VARIANT), "unit_variant");
+}
+
+test fn refused_bodies() {
+    let r = run();
+    debug.assert(built(&r, "r_match", X_R_MATCH), "match");
+    debug.assert(built(&r, "r_init", X_R_INIT), "an assignment over a value with drop glue");
+    debug.assert(built(&r, "r_pattern", X_R_PATTERN), "pattern");
+    let b = r.m.of_decl.as_slice()[decl(&r, "r_error") as usize] as usize;
+    let (lines, state) = section(&r, "r_error");
+    debug.assert(r.m.state.as_slice()[b] == mir.S_ERROR && lines.len() == 0 && text.eq_str(state.as_slice(), "error"), "a body with a type error");
+    // a refused body leaves nothing: the next body's rows follow the last built one's
+    let mut built: usize = 0;
+    for x in 0..r.m.bodies() {
+        if r.m.state.as_slice()[x] == mir.S_OK {
+            built = built + 1;
+            debug.assert(r.m.hi(x, mir.P_BLOCK) > r.m.lo(x, mir.P_BLOCK), "a built body has a block");
+        } else {
+            debug.assert(r.m.hi(x, mir.P_BLOCK) == r.m.lo(x, mir.P_BLOCK), "a refused body has none");
+        }
+    }
+    debug.assert(built == 22, "the bodies built");
+}

@@ -1,0 +1,175 @@
+//~ STDOUT const_recv_drop.stdout
+//~ EXIT 0
+// A constant that a field, index, method, `?`, or call step takes is a temporary of its own
+// type at each evaluation, with no drop glue; what the step makes is a value of its own. A
+// method of a constant that returns a value with drop glue drops it once: where the binding
+// that took it ends, or at the end of the statement when nothing takes it.
+import std.io;
+
+struct D {
+    pub id: u32,
+}
+
+impl Drop for D {
+    fn drop(&mut self) {
+        let i = self.id;
+        io.print(f"drop {i}\n");
+    }
+}
+
+struct P {
+    pub a: u32,
+}
+
+impl Copy for P {}
+
+impl P {
+    pub fn mk_d(&self) -> D {
+        return D.{ id: self.a };
+    }
+
+    pub fn me(&self) -> P {
+        return P.{ a: self.a + 1 };
+    }
+
+    pub fn into_d(self) -> D {
+        return D.{ id: self.a + 10 };
+    }
+
+    pub fn bump(&mut self) {
+        self.a = self.a + 1;
+    }
+}
+
+struct W {
+    pub inner: P,
+    pub ps: [P; 2],
+}
+
+enum E {
+    A,
+    B(D),
+}
+
+impl E {
+    pub fn mk(&self) -> D {
+        return D.{ id: 40 };
+    }
+}
+
+trait Pk {
+    fn pk(&self) -> u32;
+}
+
+impl Pk for usize {
+    fn pk(&self) -> u32 {
+        return *self as% u32 + 100;
+    }
+}
+
+impl Pk for u32 {
+    fn pk(&self) -> u32 {
+        return *self + 200;
+    }
+}
+
+const KP: P = P.{ a: 1 };
+const KW: W = W.{ inner: P.{ a: 3 }, ps: [P.{ a: 4 }, P.{ a: 5 }] };
+const TABLE: [P; 2] = [P.{ a: 6 }, P.{ a: 7 }];
+const KO: Option<u32> = Option.Some(3);
+const KOO: Option<Option<u32>> = Option.Some(Option.Some(6));
+
+fn f() -> u32 {
+    let d = KP.mk_d();
+    return d.id;
+}
+
+fn id(d: D) -> u32 {
+    return d.id;
+}
+
+fn inc(x: u32) -> u32 {
+    return x + 1;
+}
+
+fn g() -> Option<u32> {
+    let x = KO?;
+    return Option.Some(x + 1);
+}
+
+fn mo() -> Option<u32> {
+    return Option.Some(2);
+}
+
+// a later step takes the payload of `?` on a constant, or the value of a fn-value call
+fn g2() -> Option<u32> {
+    let y = KO?.pk();
+    let z = KOO??;
+    let w = (mo)()?;
+    return Option.Some(y + z + w + (inc)(1).pk());
+}
+
+// a parenthesized constant under `?`; a payload-free variant written with type arguments
+// taken by a method
+fn g3() -> Option<u32> {
+    let x = (KO)?;
+    if Option::<u32>.None.is_none() {
+        return Option.Some(x);
+    }
+    return Option.None;
+}
+
+fn main() -> i32 {
+    let a = f();
+    io.print(f"f {a}\n");
+    let b = KP.into_d();
+    io.print(f"into {b.id}\n");
+    let c = KW.inner.mk_d();
+    let e = TABLE[1].mk_d();
+    let h = KW.ps[0].me().mk_d();
+    io.print(f"steps {c.id} {e.id} {h.id}\n");
+    let x = id((KP).mk_d());
+    io.print(f"arg {x}\n");
+    if KP.mk_d().id == 1 {
+        io.print("cond\n");
+    }
+    for i in 0..2u32 {
+        let d = KP.me().mk_d();
+        io.print(f"loop {i} {d.id}\n");
+    }
+    match E.A.mk() {
+        D.{ id } => {
+            io.print(f"match {id}\n");
+        }
+    }
+    KP.bump();
+    let k = KP.me().a;
+    let q = size_of::<u64>().pk();
+    let y = (inc)(4);
+    io.print(f"copy {k} {q} {y}\n");
+    match g() {
+        Option.Some(v) => {
+            io.print(f"try {v}\n");
+        }
+        Option.None => {
+            io.print("none\n");
+        }
+    }
+    match g2() {
+        Option.Some(v) => {
+            io.print(f"try2 {v}\n");
+        }
+        Option.None => {
+            io.print("none\n");
+        }
+    }
+    match g3() {
+        Option.Some(v) => {
+            io.print(f"try3 {v}\n");
+        }
+        Option.None => {
+            io.print("none\n");
+        }
+    }
+    return 0;
+}

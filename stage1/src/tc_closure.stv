@@ -28,6 +28,7 @@ import sigs;
 import source;
 import tc_facts;
 import tc_rows;
+import tc_silent;
 import ir.types;
 import std.vec;
 
@@ -139,6 +140,7 @@ impl tc_rows.Typeck {
                     // gains the clauses
                     let (shape, widened) = tc_rows.fn_conv(tab, v, want, self.proven);
                     if shape && widened != 0 && self.made_fn_value(t, tree, a) { continue; }
+                    self.stage0_only();
                     continue;
                 }
                 self.mismatch(a, v, want, why);
@@ -164,7 +166,12 @@ impl tc_rows.Typeck {
             let v = self.resolve_at(e);
             if v == want || v == UNK || v == NONE || is_lit(v) || tab.tag_of(v) != types.TK_FN { continue; }
             let (shape, widened) = tc_rows.fn_conv(tab, v, want, self.proven);
-            if shape && (widened == 0 || self.made_fn_value(t, tree, e)) { self.fx.set_co(e, tc_facts.C_FN_ITEM); }
+            if shape && (widened == 0 || self.made_fn_value(t, tree, e)) {
+                self.fx.set_co(e, tc_facts.C_FN_ITEM);
+            } else if shape {
+                // stage0's E0707 / E1403
+                self.stage0_only();
+            }
         }
         self.fq_node.clear();
         self.fq_want.clear();

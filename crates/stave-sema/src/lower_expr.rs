@@ -1895,14 +1895,13 @@ impl<'a> FnCx<'a> {
             }
             Some(Target::TypeQuery { ty, op }) => {
                 let t = self.sub(ty);
+                let vt = op.query_ty(&self.tys);
                 if op == crate::prim::Builtin::NeedsDrop {
                     let d = self.needs_drop(t);
-                    let bt = self.t_bool();
-                    return E::V(self.int(d as i128), bt);
+                    return E::V(self.int(d as i128), vt);
                 }
                 let Some((s, a)) = self.layout(t) else { return self.fail_at(Some(ctok), "layout") };
-                let us = self.t_usize();
-                E::V(self.int(if op == crate::prim::Builtin::AlignOf { a } else { s } as i128), us)
+                E::V(self.int(if op == crate::prim::Builtin::AlignOf { a } else { s } as i128), vt)
             }
             Some(_) => self.vector_unsupported(Some(ctok), "vector built-in"),
             // A type-relative built-in (`f32x4.splat(x)`) has its target at the name token.

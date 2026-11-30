@@ -2,7 +2,7 @@
 // component by its rank, lists element by element with a prefix first, a type argument before a
 // const one, a value before a const param before an unknown value), and const evaluation as
 // signature building does it (literal typing, overflow, division by zero, shifts, casts, cycles),
-// and the E0709 shape of a fn the compiler knows by path.
+// the E0709 shape of a fn the compiler knows by path, and the E0606 cases of a slice alignment.
 import consteval;
 import diag;
 import diag_out;
@@ -214,12 +214,7 @@ test fn runtime_entry_needs() {
     src.extend_from_slice(mem.str_bytes("pub struct String { n: u32 }\nimpl String {\n    pub fn new() -> String needs(avx2) {\n        return String.{ n: 0 };\n    }\n}\n"));
     k.file(s, "string", text.string_of(src.as_slice()).as_str());
     let o = k.run();
-    let mut fl = files.FileList.empty();
-    fl.pkg_builtin.push(false);
-    fl.pkg_builtin.push(true);
-    fl.pkg_root.push(true);
-    fl.pkg_root.push(false);
-    let sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let mut d = diag.Diags.new();
     diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     debug.assert(d.len() == 1, "one diagnostic: E0709 on the known method");
@@ -236,6 +231,32 @@ test fn runtime_entry_needs() {
     debug.assert(out.as_slice().eq(mem.str_bytes(RUNTIME_ENTRY_LINE)), "the JSON line is stage0's");
     // a user fn spelled like a known one is none
     let uo = test_kit.single("pub struct String { n: u32 }\nimpl String {\n    pub fn new() -> String needs(avx2) {\n        return String.{ n: 0 };\n    }\n}\nfn main() -> i32 { return 0; }\n");
-    let u = sigs.build(&fl, &uo.md, &uo.ds, &uo.nm, &uo.set, &uo.toks, &uo.cut, &uo.tree, &uo.res);
+    let u = sigs.build(&uo.fl, &uo.md, &uo.ds, &uo.nm, &uo.set, &uo.toks, &uo.cut, &uo.tree, &uo.res);
     debug.assert(u.rows.len() == 0, "a user item is no runtime entry");
+}
+
+test fn slice_alignment_cases() {
+    let pw = consteval.EV_ALIGN_POWER;
+    let mx = consteval.EV_ALIGN_MAX;
+    let ones: u64 = 0xffff_ffff_ffff_ffff;
+    debug.assert(sigs.align_case(0, 0) == pw && sigs.align_case(0, 3) == pw && sigs.align_case(0, 24) == pw, "0, 3, 24: no power of two");
+    debug.assert(sigs.align_case(0, 1) == 0 && sigs.align_case(0, 16) == 0 && sigs.align_case(0, 1u64 << 20) == 0, "1, 16, 2^20 are valid");
+    debug.assert(sigs.align_case(0, 1u64 << 21) == mx && sigs.align_case(0, 1u64 << 63) == mx && sigs.align_case(1, 0) == mx, "2^21, 2^63, 2^64: above the maximum");
+    debug.assert(sigs.align_case(1, 1) == pw && sigs.align_case(ones, ones) == pw, "2^64 + 1, u128::MAX: no power of two");
+    debug.assert(sigs.align_kept(0, 24) == 24 && sigs.align_kept(0, 1u64 << 21) == 1048576 && sigs.align_kept(1, 0) == 1048576, "the kept alignment is capped at 2^20");
+    let (h, l) = consteval.parse_wide(mem.str_bytes("0x1_0u32"));
+    debug.assert(h == 0 && l == 16, "radix, `_`, suffix");
+    let (h, l) = consteval.parse_wide(mem.str_bytes("18446744073709551616"));
+    debug.assert(h == 1 && l == 0, "2^64");
+    let (h, l) = consteval.parse_wide(mem.str_bytes("340282366920938463463374607431768211456"));
+    debug.assert(h == ones && l == ones, "2^128 saturates");
+    let mut b = vec.Vec::<u8>.new();
+    text.push_u128(&mut b, 0, 0);
+    b.push(32);
+    text.push_u128(&mut b, 0, ones);
+    b.push(32);
+    text.push_u128(&mut b, 1, 0);
+    b.push(32);
+    text.push_u128(&mut b, ones, ones);
+    debug.assert(b.as_slice().eq(mem.str_bytes("0 18446744073709551615 18446744073709551616 340282366920938463463374607431768211455")), "128-bit decimal text");
 }

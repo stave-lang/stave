@@ -16,7 +16,8 @@
 // operator trait's position in `traits.OPS`; `derefs` the auto-derefs before the step; `adj` the
 // receiver's adjustment (`A_*`); `blo` the call's bindings (after `finish`: a word of `bw`, NONE:
 // none); `ty` by kind; `val` the value after the step (a call's result, a field's type; `UNK`:
-// not decided), a type no node has when the step is not the chain's last.
+// not decided), a type no node has when the step is not the chain's last; `meth` the method an
+// operator calls (NONE for every other kind).
 //
 // Bindings: the generic bindings of a body's calls are scratch of one check. Each check keeps its
 // pool at its end, raw (a type, `tc_rows.CB | k` a const binding, NONE unbound; after a struct
@@ -31,6 +32,12 @@
 // row an `Args` or `StructLit` row's call fills, and a chain's pending method.
 //
 // Per decl, after the rounds: `body` flags (`B_*`).
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import lex;
+import resdiag;
 import sigs;
 import tc_builtins;
 import ir.types;
@@ -60,8 +67,11 @@ const CB: u32 = 0x4000_0000;
 // - `T_BUILTIN` (a built-in method, at the name; a type-relative built-in, at the name): decl
 //   the built-in (`tc_builtins`); ty the receiver type at the found level, or the type named;
 //   derefs, adj.
-// - `T_OP` (a user operator, at its token): decl the operator trait, idx its position; ty the
-//   operand type.
+// - `T_OP` (a user operator, at its token; a compound assignment's at the `op=`): decl the
+//   operator trait, idx its position; ty the operand type; meth the method called: the impl's
+//   method of the trait (blo the impl's arguments), or for a generic param the trait's method
+//   (no bindings); NONE when the impl is not decided (the step is unknown). The operand is taken
+//   by value: no adjustment.
 // - `T_VARIANT` (a unit variant value at its name, a tuple variant's `(`, a record variant's
 //   `.{`): decl the variant, idx its position; val the enum type made.
 // - `T_STRUCT` (`.{`): decl the struct; val the type made; blo (its fields after its bindings).
@@ -71,7 +81,9 @@ const CB: u32 = 0x4000_0000;
 // - `T_BIFN` (a built-in fn, at the `(`): decl its name's string, ty the type in its turbofish
 //   (NONE: none).
 // - `T_FN_VALUE` (a call through a fn value, at the `(`): ty the fn type.
-// - `T_INDEX`, `T_SLICE` (at the `[`): derefs.
+// - `T_INDEX`, `T_SLICE` (at the `[`, on an array or slice): derefs. `T_VEC_INDEX`,
+//   `T_VEC_SLICE` (at the `[`, on a `std.vec.Vec<T>`: its `ptr` and `len` read at the step, the
+//   element one of the `[T]` they name): derefs; val the element, or the `[T]` place.
 // - `T_OLD` (`old(..)`, at the `(`).
 // - `T_TRY` (`?`): ty the operand's type.
 // - `T_NEXT` (a `for` loop's `next`, at the `for`): decl the method, ty as `T_METHOD`, blo; no
@@ -98,6 +110,8 @@ pub const T_OLD: u8 = 16;
 pub const T_TRY: u8 = 17;
 pub const T_NEXT: u8 = 18;
 pub const T_DISPLAY: u8 = 19;
+pub const T_VEC_INDEX: u8 = 20;
+pub const T_VEC_SLICE: u8 = 21;
 
 // The receiver adjustment of a method call (stage0's `Adjust`): after `derefs` dereferences, a
 // borrow (`A_AUTOREF`, `&mut` with `A_MUT`); a `&mut` receiver passed on to `&mut self` is
@@ -146,6 +160,12 @@ pub const FK_CHUNK: u8 = 0x80;
 pub const B_CHECKED: u8 = 1;
 pub const B_ERROR: u8 = 2;
 pub const B_UNKNOWN: u8 = 4;
+// Stage0 may report a checker diagnostic in the body of a code this stage does not report
+// (`tc_silent`): its error state is not known, and a pass after the checker treats it as one
+// with an error. The codes `tc_silent` does not cover are bodies whose state may still differ:
+// E0911 cases `size`, `overflow`, `frame` (a value or frame past the byte limits, sizes this
+// stage does not compute) and E0902 (an unbounded instantiation).
+pub const B_ERROR_UNK: u8 = 8;
 
 pub struct Facts {
     pub tok: vec.Vec<u32>,
@@ -159,6 +179,7 @@ pub struct Facts {
     pub blo: vec.Vec<u32>,
     pub ty: vec.Vec<u32>,
     pub val: vec.Vec<u32>,
+    pub meth: vec.Vec<u32>,
     pub co: vec.Vec<u8>,
     pub cw: vec.Vec<u32>,
     pub bm: vec.Vec<u8>,
@@ -174,6 +195,9 @@ pub struct Facts {
     pub c_n: vec.Vec<u32>,
     pub cw3: vec.Vec<u32>,
     pub body: vec.Vec<u8>,
+    // the checks (decl, pass) that met a form `tc_silent` marks
+    pub su_d: vec.Vec<u32>,
+    pub su_pass: vec.Vec<u32>,
 }
 
 // The facts of a program of n node rows and nd decls, none recorded.
@@ -190,6 +214,7 @@ pub fn new(n: usize, nd: usize) -> Facts {
         blo: vec.Vec::<u32>.new(),
         ty: vec.Vec::<u32>.new(),
         val: vec.Vec::<u32>.new(),
+        meth: vec.Vec::<u32>.new(),
         co: col.filled(n, C_NONE),
         cw: col.filled(n, NONE),
         bm: col.filled(n, BM_NONE),
@@ -203,6 +228,8 @@ pub fn new(n: usize, nd: usize) -> Facts {
         c_n: col.filled(nd, 0u32),
         cw3: vec.Vec::<u32>.new(),
         body: col.filled(nd, 0u8),
+        su_d: vec.Vec::<u32>.new(),
+        su_pass: vec.Vec::<u32>.new(),
     };
 }
 
@@ -237,7 +264,14 @@ impl Facts {
         self.blo.push(if blo == UNK then NONE else blo);
         self.ty.push(ty);
         self.val.push(UNK);
+        self.meth.push(NONE);
         return r;
+    }
+
+    // The method the operator of row r calls (NONE: no row).
+    pub fn set_meth(&mut self, r: u32, m: u32) {
+        if r == NONE { return; }
+        self.meth.as_mut_slice()[r as usize] = m;
     }
 
     // The value after the step of row r (NONE: no row).
@@ -260,6 +294,58 @@ impl Facts {
     pub fn reborrow(&mut self, e: usize) {
         let o = self.co.as_slice()[e];
         self.co.as_mut_slice()[e] = o | C_REBORROW;
+    }
+
+    // Check pass of body d met a form where stage0 may report a code this stage does not.
+    pub fn silent(&mut self, d: u32, pass: u32) {
+        let n = self.su_d.len();
+        if n > 0 && self.su_d.as_slice()[n - 1] == d && self.su_pass.as_slice()[n - 1] == pass { return; }
+        self.su_d.push(d);
+        self.su_pass.push(pass);
+    }
+
+    // The checked fn bodies (flags `body`) with a name resolution diagnostic (rows) at a token of
+    // their block. A name not found (E0101, E0103) is of the error type in stage0's checker: the
+    // body has an error. Any other code (E0105, E0106) leaves stage0's body without one unless
+    // its checker meets the form again (a pattern's private struct named through its module):
+    // the state is unknown. One in a signature is the signature's; an initializer's state is
+    // unknown already (`B_ERROR_UNK`).
+    pub fn name_errors(&mut self, rows: &resdiag.Rows, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast) {
+        let mut lo = vec.Vec::<u32>.new();
+        let mut hi = vec.Vec::<u32>.new();
+        let mut dd = vec.Vec::<u32>.new();
+        for d in 0..ds.decls() {
+            if self.body.as_slice()[d] & B_CHECKED == 0 { continue; }
+            let base = tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize;
+            let g = base + ds.node.as_slice()[d] as usize;
+            let k = ds.kind.as_slice()[d];
+            if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+            let b = consteval.child(tree, base, g, node_kinds.KIND_BLOCK);
+            if b == NONE { continue; }
+            lo.push(tree.tok.as_slice()[b as usize]);
+            hi.push(tree.tok_end.as_slice()[b as usize]);
+            dd.push(d as% u32);
+        }
+        let perm = sort.sort_perm(lo.as_slice());
+        let mut slo = vec.Vec::<u32>.new();
+        for k in 0..perm.len() {
+            slo.push(lo.as_slice()[perm.as_slice()[k] as usize]);
+        }
+        for i in 0..rows.code.len() {
+            let f = rows.file.as_slice()[i] as usize;
+            if f + 1 >= t.file_tok.len() { continue; }
+            let a = t.file_tok.as_slice()[f] as usize;
+            let z = t.file_tok.as_slice()[f + 1] as usize;
+            let tok = (a + search.lower_bound(&t.start.as_slice()[a..z], rows.off.as_slice()[i])) as% u32;
+            let p = search.upper_bound(slo.as_slice(), tok);
+            if p == 0 { continue; }
+            let j = perm.as_slice()[p - 1] as usize;
+            if tok >= hi.as_slice()[j] { continue; }
+            let d = dd.as_slice()[j] as usize;
+            let c = rows.code.as_slice()[i];
+            let o = self.body.as_slice()[d];
+            self.body.as_mut_slice()[d] = o | (if c == resdiag.E0101 || c == resdiag.E0103 then B_ERROR else B_ERROR_UNK);
+        }
     }
 
     // Keeps the bindings pool and const arguments of body d's check that ends.
@@ -300,6 +386,7 @@ impl Facts {
             }
             last = f.target(tok, d, self.pass.as_slice()[r], self.kind.as_slice()[r], self.decl.as_slice()[r], self.idx.as_slice()[r], self.derefs.as_slice()[r] as u32, self.adj.as_slice()[r], blo, self.ty.as_slice()[r]);
             f.val.as_mut_slice()[last as usize] = self.val.as_slice()[r];
+            f.meth.as_mut_slice()[last as usize] = self.meth.as_slice()[r];
         }
         mem.swap(&mut self.tok, &mut f.tok);
         mem.swap(&mut self.d, &mut f.d);
@@ -312,11 +399,12 @@ impl Facts {
         mem.swap(&mut self.blo, &mut f.blo);
         mem.swap(&mut self.ty, &mut f.ty);
         mem.swap(&mut self.val, &mut f.val);
+        mem.swap(&mut self.meth, &mut f.meth);
     }
 
     // Whether row r (its bindings row blo, as words of `bw`) says what row k of f says.
     fn same(&self, r: usize, f: &Facts, k: usize, blo: u32) -> bool {
-        return self.kind.as_slice()[r] == f.kind.as_slice()[k] && self.decl.as_slice()[r] == f.decl.as_slice()[k] && self.idx.as_slice()[r] == f.idx.as_slice()[k] && self.derefs.as_slice()[r] == f.derefs.as_slice()[k] && self.adj.as_slice()[r] == f.adj.as_slice()[k] && blo == f.blo.as_slice()[k] && self.ty.as_slice()[r] == f.ty.as_slice()[k] && self.val.as_slice()[r] == f.val.as_slice()[k];
+        return self.kind.as_slice()[r] == f.kind.as_slice()[k] && self.decl.as_slice()[r] == f.decl.as_slice()[k] && self.idx.as_slice()[r] == f.idx.as_slice()[k] && self.derefs.as_slice()[r] == f.derefs.as_slice()[k] && self.adj.as_slice()[r] == f.adj.as_slice()[k] && blo == f.blo.as_slice()[k] && self.ty.as_slice()[r] == f.ty.as_slice()[k] && self.val.as_slice()[r] == f.val.as_slice()[k] && self.meth.as_slice()[r] == f.meth.as_slice()[k];
     }
 
     // The rows at token tok (after `finish`): lo..hi.

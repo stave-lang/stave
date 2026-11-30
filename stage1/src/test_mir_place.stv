@@ -1,0 +1,283 @@
+// Tests of the places of the MIR builder (`mb_place`) over a program with a stand-in std
+// (`core`: `Copy`, `Drop`, `Option`, `Result`; `vec`: `Vec`): the sections of its forms, byte
+// for byte what stage0 prints for the same source over the real std (the ADT decl ids as marks
+// `@X`, the init dataflow's answers left `?`): fields, tuple elements, `*`, assignments into
+// parts with the old value's drop and the holds of what the place read, `&` and `&mut` of
+// places and temporaries, the coercions that borrow and their `whole` loan, the cast of a
+// `&mut` to a pointer, method calls with their receiver adjustment and two-phase loan, calls
+// and literals inside a chain, index, sub-slice, and `vec.Vec` element steps, `?`, calls
+// through fn values and built-ins with their flows, a call's stores; the bodies still refused,
+// each with its reason; and on a hand-made body the lines no source here reaches.
+import bkinds;
+import captures;
+import dump;
+import dump_mir;
+import kinds;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import test_kit;
+import text;
+import typeck;
+import ir.types;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = mir.NONE;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\npub enum Result<T: view, E: view> { Ok(T), Err(E) }\nimpl<T: Copy + view, E: Copy + view> Copy for Result<T, E> {}\n";
+const VEC: &str = "pub struct Vec<T: view> {\n    ptr: *mut T,\n    len: usize,\n    cap: usize,\n}\n\nimpl<T: view> Drop for Vec<T> {\n    fn drop(&mut self) {}\n}\n";
+const SRC: &str = "import std.vec;\n\nstruct D { pub id: u32 }\n\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\n\nstruct P { pub a: u32, pub b: u32 }\n\nimpl Copy for P {}\n\nstruct Q { pub p: P, pub d: D, pub t: (u32, u64) }\n\nview struct V { pub r: &u32 }\n\nimpl P {\n    pub fn sum(&self) -> u32 { return self.a + self.b; }\n    pub fn set(&mut self, v: u32) { self.a = v; }\n    pub fn take(self) -> u32 { return self.a; }\n    pub fn add(&mut self, v: u32, w: u32) { self.a = v + w; }\n    pub fn aref(&self) -> &u32 from self { return &self.a; }\n}\n\nimpl Q {\n    pub fn pmut(&mut self) -> &mut P from self { return &mut self.p; }\n}\n\nimpl V {\n    pub fn put(&mut self from x, x: &u32) { self.r = x; }\n}\n\nfn mark_d(x: &D) {}\n\nfn mark_p(x: &P) {}\n\nfn mark_q(x: &Q) {}\n\nfn mark_v(x: &V) {}\n\nfn mark_o(x: &Option<u32>) {}\n\nfn mark_r(x: &Result<u32, u32>) {}\n\nfn mark_w(x: &vec.Vec<u32>) {}\n\nfn mkp(a: u32) -> P { return P.{ a: a, b: a }; }\n\nfn mkd(id: u32) -> D { return D.{ id: id }; }\n\nfn rd(x: &u32) -> u32 { return *x; }\n\nfn wr(x: &mut u32, v: u32) { *x = v; }\n\nfn opt(a: u32) -> Option<u32> { return Option.Some(a); }\n\nfn fields(q: &Q, t: (u32, u64)) -> u64 { return q.t.1 + (q.p.b + t.0) as u64; }\n\nfn deref_set(x: &mut u32) -> u32 {\n    *x = 3;\n    return *x;\n}\n\nfn assign_part(q: &mut Q, v: u32, d: D) {\n    q.p.a = v;\n    q.p.b += v;\n    q.d = d;\n}\n\nfn assign_local_part(d: D) -> u32 {\n    let mut q = Q.{ p: mkp(1), d: mkd(2), t: (1, 2) };\n    q.d = d;\n    q.p.a = 4;\n    return q.p.a;\n}\n\nfn borrows(q: &Q) -> u32 {\n    let x: u32 = 1;\n    let r = &x;\n    let s = &q.p.a;\n    return *r + *s + rd(&mkp(3).a);\n}\n\nfn borrow_mut(x: u32) -> u32 {\n    let mut y = x;\n    let r = &mut y;\n    *r = 4;\n    wr(&mut y, 5);\n    return y;\n}\n\nfn coercions(x: &mut u32) -> u32 {\n    wr(x, 1);\n    return rd(x);\n}\n\nfn methods(p: &mut P, v: u32) -> u32 {\n    p.set(v);\n    p.add(v, p.a);\n    return p.sum() + p.take() + mkp(v).sum() + *p.aref();\n}\n\nfn method_chain(q: &mut Q, v: u32) { q.pmut().set(v); }\n\nfn index(xs: &mut [u32], i: usize, k: &u32) -> u32 {\n    xs[i] = rd(&xs[0]);\n    xs[i + 1] += 1;\n    let a: [u32; 3] = [1, 2, 3];\n    return xs[rd(k) as usize] + a[i];\n}\n\nfn slices(xs: &[u32]) -> usize {\n    let s = &xs[1..3];\n    return s.len() + xs.len();\n}\n\nfn vecs(v: &mut vec.Vec<u32>, i: usize) -> u32 {\n    v[i] = 1;\n    let s = &v[0..1];\n    return s[0] + v[rd(&v[0]) as usize];\n}\n\nfn tries(o: Option<u32>, r: Result<D, u32>) -> Result<u32, u32> {\n    let d = r?;\n    return Result.Ok(d.id);\n}\n\nfn try_chain(a: u32) -> Option<u32> { return Option.Some(opt(a)? + opt(a + 1)?); }\n\nfn mid(v: u32) -> u32 { return P.{ a: 1, b: 2 }.a + mkp(v).b; }\n\nfn fn_values(g: fn(u32) -> u32, h: fn(&u32) -> &u32, x: &u32) -> u32 { return g(1) + *h(x); }\n\nfn casts(x: &mut u32, p: *mut P) -> *mut u32 {\n    unsafe(\"p points to a P\") { (*p).a = 1; }\n    return x as *mut u32;\n}\n\nfn builtins(xs: &[u32], c: bool, a: u32) -> u32 { return c.select(a, 5u32.popcount()) + (xs.len() as% u32); }\n\nfn stores(v: &mut V from x, x: &u32) { v.put(x); }\n\nfn flows_all(xs: &[f32]) -> u32 {\n    let o = xs.align_to::<16>();\n    return 0;\n}\n\nconst KP: P = P.{ a: 1, b: 2 };\n\nfn const_field() -> u32 { return KP.a; }\n\nfn r_move_part(q: Q) -> D { return q.d; }\n\nfn r_two_coercions() {\n    let mut a: [u32; 3] = [1, 2, 3];\n    let _ = index(&mut a, 0, &1);\n}\n\nfn r_select_drop(c: bool) -> D { return c.select(mkd(1), mkd(2)); }\n\nfn r_temp_write() { mkp(1).a = 2; }\n\ntrait Tz {\n    fn tz(self) -> u32;\n}\n\nimpl Tz for &mut P {\n    fn tz(self) -> u32 { return self.a; }\n}\n\nfn by_value_ref_self(r: &mut P) -> u32 { return r.tz(); }\n\nfn read_only_index(xs: &mut [u32], p: &P) -> u32 {\n    xs[p.a as usize] = 1;\n    return xs[p.b as usize];\n}\n\nfn try_mid(o: Option<P>) -> Option<u32> { return Option.Some(o?.a); }\n\nfn main() -> i32 { return 0; }\n";
+const X_FIELDS: &str = "t0 int u 32\nt1 int u 64\nt2 ref t4\nt3 tuple t0 t1\nt4 adt @Q\nlocal l0 param0 4 t2 - - - -\nlocal l1 param1 11 t3 - - - -\nlocal l2 temp 17 t1 28 stmt - -\nlocal l3 temp 19 t0 28 stmt - -\nlocal l4 temp 22 t0 28 stmt - -\nlocal l5 temp 22 t0 28 stmt - -\nlocal l6 temp 26 t1 28 stmt - -\nlocal l7 temp 27 t1 28 stmt - -\nlocal l8 temp 27 t1 28 stmt - -\nblock b0 return\n  17 assign l2 init use copy l0.*.f2.f1:t1 17\n  19 assign l3 init use copy l0.*.f0.f1:t0 19\n  22 assign l4 init pure[copy l3 19, copy l1.f0:t0 21]\n  22 assign l5 init use copy l4 22\n  26 assign l6 init pure[copy l5 23]\n  27 assign l7 init pure[copy l2 17, copy l6 26]\n  27 assign l8 init use copy l7 27\n  27 return copy l8 27\n";
+const X_DEREF_SET: &str = "t0 int u 32\nt1 ref mut t0\nlocal l0 param0 4 t1 - - - -\nblock b0 return\n  10 assign l0.*m:t0 set use const 12\n  16 return copy l0.*m:t0 16\n";
+const X_ASSIGN_PART: &str = "t0 int u 32\nt1 ref mut t2\nt2 adt @Q\nt3 adt @D\nlocal l0 param0 4 t1 - - - -\nlocal l1 param1 7 t0 - - - -\nlocal l2 param2 10 t3 - - - -\nlocal l3 temp 19 t0 23 stmt - -\nblock b0 return\n  13 assign l0.*m.f0.f0:t0 set use copy l1 15\n  19 assign l3 init use copy l0.*m.f0.f1:t0 19\n  19 assign l0.*m.f0.f1:t0 set pure[copy l3 19, copy l1 21]\n  25 assign l0.*m.f1:t3 set use move l2 27\n  10 drop l2\n  31 return const 31\ndrop end local 10 @D never\ndrop assign 25 old @D - due\n";
+const X_ASSIGN_LOCAL_PART: &str = "t0 int u 32\nt1 int u 64\nt2 tuple t0 t1\nt3 adt @Q\nt4 adt @P\nt5 adt @D\nlocal l0 param0 2 t5 - - - -\nlocal l1 temp 12 t4 22 stmt 543:546 -\nlocal l2 temp 16 t5 22 stmt 550:553 -\nlocal l3 temp 19 t2 22 stmt - -\nlocal l4 temp 21 t3 22 stmt 539:562 -\nlocal l5 bind 7 t3 - - - mut\nlocal l6 temp 26 t5 28 stmt - -\nblock b0 return\n  12 assign l1 init call[const 10] tok 544 flows - stores[]\n  16 assign l2 init call[const 14] tok 551 flows - stores[]\n  19 assign l3 init agg[const 17, const 18]\n  21 assign l4 init agg[copy l1 12, move l2 16, copy l3 19]\n  7 assign l5 init use move l4 7\n  26 assign l6 init use move l0 26\n  24 drop l5.f1:t5\n  24 assign l5.f1:t5 set use move l6 26\n  30 assign l5.f0.f0:t0 set use const 32\n  36 return copy l5.f0.f0:t0 36\n  7 drop l5\n  2 drop l0\ndrop end local 7 @Q -\ndrop return 578 local 2 @D never\ndrop return 578 local 7 @Q always\ndrop assign 24 old @D always holder local 7\n";
+const X_BORROWS: &str = "t0 int u 32\nt1 ref t0\nt2 ref t3\nt3 adt @Q\nt4 adt @P\nlocal l0 param0 4 t2 - - - -\nlocal l1 temp 12 t0 13 stmt - -\nlocal l2 bind 9 t0 - - - -\nlocal l3 temp - t1 17 stmt - -\nlocal l4 bind 14 t1 - - - -\nlocal l5 temp - t1 22 stmt - -\nlocal l6 bind 18 t1 - - - -\nlocal l7 temp 24 t0 36 stmt - -\nlocal l8 temp 35 t0 36 stmt - -\nlocal l9 temp 31 t4 36 stmt 630:633 -\nlocal l10 temp - t1 36 stmt - -\nlocal l11 temp 34 t0 36 stmt 627:636 -\nlocal l12 temp 35 t0 36 stmt - -\nlocal l13 temp 35 t0 36 stmt - -\nloan L0 16 l2 - -\nloan L1 21 l0.*.f0.f0:t0 - -\nloan L2 32 l9.f0:t0 - -\nblock b0 return\n  12 assign l1 init use const 12\n  9 assign l2 init use copy l1 9\n  16 assign l3 init ref l2 L0\n  14 assign l4 init use copy l3 14\n  21 assign l5 init ref l0.*.f0.f0:t0 L1\n  18 assign l6 init use copy l5 18\n  24 assign l7 init use copy l4.*:t0 24\n  35 assign l8 init pure[copy l7 24, copy l6.*:t0 26]\n  31 assign l9 init call[const 29] tok 631 flows - stores[]\n  32 assign l10 init ref l9.f0:t0 L2\n  34 assign l11 init call[copy l10 32] tok 628 flows - stores[]\n  35 assign l12 init pure[copy l8 35, copy l11 34]\n  35 assign l13 init use copy l12 35\n  35 return copy l13 35\n  31 dead l9\n";
+const X_BORROW_MUT: &str = "t0 int u 32\nt1 ref mut t0\nt2 tuple\nlocal l0 param0 2 t0 - - - -\nlocal l1 bind 7 t0 - - - mut\nlocal l2 temp - t1 13 stmt - -\nlocal l3 bind 10 t1 - - - -\nlocal l4 temp - t1 27 stmt - -\nlocal l5 temp - t1 27 stmt - -\nlocal l6 temp 25 t2 27 stmt 667:674 -\nloan L0 12 l1 - mut\nloan L1 22 l1 - mut\nloan L2 22 l4.*m:t0 L1 mut\nblock b0 return\n  7 assign l1 init use copy l0 7\n  12 assign l2 init ref-mut l1 L0\n  10 assign l3 init use move l2 10\n  15 assign l3.*m:t0 set use const 17\n  22 assign l4 init ref-mut l1 L1\n  22 assign l5 init ref-mut l4.*m:t0 L2\n  25 assign l6 init call[move l5 22, const 23] tok 668 flows - stores[]\n  28 return copy l1 28\n";
+const X_COERCIONS: &str = "t0 int u 32\nt1 ref t0\nt2 ref mut t0\nt3 tuple\nlocal l0 param0 4 t2 - - - -\nlocal l1 temp - t2 15 stmt - -\nlocal l2 temp 13 t3 15 stmt 692:697 -\nlocal l3 temp - t1 20 stmt - -\nlocal l4 temp 19 t0 20 stmt 700:703 -\nloan L0 10 l0.*m:t0 - mut\nloan L1 17 l0.*m:t0 - -\nblock b0 return\n  10 assign l1 init ref-mut l0.*m:t0 L0\n  13 assign l2 init call[move l1 10, const 11] tok 693 flows - stores[]\n  17 assign l3 init ref l0.*m:t0 L1\n  19 assign l4 init call[copy l3 17] tok 701 flows - stores[]\n  19 return copy l4 19\n";
+const X_METHODS: &str = "t0 int u 32\nt1 ref t0\nt2 ref t5\nt3 ref mut t5\nt4 tuple\nt5 adt @P\nlocal l0 param0 4 t3 - - - -\nlocal l1 param1 7 t0 - - - -\nlocal l2 temp - t3 17 stmt - -\nlocal l3 temp 13 t0 17 stmt - -\nlocal l4 temp 15 t4 17 stmt 722:727 -\nlocal l5 temp - t3 25 stmt - -\nlocal l6 temp 19 t0 25 stmt - -\nlocal l7 temp 21 t0 25 stmt - -\nlocal l8 temp 23 t4 25 stmt 729:738 -\nlocal l9 temp - t2 38 stmt - -\nlocal l10 temp 27 t0 38 stmt 741:745 -\nlocal l11 temp 29 t0 38 stmt 747:751 -\nlocal l12 temp 37 t0 38 stmt - -\nlocal l13 temp 33 t5 38 stmt 753:756 -\nlocal l14 temp - t2 38 stmt - -\nlocal l15 temp 33 t0 38 stmt 753:760 -\nlocal l16 temp 37 t0 38 stmt - -\nlocal l17 temp - t2 38 stmt - -\nlocal l18 temp 35 t1 38 stmt 763:767 -\nlocal l19 temp 37 t0 38 stmt - -\nlocal l20 temp 37 t0 38 stmt - -\nloan L0 15 l0.*m:t5 - reserved\nloan L1 15 l0.*m:t5 - mut\nloan L2 23 l0.*m:t5 - reserved\nloan L3 23 l0.*m:t5 - mut\nloan L4 27 l0.*m:t5 - -\nloan L5 33 l13 - -\nloan L6 35 l0.*m:t5 - -\nblock b0 return\n  15 assign l2 init ref-mut l0.*m:t5 L0\n  13 assign l3 init use copy l1 13\n  15 activate l2 L0 L1\n  15 assign l4 init call[move l2 15, copy l3 13] tok 724 flows - stores[]\n  23 assign l5 init ref-mut l0.*m:t5 L2\n  19 assign l6 init use copy l1 19\n  21 assign l7 init use copy l0.*m.f0:t0 21\n  23 activate l5 L2 L3\n  23 assign l8 init call[move l5 23, copy l6 19, copy l7 21] tok 731 flows - stores[]\n  27 assign l9 init ref l0.*m:t5 L4\n  27 assign l10 init call[copy l9 27] tok 743 flows - stores[]\n  29 assign l11 init call[copy l0.*m:t5 29] tok 749 flows - stores[]\n  37 assign l12 init pure[copy l10 27, copy l11 29]\n  33 assign l13 init call[copy l1 31] tok 754 flows - stores[]\n  33 assign l14 init ref l13 L5\n  33 assign l15 init call[copy l14 33] tok 758 flows - stores[]\n  37 assign l16 init pure[copy l12 37, copy l15 33]\n  35 assign l17 init ref l0.*m:t5 L6\n  35 assign l18 init call[copy l17 35] tok 765 flows [0] stores[]\n  37 assign l19 init pure[copy l16 37, copy l18.*:t0 36]\n  37 assign l20 init use copy l19 37\n  37 return copy l20 37\n  33 dead l13\n";
+const X_METHOD_CHAIN: &str = "t0 int u 32\nt1 ref mut t4\nt2 ref mut t5\nt3 tuple\nt4 adt @Q\nt5 adt @P\nlocal l0 param0 4 t1 - - - -\nlocal l1 param1 7 t0 - - - -\nlocal l2 temp - t1 14 stmt - -\nlocal l3 temp 12 t2 14 stmt 784:788 -\nlocal l4 temp - t2 14 stmt - -\nlocal l5 temp 10 t0 14 stmt - -\nlocal l6 temp 12 t3 14 stmt 784:793 -\nloan L0 12 l0.*m:t4 - reserved\nloan L1 12 l0.*m:t4 - mut\nloan L2 12 l3.*m:t5 - reserved\nloan L3 12 l3.*m:t5 - mut\nblock b0 return\n  12 assign l2 init ref-mut l0.*m:t4 L0\n  12 activate l2 L0 L1\n  12 assign l3 init call[move l2 12] tok 786 flows [0] stores[]\n  12 assign l4 init ref-mut l3.*m:t5 L2\n  10 assign l5 init use copy l1 10\n  12 activate l4 L2 L3\n  12 assign l6 init call[move l4 12, copy l5 10] tok 790 flows - stores[]\n  16 return const 16\n";
+const X_INDEX: &str = "t0 int u 32\nt1 int u size\nt2 ref t0\nt3 ref t4\nt4 ref mut t6\nt5 array t0 3\nt6 slice t0\nlocal l0 param0 5 t4 - - - -\nlocal l1 param1 8 t1 - - - -\nlocal l2 param2 13 t2 - - - -\nlocal l3 temp - t3 30 stmt - -\nlocal l4 temp - t2 30 stmt - -\nlocal l5 temp 28 t0 30 stmt 824:831 -\nlocal l6 temp 32 t1 39 stmt - -\nlocal l7 temp 34 t1 39 stmt - -\nlocal l8 temp 34 t1 39 stmt - -\nlocal l9 temp 35 t0 39 stmt - -\nlocal l10 temp 48 t5 49 stmt - -\nlocal l11 bind 40 t5 - - - -\nlocal l12 temp - t3 63 stmt - -\nlocal l13 temp 54 t0 63 stmt 862:865 -\nlocal l14 temp 57 t1 63 stmt - -\nlocal l15 temp 58 t0 63 stmt - -\nlocal l16 temp 62 t0 63 stmt - -\nlocal l17 temp 62 t0 63 stmt - -\nloan L0 20 l0 - resolved\nloan L1 26 l0.*m.[]:t0 - -\nloan L2 58 l0 - resolved\nblock b0 return\n  19 read copy l1 19\n  - assign l3 init ref l0 L0\n  26 assign l4 init ref l0.*m.[]:t0 L1\n  28 assign l5 init call[copy l4 26] tok 825 flows - stores[]\n  20 assign l0.*m.[]:t0 set use copy l5 28\n  - read copy l3 -\n  32 assign l6 init use copy l1 32\n  34 assign l7 init pure[copy l6 32, const 33]\n  34 assign l8 init use copy l7 34\n  34 read copy l8 34\n  35 assign l9 init use copy l0.*m.[]:t0 35\n  35 assign l0.*m.[]:t0 set pure[copy l9 35, const 37]\n  48 assign l10 init agg[const 45, const 46, const 47]\n  40 assign l11 init use copy l10 40\n  - assign l12 init ref l0 L2\n  54 assign l13 init call[copy l2 52] tok 863 flows - stores[]\n  57 assign l14 init pure[copy l13 54]\n  57 read copy l14 57\n  - read copy l12 -\n  58 assign l15 init use copy l0.*m.[]:t0 58\n  60 read copy l1 60\n  62 assign l16 init pure[copy l15 58, copy l11.[]:t0 61]\n  62 assign l17 init use copy l16 62\n  62 return copy l17 62\n";
+const X_SLICES: &str = "t0 int u 32\nt1 int u size\nt2 ref t3\nt3 slice t0\nt4 range t1\nlocal l0 param0 5 t2 - - - -\nlocal l1 temp 14 t4 17 stmt - -\nlocal l2 temp - t2 17 stmt - -\nlocal l3 bind 10 t2 - - - -\nlocal l4 temp - t2 23 stmt - -\nlocal l5 temp 19 t1 23 stmt 901:905 -\nlocal l6 temp - t2 23 stmt - -\nlocal l7 temp 21 t1 23 stmt 907:911 -\nlocal l8 temp 22 t1 23 stmt - -\nlocal l9 temp 22 t1 23 stmt - -\nloan L0 16 l0.*.[]:t3 - -\nloan L1 19 l3.*:t3 - -\nloan L2 21 l0.*:t3 - -\nblock b0 return\n  14 assign l1 init pure[const 12, const 13]\n  14 read copy l1 14\n  16 assign l2 init ref l0.*.[]:t3 L0\n  10 assign l3 init use copy l2 10\n  19 assign l4 init ref l3.*:t3 L1\n  19 assign l5 init call[copy l4 19] tok 903 flows - stores[]\n  21 assign l6 init ref l0.*:t3 L2\n  21 assign l7 init call[copy l6 21] tok 909 flows - stores[]\n  22 assign l8 init pure[copy l5 19, copy l7 21]\n  22 assign l9 init use copy l8 22\n  22 return copy l9 22\n";
+const X_VECS: &str = "t0 int u 32\nt1 int u size\nt2 ref t0\nt3 ref t6\nt4 ref t7\nt5 ref t8\nt6 ref mut t8\nt7 slice t0\nt8 adt @W t0\nt9 range t1\nlocal l0 param0 7 t6 - - - -\nlocal l1 param1 10 t1 - - - -\nlocal l2 temp 26 t9 29 stmt - -\nlocal l3 temp - t4 29 stmt - -\nlocal l4 bind 22 t4 - - - -\nlocal l5 temp 32 t0 46 stmt - -\nlocal l6 temp - t3 46 stmt - -\nlocal l7 temp - t5 46 stmt - -\nlocal l8 temp - t2 46 stmt - -\nlocal l9 temp 40 t0 46 stmt 961:968 -\nlocal l10 temp 43 t1 46 stmt - -\nlocal l11 temp 45 t0 46 stmt - -\nlocal l12 temp 45 t0 46 stmt - -\nloan L0 28 l0.*m.e.[]:t7 - -\nloan L1 44 l0 - resolved\nloan L2 44 l0.*m:t8 - resolved\nloan L3 38 l0.*m.e.[]:t0 - -\nblock b0 return\n  16 read copy l1 16\n  17 assign l0.*m.e.[]:t0 set use const 19\n  26 assign l2 init pure[const 24, const 25]\n  26 read copy l2 26\n  28 assign l3 init ref l0.*m.e.[]:t7 L0\n  22 assign l4 init use copy l3 22\n  32 assign l5 init use copy l4.*.[]:t0 32\n  - assign l6 init ref l0 L1\n  - assign l7 init ref l0.*m:t8 L2\n  38 assign l8 init ref l0.*m.e.[]:t0 L3\n  40 assign l9 init call[copy l8 38] tok 962 flows - stores[]\n  43 assign l10 init pure[copy l9 40]\n  43 read copy l10 43\n  - read copy l6 -\n  - read copy l7 -\n  45 assign l11 init pure[copy l5 32, copy l0.*m.e.[]:t0 44]\n  45 assign l12 init use copy l11 45\n  45 return copy l12 45\n";
+const X_TRIES: &str = "t0 int u 32\nt1 adt @R t0 t0\nt2 adt @R t4 t0\nt3 adt @O t0\nt4 adt @D\nlocal l0 param0 5 t3 - - - -\nlocal l1 param1 13 t2 - - - -\nlocal l2 temp 25 t2 26 stmt 1004:1005 -\nlocal l3 temp 25 t4 26 stmt 1004:1005 -\nlocal l4 bind 23 t4 - - - -\nlocal l5 temp 31 t1 32 stmt 1008:1015 -\nblock b0 branch b1 b2\n  25 assign l2 init use move l1 25\nblock b1 return\n  25 assign l3 init use move l2 25\n  23 assign l4 init use move l3 23\n  31 assign l5 init agg[copy l4.f0:t0 29]\n  31 return copy l5 31\n  23 drop l4\n  13 drop l1\nblock b2 return\n  25 return move l2 25\n  13 drop l1\ndrop end local 23 @D -\ndrop return 1007 local 13 @R never\ndrop return 1007 local 23 @D always\ndrop try 1005 local 13 @R never\n";
+const X_TRY_CHAIN: &str = "t0 int u 32\nt1 adt @O t0\nlocal l0 param0 2 t0 - - - -\nlocal l1 temp 14 t1 24 stmt 1036:1039 -\nlocal l2 temp 14 t1 24 stmt 1036:1040 -\nlocal l3 temp 14 t0 24 stmt 1036:1040 -\nlocal l4 temp 16 t0 24 stmt - -\nlocal l5 temp 18 t0 24 stmt - -\nlocal l6 temp 18 t0 24 stmt - -\nlocal l7 temp 20 t1 24 stmt 1042:1047 -\nlocal l8 temp 20 t1 24 stmt 1042:1048 -\nlocal l9 temp 20 t0 24 stmt 1042:1048 -\nlocal l10 temp 21 t0 24 stmt - -\nlocal l11 temp 21 t0 24 stmt - -\nlocal l12 temp 23 t1 24 stmt 1032:1049 -\nblock b0 branch b1 b4\n  14 assign l1 init call[copy l0 12] tok 1037 flows - stores[]\n  14 assign l2 init use copy l1 14\nblock b1 branch b2 b3\n  14 assign l3 init use copy l2 14\n  16 assign l4 init use copy l0 16\n  18 assign l5 init pure[copy l4 16, const 17]\n  18 assign l6 init use copy l5 18\n  20 assign l7 init call[copy l6 18] tok 1043 flows - stores[]\n  20 assign l8 init use copy l7 20\nblock b2 return\n  20 assign l9 init use copy l8 20\n  21 assign l10 init pure[copy l3 14, copy l9 20]\n  21 assign l11 init use copy l10 21\n  23 assign l12 init agg[copy l11 21]\n  23 return copy l12 23\nblock b3 return\n  20 return copy l8 20\nblock b4 return\n  14 return copy l2 14\n";
+const X_MID: &str = "t0 int u 32\nt1 adt @P\nlocal l0 param0 2 t0 - - - -\nlocal l1 temp 11 t1 17 stmt 1063:1072 -\nlocal l2 temp 11 t0 17 stmt - -\nlocal l3 temp 15 t1 17 stmt 1076:1079 -\nlocal l4 temp 16 t0 17 stmt - -\nlocal l5 temp 16 t0 17 stmt - -\nblock b0 return\n  11 assign l1 init agg[const 8, const 9]\n  11 assign l2 init use copy l1.f0:t0 11\n  15 assign l3 init call[copy l0 13] tok 1077 flows - stores[]\n  16 assign l4 init pure[copy l2 11, copy l3.f1:t0 15]\n  16 assign l5 init use copy l4 16\n  16 return copy l5 16\n";
+const X_FN_VALUES: &str = "t0 int u 32\nt1 ref t0\nt2 fntype t0 -> t0\nt3 fntype t1 -> t1\nlocal l0 param0 6 t2 - - - -\nlocal l1 param1 17 t3 - - - -\nlocal l2 param2 22 t1 - - - -\nlocal l3 temp 30 t2 37 stmt 1116:1116 -\nlocal l4 temp 30 t0 37 stmt 1116:1119 -\nlocal l5 temp 34 t3 37 stmt 1122:1122 -\nlocal l6 temp 34 t1 37 stmt 1122:1125 -\nlocal l7 temp 36 t0 37 stmt - -\nlocal l8 temp 36 t0 37 stmt - -\nblock b0 return\n  30 assign l3 init use copy l0 30\n  30 assign l4 init call[copy l3 30, const 28] tok 1117 flows - stores[]\n  34 assign l5 init use copy l1 34\n  34 assign l6 init call[copy l5 34, copy l2 32] tok 1123 flows [0, 1] stores[]\n  36 assign l7 init pure[copy l4 30, copy l6.*:t0 35]\n  36 assign l8 init use copy l7 36\n  36 return copy l8 36\n";
+const X_CASTS: &str = "t0 int u 32\nt1 ref mut t0\nt2 ptr mut t0\nt3 ptr mut t4\nt4 adt @P\nlocal l0 param0 4 t1 - - - -\nlocal l1 param1 9 t3 - - - -\nlocal l2 temp - t1 33 stmt - -\nlocal l3 temp 32 t2 33 stmt - -\nloan L0 32 l0.*m:t0 - mut,cast\nblock b0 return\n  20 assign l1.*r.f0:t0 set use const 22\n  32 assign l2 init ref-mut l0.*m:t0 L0\n  32 assign l3 init pure[copy l2 27]\n  32 return copy l3 32\n";
+const X_BUILTINS: &str = "t0 int u 32\nt1 int u size\nt2 bool\nt3 ref t4\nt4 slice t0\nlocal l0 param0 5 t3 - - - -\nlocal l1 param1 8 t2 - - - -\nlocal l2 param2 11 t0 - - - -\nlocal l3 temp 21 t2 29 stmt 1193:1193 -\nlocal l4 temp 17 t0 29 stmt - -\nlocal l5 temp 19 t0 29 stmt 1199:1199 -\nlocal l6 temp 19 t0 29 stmt 1199:1203 -\nlocal l7 temp 21 t0 29 stmt 1193:1204 -\nlocal l8 temp - t3 29 stmt - -\nlocal l9 temp 23 t1 29 stmt 1207:1211 -\nlocal l10 temp 26 t0 29 stmt - -\nlocal l11 temp 28 t0 29 stmt - -\nlocal l12 temp 28 t0 29 stmt - -\nloan L0 23 l0.*:t4 - -\nblock b0 return\n  21 assign l3 init use copy l1 21\n  17 assign l4 init use copy l2 17\n  19 assign l5 init use const 19\n  19 assign l6 init call[copy l5 19] tok 1201 flows - stores[]\n  21 assign l7 init call[copy l3 21, copy l4 17, copy l6 19] tok 1195 flows - stores[]\n  23 assign l8 init ref l0.*:t4 L0\n  23 assign l9 init call[copy l8 23] tok 1209 flows - stores[]\n  26 assign l10 init pure[copy l9 23]\n  28 assign l11 init pure[copy l7 21, copy l10 27]\n  28 assign l12 init use copy l11 28\n  28 return copy l12 28\n";
+const X_STORES: &str = "t0 int u 32\nt1 ref t0\nt2 ref mut t4\nt3 tuple\nt4 adt @V\nlocal l0 param0 7 t2 - - - -\nlocal l1 param1 12 t1 - - - -\nlocal l2 temp - t2 19 stmt - -\nlocal l3 temp 15 t1 19 stmt - -\nlocal l4 temp 17 t3 19 stmt 1234:1239 -\nloan L0 17 l0.*m:t4 - reserved\nloan L1 17 l0.*m:t4 - mut\nblock b0 return\n  17 assign l2 init ref-mut l0.*m:t4 L0\n  15 assign l3 init use copy l1 15\n  17 activate l2 L0 L1\n  17 assign l4 init call[move l2 17, copy l3 15] tok 1236 flows - stores[0<1 view]\n  21 return const 21\n";
+const X_FLOWS_ALL: &str = "t0 float 32\nt1 ref t3\nt2 ref t4\nt3 slice t0\nt4 slice t0 align 16\nt5 adt @O t2\nlocal l0 param0 5 t1 - - - -\nlocal l1 temp - t1 15 stmt - -\nlocal l2 temp 14 t5 15 stmt 1258:1266 -\nlocal l3 bind 10 t5 - - - -\nloan L0 14 l0.*:t3 - -\nblock b0 return\n  14 assign l1 init ref l0.*:t3 L0\n  14 assign l2 init call[copy l1 14] tok 1260 flows all stores[]\n  10 assign l3 init use copy l2 10\n  16 return const 16\n";
+const X_BY_VALUE_REF_SELF: &str = "t0 int u 32\nt1 ref mut t2\nt2 adt @P\nlocal l0 param0 4 t1 - - - -\nlocal l1 temp 10 t0 11 stmt 1445:1449 -\nblock b0 return\n  10 assign l1 init call[move l0 10] tok 1447 flows - stores[]\n  10 return copy l1 10\n";
+const X_READ_ONLY_INDEX: &str = "t0 int u 32\nt1 int u size\nt2 ref t5\nt3 ref mut t4\nt4 slice t0\nt5 adt @P\nlocal l0 param0 5 t3 - - - -\nlocal l1 param1 10 t2 - - - -\nlocal l2 temp 20 t1 25 stmt - -\nlocal l3 temp 31 t1 33 stmt - -\nblock b0 return\n  20 assign l2 init pure[copy l1.*.f0:t0 17]\n  20 read copy l2 20\n  21 assign l0.*m.[]:t0 set use const 23\n  31 assign l3 init pure[copy l1.*.f1:t0 28]\n  31 read copy l3 31\n  32 return copy l0.*m.[]:t0 32\n";
+const X_TRY_MID: &str = "t0 int u 32\nt1 adt @O t0\nt2 adt @O t3\nt3 adt @P\nlocal l0 param0 5 t2 - - - -\nlocal l1 temp 15 t2 18 stmt 1514:1515 -\nlocal l2 temp 15 t3 18 stmt 1514:1515 -\nlocal l3 temp 17 t1 18 stmt 1510:1518 -\nblock b0 branch b1 b2\n  15 assign l1 init use copy l0 15\nblock b1 return\n  15 assign l2 init use copy l1 15\n  17 assign l3 init agg[copy l2.f0:t0 15]\n  17 return copy l3 17\nblock b2 return\n  15 return copy l1 15\n";
+const X_CONST_FIELD: &str = "t0 int u 32\nt1 adt @P\nlocal l0 temp 4 t1 5 stmt 1296:1296 -\nblock b0 return\n  4 assign l0 init use const 4\n  4 return copy l0.f0:t0 4\n";
+
+struct Run {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    m: mir.Mir,
+    txt: vec.Vec<u8>,
+}
+
+// The program through the checker, the kinds, and the builder, with its `mir` dump.
+fn run() -> Run {
+    let mut k = test_kit.kit();
+    let p = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(p, "std", s);
+    k.file(p, "main", SRC);
+    k.file(s, "core", CORE);
+    k.file(s, "vec", VEC);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let m = mb.build(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true);
+    let txt = dump_mir.mir_txt(&m, &sg, &o.ds, &o.cut, &o.toks, &o.tree);
+    return Run.{ o: o, sg: sg, m: m, txt: txt };
+}
+
+// The decl named `name` in the first module that has it.
+fn named(r: &Run, name: &str) -> u32 {
+    let s = r.o.sym(name);
+    for md in 0..r.o.md.modules() {
+        let (d, _) = r.o.ds.entry(md as% u32, s);
+        if d != NONE { return d; }
+    }
+    return NONE;
+}
+
+// The section of fn `name`: its header from the state word on, then its lines.
+fn text_of(r: &Run, name: &str) -> vec.Vec<u8> {
+    let mut key = vec.Vec::<u8>.new();
+    key.extend_from_slice(mem.str_bytes("body d"));
+    text.push_u32(&mut key, named(r, name));
+    key.push(32);
+    let t = r.txt.as_slice();
+    let mut out = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+    let mut on = false;
+    while i < t.len() {
+        let mut e = i;
+        while t[e] != 10 {
+            e = e + 1;
+        }
+        let line = &t[i..e + 1];
+        i = e + 1;
+        if !text.starts_with(line, mem.str_bytes("body ")) {
+            if on { out.extend_from_slice(line); }
+            continue;
+        }
+        on = text.starts_with(line, key.as_slice());
+        if !on { continue; }
+        // the header after `body d<D> I N `
+        let mut q: usize = 0;
+        let mut words: usize = 0;
+        while words < 4 {
+            if line[q] == 32 { words = words + 1; }
+            q = q + 1;
+        }
+        out.extend_from_slice(&line[q..line.len()]);
+    }
+    return out;
+}
+
+// Whether fn `name` is built and its section is `want`, each mark `@X` of which is the decl of
+// the ADT it stands for.
+fn built(r: &Run, name: &str, want: &str) -> bool {
+    let b = mem.str_bytes(want);
+    let mut w = vec.Vec::<u8>.new();
+    w.extend_from_slice(mem.str_bytes("ok\n"));
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] != 64 {
+            w.push(b[i]);
+            i = i + 1;
+            continue;
+        }
+        let c = b[i + 1];
+        let adt = if c == 68 then "D" else if c == 80 then "P" else if c == 81 then "Q" else if c == 86 then "V" else if c == 79 then "Option" else if c == 82 then "Result" else "Vec";
+        w.push(100);
+        text.push_u32(&mut w, named(r, adt));
+        i = i + 2;
+    }
+    return text.eq(text_of(r, name).as_slice(), w.as_slice());
+}
+
+// Whether fn `name` is refused for reason q, its section the header alone.
+fn refused(r: &Run, name: &str, q: u8) -> bool {
+    let b = r.m.of_decl.as_slice()[named(r, name) as usize] as usize;
+    return r.m.state.as_slice()[b] == mir.S_UNKNOWN && r.m.why.as_slice()[b] == q && text.eq_str(text_of(r, name).as_slice(), "?\n");
+}
+
+test fn parts_of_places() {
+    let r = run();
+    debug.assert(built(&r, "fields", X_FIELDS), "fields and tuple elements through a reference");
+    debug.assert(built(&r, "deref_set", X_DEREF_SET), "a write and a read through `*`");
+    debug.assert(built(&r, "assign_part", X_ASSIGN_PART), "assignments into parts behind a reference: the old value's row");
+    debug.assert(built(&r, "assign_local_part", X_ASSIGN_LOCAL_PART), "an assignment into a part of a local: the old value's drop");
+}
+
+test fn borrows_and_coercions() {
+    let r = run();
+    debug.assert(built(&r, "borrows", X_BORROWS), "`&` of a local, a part, a temporary");
+    debug.assert(built(&r, "borrow_mut", X_BORROW_MUT), "`&mut`, and the reborrow of a fresh `&mut` whole");
+    debug.assert(built(&r, "coercions", X_COERCIONS), "a `&mut` argument reborrowed, `&mut` to `&`");
+    debug.assert(built(&r, "casts", X_CASTS), "a `&mut` cast to a pointer, a write through a raw pointer");
+}
+
+test fn methods_and_two_phase_loans() {
+    let r = run();
+    debug.assert(built(&r, "methods", X_METHODS), "receivers by `&mut` (reserved, then activated after the arguments), `&`, value");
+    debug.assert(built(&r, "method_chain", X_METHOD_CHAIN), "a method on a method's result");
+    debug.assert(built(&r, "stores", X_STORES), "a call that stores an argument into a view");
+}
+
+test fn index_steps() {
+    let r = run();
+    debug.assert(built(&r, "index", X_INDEX), "index reads, the hold of the base while the right side or index may write");
+    debug.assert(built(&r, "slices", X_SLICES), "a sub-slice, built-in `len`");
+    debug.assert(built(&r, "vecs", X_VECS), "the elements of a `vec.Vec`");
+}
+
+test fn try_and_calls() {
+    let r = run();
+    debug.assert(built(&r, "tries", X_TRIES), "`?`: the error path returns the value and drops what it leaves");
+    debug.assert(built(&r, "try_chain", X_TRY_CHAIN), "`?` on call results inside an operator");
+    debug.assert(built(&r, "mid", X_MID), "a step on a struct literal and on a call");
+    debug.assert(built(&r, "fn_values", X_FN_VALUES), "calls through fn values and their flows");
+    debug.assert(built(&r, "builtins", X_BUILTINS), "built-in methods on a value and a literal");
+    debug.assert(built(&r, "flows_all", X_FLOWS_ALL), "a built-in whose result carries every argument's origins");
+}
+
+test fn receivers_indexes_payloads() {
+    let r = run();
+    debug.assert(built(&r, "by_value_ref_self", X_BY_VALUE_REF_SELF), "a `self` method of `&mut P` on a `&mut P`: the receiver moves, unborrowed");
+    debug.assert(built(&r, "read_only_index", X_READ_ONLY_INDEX), "an index of fields and casts only: no hold of the base");
+    debug.assert(built(&r, "try_mid", X_TRY_MID), "`?` before a step: the payload's type, not the chain's");
+    debug.assert(built(&r, "const_field", X_CONST_FIELD), "a field of a constant: a temporary of the constant's type");
+}
+
+test fn refused_places() {
+    let r = run();
+    debug.assert(refused(&r, "r_move_part", mir.Q_FINDING), "a part of a non-Copy value by value");
+    debug.assert(refused(&r, "r_two_coercions", mir.Q_COERCION), "two coercions at one node");
+    debug.assert(refused(&r, "r_select_drop", mir.Q_BUILTIN_FN), "`select` of a type with drop glue");
+    debug.assert(refused(&r, "r_temp_write", mir.Q_FINDING), "an assignment into a temporary");
+}
+
+// The lines no source of this file reaches, on a hand-made body of `mark_d`: a soa column and
+// a variant field of a place, a capture loan, a loan first named by an activation with the
+// loan it reborrows whole, a call whose result has every argument's origins.
+test fn printed_lines() {
+    let r = run();
+    let d = named(&r, "mark_d");
+    let o = &r.o;
+    let base = o.tree.item_node.as_slice()[o.ds.item.as_slice()[d as usize] as usize];
+    let g = base + o.ds.node.as_slice()[d as usize];
+    let t_ref = r.sg.params.row(d as usize)[0];
+    let t_d = r.sg.cx.tab.b_of(t_ref);
+    let none = vec.Vec::<u32>.new();
+    let mut m = mir.new(o.ds.decls());
+    let _ = m.begin(d, NONE, NONE, g);
+    let p = m.local(t_ref, mir.R_PARAM, NONE, 0);
+    m.l_param.as_mut_slice()[p as usize] = 0;
+    let t = m.local(t_ref, mir.R_TEMP, NONE, 0);
+    let u = m.local(t_d, mir.R_BIND, NONE, 0);
+    // projections: `p.*.c2`, `u.v1:0`
+    m.j_kind.push(mir.PJ_DEREF);
+    m.j_a.push(0);
+    m.j_b.push(0);
+    m.j_kind.push(mir.PJ_COLUMN);
+    m.j_a.push(2);
+    m.j_b.push(0);
+    m.j_kind.push(mir.PJ_ENUM_FIELD);
+    m.j_a.push(1);
+    m.j_b.push(0);
+    // loans: 0 of `u.v1:0` (a capture), 1 the reservation of `p.*`, reborrowing 0 whole, 2 its
+    // activation
+    let places = [(u, 2u32, 1u32), (p, 0u32, 1u32), (p, 0u32, 1u32)];
+    let flags = [mir.NF_CAPTURE, mir.NF_RESERVED, mir.NF_MUT];
+    for i in 0..places.len() {
+        let (l, plo, pn) = places[i];
+        m.n_local.push(l);
+        m.n_plo.push(plo);
+        m.n_pn.push(pn);
+        m.n_ty.push(t_d);
+        m.n_node.push(NONE);
+        m.n_whole.push(if i == 1 then 0u32 else NONE);
+        m.n_flags.push(flags[i]);
+    }
+    let arg = m.opnd(mir.O_COPY, p, 0, 2, t_d, NONE);
+    m.block(mir.T_UNREACHABLE, none.as_slice(), 2);
+    let s0 = m.stm.add(mir.K_ACTIVATE, NONE, 0);
+    m.stm.local.as_mut_slice()[s0] = t;
+    m.stm.loan.as_mut_slice()[s0] = 1;
+    m.stm.x.as_mut_slice()[s0] = 2;
+    let s1 = m.stm.add(mir.K_ASSIGN, NONE, 0);
+    m.stm.flags.as_mut_slice()[s1] = mir.SF_INIT | mir.SF_ALL;
+    m.stm.local.as_mut_slice()[s1] = t;
+    m.stm.ty.as_mut_slice()[s1] = t_ref;
+    m.stm.rv.as_mut_slice()[s1] = mir.RV_CALL;
+    m.stm.opd_lo.as_mut_slice()[s1] = arg;
+    m.stm.opd_n.as_mut_slice()[s1] = 1;
+    let got = dump_mir.mir_txt(&m, &r.sg, &o.ds, &o.cut, &o.toks, &o.tree);
+    let mut w = vec.Vec::<u8>.new();
+    w.extend_from_slice(mem.str_bytes("body d"));
+    text.push_u32(&mut w, d);
+    w.push(32);
+    text.push_u32(&mut w, o.ds.item.as_slice()[d as usize]);
+    w.push(32);
+    text.push_u32(&mut w, o.ds.node.as_slice()[d as usize]);
+    w.extend_from_slice(mem.str_bytes(" ok\nt0 ref t1\nt1 adt d"));
+    text.push_u32(&mut w, named(&r, "D"));
+    w.extend_from_slice(mem.str_bytes("\nlocal l0 param0 - t0 - - - -\nlocal l1 temp - t0 - - - -\nlocal l2 bind - t1 - - - -\nloan L0 - l0.*:t1 L1 reserved\nloan L1 - l2.v1:0:t1 - capture\nloan L2 - l0.*:t1 - mut\nblock b0 unreachable\n  - activate l1 L0 L2\n  - assign l1 init call[copy l0.*.c2:t1 -] tok - flows all stores[]\n"));
+    debug.assert(text.eq(got.as_slice(), w.as_slice()), "columns, variant fields, loans by first mention");
+}

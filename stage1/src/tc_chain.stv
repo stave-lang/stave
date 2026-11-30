@@ -32,6 +32,7 @@ import tc_builtins;
 import tc_facts;
 import tc_method;
 import tc_rows;
+import tc_silent;
 import tc_traits;
 import ir.types;
 import prims.search;
@@ -131,9 +132,14 @@ impl tc_rows.Typeck {
         return self.fx.target(tok, self.cur_d, self.pass, kind, decl, idx, derefs, adj, blo, ty);
     }
 
-    // The call of target row x (NONE: none) finished with value v; a trait method's `Self` is
-    // its call's last binding.
-    fn call_done(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, x: u32, v: u32) {
+    // A call step of chain r (target row x, NONE: none) finished with value v; a trait method's
+    // `Self` is its call's last binding. A call of a `-> never` fn ends the chain's path, one
+    // whose value is not decided may (`tc_rows.DV_*`).
+    fn call_done(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, r: usize, x: u32, v: u32) {
+        let w = self.resolve(v);
+        let d = if w == self.t_never then tc_rows.DV_YES else if w == UNK then tc_rows.DV_UNK else tc_rows.DV_NO;
+        let o = self.dv.as_slice()[r];
+        self.dv.as_mut_slice()[r] = tc_rows.dv_or(o, d);
         if x == NONE { return; }
         self.fx.set_val(x, v);
         let xi = x as usize;
@@ -235,6 +241,16 @@ impl tc_rows.Typeck {
     // call's target row pending in `fx.call`).
     fn builtin_fn_state(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, s: u32, ga: u32, q: u32) {
         let mut ty = NONE;
+        if ga != NONE && self.bt.is_fence(s) {
+            // `fence_stream` has no generic params: E0201 case `type-args` at its turbofish,
+            // whose arguments are not lowered (stage0 checks their count first)
+            let lo = tree.tok.as_slice()[ga as usize];
+            let hi = tree.tok_end.as_slice()[ga as usize] - 1;
+            self.report_span(201, tc_rows.C_TYPE_ARGS, lo, hi, NONE, 0, tree.kids.row(ga as usize).len() as% u32, NONE);
+            let e = self.err();
+            self.set_chain(r, S_ERR, e);
+            return;
+        }
         if ga != NONE {
             let mut out = vec.Vec::<u32>.new();
             sigs.lower_type_args(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, ga, self.sc, false, &mut out);
@@ -266,15 +282,8 @@ impl tc_rows.Typeck {
         }
         let ft = self.bt.fn_type(&mut sg.cx.tab, s, ty);
         if ft == ERR {
-            // no turbofish where one is needed: E0202 case `infer` at the chain; a turbofish on
-            // `fence_stream`: E0201 case `type-args` at it
-            if ty == NONE {
-                self.report(202, tc_rows.C_INFER, r as% u32, NONE, NONE, NONE);
-            } else {
-                let lo = tree.tok.as_slice()[ga as usize];
-                let hi = tree.tok_end.as_slice()[ga as usize] - 1;
-                self.report_span(201, tc_rows.C_TYPE_ARGS, lo, hi, NONE, 0, 1, NONE);
-            }
+            // no turbofish where one is needed: E0202 case `infer` at the chain
+            self.report(202, tc_rows.C_INFER, r as% u32, NONE, NONE, NONE);
             let e = self.err();
             self.set_chain(r, S_ERR, e);
         } else if ft == UNK {
@@ -379,7 +388,16 @@ impl tc_rows.Typeck {
         if dk == decls.DK_TRAIT_METHOD {
             // `Tr.m`: the trait's arguments (unless written on the trait) and `Self` are inferred
             // from the call
-            if ga != NONE || prev != S_TRAIT { return; }
+            if ga != NONE {
+                // `Tr.m::<A>`: its own written arguments are checked as stage0's turbofish checks
+                // them (their count, then each as the param it is for); the call is not decided
+                if self.targs_fit(tree, ga, own_count(sg, target)) {
+                    let mut out = vec.Vec::<u32>.new();
+                    let _ = sigs.lower_gargs(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, ga, target, self.sc, &mut out);
+                }
+                return;
+            }
+            if prev != S_TRAIT { return; }
             let b = self.binds.len();
             for _ in 0..self.call_n(sg, ds, target) + 1 {
                 self.binds.push(NONE);
@@ -618,6 +636,7 @@ impl tc_rows.Typeck {
                         let m = if m0 == NOT_FOUND then NONE else m0;
                         let mut xs = vec.Vec::<u32>.new();
                         if self.bt.shaped_targs(m) { sigs.lower_type_args(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, c, self.sc, true, &mut xs); }
+                        if self.bt.is_align_to(m) && tk(t, tree.tok_end.as_slice()[c as usize]) == terminals.T_L_PAREN { sigs.align_to_arg(&mut sg.cx, tree, t, cut, self.it, c as usize, xs.as_slice()); }
                         let v = self.bi_targs(&mut sg.cx.tab, t, set, cut, tree, m, inst, c, seg, xs.as_slice());
                         if v != NONE {
                             // a built-in's generic arguments are followed by its `()`
@@ -681,7 +700,7 @@ impl tc_rows.Typeck {
                     self.set_chain(r, S_VAL, UNK);
                     if close == q + 1 {
                         let v = if b == NONE then self.call_value(sg, ds, tree, m, inst, NONE) else self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32);
-                        self.call_done(sg, ds, x, v);
+                        self.call_done(sg, ds, r, x, v);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
                         continue;
@@ -779,7 +798,7 @@ impl tc_rows.Typeck {
                     let x = if inst == SELF_VAR then self.fact(p, tc_facts.T_TRAIT, m, 0, 0, 0, b, NONE) else self.fx.call.as_slice()[r];
                     if close == p + 1 {
                         let v = self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32);
-                        self.call_done(sg, ds, x, v);
+                        self.call_done(sg, ds, r, x, v);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
                         continue;
@@ -811,7 +830,7 @@ impl tc_rows.Typeck {
                     let x = if st == S_BIFN then self.fx.call.as_slice()[r] else self.fact(p, tc_facts.T_FN_VALUE, NONE, 0, 0, 0, NONE, fv);
                     if close == p + 1 {
                         let v = self.call_value(sg, ds, tree, FN_VALUE, fv, NONE);
-                        self.call_done(sg, ds, x, v);
+                        self.call_done(sg, ds, r, x, v);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
                         continue;
@@ -858,7 +877,7 @@ impl tc_rows.Typeck {
                 }
                 if close == p + 1 {
                     let v = if b == NONE then self.call_value(sg, ds, tree, callee, NONE, NONE) else self.gen_call(sg, ds, tree, callee, b, NONE, ch, NONE, r as% u32);
-                    self.call_done(sg, ds, x, v);
+                    self.call_done(sg, ds, r, x, v);
                     self.set_chain(r, S_VAL, v);
                     p = close + 1;
                     continue;
@@ -944,9 +963,12 @@ impl tc_rows.Typeck {
         return true;
     }
 
-    // A chain whose steps do not match its children: not modeled.
+    // A chain whose steps do not match its children: not modeled (a call of a `-> never` fn may
+    // be among them).
     fn chain_lost(&mut self, r: usize) -> bool {
         self.pos.as_mut_slice()[r] = NONE;
+        let o = self.dv.as_slice()[r];
+        self.dv.as_mut_slice()[r] = tc_rows.dv_or(o, tc_rows.DV_UNK);
         return false;
     }
 
@@ -971,7 +993,7 @@ impl tc_rows.Typeck {
                 let n = tree.kids.row(c).len();
                 let v = if n == 1 then self.nty.as_slice()[self.base + tree.kids.row(c)[0] as usize] else self.arity(sg, tree, c as% u32, 1, n);
                 let x = self.fx.call.as_slice()[c];
-                self.call_done(sg, ds, x, v);
+                self.call_done(sg, ds, r, x, v);
                 self.set_chain(r, S_VAL, v);
                 return;
             }
@@ -980,7 +1002,7 @@ impl tc_rows.Typeck {
             let ch = self.hint.as_slice()[c];
             let v = if b == NONE || callee == NONE then self.call_value(sg, ds, tree, callee, inst, c as% u32) else self.gen_call(sg, ds, tree, callee, b, c as% u32, ch, inst, r as% u32);
             let x = self.fx.call.as_slice()[c];
-            self.call_done(sg, ds, x, v);
+            self.call_done(sg, ds, r, x, v);
             self.set_chain(r, S_VAL, v);
             return;
         }
@@ -991,7 +1013,11 @@ impl tc_rows.Typeck {
             // an element of a value of the error type is of it
             let v = if base == ERR then ERR else self.index_value(&mut sg.cx.tab, tree, base, c);
             if base != UNK && base != NONE && v != UNK && v != ERR {
-                let kd = if kind(tree, c) == K_RANGE then tc_facts.T_SLICE else tc_facts.T_INDEX;
+                let tab = &sg.cx.tab;
+                let inner = peel_refs(tab, base);
+                let on_vec = tab.tag_of(inner) == types.TK_ADT && self.vec_item != NONE && tab.a_of(inner) == self.vec_item;
+                let rng = kind(tree, c) == K_RANGE;
+                let kd = if on_vec then (if rng then tc_facts.T_VEC_SLICE else tc_facts.T_VEC_INDEX) else if rng then tc_facts.T_SLICE else tc_facts.T_INDEX;
                 let x = self.fact(tree.tok.as_slice()[c] - 1, kd, NONE, 0, tc_facts.ref_depth(&sg.cx.tab, base), 0, NONE, NONE);
                 self.fx.set_val(x, v);
             }
@@ -1012,7 +1038,7 @@ impl tc_rows.Typeck {
                 v = self.gen_call(sg, ds, tree, d, b, c as% u32, ch, NONE, NONE);
             }
             let x = self.fx.call.as_slice()[c];
-            self.call_done(sg, ds, x, v);
+            self.call_done(sg, ds, r, x, v);
             self.set_chain(r, S_VAL, v);
         }
     }
@@ -1240,6 +1266,7 @@ impl tc_rows.Typeck {
         let e = self.tq.env_of(sg, self.sc);
         // the value is a `String` whatever the answer (stage0's E0208 / E0901, not reported here)
         let a = self.tq.holds(sg, e, inner, disp);
+        if a != tc_traits.A_YES { self.stage0_only(); }
         // the hole calls `Display.fmt` on its value with its references peeled
         let fmt = search.pair(disp, self.fmt_s);
         let k = search.lower_bound(ds.mem_key.as_slice(), fmt);
@@ -1893,11 +1920,14 @@ impl tc_rows.Typeck {
             let (bi, bc) = builtin_callee(self.bt.method(&sg.cx.tab, last, s), last);
             if bi != NONE { return (bi, bc, NONE); }
         }
+        // the trait levels are counted from the receiver again
         c = recv;
+        self.lv = 0;
         while sg.cx.tab.tag_of(c) == types.TK_REF {
             let (m, i, b, open) = self.headless_method(sg, ds, c, s, false);
             if m != NONE || open { return (m, i, b); }
             c = sg.cx.tab.b_of(c);
+            self.lv = self.lv + 1;
         }
         if ct == types.TK_PARAM { return self.bound_method(sg, ds, last, s); }
         if ct == types.TK_ADT { return self.adt_trait(sg, ds, last, s); }

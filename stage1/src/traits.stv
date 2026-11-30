@@ -603,13 +603,20 @@ pub fn pkgs(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, copy_tr
 impl Pkgs {
     // Whether a trait impl of package p takes part in a method call of package caller on a value
     // of a type of package owner: caller sees p, and p is caller, a direct dependency of caller,
-    // `std`, or owner. An unknown package (NONE) takes part, as in stage0.
+    // `std`, or owner. caller and p are packages of the build (`has`); any other takes no part.
     pub fn takes_part(&self, caller: u32, p: u32, owner: u32) -> bool {
         let n = self.n;
-        if caller == NONE || p == NONE || caller as usize >= n || p as usize >= n || caller == p { return true; }
+        if !self.has(caller) || !self.has(p) { return false; }
+        if caller == p { return true; }
         let k = caller as usize * n + p as usize;
         if self.direct.as_slice()[k] { return true; }
         return (p == self.std_pkg || p == owner) && self.sees.as_slice()[k];
+    }
+
+    // Whether p is a package of the build. Every module belongs to one, so a checked body or an
+    // impl of no known package is not met; a lookup that meets one is not decided.
+    pub fn has(&self, p: u32) -> bool {
+        return p != NONE && (p as usize) < self.n;
     }
 }
 
