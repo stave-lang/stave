@@ -26,6 +26,11 @@
 //! [`crate::constcond`], answered once by [`CallGraph::taken`]) does not count: lowering deletes
 //! that arm's instructions, and the call graph makes no edge from it.
 //!
+//! Code no path reaches (after a `return`, `break`, `continue`, a panic, or a call of a `-> never`
+//! fn) is another matter: the call graph is built from the source, so a call or a source op there
+//! counts, while the checked IR has no instruction there, so nothing there traps. A closure or
+//! `spawn` body there has no function: its node gets no [`NodeIr`] facts and keeps its edges.
+//!
 //! A node's set ([`EffectSets::set`]) is its own effects and the sets of everything it calls or
 //! drops (a drop edge to a glue node, which has no effects of its own, then to the `Drop` impls),
 //! except through a boundary fn. An edge carries the deny clause of a fn-value call's type

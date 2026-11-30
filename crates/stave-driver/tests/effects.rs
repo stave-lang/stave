@@ -31,7 +31,7 @@ fn node(out: &Output, name: &str) -> u32 {
 
 /// Every fn and closure node with a body gets its function of the lowered IR (std and runtime
 /// included, generic instances and closures too), on programs with generics, closures, fn
-/// values, threads, and f-strings.
+/// values, threads, and f-strings; a node with a body and no function is an error of the pass.
 #[test]
 fn every_node_maps_to_its_ir() {
     for file in [
@@ -49,8 +49,8 @@ fn every_node_maps_to_its_ir() {
         let g = &tc.call_graph;
         let all: Vec<u32> = (0..g.nodes.len() as u32).collect();
         let l = stave_driver::effects::node_ir(&out.program, tc, &all, None).unwrap();
-        let unmapped = g.node_names(&out.program, tc, &l.unmapped);
-        assert!(unmapped.is_empty(), "{file}: {unmapped:?}");
+        let unreached = g.node_names(&out.program, tc, &l.unreached);
+        assert!(unreached.is_empty(), "{file}: {unreached:?}");
         let bodies = g
             .nodes
             .iter()
@@ -58,6 +58,50 @@ fn every_node_maps_to_its_ir() {
             .count();
         assert!(l.funcs >= bodies, "{file}: {} functions for {bodies} nodes", l.funcs);
     }
+}
+
+/// A closure or `spawn` body in code no path reaches has no function: its node is the one kind
+/// of node with a body that no function maps back to, it has no IR facts (no `trap` from a body
+/// that would trap if it ran), and the fns holding it in such code have no `trap` through it.
+#[test]
+fn unreached_bodies_have_no_ir() {
+    let out = run("tests/conformance/run/dead_closure.stv", Goal::Check, |o| o.effects_all = true);
+    assert!(out.failure.is_none(), "{:?}", out.failure);
+    let tc = out.typeck.as_ref().unwrap();
+    let g = &tc.call_graph;
+    let all: Vec<u32> = (0..g.nodes.len() as u32).collect();
+    let l = stave_driver::effects::node_ir(&out.program, tc, &all, None).unwrap();
+    let mut names = g.source_names(&out.program, tc, &l.unreached);
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names,
+        [
+            "main.after_break.0",
+            "main.dead_arm.0",
+            "main.dead_arm.1",
+            "main.dead_spawn.1",
+            "main.moved_capture.0",
+            "main.nested.1",
+            "main.used_dead.1",
+        ]
+    );
+    let sets = out.effects.as_ref().unwrap();
+    for &n in &l.unreached {
+        let name = g.source_names(&out.program, tc, &[n]);
+        assert_eq!(l.ir[n as usize], stave_sema::effects::NodeIr::default(), "{name:?}");
+        assert!(!sets.set[n as usize].meets(Effects::TRAP), "{name:?}");
+    }
+    // and a program of them in `without(trap)` fns is accepted, its IR covering every node
+    let out = run("tests/conformance/effects/dead_closure_ok.stv", Goal::Check, |_| {});
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let tc = out.typeck.as_ref().unwrap();
+    let all: Vec<u32> = (0..tc.call_graph.nodes.len() as u32).collect();
+    let l = stave_driver::effects::node_ir(&out.program, tc, &all, None).unwrap();
+    let mut names = tc.call_graph.source_names(&out.program, tc, &l.unreached);
+    names.sort();
+    names.dedup();
+    assert_eq!(names, ["main.after_break.0", "main.after_never.0", "main.after_return.0", "main.nested.1"]);
 }
 
 /// `trap` of a fn is what the checked IR after the removal step says, and that IR is the same
