@@ -130,3 +130,40 @@ pub fn has_extension(p: &str, ext: &str) -> bool {
     }
     return true;
 }
+
+// The kind of element i of a path (its root, when it has one, then its components), in the
+// order Rust's `Path` ranks them: root 0, `.` 1, `..` 2, a plain name 3.
+fn kind(p: &[u8], cs: &vec.Vec<(usize, usize)>, root: usize, i: usize) -> i32 {
+    if i < root { return 0; }
+    let (s, e) = *cs.get_ref(i - root);
+    if is_dot(&p[s..e]) { return 1; }
+    if is_dotdot(&p[s..e]) { return 2; }
+    return 3;
+}
+
+// Rust's `Path` order: component by component (the root first, then `.` < `..` < names, names
+// by bytes), a path that is a prefix of the other first. So `/a/b` < `/a/b/c`, and `/p/q` <
+// `/p-q` although `-` is a byte below `/`.
+pub fn cmp(a: &str, b: &str) -> i32 {
+    let ab = mem.str_bytes(a);
+    let bb = mem.str_bytes(b);
+    let ca = components(ab);
+    let cb = components(bb);
+    let ra: usize = if ab.len() > 0 && ab[0] == SLASH then 1 else 0;
+    let rb: usize = if bb.len() > 0 && bb[0] == SLASH then 1 else 0;
+    let na = ca.len() + ra;
+    let nb = cb.len() + rb;
+    let n = if na < nb then na else nb;
+    for i in 0..n {
+        let (ka, kb) = (kind(ab, &ca, ra, i), kind(bb, &cb, rb, i));
+        if ka != kb { return if ka < kb then -1 else 1; }
+        if ka == 3 {
+            let (sa, ea) = *ca.get_ref(i - ra);
+            let (sb, eb) = *cb.get_ref(i - rb);
+            let c = text.cmp(&ab[sa..ea], &bb[sb..eb]);
+            if c != 0 { return c; }
+        }
+    }
+    if na == nb { return 0; }
+    return if na < nb then -1 else 1;
+}

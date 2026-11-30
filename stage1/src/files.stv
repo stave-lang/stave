@@ -19,7 +19,8 @@
 //   binds `runtime`.
 // - A package's directory key is its real path (absolute, `.`, `..` and symlinks resolved, as
 //   stage0's canonical path), or its lexical normalization when it cannot be resolved: two
-//   spellings of one directory are one package, and packages of one name rank by this key.
+//   spellings of one directory are one package, and packages of one name rank by this key,
+//   compared component by component (`paths.cmp`), not byte by byte.
 import manifest;
 import manifest_check;
 import paths;
@@ -557,7 +558,7 @@ fn ordered(l: &Loader) -> FileList {
         let (x, y) = (a as usize, b as usize);
         let c = text.cmp(l.name.get_ref(x).as_bytes(), l.name.get_ref(y).as_bytes());
         if c != 0 { return c < 0; }
-        return text.cmp(l.canonical.get_ref(x).as_bytes(), l.canonical.get_ref(y).as_bytes()) < 0;
+        return paths.cmp(l.canonical.get_ref(x).as_str(), l.canonical.get_ref(y).as_str()) < 0;
     });
     let mut rank = vec.Vec::<u32>.new();
     for k in 0..porder.len() { rank.push(0); }

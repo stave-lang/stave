@@ -1,9 +1,11 @@
 // Tests of the package directory key: `files.real_path` over an in-memory file system of
-// directories and symlinks, and `files.dir_key` on the real one.
+// directories and symlinks, `files.dir_key` on the real one, and `paths.cmp`, the order of keys.
 import files;
+import paths;
 import text;
 import std.debug;
 import std.io;
+import std.mem;
 import std.string;
 import std.vec;
 
@@ -162,4 +164,68 @@ test fn dir_key_fallback() {
     debug.assert(text.eq_str(k.as_bytes(), "/nonexistent-stave-dir/y"), "an unresolved path is its normalization");
     let r = files.dir_key("/", "/");
     debug.assert(text.eq_str(r.as_bytes(), "/"), "`/` is its own real path");
+}
+
+fn before(a: &str, b: &str, why: &str) {
+    debug.assert(paths.cmp(a, b) < 0, why);
+    debug.assert(paths.cmp(b, a) > 0, why);
+}
+
+// Packages of one name rank by Rust's `Path` order: a directory sorts before a sibling whose
+// name continues with a byte below `/`, which byte order gets the other way round.
+test fn order_by_component() {
+    before("/w/libs/p/q", "/w/libs/p-q", "p/q before p-q");
+    before("/w/libs/p/q", "/w/libs/p.q", "p/q before p.q");
+    before("/w/libs/p/q", "/w/libs/p q", "p/q before `p q`");
+    before("/w/libs/p/q", "/w/libs/p+q", "p/q before p+q");
+    before("/w/libs/p/q", "/w/libs/p,q", "p/q before p,q");
+    before("/w/libs/p/q/r", "/w/libs/p-q", "a deeper path decides at its first differing component");
+    before("/w/libs/p", "/w/libs/p-q", "a name before the same name with a suffix");
+    before("/w/libs/a/b", "/w/libs/a-b/z", "a/b before a-b/z");
+}
+
+test fn order_prefix_and_equal() {
+    before("/a/b", "/a/b/c", "a prefix first");
+    before("/", "/a", "the root is a prefix of every absolute path");
+    before("", "/", "no component before the root");
+    debug.assert(paths.cmp("/a/b", "/a/b") == 0, "equal keys");
+    debug.assert(paths.cmp("", "") == 0, "equal empty keys");
+    debug.assert(paths.cmp("/", "/") == 0, "equal roots");
+    debug.assert(paths.cmp("a/b", "a/b") == 0, "equal relative keys");
+}
+
+test fn order_above_slash() {
+    before("/w/p0q", "/w/p1q", "digits by bytes");
+    before("/w/pq", "/w/p~q", "`~` above every letter");
+    before("/w/p/q", "/w/p0q", "p/q before p0q");
+    before("/w/p/z", "/w/p~", "p/z before p~");
+    before("/w/pa", "/w/pé", "a multi-byte name after an ASCII one");
+    before("/w/p/z", "/w/pé", "p/z before pé");
+    before("/w/pé", "/w/pê", "UTF-8 bytes in order");
+}
+
+// The lexical fallback keys may be relative: `..` below a plain name, the root below all.
+test fn order_relative() {
+    before("../x", "a", "`..` before a name");
+    before("../x", "../y", "after `..` the next component");
+    before("../../x", "../a", "`..` before a name after `..`");
+    before("..", "../a", "a prefix first");
+    before("a/b", "a-b", "relative p/q before p-q");
+    before("/z", "a", "an absolute path before a relative one");
+    before(".", "..", "`.` before `..`");
+}
+
+// Every pair of keys (and some spellings no key has) in Rust's `Path` order, as std computes it.
+test fn order_equals_rust_path_order() {
+    let keys = ["", "/", "/a", "/a/b", "/a/b/c", "/a-b", "/a.b", "/a b", "/a+b", "/a,b", "/a0", "/a~", "/aé", "/aê", "/ab", "/.a", "/..", "/../a", "/..a", "/...", "..", "../a", "../..", "../../a", "../-a", "-a", "+a", " a", ".a", "...", "a", "a/b", "a-b", "a/..", ".", "./a", "/p/q", "/p-q", "/p", "/p/q/r", "/~", "/\u{7f}", "/a/b/", "/a//b", "a/./b", "/a/.", "~", "é"];
+    let want = "=<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<>=<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<>>=<<<<<<<<<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<<<<=<<>>>=<<<<<<<<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<==<><<>>>>=<<<<<<<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>>=<>>><<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>>>=>>><<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>><<=<<<<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>><<>=<<<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>><<>>=<<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>>>>>>>=<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>>>>>>>>=<<>>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>>>>>>>>>=<>>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>>>>>>>>>>=>>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>>>>>>>>>>><<<=>>>>><<<<<<<<<<<<<<<<<<<<<<>><><<>><<<<<<<<<<<<<=>>>><<<<<<<<<<<<<<<<<<<<<<<<<<<<>><<<<<<<<<<<<<<=<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<>><<<<<<<<<<<<<<>=<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<>><<<<<<<<<<<<<<>>=><<<<<<<<<<<<<<<<<<<<<<<<<<<<>><<<<<<<<<<<<<<>><=<<<<<<<<<<<<<<<<<<<<<<<<<<<<>>>>>>>>>>>>>>>>>>>>=<<<<<<<<<<<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>>=>>><<<<<<<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>><=<<<<<<<<<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>><>=<<<<<<<<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>><>>=<<<<<<<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>>>>>>=>><<<<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>>>>>><=><<<<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>>>>>><<=<<<<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>>>>>>>>>=><<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>>>>>>>>><=<<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>=<<<>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>=<>>>>>>>>>>>=><<>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>=>>>>>>>>>>>>><<>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>><<=>>>>>>>>>><><<>>>>>>>>>>>>>>>>>>>><<<<<<<<<<<<<<=<>>>>>>>><><<>>>>>>>>>>>>>>>>>>>><<<<<<<<<<<<<<>=>>>>>>>><><<>>>>>>>>>>>>>>>>>>>><<<<<<<<<<<<<<<<=<><<<>><><<>>>>>>>>>>>>>>>>>>>><<<<<<<<<<<<<<<<>=>><<>><><<>>>>>>>>>>>>>>>>>>>><<<<<<<<<<<<<<<<<<=<<<>><><<>>>>>>>>>>>>>>>>>>>><<<<<<<<<<<<<<<<><>=<<>><><<>>>>>>>>>>>>>>>>>>>><<<<<<<<<<<<<<<<>>>>=<>><><<>>>>>>>>>>>>>>>>>>>><<<<<<<<<<<<<<<<>>>>>=>><><<>>>=<<<<<<<<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<==<><<>>>=<<<<<<<<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<==<><<>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>=<>>>>>>>>>>>=><<>>=<<<<<<<<<<<<>>>>><<<<<<<<<<<<<<<<<<<<<<<<<=<<>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>=<>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>=";
+    let wb = mem.str_bytes(want);
+    for i in 0..keys.len() {
+        for j in 0..keys.len() {
+            let c = paths.cmp(keys[i], keys[j]);
+            let got: u8 = if c < 0 then 60 else if c == 0 then 61 else 62;
+            let (a, b) = (keys[i], keys[j]);
+            debug.assert(got == wb[i * keys.len() + j], f"paths.cmp({a}, {b})");
+        }
+    }
 }
