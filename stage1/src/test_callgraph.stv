@@ -3,8 +3,8 @@
 // a method or an operator, one marked fn), the warning for a `rec fn` on no cycle, the first call
 // site in source order, a closure's calls kept apart from its holder's, the forms that leave a
 // node open or the program undecided (a fn value, a generic fn, a constant condition, a body with
-// an error, a body that may pass stage0's byte limits), two shortest cycles, a call of a std
-// generic over built-in types, and paths of 100000 nodes.
+// an error, a body that may pass stage0's byte limits, a long chain of parts, a generic type),
+// two shortest cycles, a call of a std generic over built-in types, and paths of 100000 nodes.
 import callgraph;
 import decls;
 import diag;
@@ -254,6 +254,21 @@ test fn byte_limits() {
     debug.assert(!r.g.root.as_slice()[r.node("wide") as usize] && r.count(1411) == 0, "a frame past the limit: no warning");
     let m = r.messages(1402);
     debug.assert(r.count(1402) == 1 && has(&m, "recursive call cycle `main.small -> main.small`: `main.small` is not a `rec fn`"), "a body within the limits stays decided");
+}
+
+const CHAIN: &str = "struct S0 { v: u32 }\nstruct S1 { v: [S0; 1] }\nstruct S2 { v: [S1; 1] }\nstruct S3 { v: [S2; 1] }\nstruct S4 { v: [S3; 1] }\nstruct S5 { v: [S4; 1] }\nstruct S6 { v: [S5; 1] }\nstruct S7 { v: [S6; 1] }\nstruct S8 { v: [S7; 1] }\nstruct S9 { v: [S8; 1] }\nstruct S10 { v: [S9; 1] }\nstruct S11 { v: [S10; 1] }\nstruct S12 { v: [S11; 1] }\nstruct S13 { v: [S12; 1] }\nstruct S14 { v: [S13; 1] }\nstruct S15 { v: [S14; 1] }\nstruct S16 { v: [S15; 1] }\nstruct S17 { v: [S16; 1] }\nstruct S18 { v: [S17; 1] }\nstruct S19 { v: [S18; 1] }\nstruct S20 { v: [S19; 1] }\nstruct S21 { v: [S20; 1] }\nstruct S22 { v: [S21; 1] }\nstruct S23 { v: [S22; 1] }\nstruct S24 { v: [S23; 1] }\nstruct S25 { v: [S24; 1] }\nstruct S26 { v: [S25; 1] }\nstruct S27 { v: [S26; 1] }\nstruct S28 { v: [S27; 1] }\nstruct S29 { v: [S28; 1] }\nstruct S30 { v: [S29; 1] }\nstruct S31 { v: [S30; 1] }\nstruct S32 { v: [S31; 1] }\nstruct S33 { v: [S32; 1] }\nstruct S34 { v: [S33; 1] }\nstruct S35 { v: [S34; 1] }\nrec fn stale() {}\nfn main() {\n    stale();\n}\n";
+
+const SHORT_CHAIN: &str = "struct S0 { v: u32 }\nstruct S1 { v: [S0; 1] }\nstruct S2 { v: [S1; 1] }\nrec fn stale() {}\nfn main() {\n    stale();\n}\n";
+
+const GENERIC_TYPE: &str = "struct G<T> { v: T }\nrec fn stale() {}\nfn main() {\n    stale();\n}\n";
+
+test fn part_chains() {
+    let r = run(CHAIN);
+    debug.assert(!r.g.whole && r.g.why == callgraph.W_TALL && r.d.len() == 0, "struct fields 71 parts deep, each type short: no answer for the program");
+    let s = run(SHORT_CHAIN);
+    debug.assert(s.g.whole && s.count(1411) == 1, "a short chain of parts: decided");
+    let u = run(GENERIC_TYPE);
+    debug.assert(!u.g.whole && u.g.why == callgraph.W_GENERIC && u.d.len() == 0, "a user generic type: no answer for the program");
 }
 
 // A graph of n nodes: a path 0 -> 1 -> .. -> n - 1, and n - 1 -> 0 when closed.

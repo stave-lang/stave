@@ -28,16 +28,18 @@
 // literal and `spawn` body, and each user `Drop` impl's `drop`. A path that leaves the user nodes
 // comes back only through one of them.
 //
-// `whole` is false when no answer holds for the program: a user generic fn or method (its
+// `whole` is false when no answer holds for the program: a user generic fn, method, or type (its
 // instances are not nodes, and an instantiation chain may cut the graph short), a type taller
-// than `HEIGHT_MAX` (drop glue chains of one generic), a body not decided (its fn values are not
-// known), or a fn value made of a generic or `dispatch` fn.
+// than `HEIGHT_MAX` or a chain of parts longer (drop glue chains of one generic: stage0 cuts
+// its whole graph at 256 instances of one generic on a chain), a body not decided (its fn values
+// are not known), or a fn value made of a generic or `dispatch` fn.
 import ast;
 import consteval;
 import decls;
 import files;
 import generated.node_kinds;
 import generated.terminals;
+import layout;
 import lex;
 import modules;
 import sigs;
@@ -88,8 +90,8 @@ pub struct Graph {
     pub why: u8,
 }
 
-// Why no answer holds for a program: a user generic fn or method, a type too tall, a body not
-// decided, a fn value made of a generic or `dispatch` fn.
+// Why no answer holds for a program: a user generic fn, method, or type, a type too tall or a
+// chain of parts too long, a body not decided, a fn value made of a generic or `dispatch` fn.
 pub const W_NONE: u8 = 0;
 pub const W_GENERIC: u8 = 1;
 pub const W_TALL: u8 = 2;
@@ -299,7 +301,14 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
     };
     let mut hs = vec.Vec::<u32>.new();
     let (tall, _) = sg.cx.tab.heights(HEIGHT_MAX, &mut hs);
-    if tall != NONE { g.unknown(W_TALL); }
+    if tall != NONE || part_depth(&x, &sg.cx.tab) > HEIGHT_MAX { g.unknown(W_TALL); }
+    // a user generic type: its instances' fields are not in the table
+    for d in 0..nd {
+        let k = ds.kind.as_slice()[d];
+        if k != decls.DK_STRUCT && k != decls.DK_ENUM { continue; }
+        let (_, own) = x.gens(d as% u32);
+        if own > 0 && x.pkg_kind(d as% u32) == PK_USER { g.unknown(W_GENERIC); }
+    }
     // the fn nodes
     for d in 0..nd {
         let k = ds.kind.as_slice()[d];
@@ -377,6 +386,68 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
     }
     finish(&mut g, &mut st);
     return g;
+}
+
+// The most types on a chain of parts over the table (a type's components but a pointee or a fn
+// type's, and a non-generic struct's or enum's fields), the types of a cycle counted once each:
+// a chain of instances of one generic that drop glue makes follows the parts of a type, and
+// std's generic types hold a type argument at most three generic types down, so a chain of
+// `HEIGHT_MAX` parts stays below stage0's 256 instances of one generic.
+fn part_depth(x: &In, tab: &types.Table) -> u32 {
+    let n = tab.len();
+    let nopend = col.filled(x.ds.decls(), false);
+    let sh = layout.shapes(x.ds, x.sg.cx.ty.as_slice(), &x.sg.params, nopend.as_slice());
+    let mut lo = vec.Vec::<u32>.with_capacity(n + 1);
+    let mut to = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    for i in 0..n {
+        lo.push(to.len() as% u32);
+        let t = i as% u32;
+        let tag = tab.tag_of(t);
+        if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN { continue; }
+        tab.kids(t, &mut kids);
+        for k in 0..kids.len() {
+            if (kids.as_slice()[k] as usize) < n { to.push(kids.as_slice()[k]); }
+        }
+        if tag != types.TK_ADT { continue; }
+        let d = tab.a_of(t);
+        let (par, own) = x.gens(d);
+        if sh.kind_of(d) == layout.SK_NONE || par + own > 0 { continue; }
+        for v in sh.v_lo.as_slice()[d as usize]..sh.v_lo.as_slice()[d as usize + 1] {
+            let fs = sh.fields.row(v as usize);
+            for k in 0..fs.len() {
+                if (fs[k] as usize) < n { to.push(fs[k]); }
+            }
+        }
+    }
+    lo.push(to.len() as% u32);
+    let (comp, count) = sccs(n, lo.as_slice(), to.as_slice());
+    // a component's edges lead to components found before it (smaller ids): in id order, each
+    // one's longest chain is known once its own members are read
+    let mut keys = vec.Vec::<u64>.with_capacity(n);
+    let mut size = col.filled(count as usize, 0u32);
+    for i in 0..n {
+        let c = comp.as_slice()[i];
+        keys.push(search.pair(c, i as% u32));
+        let s = size.as_slice()[c as usize] + 1;
+        size.as_mut_slice()[c as usize] = s;
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut below = col.filled(count as usize, 0u32);
+    let mut most: u32 = 0;
+    for j in 0..perm.len() {
+        let u = perm.as_slice()[j] as usize;
+        let c = comp.as_slice()[u] as usize;
+        for e in lo.as_slice()[u]..lo.as_slice()[u + 1] {
+            let w = comp.as_slice()[to.as_slice()[e as usize] as usize] as usize;
+            if w == c { continue; }
+            let h = size.as_slice()[w] + below.as_slice()[w];
+            if h > below.as_slice()[c] { below.as_mut_slice()[c] = h; }
+        }
+        let h = size.as_slice()[c] + below.as_slice()[c];
+        if h > most { most = h; }
+    }
+    return most;
 }
 
 // An upper bound of the bytes of each type of the table: its size where `kinds` laid it out,
