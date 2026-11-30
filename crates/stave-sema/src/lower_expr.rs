@@ -281,7 +281,7 @@ impl<'a> FnCx<'a> {
                 let p = self.op2(Op::ElemAddr, ep, v, z);
                 let n = self.int(n as i128);
                 let r = self.op2(Op::SliceMake, w, p, n);
-                E::V(r, w)
+                E::V(self.reborrowed(r, c, want), w)
             }
             Coercion::Unalign(_) => {
                 let t = self.e_ty(&e);
@@ -296,7 +296,7 @@ impl<'a> FnCx<'a> {
                     }
                 };
                 let r = self.convert_ptr(v, t, w);
-                E::V(r, w)
+                E::V(self.reborrowed(r, c, want), w)
             }
             Coercion::StringToStr(_) => {
                 let t = self.e_ty(&e);
@@ -304,6 +304,7 @@ impl<'a> FnCx<'a> {
                 let s = self.string_ty();
                 let want_ref = self.t_ref(false, s);
                 let v = self.convert_ptr(v, t, want_ref);
+                let v = self.reborrowed(v, c, Some(want_ref));
                 self.as_str(v)
             }
             Coercion::FmtToStr => {
@@ -596,6 +597,17 @@ impl<'a> FnCx<'a> {
             self.f.borrows.push(stave_ir::BorrowMark { value, mutable });
         }
         c
+    }
+
+    /// The reference `r` a coercion that changes the pointee type made, as a borrow of its own
+    /// where the type checker says the coercion reborrows the reference it is given
+    /// ([`Coercion::reborrow`], M6). Without a wanted type the mutability of `r`'s type is the
+    /// source's, not the reborrow's: `r` keeps the source's tag.
+    fn reborrowed(&mut self, r: Operand, c: &Coercion, want: Option<Ty>) -> Operand {
+        match (c.reborrow(), want) {
+            (Some(_), Some(w)) => self.borrowed(r, w),
+            _ => r,
+        }
     }
 
     fn unop(&mut self, tok: u32, trait_name: &str, op: Op, v: Operand, ty: Ty) -> E {
