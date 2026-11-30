@@ -37,12 +37,18 @@ struct Run {
 // The program main_src (package `main`) over the stand-in std, through the body checker, the call
 // graph, and the recursion check.
 fn run(main_src: &str) -> Run {
+    return run_std(main_src, "");
+}
+
+// As `run`, with module `std.extra` of source extra (none when empty).
+fn run_std(main_src: &str, extra: &str) -> Run {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
     k.file(m, "main", main_src);
     k.file(s, "core", CORE);
+    if extra.len() > 0 { k.file(s, "extra", extra); }
     k.file(s, "util", UTIL);
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -353,4 +359,17 @@ test fn aligned_bounds() {
     let ub = callgraph.byte_bounds(&tab, none.as_slice(), none.as_slice());
     debug.assert(ub.as_slice()[wide as usize] >= 512, "a vector: its lanes");
     debug.assert(ub.as_slice()[tup as usize] >= 1024, "a tuple: the padding before a wide element is up to its alignment");
+}
+
+const HOLD3: &str = "pub struct W<T> {\n    v: T,\n}\npub struct Three<T> {\n    v: W<W<W<T>>>,\n}\n";
+
+const HOLD4: &str = "pub struct W<T> {\n    v: T,\n}\npub enum Four<T> {\n    A(W<W<W<W<T>>>>),\n    B,\n}\n";
+
+const STALE: &str = "rec fn stale() {}\nfn main() {\n    stale();\n}\n";
+
+test fn std_hold() {
+    let r = run_std(STALE, HOLD3);
+    debug.assert(r.g.whole && r.count(1411) == 1, "std holds a type param three generic types down: the part bound holds");
+    let s = run_std(STALE, HOLD4);
+    debug.assert(!s.g.whole && s.g.why == callgraph.W_TALL && s.d.len() == 0, "four down, in a payload: the bound is not known to hold, no answer");
 }
