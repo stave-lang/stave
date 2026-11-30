@@ -1589,12 +1589,9 @@ impl<'a> Ck<'a> {
                 // modules); a module, type or trait is not a value (E0201) as in an expression.
                 // Any other path (a variant, a fn, a method, a builtin) is no name a hole may hold.
                 let v = match st {
-                    St::Val(_)
-                    | St::Err
-                    | St::NoVal
-                    | St::Adt { .. }
-                    | St::TypeVal(_)
-                    | St::Trait { .. } => self.value_of(st, n, None),
+                    St::Val(_) | St::Err | St::NoVal | St::Adt { .. } | St::TypeVal(_) | St::Trait { .. } => {
+                        self.value_of(st, n, None)
+                    }
                     _ => {
                         let last = h.segs.last().copied().unwrap_or((off0, s0));
                         let end = last.0 + last.1.len() as u32;
