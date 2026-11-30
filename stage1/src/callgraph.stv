@@ -1473,9 +1473,10 @@ fn member(fl: &mut Fl, k: u32, v: u32) {
 // one expression pass through.
 fn classify(x: &In, g: &Graph, st: &St, it: u32, base: usize, e: usize) -> (u8, u32) {
     let tree = x.tree;
-    let end = tree.tok_end.as_slice()[e] - 1;
     let mut cur = e;
     loop {
+        // the last token of cur: the end the chain's first token is tested against
+        let end = tree.tok_end.as_slice()[cur] - 1;
         // the chain down from cur
         let mut c = cur;
         loop {

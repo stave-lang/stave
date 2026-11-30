@@ -685,3 +685,50 @@ test fn value_call_dead_arm() {
     let r = run(VALUE_DEAD);
     debug.assert(r.count(1402) == 0 && r.g.open.as_slice()[r.node("down") as usize], "a body with a constant condition: its events are not followed");
 }
+
+const PAREN_CALLEE: &str = "fn leaf(n: u64) -> u64 {\n    return n;\n}\nfn f(n: u64) -> u64 {\n    let g = leaf;\n    if n == 0 { return 0; }\n    return (g)(n - 1);\n}\nfn main() {\n    let h = f;\n    let a = h(3u64);\n}\n";
+const PAREN_LET: &str = "fn leaf(n: u64) -> u64 {\n    return n;\n}\nfn f(n: u64) -> u64 {\n    let g = leaf;\n    let k = (g);\n    if n == 0 { return 0; }\n    return k(n - 1);\n}\nfn main() {\n    let h = f;\n    let a = h(3u64);\n}\n";
+const PAREN_ASSIGN: &str = "fn leaf(n: u64) -> u64 {\n    return n;\n}\nfn f(n: u64) -> u64 {\n    let g = leaf;\n    let mut k = leaf;\n    k = (g);\n    if n == 0 { return 0; }\n    return k(n - 1);\n}\nfn main() {\n    let h = f;\n    let a = h(3u64);\n}\n";
+const PAREN_NESTED: &str = "fn leaf(n: u64) -> u64 {\n    return n;\n}\nfn f(n: u64) -> u64 {\n    let g = leaf;\n    if n == 0 { return 0; }\n    return ((g))(n - 1);\n}\nfn main() {\n    let h = f;\n    let a = h(3u64);\n}\n";
+const PAREN_CLOSURE: &str = "fn f(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let c = fn(k: u64) -> u64 { return k; };\n    return (c)(n - 1);\n}\nfn main() {\n    let h = f;\n    let a = h(3u64);\n    let d = fn(k: u64) -> u64 { return f(k); };\n    let b = d(1u64);\n}\n";
+const PAREN_CYCLE: &str = "fn f(n: u64) -> u64 {\n    let g = f;\n    let a = (g)(1u64);\n    if n == 0 { return 0; }\n    return g(n - 1);\n}\nfn main() {\n    let h = f;\n    let a = h(3u64);\n}\n";
+const PAREN_REC: &str = "fn leaf(n: u64) -> u64 {\n    return n;\n}\nrec fn f(n: u64) -> u64 {\n    let g = leaf;\n    if n == 0 { return 0; }\n    return (g)(n - 1);\n}\nfn main() {\n    let h = f;\n    let a = h(3u64);\n}\n";
+
+test fn paren_callee() {
+    let r = run(PAREN_CALLEE);
+    debug.assert(r.count(1402) == 0 && r.count(1409) == 0, "a call through a parenthesized local reaches the local's value, not the table");
+    debug.assert(r.edge(r.node("f"), r.node("leaf")) && !r.edge(r.node("f"), r.node("f")), "a precise target: an edge to the fn the local holds");
+}
+
+test fn paren_nested() {
+    let r = run(PAREN_NESTED);
+    debug.assert(r.count(1402) == 0 && r.edge(r.node("f"), r.node("leaf")) && !r.edge(r.node("f"), r.node("f")), "parentheses in parentheses");
+}
+
+test fn paren_let() {
+    let r = run(PAREN_LET);
+    debug.assert(r.count(1402) == 0 && r.edge(r.node("f"), r.node("leaf")) && !r.edge(r.node("f"), r.node("f")), "a `let` from a parenthesized local copies its value set");
+}
+
+test fn paren_assign() {
+    let r = run(PAREN_ASSIGN);
+    debug.assert(r.count(1402) == 0 && r.edge(r.node("f"), r.node("leaf")) && !r.edge(r.node("f"), r.node("f")), "an assignment from a parenthesized local copies its value set");
+}
+
+test fn paren_closure_callee() {
+    let r = run(PAREN_CLOSURE);
+    debug.assert(r.count(1409) == 0 && r.count(1402) == 0, "a parenthesized closure local called: the closure, not the table that reaches `f`");
+}
+
+test fn paren_cycle() {
+    let r = run(PAREN_CYCLE);
+    let m = r.messages(1402);
+    debug.assert(r.count(1402) == 1 && has(&m, "recursive call cycle `main.f -> main.f`: `main.f` is not a `rec fn`"), "a cycle through a parenthesized local");
+    debug.assert(r.primary(1402, "main.f ->") == r.o.at(0, ")(1u64)", 0), "at the first call in source order, the parenthesized one");
+}
+
+test fn paren_rec() {
+    let r = run(PAREN_REC);
+    let w = r.messages(1411);
+    debug.assert(r.count(1402) == 0 && r.count(1411) == 1 && has(&w, "`rec fn main.f` is on no call cycle"), "a `rec fn` that calls through a parenthesized local on no cycle: E1411");
+}
