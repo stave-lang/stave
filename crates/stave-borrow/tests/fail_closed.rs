@@ -9,8 +9,11 @@ use stave_borrow::Options;
 use stave_sema::{BindingRef, Config, DeclId, DeclKind, Program, Res, Target, Typeck, TypedBody};
 
 /// `through_const` reads a field through a binding of a pattern over a field of a const;
-/// `moved` and `hole` read locals (`hole` in an f-string).
-const SRC: &str = "struct Inner { x: u32 }
+/// `moved` and `hole` read locals (`hole` in an f-string); `module_hole` names a const of another
+/// module in an f-string.
+const SRC: &str = "import std.fmt;
+
+struct Inner { x: u32 }
 struct Limits { inner: Inner }
 struct Settings { limits: Limits }
 
@@ -39,6 +42,11 @@ fn moved(s: Inner) -> u32 {
 fn hole(s: Inner) -> usize {
     let v = s.x;
     let m = f\"{v}\";
+    return m.len();
+}
+
+fn module_hole() -> usize {
+    let m = f\"{fmt.TEXT_CAP}\";
     return m.len();
 }
 
@@ -169,4 +177,14 @@ fn a_name_without_a_resolution_is_internal() {
         assert_eq!(bc.internal, [(d, why)], "{name}: {why}");
         p.res[item].uses = saved;
     }
+}
+
+/// A hole that names a const through its module reads no local: the item is the segment past
+/// the modules, and the body is checked.
+#[test]
+fn a_hole_naming_a_const_through_its_module_is_checked() {
+    let (p, tc) = load();
+    let d = root_fn(&p, "module_hole");
+    let bc = stave_borrow::check(&p, &tc, Options::default());
+    assert!(!bc.internal.iter().any(|(at, _)| *at == d), "{:?}", bc.internal);
 }

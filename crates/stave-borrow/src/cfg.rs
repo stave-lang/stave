@@ -3680,7 +3680,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let base = icx.tok_span(tok).offset;
         let bytes = text.as_bytes();
         let mut j = 2usize;
-        let mut holes: Vec<(u32, Vec<String>)> = Vec::new();
+        let mut holes: Vec<Vec<(u32, String)>> = Vec::new();
         while j < bytes.len() {
             match bytes[j] {
                 b'\\' => j += 2,
@@ -3692,19 +3692,42 @@ impl<'a, 'b> Builder<'a, 'b> {
                         k += 1;
                     }
                     let inner = &text[start..k.min(text.len())];
-                    let segs: Vec<String> = inner.split('.').map(|s| s.trim().to_string()).collect();
-                    holes.push((base + start as u32, segs));
+                    let mut at = start;
+                    let mut segs: Vec<(u32, String)> = Vec::new();
+                    for piece in inner.split('.') {
+                        let lead = piece.len() - piece.trim_start().len();
+                        segs.push((base + (at + lead) as u32, piece.trim().to_string()));
+                        at += piece.len() + 1;
+                    }
+                    holes.push(segs);
                     j = k + 1;
                 }
                 _ => j += 1,
             }
         }
-        for (off, segs) in holes {
+        for segs in holes {
+            let off = segs[0].0;
             let Some(u) = icx.use_at_offset(n, off) else {
                 self.disagree("an f-string hole with no resolution");
                 continue;
             };
-            let r = u.res;
+            let mut r = u.res;
+            // a const or static of another module is named through the modules: the item is
+            // the first segment past them
+            let mut first = 1usize;
+            while first < segs.len() {
+                let is_module = match r {
+                    Res::Decl(d) => self.tys.prog.decl(d).is_some_and(|x| x.kind == DeclKind::Module),
+                    _ => false,
+                };
+                match icx.use_at_offset(n, segs[first].0) {
+                    Some(u2) if is_module => {
+                        r = u2.res;
+                        first += 1;
+                    }
+                    _ => break,
+                }
+            }
             let Some(l) = self.local_of(r) else {
                 // a hole naming a const, a static, or a const generic param reads no local
                 let global = match r {
@@ -3722,7 +3745,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 continue;
             };
             let mut p = Place::local(l, self.body.locals[l as usize].ty);
-            for s in segs.iter().skip(1) {
+            for (_, s) in segs.iter().skip(first) {
                 for _ in 0..64 {
                     match self.tys.deref(p.ty) {
                         Some((inner, k)) if k != DerefKind::Raw => p = p.with(Proj::Deref(k), inner),
@@ -3734,7 +3757,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     None => break,
                 }
             }
-            let len = segs.first().map_or(1, |s| s.len() as u32);
+            let len = segs[0].1.len() as u32;
             let span = Span::new(icx.fid(), off, len);
             let r = Operand { kind: OpKind::Copy, place: p, span, node: n, site: u32::MAX };
             self.push(StmtKind::Read(r), span, n);
