@@ -1,7 +1,7 @@
 //~ CHECK-ONLY
 // An f-string hole names a value: a local, `self`, a const generic param, or a const or static
-// through modules, then fields. A variant, a fn, or a method is no such name (E0006), each hole
-// on its own.
+// through modules, then fields. A variant, a fn (a built-in one too), or a method is no such name
+// (E0006), each hole on its own.
 import std.io;
 
 enum Dir { Up, Down }
@@ -28,6 +28,10 @@ fn fn_item() {
 
 fn method() {
     io.print(f"{S.m}\n"); //~ ERROR E0006
+}
+
+fn builtin() {
+    io.print(f"{size_of}\n"); //~ ERROR E0006
 }
 
 fn two() {

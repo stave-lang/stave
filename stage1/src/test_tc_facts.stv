@@ -254,16 +254,16 @@ test fn coercion_takes() {
     debug.assert(tc_facts.taken(fx.co.as_slice()[mv]) == tc_facts.TAKE_NONE, "moved");
 }
 
-const HOLES: &str = "enum Dir { Up, Down }\nstruct S {}\nimpl S {\n    fn m() -> u32 { return 1; }\n}\nfn g() -> u32 { return 2; }\nfn run(x: u32) {\n    let s = f\"{x}{Dir.Up}{g}{S.m}\";\n}\n";
+const HOLES: &str = "enum Dir { Up, Down }\nstruct S {}\nimpl S {\n    fn m() -> u32 { return 1; }\n}\nfn g() -> u32 { return 2; }\nfn run(x: u32) {\n    let s = f\"{x}{Dir.Up}{g}{S.m}{size_of}\";\n}\n";
 
-// An f-string hole names a value: a variant, a fn, or a method is E0006 over the hole, braces
-// included, as stage0 reports it.
+// An f-string hole names a value: a variant, a fn (a built-in one too), or a method is E0006 over
+// the hole, braces included, as stage0 reports it.
 test fn fstring_holes_name_values_only() {
     let (o, sg, tc) = check(HOLES);
     let mut d = diag.Diags.new();
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    debug.assert(d.len() == 3, "one E0006 per hole that names no value, none for `{x}`");
-    let holes = ["{Dir.Up}", "{g}", "{S.m}"];
+    debug.assert(d.len() == 4, "one E0006 per hole that names no value (a built-in fn too), none for `{x}`");
+    let holes = ["{Dir.Up}", "{g}", "{S.m}", "{size_of}"];
     for j in 0..holes.len() {
         let at = o.at(0, holes[j], 0);
         let mut found = false;

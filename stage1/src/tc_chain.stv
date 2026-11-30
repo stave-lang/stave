@@ -1238,7 +1238,14 @@ impl tc_rows.Typeck {
             ty = self.resolve(sv);
         } else {
             let u = self.use_off(sg, r, segs[0]);
-            if u == NONE { return h; }
+            if u == NONE {
+                // no decl, local, or generic param takes the head: a built-in fn is no name a
+                // hole may hold (E0006 over the hole, as below)
+                if ds.builtin_fn(syms.as_slice()[0], self.module == self.soa_mod) {
+                    self.report(6, 0, r as% u32, segs[0] - 1, segs[2 * n - 1] + 1, NONE);
+                }
+                return h;
+            }
             self.set_chain(r, S_ERR, UNK);
             self.path_state(sg, ds, nm, set, t, cut, tree, r, u as usize, NONE, true, NONE);
             while k < n && self.chain.as_slice()[r] != S_VAL {
