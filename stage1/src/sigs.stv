@@ -32,6 +32,7 @@ import source;
 import ir.features;
 import ir.known;
 import ir.types;
+import ir.umap;
 import prims.col;
 import prims.ragged;
 import prims.search;
@@ -54,9 +55,9 @@ pub const SF_UNSAFE: u16 = 16;
 pub const SF_VARIADIC: u16 = 32;
 pub const SF_BUILT: u16 = 64;
 
-// The most distinct types the declarations of a program may reach (E0902 case `types`): counted
-// by `holds` over the declarations in source order, and per alias target over the types its
-// alias substitutions build.
+// The most types the declarations of a program may create (E0902 case `types`): the results of
+// the signatures' alias substitutions, then of the field substitutions of `holds`, counted as
+// each is created (`types.Table.cnt_on`).
 pub const MAX_DECL_TYPES: u32 = 1048576;
 
 const K_TYPE: u8 = node_kinds.KIND_TYPE;
@@ -98,6 +99,10 @@ const OP_GARG: u8 = 7;
 const OP_GARG_T: u8 = 8;
 const OP_GARG_ARR: u8 = 9;
 const OP_VECG: u8 = 10;
+// around a type argument for an alias param its target does not hold: alias applications in it
+// are checked, not substituted (its type is discarded)
+const OP_DSC_IN: u8 = 11;
+const OP_DSC_OUT: u8 = 12;
 
 // `v3`, `v4`: their members.
 const V3: u32 = 60;
@@ -429,9 +434,6 @@ pub struct Sigs {
     pub b_trait: vec.Vec<u32>,
     pub b_args: ragged.Ragged<u32>,
     pub rows: Rows,
-    // the aliases whose target's substitutions built more than MAX_DECL_TYPES distinct types
-    // (their target is the error type)
-    pub over: vec.Vec<u32>,
 }
 
 // The lowering's stacks: frames (op, row, x, y), the types and generic arguments made.
@@ -457,57 +459,70 @@ pub struct Lw {
     ta_hi: vec.Vec<u32>,
     ta_count: vec.Vec<u32>,
     ta_given: vec.Vec<u32>,
-    // while an alias target is lowered: the epoch of its count (0: not counting), the distinct
-    // types its alias substitutions built (per type, the epoch that counted it), whether they
-    // number more than MAX_DECL_TYPES; the epoch the next count takes
-    bud_epoch: u32,
-    bud_n: u32,
-    bud_over: bool,
-    bud_mark: vec.Vec<u32>,
-    bud_out: vec.Vec<u32>,
-    bud_next: u32,
+    // the signatures' lowering: alias substitutions count toward the type budget, for decl
+    // `cur` (whose signature or generics are being lowered)
+    counting: bool,
+    pub cur: u32,
+    // nesting of discarded type arguments (OP_DSC_IN)
+    discard: u32,
+    // per alias decl: the row of `um_bits` telling which of its params its target holds (NONE:
+    // not yet); marks for that walk
+    um_at: vec.Vec<u32>,
+    um_bits: vec.Vec<bool>,
+    um_mark: vec.Vec<u32>,
+    um_epoch: u32,
+    um_stack: vec.Vec<u32>,
+    um_kids: vec.Vec<u32>,
 }
 
 impl Lw {
     pub fn new() -> Lw {
-        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), bud_epoch: 0, bud_n: 0, bud_over: false, bud_mark: vec.Vec::<u32>.new(), bud_out: vec.Vec::<u32>.new(), bud_next: 1 };
+        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new() };
     }
 
-    // Starts counting the types the alias substitutions of an alias target build.
-    fn count_begin(&mut self) {
-        self.bud_epoch = self.bud_next;
-        self.bud_next = self.bud_next + 1;
-        self.bud_n = 0;
-        self.bud_over = false;
-    }
-
-    // Ends the count: whether the alias target is past the budget.
-    fn count_end(&mut self) -> bool {
-        self.bud_epoch = 0;
-        return self.bud_over;
-    }
-
-    // Alias target `target` with `args`, counted while an alias target is lowered: past the
-    // budget it and every later substitution of that target is the error type.
+    // Alias target `target` with `args`: while the signatures are lowered, the types it creates
+    // count (past the budget it, and every later one, is the error type, and `cur` is recorded).
     fn subst_alias(&mut self, tab: &mut types.Table, target: u32, args: &[u32]) -> u32 {
-        if self.bud_epoch == 0 { return tab.subst(target, args); }
-        if self.bud_over { return ERR; }
-        self.bud_out.clear();
-        let r = tab.subst_into(target, args, &mut self.bud_out);
-        while self.bud_mark.len() < tab.len() {
-            self.bud_mark.push(0);
-        }
-        for k in 0..self.bud_out.len() {
-            let x = self.bud_out.as_slice()[k];
-            if x == ERR || self.bud_mark.as_slice()[x as usize] == self.bud_epoch { continue; }
-            self.bud_mark.as_mut_slice()[x as usize] = self.bud_epoch;
-            self.bud_n = self.bud_n + 1;
-        }
-        if self.bud_n > MAX_DECL_TYPES {
-            self.bud_over = true;
-            return ERR;
-        }
+        if !self.counting { return tab.subst(target, args); }
+        tab.cnt_on = true;
+        let r = tab.subst(target, args);
+        tab.cnt_on = false;
+        if tab.cnt_over && tab.cnt_at == NONE { tab.cnt_at = self.cur; }
         return r;
+    }
+
+    // Whether the target of alias d (`target`) holds its type param k.
+    fn holds_param_k(&mut self, tab: &types.Table, d: u32, target: u32, n: usize, k: usize) -> bool {
+        while self.um_at.len() <= d as usize {
+            self.um_at.push(NONE);
+        }
+        if self.um_at.as_slice()[d as usize] == NONE {
+            let at = self.um_bits.len();
+            for _ in 0..n {
+                self.um_bits.push(false);
+            }
+            while self.um_mark.len() < tab.len() {
+                self.um_mark.push(0);
+            }
+            self.um_epoch = self.um_epoch + 1;
+            self.um_stack.clear();
+            if target != ERR { self.um_stack.push(target); }
+            while self.um_stack.len() > 0 {
+                let u = self.um_stack.as_slice()[self.um_stack.len() - 1];
+                self.um_stack.truncate(self.um_stack.len() - 1);
+                if !tab.holds_param(u) || self.um_mark.as_slice()[u as usize] == self.um_epoch { continue; }
+                self.um_mark.as_mut_slice()[u as usize] = self.um_epoch;
+                if tab.tag_of(u) == types.TK_PARAM {
+                    let i = tab.a_of(u) as usize;
+                    if i < n { self.um_bits.as_mut_slice()[at + i] = true; }
+                    continue;
+                }
+                tab.kids(u, &mut self.um_kids);
+                self.um_stack.extend_from_slice(self.um_kids.as_slice());
+            }
+            self.um_at.as_mut_slice()[d as usize] = at as% u32;
+        }
+        return self.um_bits.as_slice()[self.um_at.as_slice()[d as usize] as usize + k];
     }
 
     fn frame(&mut self, op: u8, row: usize, x: u32, y: u32) {
@@ -909,11 +924,16 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
         }
         let rpbit: u32 = if rp then 0x8000_0000u32 else 0u32;
         lw.frame(if dk == decls.DK_TYPE_ALIAS then OP_ALIAS else OP_ADT, g, id, (n as% u32) | rpbit);
+        let target = if dk == decls.DK_TYPE_ALIAS then cx.ty.as_slice()[id as usize] else ERR;
         for j in 0..n {
             let ga = base + tree.kids.row(gargs as usize)[n - 1 - j] as usize;
             let gp = glo as usize + n - 1 - j;
             let c = cx.gens.is_const.as_slice()[gp];
+            // a type argument the alias target does not hold is checked, never built
+            let drop = dk == decls.DK_TYPE_ALIAS && !c && !lw.holds_param_k(&cx.tab, id, target, n, n - 1 - j);
+            if drop { lw.frame(OP_DSC_OUT, ga, 0, 0); }
             lw.frame(OP_GARG, ga, if c then cx.gens.cty.as_slice()[gp] else NONE, if c then 1u32 else 0u32);
+            if drop { lw.frame(OP_DSC_IN, ga, 0, 0); }
         }
         return;
     }
@@ -1101,16 +1121,16 @@ fn deny_bits(tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.
     return bits;
 }
 
-// The value of key u in the pairs (ks, vs), or NONE.
-fn memo_get(ks: &[u32], vs: &[u32], u: u32) -> u32 {
-    for k in 0..ks.len() {
-        if ks[k] == u { return vs[k]; }
-    }
-    return NONE;
-}
-
 // Finishes a frame from the results of its components.
 fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, it: u32, base: usize, op: u8, g: usize, x: u32, y: u32, sc: consteval.Scope) {
+    if op == OP_DSC_IN {
+        lw.discard = lw.discard + 1;
+        return;
+    }
+    if op == OP_DSC_OUT {
+        lw.discard = lw.discard - 1;
+        return;
+    }
     if op == OP_WRAP {
         let inner = pop(lw);
         let r = if x == 1 then cx.tab.mk_ref(y == 1, inner) else cx.tab.mk_ptr(y == 1, inner);
@@ -1204,6 +1224,10 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
         let target = cx.ty.as_slice()[x as usize];
         // an alias whose target waited for a layout waits too
         if cx.wait.as_slice()[x as usize] { cx.hits = cx.hits + 1; }
+        if lw.discard > 0 && cx.tab.holds_param(target) {
+            lw.vals.push(ERR);
+            return;
+        }
         if cx.tab.subst_height(target, lw.tmp.as_slice()) > types.MAX_HEIGHT {
             lw.vals.push(ERR);
             return;
@@ -1395,14 +1419,15 @@ fn decl_row(tree: &ast.Ast, ds: &decls.Decls, d: usize) -> u32 {
 // Whether type ty is or holds a reference or view in scope sc (a `T: view` param counts).
 pub fn is_view_in(cx: &consteval.Cx, ds: &decls.Decls, ty: u32, sc: consteval.Scope) -> bool {
     let mut stack = vec.Vec::<u32>.new();
-    let mut seen = vec.Vec::<u32>.new();
+    // the components visited, by hash: a type may have many distinct ones
+    let mut seen = umap.Map.new();
     let mut kids = vec.Vec::<u32>.new();
     stack.push(ty);
     while stack.len() > 0 {
         let x = stack.as_slice()[stack.len() - 1];
         stack.truncate(stack.len() - 1);
-        if x == ERR || memo_get(seen.as_slice(), seen.as_slice(), x) != NONE { continue; }
-        seen.push(x);
+        if x == ERR || seen.get(x as u64) != NONE { continue; }
+        let _ = seen.insert(x as u64, 0);
         let tag = cx.tab.tag_of(x);
         if tag == types.TK_REF || tag == types.TK_FN { return true; }
         if tag == types.TK_PTR || tag == types.TK_SELF { continue; }
@@ -1873,9 +1898,10 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         b_trait: vec.Vec::<u32>.new(),
         b_args: ragged.Ragged::<u32>.new(),
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new() },
-        over: vec.Vec::<u32>.new(),
     };
     let mut lw = Lw.new();
+    lw.counting = true;
+    sg.cx.tab.cnt_max = MAX_DECL_TYPES;
     // 1. generic params
     for d in 0..n {
         sg.cx.gens.lo.push(sg.cx.gens.name.len() as% u32);
@@ -1909,6 +1935,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         let it = ds.item.as_slice()[d];
         let base = tree.item_node.as_slice()[it as usize] as usize;
         let sc = scope_of(&sg.cx, ds, d as% u32, NONE);
+        lw.cur = d as% u32;
         for r in lo..hi {
             if !sg.cx.gens.is_const.as_slice()[r] { continue; }
             let gp = base + sg.cx.gens.node.as_slice()[r] as usize;
@@ -1949,6 +1976,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
             let d = round.as_slice()[j];
             let h0 = sg.cx.hits;
             let mut ok = true;
+            lw.cur = d;
             if ds.kind.as_slice()[d as usize] == decls.DK_STRUCT {
                 struct_fields_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, d);
             } else {
@@ -1975,6 +2003,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         if done.as_slice()[d as usize] || k == decls.DK_TYPE_ALIAS || k == decls.DK_STRUCT { continue; }
         let h0 = sg.cx.hits;
         stamp = stamp + 1;
+        lw.cur = d;
         let _ = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), stamp, d, true);
         if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
         if ds.kind.as_slice()[d as usize] == decls.DK_CONST { sg.cx.consts.state.as_mut_slice()[d as usize] = consteval.CV_FAIL; }
@@ -1987,6 +2016,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         let base = tree.item_node.as_slice()[it as usize] as usize;
         let sc = scope_of(&sg.cx, ds, d as% u32, NONE);
         let sn = ds.impl_self_ty.as_slice()[d];
+        lw.cur = d as% u32;
         let st = if sn == NONE then ERR else lower(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, base + sn as usize, false, sc);
         sg.cx.ty.as_mut_slice()[d] = st;
         let tn = ds.impl_trait_ty.as_slice()[d];
@@ -2008,6 +2038,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         let k = ds.kind.as_slice()[d];
         let st = if k == decls.DK_IMPL then sg.cx.ty.as_slice()[d] else self_of(&mut sg.cx, ds, d as% u32);
         let sc = scope_of(&sg.cx, ds, d as% u32, st);
+        lw.cur = d as% u32;
         for r in lo..hi {
             let mut bs = vec.Vec::<u32>.new();
             let gp = base + sg.cx.gens.node.as_slice()[r] as usize;
@@ -2034,9 +2065,11 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         let k = ds.kind.as_slice()[d];
         let g = decl_row(tree, ds, d);
         if (k == decls.DK_FN || k == decls.DK_METHOD || k == decls.DK_TRAIT_METHOD) && g != NONE {
+            lw.cur = d as% u32;
             build_fn(&mut sg, &mut lw, fl, md, ds, nm, set, t, cut, tree, d as% u32);
             continue;
         }
+        lw.cur = owner_adt(ds, d as% u32);
         let early = k == decls.DK_FIELD && sg.sflags.as_slice()[d] & SF_BUILT != 0;
         if g != NONE && (k == decls.DK_FIELD || k == decls.DK_VARIANT) && !early {
             let h0 = sg.cx.hits;
@@ -2188,6 +2221,19 @@ fn static_str(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Int
 
 // The field types of struct d, lowered once its aliases and consts are done (step 6 does not
 // lower them again).
+// The struct or enum a field, variant, or variant field belongs to (the decl itself otherwise):
+// its signature lowers them.
+fn owner_adt(ds: &decls.Decls, d: u32) -> u32 {
+    let mut x = d;
+    while x != NONE {
+        let k = ds.kind.as_slice()[x as usize];
+        if k == decls.DK_STRUCT || k == decls.DK_ENUM { return x; }
+        if k != decls.DK_FIELD && k != decls.DK_VARIANT { return d; }
+        x = ds.parent.as_slice()[x as usize];
+    }
+    return d;
+}
+
 fn struct_fields_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32) {
     let (lo, hi) = consteval.fields_of(&mut sg.cx, ds, d);
     for k in lo..hi {
@@ -2264,12 +2310,7 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
     let tn = child(tree, base, g, K_TYPE);
     if k == decls.DK_TYPE_ALIAS {
         let sc = scope_of(&sg.cx, ds, d, NONE);
-        lw.count_begin();
-        let mut ty = if tn == NONE then ERR else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, tn as usize, true, sc);
-        if lw.count_end() {
-            ty = ERR;
-            sg.over.push(d);
-        }
+        let ty = if tn == NONE then ERR else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, tn as usize, true, sc);
         sg.cx.ty.as_mut_slice()[du] = ty;
         sg.cx.ready.as_mut_slice()[du] = true;
         return true;

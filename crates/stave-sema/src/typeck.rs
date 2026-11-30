@@ -381,7 +381,7 @@ pub struct Typeck {
     /// Internal errors of the checker (const evaluation): the compilation stops with the first.
     pub internal: Vec<String>,
     /// The declarations reach more types than the budget (E0902 case `types`,
-    /// [`crate::typedepth::over_budget`]): the check stopped after the signatures (no impl
+    /// [`crate::typedepth::decl_phase`]): the check stopped after the signatures (no impl
     /// checks, no bodies, no call graph), and no walk over types may run on this program.
     pub over_budget: bool,
 }
@@ -518,13 +518,14 @@ fn check_in_pool(prog: &Program) -> Typeck {
     let mut sb = SigBuilder::new(prog, &brackets);
     sb.build_all();
     let mut internal = std::mem::take(&mut sb.internal);
+    let (created, over_at) = sb.take_created();
     let (mut tys, sigs_table, mut diags) = sb.finish();
     diags.extend(crate::dispatch::arm_names(prog, &brackets));
-    // The type budget is decided once, here, before any walk over the types the declarations
-    // reach: past it nothing after the signatures runs.
-    let over = crate::typedepth::over_budget(prog, &sigs_table, &tys);
-    let over_budget = over.is_some();
-    diags.extend(over);
+    // The declarations are measured once, here, before any other walk over the types they
+    // reach; the type budget is decided with them: past it nothing after the signatures runs.
+    let (decl_diags, decl_state) = crate::typedepth::decl_phase(prog, &sigs_table, &tys, created, over_at);
+    let over_budget = decl_state.is_none();
+    diags.extend(decl_diags);
     if !over_budget {
         diags.extend(crate::traits::check_impls(prog, &sigs_table, &mut tys, &brackets));
         diags.extend(crate::builtins::check_intrinsics(prog, &sigs_table, &tys, &brackets));
@@ -662,7 +663,18 @@ fn check_in_pool(prog: &Program) -> Typeck {
         let generic = what.map_or_else(|| "drop glue".to_string(), |d| prog.decl_path(d));
         diags.extend(mk("E0902", Some("graph"), &[("generic", &generic)], span, &[]));
     }
-    diags.extend(crate::typedepth::check(prog, &sigs_table, &tys, &bodies, &call_graph, &brackets));
+    if let Some(decl) = decl_state {
+        diags.extend(crate::typedepth::check(
+            prog,
+            &sigs_table,
+            &tys,
+            &bodies,
+            &call_graph,
+            &brackets,
+            decl,
+            &remap,
+        ));
+    }
     if !call_graph.truncated {
         diags.extend(instance_sizes(prog, &sigs_table, &tys, &bodies, &call_graph));
     }
@@ -3261,5 +3273,8 @@ impl Interner for Ck<'_> {
 
     fn fixed_ty(&self, f: TypeId) -> TypeId {
         self.tys.fixed_ty(f)
+    }
+    fn stored(&self, t: TypeId) -> Option<crate::types::Stored> {
+        self.tys.stored(t)
     }
 }

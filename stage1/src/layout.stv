@@ -196,7 +196,8 @@ impl Parts {
             let fs = sh.fields.row(v);
             for k in 0..fs.len() {
                 let f = fs[k];
-                let r = if f == ERR then ERR else tab.subst(f, self.args.as_slice());
+                // a field taller than the table holds is not built (TALL)
+                let r = if f == ERR || tab.subst_height(f, self.args.as_slice()) > types.MAX_HEIGHT then ERR else tab.subst(f, self.args.as_slice());
                 self.f_ty.push(if f != ERR && r == ERR then TALL else r);
             }
             self.v_len.push(fs.len() as% u32);

@@ -86,6 +86,9 @@ impl<I: Interner + ?Sized> Interner for WithSigs<'_, I> {
     fn fixed_ty(&self, f: TypeId) -> TypeId {
         self.cx.fixed_ty(f)
     }
+    fn stored(&self, t: TypeId) -> Option<crate::types::Stored> {
+        self.cx.stored(t)
+    }
 }
 
 impl<I: Interner + ?Sized> LayoutEnv for WithSigs<'_, I> {

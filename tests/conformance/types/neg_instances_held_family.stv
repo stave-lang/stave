@@ -1,6 +1,7 @@
 //~ CHECK-ONLY
-// Declarations whose types reach more than 1,048,576 distinct types are E0902 case `types`,
-// once, at the first declaration past the budget; nothing after the signatures is checked.
+// Declarations whose instances' fields create more than 1,048,576 distinct types by substitution
+// are E0902 case `types`, once, at the declaration that created the type past the budget;
+// nothing after the signatures is checked.
 // `S0<Y>` holds `S0<[S0<Option<S0<Y>>>; 0]>` and, through that array's element,
 // `S0<Option<S0<Y>>>` by value: two instances per level, each one holding the others back.
 struct S0<T> { //~ ERROR E0902

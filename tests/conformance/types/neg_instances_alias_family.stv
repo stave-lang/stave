@@ -1,8 +1,7 @@
 //~ CHECK-ONLY
-// Generic aliases that branch: the target of `A1` would have 2^39 distinct parts. An alias whose
-// target's substitutions alone build more than 1,048,576 distinct types is past the type budget
-// (E0902 case `types`, once); its target is the error type, so the aliases written with it
-// build nothing more.
+// Generic aliases that branch: the target of `A1` would have 2^39 distinct parts. The alias whose
+// target's substitutions create the type past 1,048,576 is reported (E0902 case `types`, once);
+// every substitution after it gives the error type, so nothing more is built.
 type A1<T> = (A2<(T, u8)>, A2<(T, u16)>);
 type A2<T> = (A3<(T, u8)>, A3<(T, u16)>);
 type A3<T> = (A4<(T, u8)>, A4<(T, u16)>);

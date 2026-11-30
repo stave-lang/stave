@@ -22,11 +22,12 @@
 // component is handled once: the cost is linear in the parts graph, plus, per member, the
 // written parts of its declaration's fields.
 //
-// The type budget (E0902 case `types`): the walk counts the types it measures by a frame, over
-// the roots in source order; at the first declaration whose roots take it past MAX_DECL_TYPES,
-// or an alias whose target alone built more by substitution (`sigs`), it reports once and stops,
-// and nothing after the signatures runs. The count after a declaration is the size of the union
-// of what it and those before reach, so the declaration is stage0's whatever the walk's order.
+// The type budget (E0902 case `types`): on top of the types the signatures' alias substitutions
+// created (`sigs`), the walk counts the types its field substitutions create, over the roots in
+// source order, as each is created. At the declaration whose signature (or root) created the
+// type past MAX_DECL_TYPES it reports once and stops, and nothing after the signatures runs.
+// The count after a declaration is the size of a union of what it and those before create,
+// whatever the walk's order inside one.
 //
 // Alias cycles (case `alias`), as stage0 meets them while it builds signatures on demand: every
 // decl in decl order is built (an explicit stack of actions stands for stage0's recursion), a
@@ -100,9 +101,7 @@ struct Walk {
     kids: vec.Vec<u32>,
     // the components with a cycle as they close, members in preorder
     comps: ragged.Ragged<u32>,
-    // the types measured by a frame so far; a type past MAX_DECL_TYPES got none, and the walk
-    // is over
-    framed: u32,
+    // a field substitution passed the type budget: the walk is over
     over: bool,
 }
 
@@ -130,7 +129,6 @@ fn new_walk() -> Walk {
         parts: vec.Vec::<u32>.new(),
         kids: vec.Vec::<u32>.new(),
         comps: ragged.Ragged::<u32>.new(),
-        framed: 0,
         over: false,
     };
 }
@@ -183,11 +181,7 @@ fn enter(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layou
         w.met = true;
         return h;
     }
-    if w.over || w.framed == sigs.MAX_DECL_TYPES {
-        w.over = true;
-        return h;
-    }
-    w.framed = w.framed + 1;
+    if w.over { return h; }
     w.active.as_mut_slice()[i] = true;
     let outer = w.met;
     w.met = false;
@@ -199,7 +193,10 @@ fn enter(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layou
     } else if tag == types.TK_TUPLE {
         w.parts.extend_from_slice(tab.x(t));
     } else if tag == types.TK_ADT && sh.kind_of(tab.a_of(t)) != layout.SK_NONE {
+        tab.cnt_on = true;
         pa.make(tab, sh, t);
+        tab.cnt_on = false;
+        if tab.cnt_over { w.over = true; }
         let fs = pa.fields(t);
         for k in 0..fs.len() {
             // a field taller than the table holds makes its holder too deep
@@ -595,6 +592,16 @@ fn field_span(ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &sour
 
 // E0423 for every struct or enum cycle (module docs). The type table grows (own types, fields
 // after substitution) and is put back.
+// E0902 case `types` at decl dj.
+fn report_over(d: &mut diag.Diags, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, dj: u32) {
+    let (f, s, z) = decls.span(ds, md, lx, set, t, dj);
+    let mut path = vec.Vec::<u8>.new();
+    diag_kinds.decl_path(&mut path, ds, md, nm, dj);
+    d.begin(902, "types");
+    d.arg("generic", path.as_slice());
+    d.end(f, s, z);
+}
+
 // True when the program is past the type budget (E0902 case `types`, reported here): nothing
 // after the signatures is checked, and no walk over the types the declarations reach runs.
 pub fn holds_itself(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) -> bool {
@@ -605,34 +612,26 @@ pub fn holds_itself(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md
 }
 
 fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) -> bool {
+    if tab.cnt_over {
+        report_over(d, ds, md, nm, lx, set, t, tab.cnt_at);
+        return true;
+    }
     let nopend = col.filled(ds.decls(), false);
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
     let mut pa = layout.Parts.new();
     let mut of = vec.Vec::<u32>.new();
     let rs = roots(tab, sg, &sh, ds, md, tree, &mut of);
-    let mut over = col.filled(ds.decls(), false);
-    for j in 0..sg.over.len() {
-        over.as_mut_slice()[sg.over.as_slice()[j] as usize] = true;
-    }
     let mut w = new_walk();
-    // The type budget, over the declarations in source order: the count after one is the size of
-    // the union of what it and those before reach, whatever the order inside one, so the
-    // declaration past it is stage0's. Reported once; the walk stops there.
+    // The type budget: past it at a signature, or at the root of the declaration that created the
+    // type past it. Reported once; the walk stops there.
     for j in 0..rs.len() {
         let r = rs.as_slice()[j];
-        let dj = of.as_slice()[j];
-        if !over.as_slice()[dj as usize] {
-            if !kinds.real(r) { continue; }
-            check_root(&mut w, tab, &sh, &mut pa, r);
-            if !w.over { continue; }
+        if !kinds.real(r) { continue; }
+        check_root(&mut w, tab, &sh, &mut pa, r);
+        if w.over {
+            report_over(d, ds, md, nm, lx, set, t, of.as_slice()[j]);
+            return true;
         }
-        let (f, s, z) = decls.span(ds, md, lx, set, t, dj);
-        let mut path = vec.Vec::<u8>.new();
-        diag_kinds.decl_path(&mut path, ds, md, nm, dj);
-        d.begin(902, "types");
-        d.arg("generic", path.as_slice());
-        d.end(f, s, z);
-        return true;
     }
     let nc = w.comps.rows();
     if nc == 0 { return false; }

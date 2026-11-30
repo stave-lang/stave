@@ -331,6 +331,44 @@ fn key_height(k: &TypeKind, h: impl Fn(TypeId) -> u32) -> u32 {
     1 + kids.into_iter().map(h).max().unwrap_or(0)
 }
 
+/// What a table stores per type when it interns it ([`Interner::stored`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Stored {
+    pub height: u32,
+    /// It holds a type or const parameter or `Self`.
+    pub params: bool,
+    /// It holds the error type (or an array length that failed).
+    pub error: bool,
+}
+
+/// Whether key `k` holds the error type, given whether each component does.
+fn key_error(k: &TypeKind, e: impl Fn(TypeId) -> bool) -> bool {
+    match k {
+        TypeKind::Error | TypeKind::Array { len: ConstArg::Error, .. } => true,
+        _ => {
+            let mut kids = Vec::new();
+            k.children(&mut kids);
+            kids.into_iter().any(e)
+        }
+    }
+}
+
+/// Whether key `k` holds a type or const parameter or `Self`, given whether each component does.
+fn key_params(k: &TypeKind, p: impl Fn(TypeId) -> bool) -> bool {
+    match k {
+        TypeKind::Param(_) | TypeKind::ConstParam(_) | TypeKind::SelfTy => true,
+        TypeKind::Array { len: ConstArg::Param(_), .. } => true,
+        TypeKind::Adt { args, .. } if args.iter().any(|a| matches!(a, GArg::Const(ConstArg::Param(_)))) => {
+            true
+        }
+        _ => {
+            let mut kids = Vec::new();
+            k.children(&mut kids);
+            kids.into_iter().any(p)
+        }
+    }
+}
+
 /// Interning access shared by the global table and body overlays.
 pub trait Interner {
     fn kind(&self, t: TypeId) -> &TypeKind;
@@ -347,6 +385,12 @@ pub trait Interner {
     /// [`Overlay`] track the renumbering, and every wrapper must forward to its table.
     fn fixed_ty(&self, f: TypeId) -> TypeId {
         f
+    }
+
+    /// What the table stored for `t` when it interned it; `None` for a table that keeps
+    /// nothing (substitution then descends, and the queries walk). A wrapper forwards it.
+    fn stored(&self, _t: TypeId) -> Option<Stored> {
+        None
     }
 
     /// The error type's id in this table.
@@ -400,6 +444,9 @@ pub trait Interner {
 
     /// Whether `t` mentions the error type anywhere.
     fn has_error(&self, t: TypeId) -> bool {
+        if let Some(s) = self.stored(t) {
+            return s.error;
+        }
         // a type without components (most operands) needs no walk
         if matches!(
             self.kind(t),
@@ -423,6 +470,9 @@ pub trait Interner {
 
     /// Whether `t` mentions a generic parameter (type or const) or `SelfTy`.
     fn has_params(&self, t: TypeId) -> bool {
+        if let Some(s) = self.stored(t) {
+            return s.params;
+        }
         any_component(self, t, |k| match k {
             TypeKind::Param(_) | TypeKind::ConstParam(_) | TypeKind::SelfTy => true,
             TypeKind::Array { len: ConstArg::Param(_), .. } => true,
@@ -439,7 +489,7 @@ pub trait Interner {
             return t;
         }
         let mut memo: FxHashMap<TypeId, TypeId> = FxHashMap::default();
-        subst_rec(self, t, args, self_ty, &mut memo, 0)
+        subst_rec(self, t, args, self_ty, &mut memo, 0, &mut None)
     }
 
     fn int(&self, t: TypeId) -> Option<(bool, IntBits)> {
@@ -496,22 +546,71 @@ fn any_component<I: Interner + ?Sized>(cx: &I, t: TypeId, hit: impl Fn(&TypeKind
 /// trees, which need no set).
 const TREE_WALK: usize = 64;
 
-/// [`Interner::subst`] of `t` by type and const args `args` (no `Self`), and into `out` the
-/// result of every component of `t` (its distinct ones once each, `t` included): the types the
-/// substitution built or met.
-pub(crate) fn subst_each<I: Interner + ?Sized>(
+/// The distinct types substitutions created: the results at the composite components that hold
+/// a parameter (a parameter-free component is the type itself and a parameter becomes its
+/// argument: neither is created). Past `max` of them the substitution that made the next one
+/// gives the error type, and so does every later one.
+pub(crate) struct Created {
+    set: FxHashSet<TypeId>,
+    max: usize,
+    pub over: bool,
+}
+
+impl Created {
+    pub(crate) fn new(max: usize) -> Created {
+        Created { set: FxHashSet::default(), max, over: false }
+    }
+
+    /// Records `t` as created; true when that passes the maximum (then `over` holds).
+    fn add(&mut self, t: TypeId) -> bool {
+        if self.over {
+            return true;
+        }
+        if self.set.insert(t) && self.set.len() > self.max {
+            self.over = true;
+            self.set = FxHashSet::default();
+        }
+        self.over
+    }
+}
+
+/// Per type param `0..n`: whether `t` holds `Param(i)` (only components that hold a parameter
+/// are visited).
+pub(crate) fn params_used<I: Interner + ?Sized>(cx: &I, t: TypeId, n: usize) -> Vec<bool> {
+    let mut used = vec![false; n];
+    let mut seen: FxHashSet<TypeId> = FxHashSet::default();
+    let mut stack = vec![t];
+    let mut kids = Vec::new();
+    while let Some(u) = stack.pop() {
+        if u.is_none() || !cx.has_params(u) || !seen.insert(u) {
+            continue;
+        }
+        let k = cx.kind(u);
+        if let TypeKind::Param(i) = k
+            && let Some(x) = used.get_mut(*i as usize)
+        {
+            *x = true;
+        }
+        kids.clear();
+        k.children(&mut kids);
+        stack.extend_from_slice(&kids);
+    }
+    used
+}
+
+/// [`Interner::subst`] of `t` by `args` (no `Self`), the types it creates recorded in `created`;
+/// the error type once they pass its maximum.
+pub(crate) fn subst_counted<I: Interner + ?Sized>(
     cx: &mut I,
     t: TypeId,
     args: &[GArg],
-    out: &mut Vec<TypeId>,
+    created: &mut Created,
 ) -> TypeId {
     if args.is_empty() {
         return t;
     }
     let mut memo: FxHashMap<TypeId, TypeId> = FxHashMap::default();
-    let r = subst_rec(cx, t, args, None, &mut memo, 0);
-    out.extend(memo.into_values());
-    r
+    subst_rec(cx, t, args, None, &mut memo, 0, &mut Some(created))
 }
 
 /// Height of `t` with `Param(i)` replaced by type arg `args[i]`, without building it: a type
@@ -535,6 +634,12 @@ pub(crate) fn subst_height_of<I: Interner + ?Sized>(cx: &I, t: TypeId, arg_heigh
     let mut kids = Vec::new();
     while let Some((u, expanded)) = stack.pop() {
         if memo.contains_key(&u) {
+            continue;
+        }
+        if let Some(s) = cx.stored(u)
+            && !s.params
+        {
+            memo.insert(u, s.height);
             continue;
         }
         let k = cx.kind(u);
@@ -569,11 +674,19 @@ fn subst_rec<I: Interner + ?Sized>(
     self_ty: Option<TypeId>,
     memo: &mut FxHashMap<TypeId, TypeId>,
     depth: u32,
+    created: &mut Option<&mut Created>,
 ) -> TypeId {
     if let Some(&r) = memo.get(&t) {
         return r;
     }
+    // a type without a parameter is its own substitution: never descended, never built again
+    if cx.stored(t).is_some_and(|s| !s.params) {
+        return t;
+    }
     if depth > SUBST_DEPTH {
+        return cx.error_ty();
+    }
+    if created.as_ref().is_some_and(|c| c.over) {
         return cx.error_ty();
     }
     let k = cx.kind(t).clone();
@@ -593,7 +706,7 @@ fn subst_rec<I: Interner + ?Sized>(
         | TypeKind::Mask { .. }
         | TypeKind::ConstParam(_) => t,
         _ => {
-            let mapped = k.map(|c| subst_rec(cx, c, args, self_ty, memo, depth + 1));
+            let mapped = k.map(|c| subst_rec(cx, c, args, self_ty, memo, depth + 1, created));
             let mapped = match mapped {
                 TypeKind::Array { elem, len: ConstArg::Param(i) } => match args.get(i as usize) {
                     Some(GArg::Const(c)) => TypeKind::Array { elem, len: *c },
@@ -615,7 +728,14 @@ fn subst_rec<I: Interner + ?Sized>(
                 m => m,
             };
             let err = cx.error_ty();
-            if mapped.children_contain(err) { err } else { cx.intern(mapped) }
+            let r = if mapped.children_contain(err) { err } else { cx.intern(mapped) };
+            if r != err
+                && let Some(c) = created
+                && c.add(r)
+            {
+                return err;
+            }
+            r
         }
     };
     memo.insert(t, r);
@@ -651,6 +771,10 @@ pub struct TypeTable {
     kinds: Vec<TypeKind>,
     /// Per type: its height ([`MAX_TYPE_HEIGHT`]).
     heights: Vec<u32>,
+    /// Per type: whether it holds a type or const parameter or `Self`, and whether it holds
+    /// the error type ([`Interner::stored`]).
+    params: Vec<bool>,
+    errors: Vec<bool>,
     /// Keys refused for their height, here and in the overlays merged into this table.
     refused: u32,
     /// Of `refused`: those an owner reported ([`claim_refusals`]).
@@ -671,6 +795,8 @@ impl TypeTable {
         let mut t = TypeTable {
             kinds: Vec::new(),
             heights: Vec::new(),
+            params: Vec::new(),
+            errors: Vec::new(),
             refused: 0,
             claimed: 0,
             map: FxHashMap::default(),
@@ -780,12 +906,18 @@ impl TypeTable {
         }
         let mut kinds: Vec<TypeKind> = Vec::with_capacity(n);
         let mut heights: Vec<u32> = Vec::with_capacity(n);
+        let mut params: Vec<bool> = Vec::with_capacity(n);
+        let mut errors: Vec<bool> = Vec::with_capacity(n);
         for &old in &order {
             let k = self.kinds[old as usize].map(|c| old_to_new.get(c.idx()).copied().unwrap_or(c));
             kinds.push(k);
             heights.push(self.heights[old as usize]);
+            params.push(self.params[old as usize]);
+            errors.push(self.errors[old as usize]);
         }
         self.heights = heights;
+        self.params = params;
+        self.errors = errors;
         self.map = kinds.iter().enumerate().map(|(i, k)| (k.clone(), TypeId(i as u32))).collect();
         self.kinds = kinds;
         for f in &mut self.fixed {
@@ -811,6 +943,18 @@ impl Interner for TypeTable {
         self.fixed.get(f.0 as usize).copied().unwrap_or(f)
     }
 
+    fn stored(&self, t: TypeId) -> Option<Stored> {
+        if t.is_local() || t.is_none() {
+            return None;
+        }
+        let i = t.idx();
+        Some(Stored {
+            height: *self.heights.get(i)?,
+            params: *self.params.get(i)?,
+            error: *self.errors.get(i)?,
+        })
+    }
+
     fn intern(&mut self, k: TypeKind) -> TypeId {
         if let Some(&id) = self.map.get(&k) {
             return id;
@@ -820,9 +964,13 @@ impl Interner for TypeTable {
             self.refused = self.refused.saturating_add(1);
             return self.error_ty();
         }
+        let p = key_params(&k, |c| self.params.get(c.idx()).copied().unwrap_or(true));
+        let e = key_error(&k, |c| self.errors.get(c.idx()).copied().unwrap_or(true));
         let id = TypeId(self.kinds.len() as u32);
         self.kinds.push(k.clone());
         self.heights.push(h);
+        self.params.push(p);
+        self.errors.push(e);
         self.map.insert(k, id);
         id
     }
@@ -922,6 +1070,10 @@ pub struct Overlay<'g> {
     pub local: Vec<TypeKind>,
     /// Per local type: its height ([`MAX_TYPE_HEIGHT`]).
     heights: Vec<u32>,
+    /// Per local type: whether it holds a type or const parameter or `Self`, and whether it
+    /// holds the error type.
+    params: Vec<bool>,
+    errors: Vec<bool>,
     /// Keys this overlay refused for their height; merging adds them to the global count.
     pub refused: u32,
     /// [`Interner::refusals`] (the global table's included) that an owner reported
@@ -936,6 +1088,8 @@ impl<'g> Overlay<'g> {
             global,
             local: Vec::new(),
             heights: Vec::new(),
+            params: Vec::new(),
+            errors: Vec::new(),
             refused: 0,
             claimed: global.refusals(),
             map: FxHashMap::default(),
@@ -964,6 +1118,18 @@ impl Interner for Overlay<'_> {
         self.global.fixed_ty(f)
     }
 
+    fn stored(&self, t: TypeId) -> Option<Stored> {
+        if !t.is_local() {
+            return self.global.stored(t);
+        }
+        let i = t.idx();
+        Some(Stored {
+            height: *self.heights.get(i)?,
+            params: *self.params.get(i)?,
+            error: *self.errors.get(i)?,
+        })
+    }
+
     fn intern(&mut self, k: TypeKind) -> TypeId {
         if let Some(id) = self.global.lookup(&k) {
             return id;
@@ -976,9 +1142,13 @@ impl Interner for Overlay<'_> {
             self.refused = self.refused.saturating_add(1);
             return self.error_ty();
         }
+        let p = key_params(&k, |c| self.stored(c).is_none_or(|s| s.params));
+        let e = key_error(&k, |c| self.stored(c).is_none_or(|s| s.error));
         let id = TypeId(self.local.len() as u32 | TypeId::LOCAL);
         self.local.push(k.clone());
         self.heights.push(h);
+        self.params.push(p);
+        self.errors.push(e);
         self.map.insert(k, id);
         id
     }

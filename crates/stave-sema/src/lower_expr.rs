@@ -2568,6 +2568,9 @@ impl Interner for TyHost<'_, '_> {
     fn fixed_ty(&self, f: TypeId) -> TypeId {
         self.tys.fixed_ty(f)
     }
+    fn stored(&self, t: TypeId) -> Option<crate::types::Stored> {
+        self.tys.stored(t)
+    }
 }
 
 impl crate::sigs::LowerHost for TyHost<'_, '_> {
