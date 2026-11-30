@@ -5,7 +5,6 @@
 // or-pattern bindings, `for` loop kinds with their `next`, f-string holes, and body flags.
 import decls;
 import dump;
-import files;
 import generated.node_kinds;
 import kinds;
 import sigs;
@@ -37,15 +36,10 @@ fn check(main_src: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck) {
     k.file(s, "string", STRING);
     k.file(s, "vec", VEC);
     let o = k.run();
-    let mut fl = files.FileList.empty();
-    fl.pkg_builtin.push(false);
-    fl.pkg_builtin.push(true);
-    fl.pkg_root.push(true);
-    fl.pkg_root.push(false);
-    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
-    let _ = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
-    let tc = typeck.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     return (o, sg, tc);
 }
 

@@ -214,12 +214,7 @@ test fn runtime_entry_needs() {
     src.extend_from_slice(mem.str_bytes("pub struct String { n: u32 }\nimpl String {\n    pub fn new() -> String needs(avx2) {\n        return String.{ n: 0 };\n    }\n}\n"));
     k.file(s, "string", text.string_of(src.as_slice()).as_str());
     let o = k.run();
-    let mut fl = files.FileList.empty();
-    fl.pkg_builtin.push(false);
-    fl.pkg_builtin.push(true);
-    fl.pkg_root.push(true);
-    fl.pkg_root.push(false);
-    let sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let mut d = diag.Diags.new();
     diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     debug.assert(d.len() == 1, "one diagnostic: E0709 on the known method");
@@ -236,7 +231,7 @@ test fn runtime_entry_needs() {
     debug.assert(out.as_slice().eq(mem.str_bytes(RUNTIME_ENTRY_LINE)), "the JSON line is stage0's");
     // a user fn spelled like a known one is none
     let uo = test_kit.single("pub struct String { n: u32 }\nimpl String {\n    pub fn new() -> String needs(avx2) {\n        return String.{ n: 0 };\n    }\n}\nfn main() -> i32 { return 0; }\n");
-    let u = sigs.build(&fl, &uo.md, &uo.ds, &uo.nm, &uo.set, &uo.toks, &uo.cut, &uo.tree, &uo.res);
+    let u = sigs.build(&uo.fl, &uo.md, &uo.ds, &uo.nm, &uo.set, &uo.toks, &uo.cut, &uo.tree, &uo.res);
     debug.assert(u.rows.len() == 0, "a user item is no runtime entry");
 }
 
