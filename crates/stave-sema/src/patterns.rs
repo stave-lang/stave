@@ -24,7 +24,7 @@ use stave_syntax::{NodeKind, Term};
 
 use crate::decls::DeclKind;
 use crate::diag::mk;
-use crate::resolve::{Binding, Res};
+use crate::resolve::{Binding, DeferKind, Res};
 use crate::sigs::VariantShape;
 use crate::typeck::{Ck, Ty};
 use crate::types::{GArg, Interner, TypeId, TypeKind, ids};
@@ -173,7 +173,7 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
         return Pat::Wild;
     }
     let Some(u) = icx.uses(p).last() else { return sub_err(ck, &kids) };
-    let Res::Decl(d) = u.res else { return sub_err(ck, &kids) };
+    let Res::Decl(d) = u.res else { return headed_by_non_decl(ck, p, u.res, a, &kids) };
     let Some(decl) = ck.prog.decl(d).copied() else { return sub_err(ck, &kids) };
     let (pt, pm) = peel(ck, t, mode);
     match decl.kind {
@@ -353,6 +353,32 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
             sub_err(ck, &kids)
         }
     }
+}
+
+/// A pattern path whose last use is no decl. An unresolved one was reported by the resolver. After
+/// a type head (`u32.X`, `f32x4.X`, `T.X`) the step is looked up as in an expression (E0208 when
+/// the type has no such member); a member the lookup finds, or any other head, is no pattern
+/// (E0201 `not-value`), so the pattern always has a diagnostic.
+fn headed_by_non_decl(ck: &mut Ck<'_>, p: u32, res: Res, head: u32, kids: &[u32]) -> Pat {
+    let icx = ck.icx;
+    if res == Res::Unresolved {
+        return sub_err(ck, kids);
+    }
+    let seen = ck.diags.len();
+    let step = head + 2;
+    if icx.is(head + 1, Term::Dot)
+        && icx.is(step, Term::Ident)
+        && icx.deferred_at(p, step).is_some_and(|d| d.kind == DeferKind::TypeRelative)
+    {
+        let st = ck.path_state(res, None, head, None);
+        let _ = ck.type_rel(st, step, None);
+    }
+    if ck.diags.len() == seen {
+        let text = icx.node_text(p).to_string();
+        let dg = mk("E0201", Some("not-value"), &[("operand", &text)], icx.node_span(p), &[]);
+        ck.report(dg);
+    }
+    sub_err(ck, kids)
 }
 
 /// E0206 case `pattern`: pattern `p` tests `==` on `t`, which has none.

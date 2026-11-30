@@ -183,6 +183,7 @@ impl tc_rows.Typeck {
         let u = sg.cx.uses.last(self.it, (n - self.base) as% u32);
         let d = if u == NONE || sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL then NONE else sg.cx.uses.target.as_slice()[u as usize];
         if d == NONE || d as usize >= ds.decls() {
+            if u == NONE { self.builtin_headed(sg, nm, set, t, cut, n, a); }
             self.sub_err(tree, n, slot, lvl);
             return;
         }
@@ -201,6 +202,24 @@ impl tc_rows.Typeck {
         }
         if dk != decls.DK_ERROR { self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE); }
         self.sub_err(tree, n, slot, lvl);
+    }
+
+    // A path pattern n whose head (token a) no use names: a built-in type, when the resolver has
+    // not reported the path. A step after a scalar, vector, or mask is looked up as in an
+    // expression: a name the type lacks is E0208 at the step, a built-in it has (`f32x4.splat`)
+    // is no pattern; any other head is no pattern either (E0201 `not-value`).
+    fn builtin_headed(&mut self, sg: &mut sigs.Sigs, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, n: usize, a: u32) {
+        if sg.cx.uses.unresolved(self.it, (n - self.base) as% u32) { return; }
+        let (pk, px, py) = sigs.prim_of(tc_rows.tok_text(t, set, cut, self.it, a, false));
+        let step = a + 2;
+        if pk >= 1 && pk <= 3 && consteval.tk(t, a + 1) == terminals.T_DOT && consteval.tk(t, step) == terminals.T_IDENT {
+            let ty = prim_ty(&mut sg.cx.tab, pk, px, py);
+            if self.bt.type_rel(&sg.cx.tab, ty, nm.tok_str.as_slice()[step as usize]) == UNK {
+                self.report_span(208, 0, step, step, n as% u32, ty, NONE, NONE);
+                return;
+            }
+        }
+        self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE);
     }
 
     // A struct or variant pattern n naming decl d (path end token e) against type ty in mode m.
@@ -937,6 +956,16 @@ fn peel(tab: &types.Table, ty: u32, m: u8) -> (u32, u8) {
         x = tab.b_of(x);
     }
     return (x, mode);
+}
+
+// The scalar (pk 1), vector (2), or mask (3) type `sigs.prim_of` returned.
+fn prim_ty(tab: &mut types.Table, pk: u8, px: u32, py: u32) -> u32 {
+    if pk == 1 { return sigs.scalar_ty(tab, px); }
+    if pk == 2 {
+        let l = sigs.scalar_ty(tab, px);
+        return tab.key(types.TK_VECTOR, l, py);
+    }
+    return tab.key(types.TK_MASK, px, py);
 }
 
 // Whether type ty has the built-in `==` a pattern tests: ints, floats, `bool`, `char`, raw

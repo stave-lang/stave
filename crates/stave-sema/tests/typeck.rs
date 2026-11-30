@@ -214,6 +214,32 @@ fn failed_step_in_a_value_path_is_only_e0101() {
     assert_eq!(codes, ["E0101"; 11], "{d:?}");
 }
 
+/// A pattern path step after a scalar, vector, or mask type is looked up as in an expression: a
+/// name the type lacks is E0208 at the step (never a body that fails without a diagnostic); a
+/// built-in the type has, or a type with no step, is no pattern (E0201).
+#[test]
+fn pattern_step_after_a_built_in_type_has_a_diagnostic() {
+    let (p, tc) = mem("fn main() -> i32 {\n\
+         \x20   let x: u32 = 0;\n\
+         \x20   let v: f32x4 = f32x4.splat(0.0);\n\
+         \x20   let o: Option<u32> = Option.Some(1u32);\n\
+         \x20   match x { u32.X => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.X(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.X.{ a } => { return 1; } _ => { return 0; } }\n\
+         \x20   match v { f32x4.X => { return 1; } _ => { return 0; } }\n\
+         \x20   match o { Option.Some(u32.X) => { return 1; } _ => { return 0; } }\n\
+         \x20   let u32.X.{ a } = x;\n\
+         \x20   match v { f32x4.splat(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   return 0;\n\
+         }\n");
+    let d = describe(&p, &tc);
+    let codes: Vec<&str> = tc.all_diagnostics(&p).iter().map(|d| d.code()).collect();
+    let mut want = vec!["E0208"; 6];
+    want.extend(["E0201"; 2]);
+    assert_eq!(codes, want, "{d:?}");
+}
+
 /// Or-pattern diagnostics are located at the alternative: E0302 names the binding and has the
 /// first alternative as related span; E0301 (case `alternative`) has the covering pattern. Only
 /// the first alternative's bindings are locals, with a resolver alias from each later one.
