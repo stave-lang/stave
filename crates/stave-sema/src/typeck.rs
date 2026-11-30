@@ -384,6 +384,9 @@ pub struct Typeck {
     /// [`crate::typedepth::decl_phase`]): the check stopped after the signatures (no impl
     /// checks, no bodies, no call graph), and no walk over types may run on this program.
     pub over_budget: bool,
+    /// The budget passed while the signatures were built: the signature table is cut where the
+    /// count passed (else it passed in the declaration walk, after every signature was built).
+    pub over_in_signatures: bool,
 }
 
 impl Typeck {
@@ -519,13 +522,21 @@ fn check_in_pool(prog: &Program) -> Typeck {
     sb.build_all();
     let mut internal = std::mem::take(&mut sb.internal);
     let (created, over_at) = sb.take_created();
+    let over_in_signatures = over_at.is_some();
     let (mut tys, sigs_table, mut diags) = sb.finish();
     diags.extend(crate::dispatch::arm_names(prog, &brackets));
     // The declarations are measured once, here, before any other walk over the types they
     // reach; the type budget is decided with them: past it nothing after the signatures runs.
     let (decl_diags, decl_state) = crate::typedepth::decl_phase(prog, &sigs_table, &tys, created, over_at);
     let over_budget = decl_state.is_none();
-    diags.extend(decl_diags);
+    if over_budget {
+        // Past the budget the signatures were cut where the count passed, a point that depends
+        // on the order they are built in: none of their diagnostics stays, only the E0902 (the
+        // diagnostics of reading, parsing, and name resolution are the program's, not these).
+        diags = decl_diags;
+    } else {
+        diags.extend(decl_diags);
+    }
     if !over_budget {
         diags.extend(crate::traits::check_impls(prog, &sigs_table, &mut tys, &brackets));
         diags.extend(crate::builtins::check_intrinsics(prog, &sigs_table, &tys, &brackets));
@@ -627,6 +638,7 @@ fn check_in_pool(prog: &Program) -> Typeck {
             error_type: err,
             internal,
             over_budget,
+            over_in_signatures,
         };
     }
     diags.extend(data_total(prog, &sigs_table, &tys));
@@ -703,6 +715,7 @@ fn check_in_pool(prog: &Program) -> Typeck {
         error_type: err,
         internal,
         over_budget,
+        over_in_signatures,
     }
 }
 

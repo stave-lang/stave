@@ -176,12 +176,16 @@ pub fn render(stage: DumpStage, out: &Output, w: &mut dyn Write) -> Result<(), D
     }
 }
 
-/// Whether `stage` is a dump of the signatures or of the types the bodies and kinds reach and
-/// the program is past the type budget (E0902 case `types`): the run stopped after the
-/// signatures, cut where the count passed, and those dumps are not produced (stage-gates.md).
+/// Whether `stage` is a dump the type budget leaves out (E0902 case `types`, stage-gates.md):
+/// past it the run stopped after the signatures, so no `kinds`, `types`, or `mir`; and `sigs`
+/// when the budget passed while the signatures were built (the table is cut where it passed).
 fn over_budget(stage: DumpStage, out: &Output) -> bool {
-    matches!(stage, DumpStage::Sigs | DumpStage::Kinds | DumpStage::Types | DumpStage::Mir)
-        && out.typeck.as_ref().is_some_and(|tc| tc.over_budget)
+    let Some(tc) = out.typeck.as_ref() else { return false };
+    match stage {
+        DumpStage::Sigs => tc.over_in_signatures,
+        DumpStage::Kinds | DumpStage::Types | DumpStage::Mir => tc.over_budget,
+        _ => false,
+    }
 }
 
 /// Renders one dump into a byte vector.
@@ -199,7 +203,8 @@ pub fn emit_text(out: &Output) -> Result<String, DumpError> {
 
 /// Writes `DIR/STAGE.txt` for every stage (the directory is created). `lir.txt`, `ir.txt`, and
 /// `opt.txt` are not written (an old one is removed) when the build has error diagnostics, nor
-/// `sigs.txt`, `kinds.txt`, `types.txt`, and `mir.txt` past the type budget (stage-gates.md).
+/// `kinds.txt`, `types.txt`, and `mir.txt` past the type budget, nor `sigs.txt` when it passed in
+/// the signatures (stage-gates.md).
 pub fn write_dumps(out: &Output, stages: &[DumpStage], dir: &Path) -> Result<(), DumpError> {
     std::fs::create_dir_all(dir).map_err(|e| DumpError::Io(dir.to_path_buf(), e))?;
     for &s in stages {

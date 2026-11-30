@@ -316,11 +316,15 @@ fn main() -> i32 {
     let res = resolve.build(&md, &ds, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
     diag_names.names(&mut d, &rows, &md, &ds, &nm, &set);
     let mut sg = sigs.build(&fl, &md, &ds, &nm, &set, &toks, &cut, &tree, &res);
-    diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &cut);
-    // past the type budget nothing after the signatures runs (no `sigs`, `kinds`, `types`, `mir`
-    // dump)
-    let over = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
-    if !over { diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, &fl, &lx, &set, &toks, &tree); }
+    // past the type budget nothing after the signatures runs (no `kinds`, `types`, `mir` dump;
+    // no `sigs` when it passed in the signatures, cut there), and no diagnostic of the signatures
+    // is reported: only the E0902
+    let past = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
+    let over = past != holds.OVER_NONE;
+    if !over {
+        diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &cut);
+        diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, &fl, &lx, &set, &toks, &tree);
+    }
     // Kinds, then the body checker (it extends the kinds' type table), when every signature's
     // const forms are evaluated. The body checker evaluates const forms of its own, so whether
     // the signatures need one stage1 does not evaluate is read before it runs.
@@ -348,8 +352,10 @@ fn main() -> i32 {
         tc = Option.Some(c);
     }
     // after the body checker: it evaluates const forms too
-    holds.alias_cycles(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree, typing.as_slice());
-    diag_sigs.eval_diags(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &cut);
+    if !over {
+        holds.alias_cycles(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree, typing.as_slice());
+        diag_sigs.eval_diags(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &cut);
+    }
     let ft = diag_out.file_table(&fl, root_dir(cli.root.as_str()).as_str());
     if cli.dump_dir.len() > 0 {
         match io.create_dir_all(cli.dump_dir.as_str()) {
@@ -384,8 +390,8 @@ fn main() -> i32 {
             let code = write_dump(cli.dump_dir.as_str(), "names.txt", out.as_slice());
             if code != EXIT_OK { return code; }
         }
-        // past the type budget the signatures are cut where the count passed: not written
-        if cli.want_sigs && !over {
+        // past the type budget in the signatures they are cut where the count passed: not written
+        if cli.want_sigs && past != holds.OVER_SIGS {
             if !sigs_ok {
                 io.eprint("stage1: sigs.txt not written: a signature needs a const form stage1 does not evaluate\n");
             } else {

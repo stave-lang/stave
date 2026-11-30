@@ -305,11 +305,18 @@ undecided() {
     END { print kept + 0, exc + 0 > cnt }' "$1"
 }
 
-# body_dumps K: DIR/K has the dumps of the signatures and of the walks over types (`sigs`,
-# `kinds`, `types`, `mir`) exactly when the root is not past the type budget (E0902 `types`: the
-# run stops after the signatures, cut where the count passed).
+# body_dumps K: DIR/K has the dumps of the walks over types (`kinds`, `types`, `mir`) exactly when
+# the root is not past the type budget (E0902 `types`: the run stops after the signatures), and
+# `sigs` when it is under the budget. Past it, `sigs` is written when the budget passed in the
+# declaration walk (the table is whole) and not when it passed in the signatures (cut there):
+# both compilers must agree (`has_sigs`), and a written one is compared.
+has_sigs() {
+  if [ -f "$d/$1/sigs.txt" ]; then echo 1; else echo 0; fi
+}
+
 body_dumps() {
-  for f in sigs kinds types mir; do
+  if [ "$over" = 0 ] && [ ! -f "$d/$1/sigs.txt" ]; then return 1; fi
+  for f in kinds types mir; do
     if [ "$over" = 1 ]; then
       [ ! -f "$d/$1/$f.txt" ] || return 1
     else
@@ -352,7 +359,9 @@ if [ "${1:-}" = "--one" ]; then
     echo "DIFF names $root $* (first: $(cmp "$d/0/names.txt" "$d/1/names.txt" 2>&1 | head -1))"
   elif ! body_dumps 1; then
     echo "FAIL stage1 sigs, kinds, types, mir written past the type budget or missing before it: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
-  elif [ "$over" = 0 ] && ! cmp -s "$d/0/sigs.txt" "$d/1/sigs.txt"; then
+  elif [ "$(has_sigs 0)" != "$(has_sigs 1)" ]; then
+    echo "DIFF sigs written by one compiler only: $root $*"
+  elif [ -f "$d/0/sigs.txt" ] && ! cmp -s "$d/0/sigs.txt" "$d/1/sigs.txt"; then
     echo "DIFF sigs $root $* (first: $(cmp "$d/0/sigs.txt" "$d/1/sigs.txt" 2>&1 | head -1))"
   elif [ "$over" = 0 ] && ! cmp -s "$d/0/kinds.txt" "$d/1/kinds.txt"; then
     echo "DIFF kinds $root $* (first: $(cmp "$d/0/kinds.txt" "$d/1/kinds.txt" 2>&1 | head -1))"
@@ -368,7 +377,7 @@ if [ "${1:-}" = "--one" ]; then
     if [ "$over" = 1 ]; then
       echo "0 0 0" > "$d/types.count"
       echo "0 0 0 0 0" > "$d/mir.count"
-      sigs="0 0"
+      sigs="$( [ -f "$d/0/sigs.txt" ] && wc -l < "$d/0/sigs.txt" || echo 0) 0"
     else
       sigs="$(wc -l < "$d/0/sigs.txt") $(wc -l < "$d/0/kinds.txt")"
     fi

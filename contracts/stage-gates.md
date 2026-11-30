@@ -54,10 +54,13 @@ names them.
   in such a range and counts them; every other E0502 line of either compiler is compared. The
   count is a ratchet, moved only down: at most `E0502_UNDECIDED_MAX` such lines over the corpus.
 - A program past the type budget (E0902 case `types`) stops after its signatures, in both
-  compilers: `sigs`, `kinds`, `types`, and `mir` are not written (an old file is removed): the
-  walks over the types the declarations reach are what the budget bounds, and the signatures
-  are cut where the count passed, a point each compiler reaches in its own order of building
-  them; `diags` is.
+  compilers: `kinds`, `types`, and `mir` are not written (an old file is removed), since their
+  walks over the types the declarations reach are what the budget bounds. `sigs` is written when
+  the budget passed in the declaration walk, after every signature was built, and not when it
+  passed while the signatures were built: that table is cut where the count passed, a point each
+  compiler reaches in its own order. `diags` holds the E0902 and the diagnostics of the phases
+  before signature building (reading, lexing, parsing, manifests, modules, declarations, name
+  resolution); no signature diagnostic, since which ones a cut table yields depends on that order.
 - `ast` `KIND`: the grammar rule name of the node. A node of a pass-through rule (the expression
   levels `Expr` .. `Postfix`, grammar.ebnf header) with exactly one child node and no token of its
   own does not exist: its child takes its place, in `N` numbering and in every other dump.

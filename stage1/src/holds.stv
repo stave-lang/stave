@@ -602,20 +602,26 @@ fn report_over(d: &mut diag.Diags, ds: &decls.Decls, md: &modules.Modules, nm: &
     d.end(f, s, z);
 }
 
-// True when the program is past the type budget (E0902 case `types`, reported here): nothing
-// after the signatures is checked, and no walk over the types the declarations reach runs.
-pub fn holds_itself(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
+// Past the type budget (E0902 case `types`, reported here): OVER_SIGS when it passed while the
+// signatures were built (the table is cut there), OVER_WALK when it passed in this walk, after
+// every signature was built; OVER_NONE under it. Past it nothing after the signatures is
+// checked, and no walk over the types the declarations reach runs.
+pub const OVER_NONE: u8 = 0;
+pub const OVER_SIGS: u8 = 1;
+pub const OVER_WALK: u8 = 2;
+
+pub fn holds_itself(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> u8 {
     // past the budget in the signatures: the declaration is the one the recount in stage0's
     // order of building them finds (this compiler builds them in another order)
     if sg.cx.tab.cnt_over {
         let at = over_at(sg, ds, md, nm, lx, set, t, cut, tree);
         report_over(d, ds, md, nm, lx, set, t, if at == NONE then sg.cx.tab.cnt_at else at);
-        return true;
+        return OVER_SIGS;
     }
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     let over = holds_in(d, &mut tab, sg, ds, md, nm, lx, set, t, tree);
     sg.cx.tab = tab;
-    return over;
+    return if over then OVER_WALK else OVER_NONE;
 }
 
 fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) -> bool {
