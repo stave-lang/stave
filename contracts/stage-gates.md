@@ -53,6 +53,9 @@ names them.
   place text it does not give. The gate leaves out stage0's E0502 lines whose primary span starts
   in such a range and counts them; every other E0502 line of either compiler is compared. The
   count is a ratchet, moved only down: at most `E0502_UNDECIDED_MAX` such lines over the corpus.
+- A program past the type budget (E0902 case `types`) stops after its signatures, in both
+  compilers: `kinds`, `types`, and `mir` are not written (an old file is removed), since their
+  walks over the types the declarations reach are what the budget bounds; `sigs` and `diags` are.
 - `ast` `KIND`: the grammar rule name of the node. A node of a pass-through rule (the expression
   levels `Expr` .. `Postfix`, grammar.ebnf header) with exactly one child node and no token of its
   own does not exist: its child takes its place, in `N` numbering and in every other dump.

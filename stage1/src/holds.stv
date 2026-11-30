@@ -22,6 +22,12 @@
 // component is handled once: the cost is linear in the parts graph, plus, per member, the
 // written parts of its declaration's fields.
 //
+// The type budget (E0902 case `types`): the walk counts the types it measures by a frame, over
+// the roots in source order; at the first declaration whose roots take it past MAX_DECL_TYPES,
+// or an alias whose target alone built more by substitution (`sigs`), it reports once and stops,
+// and nothing after the signatures runs. The count after a declaration is the size of the union
+// of what it and those before reach, so the declaration is stage0's whatever the walk's order.
+//
 // Alias cycles (case `alias`), as stage0 meets them while it builds signatures on demand: every
 // decl in decl order is built (an explicit stack of actions stands for stage0's recursion), a
 // signature lowering what it writes in source order (a fn type's return before its params). A
@@ -94,6 +100,10 @@ struct Walk {
     kids: vec.Vec<u32>,
     // the components with a cycle as they close, members in preorder
     comps: ragged.Ragged<u32>,
+    // the types measured by a frame so far; a type past MAX_DECL_TYPES got none, and the walk
+    // is over
+    framed: u32,
+    over: bool,
 }
 
 fn new_walk() -> Walk {
@@ -120,6 +130,8 @@ fn new_walk() -> Walk {
         parts: vec.Vec::<u32>.new(),
         kids: vec.Vec::<u32>.new(),
         comps: ragged.Ragged::<u32>.new(),
+        framed: 0,
+        over: false,
     };
 }
 
@@ -171,6 +183,11 @@ fn enter(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layou
         w.met = true;
         return h;
     }
+    if w.over || w.framed == sigs.MAX_DECL_TYPES {
+        w.over = true;
+        return h;
+    }
+    w.framed = w.framed + 1;
     w.active.as_mut_slice()[i] = true;
     let outer = w.met;
     w.met = false;
@@ -293,6 +310,10 @@ fn measure(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut lay
 fn check_root(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, r: u32) {
     w.queue.push(r);
     while w.queue.len() > 0 {
+        if w.over {
+            w.queue.clear();
+            return;
+        }
         let u = w.queue.as_slice()[w.queue.len() - 1];
         w.queue.truncate(w.queue.len() - 1);
         w.grow(tab.len());
@@ -329,7 +350,7 @@ fn parsed(ds: &decls.Decls, tree: &ast.Ast, d: usize) -> bool {
 }
 
 // The roots of the walk, in the order of their spans (module docs).
-fn roots(tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast) -> vec.Vec<u32> {
+fn roots(tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast, of: &mut vec.Vec<u32>) -> vec.Vec<u32> {
     let mut keys = vec.Vec::<u64>.new();
     let mut ids = vec.Vec::<u32>.new();
     for d in 0..ds.decls() {
@@ -359,6 +380,9 @@ fn roots(tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, ds: &decls.D
             }
         } else {
             out.push(sg.cx.ty.as_slice()[du]);
+        }
+        while of.len() < out.len() {
+            of.push(d);
         }
     }
     return out;
@@ -571,24 +595,47 @@ fn field_span(ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &sour
 
 // E0423 for every struct or enum cycle (module docs). The type table grows (own types, fields
 // after substitution) and is put back.
-pub fn holds_itself(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+// True when the program is past the type budget (E0902 case `types`, reported here): nothing
+// after the signatures is checked, and no walk over the types the declarations reach runs.
+pub fn holds_itself(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) -> bool {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
-    holds_in(d, &mut tab, sg, ds, md, nm, lx, set, t, tree);
+    let over = holds_in(d, &mut tab, sg, ds, md, nm, lx, set, t, tree);
     sg.cx.tab = tab;
+    return over;
 }
 
-fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) -> bool {
     let nopend = col.filled(ds.decls(), false);
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
     let mut pa = layout.Parts.new();
-    let rs = roots(tab, sg, &sh, ds, md, tree);
+    let mut of = vec.Vec::<u32>.new();
+    let rs = roots(tab, sg, &sh, ds, md, tree, &mut of);
+    let mut over = col.filled(ds.decls(), false);
+    for j in 0..sg.over.len() {
+        over.as_mut_slice()[sg.over.as_slice()[j] as usize] = true;
+    }
     let mut w = new_walk();
+    // The type budget, over the declarations in source order: the count after one is the size of
+    // the union of what it and those before reach, whatever the order inside one, so the
+    // declaration past it is stage0's. Reported once; the walk stops there.
     for j in 0..rs.len() {
         let r = rs.as_slice()[j];
-        if kinds.real(r) { check_root(&mut w, tab, &sh, &mut pa, r); }
+        let dj = of.as_slice()[j];
+        if !over.as_slice()[dj as usize] {
+            if !kinds.real(r) { continue; }
+            check_root(&mut w, tab, &sh, &mut pa, r);
+            if !w.over { continue; }
+        }
+        let (f, s, z) = decls.span(ds, md, lx, set, t, dj);
+        let mut path = vec.Vec::<u8>.new();
+        diag_kinds.decl_path(&mut path, ds, md, nm, dj);
+        d.begin(902, "types");
+        d.arg("generic", path.as_slice());
+        d.end(f, s, z);
+        return true;
     }
     let nc = w.comps.rows();
-    if nc == 0 { return; }
+    if nc == 0 { return false; }
     let n = tab.len();
     let mut sub = col.filled(n, NONE);
     let mut pos = col.filled(n, NONE);
@@ -701,6 +748,7 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
             pos.as_mut_slice()[ms[k] as usize] = NONE;
         }
     }
+    return false;
 }
 
 // Actions of the signature walk (module docs), run last pushed first; each holds three words.

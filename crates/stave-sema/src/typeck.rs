@@ -380,6 +380,10 @@ pub struct Typeck {
     pub error_type: TypeId,
     /// Internal errors of the checker (const evaluation): the compilation stops with the first.
     pub internal: Vec<String>,
+    /// The declarations reach more types than the budget (E0902 case `types`,
+    /// [`crate::typedepth::over_budget`]): the check stopped after the signatures (no impl
+    /// checks, no bodies, no call graph), and no walk over types may run on this program.
+    pub over_budget: bool,
 }
 
 impl Typeck {
@@ -515,10 +519,17 @@ fn check_in_pool(prog: &Program) -> Typeck {
     sb.build_all();
     let mut internal = std::mem::take(&mut sb.internal);
     let (mut tys, sigs_table, mut diags) = sb.finish();
-    diags.extend(crate::traits::check_impls(prog, &sigs_table, &mut tys, &brackets));
-    diags.extend(crate::builtins::check_intrinsics(prog, &sigs_table, &tys, &brackets));
-    diags.extend(crate::ffi::check(prog, &sigs_table, &tys));
-    diags.extend(crate::dispatch::check_dispatches(prog, &sigs_table, &mut tys, &brackets));
+    // The type budget is decided once, here, before any walk over the types the declarations
+    // reach: past it nothing after the signatures runs.
+    let over = crate::typedepth::over_budget(prog, &sigs_table, &tys);
+    let over_budget = over.is_some();
+    diags.extend(over);
+    if !over_budget {
+        diags.extend(crate::traits::check_impls(prog, &sigs_table, &mut tys, &brackets));
+        diags.extend(crate::builtins::check_intrinsics(prog, &sigs_table, &tys, &brackets));
+        diags.extend(crate::ffi::check(prog, &sigs_table, &tys));
+        diags.extend(crate::dispatch::check_dispatches(prog, &sigs_table, &mut tys, &brackets));
+    }
     let t_sigs = t0.elapsed();
 
     // Bodies.
@@ -546,6 +557,9 @@ fn check_in_pool(prog: &Program) -> Typeck {
             _ => continue,
         };
         jobs.push(Job { decl, item: d.item, node: d.node, kind });
+    }
+    if over_budget {
+        jobs.clear();
     }
     sigs_table.queries.arm(tys.len());
     let w = World { prog, sigs: &sigs_table };
@@ -592,6 +606,27 @@ fn check_in_pool(prog: &Program) -> Typeck {
     remap_sigs(&mut sigs_table, &map_sig);
     // the table was renumbered: answers about the old ids are gone
     sigs_table.queries.arm(tys.len());
+    if over_budget {
+        return Typeck {
+            types: tys,
+            sigs: sigs_table,
+            bodies,
+            instances: Vec::new(),
+            call_graph: CallGraph { truncated: true, ..CallGraph::default() },
+            inst_features: rustc_hash::FxHashMap::default(),
+            glue_features: rustc_hash::FxHashMap::default(),
+            diagnostics: stave_diag::canonical_order(diags, &prog.source_map),
+            timings: TypeckTimings {
+                sigs: t_sigs,
+                bodies: t_bodies,
+                canon: t2.elapsed(),
+                graph: Duration::ZERO,
+            },
+            error_type: err,
+            internal,
+            over_budget,
+        };
+    }
     diags.extend(data_total(prog, &sigs_table, &tys));
     let gated = crate::inherit::gate_bodies(prog, &sigs_table, &tys, &bodies, &brackets);
     diags.extend(gated.diagnostics);
@@ -654,6 +689,7 @@ fn check_in_pool(prog: &Program) -> Typeck {
         timings: TypeckTimings { sigs: t_sigs, bodies: t_bodies, canon: t_canon, graph: t_graph },
         error_type: err,
         internal,
+        over_budget,
     }
 }
 

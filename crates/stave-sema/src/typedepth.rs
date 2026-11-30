@@ -52,6 +52,10 @@ use crate::types::{ConstArg, GArg, Interner, Overlay, TypeId, TypeKind, TypeTabl
 /// type structure in the checker, lowering, layout, and the IR.
 pub const MAX_TYPE_DEPTH: u32 = stave_ir::types::MAX_TYPE_DEPTH as u32;
 
+/// The most distinct types the declarations of a program may reach (E0902 case `types`,
+/// [`over_budget`]).
+pub const MAX_DECL_TYPES: u32 = 1 << 20;
+
 struct Walk<'a, 'g> {
     cx: Overlay<'g>,
     sigs: &'a Sigs,
@@ -86,6 +90,13 @@ struct Walk<'a, 'g> {
     components: Vec<(Vec<TypeId>, Option<Span>)>,
     /// The place being measured (a declaration, a body node, a call site).
     site: Option<Span>,
+    /// The types measured by a [`Measure`] frame so far (the error type not counted), and the
+    /// most there may be ([`over_budget`]; none: no limit).
+    framed: u32,
+    budget: Option<u32>,
+    /// A frame past `budget` was refused: every measure since ends without parts and
+    /// [`Walk::check`] stops.
+    over: bool,
 }
 
 /// One type of [`Walk::depth`] whose parts are being measured.
@@ -134,6 +145,9 @@ impl<'a, 'g> Walk<'a, 'g> {
             next_index: 0,
             components: Vec::new(),
             site: None,
+            framed: 0,
+            budget: None,
+            over: false,
         }
     }
 
@@ -200,8 +214,16 @@ impl<'a, 'g> Walk<'a, 'g> {
                 let fields: Vec<TypeId> =
                     adt.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty)).collect();
                 let mut out = Vec::with_capacity(fields.len());
+                // the arguments' heights are their term heights, measured once per type
+                let heights: Vec<Option<u32>> = args
+                    .iter()
+                    .map(|a| match a {
+                        GArg::Type(x) => Some(self.term(*x).0),
+                        GArg::Const(_) => None,
+                    })
+                    .collect();
                 for f in fields {
-                    if crate::types::subst_height(&self.cx, f, &args) > MAX_TYPE_DEPTH {
+                    if crate::types::subst_height_of(&self.cx, f, &heights) > MAX_TYPE_DEPTH {
                         self.tall_part = true;
                     } else {
                         out.push(self.cx.subst(f, &args, None));
@@ -268,6 +290,10 @@ impl<'a, 'g> Walk<'a, 'g> {
         }
         if !self.active.insert(t) {
             self.met_cycle = true;
+            return Ok(k);
+        }
+        if self.past_budget(t) {
+            self.active.remove(&t);
             return Ok(k);
         }
         let outer_met = std::mem::take(&mut self.met_cycle);
@@ -347,6 +373,23 @@ impl<'a, 'g> Walk<'a, 'g> {
         }
     }
 
+    /// Whether `t`, about to get a frame, is one past the budget (then the walk is over).
+    fn past_budget(&mut self, t: TypeId) -> bool {
+        let Some(max) = self.budget else { return false };
+        if self.over {
+            return true;
+        }
+        if matches!(self.cx.kind(t), TypeKind::Error) {
+            return false;
+        }
+        if self.framed == max {
+            self.over = true;
+            return true;
+        }
+        self.framed += 1;
+        false
+    }
+
     /// Measures `t` and everything it reaches, from the place `at`. True if it reaches a type
     /// too deep whose parts and components are not, and no earlier check found that type.
     fn check(&mut self, t: TypeId, at: Span) -> bool {
@@ -354,6 +397,10 @@ impl<'a, 'g> Walk<'a, 'g> {
         let before = self.causes.len();
         self.queue.push(t);
         while let Some(u) = self.queue.pop() {
+            if self.over {
+                self.queue.clear();
+                break;
+            }
             if !self.seen.insert(u) {
                 continue;
             }
@@ -595,21 +642,11 @@ fn holds_itself(prog: &Program, sigs: &Sigs, w: &mut Walk<'_, '_>) -> Vec<Diagno
     out
 }
 
-/// E0005 case `type` and E0423 diagnostics (module docs). `bodies` sorted by decl.
-pub(crate) fn check(
-    prog: &Program,
-    sigs: &Sigs,
-    table: &TypeTable,
-    bodies: &[TypedBody],
-    graph: &CallGraph,
-    brackets: &[Brackets],
-) -> Vec<Diagnostic> {
-    let mut w = Walk::new(graph.types(table), sigs);
-    let mut out = Vec::new();
-    let mut report = |at: Span| out.extend(mk("E0005", Some("type"), &[], at, &[]));
-
-    // Declarations, in source order; one report per declaration. The type of each struct and
-    // enum declaration (its params as args) is its first root.
+/// The roots of the declarations, sorted by span: per declaration of an item that parsed, a
+/// fn's params and return, a struct's or enum's own type (its params as args, used or not) and
+/// field types, an alias target, an impl self type, a const's or static's type; each with its
+/// declaration.
+fn decl_roots(prog: &Program, sigs: &Sigs, cx: &mut Overlay<'_>) -> Vec<(Span, u32, TypeId)> {
     let mut roots: Vec<(Span, u32, TypeId)> = Vec::new();
     for (k, d) in prog.decls.iter().enumerate() {
         if !prog.item(d.item).is_some_and(|it| it.ok) {
@@ -626,14 +663,10 @@ pub(crate) fn check(
                 let args: Box<[GArg]> = (0..a.generics.len() as u32)
                     .zip(&a.generics)
                     .map(|(i, g)| {
-                        if g.is_const {
-                            GArg::Const(ConstArg::Param(i))
-                        } else {
-                            GArg::Type(w.cx.mk_param(i))
-                        }
+                        if g.is_const { GArg::Const(ConstArg::Param(i)) } else { GArg::Type(cx.mk_param(i)) }
                     })
                     .collect();
-                let own = w.cx.intern(TypeKind::Adt { def: DeclId(k), args });
+                let own = cx.intern(TypeKind::Adt { def: DeclId(k), args });
                 roots.push((d.name_span, k, own));
                 roots.extend(a.variants.iter().flat_map(|v| v.fields.iter().map(|f| (f.span, k, f.ty))));
             }
@@ -644,6 +677,52 @@ pub(crate) fn check(
         }
     }
     roots.sort();
+    roots
+}
+
+/// E0902 case `types`: the distinct types the declarations reach, counted over the roots of
+/// [`decl_roots`] in source order (the types the depth walk measures: a root, the parts it holds
+/// by value with fields after substitution, the components of each, as [`check`] walks them),
+/// number more than [`MAX_DECL_TYPES`], or an alias's target alone built more by substitution
+/// ([`Sigs::alias_over`]). Reported once, at the first declaration past it; the walk stops there.
+/// The count after a declaration is the size of the union of what it and those before reach,
+/// whatever order a walk takes inside one, so the declaration does not depend on that order.
+pub(crate) fn over_budget(prog: &Program, sigs: &Sigs, table: &TypeTable) -> Option<Diagnostic> {
+    let mut w = Walk::new(Overlay::new(table), sigs);
+    w.budget = Some(MAX_DECL_TYPES);
+    let roots = decl_roots(prog, sigs, &mut w.cx);
+    for (at, k, t) in roots {
+        if sigs.alias_over.binary_search(&DeclId(k)).is_err() {
+            if t.is_none() {
+                continue;
+            }
+            w.check(t, at);
+            if !w.over {
+                continue;
+            }
+        }
+        let decl = prog.decl(DeclId(k))?;
+        let generic = prog.decl_path(DeclId(k));
+        return mk("E0902", Some("types"), &[("generic", &generic)], decl.name_span, &[]);
+    }
+    None
+}
+
+/// E0005 case `type` and E0423 diagnostics (module docs). `bodies` sorted by decl.
+pub(crate) fn check(
+    prog: &Program,
+    sigs: &Sigs,
+    table: &TypeTable,
+    bodies: &[TypedBody],
+    graph: &CallGraph,
+    brackets: &[Brackets],
+) -> Vec<Diagnostic> {
+    let mut w = Walk::new(graph.types(table), sigs);
+    let mut out = Vec::new();
+    let mut report = |at: Span| out.extend(mk("E0005", Some("type"), &[], at, &[]));
+
+    // Declarations, in source order; one report per declaration.
+    let roots = decl_roots(prog, sigs, &mut w.cx);
     let mut reported: FxHashSet<u32> = FxHashSet::default();
     for (at, k, t) in roots {
         if !t.is_none() && !reported.contains(&k) && w.check(t, at) {

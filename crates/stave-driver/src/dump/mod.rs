@@ -143,6 +143,9 @@ impl std::error::Error for DumpError {}
 /// Renders one dump into `w`.
 pub fn render(stage: DumpStage, out: &Output, w: &mut dyn Write) -> Result<(), DumpError> {
     let io = |e| DumpError::Io(PathBuf::from(stage.file_name()), e);
+    if over_budget(stage, out) {
+        return Err(DumpError::NotRun(stage));
+    }
     match stage {
         DumpStage::Tokens => per_file(out, w, tokens::file).map_err(io),
         DumpStage::Items => per_file(out, w, items::file).map_err(io),
@@ -173,6 +176,14 @@ pub fn render(stage: DumpStage, out: &Output, w: &mut dyn Write) -> Result<(), D
     }
 }
 
+/// Whether `stage` is a dump of the types the bodies and kinds reach and the program is past the
+/// type budget (E0902 case `types`): the run stopped after the signatures, and those dumps are
+/// not produced (stage-gates.md).
+fn over_budget(stage: DumpStage, out: &Output) -> bool {
+    matches!(stage, DumpStage::Kinds | DumpStage::Types | DumpStage::Mir)
+        && out.typeck.as_ref().is_some_and(|tc| tc.over_budget)
+}
+
 /// Renders one dump into a byte vector.
 pub fn render_to_vec(stage: DumpStage, out: &Output) -> Result<Vec<u8>, DumpError> {
     let mut v = Vec::new();
@@ -187,13 +198,15 @@ pub fn emit_text(out: &Output) -> Result<String, DumpError> {
 }
 
 /// Writes `DIR/STAGE.txt` for every stage (the directory is created). `lir.txt`, `ir.txt`, and
-/// `opt.txt` are not written (an old one is removed) when the build has error diagnostics
-/// (stage-gates.md).
+/// `opt.txt` are not written (an old one is removed) when the build has error diagnostics, nor
+/// `kinds.txt`, `types.txt`, and `mir.txt` past the type budget (stage-gates.md).
 pub fn write_dumps(out: &Output, stages: &[DumpStage], dir: &Path) -> Result<(), DumpError> {
     std::fs::create_dir_all(dir).map_err(|e| DumpError::Io(dir.to_path_buf(), e))?;
     for &s in stages {
         let path = dir.join(s.file_name());
-        if matches!(s, DumpStage::Lir | DumpStage::Ir | DumpStage::Opt) && out.has_errors() {
+        if (matches!(s, DumpStage::Lir | DumpStage::Ir | DumpStage::Opt) && out.has_errors())
+            || over_budget(s, out)
+        {
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(DumpError::Io(path, e)),
                 _ => continue,

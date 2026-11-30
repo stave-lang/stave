@@ -54,6 +54,11 @@ pub const SF_UNSAFE: u16 = 16;
 pub const SF_VARIADIC: u16 = 32;
 pub const SF_BUILT: u16 = 64;
 
+// The most distinct types the declarations of a program may reach (E0902 case `types`): counted
+// by `holds` over the declarations in source order, and per alias target over the types its
+// alias substitutions build.
+pub const MAX_DECL_TYPES: u32 = 1048576;
+
 const K_TYPE: u8 = node_kinds.KIND_TYPE;
 const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
 const K_TYPE_BASE: u8 = node_kinds.KIND_TYPE_BASE;
@@ -424,6 +429,9 @@ pub struct Sigs {
     pub b_trait: vec.Vec<u32>,
     pub b_args: ragged.Ragged<u32>,
     pub rows: Rows,
+    // the aliases whose target's substitutions built more than MAX_DECL_TYPES distinct types
+    // (their target is the error type)
+    pub over: vec.Vec<u32>,
 }
 
 // The lowering's stacks: frames (op, row, x, y), the types and generic arguments made.
@@ -449,11 +457,57 @@ pub struct Lw {
     ta_hi: vec.Vec<u32>,
     ta_count: vec.Vec<u32>,
     ta_given: vec.Vec<u32>,
+    // while an alias target is lowered: the epoch of its count (0: not counting), the distinct
+    // types its alias substitutions built (per type, the epoch that counted it), whether they
+    // number more than MAX_DECL_TYPES; the epoch the next count takes
+    bud_epoch: u32,
+    bud_n: u32,
+    bud_over: bool,
+    bud_mark: vec.Vec<u32>,
+    bud_out: vec.Vec<u32>,
+    bud_next: u32,
 }
 
 impl Lw {
     pub fn new() -> Lw {
-        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new() };
+        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), bud_epoch: 0, bud_n: 0, bud_over: false, bud_mark: vec.Vec::<u32>.new(), bud_out: vec.Vec::<u32>.new(), bud_next: 1 };
+    }
+
+    // Starts counting the types the alias substitutions of an alias target build.
+    fn count_begin(&mut self) {
+        self.bud_epoch = self.bud_next;
+        self.bud_next = self.bud_next + 1;
+        self.bud_n = 0;
+        self.bud_over = false;
+    }
+
+    // Ends the count: whether the alias target is past the budget.
+    fn count_end(&mut self) -> bool {
+        self.bud_epoch = 0;
+        return self.bud_over;
+    }
+
+    // Alias target `target` with `args`, counted while an alias target is lowered: past the
+    // budget it and every later substitution of that target is the error type.
+    fn subst_alias(&mut self, tab: &mut types.Table, target: u32, args: &[u32]) -> u32 {
+        if self.bud_epoch == 0 { return tab.subst(target, args); }
+        if self.bud_over { return ERR; }
+        self.bud_out.clear();
+        let r = tab.subst_into(target, args, &mut self.bud_out);
+        while self.bud_mark.len() < tab.len() {
+            self.bud_mark.push(0);
+        }
+        for k in 0..self.bud_out.len() {
+            let x = self.bud_out.as_slice()[k];
+            if x == ERR || self.bud_mark.as_slice()[x as usize] == self.bud_epoch { continue; }
+            self.bud_mark.as_mut_slice()[x as usize] = self.bud_epoch;
+            self.bud_n = self.bud_n + 1;
+        }
+        if self.bud_n > MAX_DECL_TYPES {
+            self.bud_over = true;
+            return ERR;
+        }
+        return r;
     }
 
     fn frame(&mut self, op: u8, row: usize, x: u32, y: u32) {
@@ -1156,7 +1210,7 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
         }
         let mut args = vec.Vec::<u32>.new();
         args.extend_from_slice(lw.tmp.as_slice());
-        let r = cx.tab.subst(target, args.as_slice());
+        let r = lw.subst_alias(&mut cx.tab, target, args.as_slice());
         let never = r != ERR && cx.tab.tag_of(r) == types.TK_NEVER;
         lw.vals.push(if never && !at_ret then ERR else r);
         return;
@@ -1819,6 +1873,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         b_trait: vec.Vec::<u32>.new(),
         b_args: ragged.Ragged::<u32>.new(),
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new() },
+        over: vec.Vec::<u32>.new(),
     };
     let mut lw = Lw.new();
     // 1. generic params
@@ -2209,7 +2264,12 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
     let tn = child(tree, base, g, K_TYPE);
     if k == decls.DK_TYPE_ALIAS {
         let sc = scope_of(&sg.cx, ds, d, NONE);
-        let ty = if tn == NONE then ERR else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, tn as usize, true, sc);
+        lw.count_begin();
+        let mut ty = if tn == NONE then ERR else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, tn as usize, true, sc);
+        if lw.count_end() {
+            ty = ERR;
+            sg.over.push(d);
+        }
         sg.cx.ty.as_mut_slice()[du] = ty;
         sg.cx.ready.as_mut_slice()[du] = true;
         return true;

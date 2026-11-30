@@ -34,6 +34,10 @@ pub fn dump_kinds(prog: &Program, tc: &Typeck) -> String {
 }
 
 fn dump_kinds_here(prog: &Program, tc: &Typeck) -> String {
+    // past the type budget no walk over types runs (the driver writes no `kinds` dump)
+    if tc.over_budget {
+        return String::new();
+    }
     let table = TypeRank::of(prog, tc);
     let sigs = &tc.sigs;
     let w = World { prog, sigs };

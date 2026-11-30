@@ -496,11 +496,28 @@ fn any_component<I: Interner + ?Sized>(cx: &I, t: TypeId, hit: impl Fn(&TypeKind
 /// trees, which need no set).
 const TREE_WALK: usize = 64;
 
+/// [`Interner::subst`] of `t` by type and const args `args` (no `Self`), and into `out` the
+/// result of every component of `t` (its distinct ones once each, `t` included): the types the
+/// substitution built or met.
+pub(crate) fn subst_each<I: Interner + ?Sized>(
+    cx: &mut I,
+    t: TypeId,
+    args: &[GArg],
+    out: &mut Vec<TypeId>,
+) -> TypeId {
+    if args.is_empty() {
+        return t;
+    }
+    let mut memo: FxHashMap<TypeId, TypeId> = FxHashMap::default();
+    let r = subst_rec(cx, t, args, None, &mut memo, 0);
+    out.extend(memo.into_values());
+    r
+}
+
 /// Height of `t` with `Param(i)` replaced by type arg `args[i]`, without building it: a type
 /// without components is 1, every other type one more than its highest component (type
 /// arguments of an ADT included, fields not). Explicit stack, so any height fits.
 pub(crate) fn subst_height<I: Interner + ?Sized>(cx: &I, t: TypeId, args: &[GArg]) -> u32 {
-    let mut memo: FxHashMap<TypeId, u32> = FxHashMap::default();
     let arg_heights: Vec<Option<u32>> = args
         .iter()
         .map(|a| match a {
@@ -508,6 +525,12 @@ pub(crate) fn subst_height<I: Interner + ?Sized>(cx: &I, t: TypeId, args: &[GArg
             GArg::Const(_) => None,
         })
         .collect();
+    subst_height_of(cx, t, &arg_heights)
+}
+
+/// [`subst_height`] with the height of each type argument given (`None` for a const one).
+pub(crate) fn subst_height_of<I: Interner + ?Sized>(cx: &I, t: TypeId, arg_heights: &[Option<u32>]) -> u32 {
+    let mut memo: FxHashMap<TypeId, u32> = FxHashMap::default();
     let mut stack = vec![(t, false)];
     let mut kids = Vec::new();
     while let Some((u, expanded)) = stack.pop() {

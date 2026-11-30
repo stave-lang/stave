@@ -345,8 +345,22 @@ impl Table {
     // holds the error type or is taller than `MAX_HEIGHT`.
     pub fn subst(&mut self, ty: u32, args: &[u32]) -> u32 {
         if args.len() == 0 || ty == ERR { return ty; }
-        // memo over the type's components, by postorder with an explicit stack
         let mut memo = new_memo();
+        return self.subst_memo(ty, args, &mut memo);
+    }
+
+    // `subst`, and into `out` the result of every component of ty (its distinct ones once each,
+    // ty included): the types the substitution built or met.
+    pub fn subst_into(&mut self, ty: u32, args: &[u32], out: &mut vec.Vec<u32>) -> u32 {
+        if args.len() == 0 || ty == ERR { return ty; }
+        let mut memo = new_memo();
+        let r = self.subst_memo(ty, args, &mut memo);
+        out.extend_from_slice(memo.vs.as_slice());
+        return r;
+    }
+
+    fn subst_memo(&mut self, ty: u32, args: &[u32], memo: &mut Memo) -> u32 {
+        // memo over the type's components, by postorder with an explicit stack
         let mut stack = vec.Vec::<u32>.new();
         let mut done = vec.Vec::<bool>.new();
         stack.push(ty);

@@ -5381,7 +5381,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0902",
         severity: Severity::Error,
         area: "generics",
-        rule: "instantiation depth limit (64) exceeded: an instance of a generic fn or method, reached from a non-generic fn through calls, would be the 65th instance of that generic on its own instantiation chain (polymorphic recursion such as `f::<[T; 1]>(..)` inside `f<T>`); at the call that requests it, once per generic. Case `graph`: the program's call graph (calls, fn values, drop glue) exceeds its limit (256 instances of one generic on one chain, such as a `Drop` impl of `W<T>` that drops a `W<Option<T>>`, or 2,097,152 nodes); at the fn whose body requests the first instance left out, once; the program is rejected",
+        rule: "instantiation depth limit (64) exceeded: an instance of a generic fn or method, reached from a non-generic fn through calls, would be the 65th instance of that generic on its own instantiation chain (polymorphic recursion such as `f::<[T; 1]>(..)` inside `f<T>`); at the call that requests it, once per generic. Case `graph`: the program's call graph (calls, fn values, drop glue) exceeds its limit (256 instances of one generic on one chain, such as a `Drop` impl of `W<T>` that drops a `W<Option<T>>`, or 2,097,152 nodes); at the fn whose body requests the first instance left out, once; the program is rejected. Case `types`: the declarations reach more than 1,048,576 distinct types (counted over the declarations in source order: what the type-depth walk measures from their signatures, fields after substitution, alias targets, impl self types, and const and static types; an alias whose target's substitutions alone build more is past it too), such as `struct Y<T> { a: *const Y<(T, u8)>, b: *const Y<(T, u16)> }`; at the first declaration past it, once; the program is rejected after its signatures",
         retired: false,
         located: true,
         holes: &[
@@ -5409,6 +5409,19 @@ pub(super) static ENTRIES: &[Entry] = &[
                 ],
                 fix: Some(FixTemplate {
                     description: "stop the recursive instantiation of `{generic}` through calls, fn values, or drops: its type arguments must not grow on each level",
+                    applicability: Applicability::Placeholder,
+                    edits: &[],
+                }),
+                help: None,
+            },
+            Shape {
+                case: "types",
+                message: "type instance limit exceeded at `{generic}`",
+                labels: &[
+                    LabelTemplate { at: "primary", text: "the types reached from here number more than 1,048,576" },
+                ],
+                fix: Some(FixTemplate {
+                    description: "make the types `{generic}` reaches converge: its fields, through pointers too, must not reach instances whose type arguments keep growing or branching",
                     applicability: Applicability::Placeholder,
                     edits: &[],
                 }),

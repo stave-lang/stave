@@ -317,8 +317,9 @@ fn main() -> i32 {
     diag_names.names(&mut d, &rows, &md, &ds, &nm, &set);
     let mut sg = sigs.build(&fl, &md, &ds, &nm, &set, &toks, &cut, &tree, &res);
     diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &cut);
-    holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
-    diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, &fl, &lx, &set, &toks, &tree);
+    // past the type budget nothing after the signatures runs (no `kinds`, `types`, `mir` dump)
+    let over = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
+    if !over { diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, &fl, &lx, &set, &toks, &tree); }
     // Kinds, then the body checker (it extends the kinds' type table), when every signature's
     // const forms are evaluated. The body checker evaluates const forms of its own, so whether
     // the signatures need one stage1 does not evaluate is read before it runs.
@@ -329,7 +330,7 @@ fn main() -> i32 {
     // the bytes and alignment of each type `kinds` laid out, for the call graph
     let mut sizes = vec.Vec::<u64>.new();
     let mut aligns = vec.Vec::<u64>.new();
-    if sigs_ok {
+    if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, &fl, &md, &nm, order.as_slice());
         diag_kinds.const_drops(&mut d, &k, order.as_slice(), &sg, &ds, &nm, &lx, &set, &toks, &tree);

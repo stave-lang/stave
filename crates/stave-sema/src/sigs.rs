@@ -11,7 +11,7 @@
 //! Generic parameters are numbered flat: the container's (impl or trait) first, then the fn's own
 //! (`GenericRef.level` 1), so `Param(i)` indexes [`FnSig::generics`].
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use stave_diag::{Diagnostic, Span};
 use stave_ir::Known;
 use stave_syntax::{NodeKind, Term};
@@ -355,6 +355,10 @@ pub struct Sigs {
     pub markers_closed: bool,
     /// Final trait query answers of the current checking run ([`crate::traits::QueryCache`]).
     pub queries: crate::traits::QueryCache,
+    /// The aliases whose target's substitutions built more distinct types than
+    /// [`crate::typedepth::MAX_DECL_TYPES`] (their target is the error type), by decl id: each is
+    /// past the type budget (E0902 case `types`, [`crate::typedepth::over_budget`]).
+    pub alias_over: Vec<DeclId>,
 }
 
 impl Sigs {
@@ -492,6 +496,10 @@ pub(crate) trait LowerHost: Interner {
     /// The declared type of const generic param `idx` (flat index) in scope; `None` for a host
     /// that reports nothing (a const arg is then not type-checked).
     fn const_param_ty(&self, idx: u32) -> Option<TypeId>;
+    /// Alias target `target` with the alias's arguments `args`.
+    fn subst_alias(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
+        self.subst(target, args, None)
+    }
     /// A written fixed vector or mask type `ty` of `bits` bits at `span` (E0702, crate::gates).
     fn vector_width(&mut self, _span: Span, _ty: &str, _bits: u32) {}
     /// Signature type `t` written at `span`, of a fn or fn type with features `features` (E0703,
@@ -731,7 +739,7 @@ fn lower_base<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32, ret_pos: bool) -
                         too_deep(h, &icx, n);
                         return h.error_ty();
                     }
-                    let t = h.subst(target, &args, None);
+                    let t = h.subst_alias(target, &args);
                     if !ret_pos && t == h.fixed_ty(ids::NEVER) {
                         e0209(h, &icx, n);
                         return h.error_ty();
@@ -1186,6 +1194,20 @@ pub(crate) struct SigBuilder<'p> {
     wide: Vec<Span>,
     /// The program's entry points (E0709), found at the first fn with `needs`.
     entries: Option<crate::mono::Entries>,
+    /// While an alias target is lowered: the distinct types its alias substitutions built. None
+    /// elsewhere, also inside a signature, generics list, or const-expr lowered on demand from
+    /// it (each counts for its own declaration, whatever the order signatures are built in).
+    alias_count: Option<AliasCount>,
+    /// [`Sigs::alias_over`].
+    alias_over: Vec<DeclId>,
+}
+
+/// The distinct types the alias substitutions of one alias target built, and whether they
+/// number more than [`crate::typedepth::MAX_DECL_TYPES`].
+#[derive(Default)]
+struct AliasCount {
+    built: FxHashSet<TypeId>,
+    over: bool,
 }
 
 impl Interner for SigBuilder<'_> {
@@ -1237,7 +1259,28 @@ impl<'p> LowerHost for SigBuilder<'p> {
     }
 
     fn const_u64(&mut self, env: &TyEnv<'_>, n: u32, ty: TypeId) -> ConstArg {
-        consteval::eval_u64(self, env, n, ty)
+        let count = self.alias_count.take();
+        let v = consteval::eval_u64(self, env, n, ty);
+        self.alias_count = count;
+        v
+    }
+
+    fn subst_alias(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
+        let Some(c) = &self.alias_count else { return self.subst(target, args, None) };
+        if c.over {
+            return ids::ERROR;
+        }
+        let mut built = Vec::new();
+        let t = crate::types::subst_each(self, target, args, &mut built);
+        let err = self.error_ty();
+        let Some(c) = &mut self.alias_count else { return t };
+        c.built.extend(built.into_iter().filter(|&x| x != err));
+        if c.built.len() > crate::typedepth::MAX_DECL_TYPES as usize {
+            c.over = true;
+            c.built = FxHashSet::default();
+            return ids::ERROR;
+        }
+        t
     }
 
     fn report(&mut self, d: Option<Diagnostic>) {
@@ -1299,6 +1342,8 @@ impl<'p> SigBuilder<'p> {
             ungated: false,
             wide: Vec::new(),
             entries: None,
+            alias_count: None,
+            alias_over: Vec::new(),
         };
         b.find_lang_items();
         b
@@ -1359,7 +1404,9 @@ impl<'p> SigBuilder<'p> {
     }
 
     pub fn finish(self) -> (TypeTable, Sigs, Vec<Diagnostic>) {
-        let mut s = Sigs { decls: self.sigs, lang: self.lang, ..Default::default() };
+        let mut alias_over = self.alias_over;
+        alias_over.sort();
+        let mut s = Sigs { decls: self.sigs, lang: self.lang, alias_over, ..Default::default() };
         for (k, sig) in s.decls.iter().enumerate() {
             if let DeclSig::Impl(i) = sig {
                 let d = DeclId(k as u32);
@@ -1432,7 +1479,9 @@ impl<'p> SigBuilder<'p> {
         {
             // bounds are lowered with no view env (their params are not this scope's)
             let saved = std::mem::take(&mut self.cur_generics);
+            let count = self.alias_count.take();
             let own = self.lower_generics(&icx, g, n_parent, self_ty, impl_self, &out);
+            self.alias_count = count;
             self.cur_generics = saved;
             out.extend(own);
         }
@@ -1606,6 +1655,7 @@ impl<'p> SigBuilder<'p> {
         };
         let saved = std::mem::replace(&mut self.cur_generics, env);
         let saved_scope = self.bound_scope.take();
+        let saved_count = self.alias_count.take();
         let start = self.tys.refusals();
         let sig = match decl.kind {
             DeclKind::Fn | DeclKind::Method | DeclKind::TraitMethod => self.build_fn(d),
@@ -1622,6 +1672,7 @@ impl<'p> SigBuilder<'p> {
         }
         self.cur_generics = saved;
         self.bound_scope = saved_scope;
+        self.alias_count = saved_count;
         self.sigs[d.idx()] = sig;
         self.state[d.idx()] = State::Done;
     }
@@ -2059,10 +2110,16 @@ impl<'p> SigBuilder<'p> {
         let env = TyEnv { icx, n_parent: 0, self_ty: None };
         // `type A = never;` is allowed (the alias is checked where it is used).
         self.alias_stack.push(d);
-        let target = match icx.child(decl.node, NodeKind::Type) {
+        self.alias_count = Some(AliasCount::default());
+        let mut target = match icx.child(decl.node, NodeKind::Type) {
             Some(t) => lower_type(self, &env, t, true),
             None => ids::ERROR,
         };
+        // past the type budget: no later walk meets the types it would have built
+        if self.alias_count.take().is_some_and(|c| c.over) {
+            self.alias_over.push(d);
+            target = ids::ERROR;
+        }
         self.alias_stack.pop();
         DeclSig::Alias(AliasDef { generics, target })
     }
