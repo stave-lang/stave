@@ -1,0 +1,62 @@
+//~ CHECK-ONLY
+// Code no path reaches still calls what it names: a call there is a call-graph edge, inline or
+// in a closure or `spawn` body there, so the callee's effects reach the fn (allocation and
+// waiting too), and a `spawn` there has its own effects. A live closure that traps makes the fn
+// that calls it trap.
+import std.thread;
+import std.vec;
+
+fn boom(xs: &[u32], i: usize) -> u32 {
+    return xs[i];
+}
+
+fn grow(v: &mut vec.Vec<u32>, x: u32) {
+    v.push(x);
+}
+
+fn wait() -> u32 {
+    let (a, b) = thread.join(fn() -> u32 { return 1u32; }, fn() -> u32 { return 2u32; });
+    return a +% b;
+}
+
+fn live(xs: &[u32], i: usize) -> u32 without(trap) { //~ ERROR E1401
+    let g = fn(j: usize) -> u32 { return xs[j]; };
+    return g(i);
+}
+
+fn dead_call(xs: &[u32], i: usize) -> u32 without(trap) { //~ ERROR E1401
+    return 0;
+    return boom(xs, i);
+}
+
+fn dead_closure_call(xs: &[u32], i: usize) -> u32 without(trap) { //~ ERROR E1401
+    return 0;
+    let g = fn(j: usize) -> u32 { return boom(xs, j); };
+    return g(i);
+}
+
+fn dead_alloc(v: &mut vec.Vec<u32>, x: u32) -> u32 without(alloc) { //~ ERROR E1401
+    return x;
+    let g = fn(y: u32) -> u32 {
+        grow(v, y);
+        return y;
+    };
+    return g(x);
+}
+
+fn dead_block(a: u32) -> u32 without(block) { //~ ERROR E1401
+    return a;
+    let g = fn() -> u32 { return wait(); };
+    return g();
+}
+
+fn dead_spawn(a: u32) -> u32 without(trap) { //~ ERROR E1401
+    let mut t: u32 = 0;
+    return a;
+    scope {
+        spawn { t = a; }
+    }
+    return t;
+}
+
+fn main() {}

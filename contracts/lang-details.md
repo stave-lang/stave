@@ -92,6 +92,13 @@ unsized is E0911 `instance-layout` at the generic fn.
   binding counts as held after the `if`: a lower-rank lock taken there is E1405).
 - Any other condition is computed at run time and both arms are code, even where its value is
   known: `const OFF: bool = false; if OFF { return xs[i]; }` in a `without(trap)` fn is E1401.
+- Code no path reaches (after a `return`, `break`, `continue`, a panic, or a call of a `-> never`
+  fn) is no dead arm: a call, `unsafe(..)`, `scope`, or `spawn` in it counts as it does anywhere
+  (a call is a call-graph edge, a `spawn` has its `trap`), but no other op in it can trap (no
+  build emits it). A closure or `spawn` body there is such code:
+  `return 0; let g = fn(j: usize) -> u32 { return xs[j]; }; return g(i);` is accepted in a
+  `without(trap)` fn, and the same with `boom(xs, j)` in the body, where `boom` can trap, is
+  E1401, as `return 0; return boom(xs, i);` is.
 
 ## §1 Method lookup
 

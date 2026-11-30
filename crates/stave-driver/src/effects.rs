@@ -26,7 +26,8 @@ use rayon::prelude::*;
 use stave_diag::{Diagnostic, Span};
 use stave_ir::bounds::{CallFinding, Clause, Finding};
 use stave_ir::traps;
-use stave_ir::{FuncId, Module};
+use stave_ir::{FuncId, InstanceId, Module};
+use stave_sema::callgraph::NodeKind;
 use stave_sema::effects::{self, EffectSets, NodeIr};
 use stave_sema::{Program, Typeck};
 
@@ -114,9 +115,10 @@ pub struct NodeIrs {
     pub ir: Vec<NodeIr>,
     /// Functions lowered.
     pub funcs: usize,
-    /// Nodes of the set with a body that no lowered function maps back to (none is expected);
-    /// each traps at its name, so the answer stays sound.
-    pub unmapped: Vec<u32>,
+    /// Closure and `spawn` body nodes of the set in code their lowered instance never reaches:
+    /// they have no function and no IR facts. Any other node of the set with a body that no
+    /// function maps back to is an internal error.
+    pub unreached: Vec<u32>,
     /// The diagnostics of the contract checks the removal step proved or refuted, and of the
     /// calls it refuted.
     pub contracts: Vec<Diagnostic>,
@@ -188,18 +190,46 @@ pub fn node_ir(
     }
     proved.sort_unstable();
     proved.dedup();
-    let mut unmapped = Vec::new();
+    let internal = |what: &str, n: u32| Failure::Internal {
+        stage: Stage::Lower,
+        message: format!("{what} `{}`", g.source_names(prog, tc, &[n]).swap_remove(0)),
+    };
+    // A lowered closure body (`@<rank>.<k>`; not an unchecked entry `@<rank>.u`) maps to a
+    // closure node of its instance's nodes. One that maps to none while its instance maps would
+    // leave that node looking unreached below.
+    let mut instance_node: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for (f, func) in m.funcs.iter().enumerate() {
+        if let &[rank] = func.instance.0.as_slice()
+            && let Some(&n) = nodes_of(FuncId(f as u32)).first()
+        {
+            instance_node.insert(rank, n);
+        }
+    }
+    for (f, func) in m.funcs.iter().enumerate() {
+        if let &[rank, k] = func.instance.0.as_slice()
+            && k != InstanceId::UNCHECKED_ENTRY
+            && let Some(&n) = instance_node.get(&rank)
+            && nodes_of(FuncId(f as u32)).is_empty()
+        {
+            return Err(internal("a lowered closure body maps to no closure node of", n));
+        }
+    }
+    // A closure or `spawn` body in code its lowered instance never reaches has no function: no
+    // instruction of it traps, as none written there in place does, and its calls stay edges of
+    // the graph, as a call written there does.
+    let mut unreached = Vec::new();
     for &n in nodes {
-        let has_body = match &g.nodes[n as usize].kind {
-            stave_sema::callgraph::NodeKind::Fn { body, .. } => *body,
-            stave_sema::callgraph::NodeKind::Closure { .. } => true,
-            stave_sema::callgraph::NodeKind::Table { .. } | stave_sema::callgraph::NodeKind::Glue { .. } => {
-                false
+        if covered[n as usize] {
+            continue;
+        }
+        match &g.nodes[n as usize].kind {
+            NodeKind::Fn { body: false, .. } | NodeKind::Table { .. } | NodeKind::Glue { .. } => {}
+            NodeKind::Closure { parent, .. } if covered.get(*parent as usize) == Some(&true) => {
+                unreached.push(n);
             }
-        };
-        if has_body && !covered[n as usize] {
-            out[n as usize].trap = Some(g.nodes[n as usize].span);
-            unmapped.push(n);
+            NodeKind::Fn { .. } | NodeKind::Closure { .. } => {
+                return Err(internal("no lowered function for", n));
+            }
         }
     }
     let mut contracts = Vec::new();
@@ -253,7 +283,7 @@ pub fn node_ir(
             .map_err(|e| Failure::Internal { stage: Stage::Lower, message: e.to_string() })?;
         contracts.push(d);
     }
-    Ok(NodeIrs { ir: out, funcs: m.funcs.len(), unmapped, contracts, proved })
+    Ok(NodeIrs { ir: out, funcs: m.funcs.len(), unreached, contracts, proved })
 }
 
 /// The fns with a `requires` that fails whenever it is reached (E0215): no call of them can pass.

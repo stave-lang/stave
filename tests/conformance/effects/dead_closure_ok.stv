@@ -1,0 +1,52 @@
+//~ CHECK-ONLY
+// A closure or `spawn` body in code no path reaches (after `return`, `break`, or a `-> never`
+// call) is code no build emits: no op in it traps, as none written there in place does. A
+// closure in the dead arm of a constant condition is its own code, and nothing reaches it.
+fn halt() -> never {
+    loop { }
+}
+
+fn after_return(xs: &[u32], i: usize) -> u32 without(trap) {
+    return 0;
+    let g = fn(j: usize) -> u32 { return xs[j]; };
+    return g(i);
+}
+
+fn after_break(n: u32) -> u32 without(trap) {
+    let mut i: u32 = 0;
+    while i < n {
+        i = i +% 1;
+        break;
+        let g = fn(k: u32) -> u32 { return k * 3; };
+        i = g(i);
+    }
+    return i;
+}
+
+fn after_never(c: bool, a: u32) -> u32 without(trap) {
+    if c {
+        halt();
+        let g = fn(x: u32) -> u32 { return x + 1; };
+        return g(a);
+    }
+    return a;
+}
+
+fn nested(a: u32) -> u32 without(trap) {
+    let f = fn(x: u32) -> u32 {
+        return x;
+        let g = fn(y: u32) -> u32 { return y + 2; };
+        return g(x);
+    };
+    return f(a);
+}
+
+fn const_arm(xs: &[u32], i: usize) -> u32 without(trap) {
+    if false {
+        let g = fn(j: usize) -> u32 { return xs[j]; };
+        return g(i);
+    }
+    return 0;
+}
+
+fn main() {}
