@@ -376,6 +376,20 @@ test fn failed_generic_arguments_bind_the_error_type() {
     debug.assert(test_kit.has(t, " -\n"), "a result that holds the param bound to the error type is of it");
 }
 
+test fn methods_through_types_and_variant_receivers() {
+    let (d, _, ty) = run("struct S { v: u32 }\nimpl S {\n    fn get(&self) -> u32 { return self.v; }\n}\nenum F { A(u32), B }\nimpl F {\n    fn me(&self) -> u32 { return 1; }\n}\nfn f() -> u32 {\n    let m: fn(&S) -> u32 = S.get;\n    let k = F.B.me();\n    return k;\n}\nfn main() {}\n");
+    debug.assert(d.len() == 0, "no error");
+    debug.assert(decided(ty.as_slice()), "a method named through its type is a fn value, a unit variant is a receiver");
+    debug.assert(test_kit.has(ty.as_slice(), " fntype t"), "the method's fn type");
+}
+
+test fn calls_around_errors_are_typed() {
+    let (_, _, ty) = run("fn g(x: Nope) -> u32 { return 0; }\nfn h(x: u32) -> Nope { return x; }\nfn f(a: i32x4, n: u32) -> u32 {\n    let v = g(n);\n    let w = h(n);\n    let q = a.div_const::<7>(3);\n    fence_stream::<u8>();\n    return v;\n}\nfn main() {}\n");
+    let t = ty.as_slice();
+    debug.assert(decided(t), "a call whose parameter is of the error type has its return type, one whose return type is of it is of it");
+    debug.assert(test_kit.has(t, " -\n"), "a call of the error type, a built-in given generic arguments it does not take");
+}
+
 // A const `B` of n `!`s before `true`, its value in a repeat count: the dump of the program.
 fn negations(n: u32) -> vec.Vec<u8> {
     let mut s = string.String.from_str("const B: bool = ");
