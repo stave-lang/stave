@@ -17,6 +17,7 @@ import test_kit;
 import typeck;
 import std.debug;
 import std.mem;
+import std.string;
 import std.vec;
 
 const NONE: u32 = callgraph.NONE;
@@ -269,6 +270,19 @@ test fn part_chains() {
     debug.assert(s.g.whole && s.count(1411) == 1, "a short chain of parts: decided");
     let u = run(GENERIC_TYPE);
     debug.assert(!u.g.whole && u.g.why == callgraph.W_GENERIC && u.d.len() == 0, "a user generic type: no answer for the program");
+}
+
+test fn long_unmarked_cycle() {
+    let n: u32 = 100000;
+    let mut s = string.String.new();
+    for k in 0..n {
+        let j = (k + 1) % n;
+        let line = f"fn f{k}(n: u32) \{ if n == 0 \{ return; \} f{j}(n - 1); \}\n";
+        s.push_str(line.as_str());
+    }
+    s.push_str("fn main() { f0(3); }\n");
+    let r = run(s.as_str());
+    debug.assert(r.count(1402) == 1, "a cycle of 100000 unmarked fns: one E1402, its other fns ordered by path in n log n");
 }
 
 // A graph of n nodes: a path 0 -> 1 -> .. -> n - 1, and n - 1 -> 0 when closed.

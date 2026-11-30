@@ -240,42 +240,21 @@ fn unmarked_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, ds
     if um.len() == 0 { return; }
     let nb = names.as_slice();
     let eb = ends.as_slice();
-    // the start: the smallest path, once
-    let mut best: usize = 0;
-    let mut tie = false;
-    for k in 1..um.len() {
-        let o = text.cmp(name_at(nb, eb, k), name_at(nb, eb, best));
-        if o < 0 {
-            best = k;
-            tie = false;
-        } else if o == 0 {
-            tie = true;
-        }
+    // the unmarked fns by path: the start first, then the other unmarked fns; two with one path
+    // have no fixed order
+    let order = text.sorted(um.len(), fn(a: u32, b: u32) -> bool {
+        return text.cmp(name_at(nb, eb, a as usize), name_at(nb, eb, b as usize)) < 0;
+    });
+    let os = order.as_slice();
+    for k in 1..os.len() {
+        if text.eq(name_at(nb, eb, os[k - 1] as usize), name_at(nb, eb, os[k] as usize)) { return; }
     }
-    if tie { return; }
+    let best = os[0] as usize;
     let start = um.as_slice()[best];
     let path = unique_cycle(g, cx.comp.as_slice(), start);
     if path.len() == 0 { return; }
     let who = name_at(nb, eb, best);
-    // the other unmarked fns with another path, by path; two with one path: no fixed order
-    let mut others = vec.Vec::<u32>.new();
-    for k in 0..um.len() {
-        if k == best || text.eq(name_at(nb, eb, k), who) { continue; }
-        let mut at = others.len();
-        let mut same = false;
-        for j in 0..others.len() {
-            let o = text.cmp(name_at(nb, eb, k), name_at(nb, eb, others.as_slice()[j] as usize));
-            if o == 0 { same = true; }
-            if o < 0 && at == others.len() { at = j; }
-        }
-        if same { return; }
-        others.push(k as% u32);
-        let mut i = others.len() - 1;
-        while i > at {
-            others.swap(i, i - 1);
-            i = i - 1;
-        }
-    }
+    let others = &os[1..os.len()];
     buf.clear();
     let pl = path.len();
     for k in 0..pl + 1 {
@@ -294,7 +273,7 @@ fn unmarked_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, ds
         d.role("call", f, a, z);
     }
     for j in 0..others.len() {
-        let v = um.as_slice()[others.as_slice()[j] as usize];
+        let v = um.as_slice()[others[j] as usize];
         let (f, a, z) = decls.span(ds, md, lx, set, t, g.decl.as_slice()[v as usize]);
         d.role("unmarked", f, a, z);
     }
