@@ -390,12 +390,13 @@ impl tc_rows.Typeck {
             // from the call
             if ga != NONE {
                 // `Tr.m::<A>`: its own written arguments are checked as stage0's turbofish checks
-                // them (their count, then each as the param it is for); the call is not decided
+                // them (their count, then each as the param it is for); the call is not decided,
+                // unless their count is wrong: they then count as not written
                 if self.targs_fit(tree, ga, own_count(sg, target)) {
                     let mut out = vec.Vec::<u32>.new();
                     let _ = sigs.lower_gargs(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, ga, target, self.sc, &mut out);
+                    return;
                 }
-                return;
             }
             if prev != S_TRAIT { return; }
             let b = self.binds.len();
@@ -648,16 +649,25 @@ impl tc_rows.Typeck {
                             return false;
                         }
                         self.set_chain(r, S_ERR, UNK);
-                        if m != NONE && b != NONE && !tc_builtins.is_builtin(m) {
+                        if m != NONE && !tc_builtins.is_builtin(m) {
+                            // another count than the method's own params is E0201 `type-args`
+                            // and counts as not written: the own bindings stay unbound
+                            let fit = self.targs_fit(tree, c, own_count(sg, m));
                             // a method's own generic arguments, after its impl's in the row
                             let np = self.call_n(sg, ds, m) - own_count(sg, m);
-                            if self.own_targs(sg, ds, nm, set, t, cut, tree, m, c, b as usize + np) {
-                                self.binds.push(inst);
-                                // a trait method through a param has its target at the `(`
-                                let x = if inst == SELF_VAR then NONE else self.method_fact(sg, r, seg, NONE, m, inst, b);
-                                self.set_chain(r, S_METH, m);
-                                self.blo.as_mut_slice()[r] = b;
-                                self.fx.call.as_mut_slice()[r] = x;
+                            if b != NONE && (!fit || self.own_targs(sg, ds, nm, set, t, cut, tree, m, c, b as usize + np)) {
+                                if inst == SELF_VAR {
+                                    // a method named through a param: its row ends with `Self`,
+                                    // and the call has its target at the `(`, as `Tr.m`
+                                    self.set_chain(r, S_TCALL, m);
+                                    self.blo.as_mut_slice()[r] = b;
+                                } else {
+                                    self.binds.push(inst);
+                                    let x = self.method_fact(sg, r, seg, NONE, m, inst, b);
+                                    self.set_chain(r, S_METH, m);
+                                    self.blo.as_mut_slice()[r] = b;
+                                    self.fx.call.as_mut_slice()[r] = x;
+                                }
                             }
                         }
                     } else {
@@ -1239,31 +1249,37 @@ impl tc_rows.Typeck {
         } else {
             let u = self.use_off(sg, r, segs[0]);
             if u == NONE {
-                // no decl, local, or generic param takes the head: a built-in fn is no name a
-                // hole may hold (E0006 over the hole, as below)
-                if ds.builtin_fn(syms.as_slice()[0], self.module == self.soa_mod) {
+                // no decl, local, or generic param takes the head: a built-in type is no value
+                // (E0201 as below), a built-in fn is no name a hole may hold (E0006 over the
+                // hole, as below)
+                if ds.is_prim.as_slice()[syms.as_slice()[0] as usize] {
+                    self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
+                } else if ds.builtin_fn(syms.as_slice()[0], self.module == self.soa_mod) {
                     self.report(6, 0, r as% u32, segs[0] - 1, segs[2 * n - 1] + 1, NONE);
                 }
                 return h;
             }
             self.set_chain(r, S_ERR, UNK);
             self.path_state(sg, ds, nm, set, t, cut, tree, r, u as usize, NONE, true, NONE);
-            while k < n && self.chain.as_slice()[r] != S_VAL {
+            let mut alias = names_alias(sg, ds, u);
+            while k < n && self.chain.as_slice()[r] != S_VAL && !alias {
                 let u2 = self.use_off(sg, r, segs[2 * k]);
                 if u2 == NONE { break; }
                 self.path_state(sg, ds, nm, set, t, cut, tree, r, u2 as usize, NONE, false, NONE);
+                alias = names_alias(sg, ds, u2);
                 k = k + 1;
             }
             let st = self.chain.as_slice()[r];
-            if st == S_NOVAL {
-                let _ = self.err();
+            // A hole names a local, a const generic param, or a const or static (through
+            // modules); a module, type (an alias too) or trait is not a value: E0201 case
+            // `not-value` at the f-string. Any other path (a variant, a fn, a method, a built-in)
+            // is no name a hole may hold: E0006 over the hole, braces included, with its bytes in
+            // a and b.
+            if alias || st == S_NOVAL || st == S_ADT || st == S_TYPE || st == S_TRAIT {
+                self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
                 return h;
             }
-            // A hole names a local, a const generic param, or a const or static (through
-            // modules); a module, type or trait is not a value (stage0's E0201). Any other path
-            // (a variant, a fn, a method, a built-in) is no name a hole may hold: E0006 over the
-            // hole, braces included, with its bytes in a and b.
-            if st != S_VAL && st != S_ERR && st != S_ADT && st != S_TYPE && st != S_TRAIT {
+            if st != S_VAL && st != S_ERR {
                 self.report(6, 0, r as% u32, segs[0] - 1, segs[2 * n - 1] + 1, NONE);
             }
             if st != S_VAL { return h; }
@@ -2076,6 +2092,12 @@ fn param_why(tree: &ast.Ast, ds: &decls.Decls, d: u32, i: usize) -> u32 {
         k = k + 1;
     }
     return NONE;
+}
+
+// Whether use row u names a type alias.
+fn names_alias(sg: &sigs.Sigs, ds: &decls.Decls, u: u32) -> bool {
+    let uses = &sg.cx.uses;
+    return uses.tag.as_slice()[u as usize] == resolve.TAG_DECL && ds.kind.as_slice()[uses.target.as_slice()[u as usize] as usize] == decls.DK_TYPE_ALIAS;
 }
 
 // A type with its references peeled.

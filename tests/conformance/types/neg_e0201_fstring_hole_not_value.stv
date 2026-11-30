@@ -1,0 +1,44 @@
+//~ CHECK-ONLY
+// An f-string hole that names a module, a type (a primitive, a struct, an enum, an alias), or a
+// variant through an alias is not a value: E0201 `not-value` at the f-string.
+import std.io;
+
+enum Dir { Up, Down }
+
+type Way = Dir;
+
+type Count = u32;
+
+struct S {}
+
+fn module() {
+    io.print(f"{io}\n"); //~ ERROR E0201
+}
+
+fn struct_type() {
+    io.print(f"{S}\n"); //~ ERROR E0201
+}
+
+fn enum_type() {
+    io.print(f"{Dir}\n"); //~ ERROR E0201
+}
+
+fn primitive() {
+    io.print(f"{u32}\n"); //~ ERROR E0201
+}
+
+fn alias() {
+    io.print(f"{Count}\n"); //~ ERROR E0201
+}
+
+fn alias_variant() {
+    io.print(f"{Way.Up}\n"); //~ ERROR E0201
+}
+
+fn two(n: u32) {
+    io.print(f"{n} {io} {S}\n"); //~ ERROR E0201
+}
+
+fn main() -> i32 {
+    return 0;
+}

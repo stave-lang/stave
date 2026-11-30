@@ -314,6 +314,26 @@ test fn fstring_holes_name_values_only() {
     debug.assert(test_kit.has(ms.as_slice(), "f-string hole `{Dir.Up}` is not a name or field path\n"), "the hole's text in the message");
 }
 
+const HOLE_TYPES: &str = "import std.string;\nenum E { Up }\ntype W = E;\ntype C = u32;\nstruct S {}\nfn run(n: u32) {\n    let a = f\"{string}\";\n    let b = f\"{S}\";\n    let c = f\"{u32}\";\n    let e = f\"{C}\";\n    let g = f\"{W.Up}\";\n    let h = f\"{E}\";\n    let i = f\"{n}\";\n}\n";
+
+// A hole that names a module, a type (a built-in one and an alias too), or a variant through an
+// alias is E0201 `not-value` at the whole f-string, as stage0 reports it.
+test fn fstring_holes_are_no_types() {
+    let (o, sg, tc) = check(HOLE_TYPES);
+    let mut d = diag.Diags.new();
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(d.len() == 6, "one E0201 per hole that names no value, none for `{n}`");
+    let strs = ["f\"{string}\"", "f\"{S}\"", "f\"{u32}\"", "f\"{C}\"", "f\"{W.Up}\"", "f\"{E}\""];
+    for j in 0..strs.len() {
+        let at = o.at(0, strs[j], 0);
+        let mut found = false;
+        for i in 0..d.len() {
+            if d.code.as_slice()[i] == 201 && d.start.as_slice()[i] == at && d.size.as_slice()[i] as usize == strs[j].len() { found = true; }
+        }
+        debug.assert(found, "E0201 at the f-string");
+    }
+}
+
 const PATS: &str = "enum Sh { A(u32), B(u32), C }\nfn m(s: Sh, r: &Sh) -> u32 {\n    let (a, mut b) = (1u32, 2u32);\n    match s {\n        Sh.A(x) | Sh.B(x) => { b = x; }\n        Sh.C => {}\n    }\n    match r {\n        Sh.A(y) => { return *y; }\n        _ => {}\n    }\n    return a + b;\n}\n";
 
 test fn modes_and_alternatives() {
