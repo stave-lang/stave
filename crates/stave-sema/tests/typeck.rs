@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use stave_sema::itemcx::{Brackets, EndMemo, ItemCx};
 use stave_sema::types::Interner;
 use stave_sema::{Config, Fs, Program, Target, TypeKind, Typeck};
 
@@ -1292,4 +1293,69 @@ fn fstring_holes_name_values_only() {
         errs.iter().any(|d| d.message() == "f-string hole `{Dir.Up}` is not a name or field path"),
         "{errs:#?}"
     );
+}
+
+/// The prefix operator `op` nested `depth` deep over `inner`.
+fn unary_chain(depth: usize, op: &str, inner: &str) -> String {
+    format!("{}{inner}", op.repeat(depth))
+}
+
+/// A memoized end token is `end_tok`'s answer for every node, whatever order the nodes are asked
+/// in, so a span built from it is `node_span`.
+#[test]
+fn memoized_node_ends_are_the_end_tokens() {
+    let flag = unary_chain(40, "!", "b");
+    let num = unary_chain(40, "- ", "n");
+    let parens = format!("{}b{}", "(".repeat(40), ")".repeat(40));
+    let post = format!("s{}", ".m()".repeat(40));
+    let fields = "t";
+    let src = format!(
+        "struct T {{ x: bool }}\n\
+         struct S {{ v: u32 }}\n\
+         impl S {{ fn m(&self) -> &S {{ return self; }} }}\n\
+         fn unary(b: bool) -> bool {{ return {flag}; }}\n\
+         fn numeric(n: i32) -> i32 {{ return {num}; }}\n\
+         fn parens(b: bool) -> bool {{ return {parens}; }}\n\
+         fn postfix(s: &S) -> &S {{ return {post}; }}\n\
+         fn mixed(b: bool, s: &S, t: &T, n: i32) -> bool {{\n\
+         let c = {parens} && !(- {num} < {num}) && !{fields}.x;\n\
+         let r: [u32; 3] = [1, 2, 3];\n\
+         let f = fn(x: u32) -> u32 {{ return x + {post}.v; }};\n\
+         match - (- n) {{ 0 => {{ return !{flag}; }} _ => {{ return c; }} }}\n\
+         }}\n\
+         fn main() -> i32 {{ return 0; }}\n"
+    );
+    let (p, tc) = mem(&src);
+    let d = describe(&p, &tc);
+    assert!(d.is_empty(), "{}", d.join("\n"));
+    let mut items: Vec<u32> = tc.bodies.iter().map(|b| b.item.0).collect();
+    items.sort_unstable();
+    items.dedup();
+    assert!(items.len() > 50, "{} items", items.len());
+    let mut nodes = 0;
+    for i in items {
+        let id = stave_sema::ItemId(i);
+        let it = p.item(id).expect("item");
+        let f = p.file(it.file).expect("file");
+        let info = &f.parsed.items[it.index as usize];
+        let br = Brackets::new(&f.parsed.tokens, info.start, info.end);
+        let icx = ItemCx::new(&p, id, &br).expect("icx");
+        let len = icx.ast.len();
+        // innermost first, outermost first, and a stride that mixes the two
+        let order: [Vec<u32>; 3] = [
+            (0..len as u32).collect(),
+            (0..len as u32).rev().collect(),
+            (0..len as u32).map(|k| (k * 7 + 3) % len as u32).collect(),
+        ];
+        for (w, ns) in order.iter().enumerate() {
+            let mut memo = EndMemo::new(0, len);
+            for &n in ns {
+                assert_eq!(memo.end(&icx, n), icx.end_tok(n), "item {i} node {n} order {w}");
+                let span = icx.range_span(icx.a(n), memo.end(&icx, n));
+                assert_eq!(span, icx.node_span(n), "item {i} node {n} order {w}");
+            }
+        }
+        nodes += len;
+    }
+    assert!(nodes > 10_000, "{nodes} nodes");
 }

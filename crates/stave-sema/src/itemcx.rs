@@ -162,6 +162,63 @@ impl DoubleEndedIterator for KidsIter {
 
 impl ExactSizeIterator for KidsIter {}
 
+/// One step of finding a node's end token ([`ItemCx::end_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndStep {
+    /// The end token itself.
+    At(u32),
+    /// The node ends where this child ends.
+    Child(u32),
+}
+
+/// The end tokens of a range of one item's nodes, each found once: a node that ends where its
+/// child ends takes the child's memoized end, so a chain of d such nodes costs d steps in all
+/// instead of d^2 / 2.
+#[derive(Clone, Debug, Default)]
+pub struct EndMemo {
+    lo: u32,
+    /// Per node from `lo`: the end token, or `u32::MAX` before it is found.
+    ends: Vec<u32>,
+}
+
+impl EndMemo {
+    /// A memo for nodes `lo..lo + len`; others are found without memoizing.
+    pub fn new(lo: u32, len: usize) -> EndMemo {
+        EndMemo { lo, ends: vec![u32::MAX; len] }
+    }
+
+    fn slot(&self, n: u32) -> Option<usize> {
+        n.checked_sub(self.lo).map(|i| i as usize).filter(|&i| i < self.ends.len())
+    }
+
+    /// The end token of `n`: [`ItemCx::end_tok`]'s answer.
+    pub fn end(&mut self, icx: &ItemCx, n: u32) -> u32 {
+        let mut chain = Vec::new();
+        let mut at = n;
+        let end = loop {
+            if let Some(e) = self.slot(at).map(|i| self.ends[i]).filter(|&e| e != u32::MAX) {
+                break e;
+            }
+            match icx.end_step(at) {
+                EndStep::At(t) => {
+                    chain.push(at);
+                    break t;
+                }
+                EndStep::Child(c) => {
+                    chain.push(at);
+                    at = c;
+                }
+            }
+        };
+        for m in chain {
+            if let Some(i) = self.slot(m) {
+                self.ends[i] = end;
+            }
+        }
+        end
+    }
+}
+
 /// One item's syntax.
 #[derive(Clone, Copy)]
 pub struct ItemCx<'p> {
@@ -364,97 +421,87 @@ impl<'p> ItemCx<'p> {
     pub fn end_tok(&self, n: u32) -> u32 {
         let mut n = n;
         for _ in 0..1_000_000 {
-            let a = self.a(n);
-            let Some(k) = self.kind(n) else { return a };
-            match k {
-                NodeKind::Primary => return self.primary_end(n),
-                NodeKind::Postfix => return self.postfix_end(n),
-                NodeKind::Type => {
-                    if self.is(a, Term::LBracket) {
-                        return self.close(a);
-                    }
-                    match self.first_child(n) {
-                        Some(c) => n = c,
-                        None => return a,
-                    }
-                }
-                NodeKind::TypeBase => {
-                    let t = self.tk(a);
-                    if t == Term::LParen as u8 {
-                        return self.close(a);
-                    } else if t == Term::KwFn as u8 {
-                        let close = self.close(a + 1);
-                        if let Some(nd) = self.child(n, NodeKind::Without) {
-                            return self.close(self.a(nd) + 1);
-                        }
-                        if let Some(nd) = self.child(n, NodeKind::Needs) {
-                            return self.close(self.a(nd) + 1);
-                        }
-                        if self.is(close + 1, Term::MinusGt) {
-                            match self.last_child(n) {
-                                Some(c) => n = c,
-                                None => return close,
-                            }
-                            continue;
-                        }
-                        return close;
-                    } else if t == Term::Ident as u8 {
-                        let e = self.chain_end(a);
-                        if self.is(e + 1, Term::Lt) {
-                            let (end, _) = self.angle_end(e + 1);
-                            return end.saturating_sub(1);
-                        }
-                        return e;
-                    } else if t == Term::KwSelfType as u8 {
-                        return a;
-                    }
-                    match self.last_child(n) {
-                        Some(c) => n = c,
-                        None => return a,
-                    }
-                }
-                NodeKind::MatchExpr => {
-                    // `match` Expr `{` arms `}`
-                    let scrut = self.first_child(n).unwrap_or(n);
-                    let e = if scrut == n { a } else { self.end_tok(scrut) };
-                    return self.close(e + 1);
-                }
-                NodeKind::Block | NodeKind::StructLit => return self.close(a),
-                NodeKind::GenericArgs => return self.angle_end(a).0.saturating_sub(1),
-                NodeKind::Literal => {
-                    let mut e = a;
-                    if self.is(e, Term::Minus) {
-                        e += 1;
-                    }
-                    return e;
-                }
-                NodeKind::Pattern => {
-                    let t = self.tk(a);
-                    if t == Term::LParen as u8 {
-                        return self.close(a);
-                    }
-                    if t == Term::Ident as u8 {
-                        let e = self.chain_end(a);
-                        if self.is(e + 1, Term::LParen) || self.is(e + 1, Term::DotLBrace) {
-                            return self.close(e + 1);
-                        }
-                        return e;
-                    }
-                    if t == Term::KwMut as u8 {
-                        return a + 1;
-                    }
-                    match self.last_child(n) {
-                        Some(c) => n = c,
-                        None => return a,
-                    }
-                }
-                _ => match self.last_child(n) {
-                    Some(c) => n = c,
-                    None => return a,
-                },
+            match self.end_step(n) {
+                EndStep::At(t) => return t,
+                EndStep::Child(c) => n = c,
             }
         }
         self.a(n)
+    }
+
+    /// Where the end of node `n` is found: in `n`'s own tokens, or at the end of one child. The
+    /// one rule [`ItemCx::end_tok`] and [`EndMemo`] both follow.
+    pub fn end_step(&self, n: u32) -> EndStep {
+        use EndStep::{At, Child};
+        let a = self.a(n);
+        let last = |none: u32| self.last_child(n).map_or(At(none), Child);
+        let Some(k) = self.kind(n) else { return At(a) };
+        match k {
+            NodeKind::Primary => At(self.primary_end(n)),
+            NodeKind::Postfix => At(self.postfix_end(n)),
+            NodeKind::Type => {
+                if self.is(a, Term::LBracket) {
+                    return At(self.close(a));
+                }
+                self.first_child(n).map_or(At(a), Child)
+            }
+            NodeKind::TypeBase => {
+                let t = self.tk(a);
+                if t == Term::LParen as u8 {
+                    At(self.close(a))
+                } else if t == Term::KwFn as u8 {
+                    let close = self.close(a + 1);
+                    if let Some(nd) = self.child(n, NodeKind::Without) {
+                        return At(self.close(self.a(nd) + 1));
+                    }
+                    if let Some(nd) = self.child(n, NodeKind::Needs) {
+                        return At(self.close(self.a(nd) + 1));
+                    }
+                    if self.is(close + 1, Term::MinusGt) {
+                        return last(close);
+                    }
+                    At(close)
+                } else if t == Term::Ident as u8 {
+                    let e = self.chain_end(a);
+                    if self.is(e + 1, Term::Lt) {
+                        let (end, _) = self.angle_end(e + 1);
+                        return At(end.saturating_sub(1));
+                    }
+                    At(e)
+                } else if t == Term::KwSelfType as u8 {
+                    At(a)
+                } else {
+                    last(a)
+                }
+            }
+            NodeKind::MatchExpr => {
+                // `match` Expr `{` arms `}`
+                let scrut = self.first_child(n).unwrap_or(n);
+                let e = if scrut == n { a } else { self.end_tok(scrut) };
+                At(self.close(e + 1))
+            }
+            NodeKind::Block | NodeKind::StructLit => At(self.close(a)),
+            NodeKind::GenericArgs => At(self.angle_end(a).0.saturating_sub(1)),
+            NodeKind::Literal => At(if self.is(a, Term::Minus) { a + 1 } else { a }),
+            NodeKind::Pattern => {
+                let t = self.tk(a);
+                if t == Term::LParen as u8 {
+                    return At(self.close(a));
+                }
+                if t == Term::Ident as u8 {
+                    let e = self.chain_end(a);
+                    if self.is(e + 1, Term::LParen) || self.is(e + 1, Term::DotLBrace) {
+                        return At(self.close(e + 1));
+                    }
+                    return At(e);
+                }
+                if t == Term::KwMut as u8 {
+                    return At(a + 1);
+                }
+                last(a)
+            }
+            _ => last(a),
+        }
     }
 
     /// The last token of a `Primary`.

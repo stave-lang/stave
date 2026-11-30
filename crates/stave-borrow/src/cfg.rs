@@ -51,7 +51,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use stave_diag::Span;
 use stave_sema::drops::{Leave, Made, Owner, Point, Row, Runs, Schedule};
-use stave_sema::itemcx::ItemCx;
+use stave_sema::itemcx::{EndMemo, ItemCx};
 use stave_sema::loops::ForKind;
 use stave_sema::traits::{Adjust, FlatWitness, World};
 use stave_sema::types::{GArg, Interner, TypeId, TypeKind};
@@ -570,6 +570,8 @@ pub struct Builder<'a, 'b> {
     /// use): a node's span is taken for its temporary, its statement, and each of its operands,
     /// and finding a node's end walks down to its last token and re-lexes it.
     spans: Vec<Option<Span>>,
+    /// The end tokens of the same nodes: a node that ends where its child ends reads the child's.
+    ends: EndMemo,
     depth: u32,
     /// Nested body: the closure (or spawn) node range; outer locals become captures.
     range: Option<(u32, u32)>,
@@ -700,6 +702,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             lent: Vec::new(),
             by_node: FxHashMap::default(),
             spans: Vec::new(),
+            ends: EndMemo::default(),
             depth: 0,
             range,
             captures: Vec::new(),
@@ -861,13 +864,16 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn span(&mut self, n: u32) -> Span {
         let lo = self.tb.lo;
         if self.spans.is_empty() {
-            self.spans = vec![None; (self.tb.node + 1).saturating_sub(lo) as usize];
+            let len = (self.tb.node + 1).saturating_sub(lo) as usize;
+            self.spans = vec![None; len];
+            self.ends = EndMemo::new(lo, len);
         }
         let slot = n.checked_sub(lo).map(|i| i as usize).filter(|&i| i < self.spans.len());
         if let Some(s) = slot.and_then(|i| self.spans[i]) {
             return s;
         }
-        let s = self.icx.node_span(n);
+        let end = self.ends.end(&self.icx, n);
+        let s = self.icx.range_span(self.icx.a(n), end);
         if let Some(i) = slot {
             self.spans[i] = Some(s);
         }
