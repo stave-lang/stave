@@ -79,12 +79,14 @@
 #
 # Manifests the tree cannot hold are written below target/stage1-gate/gen and are roots too: one
 # without read permission (E1002 `unreadable`; read as the owner), and ones with invalid UTF-8, a
-# byte-order mark, and CRLF line ends in the text of an E1002 `syntax` row.
+# byte-order mark, and CRLF line ends in the text of an E1002 `syntax` row. So are the package
+# layouts with symlinks (the tree holds none): a dependency reached directly and through a link
+# (one package), two packages of one name ranked by the real directory a link names, and a root
+# reached through a link with a dependency on its real directory (the root package itself).
 #
 # Roots: every package directory (a `stave.toml`, not descending into it) and every other `.stv`
 # file below tests/conformance (fixtures and negative lexical cases included), the stage1 package
-# itself, and the stage1 package for aarch64-linux (the other arch package). Paths are absolute:
-# stage1 orders packages of one name by their normalized path, stage0 by the canonical one.
+# itself, and the stage1 package for aarch64-linux (the other arch package). Paths are absolute.
 # Fails on any difference, a missing dump, or a stage1 exit that does not follow its diagnostics.
 #   tools/ci-step/run.sh stage1-gate
 # Internal: stage1-gate.sh --one N ROOT [TARGET] compares one root (run in parallel by xargs).
@@ -405,6 +407,27 @@ gen invalid_utf8_value 'name = "invalid_utf8_value"\nversion = "\377"\n'
 gen utf8_cut 'name = "utf8_cut"\nx = \342\202'
 gen bom '\357\273\277name = "bom"\n'
 gen crlf 'name = "crlf"\r\nkind = "bin"\r\ncolour = 1\r\nx = 1 y\r\n'
+genlib() { # DIR NAME MANIFEST-TAIL SOURCE
+  mkdir -p "$1/src"
+  printf "name = \"$2\"\nkind = \"lib\"\n$3" > "$1/stave.toml"
+  printf "$4" > "$1/src/lib.stv"
+}
+gen link_dep 'name = "link_dep"\n\n[dependencies]\na = { path = "libs/a" }\nb = { path = "libs/b" }\n'
+printf 'import a;\nimport b;\n\nfn main() -> i32 {\n    let x: a.T = b.make();\n    if x.v == 1u32 { return 0; }\n    return 1;\n}\n' > "$GEN/link_dep/src/main.stv"
+genlib "$GEN/link_dep/libs/a" a '' 'pub struct T { pub v: u32 }\n\npub fn make() -> T {\n    return T.{ v: 1u32 };\n}\n'
+genlib "$GEN/link_dep/libs/b" b '\n[dependencies]\na = { path = "dep_a" }\n' 'import a;\n\npub fn make() -> a.T {\n    return a.make();\n}\n'
+ln -sfn ../a "$GEN/link_dep/libs/b/dep_a"
+gen link_order 'name = "link_order"\n\n[dependencies]\nxq = { path = "libs/q" }\nxp = { path = "lnk" }\n'
+printf 'import xp;\nimport xq;\n\nfn main() -> i32 {\n    return xp.p() + xq.q() - 3;\n}\n' > "$GEN/link_order/src/main.stv"
+genlib "$GEN/link_order/libs/p" x '' 'pub fn p() -> i32 {\n    return 1;\n}\n'
+genlib "$GEN/link_order/libs/q" x '' 'pub fn q() -> i32 {\n    return 2;\n}\n'
+ln -sfn libs/p "$GEN/link_order/lnk"
+REAL="$OUT/link-root"
+mkdir -p "$REAL/src"
+printf 'name = "link_root"\n\n[dependencies]\nb = { path = "libs/b" }\n' > "$REAL/stave.toml"
+printf 'import b;\n\nfn main() -> i32 {\n    return b.f();\n}\n' > "$REAL/src/main.stv"
+genlib "$REAL/libs/b" b '\n[dependencies]\nr = { path = "../../../../link-root" }\n' 'pub fn f() -> i32 {\n    return 0;\n}\n'
+ln -sfn "$REAL" "$GEN/link_root"
 
 # The corpus: one line `N ROOT [TARGET]` per run.
 LIST="$OUT/roots.txt"

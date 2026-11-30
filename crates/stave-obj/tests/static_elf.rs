@@ -503,7 +503,7 @@ fn body_relocs_skip_the_jump_table() {
 }
 
 /// Linux syscall numbers (x86-64 `syscall_64.tbl`, AArch64 asm-generic `unistd.h`) of the runtime's syscall set.
-const KERNEL_ABI: [(&str, u32, u32); 36] = [
+const KERNEL_ABI: [(&str, u32, u32); 37] = [
     ("read", 0, 63),
     ("write", 1, 64),
     ("pread64", 17, 67),
@@ -540,6 +540,7 @@ const KERNEL_ABI: [(&str, u32, u32); 36] = [
     ("getpid", 39, 172),
     ("clone", 56, 220),
     ("exit", 60, 93),
+    ("readlinkat", 267, 78),
 ];
 
 /// The syscalls of one arch only: (name, arch directory, number).

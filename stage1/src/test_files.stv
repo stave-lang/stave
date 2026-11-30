@@ -1,0 +1,165 @@
+// Tests of the package directory key: `files.real_path` over an in-memory file system of
+// directories and symlinks, and `files.dir_key` on the real one.
+import files;
+import text;
+import std.debug;
+import std.io;
+import std.string;
+import std.vec;
+
+// A file system: every path that exists and is no symlink (dirs), and the symlinks
+// links[k] -> targets[k].
+struct Fs {
+    dirs: vec.Vec<string.String>,
+    links: vec.Vec<string.String>,
+    targets: vec.Vec<string.String>,
+}
+
+impl Fs {
+    fn new() -> Fs {
+        return Fs.{ dirs: vec.Vec::<string.String>.new(), links: vec.Vec::<string.String>.new(), targets: vec.Vec::<string.String>.new() };
+    }
+
+    fn dir(&mut self, p: &str) {
+        self.dirs.push(string.String.from_str(p));
+    }
+
+    fn link(&mut self, p: &str, target: &str) {
+        self.links.push(string.String.from_str(p));
+        self.targets.push(string.String.from_str(target));
+    }
+}
+
+// /w/libs/{a,b}, /w/root, and the links of every shape the loader can meet.
+fn tree() -> Fs {
+    let mut f = Fs.new();
+    f.dir("/w");
+    f.dir("/w/libs");
+    f.dir("/w/libs/a");
+    f.dir("/w/libs/a/stave.toml");
+    f.dir("/w/libs/b");
+    f.dir("/w/root");
+    // one link, relative to its directory
+    f.link("/w/libs/b/dep_a", "../a");
+    // a chain of two
+    f.link("/w/libs/b/dep_c", "../l2");
+    f.link("/w/libs/l2", "a");
+    // an absolute target
+    f.link("/w/abs", "/w/libs/a");
+    // a link as a parent component
+    f.link("/w/libs2", "libs");
+    // a loop and a dangling link
+    f.link("/w/l1", "l2");
+    f.link("/w/l2", "l1");
+    f.link("/w/dang", "nowhere");
+    // links to the root package
+    f.link("/w/libs/b/up", "../../root");
+    f.link("/w/rl", "root");
+    return f;
+}
+
+fn real(f: &Fs, p: &str, cwd: &str) -> string.String {
+    let r = files.real_path(p, cwd, fn(q: &str) -> Result<Option<string.String>, io.Error> {
+        for k in 0..f.links.len() {
+            if text.eq_str(f.links.get_ref(k).as_bytes(), q) { return Result.Ok(Option.Some(string.String.from_str(f.targets.get_ref(k).as_str()))); }
+        }
+        for k in 0..f.dirs.len() {
+            if text.eq_str(f.dirs.get_ref(k).as_bytes(), q) { return Result.Ok(Option.None); }
+        }
+        return Result.Err(io.Error.NotFound);
+    });
+    return match r {
+        Option.Some(s) => s,
+        Option.None => string.String.from_str("none"),
+    };
+}
+
+fn check(f: &Fs, p: &str, cwd: &str, want: &str) {
+    let got = real(f, p, cwd);
+    debug.assert(text.eq_str(got.as_bytes(), want), f"real_path({p}, {cwd}) is {got}, not {want}");
+}
+
+test fn direct() {
+    let f = tree();
+    check(&f, "/w/libs/a", "", "/w/libs/a");
+    check(&f, "/w/libs/a/", "", "/w/libs/a");
+    check(&f, "/w/libs/./a", "", "/w/libs/a");
+    check(&f, "/w/libs/a/stave.toml", "", "/w/libs/a/stave.toml");
+    check(&f, "/", "", "/");
+    check(&f, "/..", "", "/");
+    check(&f, "", "/w", "none");
+}
+
+test fn relative() {
+    let f = tree();
+    check(&f, "libs/a", "/w", "/w/libs/a");
+    check(&f, "../libs/a", "/w/root", "/w/libs/a");
+    check(&f, ".", "/w/root", "/w/root");
+    // a relative path needs an absolute working directory
+    check(&f, "libs/a", "", "none");
+    check(&f, "libs/a", "w", "none");
+}
+
+test fn one_link() {
+    let f = tree();
+    check(&f, "/w/libs/b/dep_a", "", "/w/libs/a");
+    check(&f, "/w/abs", "", "/w/libs/a");
+    check(&f, "/w/libs2/a", "", "/w/libs/a");
+    check(&f, "/w/libs/b/dep_a/stave.toml", "", "/w/libs/a/stave.toml");
+    check(&f, "b/dep_a", "/w/libs", "/w/libs/a");
+}
+
+test fn chain() {
+    let f = tree();
+    check(&f, "/w/libs/b/dep_c", "", "/w/libs/a");
+    check(&f, "/w/libs2/b/dep_c", "", "/w/libs/a");
+}
+
+test fn dotdot_after_a_link() {
+    let f = tree();
+    // `..` leaves the link's target, not the link's directory
+    check(&f, "/w/libs/b/dep_a/../b", "", "/w/libs/b");
+    check(&f, "/w/abs/..", "", "/w/libs");
+    check(&f, "/w/rl/../libs/a", "", "/w/libs/a");
+}
+
+test fn loop_and_dangling() {
+    let f = tree();
+    check(&f, "/w/l1", "", "none");
+    check(&f, "/w/l2/x", "", "none");
+    check(&f, "/w/dang", "", "none");
+    check(&f, "/w/missing", "", "none");
+    check(&f, "/w/libs/a/stave.toml/x", "", "none");
+}
+
+test fn link_to_the_root_package() {
+    let f = tree();
+    check(&f, "/w/libs/b/up", "", "/w/root");
+    check(&f, "/w/rl", "", "/w/root");
+    check(&f, "rl", "/w", "/w/root");
+}
+
+// MAX_LINKS expansions resolve; one more fails.
+test fn link_limit() {
+    let mut f = Fs.new();
+    f.dir("/z");
+    f.dir("/z/end");
+    let n = files.MAX_LINKS;
+    for k in 0..n {
+        let p = f"/z/c{k}";
+        let next = k + 1;
+        let t = if next == n then string.String.from_str("end") else f"c{next}";
+        f.link(p.as_str(), t.as_str());
+    }
+    check(&f, "/z/c0", "", "/z/end");
+    f.link("/z/d", "c0");
+    check(&f, "/z/d", "", "none");
+}
+
+// On the real file system: a path that does not resolve keeps its lexical normalization.
+test fn dir_key_fallback() {
+    let k = files.dir_key("/nonexistent-stave-dir/x/../y", "/");
+    debug.assert(text.eq_str(k.as_bytes(), "/nonexistent-stave-dir/y"), "an unresolved path is its normalization");
+    let r = files.dir_key("/", "/");
+    debug.assert(text.eq_str(r.as_bytes(), "/"), "`/` is its own real path");
+}
