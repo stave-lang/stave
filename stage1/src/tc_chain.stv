@@ -366,7 +366,8 @@ impl tc_rows.Typeck {
         }
         if dk == decls.DK_VARIANT {
             // a variant as the head, or after its enum (its written arguments kept)
-            if ga == NONE && (head || prev == S_ADT) {
+            // generic arguments written on the variant are not read
+            if head || prev == S_ADT {
                 self.set_chain(r, S_VAR, target);
                 if prev == S_ADT { self.blo.as_mut_slice()[r] = pt; }
             }
@@ -531,6 +532,7 @@ impl tc_rows.Typeck {
             self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
             return ERR;
         }
+        if self.chain.as_slice()[r] == S_ASSOC { return self.assoc_value(sg, ds, tree, r); }
         if self.chain.as_slice()[r] != S_VAR { return self.chain_value(r); }
         let v = self.acc.as_slice()[r];
         let pre = self.blo.as_slice()[r];
@@ -575,6 +577,28 @@ impl tc_rows.Typeck {
         self.fn_item.as_mut_slice()[r] = true;
         let v = if row == NONE then ft else self.subst_binds(sg, ft, row as usize, n);
         let x = self.fact(tree.tok_end.as_slice()[r] - 1, tc_facts.T_FN, d, 0, 0, 0, row, NONE);
+        self.fx.set_val(x, v);
+        self.fx.set_co(r, tc_facts.C_FN_ITEM);
+        return v;
+    }
+
+    // A method named through its type (chain r at `S_ASSOC`) made a value: its signature's fn
+    // type with its impl's params bound from the type and its own from the written arguments,
+    // as stage0's `value_of`. UNK while a param is unbound (an impl param stage0 reports as E0202
+    // `infer`, an own param it leaves as it is).
+    fn assoc_value(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize) -> u32 {
+        let m = self.acc.as_slice()[r];
+        let b = self.blo.as_slice()[r];
+        if b == NONE { return UNK; }
+        let n = self.call_n(sg, ds, m);
+        for i in 0..n {
+            if self.binds.as_slice()[b as usize + i] == NONE { return UNK; }
+        }
+        let ft = self.sig_fn_type(sg, m);
+        if ft == UNK { return UNK; }
+        self.fn_item.as_mut_slice()[r] = true;
+        let v = self.subst_binds(sg, ft, b as usize, n);
+        let x = self.fact(tree.tok_end.as_slice()[r] - 1, tc_facts.T_FN, m, 0, 0, 0, b, NONE);
         self.fx.set_val(x, v);
         self.fx.set_co(r, tc_facts.C_FN_ITEM);
         return v;
@@ -638,6 +662,7 @@ impl tc_rows.Typeck {
                     // value with them is not checked yet
                     if c == NONE || kind(tree, c as usize) != node_kinds.KIND_GENERIC_ARGS { return self.chain_lost(r); }
                     let u = self.use_at(sg, t, head, seg);
+                    if u == NONE { self.variant_recv(sg, ds, tree, r, head); }
                     let recv0 = if self.chain.as_slice()[r] == S_VAL then self.acc.as_slice()[r] else UNK;
                     if u == NONE && (self.path_lost(sg, r, head) || self.force_e(recv0) == ERR) {
                         // an unresolved path or a value of the error type: its steps are of it
@@ -701,6 +726,7 @@ impl tc_rows.Typeck {
                     p = q;
                     continue;
                 }
+                self.variant_recv(sg, ds, tree, r, head);
                 if self.path_lost(sg, r, head) {
                     self.set_chain(r, S_VAL, ERR);
                     p = q;
@@ -1004,11 +1030,32 @@ impl tc_rows.Typeck {
         return true;
     }
 
-    // Whether chain r (head row `head`), at a step no use names, is on a path the resolver
-    // recorded as unresolved (its E0101 is reported there): stage0's path state `Err`, so the
-    // chain is of the error type from here on.
+    // Chain r at a unit variant, before a member step: the variant is the receiver's value, its
+    // target at the head's last token (stage0's `value_of` with no context). A generic enum
+    // whose arguments are not written has no value here (its E0202 is not reported from a member
+    // step).
+    fn variant_recv(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, head: usize) {
+        if self.chain.as_slice()[r] != S_VAR { return; }
+        let v = self.acc.as_slice()[r];
+        let pre = self.blo.as_slice()[r];
+        if ds.flags.as_slice()[v as usize] & (decls.F_TUPLE | decls.F_RECORD) != 0 { return; }
+        if self.call_n(sg, ds, v) != 0 && pre == NONE { return; }
+        let e = self.variant_value(sg, ds, v, pre, r);
+        if e != UNK && e != ERR {
+            let x = self.fact(tree.tok_end.as_slice()[head] - 1, tc_facts.T_VARIANT, v, ds.index.as_slice()[v as usize], 0, 0, NONE, NONE);
+            self.fx.set_val(x, e);
+        }
+        self.set_chain(r, S_VAL, e);
+    }
+
+    // Whether chain r (head row `head`), at a step no use names, is on a path that stops there:
+    // after a struct, enum, module, or trait no member is a step (a name it lacks is the
+    // resolver's E0101, a method of a dropped impl is none), and the resolver may record the path
+    // unresolved. Stage0's path state is `Err`, so the chain is of the error type from here on.
     fn path_lost(&self, sg: &sigs.Sigs, r: usize, head: usize) -> bool {
-        return self.chain.as_slice()[r] != S_VAL && sg.cx.uses.unresolved(self.it, (head - self.base) as% u32);
+        let st = self.chain.as_slice()[r];
+        if st == S_ADT || st == S_NOVAL || st == S_TRAIT { return true; }
+        return st != S_VAL && sg.cx.uses.unresolved(self.it, (head - self.base) as% u32);
     }
 
     // A chain whose steps do not match its children: not modeled (a call of a `-> never` fn may
