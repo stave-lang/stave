@@ -574,3 +574,18 @@ test fn std_drop_bounds() {
     let s = run_std(STALE, BAG);
     debug.assert(s.g.whole && s.count(1411) == 1, "bounds without methods: answered");
 }
+
+const POISON_FIRST: &str = "struct Bad {\n    x: Nope,\n}\nstruct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let n = N.{ k: 0u64 };\n    }\n}\nfn aaa(b: Bad) {\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";
+
+const POISON_LAST: &str = "struct Bad {\n    x: Nope,\n}\nstruct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let n = N.{ k: 0u64 };\n    }\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\nfn zz(b: Bad) {\n}\n";
+
+test fn drop_of_unknown_kinds() {
+    let r = run(POISON_FIRST);
+    // decls of one module are ordered by their names' ids, which rank by hash
+    debug.assert(r.node("aaa") < r.node("main"), "`aaa` is before `main` in decl order");
+    debug.assert(r.g.open.as_slice()[r.node("aaa") as usize], "a body that may drop a type whose kinds are not known: open");
+    debug.assert(r.count(1402) == 0, "a glue first asked for after it: its site is not known, no diagnostic");
+    let s = run(POISON_LAST);
+    debug.assert(s.node("main") < s.node("zz"), "`zz` is after `main` in decl order");
+    debug.assert(s.count(1402) == 1, "a glue first asked for before it: its site is known");
+}
