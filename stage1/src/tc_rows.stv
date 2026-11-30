@@ -699,10 +699,10 @@ impl Typeck {
     }
 
     // `coerce` of argument node a against its parameter type want: a `&mut` one is reborrowed
-    // (stage0's `note_reborrow`).
+    // (stage0's `note_reborrow`), a `never` one has no value to reborrow.
     pub fn coerce_arg(&mut self, tab: &types.Table, a: usize, want: u32, why: u32) {
         self.coerce(tab, a, want, why);
-        if is_mut_ref(tab, want) { self.fx.reborrow(a); }
+        if is_mut_ref(tab, want) && self.fx.co.as_slice()[a] & tc_facts.C_KIND != tc_facts.C_NEVER { self.fx.reborrow(a); }
     }
 
     // stage0's implicit coercions: `&mut T` to `&T`, `&[T; N]` and `&[T align A]` to `&[T]`

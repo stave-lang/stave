@@ -609,15 +609,16 @@ impl In {
     }
 
     // Place n used by value: a read unless it is a `&mut T` (a reborrow or a move of it) not
-    // passed as `&T`. A non-Copy place moves out of the capture: the borrow checker's E0504.
+    // given where a `&` is wanted (`&*n`). A non-Copy place moves out of the capture: the
+    // borrow checker's E0504.
     fn by_value(&self, n: usize) -> u32 {
         let ty = self.nty[n];
         if ty == UNK || tc_rows.is_lit(ty) { return V_UNK; }
         if ty == NONE || ty == ERR { return self.first(n); }
         if self.tab.tag_of(ty) == types.TK_REF && self.tab.a_of(ty) == 1 {
-            let c = self.fx.co.as_slice()[n] & tc_facts.C_KIND;
-            if c == tc_facts.C_UNK { return V_UNK; }
-            return if c == tc_facts.C_MUT_SHARED then V_READ else self.first(n);
+            let t = tc_facts.taken(self.fx.co.as_slice()[n]);
+            if t == tc_facts.TAKE_UNK { return V_UNK; }
+            return if t == tc_facts.TAKE_SHARED then V_READ else self.first(n);
         }
         return V_READ;
     }

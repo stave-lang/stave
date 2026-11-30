@@ -25,7 +25,8 @@
 // arguments (three words each), one range per decl: the last check's.
 //
 // Node facts, per global node row, reset with the checker's rows when a body is checked again:
-// `co` the coercion made at a coercion site (`C_*`, with `C_REBORROW` for a `&mut` argument);
+// `co` the coercion made at a coercion site (`C_*`, with `C_SHARED` for a `&mut` given as a `&`
+// of another pointee form and `C_REBORROW` for a `&mut` argument; read through `taken`);
 // `cw` the type wanted there (an argument: its param type with the call's bindings); `bm` a
 // pattern binding's mode; `canon` the first alternative's binding that a binding of a later
 // or-pattern alternative stands for (NONE: none); `fk` a `for` loop's kind; `call` the target
@@ -132,7 +133,30 @@ pub const C_FMT_STR: u8 = 6;
 pub const C_FN_ITEM: u8 = 7;
 pub const C_UNK: u8 = 15;
 pub const C_KIND: u8 = 15;
+// A `&mut` given where a `&` of another pointee form is wanted (`C_ARRAY_SLICE`, `C_UNALIGN`,
+// `C_STRING_STR`) is `&*v` (stage0's `Taken::Shared`).
+pub const C_SHARED: u8 = 0x40;
 pub const C_REBORROW: u8 = 0x80;
+
+// What coercion co makes of the reference it is given (stage0's `Coercion::reborrow`):
+// `TAKE_MUT` `&mut *v`, `TAKE_SHARED` `&*v`, `TAKE_NONE` the value as it stands (copied or moved
+// where it is used), `TAKE_UNK` not decided here. Every reader asks this, none the bits.
+pub const TAKE_NONE: u8 = 0;
+pub const TAKE_SHARED: u8 = 1;
+pub const TAKE_MUT: u8 = 2;
+pub const TAKE_UNK: u8 = 3;
+
+pub fn taken(co: u8) -> u8 {
+    let ck = co & C_KIND;
+    if ck == C_UNK { return TAKE_UNK; }
+    if co & C_REBORROW != 0 {
+        // a `&mut` argument: the reborrow is the node's one coercion, or upgrades the shape
+        // coercion made there; any other pair is not stored
+        return if ck == C_NONE || ck == C_ARRAY_SLICE || ck == C_UNALIGN then TAKE_MUT else TAKE_UNK;
+    }
+    if ck == C_MUT_SHARED || co & C_SHARED != 0 { return TAKE_SHARED; }
+    return TAKE_NONE;
+}
 
 // Binding modes: not a binding or not decided, the value itself, a shared or mut reference.
 pub const BM_NONE: u8 = 0;
@@ -470,12 +494,15 @@ pub fn coercion(tab: &types.Table, v: u32, want: u32, string: u32) -> u8 {
     let vi = tab.b_of(v);
     let wi = tab.b_of(want);
     if !wm && vm && vi == wi { return C_MUT_SHARED; }
+    // a `&mut` given where a `&` is wanted is `&*v`, whatever else changes; `&mut` to `&mut` is
+    // moved, or reborrowed as an argument (`tc_rows.coerce_arg`)
+    let sh = if vm && !wm then C_SHARED else C_NONE;
     let vt = tab.tag_of(vi);
     if tab.tag_of(wi) == types.TK_SLICE && tab.b_of(wi) == 0 {
-        if vt == types.TK_ARRAY { return C_ARRAY_SLICE; }
-        if vt == types.TK_SLICE { return C_UNALIGN; }
+        if vt == types.TK_ARRAY { return C_ARRAY_SLICE | sh; }
+        if vt == types.TK_SLICE { return C_UNALIGN | sh; }
     }
-    if string != NONE && vt == types.TK_ADT && tab.a_of(vi) == string { return C_STRING_STR; }
+    if string != NONE && vt == types.TK_ADT && tab.a_of(vi) == string { return C_STRING_STR | sh; }
     return C_UNK;
 }
 
