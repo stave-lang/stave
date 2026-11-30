@@ -305,8 +305,11 @@ impl Facts {
     }
 
     // The checked fn bodies (flags `body`) with a name resolution diagnostic (rows) at a token of
-    // their block: stage0's checker reports those codes in the body. One in a signature is the
-    // signature's; an initializer's state is unknown already (`B_ERROR_UNK`).
+    // their block. A name not found (E0101, E0103) is of the error type in stage0's checker: the
+    // body has an error. Any other code (E0105, E0106) leaves stage0's body without one unless
+    // its checker meets the form again (a pattern's private struct named through its module):
+    // the state is unknown. One in a signature is the signature's; an initializer's state is
+    // unknown already (`B_ERROR_UNK`).
     pub fn name_errors(&mut self, rows: &resdiag.Rows, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast) {
         let mut lo = vec.Vec::<u32>.new();
         let mut hi = vec.Vec::<u32>.new();
@@ -339,8 +342,9 @@ impl Facts {
             let j = perm.as_slice()[p - 1] as usize;
             if tok >= hi.as_slice()[j] { continue; }
             let d = dd.as_slice()[j] as usize;
+            let c = rows.code.as_slice()[i];
             let o = self.body.as_slice()[d];
-            self.body.as_mut_slice()[d] = o | B_ERROR;
+            self.body.as_mut_slice()[d] = o | (if c == resdiag.E0101 || c == resdiag.E0103 then B_ERROR else B_ERROR_UNK);
         }
     }
 
