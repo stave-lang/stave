@@ -267,9 +267,9 @@ fn const_cond(x: &In, c: usize) -> bool {
     return k == terminals.T_IDENT && a + 1 < z && x.tk(a + 1) == terminals.T_COLON_COLON;
 }
 
-// The call graph of a checked program (`tc` after its rounds and name errors); `sizes`: the
-// bytes of each type `kinds` laid out (`NO_SIZE` for the rest).
-pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, t: &lex.Tokens, tree: &ast.Ast, tc: &tc_rows.Typeck, sizes: &[u64], x86: bool) -> Graph {
+// The call graph of a checked program (`tc` after its rounds and name errors); `sizes`, `aligns`:
+// the bytes and alignment of each type `kinds` laid out (`NO_SIZE` for the rest).
+pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, t: &lex.Tokens, tree: &ast.Ast, tc: &tc_rows.Typeck, sizes: &[u64], aligns: &[u64], x86: bool) -> Graph {
     let x = In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: &tc.fx };
     let nd = ds.decls();
     let mut g = Graph.{
@@ -357,7 +357,7 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         let c = fill.as_slice()[d] + 1;
         fill.as_mut_slice()[d] = c;
     }
-    let ub = byte_bounds(&sg.cx.tab, sizes);
+    let ub = byte_bounds(&sg.cx.tab, sizes, aligns);
     let fns = g.nodes();
     for n in 0..fns {
         let d = g.decl.as_slice()[n];
@@ -451,15 +451,19 @@ fn part_depth(x: &In, tab: &types.Table) -> u32 {
 }
 
 // An upper bound of the bytes of each type of the table: its size where `kinds` laid it out,
-// else one from its components (each with up to 64 bytes of padding, a scalar 8, a pointer or
-// fn value 16, an unsized place 0); `NO_SIZE` for an ADT `kinds` did not lay out, a generic
-// param, and an array of a length not known. A component is interned before its type.
-fn byte_bounds(tab: &types.Table, sizes: &[u64]) -> vec.Vec<u64> {
+// else one from its components and their alignment bounds (a scalar 8; a pointer or fn value
+// 16, aligned 8; a vector or mask aligned to its size; before each tuple element less padding
+// than its alignment, at the end less than the largest; an unsized place 0); `NO_SIZE` for an
+// ADT `kinds` did not lay out, a generic param, and an array of a length not known. A component
+// is interned before its type.
+pub fn byte_bounds(tab: &types.Table, sizes: &[u64], aligns: &[u64]) -> vec.Vec<u64> {
     let n = tab.len();
     let mut ub = col.filled(n, NO_SIZE);
+    let mut ua = col.filled(n, NO_SIZE);
     for i in 0..n {
-        if i < sizes.len() && sizes[i] != NO_SIZE {
+        if i < sizes.len() && sizes[i] != NO_SIZE && i < aligns.len() {
             ub.as_mut_slice()[i] = sizes[i];
+            ua.as_mut_slice()[i] = aligns[i];
             continue;
         }
         let t = i as% u32;
@@ -467,39 +471,57 @@ fn byte_bounds(tab: &types.Table, sizes: &[u64]) -> vec.Vec<u64> {
         let a = tab.a_of(t);
         let b = tab.b_of(t);
         let part = if a < t then ub.as_slice()[a as usize] else NO_SIZE;
+        let pa = if a < t then ua.as_slice()[a as usize] else NO_SIZE;
         let mut v = NO_SIZE;
+        let mut al = NO_SIZE;
         if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR {
             v = 8;
-        } else if tag == types.TK_NEVER || tag == types.TK_STR || tag == types.TK_SLICE {
+            al = 8;
+        } else if tag == types.TK_NEVER || tag == types.TK_STR {
             v = 0;
+            al = 1;
+        } else if tag == types.TK_SLICE {
+            v = 0;
+            al = pa;
         } else if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN {
             v = 16;
+            al = 8;
         } else if tag == types.TK_MASK {
             v = (a as u64 / 8 + 1) *| (b as u64);
+            al = v;
         } else if tag == types.TK_VECTOR && part != NO_SIZE {
             v = part *| (b as u64);
-        } else if tag == types.TK_RANGE && part != NO_SIZE {
-            v = (part *| 2) +| 64;
-        } else if tag == types.TK_ARRAY && part != NO_SIZE {
+            al = v;
+        } else if tag == types.TK_RANGE && part != NO_SIZE && pa != NO_SIZE {
+            v = (part *| 2) +| pa;
+            al = pa;
+        } else if tag == types.TK_ARRAY && part != NO_SIZE && pa != NO_SIZE {
             let xs = tab.x(t);
             if xs[0] == types.GA_VALUE { v = part *| (((xs[1] as u64) << 32) | (xs[2] as u64)); }
+            al = pa;
         } else if tag == types.TK_TUPLE {
             let xs = tab.x(t);
-            v = 64;
+            v = 0;
+            al = 1;
             for k in 0..xs.len() {
                 let p = if xs[k] < t then ub.as_slice()[xs[k] as usize] else NO_SIZE;
-                v = if p == NO_SIZE || v == NO_SIZE then NO_SIZE else v +| (p +| 64);
+                let q = if xs[k] < t then ua.as_slice()[xs[k] as usize] else NO_SIZE;
+                v = if p == NO_SIZE || q == NO_SIZE || v == NO_SIZE then NO_SIZE else v +| (p +| q);
+                if q > al { al = q; }
             }
+            v = if v == NO_SIZE || al == NO_SIZE then NO_SIZE else v +| al;
         }
-        ub.as_mut_slice()[i] = v;
+        ub.as_mut_slice()[i] = if al == NO_SIZE then NO_SIZE else v;
+        ua.as_mut_slice()[i] = al;
     }
     return ub;
 }
 
 // Whether the body of fn decl d stays within stage0's byte limits by bound ub: each node and
-// binding type of its tree and its own type at most MAX_VALUE_BYTES, and four times their sum at
-// most MAX_FRAME_BYTES (a frame holds each value once, a call's arguments and result again, and
-// two slots for a value `if` / `match`).
+// binding type of its tree and its own type at most MAX_VALUE_BYTES, and four times their sum,
+// with a reference per node, at most MAX_FRAME_BYTES (stage0's frame holds a value at most three
+// times: two slots for a value `if` / `match` and its copy as an argument or operand; a call's
+// result instead of its node's slot; a receiver by reference beside its node).
 fn within_limits(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, ub: &[u64], d: u32) -> bool {
     let top = tree.item_node.as_slice()[ds.item.as_slice()[d as usize] as usize] as usize + ds.node.as_slice()[d as usize] as usize;
     let lo = top - tree.size.as_slice()[top] as usize;
@@ -507,6 +529,8 @@ fn within_limits(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.
     for r in lo..top + 1 {
         sum = sum +| value_bytes(ub, tc.nty.as_slice()[r]);
         sum = sum +| value_bytes(ub, tc.loc.as_slice()[r]);
+        // a call's receiver taken by reference: a pointer no node has as its type
+        sum = sum +| 16;
     }
     return sum != NO_SIZE && sum *| 4 <= MAX_FRAME_BYTES;
 }

@@ -15,6 +15,7 @@ import sigs;
 import tc_rows;
 import test_kit;
 import typeck;
+import ir.types;
 import std.debug;
 import std.mem;
 import std.string;
@@ -47,9 +48,9 @@ fn run(main_src: &str) -> Run {
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
-    let sizes = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.toks, &o.tree, &tc, sizes.as_slice(), true);
+    let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.toks, &o.tree, &tc, sizes.as_slice(), aligns.as_slice(), true);
     let mut d = diag.Diags.new();
     recursion.check(&mut d, &g, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     return Run.{ o: o, g: g, d: d };
@@ -336,4 +337,20 @@ test fn deep_paths() {
     debug.assert(back.as_slice()[0], "every fn of the path reaches its end");
     let path = recursion.unique_cycle(&closed, comp2.as_slice(), 0);
     debug.assert(path.len() == n && path.as_slice()[n - 1] == (n - 1) as% u32, "the one cycle, listed from its start");
+}
+
+test fn aligned_bounds() {
+    let mut tab = types.Table.new();
+    let u8t = tab.int(false, types.W_8);
+    let u64t = tab.int(false, types.W_64);
+    // 512 bytes, aligned to its size: past any fixed padding allowance
+    let wide = tab.key(types.TK_VECTOR, u64t, 64);
+    tab.begin();
+    tab.push(u8t);
+    tab.push(wide);
+    let tup = tab.intern(types.TK_TUPLE, 0, 0);
+    let none = vec.Vec::<u64>.new();
+    let ub = callgraph.byte_bounds(&tab, none.as_slice(), none.as_slice());
+    debug.assert(ub.as_slice()[wide as usize] >= 512, "a vector: its lanes");
+    debug.assert(ub.as_slice()[tup as usize] >= 1024, "a tuple: the padding before a wide element is up to its alignment");
 }
