@@ -52,6 +52,7 @@ import tc_rows;
 import tc_traits;
 import consteval;
 import ir.types;
+import ir.umap;
 import prims.col;
 import std.vec;
 
@@ -375,12 +376,17 @@ impl tc_rows.Typeck {
     // take apart.
     fn may_view(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> bool {
         let tab = &sg.cx.tab;
+        // each distinct type once: components are shared, so a type of n distinct parts may
+        // hold 2^n leaves
+        let mut seen = umap.Map.new();
         let mut st = vec.Vec::<u32>.new();
         st.push(v);
         while st.len() > 0 {
             let x = st.as_slice()[st.len() - 1];
             st.truncate(st.len() - 1);
             if x == NONE || x == ERR || x == UNK { return true; }
+            if seen.get(x as u64) != NONE { continue; }
+            let _ = seen.insert(x as u64, 0);
             let tag = tab.tag_of(x);
             if tag == types.TK_REF || tag == types.TK_FN || tag == types.TK_SELF { return true; }
             if tag == types.TK_PARAM {
@@ -415,12 +421,16 @@ impl tc_rows.Typeck {
 // Whether type x0 holds, at any depth, a vector, a mask, a slice with an alignment, or a fn type
 // that needs a target feature (the SIMD rules of the checker and its lowering gates).
 fn simd_ty(tab: &types.Table, x0: u32) -> bool {
+    // each distinct type once, as in `may_view`
+    let mut seen = umap.Map.new();
     let mut st = vec.Vec::<u32>.new();
     st.push(x0);
     while st.len() > 0 {
         let x = st.as_slice()[st.len() - 1];
         st.truncate(st.len() - 1);
         if x == NONE || x == UNK || x == ERR || tc_rows.is_lit(x) { continue; }
+        if seen.get(x as u64) != NONE { continue; }
+        let _ = seen.insert(x as u64, 0);
         let tag = tab.tag_of(x);
         if tag == types.TK_VECTOR || tag == types.TK_MASK || (tag == types.TK_SLICE && tab.b_of(x) != 0) { return true; }
         if tag == types.TK_REF || tag == types.TK_PTR {
