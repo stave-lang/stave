@@ -600,12 +600,16 @@ impl<'t, 'a> W<'t, 'a> {
         };
         self.record(node, &h, head_res, in_fmt);
         let mut st = self.classify(head_res);
+        // A step that fails is recorded `Unresolved`: type lowering reads the last use of a path,
+        // and with the head there instead it would check the head's generic arguments against
+        // a path that never named it.
         for s in &segs[1..] {
             match st {
                 St::Stop => break,
                 St::Value(base) => {
                     if ns == Ns::Type {
                         self.e0101(s);
+                        self.record(node, s, Res::Unresolved, in_fmt);
                     } else {
                         self.defer(node, s, DeferKind::Member, base);
                     }
@@ -617,6 +621,7 @@ impl<'t, 'a> W<'t, 'a> {
                         self.record(node, s, Res::Unresolved, in_fmt);
                     } else if ns == Ns::Type {
                         self.e0101(s);
+                        self.record(node, s, Res::Unresolved, in_fmt);
                     } else {
                         self.defer(node, s, DeferKind::TypeRelative, base);
                     }
@@ -638,6 +643,7 @@ impl<'t, 'a> W<'t, 'a> {
                     if ns == Ns::Type {
                         // Types have no member types.
                         self.e0101(s);
+                        self.record(node, s, Res::Unresolved, in_fmt);
                         break;
                     }
                     let Some(decl) = self.t.decl(d).copied() else { break };

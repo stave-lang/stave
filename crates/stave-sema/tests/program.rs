@@ -489,6 +489,23 @@ fn unimported_std_vec_names_the_import() {
     assert_eq!(d.iter().filter(|l| l.contains(named)).count(), 2, "{d:?}");
 }
 
+/// A type path whose step after a built-in or declared type finds nothing is E0101 at that step
+/// and nothing else: the head's generic arguments are not checked against the path (no E0201,
+/// no E0609), whether `vec` has a std module to name or not.
+#[test]
+fn failed_step_in_a_type_path_is_only_e0101() {
+    let main = "struct S<T> { a: T }\n\
+        fn f(a: vec.Vec<u8>, b: vec.Nope, c: vec.Nope<u8>, d: u32.Vec<u8>) {\n}\n\
+        fn g(a: S.Nope, b: S.Nope<u8>, c: mask.Nope, d: vec.Nope<u8, 4>) {\n}\n\
+        fn main() -> i32 {\n    return 0;\n}\n";
+    for std_vec in [None, Some(("/std/vec.stv", "pub struct Vec {}\n"))] {
+        let mut files = vec![("stave.toml", TOML), ("src/main.stv", main)];
+        files.extend(std_vec);
+        let p = mem(&files);
+        assert_eq!(codes(&p), ["E0101"; 8], "{:?}", diag_lines(&p));
+    }
+}
+
 /// An unreadable source file is E1003 at its offset 0, never a crash.
 #[test]
 fn unreadable_source_file_is_e1003() {

@@ -1,0 +1,33 @@
+//~ CHECK-ONLY
+// E0101: a step of a type path that names nothing, after a built-in type (`vec` is the built-in
+// `vec<T, N>` here, not a module) or a declared type, is reported once at that step. The head's
+// generic arguments are not checked against the path: no E0201 count, with or without arguments,
+// in a signature, a field, a local's type, or a turbofish.
+struct Pair<T> { a: T, b: T }
+
+struct Holder {
+    plain: vec.Thing, //~ ERROR E0101
+    given: vec.Thing<i32>, //~ ERROR E0101
+}
+
+fn sig(
+    a: vec.Thing, //~ ERROR E0101
+    b: vec.Thing<i32>, //~ ERROR E0101
+    c: u32.Thing<i32>, //~ ERROR E0101
+    d: Pair.Thing, //~ ERROR E0101
+    e: Pair.Thing<i32>, //~ ERROR E0101
+) -> i32 {
+    return 0;
+}
+
+fn pick<T>() -> i32 {
+    return 0;
+}
+
+fn main() -> i32 {
+    let x: vec.Thing = 0; //~ ERROR E0101
+    let y: vec.Thing<i32> = 0; //~ ERROR E0101
+    let a: i32 = pick::<vec.Thing>(); //~ ERROR E0101
+    let b: i32 = pick::<vec.Thing<i32>>(); //~ ERROR E0101
+    return 0;
+}
