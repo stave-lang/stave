@@ -1,8 +1,9 @@
 // std.io directories and file writes, std.env.var: kinds of the test's own files (the run's
 // working directory is the package directory), a sorted read_dir, errors for a missing path, a
 // directory written as a file, and a file taken as a directory; then a create / write / read /
-// list / remove round trip under a /tmp directory named after the program path, and unset
-// environment variables.
+// list / remove round trip under a /tmp directory named after the program path, unset
+// environment variables, and read_link on the process's own /proc links (std has no way to make a
+// symlink): a link read back, paths that are no link, and the error kind of each failure.
 import std.env;
 import std.io;
 import std.mem;
@@ -81,6 +82,73 @@ fn scratch() -> string.String {
     return f"/tmp/stave-io-dirs-{h}";
 }
 
+fn say_err(e: io.Error) {
+    match e {
+        io.Error.NotFound => { io.print("not found\n"); }
+        io.Error.PermissionDenied => { io.print("permission denied\n"); }
+        io.Error.IsDirectory => { io.print("is a directory\n"); }
+        io.Error.InvalidData => { io.print("invalid data\n"); }
+        io.Error.InvalidInput => { io.print("invalid input\n"); }
+        io.Error.Os(n) => { io.print(f"os {n}\n"); }
+    }
+}
+
+// The target as stored, or the error kind.
+fn show_link(label: &str, path: &str) {
+    io.print(f"{label}: ");
+    match io.read_link(path) {
+        Result.Ok(Option.Some(t)) => { io.print(f"link {t}\n"); }
+        Result.Ok(Option.None) => { io.print("none\n"); }
+        Result.Err(e) => { say_err(e); }
+    }
+}
+
+fn all_digits(s: &[u8]) -> bool {
+    for b in s {
+        if *b < 48 || *b > 57 { return false; }
+    }
+    return true;
+}
+
+// The shape of a target whose text varies: a link with a non-empty target that is absolute (`abs`)
+// or all digits (`num`).
+fn show_link_shape(label: &str, path: &str) {
+    io.print(f"{label}: ");
+    match io.read_link(path) {
+        Result.Ok(Option.Some(t)) => {
+            let non_empty = !t.is_empty();
+            let abs = non_empty && t.as_bytes()[0] == 47;
+            let num = non_empty && all_digits(t.as_bytes());
+            io.print(f"link non-empty {non_empty} abs {abs} num {num}\n");
+        }
+        Result.Ok(Option.None) => { io.print("none\n"); }
+        Result.Err(e) => {
+            io.print("err ");
+            say_err(e);
+        }
+    }
+}
+
+fn read_links() {
+    show_link("root link", "/proc/self/root");
+    show_link_shape("exe link", "/proc/self/exe");
+    show_link_shape("cwd link", "/proc/self/cwd");
+    show_link_shape("self link", "/proc/self");
+
+    show_link("root", "/");
+    show_link("proc", "/proc");
+    show_link("dev null", "/dev/null");
+    show_link("regular file", "/proc/self/stat");
+    show_link("slash after link", "/proc/self/");
+    show_link("slash after root link", "/proc/self/root/");
+
+    show_link("missing", "/proc/self/no-such-entry");
+    show_link("missing dir", "/no-such-dir/x");
+    show_link("empty", "");
+    show_link("below a file", "/proc/self/stat/x");
+    show_link("nul", "/proc/self/root\0");
+}
+
 fn main() -> i32 {
     show_kind("src");
     show_kind("src/main.stv");
@@ -118,5 +186,6 @@ fn main() -> i32 {
     let unset = env.var("STAVE_IO_DIRS_SURELY_UNSET").is_none();
     let nul = env.var("PATH\0").is_none();
     io.print(f"unset {unset} nul {nul}\n");
+    read_links();
     return 0;
 }

@@ -17,9 +17,9 @@
 //   whose directory has no `stave.toml`, and a non-built-in package's dependency on a built-in
 //   one bind nothing; every non-built-in package binds `std` to the built-in `std`, and `std`
 //   binds `runtime`.
-// - A package's directory key is its lexically normalized path. stage0 uses the canonical
-//   (absolute, symlinks resolved) path: the two orders agree when the root and the library
-//   directory are given as absolute paths without symlinks.
+// - A package's directory key is its real path (absolute, `.`, `..` and symlinks resolved, as
+//   stage0's canonical path), or its lexical normalization when it cannot be resolved: two
+//   spellings of one directory are one package, and packages of one name rank by this key.
 import manifest;
 import manifest_check;
 import paths;
@@ -36,6 +36,11 @@ const NONE: u32 = idx.NONE;
 
 // Deepest directory level walked below a package's source directory.
 const MAX_DIR_DEPTH: usize = 64;
+
+// Symlink expansions one real path follows before it fails (realpath(3)'s ELOOP threshold).
+pub const MAX_LINKS: u32 = 40;
+
+const SLASH: u8 = 47;
 
 // The build target's name and its arch table name (`x86_64-linux`, `aarch64-linux`).
 pub struct Target {
@@ -145,6 +150,81 @@ pub fn is_dir(p: &str) -> bool {
 
 fn dup(s: &string.String) -> string.String {
     return string.String.from_str(s.as_str());
+}
+
+// The real path of p, as realpath(3) makes it: absolute, without `.`, `..` or symlink
+// components, where `..` leaves what is resolved so far (so it follows the links before it). A
+// relative p starts at cwd, an absolute resolved path. link reads one absolute path: the
+// target of the symlink there, `None` for anything else that exists, an error when it is missing
+// or unreadable. None when a component is missing, after more than MAX_LINKS expansions, or for
+// a relative p without an absolute cwd.
+pub fn real_path(p: &str, cwd: &str, link: fn(&str) -> Result<Option<string.String>, io.Error>) -> Option<string.String> {
+    let pb = mem.str_bytes(p);
+    if pb.len() == 0 { return Option.None; }
+    // rest[at..] is still to resolve; out is the resolved part ("" is `/`)
+    let mut rest = vec.Vec::<u8>.new();
+    if pb[0] != SLASH {
+        let cb = mem.str_bytes(cwd);
+        if cb.len() == 0 || cb[0] != SLASH { return Option.None; }
+        rest.extend_from_slice(cb);
+        rest.push(SLASH);
+    }
+    rest.extend_from_slice(pb);
+    let mut at: usize = 0;
+    let mut out = string.String.new();
+    let mut links: u32 = 0;
+    loop {
+        while at < rest.len() && rest.as_slice()[at] == SLASH { at = at + 1; }
+        if at == rest.len() { break; }
+        let s = at;
+        while at < rest.len() && rest.as_slice()[at] != SLASH { at = at + 1; }
+        let c = text.string_of(&rest.as_slice()[s..at]);
+        if text.eq_str(c.as_bytes(), ".") { continue; }
+        if text.eq_str(c.as_bytes(), "..") {
+            out = paths.parent(out.as_str());
+            if text.eq_str(out.as_bytes(), "/") { out = string.String.new(); }
+            continue;
+        }
+        let mut next = dup(&out);
+        next.push_str("/");
+        next.push_str(c.as_str());
+        match link(next.as_str()) {
+            Result.Ok(Option.None) => { out = next; }
+            Result.Ok(Option.Some(t)) => {
+                links = links + 1;
+                if links > MAX_LINKS { return Option.None; }
+                let tb = t.as_bytes();
+                // an absolute target starts again at `/`, a relative one in out
+                if tb.len() > 0 && tb[0] == SLASH { out = string.String.new(); }
+                let mut spliced = vec.Vec::<u8>.with_capacity(tb.len() + 1 + rest.len() - at);
+                spliced.extend_from_slice(tb);
+                spliced.push(SLASH);
+                spliced.extend_from_slice(&rest.as_slice()[at..rest.len()]);
+                rest = spliced;
+                at = 0;
+            }
+            Result.Err(_) => { return Option.None; }
+        }
+    }
+    if out.len() == 0 { return Option.Some(string.String.from_str("/")); }
+    return Option.Some(out);
+}
+
+// The working directory, resolved; empty when it cannot be read.
+fn working_dir() -> string.String {
+    return match io.read_link("/proc/self/cwd") {
+        Result.Ok(Option.Some(c)) => c,
+        _ => string.String.new(),
+    };
+}
+
+// The identity of the package directory (or single root file) p: its real path, else its
+// lexical normalization (stage0's key and its fallback). cwd is working_dir().
+pub fn dir_key(p: &str, cwd: &str) -> string.String {
+    return match real_path(p, cwd, io.read_link) {
+        Option.Some(k) => k,
+        Option.None => paths.normalize(p),
+    };
 }
 
 // Every `.stv` file below dir, as `/`-separated relative paths in byte order.
@@ -268,7 +348,7 @@ impl Loader {
         };
     }
 
-    // The loader index of the package whose directory key is c, or NONE.
+    // The loader index of the package whose directory key (dir_key) is c, or NONE.
     fn find_canonical(&self, c: &str) -> u32 {
         for k in 0..self.canonical.len() {
             if text.eq(self.canonical.get_ref(k).as_bytes(), mem.str_bytes(c)) { return k as% u32; }
@@ -282,9 +362,9 @@ impl Loader {
         self.e_to.push(to);
     }
 
-    // Adds the package in dir: its manifest (required unless built in), its dependency specs,
-    // and its module files. Returns its index.
-    fn add_package(&mut self, dir: &str, builtin: bool, root: bool, t: &Target) -> u32 {
+    // Adds the package in dir, of directory key key: its manifest (required unless built in), its
+    // dependency specs, and its module files. Returns its index.
+    fn add_package(&mut self, dir: &str, key: string.String, builtin: bool, root: bool, t: &Target) -> u32 {
         let id = self.name.len() as% u32;
         let mpath = paths.join(dir, "stave.toml");
         let has_manifest = !builtin || is_file(mpath.as_str());
@@ -321,7 +401,7 @@ impl Loader {
         };
         self.name.push(name);
         self.dir.push(string.String.from_str(dir));
-        self.canonical.push(paths.normalize(dir));
+        self.canonical.push(key);
         self.builtin.push(builtin);
         self.root.push(root);
         let kind = match &m.kind {
@@ -378,10 +458,11 @@ fn is_builtin_name(n: &str) -> bool {
 pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> FileList {
     let mut l = Loader.new();
     let mut queue = vec.Vec::<u32>.new();
+    let cwd = working_dir();
     if paths.has_extension(root, "stv") && is_file(root) {
         l.name.push(string.String.from_str("main"));
         l.dir.push(paths.parent(root));
-        l.canonical.push(paths.normalize(root));
+        l.canonical.push(dir_key(root, cwd.as_str()));
         l.builtin.push(false);
         l.root.push(true);
         l.lib.push(false);
@@ -398,12 +479,12 @@ pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> Fil
         l.f_abs.push(string.String.from_str(root));
         l.f_mod.push(string.String.from_str("main"));
     } else {
-        queue.push(l.add_package(root, false, true, t));
+        queue.push(l.add_package(root, dir_key(root, cwd.as_str()), false, true, t));
     }
-    let s = l.add_package(std_dir, true, false, t);
+    let s = l.add_package(std_dir, dir_key(std_dir, cwd.as_str()), true, false, t);
     *l.name.get_mut(s as usize) = string.String.from_str("std");
     queue.push(s);
-    let r = l.add_package(runtime_dir, true, false, t);
+    let r = l.add_package(runtime_dir, dir_key(runtime_dir, cwd.as_str()), true, false, t);
     *l.name.get_mut(r as usize) = string.String.from_str("runtime");
     queue.push(r);
     l.bind(s, "runtime", r);
@@ -434,10 +515,10 @@ pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> Fil
                 if mi != NONE { l.iss.add(mi, 1002, manifest_check.C_MISSING_DEP, d.path_lo, d.path_hi, d.name.as_bytes(), mem.str_bytes("")); }
                 continue;
             }
-            let canon = paths.normalize(dir.as_str());
+            let canon = dir_key(dir.as_str(), cwd.as_str());
             let mut id = l.find_canonical(canon.as_str());
             if id == NONE {
-                id = l.add_package(dir.as_str(), builtin, false, t);
+                id = l.add_package(dir.as_str(), canon, builtin, false, t);
                 queue.push(id);
             }
             if !builtin && *l.builtin.get_ref(id as usize) {

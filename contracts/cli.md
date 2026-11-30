@@ -388,7 +388,7 @@ Planned commands (exit codes as above):
   <classes>`, the capability classes reachable from that package's own fns through the call graph
   (calls through fn values: every fn item coerced to a fn value in the program), space-separated in
   this order, or `none`: `fs` (read write pread64 pwrite64 openat close fstat lseek fsync fdatasync
-  ftruncate fcntl flock getdents64 unlinkat mkdirat renameat2), `mem` (mmap munmap mremap mprotect
+  ftruncate fcntl flock getdents64 unlinkat mkdirat renameat2 readlinkat), `mem` (mmap munmap mremap mprotect
   madvise), `thread` (clone3 clone futex sched_getaffinity sched_yield), `proc` (exit_group exit
   getpid kill), `time` (clock_gettime), `random` (getrandom), `signal` (rt_sigaction
   rt_sigprocmask sigaltstack), `net` (none in v1; planned with `gpu-sm86` server ops). The classes are the

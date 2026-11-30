@@ -81,7 +81,7 @@ const NOT_AS_WRITTEN: &[(&str, &str, &str)] = &[
     (
         "conformance/std/io_dirs",
         "the run differs from its expectations: stdout differs from the golden file",
-        "the interpreter's files are read-only and in memory: no directories",
+        "the interpreter's files are read-only and in memory: no directories, no procfs, no links (`readlinkat` fails with `-ENOSYS`)",
     ),
     (
         "conformance/std/time_monotonic.stv",

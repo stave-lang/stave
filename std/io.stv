@@ -210,6 +210,26 @@ pub fn kind(path: &str) -> Result<Kind, Error> {
     return Result.Ok(kind_of_mode(mode));
 }
 
+const LINK_MAX: usize = 4096;
+
+// The target of the symlink at path as stored (not resolved, maybe relative to the link's
+// directory); `None` when path names something that is not a symlink. A target that is not
+// UTF-8 is `InvalidData`.
+pub fn read_link(path: &str) -> Result<Option<string.String>, Error> {
+    let z = c_path(path)?;
+    let mut buf = vec.Vec::<u8>.with_capacity(LINK_MAX);
+    let r = unsafe("z is NUL-terminated and alive during the call; spare_ptr..spare_ptr+LINK_MAX is the vector's uninitialized capacity") os.readlinkat(os.AT_FDCWD, mem.slice_ptr(z.as_slice()), buf.spare_ptr(), LINK_MAX);
+    if r == -os.EINVAL { return Result.Ok(Option.None); }
+    if r < 0 { return Result.Err(made(error_of(r))); }
+    // a target that fills the buffer may have been cut
+    if r as% usize >= LINK_MAX { return Result.Err(made(Error.Os(os.ENAMETOOLONG as% i32))); }
+    unsafe("the kernel initialized r bytes, fewer than LINK_MAX = capacity") { buf.set_len(r as% usize); }
+    return match string.String.from_utf8(buf) {
+        Result.Ok(s) => Result.Ok(Option.Some(s)),
+        Result.Err(_) => Result.Err(made(Error.InvalidData)),
+    };
+}
+
 // One directory entry: its name (the kernel's bytes, not always UTF-8) and kind (symlinks
 // followed; a dangling one is `Other`).
 pub struct DirEntry {

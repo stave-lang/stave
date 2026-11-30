@@ -47,6 +47,7 @@ pub const SYS_GETPID: usize = 33;
 pub const SYS_CLONE: usize = 34;
 // `exit` (one thread) is issued only by the thread_clone intrinsic's child path.
 pub const SYS_EXIT: usize = 35;
+pub const SYS_READLINKAT: usize = 36;
 
 // ---- Linux ABI constants (identical on x86-64 and AArch64) ----
 pub const EPERM: isize = 1;
@@ -58,6 +59,7 @@ pub const EEXIST: isize = 17;
 pub const EISDIR: isize = 21;
 pub const EINVAL: isize = 22;
 pub const ENOSYS: isize = 38;
+pub const ENAMETOOLONG: isize = 36;
 pub const EAGAIN: isize = 11;
 
 pub const STDIN: i32 = 0;
@@ -228,6 +230,13 @@ fn unlinkat(dirfd: i32, path: *const u8, flags: u32) -> isize {
 pub unsafe("path points to a NUL-terminated byte string")
 fn mkdirat(dirfd: i32, path: *const u8, mode: u32) -> isize {
     return unsafe("mkdirat reads the NUL-terminated string at path (this fn's obligation) and no other memory") sys.sc3(SYS_MKDIRAT, fd_arg(dirfd), ptr_arg(path), mode as usize);
+}
+
+// Writes the symlink's target (no NUL) at buf, at most len bytes, and returns its length;
+// -EINVAL when path names something that is not a symlink.
+pub unsafe("path points to a NUL-terminated byte string; buf..buf+len is writable for the duration of the call")
+fn readlinkat(dirfd: i32, path: *const u8, buf: *mut u8, len: usize) -> isize {
+    return unsafe("readlinkat reads the NUL-terminated string at path and writes at most len bytes at buf, writable for the call (this fn's obligation)") sys.sc4(SYS_READLINKAT, fd_arg(dirfd), ptr_arg(path), mut_arg(buf), len);
 }
 
 pub unsafe("old and new point to NUL-terminated byte strings")
