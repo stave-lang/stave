@@ -104,6 +104,27 @@ fn unreached_bodies_have_no_ir() {
     assert_eq!(names, ["main.after_break.0", "main.after_never.0", "main.after_return.0", "main.nested.1"]);
 }
 
+/// An unreached closure has no IR facts but keeps its edges: no `trap` of its own, and the `trap`
+/// of the fn it calls, also through a second unreached closure between them. That separates "no
+/// facts" from "pruned from the graph".
+#[test]
+fn unreached_bodies_keep_their_edges() {
+    let out = run("tests/conformance/effects/dead_closure_neg.stv", Goal::Check, |_| {});
+    let tc = out.typeck.as_ref().unwrap();
+    let g = &tc.call_graph;
+    let all: Vec<u32> = (0..g.nodes.len() as u32).collect();
+    let l = stave_driver::effects::node_ir(&out.program, tc, &all, None).unwrap();
+    let r = stave_driver::effects::run(&out.program, tc, true, None).unwrap();
+    let names = g.source_names(&out.program, tc, &l.unreached);
+    for name in ["main.dead_closure_call.0", "main.dead_nested.0", "main.dead_nested.1"] {
+        let at = names.iter().position(|n| n == name).unwrap_or_else(|| panic!("`{name}` is not unreached"));
+        let n = l.unreached[at] as usize;
+        assert_eq!(l.ir[n], stave_sema::effects::NodeIr::default(), "{name}");
+        assert!(!r.sets.local[n].meets(Effects::TRAP), "{name}");
+        assert!(r.sets.set[n].meets(Effects::TRAP), "{name}");
+    }
+}
+
 /// `trap` of a fn is what the checked IR after the removal step says, and that IR is the same
 /// in a debug and a release build: `main.g` of trap_ok.stv has its bounds check proven and
 /// removed in both, and the effect pass of `stave check` agrees.
