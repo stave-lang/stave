@@ -15,8 +15,9 @@
 // generated yet. A `sigs` or `kinds`
 // dump whose signatures need a const form stage1 does not evaluate yet is not written; one line
 // on stderr says so. Exit codes: 0 done,
-// 1 diagnostics, 2 usage, 3 internal error (a diagnostic the registry cannot build).
+// 1 an error diagnostic, 2 usage, 3 internal error (a diagnostic the registry cannot build).
 import bkinds;
+import callgraph;
 import captures;
 import consteval;
 import decls;
@@ -43,6 +44,7 @@ import mb;
 import modules;
 import parse;
 import paths;
+import recursion;
 import resdiag;
 import resolve;
 import sigs;
@@ -334,6 +336,8 @@ fn main() -> i32 {
         let mut c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
         c.fx.name_errors(&rows, &ds, &toks, &tree);
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
+        let cg = callgraph.build(&sg, &ds, &fl, &md, &toks, &tree, &c, x86);
+        recursion.check(&mut d, &cg, &ds, &md, &nm, &lx, &set, &toks);
         typing = holds.typing_errors(&c, &ds, &tree);
         tc = Option.Some(c);
     }
