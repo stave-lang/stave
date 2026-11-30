@@ -380,11 +380,28 @@ impl<'a> Ck<'a> {
                     return self.lit_with_vector(r, g, b);
                 }
                 if self.fix(g, b) {
-                    Ty::T(b)
-                } else {
-                    self.mismatch(r, Ty::T(b), self.lit_kind_type(g), None);
-                    Ty::ERR
+                    return Ty::T(b);
                 }
+                // the left literal's kind is the expected type, as for two literals
+                let float = self.lit_root(g).1.float;
+                let _ = self.fix(g, ids::ERROR);
+                if b.is_none() || self.tys.has_error(b) {
+                    return Ty::ERR;
+                }
+                let found = self.show(b);
+                let d = mk(
+                    "E0201",
+                    Some("no-cast"),
+                    &[
+                        ("expected", if float { "{float}" } else { "{integer}" }),
+                        ("found", &found),
+                        ("operand", self.icx.node_text(r)),
+                    ],
+                    self.icx.node_span(r),
+                    &[],
+                );
+                self.report(d);
+                Ty::ERR
             }
             (Ty::T(a), Ty::Lit(g)) => {
                 if a == ids::ERROR {
@@ -446,12 +463,6 @@ impl<'a> Ck<'a> {
         );
         self.report(d);
         Ty::ERR
-    }
-
-    /// A stand-in for printing a pending group's kind in E0201 (`{integer}` is printed by
-    /// `show_ty`; this only selects a type the group cannot take).
-    fn lit_kind_type(&self, _g: u32) -> TypeId {
-        ids::ERROR
     }
 
     fn binary_chain(&mut self, n: u32, hint: Option<TypeId>) -> Ty {

@@ -785,9 +785,15 @@ impl Typeck {
             return ERR;
         }
         if !self.fix(tab, g, ty) {
-            // a pending left operand against a typed right one: the expected type is the error
-            // type, no diagnostic
-            if !ll { self.mismatch(rn as usize, rt, lt, NONE); }
+            if !ll {
+                self.mismatch(rn as usize, rt, lt, NONE);
+                return ERR;
+            }
+            // a pending left operand against a typed right one: its kind is the expected type,
+            // as for two literals
+            let a = self.lit_kind(lt);
+            self.fix_err(lt);
+            self.report(201, C_NO_CAST, rn, a, rt, NONE);
             return ERR;
         }
         return ty;
