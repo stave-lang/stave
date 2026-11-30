@@ -588,7 +588,8 @@ pub fn align_to_arg(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, cut: 
     let _ = slice_align(cx, it, a, b, 0, ((xs[1] as u64) << 32) | (xs[2] as u64));
 }
 
-// What the last resolved segment of the path at TypeBase or BoundItem row g names: (R_*, id).
+// What the last resolved segment of the path at TypeBase or BoundItem row g names: (R_*, id); a
+// path the resolver records as unresolved names nothing.
 const R_UNRES: u8 = 0;
 const R_DECL: u8 = 1;
 const R_GENERIC: u8 = 2;
@@ -619,6 +620,7 @@ fn path_res(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
         if ds.builtin.as_slice()[s as usize] != 0 && !cx.uses.unresolved(it, (g - base) as% u32) { return (R_BUILTIN, s); }
         return (R_UNRES, NONE);
     }
+    if cx.uses.unresolved(it, (g - base) as% u32) { return (R_UNRES, NONE); }
     let r = hi - 1;
     if cx.uses.tag.as_slice()[r] == resolve.TAG_LOCAL { return (R_GENERIC, cx.uses.target.as_slice()[r]); }
     let d = cx.uses.target.as_slice()[r];

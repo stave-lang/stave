@@ -1,9 +1,9 @@
 //~ CHECK-ONLY
 // A written type takes exactly the generic arguments its type declares. A path whose tail does
-// not resolve is named by its last segment that does: a built-in type name has no members, so
-// `vec.Nope<u8>` is the built-in `vec` given one argument, `u32.X<u8>` is `u32` given one,
-// beside the E0101 at the segment that does not resolve. A `pub` item of `std.vec` named so
-// (`vec.Vec<u8>` without `import std.vec;`) is the missing import: that E0101 alone.
+// not resolve (`vec.Nope<u8>`, `u32.X<u8>`, `S.Nope`) is E0101 at the segment that does not
+// resolve and nothing else: its generic arguments are not counted against the head. A `pub` item
+// of `std.vec` named so (`vec.Vec<u8>` without `import std.vec;`) is the missing import: that
+// E0101 alone.
 struct S<T> {
     a: T,
 }
@@ -20,24 +20,19 @@ fn unimported(x: vec.Vec<u8>) -> u32 { //~ ERROR E0101
     return 0;
 }
 
-fn not_an_item(x: vec.Nope<u8>) -> u32 { //~ ERROR E0201
-    //~^ ERROR E0101
+fn not_an_item(x: vec.Nope<u8>) -> u32 { //~ ERROR E0101
     return 0;
 }
 
-fn tails(x: u32.X<u8, u8>, y: mask.M<u32>) -> Option.Foo { //~ ERROR E0201
+fn tails(x: u32.X<u8, u8>, y: mask.M<u32>) -> Option.Foo { //~ ERROR E0101
     //~^ ERROR E0101
-    //~^^ ERROR E0201
-    //~^^^ ERROR E0101
-    //~^^^^ ERROR E0201
-    //~^^^^^ ERROR E0101
+    //~^^ ERROR E0101
     return tails(x, y);
 }
 
-fn member_tail(x: S.Nope, y: f32x4.Foo<u8>, z: u32.Foo) -> u32 { //~ ERROR E0201
+fn member_tail(x: S.Nope, y: f32x4.Foo<u8>, z: u32.Foo) -> u32 { //~ ERROR E0101
     //~^ ERROR E0101
     //~^^ ERROR E0101
-    //~^^^ ERROR E0101
     return 0;
 }
 
@@ -48,8 +43,7 @@ fn generic<T>() -> u32 {
 fn in_body() -> u32 {
     let x: vec.Vec<u8> = 0; //~ ERROR E0101
     let y: S = S.{ a: 1u32 }; //~ ERROR E0201
-    let z = 3u32 as u32.X<u8>; //~ ERROR E0201
-    //~^ ERROR E0101
+    let z = 3u32 as u32.X<u8>; //~ ERROR E0101
     return generic::<S>(); //~ ERROR E0201
 }
 

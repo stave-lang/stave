@@ -238,6 +238,12 @@ pub(crate) struct Tables<'a> {
     pub variant_names: &'a FxHashMap<Sym, Vec<DeclId>>,
 }
 
+/// The built-in `vec` and `mask` (the generic spellings, always an error as types) have no
+/// members, so a step after one finds nothing whatever it is.
+fn base_has_no_members(base: Res) -> bool {
+    matches!(base, Res::Prim(Prim::VecGeneric | Prim::MaskGeneric))
+}
+
 impl Tables<'_> {
     pub fn global(&self, module: ModuleId, sym: Sym) -> Option<Res> {
         if let Some(e) = self.scopes.get(module.idx()).and_then(|s| s.get(&sym)) {
@@ -619,7 +625,7 @@ impl<'t, 'a> W<'t, 'a> {
                     if let Some(m) = self.unimported(base, s.sym) {
                         self.e0101_unimported(s, m);
                         self.record(node, s, Res::Unresolved, in_fmt);
-                    } else if ns == Ns::Type {
+                    } else if ns == Ns::Type || base_has_no_members(base) {
                         self.e0101(s);
                         self.record(node, s, Res::Unresolved, in_fmt);
                     } else {

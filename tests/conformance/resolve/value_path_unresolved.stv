@@ -1,0 +1,19 @@
+//~ CHECK-ONLY
+// E0101: a step of a value path that names nothing, after a built-in type (`vec` and `mask` are
+// the built-in generic spellings here, not modules, and have no members), a declared type, or a
+// name not in scope, is reported once at that step. The path is unresolved from there on: no
+// further report about it, and the body is not left failing without a diagnostic.
+struct Pair<T> { a: T, b: T }
+
+fn main() -> i32 {
+    let a = vec.nothing(); //~ ERROR E0101
+    let b = vec.NOTHING; //~ ERROR E0101
+    let c = vec.nothing::<i32>(); //~ ERROR E0101
+    let d = vec.Nothing.{}; //~ ERROR E0101
+    let e = mask.nothing(); //~ ERROR E0101
+    let f = Pair.nothing(); //~ ERROR E0101
+    let g = sync.nothing(); //~ ERROR E0101
+    let h = sync.Nothing.{}; //~ ERROR E0101
+    let i = vec.Nothing.bar().baz; //~ ERROR E0101
+    return 0;
+}
