@@ -299,6 +299,32 @@ fn pattern_step_after_a_built_in_type_has_a_diagnostic() {
     assert_eq!(codes, want, "{d:?}");
 }
 
+/// A pattern step naming a method (of a struct, or of a trait for a scalar) is E0201 `not-value`
+/// at the pattern: the member exists but is no pattern. A name the scalar lacks is E0208 at the
+/// step, and the reserved `load_first_fault` of a vector is E0208 case `reserved`.
+#[test]
+fn pattern_step_naming_a_method_is_not_a_value() {
+    let (p, tc) = mem("trait K { fn k(self) -> u32; }\n\
+         impl K for u32 { fn k(self) -> u32 { return self; } }\n\
+         struct Sx { a: u32 }\n\
+         impl Sx { fn make(a: u32) -> u32 { return a; } }\n\
+         fn main() -> i32 {\n\
+         \x20   let x: u32 = 0;\n\
+         \x20   let s = Sx.{ a: 1 };\n\
+         \x20   let v: f32x4 = f32x4.splat(0.0);\n\
+         \x20   match x { u32.k => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.k(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   match s { Sx.make(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.nope => { return 1; } _ => { return 0; } }\n\
+         \x20   match v { f32x4.load_first_fault => { return 1; } _ => { return 0; } }\n\
+         \x20   return 0;\n\
+         }\n");
+    let d = describe(&p, &tc);
+    let codes: Vec<&str> = tc.all_diagnostics(&p).iter().map(|d| d.code()).collect();
+    assert_eq!(codes, ["E0201", "E0201", "E0201", "E0208", "E0208"], "{d:?}");
+    assert!(d[4].contains("is reserved"), "{d:?}");
+}
+
 /// Or-pattern diagnostics are located at the alternative: E0302 names the binding and has the
 /// first alternative as related span; E0301 (case `alternative`) has the covering pattern. Only
 /// the first alternative's bindings are locals, with a resolver alias from each later one.

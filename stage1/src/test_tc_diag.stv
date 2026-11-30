@@ -460,6 +460,16 @@ test fn built_in_type_name_as_a_value() {
     debug.assert(occurrences(m.as_slice(), "is not a value\n") == 6, "a type name alone is no value");
 }
 
+test fn pattern_step_names_a_method_or_a_reserved_name() {
+    let (d, _) = check("trait K {\n    fn k(self) -> u32;\n}\nimpl K for u32 {\n    fn k(self) -> u32 { return self; }\n}\nfn main() {\n    let x: u32 = 0;\n    let v: f32x4 = f32x4.splat(0.0);\n    match x { u32.k => {} _ => {} }\n    match x { u32.k(a) => {} _ => {} }\n    match x { u32.nope => {} _ => {} }\n    match v { f32x4.load_first_fault => {} _ => {} }\n}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 4, "one report per pattern");
+    debug.assert(occurrences(ms, "is not a value\n") == 2, "a method of a trait for a scalar is no pattern");
+    debug.assert(test_kit.has(ms, "no method or field `nope` on type `u32`\n"), "a name the scalar lacks");
+    debug.assert(test_kit.has(ms, "`f32x4.load_first_fault` is reserved: first-fault loads are not available yet\n"), "the reserved name");
+}
+
 // The number of times needle occurs in hay.
 fn occurrences(hay: &[u8], needle: &str) -> u32 {
     let n = mem.str_bytes(needle);

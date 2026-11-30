@@ -41,7 +41,9 @@ import lex;
 import resolve;
 import sigs;
 import source;
+import tc_builtins;
 import tc_facts;
+import tc_method;
 import tc_rows;
 import tc_useful;
 import ir.types;
@@ -49,6 +51,7 @@ import prims.col;
 import prims.perm;
 import prims.search;
 import prims.sort;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = tc_rows.NONE;
@@ -183,7 +186,7 @@ impl tc_rows.Typeck {
         let u = sg.cx.uses.last(self.it, (n - self.base) as% u32);
         let d = if u == NONE || sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL then NONE else sg.cx.uses.target.as_slice()[u as usize];
         if d == NONE || d as usize >= ds.decls() {
-            if u == NONE { self.builtin_headed(sg, nm, set, t, cut, n, a); }
+            if u == NONE { self.builtin_headed(sg, ds, nm, set, t, cut, n, a); }
             self.sub_err(tree, n, slot, lvl);
             return;
         }
@@ -206,15 +209,25 @@ impl tc_rows.Typeck {
 
     // A path pattern n whose head (token a) no use names: a built-in type, when the resolver has
     // not reported the path. A step after a scalar, vector, or mask is looked up as in an
-    // expression: a name the type lacks is E0208 at the step, a built-in it has (`f32x4.splat`)
-    // is no pattern; any other head is no pattern either (E0201 `not-value`).
-    fn builtin_headed(&mut self, sg: &mut sigs.Sigs, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, n: usize, a: u32) {
+    // expression: a reserved name of a vector is E0208 case `reserved`, a name the type has (a
+    // built-in such as `f32x4.splat`, or a method of an impl) is no pattern, and one it lacks is
+    // E0208 at the step; any other head is no pattern either. A pattern that is none is E0201
+    // `not-value`, as for a struct's method.
+    fn builtin_headed(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, n: usize, a: u32) {
         if sg.cx.uses.unresolved(self.it, (n - self.base) as% u32) { return; }
         let (pk, px, py) = sigs.prim_of(tc_rows.tok_text(t, set, cut, self.it, a, false));
         let step = a + 2;
         if pk >= 1 && pk <= 3 && consteval.tk(t, a + 1) == terminals.T_DOT && consteval.tk(t, step) == terminals.T_IDENT {
             let ty = prim_ty(&mut sg.cx.tab, pk, px, py);
-            if self.bt.type_rel(&sg.cx.tab, ty, nm.tok_str.as_slice()[step as usize]) == UNK {
+            if pk == 2 && tc_rows.tok_text(t, set, cut, self.it, step, false).eq(mem.str_bytes("load_first_fault")) {
+                let mask = tc_builtins.mask_of(&mut sg.cx.tab, ty);
+                self.report_span(208, tc_rows.C_RESERVED, step, step, n as% u32, ty, mask, NONE);
+                return;
+            }
+            let s = nm.tok_str.as_slice()[step as usize];
+            let (_, _, _, inherent) = self.headless_method(sg, ds, ty, s, true);
+            let (_, _, _, traits) = self.headless_method(sg, ds, ty, s, false);
+            if self.bt.type_rel(&sg.cx.tab, ty, s) == UNK && !inherent && !traits {
                 self.report_span(208, 0, step, step, n as% u32, ty, NONE, NONE);
                 return;
             }
