@@ -11,6 +11,7 @@ import mir_set;
 import test_mir_build;
 import test_mir_live;
 import text;
+import prims.col;
 import prims.test_util;
 import std.debug;
 import std.vec;
@@ -80,6 +81,13 @@ fn last_through(h: &mut test_mir_live.H, k: u8) {
     h.through(s, k);
 }
 
+// `mir_init.decide` of body 0, every span at offset 0.
+fn decide0(m: &mut mir.Mir) -> bool {
+    let okey = col.filled(m.hi(0, mir.P_OPND) - m.lo(0, mir.P_OPND), 0u32);
+    let skey = col.filled(m.hi(0, mir.P_STMT) - m.lo(0, mir.P_STMT), 0u32);
+    return mir_init.decide(m, 0, okey.as_slice(), skey.as_slice());
+}
+
 fn runs(h: &test_mir_live.H, d: usize) -> u8 {
     return h.m.d_runs.as_slice()[d];
 }
@@ -136,7 +144,7 @@ test fn answers_in_a_block() {
     let moved = drop_end(&mut h, 3);
     let ended = drop_end(&mut h, 4);
     debug.assert(orders_agree(&h.m, 0, 1), "one answer in every order");
-    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(decide0(&mut h.m), "decided");
     debug.assert(runs(&h, held) == mir.RUNS_ALWAYS, "an assigned local holds a value");
     debug.assert(runs(&h, again) == mir.RUNS_NEVER, "a dropped local holds none");
     debug.assert(runs(&h, param) == mir.RUNS_ALWAYS, "a param holds a value at entry");
@@ -167,7 +175,7 @@ test fn joins_and_flags() {
     let both = drop_end(&mut h, 3);
     let param = drop_end(&mut h, 0);
     debug.assert(orders_agree(&h.m, 0, 2), "one answer in every order");
-    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(decide0(&mut h.m), "decided");
     debug.assert(runs(&h, some) == mir.RUNS_FLAG, "moved on one path");
     debug.assert(runs(&h, none) == mir.RUNS_NEVER, "moved on every path");
     debug.assert(runs(&h, both) == mir.RUNS_ALWAYS, "assigned on every path");
@@ -195,7 +203,7 @@ test fn loops() {
     let out2 = drop_end(&mut h, 2);
     let out3 = drop_end(&mut h, 3);
     debug.assert(orders_agree(&h.m, 0, 3), "one answer in every order");
-    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(decide0(&mut h.m), "decided");
     debug.assert(runs(&h, head) == mir.RUNS_FLAG, "a move at the loop's end reaches its head");
     debug.assert(runs(&h, out1) == mir.RUNS_ALWAYS, "assigned in the head after the drop");
     debug.assert(runs(&h, out2) == mir.RUNS_FLAG, "moved in some iteration");
@@ -228,7 +236,7 @@ test fn parts_and_dereferences() {
     h.through(a, mir.PJ_DEREF_MUT);
     h.m.stm.drow.as_mut_slice()[a] = stands as% u32;
     debug.assert(orders_agree(&h.m, 0, 4), "one answer in every order");
-    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(decide0(&mut h.m), "decided");
     debug.assert(runs(&h, part) == mir.RUNS_ALWAYS, "the drop of a part is answered from its root");
     debug.assert(runs(&h, whole) == mir.RUNS_ALWAYS, "a part moved or dropped leaves the local init");
     debug.assert(runs(&h, written) == mir.RUNS_ALWAYS, "a write of a part inits the local");
@@ -271,7 +279,7 @@ test fn replaced_values() {
     let twice_c = drop_old(&mut h, 4, 50);
     let lost = drop_old(&mut h, 1, 70);
     debug.assert(orders_agree(&h.m, 0, 5), "one answer in every order");
-    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(decide0(&mut h.m), "decided");
     debug.assert(runs(&h, kept) == mir.RUNS_ALWAYS && runs(&h, gone) == mir.RUNS_NEVER, "over a value, over a moved one");
     debug.assert(runs(&h, tested) == mir.RUNS_FLAG && flagged(&h, 2), "over a value moved on one path");
     debug.assert(runs(&h, mixed_a) == mir.RUNS_FLAG && runs(&h, mixed_b) == mir.RUNS_FLAG && flagged(&h, 3), "one drop reached with two answers is tested");
@@ -292,17 +300,17 @@ test fn refusals() {
     let _ = h.konst(2);
     let a = drop_old(&mut h, 1, 10);
     let b = drop_old(&mut h, 2, 10);
-    debug.assert(!mir_init.decide(&mut h.m, 0), "two holders");
+    debug.assert(!decide0(&mut h.m), "two holders");
     debug.assert(runs(&h, a) == mir.RUNS_UNKNOWN && runs(&h, b) == mir.RUNS_UNKNOWN && h.m.stm.len() == 4, "nothing written");
     // a statement kind and an rvalue the pass does not know
     let mut u = test_mir_live.body(2, 0);
     u.block(mir.T_RETURN, &[0u32; 0]);
     let _ = u.stmt(9, 1);
-    debug.assert(!mir_init.decide(&mut u.m, 0), "an unknown statement kind");
+    debug.assert(!decide0(&mut u.m), "an unknown statement kind");
     let mut v = test_mir_live.body(2, 0);
     v.block(mir.T_RETURN, &[0u32; 0]);
     let _ = v.stmt(mir.K_ASSIGN, 1);
-    debug.assert(!mir_init.decide(&mut v.m, 0), "an assignment without an rvalue");
+    debug.assert(!decide0(&mut v.m), "an assignment without an rvalue");
 }
 
 // The uses after a move of body 0 of h as `stmt:operand:site ` (`-` for no operand), found with

@@ -21,7 +21,9 @@
 //   the statement pool, in order).
 // - statements (`Stm`): kind (`K_*`), node, and by kind a destination place, an rvalue (`RV_*`)
 //   with its operands, loans, the call's token, target fact row, flows and stores.
-// - operands: mode (`O_*`), place, node.
+// - operands: mode (`O_*`), place, node, the token range of its span when that is not its
+//   node's (a start with no end: a span inside that token), and for a move held before the later operands of an expression that expression's
+//   node (stage0's `operand_moves`: a use of the place inside it is case `operand` of E0502).
 // - loans: place, creation node, the loan reborrowed whole, flags (`NF_*`).
 // - drops: one row per scheduled drop: point (`DP_*` with its token or node), owner (`DO_*`
 //   with its node, statement, part, value range), head (`H_*`), the holder (the owner key of the
@@ -30,6 +32,9 @@
 //   and owner) and `DF_DUE`. A statement names the row it decides (`Stm.drow`).
 // - loops: head, exit, and the first block after the loop's blocks.
 // - deep: the types whose drop reaches references.
+// - moved: the uses after a move a report names (E0502), from the init dataflow: the operand
+//   that is the use (NONE: the statement's own access, at the statement's node and span), the
+//   place used, and the `move` operand that moved it.
 // - words: per call its flows (argument index << 1 | copy) then its stores (two words each:
 //   target << 1 | view, source << 1 | copy).
 //
@@ -192,7 +197,8 @@ pub const P_DROP: usize = 7;
 pub const P_LOOP: usize = 8;
 pub const P_DEEP: usize = 9;
 pub const P_WORD: usize = 10;
-const POOLS: usize = 11;
+pub const P_MOVED: usize = 11;
+const POOLS: usize = 12;
 
 // The statement columns: the pool of a `Mir`, and a builder's statements in the order made
 // (`blk` the block each belongs to) before they are laid out by block.
@@ -223,11 +229,14 @@ pub struct Stm {
     // the drop row the statement decides (NONE: none): a drop's own, and that of an assignment
     // through a dereference that stands for the drop of the value it replaces
     pub drow: vec.Vec<u32>,
+    // the token range of the statement's span when that is not its node's (NONE: the node's)
+    pub sa: vec.Vec<u32>,
+    pub sb: vec.Vec<u32>,
 }
 
 impl Stm {
     pub fn new() -> Stm {
-        return Stm.{ kind: vec.Vec::<u8>.new(), flags: vec.Vec::<u8>.new(), node: vec.Vec::<u32>.new(), blk: vec.Vec::<u32>.new(), local: vec.Vec::<u32>.new(), plo: vec.Vec::<u32>.new(), pn: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), rv: vec.Vec::<u8>.new(), opd_lo: vec.Vec::<u32>.new(), opd_n: vec.Vec::<u32>.new(), loan: vec.Vec::<u32>.new(), x: vec.Vec::<u32>.new(), aux: vec.Vec::<u32>.new(), w_lo: vec.Vec::<u32>.new(), nf: vec.Vec::<u32>.new(), ns: vec.Vec::<u32>.new(), drow: vec.Vec::<u32>.new() };
+        return Stm.{ kind: vec.Vec::<u8>.new(), flags: vec.Vec::<u8>.new(), node: vec.Vec::<u32>.new(), blk: vec.Vec::<u32>.new(), local: vec.Vec::<u32>.new(), plo: vec.Vec::<u32>.new(), pn: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), rv: vec.Vec::<u8>.new(), opd_lo: vec.Vec::<u32>.new(), opd_n: vec.Vec::<u32>.new(), loan: vec.Vec::<u32>.new(), x: vec.Vec::<u32>.new(), aux: vec.Vec::<u32>.new(), w_lo: vec.Vec::<u32>.new(), nf: vec.Vec::<u32>.new(), ns: vec.Vec::<u32>.new(), drow: vec.Vec::<u32>.new(), sa: vec.Vec::<u32>.new(), sb: vec.Vec::<u32>.new() };
     }
 
     pub fn len(&self) -> usize {
@@ -253,6 +262,8 @@ impl Stm {
         self.nf.truncate(n);
         self.ns.truncate(n);
         self.drow.truncate(n);
+        self.sa.truncate(n);
+        self.sb.truncate(n);
     }
 
     // A statement of kind k at node `node` in block blk, every other column empty. Its row.
@@ -275,6 +286,8 @@ impl Stm {
         self.nf.push(0);
         self.ns.push(0);
         self.drow.push(NONE);
+        self.sa.push(NONE);
+        self.sb.push(NONE);
         return self.kind.len() - 1;
     }
 
@@ -298,6 +311,8 @@ impl Stm {
         self.nf.push(s.nf.as_slice()[i]);
         self.ns.push(s.ns.as_slice()[i]);
         self.drow.push(s.drow.as_slice()[i]);
+        self.sa.push(s.sa.as_slice()[i]);
+        self.sb.push(s.sb.as_slice()[i]);
     }
 }
 
@@ -323,10 +338,11 @@ pub struct Mir {
     pub l_mfrom: vec.Vec<u32>,
     pub l_mto: vec.Vec<u32>,
     pub l_flags: vec.Vec<u16>,
-    // projections
+    // projections, and the type of the place each ends
     pub j_kind: vec.Vec<u8>,
     pub j_a: vec.Vec<u32>,
     pub j_b: vec.Vec<u32>,
+    pub j_ty: vec.Vec<u32>,
     // blocks, successors
     pub b_term: vec.Vec<u8>,
     pub b_succ: vec.Vec<u32>,
@@ -342,6 +358,9 @@ pub struct Mir {
     pub o_pn: vec.Vec<u32>,
     pub o_ty: vec.Vec<u32>,
     pub o_node: vec.Vec<u32>,
+    pub o_sa: vec.Vec<u32>,
+    pub o_sb: vec.Vec<u32>,
+    pub o_whole: vec.Vec<u32>,
     // loans
     pub n_local: vec.Vec<u32>,
     pub n_plo: vec.Vec<u32>,
@@ -372,6 +391,15 @@ pub struct Mir {
     pub lp_end: vec.Vec<u32>,
     pub deep: vec.Vec<u32>,
     pub words: vec.Vec<u32>,
+    // uses after a move a report names
+    pub mv_use: vec.Vec<u32>,
+    pub mv_node: vec.Vec<u32>,
+    pub mv_sa: vec.Vec<u32>,
+    pub mv_sb: vec.Vec<u32>,
+    pub mv_local: vec.Vec<u32>,
+    pub mv_plo: vec.Vec<u32>,
+    pub mv_pn: vec.Vec<u32>,
+    pub mv_site: vec.Vec<u32>,
 }
 
 // No body, for a program of nd decls.
@@ -397,6 +425,7 @@ pub fn new(nd: usize) -> Mir {
         j_kind: vec.Vec::<u8>.new(),
         j_a: vec.Vec::<u32>.new(),
         j_b: vec.Vec::<u32>.new(),
+        j_ty: vec.Vec::<u32>.new(),
         b_term: vec.Vec::<u8>.new(),
         b_succ: vec.Vec::<u32>.new(),
         b_nsucc: vec.Vec::<u32>.new(),
@@ -410,6 +439,9 @@ pub fn new(nd: usize) -> Mir {
         o_pn: vec.Vec::<u32>.new(),
         o_ty: vec.Vec::<u32>.new(),
         o_node: vec.Vec::<u32>.new(),
+        o_sa: vec.Vec::<u32>.new(),
+        o_sb: vec.Vec::<u32>.new(),
+        o_whole: vec.Vec::<u32>.new(),
         n_local: vec.Vec::<u32>.new(),
         n_plo: vec.Vec::<u32>.new(),
         n_pn: vec.Vec::<u32>.new(),
@@ -436,6 +468,14 @@ pub fn new(nd: usize) -> Mir {
         lp_end: vec.Vec::<u32>.new(),
         deep: vec.Vec::<u32>.new(),
         words: vec.Vec::<u32>.new(),
+        mv_use: vec.Vec::<u32>.new(),
+        mv_node: vec.Vec::<u32>.new(),
+        mv_sa: vec.Vec::<u32>.new(),
+        mv_sb: vec.Vec::<u32>.new(),
+        mv_local: vec.Vec::<u32>.new(),
+        mv_plo: vec.Vec::<u32>.new(),
+        mv_pn: vec.Vec::<u32>.new(),
+        mv_site: vec.Vec::<u32>.new(),
     };
 }
 
@@ -456,7 +496,8 @@ impl Mir {
         if p == P_DROP { return self.d_point.len(); }
         if p == P_LOOP { return self.lp_head.len(); }
         if p == P_DEEP { return self.deep.len(); }
-        return self.words.len();
+        if p == P_WORD { return self.words.len(); }
+        return self.mv_use.len();
     }
 
     // The first row of body b in pool p, and the row after its last.
@@ -518,6 +559,7 @@ impl Mir {
         self.j_kind.truncate(j);
         self.j_a.truncate(j);
         self.j_b.truncate(j);
+        self.j_ty.truncate(j);
         let k = self.lo(b, P_BLOCK);
         self.b_term.truncate(k);
         self.b_succ.truncate(k);
@@ -535,6 +577,9 @@ impl Mir {
         self.o_pn.truncate(o);
         self.o_ty.truncate(o);
         self.o_node.truncate(o);
+        self.o_sa.truncate(o);
+        self.o_sb.truncate(o);
+        self.o_whole.truncate(o);
         let l = self.lo(b, P_LOAN);
         self.n_local.truncate(l);
         self.n_plo.truncate(l);
@@ -566,6 +611,15 @@ impl Mir {
         self.deep.truncate(dp);
         let w = self.lo(b, P_WORD);
         self.words.truncate(w);
+        let v = self.lo(b, P_MOVED);
+        self.mv_use.truncate(v);
+        self.mv_node.truncate(v);
+        self.mv_sa.truncate(v);
+        self.mv_sb.truncate(v);
+        self.mv_local.truncate(v);
+        self.mv_plo.truncate(v);
+        self.mv_pn.truncate(v);
+        self.mv_site.truncate(v);
     }
 
     // A local of the last body. Its body-local id.
@@ -594,7 +648,23 @@ impl Mir {
         self.o_pn.push(pn);
         self.o_ty.push(ty);
         self.o_node.push(node);
+        self.o_sa.push(NONE);
+        self.o_sb.push(NONE);
+        self.o_whole.push(NONE);
         return id;
+    }
+
+    // A use after a move of the last body that a report names: the operand that is the use
+    // (NONE: statement s's own access), the place used, the `move` operand.
+    pub fn moved(&mut self, use_: u32, s: usize, local: u32, plo: u32, pn: u32, site: u32) {
+        self.mv_use.push(use_);
+        self.mv_node.push(self.stm.node.as_slice()[s]);
+        self.mv_sa.push(self.stm.sa.as_slice()[s]);
+        self.mv_sb.push(self.stm.sb.as_slice()[s]);
+        self.mv_local.push(local);
+        self.mv_plo.push(plo);
+        self.mv_pn.push(pn);
+        self.mv_site.push(site);
     }
 
     // A drop row of the last body, with no holder and no answer. Its body-local id.

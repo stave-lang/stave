@@ -10,7 +10,9 @@
 // covers it, its path dependencies, and the shipped `std` and `runtime` from the library
 // directory (`$STAVE_STD_DIR`, else next to the binary as for stage0). It writes the requested dumps as `DIR/STAGE.txt` (contracts/stage-gates.md), byte for
 // byte stage0's for the stages stage1 has, and prints its diagnostics to stderr in stage0's text
-// (or JSON lines). `-o` is accepted and unused: no code is generated yet. A `sigs` or `kinds`
+// (or JSON lines); with the `diags` dump it also writes `DIR/diags.undecided`, the fns whose
+// E0502 reports it does not decide (`diag_moved`). `-o` is accepted and unused: no code is
+// generated yet. A `sigs` or `kinds`
 // dump whose signatures need a const form stage1 does not evaluate yet is not written; one line
 // on stderr says so. Exit codes: 0 done,
 // 1 diagnostics, 2 usage, 3 internal error (a diagnostic the registry cannot build).
@@ -21,6 +23,7 @@ import decls;
 import diag;
 import diag_lex;
 import diag_manifest;
+import diag_moved;
 import diag_names;
 import diag_kinds;
 import diag_sigs;
@@ -338,13 +341,6 @@ fn main() -> i32 {
     holds.alias_cycles(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree, typing.as_slice());
     diag_sigs.eval_diags(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &cut);
     let ft = diag_out.file_table(&fl, root_dir(cli.root.as_str()).as_str());
-    let rows = d.order(ft.rank.as_slice());
-    let shown = diag_out.render(&d, rows.as_slice(), &ft, &set, cli.json);
-    if d.bad.get() {
-        io.eprint("stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return EXIT_BUG;
-    }
-    let _ = io.write_all(2, shown.as_slice());
     if cli.dump_dir.len() > 0 {
         match io.create_dir_all(cli.dump_dir.as_str()) {
             Result.Ok(_) => {}
@@ -407,28 +403,47 @@ fn main() -> i32 {
                 Option.None => {}
             }
         }
-        // written when the body checker ran, as stage0 writes it when its borrow checker ran
-        // The kinds of the bodies' types grow the type table, so the MIR is built after every
-        // dump that numbers types.
-        if cli.want_mir {
-            match &mut tc {
-                Option.Some(c) => {
-                    let x86 = target.alias.as_bytes()[0] == 120;
-                    let st = stmts.build(&nm, &toks, &cut, &tree);
-                    let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
-                    let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
-                    let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
-                    let out = dump_mir.mir_txt(&m, &sg, &ds, &cut, &toks, &tree);
-                    let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
-                    if code != EXIT_OK { return code; }
-                }
-                Option.None => {}
+    }
+    // The MIR, when the body checker ran (as stage0's borrow checker runs), and the reports of
+    // its init dataflow (E0502). The kinds of the bodies' types grow the type table, so it is
+    // built after every dump that numbers types.
+    let mut mir_out: Option<vec.Vec<u8>> = Option.None;
+    let mut undecided = vec.Vec::<(u32, u32, u32)>.new();
+    match &mut tc {
+        Option.Some(c) => {
+            let x86 = target.alias.as_bytes()[0] == 120;
+            let st = stmts.build(&nm, &toks, &cut, &tree);
+            let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
+            let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
+            let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
+            let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
+            undecided = diag_moved.moved_diags(&mut d, &src);
+            if cli.want_mir { mir_out = Option.Some(dump_mir.mir_txt(&m, &sg, &ds, &cut, &toks, &tree)); }
+        }
+        Option.None => {}
+    }
+    let rows = d.order(ft.rank.as_slice());
+    let shown = diag_out.render(&d, rows.as_slice(), &ft, &set, cli.json);
+    if d.bad.get() {
+        io.eprint("stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
+        return EXIT_BUG;
+    }
+    let _ = io.write_all(2, shown.as_slice());
+    if cli.dump_dir.len() > 0 {
+        match &mir_out {
+            Option.Some(out) => {
+                let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
+                if code != EXIT_OK { return code; }
             }
+            Option.None => {}
         }
         if cli.want_diags {
             let out = dump.diags(&d, rows.as_slice(), &ft, &set);
             let code = write_dump(cli.dump_dir.as_str(), "diags.txt", out.as_slice());
             if code != EXIT_OK { return code; }
+            let und = diag_out.undecided_txt(&ft, undecided.as_slice());
+            let code2 = write_dump(cli.dump_dir.as_str(), "diags.undecided", und.as_slice());
+            if code2 != EXIT_OK { return code2; }
         }
     }
     if d.has_errors(rows.as_slice()) { return EXIT_USER; }

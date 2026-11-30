@@ -398,3 +398,19 @@ pub fn render(d: &diag.Diags, rows: &[u32], ft: &FileTable, set: &source.SourceS
     }
     return out;
 }
+
+// The spans whose E0502 reports this build does not decide (`diag_moved`), one line each:
+// `START END "FILE"`, the byte range and the file as the JSON lines write it.
+pub fn undecided_txt(ft: &FileTable, spans: &[(u32, u32, u32)]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..spans.len() {
+        let (f, s, z) = spans[i];
+        text.push_u32(&mut out, s);
+        out.push(32);
+        text.push_u32(&mut out, s + z);
+        out.push(32);
+        push_json_string(&mut out, ft.path.get(f as usize));
+        out.push(10);
+    }
+    return out;
+}

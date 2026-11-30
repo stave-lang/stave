@@ -45,7 +45,14 @@ names them.
   diagnostics are of those codes. E0005 counts as the bracket depth form (the item cut) and the
   expression form (the body checker); its type form comes from a later stage. No line holds the
   advisory `help` key that `--diagnostics json` may print: the gate does not compare it, and
-  stage1 need not print it.
+  stage1 need not print it. Of the borrow checker's codes stage1 reports E0502 (from its MIR's
+  init dataflow); beside `diags.txt` it writes `diags.undecided`, one line `START END "FILE"`
+  (the byte range of a fn, its file as the JSON lines write it) per fn whose E0502 reports it
+  does not decide: one it does not build yet (`?` in `mir`), one with reports whose error state
+  its checker does not know (stage0 may not borrow check it), or one with a report whose span or
+  place text it does not give. The gate leaves out stage0's E0502 lines whose primary span starts
+  in such a range and counts them; every other E0502 line of either compiler is compared. The
+  count is a ratchet, moved only down: at most `E0502_UNDECIDED_MAX` such lines over the corpus.
 - `ast` `KIND`: the grammar rule name of the node. A node of a pass-through rule (the expression
   levels `Expr` .. `Postfix`, grammar.ebnf header) with exactly one child node and no token of its
   own does not exist: its child takes its place, in `N` numbering and in every other dump.

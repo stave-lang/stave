@@ -158,13 +158,16 @@ pub struct Builder {
     pub v_plo: vec.Vec<u32>,
     pub v_pn: vec.Vec<u32>,
     pub v_ty: vec.Vec<u32>,
-    // operands not yet taken by a statement
+    // operands not yet taken by a statement, each with its span's token range when that is not
+    // its node's (NONE: the node's)
     pub p_mode: vec.Vec<u8>,
     pub p_local: vec.Vec<u32>,
     pub p_plo: vec.Vec<u32>,
     pub p_pn: vec.Vec<u32>,
     pub p_ty: vec.Vec<u32>,
     pub p_node: vec.Vec<u32>,
+    pub p_sa: vec.Vec<u32>,
+    pub p_sb: vec.Vec<u32>,
     // blocks: the open one (NONE: the path is closed), terminators, successors
     pub cur: u32,
     pub k_term: vec.Vec<u8>,
@@ -235,6 +238,8 @@ pub fn builder() -> Builder {
         p_pn: vec.Vec::<u32>.new(),
         p_ty: vec.Vec::<u32>.new(),
         p_node: vec.Vec::<u32>.new(),
+        p_sa: vec.Vec::<u32>.new(),
+        p_sb: vec.Vec::<u32>.new(),
         cur: NONE,
         k_term: vec.Vec::<u8>.new(),
         k_s0: vec.Vec::<u32>.new(),
@@ -348,6 +353,22 @@ impl Builder {
         self.p_pn.push(pn);
         self.p_ty.push(ty);
         self.p_node.push(node);
+        self.p_sa.push(NONE);
+        self.p_sb.push(NONE);
+    }
+
+    // The last waiting operand's span is tokens a..=b, not its node's.
+    pub fn pending_span(&mut self, a: u32, b: u32) {
+        let i = self.p_mode.len() - 1;
+        self.p_sa.as_mut_slice()[i] = a;
+        self.p_sb.as_mut_slice()[i] = b;
+    }
+
+    // Statement row s's span is tokens a..=b, not its node's (s NONE: no statement).
+    pub fn stmt_span(&mut self, s: u32, a: u32, b: u32) {
+        if s == NONE { return; }
+        self.stm.sa.as_mut_slice()[s as usize] = a;
+        self.stm.sb.as_mut_slice()[s as usize] = b;
     }
 
     // Forgets the last k waiting operands.
@@ -359,6 +380,8 @@ impl Builder {
         self.p_pn.truncate(n);
         self.p_ty.truncate(n);
         self.p_node.truncate(n);
+        self.p_sa.truncate(n);
+        self.p_sb.truncate(n);
     }
 
     // ---------- kinds ----------
@@ -432,6 +455,9 @@ impl Builder {
             let pn = self.p_pn.as_slice()[i];
             if mode == mir.O_MOVE && pn == 0 { self.unlist(local); }
             let o = m.opnd(mode, local, self.p_plo.as_slice()[i], pn, self.p_ty.as_slice()[i], self.p_node.as_slice()[i]);
+            let r = m.lo(self.body, mir.P_OPND) + o as usize;
+            m.o_sa.as_mut_slice()[r] = self.p_sa.as_slice()[i];
+            m.o_sb.as_mut_slice()[r] = self.p_sb.as_slice()[i];
             if i == first { id = o; }
         }
         self.drop_pending(k);
@@ -571,9 +597,10 @@ impl Builder {
     }
 
     // The last waiting operand takes its value here: something is still evaluated before the
-    // statement that takes it. A place is copied or moved into a temporary of its node; a
-    // constant and a temporary are values already.
-    pub fn hold(&mut self, x: &In, m: &mut mir.Mir) {
+    // statement that takes it, inside the expression whose last token is `wend`. A place is
+    // copied or moved into a temporary of its node, at the operand's span; a constant and a
+    // temporary are values already. A move held here is an earlier operand of that expression.
+    pub fn hold(&mut self, x: &In, m: &mut mir.Mir, wend: u32) {
         let i = self.p_mode.len() - 1;
         let mode = self.p_mode.as_slice()[i];
         if mode == mir.O_CONST || self.cur == NONE { return; }
@@ -582,10 +609,23 @@ impl Builder {
         if self.is_temp(m, local) && (moved || self.p_pn.as_slice()[i] == 0) { return; }
         let ty = self.p_ty.as_slice()[i];
         let node = self.p_node.as_slice()[i];
+        let sa = self.p_sa.as_slice()[i];
+        let sb = self.p_sb.as_slice()[i];
         let t = self.temp(x, m, ty, node, node);
-        let _ = self.assign(m, node, t, 0, 0, ty, true, mir.RV_USE, 1);
+        let s = self.assign(m, node, t, 0, 0, ty, true, mir.RV_USE, 1);
+        self.stmt_span(s, sa, sb);
+        if moved && s != NONE {
+            let o = m.lo(self.body, mir.P_OPND) + self.stm.opd_lo.as_slice()[s as usize] as usize;
+            m.o_whole.as_mut_slice()[o] = wend;
+        }
         if moved && self.needs_drop(x, ty) { self.temps.push(t); }
         self.op_of_place(x, m, t, 0, 0, ty, node, moved);
+        self.pending_span(sa, sb);
+    }
+
+    // The last token of row n.
+    pub fn last_tok(&self, x: &In, n: usize) -> u32 {
+        return x.tree.tok_end.as_slice()[n] - 1;
     }
 
     // A fresh temporary of type ty at row n takes `rv(the last k waiting operands)`; its value

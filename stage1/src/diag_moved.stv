@@ -1,0 +1,266 @@
+// E0502, a use after a move (borrow): the reports of the init dataflow's `moved` rows of the
+// MIR (`mir_init`), as stage0's borrow checker words them (crates/stave-borrow `report.rs`). The
+// pass reads the rows and decides nothing of its own: per row the use's span (its operand's, or
+// its statement's), the move's span (the `move` operand's), the moved place's text, and whether
+// the use lies inside the expression whose earlier operand made the move (case `operand`, with
+// the used place's text).
+//
+// A fn is reported for all its bodies or not at all. Not reported, and listed as undecided (the
+// span of its `fn` item): a fn the builder does not build yet (`?`), and a fn with rows whose
+// error state the checker does not know (`tc_facts.B_ERROR_UNK`: stage0 may not borrow check
+// it) or with a row whose spans or place text this pass cannot give. A fn built with no row has
+// no report; a fn with an error, an unsupported form, or a builder disagreement is not borrow
+// checked, as in stage0.
+//
+// Place text: the root's name (a param, binding, or capture: its identifier; `self`), `.name`
+// for a struct or variant field (`.i` for a tuple element or an unnamed field), `[_]` for an
+// index, a `*` prefix per dereference; a Vec's elements add nothing. A place rooted in any other
+// local (a temporary, a static's storage) or through a column is not given.
+import ast;
+import decls;
+import diag;
+import diag_tc;
+import generated.terminals;
+import intern;
+import layout;
+import lex;
+import mir;
+import modules;
+import source;
+import tc_facts;
+import tc_rows;
+import text;
+import ir.types;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = mir.NONE;
+
+// What the pass reads.
+pub view struct Src {
+    pub m: &mir.Mir,
+    pub tc: &tc_rows.Typeck,
+    pub ds: &decls.Decls,
+    pub nm: &intern.Interned,
+    pub tab: &types.Table,
+    pub tree: &ast.Ast,
+    pub t: &lex.Tokens,
+    pub lx: &lex.Lexer,
+    pub set: &source.SourceSet,
+}
+
+// One report, rendered.
+struct Row {
+    case_op: bool,
+    place: vec.Vec<u8>,
+    moved: vec.Vec<u8>,
+    use_: (u32, u32, u32),
+    mv: (u32, u32, u32),
+}
+
+// The span of tokens a..=b, else (a NONE) node row n's; None for neither, and for a span inside
+// token a (b NONE: an f-string hole).
+fn span_of(s: &Src, n: u32, a: u32, b: u32) -> Option<(u32, u32, u32)> {
+    if a != NONE {
+        if b == NONE || b < a || modules.file_of(s.t, a) != modules.file_of(s.t, b) { return Option.None; }
+        return Option.Some(diag_tc.tok_range(s.lx, s.set, s.t, a, b));
+    }
+    if n == NONE { return Option.None; }
+    return Option.Some(diag_tc.node_span(s.tree, s.lx, s.set, s.t, n));
+}
+
+// The source bytes of global token g, onto out.
+fn push_tok(s: &Src, g: u32, out: &mut vec.Vec<u8>) {
+    let (f, st, z) = modules.tok_span(s.lx, s.set, s.t, g);
+    out.extend_from_slice(&s.set.file(f as usize)[st as usize..(st + z) as usize]);
+}
+
+// The name a binding, param, or capture node n binds: its first identifier or `self` token.
+fn bound_name(s: &Src, n: u32, out: &mut vec.Vec<u8>) -> bool {
+    if n == NONE { return false; }
+    let a = s.tree.tok.as_slice()[n as usize];
+    let e = s.tree.tok_end.as_slice()[n as usize];
+    for g in a..e {
+        let k = s.t.kind.as_slice()[g as usize];
+        if k == terminals.T_IDENT || k == terminals.T_KW_SELF {
+            push_tok(s, g, out);
+            return true;
+        }
+        if k != terminals.T_KW_MUT && k != terminals.T_AMP { return false; }
+    }
+    return false;
+}
+
+// The member of decl p at index i (NONE: none).
+fn member(s: &Src, p: u32, i: u32) -> u32 {
+    let keys = s.tc.tq.mem_k.as_slice();
+    let (lo, hi) = layout.run_of(keys, p);
+    for k in lo..hi {
+        let d = s.tc.tq.mem_d.as_slice()[k];
+        if s.ds.index.as_slice()[d as usize] == i { return d; }
+    }
+    return NONE;
+}
+
+// `.name` of field decl f, else `.i`.
+fn push_field(s: &Src, out: &mut vec.Vec<u8>, f: u32, i: u32) {
+    out.push(46);
+    let nm = if f == NONE then NONE else s.ds.name.as_slice()[f as usize];
+    if nm == NONE {
+        text.push_u32(out, i);
+    } else {
+        out.extend_from_slice(s.nm.tab.text(nm as usize));
+    }
+}
+
+// The text of place (local, plo, pn) of body b; false when this pass does not give it.
+fn place_text(s: &Src, b: usize, local: u32, plo: u32, pn: u32, out: &mut vec.Vec<u8>) -> bool {
+    let m = s.m;
+    out.clear();
+    let lr = m.lo(b, mir.P_LOCAL) + local as usize;
+    if lr >= m.hi(b, mir.P_LOCAL) { return false; }
+    let role = m.l_role.as_slice()[lr];
+    if role != mir.R_PARAM && role != mir.R_BIND && role != mir.R_CAPTURE { return false; }
+    let mut derefs: usize = 0;
+    if !bound_name(s, m.l_node.as_slice()[lr], out) { return false; }
+    let mut ty = m.l_ty.as_slice()[lr];
+    let j0 = m.lo(b, mir.P_PROJ) + plo as usize;
+    if j0 + pn as usize > m.j_ty.len() { return false; }
+    for j in j0..j0 + pn as usize {
+        let k = m.j_kind.as_slice()[j];
+        let a = m.j_a.as_slice()[j];
+        let tag = if ty == NONE || ty as usize >= s.tab.len() then 255u8 else s.tab.tag_of(ty);
+        if k <= mir.PJ_DEREF_RAW {
+            derefs = derefs + 1;
+        } else if k == mir.PJ_FIELD {
+            if tag == types.TK_TUPLE {
+                push_field(s, out, NONE, a);
+            } else if tag == types.TK_ADT {
+                push_field(s, out, member(s, s.tab.a_of(ty), a), a);
+            } else {
+                return false;
+            }
+        } else if k == mir.PJ_ENUM_FIELD {
+            if tag != types.TK_ADT { return false; }
+            let f = m.j_b.as_slice()[j];
+            let v = member(s, s.tab.a_of(ty), a);
+            push_field(s, out, if v == NONE then NONE else member(s, v, f), f);
+        } else if k == mir.PJ_INDEX {
+            out.extend_from_slice(mem.str_bytes("[_]"));
+        } else if k != mir.PJ_ELEMS {
+            return false;
+        }
+        ty = m.j_ty.as_slice()[j];
+    }
+    if derefs > 0 {
+        let mut stars = vec.Vec::<u8>.with_capacity(derefs + out.len());
+        for _i in 0..derefs {
+            stars.push(42);
+        }
+        stars.extend_from_slice(out.as_slice());
+        out.clear();
+        out.extend_from_slice(stars.as_slice());
+    }
+    return true;
+}
+
+// The span of operand row o.
+fn opnd_span(s: &Src, o: usize) -> Option<(u32, u32, u32)> {
+    let m = s.m;
+    return span_of(s, m.o_node.as_slice()[o], m.o_sa.as_slice()[o], m.o_sb.as_slice()[o]);
+}
+
+// Report row r of body b, rendered; None when this pass does not give it.
+fn render(s: &Src, b: usize, r: usize) -> Option<Row> {
+    let m = s.m;
+    let o0 = m.lo(b, mir.P_OPND);
+    let site = o0 + m.mv_site.as_slice()[r] as usize;
+    let u = m.mv_use.as_slice()[r];
+    let got_use = if u != NONE then opnd_span(s, o0 + u as usize) else span_of(s, m.mv_node.as_slice()[r], m.mv_sa.as_slice()[r], m.mv_sb.as_slice()[r]);
+    let got_mv = opnd_span(s, site);
+    let mut moved = vec.Vec::<u8>.new();
+    if !place_text(s, b, m.o_local.as_slice()[site], m.o_plo.as_slice()[site], m.o_pn.as_slice()[site], &mut moved) { return Option.None; }
+    let mut us = (0u32, 0u32, 0u32);
+    let mut ms = (0u32, 0u32, 0u32);
+    match got_use {
+        Option.Some(v) => {
+            us = v;
+        }
+        Option.None => {
+            return Option.None;
+        }
+    }
+    match got_mv {
+        Option.Some(v) => {
+            ms = v;
+        }
+        Option.None => {
+            return Option.None;
+        }
+    }
+    // stage0's `operand_moves`: the use lies after the move, inside the expression that held it
+    let wend = m.o_whole.as_slice()[site];
+    let mut case_op = false;
+    if wend != NONE && us.0 == ms.0 && us.1 > ms.1 {
+        let (wf, ws, wz) = modules.tok_span(s.lx, s.set, s.t, wend);
+        case_op = wf == us.0 && us.1 + us.2 <= ws + wz;
+    }
+    let mut place = vec.Vec::<u8>.new();
+    if case_op && !place_text(s, b, m.mv_local.as_slice()[r], m.mv_plo.as_slice()[r], m.mv_pn.as_slice()[r], &mut place) { return Option.None; }
+    return Option.Some(Row.{ case_op: case_op, place: place, moved: moved, use_: us, mv: ms });
+}
+
+// The E0502 diagnostics of every fn of m into d. The undecided fns' spans (file, start, size)
+// are returned, in body order.
+pub fn moved_diags(d: &mut diag.Diags, s: &Src) -> vec.Vec<(u32, u32, u32)> {
+    let m = s.m;
+    let mut undecided = vec.Vec::<(u32, u32, u32)>.new();
+    let mut rows = vec.Vec::<Row>.new();
+    let nb = m.bodies();
+    let mut b: usize = 0;
+    while b < nb {
+        let top = b;
+        let mut end = b + 1;
+        while end < nb && m.k.as_slice()[end] != NONE {
+            end = end + 1;
+        }
+        b = end;
+        let st = m.state.as_slice()[top];
+        // a fn with no row has no report: stage0 finds none where it checks the fn
+        if st != mir.S_UNKNOWN && (st != mir.S_OK || m.lo(top, mir.P_MOVED) == m.hi(end - 1, mir.P_MOVED)) { continue; }
+        let dl = m.decl.as_slice()[top] as usize;
+        let mut ok = st == mir.S_OK && s.tc.fx.body.as_slice()[dl] & tc_facts.B_ERROR_UNK == 0;
+        rows.clear();
+        for x in top..end {
+            if !ok { break; }
+            for r in m.lo(x, mir.P_MOVED)..m.hi(x, mir.P_MOVED) {
+                match render(s, x, r) {
+                    Option.Some(row) => {
+                        rows.push(row);
+                    }
+                    Option.None => {
+                        ok = false;
+                    }
+                }
+            }
+        }
+        if !ok {
+            undecided.push(diag_tc.node_span(s.tree, s.lx, s.set, s.t, m.node.as_slice()[top]));
+            continue;
+        }
+        for i in 0..rows.len() {
+            let row = rows.get_ref(i);
+            if row.case_op {
+                d.begin(502, "operand");
+                d.arg("place", row.place.as_slice());
+                d.arg("moved", row.moved.as_slice());
+            } else {
+                d.begin(502, "");
+                d.arg("place", row.moved.as_slice());
+            }
+            d.role("move", row.mv.0, row.mv.1, row.mv.2);
+            d.end(row.use_.0, row.use_.1, row.use_.2);
+        }
+    }
+    return undecided;
+}

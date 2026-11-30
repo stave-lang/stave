@@ -57,6 +57,14 @@ const F_SCOPE: u8 = mb.F_CLOSURE + 1;
 const EW: usize = mb_closure_st.EW;
 const JW: usize = mb_closure_st.JW;
 
+// The byte offset a span starts at: token a's, else (a NONE) node row n's first token's; NONE
+// for neither.
+fn span_key(x: &mb.In, n: u32, a: u32) -> u32 {
+    let g = if a != NONE then a else if n != NONE then x.tree.tok.as_slice()[n as usize] else NONE;
+    if g == NONE { return NONE; }
+    return x.t.start.as_slice()[g as usize];
+}
+
 impl mb.Builder {
     pub fn closure_frame(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, op: u8) {
         if op == F_NESTED {
@@ -88,11 +96,11 @@ impl mb.Builder {
             m.refuse(self.state, self.why);
             return;
         }
-        let mut ok = self.finish_body(m);
+        let mut ok = self.finish_body(x, m);
         while ok && self.next_nested(x, m) {
             self.run(x, m);
             if self.state == mir.S_OK {
-                ok = self.finish_body(m);
+                ok = self.finish_body(x, m);
             } else if self.state == mir.S_UNSUPPORTED {
                 self.cl.unsupported = true;
                 m.refuse(self.state, self.why);
@@ -109,12 +117,20 @@ impl mb.Builder {
         m.refuse(self.state, self.why);
     }
 
-    // Lays the built body out and takes the init dataflow's answers for its drops. False, the
-    // fn refused, when that pass does not answer for the body.
-    fn finish_body(&mut self, m: &mut mir.Mir) -> bool {
+    // Lays the built body out and takes the init dataflow's answers for its drops and moved
+    // uses. False, the fn refused, when that pass does not answer for the body.
+    fn finish_body(&mut self, x: &mb.In, m: &mut mir.Mir) -> bool {
         self.lay_out(m);
         let b = m.bodies() - 1;
-        if mir_init.decide(m, b) { return true; }
+        let mut okey = vec.Vec::<u32>.new();
+        for o in m.lo(b, mir.P_OPND)..m.hi(b, mir.P_OPND) {
+            okey.push(span_key(x, m.o_node.as_slice()[o], m.o_sa.as_slice()[o]));
+        }
+        let mut skey = vec.Vec::<u32>.new();
+        for s in m.lo(b, mir.P_STMT)..m.hi(b, mir.P_STMT) {
+            skey.push(span_key(x, m.stm.node.as_slice()[s], m.stm.sa.as_slice()[s]));
+        }
+        if mir_init.decide(m, b, okey.as_slice(), skey.as_slice()) { return true; }
         self.unknown(mir.Q_INIT);
         return false;
     }
