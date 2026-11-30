@@ -768,14 +768,12 @@ impl tc_rows.Typeck {
     fn check_rows(&mut self, tab: &mut types.Table, lo: usize, s: usize, st: u32) {
         self.srch.begin();
         let hi = self.mr_pat.len();
+        self.srch.fast_begin(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, &self.mr_pat.as_slice()[lo..hi], st);
         let mut arm_start: usize = 0;
         for i in lo..hi {
             let fl = self.mr_fl.as_slice()[i];
             if i > lo && self.mr_arm.as_slice()[i - 1] != self.mr_arm.as_slice()[i] {
-                if self.mr_fl.as_slice()[i - 1] & R_GUARDED != 0 {
-                    self.srch.prev.truncate(arm_start);
-                    self.srch.prev_node.truncate(arm_start);
-                }
+                if self.mr_fl.as_slice()[i - 1] & R_GUARDED != 0 { self.srch.truncate_prev(&self.pats, arm_start); }
                 arm_start = self.srch.prev.len();
             }
             let p = self.mr_pat.as_slice()[i];
@@ -792,15 +790,11 @@ impl tc_rows.Typeck {
                 self.report(301, if fl & R_ALT != 0 then tc_rows.C_ALTERNATIVE else 0u8, node, NONE, NONE, cover);
             }
             if fl & R_GUARDED == 0 || fl & R_ALT != 0 {
-                self.srch.prev.push(p);
                 let node = self.mr_node.as_slice()[i];
-                self.srch.prev_node.push(node);
+                self.srch.push_prev(&self.pats, p, node);
             }
         }
-        if hi > lo && self.mr_fl.as_slice()[hi - 1] & R_GUARDED != 0 {
-            self.srch.prev.truncate(arm_start);
-            self.srch.prev_node.truncate(arm_start);
-        }
+        if hi > lo && self.mr_fl.as_slice()[hi - 1] & R_GUARDED != 0 { self.srch.truncate_prev(&self.pats, arm_start); }
         let k = self.srch.prev.len();
         let open = self.srch.useful_row(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, k, 0, st);
         if self.srch.exceeded {

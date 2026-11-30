@@ -13,6 +13,7 @@ import kinds;
 import sigs;
 import tc_rows;
 import test_kit;
+import text;
 import typeck;
 import std.debug;
 import std.mem;
@@ -421,6 +422,53 @@ test fn search_limits() {
     let m = messages(&d);
     debug.assert(test_kit.has(m.as_slice(), "pattern on `(bool, bool,"), "E0300 `limit-split`");
     debug.assert(d.len() == 1, "the limit alone: no arm reported unreachable");
+}
+
+// A match on `u16`: one arm of the n alternatives `0 | 1 | .. | n - 1`, the arms `rest`, `_`.
+fn literal_arms(n: u32, rest: &[u8]) -> string.String {
+    let mut b = vec.Vec::<u8>.new();
+    b.extend_from_slice(mem.str_bytes("fn f(x: u16) -> u32 {\n    return match x {\n        0"));
+    for i in 1..n {
+        b.extend_from_slice(mem.str_bytes(" | "));
+        text.push_u32(&mut b, i);
+    }
+    b.extend_from_slice(mem.str_bytes(" => 1,\n"));
+    b.extend_from_slice(rest);
+    b.extend_from_slice(mem.str_bytes("        _ => 3,\n    };\n}\nfn main() {}\n"));
+    return text.string_of(b.as_slice());
+}
+
+test fn int_and_char_literal_arms() {
+    let (d, _) = check("fn a(x: u8) -> u32 {\n    return match x {\n        0..=99 => 1,\n        100..=199 | 250 => 2,\n        200..=255 => 3,\n        7 => 4,\n        150..=160 => 5,\n    };\n}\nfn b(x: i8, g: bool) -> u32 {\n    return match x {\n        -128..=-1 => 1,\n        0 | 1 if g => 2,\n        0 => 3,\n        1..=126 => 4,\n    };\n}\nfn c(x: char) -> u32 {\n    return match x {\n        'a'..='z' => 1,\n        'q' => 2,\n        '\\0'..='`' => 3,\n        '{'..='\\u{10ffff}' => 4,\n    };\n}\nfn e(x: u32) -> u32 {\n    return match x {\n        5 => 1,\n        5 => 2,\n        _ => 3,\n    };\n}\nfn h(x: u8) -> u32 {\n    return match x {\n        _ => 1,\n        3 => 2,\n    };\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "unreachable match arm\n") == 5, "`7` and `150..=160` in `a`, `'q'`, the second `5`, the `3` after `_`");
+    debug.assert(occurrences(ms, "non-exhaustive match on `i8`\n") == 1, "127 is left in `b`: the guarded arm covers nothing after it");
+    debug.assert(d.len() == 6, "`a` and `c` cover every value");
+}
+
+test fn literal_arms_past_the_step_limit() {
+    // each `0..=299` costs 46050 calls, most of them in its covering row's search: the 22nd
+    // passes the limit there, so the later ones are not reported and the match is too large
+    let mut rest = vec.Vec::<u8>.new();
+    for _ in 0..25u32 {
+        rest.extend_from_slice(mem.str_bytes("        0..=299 => 2,\n"));
+    }
+    let s = literal_arms(300, rest.as_slice());
+    let (d, _) = check(s.as_str());
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "unreachable match arm\n") == 22, "the ranges up to the limit");
+    debug.assert(occurrences(ms, "pattern on `u16` is too large to check for exhaustiveness\n") == 1, "E0300 `limit-split`: the match ends with `_`");
+    debug.assert(d.len() == 23, "nothing else");
+}
+
+test fn many_literal_arms() {
+    let s = literal_arms(8000, mem.str_bytes("        5 => 2,\n"));
+    let (d, _) = check(s.as_str());
+    let m = messages(&d);
+    debug.assert(occurrences(m.as_slice(), "unreachable match arm\n") == 1, "the `5` after the 8000 values");
+    debug.assert(d.len() == 1, "the `_` covers the rest of `u16`");
 }
 
 test fn slice_alignment() {

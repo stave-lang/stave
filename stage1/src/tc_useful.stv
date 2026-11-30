@@ -19,6 +19,15 @@
 // columns nested past `SEARCH_DEPTH` or more than `SEARCH_STEPS` calls make every later call
 // answer "useful" and the check reports the limit (E0300 `limit`).
 //
+// A match on an int or `char` whose rows are all wildcards and ranges is checked in its fast form
+// (`fast_begin`), with the answers and the call counts of the search above: on such a column every
+// row of a candidate's matrix has width 0, so a candidate (a piece between two cuts) is useful iff
+// no row is a wildcard and no row's range holds its first value. The rows so far are a `Line` over
+// the cut values of every row of the match: the cuts present, counted by a Fenwick tree, and the
+// values no row covers, by union-find towards the larger values; a head asks for the first value
+// of its range no row covers and the pieces before it. A row leaving the rows rebuilds the line;
+// the search for the covering row grows a second line one row at a time.
+//
 // Types: a reference is peeled; an enum's variants and a struct's fields are `layout.Parts`
 // (substituted, `TALL` read as the error type); a tuple's elements; `bool`; an int type's range;
 // `char` as two ranges around the surrogates; any other type is opaque (only a wildcard covers
@@ -220,6 +229,15 @@ pub struct Search {
     // the rows of a check so far (pattern rows), their pattern nodes
     pub prev: vec.Vec<u32>,
     pub prev_node: vec.Vec<u32>,
+    // the fast form: whether this check has it, the cut values sorted (the line's points), the
+    // points of each domain interval's low end and of the value after its high end, the line of
+    // the rows so far and that of the covering row's search
+    fast: bool,
+    u_h: vec.Vec<u64>,
+    u_l: vec.Vec<u64>,
+    fd: vec.Vec<u32>,
+    main: Line,
+    cov: Line,
 }
 
 pub fn search() -> Search {
@@ -260,7 +278,153 @@ pub fn search() -> Search {
         cut_l: vec.Vec::<u64>.new(),
         prev: vec.Vec::<u32>.new(),
         prev_node: vec.Vec::<u32>.new(),
+        fast: false,
+        u_h: vec.Vec::<u64>.new(),
+        u_l: vec.Vec::<u64>.new(),
+        fd: vec.Vec::<u32>.new(),
+        main: line(),
+        cov: line(),
     };
+}
+
+// The rows of a check on an int or `char` column over the points 0..m (a point: a cut value of
+// the check, `Search.u_h` / `u_l`; m: the end, after every value). Per point: the cuts of the rows
+// there (`cnt`), the Fenwick tree of the points with one (`bit`, node j at point j - 1), and the
+// union-find of the values no row covers (`par`: the point covers the values from it to the next
+// point; a covered point's parent is a larger point). A point written in an earlier `reset`
+// (`stamp` not `gen`) is in its initial state: no cut, no row, its own parent.
+struct Line {
+    gen: u32,
+    m: u32,
+    stamp: vec.Vec<u32>,
+    cnt: vec.Vec<u32>,
+    bit: vec.Vec<u32>,
+    par: vec.Vec<u32>,
+    // the rows, the wildcards among them
+    n: usize,
+    wild: u32,
+}
+
+fn line() -> Line {
+    return Line.{ gen: 0, m: 0, stamp: vec.Vec::<u32>.new(), cnt: vec.Vec::<u32>.new(), bit: vec.Vec::<u32>.new(), par: vec.Vec::<u32>.new(), n: 0, wild: 0 };
+}
+
+impl Line {
+    // No rows, over the points 0..m.
+    fn reset(&mut self, m: usize) {
+        self.gen = self.gen + 1;
+        self.m = m as% u32;
+        while self.stamp.len() <= m {
+            self.stamp.push(0);
+            self.cnt.push(0);
+            self.bit.push(0);
+            self.par.push(0);
+        }
+        self.n = 0;
+        self.wild = 0;
+    }
+
+    // Point x in this reset's state.
+    fn touch(&mut self, x: u32) {
+        let i = x as usize;
+        if self.stamp.as_slice()[i] == self.gen { return; }
+        self.stamp.as_mut_slice()[i] = self.gen;
+        self.cnt.as_mut_slice()[i] = 0;
+        self.bit.as_mut_slice()[i] = 0;
+        self.par.as_mut_slice()[i] = x;
+    }
+
+    // A row: a wildcard, or the range from point a to the point after it, b.
+    fn add(&mut self, wild: bool, a: u32, b: u32) {
+        self.n = self.n + 1;
+        if wild {
+            self.wild = self.wild + 1;
+            return;
+        }
+        self.cut(a);
+        self.cut(b);
+        let mut x = self.free(a);
+        while x < b {
+            self.touch(x);
+            self.par.as_mut_slice()[x as usize] = x + 1;
+            x = self.free(x + 1);
+        }
+    }
+
+    // A cut at point x.
+    fn cut(&mut self, x: u32) {
+        self.touch(x);
+        let c = self.cnt.as_slice()[x as usize] + 1;
+        self.cnt.as_mut_slice()[x as usize] = c;
+        if c > 1 { return; }
+        let mut j = x + 1;
+        while j <= self.m {
+            self.touch(j);
+            let s = self.bit.as_slice()[j as usize] + 1;
+            self.bit.as_mut_slice()[j as usize] = s;
+            j = j + (j & (0u32 -% j));
+        }
+    }
+
+    // The points among 0..=x with a cut.
+    fn rank(&self, x: u32) -> u32 {
+        let mut s: u32 = 0;
+        let mut j = x + 1;
+        while j > 0 {
+            if self.stamp.as_slice()[j as usize] == self.gen { s = s + self.bit.as_slice()[j as usize]; }
+            j = j - (j & (0u32 -% j));
+        }
+        return s;
+    }
+
+    fn up(&self, x: u32) -> u32 {
+        return if self.stamp.as_slice()[x as usize] == self.gen then self.par.as_slice()[x as usize] else x;
+    }
+
+    // The first point from x on whose values no row covers (m: none).
+    fn free(&mut self, x: u32) -> u32 {
+        let mut r = x;
+        while self.up(r) != r {
+            r = self.up(r);
+        }
+        let mut y = x;
+        while y != r {
+            let z = self.up(y);
+            self.par.as_mut_slice()[y as usize] = r;
+            y = z;
+        }
+        return r;
+    }
+
+    // stage0's `useful` of a head over these rows, of width 1: (its calls, its answer). The head
+    // is the range (lh, ll)..=(hh, hl) from point pa to the point after it, pb, or a wildcard
+    // (`any`); dom holds the column's domain intervals, fd their points. A frame tries the pieces
+    // `split` makes in ascending order, a call each; a piece is useful iff no row is a wildcard
+    // and its first value is not covered. A wildcard over wildcards only is the default matrix.
+    fn ask(&mut self, dom: &[u64], fd: &[u32], any: bool, lh: u64, ll: u64, hh: u64, hl: u64, pa: u32, pb: u32) -> (u32, bool) {
+        if any && self.wild as usize == self.n { return (2, self.n == 0); }
+        let mut tried: u32 = 0;
+        let mut k: usize = 0;
+        while k < dom.len() {
+            let (dh, dl, uh, ul) = (dom[k], dom[k + 1], dom[k + 2], dom[k + 3]);
+            let q = k / 2;
+            k = k + 4;
+            let low = !any && lt(dh, dl, lh, ll);
+            let high = !any && lt(hh, hl, uh, ul);
+            let (sh, sl) = if low then (lh, ll) else (dh, dl);
+            let (eh, el) = if high then (hh, hl) else (uh, ul);
+            if lt(eh, el, sh, sl) { continue; }
+            let s = if low then pa else fd[q];
+            let e = if high then pb else fd[q + 1];
+            let before = self.rank(s);
+            if self.wild == 0 {
+                let x = self.free(s);
+                if x < e { return (tried + self.rank(x) - before + 2, true); }
+            }
+            tried = tried + self.rank(e - 1) - before + 1;
+        }
+        return (tried + 1, false);
+    }
 }
 
 // The description of column type t: (kind, the type described: t with its references peeled).
@@ -326,11 +490,154 @@ impl Search {
         self.gen = self.gen + 1;
         self.prev.clear();
         self.prev_node.clear();
+        self.fast = false;
+    }
+
+    // The fast form for the check just begun, of the rows `rows` (pattern rows) on a column of
+    // type t, when every row is a wildcard or a range and t is an int type or `char`. A range
+    // ending at `i128::MAX` (where `succ` saturates) keeps the search.
+    pub fn fast_begin(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, ps: &Pats, rows: &[u32], t: u32) {
+        let (dk, x) = desc(tab, sh, pa, t);
+        if dk != D_INTS && dk != D_CHAR { return; }
+        self.cut_h.clear();
+        self.cut_l.clear();
+        for j in 0..rows.len() {
+            let r = rows[j] as usize;
+            if ps.kind.as_slice()[r] == P_WILD { continue; }
+            if ps.kind.as_slice()[r] != P_CTOR || ps.ctor.as_slice()[r] != C_RANGE { return; }
+            let (hh, hl) = (ps.hih.as_slice()[r], ps.hil.as_slice()[r]);
+            if hh == ONES && hl == ONES { return; }
+            self.cut_h.push(ps.loh.as_slice()[r]);
+            self.cut_l.push(ps.lol.as_slice()[r]);
+            let (nh, nl) = succ(hh, hl);
+            self.cut_h.push(nh);
+            self.cut_l.push(nl);
+        }
+        self.domain(tab, dk, x, 0, 0, 0, 0);
+        let mut k: usize = 0;
+        while k < self.dom.len() {
+            let (dh, dl) = (self.dom.as_slice()[k], self.dom.as_slice()[k + 1]);
+            self.cut_h.push(dh);
+            self.cut_l.push(dl);
+            let (nh, nl) = succ(self.dom.as_slice()[k + 2], self.dom.as_slice()[k + 3]);
+            self.cut_h.push(nh);
+            self.cut_l.push(nl);
+            k = k + 4;
+        }
+        self.sort_cuts();
+        self.u_h.clear();
+        self.u_l.clear();
+        self.u_h.extend_from_slice(self.cut_h.as_slice());
+        self.u_l.extend_from_slice(self.cut_l.as_slice());
+        self.fd.clear();
+        k = 0;
+        while k < self.dom.len() {
+            let a = self.point(self.dom.as_slice()[k], self.dom.as_slice()[k + 1]);
+            let (nh, nl) = succ(self.dom.as_slice()[k + 2], self.dom.as_slice()[k + 3]);
+            let b = self.point(nh, nl);
+            self.fd.push(a);
+            self.fd.push(b);
+            k = k + 4;
+        }
+        let m = self.u_h.len();
+        self.main.reset(m);
+        self.cov.reset(m);
+        self.fast = true;
+    }
+
+    // Row p (pattern node `node`) joins the rows of the check.
+    pub fn push_prev(&mut self, ps: &Pats, p: u32, node: u32) {
+        self.prev.push(p);
+        self.prev_node.push(node);
+        if self.fast { self.add_row(ps, p, false); }
+    }
+
+    // The rows of the check from k on leave it.
+    pub fn truncate_prev(&mut self, ps: &Pats, k: usize) {
+        if k >= self.prev.len() { return; }
+        self.prev.truncate(k);
+        self.prev_node.truncate(k);
+        if !self.fast { return; }
+        let m = self.u_h.len();
+        self.main.reset(m);
+        for j in 0..k {
+            let p = self.prev.as_slice()[j];
+            self.add_row(ps, p, false);
+        }
+    }
+
+    // Row p joins the line of the rows so far, or (cov) that of the covering row's search.
+    fn add_row(&mut self, ps: &Pats, p: u32, cov: bool) {
+        let wild = ps.wild(p);
+        let (a, b) = if wild then (0u32, 0u32) else self.ends(ps, p);
+        if cov {
+            self.cov.add(wild, a, b);
+        } else {
+            self.main.add(wild, a, b);
+        }
+    }
+
+    // The points of range row p: its low end, the value after its high end.
+    fn ends(&self, ps: &Pats, p: u32) -> (u32, u32) {
+        let i = p as usize;
+        let (nh, nl) = succ(ps.hih.as_slice()[i], ps.hil.as_slice()[i]);
+        return (self.point(ps.loh.as_slice()[i], ps.lol.as_slice()[i]), self.point(nh, nl));
+    }
+
+    // The point of the cut value (h, l).
+    fn point(&self, h: u64, l: u64) -> u32 {
+        let uh = self.u_h.as_slice();
+        let ul = self.u_l.as_slice();
+        let mut lo: usize = 0;
+        let mut hi = uh.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if lt(uh[mid], ul[mid], h, l) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo as% u32;
+    }
+
+    // `useful_row` in the fast form: the line of the rows so far for k of them, else the covering
+    // row's search (k = 1, 2, .. in turn), which grows the second line. The calls count as the
+    // search's against its budget.
+    fn fast_row(&mut self, ps: &Pats, k: usize, p: u32) -> bool {
+        if self.exceeded {
+            self.steps = self.steps + 1;
+            return true;
+        }
+        let any = ps.wild(p);
+        let (pa, pb) = if any then (0u32, 0u32) else self.ends(ps, p);
+        let i = p as usize;
+        let (lh, ll, hh, hl) = (ps.loh.as_slice()[i], ps.lol.as_slice()[i], ps.hih.as_slice()[i], ps.hil.as_slice()[i]);
+        let all = k >= self.prev.len();
+        if !all {
+            if k <= self.cov.n {
+                let m = self.u_h.len();
+                self.cov.reset(m);
+            }
+            while self.cov.n < k {
+                let q = self.prev.as_slice()[self.cov.n];
+                self.add_row(ps, q, true);
+            }
+        }
+        let (c, r) = if all then self.main.ask(self.dom.as_slice(), self.fd.as_slice(), any, lh, ll, hh, hl, pa, pb) else self.cov.ask(self.dom.as_slice(), self.fd.as_slice(), any, lh, ll, hh, hl, pa, pb);
+        if self.steps + c > SEARCH_STEPS {
+            self.exceeded = true;
+            self.steps = SEARCH_STEPS + 1;
+            return true;
+        }
+        self.steps = self.steps + c;
+        return r;
     }
 
     // Whether pattern p matches a value none of the patterns `prev[0..k]` matches, both against
     // a value of type t (stage0's `useful(prev[..k], [p], [t], 0)`).
     pub fn useful_row(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, ps: &Pats, k: usize, p: u32, t: u32) -> bool {
+        if self.fast { return self.fast_row(ps, k, p); }
         let c0 = self.cells.len();
         let t0 = self.tys.len();
         for j in 0..k {
