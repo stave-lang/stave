@@ -57,6 +57,9 @@ import std.vec;
 const NONE: u32 = tc_rows.NONE;
 const ERR: u32 = types.ERR;
 const UNK: u32 = tc_rows.UNK;
+const STEP_ABSENT: u8 = 0;
+const STEP_FOUND: u8 = 1;
+const STEP_OPEN: u8 = 2;
 
 const K_LITERAL: u8 = node_kinds.KIND_LITERAL;
 const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
@@ -225,14 +228,32 @@ impl tc_rows.Typeck {
                 return;
             }
             let s = nm.tok_str.as_slice()[step as usize];
-            let (_, _, _, inherent) = self.headless_method(sg, ds, ty, s, true);
-            let (_, _, _, traits) = self.headless_method(sg, ds, ty, s, false);
-            if self.bt.type_rel(&sg.cx.tab, ty, s) == UNK && !inherent && !traits {
+            let found = if self.bt.type_rel(&sg.cx.tab, ty, s) != UNK then STEP_FOUND else self.step_lookup(sg, ds, ty, s);
+            if found == STEP_ABSENT {
                 self.report_span(208, 0, step, step, n as% u32, ty, NONE, NONE);
+                return;
+            }
+            // two traits supply it, or the lookup is not decided: stage0's E0908 or another code,
+            // which this stage does not report for a method call either
+            if found == STEP_OPEN {
+                self.stage0_only();
                 return;
             }
         }
         self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE);
+    }
+
+    // The lookup of name s on built-in type ty as an expression's `ty.s` makes it, the methods of
+    // impls with no struct head (`headless_method`, inherent first, then trait impls): the
+    // answer `STEP_FOUND`, `STEP_ABSENT`, or `STEP_OPEN` (two traits supply it, or an impl's
+    // answer is not given yet).
+    fn step_lookup(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, ty: u32, s: u32) -> u8 {
+        let (m, _, _, open) = self.headless_method(sg, ds, ty, s, true);
+        if m != NONE { return STEP_FOUND; }
+        if open { return STEP_OPEN; }
+        let (m2, _, _, open2) = self.headless_method(sg, ds, ty, s, false);
+        if m2 != NONE { return STEP_FOUND; }
+        return if open2 then STEP_OPEN else STEP_ABSENT;
     }
 
     // A struct or variant pattern n naming decl d (path end token e) against type ty in mode m.

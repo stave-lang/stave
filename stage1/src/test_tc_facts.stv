@@ -190,6 +190,21 @@ test fn vec_steps() {
 
 const SILENT: &str = "fn ends(c: bool) -> u32 {\n    if c {\n        return 1;\n    }\n}\nfn all(c: bool) -> u32 {\n    if c {\n        return 1;\n    } else {\n        return 2;\n    }\n}\nfn spin() -> u32 {\n    loop {}\n}\nfn arms(o: Option<u32>) -> u32 {\n    match o {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn left(x: u32) {\n    x;\n}\nfn far(x: u32) -> u32 { return x << 40; }\nfn near(x: u32) -> u32 { return x << (3); }\nfn alone() {\n    spawn {}\n}\nfn inside() {\n    scope {\n        spawn {}\n    }\n}\nfn rep() -> [Option<u32>; 2] { return [Option.None; 2]; }\nfn raw(p: *const u32) -> u32 { return *p; }\nfn raw_ok(p: *const u32) -> u32 { return unsafe(\"p is valid\") *p; }\nstruct S2 { v: u32 }\nfn gen<T: Copy>(x: T) -> T { return x; }\nfn bad_bound(s: S2) -> S2 { return gen(s); }\nfn ok_bound() -> u32 { return gen(1u32); }\n";
 
+const AMBIGUOUS_STEP: &str = "trait K1 {\n    fn k(self) -> u32;\n}\ntrait K2 {\n    fn k(self) -> u32;\n}\nimpl K1 for u32 {\n    fn k(self) -> u32 { return 1; }\n}\nimpl K2 for u32 {\n    fn k(self) -> u32 { return 2; }\n}\nfn one(x: u32) -> u32 {\n    return match x { u32.k => 0, _ => 1 };\n}\nfn two(x: u32) -> u32 {\n    return match x { u32.nope => 0, _ => 1 };\n}\nfn main() {}\n";
+
+// A pattern step two traits supply is stage0's E0908, which this stage does not report (nor for a
+// call): no report here, and the body's error state is unknown; a name no impl has is E0208.
+test fn pattern_step_two_traits_supply() {
+    let (o, sg, tc) = check(AMBIGUOUS_STEP);
+    let mut d = diag.Diags.new();
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 208, "only the absent name is reported");
+    let one = item(&o, "one") as usize;
+    let two = item(&o, "two") as usize;
+    debug.assert(tc.fx.body.as_slice()[one] & tc_facts.B_ERROR_UNK != 0, "an ambiguous step: error state unknown");
+    debug.assert(tc.fx.body.as_slice()[two] & tc_facts.B_ERROR_UNK == 0, "an absent name is the checker's");
+}
+
 // Bodies where stage0 may report a code the checker does not: flagged, the others not.
 test fn silent_forms() {
     let (o, _, tc) = check(SILENT);

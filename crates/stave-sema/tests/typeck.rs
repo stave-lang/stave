@@ -325,6 +325,26 @@ fn pattern_step_naming_a_method_is_not_a_value() {
     assert!(d[4].contains("is reserved"), "{d:?}");
 }
 
+/// A pattern step a scalar gets from two traits is the ambiguity of an expression (E0908) at the
+/// step, one report per pattern.
+#[test]
+fn pattern_step_two_traits_supply_is_ambiguous() {
+    let (p, tc) = mem("trait M1 { fn m(self) -> u32; }\n\
+         trait M2 { fn m(self) -> u32; }\n\
+         impl M1 for u32 { fn m(self) -> u32 { return 1; } }\n\
+         impl M2 for u32 { fn m(self) -> u32 { return 2; } }\n\
+         fn main() -> i32 {\n\
+         \x20   let x: u32 = 0;\n\
+         \x20   match x { u32.m => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.m(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   let r = x.m();\n\
+         \x20   return 0;\n\
+         }\n");
+    let d = describe(&p, &tc);
+    let codes: Vec<&str> = tc.all_diagnostics(&p).iter().map(|d| d.code()).collect();
+    assert_eq!(codes, ["E0908"; 3], "{d:?}");
+}
+
 /// Or-pattern diagnostics are located at the alternative: E0302 names the binding and has the
 /// first alternative as related span; E0301 (case `alternative`) has the covering pattern. Only
 /// the first alternative's bindings are locals, with a resolver alias from each later one.
