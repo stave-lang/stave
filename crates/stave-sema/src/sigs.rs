@@ -500,6 +500,10 @@ pub(crate) trait LowerHost: Interner {
     fn subst_alias(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
         self.subst(target, args, None)
     }
+    /// [`crate::types::subst_height`] of alias target `target` with `args`.
+    fn alias_height(&mut self, target: TypeId, args: &[GArg]) -> u32 {
+        crate::types::subst_height(&*self, target, args)
+    }
     /// A written fixed vector or mask type `ty` of `bits` bits at `span` (E0702, crate::gates).
     fn vector_width(&mut self, _span: Span, _ty: &str, _bits: u32) {}
     /// Signature type `t` written at `span`, of a fn or fn type with features `features` (E0703,
@@ -746,7 +750,7 @@ fn lower_base<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32, ret_pos: bool) -
                         return h.error_ty();
                     }
                     // Checked before substituting, which stops at the limit.
-                    if crate::types::subst_height(&*h, target, &args) > crate::typedepth::MAX_TYPE_DEPTH {
+                    if h.alias_height(target, &args) > crate::typedepth::MAX_TYPE_DEPTH {
                         too_deep(h, &icx, n);
                         return h.error_ty();
                     }
@@ -1248,6 +1252,10 @@ pub(crate) struct SigBuilder<'p> {
     over_at: Option<DeclId>,
     /// Per alias: which of its params its target holds ([`LowerHost::alias_params_used`]).
     params_used: FxHashMap<DeclId, Vec<bool>>,
+    /// Per alias target: its height profile ([`LowerHost::alias_height`]).
+    alias_profiles: FxHashMap<TypeId, crate::types::HeightProfile>,
+    /// The counted alias substitutions made, by target and arguments, and their result.
+    applied: FxHashMap<(TypeId, Box<[GArg]>), TypeId>,
 }
 
 impl Interner for SigBuilder<'_> {
@@ -1320,6 +1328,20 @@ impl<'p> LowerHost for SigBuilder<'p> {
         v
     }
 
+    fn alias_height(&mut self, target: TypeId, args: &[GArg]) -> u32 {
+        if !self.alias_profiles.contains_key(&target) {
+            let n = args.len();
+            let Some(p) = crate::types::HeightProfile::of(&*self, target, n) else {
+                return crate::types::subst_height(&*self, target, args);
+            };
+            self.alias_profiles.insert(target, p);
+        }
+        match self.alias_profiles.get(&target) {
+            Some(p) => p.height(&*self, args),
+            None => crate::types::subst_height(&*self, target, args),
+        }
+    }
+
     fn subst_alias(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
         if self.count_decl.is_none() {
             return self.subst(target, args, None);
@@ -1327,9 +1349,17 @@ impl<'p> LowerHost for SigBuilder<'p> {
         if self.created.over {
             return ids::ERROR;
         }
+        // an application met again creates nothing new: it is the same type
+        let key = (target, args.to_vec().into_boxed_slice());
+        if let Some(&t) = self.applied.get(&key) {
+            return t;
+        }
         let mut created = std::mem::replace(&mut self.created, Created::new(0));
         let t = crate::types::subst_counted(self, target, args, &mut created);
         self.created = created;
+        if !self.created.over {
+            self.applied.insert(key, t);
+        }
         if self.created.over && self.over_at.is_none() {
             self.over_at = self.count_decl;
         }
@@ -1399,6 +1429,8 @@ impl<'p> SigBuilder<'p> {
             count_decl: None,
             over_at: None,
             params_used: FxHashMap::default(),
+            alias_profiles: FxHashMap::default(),
+            applied: FxHashMap::default(),
         };
         b.find_lang_items();
         b

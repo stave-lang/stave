@@ -613,6 +613,80 @@ pub(crate) fn subst_counted<I: Interner + ?Sized>(
     subst_rec(cx, t, args, None, &mut memo, 0, &mut Some(created))
 }
 
+/// What [`subst_height`] needs of a type, taken once: the height its parameter-free parts give
+/// (`c`, 0: none) and, per type param `i`, the most levels above an occurrence of `Param(i)`
+/// (`a[i]`). Its height with `Param(i)` replaced by a type of height `h[i]` is
+/// `max(c, a[i] + h[i])`: an alias applied many times walks its target once.
+pub(crate) struct HeightProfile {
+    c: u32,
+    a: Vec<Option<u32>>,
+}
+
+impl HeightProfile {
+    /// The profile of `t` with type params `0..n`; `None` for a table that stores no heights.
+    pub(crate) fn of<I: Interner + ?Sized>(cx: &I, t: TypeId, n: usize) -> Option<HeightProfile> {
+        type Prof = (u32, Vec<Option<u32>>);
+        let mut memo: FxHashMap<TypeId, Prof> = FxHashMap::default();
+        let mut stack = vec![(t, false)];
+        let mut kids = Vec::new();
+        while let Some((u, expanded)) = stack.pop() {
+            if memo.contains_key(&u) {
+                continue;
+            }
+            let s = cx.stored(u)?;
+            if !s.params {
+                memo.insert(u, (s.height, vec![None; n]));
+                continue;
+            }
+            let k = cx.kind(u);
+            if let TypeKind::Param(i) = k
+                && (*i as usize) < n
+            {
+                let mut a = vec![None; n];
+                a[*i as usize] = Some(0);
+                memo.insert(u, (0, a));
+                continue;
+            }
+            kids.clear();
+            k.children(&mut kids);
+            if !expanded {
+                stack.push((u, true));
+                stack.extend(kids.iter().filter(|c| !memo.contains_key(c)).map(|&c| (c, false)));
+                continue;
+            }
+            let (mut c, mut a) = (if kids.is_empty() { 1 } else { 0 }, vec![None::<u32>; n]);
+            for v in &kids {
+                let (vc, va) = memo.get(v)?;
+                if *vc > 0 {
+                    c = c.max(vc + 1);
+                }
+                for (x, y) in a.iter_mut().zip(va) {
+                    if let Some(y) = y {
+                        *x = Some(x.map_or(y + 1, |x| x.max(y + 1)));
+                    }
+                }
+            }
+            memo.insert(u, (c, a));
+        }
+        let (c, a) = memo.remove(&t)?;
+        Some(HeightProfile { c, a })
+    }
+
+    /// [`subst_height`] of the profiled type with `args`.
+    pub(crate) fn height<I: Interner + ?Sized>(&self, cx: &I, args: &[GArg]) -> u32 {
+        let mut h = self.c;
+        for (i, a) in self.a.iter().enumerate() {
+            let Some(a) = a else { continue };
+            let hi = match args.get(i) {
+                Some(GArg::Type(x)) => subst_height(cx, *x, &[]),
+                _ => 1,
+            };
+            h = h.max(a + hi);
+        }
+        h
+    }
+}
+
 /// Height of `t` with `Param(i)` replaced by type arg `args[i]`, without building it: a type
 /// without components is 1, every other type one more than its highest component (type
 /// arguments of an ADT included, fields not). Explicit stack, so any height fits.

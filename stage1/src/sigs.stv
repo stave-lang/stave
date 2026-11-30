@@ -473,22 +473,99 @@ pub struct Lw {
     um_epoch: u32,
     um_stack: vec.Vec<u32>,
     um_kids: vec.Vec<u32>,
+    // per alias decl: the row of its target's height profile (NONE: not yet): `hp_c` the height
+    // its parameter-free parts give (0: none), `hp_a[hp_lo ..]` per type param the most levels
+    // above an occurrence of it (NONE: none); its height with each param replaced by a type of
+    // height h is max(c, a + h), so an alias applied many times walks its target once
+    hp_at: vec.Vec<u32>,
+    hp_c: vec.Vec<u32>,
+    hp_lo: vec.Vec<u32>,
+    hp_a: vec.Vec<u32>,
+    // the counted alias substitutions made: by the hash of (target, arguments) the first entry,
+    // each entry's next one, its words (target, then the arguments) at `ap_off ..`, its result
+    ap_map: umap.Map,
+    ap_next: vec.Vec<u32>,
+    ap_off: vec.Vec<u32>,
+    ap_words: vec.Vec<u32>,
+    ap_res: vec.Vec<u32>,
 }
 
 impl Lw {
     pub fn new() -> Lw {
-        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new() };
+        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new() };
     }
 
     // Alias target `target` with `args`: while the signatures are lowered, the types it creates
     // count (past the budget it, and every later one, is the error type, and `cur` is recorded).
     fn subst_alias(&mut self, tab: &mut types.Table, target: u32, args: &[u32]) -> u32 {
         if !self.counting { return tab.subst(target, args); }
+        if tab.cnt_over { return ERR; }
+        // an application met again creates nothing new: it is the same type
+        let mut h: u64 = target as u64;
+        for k in 0..args.len() {
+            h = (h *% 0x100000001b3) ^ (args[k] as u64);
+        }
+        let mut e = self.ap_map.get(h);
+        let mut last = NONE;
+        while e != NONE {
+            if self.applied_is(e as usize, target, args) { return self.ap_res.as_slice()[e as usize]; }
+            last = e;
+            e = self.ap_next.as_slice()[e as usize];
+        }
         tab.cnt_on = true;
         let r = tab.subst(target, args);
         tab.cnt_on = false;
-        if tab.cnt_over && tab.cnt_at == NONE { tab.cnt_at = self.cur; }
+        if tab.cnt_over {
+            if tab.cnt_at == NONE { tab.cnt_at = self.cur; }
+            return r;
+        }
+        let at = self.ap_res.len() as% u32;
+        self.ap_off.push(self.ap_words.len() as% u32);
+        self.ap_words.push(target);
+        self.ap_words.extend_from_slice(args);
+        self.ap_res.push(r);
+        self.ap_next.push(NONE);
+        if last == NONE {
+            let _ = self.ap_map.insert(h, at);
+        } else {
+            self.ap_next.as_mut_slice()[last as usize] = at;
+        }
         return r;
+    }
+
+    // Whether entry e of the substitutions made is target with args.
+    fn applied_is(&self, e: usize, target: u32, args: &[u32]) -> bool {
+        let lo = self.ap_off.as_slice()[e] as usize;
+        let hi = if e + 1 < self.ap_off.len() then self.ap_off.as_slice()[e + 1] as usize else self.ap_words.len();
+        if hi - lo != args.len() + 1 || self.ap_words.as_slice()[lo] != target { return false; }
+        return self.ap_words.as_slice()[lo + 1..hi].eq(args);
+    }
+
+    // The height of alias x's target (`target`) with `args` substituted, as `types.subst_height`
+    // gives it, from the target's height profile.
+    fn alias_height(&mut self, tab: &types.Table, x: u32, target: u32, args: &[u32]) -> u32 {
+        if target == ERR { return 0; }
+        let n = args.len() / 3;
+        while self.hp_at.len() <= x as usize {
+            self.hp_at.push(NONE);
+        }
+        if self.hp_at.as_slice()[x as usize] == NONE {
+            self.hp_at.as_mut_slice()[x as usize] = self.hp_c.len() as% u32;
+            self.hp_lo.push(self.hp_a.len() as% u32);
+            let c = profile(tab, target, n, &mut self.hp_a);
+            self.hp_c.push(c);
+        }
+        let k = self.hp_at.as_slice()[x as usize] as usize;
+        let lo = self.hp_lo.as_slice()[k] as usize;
+        let mut h = self.hp_c.as_slice()[k];
+        for i in 0..n {
+            let a = self.hp_a.as_slice()[lo + i];
+            if a == NONE { continue; }
+            let w = args[3 * i + 1];
+            let hi: u32 = if args[3 * i] != types.GA_TYPE then 1u32 else if w == ERR then 0u32 else tab.height.as_slice()[w as usize];
+            if a + hi > h { h = a + hi; }
+        }
+        return h;
     }
 
     // Counting of the alias substitutions for decl cur on or off (the recount of `holds.over_at`).
@@ -1234,12 +1311,12 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
             lw.vals.push(ERR);
             return;
         }
-        if cx.tab.subst_height(target, lw.tmp.as_slice()) > types.MAX_HEIGHT {
+        let mut args = vec.Vec::<u32>.new();
+        args.extend_from_slice(lw.tmp.as_slice());
+        if lw.alias_height(&cx.tab, x, target, args.as_slice()) > types.MAX_HEIGHT {
             lw.vals.push(ERR);
             return;
         }
-        let mut args = vec.Vec::<u32>.new();
-        args.extend_from_slice(lw.tmp.as_slice());
         let r = lw.subst_alias(&mut cx.tab, target, args.as_slice());
         let never = r != ERR && cx.tab.tag_of(r) == types.TK_NEVER;
         lw.vals.push(if never && !at_ret then ERR else r);
@@ -2227,6 +2304,94 @@ fn static_str(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Int
 
 // The field types of struct d, lowered once its aliases and consts are done (step 6 does not
 // lower them again).
+// The height profile of type t with type params 0..n (`Lw.alias_height`): its `c`, its `a` per
+// param pushed onto out. Over the components that hold a param, by postorder.
+fn profile(tab: &types.Table, t: u32, n: usize, out: &mut vec.Vec<u32>) -> u32 {
+    if !tab.holds_param(t) {
+        for _ in 0..n {
+            out.push(NONE);
+        }
+        return tab.height.as_slice()[t as usize];
+    }
+    // per node met: its row in `cs` and in `as_` (n words)
+    let mut at = umap.Map.new();
+    let mut cs = vec.Vec::<u32>.new();
+    let mut as_ = vec.Vec::<u32>.new();
+    let mut stack = vec.Vec::<u32>.new();
+    let mut done = vec.Vec::<bool>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    stack.push(t);
+    done.push(false);
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        let u = stack.as_slice()[top];
+        let expanded = done.as_slice()[top];
+        if at.get(u as u64) != NONE {
+            stack.truncate(top);
+            done.truncate(top);
+            continue;
+        }
+        let row = cs.len() as% u32;
+        if !tab.holds_param(u) {
+            stack.truncate(top);
+            done.truncate(top);
+            let _ = at.insert(u as u64, row);
+            cs.push(tab.height.as_slice()[u as usize]);
+            for _ in 0..n {
+                as_.push(NONE);
+            }
+            continue;
+        }
+        if tab.tag_of(u) == types.TK_PARAM && (tab.a_of(u) as usize) < n {
+            stack.truncate(top);
+            done.truncate(top);
+            let _ = at.insert(u as u64, row);
+            cs.push(0);
+            for i in 0..n {
+                as_.push(if i == tab.a_of(u) as usize then 0u32 else NONE);
+            }
+            continue;
+        }
+        tab.kids(u, &mut kids);
+        if !expanded && kids.len() > 0 {
+            done.as_mut_slice()[top] = true;
+            for k in 0..kids.len() {
+                let c = kids.as_slice()[k];
+                if at.get(c as u64) == NONE {
+                    stack.push(c);
+                    done.push(false);
+                }
+            }
+            continue;
+        }
+        stack.truncate(top);
+        done.truncate(top);
+        let mut c: u32 = if kids.len() == 0 then 1u32 else 0u32;
+        let lo = as_.len();
+        for _ in 0..n {
+            as_.push(NONE);
+        }
+        for k in 0..kids.len() {
+            let v = at.get(kids.as_slice()[k] as u64) as usize;
+            let vc = cs.as_slice()[v];
+            if vc > 0 && vc + 1 > c { c = vc + 1; }
+            for i in 0..n {
+                let va = as_.as_slice()[v * n + i];
+                if va == NONE { continue; }
+                let cur = as_.as_slice()[lo + i];
+                if cur == NONE || va + 1 > cur { as_.as_mut_slice()[lo + i] = va + 1; }
+            }
+        }
+        let _ = at.insert(u as u64, row);
+        cs.push(c);
+    }
+    let r = at.get(t as u64) as usize;
+    for i in 0..n {
+        out.push(as_.as_slice()[r * n + i]);
+    }
+    return cs.as_slice()[r];
+}
+
 // The struct or enum a field, variant, or variant field belongs to (the decl itself otherwise):
 // its signature lowers them.
 fn owner_adt(ds: &decls.Decls, d: u32) -> u32 {
