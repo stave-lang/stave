@@ -390,6 +390,12 @@ test fn calls_around_errors_are_typed() {
     debug.assert(test_kit.has(t, " -\n"), "a call of the error type, a built-in given generic arguments it does not take");
 }
 
+test fn types_after_errors_are_the_declared_ones() {
+    let (d, _, _) = run("struct S { v: u32 }\nimpl S {\n    fn get(&self) -> u32 { return self.v; }\n}\nenum F { A(u32), B }\nimpl F {\n    fn me(&self) -> u32 { return 1; }\n}\nfn pick<T>(a: u32) -> u32 { return a; }\nfn g(x: Nope, y: u32) -> u32 { return y; }\nfn f(s: &S, n: u32) {\n    let a: u8 = g(n, n);\n    let b: u8 = pick::<Nope>(n);\n    let c = S.get;\n    let e: u8 = c(s);\n    let k: u8 = F.B.me();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    debug.assert(occurrences(m.as_slice(), "expected `u8`, found `u32`\n") == 4, "a call whose param is of the error type, a call whose generic argument does not lower, a method named through its type, and a method of a unit variant are of their declared result type");
+}
+
 // A const `B` of n `!`s before `true`, its value in a repeat count: the dump of the program.
 fn negations(n: u32) -> vec.Vec<u8> {
     let mut s = string.String.from_str("const B: bool = ");
