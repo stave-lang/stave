@@ -236,6 +236,10 @@ test fn break_in_a_tail_clause() {
     let (f, _) = check("fn f(xs: &[u32]) {\n    for v: u32x4 in xs {\n        break;\n    } tail scalar (z) {}\n}\nfn main() {}\n");
     let o = messages(&f);
     debug.assert(!test_kit.has(o.as_slice(), "outside of a loop"), "the body of the `for` is inside it");
+    let (g, _) = check("fn leaves(xs: &[u32]) -> u32 {\n    loop {\n        for v: u32x4 in xs {} tail scalar (z) {\n            break;\n        }\n    }\n}\nfn stays(xs: &[u32]) -> u32 {\n    loop {\n        for v: u32x4 in xs {\n            break;\n        } tail scalar (z) {}\n    }\n}\nfn main() {}\n");
+    let q = messages(&g);
+    debug.assert(test_kit.has(q.as_slice(), "function `leaves` can reach its end without returning `u32`\n"), "a tail clause's `break` leaves the `loop` around the `for`");
+    debug.assert(occurrences(q.as_slice(), "can reach its end without returning") == 1, "a `break` in the body of the `for` leaves only the `for`");
 }
 
 test fn casts_operators_and_patterns() {
