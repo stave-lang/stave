@@ -13,6 +13,10 @@
 // is a user node. A body with an error, an `extern` import, and a fn the target does not build
 // are nodes without out-edges.
 //
+// stage0's body check also rejects a value or a frame past its byte limits (E0911 `size`,
+// `overflow`, `frame`), which this stage does not report: a body is known to stay within them
+// only by a bound (`within_limits`), and one that is not has an error state not known (open).
+//
 // A node is open (its out-edges are not all known) when its body is not decided or holds a form
 // whose targets this graph does not follow: a call through a fn value, a call of a `dispatch` fn
 // or of a generic user fn, a generic instance or `Display` hole naming a user type, a trait
@@ -53,6 +57,11 @@ const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
 // Types taller than this may make drop glue chains of one generic long enough to cut the graph.
 const HEIGHT_MAX: u32 = 64;
+// stage0's byte limits: a value a fn holds, and the sum of a fn's frame.
+const MAX_VALUE_BYTES: u64 = 268435456;
+const MAX_FRAME_BYTES: u64 = 704643072;
+// No bound known.
+pub const NO_SIZE: u64 = 0xffff_ffff_ffff_ffff;
 
 // Package kinds of a decl.
 const PK_USER: u8 = 0;
@@ -256,8 +265,9 @@ fn const_cond(x: &In, c: usize) -> bool {
     return k == terminals.T_IDENT && a + 1 < z && x.tk(a + 1) == terminals.T_COLON_COLON;
 }
 
-// The call graph of a checked program (`tc` after its rounds and name errors).
-pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, t: &lex.Tokens, tree: &ast.Ast, tc: &tc_rows.Typeck, x86: bool) -> Graph {
+// The call graph of a checked program (`tc` after its rounds and name errors); `sizes`: the
+// bytes of each type `kinds` laid out (`NO_SIZE` for the rest).
+pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, t: &lex.Tokens, tree: &ast.Ast, tc: &tc_rows.Typeck, sizes: &[u64], x86: bool) -> Graph {
     let x = In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: &tc.fx };
     let nd = ds.decls();
     let mut g = Graph.{
@@ -338,6 +348,7 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         let c = fill.as_slice()[d] + 1;
         fill.as_mut_slice()[d] = c;
     }
+    let ub = byte_bounds(&sg.cx.tab, sizes);
     let fns = g.nodes();
     for n in 0..fns {
         let d = g.decl.as_slice()[n];
@@ -353,7 +364,7 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         let a = rlo.as_slice()[d as usize] as usize;
         let b = rlo.as_slice()[d as usize + 1] as usize;
         read_body(&x, &mut g, &mut st, n as% u32, &rows.as_slice()[a..b]);
-        if fl0 & tc_facts.B_ERROR_UNK == 0 && ds.flags.as_slice()[d as usize] & decls.F_KERNEL == 0 {
+        if fl0 & tc_facts.B_ERROR_UNK == 0 && ds.flags.as_slice()[d as usize] & decls.F_KERNEL == 0 && within_limits(sg, ds, tree, tc, ub.as_slice(), d) {
             g.root.as_mut_slice()[n] = true;
         } else {
             // stage0's body may have an error (no edges) or not (these), and a kernel's calls are
@@ -366,6 +377,75 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
     }
     finish(&mut g, &mut st);
     return g;
+}
+
+// An upper bound of the bytes of each type of the table: its size where `kinds` laid it out,
+// else one from its components (each with up to 64 bytes of padding, a scalar 8, a pointer or
+// fn value 16, an unsized place 0); `NO_SIZE` for an ADT `kinds` did not lay out, a generic
+// param, and an array of a length not known. A component is interned before its type.
+fn byte_bounds(tab: &types.Table, sizes: &[u64]) -> vec.Vec<u64> {
+    let n = tab.len();
+    let mut ub = col.filled(n, NO_SIZE);
+    for i in 0..n {
+        if i < sizes.len() && sizes[i] != NO_SIZE {
+            ub.as_mut_slice()[i] = sizes[i];
+            continue;
+        }
+        let t = i as% u32;
+        let tag = tab.tag_of(t);
+        let a = tab.a_of(t);
+        let b = tab.b_of(t);
+        let part = if a < t then ub.as_slice()[a as usize] else NO_SIZE;
+        let mut v = NO_SIZE;
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR {
+            v = 8;
+        } else if tag == types.TK_NEVER || tag == types.TK_STR || tag == types.TK_SLICE {
+            v = 0;
+        } else if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN {
+            v = 16;
+        } else if tag == types.TK_MASK {
+            v = (a as u64 / 8 + 1) *| (b as u64);
+        } else if tag == types.TK_VECTOR && part != NO_SIZE {
+            v = part *| (b as u64);
+        } else if tag == types.TK_RANGE && part != NO_SIZE {
+            v = (part *| 2) +| 64;
+        } else if tag == types.TK_ARRAY && part != NO_SIZE {
+            let xs = tab.x(t);
+            if xs[0] == types.GA_VALUE { v = part *| (((xs[1] as u64) << 32) | (xs[2] as u64)); }
+        } else if tag == types.TK_TUPLE {
+            let xs = tab.x(t);
+            v = 64;
+            for k in 0..xs.len() {
+                let p = if xs[k] < t then ub.as_slice()[xs[k] as usize] else NO_SIZE;
+                v = if p == NO_SIZE || v == NO_SIZE then NO_SIZE else v +| (p +| 64);
+            }
+        }
+        ub.as_mut_slice()[i] = v;
+    }
+    return ub;
+}
+
+// Whether the body of fn decl d stays within stage0's byte limits by bound ub: each node and
+// binding type of its tree and its own type at most MAX_VALUE_BYTES, and four times their sum at
+// most MAX_FRAME_BYTES (a frame holds each value once, a call's arguments and result again, and
+// two slots for a value `if` / `match`).
+fn within_limits(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, ub: &[u64], d: u32) -> bool {
+    let top = tree.item_node.as_slice()[ds.item.as_slice()[d as usize] as usize] as usize + ds.node.as_slice()[d as usize] as usize;
+    let lo = top - tree.size.as_slice()[top] as usize;
+    let mut sum = value_bytes(ub, sg.cx.ty.as_slice()[d as usize]);
+    for r in lo..top + 1 {
+        sum = sum +| value_bytes(ub, tc.nty.as_slice()[r]);
+        sum = sum +| value_bytes(ub, tc.loc.as_slice()[r]);
+    }
+    return sum != NO_SIZE && sum *| 4 <= MAX_FRAME_BYTES;
+}
+
+// The bound of a value of type t (`NONE`: no value; `UNK`: no binding, as a node of a body with
+// one is not decided), `NO_SIZE` when it may pass MAX_VALUE_BYTES.
+fn value_bytes(ub: &[u64], t: u32) -> u64 {
+    if t == NONE || t == UNK { return 0; }
+    if t as usize >= ub.len() || ub[t as usize] > MAX_VALUE_BYTES { return NO_SIZE; }
+    return ub[t as usize];
 }
 
 // Reads the body of fn node n (its target rows): its closure and `spawn` nodes, its edges, and

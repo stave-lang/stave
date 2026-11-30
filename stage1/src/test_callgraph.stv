@@ -3,8 +3,8 @@
 // a method or an operator, one marked fn), the warning for a `rec fn` on no cycle, the first call
 // site in source order, a closure's calls kept apart from its holder's, the forms that leave a
 // node open or the program undecided (a fn value, a generic fn, a constant condition, a body with
-// an error), two shortest cycles, a call of a std generic over built-in types, and paths of
-// 100000 nodes.
+// an error, a body that may pass stage0's byte limits), two shortest cycles, a call of a std
+// generic over built-in types, and paths of 100000 nodes.
 import callgraph;
 import decls;
 import diag;
@@ -45,9 +45,10 @@ fn run(main_src: &str) -> Run {
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
-    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let sizes = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.toks, &o.tree, &tc, true);
+    let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.toks, &o.tree, &tc, sizes.as_slice(), true);
     let mut d = diag.Diags.new();
     recursion.check(&mut d, &g, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     return Run.{ o: o, g: g, d: d };
@@ -242,6 +243,17 @@ test fn error_bodies() {
     debug.assert(lo == hi && !r.g.root.as_slice()[b as usize] && !r.g.open.as_slice()[b as usize], "a body with an error: a node without out-edges");
     debug.assert(r.g.site_of(r.node("calls"), b) != NONE, "a call of it is an edge");
     debug.assert(r.d.len() == 0, "no cycle, and no warning for a fn whose body is not checked");
+}
+
+const BIG: &str = "fn big(n: u32) -> u32 {\n    let a: [u8; 300000000] = [0u8; 300000000];\n    if n == 0 { return a[0] as u32; }\n    return big(n - 1);\n}\nrec fn wide(n: u32) -> u32 {\n    let a: [u8; 250000000] = [0u8; 250000000];\n    let b: [u8; 250000000] = [0u8; 250000000];\n    let c: [u8; 250000000] = [0u8; 250000000];\n    return a[0] as u32 + b[0] as u32 + c[0] as u32 + n;\n}\nfn small(n: u32) -> u32 {\n    let a: [u32; 4096] = [0u32; 4096];\n    if n == 0 { return a[0]; }\n    return small(n - 1);\n}\nfn main() {\n    let x = big(1) + wide(1) + small(1);\n}\n";
+
+test fn byte_limits() {
+    let r = run(BIG);
+    let b = r.node("big");
+    debug.assert(r.g.open.as_slice()[b as usize] && !r.g.root.as_slice()[b as usize], "a value past 2^28 bytes: stage0's body has an error, its edges are not known");
+    debug.assert(!r.g.root.as_slice()[r.node("wide") as usize] && r.count(1411) == 0, "a frame past the limit: no warning");
+    let m = r.messages(1402);
+    debug.assert(r.count(1402) == 1 && has(&m, "recursive call cycle `main.small -> main.small`: `main.small` is not a `rec fn`"), "a body within the limits stays decided");
 }
 
 // A graph of n nodes: a path 0 -> 1 -> .. -> n - 1, and n - 1 -> 0 when closed.
