@@ -352,8 +352,8 @@ test fn fstring_holes_naming_no_type() {
     let (o, sg, tc) = check(HOLE_NO_TYPES);
     let mut d = diag.Diags.new();
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    debug.assert(d.len() == 2, "one E0201 per vector or mask type, none for the other holes");
-    let strs = ["f\"{u32x8}\"", "f\"{mask32x8}\""];
+    debug.assert(d.len() == 5, "one E0201 per built-in type name, none for the other holes");
+    let strs = ["f\"{never}\"", "f\"{mask}\"", "f\"{vec}\"", "f\"{u32x8}\"", "f\"{mask32x8}\""];
     for j in 0..strs.len() {
         let at = o.at(0, strs[j], 0);
         let mut found = false;
