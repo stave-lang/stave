@@ -241,15 +241,15 @@ impl tc_rows.Typeck {
     // call's target row pending in `fx.call`).
     fn builtin_fn_state(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, s: u32, ga: u32, q: u32) {
         let mut ty = NONE;
+        let mut ga = ga;
         if ga != NONE && self.bt.is_fence(s) {
             // `fence_stream` has no generic params: E0201 case `type-args` at its turbofish,
-            // whose arguments are not lowered (stage0 checks their count first)
+            // whose arguments are not lowered (stage0 checks their count first); the call is then
+            // checked as if none were written
             let lo = tree.tok.as_slice()[ga as usize];
             let hi = tree.tok_end.as_slice()[ga as usize] - 1;
             self.report_span(201, tc_rows.C_TYPE_ARGS, lo, hi, NONE, 0, tree.kids.row(ga as usize).len() as% u32, NONE);
-            let e = self.err();
-            self.set_chain(r, S_ERR, e);
-            return;
+            ga = NONE;
         }
         if ga != NONE {
             let mut out = vec.Vec::<u32>.new();
@@ -507,7 +507,7 @@ impl tc_rows.Typeck {
         let n = out.len() / 3;
         for i in 0..n {
             let k = out.as_slice()[3 * i];
-            if k == types.GA_ERROR || k == types.GA_TYPE && out.as_slice()[3 * i + 1] == ERR { return UNK; }
+            if k == types.GA_TYPE && out.as_slice()[3 * i + 1] == ERR { return UNK; }
         }
         let tab = &mut sg.cx.tab;
         tab.begin();
@@ -691,7 +691,13 @@ impl tc_rows.Typeck {
                             self.pend.as_mut_slice()[r] = P_TARGS;
                             return false;
                         }
-                        self.set_chain(r, S_ERR, UNK);
+                        if tc_builtins.is_builtin(m) && !self.bt.takes_targs(m) {
+                            // a built-in that takes no generic arguments: E0201 at them, and the
+                            // call is of the error type
+                            self.set_chain(r, S_VAL, ERR);
+                        } else {
+                            self.set_chain(r, S_ERR, UNK);
+                        }
                         if m != NONE && !tc_builtins.is_builtin(m) {
                             // another count than the method's own params is E0201 `type-args`
                             // and counts as not written: the own bindings stay unbound
@@ -1199,7 +1205,7 @@ impl tc_rows.Typeck {
             if xs.len() != 3 * n { return (NONE, UNK, NONE); }
             for i in 0..n {
                 let k = xs[3 * i];
-                if k == types.GA_ERROR || !consts && k != types.GA_TYPE { return (NONE, UNK, NONE); }
+                if !consts && k != types.GA_TYPE { return (NONE, UNK, NONE); }
                 if k == types.GA_TYPE { self.binds.as_mut_slice()[b + i] = xs[3 * i + 1]; }
             }
         }
@@ -1443,7 +1449,7 @@ impl tc_rows.Typeck {
             let a = self.base + tree.kids.row(args as usize)[j] as usize;
             if j < ps_len {
                 let p = self.param_of(sg, callee, inst, j + skip);
-                if p == ERR || p == NONE { return self.err(); }
+                if p == NONE { return self.err(); }
                 let why = param_why(tree, ds, callee, j + skip);
                 self.coerce_arg(&sg.cx.tab, a, p, why);
             } else {
@@ -1452,6 +1458,8 @@ impl tc_rows.Typeck {
         }
         let ret = sg.cx.ty.as_slice()[callee as usize];
         let rt = self.inst_of(sg, ret, inst);
+        // a return type that did not lower (reported there) is the error type
+        if ret == ERR { return ERR; }
         return self.known(rt);
     }
 
@@ -1541,7 +1549,7 @@ impl tc_rows.Typeck {
         let np = self.sc.n_parent();
         let row = if idx < np then self.sc.par_lo + idx else self.sc.own_lo + idx - np;
         let ct = sg.cx.gens.cty.as_slice()[row as usize];
-        return (if ct == ERR || ct == NONE then UNK else ct, true);
+        return (if ct == NONE then UNK else ct, true);
     }
 
     // The result type of callee in its own generic params: a fn's return, a variant's enum, a
