@@ -182,6 +182,24 @@ test fn trait_method_turbofish() {
     debug.assert(test_kit.has(m.as_slice(), "takes 1 generic arguments, found 2"), "a trait method's own written arguments are counted");
 }
 
+test fn method_call_turbofish() {
+    let (d, _, _) = run("trait Tz {\n    fn z<T>(&self) -> u32;\n    fn y<T>(&self, x: T) -> T;\n}\nimpl Tz for u32 {\n    fn z<T>(&self) -> u32 {\n        return 0;\n    }\n    fn y<T>(&self, x: T) -> T {\n        return x;\n    }\n}\nstruct S {\n    v: u32,\n}\nimpl S {\n    fn m(&self) -> u32 {\n        return 0;\n    }\n}\nfn f(a: u32, s: S) {\n    let r = &a;\n    let rr = &r;\n    let b = a.y::<u8, u8>(1u8);\n    let c = rr.y::<u8, u8>(1u8);\n    let e = s.m::<u8>();\n    let g = a.y::<u8>(1u8);\n    let h = a.z::<u8>();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 3, "one per wrong count, none for the right ones");
+    debug.assert(occurrences(ms, "takes 1 generic arguments, found 2\n") == 2, "a method called on a value, through references too");
+    debug.assert(test_kit.has(ms, "takes 0 generic arguments, found 1\n"), "an inherent method without generics");
+}
+
+test fn method_turbofish_count_leaves_a_param_unbound() {
+    let (d, _, _) = run("trait Tz {\n    fn z<T>(&self) -> u32;\n}\nimpl Tz for u32 {\n    fn z<T>(&self) -> u32 {\n        return 0;\n    }\n}\nfn f<P: Tz>(p: &P, a: u32) {\n    let b = a.z::<u8, u8>();\n    let c = p.z::<u8, u8>();\n    let e = P.z::<u8, u8>(p);\n    let g = Tz.z::<u8, u8>(p);\n    let h = P.z::<u8>(p);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "takes 1 generic arguments, found 2\n") == 4, "a method of a value, of a param, and named through a param or its trait");
+    debug.assert(occurrences(ms, " cannot be inferred\n") == 4, "the arguments count as not written, so `T` is unbound at each call");
+    debug.assert(d.len() == 8, "the call written with the right count is accepted");
+}
+
 test fn nesting_past_the_limit() {
     let mut s = string.String.from_str("fn f(b: bool) -> bool {\n    return ");
     for _ in 0..20005u32 {

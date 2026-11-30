@@ -1,0 +1,99 @@
+//~ CHECK-ONLY
+// A method's own generic arguments take exactly the method's own params, however the method is
+// reached (through a receiver of any reference depth, through its type or a type param, or
+// through its trait): another count is E0201 `type-args` at them, and they count as not written,
+// so a param nothing else binds is E0202 `infer` at the call.
+trait Tz {
+    fn z<T>(&self) -> u32;
+    fn y<T>(&self, x: T) -> T;
+}
+
+impl Tz for u32 {
+    fn z<T>(&self) -> u32 {
+        return 0;
+    }
+    fn y<T>(&self, x: T) -> T {
+        return x;
+    }
+}
+
+trait Tc<A> {
+    fn c<B>(&self, a: A, b: B) -> B;
+}
+
+impl Tc<u8> for u32 {
+    fn c<B>(&self, a: u8, b: B) -> B {
+        return b;
+    }
+}
+
+trait Tn {
+    fn n(&self) -> u32;
+}
+
+impl Tn for u32 {
+    fn n(&self) -> u32 {
+        return 0;
+    }
+}
+
+struct S {
+    v: u32,
+}
+
+impl S {
+    fn h<T>(&self, x: T) -> T {
+        return x;
+    }
+    fn m(&self) -> u32 {
+        return 0;
+    }
+}
+
+fn receivers() {
+    let a: u32 = 1;
+    let mut b: u32 = 2;
+    let r = &a;
+    let rm = &mut b;
+    let rr = &r;
+    let s = S.{ v: 1 };
+    let x0 = a.y::<u8, u8>(1u8); //~ ERROR E0201
+    let x1 = r.y::<u8, u8>(1u8); //~ ERROR E0201
+    let x2 = rm.y::<u8, u8>(1u8); //~ ERROR E0201
+    let x3 = rr.y::<u8, u8>(1u8); //~ ERROR E0201
+    let x4 = (&a).y::<u8, u8>(1u8); //~ ERROR E0201
+    let x5 = s.h::<u8, u8>(1u8); //~ ERROR E0201
+    let x6 = a.c::<u16, u16>(1u8, 2u16); //~ ERROR E0201
+    let x7 = a.c::<u8, u16>(1u8, 2u16); //~ ERROR E0201
+    let x8 = a.n::<u8>(); //~ ERROR E0201
+    let x9 = s.m::<u8>(); //~ ERROR E0201
+    let y0 = a.y::<u8>(1u8);
+    let y1 = r.c::<u16>(1u8, 2u16);
+    let y2 = a.z::<u8>();
+}
+
+fn unbound() {
+    let a: u32 = 1;
+    let x0 = a.z::<u8, u8>(); //~ ERROR E0201
+    //~^ ERROR E0202
+    let x1 = Tz.z::<u8, u8>(&a); //~ ERROR E0201
+    //~^ ERROR E0202
+}
+
+fn through_param<P: Tz + Tc<u8>>(p: &P) -> u32 {
+    let x0 = p.z::<u8, u8>(); //~ ERROR E0201
+    //~^ ERROR E0202
+    let x1 = P.z::<u8, u8>(p); //~ ERROR E0201
+    //~^ ERROR E0202
+    let x2 = Tz.z::<u8, u8>(p); //~ ERROR E0201
+    //~^ ERROR E0202
+    let x3 = p.y::<u8, u8>(1u8); //~ ERROR E0201
+    let x4 = P.y::<u8, u8>(p, 1u8); //~ ERROR E0201
+    let x5 = p.c::<u16, u16>(1u8, 2u16); //~ ERROR E0201
+    let x6 = P.c::<u16, u16>(p, 1u8, 2u16); //~ ERROR E0201
+    return 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}
