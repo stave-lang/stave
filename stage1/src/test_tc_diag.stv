@@ -181,6 +181,12 @@ test fn trait_method_is_no_value() {
     debug.assert(decided(ty.as_slice()), "no value is of the error type");
 }
 
+test fn trait_method_turbofish() {
+    let (d, _, _) = run("trait Tg {\n    fn g<T>(&self, x: T) -> T;\n}\nfn f<S: Tg>(s: &S) -> u32 {\n    return Tg.g::<u32, u32>(s, 1u32);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    debug.assert(test_kit.has(m.as_slice(), "takes 1 generic arguments, found 2"), "a trait method's own written arguments are counted");
+}
+
 test fn nesting_past_the_limit() {
     let mut s = string.String.from_str("fn f(b: bool) -> bool {\n    return ");
     for _ in 0..20005u32 {

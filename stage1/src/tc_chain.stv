@@ -383,7 +383,16 @@ impl tc_rows.Typeck {
         if dk == decls.DK_TRAIT_METHOD {
             // `Tr.m`: the trait's arguments (unless written on the trait) and `Self` are inferred
             // from the call
-            if ga != NONE || prev != S_TRAIT { return; }
+            if ga != NONE {
+                // `Tr.m::<A>`: its own written arguments are checked as stage0's turbofish checks
+                // them (their count, then each as the param it is for); the call is not decided
+                if self.targs_fit(tree, ga, own_count(sg, target)) {
+                    let mut out = vec.Vec::<u32>.new();
+                    let _ = sigs.lower_gargs(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, ga, target, self.sc, &mut out);
+                }
+                return;
+            }
+            if prev != S_TRAIT { return; }
             let b = self.binds.len();
             for _ in 0..self.call_n(sg, ds, target) + 1 {
                 self.binds.push(NONE);
