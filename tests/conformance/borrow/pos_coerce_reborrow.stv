@@ -1,0 +1,97 @@
+//~ EXIT 30
+// A coercion that changes the pointee type of a reference (`[T; N]` to `[T]`, `String` to
+// `str`) takes a `&mut` the way a `&mut T` given where `&T` or a `&mut T` parameter is wanted
+// is taken: where a `&` is wanted it is `&*r`, as the argument of a `&mut` parameter it is
+// `&mut *r`. The source is not moved, and is usable again once the result is dead.
+import std.string;
+
+struct Acc { n: u32 }
+
+impl Acc {
+    fn add(&mut self, s: &[u32]) {
+        self.n = self.n + s[0];
+    }
+}
+
+view struct Buf { xs: &mut [u32; 4] }
+
+fn look(s: &[u32]) -> u32 {
+    return s[0];
+}
+
+fn bump(s: &mut [u32]) {
+    s[0] = s[0] + 1;
+}
+
+fn size(s: &str) -> usize {
+    return s.len();
+}
+
+// `&mut [T; N]` given as `&[T]`, twice: 1 + 1
+fn shared_twice() -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let r = &mut a;
+    let x = look(r);
+    let y = look(r);
+    return x + y;
+}
+
+// `&mut [T; N]` to a `&mut [T]` parameter, twice in sequence, then read through the source: 3
+fn mut_twice() -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let r = &mut a;
+    bump(r);
+    bump(r);
+    return r[0];
+}
+
+// a `let` with a type: the source is written once the slice is dead: 1 + 9
+fn let_shared() -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let r = &mut a;
+    let s: &[u32] = r;
+    let x = s[0];
+    r[0] = 9;
+    return x + r[0];
+}
+
+// two `&[T]` of one `&mut [T; N]` live together: 1 + 2
+fn two_shared() -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let r = &mut a;
+    let s: &[u32] = r;
+    let t: &[u32] = r;
+    return s[0] + t[1];
+}
+
+// the argument of a method, twice, then the source as the receiver of `len`: (1 + 1) + 4
+fn method_arg() -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let r = &mut a;
+    let mut acc = Acc.{ n: 0 };
+    acc.add(r);
+    acc.add(r);
+    return acc.n + (r.len() as% u32);
+}
+
+// a `&mut` field reached through a reference is not moved out of: 1 + 1
+fn field(b: &mut Buf) -> u32 {
+    return look(b.xs) + look(b.xs);
+}
+
+// `&mut String` given as `&str`, twice: 2 + 2
+fn string_twice() -> usize {
+    let mut s = string.String.new();
+    s.push_str("ab");
+    let r = &mut s;
+    let x = size(r);
+    let y = size(r);
+    return x + y;
+}
+
+fn main() -> i32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let mut b = Buf.{ xs: &mut a };
+    let n = shared_twice() + mut_twice() + let_shared() + two_shared() + method_arg() + field(&mut b);
+    return (n as% i32) + (string_twice() as% i32);
+}
