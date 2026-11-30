@@ -957,13 +957,14 @@ impl mb.Builder {
     }
 
     // An index or sub-slice step at the chain's token, its index expression row ie: the base
-    // with its dereferences (a `vec.Vec`: its elements) is evaluated first and held while the
-    // index may write; then the index is read.
+    // with its dereferences (a `vec.Vec`, as the checker's step kind says: its elements) is
+    // evaluated first and held while the index may write; then the index is read.
     fn index_step(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, n: usize, c: usize, ie: usize) {
         let p = self.cw(c, C_P);
         let row = x.fx.find(p);
         let rk = if row == NONE then tc_facts.T_UNK else x.fx.kind.as_slice()[row as usize];
-        if rk != tc_facts.T_INDEX && rk != tc_facts.T_SLICE {
+        let on_vec = rk == tc_facts.T_VEC_INDEX || rk == tc_facts.T_VEC_SLICE;
+        if !on_vec && rk != tc_facts.T_INDEX && rk != tc_facts.T_SLICE {
             self.unknown(mir.Q_INDEX);
             return;
         }
@@ -978,9 +979,13 @@ impl mb.Builder {
         let i = self.v_tag.len() - 1;
         let bt = self.v_ty.as_slice()[i];
         let tag = if mb_core.is_ty(bt) then x.sg.cx.tab.tag_of(bt) else 255u8;
-        if tag == types.TK_ADT {
-            // the one ADT the checker indexes is `vec.Vec`: its elements are a `[T]`
-            let st = if rk == tc_facts.T_SLICE then val else slice_ty(x, val);
+        if on_vec {
+            // its elements are a `[T]`
+            if tag != types.TK_ADT {
+                self.unknown(mir.Q_INDEX);
+                return;
+            }
+            let st = if rk == tc_facts.T_VEC_SLICE then val else slice_ty(x, val);
             if st == NONE {
                 self.unknown(mir.Q_TYPE);
                 return;
