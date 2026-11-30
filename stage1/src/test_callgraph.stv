@@ -341,7 +341,8 @@ test fn deep_paths() {
     let (ilo, src) = callgraph.transpose(n, open.lo.as_slice(), open.to.as_slice());
     let back = callgraph.reach(n, ilo.as_slice(), src.as_slice(), seed.as_slice());
     debug.assert(back.as_slice()[0], "every fn of the path reaches its end");
-    let path = recursion.unique_cycle(&closed, comp2.as_slice(), 0);
+    let mut sc = recursion.bfs(n);
+    let path = recursion.unique_cycle(&closed, comp2.as_slice(), 0, &mut sc);
     debug.assert(path.len() == n && path.as_slice()[n - 1] == (n - 1) as% u32, "the one cycle, listed from its start");
 }
 
@@ -372,4 +373,17 @@ test fn std_hold() {
     debug.assert(r.g.whole && r.count(1411) == 1, "std holds a type param three generic types down: the part bound holds");
     let s = run_std(STALE, HOLD4);
     debug.assert(!s.g.whole && s.g.why == callgraph.W_TALL && s.d.len() == 0, "four down, in a payload: the bound is not known to hold, no answer");
+}
+
+test fn many_cycles() {
+    let n: u32 = 100000;
+    let mut s = string.String.new();
+    for k in 0..n {
+        let j = k ^ 1;
+        let line = f"fn f{k}(n: u32) \{ if n == 0 \{ return; \} f{j}(n - 1); \}\n";
+        s.push_str(line.as_str());
+    }
+    s.push_str("fn main() { f0(3); }\n");
+    let r = run(s.as_str());
+    debug.assert(r.count(1402) == (n / 2) as usize, "50000 cycles of two: one E1402 each, each search costs what it reaches");
 }

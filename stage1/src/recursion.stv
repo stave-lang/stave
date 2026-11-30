@@ -130,32 +130,42 @@ fn is_rec(g: &callgraph.Graph, ds: &decls.Decls, n: u32) -> bool {
     return d != NONE && ds.flags.as_slice()[d as usize] & decls.F_REC != 0;
 }
 
-// A shortest cycle from start within component c: its nodes in order (start first), or empty
-// when there is none or more than one. Breadth first; the number of shortest paths to each node
-// is counted up to 2.
-pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32) -> vec.Vec<u32> {
+// The scratch of the cycle searches: per node its distance from the start (NONE: not reached),
+// its count of shortest paths up to 2, its predecessor; the nodes reached, put back after each
+// search, so a search costs what it reaches.
+pub struct Bfs {
+    dist: vec.Vec<u32>,
+    cnt: vec.Vec<u8>,
+    prev: vec.Vec<u32>,
+    q: vec.Vec<u32>,
+}
+
+pub fn bfs(n: usize) -> Bfs {
+    return Bfs.{ dist: col.filled(n, NONE), cnt: col.filled(n, 0u8), prev: col.filled(n, NONE), q: vec.Vec::<u32>.new() };
+}
+
+// A shortest cycle from start within its component (`comp`): its nodes in order (start first),
+// or empty when there is none or more than one. Breadth first; the number of shortest paths to
+// each node is counted up to 2.
+pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) -> vec.Vec<u32> {
     let mut out = vec.Vec::<u32>.new();
     let c = comp[start as usize];
     if g.site_of(start, start) != NONE {
         out.push(start);
         return out;
     }
-    let n = g.nodes();
-    let mut dist = col.filled(n, NONE);
-    let mut cnt = col.filled(n, 0u8);
-    let mut prev = col.filled(n, NONE);
-    let mut q = vec.Vec::<u32>.new();
-    dist.as_mut_slice()[start as usize] = 0;
-    cnt.as_mut_slice()[start as usize] = 1;
-    q.push(start);
+    s.q.clear();
+    s.dist.as_mut_slice()[start as usize] = 0;
+    s.cnt.as_mut_slice()[start as usize] = 1;
+    s.q.push(start);
     let mut best = NONE;
     let mut ways: u32 = 0;
     let mut last = NONE;
     let mut h: usize = 0;
-    while h < q.len() {
-        let v = q.as_slice()[h];
+    while h < s.q.len() {
+        let v = s.q.as_slice()[h];
         h = h + 1;
-        let dv = dist.as_slice()[v as usize];
+        let dv = s.dist.as_slice()[v as usize];
         // every predecessor of `start` on a shortest cycle has the least distance
         if best != NONE && dv + 1 > best { break; }
         let a = g.lo.as_slice()[v as usize] as usize;
@@ -165,33 +175,40 @@ pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32) -> vec.Vec<u3
             if comp[w as usize] != c { continue; }
             if w == start {
                 best = dv + 1;
-                ways = ways + cnt.as_slice()[v as usize] as u32;
+                ways = ways + s.cnt.as_slice()[v as usize] as u32;
                 last = v;
                 continue;
             }
-            let dw = dist.as_slice()[w as usize];
+            let dw = s.dist.as_slice()[w as usize];
+            let cv = s.cnt.as_slice()[v as usize];
             if dw == NONE {
-                dist.as_mut_slice()[w as usize] = dv + 1;
-                let cv = cnt.as_slice()[v as usize];
-                cnt.as_mut_slice()[w as usize] = cv;
-                prev.as_mut_slice()[w as usize] = v;
-                q.push(w);
+                s.dist.as_mut_slice()[w as usize] = dv + 1;
+                s.cnt.as_mut_slice()[w as usize] = cv;
+                s.prev.as_mut_slice()[w as usize] = v;
+                s.q.push(w);
             } else if dw == dv + 1 {
-                let s = cnt.as_slice()[w as usize] as u32 + cnt.as_slice()[v as usize] as u32;
-                cnt.as_mut_slice()[w as usize] = if s > 2 then 2u8 else s as% u8;
+                let k = s.cnt.as_slice()[w as usize] as u32 + cv as u32;
+                s.cnt.as_mut_slice()[w as usize] = if k > 2 then 2u8 else k as% u8;
             }
         }
     }
-    if ways != 1 { return out; }
-    let mut v = last;
-    while v != start {
-        out.push(v);
-        v = prev.as_slice()[v as usize];
+    if ways == 1 {
+        let mut v = last;
+        while v != start {
+            out.push(v);
+            v = s.prev.as_slice()[v as usize];
+        }
+        out.push(start);
+        let k = out.len();
+        for i in 0..k / 2 {
+            out.swap(i, k - 1 - i);
+        }
     }
-    out.push(start);
-    let k = out.len();
-    for i in 0..k / 2 {
-        out.swap(i, k - 1 - i);
+    for k in 0..s.q.len() {
+        let v = s.q.as_slice()[k] as usize;
+        s.dist.as_mut_slice()[v] = NONE;
+        s.cnt.as_mut_slice()[v] = 0;
+        s.prev.as_mut_slice()[v] = NONE;
     }
     return out;
 }
@@ -206,9 +223,10 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md: &mod
     }
     let count = cx.m_lo.len() - 1;
     let mut buf = vec.Vec::<u8>.new();
+    let mut sc = bfs(n);
     for c in 0..count {
         if !cx.cyclic(g, c) || !cx.decided(c) { continue; }
-        unmarked_cycle(d, g, &cx, c, ds, md, nm, lx, set, t, &mut buf);
+        unmarked_cycle(d, g, &cx, c, ds, md, nm, lx, set, t, &mut buf, &mut sc);
     }
     for i in 0..n {
         let v = i as% u32;
@@ -224,7 +242,7 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md: &mod
 }
 
 // E1402 for cycle component c, if it has an unmarked fn and its order is fixed.
-fn unmarked_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, buf: &mut vec.Vec<u8>) {
+fn unmarked_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, buf: &mut vec.Vec<u8>, sc: &mut Bfs) {
     let ms = cx.members(c);
     // the unmarked fns, their paths in `names` (ends in `ends`)
     let mut um = vec.Vec::<u32>.new();
@@ -251,7 +269,7 @@ fn unmarked_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, ds
     }
     let best = os[0] as usize;
     let start = um.as_slice()[best];
-    let path = unique_cycle(g, cx.comp.as_slice(), start);
+    let path = unique_cycle(g, cx.comp.as_slice(), start, sc);
     if path.len() == 0 { return; }
     let who = name_at(nb, eb, best);
     let others = &os[1..os.len()];
