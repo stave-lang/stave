@@ -214,6 +214,40 @@ fn failed_step_in_a_value_path_is_only_e0101() {
     assert_eq!(codes, ["E0101"; 11], "{d:?}");
 }
 
+/// A body that holds a name the resolver could not find is a body with an error, whichever form
+/// the name is in: a turbofish, a `size_of`, a fn value, a cast, an f-string hole. Nothing
+/// downstream builds it.
+#[test]
+fn body_with_an_unresolved_name_has_an_error() {
+    let (p, tc) = mem("struct S<T> { a: T }\n\
+         fn g<T>() -> i32 { return 0; }\n\
+         fn turbofish() -> i32 { return g::<Nope>(); }\n\
+         fn step() -> i32 { return g::<S.Thing>(); }\n\
+         fn built_in_step() -> i32 { return g::<vec.Thing>(); }\n\
+         fn nested() -> i32 { return g::<[S.Thing; 2]>(); }\n\
+         fn size() -> usize { return size_of::<Nope>(); }\n\
+         fn fn_value() -> i32 { let f = g::<Nope>; return 0; }\n\
+         fn hole() -> i32 { let s = f\"{nope}\"; return 0; }\n\
+         fn hole_step() -> i32 { let s = f\"{vec.x}\"; return 0; }\n\
+         fn hole_struct() -> i32 { let s = f\"{S.x}\"; return 0; }\n\
+         fn main() -> i32 { return 0; }\n");
+    let d = describe(&p, &tc);
+    for f in [
+        "turbofish",
+        "step",
+        "built_in_step",
+        "nested",
+        "size",
+        "fn_value",
+        "hole",
+        "hole_step",
+        "hole_struct",
+    ] {
+        assert!(main_body(&p, &tc, f).has_error, "{f}: {d:?}");
+    }
+    assert!(!main_body(&p, &tc, "main").has_error, "{d:?}");
+}
+
 /// A built-in type name alone is no value (E0201), also `vec`, `mask`, and `never`, which name no
 /// type of their own; in an f-string hole too. A step after those three is the resolver's E0101.
 #[test]

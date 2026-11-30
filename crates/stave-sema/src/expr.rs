@@ -1631,6 +1631,8 @@ impl<'a> Ck<'a> {
                 }
             }
             if ty == ids::ERROR || self.tys.has_error(ty) {
+                // reported where the hole's name or step failed
+                self.has_error = true;
                 continue;
             }
             let (inner, _) = self.tys.peel_refs(ty);

@@ -3155,6 +3155,10 @@ impl sigs::LowerHost for Ck<'_> {
         Ck::report(self, d);
     }
 
+    fn unresolved_type(&mut self) {
+        self.has_error = true;
+    }
+
     fn view_env(&self) -> &[GenericParam] {
         self.generics
     }
