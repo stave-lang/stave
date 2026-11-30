@@ -673,7 +673,9 @@ pub(crate) fn check(
             continue;
         };
         for (t, n) in body_types(b) {
-            if w.check(t, icx.node_span(n)) {
+            // a type measured before has nothing left to measure: no check of it reports, and
+            // its node's span (a walk down the node's last children) is not taken
+            if !w.seen.contains(&t) && w.check(t, icx.node_span(n)) {
                 report(icx.node_span(n));
                 break;
             }

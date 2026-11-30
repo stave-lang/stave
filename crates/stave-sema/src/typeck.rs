@@ -2327,7 +2327,7 @@ impl<'a> Ck<'a> {
         self.valued.dedup();
         // the body owns every refusal no node inside it claimed
         let at = self.prog.decl(self.decl).map_or_else(|| self.icx.node_span(j.node), |d| d.name_span);
-        self.claim_at(0, at);
+        self.claim_at(0, || at);
         let has_error =
             self.has_error || self.diags.iter().any(|d| d.severity() == stave_diag::Severity::Error);
         let stmt_ends = crate::temps::StmtEnds::new(&self.icx, j.node, self.lo, self.contracts.as_deref());
@@ -2417,7 +2417,8 @@ impl<'a> Ck<'a> {
                 .collect();
             let start = self.tys.refusals();
             let (_, env) = crate::closures::env_type(&mut self.tys, &caps);
-            self.claim_at(start, self.icx.node_span(c.node));
+            let (icx, node) = (self.icx, c.node);
+            self.claim_at(start, move || icx.node_span(node));
             out.push((c.node, env));
         }
         out
@@ -2641,14 +2642,17 @@ impl<'a> Ck<'a> {
     pub fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
         if let Some((n, start)) = self.owners.pop() {
-            self.claim_at(start, self.icx.node_span(n));
+            let icx = self.icx;
+            self.claim_at(start, move || icx.node_span(n));
         }
     }
 
     /// E0005 case `type` at `at` for the refusals since `start` that no owner inside claimed.
-    fn claim_at(&mut self, start: u32, at: Span) {
+    /// `at` runs only for a report: a node's span walks down its last children, so taking it
+    /// at every node of a deep chain would cost the square of its depth.
+    fn claim_at(&mut self, start: u32, at: impl FnOnce() -> Span) {
         if types::claim_refusals(&mut self.tys, start) {
-            let d = mk("E0005", Some("type"), &[], at, &[]);
+            let d = mk("E0005", Some("type"), &[], at(), &[]);
             self.report(d);
         }
     }
@@ -2657,7 +2661,8 @@ impl<'a> Ck<'a> {
     fn stmt(&mut self, s: u32) -> bool {
         let start = self.tys.refusals();
         let r = self.stmt_kind(s);
-        self.claim_at(start, self.icx.node_span(s));
+        let icx = self.icx;
+        self.claim_at(start, move || icx.node_span(s));
         r
     }
 
