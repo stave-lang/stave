@@ -90,6 +90,10 @@ pub struct Names {
     // records as unresolved (a head no scope has, a name a module, trait, or type lacks): such a
     // chain's last use is none of its lines
     pub unres: vec.Vec<u64>,
+    // the (item, key node) pairs, sorted, of the chains whose walk ended at a member that only a
+    // dropped impl could have: stage0 records no use and no error there, and types the step as
+    // the error type. A step no use names and that is on neither list is deferred, not an error
+    pub lost: vec.Vec<u64>,
 }
 
 impl Names {
@@ -1209,6 +1213,7 @@ struct Lines {
     tag: vec.Vec<u8>,
     target: vec.Vec<u32>,
     unres: vec.Vec<u64>,
+    lost: vec.Vec<u64>,
 }
 
 impl Lines {
@@ -1353,9 +1358,13 @@ fn follow(v: &UseV, bnode: &[u32], ds: &decls.Decls, md: &modules.Modules, nm: &
             st = ST_VALUE;
             continue;
         }
-        if !ambiguous && !search.contains(ds.poisoned.as_slice(), ds.name.as_slice()[sid as usize]) {
-            rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
-            out.unres.push(search.pair(item, node));
+        if !ambiguous {
+            if search.contains(ds.poisoned.as_slice(), ds.name.as_slice()[sid as usize]) {
+                out.lost.push(search.pair(item, node));
+            } else {
+                rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
+                out.unres.push(search.pair(item, node));
+            }
         }
         break;
     }
@@ -1528,7 +1537,7 @@ pub fn build(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx: &
             rows.add(resdiag.E0101, file, su.off.as_slice()[k], su.len.as_slice()[k], NONE, 1, NONE);
         }
     }
-    let mut out = Lines.{ item: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(), tag: vec.Vec::<u8>.new(), target: vec.Vec::<u32>.new(), unres: vec.Vec::<u64>.new() };
+    let mut out = Lines.{ item: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(), tag: vec.Vec::<u8>.new(), target: vec.Vec::<u32>.new(), unres: vec.Vec::<u64>.new(), lost: vec.Vec::<u64>.new() };
     let mut pend = vec.Vec::<u32>.new();
     {
         let v = u.slices();
@@ -1576,5 +1585,6 @@ pub fn build(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx: &
         tag: perm.gather(out.tag.as_slice(), p.as_slice()),
         target: perm.gather(out.target.as_slice(), p.as_slice()),
         unres: perm.gather(out.unres.as_slice(), sort.sort_perm(out.unres.as_slice()).as_slice()),
+        lost: perm.gather(out.lost.as_slice(), sort.sort_perm(out.lost.as_slice()).as_slice()),
     };
 }

@@ -1,0 +1,42 @@
+//~ EXIT 0
+// A method that two trait impls supply for different instances of one generic struct is chosen by
+// the written type arguments: the call is valid and typed by the impl of that instance.
+trait Tr {
+    fn f(self) -> u32;
+    fn mk() -> u32;
+}
+
+struct S<T> {
+    x: T,
+}
+
+impl Tr for S<u8> {
+    fn f(self) -> u32 {
+        return 8;
+    }
+
+    fn mk() -> u32 {
+        return 80;
+    }
+}
+
+impl Tr for S<u16> {
+    fn f(self) -> u32 {
+        return 16;
+    }
+
+    fn mk() -> u32 {
+        return 160;
+    }
+}
+
+fn main() -> i32 {
+    let s = S::<u8>.{ x: 1 };
+    let a: u32 = S::<u8>.f(s);
+    let b: u32 = S::<u16>.mk();
+    let c: u32 = S::<u8>.mk();
+    if a + b + c == 248 {
+        return 0;
+    }
+    return 1;
+}

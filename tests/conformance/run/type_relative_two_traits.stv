@@ -1,0 +1,43 @@
+//~ EXIT 0
+// Two traits each name `get`; each is implemented for a different instance of one enum. The
+// written type arguments choose the impl, so no step of the path is an error.
+trait A {
+    fn get() -> u32;
+}
+
+trait B {
+    fn get() -> u32;
+}
+
+enum E<T> {
+    V(T),
+    W,
+}
+
+impl A for E<u8> {
+    fn get() -> u32 {
+        return 1;
+    }
+}
+
+impl B for E<u16> {
+    fn get() -> u32 {
+        return 2;
+    }
+}
+
+impl E<u8> {
+    fn twice() -> u32 {
+        return Self.get() * 2;
+    }
+}
+
+fn main() -> i32 {
+    let a: u32 = E::<u8>.get();
+    let b: u32 = E::<u16>.get();
+    let c: u32 = E::<u8>.twice();
+    if a + b + c == 5 {
+        return 0;
+    }
+    return 1;
+}

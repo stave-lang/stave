@@ -101,6 +101,9 @@ pub struct Uses {
     pub target: vec.Vec<u32>,
     // the (item, key node) pairs of the chains that end unresolved (`resolve.Names.unres`)
     pub unres: vec.Vec<u64>,
+    // the (item, key node) pairs of the chains that end at a member of a dropped impl
+    // (`resolve.Names.lost`)
+    pub lost: vec.Vec<u64>,
 }
 
 impl Uses {
@@ -118,7 +121,9 @@ impl Uses {
         target.extend_from_slice(r.target.as_slice());
         let mut unres = vec.Vec::<u64>.new();
         unres.extend_from_slice(r.unres.as_slice());
-        return Uses.{ key: key, off: off, tag: tag, target: target, unres: unres };
+        let mut lost = vec.Vec::<u64>.new();
+        lost.extend_from_slice(r.lost.as_slice());
+        return Uses.{ key: key, off: off, tag: tag, target: target, unres: unres, lost: lost };
     }
 
     // The rows keyed at node n of item i: `lo..hi`.
@@ -141,6 +146,11 @@ impl Uses {
     // Whether a chain keyed at node n of item i ends unresolved.
     pub fn unresolved(&self, i: u32, n: u32) -> bool {
         return search.contains(self.unres.as_slice(), search.pair(i, n));
+    }
+
+    // Whether a chain keyed at node n of item i ends at a member only a dropped impl could have.
+    pub fn lost(&self, i: u32, n: u32) -> bool {
+        return search.contains(self.lost.as_slice(), search.pair(i, n));
     }
 
     // stage0's last use of the chain keyed at node n of item i: its last row, or NONE when it has
