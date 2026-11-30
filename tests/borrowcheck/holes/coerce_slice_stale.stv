@@ -1,0 +1,14 @@
+//~ BORROWCHECK write-under-shared 7 6
+// A write through a `&mut [T; N]` while the `&[T]` coerced from it lives: the coercion is a
+// reborrow (`&*r`), so the slice has a tag of its own, which the write ends.
+fn stale(r: &mut [u32; 4]) -> u32 {
+    let s: &[u32] = r;
+    r[0] = 9u32;
+    return s[0];
+}
+
+fn main() -> i32 {
+    let mut a: [u32; 4] = [1u32, 2u32, 3u32, 4u32];
+    if stale(&mut a) == 9u32 { return 1; }
+    return 0;
+}
