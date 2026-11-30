@@ -25,18 +25,44 @@ fn a_code_with_cases() {
     assert!(out.contains("\n  fix (maybe): "), "{out}");
 }
 
+type Shapes = Vec<(String, bool)>;
+
+/// Per shape of `code`, in registry order (the base shape first, then the cases by name): its name
+/// and whether `stave explain` prints a help line for it, in the human and in the JSON form.
+fn help_by_shape(code: &str) -> (Shapes, Shapes) {
+    let (c, out, _) = stave(&["explain", code]);
+    assert_eq!(c, 0);
+    let human = out
+        .split("\n\n")
+        .filter(|b| b.starts_with("base shape") || b.starts_with("case "))
+        .map(|b| (b.lines().next().unwrap().to_string(), b.contains("\n  help: ")))
+        .collect();
+    let (c, json, _) = stave(&["explain", code, "--json"]);
+    assert_eq!(c, 0);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let shapes = v["shapes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let case = s["case"].as_str().unwrap();
+            let name = if case.is_empty() { "base shape".to_string() } else { format!("case {case}") };
+            (name, s.get("help").is_some())
+        })
+        .collect();
+    (human, shapes)
+}
+
+fn shapes(want: &[(&str, bool)]) -> Shapes {
+    want.iter().map(|(n, h)| (n.to_string(), *h)).collect()
+}
+
 /// A case the compiler never gives the entry's `help` holes prints no help; the base shape and the
 /// case with its own help keep theirs.
 #[test]
 fn a_case_without_help_prints_none() {
-    let (c, out, _) = stave(&["explain", "E0208"]);
-    assert_eq!(c, 0);
-    let helps: Vec<(&str, bool)> = out
-        .split("\n\n")
-        .filter(|b| b.starts_with("base shape") || b.starts_with("case "))
-        .map(|b| (b.lines().next().unwrap(), b.contains("\n  help: ")))
-        .collect();
-    let want = [
+    let (human, json) = help_by_shape("E0208");
+    let want = shapes(&[
         ("base shape", true),
         ("case column", false),
         ("case dependency", false),
@@ -44,28 +70,41 @@ fn a_case_without_help_prints_none() {
         ("case pattern-missing-field", false),
         ("case reserved", false),
         ("case scalar-order", true),
-    ];
-    assert_eq!(helps, want, "{out}");
+    ]);
+    assert_eq!(human, want);
+    assert_eq!(json, want);
+    let (_, out, _) = stave(&["explain", "E0208"]);
     assert!(out.contains("\n  help: `<callee>` is declared `<signature>`\n"), "{out}");
-    let (c, json, _) = stave(&["explain", "E0208", "--json"]);
-    assert_eq!(c, 0);
-    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let json_help: Vec<(&str, bool)> = v["shapes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| (s["case"].as_str().unwrap(), s.get("help").is_some()))
-        .collect();
-    let want_json = [
-        ("", true),
-        ("column", false),
-        ("dependency", false),
-        ("missing-field", false),
-        ("pattern-missing-field", false),
-        ("reserved", false),
-        ("scalar-order", true),
-    ];
-    assert_eq!(json_help, want_json, "{json}");
+}
+
+/// Of E0201 only the shapes some site gives `callee` and `signature` (a mismatch, an arity error)
+/// keep the inherited help.
+#[test]
+fn a_case_of_e0201_that_names_no_callee_prints_no_help() {
+    let (human, json) = help_by_shape("E0201");
+    let want = shapes(&[
+        ("base shape", true),
+        ("case arity", true),
+        ("case borrow", true),
+        ("case borrow-mut", true),
+        ("case cast-marked", true),
+        ("case const-arg", false),
+        ("case const-param-type", false),
+        ("case deref", true),
+        ("case fn-arms", false),
+        ("case fn-arms-wanted", false),
+        ("case no-cast", true),
+        ("case not-callable", false),
+        ("case not-in-loop", false),
+        ("case not-value", false),
+        ("case ok", true),
+        ("case some", true),
+        ("case type-args", false),
+        ("case unwrap-option", true),
+        ("case unwrap-result", true),
+    ]);
+    assert_eq!(human, want);
+    assert_eq!(json, want);
 }
 
 #[test]

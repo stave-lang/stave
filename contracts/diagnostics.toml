@@ -537,16 +537,19 @@ fix = { description = "write a value of type `{expected}` here, or change what r
 message = "`{operand}` takes {count} generic arguments, found {given}"
 labels = [{ at = "primary", text = "wrong number of generic arguments" }]
 fix = { description = "give exactly {count} generic arguments" }
+help = ""
 
 [diag.cases.const-arg]
 message = "`{operand}` is not a const generic argument"
 labels = [{ at = "primary", text = "expected an int literal, a const, or `{{ const-expr }}`" }]
 fix = { description = "pass a const-expr, braced when it is not a literal or a name: `{{N + 1}}`" }
+help = ""
 
 [diag.cases.const-param-type]
 message = "const parameter `{operand}` has type `{found}`, not an unsigned integer type"
 labels = [{ at = "primary", text = "a const parameter is `u8`, `u16`, `u32`, `u64`, or `usize`" }]
 fix = { description = "declare it with an unsigned integer type: `const {operand}: usize`" }
+help = ""
 
 [diag.cases.arity]
 message = "`{operand}` takes {count} arguments, found {given}"
@@ -557,24 +560,29 @@ fix = { description = "pass exactly {count} arguments" }
 message = "`{operand}` is not a value"
 labels = [{ at = "primary", text = "a module, type, or trait used as a value" }]
 fix = { description = "use a value here: a local, a const, a fn, or a variant" }
+help = ""
 
 [diag.cases.not-callable]
 message = "`{operand}` of type `{found}` cannot be called"
 labels = [{ at = "primary", text = "not a fn" }]
 fix = { description = "call a fn item, a method, a variant constructor, or a value of fn type" }
+help = ""
 
 [diag.cases.fn-arms]
 message = "the arms have different fn types: `{expected}` and `{found}`"
 fix = { description = "give the value a fn type both arms convert to: `let f: {common} = ..;` (`as` converts no fn value)" }
+help = ""
 
 [diag.cases.fn-arms-wanted]
 message = "arm of type `{found}` is not usable as `{expected}`: a fn item arm gains a `without` clause only alone"
 fix = { description = "convert the arm alone first: `let g: {expected} = {operand};`, then use `g` as the arm (`as` converts no fn value)" }
+help = ""
 
 [diag.cases.not-in-loop]
 message = "`{operand}` outside of a loop"
 labels = [{ at = "primary", text = "no enclosing `loop`, `while`, or `for`" }]
 fix = { description = "use `{operand}` only inside a loop body; to leave a fn, use `return`" }
+help = ""
 
 [[diag]]
 code = "E0202"
