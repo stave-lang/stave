@@ -125,8 +125,9 @@ impl tc_rows.Typeck {
     // One pattern node n against a value of type ty bound in mode m, lowered into row slot
     // (`NONE`: a pattern whose lowering stage0 discards) at nesting level lvl.
     fn pattern(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, n: usize, ty: u32, m: u8, slot: u32, lvl: u32) {
-        // past the nesting limit the pattern is rejected (E0005 case `expr`, a later stage's)
+        // past the nesting limit the pattern is rejected (E0005 case `expr`)
         if lvl > tc_rows.MAX_DEPTH {
+            self.deep_at(tree, n);
             self.rejected(slot);
             return;
         }

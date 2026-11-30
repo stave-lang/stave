@@ -74,10 +74,12 @@ pub struct Typeck {
     pub pos: vec.Vec<u32>,
     pub pend: vec.Vec<u8>,
     // the walk: node rows and the next child of each; the nesting levels on it (`depth`, counted
-    // as `MAX_DEPTH` counts them)
+    // as `MAX_DEPTH` counts them); whether the body has reported a node past them (E0005 case
+    // `expr`, once per body)
     pub st_row: vec.Vec<u32>,
     pub st_kid: vec.Vec<u32>,
     pub depth: u32,
+    pub too_deep: bool,
     // the body being checked: item, its first node row, module, scope, `self` binding row, error
     // found
     pub it: u32,
@@ -288,6 +290,8 @@ pub const C_LET: u8 = 1;
 pub const C_LIMIT: u8 = 2;
 pub const C_LIMIT_SPLIT: u8 = 3;
 pub const C_ALTERNATIVE: u8 = 1;
+// E0005 case `expr`: a node nested past `MAX_DEPTH`, at its first token.
+pub const C_EXPR: u8 = 1;
 // An E0201 whose fix is decided at the body's end (`tc_diag.fixes`).
 pub const C_PENDING: u8 = 255;
 
@@ -529,6 +533,14 @@ impl Typeck {
     pub fn coerce_acc(&mut self, tab: &types.Table, e: usize, r: usize, why: u32) {
         let v = self.acc.as_slice()[r];
         self.coerce(tab, e, v, why);
+    }
+
+    // E0005 case `expr` at the first token of node row n, unless the body has one.
+    pub fn deep_at(&mut self, tree: &ast.Ast, n: usize) {
+        if self.too_deep { return; }
+        self.too_deep = true;
+        let a = tree.tok.as_slice()[n];
+        self.report_span(5, C_EXPR, a, a, n as% u32, NONE, NONE, NONE);
     }
 
     // A type error (`code`, its case) at node row n's span, with types a and b and `why` by code.

@@ -187,11 +187,22 @@ test fn nesting_past_the_limit() {
     for _ in 0..20005u32 {
         s.push_str("!");
     }
-    s.push_str("b;\n}\nfn main() {}\n");
-    let (_, _, ty) = run(s.as_str());
+    s.push_str("b;\n}\nfn g(b: bool) -> bool {\n");
+    for i in 0..2u32 {
+        s.push_str(if i == 0 then "    let x = " else "    let y = ");
+        for _ in 0..20005u32 {
+            s.push_str("!");
+        }
+        s.push_str("b;\n");
+    }
+    s.push_str("    return b;\n}\nfn main() {}\n");
+    let (d, _, ty) = run(s.as_str());
     let t = ty.as_slice();
     debug.assert(decided(t), "the levels within the limit are typed");
     debug.assert(test_kit.has(t, " -\n"), "the levels past it are of the error type");
+    let m = messages(&d);
+    debug.assert(occurrences(m.as_slice(), "expression nested deeper than 20000 levels\n") == 2, "E0005 case `expr` once per body, at its first node past the limit");
+    debug.assert(d.len() == 2, "nothing past the limit is checked");
 }
 
 test fn mismatches_and_their_fixes() {

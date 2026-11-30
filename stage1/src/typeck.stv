@@ -148,6 +148,7 @@ impl tc_rows.Typeck {
         self.cargs.clear();
         self.clause = tc_rows.CL_NONE;
         self.old_depth = 0;
+        self.too_deep = false;
         self.rets.clear();
         self.ret_why.clear();
         let k = ds.kind.as_slice()[d as usize];
@@ -352,7 +353,7 @@ impl tc_rows.Typeck {
                 let ent = self.enter(sg, ds, nm, set, t, cut, tree, r, k, c);
                 if self.fc_node.len() > 0 { self.node_coercions(&sg.cx.tab, t, tree); }
                 if ent && is_level(kind(tree, c)) && self.depth == tc_rows.MAX_DEPTH {
-                    self.too_deep(tree, c);
+                    self.past_depth(tree, c);
                 } else if ent {
                     self.st_row.push(c as% u32);
                     self.st_kid.push(0);
@@ -368,10 +369,11 @@ impl tc_rows.Typeck {
         }
     }
 
-    // Child c of row r one level past `MAX_DEPTH` (E0005 case `expr`): c and its subtree are not
-    // checked and are of the error type; its parent takes it by its form's rule for the error
-    // type.
-    fn too_deep(&mut self, tree: &ast.Ast, c: usize) {
+    // Child c of row r one level past `MAX_DEPTH` (E0005 case `expr` at it, the body's first):
+    // c and its subtree are not checked and are of the error type; its parent takes it by its
+    // form's rule for the error type.
+    fn past_depth(&mut self, tree: &ast.Ast, c: usize) {
+        self.deep_at(tree, c);
         let lo = c - tree.size.as_slice()[c] as usize;
         for x in lo..c + 1 {
             if is_expr(kind(tree, x)) { self.nty.as_mut_slice()[x] = ERR; }
@@ -1830,6 +1832,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         st_row: vec.Vec::<u32>.new(),
         st_kid: vec.Vec::<u32>.new(),
         depth: 0,
+        too_deep: false,
         it: 0,
         base: 0,
         module: NONE,

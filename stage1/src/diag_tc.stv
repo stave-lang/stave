@@ -286,6 +286,8 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
                     d.role("impl", xf, xs, xz);
                 }
             }
+        } else if code == 5 {
+            d.begin(5, "expr");
         } else if code == 300 {
             d.begin(300, if case == tc_rows.C_LET then "let" else if case == tc_rows.C_LIMIT then "limit" else if case == tc_rows.C_LIMIT_SPLIT then "limit-split" else "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
