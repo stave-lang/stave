@@ -790,7 +790,9 @@ the same answer, and a drop no path from the entry reaches is left out.
 A closure or `spawn` body is a function `@<enclosing>.<k>` whose path is the enclosing fn's
 path (`@7.0` after `@7`, both `app.apply`); `k` numbers the closure literals and `spawn`
 bodies of the enclosing body together, by the position of their `fn` / `spawn` token (nested
-bodies included). Captures (stave-sema `closures.rs`): every outer local used in the body, by
+bodies included). A body in code no path reaches (after a `return`, `break`, `continue`, a
+panic, or a call of a `-> never` fn) has no function, and the later bodies keep their `k`; a
+constant condition's other arm is lowered, so its bodies have theirs. Captures (stave-sema `closures.rs`): every outer local used in the body, by
 reference (`Ref` / `RefMut`); `copy` captures are reserved (no syntax yet, LANG.md §8).
 
 - **Fn value** = two words `(code, environment)` (`fntype` layout: 16 bytes, align 8, like a fat
