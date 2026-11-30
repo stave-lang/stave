@@ -1769,7 +1769,8 @@ impl tc_rows.Typeck {
         self.waits.as_mut_slice()[a] = true;
         let v = self.resolve_at(a);
         if v == UNK {
-            self.waits.as_mut_slice()[r] = true;
+            // an argument of the error type binds nothing and gives the next ones no context
+            if self.resolve_e_at(a) != ERR { self.waits.as_mut_slice()[r] = true; }
             return;
         }
         if is_lit(v) || v == self.t_never || v == NONE { return; }
@@ -1862,14 +1863,20 @@ impl tc_rows.Typeck {
             }
         }
         if lit_err { return UNK; }
+        let mut arg_err = false;
+        for j in 0..nargs {
+            let a = self.base + tree.kids.row(args as usize)[j] as usize;
+            if self.waits.as_slice()[a] && self.resolve_e_at(a) == ERR { arg_err = true; }
+        }
         for i in 0..n {
             if self.binds.as_slice()[bs + i] != NONE { continue; }
             if at == NONE { return self.err(); }
-            // stage0 binds what is missing to the error type: a result that is such a param is
-            // of it, one that holds one is not modeled
-            self.report(202, tc_rows.C_INFER, at, NONE, NONE, NONE);
+            // stage0 binds what is missing to the error type: a result that is such a param, or
+            // holds one, is of the error type; an argument of the error type is the error
+            // reported, not an unbound param
+            if !arg_err { self.report(202, tc_rows.C_INFER, at, NONE, NONE, NONE); }
             if !self.unresolved(&sg.cx.tab, ret, bs, n) { break; }
-            return if sg.cx.tab.tag_of(ret) == types.TK_PARAM then ERR else UNK;
+            return ERR;
         }
         let rt = self.subst_binds(sg, ret, bs, n);
         return self.known(rt);
@@ -1885,7 +1892,7 @@ impl tc_rows.Typeck {
         if ch == UNK { return UNK; }
         if ch != NONE && sg.cx.tab.tag_of(ch) == types.TK_ADT && sg.cx.tab.a_of(ch) == adt { return ch; }
         self.report(202, tc_rows.C_INFER, r as% u32, NONE, NONE, NONE);
-        return UNK;
+        return ERR;
     }
 
     // The context of argument j (child of `Args` row r): its parameter's type. The callee is in
