@@ -422,6 +422,10 @@ printf 'import xp;\nimport xq;\n\nfn main() -> i32 {\n    return xp.p() + xq.q()
 genlib "$GEN/link_order/libs/p" x '' 'pub fn p() -> i32 {\n    return 1;\n}\n'
 genlib "$GEN/link_order/libs/q" x '' 'pub fn q() -> i32 {\n    return 2;\n}\n'
 ln -sfn libs/p "$GEN/link_order/lnk"
+gen order_comp 'name = "order_comp"\n\n[dependencies]\nxp = { path = "libs/p-q" }\nxq = { path = "libs/p/q" }\n'
+printf 'import xp;\nimport xq;\n\nfn main() -> i32 {\n    return xp.p() + xq.q() - 3;\n}\n' > "$GEN/order_comp/src/main.stv"
+genlib "$GEN/order_comp/libs/p-q" x '' 'pub fn p() -> i32 {\n    return 1;\n}\n'
+genlib "$GEN/order_comp/libs/p/q" x '' 'pub fn q() -> i32 {\n    return 2;\n}\n'
 REAL="$OUT/link-root"
 mkdir -p "$REAL/src"
 printf 'name = "link_root"\n\n[dependencies]\nb = { path = "libs/b" }\n' > "$REAL/stave.toml"
