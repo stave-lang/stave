@@ -1,0 +1,913 @@
+// Patterns of the MIR builder (`mb`): `match` as statement and value with guards and
+// or-patterns, and every pattern that is not one name (tuple, struct, variant, literal, const),
+// with the parts a moving pattern ignores. Each fn follows the stage0 `cfg` fn of its form step
+// by step.
+//
+// Binding a pattern against a place (`destructure`): the sub-patterns in the order written, each
+// against its part of the place. A tuple, struct, or variant pattern sees the place behind its
+// references, and the names below bind by reference there. A refutable sub-pattern reads the
+// place it tests. A name takes its part by a copy; when a part it takes is not Copy the whole
+// value moves once the pattern is bound, after the drops of the parts the pattern does not bind
+// (in field order, each with its row). A temporary a pattern moved stays on its statement's
+// drop list.
+//
+// A `match`: the scrutinee's place, a branch to one block per arm, each arm a scope of its own.
+// A guarded arm binds twice: read-only guard locals first (a copy of the part, or a shared
+// borrow for a name bound by reference), under a shared loan of the scrutinee held to the
+// guard's end, then the guard as a statement of its own, a branch to the arm or the arms after
+// it, and the arm's own bindings. An or-pattern is a branch to one block per alternative, each
+// binding the locals of the first alternative's names, and a block where they meet.
+//
+// The surface other modules call: `destructure` (a pattern against a place, as `let` and `for`
+// bind), `bind_whole` (a pattern outside a destructuring: every name takes its part as an
+// operand of its own), `pattern_moves` (whether a pattern takes a non-Copy part by value). The
+// projections and loans of a pattern are made by `mb_place` (`extend`, `lend_into`), as every
+// other place's.
+//
+// Decided elsewhere and read here: a binding's mode and the first alternative's binding it
+// stands for (`tc_facts`), its type (`loc`), Copy and drop glue (`bkinds`), the fields of an ADT
+// instance (`layout.Parts`). A walk whose own mode or type disagrees with the stored one refuses
+// the body. Refused too (`Q_FINDING`): what stage0 reports as a finding: a part moved out of a
+// value with a `Drop` impl or from behind a reference, and in a guard a by-value use of a
+// non-Copy value, a `&mut` borrow that is no reborrow of a temporary, a `?`. A guarded arm that
+// binds a non-Copy value by value is refused (`Q_KIND`): it is a finding unless the type is
+// `Frozen`, which no row answers.
+import bkinds;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import layout;
+import mb;
+import mb_core;
+import mb_place;
+import mir;
+import resolve;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import prims.search;
+import std.vec;
+
+const NONE: u32 = mb.NONE;
+
+const K_FIELD_PAT: u8 = node_kinds.KIND_FIELD_PAT;
+const K_LITERAL: u8 = node_kinds.KIND_LITERAL;
+const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
+
+// How the names of a walk bind: by value, by shared or mut reference (below a reference the
+// pattern peeled), or as a guard's read-only view.
+pub const PM_MOVE: u8 = 0;
+pub const PM_REF: u8 = 1;
+pub const PM_MUT: u8 = 2;
+pub const PM_PEEK: u8 = 3;
+
+// `destructure` flags: the names are those of a `match` arm or a `for` (`matched` locals); the
+// place is the scrutinee of a `match` with several arms or a guard; the place is an element of
+// the array a `for` owns (a fresh element each iteration: a name takes it, or the value taken
+// apart, as a copy).
+pub const D_MATCHED: u32 = 1;
+pub const D_ARM_SCRUT: u32 = 2;
+pub const D_OWNED: u32 = 4;
+
+// A `match` frame: `f_a` the join block (the arms' test blocks follow it), `f_b` the result
+// temporary of a value `match`, `f_c` the statement that holds the scrutinee for the guard,
+// `f_ph` the phase, `M_VALUE`, `M_REACHED` (an arm's end is reached), and the arm from bit
+// `M_ARM`. The scrutinee's place stays on the value stack below the frame's values.
+const PH_SCRUT: u32 = 0;
+const PH_ARMS: u32 = 1;
+const PH_GUARD: u32 = 2;
+const PH_VALUE_ARM: u32 = 3;
+const PH_BLOCK_ARM: u32 = 4;
+const PH_MASK: u32 = 7;
+const M_REACHED: u32 = 8;
+const M_VALUE: u32 = 16;
+const M_ARM: u32 = 5;
+
+// Entries of a pattern walk: a sub-pattern, or a field named without one (a binding).
+const E_PAT: u32 = 0;
+const E_NAME: u32 = 1;
+
+pub struct Place {
+    pub local: u32,
+    pub plo: u32,
+    pub pn: u32,
+    pub ty: u32,
+}
+
+impl Copy for Place {}
+
+// The position among its fields of the field of struct or record variant d named by token
+// tok, or NONE.
+fn field_at(x: &mb.In, d: u32, tok: u32) -> u32 {
+    let s = x.nm.tok_str.as_slice()[tok as usize];
+    if s == NONE { return NONE; }
+    let key = search.pair(d, s);
+    let k = search.lower_bound(x.ds.mem_key.as_slice(), key);
+    if k == x.ds.mem_key.len() || x.ds.mem_key.as_slice()[k] != key { return NONE; }
+    let f = x.ds.mem_decl.as_slice()[k];
+    let (lo, hi) = layout.run_of(x.tq.mem_k.as_slice(), d);
+    for q in lo..hi {
+        if x.tq.mem_d.as_slice()[q] == f { return (q - lo) as% u32; }
+    }
+    return NONE;
+}
+
+// The type of field fi of variant vi (0: a struct's, a tuple's) of type t, or NONE when t has
+// no such field or its fields are not made.
+fn field_ty(x: &mb.In, t: u32, vi: u32, fi: u32) -> u32 {
+    if !mb_core.is_ty(t) || fi == NONE { return NONE; }
+    let tab = &x.sg.cx.tab;
+    let tag = tab.tag_of(t);
+    if tag == types.TK_TUPLE {
+        let es = tab.x(t);
+        return if vi == 0 && (fi as usize) < es.len() then es[fi as usize] else NONE;
+    }
+    if tag != types.TK_ADT { return NONE; }
+    let vs = x.tq.pa.variants(t);
+    if vi as usize >= vs.len() || fi >= vs[vi as usize] { return NONE; }
+    let mut off: usize = 0;
+    for k in 0..vi as usize {
+        off = off + vs[k] as usize;
+    }
+    let f = x.tq.pa.fields(t)[off + fi as usize];
+    return if mb_core.is_ty(f) && f != layout.TALL then f else NONE;
+}
+
+// The number of fields of variant vi of type t (a tuple: its elements), or NONE.
+fn field_count(x: &mb.In, t: u32, vi: u32) -> u32 {
+    if !mb_core.is_ty(t) { return NONE; }
+    let tab = &x.sg.cx.tab;
+    let tag = tab.tag_of(t);
+    if tag == types.TK_TUPLE { return tab.x(t).len() as% u32; }
+    if tag != types.TK_ADT { return NONE; }
+    let vs = x.tq.pa.variants(t);
+    return if (vi as usize) < vs.len() then vs[vi as usize] else NONE;
+}
+
+// An entry of a pattern walk: row q as `kind`, against place p, in mode `mode` at nesting
+// level lvl.
+fn push_entry(st: &mut vec.Vec<u32>, q: usize, kind: u32, p: Place, mode: u8, lvl: u32) {
+    st.push(q as% u32);
+    st.push(kind);
+    st.push(p.plo);
+    st.push(p.pn);
+    st.push(p.ty);
+    st.push(mode as u32);
+    st.push(lvl);
+}
+
+impl mb.Builder {
+    pub fn pat_frame(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, op: u8) {
+        if op == mb.F_PAT {
+            self.f_match(x, m, top);
+        } else {
+            self.unknown(mir.Q_FORM);
+        }
+    }
+
+    // ---------- places, loans ----------
+
+    // Place p one projection (kind, a, b) further, a place of type ty (`mb_place.extend`).
+    fn sub_place(&mut self, m: &mut mir.Mir, p: Place, kind: u8, a: u32, b: u32, ty: u32) -> Place {
+        return Place.{ local: p.local, plo: self.extend(m, p.plo, p.pn, kind, a, b, ty), pn: p.pn + 1, ty: ty };
+    }
+
+    // The kind of projection i of place p.
+    fn proj_kind(&self, m: &mir.Mir, plo: u32, i: u32) -> u8 {
+        return m.j_kind.as_slice()[m.lo(self.body, mir.P_PROJ) + (plo + i) as usize];
+    }
+
+    // The place behind the references of p's type, and the mode names bind in below them.
+    fn peel(&mut self, x: &mb.In, m: &mut mir.Mir, p: Place, mode: u8) -> (Place, u8) {
+        let mut q = p;
+        let mut md = mode;
+        loop {
+            let (k, inner) = self.deref_of(x, q.ty);
+            if k != mir.PJ_DEREF as u32 && k != mir.PJ_DEREF_MUT as u32 { break; }
+            let mutable = k == mir.PJ_DEREF_MUT as u32;
+            q = self.sub_place(m, q, k as% u8, 0, 0, inner);
+            if md == PM_MOVE {
+                md = if mutable then PM_MUT else PM_REF;
+            } else if md == PM_MUT && !mutable {
+                md = PM_REF;
+            }
+        }
+        return (q, md);
+    }
+
+    // `dest = &p` (`&mut p`) at row `node` under a loan made at row at (`mb_place.lend_into`):
+    // the statement's row in `stm` (NONE: the path is closed).
+    fn borrow_into(&mut self, m: &mut mir.Mir, node: u32, dest: u32, ty: u32, p: Place, mutable: bool, at: u32) -> u32 {
+        let (_, s) = self.lend_into(m, node, at, dest, ty, p.local, p.plo, p.pn, p.ty, mutable, if mutable then mir.NF_MUT else 0u8);
+        return s;
+    }
+
+    // The read of the place a refutable pattern row q tests.
+    fn test_read(&mut self, x: &mb.In, m: &mut mir.Mir, p: Place, q: usize) {
+        self.op_of_place(x, m, p.local, p.plo, p.pn, p.ty, q as% u32, false);
+        self.use_stmt(m, mir.K_READ, q as% u32);
+    }
+
+    // Ends the open block with a branch to the blocks `k_wide[lo..]`, in order.
+    fn branch(&mut self, lo: usize) {
+        if !self.open() {
+            self.k_wide.truncate(lo);
+            return;
+        }
+        let n = (self.k_wide.len() - lo) as% u32;
+        self.terminate(mir.T_BRANCH, lo as% u32, mb.WIDE | n);
+    }
+
+    // ---------- facts ----------
+
+    // Whether the binding at row b takes a non-Copy value by value.
+    fn by_move(&mut self, x: &mb.In, b: usize) -> bool {
+        return x.fx.bm.as_slice()[b] == tc_facts.BM_MOVE && !self.is_copy(x, x.loc[b]);
+    }
+
+    // Whether pattern row p binds a non-Copy part by value: such a pattern moves the value it
+    // is bound against, any other only reads it.
+    pub fn pattern_moves(&mut self, x: &mb.In, p: usize) -> bool {
+        let lo = p - x.tree.size.as_slice()[p] as usize;
+        for r in lo..p + 1 {
+            if x.fx.bm.as_slice()[r] != tc_facts.BM_MOVE { continue; }
+            if self.by_move(x, r) { return true; }
+        }
+        return false;
+    }
+
+    // Whether pattern row q is one name; else its path's last token (NONE: it starts with no
+    // identifier).
+    fn name_or_path(&self, x: &mb.In, q: usize) -> (bool, u32) {
+        let a = x.tree.tok.as_slice()[q];
+        let ak = consteval.tk(x.t, a);
+        if ak == terminals.T_KW_MUT { return (true, NONE); }
+        if ak != terminals.T_IDENT { return (false, NONE); }
+        let e = consteval.path_end(x.t, a);
+        let nx = consteval.tk(x.t, e + 1);
+        return (e == a && nx != terminals.T_L_PAREN && nx != terminals.T_DOT_L_BRACE, e);
+    }
+
+    // The struct or variant pattern row q names against the type t behind the references:
+    // (its decl, the variant's position or 0, whether a variant). The decl is NONE for a const
+    // (a test), and the body is refused for a path that names nothing, another type's part, or
+    // a decl of no other kind.
+    fn adt_of(&mut self, x: &mb.In, q: usize, t: u32) -> (u32, u32, bool) {
+        let u = x.sg.cx.uses.last(self.it, (q - self.base) as% u32);
+        if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
+            self.unknown(mir.Q_PATTERN);
+            return (NONE, 0, false);
+        }
+        let d = x.sg.cx.uses.target.as_slice()[u as usize];
+        let dk = x.ds.kind.as_slice()[d as usize];
+        if dk != decls.DK_VARIANT && dk != decls.DK_STRUCT {
+            if dk != decls.DK_CONST { self.unknown(mir.Q_PATTERN); }
+            return (NONE, 0, false);
+        }
+        let variant = dk == decls.DK_VARIANT;
+        let adt = if variant then x.ds.parent.as_slice()[d as usize] else d;
+        let tab = &x.sg.cx.tab;
+        if !mb_core.is_ty(t) || tab.tag_of(t) != types.TK_ADT || tab.a_of(t) != adt {
+            self.unknown(mir.Q_PATTERN);
+            return (NONE, 0, false);
+        }
+        return (d, if variant then x.ds.index.as_slice()[d as usize] else 0u32, variant);
+    }
+
+    // Why the non-Copy part p may not be taken by value out of the value a pattern takes
+    // apart: a static, a capture, a guard's local, a part behind a reference or an index, or a
+    // part of a value with a `Drop` impl. The element of the array a `for` owns (`flags`
+    // `D_OWNED`: the index into the loop's array first) is a value of its own.
+    fn part_stays(&mut self, x: &mb.In, m: &mir.Mir, p: Place, flags: u32) -> bool {
+        let role = self.local_role(m, p.local);
+        let row = m.lo(self.body, mir.P_LOCAL) + p.local as usize;
+        if role == mir.R_STATIC || role == mir.R_CAPTURE || m.l_flags.as_slice()[row] & (mir.LF_GUARD | mir.LF_STATIC_ROOT) != 0 { return true; }
+        let j0 = m.lo(self.body, mir.P_PROJ) + p.plo as usize;
+        let mut t = m.l_ty.as_slice()[row];
+        let mut i0: usize = 0;
+        if flags & D_OWNED != 0 && p.pn > 0 && m.j_kind.as_slice()[j0] == mir.PJ_INDEX && !self.has_deref(m, p.plo, p.pn) {
+            i0 = 1;
+            t = self.ps.jty.as_slice()[p.plo as usize];
+        }
+        for i in i0..p.pn as usize {
+            let k = m.j_kind.as_slice()[j0 + i];
+            if k != mir.PJ_FIELD && k != mir.PJ_ENUM_FIELD { return true; }
+            if !mb_core.is_ty(t) || self.bits(x, t) & bkinds.B_DROP_IMPL != 0 { return true; }
+            t = self.ps.jty.as_slice()[p.plo as usize + i];
+        }
+        return false;
+    }
+
+    // ---------- binding ----------
+
+    // Binds pattern row pat by move against the place, the value of row init.
+    pub fn bind_pattern(&mut self, x: &mb.In, m: &mut mir.Mir, pat: usize, local: u32, plo: u32, pn: u32, ty: u32, init: usize) {
+        self.destructure(x, m, pat, Place.{ local: local, plo: plo, pn: pn, ty: ty }, PM_MOVE, init, 0);
+    }
+
+    // Binds pattern row p against place src, the value of row n (`flags`: `D_*`). A pattern
+    // that takes a non-Copy part of src by value takes the whole value apart: the parts are
+    // read into the names, the parts it does not bind are dropped, then src moves as one value.
+    pub fn destructure(&mut self, x: &mb.In, m: &mut mir.Mir, p: usize, src: Place, mode: u8, n: usize, flags: u32) {
+        // where a temporary src is on its statement's drop list
+        let mut pos = NONE;
+        if src.pn == 0 {
+            let mut i = self.temps.len();
+            while i > 0 && pos == NONE {
+                i = i - 1;
+                if self.temps.as_slice()[i] == src.local { pos = i as% u32; }
+            }
+        }
+        let took = self.bind_walk(x, m, p, src, mode, src.pn, flags);
+        if took && self.open() {
+            if mode == PM_MOVE { self.drop_ignored(x, m, p, src); }
+            self.take_whole(x, m, src, n as% u32, flags);
+            self.use_stmt(m, mir.K_READ, n as% u32);
+        }
+        // A temporary the pattern moved stays on the drop list: another arm may leave it whole.
+        // One an arm's name took whole has nothing left on this path: its storage ends here.
+        if pos == NONE || !(took || flags & D_ARM_SCRUT != 0) { return; }
+        for i in 0..self.temps.len() {
+            if self.temps.as_slice()[i] == src.local { return; }
+        }
+        let at = if (pos as usize) < self.temps.len() then pos as usize else self.temps.len();
+        self.temps.push(src.local);
+        let mut j = self.temps.len() - 1;
+        while j > at {
+            let v = self.temps.as_slice()[j - 1];
+            self.temps.as_mut_slice()[j] = v;
+            j = j - 1;
+        }
+        self.temps.as_mut_slice()[at] = src.local;
+        if !took && self.open() { self.place_stmt(mir.K_DEAD, NONE, src.local, 0, 0, NONE); }
+    }
+
+    // Binds pattern row p against place src outside a destructuring: every name takes its part
+    // as an operand of its own.
+    pub fn bind_whole(&mut self, x: &mb.In, m: &mut mir.Mir, p: usize, src: Place, matched: bool) {
+        let _ = self.bind_walk(x, m, p, src, PM_MOVE, NONE, if matched then D_MATCHED else 0u32);
+    }
+
+    // The operand of row n that takes place src by value: an element of the array a `for` owns
+    // (`flags` `D_OWNED`) is a copy.
+    fn take_whole(&mut self, x: &mb.In, m: &mut mir.Mir, src: Place, n: u32, flags: u32) {
+        if flags & D_OWNED != 0 {
+            self.pending(mir.O_COPY, src.local, src.plo, src.pn, src.ty, n);
+        } else {
+            self.op_of_place(x, m, src.local, src.plo, src.pn, src.ty, n, true);
+        }
+    }
+
+    // The walk of pattern row p against src: the reads of the places its refutable parts test
+    // and the bindings of its names, in the order written. `top`: the projections of the value
+    // being taken apart (NONE: none is). Whether a name took a non-Copy part of it by value.
+    fn bind_walk(&mut self, x: &mb.In, m: &mut mir.Mir, p: usize, src: Place, mode: u8, top: u32, flags: u32) -> bool {
+        if !self.open() { return false; }
+        let tab = &x.sg.cx.tab;
+        let mut took = false;
+        let mut st = vec.Vec::<u32>.new();
+        push_entry(&mut st, p, E_PAT, src, mode, 1);
+        while st.len() > 0 && self.state != mir.S_UNKNOWN {
+            let e = st.len() - 7;
+            let q = st.as_slice()[e] as usize;
+            let kind = st.as_slice()[e + 1];
+            let pl = Place.{ local: src.local, plo: st.as_slice()[e + 2], pn: st.as_slice()[e + 3], ty: st.as_slice()[e + 4] };
+            let md = st.as_slice()[e + 5] as% u8;
+            let lvl = st.as_slice()[e + 6];
+            st.truncate(e);
+            if kind == E_NAME {
+                if self.bind_name(x, m, q, pl, md, top, flags) { took = true; }
+                continue;
+            }
+            if self.depth + lvl > tc_rows.MAX_DEPTH {
+                self.unsupported(mir.U_PAT_DEEP);
+                continue;
+            }
+            let a = x.tree.tok.as_slice()[q];
+            let ak = consteval.tk(x.t, a);
+            if ak == terminals.T_UNDERSCORE { continue; }
+            let (name, pe) = self.name_or_path(x, q);
+            if name {
+                if self.bind_name(x, m, q, pl, md, top, flags) { took = true; }
+                continue;
+            }
+            let ks = x.tree.kids.row(q);
+            if ks.len() > 0 && consteval.kind(x.tree, self.base + ks[0] as usize) == K_LITERAL {
+                let (dp, _) = self.peel(x, m, pl, md);
+                self.test_read(x, m, dp, q);
+                continue;
+            }
+            if ak == terminals.T_L_PAREN {
+                if ks.len() == 1 && consteval.tk(x.t, x.mate[a as usize] - 1) != terminals.T_COMMA {
+                    push_entry(&mut st, self.base + ks[0] as usize, E_PAT, pl, md, lvl + 1);
+                    continue;
+                }
+                let (dp, pm) = self.peel(x, m, pl, md);
+                if !mb_core.is_ty(dp.ty) || tab.tag_of(dp.ty) != types.TK_TUPLE || tab.x(dp.ty).len() != ks.len() {
+                    self.unknown(mir.Q_PATTERN);
+                    continue;
+                }
+                let mut i = ks.len();
+                while i > 0 {
+                    i = i - 1;
+                    let sub = self.sub_place(m, dp, mir.PJ_FIELD, i as% u32, 0, tab.x(dp.ty)[i]);
+                    push_entry(&mut st, self.base + ks[i] as usize, E_PAT, sub, pm, lvl + 1);
+                }
+                continue;
+            }
+            if pe == NONE {
+                self.unknown(mir.Q_PATTERN);
+                continue;
+            }
+            let (dp, pm) = self.peel(x, m, pl, md);
+            let (d, vi, variant) = self.adt_of(x, q, dp.ty);
+            if d == NONE || variant { self.test_read(x, m, dp, q); }
+            if d == NONE { continue; }
+            let record = consteval.tk(x.t, pe + 1) == terminals.T_DOT_L_BRACE;
+            let mut i = ks.len();
+            while i > 0 {
+                i = i - 1;
+                let c = self.base + ks[i] as usize;
+                let mut fi = i as% u32;
+                let mut ek = E_PAT;
+                let mut row = c;
+                if record {
+                    if consteval.kind(x.tree, c) != K_FIELD_PAT { continue; }
+                    fi = field_at(x, d, x.tree.tok.as_slice()[c]);
+                    let sp = consteval.child(x.tree, self.base, c, K_PATTERN);
+                    if sp == NONE {
+                        ek = E_NAME;
+                    } else {
+                        row = sp as usize;
+                    }
+                }
+                let ft = field_ty(x, dp.ty, vi, fi);
+                if ft == NONE {
+                    self.unknown(mir.Q_PATTERN);
+                    continue;
+                }
+                let sub = if variant then self.sub_place(m, dp, mir.PJ_ENUM_FIELD, vi, fi, ft) else self.sub_place(m, dp, mir.PJ_FIELD, fi, 0, ft);
+                push_entry(&mut st, row, ek, sub, pm, lvl + 1);
+            }
+        }
+        return took;
+    }
+
+    // The name at binding row b takes place src in mode `mode`. Whether it took by value a
+    // non-Copy part of the value being taken apart (`top` as in `bind_walk`).
+    fn bind_name(&mut self, x: &mb.In, m: &mut mir.Mir, b: usize, src: Place, mode: u8, top: u32, flags: u32) -> bool {
+        let tab = &x.sg.cx.tab;
+        let bm = x.fx.bm.as_slice()[b];
+        if mode == PM_PEEK {
+            self.bind_guard_name(x, m, b, src);
+            return false;
+        }
+        let want = if mode == PM_MOVE then tc_facts.BM_MOVE else if mode == PM_REF then tc_facts.BM_REF else tc_facts.BM_MUT;
+        if bm != want {
+            self.unknown(mir.Q_SELF_CHECK);
+            return false;
+        }
+        let l = self.binding_local(x, m, b, flags & D_MATCHED != 0);
+        let lt = self.local_ty(m, l);
+        if !mb_core.is_ty(lt) {
+            self.unknown(mir.Q_TYPE);
+            return false;
+        }
+        if mode != PM_MOVE {
+            let mutable = mode == PM_MUT;
+            if tab.tag_of(lt) != types.TK_REF || tab.b_of(lt) != src.ty || (tab.a_of(lt) == 1) != mutable {
+                self.unknown(mir.Q_SELF_CHECK);
+                return false;
+            }
+            let _ = self.borrow_into(m, b as% u32, l, lt, src, mutable, b as% u32);
+            return false;
+        }
+        if lt != src.ty {
+            self.unknown(mir.Q_SELF_CHECK);
+            return false;
+        }
+        let mut took = false;
+        if top != NONE && src.pn > top {
+            // a part of the value the pattern takes apart: read here, the whole value moves
+            // once the pattern is bound
+            if !self.is_copy(x, lt) {
+                if self.part_stays(x, m, src, flags) {
+                    self.unknown(mir.Q_FINDING);
+                    return false;
+                }
+                took = true;
+            }
+            self.pending(mir.O_COPY, src.local, src.plo, src.pn, src.ty, b as% u32);
+        } else {
+            self.take_whole(x, m, src, b as% u32, flags);
+        }
+        let _ = self.assign(m, b as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+        return took;
+    }
+
+    // A guard's view of the name at binding row b: a read-only local of no scope (it is never
+    // dropped) that holds a copy of place src, or a shared borrow of it for a name bound by
+    // reference. Every alternative of an or-pattern binds the guard local of the first one's
+    // name.
+    fn bind_guard_name(&mut self, x: &mb.In, m: &mut mir.Mir, b: usize, src: Place) {
+        let tab = &x.sg.cx.tab;
+        let c = x.fx.canon.as_slice()[b];
+        let first = if c == NONE then b else c as usize;
+        let ty = x.loc[first];
+        if !mb_core.is_ty(ty) {
+            self.unknown(mir.Q_TYPE);
+            return;
+        }
+        let mut g = self.by_node.as_slice()[first - self.lo];
+        if first == b || g == NONE {
+            g = self.named_local(m, ty, mir.R_BIND, first as% u32, mir.LF_GUARD);
+            self.by_node.as_mut_slice()[first - self.lo] = g;
+        }
+        let bm = x.fx.bm.as_slice()[b];
+        if bm == tc_facts.BM_MOVE {
+            if ty != src.ty {
+                self.unknown(mir.Q_SELF_CHECK);
+                return;
+            }
+            // by value, a non-Copy type: a finding unless the type is `Frozen`
+            if first == b && !self.is_copy(x, ty) {
+                self.unknown(mir.Q_KIND);
+                return;
+            }
+            self.op_of_place(x, m, src.local, src.plo, src.pn, src.ty, b as% u32, false);
+            let _ = self.assign(m, b as% u32, g, 0, 0, ty, true, mir.RV_USE, 1);
+            return;
+        }
+        if bm == tc_facts.BM_NONE || tab.tag_of(ty) != types.TK_REF || tab.b_of(ty) != src.ty {
+            self.unknown(mir.Q_SELF_CHECK);
+            return;
+        }
+        let _ = self.borrow_into(m, b as% u32, g, ty, src, false, b as% u32);
+    }
+
+    // The parts of src that pattern row p, which moves it, does not bind by value are dropped,
+    // in field order, a nested part in place of its field; each part has its number, with drop
+    // glue or not.
+    fn drop_ignored(&mut self, x: &mb.In, m: &mut mir.Mir, p: usize, src: Place) {
+        if !self.pattern_moves(x, p) { return; }
+        let tab = &x.sg.cx.tab;
+        let mut st = vec.Vec::<u32>.new();
+        let mut subs = vec.Vec::<u32>.new();
+        let mut part: u32 = 0;
+        push_entry(&mut st, p, E_PAT, src, PM_MOVE, 0);
+        while st.len() > 0 && self.state != mir.S_UNKNOWN {
+            let e = st.len() - 7;
+            let mut q = st.as_slice()[e] as usize;
+            let kind = st.as_slice()[e + 1];
+            let pl = Place.{ local: src.local, plo: st.as_slice()[e + 2], pn: st.as_slice()[e + 3], ty: st.as_slice()[e + 4] };
+            st.truncate(e);
+            let moves = if kind == E_NAME then self.by_move(x, q) else self.pattern_moves(x, q);
+            if !moves {
+                if self.needs_drop(x, pl.ty) { self.drop_at(x, m, pl.local, pl.plo, pl.pn, pl.ty, mir.DP_BIND, p as% u32, mir.DO_PART, part, p as% u32); }
+                part = part + 1;
+                continue;
+            }
+            if kind == E_NAME { continue; }
+            // through parentheses
+            let mut ks = x.tree.kids.row(q);
+            let mut a = x.tree.tok.as_slice()[q];
+            while consteval.tk(x.t, a) == terminals.T_L_PAREN && ks.len() == 1 && consteval.tk(x.t, x.mate[a as usize] - 1) != terminals.T_COMMA {
+                q = self.base + ks[0] as usize;
+                ks = x.tree.kids.row(q);
+                a = x.tree.tok.as_slice()[q];
+            }
+            let (name, pe) = self.name_or_path(x, q);
+            // a name takes its part whole
+            if name { continue; }
+            // a moving pattern takes apart a value, never one behind a reference
+            if !mb_core.is_ty(pl.ty) || tab.tag_of(pl.ty) == types.TK_REF {
+                self.unknown(mir.Q_SELF_CHECK);
+                continue;
+            }
+            let mut vi: u32 = 0;
+            let mut variant = false;
+            let mut d = NONE;
+            if consteval.tk(x.t, a) != terminals.T_L_PAREN {
+                if pe == NONE {
+                    self.unknown(mir.Q_PATTERN);
+                    continue;
+                }
+                let (dd, v, is_v) = self.adt_of(x, q, pl.ty);
+                if dd == NONE {
+                    self.unknown(mir.Q_PATTERN);
+                    continue;
+                }
+                d = dd;
+                vi = v;
+                variant = is_v;
+            }
+            if self.bits(x, pl.ty) & bkinds.B_DROP_IMPL != 0 {
+                self.unknown(mir.Q_FINDING);
+                continue;
+            }
+            let nf = field_count(x, pl.ty, vi);
+            if nf == NONE {
+                self.unknown(mir.Q_PATTERN);
+                continue;
+            }
+            // per field its sub-pattern row (a field named without one: its `FieldPat`)
+            subs.clear();
+            for _f in 0..nf as usize {
+                subs.push(NONE);
+                subs.push(E_PAT);
+            }
+            let record = d != NONE && consteval.tk(x.t, pe + 1) == terminals.T_DOT_L_BRACE;
+            for i in 0..ks.len() {
+                let c = self.base + ks[i] as usize;
+                let mut fi = i as% u32;
+                let mut ek = E_PAT;
+                let mut row = c;
+                if record {
+                    if consteval.kind(x.tree, c) != K_FIELD_PAT { continue; }
+                    fi = field_at(x, d, x.tree.tok.as_slice()[c]);
+                    let sp = consteval.child(x.tree, self.base, c, K_PATTERN);
+                    if sp == NONE {
+                        ek = E_NAME;
+                    } else {
+                        row = sp as usize;
+                    }
+                }
+                if fi == NONE || fi >= nf { continue; }
+                subs.as_mut_slice()[2 * fi as usize] = row as% u32;
+                subs.as_mut_slice()[2 * fi as usize + 1] = ek;
+            }
+            let mut fi = nf;
+            while fi > 0 {
+                fi = fi - 1;
+                let row = subs.as_slice()[2 * fi as usize];
+                let ft = field_ty(x, pl.ty, vi, fi);
+                if row == NONE || ft == NONE {
+                    self.unknown(mir.Q_PATTERN);
+                    break;
+                }
+                let sub = if variant then self.sub_place(m, pl, mir.PJ_ENUM_FIELD, vi, fi, ft) else self.sub_place(m, pl, mir.PJ_FIELD, fi, 0, ft);
+                push_entry(&mut st, row as usize, subs.as_slice()[2 * fi as usize + 1], sub, PM_MOVE, 0);
+            }
+        }
+    }
+
+    // ---------- match ----------
+
+    // The `match` at row n: a statement (`Stmt`), or `value`: a `MatchExpr` that leaves its
+    // value.
+    pub fn enter_match(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, value: bool) {
+        self.frame(mb.F_PAT, n);
+        if value {
+            let top = self.f_op.len() - 1;
+            self.f_ph.as_mut_slice()[top] = M_VALUE;
+        }
+    }
+
+    // The scrutinee of the innermost `match` frame whose own values are taken: the place on
+    // top of the value stack.
+    fn scrutinee(&self) -> Place {
+        let i = self.v_tag.len() - 1;
+        return Place.{ local: self.v_local.as_slice()[i], plo: self.v_plo.as_slice()[i], pn: self.v_pn.as_slice()[i], ty: self.v_ty.as_slice()[i] };
+    }
+
+    // The innermost open statement, which must be the one of row s, ends.
+    fn end_own_stmt(&mut self, x: &mb.In, m: &mut mir.Mir, s: usize) -> bool {
+        let os = self.os_node.len();
+        if os == 0 || self.os_node.as_slice()[os - 1] != s as% u32 {
+            self.unknown(mir.Q_SELF_CHECK);
+            return false;
+        }
+        self.end_stmt_temps(x, m, (os - 1) as% u32);
+        return true;
+    }
+
+    fn f_match(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let w = self.f_ph.as_slice()[top];
+        let ph = w & PH_MASK;
+        let value = w & M_VALUE != 0;
+        let ks = x.tree.kids.row(n);
+        if ks.len() == 0 {
+            self.unknown(mir.Q_FORM);
+            return;
+        }
+        let scrut = self.base + ks[0] as usize;
+        if ph == PH_SCRUT {
+            self.f_ph.as_mut_slice()[top] = w | PH_ARMS;
+            self.frame(mb.F_EXPR, scrut);
+            return;
+        }
+        let arms = ks.len() - 1;
+        if ph == PH_ARMS {
+            if !self.place_of(x, m, scrut) {
+                self.pop_frame();
+                if value { self.value(mb.V_NEVER, 0, 0, 0, NONE); }
+                return;
+            }
+            let t = if value then self.temp(x, m, x.nty[n], n as% u32, n as% u32) else NONE;
+            let join = self.new_block();
+            let lo = self.k_wide.len();
+            for _a in 0..arms {
+                let b = self.new_block();
+                self.k_wide.push(b);
+            }
+            if arms == 0 {
+                self.terminate(mir.T_UNREACHABLE, NONE, NONE);
+            } else {
+                self.branch(lo);
+            }
+            self.f_a.as_mut_slice()[top] = join;
+            self.f_b.as_mut_slice()[top] = t;
+            self.arm_begin(x, m, top, 0);
+            return;
+        }
+        let k = (w >> M_ARM) as usize;
+        let join = self.f_a.as_slice()[top];
+        let arm = self.base + ks[k + 1] as usize;
+        let ak = x.tree.kids.row(arm);
+        let ap = self.base + ak[0] as usize;
+        let body = self.base + ak[ak.len() - 1] as usize;
+        if ph == PH_GUARD {
+            let g = self.base + ak[1] as usize;
+            let _ = self.read_here(x, m, g);
+            if !self.end_own_stmt(x, m, g) { return; }
+            let hs = self.f_c.as_slice()[top];
+            if hs == NONE {
+                self.unknown(mir.Q_SELF_CHECK);
+                return;
+            }
+            self.op_of_place(x, m, self.stm.local.as_slice()[hs as usize], 0, 0, self.stm.ty.as_slice()[hs as usize], NONE, false);
+            self.use_stmt(m, mir.K_READ, NONE);
+            self.guard_findings(x, m, hs as usize, g);
+            // the guard's view of the names ends with it: the arm binds them again
+            let first = ap - x.tree.size.as_slice()[ap] as usize;
+            for r in first..ap + 1 {
+                self.by_node.as_mut_slice()[r - self.lo] = NONE;
+            }
+            let ok = self.new_block();
+            let lo = self.k_wide.len();
+            self.k_wide.push(ok);
+            for j in k + 1..arms {
+                self.k_wide.push(join + 1 + j as% u32);
+            }
+            self.branch(lo);
+            self.switch_to(ok);
+            self.arm_bind(x, m, top, k);
+            return;
+        }
+        if ph == PH_VALUE_ARM {
+            if self.operand(x, m, body, true) {
+                let _ = self.assign(m, body as% u32, self.f_b.as_slice()[top], 0, 0, x.nty[n], true, mir.RV_USE, 1);
+            }
+            if !self.end_own_stmt(x, m, body) { return; }
+        }
+        // the arm ends: its scope, on a path that is open
+        if self.open() {
+            self.pop_scope(x, m);
+            let w1 = self.f_ph.as_slice()[top];
+            self.f_ph.as_mut_slice()[top] = w1 | M_REACHED;
+        } else {
+            let s = self.sc_lo.len() - 1;
+            self.sc_local.truncate(self.sc_lo.as_slice()[s] as usize);
+            self.sc_lo.truncate(s);
+        }
+        self.goto(join);
+        self.arm_begin(x, m, top, k + 1);
+    }
+
+    // Arm k of the `match` of frame `top` begins: its test block, its scope, and for a guarded
+    // arm the guard over its read-only view of the names; after the last arm the join.
+    fn arm_begin(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, k: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(n);
+        let w = self.f_ph.as_slice()[top];
+        let join = self.f_a.as_slice()[top];
+        if k + 1 == ks.len() {
+            let t = self.f_b.as_slice()[top];
+            let ty = if w & M_VALUE != 0 then x.nty[n] else NONE;
+            self.switch_to(join);
+            self.pop_value();
+            self.pop_frame();
+            if w & M_REACHED == 0 {
+                self.terminate(mir.T_UNREACHABLE, NONE, NONE);
+                if w & M_VALUE != 0 { self.value(mb.V_NEVER, 0, 0, 0, NONE); }
+                return;
+            }
+            if w & M_VALUE != 0 {
+                if ty != NONE && self.needs_drop(x, ty) { self.temps.push(t); }
+                self.value(mb.V_PLACE, t, 0, 0, ty);
+            }
+            return;
+        }
+        let scrut = self.base + ks[0] as usize;
+        let arm = self.base + ks[k + 1] as usize;
+        let ak = x.tree.kids.row(arm);
+        if ak.len() < 2 {
+            self.unknown(mir.Q_FORM);
+            return;
+        }
+        self.f_ph.as_mut_slice()[top] = (w & (PH_MASK | M_REACHED | M_VALUE)) | ((k as% u32) << M_ARM);
+        self.switch_to(join + 1 + k as% u32);
+        self.push_scope();
+        if ak.len() < 3 {
+            self.arm_bind(x, m, top, k);
+            return;
+        }
+        // the names are bound before the guard runs: the scrutinee stays borrowed (shared) for
+        // the whole guard, and the names are read-only there
+        let g = self.base + ak[1] as usize;
+        let sp = self.scrutinee();
+        let rt = mb_place.ref_ty(x, false, sp.ty);
+        if !mb_core.is_ty(rt) {
+            self.unknown(mir.Q_TYPE);
+            return;
+        }
+        let h = self.temp(x, m, rt, scrut as% u32, NONE);
+        let hs = self.borrow_into(m, NONE, h, rt, sp, false, scrut as% u32);
+        self.f_c.as_mut_slice()[top] = hs;
+        self.bind_alts(x, m, self.base + ak[0] as usize, sp, PM_PEEK, scrut, 0);
+        let _ = self.open_stmt(x, g);
+        let w1 = self.f_ph.as_slice()[top];
+        self.f_ph.as_mut_slice()[top] = (w1 & ~PH_MASK) | PH_GUARD;
+        self.frame(mb.F_EXPR, g);
+    }
+
+    // The names of arm k are bound, then its body: a block, or the statement that assigns the
+    // value of a value `match`.
+    fn arm_bind(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, k: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(n);
+        let scrut = self.base + ks[0] as usize;
+        let ak = x.tree.kids.row(self.base + ks[k + 1] as usize);
+        let body = self.base + ak[ak.len() - 1] as usize;
+        let sp = self.scrutinee();
+        let fl = D_MATCHED | (if ks.len() > 2 || ak.len() >= 3 then D_ARM_SCRUT else 0u32);
+        self.bind_alts(x, m, self.base + ak[0] as usize, sp, PM_MOVE, scrut, fl);
+        let w = self.f_ph.as_slice()[top] & ~PH_MASK;
+        if w & M_VALUE != 0 {
+            let _ = self.open_stmt(x, body);
+            self.f_ph.as_mut_slice()[top] = w | PH_VALUE_ARM;
+            self.frame(mb.F_EXPR, body);
+        } else {
+            self.f_ph.as_mut_slice()[top] = w | PH_BLOCK_ARM;
+            self.frame(mb.F_BLOCK, body);
+        }
+    }
+
+    // Binds the alternatives of `ArmPattern` row ap against sp. An or-pattern is a branch to
+    // one block per alternative: each binds the arm's locals, then they meet again.
+    fn bind_alts(&mut self, x: &mb.In, m: &mut mir.Mir, ap: usize, sp: Place, mode: u8, n: usize, flags: u32) {
+        let alts = x.tree.kids.row(ap);
+        if alts.len() == 0 {
+            self.unknown(mir.Q_FORM);
+            return;
+        }
+        if alts.len() == 1 {
+            self.destructure(x, m, self.base + alts[0] as usize, sp, mode, n, flags);
+            return;
+        }
+        if !self.open() { return; }
+        let lo = self.k_wide.len();
+        for _a in 0..alts.len() {
+            let b = self.new_block();
+            self.k_wide.push(b);
+        }
+        let first = self.k_wide.as_slice()[lo];
+        let meet = self.new_block();
+        self.branch(lo);
+        for i in 0..alts.len() {
+            self.switch_to(first + i as% u32);
+            self.destructure(x, m, self.base + alts[i] as usize, sp, mode, n, flags);
+            self.goto(meet);
+        }
+        self.switch_to(meet);
+    }
+
+    // What stage0 reports of the guard at row g, built from the statement after row hs of
+    // `stm` on: a by-value use of a non-Copy value that is no temporary `&mut` passed on, a
+    // `&mut` borrow that is no reborrow of a temporary, a `?`. Such a body is refused. (A guard
+    // holds no assignment: blocks are no values.)
+    fn guard_findings(&mut self, x: &mb.In, m: &mir.Mir, hs: usize, g: usize) {
+        let tab = &x.sg.cx.tab;
+        let o0 = m.lo(self.body, mir.P_OPND);
+        let after = o0 + self.stm.opd_lo.as_slice()[hs] as usize + 1;
+        for o in after..m.o_mode.len() {
+            if m.o_mode.as_slice()[o] != mir.O_MOVE { continue; }
+            let ty = m.o_ty.as_slice()[o];
+            if m.o_pn.as_slice()[o] != 0 || !self.is_temp(m, m.o_local.as_slice()[o]) || !mb_core.is_ty(ty) || tab.tag_of(ty) != types.TK_REF { self.unknown(mir.Q_FINDING); }
+        }
+        for s in hs + 1..self.stm.len() {
+            if self.stm.kind.as_slice()[s] != mir.K_ASSIGN || self.stm.rv.as_slice()[s] != mir.RV_REF_MUT { continue; }
+            let o = o0 + self.stm.opd_lo.as_slice()[s] as usize;
+            let k = if m.o_pn.as_slice()[o] == 1 then self.proj_kind(m, m.o_plo.as_slice()[o], 0) else mir.PJ_FIELD;
+            if !self.is_temp(m, m.o_local.as_slice()[o]) || (k != mir.PJ_DEREF && k != mir.PJ_DEREF_MUT && k != mir.PJ_DEREF_RAW) { self.unknown(mir.Q_FINDING); }
+        }
+        let hi = x.tree.tok_end.as_slice()[g];
+        let mut r = search.lower_bound(x.fx.tok.as_slice(), x.tree.tok.as_slice()[g]);
+        while r < x.fx.tok.len() && x.fx.tok.as_slice()[r] < hi {
+            if x.fx.kind.as_slice()[r] == tc_facts.T_TRY { self.unknown(mir.Q_FINDING); }
+            r = r + 1;
+        }
+    }
+}

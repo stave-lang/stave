@@ -1,0 +1,530 @@
+// Tests of the init dataflow (`mir_init`). Hand-built bodies with their answers written out:
+// what inits and uninits a local, joins, loops, parts, the drops of replaced values and which
+// of them are removed, unreached and dereferenced drops, flags, refusals, and the uses after a
+// move. A program through the builder: the sections of its fns byte for byte what stage0
+// prints for the same source (the decl ids of its ADTs filled in), and its uses after a move
+// at the byte offsets of stage0's E0502 diagnostics (the use, then the move). Every body is
+// also solved in forward, reverse, and shuffled round orders, with one answer.
+import mir;
+import mir_init;
+import mir_set;
+import test_mir_build;
+import test_mir_live;
+import text;
+import prims.test_util;
+import std.debug;
+import std.vec;
+
+const NONE: u32 = mir_set.NONE;
+
+const SRC: &str = "struct D { pub id: u32 }\n\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\n\nstruct S { pub d: D, pub n: u32 }\n\nstruct W { pub a: D, pub b: D }\n\nenum E { A, B(D) }\n\nfn mark_d(d: &D) {}\nfn mark_s(s: &S) {}\nfn mark_w(w: &W) {}\nfn mark_e(e: &E) {}\nfn mk(id: u32) -> D { return D.{ id: id }; }\nfn take(d: D) -> u32 { return d.id; }\nfn take2(a: D, b: D) -> u32 { return a.id + b.id; }\nfn peek(d: &D) -> u32 { return d.id; }\nfn mks(n: u32) -> S { return S.{ d: mk(n), n: n }; }\nfn mkw(n: u32) -> W { return W.{ a: mk(n), b: mk(n) }; }\n\nfn i_plain() -> u32 { let mut d = mk(1); d = mk(2); return peek(&d); }\nfn i_after_move() -> u32 { let mut d = mk(1); let n = take(d); d = mk(2); return n + peek(&d); }\nfn i_branch(c: bool) -> u32 { let mut d = mk(1); if c { let n = take(d); } d = mk(2); return peek(&d); }\nfn i_self() -> u32 { let mut d = mk(1); d = d; return peek(&d); }\nfn i_flag(c: bool) -> u32 { let d = mk(1); if c { return take(d); } return 0; }\nfn i_loop(n: u32) -> u32 { let mut d = mk(0); let mut i: u32 = 0; while i < n { let k = take(d); d = mk(k); i = i + 1; } return peek(&d); }\nfn i_deref(r: &mut D) { *r = mk(1); }\nfn i_field() -> u32 { let mut s = mks(1); s.d = mk(2); return s.n; }\nfn i_let_ignore(c: bool) -> u32 { let w = mkw(1); if c { let W.{ a, b: _ } = w; return take(a); } return 0; }\nfn i_let_temp() -> u32 { let W.{ a, b: _ } = mkw(1); return take(a); }\nfn i_after_loop() -> u32 { let mut d = mk(1); loop { if peek(&d) == 2 { return 1; } } d = mk(2); return 0; }\nfn i_param(d: D, c: bool) -> u32 { if c { return take(d); } return 0; }\nfn i_match(e: E) -> u32 { let mut d = mk(1); match e { E.A => { let n = take(d); } E.B(x) => { d = x; } } d = mk(9); return peek(&d); }\nfn i_twice(c: bool) -> u32 { let mut d = mk(1); let n = take(d); if c { d = mk(2); } d = mk(3); return n + peek(&d); }\nfn i_closure() -> u32 { let mut d = mk(1); let f = fn(c: bool) { let mut e = mk(3); if c { let n = take(e); } e = mk(4); d = mk(2); }; f(true); return peek(&d); }\n\nfn n_twice() -> u32 { let d = mk(1); let a = take(d); return a + take(d); }\nfn n_branch(c: bool) -> u32 { let d = mk(1); if c { let n = take(d); } return peek(&d); }\nfn n_loop(n: u32) -> u32 { let d = mk(1); let mut i: u32 = 0; while i < n { let k = take(d); i = i + 1; } return i; }\nfn n_field_write() -> u32 { let mut s = mks(1); let t = s; s.n = 3; return t.n; }\nfn n_field_read() -> u32 { let s = mks(1); let t = s; return s.n + t.n; }\nfn n_operand() -> u32 { let d = mk(1); return take2(d, d); }\nfn n_two_sites(c: bool) -> u32 { let d = mk(1); if c { let n = take(d); } else { let k = take(d); } return take(d); }\nfn n_reinit_one_path(c: bool) -> u32 { let mut d = mk(1); let n = take(d); if c { d = mk(2); } return n + peek(&d); }\nfn n_two_uses() -> u32 { let d = mk(1); let n = take(d); let a = peek(&d); let b = peek(&d); return n + a + b; }\nfn n_none() -> u32 { let mut d = mk(1); let n = take(d); d = mk(2); return n + take(d); }\nfn n_glue_field() -> u32 { let mut s = mks(1); let t = s; s.d = mk(3); return t.n; }\nfn n_loop_late(n: u32) -> u32 { let mut d = mk(1); let mut i: u32 = 0; while i < n { if i == 1 { let k = peek(&d); } let j = take(d); if i == 7 { d = mk(2); } i = i + 1; } return i; }\n\nfn main() -> i32 { return 0; }\n";
+const X_I_PLAIN: &str = "t0 int u 32\nt1 ref t2\nt2 adt @D\nlocal l0 temp 7 t2 8 stmt 241:244 -\nlocal l1 bind 3 t2 - - - mut\nlocal l2 temp 14 t2 16 stmt 248:251 -\nlocal l3 temp - t1 22 stmt - -\nlocal l4 temp 21 t0 22 stmt 254:258 -\nloan L0 19 l1 - -\nblock b0 return\n  7 assign l0 init call[const 5] tok 242 flows - stores[]\n  3 assign l1 init use move l0 3\n  14 assign l2 init call[const 12] tok 249 flows - stores[]\n  9 drop l1\n  9 assign l1 set use move l2 14\n  19 assign l3 init ref l1 L0\n  21 assign l4 init call[copy l3 19] tok 255 flows - stores[]\n  21 return copy l4 21\n  3 drop l1\ndrop end local 3 @D -\ndrop return 253 local 3 @D always\ndrop assign 9 old @D always holder local 3\n";
+const X_I_AFTER_MOVE: &str = "t0 int u 32\nt1 ref t2\nt2 adt @D\nlocal l0 temp 7 t2 8 stmt 272:275 -\nlocal l1 bind 3 t2 - - - mut\nlocal l2 temp 13 t0 14 stmt 280:283 -\nlocal l3 bind 9 t0 - - - -\nlocal l4 temp 20 t2 22 stmt 287:290 -\nlocal l5 temp 23 t0 30 stmt - -\nlocal l6 temp - t1 30 stmt - -\nlocal l7 temp 28 t0 30 stmt 295:299 -\nlocal l8 temp 29 t0 30 stmt - -\nlocal l9 temp 29 t0 30 stmt - -\nloan L0 26 l1 - -\nblock b0 return\n  7 assign l0 init call[const 5] tok 273 flows - stores[]\n  3 assign l1 init use move l0 3\n  13 assign l2 init call[move l1 11] tok 281 flows - stores[]\n  9 assign l3 init use copy l2 9\n  20 assign l4 init call[const 18] tok 288 flows - stores[]\n  15 assign l1 set use move l4 20\n  23 assign l5 init use copy l3 23\n  26 assign l6 init ref l1 L0\n  28 assign l7 init call[copy l6 26] tok 296 flows - stores[]\n  29 assign l8 init pure[copy l5 23, copy l7 28]\n  29 assign l9 init use copy l8 29\n  29 return copy l9 29\n  3 drop l1\ndrop end local 3 @D -\ndrop return 292 local 3 @D always\ndrop assign 15 old @D never holder local 3\n";
+const X_I_BRANCH: &str = "t0 int u 32\nt1 bool\nt2 ref t3\nt3 adt @D\nlocal l0 param0 2 t1 - - - -\nlocal l1 temp 11 t3 12 stmt 316:319 -\nlocal l2 bind 7 t3 - - - mut\nlocal l3 temp 18 t0 19 stmt 327:330 -\nlocal l4 bind 14 t0 - - - -\nlocal l5 temp 28 t3 30 stmt 335:338 -\nlocal l6 temp - t2 36 stmt - -\nlocal l7 temp 35 t0 36 stmt 341:345 -\nloan L0 33 l2 - -\nblock b0 branch b1 b2\n  11 assign l1 init call[const 9] tok 317 flows - stores[]\n  7 assign l2 init use move l1 7\n  13 read copy l0 13\nblock b1 goto b2\n  18 assign l3 init call[move l2 16] tok 328 flows - stores[]\n  14 assign l4 init use copy l3 14\n  14 dead l4\nblock b2 return\n  28 assign l5 init call[const 26] tok 336 flows - stores[]\n  23 drop l2\n  23 assign l2 set use move l5 28\n  33 assign l6 init ref l2 L0\n  35 assign l7 init call[copy l6 33] tok 342 flows - stores[]\n  35 return copy l7 35\n  7 drop l2\ndrop end local 7 @D -\ndrop return 340 local 7 @D always\ndrop assign 23 old @D flag holder local 7\n";
+const X_I_SELF: &str = "t0 int u 32\nt1 ref t2\nt2 adt @D\nlocal l0 temp 7 t2 8 stmt 359:362 -\nlocal l1 bind 3 t2 - - - mut\nlocal l2 temp 11 t2 13 stmt - -\nlocal l3 temp - t1 19 stmt - -\nlocal l4 temp 18 t0 19 stmt 369:373 -\nloan L0 16 l1 - -\nblock b0 return\n  7 assign l0 init call[const 5] tok 360 flows - stores[]\n  3 assign l1 init use move l0 3\n  11 assign l2 init use move l1 11\n  9 assign l1 set use move l2 11\n  16 assign l3 init ref l1 L0\n  18 assign l4 init call[copy l3 16] tok 370 flows - stores[]\n  18 return copy l4 18\n  3 drop l1\ndrop end local 3 @D -\ndrop return 368 local 3 @D always\ndrop assign 9 old @D never holder local 3\n";
+const X_I_FLAG: &str = "t0 int u 32\nt1 bool\nt2 adt @D\nlocal l0 param0 2 t1 - - - -\nlocal l1 temp 11 t2 12 stmt 389:392 -\nlocal l2 bind 7 t2 - - - -\nlocal l3 temp 17 t0 18 stmt 398:401 -\nblock b0 branch b1 b2\n  11 assign l1 init call[const 9] tok 390 flows - stores[]\n  7 assign l2 init use move l1 7\n  13 read copy l0 13\nblock b1 return\n  17 assign l3 init call[move l2 15] tok 399 flows - stores[]\n  17 return copy l3 17\n  7 drop l2\nblock b2 return\n  22 return const 22\n  7 drop l2\ndrop end local 7 @D -\ndrop return 397 local 7 @D never\ndrop return 404 local 7 @D always\n";
+const X_I_LOOP: &str = "t0 int u 32\nt1 bool\nt2 ref t3\nt3 adt @D\nlocal l0 param0 2 t0 - - - -\nlocal l1 temp 11 t3 12 stmt 422:425 -\nlocal l2 bind 7 t3 - - - mut\nlocal l3 temp 16 t0 17 stmt - -\nlocal l4 bind 13 t0 - - - mut\nlocal l5 temp 18 t0 21 cond - -\nlocal l6 temp 21 t1 21 cond - -\nlocal l7 temp 26 t0 27 stmt 443:446 -\nlocal l8 bind 22 t0 - - - -\nlocal l9 temp 33 t3 35 stmt 450:453 -\nlocal l10 temp 38 t0 42 stmt - -\nlocal l11 temp 40 t0 42 stmt - -\nlocal l12 temp 40 t0 42 stmt - -\nlocal l13 temp - t2 50 stmt - -\nlocal l14 temp 49 t0 50 stmt 463:467 -\nloan L0 47 l2 - -\nblock b0 goto b1\n  11 assign l1 init call[const 9] tok 423 flows - stores[]\n  7 assign l2 init use move l1 7\n  16 assign l3 init use const 16\n  13 assign l4 init use copy l3 13\nblock b1 branch b2 b3\n  18 assign l5 init use copy l4 18\n  21 assign l6 init pure[copy l5 18, copy l0 20]\n  21 read copy l6 21\nblock b2 goto b1\n  26 assign l7 init call[move l2 24] tok 444 flows - stores[]\n  22 assign l8 init use copy l7 22\n  33 assign l9 init call[copy l8 31] tok 451 flows - stores[]\n  28 assign l2 set use move l9 33\n  38 assign l10 init use copy l4 38\n  40 assign l11 init pure[copy l10 38, const 39]\n  40 assign l12 init use copy l11 40\n  36 assign l4 set use copy l12 40\n  22 dead l8\nblock b3 return\n  47 assign l13 init ref l2 L0\n  49 assign l14 init call[copy l13 47] tok 464 flows - stores[]\n  49 return copy l14 49\n  7 drop l2\nloop b1 b3 [b1 b2]\ndrop end local 7 @D -\ndrop return 462 local 7 @D always\ndrop assign 28 old @D never holder local 7\n";
+const X_I_DEREF: &str = "t0 ref t1\nt1 ref mut t2\nt2 adt @D\nlocal l0 param0 4 t1 - - - -\nlocal l1 temp - t0 14 stmt - -\nlocal l2 temp 12 t2 14 stmt 483:486 -\nloan L0 7 l0 - resolved\nblock b0 return\n  - assign l1 init ref l0 L0\n  12 assign l2 init call[const 10] tok 484 flows - stores[]\n  7 assign l0.*m:t2 set use move l2 12\n  - read copy l1 -\n  16 return const 16\ndrop assign 7 old @D - due\n";
+const X_I_FIELD: &str = "t0 int u 32\nt1 adt @D\nt2 adt @S\nlocal l0 temp 7 t2 8 stmt 500:503 -\nlocal l1 bind 3 t2 - - - mut\nlocal l2 temp 15 t1 17 stmt 509:512 -\nblock b0 return\n  7 assign l0 init call[const 5] tok 501 flows - stores[]\n  3 assign l1 init use move l0 3\n  15 assign l2 init call[const 13] tok 510 flows - stores[]\n  10 drop l1.f0:t1\n  10 assign l1.f0:t1 set use move l2 15\n  19 return copy l1.f1:t0 19\n  3 drop l1\ndrop end local 3 @S -\ndrop return 514 local 3 @S always\ndrop assign 10 old @D always holder local 3\n";
+const X_I_LET_IGNORE: &str = "t0 int u 32\nt1 bool\nt2 adt @D\nt3 adt @W\nlocal l0 param0 2 t1 - - - -\nlocal l1 temp 11 t3 12 stmt 533:536 -\nlocal l2 bind 7 t3 - - - -\nlocal l3 bind 14 t2 - - - -\nlocal l4 temp 23 t0 24 stmt 554:557 -\nblock b0 branch b1 b2\n  11 assign l1 init call[const 9] tok 534 flows - stores[]\n  7 assign l2 init use move l1 7\n  13 read copy l0 13\nblock b1 return\n  14 assign l3 init use copy l2.f0:t2 14\n  17 drop l2.f1:t2\n  18 read move l2 18\n  23 assign l4 init call[move l3 21] tok 555 flows - stores[]\n  23 return copy l4 23\n  14 drop l3\n  14 dead l3\n  7 drop l2\nblock b2 return\n  28 return const 28\n  7 drop l2\ndrop end local 7 @W -\ndrop end local 14 @D -\ndrop return 553 local 7 @W never\ndrop return 553 local 14 @D never\ndrop return 560 local 7 @W always\ndrop bind 17 part 0 @D always holder local 7\n";
+const X_I_LET_TEMP: &str = "t0 int u 32\nt1 adt @D\nt2 adt @W\nlocal l0 temp 10 t2 11 stmt 581:584 -\nlocal l1 bind 3 t1 - - - -\nlocal l2 temp 15 t0 16 stmt 587:590 -\nblock b0 return\n  10 assign l0 init call[const 8] tok 582 flows - stores[]\n  3 assign l1 init use copy l0.f0:t1 3\n  6 drop l0.f1:t1\n  10 read move l0 10\n  10 drop l0\n  10 dead l0\n  15 assign l2 init call[move l1 13] tok 588 flows - stores[]\n  15 return copy l2 15\n  3 drop l1\ndrop end local 3 @D -\ndrop end temp 11 581:584 @W never\ndrop return 586 local 3 @D never\ndrop bind 6 part 0 @D always holder temp 11 581:584\n";
+const X_I_AFTER_LOOP: &str = "t0 int u 32\nt1 bool\nt2 ref t3\nt3 adt @D\nlocal l0 temp 7 t3 8 stmt 604:607 -\nlocal l1 bind 3 t3 - - - mut\nlocal l2 temp - t2 16 cond - -\nlocal l3 temp 13 t0 16 cond 612:616 -\nlocal l4 temp 16 t1 16 cond - -\nlocal l5 temp 29 t3 31 stmt 627:630 -\nloan L0 11 l1 - -\nblock b0 goto b1\n  7 assign l0 init call[const 5] tok 605 flows - stores[]\n  3 assign l1 init use move l0 3\nblock b1 branch b2 b3\n  11 assign l2 init ref l1 L0\n  13 assign l3 init call[copy l2 11] tok 613 flows - stores[]\n  16 assign l4 init pure[copy l3 13, const 15]\n  16 read copy l4 16\nblock b2 return\n  17 return const 17\n  3 drop l1\nblock b3 goto b1\nblock b4 return\n  29 assign l5 init call[const 27] tok 628 flows - stores[]\n  24 drop l1\n  24 assign l1 set use move l5 29\n  32 return const 32\n  3 drop l1\nloop b1 b4 [b1 b2 b3]\ndrop end local 3 @D -\ndrop return 620 local 3 @D always\ndrop return 632 local 3 @D -\ndrop assign 24 old @D -\n";
+const X_I_PARAM: &str = "t0 int u 32\nt1 bool\nt2 adt @D\nlocal l0 param0 2 t2 - - - -\nlocal l1 param1 5 t1 - - - -\nlocal l2 temp 14 t0 15 stmt 654:657 -\nblock b0 branch b1 b2\n  10 read copy l1 10\nblock b1 return\n  14 assign l2 init call[move l0 12] tok 655 flows - stores[]\n  14 return copy l2 14\n  2 drop l0\nblock b2 return\n  19 return const 19\n  2 drop l0\ndrop return 653 local 2 @D never\ndrop return 660 local 2 @D always\n";
+const X_I_MATCH: &str = "t0 int u 32\nt1 ref t3\nt2 adt @E\nt3 adt @D\nlocal l0 param0 2 t2 - - - -\nlocal l1 temp 11 t3 12 stmt 678:681 -\nlocal l2 bind 7 t3 - - - mut\nlocal l3 temp 20 t0 21 stmt 694:697 -\nlocal l4 bind 16 t0 - - - -\nlocal l5 temp 40 t3 42 stmt 716:719 -\nlocal l6 temp - t1 48 stmt - -\nlocal l7 temp 47 t0 48 stmt 722:726 -\nlocal l8 bind 24 t3 - - - matched\nlocal l9 temp 29 t3 31 stmt - -\nloan L0 45 l2 - -\nblock b0 branch b1 b3\n  11 assign l1 init call[const 9] tok 679 flows - stores[]\n  7 assign l2 init use move l1 7\nblock b1 goto b2\n  14 read copy l0 14\n  20 assign l3 init call[move l2 18] tok 695 flows - stores[]\n  16 assign l4 init use copy l3 16\n  16 dead l4\nblock b2 return\n  40 assign l5 init call[const 38] tok 717 flows - stores[]\n  35 drop l2\n  35 assign l2 set use move l5 40\n  45 assign l6 init ref l2 L0\n  47 assign l7 init call[copy l6 45] tok 723 flows - stores[]\n  47 return copy l7 47\n  7 drop l2\n  2 drop l0\nblock b3 goto b2\n  25 read copy l0 25\n  24 assign l8 init use copy l0.v1:0:t3 24\n  13 read move l0 13\n  29 assign l9 init use move l8 29\n  27 drop l2\n  27 assign l2 set use move l9 29\n  24 drop l8\n  24 dead l8\ndrop end local 7 @D -\ndrop end local 24 @D never\ndrop return 721 local 2 @E flag\ndrop return 721 local 7 @D always\ndrop assign 27 old @D always holder local 7\ndrop assign 35 old @D flag holder local 7\n";
+const X_I_TWICE: &str = "t0 int u 32\nt1 bool\nt2 ref t3\nt3 adt @D\nlocal l0 param0 2 t1 - - - -\nlocal l1 temp 11 t3 12 stmt 743:746 -\nlocal l2 bind 7 t3 - - - mut\nlocal l3 temp 17 t0 18 stmt 751:754 -\nlocal l4 bind 13 t0 - - - -\nlocal l5 temp 25 t3 27 stmt 761:764 -\nlocal l6 temp 36 t3 38 stmt 769:772 -\nlocal l7 temp 39 t0 46 stmt - -\nlocal l8 temp - t2 46 stmt - -\nlocal l9 temp 44 t0 46 stmt 777:781 -\nlocal l10 temp 45 t0 46 stmt - -\nlocal l11 temp 45 t0 46 stmt - -\nloan L0 42 l2 - -\nblock b0 branch b1 b2\n  11 assign l1 init call[const 9] tok 744 flows - stores[]\n  7 assign l2 init use move l1 7\n  17 assign l3 init call[move l2 15] tok 752 flows - stores[]\n  13 assign l4 init use copy l3 13\n  19 read copy l0 19\nblock b1 goto b2\n  25 assign l5 init call[const 23] tok 762 flows - stores[]\n  20 assign l2 set use move l5 25\nblock b2 return\n  36 assign l6 init call[const 34] tok 770 flows - stores[]\n  31 drop l2\n  31 assign l2 set use move l6 36\n  39 assign l7 init use copy l4 39\n  42 assign l8 init ref l2 L0\n  44 assign l9 init call[copy l8 42] tok 778 flows - stores[]\n  45 assign l10 init pure[copy l7 39, copy l9 44]\n  45 assign l11 init use copy l10 45\n  45 return copy l11 45\n  7 drop l2\ndrop end local 7 @D -\ndrop return 774 local 7 @D always\ndrop assign 20 old @D never holder local 7\ndrop assign 31 old @D flag holder local 7\n";
+const X_I_CLOSURE: &str = "t0 int u 32\nt1 bool\nt2 ref t5\nt3 ref t6\nt4 ref mut t6\nt5 tuple\nt6 adt @D\nt7 fntype t1 -> t5\nlocal l0 temp 7 t6 8 stmt 795:798 -\nlocal l1 bind 3 t6 - - - mut\nlocal l2 temp - t4 48 stmt - -\nlocal l3 temp - t2 48 stmt - -\nlocal l4 env 47 t5 - - - -\nlocal l5 temp 47 t7 48 stmt - -\nlocal l6 bind 9 t7 - - - -\nlocal l7 temp 52 t7 54 stmt 847:847 -\nlocal l8 temp 52 t5 54 stmt 847:850 -\nlocal l9 temp - t3 60 stmt - -\nlocal l10 temp 59 t0 60 stmt 853:857 -\nloan L0 47 l1 - mut,capture\nloan L1 47 l4 - -\nloan L2 57 l1 - -\nblock b0 return\n  7 assign l0 init call[const 5] tok 796 flows - stores[]\n  3 assign l1 init use move l0 3\n  47 assign l2 init ref-mut l1 L0\n  47 assign l3 init ref l4 L1\n  47 assign l5 init agg[move l2 47, copy l3 47]\n  9 assign l6 init use copy l5 9\n  52 assign l7 init use copy l6 52\n  52 assign l8 init call[copy l7 52, const 50] tok 848 flows - stores[]\n  57 assign l9 init ref l1 L2\n  59 assign l10 init call[copy l9 57] tok 854 flows - stores[]\n  59 return copy l10 59\n  3 drop l1\ndrop end local 3 @D -\ndrop return 852 local 3 @D always\n";
+const U_N_TWICE: &str = "2043:2023 ";
+const U_N_BRANCH: &str = "2132:2114 ";
+const U_N_LOOP: &str = "2228:2228 ";
+const U_N_FIELD_WRITE: &str = "2316:2309 ";
+const U_N_FIELD_READ: &str = "2400:2386 ";
+const U_N_OPERAND: &str = "2468:2465 ";
+const U_N_TWO_SITES: &str = "2586:2542 ";
+const U_N_REINIT_ONE_PATH: &str = "2703:2663 ";
+const U_N_TWO_USES: &str = "2780:2763 ";
+const U_N_NONE: &str = "";
+const U_N_GLUE_FIELD: &str = "2971:2964 ";
+const U_N_LOOP_LATE: &str = "3108:3128 ";
+
+// `read` (k `K_READ`) or `return` of `move x`. The statement.
+fn mv(h: &mut test_mir_live.H, k: u8, x: u32) -> usize {
+    let s = h.stmt(k, NONE);
+    h.ops(s, &[mir.O_MOVE], &[x]);
+    return s;
+}
+
+// A `drop` of local x that decides a new drop row at schedule point (point, at) with owner kind
+// `owner`, held by x. The row.
+fn drop_row(h: &mut test_mir_live.H, x: u32, point: u8, at: u32, owner: u8) -> usize {
+    let oa = if owner == mir.DO_LOCAL then x else NONE;
+    let d = h.m.drop_row(point, at, owner, oa, NONE, NONE, mir.H_ANY, 0) as usize;
+    h.m.d_hk.as_mut_slice()[d] = mir.DO_LOCAL;
+    h.m.d_ha.as_mut_slice()[d] = x;
+    let s = h.stmt(mir.K_DROP, x);
+    h.m.stm.drow.as_mut_slice()[s] = d as% u32;
+    return d;
+}
+
+// The drop of local x at its scope end; of the value the assignment at node `at` replaces in x.
+fn drop_end(h: &mut test_mir_live.H, x: u32) -> usize {
+    return drop_row(h, x, mir.DP_END, NONE, mir.DO_LOCAL);
+}
+
+fn drop_old(h: &mut test_mir_live.H, x: u32, at: u32) -> usize {
+    return drop_row(h, x, mir.DP_ASSIGN, at, mir.DO_OLD);
+}
+
+// The place of the last statement goes through one projection of kind k.
+fn last_through(h: &mut test_mir_live.H, k: u8) {
+    let s = h.m.stm.len() - 1;
+    h.through(s, k);
+}
+
+fn runs(h: &test_mir_live.H, d: usize) -> u8 {
+    return h.m.d_runs.as_slice()[d];
+}
+
+fn due(h: &test_mir_live.H, d: usize) -> bool {
+    return h.m.d_flags.as_slice()[d] & mir.DF_DUE != 0;
+}
+
+fn flagged(h: &test_mir_live.H, l: usize) -> bool {
+    return h.m.l_flags.as_slice()[l] & mir.LF_FLAG != 0;
+}
+
+// Whether the dataflow of body b of m is the same in reverse postorder, in its reverse, and in
+// a shuffled order.
+fn orders_agree(m: &mir.Mir, b: usize, seed: u64) -> bool {
+    let c = mir_set.of_body(m, b);
+    let got = mir_init.atoms_of(m, b);
+    match got {
+        Option.Some(at) => {
+            let fwd = mir_init.solve(m, b, &c, &at, c.order.as_slice());
+            let n = c.order.len();
+            let mut o = vec.Vec::<u32>.new();
+            for i in 0..n {
+                o.push(c.order.as_slice()[n - 1 - i]);
+            }
+            let back = mir_init.solve(m, b, &c, &at, o.as_slice());
+            let mut g = test_util.Rng.new(seed);
+            for i in 0..n {
+                let j = i + g.below((n - i) as u64) as usize;
+                o.swap(i, j);
+            }
+            let shf = mir_init.solve(m, b, &c, &at, o.as_slice());
+            return fwd.same(&back) && fwd.same(&shf);
+        }
+        Option.None => {
+            return false;
+        }
+    }
+}
+
+test fn answers_in_a_block() {
+    // l0 is a param
+    let mut h = test_mir_live.body(5, 1);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let _ = h.konst(1);
+    let _ = h.konst(3);
+    let _ = mv(&mut h, mir.K_READ, 3);
+    let _ = h.konst(4);
+    h.dead(4);
+    let held = drop_end(&mut h, 1);
+    let again = drop_row(&mut h, 1, mir.DP_RETURN, 7, mir.DO_LOCAL);
+    let param = drop_end(&mut h, 0);
+    let never = drop_end(&mut h, 2);
+    let moved = drop_end(&mut h, 3);
+    let ended = drop_end(&mut h, 4);
+    debug.assert(orders_agree(&h.m, 0, 1), "one answer in every order");
+    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(runs(&h, held) == mir.RUNS_ALWAYS, "an assigned local holds a value");
+    debug.assert(runs(&h, again) == mir.RUNS_NEVER, "a dropped local holds none");
+    debug.assert(runs(&h, param) == mir.RUNS_ALWAYS, "a param holds a value at entry");
+    debug.assert(runs(&h, never) == mir.RUNS_NEVER, "a local never assigned holds none");
+    debug.assert(runs(&h, moved) == mir.RUNS_NEVER, "a moved local holds none");
+    debug.assert(runs(&h, ended) == mir.RUNS_NEVER, "a local whose storage ended holds none");
+    debug.assert(due(&h, held) && due(&h, again) && due(&h, never), "every reached drop is due");
+    debug.assert(!flagged(&h, 0) && !flagged(&h, 1) && !flagged(&h, 3), "no flag without a tested drop");
+    debug.assert(h.m.b_nstm.as_slice()[0] == 11, "no statement removed");
+}
+
+test fn joins_and_flags() {
+    // b0 -> b1 (moves l1) | b2 -> b3
+    let mut h = test_mir_live.body(4, 1);
+    h.block(mir.T_BRANCH, &[1u32, 2]);
+    let _ = h.konst(1);
+    let _ = h.konst(2);
+    h.block(mir.T_GOTO, &[3u32]);
+    let _ = mv(&mut h, mir.K_READ, 1);
+    let _ = mv(&mut h, mir.K_READ, 2);
+    let _ = h.konst(3);
+    h.block(mir.T_GOTO, &[3u32]);
+    let _ = mv(&mut h, mir.K_READ, 2);
+    let _ = h.konst(3);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let some = drop_end(&mut h, 1);
+    let none = drop_end(&mut h, 2);
+    let both = drop_end(&mut h, 3);
+    let param = drop_end(&mut h, 0);
+    debug.assert(orders_agree(&h.m, 0, 2), "one answer in every order");
+    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(runs(&h, some) == mir.RUNS_FLAG, "moved on one path");
+    debug.assert(runs(&h, none) == mir.RUNS_NEVER, "moved on every path");
+    debug.assert(runs(&h, both) == mir.RUNS_ALWAYS, "assigned on every path");
+    debug.assert(runs(&h, param) == mir.RUNS_ALWAYS, "a param untouched");
+    debug.assert(flagged(&h, 1) && !flagged(&h, 0) && !flagged(&h, 2) && !flagged(&h, 3), "only the tested local has a flag");
+}
+
+test fn loops() {
+    // b0 -> b1 (head: drops l1, assigns it) -> b2 (moves l1, back) | b3
+    let mut h = test_mir_live.body(4, 0);
+    h.block(mir.T_GOTO, &[1u32]);
+    let _ = h.konst(1);
+    let _ = h.konst(2);
+    let _ = h.konst(3);
+    h.block(mir.T_BRANCH, &[2u32, 3]);
+    let head = drop_row(&mut h, 1, mir.DP_JUMP, 5, mir.DO_LOCAL);
+    let _ = h.konst(1);
+    h.block(mir.T_GOTO, &[1u32]);
+    let _ = mv(&mut h, mir.K_READ, 1);
+    let _ = mv(&mut h, mir.K_READ, 2);
+    let _ = mv(&mut h, mir.K_READ, 3);
+    let _ = h.konst(3);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let out1 = drop_end(&mut h, 1);
+    let out2 = drop_end(&mut h, 2);
+    let out3 = drop_end(&mut h, 3);
+    debug.assert(orders_agree(&h.m, 0, 3), "one answer in every order");
+    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(runs(&h, head) == mir.RUNS_FLAG, "a move at the loop's end reaches its head");
+    debug.assert(runs(&h, out1) == mir.RUNS_ALWAYS, "assigned in the head after the drop");
+    debug.assert(runs(&h, out2) == mir.RUNS_FLAG, "moved in some iteration");
+    debug.assert(runs(&h, out3) == mir.RUNS_ALWAYS, "moved and assigned again in the body");
+}
+
+test fn parts_and_dereferences() {
+    let mut h = test_mir_live.body(5, 1);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let _ = h.konst(1);
+    // a part of l1 moved out: l1 stays as it is
+    let s = h.stmt(mir.K_READ, NONE);
+    h.m.stm.opd_lo.as_mut_slice()[s] = h.m.o_mode.len() as% u32;
+    h.m.stm.opd_n.as_mut_slice()[s] = 1;
+    let _ = h.m.opnd(mir.O_MOVE, 1, 0, 1, 0, 0);
+    // a part of l2 written: l2 holds a value
+    let w = h.konst(2);
+    h.through(w, mir.PJ_FIELD);
+    let part = drop_row(&mut h, 1, mir.DP_BIND, 3, mir.DO_PART);
+    last_through(&mut h, mir.PJ_FIELD);
+    let whole = drop_end(&mut h, 1);
+    let written = drop_end(&mut h, 2);
+    // a drop behind a dereference of the param is not answered
+    let behind = drop_row(&mut h, 0, mir.DP_BIND, 9, mir.DO_PART);
+    last_through(&mut h, mir.PJ_DEREF_RAW);
+    let param = drop_end(&mut h, 0);
+    // an assignment behind a dereference stands for the drop of the value it replaces
+    let stands = h.m.drop_row(mir.DP_ASSIGN, 11, mir.DO_OLD, NONE, NONE, NONE, mir.H_ANY, 0) as usize;
+    let a = h.konst(0);
+    h.through(a, mir.PJ_DEREF_MUT);
+    h.m.stm.drow.as_mut_slice()[a] = stands as% u32;
+    debug.assert(orders_agree(&h.m, 0, 4), "one answer in every order");
+    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(runs(&h, part) == mir.RUNS_ALWAYS, "the drop of a part is answered from its root");
+    debug.assert(runs(&h, whole) == mir.RUNS_ALWAYS, "a part moved or dropped leaves the local init");
+    debug.assert(runs(&h, written) == mir.RUNS_ALWAYS, "a write of a part inits the local");
+    debug.assert(runs(&h, behind) == mir.RUNS_UNREACHED && due(&h, behind), "a drop behind a dereference: no answer, due");
+    debug.assert(runs(&h, param) == mir.RUNS_ALWAYS, "the pointer's own drop");
+    debug.assert(runs(&h, stands) == mir.RUNS_UNREACHED && due(&h, stands), "an assignment behind a dereference: no answer, due");
+}
+
+test fn replaced_values() {
+    // b0 -> b1 | b2 -> b3; b4 is not reached
+    let mut h = test_mir_live.body(6, 0);
+    h.block(mir.T_BRANCH, &[1u32, 2]);
+    let _ = h.konst(1);
+    let kept = drop_old(&mut h, 1, 10);
+    let _ = h.konst(1);
+    let _ = mv(&mut h, mir.K_READ, 1);
+    let gone = drop_old(&mut h, 1, 20);
+    let _ = h.konst(1);
+    let _ = h.konst(2);
+    let _ = h.konst(3);
+    let _ = h.konst(4);
+    let _ = mv(&mut h, mir.K_READ, 4);
+    let _ = h.konst(5);
+    let _ = mv(&mut h, mir.K_READ, 5);
+    h.block(mir.T_GOTO, &[3u32]);
+    let _ = mv(&mut h, mir.K_READ, 2);
+    let _ = mv(&mut h, mir.K_READ, 3);
+    let mixed_a = drop_old(&mut h, 3, 40);
+    let twice_a = drop_old(&mut h, 4, 50);
+    h.block(mir.T_GOTO, &[3u32]);
+    let mixed_b = drop_old(&mut h, 3, 40);
+    let twice_b = drop_old(&mut h, 4, 50);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let tested = drop_old(&mut h, 2, 30);
+    let _ = h.konst(2);
+    // a part's replaced value: never dropped, never removed
+    let part = drop_old(&mut h, 5, 60);
+    last_through(&mut h, mir.PJ_FIELD);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let twice_c = drop_old(&mut h, 4, 50);
+    let lost = drop_old(&mut h, 1, 70);
+    debug.assert(orders_agree(&h.m, 0, 5), "one answer in every order");
+    debug.assert(mir_init.decide(&mut h.m, 0), "decided");
+    debug.assert(runs(&h, kept) == mir.RUNS_ALWAYS && runs(&h, gone) == mir.RUNS_NEVER, "over a value, over a moved one");
+    debug.assert(runs(&h, tested) == mir.RUNS_FLAG && flagged(&h, 2), "over a value moved on one path");
+    debug.assert(runs(&h, mixed_a) == mir.RUNS_FLAG && runs(&h, mixed_b) == mir.RUNS_FLAG && flagged(&h, 3), "one drop reached with two answers is tested");
+    debug.assert(runs(&h, twice_a) == mir.RUNS_NEVER && runs(&h, twice_b) == mir.RUNS_NEVER && runs(&h, twice_c) == mir.RUNS_NEVER, "one drop reached twice with one answer");
+    debug.assert(runs(&h, part) == mir.RUNS_NEVER && runs(&h, lost) == mir.RUNS_UNREACHED && !due(&h, lost), "a part; an unreached drop");
+    let n = h.m.b_nstm.as_slice();
+    debug.assert(n[0] == 11 && n[1] == 3 && n[2] == 1 && n[3] == 3 && n[4] == 1, "only the whole drops that never run are removed, in unreached blocks too");
+    let k = h.m.stm.kind.as_slice();
+    debug.assert(k[1] == mir.K_DROP && k[3] == mir.K_READ && k[4] == mir.K_ASSIGN && k[13] == mir.K_DROP && k[14] == mir.K_DROP, "the other statements keep their order");
+    debug.assert(h.m.stm.drow.as_slice()[13] == mixed_a as% u32 && h.m.stm.drow.as_slice()[14] == mixed_b as% u32 && h.m.stm.len() == 19, "each statement keeps its row");
+}
+
+test fn refusals() {
+    // one scheduled drop with two holders
+    let mut h = test_mir_live.body(3, 0);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    let _ = h.konst(1);
+    let _ = h.konst(2);
+    let a = drop_old(&mut h, 1, 10);
+    let b = drop_old(&mut h, 2, 10);
+    debug.assert(!mir_init.decide(&mut h.m, 0), "two holders");
+    debug.assert(runs(&h, a) == mir.RUNS_UNKNOWN && runs(&h, b) == mir.RUNS_UNKNOWN && h.m.stm.len() == 4, "nothing written");
+    // a statement kind and an rvalue the pass does not know
+    let mut u = test_mir_live.body(2, 0);
+    u.block(mir.T_RETURN, &[0u32; 0]);
+    let _ = u.stmt(9, 1);
+    debug.assert(!mir_init.decide(&mut u.m, 0), "an unknown statement kind");
+    let mut v = test_mir_live.body(2, 0);
+    v.block(mir.T_RETURN, &[0u32; 0]);
+    let _ = v.stmt(mir.K_ASSIGN, 1);
+    debug.assert(!mir_init.decide(&mut v.m, 0), "an assignment without an rvalue");
+}
+
+// The uses after a move of body 0 of h as `stmt:operand:site ` (`-` for no operand), found with
+// the operands ordered by their ids.
+fn uses_text(h: &test_mir_live.H) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let c = mir_set.of_body(&h.m, 0);
+    let got = mir_init.atoms_of(&h.m, 0);
+    match got {
+        Option.Some(at) => {
+            let mut sol = mir_init.solve(&h.m, 0, &c, &at, c.order.as_slice());
+            let mut okey = vec.Vec::<u32>.new();
+            for o in 0..h.m.o_mode.len() {
+                okey.push(o as% u32);
+            }
+            let u = mir_init.moved_uses(&h.m, 0, &c, &at, &mut sol, okey.as_slice());
+            for i in 0..u.len() {
+                text.push_u32(&mut out, u.stmt.as_slice()[i]);
+                out.push(58);
+                if u.opnd.as_slice()[i] == NONE {
+                    out.push(45);
+                } else {
+                    text.push_u32(&mut out, u.opnd.as_slice()[i]);
+                }
+                out.push(58);
+                text.push_u32(&mut out, u.site.as_slice()[i]);
+                out.push(32);
+            }
+        }
+        Option.None => {
+            out.push(63);
+        }
+    }
+    return out;
+}
+
+test fn uses_after_a_move() {
+    let mut h = test_mir_live.body(6, 0);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    // s0..s2: assigned, moved, read
+    let _ = h.konst(1);
+    let _ = mv(&mut h, mir.K_READ, 1);
+    h.read(1);
+    // s3, s4: borrowed; written whole, then read
+    let _ = h.lend(2, 1, 0);
+    let _ = h.konst(1);
+    h.read(1);
+    // s6: a later operand of the statement that moves it
+    let _ = h.assign(3, mir.RV_AGG, &[mir.O_MOVE, mir.O_COPY, mir.O_MOVE], &[1u32, 1, 1]);
+    // s7: a part written after the move; s8, s9: dropped and ended, no use
+    let w = h.konst(1);
+    h.through(w, mir.PJ_FIELD);
+    h.drop(1);
+    h.dead(1);
+    // s10, s11: after its storage ended nothing is moved
+    h.read(1);
+    let _ = h.konst(4);
+    // s12..s14: a reservation of a moved local activated
+    let res = h.loan(4, mir.NF_MUT | mir.NF_RESERVED);
+    let act = h.loan(4, mir.NF_MUT);
+    let _ = mv(&mut h, mir.K_READ, 4);
+    h.activate(5, res, act);
+    h.ret(4);
+    let got = uses_text(&h);
+    debug.assert(text.eq_str(got.as_slice(), "2:2:1 3:-:1 6:7:6 6:8:6 7:-:8 13:-:12 14:13:12 "), "the uses of one block");
+}
+
+test fn uses_across_blocks() {
+    // b0 -> b1 (moves l1 and l2, writes l2) | b2 (moves l1 and l2) -> b3 (head) -> b4 (moves l3,
+    // back) | b5
+    let mut h = test_mir_live.body(4, 0);
+    h.block(mir.T_BRANCH, &[1u32, 2]);
+    let _ = h.konst(1);
+    let _ = h.konst(2);
+    let _ = h.konst(3);
+    h.block(mir.T_GOTO, &[3u32]);
+    let _ = mv(&mut h, mir.K_READ, 1);
+    let _ = mv(&mut h, mir.K_READ, 2);
+    let _ = h.konst(2);
+    h.block(mir.T_GOTO, &[3u32]);
+    let _ = mv(&mut h, mir.K_READ, 1);
+    let _ = mv(&mut h, mir.K_READ, 2);
+    h.block(mir.T_BRANCH, &[4u32, 5]);
+    h.read(1);
+    h.read(2);
+    h.block(mir.T_GOTO, &[3u32]);
+    let _ = mv(&mut h, mir.K_READ, 3);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    h.read(3);
+    let got = uses_text(&h);
+    // l1: both moves reach the head, the one with the least key is named; l2: only the move its
+    // path does not write over, though the other has the lesser key; l3: its own move in the
+    // next iteration, and after the loop
+    debug.assert(text.eq_str(got.as_slice(), "8:8:3 9:9:7 10:10:10 11:11:10 "), "moves across joins and around a loop");
+    let c = mir_set.of_body(&h.m, 0);
+    debug.assert(orders_agree(&h.m, 0, 6) && c.order.len() == 6, "one answer in every order");
+}
+
+test fn reported_uses() {
+    // uses 0 and 1 of one move, 2 and 3 of two others; use 2 at the place of use 1
+    let mut u = mir_init.Uses.{ stmt: vec.Vec::<u32>.new(), opnd: vec.Vec::<u32>.new(), site: vec.Vec::<u32>.new() };
+    let sites = [5u32, 5, 7, 9];
+    for i in 0..sites.len() {
+        u.stmt.push(i as% u32);
+        u.opnd.push(NONE);
+        u.site.push(sites[i]);
+    }
+    let first = mir_init.first_uses(&u, &[30u32, 10, 10, 20]);
+    debug.assert(first.len() == 2 && first.as_slice()[0] == 1 && first.as_slice()[1] == 3, "one use per move, the first; one move per place, the first");
+}
+
+fn body_of(r: &test_mir_build.Run, name: &str) -> usize {
+    return r.m.of_decl.as_slice()[test_mir_build.decl(r, name) as usize] as usize;
+}
+
+// The byte offset of node row n in its file (0 for no node).
+fn off(r: &test_mir_build.Run, n: u32) -> u32 {
+    if n == NONE { return 0; }
+    return r.o.toks.start.as_slice()[r.o.tree.tok.as_slice()[n as usize] as usize];
+}
+
+// The uses after a move of fn `name` that a report names (`first_uses`), as `use:move ` byte
+// offsets: a use at its operand's node, or at its statement's.
+fn reported(r: &test_mir_build.Run, name: &str) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let b = body_of(r, name);
+    let m = &r.m;
+    let c = mir_set.of_body(m, b);
+    let o0 = m.lo(b, mir.P_OPND);
+    let s0 = m.lo(b, mir.P_STMT);
+    let got = mir_init.atoms_of(m, b);
+    match got {
+        Option.Some(at) => {
+            let mut sol = mir_init.solve(m, b, &c, &at, c.order.as_slice());
+            let mut okey = vec.Vec::<u32>.new();
+            for o in o0..m.hi(b, mir.P_OPND) {
+                okey.push(off(r, m.o_node.as_slice()[o]));
+            }
+            let u = mir_init.moved_uses(m, b, &c, &at, &mut sol, okey.as_slice());
+            let mut ukey = vec.Vec::<u32>.new();
+            for i in 0..u.len() {
+                let o = u.opnd.as_slice()[i];
+                if o == NONE {
+                    ukey.push(off(r, m.stm.node.as_slice()[s0 + u.stmt.as_slice()[i] as usize]));
+                } else {
+                    ukey.push(okey.as_slice()[o as usize]);
+                }
+            }
+            let first = mir_init.first_uses(&u, ukey.as_slice());
+            for j in 0..first.len() {
+                let i = first.as_slice()[j] as usize;
+                text.push_u32(&mut out, ukey.as_slice()[i]);
+                out.push(58);
+                text.push_u32(&mut out, okey.as_slice()[u.site.as_slice()[i] as usize]);
+                out.push(32);
+            }
+        }
+        Option.None => {
+            out.push(63);
+        }
+    }
+    return out;
+}
+
+fn reports(r: &test_mir_build.Run, name: &str, want: &str) -> bool {
+    return text.eq_str(reported(r, name).as_slice(), want);
+}
+
+test fn replaced_values_built() {
+    let r = test_mir_build.run_src(SRC);
+    debug.assert(test_mir_build.built(&r, "i_plain", X_I_PLAIN), "over a value: the drop runs");
+    debug.assert(test_mir_build.built(&r, "i_after_move", X_I_AFTER_MOVE), "over a moved value: no drop statement");
+    debug.assert(test_mir_build.built(&r, "i_branch", X_I_BRANCH), "moved on one path: tested");
+    debug.assert(test_mir_build.built(&r, "i_self", X_I_SELF), "`d = d`");
+    debug.assert(test_mir_build.built(&r, "i_loop", X_I_LOOP), "moved and assigned in a loop");
+    debug.assert(test_mir_build.built(&r, "i_deref", X_I_DEREF), "behind a dereference: due, no answer");
+    debug.assert(test_mir_build.built(&r, "i_field", X_I_FIELD), "a part");
+    debug.assert(test_mir_build.built(&r, "i_after_loop", X_I_AFTER_LOOP), "an assignment the entry does not reach");
+    debug.assert(test_mir_build.built(&r, "i_match", X_I_MATCH), "moved in one arm, assigned in another");
+    debug.assert(test_mir_build.built(&r, "i_twice", X_I_TWICE), "assigned on one path, then again");
+    debug.assert(test_mir_build.built(&r, "i_closure", X_I_CLOSURE), "a capture assigned in a closure body");
+}
+
+test fn drops_built() {
+    let r = test_mir_build.run_src(SRC);
+    debug.assert(test_mir_build.built(&r, "i_flag", X_I_FLAG), "moved before one return, held at the other");
+    debug.assert(test_mir_build.built(&r, "i_let_ignore", X_I_LET_IGNORE), "an ignored part: held by the local");
+    debug.assert(test_mir_build.built(&r, "i_let_temp", X_I_LET_TEMP), "an ignored part of a temporary");
+    debug.assert(test_mir_build.built(&r, "i_param", X_I_PARAM), "a param moved on one path");
+    let m = &r.m;
+    let b = body_of(&r, "i_branch");
+    let mut flags: u32 = 0;
+    for l in m.lo(b, mir.P_LOCAL)..m.hi(b, mir.P_LOCAL) {
+        if m.l_flags.as_slice()[l] & mir.LF_FLAG == 0 { continue; }
+        flags = flags + 1;
+        debug.assert(m.l_role.as_slice()[l] == mir.R_BIND, "the flagged local is `d`");
+    }
+    debug.assert(flags == 1, "one local with a flag");
+    let p = body_of(&r, "i_plain");
+    for l in m.lo(p, mir.P_LOCAL)..m.hi(p, mir.P_LOCAL) {
+        debug.assert(m.l_flags.as_slice()[l] & mir.LF_FLAG == 0, "no flag where no drop is tested");
+    }
+    // every body: one answer in every round order
+    for x in 0..m.bodies() {
+        if m.state.as_slice()[x] != mir.S_OK { continue; }
+        debug.assert(orders_agree(m, x, 31 + x as u64), "one answer in every order");
+    }
+}
+
+test fn uses_built() {
+    let r = test_mir_build.run_src(SRC);
+    debug.assert(reports(&r, "n_twice", U_N_TWICE), "moved, then moved again");
+    debug.assert(reports(&r, "n_branch", U_N_BRANCH), "moved on one path, then borrowed");
+    debug.assert(reports(&r, "n_loop", U_N_LOOP), "moved in a loop: the move itself, next time round");
+    debug.assert(reports(&r, "n_field_write", U_N_FIELD_WRITE), "a part written after the move");
+    debug.assert(reports(&r, "n_field_read", U_N_FIELD_READ), "a part read after the move");
+    debug.assert(reports(&r, "n_operand", U_N_OPERAND), "a later operand of the same call");
+    debug.assert(reports(&r, "n_two_sites", U_N_TWO_SITES), "two moves reach one use");
+    debug.assert(reports(&r, "n_reinit_one_path", U_N_REINIT_ONE_PATH), "assigned again on one path only");
+    debug.assert(reports(&r, "n_two_uses", U_N_TWO_USES), "two uses of one move: the first");
+    debug.assert(reports(&r, "n_none", U_N_NONE), "assigned again: no use after a move");
+    debug.assert(reports(&r, "n_glue_field", U_N_GLUE_FIELD), "a part with drop glue written after the move");
+    debug.assert(reports(&r, "n_loop_late", U_N_LOOP_LATE), "a use before the move in the loop body");
+    debug.assert(reports(&r, "i_plain", "") && reports(&r, "i_branch", "") && reports(&r, "i_loop", ""), "no use after a move in the others");
+}

@@ -1,0 +1,1113 @@
+// The MIR builder (mir/build): the borrow CFG of every fn and method body from the typed
+// program, the rules of stage0's `cfg` builder: evaluation left to right, an operand takes its
+// value where it is evaluated, every temporary ends with its statement, every drop has its row.
+//
+// One body at a time, no recursion: a stack of frames (`f_*`), each a form being built with the
+// phase it is in; a form that evaluates a child pushes the child's frame and goes on when that
+// frame is gone. An expression frame leaves one value on the value stack (`v_*`: a place, a
+// constant, or `V_NEVER` for a value that never comes); operands wait on the operand stack
+// (`p_*`) until the statement that takes them is made. A builder owns its scratch and appends to
+// the `mir.Mir` it is given; everything else it reads is shared and read-only (`In`), so bodies
+// can be built apart.
+//
+// The frame ops are split by concern, each range owned by one module: `mb_core` (below 32),
+// `mb_place` (32..), `mb_pat` (64..), `mb_for` (96..), `mb_closure` (128..), `mb_contract`
+// (160..). The form dispatch is here (`enter_stmt`, `enter_expr`): every arm calls the module
+// of its form, and a form no arm takes is `Q_FORM`.
+//
+// A body is refused, never guessed: a fact the checker left undecided, a kind no row answers,
+// or a form whose module does not build it yet makes the whole body `S_UNKNOWN` with the first
+// reason met. The builder's disagreements with the statement table are refusals too.
+import ast;
+import bkinds;
+import captures;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import items;
+import lex;
+import mb_closure_st;
+import mb_for_st;
+import mb_place_st;
+import mir;
+import sigs;
+import source;
+import stmts;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import typeck;
+import ir.types;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+pub const V_PLACE: u8 = 0;
+pub const V_CONST: u8 = 1;
+pub const V_NEVER: u8 = 2;
+
+// A block that branches to a list of blocks (any number) keeps them in `k_wide`: `k_s0` the
+// first one's index there, `k_s1` their count with this bit.
+pub const WIDE: u32 = 0x8000_0000;
+
+pub const F_BODY: u8 = 1;
+pub const F_BLOCK: u8 = 2;
+pub const F_STMT: u8 = 3;
+pub const F_LET: u8 = 4;
+pub const F_EXPR_STMT: u8 = 5;
+pub const F_IF: u8 = 6;
+pub const F_WHILE: u8 = 7;
+pub const F_LOOP: u8 = 8;
+pub const F_RETURN: u8 = 9;
+pub const F_EXPR: u8 = 10;
+pub const F_IF_EXPR: u8 = 11;
+pub const F_PURE: u8 = 12;
+pub const F_BINARY: u8 = 13;
+pub const F_LOGIC: u8 = 14;
+pub const F_CAST: u8 = 15;
+pub const F_UNARY: u8 = 16;
+pub const F_OPNDS: u8 = 17;
+pub const F_PLACE: u8 = 32;
+pub const F_PAT: u8 = 64;
+pub const F_FOR: u8 = 96;
+pub const F_CLOSURE: u8 = 128;
+pub const F_CONTRACT: u8 = 160;
+const F_END: u8 = 192;
+
+const K_ADD: u8 = node_kinds.KIND_ADD;
+const K_AND: u8 = node_kinds.KIND_AND_EXPR;
+const K_BIT_AND: u8 = node_kinds.KIND_BIT_AND;
+const K_BIT_OR: u8 = node_kinds.KIND_BIT_OR;
+const K_BIT_XOR: u8 = node_kinds.KIND_BIT_XOR;
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_CAST: u8 = node_kinds.KIND_CAST;
+const K_CMP: u8 = node_kinds.KIND_CMP_EXPR;
+const K_IF_EXPR: u8 = node_kinds.KIND_IF_EXPR;
+const K_MATCH: u8 = node_kinds.KIND_MATCH_EXPR;
+const K_MUL: u8 = node_kinds.KIND_MUL;
+const K_OR: u8 = node_kinds.KIND_OR_EXPR;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_RANGE: u8 = node_kinds.KIND_RANGE_EXPR;
+const K_SHIFT: u8 = node_kinds.KIND_SHIFT;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+
+// What a builder reads: the tree, tokens, brackets, decls, signatures, the checker's node types
+// and facts, the statement table, and the kinds of the bodies' types.
+pub view struct In {
+    pub tree: &ast.Ast,
+    pub t: &lex.Tokens,
+    pub mate: &[u32],
+    pub ds: &decls.Decls,
+    pub sg: &sigs.Sigs,
+    pub nty: &[u32],
+    pub loc: &[u32],
+    pub fx: &tc_facts.Facts,
+    pub st: &stmts.Stmts,
+    pub cp: &captures.Captures,
+    pub bk: &bkinds.BKinds,
+    // the fields of ADT instances (made by the checker and `bkinds`), the member decls by
+    // (parent, index), and the string of every identifier token
+    pub tq: &tc_traits.Tq,
+    pub nm: &intern.Interned,
+    // the items a signature of which has a rejected `from` entry, sorted
+    pub bad_from: &[u32],
+    // the names of the type queries (`size_of`, `align_of`, `needs_drop`; NONE: not interned)
+    pub q_size: u32,
+    pub q_align: u32,
+    pub q_drop: u32,
+    // the name `Some` (NONE: not interned)
+    pub q_some: u32,
+    // the source bytes and each item's file (an empty set: no f-string is built)
+    pub set: &source.SourceSet,
+    pub file: &[u32],
+}
+
+pub struct Builder {
+    // the body: decl, item, the item's first row, its rows `lo..=g`, its kinds environment, its
+    // `SelfParam` row (NONE: none), its index in the `Mir`
+    pub d: u32,
+    pub it: u32,
+    pub base: usize,
+    pub lo: usize,
+    pub g: usize,
+    pub env: u32,
+    pub self_row: u32,
+    pub body: usize,
+    // `S_OK` while it builds, else why it is refused
+    pub state: u8,
+    pub why: u8,
+    // frames: op, node row, phase, three words of the form's own
+    pub f_op: vec.Vec<u8>,
+    pub f_n: vec.Vec<u32>,
+    pub f_ph: vec.Vec<u32>,
+    pub f_a: vec.Vec<u32>,
+    pub f_b: vec.Vec<u32>,
+    pub f_c: vec.Vec<u32>,
+    // values
+    pub v_tag: vec.Vec<u8>,
+    pub v_local: vec.Vec<u32>,
+    pub v_plo: vec.Vec<u32>,
+    pub v_pn: vec.Vec<u32>,
+    pub v_ty: vec.Vec<u32>,
+    // operands not yet taken by a statement
+    pub p_mode: vec.Vec<u8>,
+    pub p_local: vec.Vec<u32>,
+    pub p_plo: vec.Vec<u32>,
+    pub p_pn: vec.Vec<u32>,
+    pub p_ty: vec.Vec<u32>,
+    pub p_node: vec.Vec<u32>,
+    // blocks: the open one (NONE: the path is closed), terminators, successors
+    pub cur: u32,
+    pub k_term: vec.Vec<u8>,
+    pub k_s0: vec.Vec<u32>,
+    pub k_s1: vec.Vec<u32>,
+    pub k_wide: vec.Vec<u32>,
+    pub stm: mir.Stm,
+    // scopes: the locals of the open scopes, and where each scope's begin
+    pub sc_lo: vec.Vec<u32>,
+    pub sc_local: vec.Vec<u32>,
+    // open loops: head, exit, and the scopes, drop list, made list, and statements open when
+    // the body began
+    pub lp_head: vec.Vec<u32>,
+    pub lp_exit: vec.Vec<u32>,
+    pub lp_scopes: vec.Vec<u32>,
+    pub lp_drops: vec.Vec<u32>,
+    pub lp_made: vec.Vec<u32>,
+    pub lp_open: vec.Vec<u32>,
+    // the temporaries of the open statements with drop glue that still hold their value, and
+    // every temporary they made
+    pub temps: vec.Vec<u32>,
+    pub made: vec.Vec<u32>,
+    // open statements: node, where their temporaries begin on both lists, the scopes open
+    pub os_node: vec.Vec<u32>,
+    pub os_drops: vec.Vec<u32>,
+    pub os_made: vec.Vec<u32>,
+    pub os_depth: vec.Vec<u32>,
+    // per local: a loan of its own bytes was made
+    pub lent: vec.Vec<bool>,
+    // per row of the body (from `lo`): the local bound there
+    pub by_node: vec.Vec<u32>,
+    pub depth: u32,
+    pub tmp: vec.Vec<u32>,
+    pub tmp64: vec.Vec<u64>,
+    // the scratch of `mb_place`, `mb_for`
+    pub ps: mb_place_st.PlaceSt,
+    pub fs: mb_for_st.ForSt,
+    // the scratch of `mb_closure`: reset by its `build_fn`, per fn and per body
+    pub cl: mb_closure_st.ClosureSt,
+}
+
+pub fn builder() -> Builder {
+    return Builder.{
+        d: 0,
+        it: 0,
+        base: 0,
+        lo: 0,
+        g: 0,
+        env: NONE,
+        self_row: NONE,
+        body: 0,
+        state: mir.S_OK,
+        why: 0,
+        f_op: vec.Vec::<u8>.new(),
+        f_n: vec.Vec::<u32>.new(),
+        f_ph: vec.Vec::<u32>.new(),
+        f_a: vec.Vec::<u32>.new(),
+        f_b: vec.Vec::<u32>.new(),
+        f_c: vec.Vec::<u32>.new(),
+        v_tag: vec.Vec::<u8>.new(),
+        v_local: vec.Vec::<u32>.new(),
+        v_plo: vec.Vec::<u32>.new(),
+        v_pn: vec.Vec::<u32>.new(),
+        v_ty: vec.Vec::<u32>.new(),
+        p_mode: vec.Vec::<u8>.new(),
+        p_local: vec.Vec::<u32>.new(),
+        p_plo: vec.Vec::<u32>.new(),
+        p_pn: vec.Vec::<u32>.new(),
+        p_ty: vec.Vec::<u32>.new(),
+        p_node: vec.Vec::<u32>.new(),
+        cur: NONE,
+        k_term: vec.Vec::<u8>.new(),
+        k_s0: vec.Vec::<u32>.new(),
+        k_s1: vec.Vec::<u32>.new(),
+        k_wide: vec.Vec::<u32>.new(),
+        stm: mir.Stm.new(),
+        sc_lo: vec.Vec::<u32>.new(),
+        sc_local: vec.Vec::<u32>.new(),
+        lp_head: vec.Vec::<u32>.new(),
+        lp_exit: vec.Vec::<u32>.new(),
+        lp_scopes: vec.Vec::<u32>.new(),
+        lp_drops: vec.Vec::<u32>.new(),
+        lp_made: vec.Vec::<u32>.new(),
+        lp_open: vec.Vec::<u32>.new(),
+        temps: vec.Vec::<u32>.new(),
+        made: vec.Vec::<u32>.new(),
+        os_node: vec.Vec::<u32>.new(),
+        os_drops: vec.Vec::<u32>.new(),
+        os_made: vec.Vec::<u32>.new(),
+        os_depth: vec.Vec::<u32>.new(),
+        lent: vec.Vec::<bool>.new(),
+        by_node: vec.Vec::<u32>.new(),
+        depth: 0,
+        tmp: vec.Vec::<u32>.new(),
+        tmp64: vec.Vec::<u64>.new(),
+        ps: mb_place_st.new(),
+        fs: mb_for_st.new(),
+        cl: mb_closure_st.new(),
+    };
+}
+
+impl Builder {
+    // ---------- refusals ----------
+
+    // The body is not built yet, for reason q (the first one stays).
+    pub fn unknown(&mut self, q: u8) {
+        if self.state == mir.S_UNKNOWN { return; }
+        self.state = mir.S_UNKNOWN;
+        self.why = q;
+    }
+
+    // stage0's `internal`: it wins over `unsupported`, the first reason stays.
+    pub fn internal(&mut self, why: u8) {
+        if self.state == mir.S_OK || self.state == mir.S_UNSUPPORTED {
+            self.state = mir.S_INTERNAL;
+            self.why = why;
+        }
+    }
+
+    pub fn unsupported(&mut self, why: u8) {
+        if self.state == mir.S_OK {
+            self.state = mir.S_UNSUPPORTED;
+            self.why = why;
+        }
+    }
+
+    // Whether the walk goes on: an unknown body stops at once, a refusal of stage0's is built
+    // to its end as stage0 builds it (a later `internal` wins).
+    fn going(&self) -> bool {
+        return self.state != mir.S_UNKNOWN;
+    }
+
+    // ---------- frames, values, operands ----------
+
+    pub fn frame(&mut self, op: u8, n: usize) {
+        self.f_op.push(op);
+        self.f_n.push(n as% u32);
+        self.f_ph.push(0);
+        self.f_a.push(0);
+        self.f_b.push(0);
+        self.f_c.push(0);
+    }
+
+    pub fn pop_frame(&mut self) {
+        let n = self.f_op.len() - 1;
+        self.f_op.truncate(n);
+        self.f_n.truncate(n);
+        self.f_ph.truncate(n);
+        self.f_a.truncate(n);
+        self.f_b.truncate(n);
+        self.f_c.truncate(n);
+    }
+
+    pub fn value(&mut self, tag: u8, local: u32, plo: u32, pn: u32, ty: u32) {
+        self.v_tag.push(tag);
+        self.v_local.push(local);
+        self.v_plo.push(plo);
+        self.v_pn.push(pn);
+        self.v_ty.push(ty);
+    }
+
+    pub fn pop_value(&mut self) {
+        let n = self.v_tag.len() - 1;
+        self.v_tag.truncate(n);
+        self.v_local.truncate(n);
+        self.v_plo.truncate(n);
+        self.v_pn.truncate(n);
+        self.v_ty.truncate(n);
+    }
+
+    // The value on top is one that never comes.
+    pub fn never_value(&mut self) {
+        let n = self.v_tag.len() - 1;
+        self.v_tag.as_mut_slice()[n] = V_NEVER;
+    }
+
+    pub fn pending(&mut self, mode: u8, local: u32, plo: u32, pn: u32, ty: u32, node: u32) {
+        self.p_mode.push(mode);
+        self.p_local.push(local);
+        self.p_plo.push(plo);
+        self.p_pn.push(pn);
+        self.p_ty.push(ty);
+        self.p_node.push(node);
+    }
+
+    // Forgets the last k waiting operands.
+    pub fn drop_pending(&mut self, k: usize) {
+        let n = self.p_mode.len() - k;
+        self.p_mode.truncate(n);
+        self.p_local.truncate(n);
+        self.p_plo.truncate(n);
+        self.p_pn.truncate(n);
+        self.p_ty.truncate(n);
+        self.p_node.truncate(n);
+    }
+
+    // ---------- kinds ----------
+
+    // The kind bits of type ty in the body's environment. A type without an answer refuses the
+    // body; no type at all answers as stage0 does (Copy, no drop glue, an origin set).
+    pub fn bits(&mut self, x: &In, ty: u32) -> u16 {
+        if ty == NONE || ty == UNK || ty == ERR {
+            self.unknown(mir.Q_TYPE);
+            return bkinds.B_KNOWN | bkinds.B_COPY | bkinds.B_REF;
+        }
+        let b = x.bk.at(self.env, ty);
+        if b & bkinds.B_KNOWN == 0 { self.unknown(mir.Q_KIND); }
+        return b;
+    }
+
+    pub fn is_copy(&mut self, x: &In, ty: u32) -> bool {
+        return self.bits(x, ty) & bkinds.B_COPY != 0;
+    }
+
+    pub fn needs_drop(&mut self, x: &In, ty: u32) -> bool {
+        return self.bits(x, ty) & bkinds.B_DROP != 0;
+    }
+
+    pub fn ref_like(&mut self, x: &In, ty: u32) -> bool {
+        return self.bits(x, ty) & bkinds.B_REF != 0;
+    }
+
+    // ---------- blocks ----------
+
+    pub fn new_block(&mut self) -> u32 {
+        self.k_term.push(mir.T_UNREACHABLE);
+        self.k_s0.push(NONE);
+        self.k_s1.push(NONE);
+        return (self.k_term.len() - 1) as% u32;
+    }
+
+    pub fn open(&self) -> bool {
+        return self.cur != NONE;
+    }
+
+    // Ends the open block with terminator t and successors s0, s1 (NONE: none); the path is
+    // closed.
+    pub fn terminate(&mut self, t: u8, s0: u32, s1: u32) {
+        if self.cur == NONE { return; }
+        let b = self.cur as usize;
+        self.k_term.as_mut_slice()[b] = t;
+        self.k_s0.as_mut_slice()[b] = s0;
+        self.k_s1.as_mut_slice()[b] = s1;
+        self.cur = NONE;
+    }
+
+    pub fn goto(&mut self, b: u32) {
+        self.terminate(mir.T_GOTO, b, NONE);
+    }
+
+    pub fn switch_to(&mut self, b: u32) {
+        self.cur = b;
+    }
+
+    // ---------- statements ----------
+
+    // The last k waiting operands become operands of the body, in order; a temporary one of
+    // them moves leaves the drop list. The id of the first.
+    fn take_pending(&mut self, m: &mut mir.Mir, k: usize) -> u32 {
+        let first = self.p_mode.len() - k;
+        let mut id = NONE;
+        for i in first..first + k {
+            let mode = self.p_mode.as_slice()[i];
+            let local = self.p_local.as_slice()[i];
+            let pn = self.p_pn.as_slice()[i];
+            if mode == mir.O_MOVE && pn == 0 { self.unlist(local); }
+            let o = m.opnd(mode, local, self.p_plo.as_slice()[i], pn, self.p_ty.as_slice()[i], self.p_node.as_slice()[i]);
+            if i == first { id = o; }
+        }
+        self.drop_pending(k);
+        return if k == 0 then 0u32 else id;
+    }
+
+    // Takes local l off the drop list of the open statements.
+    fn unlist(&mut self, l: u32) {
+        let mut w: usize = 0;
+        for r in 0..self.temps.len() {
+            let t = self.temps.as_slice()[r];
+            if t == l { continue; }
+            self.temps.as_mut_slice()[w] = t;
+            w = w + 1;
+        }
+        self.temps.truncate(w);
+    }
+
+    // `local.proj = rv(the last k waiting operands)` at `node`; init: the first value of the
+    // place. The statement's row in `stm` (NONE: the path is closed).
+    pub fn assign(&mut self, m: &mut mir.Mir, node: u32, local: u32, plo: u32, pn: u32, ty: u32, init: bool, rv: u8, k: usize) -> u32 {
+        let o = self.take_pending(m, k);
+        if self.cur == NONE { return NONE; }
+        let s = self.stm.add(mir.K_ASSIGN, node, self.cur);
+        self.stm.flags.as_mut_slice()[s] = if init then mir.SF_INIT else 0u8;
+        self.stm.local.as_mut_slice()[s] = local;
+        self.stm.plo.as_mut_slice()[s] = plo;
+        self.stm.pn.as_mut_slice()[s] = pn;
+        self.stm.ty.as_mut_slice()[s] = ty;
+        self.stm.rv.as_mut_slice()[s] = rv;
+        self.stm.opd_lo.as_mut_slice()[s] = o;
+        self.stm.opd_n.as_mut_slice()[s] = k as% u32;
+        return s as% u32;
+    }
+
+    // A read (`K_READ`) or return (`K_RETURN`) of the last waiting operand at `node`.
+    pub fn use_stmt(&mut self, m: &mut mir.Mir, kind: u8, node: u32) {
+        let o = self.take_pending(m, 1);
+        if self.cur == NONE { return; }
+        let s = self.stm.add(kind, node, self.cur);
+        self.stm.opd_lo.as_mut_slice()[s] = o;
+        self.stm.opd_n.as_mut_slice()[s] = 1;
+    }
+
+    // A drop (`K_DROP`) of the place, or the storage end (`K_DEAD`) of the local, at `node`.
+    pub fn place_stmt(&mut self, kind: u8, node: u32, local: u32, plo: u32, pn: u32, ty: u32) {
+        if self.cur == NONE { return; }
+        let s = self.stm.add(kind, node, self.cur);
+        self.stm.local.as_mut_slice()[s] = local;
+        self.stm.plo.as_mut_slice()[s] = plo;
+        self.stm.pn.as_mut_slice()[s] = pn;
+        self.stm.ty.as_mut_slice()[s] = ty;
+    }
+
+    // ---------- locals ----------
+
+    // The type, role, and node of local l.
+    pub fn local_ty(&self, m: &mir.Mir, l: u32) -> u32 {
+        return m.l_ty.as_slice()[m.lo(self.body, mir.P_LOCAL) + l as usize];
+    }
+
+    pub fn local_role(&self, m: &mir.Mir, l: u32) -> u8 {
+        return m.l_role.as_slice()[m.lo(self.body, mir.P_LOCAL) + l as usize];
+    }
+
+    // Whether local l is a temporary as stage0 counts them: no binding names it.
+    pub fn is_temp(&self, m: &mir.Mir, l: u32) -> bool {
+        let r = self.local_role(m, l);
+        return r == mir.R_TEMP || r == mir.R_STATIC || r == mir.R_JOIN;
+    }
+
+    // A local that is no temporary: a param, a binding. Its id.
+    pub fn named_local(&mut self, m: &mut mir.Mir, ty: u32, role: u8, node: u32, flags: u16) -> u32 {
+        self.lent.push(false);
+        return m.local(ty, role, node, flags);
+    }
+
+    // A temporary of type ty made at row at (the row whose statement ends it), its node `node`
+    // (NONE: none). The innermost open statement must be the one the table gives the row.
+    pub fn temp(&mut self, x: &In, m: &mut mir.Mir, ty: u32, at: u32, node: u32) -> u32 {
+        let open = if self.os_node.len() == 0 then NONE else self.os_node.as_slice()[self.os_node.len() - 1];
+        let l = m.local(ty, mir.R_TEMP, node, 0);
+        let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
+        m.l_stmt.as_mut_slice()[row] = open;
+        if at != NONE {
+            m.l_end.as_mut_slice()[row] = x.st.bound_of(at);
+            if x.st.of.as_slice()[at as usize] != open { self.unknown(mir.Q_SELF_CHECK); }
+        }
+        self.lent.push(false);
+        self.made.push(l);
+        return l;
+    }
+
+    // The local of binding row b, made on first sight in the innermost scope.
+    pub fn binding_local(&mut self, x: &In, m: &mut mir.Mir, b: usize, matched: bool) -> u32 {
+        let c = x.fx.canon.as_slice()[b];
+        let bb = if c == NONE then b else c as usize;
+        let have = self.by_node.as_slice()[bb - self.lo];
+        if have != NONE { return have; }
+        let ty = x.loc[bb];
+        if ty == UNK || ty == ERR { self.unknown(mir.Q_TYPE); }
+        let mutable = consteval.tk(x.t, x.tree.tok.as_slice()[bb]) == terminals.T_KW_MUT;
+        let fl = (if mutable then mir.LF_MUT else 0u16) | (if matched then mir.LF_MATCHED else 0u16);
+        let l = self.named_local(m, ty, mir.R_BIND, bb as% u32, fl);
+        self.by_node.as_mut_slice()[bb - self.lo] = l;
+        self.sc_local.push(l);
+        return l;
+    }
+
+    // ---------- operands ----------
+
+    // The place as an operand at `node`: a move when it is consumed and its type is not Copy.
+    pub fn op_of_place(&mut self, x: &In, m: &mir.Mir, local: u32, plo: u32, pn: u32, ty: u32, node: u32, consume: bool) {
+        let by_value = consume && !self.is_copy(x, ty);
+        // a part of a value never moves on its own: the finding and its copy are `mb_place`'s
+        if by_value && (pn != 0 || self.local_role(m, local) == mir.R_STATIC || self.local_role(m, local) == mir.R_CAPTURE) { self.unknown(mir.Q_FINDING); }
+        self.pending(if by_value then mir.O_MOVE else mir.O_COPY, local, plo, pn, ty, node);
+    }
+
+    // The value on top of the value stack, taken off it, as a waiting operand at row n: by
+    // value (`consume`) or read. False, with no operand, for a value that never comes.
+    pub fn operand(&mut self, x: &In, m: &mir.Mir, n: usize, consume: bool) -> bool {
+        let i = self.v_tag.len() - 1;
+        let tag = self.v_tag.as_slice()[i];
+        let local = self.v_local.as_slice()[i];
+        let plo = self.v_plo.as_slice()[i];
+        let pn = self.v_pn.as_slice()[i];
+        let ty = self.v_ty.as_slice()[i];
+        self.pop_value();
+        if tag == V_NEVER { return false; }
+        if tag == V_CONST {
+            self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
+            return true;
+        }
+        self.op_of_place(x, m, local, plo, pn, ty, n as% u32, consume);
+        return true;
+    }
+
+    // The last waiting operand takes its value here: something is still evaluated before the
+    // statement that takes it. A place is copied or moved into a temporary of its node; a
+    // constant and a temporary are values already.
+    pub fn hold(&mut self, x: &In, m: &mut mir.Mir) {
+        let i = self.p_mode.len() - 1;
+        let mode = self.p_mode.as_slice()[i];
+        if mode == mir.O_CONST || self.cur == NONE { return; }
+        let moved = mode == mir.O_MOVE;
+        let local = self.p_local.as_slice()[i];
+        if self.is_temp(m, local) && (moved || self.p_pn.as_slice()[i] == 0) { return; }
+        let ty = self.p_ty.as_slice()[i];
+        let node = self.p_node.as_slice()[i];
+        let t = self.temp(x, m, ty, node, node);
+        let _ = self.assign(m, node, t, 0, 0, ty, true, mir.RV_USE, 1);
+        if moved && self.needs_drop(x, ty) { self.temps.push(t); }
+        self.op_of_place(x, m, t, 0, 0, ty, node, moved);
+    }
+
+    // A fresh temporary of type ty at row n takes `rv(the last k waiting operands)`; its value
+    // goes on the value stack (never, when the path is closed).
+    pub fn put_temp(&mut self, x: &In, m: &mut mir.Mir, rv: u8, k: usize, ty: u32, n: usize) -> u32 {
+        if self.cur == NONE {
+            self.drop_pending(k);
+            self.value(V_NEVER, 0, 0, 0, NONE);
+            return NONE;
+        }
+        if ty == NONE { self.internal(mir.I_UNTYPED); }
+        if ty == UNK || ty == ERR { self.unknown(mir.Q_TYPE); }
+        let t = self.temp(x, m, ty, n as% u32, n as% u32);
+        let s = self.assign(m, n as% u32, t, 0, 0, ty, true, rv, k);
+        if ty != NONE && self.needs_drop(x, ty) { self.temps.push(t); }
+        self.value(V_PLACE, t, 0, 0, ty);
+        return s;
+    }
+
+    // The value on top of the value stack as a place: a constant goes into a temporary of row
+    // n. False (the value taken off) when it never comes.
+    pub fn place_of(&mut self, x: &In, m: &mut mir.Mir, n: usize) -> bool {
+        let i = self.v_tag.len() - 1;
+        let tag = self.v_tag.as_slice()[i];
+        if tag == V_PLACE { return true; }
+        self.pop_value();
+        if tag == V_NEVER { return false; }
+        self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
+        let _ = self.put_temp(x, m, mir.RV_USE, 1, x.nty[n], n);
+        if self.v_tag.as_slice()[self.v_tag.len() - 1] == V_PLACE { return true; }
+        self.pop_value();
+        return false;
+    }
+
+    // The value on top of the value stack, taken off it, read where it is evaluated: a
+    // statement of its own at row n. False when it never comes.
+    pub fn read_here(&mut self, x: &In, m: &mut mir.Mir, n: usize) -> bool {
+        if !self.operand(x, m, n, false) { return false; }
+        if self.p_mode.as_slice()[self.p_mode.len() - 1] == mir.O_CONST {
+            self.drop_pending(1);
+        } else {
+            self.use_stmt(m, mir.K_READ, n as% u32);
+        }
+        return true;
+    }
+
+    // ---------- scopes, statements, exits ----------
+
+    pub fn push_scope(&mut self) {
+        self.sc_lo.push(self.sc_local.len() as% u32);
+    }
+
+    // Ends the innermost scope: its locals in reverse, each dropped and its storage ended.
+    pub fn pop_scope(&mut self, x: &In, m: &mut mir.Mir) {
+        let s = self.sc_lo.len() - 1;
+        let lo = self.sc_lo.as_slice()[s] as usize;
+        let mut i = self.sc_local.len();
+        while i > lo {
+            i = i - 1;
+            let l = self.sc_local.as_slice()[i];
+            self.end_local(x, m, l, true, mir.DP_END, NONE);
+        }
+        self.sc_local.truncate(lo);
+        self.sc_lo.truncate(s);
+    }
+
+    // The head of the drop of a value of type ty: (`H_*`, its decl or element count).
+    pub fn head(&self, x: &In, ty: u32) -> (u8, u32) {
+        if ty == NONE || ty == UNK || ty == ERR { return (mir.H_ANY, 0); }
+        let tab = &x.sg.cx.tab;
+        let tag = tab.tag_of(ty);
+        if tag == types.TK_ADT { return (mir.H_ADT, tab.a_of(ty)); }
+        if tag == types.TK_TUPLE { return (mir.H_TUPLE, tab.x(ty).len() as% u32); }
+        if tag == types.TK_ARRAY { return (mir.H_ARRAY, 0); }
+        return (mir.H_ANY, 0);
+    }
+
+    // The token range of the value of expression row n, through parentheses.
+    pub fn value_key(&self, x: &In, n: u32) -> (u32, u32) {
+        let mut r = n as usize;
+        loop {
+            let a = x.tree.tok.as_slice()[r];
+            if consteval.kind(x.tree, r) != K_PRIMARY || consteval.tk(x.t, a) != terminals.T_L_PAREN { break; }
+            if consteval.tk(x.t, x.mate[a as usize] - 1) == terminals.T_COMMA { break; }
+            let ks = x.tree.kids.row(r);
+            if ks.len() != 1 { break; }
+            r = self.base + ks[0] as usize;
+        }
+        return (x.tree.tok.as_slice()[r], x.tree.tok_end.as_slice()[r] - 1);
+    }
+
+    // The drop of the value in the place at schedule point (point, at), owner (owner, oa): its
+    // row, and the statement at `node`. No other code makes a drop. The row's holder is the
+    // owner key of the place's local: a temporary is named by its statement and the value it
+    // holds, any other local by its node. Whether the drop runs is the init dataflow's answer
+    // (`mir_init`), taken when the body is laid out.
+    pub fn drop_at(&mut self, x: &In, m: &mut mir.Mir, local: u32, plo: u32, pn: u32, ty: u32, point: u8, at: u32, owner: u8, oa: u32, node: u32) {
+        let (h, hx) = self.head(x, ty);
+        let row = m.lo(self.body, mir.P_LOCAL) + local as usize;
+        let mut hk = mir.DO_LOCAL;
+        let mut ha = m.l_node.as_slice()[row];
+        let mut k0 = NONE;
+        let mut k1 = NONE;
+        if self.is_temp(m, local) {
+            k0 = m.l_mfrom.as_slice()[row];
+            k1 = m.l_mto.as_slice()[row];
+            if k0 == NONE && ha != NONE {
+                let (kf, kt) = self.value_key(x, ha);
+                k0 = kf;
+                k1 = kt;
+            }
+            hk = mir.DO_TEMP;
+            ha = m.l_stmt.as_slice()[row];
+        }
+        let named = owner == mir.DO_LOCAL && hk == mir.DO_TEMP;
+        let d = if named then m.drop_row(point, at, hk, ha, k0, k1, h, hx) else m.drop_row(point, at, owner, oa, NONE, NONE, h, hx);
+        let r = m.lo(self.body, mir.P_DROP) + d as usize;
+        m.d_hk.as_mut_slice()[r] = hk;
+        m.d_ha.as_mut_slice()[r] = ha;
+        m.d_hf.as_mut_slice()[r] = k0;
+        m.d_ht.as_mut_slice()[r] = k1;
+        self.note_deep(x, m, ty);
+        if self.cur == NONE { return; }
+        self.place_stmt(mir.K_DROP, node, local, plo, pn, ty);
+        let last = self.stm.len() - 1;
+        self.stm.drow.as_mut_slice()[last] = d;
+    }
+
+    // A value of type ty is dropped: the type is listed when its drop reaches references.
+    pub fn note_deep(&mut self, x: &In, m: &mut mir.Mir, ty: u32) {
+        if self.bits(x, ty) & bkinds.B_DEEP == 0 { return; }
+        let dlo = m.lo(self.body, mir.P_DEEP);
+        let mut seen = false;
+        for i in dlo..m.deep.len() {
+            if m.deep.as_slice()[i] == ty { seen = true; }
+        }
+        if !seen { m.deep.push(ty); }
+    }
+
+    // The drop of local l at point (point, at) when its type has drop glue, and, `dead`, its
+    // storage end.
+    pub fn end_local(&mut self, x: &In, m: &mut mir.Mir, l: u32, dead: bool, point: u8, at: u32) {
+        if dead { self.chunk_write_back(m, l); }
+        let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
+        let ty = m.l_ty.as_slice()[row];
+        let node = m.l_node.as_slice()[row];
+        if ty != NONE && self.needs_drop(x, ty) { self.drop_at(x, m, l, 0, 0, ty, point, at, mir.DO_LOCAL, node, node); }
+        if dead { self.place_stmt(mir.K_DEAD, node, l, 0, 0, NONE); }
+    }
+
+    // Opens statement row s: the temporaries made from here on end with it. Its index among
+    // the open statements.
+    pub fn open_stmt(&mut self, x: &In, s: usize) -> u32 {
+        if x.st.bound.as_slice()[s] == stmts.B_NONE { self.unknown(mir.Q_SELF_CHECK); }
+        let i = self.os_node.len() as% u32;
+        self.os_node.push(s as% u32);
+        self.os_drops.push(self.temps.len() as% u32);
+        self.os_made.push(self.made.len() as% u32);
+        self.os_depth.push(self.sc_lo.len() as% u32);
+        return i;
+    }
+
+    fn close_stmts(&mut self, i: usize) {
+        self.os_node.truncate(i);
+        self.os_drops.truncate(i);
+        self.os_made.truncate(i);
+        self.os_depth.truncate(i);
+    }
+
+    // The end of open statement i: its temporaries with drop glue that still hold their value
+    // are dropped, the last made first; then every other one that was lent ends.
+    pub fn end_stmt_temps(&mut self, x: &In, m: &mut mir.Mir, i: u32) {
+        let mut d0 = self.os_drops.as_slice()[i as usize] as usize;
+        let mut m0 = self.os_made.as_slice()[i as usize] as usize;
+        if d0 > self.temps.len() { d0 = self.temps.len(); }
+        if m0 > self.made.len() { m0 = self.made.len(); }
+        self.close_stmts(i as usize);
+        self.end_temps(x, m, d0, self.temps.len(), m0, self.made.len(), true, mir.DP_END, NONE);
+        self.temps.truncate(d0);
+        self.made.truncate(m0);
+    }
+
+    // Forgets the temporaries of open statement i on a path that is closed.
+    pub fn forget_stmt_temps(&mut self, i: u32) {
+        let d0 = self.os_drops.as_slice()[i as usize] as usize;
+        let m0 = self.os_made.as_slice()[i as usize] as usize;
+        self.close_stmts(i as usize);
+        if d0 < self.temps.len() { self.temps.truncate(d0); }
+        if m0 < self.made.len() { self.made.truncate(m0); }
+    }
+
+    // The temporaries `temps[d0..d1]` dropped at (point, at), the last first, and, `dead`, the
+    // storage ends of those of `made[m0..m1]` that were lent and are not among them.
+    fn end_temps(&mut self, x: &In, m: &mut mir.Mir, d0: usize, d1: usize, m0: usize, m1: usize, dead: bool, point: u8, at: u32) {
+        if d0 > d1 || m0 > m1 || d1 > self.temps.len() || m1 > self.made.len() {
+            self.unknown(mir.Q_SELF_CHECK);
+            return;
+        }
+        let mut i = d1;
+        while i > d0 {
+            i = i - 1;
+            let t = self.temps.as_slice()[i];
+            self.end_local(x, m, t, dead, point, at);
+        }
+        if !dead { return; }
+        let mut j = m1;
+        while j > m0 {
+            j = j - 1;
+            let t = self.made.as_slice()[j];
+            if !self.lent.as_slice()[t as usize] { continue; }
+            let mut dropped = false;
+            for q in d0..d1 {
+                if self.temps.as_slice()[q] == t { dropped = true; }
+            }
+            if dropped { continue; }
+            let node = m.l_node.as_slice()[m.lo(self.body, mir.P_LOCAL) + t as usize];
+            self.place_stmt(mir.K_DEAD, node, t, 0, 0, NONE);
+        }
+    }
+
+    // The drops on an exit path at (point, at), without forgetting what is left: the open
+    // statements from index `first` and the scopes from depth `scopes`, innermost first, each
+    // scope after the statements opened inside it; then the temporaries from (drops, made) no
+    // statement left holds. A jump (`frame` false) ends all of it; a frame exit ends what lies
+    // inside the statements it leaves.
+    pub fn exit_path(&mut self, x: &In, m: &mut mir.Mir, scopes: usize, first: usize, drops: usize, made: usize, frame: bool, point: u8, at: u32) {
+        let mut i = self.os_node.len();
+        let f = if first < i then first else i;
+        let mut s = self.sc_lo.len();
+        while s > scopes {
+            s = s - 1;
+            while i > f && self.os_depth.as_slice()[i - 1] as usize > s {
+                i = i - 1;
+                self.exit_stmt(x, m, i, point, at);
+            }
+            self.exit_scope(x, m, s, !frame || i > f, point, at);
+        }
+        while i > f {
+            i = i - 1;
+            self.exit_stmt(x, m, i, point, at);
+        }
+        let d1 = if f < self.os_node.len() then self.os_drops.as_slice()[f] as usize else self.temps.len();
+        let m1 = if f < self.os_node.len() then self.os_made.as_slice()[f] as usize else self.made.len();
+        self.end_temps(x, m, drops, d1, made, m1, !frame, point, at);
+    }
+
+    // Open statement i is left by an exit: its own temporaries end.
+    fn exit_stmt(&mut self, x: &In, m: &mut mir.Mir, i: usize, point: u8, at: u32) {
+        let d0 = self.os_drops.as_slice()[i] as usize;
+        let m0 = self.os_made.as_slice()[i] as usize;
+        let last = i + 1 == self.os_node.len();
+        let d1 = if last then self.temps.len() else self.os_drops.as_slice()[i + 1] as usize;
+        let m1 = if last then self.made.len() else self.os_made.as_slice()[i + 1] as usize;
+        self.end_temps(x, m, d0, d1, m0, m1, true, point, at);
+    }
+
+    // The locals of scope s are dropped by an exit, in reverse; `dead`: their storage ends.
+    fn exit_scope(&mut self, x: &In, m: &mut mir.Mir, s: usize, dead: bool, point: u8, at: u32) {
+        self.exit_joins(m, s);
+        let lo = self.sc_lo.as_slice()[s] as usize;
+        let hi = if s + 1 < self.sc_lo.len() then self.sc_lo.as_slice()[s + 1] as usize else self.sc_local.len();
+        let mut i = hi;
+        while i > lo {
+            i = i - 1;
+            let l = self.sc_local.as_slice()[i];
+            self.end_local(x, m, l, dead, point, at);
+        }
+    }
+
+    // ---------- the walk ----------
+
+    // The form of statement row s.
+    pub fn enter_stmt(&mut self, x: &In, m: &mut mir.Mir, s: usize) {
+        let a = consteval.tk(x.t, x.tree.tok.as_slice()[s]);
+        let ks = x.tree.kids.row(s);
+        if a == terminals.T_KW_LET {
+            self.frame(F_LET, s);
+        } else if a == terminals.T_KW_IF {
+            if ks.len() > 0 { self.frame(F_IF, self.base + ks[0] as usize); }
+        } else if a == terminals.T_KW_WHILE {
+            if ks.len() > 1 { self.frame(F_WHILE, s); }
+        } else if a == terminals.T_KW_LOOP {
+            if ks.len() > 0 { self.frame(F_LOOP, s); }
+        } else if a == terminals.T_KW_FOR {
+            self.enter_for(x, m, s);
+        } else if a == terminals.T_KW_MATCH {
+            self.enter_match(x, m, s, false);
+        } else if a == terminals.T_KW_RETURN {
+            self.frame(F_RETURN, s);
+        } else if a == terminals.T_KW_BREAK || a == terminals.T_KW_CONTINUE {
+            self.break_continue(x, m, s, a == terminals.T_KW_BREAK);
+        } else if a == terminals.T_KW_SPAWN {
+            self.enter_spawn(x, m, s);
+        } else if a == terminals.T_KW_SCOPE {
+            self.enter_scope(x, m, s);
+        } else if a == terminals.T_KW_UNSAFE {
+            let b = consteval.child(x.tree, self.base, s, K_BLOCK);
+            if b != NONE { self.frame(F_BLOCK, b as usize); }
+        } else if a == terminals.T_KW_STRICT || a == terminals.T_KW_EMULATE || a == terminals.T_L_BRACE {
+            if ks.len() > 0 { self.frame(F_BLOCK, self.base + ks[0] as usize); }
+        } else if ks.len() > 0 {
+            self.frame(F_EXPR_STMT, self.base + ks[0] as usize);
+        }
+    }
+
+    // The form of expression row n: its frame, or its value at once.
+    pub fn enter_expr(&mut self, x: &In, m: &mut mir.Mir, n: usize) {
+        let k = consteval.kind(x.tree, n);
+        if k == K_IF_EXPR {
+            self.frame(F_IF_EXPR, n);
+        } else if k == K_MATCH {
+            self.enter_match(x, m, n, true);
+        } else if k == K_RANGE || k == K_CMP {
+            self.frame(F_PURE, n);
+        } else if k == K_OR || k == K_AND {
+            self.frame(F_LOGIC, n);
+        } else if k == K_BIT_OR || k == K_BIT_XOR || k == K_BIT_AND || k == K_SHIFT || k == K_ADD || k == K_MUL {
+            self.frame(F_BINARY, n);
+        } else if k == K_CAST {
+            self.frame(F_CAST, n);
+        } else if k == K_UNARY {
+            self.enter_unary(x, m, n);
+        } else if k == K_POSTFIX {
+            self.enter_chain(x, m, n);
+        } else if k == K_PRIMARY {
+            let a = consteval.tk(x.t, x.tree.tok.as_slice()[n]);
+            if a == terminals.T_IDENT || a == terminals.T_KW_SELF_TYPE {
+                self.enter_chain(x, m, n);
+            } else {
+                self.enter_primary(x, m, n);
+            }
+        } else {
+            self.unknown(mir.Q_FORM);
+        }
+    }
+
+    // Runs the frames until none is left or the body is unknown.
+    pub fn run(&mut self, x: &In, m: &mut mir.Mir) {
+        while self.f_op.len() > 0 && self.going() {
+            let top = self.f_op.len() - 1;
+            let op = self.f_op.as_slice()[top];
+            if op < F_PLACE {
+                self.core_frame(x, m, top, op);
+            } else if op < F_PAT {
+                self.place_frame(x, m, top, op);
+            } else if op < F_FOR {
+                self.pat_frame(x, m, top, op);
+            } else if op < F_CLOSURE {
+                self.for_frame(x, m, top, op);
+            } else if op < F_CONTRACT {
+                self.closure_frame(x, m, top, op);
+            } else if op < F_END {
+                self.contract_frame(x, m, top, op);
+            } else {
+                self.unknown(mir.Q_FORM);
+            }
+        }
+    }
+
+    // Scratch back to empty for the body of decl d: fn row g of item it (first row base).
+    pub fn reset(&mut self, x: &In, m: &mir.Mir, d: u32, it: u32, base: usize, g: usize) {
+        self.d = d;
+        self.it = it;
+        self.base = base;
+        self.g = g;
+        self.lo = g - x.tree.size.as_slice()[g] as usize;
+        self.env = x.bk.env.as_slice()[d as usize];
+        self.self_row = NONE;
+        self.body = m.bodies() - 1;
+        self.state = mir.S_OK;
+        self.why = 0;
+        while self.f_op.len() > 0 {
+            self.pop_frame();
+        }
+        while self.v_tag.len() > 0 {
+            self.pop_value();
+        }
+        self.drop_pending(self.p_mode.len());
+        self.k_term.clear();
+        self.k_s0.clear();
+        self.k_s1.clear();
+        self.k_wide.clear();
+        self.stm.truncate(0);
+        self.sc_lo.clear();
+        self.sc_local.clear();
+        self.lp_head.clear();
+        self.lp_exit.clear();
+        self.lp_scopes.clear();
+        self.lp_drops.clear();
+        self.lp_made.clear();
+        self.lp_open.clear();
+        self.temps.clear();
+        self.made.clear();
+        self.close_stmts(0);
+        self.lent.clear();
+        self.by_node.clear();
+        for _r in self.lo..g + 1 {
+            self.by_node.push(NONE);
+        }
+        self.depth = 0;
+        self.ps.reset();
+        self.fs.reset();
+        self.cur = self.new_block();
+    }
+
+    // The blocks of the built body, each with its statements in the order made.
+    pub fn lay_out(&mut self, m: &mut mir.Mir) {
+        let nb = self.k_term.len();
+        let ns = self.stm.len();
+        self.tmp.clear();
+        for _b in 0..nb + 1 {
+            self.tmp.push(0);
+        }
+        for s in 0..ns {
+            let b = self.stm.blk.as_slice()[s] as usize;
+            let c = self.tmp.as_slice()[b + 1] + 1;
+            self.tmp.as_mut_slice()[b + 1] = c;
+        }
+        for b in 0..nb {
+            let c = self.tmp.as_slice()[b] + self.tmp.as_slice()[b + 1];
+            self.tmp.as_mut_slice()[b + 1] = c;
+        }
+        // statement rows by block, each block's in the order made
+        let mut order = vec.Vec::<u32>.with_capacity(ns);
+        for _s in 0..ns {
+            order.push(0);
+        }
+        for s in 0..ns {
+            let b = self.stm.blk.as_slice()[s] as usize;
+            let at = self.tmp.as_slice()[b];
+            order.as_mut_slice()[at as usize] = s as% u32;
+            self.tmp.as_mut_slice()[b] = at + 1;
+        }
+        let mut next: usize = 0;
+        for b in 0..nb {
+            let end = self.tmp.as_slice()[b] as usize;
+            let s0 = self.k_s0.as_slice()[b];
+            let s1 = self.k_s1.as_slice()[b];
+            if s1 != NONE && s1 & WIDE != 0 {
+                let w = s0 as usize;
+                m.block(self.k_term.as_slice()[b], &self.k_wide.as_slice()[w..w + (s1 & ~WIDE) as usize], (end - next) as% u32);
+            } else {
+                let pair = [s0, s1];
+                let n = if s0 == NONE then 0usize else if s1 == NONE then 1usize else 2usize;
+                m.block(self.k_term.as_slice()[b], &pair[0..n], (end - next) as% u32);
+            }
+            while next < end {
+                m.stm.take(&self.stm, order.as_slice()[next] as usize);
+                next = next + 1;
+            }
+        }
+    }
+}
+
+// The MIR of every body the borrow checker builds a CFG for (`typeck.is_cfg_body`), in decl
+// order: built, or refused with its reason.
+pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool) -> mir.Mir {
+    let none = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    return build_src(sg, ds, nm, t, cut, tree, tc, st, cp, bk, x86, &none);
+}
+
+// `build` with the source bytes of the program (set).
+pub fn build_src(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool, set: &source.SourceSet) -> mir.Mir {
+    let mut bad = vec.Vec::<u32>.new();
+    for r in 0..sg.rows.len() {
+        let c = sg.rows.code.as_slice()[r];
+        if c == sigs.D_E0520 || c == sigs.D_E0521 { bad.push(sg.rows.item.as_slice()[r]); }
+    }
+    let perm = sort.sort_perm(bad.as_slice());
+    let mut bad_from = vec.Vec::<u32>.with_capacity(bad.len());
+    for k in 0..perm.len() {
+        bad_from.push(bad.as_slice()[perm.as_slice()[k] as usize]);
+    }
+    let x = In.{
+        tree: tree,
+        t: t,
+        mate: cut.mate.as_slice(),
+        ds: ds,
+        sg: sg,
+        nty: tc.nty.as_slice(),
+        loc: tc.loc.as_slice(),
+        fx: &tc.fx,
+        st: st,
+        cp: cp,
+        bk: bk,
+        tq: &tc.tq,
+        nm: nm,
+        bad_from: bad_from.as_slice(),
+        q_size: intern.find_str(&nm.tab, mem.str_bytes("size_of")),
+        q_align: intern.find_str(&nm.tab, mem.str_bytes("align_of")),
+        q_drop: intern.find_str(&nm.tab, mem.str_bytes("needs_drop")),
+        q_some: intern.find_str(&nm.tab, mem.str_bytes("Some")),
+        set: set,
+        file: cut.file.as_slice(),
+    };
+    let mut m = mir.new(ds.decls());
+    let mut b = builder();
+    for d in 0..ds.decls() {
+        if !typeck.is_cfg_body(sg, ds, tree, d, x86) { continue; }
+        let it = ds.item.as_slice()[d];
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let g = base + ds.node.as_slice()[d] as usize;
+        let _ = m.begin(d as% u32, NONE, NONE, g as% u32);
+        let fl = tc.fx.body.as_slice()[d];
+        if fl & tc_facts.B_CHECKED == 0 {
+            m.refuse(mir.S_UNKNOWN, mir.Q_NOT_CHECKED);
+            continue;
+        }
+        if fl & tc_facts.B_ERROR != 0 {
+            m.refuse(mir.S_ERROR, 0);
+            continue;
+        }
+        if fl & tc_facts.B_UNKNOWN != 0 {
+            m.refuse(mir.S_UNKNOWN, mir.Q_TYPE);
+            continue;
+        }
+        if bk.env.as_slice()[d] == NONE {
+            m.refuse(mir.S_UNKNOWN, mir.Q_KIND);
+            continue;
+        }
+        b.reset(&x, &m, d as% u32, it, base, g);
+        b.build_fn(&x, &mut m, g);
+    }
+    return m;
+}

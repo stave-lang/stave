@@ -1,28 +1,983 @@
-// `mir` (contracts/stage-gates.md): one section per body the borrow checker builds a CFG for, by
-// decl D. stage1 builds no CFG yet, so each section is its header alone with the state `?`
-// (unknown), `body d<D> I N ?`: I the item, N its `FnDecl` node. A `?` section stands for the
-// body's closure and `spawn` bodies too, so they have none of their own. stage0 never prints `?`;
-// the gate counts these sections instead of comparing them.
+// `mir` (contracts/stage-gates.md): one section per body of the MIR (`mir`), in body order: the
+// header `body d<D>[.<k>] I N STATE`, and for a built body its types, locals, loans, blocks with
+// their statements, loops, drops, and deep types. A body not built yet has the state `?` and no
+// lines (it stands for its closure and `spawn` bodies too); stage0 never prints `?`.
+//
+// Every number in a section is the rank of a key the section's own text fixes, never the
+// order the builder made things in:
+// - blocks: the preorder of a depth-first walk from the entry that takes the successors in
+//   order; then the blocks it does not reach, by further walks, each from the block with the
+//   least key (its statement nodes, then its successors' numbers) among those left that no
+//   block left leads to (among all left, when only cycles are left);
+// - locals: the params by index, the captures by binding node, then every other local in the
+//   order the block lines first name it; a local no line names is not printed;
+// - loans: in the order the block lines first name them, each followed by the local of its
+//   place and the loan it reborrows whole;
+// - types: the canonical key order among the types the section names and their components.
 import ast;
 import decls;
+import dump;
+import items;
+import lex;
+import mir;
 import sigs;
+import tc_rows;
 import text;
-import typeck;
-import std.mem;
+import ir.bytes;
+import ir.types;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.debug;
 import std.vec;
 
-pub fn mir_txt(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x86: bool) -> vec.Vec<u8> {
-    let n = ds.decls();
+const NONE: u32 = mir.NONE;
+
+// The end of a `for` iterator's temporary, beside the statement kinds of `stmts`.
+pub const END_LOOP: u8 = 8;
+
+// The numbers of one body's rows, and the scratch that makes them.
+struct Num {
+    // per block: its number (NONE: none yet), and the blocks by number
+    block: vec.Vec<u32>,
+    blocks: vec.Vec<u32>,
+    // once the entry's walk leaves blocks: per block the edges into it from the blocks it
+    // leaves (0: a root), the time of its newest heap entries; the predecessors among those of
+    // block x at `pred[plo[x]..plo[x + 1]]`; the heaps of the roots and of all blocks left
+    npred: vec.Vec<u32>,
+    stamp: vec.Vec<u32>,
+    plo: vec.Vec<u32>,
+    pred: vec.Vec<u32>,
+    roots: vec.Vec<u64>,
+    left: vec.Vec<u64>,
+    local: vec.Vec<u32>,
+    locals: vec.Vec<u32>,
+    loan: vec.Vec<u32>,
+    loans: vec.Vec<u32>,
+    // per type of the table: its line in the body's type table (NONE: none); the body's types
+    // by line; every type's rank in the canonical order of the whole table
+    ty: vec.Vec<u32>,
+    tys: vec.Vec<u32>,
+    rank: vec.Vec<u32>,
+    // the types of the places that print one
+    place_tys: vec.Vec<u32>,
+    stack: vec.Vec<u32>,
+    kids: vec.Vec<u32>,
+    keys: vec.Vec<u64>,
+    ids: vec.Vec<u32>,
+    // the body's first row in each pool; its item's first node row, its file's first token
+    l0: usize,
+    j0: usize,
+    k0: usize,
+    u0: usize,
+    s0: usize,
+    o0: usize,
+    n0: usize,
+    w0: usize,
+    base: u32,
+    tok0: u32,
+}
+
+fn is_ty(t: u32) -> bool {
+    return t != NONE && t != types.ERR && t != tc_rows.UNK;
+}
+
+impl Num {
+    // The pools of body b (its item's first node row base, its file's first token tok0), no
+    // row numbered.
+    fn begin(&mut self, m: &mir.Mir, b: usize, base: u32, tok0: u32) {
+        self.l0 = m.lo(b, mir.P_LOCAL);
+        self.j0 = m.lo(b, mir.P_PROJ);
+        self.k0 = m.lo(b, mir.P_BLOCK);
+        self.u0 = m.lo(b, mir.P_SUCC);
+        self.s0 = m.lo(b, mir.P_STMT);
+        self.o0 = m.lo(b, mir.P_OPND);
+        self.n0 = m.lo(b, mir.P_LOAN);
+        self.w0 = m.lo(b, mir.P_WORD);
+        self.base = base;
+        self.tok0 = tok0;
+        self.block.clear();
+        self.blocks.clear();
+        for _x in self.k0..m.hi(b, mir.P_BLOCK) {
+            self.block.push(NONE);
+        }
+        self.local.clear();
+        self.locals.clear();
+        for _x in self.l0..m.hi(b, mir.P_LOCAL) {
+            self.local.push(NONE);
+        }
+        self.loan.clear();
+        self.loans.clear();
+        for _x in self.n0..m.hi(b, mir.P_LOAN) {
+            self.loan.push(NONE);
+        }
+        self.place_tys.clear();
+    }
+
+    // Numbers the blocks not numbered yet that a walk from block `first` reaches, in preorder,
+    // the successors in order.
+    fn walk(&mut self, m: &mir.Mir, first: u32) {
+        self.stack.clear();
+        self.stack.push(first);
+        while self.stack.len() > 0 {
+            let x = self.stack.as_slice()[self.stack.len() - 1] as usize;
+            self.stack.truncate(self.stack.len() - 1);
+            if self.block.as_slice()[x] != NONE { continue; }
+            self.block.as_mut_slice()[x] = self.blocks.len() as% u32;
+            self.blocks.push(x as% u32);
+            let u = self.u0 + m.b_succ.as_slice()[self.k0 + x] as usize;
+            let mut j = m.b_nsucc.as_slice()[self.k0 + x] as usize;
+            while j > 0 {
+                j = j - 1;
+                self.stack.push(m.succ.as_slice()[u + j]);
+            }
+        }
+    }
+
+    // Block x's number as it was at time `at` (when `at` blocks had numbers): NONE if it had none.
+    fn num_at(&self, x: u32, at: u32) -> u32 {
+        let n = self.block.as_slice()[x as usize];
+        return if n < at then n else NONE;
+    }
+
+    // Block x's key at time xt against block y's at time yt: the statement nodes, then the
+    // successors' numbers, each as a list (a prefix first; no node and no number after every
+    // number).
+    fn key_cmp(&self, m: &mir.Mir, x: usize, xt: u32, y: usize, yt: u32) -> i32 {
+        let sx = self.s0 + m.b_stm.as_slice()[self.k0 + x] as usize;
+        let sy = self.s0 + m.b_stm.as_slice()[self.k0 + y] as usize;
+        let nx = m.b_nstm.as_slice()[self.k0 + x] as usize;
+        let ny = m.b_nstm.as_slice()[self.k0 + y] as usize;
+        let mut i: usize = 0;
+        while i < nx && i < ny {
+            let a = m.stm.node.as_slice()[sx + i];
+            let c = m.stm.node.as_slice()[sy + i];
+            if a != c { return if a < c then -1i32 else 1i32; }
+            i = i + 1;
+        }
+        if nx != ny { return if nx < ny then -1i32 else 1i32; }
+        let ux = self.u0 + m.b_succ.as_slice()[self.k0 + x] as usize;
+        let uy = self.u0 + m.b_succ.as_slice()[self.k0 + y] as usize;
+        let cx = m.b_nsucc.as_slice()[self.k0 + x] as usize;
+        let cy = m.b_nsucc.as_slice()[self.k0 + y] as usize;
+        i = 0;
+        while i < cx && i < cy {
+            let a = self.num_at(m.succ.as_slice()[ux + i], xt);
+            let c = self.num_at(m.succ.as_slice()[uy + i], yt);
+            if a != c { return if a < c then -1i32 else 1i32; }
+            i = i + 1;
+        }
+        if cx != cy { return if cx < cy then -1i32 else 1i32; }
+        return 0;
+    }
+
+    // A heap entry is (time << 32 | block): the block's key at that time. Entry e first: the
+    // lesser key, of equal keys the builder's first block.
+    fn before(&self, m: &mir.Mir, e: u64, f: u64) -> bool {
+        let x = (e & 0xffff_ffff) as% u32;
+        let y = (f & 0xffff_ffff) as% u32;
+        let c = self.key_cmp(m, x as usize, (e >> 32) as% u32, y as usize, (f >> 32) as% u32);
+        return c < 0 || (c == 0 && x < y);
+    }
+
+    // The roots' heap (r) or the heap of all blocks left.
+    fn heap_len(&self, r: bool) -> usize {
+        return if r then self.roots.len() else self.left.len();
+    }
+
+    fn heap_at(&self, r: bool, i: usize) -> u64 {
+        return if r then self.roots.as_slice()[i] else self.left.as_slice()[i];
+    }
+
+    fn heap_set(&mut self, r: bool, i: usize, e: u64) {
+        if r {
+            self.roots.as_mut_slice()[i] = e;
+        } else {
+            self.left.as_mut_slice()[i] = e;
+        }
+    }
+
+    fn heap_push(&mut self, m: &mir.Mir, r: bool, e: u64) {
+        if r { self.roots.push(e); } else { self.left.push(e); }
+        let mut i = self.heap_len(r) - 1;
+        while i > 0 {
+            let p = (i - 1) / 2;
+            let q = self.heap_at(r, p);
+            if !self.before(m, e, q) { break; }
+            self.heap_set(r, i, q);
+            i = p;
+        }
+        self.heap_set(r, i, e);
+    }
+
+    // The block of the least current entry of heap r (its block has no number and no newer
+    // entry), the entries before it dropped; NONE when none is left.
+    fn heap_pop(&mut self, m: &mir.Mir, r: bool) -> u32 {
+        while self.heap_len(r) > 0 {
+            let top = self.heap_at(r, 0);
+            let n = self.heap_len(r) - 1;
+            let e = self.heap_at(r, n);
+            if r { self.roots.truncate(n); } else { self.left.truncate(n); }
+            if n > 0 {
+                let mut i: usize = 0;
+                while 2 * i + 1 < n {
+                    let mut c = 2 * i + 1;
+                    if c + 1 < n && self.before(m, self.heap_at(r, c + 1), self.heap_at(r, c)) { c = c + 1; }
+                    let ce = self.heap_at(r, c);
+                    if !self.before(m, ce, e) { break; }
+                    self.heap_set(r, i, ce);
+                    i = c;
+                }
+                self.heap_set(r, i, e);
+            }
+            let x = (top & 0xffff_ffff) as% u32;
+            if self.block.as_slice()[x as usize] == NONE && self.stamp.as_slice()[x as usize] == (top >> 32) as% u32 { return x; }
+        }
+        return NONE;
+    }
+
+    // Block x's key from now on, in the heap of the blocks left and, when no block left leads
+    // to it, in the roots' heap; once per time.
+    fn enqueue(&mut self, m: &mir.Mir, x: u32) {
+        let at = self.blocks.len() as% u32;
+        if self.stamp.as_slice()[x as usize] == at { return; }
+        self.stamp.as_mut_slice()[x as usize] = at;
+        let e = ((at as u64) << 32) | (x as u64);
+        self.heap_push(m, false, e);
+        if self.npred.as_slice()[x as usize] == 0 { self.heap_push(m, true, e); }
+    }
+
+    // A walk numbers every block it reaches, so no walk reaches a root (no block left leads to
+    // it) but its own, and no block becomes one: the roots are those the entry's walk leaves.
+    // A block's key changes only when a successor of it is numbered, and then it gets a new
+    // entry: each heap's least current entry is the least key the rule asks for.
+    fn number_blocks(&mut self, m: &mir.Mir) {
+        let nb = self.block.len();
+        if nb == 0 { return; }
+        self.walk(m, 0);
+        if self.blocks.len() == nb { return; }
+        self.npred.clear();
+        self.stamp.clear();
+        self.plo.clear();
+        for _x in 0..nb {
+            self.npred.push(0);
+            self.stamp.push(NONE);
+            self.plo.push(0);
+        }
+        self.plo.push(0);
+        for x in 0..nb {
+            if self.block.as_slice()[x] != NONE { continue; }
+            let u = self.u0 + m.b_succ.as_slice()[self.k0 + x] as usize;
+            for j in 0..m.b_nsucc.as_slice()[self.k0 + x] as usize {
+                let s = m.succ.as_slice()[u + j] as usize;
+                let c = self.npred.as_slice()[s] + 1;
+                self.npred.as_mut_slice()[s] = c;
+            }
+        }
+        // the predecessor lists: plo[x] counts down from the end of x's run to its start
+        let mut at: u32 = 0;
+        for x in 0..nb {
+            at = at + self.npred.as_slice()[x];
+            self.plo.as_mut_slice()[x] = at;
+        }
+        self.plo.as_mut_slice()[nb] = at;
+        self.pred.clear();
+        for _x in 0..at {
+            self.pred.push(0);
+        }
+        for x in 0..nb {
+            if self.block.as_slice()[x] != NONE { continue; }
+            let u = self.u0 + m.b_succ.as_slice()[self.k0 + x] as usize;
+            for j in 0..m.b_nsucc.as_slice()[self.k0 + x] as usize {
+                let s = m.succ.as_slice()[u + j] as usize;
+                let p = self.plo.as_slice()[s] - 1;
+                self.plo.as_mut_slice()[s] = p;
+                self.pred.as_mut_slice()[p as usize] = x as% u32;
+            }
+        }
+        self.roots.clear();
+        self.left.clear();
+        for x in 0..nb {
+            if self.block.as_slice()[x] == NONE { self.enqueue(m, x as% u32); }
+        }
+        while self.blocks.len() < nb {
+            let mut first = self.heap_pop(m, true);
+            if first == NONE { first = self.heap_pop(m, false); }
+            let done = self.blocks.len();
+            self.walk(m, first);
+            for j in done..self.blocks.len() {
+                let y = self.blocks.as_slice()[j] as usize;
+                let lo = self.plo.as_slice()[y] as usize;
+                let hi = self.plo.as_slice()[y + 1] as usize;
+                for i in lo..hi {
+                    let p = self.pred.as_slice()[i];
+                    if self.block.as_slice()[p as usize] == NONE { self.enqueue(m, p); }
+                }
+            }
+        }
+    }
+
+    fn name_local(&mut self, l: u32) {
+        if self.local.as_slice()[l as usize] != NONE { return; }
+        self.local.as_mut_slice()[l as usize] = self.locals.len() as% u32;
+        self.locals.push(l);
+    }
+
+    // Whether the place prints its type: a projection, or a type other than its local's.
+    fn shows_ty(&self, m: &mir.Mir, local: u32, pn: u32, ty: u32) -> bool {
+        return pn != 0 || m.l_ty.as_slice()[self.l0 + local as usize] != ty;
+    }
+
+    fn name_place(&mut self, m: &mir.Mir, local: u32, pn: u32, ty: u32) {
+        self.name_local(local);
+        if self.shows_ty(m, local, pn, ty) { self.place_tys.push(ty); }
+    }
+
+    // Loan l, the local of its place, and the loans it reborrows whole.
+    fn name_loan(&mut self, m: &mir.Mir, l: u32) {
+        let mut x = l;
+        while x != NONE && self.loan.as_slice()[x as usize] == NONE {
+            self.loan.as_mut_slice()[x as usize] = self.loans.len() as% u32;
+            self.loans.push(x);
+            let r = self.n0 + x as usize;
+            self.name_place(m, m.n_local.as_slice()[r], m.n_pn.as_slice()[r], m.n_ty.as_slice()[r]);
+            x = m.n_whole.as_slice()[r];
+        }
+    }
+
+    // The place of operand row o (no constant).
+    fn name_op(&mut self, m: &mir.Mir, o: usize) {
+        if m.o_mode.as_slice()[o] == mir.O_CONST { return; }
+        self.name_place(m, m.o_local.as_slice()[o], m.o_pn.as_slice()[o], m.o_ty.as_slice()[o]);
+    }
+
+    // What statement row s names, in the order its line shows it.
+    fn name_stmt(&mut self, m: &mir.Mir, s: usize) {
+        let k = m.stm.kind.as_slice()[s];
+        let local = m.stm.local.as_slice()[s];
+        let o = self.o0 + m.stm.opd_lo.as_slice()[s] as usize;
+        if k == mir.K_ASSIGN {
+            self.name_place(m, local, m.stm.pn.as_slice()[s], m.stm.ty.as_slice()[s]);
+            let rv = m.stm.rv.as_slice()[s];
+            if rv == mir.RV_REF || rv == mir.RV_REF_MUT {
+                // the borrowed place whatever its operand row's mode, as the line prints it
+                self.name_place(m, m.o_local.as_slice()[o], m.o_pn.as_slice()[o], m.o_ty.as_slice()[o]);
+                self.name_loan(m, m.stm.loan.as_slice()[s]);
+            } else {
+                for j in 0..m.stm.opd_n.as_slice()[s] as usize {
+                    self.name_op(m, o + j);
+                }
+            }
+        } else if k == mir.K_ACTIVATE {
+            self.name_local(local);
+            self.name_loan(m, m.stm.loan.as_slice()[s]);
+            self.name_loan(m, m.stm.x.as_slice()[s]);
+        } else if k == mir.K_READ || k == mir.K_RETURN {
+            self.name_op(m, o);
+        } else if k == mir.K_DROP {
+            self.name_place(m, local, m.stm.pn.as_slice()[s], m.stm.ty.as_slice()[s]);
+        } else if k == mir.K_DEAD {
+            self.name_local(local);
+        } else {
+            debug.assert(false, "a statement kind the printer does not know");
+        }
+    }
+
+    // Numbers the locals and loans of the body.
+    fn number_rows(&mut self, m: &mir.Mir) {
+        self.keys.clear();
+        self.ids.clear();
+        for l in 0..self.local.len() {
+            let role = m.l_role.as_slice()[self.l0 + l];
+            if role == mir.R_PARAM {
+                self.keys.push(search.pair(0, m.l_param.as_slice()[self.l0 + l]));
+                self.ids.push(l as% u32);
+            } else if role == mir.R_CAPTURE {
+                self.keys.push(search.pair(1, m.l_node.as_slice()[self.l0 + l]));
+                self.ids.push(l as% u32);
+            }
+        }
+        let perm = sort.sort_perm(self.keys.as_slice());
+        for j in 0..perm.len() {
+            self.name_local(self.ids.as_slice()[perm.as_slice()[j] as usize]);
+        }
+        for j in 0..self.blocks.len() {
+            let x = self.k0 + self.blocks.as_slice()[j] as usize;
+            let s = self.s0 + m.b_stm.as_slice()[x] as usize;
+            for i in 0..m.b_nstm.as_slice()[x] as usize {
+                self.name_stmt(m, s + i);
+            }
+        }
+    }
+
+    // The body's type table: what its local lines, places, and deep line name, with the
+    // components of their keys, in the canonical order.
+    fn number_types(&mut self, m: &mir.Mir, tab: &types.Table, b: usize) {
+        self.stack.clear();
+        for j in 0..self.locals.len() {
+            self.stack.push(m.l_ty.as_slice()[self.l0 + self.locals.as_slice()[j] as usize]);
+        }
+        for i in m.lo(b, mir.P_DEEP)..m.hi(b, mir.P_DEEP) {
+            self.stack.push(m.deep.as_slice()[i]);
+        }
+        self.stack.extend_from_slice(self.place_tys.as_slice());
+        self.tys.clear();
+        self.keys.clear();
+        while self.stack.len() > 0 {
+            let t = self.stack.as_slice()[self.stack.len() - 1];
+            self.stack.truncate(self.stack.len() - 1);
+            if !is_ty(t) || self.ty.as_slice()[t as usize] != NONE { continue; }
+            self.ty.as_mut_slice()[t as usize] = 0;
+            self.tys.push(t);
+            self.keys.push(self.rank.as_slice()[t as usize] as u64);
+            tab.kids(t, &mut self.kids);
+            self.stack.extend_from_slice(self.kids.as_slice());
+        }
+        let perm = sort.sort_perm(self.keys.as_slice());
+        self.ids.clear();
+        for j in 0..perm.len() {
+            let t = self.tys.as_slice()[perm.as_slice()[j] as usize];
+            self.ids.push(t);
+            self.ty.as_mut_slice()[t as usize] = j as% u32;
+        }
+        self.tys.clear();
+        self.tys.extend_from_slice(self.ids.as_slice());
+    }
+
+    // Takes the body's types out of the table numbers again.
+    fn end(&mut self) {
+        for j in 0..self.tys.len() {
+            self.ty.as_mut_slice()[self.tys.as_slice()[j] as usize] = NONE;
+        }
+    }
+
+    // A node as its item's N, a token as its file's index; `-` for none.
+    fn put_node(&self, buf: &mut vec.Vec<u8>, n: u32) {
+        if n == NONE {
+            buf.push(45);
+        } else {
+            bytes.push_u32(buf, n - self.base);
+        }
+    }
+
+    fn put_tok(&self, buf: &mut vec.Vec<u8>, t: u32) {
+        if t == NONE {
+            buf.push(45);
+        } else {
+            bytes.push_u32(buf, t - self.tok0);
+        }
+    }
+
+    // A type as its line in the body's table; `-` for none, the error type, and a type the
+    // table lacks.
+    fn put_ty(&self, buf: &mut vec.Vec<u8>, t: u32) {
+        let j = if is_ty(t) then self.ty.as_slice()[t as usize] else NONE;
+        if j == NONE {
+            buf.push(45);
+        } else {
+            buf.push(116);
+            bytes.push_u32(buf, j);
+        }
+    }
+
+    // A place; its local as `l?` while no line names it.
+    fn put_place(&self, buf: &mut vec.Vec<u8>, m: &mir.Mir, local: u32, plo: u32, pn: u32, ty: u32) {
+        buf.push(108);
+        let n = self.local.as_slice()[local as usize];
+        if n == NONE {
+            buf.push(63);
+        } else {
+            bytes.push_u32(buf, n);
+        }
+        for j in 0..pn as usize {
+            let r = self.j0 + plo as usize + j;
+            let k = m.j_kind.as_slice()[r];
+            if k == mir.PJ_DEREF {
+                bytes.push_str(buf, ".*");
+            } else if k == mir.PJ_DEREF_MUT {
+                bytes.push_str(buf, ".*m");
+            } else if k == mir.PJ_DEREF_RAW {
+                bytes.push_str(buf, ".*r");
+            } else if k == mir.PJ_FIELD {
+                bytes.push_str(buf, ".f");
+                bytes.push_u32(buf, m.j_a.as_slice()[r]);
+            } else if k == mir.PJ_ENUM_FIELD {
+                bytes.push_str(buf, ".v");
+                bytes.push_u32(buf, m.j_a.as_slice()[r]);
+                buf.push(58);
+                bytes.push_u32(buf, m.j_b.as_slice()[r]);
+            } else if k == mir.PJ_INDEX {
+                bytes.push_str(buf, ".[]");
+            } else if k == mir.PJ_COLUMN {
+                bytes.push_str(buf, ".c");
+                bytes.push_u32(buf, m.j_a.as_slice()[r]);
+            } else if k == mir.PJ_ELEMS {
+                bytes.push_str(buf, ".e");
+            } else {
+                debug.assert(false, "a projection the printer does not know");
+            }
+        }
+        if self.shows_ty(m, local, pn, ty) {
+            buf.push(58);
+            self.put_ty(buf, ty);
+        }
+    }
+
+    fn put_op(&self, buf: &mut vec.Vec<u8>, m: &mir.Mir, o: usize) {
+        let mode = m.o_mode.as_slice()[o];
+        if mode == mir.O_CONST {
+            bytes.push_str(buf, "const ");
+        } else {
+            debug.assert(mode == mir.O_COPY || mode == mir.O_MOVE, "an operand mode the printer does not know");
+            bytes.push_str(buf, if mode == mir.O_COPY then "copy " else "move ");
+            self.put_place(buf, m, m.o_local.as_slice()[o], m.o_plo.as_slice()[o], m.o_pn.as_slice()[o], m.o_ty.as_slice()[o]);
+            buf.push(32);
+        }
+        self.put_node(buf, m.o_node.as_slice()[o]);
+    }
+
+    fn put_ops(&self, buf: &mut vec.Vec<u8>, m: &mir.Mir, o: usize, n: usize) {
+        buf.push(91);
+        for j in 0..n {
+            if j > 0 { bytes.push_str(buf, ", "); }
+            self.put_op(buf, m, o + j);
+        }
+        buf.push(93);
+    }
+
+    // The token, flows, and stores of the call at statement row s.
+    fn put_call(&self, buf: &mut vec.Vec<u8>, m: &mir.Mir, s: usize) {
+        bytes.push_str(buf, " tok ");
+        self.put_tok(buf, m.stm.x.as_slice()[s]);
+        bytes.push_str(buf, " flows ");
+        let fl = m.stm.flags.as_slice()[s];
+        let w = self.w0 + m.stm.w_lo.as_slice()[s] as usize;
+        let nf = m.stm.nf.as_slice()[s] as usize;
+        if fl & mir.SF_ALL != 0 {
+            bytes.push_str(buf, "all");
+        } else if fl & mir.SF_NAMED != 0 {
+            buf.push(91);
+            for j in 0..nf {
+                if j > 0 { bytes.push_str(buf, ", "); }
+                let v = m.words.as_slice()[w + j];
+                if v & 1 != 0 { bytes.push_str(buf, "copy "); }
+                bytes.push_u32(buf, v >> 1);
+            }
+            buf.push(93);
+        } else {
+            buf.push(45);
+        }
+        bytes.push_str(buf, " stores[");
+        for j in 0..m.stm.ns.as_slice()[s] as usize {
+            if j > 0 { bytes.push_str(buf, ", "); }
+            let tv = m.words.as_slice()[w + nf + 2 * j];
+            let sv = m.words.as_slice()[w + nf + 2 * j + 1];
+            bytes.push_u32(buf, tv >> 1);
+            buf.push(60);
+            if sv & 1 != 0 { bytes.push_str(buf, "copy "); }
+            bytes.push_u32(buf, sv >> 1);
+            if tv & 1 != 0 { bytes.push_str(buf, " view"); }
+        }
+        buf.push(93);
+    }
+
+    // The line of statement row s.
+    fn put_stmt(&self, buf: &mut vec.Vec<u8>, m: &mir.Mir, s: usize) {
+        bytes.push_str(buf, "  ");
+        self.put_node(buf, m.stm.node.as_slice()[s]);
+        let k = m.stm.kind.as_slice()[s];
+        let local = m.stm.local.as_slice()[s];
+        let o = self.o0 + m.stm.opd_lo.as_slice()[s] as usize;
+        let n = m.stm.opd_n.as_slice()[s] as usize;
+        if k == mir.K_ASSIGN {
+            bytes.push_str(buf, " assign ");
+            self.put_place(buf, m, local, m.stm.plo.as_slice()[s], m.stm.pn.as_slice()[s], m.stm.ty.as_slice()[s]);
+            bytes.push_str(buf, if m.stm.flags.as_slice()[s] & mir.SF_INIT != 0 then " init " else " set ");
+            let rv = m.stm.rv.as_slice()[s];
+            if rv == mir.RV_USE {
+                bytes.push_str(buf, "use ");
+                self.put_op(buf, m, o);
+            } else if rv == mir.RV_REF || rv == mir.RV_REF_MUT {
+                bytes.push_str(buf, if rv == mir.RV_REF then "ref " else "ref-mut ");
+                self.put_place(buf, m, m.o_local.as_slice()[o], m.o_plo.as_slice()[o], m.o_pn.as_slice()[o], m.o_ty.as_slice()[o]);
+                bytes.push_str(buf, " L");
+                bytes.push_u32(buf, self.loan.as_slice()[m.stm.loan.as_slice()[s] as usize]);
+            } else if rv == mir.RV_AGG {
+                bytes.push_str(buf, "agg");
+                self.put_ops(buf, m, o, n);
+            } else if rv == mir.RV_PURE {
+                bytes.push_str(buf, "pure");
+                self.put_ops(buf, m, o, n);
+            } else if rv == mir.RV_CALL {
+                bytes.push_str(buf, "call");
+                self.put_ops(buf, m, o, n);
+                self.put_call(buf, m, s);
+            } else {
+                debug.assert(false, "an rvalue the printer does not know");
+            }
+        } else if k == mir.K_ACTIVATE {
+            bytes.push_str(buf, " activate l");
+            bytes.push_u32(buf, self.local.as_slice()[local as usize]);
+            bytes.push_str(buf, " L");
+            bytes.push_u32(buf, self.loan.as_slice()[m.stm.loan.as_slice()[s] as usize]);
+            bytes.push_str(buf, " L");
+            bytes.push_u32(buf, self.loan.as_slice()[m.stm.x.as_slice()[s] as usize]);
+        } else if k == mir.K_READ || k == mir.K_RETURN {
+            bytes.push_str(buf, if k == mir.K_READ then " read " else " return ");
+            self.put_op(buf, m, o);
+        } else if k == mir.K_DROP {
+            bytes.push_str(buf, " drop ");
+            self.put_place(buf, m, local, m.stm.plo.as_slice()[s], m.stm.pn.as_slice()[s], m.stm.ty.as_slice()[s]);
+        } else if k == mir.K_DEAD {
+            bytes.push_str(buf, " dead l");
+            bytes.push_u32(buf, self.local.as_slice()[local as usize]);
+        } else {
+            debug.assert(false, "a statement kind the printer does not know");
+        }
+        buf.push(10);
+    }
+
+    // The line of local l, numbered j.
+    fn put_local(&self, buf: &mut vec.Vec<u8>, m: &mir.Mir, j: usize, l: u32) {
+        let r = self.l0 + l as usize;
+        bytes.push_str(buf, "local l");
+        bytes.push_u32(buf, j as% u32);
+        buf.push(32);
+        let role = m.l_role.as_slice()[r];
+        if role == mir.R_PARAM {
+            bytes.push_str(buf, "param");
+            bytes.push_u32(buf, m.l_param.as_slice()[r]);
+        } else {
+            let names = ["param", "capture", "bind", "temp", "env", "join", "static", "result", "anon"];
+            bytes.push_str(buf, names[role as usize]);
+        }
+        buf.push(32);
+        self.put_node(buf, m.l_node.as_slice()[r]);
+        buf.push(32);
+        self.put_ty(buf, m.l_ty.as_slice()[r]);
+        if role == mir.R_TEMP || role == mir.R_STATIC || role == mir.R_JOIN {
+            buf.push(32);
+            self.put_node(buf, m.l_stmt.as_slice()[r]);
+            let ends = [" -", " stmt", " cond", " guard", " branch", " arm", " clause", " old", " loop"];
+            bytes.push_str(buf, ends[m.l_end.as_slice()[r] as usize]);
+            buf.push(32);
+            if m.l_mfrom.as_slice()[r] == NONE && m.l_mto.as_slice()[r] == NONE {
+                buf.push(45);
+            } else {
+                self.put_tok(buf, m.l_mfrom.as_slice()[r]);
+                buf.push(58);
+                self.put_tok(buf, m.l_mto.as_slice()[r]);
+            }
+        } else {
+            bytes.push_str(buf, " - - -");
+        }
+        let fl = m.l_flags.as_slice()[r];
+        let flags = ["mut", "capture-mut", "guard", "matched", "static-root"];
+        let mut any = false;
+        for f in 0..flags.len() {
+            if fl & (1u16 << (f as% u16)) == 0 { continue; }
+            buf.push(if any then 44u8 else 32u8);
+            bytes.push_str(buf, flags[f]);
+            any = true;
+        }
+        if !any { bytes.push_str(buf, " -"); }
+        buf.push(10);
+    }
+}
+
+// Drop rows a and b by (point, owner, head), each form by its place in the contract's list,
+// then by its numbers (none after every number).
+fn drop_cmp(m: &mir.Mir, a: usize, b: usize) -> i32 {
+    if m.d_point.as_slice()[a] != m.d_point.as_slice()[b] { return if m.d_point.as_slice()[a] < m.d_point.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_at.as_slice()[a] != m.d_at.as_slice()[b] { return if m.d_at.as_slice()[a] < m.d_at.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_owner.as_slice()[a] != m.d_owner.as_slice()[b] { return if m.d_owner.as_slice()[a] < m.d_owner.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_oa.as_slice()[a] != m.d_oa.as_slice()[b] { return if m.d_oa.as_slice()[a] < m.d_oa.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_from.as_slice()[a] != m.d_from.as_slice()[b] { return if m.d_from.as_slice()[a] < m.d_from.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_to.as_slice()[a] != m.d_to.as_slice()[b] { return if m.d_to.as_slice()[a] < m.d_to.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_head.as_slice()[a] != m.d_head.as_slice()[b] { return if m.d_head.as_slice()[a] < m.d_head.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_hx.as_slice()[a] != m.d_hx.as_slice()[b] { return if m.d_hx.as_slice()[a] < m.d_hx.as_slice()[b] then -1i32 else 1i32; }
+    return 0;
+}
+
+// A drop owner: ` local N`, ` temp S A:B`, ` part i`, ` old`.
+fn put_owner(buf: &mut vec.Vec<u8>, nu: &Num, o: u8, oa: u32, mfrom: u32, mto: u32) {
+    if o == mir.DO_LOCAL {
+        bytes.push_str(buf, " local ");
+        nu.put_node(buf, oa);
+    } else if o == mir.DO_TEMP {
+        bytes.push_str(buf, " temp ");
+        nu.put_node(buf, oa);
+        buf.push(32);
+        nu.put_tok(buf, mfrom);
+        buf.push(58);
+        nu.put_tok(buf, mto);
+    } else if o == mir.DO_PART {
+        bytes.push_str(buf, " part ");
+        bytes.push_u32(buf, oa);
+    } else if o == mir.DO_OLD {
+        bytes.push_str(buf, " old");
+    } else {
+        debug.assert(false, "a drop owner the printer does not know");
+    }
+}
+
+// The `drop` lines of body b: its rows sorted, each once, with the init dataflow's answer.
+fn put_drops(buf: &mut vec.Vec<u8>, nu: &Num, m: &mir.Mir, b: usize) {
+    let d0 = m.lo(b, mir.P_DROP);
+    let order = text.sorted(m.hi(b, mir.P_DROP) - d0, fn(p: u32, q: u32) -> bool {
+        return drop_cmp(m, d0 + p as usize, d0 + q as usize) < 0;
+    });
+    for j in 0..order.len() {
+        let r = d0 + order.as_slice()[j] as usize;
+        if j > 0 && drop_cmp(m, d0 + order.as_slice()[j - 1] as usize, r) == 0 { continue; }
+        let points = ["drop end", "drop return ", "drop try ", "drop jump ", "drop bind ", "drop assign "];
+        let p = m.d_point.as_slice()[r];
+        bytes.push_str(buf, points[p as usize]);
+        if p == mir.DP_BIND || p == mir.DP_ASSIGN {
+            nu.put_node(buf, m.d_at.as_slice()[r]);
+        } else if p != mir.DP_END {
+            nu.put_tok(buf, m.d_at.as_slice()[r]);
+        }
+        put_owner(buf, nu, m.d_owner.as_slice()[r], m.d_oa.as_slice()[r], m.d_from.as_slice()[r], m.d_to.as_slice()[r]);
+        let h = m.d_head.as_slice()[r];
+        if h == mir.H_ADT {
+            bytes.push_str(buf, " d");
+            bytes.push_u32(buf, m.d_hx.as_slice()[r]);
+        } else if h == mir.H_TUPLE {
+            bytes.push_str(buf, " tuple");
+            bytes.push_u32(buf, m.d_hx.as_slice()[r]);
+        } else if h == mir.H_ARRAY || h == mir.H_ANY {
+            bytes.push_str(buf, if h == mir.H_ARRAY then " array" else " any");
+        } else {
+            debug.assert(false, "a drop head the printer does not know");
+        }
+        let runs = [" ?", " always", " never", " flag", " -"];
+        let rn = m.d_runs.as_slice()[r];
+        bytes.push_str(buf, runs[rn as usize]);
+        let due = m.d_flags.as_slice()[r] & mir.DF_DUE != 0;
+        let answered = rn == mir.RUNS_ALWAYS || rn == mir.RUNS_NEVER || rn == mir.RUNS_FLAG;
+        if rn == mir.RUNS_UNREACHED && due { bytes.push_str(buf, " due"); }
+        if answered && !due { bytes.push_str(buf, " undue"); }
+        // the holder, when it is not the row's owner
+        let hk = m.d_hk.as_slice()[r];
+        if answered && hk != mir.DO_NONE && (hk != m.d_owner.as_slice()[r] || m.d_ha.as_slice()[r] != m.d_oa.as_slice()[r] || m.d_hf.as_slice()[r] != m.d_from.as_slice()[r] || m.d_ht.as_slice()[r] != m.d_to.as_slice()[r]) {
+            bytes.push_str(buf, " holder");
+            put_owner(buf, nu, hk, m.d_ha.as_slice()[r], m.d_hf.as_slice()[r], m.d_ht.as_slice()[r]);
+        }
+        buf.push(10);
+    }
+}
+
+// The lines of built body b after its header.
+fn section(buf: &mut vec.Vec<u8>, nu: &mut Num, m: &mir.Mir, tab: &types.Table, b: usize) {
+    nu.number_blocks(m);
+    nu.number_rows(m);
+    nu.number_types(m, tab, b);
+    let nt = nu.tys.len() as% u32;
+    for j in 0..nu.tys.len() {
+        buf.push(116);
+        bytes.push_u32(buf, j as% u32);
+        buf.push(32);
+        dump.key_text(buf, tab, nu.tys.as_slice()[j], nu.ty.as_slice(), nt);
+        buf.push(10);
+    }
+    for j in 0..nu.locals.len() {
+        nu.put_local(buf, m, j, nu.locals.as_slice()[j]);
+    }
+    for j in 0..nu.loans.len() {
+        let r = nu.n0 + nu.loans.as_slice()[j] as usize;
+        bytes.push_str(buf, "loan L");
+        bytes.push_u32(buf, j as% u32);
+        buf.push(32);
+        nu.put_node(buf, m.n_node.as_slice()[r]);
+        buf.push(32);
+        nu.put_place(buf, m, m.n_local.as_slice()[r], m.n_plo.as_slice()[r], m.n_pn.as_slice()[r], m.n_ty.as_slice()[r]);
+        let w = m.n_whole.as_slice()[r];
+        if w == NONE {
+            bytes.push_str(buf, " -");
+        } else {
+            bytes.push_str(buf, " L");
+            bytes.push_u32(buf, nu.loan.as_slice()[w as usize]);
+        }
+        let fl = m.n_flags.as_slice()[r];
+        let flags = ["mut", "reserved", "capture", "cast", "resolved"];
+        let mut any = false;
+        for f in 0..flags.len() {
+            if fl & (1u8 << (f as% u8)) == 0 { continue; }
+            buf.push(if any then 44u8 else 32u8);
+            bytes.push_str(buf, flags[f]);
+            any = true;
+        }
+        if !any { bytes.push_str(buf, " -"); }
+        buf.push(10);
+    }
+    for j in 0..nu.blocks.len() {
+        let x = nu.k0 + nu.blocks.as_slice()[j] as usize;
+        bytes.push_str(buf, "block b");
+        bytes.push_u32(buf, j as% u32);
+        let terms = [" unreachable", " goto", " branch", " return"];
+        bytes.push_str(buf, terms[m.b_term.as_slice()[x] as usize]);
+        let u = nu.u0 + m.b_succ.as_slice()[x] as usize;
+        for i in 0..m.b_nsucc.as_slice()[x] as usize {
+            bytes.push_str(buf, " b");
+            bytes.push_u32(buf, nu.block.as_slice()[m.succ.as_slice()[u + i] as usize]);
+        }
+        buf.push(10);
+        let s = nu.s0 + m.b_stm.as_slice()[x] as usize;
+        for i in 0..m.b_nstm.as_slice()[x] as usize {
+            nu.put_stmt(buf, m, s + i);
+        }
+    }
+    // loops by (head, exit); the blocks of each sorted
+    let p0 = m.lo(b, mir.P_LOOP);
+    let mut keys = vec.Vec::<u64>.new();
+    for r in p0..m.hi(b, mir.P_LOOP) {
+        keys.push(search.pair(nu.block.as_slice()[m.lp_head.as_slice()[r] as usize], nu.block.as_slice()[m.lp_exit.as_slice()[r] as usize]));
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut inside = vec.Vec::<u32>.new();
+    for j in 0..perm.len() {
+        let r = p0 + perm.as_slice()[j] as usize;
+        let exit = m.lp_exit.as_slice()[r];
+        inside.clear();
+        for x in m.lp_head.as_slice()[r]..m.lp_end.as_slice()[r] {
+            if x != exit { inside.push(nu.block.as_slice()[x as usize]); }
+        }
+        let ip = sort.sort_perm(inside.as_slice());
+        bytes.push_str(buf, "loop b");
+        bytes.push_u32(buf, nu.block.as_slice()[m.lp_head.as_slice()[r] as usize]);
+        bytes.push_str(buf, " b");
+        bytes.push_u32(buf, nu.block.as_slice()[exit as usize]);
+        bytes.push_str(buf, " [");
+        for i in 0..ip.len() {
+            if i > 0 { buf.push(32); }
+            buf.push(98);
+            bytes.push_u32(buf, inside.as_slice()[ip.as_slice()[i] as usize]);
+        }
+        bytes.push_str(buf, "]\n");
+    }
+    put_drops(buf, nu, m, b);
+    // the deep types by their line, one off the table (`-`) after every line
+    inside.clear();
+    for i in m.lo(b, mir.P_DEEP)..m.hi(b, mir.P_DEEP) {
+        let t = m.deep.as_slice()[i];
+        inside.push(if is_ty(t) then nu.ty.as_slice()[t as usize] else NONE);
+    }
+    if inside.len() > 0 {
+        let ip = sort.sort_perm(inside.as_slice());
+        bytes.push_str(buf, "deep");
+        for i in 0..ip.len() {
+            let j = inside.as_slice()[ip.as_slice()[i] as usize];
+            if j == NONE {
+                bytes.push_str(buf, " -");
+            } else {
+                bytes.push_str(buf, " t");
+                bytes.push_u32(buf, j);
+            }
+        }
+        buf.push(10);
+    }
+    nu.end();
+}
+
+// The text of unsupported reason w (`mir.U_*`) and of internal reason w (`mir.I_*`), stage0's.
+// A code without a text is the builder's bug: no header is made up for it.
+fn refusal(state: u8, w: u8) -> &str {
+    if state == mir.S_UNSUPPORTED {
+        if w == mir.U_EXPR_DEEP { return "expression nesting too deep"; }
+        if w == mir.U_PAT_DEEP { return "pattern nesting too deep"; }
+        if w == mir.U_NESTED { return "nested body"; }
+    } else if state == mir.S_INTERNAL {
+        if w == mir.I_UNTYPED { return "a value without a type"; }
+        if w == mir.I_STMT { return "a statement the temporaries table does not name"; }
+        if w == mir.I_TEMP { return "a temporary outside the statement that ends it"; }
+        if w == mir.I_EXIT { return "an exit's temporaries outside the marks of its statements"; }
+    }
+    debug.assert(false, "a refusal code with no reason text");
+    return "";
+}
+
+// The scratch of the numbers, for the types of table tab.
+fn numbers(tab: &types.Table) -> Num {
+    let all = col.iota(tab.len());
+    let (rank, _) = tab.rank(all.as_slice());
+    return Num.{
+        block: vec.Vec::<u32>.new(),
+        blocks: vec.Vec::<u32>.new(),
+        npred: vec.Vec::<u32>.new(),
+        stamp: vec.Vec::<u32>.new(),
+        plo: vec.Vec::<u32>.new(),
+        pred: vec.Vec::<u32>.new(),
+        roots: vec.Vec::<u64>.new(),
+        left: vec.Vec::<u64>.new(),
+        local: vec.Vec::<u32>.new(),
+        locals: vec.Vec::<u32>.new(),
+        loan: vec.Vec::<u32>.new(),
+        loans: vec.Vec::<u32>.new(),
+        ty: col.filled(tab.len(), NONE),
+        tys: vec.Vec::<u32>.new(),
+        rank: rank,
+        place_tys: vec.Vec::<u32>.new(),
+        stack: vec.Vec::<u32>.new(),
+        kids: vec.Vec::<u32>.new(),
+        keys: vec.Vec::<u64>.new(),
+        ids: vec.Vec::<u32>.new(),
+        l0: 0,
+        j0: 0,
+        k0: 0,
+        u0: 0,
+        s0: 0,
+        o0: 0,
+        n0: 0,
+        w0: 0,
+        base: 0,
+        tok0: 0,
+    };
+}
+
+// Place (local, plo, pn, ty) of body b as a line prints it before any row of the body is
+// numbered.
+pub fn place_txt(m: &mir.Mir, tab: &types.Table, b: usize, local: u32, plo: u32, pn: u32, ty: u32) -> vec.Vec<u8> {
+    let mut nu = numbers(tab);
+    nu.begin(m, b, 0, 0);
     let mut buf = vec.Vec::<u8>.new();
-    for d in 0..n {
-        if !typeck.is_cfg_body(sg, ds, tree, d, x86) { continue; }
-        buf.extend_from_slice(mem.str_bytes("body d"));
-        text.push_u32(&mut buf, d as% u32);
+    nu.put_place(&mut buf, m, local, plo, pn, ty);
+    return buf;
+}
+
+pub fn mir_txt(m: &mir.Mir, sg: &sigs.Sigs, ds: &decls.Decls, cut: &items.Items, t: &lex.Tokens, tree: &ast.Ast) -> vec.Vec<u8> {
+    let tab = &sg.cx.tab;
+    let mut nu = numbers(tab);
+    let mut buf = vec.Vec::<u8>.new();
+    for b in 0..m.bodies() {
+        let d = m.decl.as_slice()[b] as usize;
+        let it = ds.item.as_slice()[d] as usize;
+        let base = tree.item_node.as_slice()[it];
+        bytes.push_str(&mut buf, "body d");
+        bytes.push_u32(&mut buf, d as% u32);
+        if m.k.as_slice()[b] != NONE {
+            buf.push(46);
+            bytes.push_u32(&mut buf, m.k.as_slice()[b]);
+        }
         buf.push(32);
-        text.push_u32(&mut buf, ds.item.as_slice()[d]);
+        bytes.push_u32(&mut buf, it as% u32);
         buf.push(32);
-        text.push_u32(&mut buf, ds.node.as_slice()[d]);
-        buf.extend_from_slice(mem.str_bytes(" ?\n"));
+        bytes.push_u32(&mut buf, m.node.as_slice()[b] - base);
+        let state = m.state.as_slice()[b];
+        if state == mir.S_OK {
+            bytes.push_str(&mut buf, " ok\n");
+            nu.begin(m, b, base, t.file_tok.as_slice()[cut.file.as_slice()[it] as usize]);
+            section(&mut buf, &mut nu, m, tab, b);
+        } else if state == mir.S_ERROR {
+            bytes.push_str(&mut buf, " error\n");
+        } else if state == mir.S_UNKNOWN {
+            bytes.push_str(&mut buf, " ?\n");
+        } else {
+            bytes.push_str(&mut buf, if state == mir.S_INTERNAL then " internal \"" else " unsupported \"");
+            // `refusal` rejects a state of any other kind
+            bytes.push_str(&mut buf, refusal(state, m.why.as_slice()[b]));
+            bytes.push_str(&mut buf, "\"\n");
+        }
     }
     return buf;
 }

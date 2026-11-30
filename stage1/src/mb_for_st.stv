@@ -1,0 +1,21 @@
+// The scratch of the `for` loops of the MIR builder (`mb_for`), one body at a time.
+import std.vec;
+
+pub struct ForSt {
+    // the words of the open `for` frames, `mb_for.FW` per frame
+    pub w: vec.Vec<u32>,
+    // the block locals of reference chunk bindings, `mb_for.CB` words each: the local, the
+    // chunk's place (local, plo, pn, ty), 1 for a `&mut` binding, the loop's source row
+    pub chunks: vec.Vec<u32>,
+}
+
+pub fn new() -> ForSt {
+    return ForSt.{ w: vec.Vec::<u32>.new(), chunks: vec.Vec::<u32>.new() };
+}
+
+impl ForSt {
+    pub fn reset(&mut self) {
+        self.w.clear();
+        self.chunks.clear();
+    }
+}

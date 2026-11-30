@@ -1,0 +1,644 @@
+// Init dataflow (mir/init): per MIR body, which locals hold a value where, and from that
+// whether each scheduled drop runs, which locals have a drop flag, and which uses come after a
+// move. The rules are stage0's (`decide_drops` of its `cfg`, the moved marks of its `loans` and
+// `check`); the answer is written once, into the drop rows and the local flags, and every later
+// pass reads it there.
+//
+// Atoms are the locals the pass follows: the root of a `drop` whose place goes through no
+// dereference (an owner), and the local of every `move` operand. Per atom three bits, forward:
+// - may-init and may-uninit (must-init is not may-uninit). At the entry a param or capture is
+//   init, every other local uninit. An `assign` inits the local its target is rooted at (a
+//   write of a part, or through it, too). A `move` of the whole local, a `drop` of the whole
+//   local, and `dead` uninit it. A part moved out leaves the local as it is.
+// - may-moved. A `move` operand marks its local, of a part too; an `assign` to the whole local
+//   and `dead` unmark it.
+// Operands act before the target, in order; a `ref` has none. A join is the union of each bit.
+//
+// The answer is the least solution: computed in rounds over the reached blocks in a given order,
+// a block visited when it was never visited or a predecessor's end state grew its entry, until
+// a round changes nothing. Every step only adds to an entry row, so the answer is the same for
+// every order. A row costs ceil(atoms / 64) words; three per block, sized from the body.
+//
+// A `drop` of a place without a dereference in a reached block is answered from the bits of
+// its root just before it: must-init `RUNS_ALWAYS`, not may-init `RUNS_NEVER`, else
+// `RUNS_FLAG`. The drop rows of one point and owner are one scheduled drop: its answer is the
+// statements' common answer, `RUNS_FLAG` when they differ, `RUNS_UNREACHED` when none answers;
+// it is due (`DF_DUE`) when a statement that decides it is in a reached block; its holder is
+// that of the answering statements (they must agree). A local some `RUNS_FLAG` drop is rooted
+// at has a flag (`LF_FLAG`). The `drop` of the value a whole-local assignment replaces is
+// removed when its answer is `RUNS_NEVER`: the builder makes every such drop, and this pass
+// deletes the ones that never run (`decide`, called once per body when it is laid out).
+//
+// A use after a move (`moved_uses`): a statement's access of a place whose local is marked
+// moved there, or was moved by an earlier operand of the same statement. Accesses, in order:
+// each operand that is no constant, the place a `ref` borrows, the place of an activated
+// reservation, and, after the operands of an assignment that is no first value, its target
+// unless that is the whole local. `drop` and `dead` access nothing here.
+import mir;
+import mir_set;
+import text;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.debug;
+import std.vec;
+
+pub const NONE: u32 = mir_set.NONE;
+
+const MAY: u32 = 0;
+const NOT: u32 = 1;
+const MOVED: u32 = 2;
+
+// The statement, operand, projection, and loan columns of one body, each from the body's first
+// row, and per block its first statement and statement count.
+pub view struct Cols {
+    kind: &[u8],
+    flags: &[u8],
+    local: &[u32],
+    plo: &[u32],
+    pn: &[u32],
+    rv: &[u8],
+    opd_lo: &[u32],
+    opd_n: &[u32],
+    loan: &[u32],
+    drow: &[u32],
+    o_mode: &[u8],
+    o_local: &[u32],
+    o_pn: &[u32],
+    j_kind: &[u8],
+    n_local: &[u32],
+    first: &[u32],
+    count: &[u32],
+}
+
+pub fn cols(m: &mir.Mir, b: usize) -> Cols from m {
+    let s0 = m.lo(b, mir.P_STMT);
+    let s1 = m.hi(b, mir.P_STMT);
+    let o0 = m.lo(b, mir.P_OPND);
+    let o1 = m.hi(b, mir.P_OPND);
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let k1 = m.hi(b, mir.P_BLOCK);
+    return Cols.{
+        kind: &m.stm.kind.as_slice()[s0..s1],
+        flags: &m.stm.flags.as_slice()[s0..s1],
+        local: &m.stm.local.as_slice()[s0..s1],
+        plo: &m.stm.plo.as_slice()[s0..s1],
+        pn: &m.stm.pn.as_slice()[s0..s1],
+        rv: &m.stm.rv.as_slice()[s0..s1],
+        opd_lo: &m.stm.opd_lo.as_slice()[s0..s1],
+        opd_n: &m.stm.opd_n.as_slice()[s0..s1],
+        loan: &m.stm.loan.as_slice()[s0..s1],
+        drow: &m.stm.drow.as_slice()[s0..s1],
+        o_mode: &m.o_mode.as_slice()[o0..o1],
+        o_local: &m.o_local.as_slice()[o0..o1],
+        o_pn: &m.o_pn.as_slice()[o0..o1],
+        j_kind: &m.j_kind.as_slice()[m.lo(b, mir.P_PROJ)..m.hi(b, mir.P_PROJ)],
+        n_local: &m.n_local.as_slice()[m.lo(b, mir.P_LOAN)..m.hi(b, mir.P_LOAN)],
+        first: &m.b_stm.as_slice()[k0..k1],
+        count: &m.b_nstm.as_slice()[k0..k1],
+    };
+}
+
+// Whether the place of statement s goes through a dereference.
+fn behind(c: &Cols, s: usize) -> bool {
+    let j0 = c.plo[s] as usize;
+    for j in j0..j0 + c.pn[s] as usize {
+        if c.j_kind[j] <= mir.PJ_DEREF_RAW { return true; }
+    }
+    return false;
+}
+
+// Whether statement s has operands that take a value: every `read`, `return`, and `assign` but
+// a `ref`, whose operand is the place borrowed.
+fn takes(c: &Cols, s: usize) -> bool {
+    let k = c.kind[s];
+    if k == mir.K_READ || k == mir.K_RETURN { return true; }
+    return k == mir.K_ASSIGN && c.rv[s] != mir.RV_REF && c.rv[s] != mir.RV_REF_MUT;
+}
+
+// The atoms of one body.
+pub struct Atoms {
+    // per local: its atom (NONE: none)
+    pub of: vec.Vec<u32>,
+    // per atom: its local, ascending
+    pub local: vec.Vec<u32>,
+}
+
+// The atoms of body b; none when a statement is of a kind or an rvalue this pass does not
+// know: the body is not analysed.
+pub fn atoms_of(m: &mir.Mir, b: usize) -> Option<Atoms> {
+    let c = cols(m, b);
+    let nl = m.hi(b, mir.P_LOCAL) - m.lo(b, mir.P_LOCAL);
+    let mut of = col.filled(nl, NONE);
+    let os = of.as_mut_slice();
+    for s in 0..c.kind.len() {
+        let k = c.kind[s];
+        if k > mir.K_RETURN { return Option.None; }
+        if k == mir.K_ASSIGN && (c.rv[s] == mir.RV_NONE || c.rv[s] > mir.RV_CALL) { return Option.None; }
+        if k == mir.K_DROP && !behind(&c, s) { os[c.local[s] as usize] = 0; }
+        if !takes(&c, s) { continue; }
+        let o0 = c.opd_lo[s] as usize;
+        for o in o0..o0 + c.opd_n[s] as usize {
+            if c.o_mode[o] == mir.O_MOVE { os[c.o_local[o] as usize] = 0; }
+        }
+    }
+    let mut local = vec.Vec::<u32>.new();
+    for l in 0..nl {
+        if os[l] == NONE { continue; }
+        os[l] = col.ids(local.len());
+        local.push(l as% u32);
+    }
+    return Option.Some(Atoms.{ of: of, local: local });
+}
+
+// The solved dataflow of one body: row 1 + 3 * x + k holds, for the entry of block x, the atoms
+// that are may-init (k = 0), may-uninit (1), may-moved (2); the last three rows are scratch. No
+// row of a block the entry does not reach has a member.
+pub struct Sol {
+    pub rows: mir_set.Rows,
+    pub rounds: u32,
+    pub visits: u32,
+}
+
+impl Sol {
+    pub fn may(&self, x: u32, a: u32) -> bool {
+        return self.rows.has(1 + 3 * x + MAY, a);
+    }
+
+    pub fn must(&self, x: u32, a: u32) -> bool {
+        return !self.rows.has(1 + 3 * x + NOT, a);
+    }
+
+    pub fn moved(&self, x: u32, a: u32) -> bool {
+        return self.rows.has(1 + 3 * x + MOVED, a);
+    }
+
+    // Whether o holds the same entry rows.
+    pub fn same(&self, o: &Sol) -> bool {
+        let n = self.rows.len();
+        if n != o.rows.len() || self.rows.atoms() != o.rows.atoms() { return false; }
+        if self.rows.atoms() == 0 { return true; }
+        for r in 1..n - 3 {
+            if !self.rows.row(r as% u32).eq(o.rows.row(r as% u32)) { return false; }
+        }
+        return true;
+    }
+}
+
+fn uninit(rows: &mut mir_set.Rows, r: u32, a: u32) {
+    let _ = rows.remove(r + MAY, a);
+    let _ = rows.insert(r + NOT, a);
+}
+
+// Applies statement s to the state in rows r, r + 1, r + 2.
+fn step(c: &Cols, at: &[u32], rows: &mut mir_set.Rows, r: u32, s: usize) {
+    let k = c.kind[s];
+    if takes(c, s) {
+        let o0 = c.opd_lo[s] as usize;
+        for o in o0..o0 + c.opd_n[s] as usize {
+            if c.o_mode[o] != mir.O_MOVE { continue; }
+            let a = at[c.o_local[o] as usize];
+            let _ = rows.insert(r + MOVED, a);
+            if c.o_pn[o] == 0 { uninit(rows, r, a); }
+        }
+    }
+    if k != mir.K_ASSIGN && k != mir.K_DROP && k != mir.K_DEAD { return; }
+    let a = at[c.local[s] as usize];
+    if a == NONE { return; }
+    if k == mir.K_ASSIGN {
+        let _ = rows.insert(r + MAY, a);
+        let _ = rows.remove(r + NOT, a);
+        if c.pn[s] == 0 { let _ = rows.remove(r + MOVED, a); }
+    } else if k == mir.K_DEAD {
+        uninit(rows, r, a);
+        let _ = rows.remove(r + MOVED, a);
+    } else if c.pn[s] == 0 {
+        uninit(rows, r, a);
+    }
+}
+
+// The dataflow of body b with CFG c and atoms at, in rounds over `order`, which must hold every
+// reached block once (else `Assert`).
+pub fn solve(m: &mir.Mir, b: usize, c: &mir_set.Cfg, at: &Atoms, order: &[u32]) -> Sol {
+    let cs = cols(m, b);
+    let nb = c.blocks();
+    let na = at.local.len();
+    debug.assert(order.len() == c.order.len(), "mir_init: the order is not the reached blocks");
+    let mut dirty = col.filled(nb, false);
+    let dv = dirty.as_mut_slice();
+    for i in 0..order.len() {
+        let x = order[i] as usize;
+        debug.assert(x < nb && c.reached(order[i]) && !dv[x], "mir_init: the order is not the reached blocks");
+        dv[x] = true;
+    }
+    let mut rows = mir_set.rows(na);
+    for _i in 0..3 * nb + 3 {
+        let _ = rows.add();
+    }
+    let mut sol = Sol.{ rows: rows, rounds: 0, visits: 0 };
+    if na == 0 || nb == 0 { return sol; }
+    let l0 = m.lo(b, mir.P_LOCAL);
+    for a in 0..na {
+        let role = m.l_role.as_slice()[l0 + at.local.as_slice()[a] as usize];
+        let held = role == mir.R_PARAM || role == mir.R_CAPTURE;
+        let _ = sol.rows.insert(1 + (if held then MAY else NOT), a as% u32);
+    }
+    let tmp = col.ids(1 + 3 * nb);
+    let mut left = order.len();
+    while left > 0 {
+        sol.rounds = sol.rounds + 1;
+        for i in 0..order.len() {
+            let x = order[i];
+            if !dv[x as usize] { continue; }
+            dv[x as usize] = false;
+            left = left - 1;
+            sol.visits = sol.visits + 1;
+            for k in 0u32..3u32 {
+                sol.rows.copy_row(tmp + k, 1 + 3 * x + k);
+            }
+            let s0 = cs.first[x as usize] as usize;
+            for s in s0..s0 + cs.count[x as usize] as usize {
+                step(&cs, at.of.as_slice(), &mut sol.rows, tmp, s);
+            }
+            let ss = c.succs(x);
+            for j in 0..ss.len() {
+                let t = ss[j];
+                let mut grew = false;
+                for k in 0u32..3u32 {
+                    if sol.rows.union_into(1 + 3 * t + k, tmp + k) { grew = true; }
+                }
+                if !grew || dv[t as usize] { continue; }
+                dv[t as usize] = true;
+                left = left + 1;
+            }
+        }
+    }
+    return sol;
+}
+
+// (may-init, must-init) as an answer.
+pub fn runs_of(may: bool, must: bool) -> u8 {
+    if must { return mir.RUNS_ALWAYS; }
+    return if may then mir.RUNS_FLAG else mir.RUNS_NEVER;
+}
+
+// Per statement of body b (from its first): the answer of a `drop` of a place without a
+// dereference in a reached block, from the state just before it; `RUNS_UNKNOWN` for every
+// other statement.
+pub fn answers(m: &mir.Mir, b: usize, c: &mir_set.Cfg, at: &Atoms, sol: &mut Sol) -> vec.Vec<u8> {
+    let cs = cols(m, b);
+    let nb = c.blocks();
+    let mut out = col.filled(cs.kind.len(), mir.RUNS_UNKNOWN);
+    if at.local.len() == 0 { return out; }
+    let ov = out.as_mut_slice();
+    let av = at.of.as_slice();
+    let tmp = col.ids(1 + 3 * nb);
+    for x in 0..nb {
+        if !c.reached(x as% u32) { continue; }
+        for k in 0u32..3u32 {
+            sol.rows.copy_row(tmp + k, 1 + 3 * (x as% u32) + k);
+        }
+        let s0 = cs.first[x] as usize;
+        for s in s0..s0 + cs.count[x] as usize {
+            if cs.kind[s] == mir.K_DROP && !behind(&cs, s) {
+                let a = av[cs.local[s] as usize];
+                ov[s] = runs_of(sol.rows.has(tmp + MAY, a), !sol.rows.has(tmp + NOT, a));
+            }
+            step(&cs, av, &mut sol.rows, tmp, s);
+        }
+    }
+    return out;
+}
+
+// Drop rows a and b by point and owner.
+fn row_cmp(m: &mir.Mir, a: usize, b: usize) -> i32 {
+    if m.d_point.as_slice()[a] != m.d_point.as_slice()[b] { return if m.d_point.as_slice()[a] < m.d_point.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_at.as_slice()[a] != m.d_at.as_slice()[b] { return if m.d_at.as_slice()[a] < m.d_at.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_owner.as_slice()[a] != m.d_owner.as_slice()[b] { return if m.d_owner.as_slice()[a] < m.d_owner.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_oa.as_slice()[a] != m.d_oa.as_slice()[b] { return if m.d_oa.as_slice()[a] < m.d_oa.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_from.as_slice()[a] != m.d_from.as_slice()[b] { return if m.d_from.as_slice()[a] < m.d_from.as_slice()[b] then -1i32 else 1i32; }
+    if m.d_to.as_slice()[a] != m.d_to.as_slice()[b] { return if m.d_to.as_slice()[a] < m.d_to.as_slice()[b] then -1i32 else 1i32; }
+    return 0;
+}
+
+// Per drop row of body b the number of its scheduled drop (the rows of one point and owner),
+// and how many there are.
+pub fn groups(m: &mir.Mir, b: usize) -> (vec.Vec<u32>, usize) {
+    let d0 = m.lo(b, mir.P_DROP);
+    let nd = m.hi(b, mir.P_DROP) - d0;
+    let order = text.sorted(nd, fn(p: u32, q: u32) -> bool {
+        return row_cmp(m, d0 + p as usize, d0 + q as usize) < 0;
+    });
+    let mut grp = col.filled(nd, 0u32);
+    let gv = grp.as_mut_slice();
+    let ov = order.as_slice();
+    let mut ng: usize = 0;
+    for j in 0..nd {
+        if j > 0 && row_cmp(m, d0 + ov[j - 1] as usize, d0 + ov[j] as usize) != 0 { ng = ng + 1; }
+        gv[ov[j] as usize] = col.ids(ng);
+    }
+    if nd > 0 { ng = ng + 1; }
+    return (grp, ng);
+}
+
+fn same_holder(m: &mir.Mir, a: usize, b: usize) -> bool {
+    return m.d_hk.as_slice()[a] == m.d_hk.as_slice()[b] && m.d_ha.as_slice()[a] == m.d_ha.as_slice()[b] && m.d_hf.as_slice()[a] == m.d_hf.as_slice()[b] && m.d_ht.as_slice()[a] == m.d_ht.as_slice()[b];
+}
+
+// Writes the answers `runs` (per statement, `answers`) of body b, the last body, into its drop
+// rows and local flags and removes the drops of replaced values that never run. False, with
+// nothing removed, when two statements of one scheduled drop have different holders.
+fn settle(m: &mut mir.Mir, b: usize, c: &mir_set.Cfg, runs: &[u8]) -> bool {
+    let d0 = m.lo(b, mir.P_DROP);
+    let nd = m.hi(b, mir.P_DROP) - d0;
+    if nd == 0 { return true; }
+    let (grp, ng) = groups(m, b);
+    let gv = grp.as_slice();
+    let mut g_runs = col.filled(ng, mir.RUNS_UNREACHED);
+    let mut g_due = col.filled(ng, false);
+    // per scheduled drop: the row of its first answering statement
+    let mut g_row = col.filled(ng, NONE);
+    let nb = c.blocks();
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let s0 = m.lo(b, mir.P_STMT);
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let ns = runs.len();
+    for x in 0..nb {
+        if !c.reached(x as% u32) { continue; }
+        let f = m.b_stm.as_slice()[k0 + x] as usize;
+        for s in f..f + m.b_nstm.as_slice()[k0 + x] as usize {
+            let d = m.stm.drow.as_slice()[s0 + s];
+            if d == NONE { continue; }
+            let g = gv[d as usize] as usize;
+            g_due.as_mut_slice()[g] = true;
+            if runs[s] == mir.RUNS_UNKNOWN { continue; }
+            let first = g_row.as_slice()[g];
+            if first == NONE {
+                g_row.as_mut_slice()[g] = d;
+                g_runs.as_mut_slice()[g] = runs[s];
+                continue;
+            }
+            if !same_holder(m, d0 + first as usize, d0 + d as usize) { return false; }
+            if g_runs.as_slice()[g] != runs[s] { g_runs.as_mut_slice()[g] = mir.RUNS_FLAG; }
+        }
+    }
+    for d in 0..nd {
+        let g = gv[d] as usize;
+        m.d_runs.as_mut_slice()[d0 + d] = g_runs.as_slice()[g];
+        if g_due.as_slice()[g] {
+            let fl = m.d_flags.as_slice()[d0 + d] | mir.DF_DUE;
+            m.d_flags.as_mut_slice()[d0 + d] = fl;
+        }
+        let first = g_row.as_slice()[g];
+        if first == NONE { continue; }
+        let h = d0 + first as usize;
+        let hk = m.d_hk.as_slice()[h];
+        let ha = m.d_ha.as_slice()[h];
+        let hf = m.d_hf.as_slice()[h];
+        let ht = m.d_ht.as_slice()[h];
+        m.d_hk.as_mut_slice()[d0 + d] = hk;
+        m.d_ha.as_mut_slice()[d0 + d] = ha;
+        m.d_hf.as_mut_slice()[d0 + d] = hf;
+        m.d_ht.as_mut_slice()[d0 + d] = ht;
+    }
+    let mut dead = col.filled(ns, false);
+    let mut any = false;
+    for s in 0..ns {
+        let d = m.stm.drow.as_slice()[s0 + s];
+        if d == NONE || m.stm.kind.as_slice()[s0 + s] != mir.K_DROP { continue; }
+        let r = g_runs.as_slice()[gv[d as usize] as usize];
+        if runs[s] != mir.RUNS_UNKNOWN && r == mir.RUNS_FLAG {
+            let l = l0 + m.stm.local.as_slice()[s0 + s] as usize;
+            let fl = m.l_flags.as_slice()[l] | mir.LF_FLAG;
+            m.l_flags.as_mut_slice()[l] = fl;
+        }
+        if r == mir.RUNS_NEVER && m.d_owner.as_slice()[d0 + d as usize] == mir.DO_OLD && m.stm.pn.as_slice()[s0 + s] == 0 {
+            dead.as_mut_slice()[s] = true;
+            any = true;
+        }
+    }
+    if any { m.cut_stmts(b, dead.as_slice()); }
+    return true;
+}
+
+// Decides the drops of body b, the last body of m and just laid out: the dataflow in reverse
+// postorder, the answers into the drop rows and local flags, the drops that never run of
+// replaced values removed. False, with the body as it was, when the pass does not know one of
+// its statements or a scheduled drop has two holders: the body is not analysed.
+pub fn decide(m: &mut mir.Mir, b: usize) -> bool {
+    debug.assert(b + 1 == m.bodies(), "mir_init: not the last body");
+    let c = mir_set.of_body(m, b);
+    let got = atoms_of(m, b);
+    match got {
+        Option.Some(at) => {
+            let mut sol = solve(m, b, &c, &at, c.order.as_slice());
+            let runs = answers(m, b, &c, &at, &mut sol);
+            return settle(m, b, &c, runs.as_slice());
+        }
+        Option.None => {
+            return false;
+        }
+    }
+}
+
+// The uses after a move of one body: per use its statement, the operand that is the use (NONE:
+// the statement's own access: the place a `ref` borrows, an assignment's target, an
+// activation's reservation), and the `move` operand that moved the local. Statements and
+// operands count from the body's first.
+pub struct Uses {
+    pub stmt: vec.Vec<u32>,
+    pub opnd: vec.Vec<u32>,
+    pub site: vec.Vec<u32>,
+}
+
+impl Uses {
+    pub fn len(&self) -> usize {
+        return self.stmt.len();
+    }
+
+    fn add(&mut self, s: usize, o: u32, site: u32) {
+        self.stmt.push(s as% u32);
+        self.opnd.push(o);
+        self.site.push(site);
+    }
+}
+
+// Every block's predecessors (those the entry does not reach too): block x's are
+// pred[lo[x]..lo[x + 1]], one per edge.
+fn all_preds(c: &mir_set.Cfg) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let nb = c.blocks();
+    let mut lo = col.filled(nb + 1, 0u32);
+    let lv = lo.as_mut_slice();
+    for x in 0..nb {
+        let ss = c.succs(x as% u32);
+        for j in 0..ss.len() {
+            lv[ss[j] as usize + 1] = lv[ss[j] as usize + 1] + 1;
+        }
+    }
+    for x in 0..nb {
+        lv[x + 1] = lv[x] + lv[x + 1];
+    }
+    let mut pred = col.filled(lv[nb] as usize, 0u32);
+    let pv = pred.as_mut_slice();
+    let mut fill = col.filled(nb, 0u32);
+    let fv = fill.as_mut_slice();
+    for x in 0..nb {
+        let ss = c.succs(x as% u32);
+        for j in 0..ss.len() {
+            let t = ss[j] as usize;
+            pv[(lv[t] + fv[t]) as usize] = x as% u32;
+            fv[t] = fv[t] + 1;
+        }
+    }
+    return (lo, pred);
+}
+
+// The scratch of the walk that finds the move a use sees.
+struct Walk {
+    seen: vec.Vec<bool>,
+    // (block, the statement to stop before) pairs
+    work: vec.Vec<u32>,
+    p_lo: vec.Vec<u32>,
+    pred: vec.Vec<u32>,
+}
+
+// The move of local l that a use at statement i of block x sees: among the moves that reach it
+// without a write of the whole local between, each path's nearest, the one with the least key
+// (`okey` per operand; of equal keys the first found); a statement's last move of l is its
+// move. NONE: none.
+fn site_of(cs: &Cols, w: &mut Walk, okey: &[u32], x: u32, i: usize, l: u32) -> u32 {
+    let sv = w.seen.as_mut_slice();
+    for k in 0..sv.len() {
+        sv[k] = false;
+    }
+    w.work.clear();
+    w.work.push(x);
+    w.work.push(i as% u32);
+    let mut best = NONE;
+    while w.work.len() > 0 {
+        let top = w.work.len() - 2;
+        let b = w.work.as_slice()[top] as usize;
+        let end = w.work.as_slice()[top + 1] as usize;
+        w.work.truncate(top);
+        let mut s = cs.first[b] as usize + end;
+        let mut open = true;
+        while open && s > cs.first[b] as usize {
+            s = s - 1;
+            if cs.kind[s] == mir.K_ASSIGN && cs.pn[s] == 0 && cs.local[s] == l {
+                open = false;
+            } else if takes(cs, s) {
+                let o0 = cs.opd_lo[s] as usize;
+                let mut site = NONE;
+                for o in o0..o0 + cs.opd_n[s] as usize {
+                    if cs.o_mode[o] == mir.O_MOVE && cs.o_local[o] == l { site = o as% u32; }
+                }
+                if site == NONE { continue; }
+                if best == NONE || okey[site as usize] < okey[best as usize] { best = site; }
+                open = false;
+            }
+        }
+        if !open { continue; }
+        for k in w.p_lo.as_slice()[b] as usize..w.p_lo.as_slice()[b + 1] as usize {
+            let p = w.pred.as_slice()[k] as usize;
+            if w.seen.as_slice()[p] { continue; }
+            w.seen.as_mut_slice()[p] = true;
+            w.work.push(p as% u32);
+            w.work.push(cs.count[p]);
+        }
+    }
+    return best;
+}
+
+// The uses after a move of body b with CFG c, atoms at, and solution sol, by block and
+// statement; `okey` orders the moves a use may see (`site_of`): per operand of the body, its
+// place in the source.
+pub fn moved_uses(m: &mir.Mir, b: usize, c: &mir_set.Cfg, at: &Atoms, sol: &mut Sol, okey: &[u32]) -> Uses {
+    let cs = cols(m, b);
+    let nb = c.blocks();
+    let mut out = Uses.{ stmt: vec.Vec::<u32>.new(), opnd: vec.Vec::<u32>.new(), site: vec.Vec::<u32>.new() };
+    if at.local.len() == 0 { return out; }
+    let av = at.of.as_slice();
+    let tmp = col.ids(1 + 3 * nb);
+    let (p_lo, pred) = all_preds(c);
+    let mut w = Walk.{ seen: col.filled(nb, false), work: vec.Vec::<u32>.new(), p_lo: p_lo, pred: pred };
+    // the moves the statement has made so far: (local, operand) pairs
+    let mut now = vec.Vec::<u32>.new();
+    for x in 0..nb {
+        if !c.reached(x as% u32) { continue; }
+        for k in 0u32..3u32 {
+            sol.rows.copy_row(tmp + k, 1 + 3 * (x as% u32) + k);
+        }
+        let s0 = cs.first[x] as usize;
+        for s in s0..s0 + cs.count[x] as usize {
+            now.clear();
+            let k = cs.kind[s];
+            let o0 = cs.opd_lo[s] as usize;
+            if k == mir.K_ACTIVATE {
+                let l = cs.n_local[cs.loan[s] as usize];
+                let site = seen_moved(&cs, &mut w, okey, av, &sol.rows, tmp, now.as_slice(), x as% u32, s - s0, l);
+                if site != NONE { out.add(s, NONE, site); }
+            } else if k == mir.K_ASSIGN || k == mir.K_READ || k == mir.K_RETURN {
+                let lend = !takes(&cs, s);
+                for o in o0..o0 + cs.opd_n[s] as usize {
+                    if cs.o_mode[o] == mir.O_CONST && !lend { continue; }
+                    let l = cs.o_local[o];
+                    let site = seen_moved(&cs, &mut w, okey, av, &sol.rows, tmp, now.as_slice(), x as% u32, s - s0, l);
+                    if site != NONE { out.add(s, if lend then NONE else o as% u32, site); }
+                    if cs.o_mode[o] == mir.O_MOVE && !lend {
+                        now.push(l);
+                        now.push(o as% u32);
+                    }
+                }
+            }
+            step(&cs, av, &mut sol.rows, tmp, s);
+            if k == mir.K_ASSIGN && cs.flags[s] & mir.SF_INIT == 0 && cs.pn[s] != 0 {
+                let site = seen_moved(&cs, &mut w, okey, av, &sol.rows, tmp, now.as_slice(), x as% u32, s - s0, cs.local[s]);
+                if site != NONE { out.add(s, NONE, site); }
+            }
+        }
+    }
+    return out;
+}
+
+// The move an access of local l sees at statement i of block x, in the state of rows r.. with
+// the statement's own moves so far `now` (NONE: l is not moved there).
+fn seen_moved(cs: &Cols, w: &mut Walk, okey: &[u32], av: &[u32], rows: &mir_set.Rows, r: u32, now: &[u32], x: u32, i: usize, l: u32) -> u32 {
+    let mut k: usize = 0;
+    while k < now.len() {
+        if now[k] == l { return now[k + 1]; }
+        k = k + 2;
+    }
+    let a = av[l as usize];
+    if a == NONE || !rows.has(r + MOVED, a) { return NONE; }
+    return site_of(cs, w, okey, x, i, l);
+}
+
+// The uses a report names, stage0's choice: of the uses of one move the one with the least key
+// (`ukey` per use: its place in the source; of equal keys the first found), those by (key,
+// move), and of several with one key the first. Indices into u.
+pub fn first_uses(u: &Uses, ukey: &[u32]) -> vec.Vec<u32> {
+    let n = u.len();
+    let mut keys = vec.Vec::<u64>.with_capacity(n);
+    for i in 0..n {
+        keys.push(search.pair(u.site.as_slice()[i], ukey[i]));
+    }
+    let by_site = sort.sort_perm(keys.as_slice());
+    let mut firsts = vec.Vec::<u32>.new();
+    keys.clear();
+    for j in 0..n {
+        let i = by_site.as_slice()[j] as usize;
+        if j > 0 && u.site.as_slice()[by_site.as_slice()[j - 1] as usize] == u.site.as_slice()[i] { continue; }
+        firsts.push(i as% u32);
+        keys.push(search.pair(ukey[i], u.site.as_slice()[i]));
+    }
+    let by_key = sort.sort_perm(keys.as_slice());
+    let mut out = vec.Vec::<u32>.new();
+    let mut last = NONE;
+    for j in 0..by_key.len() {
+        let i = firsts.as_slice()[by_key.as_slice()[j] as usize];
+        if j > 0 && ukey[i as usize] == last { continue; }
+        last = ukey[i as usize];
+        out.push(i);
+    }
+    return out;
+}

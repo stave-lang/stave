@@ -1,0 +1,422 @@
+// Contracts, f-strings, and statics of the MIR builder (`mb`), each as stage0's `cfg` builds it.
+//
+// Contracts: at entry, after the params, every `requires` check (`stmts`: an operand of a
+// clause's top-level `&&`, else the clause) is a statement of its own, evaluated and read; then
+// each `old(e)`, in source order, is a statement of its own whose value a temporary of `e` keeps
+// past it (no statement ends it: the `ensures` checks read it); then the `result` local, of the
+// fn's return type, keyed by the first `ensures` row. A check that closes the path leaves the
+// rest out, and `result` too when a snapshot is among them. At each return of a fn with
+// `result` (`return`, the end of the body) the value goes into `result`, the exit's drops are
+// made, every `ensures` check runs as at entry (a binding in one is a fresh local each time),
+// and `result` is returned. A `?` error return of such a fn is not built.
+//
+// f-strings: the holes as stage0's `cfg` finds them in the token (`\` skips a byte, `{{` opens
+// none, a hole ends at the first `}`); a hole the resolver took (names `.`-separated, then `}`)
+// that names a local or is `self` is a read of it; then the value, a fresh `String`. A hole with
+// a field path is not built: the checker keeps no step of a hole.
+//
+// Statics: per use a local stands for the static's storage, made from a constant, ended by no
+// statement, never dropped; an immutable one is `static-root`. A `&` of an immutable static's
+// storage, and a `&mut` of it that reaches no dereference (E0503), is a constant: no loan.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import mb;
+import mb_core;
+import mir;
+import resolve;
+import tc_facts;
+
+const NONE: u32 = mb.NONE;
+
+// The frames: the clauses at entry, then the fn's block; the `ensures` checks at a return.
+const F_REQ: u8 = 160;
+const F_ENS: u8 = 161;
+
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
+const K_GENERIC_PARAM: u8 = node_kinds.KIND_GENERIC_PARAM;
+
+impl mb.Builder {
+    pub fn contract_frame(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, op: u8) {
+        if op == F_REQ {
+            self.f_req(x, m, top);
+        } else if op == F_ENS {
+            self.f_ens(x, m, top);
+        } else {
+            self.unknown(mir.Q_FORM);
+        }
+    }
+
+    // ---------- contracts ----------
+
+    // The clauses of the fn at row g at entry, then its block.
+    pub fn contract_entry(&mut self, x: &mb.In, m: &mut mir.Mir, g: usize) {
+        let c = x.st.contract(g as% u32);
+        if c == NONE || !x.st.known.as_slice()[c as usize] {
+            self.unknown(mir.Q_CONTRACT);
+            return;
+        }
+        self.frame(F_REQ, g);
+    }
+
+    // The `requires` checks, then the snapshots, one per phase pair (`f_a` the next one), then
+    // `result` (`f_b` 1: left out) and the block.
+    fn f_req(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let g = self.f_n.as_slice()[top] as usize;
+        let c = x.st.contract(g as% u32) as usize;
+        let req = x.st.req.row(c);
+        let olds = x.st.olds.row(c);
+        let total = req.len() + olds.len();
+        let mut i = self.f_a.as_slice()[top] as usize;
+        if self.f_ph.as_slice()[top] == 1 {
+            self.f_ph.as_mut_slice()[top] = 0;
+            let e = if i < req.len() then req[i].node else olds[i - req.len()].node;
+            let os = self.os_node.len();
+            if os == 0 || self.os_node.as_slice()[os - 1] != e {
+                self.unknown(mir.Q_SELF_CHECK);
+                return;
+            }
+            if i < req.len() {
+                let _ = self.read_here(x, m, e as usize);
+            } else if !self.snapshot(x, m, e) {
+                return;
+            }
+            self.end_stmt_temps(x, m, (os - 1) as% u32);
+            i = i + 1;
+            self.f_a.as_mut_slice()[top] = i as% u32;
+        }
+        if i < total {
+            if self.open() {
+                let e = if i < req.len() then req[i].node else olds[i - req.len()].node;
+                let _ = self.open_stmt(x, e as usize);
+                self.f_ph.as_mut_slice()[top] = 1;
+                self.frame(mb.F_EXPR, e as usize);
+                return;
+            }
+            if olds.len() > 0 { self.f_b.as_mut_slice()[top] = 1; }
+        }
+        let r = x.st.result.as_slice()[c];
+        if r != NONE && self.f_b.as_slice()[top] == 0 {
+            let l = self.named_local(m, x.sg.cx.ty.as_slice()[self.d as usize], mir.R_RESULT, r, 0);
+            self.by_node.as_mut_slice()[r as usize - self.lo] = l;
+        }
+        self.pop_frame();
+        let b = consteval.child(x.tree, self.base, g, K_BLOCK);
+        if b != NONE { self.frame(mb.F_BLOCK, b as usize); }
+    }
+
+    // The value of `old(e)`, e at row e, evaluated: a temporary keyed by e holds it. False when
+    // refused.
+    fn snapshot(&mut self, x: &mb.In, m: &mut mir.Mir, e: u32) -> bool {
+        if !self.operand(x, m, e as usize, true) {
+            // stage0 leaves the statement open there
+            self.unknown(mir.Q_CONTRACT);
+            return false;
+        }
+        let ty = x.nty[e as usize];
+        if !mb_core.is_ty(ty) {
+            self.unknown(mir.Q_TYPE);
+            return false;
+        }
+        let l = self.temp(x, m, ty, e, e);
+        // it lives past its statement: no storage end there
+        let k = self.made.len();
+        if k > 0 && self.made.as_slice()[k - 1] == l { self.made.truncate(k - 1); }
+        let _ = self.assign(m, e, l, 0, 0, ty, true, mir.RV_USE, 1);
+        self.by_node.as_mut_slice()[e as usize - self.lo] = l;
+        return true;
+    }
+
+    // The `result` local of the body (NONE: none).
+    fn result_local(&self, x: &mb.In) -> u32 {
+        let c = x.st.contract(self.g as% u32);
+        if c == NONE { return NONE; }
+        let r = x.st.result.as_slice()[c as usize];
+        if r == NONE { return NONE; }
+        return self.by_node.as_slice()[r as usize - self.lo];
+    }
+
+    // The end of the body of row g reached: with `result`, a unit value returned through it.
+    pub fn end_with_result(&mut self, x: &mb.In, m: &mut mir.Mir, g: usize) -> bool {
+        if self.result_local(x) == NONE { return false; }
+        self.pending(mir.O_CONST, 0, 0, 0, NONE, g as% u32);
+        self.leave(x, m, mir.DP_END, NONE);
+        return true;
+    }
+
+    // The return of the last waiting operand at exit (point, at) through `result`: false when the
+    // body has none. The `ensures` checks follow in a frame of their own, so the caller makes
+    // nothing after this before that frame ends (a `?` goes on in its chain's frame).
+    pub fn leave_result(&mut self, x: &mb.In, m: &mut mir.Mir, point: u8, at: u32) -> bool {
+        let r = self.result_local(x);
+        if r == NONE { return false; }
+        let node = self.p_node.as_slice()[self.p_node.len() - 1];
+        let ty = self.local_ty(m, r);
+        let _ = self.assign(m, node, r, 0, 0, ty, true, mir.RV_USE, 1);
+        self.exit_path(x, m, 0, 0, 0, 0, true, point, at);
+        self.frame(F_ENS, self.g);
+        let top = self.f_op.len() - 1;
+        self.f_b.as_mut_slice()[top] = (m.l_ty.len() - m.lo(self.body, mir.P_LOCAL)) as% u32;
+        self.f_c.as_mut_slice()[top] = node;
+        return true;
+    }
+
+    // The `ensures` checks at a return (`f_a` the next one, `f_b` the locals made before them,
+    // `f_c` the returned value's node), then the return of `result`.
+    fn f_ens(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let g = self.f_n.as_slice()[top] as usize;
+        let c = x.st.contract(g as% u32) as usize;
+        let ens = x.st.ens.row(c);
+        let mut i = self.f_a.as_slice()[top] as usize;
+        if self.f_ph.as_slice()[top] == 1 {
+            self.f_ph.as_mut_slice()[top] = 0;
+            let e = ens[i].node;
+            let os = self.os_node.len();
+            if os == 0 || self.os_node.as_slice()[os - 1] != e {
+                self.unknown(mir.Q_SELF_CHECK);
+                return;
+            }
+            let _ = self.read_here(x, m, e as usize);
+            self.end_stmt_temps(x, m, (os - 1) as% u32);
+            self.fresh_bindings(x, e as usize, self.f_b.as_slice()[top]);
+            i = i + 1;
+            self.f_a.as_mut_slice()[top] = i as% u32;
+        }
+        if i < ens.len() && self.open() {
+            let e = ens[i].node as usize;
+            let _ = self.open_stmt(x, e);
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.frame(mb.F_EXPR, e);
+            return;
+        }
+        let node = self.f_c.as_slice()[top];
+        self.pop_frame();
+        if !self.open() { return; }
+        let r = self.result_local(x);
+        let ty = self.local_ty(m, r);
+        self.op_of_place(x, m, r, 0, 0, ty, node, true);
+        self.use_stmt(m, mir.K_RETURN, node);
+        self.terminate(mir.T_RETURN, NONE, NONE);
+    }
+
+    // The bindings of the rows of check e made at this return (locals from `first` on) are
+    // forgotten: the next return makes its own.
+    fn fresh_bindings(&mut self, x: &mb.In, e: usize, first: u32) {
+        for r in e - x.tree.size.as_slice()[e] as usize..e + 1 {
+            let l = self.by_node.as_slice()[r - self.lo];
+            if l != NONE && l >= first { self.by_node.as_mut_slice()[r - self.lo] = NONE; }
+        }
+    }
+
+    // `old(e)` beginning the chain at row n: the snapshot's place.
+    pub fn old_value(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize) {
+        let paren = x.tree.tok.as_slice()[n] + 1;
+        let r = x.fx.find(paren);
+        let c = x.st.contract(self.g as% u32);
+        if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_OLD || c == NONE {
+            self.unknown(mir.Q_OLD);
+            return;
+        }
+        let olds = x.st.olds.row(c as usize);
+        for k in 0..olds.len() {
+            if olds[k].paren != paren { continue; }
+            let l = self.by_node.as_slice()[olds[k].node as usize - self.lo];
+            if l == NONE { break; }
+            self.value(mb.V_PLACE, l, 0, 0, self.local_ty(m, l));
+            return;
+        }
+        // stage0: unsupported "`old` outside an `ensures` clause"
+        self.unknown(mir.Q_OLD);
+    }
+
+    // `result` at row n.
+    pub fn result_value(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize) {
+        let r = self.result_local(x);
+        if r == NONE {
+            self.unknown(mir.Q_CONTRACT);
+            return;
+        }
+        self.value(mb.V_PLACE, r, 0, 0, self.local_ty(m, r));
+    }
+
+    // ---------- f-strings ----------
+
+    // The f-string at primary row n.
+    pub fn enter_fstring(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize) {
+        let f = x.file[self.it as usize] as usize;
+        if f >= x.set.files() {
+            self.unknown(mir.Q_FSTRING);
+            return;
+        }
+        let src = x.set.file(f);
+        let s0 = x.t.start.as_slice()[x.tree.tok.as_slice()[n] as usize] as usize;
+        // the token: `f"` up to the first `"` that no `\` escapes
+        let mut e = s0 + 2;
+        while e < src.len() {
+            let b = src[e];
+            e = e + (if b == 92 then 2usize else 1usize);
+            if b == 34 { break; }
+        }
+        if e > src.len() { e = src.len(); }
+        let text = &src[s0..e];
+        let (ulo, uhi) = x.sg.cx.uses.range(self.it, (n - self.base) as% u32);
+        let mut j: usize = 2;
+        while j < text.len() {
+            let b = text[j];
+            if b == 92 || (b == 123 && j + 1 < text.len() && text[j + 1] == 123) {
+                j = j + 2;
+                continue;
+            }
+            if b != 123 {
+                j = j + 1;
+                continue;
+            }
+            let mut k = j + 1;
+            while k < text.len() && text[k] != 125 {
+                k = k + 1;
+            }
+            if !self.hole(x, m, n, text, j + 1, k, (s0 + j + 1) as% u32, ulo, uhi) { return; }
+            j = k + 1;
+        }
+        let _ = self.put_temp(x, m, mir.RV_PURE, 0, x.nty[n], n);
+    }
+
+    // The hole of the f-string at row n whose text is `text[start..k]` (`k`: its `}`), at byte
+    // offset off of the file; ulo..uhi: the uses keyed at n. False when refused.
+    fn hole(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, text: &[u8], start: usize, k: usize, off: u32, ulo: usize, uhi: usize) -> bool {
+        if k >= text.len() { return true; }
+        // names `.`-separated: else the resolver took no hole here and nothing is read
+        let mut segs: usize = 0;
+        let mut head_end = start;
+        let mut p = start;
+        loop {
+            let q = p;
+            while p < k && ((text[p] >= 48 && text[p] <= 57) || (text[p] >= 65 && text[p] <= 90) || (text[p] >= 97 && text[p] <= 122) || text[p] == 95) {
+                p = p + 1;
+            }
+            if p == q { return true; }
+            if segs == 0 { head_end = p; }
+            segs = segs + 1;
+            if p == k { break; }
+            if text[p] != 46 { return true; }
+            p = p + 1;
+        }
+        if head_end == start + 4 && text[start] == 115 && text[start + 1] == 101 && text[start + 2] == 108 && text[start + 3] == 102 {
+            // `self`
+            if segs > 1 || self.self_row == NONE {
+                self.unknown(mir.Q_FSTRING);
+                return false;
+            }
+            let l = self.local_at(x, m, self.self_row as usize);
+            if l == NONE {
+                self.unknown(mir.Q_FSTRING);
+                return false;
+            }
+            self.read_hole(m, n, l);
+            return true;
+        }
+        let u = self.use_at(x, ulo, uhi, off);
+        if u == NONE {
+            self.unknown(mir.Q_FSTRING);
+            return false;
+        }
+        // a const, a static, a const param: nothing is read; any other name that is no local
+        // is refused
+        let target = x.sg.cx.uses.target.as_slice()[u as usize];
+        if x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_LOCAL {
+            let dk = x.ds.kind.as_slice()[target as usize];
+            if dk == decls.DK_CONST || dk == decls.DK_STATIC { return true; }
+            self.unknown(mir.Q_FSTRING);
+            return false;
+        }
+        let bg = self.base + target as usize;
+        if consteval.kind(x.tree, bg) == K_GENERIC_PARAM {
+            if consteval.tk(x.t, x.tree.tok.as_slice()[bg]) == terminals.T_KW_CONST { return true; }
+            self.unknown(mir.Q_FSTRING);
+            return false;
+        }
+        // a field path's steps are no fact; `result` is no hole of a clause; in a closure body
+        // an outer local is its capture
+        if segs > 1 || consteval.kind(x.tree, bg) == K_ENSURES || bg < self.lo || bg > self.g {
+            self.unknown(mir.Q_FSTRING);
+            return false;
+        }
+        let l = self.local_at(x, m, bg);
+        if l == NONE {
+            self.unknown(mir.Q_FSTRING);
+            return false;
+        }
+        self.read_hole(m, n, l);
+        return true;
+    }
+
+    // A read of local l at row n, as it is (a copy, whatever its type).
+    fn read_hole(&mut self, m: &mut mir.Mir, n: usize, l: u32) {
+        self.pending(mir.O_COPY, l, 0, 0, self.local_ty(m, l), n as% u32);
+        self.use_stmt(m, mir.K_READ, n as% u32);
+    }
+
+    // The coercion of the f-string value on top of the value stack at row n to `&str`: a `&` of
+    // it.
+    pub fn fmt_str(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize) {
+        if !self.place_of(x, m, n) {
+            self.value(mb.V_NEVER, 0, 0, 0, NONE);
+            return;
+        }
+        let _ = self.borrow(x, m, n, false, false);
+    }
+
+    // ---------- statics ----------
+
+    // The value of the path at row n that names static d: a fresh local for its storage.
+    pub fn static_value(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, d: u32) {
+        if !self.open() {
+            self.value(mb.V_CONST, 0, 0, 0, NONE);
+            return;
+        }
+        let ty = x.sg.cx.ty.as_slice()[d as usize];
+        if !mb_core.is_ty(ty) {
+            self.unknown(mir.Q_STATIC);
+            return;
+        }
+        let root = x.ds.flags.as_slice()[d as usize] & decls.F_MUT == 0;
+        let l = m.local(ty, mir.R_STATIC, NONE, if root then mir.LF_STATIC_ROOT else 0u16);
+        let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
+        m.l_stmt.as_mut_slice()[row] = if self.os_node.len() == 0 then NONE else self.os_node.as_slice()[self.os_node.len() - 1];
+        self.lent.push(false);
+        self.pending(mir.O_CONST, 0, 0, 0, NONE, NONE);
+        let _ = self.assign(m, NONE, l, 0, 0, ty, true, mir.RV_USE, 1);
+        self.value(mb.V_PLACE, l, 0, 0, ty);
+    }
+
+    // Whether local l stands for a static's storage, and for an immutable one.
+    fn static_root(&self, m: &mir.Mir, l: u32) -> (bool, bool) {
+        if self.local_role(m, l) != mir.R_STATIC { return (false, false); }
+        return (true, m.l_flags.as_slice()[m.lo(self.body, mir.P_LOCAL) + l as usize] & mir.LF_STATIC_ROOT != 0);
+    }
+
+    // Whether local l stands for a `static mut`.
+    pub fn mut_static(&self, m: &mir.Mir, l: u32) -> bool {
+        let (is, root) = self.static_root(m, l);
+        return is && !root;
+    }
+
+    // Whether a `&` (`&mut`: `mutable`) of the place is of an immutable static's storage, a
+    // constant (stage0's `static_storage`: a `&mut` reaching no dereference).
+    pub fn fixed_static(&self, m: &mir.Mir, local: u32, plo: u32, pn: u32, mutable: bool) -> bool {
+        let (_, root) = self.static_root(m, local);
+        return root && (!mutable || !self.has_deref(m, plo, pn));
+    }
+
+    // The `&` of an immutable static's storage at row n: a constant of type rty in a temporary,
+    // which goes on the value stack. No loan.
+    pub fn const_ref(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, rty: u32) -> (u32, u32) {
+        let t = self.temp(x, m, rty, n as% u32, NONE);
+        self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
+        let _ = self.assign(m, n as% u32, t, 0, 0, rty, true, mir.RV_USE, 1);
+        self.value(mb.V_PLACE, t, 0, 0, rty);
+        return (NONE, NONE);
+    }
+}

@@ -1,0 +1,542 @@
+// Sets of the borrow passes over one MIR body (`mir/live`, `mir/origins`, `mir/access`): the
+// block order and predecessor lists, the atom numbering, a pool of bit rows over the atoms, and
+// the table of the (block, local) pairs a pass keeps a row for. Each is built from one body's
+// rows alone and sized from that body's counts; nothing is shared between bodies.
+//
+// Blocks are the body's own ids, entry 0. Only blocks the entry reaches take part: the order
+// holds them alone, predecessor lists name only them, and a block the entry does not reach has
+// no predecessor.
+//
+// Atoms, the members of a row: the body's loans first, ranked by (place local, class, loan),
+// class 0 for a `&mut` loan that is no reservation and 1 for any other, so the loans of one
+// local are one run of atoms with those `&mut` ones first; then two per tracked param in param
+// order: `p`, what it borrowed at entry, and `c`, what the view behind it holds.
+//
+// Rows: row 0 is the empty set and never changes. A row whose id a pass has handed to more than
+// one place is frozen: a change makes a new row (`join` keeps an id when one input already
+// covers the other).
+//
+// Limits: no fixed cap. Every pool grows with the body; ids and offsets are u32, and a count
+// above u32::MAX traps `Assert` (`col.ids`). A row costs ceil(atoms / 64) words whatever it holds.
+import mir;
+import prims.col;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import std.debug;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+// The CFG of one body.
+pub struct Cfg {
+    // successors: block b's are succ[s_lo[b]..s_lo[b + 1]], in the terminator's order
+    pub s_lo: vec.Vec<u32>,
+    pub succ: vec.Vec<u32>,
+    // predecessors that the entry reaches: block b's are pred[p_lo[b]..p_lo[b + 1]], ascending,
+    // each once
+    pub p_lo: vec.Vec<u32>,
+    pub pred: vec.Vec<u32>,
+    // the blocks the entry reaches, in reverse postorder of the depth-first walk that takes
+    // successors in their order
+    pub order: vec.Vec<u32>,
+    // per block: its position in `order` (NONE: not reached)
+    pub at: vec.Vec<u32>,
+}
+
+impl Cfg {
+    pub fn blocks(&self) -> usize {
+        return self.at.len();
+    }
+
+    pub fn reached(&self, b: u32) -> bool {
+        return self.at.as_slice()[b as usize] != NONE;
+    }
+
+    pub fn succs(&self, b: u32) -> &[u32] from self {
+        let s = self.s_lo.as_slice();
+        return &self.succ.as_slice()[s[b as usize] as usize..s[b as usize + 1] as usize];
+    }
+
+    pub fn preds(&self, b: u32) -> &[u32] from self {
+        let p = self.p_lo.as_slice();
+        return &self.pred.as_slice()[p[b as usize] as usize..p[b as usize + 1] as usize];
+    }
+}
+
+// The CFG of the blocks 0..s_lo.len() - 1 whose successors are succ[s_lo[b]..s_lo[b + 1]]. A
+// successor that names no block traps `Assert`.
+pub fn cfg(s_lo: vec.Vec<u32>, succ: vec.Vec<u32>) -> Cfg {
+    let lo = s_lo.as_slice();
+    let su = succ.as_slice();
+    debug.assert(lo.len() > 0 && lo[lo.len() - 1] as usize == su.len(), "mir_set: successor offsets");
+    let nb = lo.len() - 1;
+    let _ = col.ids(nb);
+    for k in 0..su.len() {
+        debug.assert((su[k] as usize) < nb, "mir_set: a successor names no block");
+    }
+    let (order, at) = walk(lo, su);
+    let (p_lo, pred) = link(lo, su, at.as_slice());
+    return Cfg.{ s_lo: s_lo, succ: succ, p_lo: p_lo, pred: pred, order: order, at: at };
+}
+
+// The CFG of body b of m.
+pub fn of_body(m: &mir.Mir, b: usize) -> Cfg {
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let k1 = m.hi(b, mir.P_BLOCK);
+    let s0 = m.lo(b, mir.P_SUCC);
+    let first = &m.b_succ.as_slice()[k0..k1];
+    let count = &m.b_nsucc.as_slice()[k0..k1];
+    let all = m.succ.as_slice();
+    let mut s_lo = vec.Vec::<u32>.with_capacity(first.len() + 1);
+    let mut succ = vec.Vec::<u32>.new();
+    s_lo.push(0);
+    for k in 0..first.len() {
+        let a = s0 + first[k] as usize;
+        succ.extend_from_slice(&all[a..a + count[k] as usize]);
+        s_lo.push(col.ids(succ.len()));
+    }
+    return cfg(s_lo, succ);
+}
+
+// (order, at) of the blocks with successors su[lo[b]..lo[b + 1]]: a depth-first walk from block
+// 0 on an explicit stack of (block, next successor offset), the postorder reversed.
+fn walk(lo: &[u32], su: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let nb = lo.len() - 1;
+    let mut at = col.filled(nb, NONE);
+    let mut order = vec.Vec::<u32>.with_capacity(nb);
+    if nb == 0 { return (order, at); }
+    let mut post = vec.Vec::<u32>.with_capacity(nb);
+    let mut seen = col.filled(nb, false);
+    let sn = seen.as_mut_slice();
+    let mut stk = vec.Vec::<u32>.new();
+    let mut nxt = vec.Vec::<u32>.new();
+    sn[0] = true;
+    stk.push(0);
+    nxt.push(lo[0]);
+    while stk.len() > 0 {
+        let top = stk.len() - 1;
+        let b = stk.as_slice()[top] as usize;
+        let k = nxt.as_slice()[top];
+        if k < lo[b + 1] {
+            nxt.as_mut_slice()[top] = k + 1;
+            let t = su[k as usize] as usize;
+            if !sn[t] {
+                sn[t] = true;
+                stk.push(t as% u32);
+                nxt.push(lo[t]);
+            }
+        } else {
+            post.push(b as% u32);
+            stk.truncate(top);
+            nxt.truncate(top);
+        }
+    }
+    let ps = post.as_slice();
+    let n = ps.len();
+    let av = at.as_mut_slice();
+    for i in 0..n {
+        let b = ps[n - 1 - i];
+        order.push(b);
+        av[b as usize] = i as% u32;
+    }
+    return (order, at);
+}
+
+// (p_lo, pred): the edges from reached blocks (at[s] != NONE) counted by target, then placed.
+// Sources are visited ascending, so each list is ascending and an edge a terminator repeats is
+// adjacent and kept once.
+fn link(lo: &[u32], su: &[u32], at: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let nb = at.len();
+    let mut last = col.filled(nb, NONE);
+    let mut p_lo = col.filled(nb + 1, 0u32);
+    let ls = last.as_mut_slice();
+    let pl = p_lo.as_mut_slice();
+    for s in 0..nb {
+        if at[s] == NONE { continue; }
+        for k in lo[s] as usize..lo[s + 1] as usize {
+            let t = su[k] as usize;
+            if ls[t] == s as% u32 { continue; }
+            ls[t] = s as% u32;
+            pl[t + 1] = pl[t + 1] + 1;
+        }
+    }
+    for b in 0..nb {
+        pl[b + 1] = pl[b] + pl[b + 1];
+        ls[b] = NONE;
+    }
+    let mut pred = col.filled(pl[nb] as usize, 0u32);
+    let pv = pred.as_mut_slice();
+    let mut fill = col.filled(nb, 0u32);
+    let fl = fill.as_mut_slice();
+    for b in 0..nb {
+        fl[b] = pl[b];
+    }
+    for s in 0..nb {
+        if at[s] == NONE { continue; }
+        for k in lo[s] as usize..lo[s + 1] as usize {
+            let t = su[k] as usize;
+            if ls[t] == s as% u32 { continue; }
+            ls[t] = s as% u32;
+            pv[fl[t] as usize] = s as% u32;
+            fl[t] = fl[t] + 1;
+        }
+    }
+    return (p_lo, pred);
+}
+
+// The atom numbering of one body.
+pub struct Atoms {
+    // per loan: its atom
+    pub of_loan: vec.Vec<u32>,
+    // per loan atom: its loan
+    pub loan: vec.Vec<u32>,
+    // per local three words: the start, middle, and end of its loans' atoms, the `&mut` loans
+    // that are no reservations in start..middle
+    pub rng: vec.Vec<u32>,
+    // per local: its `p` atom, `c` the next (NONE: not a tracked param)
+    pub p: vec.Vec<u32>,
+    // per param atom pair, in atom order: its local
+    pub p_local: vec.Vec<u32>,
+    pub n: u32,
+}
+
+impl Atoms {
+    pub fn loans(&self) -> usize {
+        return self.loan.len();
+    }
+
+    // The run of local l's loan atoms: (start, middle, end).
+    pub fn range(&self, l: u32) -> (u32, u32, u32) {
+        let r = self.rng.as_slice();
+        let i = 3 * l as usize;
+        return (r[i], r[i + 1], r[i + 2]);
+    }
+}
+
+// The atoms of a body whose loans have place locals n_local and flags n_flags (`mir.NF_*`), and
+// whose locals have param indices l_param (NONE: none) and tracked indices trk (NONE: not
+// tracked). A loan of no local traps `Assert`.
+pub fn atoms(n_local: &[u32], n_flags: &[u8], l_param: &[u32], trk: &[u32]) -> Atoms {
+    let nl = l_param.len();
+    let nn = n_local.len();
+    let _ = col.ids(2 * nl + 2);
+    // counting sort by bucket 2 * local + class, stable in loan order
+    let mut start = col.filled(2 * nl + 1, 0u32);
+    for j in 0..nn {
+        let k = bucket(n_local[j], n_flags[j], nl);
+        let c = start.as_slice()[k + 1] + 1;
+        start.as_mut_slice()[k + 1] = c;
+    }
+    for k in 0..2 * nl {
+        let c = start.as_slice()[k] + start.as_slice()[k + 1];
+        start.as_mut_slice()[k + 1] = c;
+    }
+    let mut rng = vec.Vec::<u32>.with_capacity(3 * nl);
+    for l in 0..nl {
+        rng.push(start.as_slice()[2 * l]);
+        rng.push(start.as_slice()[2 * l + 1]);
+        rng.push(start.as_slice()[2 * l + 2]);
+    }
+    let mut of_loan = col.filled(nn, 0u32);
+    let mut loan = col.filled(nn, 0u32);
+    for j in 0..nn {
+        let k = bucket(n_local[j], n_flags[j], nl);
+        let a = start.as_slice()[k];
+        start.as_mut_slice()[k] = a + 1;
+        of_loan.as_mut_slice()[j] = a;
+        loan.as_mut_slice()[a as usize] = j as% u32;
+    }
+    let mut keys = vec.Vec::<u64>.new();
+    for l in 0..nl {
+        if trk[l] != NONE && l_param[l] != NONE { keys.push(search.pair(l_param[l], l as% u32)); }
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut p = col.filled(nl, NONE);
+    let mut p_local = vec.Vec::<u32>.with_capacity(keys.len());
+    for k in 0..perm.len() {
+        let l = keys.as_slice()[perm.as_slice()[k] as usize] as% u32;
+        p.as_mut_slice()[l as usize] = col.ids(nn + 2 * k);
+        p_local.push(l);
+    }
+    return Atoms.{ of_loan: of_loan, loan: loan, rng: rng, p: p, p_local: p_local, n: col.ids(nn + 2 * keys.len()) };
+}
+
+fn bucket(local: u32, flags: u8, nl: usize) -> usize {
+    debug.assert((local as usize) < nl, "mir_set: a loan of no local");
+    let excl = flags & mir.NF_MUT != 0 && flags & mir.NF_RESERVED == 0;
+    return 2 * local as usize + (if excl then 0usize else 1usize);
+}
+
+// The atoms of body b of m with tracked indices trk.
+pub fn atoms_of(m: &mir.Mir, b: usize, trk: &[u32]) -> Atoms {
+    let n0 = m.lo(b, mir.P_LOAN);
+    let n1 = m.hi(b, mir.P_LOAN);
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let l1 = m.hi(b, mir.P_LOCAL);
+    return atoms(&m.n_local.as_slice()[n0..n1], &m.n_flags.as_slice()[n0..n1], &m.l_param.as_slice()[l0..l1], trk);
+}
+
+// A pool of bit rows over 0..atoms, `w` words each, row r at words[r * w..].
+pub struct Rows {
+    atoms: usize,
+    w: usize,
+    n: usize,
+    words: vec.Vec<u64>,
+}
+
+// A pool over 0..atoms holding row 0, the empty set.
+pub fn rows(atoms: usize) -> Rows {
+    let _ = col.ids(atoms);
+    let w = (atoms + 63) / 64;
+    return Rows.{ atoms: atoms, w: w, n: 1, words: col.filled(w, 0u64) };
+}
+
+impl Rows {
+    pub fn len(&self) -> usize {
+        return self.n;
+    }
+
+    pub fn atoms(&self) -> usize {
+        return self.atoms;
+    }
+
+    // Words per row.
+    pub fn width(&self) -> usize {
+        return self.w;
+    }
+
+    // Words held by the pool.
+    pub fn size(&self) -> usize {
+        return self.words.len();
+    }
+
+    // Where row r begins (`Assert` unless r is a row).
+    fn base(&self, r: u32) -> usize {
+        debug.assert((r as usize) < self.n, "mir_set: no such row");
+        return r as usize * self.w;
+    }
+
+    // Where row r begins, for a change (`Assert` on row 0).
+    fn edit(&self, r: u32) -> usize {
+        debug.assert(r != 0, "mir_set: row 0 is the empty set");
+        return self.base(r);
+    }
+
+    pub fn row(&self, r: u32) -> &[u64] from self {
+        let a = self.base(r);
+        return &self.words.as_slice()[a..a + self.w];
+    }
+
+    // A new empty row.
+    pub fn add(&mut self) -> u32 {
+        let id = col.ids(self.n);
+        let _ = col.ids(self.words.len() + self.w);
+        for _i in 0..self.w {
+            self.words.push(0);
+        }
+        self.n = self.n + 1;
+        return id;
+    }
+
+    // A new row equal to row r.
+    pub fn dup(&mut self, r: u32) -> u32 {
+        let id = self.add();
+        self.copy_row(id, r);
+        return id;
+    }
+
+    // Row d becomes row s.
+    pub fn copy_row(&mut self, d: u32, s: u32) {
+        let a = self.edit(d);
+        let b = self.base(s);
+        let n = self.w;
+        let ws = self.words.as_mut_slice();
+        let mut i: usize = 0;
+        while i < n {
+            ws[a + i] = ws[b + i];
+            i = i + 1;
+        }
+    }
+
+    // Row d gains the members of row s; whether d changed.
+    pub fn union_into(&mut self, d: u32, s: u32) -> bool {
+        let a = self.edit(d);
+        let b = self.base(s);
+        let n = self.w;
+        let ws = self.words.as_mut_slice();
+        let mut gained: u64 = 0;
+        for i in 0..n {
+            let x = ws[a + i];
+            let y = ws[b + i];
+            gained = gained | (y & ~x);
+            ws[a + i] = x | y;
+        }
+        return gained != 0;
+    }
+
+    // Whether rows a and b have the same members.
+    pub fn same(&self, a: u32, b: u32) -> bool {
+        if a == b { return true; }
+        return self.row(a).eq(self.row(b));
+    }
+
+    // Whether every member of row a is in row b.
+    pub fn subset(&self, a: u32, b: u32) -> bool {
+        let x = self.row(a);
+        let y = self.row(b);
+        for i in 0..x.len() {
+            if x[i] & ~y[i] != 0 { return false; }
+        }
+        return true;
+    }
+
+    // Row r becomes empty.
+    pub fn clear(&mut self, r: u32) {
+        let a = self.edit(r);
+        let n = self.w;
+        let ws = self.words.as_mut_slice();
+        for i in a..a + n {
+            ws[i] = 0;
+        }
+    }
+
+    // Adds atom x to row r; whether r changed (`Assert` unless x is an atom).
+    pub fn insert(&mut self, r: u32, x: u32) -> bool {
+        let k = self.edit(r) + self.word(x);
+        let bit = 1u64 << (x as u64 % 64);
+        let old = self.words.as_slice()[k];
+        self.words.as_mut_slice()[k] = old | bit;
+        return old & bit == 0;
+    }
+
+    // Removes atom x from row r; whether r changed.
+    pub fn remove(&mut self, r: u32, x: u32) -> bool {
+        let k = self.edit(r) + self.word(x);
+        let bit = 1u64 << (x as u64 % 64);
+        let old = self.words.as_slice()[k];
+        self.words.as_mut_slice()[k] = old & ~bit;
+        return old & bit != 0;
+    }
+
+    // Whether atom x is in row r.
+    pub fn has(&self, r: u32, x: u32) -> bool {
+        let k = self.base(r) + self.word(x);
+        return (self.words.as_slice()[k] >> (x as u64 % 64)) & 1 == 1;
+    }
+
+    fn word(&self, x: u32) -> usize {
+        debug.assert((x as usize) < self.atoms, "mir_set: no such atom");
+        return x as usize / 64;
+    }
+
+    // The least member of row r that is at least `at` (NONE: none): `next(r, 0)`, then
+    // `next(r, x + 1)` after each member x, visits the members ascending.
+    pub fn next(&self, r: u32, at: u32) -> u32 {
+        let row = self.row(r);
+        if at as usize >= self.atoms { return NONE; }
+        let mut k = at as usize / 64;
+        let mut x = row[k] & (~0u64 << (at as u64 % 64));
+        while x == 0 {
+            k = k + 1;
+            if k == row.len() { return NONE; }
+            x = row[k];
+        }
+        return (k * 64 + x.ctz() as usize) as% u32;
+    }
+
+    // The number of members of row r.
+    pub fn count(&self, r: u32) -> usize {
+        let row = self.row(r);
+        let mut n: usize = 0;
+        for i in 0..row.len() {
+            n = n + row[i].popcount() as usize;
+        }
+        return n;
+    }
+
+    // Whether row r has a member in lo..hi (the run of one local's loans).
+    pub fn any_in(&self, r: u32, lo: u32, hi: u32) -> bool {
+        if lo >= hi { return false; }
+        debug.assert((hi as usize) <= self.atoms, "mir_set: no such atom");
+        let row = self.row(r);
+        let first = lo as usize / 64;
+        let last = (hi as usize - 1) / 64;
+        for k in first..last + 1 {
+            let mut x = row[k];
+            if k == first { x = x & (~0u64 << (lo as u64 % 64)); }
+            if k == last && hi as usize % 64 != 0 { x = x & ((1u64 << (hi as u64 % 64)) - 1); }
+            if x != 0 { return true; }
+        }
+        return false;
+    }
+
+    // The row of the union of rows a and b: a when it covers b, b when it covers a, else a new
+    // row (so a join of equal ids makes nothing).
+    pub fn join(&mut self, a: u32, b: u32) -> u32 {
+        if self.subset(b, a) { return a; }
+        if self.subset(a, b) { return b; }
+        let r = self.dup(a);
+        let _ = self.union_into(r, b);
+        return r;
+    }
+}
+
+// Pairs (block, local): per block the locals a pass keeps a row for, ascending, each with its
+// row (0 until a pass sets it).
+pub struct Pairs {
+    pub t: ragged.Ragged<u32>,
+    pub row: vec.Vec<u32>,
+}
+
+pub fn pairs() -> Pairs {
+    return Pairs.{ t: ragged.Ragged::<u32>.new(), row: vec.Vec::<u32>.new() };
+}
+
+impl Pairs {
+    pub fn len(&self) -> usize {
+        return self.row.len();
+    }
+
+    pub fn blocks(&self) -> usize {
+        return self.t.rows();
+    }
+
+    // The next pair of the open block, local l (above the block's last).
+    pub fn push(&mut self, l: u32) {
+        let n = self.t.data().len();
+        let s = self.t.start(self.t.rows());
+        debug.assert(n == s || self.t.data()[n - 1] < l, "mir_set: pairs out of order");
+        self.t.push(l);
+        self.row.push(0);
+    }
+
+    // Closes the open block.
+    pub fn end_block(&mut self) {
+        self.t.end_row();
+    }
+
+    // The locals of block b.
+    pub fn of(&self, b: u32) -> &[u32] from self {
+        return self.t.row(b as usize);
+    }
+
+    // The first pair of block b.
+    pub fn start(&self, b: u32) -> usize {
+        return self.t.start(b as usize);
+    }
+
+    // The pair (b, l) (NONE: l has none in b).
+    pub fn find(&self, b: u32, l: u32) -> u32 {
+        let xs = self.t.row(b as usize);
+        let k = search.lower_bound(xs, l);
+        if k < xs.len() && xs[k] == l { return col.ids(self.t.start(b as usize) + k); }
+        return NONE;
+    }
+
+    // Whether o holds the same pairs (rows not compared).
+    pub fn same(&self, o: &Pairs) -> bool {
+        return self.t.offsets().eq(o.t.offsets()) && self.t.data().eq(o.t.data());
+    }
+}

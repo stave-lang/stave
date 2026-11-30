@@ -1,0 +1,560 @@
+// Closures and threads of the MIR builder (`mb`): closure literals and `spawn` blocks as nested
+// bodies whose captures are locals of their own, the capture and environment loans of the body
+// that evaluates them, `scope` statements with their join local. Each follows the stage0 `cfg`
+// fn of its form step by step.
+//
+// A fn is built body by body (`build_fn`): its own, then every closure body a built body
+// evaluates, in the order of their `fn` / `spawn` tokens (a body's token comes before those of
+// the bodies inside it, so each is built after the one that evaluates it). A body nested in
+// another reads nothing of it but the expression depth at its literal: an outer local it names
+// is a capture, made on first sight with the type of its binding. All bodies of a fn are built
+// or the fn is refused.
+//
+// The captures of a body and how it holds each (`&` or `&mut`) are the capture table's
+// (`captures`), read and never derived: the body that evaluates the literal borrows each
+// captured local in the table's order, and the nested body's own statements must agree (a
+// captured local the table does not list, or a write, `&mut`, move, or activation of one it
+// holds by `&`, refuses the fn). A body the table does not know is refused.
+//
+// A closure literal with captures has an environment in the body that evaluates it: a local, a
+// loan of it every fn value made from the literal holds, and a loan of `*env` that replaces the
+// first in a call's result or a returned value whose type can reach no fn value (`drop_env`,
+// `env_free`). The environments of a body are made before its first statement.
+//
+// A `scope` statement has a join local: each `spawn` in it stores its capture loans there, and
+// the local is read where the scope is left (its end and every exit through it) and used on
+// every path that stops or loops for ever inside it (`hold_spawns`).
+//
+// Not built (the fn is refused): a `spawn` outside a `scope` of its own body, a closure body
+// evaluated twice, a closure literal in a `match` guard (its body is held to what the guard may
+// do), and the closure bodies of a fn whose own body stage0 refuses.
+import bkinds;
+import captures;
+import consteval;
+import generated.node_kinds;
+import generated.terminals;
+import mb;
+import mb_closure_st;
+import mb_core;
+import mb_place;
+import mir;
+import mir_init;
+import stmts;
+import ir.types;
+import prims.col;
+import std.vec;
+
+const NONE: u32 = mb.NONE;
+
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_PARAM: u8 = node_kinds.KIND_PARAM;
+const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
+const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
+
+const F_NESTED: u8 = mb.F_CLOSURE;
+const F_SCOPE: u8 = mb.F_CLOSURE + 1;
+
+const EW: usize = mb_closure_st.EW;
+const JW: usize = mb_closure_st.JW;
+
+impl mb.Builder {
+    pub fn closure_frame(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, op: u8) {
+        if op == F_NESTED {
+            self.f_nested(x, m, top);
+        } else if op == F_SCOPE {
+            self.f_scope(x, m, top);
+        } else {
+            self.unknown(mir.Q_FORM);
+        }
+    }
+
+    // ---------- the bodies of a fn ----------
+
+    // The body of the fn at row g (the last body begun, the scratch reset for it), then the
+    // closure bodies its bodies evaluate. A fn whose own body is refused keeps that state; one
+    // with a closure body stage0 refuses is refused as stage0 does it, once every other body
+    // is built; any other refusal of a closure body is the fn's.
+    pub fn build_fn(&mut self, x: &mb.In, m: &mut mir.Mir, g: usize) {
+        let top = m.bodies() - 1;
+        let (lo, hi) = x.cp.bodies(self.d);
+        self.cl.begin_fn(lo as% u32, hi as% u32);
+        self.begin_body(x, m, NONE, 0, 0);
+        self.frame(mb.F_BODY, g);
+        self.run(x, m);
+        if self.state != mir.S_OK {
+            // stage0 goes on into the closure bodies of a body it refuses, and one of them may
+            // change what it says of the fn
+            if self.state == mir.S_UNSUPPORTED && self.cl.next_reached() != NONE { self.unknown(mir.Q_CLOSURE); }
+            m.refuse(self.state, self.why);
+            return;
+        }
+        let mut ok = self.finish_body(m);
+        while ok && self.next_nested(x, m) {
+            self.run(x, m);
+            if self.state == mir.S_OK {
+                ok = self.finish_body(m);
+            } else if self.state == mir.S_UNSUPPORTED {
+                self.cl.unsupported = true;
+                m.refuse(self.state, self.why);
+            } else {
+                break;
+            }
+        }
+        if self.state == mir.S_OK || self.state == mir.S_UNSUPPORTED {
+            if !self.cl.unsupported { return; }
+            self.state = mir.S_UNSUPPORTED;
+            self.why = mir.U_NESTED;
+        }
+        m.keep(top + 1);
+        m.refuse(self.state, self.why);
+    }
+
+    // Lays the built body out and takes the init dataflow's answers for its drops. False, the
+    // fn refused, when that pass does not answer for the body.
+    fn finish_body(&mut self, m: &mut mir.Mir) -> bool {
+        self.lay_out(m);
+        let b = m.bodies() - 1;
+        if mir_init.decide(m, b) { return true; }
+        self.unknown(mir.Q_INIT);
+        return false;
+    }
+
+    // Begins the next closure body a built body evaluates: its `Mir` body, the scratch, its
+    // frame. False: none is left.
+    fn next_nested(&mut self, x: &mb.In, m: &mut mir.Mir) -> bool {
+        let k = self.cl.next_reached();
+        if k == NONE { return false; }
+        self.cl.next = k + 1;
+        let row = (self.cl.lo + k) as usize;
+        let node = x.cp.node.as_slice()[row] as usize;
+        let depth = self.cl.depth.as_slice()[k as usize];
+        let around = self.cl.around.as_slice()[k as usize];
+        let self_row = self.self_row;
+        let _ = m.begin(self.d, k, around, node as% u32);
+        self.reset(x, m, self.d, self.it, self.base, self.g);
+        self.depth = depth;
+        self.self_row = self_row;
+        self.begin_body(x, m, row as% u32, (node - x.tree.size.as_slice()[node] as usize) as% u32, node as% u32);
+        self.frame(F_NESTED, node);
+        return true;
+    }
+
+    // The closure scratch of the body begun (capture row `row`, NONE: the fn's own; a closure
+    // body's rows first..=last), and the environments of the closure literals it evaluates:
+    // those with captures whose smallest body around is this one, each with its two loans.
+    fn begin_body(&mut self, x: &mb.In, m: &mut mir.Mir, row: u32, first: u32, last: u32) {
+        self.cl.begin_body(row, first, last);
+        let mut unit = NONE;
+        for c in self.cl.lo as usize..self.cl.hi as usize {
+            if x.cp.kind.as_slice()[c] != captures.CK_LITERAL || x.cp.parent.as_slice()[c] != row || x.cp.caps.row_len(c) == 0 { continue; }
+            if unit == NONE {
+                let none = vec.Vec::<u32>.new();
+                unit = x.sg.cx.tab.find(types.TK_TUPLE, 0, 0, none.as_slice());
+            }
+            if unit == NONE {
+                self.unknown(mir.Q_TYPE);
+                return;
+            }
+            let node = x.cp.node.as_slice()[c];
+            let local = self.named_local(m, unit, mir.R_ENV, node, 0);
+            let loan = self.new_loan(m, local, 0, 0, unit, node, 0);
+            self.value(mb.V_PLACE, local, 0, 0, unit);
+            self.project(m, mir.PJ_DEREF, 0, unit);
+            let plo = self.v_plo.as_slice()[self.v_tag.len() - 1];
+            self.pop_value();
+            let passive = self.new_loan(m, local, plo, 1, unit, node, 0);
+            self.cl.envs.push(node);
+            self.cl.envs.push(local);
+            self.cl.envs.push(loan);
+            self.cl.envs.push(passive);
+        }
+    }
+
+    // The body of a closure literal or `spawn` at row n: the literal's params as locals of the
+    // outermost scope, its block, then the end of the body.
+    fn f_nested(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let n = self.f_n.as_slice()[top] as usize;
+        if self.f_ph.as_slice()[top] == 0 {
+            self.f_ph.as_mut_slice()[top] = 1;
+            self.push_scope();
+            let mut blk = NONE;
+            if x.cp.kind.as_slice()[self.cl.row as usize] == captures.CK_LITERAL {
+                let ps = consteval.child(x.tree, self.base, n, K_PARAMS);
+                if ps != NONE {
+                    let ks = x.tree.kids.row(ps as usize);
+                    for i in 0..ks.len() {
+                        let p = self.base + ks[i] as usize;
+                        // a param is one name
+                        if consteval.kind(x.tree, p) != K_PARAM || consteval.tk(x.t, x.tree.tok.as_slice()[p]) != terminals.T_IDENT {
+                            self.unknown(mir.Q_PATTERN);
+                            return;
+                        }
+                        let ty = x.loc[p];
+                        if !mb_core.is_ty(ty) {
+                            self.unknown(mir.Q_TYPE);
+                            return;
+                        }
+                        let l = self.named_local(m, ty, mir.R_PARAM, p as% u32, 0);
+                        let lr = m.lo(self.body, mir.P_LOCAL) + l as usize;
+                        m.l_param.as_mut_slice()[lr] = i as% u32;
+                        self.by_node.as_mut_slice()[p - self.lo] = l;
+                        self.sc_local.push(l);
+                    }
+                }
+                blk = consteval.child(x.tree, self.base, n, K_BLOCK);
+            } else {
+                let ks = x.tree.kids.row(n);
+                if ks.len() > 0 { blk = (self.base + ks[0] as usize) as% u32; }
+            }
+            if blk == NONE {
+                self.unknown(mir.Q_CLOSURE);
+                return;
+            }
+            self.frame(mb.F_BLOCK, blk as usize);
+            return;
+        }
+        self.pop_frame();
+        if self.open() {
+            self.exit_path(x, m, 0, 0, 0, 0, true, mir.DP_END, NONE);
+            self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
+            self.use_stmt(m, mir.K_RETURN, n as% u32);
+            self.terminate(mir.T_RETURN, NONE, NONE);
+        }
+        self.check_shared(m);
+    }
+
+    // The statements of the closure body just built agree with the capture table: none writes,
+    // borrows by `&mut`, moves, or activates a loan of a local the body holds by `&`.
+    fn check_shared(&mut self, m: &mir.Mir) {
+        if self.cl.shared.len() == 0 { return; }
+        let o0 = m.lo(self.body, mir.P_OPND);
+        let n0 = m.lo(self.body, mir.P_LOAN);
+        let mut bad = false;
+        for s in 0..self.stm.len() {
+            let kind = self.stm.kind.as_slice()[s];
+            if kind == mir.K_ACTIVATE {
+                if self.is_shared(m.n_local.as_slice()[n0 + self.stm.loan.as_slice()[s] as usize]) { bad = true; }
+                continue;
+            }
+            if kind != mir.K_ASSIGN { continue; }
+            if self.stm.flags.as_slice()[s] & mir.SF_INIT == 0 && self.is_shared(self.stm.local.as_slice()[s]) { bad = true; }
+            let rv = self.stm.rv.as_slice()[s];
+            if rv == mir.RV_REF { continue; }
+            let o = o0 + self.stm.opd_lo.as_slice()[s] as usize;
+            for j in 0..self.stm.opd_n.as_slice()[s] as usize {
+                // the operand of a `&mut` is the place borrowed
+                let hit = rv == mir.RV_REF_MUT || m.o_mode.as_slice()[o + j] == mir.O_MOVE;
+                if hit && self.is_shared(m.o_local.as_slice()[o + j]) { bad = true; }
+            }
+        }
+        if bad { self.unknown(mir.Q_CLOSURE); }
+    }
+
+    // Whether local l is a capture the body being built holds by `&`.
+    fn is_shared(&self, l: u32) -> bool {
+        for i in 0..self.cl.shared.len() {
+            if self.cl.shared.as_slice()[i] == l { return true; }
+        }
+        return false;
+    }
+
+    // ---------- captures ----------
+
+    // The local of binding row bg, NONE when the body has none: one bound in the body, or, in
+    // a closure body, an outer local, which becomes a capture on first sight (its type the
+    // binding's, held as the capture table says). An outer local the table does not list
+    // refuses the fn.
+    pub fn local_at(&mut self, x: &mb.In, m: &mut mir.Mir, bg: usize) -> u32 {
+        let have = self.by_node.as_slice()[bg - self.lo];
+        if have != NONE || self.cl.row == NONE { return have; }
+        if bg >= self.cl.first as usize && bg <= self.cl.last as usize { return NONE; }
+        let caps = x.cp.caps.row(self.cl.row as usize);
+        let mut mode = captures.M_REF;
+        let mut listed = false;
+        for i in 0..caps.len() {
+            if caps[i].binding as usize != bg { continue; }
+            listed = true;
+            mode = caps[i].mode;
+        }
+        let ty = x.loc[bg];
+        if !listed || !mb_core.is_ty(ty) {
+            self.unknown(if listed then mir.Q_TYPE else mir.Q_CLOSURE);
+            return NONE;
+        }
+        let mutable = consteval.kind(x.tree, bg) == K_PATTERN && consteval.tk(x.t, x.tree.tok.as_slice()[bg]) == terminals.T_KW_MUT;
+        let fl = (if mutable then mir.LF_MUT else 0u16) | (if mode == captures.M_MUT then mir.LF_CAPTURE_MUT else 0u16);
+        let l = self.named_local(m, ty, mir.R_CAPTURE, bg as% u32, fl);
+        self.by_node.as_mut_slice()[bg - self.lo] = l;
+        if mode == captures.M_REF { self.cl.shared.push(l); }
+        return l;
+    }
+
+    // The closure body of capture row `row` is evaluated here: it is built after this body.
+    fn reach(&mut self, row: u32) {
+        let k = (row - self.cl.lo) as usize;
+        if self.cl.reached.as_slice()[k] {
+            self.unknown(mir.Q_CLOSURE);
+            return;
+        }
+        self.cl.reached.as_mut_slice()[k] = true;
+        self.cl.depth.as_mut_slice()[k] = self.depth;
+        self.cl.around.as_mut_slice()[k] = self.body as% u32;
+    }
+
+    // One capture loan per captured local of the closure body of row `row`, made at row n, in
+    // the table's order; each loan's temporary waits as an operand. How many wait.
+    fn capture_ops(&mut self, x: &mb.In, m: &mut mir.Mir, row: u32, n: usize) -> usize {
+        let count = x.cp.caps.row_len(row as usize);
+        let mut k: usize = 0;
+        for i in 0..count {
+            let cap = x.cp.caps.row(row as usize)[i];
+            let l = self.local_at(x, m, cap.binding as usize);
+            if l == NONE {
+                // a captured local this body has no local for
+                self.unknown(mir.Q_CLOSURE);
+                return k;
+            }
+            self.value(mb.V_PLACE, l, 0, 0, self.local_ty(m, l));
+            let before = m.n_local.len();
+            let _ = self.borrow(x, m, n, cap.mode == captures.M_MUT, false);
+            if m.n_local.len() > before {
+                let f = m.n_flags.as_slice()[before];
+                m.n_flags.as_mut_slice()[before] = f | mir.NF_CAPTURE;
+            }
+            if self.state == mir.S_UNKNOWN { return k; }
+            if self.operand(x, m, n, true) { k = k + 1; }
+        }
+        return k;
+    }
+
+    // The closure literal at primary row n: its capture loans and the loan of its environment
+    // in one value of the literal's type.
+    pub fn enter_closure(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize) {
+        let row = x.cp.row_of(self.d, n as% u32);
+        if row == NONE || !x.cp.known.as_slice()[row as usize] || consteval.child(x.tree, self.base, n, K_BLOCK) == NONE {
+            self.unknown(mir.Q_CLOSURE);
+            return;
+        }
+        // a closure written in a guard is held to what a guard may do: its body is not built
+        for i in 0..self.os_node.len() {
+            if x.st.bound.as_slice()[self.os_node.as_slice()[i] as usize] == stmts.B_GUARD {
+                self.unknown(mir.Q_CLOSURE);
+                return;
+            }
+        }
+        self.reach(row);
+        let mut k = self.capture_ops(x, m, row, n);
+        if self.state == mir.S_UNKNOWN { return; }
+        let mut e: usize = 0;
+        while e < self.cl.envs.len() && self.cl.envs.as_slice()[e + mb_closure_st.E_NODE] != n as% u32 {
+            e = e + EW;
+        }
+        if e < self.cl.envs.len() && self.open() {
+            let env = self.cl.envs.as_slice()[e + mb_closure_st.E_LOCAL];
+            let loan = self.cl.envs.as_slice()[e + mb_closure_st.E_LOAN];
+            let unit = self.local_ty(m, env);
+            let rty = mb_place.ref_ty(x, false, unit);
+            if rty == NONE {
+                self.unknown(mir.Q_TYPE);
+                return;
+            }
+            let t = self.temp(x, m, rty, n as% u32, NONE);
+            self.pending(mir.O_COPY, env, 0, 0, unit, n as% u32);
+            let s = self.assign(m, n as% u32, t, 0, 0, rty, true, mir.RV_REF, 1);
+            if s != NONE { self.stm.loan.as_mut_slice()[s as usize] = loan; }
+            self.op_of_place(x, m, t, 0, 0, rty, n as% u32, true);
+            k = k + 1;
+        }
+        let _ = self.put_temp(x, m, mir.RV_AGG, k, x.nty[n], n);
+    }
+
+    // ---------- environments ----------
+
+    // Local l holds a value of type ty: when the type carries origins and can reach no fn value,
+    // each environment loan in them is swapped for that environment's loan of `*env`.
+    fn env_swap(&mut self, x: &mb.In, l: u32, ty: u32) {
+        let b = self.bits(x, ty);
+        if b & bkinds.B_REF == 0 || b & bkinds.B_FN != 0 || self.cur == NONE { return; }
+        let mut e: usize = 0;
+        while e < self.cl.envs.len() {
+            let s = self.stm.add(mir.K_ACTIVATE, NONE, self.cur);
+            self.stm.local.as_mut_slice()[s] = l;
+            self.stm.loan.as_mut_slice()[s] = self.cl.envs.as_slice()[e + mb_closure_st.E_LOAN];
+            self.stm.x.as_mut_slice()[s] = self.cl.envs.as_slice()[e + mb_closure_st.E_PASSIVE];
+            e = e + EW;
+        }
+    }
+
+    // The result of a call, of type ty, on top of the value stack: its temporary without the
+    // environment loans a value of that type cannot hold.
+    pub fn drop_env(&mut self, x: &mb.In, ty: u32) {
+        if self.cl.envs.len() == 0 || self.state == mir.S_UNKNOWN { return; }
+        let i = self.v_tag.len() - 1;
+        if self.v_tag.as_slice()[i] != mb.V_PLACE { return; }
+        self.env_swap(x, self.v_local.as_slice()[i], ty);
+    }
+
+    // The last waiting operand is returned: without environment loans where its type cannot
+    // hold them. A part of a local is copied out first, so the local keeps its own.
+    pub fn env_free(&mut self, x: &mb.In, m: &mut mir.Mir) {
+        if self.cl.envs.len() == 0 { return; }
+        let i = self.p_mode.len() - 1;
+        if self.p_mode.as_slice()[i] == mir.O_CONST { return; }
+        let ty = self.p_ty.as_slice()[i];
+        let b = self.bits(x, ty);
+        if b & bkinds.B_REF == 0 || b & bkinds.B_FN != 0 { return; }
+        let local = self.p_local.as_slice()[i];
+        if self.p_pn.as_slice()[i] == 0 {
+            self.env_swap(x, local, ty);
+            return;
+        }
+        let l = self.named_local(m, ty, mir.R_ANON, NONE, 0);
+        let _ = self.assign(m, NONE, l, 0, 0, ty, true, mir.RV_USE, 1);
+        self.env_swap(x, l, ty);
+        self.pending(mir.O_COPY, l, 0, 0, ty, NONE);
+    }
+
+    // ---------- `scope` and `spawn` ----------
+
+    // The `spawn` statement at row s: its capture loans go into the join local of the
+    // innermost `scope`, beside those of the threads spawned before.
+    pub fn enter_spawn(&mut self, x: &mb.In, m: &mut mir.Mir, s: usize) {
+        let row = x.cp.row_of(self.d, s as% u32);
+        let nj = self.cl.joins.len();
+        if row == NONE || !x.cp.known.as_slice()[row as usize] || nj == 0 || x.tree.kids.row(s).len() == 0 {
+            self.unknown(mir.Q_SPAWN);
+            return;
+        }
+        self.reach(row);
+        let k = self.capture_ops(x, m, row, s);
+        if self.state == mir.S_UNKNOWN { return; }
+        let j = self.cl.joins.as_slice()[nj - JW + mb_closure_st.J_LOCAL];
+        self.value(mb.V_PLACE, j, 0, 0, NONE);
+        self.project(m, mir.PJ_FIELD, 0, NONE);
+        let plo = self.v_plo.as_slice()[self.v_tag.len() - 1];
+        self.pop_value();
+        let _ = self.assign(m, s as% u32, j, plo, 1, NONE, true, mir.RV_AGG, k);
+    }
+
+    // The `scope` statement at row s.
+    pub fn enter_scope(&mut self, x: &mb.In, m: &mut mir.Mir, s: usize) {
+        if x.tree.kids.row(s).len() > 0 { self.frame(F_SCOPE, s); }
+    }
+
+    // `scope { .. }`: a scope with the join local, empty on every entry; the block's statements
+    // while the path is open; then the join, a read of the local, before the scope's locals end.
+    fn f_scope(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
+        let s = self.f_n.as_slice()[top] as usize;
+        let b = self.base + x.tree.kids.row(s)[0] as usize;
+        if self.f_a.as_slice()[top] == 0 {
+            self.push_scope();
+            let j = self.temp(x, m, NONE, s as% u32, s as% u32);
+            let jr = m.lo(self.body, mir.P_LOCAL) + j as usize;
+            m.l_role.as_mut_slice()[jr] = mir.R_JOIN;
+            let _ = self.assign(m, NONE, j, 0, 0, NONE, true, mir.RV_AGG, 0);
+            self.cl.joins.push(self.sc_lo.len() as% u32);
+            self.cl.joins.push(j);
+            self.cl.joins.push((m.lp_head.len() - m.lo(self.body, mir.P_LOOP)) as% u32);
+            self.f_a.as_mut_slice()[top] = j + 1;
+            self.f_b.as_mut_slice()[top] = self.cur;
+            self.f_c.as_mut_slice()[top] = self.k_term.len() as% u32;
+        }
+        let ks = x.tree.kids.row(b);
+        let i = self.f_ph.as_slice()[top] as usize;
+        if i < ks.len() && self.open() {
+            self.f_ph.as_mut_slice()[top] = (i + 1) as% u32;
+            self.frame(mb.F_STMT, self.base + ks[i] as usize);
+            return;
+        }
+        let j = self.f_a.as_slice()[top] - 1;
+        let entry = self.f_b.as_slice()[top];
+        let first = self.f_c.as_slice()[top] as usize;
+        self.pop_frame();
+        let nj = self.cl.joins.len() - JW;
+        let loops = self.cl.joins.as_slice()[nj + mb_closure_st.J_LOOPS] as usize;
+        self.cl.joins.truncate(nj);
+        self.hold_spawns(m, j, entry, first, loops);
+        self.pending(mir.O_COPY, j, 0, 0, NONE, s as% u32);
+        self.use_stmt(m, mir.K_READ, s as% u32);
+        self.pop_scope(x, m);
+    }
+
+    // The joins of the `scope` statements whose scope is s, left by an exit: a read of each
+    // join local, before the scope's locals are dropped.
+    pub fn exit_joins(&mut self, m: &mut mir.Mir, s: usize) {
+        let mut i: usize = 0;
+        while i < self.cl.joins.len() {
+            if self.cl.joins.as_slice()[i + mb_closure_st.J_DEPTH] as usize == s + 1 {
+                let j = self.cl.joins.as_slice()[i + mb_closure_st.J_LOCAL];
+                self.pending(mir.O_COPY, j, 0, 0, NONE, NONE);
+                self.use_stmt(m, mir.K_READ, NONE);
+            }
+            i = i + JW;
+        }
+    }
+
+    // The threads of a `scope` run until its join, so their loans stay live on every path
+    // through its body, also on one that never reaches the join: a block of the body (`entry`
+    // and those from `first` on, the open one apart) that stops, or that leads to the head of a
+    // loop of the body (those from `loops` on) whose head does not reach its exit, uses the
+    // join local j at its end: the local assigned to itself, which is no join.
+    fn hold_spawns(&mut self, m: &mut mir.Mir, j: u32, entry: u32, first: usize, loops: usize) {
+        self.tmp.clear();
+        for r in m.lo(self.body, mir.P_LOOP) + loops..m.lp_head.len() {
+            let head = m.lp_head.as_slice()[r];
+            if !self.reaches(head, m.lp_exit.as_slice()[r]) { self.tmp.push(head); }
+        }
+        let cur = self.cur;
+        let nb = self.k_term.len();
+        let mut b = entry as usize;
+        while b < nb {
+            let mut uses = self.k_term.as_slice()[b] == mir.T_UNREACHABLE;
+            self.cl.work.clear();
+            self.succs(b);
+            for i in 0..self.cl.work.len() {
+                for h in 0..self.tmp.len() {
+                    if self.cl.work.as_slice()[i] == self.tmp.as_slice()[h] { uses = true; }
+                }
+            }
+            if uses && b as% u32 != cur {
+                self.cur = b as% u32;
+                self.pending(mir.O_COPY, j, 0, 0, NONE, NONE);
+                let _ = self.assign(m, NONE, j, 0, 0, NONE, true, mir.RV_USE, 1);
+            }
+            b = if b < first then first else b + 1;
+        }
+        self.cur = cur;
+    }
+
+    // Whether block `to` is reached from block `start` along the edges made so far.
+    fn reaches(&mut self, start: u32, to: u32) -> bool {
+        self.cl.seen = col.filled(self.k_term.len(), false);
+        self.cl.work.clear();
+        self.cl.work.push(start);
+        while self.cl.work.len() > 0 {
+            let b = self.cl.work.as_slice()[self.cl.work.len() - 1];
+            self.cl.work.truncate(self.cl.work.len() - 1);
+            if b == to { return true; }
+            if self.cl.seen.as_slice()[b as usize] { continue; }
+            self.cl.seen.as_mut_slice()[b as usize] = true;
+            self.succs(b as usize);
+        }
+        return false;
+    }
+
+    // The successors of block b, onto the work list.
+    fn succs(&mut self, b: usize) {
+        let s0 = self.k_s0.as_slice()[b];
+        let s1 = self.k_s1.as_slice()[b];
+        if s1 != NONE && s1 & mb.WIDE != 0 {
+            // a branch to a list of blocks: `k_wide[s0..]`
+            for i in s0 as usize..s0 as usize + (s1 & ~mb.WIDE) as usize {
+                let s = self.k_wide.as_slice()[i];
+                self.cl.work.push(s);
+            }
+            return;
+        }
+        if s0 != NONE { self.cl.work.push(s0); }
+        if s1 != NONE { self.cl.work.push(s1); }
+    }
+}

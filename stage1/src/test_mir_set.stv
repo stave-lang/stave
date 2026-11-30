@@ -1,0 +1,402 @@
+// Tests of the per-body sets of the borrow passes (`mir_set`): every row operation against a
+// plain matrix of bools on seeded random operation sequences, the atom numbering against its
+// definition on random bodies, the pair table, and the block order and predecessor lists of
+// hand-built CFGs.
+import mir;
+import mir_set;
+import prims.col;
+import prims.test_util;
+import std.debug;
+import std.vec;
+
+const NONE: u32 = mir_set.NONE;
+
+// The model of a row pool: row r is b[r * n..(r + 1) * n].
+struct Model {
+    n: usize,
+    rows: usize,
+    b: vec.Vec<bool>,
+}
+
+impl Model {
+    fn add(&mut self) -> u32 {
+        for _i in 0..self.n {
+            self.b.push(false);
+        }
+        self.rows = self.rows + 1;
+        return (self.rows - 1) as% u32;
+    }
+
+    fn get(&self, r: u32, x: u32) -> bool {
+        return self.b.as_slice()[r as usize * self.n + x as usize];
+    }
+
+    fn put(&mut self, r: u32, x: u32, v: bool) {
+        self.b.as_mut_slice()[r as usize * self.n + x as usize] = v;
+    }
+
+    fn sub(&self, a: u32, c: u32) -> bool {
+        for x in 0..self.n {
+            if self.get(a, x as% u32) && !self.get(c, x as% u32) { return false; }
+        }
+        return true;
+    }
+}
+
+// Whether row r of p holds the model's members, by `has`, `count`, and a walk with `next`.
+fn row_agrees(p: &mir_set.Rows, md: &Model, r: u32) -> bool {
+    let mut n: usize = 0;
+    for x in 0..md.n {
+        let v = md.get(r, x as% u32);
+        if p.has(r, x as% u32) != v { return false; }
+        if v { n = n + 1; }
+    }
+    if p.count(r) != n { return false; }
+    let mut seen: usize = 0;
+    let mut x = p.next(r, 0);
+    while x != NONE {
+        if !md.get(r, x) { return false; }
+        seen = seen + 1;
+        x = p.next(r, x + 1);
+    }
+    return seen == n;
+}
+
+fn agrees(p: &mir_set.Rows, md: &Model) -> bool {
+    if p.len() != md.rows { return false; }
+    for r in 0..md.rows {
+        if !row_agrees(p, md, r as% u32) { return false; }
+    }
+    return true;
+}
+
+// A row of the pool, any (`any0`) or other than row 0.
+fn pick(g: &mut test_util.Rng, md: &Model, any0: bool) -> u32 {
+    if any0 || md.rows < 2 { return g.below(md.rows as u64) as% u32; }
+    return (1 + g.below((md.rows - 1) as u64)) as% u32;
+}
+
+// `ops` random operations on a pool over 0..atoms and on the model, compared after each.
+fn random_ops(seed: u64, atoms: usize, ops: usize) -> bool {
+    let mut g = test_util.Rng.new(seed);
+    let mut p = mir_set.rows(atoms);
+    let mut md = Model.{ n: atoms, rows: 0, b: vec.Vec::<bool>.new() };
+    let _ = md.add();
+    if p.width() != (atoms + 63) / 64 || p.atoms() != atoms { return false; }
+    for _i in 0..ops {
+        let op = g.below(13);
+        if md.rows < 6 || op == 0 {
+            let r = p.add();
+            if r != md.add() { return false; }
+            continue;
+        }
+        if op == 1 {
+            let s = pick(&mut g, &md, true);
+            let r = p.dup(s);
+            let q = md.add();
+            if r != q { return false; }
+            for x in 0..atoms {
+                let v = md.get(s, x as% u32);
+                md.put(q, x as% u32, v);
+            }
+        } else if op == 2 {
+            let d = pick(&mut g, &md, false);
+            let s = pick(&mut g, &md, true);
+            p.copy_row(d, s);
+            for x in 0..atoms {
+                let v = md.get(s, x as% u32);
+                md.put(d, x as% u32, v);
+            }
+        } else if op == 3 {
+            let d = pick(&mut g, &md, false);
+            let s = pick(&mut g, &md, true);
+            let mut grew = false;
+            for x in 0..atoms {
+                if md.get(s, x as% u32) && !md.get(d, x as% u32) {
+                    md.put(d, x as% u32, true);
+                    grew = true;
+                }
+            }
+            if p.union_into(d, s) != grew { return false; }
+        } else if op == 4 {
+            let a = pick(&mut g, &md, true);
+            let c = pick(&mut g, &md, true);
+            if p.same(a, c) != (md.sub(a, c) && md.sub(c, a)) { return false; }
+        } else if op == 5 {
+            let a = pick(&mut g, &md, true);
+            let c = pick(&mut g, &md, true);
+            if p.subset(a, c) != md.sub(a, c) { return false; }
+        } else if op == 6 {
+            let d = pick(&mut g, &md, false);
+            p.clear(d);
+            for x in 0..atoms {
+                md.put(d, x as% u32, false);
+            }
+        } else if atoms == 0 {
+            continue;
+        } else if op == 7 || op == 8 {
+            // inserts twice as often as removes, so rows fill up
+            let d = pick(&mut g, &md, false);
+            let x = g.below(atoms as u64) as% u32;
+            let add = op == 7 || g.below(3) == 0;
+            let was = md.get(d, x);
+            md.put(d, x, add);
+            let changed = if add then p.insert(d, x) else p.remove(d, x);
+            if changed != (was != add) { return false; }
+        } else if op == 9 {
+            let r = pick(&mut g, &md, true);
+            let x = g.below(atoms as u64 + 2) as% u32;
+            let mut want = NONE;
+            let mut y = x as usize;
+            while y < atoms {
+                if md.get(r, y as% u32) {
+                    want = y as% u32;
+                    y = atoms;
+                }
+                y = y + 1;
+            }
+            if p.next(r, x) != want { return false; }
+        } else if op == 10 {
+            let r = pick(&mut g, &md, true);
+            let a = g.below(atoms as u64 + 1) as% u32;
+            let c = g.below(atoms as u64 + 1) as% u32;
+            let (lo, hi) = if a <= c then (a, c) else (c, a);
+            let mut want = false;
+            for x in lo..hi {
+                if md.get(r, x) { want = true; }
+            }
+            if p.any_in(r, lo, hi) != want { return false; }
+        } else if op == 11 {
+            let a = pick(&mut g, &md, true);
+            let c = pick(&mut g, &md, true);
+            let n = p.len() as% u32;
+            let j = p.join(a, c);
+            let want = if md.sub(c, a) then a else if md.sub(a, c) then c else n;
+            if j != want { return false; }
+            if j == n {
+                let q = md.add();
+                for x in 0..atoms {
+                    let v = md.get(a, x as% u32) || md.get(c, x as% u32);
+                    md.put(q, x as% u32, v);
+                }
+            }
+        } else {
+            // a member set, then the same row read back word by word
+            let r = pick(&mut g, &md, true);
+            let w = p.row(r);
+            for x in 0..atoms {
+                let bit = (w[x / 64] >> (x % 64) as u64) & 1 == 1;
+                if bit != md.get(r, x as% u32) { return false; }
+            }
+        }
+        if !agrees(&p, &md) { return false; }
+    }
+    return p.size() == md.rows * p.width();
+}
+
+test fn mir_set_rows_match_a_bool_matrix() {
+    let sizes = [0usize, 1, 2, 63, 64, 65, 127, 128, 129, 200];
+    for i in 0..sizes.len() {
+        for s in 0..3u64 {
+            debug.assert(random_ops(1 + 977 * s + 31 * i as u64, sizes[i], 400), "a row operation differs from the model");
+        }
+    }
+}
+
+test fn mir_set_row_zero_and_empty_atoms() {
+    let mut p = mir_set.rows(0);
+    debug.assert(p.width() == 0 && p.len() == 1 && p.count(0) == 0 && p.next(0, 0) == NONE, "no atoms");
+    let r = p.add();
+    debug.assert(r == 1 && p.same(0, 1) && p.subset(1, 0) && p.join(0, 1) == 0 && !p.any_in(1, 0, 0), "an empty row over no atoms");
+    let mut q = mir_set.rows(70);
+    let a = q.add();
+    let _ = q.insert(a, 69);
+    let _ = q.insert(a, 0);
+    debug.assert(q.next(a, 1) == 69 && q.next(a, 70) == NONE && q.any_in(a, 64, 70) && !q.any_in(a, 1, 69), "members at both ends");
+    debug.assert(q.count(0) == 0 && q.join(0, a) == a && q.join(a, a) == a, "row 0 stays empty, a join of covered rows makes none");
+    debug.assert(q.len() == 2, "no row made");
+}
+
+// The atoms by their definition: loan j's atom is the number of loans of a smaller key
+// (local, class, loan).
+fn atoms_agree(seed: u64) -> bool {
+    let mut g = test_util.Rng.new(seed);
+    let nl = 1 + g.below(12) as usize;
+    let nn = g.below(30) as usize;
+    let flag_set = [0u8, mir.NF_MUT, mir.NF_MUT | mir.NF_RESERVED, mir.NF_CAPTURE, mir.NF_MUT | mir.NF_CAST];
+    let mut nloc = vec.Vec::<u32>.new();
+    let mut nfl = vec.Vec::<u8>.new();
+    for _j in 0..nn {
+        nloc.push(g.below(nl as u64) as% u32);
+        nfl.push(flag_set[g.below(5) as usize]);
+    }
+    // params: a random subset of the locals, param indices in a random order
+    let mut lp = col.filled(nl, NONE);
+    let mut trk = col.filled(nl, NONE);
+    let mut np: u32 = 0;
+    for l in 0..nl {
+        if g.below(2) == 0 {
+            lp.as_mut_slice()[l] = np;
+            np = np + 1;
+        }
+        if g.below(3) != 0 { trk.as_mut_slice()[l] = l as% u32; }
+    }
+    for i in 0..nl {
+        let j = g.below(nl as u64) as usize;
+        let a = lp.as_slice()[i];
+        let b = lp.as_slice()[j];
+        lp.as_mut_slice()[i] = b;
+        lp.as_mut_slice()[j] = a;
+    }
+    let at = mir_set.atoms(nloc.as_slice(), nfl.as_slice(), lp.as_slice(), trk.as_slice());
+    let mut cls = vec.Vec::<u32>.new();
+    for j in 0..nn {
+        let f = nfl.as_slice()[j];
+        cls.push(if f & mir.NF_MUT != 0 && f & mir.NF_RESERVED == 0 then 0u32 else 1u32);
+    }
+    if at.loans() != nn { return false; }
+    for j in 0..nn {
+        let mut rank: u32 = 0;
+        for k in 0..nn {
+            let lk = nloc.as_slice()[k];
+            let lj = nloc.as_slice()[j];
+            let ck = cls.as_slice()[k];
+            let cj = cls.as_slice()[j];
+            if lk < lj || (lk == lj && (ck < cj || (ck == cj && k < j))) { rank = rank + 1; }
+        }
+        if at.of_loan.as_slice()[j] != rank || at.loan.as_slice()[rank as usize] != j as% u32 { return false; }
+    }
+    let mut before: u32 = 0;
+    for l in 0..nl {
+        let mut nm: u32 = 0;
+        let mut no: u32 = 0;
+        for j in 0..nn {
+            if nloc.as_slice()[j] as usize != l { continue; }
+            if cls.as_slice()[j] == 0 { nm = nm + 1; } else { no = no + 1; }
+        }
+        let (s, mi, e) = at.range(l as% u32);
+        if s != before || mi != before + nm || e != before + nm + no { return false; }
+        before = e;
+    }
+    // param atoms: tracked params ascending by param index
+    let mut k: u32 = 0;
+    for q in 0..np {
+        for l in 0..nl {
+            if lp.as_slice()[l] != q || trk.as_slice()[l] == NONE { continue; }
+            if at.p.as_slice()[l] != nn as% u32 + 2 * k || at.p_local.as_slice()[k as usize] != l as% u32 { return false; }
+            k = k + 1;
+        }
+    }
+    for l in 0..nl {
+        let is_p = lp.as_slice()[l] != NONE && trk.as_slice()[l] != NONE;
+        if !is_p && at.p.as_slice()[l] != NONE { return false; }
+    }
+    return at.n == nn as% u32 + 2 * k && at.p_local.len() == k as usize;
+}
+
+test fn mir_set_atoms_follow_their_definition() {
+    for s in 0..200u64 {
+        debug.assert(atoms_agree(7 + 13 * s), "an atom number differs from its definition");
+    }
+}
+
+test fn mir_set_pairs_find() {
+    let mut ps = mir_set.pairs();
+    ps.push(2);
+    ps.push(5);
+    ps.end_block();
+    ps.end_block();
+    ps.push(0);
+    ps.end_block();
+    debug.assert(ps.blocks() == 3 && ps.len() == 3 && ps.start(2) == 2, "three blocks, three pairs");
+    debug.assert(ps.find(0, 5) == 1 && ps.find(0, 3) == NONE && ps.find(1, 2) == NONE && ps.find(2, 0) == 2, "find by (block, local)");
+    debug.assert(ps.of(0).eq(&[2u32, 5]) && ps.of(1).len() == 0, "the locals of a block");
+    let mut qs = mir_set.pairs();
+    qs.push(2);
+    qs.push(5);
+    qs.end_block();
+    qs.end_block();
+    qs.push(0);
+    qs.end_block();
+    debug.assert(ps.same(&qs), "equal tables");
+    qs.push(1);
+    qs.end_block();
+    debug.assert(!ps.same(&qs), "a table with one more block");
+}
+
+// The CFG whose block b has the successors n[b] next ones of succ.
+fn graph(n: &[u32], succ: &[u32]) -> mir_set.Cfg {
+    let mut lo = vec.Vec::<u32>.new();
+    let mut acc: u32 = 0;
+    lo.push(0);
+    for b in 0..n.len() {
+        acc = acc + n[b];
+        lo.push(acc);
+    }
+    let mut s = vec.Vec::<u32>.new();
+    s.extend_from_slice(succ);
+    return mir_set.cfg(lo, s);
+}
+
+// Whether c has reverse postorder `order` and block b the predecessors preds[pn[b]..].
+fn shape(c: &mir_set.Cfg, order: &[u32], pn: &[u32], preds: &[u32]) -> bool {
+    if !c.order.as_slice().eq(order) || c.blocks() != pn.len() { return false; }
+    let mut at: usize = 0;
+    for b in 0..pn.len() {
+        let want = &preds[at..at + pn[b] as usize];
+        if !c.preds(b as% u32).eq(want) { return false; }
+        at = at + pn[b] as usize;
+    }
+    for i in 0..order.len() {
+        if c.at.as_slice()[order[i] as usize] != i as% u32 { return false; }
+    }
+    for b in 0..pn.len() {
+        let mut inside = false;
+        for i in 0..order.len() {
+            if order[i] as usize == b { inside = true; }
+        }
+        if inside != c.reached(b as% u32) { return false; }
+    }
+    return at == preds.len();
+}
+
+test fn mir_set_cfg_order_and_preds() {
+    // diamond: b0 -> b1 b2 -> b3
+    let d = graph(&[2u32, 1, 1, 0], &[1u32, 2, 3, 3]);
+    debug.assert(shape(&d, &[0u32, 2, 1, 3], &[0u32, 1, 1, 2], &[0u32, 0, 1, 2]), "diamond");
+    // loop: b0 -> b1; b1 -> b2 b3; b2 -> b1 (back edge)
+    let l = graph(&[1u32, 2, 1, 0], &[1u32, 2, 3, 1]);
+    debug.assert(shape(&l, &[0u32, 1, 3, 2], &[0u32, 2, 1, 1], &[0u32, 2, 1, 1]), "loop");
+    // nested loops: outer head b1 (-> b2, exit b5), inner head b2 (-> body b3, exit b4),
+    // b3 -> b2, b4 -> b1
+    let n = graph(&[1u32, 2, 2, 1, 1, 0], &[1u32, 2, 5, 3, 4, 2, 1]);
+    debug.assert(shape(&n, &[0u32, 1, 5, 2, 4, 3], &[0u32, 2, 2, 1, 1, 1], &[0u32, 4, 1, 3, 2, 2, 1]), "nested loops");
+    // a `match` block: b0 branches to b1 b2 b3 b4 and again to b1; each goes to b5, b4 twice
+    let w = graph(&[5u32, 1, 1, 1, 2, 0], &[1u32, 2, 3, 4, 1, 5, 5, 5, 5, 5]);
+    debug.assert(shape(&w, &[0u32, 4, 3, 2, 1, 5], &[0u32, 1, 1, 1, 1, 4], &[0u32, 0, 0, 0, 1, 2, 3, 4]), "N-way branch");
+    debug.assert(w.succs(0).eq(&[1u32, 2, 3, 4, 1]), "successors as the terminator lists them");
+    // unreached blocks: b1 -> b2 and b3 -> b3 are no edges of the reached graph
+    let u = graph(&[1u32, 1, 0, 1], &[2u32, 2, 3]);
+    debug.assert(shape(&u, &[0u32, 2], &[0u32, 0, 1, 0], &[0u32]), "unreached blocks");
+    // self-loop: b1 -> b1 b2
+    let s = graph(&[1u32, 2, 0], &[1u32, 1, 2]);
+    debug.assert(shape(&s, &[0u32, 1, 2], &[0u32, 2, 1], &[0u32, 1, 1]), "self-loop");
+    let one = graph(&[0u32], &[0u32; 0]);
+    debug.assert(shape(&one, &[0u32], &[0u32], &[0u32; 0]), "one block");
+}
+
+test fn mir_set_cfg_of_a_body() {
+    // two bodies laid end to end: the second's ids are its own
+    let mut m = mir.new(2);
+    let _ = m.begin(0, NONE, NONE, 0);
+    m.block(mir.T_RETURN, &[0u32; 0], 0);
+    let _ = m.begin(1, NONE, NONE, 0);
+    m.block(mir.T_BRANCH, &[1u32, 2, 3], 0);
+    m.block(mir.T_GOTO, &[3u32], 0);
+    m.block(mir.T_GOTO, &[3u32], 0);
+    m.block(mir.T_RETURN, &[0u32; 0], 0);
+    let c = mir_set.of_body(&m, 1);
+    debug.assert(shape(&c, &[0u32, 2, 1, 3], &[0u32, 1, 1, 3], &[0u32, 0, 0, 1, 2]), "a branch of three");
+    let c0 = mir_set.of_body(&m, 0);
+    debug.assert(shape(&c0, &[0u32], &[0u32], &[0u32; 0]), "the first body");
+}

@@ -20,10 +20,12 @@
 //   than the table holds, or of the error type) is not; neither is a type without a row. An
 //   unknown answer is never read as Copy or as no drop: its body is unknown.
 //
-// Types: per body the checker checked (its last check), every node and binding type and the
-// decl's own type (a fn's return); `&L` and `&mut L` for every level L a root reaches through
-// references (auto-ref receivers); and every type those reach through components and ADT fields
-// (made on the way). The table grows here, so a later pass only looks types up (`find`).
+// Types: per body the checker checked (its last check), every node and binding type, the
+// decl's own type (a fn's return), and the types its facts name beside them (the type wanted
+// at each coercion site, a target row's type and value); `&L` and `&mut L` for every level L a
+// root reaches through references (auto-ref receivers); and every type those reach through
+// components and ADT fields (made on the way). The table grows here, so a later pass only looks
+// types up (`find`).
 //
 // Passes: the closure as (environment, T) pairs with its component edges; the Copy goals and
 // the `Drop` impl-applies queries, solved once with the checker's goals; `drop`, `ref`, `fn`,
@@ -181,6 +183,25 @@ pub fn build(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: 
         }
         root_e.push(e);
         root_t.push(sg.cx.ty.as_slice()[d]);
+        // a closure's environment: a unit value, borrowed
+        root_e.push(e);
+        root_t.push(sg.cx.tab.unit());
+        // the types wanted at the body's coercion sites
+        let n0 = root_t.len();
+        tc.fx.node_roots(lo, g, &mut root_t);
+        for _k in n0..root_t.len() {
+            root_e.push(e);
+        }
+    }
+    // the types the checker's target rows name, in their body's environment
+    let mut fd = vec.Vec::<u32>.new();
+    let mut ft = vec.Vec::<u32>.new();
+    tc.fx.row_roots(&mut fd, &mut ft);
+    for k in 0..fd.len() {
+        let e = env.as_slice()[fd.as_slice()[k] as usize];
+        if e == NONE { continue; }
+        root_e.push(e);
+        root_t.push(ft.as_slice()[k]);
     }
     let mut bk = build_roots(tc, sg, ds, md, root_e.as_slice(), root_t.as_slice());
     bk.env = env;

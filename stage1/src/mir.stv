@@ -1,0 +1,663 @@
+// MIR (mir/build): the borrow CFG of every fn and method body, the form the passes after the
+// checker read (init dataflow, loans, lowering). Program-wide pools, one segment per body in
+// body order; every id inside a segment is body-local (an index from the segment's start), so a
+// body's rows depend on that body alone and segments built apart can be laid end to end.
+//
+// A body is a fn or method (`k` NONE) or a closure or `spawn` body of one (`k` its index among
+// the fn's closure bodies, `parent` the body around it). Only an `S_OK` body has rows; any other
+// state keeps the header alone: `S_ERROR` (a type error: not built), `S_UNSUPPORTED` and
+// `S_INTERNAL` with `why` (`U_*`, `I_*`: the builder's two refusals, as stage0's), `S_UNKNOWN`
+// with `why` (`Q_*`: a form or fact this stage does not build yet; such a body is never read as
+// built).
+//
+// Pools (`P_*`), per body the rows `lo(b, p)..hi(b, p)`:
+// - locals: type, role (`R_*`), node (a binding's node, a temporary's expression; NONE: none),
+//   param index, and for a temporary the innermost statement open when it was made, the kind of
+//   statement that ends it (`stmts.B_*`), and the token range of the value it holds when that is
+//   not its node's (`mfrom..=mto`, NONE: its node's); flags `LF_*`.
+// - projections of places (`PJ_*`). A place is (local, plo, pn, ty): `pn` projections from
+//   `plo`, and the type of the place.
+// - blocks: terminator (`T_*`), successors (rows of the successor pool), statements (a run of
+//   the statement pool, in order).
+// - statements (`Stm`): kind (`K_*`), node, and by kind a destination place, an rvalue (`RV_*`)
+//   with its operands, loans, the call's token, target fact row, flows and stores.
+// - operands: mode (`O_*`), place, node.
+// - loans: place, creation node, the loan reborrowed whole, flags (`NF_*`).
+// - drops: one row per scheduled drop: point (`DP_*` with its token or node), owner (`DO_*`
+//   with its node, statement, part, value range), head (`H_*`), the holder (the owner key of the
+//   local the dropped place is rooted at, `DO_NONE`: the row has no drop statement); and, from
+//   the init dataflow (`mir_init`), the answer (`RUNS_*`, the same in every row of one point
+//   and owner) and `DF_DUE`. A statement names the row it decides (`Stm.drow`).
+// - loops: head, exit, and the first block after the loop's blocks.
+// - deep: the types whose drop reaches references.
+// - words: per call its flows (argument index << 1 | copy) then its stores (two words each:
+//   target << 1 | view, source << 1 | copy).
+//
+// Nodes are global node rows and tokens global token indices; NONE where stage0 has none.
+import prims.col;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+pub const S_OK: u8 = 0;
+pub const S_ERROR: u8 = 1;
+pub const S_UNSUPPORTED: u8 = 2;
+pub const S_INTERNAL: u8 = 3;
+pub const S_UNKNOWN: u8 = 4;
+
+pub const U_EXPR_DEEP: u8 = 0;
+pub const U_PAT_DEEP: u8 = 1;
+pub const U_NESTED: u8 = 2;
+
+pub const I_UNTYPED: u8 = 0;
+pub const I_STMT: u8 = 1;
+pub const I_TEMP: u8 = 2;
+pub const I_EXIT: u8 = 3;
+
+// Why a body is not built yet: the first such form or fact the builder met.
+pub const Q_NOT_CHECKED: u8 = 0;
+pub const Q_TYPE: u8 = 1;
+pub const Q_KIND: u8 = 2;
+pub const Q_CONTRACT: u8 = 3;
+pub const Q_PATTERN: u8 = 4;
+pub const Q_MATCH: u8 = 5;
+pub const Q_FOR: u8 = 6;
+pub const Q_CLOSURE: u8 = 7;
+pub const Q_SPAWN: u8 = 8;
+pub const Q_FSTRING: u8 = 9;
+pub const Q_BORROW: u8 = 10;
+pub const Q_DEREF: u8 = 11;
+pub const Q_METHOD: u8 = 12;
+pub const Q_FIELD: u8 = 13;
+pub const Q_INDEX: u8 = 14;
+pub const Q_TRY: u8 = 15;
+pub const Q_STRUCT_LIT: u8 = 16;
+pub const Q_FN_VALUE: u8 = 17;
+pub const Q_USER_OP: u8 = 18;
+pub const Q_COERCION: u8 = 19;
+pub const Q_STATIC: u8 = 20;
+pub const Q_OLD: u8 = 21;
+pub const Q_BUILTIN_FN: u8 = 22;
+pub const Q_TARGET: u8 = 23;
+pub const Q_PATH: u8 = 24;
+pub const Q_CALLEE: u8 = 25;
+pub const Q_FINDING: u8 = 26;
+pub const Q_CAST: u8 = 27;
+pub const Q_FORM: u8 = 28;
+pub const Q_CHAIN: u8 = 29;
+pub const Q_SELF_CHECK: u8 = 30;
+pub const Q_INIT: u8 = 31;
+pub const Q_COUNT: usize = 32;
+
+pub const R_PARAM: u8 = 0;
+pub const R_CAPTURE: u8 = 1;
+pub const R_BIND: u8 = 2;
+pub const R_TEMP: u8 = 3;
+pub const R_ENV: u8 = 4;
+pub const R_JOIN: u8 = 5;
+pub const R_STATIC: u8 = 6;
+pub const R_RESULT: u8 = 7;
+pub const R_ANON: u8 = 8;
+
+pub const LF_MUT: u16 = 1;
+pub const LF_CAPTURE_MUT: u16 = 2;
+pub const LF_GUARD: u16 = 4;
+pub const LF_MATCHED: u16 = 8;
+pub const LF_STATIC_ROOT: u16 = 16;
+// The init dataflow's: a drop of the local's value tests a flag, so the local has one.
+pub const LF_FLAG: u16 = 32;
+
+pub const PJ_DEREF: u8 = 0;
+pub const PJ_DEREF_MUT: u8 = 1;
+pub const PJ_DEREF_RAW: u8 = 2;
+pub const PJ_FIELD: u8 = 3;
+pub const PJ_ENUM_FIELD: u8 = 4;
+pub const PJ_INDEX: u8 = 5;
+pub const PJ_COLUMN: u8 = 6;
+pub const PJ_ELEMS: u8 = 7;
+
+pub const T_UNREACHABLE: u8 = 0;
+pub const T_GOTO: u8 = 1;
+pub const T_BRANCH: u8 = 2;
+pub const T_RETURN: u8 = 3;
+
+pub const K_ASSIGN: u8 = 0;
+pub const K_ACTIVATE: u8 = 1;
+pub const K_READ: u8 = 2;
+pub const K_DROP: u8 = 3;
+pub const K_DEAD: u8 = 4;
+pub const K_RETURN: u8 = 5;
+
+pub const RV_NONE: u8 = 0;
+pub const RV_USE: u8 = 1;
+pub const RV_REF: u8 = 2;
+pub const RV_REF_MUT: u8 = 3;
+pub const RV_AGG: u8 = 4;
+pub const RV_PURE: u8 = 5;
+pub const RV_CALL: u8 = 6;
+
+// Statement flags: an assignment that initializes its destination; a call's flows are every
+// argument's (`SF_ALL`) or the listed ones (`SF_NAMED`), else none.
+pub const SF_INIT: u8 = 1;
+pub const SF_ALL: u8 = 2;
+pub const SF_NAMED: u8 = 4;
+
+pub const O_COPY: u8 = 0;
+pub const O_MOVE: u8 = 1;
+pub const O_CONST: u8 = 2;
+
+pub const NF_MUT: u8 = 1;
+pub const NF_RESERVED: u8 = 2;
+pub const NF_CAPTURE: u8 = 4;
+pub const NF_CAST: u8 = 8;
+pub const NF_RESOLVED: u8 = 16;
+
+pub const DP_END: u8 = 0;
+pub const DP_RETURN: u8 = 1;
+pub const DP_TRY: u8 = 2;
+pub const DP_JUMP: u8 = 3;
+pub const DP_BIND: u8 = 4;
+pub const DP_ASSIGN: u8 = 5;
+
+pub const DO_LOCAL: u8 = 0;
+pub const DO_TEMP: u8 = 1;
+pub const DO_PART: u8 = 2;
+pub const DO_OLD: u8 = 3;
+pub const DO_NONE: u8 = 255;
+
+pub const H_ANY: u8 = 0;
+pub const H_ADT: u8 = 1;
+pub const H_TUPLE: u8 = 2;
+pub const H_ARRAY: u8 = 3;
+
+pub const RUNS_UNKNOWN: u8 = 0;
+pub const RUNS_ALWAYS: u8 = 1;
+pub const RUNS_NEVER: u8 = 2;
+pub const RUNS_FLAG: u8 = 3;
+pub const RUNS_UNREACHED: u8 = 4;
+
+// Drop row flags: the code must decide the drop (a statement of the row is in a block the entry
+// reaches).
+pub const DF_DUE: u8 = 1;
+
+pub const P_LOCAL: usize = 0;
+pub const P_PROJ: usize = 1;
+pub const P_BLOCK: usize = 2;
+pub const P_SUCC: usize = 3;
+pub const P_STMT: usize = 4;
+pub const P_OPND: usize = 5;
+pub const P_LOAN: usize = 6;
+pub const P_DROP: usize = 7;
+pub const P_LOOP: usize = 8;
+pub const P_DEEP: usize = 9;
+pub const P_WORD: usize = 10;
+const POOLS: usize = 11;
+
+// The statement columns: the pool of a `Mir`, and a builder's statements in the order made
+// (`blk` the block each belongs to) before they are laid out by block.
+pub struct Stm {
+    pub kind: vec.Vec<u8>,
+    pub flags: vec.Vec<u8>,
+    pub node: vec.Vec<u32>,
+    pub blk: vec.Vec<u32>,
+    // the destination of an assignment, the place dropped, the local activated or ended
+    pub local: vec.Vec<u32>,
+    pub plo: vec.Vec<u32>,
+    pub pn: vec.Vec<u32>,
+    pub ty: vec.Vec<u32>,
+    pub rv: vec.Vec<u8>,
+    // the operands of the rvalue, the operand read or returned; a `ref`: the place borrowed
+    pub opd_lo: vec.Vec<u32>,
+    pub opd_n: vec.Vec<u32>,
+    // a `ref`: its loan; an activation: the reservation
+    pub loan: vec.Vec<u32>,
+    // a call: its token; an activation: the active loan
+    pub x: vec.Vec<u32>,
+    // a call: the checker's target row (NONE: none)
+    pub aux: vec.Vec<u32>,
+    // a call: its flows and stores in the word pool: `nf` flows from `w_lo`, then `ns` stores
+    pub w_lo: vec.Vec<u32>,
+    pub nf: vec.Vec<u32>,
+    pub ns: vec.Vec<u32>,
+    // the drop row the statement decides (NONE: none): a drop's own, and that of an assignment
+    // through a dereference that stands for the drop of the value it replaces
+    pub drow: vec.Vec<u32>,
+}
+
+impl Stm {
+    pub fn new() -> Stm {
+        return Stm.{ kind: vec.Vec::<u8>.new(), flags: vec.Vec::<u8>.new(), node: vec.Vec::<u32>.new(), blk: vec.Vec::<u32>.new(), local: vec.Vec::<u32>.new(), plo: vec.Vec::<u32>.new(), pn: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), rv: vec.Vec::<u8>.new(), opd_lo: vec.Vec::<u32>.new(), opd_n: vec.Vec::<u32>.new(), loan: vec.Vec::<u32>.new(), x: vec.Vec::<u32>.new(), aux: vec.Vec::<u32>.new(), w_lo: vec.Vec::<u32>.new(), nf: vec.Vec::<u32>.new(), ns: vec.Vec::<u32>.new(), drow: vec.Vec::<u32>.new() };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.kind.len();
+    }
+
+    pub fn truncate(&mut self, n: usize) {
+        self.kind.truncate(n);
+        self.flags.truncate(n);
+        self.node.truncate(n);
+        self.blk.truncate(n);
+        self.local.truncate(n);
+        self.plo.truncate(n);
+        self.pn.truncate(n);
+        self.ty.truncate(n);
+        self.rv.truncate(n);
+        self.opd_lo.truncate(n);
+        self.opd_n.truncate(n);
+        self.loan.truncate(n);
+        self.x.truncate(n);
+        self.aux.truncate(n);
+        self.w_lo.truncate(n);
+        self.nf.truncate(n);
+        self.ns.truncate(n);
+        self.drow.truncate(n);
+    }
+
+    // A statement of kind k at node `node` in block blk, every other column empty. Its row.
+    pub fn add(&mut self, k: u8, node: u32, blk: u32) -> usize {
+        self.kind.push(k);
+        self.flags.push(0);
+        self.node.push(node);
+        self.blk.push(blk);
+        self.local.push(NONE);
+        self.plo.push(0);
+        self.pn.push(0);
+        self.ty.push(NONE);
+        self.rv.push(RV_NONE);
+        self.opd_lo.push(0);
+        self.opd_n.push(0);
+        self.loan.push(NONE);
+        self.x.push(NONE);
+        self.aux.push(NONE);
+        self.w_lo.push(0);
+        self.nf.push(0);
+        self.ns.push(0);
+        self.drow.push(NONE);
+        return self.kind.len() - 1;
+    }
+
+    // Appends row i of s.
+    pub fn take(&mut self, s: &Stm, i: usize) {
+        self.kind.push(s.kind.as_slice()[i]);
+        self.flags.push(s.flags.as_slice()[i]);
+        self.node.push(s.node.as_slice()[i]);
+        self.blk.push(s.blk.as_slice()[i]);
+        self.local.push(s.local.as_slice()[i]);
+        self.plo.push(s.plo.as_slice()[i]);
+        self.pn.push(s.pn.as_slice()[i]);
+        self.ty.push(s.ty.as_slice()[i]);
+        self.rv.push(s.rv.as_slice()[i]);
+        self.opd_lo.push(s.opd_lo.as_slice()[i]);
+        self.opd_n.push(s.opd_n.as_slice()[i]);
+        self.loan.push(s.loan.as_slice()[i]);
+        self.x.push(s.x.as_slice()[i]);
+        self.aux.push(s.aux.as_slice()[i]);
+        self.w_lo.push(s.w_lo.as_slice()[i]);
+        self.nf.push(s.nf.as_slice()[i]);
+        self.ns.push(s.ns.as_slice()[i]);
+        self.drow.push(s.drow.as_slice()[i]);
+    }
+}
+
+pub struct Mir {
+    // per decl: its body (NONE: none built or refused)
+    pub of_decl: vec.Vec<u32>,
+    // bodies
+    pub decl: vec.Vec<u32>,
+    pub k: vec.Vec<u32>,
+    pub parent: vec.Vec<u32>,
+    pub node: vec.Vec<u32>,
+    pub state: vec.Vec<u8>,
+    pub why: vec.Vec<u8>,
+    // per body `POOLS` words: where its rows begin in each pool
+    off: vec.Vec<u32>,
+    // locals
+    pub l_ty: vec.Vec<u32>,
+    pub l_role: vec.Vec<u8>,
+    pub l_node: vec.Vec<u32>,
+    pub l_param: vec.Vec<u32>,
+    pub l_stmt: vec.Vec<u32>,
+    pub l_end: vec.Vec<u8>,
+    pub l_mfrom: vec.Vec<u32>,
+    pub l_mto: vec.Vec<u32>,
+    pub l_flags: vec.Vec<u16>,
+    // projections
+    pub j_kind: vec.Vec<u8>,
+    pub j_a: vec.Vec<u32>,
+    pub j_b: vec.Vec<u32>,
+    // blocks, successors
+    pub b_term: vec.Vec<u8>,
+    pub b_succ: vec.Vec<u32>,
+    pub b_nsucc: vec.Vec<u32>,
+    pub b_stm: vec.Vec<u32>,
+    pub b_nstm: vec.Vec<u32>,
+    pub succ: vec.Vec<u32>,
+    pub stm: Stm,
+    // operands
+    pub o_mode: vec.Vec<u8>,
+    pub o_local: vec.Vec<u32>,
+    pub o_plo: vec.Vec<u32>,
+    pub o_pn: vec.Vec<u32>,
+    pub o_ty: vec.Vec<u32>,
+    pub o_node: vec.Vec<u32>,
+    // loans
+    pub n_local: vec.Vec<u32>,
+    pub n_plo: vec.Vec<u32>,
+    pub n_pn: vec.Vec<u32>,
+    pub n_ty: vec.Vec<u32>,
+    pub n_node: vec.Vec<u32>,
+    pub n_whole: vec.Vec<u32>,
+    pub n_flags: vec.Vec<u8>,
+    // drops
+    pub d_point: vec.Vec<u8>,
+    pub d_at: vec.Vec<u32>,
+    pub d_owner: vec.Vec<u8>,
+    pub d_oa: vec.Vec<u32>,
+    pub d_from: vec.Vec<u32>,
+    pub d_to: vec.Vec<u32>,
+    pub d_head: vec.Vec<u8>,
+    pub d_hx: vec.Vec<u32>,
+    pub d_runs: vec.Vec<u8>,
+    pub d_flags: vec.Vec<u8>,
+    // the holder: `DO_LOCAL` with its node, or `DO_TEMP` with its statement and value range
+    pub d_hk: vec.Vec<u8>,
+    pub d_ha: vec.Vec<u32>,
+    pub d_hf: vec.Vec<u32>,
+    pub d_ht: vec.Vec<u32>,
+    // loops
+    pub lp_head: vec.Vec<u32>,
+    pub lp_exit: vec.Vec<u32>,
+    pub lp_end: vec.Vec<u32>,
+    pub deep: vec.Vec<u32>,
+    pub words: vec.Vec<u32>,
+}
+
+// No body, for a program of nd decls.
+pub fn new(nd: usize) -> Mir {
+    return Mir.{
+        of_decl: col.filled(nd, NONE),
+        decl: vec.Vec::<u32>.new(),
+        k: vec.Vec::<u32>.new(),
+        parent: vec.Vec::<u32>.new(),
+        node: vec.Vec::<u32>.new(),
+        state: vec.Vec::<u8>.new(),
+        why: vec.Vec::<u8>.new(),
+        off: vec.Vec::<u32>.new(),
+        l_ty: vec.Vec::<u32>.new(),
+        l_role: vec.Vec::<u8>.new(),
+        l_node: vec.Vec::<u32>.new(),
+        l_param: vec.Vec::<u32>.new(),
+        l_stmt: vec.Vec::<u32>.new(),
+        l_end: vec.Vec::<u8>.new(),
+        l_mfrom: vec.Vec::<u32>.new(),
+        l_mto: vec.Vec::<u32>.new(),
+        l_flags: vec.Vec::<u16>.new(),
+        j_kind: vec.Vec::<u8>.new(),
+        j_a: vec.Vec::<u32>.new(),
+        j_b: vec.Vec::<u32>.new(),
+        b_term: vec.Vec::<u8>.new(),
+        b_succ: vec.Vec::<u32>.new(),
+        b_nsucc: vec.Vec::<u32>.new(),
+        b_stm: vec.Vec::<u32>.new(),
+        b_nstm: vec.Vec::<u32>.new(),
+        succ: vec.Vec::<u32>.new(),
+        stm: Stm.new(),
+        o_mode: vec.Vec::<u8>.new(),
+        o_local: vec.Vec::<u32>.new(),
+        o_plo: vec.Vec::<u32>.new(),
+        o_pn: vec.Vec::<u32>.new(),
+        o_ty: vec.Vec::<u32>.new(),
+        o_node: vec.Vec::<u32>.new(),
+        n_local: vec.Vec::<u32>.new(),
+        n_plo: vec.Vec::<u32>.new(),
+        n_pn: vec.Vec::<u32>.new(),
+        n_ty: vec.Vec::<u32>.new(),
+        n_node: vec.Vec::<u32>.new(),
+        n_whole: vec.Vec::<u32>.new(),
+        n_flags: vec.Vec::<u8>.new(),
+        d_point: vec.Vec::<u8>.new(),
+        d_at: vec.Vec::<u32>.new(),
+        d_owner: vec.Vec::<u8>.new(),
+        d_oa: vec.Vec::<u32>.new(),
+        d_from: vec.Vec::<u32>.new(),
+        d_to: vec.Vec::<u32>.new(),
+        d_head: vec.Vec::<u8>.new(),
+        d_hx: vec.Vec::<u32>.new(),
+        d_runs: vec.Vec::<u8>.new(),
+        d_flags: vec.Vec::<u8>.new(),
+        d_hk: vec.Vec::<u8>.new(),
+        d_ha: vec.Vec::<u32>.new(),
+        d_hf: vec.Vec::<u32>.new(),
+        d_ht: vec.Vec::<u32>.new(),
+        lp_head: vec.Vec::<u32>.new(),
+        lp_exit: vec.Vec::<u32>.new(),
+        lp_end: vec.Vec::<u32>.new(),
+        deep: vec.Vec::<u32>.new(),
+        words: vec.Vec::<u32>.new(),
+    };
+}
+
+impl Mir {
+    pub fn bodies(&self) -> usize {
+        return self.decl.len();
+    }
+
+    // The rows of pool p so far.
+    pub fn pool_len(&self, p: usize) -> usize {
+        if p == P_LOCAL { return self.l_ty.len(); }
+        if p == P_PROJ { return self.j_kind.len(); }
+        if p == P_BLOCK { return self.b_term.len(); }
+        if p == P_SUCC { return self.succ.len(); }
+        if p == P_STMT { return self.stm.len(); }
+        if p == P_OPND { return self.o_mode.len(); }
+        if p == P_LOAN { return self.n_local.len(); }
+        if p == P_DROP { return self.d_point.len(); }
+        if p == P_LOOP { return self.lp_head.len(); }
+        if p == P_DEEP { return self.deep.len(); }
+        return self.words.len();
+    }
+
+    // The first row of body b in pool p, and the row after its last.
+    pub fn lo(&self, b: usize, p: usize) -> usize {
+        return self.off.as_slice()[b * POOLS + p] as usize;
+    }
+
+    pub fn hi(&self, b: usize, p: usize) -> usize {
+        if b + 1 < self.decl.len() { return self.off.as_slice()[(b + 1) * POOLS + p] as usize; }
+        return self.pool_len(p);
+    }
+
+    // Starts the next body, of decl d (its fn's `FnDecl` row, or the closure body's row): state
+    // `S_OK`, no rows. Its index.
+    pub fn begin(&mut self, d: u32, k: u32, parent: u32, node: u32) -> usize {
+        let b = self.decl.len();
+        if k == NONE { self.of_decl.as_mut_slice()[d as usize] = b as% u32; }
+        self.decl.push(d);
+        self.k.push(k);
+        self.parent.push(parent);
+        self.node.push(node);
+        self.state.push(S_OK);
+        self.why.push(0);
+        for p in 0..POOLS {
+            let n = self.pool_len(p) as% u32;
+            self.off.push(n);
+        }
+        return b;
+    }
+
+    // Only the first n bodies stay: the ones begun after them go, their rows left for the
+    // refusal of body n - 1.
+    pub fn keep(&mut self, n: usize) {
+        self.decl.truncate(n);
+        self.k.truncate(n);
+        self.parent.truncate(n);
+        self.node.truncate(n);
+        self.state.truncate(n);
+        self.why.truncate(n);
+        self.off.truncate(n * POOLS);
+    }
+
+    // The last body is not built: its state and reason, its rows removed.
+    pub fn refuse(&mut self, state: u8, why: u8) {
+        let b = self.decl.len() - 1;
+        self.state.as_mut_slice()[b] = state;
+        self.why.as_mut_slice()[b] = why;
+        let n = self.lo(b, P_LOCAL);
+        self.l_ty.truncate(n);
+        self.l_role.truncate(n);
+        self.l_node.truncate(n);
+        self.l_param.truncate(n);
+        self.l_stmt.truncate(n);
+        self.l_end.truncate(n);
+        self.l_mfrom.truncate(n);
+        self.l_mto.truncate(n);
+        self.l_flags.truncate(n);
+        let j = self.lo(b, P_PROJ);
+        self.j_kind.truncate(j);
+        self.j_a.truncate(j);
+        self.j_b.truncate(j);
+        let k = self.lo(b, P_BLOCK);
+        self.b_term.truncate(k);
+        self.b_succ.truncate(k);
+        self.b_nsucc.truncate(k);
+        self.b_stm.truncate(k);
+        self.b_nstm.truncate(k);
+        let s = self.lo(b, P_SUCC);
+        self.succ.truncate(s);
+        let st = self.lo(b, P_STMT);
+        self.stm.truncate(st);
+        let o = self.lo(b, P_OPND);
+        self.o_mode.truncate(o);
+        self.o_local.truncate(o);
+        self.o_plo.truncate(o);
+        self.o_pn.truncate(o);
+        self.o_ty.truncate(o);
+        self.o_node.truncate(o);
+        let l = self.lo(b, P_LOAN);
+        self.n_local.truncate(l);
+        self.n_plo.truncate(l);
+        self.n_pn.truncate(l);
+        self.n_ty.truncate(l);
+        self.n_node.truncate(l);
+        self.n_whole.truncate(l);
+        self.n_flags.truncate(l);
+        let d = self.lo(b, P_DROP);
+        self.d_point.truncate(d);
+        self.d_at.truncate(d);
+        self.d_owner.truncate(d);
+        self.d_oa.truncate(d);
+        self.d_from.truncate(d);
+        self.d_to.truncate(d);
+        self.d_head.truncate(d);
+        self.d_hx.truncate(d);
+        self.d_runs.truncate(d);
+        self.d_flags.truncate(d);
+        self.d_hk.truncate(d);
+        self.d_ha.truncate(d);
+        self.d_hf.truncate(d);
+        self.d_ht.truncate(d);
+        let lp = self.lo(b, P_LOOP);
+        self.lp_head.truncate(lp);
+        self.lp_exit.truncate(lp);
+        self.lp_end.truncate(lp);
+        let dp = self.lo(b, P_DEEP);
+        self.deep.truncate(dp);
+        let w = self.lo(b, P_WORD);
+        self.words.truncate(w);
+    }
+
+    // A local of the last body. Its body-local id.
+    pub fn local(&mut self, ty: u32, role: u8, node: u32, flags: u16) -> u32 {
+        let b = self.decl.len() - 1;
+        let id = (self.l_ty.len() - self.lo(b, P_LOCAL)) as% u32;
+        self.l_ty.push(ty);
+        self.l_role.push(role);
+        self.l_node.push(node);
+        self.l_param.push(NONE);
+        self.l_stmt.push(NONE);
+        self.l_end.push(0);
+        self.l_mfrom.push(NONE);
+        self.l_mto.push(NONE);
+        self.l_flags.push(flags);
+        return id;
+    }
+
+    // An operand of the last body. Its body-local id.
+    pub fn opnd(&mut self, mode: u8, local: u32, plo: u32, pn: u32, ty: u32, node: u32) -> u32 {
+        let b = self.decl.len() - 1;
+        let id = (self.o_mode.len() - self.lo(b, P_OPND)) as% u32;
+        self.o_mode.push(mode);
+        self.o_local.push(local);
+        self.o_plo.push(plo);
+        self.o_pn.push(pn);
+        self.o_ty.push(ty);
+        self.o_node.push(node);
+        return id;
+    }
+
+    // A drop row of the last body, with no holder and no answer. Its body-local id.
+    pub fn drop_row(&mut self, point: u8, at: u32, owner: u8, oa: u32, mfrom: u32, mto: u32, head: u8, hx: u32) -> u32 {
+        let b = self.decl.len() - 1;
+        let id = (self.d_point.len() - self.lo(b, P_DROP)) as% u32;
+        self.d_point.push(point);
+        self.d_at.push(at);
+        self.d_owner.push(owner);
+        self.d_oa.push(oa);
+        self.d_from.push(mfrom);
+        self.d_to.push(mto);
+        self.d_head.push(head);
+        self.d_hx.push(hx);
+        self.d_runs.push(RUNS_UNKNOWN);
+        self.d_flags.push(0);
+        self.d_hk.push(DO_NONE);
+        self.d_ha.push(NONE);
+        self.d_hf.push(NONE);
+        self.d_ht.push(NONE);
+        return id;
+    }
+
+    // Removes the statements s of body b, the last body, with dead[s - lo(b, P_STMT)]; each
+    // block keeps the others in order.
+    pub fn cut_stmts(&mut self, b: usize, dead: &[bool]) {
+        let s0 = self.lo(b, P_STMT);
+        let k0 = self.lo(b, P_BLOCK);
+        let mut kept = Stm.new();
+        for k in k0..self.b_term.len() {
+            let first = s0 + self.b_stm.as_slice()[k] as usize;
+            let n = self.b_nstm.as_slice()[k] as usize;
+            let at = kept.len();
+            for s in first..first + n {
+                if !dead[s - s0] { kept.take(&self.stm, s); }
+            }
+            self.b_stm.as_mut_slice()[k] = at as% u32;
+            self.b_nstm.as_mut_slice()[k] = (kept.len() - at) as% u32;
+        }
+        self.stm.truncate(s0);
+        for i in 0..kept.len() {
+            self.stm.take(&kept, i);
+        }
+    }
+
+    // A block of the last body: its terminator, successors (body-local block ids), and the
+    // number of its statements, which follow in the statement pool.
+    pub fn block(&mut self, term: u8, succs: &[u32], nstm: u32) {
+        let b = self.decl.len() - 1;
+        let s0 = (self.succ.len() - self.lo(b, P_SUCC)) as% u32;
+        let t0 = (self.stm.len() - self.lo(b, P_STMT)) as% u32;
+        self.b_term.push(term);
+        self.b_succ.push(s0);
+        self.b_nsucc.push(succs.len() as% u32);
+        self.b_stm.push(t0);
+        self.b_nstm.push(nstm);
+        self.succ.extend_from_slice(succs);
+    }
+}
+
+// The name of unknown reason q (a `Q_*`).
+pub fn why_text(q: u8) -> &str {
+    let names = ["not-checked", "type", "kind", "contract", "pattern", "match", "for", "closure", "spawn", "f-string", "borrow", "deref", "method", "field", "index", "try", "struct-literal", "fn-value", "user-operator", "coercion", "static", "old", "builtin-fn", "target", "path", "callee", "finding", "cast", "form", "chain", "self-check", "init"];
+    if q as usize >= names.len() { return "?"; }
+    return names[q as usize];
+}
