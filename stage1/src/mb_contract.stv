@@ -317,10 +317,23 @@ impl mb.Builder {
             self.read_hole(m, n, l);
             return true;
         }
-        let u = self.use_at(x, ulo, uhi, off);
+        let mut u = self.use_at(x, ulo, uhi, off);
         if u == NONE {
             self.unknown(mir.Q_FSTRING);
             return false;
+        }
+        // a const or static of another module is named through the modules: the item is the
+        // first segment past them (q: the end of the segment u names)
+        let mut q = head_end;
+        while q < k && x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_LOCAL && x.ds.kind.as_slice()[x.sg.cx.uses.target.as_slice()[u as usize] as usize] == decls.DK_MODULE {
+            let v = self.use_at(x, ulo, uhi, off + (q + 1 - start) as% u32);
+            if v == NONE { break; }
+            u = v;
+            q = q + 1;
+            while q < k && text[q] != 46 {
+                q = q + 1;
+            }
+            segs = segs - 1;
         }
         // a const, a static, a const param: nothing is read; any other name that is no local
         // is refused
