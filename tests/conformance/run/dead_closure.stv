@@ -1,0 +1,128 @@
+//~ STDOUT dead_closure.stdout
+// A closure literal or `spawn` body in code that never runs (after `return` or `break`) is not
+// lowered. A closure after it still keeps its own body: with captures and without, after a dead
+// closure with captures, with a capture moved later, in a dead `match` arm, used only by dead
+// code, and after a dead `spawn`.
+import std.io;
+
+struct D {
+    pub id: u32,
+}
+
+impl Drop for D {
+    fn drop(&mut self) {
+        let id = self.id;
+        io.print(f"drop {id}\n");
+    }
+}
+
+fn nested(c: bool, a: u32) -> u32 {
+    let f = fn(x: u32) -> u32 {
+        return x + 1;
+        let g = fn(y: u32) -> u32 {
+            if c { return y; }
+            return y + 2;
+        };
+        return g(x);
+    };
+    let h = fn(x: u32) -> u32 {
+        if c { return x * 10; }
+        return x * 100;
+    };
+    return f(a) + h(a);
+}
+
+fn after_break(n: u32) -> u32 {
+    let k: u32 = 3;
+    let mut i: u32 = 0;
+    while i < n {
+        i = i + 1;
+        break;
+        let g = fn(x: u32) -> u32 { return x * k; };
+        i = g(i);
+    }
+    let f = fn(x: u32) -> u32 { return x + 40; };
+    return f(i);
+}
+
+fn moved_capture(c: bool, n: u32) -> u32 {
+    let d = D.{ id: n };
+    if c {
+        return d.id + 1;
+        let g = fn() -> u32 { return d.id; };
+        let m = g();
+        let e = d;
+        return m + e.id;
+    }
+    let k: u32 = 7;
+    let f = fn(x: u32) -> u32 { return x + k; };
+    return f(d.id);
+}
+
+fn dead_arm(k: u32, a: u32) -> u32 {
+    let b: u32 = a * 2;
+    match k {
+        0 => {
+            return b;
+            let g = fn(x: u32) -> u32 { return x + b; };
+            return g(a);
+        }
+        _ => {}
+    }
+    loop {
+        break;
+        match k {
+            1 => {
+                let g = fn(x: u32) -> u32 { return x * b; };
+                return g(a);
+            }
+            _ => {}
+        }
+    }
+    let f = fn(x: u32) -> u32 { return x + b + 1; };
+    return f(a);
+}
+
+fn used_dead(c: bool, a: u32) -> u32 {
+    let k: u32 = a + 1;
+    let g = fn(x: u32) -> u32 { return x * k; };
+    if c {
+        return a;
+        let h = fn(x: u32) -> u32 { return x + k; };
+        return g(a) + h(a);
+    }
+    let f = fn() -> u32 { return 9; };
+    return f() + a;
+}
+
+fn dead_spawn(c: bool, a: u32) -> u32 {
+    let mut t: u32 = 0;
+    let mut u: u32 = 0;
+    scope {
+        spawn { u = a + 1; }
+    }
+    if c {
+        return u;
+        scope {
+            spawn { t = a; }
+        }
+    }
+    let f = fn(x: u32) -> u32 { return x + t + u; };
+    return f(a);
+}
+
+fn main() -> i32 {
+    let r1 = nested(true, 2);
+    let r2 = after_break(5);
+    let r3 = moved_capture(true, 5);
+    let r4 = moved_capture(false, 6);
+    let r5 = dead_arm(0, 3);
+    let r6 = dead_arm(1, 3);
+    let r7 = used_dead(true, 4);
+    let r8 = used_dead(false, 4);
+    let r9 = dead_spawn(true, 2);
+    let r10 = dead_spawn(false, 2);
+    io.print(f"{r1} {r2} {r3} {r4} {r5} {r6} {r7} {r8}\n");
+    io.print(f"{r9} {r10}\n");
+    return 0;
+}

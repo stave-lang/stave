@@ -1115,12 +1115,21 @@ fn assemble(
     let mut glue_order: Vec<usize> = (0..jobs.len()).filter(|&i| matches!(jobs[i], Job::Glue(_))).collect();
     glue_order.sort_by(|&a, &b| cmp_args(&fin_args(a), &fin_args(b)));
     let order: Vec<usize> = inst_order.into_iter().chain(glue_order).collect();
-    // FuncIds: per job in order: its fn, then its closures
+    // FuncIds: per job in order: its fn, then its closures. A job without its fn would shift the
+    // ids of every later one, so it is internal.
     let mut first_func = vec![u32::MAX; jobs.len()];
     let mut nf = 0u32;
     for &j in &order {
+        let Some(o) = outs.get(j).filter(|o| !o.funcs.is_empty()) else {
+            let func = match &jobs[j] {
+                Job::Inst(k) => fn_path(prog, sigs, k.decl),
+                Job::Glue(_) => "drop_glue".to_string(),
+            };
+            let msg = "a lowering job without its fn".to_string();
+            return Err(LowerError { kind: LowerErrorKind::Internal, func, at: String::new(), msg });
+        };
         first_func[j] = nf;
-        nf += outs.get(j).map_or(1, |o| o.funcs.len().max(1)) as u32;
+        nf += o.funcs.len() as u32;
     }
     // 5. strings and intrinsics
     let mut all_strs: Vec<Vec<u8>> = outs.iter().flat_map(|o| o.strs.iter().cloned()).collect();
@@ -1203,6 +1212,22 @@ fn assemble(
         let intrs = o.intrs.clone();
         let job_name = o.name;
         let unbuilt = o.unbuilt;
+        // A closure body in code that never runs is not lowered, so the job's closure indices
+        // may have gaps: closure `c` is the fn at its position among the lowered ones (in index
+        // order after the job's fn), and a value of a closure without a body is internal.
+        let lowered: Vec<u32> = o.funcs.iter().filter_map(|f| f.closure).collect();
+        let unlowered = reqs.iter().find_map(|q| match q {
+            Req::Closure(c) if lowered.binary_search(c).is_err() => Some(*c),
+            _ => None,
+        });
+        if let Some(c) = unlowered {
+            return Err(LowerError {
+                kind: LowerErrorKind::Internal,
+                func: path,
+                at: String::new(),
+                msg: format!("a value of closure {c}, whose body was not lowered"),
+            });
+        }
         for (k, f) in o.funcs.iter_mut().enumerate() {
             let instance = match f.closure {
                 Some(c) => InstanceId(vec![rank as u32, c]),
@@ -1302,7 +1327,9 @@ fn assemble(
                         Some(Req::Glue(t)) => {
                             FuncId(cache.get(&Job::Glue(*t)).map_or(u32::MAX, |&jj| first_func[jj]))
                         }
-                        Some(Req::Closure(c)) => FuncId(first_func[j] + 1 + *c),
+                        Some(Req::Closure(c)) => {
+                            FuncId(first_func[j] + 1 + lowered.partition_point(|&x| x < *c) as u32)
+                        }
                         None => FuncId(u32::MAX),
                     }
                 };
