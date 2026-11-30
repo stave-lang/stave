@@ -56,9 +56,14 @@ fn main() -> i32 { return 0; }
 fn load() -> (Program, Typeck) {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fail_closed");
-    std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("stave.toml"), "name = \"main\"\nkind = \"bin\"\n").unwrap();
-    std::fs::write(dir.join("src/main.stv"), SRC).unwrap();
+    // A load maps the source file, and the tests run in parallel: a write under another test's
+    // map truncates it. The package is written once, before any load.
+    static WRITTEN: std::sync::Once = std::sync::Once::new();
+    WRITTEN.call_once(|| {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("stave.toml"), "name = \"main\"\nkind = \"bin\"\n").unwrap();
+        std::fs::write(dir.join("src/main.stv"), SRC).unwrap();
+    });
     let c = Config::new(&dir).with_shipped(repo.join("std"), repo.join("runtime"));
     let p = Program::load(&c);
     let tc = stave_sema::check(&p);
