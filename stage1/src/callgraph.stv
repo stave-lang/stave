@@ -391,53 +391,70 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
 }
 
 // The deepest a generic struct or enum of a built-in package holds one of its type params: over
-// its fields' and payloads' types, the most generic types around the param (`UnsafeCell<Option<T>>`
-// holds T two down; a pointer, reference, or fn type adds none). NONE when a type's component is
-// interned after it (no answer). The bound `part_depth` relies on is checked on the std compiled.
+// its fields' and payloads' types, the most generic types around the param, each generic type
+// counted with the depth it holds its own params at (`UnsafeCell<Option<T>>` holds T two down;
+// a field `W<W<T>>` of a W that holds T two down holds it six down; a pointer, reference, or fn
+// type adds none). Found in rounds, each type's depth from the holds of the round before, until
+// none grows or one passes STD_HOLD_MAX. NONE when a type's component is interned after it (no
+// answer). The bound `part_depth` relies on is checked on the std compiled.
 fn std_hold_depth(x: &In, tab: &types.Table) -> u32 {
     let n = tab.len();
-    // per type: the most ADTs around a type param inside it, NONE: no param inside
+    let ds = x.ds;
+    // per decl: the depth it holds its params at so far
+    let mut hold = col.filled(ds.decls(), 0u32);
+    // per type: the most generic types around a type param inside it, NONE: no param inside
     let mut dep = col.filled(n, NONE);
     let mut kids = vec.Vec::<u32>.new();
-    for i in 0..n {
-        let t = i as% u32;
-        let tag = tab.tag_of(t);
-        if tag == types.TK_PARAM {
-            dep.as_mut_slice()[i] = 0;
-            continue;
-        }
-        tab.kids(t, &mut kids);
-        let mut m = NONE;
-        for k in 0..kids.len() {
-            let c = kids.as_slice()[k];
-            if c >= t { return NONE; }
-            let dc = dep.as_slice()[c as usize];
-            if dc != NONE && (m == NONE || dc > m) { m = dc; }
-        }
-        if m != NONE && tag == types.TK_ADT { m = m + 1; }
-        dep.as_mut_slice()[i] = m;
-    }
-    let mut most: u32 = 0;
-    let ds = x.ds;
-    for e in 0..ds.decls() {
-        let k = ds.kind.as_slice()[e];
-        if k != decls.DK_FIELD && k != decls.DK_VARIANT { continue; }
-        // the struct or enum: a field's parent, a record variant field's grandparent
-        let mut owner = ds.parent.as_slice()[e];
-        if owner != NONE && ds.kind.as_slice()[owner as usize] == decls.DK_VARIANT { owner = ds.parent.as_slice()[owner as usize]; }
-        if owner == NONE || x.pkg_kind(owner) != PK_BUILTIN { continue; }
-        let (_, own) = x.gens(owner);
-        if own == 0 { continue; }
-        if k == decls.DK_FIELD {
-            most = deeper(dep.as_slice(), x.sg.cx.ty.as_slice()[e], most);
-        } else {
-            let ts = x.sg.params.row(e);
-            for j in 0..ts.len() {
-                most = deeper(dep.as_slice(), ts[j], most);
+    loop {
+        for i in 0..n {
+            let t = i as% u32;
+            let tag = tab.tag_of(t);
+            if tag == types.TK_PARAM {
+                dep.as_mut_slice()[i] = 0;
+                continue;
             }
+            tab.kids(t, &mut kids);
+            let mut m = NONE;
+            for k in 0..kids.len() {
+                let c = kids.as_slice()[k];
+                if c >= t { return NONE; }
+                let dc = dep.as_slice()[c as usize];
+                if dc != NONE && (m == NONE || dc > m) { m = dc; }
+            }
+            if m != NONE && tag == types.TK_ADT {
+                let a = tab.a_of(t) as usize;
+                m = m + 1 + (if a < hold.len() then hold.as_slice()[a] else 0);
+            }
+            dep.as_mut_slice()[i] = m;
         }
+        let mut most: u32 = 0;
+        let mut grew = false;
+        for e in 0..ds.decls() {
+            let k = ds.kind.as_slice()[e];
+            if k != decls.DK_FIELD && k != decls.DK_VARIANT { continue; }
+            // the struct or enum: a field's parent, a record variant field's grandparent
+            let mut owner = ds.parent.as_slice()[e];
+            if owner != NONE && ds.kind.as_slice()[owner as usize] == decls.DK_VARIANT { owner = ds.parent.as_slice()[owner as usize]; }
+            if owner == NONE || x.pkg_kind(owner) != PK_BUILTIN { continue; }
+            let (_, own) = x.gens(owner);
+            if own == 0 { continue; }
+            let mut d: u32 = 0;
+            if k == decls.DK_FIELD {
+                d = deeper(dep.as_slice(), x.sg.cx.ty.as_slice()[e], d);
+            } else {
+                let ts = x.sg.params.row(e);
+                for j in 0..ts.len() {
+                    d = deeper(dep.as_slice(), ts[j], d);
+                }
+            }
+            if d > hold.as_slice()[owner as usize] {
+                hold.as_mut_slice()[owner as usize] = d;
+                grew = true;
+            }
+            if d > most { most = d; }
+        }
+        if !grew || most > STD_HOLD_MAX { return most; }
     }
-    return most;
 }
 
 // The larger of most and the hold depth `dep` gives type t (none for no type or no param).
