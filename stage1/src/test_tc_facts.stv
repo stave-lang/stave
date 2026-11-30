@@ -334,6 +334,27 @@ test fn fstring_holes_are_no_types() {
     }
 }
 
+const HOLE_NO_TYPES: &str = "import std.string;\nenum E { Up }\nstruct S {}\ntrait Tr {\n    fn t(&self) -> u32;\n}\nfn run() {\n    let a = f\"{never}\";\n    let b = f\"{mask}\";\n    let c = f\"{vec}\";\n    let e = f\"{never.x}\";\n    let g = f\"{u32x8}\";\n    let h = f\"{mask32x8}\";\n    let i = f\"{S.x}\";\n    let j = f\"{E.nope}\";\n    let k = f\"{Tr.nope}\";\n    let l = f\"{string.nope}\";\n}\n";
+
+// A built-in scalar, vector, or mask type in a hole is E0201 `not-value`; `vec`, `mask`, and
+// `never` alone name no type there, and a name a module, struct, enum, or trait lacks is the
+// resolver's E0101 (the hole is of the error type): no report, as in stage0.
+test fn fstring_holes_naming_no_type() {
+    let (o, sg, tc) = check(HOLE_NO_TYPES);
+    let mut d = diag.Diags.new();
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(d.len() == 2, "one E0201 per vector or mask type, none for the other holes");
+    let strs = ["f\"{u32x8}\"", "f\"{mask32x8}\""];
+    for j in 0..strs.len() {
+        let at = o.at(0, strs[j], 0);
+        let mut found = false;
+        for i in 0..d.len() {
+            if d.code.as_slice()[i] == 201 && d.start.as_slice()[i] == at && d.size.as_slice()[i] as usize == strs[j].len() { found = true; }
+        }
+        debug.assert(found, "E0201 at the f-string");
+    }
+}
+
 const PATS: &str = "enum Sh { A(u32), B(u32), C }\nfn m(s: Sh, r: &Sh) -> u32 {\n    let (a, mut b) = (1u32, 2u32);\n    match s {\n        Sh.A(x) | Sh.B(x) => { b = x; }\n        Sh.C => {}\n    }\n    match r {\n        Sh.A(y) => { return *y; }\n        _ => {}\n    }\n    return a + b;\n}\n";
 
 test fn modes_and_alternatives() {

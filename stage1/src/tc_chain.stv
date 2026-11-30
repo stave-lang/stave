@@ -1249,10 +1249,12 @@ impl tc_rows.Typeck {
         } else {
             let u = self.use_off(sg, r, segs[0]);
             if u == NONE {
-                // no decl, local, or generic param takes the head: a built-in type is no value
-                // (E0201 as below), a built-in fn is no name a hole may hold (E0006 over the
-                // hole, as below)
-                if ds.is_prim.as_slice()[syms.as_slice()[0] as usize] {
+                // no decl, local, or generic param takes the head: a built-in scalar, vector, or
+                // mask type is no value (E0201 as below; `vec`, `mask`, and `never` alone name
+                // no type there, so no report), a built-in fn is no name a hole may hold (E0006
+                // over the hole, as below)
+                let (pk, _, _) = sigs.prim_of(&src[segs[0] as usize..segs[1] as usize]);
+                if pk >= 1 && pk <= 3 {
                     self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
                 } else if ds.builtin_fn(syms.as_slice()[0], self.module == self.soa_mod) {
                     self.report(6, 0, r as% u32, segs[0] - 1, segs[2 * n - 1] + 1, NONE);
@@ -1264,7 +1266,13 @@ impl tc_rows.Typeck {
             let mut alias = names_alias(sg, ds, u);
             while k < n && self.chain.as_slice()[r] != S_VAL && !alias {
                 let u2 = self.use_off(sg, r, segs[2 * k]);
-                if u2 == NONE { break; }
+                if u2 == NONE {
+                    // a name a module, struct, enum, or trait lacks is the resolver's E0101: the
+                    // hole is of the error type
+                    let st = self.chain.as_slice()[r];
+                    if (st == S_NOVAL || st == S_ADT || st == S_TRAIT) && sg.cx.uses.unresolved(self.it, (r - self.base) as% u32) { self.set_chain(r, S_ERR, UNK); }
+                    break;
+                }
                 self.path_state(sg, ds, nm, set, t, cut, tree, r, u2 as usize, NONE, false, NONE);
                 alias = names_alias(sg, ds, u2);
                 k = k + 1;
