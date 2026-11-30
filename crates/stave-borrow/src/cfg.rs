@@ -2811,7 +2811,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                     }
                 };
                 if has_rec {
-                    let TypeKind::Adt { def, .. } = self.tys.kind(dp.ty) else { return };
+                    let TypeKind::Adt { def, .. } = self.tys.kind(dp.ty) else {
+                        self.disagree("a struct pattern over a value of no struct or enum type");
+                        return;
+                    };
                     let names: Vec<String> = self
                         .tys
                         .sigs
@@ -2826,7 +2829,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                             continue;
                         }
                         let name = icx.tok_str(icx.a(fp));
-                        let Some(fi) = names.iter().position(|x| x == name) else { continue };
+                        let Some(fi) = names.iter().position(|x| x == name) else {
+                            self.disagree("a field pattern naming no field of its type");
+                            continue;
+                        };
                         let sp = sub(self, fi as u32);
                         match icx.child(fp, NodeKind::Pattern) {
                             Some(sub_p) => self.bind_pattern(sub_p, sp, pm, n),
@@ -3556,10 +3562,9 @@ impl<'a, 'b> Builder<'a, 'b> {
             return self.fstring(n, a);
         }
         if is(Term::KwSelf) {
-            let r = icx.uses(n).first().map(|u| u.res);
-            return match r.and_then(|r| self.local_of(r)) {
-                Some(l) => V::P(Place::local(l, self.body.locals[l as usize].ty)),
-                None => V::Const,
+            return match icx.uses(n).first().map(|u| u.res) {
+                Some(r @ (Res::SelfValue(_) | Res::Local(_))) => self.path_val(r, a, n, a),
+                _ => self.no_value("`self` that names no parameter"),
             };
         }
         if is(Term::LParen) {
@@ -3588,7 +3593,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let r = u.res;
                 self.path_val(r, u.token, n, icx.end_tok(n))
             }
-            None => V::Const,
+            None => self.no_value("a name with no resolution"),
         }
     }
 
@@ -3599,38 +3604,55 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.put_temp(Rvalue::Agg(ops), ty, n)
     }
 
-    /// The value of path `r` (last segment at token `tok`). A `static` is a place, never a
-    /// temporary: a local standing for its storage that no statement ends; an immutable one is
-    /// never moved from ([`Local::static_root`]).
     /// The value of the path resolved to `r` whose last segment is at token `tok`, in the chain
     /// of node `n`; `at`: the token where the type checker records the target of a path value
-    /// that ends there.
+    /// that ends there. A constant is known by what the path names (a const, a fn item or
+    /// method, a variant without drop glue, a const generic param), never by the builder having
+    /// no place for it: a local or `self` without one is a gap in the builder, and the body is
+    /// not checked. A `static` is a place, never a temporary: a local standing for its storage
+    /// that no statement ends; an immutable one is never moved from ([`Local::static_root`]).
     fn path_val(&mut self, r: Res, tok: u32, n: u32, at: u32) -> V {
         if let Some(l) = self.local_of(r) {
             return V::P(Place::local(l, self.body.locals[l as usize].ty));
         }
-        let Res::Decl(d) = r else { return V::Const };
-        let Some(decl) = self.tys.prog.decl(d) else { return V::Const };
-        if decl.kind == DeclKind::Variant {
-            // a variant without payload is a value of its enum: when the enum has drop glue it
-            // is a temporary that ends with its statement, as a constructor's value is
-            let ty = match self.tb.target(at) {
-                Some(Target::Variant { ty, .. }) if !self.tys.is_unknown(*ty) => *ty,
-                _ => self.untyped(),
-            };
-            if !self.tys.needs_drop(ty) {
-                return V::Const;
-            }
-            let v = self.put_temp(Rvalue::Agg(Vec::new()), ty, n);
-            if let V::P(tp) = &v {
-                self.body.locals[tp.local as usize].span = self.icx.range_span(self.icx.a(n), tok);
-            }
-            return v;
+        if !self.open() {
+            return V::Never;
         }
-        if decl.kind != DeclKind::Static || !self.open() {
-            return V::Const;
+        let d = match r {
+            Res::Decl(d) => d,
+            Res::Generic(g) if g.is_const => return V::Const,
+            Res::Local(_) | Res::SelfValue(_) => {
+                return self.no_value("a local the builder made no place for");
+            }
+            _ => return self.no_value("a path value that names no value"),
+        };
+        let Some(decl) = self.tys.prog.decl(d) else {
+            return self.no_value("a path to no declaration");
+        };
+        match decl.kind {
+            DeclKind::Const | DeclKind::Fn | DeclKind::Method => return V::Const,
+            DeclKind::Variant => {
+                // a variant without payload is a value of its enum: when the enum has drop glue
+                // it is a temporary that ends with its statement, as a constructor's value is
+                let ty = match self.tb.target(at) {
+                    Some(Target::Variant { ty, .. }) if !self.tys.is_unknown(*ty) => *ty,
+                    _ => self.untyped(),
+                };
+                if !self.tys.needs_drop(ty) {
+                    return V::Const;
+                }
+                let v = self.put_temp(Rvalue::Agg(Vec::new()), ty, n);
+                if let V::P(tp) = &v {
+                    self.body.locals[tp.local as usize].span = self.icx.range_span(self.icx.a(n), tok);
+                }
+                return v;
+            }
+            DeclKind::Static => {}
+            _ => return self.no_value("a path value that names no value"),
         }
-        let Some(ty) = self.tys.sigs.konst(d).map(|c| c.ty) else { return V::Const };
+        let Some(ty) = self.tys.sigs.konst(d).map(|c| c.ty) else {
+            return self.no_value("a static without a type");
+        };
         let span = self.icx.tok_span(tok);
         let t = self.new_local(ty, false, span, String::new(), Some(u32::MAX));
         self.past_stmt(t);
@@ -3658,7 +3680,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let base = icx.tok_span(tok).offset;
         let bytes = text.as_bytes();
         let mut j = 2usize;
-        let mut holes: Vec<(u32, Vec<String>)> = Vec::new();
+        let mut holes: Vec<Vec<(u32, String)>> = Vec::new();
         while j < bytes.len() {
             match bytes[j] {
                 b'\\' => j += 2,
@@ -3670,19 +3692,60 @@ impl<'a, 'b> Builder<'a, 'b> {
                         k += 1;
                     }
                     let inner = &text[start..k.min(text.len())];
-                    let segs: Vec<String> = inner.split('.').map(|s| s.trim().to_string()).collect();
-                    holes.push((base + start as u32, segs));
+                    let mut at = start;
+                    let mut segs: Vec<(u32, String)> = Vec::new();
+                    for piece in inner.split('.') {
+                        let lead = piece.len() - piece.trim_start().len();
+                        segs.push((base + (at + lead) as u32, piece.trim().to_string()));
+                        at += piece.len() + 1;
+                    }
+                    holes.push(segs);
                     j = k + 1;
                 }
                 _ => j += 1,
             }
         }
-        for (off, segs) in holes {
-            let Some(u) = icx.use_at_offset(n, off) else { continue };
-            let r = u.res;
-            let Some(l) = self.local_of(r) else { continue };
+        for segs in holes {
+            let off = segs[0].0;
+            let Some(u) = icx.use_at_offset(n, off) else {
+                self.disagree("an f-string hole with no resolution");
+                continue;
+            };
+            let mut r = u.res;
+            // a const or static of another module is named through the modules: the item is
+            // the first segment past them
+            let mut first = 1usize;
+            while first < segs.len() {
+                let is_module = match r {
+                    Res::Decl(d) => self.tys.prog.decl(d).is_some_and(|x| x.kind == DeclKind::Module),
+                    _ => false,
+                };
+                match icx.use_at_offset(n, segs[first].0) {
+                    Some(u2) if is_module => {
+                        r = u2.res;
+                        first += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let Some(l) = self.local_of(r) else {
+                // a hole naming a const, a static, or a const generic param reads no local
+                let global = match r {
+                    Res::Decl(d) => self
+                        .tys
+                        .prog
+                        .decl(d)
+                        .is_some_and(|x| matches!(x.kind, DeclKind::Const | DeclKind::Static)),
+                    Res::Generic(g) => g.is_const,
+                    _ => false,
+                };
+                if !global {
+                    self.disagree("an f-string hole the builder made no place for");
+                }
+                continue;
+            };
             let mut p = Place::local(l, self.body.locals[l as usize].ty);
-            for s in segs.iter().skip(1) {
+            for (_, s) in segs.iter().skip(first) {
                 for _ in 0..64 {
                     match self.tys.deref(p.ty) {
                         Some((inner, k)) if k != DerefKind::Raw => p = p.with(Proj::Deref(k), inner),
@@ -3694,7 +3757,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     None => break,
                 }
             }
-            let len = segs.first().map_or(1, |s| s.len() as u32);
+            let len = segs[0].1.len() as u32;
             let span = Span::new(icx.fid(), off, len);
             let r = Operand { kind: OpKind::Copy, place: p, span, node: n, site: u32::MAX };
             self.push(StmtKind::Read(r), span, n);
@@ -3762,7 +3825,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     p = q;
                     continue;
                 }
-                let recv = self.cur_value(cur, n, rk);
+                let recv = self.step_recv(cur, n, rk, (prim, p == prim_end + 1, p));
                 if matches!(recv, V::Never) {
                     return V::Never;
                 }
@@ -3785,7 +3848,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 continue;
             }
             if t == Term::Dot as u8 && icx.is(p + 1, Term::IntLit) {
-                let recv = self.cur_value(cur, n, rk);
+                let recv = self.step_recv(cur, n, rk, (prim, p == prim_end + 1, p));
                 cur = Cur::Val(self.field_step(recv, p + 1, n));
                 p += 2;
                 continue;
@@ -3823,7 +3886,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let close = icx.close(p);
                 let ie = kids.get(kid).copied();
                 kid += 1;
-                let base = self.cur_value(cur, n, rk);
+                let base = self.step_recv(cur, n, rk, (prim, p == prim_end + 1, p));
                 cur = Cur::Val(self.index_step(base, ie, p, n));
                 p = close + 1;
                 continue;
@@ -3843,7 +3906,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         match cur {
             Cur::Val(v) => v,
             Cur::Path(r, tok) => self.path_val(r, tok, n, pend),
-            Cur::TypeRel => V::Const,
+            Cur::TypeRel => self.type_rel_value(),
         }
     }
 
@@ -3875,8 +3938,61 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 v
             }
-            Cur::TypeRel => V::Const,
+            Cur::TypeRel => self.type_rel_value(),
         }
+    }
+
+    /// The value of a chain head the resolver recorded no use for, or of a type-relative path
+    /// that no step called. Neither is a value in a body without a type error (a type-relative
+    /// fn is only called, through the call's target), so it is never taken for a constant: a
+    /// name without a resolution would hide what it reads and moves.
+    fn type_rel_value(&mut self) -> V {
+        self.no_value("a name with no resolution, or a type-relative path, as a value")
+    }
+
+    /// The value a field, index, or method step of the chain of node `n` takes: `prim` is the
+    /// chain's primary, `first` whether the step is the chain's first, `p` the step's first
+    /// token. A constant taken there is put in a temporary of the type the type checker gave it
+    /// (a const's declared type, a payload-free variant's enum, or the type of the primary that
+    /// is the constant), named by the text before the step, so the step's dereferences and
+    /// fields are those of its own type. A constant made by a step (a type query's value) keeps
+    /// the type of its chain.
+    fn step_recv(&mut self, cur: Cur, n: u32, rk: Made, (prim, first, p): (u32, bool, u32)) -> V {
+        let path = match cur {
+            Cur::Path(r, _) => Some(r),
+            _ => None,
+        };
+        let v = self.cur_value(cur, n, rk);
+        if !matches!(v, V::Const) {
+            return v;
+        }
+        let declared = match path {
+            Some(Res::Decl(d)) => match self.tys.prog.decl(d).map(|x| x.kind) {
+                Some(DeclKind::Const) => Some(self.tys.sigs.konst(d).map_or(TypeId::NONE, |c| c.ty)),
+                Some(DeclKind::Variant) => {
+                    let at = self.icx.primary_end(prim);
+                    Some(match self.tb.target(at) {
+                        Some(Target::Variant { ty, .. }) => *ty,
+                        _ => TypeId::NONE,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let ty = match declared {
+            Some(t) => t,
+            None if first => self.nty(prim),
+            None => return v,
+        };
+        let ty = if ty == TypeId::NONE || self.tys.is_unknown(ty) { self.untyped() } else { ty };
+        let op = self.const_op(n);
+        let v = self.put_temp(Rvalue::Use(op), ty, n);
+        if let V::P(tp) = &v {
+            // the temporary is the constant's value, named by its text
+            self.body.locals[tp.local as usize].span = self.icx.range_span(self.icx.a(n), p - 1);
+        }
+        v
     }
 
     /// The type of the struct literal or variant constructor whose target is at token `tok`:
@@ -3896,18 +4012,14 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     /// `*` applied `k` times to `p`, the auto-derefs the type checker recorded, each of a place
-    /// whose type is a reference. `constant`: `p` is the temporary of a `V::Const`, which has
-    /// the type of its chain, not its own. A `V::Const` is a literal, a constant, or a name that
-    /// a pattern over a part of a constant did not bind (that part is typed by its chain too);
-    /// none holds a borrow, so a deref that its type does not show hides none.
-    fn apply_derefs(&mut self, mut p: Place, k: u32, constant: bool) -> Place {
+    /// whose type is a reference. A constant a step takes has its own type here too
+    /// ([`Self::step_recv`]).
+    fn apply_derefs(&mut self, mut p: Place, k: u32) -> Place {
         for _ in 0..k {
             match self.tys.deref(p.ty) {
                 Some((inner, dk)) => p = p.with(Proj::Deref(dk), inner),
                 None => {
-                    if !constant {
-                        self.disagree("an auto-deref of a value that is not a reference");
-                    }
+                    self.disagree("an auto-deref of a value that is not a reference");
                     p = p.with(Proj::Deref(DerefKind::Shared), TypeId::NONE);
                 }
             }
@@ -3916,14 +4028,13 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     fn field_step(&mut self, recv: V, tok: u32, n: u32) -> V {
-        let constant = matches!(recv, V::Const);
         let (index, derefs) = match self.tb.target(tok) {
             Some(Target::Field { index, derefs, .. }) => (*index, *derefs),
             Some(Target::TupleField { index, derefs }) => (*index, *derefs),
             Some(Target::Column { index, derefs }) => {
                 let (index, derefs) = (*index, *derefs);
                 let Some(p) = self.place_of(recv, n) else { return V::Never };
-                let p = self.apply_derefs(p, derefs, constant);
+                let p = self.apply_derefs(p, derefs);
                 let row = match self.tys.kind(p.ty) {
                     TypeKind::Adt { args, .. } => match args.first() {
                         Some(GArg::Type(t)) => *t,
@@ -3938,7 +4049,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             _ => return self.no_value("a field step without a target"),
         };
         let Some(p) = self.place_of(recv, n) else { return V::Never };
-        let p = self.apply_derefs(p, derefs, constant);
+        let p = self.apply_derefs(p, derefs);
         let ft = self.tys.field_ty(p.ty, 0, index);
         V::P(p.with(Proj::Field(index), ft))
     }
@@ -3955,7 +4066,6 @@ impl<'a, 'b> Builder<'a, 'b> {
     fn index_step(&mut self, base: V, ie: Option<u32>, tok: u32, n: u32) -> V {
         // the type checker's answer, read once: which kind of step this `[` is (the lowering
         // reads the same one)
-        let constant = matches!(base, V::Const);
         let (derefs, slice, vec) = match self.tb.target(tok) {
             Some(Target::Index { derefs }) => (*derefs, false, false),
             Some(Target::Slice { derefs }) => (*derefs, true, false),
@@ -3969,7 +4079,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         // until the step is taken
         let holds = match ie {
             Some(ie) if self.may_write(ie) => {
-                let dp = self.apply_derefs(p.clone(), derefs, constant);
+                let dp = self.apply_derefs(p.clone(), derefs);
                 let dp = self.elems_step(dp, vec);
                 let icx = self.icx;
                 let span = icx.range_span(icx.a(n), tok.saturating_sub(1));
@@ -3985,7 +4095,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         let at = self.icx.tok_span(self.icx.close(tok));
         self.release_resolved(holds, at);
-        let p = self.apply_derefs(p, derefs, constant);
+        let p = self.apply_derefs(p, derefs);
         let p = self.elems_step(p, vec);
         let et = self.tys.elem(p.ty);
         // a sub-slice is any element (no range reasoning), typed as the slice: never Copy
@@ -4199,7 +4309,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             // the temporary is the receiver's value, named by the receiver's text
             self.body.locals[p.local as usize].span = rspan;
         }
-        let p = self.apply_derefs(p, adj.derefs, constant);
+        let p = self.apply_derefs(p, adj.derefs);
         match adj.autoref {
             Some(m) => {
                 let (v, act) = self.borrow(p, m, m, rspan, n);
