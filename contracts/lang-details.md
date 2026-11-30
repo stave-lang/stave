@@ -33,7 +33,8 @@ reference for what a program may write and what it means.
   included) is a read, whatever `*`, field, element, or auto-deref steps lead from the local to
   the use: a `&self` or by-value `self` method receiver, a built-in method's receiver, a fn value
   called, the operand of `&`, an f-string hole, a by-value use of a type other than `&mut T` (a
-  `&mut T` passed as `&T` counts), the scrutinee of a `match` or destructuring `let` whose type
+  `&mut T` given where a `&` is wanted counts, `&mut [T; N]` as `&[T]` too), the scrutinee of a
+  `match` or destructuring `let` whose type
   holds no `&mut` outside a `&`, or the sequence of a `for` over a range, an array value, `&[T]`, or
   `&[T; N]` whose bindings hold no `&mut` (an array or `[T]` place is no source: E0219). Any other use (`*t.0 = ..`, `*a[0] += ..`,
   `w.v.push(..)` with `w.v: &mut Vec<T>`, `&mut`, a `&mut` chunk or element binding, a `for`
@@ -641,6 +642,22 @@ and fn ABI are unchanged, and it has no effect (`without`).
   the `*mut` cast (E0503 behind a `&`). A `*const T` stored first and cast later is accepted
   by the checker; a write through the pointer made from it is reported by borrow tracking (the
   pointer carries the `&` tag of the read, M7).
+
+## §3 A `&mut` given where a reference of another form is wanted
+
+- The coercions that change what a reference points to (`[T; N]` to `[T]`, `[T align A]` to
+  `[T]`, `String` to `str`) take a `&mut` place `p` as a `&mut T` given where `&T` or `&mut T`
+  is wanted is taken (borrow-model M6). Where a `&` is wanted it is `&*p`, at every site: an
+  argument, a `let` with a type, an assignment, a `return`, a literal's field or element. Where
+  a `&mut` is wanted it is `&mut *p` as the argument of a fn, method, closure, built-in, or
+  variant constructor and as a struct literal's field, and a move of `p` anywhere else:
+  `let s: &mut [u32] = p;` moves `p`, as `let s: &mut [u32; 4] = p;` does.
+- `look(p); look(p);` with `p: &mut [u32; 4]` and `fn look(s: &[u32])` is accepted; `p` is
+  usable again once the slice is dead, and a write through `p` while it lives is E0501. The
+  slice is a loan of the fn that made it: stored into the view a parameter points to it is
+  E0513, as `&*p` is.
+- Reason: one rule for every `&mut` given as a `&`; a move would end `p` at its first
+  read-only use.
 
 ## §3 Reasons
 

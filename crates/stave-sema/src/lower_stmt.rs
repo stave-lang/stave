@@ -657,8 +657,8 @@ impl<'a> FnCx<'a> {
                 Coercion::NeverToAny
                     | Coercion::MutToShared
                     | Coercion::Reborrow
-                    | Coercion::ArrayToSlice
-                    | Coercion::Unalign
+                    | Coercion::ArrayToSlice(_)
+                    | Coercion::Unalign(_)
                     | Coercion::FnItem
             )
         }) {

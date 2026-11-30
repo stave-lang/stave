@@ -545,7 +545,7 @@ fn indexed_access<'p>(icx: &ItemCx<'p>, body: &TypedBody, f: u32, views: &[DeclI
             let next = child(&mut places, at, class);
             if let (Step::Var, RawStep::Index(open)) = (class, step) {
                 let writes = written.contains(&n)
-                    || body.coercion(n) == Some(&Coercion::Reborrow)
+                    || body.coercion(n).and_then(Coercion::reborrow) == Some(true)
                     || calls_mut_method(body, &steps[k + 1..]);
                 let here = (open, icx.a(prim));
                 let place = &mut places[at];

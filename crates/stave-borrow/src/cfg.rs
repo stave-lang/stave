@@ -3295,14 +3295,21 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     fn coerce(&mut self, v: V, c: &Coercion, n: u32) -> V {
         match c {
-            Coercion::MutToShared | Coercion::Reborrow => {
+            Coercion::MutToShared
+            | Coercion::Reborrow
+            | Coercion::ArrayToSlice(_)
+            | Coercion::Unalign(_)
+            | Coercion::StringToStr(_) => {
+                // The type checker says whether the reference is reborrowed, and how. One it
+                // does not reborrow is the value as it stands: copied (`&`) or moved (`&mut`)
+                // where the value is used.
+                let Some(m) = c.reborrow() else { return v };
                 let Some(p) = self.place_of(v, n) else { return V::Never };
                 let Some((inner, k)) = self.tys.deref(p.ty) else { return V::P(p) };
                 if k == DerefKind::Raw {
                     return V::P(p);
                 }
                 let span = self.span(n);
-                let m = matches!(c, Coercion::Reborrow);
                 // the value is a temporary just made by a borrow expression
                 let whole = match self.cur.and_then(|b| self.body.blocks[b as usize].stmts.last()) {
                     Some(Stmt {
@@ -3330,11 +3337,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             // a fn item is already a constant; a closure or fn value whose type changes keeps
             // what it borrows
-            Coercion::FnItem
-            | Coercion::NeverToAny
-            | Coercion::ArrayToSlice
-            | Coercion::Unalign
-            | Coercion::StringToStr => v,
+            Coercion::FnItem | Coercion::NeverToAny => v,
         }
     }
 

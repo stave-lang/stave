@@ -13,7 +13,7 @@ use crate::mono::{InstKey, Req, Resolved};
 use crate::resolve::{DeferKind, Res};
 use crate::sigs::TraitRef;
 use crate::traits::Adjust;
-use crate::typeck::{Coercion, Target};
+use crate::typeck::{Coercion, Taken, Target};
 use crate::types::{ConstArg, FloatBits, GArg, Interner, TypeId, TypeKind};
 
 /// The longest array repeat `[e; n]` lowered as one `make` of `n` operands; a longer one is
@@ -263,7 +263,7 @@ impl<'a> FnCx<'a> {
                 let r = self.convert_ptr(v, t, w);
                 E::V(self.borrowed(r, w), w)
             }
-            Coercion::ArrayToSlice => {
+            Coercion::ArrayToSlice(_) => {
                 let t = self.e_ty(&e);
                 let Some(v) = self.ref_operand(e) else { return E::Never };
                 let Some((inner, m, _)) = self.pointee(t) else { return E::V(v, t) };
@@ -283,7 +283,7 @@ impl<'a> FnCx<'a> {
                 let r = self.op2(Op::SliceMake, w, p, n);
                 E::V(r, w)
             }
-            Coercion::Unalign => {
+            Coercion::Unalign(_) => {
                 let t = self.e_ty(&e);
                 let Some(v) = self.ref_operand(e) else { return E::Never };
                 let Some((inner, m, _)) = self.pointee(t) else { return E::V(v, t) };
@@ -298,7 +298,7 @@ impl<'a> FnCx<'a> {
                 let r = self.convert_ptr(v, t, w);
                 E::V(r, w)
             }
-            Coercion::StringToStr => {
+            Coercion::StringToStr(_) => {
                 let t = self.e_ty(&e);
                 let Some(v) = self.ref_operand(e) else { return E::Never };
                 let s = self.string_ty();
@@ -327,8 +327,9 @@ impl<'a> FnCx<'a> {
                 self.as_str(ptr)
             }
             Coercion::Reborrow => {
-                // `&mut [T; N]` reborrowed for a `&mut [T]` param: typeck records one coercion
-                // per node, so the array-to-slice part is applied here
+                // The type checker saw no change of pointee type here. A wanted type of another
+                // form all the same (`&mut [T]` for a `&mut [T; N]`) is met as that coercion
+                // would meet it.
                 let t = self.e_ty(&e);
                 let to_slice = want.is_some_and(|w| w != t)
                     && self
@@ -343,9 +344,9 @@ impl<'a> FnCx<'a> {
                         |(i, _, _)| matches!(self.kind(i), TypeKind::Slice { align, .. } if align != 0),
                     );
                 if to_slice {
-                    self.coerce(e, &Coercion::ArrayToSlice, want)
+                    self.coerce(e, &Coercion::ArrayToSlice(Taken::Mut), want)
                 } else if unalign {
-                    self.coerce(e, &Coercion::Unalign, want)
+                    self.coerce(e, &Coercion::Unalign(Taken::Mut), want)
                 } else if self.g.borrows && matches!(self.kind(t), TypeKind::Ref { .. }) {
                     // an implicit reborrow is a borrow through the reference given (M6)
                     let Some(v) = self.ref_operand(e) else { return E::Never };

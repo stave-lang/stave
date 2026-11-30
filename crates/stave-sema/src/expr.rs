@@ -23,7 +23,7 @@ use crate::prim::{Builtin, Lanes, Prim};
 use crate::resolve::{DeferKind, Res};
 use crate::sigs::{GenericParam, TraitRef, VariantShape};
 use crate::traits::{Adjust, Lookup, MethodRef};
-use crate::typeck::{Ck, Coercion, PendingCheck, Target, Ty};
+use crate::typeck::{Ck, Coercion, PendingCheck, Taken, Target, Ty};
 use crate::types::{self, ConstArg, GArg, IntBits, Interner, TypeId, TypeKind, ids};
 
 /// A postfix chain's state between steps.
@@ -2825,9 +2825,18 @@ impl<'a> Ck<'a> {
         t
     }
 
+    /// Argument `a`, coerced to `t`, of a `&mut` parameter of type `want` is reborrowed
+    /// (`&mut *a`). A node has one coercion: the one [`Ck::coerce`] has just recorded at `a`
+    /// for the pointee type carries the reborrow ([`Taken::Mut`]), and a `never` argument has
+    /// no value to reborrow.
     fn note_reborrow(&mut self, a: u32, t: TypeId, want: TypeId) {
-        if t == want && matches!(self.tys.kind(want), TypeKind::Ref { mutable: true, .. }) {
-            self.coerce_note(a, Coercion::Reborrow);
+        if t != want || !matches!(self.tys.kind(want), TypeKind::Ref { mutable: true, .. }) {
+            return;
+        }
+        match self.coercions.last_mut().filter(|x| x.0 == a).map(|x| &mut x.1) {
+            Some(Coercion::ArrayToSlice(k) | Coercion::Unalign(k)) => *k = Taken::Mut,
+            Some(Coercion::NeverToAny) => {}
+            _ => self.coerce_note(a, Coercion::Reborrow),
         }
     }
 

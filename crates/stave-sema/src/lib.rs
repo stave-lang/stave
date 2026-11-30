@@ -122,7 +122,9 @@ pub use prim::{Builtin, Lanes, Prim, Scalar};
 pub use resolve::{
     BindKind, Binding, DeferKind, Deferred, ImplInfo, ItemRes, MethodTable, Res, TypeHead, Use,
 };
-pub use typeck::{CallSite, Coercion, Instance, Target, Typeck, TypeckTimings, TypedBody, check, dump_types};
+pub use typeck::{
+    CallSite, Coercion, Instance, Taken, Target, Typeck, TypeckTimings, TypedBody, check, dump_types,
+};
 pub use types::{TypeId, TypeKind, TypeTable};
 
 use crate::diag::mk;

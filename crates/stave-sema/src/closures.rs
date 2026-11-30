@@ -478,16 +478,16 @@ fn chain_reads<I: Interner + ?Sized>(cx: &UseCx<'_, '_, I>, n: u32, head: u32) -
 }
 
 /// Place `n` used by value: a read unless it is a `&mut T` (a reborrow or a move of it) not
-/// passed as `&T`. A non-Copy place is moved out of the capture: E0504.
+/// given where a `&` is wanted (`&*n`, [`Coercion::reborrow`]). A non-Copy place is moved out
+/// of the capture: E0504.
 fn by_value<I: Interner + ?Sized>(cx: &UseCx<'_, '_, I>, n: u32) -> Option<u32> {
     let t = cx.tb.ty(n);
     if t.is_none() {
         return Some(cx.icx.a(n));
     }
+    let shared = cx.tb.coercion(n).and_then(Coercion::reborrow) == Some(false);
     match cx.tys.kind(t) {
-        TypeKind::Ref { mutable: true, .. } if cx.tb.coercion(n) != Some(&Coercion::MutToShared) => {
-            Some(cx.icx.a(n))
-        }
+        TypeKind::Ref { mutable: true, .. } if !shared => Some(cx.icx.a(n)),
         TypeKind::Error => Some(cx.icx.a(n)),
         _ => None,
     }
