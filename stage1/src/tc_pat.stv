@@ -748,12 +748,17 @@ impl tc_rows.Typeck {
         self.ms_pool.truncate(top);
         let st = self.acc.as_slice()[r];
         let mut decided = st != UNK && st != NONE && st != ERR;
+        let mut err = st == ERR;
         for i in lo..self.mr_pat.len() {
             if self.mr_pat.as_slice()[i] == NONE || self.mr_fl.as_slice()[i] & R_ERR != 0 { decided = false; }
+            if self.mr_fl.as_slice()[i] & R_ERR != 0 { err = true; }
         }
+        // a match on the error type or with a rejected pattern counts as covering every value
+        self.exh = if err then tc_rows.DV_YES else tc_rows.DV_UNK;
         if decided {
             let s = self.base + tree.kids.row(r)[0] as usize;
-            self.check_rows(tab, lo, s, st);
+            let all = self.check_rows(tab, lo, s, st);
+            self.exh = if all then tc_rows.DV_YES else tc_rows.DV_NO;
         }
         self.mr_pat.truncate(lo);
         self.mr_node.truncate(lo);
@@ -765,8 +770,8 @@ impl tc_rows.Typeck {
     // stage0's `check_match` over rows lo.. of `mr_*` (scrutinee row s of type st): E0301 at each
     // alternative earlier rows cover (a guarded arm covers nothing for later arms, its own
     // alternatives still count), E0300 when some value is left (`limit` / `limit-split` past the
-    // search limit).
-    fn check_rows(&mut self, tab: &mut types.Table, lo: usize, s: usize, st: u32) {
+    // search limit); whether every value is covered.
+    fn check_rows(&mut self, tab: &mut types.Table, lo: usize, s: usize, st: u32) -> bool {
         self.srch.begin();
         let hi = self.mr_pat.len();
         self.srch.fast_begin(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, &self.mr_pat.as_slice()[lo..hi], st);
@@ -805,6 +810,7 @@ impl tc_rows.Typeck {
         } else if open {
             self.report(300, 0, s as% u32, st, NONE, NONE);
         }
+        return !self.srch.exceeded && !open;
     }
 }
 

@@ -132,9 +132,14 @@ impl tc_rows.Typeck {
         return self.fx.target(tok, self.cur_d, self.pass, kind, decl, idx, derefs, adj, blo, ty);
     }
 
-    // The call of target row x (NONE: none) finished with value v; a trait method's `Self` is
-    // its call's last binding.
-    fn call_done(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, x: u32, v: u32) {
+    // A call step of chain r (target row x, NONE: none) finished with value v; a trait method's
+    // `Self` is its call's last binding. A call of a `-> never` fn ends the chain's path, one
+    // whose value is not decided may (`tc_rows.DV_*`).
+    fn call_done(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, r: usize, x: u32, v: u32) {
+        let w = self.resolve(v);
+        let d = if w == self.t_never then tc_rows.DV_YES else if w == UNK then tc_rows.DV_UNK else tc_rows.DV_NO;
+        let o = self.dv.as_slice()[r];
+        self.dv.as_mut_slice()[r] = tc_rows.dv_or(o, d);
         if x == NONE { return; }
         self.fx.set_val(x, v);
         let xi = x as usize;
@@ -695,7 +700,7 @@ impl tc_rows.Typeck {
                     self.set_chain(r, S_VAL, UNK);
                     if close == q + 1 {
                         let v = if b == NONE then self.call_value(sg, ds, tree, m, inst, NONE) else self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32);
-                        self.call_done(sg, ds, x, v);
+                        self.call_done(sg, ds, r, x, v);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
                         continue;
@@ -793,7 +798,7 @@ impl tc_rows.Typeck {
                     let x = if inst == SELF_VAR then self.fact(p, tc_facts.T_TRAIT, m, 0, 0, 0, b, NONE) else self.fx.call.as_slice()[r];
                     if close == p + 1 {
                         let v = self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32);
-                        self.call_done(sg, ds, x, v);
+                        self.call_done(sg, ds, r, x, v);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
                         continue;
@@ -825,7 +830,7 @@ impl tc_rows.Typeck {
                     let x = if st == S_BIFN then self.fx.call.as_slice()[r] else self.fact(p, tc_facts.T_FN_VALUE, NONE, 0, 0, 0, NONE, fv);
                     if close == p + 1 {
                         let v = self.call_value(sg, ds, tree, FN_VALUE, fv, NONE);
-                        self.call_done(sg, ds, x, v);
+                        self.call_done(sg, ds, r, x, v);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
                         continue;
@@ -872,7 +877,7 @@ impl tc_rows.Typeck {
                 }
                 if close == p + 1 {
                     let v = if b == NONE then self.call_value(sg, ds, tree, callee, NONE, NONE) else self.gen_call(sg, ds, tree, callee, b, NONE, ch, NONE, r as% u32);
-                    self.call_done(sg, ds, x, v);
+                    self.call_done(sg, ds, r, x, v);
                     self.set_chain(r, S_VAL, v);
                     p = close + 1;
                     continue;
@@ -958,9 +963,12 @@ impl tc_rows.Typeck {
         return true;
     }
 
-    // A chain whose steps do not match its children: not modeled.
+    // A chain whose steps do not match its children: not modeled (a call of a `-> never` fn may
+    // be among them).
     fn chain_lost(&mut self, r: usize) -> bool {
         self.pos.as_mut_slice()[r] = NONE;
+        let o = self.dv.as_slice()[r];
+        self.dv.as_mut_slice()[r] = tc_rows.dv_or(o, tc_rows.DV_UNK);
         return false;
     }
 
@@ -985,7 +993,7 @@ impl tc_rows.Typeck {
                 let n = tree.kids.row(c).len();
                 let v = if n == 1 then self.nty.as_slice()[self.base + tree.kids.row(c)[0] as usize] else self.arity(sg, tree, c as% u32, 1, n);
                 let x = self.fx.call.as_slice()[c];
-                self.call_done(sg, ds, x, v);
+                self.call_done(sg, ds, r, x, v);
                 self.set_chain(r, S_VAL, v);
                 return;
             }
@@ -994,7 +1002,7 @@ impl tc_rows.Typeck {
             let ch = self.hint.as_slice()[c];
             let v = if b == NONE || callee == NONE then self.call_value(sg, ds, tree, callee, inst, c as% u32) else self.gen_call(sg, ds, tree, callee, b, c as% u32, ch, inst, r as% u32);
             let x = self.fx.call.as_slice()[c];
-            self.call_done(sg, ds, x, v);
+            self.call_done(sg, ds, r, x, v);
             self.set_chain(r, S_VAL, v);
             return;
         }
@@ -1030,7 +1038,7 @@ impl tc_rows.Typeck {
                 v = self.gen_call(sg, ds, tree, d, b, c as% u32, ch, NONE, NONE);
             }
             let x = self.fx.call.as_slice()[c];
-            self.call_done(sg, ds, x, v);
+            self.call_done(sg, ds, r, x, v);
             self.set_chain(r, S_VAL, v);
         }
     }

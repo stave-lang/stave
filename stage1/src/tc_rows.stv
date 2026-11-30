@@ -116,6 +116,11 @@ pub struct Typeck {
     pub pat_mode: vec.Vec<u8>,
     // per value `match` row: the type of its arms so far (NONE before the first)
     pub arm: vec.Vec<u32>,
+    // per node row: whether evaluating it ends its path (`DV_*`; a block's statements so far
+    // while it is walked, `DV_BREAK` on a `loop` a `break` leaves); whether the last `match`
+    // closed covers every value (`DV_*`)
+    pub dv: vec.Vec<u8>,
+    pub exh: u8,
     // the pattern walk's rows to lower into (`NONE`: discarded) and nesting levels; whether the
     // pattern being lowered holds a rejected one, an undecided one (`tc_pat`)
     pub pat_slot: vec.Vec<u32>,
@@ -292,6 +297,9 @@ pub const C_LIMIT_SPLIT: u8 = 3;
 pub const C_ALTERNATIVE: u8 = 1;
 // E0005 case `expr`: a node nested past `MAX_DEPTH`, at its first token.
 pub const C_EXPR: u8 = 1;
+// E0207 (a = the return type) at a body's `}`; case `never` there, at a `return`.
+pub const C_NEVER_END: u8 = 1;
+pub const C_NEVER_RETURN: u8 = 2;
 // An E0201 whose fix is decided at the body's end (`tc_diag.fixes`).
 pub const C_PENDING: u8 = 255;
 
@@ -329,6 +337,26 @@ pub const CL_ENSURES: u8 = 2;
 // `cargs[3 * k]` (a value, a const param of the body, or a value unknown after an error). A type
 // id never has bit 30 set, every other mark has bit 31: the two never meet.
 pub const CB: u32 = 0x4000_0000;
+
+// Whether evaluating a node ends its path (stage0's `diverges` of an expression, the path rule of
+// a statement or block): no, yes, not known (a call whose value is not decided may be one of a
+// `-> never` fn, a `match` not decided may cover every value). `DV_BREAK` marks a `loop`.
+pub const DV_NO: u8 = 0;
+pub const DV_YES: u8 = 1;
+pub const DV_UNK: u8 = 2;
+pub const DV_BREAK: u8 = 4;
+
+// Either ends the path.
+pub fn dv_or(a: u8, b: u8) -> u8 {
+    if a == DV_YES || b == DV_YES { return DV_YES; }
+    return if a == DV_UNK || b == DV_UNK then DV_UNK else DV_NO;
+}
+
+// Both end the path.
+pub fn dv_and(a: u8, b: u8) -> u8 {
+    if a == DV_NO || b == DV_NO { return DV_NO; }
+    return if a == DV_UNK || b == DV_UNK then DV_UNK else DV_YES;
+}
 
 // Whether binding v is a const binding.
 pub fn is_cb(v: u32) -> bool {

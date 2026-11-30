@@ -288,6 +288,15 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             }
         } else if code == 5 {
             d.begin(5, "expr");
+        } else if code == 207 {
+            // the body's decl by name (a closure's: its fn's), `_` at a body's end for none
+            d.begin(207, if case == 0 then "" else "never");
+            let name = nm.tab.text(ds.name.as_slice()[dd as usize] as usize);
+            d.arg("name", if name.len() == 0 && case != tc_rows.C_NEVER_RETURN then mem.str_bytes("_") else name);
+            if case == 0 {
+                ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+                d.arg("type", buf.as_slice());
+            }
         } else if code == 300 {
             d.begin(300, if case == tc_rows.C_LET then "let" else if case == tc_rows.C_LIMIT then "limit" else if case == tc_rows.C_LIMIT_SPLIT then "limit-split" else "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);

@@ -31,8 +31,9 @@
 // or fn), or that the checker never visits (types, patterns, nodes outside any body).
 //
 // The checker is twelve modules, each owning one concern:
-// - `typeck` (this one): the walk, statements, primaries, operators, casts, `for` loops, array
-//   literals; the entry point `build` and its rounds.
+// - `typeck` (this one): the walk, statements and the paths that end (`diverge`, E0207),
+//   primaries, operators, casts, `for` loops, array literals; the entry point `build` and its
+//   rounds.
 // - `tc_rows`: the state (`Typeck`: the node rows and the body's literal groups) and what every
 //   other module calls on it: literal groups, `coerce`, `unify`, `force`, hints, `err`.
 // - `tc_chain`: postfix chains (path steps, fields, tuple elements, indexing, calls, method
@@ -167,6 +168,9 @@ impl tc_rows.Typeck {
         self.mr_fl.clear();
         self.ms_row.clear();
         self.ms_pool.clear();
+        for r in lo..g + 1 {
+            self.dv.as_mut_slice()[r] = tc_rows.DV_NO;
+        }
         self.cur_d = d;
         self.fx_lo = self.fx.rows();
         self.pass = self.pass + 1;
@@ -358,6 +362,9 @@ impl tc_rows.Typeck {
                     self.st_row.push(c as% u32);
                     self.st_kid.push(0);
                     if is_level(kind(tree, c)) { self.depth = self.depth + 1; }
+                } else if is_expr(kind(tree, c)) && has_chain(tree, c) {
+                    // a value the walk does not check may hold a call of a `-> never` fn
+                    self.dv.as_mut_slice()[c] = tc_rows.DV_UNK;
                 }
                 continue;
             }
@@ -365,6 +372,7 @@ impl tc_rows.Typeck {
             self.st_kid.truncate(top);
             if is_level(kind(tree, r)) { self.depth = self.depth - 1; }
             self.finish(sg, ds, nm, set, t, cut, tree, r);
+            self.diverge(sg, t, tree, r);
             if self.fc_node.len() > 0 { self.node_coercions(&sg.cx.tab, t, tree); }
         }
     }
@@ -840,6 +848,138 @@ impl tc_rows.Typeck {
         if a == terminals.T_KW_IF || a == terminals.T_KW_LOOP || a == terminals.T_KW_UNSAFE || a == terminals.T_KW_SCOPE || a == terminals.T_KW_STRICT || a == terminals.T_KW_EMULATE || a == terminals.T_L_BRACE || a == terminals.T_KW_BREAK || a == terminals.T_KW_CONTINUE { return; }
         if ks.len() == 1 && kind(tree, self.base + ks[0] as usize) == K_EXPR_STMT { return; }
         self.poison_kids(tree, r);
+    }
+
+    fn dv_at(&self, r: usize) -> u8 {
+        return self.dv.as_slice()[r] & 3;
+    }
+
+    // After row r is finished: whether evaluating it ends its path (`dv`), as stage0's checker
+    // decides it. An expression does when a part of it does (a call of a `-> never` fn: the
+    // chain's call steps set it), except: `&&` / `||` by their first operand, a value `if` by its
+    // condition or both arms, a value `match` by its scrutinee or every arm's value (not its
+    // guard), a closure never. A statement as `stmt_dv`; a block when one of its statements does
+    // (folded in as each finishes, for `return`s in a `-> never` body). E0207 at the end of a fn
+    // or closure body that does not.
+    fn diverge(&mut self, sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) {
+        let k = kind(tree, r);
+        let ks = tree.kids.row(r);
+        let own = self.dv.as_slice()[r];
+        let mut v = own & 3;
+        if (k == K_AND || k == K_OR) && ks.len() > 0 {
+            v = self.dv_at(self.base + ks[0] as usize);
+        } else if k == K_IF_EXPR && ks.len() == 3 {
+            let both = tc_rows.dv_and(self.dv_at(self.base + ks[1] as usize), self.dv_at(self.base + ks[2] as usize));
+            v = tc_rows.dv_or(self.dv_at(self.base + ks[0] as usize), both);
+        } else if k == K_IF_STMT && ks.len() >= 2 {
+            let other = if ks.len() > 2 then self.dv_at(self.base + ks[2] as usize) else tc_rows.DV_NO;
+            v = tc_rows.dv_and(self.dv_at(self.base + ks[1] as usize), other);
+        } else if k == K_MATCH && ks.len() > 0 {
+            v = tc_rows.dv_or(self.dv_at(self.base + ks[0] as usize), self.arms_dv(tree, r, tc_rows.DV_YES));
+        } else if (k == K_STMT_ARM || k == K_EXPR_ARM) && ks.len() > 0 {
+            v = self.dv_at(self.base + ks[ks.len() - 1] as usize);
+        } else if k == K_PRIMARY && tk(t, first_tok(tree, r)) == terminals.T_KW_FN {
+            let a = self.acc.as_slice()[r];
+            let ret = if a == NONE then self.t_unit else a;
+            let b = consteval.child(tree, self.base, r, K_BLOCK);
+            self.body_end(tree, b, ret);
+            v = tc_rows.DV_NO;
+        } else if k == K_STMT {
+            v = self.stmt_dv(sg, t, tree, r, own);
+        } else {
+            for j in 0..ks.len() {
+                v = tc_rows.dv_or(v, self.dv_at(self.base + ks[j] as usize));
+            }
+        }
+        self.dv.as_mut_slice()[r] = v;
+        if k == K_FN_DECL && self.rets.len() > 0 {
+            let b = consteval.child(tree, self.base, r, K_BLOCK);
+            let ret = self.rets.as_slice()[0];
+            self.body_end(tree, b, ret);
+        }
+        let n = self.st_row.len();
+        if n == 0 { return; }
+        let p = self.st_row.as_slice()[n - 1] as usize;
+        if kind(tree, p) != K_BLOCK { return; }
+        let x = tc_rows.dv_or(self.dv_at(p), v);
+        self.dv.as_mut_slice()[p] = x;
+    }
+
+    // Whether every arm of `match` row r ends its path (`all`: and every value is covered); a
+    // `match` without arms does not.
+    fn arms_dv(&self, tree: &ast.Ast, r: usize, all: u8) -> u8 {
+        let ks = tree.kids.row(r);
+        if ks.len() < 2 { return tc_rows.DV_NO; }
+        let mut v = all;
+        for j in 1..ks.len() {
+            v = tc_rows.dv_and(v, self.dv_at(self.base + ks[j] as usize));
+        }
+        return v;
+    }
+
+    // Statement row r (`own`: its `dv` so far): `return`, `break`, `continue` end the path; a
+    // `loop` unless a `break` leaves it; `while`, `for`, `spawn` never; a `match` by its
+    // scrutinee, or when it covers every value and every arm's block ends it; any other by its
+    // parts (a `let` by its value, an `if` by every branch with an `else`, a block statement by
+    // its block). E0207 case `never` at a `return` of a `-> never` body that is reached.
+    fn stmt_dv(&mut self, sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize, own: u8) -> u8 {
+        let a = tk(t, first_tok(tree, r));
+        let ks = tree.kids.row(r);
+        if a == terminals.T_KW_WHILE || a == terminals.T_KW_FOR || a == terminals.T_KW_SPAWN { return tc_rows.DV_NO; }
+        if a == terminals.T_KW_LOOP { return if own & tc_rows.DV_BREAK != 0 then tc_rows.DV_NO else tc_rows.DV_YES; }
+        if a == terminals.T_KW_RETURN {
+            self.never_return(t, tree, r);
+            return tc_rows.DV_YES;
+        }
+        if a == terminals.T_KW_BREAK {
+            // the loop it leaves is the one E0201 and the silent scan read; only a `loop` keeps
+            // the mark (a `while` or `for` never ends a path)
+            let lp = tc_silent.own_loop(sg, t, tree, r);
+            if lp != NONE && kind(tree, lp as usize) == K_STMT && tk(t, first_tok(tree, lp as usize)) == terminals.T_KW_LOOP {
+                let o = self.dv.as_slice()[lp as usize];
+                self.dv.as_mut_slice()[lp as usize] = o | tc_rows.DV_BREAK;
+            }
+            return tc_rows.DV_YES;
+        }
+        if a == terminals.T_KW_CONTINUE { return tc_rows.DV_YES; }
+        if a == terminals.T_KW_MATCH {
+            let e = self.exh;
+            return tc_rows.dv_or(self.dv_at(self.base + ks[0] as usize), self.arms_dv(tree, r, e));
+        }
+        let mut v = tc_rows.DV_NO;
+        for j in 0..ks.len() {
+            v = tc_rows.dv_or(v, self.dv_at(self.base + ks[j] as usize));
+        }
+        return v;
+    }
+
+    // E0207 case `never` at `return` row r when the innermost body returns `never` and the
+    // `return` is reached: no statement before it in an enclosing block of that body ends the
+    // path (not reported when that is not known).
+    fn never_return(&mut self, t: &lex.Tokens, tree: &ast.Ast, r: usize) {
+        if self.rets.len() == 0 || self.rets.as_slice()[self.rets.len() - 1] != self.t_never { return; }
+        let mut dead = tc_rows.DV_NO;
+        let mut j = self.st_row.len();
+        while j > 0 {
+            j = j - 1;
+            let p = self.st_row.as_slice()[j] as usize;
+            let pk = kind(tree, p);
+            if pk == K_BLOCK { dead = tc_rows.dv_or(dead, self.dv_at(p)); }
+            if pk == K_FN_DECL || (pk == K_PRIMARY && tk(t, first_tok(tree, p)) == terminals.T_KW_FN) { break; }
+        }
+        if dead != tc_rows.DV_NO { return; }
+        let at = first_tok(tree, r);
+        self.report_span(207, tc_rows.C_NEVER_RETURN, at, at, NONE, NONE, NONE, NONE);
+    }
+
+    // E0207 at the `}` of body block b (NONE: none) of a fn or closure returning ret when its end
+    // is reached (case `never` for a `-> never` one); a `()` body ends in an implicit `return;`.
+    fn body_end(&mut self, tree: &ast.Ast, b: u32, ret: u32) {
+        if b == NONE || ret == self.t_unit || ret == ERR || ret == UNK || ret == NONE { return; }
+        if self.dv_at(b as usize) != tc_rows.DV_NO { return; }
+        let close = tree.tok_end.as_slice()[b as usize] - 1;
+        let case = if ret == self.t_never then tc_rows.C_NEVER_END else 0u8;
+        self.report_span(207, case, close, close, NONE, ret, NONE, NONE);
     }
 
     fn expr_value(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, k: u8) -> u32 {
@@ -1856,6 +1996,8 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         pat_ty: vec.Vec::<u32>.new(),
         pat_mode: vec.Vec::<u8>.new(),
         arm: col.filled(n, NONE),
+        dv: col.filled(n, tc_rows.DV_NO),
+        exh: tc_rows.DV_NO,
         pat_slot: vec.Vec::<u32>.new(),
         pat_lvl: vec.Vec::<u32>.new(),
         pat_err: false,
@@ -1956,6 +2098,15 @@ fn lane_bits(tab: &types.Table, lane: u32) -> u32 {
 fn folded(t: &lex.Tokens, tree: &ast.Ast, u: usize, lit: u8) -> bool {
     let a = first_tok(tree, u);
     return tk(t, a) == terminals.T_MINUS && tk(t, a + 1) == lit && kind(tree, u - 1) == K_PRIMARY && first_tok(tree, u - 1) == a + 1;
+}
+
+// Whether expression row c or a part of it is a postfix chain (where calls are).
+fn has_chain(tree: &ast.Ast, c: usize) -> bool {
+    let lo = c - tree.size.as_slice()[c] as usize;
+    for x in lo..c + 1 {
+        if kind(tree, x) == K_POSTFIX { return true; }
+    }
+    return false;
 }
 
 // The context of expression row c when stage0's is the error type: none for a form that reads a

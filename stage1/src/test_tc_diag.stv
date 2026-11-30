@@ -417,6 +417,22 @@ test fn pattern_errors() {
     debug.assert(test_kit.has(ms, "field `a` of `main.S` is named twice in one pattern\n"), "a field named twice");
 }
 
+test fn paths_that_reach_the_end() {
+    let (d, _) = check("fn halt() -> never {\n    loop {}\n}\nfn missing(c: bool) -> u32 {\n    if c { return 1; }\n}\nfn after_break() -> u32 {\n    loop { break; }\n}\nfn looped() -> u32 {\n    loop {\n        while true { break; }\n    }\n}\nfn both(c: bool) -> u32 {\n    if c { return 1; } else { return 2; }\n}\nfn matched(x: Option<u32>) -> u32 {\n    match x {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn partial(x: u8) -> u32 {\n    match x {\n        0 => { return 1; }\n        1..=254 => { return 2; }\n    }\n}\nfn called(x: u32) -> u32 {\n    if x < 10 { return x; }\n    halt();\n}\nfn valued(x: u32) -> u32 {\n    let y: u32 = if x < 10 then halt() else halt();\n}\nfn closure() -> u32 {\n    let f = fn(x: u32) -> u32 { if x > 0 { return x; } };\n    return f(1);\n}\nfn logic(c: bool) -> u32 {\n    let b = c && halt();\n}\nfn leaks() -> never { let a: u32 = 1; }\nfn returns(c: bool) -> never { if c { return; } loop { } }\nfn dead() -> never { halt(); return; }\nfn breaks() -> never { loop { break; } }\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "function `missing` can reach its end without returning `u32`\n"), "an `if` without `else`");
+    debug.assert(test_kit.has(ms, "function `after_break` can reach its end without returning `u32`\n"), "a `loop` a `break` leaves");
+    debug.assert(test_kit.has(ms, "function `partial` can reach its end without returning `u32`\n"), "a `match` that leaves 255");
+    debug.assert(test_kit.has(ms, "function `closure` can reach its end without returning `u32`\n"), "a closure's body, named by its fn");
+    debug.assert(test_kit.has(ms, "function `logic` can reach its end without returning `u32`\n"), "`&&` by its first operand");
+    debug.assert(occurrences(ms, "can reach its end without returning") == 5, "a `break` of an inner `while`, both arms of a value `if`, a `-> never` call end the path");
+    debug.assert(test_kit.has(ms, "function `leaks` returns `never` but can return\n"), "a `-> never` body's end");
+    debug.assert(test_kit.has(ms, "function `breaks` returns `never` but can return\n"), "a `-> never` body's `loop` a `break` leaves");
+    debug.assert(occurrences(ms, "returns `never` but can return\n") == 3, "the reached `return` in `returns`, not the one after a call of `halt`");
+    debug.assert(d.len() == 9, "and E0300 in `partial`");
+}
+
 test fn search_limits() {
     // 24 `bool` columns, one arm testing each: past the step limit, a final `_` is no help
     let mut s = string.String.from_str("fn pick(x: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool)) -> u32 {\n    match x {\n");
