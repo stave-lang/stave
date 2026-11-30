@@ -314,7 +314,7 @@ impl mb.Builder {
                 self.unknown(mir.Q_FSTRING);
                 return false;
             }
-            self.read_hole(m, n, l);
+            self.read_hole(x, m, n, l);
             return true;
         }
         let mut u = self.use_at(x, ulo, uhi, off);
@@ -361,13 +361,15 @@ impl mb.Builder {
             self.unknown(mir.Q_FSTRING);
             return false;
         }
-        self.read_hole(m, n, l);
+        self.read_hole(x, m, n, l);
         return true;
     }
 
-    // A read of local l at row n, as it is (a copy, whatever its type).
-    fn read_hole(&mut self, m: &mut mir.Mir, n: usize, l: u32) {
+    // A read of local l at row n, as it is (a copy, whatever its type). Its span is the hole's
+    // name inside the f-string's token, which no token range gives: the token with no end.
+    fn read_hole(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, l: u32) {
         self.pending(mir.O_COPY, l, 0, 0, self.local_ty(m, l), n as% u32);
+        self.pending_span(x.tree.tok.as_slice()[n], NONE);
         self.use_stmt(m, mir.K_READ, n as% u32);
     }
 

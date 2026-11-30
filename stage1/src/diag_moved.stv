@@ -58,7 +58,8 @@ struct Row {
     mv: (u32, u32, u32),
 }
 
-// The span of tokens a..=b, else (a NONE) node row n's; None for neither.
+// The span of tokens a..=b, else (a NONE) node row n's; None for neither, and for a span inside
+// token a (b NONE: an f-string hole).
 fn span_of(s: &Src, n: u32, a: u32, b: u32) -> Option<(u32, u32, u32)> {
     if a != NONE {
         if b == NONE || b < a || modules.file_of(s.t, a) != modules.file_of(s.t, b) { return Option.None; }

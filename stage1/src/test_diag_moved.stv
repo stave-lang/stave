@@ -36,15 +36,23 @@ const WANT: &str = "use of moved value `d`|928+1|908+1\n`d` is used after an ear
 // the spans of `select_glue` and `contract`, by start
 const UNDECIDED: &str = "3268:3342 3343:3432 ";
 
+// A stand-in `std.string`.
+const STRING: &str = "pub struct String {\n    ptr: *mut u8,\n    len: usize,\n}\n\nimpl Drop for String {\n    fn drop(&mut self) {}\n}\n";
+
+// A use after a move in an f-string hole: stage0's span is the hole's name inside the token, which
+// no token range gives, so `hole` is undecided; `twice` is reported.
+const HOLE_SRC: &str = "import std.string;\n\nstruct D { pub id: u32 }\n\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\n\nfn take(d: D) -> u32 { return d.id; }\nfn ts(s: string.String) {}\nfn twice(d: D) -> u32 { let a = take(d); return a + take(d); }\nfn hole(s: string.String) -> string.String { ts(s); return f\"{s}!\"; }\n\nfn main() -> i32 { return 0; }\n";
+
 // SRC's E0502 diagnostics as `message|use|move` lines in canonical order, and its undecided
-// spans in the main file as `start:end ` by start.
-fn reports(src: &str) -> (vec.Vec<u8>, vec.Vec<u8>) {
+// spans in the main file as `start:end ` by start. `string`: std's `string` module (empty: none).
+fn reports(src: &str, string: &str) -> (vec.Vec<u8>, vec.Vec<u8>) {
     let mut k = test_kit.kit();
     let p = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(p, "std", s);
     k.file(p, "main", src);
     k.file(s, "core", CORE);
+    if string.len() > 0 { k.file(s, "string", string); }
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
@@ -106,7 +114,13 @@ fn reports(src: &str) -> (vec.Vec<u8>, vec.Vec<u8>) {
 }
 
 test fn stage0_reports() {
-    let (got, und) = reports(SRC);
+    let (got, und) = reports(SRC, "");
     debug.assert(text.eq_str(got.as_slice(), WANT), "stage0's E0502 diagnostics");
     debug.assert(text.eq_str(und.as_slice(), UNDECIDED), "the undecided fns");
+}
+
+test fn fstring_hole_undecided() {
+    let (got, und) = reports(HOLE_SRC, STRING);
+    debug.assert(text.eq_str(got.as_slice(), "use of moved value `d`|215+1|195+1\n"), "only `twice` is reported");
+    debug.assert(text.eq_str(und.as_slice(), "221:290 "), "`hole` is undecided");
 }
