@@ -317,8 +317,9 @@ fn main() -> i32 {
     diag_names.names(&mut d, &rows, &md, &ds, &nm, &set);
     let mut sg = sigs.build(&fl, &md, &ds, &nm, &set, &toks, &cut, &tree, &res);
     diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &cut);
-    // past the type budget nothing after the signatures runs (no `kinds`, `types`, `mir` dump)
-    let over = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
+    // past the type budget nothing after the signatures runs (no `sigs`, `kinds`, `types`, `mir`
+    // dump)
+    let over = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
     if !over { diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, &fl, &lx, &set, &toks, &tree); }
     // Kinds, then the body checker (it extends the kinds' type table), when every signature's
     // const forms are evaluated. The body checker evaluates const forms of its own, so whether
@@ -383,7 +384,8 @@ fn main() -> i32 {
             let code = write_dump(cli.dump_dir.as_str(), "names.txt", out.as_slice());
             if code != EXIT_OK { return code; }
         }
-        if cli.want_sigs {
+        // past the type budget the signatures are cut where the count passed: not written
+        if cli.want_sigs && !over {
             if !sigs_ok {
                 io.eprint("stage1: sigs.txt not written: a signature needs a const form stage1 does not evaluate\n");
             } else {

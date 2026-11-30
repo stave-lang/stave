@@ -305,10 +305,11 @@ undecided() {
     END { print kept + 0, exc + 0 > cnt }' "$1"
 }
 
-# body_dumps K: DIR/K has the dumps of the walks over types (`kinds`, `types`, `mir`) exactly when
-# the root is not past the type budget (E0902 `types`: the run stops after the signatures).
+# body_dumps K: DIR/K has the dumps of the signatures and of the walks over types (`sigs`,
+# `kinds`, `types`, `mir`) exactly when the root is not past the type budget (E0902 `types`: the
+# run stops after the signatures, cut where the count passed).
 body_dumps() {
-  for f in kinds types mir; do
+  for f in sigs kinds types mir; do
     if [ "$over" = 1 ]; then
       [ ! -f "$d/$1/$f.txt" ] || return 1
     else
@@ -335,7 +336,7 @@ if [ "${1:-}" = "--one" ]; then
   if grep -q '"code":"E0902".*"message":"type instance limit ' "$d/0/diags.txt" 2>/dev/null; then over=1; fi
   if [ "$s1" -gt 1 ]; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
-  elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || [ ! -f "$d/0/sigs.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/diags.txt" ]; then
+  elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
   elif [ ! -f "$d/1/strings.txt" ] || [ ! -f "$d/1/names.txt" ] || [ ! -f "$d/1/diags.txt" ] || [ ! -f "$d/1/diags.undecided" ]; then
     echo "FAIL no stage1 dump: $root $* ($(head -c 200 "$d/stage1.err"))"
@@ -349,9 +350,9 @@ if [ "${1:-}" = "--one" ]; then
     echo "DIFF strings $root $* (first: $(cmp "$d/0/strings.txt" "$d/1/strings.txt" 2>&1 | head -1))"
   elif ! cmp -s "$d/0/names.txt" "$d/1/names.txt"; then
     echo "DIFF names $root $* (first: $(cmp "$d/0/names.txt" "$d/1/names.txt" 2>&1 | head -1))"
-  elif [ ! -f "$d/1/sigs.txt" ] || ! body_dumps 1; then
-    echo "FAIL no stage1 sigs, or kinds, types, mir written past the type budget or missing before it: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
-  elif ! cmp -s "$d/0/sigs.txt" "$d/1/sigs.txt"; then
+  elif ! body_dumps 1; then
+    echo "FAIL stage1 sigs, kinds, types, mir written past the type budget or missing before it: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
+  elif [ "$over" = 0 ] && ! cmp -s "$d/0/sigs.txt" "$d/1/sigs.txt"; then
     echo "DIFF sigs $root $* (first: $(cmp "$d/0/sigs.txt" "$d/1/sigs.txt" 2>&1 | head -1))"
   elif [ "$over" = 0 ] && ! cmp -s "$d/0/kinds.txt" "$d/1/kinds.txt"; then
     echo "DIFF kinds $root $* (first: $(cmp "$d/0/kinds.txt" "$d/1/kinds.txt" 2>&1 | head -1))"
@@ -367,7 +368,7 @@ if [ "${1:-}" = "--one" ]; then
     if [ "$over" = 1 ]; then
       echo "0 0 0" > "$d/types.count"
       echo "0 0 0 0 0" > "$d/mir.count"
-      sigs="$(wc -l < "$d/0/sigs.txt") 0"
+      sigs="0 0"
     else
       sigs="$(wc -l < "$d/0/sigs.txt") $(wc -l < "$d/0/kinds.txt")"
     fi

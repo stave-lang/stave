@@ -388,6 +388,17 @@ impl Table {
         return t != ERR && self.pflag.as_slice()[t as usize];
     }
 
+    // Starts the count of created types again from none.
+    pub fn count_reset(&mut self) {
+        let m = self.cnt_mark.as_mut_slice();
+        for k in 0..m.len() {
+            m[k] = false;
+        }
+        self.cnt_n = 0;
+        self.cnt_over = false;
+        self.cnt_at = NONE;
+    }
+
     // Counts r as created while counting is on: true once the count passed `cnt_max`.
     fn created(&mut self, r: u32) -> bool {
         if !self.cnt_on { return false; }

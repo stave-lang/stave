@@ -491,8 +491,14 @@ impl Lw {
         return r;
     }
 
+    // Counting of the alias substitutions for decl cur on or off (the recount of `holds.over_at`).
+    pub fn set_counting(&mut self, on: bool, cur: u32) {
+        self.counting = on;
+        self.cur = cur;
+    }
+
     // Whether the target of alias d (`target`) holds its type param k.
-    fn holds_param_k(&mut self, tab: &types.Table, d: u32, target: u32, n: usize, k: usize) -> bool {
+    pub fn holds_param_k(&mut self, tab: &types.Table, d: u32, target: u32, n: usize, k: usize) -> bool {
         while self.um_at.len() <= d as usize {
             self.um_at.push(NONE);
         }
