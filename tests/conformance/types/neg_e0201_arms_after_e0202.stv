@@ -1,0 +1,60 @@
+//~ CHECK-ONLY
+// A call whose generic param nothing binds is E0202 and its value has the error type, as a
+// unit variant of a generic enum without a context. A method called on such a value, and an
+// argument that takes the param from it, check their arguments without a context type: the
+// arms of a value `if` / `match` there are E0201 when they differ, after the E0202.
+import std.vec;
+
+fn mk<T>() -> T {
+    loop { }
+}
+
+fn mkv<T>() -> vec.Vec<T> {
+    return vec.Vec.new();
+}
+
+fn put<T>(x: T, y: T) {}
+
+fn put_vec<T>(v: &mut vec.Vec<T>, x: T) {}
+
+fn unbound(k: u32, a: &[u32; 4], z: &[u32; 1], w: &[u32; 2]) {
+    let mut v = vec.Vec.new(); //~ ERROR E0202
+    v.push(if k == 1 then z else a); //~ ERROR E0201
+    v.push(match k { 1 => z, 2 => w, _ => a }); //~ ERROR E0201
+    v.push(if k == 1 then (if k == 2 then z else z) else a); //~ ERROR E0201
+    v.push(if k == 1 then 1u32 else true); //~ ERROR E0201
+    v.push(if k == 1 then z else (a)); //~ ERROR E0201
+    v.push(if k == 1 then 1 else 2);
+    let n = v.len();
+    let m: bool = v.len();
+    let ok: &[u32] = if k == 1 then z else a;
+    v.push(ok);
+}
+
+fn typed(k: u32, a: &[u32; 4], z: &[u32; 1]) {
+    let mut v: vec.Vec<&[u32]> = vec.Vec.new();
+    v.push(if k == 1 then z else a);
+    v.push(match k { 1 => z, _ => a });
+}
+
+fn holders(k: u32, a: &[u32; 4], z: &[u32; 1]) {
+    let mut v = mkv(); //~ ERROR E0202
+    v.push(if k == 1 then z else a); //~ ERROR E0201
+    let o = Option.None; //~ ERROR E0202
+    let r = o.unwrap_or(if k == 1 then z else a); //~ ERROR E0201
+    let q = mk(); //~ ERROR E0202
+    put(q, if k == 1 then z else a); //~ ERROR E0201
+    let mut w = vec.Vec.new(); //~ ERROR E0202
+    put_vec(&mut w, if k == 1 then z else a); //~ ERROR E0201
+}
+
+fn error_args(k: u32, a: &[u32; 4], z: &[u32; 1]) {
+    put(Option.None, if k == 1 then z else a); //~ ERROR E0202
+    //~^ ERROR E0201
+    let both = if k == 1 then Option.None else Option.None; //~ ERROR E0202
+    //~^ ERROR E0202
+}
+
+fn main() -> i32 {
+    return 0;
+}

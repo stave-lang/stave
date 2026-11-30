@@ -145,6 +145,16 @@ test fn error_type_without_a_rule() {
     debug.assert(test_kit.has(ty.as_slice(), " ?\n"), "an array of elements of the error type stays undecided");
 }
 
+test fn unbound_param_gives_the_error_type() {
+    let (d, _, ty) = run("struct B<T> { x: T }\nimpl<T> B<T> {\n    fn new() -> B<T> {\n        loop { }\n    }\n    fn put(&mut self, y: T) {}\n    fn size(&self) -> usize {\n        return 0;\n    }\n}\nfn mk<T>() -> T {\n    loop { }\n}\nfn two<T>(x: T, y: T) {}\nfn f(k: u32, a: &[u32; 4], z: &[u32; 1]) {\n    let mut b = B.new();\n    b.put(if k == 1 then z else a);\n    let n: bool = b.size();\n    let o = Option.None;\n    let q = mk();\n    two(q, if k == 1 then z else a);\n    two(Option.None, if k == 1 then z else a);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, " cannot be inferred\n") == 4, "each unbound param once, none at a call with an argument of the error type");
+    debug.assert(occurrences(ms, "expected `&[u32; 1]`, found `&[u32; 4]`\n") == 3, "the arms after a value of the error type are checked without a context");
+    debug.assert(d.len() == 7, "nothing else: the method on the error type has no type to mismatch");
+    debug.assert(decided(ty.as_slice()), "a value holding the unbound param is of the error type");
+}
+
 test fn deref_of_no_reference() {
     let (d, _, ty) = run("struct G { v: u64 }\nimpl G {\n    pub fn len(&self) -> usize {\n        return 1;\n    }\n    pub fn get(&self) -> &u64 {\n        return &self.v;\n    }\n    pub fn get_mut(&mut self) -> &mut u64 {\n        return &mut self.v;\n    }\n}\nstruct R { v: u64 }\nimpl R {\n    pub fn peek(&self) -> &u64 {\n        return &self.v;\n    }\n}\nfn f(g: G, r: R, x: u64) -> u64 {\n    let a = *g;\n    let b = *r;\n    let c = *x;\n    return a + 1;\n}\nfn main() {}\n");
     let m = messages(&d);
