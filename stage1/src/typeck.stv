@@ -2129,15 +2129,15 @@ fn has_chain(tree: &ast.Ast, c: usize) -> bool {
 // (NONE: none). A `for` loop's tail clause is not inside that loop: a `break` there leaves the
 // loop around it.
 fn own_loop(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> u32 {
-    let mut from = r as% u32;
+    let mut child = r as% u32;
     let mut p = sg.cx.parent.as_slice()[r];
     while p != NONE {
         let k = kind(tree, p as usize);
         let a = tk(t, first_tok(tree, p as usize));
-        let in_tail = k == K_FOR_STMT && kind(tree, from as usize) == K_TAIL_CLAUSE;
+        let in_tail = k == K_FOR_STMT && kind(tree, child as usize) == K_TAIL_CLAUSE;
         if (k == K_FOR_STMT && !in_tail) || (k == K_STMT && (a == terminals.T_KW_WHILE || a == terminals.T_KW_LOOP)) { return p; }
         if (k == K_STMT && a == terminals.T_KW_SPAWN) || (k == K_PRIMARY && a == terminals.T_KW_FN) || k == K_FN_DECL { return NONE; }
-        from = p;
+        child = p;
         p = sg.cx.parent.as_slice()[p as usize];
     }
     return NONE;
