@@ -106,6 +106,21 @@ pub fn real(t: u32) -> bool {
     return t != types.ERR && t != layout.TALL && t != NONE;
 }
 
+// The size and the alignment in bytes of each type of a table of n types that kd (of the printed
+// types `order`) lays out, `none` for the rest.
+pub fn sizes(kd: &Kinds, order: &[u32], n: usize, none: u64) -> (vec.Vec<u64>, vec.Vec<u64>) {
+    let mut size = col.filled(n, none);
+    let mut aln = col.filled(n, none);
+    for k in 0..kd.sz.len() {
+        let t = order[k] as usize;
+        if kd.sz.as_slice()[k] == SZ_OK && t < n {
+            size.as_mut_slice()[t] = kd.size.as_slice()[k];
+            aln.as_mut_slice()[t] = kd.aln.as_slice()[k];
+        }
+    }
+    return (size, aln);
+}
+
 // The kinds of the printed types `order` (the `sigs` table by T), the impl lines, and the apply
 // lines. The type table grows (substituted fields, trait arguments) and is put back.
 pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, order: &[u32]) -> Kinds {

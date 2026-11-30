@@ -1,0 +1,305 @@
+// The recursion check on the call graph over source items (`callgraph`), stage0's E1402 and E1411
+// where that graph decides them.
+//
+// A cycle is a strongly connected component with more than one node or a self-edge. Its answer
+// is the instance graph's when no node of it reaches an open node (its paths are all known) or is
+// reached from an entry (no path leaves the user nodes and comes back), and no entry reaches an
+// open node (else an unknown path may come back anywhere): then the component is the instance
+// graph's. E1402, one per component with a fn not declared `rec fn`: at the call that leaves its
+// unmarked fn with the smallest path, the cycle listed from there along a shortest path (calls in
+// order, the first fn again last), a `call` label at each later call, an `unmarked` label at the
+// name of every other unmarked fn. A start whose path two fns share, two shortest cycles, or two
+// other unmarked fns of one path have an order this graph does not fix: no diagnostic.
+//
+// E1411 (warning): a `rec fn` whose body was checked without an error, on no cycle, decided as
+// above. A cycle through a closure literal (E1409) needs the fn-value flow: not reported.
+import callgraph;
+import decls;
+import diag;
+import diag_kinds;
+import intern;
+import lex;
+import modules;
+import source;
+import text;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// The path of fn or method decl d as stage0's checked IR names it: a fn's definition path; a
+// method's head (its impl's struct or enum path, else its module and the built-in type or
+// `impl`), then its name.
+pub fn fn_path(out: &mut vec.Vec<u8>, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, d: u32) {
+    if ds.kind.as_slice()[d as usize] != decls.DK_METHOD {
+        diag_kinds.decl_path(out, ds, md, nm, d);
+        return;
+    }
+    let imp = ds.parent.as_slice()[d as usize];
+    let h = if imp == NONE then NONE else ds.impl_head.as_slice()[imp as usize];
+    if h != NONE {
+        diag_kinds.decl_path(out, ds, md, nm, h);
+    } else {
+        let m = ds.module.as_slice()[d as usize];
+        let start = out.len();
+        if m != NONE { out.extend_from_slice(md.text(m as usize)); }
+        if out.len() > start { out.push(46); }
+        let p = if imp == NONE then NONE else ds.impl_prim.as_slice()[imp as usize];
+        if p != NONE {
+            out.extend_from_slice(nm.tab.text(p as usize));
+        } else {
+            out.extend_from_slice(mem.str_bytes("impl"));
+        }
+    }
+    out.push(46);
+    out.extend_from_slice(nm.tab.text(ds.name.as_slice()[d as usize] as usize));
+}
+
+// The facts of one check: the graph's in-edges, which nodes reach an open node, which an entry
+// reaches, the components.
+struct Cx {
+    bad: vec.Vec<bool>,
+    from_entry: vec.Vec<bool>,
+    comp: vec.Vec<u32>,
+    // the members of component c: `m_lo[c]..m_lo[c + 1]` of `m_node` (ascending)
+    m_lo: vec.Vec<u32>,
+    m_node: vec.Vec<u32>,
+}
+
+fn context(g: &callgraph.Graph) -> Cx {
+    let n = g.nodes();
+    let lo = g.lo.as_slice();
+    let to = g.to.as_slice();
+    let (ilo, src) = callgraph.transpose(n, lo, to);
+    let bad = callgraph.reach(n, ilo.as_slice(), src.as_slice(), g.open.as_slice());
+    let from_entry = callgraph.reach(n, lo, to, g.entry.as_slice());
+    let (comp, count) = callgraph.sccs(n, lo, to);
+    let mut m_lo = col.filled(count as usize + 1, 0u32);
+    for i in 0..n {
+        let c = comp.as_slice()[i] as usize;
+        let k = m_lo.as_slice()[c + 1] + 1;
+        m_lo.as_mut_slice()[c + 1] = k;
+    }
+    let mut acc: u32 = 0;
+    for c in 0..count as usize + 1 {
+        acc = acc + m_lo.as_slice()[c];
+        m_lo.as_mut_slice()[c] = acc;
+    }
+    let mut fill = col.filled(count as usize, 0u32);
+    let mut m_node = col.filled(n, 0u32);
+    for i in 0..n {
+        let c = comp.as_slice()[i] as usize;
+        let at = m_lo.as_slice()[c] + fill.as_slice()[c];
+        m_node.as_mut_slice()[at as usize] = i as% u32;
+        let k = fill.as_slice()[c] + 1;
+        fill.as_mut_slice()[c] = k;
+    }
+    return Cx.{ bad: bad, from_entry: from_entry, comp: comp, m_lo: m_lo, m_node: m_node };
+}
+
+impl Cx {
+    fn members(&self, c: usize) -> &[u32] from self {
+        let a = self.m_lo.as_slice()[c] as usize;
+        let b = self.m_lo.as_slice()[c + 1] as usize;
+        return &self.m_node.as_slice()[a..b];
+    }
+
+    // Whether component c is a cycle.
+    fn cyclic(&self, g: &callgraph.Graph, c: usize) -> bool {
+        let ms = self.members(c);
+        if ms.len() > 1 { return true; }
+        return ms.len() == 1 && g.site_of(ms[0], ms[0]) != NONE;
+    }
+
+    // Whether the instance graph has component c as it is here.
+    fn decided(&self, c: usize) -> bool {
+        let ms = self.members(c);
+        for j in 0..ms.len() {
+            let v = ms[j] as usize;
+            if self.bad.as_slice()[v] || self.from_entry.as_slice()[v] { return false; }
+        }
+        return true;
+    }
+}
+
+// Whether node n is a fn declared `rec fn`.
+fn is_rec(g: &callgraph.Graph, ds: &decls.Decls, n: u32) -> bool {
+    let d = g.decl.as_slice()[n as usize];
+    return d != NONE && ds.flags.as_slice()[d as usize] & decls.F_REC != 0;
+}
+
+// The scratch of the cycle searches: per node its distance from the start (NONE: not reached),
+// its count of shortest paths up to 2, its predecessor; the nodes reached, put back after each
+// search, so a search costs what it reaches.
+pub struct Bfs {
+    dist: vec.Vec<u32>,
+    cnt: vec.Vec<u8>,
+    prev: vec.Vec<u32>,
+    q: vec.Vec<u32>,
+}
+
+pub fn bfs(n: usize) -> Bfs {
+    return Bfs.{ dist: col.filled(n, NONE), cnt: col.filled(n, 0u8), prev: col.filled(n, NONE), q: vec.Vec::<u32>.new() };
+}
+
+// A shortest cycle from start within its component (`comp`): its nodes in order (start first),
+// or empty when there is none or more than one. Breadth first; the number of shortest paths to
+// each node is counted up to 2.
+pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let c = comp[start as usize];
+    if g.site_of(start, start) != NONE {
+        out.push(start);
+        return out;
+    }
+    s.q.clear();
+    s.dist.as_mut_slice()[start as usize] = 0;
+    s.cnt.as_mut_slice()[start as usize] = 1;
+    s.q.push(start);
+    let mut best = NONE;
+    let mut ways: u32 = 0;
+    let mut last = NONE;
+    let mut h: usize = 0;
+    while h < s.q.len() {
+        let v = s.q.as_slice()[h];
+        h = h + 1;
+        let dv = s.dist.as_slice()[v as usize];
+        // every predecessor of `start` on a shortest cycle has the least distance
+        if best != NONE && dv + 1 > best { break; }
+        let a = g.lo.as_slice()[v as usize] as usize;
+        let b = g.lo.as_slice()[v as usize + 1] as usize;
+        for e in a..b {
+            let w = g.to.as_slice()[e];
+            if comp[w as usize] != c { continue; }
+            if w == start {
+                best = dv + 1;
+                ways = ways + s.cnt.as_slice()[v as usize] as u32;
+                last = v;
+                continue;
+            }
+            let dw = s.dist.as_slice()[w as usize];
+            let cv = s.cnt.as_slice()[v as usize];
+            if dw == NONE {
+                s.dist.as_mut_slice()[w as usize] = dv + 1;
+                s.cnt.as_mut_slice()[w as usize] = cv;
+                s.prev.as_mut_slice()[w as usize] = v;
+                s.q.push(w);
+            } else if dw == dv + 1 {
+                let k = s.cnt.as_slice()[w as usize] as u32 + cv as u32;
+                s.cnt.as_mut_slice()[w as usize] = if k > 2 then 2u8 else k as% u8;
+            }
+        }
+    }
+    if ways == 1 {
+        let mut v = last;
+        while v != start {
+            out.push(v);
+            v = s.prev.as_slice()[v as usize];
+        }
+        out.push(start);
+        let k = out.len();
+        for i in 0..k / 2 {
+            out.swap(i, k - 1 - i);
+        }
+    }
+    for k in 0..s.q.len() {
+        let v = s.q.as_slice()[k] as usize;
+        s.dist.as_mut_slice()[v] = NONE;
+        s.cnt.as_mut_slice()[v] = 0;
+        s.prev.as_mut_slice()[v] = NONE;
+    }
+    return out;
+}
+
+// E1402 and E1411 of graph g into d.
+pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+    if !g.whole { return; }
+    let n = g.nodes();
+    let cx = context(g);
+    for i in 0..n {
+        if g.entry.as_slice()[i] && cx.bad.as_slice()[i] { return; }
+    }
+    let count = cx.m_lo.len() - 1;
+    let mut buf = vec.Vec::<u8>.new();
+    let mut sc = bfs(n);
+    for c in 0..count {
+        if !cx.cyclic(g, c) || !cx.decided(c) { continue; }
+        unmarked_cycle(d, g, &cx, c, ds, md, nm, lx, set, t, &mut buf, &mut sc);
+    }
+    for i in 0..n {
+        let v = i as% u32;
+        if !g.root.as_slice()[i] || !is_rec(g, ds, v) || cx.cyclic(g, cx.comp.as_slice()[i] as usize) || !cx.decided(cx.comp.as_slice()[i] as usize) { continue; }
+        let dd = g.decl.as_slice()[i];
+        buf.clear();
+        fn_path(&mut buf, ds, md, nm, dd);
+        let (f, s, z) = decls.span(ds, md, lx, set, t, dd);
+        d.begin(1411, "");
+        d.arg("name", buf.as_slice());
+        d.end(f, s, z);
+    }
+}
+
+// E1402 for cycle component c, if it has an unmarked fn and its order is fixed.
+fn unmarked_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, buf: &mut vec.Vec<u8>, sc: &mut Bfs) {
+    let ms = cx.members(c);
+    // the unmarked fns, their paths in `names` (ends in `ends`)
+    let mut um = vec.Vec::<u32>.new();
+    let mut names = vec.Vec::<u8>.new();
+    let mut ends = vec.Vec::<u32>.new();
+    for j in 0..ms.len() {
+        if g.decl.as_slice()[ms[j] as usize] == NONE { return; }
+        if is_rec(g, ds, ms[j]) { continue; }
+        um.push(ms[j]);
+        fn_path(&mut names, ds, md, nm, g.decl.as_slice()[ms[j] as usize]);
+        ends.push(names.len() as% u32);
+    }
+    if um.len() == 0 { return; }
+    let nb = names.as_slice();
+    let eb = ends.as_slice();
+    // the unmarked fns by path: the start first, then the other unmarked fns; two with one path
+    // have no fixed order
+    let order = text.sorted(um.len(), fn(a: u32, b: u32) -> bool {
+        return text.cmp(name_at(nb, eb, a as usize), name_at(nb, eb, b as usize)) < 0;
+    });
+    let os = order.as_slice();
+    for k in 1..os.len() {
+        if text.eq(name_at(nb, eb, os[k - 1] as usize), name_at(nb, eb, os[k] as usize)) { return; }
+    }
+    let best = os[0] as usize;
+    let start = um.as_slice()[best];
+    let path = unique_cycle(g, cx.comp.as_slice(), start, sc);
+    if path.len() == 0 { return; }
+    let who = name_at(nb, eb, best);
+    let others = &os[1..os.len()];
+    buf.clear();
+    let pl = path.len();
+    for k in 0..pl + 1 {
+        if k > 0 { buf.extend_from_slice(mem.str_bytes(" -> ")); }
+        let v = path.as_slice()[k % pl];
+        fn_path(buf, ds, md, nm, g.decl.as_slice()[v as usize]);
+    }
+    let s0 = g.site_of(start, path.as_slice()[1 % pl]);
+    let (pf, ps, pz) = modules.tok_span(lx, set, t, s0);
+    d.begin(1402, "");
+    d.arg("name", who);
+    d.arg("cycle", buf.as_slice());
+    for k in 1..pl {
+        let s = g.site_of(path.as_slice()[k], path.as_slice()[(k + 1) % pl]);
+        let (f, a, z) = modules.tok_span(lx, set, t, s);
+        d.role("call", f, a, z);
+    }
+    for j in 0..others.len() {
+        let v = um.as_slice()[others[j] as usize];
+        let (f, a, z) = decls.span(ds, md, lx, set, t, g.decl.as_slice()[v as usize]);
+        d.role("unmarked", f, a, z);
+    }
+    d.end(pf, ps, pz);
+}
+
+// Path k of the paths packed in names, ending at ends.
+fn name_at(names: &[u8], ends: &[u32], k: usize) -> &[u8] from names {
+    let a = if k == 0 then 0 else ends[k - 1] as usize;
+    return &names[a..ends[k] as usize];
+}
