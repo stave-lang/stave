@@ -1142,7 +1142,9 @@ impl<'a> Ck<'a> {
         let bt = self.expr(b, bh);
         let db = self.diverges;
         self.diverges = before || (da && db);
-        self.arms_unify(Some(a), b, at, bt, hint)
+        let t = self.arms_unify(Some(a), b, at, bt, hint);
+        self.convert_arms(&[(a, at), (b, bt)], t);
+        t
     }
 
     /// Unifies two arm types (rule 4), with the expected type when given. `a`: an earlier arm of
@@ -1159,7 +1161,8 @@ impl<'a> Ck<'a> {
             && let (Ty::T(x), Ty::T(y)) = (at, bt)
             && x != y
         {
-            // each arm is coerced at the site; keep the expected type if both can take it
+            // the expected type if both arms convert to it: each arm is converted where it is
+            // made (`Ck::convert_arms`)
             if (x == h || self.coercible(x, h).is_some()) && (y == h || self.coercible(y, h).is_some()) {
                 return Ty::T(h);
             }
@@ -4226,7 +4229,9 @@ impl<'a> Ck<'a> {
         self.free_kids(kids);
         self.diverges = before || (all_div && !arm_ts.is_empty());
         crate::patterns::check_match(self, scrut, st, &rows);
-        result.unwrap_or(Ty::T(ids::NEVER))
+        let t = result.unwrap_or(Ty::T(ids::NEVER));
+        self.convert_arms(&arm_ts, t);
+        t
     }
 
     /// A `match` statement: whether it diverges (exhaustive and every arm diverges).

@@ -156,7 +156,8 @@ fn overlap(xs: &mut [u32]) -> u32 {
 - **M6 (reborrow).** `&*r`, `&mut *r`, `&r.f` are borrows (M4) through the tag of `r`. The
   implicit forms are the same event: a `&mut T` place given where a `&mut T` parameter (fn,
   method receiver, closure, built-in), variant constructor argument, or struct literal field
-  takes it is `&mut *p`; a `&mut T` given where `&T` is expected is `&*p`; the same holds when
+  takes it is `&mut *p`; a `&mut T` given where `&T` is expected is `&*p`, an arm of a value
+  `if` / `match` whose type is `&T` included; the same holds when
   a coercion changes the pointee type as well (M11); a `&mut T` place cast to a raw pointer is
   `&mut *p` (M11). Every other by-value use of a `&mut T` place moves it (M9).
 ```stave

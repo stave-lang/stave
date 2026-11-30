@@ -1,0 +1,64 @@
+//~ CHECK-ONLY
+// The reborrow an arm's coercion makes of a `&mut` is a loan like any other: the source stays
+// borrowed while the value lives, through every arm form. A `&mut` arm given where a `&mut` is
+// wanted is moved, also when the `if` / `match` is an argument: an arm is no argument.
+import std.string;
+
+view struct Hold { s: &[u32] }
+
+fn bump(s: &mut [u32]) {
+    s[0] = s[0] + 1;
+}
+
+// `&mut u32` as `&u32` in an arm
+fn plain(r: &mut u32, z: &u32) -> u32 {
+    let s: &u32 = if *z == 0 then r else z;
+    *r = 9; //~ ERROR E0501
+    return *s;
+}
+
+// `&mut [T; N]` as `&[T]` in a `match` arm
+fn arm_match(k: u32, r: &mut [u32; 4], z: &[u32; 1]) -> u32 {
+    let s: &[u32] = match k {
+        0 => r,
+        _ => z,
+    };
+    r[0] = 9; //~ ERROR E0501
+    return s[0];
+}
+
+// nested, in parentheses
+fn arm_nested(c: bool, r: &mut [u32; 4], z: &[u32; 1]) -> u32 {
+    let s: &[u32] = if c then (if z[0] == 0 then r else z) else (z);
+    bump(r); //~ ERROR E0501
+    return s[0];
+}
+
+// `&mut String` as `&str`
+fn arm_string(t: &mut string.String) -> usize {
+    let s: &str = if t.len() == 0 then "" else t;
+    t.push_str("x"); //~ ERROR E0501
+    return s.len();
+}
+
+// a `&mut` wanted: the arm moves the source
+fn moved(r: &mut [u32; 4], z: &mut [u32; 1]) -> u32 {
+    let s: &mut [u32] = if z[0] == 0 then r else z;
+    s[0] = 1;
+    return r[0]; //~ ERROR E0502
+}
+
+// an argument of a `&mut` parameter: the `if` is reborrowed, its arms moved
+fn moved_arg(r: &mut [u32; 4], z: &mut [u32; 1]) -> u32 {
+    bump(if z[0] == 0 then r else z);
+    return r[0]; //~ ERROR E0502
+}
+
+// stored into the view a parameter points to: the arm's slice is a loan of this fn (`&*p`)
+fn stash(h: &mut Hold from p, p: &mut [u32; 4], c: bool) {
+    h.s = if c then p else &p[0..2]; //~ ERROR E0513
+}
+
+fn main() -> i32 {
+    return 0;
+}

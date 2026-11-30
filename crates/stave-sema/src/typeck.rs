@@ -1797,79 +1797,124 @@ impl<'a> Ck<'a> {
         }
     }
 
-    /// A conversion to fn type `want` of a node whose value is that of one of its arms (a value
-    /// `if` / `match`, parentheses: [`Ck::value_arms`]) is the conversion of each arm, so every
-    /// value the node can have is checked against `want` where it is made. `None`: `n` has no
-    /// arms, or the types are no fn types.
+    /// A conversion of a node whose value is that of one of its arms (a value `if` / `match`,
+    /// parentheses: [`Ck::value_arms`]) to a reference or fn type `want` is the conversion of each
+    /// arm, so every value the node can have is converted where it is made: a `&mut` arm given
+    /// where a `&` is wanted is `&*a` there, as at any other coercion site. The node then has
+    /// type `want` (a fn type: the node's own coercion is [`Coercion::FnItem`], which changes no
+    /// value). `None`: `n` has no arms, the types are equal or not both references or both fn
+    /// types, or an arm of a reference type does not convert (E0201 for the node, as for a value
+    /// without arms).
     fn coerce_arms(&mut self, n: u32, t: TypeId, want: TypeId, why: Option<Span>) -> Option<TypeId> {
-        if !matches!(self.tys.kind(t), TypeKind::Fn { .. })
-            || !matches!(self.tys.kind(want), TypeKind::Fn { .. })
-        {
+        let refs =
+            matches!((self.tys.kind(t), self.tys.kind(want)), (TypeKind::Ref { .. }, TypeKind::Ref { .. }));
+        let fns =
+            matches!((self.tys.kind(t), self.tys.kind(want)), (TypeKind::Fn { .. }, TypeKind::Fn { .. }));
+        if t == want || !(refs || fns) {
             return None;
         }
-        let mut arms = Vec::new();
-        self.value_arms(n, &mut arms);
-        if arms == [n] {
+        let (chain, arms) = self.value_arms(n)?;
+        let arms: Vec<(u32, Ty)> = arms.into_iter().map(|a| (a, self.node_ty_of(a))).collect();
+        if refs && !arms.iter().all(|&(_, at)| self.arm_converts(at, want)) {
             return None;
         }
         let mut ok = true;
-        for a in arms {
-            let at = a
-                .checked_sub(self.lo)
-                .and_then(|i| self.node_ty.get(i as usize))
-                .copied()
-                .unwrap_or(Ty::NONE);
+        for (a, at) in arms {
             if at == Ty::NONE {
                 continue;
             }
             ok &= self.coerce(a, at, want, why) != ids::ERROR;
         }
-        if t != want {
+        if refs {
+            for c in chain {
+                self.set(c, Ty::T(want));
+            }
+        } else {
             self.coerce_note(n, Coercion::FnItem);
         }
         Some(if ok { want } else { ids::ERROR })
     }
 
-    /// The nodes whose value node `n`'s value is, unchanged: the arms of a value `if` / `match`
-    /// and the inside of parentheses, recursively; else `n` itself.
-    fn value_arms(&self, n: u32, out: &mut Vec<u32>) {
-        let icx = &self.icx;
-        match icx.kind(n) {
-            Some(NodeKind::IfExpr) => {
-                let k = icx.kids_vec(n);
-                if let [_, a, b] = k[..] {
-                    self.value_arms(a, out);
-                    self.value_arms(b, out);
-                    return;
-                }
+    /// The type the checker gave node `n` (`Ty::NONE`: none).
+    fn node_ty_of(&self, n: u32) -> Ty {
+        n.checked_sub(self.lo).and_then(|i| self.node_ty.get(i as usize)).copied().unwrap_or(Ty::NONE)
+    }
+
+    /// Whether an arm of type `at` converts to `want`: it is of that type, has none to convert
+    /// (`never`, an error or no type), or coerces to it.
+    fn arm_converts(&mut self, at: Ty, want: TypeId) -> bool {
+        match self.resolve(at) {
+            Ty::T(x) => {
+                x == want
+                    || x == ids::NEVER
+                    || x.is_none()
+                    || self.tys.has_error(x)
+                    || self.coercible(x, want).is_some()
             }
-            Some(NodeKind::MatchExpr) => {
-                // [scrutinee, arm..], an arm [ArmPattern, guard?, value]
-                for &arm in icx.kids_vec(n).iter().skip(1) {
-                    let ak = icx.kids_vec(arm);
-                    if ak.len() >= 2
-                        && let Some(&e) = ak.last()
-                    {
-                        self.value_arms(e, out);
-                    }
-                }
-                return;
-            }
-            _ => {}
+            Ty::Lit(_) => false,
         }
-        let chain = crate::threads::wrapper_chain(icx, n);
-        let core = chain.last().copied().unwrap_or(n);
-        let (a, end) = (icx.a(core), icx.end_tok(core));
-        if icx.kind(core) == Some(NodeKind::Primary)
-            && icx.is(a, Term::LParen)
-            && icx.close(a) == end
-            && !icx.is(end.saturating_sub(1), Term::Comma)
-            && let [inner] = icx.kids_vec(core)[..]
-        {
-            self.value_arms(inner, out);
+    }
+
+    /// Converts each arm of the value `if` / `match` whose value is of type `t` that is of
+    /// another type to `t` (`arms`: each arm's node and type). The arms' types decide `t`
+    /// ([`Ck::arms_unify`]): a wanted type both arms convert to is the node's type, and each arm
+    /// is a coercion site for it.
+    pub fn convert_arms(&mut self, arms: &[(u32, Ty)], t: Ty) {
+        let Ty::T(t) = self.resolve(t) else { return };
+        if t.is_none() || t == ids::NEVER || self.tys.has_error(t) {
             return;
         }
-        out.push(n);
+        for &(a, at) in arms {
+            if let Ty::T(x) = self.resolve(at)
+                && x != t
+                && x != ids::NEVER
+                && !x.is_none()
+                && !self.tys.has_error(x)
+            {
+                self.coerce(a, at, t, None);
+            }
+        }
+    }
+
+    /// The arms node `n`'s value is the value of, one level down: those of a value `if` /
+    /// `match`, or the inside of parentheses; with `n` and the nodes that only wrap the `if`,
+    /// `match`, or parentheses (`threads::wrapper_chain`), whose value is the arm's unchanged.
+    /// `None`: `n` has no arms.
+    fn value_arms(&self, n: u32) -> Option<(Vec<u32>, Vec<u32>)> {
+        let icx = &self.icx;
+        let chain = crate::threads::wrapper_chain(icx, n);
+        let core = chain.last().copied().unwrap_or(n);
+        let arms = match icx.kind(core) {
+            Some(NodeKind::IfExpr) => match icx.kids_vec(core)[..] {
+                [_, a, b] => vec![a, b],
+                _ => return None,
+            },
+            // [scrutinee, arm..], an arm [ArmPattern, guard?, value]
+            Some(NodeKind::MatchExpr) => icx
+                .kids_vec(core)
+                .iter()
+                .skip(1)
+                .filter_map(|&arm| {
+                    let ak = icx.kids_vec(arm);
+                    if ak.len() >= 2 { ak.last().copied() } else { None }
+                })
+                .collect(),
+            Some(NodeKind::Primary) => {
+                let (a, end) = (icx.a(core), icx.end_tok(core));
+                match icx.kids_vec(core)[..] {
+                    [inner]
+                        if icx.is(a, Term::LParen)
+                            && icx.close(a) == end
+                            && !icx.is(end.saturating_sub(1), Term::Comma) =>
+                    {
+                        vec![inner]
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        Some((chain, arms))
     }
 
     /// The effects fn type `want` denies beyond those fn type `t` denies, when that is the only
