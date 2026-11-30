@@ -7,7 +7,8 @@
 // is a type error.
 //
 // The coercions `coerce` cannot decide from the two types alone (`node_coercions`), as stage0's
-// `coerce`: to a fn type, a value `if` / `match` or parentheses convert each arm instead, and a
+// `coerce`: to a fn type, a value `if` / `match` or parentheses convert each arm instead; to a
+// reference type too when every arm converts, and the node takes the wanted type; and a
 // fn value made right there (a closure literal or a fn item, through wrappers) also converts to
 // a type that denies more effects (it is made with them); an f-string (through parentheses)
 // converts to `&str`; any other is a type error.
@@ -113,13 +114,27 @@ impl tc_rows.Typeck {
         return self.known(ft);
     }
 
-    // Decides the coercions `coerce` left (`fc_node`, `fc_want`).
+    // Decides the coercions `coerce` left (`fc_node`, `fc_want`); an arm's coercion it makes
+    // may leave one more, decided in the same call.
     pub fn node_coercions(&mut self, tab: &types.Table, t: &lex.Tokens, tree: &ast.Ast) {
         let mut arms = vec.Vec::<u32>.new();
-        for i in 0..self.fc_node.len() {
+        let mut chain = vec.Vec::<u32>.new();
+        let mut i: usize = 0;
+        while i < self.fc_node.len() {
             let e = self.fc_node.as_slice()[i] as usize;
             let want = self.fc_want.as_slice()[i];
             let why = self.fc_why.as_slice()[i];
+            i = i + 1;
+            let v = self.resolve_at(e);
+            if self.armed.as_slice()[e] && tab.tag_of(want) == types.TK_REF && v != NONE && v != UNK && !is_lit(v) && tab.tag_of(v) == types.TK_REF {
+                if self.ref_arms(tab, t, tree, e, want, why, &mut arms, &mut chain) { continue; }
+                if self.coercible(tab, v, want) {
+                    self.fx.set_co(e, tc_facts.coercion(tab, v, want, self.string));
+                } else {
+                    self.mismatch(e, v, want, why);
+                }
+                continue;
+            }
             if tab.tag_of(want) != types.TK_FN {
                 if fstring_node(t, tree, self.base, e) {
                     self.fx.set_co(e, tc_facts.C_FMT_STR);
@@ -149,6 +164,42 @@ impl tc_rows.Typeck {
         self.fc_node.clear();
         self.fc_want.clear();
         self.fc_why.clear();
+    }
+
+    // stage0's `coerce_arms` for reference types: node row e, whose value is that of its arms,
+    // converts to want through each arm (a `&mut` arm given where a `&` is wanted is `&*a`
+    // there), and e and the rows that only wrap it take type want. False when an arm does not
+    // convert: e converts as a value without arms.
+    fn ref_arms(&mut self, tab: &types.Table, t: &lex.Tokens, tree: &ast.Ast, e: usize, want: u32, why: u32, arms: &mut vec.Vec<u32>, chain: &mut vec.Vec<u32>) -> bool {
+        if !arms_of(t, tree, self.base, e, arms, chain) { return false; }
+        for j in 0..arms.len() {
+            let a = arms.as_slice()[j] as usize;
+            let v = self.resolve_at(a);
+            if is_lit(v) { return false; }
+            if v == want || v == self.t_never || v == NONE || v == UNK || v == ERR { continue; }
+            if !self.coercible(tab, v, want) { return false; }
+        }
+        for j in 0..arms.len() {
+            let a = arms.as_slice()[j] as usize;
+            self.coerce(tab, a, want, why);
+        }
+        for j in 0..chain.len() {
+            self.nty.as_mut_slice()[chain.as_slice()[j] as usize] = want;
+        }
+        return true;
+    }
+
+    // stage0's `convert_arms`: each arm (node rows) of the value `if` / `match` of type v whose
+    // value is of another type converts to v, a coercion site of it.
+    pub fn convert_arms(&mut self, tab: &types.Table, arms: &[u32], v: u32) {
+        let t = self.resolve_e(v);
+        if t == NONE || t == UNK || t == ERR || is_lit(t) || t == self.t_never { return; }
+        for j in 0..arms.len() {
+            let a = arms[j] as usize;
+            let x = self.resolve_at(a);
+            if x == t || x == NONE || x == UNK || x == ERR || is_lit(x) || x == self.t_never { continue; }
+            self.coerce(tab, a, t, NONE);
+        }
     }
 
     // The coercion facts of the fn-type coercion sites of the body (`fq_node`, `fq_want`), its
@@ -196,39 +247,76 @@ impl tc_rows.Typeck {
 fn value_arms(t: &lex.Tokens, tree: &ast.Ast, base: usize, n: usize, out: &mut vec.Vec<u32>) {
     out.clear();
     let mut todo = vec.Vec::<u32>.new();
+    let mut arms = vec.Vec::<u32>.new();
+    let mut chain = vec.Vec::<u32>.new();
     todo.push(n as% u32);
     while todo.len() > 0 {
         let x = todo.as_slice()[todo.len() - 1] as usize;
         todo.truncate(todo.len() - 1);
-        let k = tree.kind.as_slice()[x];
-        let ks = tree.kids.row(x);
-        if k == K_IF_EXPR && ks.len() == 3 {
-            todo.push((base + ks[2] as usize) as% u32);
-            todo.push((base + ks[1] as usize) as% u32);
+        if !arms_of(t, tree, base, x, &mut arms, &mut chain) {
+            out.push(x as% u32);
             continue;
         }
-        if k == K_MATCH {
-            for j in 1..ks.len() {
-                let ak = tree.kids.row(base + ks[j] as usize);
-                if ak.len() >= 2 { todo.push((base + ak[ak.len() - 1] as usize) as% u32); }
-            }
-            continue;
+        // a value `if`'s arms in order, a `match`'s last arm first
+        let rev = tree.kind.as_slice()[chain.as_slice()[chain.len() - 1] as usize] == K_IF_EXPR;
+        for j in 0..arms.len() {
+            let a = if rev then arms.as_slice()[arms.len() - 1 - j] else arms.as_slice()[j];
+            todo.push(a);
         }
-        let mut core = x;
-        let mut w = wrapped(tree, base, x);
-        while w != NONE as usize {
-            core = w;
-            w = wrapped(tree, base, w);
-        }
-        let cs = tree.kids.row(core);
-        let a = tree.tok.as_slice()[core] as usize;
-        let end = tree.tok_end.as_slice()[core] as usize;
-        if tree.kind.as_slice()[core] == K_PRIMARY && t.kind.as_slice()[a] == terminals.T_L_PAREN && cs.len() == 1 && end >= 2 && t.kind.as_slice()[end - 2] != terminals.T_COMMA {
-            todo.push((base + cs[0] as usize) as% u32);
-            continue;
-        }
-        out.push(x as% u32);
     }
+}
+
+// The arms node n's value is the value of, one level down (stage0 `value_arms`): those of a
+// value `if` / `match`, or the inside of parentheses, into arms; n and the rows that only wrap
+// that node (`wrapped`) into chain. False: n has no arms.
+fn arms_of(t: &lex.Tokens, tree: &ast.Ast, base: usize, n: usize, arms: &mut vec.Vec<u32>, chain: &mut vec.Vec<u32>) -> bool {
+    arms.clear();
+    chain.clear();
+    let core = arms_core(t, tree, base, n);
+    if core == NONE as usize { return false; }
+    let mut c = n;
+    while c != NONE as usize {
+        chain.push(c as% u32);
+        c = wrapped(tree, base, c);
+    }
+    let ks = tree.kids.row(core);
+    let k = tree.kind.as_slice()[core];
+    if k == K_IF_EXPR {
+        arms.push((base + ks[1] as usize) as% u32);
+        arms.push((base + ks[2] as usize) as% u32);
+    } else if k == K_MATCH {
+        for j in 1..ks.len() {
+            let ak = tree.kids.row(base + ks[j] as usize);
+            if ak.len() >= 2 { arms.push((base + ak[ak.len() - 1] as usize) as% u32); }
+        }
+    } else {
+        arms.push((base + ks[0] as usize) as% u32);
+    }
+    return true;
+}
+
+// Whether node n's value is that of its arms (`arms_of`).
+pub fn has_arms(t: &lex.Tokens, tree: &ast.Ast, base: usize, n: usize) -> bool {
+    return arms_core(t, tree, base, n) != NONE as usize;
+}
+
+// The value `if` / `match` or parentheses node n is or only wraps (`wrapped`), NONE for any
+// other node.
+fn arms_core(t: &lex.Tokens, tree: &ast.Ast, base: usize, n: usize) -> usize {
+    let mut core = n;
+    let mut w = wrapped(tree, base, n);
+    while w != NONE as usize {
+        core = w;
+        w = wrapped(tree, base, w);
+    }
+    let k = tree.kind.as_slice()[core];
+    let ks = tree.kids.row(core);
+    if k == K_IF_EXPR { return if ks.len() == 3 then core else NONE as usize; }
+    if k == K_MATCH { return core; }
+    let a = tree.tok.as_slice()[core] as usize;
+    let end = tree.tok_end.as_slice()[core] as usize;
+    let paren = k == K_PRIMARY && t.kind.as_slice()[a] == terminals.T_L_PAREN && ks.len() == 1 && end >= 2 && t.kind.as_slice()[end - 2] != terminals.T_COMMA;
+    return if paren then core else NONE as usize;
 }
 
 // Whether row n is an f-string through parentheses (stage0 `fstring_node`).

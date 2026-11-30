@@ -254,6 +254,40 @@ test fn coercion_takes() {
     debug.assert(tc_facts.taken(fx.co.as_slice()[mv]) == tc_facts.TAKE_NONE, "moved");
 }
 
+const ARMS: &str = "fn take(s: &[u32]) {}\nfn bump(s: &mut [u32]) {}\nfn run(r: &mut [u32; 2], m: &mut u32, q: &[u32; 1], c: bool) {\n    let s: &[u32] = if c then r else q;\n    let t: &[u32] = if c then &*r else (&*r);\n    let u: &u32 = if c then m else m;\n    take(match c {\n        true => r,\n        false => q,\n    });\n    bump(if c then r else r);\n}\n";
+
+// An arm of a value `if` / `match` is a coercion site of the node's type: each arm carries its
+// coercion (a `&mut` arm given where a `&` is wanted is `&*r`), the node none, and the node has
+// the wanted type; a `&mut` arm given where a `&mut` is wanted is moved, the argument reborrowed.
+test fn arm_coercions() {
+    let (o, mut sg, tc) = check(ARMS);
+    let fx = &tc.fx;
+    let u32t = u32_t(&mut sg);
+    let sl = sg.cx.tab.key(types.TK_SLICE, u32t, 0);
+    let rsl = sg.cx.tab.mk_ref(false, sl);
+    let a = node(&o, "r else q;", 0, 0, node_kinds.KIND_PRIMARY);
+    debug.assert(fx.co.as_slice()[a] == tc_facts.C_ARRAY_SLICE | tc_facts.C_SHARED, "arms of two lengths: the `&mut` arm is `&*r`");
+    let b = node(&o, "q;", 0, 0, node_kinds.KIND_PRIMARY);
+    debug.assert(fx.co.as_slice()[b] == tc_facts.C_ARRAY_SLICE, "the `&` arm: copied");
+    let i1 = node(&o, "if c then r else q;", 0, 0, node_kinds.KIND_IF_EXPR);
+    debug.assert(fx.co.as_slice()[i1] == tc_facts.C_NONE && tc.nty.as_slice()[i1] == rsl, "the `if`: the wanted type, no coercion of its own");
+    let p = node(&o, "(&*r)", 0, 0, node_kinds.KIND_PRIMARY);
+    let pi = node(&o, "&*r)", 0, 0, node_kinds.KIND_UNARY);
+    debug.assert(fx.co.as_slice()[pi] == tc_facts.C_ARRAY_SLICE && tc.nty.as_slice()[p] == rsl, "equal arms coerced at the site: through the parentheses, which take the wanted type");
+    let i2 = node(&o, "if c then &*r", 0, 0, node_kinds.KIND_IF_EXPR);
+    debug.assert(fx.co.as_slice()[i2] == tc_facts.C_NONE && tc.nty.as_slice()[i2] == rsl, "equal arms: the `if` takes the wanted type");
+    let m1 = node(&o, "m else m", 0, 0, node_kinds.KIND_PRIMARY);
+    let m2 = node(&o, "m;", 0, 0, node_kinds.KIND_PRIMARY);
+    debug.assert(fx.co.as_slice()[m1] == tc_facts.C_MUT_SHARED && fx.co.as_slice()[m2] == tc_facts.C_MUT_SHARED, "`&mut u32` arms as `&u32`: each `&*m`");
+    debug.assert(tc_facts.taken(fx.co.as_slice()[m1]) == tc_facts.TAKE_SHARED, "`&*m`");
+    let ma = node(&o, "r,", 0, 0, node_kinds.KIND_PRIMARY);
+    debug.assert(fx.co.as_slice()[ma] == tc_facts.C_ARRAY_SLICE | tc_facts.C_SHARED, "a `match` arm of an argument: `&*r`");
+    let ba = node(&o, "r else r)", 0, 0, node_kinds.KIND_PRIMARY);
+    debug.assert(tc_facts.taken(fx.co.as_slice()[ba]) == tc_facts.TAKE_NONE, "a `&mut` arm where a `&mut` is wanted: moved");
+    let bi = node(&o, "if c then r else r)", 0, 0, node_kinds.KIND_IF_EXPR);
+    debug.assert(fx.co.as_slice()[bi] == tc_facts.C_REBORROW, "the argument: `&mut *` the value");
+}
+
 const HOLES: &str = "enum Dir { Up, Down }\nstruct S {}\nimpl S {\n    fn m() -> u32 { return 1; }\n}\nfn g() -> u32 { return 2; }\nfn run(x: u32) {\n    let s = f\"{x}{Dir.Up}{g}{S.m}{size_of}\";\n}\n";
 
 // An f-string hole names a value: a variant, a fn (a built-in one too), or a method is E0006 over

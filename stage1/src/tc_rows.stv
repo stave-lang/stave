@@ -192,6 +192,9 @@ pub struct Typeck {
     pub base_feats: u64,
     // per node row: it made a fn item a value (`tc_closure`)
     pub fn_item: vec.Vec<bool>,
+    // per node row: its value is that of its arms (a value `if` / `match`, parentheses:
+    // `tc_closure.has_arms`), set when the row is finished
+    pub armed: vec.Vec<bool>,
     // the coercions `coerce` leaves to `tc_closure.node_coercions` (they depend on the node's
     // form): node, wanted type
     pub fc_node: vec.Vec<u32>,
@@ -678,6 +681,13 @@ impl Typeck {
         if v == want { return; }
         if v == self.t_never {
             self.fx.set_co(e, tc_facts.C_NEVER);
+            return;
+        }
+        // a reference through arms: each arm converts (`tc_closure.node_coercions`)
+        if v != NONE && self.armed.as_slice()[e] && tab.tag_of(v) == types.TK_REF && tab.tag_of(want) == types.TK_REF {
+            self.fc_node.push(e as% u32);
+            self.fc_want.push(want);
+            self.fc_why.push(why);
             return;
         }
         if self.coercible(tab, v, want) {

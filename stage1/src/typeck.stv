@@ -788,6 +788,7 @@ impl tc_rows.Typeck {
         if k == K_MATCH { self.match_close(&mut sg.cx.tab, tree, r); }
         let v = self.expr_value(sg, ds, nm, set, t, cut, tree, r, k);
         self.nty.as_mut_slice()[r] = v;
+        self.armed.as_mut_slice()[r] = tc_closure.has_arms(t, tree, self.base, r);
     }
 
     fn finish_stmt(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize) {
@@ -1032,7 +1033,17 @@ impl tc_rows.Typeck {
         if k == K_IF_EXPR { return self.if_value(sg, tree, r); }
         if k == K_MATCH {
             let v = self.arm.as_slice()[r];
-            return if v == NONE then self.t_never else v;
+            if v == NONE { return self.t_never; }
+            let ks = tree.kids.row(r);
+            let mut arms = vec.Vec::<u32>.new();
+            for j in 1..ks.len() {
+                let a = self.base + ks[j] as usize;
+                if kind(tree, a) != K_EXPR_ARM { continue; }
+                let xs = tree.kids.row(a);
+                arms.push((self.base + xs[xs.len() - 1] as usize) as% u32);
+            }
+            self.convert_arms(&sg.cx.tab, arms.as_slice(), v);
+            return v;
         }
         return self.unknown(tree, r);
     }
@@ -1378,7 +1389,10 @@ impl tc_rows.Typeck {
         self.coerce_bool(&sg.cx.tab, self.base + ks[0] as usize);
         let a = self.nty.as_slice()[self.base + ks[1] as usize];
         let b = self.nty.as_slice()[self.base + ks[2] as usize];
-        return self.arms_join(sg, a, b, h, self.base as% u32 + ks[1], self.base + ks[2] as usize);
+        let v = self.arms_join(sg, a, b, h, self.base as% u32 + ks[1], self.base + ks[2] as usize);
+        let arms = [(self.base + ks[1] as usize) as% u32, (self.base + ks[2] as usize) as% u32];
+        self.convert_arms(&sg.cx.tab, &arms, v);
+        return v;
     }
 
     // Before child c (the k-th) of a `match` (value or statement) row r: the scrutinee without a
@@ -2058,6 +2072,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         proven: 0,
         base_feats: base_feats,
         fn_item: col.filled(n, false),
+        armed: col.filled(n, false),
         fc_node: vec.Vec::<u32>.new(),
         fc_want: vec.Vec::<u32>.new(),
         fc_why: vec.Vec::<u32>.new(),
