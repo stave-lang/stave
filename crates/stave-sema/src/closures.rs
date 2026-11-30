@@ -23,7 +23,8 @@
 //! the receiver of a built-in method or of a `&self` or by-value `self` method; called as a fn
 //! value; the operand of `&` (not `&mut`); an f-string hole; used by value (an operand, an
 //! argument, an initializer, a returned value, a condition, an index, a field or element of a
-//! literal) where its type is not `&mut T` (a `&mut T` passed as `&T` is a read); the scrutinee
+//! literal) where its type is not `&mut T` (a `&mut` given where a `&` is wanted is a read,
+//! whatever the coercion does to the pointee type); the scrutinee
 //! of a `match` or a destructuring `let` whose type holds no `&mut` (patterns bind through
 //! peeled references); or the sequence of a `for` over a range, an array value, or `&[T]` /
 //! `&[T; N]` whose bindings hold no `&mut` (an array or `[T]` place is no source: E0219). A by-value use of a non-Copy place is a move
