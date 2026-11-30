@@ -1203,6 +1203,22 @@ fn assemble(
         let intrs = o.intrs.clone();
         let job_name = o.name;
         let unbuilt = o.unbuilt;
+        // A closure body in code that never runs is not lowered, so the job's closure indices
+        // may have gaps: closure `c` is the fn at its position among the lowered ones (in index
+        // order after the job's fn), and a value of a closure without a body is internal.
+        let lowered: Vec<u32> = o.funcs.iter().filter_map(|f| f.closure).collect();
+        let unlowered = reqs.iter().find_map(|q| match q {
+            Req::Closure(c) if lowered.binary_search(c).is_err() => Some(*c),
+            _ => None,
+        });
+        if let Some(c) = unlowered {
+            return Err(LowerError {
+                kind: LowerErrorKind::Internal,
+                func: path,
+                at: String::new(),
+                msg: format!("a value of closure {c}, whose body was not lowered"),
+            });
+        }
         for (k, f) in o.funcs.iter_mut().enumerate() {
             let instance = match f.closure {
                 Some(c) => InstanceId(vec![rank as u32, c]),
@@ -1302,7 +1318,9 @@ fn assemble(
                         Some(Req::Glue(t)) => {
                             FuncId(cache.get(&Job::Glue(*t)).map_or(u32::MAX, |&jj| first_func[jj]))
                         }
-                        Some(Req::Closure(c)) => FuncId(first_func[j] + 1 + *c),
+                        Some(Req::Closure(c)) => {
+                            FuncId(first_func[j] + 1 + lowered.partition_point(|&x| x < *c) as u32)
+                        }
                         None => FuncId(u32::MAX),
                     }
                 };
