@@ -97,7 +97,14 @@ impl tc_rows.Typeck {
                 ub.push(tree.tok_end.as_slice()[r]);
             }
         }
-        if self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g, ua.as_slice(), ub.as_slice()) || self.silent_steps(sg, ds, t, ua.as_slice(), ub.as_slice()) { self.stage0_only(); }
+        // while a question is not answered yet the scan goes on, so the body asks all its
+        // questions in one round (`tc_traits`)
+        let f = self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g, ua.as_slice(), ub.as_slice());
+        if f && !self.tq.pending {
+            self.stage0_only();
+            return;
+        }
+        if self.silent_steps(sg, ds, t, ua.as_slice(), ub.as_slice()) || f { self.stage0_only(); }
     }
 
     fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize, ua: &[u32], ub: &[u32]) -> bool {
@@ -122,6 +129,7 @@ impl tc_rows.Typeck {
             if l != NONE && l as usize >= lo && l as usize <= g { brk.as_mut_slice()[l as usize - lo] = true; }
         }
         let mut has_return = false;
+        let mut hit = false;
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
             let a = tree.tok.as_slice()[r];
@@ -192,10 +200,14 @@ impl tc_rows.Typeck {
                     if (op == terminals.T_LT_LT || op == terminals.T_GT_GT) && self.big_shift(tab, set, t, cut, tree, base, lt, c) { return true; }
                 }
             } else if k == K_PRIMARY && tk(t, a) == terminals.T_L_BRACKET && ks.len() == 2 && tk(t, tree.tok_end.as_slice()[base + ks[0] as usize]) == terminals.T_SEMI {
-                if self.silent_repeat(sg, r, base + ks[0] as usize) { return true; }
+                if self.silent_repeat(sg, r, base + ks[0] as usize) {
+                    if !self.tq.pending { return true; }
+                    hit = true;
+                }
             }
             div.as_mut_slice()[r - lo] = dv;
         }
+        if hit { return true; }
         let ret = sg.cx.ty.as_slice()[d as usize];
         if ret == self.t_never && has_return { return true; }
         if ret == self.t_unit || ret == ERR { return false; }
@@ -261,10 +273,14 @@ impl tc_rows.Typeck {
     // The steps of the check: a callee stage0 refuses or gates at a call or as a value.
     fn silent_steps(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, ua: &[u32], ub: &[u32]) -> bool {
         let tab = &sg.cx.tab;
+        let mut hit = false;
         for r in self.fx_lo..self.fx.rows() {
             let k = self.fx.kind.as_slice()[r];
             let tok = self.fx.tok.as_slice()[r];
-            if self.silent_bounds(sg, ds, r) { return true; }
+            if self.silent_bounds(sg, ds, r) {
+                if !self.tq.pending { return true; }
+                hit = true;
+            }
             if k == tc_facts.T_BUILTIN {
                 let rt = self.fx.ty.as_slice()[r];
                 if rt != NONE && rt != UNK && rt != ERR && tab.tag_of(rt) == types.TK_PTR && !inside(ua, ub, tok) { return true; }
@@ -299,7 +315,7 @@ impl tc_rows.Typeck {
             let drop = self.tq.tr.lang.drop;
             if drop != NONE && (p == drop || p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_IMPL && ds.impl_trait.as_slice()[p as usize] == drop) { return true; }
         }
-        return false;
+        return hit;
     }
 }
 
@@ -351,6 +367,7 @@ impl tc_rows.Typeck {
         if ck != decls.DK_VARIANT && k != tc_facts.T_OP { owners.push(c); }
         let gl = sg.cx.gens.lo.as_slice();
         let mut i = b as usize;
+        let mut wait = false;
         for j in 0..owners.len() {
             let o = owners.as_slice()[j] as usize;
             for gp in gl[o] as usize..gl[o + 1] as usize {
@@ -364,11 +381,13 @@ impl tc_rows.Typeck {
                     let x = bs[q] as usize;
                     if sg.b_args.row(x).len() > 0 { return true; }
                     let env = self.tq.env_of(sg, self.sc);
-                    if self.tq.holds(sg, env, v, sg.b_trait.as_slice()[x]) != tc_traits.A_YES { return true; }
+                    let h = self.tq.holds(sg, env, v, sg.b_trait.as_slice()[x]);
+                    if h == tc_traits.A_NO { return true; }
+                    if h == tc_traits.A_WAIT { wait = true; }
                 }
             }
         }
-        return false;
+        return wait;
     }
 
     // Whether a value of type v may be a view: it holds a reference, a fn value, a view struct or
