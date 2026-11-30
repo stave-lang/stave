@@ -5,6 +5,8 @@ import std.string;
 
 view struct Hold { s: &[u32] }
 
+view struct Buf { xs: &mut [u32; 4] }
+
 fn look(s: &[u32]) -> u32 {
     return s[0];
 }
@@ -38,11 +40,12 @@ fn string_let(t: &mut string.String) -> usize {
     return n;
 }
 
-// a closure that only reads the `&mut` through the coercion holds it by `&`: the source is
-// read beside the closure
+// a closure that only reads a `&mut` field through the coercion holds the view by `&`: the
+// view is read beside the closure (a local of type `&mut T` is held by `&mut` whatever its uses)
 fn captured(r: &mut [u32; 4]) -> u32 {
-    let f = fn() -> u32 { return look(r); };
-    let x = r[0];
+    let b = Buf.{ xs: r };
+    let f = fn() -> u32 { return look(b.xs); };
+    let x = b.xs[0];
     return f() + x;
 }
 
