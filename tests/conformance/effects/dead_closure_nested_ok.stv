@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+// A closure inside a closure in code no path reaches has no op that traps at either level, and
+// a lock is not an effect of a dead `spawn` whose body takes none: the `scope` and `spawn` ops
+// give `block`, `alloc`, `io`, and `trap`, not `lock`.
+fn nested_dead(xs: &[u32], i: usize) -> u32 without(trap) {
+    return 0;
+    let f = fn(x: usize) -> u32 {
+        let g = fn(y: usize) -> u32 { return xs[y]; };
+        return g(x);
+    };
+    return f(i);
+}
+
+fn dead_spawn_no_lock(a: u32) -> u32 without(lock) {
+    let mut t: u32 = 0;
+    return a;
+    scope {
+        spawn { t = a; }
+    }
+    return t;
+}
+
+fn main() {}
