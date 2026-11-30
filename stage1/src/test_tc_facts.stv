@@ -251,7 +251,7 @@ test fn coercion_takes() {
     debug.assert(tc_facts.taken(fx.co.as_slice()[mv]) == tc_facts.TAKE_NONE, "moved");
 }
 
-const PATS: &str ="enum Sh { A(u32), B(u32), C }\nfn m(s: Sh, r: &Sh) -> u32 {\n    let (a, mut b) = (1u32, 2u32);\n    match s {\n        Sh.A(x) | Sh.B(x) => { b = x; }\n        Sh.C => {}\n    }\n    match r {\n        Sh.A(y) => { return *y; }\n        _ => {}\n    }\n    return a + b;\n}\n";
+const PATS: &str = "enum Sh { A(u32), B(u32), C }\nfn m(s: Sh, r: &Sh) -> u32 {\n    let (a, mut b) = (1u32, 2u32);\n    match s {\n        Sh.A(x) | Sh.B(x) => { b = x; }\n        Sh.C => {}\n    }\n    match r {\n        Sh.A(y) => { return *y; }\n        _ => {}\n    }\n    return a + b;\n}\n";
 
 test fn modes_and_alternatives() {
     let (o, _, tc) = check(PATS);
