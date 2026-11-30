@@ -519,6 +519,7 @@ fn check_in_pool(prog: &Program) -> Typeck {
     sb.build_all();
     let mut internal = std::mem::take(&mut sb.internal);
     let (mut tys, sigs_table, mut diags) = sb.finish();
+    diags.extend(crate::dispatch::arm_names(prog, &brackets));
     // The type budget is decided once, here, before any walk over the types the declarations
     // reach: past it nothing after the signatures runs.
     let over = crate::typedepth::over_budget(prog, &sigs_table, &tys);

@@ -1,0 +1,25 @@
+//~ CHECK-ONLY
+// An unknown feature name in a dispatch arm is a fact of the written signature, like one in
+// `needs`: it is reported with the signatures, also when the declarations are past the type
+// budget (E0902 case `types`) and nothing after the signatures is checked.
+struct Y<T> { //~ ERROR E0902
+    a: *const Y<(T, u8)>,
+    b: *const Y<(T, u16)>,
+}
+
+fn fa() -> u32 {
+    return 1;
+}
+
+fn fb() -> u32 {
+    return 2;
+}
+
+dispatch fn pick() -> u32 {
+    nosuchfeature => fa, //~ ERROR E0708
+    _ => fb,
+}
+
+fn main() -> i32 {
+    return 0;
+}
