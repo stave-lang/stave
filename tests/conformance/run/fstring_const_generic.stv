@@ -1,0 +1,61 @@
+//~ STDOUT fstring_const_generic.stdout
+//~ EXIT 0
+// An f-string hole naming a const generic param formats the instance's value, as a path naming
+// the param does: two instances of one fn, an instance reached through another generic fn, a
+// `u8` and a `u64` param, a method of a const generic type (the impl's param, and the impl's
+// next to the method's own), and holes mixing the param with locals and field paths. A hole is
+// a name, never an expression: `N + 1` goes through a local.
+import std.io;
+
+fn show<const N: usize>() {
+    let m = N + 1;
+    io.print(f"N = {N}, N + 1 = {m}\n");
+}
+
+fn outer<const N: usize>() {
+    io.print(f"outer {N}: ");
+    show::<N>();
+}
+
+fn small<const B: u8>() {
+    io.print(f"{B}|{B}\n");
+}
+
+fn big<const W: u64>() -> u64 {
+    io.print(f"W = {W}\n");
+    return W;
+}
+
+struct P { a: u32 }
+
+fn mixed<const N: usize>(p: P) {
+    let k: u32 = 9;
+    io.print(f"{p.a} {N} {k}\n");
+}
+
+struct Grid<const W: usize> { id: u32 }
+impl<const W: usize> Grid<W> {
+    fn show(&self) {
+        io.print(f"grid {self.id} width {W}\n");
+    }
+    fn cell<const H: usize>(&self) {
+        io.print(f"{W}x{H}\n");
+    }
+}
+
+fn main() -> i32 {
+    show::<0>();
+    show::<7>();
+    outer::<42>();
+    small::<255>();
+    let w = big::<4294967296>();
+    io.print(f"returned {w}\n");
+    mixed::<3>(P.{ a: 1 });
+    let g = Grid::<5>.{ id: 2 };
+    g.show();
+    g.cell::<6>();
+    let h = Grid::<1>.{ id: 3 };
+    h.show();
+    h.cell::<2>();
+    return 0;
+}
