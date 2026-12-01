@@ -1,0 +1,53 @@
+// The one place the code generator reads type layouts (`be.layout`): every answer is total. A
+// type without a layout, a shape that is not the asked one, and an index past the last field or
+// variant give `ok` false, never another type's rows.
+import be.layout;
+import ir.model;
+
+// Type t has a layout.
+pub fn ok(l: &layout.Layouts, t: u32) -> bool {
+    return l.err(t) == layout.E_OK;
+}
+
+// (has a layout, size, alignment, shape `layout.SH_*`).
+pub fn of(l: &layout.Layouts, t: u32) -> (bool, u64, u64, u8) {
+    if !ok(l, t) { return (false, 0, 0, layout.SH_BYTES); }
+    return (true, l.size(t), l.alignment(t), l.shape(t));
+}
+
+// The number of fields of a `SH_FIELDS` type (0 for any other).
+pub fn fields(l: &layout.Layouts, t: u32) -> usize {
+    if !ok(l, t) || l.shape(t) != layout.SH_FIELDS { return 0; }
+    return l.field_offs(t).len();
+}
+
+// Field k of a `SH_FIELDS` type: (ok, offset, type).
+pub fn field(l: &layout.Layouts, t: u32, k: usize) -> (bool, u64, u32) {
+    if k >= fields(l, t) { return (false, 0, 0); }
+    return (true, l.field_offs(t)[k], l.field_tys(t)[k]);
+}
+
+// The number of variants of a `SH_ENUM` type (0 for any other).
+pub fn variants(l: &layout.Layouts, t: u32) -> u32 {
+    if !ok(l, t) || l.shape(t) != layout.SH_ENUM { return 0; }
+    return l.variants(t);
+}
+
+// The number of fields of variant v of enum t (0 for no such variant).
+pub fn variant_fields(l: &layout.Layouts, t: u32, v: u32) -> usize {
+    if v >= variants(l, t) { return 0; }
+    return l.variant_offs(t, v).len();
+}
+
+// Field k of variant v of enum t: (ok, offset from the value's address, type).
+pub fn variant_field(l: &layout.Layouts, t: u32, v: u32, k: usize) -> (bool, u64, u32) {
+    if k >= variant_fields(l, t, v) { return (false, 0, 0); }
+    return (true, l.variant_offs(t, v)[k], l.variant_tys(t, v)[k]);
+}
+
+// A `SH_ARRAY` type: (ok, element type, stride, length).
+pub fn array(l: &layout.Layouts, m: &model.Module, t: u32) -> (bool, u32, u64, u64) {
+    if !ok(l, t) || l.shape(t) != layout.SH_ARRAY { return (false, 0, 0, 0); }
+    let (e, stride, n) = l.array(m, t);
+    return (true, e, stride, n);
+}

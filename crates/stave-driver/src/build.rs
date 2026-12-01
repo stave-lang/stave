@@ -588,6 +588,8 @@ fn x64(
     stave_codegen_x64::finish(&mut b, &e).map_err(|e| classify(Stage::Link, e))?;
     #[cfg(test)]
     objin_tap::tap(&b);
+    #[cfg(test)]
+    fns_tap::tap(m, &e, &b, baseline, release, graph.as_ref().map_or(&[][..], |g| g.slots()));
     let img = b.link().map_err(|e| classify(Stage::Link, e.into()))?;
     prof::mark("link");
     Ok(Built { image: img, codegen_ms, link_ms: ms(t1), funcs, stack: report })
@@ -672,6 +674,235 @@ mod objin_tap {
     }
 }
 
+/// What the per-fn text of the stage1 back-end gate `x64fn` (tools/ci-step/be-gate/x64fn.sh)
+/// holds beside the `objin` text: of the image this thread links last, while a unit test has
+/// started the tap, per fn with a body its symbol, tokens, and stack use, and the role of every
+/// symbol a fn's code may refer to.
+#[cfg(test)]
+mod fns_tap {
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashMap};
+
+    use stave_ir::layout::Layouts;
+    use stave_ir::{Module, Op, Term, TypeId, TypeKey};
+    use stave_obj::{ImageBuilder, StackUse, SymbolId};
+    use stave_target::{Feature, FeatureSet};
+
+    pub(super) struct Fns {
+        /// Per fn with a body, by ascending FuncId: (FuncId, symbol, tokens, stack use).
+        pub fns: Vec<(u32, String, String, StackUse)>,
+        /// Symbol name to role.
+        pub roles: HashMap<String, String>,
+    }
+
+    thread_local! {
+        static ON: RefCell<bool> = const { RefCell::new(false) };
+        static FNS: RefCell<Option<Fns>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn start() {
+        ON.with(|o| *o.borrow_mut() = true);
+        FNS.with(|f| *f.borrow_mut() = None);
+    }
+
+    pub(super) fn take() -> Option<Fns> {
+        ON.with(|o| *o.borrow_mut() = false);
+        FNS.with(|f| f.borrow_mut().take())
+    }
+
+    /// The `compress` / `expand` tables by index (stave-codegen-x64 `simd::compress::Tab`).
+    const CTAB: [&str; 11] = [
+        "__stave_compress.lanes8",
+        "__stave_expand.lanes8",
+        "__stave_compress.pairs4",
+        "__stave_expand.pairs4",
+        "__stave_compress.shuf16",
+        "__stave_expand.shuf16",
+        "__stave_compress.shuf32",
+        "__stave_expand.shuf32",
+        "__stave_compress.shuf64",
+        "__stave_expand.shuf64",
+        "__stave_compress.slide",
+    ];
+
+    const FIXED: [(&str, &str); 10] = [
+        ("__stave_panic_fallback", "trap"),
+        ("__stave_main", "main"),
+        ("__stave_signal", "signal"),
+        ("__stave_thread_start", "thread"),
+        ("__stave_site_table", "site_table"),
+        ("__stave_pc_table", "pc_table"),
+        ("__stave_stack_table", "stack_table"),
+        ("__stave_reserve_table", "reserve_table"),
+        ("__stave_fma32", "fma32"),
+        ("__stave_fma64", "fma64"),
+    ];
+
+    pub(super) fn tap(
+        m: &Module,
+        e: &stave_codegen_x64::Emitted,
+        b: &ImageBuilder,
+        baseline: FeatureSet,
+        release: bool,
+        reserve_slots: &[u32],
+    ) {
+        if !ON.with(|o| *o.borrow()) {
+            return;
+        }
+        let mut roles: HashMap<String, String> = HashMap::new();
+        for (name, role) in FIXED {
+            roles.insert(name.to_string(), role.to_string());
+        }
+        for (k, name) in CTAB.iter().enumerate() {
+            roles.insert(name.to_string(), format!("ctab.{k}"));
+        }
+        for s in 0..m.strings.len() {
+            roles.insert(format!("__stave_str.{s}"), format!("str.{s}"));
+        }
+        // the statics are declared right after the reserve table, in index order
+        for k in 0..m.statics.len() {
+            if let Some(name) = b.name(SymbolId(e.reserve_table.0 + 1 + k as u32)) {
+                roles.insert(name.to_string(), format!("static.{k}"));
+            }
+        }
+        // a fn's symbol last: it wins over a name of the lists above
+        for (f, s) in e.func_syms.iter().enumerate() {
+            if let Some(name) = s.and_then(|s| b.name(s)) {
+                roles.insert(name.to_string(), format!("fn.{f}"));
+            }
+        }
+        let layouts = Layouts::compute(&m.types);
+        let vec_ty = |t: TypeId| {
+            matches!(m.types.key(t), Some(TypeKey::Vec { .. } | TypeKey::Mask { .. }))
+                || layouts.may_hold_mask(&m.types, t)
+        };
+        let v4 =
+            [Feature::Avx512f, Feature::Avx512bw, Feature::Avx512vl, Feature::Avx512dq, Feature::Avx512cd];
+        let mut fns = Vec::new();
+        for (f, func) in m.funcs.iter().enumerate() {
+            let (Some(body), Some(Some(sym))) = (&func.body, e.func_syms.get(f)) else { continue };
+            let mut tokens: BTreeSet<String> = BTreeSet::new();
+            for op in &body.insts.op {
+                tokens.insert(match op {
+                    Op::Intrinsic(id) => format!("intrinsic.{}", m.intrinsic_name(*id).unwrap_or("?")),
+                    op => op.name().unwrap_or("?").to_string(),
+                });
+            }
+            for bd in &body.blocks {
+                tokens.insert(
+                    match bd.term {
+                        Term::Br(_) => "br",
+                        Term::Cbr { .. } => "cbr",
+                        Term::Switch { .. } => "switch",
+                        Term::Ret(_) => "ret",
+                        Term::Unreachable => "unreachable",
+                    }
+                    .to_string(),
+                );
+            }
+            let vec = body.values.iter().any(|v| vec_ty(v.ty))
+                || func.params.iter().any(|t| vec_ty(*t))
+                || func.ret.is_some_and(vec_ty);
+            if vec {
+                tokens.insert("vec".to_string());
+                let fx = baseline.union(func.features);
+                if v4.iter().all(|x| fx.contains(*x)) {
+                    tokens.insert("kmode".to_string());
+                }
+            }
+            if release {
+                tokens.insert("release".to_string());
+            }
+            if reserve_slots.get(f).is_some_and(|s| *s != u32::MAX) {
+                tokens.insert("reserve".to_string());
+            }
+            let needs = tokens.into_iter().collect::<Vec<_>>().join(" ");
+            let stack = e.stack.get(f).copied().unwrap_or_default();
+            fns.push((f as u32, b.name(*sym).unwrap_or("").to_string(), needs, stack));
+        }
+        FNS.with(|x| *x.borrow_mut() = Some(Fns { fns, roles }));
+    }
+
+    /// The bytes of the quoted string `q` starts with (the `strings` dump escape rule), and the
+    /// rest of `q` after its closing quote.
+    fn unquote(q: &str) -> Option<(String, &str)> {
+        let b = q.as_bytes();
+        if b.first() != Some(&b'"') {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut i = 1;
+        while i < b.len() {
+            match b[i] {
+                b'"' => return Some((String::from_utf8(out).ok()?, &q[i + 1..])),
+                b'\\' => {
+                    match *b.get(i + 1)? {
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        b'x' => {
+                            out.push(u8::from_str_radix(q.get(i + 2..i + 4)?, 16).ok()?);
+                            i += 2;
+                        }
+                        c => out.push(c),
+                    }
+                    i += 2;
+                }
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        None
+    }
+
+    /// The per-fn text: the `func` records of `objin` for the fns of `f`, by FuncId, each with
+    /// its tokens and stack use, relocation targets by role (a symbol without one as `?NAME`).
+    pub(super) fn text(objin: &str, f: &Fns) -> String {
+        let lines: Vec<&str> = objin.lines().collect();
+        // symbol name to the line of its `func` record
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for (k, l) in lines.iter().enumerate() {
+            if let Some(rest) = l.strip_prefix("func ")
+                && let Some((name, _)) = unquote(rest)
+            {
+                at.insert(name, k);
+            }
+        }
+        let mut out = String::from("fns 1\n");
+        for (id, sym, needs, stack) in &f.fns {
+            let Some(&k) = at.get(sym) else {
+                out.push_str(&format!("fn {id} missing\n"));
+                continue;
+            };
+            let len = lines[k].rsplit(' ').next().unwrap_or("0");
+            out.push_str(&format!("fn {id} {len}\nneeds {needs}\n"));
+            for l in &lines[k + 1..] {
+                if l.starts_with("hex ") || l.starts_with("row ") {
+                    out.push_str(l);
+                    out.push('\n');
+                } else if let Some(rest) = l.strip_prefix("reloc ") {
+                    // OFFSET KIND "TARGET" ADDEND
+                    let q = rest.find('"').unwrap_or(rest.len());
+                    let (head, tail) = rest.split_at(q);
+                    match unquote(tail) {
+                        Some((name, addend)) => {
+                            let role = f.roles.get(&name).cloned().unwrap_or_else(|| format!("?{name}"));
+                            out.push_str(&format!("reloc {head}{role}{addend}\n"));
+                        }
+                        None => out.push_str(&format!("reloc {rest}\n")),
+                    }
+                } else {
+                    break;
+                }
+            }
+            out.push_str(&format!("stack {} {}\n", stack.frame, u8::from(stack.traps)));
+        }
+        out.push_str("end\n");
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +948,58 @@ mod tests {
                             let t = objin_tap::take();
                             if let (Ok(_), Some(t)) = (built, t) {
                                 std::fs::write(out, t).unwrap_or_else(|e| panic!("{out}: {e}"));
+                            }
+                        }
+                    })
+                    .expect("spawn a dump thread");
+            }
+        });
+    }
+
+    /// The per-fn text of the stage1 back-end gate `x64fn` (tools/ci-step/be-gate/x64fn.sh).
+    /// Ignored: the gate runs it. `STAVE_FNS_LIST`: a file of lines `IN OUT`; for each, the IR
+    /// text IN is loaded and built as `stave ir build IN` does, and the code of its fns, as the
+    /// image holds it just before its link, goes to OUT. Nothing is written for an IN the
+    /// loader or the code generator refuses, or one that is not built for x86-64.
+    /// `STAVE_FNS_JOBS` texts at a time (default: the number of CPUs).
+    #[test]
+    #[ignore]
+    fn fns_dump() {
+        let list = std::env::var("STAVE_FNS_LIST").expect("set STAVE_FNS_LIST");
+        let text = std::fs::read_to_string(&list).expect("read the list");
+        let jobs: Vec<(String, String)> = text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let (i, o) = l.split_once(' ').unwrap_or_else(|| panic!("{list}: `{l}` is not `IN OUT`"));
+                (i.to_string(), o.to_string())
+            })
+            .collect();
+        let n = std::env::var("STAVE_FNS_JOBS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..n {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(s, || {
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((input, out)) = jobs.get(k) else { return };
+                            let _ = std::fs::remove_file(out);
+                            let src = std::fs::read(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+                            let Ok(l) = crate::ir_cmd::load(input, &src) else { continue };
+                            objin_tap::start();
+                            fns_tap::start();
+                            // the link may refuse an image whose fns are all there
+                            let _ = crate::ir_cmd::build(&l, None);
+                            let (t, f) = (objin_tap::take(), fns_tap::take());
+                            if let (Some(t), Some(f)) = (t, f) {
+                                let text = fns_tap::text(&t, &f);
+                                std::fs::write(out, text).unwrap_or_else(|e| panic!("{out}: {e}"));
                             }
                         }
                     })

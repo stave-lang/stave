@@ -1,12 +1,123 @@
 // `betool fns FILE`: loads IR text FILE and prints the code of every fn with a body, each
 // compiled on its own (`x64.func.compile`) for the target, mode, and level the text names, with
-// the symbols a fn refers to named by their role, so the text needs no symbol table: the per-fn
-// text of the gate `x64fn` (tools/ci-step/be-gate/x64fn.sh states the format). Exit 0 printed;
-// 1 the IR text refused; 2 usage, an unreadable FILE, or the verb is not built.
+// the symbols a fn refers to named by their role (`x64.roles`), so the text needs no symbol
+// table: the per-fn text of the gate `x64fn` (tools/ci-step/be-gate/x64fn.sh states the format).
+// A fn whose compilation stops at an entry that is not built is `fn ID unsupported ENTRY`; one
+// the generator refuses is `fn ID fault TEXT`. Exit 0 printed; 1 the IR text refused; 2 usage or
+// an unreadable FILE.
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.model;
 import std.io;
 import std.string;
+import std.vec;
+import x64.asm;
+import x64.cg;
+import x64.func;
+import x64.roles;
+
+fn push_line(out: &mut vec.Vec<u8>, kw: &str, a: u32, b: u32, c: u32, d: u32) {
+    bytes.push_str(out, kw);
+    bytes.push_u32(out, a);
+    out.push(32);
+    bytes.push_u32(out, b);
+    out.push(32);
+    bytes.push_u32(out, c);
+    out.push(32);
+    bytes.push_u32(out, d);
+    out.push(10);
+}
+
+// The record of fn f.
+fn push_fn(m: &model.Module, cx: &cg.Ctx, f: u32, out: &mut vec.Vec<u8>) {
+    bytes.push_str(out, "fn ");
+    bytes.push_u32(out, f);
+    match func.compile(m, cx, f) {
+        Result.Ok(c) => {
+            let code = c.code.code.as_slice();
+            out.push(32);
+            bytes.push_u32(out, code.len() as% u32);
+            out.push(10);
+            let mut at: usize = 0;
+            while at < code.len() {
+                let end = if at + 64 < code.len() then at + 64 else code.len();
+                bytes.push_str(out, "hex ");
+                for k in at..end {
+                    bytes.push_hex(out, code[k] as u64, 2);
+                }
+                out.push(10);
+                at = end;
+            }
+            let rs = c.code.relocs.as_slice();
+            for k in 0..rs.len() {
+                let r = rs[k];
+                bytes.push_str(out, "reloc ");
+                bytes.push_u32(out, r.offset);
+                match r.kind {
+                    asm.RelocKind.X86Pc32 => { bytes.push_str(out, " x86_pc32 "); }
+                    asm.RelocKind.Abs64 => { bytes.push_str(out, " abs64 "); }
+                }
+                roles.push_role(m, r.sym, out);
+                out.push(32);
+                asm.push_i64(out, r.addend);
+                out.push(10);
+            }
+            let ls = c.code.lines.as_slice();
+            for k in 0..ls.len() {
+                push_line(out, "row ", ls[k].offset, ls[k].file, ls[k].line, ls[k].column);
+            }
+            bytes.push_str(out, "stack ");
+            bytes.push_u32(out, c.stack.frame);
+            bytes.push_str(out, if c.stack.traps then " 1\n" else " 0\n");
+        }
+        Result.Err(e) => {
+            if e.kind == cg.FK_NOT_BUILT {
+                bytes.push_str(out, " unsupported ");
+                bytes.quote(out, e.msg.as_slice());
+            } else {
+                let mut t = vec.Vec::<u8>.new();
+                cg.push_fault(&mut t, &e, f);
+                bytes.push_str(out, " fault ");
+                bytes.quote(out, t.as_slice());
+            }
+            out.push(10);
+        }
+    }
+}
 
 pub fn run(args: &[string.String]) -> i32 {
-    io.eprint("betool: fns is not built\n");
-    return 2;
+    if args.len() != 3 {
+        io.eprint("betool: usage: betool fns FILE\n");
+        return 2;
+    }
+    let file = &args[2];
+    let mut src = vec.Vec::<u8>.new();
+    match io.read_file(file.as_str()) {
+        Result.Ok(b) => { src = b; }
+        Result.Err(e) => {
+            io.eprint(f"betool: cannot read {file}: {e}\n");
+            return 2;
+        }
+    }
+    let ld = load.load(src.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(file.as_bytes());
+        let _ = io.write_all(2, msg.as_slice());
+        return 1;
+    }
+    let cx = roles.ctx(&ld.m, ld.m.mode == model.MODE_RELEASE, features.baseline(ld.m.target));
+    let mut out = vec.Vec::<u8>.new();
+    bytes.push_str(&mut out, "fns 1\n");
+    for f in 0..ld.m.fns() {
+        if !ld.m.has_body(f) { continue; }
+        push_fn(&ld.m, &cx, f as% u32, &mut out);
+        if out.len() > 0x10_0000 {
+            let _ = io.write_all(1, out.as_slice());
+            out.clear();
+        }
+    }
+    bytes.push_str(&mut out, "end\n");
+    let _ = io.write_all(1, out.as_slice());
+    return 0;
 }

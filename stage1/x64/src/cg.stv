@@ -27,10 +27,15 @@ import abi;
 import analysis;
 import asm;
 import inst;
+import lay;
 import be.layout;
 import ir.arith;
 import ir.bytes;
+import ir.features;
+import ir.grammar;
 import ir.model;
+import ir.types;
+import ir.vtypes;
 import prims.col;
 import prims.ragged;
 import std.mem;
@@ -614,297 +619,316 @@ impl Cg {
 
     // The class of type t in this fn; a type without one is unsupported.
     pub fn vcls(&self, t: u32) -> Result<abi.VCls, Fault> {
-        return Result.Err(not_built("cg.vcls"));
+        let cls = self.cx.cls_of(self.fx);
+        if (t as usize) < cls.len() {
+            match cls[t as usize] {
+                Option.Some(c) => { return Result.Ok(c); }
+                Option.None => {}
+            }
+        }
+        let mut msg = vec.Vec::<u8>.new();
+        let tag = if (t as usize) < self.m.types.len() then self.m.types.tag_of(t) else types.TK_NEVER;
+        if tag == types.TK_VECTOR || tag == types.TK_MASK {
+            bytes.push_str(&mut msg, "vector type t");
+            bytes.push_u32(&mut msg, t);
+            bytes.push_str(&mut msg, ": f16 / bf16 lanes, or wider than the fn's ");
+            bytes.push_u32(&mut msg, 8 * self.fx.vector_bytes());
+            bytes.push_str(&mut msg, "-bit vector registers");
+        } else {
+            bytes.push_str(&mut msg, "values of type t");
+            bytes.push_u32(&mut msg, t);
+        }
+        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg });
     }
 
     // Fails when the code so far has an instruction of a feature outside the fn's set (`op`: the
-    // op being compiled, named in the message).
+    // op being compiled, named in the message; 0: the fn's code as a whole).
     pub fn check_features(&self, op: u16) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.check_features"));
+        let missing = self.a.features() & ~self.fx.set;
+        if missing == 0 { return Result.Ok(()); }
+        let mut msg = vec.Vec::<u8>.new();
+        if op == 0 {
+            bytes.push_str(&mut msg, "the fn's code");
+        } else {
+            let g = grammar.Grammar.new();
+            msg.extend_from_slice(g.spell(op as u32));
+        }
+        bytes.push_str(&mut msg, " needs `");
+        let mut first = true;
+        for f in 0..features.COUNT {
+            if ((missing >> (f as u64)) & 1) == 0 { continue; }
+            if !first { bytes.push_str(&mut msg, "`, `"); }
+            first = false;
+            features.push_name(&mut msg, f);
+        }
+        bytes.push_str(&mut msg, "`, which the fn's features lack");
+        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg });
     }
 
+    // The type of value v.
     pub fn vty(&self, v: u32) -> Result<u32, Fault> {
-        return Result.Err(not_built("cg.vty"));
+        if (v as usize) >= self.vreg.len() { return Result.Err(bad_value(v)); }
+        return Result.Ok(self.m.val_ty.as_slice()[(self.val_lo + v) as usize]);
     }
 
-    // Type t has a layout (read it from `self.cx.layouts`); else unsupported, with the reason.
+    // Type t has a layout (read it through `lay`); else unsupported, with the reason.
     pub fn layout_of(&self, t: u32) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.layout_of"));
+        if lay.ok(&self.cx.layouts, t) { return Result.Ok(()); }
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "layout of t");
+        bytes.push_u32(&mut msg, t);
+        bytes.push_str(&mut msg, ": ");
+        bytes.push_str(&mut msg, layout.error_msg(self.cx.layouts.err(t)));
+        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg });
     }
 
     pub fn sk(&self, t: u32) -> Option<Sk> {
+        let m = self.m;
+        if (t as usize) >= m.types.len() { return Option.None; }
+        let tag = m.types.tag_of(t);
+        if tag == types.TK_INT {
+            let w = m.types.b_of(t);
+            let nbits: u8 = if w == types.W_8 then 8u8 else if w == types.W_16 then 16u8 else if w == types.W_32 then 32u8 else 64u8;
+            return Option.Some(Sk.Int(arith.IntTy.new(nbits, m.types.a_of(t) == 1)));
+        }
+        if tag == types.TK_BOOL { return Option.Some(Sk.Bool); }
+        if tag == types.TK_CHAR { return Option.Some(Sk.Char); }
+        if tag == types.TK_FLOAT { return Option.Some(Sk.Float(m.types.a_of(t))); }
+        if tag == types.TK_FN { return Option.Some(Sk.Ptr); }
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            let inner = m.types.b_of(t);
+            if (inner as usize) < m.types.len() && vtypes.is_unsized_pointee(m, inner) { return Option.None; }
+            return Option.Some(Sk.Ptr);
+        }
         return Option.None;
     }
 
     // The type of a value operand (`NONE` for any other operand).
     pub fn oty(&self, o: Opnd) -> u32 {
-        return NONE;
+        if o.kind != model.O_VALUE || (o.id as usize) >= self.vreg.len() { return NONE; }
+        return self.m.val_ty.as_slice()[(self.val_lo + o.id) as usize];
+    }
+
+    // The kind (`model.C_*`) and bits of a constant operand; (255, 0) for a constant out of
+    // range. An int's bits are the low 64 of its value.
+    pub fn konst(&self, o: Opnd) -> (u8, u64) {
+        let m = self.m;
+        if o.kind != model.O_CONST || o.id >= m.fn_const_n.as_slice()[self.f as usize] { return (255, 0); }
+        let c = (self.const_lo + o.id) as usize;
+        let k = m.const_kind.as_slice()[c];
+        let b = m.const_bits.as_slice()[c];
+        if k == model.C_INT { return (k, m.wide.lo.as_slice()[b as usize]); }
+        return (k, b);
     }
 
     // The scalar kind of an operand (`None` for an int constant, typed by context).
     pub fn osk(&self, o: Opnd) -> Option<Sk> {
+        if o.kind == model.O_VALUE {
+            let t = self.oty(o);
+            if t == NONE { return Option.None; }
+            return self.sk(t);
+        }
+        if o.kind == model.O_CONST {
+            let (k, b) = self.konst(o);
+            if k == model.C_F32 { return Option.Some(Sk.Float(vtypes.F32)); }
+            if k == model.C_F64 { return Option.Some(Sk.Float(vtypes.F64)); }
+            if k == model.C_F16 { return Option.Some(Sk.Float(vtypes.F16)); }
+            if k == model.C_BF16 { return Option.Some(Sk.Float(vtypes.BF16)); }
+            return Option.None;
+        }
+        if o.kind == model.O_FUNC { return Option.Some(Sk.Ptr); }
         return Option.None;
     }
 
     // The class of an operand; `ctx` types an int constant (`NONE`: a signed 64-bit one).
     pub fn ocls(&self, o: Opnd, ctx: u32) -> Result<abi.VCls, Fault> {
-        return Result.Err(not_built("cg.ocls"));
+        if o.kind == model.O_VALUE { return self.vcls(self.vty(o.id)?); }
+        if o.kind == model.O_CONST {
+            let (k, b) = self.konst(o);
+            if k == model.C_F32 { return Result.Ok(abi.VCls.X(inst.Prec.F32)); }
+            if k == model.C_F64 { return Result.Ok(abi.VCls.X(inst.Prec.F64)); }
+            if k == model.C_F16 || k == model.C_BF16 { return Result.Ok(abi.VCls.G.{ bytes: 2, signed: false }); }
+            if k == model.C_INT {
+                if ctx != NONE { return self.vcls(ctx); }
+                return Result.Ok(abi.VCls.G.{ bytes: 8, signed: true });
+            }
+            return Result.Err(bad("constant out of range"));
+        }
+        if o.kind == model.O_STR || o.kind == model.O_FUNC { return Result.Ok(abi.VCls.M.{ size: 16, al: 8 }); }
+        return Result.Err(bad("type operand used as a value"));
     }
 
-    // The 64-bit register image of an integer-like constant.
+    // The 64-bit register image of an integer-like constant: an int as its low 64 bits, a float
+    // as its bits.
     pub fn const_bits(&self, o: Opnd) -> Option<i64> {
-        return Option.None;
+        let (k, b) = self.konst(o);
+        if k == 255 { return Option.None; }
+        return Option.Some(b as% i64);
     }
 
     // The int constant an operand denotes, if it is one.
     pub fn int_const(&self, o: Opnd) -> Option<arith.I128> {
-        return Option.None;
+        let m = self.m;
+        if o.kind != model.O_CONST || o.id >= m.fn_const_n.as_slice()[self.f as usize] { return Option.None; }
+        let c = (self.const_lo + o.id) as usize;
+        if m.const_kind.as_slice()[c] != model.C_INT { return Option.None; }
+        let w = m.const_bits.as_slice()[c] as usize;
+        return Option.Some(arith.I128.{ hi: m.wide.hi.as_slice()[w], lo: m.wide.lo.as_slice()[w] });
     }
 
     pub fn str_len(&self, s: u32) -> Result<i64, Fault> {
-        return Result.Err(not_built("cg.str_len"));
+        if (s as usize) >= self.m.strs.rows() { return Result.Err(bad("string out of range")); }
+        return Result.Ok(self.m.strs.row_len(s as usize) as% i64);
     }
 
     pub fn str_sym(&self, s: u32) -> Result<u32, Fault> {
-        return Result.Err(not_built("cg.str_sym"));
+        if (s as usize) >= self.cx.str_sym.len() { return Result.Err(bad("string out of range")); }
+        return Result.Ok(self.cx.str_sym[s as usize]);
     }
 
     pub fn func_sym(&self, f: u32) -> Result<u32, Fault> {
-        return Result.Err(not_built("cg.func_sym"));
+        if (f as usize) < self.cx.func_sym.len() {
+            let s = self.cx.func_sym[f as usize];
+            if s != NONE { return Result.Ok(s); }
+        }
+        return Result.Err(unsup("reference to a fn without a body"));
     }
 
     // ---- frame
 
     // Frame bytes at the returned `rbp` offset. Alignment above 16 needs a realigned frame.
     pub fn alloc_frame(&mut self, size: u32, al: u32) -> Result<i32, Fault> {
-        return Result.Err(not_built("cg.alloc_frame"));
+        let a = (if al < 1 then 1u32 else if al > 64 then 64u32 else al) as u64;
+        let mut end = (self.frame as u64) + (size as u64);
+        if a >= 32 {
+            if !self.realign || a > (self.frame_align as u64) {
+                return Result.Err(bad("internal: an over-aligned value in a frame that is not realigned"));
+            }
+            // `rbp` is 16 above a multiple of the frame alignment
+            end = (end + 16 + a - 1) / a * a - 16;
+        } else {
+            end = (end + a - 1) / a * a;
+        }
+        // the checker's frame bound admits no such frame
+        if end > 0x4000_0000 { return Result.Err(bad("stack frame larger than 1 GiB, past the checker's frame bound")); }
+        self.frame = end as% u32;
+        return Result.Ok(0 - (end as% i32));
     }
 
     // The value's home (allocated on first use).
     pub fn home(&mut self, v: u32) -> Result<i32, Fault> {
-        return Result.Err(not_built("cg.home"));
+        let i = v as usize;
+        if i >= self.home_off.len() { return Result.Err(bad_value(v)); }
+        if !self.has_home[i] {
+            let (size, al) = self.vcls(self.vty(v)?)?.home();
+            let h = self.alloc_frame(size, al)?;
+            self.home_off[i] = h;
+            self.has_home[i] = true;
+        }
+        return Result.Ok(self.home_off[i]);
     }
 
     pub fn hmem(&mut self, v: u32) -> Result<asm.Mem, Fault> {
-        return Result.Err(not_built("cg.hmem"));
+        return Result.Ok(asm.Mem.base(asm.RBP, self.home(v)?));
     }
 
     // Defines an aggregate-class result: allocates its home.
     pub fn def_mem(&mut self, v: u32) -> Result<asm.Mem, Fault> {
-        return Result.Err(not_built("cg.def_mem"));
+        let m = self.hmem(v)?;
+        self.in_home[v as usize] = true;
+        return Result.Ok(m);
     }
 
-    // Makes v's home the bytes at `off` of root's home when that home is stable; false: v needs
-    // its own copy.
+    // Makes v's home the bytes at `off` of root's home (an immutable part of an aggregate) when
+    // that home is never rewritten; false: v needs its own copy.
     pub fn alias(&mut self, v: u32, root: u32, off: i64) -> Result<bool, Fault> {
-        return Result.Err(not_built("cg.alias"));
+        let vi = v as usize;
+        let ri = root as usize;
+        if vi >= self.home_off.len() || ri >= self.home_off.len() || !self.stable[ri] || self.is_slot[ri] { return Result.Ok(false); }
+        let h = self.home(root)? as i64;
+        if off < -0x1_0000_0000 || off > 0x1_0000_0000 { return Result.Err(unsup("frame offset out of range")); }
+        let nh = h + off;
+        if nh < -0x8000_0000 || nh > 0x7fff_ffff { return Result.Err(unsup("frame offset out of range")); }
+        self.home_off[vi] = nh as% i32;
+        self.has_home[vi] = true;
+        self.in_home[vi] = true;
+        return Result.Ok(true);
     }
 
-    // Makes the loaded v read the slot behind p in place when the plan says so.
+    // Gives the load result v the bytes of the slot behind p as its home, when its one use
+    // copies it out before anything can write the slot (`analysis.in_place_loads`).
     pub fn load_in_place(&mut self, v: u32, p: Opnd) -> bool {
-        return false;
+        let i = v as usize;
+        if i >= self.in_place.len() { return false; }
+        let s = self.in_place[i];
+        if s == NONE || p.kind != model.O_VALUE || p.id != s { return false; }
+        match self.slot_off(p) {
+            Option.Some(off) => {
+                self.home_off[i] = off;
+                self.has_home[i] = true;
+                self.in_home[i] = true;
+                return true;
+            }
+            Option.None => { return false; }
+        }
     }
 
-    // Defines v as the address `rbp + off` of a `slot`.
+    // Defines v as the frame address `rbp + off` (a `slot`, or a constant offset into one),
+    // rematerialized at each use.
     pub fn def_slot(&mut self, v: u32, off: i32) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.def_slot"));
+        let i = v as usize;
+        if i >= self.home_off.len() { return Result.Err(bad("slot result out of range")); }
+        self.home_off[i] = off;
+        self.has_home[i] = true;
+        self.in_home[i] = true;
+        self.is_slot[i] = true;
+        return Result.Ok(());
     }
 
     // The `rbp` offset of the slot an operand is the address of.
     pub fn slot_off(&self, o: Opnd) -> Option<i32> {
+        if o.kind == model.O_VALUE && (o.id as usize) < self.is_slot.len() && self.is_slot[o.id as usize] {
+            return Option.Some(self.home_off[o.id as usize]);
+        }
         return Option.None;
     }
 
-    // 16 bytes of frame scratch, one per fn.
+    // 16 bytes of frame scratch (the x87 remainder), one per fn.
     pub fn fscratch(&mut self) -> Result<asm.Mem, Fault> {
-        return Result.Err(not_built("cg.fscratch"));
-    }
-
-    // ---- register cache
-
-    // Keeps the operand's register alive up to instruction `at` of the block.
-    pub fn extend_use(&mut self, o: Opnd, at: u32) {}
-
-    pub fn store_home(&mut self, v: u32, r: R) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.store_home"));
-    }
-
-    // Frees r, writing the value it holds to its home when that is still needed.
-    pub fn evict(&mut self, r: R) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.evict"));
-    }
-
-    // A free register for a temporary, held until the instruction ends.
-    pub fn alloc_g(&mut self) -> Result<asm.Gpr, Fault> {
-        return Result.Err(not_built("cg.alloc_g"));
-    }
-
-    pub fn alloc_x(&mut self) -> Result<asm.Xmm, Fault> {
-        return Result.Err(not_built("cg.alloc_x"));
-    }
-
-    pub fn alloc_k(&mut self) -> Result<u8, Fault> {
-        return Result.Err(not_built("cg.alloc_k"));
-    }
-
-    // Frees this very register for the instruction and holds it.
-    pub fn reserve(&mut self, r: R) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.reserve"));
-    }
-
-    pub fn reserve_g(&mut self, g: asm.Gpr) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.reserve_g"));
-    }
-
-    // Defines v as the content of r.
-    pub fn bind(&mut self, v: u32, r: R) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.bind"));
-    }
-
-    pub fn bind_g(&mut self, v: u32, g: asm.Gpr) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.bind_g"));
-    }
-
-    // Writes every value in a caller-saved register to its home and frees the registers.
-    pub fn spill_caller_saved(&mut self) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.spill_caller_saved"));
-    }
-
-    // ---- operands into registers
-
-    // The operand's value into this register, which the caller holds.
-    pub fn copy_to_g(&mut self, o: Opnd, dst: asm.Gpr) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.copy_to_g"));
-    }
-
-    pub fn copy_to_x(&mut self, o: Opnd, p: inst.Prec, dst: asm.Xmm) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.copy_to_x"));
-    }
-
-    pub fn copy_to_k(&mut self, o: Opnd, dst: u8) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.copy_to_k"));
-    }
-
-    // The operand in a register the op only reads.
-    pub fn read_g(&mut self, o: Opnd) -> Result<asm.Gpr, Fault> {
-        return Result.Err(not_built("cg.read_g"));
-    }
-
-    pub fn read_gi(&mut self, o: Opnd) -> Result<GI, Fault> {
-        return Result.Err(not_built("cg.read_gi"));
-    }
-
-    pub fn read_x(&mut self, o: Opnd, p: inst.Prec) -> Result<asm.Xmm, Fault> {
-        return Result.Err(not_built("cg.read_x"));
-    }
-
-    pub fn read_k(&mut self, o: Opnd) -> Result<u8, Fault> {
-        return Result.Err(not_built("cg.read_k"));
-    }
-
-    // The operand in a fresh register the op may overwrite.
-    pub fn new_g(&mut self, o: Opnd) -> Result<asm.Gpr, Fault> {
-        return Result.Err(not_built("cg.new_g"));
-    }
-
-    pub fn new_x(&mut self, o: Opnd, p: inst.Prec) -> Result<asm.Xmm, Fault> {
-        return Result.Err(not_built("cg.new_x"));
-    }
-
-    // The operand in a register the op may overwrite: its own register when this is its last
-    // use, else a copy.
-    pub fn take_g(&mut self, o: Opnd) -> Result<asm.Gpr, Fault> {
-        return Result.Err(not_built("cg.take_g"));
-    }
-
-    pub fn take_x(&mut self, o: Opnd, p: inst.Prec) -> Result<asm.Xmm, Fault> {
-        return Result.Err(not_built("cg.take_x"));
-    }
-
-    // Release: a vector operand in a register the op may overwrite, only reads, or names.
-    pub fn vec_take(&mut self, o: Opnd) -> Result<asm.Xmm, Fault> {
-        return Result.Err(not_built("cg.vec_take"));
-    }
-
-    pub fn vec_read(&mut self, o: Opnd) -> Result<asm.Xmm, Fault> {
-        return Result.Err(not_built("cg.vec_read"));
-    }
-
-    pub fn vec_copy(&mut self, o: Opnd, dst: asm.Xmm) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.vec_copy"));
-    }
-
-    // Release: defines the vector v of `size` bytes as the content of x.
-    pub fn vec_bind(&mut self, v: u32, x: asm.Xmm, size: u32) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.vec_bind"));
-    }
-
-    // Where the bytes of an aggregate or vector operand are (its home written first when the
-    // value is in a register).
-    pub fn msrc(&mut self, o: Opnd) -> Result<MSrc, Fault> {
-        return Result.Err(not_built("cg.msrc"));
-    }
-
-    // ---- memory
-
-    // `dst` = the integer of `nbytes` bytes at m, normalized.
-    pub fn sized_load(&mut self, dst: asm.Gpr, m: asm.Mem, nbytes: u8, signed: bool) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.sized_load"));
-    }
-
-    // `dst` = `src` normalized as a `t`.
-    pub fn norm_into(&mut self, dst: asm.Gpr, src: asm.Gpr, t: arith.IntTy) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.norm_into"));
-    }
-
-    pub fn norm(&mut self, r: asm.Gpr, t: arith.IntTy) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.norm"));
-    }
-
-    pub fn copy_mem(&mut self, dst: asm.Mem, src: MSrc, size: u32) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.copy_mem"));
-    }
-
-    pub fn zero_mem(&mut self, dst: asm.Mem, size: u32) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.zero_mem"));
-    }
-
-    // Stores the low `nbytes` bytes of x at dst.
-    pub fn store_imm(&mut self, dst: asm.Mem, nbytes: u8, x: i64) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.store_imm"));
-    }
-
-    // Stores the operand, a value of class c, at dst.
-    pub fn store_cls(&mut self, o: Opnd, c: abi.VCls, dst: asm.Mem) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.store_cls"));
-    }
-
-    // Defines `res`, of class c, as the value at src.
-    pub fn load_cls(&mut self, res: u32, c: abi.VCls, src: asm.Mem) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.load_cls"));
-    }
-
-    // Makes every mask lane inside the value of type t at `at` all ones if any of its bits is
-    // set, else zero.
-    pub fn norm_masks(&mut self, t: u32, at: asm.Mem) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.norm_masks"));
+        match self.fscratch_off {
+            Option.Some(h) => { return Result.Ok(asm.Mem.base(asm.RBP, h)); }
+            Option.None => {}
+        }
+        let h = self.alloc_frame(16, 16)?;
+        self.fscratch_off = Option.Some(h);
+        return Result.Ok(asm.Mem.base(asm.RBP, h));
     }
 
     // ---- traps
 
     // The label of the out-of-line stub that traps with kind k (`PK_*`) at the site of the
-    // instruction being compiled.
+    // instruction being compiled: one stub per (kind, site).
     pub fn trap_label(&mut self, k: u8) -> asm.Label {
-        return self.epilogue;
+        let site = self.cur_site;
+        for j in 0..self.traps.len() {
+            let t = self.traps[j];
+            if t.kind == k && t.site == site { return t.label; }
+        }
+        let l = self.a.new_label();
+        self.traps.push(Trap.{ kind: k, site: site, label: l });
+        return l;
     }
 
     // Traps with kind k when c holds.
     pub fn jtrap(&mut self, c: asm.Cond, k: u8) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.jtrap"));
+        let l = self.trap_label(k);
+        return ck(self.a.jcc(c, l));
     }
 
+    // An unconditional trap.
     pub fn trap_now(&mut self, k: u8) -> Result<(), Fault> {
-        return Result.Err(not_built("cg.trap_now"));
+        let l = self.trap_label(k);
+        return ck(self.a.jmp(l));
     }
 
     // ---- constants
@@ -920,4 +944,13 @@ impl Cg {
         self.vpool_bytes.push_row(b);
         return asm.Mem.rip_label(l, 0);
     }
+}
+
+// The fault of a value id past the fn's values.
+pub fn bad_value(v: u32) -> Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "value %");
+    bytes.push_u32(&mut msg, v);
+    bytes.push_str(&mut msg, " out of range");
+    return Fault.{ kind: FK_MALFORMED, msg: msg };
 }
