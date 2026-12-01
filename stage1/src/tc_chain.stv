@@ -2115,7 +2115,7 @@ impl tc_rows.Typeck {
             return tab.intern(types.TK_ADT, a, 0);
         }
         if st == S_ERR && a == NONE && seg == tree.tok_end.as_slice()[head] + 1 && tree.kids.row(head).len() == 0 {
-            let (pk, px, _) = sigs.prim_of(tc_rows.tok_text(t, set, cut, self.it, first_tok(tree, head), false));
+            let (pk, px, _) = sigs.prim_of(consteval.tok_text(t, set, cut, self.it, first_tok(tree, head), false));
             if pk == 1 { return sigs.scalar_ty(&mut sg.cx.tab, px); }
         }
         return NONE;
@@ -2126,7 +2126,7 @@ impl tc_rows.Typeck {
     // of a vector or mask takes the name, E0208 for none (`rel_lookup`) and E0908 for two.
     // Whether it reported.
     fn rel_miss(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, base: u32, seg: u32, r: usize) -> bool {
-        if sg.cx.tab.tag_of(base) == types.TK_VECTOR && tc_rows.tok_text(t, set, cut, self.it, seg, false).eq(mem.str_bytes("load_first_fault")) {
+        if sg.cx.tab.tag_of(base) == types.TK_VECTOR && consteval.tok_text(t, set, cut, self.it, seg, false).eq(mem.str_bytes("load_first_fault")) {
             let mask = tc_builtins.mask_of(&mut sg.cx.tab, base);
             self.report_span(208, tc_rows.C_RESERVED, seg, seg, r as% u32, base, mask, NONE);
             return true;
