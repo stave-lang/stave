@@ -1,0 +1,52 @@
+//~ CHECK-ONLY
+// An impl whose trait name does not resolve to a trait is no trait impl to method lookup: its
+// methods are inherent ones, found before every trait impl's, so a call one or two traits also
+// supply is neither ambiguous nor of the error type.
+trait K1 {
+    fn k(&self) -> u32;
+}
+
+trait K2 {
+    fn k(&self) -> u32;
+}
+
+struct S {
+    a: u32,
+}
+
+impl K1 for S {
+    fn k(&self) -> u32 {
+        return 1;
+    }
+}
+
+impl K2 for S {
+    fn k(&self) -> u32 {
+        return 2;
+    }
+}
+
+impl NoTrait for S { //~ ERROR E0101
+    fn k(&self) -> u32 {
+        return 3;
+    }
+}
+
+impl K1 for u32 {
+    fn k(&self) -> u32 {
+        return 1;
+    }
+}
+
+impl NoTrait for u32 { //~ ERROR E0420
+//~^ ERROR E0101
+    fn k(&self) -> u32 {
+        return 3;
+    }
+}
+
+fn main() -> i32 {
+    let s = S.{ a: 1 };
+    let x: u32 = 1;
+    return (s.k() + x.k()) as% i32;
+}
