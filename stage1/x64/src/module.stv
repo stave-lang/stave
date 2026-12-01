@@ -47,14 +47,6 @@ pub struct Emitted {
     pub pending_entry: ragged.Ragged<u8>,
 }
 
-// Declares and defines everything of `m` in `img`, an x86-64 image: `release` selects release
-// code generation, `baseline` is the feature set every fn may use, `reserve_slots` per FuncId
-// the reserve-table slot the fn's entry probes (`cg.NONE`, and every fn past the end: none).
-pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
-    let mut at = cg.NONE;
-    return emit_at(m, release, baseline, reserve_slots, img, &mut at);
-}
-
 // The first fn with a body that is the known item at `path`, or `cg.NONE`.
 fn known_body(m: &model.Module, kt: &known.Table, path: &str) -> u32 {
     let k = kt.find(mem.str_bytes(path));
@@ -141,9 +133,11 @@ pub fn site_files(m: &model.Module) -> vec.Vec<u32> {
     return file_of;
 }
 
-// `emit`; on a fault, `at` is the fn it happened in (`cg.NONE` outside one).
-pub fn emit_at(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, at: &mut u32) -> Result<Emitted, cg.Fault> {
-    *at = cg.NONE;
+// Declares and defines everything of `m` in `img`, an x86-64 image: `release` selects release
+// code generation, `baseline` is the feature set every fn may use, `reserve_slots` per FuncId
+// the reserve-table slot the fn's entry probes (`cg.NONE`, and every fn past the end: none). A
+// fault of a fn carries the fn.
+pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
     if img.machine != image.M_X86_64 { return Result.Err(cg.unsup("image machine is not x86-64")); }
     let nf = m.fns();
     // fns with bodies, in text order
@@ -161,7 +155,7 @@ pub fn emit_at(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[
             msg.extend_from_slice(mem.str_bytes("symbol `"));
             msg.extend_from_slice(name);
             msg.extend_from_slice(mem.str_bytes("` defined twice"));
-            return Result.Err(stubs.obj_fault(&msg));
+            return Result.Err(cg.fault_bytes(cg.FK_OBJ, msg));
         }
         func_sym.as_mut_slice()[f] = img.declare(name);
     }
@@ -172,8 +166,7 @@ pub fn emit_at(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[
         if g != cg.NONE {
             let mut msg = vec.Vec::<u8>.new();
             link.bodiless_reference(m, g, &mut msg);
-            *at = f;
-            return Result.Err(cg.Fault.{ kind: cg.FK_UNSUPPORTED, msg: msg });
+            return Result.Err(cg.Fault.{ kind: cg.FK_UNSUPPORTED, msg: msg, func: f });
         }
     }
     let mut cx = cg.Ctx.new(m, release, baseline);
@@ -252,7 +245,6 @@ pub fn emit_at(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[
             }
             Result.Err(e) => {
                 if e.kind != cg.FK_NOT_BUILT {
-                    *at = f;
                     return Result.Err(e);
                 }
                 // the definition the code would get fails whatever the code is
