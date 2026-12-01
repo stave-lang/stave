@@ -114,12 +114,6 @@ fn byte(p: &mut sc.Parse, i: usize) -> u8 {
     return p.uint(i, 255) as% u8;
 }
 
-fn disp(p: &mut sc.Parse, i: usize) -> i32 {
-    let d = p.int(i);
-    if d < -0x8000_0000 || d > 0x7fff_ffff { p.bad = true; }
-    return d as% i32;
-}
-
 // `k0`..`k7`.
 fn kreg(p: &mut sc.Parse, i: usize) -> evex.KReg {
     let t = p.tok(i);
@@ -193,7 +187,9 @@ fn word(a: &mut asm.Asm, p: &mut sc.Parse) -> Option<Result<(), asm.EncError>> {
     }
     if p.is(0, "evex_vsib") {
         arity(p, 9);
-        return Option.Some(a.evex_vsib(vsib(p, 1), vl(p, 2), p.xmm(3), p.gpr(4), p.xmm(5), scale(p, 6), disp(p, 7), kreg(p, 8)));
+        let d = p.int(7);
+        if d < -0x8000_0000 || d > 0x7fff_ffff { p.bad = true; }
+        return Option.Some(a.evex_vsib(vsib(p, 1), vl(p, 2), p.xmm(3), p.gpr(4), p.xmm(5), scale(p, 6), d as% i32, kreg(p, 8)));
     }
     if p.is(0, "kmov_km") {
         arity(p, 4);
