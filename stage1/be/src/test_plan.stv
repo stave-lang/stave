@@ -1,1 +1,266 @@
-// Tests of the release plan.
+// Tests of the release plan on shapes the corpus lacks or holds rarely: an empty body, a loop
+// whose test rotates, a back edge into the entry, critical edges, more values than registers in
+// each class, values across calls with every clobber set, loads read in place, two back edges of
+// one header around an inner loop, and a call's own result. Expected values follow stage0's
+// `inplace`, `layout`, and `regalloc` on the same bodies and columns.
+import blocks;
+import inplace;
+import regalloc;
+import ir.bytes;
+import ir.load;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = blocks.NONE;
+const NO: u8 = regalloc.NO_REG;
+
+// The header, the types, then the lines of `a` and of `b`, each ended by a newline.
+fn joined(a: &[&str], b: &[&str]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release opt\ntype t0 int u 64\ntype t1 bool\ntype t2 float 64\ntype t3 ref mut t0\ntype t4 vec t0 2\ntype t5 fntype t0 -> t0\ntype t6 ref mut t5\n");
+    for i in 0..a.len() {
+        bytes.push_str(&mut o, a[i]);
+        o.push(10);
+    }
+    for i in 0..b.len() {
+        bytes.push_str(&mut o, b[i]);
+        o.push(10);
+    }
+    return o;
+}
+
+// The loaded module of the fns `lines` (after the common header and types); it must load.
+fn loaded(lines: &[&str]) -> read.Loaded {
+    let ld = load.load(joined(lines, &lines[0..0]).as_slice());
+    debug.assert(ld.ok(), "the test module loads");
+    return ld;
+}
+
+// A column of digits.
+fn digits(s: &str) -> vec.Vec<u8> {
+    let b = mem.str_bytes(s);
+    let mut v = vec.Vec::<u8>.with_capacity(b.len());
+    for i in 0..b.len() {
+        v.push(b[i] - 48);
+    }
+    return v;
+}
+
+fn bits(s: &str) -> vec.Vec<bool> {
+    let d = digits(s);
+    let mut v = vec.Vec::<bool>.with_capacity(d.len());
+    for i in 0..d.len() {
+        v.push(d.as_slice()[i] == 1);
+    }
+    return v;
+}
+
+// The register column of nv values: `pairs` holds (value, register) pairs, the rest NO_REG.
+fn regs(nv: usize, pairs: &[u8]) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.with_capacity(nv);
+    for i in 0..nv {
+        v.push(NO);
+    }
+    let mut k: usize = 0;
+    while k + 1 < pairs.len() {
+        v.as_mut_slice()[pairs[k] as usize] = pairs[k + 1];
+        k = k + 2;
+    }
+    return v;
+}
+
+fn pools(is: u8, ix: u8, fs: u8, fx: u8, vs: u8) -> regalloc.Pools {
+    return regalloc.Pools.{ int_saved: is, int_scratch: ix, float_saved: fs, float_scratch: fx, vec_saved: vs };
+}
+
+// The x86-64 pools of general and vector registers.
+fn x64() -> regalloc.Pools {
+    return pools(5, 2, 0, 8, 0);
+}
+
+fn tight() -> regalloc.Pools {
+    return pools(1, 1, 2, 1, 1);
+}
+
+fn fns() -> [&str; 69] {
+    return ["fn @0 t.empty() {", "b0():", "  ret", "}", "fn @1 t.spin(t0) -> t0 {", "b0(%0: t0):", "  br b1(%0)", "b1(%1: t0):", "  %2 = lt t1 %1 10", "  cbr %2 b2() b3()", "b2():", "  %3 = add.wrap t0 %1 1", "  br b1(%3)", "b3():", "  ret %1", "}", "fn @2 t.crit(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  %2 = lt t1 %0 %1", "  cbr %2 b1() b2(%0)", "b1():", "  %3 = add.wrap t0 %0 %1", "  %4 = eq t1 %3 0", "  cbr %4 b2(%3) b3()", "b2(%5: t0):", "  %6 = mul.wrap t0 %5 %1", "  ret %6", "b3():", "  ret %1", "}", "fn @3 t.callee(t0) -> t0 {", "b0(%0: t0):", "  ret %0", "}", "fn @4 t.across(t0, t2) -> t0 {", "b0(%0: t0, %1: t2):", "  %2 = add.wrap t0 %0 1", "  %3 = call t0 @3 %0", "  %4 = add t2 %1 %1", "  br b1()", "b1():", "  %5 = call t0 @3 %2", "  %6 = add.wrap t0 %5 %3", "  %7 = add t2 %4 %1", "  %8 = cast.sat t0 %7", "  %9 = add.wrap t0 %6 %8", "  ret %9", "}", "fn @5 t.sink(t0) {", "b0(%0: t0):", "  ret", "}", "fn @6 t.inpl(t0, t3) -> t0 {", "b0(%0: t0, %1: t3):", "  %2 = slot t3", "  %3 = slot t3", "  store () %2 %0", "  %4 = load t0 %2", "  store () %3 %4", "  %5 = load t0 %3", "  call () @5 %5", "  %6 = load t0 %2", "  %7 = add.wrap t0 %6 %6", "  %8 = load t0 %2", "  %9 = add.wrap t0 %8 1", "  %10 = load t0 %1", "  call () @5 %10", "  %11 = load t0 %3", "  %12 = add.wrap t0 %11 %9"];
+}
+
+fn tail_lines() -> [&str; 7] {
+    return ["  %13 = load t0 %2", "  call () @5 %7", "  call () @5 %13", "  call () @5 %12", "  %14 = load t0 %2", "  ret %14", "}"];
+}
+
+fn module_a() -> read.Loaded {
+    let a = fns();
+    let b = tail_lines();
+    let ld = load.load(joined(&a, &b).as_slice());
+    debug.assert(ld.ok(), "the test module loads");
+    return ld;
+}
+
+test fn an_empty_body_is_one_block_without_registers() {
+    let ld = module_a();
+    let m = &ld.m;
+    debug.assert(blocks.order(m, 0).as_slice().eq(&[0u32]), "order");
+    let nobits = vec.Vec::<bool>.new();
+    let noclass = vec.Vec::<u8>.new();
+    debug.assert(blocks.rotated_order(m, 0, nobits.as_slice()).as_slice().eq(&[0u32]), "rotated");
+    debug.assert(inplace.in_place_loads(m, 0).len() == 0, "no values");
+    let a = regalloc.assign(m, 0, &[0u32], noclass.as_slice(), nobits.as_slice(), x64());
+    debug.assert(a.reg.len() == 0 && a.is_empty(), "one block: no register");
+}
+
+test fn a_testing_header_moves_after_the_loop_body() {
+    let ld = module_a();
+    let m = &ld.m;
+    debug.assert(blocks.order(m, 1).as_slice().eq(&[0u32, 1, 2, 3]), "the exit after the loop");
+    let all = bits("1111");
+    let rot = blocks.rotated_order(m, 1, all.as_slice());
+    debug.assert(rot.as_slice().eq(&[0u32, 2, 1, 3]), "the test after the body");
+    // %1 is defined in the header and read in b2 and b3: without a register no rotation
+    debug.assert(blocks.rotated_order(m, 1, bits("1011").as_slice()).as_slice().eq(&[0u32, 1, 2, 3]), "kept");
+    debug.assert(blocks.rotated_order(m, 1, bits("1101").as_slice()).as_slice().eq(&[0u32, 2, 1, 3]), "%2 is read in the header only");
+    let a = regalloc.assign(m, 1, rot.as_slice(), digits("1111").as_slice(), bits("00").as_slice(), x64());
+    debug.assert(a.reg.as_slice().eq(regs(4, &[1u8, 5]).as_slice()), "the loop param: the first scratch register");
+    debug.assert(a.first.as_slice()[1] == 1 && a.last.as_slice()[1] == 3 && a.int_used == 32 && a.float_used == 0, "interval and masks");
+}
+
+test fn a_back_edge_into_the_entry() {
+    // not a verified body (the entry is no branch target there), but every part takes it
+    let lines = ["fn @0 t.loop0(t0) -> t0 {", "b0(%0: t0):", "  %1 = lt t1 %0 10", "  cbr %1 b1() b2()", "b1():", "  %2 = add.wrap t0 %0 1", "  br b0(%2)", "b2():", "  ret %0", "}"];
+    let ld = read.read(joined(&lines, &lines[0..0]).as_slice());
+    debug.assert(ld.ok(), "reads");
+    let m = &ld.m;
+    let g = blocks.edges(m, 0);
+    debug.assert(g.loop_depths().as_slice().eq(&[1u8, 1, 0]), "the entry heads a loop");
+    let o = blocks.order(m, 0);
+    debug.assert(o.as_slice().eq(&[0u32, 1, 2]), "the exit (depth 0) is visited first and lands last");
+    debug.assert(blocks.rotated_order(m, 0, bits("111").as_slice()).as_slice().eq(&[0u32, 1, 2]), "the entry never moves");
+    let a = regalloc.assign(m, 0, o.as_slice(), digits("111").as_slice(), bits("00").as_slice(), x64());
+    // %0 lives over all three blocks; %1 and %2 are read in their own block only
+    debug.assert(a.reg.as_slice().eq(regs(3, &[0u8, 5]).as_slice()), "the entry param");
+    debug.assert(a.first.as_slice()[0] == 0 && a.last.as_slice()[0] == 2, "its interval");
+}
+
+test fn critical_edges() {
+    let ld = module_a();
+    let m = &ld.m;
+    let o = blocks.order(m, 2);
+    debug.assert(o.as_slice().eq(&[0u32, 1, 3, 2]), "b2 is visited first from b1: b3 follows b1");
+    let a = regalloc.assign(m, 2, o.as_slice(), digits("1111111").as_slice(), bits("0000").as_slice(), x64());
+    debug.assert(a.reg.as_slice().eq(regs(7, &[0u8, 5, 1, 6, 5, 5]).as_slice()), "%0 and the join param %5 share r5: their intervals are disjoint");
+    debug.assert(a.first.as_slice().eq(&[0u32, 0, 0, 0, 0, 3, 0]) && a.last.as_slice().eq(&[1u32, 3, 0, 0, 0, 3, 0]), "intervals");
+    debug.assert(a.int_used == 96, "r5, r6");
+}
+
+test fn more_values_than_registers() {
+    let lines = ["fn @0 t.press(t0, t2) -> t0 {", "b0(%0: t0, %1: t2):", "  %2 = add.wrap t0 %0 1", "  %3 = add.wrap t0 %0 2", "  %4 = add.wrap t0 %0 3", "  %5 = add.wrap t0 %0 4", "  %6 = add.wrap t0 %0 5", "  %7 = add.wrap t0 %0 6", "  %8 = add.wrap t0 %0 7", "  %9 = add.wrap t0 %0 8", "  %10 = add.wrap t0 %0 9", "  %11 = add t2 %1 %1", "  %12 = add t2 %11 %1", "  %13 = add t2 %12 %1", "  %14 = add t2 %13 %1", "  %15 = add t2 %14 %1", "  %16 = add t2 %15 %1", "  %17 = vec.splat t4 %2", "  %18 = vec.splat t4 %3", "  %19 = vec.splat t4 %4", "  %20 = vec.splat t4 %5", "  br b1(%0)", "b1(%21: t0):", "  %22 = add.wrap t0 %21 %2", "  %23 = add.wrap t0 %22 %3", "  %24 = add.wrap t0 %23 %3", "  %25 = add.wrap t0 %24 %4", "  %26 = add.wrap t0 %25 %5", "  %27 = add.wrap t0 %26 %5", "  %28 = add.wrap t0 %27 %5", "  %29 = add t2 %11 %12", "  %30 = add t2 %29 %12", "  %31 = vec.add.wrap t4 %17 %18", "  %32 = vec.add.wrap t4 %31 %18", "  %33 = lt t1 %28 %10", "  cbr %33 b1(%28) b2()", "b2():", "  %34 = add.wrap t0 %6 %7", "  %35 = add.wrap t0 %34 %8", "  %36 = add.wrap t0 %35 %9", "  %37 = add t2 %13 %14", "  %38 = add t2 %37 %15", "  %39 = add t2 %38 %16", "  %40 = add t2 %39 %30", "  %41 = vec.add.wrap t4 %19 %20", "  %42 = vec.add.wrap t4 %41 %32", "  %43 = vec.reduce_add_wrap t0 %42", "  %44 = cast.sat t0 %40", "  %45 = add.wrap t0 %36 %44", "  %46 = add.wrap t0 %45 %43", "  %47 = add.wrap t0 %46 %21", "  ret %47", "}"];
+    let ld = loaded(&lines);
+    let m = &ld.m;
+    let o = blocks.order(m, 0);
+    debug.assert(o.as_slice().eq(&[0u32, 1, 2]), "order");
+    let class = digits("121111111112222223333111111112233111122223311111");
+    let none = bits("000000000000000000000000000000000000000000000");
+    // 7 int registers for 11 int intervals, 8 float registers for 6 floats and 4 vectors
+    let a = regalloc.assign(m, 0, o.as_slice(), class.as_slice(), none.as_slice(), x64());
+    let want = regs(48, &[2u8, 5, 3, 6, 4, 0, 5, 1, 8, 4, 10, 2, 11, 0, 12, 1, 14, 3, 15, 4, 17, 6, 18, 7, 21, 3, 30, 5, 32, 2]);
+    debug.assert(a.reg.as_slice().eq(want.as_slice()), "the heaviest keep a register; a later lighter one gives it up");
+    debug.assert(a.int_used == 127 && a.float_used == 255, "every register used");
+    let b = regalloc.assign(m, 0, o.as_slice(), class.as_slice(), none.as_slice(), tight());
+    debug.assert(b.reg.as_slice().eq(regs(48, &[3u8, 0, 5, 1, 11, 2, 12, 0, 18, 1]).as_slice()), "tight pools");
+    debug.assert(b.int_used == 3 && b.float_used == 7, "tight masks");
+}
+
+test fn values_across_calls() {
+    let ld = module_a();
+    let m = &ld.m;
+    let o = blocks.order(m, 4);
+    debug.assert(o.as_slice().eq(&[0u32, 1]), "order");
+    let class = digits("1211211211");
+    let a = regalloc.assign(m, 4, o.as_slice(), class.as_slice(), bits("00000000").as_slice(), x64());
+    debug.assert(a.reg.as_slice().eq(regs(10, &[1u8, 0, 2, 5, 3, 6, 4, 1]).as_slice()), "no clobber: scratch registers first");
+    let all = bits("11111111");
+    let b = regalloc.assign(m, 4, o.as_slice(), class.as_slice(), all.as_slice(), x64());
+    debug.assert(b.reg.as_slice().eq(regs(10, &[2u8, 0, 3, 1]).as_slice()), "every clobber set: saved int registers, no float one survives");
+    debug.assert(b.int_used == 3 && b.float_used == 0, "masks");
+    let nobits = vec.Vec::<bool>.new();
+    let short = regalloc.assign(m, 4, o.as_slice(), class.as_slice(), nobits.as_slice(), x64());
+    debug.assert(short.reg.as_slice().eq(b.reg.as_slice()), "an instruction past the column clobbers");
+    let c = regalloc.assign(m, 4, o.as_slice(), class.as_slice(), all.as_slice(), tight());
+    // floats: the saved register that keeps no vector first; ints: equal weights keep the holder
+    debug.assert(c.reg.as_slice().eq(regs(10, &[1u8, 1, 2, 0, 4, 0]).as_slice()), "tight pools");
+    debug.assert(c.int_used == 1 && c.float_used == 3, "tight masks");
+}
+
+test fn loads_read_in_place() {
+    let ld = module_a();
+    let m = &ld.m;
+    let ip = inplace.in_place_loads(m, 6);
+    let mut want = vec.Vec::<u32>.new();
+    for i in 0usize..15 {
+        want.push(NONE);
+    }
+    // stored, passed to a call, returned; not: two uses, a use that is no copy, a load from a
+    // param, a load whose next call passes another value
+    want.as_mut_slice()[4] = 2;
+    want.as_mut_slice()[5] = 3;
+    want.as_mut_slice()[14] = 2;
+    debug.assert(ip.as_slice().eq(want.as_slice()), "the in-place loads");
+}
+
+fn module_c() -> read.Loaded {
+    let lines = ["fn @0 t.callee(t0) -> t0 {", "b0(%0: t0):", "  ret %0", "}", "fn @1 t.cold(t0) -> t0 {", "b0(%0: t0):", "  %1 = eq t1 %0 0", "  cbr %1 b1() b2()", "b1():", "  ret %0", "b2():", "  br b3()", "b3():", "  panic.assert ()", "  unreachable", "}", "fn @2 t.join(t0) -> t0 {", "b0(%0: t0):", "  br b1(%0)", "b1(%1: t0):", "  %2 = lt t1 %1 10", "  cbr %2 b2(%1) b3()", "b2(%3: t0):", "  %4 = add.wrap t0 %3 1", "  br b1(%4)", "b3():", "  ret %1", "}", "fn @3 t.loads(t0) -> t0 {", "b0(%0: t0):", "  %1 = slot t6", "  %2 = slot t3", "  %3 = slot t3", "  store () %1 @0", "  %4 = load t5 %1", "  %5 = call.ind t0 %4 %0", "  store () %2 %5", "  %6 = load t0 %2", "  store () %3 %6", "  call () @4 %6", "  %7 = load t0 %3", "  ret %7", "}", "fn @4 t.sink(t0) {", "b0(%0: t0):", "  ret", "}"];
+    return loaded(&lines);
+}
+
+test fn cold_blocks_go_last() {
+    let ld = module_c();
+    let m = &ld.m;
+    // the search reaches b2 and b3 before b1; b3 ends in `unreachable`, b2 reaches only b3
+    debug.assert(blocks.cold_blocks(m, 1, &[0u32, 2, 3, 1]).as_slice().eq(&[false, false, true, true]), "cold");
+    debug.assert(blocks.order(m, 1).as_slice().eq(&[0u32, 1, 2, 3]), "the hot exit before the cold path");
+}
+
+test fn a_loop_body_with_params_is_not_rotated() {
+    let ld = module_c();
+    let m = &ld.m;
+    let all = bits("11111");
+    debug.assert(blocks.rotated_order(m, 2, all.as_slice()).as_slice().eq(&[0u32, 1, 2, 3]), "b2 has a param: kept");
+}
+
+test fn a_load_with_two_uses_or_called_is_no_in_place_load() {
+    let ld = module_c();
+    let ip = inplace.in_place_loads(&ld.m, 3);
+    let mut want = vec.Vec::<u32>.new();
+    for i in 0usize..8 {
+        want.push(NONE);
+    }
+    // %4 is the callee of `call.ind`, %6 is stored and then passed: only %7 (returned) qualifies
+    want.as_mut_slice()[7] = 3;
+    debug.assert(ip.as_slice().eq(want.as_slice()), "the in-place loads");
+}
+
+fn module_d() -> read.Loaded {
+    let lines = ["fn @0 t.sink(t0) {", "b0(%0: t0):", "  ret", "}", "fn @1 t.callee(t0) -> t0 {", "b0(%0: t0):", "  ret %0", "}", "fn @2 t.split(t0) -> t0 {", "b0(%0: t0):", "  br b1(%0)", "b1(%1: t0):", "  %2 = lt t1 %1 100", "  cbr %2 b2() b6()", "b2():", "  %3 = lt t1 %1 50", "  %4 = add.wrap t0 %1 3", "  cbr %3 b1(%4) b3()", "b3():", "  %5 = lt t1 %1 10", "  cbr %5 b4() b5()", "b4():", "  call () @0 %1", "  br b3()", "b5():", "  %6 = add.wrap t0 %1 1", "  br b1(%6)", "b6():", "  ret %1", "}", "fn @3 t.callres(t0) -> t0 {", "b0(%0: t0):", "  %1 = call t0 @1 %0", "  %2 = add.wrap t0 %0 1", "  br b1()", "b1():", "  %3 = add.wrap t0 %1 %2", "  ret %3", "}"];
+    return loaded(&lines);
+}
+
+test fn the_back_edges_of_one_header_make_one_loop() {
+    let ld = module_d();
+    let m = &ld.m;
+    debug.assert(blocks.order(m, 2).as_slice().eq(&[0u32, 1, 2, 3, 4, 5, 6]), "order");
+    // b1's latches b2 and b5 make one loop b1..b5 around the inner loop b3, b4: b1 moves after
+    // b5, then the inner loop rotates where b1's rotation left it
+    debug.assert(blocks.rotated_order(m, 2, bits("1111111").as_slice()).as_slice().eq(&[0u32, 2, 4, 3, 5, 1, 6]), "both loops rotated");
+}
+
+test fn a_call_result_is_not_clobbered_by_its_call() {
+    let ld = module_d();
+    let m = &ld.m;
+    let o = blocks.order(m, 3);
+    let a = regalloc.assign(m, 3, o.as_slice(), digits("1111").as_slice(), bits("100").as_slice(), x64());
+    debug.assert(a.reg.as_slice().eq(regs(4, &[1u8, 5, 2, 6]).as_slice()), "the result and a later value take scratch registers");
+    debug.assert(a.first.as_slice()[1] == 0 && a.last.as_slice()[1] == 1 && a.int_used == 96, "interval and mask");
+}

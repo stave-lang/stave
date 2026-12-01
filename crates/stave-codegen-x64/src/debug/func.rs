@@ -48,29 +48,29 @@ const ALLOC_G: [Gpr; 12] = [
 ];
 pub(crate) const CALLER_SAVED: [Gpr; 7] =
     [Gpr::RSI, Gpr::RDI, Gpr::R8, Gpr::R9, Gpr::RAX, Gpr::RCX, Gpr::RDX];
-const CALLEE_SAVED: [Gpr; 5] = [Gpr::RBX, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
+pub(super) const CALLEE_SAVED: [Gpr; 5] = [Gpr::RBX, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
 /// `xmm0`..`xmm13` hold values.
 const NXMM: u8 = 14;
 /// Release: call-clobbered registers a value may own for its whole life (the rest of the
 /// allocatable ones always stay with the block-local cache; `rax`, `rcx`, `rdx` have fixed uses).
-const OWN_G_SCRATCH: [Gpr; 2] = [Gpr::R9, Gpr::R8];
+pub(super) const OWN_G_SCRATCH: [Gpr; 2] = [Gpr::R9, Gpr::R8];
 /// Release: `xmm6`..`xmm13` may be owned, by a float or (the whole register) by a vector; all
 /// vector registers are call-clobbered.
 const OWN_X_FIRST: u8 = 6;
-const OWN_X_COUNT: u8 = 8;
+pub(super) const OWN_X_COUNT: u8 = 8;
 /// `k1`..`k7` hold mask values (K mode); `k0` cannot be a write mask and is scratch.
 const NK: u8 = 8;
 pub(crate) const KS0: KReg = KReg::masked(0);
 /// Release: `k4`..`k7` may be owned by a mask for its whole life; `k1`..`k3` stay with the
 /// block-local cache. No mask register survives a call.
 const OWN_K_FIRST: u8 = 4;
-const OWN_K_COUNT: u8 = 4;
+pub(super) const OWN_K_COUNT: u8 = 4;
 const OUT_OF_G: &str = "internal: out of general registers";
 const OUT_OF_X: &str = "internal: out of vector registers";
 const OUT_OF_K: &str = "internal: out of mask registers";
 /// The register class of mask values in K mode, next to the classes of `regalloc`: they are
 /// assigned in a pass of their own, since `k` registers are a file of their own.
-const CLASS_PRED: u8 = 4;
+pub(super) const CLASS_PRED: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum R {
@@ -373,7 +373,7 @@ struct Owned {
 /// Per value its register class ([`regalloc::CLASS_NONE`] for values that live in memory and for
 /// frame addresses, [`CLASS_PRED`] for masks in K mode), and per instruction whether it clobbers
 /// the scratch registers.
-fn reg_classes(cls: &[Option<VCls>], fx: Feats, b: &Body) -> (Vec<u8>, Vec<bool>) {
+pub(super) fn reg_classes(cls: &[Option<VCls>], fx: Feats, b: &Body) -> (Vec<u8>, Vec<bool>) {
     let nv = b.values.len();
     let mut class = vec![regalloc::CLASS_NONE; nv];
     for (c, vd) in class.iter_mut().zip(&b.values) {
