@@ -1,0 +1,43 @@
+//~ CHECK-ONLY
+// An instance runs one arm of an `if` only when the whole condition is `needs_drop::<T>()`,
+// `true`, or `false` (after `!`s). An operator around such a call is an ordinary condition: both
+// arms keep their calls, so these cycles go through the arm a fold would drop.
+
+rec fn r(n: u32) -> u32 {
+    if n == 0 { return 0; }
+    return g::<u8>(n - 1);
+}
+
+fn g<T>(n: u32) -> u32 {
+    if needs_drop::<u8>() || needs_drop::<T>() { return r(n); } //~ ERROR E1402
+    return 0;
+}
+
+fn f1(n: u32) -> u32 {
+    if n == 0 { return 0; }
+    return h1::<u8>(n - 1); //~ ERROR E1402
+}
+
+fn h1<T>(n: u32) -> u32 {
+    if needs_drop::<u8>() || needs_drop::<T>() { return f1(n); }
+    return k1(n);
+}
+
+fn k1(n: u32) -> u32 {
+    return f1(n);
+}
+
+fn f2(n: u32) -> u32 {
+    if n == 0 { return 0; }
+    return h2::<u8>(n - 1); //~ ERROR E1402
+}
+
+fn h2<T>(n: u32) -> u32 {
+    if needs_drop::<T>() != needs_drop::<u8>() { return 0; }
+    if size_of::<T>() == 8 || needs_drop::<T>() { return f2(n); }
+    return h2::<T>(n - 1);
+}
+
+fn main() {
+    let a = r(3) + f1(3) + f2(3);
+}

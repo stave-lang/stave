@@ -184,10 +184,9 @@ pub const W_STD: u8 = 5;
 // graph short
 pub const W_DEEP: u8 = 6;
 
-// The most instances of one generic, and of all generics, this graph makes: a chain of
-// instances of one generic is never longer than its instances, and stage0 rejects one of 65.
+// The most instances of one generic this graph makes: a chain of instances of one generic is
+// never longer than its instances, and stage0 rejects one of 65 (E0902).
 const INST_MAX: u32 = 64;
-const INST_ALL: usize = 65536;
 // A substitution lookup that found no type.
 const NF: u32 = 0xffff_fffc;
 
@@ -310,7 +309,6 @@ struct St {
     i_node: vec.Vec<u32>,
     i_next: vec.Vec<u32>,
     n_inst: vec.Vec<u32>,
-    inst_all: usize,
     // pair(trait, impl) of each impl of a trait, sorted; an impl's methods by pair(impl, name)
     ti_keys: vec.Vec<u64>,
     imeth: umap.Map,
@@ -328,8 +326,6 @@ struct St {
     dead_o: vec.Vec<u32>,
     dead_lo: vec.Vec<u32>,
     dead_hi: vec.Vec<u32>,
-    // a built-in package's code not followed here, called by an instance, may hold any type
-    held_all: bool,
     // per target row: its call is an instance node here (its types are no hold)
     modelled: vec.Vec<bool>,
     cargs: vec.Vec<u32>,
@@ -726,7 +722,7 @@ fn unify_const(xp: &[u32], xq: &[u32], k: usize, out: &mut vec.Vec<u32>) -> bool
 }
 
 // The instance node of decl c with arguments w (3 words each), made when new (NONE: past
-// `INST_MAX` instances of c or `INST_ALL` in all, which leaves no answer); the request noted.
+// `INST_MAX` instances of c, which leaves no answer); the request noted.
 fn inst_node(g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -> u32 {
     let mut h: u64 = (c as u64) ^ ((w.len() as u64) << 40);
     for j in 0..w.len() {
@@ -742,7 +738,7 @@ fn inst_node(g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -> u32 {
         }
         e = st.i_next.as_slice()[e as usize];
     }
-    if st.n_inst.as_slice()[c as usize] >= INST_MAX || st.inst_all >= INST_ALL {
+    if st.n_inst.as_slice()[c as usize] >= INST_MAX {
         g.unknown(W_DEEP);
         return NONE;
     }
@@ -764,7 +760,6 @@ fn inst_node(g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -> u32 {
     }
     let k = st.n_inst.as_slice()[c as usize] + 1;
     st.n_inst.as_mut_slice()[c as usize] = k;
-    st.inst_all = st.inst_all + 1;
     return v;
 }
 
@@ -894,43 +889,50 @@ fn find_impl(x: &In, st: &mut St, tr: u32, t: u32, out: &mut vec.Vec<u32>) -> u3
     return found;
 }
 
-// Whether the condition at row c (item base) is a constant one: `true`, `false`, or a type
-// query (`needs_drop::<T>()`), after any `!`s. Such an `if` runs one arm per instance.
-fn const_cond(x: &In, c: usize) -> bool {
-    let mut a = x.tree.tok.as_slice()[c];
-    let z = x.tree.tok_end.as_slice()[c];
-    while a < z && x.tk(a) == terminals.T_BANG {
-        a = a + 1;
+// The constant form of an `if` condition, `!`s folded in (`cond_form`).
+const CF_NONE: u8 = 0;
+const CF_TRUE: u8 = 1;
+const CF_FALSE: u8 = 2;
+const CF_DROP: u8 = 3;
+
+// The constant form of condition row c of the item at row base, as stage0's `cond_of`
+// (crates/stave-sema/src/constcond.rs:105) decides it: after `!`s (one `Unary` node each), the
+// whole node is `true` or `false`, or the whole node is a call of the built-in `needs_drop::<T>()`
+// (a `Primary` or `Postfix` from a name to a `(` that closes at the node's end). Any other shape
+// (an operator around such a call, parentheses, a `const`, a local) is no constant: both arms
+// run. The form, whether negated, and a type query's target row (NONE).
+fn cond_form(x: &In, base: usize, c0: usize) -> (u8, bool, u32) {
+    let tree = x.tree;
+    let mut c = c0;
+    let mut neg = false;
+    loop {
+        let k = tree.kind.as_slice()[c];
+        let a = tree.tok.as_slice()[c];
+        let z = tree.tok_end.as_slice()[c];
+        if k == node_kinds.KIND_UNARY && x.tk(a) == terminals.T_BANG {
+            let ks = tree.kids.row(c);
+            if ks.len() == 0 { return (CF_NONE, false, NONE); }
+            c = base + ks[ks.len() - 1] as usize;
+            neg = !neg;
+            continue;
+        }
+        if k == node_kinds.KIND_PRIMARY && z == a + 1 && x.tk(a) == terminals.T_KW_TRUE { return (CF_TRUE, neg, NONE); }
+        if k == node_kinds.KIND_PRIMARY && z == a + 1 && x.tk(a) == terminals.T_KW_FALSE { return (CF_FALSE, neg, NONE); }
+        if k != node_kinds.KIND_PRIMARY && k != node_kinds.KIND_POSTFIX { return (CF_NONE, false, NONE); }
+        if x.tk(a) != terminals.T_IDENT || z < a + 2 || x.tk(z - 2) != terminals.T_L_PAREN || x.mate(z - 2) != z - 1 { return (CF_NONE, false, NONE); }
+        let r = row_at(x, z - 2, tc_facts.T_BIFN);
+        if r == NONE { return (CF_NONE, false, NONE); }
+        let nd = x.fx.decl.as_slice()[r as usize];
+        if nd == NONE || nd as usize >= x.nm.tab.len() || !x.nm.tab.text(nd as usize).eq(mem.str_bytes("needs_drop")) { return (CF_NONE, false, NONE); }
+        return (CF_DROP, neg, r);
     }
-    if a >= z { return false; }
-    let k = x.tk(a);
-    if (k == terminals.T_KW_TRUE || k == terminals.T_KW_FALSE) && a + 1 == z { return true; }
-    return k == terminals.T_IDENT && a + 1 < z && x.tk(a + 1) == terminals.T_COLON_COLON;
 }
 
-// The value of constant condition row c (`const_cond`) in the instance being read: 0 false, 1
-// true, 2 not known here (a form `const_cond` takes that is no constant, a type whose drop is not
-// known).
-fn cond_value(x: &In, st: &mut St, c: usize) -> u8 {
-    let mut a = x.tree.tok.as_slice()[c];
-    let z = x.tree.tok_end.as_slice()[c];
-    let mut neg = false;
-    while a < z && x.tk(a) == terminals.T_BANG {
-        a = a + 1;
-        neg = !neg;
-    }
-    if a >= z { return 2; }
-    let k = x.tk(a);
-    let mut v = false;
-    if (k == terminals.T_KW_TRUE || k == terminals.T_KW_FALSE) && a + 1 == z {
-        v = k == terminals.T_KW_TRUE;
-    } else {
-        // `needs_drop::<T>()`: the built-in's `()` ends the condition
-        if z < a + 3 || x.tk(z - 1) != terminals.T_R_PAREN || x.tk(z - 2) != terminals.T_L_PAREN { return 2; }
-        let r = row_at(x, z - 2, tc_facts.T_BIFN);
-        if r == NONE { return 2; }
-        let nd = x.fx.decl.as_slice()[r as usize];
-        if nd == NONE || nd as usize >= x.nm.tab.len() || !x.nm.tab.text(nd as usize).eq(mem.str_bytes("needs_drop")) { return 2; }
+// The value of a constant condition form (`cond_form`) in the instance being read: 0 false, 1
+// true, 2 not known here (a type whose drop is not known).
+fn cond_value(x: &In, st: &mut St, form: u8, neg: bool, r: u32) -> u8 {
+    let mut v = form == CF_TRUE;
+    if form == CF_DROP {
         let dr = x.needs_drop(st, x.fx.ty.as_slice()[r as usize]);
         if dr == 2 { return 2; }
         v = dr == 1;
@@ -1004,7 +1006,6 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         i_node: vec.Vec::<u32>.new(),
         i_next: vec.Vec::<u32>.new(),
         n_inst: col.filled(nd, 0u32),
-        inst_all: 0,
         ti_keys: vec.Vec::<u64>.new(),
         imeth: umap.Map.new(),
         phase2: false,
@@ -1015,7 +1016,6 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         dead_o: vec.Vec::<u32>.new(),
         dead_lo: vec.Vec::<u32>.new(),
         dead_hi: vec.Vec::<u32>.new(),
-        held_all: false,
         modelled: col.filled(tc.fx.rows(), false),
         cargs: vec.Vec::<u32>.new(),
     };
@@ -1427,8 +1427,7 @@ fn drop_inst(x: &In, g: &mut Graph, st: &mut St, ty: u32) -> u32 {
 // package's fn, method, or trait method. A built-in type without a `Drop` impl runs no code of
 // its own: its glue is a node here. Code that is an instance node here holds nothing unseen: a
 // glue whose `Drop` instance is a node, a row whose callee's instance is one. An instance not
-// followed (open) may hold its arguments' types; code not followed that an instance calls may
-// hold any type (`St.held_all`).
+// followed (open) may hold its arguments' types.
 fn held_entries(x: &In, g: &mut Graph, st: &mut St, rows: &[u32]) {
     let tab = &x.sg.cx.tab;
     let n = tab.len();
@@ -1478,7 +1477,7 @@ fn held_entries(x: &In, g: &mut Graph, st: &mut St, rows: &[u32]) {
     }
     for v in 0..g.nodes() {
         let ty = g.gty.as_slice()[v];
-        if ty != NONE && (st.held_all || held.as_slice()[ty as usize]) { g.entry.as_mut_slice()[v] = true; }
+        if ty != NONE && held.as_slice()[ty as usize] { g.entry.as_mut_slice()[v] = true; }
     }
 }
 
@@ -1954,10 +1953,11 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32]) {
         }
         if k == node_kinds.KIND_IF_STMT || k == node_kinds.KIND_IF_EXPR {
             let ks = tree.kids.row(r);
-            if ks.len() > 0 && const_cond(x, base + ks[0] as usize) {
+            let (form, neg, qr) = if ks.len() > 1 then cond_form(x, base, base + ks[0] as usize) else (CF_NONE, false, NONE);
+            if form != CF_NONE {
                 let o = x.owner(st, n, tree.tok.as_slice()[r]);
                 // an instance's answer, decided here once: the arm it never runs makes no edge
-                let v = if st.args.len() > 0 then cond_value(x, st, base + ks[0] as usize) else 2u8;
+                let v = if st.args.len() > 0 then cond_value(x, st, form, neg, qr) else 2u8;
                 let arm = if v == 1 then 2usize else 1usize;
                 if v == 2 {
                     st.consts = true;
@@ -2102,7 +2102,6 @@ fn call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u32,
         // as on a chain of growing types): stage0 may cut its graph short
         if x.pkg_kind(c) == PK_USER { g.unknown(W_DEEP); }
         g.open.as_mut_slice()[o as usize] = true;
-        hold(st);
         return;
     }
     if par + own == 0 { st.cargs.clear(); }
@@ -2129,7 +2128,6 @@ fn trait_call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site
     // a trait with params of its own: the impl is not chosen here
     if !known || par > 0 {
         g.open.as_mut_slice()[o as usize] = true;
-        hold(st);
         return;
     }
     let mut out = vec.Vec::<u32>.new();
@@ -2142,7 +2140,6 @@ fn trait_call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site
     let m = if imp == NONE || imp == TWO then NONE else st.imeth.get(search.pair(imp, x.ds.name.as_slice()[c as usize]));
     if m == NONE {
         g.open.as_mut_slice()[o as usize] = true;
-        hold(st);
         return;
     }
     st.cargs.clear();
@@ -2153,7 +2150,6 @@ fn trait_call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site
         let mut ws = [bk, s, b];
         if s == NONE || bk == types.GA_ERROR || !x.sub_const(st, &mut ws, 0) {
             g.open.as_mut_slice()[o as usize] = true;
-            hold(st);
             return;
         }
         st.cargs.extend_from_slice(&ws);
@@ -2161,7 +2157,6 @@ fn trait_call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site
     let (mpar, mown) = x.gens(m);
     if 3 * (mpar + mown) as usize != st.cargs.len() {
         g.open.as_mut_slice()[o as usize] = true;
-        hold(st);
         return;
     }
     target(x, g, st, o, r, m, site, dead);
@@ -2188,12 +2183,6 @@ fn scalar_ty(x: &In, t: u32) -> bool {
     return tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK;
 }
 
-// Code of a built-in package not followed here (a call of the instance being read) may hold the
-// instance's types: which ones is not known.
-fn hold(st: &mut St) {
-    if st.args.len() > 0 { st.held_all = true; }
-}
-
 // The call by node o at site of fn or method c with arguments `St.cargs` (row r): an edge to its
 // node, or to its instance's (made when new); a built-in package's code over built-in types
 // only is an exit (it reaches a user node only through a fn value).
@@ -2218,7 +2207,6 @@ fn target(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u3
     }
     if to == NONE {
         g.open.as_mut_slice()[o as usize] = true;
-        hold(st);
         return;
     }
     if generic { st.modelled.as_mut_slice()[r] = true; }

@@ -36,6 +36,7 @@ import modules;
 import sigs;
 import source;
 import text;
+import traits;
 import ir.types;
 import ir.umap;
 import prims.col;
@@ -47,32 +48,38 @@ import std.vec;
 
 const NONE: u32 = idx.NONE;
 
-// The path of fn or method decl d as stage0's checked IR names it: a fn's definition path; a
-// method's head (its impl's struct or enum path, else its module and the built-in type or
-// `impl`), then its name.
-pub fn fn_path(out: &mut vec.Vec<u8>, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, d: u32) {
+// The path of fn or method decl d as stage0's checked IR names it (crates/stave-sema/src/lower.rs
+// `fn_path`): a fn's definition path; a method's head, the head of its impl's self type as the
+// signatures resolve it, an alias seen through (`traits.head`: a struct or enum's path, else its
+// module and the built-in type, else `impl`), then its name. False when the self type is not
+// known here: the name is not written.
+pub fn fn_path(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, d: u32) -> bool {
     if ds.kind.as_slice()[d as usize] != decls.DK_METHOD {
         diag_kinds.decl_path(out, ds, md, nm, d);
-        return;
+        return true;
     }
     let imp = ds.parent.as_slice()[d as usize];
-    let h = if imp == NONE then NONE else ds.impl_head.as_slice()[imp as usize];
-    if h != NONE {
-        diag_kinds.decl_path(out, ds, md, nm, h);
+    let tab = &sg.cx.tab;
+    let t = if imp == NONE then types.ERR else sg.cx.ty.as_slice()[imp as usize];
+    if t != types.ERR && t as usize >= tab.len() { return false; }
+    let h = traits.head(tab, t);
+    let a = traits.head_decl(h);
+    if a != NONE {
+        diag_kinds.decl_path(out, ds, md, nm, a);
     } else {
         let m = ds.module.as_slice()[d as usize];
         let start = out.len();
         if m != NONE { out.extend_from_slice(md.text(m as usize)); }
         if out.len() > start { out.push(46); }
-        let p = if imp == NONE then NONE else ds.impl_prim.as_slice()[imp as usize];
-        if p != NONE {
-            out.extend_from_slice(nm.tab.text(p as usize));
+        if traits.head_prim(h) {
+            traits.head_text(tab, h, out);
         } else {
             out.extend_from_slice(mem.str_bytes("impl"));
         }
     }
     out.push(46);
     out.extend_from_slice(nm.tab.text(ds.name.as_slice()[d as usize] as usize));
+    return true;
 }
 
 // The facts of one check: the graph's in-edges, which nodes reach an open node, which an entry
@@ -271,13 +278,11 @@ impl Names {
     fn node(&self, out: &mut vec.Vec<u8>, g: &callgraph.Graph, v: u32) -> bool {
         let k = g.kind.as_slice()[v as usize];
         if k == callgraph.NK_FN {
-            fn_path(out, self.ds, self.md, self.nm, g.decl.as_slice()[v as usize]);
-            return self.args(out, g.args(v));
+            return fn_path(out, self.sg, self.ds, self.md, self.nm, g.decl.as_slice()[v as usize]) && self.args(out, g.args(v));
         }
         if k == callgraph.NK_CLOSURE {
             out.extend_from_slice(mem.str_bytes("closure in "));
-            fn_path(out, self.ds, self.md, self.nm, g.decl.as_slice()[g.up.as_slice()[v as usize] as usize]);
-            return true;
+            return fn_path(out, self.sg, self.ds, self.md, self.nm, g.decl.as_slice()[g.up.as_slice()[v as usize] as usize]);
         }
         let ty = g.gty.as_slice()[v as usize];
         out.extend_from_slice(mem.str_bytes("drop of "));
@@ -364,7 +369,7 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
         if !g.root.as_slice()[i] || !is_rec(g, ds, v) || cx.cyclic(g, cx.comp.as_slice()[i] as usize) || !cx.decided(cx.comp.as_slice()[i] as usize) { continue; }
         let dd = g.decl.as_slice()[i];
         buf.clear();
-        fn_path(&mut buf, ds, md, nm, dd);
+        if !fn_path(&mut buf, sg, ds, md, nm, dd) { continue; }
         let (f, s, z) = decls.span(ds, md, lx, set, t, dd);
         d.begin(1411, "");
         d.arg("name", buf.as_slice());
@@ -501,7 +506,7 @@ fn cycle_diag(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, nms: &
     let path = unique_cycle(g, cx.comp.as_slice(), start, sc);
     if path.len() == 0 { return (M_UNKNOWN, 0, NONE, NONE); }
     let mut who = vec.Vec::<u8>.new();
-    fn_path(&mut who, ds, md, nm, g.decl.as_slice()[start as usize]);
+    if !fn_path(&mut who, nms.sg, ds, md, nm, g.decl.as_slice()[start as usize]) { return (M_UNKNOWN, 0, NONE, NONE); }
     // the other unmarked fns' definitions, once each, by path: two of one path have no fixed
     // order
     let mut others = vec.Vec::<u32>.new();
@@ -512,7 +517,7 @@ fn cycle_diag(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, nms: &
         let e = g.decl.as_slice()[um.as_slice()[j] as usize];
         if seen.insert(e as u64, j as% u32) != j as% u32 { continue; }
         let at = paths.len();
-        fn_path(&mut paths, ds, md, nm, e);
+        if !fn_path(&mut paths, nms.sg, ds, md, nm, e) { return (M_UNKNOWN, 0, NONE, NONE); }
         if text.eq(&paths.as_slice()[at..paths.len()], who.as_slice()) {
             paths.truncate(at);
             continue;
@@ -589,7 +594,7 @@ fn closure_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, start: u32, n
         if !nms.node(buf, g, shown.as_slice()[k % pl]) { return false; }
     }
     let mut who = vec.Vec::<u8>.new();
-    fn_path(&mut who, nms.ds, nms.md, nms.nm, g.decl.as_slice()[g.up.as_slice()[start as usize] as usize]);
+    if !fn_path(&mut who, nms.sg, nms.ds, nms.md, nms.nm, g.decl.as_slice()[g.up.as_slice()[start as usize] as usize]) { return false; }
     let (pf, ps, pz) = modules.tok_span(nms.lx, nms.set, nms.t, g.tok.as_slice()[start as usize]);
     d.begin(1409, "");
     d.arg("name", who.as_slice());

@@ -1,0 +1,50 @@
+//~ CHECK-ONLY
+// A method of an impl whose self type is written through a type alias is named by the type the
+// alias stands for: its struct's path, or its module and the built-in type.
+
+struct S { k: u32 }
+
+type Al = S;
+
+impl Al {
+    fn m(&self, n: u32) -> u32 {
+        if n == 0 { return 0; }
+        return self.m(n - 1); //~ ERROR E1402
+    }
+}
+
+trait Walk {
+    fn go(&self, n: u32) -> u32;
+}
+
+fn run<T: Walk>(x: &T, n: u32) -> u32 {
+    if n == 0 { return 0; }
+    return x.go(n - 1); //~ ERROR E1402
+}
+
+struct P { k: u32 }
+
+type Pa = P;
+
+impl Walk for Pa {
+    fn go(&self, n: u32) -> u32 {
+        return run(self, n); //~ ERROR E1402
+    }
+}
+
+type B8 = u8;
+
+impl Walk for B8 {
+    fn go(&self, n: u32) -> u32 {
+        return run(self, n);
+    }
+}
+
+fn main() {
+    let s = S.{ k: 1 };
+    let a = s.m(2);
+    let p = P.{ k: 1 };
+    let b = run(&p, 2);
+    let x: B8 = 1u8;
+    let c = run(&x, 2);
+}
