@@ -153,7 +153,7 @@ fn mark_pending(img: &image.Image, t: &[u8], e: &module.Emitted) -> vec.Vec<u8> 
         }
         let line = &t[at..stop];
         let mut kept = true;
-        if starts(line, "undef ") || starts(line, "func ") || starts(line, "rodata ") || starts(line, "data ") || starts(line, "bss ") {
+        if word_is(line, "undef") || word_is(line, "func") || word_is(line, "rodata") || word_is(line, "data") || word_is(line, "bss") {
             let k = entry_of.as_slice()[sym];
             if k != cg.NONE {
                 bytes.push_str(&mut out, "unsupported ");
@@ -174,9 +174,8 @@ fn mark_pending(img: &image.Image, t: &[u8], e: &module.Emitted) -> vec.Vec<u8> 
     return out;
 }
 
-fn starts(line: &[u8], w: &str) -> bool {
+// Whether the first word of `line` is `w`.
+fn word_is(line: &[u8], w: &str) -> bool {
     let p = mem.str_bytes(w);
-    if line.len() < p.len() { return false; }
-    let head = &line[0..p.len()];
-    return head.eq(p);
+    return line.len() > p.len() && line[p.len()] == 32 && line[0..p.len()].eq(p);
 }
