@@ -400,6 +400,27 @@ test fn rejected_forms_write_nothing() {
     debug.assert(a.offset() == 0 && a.relocs().len() == 0, "a rejected instruction writes nothing");
 }
 
+// The predicate names are the immediates `cmpps` / `cmppd` encode.
+test fn compare_predicates_are_their_immediates() {
+    let p = [vex_ops.CMP_EQ, vex_ops.CMP_LT, vex_ops.CMP_LE, vex_ops.CMP_UNORD, vex_ops.CMP_NEQ, vex_ops.CMP_NLT, vex_ops.CMP_NLE, vex_ops.CMP_ORD];
+    for i in 0..8usize {
+        debug.assert(p[i] as usize == i, "predicate value");
+    }
+}
+
+// A VEX form whose operands fail the table checks records no feature; one whose memory operand
+// fails later (an `rsp` index) has recorded its feature already.
+test fn rejected_vex_forms_record_features() {
+    let bad = vex.VRm.M(asm.Mem.index(asm.RAX, asm.RSP, asm.Scale.S1, 8));
+    let mut a = asm.Asm.new();
+    let r = a.vex_bin(vex_ops.VBin.Fmadd132ss, vex.Ymm.of_low(1), vex.Ymm.of_low(2), bad);
+    debug.assert(r.is_err() && a.features() == 0, "a table check rejects before the feature");
+    let mut b = asm.Asm.new();
+    let x1 = asm.Xmm.of_low(1);
+    let r2 = b.vex_bin(vex_ops.VBin.Fmadd231pd, x1, x1, bad);
+    debug.assert(r2.is_err() && b.features() == 0xb && b.offset() == 0, "the memory operand rejects after the feature");
+}
+
 test fn feature_bits_match_the_feature_table() {
     debug.assert(features.index(mem.str_bytes("avx2")) as usize == vex_ops.F_AVX2, "F_AVX2");
     debug.assert(features.index(mem.str_bytes("fma")) as usize == vex_ops.F_FMA, "F_FMA");
