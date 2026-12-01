@@ -13,7 +13,9 @@ import be.link;
 import ir.bytes;
 import ir.model;
 import ir.types;
+import obj.dwarf;
 import obj.image;
+import obj.stub;
 import std.mem;
 import std.vec;
 
@@ -97,18 +99,6 @@ pub fn finish(a: asm.Asm) -> Result<asm.FuncCode, cg.Fault> {
             asm.push_error(&mut msg, &e);
             return Result.Err(cg.Fault.{ kind: cg.FK_ENCODE, msg: msg });
         }
-    }
-}
-
-fn push64(b: &mut vec.Vec<u8>, v: u64) {
-    for i in 0..8u64 {
-        b.push((v >> (8 * i)) as% u8);
-    }
-}
-
-fn push32(b: &mut vec.Vec<u8>, v: u32) {
-    for i in 0..4u32 {
-        b.push((v >> (8 * i)) as% u8);
     }
 }
 
@@ -249,7 +239,7 @@ pub fn site_table(m: &model.Module, file_of: &[u32], img: &mut image.Image) -> R
     let mut b = vec.Vec::<u8>.with_capacity(8 + 32 * n);
     let mut rel_off = vec.Vec::<u32>.new();
     let mut rel_sym = vec.Vec::<u32>.new();
-    push64(&mut b, n as u64);
+    stub.push64(&mut b, n as u64);
     for r in 0..n {
         let at = b.len() as% u32;
         let mut fs = cg.NONE;
@@ -274,12 +264,12 @@ pub fn site_table(m: &model.Module, file_of: &[u32], img: &mut image.Image) -> R
             }
         }
         fn_sym.push(ps);
-        push64(&mut b, 0);
-        push32(&mut b, fl);
-        push32(&mut b, m.site_line.as_slice()[r]);
-        push64(&mut b, 0);
-        push32(&mut b, if ps == cg.NONE then 0u32 else path.len() as% u32);
-        push32(&mut b, m.site_col.as_slice()[r]);
+        stub.push64(&mut b, 0);
+        dwarf.push32(&mut b, fl);
+        dwarf.push32(&mut b, m.site_line.as_slice()[r]);
+        stub.push64(&mut b, 0);
+        dwarf.push32(&mut b, if ps == cg.NONE then 0u32 else path.len() as% u32);
+        dwarf.push32(&mut b, m.site_col.as_slice()[r]);
         if fs != cg.NONE {
             rel_off.push(at);
             rel_sym.push(fs);
@@ -385,11 +375,11 @@ pub fn statics(m: &model.Module, l: &layout.Layouts, str_sym: &[u32], img: &mut 
 pub fn pc_table(img: &mut image.Image, id: u32, row_sym: &[u32], row_site: &[u32]) -> Result<(), cg.Fault> {
     let n = row_sym.len();
     let mut b = vec.Vec::<u8>.with_capacity(8 + 16 * n);
-    push64(&mut b, n as u64);
+    stub.push64(&mut b, n as u64);
     for k in 0..n {
-        push64(&mut b, 0);
-        push32(&mut b, row_site[k]);
-        push32(&mut b, 0);
+        stub.push64(&mut b, 0);
+        dwarf.push32(&mut b, row_site[k]);
+        dwarf.push32(&mut b, 0);
     }
     let r = img.define_rodata(id, b.as_slice(), 8);
     defined(img, r, id)?;
