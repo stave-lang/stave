@@ -30,6 +30,11 @@
 // Passes: the closure as (environment, T) pairs with its component edges; the Copy goals and
 // the `Drop` impl-applies queries, solved once with the checker's goals; `drop`, `ref`, `fn`,
 // `deep`, and the unknown mark as reachability rounds over the reversed edges (`layout.reach`).
+//
+// A row is a function of what its type reaches in its environment, not of the body that named
+// it. So a pass that makes types of its own (an instance's, by substitution) adds their rows
+// later by the same passes (`extend`): the pairs that have a row are leaves there, read as their
+// bits say.
 import ast;
 import consteval;
 import decls;
@@ -37,6 +42,7 @@ import layout;
 import modules;
 import sigs;
 import tc_rows;
+import tc_traits;
 import traits;
 import ir.types;
 import ir.umap;
@@ -106,6 +112,8 @@ struct Pairs {
     ek: vec.Vec<u8>,
     // per pair: an ADT field of it could not be made
     bad: vec.Vec<bool>,
+    // per pair: its row in the kinds being added to (NONE: none, the pair is new)
+    have: vec.Vec<u32>,
 }
 
 impl Pairs {
@@ -119,6 +127,7 @@ impl Pairs {
             self.env.push(pe);
             self.ty.push(t);
             self.bad.push(false);
+            self.have.push(NONE);
             self.todo.push(n);
         }
         return v;
@@ -209,11 +218,29 @@ pub fn build(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: 
 }
 
 // The rows of the roots (root_t[k] in environment root_e[k], an environment of `traits.env_of`;
-// a value that is no type of the table is skipped) and of everything they reach, `env` left
-// empty.
+// a value that is no type of the table is skipped), of their auto-ref types, and of everything
+// they reach, `env` left empty.
 pub fn build_roots(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, root_e: &[u32], root_t: &[u32]) -> BKinds {
-    let tq = &mut tc.tq;
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
+    let mut bk = BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    add_rows(&mut bk, &mut tc.tq, sg, &mut tab, ds, md, root_e, root_t, true);
+    sg.cx.tab = tab;
+    return bk;
+}
+
+// Adds to bk the rows, in the empty environment, of the types `roots` (a value that is no type
+// of the table is skipped) and of everything they reach that bk has no row of yet, by the rule
+// of `build`: a row depends only on what its type reaches, so it is the row any build that
+// reaches the type gives, and a row bk has stays. The table grows (fields) and the solver tq
+// (the one bk's rows were answered by) takes more goals.
+pub fn extend(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut types.Table, ds: &decls.Decls, md: &modules.Modules, roots: &[u32]) {
+    let root_e = col.filled(roots.len(), 0u32);
+    add_rows(bk, tq, sg, tab, ds, md, root_e.as_slice(), roots, false);
+}
+
+// Adds to bk the rows of the roots (`refs`: and of their auto-ref types) and of everything they
+// reach. A pair bk has a row of is not walked: its bits stand, and what reaches it reads them.
+fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut types.Table, ds: &decls.Decls, md: &modules.Modules, root_e: &[u32], root_t: &[u32], refs: bool) {
     let mut ps = Pairs.{
         map: umap.Map.new(),
         env: vec.Vec::<u32>.new(),
@@ -223,19 +250,21 @@ pub fn build_roots(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls
         dst: vec.Vec::<u32>.new(),
         ek: vec.Vec::<u8>.new(),
         bad: vec.Vec::<bool>.new(),
+        have: vec.Vec::<u32>.new(),
     };
     // each root once: its pair, then the auto-ref types of its levels
     let mut seen = umap.Map.new();
     for k in 0..root_t.len() {
         let e = root_e[k];
         let mut l = root_t[k];
-        if !in_table(&tab, l) || seen.get(search.pair(e, l)) != NONE { continue; }
+        if !in_table(tab, l) || seen.get(search.pair(e, l)) != NONE { continue; }
         let _ = seen.insert(search.pair(e, l), 0);
-        let _ = ps.add(&mut tq.tr, &tab, e, l);
+        let _ = ps.add(&mut tq.tr, tab, e, l);
+        if !refs { continue; }
         loop {
             for m in 0..2u32 {
                 let r = tab.mk_ref(m == 1, l);
-                if in_table(&tab, r) { let _ = ps.add(&mut tq.tr, &tab, e, r); }
+                if in_table(tab, r) { let _ = ps.add(&mut tq.tr, tab, e, r); }
             }
             if tab.tag_of(l) != types.TK_REF { break; }
             l = tab.b_of(l);
@@ -248,34 +277,38 @@ pub fn build_roots(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls
         ps.todo.truncate(ps.todo.len() - 1);
         let e = ps.env.as_slice()[i as usize];
         let t = ps.ty.as_slice()[i as usize];
+        let hr = bk.row(e, t);
+        ps.have.as_mut_slice()[i as usize] = hr;
+        if hr != NONE { continue; }
         let tag = tab.tag_of(t);
         tab.kids(t, &mut kids);
         let ke = kid_edges(tag);
         for x in 0..kids.len() {
-            let j = ps.add(&mut tq.tr, &tab, e, kids.as_slice()[x]);
+            let j = ps.add(&mut tq.tr, tab, e, kids.as_slice()[x]);
             ps.edge(i, j, ke);
         }
         if tag != types.TK_ADT { continue; }
-        tq.pa.make(&mut tab, &tq.sh, t);
+        tq.pa.make(tab, &tq.sh, t);
         kids.clear();
         kids.extend_from_slice(tq.pa.fields(t));
         for x in 0..kids.len() {
             let f = kids.as_slice()[x];
-            if !in_table(&tab, f) {
+            if !in_table(tab, f) {
                 ps.bad.as_mut_slice()[i as usize] = true;
                 continue;
             }
-            let j = ps.add(&mut tq.tr, &tab, e, f);
+            let j = ps.add(&mut tq.tr, tab, e, f);
             ps.edge(i, j, E_FN | E_DROP);
         }
     }
-    // the questions: Copy per pair; the `Drop` impls of each ADT type without generic params
+    // the questions of the new pairs: Copy per pair; the `Drop` impls of each ADT type without
+    // generic params
     let n = ps.ty.len();
     let copy_tr = tq.tr.lang.copy_tr;
     let none = vec.Vec::<u32>.new();
     let mut cg = vec.Vec::<u32>.with_capacity(n);
     for i in 0..n {
-        cg.push(tq.tr.goal_env(&tab, ps.env.as_slice()[i], ps.ty.as_slice()[i], copy_tr, none.as_slice()));
+        cg.push(if ps.have.as_slice()[i] != NONE then NONE else tq.tr.goal_env(tab, ps.env.as_slice()[i], ps.ty.as_slice()[i], copy_tr, none.as_slice()));
     }
     let drop_k = tq.tr.im.trait_pos(tq.tr.lang.drop);
     let mut dq_lo = col.filled(n + 1, 0u32);
@@ -284,30 +317,40 @@ pub fn build_roots(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls
     for i in 0..n {
         dq_lo.as_mut_slice()[i] = dq.len() as% u32;
         let t = ps.ty.as_slice()[i];
-        if tab.tag_of(t) != types.TK_ADT || drop_k == NONE || tq.tr.comp.hasp.as_slice()[t as usize] { continue; }
-        let h = traits.head(&tab, t);
-        tq.tr.candidates_at(&tab, drop_k, t, &mut cands);
+        if ps.have.as_slice()[i] != NONE || tab.tag_of(t) != types.TK_ADT || drop_k == NONE || tq.tr.comp.hasp.as_slice()[t as usize] { continue; }
+        let h = traits.head(tab, t);
+        tq.tr.candidates_at(tab, drop_k, t, &mut cands);
         for x in 0..cands.len() {
             let c = cands.as_slice()[x];
             if tq.tr.im.head_of.as_slice()[c as usize] != h || !traits.own_package(ds, md, c, tab.a_of(t)) { continue; }
-            dq.push(tq.tr.applies_q(&mut tab, sg, c, t));
+            dq.push(tq.tr.applies_q(tab, sg, c, t));
         }
     }
     dq_lo.as_mut_slice()[n] = dq.len() as% u32;
-    sg.cx.tab = tab;
-    tq.solve(sg);
-    let tab = &sg.cx.tab;
+    tq.tr.expand(tab, sg, &tq.sh, &mut tq.pa);
+    tq.tr.solve();
     tq.tr.ensure_comp(tab);
-    // the marks
+    // the marks; a pair with a row is marked as its bits say
     let mut cp = col.filled(n, false);
     let mut dimpl = col.filled(n, false);
     let mut m_ref = col.filled(n, false);
     let mut m_drop = col.filled(n, false);
     let mut m_fn = col.filled(n, false);
+    let mut m_deep = col.filled(n, false);
     let all = col.filled(n, true);
     for i in 0..n {
         let t = ps.ty.as_slice()[i];
         let tag = tab.tag_of(t);
+        let hr = ps.have.as_slice()[i];
+        if hr != NONE {
+            let b = bk.bits.as_slice()[hr as usize];
+            ps.bad.as_mut_slice()[i] = b & B_KNOWN == 0;
+            m_ref.as_mut_slice()[i] = b & B_REF != 0;
+            m_drop.as_mut_slice()[i] = b & B_DROP != 0;
+            m_fn.as_mut_slice()[i] = b & B_FN != 0;
+            m_deep.as_mut_slice()[i] = b & B_DEEP != 0;
+            continue;
+        }
         let c = tq.tr.is(cg.as_slice()[i]);
         cp.as_mut_slice()[i] = c;
         if tag == types.TK_ADT {
@@ -340,8 +383,8 @@ pub fn build_roots(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls
     let is_fn = layout.reach(n, fs.as_slice(), fd.as_slice(), m_fn.as_slice());
     let unk = layout.reach(n, fs.as_slice(), fd.as_slice(), ps.bad.as_slice());
     let mut both = col.filled(n, false);
-    let mut m_deep = col.filled(n, false);
     for i in 0..n {
+        if ps.have.as_slice()[i] != NONE { continue; }
         let b = is_ref.as_slice()[i] && is_drop.as_slice()[i];
         both.as_mut_slice()[i] = b;
         let tag = tab.tag_of(ps.ty.as_slice()[i]);
@@ -350,17 +393,12 @@ pub fn build_roots(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls
     }
     let (es, ed) = ps.edges(E_DROP, both.as_slice());
     let is_deep = layout.reach(n, es.as_slice(), ed.as_slice(), m_deep.as_slice());
-    // the rows, sorted by key
+    // the rows of the new pairs, sorted by key
     let mut keys = vec.Vec::<u64>.with_capacity(n);
+    let mut made = vec.Vec::<u16>.with_capacity(n);
     for i in 0..n {
+        if ps.have.as_slice()[i] != NONE { continue; }
         keys.push(search.pair(ps.env.as_slice()[i], ps.ty.as_slice()[i]));
-    }
-    let perm = sort.sort_perm(keys.as_slice());
-    let mut key = vec.Vec::<u64>.with_capacity(n);
-    let mut bits = vec.Vec::<u16>.with_capacity(n);
-    for j in 0..n {
-        let i = perm.as_slice()[j] as usize;
-        key.push(keys.as_slice()[i]);
         let mut b: u16 = 0;
         if !tq.tr.comp.hasp.as_slice()[ps.ty.as_slice()[i] as usize] { b = b | B_FREE; }
         if !unk.as_slice()[i] {
@@ -372,7 +410,29 @@ pub fn build_roots(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls
             if dimpl.as_slice()[i] { b = b | B_DROP_IMPL; }
             if is_deep.as_slice()[i] { b = b | B_DEEP; }
         }
-        bits.push(b);
+        made.push(b);
     }
-    return BKinds.{ env: vec.Vec::<u32>.new(), key: key, bits: bits };
+    let perm = sort.sort_perm(keys.as_slice());
+    // merged with the rows there are, by key (no new key is one of them)
+    let mut key = vec.Vec::<u64>.with_capacity(bk.key.len() + keys.len());
+    let mut bits = vec.Vec::<u16>.with_capacity(bk.key.len() + keys.len());
+    let mut o: usize = 0;
+    for j in 0..perm.len() {
+        let i = perm.as_slice()[j] as usize;
+        let k = keys.as_slice()[i];
+        while o < bk.key.len() && bk.key.as_slice()[o] < k {
+            key.push(bk.key.as_slice()[o]);
+            bits.push(bk.bits.as_slice()[o]);
+            o = o + 1;
+        }
+        key.push(k);
+        bits.push(made.as_slice()[i]);
+    }
+    while o < bk.key.len() {
+        key.push(bk.key.as_slice()[o]);
+        bits.push(bk.bits.as_slice()[o]);
+        o = o + 1;
+    }
+    bk.key = key;
+    bk.bits = bits;
 }
