@@ -1,1 +1,110 @@
-// The entry stub and the fixed code the image carries beside the fns of the program.
+// The fixed code and tables the image carries beside the fns of the program
+// (contracts/intrinsics.md "Program entry", "Runtime start and traps"): the entry stub `_start`,
+// the jump-table stub, the stack table, and the reserve table.
+import image;
+import reloc;
+import std.mem;
+import std.vec;
+
+pub const START: &str = "_start";
+
+// The symbol of the runtime entry (`runtime.start.entry(sp: *const usize)`) when its path is its
+// symbol.
+pub const RUNTIME_ENTRY: &str = "runtime.start.entry";
+
+pub const STACK_TABLE: &str = "__stave_stack_table";
+
+// Per probing function, the bytes its entry probes below its frame.
+pub const RESERVE_TABLE: &str = "__stave_reserve_table";
+
+// Most bytes between two reads of a reserve probe: the runtime's guard below every stack (64 KiB)
+// less the 4 KiB a frame the prologue does not probe leaves unread above the stack pointer.
+pub const PROBE_STRIDE: u64 = 61440;
+
+// Byte offsets of `alt_top` and `alt_size` in a thread's block (`runtime.state.Block`).
+pub const BLOCK_ALT_TOP: u32 = 160;
+pub const BLOCK_ALT_SIZE: u32 = 168;
+
+// x86-64: `xor ebp,ebp; mov rdi,rsp; and rsp,-16; call entry; ud2`.
+const START_X86: [u8; 16] = [0x31, 0xed, 0x48, 0x89, 0xe7, 0x48, 0x83, 0xe4, 0xf0, 0xe8, 0, 0, 0, 0, 0x0f, 0x0b];
+// AArch64: `mov x29,#0; mov x30,#0; mov x0,sp; bl entry; brk #0`, little-endian words.
+const START_A64: [u8; 20] = [0x1d, 0, 0x80, 0xd2, 0x1e, 0, 0x80, 0xd2, 0xe0, 0x03, 0, 0x91, 0, 0, 0, 0x94, 0, 0, 0x20, 0xd4];
+
+// Defines `_start` (the initial stack pointer to `entry` in the first argument register, frame
+// pointer and link register cleared, a trap if `entry` returns) and makes it the entry point.
+// Returns the definition's result (`image.DEF_*`); `entry` must be a symbol.
+pub fn add_start(img: &mut image.Image, entry: u32) -> u8 {
+    if (entry as usize) >= img.len() { return image.DEF_UNKNOWN; }
+    let id = img.declare(mem.str_bytes(START));
+    if img.machine == image.M_X86_64 {
+        let r = img.define_func(id, &START_X86);
+        if r != image.DEF_OK { return r; }
+        let _ = img.add_reloc(10, image.R_X86_PC32, entry, -4);
+    } else {
+        let r = img.define_func(id, &START_A64);
+        if r != image.DEF_OK { return r; }
+        let _ = img.add_reloc(12, image.R_A64_BRANCH26, entry, 0);
+    }
+    let _ = img.set_entry(id);
+    return image.DEF_OK;
+}
+
+// Size of one jump-table stub.
+pub fn jump_stub_size(m: u8) -> u32 {
+    return if m == image.M_X86_64 then 8 else 4;
+}
+
+// Writes the jump-table stub of machine m at buf[at..] (x86-64 `jmp rel32` and three `int3`;
+// AArch64 `b imm26`), its branch field unresolved. Returns the field's offset in the stub, its
+// kind, and its addend.
+pub fn jump_stub(m: u8, buf: &mut [u8], at: usize) -> (u32, u8, i64) {
+    if m == image.M_X86_64 {
+        let code = [0xe9u8, 0, 0, 0, 0, 0xcc, 0xcc, 0xcc];
+        for i in 0..8usize {
+            buf[at + i] = code[i];
+        }
+        return (1u32, image.R_X86_PC32, -4i64);
+    }
+    reloc.wr32(buf, at, 0x1400_0000);
+    return (0u32, image.R_A64_BRANCH26, 0i64);
+}
+
+// Defines `__stave_reserve_table` as symbol id: one u64 per slot, never empty (one 0 word with
+// no slot), so the symbol has an address.
+pub fn define_reserve_table(img: &mut image.Image, id: u32, slots: &[u64]) -> u8 {
+    let n = if slots.len() == 0 then 1 else slots.len();
+    let mut b = vec.Vec::<u8>.with_capacity(8 * n);
+    let zero = [0u64; 1];
+    let ws = if slots.len() == 0 then &zero[0..1] else slots;
+    for i in 0..ws.len() {
+        push64(&mut b, ws[i]);
+    }
+    return img.define_rodata(id, b.as_slice(), 8);
+}
+
+// Defines `__stave_stack_table` as symbol id: u64 `default` (0: the runtime's default), u64
+// `main` (0: no bound), u64 count, then per row 16 bytes `{code, bytes}`: the code address of
+// function `funcs[i]` (an `abs64` relocation, the jump-table stub where there is one) and the
+// stack bytes of a thread started with it (0: no bound).
+pub fn define_stack_table(img: &mut image.Image, id: u32, default: u64, main: u64, funcs: &[u32], stack: &[u64]) -> u8 {
+    let mut b = vec.Vec::<u8>.with_capacity(24 + 16 * funcs.len());
+    push64(&mut b, default);
+    push64(&mut b, main);
+    push64(&mut b, funcs.len() as u64);
+    for i in 0..funcs.len() {
+        push64(&mut b, 0);
+        push64(&mut b, stack[i]);
+    }
+    let r = img.define_rodata(id, b.as_slice(), 8);
+    if r != image.DEF_OK { return r; }
+    for i in 0..funcs.len() {
+        let _ = img.add_reloc((24 + 16 * i) as% u32, image.R_ABS64, funcs[i], 0);
+    }
+    return image.DEF_OK;
+}
+
+pub fn push64(b: &mut vec.Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        b.push((v >> (8 * i)) as% u8);
+    }
+}

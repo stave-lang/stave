@@ -1,8 +1,54 @@
-// `betool objin`: the entry of the verb.
+// `betool objin OBJIN`: reads the link input text OBJIN (contracts/obj-input.md) and prints the
+// text of the image it holds, which is OBJIN itself for a text in the one spelling. Exit 0
+// printed; 1 the text refused (`OBJIN:LINE: error: MSG`); 2 usage, or OBJIN cannot be read.
+import obj.objin;
+import ir.bytes;
 import std.io;
 import std.string;
+import std.vec;
+
+// The bytes of file `path` into src; false (with a message) when it cannot be read.
+pub fn read_input(path: &string.String, src: &mut vec.Vec<u8>) -> bool {
+    match io.read_file(path.as_str()) {
+        Result.Ok(b) => {
+            src.extend_from_slice(b.as_slice());
+            return true;
+        }
+        Result.Err(e) => {
+            io.eprint(f"betool: cannot read {path}: {e}\n");
+            return false;
+        }
+    }
+}
+
+// `PATH:LINE: error: MSG` on stderr.
+pub fn report(path: &string.String, f: &objin.Fault) {
+    let mut v = vec.Vec::<u8>.new();
+    v.extend_from_slice(path.as_bytes());
+    v.push(58);
+    bytes.push_u32(&mut v, f.line);
+    bytes.push_str(&mut v, ": error: ");
+    v.extend_from_slice(f.msg.as_slice());
+    v.push(10);
+    let _ = io.write_all(2, v.as_slice());
+}
 
 pub fn run(args: &[string.String]) -> i32 {
-    io.eprint("betool: objin is not built\n");
-    return 2;
+    if args.len() != 3 {
+        io.eprint("betool: usage: betool objin OBJIN\n");
+        return 2;
+    }
+    let mut src = vec.Vec::<u8>.new();
+    if !read_input(&args[2], &mut src) { return 2; }
+    match objin.read(src.as_slice()) {
+        Result.Ok(img) => {
+            let t = objin.write(&img);
+            let _ = io.write_all(1, t.as_slice());
+            return 0;
+        }
+        Result.Err(f) => {
+            report(&args[2], &f);
+            return 1;
+        }
+    }
 }
