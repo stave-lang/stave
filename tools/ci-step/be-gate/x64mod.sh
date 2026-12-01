@@ -40,9 +40,9 @@
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
 xm_min_debug=496
 xm_min_release=506
-xm_min_fixed_accept=12
-xm_min_fixed_refuse=18
-xm_min_both=131
+xm_min_fixed_accept=14
+xm_min_fixed_refuse=20
+xm_min_both=133
 xm_max_notbuilt=13
 # KIND:FLOOR, the records compared of each kind over all inputs; KIND+KIND: the sum (a module fn
 # is `fn-masked` while its body is pending and `fn` once built, so their sum is the fn count)
