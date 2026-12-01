@@ -20,7 +20,8 @@
 # the non-empty ones, sorted. It prints one line `stage1-be-gate: UNIT: N compared, M equal` (or
 # the unit's own counts) and prints each difference.
 #
-# Units: obj layout plan stack x64enc.
+# Units: obj layout plan stack x64enc. The corpus is made only when a named unit reads it
+# (every unit but those in NO_CORPUS).
 #   tools/ci-step/run.sh stage1-be-gate [UNIT...]
 # STAVE_BE_CORPUS=keep reuses the corpus an earlier run left (for work on one unit: the texts
 # are stage0's, so they stay valid until stage0, std, or a root changes). A gate run leaves it unset.
@@ -34,6 +35,8 @@ S0="$ROOT/target/$PROFILE/stave"
 BETOOL="$OUT/betool"
 TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
 UNITS="obj layout plan stack x64enc"
+# units whose gate reads no corpus text
+NO_CORPUS="x64enc"
 export STAVE_STD_DIR="$ROOT"
 . "$ROOT/tools/ci-step/corpus-lib.sh"
 
@@ -64,31 +67,36 @@ if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli
 mkdir -p "$OUT"
 "$S0" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 
-LIST="$OUT/roots.txt"
-corpus_roots "$OUT" | awk '{ print NR, $0 }' > "$LIST"
-start=$(date +%s)
-if [ "${STAVE_BE_CORPUS:-}" = keep ] && [ -d "$OUT/w" ] && [ -f "$OUT/result.txt" ]; then
-  echo "stage1-be-gate: corpus of an earlier run kept"
-else
-  # the units find their inputs below w/: nothing of an earlier run may be left there
-  rm -rf "$OUT/w"
-  xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
-fi
-end=$(date +%s)
-
 fail=0
 # corpus_texts TARGET MODE LEVEL
 corpus_texts() {
   find "$OUT/w" -path "*/$1-$2/$3.txt" -size +0 | sort
 }
-ices=$(grep -c '^ICE' "$OUT/result.txt" || true)
-for t in $TARGETS; do
-  echo "stage1-be-gate: $t: $(corpus_texts "$t" debug ir | wc -l) ir texts (debug), $(corpus_texts "$t" release opt | wc -l) opt texts (release)"
+need_corpus=0
+for u in $run_units; do
+  case " $NO_CORPUS " in *" $u "*) ;; *) need_corpus=1 ;; esac
 done
-echo "stage1-be-gate: corpus from $(wc -l < "$LIST") roots, $((end - start)) s; $ices stage0 runs ended in a compiler bug"
-if [ "$ices" != 0 ]; then
-  cat "$OUT/result.txt"
-  fail=1
+if [ "$need_corpus" = 1 ]; then
+  LIST="$OUT/roots.txt"
+  corpus_roots "$OUT" | awk '{ print NR, $0 }' > "$LIST"
+  start=$(date +%s)
+  if [ "${STAVE_BE_CORPUS:-}" = keep ] && [ -d "$OUT/w" ] && [ -f "$OUT/result.txt" ]; then
+    echo "stage1-be-gate: corpus of an earlier run kept"
+  else
+    # the units find their inputs below w/: nothing of an earlier run may be left there
+    rm -rf "$OUT/w"
+    xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
+  fi
+  end=$(date +%s)
+  ices=$(grep -c '^ICE' "$OUT/result.txt" || true)
+  for t in $TARGETS; do
+    echo "stage1-be-gate: $t: $(corpus_texts "$t" debug ir | wc -l) ir texts (debug), $(corpus_texts "$t" release opt | wc -l) opt texts (release)"
+  done
+  echo "stage1-be-gate: corpus from $(wc -l < "$LIST") roots, $((end - start)) s; $ices stage0 runs ended in a compiler bug"
+  if [ "$ices" != 0 ]; then
+    cat "$OUT/result.txt"
+    fail=1
+  fi
 fi
 
 for u in $run_units; do
