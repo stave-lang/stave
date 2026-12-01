@@ -51,8 +51,8 @@ const NONE: u32 = idx.NONE;
 // The path of fn or method decl d as stage0's checked IR names it (crates/stave-sema/src/lower.rs
 // `fn_path`): a fn's definition path; a method's head, the head of its impl's self type as the
 // signatures resolve it, an alias seen through (`traits.head`: a struct or enum's path, else its
-// module and the built-in type, else `impl`), then its name. False when the self type is not
-// known here: the name is not written.
+// module and the built-in type, else `impl`, which is also the error type's), then its name. False,
+// with nothing written, when the self type is outside the type table.
 pub fn fn_path(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, d: u32) -> bool {
     if ds.kind.as_slice()[d as usize] != decls.DK_METHOD {
         diag_kinds.decl_path(out, ds, md, nm, d);
