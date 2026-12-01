@@ -35,7 +35,11 @@ pub fn static_symbol(m: &model.Module, i: usize, taken: bool, out: &mut vec.Vec<
 // The index where a site's file path splits into directory and name: one past its last `/`,
 // 0 for a path without one (it is in the compilation directory `.`).
 pub fn split_file(path: &[u8]) -> usize {
-    return 0;
+    let mut at: usize = 0;
+    for i in 0..path.len() {
+        if path[i] == 47 { at = i + 1; }
+    }
+    return at;
 }
 
 // Appends why a static image cannot hold a reference to fn `g`, which has no body.

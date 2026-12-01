@@ -2,9 +2,11 @@
 // is an id that stands for its role, printed `fn.F`, `str.S`, `static.K`, `trap`, `main`,
 // `signal`, `thread`, `site_table`, `pc_table`, `stack_table`, `reserve_table`, `fma32`,
 // `fma64`, `ctab.K`. The ids: fns by FuncId, then the strings, the statics, and the fixed roles
-// in that order. Line rows name a site's file by its index among the site files in first-use
-// order, the id the module level gives it.
+// in that order. Line rows name a site's file by the id the image gives it: a path splits into
+// directory and name (`be.link.split_file`), a (directory, name) pair is one file, and files are
+// numbered by first use.
 import cg;
+import be.link;
 import ir.bytes;
 import ir.known;
 import ir.model;
@@ -12,6 +14,20 @@ import std.mem;
 import std.vec;
 
 const FIXED: usize = 10;
+
+// The directory of a site file path split at `at`: the part before the last `/`, `.` for a path
+// without one.
+fn dir_of(path: &[u8], at: usize) -> &[u8] from path {
+    if at == 0 { return mem.str_bytes("."); }
+    return &path[0..at - 1];
+}
+
+// Whether two site file paths are one file of the line table: equal directory and equal name.
+fn same_file(a: &[u8], b: &[u8]) -> bool {
+    let sa = link.split_file(a);
+    let sb = link.split_file(b);
+    return dir_of(a, sa).eq(dir_of(b, sb)) && a[sa..a.len()].eq(&b[sb..b.len()]);
+}
 
 fn base(m: &model.Module) -> u32 {
     return (m.fns() + m.strs.rows() + m.st_ty.len()) as% u32;
@@ -56,13 +72,13 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> cg.Ctx {
     for t in 0..cg.NTAB {
         cx.ctab[t] = b + (FIXED as% u32) + (t as% u32);
     }
-    // the site files in first-use order
+    // the site files, each (directory, name) once, in first-use order
     let mut files = vec.Vec::<u32>.new();
     for s in 0..m.site_line.len() {
         let path = m.site_file.row(s);
         let mut at = files.len();
         for j in 0..files.len() {
-            if m.site_file.row(files[j] as usize).eq(path) {
+            if same_file(m.site_file.row(files[j] as usize), path) {
                 at = j;
                 break;
             }

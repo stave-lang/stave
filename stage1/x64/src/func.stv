@@ -424,12 +424,12 @@ impl cg.Cg {
             }
             abi.Loc.Stack(off) => {
                 let c = self.vcls(self.vty(p)?)?;
-                let at = stack_arg_disp(off)?;
                 let mut based = entry_base;
                 match c {
                     abi.VCls.K.{ n, w } => {
                         if n * w <= 32 {
                             // a mask on the stack as the vector of its lanes: into a mask register
+                            let at = stack_arg_disp(off)?;
                             let mut src = asm.Mem.base(asm.RBP, at);
                             if self.realign {
                                 if !based {
@@ -460,10 +460,11 @@ impl cg.Cg {
                         based = true;
                     }
                     let d = self.def_mem(p)?;
+                    let at = stack_arg_disp(off)?;
                     self.copy_mem(d, cg.MSrc.Mem(asm.Mem.base(asm.RAX, at)), size)?;
                     return Result.Ok(based);
                 }
-                self.home_off[pi] = at;
+                self.home_off[pi] = stack_arg_disp(off)?;
                 self.has_home[pi] = true;
                 self.in_home[pi] = true;
                 return Result.Ok(based);
@@ -659,7 +660,17 @@ impl cg.Cg {
         }
         if kind == model.TM_SWITCH { return self.switch(b, next); }
         if kind == model.TM_RET {
-            if top != cg.NONE { self.ret_value(self.opnd(top))?; }
+            if top != cg.NONE {
+                let o = self.opnd(top);
+                match self.ret_abi {
+                    // a value without a class is refused before anything is emitted for it
+                    abi.RetLoc.Vec => {
+                        let c = self.ocls(o, m.fn_ret.as_slice()[self.f as usize])?;
+                    }
+                    _ => {}
+                }
+                self.ret_value(o)?;
+            }
             let l = self.epilogue;
             return cg.ck(self.a.jmp(l));
         }

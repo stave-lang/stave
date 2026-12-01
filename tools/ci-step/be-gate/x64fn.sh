@@ -29,8 +29,9 @@
 #   main  signal  thread                `__stave_main`, `__stave_signal`, `__stave_thread_start`
 #   site_table  pc_table  stack_table  reserve_table
 #   fma32  fma64  ctab.K                the software `fma` routines; `compress` table K
-# FILE is the index of the site's file among the site files in first-use order (the FileId the
-# module level gives it).
+# FILE is the FileId the image gives the site's file: a path splits at its last `/` into
+# directory and name (no `/`: directory `.`), an equal (directory, name) pair is one file
+# (`a.stv` and `./a.stv` are), and files are numbered from 0 by first use in site row order.
 #
 # TOKEN: what a fn asks of the generator, each landed by one unit:
 #   an op spelling of the IR text      every instruction op and terminator the fn holds (`add`,
@@ -55,7 +56,7 @@
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
 # texts stage0 builds: the corpus (as the unit `obj` counts them), and the tracked set
 x64fn_floor_corpus=507
-x64fn_floor_set=6
+x64fn_floor_set=7
 x64fn_dir="$OUT/x64fn"
 rm -rf "$x64fn_dir"
 mkdir -p "$x64fn_dir/set"
