@@ -20,7 +20,7 @@
 # the non-empty ones, sorted. It prints one line `stage1-be-gate: UNIT: N compared, M equal` (or
 # the unit's own counts) and prints each difference.
 #
-# Units: obj layout plan stack x64enc. The corpus is made only when a named unit reads it
+# Units: obj layout plan stack x64enc x64vex x64evex. The corpus is made only when a named unit reads it
 # (every unit but those in NO_CORPUS).
 #   tools/ci-step/run.sh stage1-be-gate [UNIT...]
 # STAVE_BE_CORPUS=keep reuses the corpus an earlier run left (for work on one unit: the texts
@@ -34,9 +34,9 @@ PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 BETOOL="$OUT/betool"
 TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
-UNITS="obj layout plan stack x64enc"
+UNITS="obj layout plan stack x64enc x64vex x64evex"
 # units whose gate reads no corpus text
-NO_CORPUS="x64enc"
+NO_CORPUS="x64enc x64vex x64evex"
 export STAVE_STD_DIR="$ROOT"
 . "$ROOT/tools/ci-step/corpus-lib.sh"
 

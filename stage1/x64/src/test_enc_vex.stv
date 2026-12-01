@@ -1,0 +1,429 @@
+// Tests of the packed-vector encoders (vex.stv, vex_ops.stv) against stage0's golden bytes. A case
+// line is written by stage0's ignored test `write_vex_goldens`
+// (crates/stave-codegen-x64/tests/enc_gold_vex.rs, whose head comment names the steps and operands
+// it adds to the scalar format); the scalar player (`test_enc_scalar.play`) replays it with the
+// steps of `VexSteps`. `golden` reads the file STAVE_X64VEX_GOLD names, else the cases of `sample`;
+// with STAVE_X64VEX_OUT it writes the report there.
+import asm;
+import ir.bytes;
+import ir.features;
+import std.debug;
+import std.mem;
+import std.vec;
+import test_enc_scalar;
+import vex;
+import vex_ops;
+
+// The operation names of each table, in the order of its `*_ALL` list.
+const V_BIN: &str = "addps addpd subps subpd mulps mulpd divps divpd minps minpd maxps maxpd andps andpd andnps andnpd orps orpd xorps xorpd unpcklps unpcklpd unpckhps unpckhpd haddps haddpd movhlps movlhps paddb paddw paddd paddq psubb psubw psubd psubq paddsb paddsw paddusb paddusw psubsb psubsw psubusb psubusw pmullw pmulld pmuludq pmuldq pmulhw pmulhuw pminsb pminsw pminsd pminub pminuw pminud pmaxsb pmaxsw pmaxsd pmaxub pmaxuw pmaxud pand pandn por pxor pcmpeqb pcmpeqw pcmpeqd pcmpeqq pcmpgtb pcmpgtw pcmpgtd pcmpgtq pshufb punpcklbw punpcklwd punpckldq punpcklqdq punpckhbw punpckhwd punpckhdq punpckhqdq packsswb packssdw packuswb packusdw psllw pslld psllq psrlw psrld psrlq psraw psrad psllvd psllvq psrlvd psrlvq psravd permd permps permilps permilpd maskmovps maskmovpd pmaskmovd pmaskmovq fmadd132ps fmadd132pd fmadd132ss fmadd132sd fmadd213ps fmadd213pd fmadd213ss fmadd213sd fmadd231ps fmadd231pd fmadd231ss fmadd231sd fmsub132ps fmsub132pd fmsub132ss fmsub132sd fmsub213ps fmsub213pd fmsub213ss fmsub213sd fmsub231ps fmsub231pd fmsub231ss fmsub231sd fnmadd132ps fnmadd132pd fnmadd132ss fnmadd132sd fnmadd213ps fnmadd213pd fnmadd213ss fnmadd213sd fnmadd231ps fnmadd231pd fnmadd231ss fnmadd231sd fnmsub132ps fnmsub132pd fnmsub132ss fnmsub132sd fnmsub213ps fnmsub213pd fnmsub213ss fnmsub213sd fnmsub231ps fnmsub231pd fnmsub231ss fnmsub231sd";
+const V_UN: &str = "sqrtps sqrtpd movups movaps movdqu movdqa movq pabsb pabsw pabsd ptest cvtdq2ps cvtps2dq cvttps2dq cvtdq2pd cvtps2pd pmovsxbw pmovsxbd pmovsxbq pmovsxwd pmovsxwq pmovsxdq pmovzxbw pmovzxbd pmovzxbq pmovzxwd pmovzxwq pmovzxdq broadcastss broadcastsd pbroadcastb pbroadcastw pbroadcastd pbroadcastq cvtph2ps";
+const V_BIN_I: &str = "cmpps cmppd shufps shufpd blendps blendpd pblendw palignr insertps roundss roundsd pblendd perm2f128 perm2i128 insertf128 inserti128";
+const V_UN_I: &str = "pshufd pshuflw pshufhw roundps roundpd permq permpd permilps permilpd";
+const V_STORE: &str = "movups movaps movdqu movdqa movq movntps movntpd movntdq";
+const V_CVT_N: &str = "cvtpd2dq cvttpd2dq cvtpd2ps";
+const V_MOV_MSK: &str = "movmskps movmskpd pmovmskb";
+const V_BLEND_V: &str = "blendvps blendvpd pblendvb";
+const V_EXTRACT: &str = "extractf128 extracti128 cvtps2ph";
+const V_MASK_STORE: &str = "maskmovps maskmovpd pmaskmovd pmaskmovq";
+const V_GATHER: &str = "gatherdps gatherdpd gatherqps gatherqpd pgatherdd pgatherdq pgatherqd pgatherqq";
+const V_SHIFT_I: &str = "psllw pslld psllq psrlw psrld psrlq psraw psrad pslldq psrldq";
+const P_EXTR: &str = "pextrb pextrw pextrd pextrq extractps";
+const P_INSR: &str = "pinsrb pinsrw pinsrd pinsrq";
+const PREFETCH: &str = "nta t0 t1 t2";
+
+// Cases of the golden file, compared when the gate gives none (appended to t): the 2- or 3-byte
+// VEX prefix at each of its boundaries (R, X, B, W, map), VEX.L and vvvv, the legacy 0F 38 / 0F 3A
+// opcodes, RIP-relative operands with a trailing immediate, gathers, the BMI2 and `popcnt`
+// prefixes, feature records, and errors (one check wins over a later one).
+fn sample(t: &mut vec.Vec<u8>) {
+    sample_line(t, "vex_bin addps x0 x1 x2 => c5f058c2 f:3");
+    sample_line(t, "vex_bin addps y8 y1 y2 => c57458c2 f:3");
+    sample_line(t, "vex_bin addps x0 x1 x10 => c4c17058c2 f:3");
+    sample_line(t, "vex_bin addps x15 x15 x15 => c4410058ff f:3");
+    sample_line(t, "vex_bin addps x9 x11 m:rax:r9:1:0 => c42120580c08 f:3");
+    sample_line(t, "vex_bin addps x9 x11 m:r13:-:1:0 => c44120584d00 f:3");
+    sample_line(t, "vex_bin addps x1 x2 m:r9:r14:8:-8 => c48168584cf1f8 f:3");
+    sample_line(t, "vex_bin fmadd231pd x0 x1 x2 => c4e2f1b8c2 f:b");
+    sample_line(t, "vex_bin pshufb y3 y1 y2 => c4e27500da f:7");
+    sample_line(t, "vex_movd_x q x0 rax => c4e1f96ec0 f:3");
+    sample_line(t, "sse_bin pmulld x9 x2 => 66440f3840ca");
+    sample_line(t, "sse_bin pminsb x2 m:r12:-:1:0 => 66410f38381424");
+    sample_line(t, "sse_un pmovsxbw x2 m:rsp:r10:4:-128 => 66420f3820549480");
+    sample_line(t, "sse_pextr pextrq r12 x9 1 => 664d0f3a16cc01");
+    sample_line(t, "sse_shift_i psrldq x15 255 => 66410f73dfff");
+    sample_line(t, "vex_shift_i pslldq y9 y12 255 => c4c13573fcff f:7");
+    sample_line(t, "vex_un broadcastss y1 m:rax:-:1:0 => c4e27d1808 f:3");
+    sample_line(t, "vex_un broadcastss y0 x1 => c4e27d18c1 f:7");
+    sample_line(t, "vex_bin_i cmpps y1 y2 y3 31 => c5ecc2cb1f f:3");
+    sample_line(t, "vex_bin_i blendps x1 x2 rs:3:0 9 => c4e3690c0d0000000009 r:5:pc32:3:-5 f:3");
+    sample_line(t, "labels 2 ; bind L0 ; vex_bin_i blendps y1 y2 rl:0:0 9 ; nops 2 ; bind L1 => c4e36d0c0df6ffffff099090 f:3");
+    sample_line(t, "vex_blendv pblendvb y1 y2 y3 y15 => c4e36d4ccbf0 f:7");
+    sample_line(t, "vex_extract cvtps2ph m:r13:-:1:0 x1 1 => c4c3791d4d0001 f:23");
+    sample_line(t, "vex_maskstore pmaskmovq m:rsp:r10:4:-128 y15 y14 => c422858e749480 f:7");
+    sample_line(t, "vex_movmsk pmovmskb r9 y15 => c4417dd7cf f:7");
+    sample_line(t, "vex_pinsr pinsrw x9 x6 r8 1 => c44149c4c801 f:3");
+    sample_line(t, "vex_gather gatherqps x1 rax y2 4 0 x3 => c4e265930c90 f:7");
+    sample_line(t, "vex_gather gatherdpd y1 rax x2 4 0 y3 => c4e2e5920c90 f:7");
+    sample_line(t, "vex_gather pgatherqq y15 - y7 8 256 y0 => c462fd913cfd00010000 f:7");
+    sample_line(t, "popcnt w r10 m:r13:-:1:0 => 66f3450fb85500");
+    sample_line(t, "pext q rcx r15 rdx => c4e282f5ca f:10");
+    sample_line(t, "prefetch nta m:-:r9:8:16 => 420f1804cd10000000");
+    sample_line(t, "vzeroupper ; vzeroall ; sfence => c5f877c5fc770faef8 f:3");
+    sample_line(t, "vex_un cvtph2ps x1 x2 ; vex_bin fmadd231ps x1 x2 x3 => c4e27913cac4e269b8cb f:2b");
+    sample_line(t, "vexs ; sse_bin addps x1 x2 ; sse_un movups x3 m:rax:-:1:0 ; sse add f64 x4 x5 => 0f58ca0f1018c5db58e5 f:3");
+    sample_line(t, "sse_bin psllvd x1 m:rax:rsp:1:0 => !invalid operands: instruction has no legacy SSE encoding");
+    sample_line(t, "labels 2 ; bind L0 ; sse_bin movhlps x1 rl:9:0 ; nops 2 ; bind L1 => !invalid operands: operand must be a register");
+    sample_line(t, "vex_bin_i cmpps y1 y2 m:rax:rsp:1:0 32 => !immediate 32 does not fit 5 bits");
+    sample_line(t, "vex_bin fmadd132ss y1 y2 m:rax:rsp:1:0 => !invalid operands: instruction exists only at 128 bits");
+    sample_line(t, "vex_un_i permq x0 x1 3 => !invalid operands: instruction exists only at 256 bits");
+    sample_line(t, "vex_cvt_n cvtpd2ps x1 y2 128 => !invalid operands: register width does not match the instruction");
+    sample_line(t, "vex_gather gatherdps y1 rax y1 4 0 x3 => !invalid operands: gather needs distinct destination, index, and mask registers");
+    sample_line(t, "movnti w m:rax:-:1:0 rax => !invalid operands: movnti stores 32 or 64 bits");
+}
+
+fn sample_line(t: &mut vec.Vec<u8>, l: &str) {
+    bytes.push_str(t, l);
+    t.push(10);
+}
+
+fn ymm(p: &mut test_enc_scalar.Parse, i: usize) -> vex.Ymm {
+    return vex.Ymm.of_low(p.vec_num(i, 121));
+}
+
+// Token i names a `ymm`: a generic encoder takes the register type of its first register operand.
+fn wide(p: &test_enc_scalar.Parse, i: usize) -> bool {
+    let t = p.tok(i);
+    return t.b > t.a && p.s[t.a] == 121;
+}
+
+fn vreg(p: &mut test_enc_scalar.Parse, i: usize) -> vex.VReg {
+    if wide(p, i) { return vex.VReg.Y(ymm(p, i)); }
+    return vex.VReg.X(p.xmm(i));
+}
+
+fn vrm(p: &mut test_enc_scalar.Parse, i: usize) -> vex.VRm {
+    if p.is_mem(i) { return vex.VRm.M(p.mem(i)); }
+    return vex.VRm.R(vreg(p, i));
+}
+
+fn imm(p: &mut test_enc_scalar.Parse, i: usize) -> u8 {
+    return p.uint(i, 255) as% u8;
+}
+
+fn scale(p: &mut test_enc_scalar.Parse, i: usize) -> asm.Scale {
+    let k = p.int(i);
+    if k != 1 && k != 2 && k != 4 && k != 8 { p.bad = true; }
+    return match k {
+        1 => asm.Scale.S1,
+        2 => asm.Scale.S2,
+        4 => asm.Scale.S4,
+        8 => asm.Scale.S8,
+        _ => asm.Scale.S1,
+    };
+}
+
+fn vbin(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VBin {
+    let all = vex_ops.V_BIN_ALL;
+    return all[p.pick(i, V_BIN) as usize];
+}
+
+fn vun(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VUn {
+    let all = vex_ops.V_UN_ALL;
+    return all[p.pick(i, V_UN) as usize];
+}
+
+fn vbin_i(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VBinI {
+    let all = vex_ops.V_BIN_I_ALL;
+    return all[p.pick(i, V_BIN_I) as usize];
+}
+
+fn vun_i(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VUnI {
+    let all = vex_ops.V_UN_I_ALL;
+    return all[p.pick(i, V_UN_I) as usize];
+}
+
+fn vstore(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VStore {
+    let all = vex_ops.V_STORE_ALL;
+    return all[p.pick(i, V_STORE) as usize];
+}
+
+fn vcvt_n(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VCvtN {
+    let all = vex_ops.V_CVT_N_ALL;
+    return all[p.pick(i, V_CVT_N) as usize];
+}
+
+fn vmovmsk(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VMovMsk {
+    let all = vex_ops.V_MOV_MSK_ALL;
+    return all[p.pick(i, V_MOV_MSK) as usize];
+}
+
+fn vblendv(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VBlendV {
+    let all = vex_ops.V_BLEND_V_ALL;
+    return all[p.pick(i, V_BLEND_V) as usize];
+}
+
+fn vextract(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VExtract {
+    let all = vex_ops.V_EXTRACT_ALL;
+    return all[p.pick(i, V_EXTRACT) as usize];
+}
+
+fn vmaskstore(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VMaskStore {
+    let all = vex_ops.V_MASK_STORE_ALL;
+    return all[p.pick(i, V_MASK_STORE) as usize];
+}
+
+fn vgather(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VGather {
+    let all = vex_ops.V_GATHER_ALL;
+    return all[p.pick(i, V_GATHER) as usize];
+}
+
+fn vshift_i(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.VShiftI {
+    let all = vex_ops.V_SHIFT_I_ALL;
+    return all[p.pick(i, V_SHIFT_I) as usize];
+}
+
+fn pextr(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.PExtr {
+    let all = vex_ops.P_EXTR_ALL;
+    return all[p.pick(i, P_EXTR) as usize];
+}
+
+fn pinsr(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.PInsr {
+    let all = vex_ops.P_INSR_ALL;
+    return all[p.pick(i, P_INSR) as usize];
+}
+
+fn prefetch(p: &mut test_enc_scalar.Parse, i: usize) -> vex_ops.Prefetch {
+    return match p.pick(i, PREFETCH) {
+        0 => vex_ops.Prefetch.Nta,
+        1 => vex_ops.Prefetch.T0,
+        2 => vex_ops.Prefetch.T1,
+        _ => vex_ops.Prefetch.T2,
+    };
+}
+
+fn vlen(p: &mut test_enc_scalar.Parse, i: usize) -> vex.VLen {
+    return if p.pick(i, "128 256") == 0 then vex.VLen.X128 else vex.VLen.X256;
+}
+
+fn base(p: &mut test_enc_scalar.Parse, i: usize) -> Option<asm.Gpr> {
+    if p.is(i, "-") { return Option.None; }
+    return Option.Some(p.gpr(i));
+}
+
+fn disp(p: &mut test_enc_scalar.Parse, i: usize) -> i32 {
+    let d = p.int(i);
+    if d < -0x8000_0000 || d > 0x7fff_ffff { p.bad = true; }
+    return d as% i32;
+}
+
+// The packed-vector steps.
+struct VexSteps {}
+
+impl test_enc_scalar.Steps for VexSteps {
+    fn step(&self, a: &mut asm.Asm, p: &mut test_enc_scalar.Parse) -> Option<Result<(), asm.EncError>> {
+        if p.is(0, "sse_bin") { return Option.Some(a.sse_bin(vbin(p, 1), p.xmm(2), p.xrm(3))); }
+        if p.is(0, "sse_un") { return Option.Some(a.sse_un(vun(p, 1), p.xmm(2), p.xrm(3))); }
+        if p.is(0, "sse_bin_i") { return Option.Some(a.sse_bin_i(vbin_i(p, 1), p.xmm(2), p.xrm(3), imm(p, 4))); }
+        if p.is(0, "sse_un_i") { return Option.Some(a.sse_un_i(vun_i(p, 1), p.xmm(2), p.xrm(3), imm(p, 4))); }
+        if p.is(0, "sse_store") { return Option.Some(a.sse_store(vstore(p, 1), p.mem(2), p.xmm(3))); }
+        if p.is(0, "sse_cvt_n") { return Option.Some(a.sse_cvt_n(vcvt_n(p, 1), p.xmm(2), p.xrm(3))); }
+        if p.is(0, "sse_movmsk") {
+            a.sse_movmsk(vmovmsk(p, 1), p.gpr(2), p.xmm(3));
+            return Option.Some(Result.Ok(()));
+        }
+        if p.is(0, "sse_blendv") { return Option.Some(a.sse_blendv(vblendv(p, 1), p.xmm(2), p.xrm(3))); }
+        if p.is(0, "sse_shift_i") {
+            a.sse_shift_i(vshift_i(p, 1), p.xmm(2), imm(p, 3));
+            return Option.Some(Result.Ok(()));
+        }
+        if p.is(0, "sse_movd_x") { return Option.Some(a.sse_movd_x(p.size(1), p.xmm(2), p.rm(3))); }
+        if p.is(0, "sse_movd_r") { return Option.Some(a.sse_movd_r(p.size(1), p.rm(2), p.xmm(3))); }
+        if p.is(0, "sse_pextr") { return Option.Some(a.sse_pextr(pextr(p, 1), p.rm(2), p.xmm(3), imm(p, 4))); }
+        if p.is(0, "sse_pinsr") { return Option.Some(a.sse_pinsr(pinsr(p, 1), p.xmm(2), p.rm(3), imm(p, 4))); }
+        if p.is(0, "prefetch") { return Option.Some(a.prefetch(prefetch(p, 1), p.mem(2))); }
+        if p.is(0, "movnti") { return Option.Some(a.movnti(p.size(1), p.mem(2), p.gpr(3))); }
+        if p.is(0, "sfence") {
+            a.sfence();
+            return Option.Some(Result.Ok(()));
+        }
+        if p.is(0, "popcnt") { return Option.Some(a.popcnt(p.size(1), p.gpr(2), p.rm(3))); }
+        if p.is(0, "vex_bin") {
+            let o = vbin(p, 1);
+            if wide(p, 2) { return Option.Some(a.vex_bin(o, ymm(p, 2), ymm(p, 3), vrm(p, 4))); }
+            return Option.Some(a.vex_bin(o, p.xmm(2), p.xmm(3), vrm(p, 4)));
+        }
+        if p.is(0, "vex_un") {
+            let o = vun(p, 1);
+            if wide(p, 2) { return Option.Some(a.vex_un(o, ymm(p, 2), vrm(p, 3))); }
+            return Option.Some(a.vex_un(o, p.xmm(2), vrm(p, 3)));
+        }
+        if p.is(0, "vex_bin_i") {
+            let o = vbin_i(p, 1);
+            if wide(p, 2) { return Option.Some(a.vex_bin_i(o, ymm(p, 2), ymm(p, 3), vrm(p, 4), imm(p, 5))); }
+            return Option.Some(a.vex_bin_i(o, p.xmm(2), p.xmm(3), vrm(p, 4), imm(p, 5)));
+        }
+        if p.is(0, "vex_un_i") {
+            let o = vun_i(p, 1);
+            if wide(p, 2) { return Option.Some(a.vex_un_i(o, ymm(p, 2), vrm(p, 3), imm(p, 4))); }
+            return Option.Some(a.vex_un_i(o, p.xmm(2), vrm(p, 3), imm(p, 4)));
+        }
+        if p.is(0, "vex_store") {
+            let o = vstore(p, 1);
+            if wide(p, 3) { return Option.Some(a.vex_store(o, p.mem(2), ymm(p, 3))); }
+            return Option.Some(a.vex_store(o, p.mem(2), p.xmm(3)));
+        }
+        if p.is(0, "vex_cvt_n") { return Option.Some(a.vex_cvt_n(vcvt_n(p, 1), p.xmm(2), vrm(p, 3), vlen(p, 4))); }
+        if p.is(0, "vex_movmsk") {
+            let o = vmovmsk(p, 1);
+            if wide(p, 3) { a.vex_movmsk(o, p.gpr(2), ymm(p, 3)); } else { a.vex_movmsk(o, p.gpr(2), p.xmm(3)); }
+            return Option.Some(Result.Ok(()));
+        }
+        if p.is(0, "vex_blendv") {
+            let o = vblendv(p, 1);
+            if wide(p, 2) { return Option.Some(a.vex_blendv(o, ymm(p, 2), ymm(p, 3), vrm(p, 4), ymm(p, 5))); }
+            return Option.Some(a.vex_blendv(o, p.xmm(2), p.xmm(3), vrm(p, 4), p.xmm(5)));
+        }
+        if p.is(0, "vex_shift_i") {
+            let o = vshift_i(p, 1);
+            if wide(p, 2) { return Option.Some(a.vex_shift_i(o, ymm(p, 2), ymm(p, 3), imm(p, 4))); }
+            return Option.Some(a.vex_shift_i(o, p.xmm(2), p.xmm(3), imm(p, 4)));
+        }
+        if p.is(0, "vex_movd_x") { return Option.Some(a.vex_movd_x(p.size(1), p.xmm(2), p.rm(3))); }
+        if p.is(0, "vex_movd_r") { return Option.Some(a.vex_movd_r(p.size(1), p.rm(2), p.xmm(3))); }
+        if p.is(0, "vex_extract") {
+            let o = vextract(p, 1);
+            if wide(p, 3) { return Option.Some(a.vex_extract(o, p.xrm(2), ymm(p, 3), imm(p, 4))); }
+            return Option.Some(a.vex_extract(o, p.xrm(2), p.xmm(3), imm(p, 4)));
+        }
+        if p.is(0, "vex_maskstore") {
+            let o = vmaskstore(p, 1);
+            if wide(p, 3) { return Option.Some(a.vex_maskstore(o, p.mem(2), ymm(p, 3), ymm(p, 4))); }
+            return Option.Some(a.vex_maskstore(o, p.mem(2), p.xmm(3), p.xmm(4)));
+        }
+        if p.is(0, "vex_pextr") { return Option.Some(a.vex_pextr(pextr(p, 1), p.rm(2), p.xmm(3), imm(p, 4))); }
+        if p.is(0, "vex_pinsr") { return Option.Some(a.vex_pinsr(pinsr(p, 1), p.xmm(2), p.xmm(3), p.rm(4), imm(p, 5))); }
+        if p.is(0, "vex_gather") { return Option.Some(a.vex_gather(vgather(p, 1), vreg(p, 2), base(p, 3), vreg(p, 4), scale(p, 5), disp(p, 6), vreg(p, 7))); }
+        if p.is(0, "vzeroupper") {
+            a.vzeroupper();
+            return Option.Some(Result.Ok(()));
+        }
+        if p.is(0, "vzeroall") {
+            a.vzeroall();
+            return Option.Some(Result.Ok(()));
+        }
+        if p.is(0, "pext") { return Option.Some(a.pext(p.size(1), p.gpr(2), p.gpr(3), p.rm(4))); }
+        if p.is(0, "pdep") { return Option.Some(a.pdep(p.size(1), p.gpr(2), p.gpr(3), p.rm(4))); }
+        if p.is(0, "bzhi") { return Option.Some(a.bzhi(p.size(1), p.gpr(2), p.rm(3), p.gpr(4))); }
+        return Option.None;
+    }
+}
+
+test fn golden() {
+    let mut text = vec.Vec::<u8>.new();
+    sample(&mut text);
+    test_enc_scalar.play(&VexSteps.{}, "STAVE_X64VEX_GOLD", "STAVE_X64VEX_OUT", text);
+}
+
+fn rejected(r: Result<(), asm.EncError>) -> u32 {
+    return if r.is_err() then 1u32 else 0u32;
+}
+
+// The number of memory-operand encoders that reject m (each must write nothing).
+fn rejections(a: &mut asm.Asm, m: asm.Mem) -> u32 {
+    let (x1, x2) = (asm.Xmm.of_low(1), asm.Xmm.of_low(10));
+    let (y1, y2) = (vex.Ymm.of_low(1), vex.Ymm.of_low(10));
+    let vm = vex.VRm.M(m);
+    let mut n: u32 = 0;
+    n = n + rejected(a.sse_bin(vex_ops.VBin.Pmulld, x1, asm.XRm.M(m)));
+    n = n + rejected(a.sse_un(vex_ops.VUn.Pmovzxbw, x1, asm.XRm.M(m)));
+    n = n + rejected(a.sse_bin_i(vex_ops.VBinI.Palignr, x1, asm.XRm.M(m), 3));
+    n = n + rejected(a.sse_un_i(vex_ops.VUnI.Pshufd, x1, asm.XRm.M(m), 3));
+    n = n + rejected(a.sse_store(vex_ops.VStore.Movdqu, m, x2));
+    n = n + rejected(a.sse_cvt_n(vex_ops.VCvtN.Cvtpd2ps, x1, asm.XRm.M(m)));
+    n = n + rejected(a.sse_blendv(vex_ops.VBlendV.Pblendvb, x1, asm.XRm.M(m)));
+    n = n + rejected(a.sse_movd_x(asm.Size.Q, x1, asm.Rm.M(m)));
+    n = n + rejected(a.sse_movd_r(asm.Size.D, asm.Rm.M(m), x2));
+    n = n + rejected(a.sse_pextr(vex_ops.PExtr.Pextrq, asm.Rm.M(m), x1, 1));
+    n = n + rejected(a.sse_pinsr(vex_ops.PInsr.Pinsrw, x1, asm.Rm.M(m), 1));
+    n = n + rejected(a.prefetch(vex_ops.Prefetch.T0, m));
+    n = n + rejected(a.movnti(asm.Size.Q, m, asm.R9));
+    n = n + rejected(a.popcnt(asm.Size.W, asm.RAX, asm.Rm.M(m)));
+    n = n + rejected(a.vex_bin(vex_ops.VBin.Addps, x1, x2, vm));
+    n = n + rejected(a.vex_bin(vex_ops.VBin.Fmadd231pd, y1, y2, vm));
+    n = n + rejected(a.vex_un(vex_ops.VUn.Broadcastss, y1, vm));
+    n = n + rejected(a.vex_bin_i(vex_ops.VBinI.Blendps, y1, y2, vm, 3));
+    n = n + rejected(a.vex_un_i(vex_ops.VUnI.Permq, y1, vm, 3));
+    n = n + rejected(a.vex_store(vex_ops.VStore.Movups, m, y2));
+    n = n + rejected(a.vex_cvt_n(vex_ops.VCvtN.Cvtpd2dq, x1, vm, vex.VLen.X256));
+    n = n + rejected(a.vex_blendv(vex_ops.VBlendV.Blendvps, y1, y2, vm, y1));
+    n = n + rejected(a.vex_movd_x(asm.Size.Q, x1, asm.Rm.M(m)));
+    n = n + rejected(a.vex_movd_r(asm.Size.D, asm.Rm.M(m), x2));
+    n = n + rejected(a.vex_extract(vex_ops.VExtract.Extracti128, asm.XRm.M(m), y2, 1));
+    n = n + rejected(a.vex_maskstore(vex_ops.VMaskStore.Pmaskmovq, m, y1, y2));
+    n = n + rejected(a.vex_pextr(vex_ops.PExtr.Extractps, asm.Rm.M(m), x2, 1));
+    n = n + rejected(a.vex_pinsr(vex_ops.PInsr.Pinsrb, x1, x2, asm.Rm.M(m), 1));
+    n = n + rejected(a.pext(asm.Size.Q, asm.RAX, asm.R12, asm.Rm.M(m)));
+    n = n + rejected(a.pdep(asm.Size.D, asm.RAX, asm.R12, asm.Rm.M(m)));
+    n = n + rejected(a.bzhi(asm.Size.Q, asm.R8, asm.Rm.M(m), asm.RCX));
+    return n;
+}
+
+test fn rejected_forms_write_nothing() {
+    let mut a = asm.Asm.new();
+    let mut other = asm.Asm.new();
+    let l = other.new_label();
+    let by_index = rejections(&mut a, asm.Mem.index(asm.RAX, asm.RSP, asm.Scale.S1, 8));
+    let by_label = rejections(&mut a, asm.Mem.rip_label(l, 0));
+    // operand faults with a memory operand that would write a relocation
+    let m = asm.Mem.rip_sym(3, 0);
+    let vm = vex.VRm.M(m);
+    let x1 = asm.Xmm.of_low(1);
+    let y1 = vex.Ymm.of_low(1);
+    let mut by_operand: u32 = 0;
+    by_operand = by_operand + rejected(a.sse_bin(vex_ops.VBin.Psllvd, x1, asm.XRm.M(m)));
+    by_operand = by_operand + rejected(a.sse_bin(vex_ops.VBin.Movhlps, x1, asm.XRm.M(m)));
+    by_operand = by_operand + rejected(a.sse_bin_i(vex_ops.VBinI.Cmppd, x1, asm.XRm.M(m), 8));
+    by_operand = by_operand + rejected(a.vex_bin_i(vex_ops.VBinI.Cmppd, y1, y1, vm, 32));
+    by_operand = by_operand + rejected(a.vex_bin(vex_ops.VBin.Maskmovps, x1, x1, vex.VRm.R(vex.VReg.X(x1))));
+    by_operand = by_operand + rejected(a.vex_un(vex_ops.VUn.Broadcastsd, x1, vm));
+    by_operand = by_operand + rejected(a.vex_store(vex_ops.VStore.Movq, m, y1));
+    by_operand = by_operand + rejected(a.vex_extract(vex_ops.VExtract.Extractf128, asm.XRm.M(m), x1, 0));
+    by_operand = by_operand + rejected(a.sse_movd_x(asm.Size.W, x1, asm.Rm.M(m)));
+    by_operand = by_operand + rejected(a.vex_movd_r(asm.Size.B, asm.Rm.M(m), x1));
+    by_operand = by_operand + rejected(a.movnti(asm.Size.W, m, asm.RAX));
+    by_operand = by_operand + rejected(a.popcnt(asm.Size.B, asm.RAX, asm.Rm.M(m)));
+    by_operand = by_operand + rejected(a.bzhi(asm.Size.W, asm.RAX, asm.Rm.M(m), asm.RCX));
+    let (g1, g2) = (vex.VReg.X(x1), vex.VReg.Y(vex.Ymm.of_low(2)));
+    by_operand = by_operand + rejected(a.vex_gather(vex_ops.VGather.Gatherdps, g1, Option.Some(asm.RAX), g1, asm.Scale.S4, 0, g2));
+    by_operand = by_operand + rejected(a.vex_gather(vex_ops.VGather.Gatherdps, g1, Option.Some(asm.RAX), g2, asm.Scale.S4, 0, vex.VReg.X(asm.Xmm.of_low(3))));
+    debug.assert(by_index == 31 && by_label == 31 && by_operand == 15, "every form rejects");
+    debug.assert(a.offset() == 0 && a.relocs().len() == 0, "a rejected instruction writes nothing");
+}
+
+// The predicate names are the immediates `cmpps` / `cmppd` encode.
+test fn compare_predicates_are_their_immediates() {
+    let p = [vex_ops.CMP_EQ, vex_ops.CMP_LT, vex_ops.CMP_LE, vex_ops.CMP_UNORD, vex_ops.CMP_NEQ, vex_ops.CMP_NLT, vex_ops.CMP_NLE, vex_ops.CMP_ORD];
+    for i in 0..8usize {
+        debug.assert(p[i] as usize == i, "predicate value");
+    }
+}
+
+// A VEX form whose operands fail the table checks records no feature; one whose memory operand
+// fails later (an `rsp` index) has recorded its feature already.
+test fn rejected_vex_forms_record_features() {
+    let bad = vex.VRm.M(asm.Mem.index(asm.RAX, asm.RSP, asm.Scale.S1, 8));
+    let mut a = asm.Asm.new();
+    let r = a.vex_bin(vex_ops.VBin.Fmadd132ss, vex.Ymm.of_low(1), vex.Ymm.of_low(2), bad);
+    debug.assert(r.is_err() && a.features() == 0, "a table check rejects before the feature");
+    let mut b = asm.Asm.new();
+    let x1 = asm.Xmm.of_low(1);
+    let r2 = b.vex_bin(vex_ops.VBin.Fmadd231pd, x1, x1, bad);
+    debug.assert(r2.is_err() && b.features() == 0xb && b.offset() == 0, "the memory operand rejects after the feature");
+}
+
+test fn feature_bits_match_the_feature_table() {
+    debug.assert(features.index(mem.str_bytes("avx2")) as usize == vex_ops.F_AVX2, "F_AVX2");
+    debug.assert(features.index(mem.str_bytes("fma")) as usize == vex_ops.F_FMA, "F_FMA");
+    debug.assert(features.index(mem.str_bytes("bmi2")) as usize == vex_ops.F_BMI2, "F_BMI2");
+    debug.assert(features.index(mem.str_bytes("f16c")) as usize == vex_ops.F_F16C, "F_F16C");
+}

@@ -1,0 +1,325 @@
+// Tests of the EVEX and mask-register encoders against stage0's golden bytes. A case line (written
+// by stage0's ignored test `write_evex_goldens`, crates/stave-codegen-x64/tests/enc_gold_evex.rs,
+// whose head comment defines the words) has the form of the scalar cases (test_enc_scalar.stv,
+// whose player `sc.play` replays them with the steps of `EvexSteps` added): `STEPS => RESULT`. A
+// step `try STEP` runs STEP and goes on after its error, so what a rejected instruction leaves
+// behind is compared too. `golden` reads the file STAVE_X64EVEX_GOLD names (the gate
+// tools/ci-step/be-gate/x64evex.sh makes it), else the cases of `sample`; with STAVE_X64EVEX_OUT
+// it writes a report there in the scalar gate's format.
+import asm;
+import evex;
+import ir.bytes;
+import ir.features;
+import std.debug;
+import std.mem;
+import std.vec;
+import test_enc_scalar as sc;
+
+// The names of `evex.EOP_ALL`, in its order.
+const EOPS: &str = "Movdqu8 Movdqu16 Movdqu32 Movdqu64 Movdqa32 Movdqa64 Movdqu8St Movdqu16St Movdqu32St Movdqu64St Movdqa32St Movdqa64St Movaps Movapd Movshdup Addps Addpd Mulps Mulpd Subps Subpd Minps Minpd Divps Divpd Maxps Maxpd Sqrtps Sqrtpd Andps Andpd Andnps Andnpd Orps Orpd Xorps Xorpd Rndscaleps Rndscalepd Fmadd213ps Fmadd213pd Cmpps Cmppd Pternlogd Pternlogq Paddb Paddw Paddd Paddq Psubb Psubw Psubd Psubq Pmullw Pmulld Pmullq Pabsb Pabsw Pabsd Pabsq Paddsb Paddsw Paddusb Paddusw Psubsb Psubsw Psubusb Psubusw Pminsb Pminsw Pminsd Pminsq Pminub Pminuw Pminud Pminuq Pmaxsb Pmaxsw Pmaxsd Pmaxsq Pmaxub Pmaxuw Pmaxud Pmaxuq Psadbw Pmaddwd Pandd Pandq Pandnd Pandnq Pord Porq Pxord Pxorq PsllwX PslldX PsllqX PsrlwX PsrldX PsrlqX PsrawX PsradX PsraqX Psllvw Psllvd Psllvq Psrlvw Psrlvd Psrlvq Psravw Psravd Psravq Pcmpeqb Pcmpeqw Pcmpeqd Pcmpeqq Pcmpgtb Pcmpgtw Pcmpgtd Pcmpgtq Pcmpb Pcmpw Pcmpd Pcmpq Pcmpub Pcmpuw Pcmpud Pcmpuq Ptestmb Ptestmw Ptestmd Ptestmq Pblendmb Pblendmw Pblendmd Pblendmq Pshufb Shufi64x2 Alignq Permi2w Permi2d Permi2q Pmulhw Pmulhuw Pmuldq Pmuludq Pmaddubsw Packuswb Plzcntd Plzcntq Pcompressd Pcompressq Pexpandd Pexpandq MovntpsSt MovntpdSt MovntdqSt Pmovm2b Pmovm2w Pmovm2d Pmovm2q Pmovb2m Pmovw2m Pmovd2m Pmovq2m Pbroadcastb Pbroadcastw Pbroadcastd Pbroadcastq PbroadcastbR PbroadcastwR PbroadcastdR PbroadcastqR Broadcastss Broadcastsd Pmovsxbw Pmovsxbd Pmovsxbq Pmovsxwd Pmovsxwq Pmovsxdq Pmovzxbw Pmovzxbd Pmovzxbq Pmovzxwd Pmovzxwq Pmovzxdq Pmovwb Pmovswb Pmovuswb Pmovdb Pmovsdb Pmovusdb Pmovdw Pmovsdw Pmovusdw Pmovqb Pmovsqb Pmovusqb Pmovqw Pmovsqw Pmovusqw Pmovqd Pmovsqd Pmovusqd Cvtdq2ps Cvtqq2ps Cvtudq2ps Cvtuqq2ps Cvtdq2pd Cvtqq2pd Cvtudq2pd Cvtuqq2pd Cvtps2pd Cvtpd2ps Cvttps2dq Cvttpd2dq Cvttps2udq Cvttpd2udq Cvttps2qq Cvttpd2qq Cvttps2uqq Cvttpd2uqq Packsswb Packssdw Permt2w Permt2d Permq Punpcklwd Punpckldq Punpcklqdq Pshufd Extracti64x4 Extractf64x4 Extracti32x4 Extractf32x4 Inserti64x4 Insertf64x4 Inserti32x4 Insertf32x4";
+const SHIFTS: &str = "Psllw Pslld Psllq Psrlw Psrld Psrlq Psraw Psrad Psraq Pslldq Psrldq";
+const VSIBS: &str = "Pgatherdd Pgatherdq Pgatherqd Pgatherqq Pscatterdd Pscatterdq Pscatterqd Pscatterqq";
+const KBINS: &str = "and andn or xnor xor";
+const KSIZES: &str = "b w d q";
+const VLS: &str = "128 256 512";
+
+// Cases of the golden file, compared when the gate gives none (appended to t).
+fn sample(t: &mut vec.Vec<u8>) {
+    sample_line(t, "evex Paddd 512 1 9 m:rax:-:1:8128 k0 m - => 62f13548fe487f f:6f");
+    sample_line(t, "evex Paddd 512 1 9 m:rax:-:1:8129 k0 m - => 62f13548fe88c11f0000 f:6f");
+    sample_line(t, "evex Paddd 512 1 9 m:rax:-:1:-8192 k0 m - => 62f13548fe4880 f:6f");
+    sample_line(t, "evex Pmovsxbq 128 1 9 m:rax:-:1:254 k0 m - => 62f2350822487f f:16f");
+    sample_line(t, "evex Pmovsxbq 128 1 9 m:rax:-:1:256 k0 m - => 62f23508228800010000 f:16f");
+    sample_line(t, "evex Pbroadcastb 128 1 9 m:rax:-:1:-129 k0 m - => 62f2350878887fffffff f:1ef");
+    sample_line(t, "evex Paddd 512 1 2 3 k0 z - => !invalid operands: zeroing without a write mask");
+    sample_line(t, "evex Paddd 512 1 2 3 k7 z - => 62f16dcffecb f:6f");
+    sample_line(t, "evex Paddd 512 16 2 3 k0 z - => !invalid operands: EVEX register above 15");
+    sample_line(t, "labels 2 ; bind L0 ; evex Paddd 512 1 2 rl:9:0 k0 z - ; nops 2 ; bind L1 => !invalid operands: zeroing without a write mask");
+    sample_line(t, "labels 2 ; bind L0 ; evex Paddd 512 7 15 rl:0:64 k0 m 90 ; nops 2 ; bind L1 => 62f10548fe3d350000005a9090 f:6f");
+    sample_line(t, "evex Extracti64x4 512 10 0 m:r13:-:1:0 k0 m - => 6253fd483b5500 f:6f");
+    sample_line(t, "evex Movdqu8St 256 10 0 m:rsp:-:1:0 k0 m - => 62717f287f1424 f:1ef");
+    sample_line(t, "evex Pcompressq 128 10 0 m:-:r9:8:8 k0 m - => 6232fd088b14cd08000000 f:16f");
+    sample_line(t, "evex Plzcntd 128 8 8 8 k7 z 200 => 62523d8f44c0c8 f:56f");
+    sample_line(t, "evex Movdqu8 128 0 5 10 k0 m - => 62d157086fc2 f:1ef");
+    sample_line(t, "evex Inserti32x4 512 9 6 3 k0 m - => 62734d4838cb f:6f");
+    sample_line(t, "evex Paddd 512 1 2 28 k0 m - => !invalid operands: EVEX register above 15");
+    sample_line(t, "evex_shift_i Psraq 512 3 31 7 k0 z => !invalid operands: EVEX register above 15");
+    sample_line(t, "evex_shift_i Pslldq 128 9 2 1 k0 z => 62f1358873fa01 f:1ef");
+    sample_line(t, "labels 2 ; bind L0 ; evex_shift_i Psrlw 256 6 rl:1:32 3 k2 z ; nops 2 ; bind L1 => 62f14daa711522000000039090 f:1ef");
+    sample_line(t, "evex_vsib Pgatherqq 512 x7 r9 x7 1 0 k0 => !invalid operands: a gather or scatter needs a mask register other than k0");
+    sample_line(t, "evex_vsib Pgatherdq 256 x9 rax x9 4 64 k1 => !invalid operands: a gather's data and index registers must differ");
+    sample_line(t, "evex_vsib Pscatterqd 128 x3 r13 x4 2 0 k3 => 62d27d0ba15c6500 f:16f");
+    sample_line(t, "evex_vsib Pgatherdd 512 x1 rbp x2 8 0 k2 => 62f27d4a904cd500 f:6f");
+    sample_line(t, "kmov_kg q k3 r12 => c4c1fb92dc f:ef");
+    sample_line(t, "kmov_gk b r9 k7 => c57993cf f:26f");
+    sample_line(t, "kshift r d k1 k2 255 => c4e37931caff f:ef");
+    sample_line(t, "kbin xnor b k7 k0 k6 => c5fd46fe f:26f");
+    sample_line(t, "kmov_km w k2 m:r12:-:1:-129 => c4c1789094247fffffff f:6f");
+    sample_line(t, "labels 2 ; bind L0 ; kmov_mk d rl:0:0 k5 ; nops 2 ; bind L1 => c4e1f9912df7ffffff9090 f:ef");
+    sample_line(t, "labels 1 ; try kmov_km q k1 m:rax:rsp:1:0 => - f:ef");
+    sample_line(t, "labels 1 ; try evex Pabsb 128 1 2 m:rax:rsp:8:64 k1 m 9 ; evex Pabsb 128 1 2 3 k0 m - => 62f26d081ccb f:1ef");
+    sample_line(t, "evex Paddd 512 1 2 3 k0 m - ; evex Paddb 256 1 2 3 k0 m - ; kmov_kk b k1 k2 => 62f16d48fecb62f16d28fccbc5f990ca f:3ef");
+}
+
+fn sample_line(t: &mut vec.Vec<u8>, l: &str) {
+    bytes.push_str(t, l);
+    t.push(10);
+}
+
+// ---- operands ----
+
+fn arity(p: &mut sc.Parse, n: usize) {
+    if p.toks.len() != n { p.bad = true; }
+}
+
+fn eop(p: &mut sc.Parse, i: usize) -> evex.EOp {
+    return evex.EOP_ALL[p.pick(i, EOPS) as usize];
+}
+
+fn shift(p: &mut sc.Parse, i: usize) -> evex.EShiftI {
+    return evex.ESHIFTI_ALL[p.pick(i, SHIFTS) as usize];
+}
+
+fn vsib(p: &mut sc.Parse, i: usize) -> evex.EVsib {
+    return evex.EVSIB_ALL[p.pick(i, VSIBS) as usize];
+}
+
+fn kbin(p: &mut sc.Parse, i: usize) -> evex.KBin {
+    return evex.KBIN_ALL[p.pick(i, KBINS) as usize];
+}
+
+fn ksize(p: &mut sc.Parse, i: usize) -> evex.KSize {
+    return evex.KSIZE_ALL[p.pick(i, KSIZES) as usize];
+}
+
+fn vl(p: &mut sc.Parse, i: usize) -> evex.EVL {
+    return match p.pick(i, VLS) {
+        0 => evex.EVL.L128,
+        1 => evex.EVL.L256,
+        _ => evex.EVL.L512,
+    };
+}
+
+fn scale(p: &mut sc.Parse, i: usize) -> asm.Scale {
+    return match p.pick(i, "1 2 4 8") {
+        0 => asm.Scale.S1,
+        1 => asm.Scale.S2,
+        2 => asm.Scale.S4,
+        _ => asm.Scale.S8,
+    };
+}
+
+// A register number or immediate byte.
+fn byte(p: &mut sc.Parse, i: usize) -> u8 {
+    return p.uint(i, 255) as% u8;
+}
+
+// `k0`..`k7`.
+fn kreg(p: &mut sc.Parse, i: usize) -> evex.KReg {
+    let t = p.tok(i);
+    if t.b - t.a != 2 || p.s[t.a] != 107 || p.s[t.a + 1] < 48 || p.s[t.a + 1] > 55 {
+        p.bad = true;
+        return evex.KReg.of_low(0);
+    }
+    return evex.KReg.of_low(p.s[t.a + 1] - 48);
+}
+
+// `z` zeroing, `m` merging.
+fn zero(p: &mut sc.Parse, i: usize) -> bool {
+    return p.pick(i, "m z") == 1;
+}
+
+// `-` none, else a byte.
+fn imm(p: &mut sc.Parse, i: usize) -> Option<u8> {
+    if p.is(i, "-") { return Option.None; }
+    return Option.Some(byte(p, i));
+}
+
+fn erm(p: &mut sc.Parse, i: usize) -> evex.ERm {
+    if p.is_mem(i) { return evex.ERm.M(p.mem(i)); }
+    return evex.ERm.R(byte(p, i));
+}
+
+// The EVEX and mask-register steps of a case, for the scalar player (`sc.play`).
+struct EvexSteps {}
+
+impl sc.Steps for EvexSteps {
+    fn step(&self, a: &mut asm.Asm, p: &mut sc.Parse) -> Option<Result<(), asm.EncError>> {
+        return step(a, p);
+    }
+}
+
+// One EVEX or mask-register step of a case on `a`, or `try STEP` (STEP, its error dropped);
+// `Option.None` for a step that is none of them.
+fn step(a: &mut asm.Asm, p: &mut sc.Parse) -> Option<Result<(), asm.EncError>> {
+    if p.is(0, "try") {
+        let s = p.s;
+        let n = p.toks.len();
+        if n < 2 {
+            p.bad = true;
+            return Option.Some(Result.Ok(()));
+        }
+        let (lo, hi) = (p.tok(1).a, p.tok(n - 1).b);
+        sc.split(s, lo, hi, 32, &mut p.toks);
+        match word(a, p) {
+            Option.Some(_) => {}
+            Option.None => { p.bad = true; }
+        }
+        return Option.Some(Result.Ok(()));
+    }
+    return word(a, p);
+}
+
+// One EVEX or mask-register step; `Option.None` for a step that is none of them.
+fn word(a: &mut asm.Asm, p: &mut sc.Parse) -> Option<Result<(), asm.EncError>> {
+    if p.is(0, "evex") {
+        arity(p, 9);
+        let mut e = evex.Ev.new(eop(p, 1), vl(p, 2), byte(p, 3), byte(p, 4), erm(p, 5)).mask(kreg(p, 6), zero(p, 7));
+        match imm(p, 8) {
+            Option.Some(i) => { e = e.imm(i); }
+            Option.None => {}
+        }
+        return Option.Some(a.evex(e));
+    }
+    if p.is(0, "evex_shift_i") {
+        arity(p, 8);
+        return Option.Some(a.evex_shift_i(shift(p, 1), vl(p, 2), byte(p, 3), erm(p, 4), byte(p, 5), kreg(p, 6), zero(p, 7)));
+    }
+    if p.is(0, "evex_vsib") {
+        arity(p, 9);
+        let d = p.int(7);
+        if d < -0x8000_0000 || d > 0x7fff_ffff { p.bad = true; }
+        return Option.Some(a.evex_vsib(vsib(p, 1), vl(p, 2), p.xmm(3), p.gpr(4), p.xmm(5), scale(p, 6), d as% i32, kreg(p, 8)));
+    }
+    if p.is(0, "kmov_km") {
+        arity(p, 4);
+        return Option.Some(a.kmov_km(ksize(p, 1), kreg(p, 2), p.mem(3)));
+    }
+    if p.is(0, "kmov_mk") {
+        arity(p, 4);
+        return Option.Some(a.kmov_mk(ksize(p, 1), p.mem(2), kreg(p, 3)));
+    }
+    if k_step(a, p) { return Option.Some(Result.Ok(())); }
+    return Option.None;
+}
+
+// The steps that cannot fail (the mask-register instructions, the helpers as one raw byte, as in
+// enc_gold_evex.rs); false for a step that is none of them.
+fn k_step(a: &mut asm.Asm, p: &mut sc.Parse) -> bool {
+    if p.is(0, "kmov_kk") {
+        arity(p, 4);
+        a.kmov_kk(ksize(p, 1), kreg(p, 2), kreg(p, 3));
+    } else if p.is(0, "kmov_kg") {
+        arity(p, 4);
+        a.kmov_kg(ksize(p, 1), kreg(p, 2), p.gpr(3));
+    } else if p.is(0, "kmov_gk") {
+        arity(p, 4);
+        a.kmov_gk(ksize(p, 1), p.gpr(2), kreg(p, 3));
+    } else if p.is(0, "kbin") {
+        arity(p, 6);
+        a.kbin(kbin(p, 1), ksize(p, 2), kreg(p, 3), kreg(p, 4), kreg(p, 5));
+    } else if p.is(0, "knot") {
+        arity(p, 4);
+        a.knot(ksize(p, 1), kreg(p, 2), kreg(p, 3));
+    } else if p.is(0, "kortest") {
+        arity(p, 4);
+        a.kortest(ksize(p, 1), kreg(p, 2), kreg(p, 3));
+    } else if p.is(0, "kshift") {
+        arity(p, 6);
+        a.kshift(p.pick(1, "l r") == 0, ksize(p, 2), kreg(p, 3), kreg(p, 4), byte(p, 5));
+    } else if p.is(0, "of_size") {
+        arity(p, 2);
+        a.raw(&[evex.EVL.of_size(p.uint(1, 0xffff_ffff) as% u32).code()]);
+    } else if p.is(0, "of_lanes") {
+        arity(p, 2);
+        let k = match evex.KSize.of_lanes(p.uint(1, 0xffff_ffff) as% u32) {
+            evex.KSize.B => 0u8,
+            evex.KSize.W => 1u8,
+            evex.KSize.D => 2u8,
+            evex.KSize.Q => 3u8,
+        };
+        a.raw(&[k]);
+    } else if p.is(0, "kreg_new") {
+        arity(p, 2);
+        let n = match evex.KReg.new(byte(p, 1)) {
+            Option.Some(k) => k.num(),
+            Option.None => 0xffu8,
+        };
+        a.raw(&[n]);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+test fn golden() {
+    let mut t = vec.Vec::<u8>.new();
+    sample(&mut t);
+    sc.play(&EvexSteps.{}, "STAVE_X64EVEX_GOLD", "STAVE_X64EVEX_OUT", t);
+}
+
+// ---- what the golden format cannot show ----
+
+test fn feature_bits_match_the_feature_table() {
+    debug.assert(features.index(mem.str_bytes("avx512f")) as usize == evex.F_AVX512F, "avx512f");
+    debug.assert(features.index(mem.str_bytes("avx512bw")) as usize == evex.F_AVX512BW, "avx512bw");
+    debug.assert(features.index(mem.str_bytes("avx512vl")) as usize == evex.F_AVX512VL, "avx512vl");
+    debug.assert(features.index(mem.str_bytes("avx512dq")) as usize == evex.F_AVX512DQ, "avx512dq");
+    debug.assert(features.index(mem.str_bytes("avx512cd")) as usize == evex.F_AVX512CD, "avx512cd");
+}
+
+fn ks(k: evex.KSize) -> u32 {
+    return match k {
+        evex.KSize.B => 8u32,
+        evex.KSize.W => 16u32,
+        evex.KSize.D => 32u32,
+        evex.KSize.Q => 64u32,
+    };
+}
+
+test fn lengths_and_widths() {
+    debug.assert(evex.EVL.of_size(0).code() == 0 && evex.EVL.of_size(16).code() == 0, "128");
+    debug.assert(evex.EVL.of_size(17).code() == 1 && evex.EVL.of_size(32).code() == 1, "256");
+    debug.assert(evex.EVL.of_size(33).code() == 2 && evex.EVL.of_size(0xffff_ffff).code() == 2, "512");
+    debug.assert(evex.EVL.L128.bytes() == 16 && evex.EVL.L256.bytes() == 32 && evex.EVL.L512.bytes() == 64, "bytes");
+    debug.assert(ks(evex.KSize.of_lanes(0)) == 8 && ks(evex.KSize.of_lanes(8)) == 8, "b");
+    debug.assert(ks(evex.KSize.of_lanes(9)) == 16 && ks(evex.KSize.of_lanes(16)) == 16, "w");
+    debug.assert(ks(evex.KSize.of_lanes(17)) == 32 && ks(evex.KSize.of_lanes(32)) == 32, "d");
+    debug.assert(ks(evex.KSize.of_lanes(33)) == 64 && ks(evex.KSize.of_lanes(0xffff_ffff)) == 64, "q");
+    debug.assert(evex.KReg.new(7).is_some() && evex.KReg.new(8).is_none() && evex.KReg.of_low(13).num() == 5, "kreg");
+}
+
+// The number of rejected encodings among the forms that take memory m (each must write nothing).
+fn rejections(a: &mut asm.Asm, m: asm.Mem) -> u32 {
+    let mut n: u32 = 0;
+    let k1 = evex.KReg.of_low(1);
+    if a.evex(evex.Ev.new(evex.EOp.Paddd, evex.EVL.L512, 1, 2, evex.ERm.M(m)).imm(3)).is_err() { n = n + 1; }
+    if a.evex_shift_i(evex.EShiftI.Psraq, evex.EVL.L256, 4, evex.ERm.M(m), 9, k1, true).is_err() { n = n + 1; }
+    if a.kmov_km(evex.KSize.Q, k1, m).is_err() { n = n + 1; }
+    if a.kmov_mk(evex.KSize.B, m, k1).is_err() { n = n + 1; }
+    return n;
+}
+
+test fn rejected_forms_write_nothing() {
+    let mut a = asm.Asm.new();
+    let mut other = asm.Asm.new();
+    let l = other.new_label();
+    let by_index = rejections(&mut a, asm.Mem.index(asm.RAX, asm.RSP, asm.Scale.S2, 64));
+    let by_label = rejections(&mut a, asm.Mem.rip_label(l, 0));
+    let feats = a.features();
+    let r = evex.ERm.R(3);
+    let k0 = evex.KReg.of_low(0);
+    let x = asm.Xmm.of_low(2);
+    let mut by_reg: u32 = 0;
+    if a.evex(evex.Ev.new(evex.EOp.Paddd, evex.EVL.L512, 16, 2, r)).is_err() { by_reg = by_reg + 1; }
+    if a.evex(evex.Ev.new(evex.EOp.Paddd, evex.EVL.L128, 1, 255, r)).is_err() { by_reg = by_reg + 1; }
+    if a.evex(evex.Ev.new(evex.EOp.Paddd, evex.EVL.L256, 1, 2, evex.ERm.R(31))).is_err() { by_reg = by_reg + 1; }
+    if a.evex(evex.Ev.new(evex.EOp.Paddd, evex.EVL.L512, 1, 2, r).mask(k0, true)).is_err() { by_reg = by_reg + 1; }
+    if a.evex_shift_i(evex.EShiftI.Psllq, evex.EVL.L512, 16, r, 1, k0, false).is_err() { by_reg = by_reg + 1; }
+    if a.evex_vsib(evex.EVsib.Pgatherdd, evex.EVL.L512, x, asm.RAX, asm.Xmm.of_low(3), asm.Scale.S4, 0, k0).is_err() { by_reg = by_reg + 1; }
+    if a.evex_vsib(evex.EVsib.Pgatherqq, evex.EVL.L512, x, asm.RAX, x, asm.Scale.S4, 0, evex.KReg.of_low(1)).is_err() { by_reg = by_reg + 1; }
+    debug.assert(by_index == 4 && by_label == 4 && by_reg == 7, "every form rejects");
+    debug.assert(a.offset() == 0 && a.relocs().len() == 0, "a rejected instruction writes nothing");
+    // the mask-register moves record their feature before the operand check, the EVEX forms only after it
+    debug.assert(a.features() == feats && feats == features.closure((1u64 << evex.F_AVX512BW as u64) | (1u64 << evex.F_AVX512DQ as u64)), "features of rejected forms");
+}

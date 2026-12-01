@@ -22,7 +22,7 @@ use stave_codegen_x64::enc::{
 };
 use stave_obj::{FileId, RelocKind, SymbolId};
 
-const REGS: [&str; 16] = [
+pub const REGS: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
     "r15",
 ];
@@ -66,15 +66,15 @@ const IMMS: [i64; 25] = [
 
 // ---- the case interpreter ----
 
-fn gpr(t: &str) -> Gpr {
+pub fn gpr(t: &str) -> Gpr {
     Gpr::new(REGS.iter().position(|r| *r == t).unwrap_or_else(|| panic!("register {t}")) as u8).unwrap()
 }
 
-fn xmm(t: &str) -> Xmm {
+pub fn xmm(t: &str) -> Xmm {
     Xmm::new(t.strip_prefix('x').and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("xmm {t}"))).unwrap()
 }
 
-fn size(t: &str) -> Size {
+pub fn size(t: &str) -> Size {
     match t {
         "b" => Size::B,
         "w" => Size::W,
@@ -142,7 +142,7 @@ fn plogic(t: &str) -> PLogic {
     ALL[PLOG.iter().position(|c| *c == t).unwrap_or_else(|| panic!("plogic {t}"))]
 }
 
-fn int<T: std::str::FromStr>(t: &str) -> T {
+pub fn int<T: std::str::FromStr>(t: &str) -> T {
     t.parse().unwrap_or_else(|_| panic!("number {t}"))
 }
 
@@ -150,20 +150,25 @@ fn sym(t: &str) -> SymbolId {
     SymbolId(int(t.strip_prefix('s').unwrap_or_else(|| panic!("symbol {t}"))))
 }
 
-struct Run {
+/// The steps another unit's generator adds to the scalar ones: `None` for a step that is none of
+/// them.
+pub type Ext = fn(&Run, &mut Asm, &[&str]) -> Option<Result<(), EncError>>;
+
+pub struct Run {
     a: Asm,
     labels: Vec<Label>,
     /// Labels of another buffer: `L<n>` past the made ones.
     foreign: Vec<Label>,
+    ext: Ext,
 }
 
 impl Run {
-    fn label(&self, t: &str) -> Label {
+    pub fn label(&self, t: &str) -> Label {
         let n: usize = int(t.strip_prefix('L').unwrap_or_else(|| panic!("label {t}")));
         if n < self.labels.len() { self.labels[n] } else { self.foreign[n] }
     }
 
-    fn mem(&self, t: &str) -> Mem {
+    pub fn mem(&self, t: &str) -> Mem {
         let p: Vec<&str> = t.split(':').collect();
         match p[0] {
             "m" => {
@@ -189,11 +194,11 @@ impl Run {
         }
     }
 
-    fn rm(&self, t: &str) -> Rm {
+    pub fn rm(&self, t: &str) -> Rm {
         if t.contains(':') { Rm::M(self.mem(t)) } else { Rm::R(gpr(t)) }
     }
 
-    fn xrm(&self, t: &str) -> XRm {
+    pub fn xrm(&self, t: &str) -> XRm {
         if t.contains(':') { XRm::M(self.mem(t)) } else { XRm::X(xmm(t)) }
     }
 
@@ -308,7 +313,7 @@ impl Run {
             "fnstsw_ax" => a.fnstsw_ax(),
             "fstp_st0" => a.fstp_st0(),
             "movaps" => a.movaps(x(1), x(2)),
-            w => panic!("step {w}"),
+            w => return (self.ext)(self, a, t).unwrap_or_else(|| panic!("step {w}")),
         }
         Ok(())
     }
@@ -316,9 +321,14 @@ impl Run {
 
 /// The result text of one case.
 fn run(case: &str) -> String {
+    run_with(case, |_, _, _| None)
+}
+
+/// The result text of one case whose steps may also be those of `ext`.
+pub fn run_with(case: &str, ext: Ext) -> String {
     let mut other = Asm::new();
     let foreign = (0..64).map(|_| other.new_label()).collect();
-    let mut st = Run { a: Asm::new(), labels: Vec::new(), foreign };
+    let mut st = Run { a: Asm::new(), labels: Vec::new(), foreign, ext };
     for s in case.split(" ; ") {
         if let Err(e) = st.step(s) {
             return format!("!{e}");
@@ -359,7 +369,7 @@ fn run(case: &str) -> String {
 /// SIB byte, RBP / R13 a displacement), displacements at the disp8 / disp32 edges, every index
 /// register (RSP is rejected) and scale, index without base, absolute, and RIP-relative to a
 /// label (bound, and unknown: `L9`) or a symbol.
-fn mems_full() -> Vec<String> {
+pub fn mems_full() -> Vec<String> {
     let mut v = Vec::new();
     for b in REGS {
         v.push(format!("m:{b}:-:1:0"));
@@ -394,7 +404,7 @@ fn mems_full() -> Vec<String> {
 }
 
 /// One memory operand per REX bit pattern and ModRM form, crossed with every register.
-const MEMS_SMALL: [&str; 5] =
+pub const MEMS_SMALL: [&str; 5] =
     ["m:rax:-:1:0", "m:r13:-:1:0", "m:rsp:r10:4:-128", "m:-:-:1:305419896", "rl:0:0"];
 
 struct Cases {

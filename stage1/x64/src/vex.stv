@@ -1,0 +1,512 @@
+// Packed-vector instructions in two encodings. The `sse_*` methods emit the legacy SSE forms
+// (128-bit, `xmm0`..`xmm15`, destructive two-operand: the destination is also the first source)
+// and never a VEX prefix. The `vex_*` methods emit VEX forms at 128 or 256 bits; the width follows
+// the register type (`asm.Xmm` or `Ymm`). Operations are table-driven (`vex_ops`): an enum per
+// operand shape names the instruction and carries its opcode, and one method per shape encodes it.
+// Combinations the hardware rejects (a 256-bit `movhlps`, a memory `vmaskmov` source, a VEX-only
+// op through `sse_*`) are `EncError`s. Also here: prefetch, `movnti`, `sfence`, `popcnt`, and the
+// VEX-encoded BMI2 general-register instructions.
+import asm;
+import vex_ops;
+
+// An AVX register `ymm0`..`ymm15` (the 256-bit view of `xmm0`..`xmm15`).
+pub struct Ymm {
+    n: u8,
+}
+
+impl Copy for Ymm {}
+
+impl Ymm {
+    pub fn new(n: u8) -> Option<Ymm> {
+        return if n < 16 then Option.Some(Ymm.{ n: n }) else Option.None;
+    }
+
+    // `ymm(n & 15)`: total, for register tables.
+    pub fn of_low(n: u8) -> Ymm {
+        return Ymm.{ n: n & 15 };
+    }
+
+    pub fn num(self) -> u8 {
+        return self.n;
+    }
+}
+
+// Vector length of a VEX instruction (`VEX.L`).
+pub enum VLen {
+    X128,
+    X256,
+}
+
+impl Copy for VLen {}
+
+impl VLen {
+    pub fn l256(self) -> bool {
+        return match self {
+            VLen.X128 => false,
+            VLen.X256 => true,
+        };
+    }
+}
+
+// A vector register of either width.
+pub enum VReg {
+    X(asm.Xmm),
+    Y(Ymm),
+}
+
+impl Copy for VReg {}
+
+impl VReg {
+    pub fn num(self) -> u8 {
+        return match self {
+            VReg.X(x) => x.num(),
+            VReg.Y(y) => y.num(),
+        };
+    }
+
+    pub fn len(self) -> VLen {
+        return match self {
+            VReg.X(_) => VLen.X128,
+            VReg.Y(_) => VLen.X256,
+        };
+    }
+}
+
+// A vector register or memory operand of a VEX instruction.
+pub enum VRm {
+    R(VReg),
+    M(asm.Mem),
+}
+
+impl Copy for VRm {}
+
+// A register type that fixes the VEX vector length: `asm.Xmm` (128) or `Ymm` (256).
+pub trait VecReg {
+    fn vreg(self) -> VReg;
+    fn vrm(self) -> VRm;
+}
+
+impl VecReg for asm.Xmm {
+    fn vreg(self) -> VReg {
+        return VReg.X(self);
+    }
+
+    fn vrm(self) -> VRm {
+        return VRm.R(VReg.X(self));
+    }
+}
+
+impl VecReg for Ymm {
+    fn vreg(self) -> VReg {
+        return VReg.Y(self);
+    }
+
+    fn vrm(self) -> VRm {
+        return VRm.R(VReg.Y(self));
+    }
+}
+
+fn check_len(d: vex_ops.Desc, l: VLen) -> Result<(), asm.EncError> {
+    if d.has(vex_ops.X) && l.l256() { return Result.Err(asm.EncError.Invalid("instruction exists only at 128 bits")); }
+    if d.has(vex_ops.Y) && !l.l256() { return Result.Err(asm.EncError.Invalid("instruction exists only at 256 bits")); }
+    return Result.Ok(());
+}
+
+fn check_imm(d: vex_ops.Desc, imm: u8, limit: u8) -> Result<(), asm.EncError> {
+    if d.has(vex_ops.CMP) && imm >= limit { return Result.Err(asm.EncError.ImmRange.{ imm: imm as i64, bits: (limit as u32).ctz() }); }
+    return Result.Ok(());
+}
+
+// The r/m operand of a VEX instruction at length `l`, checked against the entry's flags.
+fn vrm(d: vex_ops.Desc, l: VLen, rm: VRm) -> Result<asm.RmEnc, asm.EncError> {
+    check_len(d, l)?;
+    match rm {
+        VRm.M(_) if d.has(vex_ops.REG) => { return Result.Err(asm.EncError.Invalid("operand must be a register")); }
+        VRm.M(m) => { return Result.Ok(asm.RmEnc.Mem(m)); }
+        VRm.R(_) if d.has(vex_ops.MEM) => { return Result.Err(asm.EncError.Invalid("operand must be memory")); }
+        VRm.R(r) => {
+            let want = if d.has(vex_ops.RX) then false else l.l256();
+            if r.len().l256() != want { return Result.Err(asm.EncError.Invalid("register width does not match the instruction")); }
+            return Result.Ok(asm.RmEnc.Reg(r.num()));
+        }
+    }
+}
+
+fn legacy_rm(d: vex_ops.Desc, src: asm.XRm) -> Result<asm.RmEnc, asm.EncError> {
+    match src {
+        asm.XRm.M(_) => {
+            if d.has(vex_ops.REG) { return Result.Err(asm.EncError.Invalid("operand must be a register")); }
+        }
+        asm.XRm.X(_) => {}
+    }
+    return Result.Ok(asm.xrm_enc(src));
+}
+
+fn check_dq(s: asm.Size) -> Result<(), asm.EncError> {
+    if s.bits() < 32 { return Result.Err(asm.EncError.Invalid("movd/movq needs a 32- or 64-bit operand")); }
+    return Result.Ok(());
+}
+
+impl asm.Asm {
+    // A table instruction in VEX form.
+    fn vex_d(&mut self, d: vex_ops.Desc, l: VLen, reg: u8, vvvv: u8, rm: asm.RmEnc, imm: Option<u8>) -> Result<(), asm.EncError> {
+        let trailing: u8 = if imm.is_some() then 1 else 0;
+        self.vex(asm.Vex.{ pp: d.pp, map: d.map, w: d.has(vex_ops.W1), l256: l.l256(), opc: d.opc, reg: reg, vvvv: vvvv, rm: rm, trailing: trailing })?;
+        match imm {
+            Option.Some(i) => { self.put(i); }
+            Option.None => {}
+        }
+        return Result.Ok(());
+    }
+
+    // A table instruction in legacy SSE form.
+    fn legacy_d(&mut self, d: vex_ops.Desc, reg: u8, rm: asm.RmEnc, imm: Option<u8>) -> Result<(), asm.EncError> {
+        if d.has(vex_ops.V) { return Result.Err(asm.EncError.Invalid("instruction has no legacy SSE encoding")); }
+        let trailing: u8 = if imm.is_some() then 1 else 0;
+        self.enc(asm.Enc.{ pfx: d.pp.legacy(), w: d.has(vex_ops.W1), rex8: false, opc: d.map.legacy_opc(d.opc), reg: reg, rm: rm, trailing: trailing })?;
+        match imm {
+            Option.Some(i) => { self.put(i); }
+            Option.None => {}
+        }
+        return Result.Ok(());
+    }
+
+    // ---- legacy SSE (128-bit) ----
+
+    // `op dst, src`: packed arithmetic, logic, compares, shuffles, shifts by an `xmm` count.
+    pub fn sse_bin(&mut self, op: vex_ops.VBin, dst: asm.Xmm, src: asm.XRm) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let rm = legacy_rm(d, src)?;
+        return self.legacy_d(d, dst.num(), rm, Option.None);
+    }
+
+    // `op dst, src`: square roots, moves, absolute values, conversions, extensions, `ptest`.
+    pub fn sse_un(&mut self, op: vex_ops.VUn, dst: asm.Xmm, src: asm.XRm) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let rm = legacy_rm(d, src)?;
+        return self.legacy_d(d, dst.num(), rm, Option.None);
+    }
+
+    // `op dst, src, imm8` (`cmpps`, `shufps`, `blendps`, `palignr`, `insertps`, ...). Compares take
+    // a predicate below 8 (`vex_ops.CMP_*`).
+    pub fn sse_bin_i(&mut self, op: vex_ops.VBinI, dst: asm.Xmm, src: asm.XRm, imm: u8) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        check_imm(d, imm, 8)?;
+        let rm = legacy_rm(d, src)?;
+        return self.legacy_d(d, dst.num(), rm, Option.Some(imm));
+    }
+
+    // `op dst, src, imm8` (`pshufd`, `roundps`, ...).
+    pub fn sse_un_i(&mut self, op: vex_ops.VUnI, dst: asm.Xmm, src: asm.XRm, imm: u8) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let rm = legacy_rm(d, src)?;
+        return self.legacy_d(d, dst.num(), rm, Option.Some(imm));
+    }
+
+    // `op [m], src`: unaligned / aligned stores and non-temporal stores.
+    pub fn sse_store(&mut self, op: vex_ops.VStore, m: asm.Mem, src: asm.Xmm) -> Result<(), asm.EncError> {
+        return self.legacy_d(op.desc(), src.num(), asm.RmEnc.Mem(m), Option.None);
+    }
+
+    // `cvtpd2dq`, `cvttpd2dq`, `cvtpd2ps`.
+    pub fn sse_cvt_n(&mut self, op: vex_ops.VCvtN, dst: asm.Xmm, src: asm.XRm) -> Result<(), asm.EncError> {
+        return self.legacy_d(op.desc(), dst.num(), asm.xrm_enc(src), Option.None);
+    }
+
+    // `movmskps` / `movmskpd` / `pmovmskb dst32, src`.
+    pub fn sse_movmsk(&mut self, op: vex_ops.VMovMsk, dst: asm.Gpr, src: asm.Xmm) {
+        let _ = self.legacy_d(op.desc(), dst.num(), asm.RmEnc.Reg(src.num()), Option.None);
+    }
+
+    // `blendvps` / `blendvpd` / `pblendvb dst, src` with the mask implicitly in `xmm0`.
+    pub fn sse_blendv(&mut self, op: vex_ops.VBlendV, dst: asm.Xmm, src: asm.XRm) -> Result<(), asm.EncError> {
+        return self.legacy_d(op.desc(), dst.num(), asm.xrm_enc(src), Option.None);
+    }
+
+    // `psllw` / `pslld` / `psllq` / `psrlw` / `psrld` / `psrlq` / `psraw` / `psrad` / `pslldq` /
+    // `psrldq dst, imm8`.
+    pub fn sse_shift_i(&mut self, op: vex_ops.VShiftI, dst: asm.Xmm, imm: u8) {
+        let (opc, digit) = op.group();
+        let e = asm.Enc.{ pfx: Option.Some(0x66u8), w: false, rex8: false, opc: asm.opc2(0x0f, opc), reg: digit, rm: asm.RmEnc.Reg(dst.num()), trailing: 1 };
+        if self.enc(e).is_ok() { self.put(imm); }
+    }
+
+    // `movd` / `movq xmm, r/m32 | r/m64` (zero-extends into the register).
+    pub fn sse_movd_x(&mut self, s: asm.Size, dst: asm.Xmm, src: asm.Rm) -> Result<(), asm.EncError> {
+        check_dq(s)?;
+        return self.enc(asm.Enc.{ pfx: Option.Some(0x66u8), w: s.bits() == 64, rex8: false, opc: asm.opc2(0x0f, 0x6e), reg: dst.num(), rm: asm.rm_enc(src), trailing: 0 });
+    }
+
+    // `movd` / `movq r/m32 | r/m64, xmm` (low lane).
+    pub fn sse_movd_r(&mut self, s: asm.Size, dst: asm.Rm, src: asm.Xmm) -> Result<(), asm.EncError> {
+        check_dq(s)?;
+        return self.enc(asm.Enc.{ pfx: Option.Some(0x66u8), w: s.bits() == 64, rex8: false, opc: asm.opc2(0x0f, 0x7e), reg: src.num(), rm: asm.rm_enc(dst), trailing: 0 });
+    }
+
+    // `pextrb` / `pextrw` / `pextrd` / `pextrq` / `extractps dst, src, imm8`.
+    pub fn sse_pextr(&mut self, op: vex_ops.PExtr, dst: asm.Rm, src: asm.Xmm, imm: u8) -> Result<(), asm.EncError> {
+        let (opc, w) = op.code();
+        self.enc(asm.Enc.{ pfx: Option.Some(0x66u8), w: w, rex8: false, opc: asm.opc3(0x0f, 0x3a, opc), reg: src.num(), rm: asm.rm_enc(dst), trailing: 1 })?;
+        self.put(imm);
+        return Result.Ok(());
+    }
+
+    // `pinsrb` / `pinsrw` / `pinsrd` / `pinsrq dst, src, imm8`.
+    pub fn sse_pinsr(&mut self, op: vex_ops.PInsr, dst: asm.Xmm, src: asm.Rm, imm: u8) -> Result<(), asm.EncError> {
+        let (map, opc, w) = op.code();
+        self.enc(asm.Enc.{ pfx: Option.Some(0x66u8), w: w, rex8: false, opc: map.legacy_opc(opc), reg: dst.num(), rm: asm.rm_enc(src), trailing: 1 })?;
+        self.put(imm);
+        return Result.Ok(());
+    }
+
+    // `prefetcht0` / `t1` / `t2` / `nta [m]`.
+    pub fn prefetch(&mut self, hint: vex_ops.Prefetch, m: asm.Mem) -> Result<(), asm.EncError> {
+        let digit: u8 = match hint {
+            vex_ops.Prefetch.Nta => 0,
+            vex_ops.Prefetch.T0 => 1,
+            vex_ops.Prefetch.T1 => 2,
+            vex_ops.Prefetch.T2 => 3,
+        };
+        return self.enc(asm.Enc.{ pfx: Option.None, w: false, rex8: false, opc: asm.opc2(0x0f, 0x18), reg: digit, rm: asm.RmEnc.Mem(m), trailing: 0 });
+    }
+
+    // `movnti [m], src`: a non-temporal store of a 32- (`D`) or 64-bit (`Q`) register.
+    pub fn movnti(&mut self, s: asm.Size, m: asm.Mem, src: asm.Gpr) -> Result<(), asm.EncError> {
+        if s.bits() < 32 { return Result.Err(asm.EncError.Invalid("movnti stores 32 or 64 bits")); }
+        return self.enc(asm.Enc.{ pfx: Option.None, w: s.bits() == 64, rex8: false, opc: asm.opc2(0x0f, 0xc3), reg: src.num(), rm: asm.RmEnc.Mem(m), trailing: 0 });
+    }
+
+    // `sfence`: orders non-temporal stores.
+    pub fn sfence(&mut self) {
+        self.put(0x0f);
+        self.put(0xae);
+        self.put(0xf8);
+    }
+
+    // `popcnt dst, src` (`W`, `D`, `Q`). The operand-size prefix goes before the mandatory F3.
+    pub fn popcnt(&mut self, s: asm.Size, dst: asm.Gpr, src: asm.Rm) -> Result<(), asm.EncError> {
+        if s.bits() == 8 { return Result.Err(asm.EncError.Invalid("popcnt has no 8-bit form")); }
+        let rm = asm.rm_enc(src);
+        let _ = self.rm_xb(rm)?;
+        if s.bits() == 16 { self.put(0x66); }
+        return self.enc(asm.Enc.{ pfx: Option.Some(0xf3u8), w: s.bits() == 64, rex8: false, opc: asm.opc2(0x0f, 0xb8), reg: dst.num(), rm: rm, trailing: 0 });
+    }
+
+    // ---- VEX (128 and 256 bit) ----
+
+    // `vop dst, a, b`: the three-operand form of `sse_bin`, plus the AVX2 / FMA-only instructions
+    // (variable shifts, permutes, masked loads, fused multiply-add).
+    pub fn vex_bin<R: VecReg + Copy>(&mut self, op: vex_ops.VBin, dst: R, a: R, b: VRm) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let l = dst.vreg().len();
+        let rm = vrm(d, l, b)?;
+        self.note(op.feature(l.l256()));
+        return self.vex_d(d, l, dst.vreg().num(), a.vreg().num(), rm, Option.None);
+    }
+
+    // `vop dst, src`: the one-source form (moves, `vsqrtps`, conversions, broadcasts, extensions).
+    // Entries whose source is always an `xmm` (broadcasts, widening) take an `asm.Xmm` source with
+    // a `Ymm` destination.
+    pub fn vex_un<R: VecReg + Copy>(&mut self, op: vex_ops.VUn, dst: R, src: VRm) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let l = dst.vreg().len();
+        let rm = vrm(d, l, src)?;
+        let mem = match rm {
+            asm.RmEnc.Mem(_) => true,
+            asm.RmEnc.Reg(_) => false,
+            asm.RmEnc.Vsib.{ base: _, index: _, scale: _, disp: _ } => false,
+        };
+        self.note(op.feature(l.l256(), mem));
+        return self.vex_d(d, l, dst.vreg().num(), 0, rm, Option.None);
+    }
+
+    // `vop dst, a, b, imm8`. Compares take a predicate below 32.
+    pub fn vex_bin_i<R: VecReg + Copy>(&mut self, op: vex_ops.VBinI, dst: R, a: R, b: VRm, imm: u8) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let l = dst.vreg().len();
+        check_imm(d, imm, 32)?;
+        let rm = vrm(d, l, b)?;
+        self.note(op.feature(l.l256()));
+        return self.vex_d(d, l, dst.vreg().num(), a.vreg().num(), rm, Option.Some(imm));
+    }
+
+    // `vop dst, src, imm8` (`vpshufd`, `vroundps`, `vpermq`, `vpermilps`, ...).
+    pub fn vex_un_i<R: VecReg + Copy>(&mut self, op: vex_ops.VUnI, dst: R, src: VRm, imm: u8) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let l = dst.vreg().len();
+        let rm = vrm(d, l, src)?;
+        self.note(op.feature(l.l256()));
+        return self.vex_d(d, l, dst.vreg().num(), 0, rm, Option.Some(imm));
+    }
+
+    // `vop [m], src`: stores and non-temporal stores.
+    pub fn vex_store<R: VecReg + Copy>(&mut self, op: vex_ops.VStore, m: asm.Mem, src: R) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let l = src.vreg().len();
+        check_len(d, l)?;
+        self.note(asm.F_AVX);
+        return self.vex_d(d, l, src.vreg().num(), 0, asm.RmEnc.Mem(m), Option.None);
+    }
+
+    // `vcvtpd2dq` / `vcvttpd2dq` / `vcvtpd2ps dst, src` with a 128- or 256-bit source (`len`; a
+    // register source must have that width).
+    pub fn vex_cvt_n(&mut self, op: vex_ops.VCvtN, dst: asm.Xmm, src: VRm, len: VLen) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let rm = vrm(d, len, src)?;
+        self.note(asm.F_AVX);
+        return self.vex_d(d, len, dst.num(), 0, rm, Option.None);
+    }
+
+    // `vmovmskps` / `vmovmskpd` / `vpmovmskb dst32, src`.
+    pub fn vex_movmsk<R: VecReg + Copy>(&mut self, op: vex_ops.VMovMsk, dst: asm.Gpr, src: R) {
+        let l = src.vreg().len();
+        self.note(op.feature(l.l256()));
+        let _ = self.vex_d(op.desc(), l, dst.num(), 0, asm.RmEnc.Reg(src.vreg().num()), Option.None);
+    }
+
+    // `vblendvps` / `vblendvpd` / `vpblendvb dst, a, b, mask` (the mask register is the `is4` byte).
+    pub fn vex_blendv<R: VecReg + Copy>(&mut self, op: vex_ops.VBlendV, dst: R, a: R, b: VRm, mask: R) -> Result<(), asm.EncError> {
+        let l = dst.vreg().len();
+        let opc: u8 = match op {
+            vex_ops.VBlendV.Blendvps => 0x4a,
+            vex_ops.VBlendV.Blendvpd => 0x4b,
+            vex_ops.VBlendV.Pblendvb => 0x4c,
+        };
+        let mut rm = asm.RmEnc.Reg(0);
+        match b {
+            VRm.M(m) => { rm = asm.RmEnc.Mem(m); }
+            VRm.R(r) if r.len().l256() == l.l256() => { rm = asm.RmEnc.Reg(r.num()); }
+            VRm.R(_) => { return Result.Err(asm.EncError.Invalid("register width does not match the instruction")); }
+        }
+        self.note(op.feature(l.l256()));
+        self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F3A, w: false, l256: l.l256(), opc: opc, reg: dst.vreg().num(), vvvv: a.vreg().num(), rm: rm, trailing: 1 })?;
+        self.put(mask.vreg().num() << 4);
+        return Result.Ok(());
+    }
+
+    // `vpsllw` / ... / `vpsrldq dst, src, imm8` (the source is a register: the group has no memory
+    // form).
+    pub fn vex_shift_i<R: VecReg + Copy>(&mut self, op: vex_ops.VShiftI, dst: R, src: R, imm: u8) -> Result<(), asm.EncError> {
+        let l = dst.vreg().len();
+        let (opc, digit) = op.group();
+        self.note(op.feature(l.l256()));
+        self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F, w: false, l256: l.l256(), opc: opc, reg: digit, vvvv: dst.vreg().num(), rm: asm.RmEnc.Reg(src.vreg().num()), trailing: 1 })?;
+        self.put(imm);
+        return Result.Ok(());
+    }
+
+    // `vmovd` / `vmovq xmm, r/m32 | r/m64`.
+    pub fn vex_movd_x(&mut self, s: asm.Size, dst: asm.Xmm, src: asm.Rm) -> Result<(), asm.EncError> {
+        check_dq(s)?;
+        self.note(asm.F_AVX);
+        return self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F, w: s.bits() == 64, l256: false, opc: 0x6e, reg: dst.num(), vvvv: 0, rm: asm.rm_enc(src), trailing: 0 });
+    }
+
+    // `vmovd` / `vmovq r/m32 | r/m64, xmm`.
+    pub fn vex_movd_r(&mut self, s: asm.Size, dst: asm.Rm, src: asm.Xmm) -> Result<(), asm.EncError> {
+        check_dq(s)?;
+        self.note(asm.F_AVX);
+        return self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F, w: s.bits() == 64, l256: false, opc: 0x7e, reg: src.num(), vvvv: 0, rm: asm.rm_enc(dst), trailing: 0 });
+    }
+
+    // `vextractf128` / `vextracti128 dst, src, imm8` (`src` a `ymm`) and `vcvtps2ph dst, src, imm8`
+    // (`src` either width); the destination is an `xmm` or memory.
+    pub fn vex_extract<R: VecReg + Copy>(&mut self, op: vex_ops.VExtract, dst: asm.XRm, src: R, imm: u8) -> Result<(), asm.EncError> {
+        let d = op.desc();
+        let l = src.vreg().len();
+        check_len(d, l)?;
+        self.note(op.feature());
+        return self.vex_d(d, l, src.vreg().num(), 0, asm.xrm_enc(dst), Option.Some(imm));
+    }
+
+    // `vmaskmovps` / `vmaskmovpd` / `vpmaskmovd` / `vpmaskmovq [m], mask, src`.
+    pub fn vex_maskstore<R: VecReg + Copy>(&mut self, op: vex_ops.VMaskStore, m: asm.Mem, mask: R, src: R) -> Result<(), asm.EncError> {
+        self.note(op.feature());
+        return self.vex_d(op.desc(), src.vreg().len(), src.vreg().num(), mask.vreg().num(), asm.RmEnc.Mem(m), Option.None);
+    }
+
+    // `vpextrb` / `vpextrw` / `vpextrd` / `vpextrq` / `vextractps dst, src, imm8`.
+    pub fn vex_pextr(&mut self, op: vex_ops.PExtr, dst: asm.Rm, src: asm.Xmm, imm: u8) -> Result<(), asm.EncError> {
+        let (opc, w) = op.code();
+        self.note(asm.F_AVX);
+        self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F3A, w: w, l256: false, opc: opc, reg: src.num(), vvvv: 0, rm: asm.rm_enc(dst), trailing: 1 })?;
+        self.put(imm);
+        return Result.Ok(());
+    }
+
+    // `vpinsrb` / `vpinsrw` / `vpinsrd` / `vpinsrq dst, a, src, imm8`.
+    pub fn vex_pinsr(&mut self, op: vex_ops.PInsr, dst: asm.Xmm, a: asm.Xmm, src: asm.Rm, imm: u8) -> Result<(), asm.EncError> {
+        let (map, opc, w) = op.code();
+        self.note(asm.F_AVX);
+        self.vex(asm.Vex.{ pp: asm.Pp.P66, map: map, w: w, l256: false, opc: opc, reg: dst.num(), vvvv: a.num(), rm: asm.rm_enc(src), trailing: 1 })?;
+        self.put(imm);
+        return Result.Ok(());
+    }
+
+    // `vgather* dst, [base + index * scale + disp], mask`. `dst`, `index`, and `mask` must be three
+    // different registers (the hardware faults otherwise); widths follow the instruction:
+    // `d`-indexed `ps` / `d` and `q`-indexed `pd` / `q` forms need equal widths, `dpd` / `dq` take an
+    // `xmm` index, and `qps` / `qd` an `xmm` destination and mask with either index width.
+    pub fn vex_gather(&mut self, op: vex_ops.VGather, dst: VReg, base: Option<asm.Gpr>, index: VReg, scale: asm.Scale, disp: i32, mask: VReg) -> Result<(), asm.EncError> {
+        if dst.num() == index.num() || dst.num() == mask.num() || index.num() == mask.num() {
+            return Result.Err(asm.EncError.Invalid("gather needs distinct destination, index, and mask registers"));
+        }
+        let (dl, il, ml) = (dst.len().l256(), index.len().l256(), mask.len().l256());
+        let mut l = dl;
+        match op {
+            vex_ops.VGather.Gatherdps | vex_ops.VGather.Pgatherdd | vex_ops.VGather.Gatherqpd | vex_ops.VGather.Pgatherqq => {
+                if dl != il || dl != ml { return Result.Err(asm.EncError.Invalid("gather registers must have the same width")); }
+            }
+            vex_ops.VGather.Gatherdpd | vex_ops.VGather.Pgatherdq => {
+                if il || dl != ml { return Result.Err(asm.EncError.Invalid("gather needs an xmm index and equal destination/mask widths")); }
+            }
+            vex_ops.VGather.Gatherqps | vex_ops.VGather.Pgatherqd => {
+                if dl || ml { return Result.Err(asm.EncError.Invalid("gather needs an xmm destination and mask")); }
+                l = il;
+            }
+        }
+        let len = if l then VLen.X256 else VLen.X128;
+        let rm = asm.RmEnc.Vsib.{ base: base, index: index.num(), scale: scale, disp: disp };
+        self.note(vex_ops.F_AVX2);
+        return self.vex_d(op.desc(), len, dst.num(), mask.num(), rm, Option.None);
+    }
+
+    // `vzeroupper`: clears the upper halves of all `ymm` registers.
+    pub fn vzeroupper(&mut self) {
+        self.note(asm.F_AVX);
+        self.put(0xc5);
+        self.put(0xf8);
+        self.put(0x77);
+    }
+
+    // `vzeroall`.
+    pub fn vzeroall(&mut self) {
+        self.note(asm.F_AVX);
+        self.put(0xc5);
+        self.put(0xfc);
+        self.put(0x77);
+    }
+
+    // ---- BMI2 (VEX-encoded general-register instructions) ----
+
+    fn vex_gpr(&mut self, pp: asm.Pp, s: asm.Size, reg: asm.Gpr, vvvv: asm.Gpr, rm: asm.Rm) -> Result<(), asm.EncError> {
+        if s.bits() < 32 { return Result.Err(asm.EncError.Invalid("BMI2 instructions need a 32- or 64-bit operand")); }
+        self.note(vex_ops.F_BMI2);
+        return self.vex(asm.Vex.{ pp: pp, map: asm.Map.M0F38, w: s.bits() == 64, l256: false, opc: 0xf5, reg: reg.num(), vvvv: vvvv.num(), rm: asm.rm_enc(rm), trailing: 0 });
+    }
+
+    // `pext dst, src, mask`: gathers the `src` bits selected by `mask` into the low bits.
+    pub fn pext(&mut self, s: asm.Size, dst: asm.Gpr, src: asm.Gpr, mask: asm.Rm) -> Result<(), asm.EncError> {
+        return self.vex_gpr(asm.Pp.F3, s, dst, src, mask);
+    }
+
+    // `pdep dst, src, mask`: scatters the low bits of `src` to the `mask` positions.
+    pub fn pdep(&mut self, s: asm.Size, dst: asm.Gpr, src: asm.Gpr, mask: asm.Rm) -> Result<(), asm.EncError> {
+        return self.vex_gpr(asm.Pp.F2, s, dst, src, mask);
+    }
+
+    // `bzhi dst, src, index`: zeroes the bits of `src` from bit `index` up.
+    pub fn bzhi(&mut self, s: asm.Size, dst: asm.Gpr, src: asm.Rm, index: asm.Gpr) -> Result<(), asm.EncError> {
+        return self.vex_gpr(asm.Pp.N, s, dst, index, src);
+    }
+}
