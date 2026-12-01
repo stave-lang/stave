@@ -27,12 +27,13 @@
 //! Every component with a cycle that any walk closes is reported ([`holds_itself`]): at the
 //! first declaration in source order that writes, in a field, a type of the component (`D<u32>`
 //! in `struct D<T> { n: Option<D<u32>> }`; not `Option`, whose field is its bare param), else at
-//! the first declaration with an instance in it. Components are taken in that order of reports;
-//! each is first cut at the fields of every declaration reported before that lie on its reported
-//! cycle (a fix there fixes every instance), and is reported on the cycles it has left, if any:
-//! the same cycle at other args is reported once, a separate cycle through an instance of a
-//! reported declaration is reported too. A component with no struct or enum in it (none
-//! exists) is E0005 where the walk met it. So a type that only
+//! the first declaration with an instance in it. Components are taken in that order of reports.
+//! A report cuts the fields of its declaration that lie on its cycle (a fix there fixes every
+//! instance); the cycles a component has left once the fields of every report before are cut
+//! are reported in turn, best first by the same rule, until none is left: the same cycle at
+//! other args is reported once, every other cycle in the same run (one that meets a reported
+//! cycle only at a cut field, one left beside the reported one in its component). A component
+//! with no struct or enum in it (none exists) is E0005 where the walk met it. So a type that only
 //! reaches a cycle (a struct with a field of it) is not reported itself, nor is any type on or
 //! above a cycle too deep (E0005): it has no depth, and its cycle has its report.
 //!
@@ -43,6 +44,9 @@
 //! the signatures' alias substitutions first, then the declaration phase's field substitutions;
 //! past [`MAX_DECL_TYPES`] the program is rejected at the declaration that created the type past
 //! it, and nothing after the signatures runs.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use stave_diag::{Diagnostic, Span};
@@ -524,9 +528,9 @@ fn cyclic_sccs(adj: &[Vec<u32>]) -> Vec<Option<u32>> {
 }
 
 /// The declaration a cycle is reported at: whether a field of it writes a type of the cycle
-/// (it is the one to change), its name, the declaration, the field (index and span), and the
-/// cycle's number.
-type Pick = (bool, Span, DeclId, Option<(usize, Span)>, u32);
+/// (it is the one to change), its name, the declaration, the field (index and span), the
+/// cycle's number, and the position in `members` of the instance picked.
+type Pick = (bool, Span, DeclId, Option<(usize, Span)>, u32, usize);
 
 /// The declaration to report among `members` (module docs). `sub` numbers the cycles left once
 /// the fields in `cut` hold nothing; a field counts if its type is on its holder's cycle.
@@ -539,7 +543,7 @@ fn pick(
     cut: &FxHashSet<(DeclId, usize)>,
 ) -> Option<Pick> {
     let mut best: Option<Pick> = None;
-    for &m in members {
+    for (j, &m) in members.iter().enumerate() {
         let Some(&s) = sub.get(&m) else { continue };
         let Some((def, fields)) = inst_fields(sigs, w, m) else { continue };
         let Some(decl) = prog.decl(def) else { continue };
@@ -562,7 +566,7 @@ fn pick(
             Some((bw, bs, bd, ..)) => (!writes, decl.name_span, def.0) < (!*bw, *bs, bd.0),
         };
         if better {
-            best = Some((writes, decl.name_span, def, field, s));
+            best = Some((writes, decl.name_span, def, field, s, j));
         }
     }
     best
@@ -583,9 +587,8 @@ fn holds_itself(prog: &Program, sigs: &Sigs, w: &mut Walk<'_, '_>) -> Vec<Diagno
         .collect();
     let mut order: Vec<usize> = (0..picks.len()).collect();
     order.sort_by_key(|&i| picks[i].map(|(writes, at, d, ..)| (!writes, at, d.0)));
-    // The fields of each reported declaration that are on its cycle. A later component whose
-    // every cycle passes through one of them is that cycle at other args (fixing the field
-    // fixes it); one with a cycle left is reported on what is left.
+    // The fields of each reported declaration that are on its cycle. A later cycle that passes
+    // through one of them is that cycle at other args (fixing the field fixes it).
     let mut cut: FxHashSet<(DeclId, usize)> = FxHashSet::default();
     let mut out = Vec::new();
     for i in order {
@@ -596,42 +599,156 @@ fn holds_itself(prog: &Program, sigs: &Sigs, w: &mut Walk<'_, '_>) -> Vec<Diagno
             }
             continue;
         }
-        let at_of: FxHashMap<TypeId, u32> = members.iter().enumerate().map(|(k, &m)| (m, k as u32)).collect();
-        let mut fields_of = Vec::with_capacity(members.len());
-        let mut adj: Vec<Vec<u32>> = Vec::with_capacity(members.len());
-        for &m in members {
-            let f = inst_fields(sigs, w, m);
-            let edges: Vec<u32> = match &f {
-                Some((def, fs)) => fs
-                    .iter()
-                    .filter(|(k, ..)| !cut.contains(&(*def, *k)))
-                    .filter_map(|&(.., st)| st.and_then(|st| at_of.get(&st).copied()))
-                    .collect(),
-                None => w.parts(m).iter().filter_map(|p| at_of.get(p).copied()).collect(),
-            };
-            w.tall_part = false;
-            fields_of.push(f);
-            adj.push(edges);
-        }
-        let sub: FxHashMap<TypeId, u32> =
-            cyclic_sccs(&adj).into_iter().zip(members).filter_map(|(s, &m)| s.map(|s| (m, s))).collect();
-        let Some((_, at, def, field, s)) = pick(prog, sigs, w, members, &sub, &cut) else { continue };
-        for (m, f) in members.iter().zip(&fields_of) {
-            let Some((d, fs)) = f else { continue };
-            if *d != def || sub.get(m) != Some(&s) {
-                continue;
-            }
-            for &(k, .., st) in fs {
-                if st.and_then(|st| sub.get(&st)) == Some(&s) {
-                    cut.insert((def, k));
-                }
-            }
-        }
-        let name = prog.decl_path(def);
-        let roles: Vec<(&str, Span)> = field.map(|(_, f)| ("field", f)).into_iter().collect();
-        out.extend(mk("E0423", None, &[("name", &name)], at, &roles));
+        Cycles::new(sigs, w, members).report(prog, sigs, w, &mut cut, &mut out);
     }
     out
+}
+
+/// A sub-component to report: its report's place as [`pick`] orders it (no field that writes a
+/// type of it, name, declaration), the position of the instance picked, and its number.
+type Queued = (bool, Span, u32, u32, u32);
+
+/// The parts graph of one component, split into the sub-components the cut fields leave.
+struct Cycles<'m> {
+    members: &'m [TypeId],
+    /// Per member: its fields, if an ADT instance; its edges to members, each with the field it
+    /// leaves by (`None`: a tuple, array, or range element).
+    fields: Vec<Option<InstFields>>,
+    edges: Vec<Vec<(u32, Option<usize>)>>,
+    /// The members that are instances of each declaration.
+    inst: FxHashMap<DeclId, Vec<u32>>,
+    /// The sub-component of each member on a cycle; per sub-component its members (ascending)
+    /// and, while no cut has touched it, its report.
+    sub: FxHashMap<TypeId, u32>,
+    subs: Vec<Vec<u32>>,
+    pick: Vec<Option<Pick>>,
+    /// The sub-components not split again, best report first.
+    queue: BinaryHeap<Reverse<Queued>>,
+    /// Scratch: the local index of each member in the part being split.
+    local: Vec<u32>,
+}
+
+impl<'m> Cycles<'m> {
+    fn new(sigs: &Sigs, w: &mut Walk<'_, '_>, members: &'m [TypeId]) -> Self {
+        let at_of: FxHashMap<TypeId, u32> = members.iter().enumerate().map(|(k, &m)| (m, k as u32)).collect();
+        let mut fields = Vec::with_capacity(members.len());
+        let mut edges = Vec::with_capacity(members.len());
+        let mut inst: FxHashMap<DeclId, Vec<u32>> = FxHashMap::default();
+        for (k, &m) in members.iter().enumerate() {
+            let f = inst_fields(sigs, w, m);
+            let e: Vec<(u32, Option<usize>)> = match &f {
+                Some((def, fs)) => {
+                    inst.entry(*def).or_default().push(k as u32);
+                    fs.iter().filter_map(|&(x, .., st)| Some((*at_of.get(&st?)?, Some(x)))).collect()
+                }
+                None => w.parts(m).iter().filter_map(|p| Some((*at_of.get(p)?, None))).collect(),
+            };
+            w.tall_part = false;
+            fields.push(f);
+            edges.push(e);
+        }
+        let local = vec![u32::MAX; members.len()];
+        let (sub, subs, pick, queue) = (FxHashMap::default(), Vec::new(), Vec::new(), BinaryHeap::new());
+        Cycles { members, fields, edges, inst, sub, subs, pick, queue, local }
+    }
+
+    /// E0423 for each cycle the component has left (module docs): best report first; a report
+    /// cuts its declaration's fields on its cycle, and every sub-component with an instance of
+    /// that declaration is split again, until no cycle is left. A sub-component no cut touches
+    /// is split once, so the cost is linear in the component plus the parts split again.
+    fn report(
+        mut self,
+        prog: &Program,
+        sigs: &Sigs,
+        w: &mut Walk<'_, '_>,
+        cut: &mut FxHashSet<(DeclId, usize)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        let all: Vec<u32> = (0..self.members.len() as u32).collect();
+        self.split(prog, sigs, w, &all, cut);
+        while let Some(Reverse((.., id))) = self.queue.pop() {
+            let Some((_, at, def, field, s, _)) = self.pick[id as usize].take() else { continue };
+            for &k in &self.subs[id as usize] {
+                let Some((d, fs)) = &self.fields[k as usize] else { continue };
+                if *d != def {
+                    continue;
+                }
+                for &(x, .., st) in fs {
+                    if st.and_then(|st| self.sub.get(&st)) == Some(&s) {
+                        cut.insert((def, x));
+                    }
+                }
+            }
+            let name = prog.decl_path(def);
+            let roles: Vec<(&str, Span)> = field.map(|(_, f)| ("field", f)).into_iter().collect();
+            out.extend(mk("E0423", None, &[("name", &name)], at, &roles));
+            // the parts the cut fields change: this one and each with an instance of `def`
+            let mut touched = vec![id];
+            for &k in self.inst.get(&def).map_or(&[][..], |v| v) {
+                if let Some(&t) = self.sub.get(&self.members[k as usize])
+                    && self.pick[t as usize].take().is_some()
+                {
+                    touched.push(t);
+                }
+            }
+            for t in touched {
+                let nodes = std::mem::take(&mut self.subs[t as usize]);
+                for &k in &nodes {
+                    self.sub.remove(&self.members[k as usize]);
+                }
+                self.split(prog, sigs, w, &nodes, cut);
+            }
+        }
+    }
+
+    /// Splits `nodes` (ascending) into the cycles left without the fields in `cut`, each queued
+    /// with its report.
+    fn split(
+        &mut self,
+        prog: &Program,
+        sigs: &Sigs,
+        w: &mut Walk<'_, '_>,
+        nodes: &[u32],
+        cut: &FxHashSet<(DeclId, usize)>,
+    ) {
+        for (j, &k) in nodes.iter().enumerate() {
+            self.local[k as usize] = j as u32;
+        }
+        let adj: Vec<Vec<u32>> = nodes
+            .iter()
+            .map(|&k| {
+                let def = self.fields[k as usize].as_ref().map(|f| f.0);
+                self.edges[k as usize]
+                    .iter()
+                    .filter(|(_, f)| !f.is_some_and(|x| def.is_some_and(|d| cut.contains(&(d, x)))))
+                    .map(|&(p, _)| self.local[p as usize])
+                    .filter(|&q| q != u32::MAX)
+                    .collect()
+            })
+            .collect();
+        for &k in nodes {
+            self.local[k as usize] = u32::MAX;
+        }
+        let first = self.subs.len() as u32;
+        for (&k, s) in nodes.iter().zip(cyclic_sccs(&adj)) {
+            let Some(s) = s else { continue };
+            let id = first + s;
+            while self.subs.len() <= id as usize {
+                self.subs.push(Vec::new());
+                self.pick.push(None);
+            }
+            self.subs[id as usize].push(k);
+            self.sub.insert(self.members[k as usize], id);
+        }
+        for id in first..self.subs.len() as u32 {
+            let ms: Vec<TypeId> = self.subs[id as usize].iter().map(|&k| self.members[k as usize]).collect();
+            let p = pick(prog, sigs, w, &ms, &self.sub, cut);
+            if let Some((writes, at, def, _, _, j)) = p {
+                self.queue.push(Reverse((!writes, at, def.0, self.subs[id as usize][j], id)));
+            }
+            self.pick[id as usize] = p;
+        }
+    }
 }
 
 /// The roots of the declarations, sorted by span: per declaration of an item that parsed, a

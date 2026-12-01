@@ -15,12 +15,14 @@
 // field that writes a type of it (the field type as written, through tuple, array, and range
 // elements and type arguments), else at the first with an instance in it; the label at that
 // field (the first that writes, else the first whose type is in the component). Components are
-// taken in that order, each re-split on its own members with the fields cut that earlier reports
-// put on their cycles (every field of the reported declaration whose type is in the reported
-// sub-component, at each of its instances there): one with no cycle left is the same cycle at
-// other args and is not reported, one with a cycle left is reported on what is left. Each
-// component is handled once: the cost is linear in the parts graph, plus, per member, the
-// written parts of its declaration's fields.
+// taken in that order. A report cuts the fields on its cycle (every field of the reported
+// declaration whose type is in the reported sub-component, at each of its instances there); a
+// component is split on its own members into the cycles left once the fields of every report
+// before are cut, and they are reported in turn, best first by the same rule, until none is
+// left: one with no cycle left is the same cycle at other args and is not reported, every other
+// is reported in the same run. Only the sub-components with an instance of a reported
+// declaration are split again: the cost is linear in the parts graph plus the parts split
+// again, plus, per member, the written parts of its declaration's fields.
 //
 // The type budget (E0902 case `types`): on top of the types the signatures' alias substitutions
 // created (`sigs`), the walk counts the types its field substitutions create, over the roots in
@@ -437,12 +439,14 @@ fn before(a: (bool, u32, u32, u32, u32), b: (bool, u32, u32, u32, u32)) -> bool 
 
 // The declaration to report a component at (module docs) among its members: (decl or NONE, the
 // field's flat index or NONE, whether that field writes a type of the component, the
-// sub-component). `sub` numbers the sub-components of the members (NONE: on no cycle); a field
-// counts if it is not cut and its type is in its holder's sub-component.
-fn pick(tab: &types.Table, sh: &layout.Shapes, pa: &layout.Parts, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, members: &[u32], sub: &[u32], cut: &[bool], mk: &mut Marks) -> (u32, u32, bool, u32) {
+// sub-component, the position in `members` of the instance picked). `sub` numbers the
+// sub-components of the members (NONE: on no cycle); a field counts if it is not cut and its
+// type is in its holder's sub-component.
+fn pick(tab: &types.Table, sh: &layout.Shapes, pa: &layout.Parts, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, members: &[u32], sub: &[u32], cut: &[bool], mk: &mut Marks) -> (u32, u32, bool, u32, u32) {
     let mut best = (false, 0u32, 0u32, 0u32, NONE);
     let mut b_field = NONE;
     let mut b_sub = NONE;
+    let mut b_at = NONE;
     for j in 0..members.len() {
         let m = members[j];
         let s = sub[m as usize];
@@ -472,10 +476,11 @@ fn pick(tab: &types.Table, sh: &layout.Shapes, pa: &layout.Parts, ds: &decls.Dec
             best = here;
             b_field = field;
             b_sub = s;
+            b_at = j as% u32;
         }
     }
     let (bw, _, _, _, bd) = best;
-    return (bd, b_field, bw, b_sub);
+    return (bd, b_field, bw, b_sub, b_at);
 }
 
 // The cyclic strongly connected components of a graph on 0..n (edges of v:
@@ -660,7 +665,7 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
         for j in 0..ms.len() {
             sub.as_mut_slice()[ms[j] as usize] = 0;
         }
-        let (def, _, writes, _) = pick(tab, &sh, &pa, ds, md, lx, set, t, ms, sub.as_slice(), cut.as_slice(), &mut mk);
+        let (def, _, writes, _, _) = pick(tab, &sh, &pa, ds, md, lx, set, t, ms, sub.as_slice(), cut.as_slice(), &mut mk);
         for j in 0..ms.len() {
             sub.as_mut_slice()[ms[j] as usize] = NONE;
         }
@@ -683,61 +688,39 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
     order = then_by(order.as_slice(), k_at.as_slice());
     order = then_by(order.as_slice(), k_flag.as_slice());
     let (mkeys, mids) = layout.members(ds);
-    let mut e_lo = vec.Vec::<u32>.new();
-    let mut e_dst = vec.Vec::<u32>.new();
+    let mut cy = new_cycles();
     let mut path = vec.Vec::<u8>.new();
+    let mut nodes = vec.Vec::<u32>.new();
+    let mut touched = vec.Vec::<u32>.new();
+    let mut tmp = vec.Vec::<u32>.new();
     for j in 0..nc {
         let c = order.as_slice()[j] as usize;
         if k_flag.as_slice()[c] == 0 { continue; }
         let ms = w.comps.row(c);
+        graph(&mut cy, tab, &sh, &pa, ms, &mut pos);
+        nodes.clear();
         for k in 0..ms.len() {
-            pos.as_mut_slice()[ms[k] as usize] = k as% u32;
+            nodes.push(k as% u32);
         }
-        // the parts graph on the members, without the fields cut
-        e_lo.clear();
-        e_dst.clear();
-        for k in 0..ms.len() {
-            e_lo.push(e_dst.len() as% u32);
-            let m = ms[k];
-            let tag = tab.tag_of(m);
-            if tag == types.TK_ADT {
-                let def = tab.a_of(m);
-                if sh.kind_of(def) == layout.SK_NONE { continue; }
-                let fs = pa.fields(m);
-                if fs.len() == 0 { continue; }
-                let base = field_base(&sh, def);
-                for x in 0..fs.len() {
-                    if cut.as_slice()[base + x] || !kinds.real(fs[x]) { continue; }
-                    let p = pos.as_slice()[fs[x] as usize];
-                    if p != NONE { e_dst.push(p); }
-                }
-            } else if tag == types.TK_ARRAY || tag == types.TK_RANGE || tag == types.TK_VECTOR {
-                let p = pos.as_slice()[tab.a_of(m) as usize];
-                if p != NONE { e_dst.push(p); }
-            } else if tag == types.TK_TUPLE {
-                let xs = tab.x(m);
-                for x in 0..xs.len() {
-                    let p = pos.as_slice()[xs[x] as usize];
-                    if p != NONE { e_dst.push(p); }
-                }
-            }
-        }
-        e_lo.push(e_dst.len() as% u32);
-        let subs = cyclic_sccs(ms.len(), e_lo.as_slice(), e_dst.as_slice());
-        for k in 0..ms.len() {
-            sub.as_mut_slice()[ms[k] as usize] = subs.as_slice()[k];
-        }
-        let (def, field, _, s) = pick(tab, &sh, &pa, ds, md, lx, set, t, ms, sub.as_slice(), cut.as_slice(), &mut mk);
-        if def != NONE {
+        split(&mut cy, tab, &sh, &pa, ds, md, lx, set, t, ms, nodes.as_slice(), &mut sub, cut.as_slice(), &mut mk, &mut tmp);
+        // the cycles left, best report first (module docs)
+        loop {
+            let id = cy.pop();
+            if id == NONE { break; }
+            let iu = id as usize;
+            if !cy.live.as_slice()[iu] { continue; }
+            cy.live.as_mut_slice()[iu] = false;
+            let def = cy.k_d.as_slice()[iu];
+            let field = cy.k_field.as_slice()[iu];
             // a fix at the reported declaration fixes every instance of this cycle
-            for k in 0..ms.len() {
-                let m = ms[k];
-                if tab.tag_of(m) != types.TK_ADT || tab.a_of(m) != def || sub.as_slice()[m as usize] != s { continue; }
-                let fs = pa.fields(m);
-                if fs.len() == 0 { continue; }
+            let lo = cy.s_lo.as_slice()[iu] as usize;
+            for q in lo..lo + cy.s_n.as_slice()[iu] as usize {
+                let k = cy.pool.as_slice()[q] as usize;
+                if cy.def.as_slice()[k] != def { continue; }
+                let fs = pa.fields(ms[k]);
                 let base = field_base(&sh, def);
                 for x in 0..fs.len() {
-                    if kinds.real(fs[x]) && sub.as_slice()[fs[x] as usize] == s { cut.as_mut_slice()[base + x] = true; }
+                    if kinds.real(fs[x]) && sub.as_slice()[fs[x] as usize] == id { cut.as_mut_slice()[base + x] = true; }
                 }
             }
             let (nf, ns, nz) = decls.span(ds, md, lx, set, t, def);
@@ -750,6 +733,30 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
                 d.role("field", ff, fs2, fz);
             }
             d.end(nf, ns, nz);
+            // the parts the cut fields change: this one and each with an instance of `def`
+            touched.clear();
+            touched.push(id);
+            let mut q = search.lower_bound(cy.inst.as_slice(), (def as u64) << 32);
+            while q < cy.inst.len() && (cy.inst.as_slice()[q] >> 32) as% u32 == def {
+                let k = cy.inst.as_slice()[q] as% u32;
+                let s2 = sub.as_slice()[ms[k as usize] as usize];
+                if s2 != NONE && cy.live.as_slice()[s2 as usize] {
+                    cy.live.as_mut_slice()[s2 as usize] = false;
+                    touched.push(s2);
+                }
+                q = q + 1;
+            }
+            for x in 0..touched.len() {
+                let tu = touched.as_slice()[x] as usize;
+                let tlo = cy.s_lo.as_slice()[tu] as usize;
+                nodes.clear();
+                for q2 in tlo..tlo + cy.s_n.as_slice()[tu] as usize {
+                    let k = cy.pool.as_slice()[q2];
+                    nodes.push(k);
+                    sub.as_mut_slice()[ms[k as usize] as usize] = NONE;
+                }
+                split(&mut cy, tab, &sh, &pa, ds, md, lx, set, t, ms, nodes.as_slice(), &mut sub, cut.as_slice(), &mut mk, &mut tmp);
+            }
         }
         for k in 0..ms.len() {
             sub.as_mut_slice()[ms[k] as usize] = NONE;
@@ -757,6 +764,249 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
         }
     }
     return false;
+}
+
+// The cycles of one component (positions 0..n of its members), split again by the fields cut.
+struct Cycles {
+    // per member: its edges to members `dst[lo[k]..lo[k + 1]]`, each with the flat field it
+    // leaves by (NONE: an element), and its declaration if an instance of a struct or enum
+    lo: vec.Vec<u32>,
+    dst: vec.Vec<u32>,
+    fld: vec.Vec<u32>,
+    def: vec.Vec<u32>,
+    // the members by declaration: decl << 32 | position, sorted
+    inst: vec.Vec<u64>,
+    // per sub-component: its members (ascending) at `pool[s_lo[s]..s_lo[s] + s_n[s]]`; whether
+    // its report is still to come, and that report: (writes, file, start, size, decl), the
+    // field, the position of the instance picked
+    s_lo: vec.Vec<u32>,
+    s_n: vec.Vec<u32>,
+    pool: vec.Vec<u32>,
+    live: vec.Vec<bool>,
+    k_w: vec.Vec<bool>,
+    k_f: vec.Vec<u32>,
+    k_s: vec.Vec<u32>,
+    k_z: vec.Vec<u32>,
+    k_d: vec.Vec<u32>,
+    k_field: vec.Vec<u32>,
+    k_pos: vec.Vec<u32>,
+    // the sub-components to report, a binary heap best first
+    heap: vec.Vec<u32>,
+    // scratch: the local index of each member in the part being split, and that part's graph
+    local: vec.Vec<u32>,
+    a_lo: vec.Vec<u32>,
+    a_dst: vec.Vec<u32>,
+}
+
+fn new_cycles() -> Cycles {
+    return Cycles.{ lo: vec.Vec::<u32>.new(), dst: vec.Vec::<u32>.new(), fld: vec.Vec::<u32>.new(), def: vec.Vec::<u32>.new(), inst: vec.Vec::<u64>.new(), s_lo: vec.Vec::<u32>.new(), s_n: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new(), live: vec.Vec::<bool>.new(), k_w: vec.Vec::<bool>.new(), k_f: vec.Vec::<u32>.new(), k_s: vec.Vec::<u32>.new(), k_z: vec.Vec::<u32>.new(), k_d: vec.Vec::<u32>.new(), k_field: vec.Vec::<u32>.new(), k_pos: vec.Vec::<u32>.new(), heap: vec.Vec::<u32>.new(), local: vec.Vec::<u32>.new(), a_lo: vec.Vec::<u32>.new(), a_dst: vec.Vec::<u32>.new() };
+}
+
+impl Cycles {
+    // Whether sub-component a is reported before b: the better place, then the instance first in
+    // the component.
+    fn ahead(&self, a: u32, b: u32) -> bool {
+        let x = a as usize;
+        let y = b as usize;
+        let ka = (self.k_w.as_slice()[x], self.k_f.as_slice()[x], self.k_s.as_slice()[x], self.k_z.as_slice()[x], self.k_d.as_slice()[x]);
+        let kb = (self.k_w.as_slice()[y], self.k_f.as_slice()[y], self.k_s.as_slice()[y], self.k_z.as_slice()[y], self.k_d.as_slice()[y]);
+        if before(ka, kb) { return true; }
+        if before(kb, ka) { return false; }
+        return self.k_pos.as_slice()[x] < self.k_pos.as_slice()[y];
+    }
+
+    fn push(&mut self, id: u32) {
+        self.heap.push(id);
+        let mut i = self.heap.len() - 1;
+        while i > 0 {
+            let p = (i - 1) / 2;
+            let hi = self.heap.as_slice()[i];
+            let hp = self.heap.as_slice()[p];
+            if !self.ahead(hi, hp) { break; }
+            self.heap.as_mut_slice()[i] = hp;
+            self.heap.as_mut_slice()[p] = hi;
+            i = p;
+        }
+    }
+
+    // The best sub-component queued, NONE when none is.
+    fn pop(&mut self) -> u32 {
+        let n = self.heap.len();
+        if n == 0 { return NONE; }
+        let top = self.heap.as_slice()[0];
+        let last = self.heap.as_slice()[n - 1];
+        self.heap.truncate(n - 1);
+        if n == 1 { return top; }
+        self.heap.as_mut_slice()[0] = last;
+        let m = n - 1;
+        let mut i: usize = 0;
+        loop {
+            let l = 2 * i + 1;
+            if l >= m { break; }
+            let mut b = l;
+            if l + 1 < m && self.ahead(self.heap.as_slice()[l + 1], self.heap.as_slice()[l]) { b = l + 1; }
+            let hb = self.heap.as_slice()[b];
+            let hi = self.heap.as_slice()[i];
+            if !self.ahead(hb, hi) { break; }
+            self.heap.as_mut_slice()[i] = hb;
+            self.heap.as_mut_slice()[b] = hi;
+            i = b;
+        }
+        return top;
+    }
+}
+
+// The parts graph of component ms (every field, cut or not) and its instances by declaration;
+// `pos` maps each member to its position (put back by the caller).
+fn graph(c: &mut Cycles, tab: &types.Table, sh: &layout.Shapes, pa: &layout.Parts, ms: &[u32], pos: &mut vec.Vec<u32>) {
+    for k in 0..ms.len() {
+        pos.as_mut_slice()[ms[k] as usize] = k as% u32;
+    }
+    c.lo.clear();
+    c.dst.clear();
+    c.fld.clear();
+    c.def.clear();
+    c.s_lo.clear();
+    c.s_n.clear();
+    c.pool.clear();
+    c.live.clear();
+    c.k_w.clear();
+    c.k_f.clear();
+    c.k_s.clear();
+    c.k_z.clear();
+    c.k_d.clear();
+    c.k_field.clear();
+    c.k_pos.clear();
+    c.heap.clear();
+    c.local.clear();
+    let mut keys = vec.Vec::<u64>.new();
+    for k in 0..ms.len() {
+        c.lo.push(c.dst.len() as% u32);
+        c.local.push(NONE);
+        let m = ms[k];
+        let tag = tab.tag_of(m);
+        let mut def = NONE;
+        if tag == types.TK_ADT && sh.kind_of(tab.a_of(m)) != layout.SK_NONE {
+            def = tab.a_of(m);
+            keys.push(((def as u64) << 32) | k as u64);
+            let fs = pa.fields(m);
+            let base = if fs.len() == 0 then 0usize else field_base(sh, def);
+            for x in 0..fs.len() {
+                if !kinds.real(fs[x]) { continue; }
+                let p = pos.as_slice()[fs[x] as usize];
+                if p == NONE { continue; }
+                c.dst.push(p);
+                c.fld.push((base + x) as% u32);
+            }
+        } else if tag == types.TK_ARRAY || tag == types.TK_RANGE || tag == types.TK_VECTOR {
+            let p = pos.as_slice()[tab.a_of(m) as usize];
+            if p != NONE {
+                c.dst.push(p);
+                c.fld.push(NONE);
+            }
+        } else if tag == types.TK_TUPLE {
+            let xs = tab.x(m);
+            for x in 0..xs.len() {
+                let p = pos.as_slice()[xs[x] as usize];
+                if p == NONE { continue; }
+                c.dst.push(p);
+                c.fld.push(NONE);
+            }
+        }
+        c.def.push(def);
+    }
+    c.lo.push(c.dst.len() as% u32);
+    let perm = sort.sort_perm(keys.as_slice());
+    c.inst.clear();
+    for j in 0..perm.len() {
+        c.inst.push(keys.as_slice()[perm.as_slice()[j] as usize]);
+    }
+}
+
+// Splits the members at `nodes` (ascending) into the cycles left without the fields cut; each
+// becomes a sub-component (in `sub` too) and is queued with its report.
+fn split(c: &mut Cycles, tab: &types.Table, sh: &layout.Shapes, pa: &layout.Parts, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, ms: &[u32], nodes: &[u32], sub: &mut vec.Vec<u32>, cut: &[bool], mk: &mut Marks, tmp: &mut vec.Vec<u32>) {
+    for j in 0..nodes.len() {
+        c.local.as_mut_slice()[nodes[j] as usize] = j as% u32;
+    }
+    c.a_lo.clear();
+    c.a_dst.clear();
+    for j in 0..nodes.len() {
+        c.a_lo.push(c.a_dst.len() as% u32);
+        let k = nodes[j] as usize;
+        for e in c.lo.as_slice()[k] as usize..c.lo.as_slice()[k + 1] as usize {
+            let f = c.fld.as_slice()[e];
+            if f != NONE && cut[f as usize] { continue; }
+            let q = c.local.as_slice()[c.dst.as_slice()[e] as usize];
+            if q != NONE { c.a_dst.push(q); }
+        }
+    }
+    c.a_lo.push(c.a_dst.len() as% u32);
+    for j in 0..nodes.len() {
+        c.local.as_mut_slice()[nodes[j] as usize] = NONE;
+    }
+    let comp = cyclic_sccs(nodes.len(), c.a_lo.as_slice(), c.a_dst.as_slice());
+    let mut ng: usize = 0;
+    for j in 0..comp.len() {
+        let g = comp.as_slice()[j];
+        if g != NONE && g as usize + 1 > ng { ng = g as usize + 1; }
+    }
+    // the members of each cycle in place by a counting sort, ascending inside each
+    let mut at = col.filled(ng, 0u32);
+    for j in 0..comp.len() {
+        let g = comp.as_slice()[j];
+        if g == NONE { continue; }
+        let n = at.as_slice()[g as usize];
+        at.as_mut_slice()[g as usize] = n + 1;
+    }
+    let first = c.s_lo.len();
+    let mut next = c.pool.len() as% u32;
+    for g in 0..ng {
+        let n = at.as_slice()[g];
+        c.s_lo.push(next);
+        c.s_n.push(n);
+        c.live.push(false);
+        c.k_w.push(false);
+        c.k_f.push(0);
+        c.k_s.push(0);
+        c.k_z.push(0);
+        c.k_d.push(NONE);
+        c.k_field.push(NONE);
+        c.k_pos.push(0);
+        at.as_mut_slice()[g] = next;
+        next = next + n;
+    }
+    while c.pool.len() < next as usize {
+        c.pool.push(0);
+    }
+    for j in 0..comp.len() {
+        let g = comp.as_slice()[j];
+        if g == NONE { continue; }
+        let x = at.as_slice()[g as usize];
+        c.pool.as_mut_slice()[x as usize] = nodes[j];
+        at.as_mut_slice()[g as usize] = x + 1;
+        sub.as_mut_slice()[ms[nodes[j] as usize] as usize] = (first + g as usize) as% u32;
+    }
+    for g in 0..ng {
+        let id = first + g;
+        let lo = c.s_lo.as_slice()[id] as usize;
+        tmp.clear();
+        for q in lo..lo + c.s_n.as_slice()[id] as usize {
+            tmp.push(ms[c.pool.as_slice()[q] as usize]);
+        }
+        let (def, field, writes, _, j) = pick(tab, sh, pa, ds, md, lx, set, t, tmp.as_slice(), sub.as_slice(), cut, mk);
+        if def == NONE { continue; }
+        let (f, s, z) = decls.span(ds, md, lx, set, t, def);
+        c.live.as_mut_slice()[id] = true;
+        c.k_w.as_mut_slice()[id] = writes;
+        c.k_f.as_mut_slice()[id] = f;
+        c.k_s.as_mut_slice()[id] = s;
+        c.k_z.as_mut_slice()[id] = z;
+        c.k_d.as_mut_slice()[id] = def;
+        c.k_field.as_mut_slice()[id] = field;
+        c.k_pos.as_mut_slice()[id] = c.pool.as_slice()[lo + j as usize];
+        c.push(id as% u32);
+    }
 }
 
 // Actions of the signature walk (module docs), run last pushed first; each holds three words.

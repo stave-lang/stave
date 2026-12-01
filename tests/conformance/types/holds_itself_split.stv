@@ -1,0 +1,33 @@
+//~ CHECK-ONLY
+// E0423 for every cycle a component has left once the fields on the cycles reported before are
+// cut, in the same run. `X` and `Y` each hold themselves through `G`'s `t` and meet only through
+// `G`'s own cycle (`n`), reported first: all three are reported, and so are `X0`, `X1`, `X2`.
+// The report at `P` cuts `P.q`; `Q` still holds itself through `S`, so it is reported too, and
+// `U` still holds itself through its `o` once `V.u` is cut. `Z` holds `G` behind a pointer.
+struct G<T, U> { n: Option<G<U, T>>, t: T } //~ ERROR E0423
+
+struct X { g: G<X, Y> } //~ ERROR E0423
+
+struct Y { g: G<Y, X> } //~ ERROR E0423
+
+struct X0 { g: G<X0, X1> } //~ ERROR E0423
+
+struct X1 { g: G<X1, X2> } //~ ERROR E0423
+
+struct X2 { g: G<X2, X0> } //~ ERROR E0423
+
+struct P { q: Q } //~ ERROR E0423
+
+struct Q { p: P, s: S } //~ ERROR E0423
+
+struct S { q: Q }
+
+struct V { u: U } //~ ERROR E0423
+
+struct U { o: Option<U>, v: V } //~ ERROR E0423
+
+struct Z { g: *const G<Z, u8> }
+
+fn main() -> i32 {
+    return 0;
+}

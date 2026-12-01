@@ -2,7 +2,8 @@
 // E0423 for every separate cycle in one run: `B` holds `A<B>`, which holds `B` (its `t`), a
 // cycle apart from `A`'s own (`n`) that stays once `n` is behind a pointer, so both are
 // reported. The same cycle at other args (`L<u8>`, `L<u16>`, `W<u32>`) is reported once, also
-// with two fields on it; one strongly connected component is reported once (`M`, `N`).
+// with two fields on it; a component whose cycles all pass through the fields of its report is
+// reported once (`M`, `N`).
 struct A<T> { n: Option<A<T>>, t: T } //~ ERROR E0423
 
 struct B { x: A<B> } //~ ERROR E0423
