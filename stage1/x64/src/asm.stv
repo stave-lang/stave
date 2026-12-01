@@ -1,1 +1,802 @@
-// The assembler core: the code buffer, labels, fixups, relocations, and the feature record.
+// The assembler core: the code buffer of one fn with its labels, fixups, relocations, line rows,
+// and feature record; the operand types; and the writers every encoding shares (the REX and VEX
+// prefixes, ModRM, SIB, displacement). Branches to labels are always rel32, so code size never
+// depends on label distance and a fixup is patched in place. Operand order is Intel: destination
+// first. Every operand combination the hardware rejects is an `EncError`, never some bytes.
+import ir.bytes;
+import ir.features;
+import std.vec;
+
+// The bit of `avx` in `ir.features`: the feature every VEX instruction records.
+pub const F_AVX: usize = 1;
+
+// The largest fn: rel32 fields reach any offset below it.
+const MAX_CODE: usize = 0x7fff_ffff;
+
+// A general-purpose register, `rax`..`r15` as 0..16.
+pub struct Gpr {
+    n: u8,
+}
+
+impl Copy for Gpr {}
+
+impl Gpr {
+    pub fn new(n: u8) -> Option<Gpr> {
+        return if n < 16 then Option.Some(Gpr.{ n: n }) else Option.None;
+    }
+
+    pub fn num(self) -> u8 {
+        return self.n;
+    }
+}
+
+pub const RAX: Gpr = Gpr.{ n: 0 };
+pub const RCX: Gpr = Gpr.{ n: 1 };
+pub const RDX: Gpr = Gpr.{ n: 2 };
+pub const RBX: Gpr = Gpr.{ n: 3 };
+pub const RSP: Gpr = Gpr.{ n: 4 };
+pub const RBP: Gpr = Gpr.{ n: 5 };
+pub const RSI: Gpr = Gpr.{ n: 6 };
+pub const RDI: Gpr = Gpr.{ n: 7 };
+pub const R8: Gpr = Gpr.{ n: 8 };
+pub const R9: Gpr = Gpr.{ n: 9 };
+pub const R10: Gpr = Gpr.{ n: 10 };
+pub const R11: Gpr = Gpr.{ n: 11 };
+pub const R12: Gpr = Gpr.{ n: 12 };
+pub const R13: Gpr = Gpr.{ n: 13 };
+pub const R14: Gpr = Gpr.{ n: 14 };
+pub const R15: Gpr = Gpr.{ n: 15 };
+
+// An SSE register `xmm0`..`xmm15`.
+pub struct Xmm {
+    n: u8,
+}
+
+impl Copy for Xmm {}
+
+impl Xmm {
+    pub fn new(n: u8) -> Option<Xmm> {
+        return if n < 16 then Option.Some(Xmm.{ n: n }) else Option.None;
+    }
+
+    // `xmm(n & 15)`: total, for register tables.
+    pub fn of_low(n: u8) -> Xmm {
+        return Xmm.{ n: n & 15 };
+    }
+
+    pub fn num(self) -> u8 {
+        return self.n;
+    }
+}
+
+// Operand size of an integer instruction; a 32-bit write zeroes the upper half of the register.
+pub enum Size {
+    B,
+    W,
+    D,
+    Q,
+}
+
+impl Copy for Size {}
+
+impl Size {
+    pub fn bits(self) -> u32 {
+        return match self {
+            Size.B => 8u32,
+            Size.W => 16u32,
+            Size.D => 32u32,
+            Size.Q => 64u32,
+        };
+    }
+
+    pub fn bytes(self) -> u8 {
+        return (self.bits() / 8) as% u8;
+    }
+}
+
+// Condition codes: the low nibble of `jcc`, `setcc`, `cmovcc`.
+pub enum Cond {
+    O,
+    No,
+    B,
+    Ae,
+    E,
+    Ne,
+    Be,
+    A,
+    S,
+    Ns,
+    P,
+    Np,
+    L,
+    Ge,
+    Le,
+    G,
+}
+
+impl Copy for Cond {}
+
+// Carry set and clear, zero and not zero: the other names of `B`, `Ae`, `E`, `Ne`.
+pub const COND_C: Cond = Cond.B;
+pub const COND_NC: Cond = Cond.Ae;
+pub const COND_Z: Cond = Cond.E;
+pub const COND_NZ: Cond = Cond.Ne;
+
+impl Cond {
+    pub fn code(self) -> u8 {
+        return match self {
+            Cond.O => 0u8,
+            Cond.No => 1u8,
+            Cond.B => 2u8,
+            Cond.Ae => 3u8,
+            Cond.E => 4u8,
+            Cond.Ne => 5u8,
+            Cond.Be => 6u8,
+            Cond.A => 7u8,
+            Cond.S => 8u8,
+            Cond.Ns => 9u8,
+            Cond.P => 10u8,
+            Cond.Np => 11u8,
+            Cond.L => 12u8,
+            Cond.Ge => 13u8,
+            Cond.Le => 14u8,
+            Cond.G => 15u8,
+        };
+    }
+
+    // The condition of code c & 15.
+    pub fn of_code(c: u8) -> Cond {
+        return match c & 15 {
+            0 => Cond.O,
+            1 => Cond.No,
+            2 => Cond.B,
+            3 => Cond.Ae,
+            4 => Cond.E,
+            5 => Cond.Ne,
+            6 => Cond.Be,
+            7 => Cond.A,
+            8 => Cond.S,
+            9 => Cond.Ns,
+            10 => Cond.P,
+            11 => Cond.Np,
+            12 => Cond.L,
+            13 => Cond.Ge,
+            14 => Cond.Le,
+            _ => Cond.G,
+        };
+    }
+
+    // The opposite condition: the codes pair up by their low bit.
+    pub fn negate(self) -> Cond {
+        return Cond.of_code(self.code() ^ 1);
+    }
+}
+
+// Index scale of a memory operand.
+pub enum Scale {
+    S1,
+    S2,
+    S4,
+    S8,
+}
+
+impl Copy for Scale {}
+
+impl Scale {
+    // The SIB scale field in place: log2 of the factor in bits 6..8.
+    pub fn sib_ss(self) -> u8 {
+        return match self {
+            Scale.S1 => 0u8,
+            Scale.S2 => 0x40u8,
+            Scale.S4 => 0x80u8,
+            Scale.S8 => 0xc0u8,
+        };
+    }
+}
+
+// A position in the code buffer, bound once with `Asm.bind`.
+pub struct Label {
+    id: u32,
+}
+
+impl Copy for Label {}
+
+impl Label {
+    pub fn id(self) -> u32 {
+        return self.id;
+    }
+}
+
+// Target of a RIP-relative operand: a label of this buffer or a symbol (a relocation).
+pub enum Target {
+    Label(Label),
+    Sym(u32),
+}
+
+impl Copy for Target {}
+
+// A memory operand: `[base + index * scale + disp]` (either register may be absent; neither is
+// `[disp32]`, absolute; `rsp` is never an index), or `[rip + target + disp]`.
+pub enum Mem {
+    Sib { base: Option<Gpr>, index: Option<(Gpr, Scale)>, disp: i32 },
+    Rip { target: Target, disp: i32 },
+}
+
+impl Copy for Mem {}
+
+impl Mem {
+    pub fn base(base: Gpr, disp: i32) -> Mem {
+        return Mem.Sib.{ base: Option.Some(base), index: Option.None, disp: disp };
+    }
+
+    pub fn index(base: Gpr, index: Gpr, scale: Scale, disp: i32) -> Mem {
+        return Mem.Sib.{ base: Option.Some(base), index: Option.Some((index, scale)), disp: disp };
+    }
+
+    pub fn rip_label(l: Label, disp: i32) -> Mem {
+        return Mem.Rip.{ target: Target.Label(l), disp: disp };
+    }
+
+    pub fn rip_sym(s: u32, disp: i32) -> Mem {
+        return Mem.Rip.{ target: Target.Sym(s), disp: disp };
+    }
+}
+
+// A general-purpose register or memory operand.
+pub enum Rm {
+    R(Gpr),
+    M(Mem),
+}
+
+impl Copy for Rm {}
+
+// An SSE register or memory operand.
+pub enum XRm {
+    X(Xmm),
+    M(Mem),
+}
+
+impl Copy for XRm {}
+
+// The r/m operand of one encoding: a register number of any class, memory, or vector-indexed
+// memory (gathers: the index is a vector register number).
+pub enum RmEnc {
+    Reg(u8),
+    Mem(Mem),
+    Vsib { base: Option<Gpr>, index: u8, scale: Scale, disp: i32 },
+}
+
+impl Copy for RmEnc {}
+
+pub fn rm_enc(r: Rm) -> RmEnc {
+    return match r {
+        Rm.R(g) => RmEnc.Reg(g.n),
+        Rm.M(m) => RmEnc.Mem(m),
+    };
+}
+
+pub fn xrm_enc(r: XRm) -> RmEnc {
+    return match r {
+        XRm.X(x) => RmEnc.Reg(x.n),
+        XRm.M(m) => RmEnc.Mem(m),
+    };
+}
+
+// Encoding errors. `Invalid` names the operand combination that does not exist.
+pub view enum EncError {
+    Invalid(&str),
+    ImmRange { imm: i64, bits: u32 },
+    LabelRebound(Label),
+    UnknownLabel(Label),
+    LabelUnbound(Label),
+    TooLarge,
+}
+
+// The error's text, as stage0 prints it.
+pub fn push_error(buf: &mut vec.Vec<u8>, e: &EncError) {
+    match e {
+        EncError.Invalid(w) => {
+            bytes.push_str(buf, "invalid operands: ");
+            bytes.push_str(buf, *w);
+        }
+        EncError.ImmRange.{ imm, bits } => {
+            bytes.push_str(buf, "immediate ");
+            push_i64(buf, *imm);
+            bytes.push_str(buf, " does not fit ");
+            bytes.push_u32(buf, *bits);
+            bytes.push_str(buf, " bits");
+        }
+        EncError.LabelRebound(l) => {
+            bytes.push_str(buf, "label ");
+            bytes.push_u32(buf, l.id);
+            bytes.push_str(buf, " bound twice");
+        }
+        EncError.UnknownLabel(l) => {
+            bytes.push_str(buf, "unknown label ");
+            bytes.push_u32(buf, l.id);
+        }
+        EncError.LabelUnbound(l) => {
+            bytes.push_str(buf, "label ");
+            bytes.push_u32(buf, l.id);
+            bytes.push_str(buf, " never bound");
+        }
+        EncError.TooLarge => { bytes.push_str(buf, "function too large"); }
+    }
+}
+
+// The decimal text of v, `-` first when negative.
+pub fn push_i64(buf: &mut vec.Vec<u8>, v: i64) {
+    if v < 0 {
+        buf.push(45);
+        bytes.push_u64(buf, 0u64 -% (v as% u64));
+    } else {
+        bytes.push_u64(buf, v as% u64);
+    }
+}
+
+// How a relocation field is patched: `rel32` (`S + A - P` as i32; calls use A = -4) or an
+// absolute 64-bit address (`S + A`, the `movabs` immediate).
+pub enum RelocKind {
+    X86Pc32,
+    Abs64,
+}
+
+impl Copy for RelocKind {}
+
+// A reference to symbol `sym` at byte `offset` of the fn's code.
+pub struct Reloc {
+    pub offset: u32,
+    pub kind: RelocKind,
+    pub sym: u32,
+    pub addend: i64,
+}
+
+impl Copy for Reloc {}
+
+// A line-table row: the code from `offset` on comes from `file` at `line`, `column`.
+pub struct LineRow {
+    pub offset: u32,
+    pub file: u32,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl Copy for LineRow {}
+
+// A finished fn: code with every label resolved, relocations, line rows.
+pub struct FuncCode {
+    pub code: vec.Vec<u8>,
+    pub relocs: vec.Vec<Reloc>,
+    pub lines: vec.Vec<LineRow>,
+}
+
+// A rel32 field at `at` holding `label - (at + 4) + bias`.
+struct Fixup {
+    at: u32,
+    label: Label,
+    bias: i64,
+}
+
+impl Copy for Fixup {}
+
+// The opcode bytes of one encoding (at most two after the prefixes).
+pub struct Opc {
+    b0: u8,
+    b1: u8,
+    n: u8,
+}
+
+impl Copy for Opc {}
+
+pub const OPC_NONE: Opc = Opc.{ b0: 0, b1: 0, n: 0 };
+
+pub fn opc1(a: u8) -> Opc {
+    return Opc.{ b0: a, b1: 0, n: 1 };
+}
+
+pub fn opc2(a: u8, b: u8) -> Opc {
+    return Opc.{ b0: a, b1: b, n: 2 };
+}
+
+// One legacy encoding: operand-size or SSE prefix, REX.W, a REX that byte registers `spl`..`dil`
+// need even when it is 0x40, the opcode, ModRM.reg (a register number or a `/digit`), the r/m
+// operand, and the number of immediate bytes that follow (RIP-relative displacements count from
+// the end of the instruction).
+pub struct Enc {
+    pub pfx: Option<u8>,
+    pub w: bool,
+    pub rex8: bool,
+    pub opc: Opc,
+    pub reg: u8,
+    pub rm: RmEnc,
+    pub trailing: u8,
+}
+
+impl Copy for Enc {}
+
+// The SIMD prefix a VEX prefix folds in, by its `pp` field.
+pub enum Pp {
+    N,
+    P66,
+    F3,
+    F2,
+}
+
+impl Copy for Pp {}
+
+impl Pp {
+    pub fn bits(self) -> u8 {
+        return match self {
+            Pp.N => 0u8,
+            Pp.P66 => 1u8,
+            Pp.F3 => 2u8,
+            Pp.F2 => 3u8,
+        };
+    }
+
+    // The prefix byte of the legacy encoding.
+    pub fn legacy(self) -> Option<u8> {
+        return match self {
+            Pp.N => Option.None,
+            Pp.P66 => Option.Some(0x66u8),
+            Pp.F3 => Option.Some(0xf3u8),
+            Pp.F2 => Option.Some(0xf2u8),
+        };
+    }
+}
+
+// The opcode map a VEX prefix selects: 0F, 0F38, 0F3A.
+pub enum Map {
+    M0F,
+    M0F38,
+    M0F3A,
+}
+
+impl Copy for Map {}
+
+impl Map {
+    pub fn bits(self) -> u8 {
+        return match self {
+            Map.M0F => 1u8,
+            Map.M0F38 => 2u8,
+            Map.M0F3A => 3u8,
+        };
+    }
+}
+
+// One VEX encoding: `C5 | C4` prefix, opcode, ModRM operand. `l256` is VEX.L; `vvvv` the extra
+// source register number (0 when unused); `trailing` the immediate bytes the caller writes after.
+pub struct Vex {
+    pub pp: Pp,
+    pub map: Map,
+    pub w: bool,
+    pub l256: bool,
+    pub opc: u8,
+    pub reg: u8,
+    pub vvvv: u8,
+    pub rm: RmEnc,
+    pub trailing: u8,
+}
+
+impl Copy for Vex {}
+
+pub fn fits_i8(v: i64) -> bool {
+    return v >= -128 && v <= 127;
+}
+
+// The code buffer of one fn.
+pub struct Asm {
+    buf: vec.Vec<u8>,
+    // The bound offset of each label.
+    labels: vec.Vec<Option<u32>>,
+    fixups: vec.Vec<Fixup>,
+    relocs: vec.Vec<Reloc>,
+    lines: vec.Vec<LineRow>,
+    // The scalar SSE encoders emit their VEX forms.
+    vex_scalars: bool,
+    // The features (bits of `ir.features`, closed under implication) of the instructions so far
+    // beyond the baseline.
+    used: u64,
+}
+
+impl Asm {
+    pub fn new() -> Asm {
+        return Asm.with_capacity(0, 0);
+    }
+
+    // An empty buffer with room for `n_bytes` of code and `n_labels` labels.
+    pub fn with_capacity(n_bytes: usize, n_labels: usize) -> Asm {
+        return Asm.{
+            buf: vec.Vec::<u8>.with_capacity(n_bytes),
+            labels: vec.Vec::<Option<u32>>.with_capacity(n_labels),
+            fixups: vec.Vec::<Fixup>.new(),
+            relocs: vec.Vec::<Reloc>.new(),
+            lines: vec.Vec::<LineRow>.new(),
+            vex_scalars: false,
+            used: 0,
+        };
+    }
+
+    // Makes the scalar SSE encoders emit their VEX forms, with the destination as the first
+    // source: the same low 128 bits, zeros above, no dependence on the `ymm` upper halves.
+    pub fn set_vex_scalars(&mut self, on: bool) {
+        self.vex_scalars = on;
+    }
+
+    pub fn vex_scalars(&self) -> bool {
+        return self.vex_scalars;
+    }
+
+    // The features the instructions encoded so far need beyond SSE4.2, closed.
+    pub fn features(&self) -> u64 {
+        return self.used;
+    }
+
+    // Records feature bit f (of `ir.features`).
+    pub fn note(&mut self, f: usize) {
+        self.used = features.closure(self.used | (1u64 << f as u64));
+    }
+
+    pub fn offset(&self) -> u32 {
+        return self.buf.len() as| u32;
+    }
+
+    pub fn bytes(&self) -> &[u8] from self {
+        return self.buf.as_slice();
+    }
+
+    pub fn relocs(&self) -> &[Reloc] from self {
+        return self.relocs.as_slice();
+    }
+
+    pub fn new_label(&mut self) -> Label {
+        self.labels.push(Option.None);
+        return Label.{ id: (self.labels.len() - 1) as% u32 };
+    }
+
+    pub fn bind(&mut self, l: Label) -> Result<(), EncError> {
+        let off = self.offset();
+        let i = l.id as usize;
+        if i >= self.labels.len() { return Result.Err(EncError.UnknownLabel(l)); }
+        match self.labels.as_slice()[i] {
+            Option.Some(_) => { return Result.Err(EncError.LabelRebound(l)); }
+            Option.None => { self.labels.as_mut_slice()[i] = Option.Some(off); }
+        }
+        return Result.Ok(());
+    }
+
+    // The bound offset of a label.
+    pub fn label_offset(&self, l: Label) -> Option<u32> {
+        let i = l.id as usize;
+        if i >= self.labels.len() { return Option.None; }
+        return self.labels.as_slice()[i];
+    }
+
+    // Starts a line-table row at the current offset; a row already at this offset is replaced.
+    pub fn line(&mut self, file: u32, line: u32, column: u32) {
+        let row = LineRow.{ offset: self.offset(), file: file, line: line, column: column };
+        let n = self.lines.len();
+        if n > 0 && self.lines.as_slice()[n - 1].offset == row.offset {
+            self.lines.as_mut_slice()[n - 1] = row;
+            return;
+        }
+        self.lines.push(row);
+    }
+
+    // Appends raw bytes.
+    pub fn raw(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+    }
+
+    pub fn put(&mut self, b: u8) {
+        self.buf.push(b);
+    }
+
+    // The low `n` bytes of v, little-endian.
+    pub fn put_le(&mut self, v: i64, n: u8) {
+        for k in 0..n {
+            self.buf.push((v >> ((k as i64) * 8)) as% u8);
+        }
+    }
+
+    // Pads with `nop`s (0x90) to a multiple of `n`, a power of two up to 4096.
+    pub fn align_to(&mut self, n: u32) -> Result<(), EncError> {
+        if n.popcount() != 1 || n > 4096 {
+            return Result.Err(EncError.Invalid("alignment must be a power of two ≤ 4096"));
+        }
+        while self.buf.len() % (n as usize) != 0 {
+            self.buf.push(0x90);
+        }
+        return Result.Ok(());
+    }
+
+    pub fn check_label(&self, l: Label) -> Result<(), EncError> {
+        if l.id as usize >= self.labels.len() { return Result.Err(EncError.UnknownLabel(l)); }
+        return Result.Ok(());
+    }
+
+    // A rel32 field to label l, resolved by `finish`.
+    pub fn rel32_label(&mut self, l: Label, bias: i64) {
+        let at = self.offset();
+        self.fixups.push(Fixup.{ at: at, label: l, bias: bias });
+        self.put_le(0, 4);
+    }
+
+    // A rel32 field to symbol s: a relocation.
+    pub fn rel32_sym(&mut self, s: u32, addend: i64) {
+        let at = self.offset();
+        self.relocs.push(Reloc.{ offset: at, kind: RelocKind.X86Pc32, sym: s, addend: addend });
+        self.put_le(0, 4);
+    }
+
+    // A 64-bit absolute field to symbol s: a relocation.
+    pub fn abs64_sym(&mut self, s: u32, addend: i64) {
+        let at = self.offset();
+        self.relocs.push(Reloc.{ offset: at, kind: RelocKind.Abs64, sym: s, addend: addend });
+        self.put_le(0, 8);
+    }
+
+    // Resolves the label fixups and returns the fn's code, relocations, and line rows.
+    pub fn finish(self) -> Result<FuncCode, EncError> {
+        let Asm.{ buf, labels, fixups, relocs, lines, vex_scalars: _, used: _ } = self;
+        let mut code = buf;
+        if code.len() > MAX_CODE { return Result.Err(EncError.TooLarge); }
+        let fs = fixups.as_slice();
+        for k in 0..fs.len() {
+            let f = fs[k];
+            let mut target: u32 = 0;
+            match labels.as_slice()[f.label.id as usize] {
+                Option.Some(t) => { target = t; }
+                Option.None => { return Result.Err(EncError.LabelUnbound(f.label)); }
+            }
+            let v = (target as i64) - ((f.at as i64) + 4) + f.bias;
+            if v < -0x8000_0000 || v > 0x7fff_ffff { return Result.Err(EncError.TooLarge); }
+            let c = code.as_mut_slice();
+            for j in 0..4u32 {
+                c[(f.at + j) as usize] = (v >> ((j as i64) * 8)) as% u8;
+            }
+        }
+        return Result.Ok(FuncCode.{ code: code, relocs: relocs, lines: lines });
+    }
+
+    // The REX / VEX `X` and `B` bits of an r/m operand. Every encoding asks here first: the one
+    // check of a memory operand (an `rsp` index, a label of another buffer).
+    pub fn rm_xb(&self, rm: RmEnc) -> Result<(u8, u8), EncError> {
+        match rm {
+            RmEnc.Reg(r) => { return Result.Ok((0u8, (r >> 3) & 1)); }
+            RmEnc.Mem(Mem.Sib.{ base, index, disp: _ }) => {
+                let mut x: u8 = 0;
+                match index {
+                    Option.Some((i, _)) => {
+                        if i.n == 4 { return Result.Err(EncError.Invalid("rsp cannot be an index register")); }
+                        x = (i.n >> 3) & 1;
+                    }
+                    Option.None => {}
+                }
+                return Result.Ok((x, base_bit(base)));
+            }
+            RmEnc.Mem(Mem.Rip.{ target, disp: _ }) => {
+                match target {
+                    Target.Label(l) => { self.check_label(l)?; }
+                    Target.Sym(_) => {}
+                }
+                return Result.Ok((0u8, 0u8));
+            }
+            RmEnc.Vsib.{ base, index, scale: _, disp: _ } => { return Result.Ok(((index >> 3) & 1, base_bit(base))); }
+        }
+    }
+
+    // `[pfx] [REX] opcode ModRM [SIB] [disp]`; the caller writes the immediate.
+    pub fn enc(&mut self, e: Enc) -> Result<(), EncError> {
+        let (x, b) = self.rm_xb(e.rm)?;
+        match e.pfx {
+            Option.Some(p) => { self.put(p); }
+            Option.None => {}
+        }
+        let rex = 0x40u8 | (if e.w then 8u8 else 0u8) | (((e.reg >> 3) & 1) << 2) | (x << 1) | b;
+        if rex != 0x40 || e.rex8 { self.put(rex); }
+        if e.opc.n > 0 { self.put(e.opc.b0); }
+        if e.opc.n > 1 { self.put(e.opc.b1); }
+        self.emit_modrm(e.reg, e.rm, e.trailing);
+        return Result.Ok(());
+    }
+
+    // `C5 | C4` prefix, opcode, ModRM operand: the 2-byte prefix when it can express the
+    // instruction (map 0F, W0, no X or B bit).
+    pub fn vex(&mut self, v: Vex) -> Result<(), EncError> {
+        let (x, b) = self.rm_xb(v.rm)?;
+        let r = (v.reg >> 3) & 1;
+        let l: u8 = if v.l256 then 1 else 0;
+        let vv = ~v.vvvv & 15;
+        let pp = v.pp.bits();
+        let m = v.map.bits();
+        if m == 1 && !v.w && x == 0 && b == 0 {
+            self.put(0xc5);
+            self.put(((r ^ 1) << 7) | (vv << 3) | (l << 2) | pp);
+        } else {
+            self.put(0xc4);
+            self.put(((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | m);
+            self.put((if v.w then 0x80u8 else 0u8) | (vv << 3) | (l << 2) | pp);
+        }
+        self.put(v.opc);
+        self.emit_modrm(v.reg, v.rm, v.trailing);
+        return Result.Ok(());
+    }
+
+    // ModRM, SIB, and displacement for `reg` and `rm` (checked by `rm_xb`); `trailing` is the
+    // number of immediate bytes that follow.
+    pub fn emit_modrm(&mut self, reg: u8, rm: RmEnc, trailing: u8) {
+        self.emit_modrm_scaled(reg, rm, trailing, 1);
+    }
+
+    // `emit_modrm` where a one-byte displacement counts units of `n` bytes (EVEX `disp8 * N`).
+    pub fn emit_modrm_scaled(&mut self, reg: u8, rm: RmEnc, trailing: u8, n: i32) {
+        let reg3 = (reg & 7) << 3;
+        match rm {
+            RmEnc.Reg(r) => { self.put(0xc0 | reg3 | (r & 7)); }
+            RmEnc.Mem(Mem.Sib.{ base, index, disp }) => {
+                let ix = match index {
+                    Option.Some((i, s)) => Option.Some((i.n, s.sib_ss())),
+                    Option.None => Option.None,
+                };
+                self.emit_sib(reg3, base, ix, disp, n);
+            }
+            RmEnc.Vsib.{ base, index, scale, disp } => { self.emit_sib(reg3, base, Option.Some((index, scale.sib_ss())), disp, n); }
+            RmEnc.Mem(Mem.Rip.{ target, disp }) => {
+                self.put(reg3 | 5);
+                // the field counts from the end of the instruction, `trailing` bytes after it
+                let bias = (disp as i64) - (trailing as i64);
+                match target {
+                    Target.Label(l) => { self.rel32_label(l, bias); }
+                    Target.Sym(s) => { self.rel32_sym(s, bias - 4); }
+                }
+            }
+        }
+    }
+
+    // A base of number 4 (`rsp`, `r12`) needs a SIB byte; one of number 5 (`rbp`, `r13`) has no
+    // form without a displacement, so a zero one is written as disp8. `index` is the register
+    // number and the scale field in place (`Scale.sib_ss`).
+    fn emit_sib(&mut self, reg3: u8, base: Option<Gpr>, index: Option<(u8, u8)>, disp: i32, n: i32) {
+        let d = disp as i64;
+        match base {
+            Option.None => {
+                let sib = match index {
+                    Option.Some((i, s)) => s | ((i & 7) << 3) | 5,
+                    Option.None => 0x25u8,
+                };
+                self.put(reg3 | 4);
+                self.put(sib);
+                self.put_le(d, 4);
+            }
+            Option.Some(bg) => {
+                let unit: i64 = if n > 1 then n as i64 else 1;
+                let b3 = bg.n & 7;
+                let md: u8 = if d == 0 && b3 != 5 then 0 else if d % unit == 0 && fits_i8(d / unit) then 1 else 2;
+                match index {
+                    Option.Some((i, s)) => {
+                        self.put((md << 6) | reg3 | 4);
+                        self.put(s | ((i & 7) << 3) | b3);
+                    }
+                    Option.None => {
+                        if b3 == 4 {
+                            self.put((md << 6) | reg3 | 4);
+                            self.put(0x20 | b3);
+                        } else {
+                            self.put((md << 6) | reg3 | b3);
+                        }
+                    }
+                }
+                if md == 1 { self.put_le(d / unit, 1); }
+                if md == 2 { self.put_le(d, 4); }
+            }
+        }
+    }
+}
+
+fn base_bit(base: Option<Gpr>) -> u8 {
+    return match base {
+        Option.Some(r) => (r.n >> 3) & 1,
+        Option.None => 0u8,
+    };
+}
