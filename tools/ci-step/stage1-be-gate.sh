@@ -22,6 +22,8 @@
 #
 # Units: obj layout plan stack x64enc.
 #   tools/ci-step/run.sh stage1-be-gate [UNIT...]
+# STAVE_BE_CORPUS=keep reuses the corpus an earlier run left (for work on one unit: the texts
+# are stage0's, so they stay valid until stage0, std, or a root changes). A gate run leaves it unset.
 # Internal: stage1-be-gate.sh --one N ROOT makes the texts of one root (run in parallel by xargs).
 set -eu
 cd "$(dirname "$0")/../.."
@@ -64,10 +66,14 @@ mkdir -p "$OUT"
 
 LIST="$OUT/roots.txt"
 corpus_roots "$OUT" | awk '{ print NR, $0 }' > "$LIST"
-# the units find their inputs below w/: nothing of an earlier run may be left there
-rm -rf "$OUT/w"
 start=$(date +%s)
-xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
+if [ "${STAVE_BE_CORPUS:-}" = keep ] && [ -d "$OUT/w" ] && [ -f "$OUT/result.txt" ]; then
+  echo "stage1-be-gate: corpus of an earlier run kept"
+else
+  # the units find their inputs below w/: nothing of an earlier run may be left there
+  rm -rf "$OUT/w"
+  xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
+fi
 end=$(date +%s)
 
 fail=0
