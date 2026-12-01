@@ -1,1 +1,527 @@
-// Tests of the type layouts.
+// Tests of the type layouts: hand-written type tables, read without the verifier (which refuses
+// tables with a type that contains itself, nests too deep, or overflows), compared line by line
+// with the dump of `layout.dump`, plus the step limit of the mask walk.
+import layout;
+import ir.bytes;
+import ir.model;
+import ir.read;
+import ir.types;
+import ir.vtypes;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+const X64: &str = "stave.ir 4 \"x86_64-linux-v2\" debug checked";
+const A64: &str = "stave.ir 4 \"aarch64-linux\" release opt";
+
+fn text(hdr: &str, lines: &[&str]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, hdr);
+    o.push(10);
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    return o;
+}
+
+fn loaded(hdr: &str, lines: &[&str]) -> read.Loaded {
+    let ld = read.read(text(hdr, lines).as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(mem.str_bytes("test.ir"));
+        let _ = io.write_all(2, msg.as_slice());
+    }
+    debug.assert(ld.ok(), "the text reads");
+    return ld;
+}
+
+fn dump_of(hdr: &str, lines: &[&str]) -> vec.Vec<u8> {
+    let ld = loaded(hdr, lines);
+    let mut d = vec.Vec::<u8>.new();
+    layout.dump(&ld.m, &mut d);
+    return d;
+}
+
+// Dump line `want` into o, its ` ; size_of` part added: the size the line names, or `none` for
+// an `err` line.
+fn push_full(o: &mut vec.Vec<u8>, want: &str) {
+    let b = mem.str_bytes(want);
+    bytes.push_str(o, want);
+    let mut sp = vec.Vec::<usize>.new();
+    for i in 0..b.len() {
+        if b[i] == 32 { sp.push(i); }
+    }
+    if sp.len() < 3 || b[sp[0] + 1..sp[1]].eq(mem.str_bytes("err")) {
+        bytes.push_str(o, " ; size_of none");
+        return;
+    }
+    bytes.push_str(o, " ; size_of ");
+    o.extend_from_slice(&b[sp[1] + 1..sp[2]]);
+}
+
+// The dump of the table is `types N` and the lines `want` (each with its `size_of` part), N =
+// want.len().
+fn expect(lines: &[&str], want: &[&str]) {
+    let d = dump_of(X64, lines);
+    let mut w = vec.Vec::<u8>.new();
+    bytes.push_str(&mut w, "types ");
+    bytes.push_u64(&mut w, want.len() as u64);
+    w.push(10);
+    for i in 0..want.len() {
+        push_full(&mut w, want[i]);
+        w.push(10);
+    }
+    if !d.as_slice().eq(w.as_slice()) {
+        io.eprint("want:\n");
+        let _ = io.write_all(2, w.as_slice());
+        io.eprint("got:\n");
+        let _ = io.write_all(2, d.as_slice());
+    }
+    debug.assert(d.as_slice().eq(w.as_slice()), "the dump");
+}
+
+// The line of type t in dump d (without its newline).
+fn line_of(d: &[u8], t: usize) -> &[u8] from d {
+    let mut k: usize = 0;
+    let mut start: usize = 0;
+    for i in 0..d.len() {
+        if d[i] == 10 {
+            if k == t + 1 { return &d[start..i]; }
+            k = k + 1;
+            start = i + 1;
+        }
+    }
+    return &d[0..0];
+}
+
+// Line t of dump d is `want` with its `size_of` part.
+fn expect_line(d: &vec.Vec<u8>, t: usize, want: &str) {
+    let got = line_of(d.as_slice(), t);
+    let mut w = vec.Vec::<u8>.new();
+    push_full(&mut w, want);
+    if !got.eq(w.as_slice()) {
+        io.eprint("want: ");
+        let _ = io.write_all(2, w.as_slice());
+        io.eprint("\ngot:  ");
+        let _ = io.write_all(2, got);
+        io.eprint("\n");
+    }
+    debug.assert(got.eq(w.as_slice()), "the dump line");
+}
+
+test fn scalars_pointers_and_zero_size_fields() {
+    let lines = ["type t0 int u 8", "type t1 tuple", "type t2 int u 32", "type t3 tuple t0 t1 t2 t1", "type t4 array t0 0", "type t5 bool", "type t6 char", "type t7 float 64", "type t8 str", "type t9 ref t8", "type t10 ptr mut t2", "type t11 fntype t2 -> t5", "type t12 slice t2", "type t13 ref mut t12", "type t14 int s size", "type t15 float 16", "type t16 ptr const t12"];
+    let want = ["t0 scalar 1 1 ; masks 0 ; may 0", "t1 fields 0 1 ; masks 0 ; may 0", "t2 scalar 4 4 ; masks 0 ; may 0", "t3 fields 8 4 0:t0 1:t1 4:t2 8:t1 ; masks 0 ; may 0", "t4 array 0 1 t0 1 0 ; masks 0 ; may 0", "t5 scalar 1 1 ; masks 0 ; may 0", "t6 scalar 4 4 ; masks 0 ; may 0", "t7 scalar 8 8 ; masks 0 ; may 0", "t8 err unsized type has no layout ; masks none ; may 1", "t9 fat 16 8 ; masks 0 ; may 0", "t10 scalar 8 8 ; masks 0 ; may 0", "t11 fat 16 8 ; masks 0 ; may 0", "t12 err unsized type has no layout ; masks none ; may 1", "t13 fat 16 8 ; masks 0 ; may 0", "t14 scalar 8 8 ; masks 0 ; may 0", "t15 scalar 2 2 ; masks 0 ; may 0", "t16 fat 16 8 ; masks 0 ; may 0"];
+    expect(&lines, &want);
+}
+
+test fn empty_struct_and_nested_enums() {
+    let lines = ["decl d0 struct a.E", "decl d1 enum a.O", "decl d2 enum a.N", "decl d3 enum a.W", "type t0 adt d0", "type t1 int u 8", "type t2 adt d1", "type t3 mask 32 4", "type t4 adt d2", "type t5 int u 64", "type t6 adt d3", "shape t0 struct", "shape t2 enum | | t1", "shape t4 enum | t2 t3 | | t5 t2", "shape t6 enum | t5 | t4 t4"];
+    let want = ["t0 fields 0 1 ; masks 0 ; may 0", "t1 scalar 1 1 ; masks 0 ; may 0", "t2 enum 8 4 | | 4:t1 ; masks 0 ; may 0", "t3 bytes 16 16 ; masks 1 L0:t3 ; may 1", "t4 enum 32 16 | 4:t2 16:t3 | | 8:t5 16:t2 ; masks 2 ?0=0/1 L16:t3 ; may 1", "t5 scalar 8 8 ; masks 0 ; may 0", "t6 enum 80 16 | 8:t5 | 16:t4 48:t4 ; masks 5 ?0=1/4 ?16=0/1 L32:t3 ?48=0/1 L64:t3 ; may 1"];
+    expect(&lines, &want);
+}
+
+test fn enums_without_variants_or_fields() {
+    let lines = ["decl d0 enum a.V", "decl d1 enum a.U", "type t0 adt d0", "type t1 adt d1", "shape t0 enum", "shape t1 enum | | |"];
+    let want = ["t0 enum 4 4 ; masks 0 ; may 0", "t1 enum 4 4 | | | ; masks 0 ; may 0"];
+    expect(&lines, &want);
+}
+
+test fn over_aligned_fields() {
+    let lines = ["type t0 int u 8", "type t1 int u 32", "type t2 vec t1 8", "type t3 mask 32 4", "type t4 tuple t0 t2 t3", "type t5 array t4 2", "type t6 ref t3", "type t7 array t3 0", "type t8 mask 8 16", "type t9 mask 64 2", "type t10 vec t0 64", "type t11 tuple t0 t10"];
+    let want = ["t0 scalar 1 1 ; masks 0 ; may 0", "t1 scalar 4 4 ; masks 0 ; may 0", "t2 bytes 32 32 ; masks 0 ; may 0", "t3 bytes 16 16 ; masks 1 L0:t3 ; may 1", "t4 fields 96 32 0:t0 32:t2 64:t3 ; masks 1 L64:t3 ; may 1", "t5 array 192 32 t4 96 2 ; masks 2 L64:t3 L160:t3 ; may 1", "t6 scalar 8 8 ; masks 0 ; may 0", "t7 array 0 16 t3 16 0 ; masks 0 ; may 0", "t8 bytes 16 16 ; masks 1 L0:t8 ; may 1", "t9 bytes 16 16 ; masks 1 L0:t9 ; may 1", "t10 bytes 64 64 ; masks 0 ; may 0", "t11 fields 128 64 0:t0 64:t10 ; masks 0 ; may 0"];
+    expect(&lines, &want);
+}
+
+// Layouts do not depend on the target: the same table under an x86-64 and an AArch64 header.
+test fn vectors_and_masks_on_both_targets() {
+    let lines = ["type t0 int s 16", "type t1 vec t0 8", "type t2 mask 16 8", "type t3 float 32", "type t4 vec t3 4", "type t5 mask 32 8", "type t6 tuple t0 t1 t2 t5"];
+    let a = dump_of(X64, &lines);
+    let b = dump_of(A64, &lines);
+    debug.assert(a.as_slice().eq(b.as_slice()), "one layout on both targets");
+    expect_line(&a, 6, "t6 fields 96 32 0:t0 16:t1 32:t2 64:t5 ; masks 2 L32:t2 L64:t5 ; may 1");
+}
+
+test fn largest_sizes_and_every_overflow() {
+    let lines = ["decl d0 enum a.E", "decl d1 enum a.F", "decl d2 enum a.G", "type t0 int u 64", "type t1 array t0 2305843009213693951", "type t2 array t0 2305843009213693952", "type t3 int u 8", "type t4 tuple t3 t1", "type t5 tuple t1 t3", "type t6 array t3 18446744073709551615", "type t7 tuple t6 t3", "type t8 array t3 18446744073709551611", "type t9 tuple t8 t0", "type t10 adt d0", "type t11 adt d1", "type t12 adt d2", "type t13 array t3 18446744073709551612", "type t14 array t3 18446744073709551608", "shape t10 enum | t14 | t3", "shape t11 enum | t8", "shape t12 enum | | t13"];
+    let ov = " err size overflows u64 ; masks none ; may 1";
+    let d = dump_of(X64, &lines);
+    expect_line(&d, 1, "t1 array 18446744073709551608 8 t0 8 2305843009213693951 ; masks 0 ; may 0");
+    expect_line(&d, 2, f"t2{ov}");
+    expect_line(&d, 4, f"t4{ov}");
+    expect_line(&d, 5, f"t5{ov}");
+    expect_line(&d, 6, "t6 array 18446744073709551615 1 t3 1 18446744073709551615 ; masks 0 ; may 0");
+    expect_line(&d, 7, f"t7{ov}");
+    expect_line(&d, 9, f"t9{ov}");
+    expect_line(&d, 10, "t10 enum 18446744073709551612 4 | 4:t14 | 4:t3 ; masks 0 ; may 0");
+    expect_line(&d, 11, f"t11{ov}");
+    expect_line(&d, 12, f"t12{ov}");
+}
+
+test fn types_containing_themselves() {
+    let lines = ["decl d0 struct a.S", "type t0 tuple t1", "type t1 tuple t0", "type t2 adt d0", "type t3 ref t2", "type t4 tuple t3 t2", "shape t2 struct t3 t2"];
+    let inf = " err type contains itself without indirection ; masks none ; may 1";
+    let d = dump_of(X64, &lines);
+    expect_line(&d, 0, f"t0{inf}");
+    expect_line(&d, 1, f"t1{inf}");
+    expect_line(&d, 2, f"t2{inf}");
+    expect_line(&d, 3, "t3 scalar 8 8 ; masks 0 ; may 0");
+    expect_line(&d, 4, f"t4{inf}");
+}
+
+test fn adt_without_shape() {
+    let lines = ["decl d0 struct a.S", "type t0 adt d0", "type t1 tuple t0", "type t2 ref t0"];
+    let want = ["t0 err ADT type has no shape ; masks none ; may 1", "t1 err ADT type has no shape ; masks none ; may 1", "t2 scalar 8 8 ; masks 0 ; may 0"];
+    expect(&lines, &want);
+}
+
+// A tuple chain `n` deep whose outermost type has the smallest id: t0 holds t1, ..., the last
+// type is an int.
+fn chain(n: usize) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, X64);
+    o.push(10);
+    for k in 0..n {
+        bytes.push_str(&mut o, "type t");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, " tuple t");
+        bytes.push_u64(&mut o, (k + 1) as u64);
+        o.push(10);
+    }
+    bytes.push_str(&mut o, "type t");
+    bytes.push_u64(&mut o, n as u64);
+    bytes.push_str(&mut o, " int s 32\n");
+    return o;
+}
+
+// Nesting at the depth limit is laid out; one level more, every holder too deep for the walk
+// from t0 is, and the innermost type is laid out.
+test fn nesting_depth_limit() {
+    let n: usize = 1000;
+    let ld = read.read(chain(n).as_slice());
+    debug.assert(ld.ok(), "the chain reads");
+    let l = layout.Layouts.compute(&ld.m);
+    for k in 0..n + 1 {
+        debug.assert(l.err(k as% u32) == layout.E_OK && l.size(k as% u32) == 4, "laid out at the limit");
+    }
+    let ld2 = read.read(chain(n + 1).as_slice());
+    debug.assert(ld2.ok(), "the longer chain reads");
+    let l2 = layout.Layouts.compute(&ld2.m);
+    debug.assert(l2.err(0) == layout.E_TOO_DEEP, "t0 too deep");
+    debug.assert(l2.err(n as% u32) == layout.E_TOO_DEEP, "t1000 too deep");
+    debug.assert(l2.err((n + 1) as% u32) == layout.E_OK, "the int is laid out");
+    debug.assert(mem.str_bytes(layout.error_msg(layout.E_TOO_DEEP)).eq(mem.str_bytes("type nesting too deep")), "the message");
+}
+
+test fn type_out_of_range() {
+    let ld = loaded(X64, &["type t0 int u 8"]);
+    let l = layout.Layouts.compute(&ld.m);
+    debug.assert(l.err(1) == layout.E_BAD_TYPE && l.err(0xffff_ffff) == layout.E_BAD_TYPE, "bad type");
+    debug.assert(mem.str_bytes(layout.error_msg(layout.E_BAD_TYPE)).eq(mem.str_bytes("type id out of range")), "the message");
+    match l.size_of(1) {
+        Option.Some(_) => { debug.assert(false, "no size"); }
+        Option.None => {}
+    }
+    match l.size_of(0) {
+        Option.Some(s) => { debug.assert(s == 1, "size 1"); }
+        Option.None => { debug.assert(false, "a size"); }
+    }
+    let mut w = layout.MaskWalk.new();
+    let mut out = vec.Vec::<layout.MaskStep>.new();
+    debug.assert(!w.steps(&l, &ld.m, 7, 8, &mut out), "no steps");
+    debug.assert(w.may_hold_mask(&l, &ld.m, 7), "may hold");
+    debug.assert(none_u64(l.field_offs(7)) && none_u32(l.field_tys(7)) && l.variants(7) == 0, "no fields");
+    debug.assert(l.shape(7) == layout.SH_NONE && l.size(7) == 0 && l.alignment(7) == 0, "no shape, size, alignment");
+    debug.assert(none_u64(l.variant_offs(7, 0)) && none_arr(l.array(&ld.m, 7)), "no variant, no array");
+}
+
+fn none_u64(x: Option<&[u64]>) -> bool {
+    return match x {
+        Option.Some(_) => false,
+        Option.None => true,
+    };
+}
+
+fn none_u32(x: Option<&[u32]>) -> bool {
+    return match x {
+        Option.Some(_) => false,
+        Option.None => true,
+    };
+}
+
+fn none_arr(x: Option<(u32, u64, u64)>) -> bool {
+    return match x {
+        Option.Some(_) => false,
+        Option.None => true,
+    };
+}
+
+// The slice of a `Some` answer (an empty one for `None`, which the caller asserts against).
+fn some_u64(x: Option<&[u64]>) -> &[u64] from x {
+    return match x {
+        Option.Some(s) => s,
+        Option.None => &EMPTY_U64[0..0],
+    };
+}
+
+fn some_u32(x: Option<&[u32]>) -> &[u32] from x {
+    return match x {
+        Option.Some(s) => s,
+        Option.None => &EMPTY_U32[0..0],
+    };
+}
+
+static EMPTY_U64: [u64; 1] = [0];
+static EMPTY_U32: [u32; 1] = [0];
+
+// The accessors a back end reads, on a struct, an enum, and an array.
+test fn accessors() {
+    let lines = ["decl d0 struct a.S", "decl d1 enum a.E", "type t0 int u 16", "type t1 int u 64", "type t2 adt d0", "type t3 adt d1", "type t4 array t2 3", "shape t2 struct t0 t1 t0", "shape t3 enum | t0 | t1 t0"];
+    let ld = loaded(X64, &lines);
+    let l = layout.Layouts.compute(&ld.m);
+    debug.assert(l.shape(2) == layout.SH_FIELDS && l.size(2) == 24 && l.alignment(2) == 8, "struct");
+    let fo = some_u64(l.field_offs(2));
+    let ft = some_u32(l.field_tys(2));
+    debug.assert(fo.len() == 3 && fo[0] == 0 && fo[1] == 8 && fo[2] == 16, "struct offsets");
+    debug.assert(ft.len() == 3 && ft[0] == 0 && ft[1] == 1 && ft[2] == 0, "struct types");
+    debug.assert(l.shape(3) == layout.SH_ENUM && l.variants(3) == 2 && l.size(3) == 24, "enum");
+    debug.assert(none_u64(l.field_offs(3)) && none_u32(l.field_tys(3)), "an enum has no struct fields");
+    let v0 = some_u64(l.variant_offs(3, 0));
+    let v1 = some_u64(l.variant_offs(3, 1));
+    let t1 = some_u32(l.variant_tys(3, 1));
+    debug.assert(v0.len() == 1 && v0[0] == 4, "variant 0");
+    debug.assert(v1.len() == 2 && v1[0] == 8 && v1[1] == 16 && t1.len() == 2 && t1[0] == 1 && t1[1] == 0, "variant 1");
+    match l.array(&ld.m, 4) {
+        Option.Some((e, stride, len)) => { debug.assert(l.shape(4) == layout.SH_ARRAY && e == 2 && stride == 24 && len == 3 && l.size(4) == 72, "array"); }
+        Option.None => { debug.assert(false, "an array"); }
+    }
+}
+
+// Every accessor refuses a type of another shape, an index past the last, and an id out of
+// range: never another type's rows, never a trap.
+test fn accessors_refuse_out_of_contract() {
+    let lines = ["decl d0 enum a.E", "decl d1 enum a.F", "decl d2 enum a.G", "type t0 int u 8", "type t1 tuple t0 t0", "type t2 adt d0", "type t3 adt d1", "type t4 tuple t0 t0 t0", "type t5 str", "type t6 array t0 2", "type t7 adt d2", "shape t2 enum | t0", "shape t3 enum | t0 t0"];
+    let ld = loaded(X64, &lines);
+    let l = layout.Layouts.compute(&ld.m);
+    // variants: of a tuple, past the last, of the last enum, out of range
+    debug.assert(none_u64(l.variant_offs(1, 0)) && none_u32(l.variant_tys(1, 0)), "a tuple has no variant");
+    debug.assert(none_u64(l.variant_offs(3, 1)) && none_u32(l.variant_tys(3, 1)), "past the last enum's last variant");
+    debug.assert(none_u64(l.variant_offs(2, 1)) && none_u64(l.variant_offs(2, 0xffff_ffff)), "past the last variant");
+    debug.assert(none_u64(l.variant_offs(99, 0)) && l.variants(99) == 0 && l.variants(1) == 0, "out of range");
+    let v = some_u64(l.variant_offs(3, 0));
+    debug.assert(v.len() == 2 && v[0] == 4 && v[1] == 5, "the last enum's variant");
+    // fields: of an enum, a scalar, an array, a type without a layout, out of range
+    debug.assert(none_u64(l.field_offs(2)) && none_u64(l.field_offs(0)) && none_u64(l.field_offs(6)), "no fields but a record's");
+    debug.assert(none_u64(l.field_offs(5)) && none_u32(l.field_tys(5)) && none_u64(l.field_offs(99)), "no fields without a layout");
+    debug.assert(some_u64(l.field_offs(4)).len() == 3, "the tuple's fields");
+    // arrays: of a tuple, a scalar, a type without a layout, out of range; an enum without a shape
+    debug.assert(none_arr(l.array(&ld.m, 1)) && none_arr(l.array(&ld.m, 0)) && none_arr(l.array(&ld.m, 5)) && none_arr(l.array(&ld.m, 99)), "no array");
+    debug.assert(l.err(7) == layout.E_NO_SHAPE && l.shape(7) == layout.SH_NONE && l.variants(7) == 0, "a shapeless enum");
+    // shape, size, alignment without a layout and out of range
+    debug.assert(l.shape(5) == layout.SH_NONE && l.size(5) == 0 && l.alignment(5) == 0, "unsized");
+    debug.assert(l.shape(99) == layout.SH_NONE && l.size(99) == 0 && l.alignment(99) == 0 && l.err(99) == layout.E_BAD_TYPE, "out of range");
+    // texts of every code, of no error, and of a code that is none
+    debug.assert(mem.str_bytes(layout.error_msg(layout.E_OK)).eq(mem.str_bytes("no layout error")), "no error");
+    debug.assert(mem.str_bytes(layout.error_msg(200)).eq(mem.str_bytes("unknown layout error")), "no code");
+    debug.assert(mem.str_bytes(layout.shape_name(layout.SH_NONE)).eq(mem.str_bytes("none")) && mem.str_bytes(layout.shape_name(200)).eq(mem.str_bytes("unknown")), "shape names");
+}
+
+// The error codes are the verifier's, and the ones added here are none of them.
+test fn error_codes() {
+    debug.assert(layout.E_OK == vtypes.L_OK && layout.E_UNSIZED == vtypes.L_UNSIZED && layout.E_NO_SHAPE == vtypes.L_NO_SHAPE && layout.E_INFINITE == vtypes.L_INFINITE && layout.E_OVERFLOW == vtypes.L_OVERFLOW && layout.E_TOO_DEEP == vtypes.L_TOO_DEEP, "aliases");
+    let added = [layout.E_BAD_TYPE, layout.E_NOT_MONOMORPHIC, layout.E_NO_RULE];
+    let theirs = [vtypes.L_OK, vtypes.L_UNSIZED, vtypes.L_NO_SHAPE, vtypes.L_INFINITE, vtypes.L_OVERFLOW, vtypes.L_TOO_DEEP];
+    for i in 0..added.len() {
+        for j in 0..theirs.len() {
+            debug.assert(added[i] != theirs[j], "a code of its own");
+        }
+    }
+    debug.assert(mem.str_bytes(layout.error_msg(layout.E_NOT_MONOMORPHIC)).eq(mem.str_bytes("generic parameter type")), "stave-ir's text");
+    debug.assert(mem.str_bytes(layout.error_msg(layout.E_OVERFLOW)).eq(mem.str_bytes("size overflows u64")), "the verifier's text");
+}
+
+// Kinds no IR text holds, added to a read table: a generic parameter has stave-ir's error, a
+// kind without a rule here the internal one, and each holder whose first component without a
+// layout is one of them has its error; a holder whose first such component is unsized stays so.
+test fn kinds_without_a_layout_rule() {
+    let mut ld = loaded(X64, &["type t0 int u 8", "type t1 str"]);
+    let p = ld.m.types.key(types.TK_PARAM, 0, 0);
+    let c = ld.m.types.key(types.TK_CONSTPARAM, 0, 0);
+    let nv = ld.m.types.key(types.TK_NEVER, 0, 0);
+    ld.m.types.begin();
+    ld.m.types.push(0);
+    ld.m.types.push(p);
+    let h1 = ld.m.types.intern(types.TK_TUPLE, 0, 0);
+    ld.m.types.begin();
+    ld.m.types.push(1);
+    ld.m.types.push(p);
+    let h2 = ld.m.types.intern(types.TK_TUPLE, 0, 0);
+    ld.m.types.begin();
+    ld.m.types.push(h1);
+    ld.m.types.push(1);
+    let h3 = ld.m.types.intern(types.TK_TUPLE, 0, 0);
+    ld.m.types.begin();
+    ld.m.types.push(1);
+    ld.m.types.push(0);
+    ld.m.types.push(4);
+    let h4 = ld.m.types.intern(types.TK_ARRAY, nv, 0);
+    let rf = ld.m.types.mk_ref(false, p);
+    let l = layout.Layouts.compute(&ld.m);
+    debug.assert(l.err(p) == layout.E_NOT_MONOMORPHIC && l.err(c) == layout.E_NOT_MONOMORPHIC, "parameters");
+    debug.assert(l.err(nv) == layout.E_NO_RULE, "no rule");
+    debug.assert(l.err(h1) == layout.E_NOT_MONOMORPHIC && l.err(h3) == layout.E_NOT_MONOMORPHIC, "holders of a parameter");
+    debug.assert(l.err(h2) == layout.E_UNSIZED, "unsized first");
+    debug.assert(l.err(h4) == layout.E_NO_RULE, "array of a kind without a rule");
+    debug.assert(l.err(rf) == layout.E_OK && l.shape(rf) == layout.SH_SCALAR, "a pointer to a parameter");
+    debug.assert(l.shape(p) == layout.SH_NONE && l.shape(nv) == layout.SH_NONE && l.shape(h1) == layout.SH_NONE, "no shape");
+    let mut d = vec.Vec::<u8>.new();
+    layout.dump(&ld.m, &mut d);
+    expect_line(&d, nv as usize, f"t{nv} err type kind without a layout rule ; masks none ; may 1");
+    expect_line(&d, h1 as usize, f"t{h1} err generic parameter type ; masks none ; may 1");
+}
+
+// The walk gives no answer past its limit; an array that needs no step needs none at any length.
+test fn mask_step_limit() {
+    let lines = ["type t0 mask 8 16", "type t1 array t0 4096", "type t2 array t0 4097", "type t3 array t2 0", "type t4 int u 32", "type t5 array t4 1048576", "type t6 tuple t4 t0", "type t7 array t6 2"];
+    let ld = loaded(X64, &lines);
+    let l = layout.Layouts.compute(&ld.m);
+    let mut w = layout.MaskWalk.new();
+    let mut out = vec.Vec::<layout.MaskStep>.new();
+    debug.assert(w.steps(&l, &ld.m, 1, layout.MASK_STEPS_MAX, &mut out) && out.len() == 4096, "4096 steps");
+    debug.assert(out[4095].kind == layout.STEP_LANES && out[4095].off == 4095 * 16 && out[4095].ty == 0, "the last step");
+    debug.assert(!w.steps(&l, &ld.m, 2, layout.MASK_STEPS_MAX, &mut out) && out.len() == 0, "past the limit");
+    debug.assert(w.may_hold_mask(&l, &ld.m, 2), "may hold past the limit");
+    // an empty array whose element needs too many steps gives no answer either
+    debug.assert(!w.steps(&l, &ld.m, 3, layout.MASK_STEPS_MAX, &mut out), "element past the limit");
+    debug.assert(w.may_hold_mask(&l, &ld.m, 3), "may hold");
+    debug.assert(w.steps(&l, &ld.m, 5, 1, &mut out) && out.len() == 0, "no mask in a long array");
+    debug.assert(!w.may_hold_mask(&l, &ld.m, 5), "no mask");
+    debug.assert(w.steps(&l, &ld.m, 7, 2, &mut out) && out.len() == 2 && out[0].off == 16 && out[1].off == 48, "at the limit");
+    debug.assert(!w.steps(&l, &ld.m, 7, 1, &mut out), "one step short");
+}
+
+// An enum variant's tag step counts toward the limit: it needs one step more than its masks.
+test fn mask_step_limit_with_tags() {
+    let lines = ["decl d0 enum a.E", "type t0 mask 32 4", "type t1 adt d0", "type t2 tuple t1 t1", "shape t1 enum | | t0"];
+    let ld = loaded(X64, &lines);
+    let l = layout.Layouts.compute(&ld.m);
+    let mut w = layout.MaskWalk.new();
+    let mut out = vec.Vec::<layout.MaskStep>.new();
+    debug.assert(w.steps(&l, &ld.m, 1, 2, &mut out) && out.len() == 2, "tag and lanes");
+    debug.assert(out[0].kind == layout.STEP_IF_TAG && out[0].tag == 1 && out[0].skip == 1 && out[1].off == 16, "the steps");
+    debug.assert(!w.steps(&l, &ld.m, 1, 1, &mut out), "the tag counts");
+    debug.assert(w.steps(&l, &ld.m, 2, 4, &mut out) && out.len() == 4 && out[2].off == 32 && out[3].off == 48, "two enums");
+    debug.assert(!w.steps(&l, &ld.m, 2, 3, &mut out), "two enums past the limit");
+}
+
+// A type without a layout has no size, whatever its error.
+test fn no_size_without_layout() {
+    let ld = loaded(X64, &["decl d0 struct a.S", "type t0 str", "type t1 adt d0", "type t2 tuple t1 t0", "type t3 int u 8"]);
+    let l = layout.Layouts.compute(&ld.m);
+    debug.assert(l.err(0) == layout.E_UNSIZED && l.err(1) == layout.E_NO_SHAPE && l.err(2) == layout.E_NO_SHAPE, "the errors");
+    let mut t: u32 = 0;
+    while t < 3 {
+        match l.size_of(t) {
+            Option.Some(_) => { debug.assert(false, "no size"); }
+            Option.None => {}
+        }
+        t = t + 1;
+    }
+    match l.size_of(3) {
+        Option.Some(s) => { debug.assert(s == 1, "size 1"); }
+        Option.None => { debug.assert(false, "a size"); }
+    }
+}
+
+// Two variants carrying masks around one without and before an empty one: each tag step skips
+// only its own variant's steps, and moves with the enum in a holder.
+test fn tag_steps_of_two_variants() {
+    let lines = ["decl d0 enum a.E", "type t0 int u 8", "type t1 mask 32 4", "type t2 adt d0", "type t3 tuple t0 t2", "shape t2 enum | t1 | t0 | t1 t1 |"];
+    let want = ["t0 scalar 1 1 ; masks 0 ; may 0", "t1 bytes 16 16 ; masks 1 L0:t1 ; may 1", "t2 enum 48 16 | 16:t1 | 4:t0 | 16:t1 32:t1 | ; masks 5 ?0=0/1 L16:t1 ?0=2/2 L16:t1 L32:t1 ; may 1", "t3 fields 64 16 0:t0 16:t2 ; masks 5 ?16=0/1 L32:t1 ?16=2/2 L32:t1 L48:t1 ; may 1"];
+    expect(&lines, &want);
+}
+
+// Slice a holds exactly the values of slice b.
+fn same_u32(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+// Every accessor refuses for t: a type without a layout, or an id out of range.
+fn refuses_all(l: &layout.Layouts, m: &model.Module, t: u32) {
+    debug.assert(l.shape(t) == layout.SH_NONE && l.size(t) == 0 && l.alignment(t) == 0, "no shape, size, alignment");
+    debug.assert(none_u64(l.field_offs(t)) && none_u32(l.field_tys(t)) && none_arr(l.array(m, t)) && l.variants(t) == 0, "no parts");
+    debug.assert(none_u64(l.variant_offs(t, 0)) && none_u32(l.variant_tys(t, 0)), "no variant");
+    match l.size_of(t) {
+        Option.Some(_) => { debug.assert(false, "no size"); }
+        Option.None => {}
+    }
+    let mut w = layout.MaskWalk.new();
+    let mut out = vec.Vec::<layout.MaskStep>.new();
+    debug.assert(!w.steps(l, m, t, layout.MASK_STEPS_MAX, &mut out) && w.may_hold_mask(l, m, t), "no steps");
+}
+
+// Every pub accessor on every type id of a table holding every shape, every error, and kinds
+// without a rule, ids past the end and variant indexes past the last: no trap, and each answer
+// is the type's own (its fields, its element, its variants' fields) or a refusal.
+test fn every_accessor_on_every_id() {
+    let mut ld = loaded(X64, &["decl d0 struct a.S", "decl d1 enum a.E", "decl d2 enum a.Z", "decl d3 enum a.N", "decl d4 struct a.T", "type t0 int u 8", "type t1 int u 64", "type t2 str", "type t3 slice t0", "type t4 ref t2", "type t5 ptr mut t1", "type t6 fntype t0 -> t1", "type t7 tuple", "type t8 tuple t0 t1 t0", "type t9 array t8 3", "type t10 array t2 0", "type t11 mask 32 4", "type t12 vec t1 4", "type t13 adt d0", "type t14 adt d1", "type t15 adt d2", "type t16 adt d3", "type t17 tuple t16 t0", "type t18 array t14 2", "type t19 adt d4", "shape t13 struct t0 t11 t1", "shape t14 enum | | t11 | t0 t1 t0", "shape t15 enum", "shape t19 struct t14 t13"]);
+    let p = ld.m.types.key(types.TK_PARAM, 0, 0);
+    let nv = ld.m.types.key(types.TK_NEVER, 0, 0);
+    ld.m.types.begin();
+    ld.m.types.push(0);
+    ld.m.types.push(p);
+    let _ = ld.m.types.intern(types.TK_TUPLE, 0, 0);
+    let _ = ld.m.types.mk_ref(false, nv);
+    let m = &ld.m;
+    let l = layout.Layouts.compute(m);
+    let sh = vtypes.shape_rows(m);
+    let n = m.types.len();
+    let mut fs = vec.Vec::<u32>.new();
+    let mut seen = [0u32; 7];
+    for i in 0..n + 3 {
+        let t = i as% u32;
+        let k = l.shape(t);
+        if l.err(t) != layout.E_OK {
+            refuses_all(&l, m, t);
+            seen[6] = seen[6] + 1;
+            continue;
+        }
+        seen[k as usize] = seen[k as usize] + 1;
+        debug.assert(l.alignment(t) >= 1 && k != layout.SH_NONE, "a laid-out type");
+        match l.size_of(t) {
+            Option.Some(s) => { debug.assert(s == l.size(t), "size_of is size"); }
+            Option.None => { debug.assert(false, "a size"); }
+        }
+        let tag = m.types.tag_of(t);
+        let is_rec = (tag == types.TK_TUPLE || tag == types.TK_ADT) && vtypes.record_fields(m, sh.as_slice(), t, &mut fs);
+        debug.assert(is_rec == (k == layout.SH_FIELDS), "fields iff a record");
+        match l.field_tys(t) {
+            Option.Some(ts) => { debug.assert(is_rec && same_u32(ts, fs.as_slice()) && some_u64(l.field_offs(t)).len() == ts.len(), "its own fields"); }
+            Option.None => { debug.assert(!is_rec && none_u64(l.field_offs(t)), "no fields"); }
+        }
+        match l.array(m, t) {
+            Option.Some((e, stride, len)) => { debug.assert(k == layout.SH_ARRAY && e == m.types.a_of(t) && stride == l.size(e) && len == vtypes.array_len(m, t), "its own element"); }
+            Option.None => { debug.assert(k != layout.SH_ARRAY, "no element"); }
+        }
+        let (is_enum, vars) = vtypes.enum_variants(m, sh.as_slice(), t);
+        let nvar = l.variants(t);
+        debug.assert(if k == layout.SH_ENUM then is_enum && (nvar as usize) == vars.len() else nvar == 0, "its variant count");
+        for v in 0..nvar {
+            let ts = some_u32(l.variant_tys(t, v));
+            debug.assert(same_u32(ts, m.var_fields.row(vars[v as usize] as usize)) && some_u64(l.variant_offs(t, v)).len() == ts.len(), "its own variant");
+        }
+        for v in nvar..nvar + 3 {
+            debug.assert(none_u64(l.variant_offs(t, v)) && none_u32(l.variant_tys(t, v)), "no variant past the last");
+        }
+        debug.assert(none_u64(l.variant_offs(t, 0xffff_ffff)) && none_u32(l.variant_tys(t, 0xffff_ffff)), "no variant far past the last");
+    }
+    refuses_all(&l, m, 0xffff_ffff);
+    for s in 0usize..7 {
+        debug.assert(seen[s] > 0, "every shape and the refusal met");
+    }
+}
