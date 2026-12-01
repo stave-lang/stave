@@ -424,7 +424,7 @@ fn main() -> i32 {
             let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
             let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
             // the call graph reads the kinds of the bodies' types (drop glue)
-            let cg = callgraph.build(&sg, &ds, &fl, &md, &toks, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+            let cg = callgraph.build(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
             recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);
             let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
             let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };

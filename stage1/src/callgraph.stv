@@ -9,20 +9,27 @@
 // Edges, from the checker's targets (`tc_facts`), one per (caller, callee) at the first site in
 // source order: a direct call (at the callee's name token), a method call (its name), a user
 // operator (its token), a `for` loop's `next` (the `for`), of a user fn or method. A call of a
-// built-in package's fn whose instance names only built-in types is no edge: nothing it reaches
-// is a user node. A body with an error, an `extern` import, and a fn the target does not build
-// are nodes without out-edges.
+// built-in package's fn whose instance names only built-in types is no edge: it reaches a user
+// node only through a fn value (or none), so its caller is an exit (below). A body with an
+// error, an `extern` import, and a fn the target does not build are nodes without out-edges.
+// Calls through fn values follow stage0's fn-value flow (below); a table is a node of its own,
+// never named in a message.
 //
 // stage0's body check also rejects a value or a frame past its byte limits (E0911 `size`,
 // `overflow`, `frame`), which this stage does not report: a body is known to stay within them
 // only by a bound (`within_limits`), and one that is not has an error state not known (open).
 //
 // A node is open (its out-edges are not all known) when its body is not decided or holds a form
-// whose targets this graph does not follow: a call through a fn value, a call of a `dispatch` fn
-// or of a generic user fn, a generic instance or `Display` hole naming a user type, a trait
-// method named through its trait on a user type, a `spawn`, a constant `if` condition (one arm
-// makes no edge), a fn-typed param (calls passing known fn values reach a node of their own),
-// a call step without a target, a `kernel`.
+// whose targets this graph does not follow: a call through a fn value the flow does not decide,
+// a call of a `dispatch` fn or of a generic user fn, a generic instance or `Display` hole naming
+// a user type, a trait method named through its trait on a user type, a `spawn`, a constant
+// `if` condition (one arm makes no edge), a fn-typed param (calls passing known fn values reach
+// a node of their own, and so do its closures), a call step without a target, a `kernel`.
+//
+// An exit is a node with a call stage0 has and this graph does not follow but which reaches no
+// user node except through a fn value: a call into a built-in package's code (also an f-string's
+// and `as_str`'s implied ones, a `Drop` impl of built-in types), a built-in method, a call no
+// row stands for that is passed a fn value. What such code calls back is an entry.
 //
 // Drop glue, as stage0's: one node per value type that needs dropping and that a node or a glue
 // may drop (named `drop of T`). A fn or closure has an edge to the glue of each type of its
@@ -44,8 +51,9 @@
 // so such code calls user code only through drop glue.
 //
 // Entries are the nodes code outside the graph can call: each fn item made a value, each closure
-// literal and `spawn` body, and the glue of each type that a built-in package's generic code may
-// hold (`held`). A path that leaves the user nodes comes back only through one of them.
+// literal and `spawn` body, each table, and the glue of each type that a built-in package's
+// generic code may hold (`held`). A path that leaves the user nodes (through an open node or an
+// exit) comes back only through one of them.
 //
 // `whole` is false when no answer holds for the program: a user generic fn, method, or type (its
 // instances are not nodes, and an instantiation chain may cut the graph short), a type taller
@@ -60,15 +68,19 @@ import decls;
 import files;
 import generated.node_kinds;
 import generated.terminals;
+import intern;
+import items;
 import layout;
 import lex;
 import modules;
+import resolve;
 import sigs;
 import tc_facts;
 import tc_rows;
 import traits;
 import typeck;
 import ir.types;
+import ir.umap;
 import prims.col;
 import prims.search;
 import prims.sort;
@@ -98,10 +110,13 @@ const PK_BUILTIN: u8 = 1;
 const PK_NONE: u8 = 2;
 
 pub struct Graph {
-    // per node: its fn or method decl (NONE for a closure or `spawn` body); its first token for a
-    // closure (`fn`) or `spawn` body (`spawn`), else NONE
+    // per node: its fn or method decl (NONE for a closure, `spawn` body, glue, table); its first
+    // token for a closure (`fn`) or `spawn` body (`spawn`), else NONE
     pub decl: vec.Vec<u32>,
     pub tok: vec.Vec<u32>,
+    // per node: `NK_*`; a closure's or `spawn` body's fn node (NONE)
+    pub kind: vec.Vec<u8>,
+    pub up: vec.Vec<u32>,
     // per node: the type a glue drops (its `tok` its site, `SITE_UNKNOWN`), NONE for a fn or
     // closure
     pub gty: vec.Vec<u32>,
@@ -112,6 +127,9 @@ pub struct Graph {
     // a fn whose body was checked without an error (a node whatever calls it)
     pub root: vec.Vec<bool>,
     pub entry: vec.Vec<bool>,
+    // a node with a call stage0 has and this graph does not follow: into a built-in package
+    // (whose code may call a fn value back), or a built-in method
+    pub exit: vec.Vec<bool>,
     // out-edges of node n: `lo[n]..lo[n + 1]` of `to` (ascending) and `site` (a global token)
     pub lo: vec.Vec<u32>,
     pub to: vec.Vec<u32>,
@@ -133,6 +151,12 @@ pub const W_BODY: u8 = 3;
 pub const W_VALUE: u8 = 4;
 pub const W_STD: u8 = 5;
 
+// Node kinds: a fn or method, a closure literal or `spawn` body, a drop glue, a fn-value table.
+pub const NK_FN: u8 = 0;
+pub const NK_CLOSURE: u8 = 1;
+pub const NK_GLUE: u8 = 2;
+pub const NK_TABLE: u8 = 3;
+
 impl Graph {
     pub fn nodes(&self) -> usize {
         return self.decl.len();
@@ -147,11 +171,14 @@ impl Graph {
     fn add(&mut self, d: u32, tok: u32) -> u32 {
         self.decl.push(d);
         self.tok.push(tok);
+        self.kind.push(if d == NONE then NK_CLOSURE else NK_FN);
+        self.up.push(NONE);
         self.gty.push(NONE);
         self.open.push(false);
         self.narrow.push(false);
         self.root.push(false);
         self.entry.push(false);
+        self.exit.push(false);
         return (self.decl.len() - 1) as% u32;
     }
 
@@ -174,8 +201,11 @@ view struct In {
     t: &lex.Tokens,
     fx: &tc_facts.Facts,
     loc: &[u32],
+    nty: &[u32],
     bk: &bkinds.BKinds,
     pa: &layout.Parts,
+    nm: &intern.Interned,
+    cut: &items.Items,
 }
 
 // The scratch of one build: edges as found, the closure ranges of the body being read, the
@@ -207,6 +237,10 @@ struct St {
     gsite: vec.Vec<u32>,
     // a body read so far may drop a type not known: later first sites are not known
     poison: bool,
+    // the body being read has an `if` on a constant condition
+    consts: bool,
+    // the struct field decls by pair(struct, index)
+    fields: umap.Map,
 }
 
 impl In {
@@ -228,6 +262,12 @@ impl In {
 
     fn tk(&self, tok: u32) -> u8 {
         return consteval.tk(self.t, tok);
+    }
+
+    // The matching bracket of token tok (tok itself when none).
+    fn mate(&self, tok: u32) -> u32 {
+        let m = self.cut.mate.as_slice()[tok as usize];
+        return if m == NONE then tok else m;
     }
 
     // Whether type ty names only built-in types and types of built-in packages: no type of a user
@@ -351,18 +391,21 @@ fn const_cond(x: &In, c: usize) -> bool {
 // The call graph of a checked program (`tc` after its rounds and name errors, `bk` its bodies'
 // kinds); `sizes`, `aligns`: the bytes and alignment of each type `kinds` laid out (`NO_SIZE`
 // for the rest).
-pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, t: &lex.Tokens, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool) -> Graph {
-    let x = In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: &tc.fx, loc: tc.loc.as_slice(), bk: bk, pa: &tc.tq.pa };
+pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool) -> Graph {
+    let x = In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: &tc.fx, loc: tc.loc.as_slice(), nty: tc.nty.as_slice(), bk: bk, pa: &tc.tq.pa, nm: nm, cut: cut };
     let nd = ds.decls();
     let nt = sg.cx.tab.len();
     let mut g = Graph.{
         decl: vec.Vec::<u32>.new(),
         tok: vec.Vec::<u32>.new(),
+        kind: vec.Vec::<u8>.new(),
+        up: vec.Vec::<u32>.new(),
         gty: vec.Vec::<u32>.new(),
         open: vec.Vec::<bool>.new(),
         narrow: vec.Vec::<bool>.new(),
         root: vec.Vec::<bool>.new(),
         entry: vec.Vec::<bool>.new(),
+        exit: vec.Vec::<bool>.new(),
         lo: vec.Vec::<u32>.new(),
         to: vec.Vec::<u32>.new(),
         site: vec.Vec::<u32>.new(),
@@ -390,6 +433,8 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         glue: col.filled(nt, NONE),
         gsite: col.filled(nt, NONE),
         poison: false,
+        consts: false,
+        fields: umap.Map.new(),
     };
     let mut hs = vec.Vec::<u32>.new();
     let (tall, _) = sg.cx.tab.heights(HEIGHT_MAX, &mut hs);
@@ -454,6 +499,12 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         let c = fill.as_slice()[d] + 1;
         fill.as_mut_slice()[d] = c;
     }
+    // the struct fields by (struct, index)
+    for e in 0..nd {
+        let p = ds.parent.as_slice()[e];
+        if ds.kind.as_slice()[e] == decls.DK_FIELD && p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_STRUCT { let _ = st.fields.insert(search.pair(p, ds.index.as_slice()[e]), e as% u32); }
+    }
+    let mut fw = flow_new();
     let ub = byte_bounds(&sg.cx.tab, sizes, aligns);
     let fns = g.nodes();
     for n in 0..fns {
@@ -482,9 +533,13 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
             }
         }
         body_drops(&x, &mut g, &mut st, n as% u32, &rows.as_slice()[a..b], sure);
+        let follow = sure && !st.consts;
+        body_flow(&x, &mut g, &mut st, &mut fw, n as% u32, &rows.as_slice()[a..b], follow);
     }
+    std_flow(&x, &mut fw, rlo.as_slice(), rows.as_slice());
     expand_glue(&x, &mut g, &mut st);
     held_entries(&x, &mut g, &mut st, rows.as_slice());
+    flow_edges(&x, &mut g, &mut st, &mut fw);
     finish(&mut g, &mut st);
     return g;
 }
@@ -515,13 +570,13 @@ fn std_drops_plain(x: &In, drop_tr: u32) -> bool {
     return true;
 }
 
-// Whether node kind k at row r (first token a) binds a local of a type that may need dropping,
-// as stage0's checker records one: a param (also `self`), the `result` of the first `ensures`
-// clause, a pattern that is a bare name (`x`, `mut x`), a shorthand field pattern. A tail loop's
-// bindings are vectors, masks, and lanes: none needs dropping.
-fn binds(x: &In, k: u8, r: usize, a: u32) -> bool {
+// Whether node kind k (first token a) binds a local of a type that may need dropping,
+// as stage0's checker records one: a param (also `self`), a pattern that is a bare name (`x`,
+// `mut x`), a shorthand field pattern. A tail loop's bindings are vectors, masks, and lanes: none
+// needs dropping. An `ensures` clause's `result` is no local there: the checker binds it only
+// while it checks the clauses.
+fn binds(x: &In, k: u8, a: u32) -> bool {
     if k == node_kinds.KIND_PARAM || k == node_kinds.KIND_SELF_PARAM { return true; }
-    if k == node_kinds.KIND_ENSURES { return x.loc[r] != UNK; }
     if k == node_kinds.KIND_FIELD_PAT { return x.tk(a) == terminals.T_IDENT && x.tk(a + 1) != terminals.T_COLON; }
     if k != node_kinds.KIND_PATTERN { return false; }
     if x.tk(a) == terminals.T_KW_MUT { return x.tk(a + 1) == terminals.T_IDENT; }
@@ -565,7 +620,7 @@ fn body_drops(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32], sure: bo
     let mut unk = false;
     for r in lo..top {
         let a = tree.tok.as_slice()[r];
-        if !binds(x, tree.kind.as_slice()[r], r, a) { continue; }
+        if !binds(x, tree.kind.as_slice()[r], a) { continue; }
         let o = x.owner(st, n, a);
         if !owned(x, g, st, o, x.loc[r], a) { unk = true; }
     }
@@ -644,6 +699,7 @@ fn glue_node(g: &mut Graph, st: &mut St, ty: u32) -> u32 {
     if was != NONE { return was; }
     let gn = g.add(NONE, NONE);
     g.gty.as_mut_slice()[gn as usize] = ty;
+    g.kind.as_mut_slice()[gn as usize] = NK_GLUE;
     st.glue.as_mut_slice()[ty as usize] = gn;
     return gn;
 }
@@ -687,6 +743,9 @@ fn expand_glue(x: &In, g: &mut Graph, st: &mut St) {
                     ok = false;
                 } else if x.user_drop(st, ty) {
                     std_code = true;
+                } else {
+                    // std's `Drop` code over built-in types
+                    g.exit.as_mut_slice()[i] = true;
                 }
             }
             if x.pa.made(ty) {
@@ -1018,6 +1077,7 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32]) {
         his.push(z);
         is_spawn.push(sp);
     }
+    st.consts = false;
     let perm = sort.sort_perm(keys.as_slice());
     st.r_lo.clear();
     st.r_hi.clear();
@@ -1029,6 +1089,7 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32]) {
         let z = his.as_slice()[i];
         let c = g.add(NONE, a);
         g.entry.as_mut_slice()[c as usize] = true;
+        g.up.as_mut_slice()[c as usize] = n;
         // the enclosing range: the innermost earlier one still open at a
         let mut up = if j == 0 then NONE else (j - 1) as% u32;
         while up != NONE && st.r_hi.as_slice()[up as usize] <= a {
@@ -1043,17 +1104,33 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32]) {
             g.open.as_mut_slice()[h as usize] = true;
         }
     }
-    // a fn-typed param: a call passing a known fn value reaches a node of its own
+    // a fn-typed param: a call passing a known fn value reaches a node of its own, with its own
+    // closures
     let ps = x.sg.params.row(d as usize);
     for j in 0..ps.len() {
         let p = ps[j];
-        if p != NONE && p != UNK && p != ERR && (p as usize) < x.sg.cx.tab.len() && x.sg.cx.tab.tag_of(p) == types.TK_FN { g.open.as_mut_slice()[n as usize] = true; }
+        if p != NONE && p != UNK && p != ERR && (p as usize) < x.sg.cx.tab.len() && x.sg.cx.tab.tag_of(p) == types.TK_FN {
+            g.open.as_mut_slice()[n as usize] = true;
+            for c in 0..st.r_node.len() {
+                g.open.as_mut_slice()[st.r_node.as_slice()[c] as usize] = true;
+            }
+        }
     }
     for r in lo..top {
         let k = tree.kind.as_slice()[r];
+        // an f-string's `String` calls, a `String` given as `&str` (`String.as_str`; a coercion not
+        // known may be one unless it makes a fn value)
+        let ck = x.fx.co.as_slice()[r] & tc_facts.C_KIND;
+        let fmt = k == node_kinds.KIND_PRIMARY && x.tk(tree.tok.as_slice()[r]) == terminals.T_FMT_LIT;
+        let unk_str = ck == tc_facts.C_UNK && !fnish(x, x.nty[r]);
+        if fmt || ck == tc_facts.C_STRING_STR || ck == tc_facts.C_FMT_STR || unk_str {
+            let o = x.owner(st, n, tree.tok.as_slice()[r]);
+            g.exit.as_mut_slice()[o as usize] = true;
+        }
         if k == node_kinds.KIND_IF_STMT || k == node_kinds.KIND_IF_EXPR {
             let ks = tree.kids.row(r);
             if ks.len() > 0 && const_cond(x, base + ks[0] as usize) {
+                st.consts = true;
                 let o = x.owner(st, n, tree.tok.as_slice()[r]);
                 g.open.as_mut_slice()[o as usize] = true;
             }
@@ -1109,8 +1186,10 @@ fn read_row(x: &In, g: &mut Graph, st: &mut St, n: u32, r: usize) {
     let o = x.owner(st, n, tok);
     let k = x.fx.kind.as_slice()[r];
     let c = x.fx.decl.as_slice()[r];
-    if k == tc_facts.T_UNK || k == tc_facts.T_FN_VALUE {
+    if k == tc_facts.T_UNK {
         g.open.as_mut_slice()[o as usize] = true;
+    } else if k == tc_facts.T_BUILTIN {
+        g.exit.as_mut_slice()[o as usize] = true;
     } else if k == tc_facts.T_FN {
         if x.tk(tok) != terminals.T_L_PAREN {
             made(x, g, c);
@@ -1125,7 +1204,11 @@ fn read_row(x: &In, g: &mut Graph, st: &mut St, n: u32, r: usize) {
     } else if k == tc_facts.T_OP {
         call(x, g, st, o, r, x.fx.meth.as_slice()[r], tok, true);
     } else if k == tc_facts.T_DISPLAY {
-        if c == NONE || !x.std_only(st, x.fx.ty.as_slice()[r]) { g.open.as_mut_slice()[o as usize] = true; }
+        if c == NONE || !x.std_only(st, x.fx.ty.as_slice()[r]) {
+            g.open.as_mut_slice()[o as usize] = true;
+        } else {
+            g.exit.as_mut_slice()[o as usize] = true;
+        }
     }
 }
 
@@ -1143,7 +1226,11 @@ fn call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u32,
     let pk = x.pkg_kind(c);
     if pk == PK_BUILTIN {
         let (par, own) = x.gens(c);
-        if par + own > 0 && !x.std_instance(st, r, c, recv, recv) { g.open.as_mut_slice()[o as usize] = true; }
+        if par + own > 0 && !x.std_instance(st, r, c, recv, recv) {
+            g.open.as_mut_slice()[o as usize] = true;
+        } else {
+            g.exit.as_mut_slice()[o as usize] = true;
+        }
         return;
     }
     let to = g.of_decl.as_slice()[c as usize];
@@ -1164,7 +1251,11 @@ fn trait_call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32) {
         return;
     }
     let tr = x.ds.parent.as_slice()[c as usize];
-    if tr == NONE || x.pkg_kind(tr) != PK_BUILTIN || !x.std_instance(st, r, c, true, false) { g.open.as_mut_slice()[o as usize] = true; }
+    if tr == NONE || x.pkg_kind(tr) != PK_BUILTIN || !x.std_instance(st, r, c, true, false) {
+        g.open.as_mut_slice()[o as usize] = true;
+    } else {
+        g.exit.as_mut_slice()[o as usize] = true;
+    }
 }
 
 // Fn or method c made a value.
@@ -1184,8 +1275,855 @@ fn made(x: &In, g: &mut Graph, c: u32) {
     g.entry.as_mut_slice()[to as usize] = true;
 }
 
-// The out-edges as CSR: one per (caller, callee), its first site (the rows are read in token
-// order, and the sort is stable).
+// ---------- fn-value flow ----------
+//
+// stage0's flow, for the programs whose answer it fixes. A call through a fn value reaches the
+// values that flow into its callee: a local's slot (one per binding; a closure's locals are its
+// fn's), a struct field's slot (one per field declared with a fn type, program-wide), or, for an
+// untracked callee, the table of its fn type (params and result; features and deny clause
+// cleared): every fn item made a value and closure literal of that type anywhere (`spawn` bodies
+// are `fn()`'s). A slot takes `let x = e`, `x = e`, `S.{ f: e }`, `s.f = e`; `e` is a fn item, a
+// closure literal, a local, a field read, or untracked (a call's result, a value `if` / `match`,
+// an element, ...). A use of a local or a field other than a plain read by copy (a call's callee
+// or argument, a `let` initializer, either side of `=`, a struct literal field, a `return` value)
+// makes its slot untracked, as does a pattern binding other than `let x`, a struct pattern naming
+// the field, or a field declared generic. Untracked flows on: a call through it reaches the table.
+//
+// Not followed here (the call's node is open): a callee that is a param (its values come from
+// the calls: stage0 specializes a fn per known value passed), `self`, a slot a param's value
+// reaches, a fn of a built-in package or a generic, a table a body of a built-in package adds to
+// (or a body whose events stage0 may lack: an error not known, a constant condition, a kernel),
+// and every precise slot when a cast to a raw pointer may rewrite fn values (stage0 then calls
+// the table).
+
+// Sources of a fn value.
+const SRC_TOP: u8 = 0;
+const SRC_LOCAL: u8 = 1;
+const SRC_FIELD: u8 = 2;
+const SRC_NODE: u8 = 3;
+const SRC_UNSUP: u8 = 4;
+
+// Marks of a position: read by copy, the target of `=`.
+const M_READ: u8 = 1;
+const M_TARGET: u8 = 2;
+
+// The flow of one build.
+struct Fl {
+    // slots by key (a binding's global row; a field: `FIELD_BIT | pair(struct, index)`)
+    slots: umap.Map,
+    top: vec.Vec<bool>,
+    unk: vec.Vec<bool>,
+    // constraints: (slot, node) values, (from, to) copies
+    c_slot: vec.Vec<u32>,
+    c_node: vec.Vec<u32>,
+    p_from: vec.Vec<u32>,
+    p_to: vec.Vec<u32>,
+    // value-call sites: owner node, site token, key, callee source and its value
+    s_from: vec.Vec<u32>,
+    s_site: vec.Vec<u32>,
+    s_key: vec.Vec<u32>,
+    s_src: vec.Vec<u8>,
+    s_val: vec.Vec<u32>,
+    // keys: a fn type of each, chained by (result, first param); open; members; table node
+    k_rep: vec.Vec<u32>,
+    k_next: vec.Vec<u32>,
+    k_head: umap.Map,
+    k_open: vec.Vec<bool>,
+    m_key: vec.Vec<u32>,
+    m_node: vec.Vec<u32>,
+    k_table: vec.Vec<u32>,
+    // no value call is decided; no table is known; a cast may rewrite a fn value; `fn()` takes a
+    // body not followed
+    bad: bool,
+    tbad: bool,
+    cast: bool,
+    unit_open: bool,
+}
+
+const FIELD_BIT: u64 = 0x8000_0000_0000_0000;
+
+fn flow_new() -> Fl {
+    return Fl.{
+        slots: umap.Map.new(),
+        top: vec.Vec::<bool>.new(),
+        unk: vec.Vec::<bool>.new(),
+        c_slot: vec.Vec::<u32>.new(),
+        c_node: vec.Vec::<u32>.new(),
+        p_from: vec.Vec::<u32>.new(),
+        p_to: vec.Vec::<u32>.new(),
+        s_from: vec.Vec::<u32>.new(),
+        s_site: vec.Vec::<u32>.new(),
+        s_key: vec.Vec::<u32>.new(),
+        s_src: vec.Vec::<u8>.new(),
+        s_val: vec.Vec::<u32>.new(),
+        k_rep: vec.Vec::<u32>.new(),
+        k_next: vec.Vec::<u32>.new(),
+        k_head: umap.Map.new(),
+        k_open: vec.Vec::<bool>.new(),
+        m_key: vec.Vec::<u32>.new(),
+        m_node: vec.Vec::<u32>.new(),
+        k_table: vec.Vec::<u32>.new(),
+        bad: false,
+        tbad: false,
+        cast: false,
+        unit_open: false,
+    };
+}
+
+impl Fl {
+    // The slot of key k (made: unk when unk_new).
+    fn slot(&mut self, k: u64, unk_new: bool) -> u32 {
+        let n = self.top.len() as% u32;
+        let v = self.slots.insert(k, n);
+        if v == n {
+            self.top.push(false);
+            self.unk.push(unk_new);
+        }
+        return v;
+    }
+
+    // Slot s takes what source (src, val) holds.
+    fn take(&mut self, s: u32, src: u8, val: u32) {
+        if src == SRC_TOP {
+            self.top.as_mut_slice()[s as usize] = true;
+        } else if src == SRC_NODE {
+            self.c_slot.push(s);
+            self.c_node.push(val);
+        } else if src == SRC_LOCAL || src == SRC_FIELD {
+            self.p_from.push(val);
+            self.p_to.push(s);
+        } else {
+            self.unk.as_mut_slice()[s as usize] = true;
+        }
+    }
+}
+
+// Whether type t is a fn type.
+fn fnish(x: &In, t: u32) -> bool {
+    return t != NONE && t != UNK && t != ERR && (t as usize) < x.sg.cx.tab.len() && x.sg.cx.tab.tag_of(t) == types.TK_FN;
+}
+
+// The key of fn type t: one per params and result (NONE: no fn type; a type param in it leaves
+// no value call decided).
+fn fn_key(x: &In, fl: &mut Fl, t: u32) -> u32 {
+    if !fnish(x, t) { return NONE; }
+    let tab = &x.sg.cx.tab;
+    let np = tab.a_of(t) as usize;
+    let xs = tab.x(t);
+    if xs.len() < np + 1 {
+        fl.tbad = true;
+        return NONE;
+    }
+    let ws = &xs[0..np + 1];
+    for j in 0..ws.len() {
+        let w = ws[j];
+        if w as usize >= tab.len() || tab.tag_of(w) == types.TK_PARAM || tab.tag_of(w) == types.TK_SELF {
+            fl.tbad = true;
+            return NONE;
+        }
+    }
+    let h = search.pair(ws[np], if np == 0 then NONE else ws[0]);
+    let mut k = fl.k_head.get(h);
+    while k != NONE {
+        let r = fl.k_rep.as_slice()[k as usize];
+        let rn = tab.a_of(r) as usize;
+        if rn == np && tab.x(r)[0..np + 1].eq(ws) { return k; }
+        k = fl.k_next.as_slice()[k as usize];
+    }
+    let id = fl.k_rep.len() as% u32;
+    let first = fl.k_head.get(h);
+    fl.k_rep.push(t);
+    fl.k_open.push(false);
+    fl.k_table.push(NONE);
+    if first == NONE {
+        fl.k_next.push(NONE);
+        let _ = fl.k_head.insert(h, id);
+    } else {
+        // after the chain's first key
+        fl.k_next.push(fl.k_next.as_slice()[first as usize]);
+        fl.k_next.as_mut_slice()[first as usize] = id;
+    }
+    return id;
+}
+
+// Whether the table of key k is not known: a body not followed adds to it.
+fn key_open(x: &In, fl: &Fl, k: u32) -> bool {
+    if fl.tbad || k == NONE || fl.k_open.as_slice()[k as usize] { return true; }
+    let tab = &x.sg.cx.tab;
+    let r = fl.k_rep.as_slice()[k as usize];
+    if !fl.unit_open || tab.a_of(r) != 0 { return false; }
+    // `fn()`: no params, the unit result
+    let ret = tab.x(r)[0];
+    return tab.tag_of(ret) == types.TK_TUPLE && tab.x(ret).len() == 0;
+}
+
+// Key k's table takes node v (NONE: a fn this graph has no node for, so the table is not known).
+fn member(fl: &mut Fl, k: u32, v: u32) {
+    if k == NONE { return; }
+    if v == NONE {
+        fl.k_open.as_mut_slice()[k as usize] = true;
+        return;
+    }
+    fl.m_key.push(k);
+    fl.m_node.push(v);
+}
+
+// The source of the fn value expression at row e (global) of a body of item base: (src, val).
+// A wrapper (`Unary` / `Postfix` with one child at its own first token) and parentheses around
+// one expression pass through.
+fn classify(x: &In, g: &Graph, st: &St, it: u32, base: usize, e: usize) -> (u8, u32) {
+    let tree = x.tree;
+    let mut cur = e;
+    loop {
+        // the last token of cur: the end the chain's first token is tested against
+        let end = tree.tok_end.as_slice()[cur] - 1;
+        // the chain down from cur
+        let mut c = cur;
+        loop {
+            let ck = x.fx.co.as_slice()[c] & tc_facts.C_KIND;
+            let z = tree.tok_end.as_slice()[c] - 1;
+            if ck == tc_facts.C_FN_ITEM {
+                let (lo, hi) = x.fx.at(z);
+                if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FN {
+                    let d = x.fx.decl.as_slice()[lo];
+                    let to = if d == NONE || d as usize >= g.of_decl.len() then NONE else g.of_decl.as_slice()[d as usize];
+                    return if to == NONE then (SRC_UNSUP, NONE) else (SRC_NODE, to);
+                }
+            }
+            let k = tree.kind.as_slice()[c];
+            if k == node_kinds.KIND_POSTFIX {
+                let (lo, hi) = x.fx.at(z);
+                if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FIELD { return field_src(x, st, x.fx.decl.as_slice()[lo], x.fx.idx.as_slice()[lo]); }
+            }
+            if k != node_kinds.KIND_UNARY && k != node_kinds.KIND_POSTFIX { break; }
+            let ks = tree.kids.row(c);
+            if ks.len() != 1 || tree.tok.as_slice()[base + ks[0] as usize] != tree.tok.as_slice()[c] { break; }
+            c = base + ks[0] as usize;
+        }
+        let a = tree.tok.as_slice()[c];
+        if tree.kind.as_slice()[c] != node_kinds.KIND_PRIMARY { return (SRC_TOP, NONE); }
+        if x.tk(a) == terminals.T_KW_FN {
+            let i = search.lower_bound(st.r_lo.as_slice(), a);
+            if i < st.r_lo.len() && st.r_lo.as_slice()[i] == a { return (SRC_NODE, st.r_node.as_slice()[i]); }
+            return (SRC_UNSUP, NONE);
+        }
+        if x.tk(a) == terminals.T_KW_SELF && end == a { return (SRC_UNSUP, NONE); }
+        if x.tk(a) == terminals.T_IDENT && end == a {
+            let b = local_at(x, it, base, c);
+            return if b == NONE as usize then (SRC_TOP, NONE) else (SRC_LOCAL, b as% u32);
+        }
+        if x.tk(a) == terminals.T_L_PAREN && x.mate(a) == end && x.tk(end - 1) != terminals.T_COMMA {
+            let ks = tree.kids.row(c);
+            if ks.len() == 1 {
+                cur = base + ks[0] as usize;
+                continue;
+            }
+        }
+        return (SRC_TOP, NONE);
+    }
+}
+
+// The binding (global row) the identifier `Primary` at row c names, NONE: not a local.
+fn local_at(x: &In, it: u32, base: usize, c: usize) -> usize {
+    let off = x.t.start.as_slice()[x.tree.tok.as_slice()[c] as usize];
+    let mut u = first_use(x, it, base, c, off);
+    // a chain's head is keyed at its `Postfix`
+    let p = x.sg.cx.parent.as_slice()[c];
+    if u == NONE && p != NONE && x.tree.kind.as_slice()[p as usize] == node_kinds.KIND_POSTFIX && base + x.tree.kids.row(p as usize)[0] as usize == c { u = first_use(x, it, base, p as usize, off); }
+    if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_LOCAL { return NONE as usize; }
+    let b = base + x.sg.cx.uses.target.as_slice()[u as usize] as usize;
+    let k = x.tree.kind.as_slice()[b];
+    if k != node_kinds.KIND_PARAM && k != node_kinds.KIND_SELF_PARAM && k != node_kinds.KIND_PATTERN && k != node_kinds.KIND_FIELD_PAT { return NONE as usize; }
+    return b;
+}
+
+// The use keyed at row c starting at byte offset off, NONE.
+fn first_use(x: &In, it: u32, base: usize, c: usize, off: u32) -> u32 {
+    let (lo, hi) = x.sg.cx.uses.range(it, (c - base) as% u32);
+    for u in lo..hi {
+        if x.sg.cx.uses.off.as_slice()[u] == off { return u as% u32; }
+    }
+    return NONE;
+}
+
+// The source a read of field idx of struct d is: its slot (val: the field's decl) when declared
+// with a fn type in a user package, else untracked (declared generic) or not followed (a built-in
+// package's).
+fn field_src(x: &In, st: &St, d: u32, idx: u32) -> (u8, u32) {
+    if d == NONE || d as usize >= x.ds.decls() || x.pkg_kind(d) != PK_USER { return (SRC_UNSUP, NONE); }
+    let f = st.fields.get(search.pair(d, idx));
+    if f == NONE { return (SRC_UNSUP, NONE); }
+    if !fnish(x, x.sg.cx.ty.as_slice()[f as usize]) { return (SRC_TOP, NONE); }
+    return (SRC_FIELD, f);
+}
+
+// Whether field idx of struct d is declared with a fn type in a user package (a tracked slot).
+fn fn_field(x: &In, st: &St, d: u32, idx: u32) -> bool {
+    let (s, _) = field_src(x, st, d, idx);
+    return s == SRC_FIELD;
+}
+
+// The slot of source (src, val) as a slot key, or (src, val) itself for a value or untracked.
+fn src_slot(fl: &mut Fl, x: &In, src: u8, val: u32) -> (u8, u32) {
+    if src == SRC_LOCAL {
+        let k = x.tree.kind.as_slice()[val as usize];
+        // a param takes what its calls pass: not followed
+        let param = k == node_kinds.KIND_PARAM || k == node_kinds.KIND_SELF_PARAM;
+        return (SRC_LOCAL, fl.slot(val as u64, param));
+    }
+    if src == SRC_FIELD { return (SRC_FIELD, fl.slot(FIELD_BIT | (val as u64), false)); }
+    return (src, val);
+}
+
+// Marks row m, the wrappers below it, and the inside of parentheses around one expression.
+fn mark(x: &In, base: usize, lo: usize, pos: &mut [u8], m: usize, v: u8) {
+    let tree = x.tree;
+    let mut work = vec.Vec::<u32>.new();
+    work.push(m as% u32);
+    while work.len() > 0 {
+        let mut c = work.as_slice()[work.len() - 1] as usize;
+        work.truncate(work.len() - 1);
+        loop {
+            if c >= lo && c - lo < pos.len() { pos[c - lo] = pos[c - lo] | v; }
+            let k = tree.kind.as_slice()[c];
+            if k != node_kinds.KIND_UNARY && k != node_kinds.KIND_POSTFIX { break; }
+            let ks = tree.kids.row(c);
+            if ks.len() != 1 || tree.tok.as_slice()[base + ks[0] as usize] != tree.tok.as_slice()[c] { break; }
+            c = base + ks[0] as usize;
+        }
+        let a = tree.tok.as_slice()[c];
+        if tree.kind.as_slice()[c] == node_kinds.KIND_PRIMARY && x.tk(a) == terminals.T_L_PAREN {
+            let ks = tree.kids.row(c);
+            if ks.len() == 1 && x.tk(x.mate(a) - 1) != terminals.T_COMMA { work.push((base + ks[0] as usize) as% u32); }
+        }
+    }
+}
+
+// The row of kind k at token tok, NONE.
+fn row_at(x: &In, tok: u32, k: u8) -> u32 {
+    let (lo, hi) = x.fx.at(tok);
+    for r in lo..hi {
+        if x.fx.kind.as_slice()[r] == k { return r as% u32; }
+    }
+    return NONE;
+}
+
+// The fn-value events of fn node n's body (target rows `rows`; `follow`: stage0 has this body's
+// events as read here: no error not known, no constant condition, no kernel): slots, the values
+// made (table members), the calls through fn values.
+fn body_flow(x: &In, g: &mut Graph, st: &mut St, fl: &mut Fl, n: u32, rows: &[u32], follow: bool) {
+    let d = g.decl.as_slice()[n as usize];
+    let tree = x.tree;
+    let it = x.ds.item.as_slice()[d as usize];
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let top = base + x.ds.node.as_slice()[d as usize] as usize;
+    let lo = top - tree.size.as_slice()[top] as usize;
+    let mut pos = col.filled(top + 1 - lo, 0u8);
+    let s0 = fl.s_from.len();
+    // the `let x` bindings; the field steps of tracked fields (token, chain row, called)
+    let mut simple = vec.Vec::<u32>.new();
+    let mut f_tok = vec.Vec::<u32>.new();
+    let mut f_row = vec.Vec::<u32>.new();
+    let mut f_called = vec.Vec::<bool>.new();
+    // slot events: (binding or field slot, source, value), applied when the body is followed
+    let mut ev_slot = vec.Vec::<u32>.new();
+    let mut ev_src = vec.Vec::<u8>.new();
+    let mut ev_val = vec.Vec::<u32>.new();
+    for r in lo..top + 1 {
+        let k = tree.kind.as_slice()[r];
+        let a = tree.tok.as_slice()[r];
+        let ks = tree.kids.row(r);
+        if k == node_kinds.KIND_PATTERN {
+            struct_pattern_fields(x, st, fl, it, base, r, &mut ev_slot, &mut ev_src, &mut ev_val);
+        } else if k == node_kinds.KIND_STMT && x.tk(a) == terminals.T_KW_RETURN {
+            if ks.len() > 0 { mark(x, base, lo, pos.as_mut_slice(), base + ks[ks.len() - 1] as usize, M_READ); }
+        } else if k == node_kinds.KIND_STMT && x.tk(a) == terminals.T_KW_LET {
+            if ks.len() == 0 { continue; }
+            let pat = base + ks[0] as usize;
+            let init = base + ks[ks.len() - 1] as usize;
+            if ks.len() >= 2 { mark(x, base, lo, pos.as_mut_slice(), init, M_READ); }
+            if binds(x, tree.kind.as_slice()[pat], tree.tok.as_slice()[pat]) && fnish(x, x.loc[pat]) {
+                simple.push(pat as% u32);
+                let (s, v) = classify(x, g, st, it, base, init);
+                let (s2, v2) = src_slot(fl, x, s, v);
+                ev_slot.push(fl.slot(pat as u64, false));
+                ev_src.push(s2);
+                ev_val.push(v2);
+            }
+        } else if k == node_kinds.KIND_EXPR_STMT {
+            if ks.len() < 3 || x.tk(tree.tok.as_slice()[base + ks[1] as usize]) != terminals.T_EQ { continue; }
+            let lhs = base + ks[0] as usize;
+            let rhs = base + ks[2] as usize;
+            mark(x, base, lo, pos.as_mut_slice(), lhs, M_TARGET);
+            mark(x, base, lo, pos.as_mut_slice(), rhs, M_READ);
+            if !fnish(x, x.nty[rhs]) { continue; }
+            let (s, v) = classify(x, g, st, it, base, rhs);
+            let (s2, v2) = src_slot(fl, x, s, v);
+            let (ts, tv) = classify(x, g, st, it, base, lhs);
+            if ts == SRC_LOCAL || ts == SRC_FIELD {
+                let (_, slot) = src_slot(fl, x, ts, tv);
+                ev_slot.push(slot);
+                ev_src.push(s2);
+                ev_val.push(v2);
+            }
+        } else if k == node_kinds.KIND_STRUCT_LIT {
+            // a struct's (not a record variant's) field values are read by copy
+            let sr = row_at(x, a, tc_facts.T_STRUCT);
+            if sr == NONE { continue; }
+            for j in 0..ks.len() {
+                let e = base + ks[j] as usize;
+                mark(x, base, lo, pos.as_mut_slice(), e, M_READ);
+                if !fnish(x, x.nty[e]) { continue; }
+                let sd = x.fx.decl.as_slice()[sr as usize];
+                let idx = field_index(x, st, sd, tree.tok.as_slice()[e] - 2);
+                if idx == NONE {
+                    fl.bad = true;
+                    continue;
+                }
+                let (fs, fv) = field_src(x, st, sd, idx);
+                if fs != SRC_FIELD { continue; }
+                let (s, v) = classify(x, g, st, it, base, e);
+                let (s2, v2) = src_slot(fl, x, s, v);
+                let (_, slot) = src_slot(fl, x, fs, fv);
+                ev_slot.push(slot);
+                ev_src.push(s2);
+                ev_val.push(v2);
+            }
+        } else if k == node_kinds.KIND_POSTFIX && ks.len() > 0 {
+            postfix_flow(x, g, st, fl, n, it, base, lo, r, pos.as_mut_slice(), &mut f_tok, &mut f_row, &mut f_called);
+        }
+    }
+    // the field steps by token
+    let fp = sort.sort_perm(f_tok.as_slice());
+    let mut ft = vec.Vec::<u32>.with_capacity(fp.len());
+    let mut fr = vec.Vec::<u32>.with_capacity(fp.len());
+    let mut fc = vec.Vec::<bool>.with_capacity(fp.len());
+    for j in 0..fp.len() {
+        let i = fp.as_slice()[j] as usize;
+        ft.push(f_tok.as_slice()[i]);
+        fr.push(f_row.as_slice()[i]);
+        fc.push(f_called.as_slice()[i]);
+    }
+    // uses of fn-valued locals other than a plain read by copy or the target of `=`
+    let (ulo, uhi) = (search.lower_bound(x.sg.cx.uses.key.as_slice(), search.pair(it, (lo - base) as% u32)), search.lower_bound(x.sg.cx.uses.key.as_slice(), search.pair(it, (top + 1 - base) as% u32)));
+    for u in ulo..uhi {
+        if x.sg.cx.uses.tag.as_slice()[u] != resolve.TAG_LOCAL { continue; }
+        let b = base + x.sg.cx.uses.target.as_slice()[u] as usize;
+        let bk = tree.kind.as_slice()[b];
+        if bk != node_kinds.KIND_PARAM && bk != node_kinds.KIND_SELF_PARAM && bk != node_kinds.KIND_PATTERN && bk != node_kinds.KIND_FIELD_PAT { continue; }
+        if !fnish(x, x.loc[b]) { continue; }
+        let mut un = base + (x.sg.cx.uses.key.as_slice()[u] & 0xffff_ffff) as usize;
+        // a chain's head is keyed at its `Postfix`: the use is its first `Primary`
+        if tree.kind.as_slice()[un] == node_kinds.KIND_POSTFIX && tree.kids.row(un).len() > 0 {
+            let h = base + tree.kids.row(un)[0] as usize;
+            if x.t.start.as_slice()[tree.tok.as_slice()[h] as usize] == x.sg.cx.uses.off.as_slice()[u] { un = h; }
+        }
+        let ua = tree.tok.as_slice()[un];
+        let plain = tree.kind.as_slice()[un] == node_kinds.KIND_PRIMARY && x.t.start.as_slice()[ua as usize] == x.sg.cx.uses.off.as_slice()[u] && tree.tok_end.as_slice()[un] == ua + 1 && x.tk(ua) != terminals.T_FMT_LIT;
+        if plain && un >= lo && pos.as_slice()[un - lo] != 0 { continue; }
+        let (_, slot) = src_slot(fl, x, SRC_LOCAL, b as% u32);
+        ev_slot.push(slot);
+        ev_src.push(SRC_TOP);
+        ev_val.push(NONE);
+    }
+    // tracked field steps other than a call through the field or a read by copy at a chain's end
+    for j in 0..rows.len() {
+        let r = rows[j] as usize;
+        if x.fx.kind.as_slice()[r] != tc_facts.T_FIELD { continue; }
+        let sd = x.fx.decl.as_slice()[r];
+        let idx = x.fx.idx.as_slice()[r];
+        let (fs, fv) = field_src(x, st, sd, idx);
+        if fs != SRC_FIELD { continue; }
+        let t = x.fx.tok.as_slice()[r];
+        let i = search.lower_bound(ft.as_slice(), t);
+        let mut harmless = false;
+        if i < ft.len() && ft.as_slice()[i] == t {
+            let pr = fr.as_slice()[i] as usize;
+            harmless = fc.as_slice()[i] || (t + 1 == tree.tok_end.as_slice()[pr] && pos.as_slice()[pr - lo] != 0);
+        }
+        if harmless { continue; }
+        let (_, slot) = src_slot(fl, x, fs, fv);
+        ev_slot.push(slot);
+        ev_src.push(SRC_TOP);
+        ev_val.push(NONE);
+    }
+    // any other fn-valued binding (a pattern's but `let x`, not a param) is untracked; a `let`
+    // inside another's initializer comes first in row order
+    let sp = sort.sort_perm(simple.as_slice());
+    let mut simple_s = vec.Vec::<u32>.with_capacity(sp.len());
+    for j in 0..sp.len() {
+        simple_s.push(simple.as_slice()[sp.as_slice()[j] as usize]);
+    }
+    for r in lo..top {
+        let k = tree.kind.as_slice()[r];
+        if k != node_kinds.KIND_PATTERN && k != node_kinds.KIND_FIELD_PAT { continue; }
+        if !binds(x, k, tree.tok.as_slice()[r]) || !fnish(x, x.loc[r]) { continue; }
+        if search.contains(simple_s.as_slice(), r as% u32) { continue; }
+        let (_, slot) = src_slot(fl, x, SRC_LOCAL, r as% u32);
+        ev_slot.push(slot);
+        ev_src.push(SRC_TOP);
+        ev_val.push(NONE);
+    }
+    // the values made: fn items and closure literals (`spawn` bodies: `fn()`)
+    for j in 0..rows.len() {
+        let r = rows[j] as usize;
+        if x.fx.kind.as_slice()[r] != tc_facts.T_FN || x.tk(x.fx.tok.as_slice()[r]) == terminals.T_L_PAREN { continue; }
+        let c = x.fx.decl.as_slice()[r];
+        let k = fn_key(x, fl, x.fx.val.as_slice()[r]);
+        if k == NONE {
+            fl.tbad = true;
+            continue;
+        }
+        let v = if c == NONE || c as usize >= g.of_decl.len() then NONE else g.of_decl.as_slice()[c as usize];
+        member(fl, k, if follow then v else NONE);
+    }
+    for r in lo..top {
+        let a = tree.tok.as_slice()[r];
+        let k = tree.kind.as_slice()[r];
+        if k == node_kinds.KIND_STMT && x.tk(a) == terminals.T_KW_SPAWN {
+            fl.unit_open = true;
+            continue;
+        }
+        if k != node_kinds.KIND_PRIMARY || x.tk(a) != terminals.T_KW_FN { continue; }
+        let key = fn_key(x, fl, x.nty[r]);
+        if key == NONE {
+            fl.tbad = true;
+            continue;
+        }
+        let i = search.lower_bound(st.r_lo.as_slice(), a);
+        let c = if i < st.r_lo.len() && st.r_lo.as_slice()[i] == a then st.r_node.as_slice()[i] else NONE;
+        member(fl, key, if follow then c else NONE);
+    }
+    // a cast to a raw pointer may write a fn value no event shows
+    for r in lo..top {
+        if tree.kind.as_slice()[r] != node_kinds.KIND_CAST { continue; }
+        let t = x.nty[r];
+        if t != NONE && t != UNK && t != ERR && (t as usize) < x.sg.cx.tab.len() && x.sg.cx.tab.tag_of(t) == types.TK_PTR { fl.cast = true; }
+    }
+    if !follow {
+        for i in s0..fl.s_from.len() {
+            g.open.as_mut_slice()[fl.s_from.as_slice()[i] as usize] = true;
+        }
+    }
+    for j in 0..ev_slot.len() {
+        let s = ev_slot.as_slice()[j];
+        // a body stage0 may read otherwise: what it writes is not known
+        if follow {
+            fl.take(s, ev_src.as_slice()[j], ev_val.as_slice()[j]);
+        } else {
+            fl.unk.as_mut_slice()[s as usize] = true;
+        }
+    }
+}
+
+// The tables a built-in package's bodies add to (fn items made values, closure literals, `spawn`
+// bodies): not known here (which of those bodies are instances stage0 reaches is not followed).
+fn std_flow(x: &In, fl: &mut Fl, rlo: &[u32], rows: &[u32]) {
+    let ds = x.ds;
+    let tree = x.tree;
+    for d in 0..ds.decls() {
+        let k = ds.kind.as_slice()[d];
+        if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+        if x.pkg_kind(d as% u32) != PK_BUILTIN { continue; }
+        let it = ds.item.as_slice()[d];
+        if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { continue; }
+        if x.fx.body.as_slice()[d] & tc_facts.B_CHECKED == 0 { continue; }
+        for j in rlo[d] as usize..rlo[d + 1] as usize {
+            let r = rows[j] as usize;
+            if x.fx.kind.as_slice()[r] != tc_facts.T_FN || x.tk(x.fx.tok.as_slice()[r]) == terminals.T_L_PAREN { continue; }
+            let key = fn_key(x, fl, x.fx.val.as_slice()[r]);
+            if key != NONE { fl.k_open.as_mut_slice()[key as usize] = true; }
+        }
+        let top = tree.item_node.as_slice()[it as usize] as usize + ds.node.as_slice()[d] as usize;
+        let lo = top - tree.size.as_slice()[top] as usize;
+        for r in lo..top {
+            let a = tree.tok.as_slice()[r];
+            let nk = tree.kind.as_slice()[r];
+            if nk == node_kinds.KIND_STMT && x.tk(a) == terminals.T_KW_SPAWN { fl.unit_open = true; }
+            if nk != node_kinds.KIND_PRIMARY || x.tk(a) != terminals.T_KW_FN { continue; }
+            let key = fn_key(x, fl, x.nty[r]);
+            if key != NONE { fl.k_open.as_mut_slice()[key as usize] = true; }
+        }
+    }
+}
+
+// The sorted union of sorted a and b into out.
+fn union_into(out: &mut vec.Vec<u32>, a: &[u32], b: &[u32]) {
+    out.clear();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && a[i] < b[j]) {
+            out.push(a[i]);
+            i = i + 1;
+        } else if i >= a.len() || b[j] < a[i] {
+            out.push(b[j]);
+            j = j + 1;
+        } else {
+            out.push(a[i]);
+            i = i + 1;
+            j = j + 1;
+        }
+    }
+}
+
+// Solves the slots (values, untracked, not known: to a fixpoint over the copies) and adds the
+// edges of each call through a fn value, in token order: to the values its callee holds, or to
+// its type's table (a node calling every member) when it is untracked. A site this graph does not
+// decide leaves its node open.
+fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut Fl) {
+    let ns = fl.top.len();
+    let mut sets = vec.Vec::<vec.Vec<u32>>.with_capacity(ns);
+    for _i in 0..ns {
+        sets.push(vec.Vec::<u32>.new());
+    }
+    for j in 0..fl.c_slot.len() {
+        let s = fl.c_slot.as_slice()[j] as usize;
+        let v = fl.c_node.as_slice()[j];
+        let one = [v];
+        let mut out = vec.Vec::<u32>.new();
+        union_into(&mut out, sets.as_slice()[s].as_slice(), &one);
+        sets.as_mut_slice()[s] = out;
+    }
+    // copies by source
+    let mut clo = col.filled(ns + 1, 0u32);
+    for j in 0..fl.p_from.len() {
+        let a = fl.p_from.as_slice()[j] as usize;
+        let c = clo.as_slice()[a + 1] + 1;
+        clo.as_mut_slice()[a + 1] = c;
+    }
+    for i in 0..ns {
+        let c = clo.as_slice()[i + 1] + clo.as_slice()[i];
+        clo.as_mut_slice()[i + 1] = c;
+    }
+    let mut fill = col.filled(ns, 0u32);
+    let mut cto = col.filled(fl.p_from.len(), 0u32);
+    for j in 0..fl.p_from.len() {
+        let a = fl.p_from.as_slice()[j] as usize;
+        let at = clo.as_slice()[a] + fill.as_slice()[a];
+        cto.as_mut_slice()[at as usize] = fl.p_to.as_slice()[j];
+        let c = fill.as_slice()[a] + 1;
+        fill.as_mut_slice()[a] = c;
+    }
+    let mut work = vec.Vec::<u32>.new();
+    let mut queued = col.filled(ns, true);
+    for i in 0..ns {
+        work.push(i as% u32);
+    }
+    let mut tmp = vec.Vec::<u32>.new();
+    while work.len() > 0 {
+        let s = work.as_slice()[work.len() - 1] as usize;
+        work.truncate(work.len() - 1);
+        queued.as_mut_slice()[s] = false;
+        for e in clo.as_slice()[s]..clo.as_slice()[s + 1] {
+            let d = cto.as_slice()[e as usize] as usize;
+            let mut changed = false;
+            if fl.top.as_slice()[s] && !fl.top.as_slice()[d] {
+                fl.top.as_mut_slice()[d] = true;
+                changed = true;
+            }
+            if fl.unk.as_slice()[s] && !fl.unk.as_slice()[d] {
+                fl.unk.as_mut_slice()[d] = true;
+                changed = true;
+            }
+            if sets.as_slice()[s].len() > 0 {
+                union_into(&mut tmp, sets.as_slice()[d].as_slice(), sets.as_slice()[s].as_slice());
+                if tmp.len() != sets.as_slice()[d].len() {
+                    let mut nv = vec.Vec::<u32>.with_capacity(tmp.len());
+                    nv.extend_from_slice(tmp.as_slice());
+                    sets.as_mut_slice()[d] = nv;
+                    changed = true;
+                }
+            }
+            if changed && !queued.as_slice()[d] {
+                queued.as_mut_slice()[d] = true;
+                work.push(d as% u32);
+            }
+        }
+    }
+    // the members of each key
+    let mut mkeys = vec.Vec::<u64>.with_capacity(fl.m_key.len());
+    for j in 0..fl.m_key.len() {
+        mkeys.push(search.pair(fl.m_key.as_slice()[j], fl.m_node.as_slice()[j]));
+    }
+    let mp = sort.sort_perm(mkeys.as_slice());
+    let mut sorted = vec.Vec::<u64>.with_capacity(mp.len());
+    for j in 0..mp.len() {
+        sorted.push(mkeys.as_slice()[mp.as_slice()[j] as usize]);
+    }
+    // the sites in token order: each edge keeps its first site
+    let mut skeys = vec.Vec::<u64>.with_capacity(fl.s_from.len());
+    for i in 0..fl.s_from.len() {
+        skeys.push(fl.s_site.as_slice()[i] as u64);
+    }
+    let sp = sort.sort_perm(skeys.as_slice());
+    for j in 0..sp.len() {
+        let i = sp.as_slice()[j] as usize;
+        let o = fl.s_from.as_slice()[i];
+        let site = fl.s_site.as_slice()[i];
+        let k = fl.s_key.as_slice()[i];
+        let src = fl.s_src.as_slice()[i];
+        let val = fl.s_val.as_slice()[i];
+        if fl.bad || src == SRC_UNSUP {
+            g.open.as_mut_slice()[o as usize] = true;
+            continue;
+        }
+        let slot = src == SRC_LOCAL || src == SRC_FIELD;
+        let table = src == SRC_TOP || (slot && fl.top.as_slice()[val as usize]);
+        if table {
+            if key_open(x, fl, k) {
+                g.open.as_mut_slice()[o as usize] = true;
+                continue;
+            }
+            let tn = table_node(g, st, fl, sorted.as_slice(), k);
+            st.e_from.push(o);
+            st.e_to.push(tn);
+            st.e_site.push(site);
+            continue;
+        }
+        // a cast may have made stage0's site call the table
+        if fl.cast || (slot && fl.unk.as_slice()[val as usize]) {
+            g.open.as_mut_slice()[o as usize] = true;
+            continue;
+        }
+        if src == SRC_NODE {
+            st.e_from.push(o);
+            st.e_to.push(val);
+            st.e_site.push(site);
+            continue;
+        }
+        let vs = sets.as_slice()[val as usize].as_slice();
+        for q in 0..vs.len() {
+            st.e_from.push(o);
+            st.e_to.push(vs[q]);
+            st.e_site.push(site);
+        }
+    }
+}
+
+// The table node of key k (made with its member edges when new): an entry, as std's code may
+// call through an untracked value of its type.
+fn table_node(g: &mut Graph, st: &mut St, fl: &mut Fl, members: &[u64], k: u32) -> u32 {
+    let was = fl.k_table.as_slice()[k as usize];
+    if was != NONE { return was; }
+    let tn = g.add(NONE, NONE);
+    g.kind.as_mut_slice()[tn as usize] = NK_TABLE;
+    g.entry.as_mut_slice()[tn as usize] = true;
+    fl.k_table.as_mut_slice()[k as usize] = tn;
+    let mut j = search.lower_bound(members, search.pair(k, 0));
+    while j < members.len() && (members[j] >> 32) as% u32 == k {
+        st.e_from.push(tn);
+        st.e_to.push((members[j] & 0xffff_ffff) as% u32);
+        st.e_site.push(SITE_UNKNOWN);
+        j = j + 1;
+    }
+    return tn;
+}
+
+// The tracked fields struct pattern row p names (`S.{ f }`, `S.{ f: q }`): a pattern is no read
+// by copy (it may bind the field by reference), so each slot is untracked.
+fn struct_pattern_fields(x: &In, st: &St, fl: &mut Fl, it: u32, base: usize, p: usize, ev_slot: &mut vec.Vec<u32>, ev_src: &mut vec.Vec<u8>, ev_val: &mut vec.Vec<u32>) {
+    let tree = x.tree;
+    let a = tree.tok.as_slice()[p];
+    if x.tk(a) != terminals.T_IDENT || x.tk(consteval.path_end(x.t, a) + 1) != terminals.T_DOT_L_BRACE { return; }
+    let (lo, hi) = x.sg.cx.uses.range(it, (p - base) as% u32);
+    if lo == hi || x.sg.cx.uses.tag.as_slice()[hi - 1] != resolve.TAG_DECL {
+        // which struct it names is not known here, nor so which slots it leaves
+        fl.bad = true;
+        return;
+    }
+    let d = x.sg.cx.uses.target.as_slice()[hi - 1];
+    if d as usize >= x.ds.decls() || x.ds.kind.as_slice()[d as usize] != decls.DK_STRUCT { return; }
+    let ks = tree.kids.row(p);
+    for j in 0..ks.len() {
+        let k = base + ks[j] as usize;
+        if tree.kind.as_slice()[k] != node_kinds.KIND_FIELD_PAT { continue; }
+        let idx = field_index(x, st, d, tree.tok.as_slice()[k]);
+        if idx == NONE { continue; }
+        let (fs, fv) = field_src(x, st, d, idx);
+        if fs != SRC_FIELD { continue; }
+        let (_, slot) = src_slot(fl, x, fs, fv);
+        ev_slot.push(slot);
+        ev_src.push(SRC_TOP);
+        ev_val.push(NONE);
+    }
+}
+
+// The steps of postfix chain row r of fn node n: its call arguments and a fn value's callee are
+// read by copy; each call through a fn value is a site; the field steps of tracked fields are
+// noted (token, chain, called through); a call no row stands for that is passed a fn value may
+// call it (an exit).
+fn postfix_flow(x: &In, g: &mut Graph, st: &St, fl: &mut Fl, n: u32, it: u32, base: usize, lo: usize, r: usize, pos: &mut [u8], f_tok: &mut vec.Vec<u32>, f_row: &mut vec.Vec<u32>, f_called: &mut vec.Vec<bool>) {
+    let tree = x.tree;
+    let ks = tree.kids.row(r);
+    let prim = base + ks[0] as usize;
+    let prim_end = tree.tok_end.as_slice()[prim] - 1;
+    let end = tree.tok_end.as_slice()[r] - 1;
+    let mut t = prim_end + 1;
+    while t <= end {
+        let tk = x.tk(t);
+        if tk == terminals.T_L_BRACKET || tk == terminals.T_DOT_L_BRACE {
+            t = x.mate(t) + 1;
+            continue;
+        }
+        if tk != terminals.T_L_PAREN {
+            let fr = row_at(x, t, tc_facts.T_FIELD);
+            if fr != NONE && fn_field(x, st, x.fx.decl.as_slice()[fr as usize], x.fx.idx.as_slice()[fr as usize]) {
+                f_tok.push(t);
+                f_row.push(r as% u32);
+                f_called.push(x.tk(t + 1) == terminals.T_L_PAREN && row_at(x, t + 1, tc_facts.T_FN_VALUE) != NONE);
+            }
+            t = t + 1;
+            continue;
+        }
+        let lp = t;
+        t = x.mate(lp) + 1;
+        let mut args = NONE as usize;
+        for j in 1..ks.len() {
+            let k = base + ks[j] as usize;
+            if tree.tok.as_slice()[k] == lp + 1 && tree.kind.as_slice()[k] == node_kinds.KIND_ARGS { args = k; }
+        }
+        let mut fn_arg = false;
+        if args != NONE as usize {
+            let aks = tree.kids.row(args);
+            for j in 0..aks.len() {
+                let e = base + aks[j] as usize;
+                mark(x, base, lo, pos, e, M_READ);
+                if fnish(x, x.nty[e]) { fn_arg = true; }
+            }
+        }
+        let o = x.owner(st, n, lp);
+        let vr = row_at(x, lp, tc_facts.T_FN_VALUE);
+        if vr != NONE {
+            if lp == prim_end + 1 { mark(x, base, lo, pos, prim, M_READ); }
+            let fr = row_at(x, lp - 1, tc_facts.T_FIELD);
+            let (s, v) = if fr != NONE then field_src(x, st, x.fx.decl.as_slice()[fr as usize], x.fx.idx.as_slice()[fr as usize]) else if lp - 1 == prim_end then classify(x, g, st, it, base, prim) else (SRC_TOP, NONE);
+            let (s2, v2) = src_slot(fl, x, s, v);
+            let b = x.tk(lp - 1);
+            fl.s_from.push(o);
+            fl.s_site.push(if b == terminals.T_GT || b == terminals.T_GT_GT then SITE_UNKNOWN else lp - 1);
+            let key = fn_key(x, fl, x.fx.ty.as_slice()[vr as usize]);
+            fl.s_key.push(key);
+            fl.s_src.push(s2);
+            fl.s_val.push(v2);
+            continue;
+        }
+        let direct = row_at(x, lp, tc_facts.T_FN) != NONE || row_at(x, lp, tc_facts.T_TRAIT) != NONE || row_at(x, lp, tc_facts.T_VARIANT) != NONE || row_at(x, lp - 1, tc_facts.T_METHOD) != NONE;
+        if fn_arg && !direct { g.exit.as_mut_slice()[o as usize] = true; }
+    }
+}
+
+// The index of the field named by token tok in struct d, NONE.
+fn field_index(x: &In, st: &St, d: u32, tok: u32) -> u32 {
+    let s = x.nm.tok_str.as_slice()[tok as usize];
+    let mut i: u32 = 0;
+    loop {
+        let f = st.fields.get(search.pair(d, i));
+        if f == NONE { return NONE; }
+        if x.ds.name.as_slice()[f as usize] == s { return i; }
+        i = i + 1;
+    }
+}
 fn finish(g: &mut Graph, st: &mut St) {
     let n = g.nodes();
     let mut keys = vec.Vec::<u64>.new();

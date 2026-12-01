@@ -1,0 +1,69 @@
+//~ STDOUT fn_value_paren_ok.stdout
+// A local named in parentheses is the local: a call through it, a `let` or an assignment from it
+// reaches only the fn the local holds, so a fn that calls through one is on no call cycle even
+// though it is itself made a value of the same fn type, and a closure that calls it is no cycle
+// through a closure literal.
+import std.io;
+
+fn leaf(n: u64) -> u64 {
+    return n + 1u64;
+}
+
+fn by_callee(n: u64) -> u64 {
+    let g = leaf;
+    if n == 0u64 {
+        return 0u64;
+    }
+    return (g)(n - 1u64);
+}
+
+fn by_nested(n: u64) -> u64 {
+    let g = leaf;
+    if n == 0u64 {
+        return 0u64;
+    }
+    return ((g))(n - 1u64);
+}
+
+fn by_let(n: u64) -> u64 {
+    let g = leaf;
+    let k = (g);
+    if n == 0u64 {
+        return 0u64;
+    }
+    return k(n - 1u64);
+}
+
+fn by_assign(n: u64) -> u64 {
+    let g = leaf;
+    let mut k = leaf;
+    k = (g);
+    if n == 0u64 {
+        return 0u64;
+    }
+    return k(n - 1u64);
+}
+
+fn by_closure(n: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64;
+    }
+    let c = fn(k: u64) -> u64 { return k + 2u64; };
+    return (c)(n - 1u64);
+}
+
+fn main() {
+    let a = by_callee;
+    let b = by_nested;
+    let c = by_let;
+    let d = by_assign;
+    let e = by_closure;
+    let f = fn(k: u64) -> u64 { return by_callee(k); };
+    let r0 = a(3u64);
+    let r1 = b(3u64);
+    let r2 = c(3u64);
+    let r3 = d(3u64);
+    let r4 = e(3u64);
+    let r5 = f(3u64);
+    io.print(f"{r0} {r1} {r2} {r3} {r4} {r5}\n");
+}

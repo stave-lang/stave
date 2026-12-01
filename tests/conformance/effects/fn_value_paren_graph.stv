@@ -1,0 +1,39 @@
+//~ CHECK-ONLY
+// A local named in parentheses is the local for the call graph: a call through it reaches the
+// fn it holds. A cycle through one is E1402 at the first call in source order, also with
+// parentheses in parentheses, and a `rec fn` that calls only through one is on no cycle.
+fn down(n: u64) -> u64 {
+    let g = down;
+    if n == 0u64 {
+        return 0u64;
+    }
+    return (g)(n - 1u64); //~ ERROR E1402
+}
+
+fn first(n: u32) -> u32 {
+    let g = first;
+    let a = ((g))(1u32); //~ ERROR E1402
+    if n == 0u32 {
+        return 0u32;
+    }
+    return g(n - 1u32);
+}
+
+fn stop(n: u16) -> u16 {
+    return n;
+}
+
+rec fn calm(n: u16) -> u16 { //~ WARNING E1411
+    let g = stop;
+    if n == 0u16 {
+        return 0u16;
+    }
+    return (g)(n - 1u16);
+}
+
+fn main() {
+    let a = down(3u64);
+    let b = first(3u32);
+    let h = calm;
+    let c = h(3u16);
+}
