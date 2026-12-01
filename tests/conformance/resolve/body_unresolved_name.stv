@@ -1,0 +1,53 @@
+//~ CHECK-ONLY
+// A body that holds a name the resolver could not find (E0101, reported once there) is a body
+// with an error, whichever form the name is in: a turbofish, `size_of`, a fn value, an f-string
+// hole, a failed step of a path. Each body below holds that name only, and none is built.
+struct Pair<T> { a: T, b: T }
+
+fn pick<T>() -> i32 {
+    return 0;
+}
+
+fn turbofish() -> i32 {
+    return pick::<Nope>(); //~ ERROR E0101
+}
+
+fn declared_step() -> i32 {
+    return pick::<Pair.Thing>(); //~ ERROR E0101
+}
+
+fn built_in_step() -> i32 {
+    return pick::<vec.Thing>(); //~ ERROR E0101
+}
+
+fn array_arg() -> i32 {
+    return pick::<[Pair.Thing; 2]>(); //~ ERROR E0101
+}
+
+fn size() -> usize {
+    return size_of::<Nope>(); //~ ERROR E0101
+}
+
+fn fn_value() -> i32 {
+    let f = pick::<Nope>; //~ ERROR E0101
+    return 0;
+}
+
+fn hole() -> i32 {
+    let s = f"{nope}"; //~ ERROR E0101
+    return 0;
+}
+
+fn hole_built_in_step() -> i32 {
+    let s = f"{vec.x}"; //~ ERROR E0101
+    return 0;
+}
+
+fn hole_declared_step() -> i32 {
+    let s = f"{Pair.x}"; //~ ERROR E0101
+    return 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}

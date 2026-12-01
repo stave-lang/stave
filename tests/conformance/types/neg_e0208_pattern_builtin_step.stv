@@ -1,0 +1,84 @@
+//~ CHECK-ONLY
+// A pattern path whose head is a scalar, vector, or mask type: the step after it is looked up as
+// in an expression (`u32.X` there is E0208 too), so a name the type lacks is E0208 at the step,
+// in every pattern form. A built-in the type has (`f32x4.splat`) is no pattern (E0201), and so is
+// a built-in type with no step.
+fn unit(x: u32) -> u32 {
+    return match x {
+        u32.X => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn tuple_form(x: u32) -> u32 {
+    return match x {
+        u32.X(a) => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn record_form(x: u32) -> u32 {
+    return match x {
+        u32.X.{ a } => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn vector(x: f32x4) -> u32 {
+    return match x {
+        f32x4.X => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn mask(x: mask32x4) -> u32 {
+    return match x {
+        mask32x4.X => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn boolean(x: bool) -> u32 {
+    return match x {
+        bool.X => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn nested(x: Option<u32>) -> u32 {
+    return match x {
+        Option.Some(u32.X) => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn in_let(x: u32) -> u32 {
+    let u32.X.{ a } = x; //~ ERROR E0208
+    return 0;
+}
+
+fn next_to_another_error(x: u32) -> u32 {
+    let b: u8 = 1u32; //~ ERROR E0201
+    return match x {
+        u32.X => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn builtin_member(x: f32x4) -> u32 {
+    return match x {
+        f32x4.splat(a) => 0, //~ ERROR E0201
+        _ => 1,
+    };
+}
+
+fn no_step(x: u32) -> u32 {
+    return match x {
+        u32(a) => 0, //~ ERROR E0201
+        _ => 1,
+    };
+}
+
+fn main() -> i32 {
+    return 0;
+}

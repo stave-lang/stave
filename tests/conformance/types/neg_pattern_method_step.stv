@@ -1,0 +1,144 @@
+//~ CHECK-ONLY
+// A pattern path step is looked up as in an expression. A name the head has but that is no
+// pattern (a method: of a struct or enum, of a trait for a scalar, a std trait's) is E0201
+// `not-value` at the pattern; a name a scalar, vector, or mask lacks is E0208 at the step (the
+// reserved `load_first_fault` of a vector too). A name two traits supply is E0908 at the step, as in an
+// expression. A struct's missing name is the resolver's E0101.
+trait K {
+    fn k(self) -> u32;
+}
+
+impl K for u32 {
+    fn k(self) -> u32 {
+        return self;
+    }
+}
+
+trait M1 {
+    fn m(self) -> u32;
+}
+
+trait M2 {
+    fn m(self) -> u32;
+}
+
+impl M1 for u32 {
+    fn m(self) -> u32 {
+        return 1;
+    }
+}
+
+impl M2 for u32 {
+    fn m(self) -> u32 {
+        return 2;
+    }
+}
+
+struct Sx {
+    a: u32,
+}
+
+impl Sx {
+    fn make(a: u32) -> u32 {
+        return a;
+    }
+}
+
+enum En {
+    A,
+    B(u32),
+}
+
+impl En {
+    fn mk(a: u32) -> u32 {
+        return a;
+    }
+}
+
+fn user_trait_method(x: u32) -> u32 {
+    return match x {
+        u32.k => 0, //~ ERROR E0201
+        _ => 1,
+    };
+}
+
+fn user_trait_method_call(x: u32) -> u32 {
+    return match x {
+        u32.k(a) => 0, //~ ERROR E0201
+        _ => 1,
+    };
+}
+
+fn std_trait_method(x: u32) -> u32 {
+    return match x {
+        u32.fmt => 0, //~ ERROR E0201
+        _ => 1,
+    };
+}
+
+fn vector_without_the_method(x: f32x4) -> u32 {
+    return match x {
+        f32x4.fmt => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn struct_method(x: Sx) -> u32 {
+    return match x {
+        Sx.make(a) => 0, //~ ERROR E0201
+        _ => 1,
+    };
+}
+
+fn enum_method(x: En) -> u32 {
+    return match x {
+        En.mk(a) => 0, //~ ERROR E0201
+        _ => 1,
+    };
+}
+
+fn missing_scalar(x: u32) -> u32 {
+    return match x {
+        u32.nope => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn missing_mask(x: mask32x4) -> u32 {
+    return match x {
+        mask32x4.nope => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn missing_struct(x: Sx) -> u32 {
+    return match x {
+        Sx.nope(a) => 0, //~ ERROR E0101
+        _ => 1,
+    };
+}
+
+fn reserved(x: f32x4) -> u32 {
+    return match x {
+        f32x4.load_first_fault => 0, //~ ERROR E0208
+        _ => 1,
+    };
+}
+
+fn two_traits(x: u32) -> u32 {
+    return match x {
+        u32.m => 0, //~ ERROR E0908
+        _ => 1,
+    };
+}
+
+fn two_traits_call(x: u32) -> u32 {
+    return match x {
+        u32.m(a) => 0, //~ ERROR E0908
+        _ => 1,
+    };
+}
+
+fn main() -> i32 {
+    return 0;
+}

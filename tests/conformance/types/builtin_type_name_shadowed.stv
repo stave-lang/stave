@@ -1,0 +1,36 @@
+//~ STDOUT builtin_type_name_shadowed.stdout
+// A built-in type name is no keyword: a local, a param, a pattern binding, a const, or a fn of
+// that name shadows it, as a value, a callee, and an f-string hole. `vec`, `mask`, and `never`
+// too, which name no type of their own.
+import std.io;
+
+const never: u32 = 3;
+
+fn mask(vec: u32) -> u32 {
+    return vec + 1;
+}
+
+fn twice(u32: u32, f32x4: u32) -> u32 {
+    return u32 + f32x4;
+}
+
+fn first(o: Option<u32>) -> u32 {
+    return match o {
+        Option.Some(mask32x4) => mask32x4,
+        Option.None => 0u32,
+    };
+}
+
+fn main() -> i32 {
+    let vec: u32 = 1;
+    let m = mask(vec);
+    let s = twice(vec, never);
+    io.print(f"{vec} {m} {never} {s}\n");
+    let str: u32 = first(Option.Some(7u32));
+    let c = fn() -> u32 {
+        return str + vec;
+    };
+    let k = c();
+    io.print(f"{str} {k}\n");
+    return 0;
+}

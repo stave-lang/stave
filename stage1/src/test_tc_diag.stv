@@ -443,6 +443,33 @@ test fn struct_literal_fields_named_twice() {
     debug.assert(test_kit.has(t, " adt d"), "the literal is of its struct");
 }
 
+test fn pattern_step_after_a_built_in_type() {
+    let (d, _) = check("fn main() {\n    let x: u32 = 0;\n    let v: f32x4 = f32x4.splat(0.0);\n    match x { u32.X => {} _ => {} }\n    match x { u32.X(a) => {} _ => {} }\n    match v { f32x4.X => {} _ => {} }\n    match v { f32x4.splat(a) => {} _ => {} }\n    match x { u32(a) => {} _ => {} }\n}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 5, "one report per pattern");
+    debug.assert(occurrences(ms, "no method or field `X` on type `u32`\n") == 2, "a name a scalar lacks, at the step");
+    debug.assert(test_kit.has(ms, "no method or field `X` on type `f32x4`\n"), "a name a vector lacks");
+    debug.assert(occurrences(ms, "is not a value\n") == 2, "a built-in the type has, or no step, is no pattern");
+}
+
+test fn built_in_type_name_as_a_value() {
+    let (d, _) = check("fn take(x: u32) -> u32 {\n    return x;\n}\nfn main() {\n    let a = u32;\n    let b = f32x4;\n    let c = vec;\n    let e = mask;\n    let f = never;\n    let g = take(vec);\n}\n");
+    let m = messages(&d);
+    debug.assert(d.len() == 6, "one report per name");
+    debug.assert(occurrences(m.as_slice(), "is not a value\n") == 6, "a type name alone is no value");
+}
+
+test fn pattern_step_names_a_method_or_a_reserved_name() {
+    let (d, _) = check("trait K {\n    fn k(self) -> u32;\n}\nimpl K for u32 {\n    fn k(self) -> u32 { return self; }\n}\nfn main() {\n    let x: u32 = 0;\n    let v: f32x4 = f32x4.splat(0.0);\n    match x { u32.k => {} _ => {} }\n    match x { u32.k(a) => {} _ => {} }\n    match x { u32.nope => {} _ => {} }\n    match v { f32x4.load_first_fault => {} _ => {} }\n}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 4, "one report per pattern");
+    debug.assert(occurrences(ms, "is not a value\n") == 2, "a method of a trait for a scalar is no pattern");
+    debug.assert(test_kit.has(ms, "no method or field `nope` on type `u32`\n"), "a name the scalar lacks");
+    debug.assert(test_kit.has(ms, "`f32x4.load_first_fault` is reserved: first-fault loads are not available yet\n"), "the reserved name");
+}
+
 // The number of times needle occurs in hay.
 fn occurrences(hay: &[u8], needle: &str) -> u32 {
     let n = mem.str_bytes(needle);

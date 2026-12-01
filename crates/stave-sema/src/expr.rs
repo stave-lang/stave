@@ -28,7 +28,7 @@ use crate::types::{self, ConstArg, GArg, IntBits, Interner, TypeId, TypeKind, id
 
 /// A postfix chain's state between steps.
 #[derive(Clone, Debug)]
-enum St {
+pub(crate) enum St {
     Val(Ty),
     /// A module (no value).
     NoVal,
@@ -1631,6 +1631,8 @@ impl<'a> Ck<'a> {
                 }
             }
             if ty == ids::ERROR || self.tys.has_error(ty) {
+                // reported where the hole's name or step failed
+                self.has_error = true;
                 continue;
             }
             let (inner, _) = self.tys.peel_refs(ty);
@@ -1690,7 +1692,7 @@ impl<'a> Ck<'a> {
     // ---------- paths ----------
 
     /// The state of a resolved path segment `res` (`targs`: its turbofish).
-    fn path_state(&mut self, res: Res, targs: Option<u32>, tok: u32, prev: Option<&St>) -> St {
+    pub(crate) fn path_state(&mut self, res: Res, targs: Option<u32>, tok: u32, prev: Option<&St>) -> St {
         let icx = self.icx;
         match res {
             Res::Local(b) | Res::SelfValue(b) => match self.locals.get(&b.node) {
@@ -1726,7 +1728,9 @@ impl<'a> Ck<'a> {
                     self.gate_width(icx.tok_span(tok), t);
                     St::TypeVal(t)
                 }
-                _ => St::Err,
+                // `vec`, `mask`, and `never` name no type here: used as a value they are a type
+                // name like any other (E0201), and a step after them is the resolver's E0101
+                Prim::VecGeneric | Prim::MaskGeneric | Prim::Never => St::TypeVal(ids::ERROR),
             },
             Res::Builtin(b) => {
                 if b == Builtin::FenceStream {
@@ -2171,7 +2175,7 @@ impl<'a> Ck<'a> {
         self.report(d);
     }
 
-    fn type_rel(&mut self, st: St, seg: u32, targs: Option<u32>) -> St {
+    pub(crate) fn type_rel(&mut self, st: St, seg: u32, targs: Option<u32>) -> St {
         let icx = self.icx;
         let base = match st {
             St::TypeVal(t) => t,

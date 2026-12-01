@@ -214,6 +214,137 @@ fn failed_step_in_a_value_path_is_only_e0101() {
     assert_eq!(codes, ["E0101"; 11], "{d:?}");
 }
 
+/// A body that holds a name the resolver could not find is a body with an error, whichever form
+/// the name is in: a turbofish, a `size_of`, a fn value, a cast, an f-string hole. Nothing
+/// downstream builds it.
+#[test]
+fn body_with_an_unresolved_name_has_an_error() {
+    let (p, tc) = mem("struct S<T> { a: T }\n\
+         fn g<T>() -> i32 { return 0; }\n\
+         fn turbofish() -> i32 { return g::<Nope>(); }\n\
+         fn step() -> i32 { return g::<S.Thing>(); }\n\
+         fn built_in_step() -> i32 { return g::<vec.Thing>(); }\n\
+         fn nested() -> i32 { return g::<[S.Thing; 2]>(); }\n\
+         fn size() -> usize { return size_of::<Nope>(); }\n\
+         fn fn_value() -> i32 { let f = g::<Nope>; return 0; }\n\
+         fn hole() -> i32 { let s = f\"{nope}\"; return 0; }\n\
+         fn hole_step() -> i32 { let s = f\"{vec.x}\"; return 0; }\n\
+         fn hole_struct() -> i32 { let s = f\"{S.x}\"; return 0; }\n\
+         fn main() -> i32 { return 0; }\n");
+    let d = describe(&p, &tc);
+    for f in [
+        "turbofish",
+        "step",
+        "built_in_step",
+        "nested",
+        "size",
+        "fn_value",
+        "hole",
+        "hole_step",
+        "hole_struct",
+    ] {
+        assert!(main_body(&p, &tc, f).has_error, "{f}: {d:?}");
+    }
+    assert!(!main_body(&p, &tc, "main").has_error, "{d:?}");
+}
+
+/// A built-in type name alone is no value (E0201), also `vec`, `mask`, and `never`, which name no
+/// type of their own; in an f-string hole too. A step after those three is the resolver's E0101.
+#[test]
+fn built_in_type_name_as_a_value_is_e0201() {
+    let (p, tc) = mem("fn take(x: u32) -> u32 { return x; }\n\
+         fn main() -> i32 {\n\
+         \x20   let a = u32;\n\
+         \x20   let b = vec;\n\
+         \x20   let c = mask;\n\
+         \x20   let d = never;\n\
+         \x20   let e = take(vec);\n\
+         \x20   let f = f\"{vec}\";\n\
+         \x20   let g = f\"{mask}\";\n\
+         \x20   let h = f\"{u32}\";\n\
+         \x20   let i = never.x;\n\
+         \x20   return 0;\n\
+         }\n");
+    let d = describe(&p, &tc);
+    let mut codes: Vec<&str> = tc.all_diagnostics(&p).iter().map(|d| d.code()).collect();
+    codes.sort_unstable();
+    let mut want = vec!["E0101"];
+    want.extend(["E0201"; 8]);
+    assert_eq!(codes, want, "{d:?}");
+}
+
+/// A pattern path step after a scalar, vector, or mask type is looked up as in an expression: a
+/// name the type lacks is E0208 at the step (never a body that fails without a diagnostic); a
+/// built-in the type has, or a type with no step, is no pattern (E0201).
+#[test]
+fn pattern_step_after_a_built_in_type_has_a_diagnostic() {
+    let (p, tc) = mem("fn main() -> i32 {\n\
+         \x20   let x: u32 = 0;\n\
+         \x20   let v: f32x4 = f32x4.splat(0.0);\n\
+         \x20   let o: Option<u32> = Option.Some(1u32);\n\
+         \x20   match x { u32.X => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.X(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.X.{ a } => { return 1; } _ => { return 0; } }\n\
+         \x20   match v { f32x4.X => { return 1; } _ => { return 0; } }\n\
+         \x20   match o { Option.Some(u32.X) => { return 1; } _ => { return 0; } }\n\
+         \x20   let u32.X.{ a } = x;\n\
+         \x20   match v { f32x4.splat(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   return 0;\n\
+         }\n");
+    let d = describe(&p, &tc);
+    let codes: Vec<&str> = tc.all_diagnostics(&p).iter().map(|d| d.code()).collect();
+    let mut want = vec!["E0208"; 6];
+    want.extend(["E0201"; 2]);
+    assert_eq!(codes, want, "{d:?}");
+}
+
+/// A pattern step naming a method (of a struct, or of a trait for a scalar) is E0201 `not-value`
+/// at the pattern: the member exists but is no pattern. A name the scalar lacks is E0208 at the
+/// step, and the reserved `load_first_fault` of a vector is E0208 case `reserved`.
+#[test]
+fn pattern_step_naming_a_method_is_not_a_value() {
+    let (p, tc) = mem("trait K { fn k(self) -> u32; }\n\
+         impl K for u32 { fn k(self) -> u32 { return self; } }\n\
+         struct Sx { a: u32 }\n\
+         impl Sx { fn make(a: u32) -> u32 { return a; } }\n\
+         fn main() -> i32 {\n\
+         \x20   let x: u32 = 0;\n\
+         \x20   let s = Sx.{ a: 1 };\n\
+         \x20   let v: f32x4 = f32x4.splat(0.0);\n\
+         \x20   match x { u32.k => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.k(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   match s { Sx.make(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.nope => { return 1; } _ => { return 0; } }\n\
+         \x20   match v { f32x4.load_first_fault => { return 1; } _ => { return 0; } }\n\
+         \x20   return 0;\n\
+         }\n");
+    let d = describe(&p, &tc);
+    let codes: Vec<&str> = tc.all_diagnostics(&p).iter().map(|d| d.code()).collect();
+    assert_eq!(codes, ["E0201", "E0201", "E0201", "E0208", "E0208"], "{d:?}");
+    assert!(d[4].contains("is reserved"), "{d:?}");
+}
+
+/// A pattern step a scalar gets from two traits is the ambiguity of an expression (E0908) at the
+/// step, one report per pattern.
+#[test]
+fn pattern_step_two_traits_supply_is_ambiguous() {
+    let (p, tc) = mem("trait M1 { fn m(self) -> u32; }\n\
+         trait M2 { fn m(self) -> u32; }\n\
+         impl M1 for u32 { fn m(self) -> u32 { return 1; } }\n\
+         impl M2 for u32 { fn m(self) -> u32 { return 2; } }\n\
+         fn main() -> i32 {\n\
+         \x20   let x: u32 = 0;\n\
+         \x20   match x { u32.m => { return 1; } _ => { return 0; } }\n\
+         \x20   match x { u32.m(a) => { return 1; } _ => { return 0; } }\n\
+         \x20   let r = x.m();\n\
+         \x20   return 0;\n\
+         }\n");
+    let d = describe(&p, &tc);
+    let codes: Vec<&str> = tc.all_diagnostics(&p).iter().map(|d| d.code()).collect();
+    assert_eq!(codes, ["E0908"; 3], "{d:?}");
+}
+
 /// Or-pattern diagnostics are located at the alternative: E0302 names the binding and has the
 /// first alternative as related span; E0301 (case `alternative`) has the covering pattern. Only
 /// the first alternative's bindings are locals, with a resolver alias from each later one.

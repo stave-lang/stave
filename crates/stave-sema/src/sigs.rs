@@ -481,6 +481,9 @@ pub(crate) trait LowerHost: Interner {
     /// Evaluates the const-expr `n` (expected type `ty`) to a `u64` (array length, const arg).
     fn const_u64(&mut self, env: &TyEnv<'_>, n: u32, ty: TypeId) -> ConstArg;
     fn report(&mut self, d: Option<Diagnostic>);
+    /// A written type whose path the resolver left unresolved (already reported there) lowers to
+    /// the error type; a host that checks a body marks the body as having an error.
+    fn unresolved_type(&mut self) {}
     /// The generic params in scope (a `T: view` param counts as a view in type arguments,
     /// view rules); none by default.
     fn view_env(&self) -> &[GenericParam] {
@@ -688,7 +691,10 @@ fn lower_base<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32, ret_pos: bool) -
     let Some(last) = uses.last() else { return h.error_ty() };
     let gargs_node = icx.child(n, NodeKind::GenericArgs);
     match last.res {
-        Res::Unresolved => h.error_ty(),
+        Res::Unresolved => {
+            h.unresolved_type();
+            h.error_ty()
+        }
         Res::Prim(p) => lower_prim(h, env, n, p, gargs_node, ret_pos),
         Res::Generic(g) => {
             let idx = if g.level == 0 { g.index } else { env.n_parent + g.index };

@@ -26,7 +26,8 @@
 # E0106's plain message, so the E0106 lines of stage1 need only be among stage0's. E0208 for a
 # field a pattern names that its type lacks has the plain message of the member lookups stage1
 # does not report yet: of stage0's plain E0208 lines, those stage1 also has are kept, in stage0's
-# order and count, and compared with stage1's lines like the rest.
+# order and count, and compared with stage1's lines like the rest. So are the E0208 lines of case
+# `reserved` (a reserved vector name as a pattern step), which stage1 reports there only.
 #
 # Every root's `sigs.txt` and `kinds.txt` must be stage0's.
 #
@@ -350,7 +351,8 @@ if [ "${1:-}" = "--one" ]; then
   else
     sigs="$(wc -l < "$d/0/sigs.txt") $(wc -l < "$d/0/kinds.txt")"
     plain='^{"kind":"diagnostic","code":"E0208","severity":"error","message":"no method or field `'
-    grep "$plain" "$d/1/diags.txt" > "$d/1/diags.plain" || true
+    reserved='^{"kind":"diagnostic","code":"E0208","severity":"error","message":"`[^`]*` is reserved'
+    { grep "$plain" "$d/1/diags.txt"; grep "$reserved" "$d/1/diags.txt"; } > "$d/1/diags.plain" || true
     grep -E "$S1_SOME" "$d/1/diags.txt" > "$d/1/diags.rec" || true
     # stage0's lines of stage1's codes and shapes, and its plain E0208 and recursion lines stage1
     # also has, in stage0's order and count

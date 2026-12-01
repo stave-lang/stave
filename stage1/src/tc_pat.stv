@@ -41,7 +41,9 @@ import lex;
 import resolve;
 import sigs;
 import source;
+import tc_builtins;
 import tc_facts;
+import tc_method;
 import tc_rows;
 import tc_useful;
 import ir.types;
@@ -49,11 +51,15 @@ import prims.col;
 import prims.perm;
 import prims.search;
 import prims.sort;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = tc_rows.NONE;
 const ERR: u32 = types.ERR;
 const UNK: u32 = tc_rows.UNK;
+const STEP_ABSENT: u8 = 0;
+const STEP_FOUND: u8 = 1;
+const STEP_OPEN: u8 = 2;
 
 const K_LITERAL: u8 = node_kinds.KIND_LITERAL;
 const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
@@ -183,6 +189,7 @@ impl tc_rows.Typeck {
         let u = sg.cx.uses.last(self.it, (n - self.base) as% u32);
         let d = if u == NONE || sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL then NONE else sg.cx.uses.target.as_slice()[u as usize];
         if d == NONE || d as usize >= ds.decls() {
+            if u == NONE { self.builtin_headed(sg, ds, nm, set, t, cut, n, a); }
             self.sub_err(tree, n, slot, lvl);
             return;
         }
@@ -201,6 +208,52 @@ impl tc_rows.Typeck {
         }
         if dk != decls.DK_ERROR { self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE); }
         self.sub_err(tree, n, slot, lvl);
+    }
+
+    // A path pattern n whose head (token a) no use names: a built-in type, when the resolver has
+    // not reported the path. A step after a scalar, vector, or mask is looked up as in an
+    // expression: a reserved name of a vector is E0208 case `reserved`, a name the type has (a
+    // built-in such as `f32x4.splat`, or a method of an impl) is no pattern, and one it lacks is
+    // E0208 at the step; any other head is no pattern either. A pattern that is none is E0201
+    // `not-value`, as for a struct's method.
+    fn builtin_headed(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, n: usize, a: u32) {
+        if sg.cx.uses.unresolved(self.it, (n - self.base) as% u32) { return; }
+        let (pk, px, py) = sigs.prim_of(tc_rows.tok_text(t, set, cut, self.it, a, false));
+        let step = a + 2;
+        if pk >= 1 && pk <= 3 && consteval.tk(t, a + 1) == terminals.T_DOT && consteval.tk(t, step) == terminals.T_IDENT {
+            let ty = prim_ty(&mut sg.cx.tab, pk, px, py);
+            if pk == 2 && tc_rows.tok_text(t, set, cut, self.it, step, false).eq(mem.str_bytes("load_first_fault")) {
+                let mask = tc_builtins.mask_of(&mut sg.cx.tab, ty);
+                self.report_span(208, tc_rows.C_RESERVED, step, step, n as% u32, ty, mask, NONE);
+                return;
+            }
+            let s = nm.tok_str.as_slice()[step as usize];
+            let found = if self.bt.type_rel(&sg.cx.tab, ty, s) != UNK then STEP_FOUND else self.step_lookup(sg, ds, ty, s);
+            if found == STEP_ABSENT {
+                self.report_span(208, 0, step, step, n as% u32, ty, NONE, NONE);
+                return;
+            }
+            // two traits supply it, or the lookup is not decided: stage0's E0908 or another code,
+            // which this stage does not report for a method call either
+            if found == STEP_OPEN {
+                self.stage0_only();
+                return;
+            }
+        }
+        self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE);
+    }
+
+    // The lookup of name s on built-in type ty as an expression's `ty.s` makes it, the methods of
+    // impls with no struct head (`headless_method`, inherent first, then trait impls): the
+    // answer `STEP_FOUND`, `STEP_ABSENT`, or `STEP_OPEN` (two traits supply it, or an impl's
+    // answer is not given yet).
+    fn step_lookup(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, ty: u32, s: u32) -> u8 {
+        let (m, _, _, open) = self.headless_method(sg, ds, ty, s, true);
+        if m != NONE { return STEP_FOUND; }
+        if open { return STEP_OPEN; }
+        let (m2, _, _, open2) = self.headless_method(sg, ds, ty, s, false);
+        if m2 != NONE { return STEP_FOUND; }
+        return if open2 then STEP_OPEN else STEP_ABSENT;
     }
 
     // A struct or variant pattern n naming decl d (path end token e) against type ty in mode m.
@@ -937,6 +990,16 @@ fn peel(tab: &types.Table, ty: u32, m: u8) -> (u32, u8) {
         x = tab.b_of(x);
     }
     return (x, mode);
+}
+
+// The scalar (pk 1), vector (2), or mask (3) type `sigs.prim_of` returned.
+fn prim_ty(tab: &mut types.Table, pk: u8, px: u32, py: u32) -> u32 {
+    if pk == 1 { return sigs.scalar_ty(tab, px); }
+    if pk == 2 {
+        let l = sigs.scalar_ty(tab, px);
+        return tab.key(types.TK_VECTOR, l, py);
+    }
+    return tab.key(types.TK_MASK, px, py);
 }
 
 // Whether type ty has the built-in `==` a pattern tests: ints, floats, `bool`, `char`, raw
