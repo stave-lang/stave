@@ -1,1 +1,493 @@
 // Type layouts for back ends: field and variant offsets, mask steps, and where a mask may live.
+//
+// Sizes, alignments, and errors are the verifier's (`ir.vtypes.Layouts`); this module adds what a
+// back end reads besides: per type how a value is stored (its shape), the offset of each field of
+// a tuple or struct, of each field of each enum variant (the `u32` tag at offset 0, the variant's
+// fields laid out like a struct from offset 4), an array's element, stride and length, and the
+// steps that make the masks a typed load reads all ones or all zeros per lane. The rules are
+// stave-ir `layout`: the same on every target.
+import ir.bytes;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import std.vec;
+
+// Errors: `vtypes.L_*`, and a type id out of range.
+pub const E_OK: u8 = 0;
+pub const E_UNSIZED: u8 = 1;
+pub const E_NO_SHAPE: u8 = 2;
+pub const E_INFINITE: u8 = 3;
+pub const E_OVERFLOW: u8 = 4;
+pub const E_TOO_DEEP: u8 = 5;
+pub const E_BAD_TYPE: u8 = 6;
+
+// Shapes: how a value of the type is stored.
+// One scalar of `size` bytes (int, float, bool, char, thin pointer).
+pub const SH_SCALAR: u8 = 0;
+// Two words: a fat pointer (address at 0, length at 8) or a fn value (code, environment).
+pub const SH_FAT: u8 = 1;
+// A tuple or struct: an offset per field.
+pub const SH_FIELDS: u8 = 2;
+// An array: `len` elements at `stride`.
+pub const SH_ARRAY: u8 = 3;
+// An enum: the `u32` tag at 0, an offset per field per variant.
+pub const SH_ENUM: u8 = 4;
+// A vector or mask: raw bytes.
+pub const SH_BYTES: u8 = 5;
+
+// The step limit of `MaskWalk.steps` for a back end: a load of an aggregate that needs more steps
+// is not compiled.
+pub const MASK_STEPS_MAX: usize = 4096;
+
+// Mask step kinds.
+// The mask of type `ty` at `off`: each lane becomes all ones if any of its bits is set, else all
+// zeros.
+pub const STEP_LANES: u8 = 0;
+// The next `skip` steps run only if the `u32` enum tag at `off` is `tag`.
+pub const STEP_IF_TAG: u8 = 1;
+
+const NO_ROW: usize = 0xffff_ffff_ffff_ffff;
+
+// The text of error e (not `E_OK`), as stave-ir `LayoutError` displays it.
+pub fn error_msg(e: u8) -> &str {
+    return if e == E_BAD_TYPE then "type id out of range" else vtypes.layout_msg(e);
+}
+
+// The word of shape k in the dump.
+pub fn shape_name(k: u8) -> &str {
+    return if k == SH_SCALAR then "scalar" else if k == SH_FAT then "fat" else if k == SH_FIELDS then "fields" else if k == SH_ARRAY then "array" else if k == SH_ENUM then "enum" else "bytes";
+}
+
+// x rounded up to a multiple of a (0 counts as 1); None when x + a - 1 is past u64, as the
+// verifier's sizes are computed.
+fn round_up(x: u64, a: u64) -> Option<u64> {
+    let al = if a == 0 then 1u64 else a;
+    return match offset_add(x, al - 1) {
+        Option.Some(y) => Option.Some(y / al * al),
+        Option.None => Option.None,
+    };
+}
+
+// a + b; None past u64.
+fn offset_add(a: u64, b: u64) -> Option<u64> {
+    if a > 0xffff_ffff_ffff_ffff - b { return Option.None; }
+    return Option.Some(a + b);
+}
+
+// Every type's layout. Field rows of a type are a segment of `fld_off` / `fld_ty`; an enum's
+// segment holds its variants' fields in variant order, and variant v of it starts at row
+// `var_at[var_lo + v]` and ends where variant v + 1 starts (`var_at` holds one more row per enum).
+pub struct Layouts {
+    base: vtypes.Layouts,
+    kind: vec.Vec<u8>,
+    fld_lo: vec.Vec<usize>,
+    fld_n: vec.Vec<usize>,
+    var_lo: vec.Vec<usize>,
+    var_n: vec.Vec<u32>,
+    fld_off: vec.Vec<u64>,
+    fld_ty: vec.Vec<u32>,
+    var_at: vec.Vec<usize>,
+}
+
+impl Layouts {
+    // The layouts of every type of m; its type table must be well formed (as `ir.load` checks).
+    pub fn compute(m: &model.Module) -> Layouts {
+        let sh = vtypes.shape_rows(m);
+        let n = m.types.len();
+        let mut l = Layouts.{
+            base: vtypes.Layouts.compute(m, sh.as_slice()),
+            kind: vec.Vec::<u8>.with_capacity(n),
+            fld_lo: vec.Vec::<usize>.with_capacity(n),
+            fld_n: vec.Vec::<usize>.with_capacity(n),
+            var_lo: vec.Vec::<usize>.with_capacity(n),
+            var_n: vec.Vec::<u32>.with_capacity(n),
+            fld_off: vec.Vec::<u64>.new(),
+            fld_ty: vec.Vec::<u32>.new(),
+            var_at: vec.Vec::<usize>.new(),
+        };
+        let mut fs = vec.Vec::<u32>.new();
+        for i in 0..n {
+            let t = i as% u32;
+            l.kind.push(SH_SCALAR);
+            l.fld_lo.push(l.fld_off.len());
+            l.fld_n.push(0);
+            l.var_lo.push(l.var_at.len());
+            l.var_n.push(0);
+            if l.base.err[i] != E_OK { continue; }
+            let tag = m.types.tag_of(t);
+            if tag == types.TK_REF || tag == types.TK_PTR {
+                if vtypes.is_unsized_pointee(m, m.types.b_of(t)) { l.kind[i] = SH_FAT; }
+            } else if tag == types.TK_FN {
+                l.kind[i] = SH_FAT;
+            } else if tag == types.TK_ARRAY {
+                l.kind[i] = SH_ARRAY;
+            } else if tag == types.TK_VECTOR || tag == types.TK_MASK {
+                l.kind[i] = SH_BYTES;
+            } else if vtypes.record_fields(m, sh.as_slice(), t, &mut fs) {
+                l.kind[i] = SH_FIELDS;
+                if !l.record(fs.as_slice(), 0) { l.base.err[i] = E_OVERFLOW; }
+            } else {
+                let (is_enum, vars) = vtypes.enum_variants(m, sh.as_slice(), t);
+                if is_enum {
+                    l.kind[i] = SH_ENUM;
+                    l.var_n[i] = vars.len() as% u32;
+                    for v in 0..vars.len() {
+                        l.var_at.push(l.fld_off.len());
+                        if !l.record(m.var_fields.row(vars[v] as usize), 4) { l.base.err[i] = E_OVERFLOW; }
+                    }
+                    l.var_at.push(l.fld_off.len());
+                }
+            }
+            l.fld_n[i] = l.fld_off.len() - l.fld_lo[i];
+        }
+        return l;
+    }
+
+    // Fields fs laid out from offset `start`, each at the next offset aligned to it, appended to
+    // the field rows; false: an offset past u64 (never for a type the verifier laid out).
+    fn record(&mut self, fs: &[u32], start: u64) -> bool {
+        let mut off = start;
+        for k in 0..fs.len() {
+            let f = fs[k] as usize;
+            match round_up(off, self.base.aln[f]) {
+                Option.Some(o) => { off = o; }
+                Option.None => { return false; }
+            }
+            self.fld_off.push(off);
+            self.fld_ty.push(fs[k]);
+            match offset_add(off, self.base.size[f]) {
+                Option.Some(o) => { off = o; }
+                Option.None => { return false; }
+            }
+        }
+        return true;
+    }
+
+    // The number of types.
+    pub fn len(&self) -> usize {
+        return self.kind.len();
+    }
+
+    // The layout error of t: `E_OK` when it has a layout.
+    pub fn err(&self, t: u32) -> u8 {
+        if (t as usize) >= self.kind.len() { return E_BAD_TYPE; }
+        return self.base.err[t as usize];
+    }
+
+    // The size of t, if it has a layout.
+    pub fn size_of(&self, t: u32) -> Option<u64> {
+        if self.err(t) != E_OK { return Option.None; }
+        return Option.Some(self.base.size[t as usize]);
+    }
+
+    // The size of t; t must have a layout.
+    pub fn size(&self, t: u32) -> u64 {
+        return self.base.size[t as usize];
+    }
+
+    // The alignment of t; t must have a layout.
+    pub fn alignment(&self, t: u32) -> u64 {
+        return self.base.aln[t as usize];
+    }
+
+    // The shape of t (`SH_*`); t must have a layout.
+    pub fn shape(&self, t: u32) -> u8 {
+        return self.kind[t as usize];
+    }
+
+    // The field offsets of a `SH_FIELDS` type, in field order (empty for any other shape).
+    pub fn field_offs(&self, t: u32) -> &[u64] from self {
+        if self.shape_of(t) != SH_FIELDS { return &self.fld_off.as_slice()[0..0]; }
+        let lo = self.fld_lo[t as usize];
+        return &self.fld_off.as_slice()[lo..lo + self.fld_n[t as usize]];
+    }
+
+    // The field types of a `SH_FIELDS` type, in field order (empty for any other shape).
+    pub fn field_tys(&self, t: u32) -> &[u32] from self {
+        if self.shape_of(t) != SH_FIELDS { return &self.fld_ty.as_slice()[0..0]; }
+        let lo = self.fld_lo[t as usize];
+        return &self.fld_ty.as_slice()[lo..lo + self.fld_n[t as usize]];
+    }
+
+    // The variant count of a `SH_ENUM` type (0 for any other shape); variant v has tag v.
+    pub fn variants(&self, t: u32) -> u32 {
+        if self.shape_of(t) != SH_ENUM { return 0; }
+        return self.var_n[t as usize];
+    }
+
+    // The rows of variant v of enum t (v below `variants(t)`).
+    fn var_rows(&self, t: u32, v: u32) -> (usize, usize) {
+        let k = self.var_lo[t as usize] + (v as usize);
+        return (self.var_at[k], self.var_at[k + 1]);
+    }
+
+    // The field offsets of variant v of enum t, from the value's address (the first is at 4 or
+    // above); v must be below `variants(t)`.
+    pub fn variant_offs(&self, t: u32, v: u32) -> &[u64] from self {
+        let (a, b) = self.var_rows(t, v);
+        return &self.fld_off.as_slice()[a..b];
+    }
+
+    // The field types of variant v of enum t; v must be below `variants(t)`.
+    pub fn variant_tys(&self, t: u32, v: u32) -> &[u32] from self {
+        let (a, b) = self.var_rows(t, v);
+        return &self.fld_ty.as_slice()[a..b];
+    }
+
+    // A `SH_ARRAY` type: (element type, stride = the element's size, length).
+    pub fn array(&self, m: &model.Module, t: u32) -> (u32, u64, u64) {
+        let e = m.types.a_of(t);
+        return (e, self.base.size[e as usize], vtypes.array_len(m, t));
+    }
+
+    // The shape of t, or `SH_SCALAR` when it has no layout.
+    fn shape_of(&self, t: u32) -> u8 {
+        return if self.err(t) == E_OK then self.kind[t as usize] else SH_SCALAR;
+    }
+}
+
+// One step of `MaskWalk.steps` (`STEP_LANES`: off, ty; `STEP_IF_TAG`: off, tag, skip).
+pub struct MaskStep {
+    pub kind: u8,
+    pub off: u64,
+    pub ty: u32,
+    pub tag: u32,
+    pub skip: usize,
+}
+
+impl Copy for MaskStep {}
+
+// The scratch of the mask-step walk, kept between calls: per type the steps found in this call
+// (a segment of `pool`), and the explicit stack of (type, its parts' steps are known).
+pub struct MaskWalk {
+    memo_lo: vec.Vec<usize>,
+    memo_n: vec.Vec<usize>,
+    touched: vec.Vec<u32>,
+    pool: vec.Vec<MaskStep>,
+    stk_t: vec.Vec<u32>,
+    stk_r: vec.Vec<bool>,
+}
+
+impl MaskWalk {
+    pub fn new() -> MaskWalk {
+        return MaskWalk.{
+            memo_lo: vec.Vec::<usize>.new(),
+            memo_n: vec.Vec::<usize>.new(),
+            touched: vec.Vec::<u32>.new(),
+            pool: vec.Vec::<MaskStep>.new(),
+            stk_t: vec.Vec::<u32>.new(),
+            stk_r: vec.Vec::<bool>.new(),
+        };
+    }
+
+    // What a typed load of t does to the masks it holds, a mask lane being set iff any of its
+    // bits in memory is: the steps that make every lane all ones or all zeros, in order, at
+    // offsets from the value's address, into out. Empty when t holds no mask. The masks of an
+    // enum variant follow the `STEP_IF_TAG` of the variant. False (out empty) when t has no
+    // layout or needs more than about `limit` steps.
+    pub fn steps(&mut self, l: &Layouts, m: &model.Module, t: u32, limit: usize, out: &mut vec.Vec<MaskStep>) -> bool {
+        out.clear();
+        if !self.walk(l, m, t, limit) { return false; }
+        let lo = self.memo_lo[t as usize];
+        out.extend_from_slice(&self.pool.as_slice()[lo..lo + self.memo_n[t as usize]]);
+        return true;
+    }
+
+    // Whether a typed load of t may have masks to normalize: `steps` finds some, or gives no
+    // answer within `MASK_STEPS_MAX`.
+    pub fn may_hold_mask(&mut self, l: &Layouts, m: &model.Module, t: u32) -> bool {
+        if !self.walk(l, m, t, MASK_STEPS_MAX) { return true; }
+        return self.memo_n[t as usize] > 0;
+    }
+
+    fn known(&self, u: u32) -> bool {
+        return self.memo_lo[u as usize] != NO_ROW;
+    }
+
+    fn push(&mut self, u: u32, ready: bool) {
+        self.stk_t.push(u);
+        self.stk_r.push(ready);
+    }
+
+    // The steps of t into the memo, after those of its parts; false: no answer.
+    fn walk(&mut self, l: &Layouts, m: &model.Module, t: u32, limit: usize) -> bool {
+        for k in 0..self.touched.len() {
+            let u = self.touched[k] as usize;
+            self.memo_lo[u] = NO_ROW;
+        }
+        self.touched.clear();
+        self.pool.clear();
+        self.stk_t.clear();
+        self.stk_r.clear();
+        while self.memo_lo.len() < l.len() {
+            self.memo_lo.push(NO_ROW);
+            self.memo_n.push(0);
+        }
+        if l.err(t) != E_OK { return false; }
+        self.push(t, false);
+        while self.stk_t.len() > 0 {
+            let top = self.stk_t.len() - 1;
+            let u = self.stk_t[top];
+            let ready = self.stk_r[top];
+            self.stk_t.truncate(top);
+            self.stk_r.truncate(top);
+            if self.known(u) { continue; }
+            if l.err(u) != E_OK { return false; }
+            let k = l.shape(u);
+            if !ready {
+                self.push(u, true);
+                if k == SH_ARRAY {
+                    let e = m.types.a_of(u);
+                    if !self.known(e) { self.push(e, false); }
+                } else if k == SH_FIELDS || k == SH_ENUM {
+                    let lo = l.fld_lo[u as usize];
+                    for r in lo..lo + l.fld_n[u as usize] {
+                        let p = l.fld_ty[r];
+                        if !self.known(p) { self.push(p, false); }
+                    }
+                }
+                continue;
+            }
+            let start = self.pool.len();
+            if k == SH_BYTES {
+                if m.types.tag_of(u) == types.TK_MASK {
+                    self.pool.push(MaskStep.{ kind: STEP_LANES, off: 0, ty: u, tag: 0, skip: 0 });
+                }
+            } else if k == SH_FIELDS {
+                let lo = l.fld_lo[u as usize];
+                for r in lo..lo + l.fld_n[u as usize] {
+                    if !self.append(start, l.fld_ty[r], l.fld_off[r], limit) { return false; }
+                }
+            } else if k == SH_ARRAY {
+                let (e, stride, len) = l.array(m, u);
+                if !self.known(e) { return false; }
+                if self.memo_n[e as usize] > 0 {
+                    for i in 0..len {
+                        let (hi, base) = i.mul_wide(stride);
+                        if hi != 0 { return false; }
+                        if !self.append(start, e, base, limit) { return false; }
+                    }
+                }
+            } else if k == SH_ENUM {
+                for v in 0..l.variants(u) {
+                    let at = self.pool.len();
+                    self.pool.push(MaskStep.{ kind: STEP_IF_TAG, off: 0, ty: 0, tag: v, skip: 0 });
+                    let (a, b) = l.var_rows(u, v);
+                    for r in a..b {
+                        if !self.append(start, l.fld_ty[r], l.fld_off[r], limit) { return false; }
+                    }
+                    let n = self.pool.len() - at - 1;
+                    if n == 0 {
+                        self.pool.truncate(at);
+                    } else {
+                        self.pool[at].skip = n;
+                    }
+                }
+            }
+            self.memo_lo[u as usize] = start;
+            self.memo_n[u as usize] = self.pool.len() - start;
+            self.touched.push(u);
+        }
+        return true;
+    }
+
+    // Appends the steps of part p, its offsets moved by `base`, to the steps of the type that
+    // started at pool row `start`; false past `limit` steps or an offset past u64.
+    fn append(&mut self, start: usize, p: u32, base: u64, limit: usize) -> bool {
+        if !self.known(p) { return false; }
+        let lo = self.memo_lo[p as usize];
+        let n = self.memo_n[p as usize];
+        if (self.pool.len() - start) +| n > limit { return false; }
+        for r in lo..lo + n {
+            let mut s = self.pool[r];
+            match offset_add(s.off, base) {
+                Option.Some(o) => { s.off = o; }
+                Option.None => { return false; }
+            }
+            self.pool.push(s);
+        }
+        return true;
+    }
+}
+
+// The dump of the `layout` gate (tools/ci-step/be-gate/layout.sh): the line `types N`, then per
+// type t<i> in id order one line: ` err MSG`, or the shape word, size, alignment, and per shape
+// the field offsets and types (`fields`), the element, stride, and length (`array`), or ` |` per
+// variant and its fields (`enum`); then ` ; masks none` or ` ; masks N` and the steps (`L<off>:t<T>`,
+// `?<off>=<tag>/<skip>`), then ` ; may 0|1`.
+pub fn dump(m: &model.Module, out: &mut vec.Vec<u8>) {
+    let l = Layouts.compute(m);
+    let mut w = MaskWalk.new();
+    let mut steps = vec.Vec::<MaskStep>.new();
+    bytes.push_str(out, "types ");
+    bytes.push_u64(out, l.len() as u64);
+    out.push(10);
+    for i in 0..l.len() {
+        let t = i as% u32;
+        bytes.push_str(out, "t");
+        bytes.push_u32(out, t);
+        let e = l.err(t);
+        if e != E_OK {
+            bytes.push_str(out, " err ");
+            bytes.push_str(out, error_msg(e));
+        } else {
+            let k = l.shape(t);
+            out.push(32);
+            bytes.push_str(out, shape_name(k));
+            out.push(32);
+            bytes.push_u64(out, l.size(t));
+            out.push(32);
+            bytes.push_u64(out, l.alignment(t));
+            if k == SH_FIELDS {
+                push_fields(out, l.field_offs(t), l.field_tys(t));
+            } else if k == SH_ARRAY {
+                let (el, stride, len) = l.array(m, t);
+                bytes.push_str(out, " t");
+                bytes.push_u32(out, el);
+                out.push(32);
+                bytes.push_u64(out, stride);
+                out.push(32);
+                bytes.push_u64(out, len);
+            } else if k == SH_ENUM {
+                for v in 0..l.variants(t) {
+                    bytes.push_str(out, " |");
+                    push_fields(out, l.variant_offs(t, v), l.variant_tys(t, v));
+                }
+            }
+        }
+        if w.steps(&l, m, t, MASK_STEPS_MAX, &mut steps) {
+            bytes.push_str(out, " ; masks ");
+            bytes.push_u64(out, steps.len() as u64);
+            for k in 0..steps.len() {
+                let s = steps[k];
+                if s.kind == STEP_LANES {
+                    bytes.push_str(out, " L");
+                    bytes.push_u64(out, s.off);
+                    bytes.push_str(out, ":t");
+                    bytes.push_u32(out, s.ty);
+                } else {
+                    bytes.push_str(out, " ?");
+                    bytes.push_u64(out, s.off);
+                    out.push(61);
+                    bytes.push_u32(out, s.tag);
+                    out.push(47);
+                    bytes.push_u64(out, s.skip as u64);
+                }
+            }
+        } else {
+            bytes.push_str(out, " ; masks none");
+        }
+        bytes.push_str(out, if w.may_hold_mask(&l, m, t) then " ; may 1" else " ; may 0");
+        out.push(10);
+    }
+}
+
+// ` <off>:t<T>` per field.
+fn push_fields(out: &mut vec.Vec<u8>, offs: &[u64], tys: &[u32]) {
+    for k in 0..offs.len() {
+        out.push(32);
+        bytes.push_u64(out, offs[k]);
+        bytes.push_str(out, ":t");
+        bytes.push_u32(out, tys[k]);
+    }
+}
