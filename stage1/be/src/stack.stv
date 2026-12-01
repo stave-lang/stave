@@ -1,1 +1,1341 @@
 // The stack bound: stack slots, stack-table rows, and the reserve table.
+//
+// The rules are stave-driver's `stack` (its module docs say why each holds), over the module code
+// generation compiles (a release build: the optimizer's output) and its IR stack section, plus the
+// frame each fn's code takes (`frame`, `traps`: what code generation reports, stave-obj `StackUse`).
+//
+// **Graph** (`graph`, before code generation). Nodes: the call-graph nodes of the stack section,
+// then one node per fn with a body that stands for none (drop glue, `dispatch` bodies), in fn
+// order. Edges: the call graph's without `spawn`, plus each direct call of a body (and of the
+// `cpu_init` / `copy_bytes` intrinsics) the call graph lacks at the caller's node, plus for a
+// call through a fn value each node of a fn made into a value that no call-graph node stands
+// for and that can have been made at the call's fn type (`made_at`). Poison: a node whose code
+// calls C code, or makes a fn-value call the call graph cannot resolve. Components: Tarjan's,
+// numbered in completion order (an edge between two components goes to the smaller number); a
+// member is a node on a cycle. A fn with a body probes at entry when one of its nodes `probes`:
+// it gets the next reserve-table slot, in fn order.
+//
+// **Bound** (`compute`): each node weighs the largest frame of its fns (an alternate-stack node
+// `ENTRY` on every other stack); depths are longest paths sinks first; the reserve of each slot
+// is iterated at most `RESERVE_ROUNDS` times; main's stack, each thread start fn's, the panic
+// report's and the signal handler's, then the stack table and the reserve table from those.
+//
+// Order: every list the bound reads is in a fixed order. Sorted where stave-driver sorts: the edges by
+// (from, to, through a fn value), deduplicated; the thread rows by (fn, node). Not sorted where
+// the order decides nothing: the direct callees and fn-value types of a body (each only feeds
+// the edge list, sorted after, or an `any`). stave-driver visits nodes "sinks first" with an unstable
+// sort by component; this one is stable (by component, then node): within one component no step
+// reads a value another node of it writes in the same pass, and the only answer that could
+// depend on the order is which `Why` of a component's acyclic bound wins, of which only
+// bounded / unbounded is kept.
+import ir.generated.intrinsic_table;
+import ir.generated.ir_text_terminals;
+import ir.bytes;
+import ir.known;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import prims.col;
+import prims.ragged;
+import prims.sort;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+// `[run] stack` when the manifest has none.
+pub const DEFAULT_RUN_STACK: u64 = 8388608;
+// Bytes added to every computed bound in the table.
+pub const MARGIN: u64 = 4096;
+// The `__stave_main` stub; the `__stave_thread_start` stub with the thread's start-up code.
+const MAIN_STUB: u64 = 16;
+const THREAD_STUB: u64 = 16;
+// What a caller's call puts on the stack before the callee's entry.
+pub const ENTRY: u64 = 16;
+// Most passes of the reserve computation.
+pub const RESERVE_ROUNDS: usize = 8;
+// No reserve-table slot.
+pub const NO_SLOT: u32 = 0xffff_ffff;
+
+// Why a stack has no bound (`W_OK`: it has one). `at` names the node: a call cycle through this
+// `rec fn` node, a cycle through this node, an unresolved fn-value call or a call of C code in
+// this node; `W_INCOMPLETE`: the call graph is incomplete.
+pub const W_OK: u8 = 0;
+pub const W_REC: u8 = 1;
+pub const W_CYCLE: u8 = 2;
+pub const W_FN_VALUE: u8 = 3;
+pub const W_FOREIGN: u8 = 4;
+pub const W_INCOMPLETE: u8 = 5;
+
+// Bytes of stack, or why there is none.
+pub struct Depth {
+    pub why: u8,
+    pub at: u32,
+    pub bytes: u64,
+}
+
+impl Copy for Depth {}
+
+pub fn bounded(b: u64) -> Depth {
+    return Depth.{ why: W_OK, at: NONE, bytes: b };
+}
+
+pub fn unbounded(why: u8, at: u32) -> Depth {
+    return Depth.{ why: why, at: at, bytes: 0 };
+}
+
+// The larger of two depths; no bound wins, the first one if both have none.
+pub fn max_d(a: Depth, b: Depth) -> Depth {
+    if a.why != W_OK { return a; }
+    if b.why != W_OK { return b; }
+    let x = if a.bytes > b.bytes then a.bytes else b.bytes;
+    return bounded(x);
+}
+
+fn add_d(w: u64, d: Depth) -> Depth {
+    if d.why != W_OK { return d; }
+    return bounded(d.bytes +| w);
+}
+
+// The bytes of a bounded depth, else 0 (what is known).
+fn known_bytes(d: Depth) -> u64 {
+    return if d.why == W_OK then d.bytes else 0;
+}
+
+// Intrinsic classes for the bound.
+const IC_NONE: u8 = 0;
+const IC_CPU_INIT: u8 = 1;
+const IC_COPY_BYTES: u8 = 2;
+const IC_FOREIGN: u8 = 3;
+
+fn in_table(name: &[u8]) -> bool {
+    let off = intrinsic_table.INTR_NAME_OFF;
+    let names = intrinsic_table.INTR_NAME;
+    for r in 0..intrinsic_table.INTR_N {
+        if names[off[r] as usize..off[r + 1] as usize].eq(name) { return true; }
+    }
+    return false;
+}
+
+// What the bound reads of intrinsic `name`: `cpu_init` calls `runtime.cpu.init`, `copy_bytes`
+// calls `std.slice.copy_raw`, `ccall<k>` runs C code; a name outside the table has no known frame
+// size either (the verifier refuses such a name, and the PTX set, before this runs).
+fn intr_class(name: &[u8]) -> u8 {
+    if name.eq(mem.str_bytes("cpu_init")) { return IC_CPU_INIT; }
+    if name.eq(mem.str_bytes("copy_bytes")) { return IC_COPY_BYTES; }
+    if !in_table(name) { return IC_FOREIGN; }
+    if name.len() >= 5 && name[0..5].eq(mem.str_bytes("ccall")) { return IC_FOREIGN; }
+    return IC_NONE;
+}
+
+// The first fn with a body marked as the known item of path p, or NONE.
+fn known_body(m: &model.Module, kt: &known.Table, p: &str) -> u32 {
+    let k = kt.find(mem.str_bytes(p));
+    if k == NONE { return NONE; }
+    for f in 0..m.fns() {
+        if m.fn_known[f] == k && m.has_body(f) { return f as% u32; }
+    }
+    return NONE;
+}
+
+// Whether fn g's code was made a fn value of type t: t has g's params (`env`: all but its
+// trailing environment param) and its return type. Features are not compared.
+pub fn made_at(m: &model.Module, g: usize, env: bool, t: u32) -> bool {
+    if m.types.tag_of(t) != types.TK_FN { return false; }
+    let np = m.types.a_of(t) as usize;
+    let x = m.types.x(t);
+    let ps = m.fn_params.row(g);
+    let e: usize = if env then 1 else 0;
+    if ps.len() < e || ps.len() - e != np { return false; }
+    if !ps[0..np].eq(&x[0..np]) { return false; }
+    let r = m.fn_ret[g];
+    if r != NONE { return r == x[np]; }
+    return vtypes.is_unit(m, x[np]);
+}
+
+// What each fn's body calls: its direct callees, its fn-value calls and their fn types, whether
+// one of those has a type that is no fn type, whether it runs C code; and the fns made into fn
+// values anywhere.
+struct Calls {
+    direct: ragged.Ragged<u32>,
+    vtys: ragged.Ragged<u32>,
+    ind: vec.Vec<bool>,
+    untyped: vec.Vec<bool>,
+    foreign: vec.Vec<bool>,
+    made: vec.Vec<bool>,
+}
+
+impl Calls {
+    fn new(nf: usize) -> Calls {
+        return Calls.{ direct: ragged.Ragged::<u32>.new(), vtys: ragged.Ragged::<u32>.new(), ind: col.filled(nf, false), untyped: col.filled(nf, false), foreign: col.filled(nf, false), made: col.filled(nf, false) };
+    }
+
+    // Operand o made into a fn value when it names a fn.
+    fn value(&mut self, m: &model.Module, o: usize) {
+        if m.opnd_kind[o] != model.O_FUNC { return; }
+        let g = m.opnd_id[o] as usize;
+        if g < self.made.len() { self.made[g] = true; }
+    }
+
+    // The rows of fn f (a fn without a body calls nothing).
+    fn scan(&mut self, m: &model.Module, f: usize, cpu_init: u32, copy_raw: u32, icls: &[u8]) {
+        if m.has_body(f) {
+            let blo = m.fn_blk_lo[f] as usize;
+            let vlo = m.fn_val_lo[f] as usize;
+            for b in blo..blo + m.fn_blk_n[f] as usize {
+                let il = m.blk_ins_lo[b] as usize;
+                for i in il..il + m.blk_ins_n[b] as usize {
+                    let op = m.ins_op[i];
+                    let ol = m.ins_opnd_lo[i] as usize;
+                    let on = m.ins_opnd_n[i] as usize;
+                    let call = op == ir_text_terminals.IR_T_KW_CALL || op == ir_text_terminals.IR_T_CALL_DOT_IND;
+                    let named = call && on > 0 && m.opnd_kind[ol] == model.O_FUNC;
+                    if named {
+                        let g = m.opnd_id[ol] as usize;
+                        // an import runs C code on this stack: no frame size is known for it
+                        if g < m.fns() && !m.has_body(g) && m.fn_flags[g] & model.F_SYMBOL != 0 { self.foreign[f] = true; }
+                        self.direct.push(g as% u32);
+                    } else if op == ir_text_terminals.IR_T_CALL_DOT_IND {
+                        self.ind[f] = true;
+                        let mut t = NONE;
+                        if on > 0 && m.opnd_kind[ol] == model.O_VALUE { t = m.val_ty[vlo + m.opnd_id[ol] as usize]; }
+                        if t != NONE && m.types.tag_of(t) == types.TK_FN {
+                            self.vtys.push(t);
+                        } else {
+                            self.untyped[f] = true;
+                        }
+                    } else if op == ir_text_terminals.IR_T_INTR {
+                        let c = icls[m.ins_intr[i] as usize];
+                        if c == IC_CPU_INIT {
+                            if cpu_init != NONE { self.direct.push(cpu_init); }
+                        } else if c == IC_COPY_BYTES {
+                            if copy_raw != NONE { self.direct.push(copy_raw); }
+                        } else if c == IC_FOREIGN {
+                            self.foreign[f] = true;
+                        }
+                    }
+                    let skip: usize = if named then 1 else 0;
+                    for o in ol + skip..ol + on {
+                        self.value(m, o);
+                    }
+                }
+                let top = m.blk_topnd[b];
+                if top != NONE { self.value(m, top as usize); }
+                let tl = m.blk_tgt_lo[b] as usize;
+                for t in tl..tl + m.blk_tgt_n[b] as usize {
+                    let ol = m.tgt_opnd_lo[t] as usize;
+                    for o in ol..ol + m.tgt_opnd_n[t] as usize {
+                        self.value(m, o);
+                    }
+                }
+            }
+        }
+        self.direct.end_row();
+        self.vtys.end_row();
+    }
+}
+
+// Whether a fn-value call of fn f (with `calls`) may reach fn g made into a value: only the shape
+// decides, with or without an environment.
+fn reaches(m: &model.Module, c: &Calls, f: usize, g: u32) -> bool {
+    if c.untyped[f] || g as usize >= m.fns() { return true; }
+    let vt = c.vtys.row(f);
+    for k in 0..vt.len() {
+        if made_at(m, g as usize, false, vt[k]) || made_at(m, g as usize, true, vt[k]) { return true; }
+    }
+    return false;
+}
+
+// Edge (from, to, through a fn value) as one sortable key.
+fn edge_key(a: u32, b: u32, ind: bool) -> u64 {
+    return ((a as u64) << 33) | ((b as u64) << 1) | (if ind then 1u64 else 0u64);
+}
+
+// Strongly connected components of a graph in CSR form (iterative Tarjan): a component per node,
+// numbered in the order they complete, so an edge between two components goes to the smaller
+// number. Roots in node order, each node's edges in order.
+fn components(start: &[u32], to: &[u32]) -> vec.Vec<u32> {
+    let n = start.len() - 1;
+    let mut index = col.filled(n, NONE);
+    let mut low = col.filled(n, 0u32);
+    let mut on = col.filled(n, false);
+    let mut comp = col.filled(n, NONE);
+    let mut stk = vec.Vec::<u32>.new();
+    // (node, its next out-edge)
+    let mut path_v = vec.Vec::<u32>.new();
+    let mut path_e = vec.Vec::<u32>.new();
+    let mut next: u32 = 0;
+    let mut count: u32 = 0;
+    for r in 0..n {
+        if index[r] != NONE { continue; }
+        index[r] = next;
+        low[r] = next;
+        next = next + 1;
+        stk.push(r as% u32);
+        on[r] = true;
+        path_v.push(r as% u32);
+        path_e.push(start[r]);
+        while path_v.len() > 0 {
+            let top = path_v.len() - 1;
+            let v = path_v[top] as usize;
+            let e = path_e[top];
+            if e < start[v + 1] {
+                path_e[top] = e + 1;
+                let w = to[e as usize] as usize;
+                if index[w] == NONE {
+                    index[w] = next;
+                    low[w] = next;
+                    next = next + 1;
+                    stk.push(w as% u32);
+                    on[w] = true;
+                    path_v.push(w as% u32);
+                    path_e.push(start[w]);
+                } else if on[w] && index[w] < low[v] {
+                    low[v] = index[w];
+                }
+                continue;
+            }
+            path_v.truncate(top);
+            path_e.truncate(top);
+            if top > 0 {
+                let p = path_v[top - 1] as usize;
+                if low[v] < low[p] { low[p] = low[v]; }
+            }
+            if low[v] == index[v] {
+                loop {
+                    let k = stk.len() - 1;
+                    let w = stk[k] as usize;
+                    stk.truncate(k);
+                    on[w] = false;
+                    comp[w] = count;
+                    if w == v { break; }
+                }
+                count = count + 1;
+            }
+        }
+    }
+    return comp;
+}
+
+// CSR of the sorted edges `frm`/`to` over `total` nodes: (start, to).
+fn csr(total: usize, frm: &[u32], to: &[u32], start: &mut vec.Vec<u32>, out: &mut vec.Vec<u32>) {
+    start.clear();
+    start.extend_from_slice(col.filled(total + 1, 0u32).as_slice());
+    for k in 0..frm.len() {
+        let a = frm[k] as usize + 1;
+        start[a] = start[a] + 1;
+    }
+    for x in 0..total {
+        start[x + 1] = start[x + 1] + start[x];
+    }
+    out.clear();
+    out.extend_from_slice(to);
+}
+
+// The bound's graph of a module, with its components and reserve-table slots.
+pub struct Graph {
+    // call-graph nodes; the nodes from `n` on are fns with no call-graph node
+    pub n: usize,
+    pub total: usize,
+    // per fn: its nodes
+    pub ids: ragged.Ragged<u32>,
+    // per node: the fns that stand for it, ascending
+    pub funcs_of: ragged.Ragged<u32>,
+    // per node from `n` on: its fn
+    pub pseudo: vec.Vec<u32>,
+    // the call graph's edges of node x: `g_start[x]..g_start[x + 1]` (rows of the stack section)
+    g_start: vec.Vec<u32>,
+    // edges of the stacks user code runs on (an alternate-stack node's are left out), and per
+    // edge whether it goes through a fn value
+    pub start: vec.Vec<u32>,
+    pub to: vec.Vec<u32>,
+    pub ind: vec.Vec<bool>,
+    // every edge: the panic report's own graph
+    pub full_start: vec.Vec<u32>,
+    pub full_to: vec.Vec<u32>,
+    // per node: it runs on the alternate stack; a fn with a body stands for it
+    pub alt: vec.Vec<bool>,
+    pub code: vec.Vec<bool>,
+    // per node: why it has no bound of its own (`W_OK`: none)
+    pub poison: vec.Vec<Depth>,
+    // per node its component; per component whether it is a cycle
+    pub comp: vec.Vec<u32>,
+    pub cycle: vec.Vec<bool>,
+    // per fn: its reserve-table slot (`NO_SLOT`: it does not probe)
+    pub slots: vec.Vec<u32>,
+    pub nslots: usize,
+    pub incomplete: bool,
+    // `runtime.panic.trap` runs on the alternate stack (or the module has none)
+    pub trap_on_alt: bool,
+}
+
+impl Graph {
+    // Whether call-graph node x is a member (its component is a cycle).
+    pub fn member(&self, x: u32) -> bool {
+        return (x as usize) < self.n && self.cycle[self.comp[x as usize] as usize];
+    }
+
+    fn in_cycle(&self, x: usize) -> bool {
+        return self.cycle[self.comp[x] as usize];
+    }
+
+    // Whether out-edge k of member x needs nothing below x: a direct call of a node with code in
+    // x's component, or a call of an alternate-stack node.
+    fn plain(&self, x: usize, k: usize) -> bool {
+        let y = self.to[k] as usize;
+        return self.alt[y] || (!self.ind[k] && self.code[y] && self.comp[y] == self.comp[x]);
+    }
+
+    // Whether node x makes its fn probe: the one place this is decided.
+    fn probes(&self, x: usize) -> bool {
+        if !self.in_cycle(x) || !self.code[x] { return false; }
+        if !self.trap_on_alt || self.poison[x].why != W_OK { return true; }
+        for k in self.start[x] as usize..self.start[x + 1] as usize {
+            if !self.plain(x, k) { return true; }
+        }
+        return false;
+    }
+
+    // Whether a node of fn f probes.
+    fn fn_probes(&self, f: usize) -> bool {
+        let r = self.ids.row(f);
+        for k in 0..r.len() {
+            if self.probes(r[k] as usize) { return true; }
+        }
+        return false;
+    }
+}
+
+// The bound's graph of module m, which has a stack section. A module without one has no bound
+// (no reserve slots, the empty tables): built without the call graph, this graph would find
+// cycles and slots stave-driver never has.
+pub fn graph(m: &model.Module) -> Graph {
+    debug.assert(m.has_stack, "the stack bound of a module without a stack section");
+    let n = m.node_rec.len();
+    let nf = m.fns();
+    let ne = m.edge_from.len();
+    let mut g_start = col.filled(n + 1, 0u32);
+    for e in 0..ne {
+        let a = m.edge_from[e] as usize + 1;
+        g_start[a] = g_start[a] + 1;
+    }
+    for x in 0..n {
+        g_start[x + 1] = g_start[x + 1] + g_start[x];
+    }
+    // the nodes of each fn: its call-graph nodes, else one node of its own
+    let mut ids = ragged.Ragged::<u32>.new();
+    let mut pseudo = vec.Vec::<u32>.new();
+    for f in 0..nf {
+        let row = m.fn_nodes.row(f);
+        let mut any = false;
+        for k in 0..row.len() {
+            if (row[k] as usize) < n {
+                ids.push(row[k]);
+                any = true;
+            }
+        }
+        if !any && m.has_body(f) {
+            ids.push(col.ids(n + pseudo.len()));
+            pseudo.push(f as% u32);
+        }
+        ids.end_row();
+    }
+    let total = n + pseudo.len();
+    // `edge_key` keeps a node id in bits 33 to 63: every node id is below 2^31
+    let _ = col.ids(total * 2);
+    let mut fo_start = col.filled(total + 1, 0u32);
+    for f in 0..nf {
+        let r = ids.row(f);
+        for k in 0..r.len() {
+            let a = r[k] as usize + 1;
+            fo_start[a] = fo_start[a] + 1;
+        }
+    }
+    for x in 0..total {
+        fo_start[x + 1] = fo_start[x + 1] + fo_start[x];
+    }
+    let mut fill = vec.Vec::<u32>.new();
+    fill.extend_from_slice(fo_start.as_slice());
+    let mut fo = col.filled(fo_start[total] as usize, 0u32);
+    for f in 0..nf {
+        let r = ids.row(f);
+        for k in 0..r.len() {
+            let x = r[k] as usize;
+            fo[fill[x] as usize] = f as% u32;
+            fill[x] = fill[x] + 1;
+        }
+    }
+    let mut funcs_of = ragged.Ragged::<u32>.new();
+    for x in 0..total {
+        funcs_of.push_row(&fo[fo_start[x] as usize..fo_start[x + 1] as usize]);
+    }
+    let mut poison = col.filled(total, bounded(0));
+
+    let mut keys = vec.Vec::<u64>.new();
+    for x in 0..n {
+        for e in g_start[x] as usize..g_start[x + 1] as usize {
+            let k = m.edge_kind[e];
+            if k != model.EDGE_SPAWN { keys.push(edge_key(x as% u32, m.edge_to[e], k == model.EDGE_INDIRECT)); }
+        }
+    }
+    let kt = known.Table.new();
+    let queued = known_body(m, &kt, "runtime.thread.run_queued");
+    let cpu_init = known_body(m, &kt, "runtime.cpu.init");
+    let copy_raw = known_body(m, &kt, "std.slice.copy_raw");
+    let mut icls = vec.Vec::<u8>.new();
+    for r in 0..m.intr.rows() {
+        icls.push(intr_class(m.intr.row(r)));
+    }
+    let mut c = Calls.new(nf);
+    for f in 0..nf {
+        c.scan(m, f, cpu_init, copy_raw, icls.as_slice());
+    }
+    // a fn made into a fn value that no call-graph node stands for: a fn-value call of a type it
+    // can have been made at may reach its own node; one without any node leaves every fn-value
+    // call unresolved
+    let mut ov_f = vec.Vec::<u32>.new();
+    let mut ov_y = vec.Vec::<u32>.new();
+    let mut unmapped = false;
+    for f in 0..nf {
+        if !c.made[f] { continue; }
+        let r = ids.row(f);
+        let mut own = true;
+        for k in 0..r.len() {
+            if (r[k] as usize) < n { own = false; }
+        }
+        if !own { continue; }
+        if r.len() == 0 { unmapped = true; }
+        for k in 0..r.len() {
+            ov_f.push(f as% u32);
+            ov_y.push(r[k]);
+        }
+    }
+    for f in 0..nf {
+        let xs = ids.row(f);
+        for xk in 0..xs.len() {
+            let x = xs[xk];
+            let xi = x as usize;
+            let in_graph = xi < n;
+            let s0 = if in_graph then g_start[xi] as usize else 0;
+            let s1 = if in_graph then g_start[xi + 1] as usize else 0;
+            let dr = c.direct.row(f);
+            for dk in 0..dr.len() {
+                let callee = dr[dk] as usize;
+                if callee >= nf { continue; }
+                let ys = ids.row(callee);
+                let mut covered = false;
+                for yk in 0..ys.len() {
+                    let e = find_edge(m, s0, s1, ys[yk]);
+                    if e != NONE && m.edge_kind[e as usize] != model.EDGE_SPAWN { covered = true; }
+                }
+                if !covered {
+                    for yk in 0..ys.len() {
+                        keys.push(edge_key(x, ys[yk], false));
+                    }
+                }
+            }
+            if c.foreign[f] && poison[xi].why == W_OK { poison[xi] = unbounded(W_FOREIGN, x); }
+            let value_call = c.ind[f] && f as% u32 != queued;
+            if value_call {
+                for k in 0..ov_f.len() {
+                    if reaches(m, &c, f, ov_f[k]) { keys.push(edge_key(x, ov_y[k], true)); }
+                }
+            }
+            if value_call && poison[xi].why == W_OK {
+                let mut resolved = false;
+                for e in s0..s1 {
+                    if m.edge_kind[e] == model.EDGE_INDIRECT { resolved = true; }
+                }
+                if !in_graph || unmapped || !resolved { poison[xi] = unbounded(W_FN_VALUE, x); }
+            }
+        }
+    }
+    // the edges sorted by (from, to, through a fn value), each once
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut e_from = vec.Vec::<u32>.new();
+    let mut e_to = vec.Vec::<u32>.new();
+    let mut e_ind = vec.Vec::<bool>.new();
+    for k in 0..perm.len() {
+        let key = keys[perm[k] as usize];
+        if k > 0 && keys[perm[k - 1] as usize] == key { continue; }
+        e_from.push((key >> 33) as% u32);
+        e_to.push(((key >> 1) & 0xffff_ffff) as% u32);
+        e_ind.push((key & 1) == 1);
+    }
+    let mut full_start = vec.Vec::<u32>.new();
+    let mut full_to = vec.Vec::<u32>.new();
+    csr(total, e_from.as_slice(), e_to.as_slice(), &mut full_start, &mut full_to);
+    // a node of mixed fns counts as one that runs where it is called
+    let mut alt = col.filled(total, false);
+    let mut code = col.filled(total, false);
+    for x in 0..total {
+        let fs = funcs_of.row(x);
+        let mut all = fs.len() > 0;
+        for k in 0..fs.len() {
+            let f = fs[k] as usize;
+            if m.fn_flags[f] & model.F_ALTSTACK == 0 { all = false; }
+            if m.has_body(f) { code[x] = true; }
+        }
+        alt[x] = all;
+    }
+    let mut u_from = vec.Vec::<u32>.new();
+    let mut u_to = vec.Vec::<u32>.new();
+    let mut ind = vec.Vec::<bool>.new();
+    for k in 0..e_from.len() {
+        if alt[e_from[k] as usize] { continue; }
+        u_from.push(e_from[k]);
+        u_to.push(e_to[k]);
+        ind.push(e_ind[k]);
+    }
+    let mut start = vec.Vec::<u32>.new();
+    let mut to = vec.Vec::<u32>.new();
+    csr(total, u_from.as_slice(), u_to.as_slice(), &mut start, &mut to);
+    let comp = components(start.as_slice(), to.as_slice());
+    let mut ncomp: usize = 0;
+    for x in 0..total {
+        if comp[x] as usize + 1 > ncomp { ncomp = comp[x] as usize + 1; }
+    }
+    let mut size = col.filled(ncomp, 0u32);
+    for x in 0..total {
+        size[comp[x] as usize] = size[comp[x] as usize] + 1;
+    }
+    let mut cycle = col.filled(ncomp, false);
+    for k in 0..ncomp {
+        cycle[k] = size[k] > 1;
+    }
+    for k in 0..u_from.len() {
+        if u_from[k] == u_to[k] { cycle[comp[u_from[k] as usize] as usize] = true; }
+    }
+    let trap = known_body(m, &kt, "runtime.panic.trap");
+    let mut trap_on_alt = true;
+    if trap != NONE {
+        let r = ids.row(trap as usize);
+        for k in 0..r.len() {
+            if !alt[r[k] as usize] { trap_on_alt = false; }
+        }
+    }
+    let mut bg = Graph.{ n: n, total: total, ids: ids, funcs_of: funcs_of, pseudo: pseudo, g_start: g_start, start: start, to: to, ind: ind, full_start: full_start, full_to: full_to, alt: alt, code: code, poison: poison, comp: comp, cycle: cycle, slots: col.filled(nf, NO_SLOT), nslots: 0, incomplete: m.truncated, trap_on_alt: trap_on_alt };
+    for f in 0..nf {
+        if m.has_body(f) && bg.fn_probes(f) {
+            bg.slots[f] = col.ids(bg.nslots);
+            bg.nslots = bg.nslots + 1;
+        }
+    }
+    return bg;
+}
+
+// The call-graph edge among rows s0..s1 (ascending by target) to y, or NONE.
+fn find_edge(m: &model.Module, s0: usize, s1: usize, y: u32) -> u32 {
+    let mut lo = s0;
+    let mut hi = s1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let t = m.edge_to[mid];
+        if t == y { return mid as% u32; }
+        if t < y { lo = mid + 1; } else { hi = mid; }
+    }
+    return NONE;
+}
+
+// Longest paths over a graph in CSR form: the depth of x is weight[x] plus the largest of leaf[x]
+// and its successors' depths; a poisoned node has its poison. Sinks first, by out-degree peeling.
+// `has[x]` false: x reaches a cycle (no depth).
+fn longest(start: &[u32], to: &[u32], weight: &[u64], leaf: &[Depth], poison: &[Depth], done: &mut vec.Vec<Depth>, has: &mut vec.Vec<bool>) {
+    let n = weight.len();
+    let mut out_left = col.filled(n, 0u32);
+    for x in 0..n {
+        out_left[x] = start[x + 1] - start[x];
+    }
+    // in-edges (CSR of the transpose), duplicates kept so the counts match
+    let mut in_start = col.filled(n + 1, 0u32);
+    for k in 0..to.len() {
+        let a = to[k] as usize + 1;
+        in_start[a] = in_start[a] + 1;
+    }
+    for x in 0..n {
+        in_start[x + 1] = in_start[x + 1] + in_start[x];
+    }
+    let mut fill = vec.Vec::<u32>.new();
+    fill.extend_from_slice(in_start.as_slice());
+    let mut inv = col.filled(to.len(), 0u32);
+    for x in 0..n {
+        for k in start[x] as usize..start[x + 1] as usize {
+            let t = to[k] as usize;
+            inv[fill[t] as usize] = x as% u32;
+            fill[t] = fill[t] + 1;
+        }
+    }
+    done.clear();
+    done.extend_from_slice(col.filled(n, bounded(0)).as_slice());
+    has.clear();
+    has.extend_from_slice(col.filled(n, false).as_slice());
+    let mut ready = vec.Vec::<u32>.new();
+    for x in 0..n {
+        if out_left[x] == 0 { ready.push(x as% u32); }
+    }
+    while ready.len() > 0 {
+        let top = ready.len() - 1;
+        let xi = ready[top] as usize;
+        ready.truncate(top);
+        let mut d = poison[xi];
+        if d.why == W_OK {
+            let mut best = leaf[xi];
+            for k in start[xi] as usize..start[xi + 1] as usize {
+                // every successor is done: x became ready when its last one was
+                let s = to[k] as usize;
+                let ds = if has[s] then done[s] else bounded(0);
+                best = max_d(best, ds);
+            }
+            d = add_d(weight[xi], best);
+        }
+        done[xi] = d;
+        has[xi] = true;
+        for k in in_start[xi] as usize..in_start[xi + 1] as usize {
+            let p = inv[k] as usize;
+            out_left[p] = out_left[p] - 1;
+            if out_left[p] == 0 { ready.push(p as% u32); }
+        }
+    }
+}
+
+// The first successor of c without a depth, or NONE.
+fn undone_succ(start: &[u32], to: &[u32], has: &[bool], c: u32) -> u32 {
+    for k in start[c as usize] as usize..start[c as usize + 1] as usize {
+        if !has[to[k] as usize] { return to[k]; }
+    }
+    return NONE;
+}
+
+// The nodes of a cycle that x (without a depth) reaches: the walk along the first successor
+// without a depth repeats a node, and from there goes around one cycle.
+fn on_cycle(start: &[u32], to: &[u32], has: &[bool], x: u32, cyc: &mut vec.Vec<u32>) {
+    cyc.clear();
+    let mut seen = col.filled(has.len(), false);
+    let mut cur = x;
+    while !seen[cur as usize] {
+        seen[cur as usize] = true;
+        let s = undone_succ(start, to, has, cur);
+        if s == NONE {
+            cyc.push(cur);
+            return;
+        }
+        cur = s;
+    }
+    cyc.push(cur);
+    let mut c = cur;
+    loop {
+        let s = undone_succ(start, to, has, c);
+        if s == NONE || s == cur { break; }
+        cyc.push(s);
+        c = s;
+    }
+}
+
+// A node with a trap stub that `roots` reach (themselves included), or NONE.
+fn trapping_node(start: &[u32], to: &[u32], traps: &[bool], roots: &[u32]) -> u32 {
+    let mut seen = col.filled(traps.len(), false);
+    let mut work = vec.Vec::<u32>.new();
+    work.extend_from_slice(roots);
+    while work.len() > 0 {
+        let top = work.len() - 1;
+        let x = work[top] as usize;
+        work.truncate(top);
+        if seen[x] { continue; }
+        seen[x] = true;
+        if traps[x] { return x as% u32; }
+        work.extend_from_slice(&to[start[x] as usize..start[x + 1] as usize]);
+    }
+    return NONE;
+}
+
+// The bound of every stack of a build.
+pub struct Report {
+    // `[run] stack` of the manifest, if it sets one
+    pub has_run: bool,
+    pub run: u64,
+    pub main: Depth,
+    // without a bound for main's stack through a cycle: its acyclic bound, if known
+    pub main_has_acyclic: bool,
+    pub main_acyclic: u64,
+    // per thread start fn, ascending: the fn, its start nodes, its depth and acyclic bound
+    pub th_func: vec.Vec<u32>,
+    pub th_starts: ragged.Ragged<u32>,
+    pub th_depth: vec.Vec<Depth>,
+    pub th_has_acyclic: vec.Vec<bool>,
+    pub th_acyclic: vec.Vec<u64>,
+    // by reserve-table slot: the bytes the fn's entry probes below its frame, and the fn
+    pub reserve: vec.Vec<u64>,
+    pub probes: vec.Vec<u32>,
+    // the panic report's depth on its stack; the signal handler's on the signal stack
+    pub alt: Depth,
+    pub signal: Depth,
+}
+
+impl Report {
+    // `[run] stack` in effect.
+    pub fn run_stack(&self) -> u64 {
+        return if self.has_run then self.run else DEFAULT_RUN_STACK;
+    }
+
+    // The bytes of a table row: the bound plus `MARGIN`; without one, `[run] stack` plus the
+    // acyclic bound plus `MARGIN`; without that either, 0 (the default applies).
+    pub fn bytes(&self, d: Depth, has_acyclic: bool, acyclic: u64) -> u64 {
+        if d.why == W_OK { return d.bytes +| MARGIN; }
+        if has_acyclic { return self.run_stack() +| acyclic +| MARGIN; }
+        return 0;
+    }
+
+    // `__stave_stack_table`: (default, main); `rows_f` / `rows_n` get the thread rows whose fn
+    // has a symbol (`sym` per fn) and whose bytes are not 0.
+    pub fn table(&self, sym: &[bool], rows_f: &mut vec.Vec<u32>, rows_n: &mut vec.Vec<u64>) -> (u64, u64) {
+        rows_f.clear();
+        rows_n.clear();
+        for t in 0..self.th_func.len() {
+            let b = self.bytes(self.th_depth[t], self.th_has_acyclic[t], self.th_acyclic[t]);
+            let f = self.th_func[t] as usize;
+            if b != 0 && f < sym.len() && sym[f] {
+                rows_f.push(self.th_func[t]);
+                rows_n.push(b);
+            }
+        }
+        let main = self.bytes(self.main, self.main_has_acyclic, self.main_acyclic);
+        return (if self.has_run then self.run else 0, main);
+    }
+
+    // `__stave_reserve_table`: one word per slot, never empty (one 0 word without a slot).
+    pub fn reserve_table(&self, out: &mut vec.Vec<u64>) {
+        out.clear();
+        out.extend_from_slice(self.reserve.as_slice());
+        if out.len() == 0 { out.push(0); }
+    }
+}
+
+// What `compute` derives per node and per component.
+struct Calc {
+    weight: vec.Vec<u64>,
+    // the leaf of each node: its trap stub, then its fn's reserve
+    leaf: vec.Vec<Depth>,
+    done: vec.Vec<Depth>,
+    has: vec.Vec<bool>,
+    // per component: the largest member weight; the acyclic bound below it
+    cw: vec.Vec<u64>,
+    below: vec.Vec<Depth>,
+    cyc: vec.Vec<u32>,
+}
+
+impl Calc {
+    // The depth of x, or why it has none: a node reaching a cycle names the cycle's `rec fn`.
+    fn finish(&mut self, g: &Graph, m: &model.Module, x: u32) -> Depth {
+        if self.has[x as usize] { return self.done[x as usize]; }
+        on_cycle(g.start.as_slice(), g.to.as_slice(), self.has.as_slice(), x, &mut self.cyc);
+        for k in 0..self.cyc.len() {
+            let c = self.cyc[k];
+            if (c as usize) < g.n && m.node_rec[c as usize] { return unbounded(W_REC, c); }
+        }
+        return unbounded(W_CYCLE, self.cyc[0]);
+    }
+
+    // The acyclic bound of x: its component collapsed to one node.
+    fn flat(&self, g: &Graph, x: u32) -> Depth {
+        let c = g.comp[x as usize] as usize;
+        return add_d(self.cw[c], self.below[c]);
+    }
+
+    fn node(&mut self, g: &Graph, m: &model.Module, x: u32, flatten: bool) -> Depth {
+        return if flatten then self.flat(g, x) else self.finish(g, m, x);
+    }
+
+    // The largest depth of xs, the first without one stopping it.
+    fn over(&mut self, g: &Graph, m: &model.Module, xs: &[u32], flatten: bool) -> Depth {
+        let mut acc: u64 = 0;
+        for k in 0..xs.len() {
+            let d = self.node(g, m, xs[k], flatten);
+            if d.why != W_OK { return d; }
+            if d.bytes > acc { acc = d.bytes; }
+        }
+        return bounded(acc);
+    }
+
+    // A thread's stack from `body` (its start nodes): `runtime.thread.entry` with its fn-value
+    // call replaced by a call of the body.
+    fn thread_depth(&mut self, g: &Graph, m: &model.Module, entry: u32, body: Depth, flatten: bool) -> Depth {
+        if g.incomplete { return unbounded(W_INCOMPLETE, NONE); }
+        if entry == NONE { return body; }
+        let mut d = bounded(0);
+        let xs = g.ids.row(entry as usize);
+        for xk in 0..xs.len() {
+            let xi = xs[xk] as usize;
+            let p = g.poison[xi];
+            let mut own = p;
+            if p.why == W_OK || p.why == W_FN_VALUE {
+                let mut best = max_d(self.leaf[xi], body);
+                for k in g.start[xi] as usize..g.start[xi + 1] as usize {
+                    if !g.ind[k] { best = max_d(best, self.node(g, m, g.to[k], flatten)); }
+                }
+                own = add_d(self.weight[xi], best);
+            }
+            d = max_d(d, own);
+        }
+        return add_d(THREAD_STUB, d);
+    }
+}
+
+// What runs below a call of y, with `acyc` the depths below members so far: a member with code
+// counts `ENTRY`; a member without code stands for the call itself, so what it calls counts,
+// through any chain of such nodes; any other node its depth.
+fn below_call(g: &Graph, acyc: &[u64], y: u32, work: &mut vec.Vec<u32>, seen: &mut vec.Vec<bool>, touched: &mut vec.Vec<u32>) -> u64 {
+    let mut d: u64 = 0;
+    work.clear();
+    work.push(y);
+    seen[y as usize] = true;
+    touched.push(y);
+    while work.len() > 0 {
+        let top = work.len() - 1;
+        let z = work[top] as usize;
+        work.truncate(top);
+        if g.in_cycle(z) && !g.code[z] {
+            for k in g.start[z] as usize..g.start[z + 1] as usize {
+                let w = g.to[k];
+                if !seen[w as usize] {
+                    seen[w as usize] = true;
+                    touched.push(w);
+                    work.push(w);
+                }
+            }
+        } else if g.in_cycle(z) {
+            if ENTRY > d { d = ENTRY; }
+        } else if acyc[z] > d {
+            d = acyc[z];
+        }
+    }
+    for k in 0..touched.len() {
+        seen[touched[k] as usize] = false;
+    }
+    touched.clear();
+    return d;
+}
+
+// The bound of every stack of graph g of module m: `frame`, `traps` per fn (what its code takes
+// of the stack, whether it calls `runtime.panic.trap`), `main` the fn of `main`.
+pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main: u32) -> Report {
+    let total = g.total;
+    let n = g.n;
+    let kt = known.Table.new();
+    // the report's graph weighs every frame; on the stacks user code runs on, the call of an
+    // alternate-stack node puts down `ENTRY` and nothing of it traps there
+    let mut full_weight = col.filled(total, 0u64);
+    let mut full_traps = col.filled(total, false);
+    for f in 0..m.fns() {
+        let fr: u64 = if f < frame.len() then frame[f] as u64 else 0;
+        let tr = f < traps.len() && traps[f];
+        let r = g.ids.row(f);
+        for k in 0..r.len() {
+            let x = r[k] as usize;
+            if fr > full_weight[x] { full_weight[x] = fr; }
+            if tr { full_traps[x] = true; }
+        }
+    }
+    let mut c = Calc.{ weight: col.filled(total, 0u64), leaf: vec.Vec::<Depth>.new(), done: vec.Vec::<Depth>.new(), has: vec.Vec::<bool>.new(), cw: vec.Vec::<u64>.new(), below: vec.Vec::<Depth>.new(), cyc: vec.Vec::<u32>.new() };
+    let mut utraps = col.filled(total, false);
+    for x in 0..total {
+        c.weight[x] = if g.alt[x] then ENTRY else full_weight[x];
+        utraps[x] = full_traps[x] && !g.alt[x];
+    }
+
+    // the report's depth on its stack: the deepest report entry, twice (a trap during the
+    // report), if nothing `runtime.panic.begin` reaches traps
+    let zero = col.filled(total, bounded(0));
+    let mut first = vec.Vec::<Depth>.new();
+    let mut first_has = vec.Vec::<bool>.new();
+    longest(g.full_start.as_slice(), g.full_to.as_slice(), full_weight.as_slice(), zero.as_slice(), g.poison.as_slice(), &mut first, &mut first_has);
+    let mut report = bounded(0);
+    for x in 0..total {
+        if !g.alt[x] { continue; }
+        if !first_has[x] {
+            report = unbounded(W_CYCLE, x as% u32);
+            break;
+        }
+        let d = first[x];
+        if d.why != W_OK {
+            report = d;
+            break;
+        }
+        if d.bytes > report.bytes { report = bounded(d.bytes); }
+    }
+    let trap = known_body(m, &kt, "runtime.panic.trap");
+    let begin = known_body(m, &kt, "runtime.panic.begin");
+    let mut alt_depth = bounded(0);
+    if trap != NONE && begin != NONE {
+        let t = trapping_node(g.full_start.as_slice(), g.full_to.as_slice(), full_traps.as_slice(), g.ids.row(begin as usize));
+        if t != NONE {
+            alt_depth = unbounded(W_CYCLE, t);
+        } else if report.why == W_OK {
+            alt_depth = bounded(report.bytes *| 2);
+        } else {
+            alt_depth = report;
+        }
+    } else if trap != NONE {
+        let r = g.ids.row(trap as usize);
+        let x0 = if r.len() > 0 then r[0] else 0;
+        alt_depth = unbounded(W_CYCLE, x0);
+    }
+    // a trap stub's call of a `runtime.panic.trap` on the alternate stack puts down its return
+    // address; one that runs where it is called the whole report
+    let mut trap_leaf = alt_depth;
+    if g.trap_on_alt && alt_depth.why == W_OK { trap_leaf = bounded(ENTRY); }
+    let mut leaf0 = col.filled(total, bounded(0));
+    for x in 0..total {
+        if utraps[x] { leaf0[x] = trap_leaf; }
+    }
+
+    // nodes sinks first: by component, which numbers every callee's component below its caller's
+    let order = sort.sort_perm(g.comp.as_slice());
+    let mut reserve = col.filled(g.nslots, 0u64);
+    let mut acyc = col.filled(total, 0u64);
+    let mut next = col.filled(g.nslots, 0u64);
+    let mut work = vec.Vec::<u32>.new();
+    let mut seen = col.filled(total, false);
+    let mut touched = vec.Vec::<u32>.new();
+    for _round in 0..RESERVE_ROUNDS {
+        // each pass starts from nothing: a value of the pass before is never read
+        for s in 0..next.len() {
+            next[s] = 0;
+        }
+        for x in 0..total {
+            acyc[x] = 0;
+        }
+        for k in 0..order.len() {
+            let x = order[k] as usize;
+            if g.in_cycle(x) && !g.code[x] {
+                let mut d: u64 = 0;
+                for e in g.start[x] as usize..g.start[x + 1] as usize {
+                    let b = below_call(g, acyc.as_slice(), g.to[e], &mut work, &mut seen, &mut touched);
+                    if b > d { d = b; }
+                }
+                acyc[x] = d;
+            } else if g.in_cycle(x) {
+                acyc[x] = ENTRY;
+                let mut r = known_bytes(leaf0[x]);
+                for e in g.start[x] as usize..g.start[x + 1] as usize {
+                    if !g.plain(x, e) || g.alt[g.to[e] as usize] {
+                        let b = below_call(g, acyc.as_slice(), g.to[e], &mut work, &mut seen, &mut touched);
+                        if b > r { r = b; }
+                    }
+                }
+                let fs = g.funcs_of.row(x);
+                for j in 0..fs.len() {
+                    let s = g.slots[fs[j] as usize];
+                    if s != NO_SLOT && r > next[s as usize] { next[s as usize] = r; }
+                }
+            } else {
+                let mut d = known_bytes(leaf0[x]);
+                let fs = g.funcs_of.row(x);
+                for j in 0..fs.len() {
+                    let s = g.slots[fs[j] as usize];
+                    if s != NO_SLOT && reserve[s as usize] > d { d = reserve[s as usize]; }
+                }
+                for e in g.start[x] as usize..g.start[x + 1] as usize {
+                    let y = g.to[e] as usize;
+                    if acyc[y] > d { d = acyc[y]; }
+                }
+                acyc[x] = c.weight[x] +| d;
+            }
+        }
+        let mut same = true;
+        for s in 0..next.len() {
+            if next[s] != reserve[s] { same = false; }
+        }
+        if same { break; }
+        for s in 0..next.len() {
+            reserve[s] = next[s];
+        }
+    }
+    // a node of a probing fn touches its reserve below its frame
+    for x in 0..total {
+        let mut d = leaf0[x];
+        let fs = g.funcs_of.row(x);
+        for j in 0..fs.len() {
+            let s = g.slots[fs[j] as usize];
+            if s != NO_SLOT { d = max_d(d, bounded(reserve[s as usize])); }
+        }
+        c.leaf.push(d);
+    }
+    longest(g.start.as_slice(), g.to.as_slice(), c.weight.as_slice(), c.leaf.as_slice(), g.poison.as_slice(), &mut c.done, &mut c.has);
+
+    // the acyclic bound of each component: its largest member weight, plus the largest leaf of
+    // its members and acyclic bound of a callee component (all smaller, so complete when read)
+    let ncomp = g.cycle.len();
+    c.cw.extend_from_slice(col.filled(ncomp, 0u64).as_slice());
+    c.below.extend_from_slice(col.filled(ncomp, bounded(0)).as_slice());
+    for x in 0..total {
+        let k = g.comp[x] as usize;
+        if c.weight[x] > c.cw[k] { c.cw[k] = c.weight[x]; }
+    }
+    for k in 0..order.len() {
+        let x = order[k] as usize;
+        let cx = g.comp[x] as usize;
+        let mut d = max_d(c.below[cx], c.leaf[x]);
+        if g.poison[x].why != W_OK { d = g.poison[x]; }
+        for e in g.start[x] as usize..g.start[x + 1] as usize {
+            let cy = g.comp[g.to[e] as usize] as usize;
+            if cy != cx { d = max_d(d, add_d(c.cw[cy], c.below[cy])); }
+        }
+        c.below[cx] = d;
+    }
+
+    // the signal handler on the signal stack, where a report entry it calls puts down `ENTRY`
+    let on_signal = known_body(m, &kt, "runtime.panic.on_signal");
+    let signal = if on_signal == NONE then bounded(0) else c.over(g, m, g.ids.row(on_signal as usize), false);
+
+    let mut main_d = unbounded(W_INCOMPLETE, NONE);
+    if !g.incomplete { main_d = add_d(MAIN_STUB, c.over(g, m, g.ids.row(main as usize), false)); }
+    let mut main_has_acyclic = false;
+    let mut main_acyclic: u64 = 0;
+    if main_d.why == W_REC || main_d.why == W_CYCLE {
+        let a = add_d(MAIN_STUB, c.over(g, m, g.ids.row(main as usize), true));
+        if a.why == W_OK {
+            main_has_acyclic = true;
+            main_acyclic = a.bytes;
+        }
+    }
+
+    // what can run: reachable from main over the call graph's own edges, spawns included
+    let mut live = col.filled(n, false);
+    let mut wl = vec.Vec::<u32>.new();
+    let mr = g.ids.row(main as usize);
+    for k in 0..mr.len() {
+        if (mr[k] as usize) < n { wl.push(mr[k]); }
+    }
+    while wl.len() > 0 {
+        let top = wl.len() - 1;
+        let x = wl[top] as usize;
+        wl.truncate(top);
+        if live[x] { continue; }
+        live[x] = true;
+        for e in g.g_start[x] as usize..g.g_start[x + 1] as usize {
+            wl.push(m.edge_to[e]);
+        }
+    }
+    // threads: the fns live spawn edges reach, by (fn, start node), each once
+    let mut keys = vec.Vec::<u64>.new();
+    for x in 0..n {
+        if !live[x] { continue; }
+        for e in g.g_start[x] as usize..g.g_start[x + 1] as usize {
+            if m.edge_kind[e] != model.EDGE_SPAWN { continue; }
+            let y = m.edge_to[e];
+            let fs = g.funcs_of.row(y as usize);
+            for j in 0..fs.len() {
+                keys.push(((fs[j] as u64) << 32) | (y as u64));
+            }
+        }
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut r = Report.{ has_run: m.has_runstack, run: m.runstack, main: main_d, main_has_acyclic: main_has_acyclic, main_acyclic: main_acyclic, th_func: vec.Vec::<u32>.new(), th_starts: ragged.Ragged::<u32>.new(), th_depth: vec.Vec::<Depth>.new(), th_has_acyclic: vec.Vec::<bool>.new(), th_acyclic: vec.Vec::<u64>.new(), reserve: reserve, probes: col.filled(g.nslots, 0u32), alt: alt_depth, signal: signal };
+    let mut last: u64 = 0;
+    for k in 0..perm.len() {
+        let key = keys[perm[k] as usize];
+        if k > 0 && key == last { continue; }
+        let f = (key >> 32) as% u32;
+        if r.th_func.len() > 0 && r.th_func[r.th_func.len() - 1] == f {
+            r.th_starts.push(key as% u32);
+        } else {
+            if r.th_func.len() > 0 { r.th_starts.end_row(); }
+            r.th_func.push(f);
+            r.th_starts.push(key as% u32);
+        }
+        last = key;
+    }
+    if r.th_func.len() > 0 { r.th_starts.end_row(); }
+    let entry = known_body(m, &kt, "runtime.thread.entry");
+    for t in 0..r.th_func.len() {
+        // the nodes a thread can start with, not every node of the fn
+        let body = c.over(g, m, r.th_starts.row(t), false);
+        let d = c.thread_depth(g, m, entry, body, false);
+        r.th_depth.push(d);
+        let mut ha = false;
+        let mut a: u64 = 0;
+        if d.why == W_REC || d.why == W_CYCLE {
+            let fb = c.over(g, m, r.th_starts.row(t), true);
+            let fa = c.thread_depth(g, m, entry, fb, true);
+            if fa.why == W_OK {
+                ha = true;
+                a = fa.bytes;
+            }
+        }
+        r.th_has_acyclic.push(ha);
+        r.th_acyclic.push(a);
+    }
+    for f in 0..m.fns() {
+        let s = g.slots[f];
+        if s != NO_SLOT { r.probes[s as usize] = f as% u32; }
+    }
+    return r;
+}
+
+// What code generation reports, read from the INPUT part of the dump: `uses <F>`, then per fn in
+// id order `<frame> <traps 0|1> <symbol 0|1>`. False when the text is not that for `nf` fns.
+pub fn read_uses(src: &[u8], nf: usize, frame: &mut vec.Vec<u32>, traps: &mut vec.Vec<bool>, sym: &mut vec.Vec<bool>) -> bool {
+    frame.clear();
+    traps.clear();
+    sym.clear();
+    let head = mem.str_bytes("uses ");
+    if src.len() < head.len() || !src[0..head.len()].eq(head) { return false; }
+    let mut p = head.len();
+    let (ok, count, q) = number(src, p, 10);
+    if !ok || count != nf as u64 || q >= src.len() || src[q] != 10 { return false; }
+    p = q + 1;
+    for _f in 0..nf {
+        let (a, fr, q1) = number(src, p, 32);
+        if !a || q1 >= src.len() || src[q1] != 32 { return false; }
+        let (b, tr, q2) = number(src, q1 + 1, 32);
+        if !b || tr > 1 || q2 >= src.len() || src[q2] != 32 { return false; }
+        let (s, sy, q3) = number(src, q2 + 1, 10);
+        if !s || sy > 1 || q3 >= src.len() || src[q3] != 10 { return false; }
+        if fr > 0xffff_ffff { return false; }
+        frame.push(fr as% u32);
+        traps.push(tr == 1);
+        sym.push(sy == 1);
+        p = q3 + 1;
+    }
+    return p == src.len();
+}
+
+// The decimal at p (no sign, no leading zero, at most u64::MAX), the position after it; `end`
+// must follow it.
+fn number(src: &[u8], p: usize, end: u8) -> (bool, u64, usize) {
+    let mut q = p;
+    let mut v: u64 = 0;
+    while q < src.len() && src[q] >= 48 && src[q] <= 57 {
+        let d = (src[q] - 48) as u64;
+        if v > (0xffff_ffff_ffff_ffff - d) / 10 { return (false, 0, q); }
+        v = v * 10 + d;
+        q = q + 1;
+    }
+    if q == p || (q - p > 1 && src[p] == 48) { return (false, 0, q); }
+    if q < src.len() && src[q] != end { return (false, 0, q); }
+    return (true, v, q);
+}
+
+fn push_at(out: &mut vec.Vec<u8>, g: &Graph, x: u32) {
+    if (x as usize) < g.n {
+        out.push(103);
+        bytes.push_u32(out, x);
+    } else {
+        out.push(102);
+        bytes.push_u32(out, g.pseudo[x as usize - g.n]);
+    }
+}
+
+pub fn push_depth(out: &mut vec.Vec<u8>, g: &Graph, d: Depth) {
+    if d.why == W_OK {
+        bytes.push_u64(out, d.bytes);
+        return;
+    }
+    if d.why == W_INCOMPLETE {
+        bytes.push_str(out, "!incomplete");
+        return;
+    }
+    let word = if d.why == W_REC then "!rec:" else if d.why == W_CYCLE then "!cycle:" else if d.why == W_FN_VALUE then "!fnvalue:" else "!foreign:";
+    bytes.push_str(out, word);
+    push_at(out, g, d.at);
+}
+
+fn push_acyclic(out: &mut vec.Vec<u8>, has: bool, a: u64) {
+    if has {
+        bytes.push_u64(out, a);
+    } else {
+        out.push(45);
+    }
+}
+
+// The OUTPUT part of the dump (the head comment of tools/ci-step/be-gate/stack.sh): the graph's
+// members and slots, the report, the stack table (`sym` per fn: whether it has a symbol), and the
+// reserve table.
+pub fn dump(g: &Graph, m: &model.Module, r: &Report, sym: &[bool], out: &mut vec.Vec<u8>) {
+    bytes.push_str(out, "fns ");
+    bytes.push_u64(out, m.fns() as u64);
+    bytes.push_str(out, " nodes ");
+    bytes.push_u64(out, g.n as u64);
+    out.push(10);
+    let mut k: u64 = 0;
+    for x in 0..g.n {
+        if g.member(x as% u32) { k = k + 1; }
+    }
+    bytes.push_str(out, "members ");
+    bytes.push_u64(out, k);
+    for x in 0..g.n {
+        if g.member(x as% u32) {
+            bytes.push_str(out, " g");
+            bytes.push_u64(out, x as u64);
+        }
+    }
+    out.push(10);
+    bytes.push_str(out, "slots ");
+    bytes.push_u64(out, r.probes.len() as u64);
+    out.push(10);
+    for s in 0..r.probes.len() {
+        bytes.push_str(out, "slot ");
+        bytes.push_u64(out, s as u64);
+        bytes.push_str(out, " f");
+        bytes.push_u32(out, r.probes[s]);
+        out.push(32);
+        bytes.push_u64(out, r.reserve[s]);
+        out.push(10);
+    }
+    bytes.push_str(out, "main ");
+    push_depth(out, g, r.main);
+    out.push(32);
+    push_acyclic(out, r.main_has_acyclic, r.main_acyclic);
+    out.push(10);
+    bytes.push_str(out, "threads ");
+    bytes.push_u64(out, r.th_func.len() as u64);
+    out.push(10);
+    for t in 0..r.th_func.len() {
+        bytes.push_str(out, "thread f");
+        bytes.push_u32(out, r.th_func[t]);
+        out.push(32);
+        push_depth(out, g, r.th_depth[t]);
+        out.push(32);
+        push_acyclic(out, r.th_has_acyclic[t], r.th_acyclic[t]);
+        bytes.push_str(out, " starts");
+        let st = r.th_starts.row(t);
+        for j in 0..st.len() {
+            bytes.push_str(out, " g");
+            bytes.push_u32(out, st[j]);
+        }
+        out.push(10);
+    }
+    bytes.push_str(out, "alt ");
+    push_depth(out, g, r.alt);
+    out.push(10);
+    bytes.push_str(out, "signal ");
+    push_depth(out, g, r.signal);
+    out.push(10);
+    let mut rf = vec.Vec::<u32>.new();
+    let mut rn = vec.Vec::<u64>.new();
+    let (def, main) = r.table(sym, &mut rf, &mut rn);
+    bytes.push_str(out, "table ");
+    bytes.push_u64(out, def);
+    out.push(32);
+    bytes.push_u64(out, main);
+    out.push(32);
+    bytes.push_u64(out, rf.len() as u64);
+    out.push(10);
+    for j in 0..rf.len() {
+        bytes.push_str(out, "row f");
+        bytes.push_u32(out, rf[j]);
+        out.push(32);
+        bytes.push_u64(out, rn[j]);
+        out.push(10);
+    }
+    let mut words = vec.Vec::<u64>.new();
+    r.reserve_table(&mut words);
+    bytes.push_str(out, "rtable");
+    for j in 0..words.len() {
+        out.push(32);
+        bytes.push_u64(out, words[j]);
+    }
+    out.push(10);
+}

@@ -1,2 +1,226 @@
-# Gate of the stack bound, sourced by stage1-be-gate.sh. Nothing to compare yet.
-echo "stage1-be-gate: stack: 0 compared"
+# Gate of the stack bound (stage1/be/src/stack.stv), sourced by stage1-be-gate.sh.
+#
+# Inputs: the bound reads the stack section, which only emit-form texts hold (the corpus texts of
+# stage1-be-gate.sh are gate form, contracts/checked-ir.md). So this gate makes its own corpus
+# from the same roots (corpus_roots), per target in TARGETS, one job per (root, target, mode), in
+# parallel:
+#   $OUT/stack/w/N/TARGET-debug/ir.txt      `ir emit ROOT --target TARGET` (level checked)
+#   $OUT/stack/w/N/TARGET-release/opt.txt   `ir emit ROOT --release --target TARGET`, then
+#                                           `ir opt` (level opt: the module code generation
+#                                           compiles, as `ir build` of that text does)
+# A root `ir emit` refuses (exit 1 or 2) has no text; any other status of either command fails the
+# gate. STAVE_STACK_CORPUS=keep reuses the texts an earlier run left (they are stage0's: valid
+# until stage0, std, or a root changes).
+#
+# For every text T.txt:
+#   - T.uses and T.stack0: stage0's dump (crates/stave-driver/tests/stack_dump.rs, the ignored
+#     test `write_stack_dumps`; one process for the whole list), which compiles T as `ir build`
+#     does and checks that the driver's own build gives the same report;
+#   - T.stack1: `betool stack T.txt T.uses` (exit status in T.stack1.exit);
+#   - equal when T.stack0 and T.stack1 are byte for byte.
+# INPUT part (T.uses), what code generation reports: `uses <F>`, then per fn in id order
+# `<frame> <traps 0|1> <symbol 0|1>` (stage0 `StackUse`, and whether the image has a symbol
+# for the fn).
+# OUTPUT part (T.stack0, T.stack1):
+#   fns <F> nodes <N>
+#   members <k> g<x>..                      call-graph nodes on a cycle of the bound's graph
+#   slots <k>, then per reserve-table slot: slot <s> f<fn> <reserve>
+#   main <depth> <acyclic>
+#   threads <k>, then per thread start fn:  thread f<fn> <depth> <acyclic> starts g<x>..
+#   alt <depth>                             the panic report's stack
+#   signal <depth>                          the signal handler's stack
+#   table <default> <main> <rows>, then per stack-table row: row f<fn> <bytes>
+#   rtable <word>..                         the reserve table
+# A depth is its bytes or `!rec:<at>`, `!cycle:<at>`, `!fnvalue:<at>`, `!foreign:<at>`,
+# `!incomplete` (`<at>`: `g<node>` or `f<fn>`, a fn with no call-graph node); an acyclic bound
+# its bytes or `-`. A text stage0 does not build has the dump `refused <reason>` and an empty
+# T.uses: `nomain` and `nostack` are equal when betool refuses too (exit 1, counted apart);
+# `codegen unsupported: ..` of a fn without a body (an extern import: stage0 links no C) is
+# counted apart, at most stk_max_unbuilt texts (stage1 has no code generation to give the INPUT
+# part); any other reason fails the gate.
+# Fails below the floors (the counts of the corpus when the gate was written: texts compared, fns
+# in them, texts refused by both, and the shapes the compared dumps hold), above the ceiling of
+# texts not built, when stage0's dump did not build, run, or write a file for a text, and on each
+# difference.
+stk_min_compared=2036
+stk_min_fns=293716
+stk_min_refused=4
+stk_max_unbuilt=30
+# texts with members, slots, threads, table rows, unbounded mains, mains with an acyclic bound
+stk_min_shapes="76 154 186 186 78 76"
+stk_dir="$OUT/stack"
+stk_w="$stk_dir/w"
+mkdir -p "$stk_dir"
+stk_c0=$(date +%s)
+if [ "${STAVE_STACK_CORPUS:-}" = keep ] && [ -d "$stk_w" ] && [ -f "$stk_dir/result.txt" ]; then
+  echo "stage1-be-gate: stack: corpus of an earlier run kept"
+else
+  rm -rf "$stk_w"
+  mkdir -p "$stk_w"
+  corpus_roots "$stk_dir" | awk -v ts="$TARGETS" '{ n = split(ts, t, " "); for (i = 1; i <= n; i++) {
+    print NR, t[i], "debug", $0; print NR, t[i], "release", $0 } }' > "$stk_dir/jobs.txt"
+  xargs -P "$(nproc)" -L 1 sh -c '
+    s0="$0"; d="$1/$2/$3-$4"; root="$5"
+    mkdir -p "$d"
+    s=0
+    if [ "$4" = debug ]; then
+      timeout 300 "$s0" ir emit "$root" --target "$3" -o "$d/ir.txt" > /dev/null 2> "$d/emit.err" || s=$?
+      [ "$s" = 0 ] || rm -f "$d/ir.txt"
+    else
+      timeout 300 "$s0" ir emit "$root" --release --target "$3" -o "$d/emit.txt" > /dev/null 2> "$d/emit.err" || s=$?
+      if [ "$s" = 0 ]; then
+        timeout 300 "$s0" ir opt "$d/emit.txt" > "$d/opt.txt" 2> "$d/opt.err" || s=$?
+        [ "$s" = 0 ] || { rm -f "$d/opt.txt"; echo "OPT $3 $4 $root: ir opt exit $s ($(head -c 300 "$d/opt.err" | tr "\n" " "))"; }
+      fi
+      rm -f "$d/emit.txt"
+    fi
+    case "$s" in
+      0 | 1 | 2) ;;
+      *) echo "ICE $3 $4 $root: stage0 exit $s ($(tail -n 3 "$d/emit.err" | tr "\n" " " | head -c 300))" ;;
+    esac' "$S0" "$stk_w" < "$stk_dir/jobs.txt" > "$stk_dir/result.txt"
+fi
+stk_c1=$(date +%s)
+stk_bad=$(grep -c '^ICE\|^OPT' "$stk_dir/result.txt" || true)
+echo "stage1-be-gate: stack: corpus from $(wc -l < "$stk_dir/jobs.txt" 2>/dev/null || echo '?') jobs, $((stk_c1 - stk_c0)) s; $stk_bad stage0 runs failed"
+if [ "$stk_bad" != 0 ]; then
+  grep '^ICE\|^OPT' "$stk_dir/result.txt" | head -n 20
+  fail=1
+fi
+# stk_texts TARGET MODE: the texts of one target and mode, sorted
+stk_texts() {
+  if [ "$2" = debug ]; then stk_f=ir.txt; else stk_f=opt.txt; fi
+  find "$stk_w" -path "*/$1-$2/$stk_f" -size +0 | sort
+}
+: > "$stk_dir/texts.txt"
+for stk_t in $TARGETS; do
+  stk_texts "$stk_t" debug >> "$stk_dir/texts.txt"
+  stk_texts "$stk_t" release >> "$stk_dir/texts.txt"
+done
+sed 's/\.txt$//' "$stk_dir/texts.txt" | while read -r stk_b; do
+  rm -f "$stk_b.uses" "$stk_b.stack0" "$stk_b.stack1" "$stk_b.stack1.exit" "$stk_b.stack1.err"
+  echo "$stk_b.txt $stk_b.uses $stk_b.stack0"
+done > "$stk_dir/list.txt"
+
+stk_s0=$(date +%s)
+if ! timeout 300 cargo test -q --locked -p stave-driver --test stack_dump --no-run > "$stk_dir/dump.log" 2>&1; then
+  tail -n 20 "$stk_dir/dump.log"
+  echo "stage1-be-gate: stack: the stage0 dump did not build"
+  fail=1
+fi
+stk_s1=$(date +%s)
+if ! STAVE_STACK_LIST="$stk_dir/list.txt" timeout 300 cargo test -q --locked -p stave-driver --test stack_dump -- \
+  --ignored --exact write_stack_dumps >> "$stk_dir/dump.log" 2>&1; then
+  tail -n 20 "$stk_dir/dump.log"
+  echo "stage1-be-gate: stack: the stage0 dump did not run"
+  fail=1
+fi
+stk_s2=$(date +%s)
+xargs -P "$(nproc)" -n 1 sh -c '
+  b="${1%.txt}"
+  s=0
+  timeout 300 "$0" stack "$1" "$b.uses" > "$b.stack1" 2> "$b.stack1.err" || s=$?
+  echo "$s" > "$b.stack1.exit"' "$BETOOL" < "$stk_dir/texts.txt"
+stk_s3=$(date +%s)
+
+stk_all=0
+stk_all_eq=0
+stk_all_ref=0
+stk_all_cg=0
+stk_diffs=0
+: > "$stk_dir/compared.txt"
+for stk_t in $TARGETS; do
+  for stk_m in debug release; do
+    stk_n=0
+    stk_eq=0
+    stk_ref=0
+    stk_cg=0
+    for stk_f in $(stk_texts "$stk_t" "$stk_m"); do
+      stk_b="${stk_f%.txt}"
+      stk_x=$(cat "$stk_b.stack1.exit" 2>/dev/null || echo none)
+      if [ ! -s "$stk_b.stack0" ]; then
+        echo "stage1-be-gate: stack: stage0 wrote no dump for $stk_f"
+        fail=1
+        continue
+      fi
+      stk_h=$(head -n 1 "$stk_b.stack0")
+      case "$stk_h" in
+        "refused nomain" | "refused nostack")
+          if [ "$stk_h" = "refused nomain" ]; then stk_why='no `main` line'; else stk_why='no stack section'; fi
+          if [ "$stk_x" = 1 ] && grep -qF "$stk_why" "$stk_b.stack1.err"; then
+            stk_ref=$((stk_ref + 1))
+          else
+            echo "stage1-be-gate: stack: stage0 $stk_h on $stk_f, betool exit $stk_x: $(head -c 200 "$stk_b.stack1.err" | tr '\n' ' ')"
+            stk_diffs=$((stk_diffs + 1))
+            fail=1
+          fi
+          continue
+          ;;
+        "refused codegen unsupported: "*" without a body (extern imports need a C linker)")
+          stk_cg=$((stk_cg + 1))
+          continue
+          ;;
+        refused*)
+          echo "stage1-be-gate: stack: stage0 $(echo "$stk_h" | cut -c1-300) on $stk_f"
+          stk_diffs=$((stk_diffs + 1))
+          fail=1
+          continue
+          ;;
+      esac
+      stk_n=$((stk_n + 1))
+      echo "$stk_b.stack0" >> "$stk_dir/compared.txt"
+      if [ "$stk_x" != 0 ]; then
+        echo "stage1-be-gate: stack: betool exit $stk_x on $stk_f: $(head -c 300 "$stk_b.stack1.err" 2>/dev/null | tr '\n' ' ')"
+        stk_diffs=$((stk_diffs + 1))
+        fail=1
+      elif cmp -s "$stk_b.stack0" "$stk_b.stack1"; then
+        stk_eq=$((stk_eq + 1))
+      else
+        stk_diffs=$((stk_diffs + 1))
+        fail=1
+        if [ "$stk_diffs" -le 50 ]; then
+          echo "stage1-be-gate: stack: differs: $stk_f (< stage0, > stage1)"
+          diff "$stk_b.stack0" "$stk_b.stack1" | grep '^[<>]' | head -n 6 | cut -c1-300
+        fi
+      fi
+    done
+    echo "stage1-be-gate: stack: $stk_t $stk_m: $stk_n compared, $stk_eq equal, $stk_ref refused by both, $stk_cg not built by stage0 (codegen unsupported)"
+    stk_all=$((stk_all + stk_n))
+    stk_all_eq=$((stk_all_eq + stk_eq))
+    stk_all_ref=$((stk_all_ref + stk_ref))
+    stk_all_cg=$((stk_all_cg + stk_cg))
+  done
+done
+# what the compared dumps cover
+xargs cat < "$stk_dir/compared.txt" > "$stk_dir/all.txt" 2>/dev/null || true
+stk_fns=$(awk '$1 == "fns" { s += $2 } END { print s + 0 }' "$stk_dir/all.txt")
+stk_shapes=$(awk '$1 == "members" && $2 > 0 { mem++ } $1 == "slot" { slot++ } $1 == "thread" { th++ }
+  $1 == "main" && $2 ~ /^!/ { unb++ } $1 == "main" && $3 != "-" { acy++ } $1 == "row" { row++ }
+  END { print mem + 0, slot + 0, th + 0, row + 0, unb + 0, acy + 0 }' "$stk_dir/all.txt")
+stk_cov=$(echo "$stk_shapes" | awk '{ printf "%d with members, %d slots, %d threads, %d table rows, %d mains unbounded (%d with an acyclic bound)",
+  $1, $2, $3, $4, $5, $6 }')
+stk_short=$(echo "$stk_shapes $stk_min_shapes" | awk '{ for (i = 1; i <= 6; i++) if ($i < $(i + 6)) printf " %s %d < %d", i, $i, $(i + 6) }')
+stk_s4=$(date +%s)
+echo "stage1-be-gate: stack: $stk_all compared, $stk_all_eq equal"
+echo "stage1-be-gate: stack: $stk_fns fns; $stk_cov"
+echo "stage1-be-gate: stack: $stk_all_ref refused by both, $stk_all_cg not built by stage0, $stk_diffs differences"
+echo "stage1-be-gate: stack: time: corpus $((stk_c1 - stk_c0)) s, stage0 dump build $((stk_s1 - stk_s0)) s, stage0 dump $((stk_s2 - stk_s1)) s, stage1 dump $((stk_s3 - stk_s2)) s, compare $((stk_s4 - stk_s3)) s"
+if [ "$stk_all" -lt "$stk_min_compared" ]; then
+  echo "stage1-be-gate: stack: $stk_all texts compared, fewer than the floor $stk_min_compared"
+  fail=1
+fi
+if [ "$stk_fns" -lt "$stk_min_fns" ]; then
+  echo "stage1-be-gate: stack: $stk_fns fns compared, fewer than the floor $stk_min_fns"
+  fail=1
+fi
+if [ "$stk_all_ref" -lt "$stk_min_refused" ]; then
+  echo "stage1-be-gate: stack: $stk_all_ref texts refused by both, fewer than the floor $stk_min_refused"
+  fail=1
+fi
+if [ "$stk_all_cg" -gt "$stk_max_unbuilt" ]; then
+  echo "stage1-be-gate: stack: $stk_all_cg texts not built by stage0, more than the ceiling $stk_max_unbuilt"
+  fail=1
+fi
+if [ -n "$stk_short" ]; then
+  echo "stage1-be-gate: stack: shapes below their floors (field: count < floor):$stk_short"
+  fail=1
+fi
