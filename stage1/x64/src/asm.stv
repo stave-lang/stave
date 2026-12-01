@@ -379,23 +379,29 @@ struct Fixup {
 
 impl Copy for Fixup {}
 
-// The opcode bytes of one encoding (at most two after the prefixes).
+// The opcode bytes of one encoding (at most three after the prefixes: the escapes 0F 38 and
+// 0F 3A take two).
 pub struct Opc {
     b0: u8,
     b1: u8,
+    b2: u8,
     n: u8,
 }
 
 impl Copy for Opc {}
 
-pub const OPC_NONE: Opc = Opc.{ b0: 0, b1: 0, n: 0 };
+pub const OPC_NONE: Opc = Opc.{ b0: 0, b1: 0, b2: 0, n: 0 };
 
 pub fn opc1(a: u8) -> Opc {
-    return Opc.{ b0: a, b1: 0, n: 1 };
+    return Opc.{ b0: a, b1: 0, b2: 0, n: 1 };
 }
 
 pub fn opc2(a: u8, b: u8) -> Opc {
-    return Opc.{ b0: a, b1: b, n: 2 };
+    return Opc.{ b0: a, b1: b, b2: 0, n: 2 };
+}
+
+pub fn opc3(a: u8, b: u8, c: u8) -> Opc {
+    return Opc.{ b0: a, b1: b, b2: c, n: 3 };
 }
 
 // One legacy encoding: operand-size or SSE prefix, REX.W, a REX that byte registers `spl`..`dil`
@@ -697,6 +703,7 @@ impl Asm {
         if rex != 0x40 || e.rex8 { self.put(rex); }
         if e.opc.n > 0 { self.put(e.opc.b0); }
         if e.opc.n > 1 { self.put(e.opc.b1); }
+        if e.opc.n > 2 { self.put(e.opc.b2); }
         self.emit_modrm(e.reg, e.rm, e.trailing);
         return Result.Ok(());
     }

@@ -1,0 +1,1208 @@
+// Opcode tables of the packed-vector instructions. One enum per operand shape; each variant is
+// named after the legacy mnemonic (`Addps` is `addps` and, VEX-encoded, `vaddps`), and VEX-only
+// instructions are named without the `v` (`Psllvd` is `vpsllvd`). Each table enum has `desc`
+// (prefix, map, opcode, operand-class flags), the list of its variants (`*_ALL`), and, for the VEX
+// form, the CPUID feature it needs (a bit of `ir.features`).
+import asm;
+
+// The bits of `avx2`, `fma`, `bmi2`, `f16c` in `ir.features` (`avx` is `asm.F_AVX`).
+pub const F_AVX2: usize = 2;
+pub const F_FMA: usize = 3;
+pub const F_BMI2: usize = 4;
+pub const F_F16C: usize = 5;
+
+// Operand-class flags of a table entry.
+// VEX only: no legacy SSE encoding.
+pub const V: u16 = 1;
+// 128-bit only.
+pub const X: u16 = 2;
+// 256-bit only.
+pub const Y: u16 = 4;
+// The r/m register operand is an `xmm` whatever the vector width.
+pub const RX: u16 = 8;
+// The r/m operand must be a register.
+pub const REG: u16 = 16;
+// The r/m operand must be memory.
+pub const MEM: u16 = 32;
+// The immediate is a compare predicate (below 8 legacy, below 32 VEX).
+pub const CMP: u16 = 64;
+// VEX.W = 1 (the legacy form never needs REX.W).
+pub const W1: u16 = 128;
+
+// One table entry: mandatory prefix (VEX `pp`), opcode map, opcode, flags.
+pub struct Desc {
+    pub pp: asm.Pp,
+    pub map: asm.Map,
+    pub opc: u8,
+    pub flags: u16,
+}
+
+impl Copy for Desc {}
+
+impl Desc {
+    pub fn has(self, f: u16) -> bool {
+        return self.flags & f != 0;
+    }
+}
+
+fn desc(pp: asm.Pp, map: asm.Map, opc: u8, flags: u16) -> Desc {
+    return Desc.{ pp: pp, map: map, opc: opc, flags: flags };
+}
+
+impl asm.Map {
+    // The escape bytes of the legacy encoding, then the opcode.
+    pub fn legacy_opc(self, opc: u8) -> asm.Opc {
+        return match self {
+            asm.Map.M0F => asm.opc2(0x0f, opc),
+            asm.Map.M0F38 => asm.opc3(0x0f, 0x38, opc),
+            asm.Map.M0F3A => asm.opc3(0x0f, 0x3a, opc),
+        };
+    }
+}
+
+// `op dst, src` / `vop dst, a, b`: two register-or-memory sources.
+pub enum VBin {
+    Addps,
+    Addpd,
+    Subps,
+    Subpd,
+    Mulps,
+    Mulpd,
+    Divps,
+    Divpd,
+    Minps,
+    Minpd,
+    Maxps,
+    Maxpd,
+    Andps,
+    Andpd,
+    Andnps,
+    Andnpd,
+    Orps,
+    Orpd,
+    Xorps,
+    Xorpd,
+    Unpcklps,
+    Unpcklpd,
+    Unpckhps,
+    Unpckhpd,
+    Haddps,
+    Haddpd,
+    Movhlps,
+    Movlhps,
+    Paddb,
+    Paddw,
+    Paddd,
+    Paddq,
+    Psubb,
+    Psubw,
+    Psubd,
+    Psubq,
+    Paddsb,
+    Paddsw,
+    Paddusb,
+    Paddusw,
+    Psubsb,
+    Psubsw,
+    Psubusb,
+    Psubusw,
+    Pmullw,
+    Pmulld,
+    Pmuludq,
+    Pmuldq,
+    Pmulhw,
+    Pmulhuw,
+    Pminsb,
+    Pminsw,
+    Pminsd,
+    Pminub,
+    Pminuw,
+    Pminud,
+    Pmaxsb,
+    Pmaxsw,
+    Pmaxsd,
+    Pmaxub,
+    Pmaxuw,
+    Pmaxud,
+    Pand,
+    Pandn,
+    Por,
+    Pxor,
+    Pcmpeqb,
+    Pcmpeqw,
+    Pcmpeqd,
+    Pcmpeqq,
+    Pcmpgtb,
+    Pcmpgtw,
+    Pcmpgtd,
+    Pcmpgtq,
+    Pshufb,
+    Punpcklbw,
+    Punpcklwd,
+    Punpckldq,
+    Punpcklqdq,
+    Punpckhbw,
+    Punpckhwd,
+    Punpckhdq,
+    Punpckhqdq,
+    Packsswb,
+    Packssdw,
+    Packuswb,
+    Packusdw,
+    Psllw,
+    Pslld,
+    Psllq,
+    Psrlw,
+    Psrld,
+    Psrlq,
+    Psraw,
+    Psrad,
+    Psllvd,
+    Psllvq,
+    Psrlvd,
+    Psrlvq,
+    Psravd,
+    Permd,
+    Permps,
+    Permilps,
+    Permilpd,
+    Maskmovps,
+    Maskmovpd,
+    Pmaskmovd,
+    Pmaskmovq,
+    Fmadd132ps,
+    Fmadd132pd,
+    Fmadd132ss,
+    Fmadd132sd,
+    Fmadd213ps,
+    Fmadd213pd,
+    Fmadd213ss,
+    Fmadd213sd,
+    Fmadd231ps,
+    Fmadd231pd,
+    Fmadd231ss,
+    Fmadd231sd,
+    Fmsub132ps,
+    Fmsub132pd,
+    Fmsub132ss,
+    Fmsub132sd,
+    Fmsub213ps,
+    Fmsub213pd,
+    Fmsub213ss,
+    Fmsub213sd,
+    Fmsub231ps,
+    Fmsub231pd,
+    Fmsub231ss,
+    Fmsub231sd,
+    Fnmadd132ps,
+    Fnmadd132pd,
+    Fnmadd132ss,
+    Fnmadd132sd,
+    Fnmadd213ps,
+    Fnmadd213pd,
+    Fnmadd213ss,
+    Fnmadd213sd,
+    Fnmadd231ps,
+    Fnmadd231pd,
+    Fnmadd231ss,
+    Fnmadd231sd,
+    Fnmsub132ps,
+    Fnmsub132pd,
+    Fnmsub132ss,
+    Fnmsub132sd,
+    Fnmsub213ps,
+    Fnmsub213pd,
+    Fnmsub213ss,
+    Fnmsub213sd,
+    Fnmsub231ps,
+    Fnmsub231pd,
+    Fnmsub231ss,
+    Fnmsub231sd,
+}
+
+impl Copy for VBin {}
+
+// Every variant, in declaration order.
+pub const V_BIN_ALL: [VBin; 156] = [
+    VBin.Addps,
+    VBin.Addpd,
+    VBin.Subps,
+    VBin.Subpd,
+    VBin.Mulps,
+    VBin.Mulpd,
+    VBin.Divps,
+    VBin.Divpd,
+    VBin.Minps,
+    VBin.Minpd,
+    VBin.Maxps,
+    VBin.Maxpd,
+    VBin.Andps,
+    VBin.Andpd,
+    VBin.Andnps,
+    VBin.Andnpd,
+    VBin.Orps,
+    VBin.Orpd,
+    VBin.Xorps,
+    VBin.Xorpd,
+    VBin.Unpcklps,
+    VBin.Unpcklpd,
+    VBin.Unpckhps,
+    VBin.Unpckhpd,
+    VBin.Haddps,
+    VBin.Haddpd,
+    VBin.Movhlps,
+    VBin.Movlhps,
+    VBin.Paddb,
+    VBin.Paddw,
+    VBin.Paddd,
+    VBin.Paddq,
+    VBin.Psubb,
+    VBin.Psubw,
+    VBin.Psubd,
+    VBin.Psubq,
+    VBin.Paddsb,
+    VBin.Paddsw,
+    VBin.Paddusb,
+    VBin.Paddusw,
+    VBin.Psubsb,
+    VBin.Psubsw,
+    VBin.Psubusb,
+    VBin.Psubusw,
+    VBin.Pmullw,
+    VBin.Pmulld,
+    VBin.Pmuludq,
+    VBin.Pmuldq,
+    VBin.Pmulhw,
+    VBin.Pmulhuw,
+    VBin.Pminsb,
+    VBin.Pminsw,
+    VBin.Pminsd,
+    VBin.Pminub,
+    VBin.Pminuw,
+    VBin.Pminud,
+    VBin.Pmaxsb,
+    VBin.Pmaxsw,
+    VBin.Pmaxsd,
+    VBin.Pmaxub,
+    VBin.Pmaxuw,
+    VBin.Pmaxud,
+    VBin.Pand,
+    VBin.Pandn,
+    VBin.Por,
+    VBin.Pxor,
+    VBin.Pcmpeqb,
+    VBin.Pcmpeqw,
+    VBin.Pcmpeqd,
+    VBin.Pcmpeqq,
+    VBin.Pcmpgtb,
+    VBin.Pcmpgtw,
+    VBin.Pcmpgtd,
+    VBin.Pcmpgtq,
+    VBin.Pshufb,
+    VBin.Punpcklbw,
+    VBin.Punpcklwd,
+    VBin.Punpckldq,
+    VBin.Punpcklqdq,
+    VBin.Punpckhbw,
+    VBin.Punpckhwd,
+    VBin.Punpckhdq,
+    VBin.Punpckhqdq,
+    VBin.Packsswb,
+    VBin.Packssdw,
+    VBin.Packuswb,
+    VBin.Packusdw,
+    VBin.Psllw,
+    VBin.Pslld,
+    VBin.Psllq,
+    VBin.Psrlw,
+    VBin.Psrld,
+    VBin.Psrlq,
+    VBin.Psraw,
+    VBin.Psrad,
+    VBin.Psllvd,
+    VBin.Psllvq,
+    VBin.Psrlvd,
+    VBin.Psrlvq,
+    VBin.Psravd,
+    VBin.Permd,
+    VBin.Permps,
+    VBin.Permilps,
+    VBin.Permilpd,
+    VBin.Maskmovps,
+    VBin.Maskmovpd,
+    VBin.Pmaskmovd,
+    VBin.Pmaskmovq,
+    VBin.Fmadd132ps,
+    VBin.Fmadd132pd,
+    VBin.Fmadd132ss,
+    VBin.Fmadd132sd,
+    VBin.Fmadd213ps,
+    VBin.Fmadd213pd,
+    VBin.Fmadd213ss,
+    VBin.Fmadd213sd,
+    VBin.Fmadd231ps,
+    VBin.Fmadd231pd,
+    VBin.Fmadd231ss,
+    VBin.Fmadd231sd,
+    VBin.Fmsub132ps,
+    VBin.Fmsub132pd,
+    VBin.Fmsub132ss,
+    VBin.Fmsub132sd,
+    VBin.Fmsub213ps,
+    VBin.Fmsub213pd,
+    VBin.Fmsub213ss,
+    VBin.Fmsub213sd,
+    VBin.Fmsub231ps,
+    VBin.Fmsub231pd,
+    VBin.Fmsub231ss,
+    VBin.Fmsub231sd,
+    VBin.Fnmadd132ps,
+    VBin.Fnmadd132pd,
+    VBin.Fnmadd132ss,
+    VBin.Fnmadd132sd,
+    VBin.Fnmadd213ps,
+    VBin.Fnmadd213pd,
+    VBin.Fnmadd213ss,
+    VBin.Fnmadd213sd,
+    VBin.Fnmadd231ps,
+    VBin.Fnmadd231pd,
+    VBin.Fnmadd231ss,
+    VBin.Fnmadd231sd,
+    VBin.Fnmsub132ps,
+    VBin.Fnmsub132pd,
+    VBin.Fnmsub132ss,
+    VBin.Fnmsub132sd,
+    VBin.Fnmsub213ps,
+    VBin.Fnmsub213pd,
+    VBin.Fnmsub213ss,
+    VBin.Fnmsub213sd,
+    VBin.Fnmsub231ps,
+    VBin.Fnmsub231pd,
+    VBin.Fnmsub231ss,
+    VBin.Fnmsub231sd,
+];
+
+impl VBin {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VBin.Addps => desc(asm.Pp.N, asm.Map.M0F, 0x58, 0),
+            VBin.Addpd => desc(asm.Pp.P66, asm.Map.M0F, 0x58, 0),
+            VBin.Subps => desc(asm.Pp.N, asm.Map.M0F, 0x5c, 0),
+            VBin.Subpd => desc(asm.Pp.P66, asm.Map.M0F, 0x5c, 0),
+            VBin.Mulps => desc(asm.Pp.N, asm.Map.M0F, 0x59, 0),
+            VBin.Mulpd => desc(asm.Pp.P66, asm.Map.M0F, 0x59, 0),
+            VBin.Divps => desc(asm.Pp.N, asm.Map.M0F, 0x5e, 0),
+            VBin.Divpd => desc(asm.Pp.P66, asm.Map.M0F, 0x5e, 0),
+            VBin.Minps => desc(asm.Pp.N, asm.Map.M0F, 0x5d, 0),
+            VBin.Minpd => desc(asm.Pp.P66, asm.Map.M0F, 0x5d, 0),
+            VBin.Maxps => desc(asm.Pp.N, asm.Map.M0F, 0x5f, 0),
+            VBin.Maxpd => desc(asm.Pp.P66, asm.Map.M0F, 0x5f, 0),
+            VBin.Andps => desc(asm.Pp.N, asm.Map.M0F, 0x54, 0),
+            VBin.Andpd => desc(asm.Pp.P66, asm.Map.M0F, 0x54, 0),
+            VBin.Andnps => desc(asm.Pp.N, asm.Map.M0F, 0x55, 0),
+            VBin.Andnpd => desc(asm.Pp.P66, asm.Map.M0F, 0x55, 0),
+            VBin.Orps => desc(asm.Pp.N, asm.Map.M0F, 0x56, 0),
+            VBin.Orpd => desc(asm.Pp.P66, asm.Map.M0F, 0x56, 0),
+            VBin.Xorps => desc(asm.Pp.N, asm.Map.M0F, 0x57, 0),
+            VBin.Xorpd => desc(asm.Pp.P66, asm.Map.M0F, 0x57, 0),
+            VBin.Unpcklps => desc(asm.Pp.N, asm.Map.M0F, 0x14, 0),
+            VBin.Unpcklpd => desc(asm.Pp.P66, asm.Map.M0F, 0x14, 0),
+            VBin.Unpckhps => desc(asm.Pp.N, asm.Map.M0F, 0x15, 0),
+            VBin.Unpckhpd => desc(asm.Pp.P66, asm.Map.M0F, 0x15, 0),
+            VBin.Haddps => desc(asm.Pp.F2, asm.Map.M0F, 0x7c, 0),
+            VBin.Haddpd => desc(asm.Pp.P66, asm.Map.M0F, 0x7c, 0),
+            VBin.Movhlps => desc(asm.Pp.N, asm.Map.M0F, 0x12, X | REG),
+            VBin.Movlhps => desc(asm.Pp.N, asm.Map.M0F, 0x16, X | REG),
+            VBin.Paddb => desc(asm.Pp.P66, asm.Map.M0F, 0xfc, 0),
+            VBin.Paddw => desc(asm.Pp.P66, asm.Map.M0F, 0xfd, 0),
+            VBin.Paddd => desc(asm.Pp.P66, asm.Map.M0F, 0xfe, 0),
+            VBin.Paddq => desc(asm.Pp.P66, asm.Map.M0F, 0xd4, 0),
+            VBin.Psubb => desc(asm.Pp.P66, asm.Map.M0F, 0xf8, 0),
+            VBin.Psubw => desc(asm.Pp.P66, asm.Map.M0F, 0xf9, 0),
+            VBin.Psubd => desc(asm.Pp.P66, asm.Map.M0F, 0xfa, 0),
+            VBin.Psubq => desc(asm.Pp.P66, asm.Map.M0F, 0xfb, 0),
+            VBin.Paddsb => desc(asm.Pp.P66, asm.Map.M0F, 0xec, 0),
+            VBin.Paddsw => desc(asm.Pp.P66, asm.Map.M0F, 0xed, 0),
+            VBin.Paddusb => desc(asm.Pp.P66, asm.Map.M0F, 0xdc, 0),
+            VBin.Paddusw => desc(asm.Pp.P66, asm.Map.M0F, 0xdd, 0),
+            VBin.Psubsb => desc(asm.Pp.P66, asm.Map.M0F, 0xe8, 0),
+            VBin.Psubsw => desc(asm.Pp.P66, asm.Map.M0F, 0xe9, 0),
+            VBin.Psubusb => desc(asm.Pp.P66, asm.Map.M0F, 0xd8, 0),
+            VBin.Psubusw => desc(asm.Pp.P66, asm.Map.M0F, 0xd9, 0),
+            VBin.Pmullw => desc(asm.Pp.P66, asm.Map.M0F, 0xd5, 0),
+            VBin.Pmulld => desc(asm.Pp.P66, asm.Map.M0F38, 0x40, 0),
+            VBin.Pmuludq => desc(asm.Pp.P66, asm.Map.M0F, 0xf4, 0),
+            VBin.Pmuldq => desc(asm.Pp.P66, asm.Map.M0F38, 0x28, 0),
+            VBin.Pmulhw => desc(asm.Pp.P66, asm.Map.M0F, 0xe5, 0),
+            VBin.Pmulhuw => desc(asm.Pp.P66, asm.Map.M0F, 0xe4, 0),
+            VBin.Pminsb => desc(asm.Pp.P66, asm.Map.M0F38, 0x38, 0),
+            VBin.Pminsw => desc(asm.Pp.P66, asm.Map.M0F, 0xea, 0),
+            VBin.Pminsd => desc(asm.Pp.P66, asm.Map.M0F38, 0x39, 0),
+            VBin.Pminub => desc(asm.Pp.P66, asm.Map.M0F, 0xda, 0),
+            VBin.Pminuw => desc(asm.Pp.P66, asm.Map.M0F38, 0x3a, 0),
+            VBin.Pminud => desc(asm.Pp.P66, asm.Map.M0F38, 0x3b, 0),
+            VBin.Pmaxsb => desc(asm.Pp.P66, asm.Map.M0F38, 0x3c, 0),
+            VBin.Pmaxsw => desc(asm.Pp.P66, asm.Map.M0F, 0xee, 0),
+            VBin.Pmaxsd => desc(asm.Pp.P66, asm.Map.M0F38, 0x3d, 0),
+            VBin.Pmaxub => desc(asm.Pp.P66, asm.Map.M0F, 0xde, 0),
+            VBin.Pmaxuw => desc(asm.Pp.P66, asm.Map.M0F38, 0x3e, 0),
+            VBin.Pmaxud => desc(asm.Pp.P66, asm.Map.M0F38, 0x3f, 0),
+            VBin.Pand => desc(asm.Pp.P66, asm.Map.M0F, 0xdb, 0),
+            VBin.Pandn => desc(asm.Pp.P66, asm.Map.M0F, 0xdf, 0),
+            VBin.Por => desc(asm.Pp.P66, asm.Map.M0F, 0xeb, 0),
+            VBin.Pxor => desc(asm.Pp.P66, asm.Map.M0F, 0xef, 0),
+            VBin.Pcmpeqb => desc(asm.Pp.P66, asm.Map.M0F, 0x74, 0),
+            VBin.Pcmpeqw => desc(asm.Pp.P66, asm.Map.M0F, 0x75, 0),
+            VBin.Pcmpeqd => desc(asm.Pp.P66, asm.Map.M0F, 0x76, 0),
+            VBin.Pcmpeqq => desc(asm.Pp.P66, asm.Map.M0F38, 0x29, 0),
+            VBin.Pcmpgtb => desc(asm.Pp.P66, asm.Map.M0F, 0x64, 0),
+            VBin.Pcmpgtw => desc(asm.Pp.P66, asm.Map.M0F, 0x65, 0),
+            VBin.Pcmpgtd => desc(asm.Pp.P66, asm.Map.M0F, 0x66, 0),
+            VBin.Pcmpgtq => desc(asm.Pp.P66, asm.Map.M0F38, 0x37, 0),
+            VBin.Pshufb => desc(asm.Pp.P66, asm.Map.M0F38, 0x00, 0),
+            VBin.Punpcklbw => desc(asm.Pp.P66, asm.Map.M0F, 0x60, 0),
+            VBin.Punpcklwd => desc(asm.Pp.P66, asm.Map.M0F, 0x61, 0),
+            VBin.Punpckldq => desc(asm.Pp.P66, asm.Map.M0F, 0x62, 0),
+            VBin.Punpcklqdq => desc(asm.Pp.P66, asm.Map.M0F, 0x6c, 0),
+            VBin.Punpckhbw => desc(asm.Pp.P66, asm.Map.M0F, 0x68, 0),
+            VBin.Punpckhwd => desc(asm.Pp.P66, asm.Map.M0F, 0x69, 0),
+            VBin.Punpckhdq => desc(asm.Pp.P66, asm.Map.M0F, 0x6a, 0),
+            VBin.Punpckhqdq => desc(asm.Pp.P66, asm.Map.M0F, 0x6d, 0),
+            VBin.Packsswb => desc(asm.Pp.P66, asm.Map.M0F, 0x63, 0),
+            VBin.Packssdw => desc(asm.Pp.P66, asm.Map.M0F, 0x6b, 0),
+            VBin.Packuswb => desc(asm.Pp.P66, asm.Map.M0F, 0x67, 0),
+            VBin.Packusdw => desc(asm.Pp.P66, asm.Map.M0F38, 0x2b, 0),
+            VBin.Psllw => desc(asm.Pp.P66, asm.Map.M0F, 0xf1, RX),
+            VBin.Pslld => desc(asm.Pp.P66, asm.Map.M0F, 0xf2, RX),
+            VBin.Psllq => desc(asm.Pp.P66, asm.Map.M0F, 0xf3, RX),
+            VBin.Psrlw => desc(asm.Pp.P66, asm.Map.M0F, 0xd1, RX),
+            VBin.Psrld => desc(asm.Pp.P66, asm.Map.M0F, 0xd2, RX),
+            VBin.Psrlq => desc(asm.Pp.P66, asm.Map.M0F, 0xd3, RX),
+            VBin.Psraw => desc(asm.Pp.P66, asm.Map.M0F, 0xe1, RX),
+            VBin.Psrad => desc(asm.Pp.P66, asm.Map.M0F, 0xe2, RX),
+            VBin.Psllvd => desc(asm.Pp.P66, asm.Map.M0F38, 0x47, V),
+            VBin.Psllvq => desc(asm.Pp.P66, asm.Map.M0F38, 0x47, V | W1),
+            VBin.Psrlvd => desc(asm.Pp.P66, asm.Map.M0F38, 0x45, V),
+            VBin.Psrlvq => desc(asm.Pp.P66, asm.Map.M0F38, 0x45, V | W1),
+            VBin.Psravd => desc(asm.Pp.P66, asm.Map.M0F38, 0x46, V),
+            VBin.Permd => desc(asm.Pp.P66, asm.Map.M0F38, 0x36, V | Y),
+            VBin.Permps => desc(asm.Pp.P66, asm.Map.M0F38, 0x16, V | Y),
+            VBin.Permilps => desc(asm.Pp.P66, asm.Map.M0F38, 0x0c, V),
+            VBin.Permilpd => desc(asm.Pp.P66, asm.Map.M0F38, 0x0d, V),
+            VBin.Maskmovps => desc(asm.Pp.P66, asm.Map.M0F38, 0x2c, V | MEM),
+            VBin.Maskmovpd => desc(asm.Pp.P66, asm.Map.M0F38, 0x2d, V | MEM),
+            VBin.Pmaskmovd => desc(asm.Pp.P66, asm.Map.M0F38, 0x8c, V | MEM),
+            VBin.Pmaskmovq => desc(asm.Pp.P66, asm.Map.M0F38, 0x8c, V | MEM | W1),
+            VBin.Fmadd132ps => desc(asm.Pp.P66, asm.Map.M0F38, 0x98, V),
+            VBin.Fmadd132pd => desc(asm.Pp.P66, asm.Map.M0F38, 0x98, V | W1),
+            VBin.Fmadd132ss => desc(asm.Pp.P66, asm.Map.M0F38, 0x99, V | X),
+            VBin.Fmadd132sd => desc(asm.Pp.P66, asm.Map.M0F38, 0x99, V | X | W1),
+            VBin.Fmadd213ps => desc(asm.Pp.P66, asm.Map.M0F38, 0xa8, V),
+            VBin.Fmadd213pd => desc(asm.Pp.P66, asm.Map.M0F38, 0xa8, V | W1),
+            VBin.Fmadd213ss => desc(asm.Pp.P66, asm.Map.M0F38, 0xa9, V | X),
+            VBin.Fmadd213sd => desc(asm.Pp.P66, asm.Map.M0F38, 0xa9, V | X | W1),
+            VBin.Fmadd231ps => desc(asm.Pp.P66, asm.Map.M0F38, 0xb8, V),
+            VBin.Fmadd231pd => desc(asm.Pp.P66, asm.Map.M0F38, 0xb8, V | W1),
+            VBin.Fmadd231ss => desc(asm.Pp.P66, asm.Map.M0F38, 0xb9, V | X),
+            VBin.Fmadd231sd => desc(asm.Pp.P66, asm.Map.M0F38, 0xb9, V | X | W1),
+            VBin.Fmsub132ps => desc(asm.Pp.P66, asm.Map.M0F38, 0x9a, V),
+            VBin.Fmsub132pd => desc(asm.Pp.P66, asm.Map.M0F38, 0x9a, V | W1),
+            VBin.Fmsub132ss => desc(asm.Pp.P66, asm.Map.M0F38, 0x9b, V | X),
+            VBin.Fmsub132sd => desc(asm.Pp.P66, asm.Map.M0F38, 0x9b, V | X | W1),
+            VBin.Fmsub213ps => desc(asm.Pp.P66, asm.Map.M0F38, 0xaa, V),
+            VBin.Fmsub213pd => desc(asm.Pp.P66, asm.Map.M0F38, 0xaa, V | W1),
+            VBin.Fmsub213ss => desc(asm.Pp.P66, asm.Map.M0F38, 0xab, V | X),
+            VBin.Fmsub213sd => desc(asm.Pp.P66, asm.Map.M0F38, 0xab, V | X | W1),
+            VBin.Fmsub231ps => desc(asm.Pp.P66, asm.Map.M0F38, 0xba, V),
+            VBin.Fmsub231pd => desc(asm.Pp.P66, asm.Map.M0F38, 0xba, V | W1),
+            VBin.Fmsub231ss => desc(asm.Pp.P66, asm.Map.M0F38, 0xbb, V | X),
+            VBin.Fmsub231sd => desc(asm.Pp.P66, asm.Map.M0F38, 0xbb, V | X | W1),
+            VBin.Fnmadd132ps => desc(asm.Pp.P66, asm.Map.M0F38, 0x9c, V),
+            VBin.Fnmadd132pd => desc(asm.Pp.P66, asm.Map.M0F38, 0x9c, V | W1),
+            VBin.Fnmadd132ss => desc(asm.Pp.P66, asm.Map.M0F38, 0x9d, V | X),
+            VBin.Fnmadd132sd => desc(asm.Pp.P66, asm.Map.M0F38, 0x9d, V | X | W1),
+            VBin.Fnmadd213ps => desc(asm.Pp.P66, asm.Map.M0F38, 0xac, V),
+            VBin.Fnmadd213pd => desc(asm.Pp.P66, asm.Map.M0F38, 0xac, V | W1),
+            VBin.Fnmadd213ss => desc(asm.Pp.P66, asm.Map.M0F38, 0xad, V | X),
+            VBin.Fnmadd213sd => desc(asm.Pp.P66, asm.Map.M0F38, 0xad, V | X | W1),
+            VBin.Fnmadd231ps => desc(asm.Pp.P66, asm.Map.M0F38, 0xbc, V),
+            VBin.Fnmadd231pd => desc(asm.Pp.P66, asm.Map.M0F38, 0xbc, V | W1),
+            VBin.Fnmadd231ss => desc(asm.Pp.P66, asm.Map.M0F38, 0xbd, V | X),
+            VBin.Fnmadd231sd => desc(asm.Pp.P66, asm.Map.M0F38, 0xbd, V | X | W1),
+            VBin.Fnmsub132ps => desc(asm.Pp.P66, asm.Map.M0F38, 0x9e, V),
+            VBin.Fnmsub132pd => desc(asm.Pp.P66, asm.Map.M0F38, 0x9e, V | W1),
+            VBin.Fnmsub132ss => desc(asm.Pp.P66, asm.Map.M0F38, 0x9f, V | X),
+            VBin.Fnmsub132sd => desc(asm.Pp.P66, asm.Map.M0F38, 0x9f, V | X | W1),
+            VBin.Fnmsub213ps => desc(asm.Pp.P66, asm.Map.M0F38, 0xae, V),
+            VBin.Fnmsub213pd => desc(asm.Pp.P66, asm.Map.M0F38, 0xae, V | W1),
+            VBin.Fnmsub213ss => desc(asm.Pp.P66, asm.Map.M0F38, 0xaf, V | X),
+            VBin.Fnmsub213sd => desc(asm.Pp.P66, asm.Map.M0F38, 0xaf, V | X | W1),
+            VBin.Fnmsub231ps => desc(asm.Pp.P66, asm.Map.M0F38, 0xbe, V),
+            VBin.Fnmsub231pd => desc(asm.Pp.P66, asm.Map.M0F38, 0xbe, V | W1),
+            VBin.Fnmsub231ss => desc(asm.Pp.P66, asm.Map.M0F38, 0xbf, V | X),
+            VBin.Fnmsub231sd => desc(asm.Pp.P66, asm.Map.M0F38, 0xbf, V | X | W1),
+        };
+    }
+}
+
+// `op dst, src` / `vop dst, src`: one source.
+pub enum VUn {
+    Sqrtps,
+    Sqrtpd,
+    Movups,
+    Movaps,
+    Movdqu,
+    Movdqa,
+    Movq,
+    Pabsb,
+    Pabsw,
+    Pabsd,
+    Ptest,
+    Cvtdq2ps,
+    Cvtps2dq,
+    Cvttps2dq,
+    Cvtdq2pd,
+    Cvtps2pd,
+    Pmovsxbw,
+    Pmovsxbd,
+    Pmovsxbq,
+    Pmovsxwd,
+    Pmovsxwq,
+    Pmovsxdq,
+    Pmovzxbw,
+    Pmovzxbd,
+    Pmovzxbq,
+    Pmovzxwd,
+    Pmovzxwq,
+    Pmovzxdq,
+    Broadcastss,
+    Broadcastsd,
+    Pbroadcastb,
+    Pbroadcastw,
+    Pbroadcastd,
+    Pbroadcastq,
+    Cvtph2ps,
+}
+
+impl Copy for VUn {}
+
+// Every variant, in declaration order.
+pub const V_UN_ALL: [VUn; 35] = [
+    VUn.Sqrtps,
+    VUn.Sqrtpd,
+    VUn.Movups,
+    VUn.Movaps,
+    VUn.Movdqu,
+    VUn.Movdqa,
+    VUn.Movq,
+    VUn.Pabsb,
+    VUn.Pabsw,
+    VUn.Pabsd,
+    VUn.Ptest,
+    VUn.Cvtdq2ps,
+    VUn.Cvtps2dq,
+    VUn.Cvttps2dq,
+    VUn.Cvtdq2pd,
+    VUn.Cvtps2pd,
+    VUn.Pmovsxbw,
+    VUn.Pmovsxbd,
+    VUn.Pmovsxbq,
+    VUn.Pmovsxwd,
+    VUn.Pmovsxwq,
+    VUn.Pmovsxdq,
+    VUn.Pmovzxbw,
+    VUn.Pmovzxbd,
+    VUn.Pmovzxbq,
+    VUn.Pmovzxwd,
+    VUn.Pmovzxwq,
+    VUn.Pmovzxdq,
+    VUn.Broadcastss,
+    VUn.Broadcastsd,
+    VUn.Pbroadcastb,
+    VUn.Pbroadcastw,
+    VUn.Pbroadcastd,
+    VUn.Pbroadcastq,
+    VUn.Cvtph2ps,
+];
+
+impl VUn {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VUn.Sqrtps => desc(asm.Pp.N, asm.Map.M0F, 0x51, 0),
+            VUn.Sqrtpd => desc(asm.Pp.P66, asm.Map.M0F, 0x51, 0),
+            VUn.Movups => desc(asm.Pp.N, asm.Map.M0F, 0x10, 0),
+            VUn.Movaps => desc(asm.Pp.N, asm.Map.M0F, 0x28, 0),
+            VUn.Movdqu => desc(asm.Pp.F3, asm.Map.M0F, 0x6f, 0),
+            VUn.Movdqa => desc(asm.Pp.P66, asm.Map.M0F, 0x6f, 0),
+            VUn.Movq => desc(asm.Pp.F3, asm.Map.M0F, 0x7e, X),
+            VUn.Pabsb => desc(asm.Pp.P66, asm.Map.M0F38, 0x1c, 0),
+            VUn.Pabsw => desc(asm.Pp.P66, asm.Map.M0F38, 0x1d, 0),
+            VUn.Pabsd => desc(asm.Pp.P66, asm.Map.M0F38, 0x1e, 0),
+            VUn.Ptest => desc(asm.Pp.P66, asm.Map.M0F38, 0x17, 0),
+            VUn.Cvtdq2ps => desc(asm.Pp.N, asm.Map.M0F, 0x5b, 0),
+            VUn.Cvtps2dq => desc(asm.Pp.P66, asm.Map.M0F, 0x5b, 0),
+            VUn.Cvttps2dq => desc(asm.Pp.F3, asm.Map.M0F, 0x5b, 0),
+            VUn.Cvtdq2pd => desc(asm.Pp.F3, asm.Map.M0F, 0xe6, RX),
+            VUn.Cvtps2pd => desc(asm.Pp.N, asm.Map.M0F, 0x5a, RX),
+            VUn.Pmovsxbw => desc(asm.Pp.P66, asm.Map.M0F38, 0x20, RX),
+            VUn.Pmovsxbd => desc(asm.Pp.P66, asm.Map.M0F38, 0x21, RX),
+            VUn.Pmovsxbq => desc(asm.Pp.P66, asm.Map.M0F38, 0x22, RX),
+            VUn.Pmovsxwd => desc(asm.Pp.P66, asm.Map.M0F38, 0x23, RX),
+            VUn.Pmovsxwq => desc(asm.Pp.P66, asm.Map.M0F38, 0x24, RX),
+            VUn.Pmovsxdq => desc(asm.Pp.P66, asm.Map.M0F38, 0x25, RX),
+            VUn.Pmovzxbw => desc(asm.Pp.P66, asm.Map.M0F38, 0x30, RX),
+            VUn.Pmovzxbd => desc(asm.Pp.P66, asm.Map.M0F38, 0x31, RX),
+            VUn.Pmovzxbq => desc(asm.Pp.P66, asm.Map.M0F38, 0x32, RX),
+            VUn.Pmovzxwd => desc(asm.Pp.P66, asm.Map.M0F38, 0x33, RX),
+            VUn.Pmovzxwq => desc(asm.Pp.P66, asm.Map.M0F38, 0x34, RX),
+            VUn.Pmovzxdq => desc(asm.Pp.P66, asm.Map.M0F38, 0x35, RX),
+            VUn.Broadcastss => desc(asm.Pp.P66, asm.Map.M0F38, 0x18, V | RX),
+            VUn.Broadcastsd => desc(asm.Pp.P66, asm.Map.M0F38, 0x19, V | RX | Y),
+            VUn.Pbroadcastb => desc(asm.Pp.P66, asm.Map.M0F38, 0x78, V | RX),
+            VUn.Pbroadcastw => desc(asm.Pp.P66, asm.Map.M0F38, 0x79, V | RX),
+            VUn.Pbroadcastd => desc(asm.Pp.P66, asm.Map.M0F38, 0x58, V | RX),
+            VUn.Pbroadcastq => desc(asm.Pp.P66, asm.Map.M0F38, 0x59, V | RX),
+            VUn.Cvtph2ps => desc(asm.Pp.P66, asm.Map.M0F38, 0x13, V | RX),
+        };
+    }
+}
+
+// `op dst, src, imm8` / `vop dst, a, b, imm8`.
+pub enum VBinI {
+    Cmpps,
+    Cmppd,
+    Shufps,
+    Shufpd,
+    Blendps,
+    Blendpd,
+    Pblendw,
+    Palignr,
+    Insertps,
+    Roundss,
+    Roundsd,
+    Pblendd,
+    Perm2f128,
+    Perm2i128,
+    Insertf128,
+    Inserti128,
+}
+
+impl Copy for VBinI {}
+
+// Every variant, in declaration order.
+pub const V_BIN_I_ALL: [VBinI; 16] = [
+    VBinI.Cmpps,
+    VBinI.Cmppd,
+    VBinI.Shufps,
+    VBinI.Shufpd,
+    VBinI.Blendps,
+    VBinI.Blendpd,
+    VBinI.Pblendw,
+    VBinI.Palignr,
+    VBinI.Insertps,
+    VBinI.Roundss,
+    VBinI.Roundsd,
+    VBinI.Pblendd,
+    VBinI.Perm2f128,
+    VBinI.Perm2i128,
+    VBinI.Insertf128,
+    VBinI.Inserti128,
+];
+
+impl VBinI {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VBinI.Cmpps => desc(asm.Pp.N, asm.Map.M0F, 0xc2, CMP),
+            VBinI.Cmppd => desc(asm.Pp.P66, asm.Map.M0F, 0xc2, CMP),
+            VBinI.Shufps => desc(asm.Pp.N, asm.Map.M0F, 0xc6, 0),
+            VBinI.Shufpd => desc(asm.Pp.P66, asm.Map.M0F, 0xc6, 0),
+            VBinI.Blendps => desc(asm.Pp.P66, asm.Map.M0F3A, 0x0c, 0),
+            VBinI.Blendpd => desc(asm.Pp.P66, asm.Map.M0F3A, 0x0d, 0),
+            VBinI.Pblendw => desc(asm.Pp.P66, asm.Map.M0F3A, 0x0e, 0),
+            VBinI.Palignr => desc(asm.Pp.P66, asm.Map.M0F3A, 0x0f, 0),
+            VBinI.Insertps => desc(asm.Pp.P66, asm.Map.M0F3A, 0x21, X),
+            VBinI.Roundss => desc(asm.Pp.P66, asm.Map.M0F3A, 0x0a, X),
+            VBinI.Roundsd => desc(asm.Pp.P66, asm.Map.M0F3A, 0x0b, X),
+            VBinI.Pblendd => desc(asm.Pp.P66, asm.Map.M0F3A, 0x02, V),
+            VBinI.Perm2f128 => desc(asm.Pp.P66, asm.Map.M0F3A, 0x06, V | Y),
+            VBinI.Perm2i128 => desc(asm.Pp.P66, asm.Map.M0F3A, 0x46, V | Y),
+            VBinI.Insertf128 => desc(asm.Pp.P66, asm.Map.M0F3A, 0x18, V | Y | RX),
+            VBinI.Inserti128 => desc(asm.Pp.P66, asm.Map.M0F3A, 0x38, V | Y | RX),
+        };
+    }
+}
+
+// `op dst, src, imm8` / `vop dst, src, imm8`.
+pub enum VUnI {
+    Pshufd,
+    Pshuflw,
+    Pshufhw,
+    Roundps,
+    Roundpd,
+    Permq,
+    Permpd,
+    Permilps,
+    Permilpd,
+}
+
+impl Copy for VUnI {}
+
+// Every variant, in declaration order.
+pub const V_UN_I_ALL: [VUnI; 9] = [
+    VUnI.Pshufd,
+    VUnI.Pshuflw,
+    VUnI.Pshufhw,
+    VUnI.Roundps,
+    VUnI.Roundpd,
+    VUnI.Permq,
+    VUnI.Permpd,
+    VUnI.Permilps,
+    VUnI.Permilpd,
+];
+
+impl VUnI {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VUnI.Pshufd => desc(asm.Pp.P66, asm.Map.M0F, 0x70, 0),
+            VUnI.Pshuflw => desc(asm.Pp.F2, asm.Map.M0F, 0x70, 0),
+            VUnI.Pshufhw => desc(asm.Pp.F3, asm.Map.M0F, 0x70, 0),
+            VUnI.Roundps => desc(asm.Pp.P66, asm.Map.M0F3A, 0x08, 0),
+            VUnI.Roundpd => desc(asm.Pp.P66, asm.Map.M0F3A, 0x09, 0),
+            VUnI.Permq => desc(asm.Pp.P66, asm.Map.M0F3A, 0x00, V | Y | W1),
+            VUnI.Permpd => desc(asm.Pp.P66, asm.Map.M0F3A, 0x01, V | Y | W1),
+            VUnI.Permilps => desc(asm.Pp.P66, asm.Map.M0F3A, 0x04, V),
+            VUnI.Permilpd => desc(asm.Pp.P66, asm.Map.M0F3A, 0x05, V),
+        };
+    }
+}
+
+// Stores of a vector register to memory.
+pub enum VStore {
+    Movups,
+    Movaps,
+    Movdqu,
+    Movdqa,
+    Movq,
+    Movntps,
+    Movntpd,
+    Movntdq,
+}
+
+impl Copy for VStore {}
+
+// Every variant, in declaration order.
+pub const V_STORE_ALL: [VStore; 8] = [
+    VStore.Movups,
+    VStore.Movaps,
+    VStore.Movdqu,
+    VStore.Movdqa,
+    VStore.Movq,
+    VStore.Movntps,
+    VStore.Movntpd,
+    VStore.Movntdq,
+];
+
+impl VStore {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VStore.Movups => desc(asm.Pp.N, asm.Map.M0F, 0x11, 0),
+            VStore.Movaps => desc(asm.Pp.N, asm.Map.M0F, 0x29, 0),
+            VStore.Movdqu => desc(asm.Pp.F3, asm.Map.M0F, 0x7f, 0),
+            VStore.Movdqa => desc(asm.Pp.P66, asm.Map.M0F, 0x7f, 0),
+            VStore.Movq => desc(asm.Pp.P66, asm.Map.M0F, 0xd6, X),
+            VStore.Movntps => desc(asm.Pp.N, asm.Map.M0F, 0x2b, 0),
+            VStore.Movntpd => desc(asm.Pp.P66, asm.Map.M0F, 0x2b, 0),
+            VStore.Movntdq => desc(asm.Pp.P66, asm.Map.M0F, 0xe7, 0),
+        };
+    }
+}
+
+// Conversions that narrow a vector to an `xmm` result (the source may be 256 bits wide).
+pub enum VCvtN {
+    Cvtpd2dq,
+    Cvttpd2dq,
+    Cvtpd2ps,
+}
+
+impl Copy for VCvtN {}
+
+// Every variant, in declaration order.
+pub const V_CVT_N_ALL: [VCvtN; 3] = [
+    VCvtN.Cvtpd2dq,
+    VCvtN.Cvttpd2dq,
+    VCvtN.Cvtpd2ps,
+];
+
+impl VCvtN {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VCvtN.Cvtpd2dq => desc(asm.Pp.F2, asm.Map.M0F, 0xe6, 0),
+            VCvtN.Cvttpd2dq => desc(asm.Pp.P66, asm.Map.M0F, 0xe6, 0),
+            VCvtN.Cvtpd2ps => desc(asm.Pp.P66, asm.Map.M0F, 0x5a, 0),
+        };
+    }
+}
+
+// Sign-bit gathers into a general register.
+pub enum VMovMsk {
+    Movmskps,
+    Movmskpd,
+    Pmovmskb,
+}
+
+impl Copy for VMovMsk {}
+
+// Every variant, in declaration order.
+pub const V_MOV_MSK_ALL: [VMovMsk; 3] = [
+    VMovMsk.Movmskps,
+    VMovMsk.Movmskpd,
+    VMovMsk.Pmovmskb,
+];
+
+impl VMovMsk {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VMovMsk.Movmskps => desc(asm.Pp.N, asm.Map.M0F, 0x50, 0),
+            VMovMsk.Movmskpd => desc(asm.Pp.P66, asm.Map.M0F, 0x50, 0),
+            VMovMsk.Pmovmskb => desc(asm.Pp.P66, asm.Map.M0F, 0xd7, 0),
+        };
+    }
+}
+
+// Variable blends; the legacy forms take the mask in `xmm0`.
+pub enum VBlendV {
+    Blendvps,
+    Blendvpd,
+    Pblendvb,
+}
+
+impl Copy for VBlendV {}
+
+// Every variant, in declaration order.
+pub const V_BLEND_V_ALL: [VBlendV; 3] = [
+    VBlendV.Blendvps,
+    VBlendV.Blendvpd,
+    VBlendV.Pblendvb,
+];
+
+impl VBlendV {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VBlendV.Blendvps => desc(asm.Pp.P66, asm.Map.M0F38, 0x14, 0),
+            VBlendV.Blendvpd => desc(asm.Pp.P66, asm.Map.M0F38, 0x15, 0),
+            VBlendV.Pblendvb => desc(asm.Pp.P66, asm.Map.M0F38, 0x10, 0),
+        };
+    }
+}
+
+// Stores of a register to a vector or `xmm` destination with an immediate.
+pub enum VExtract {
+    Extractf128,
+    Extracti128,
+    Cvtps2ph,
+}
+
+impl Copy for VExtract {}
+
+// Every variant, in declaration order.
+pub const V_EXTRACT_ALL: [VExtract; 3] = [
+    VExtract.Extractf128,
+    VExtract.Extracti128,
+    VExtract.Cvtps2ph,
+];
+
+impl VExtract {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VExtract.Extractf128 => desc(asm.Pp.P66, asm.Map.M0F3A, 0x19, V | Y),
+            VExtract.Extracti128 => desc(asm.Pp.P66, asm.Map.M0F3A, 0x39, V | Y),
+            VExtract.Cvtps2ph => desc(asm.Pp.P66, asm.Map.M0F3A, 0x1d, V),
+        };
+    }
+}
+
+// Masked stores (`mask` in `vvvv`).
+pub enum VMaskStore {
+    Maskmovps,
+    Maskmovpd,
+    Pmaskmovd,
+    Pmaskmovq,
+}
+
+impl Copy for VMaskStore {}
+
+// Every variant, in declaration order.
+pub const V_MASK_STORE_ALL: [VMaskStore; 4] = [
+    VMaskStore.Maskmovps,
+    VMaskStore.Maskmovpd,
+    VMaskStore.Pmaskmovd,
+    VMaskStore.Pmaskmovq,
+];
+
+impl VMaskStore {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VMaskStore.Maskmovps => desc(asm.Pp.P66, asm.Map.M0F38, 0x2e, V),
+            VMaskStore.Maskmovpd => desc(asm.Pp.P66, asm.Map.M0F38, 0x2f, V),
+            VMaskStore.Pmaskmovd => desc(asm.Pp.P66, asm.Map.M0F38, 0x8e, V),
+            VMaskStore.Pmaskmovq => desc(asm.Pp.P66, asm.Map.M0F38, 0x8e, V | W1),
+        };
+    }
+}
+
+// Gathers through a vector index (VSIB). `d`/`q` name the index element width, `ps/pd/d/q` the data.
+pub enum VGather {
+    Gatherdps,
+    Gatherdpd,
+    Gatherqps,
+    Gatherqpd,
+    Pgatherdd,
+    Pgatherdq,
+    Pgatherqd,
+    Pgatherqq,
+}
+
+impl Copy for VGather {}
+
+// Every variant, in declaration order.
+pub const V_GATHER_ALL: [VGather; 8] = [
+    VGather.Gatherdps,
+    VGather.Gatherdpd,
+    VGather.Gatherqps,
+    VGather.Gatherqpd,
+    VGather.Pgatherdd,
+    VGather.Pgatherdq,
+    VGather.Pgatherqd,
+    VGather.Pgatherqq,
+];
+
+impl VGather {
+    pub fn desc(self) -> Desc {
+        return match self {
+            VGather.Gatherdps => desc(asm.Pp.P66, asm.Map.M0F38, 0x92, V),
+            VGather.Gatherdpd => desc(asm.Pp.P66, asm.Map.M0F38, 0x92, V | W1),
+            VGather.Gatherqps => desc(asm.Pp.P66, asm.Map.M0F38, 0x93, V),
+            VGather.Gatherqpd => desc(asm.Pp.P66, asm.Map.M0F38, 0x93, V | W1),
+            VGather.Pgatherdd => desc(asm.Pp.P66, asm.Map.M0F38, 0x90, V),
+            VGather.Pgatherdq => desc(asm.Pp.P66, asm.Map.M0F38, 0x90, V | W1),
+            VGather.Pgatherqd => desc(asm.Pp.P66, asm.Map.M0F38, 0x91, V),
+            VGather.Pgatherqq => desc(asm.Pp.P66, asm.Map.M0F38, 0x91, V | W1),
+        };
+    }
+}
+
+// The CPUID feature of the VEX form of an integer instruction that has a legacy SSE form: AVX
+// encodes it at 128 bits, AVX2 added the 256-bit form.
+fn int_feature(wide: bool) -> usize {
+    return if wide then F_AVX2 else asm.F_AVX;
+}
+
+impl VBin {
+    // The CPUID feature of the VEX form (`wide`: at 256 bits).
+    pub fn feature(self, wide: bool) -> usize {
+        return match self {
+            VBin.Addps | VBin.Addpd | VBin.Subps | VBin.Subpd | VBin.Mulps | VBin.Mulpd | VBin.Divps | VBin.Divpd | VBin.Minps | VBin.Minpd | VBin.Maxps | VBin.Maxpd | VBin.Andps | VBin.Andpd | VBin.Andnps | VBin.Andnpd | VBin.Orps | VBin.Orpd | VBin.Xorps | VBin.Xorpd | VBin.Unpcklps | VBin.Unpcklpd | VBin.Unpckhps | VBin.Unpckhpd | VBin.Haddps | VBin.Haddpd | VBin.Movhlps | VBin.Movlhps | VBin.Permilps | VBin.Permilpd | VBin.Maskmovps | VBin.Maskmovpd => asm.F_AVX,
+            VBin.Psllvd | VBin.Psllvq | VBin.Psrlvd | VBin.Psrlvq | VBin.Psravd | VBin.Permd | VBin.Permps | VBin.Pmaskmovd | VBin.Pmaskmovq => F_AVX2,
+            // the other VEX-only entries are the fused multiply-adds
+            _ if self.desc().has(V) => F_FMA,
+            _ => int_feature(wide),
+        };
+    }
+}
+
+impl VUn {
+    // The CPUID feature of the VEX form (`wide`: at 256 bits; `mem`: with a memory source).
+    pub fn feature(self, wide: bool, mem: bool) -> usize {
+        return match self {
+            VUn.Sqrtps | VUn.Sqrtpd | VUn.Movups | VUn.Movaps | VUn.Movdqu | VUn.Movdqa | VUn.Movq | VUn.Ptest | VUn.Cvtdq2ps | VUn.Cvtps2dq | VUn.Cvttps2dq | VUn.Cvtdq2pd | VUn.Cvtps2pd => asm.F_AVX,
+            // AVX broadcasts from memory only
+            VUn.Broadcastss | VUn.Broadcastsd if mem => asm.F_AVX,
+            VUn.Broadcastss | VUn.Broadcastsd | VUn.Pbroadcastb | VUn.Pbroadcastw | VUn.Pbroadcastd | VUn.Pbroadcastq => F_AVX2,
+            VUn.Cvtph2ps => F_F16C,
+            VUn.Pabsb | VUn.Pabsw | VUn.Pabsd | VUn.Pmovsxbw | VUn.Pmovsxbd | VUn.Pmovsxbq | VUn.Pmovsxwd | VUn.Pmovsxwq | VUn.Pmovsxdq | VUn.Pmovzxbw | VUn.Pmovzxbd | VUn.Pmovzxbq | VUn.Pmovzxwd | VUn.Pmovzxwq | VUn.Pmovzxdq => int_feature(wide),
+        };
+    }
+}
+
+impl VBinI {
+    // The CPUID feature of the VEX form (`wide`: at 256 bits).
+    pub fn feature(self, wide: bool) -> usize {
+        return match self {
+            VBinI.Cmpps | VBinI.Cmppd | VBinI.Shufps | VBinI.Shufpd | VBinI.Blendps | VBinI.Blendpd | VBinI.Insertps | VBinI.Roundss | VBinI.Roundsd | VBinI.Perm2f128 | VBinI.Insertf128 => asm.F_AVX,
+            VBinI.Pblendd | VBinI.Perm2i128 | VBinI.Inserti128 => F_AVX2,
+            VBinI.Pblendw | VBinI.Palignr => int_feature(wide),
+        };
+    }
+}
+
+impl VUnI {
+    // The CPUID feature of the VEX form (`wide`: at 256 bits).
+    pub fn feature(self, wide: bool) -> usize {
+        return match self {
+            VUnI.Roundps | VUnI.Roundpd | VUnI.Permilps | VUnI.Permilpd => asm.F_AVX,
+            VUnI.Permq | VUnI.Permpd => F_AVX2,
+            VUnI.Pshufd | VUnI.Pshuflw | VUnI.Pshufhw => int_feature(wide),
+        };
+    }
+}
+
+impl VMovMsk {
+    // The CPUID feature of the VEX form (`wide`: of a `ymm` source): `pmovmskb` (opcode D7) is the
+    // integer form, the float forms are AVX.
+    pub fn feature(self, wide: bool) -> usize {
+        return if self.desc().opc == 0xd7 then int_feature(wide) else asm.F_AVX;
+    }
+}
+
+impl VBlendV {
+    // The CPUID feature of the VEX form (`wide`: at 256 bits).
+    pub fn feature(self, wide: bool) -> usize {
+        return match self {
+            VBlendV.Blendvps | VBlendV.Blendvpd => asm.F_AVX,
+            VBlendV.Pblendvb => int_feature(wide),
+        };
+    }
+}
+
+impl VExtract {
+    pub fn feature(self) -> usize {
+        return match self {
+            VExtract.Extractf128 => asm.F_AVX,
+            VExtract.Extracti128 => F_AVX2,
+            VExtract.Cvtps2ph => F_F16C,
+        };
+    }
+}
+
+impl VMaskStore {
+    pub fn feature(self) -> usize {
+        return match self {
+            VMaskStore.Maskmovps | VMaskStore.Maskmovpd => asm.F_AVX,
+            VMaskStore.Pmaskmovd | VMaskStore.Pmaskmovq => F_AVX2,
+        };
+    }
+}
+
+// Packed shifts by an immediate: the opcode group and the `/digit` of the ModRM `reg` field.
+pub enum VShiftI {
+    Psllw,
+    Pslld,
+    Psllq,
+    Psrlw,
+    Psrld,
+    Psrlq,
+    Psraw,
+    Psrad,
+    // Byte shift of each 128-bit lane.
+    Pslldq,
+    Psrldq,
+}
+
+impl Copy for VShiftI {}
+
+pub const V_SHIFT_I_ALL: [VShiftI; 10] = [
+    VShiftI.Psllw,
+    VShiftI.Pslld,
+    VShiftI.Psllq,
+    VShiftI.Psrlw,
+    VShiftI.Psrld,
+    VShiftI.Psrlq,
+    VShiftI.Psraw,
+    VShiftI.Psrad,
+    VShiftI.Pslldq,
+    VShiftI.Psrldq,
+];
+
+impl VShiftI {
+    // The CPUID feature of the VEX form (`wide`: at 256 bits).
+    pub fn feature(self, wide: bool) -> usize {
+        return int_feature(wide);
+    }
+
+    // `(opcode, /digit)`.
+    pub fn group(self) -> (u8, u8) {
+        return match self {
+            VShiftI.Psrlw => (0x71u8, 2u8),
+            VShiftI.Psraw => (0x71u8, 4u8),
+            VShiftI.Psllw => (0x71u8, 6u8),
+            VShiftI.Psrld => (0x72u8, 2u8),
+            VShiftI.Psrad => (0x72u8, 4u8),
+            VShiftI.Pslld => (0x72u8, 6u8),
+            VShiftI.Psrlq => (0x73u8, 2u8),
+            VShiftI.Psrldq => (0x73u8, 3u8),
+            VShiftI.Psllq => (0x73u8, 6u8),
+            VShiftI.Pslldq => (0x73u8, 7u8),
+        };
+    }
+}
+
+// Extracts a lane into a general register or memory.
+pub enum PExtr {
+    Pextrb,
+    Pextrw,
+    Pextrd,
+    Pextrq,
+    Extractps,
+}
+
+impl Copy for PExtr {}
+
+pub const P_EXTR_ALL: [PExtr; 5] = [PExtr.Pextrb, PExtr.Pextrw, PExtr.Pextrd, PExtr.Pextrq, PExtr.Extractps];
+
+impl PExtr {
+    // `(opcode, W)` in map `0F 3A`.
+    pub fn code(self) -> (u8, bool) {
+        return match self {
+            PExtr.Pextrb => (0x14u8, false),
+            PExtr.Pextrw => (0x15u8, false),
+            PExtr.Pextrd => (0x16u8, false),
+            PExtr.Pextrq => (0x16u8, true),
+            PExtr.Extractps => (0x17u8, false),
+        };
+    }
+}
+
+// Inserts a lane from a general register or memory.
+pub enum PInsr {
+    Pinsrb,
+    Pinsrw,
+    Pinsrd,
+    Pinsrq,
+}
+
+impl Copy for PInsr {}
+
+pub const P_INSR_ALL: [PInsr; 4] = [PInsr.Pinsrb, PInsr.Pinsrw, PInsr.Pinsrd, PInsr.Pinsrq];
+
+impl PInsr {
+    // `(map, opcode, W)`.
+    pub fn code(self) -> (asm.Map, u8, bool) {
+        return match self {
+            PInsr.Pinsrb => (asm.Map.M0F3A, 0x20u8, false),
+            PInsr.Pinsrw => (asm.Map.M0F, 0xc4u8, false),
+            PInsr.Pinsrd => (asm.Map.M0F3A, 0x22u8, false),
+            PInsr.Pinsrq => (asm.Map.M0F3A, 0x22u8, true),
+        };
+    }
+}
+
+// Software prefetch hints (`/digit` of `0F 18`).
+pub enum Prefetch {
+    Nta,
+    T0,
+    T1,
+    T2,
+}
+
+impl Copy for Prefetch {}
+
+// The AVX compare predicates `0..8` (the only ones the legacy `cmpps` / `cmppd` encode), as the
+// immediate.
+pub const CMP_EQ: u8 = 0;
+pub const CMP_LT: u8 = 1;
+pub const CMP_LE: u8 = 2;
+pub const CMP_UNORD: u8 = 3;
+pub const CMP_NEQ: u8 = 4;
+pub const CMP_NLT: u8 = 5;
+pub const CMP_NLE: u8 = 6;
+pub const CMP_ORD: u8 = 7;
