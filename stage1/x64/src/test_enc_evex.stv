@@ -1,18 +1,16 @@
 // Tests of the EVEX and mask-register encoders against stage0's golden bytes. A case line (written
 // by stage0's ignored test `write_evex_goldens`, crates/stave-codegen-x64/tests/enc_gold_evex.rs,
 // whose head comment defines the words) has the form of the scalar cases (test_enc_scalar.stv,
-// whose operand parser and steps this player reuses): `STEPS => RESULT`. A step `try STEP` runs
-// STEP and goes on after its error, so what a rejected instruction leaves behind is compared too.
-// `golden` reads the file STAVE_X64EVEX_GOLD names (the gate tools/ci-step/be-gate/x64evex.sh
-// makes it), else the cases of `sample`; with STAVE_X64EVEX_OUT it writes a report there in the
-// scalar gate's format.
+// whose player `sc.play` replays them with the steps of `EvexSteps` added): `STEPS => RESULT`. A
+// step `try STEP` runs STEP and goes on after its error, so what a rejected instruction leaves
+// behind is compared too. `golden` reads the file STAVE_X64EVEX_GOLD names (the gate
+// tools/ci-step/be-gate/x64evex.sh makes it), else the cases of `sample`; with STAVE_X64EVEX_OUT
+// it writes a report there in the scalar gate's format.
 import asm;
 import evex;
 import ir.bytes;
 import ir.features;
 import std.debug;
-import std.env;
-import std.io;
 import std.mem;
 import std.vec;
 import test_enc_scalar as sc;
@@ -148,8 +146,38 @@ fn erm(p: &mut sc.Parse, i: usize) -> evex.ERm {
     return evex.ERm.R(byte(p, i));
 }
 
-// One step of a case on `a`: the EVEX and mask-register words, else a scalar step.
-fn step(a: &mut asm.Asm, p: &mut sc.Parse) -> Result<(), asm.EncError> {
+// The EVEX and mask-register steps of a case, for the scalar player (`sc.play`).
+struct EvexSteps {}
+
+impl sc.Steps for EvexSteps {
+    fn step(&self, a: &mut asm.Asm, p: &mut sc.Parse) -> Option<Result<(), asm.EncError>> {
+        return step(a, p);
+    }
+}
+
+// One EVEX or mask-register step of a case on `a`, or `try STEP` (STEP, its error dropped);
+// `Option.None` for a step that is none of them.
+fn step(a: &mut asm.Asm, p: &mut sc.Parse) -> Option<Result<(), asm.EncError>> {
+    if p.is(0, "try") {
+        let s = p.s;
+        let n = p.toks.len();
+        if n < 2 {
+            p.bad = true;
+            return Option.Some(Result.Ok(()));
+        }
+        let (lo, hi) = (p.tok(1).a, p.tok(n - 1).b);
+        sc.split(s, lo, hi, 32, &mut p.toks);
+        match word(a, p) {
+            Option.Some(_) => {}
+            Option.None => { p.bad = true; }
+        }
+        return Option.Some(Result.Ok(()));
+    }
+    return word(a, p);
+}
+
+// One EVEX or mask-register step; `Option.None` for a step that is none of them.
+fn word(a: &mut asm.Asm, p: &mut sc.Parse) -> Option<Result<(), asm.EncError>> {
     if p.is(0, "evex") {
         arity(p, 9);
         let mut e = evex.Ev.new(eop(p, 1), vl(p, 2), byte(p, 3), byte(p, 4), erm(p, 5)).mask(kreg(p, 6), zero(p, 7));
@@ -157,30 +185,31 @@ fn step(a: &mut asm.Asm, p: &mut sc.Parse) -> Result<(), asm.EncError> {
             Option.Some(i) => { e = e.imm(i); }
             Option.None => {}
         }
-        return a.evex(e);
+        return Option.Some(a.evex(e));
     }
     if p.is(0, "evex_shift_i") {
         arity(p, 8);
-        return a.evex_shift_i(shift(p, 1), vl(p, 2), byte(p, 3), erm(p, 4), byte(p, 5), kreg(p, 6), zero(p, 7));
+        return Option.Some(a.evex_shift_i(shift(p, 1), vl(p, 2), byte(p, 3), erm(p, 4), byte(p, 5), kreg(p, 6), zero(p, 7)));
     }
     if p.is(0, "evex_vsib") {
         arity(p, 9);
-        return a.evex_vsib(vsib(p, 1), vl(p, 2), p.xmm(3), p.gpr(4), p.xmm(5), scale(p, 6), disp(p, 7), kreg(p, 8));
+        return Option.Some(a.evex_vsib(vsib(p, 1), vl(p, 2), p.xmm(3), p.gpr(4), p.xmm(5), scale(p, 6), disp(p, 7), kreg(p, 8)));
     }
     if p.is(0, "kmov_km") {
         arity(p, 4);
-        return a.kmov_km(ksize(p, 1), kreg(p, 2), p.mem(3));
+        return Option.Some(a.kmov_km(ksize(p, 1), kreg(p, 2), p.mem(3)));
     }
     if p.is(0, "kmov_mk") {
         arity(p, 4);
-        return a.kmov_mk(ksize(p, 1), p.mem(2), kreg(p, 3));
+        return Option.Some(a.kmov_mk(ksize(p, 1), p.mem(2), kreg(p, 3)));
     }
-    return k_step(a, p);
+    if k_step(a, p) { return Option.Some(Result.Ok(())); }
+    return Option.None;
 }
 
 // The steps that cannot fail (the mask-register instructions, the helpers as one raw byte, as in
-// enc_gold_evex.rs), else a scalar step.
-fn k_step(a: &mut asm.Asm, p: &mut sc.Parse) -> Result<(), asm.EncError> {
+// enc_gold_evex.rs); false for a step that is none of them.
+fn k_step(a: &mut asm.Asm, p: &mut sc.Parse) -> bool {
     if p.is(0, "kmov_kk") {
         arity(p, 4);
         a.kmov_kk(ksize(p, 1), kreg(p, 2), kreg(p, 3));
@@ -222,184 +251,15 @@ fn k_step(a: &mut asm.Asm, p: &mut sc.Parse) -> Result<(), asm.EncError> {
         };
         a.raw(&[n]);
     } else {
-        return sc.step(a, p);
+        return false;
     }
-    return Result.Ok(());
-}
-
-// ---- the replay ----
-
-// Replays the case steps s[a..b] and appends its result text to out.
-fn run_case(s: &[u8], a: usize, b: usize, out: &mut vec.Vec<u8>) {
-    let mut other = asm.Asm.new();
-    let mut p = sc.Parse.{ s: s, toks: vec.Vec::<sc.Span>.new(), parts: vec.Vec::<sc.Span>.new(), labels: vec.Vec::<asm.Label>.new(), foreign: vec.Vec::<asm.Label>.new(), bad: false };
-    for _k in 0..64u32 {
-        let l = other.new_label();
-        p.foreign.push(l);
-    }
-    let mut steps = vec.Vec::<sc.Span>.new();
-    sc.split(s, a, b, 0, &mut steps);
-    let mut asmb = asm.Asm.new();
-    for k in 0..steps.len() {
-        let st = steps.as_slice()[k];
-        sc.split(s, st.a, st.b, 32, &mut p.toks);
-        let tried = p.is(0, "try") && p.toks.len() > 1;
-        if tried { sc.split(s, p.tok(1).a, st.b, 32, &mut p.toks); }
-        let r = step(&mut asmb, &mut p);
-        if p.bad {
-            bytes.push_str(out, "?malformed step");
-            return;
-        }
-        match r {
-            Result.Ok(_) => {}
-            Result.Err(e) => {
-                if !tried {
-                    out.push(33);
-                    asm.push_error(out, &e);
-                    return;
-                }
-            }
-        }
-    }
-    push_result(asmb, out);
-}
-
-// The result text of a replayed case: `!` and the error of `finish`, else the code in hex (`-`
-// when empty), its relocations, line rows, and features.
-fn push_result(a: asm.Asm, out: &mut vec.Vec<u8>) {
-    let feats = a.features();
-    match a.finish() {
-        Result.Err(e) => {
-            out.push(33);
-            asm.push_error(out, &e);
-        }
-        Result.Ok(fc) => {
-            let code = fc.code.as_slice();
-            if code.len() == 0 { out.push(45); }
-            for i in 0..code.len() {
-                bytes.push_hex(out, code[i] as u64, 2);
-            }
-            let rs = fc.relocs.as_slice();
-            for i in 0..rs.len() {
-                let r = rs[i];
-                bytes.push_str(out, " r:");
-                bytes.push_u32(out, r.offset);
-                let kind = match r.kind {
-                    asm.RelocKind.X86Pc32 => ":pc32:",
-                    asm.RelocKind.Abs64 => ":abs64:",
-                };
-                bytes.push_str(out, kind);
-                bytes.push_u32(out, r.sym);
-                out.push(58);
-                asm.push_i64(out, r.addend);
-            }
-            let ls = fc.lines.as_slice();
-            for i in 0..ls.len() {
-                let l = ls[i];
-                bytes.push_str(out, " l:");
-                bytes.push_u32(out, l.offset);
-                out.push(58);
-                bytes.push_u32(out, l.file);
-                out.push(58);
-                bytes.push_u32(out, l.line);
-                out.push(58);
-                bytes.push_u32(out, l.column);
-            }
-            if feats != 0 {
-                bytes.push_str(out, " f:");
-                sc.push_hex_min(out, feats);
-            }
-        }
-    }
-}
-
-// Compares every case line of text; returns (compared, equal) and appends the report: the count
-// line, a line `fn KEY N M` per encoder, `diff CASE` / `got RESULT` per difference.
-fn compare(text: &[u8], report: &mut vec.Vec<u8>) -> (u32, u32) {
-    let mut diffs = vec.Vec::<u8>.new();
-    let mut tally = sc.Tally.{ names: vec.Vec::<u8>.new(), ends: vec.Vec::<usize>.new(), n: vec.Vec::<u32>.new(), eq: vec.Vec::<u32>.new() };
-    let mut got = vec.Vec::<u8>.new();
-    let mut key = vec.Vec::<u8>.new();
-    let mut n: u32 = 0;
-    let mut same: u32 = 0;
-    let mut at: usize = 0;
-    while at < text.len() {
-        let e = match (&text[at..text.len()]).find(10) {
-            Option.Some(k) => at + k,
-            Option.None => text.len(),
-        };
-        let line = &text[at..e];
-        at = e + 1;
-        if line.len() == 0 { continue; }
-        // the ` => ` that ends the steps; none is a case without a result
-        let mut m: usize = 0;
-        while m + 4 <= line.len() && !(&line[m..m + 4]).eq(mem.str_bytes(" => ")) {
-            m = m + 1;
-        }
-        got.clear();
-        let has = m + 4 <= line.len();
-        if has { run_case(line, 0, m, &mut got); }
-        let ok = has && got.as_slice().eq(&line[m + 4..line.len()]);
-        n = n + 1;
-        if ok {
-            same = same + 1;
-        } else {
-            bytes.push_str(&mut diffs, "diff ");
-            diffs.extend_from_slice(line);
-            bytes.push_str(&mut diffs, "\ngot ");
-            diffs.extend_from_slice(got.as_slice());
-            diffs.push(10);
-        }
-        sc.case_key(line, 0, if has then m else line.len(), &mut key);
-        tally.add(key.as_slice(), ok);
-    }
-    bytes.push_str(report, "compared ");
-    bytes.push_u32(report, n);
-    bytes.push_str(report, " equal ");
-    bytes.push_u32(report, same);
-    report.push(10);
-    let mut k0: usize = 0;
-    for i in 0..tally.ends.len() {
-        let e = tally.ends.as_slice()[i];
-        bytes.push_str(report, "fn ");
-        report.extend_from_slice(&tally.names.as_slice()[k0..e]);
-        report.push(32);
-        bytes.push_u32(report, tally.n.as_slice()[i]);
-        report.push(32);
-        bytes.push_u32(report, tally.eq.as_slice()[i]);
-        report.push(10);
-        k0 = e;
-    }
-    report.extend_from_slice(diffs.as_slice());
-    return (n, same);
+    return true;
 }
 
 test fn golden() {
-    let mut report = vec.Vec::<u8>.new();
-    let mut text = vec.Vec::<u8>.new();
-    match env.var("STAVE_X64EVEX_GOLD") {
-        Option.Some(path) => {
-            match io.read_file(path.as_str()) {
-                Result.Ok(t) => { text = t; }
-                Result.Err(_) => { debug.assert(false, "STAVE_X64EVEX_GOLD names no readable file"); }
-            }
-        }
-        Option.None => { sample(&mut text); }
-    }
-    let (n, same) = compare(text.as_slice(), &mut report);
-    match env.var("STAVE_X64EVEX_OUT") {
-        Option.Some(path) => {
-            match io.write_file(path.as_str(), report.as_slice()) {
-                Result.Ok(_) => {}
-                Result.Err(_) => { debug.assert(false, "cannot write STAVE_X64EVEX_OUT"); }
-            }
-        }
-        Option.None => {}
-    }
-    if n != same {
-        let _ = io.write_all(1, report.as_slice());
-    }
-    debug.assert(n > 0 && n == same, "encodings differ from stage0's");
+    let mut t = vec.Vec::<u8>.new();
+    sample(&mut t);
+    sc.play(&EvexSteps.{}, "STAVE_X64EVEX_GOLD", "STAVE_X64EVEX_OUT", t);
 }
 
 // ---- what the golden format cannot show ----
