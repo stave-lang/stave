@@ -1,0 +1,580 @@
+// Tests of monomorphization and the job driver (`mono`, `lw_jobs`): the root set and its
+// order, static and large-const discovery (`cells`), instance and glue deduplication, the
+// instantiation depth limit, signature substitution, feature screening, target build kinds
+// (`built_on`, passable vector width), IR fn paths and name tokens, `any_requires`, job kind
+// dispatch and FIFO request lookup, and the canonical printed job order (`job_order`).
+import bkinds;
+import captures;
+import decls;
+import dump;
+import kinds;
+import lw;
+import lw_job_st;
+import lw_known;
+import mb;
+import mir;
+import mono;
+import sigs;
+import stmts;
+import tc_rows;
+import tc_traits;
+import test_kit;
+import typeck;
+import ir.bytes;
+import ir.model;
+import ir.types;
+import prims.col;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+struct Env {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    m: mir.Mir,
+    kn: lw_known.Known,
+    lo: lw.Lower,
+    x86: bool,
+    target: u32,
+    base: u64,
+}
+
+fn build_env(o: test_kit.Out, x86: bool, target_name: &str) -> Env {
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let base = sigs.baseline(mem.str_bytes(target_name));
+    let target = bytes.target_row(mem.str_bytes(target_name));
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let m = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, x86, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    return Env.{ o: o, sg: sg, tc: tc, st: st, cp: cp, m: m, kn: kn, lo: lo, x86: x86, target: target, base: base };
+}
+
+fn single_env(src: &str) -> Env {
+    return build_env(test_kit.single(src), true, "x86_64-linux-v2");
+}
+
+fn mk_in(e: &Env) -> lw.In from e {
+    return lw.In.{
+        tree: &e.o.tree,
+        t: &e.o.toks,
+        mate: e.o.cut.mate.as_slice(),
+        cut: &e.o.cut,
+        set: &e.o.set,
+        file: e.o.cut.file.as_slice(),
+        fl: &e.o.fl,
+        md: &e.o.md,
+        ds: &e.o.ds,
+        nm: &e.o.nm,
+        sg: &e.sg,
+        nty: e.tc.nty.as_slice(),
+        loc: e.tc.loc.as_slice(),
+        fx: &e.tc.fx,
+        st: &e.st,
+        cp: &e.cp,
+        mr: &e.m,
+        kn: &e.kn,
+        x86: e.x86,
+        target: e.target,
+        base: e.base,
+    };
+}
+
+fn path_of(lo: &mut lw.Lower, x: &lw.In, d: u32) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    lo.fn_path(x, &mut out, d);
+    return out;
+}
+
+fn find_fn(e: &mut Env, want: &str) -> u32 {
+    let mut res = NONE;
+    let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+    for d in 0..e.o.ds.decls() {
+        let k = e.o.ds.kind.as_slice()[d];
+        if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+        let p = path_of(&mut e.lo, &x, d as% u32);
+        if p.as_slice().eq(mem.str_bytes(want)) {
+            res = d as% u32;
+            break;
+        }
+    }
+    return res;
+}
+
+test fn roots_user_and_fixed_order() {
+    let mut k = test_kit.kit();
+    let p_main = k.package("main", false, true, false);
+    let p_rt = k.package("runtime", true, false, false);
+    let p_std = k.package("std", true, false, false);
+    k.dep(p_main, "runtime", p_rt);
+    k.dep(p_main, "std", p_std);
+    k.file(p_main, "main", "import std.myalloc;\nallocator std.myalloc;\nstruct S { x: u32 }\nimpl S {\n    pub fn m(&self) -> u32 { return self.x; }\n}\nstruct G<T> { v: T }\nimpl<T> G<T> {\n    pub fn gm(&self) -> u32 { return 1; }\n}\nfn helper() -> u32 { return 1; }\nfn gen<T>(x: T) -> T { return x; }\ntest fn skipped_test() {}\nunsafe(\"import\") extern \"C\" { fn imp(x: i32) -> i32; }\nextern \"C\" fn exp(x: i32) -> i32 { return x; }\nfn disp_base(x: u32) -> u32 { return x; }\ndispatch fn disp(x: u32) -> u32 { _ => disp_base, }\nfn main() { let _ = helper(); }\n");
+    k.file(p_rt, "panic", "pub fn unused_rt() {}\npub fn trap() {}\npub fn trap_msg() {}\npub fn on_signal() {}\n");
+    k.file(p_rt, "start", "pub fn entry() {}\npub fn other_start() {}\n");
+    k.file(p_std, "core", "pub enum Option<T> { Some(T), None }\npub trait Copy {}\n");
+    k.file(p_std, "myalloc", "pub fn alloc() {}\npub fn free() {}\npub fn realloc() {}\npub fn helper_alloc() {}\nextern \"C\" fn builtin_exp() {}\n");
+    let mut e = build_env(k.run(), true, "x86_64-linux-v2");
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        e.lo.roots(&x);
+        // 5 user non-generic roots first (ascending decl), then 8 fixed entries (ascending decl)
+        debug.assert(e.lo.jobs.len() == 13, "5 user roots + 8 fixed roots");
+        for j in 0..4usize {
+            debug.assert(e.lo.jobs.decl.as_slice()[j] < e.lo.jobs.decl.as_slice()[j + 1], "user roots in ascending decl order");
+        }
+        for j in 5..12usize {
+            debug.assert(e.lo.jobs.decl.as_slice()[j] < e.lo.jobs.decl.as_slice()[j + 1], "fixed roots in ascending decl order");
+        }
+        let user_want = ["main.S.m", "main.helper", "main.exp", "main.disp_base", "main.main"];
+        let fixed_want = ["runtime.panic.trap", "runtime.panic.trap_msg", "runtime.panic.on_signal", "runtime.start.entry", "std.myalloc.alloc", "std.myalloc.free", "std.myalloc.realloc", "std.myalloc.builtin_exp"];
+        for j in 0..13usize {
+            debug.assert(e.lo.jobs.parent.as_slice()[j] == NONE, "every root has no parent");
+            let d = e.lo.jobs.decl.as_slice()[j];
+            let p = path_of(&mut e.lo, &x, d);
+            let mut hit = false;
+            if j < 5 {
+                for wi in 0..user_want.len() {
+                    if p.as_slice().eq(mem.str_bytes(user_want[wi])) { hit = true; }
+                }
+            } else {
+                for wi in 0..fixed_want.len() {
+                    if p.as_slice().eq(mem.str_bytes(fixed_want[wi])) { hit = true; }
+                }
+            }
+            debug.assert(hit, "each root belongs to its expected partition");
+        }
+    }
+}
+
+test fn roots_skip_error_bodies() {
+    let mut e = single_env("fn bad() -> u32 { return true; }\nfn ok() -> u32 { return 1; }\nfn main() {}\n");
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        e.lo.roots(&x);
+        debug.assert(e.lo.jobs.len() == 2, "only ok and main are roots");
+        let d0 = e.lo.jobs.decl.as_slice()[0];
+        let d1 = e.lo.jobs.decl.as_slice()[1];
+        let p0 = path_of(&mut e.lo, &x, d0);
+        let p1 = path_of(&mut e.lo, &x, d1);
+        debug.assert(p0.as_slice().eq(mem.str_bytes("main.ok")) && p1.as_slice().eq(mem.str_bytes("main.main")), "error body skipped");
+    }
+}
+
+test fn statics_and_const_cell_threshold() {
+    let src = "static S0: u32 = 1;\nconst SMALL: [u8; 64] = [0u8; 64];\nconst BIG: [u8; 65] = [0u8; 65];\nconst PAIRS: [(u32, u32); 40] = [(0u32, 0u32); 40];\nconst NEST_OK: [[u8; 8]; 8] = [[0u8; 8]; 8];\nconst NEST_BIG: [[u8; 9]; 9] = [[0u8; 9]; 9];\nconst EMPTY: [u64; 0] = [];\nconst EMPTY_NEST: [[u8; 0]; 100] = [[]; 100];\nstatic S1: &str = \"hi\";\nfn main() {}\n";
+    let mut e = single_env(src);
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        e.lo.static_list(&x);
+        debug.assert(e.lo.statics() == 5, "two statics and three >64-cell consts");
+        let want = ["S0", "BIG", "PAIRS", "NEST_BIG", "S1"];
+        for i in 0..5usize {
+            let d = e.lo.st_decl.as_slice()[i];
+            if i > 0 { debug.assert(e.lo.st_decl.as_slice()[i - 1] < d, "statics in ascending decl order"); }
+            let nm = e.o.nm.tab.text(e.o.ds.name.as_slice()[d as usize] as usize);
+            let mut hit = false;
+            for wi in 0..want.len() {
+                if nm.eq(mem.str_bytes(want[wi])) { hit = true; }
+            }
+            debug.assert(hit, "only statics and >64-cell consts included");
+            debug.assert(e.lo.static_of(d) == i as% u32, "reverse index matches");
+        }
+    }
+}
+
+test fn job_of_inst_dedup_and_depth_limit() {
+    let mut e = single_env("fn id<T>(x: T) -> T { return x; }\nfn other<T>(x: T) -> T { return x; }\nfn main() {}\n");
+    let d_id = find_fn(&mut e, "main.id");
+    let d_other = find_fn(&mut e, "main.other");
+    let d_main = find_fn(&mut e, "main.main");
+    debug.assert(d_id != NONE && d_other != NONE && d_main != NONE, "found decls");
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        let none = vec.Vec::<u32>.new();
+        e.lo.job = NONE;
+        let root = e.lo.job_of_inst(&x, d_main, none.as_slice());
+        e.lo.job = root;
+        let c1 = [types.GA_VALUE, 0u32, 1u32];
+        let c2 = [types.GA_VALUE, 0u32, 2u32];
+        let j1 = e.lo.job_of_inst(&x, d_id, &c1);
+        let j2 = e.lo.job_of_inst(&x, d_id, &c2);
+        let j1_again = e.lo.job_of_inst(&x, d_id, &c1);
+        let jo = e.lo.job_of_inst(&x, d_other, &c1);
+        debug.assert(j1 == 1 && j2 == 2 && j1_again == j1 && jo == 3, "dedup by (decl, args), distinct const args and decls");
+        debug.assert(e.lo.jobs.parent.as_slice()[j1 as usize] == root, "first asker is parent");
+        // build a chain of 256 instances of d_id (with d_other interleaved: does not count for d_id)
+        let mut cur = j1;
+        e.lo.job = cur;
+        let mid = e.lo.job_of_inst(&x, d_other, &c2);
+        cur = mid;
+        let mut step: u32 = 3;
+        while step <= 257 {
+            e.lo.job = cur;
+            let a = [types.GA_VALUE, 0u32, step];
+            let nxt = e.lo.job_of_inst(&x, d_id, &a);
+            debug.assert(nxt != NONE && e.lo.state == lw.S_OK, "depth <= 256 allowed");
+            cur = nxt;
+            step = step + 1;
+        }
+        // chain now has 256 instances of d_id (j1 + 255 more): 257th triggers internal error
+        e.lo.job = cur;
+        let over = [types.GA_VALUE, 0u32, 999u32];
+        let fail = e.lo.job_of_inst(&x, d_id, &over);
+        debug.assert(fail == NONE && e.lo.state == lw.S_INTERNAL, "257th instance of one decl hits depth limit");
+        debug.assert(test_kit.has(e.lo.err_msg.as_slice(), "main.id"), "depth error names the fn path");
+    }
+}
+
+test fn job_of_glue_dedup() {
+    let mut e = single_env("fn main() {}\n");
+    let t_u32 = e.lo.t_u32();
+    let t_bool = e.lo.t_bool();
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        e.lo.job = 7;
+        let g0 = e.lo.job_of_glue(&x, t_u32);
+        e.lo.job = 9;
+        let g0_dup = e.lo.job_of_glue(&x, t_u32);
+        let g1 = e.lo.job_of_glue(&x, t_bool);
+        debug.assert(g0 == 0 && g0_dup == 0 && g1 == 1 && e.lo.jobs.len() == 2, "one glue job per type");
+        debug.assert(e.lo.jobs.kind.as_slice()[0] == lw_job_st.J_GLUE && e.lo.jobs.decl.as_slice()[0] == NONE && e.lo.jobs.ty.as_slice()[0] == t_u32, "glue job fields");
+        debug.assert(e.lo.jobs.parent.as_slice()[0] == 7 && e.lo.jobs.parent.as_slice()[1] == 9, "first asker is parent");
+    }
+}
+
+test fn inst_sig_substitutes_and_rejects_non_fn() {
+    let mut e = single_env("struct S { a: u32 }\nfn pair<T, const N: usize>(x: T, a: [T; N]) -> (T, [T; N]) { return (x, a); }\nfn main() {}\n");
+    let d_pair = find_fn(&mut e, "main.pair");
+    let t_u32 = e.lo.t_u32();
+    e.lo.tab.begin();
+    e.lo.tab.push_garg(types.GA_VALUE, 0, 4);
+    let arr = e.lo.tab.intern(types.TK_ARRAY, t_u32, 0);
+    e.lo.tab.begin();
+    e.lo.tab.push(t_u32);
+    e.lo.tab.push(arr);
+    let tup = e.lo.tab.intern(types.TK_TUPLE, 0, 0);
+    let mut d_struct = NONE;
+    for d in 0..e.o.ds.decls() {
+        if e.o.ds.kind.as_slice()[d] == decls.DK_STRUCT {
+            d_struct = d as% u32;
+            break;
+        }
+    }
+    debug.assert(d_pair != NONE && d_struct != NONE, "decls found");
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        let args = [types.GA_TYPE, t_u32, 0u32, types.GA_VALUE, 0u32, 4u32];
+        let ret = e.lo.inst_sig(&x, d_pair, &args);
+        debug.assert(e.lo.sig.len() == 2 && e.lo.sig.as_slice()[0] == t_u32 && e.lo.sig.as_slice()[1] == arr && ret == tup, "substituted params and return");
+        let none = vec.Vec::<u32>.new();
+        debug.assert(e.lo.inst_sig(&x, d_struct, none.as_slice()) == NONE && e.lo.sig.len() == 0, "struct decl rejected");
+        debug.assert(e.lo.inst_sig(&x, NONE, none.as_slice()) == NONE && e.lo.sig.len() == 0, "NONE decl rejected");
+    }
+}
+
+test fn features_declared_and_simd_screen() {
+    // 1. scalar program: declared feats returned, generic scalar instance and scalar glue allowed
+    let mut e1 = single_env("fn fast(x: u32) -> u32 needs(avx2) { return x + 1; }\nfn id<T>(x: T) -> T { return x; }\nfn main() {}\n");
+    let d_fast = find_fn(&mut e1, "main.fast");
+    let d_id1 = find_fn(&mut e1, "main.id");
+    let t_u32_1 = e1.lo.t_u32();
+    {
+        let x = lw.In.{ tree: &e1.o.tree, t: &e1.o.toks, mate: e1.o.cut.mate.as_slice(), cut: &e1.o.cut, set: &e1.o.set, file: e1.o.cut.file.as_slice(), fl: &e1.o.fl, md: &e1.o.md, ds: &e1.o.ds, nm: &e1.o.nm, sg: &e1.sg, nty: e1.tc.nty.as_slice(), loc: e1.tc.loc.as_slice(), fx: &e1.tc.fx, st: &e1.st, cp: &e1.cp, mr: &e1.m, kn: &e1.kn, x86: e1.x86, target: e1.target, base: e1.base };
+        let none = vec.Vec::<u32>.new();
+        let jf = e1.lo.inst_job(d_fast, none.as_slice(), NONE);
+        let ff = e1.lo.features(&x, jf as usize);
+        debug.assert(e1.lo.going() && ff == e1.sg.feats.as_slice()[d_fast as usize] && ff != 0, "non-generic fn gets its declared features");
+        let a_u32 = [types.GA_TYPE, t_u32_1, 0u32];
+        let jid = e1.lo.inst_job(d_id1, &a_u32, NONE);
+        let fid = e1.lo.features(&x, jid as usize);
+        debug.assert(e1.lo.going() && fid == 0, "scalar generic instance in scalar program is not refused");
+        let jg = e1.lo.glue_job(t_u32_1, NONE);
+        let fg = e1.lo.features(&x, jg as usize);
+        debug.assert(e1.lo.going() && fg == 0, "scalar glue is not refused");
+    }
+    // 2. generic instance with transitive SIMD struct arg and SIMD glue are refused as inst-features
+    let mut e2 = single_env("struct V { a: f32x4 }\nstruct W { v: V }\nfn id<T>(x: T) -> T { return x; }\nfn main() {\n    let w = W.{ v: V.{ a: f32x4.splat(1.0) } };\n    let _ = id::<W>(w);\n}\n");
+    let d_id2 = find_fn(&mut e2, "main.id");
+    let mut t_w = NONE;
+    for d in 0..e2.o.ds.decls() {
+        if e2.o.ds.kind.as_slice()[d] == decls.DK_STRUCT && e2.o.nm.tab.text(e2.o.ds.name.as_slice()[d] as usize).eq(mem.str_bytes("W")) {
+            e2.lo.tab.begin();
+            t_w = e2.lo.tab.intern(types.TK_ADT, d as% u32, 0);
+            break;
+        }
+    }
+    debug.assert(d_id2 != NONE && t_w != NONE, "found id and W");
+    {
+        let x = lw.In.{ tree: &e2.o.tree, t: &e2.o.toks, mate: e2.o.cut.mate.as_slice(), cut: &e2.o.cut, set: &e2.o.set, file: e2.o.cut.file.as_slice(), fl: &e2.o.fl, md: &e2.o.md, ds: &e2.o.ds, nm: &e2.o.nm, sg: &e2.sg, nty: e2.tc.nty.as_slice(), loc: e2.tc.loc.as_slice(), fx: &e2.tc.fx, st: &e2.st, cp: &e2.cp, mr: &e2.m, kn: &e2.kn, x86: e2.x86, target: e2.target, base: e2.base };
+        let a_w = [types.GA_TYPE, t_w, 0u32];
+        let jw = e2.lo.inst_job(d_id2, &a_w, NONE);
+        e2.lo.state = lw.S_OK;
+        let _ = e2.lo.features(&x, jw as usize);
+        debug.assert(e2.lo.state == lw.S_PARTIAL && e2.lo.why == lw.U_INST_FEATURES, "transitive SIMD type arg refused");
+        let jgw = e2.lo.glue_job(t_w, NONE);
+        e2.lo.state = lw.S_OK;
+        let _ = e2.lo.features(&x, jgw as usize);
+        debug.assert(e2.lo.state == lw.S_PARTIAL && e2.lo.why == lw.U_INST_FEATURES, "transitive SIMD glue refused");
+    }
+    // 3. generic fn holding SIMD inside its own body refuses any generic instance of the program
+    let mut e3 = single_env("fn pairv<T>(x: T) -> (T, f32x4) { return (x, f32x4.splat(1.0)); }\nfn main() { let _ = pairv::<u32>(1u32); }\n");
+    let d_pv = find_fn(&mut e3, "main.pairv");
+    let t_u32_3 = e3.lo.t_u32();
+    {
+        let x = lw.In.{ tree: &e3.o.tree, t: &e3.o.toks, mate: e3.o.cut.mate.as_slice(), cut: &e3.o.cut, set: &e3.o.set, file: e3.o.cut.file.as_slice(), fl: &e3.o.fl, md: &e3.o.md, ds: &e3.o.ds, nm: &e3.o.nm, sg: &e3.sg, nty: e3.tc.nty.as_slice(), loc: e3.tc.loc.as_slice(), fx: &e3.tc.fx, st: &e3.st, cp: &e3.cp, mr: &e3.m, kn: &e3.kn, x86: e3.x86, target: e3.target, base: e3.base };
+        let a = [types.GA_TYPE, t_u32_3, 0u32];
+        let jp = e3.lo.inst_job(d_pv, &a, NONE);
+        let _ = e3.lo.features(&x, jp as usize);
+        debug.assert(e3.lo.state == lw.S_PARTIAL && e3.lo.why == lw.U_INST_FEATURES, "generic body holding SIMD refused");
+    }
+}
+
+test fn build_kind_arches_and_vector_widths() {
+    let src = "fn plain(x: u32) -> u32 { return x; }\nfn x86_fn(x: u32) -> u32 needs(avx2) { return x; }\nfn x86_wide(v: f32x8) -> f32x8 needs(avx2) { return v; }\nfn a64_scalar(x: u32) -> u32 needs(neon) { return x; }\nfn a64_v128(v: f32x4) -> f32x4 needs(neon) { return v; }\nfn a64_v256(v: f32x8) -> f32x8 needs(neon) { return v; }\nfn a64_p256(v: f32x8) -> u32 needs(neon) { return 0; }\nfn a64_v512(v: f32x16) -> f32x16 needs(neon) { return v; }\nfn gpu_fn(x: u32) -> u32 needs(cuda) { return x; }\nunsafe(\"import\") extern \"C\" { fn c_imp(x: u32) -> u32; }\nfn main() {}\n";
+    // x86-64-v2 (baseline 128-bit)
+    let mut e2 = build_env(test_kit.single(src), true, "x86_64-linux-v2");
+    let d_plain = find_fn(&mut e2, "main.plain");
+    let d_x86 = find_fn(&mut e2, "main.x86_fn");
+    let d_a64_s = find_fn(&mut e2, "main.a64_scalar");
+    let d_a64_128 = find_fn(&mut e2, "main.a64_v128");
+    let d_a64_256 = find_fn(&mut e2, "main.a64_v256");
+    let d_a64_p256 = find_fn(&mut e2, "main.a64_p256");
+    let d_gpu = find_fn(&mut e2, "main.gpu_fn");
+    let d_imp = find_fn(&mut e2, "main.c_imp");
+    debug.assert(d_imp != NONE, "found extern import");
+    {
+        let x = lw.In.{ tree: &e2.o.tree, t: &e2.o.toks, mate: e2.o.cut.mate.as_slice(), cut: &e2.o.cut, set: &e2.o.set, file: e2.o.cut.file.as_slice(), fl: &e2.o.fl, md: &e2.o.md, ds: &e2.o.ds, nm: &e2.o.nm, sg: &e2.sg, nty: e2.tc.nty.as_slice(), loc: e2.tc.loc.as_slice(), fx: &e2.tc.fx, st: &e2.st, cp: &e2.cp, mr: &e2.m, kn: &e2.kn, x86: e2.x86, target: e2.target, base: e2.base };
+        debug.assert(e2.lo.build_kind(&x, d_plain) == mono.BUILT, "no needs is built");
+        debug.assert(e2.lo.build_kind(&x, d_x86) == mono.BUILT, "avx2 is built on x86");
+        debug.assert(e2.lo.build_kind(&x, d_gpu) == mono.BUILT, "cuda is owned by every arch");
+        debug.assert(e2.lo.build_kind(&x, d_a64_s) == mono.UNBUILT_TRAP, "neon scalar is unbuilt trap on x86-v2");
+        debug.assert(e2.lo.build_kind(&x, d_a64_128) == mono.UNBUILT_TRAP, "128-bit vector is passable on x86-v2");
+        debug.assert(e2.lo.build_kind(&x, d_a64_256) == mono.UNBUILT_DECLARED, "256-bit vector is not passable on x86-v2");
+        debug.assert(e2.lo.build_kind(&x, d_a64_p256) == mono.UNBUILT_DECLARED, "param-only 256-bit vector is not passable on x86-v2");
+        debug.assert(e2.lo.build_kind(&x, d_imp) == mono.BUILT, "extern import is built");
+        debug.assert(e2.lo.going(), "build_kind never refuses");
+    }
+    // x86-64-v3 (baseline 256-bit): 256-bit passable, 512-bit not passable
+    let mut e3 = build_env(test_kit.single(src), true, "x86_64-linux-v3");
+    let d3_256 = find_fn(&mut e3, "main.a64_v256");
+    let d3_512 = find_fn(&mut e3, "main.a64_v512");
+    {
+        let x = lw.In.{ tree: &e3.o.tree, t: &e3.o.toks, mate: e3.o.cut.mate.as_slice(), cut: &e3.o.cut, set: &e3.o.set, file: e3.o.cut.file.as_slice(), fl: &e3.o.fl, md: &e3.o.md, ds: &e3.o.ds, nm: &e3.o.nm, sg: &e3.sg, nty: e3.tc.nty.as_slice(), loc: e3.tc.loc.as_slice(), fx: &e3.tc.fx, st: &e3.st, cp: &e3.cp, mr: &e3.m, kn: &e3.kn, x86: e3.x86, target: e3.target, base: e3.base };
+        debug.assert(e3.lo.build_kind(&x, d3_256) == mono.UNBUILT_TRAP, "256-bit vector is passable on x86-v3");
+        debug.assert(e3.lo.build_kind(&x, d3_512) == mono.UNBUILT_DECLARED, "512-bit vector is not passable on x86-v3");
+    }
+    // aarch64-linux (baseline 128-bit): neon built, avx2 unbuilt
+    let mut ea = build_env(test_kit.single(src), false, "aarch64-linux");
+    let da_a64 = find_fn(&mut ea, "main.a64_scalar");
+    let da_x86 = find_fn(&mut ea, "main.x86_fn");
+    let da_x86_wide = find_fn(&mut ea, "main.x86_wide");
+    {
+        let x = lw.In.{ tree: &ea.o.tree, t: &ea.o.toks, mate: ea.o.cut.mate.as_slice(), cut: &ea.o.cut, set: &ea.o.set, file: ea.o.cut.file.as_slice(), fl: &ea.o.fl, md: &ea.o.md, ds: &ea.o.ds, nm: &ea.o.nm, sg: &ea.sg, nty: ea.tc.nty.as_slice(), loc: ea.tc.loc.as_slice(), fx: &ea.tc.fx, st: &ea.st, cp: &ea.cp, mr: &ea.m, kn: &ea.kn, x86: ea.x86, target: ea.target, base: ea.base };
+        debug.assert(ea.lo.build_kind(&x, da_a64) == mono.BUILT, "neon is built on aarch64");
+        debug.assert(ea.lo.build_kind(&x, da_x86) == mono.UNBUILT_TRAP, "avx2 scalar is unbuilt trap on aarch64");
+        debug.assert(ea.lo.build_kind(&x, da_x86_wide) == mono.UNBUILT_DECLARED, "avx2 256-bit vector is unbuilt declared on aarch64");
+    }
+}
+
+test fn fn_path_and_name_token() {
+    let src = "struct Box { v: u32 }\nimpl Box {\n    pub fn get(&self) -> u32 { return self.v; }\n}\nenum E { A }\nimpl E {\n    pub fn tag(&self) -> u32 { return 0; }\n}\ntrait Twice { fn twice(self) -> Self; }\nimpl Twice for u32 {\n    fn twice(self) -> u32 { return self * 2; }\n}\ntrait Tag { fn tag(&self) -> u32; }\nimpl Tag for [u8; 2] {\n    fn tag(&self) -> u32 { return 2; }\n}\nfn helper() {}\nfn main() {}\n";
+    let mut e = single_env(src);
+    let d_h = find_fn(&mut e, "main.helper");
+    let d_box = find_fn(&mut e, "main.Box.get");
+    let d_e = find_fn(&mut e, "main.E.tag");
+    let d_u32 = find_fn(&mut e, "main.u32.twice");
+    let d_arr = find_fn(&mut e, "main.impl.tag");
+    debug.assert(d_h != NONE && d_box != NONE && d_e != NONE && d_u32 != NONE && d_arr != NONE, "all five fn_path forms match stage0");
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        let th = e.lo.name_token(&x, d_h);
+        let tb = e.lo.name_token(&x, d_box);
+        debug.assert(th != NONE && e.o.toks.start.as_slice()[th as usize] == e.o.ds.off.as_slice()[d_h as usize], "fn name token matches offset");
+        debug.assert(tb != NONE && e.o.toks.start.as_slice()[tb as usize] == e.o.ds.off.as_slice()[d_box as usize], "method name token matches offset");
+    }
+}
+
+test fn job_kinds_queue_lookup_and_refused_requests() {
+    let src = "struct S { x: u32 }\nimpl S {\n    pub fn m(&self) -> u32 { return self.x; }\n}\nunsafe(\"import\") extern \"C\" { fn imp(x: i32) -> i32; }\nfn arm_ok(x: u32) -> u32 needs(neon) { return x; }\nfn arm_wide(v: f32x8) -> f32x8 needs(neon) { return v; }\nfn base_f(x: u32) -> u32 { return x; }\ndispatch fn disp(x: u32) -> u32 { _ => base_f, }\nfn main() {}\n";
+    let mut e = single_env(src);
+    let d_m = find_fn(&mut e, "main.S.m");
+    let d_imp = find_fn(&mut e, "main.imp");
+    let d_arm = find_fn(&mut e, "main.arm_ok");
+    let d_wide = find_fn(&mut e, "main.arm_wide");
+    let d_disp = find_fn(&mut e, "main.disp");
+    let d_main = find_fn(&mut e, "main.main");
+    let mut d_struct = NONE;
+    for d in 0..e.o.ds.decls() {
+        if e.o.ds.kind.as_slice()[d] == decls.DK_STRUCT {
+            d_struct = d as% u32;
+            break;
+        }
+    }
+    let t_u32 = e.lo.t_u32();
+    let mut module = model.Module.new();
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        let none = vec.Vec::<u32>.new();
+        // 0: extern import -> D_DECLARED with fo row
+        let j_imp = e.lo.inst_job(d_imp, none.as_slice(), NONE) as usize;
+        debug.assert(e.lo.lower_job(&x, &mut module, j_imp), "import job succeeds");
+        debug.assert(e.lo.jobs.done.as_slice()[j_imp] == lw_job_st.D_DECLARED && !e.lo.jobs.unbuilt.as_slice()[j_imp], "extern import is declared only");
+        debug.assert(e.lo.jobs.fo_k.len() == 1 && e.lo.jobs.fo_body.as_slice()[0] == NONE && e.lo.jobs.fo_par_n.as_slice()[0] == 1, "declare recorded signature without body");
+        // 1: unbuilt wide -> D_DECLARED with unbuilt = true
+        let j_wide = e.lo.inst_job(d_wide, none.as_slice(), NONE) as usize;
+        debug.assert(e.lo.lower_job(&x, &mut module, j_wide), "unbuilt wide succeeds");
+        debug.assert(e.lo.jobs.done.as_slice()[j_wide] == lw_job_st.D_DECLARED && e.lo.jobs.unbuilt.as_slice()[j_wide], "unbuilt wide is declared only and marked unbuilt");
+        // 2: unbuilt trap -> F_UNBUILT -> U_DISPATCH with unbuilt = true
+        let j_arm = e.lo.inst_job(d_arm, none.as_slice(), NONE) as usize;
+        debug.assert(e.lo.lower_job(&x, &mut module, j_arm), "unbuilt trap handled");
+        debug.assert(e.lo.jobs.done.as_slice()[j_arm] == lw_job_st.D_REFUSED && e.lo.jobs.why.as_slice()[j_arm] == lw.U_DISPATCH && e.lo.jobs.unbuilt.as_slice()[j_arm], "unbuilt trap routes to dispatch_frame");
+        // 3: dispatch -> F_DISPATCH -> U_DISPATCH
+        let j_disp = e.lo.inst_job(d_disp, none.as_slice(), NONE) as usize;
+        debug.assert(e.lo.lower_job(&x, &mut module, j_disp), "dispatch handled");
+        debug.assert(e.lo.jobs.done.as_slice()[j_disp] == lw_job_st.D_REFUSED && e.lo.jobs.why.as_slice()[j_disp] == lw.U_DISPATCH && !e.lo.jobs.unbuilt.as_slice()[j_disp], "dispatch routes to dispatch_frame");
+        // 4: glue -> F_GLUE -> U_GLUE
+        let j_glue = e.lo.glue_job(t_u32, NONE) as usize;
+        debug.assert(e.lo.lower_job(&x, &mut module, j_glue), "glue handled");
+        debug.assert(e.lo.jobs.done.as_slice()[j_glue] == lw_job_st.D_REFUSED && e.lo.jobs.why.as_slice()[j_glue] == lw.U_GLUE, "glue routes to glue_frame");
+        // 5: method body -> F_BODY -> U_FN with instance fields populated
+        let j_m = e.lo.inst_job(d_m, none.as_slice(), NONE) as usize;
+        debug.assert(e.lo.lower_job(&x, &mut module, j_m), "method body handled");
+        debug.assert(e.lo.jobs.done.as_slice()[j_m] == lw_job_st.D_REFUSED && e.lo.jobs.why.as_slice()[j_m] == lw.U_FN, "body routes to fn_frame");
+        debug.assert(e.lo.has_body && e.lo.user && e.lo.raw_self_ty != NONE && e.lo.n_parent == 0, "method job fields set");
+        // 6: refused job cuts its requests: none become jobs
+        let j_cut = e.lo.inst_job(d_main, none.as_slice(), NONE) as usize;
+        e.lo.reset_job(&x, j_cut);
+        let _ = e.lo.jobs.add_req(lw_job_st.R_GLUE, t_u32, none.as_slice());
+        e.lo.unsupported(lw.U_CORE, "cut");
+        let _ = e.lo.end_job(j_cut, lw_job_st.D_LOWERED);
+        let (ra, rb) = lw_job_st.rows_of(e.lo.jobs.rq_lo.as_slice(), j_cut, e.lo.jobs.rq_kind.len());
+        debug.assert(ra == rb, "refused job keeps no requests");
+        // 7: non-fn decl job is an internal error (false)
+        let j_bad = e.lo.inst_job(d_struct, none.as_slice(), NONE) as usize;
+        debug.assert(!e.lo.lower_job(&x, &mut module, j_bad) && e.lo.state == lw.S_INTERNAL, "non-fn decl job is internal error");
+    }
+}
+
+test fn fifo_request_lookup_in_lower_all() {
+    let mut e = single_env("unsafe(\"import\") extern \"C\" { fn imp(x: i32) -> i32; }\nfn callee() {}\nfn main() {}\n");
+    let d_imp = find_fn(&mut e, "main.imp");
+    let d_callee = find_fn(&mut e, "main.callee");
+    let t_u32 = e.lo.t_u32();
+    let mut module = model.Module.new();
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        let none = vec.Vec::<u32>.new();
+        // seed job 0 as declared-only import, add 4 requests (inst, closure, glue, dup inst), then run look_up
+        let j0 = e.lo.inst_job(d_imp, none.as_slice(), NONE) as usize;
+        debug.assert(e.lo.lower_job(&x, &mut module, j0), "declared job lowered");
+        let _ = e.lo.jobs.add_req(lw_job_st.R_INST, d_callee, none.as_slice());
+        let _ = e.lo.jobs.add_req(lw_job_st.R_CLOSURE, 0, none.as_slice());
+        let _ = e.lo.jobs.add_req(lw_job_st.R_GLUE, t_u32, none.as_slice());
+        let _ = e.lo.jobs.add_req(lw_job_st.R_INST, d_callee, none.as_slice());
+        e.lo.look_up(&x, j0);
+        debug.assert(e.lo.state == lw.S_OK && e.lo.jobs.len() == 3, "two new jobs appended in request order (dup reused, closure skipped)");
+        debug.assert(e.lo.jobs.kind.as_slice()[1] == lw_job_st.J_INST && e.lo.jobs.decl.as_slice()[1] == d_callee && e.lo.jobs.parent.as_slice()[1] == 0, "first new job is callee with parent 0");
+        debug.assert(e.lo.jobs.kind.as_slice()[2] == lw_job_st.J_GLUE && e.lo.jobs.ty.as_slice()[2] == t_u32 && e.lo.jobs.parent.as_slice()[2] == 0, "second new job is glue with parent 0");
+        debug.assert(e.lo.jobs.rq_job.as_slice()[0] == 1 && e.lo.jobs.rq_job.as_slice()[1] == NONE && e.lo.jobs.rq_job.as_slice()[2] == 2 && e.lo.jobs.rq_job.as_slice()[3] == 1, "rq_job resolved for inst/glue, NONE for closure, deduped on repeat");
+    }
+    let mut e2 = single_env("fn main() {}\n");
+    let mut m2 = model.Module.new();
+    {
+        let x = lw.In.{ tree: &e2.o.tree, t: &e2.o.toks, mate: e2.o.cut.mate.as_slice(), cut: &e2.o.cut, set: &e2.o.set, file: e2.o.cut.file.as_slice(), fl: &e2.o.fl, md: &e2.o.md, ds: &e2.o.ds, nm: &e2.o.nm, sg: &e2.sg, nty: e2.tc.nty.as_slice(), loc: e2.tc.loc.as_slice(), fx: &e2.tc.fx, st: &e2.st, cp: &e2.cp, mr: &e2.m, kn: &e2.kn, x86: e2.x86, target: e2.target, base: e2.base };
+        debug.assert(e2.lo.lower_all(&x, &mut m2), "lower_all completes");
+        debug.assert(e2.lo.jobs.len() == 1 && e2.lo.run_why == lw.U_ASM, "one root job, run stops at asm stub not mono");
+    }
+}
+
+test fn has_checked_requires_distinguishes_test_fn() {
+    let mut e_none = single_env("fn f(x: u32) -> u32 { return x; }\nfn main() {}\n");
+    {
+        let x = mk_in(&e_none);
+        debug.assert(!e_none.lo.has_checked_requires(&x), "no requires clauses");
+    }
+    let mut e_test = single_env("test fn t(x: u32) requires(x > 0) {}\nfn main() {}\n");
+    {
+        let x = mk_in(&e_test);
+        debug.assert(!e_test.lo.has_checked_requires(&x), "test fn requires are not checked requires");
+    }
+    let mut e_req = single_env("fn f(x: u32) -> u32 requires(x > 0) { return x; }\nfn main() {}\n");
+    {
+        let x = mk_in(&e_req);
+        debug.assert(e_req.lo.has_checked_requires(&x), "non-test fn with requires sets any_requires");
+    }
+}
+
+test fn job_order_sorts_by_final_rank_not_interning_id() {
+    let mut e = single_env("fn f<T>(x: T) -> T { return x; }\nfn g<const N: usize>() {}\nfn h() {}\nfn main() {}\n");
+    let mut ds3 = [find_fn(&mut e, "main.f"), find_fn(&mut e, "main.g"), find_fn(&mut e, "main.h")];
+    debug.assert(ds3[0] != NONE && ds3[1] != NONE && ds3[2] != NONE, "found f g h");
+    // sort the three decl ids ascending so d0 < d1 < d2 regardless of intern id order
+    if ds3[0] > ds3[1] {
+        let tmp = ds3[0];
+        ds3[0] = ds3[1];
+        ds3[1] = tmp;
+    }
+    if ds3[1] > ds3[2] {
+        let tmp = ds3[1];
+        ds3[1] = ds3[2];
+        ds3[2] = tmp;
+    }
+    if ds3[0] > ds3[1] {
+        let tmp = ds3[0];
+        ds3[0] = ds3[1];
+        ds3[1] = tmp;
+    }
+    let d_f = ds3[0];
+    let d_g = ds3[1];
+    let d_h = ds3[2];
+    debug.assert(d_f < d_g && d_g < d_h, "sorted decl ids");
+    // intern two types with opposite interning id vs final rank order
+    let t_low = e.lo.tab.int(false, types.W_32);
+    let t_high = e.lo.tab.int(true, types.W_8);
+    let t_unranked_a = e.lo.tab.int(false, types.W_16);
+    let t_unranked_b = e.lo.tab.int(false, types.W_64);
+    let mut rank = col.filled(e.lo.tab.len(), NONE);
+    // give t_high a SMALLER final rank than t_low so rank order disagrees with interning id
+    rank.as_mut_slice()[t_high as usize] = 1;
+    rank.as_mut_slice()[t_low as usize] = 5;
+    let none = vec.Vec::<u32>.new();
+    let a_low = [types.GA_TYPE, t_low, 0u32];
+    let a_high = [types.GA_TYPE, t_high, 0u32];
+    let a_ua = [types.GA_TYPE, t_unranked_a, 0u32];
+    let a_ub = [types.GA_TYPE, t_unranked_b, 0u32];
+    let c_10 = [types.GA_VALUE, 0u32, 10u32];
+    let c_2 = [types.GA_VALUE, 0u32, 2u32];
+    // add jobs in scrambled order, including glues first
+    let j_glue_low = e.lo.glue_job(t_low, NONE);
+    let j_h = e.lo.inst_job(d_h, none.as_slice(), NONE);
+    let j_f_ua = e.lo.inst_job(d_f, &a_ua, NONE);
+    let j_f_low = e.lo.inst_job(d_f, &a_low, NONE);
+    let j_g_10 = e.lo.inst_job(d_g, &c_10, NONE);
+    let j_glue_high = e.lo.glue_job(t_high, NONE);
+    let j_f_ub = e.lo.inst_job(d_f, &a_ub, NONE);
+    let j_f_high = e.lo.inst_job(d_f, &a_high, NONE);
+    let j_g_2 = e.lo.inst_job(d_g, &c_2, NONE);
+    let ord = e.lo.job_order(rank.as_slice());
+    // expected: d_f (high rank=1, low rank=5, then unranked ties in job order: ua before ub),
+    // then d_g (const 2 before const 10), then d_h, then glues (high rank=1 before low rank=5)
+    let want = [j_f_high, j_f_low, j_f_ua, j_f_ub, j_g_2, j_g_10, j_h, j_glue_high, j_glue_low];
+    debug.assert(ord.len() == want.len(), "every job accounted for");
+    debug.assert(ord.as_slice()[0] == j_f_high && ord.as_slice()[1] == j_f_low, "ranked args ordered by final rank");
+    debug.assert(ord.as_slice()[2] == j_f_ua && ord.as_slice()[3] == j_f_ub, "unranked args keep job order");
+    debug.assert(ord.as_slice()[4] == j_g_2 && ord.as_slice()[5] == j_g_10, "const args ordered by value");
+    debug.assert(ord.as_slice()[6] == j_h, "later decl after earlier decls");
+    debug.assert(ord.as_slice()[7] == j_glue_high && ord.as_slice()[8] == j_glue_low, "glues last by final rank");
+}
