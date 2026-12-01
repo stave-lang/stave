@@ -1,8 +1,64 @@
-// `betool stack`: the entry of the verb.
+// `betool stack FILE USES`: loads IR text FILE (lines, structure, verification) and the INPUT
+// part USES (what code generation reports per fn), computes the stack bound, and prints the
+// OUTPUT part, `be.stack.dump`, on stdout. A text the loader refuses, one without a stack section
+// or a `main` line, a `release` text below level `opt` (the bound reads the optimizer's output),
+// or a USES that is not one line per fn of FILE prints why on stderr and exits 1; an unreadable
+// file or a bad command line exits 2.
+import be.stack;
+import ir.load;
+import ir.model;
 import std.io;
 import std.string;
+import std.vec;
+
+fn refuse(file: &string.String, why: &str) -> i32 {
+    io.eprint(f"betool: {file}: {why}\n");
+    return 1;
+}
 
 pub fn run(args: &[string.String]) -> i32 {
-    io.eprint("betool: stack is not built\n");
-    return 2;
+    if args.len() != 4 {
+        io.eprint("betool: usage: betool stack FILE USES\n");
+        return 2;
+    }
+    let file = &args[2];
+    let ufile = &args[3];
+    let mut src = vec.Vec::<u8>.new();
+    match io.read_file(file.as_str()) {
+        Result.Ok(b) => { src = b; }
+        Result.Err(e) => {
+            io.eprint(f"betool: cannot read {file}: {e}\n");
+            return 2;
+        }
+    }
+    let mut usrc = vec.Vec::<u8>.new();
+    match io.read_file(ufile.as_str()) {
+        Result.Ok(b) => { usrc = b; }
+        Result.Err(e) => {
+            io.eprint(f"betool: cannot read {ufile}: {e}\n");
+            return 2;
+        }
+    }
+    let ld = load.load(src.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(file.as_bytes());
+        let _ = io.write_all(2, msg.as_slice());
+        return 1;
+    }
+    let m = &ld.m;
+    if !m.has_stack { return refuse(file, "no stack section"); }
+    if m.main == model.NONE { return refuse(file, "no `main` line"); }
+    if m.mode == model.MODE_RELEASE && m.level != model.LEVEL_OPT { return refuse(file, "a `release` text below level `opt`"); }
+    let mut frame = vec.Vec::<u32>.new();
+    let mut traps = vec.Vec::<bool>.new();
+    let mut sym = vec.Vec::<bool>.new();
+    if !stack.read_uses(usrc.as_slice(), m.fns(), &mut frame, &mut traps, &mut sym) {
+        return refuse(ufile, "not `uses <F>` and one `<frame> <traps> <symbol>` line per fn");
+    }
+    let g = stack.graph(m);
+    let r = stack.compute(&g, m, frame.as_slice(), traps.as_slice(), m.main);
+    let mut out = vec.Vec::<u8>.new();
+    stack.dump(&g, m, &r, sym.as_slice(), &mut out);
+    let _ = io.write_all(1, out.as_slice());
+    return 0;
 }
