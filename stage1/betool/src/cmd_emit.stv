@@ -1,16 +1,171 @@
 // `betool emit FILE`: loads IR text FILE and prints the link input text (contracts/obj-input.md)
 // of its x86-64 image, for the target, mode, and level the text names: what `x64.module.emit`
-// and `finish` leave in the image. A fn the code generator does not lower yet has, in place of
-// its `func` record with its `hex`, `reloc`, and `row` lines, the one line
+// and `finish` leave in the image, the image `stave ir build FILE` links. A fn the code generator
+// does not lower yet has, in place of its record, the one line
 //   unsupported NAME ENTRY
 // with NAME the fn's symbol and ENTRY the entry that is not built (`ops.int_bin`), both quoted
 // as the text quotes names; such a text is no link input, and `betool link` refuses it.
-// Exit 0 printed; 1 the IR text or the module refused (stage0 refuses it too); 2 usage, an
-// unreadable FILE, or the verb is not built.
+// Exit 0 printed; 1 the IR text or the module refused, with stage0's message after `betool: `
+// (or its `FILE:1: error: ..` line); 2 usage, an unreadable FILE, or a text the back end has no
+// part for yet (another arch, level `lowered`, a release text before the release passes, a stack
+// section, an entry not built outside a fn body): `betool: emit: not built: ..`.
+import cmd_objin;
+import x64.cg;
+import x64.module;
+import x64.stubs;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.model;
+import obj.image;
+import obj.objin;
+import prims.ragged;
 import std.io;
+import std.mem;
 import std.string;
+import std.vec;
+
+fn not_built(what: &str) -> i32 {
+    io.eprint(f"betool: emit: not built: {what}\n");
+    return 2;
+}
+
+// The fault on stderr as stage0's `stave ir build` prints it after `stave: `, for a fault of
+// stage `stage` (`codegen`: `emit`; `link`: `finish`) in fn f (`cg.NONE`: outside one).
+fn refuse(e: &cg.Fault, f: u32, stage: &str) -> i32 {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "betool: ");
+    if e.kind == cg.FK_UNSUPPORTED {
+        b.push(96);
+        bytes.push_str(&mut b, stage);
+        bytes.push_str(&mut b, "` is not implemented yet for this program: ");
+    } else {
+        bytes.push_str(&mut b, stage);
+        bytes.push_str(&mut b, " failed: ");
+    }
+    if e.kind == stubs.FK_OBJ {
+        bytes.push_str(&mut b, "ELF writer: ");
+        b.extend_from_slice(e.msg.as_slice());
+    } else {
+        cg.push_fault(&mut b, e, f);
+    }
+    b.push(10);
+    let _ = io.write_all(2, b.as_slice());
+    return 1;
+}
 
 pub fn run(args: &[string.String]) -> i32 {
-    io.eprint("betool: emit is not built\n");
-    return 2;
+    if args.len() != 3 {
+        io.eprint("betool: usage: betool emit FILE\n");
+        return 2;
+    }
+    let file = &args[2];
+    let mut src = vec.Vec::<u8>.new();
+    if !cmd_objin.read_input(file, &mut src) { return 2; }
+    let ld = load.load(src.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(file.as_bytes());
+        let _ = io.write_all(2, msg.as_slice());
+        return 1;
+    }
+    let m = &ld.m;
+    // rows 0 .. 2 of `bytes.TARGETS` are the x86-64 targets
+    if m.target > 2 { return not_built("a target of another arch"); }
+    if m.level == model.LEVEL_LOWERED { return not_built("level `lowered` (the removal of proven checks)"); }
+    if m.mode == model.MODE_RELEASE && m.level != model.LEVEL_OPT { return not_built("a release text before the release passes"); }
+    if m.has_stack { return not_built("a stack section (the stack and reserve tables)"); }
+    if m.main == model.NONE {
+        io.eprint(f"{file}:1: error: the file has no `main` line: nothing to build\n");
+        return 1;
+    }
+    let release = m.mode == model.MODE_RELEASE;
+    let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
+    let mut img = image.Image.new(image.M_X86_64, opts);
+    let none = [0u32; 0];
+    let mut at = cg.NONE;
+    let mut e = module.Emitted.{
+        func_syms: vec.Vec::<u32>.new(),
+        pc_table: cg.NONE,
+        pc_row_sym: vec.Vec::<u32>.new(),
+        pc_row_site: vec.Vec::<u32>.new(),
+        stack: vec.Vec::<cg.StackUse>.new(),
+        stack_table: cg.NONE,
+        reserve_table: cg.NONE,
+        reserve_count: 0,
+        pending: vec.Vec::<u32>.new(),
+        pending_entry: ragged.Ragged::<u8>.new(),
+    };
+    match module.emit_at(m, release, features.baseline(m.target), &none, &mut img, &mut at) {
+        Result.Ok(x) => { e = x; }
+        Result.Err(f) => {
+            if f.kind == cg.FK_NOT_BUILT {
+                let mut b = vec.Vec::<u8>.new();
+                bytes.push_str(&mut b, "betool: emit: not built: ");
+                b.extend_from_slice(f.msg.as_slice());
+                b.push(10);
+                let _ = io.write_all(2, b.as_slice());
+                return 2;
+            }
+            return refuse(&f, at, "codegen");
+        }
+    }
+    match module.finish(&mut img, &e) {
+        Result.Ok(u) => {}
+        Result.Err(f) => { return refuse(&f, cg.NONE, "link"); }
+    }
+    let text = objin.write(&img);
+    let out = mark_pending(&img, text.as_slice(), &e);
+    let _ = io.write_all(1, out.as_slice());
+    return 0;
+}
+
+// The text with the record of each pending fn, the `undef` line of its symbol, replaced by
+// `unsupported NAME ENTRY`. Symbol records are the lines that start with a symbol kind, in id
+// order.
+fn mark_pending(img: &image.Image, t: &[u8], e: &module.Emitted) -> vec.Vec<u8> {
+    let mut entry_of = vec.Vec::<u32>.with_capacity(img.len());
+    for i in 0..img.len() {
+        entry_of.push(cg.NONE);
+    }
+    let ps = e.pending.as_slice();
+    for k in 0..ps.len() {
+        let s = e.func_syms.as_slice()[ps[k] as usize];
+        entry_of.as_mut_slice()[s as usize] = k as% u32;
+    }
+    let mut out = vec.Vec::<u8>.with_capacity(t.len());
+    let mut sym: usize = 0;
+    let mut at: usize = 0;
+    while at < t.len() {
+        let mut stop = at;
+        while t[stop] != 10 {
+            stop = stop + 1;
+        }
+        let line = &t[at..stop];
+        let mut kept = true;
+        if starts(line, "undef ") || starts(line, "func ") || starts(line, "rodata ") || starts(line, "data ") || starts(line, "bss ") {
+            let k = entry_of.as_slice()[sym];
+            if k != cg.NONE {
+                bytes.push_str(&mut out, "unsupported ");
+                bytes.quote(&mut out, img.name(sym));
+                out.push(32);
+                bytes.quote(&mut out, e.pending_entry.row(k as usize));
+                out.push(10);
+                kept = false;
+            }
+            sym = sym + 1;
+        }
+        if kept {
+            out.extend_from_slice(line);
+            out.push(10);
+        }
+        at = stop + 1;
+    }
+    return out;
+}
+
+fn starts(line: &[u8], w: &str) -> bool {
+    let p = mem.str_bytes(w);
+    if line.len() < p.len() { return false; }
+    let head = &line[0..p.len()];
+    return head.eq(p);
 }

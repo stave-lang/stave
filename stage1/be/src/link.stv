@@ -1,8 +1,19 @@
 // Image-level rules every back end follows when it lays a module out: the text order of the fns,
 // the symbol of each fn and static, and how a site's file path splits into a line-table
-// directory and name. Not built: every answer is the empty one.
+// directory and name.
+//
+// Every answer is a function of the module alone: grouping by equal bytes (`first_equal`) keeps
+// the first row of each group, so no hash order reaches a symbol name or an order.
+import ir.bytes;
+import ir.features;
 import ir.model;
+import ir.print;
+import ir.read;
+import prims.hindex;
 import prims.ragged;
+import prims.xxhash;
+import std.idx;
+import std.mem;
 import std.vec;
 
 // The image entry symbol.
@@ -13,24 +24,150 @@ pub const RESERVED_PREFIX: &str = "__stave";
 
 // Whether a Stave path would clash with a compiler-defined symbol if used as a symbol.
 pub fn is_reserved(path: &[u8]) -> bool {
-    return false;
+    let p = mem.str_bytes(RESERVED_PREFIX);
+    if path.len() >= p.len() {
+        let head = &path[0..p.len()];
+        if head.eq(p) { return true; }
+    }
+    return path.eq(mem.str_bytes(START));
+}
+
+// Whether fn x comes before fn y in text order: by instance, then by id.
+fn before(m: &model.Module, x: u32, y: u32) -> bool {
+    let c = read.cmp_inst(m.fn_inst.row(x as usize), m.fn_inst.row(y as usize));
+    if c != 0 { return c < 0; }
+    return x < y;
 }
 
 // The fns with a body in text order: by instance, then by id.
 pub fn text_order(m: &model.Module) -> vec.Vec<u32> {
-    return vec.Vec::<u32>.new();
+    let mut a = vec.Vec::<u32>.new();
+    for f in 0..m.fns() {
+        if m.has_body(f) { a.push(f as% u32); }
+    }
+    // bottom-up merge sort: stable, and the order is total, so the result is unique
+    let n = a.len();
+    let mut b = vec.Vec::<u32>.with_capacity(n);
+    for i in 0..n {
+        b.push(a.as_slice()[i]);
+    }
+    let mut w: usize = 1;
+    while w < n {
+        {
+            let src = a.as_slice();
+            let dst = b.as_mut_slice();
+            let mut lo: usize = 0;
+            while lo < n {
+                let mid = if lo + w < n then lo + w else n;
+                let hi = if lo + 2 * w < n then lo + 2 * w else n;
+                let mut i = lo;
+                let mut j = mid;
+                let mut k = lo;
+                while k < hi {
+                    if i < mid && (j >= hi || !before(m, src[j], src[i])) {
+                        dst[k] = src[i];
+                        i = i + 1;
+                    } else {
+                        dst[k] = src[j];
+                        j = j + 1;
+                    }
+                    k = k + 1;
+                }
+                lo = hi;
+            }
+        }
+        let t = a;
+        a = b;
+        b = t;
+        w = w * 2;
+    }
+    return a;
+}
+
+// The hash key of a byte string.
+fn key_of(b: &[u8]) -> u64 {
+    return ((xxhash.hash32(b, 0) as u64) << 32) | (xxhash.hash32(b, 1) as u64);
+}
+
+// Per position k of `ids`: the first position j <= k whose row of r equals row ids[k] byte for
+// byte.
+pub fn first_equal(r: &ragged.Ragged<u8>, ids: &[u32]) -> vec.Vec<u32> {
+    let mut keys = vec.Vec::<u64>.with_capacity(ids.len());
+    for k in 0..ids.len() {
+        keys.push(key_of(r.row(ids[k] as usize)));
+    }
+    let ix = hindex.HashIndex.build(keys.as_slice());
+    let mut out = vec.Vec::<u32>.with_capacity(ids.len());
+    for k in 0..ids.len() {
+        let row = r.row(ids[k] as usize);
+        let key = keys.as_slice()[k];
+        let mut j = ix.probe(key);
+        while j != idx.NONE && !r.row(ids[j as usize] as usize).eq(row) {
+            j = ix.probe_after(key, j);
+        }
+        out.push(j);
+    }
+    return out;
 }
 
 // Per FuncId: the symbol name of each fn of `fns` (an empty row for the others): the link
 // symbol of an `extern "C"` fn; else its path, or `path@instance` when another fn of `fns` has
 // the same path or the path is reserved.
 pub fn func_symbols(m: &model.Module, fns: &[u32]) -> ragged.Ragged<u8> {
-    return ragged.Ragged::<u8>.new();
+    let first = first_equal(&m.fn_path, fns);
+    let mut count = vec.Vec::<u32>.with_capacity(fns.len());
+    for k in 0..fns.len() {
+        count.push(0);
+    }
+    for k in 0..fns.len() {
+        let j = first.as_slice()[k] as usize;
+        let c = count.as_slice()[j];
+        count.as_mut_slice()[j] = c + 1;
+    }
+    let mut row_of = vec.Vec::<u32>.with_capacity(m.fns());
+    for f in 0..m.fns() {
+        row_of.push(idx.NONE);
+    }
+    for k in 0..fns.len() {
+        row_of.as_mut_slice()[fns[k] as usize] = k as% u32;
+    }
+    let mut out = ragged.Ragged::<u8>.new();
+    let mut name = vec.Vec::<u8>.new();
+    for f in 0..m.fns() {
+        name.clear();
+        let k = row_of.as_slice()[f];
+        if k != idx.NONE {
+            if m.fn_flags.as_slice()[f] & model.F_SYMBOL != 0 {
+                name.extend_from_slice(m.fn_sym.row(f));
+            } else {
+                let path = m.fn_path.row(f);
+                name.extend_from_slice(path);
+                let shared = count.as_slice()[first.as_slice()[k as usize] as usize] > 1;
+                if shared || is_reserved(path) {
+                    name.push(64);
+                    print.push_inst(&mut name, m.fn_inst.row(f));
+                }
+            }
+        }
+        out.push_row(name.as_slice());
+    }
+    return out;
 }
 
 // Appends the symbol of static `i`: its path, or `__stave_static.<i>` when the path is empty,
 // reserved, or `taken` (already a symbol of the image).
-pub fn static_symbol(m: &model.Module, i: usize, taken: bool, out: &mut vec.Vec<u8>) {}
+pub fn static_symbol(m: &model.Module, i: usize, taken: bool, out: &mut vec.Vec<u8>) {
+    if i < m.st_path.rows() {
+        let p = m.st_path.row(i);
+        if p.len() != 0 && !is_reserved(p) && !taken {
+            out.extend_from_slice(p);
+            return;
+        }
+    }
+    out.extend_from_slice(mem.str_bytes(RESERVED_PREFIX));
+    out.extend_from_slice(mem.str_bytes("_static."));
+    bytes.push_u64(out, i as u64);
+}
 
 // The index where a site's file path splits into directory and name: one past its last `/`,
 // 0 for a path without one (it is in the compilation directory `.`).
@@ -43,4 +180,31 @@ pub fn split_file(path: &[u8]) -> usize {
 }
 
 // Appends why a static image cannot hold a reference to fn `g`, which has no body.
-pub fn bodiless_reference(m: &model.Module, g: u32, out: &mut vec.Vec<u8>) {}
+pub fn bodiless_reference(m: &model.Module, g: u32, out: &mut vec.Vec<u8>) {
+    if (g as usize) >= m.fns() {
+        out.extend_from_slice(mem.str_bytes("reference to fn #"));
+        bytes.push_u32(out, g);
+        out.extend_from_slice(mem.str_bytes(" without a body"));
+        return;
+    }
+    let f = g as usize;
+    let flags = m.fn_flags.as_slice()[f];
+    out.extend_from_slice(mem.str_bytes("reference to fn `"));
+    out.extend_from_slice(m.fn_path.row(f));
+    if flags & model.F_UNBUILT != 0 {
+        out.extend_from_slice(mem.str_bytes("`, which this target does not build: it needs("));
+        let gen = features.maximal(m.fn_feat.as_slice()[f]);
+        let mut first = true;
+        for k in 0..features.COUNT {
+            if (gen >> (k as u64)) & 1 == 0 { continue; }
+            if !first { out.extend_from_slice(mem.str_bytes(", ")); }
+            first = false;
+            features.push_name(out, k);
+        }
+        out.extend_from_slice(mem.str_bytes("), features of another arch"));
+    } else if flags & model.F_SYMBOL != 0 {
+        out.extend_from_slice(mem.str_bytes("` without a body (extern imports need a C linker)"));
+    } else {
+        out.extend_from_slice(mem.str_bytes("` without a body"));
+    }
+}

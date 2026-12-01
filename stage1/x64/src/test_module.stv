@@ -1,0 +1,143 @@
+// Tests of the module level what no IR text reaches through `betool emit`: an image of another
+// machine, reserve slots, stack and reserve tables the caller defined, the image's refusal texts,
+// and the site-table path of a file.
+import cg;
+import module;
+import stubs;
+import ir.bytes;
+import ir.features;
+import ir.read;
+import obj.image;
+import obj.stub;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+fn loaded(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" debug checked");
+    o.push(10);
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(mem.str_bytes("test.ir"));
+        let _ = io.write_all(2, msg.as_slice());
+    }
+    debug.assert(ld.ok(), "the text reads");
+    return ld;
+}
+
+fn small() -> read.Loaded {
+    return loaded(&["type t0 int u size", "type t1 ptr const t0", "type t2 int s 32", "main @1", "fn @0 runtime.start.entry(t1) known {", "b0(%0: t1):", "  %1 = call t2 @1", "  unreachable", "}", "fn @1 main.main() -> t2 {", "b0():", "  ret 0", "}"]);
+}
+
+fn fault_is(e: &cg.Fault, want: &str) -> bool {
+    let mut b = vec.Vec::<u8>.new();
+    if e.kind == stubs.FK_OBJ {
+        b.extend_from_slice(e.msg.as_slice());
+    } else {
+        cg.push_fault(&mut b, e, cg.NONE);
+    }
+    return b.as_slice().eq(mem.str_bytes(want));
+}
+
+fn path_is(p: &str, want: &str) -> bool {
+    let mut b = vec.Vec::<u8>.new();
+    stubs.push_file_path(&mut b, mem.str_bytes(p));
+    return b.as_slice().eq(mem.str_bytes(want));
+}
+
+test fn another_machine_is_refused() {
+    let ld = small();
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
+    let none = [0u32; 0];
+    match module.emit(&ld.m, false, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(e) => { debug.assert(false, "an AArch64 image"); }
+        Result.Err(e) => { debug.assert(fault_is(&e, "x86-64 backend: unsupported: image machine is not x86-64"), "stage0's text"); }
+    }
+    debug.assert(img.len() == 0, "nothing declared");
+}
+
+test fn reserve_slots_and_pending_fns() {
+    let ld = small();
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    let slots = [cg.NONE, 4u32, 1u32];
+    match module.emit(&ld.m, false, features.baseline(ld.m.target), &slots, &mut img) {
+        Result.Ok(e) => {
+            debug.assert(e.reserve_count == 5, "the highest slot read, plus one");
+            debug.assert(e.pending.len() == 2 && e.pending.as_slice()[0] == 0 && e.pending.as_slice()[1] == 1, "every fn pending, in text order");
+            debug.assert(e.pending_entry.row(0).eq(mem.str_bytes("func.compile")), "the entry not built");
+            debug.assert(e.pc_row_sym.len() == 2 && e.pc_row_site.as_slice()[0] == cg.NONE, "a PC row per fn, no name site");
+            match module.finish(&mut img, &e) {
+                Result.Ok(u) => {}
+                Result.Err(f) => { debug.assert(false, "finish"); }
+            }
+            debug.assert(img.size(e.reserve_table as usize) == 40, "five zero slots");
+            debug.assert(img.size(e.stack_table as usize) == 24, "the empty stack table");
+            debug.assert(img.kind(e.func_syms.as_slice()[1] as usize) == image.S_UNDEF, "a pending fn stays undefined");
+        }
+        Result.Err(f) => { debug.assert(false, "the module emits"); }
+    }
+}
+
+test fn caller_tables_are_kept() {
+    let ld = small();
+    let mut img = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    let none = [0u32; 0];
+    match module.emit(&ld.m, true, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(e) => {
+            debug.assert(e.reserve_count == 0, "no slot");
+            let words = [7u64, 9u64];
+            debug.assert(stub.define_reserve_table(&mut img, e.reserve_table, &words) == image.DEF_OK, "the caller's reserve table");
+            let fs = [e.func_syms.as_slice()[1]];
+            let st = [4096u64];
+            debug.assert(stub.define_stack_table(&mut img, e.stack_table, 1, 2, &fs, &st) == image.DEF_OK, "the caller's stack table");
+            match module.finish(&mut img, &e) {
+                Result.Ok(u) => {}
+                Result.Err(f) => { debug.assert(false, "finish"); }
+            }
+            debug.assert(img.size(e.reserve_table as usize) == 16 && img.body(e.reserve_table as usize)[0] == 7, "kept");
+            debug.assert(img.size(e.stack_table as usize) == 40, "kept");
+            debug.assert(img.size(e.pc_table as usize) == 40, "two PC rows");
+            match module.finish(&mut img, &e) {
+                Result.Ok(u) => { debug.assert(false, "the PC table twice"); }
+                Result.Err(f) => { debug.assert(fault_is(&f, "symbol `__stave_pc_table` defined twice"), "stage0's text"); }
+            }
+        }
+        Result.Err(f) => { debug.assert(false, "the module emits"); }
+    }
+}
+
+test fn image_refusals() {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    let id = img.declare(mem.str_bytes("x"));
+    let b = [1u8];
+    let r3 = img.define_rodata(id, &b, 3);
+    match stubs.defined(&img, r3, id) {
+        Result.Ok(u) => { debug.assert(false, "alignment 3"); }
+        Result.Err(f) => { debug.assert(fault_is(&f, "invalid option: alignment must be a power of two"), "align"); }
+    }
+    let r9 = img.define_rodata(9, &b, 1);
+    match stubs.defined(&img, r9, 9) {
+        Result.Ok(u) => { debug.assert(false, "symbol 9"); }
+        Result.Err(f) => { debug.assert(fault_is(&f, "unknown symbol id 9"), "unknown"); }
+    }
+    debug.assert(img.define_rodata(id, &b, 1) == image.DEF_OK, "defined once");
+    match stubs.rodata(&mut img, mem.str_bytes("x"), &b, 1) {
+        Result.Ok(u) => { debug.assert(false, "x twice"); }
+        Result.Err(f) => { debug.assert(f.kind == stubs.FK_OBJ && fault_is(&f, "symbol `x` defined twice"), "twice"); }
+    }
+}
+
+test fn site_file_paths() {
+    debug.assert(path_is("a.stv", "a.stv"), "no directory");
+    debug.assert(path_is("./a.stv", "a.stv"), "the directory `.`");
+    debug.assert(path_is("/a.stv", "a.stv"), "an empty directory");
+    debug.assert(path_is("d/e/a.stv", "d/e/a.stv"), "a directory");
+    debug.assert(path_is("/", ""), "the root alone");
+    debug.assert(path_is("d/./a", "d/./a"), "a `.` inside");
+}
