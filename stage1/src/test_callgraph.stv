@@ -304,6 +304,59 @@ test fn instance_dead_arm() {
     debug.assert(r.count(1402) == 1 && has(&m, "recursive call cycle `main.f<D> -> main.g -> main.f<D>`: `main.f` is not a `rec fn`"), "the arm an instance never runs makes no edge: only the instance that needs dropping recurses");
 }
 
+// `f<X>` asking for 64 instances `f<[u8; i]>` beside itself (65, none of growing types), and k.
+fn fan(k: u32) -> string.String {
+    let mut s = string.String.new();
+    s.push_str("rec fn f<X>(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return 0");
+    for i in 1..k + 1 {
+        let one = f" + f::<[u8; {i}]>(n - 1)";
+        s.push_str(one.as_str());
+    }
+    s.push_str(";\n}\nfn alone(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return alone(n - 1);\n}\nfn main() {\n    let a = f::<u8>(2) + alone(2);\n}\n");
+    return s;
+}
+
+test fn instance_cap() {
+    let s = fan(64);
+    let r = run(s.as_str());
+    debug.assert(!r.g.whole && r.g.why == callgraph.W_DEEP && r.d.len() == 0, "65 instances of one generic: stage0's depth check may put them on one chain (E0902, no graph): no answer");
+    let t = fan(63);
+    let q = run(t.as_str());
+    debug.assert(q.g.whole && q.count(1402) == 1, "64 instances: decided");
+}
+
+const DEAD_ARM_STALE: &str = "fn f<T>(n: u32) -> u32 {\n    if needs_drop::<T>() { return g(n); }\n    return 0;\n}\nrec fn g(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return f::<u8>(n - 1);\n}\nfn main() {\n    let r = g(3);\n}\n";
+
+test fn instance_dead_arm_edge() {
+    let r = run(DEAD_ARM_STALE);
+    let m = r.messages(1411);
+    debug.assert(r.count(1402) == 0 && r.count(1411) == 1 && has(&m, "`rec fn main.g` is on no call cycle"), "the arm `f<u8>` never runs makes no edge: `g` is on no cycle");
+}
+
+const OR_COND: &str = "fn f<T>(n: u32) -> u32 {\n    if needs_drop::<u8>() || needs_drop::<T>() { return g(n); }\n    return 0;\n}\nrec fn g(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return f::<u8>(n - 1);\n}\nfn main() {\n    let r = g(3);\n}\n";
+
+const AND_COND: &str = "fn f<T>(n: u32) -> u32 {\n    if needs_drop::<T>() && true { return 0; }\n    return g(n);\n}\nrec fn g(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return f::<u8>(n - 1);\n}\nfn main() {\n    let r = g(3);\n}\n";
+
+const PAREN_COND: &str = "fn f<T>(n: u32) -> u32 {\n    if (needs_drop::<T>()) { return g(n); }\n    return 0;\n}\nrec fn g(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return f::<u8>(n - 1);\n}\nfn main() {\n    let r = g(3);\n}\n";
+
+test fn instance_cond_not_constant() {
+    let r = run(OR_COND);
+    let m = r.messages(1402);
+    debug.assert(r.count(1411) == 0 && r.count(1402) == 1 && has(&m, "recursive call cycle `main.f<u8> -> main.g -> main.f<u8>`: `main.f` is not a `rec fn`"), "an operator around `needs_drop` is no constant condition: both arms keep their edges");
+    let a = run(AND_COND);
+    debug.assert(a.count(1411) == 0 && a.count(1402) == 1, "`&&` neither");
+    let p = run(PAREN_COND);
+    debug.assert(p.count(1411) == 0 && p.count(1402) == 1, "nor parentheses");
+}
+
+const ALIAS_HEAD: &str = "struct S { k: u32 }\ntype Al = S;\nimpl Al {\n    fn m(&self, n: u32) -> u32 {\n        if n == 0 { return 0; }\n        return self.m(n - 1);\n    }\n}\ntype B8 = u8;\ntrait Walk {\n    fn go(&self, n: u32) -> u32;\n}\nfn run<T: Walk>(x: &T, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return x.go(n - 1);\n}\nimpl Walk for B8 {\n    fn go(&self, n: u32) -> u32 { return run(self, n); }\n}\nfn main() {\n    let s = S.{ k: 1 };\n    let r = s.m(2);\n    let x: B8 = 1u8;\n    let q = run(&x, 2);\n}\n";
+
+test fn alias_head_names() {
+    let r = run(ALIAS_HEAD);
+    let m = r.messages(1402);
+    debug.assert(r.count(1402) == 2 && has(&m, "recursive call cycle `main.S.m -> main.S.m`: `main.S.m` is not a `rec fn`") && has(&m, "recursive call cycle `main.run<u8> -> main.u8.go -> main.run<u8>`: `main.run` is not a `rec fn`"), "a method of an impl on an alias: named by the aliased type's head");
+}
+
 const BOUND: &str = "trait Tr {\n    fn go(&self, n: u32) -> u32;\n}\nstruct A { k: u32 }\nimpl Tr for A {\n    fn go(&self, n: u32) -> u32 {\n        return run(self, n);\n    }\n}\nfn run<T: Tr>(x: &T, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return x.go(n - 1);\n}\nfn main() {\n    let a = A.{ k: 1 };\n    let r = run(&a, 3);\n}\n";
 
 test fn instance_bound() {
