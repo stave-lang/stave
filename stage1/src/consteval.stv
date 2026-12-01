@@ -207,10 +207,11 @@ pub fn no_scope() -> Scope {
     return Scope.{ par_lo: 0, par_hi: 0, own_lo: 0, own_hi: 0, own: NONE, self_ty: NONE };
 }
 
-// The values of const items, per decl D: state, declared type, scalar value (sign, magnitude; a
-// `bool` is 0 or 1), and for an aggregate its leaves in the pool (`alo`, NONE: none; `an` of
-// them, or when `arep` the leaves of one element of an array that repeats it). `at_*`: the
-// aggregate the last evaluation gave (`at_lo` NONE: a scalar), its leaves pushed onto the pool.
+// The values of const and static items, per decl D: state, declared type, scalar value (sign,
+// magnitude; a `bool` is 0 or 1), and for an aggregate its leaves in the pool (`alo`, NONE: none;
+// `an` of them, or when `arep` the leaves of one element of an array that repeats it). `at_*`:
+// the aggregate the last evaluation gave (`at_lo` NONE: a scalar), its leaves pushed onto the
+// pool.
 pub struct Consts {
     pub state: vec.Vec<u8>,
     pub ty: vec.Vec<u32>,
@@ -289,6 +290,16 @@ impl Reports {
     // Adds row k of src.
     pub fn copy_row(&mut self, src: &Reports, k: usize) {
         self.add(src.code.as_slice()[k], src.item.as_slice()[k], src.lo.as_slice()[k], src.hi.as_slice()[k], src.ty.as_slice()[k], src.x.as_slice()[k]);
+    }
+
+    // Keeps the first n rows.
+    pub fn truncate(&mut self, n: usize) {
+        self.code.truncate(n);
+        self.item.truncate(n);
+        self.lo.truncate(n);
+        self.hi.truncate(n);
+        self.ty.truncate(n);
+        self.x.truncate(n);
     }
 }
 
@@ -889,10 +900,19 @@ impl Frames {
     }
 }
 
-// The value of the const item d: (state, type, neg, mag).
-fn const_value(cx: &Cx, d: u32) -> (u8, u32, bool, u64) {
+// The value of the const or static item d: (state, type, neg, mag); `CV_OK` with an aggregate
+// type has its leaves at `const_leaves`.
+pub fn const_value(cx: &Cx, d: u32) -> (u8, u32, bool, u64) {
     let c = &cx.consts;
     return (c.state.as_slice()[d as usize], c.ty.as_slice()[d as usize], c.neg.as_slice()[d as usize], c.mag.as_slice()[d as usize]);
+}
+
+// The leaves of the aggregate value of the const or static item d: the first row in the pool
+// `Consts.pneg` / `Consts.pmag` (NONE: no aggregate), their count, and whether they are one
+// element of an array that repeats it.
+pub fn const_leaves(cx: &Cx, d: u32) -> (u32, u32, bool) {
+    let c = &cx.consts;
+    return (c.alo.as_slice()[d as usize], c.an.as_slice()[d as usize], c.arep.as_slice()[d as usize]);
 }
 
 // Node x (an offset) takes the value of const d, decided: false when d has none (the evaluation

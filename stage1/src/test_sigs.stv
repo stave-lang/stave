@@ -200,6 +200,37 @@ test fn size_of_in_signatures() {
 // (the shape cannot arise from the shipped packages, which declare it on no such fn).
 const RUNTIME_ENTRY_LINE: &str = "{\"kind\":\"diagnostic\",\"code\":\"E0709\",\"severity\":\"error\",\"message\":\"a runtime entry fn cannot declare `needs`\",\"case\":\"\",\"primary\":{\"file\":\"/probe/lib709/std/string.stv\",\"line\":23,\"col\":28,\"len\":10,\"offset\":130},\"related\":[{\"span\":{\"file\":\"/probe/lib709/std/string.stv\",\"line\":23,\"col\":28,\"len\":10,\"offset\":130},\"label\":\"`needs` here\"}],\"fix\":{\"description\":\"remove `needs(...)` here, and call the feature-specific code through a `dispatch` function\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
 
+test fn static_values() {
+    let src = "struct T2 { x: u32 }\nstruct P { a: u8, b: u16 }\nconst C: u32 = 5;\nconst OVER: u8 = 255 + 1;\nstatic S1: u32 = 7;\nstatic S2: u32 = C * 2;\nstatic S3: u32 = S1;\nstatic OV: u8 = 255 + 1;\nstatic OPT: Option<u32> = Option.None;\nstatic SZ: usize = size_of::<T2>();\nstatic AG: P = P.{ a: 1, b: 2 };\nstatic REP: [u32; 3] = [C; 3];\nfn main() -> i32 { return 0; }\n";
+    let (o, sg) = build(src);
+    debug.assert(value_is(&o, &sg, "S1", false, 7) && value_is(&o, &sg, "S2", false, 10), "a static's value, also of a const");
+    debug.assert(fails(&o, &sg, "S3"), "a static is no const operand");
+    debug.assert(fails(&o, &sg, "OV") && fails(&o, &sg, "OVER"), "an overflow has no value");
+    let (st, _, _) = const_of(&o, &sg, "OPT");
+    debug.assert(st == consteval.CV_UNSUP, "a value the evaluator holds none of");
+    debug.assert(value_is(&o, &sg, "SZ", false, 4) && sg.cx.skip == consteval.CV_NONE, "a static's layout request is decided");
+    let (lo, n, rep) = consteval.const_leaves(&sg.cx, o.item(o.module("main"), "AG"));
+    debug.assert(lo != NONE && n == 2 && !rep && sg.cx.consts.pmag.as_slice()[lo as usize + 1] == 2, "a struct value's leaves");
+    let (rl, rn, rr) = consteval.const_leaves(&sg.cx, o.item(o.module("main"), "REP"));
+    debug.assert(rl != NONE && rn == 1 && rr && sg.cx.consts.pmag.as_slice()[rl as usize] == 5, "a repeat keeps one element");
+    // the const's overflow is reported, the static's is not
+    debug.assert(sg.cx.rep.len() == 1 && sg.cx.rep.code.as_slice()[0] == consteval.EV_RANGE, "a static's evaluation reports nothing");
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", "import other;\nstatic Y: u64 = 1;\nfn main() -> i32 { return 0; }\n");
+    k.file(m, "other", "pub const K: u64 = 3;\npub static X: u64 = K + 1;\n");
+    k.file(m, "rt", "static mut W: u64 = 1 << 4;\n");
+    k.file(s, "core", "pub enum Option<T> { Some(T), None }\npub trait Copy {}\n");
+    let mo = k.run();
+    let msg = sigs.build(&mo.fl, &mo.md, &mo.ds, &mo.nm, &mo.set, &mo.toks, &mo.cut, &mo.tree, &mo.res);
+    let x = consteval.const_value(&msg.cx, mo.item(mo.module("other"), "X"));
+    let w = consteval.const_value(&msg.cx, mo.item(mo.module("rt"), "W"));
+    debug.assert(x.0 == consteval.CV_OK && x.3 == 4, "a static of another module");
+    debug.assert(w.0 == consteval.CV_OK && w.3 == 16, "a `static mut`");
+}
+
 test fn runtime_entry_needs() {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
