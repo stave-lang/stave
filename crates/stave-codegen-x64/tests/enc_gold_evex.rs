@@ -2,10 +2,9 @@
 //! (`stage1/x64/src/evex.stv`), which reads the same file, encodes each case, and compares
 //! (`tools/ci-step/be-gate/x64evex.sh`). Ignored: the gate runs it.
 //!
-//! `STAVE_X64EVEX_GOLD`: the output file, in the format of `enc_gold.rs` (one line per case,
-//! `STEPS => RESULT`; memory operands, labels, symbols, `labels N`, `bind L`, `nops N`,
-//! `line FILE LINE COLUMN` as there).
-//! The other words:
+//! `STAVE_X64EVEX_GOLD`: the output file, in the format of `enc_gold.rs`, whose interpreter runs
+//! the scalar steps (`labels N`, `bind L`, `nops N`, `line FILE LINE COLUMN`, memory operands,
+//! labels, symbols). The other words:
 //! - `evex OP VL REG VVVV RM K Z IMM`: `Asm::evex` of `Ev::new(OP, VL, REG, VVVV, RM).mask(K, Z)`,
 //!   with `.imm(IMM)` unless IMM is `-`. OP is an `EOp` by its variant name, VL `128 256 512`,
 //!   REG and VVVV register numbers, RM a register number or memory, K `k0`..`k7`, Z `z`
@@ -17,25 +16,24 @@
 //!   `kshift l|r S D A IMM`; S is `b w d q`.
 //! - `of_size N`, `of_lanes N`, `kreg_new N`: one raw byte, the `L'L` of `EVL::of_size(N)`, the
 //!   position of `KSize::of_lanes(N)` in `KSize::ALL`, the number of `KReg::new(N)` (0xff: none).
-//! - `try STEP`: STEP, and the case goes on after its error, so the result shows what a rejected
-//!   instruction left behind.
+//! - `try STEP`: STEP (one of the words above), and the case goes on after its error, so the
+//!   result shows what a rejected instruction left behind.
+
+#[path = "enc_gold.rs"]
+mod scalar;
 
 use std::fmt::Write as _;
 
+use scalar::{REGS, Run, gpr, int, xmm};
 use stave_codegen_x64::enc::{
-    Asm, EOp, ERm, EShiftI, EVL, EVsib, EncError, Ev, Gpr, KBin, KReg, KSize, Label, Mem, Scale, Xmm,
+    Asm, EOp, ERm, EShiftI, EVL, EVsib, EncError, Ev, Gpr, KBin, KReg, KSize, Mem, Scale, Xmm,
 };
-use stave_obj::{FileId, RelocKind, SymbolId};
 
-const REGS: [&str; 16] = [
-    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
-    "r15",
-];
 const VLS: [EVL; 3] = [EVL::L128, EVL::L256, EVL::L512];
 /// Byte immediates at their edges.
 const IMMS: [u8; 13] = [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255];
 
-// ---- the case interpreter ----
+// ---- the step interpreter ----
 
 fn name<T: std::fmt::Debug>(x: T) -> String {
     format!("{x:?}")
@@ -57,14 +55,6 @@ fn vl_text(vl: EVL) -> u32 {
 fn vl(t: &str) -> EVL {
     let bits: u32 = int(t);
     *VLS.iter().find(|v| vl_text(**v) == bits).unwrap_or_else(|| panic!("length {t}"))
-}
-
-fn gpr(t: &str) -> Gpr {
-    Gpr::new(REGS.iter().position(|r| *r == t).unwrap_or_else(|| panic!("register {t}")) as u8).unwrap()
-}
-
-fn xmm(t: &str) -> Xmm {
-    Xmm::new(t.strip_prefix('x').and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("xmm {t}"))).unwrap()
 }
 
 fn kreg(t: &str) -> KReg {
@@ -94,215 +84,113 @@ fn scale(t: &str) -> Scale {
     }
 }
 
-fn int<T: std::str::FromStr>(t: &str) -> T {
-    t.parse().unwrap_or_else(|_| panic!("number {t}"))
+fn erm(st: &Run, t: &str) -> ERm {
+    if t.contains(':') { ERm::M(st.mem(t)) } else { ERm::R(int(t)) }
 }
 
-struct Run {
-    a: Asm,
-    labels: Vec<Label>,
-    /// Labels of another buffer: `L<n>` past the made ones.
-    foreign: Vec<Label>,
+/// The EVEX and mask-register steps and `try`; `None` for any other word.
+fn evex_step(st: &Run, a: &mut Asm, t: &[&str]) -> Option<Result<(), EncError>> {
+    if t[0] == "try" {
+        let _ = word(st, a, &t[1..]).unwrap_or_else(|| panic!("try {}", t[1]));
+        return Some(Ok(()));
+    }
+    word(st, a, t)
 }
 
-impl Run {
-    fn label(&self, t: &str) -> Label {
-        let n: usize = int(t.strip_prefix('L').unwrap_or_else(|| panic!("label {t}")));
-        if n < self.labels.len() { self.labels[n] } else { self.foreign[n] }
-    }
-
-    fn mem(&self, t: &str) -> Mem {
-        let p: Vec<&str> = t.split(':').collect();
-        match p[0] {
-            "m" => {
-                let base = (p[1] != "-").then(|| gpr(p[1]));
-                let index = (p[2] != "-").then(|| (gpr(p[2]), scale(p[3])));
-                let disp = int(p[4]);
-                match (base, index) {
-                    (Some(b), None) => Mem::base(b, disp),
-                    (Some(b), Some((i, s))) => Mem::index(b, i, s, disp),
-                    _ => Mem::Sib { base, index, disp },
-                }
+/// The EVEX and mask-register steps; `None` for any other word.
+fn word(st: &Run, a: &mut Asm, t: &[&str]) -> Option<Result<(), EncError>> {
+    let arity = |n: usize| assert_eq!(t.len(), n, "operands of {}", t.join(" "));
+    let r = match t[0] {
+        "evex" => {
+            arity(9);
+            let op = find(EOp::ALL, t[1], false);
+            let mut e =
+                Ev::new(op, vl(t[2]), int(t[3]), int(t[4]), erm(st, t[5])).mask(kreg(t[6]), zero(t[7]));
+            if t[8] != "-" {
+                e = e.imm(int(t[8]));
             }
-            "rl" => Mem::rip_label(self.label(&format!("L{}", p[1])), int(p[2])),
-            "rs" => Mem::rip_sym(SymbolId(int(p[1])), int(p[2])),
-            _ => panic!("memory {t}"),
+            a.evex(e)
         }
-    }
-
-    fn erm(&self, t: &str) -> ERm {
-        if t.contains(':') { ERm::M(self.mem(t)) } else { ERm::R(int(t)) }
-    }
-
-    fn step(&mut self, s: &str) -> Result<(), EncError> {
-        let t: Vec<&str> = s.split(' ').collect();
-        match t[0] {
-            "labels" => {
-                for _ in 0..int::<usize>(t[1]) {
-                    self.labels.push(self.a.new_label());
-                }
-                Ok(())
-            }
-            "bind" => {
-                let l = self.label(t[1]);
-                self.a.bind(l)
-            }
-            "nops" => {
-                for _ in 0..int::<usize>(t[1]) {
-                    self.a.nop();
-                }
-                Ok(())
-            }
-            "try" => {
-                let _ = self.step(&s[4..]);
-                Ok(())
-            }
-            _ => {
-                let mut a = std::mem::take(&mut self.a);
-                let r = self.inst(&mut a, &t);
-                self.a = a;
-                r
-            }
+        "evex_shift_i" => {
+            arity(8);
+            let op = find(EShiftI::ALL, t[1], false);
+            a.evex_shift_i(op, vl(t[2]), int(t[3]), erm(st, t[4]), int(t[5]), kreg(t[6]), zero(t[7]))
         }
-    }
-
-    fn inst(&self, a: &mut Asm, t: &[&str]) -> Result<(), EncError> {
-        let arity = |n: usize| assert_eq!(t.len(), n, "operands of {}", t.join(" "));
-        match t[0] {
-            "evex" => {
-                arity(9);
-                let op = find(EOp::ALL, t[1], false);
-                let mut e =
-                    Ev::new(op, vl(t[2]), int(t[3]), int(t[4]), self.erm(t[5])).mask(kreg(t[6]), zero(t[7]));
-                if t[8] != "-" {
-                    e = e.imm(int(t[8]));
-                }
-                a.evex(e)
-            }
-            "evex_shift_i" => {
-                arity(8);
-                let op = find(EShiftI::ALL, t[1], false);
-                a.evex_shift_i(op, vl(t[2]), int(t[3]), self.erm(t[4]), int(t[5]), kreg(t[6]), zero(t[7]))
-            }
-            "evex_vsib" => {
-                arity(9);
-                let op = find(&EVsib::ALL, t[1], false);
-                let (d, b, i, s) = (xmm(t[3]), gpr(t[4]), xmm(t[5]), scale(t[6]));
-                a.evex_vsib(op, vl(t[2]), d, b, i, s, int(t[7]), kreg(t[8]))
-            }
-            "kmov_km" => {
-                arity(4);
-                a.kmov_km(ksize(t[1]), kreg(t[2]), self.mem(t[3]))
-            }
-            "kmov_mk" => {
-                arity(4);
-                a.kmov_mk(ksize(t[1]), self.mem(t[2]), kreg(t[3]))
-            }
-            "kmov_kk" => {
-                arity(4);
-                a.kmov_kk(ksize(t[1]), kreg(t[2]), kreg(t[3]));
-                Ok(())
-            }
-            "kmov_kg" => {
-                arity(4);
-                a.kmov_kg(ksize(t[1]), kreg(t[2]), gpr(t[3]));
-                Ok(())
-            }
-            "kmov_gk" => {
-                arity(4);
-                a.kmov_gk(ksize(t[1]), gpr(t[2]), kreg(t[3]));
-                Ok(())
-            }
-            "kbin" => {
-                arity(6);
-                a.kbin(find(&KBin::ALL, t[1], true), ksize(t[2]), kreg(t[3]), kreg(t[4]), kreg(t[5]));
-                Ok(())
-            }
-            "knot" => {
-                arity(4);
-                a.knot(ksize(t[1]), kreg(t[2]), kreg(t[3]));
-                Ok(())
-            }
-            "kortest" => {
-                arity(4);
-                a.kortest(ksize(t[1]), kreg(t[2]), kreg(t[3]));
-                Ok(())
-            }
-            "kshift" => {
-                arity(6);
-                let left = match t[1] {
-                    "l" => true,
-                    "r" => false,
-                    d => panic!("direction {d}"),
-                };
-                a.kshift(left, ksize(t[2]), kreg(t[3]), kreg(t[4]), int(t[5]));
-                Ok(())
-            }
-            // the helpers, as one raw byte: the length's `L'L`, the width's position in
-            // `KSize::ALL`, the register number or 0xff for none
-            "of_size" => {
-                arity(2);
-                a.raw(&[EVL::of_size(int(t[1])) as u8]);
-                Ok(())
-            }
-            "of_lanes" => {
-                arity(2);
-                let k = KSize::of_lanes(int(t[1]));
-                a.raw(&[KSize::ALL.iter().position(|x| *x == k).unwrap() as u8]);
-                Ok(())
-            }
-            "kreg_new" => {
-                arity(2);
-                a.raw(&[KReg::new(int(t[1])).map_or(0xff, |k| k.num())]);
-                Ok(())
-            }
-            "line" => {
-                arity(4);
-                a.line(FileId(int(t[1])), int(t[2]), int(t[3]));
-                Ok(())
-            }
-            w => panic!("step {w}"),
+        "evex_vsib" => {
+            arity(9);
+            let op = find(&EVsib::ALL, t[1], false);
+            let (d, b, i, s) = (xmm(t[3]), gpr(t[4]), xmm(t[5]), scale(t[6]));
+            a.evex_vsib(op, vl(t[2]), d, b, i, s, int(t[7]), kreg(t[8]))
         }
-    }
-}
-
-/// The result text of one case (the writer of `enc_gold.rs`).
-fn run(case: &str) -> String {
-    let mut other = Asm::new();
-    let foreign = (0..64).map(|_| other.new_label()).collect();
-    let mut st = Run { a: Asm::new(), labels: Vec::new(), foreign };
-    for s in case.split(" ; ") {
-        if let Err(e) = st.step(s) {
-            return format!("!{e}");
+        "kmov_km" => {
+            arity(4);
+            a.kmov_km(ksize(t[1]), kreg(t[2]), st.mem(t[3]))
         }
-    }
-    let feats = st.a.features().bits();
-    let fc = match st.a.finish() {
-        Ok(fc) => fc,
-        Err(e) => return format!("!{e}"),
+        "kmov_mk" => {
+            arity(4);
+            a.kmov_mk(ksize(t[1]), st.mem(t[2]), kreg(t[3]))
+        }
+        "kmov_kk" => {
+            arity(4);
+            a.kmov_kk(ksize(t[1]), kreg(t[2]), kreg(t[3]));
+            Ok(())
+        }
+        "kmov_kg" => {
+            arity(4);
+            a.kmov_kg(ksize(t[1]), kreg(t[2]), gpr(t[3]));
+            Ok(())
+        }
+        "kmov_gk" => {
+            arity(4);
+            a.kmov_gk(ksize(t[1]), gpr(t[2]), kreg(t[3]));
+            Ok(())
+        }
+        "kbin" => {
+            arity(6);
+            a.kbin(find(&KBin::ALL, t[1], true), ksize(t[2]), kreg(t[3]), kreg(t[4]), kreg(t[5]));
+            Ok(())
+        }
+        "knot" => {
+            arity(4);
+            a.knot(ksize(t[1]), kreg(t[2]), kreg(t[3]));
+            Ok(())
+        }
+        "kortest" => {
+            arity(4);
+            a.kortest(ksize(t[1]), kreg(t[2]), kreg(t[3]));
+            Ok(())
+        }
+        "kshift" => {
+            arity(6);
+            let left = match t[1] {
+                "l" => true,
+                "r" => false,
+                d => panic!("direction {d}"),
+            };
+            a.kshift(left, ksize(t[2]), kreg(t[3]), kreg(t[4]), int(t[5]));
+            Ok(())
+        }
+        // the helpers, as one raw byte: the length's `L'L`, the width's position in
+        // `KSize::ALL`, the register number or 0xff for none
+        "of_size" => {
+            arity(2);
+            a.raw(&[EVL::of_size(int(t[1])) as u8]);
+            Ok(())
+        }
+        "of_lanes" => {
+            arity(2);
+            let k = KSize::of_lanes(int(t[1]));
+            a.raw(&[KSize::ALL.iter().position(|x| *x == k).unwrap() as u8]);
+            Ok(())
+        }
+        "kreg_new" => {
+            arity(2);
+            a.raw(&[KReg::new(int(t[1])).map_or(0xff, |k| k.num())]);
+            Ok(())
+        }
+        _ => return None,
     };
-    let mut o = String::new();
-    if fc.code.is_empty() {
-        o.push('-');
-    }
-    for b in &fc.code {
-        write!(o, "{b:02x}").unwrap();
-    }
-    for r in &fc.relocs {
-        let k = match r.kind {
-            RelocKind::X86Pc32 => "pc32",
-            RelocKind::Abs64 => "abs64",
-            k => panic!("reloc kind {k:?}"),
-        };
-        write!(o, " r:{}:{k}:{}:{}", r.offset, r.sym.0, r.addend).unwrap();
-    }
-    for l in &fc.lines {
-        write!(o, " l:{}:{}:{}:{}", l.offset, l.file.0, l.line, l.column).unwrap();
-    }
-    if feats != 0 {
-        write!(o, " f:{feats:x}").unwrap();
-    }
-    o
+    Some(r)
 }
 
 // ---- the case list ----
@@ -726,7 +614,7 @@ fn write_evex_goldens() {
         if !seen.insert(k.as_str()) {
             continue;
         }
-        writeln!(text, "{k} => {}", run(k)).unwrap();
+        writeln!(text, "{k} => {}", scalar::run_with(k, evex_step)).unwrap();
     }
     std::fs::write(&out, text).unwrap_or_else(|e| panic!("{out}: {e}"));
 }

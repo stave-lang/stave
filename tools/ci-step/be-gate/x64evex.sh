@@ -1,14 +1,15 @@
 # Gate of the EVEX and mask-register x86-64 encoders (stage1/x64 evex.stv), sourced by
 # stage1-be-gate.sh. Needs no corpus text: stage0's ignored test `write_evex_goldens`
-# (crates/stave-codegen-x64/tests/enc_gold_evex.rs) writes one case per line (steps, then stage0's
-# bytes, relocations, line rows, features, or error), and the `test fn golden` of
+# (crates/stave-codegen-x64/tests/enc_gold_evex.rs; `--exact`: the scalar generator it includes is
+# in the same binary) writes one case per line (steps, then stage0's bytes, relocations, line rows,
+# features, or error), and the `test fn golden` of
 # stage1/x64/src/test_enc_evex.stv replays every case with the stage1 encoders and compares.
 # A case is equal when the whole result text is.
 D="$OUT/x64evex"
 mkdir -p "$D"
 rm -f "$D/gold.txt" "$D/report.txt"
-if ! STAVE_X64EVEX_GOLD="$D/gold.txt" cargo test -q --locked -p stave-codegen-x64 --test enc_gold_evex -- --ignored \
-  >"$D/gen.log" 2>&1; then
+if ! STAVE_X64EVEX_GOLD="$D/gold.txt" cargo test -q --locked -p stave-codegen-x64 --test enc_gold_evex -- \
+  --ignored --exact write_evex_goldens >"$D/gen.log" 2>&1; then
   cat "$D/gen.log"
   echo "stage1-be-gate: x64evex: stage0 wrote no golden cases"
   fail=1
