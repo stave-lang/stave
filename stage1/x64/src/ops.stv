@@ -2,164 +2,1465 @@
 // `f32` / `f64` arithmetic, compares, `select`, aggregates and enums, memory and address ops,
 // bounds checks, prefetches, and streaming stores. Each entry is called by `dispatch` with the
 // operands, result type `rt`, and result value `v` of one instruction; `clamp`, `half_to_f32`,
-// and `pointee` are also used by `cast` and the vector files.
+// `float_in`, and `pointee` are also used by `cast` and the vector files.
 //
 // Integer values are held normalized to 64 bits, so most ops run at 64 bits; trapping ops on 32-
 // and 64-bit types use the native width and the flags, narrower ones check that the 64-bit
 // result is unchanged by normalization.
+import abi;
 import asm;
 import cg;
 import inst;
+import lay;
+import vex_ops;
+import be.layout;
 import ir.arith;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+
+const MIN64: i64 = -0x7fff_ffff_ffff_ffff - 1;
+const MAX64: i64 = 0x7fff_ffff_ffff_ffff;
+
+// Words of an aggregate `select` emitted straight-line; longer values use a counted loop.
+const SELECT_UNROLL: u32 = 64;
+
+fn int_min(t: arith.IntTy) -> i64 {
+    return t.min().lo as% i64;
+}
+
+fn int_max(t: arith.IntTy) -> i64 {
+    return t.max().lo as% i64;
+}
+
+fn fits_i32(v: i64) -> bool {
+    return v >= -0x8000_0000 && v <= 0x7fff_ffff;
+}
+
+fn checked_mul_i64(a: u64, b: u64) -> Option<i64> {
+    if a > 0x7fff_ffff_ffff_ffff || b > 0x7fff_ffff_ffff_ffff { return Option.None; }
+    let (hi, lo) = a.mul_wide(b);
+    if hi != 0 || lo > 0x7fff_ffff_ffff_ffff { return Option.None; }
+    return Option.Some(lo as% i64);
+}
+
+// The element a `get` / `set` index fixes in an array of length `len`: a non-negative constant
+// below `len`. Any other index is bounds-checked at run time.
+fn const_elem(k: Option<arith.I128>, len: u64) -> Option<u64> {
+    match k {
+        Option.Some(c) => {
+            if c.hi == 0 && c.lo < len { return Option.Some(c.lo); }
+            return Option.None;
+        }
+        Option.None => { return Option.None; }
+    }
+}
+
+fn mirror(op: u16) -> u16 {
+    if op == tk.IR_T_KW_LT { return tk.IR_T_KW_GT; }
+    if op == tk.IR_T_KW_LE { return tk.IR_T_KW_GE; }
+    if op == tk.IR_T_KW_GT { return tk.IR_T_KW_LT; }
+    if op == tk.IR_T_KW_GE { return tk.IR_T_KW_LE; }
+    return op;
+}
+
+fn bin_alu(op: u16) -> Result<inst.AluOp, cg.Fault> {
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_ADD_DOT_SAT { return Result.Ok(inst.AluOp.Add); }
+    if op == tk.IR_T_KW_SUB || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_SUB_DOT_SAT { return Result.Ok(inst.AluOp.Sub); }
+    if op == tk.IR_T_KW_AND { return Result.Ok(inst.AluOp.And); }
+    if op == tk.IR_T_KW_OR { return Result.Ok(inst.AluOp.Or); }
+    if op == tk.IR_T_KW_XOR { return Result.Ok(inst.AluOp.Xor); }
+    return Result.Err(cg.bad("not an int ALU op"));
+}
+
+fn cmp_cond(op: u16, signed: bool) -> Result<asm.Cond, cg.Fault> {
+    if op == tk.IR_T_KW_EQ { return Result.Ok(asm.Cond.E); }
+    if op == tk.IR_T_KW_NE { return Result.Ok(asm.Cond.Ne); }
+    if op == tk.IR_T_KW_LT { return Result.Ok(if signed then asm.Cond.L else asm.Cond.B); }
+    if op == tk.IR_T_KW_LE { return Result.Ok(if signed then asm.Cond.Le else asm.Cond.Be); }
+    if op == tk.IR_T_KW_GT { return Result.Ok(if signed then asm.Cond.G else asm.Cond.A); }
+    if op == tk.IR_T_KW_GE { return Result.Ok(if signed then asm.Cond.Ge else asm.Cond.Ae); }
+    return Result.Err(cg.bad("not a compare op"));
+}
+
+fn select_base(m: asm.Mem) -> Result<(asm.Gpr, i32), cg.Fault> {
+    match m {
+        asm.Mem.Sib.{ base, index, disp } => {
+            match index {
+                Option.Some(_) => { return Result.Err(cg.bad("internal: word select needs base+disp operands")); }
+                Option.None => {}
+            }
+            match base {
+                Option.Some(b) => { return Result.Ok((b, disp)); }
+                Option.None => { return Result.Err(cg.bad("internal: word select needs base+disp operands")); }
+            }
+        }
+        asm.Mem.Rip.{ target: _, disp: _ } => { return Result.Err(cg.bad("internal: word select needs base+disp operands")); }
+    }
+}
+
+fn select_src_base(s: cg.MSrc) -> Result<(asm.Gpr, i32), cg.Fault> {
+    match s {
+        cg.MSrc.Mem(m) => { return select_base(m); }
+        _ => { return Result.Err(cg.bad("internal: word select needs base+disp operands")); }
+    }
+}
+
+fn is_scratch_gpr(g: asm.Gpr) -> bool {
+    return g.num() == cg.S0.num() || g.num() == cg.S1.num();
+}
 
 impl cg.Cg {
-    // `add sub mul` and their wrapping and saturating forms, `and or xor`, on ints of type t.
-    pub fn int_bin(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.int_bin"));
-    }
-
-    // `div rem` on ints.
-    pub fn int_divrem(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.int_divrem"));
-    }
-
-    pub fn int_neg(&mut self, t: arith.IntTy, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.int_neg"));
-    }
-
-    // `shl shr shl.wrap`.
-    pub fn shift(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, n: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.shift"));
-    }
-
-    // `popcount clz ctz`.
-    pub fn count(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.count"));
-    }
-
-    pub fn mul_wide(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.mul_wide"));
-    }
-
-    // `add sub mul div rem neg` on floats of precision p; `args`: the one or two operands.
-    pub fn float_op(&mut self, op: u16, p: inst.Prec, args: cg.Args, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.float_op"));
-    }
-
-    // `eq ne lt le gt ge` on any scalar kind: the bool result.
-    pub fn compare(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.compare"));
-    }
-
-    pub fn select(&mut self, c: cg.Opnd, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.select"));
-    }
-
-    // `not` on an int or a bool.
-    pub fn op_not(&mut self, a: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_not"));
-    }
-
-    // `make`: `args` are the fields or elements.
-    pub fn make(&mut self, args: cg.Args, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.make"));
-    }
-
-    pub fn get(&mut self, agg: cg.Opnd, k: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.get"));
-    }
-
-    pub fn set(&mut self, agg: cg.Opnd, k: cg.Opnd, val: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.set"));
-    }
-
-    // `enum.make`: `args` are the variant, then its fields.
-    pub fn enum_make(&mut self, args: cg.Args, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.enum_make"));
-    }
-
-    pub fn op_enum_tag(&mut self, e: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_enum_tag"));
-    }
-
-    // `enum.get`: field `fld` of variant `var` of the enum value e.
-    pub fn op_enum_get(&mut self, e: cg.Opnd, var: cg.Opnd, fld: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_enum_get"));
-    }
-
-    // `slot`: rt is the pointer type of the result.
-    pub fn op_slot(&mut self, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_slot"));
-    }
-
-    pub fn op_load(&mut self, p: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_load"));
-    }
-
-    pub fn op_store(&mut self, p: cg.Opnd, val: cg.Opnd) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_store"));
-    }
-
-    // `addr.field`: the address of field k behind p.
-    pub fn op_field_addr(&mut self, p: cg.Opnd, k: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_field_addr"));
-    }
-
-    pub fn op_enum_field_addr(&mut self, p: cg.Opnd, var: cg.Opnd, fld: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_enum_field_addr"));
-    }
-
-    pub fn elem_addr(&mut self, p: cg.Opnd, k: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.elem_addr"));
-    }
-
-    // `slice.make`: (pointer, length).
-    pub fn op_slice_make(&mut self, p: cg.Opnd, n: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_slice_make"));
-    }
-
-    // `slice.len` (`len`) or `slice.ptr`.
-    pub fn op_slice_part(&mut self, len: bool, s: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_slice_part"));
-    }
-
-    // `check.bounds`: traps `Bounds` unless k < n.
-    pub fn bounds(&mut self, k: cg.Opnd, n: cg.Opnd) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.bounds"));
-    }
-
-    // `mem.prefetch_*` (`op`: which) of element k behind p.
-    pub fn prefetch(&mut self, op: u16, p: cg.Opnd, k: cg.Opnd) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.prefetch"));
-    }
-
-    pub fn op_store_stream(&mut self, p: cg.Opnd, val: cg.Opnd) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_store_stream"));
-    }
-
-    pub fn op_fence_stream(&mut self) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_fence_stream"));
-    }
-
-    // `fn.make`: (code address, environment).
-    pub fn op_fn_make(&mut self, code: cg.Opnd, env: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.op_fn_make"));
-    }
+    // ---- helpers
 
     // The pointee of pointer type pt.
     pub fn pointee(&self, pt: u32) -> Result<u32, cg.Fault> {
-        return Result.Err(cg.not_built("ops.pointee"));
+        let m = self.m;
+        if (pt as usize) < m.types.len() {
+            let tag = m.types.tag_of(pt);
+            if tag == types.TK_REF || tag == types.TK_PTR { return Result.Ok(m.types.b_of(pt)); }
+        }
+        return Result.Err(cg.bad("pointer operand of a non-pointer type"));
+    }
+
+    // `[p]` for a thin pointer operand (a slot address needs no register).
+    fn ptr_mem(&mut self, p: cg.Opnd) -> Result<asm.Mem, cg.Fault> {
+        match self.slot_off(p) {
+            Option.Some(off) => { return Result.Ok(asm.Mem.base(asm.RBP, off)); }
+            Option.None => {}
+        }
+        let r = self.read_g(p)?;
+        return Result.Ok(asm.Mem.base(r, 0));
+    }
+
+    // Offset and type of field `k` of a record type.
+    fn field(&self, t: u32, k: cg.Opnd) -> Result<(i64, u32), cg.Fault> {
+        let mut kc = arith.I128.{ hi: 0, lo: 0 };
+        match self.int_const(k) {
+            Option.Some(c) => { kc = c; }
+            Option.None => { return Result.Err(cg.bad("field index must be a constant")); }
+        }
+        self.layout_of(t)?;
+        let l = &self.cx.layouts;
+        let (_, _, _, sh) = lay.of(l, t);
+        if sh == layout.SH_FIELDS {
+            if kc.hi != 0 { return Result.Err(cg.bad("field index")); }
+            let (ok, off, ft) = lay.field(l, t, kc.lo as% usize);
+            if !ok { return Result.Err(cg.bad("field index")); }
+            return Result.Ok((off as% i64, ft));
+        }
+        if sh == layout.SH_FAT {
+            if kc.hi == 0 && (kc.lo == 0 || kc.lo == 1) { return Result.Err(cg.unsup("field of a fat pointer")); }
+            return Result.Err(cg.bad("field index"));
+        }
+        return Result.Err(cg.bad("field of a non-record type"));
+    }
+
+    fn enum_field(&self, t: u32, v: cg.Opnd, f: cg.Opnd) -> Result<(i64, u32), cg.Fault> {
+        let mut vc = arith.I128.{ hi: 0, lo: 0 };
+        match self.int_const(v) {
+            Option.Some(c) => { vc = c; }
+            Option.None => { return Result.Err(cg.bad("variant index must be a constant")); }
+        }
+        let mut fc = arith.I128.{ hi: 0, lo: 0 };
+        match self.int_const(f) {
+            Option.Some(c) => { fc = c; }
+            Option.None => { return Result.Err(cg.bad("field index must be a constant")); }
+        }
+        self.layout_of(t)?;
+        let l = &self.cx.layouts;
+        let (_, _, _, sh) = lay.of(l, t);
+        if sh != layout.SH_ENUM { return Result.Err(cg.bad("enum field of a non-enum type")); }
+        let nv = lay.variants(l, t) as u64;
+        if vc.hi != 0 || vc.lo >= nv || fc.hi != 0 { return Result.Err(cg.bad("enum field index")); }
+        let (ok, off, ft) = lay.variant_field(l, t, vc.lo as% u32, fc.lo as% usize);
+        if !ok { return Result.Err(cg.bad("enum field index")); }
+        return Result.Ok((off as% i64, ft));
+    }
+
+    // Defines `v` as the part at `off` (type `ft`) of aggregate `root`.
+    fn part(&mut self, v: u32, root: u32, off: i64, ft: u32) -> Result<(), cg.Fault> {
+        let c = self.vcls(ft)?;
+        let is_mem = match c {
+            abi.VCls.M.{ size: _, al: _ } => true,
+            _ => false,
+        };
+        if is_mem && self.alias(v, root, off)? { return Result.Ok(()); }
+        let m = cg.disp(self.hmem(root)?, off)?;
+        return self.load_cls(v, c, m);
+    }
+
+    // `v = p + off` (a constant offset; stays a frame address for slots).
+    fn addr_plus(&mut self, v: u32, p: cg.Opnd, off: i64) -> Result<(), cg.Fault> {
+        // address arithmetic wraps (mod 2^64)
+        match self.slot_off(p) {
+            Option.Some(so) => {
+                let sum = (so as i64) +% off;
+                if fits_i32(sum) { return self.def_slot(v, sum as% i32); }
+            }
+            Option.None => {}
+        }
+        let r = self.take_g(p)?;
+        if fits_i32(off) {
+            let o = off as% i32;
+            if o != 0 { cg.ck(self.a.lea(asm.Size.Q, r, asm.Mem.base(r, o)))?; }
+        } else {
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, off))?;
+            self.a.alu_rr(inst.AluOp.Add, asm.Size.Q, r, cg.S0);
+        }
+        return self.bind_g(v, r);
+    }
+
+    fn alu_gi(&mut self, op: inst.AluOp, s: asm.Size, r: asm.Gpr, b: cg.GI) -> Result<(), cg.Fault> {
+        match b {
+            cg.GI.R(x) => { self.a.alu_rr(op, s, r, x); }
+            cg.GI.I(i) => { cg.ck(self.a.alu_ri(op, s, r, i as i64))?; }
+        }
+        return Result.Ok(());
+    }
+
+    fn imul_gi(&mut self, s: asm.Size, r: asm.Gpr, b: cg.GI) -> Result<(), cg.Fault> {
+        match b {
+            cg.GI.R(x) => { cg.ck(self.a.imul_rr(s, r, asm.Rm.R(x)))?; }
+            cg.GI.I(i) => { cg.ck(self.a.imul_rri(s, r, asm.Rm.R(r), i as i64))?; }
+        }
+        return Result.Ok(());
+    }
+
+    // Traps `Overflow` unless `r` is a normalized value of `t`.
+    fn fits_check(&mut self, r: asm.Gpr, t: arith.IntTy) -> Result<(), cg.Fault> {
+        self.norm_into(cg.S0, r, t)?;
+        self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, cg.S0, r);
+        return self.jtrap(asm.Cond.Ne, cg.PK_OVERFLOW);
     }
 
     // Clamps r (a 64-bit result of exact arithmetic on normalized values) to the range of t;
     // `signed_cmp` selects the comparison of the 64-bit value.
     pub fn clamp(&mut self, r: asm.Gpr, t: arith.IntTy, lo: bool, hi: bool, signed_cmp: bool) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.clamp"));
+        if hi {
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, int_max(t)))?;
+            self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, r, cg.S0);
+            cg.ck(self.a.cmov(if signed_cmp then asm.Cond.G else asm.Cond.A, asm.Size.Q, r, asm.Rm.R(cg.S0)))?;
+        }
+        if lo {
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, int_min(t)))?;
+            self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, r, cg.S0);
+            cg.ck(self.a.cmov(if signed_cmp then asm.Cond.L else asm.Cond.B, asm.Size.Q, r, asm.Rm.R(cg.S0)))?;
+        }
+        return Result.Ok(());
+    }
+
+    // ---- integer arithmetic
+
+    // `add sub mul` and their wrapping and saturating forms, `and or xor`, on ints of type t.
+    pub fn int_bin(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if t.bits == 64 && !t.signed && (op == tk.IR_T_KW_MUL || op == tk.IR_T_MUL_DOT_SAT) {
+            return self.mul_u64(op, a, b, v);
+        }
+        let sat64 = t.bits == 64 && (op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT);
+        let bo = self.read_gi(b)?;
+        let r = if sat64 then self.new_g(a)? else self.take_g(a)?;
+        if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP {
+            self.alu_gi(bin_alu(op)?, asm.Size.Q, r, bo)?;
+            self.norm(r, t)?;
+        } else if op == tk.IR_T_MUL_DOT_WRAP {
+            self.imul_gi(asm.Size.Q, r, bo)?;
+            self.norm(r, t)?;
+        } else if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR {
+            self.alu_gi(bin_alu(op)?, asm.Size.Q, r, bo)?;
+        } else if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB {
+            let c = if t.signed then asm.Cond.O else asm.Cond.B;
+            let aop = bin_alu(op)?;
+            if t.bits == 64 {
+                self.alu_gi(aop, asm.Size.Q, r, bo)?;
+                self.jtrap(c, cg.PK_OVERFLOW)?;
+            } else if t.bits == 32 {
+                self.alu_gi(aop, asm.Size.D, r, bo)?;
+                self.jtrap(c, cg.PK_OVERFLOW)?;
+                self.norm(r, t)?;
+            } else {
+                self.alu_gi(aop, asm.Size.Q, r, bo)?;
+                self.fits_check(r, t)?;
+            }
+        } else if op == tk.IR_T_KW_MUL {
+            if t.signed && t.bits >= 32 {
+                let s = if t.bits == 64 then asm.Size.Q else asm.Size.D;
+                self.imul_gi(s, r, bo)?;
+                self.jtrap(asm.Cond.O, cg.PK_OVERFLOW)?;
+                self.norm(r, t)?;
+            } else {
+                // |a|, |b| < 2^32: the 64-bit product is exact (as unsigned for u32)
+                self.imul_gi(asm.Size.Q, r, bo)?;
+                self.fits_check(r, t)?;
+            }
+        } else if op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT {
+            if t.bits < 64 {
+                if op == tk.IR_T_MUL_DOT_SAT {
+                    self.imul_gi(asm.Size.Q, r, bo)?;
+                } else {
+                    self.alu_gi(bin_alu(op)?, asm.Size.Q, r, bo)?;
+                }
+                if t.signed {
+                    self.clamp(r, t, true, true, true)?;
+                } else if op == tk.IR_T_SUB_DOT_SAT {
+                    self.clamp(r, t, true, false, true)?;
+                } else {
+                    self.clamp(r, t, false, true, false)?;
+                }
+            } else if op == tk.IR_T_MUL_DOT_SAT {
+                let done = self.a.new_label();
+                self.a.mov_rr(asm.Size.Q, cg.S0, r);
+                self.alu_gi(inst.AluOp.Xor, asm.Size.Q, cg.S0, bo)?;
+                self.imul_gi(asm.Size.Q, r, bo)?;
+                cg.ck(self.a.jcc(asm.Cond.No, done))?;
+                cg.ck(self.a.shift_ri(inst.ShiftOp.Sar, asm.Size.Q, asm.Rm.R(cg.S0), 63))?;
+                cg.ck(self.a.mov_ri(asm.Size.Q, r, MAX64))?;
+                self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, r, cg.S0);
+                cg.ck(self.a.bind(done))?;
+            } else if t.signed {
+                let done = self.a.new_label();
+                self.a.mov_rr(asm.Size.Q, cg.S0, r);
+                self.alu_gi(bin_alu(op)?, asm.Size.Q, r, bo)?;
+                cg.ck(self.a.jcc(asm.Cond.No, done))?;
+                cg.ck(self.a.shift_ri(inst.ShiftOp.Sar, asm.Size.Q, asm.Rm.R(cg.S0), 63))?;
+                cg.ck(self.a.mov_ri(asm.Size.Q, r, MAX64))?;
+                self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, r, cg.S0);
+                cg.ck(self.a.bind(done))?;
+            } else {
+                self.alu_gi(bin_alu(op)?, asm.Size.Q, r, bo)?;
+                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, if op == tk.IR_T_ADD_DOT_SAT then -1i64 else 0i64))?;
+                cg.ck(self.a.cmov(asm.Cond.B, asm.Size.Q, r, asm.Rm.R(cg.S0)))?;
+            }
+        } else {
+            return Result.Err(cg.bad("not an int binary op"));
+        }
+        return self.bind_g(v, r);
+    }
+
+    // `u64` `mul` / `mul.sat` through `rdx:rax`.
+    fn mul_u64(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        self.reserve_g(asm.RAX)?;
+        self.reserve_g(asm.RDX)?;
+        let br = self.read_g(b)?;
+        self.copy_to_g(a, asm.RAX)?;
+        cg.ck(self.a.unary(inst.UnaryOp.Mul, asm.Size.Q, asm.Rm.R(br)))?;
+        if op == tk.IR_T_KW_MUL {
+            self.jtrap(asm.Cond.O, cg.PK_OVERFLOW)?;
+        } else {
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, -1))?;
+            cg.ck(self.a.cmov(asm.Cond.O, asm.Size.Q, asm.RAX, asm.Rm.R(cg.S0)))?;
+        }
+        return self.bind_g(v, asm.RAX);
+    }
+
+    // `div rem` on ints.
+    pub fn int_divrem(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if op != tk.IR_T_KW_DIV && op != tk.IR_T_KW_REM { return Result.Err(cg.bad("not a div or rem op")); }
+        let bc = self.int_const(b);
+        let mut b_is_const = false;
+        let mut b_is_zero = false;
+        let mut b_is_neg1 = false;
+        match bc {
+            Option.Some(c) => {
+                b_is_const = true;
+                b_is_zero = c.hi == 0 && c.lo == 0;
+                b_is_neg1 = c.hi == 0xffff_ffff_ffff_ffff && c.lo == 0xffff_ffff_ffff_ffff;
+            }
+            Option.None => {}
+        }
+        if b_is_zero {
+            self.trap_now(cg.PK_DIV_BY_ZERO)?;
+            let r = self.alloc_g()?;
+            return self.bind_g(v, r);
+        }
+        self.reserve_g(asm.RAX)?;
+        self.reserve_g(asm.RDX)?;
+        let br = self.read_g(b)?;
+        let ar = self.read_g(a)?;
+        if !b_is_const {
+            self.a.test_rr(asm.Size.Q, br, br);
+            self.jtrap(asm.Cond.E, cg.PK_DIV_BY_ZERO)?;
+        }
+        if t.signed && (!b_is_const || b_is_neg1) {
+            let ok = self.a.new_label();
+            if !b_is_const {
+                cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, br, -1))?;
+                cg.ck(self.a.jcc(asm.Cond.Ne, ok))?;
+            }
+            let min = int_min(t);
+            if min == MIN64 {
+                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, min))?;
+                self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, ar, cg.S0);
+            } else {
+                cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, ar, min))?;
+            }
+            self.jtrap(asm.Cond.E, cg.PK_OVERFLOW)?;
+            cg.ck(self.a.bind(ok))?;
+        }
+        self.a.mov_rr(asm.Size.Q, asm.RAX, ar);
+        if t.signed {
+            self.a.cqo();
+            cg.ck(self.a.unary(inst.UnaryOp.Idiv, asm.Size.Q, asm.Rm.R(br)))?;
+        } else {
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RDX, asm.RDX);
+            cg.ck(self.a.unary(inst.UnaryOp.Div, asm.Size.Q, asm.Rm.R(br)))?;
+        }
+        return self.bind_g(v, if op == tk.IR_T_KW_DIV then asm.RAX else asm.RDX);
+    }
+
+    pub fn int_neg(&mut self, t: arith.IntTy, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let r = self.take_g(a)?;
+        let s = if t.bits == 8 then asm.Size.B else if t.bits == 16 then asm.Size.W else if t.bits == 32 then asm.Size.D else asm.Size.Q;
+        cg.ck(self.a.unary(inst.UnaryOp.Neg, s, asm.Rm.R(r)))?;
+        if t.signed { self.jtrap(asm.Cond.O, cg.PK_OVERFLOW)?; }
+        self.norm(r, t)?;
+        return self.bind_g(v, r);
+    }
+
+    // `shl shr shl.wrap`.
+    pub fn shift(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, n: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if op != tk.IR_T_KW_SHL && op != tk.IR_T_KW_SHR && op != tk.IR_T_SHL_DOT_WRAP {
+            return Result.Err(cg.bad("not a shift op"));
+        }
+        let bits = t.bits as u64;
+        let is_shl = op != tk.IR_T_KW_SHR;
+        let sop = if is_shl then inst.ShiftOp.Shl else if t.signed then inst.ShiftOp.Sar else inst.ShiftOp.Shr;
+        match self.int_const(n) {
+            Option.Some(c) => {
+                let mut k: u8 = 0;
+                if op == tk.IR_T_SHL_DOT_WRAP {
+                    k = (c.lo & (bits - 1)) as% u8;
+                } else if c.hi != 0 || c.lo >= bits {
+                    self.trap_now(cg.PK_OVERFLOW)?;
+                    let r = self.new_g(a)?;
+                    return self.bind_g(v, r);
+                } else {
+                    k = c.lo as% u8;
+                }
+                let r = self.take_g(a)?;
+                if k != 0 { cg.ck(self.a.shift_ri(sop, asm.Size.Q, asm.Rm.R(r), k))?; }
+                if is_shl { self.norm(r, t)?; }
+                return self.bind_g(v, r);
+            }
+            Option.None => {}
+        }
+        self.reserve_g(asm.RCX)?;
+        self.copy_to_g(n, asm.RCX)?;
+        if op == tk.IR_T_SHL_DOT_WRAP {
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, asm.RCX, (bits - 1) as% i64))?;
+        } else {
+            cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, asm.RCX, bits as% i64))?;
+            self.jtrap(asm.Cond.Ae, cg.PK_OVERFLOW)?;
+        }
+        let r = self.take_g(a)?;
+        cg.ck(self.a.shift_cl(sop, asm.Size.Q, asm.Rm.R(r)))?;
+        if is_shl { self.norm(r, t)?; }
+        return self.bind_g(v, r);
+    }
+
+    // `popcount clz ctz`.
+    pub fn count(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let r = self.take_g(a)?;
+        if t.signed && t.bits < 64 { self.norm_into(r, r, arith.IntTy.new(t.bits, false))?; }
+        if op == tk.IR_T_KW_POPCOUNT {
+            // every level has `popcnt` (x86-64-v2)
+            cg.ck(self.a.popcnt(asm.Size.Q, r, asm.Rm.R(r)))?;
+        } else if op == tk.IR_T_KW_CLZ {
+            cg.ck(self.a.bsr(asm.Size.Q, cg.S0, asm.Rm.R(r)))?;
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, -1))?;
+            cg.ck(self.a.cmov(asm.Cond.E, asm.Size.Q, cg.S0, asm.Rm.R(cg.S1)))?;
+            cg.ck(self.a.mov_ri(asm.Size.Q, r, (t.bits as i64) - 1))?;
+            self.a.alu_rr(inst.AluOp.Sub, asm.Size.Q, r, cg.S0);
+        } else if op == tk.IR_T_KW_CTZ {
+            cg.ck(self.a.bsf(asm.Size.Q, cg.S0, asm.Rm.R(r)))?;
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, t.bits as i64))?;
+            cg.ck(self.a.cmov(asm.Cond.E, asm.Size.Q, cg.S0, asm.Rm.R(cg.S1)))?;
+            self.a.mov_rr(asm.Size.Q, r, cg.S0);
+        } else {
+            return Result.Err(cg.bad("not a bit count op"));
+        }
+        return self.bind_g(v, r);
+    }
+
+    pub fn mul_wide(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        self.layout_of(rt)?;
+        let l = &self.cx.layouts;
+        let (_, _, _, sh) = lay.of(l, rt);
+        if sh != layout.SH_FIELDS || lay.fields(l, rt) != 2 {
+            return Result.Err(cg.bad("mul.wide result must be a pair"));
+        }
+        let (_, o0, t0) = lay.field(l, rt, 0);
+        let (_, o1, _) = lay.field(l, rt, 1);
+        let mut bits: u8 = 0;
+        let mut signed = false;
+        match self.sk(t0) {
+            Option.Some(k) => {
+                match k {
+                    cg.Sk.Int(it) => {
+                        if it.bits == 32 || it.bits == 64 {
+                            bits = it.bits;
+                            signed = it.signed;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        if bits == 0 { return Result.Err(cg.bad("mul.wide needs a 32- or 64-bit int")); }
+        if bits == 32 {
+            // the operands are normalized to 64 bits: their product is exact
+            let bo = self.read_gi(b)?;
+            let r = self.new_g(a)?;
+            self.imul_gi(asm.Size.Q, r, bo)?;
+            let d = self.def_mem(v)?;
+            self.a.mov_rr(asm.Size.Q, cg.S0, r);
+            cg.ck(self.a.shift_ri(if signed then inst.ShiftOp.Sar else inst.ShiftOp.Shr, asm.Size.Q, asm.Rm.R(cg.S0), 32))?;
+            cg.ck(self.a.mov_mr(asm.Size.D, cg.disp(d, o0 as% i64)?, cg.S0))?;
+            cg.ck(self.a.mov_mr(asm.Size.D, cg.disp(d, o1 as% i64)?, r))?;
+            return Result.Ok(());
+        }
+        self.reserve_g(asm.RAX)?;
+        self.reserve_g(asm.RDX)?;
+        let br = self.read_g(b)?;
+        self.copy_to_g(a, asm.RAX)?;
+        cg.ck(self.a.unary(if signed then inst.UnaryOp.Imul else inst.UnaryOp.Mul, asm.Size.Q, asm.Rm.R(br)))?;
+        let d = self.def_mem(v)?;
+        cg.ck(self.a.mov_mr(asm.Size.Q, cg.disp(d, o0 as% i64)?, asm.RDX))?;
+        cg.ck(self.a.mov_mr(asm.Size.Q, cg.disp(d, o1 as% i64)?, asm.RAX))?;
+        return Result.Ok(());
+    }
+
+    // ---- floats
+
+    // `add sub mul div rem neg` on floats of precision p; `args`: the one or two operands.
+    pub fn float_op(&mut self, op: u16, p: inst.Prec, args: cg.Args, v: u32) -> Result<(), cg.Fault> {
+        if op == tk.IR_T_KW_NEG {
+            let r = self.take_x(self.arg(args, 0)?, p)?;
+            match p {
+                inst.Prec.F32 => { cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x8000_0000))?; }
+                inst.Prec.F64 => { cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MIN64))?; }
+            }
+            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            cg.ck(self.a.logic_p(inst.PLogic.Xor, p, r, asm.XRm.X(cg.xs0())))?;
+            return self.bind(v, cg.R.X(r));
+        }
+        if op == tk.IR_T_KW_REM { return self.fmod(p, self.arg(args, 0)?, self.arg(args, 1)?, v); }
+        let mut sop = inst.SseOp.Add;
+        if op == tk.IR_T_KW_ADD {
+            sop = inst.SseOp.Add;
+        } else if op == tk.IR_T_KW_SUB {
+            sop = inst.SseOp.Sub;
+        } else if op == tk.IR_T_KW_MUL {
+            sop = inst.SseOp.Mul;
+        } else if op == tk.IR_T_KW_DIV {
+            sop = inst.SseOp.Div;
+        } else {
+            return Result.Err(cg.bad("not a float binary op"));
+        }
+        let bx = self.read_x(self.arg(args, 1)?, p)?;
+        let r = self.take_x(self.arg(args, 0)?, p)?;
+        cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
+        return self.bind(v, cg.R.X(r));
+    }
+
+    // Truncated remainder (C `fmod`): exact via x87 `fprem`; a NaN operand propagates as in
+    // `x + y`.
+    fn fmod(&mut self, p: inst.Prec, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        self.reserve_g(asm.RAX)?;
+        let ax = self.read_x(a, p)?;
+        let bx = self.read_x(b, p)?;
+        let r = self.alloc_x()?;
+        let s = self.fscratch()?;
+        let nan = self.a.new_label();
+        let done = self.a.new_label();
+        let again = self.a.new_label();
+        cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+        cg.ck(self.a.jcc(asm.Cond.P, nan))?;
+        cg.ck(self.a.movs_store(p, s, bx))?;
+        cg.ck(self.a.movs_store(p, cg.disp(s, 8)?, ax))?;
+        cg.ck(self.a.fld(p, s))?;
+        cg.ck(self.a.fld(p, cg.disp(s, 8)?))?;
+        cg.ck(self.a.bind(again))?;
+        self.a.fprem();
+        self.a.fnstsw_ax();
+        cg.ck(self.a.test_ri(asm.Size.D, asm.Rm.R(asm.RAX), 0x400))?;
+        cg.ck(self.a.jcc(asm.Cond.Ne, again))?;
+        cg.ck(self.a.fstp(p, s))?;
+        self.a.fstp_st0();
+        cg.ck(self.a.movs(p, r, asm.XRm.M(s)))?;
+        cg.ck(self.a.jmp(done))?;
+        cg.ck(self.a.bind(nan))?;
+        self.a.movaps(r, ax);
+        cg.ck(self.a.sse(inst.SseOp.Add, p, r, asm.XRm.X(bx)))?;
+        cg.ck(self.a.bind(done))?;
+        return self.bind(v, cg.R.X(r));
+    }
+
+    // An f16 / bf16 / f32 / f64 operand as an f32 or f64 register value (f16 / bf16 widen to
+    // f32 exactly). Returns the register and its precision.
+    pub fn float_in(&mut self, o: cg.Opnd, f: u32) -> Result<(asm.Xmm, inst.Prec), cg.Fault> {
+        if f == vtypes.F32 { return Result.Ok((self.read_x(o, inst.Prec.F32)?, inst.Prec.F32)); }
+        if f == vtypes.F64 { return Result.Ok((self.read_x(o, inst.Prec.F64)?, inst.Prec.F64)); }
+        if f == vtypes.F16 || f == vtypes.BF16 {
+            let g = self.read_g(o)?;
+            let x = self.alloc_x()?;
+            self.half_to_f32(g, f == vtypes.BF16, x)?;
+            return Result.Ok((x, inst.Prec.F32));
+        }
+        return Result.Err(cg.bad("unknown float format"));
     }
 
     // Converts the f16 (`bf16`: bf16) bits in g to an f32 in x, exactly; a NaN becomes the
     // canonical quiet NaN with its sign kept.
     pub fn half_to_f32(&mut self, g: asm.Gpr, bf16: bool, x: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("ops.half_to_f32"));
+        let special = self.a.new_label();
+        let sub = self.a.new_label();
+        let sign = self.a.new_label();
+        let inf = self.a.new_label();
+        cg.ck(self.a.movzx(asm.Size.D, cg.S0, asm.Size.W, asm.Rm.R(g)))?;
+        let emask: i64 = if bf16 then 0x7f80 else 0x7c00;
+        let mshift: u8 = if bf16 then 16 else 13;
+        let bias_adj: i64 = if bf16 then 0 else 0x3800_0000;
+        let mmask: i64 = if bf16 then 0x7f else 0x3ff;
+        self.a.mov_rr(asm.Size.D, cg.S1, cg.S0);
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S1, emask))?;
+        cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.D, cg.S1, emask))?;
+        cg.ck(self.a.jcc(asm.Cond.E, special))?;
+        if !bf16 {
+            self.a.test_rr(asm.Size.D, cg.S1, cg.S1);
+            cg.ck(self.a.jcc(asm.Cond.E, sub))?;
+        }
+        // normal (bf16: also zero and subnormals, which shift exactly)
+        self.a.mov_rr(asm.Size.D, cg.S1, cg.S0);
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S1, 0x7fff))?;
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.D, asm.Rm.R(cg.S1), mshift))?;
+        if bias_adj != 0 { cg.ck(self.a.alu_ri(inst.AluOp.Add, asm.Size.D, cg.S1, bias_adj))?; }
+        cg.ck(self.a.jmp(sign))?;
+        // infinity or NaN
+        cg.ck(self.a.bind(special))?;
+        cg.ck(self.a.test_ri(asm.Size.D, asm.Rm.R(cg.S0), mmask))?;
+        cg.ck(self.a.jcc(asm.Cond.E, inf))?;
+        cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 0x7fc0_0000))?;
+        cg.ck(self.a.jmp(sign))?;
+        cg.ck(self.a.bind(inf))?;
+        cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 0x7f80_0000))?;
+        cg.ck(self.a.jmp(sign))?;
+        // f16 subnormal: m * 2^-24
+        cg.ck(self.a.bind(sub))?;
+        if !bf16 {
+            self.a.mov_rr(asm.Size.D, cg.S1, cg.S0);
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S1, 0x3ff))?;
+            cg.ck(self.a.cvtsi2s(inst.Prec.F32, x, asm.Size.D, asm.Rm.R(cg.S1)))?;
+            cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 0x3380_0000))?;
+            cg.ck(self.a.mov_xg(asm.Size.D, cg.xs1(), cg.S1))?;
+            cg.ck(self.a.sse(inst.SseOp.Mul, inst.Prec.F32, x, asm.XRm.X(cg.xs1())))?;
+            cg.ck(self.a.mov_gx(asm.Size.D, cg.S1, x))?;
+        }
+        cg.ck(self.a.bind(sign))?;
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S0, 0x8000))?;
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.D, asm.Rm.R(cg.S0), 16))?;
+        self.a.alu_rr(inst.AluOp.Or, asm.Size.D, cg.S1, cg.S0);
+        return cg.ck(self.a.mov_xg(asm.Size.D, x, cg.S1));
+    }
+
+    // ---- compare, select
+
+    // Whether `o` is a fn value (a 16-byte `(code, environment)` pair) or a fn item.
+    pub fn is_fn_operand(&self, o: cg.Opnd) -> bool {
+        if o.kind == model.O_FUNC { return true; }
+        if o.kind == model.O_VALUE {
+            let t = self.oty(o);
+            return t != cg.NONE && (t as usize) < self.m.types.len() && self.m.types.tag_of(t) == types.TK_FN;
+        }
+        return false;
+    }
+
+    // Word `k` of a fn value into `dst`.
+    fn fn_word(&mut self, o: cg.Opnd, k: i64, dst: asm.Gpr) -> Result<(), cg.Fault> {
+        match self.msrc(o)? {
+            cg.MSrc.Mem(m) => { return cg.ck(self.a.mov_rm(asm.Size.Q, dst, cg.disp(m, 8 * k)?)); }
+            cg.MSrc.Func(f) => {
+                if k == 0 {
+                    let sym = self.func_sym(f)?;
+                    return cg.ck(self.a.lea(asm.Size.Q, dst, asm.Mem.rip_sym(sym, 0)));
+                }
+                self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, dst, dst);
+                return Result.Ok(());
+            }
+            cg.MSrc.Str(_) => { return Result.Err(cg.bad("string literal compared as a fn value")); }
+        }
+    }
+
+    // `eq ne lt le gt ge` on any scalar kind: the bool result.
+    pub fn compare(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if self.is_fn_operand(a) || self.is_fn_operand(b) {
+            if op != tk.IR_T_KW_EQ && op != tk.IR_T_KW_NE { return Result.Err(cg.bad("ordered compare of fn values")); }
+            // fn values: equal iff code and environment are equal
+            let r = self.alloc_g()?;
+            let r2 = self.alloc_g()?;
+            self.fn_word(a, 0, r)?;
+            self.fn_word(b, 0, cg.S0)?;
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, r, cg.S0);
+            self.fn_word(a, 1, cg.S0)?;
+            self.fn_word(b, 1, r2)?;
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, cg.S0, r2);
+            self.a.alu_rr(inst.AluOp.Or, asm.Size.Q, r, cg.S0);
+            self.a.setcc(if op == tk.IR_T_KW_EQ then asm.Cond.E else asm.Cond.Ne, r);
+            cg.ck(self.a.movzx(asm.Size.D, r, asm.Size.B, asm.Rm.R(r)))?;
+            return self.bind_g(v, r);
+        }
+        let k = match self.osk(a) {
+            Option.Some(s) => Option.Some(s),
+            Option.None => self.osk(b),
+        };
+        match k {
+            Option.None => {
+                let mut x = arith.I128.{ hi: 0, lo: 0 };
+                match self.int_const(a) {
+                    Option.Some(c) => { x = c; }
+                    Option.None => { return Result.Err(cg.bad("compare of non-scalar operands")); }
+                }
+                let mut y = arith.I128.{ hi: 0, lo: 0 };
+                match self.int_const(b) {
+                    Option.Some(c) => { y = c; }
+                    Option.None => { return Result.Err(cg.bad("compare of non-scalar operands")); }
+                }
+                let mut rv: u64 = 0;
+                match arith.wide_cmp(op, x, y) {
+                    Result.Ok(r) => { rv = r; }
+                    Result.Err(_) => { return Result.Err(cg.bad("not a compare op")); }
+                }
+                let g = self.alloc_g()?;
+                cg.ck(self.a.mov_ri(asm.Size.D, g, rv as% i64))?;
+                return self.bind_g(v, g);
+            }
+            Option.Some(sk) => {
+                match sk {
+                    cg.Sk.Float(f) => {
+                        let (ax, p) = self.float_in(a, f)?;
+                        let (bx, _) = self.float_in(b, f)?;
+                        let r = self.alloc_g()?;
+                        if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE {
+                            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+                            let c1 = if op == tk.IR_T_KW_EQ then asm.Cond.E else asm.Cond.Ne;
+                            let c2 = if op == tk.IR_T_KW_EQ then asm.Cond.Np else asm.Cond.P;
+                            let lop = if op == tk.IR_T_KW_EQ then inst.AluOp.And else inst.AluOp.Or;
+                            self.a.setcc(c1, r);
+                            self.a.setcc(c2, cg.S0);
+                            self.a.alu_rr(lop, asm.Size.B, r, cg.S0);
+                        } else if op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE {
+                            cg.ck(self.a.ucomis(p, bx, asm.XRm.X(ax)))?;
+                            self.a.setcc(if op == tk.IR_T_KW_LT then asm.Cond.A else asm.Cond.Ae, r);
+                        } else if op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE {
+                            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+                            self.a.setcc(if op == tk.IR_T_KW_GT then asm.Cond.A else asm.Cond.Ae, r);
+                        } else {
+                            return Result.Err(cg.bad("not a compare op"));
+                        }
+                        cg.ck(self.a.movzx(asm.Size.D, r, asm.Size.B, asm.Rm.R(r)))?;
+                        return self.bind_g(v, r);
+                    }
+                    _ => {
+                        let signed = match sk {
+                            cg.Sk.Int(t) => t.signed,
+                            _ => false,
+                        };
+                        let mut lhs = a;
+                        let mut rhs = b;
+                        let mut cop = op;
+                        if a.kind == model.O_CONST && b.kind != model.O_CONST {
+                            lhs = b;
+                            rhs = a;
+                            cop = mirror(op);
+                        }
+                        let ar = self.read_g(lhs)?;
+                        let bo = self.read_gi(rhs)?;
+                        let r = self.alloc_g()?;
+                        self.alu_gi(inst.AluOp.Cmp, asm.Size.Q, ar, bo)?;
+                        let c = cmp_cond(cop, signed)?;
+                        self.a.setcc(c, r);
+                        cg.ck(self.a.movzx(asm.Size.D, r, asm.Size.B, asm.Rm.R(r)))?;
+                        return self.bind_g(v, r);
+                    }
+                }
+            }
+        }
+    }
+
+    // `c ? a : b` without a branch on `c`: one `cmov` for an integer-class value; a float goes
+    // through GPRs (`movd` / `movq`, `cmov`, back); an aggregate or fat pointer is selected word
+    // by word (both words loaded, `cmov`, stored), so the memory accesses do not depend on `c`.
+    pub fn select(&mut self, c: cg.Opnd, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        let cls = self.vcls(rt)?;
+        match self.int_const(c) {
+            Option.Some(k) => {
+                let o = if k.hi != 0 || k.lo != 0 then a else b;
+                match cls {
+                    abi.VCls.G.{ bytes: _, signed: _ } => {
+                        let r = self.new_g(o)?;
+                        return self.bind_g(v, r);
+                    }
+                    abi.VCls.X(p) => {
+                        let r = self.new_x(o, p)?;
+                        return self.bind(v, cg.R.X(r));
+                    }
+                    abi.VCls.K.{ n: _, w: _ } => {
+                        let s = self.read_k(o)?;
+                        let r = self.alloc_k()?;
+                        self.kmov_kk(r, s)?;
+                        return self.bind(v, cg.R.K(r));
+                    }
+                    abi.VCls.M.{ size, al: _ } => {
+                        let s = self.msrc(o)?;
+                        let d = self.def_mem(v)?;
+                        return self.copy_mem(d, s, size);
+                    }
+                    abi.VCls.V.{ size } => {
+                        let s = self.msrc(o)?;
+                        let d = self.def_mem(v)?;
+                        return self.copy_mem(d, s, size);
+                    }
+                }
+            }
+            Option.None => {}
+        }
+        match cls {
+            abi.VCls.G.{ bytes: _, signed: _ } => {
+                let cr = self.read_g(c)?;
+                let ar = self.read_g(a)?;
+                let r = self.new_g(b)?;
+                self.a.test_rr(asm.Size.D, cr, cr);
+                cg.ck(self.a.cmov(asm.Cond.Ne, asm.Size.Q, r, asm.Rm.R(ar)))?;
+                return self.bind_g(v, r);
+            }
+            abi.VCls.X(p) => {
+                let cr = self.read_g(c)?;
+                let ax = self.read_x(a, p)?;
+                let bx = self.read_x(b, p)?;
+                let r = self.alloc_x()?;
+                let s = match p {
+                    inst.Prec.F32 => asm.Size.D,
+                    inst.Prec.F64 => asm.Size.Q,
+                };
+                cg.ck(self.a.mov_gx(s, cg.S0, bx))?;
+                cg.ck(self.a.mov_gx(s, cg.S1, ax))?;
+                self.a.test_rr(asm.Size.D, cr, cr);
+                cg.ck(self.a.cmov(asm.Cond.Ne, s, cg.S0, asm.Rm.R(cg.S1)))?;
+                cg.ck(self.a.mov_xg(s, r, cg.S0))?;
+                return self.bind(v, cg.R.X(r));
+            }
+            abi.VCls.K.{ n: _, w: _ } => {
+                let cr = self.read_g(c)?;
+                let ka = self.read_k(a)?;
+                let kb = self.read_k(b)?;
+                let r = self.alloc_k()?;
+                self.kmov_gk(cg.S0, kb, 64)?;
+                self.kmov_gk(cg.S1, ka, 64)?;
+                self.a.test_rr(asm.Size.D, cr, cr);
+                cg.ck(self.a.cmov(asm.Cond.Ne, asm.Size.Q, cg.S0, asm.Rm.R(cg.S1)))?;
+                self.kmov_kg(r, cg.S0)?;
+                return self.bind(v, cg.R.K(r));
+            }
+            abi.VCls.M.{ size, al: _ } => {
+                let cr = self.read_g(c)?;
+                let sa = self.msrc(a)?;
+                let sb = self.msrc(b)?;
+                let t = self.alloc_g()?;
+                let d = self.def_mem(v)?;
+                return self.select_mem(cr, t, d, sa, sb, size);
+            }
+            abi.VCls.V.{ size } => {
+                let cr = self.read_g(c)?;
+                let sa = self.msrc(a)?;
+                let sb = self.msrc(b)?;
+                let t = self.alloc_g()?;
+                let d = self.def_mem(v)?;
+                return self.select_mem(cr, t, d, sa, sb, size);
+            }
+        }
+    }
+
+    // Word `k` (8 bytes at offset `8 * k`) of an aggregate-class operand into `dst`, without
+    // changing the flags.
+    fn mword(&mut self, s: cg.MSrc, k: i64, dst: asm.Gpr) -> Result<(), cg.Fault> {
+        match s {
+            cg.MSrc.Mem(m) => { return cg.ck(self.a.mov_rm(asm.Size.Q, dst, cg.disp(m, 8 * k)?)); }
+            cg.MSrc.Str(st) => {
+                if k == 0 {
+                    let sym = self.str_sym(st)?;
+                    return cg.ck(self.a.lea(asm.Size.Q, dst, asm.Mem.rip_sym(sym, 0)));
+                }
+                let n = self.str_len(st)?;
+                return cg.ck(self.a.mov_ri(asm.Size.Q, dst, n));
+            }
+            cg.MSrc.Func(f) => {
+                if k == 0 {
+                    let sym = self.func_sym(f)?;
+                    return cg.ck(self.a.lea(asm.Size.Q, dst, asm.Mem.rip_sym(sym, 0)));
+                }
+                return cg.ck(self.a.mov_ri(asm.Size.Q, dst, 0));
+            }
+        }
+    }
+
+    // `d = cr ? sa : sb` over `size` bytes: per word `S0 = b`, `t = a`, `test`, `cmovne`, store.
+    // Up to `SELECT_UNROLL` words are unrolled; a longer value loops over its words with a
+    // counter. The tail below 8 bytes uses 4/2/1-byte loads and a 32-bit `cmov`.
+    fn select_mem(&mut self, cr: asm.Gpr, t: asm.Gpr, d: asm.Mem, sa: cg.MSrc, sb: cg.MSrc, size: u32) -> Result<(), cg.Fault> {
+        let n8 = size / 8;
+        if n8 <= SELECT_UNROLL {
+            for k in 0..n8 {
+                let ki = k as i64;
+                self.mword(sb, ki, cg.S0)?;
+                self.mword(sa, ki, t)?;
+                self.a.test_rr(asm.Size.D, cr, cr);
+                cg.ck(self.a.cmov(asm.Cond.Ne, asm.Size.Q, cg.S0, asm.Rm.R(t)))?;
+                cg.ck(self.a.mov_mr(asm.Size.Q, cg.disp(d, 8 * ki)?, cg.S0))?;
+            }
+        } else {
+            let (ab, ad) = select_src_base(sa)?;
+            let (bb, bd) = select_src_base(sb)?;
+            let (db, dd) = select_base(d)?;
+            if is_scratch_gpr(ab) || is_scratch_gpr(bb) || is_scratch_gpr(db) {
+                return Result.Err(cg.bad("internal: word select base is a scratch register"));
+            }
+            if ad < -0x7fff_fff8 || bd < -0x7fff_fff8 || dd < -0x7fff_fff8 {
+                return Result.Err(cg.unsup("disp"));
+            }
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, n8 as i64))?;
+            let top = self.a.new_label();
+            cg.ck(self.a.bind(top))?;
+            cg.ck(self.a.mov_rm(asm.Size.Q, cg.S0, asm.Mem.index(bb, cg.S1, asm.Scale.S8, bd - 8)))?;
+            cg.ck(self.a.mov_rm(asm.Size.Q, t, asm.Mem.index(ab, cg.S1, asm.Scale.S8, ad - 8)))?;
+            self.a.test_rr(asm.Size.D, cr, cr);
+            cg.ck(self.a.cmov(asm.Cond.Ne, asm.Size.Q, cg.S0, asm.Rm.R(t)))?;
+            cg.ck(self.a.mov_mr(asm.Size.Q, asm.Mem.index(db, cg.S1, asm.Scale.S8, dd - 8), cg.S0))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Sub, asm.Size.Q, cg.S1, 1))?;
+            cg.ck(self.a.jcc(asm.Cond.Ne, top))?;
+        }
+        let mut rest = size % 8;
+        if rest == 0 { return Result.Ok(()); }
+        let mut off = (n8 as i64) * 8;
+        let mut ma = asm.Mem.base(asm.RBP, 0);
+        match sa {
+            cg.MSrc.Mem(m) => { ma = m; }
+            _ => { return Result.Err(cg.bad("internal: a string or fn operand selected as a non-fat value")); }
+        }
+        let mut mb = asm.Mem.base(asm.RBP, 0);
+        match sb {
+            cg.MSrc.Mem(m) => { mb = m; }
+            _ => { return Result.Err(cg.bad("internal: a string or fn operand selected as a non-fat value")); }
+        }
+        if rest >= 4 {
+            self.sized_load(cg.S0, cg.disp(mb, off)?, 4, false)?;
+            self.sized_load(t, cg.disp(ma, off)?, 4, false)?;
+            self.a.test_rr(asm.Size.D, cr, cr);
+            cg.ck(self.a.cmov(asm.Cond.Ne, asm.Size.D, cg.S0, asm.Rm.R(t)))?;
+            cg.ck(self.a.mov_mr(asm.Size.D, cg.disp(d, off)?, cg.S0))?;
+            off = off + 4;
+            rest = rest - 4;
+        }
+        if rest >= 2 {
+            self.sized_load(cg.S0, cg.disp(mb, off)?, 2, false)?;
+            self.sized_load(t, cg.disp(ma, off)?, 2, false)?;
+            self.a.test_rr(asm.Size.D, cr, cr);
+            cg.ck(self.a.cmov(asm.Cond.Ne, asm.Size.D, cg.S0, asm.Rm.R(t)))?;
+            cg.ck(self.a.mov_mr(asm.Size.W, cg.disp(d, off)?, cg.S0))?;
+            off = off + 2;
+            rest = rest - 2;
+        }
+        if rest >= 1 {
+            self.sized_load(cg.S0, cg.disp(mb, off)?, 1, false)?;
+            self.sized_load(t, cg.disp(ma, off)?, 1, false)?;
+            self.a.test_rr(asm.Size.D, cr, cr);
+            cg.ck(self.a.cmov(asm.Cond.Ne, asm.Size.D, cg.S0, asm.Rm.R(t)))?;
+            cg.ck(self.a.mov_mr(asm.Size.B, cg.disp(d, off)?, cg.S0))?;
+        }
+        return Result.Ok(());
+    }
+
+    // `not` on an int or a bool.
+    pub fn op_not(&mut self, a: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        match self.sk(rt) {
+            Option.Some(k) => {
+                match k {
+                    cg.Sk.Int(t) => {
+                        let r = self.take_g(a)?;
+                        cg.ck(self.a.unary(inst.UnaryOp.Not, asm.Size.Q, asm.Rm.R(r)))?;
+                        if !t.signed { self.norm(r, t)?; }
+                        return self.bind_g(v, r);
+                    }
+                    cg.Sk.Bool => {
+                        let r = self.take_g(a)?;
+                        cg.ck(self.a.alu_ri(inst.AluOp.Xor, asm.Size.D, r, 1))?;
+                        return self.bind_g(v, r);
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        return Result.Err(cg.bad("not on a non-int type"));
+    }
+
+    // ---- aggregates and enums
+
+    // `make`: `args` are the fields or elements.
+    pub fn make(&mut self, args: cg.Args, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        self.layout_of(rt)?;
+        let d = self.def_mem(v)?;
+        let (_, _, _, sh) = lay.of(&self.cx.layouts, rt);
+        if sh == layout.SH_FIELDS {
+            let nf = lay.fields(&self.cx.layouts, rt);
+            if nf != (args.n as usize) {
+                return Result.Err(cg.bad("make: operand count differs from the field count"));
+            }
+            for k in 0..nf {
+                let (_, off, ft) = lay.field(&self.cx.layouts, rt, k);
+                let c = self.vcls(ft)?;
+                let o = self.arg(args, k as% u32)?;
+                self.store_cls(o, c, cg.disp(d, off as% i64)?)?;
+            }
+            return Result.Ok(());
+        }
+        if sh == layout.SH_ARRAY {
+            let (_, elem, stride, len) = lay.array(&self.cx.layouts, self.m, rt);
+            if len != (args.n as u64) {
+                return Result.Err(cg.bad("make: operand count differs from the array length"));
+            }
+            let c = self.vcls(elem)?;
+            for k in 0..args.n {
+                let mut off: i64 = 0;
+                match checked_mul_i64(k as u64, stride) {
+                    Option.Some(o) => { off = o; }
+                    Option.None => { return Result.Err(cg.unsup("displacement out of range")); }
+                }
+                self.store_cls(self.arg(args, k)?, c, cg.disp(d, off)?)?;
+            }
+            return Result.Ok(());
+        }
+        return Result.Err(cg.bad("make of a non-aggregate type"));
+    }
+
+    // Bounds-checks a dynamic array index and returns the element address in a fresh register.
+    fn elem_ptr(&mut self, base: asm.Mem, i: cg.Opnd, stride: u64, len: u64) -> Result<asm.Mem, cg.Fault> {
+        let ir = self.read_g(i)?;
+        if len <= 0x7fff_ffff {
+            cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, ir, len as% i64))?;
+        } else {
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, len as% i64))?;
+            self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, ir, cg.S0);
+        }
+        self.jtrap(asm.Cond.Ae, cg.PK_BOUNDS)?;
+        let r = self.alloc_g()?;
+        cg.ck(self.a.lea(asm.Size.Q, r, base))?;
+        self.index_into(r, ir, stride)?;
+        return Result.Ok(asm.Mem.base(r, 0));
+    }
+
+    // `r += ir * stride`.
+    fn index_into(&mut self, r: asm.Gpr, ir: asm.Gpr, stride: u64) -> Result<(), cg.Fault> {
+        if stride == 1 { return cg.ck(self.a.lea(asm.Size.Q, r, asm.Mem.index(r, ir, asm.Scale.S1, 0))); }
+        if stride == 2 { return cg.ck(self.a.lea(asm.Size.Q, r, asm.Mem.index(r, ir, asm.Scale.S2, 0))); }
+        if stride == 4 { return cg.ck(self.a.lea(asm.Size.Q, r, asm.Mem.index(r, ir, asm.Scale.S4, 0))); }
+        if stride == 8 { return cg.ck(self.a.lea(asm.Size.Q, r, asm.Mem.index(r, ir, asm.Scale.S8, 0))); }
+        if stride == 0 { return Result.Ok(()); }
+        if stride <= 0x7fff_ffff {
+            cg.ck(self.a.imul_rri(asm.Size.Q, cg.S0, asm.Rm.R(ir), stride as% i64))?;
+        } else {
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, stride as% i64))?;
+            cg.ck(self.a.imul_rr(asm.Size.Q, cg.S0, asm.Rm.R(ir)))?;
+        }
+        self.a.alu_rr(inst.AluOp.Add, asm.Size.Q, r, cg.S0);
+        return Result.Ok(());
+    }
+
+    pub fn get(&mut self, agg: cg.Opnd, k: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        if agg.kind != model.O_VALUE { return Result.Err(cg.bad("get of a non-value")); }
+        let e = agg.id;
+        let et = self.vty(e)?;
+        self.layout_of(et)?;
+        let (_, _, _, sh) = lay.of(&self.cx.layouts, et);
+        if sh == layout.SH_ARRAY {
+            let (_, elem, stride, len) = lay.array(&self.cx.layouts, self.m, et);
+            // any other index, a constant past the length too, is checked here
+            match const_elem(self.int_const(k), len) {
+                Option.Some(kc) => {
+                    let mut off: i64 = 0;
+                    match checked_mul_i64(stride, kc) {
+                        Option.Some(o) => { off = o; }
+                        Option.None => { return Result.Err(cg.bad("get: element offset overflows")); }
+                    }
+                    return self.part(v, e, off, elem);
+                }
+                Option.None => {}
+            }
+            let base = self.hmem(e)?;
+            let m = self.elem_ptr(base, k, stride, len)?;
+            let c = self.vcls(elem)?;
+            return self.load_cls(v, c, m);
+        }
+        let (off, ft) = self.field(et, k)?;
+        if ft != rt { return Result.Err(cg.bad("get: result type differs from the field type")); }
+        return self.part(v, e, off, ft);
+    }
+
+    pub fn set(&mut self, agg: cg.Opnd, k: cg.Opnd, val: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        let src = self.msrc(agg)?;
+        self.layout_of(rt)?;
+        let (_, lsize, _, sh) = lay.of(&self.cx.layouts, rt);
+        if lsize > 0xffff_ffff { return Result.Err(cg.unsup("aggregate too large")); }
+        let size = lsize as% u32;
+        if sh == layout.SH_ARRAY {
+            let (_, elem, stride, len) = lay.array(&self.cx.layouts, self.m, rt);
+            let mut dst = asm.Mem.base(asm.RBP, 0);
+            match const_elem(self.int_const(k), len) {
+                Option.Some(kc) => {
+                    let d = self.def_mem(v)?;
+                    self.copy_mem(d, src, size)?;
+                    let mut off: i64 = 0;
+                    match checked_mul_i64(kc, stride) {
+                        Option.Some(o) => { off = o; }
+                        Option.None => { return Result.Err(cg.unsup("displacement out of range")); }
+                    }
+                    dst = cg.disp(d, off)?;
+                }
+                Option.None => {
+                    let d = self.def_mem(v)?;
+                    self.copy_mem(d, src, size)?;
+                    dst = self.elem_ptr(d, k, stride, len)?;
+                }
+            }
+            let c = self.vcls(elem)?;
+            return self.store_cls(val, c, dst);
+        }
+        let (off, ft) = self.field(rt, k)?;
+        let d = self.def_mem(v)?;
+        self.copy_mem(d, src, size)?;
+        let dst = cg.disp(d, off)?;
+        let c = self.vcls(ft)?;
+        return self.store_cls(val, c, dst);
+    }
+
+    // `enum.make`: `args` are the variant, then its fields.
+    pub fn enum_make(&mut self, args: cg.Args, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        if args.n == 0 { return Result.Err(cg.bad("enum.make variant")); }
+        let mut tag_i = arith.I128.{ hi: 0, lo: 0 };
+        match self.int_const(self.arg(args, 0)?) {
+            Option.Some(c) => { tag_i = c; }
+            Option.None => { return Result.Err(cg.bad("enum.make variant")); }
+        }
+        self.layout_of(rt)?;
+        let (_, lsize, _, sh) = lay.of(&self.cx.layouts, rt);
+        if sh != layout.SH_ENUM { return Result.Err(cg.bad("enum.make of a non-enum type")); }
+        let nv = lay.variants(&self.cx.layouts, rt) as u64;
+        if tag_i.hi != 0 || tag_i.lo >= nv { return Result.Err(cg.bad("enum.make variant")); }
+        let tag = tag_i.lo as% u32;
+        let nf = lay.variant_fields(&self.cx.layouts, rt, tag);
+        if nf + 1 != (args.n as usize) {
+            return Result.Err(cg.bad("enum.make: operand count differs from the variant's fields"));
+        }
+        if lsize > 0xffff_ffff { return Result.Err(cg.unsup("enum too large")); }
+        let d = self.def_mem(v)?;
+        self.zero_mem(d, lsize as% u32)?;
+        self.store_imm(d, 4, tag as i64)?;
+        for k in 0..nf {
+            let (_, off, ft) = lay.variant_field(&self.cx.layouts, rt, tag, k);
+            let c = self.vcls(ft)?;
+            self.store_cls(self.arg(args, (k + 1) as% u32)?, c, cg.disp(d, off as% i64)?)?;
+        }
+        return Result.Ok(());
+    }
+
+    pub fn op_enum_tag(&mut self, e: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if e.kind != model.O_VALUE { return Result.Err(cg.bad("enum.tag of a non-value")); }
+        let m = self.hmem(e.id)?;
+        let r = self.alloc_g()?;
+        cg.ck(self.a.mov_rm(asm.Size.D, r, m))?;
+        return self.bind_g(v, r);
+    }
+
+    // `enum.get`: field `fld` of variant `var` of the enum value e.
+    pub fn op_enum_get(&mut self, e: cg.Opnd, var: cg.Opnd, fld: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if e.kind != model.O_VALUE { return Result.Err(cg.bad("enum.get of a non-value")); }
+        let (off, ft) = self.enum_field(self.vty(e.id)?, var, fld)?;
+        return self.part(v, e.id, off, ft);
+    }
+
+    // ---- memory, addresses, slices, bounds, prefetches, fn.make
+
+    // `slot`: rt is the pointer type of the result.
+    pub fn op_slot(&mut self, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        let pt = self.pointee(rt)?;
+        self.layout_of(pt)?;
+        let (_, lsize, lal, _) = lay.of(&self.cx.layouts, pt);
+        if lsize > 0xffff_ffff { return Result.Err(cg.unsup("slot larger than 4 GiB")); }
+        if lal > (self.fx.vector_bytes() as u64) {
+            return Result.Err(cg.unsup("slot alignment above the widest vector register"));
+        }
+        let sz = if lsize < 1 then 1u32 else lsize as% u32;
+        let off = self.alloc_frame(sz, lal as% u32)?;
+        return self.def_slot(v, off);
+    }
+
+    pub fn op_load(&mut self, p: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        let c = self.vcls(rt)?;
+        let is_mem = match c {
+            abi.VCls.M.{ size: _, al: _ } => true,
+            _ => false,
+        };
+        if is_mem && self.load_in_place(v, p) { return Result.Ok(()); }
+        let m = self.ptr_mem(p)?;
+        self.load_cls(v, c, m)?;
+        // a mask lane read from memory is set iff any of its bits is (`load_cls` normalizes a
+        // mask value itself)
+        if is_mem {
+            let d = self.hmem(v)?;
+            self.norm_masks(rt, d)?;
+        }
+        return Result.Ok(());
+    }
+
+    pub fn op_store(&mut self, p: cg.Opnd, val: cg.Opnd) -> Result<(), cg.Fault> {
+        let pt = self.oty(p);
+        if pt == cg.NONE { return Result.Err(cg.bad("store through a non-value")); }
+        let c = self.vcls(self.pointee(pt)?)?;
+        let m = self.ptr_mem(p)?;
+        return self.store_cls(val, c, m);
+    }
+
+    // `addr.field`: the address of field k behind p.
+    pub fn op_field_addr(&mut self, p: cg.Opnd, k: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let pt = self.oty(p);
+        if pt == cg.NONE { return Result.Err(cg.bad("addr of a non-value")); }
+        let inner = self.pointee(pt)?;
+        let (off, _) = self.field(inner, k)?;
+        return self.addr_plus(v, p, off);
+    }
+
+    pub fn op_enum_field_addr(&mut self, p: cg.Opnd, var: cg.Opnd, fld: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let pt = self.oty(p);
+        if pt == cg.NONE { return Result.Err(cg.bad("addr of a non-value")); }
+        let inner = self.pointee(pt)?;
+        let (off, _) = self.enum_field(inner, var, fld)?;
+        return self.addr_plus(v, p, off);
+    }
+
+    pub fn elem_addr(&mut self, p: cg.Opnd, k: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let pt = self.oty(p);
+        if pt == cg.NONE { return Result.Err(cg.bad("addr.elem of a non-value")); }
+        let inner = self.pointee(pt)?;
+        let m = self.m;
+        let tag = if (inner as usize) < m.types.len() then m.types.tag_of(inner) else types.TK_NEVER;
+        let mut elem = inner;
+        let mut fat = false;
+        if tag == types.TK_ARRAY {
+            elem = m.types.a_of(inner);
+        } else if tag == types.TK_SLICE {
+            elem = m.types.a_of(inner);
+            fat = true;
+        }
+        self.layout_of(elem)?;
+        let (_, stride, _, _) = lay.of(&self.cx.layouts, elem);
+        let kc = self.int_const(k);
+        if !fat {
+            match kc {
+                Option.Some(c) => {
+                    let off = (c.lo as% i64) *% (stride as% i64);
+                    return self.addr_plus(v, p, off);
+                }
+                Option.None => {}
+            }
+        }
+        let mut r = asm.RAX;
+        if fat {
+            r = self.alloc_g()?;
+            match self.msrc(p)? {
+                cg.MSrc.Mem(mem) => { cg.ck(self.a.mov_rm(asm.Size.Q, r, mem))?; }
+                _ => { return Result.Err(cg.bad("addr.elem of a literal")); }
+            }
+        } else {
+            r = self.new_g(p)?;
+        }
+        match kc {
+            Option.Some(c) => {
+                let off = (c.lo as% i64) *% (stride as% i64);
+                if fits_i32(off) {
+                    cg.ck(self.a.lea(asm.Size.Q, r, asm.Mem.base(r, off as% i32)))?;
+                } else {
+                    cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, off))?;
+                    self.a.alu_rr(inst.AluOp.Add, asm.Size.Q, r, cg.S0);
+                }
+            }
+            Option.None => {
+                let ir = self.read_g(k)?;
+                self.index_into(r, ir, stride)?;
+            }
+        }
+        return self.bind_g(v, r);
+    }
+
+    // Stores a two-word value (slice or fn value) into `v`'s home.
+    fn store_pair(&mut self, first: cg.Opnd, second: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let d = self.def_mem(v)?;
+        let g8 = abi.VCls.G.{ bytes: 8, signed: false };
+        self.store_cls(first, g8, d)?;
+        return self.store_cls(second, g8, cg.disp(d, 8)?);
+    }
+
+    // `slice.make`: (pointer, length).
+    pub fn op_slice_make(&mut self, p: cg.Opnd, n: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return self.store_pair(p, n, v);
+    }
+
+    // `slice.len` (`len`) or `slice.ptr`.
+    pub fn op_slice_part(&mut self, len: bool, s: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let r = self.alloc_g()?;
+        match self.msrc(s)? {
+            cg.MSrc.Mem(m) => { cg.ck(self.a.mov_rm(asm.Size.Q, r, if len then cg.disp(m, 8)? else m))?; }
+            cg.MSrc.Str(st) => {
+                if len {
+                    let n = self.str_len(st)?;
+                    cg.ck(self.a.mov_ri(asm.Size.Q, r, n))?;
+                } else {
+                    let sym = self.str_sym(st)?;
+                    cg.ck(self.a.lea(asm.Size.Q, r, asm.Mem.rip_sym(sym, 0)))?;
+                }
+            }
+            cg.MSrc.Func(_) => { return Result.Err(cg.bad("slice.len / slice.ptr of a fn value")); }
+        }
+        return self.bind_g(v, r);
+    }
+
+    // `check.bounds`: traps `Bounds` unless k < n.
+    pub fn bounds(&mut self, k: cg.Opnd, n: cg.Opnd) -> Result<(), cg.Fault> {
+        match self.int_const(k) {
+            Option.Some(x) => {
+                match self.int_const(n) {
+                    Option.Some(y) => {
+                        match arith.wide_cmp(tk.IR_T_KW_GE, x, y) {
+                            Result.Ok(ge) => {
+                                if ge != 0 { self.trap_now(cg.PK_BOUNDS)?; }
+                            }
+                            Result.Err(_) => {}
+                        }
+                        return Result.Ok(());
+                    }
+                    Option.None => {
+                        let nr = self.read_g(n)?;
+                        let xv = x.lo as% i64;
+                        if fits_i32(xv) {
+                            cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, nr, xv))?;
+                        } else {
+                            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, xv))?;
+                            self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, nr, cg.S0);
+                        }
+                        return self.jtrap(asm.Cond.Be, cg.PK_BOUNDS);
+                    }
+                }
+            }
+            Option.None => {}
+        }
+        let ir = self.read_g(k)?;
+        let no = self.read_gi(n)?;
+        self.alu_gi(inst.AluOp.Cmp, asm.Size.Q, ir, no)?;
+        return self.jtrap(asm.Cond.Ae, cg.PK_BOUNDS);
+    }
+
+    // `mem.prefetch_*` (`op`: which) of element k behind p. A write hint is the read hint of its
+    // level: `prefetchw` needs PRFCHW, which neither v2 nor v3 implies.
+    pub fn prefetch(&mut self, op: u16, p: cg.Opnd, k: cg.Opnd) -> Result<(), cg.Fault> {
+        let mut hint = vex_ops.Prefetch.Nta;
+        if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 {
+            hint = vex_ops.Prefetch.T0;
+        } else if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 {
+            hint = vex_ops.Prefetch.T1;
+        } else if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 {
+            hint = vex_ops.Prefetch.T2;
+        } else if op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA {
+            hint = vex_ops.Prefetch.Nta;
+        } else {
+            return Result.Err(cg.bad("not a prefetch op"));
+        }
+        let pt = self.oty(p);
+        if pt == cg.NONE { return Result.Err(cg.bad("prefetch of a non-value")); }
+        let elem = self.pointee(pt)?;
+        self.layout_of(elem)?;
+        let (_, stride, _, _) = lay.of(&self.cx.layouts, elem);
+        let r = self.new_g(p)?;
+        let mut m = asm.Mem.base(r, 0);
+        match self.int_const(k) {
+            Option.Some(c) => {
+                let off = (c.lo as% i64) *% (stride as% i64);
+                if fits_i32(off) {
+                    m = asm.Mem.base(r, off as% i32);
+                } else {
+                    cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, off))?;
+                    self.a.alu_rr(inst.AluOp.Add, asm.Size.Q, r, cg.S0);
+                }
+            }
+            Option.None => {
+                let ir = self.read_g(k)?;
+                self.index_into(r, ir, stride)?;
+            }
+        }
+        return cg.ck(self.a.prefetch(hint, m));
+    }
+
+    // The store of `o` (class `c`) to `dst` with a non-temporal hint: `movnti` for 32- and 64-bit
+    // scalars (a float through a general register), `movntps` / `pd` / `dq` for 16- and 32-byte
+    // vectors; other values are stored plainly.
+    fn store_stream_cls(&mut self, o: cg.Opnd, c: abi.VCls, dst: asm.Mem) -> Result<(), cg.Fault> {
+        let mut s = asm.Size.Q;
+        let mut nt = false;
+        match c {
+            abi.VCls.G.{ bytes: nbytes, signed: _ } => {
+                if nbytes == 4 {
+                    s = asm.Size.D;
+                    nt = true;
+                } else if nbytes == 8 {
+                    s = asm.Size.Q;
+                    nt = true;
+                }
+            }
+            abi.VCls.X(p) => {
+                s = match p {
+                    inst.Prec.F32 => asm.Size.D,
+                    inst.Prec.F64 => asm.Size.Q,
+                };
+                nt = true;
+            }
+            abi.VCls.V.{ size } => {
+                if size == 16 || size == 32 {
+                    let sh = self.voshape(o)?;
+                    let x = self.vread(o, sh.size)?;
+                    return self.vstore_nt(dst, x, sh);
+                }
+            }
+            _ => {}
+        }
+        if !nt { return self.store_cls(o, c, dst); }
+        self.copy_to_g(o, cg.S0)?;
+        return cg.ck(self.a.movnti(s, dst, cg.S0));
+    }
+
+    pub fn op_store_stream(&mut self, p: cg.Opnd, val: cg.Opnd) -> Result<(), cg.Fault> {
+        let pt = self.oty(p);
+        if pt == cg.NONE { return Result.Err(cg.bad("mem.store_stream through a non-value")); }
+        let c = self.vcls(self.pointee(pt)?)?;
+        let m = self.ptr_mem(p)?;
+        return self.store_stream_cls(val, c, m);
+    }
+
+    pub fn op_fence_stream(&mut self) -> Result<(), cg.Fault> {
+        self.a.sfence();
+        return Result.Ok(());
+    }
+
+    // `fn.make`: (code address, environment).
+    pub fn op_fn_make(&mut self, code: cg.Opnd, env: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return self.store_pair(code, env, v);
     }
 }
