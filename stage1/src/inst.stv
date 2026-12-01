@@ -10,11 +10,13 @@ import ast;
 import bkinds;
 import consteval;
 import decls;
+import files;
 import generated.node_kinds;
 import generated.terminals;
 import intern;
 import items;
 import lex;
+import modules;
 import sigs;
 import tc_facts;
 import tc_rows;
@@ -46,13 +48,13 @@ pub const TM_OPEN: u8 = 0;
 pub const TM_SCALAR: u8 = 1;
 pub const TM_FOUND: u8 = 2;
 
-// The instances made, by decl and generic arguments (3 words each): the node of each, chained by
-// the hash of its key, and how many each decl has.
+// The instances made: for each node of the caller's graph (one `add_node` each, in order) its
+// generic arguments (3 words each; none for a node that is no instance), the nodes chained by
+// the hash of their key, and how many instances each decl has. The decl of a node is the
+// caller's: `find` is given its column.
 pub struct Keys {
     map: umap.Map,
-    node: vec.Vec<u32>,
     next: vec.Vec<u32>,
-    decl: vec.Vec<u32>,
     lo: vec.Vec<u32>,
     n: vec.Vec<u32>,
     words: vec.Vec<u32>,
@@ -63,9 +65,7 @@ impl Keys {
     pub fn new(ndecl: usize) -> Keys {
         return Keys.{
             map: umap.Map.new(),
-            node: vec.Vec::<u32>.new(),
             next: vec.Vec::<u32>.new(),
-            decl: vec.Vec::<u32>.new(),
             lo: vec.Vec::<u32>.new(),
             n: vec.Vec::<u32>.new(),
             words: vec.Vec::<u32>.new(),
@@ -73,14 +73,25 @@ impl Keys {
         };
     }
 
-    // The node made for decl c with arguments w (3 words each), NONE.
-    pub fn find(&self, c: u32, w: &[u32]) -> u32 {
-        let mut e = self.map.get(key_hash(c, w));
-        while e != NONE {
-            let a = self.lo.as_slice()[e as usize] as usize;
-            let key = &self.words.as_slice()[a..a + self.n.as_slice()[e as usize] as usize];
-            if self.decl.as_slice()[e as usize] == c && key.eq(w) { return self.node.as_slice()[e as usize]; }
-            e = self.next.as_slice()[e as usize];
+    // A new node, no instance until `insert`.
+    pub fn add_node(&mut self) {
+        self.next.push(NONE);
+        self.lo.push(self.words.len() as% u32);
+        self.n.push(0);
+    }
+
+    // The generic arguments of node v (3 words each; none for a node that is no instance).
+    pub fn args_of(&self, v: u32) -> &[u32] from self {
+        let a = self.lo.as_slice()[v as usize] as usize;
+        return &self.words.as_slice()[a..a + self.n.as_slice()[v as usize] as usize];
+    }
+
+    // The node made for decl c with arguments w (3 words each), NONE; decl: the decl of each node.
+    pub fn find(&self, decl: &[u32], c: u32, w: &[u32]) -> u32 {
+        let mut v = self.map.get(key_hash(c, w));
+        while v != NONE {
+            if decl[v as usize] == c && self.args_of(v).eq(w) { return v; }
+            v = self.next.as_slice()[v as usize];
         }
         return NONE;
     }
@@ -90,22 +101,19 @@ impl Keys {
         return self.count.as_slice()[c as usize];
     }
 
-    // Notes node v as the instance of decl c with arguments w, which `find` has not found.
-    pub fn insert(&mut self, c: u32, w: &[u32], v: u32) {
+    // Notes the last node added, v, as the instance of decl c with arguments w, which `find` has
+    // not found.
+    pub fn insert(&mut self, v: u32, c: u32, w: &[u32]) {
         let h = key_hash(c, w);
         let first = self.map.get(h);
-        let e = self.node.len() as% u32;
-        self.node.push(v);
-        self.decl.push(c);
-        self.lo.push(self.words.len() as% u32);
-        self.n.push(w.len() as% u32);
+        self.n.as_mut_slice()[v as usize] = w.len() as% u32;
         self.words.extend_from_slice(w);
         if first == NONE {
-            self.next.push(NONE);
-            let _ = self.map.insert(h, e);
+            let _ = self.map.insert(h, v);
         } else {
-            self.next.push(self.next.as_slice()[first as usize]);
-            self.next.as_mut_slice()[first as usize] = e;
+            let after = self.next.as_slice()[first as usize];
+            self.next.as_mut_slice()[v as usize] = after;
+            self.next.as_mut_slice()[first as usize] = v;
         }
         let k = self.count.as_slice()[c as usize] + 1;
         self.count.as_mut_slice()[c as usize] = k;
@@ -123,21 +131,20 @@ fn key_hash(c: u32, w: &[u32]) -> u64 {
 // What the answers are made of.
 pub struct St {
     // the generic arguments of the instance being read (3 words each; none for a fn), its
-    // substitutions (type -> type, `NF`: no such type in the table)
-    pub args: vec.Vec<u32>,
-    pub sm: umap.Map,
+    // substitutions (type -> type, `NF`: no such type in the table); changed only by `enter`
+    args: vec.Vec<u32>,
+    sm: umap.Map,
     // per type: 0 not asked, 1 no generic param or `Self` in it, 2 one
-    pub hp: vec.Vec<u8>,
+    hp: vec.Vec<u8>,
     // pair(trait, impl) of each impl of a trait, sorted; an impl's methods by pair(impl, name)
-    pub ti_keys: vec.Vec<u64>,
-    pub imeth: umap.Map,
+    ti_keys: vec.Vec<u64>,
+    imeth: umap.Map,
     // the arguments the call being read asks for (3 words each)
     pub cargs: vec.Vec<u32>,
-    pub keys: Keys,
 }
 
 impl St {
-    pub fn new(ntypes: usize, ndecl: usize) -> St {
+    pub fn new(ntypes: usize) -> St {
         return St.{
             args: vec.Vec::<u32>.new(),
             sm: umap.Map.new(),
@@ -145,8 +152,25 @@ impl St {
             ti_keys: vec.Vec::<u64>.new(),
             imeth: umap.Map.new(),
             cargs: vec.Vec::<u32>.new(),
-            keys: Keys.new(ndecl),
         };
+    }
+
+    // Reads the types of the instance with arguments args (3 words each; none: no instance).
+    pub fn enter(&mut self, args: &[u32]) {
+        self.args.clear();
+        self.args.extend_from_slice(args);
+        self.sm.reset();
+    }
+
+    // Leaves the instance: no arguments, no substitutions.
+    pub fn leave(&mut self) {
+        self.args.clear();
+        self.sm.reset();
+    }
+
+    // The generic arguments of the instance being read (none: no instance).
+    pub fn current(&self) -> &[u32] from self {
+        return self.args.as_slice();
     }
 
     // Reads the impls of each trait and the methods of each impl of ds.
@@ -188,6 +212,16 @@ pub view struct In {
 }
 
 impl In {
+    // The tables of a checked program; the `Drop` trait and its method's name from the checker.
+    pub fn new(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, tree: &ast.Ast, t: &lex.Tokens, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, nm: &intern.Interned, cut: &items.Items) -> In from sg + ds + md + fl + tree + t + tc + bk + nm + cut {
+        let lang_drop = tc.tq.tr.lang.drop;
+        let mut drop_name = NONE;
+        for e in 0..ds.decls() {
+            if lang_drop != NONE && ds.kind.as_slice()[e] == decls.DK_TRAIT_METHOD && ds.parent.as_slice()[e] == lang_drop && drop_name == NONE { drop_name = ds.name.as_slice()[e]; }
+        }
+        return In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: &tc.fx, bk: bk, nm: nm, cut: cut, lang_drop: lang_drop, drop_name: drop_name };
+    }
+
     pub fn pkg_kind(&self, d: u32) -> u8 {
         let p = traits.decl_pkg(self.ds, self.mod_pkg, d);
         if p == NONE || p as usize >= self.builtin.len() { return PK_NONE; }

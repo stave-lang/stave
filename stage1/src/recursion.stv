@@ -389,8 +389,8 @@ fn rivals(g: &callgraph.Graph) -> Rivals {
     let mut b = vec.Vec::<u64>.new();
     for v in 0..g.nodes() {
         let k = g.kind.as_slice()[v];
-        if k == callgraph.NK_FN && g.a_n.as_slice()[v] > 0 { a.push(search.pair(g.decl.as_slice()[v], v as% u32)); }
-        if k == callgraph.NK_CLOSURE && g.a_n.as_slice()[g.up.as_slice()[v] as usize] > 0 { b.push(search.pair(g.tok.as_slice()[v], v as% u32)); }
+        if k == callgraph.NK_FN && g.args(v as% u32).len() > 0 { a.push(search.pair(g.decl.as_slice()[v], v as% u32)); }
+        if k == callgraph.NK_CLOSURE && g.args(g.up.as_slice()[v]).len() > 0 { b.push(search.pair(g.tok.as_slice()[v], v as% u32)); }
     }
     return Rivals.{ inst: sorted(a.as_slice()), clo: sorted(b.as_slice()) };
 }
@@ -435,8 +435,8 @@ fn leads(g: &callgraph.Graph, cx: &Cx, msg: &Msg, rv: &Rivals, lv: &[u32], c: us
     let prim = msg.prim.as_slice()[c];
     let s = msg.start.as_slice()[c];
     let (list, key) = if code == 1409 then (rv.clo.as_slice(), prim) else (rv.inst.as_slice(), g.decl.as_slice()[s as usize]);
-    if code == 1409 && g.a_n.as_slice()[g.up.as_slice()[s as usize] as usize] == 0 { return true; }
-    if code != 1409 && g.a_n.as_slice()[s as usize] == 0 { return true; }
+    if code == 1409 && g.args(g.up.as_slice()[s as usize]).len() == 0 { return true; }
+    if code != 1409 && g.args(s as% u32).len() == 0 { return true; }
     let mut j = search.lower_bound(list, search.pair(key, 0));
     while j < list.len() && (list[j] >> 32) as% u32 == key {
         let v = (list[j] & 0xffff_ffff) as% u32;

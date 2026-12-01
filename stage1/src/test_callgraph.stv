@@ -17,6 +17,7 @@ import callgraph;
 import decls;
 import diag;
 import dump;
+import inst;
 import kinds;
 import layout;
 import modules;
@@ -482,17 +483,14 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         to: vec.Vec::<u32>.new(),
         site: vec.Vec::<u32>.new(),
         of_decl: vec.Vec::<u32>.new(),
-        a_lo: vec.Vec::<u32>.new(),
-        a_n: vec.Vec::<u32>.new(),
-        a_w: vec.Vec::<u32>.new(),
+        keys: inst.Keys.new(0),
         ord: vec.Vec::<bool>.new(),
         lib: vec.Vec::<bool>.new(),
         whole: true,
         why: callgraph.W_NONE,
     };
     for i in 0..n {
-        g.a_lo.push(0);
-        g.a_n.push(0);
+        g.keys.add_node();
         g.ord.push(true);
         g.lib.push(false);
         g.decl.push(i as% u32);

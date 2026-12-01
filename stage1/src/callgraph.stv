@@ -152,11 +152,9 @@ pub struct Graph {
     pub site: vec.Vec<u32>,
     // per decl: its node, NONE
     pub of_decl: vec.Vec<u32>,
-    // per node: the generic arguments of an instance (3 words each, container's first), words
-    // `a_lo[n]..a_lo[n] + a_n[n]` of `a_w`; none for every other node
-    pub a_lo: vec.Vec<u32>,
-    pub a_n: vec.Vec<u32>,
-    pub a_w: vec.Vec<u32>,
+    // per node: the generic arguments of an instance (3 words each, container's first; none for
+    // every other node), and the instances by decl and arguments
+    pub keys: inst.Keys,
     // per node: stage0 numbers it in the same order relative to every other node with this flag
     // (a fn, a closure or `spawn` body of one, an instance a fn's body asks for): its order
     // decides which of the components one message stands for comes first
@@ -214,8 +212,7 @@ impl Graph {
         self.root.push(false);
         self.entry.push(false);
         self.exit.push(false);
-        self.a_lo.push(self.a_w.len() as% u32);
-        self.a_n.push(0);
+        self.keys.add_node();
         self.ord.push(false);
         self.lib.push(false);
         return (self.decl.len() - 1) as% u32;
@@ -223,8 +220,7 @@ impl Graph {
 
     // The generic arguments of node n (3 words each; none for a node that is no instance).
     pub fn args(&self, n: u32) -> &[u32] from self {
-        let a = self.a_lo.as_slice()[n as usize] as usize;
-        return &self.a_w.as_slice()[a..a + self.a_n.as_slice()[n as usize] as usize];
+        return self.keys.args_of(n);
     }
 
     // The site of edge n -> m, NONE: none.
@@ -415,9 +411,7 @@ impl In {
 
     // The arguments of instance node v's decl (3 words each), the one its types are read with.
     fn set_args(&self, g: &Graph, st: &mut St, v: u32) {
-        st.ix.args.clear();
-        st.ix.args.extend_from_slice(g.args(v));
-        st.ix.sm.reset();
+        st.ix.enter(g.args(v));
     }
 
     // Whether token tok of node o is in an arm the instance being read never runs.
@@ -444,23 +438,20 @@ impl In {
 // The instance node of decl c with arguments w (3 words each), made when new (NONE: past
 // `INST_MAX` instances of c, which leaves no answer); the request noted.
 fn inst_node(g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -> u32 {
-    let made = st.ix.keys.find(c, w);
+    let made = g.keys.find(g.decl.as_slice(), c, w);
     if made != NONE {
         request(st, made);
         return made;
     }
-    if st.ix.keys.count_of(c) >= INST_MAX {
+    if g.keys.count_of(c) >= INST_MAX {
         g.unknown(W_DEEP);
         return NONE;
     }
     let v = g.add(c, NONE);
-    g.a_lo.as_mut_slice()[v as usize] = g.a_w.len() as% u32;
-    g.a_n.as_mut_slice()[v as usize] = w.len() as% u32;
-    g.a_w.extend_from_slice(w);
+    g.keys.insert(v, c, w);
     g.ord.as_mut_slice()[v as usize] = !st.phase2;
     g.lib.as_mut_slice()[v as usize] = lib;
     request(st, v);
-    st.ix.keys.insert(c, w, v);
     return v;
 }
 
@@ -498,11 +489,11 @@ fn weak_open(g: &mut Graph, st: &St) {
     }
     let mut seeds = col.filled(n, false);
     for v in 0..n {
-        if g.kind.as_slice()[v] == NK_FN && g.a_n.as_slice()[v] == 0 { seeds.as_mut_slice()[v] = true; }
+        if g.kind.as_slice()[v] == NK_FN && g.args(v as% u32).len() == 0 { seeds.as_mut_slice()[v] = true; }
     }
     let strong = reach(n, lo.as_slice(), to.as_slice(), seeds.as_slice());
     for v in 0..n {
-        if g.kind.as_slice()[v] == NK_FN && g.a_n.as_slice()[v] > 0 && !strong.as_slice()[v] { g.open.as_mut_slice()[v] = true; }
+        if g.kind.as_slice()[v] == NK_FN && g.args(v as% u32).len() > 0 && !strong.as_slice()[v] { g.open.as_mut_slice()[v] = true; }
     }
 }
 
@@ -521,12 +512,7 @@ fn std_words(x: &In, st: &mut St, w: &[u32]) -> bool {
 // kinds); `sizes`, `aligns`: the bytes and alignment of each type `kinds` laid out (`NO_SIZE`
 // for the rest).
 pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool) -> Graph {
-    let lang_drop = tc.tq.tr.lang.drop;
-    let mut drop_name = NONE;
-    for e in 0..ds.decls() {
-        if lang_drop != NONE && ds.kind.as_slice()[e] == decls.DK_TRAIT_METHOD && ds.parent.as_slice()[e] == lang_drop && drop_name == NONE { drop_name = ds.name.as_slice()[e]; }
-    }
-    let ix = inst.In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: &tc.fx, bk: bk, nm: nm, cut: cut, lang_drop: lang_drop, drop_name: drop_name };
+    let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
     let x = In.{ sg: sg, ds: ds, tree: tree, t: t, fx: &tc.fx, loc: tc.loc.as_slice(), nty: tc.nty.as_slice(), bk: bk, pa: &tc.tq.pa, nm: nm, ix: ix };
     let nd = ds.decls();
     let nt = sg.cx.tab.len();
@@ -545,9 +531,7 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         to: vec.Vec::<u32>.new(),
         site: vec.Vec::<u32>.new(),
         of_decl: col.filled(nd, NONE),
-        a_lo: vec.Vec::<u32>.new(),
-        a_n: vec.Vec::<u32>.new(),
-        a_w: vec.Vec::<u32>.new(),
+        keys: inst.Keys.new(nd),
         ord: vec.Vec::<bool>.new(),
         lib: vec.Vec::<bool>.new(),
         whole: true,
@@ -577,7 +561,7 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         fields: umap.Map.new(),
         d_gty: vec.Vec::<u32>.new(),
         d_dead: vec.Vec::<bool>.new(),
-        ix: inst.St.new(nt, nd),
+        ix: inst.St.new(nt),
         phase2: false,
         cur: NONE,
         sure_ctx: true,
@@ -686,8 +670,7 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         }
         i = i + 1;
     }
-    st.ix.args.clear();
-    st.ix.sm.reset();
+    st.ix.leave();
     weak_open(&mut g, &st);
     std_flow(&x, &mut fw, rlo.as_slice(), rows.as_slice());
     held_entries(&x, &mut g, &mut st, rows.as_slice());
@@ -993,7 +976,7 @@ fn held_entries(x: &In, g: &mut Graph, st: &mut St, rows: &[u32]) {
         stk.extend_from_slice(kids.as_slice());
     }
     for v in 0..g.nodes() {
-        if g.a_n.as_slice()[v] == 0 || !g.open.as_slice()[v] { continue; }
+        if g.args(v as% u32).len() == 0 || !g.open.as_slice()[v] { continue; }
         let w = g.args(v as% u32);
         let mut k: usize = 0;
         while k + 2 < w.len() {
@@ -1280,7 +1263,7 @@ fn value_bytes(ub: &[u64], t: u32) -> u64 {
 fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut Fl, tc: &tc_rows.Typeck, ub: &[u64], x86: bool, n: u32, rows: &[u32]) {
     let d = g.decl.as_slice()[n as usize];
     let ds = x.ds;
-    let inst = g.a_n.as_slice()[n as usize] > 0;
+    let inst = g.args(n).len() > 0;
     if !typeck.is_body(x.sg, ds, x.tree, d as usize, x86) { return; }
     let it = ds.item.as_slice()[d as usize];
     if it == NONE || ds.node.as_slice()[d as usize] == NONE || !x.tree.ok(it as usize) {
@@ -1402,8 +1385,9 @@ fn fn_args(x: &In, st: &St) -> bool {
     let mut stk = vec.Vec::<u32>.new();
     let mut kids = vec.Vec::<u32>.new();
     let mut k: usize = 0;
-    while k + 2 < st.ix.args.len() {
-        if st.ix.args.as_slice()[k] == types.GA_TYPE { stk.push(st.ix.args.as_slice()[k + 1]); }
+    let args = st.ix.current();
+    while k + 2 < args.len() {
+        if args[k] == types.GA_TYPE { stk.push(args[k + 1]); }
         k = k + 3;
     }
     // each type once (a type is a DAG of its components)
@@ -1505,7 +1489,7 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32]) {
             if form != inst.CF_NONE {
                 let o = x.owner(st, n, tree.tok.as_slice()[r]);
                 // an instance's answer, decided here once: the arm it never runs makes no edge
-                let v = if st.ix.args.len() > 0 then inst.cond_value(&x.ix, &x.sg.cx.tab, &mut st.ix, form, neg, qr) else 2u8;
+                let v = if st.ix.current().len() > 0 then inst.cond_value(&x.ix, &x.sg.cx.tab, &mut st.ix, form, neg, qr) else 2u8;
                 let arm = if v == 1 then 2usize else 1usize;
                 if v == 2 {
                     st.consts = true;
