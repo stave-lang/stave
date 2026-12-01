@@ -3,138 +3,516 @@
 // numbered as they are made, an instruction goes to the current block, any block can be
 // continued (`switch_to`); `finish` sorts the rows by block (stable), puts the slots and
 // entry stores first in `b0`, and appends the body to the module as the raw body of a new
-// fn. None of its ops reads the program. Not written yet: every fn here answers `stub`.
+// fn. None of its ops reads the program.
+//
+// A misuse (an instruction or terminator with no current block or into a terminated block, a
+// block this builder did not make) is never acted on past its record: the first one stays in
+// `bad`, and `finish` refuses the body as an internal error. The ids a body names that are not
+// its own (a string, a fn, an intrinsic, a site: the job's indexes; a type: a row of
+// `self.tab`) are written as they are; the assembly rewrites them.
+//
+// The raw body in the module: its blocks in the order made; per block its params, then its
+// instructions (`b0`: the slots in slot order, then the entry stores, then the rest), in the
+// order emitted; its values numbered per block, params first, then results; its constants in
+// the order made (a constant's id is its position: `jobs.fo_sites` names constants by it). The
+// fn row has the body's segments and `F_BODY`, every other column empty until the assembly.
 import lw;
+import lw_build_st;
 import ir.model;
+import ir.generated.ir_text_terminals as irt;
+import prims.col;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+const NO: u64 = lw.NO;
+const T_OPEN: u8 = lw_build_st.T_OPEN;
+
+// Misuses (`Bld.bad`).
+const BAD_NO_BLOCK: u8 = 1;
+const BAD_TERMINATED: u8 = 2;
+const BAD_UNKNOWN: u8 = 3;
+const BAD_OPEN: u8 = 4;
+
+fn bad_text(b: u8) -> &str {
+    if b == BAD_NO_BLOCK { return "the body builder emitted with no current block"; }
+    if b == BAD_TERMINATED { return "the body builder emitted into a terminated block"; }
+    if b == BAD_UNKNOWN { return "the body builder was given a block it did not make"; }
+    return "a block of the body has no terminator";
+}
 
 impl lw.Lower {
+    fn misuse(&mut self, b: u8) {
+        if self.f.b.bad == 0 { self.f.b.bad = b; }
+    }
+
+    // Whether block b was made by this builder.
+    fn known_block(&self, b: u32) -> bool {
+        return b != NONE && (b as usize) < self.f.b.blocks();
+    }
+
     // Starts the body of the fn being built: `b0` with one param per type of params,
     // current.
     pub fn b_new(&mut self, params: &[u32]) {
-        self.stub(lw.U_BUILD, "b_new");
+        self.f.b.clear();
+        let b0 = self.f.b.block();
+        for k in 0..params.len() {
+            let _ = self.add_param(b0, params[k]);
+        }
+        self.f.b.cur = b0;
     }
 
     // A new block, without params or terminator.
     pub fn create_block(&mut self) -> u32 {
-        self.stub(lw.U_BUILD, "create_block");
-        return NONE;
+        return self.f.b.block();
     }
 
     // One more param of type t for block b: its value.
     pub fn add_param(&mut self, b: u32, t: u32) -> u64 {
-        self.stub(lw.U_BUILD, "add_param");
-        return lw.NO;
+        if !self.known_block(b) {
+            let v = self.f.b.value(t, NONE, NONE);
+            self.misuse(BAD_UNKNOWN);
+            return lw.opnd(model.O_VALUE, v);
+        }
+        let v = self.f.b.value(t, b, NONE);
+        self.f.b.par_blk.push(b);
+        self.f.b.par.push(v);
+        let n = self.f.b.b_par_n.as_slice()[b as usize] + 1;
+        self.f.b.b_par_n.as_mut_slice()[b as usize] = n;
+        return lw.opnd(model.O_VALUE, v);
     }
 
     // Block b is current.
     pub fn switch_to(&mut self, b: u32) {
-        self.stub(lw.U_BUILD, "switch_to");
+        if !self.known_block(b) {
+            self.misuse(BAD_UNKNOWN);
+            self.f.b.cur = NONE;
+        } else {
+            self.f.b.cur = b;
+        }
     }
 
     // The current block.
     pub fn current(&mut self) -> u32 {
-        self.stub(lw.U_BUILD, "current");
-        return NONE;
+        return self.f.b.cur;
     }
 
     // Whether block b has its terminator.
     pub fn is_terminated(&mut self, b: u32) -> bool {
-        self.stub(lw.U_BUILD, "is_terminated");
-        return false;
+        return self.known_block(b) && self.f.b.b_term.as_slice()[b as usize] != T_OPEN;
     }
 
     // The instructions emitted from here on have site row s (NONE: none).
     pub fn set_site(&mut self, s: u32) {
-        self.stub(lw.U_BUILD, "set_site");
+        self.f.b.site = s;
+    }
+
+    // An instruction row (block NONE until placed) with these operands and the current site;
+    // its result value when t is a type.
+    fn row(&mut self, op: u16, intr: u32, t: u32, args: &[u64]) -> u32 {
+        let i = self.f.b.insts() as% u32;
+        let res = if t == NONE then NONE else self.f.b.value(t, NONE, i);
+        self.f.b.i_blk.push(NONE);
+        self.f.b.i_op.push(op);
+        self.f.b.i_intr.push(intr);
+        self.f.b.i_ty.push(t);
+        self.f.b.i_res.push(res);
+        self.f.b.i_arg_lo.push(self.f.b.args.len() as% u32);
+        self.f.b.i_arg_n.push(args.len() as% u32);
+        self.f.b.i_site.push(self.f.b.site);
+        self.f.b.args.extend_from_slice(args);
+        return i;
     }
 
     // Emits into the current block the instruction op (a terminal of the IR text
     // grammar; for `IR_T_INTR` intr is the job's intrinsic index, else NONE) with result
     // type t (NONE: no result) and these operands. Its result (`NO`: none).
     pub fn inst(&mut self, op: u16, intr: u32, t: u32, args: &[u64]) -> u64 {
-        self.stub(lw.U_BUILD, "inst");
-        return lw.NO;
+        let i = self.row(op, intr, t, args);
+        let cur = self.f.b.cur;
+        if cur == NONE {
+            self.misuse(BAD_NO_BLOCK);
+        } else if !self.known_block(cur) {
+            self.misuse(BAD_UNKNOWN);
+        } else if self.f.b.b_term.as_slice()[cur as usize] != T_OPEN {
+            self.misuse(BAD_TERMINATED);
+        } else {
+            self.f.b.i_blk.as_mut_slice()[i as usize] = cur;
+            let r = self.f.b.i_res.as_slice()[i as usize];
+            if r != NONE { self.f.b.v_blk.as_mut_slice()[r as usize] = cur; }
+        }
+        let r = self.f.b.i_res.as_slice()[i as usize];
+        return if r == NONE then NO else lw.opnd(model.O_VALUE, r);
     }
 
     // `inst` with the last k waiting operands of the operand stack, which it takes.
     pub fn inst_ops(&mut self, op: u16, intr: u32, t: u32, k: usize) -> u64 {
-        self.stub(lw.U_BUILD, "inst_ops");
-        return lw.NO;
+        let mut args = vec.Vec::<u64>.with_capacity(k);
+        self.ops_out(k, &mut args);
+        return self.inst(op, intr, t, args.as_slice());
     }
 
     // A slot whose pointer has type pt, at position `at` among the slots of `b0`: the
     // pointer.
     pub fn slot_at(&mut self, pt: u32, at: usize) -> u64 {
-        self.stub(lw.U_BUILD, "slot_at");
-        return lw.NO;
+        let none = vec.Vec::<u64>.new();
+        let i = self.row(irt.IR_T_KW_SLOT, NONE, pt, none.as_slice());
+        if self.f.b.blocks() > 0 {
+            self.f.b.i_blk.as_mut_slice()[i as usize] = 0;
+            let r = self.f.b.i_res.as_slice()[i as usize];
+            self.f.b.v_blk.as_mut_slice()[r as usize] = 0;
+            let n = self.f.b.slots.len();
+            let p = if at < n then at else n;
+            self.f.b.slots.push(i);
+            let s = self.f.b.slots.as_mut_slice();
+            let mut k = n;
+            while k > p {
+                s[k] = s[k - 1];
+                k = k - 1;
+            }
+            s[p] = i;
+        }
+        return lw.opnd(model.O_VALUE, self.f.b.i_res.as_slice()[i as usize]);
     }
 
     // The number of slots of `b0`.
     pub fn slot_count(&mut self) -> usize {
-        self.stub(lw.U_BUILD, "slot_count");
-        return 0;
+        return self.f.b.slots.len();
     }
 
     // A store of v through p in `b0`, after the slots and the entry stores made before.
     pub fn entry_store(&mut self, p: u64, v: u64) {
-        self.stub(lw.U_BUILD, "entry_store");
+        let args = [p, v];
+        let i = self.row(irt.IR_T_KW_STORE, NONE, NONE, &args);
+        if self.f.b.blocks() > 0 {
+            self.f.b.i_blk.as_mut_slice()[i as usize] = 0;
+            self.f.b.entry.push(i);
+        }
     }
 
     // The int constant (hi, lo) (an i128 in two's complement) as an operand.
     pub fn konst_int(&mut self, hi: u64, lo: u64) -> u64 {
-        self.stub(lw.U_BUILD, "konst_int");
-        return lw.NO;
+        return self.konst(model.C_INT, hi, lo);
     }
 
     // The float constant of kind (`ir.model.C_F*`) with these bits as an operand.
     pub fn konst_f(&mut self, kind: u8, bits: u64) -> u64 {
-        self.stub(lw.U_BUILD, "konst_f");
-        return lw.NO;
+        return self.konst(kind, 0, bits);
+    }
+
+    fn konst(&mut self, kind: u8, hi: u64, lo: u64) -> u64 {
+        self.f.b.c_kind.push(kind);
+        self.f.b.c_hi.push(hi);
+        self.f.b.c_lo.push(lo);
+        return lw.opnd(model.O_CONST, (self.f.b.c_kind.len() - 1) as% u32);
+    }
+
+    // A target row: block b with these operands, for a `switch` case its value.
+    fn target(&mut self, b: u32, args: &[u64], case: bool, hi: u64, lo: u64) -> u32 {
+        if !self.known_block(b) { self.misuse(BAD_UNKNOWN); }
+        let g = self.f.b.g_blk.len() as% u32;
+        self.f.b.g_blk.push(b);
+        self.f.b.g_arg_lo.push(self.f.b.args.len() as% u32);
+        self.f.b.g_arg_n.push(args.len() as% u32);
+        self.f.b.g_case.push(case);
+        self.f.b.g_hi.push(hi);
+        self.f.b.g_lo.push(lo);
+        self.f.b.args.extend_from_slice(args);
+        return g;
+    }
+
+    // Ends the current block with terminator kind (`model.TM_*`) testing or returning o,
+    // whose targets are rows g_lo..g_lo + gn.
+    fn terminate(&mut self, kind: u8, o: u64, g_lo: u32, gn: u32) {
+        let cur = self.f.b.cur;
+        if cur == NONE {
+            self.misuse(BAD_NO_BLOCK);
+            return;
+        }
+        if !self.known_block(cur) {
+            self.misuse(BAD_UNKNOWN);
+            return;
+        }
+        let c = cur as usize;
+        if self.f.b.b_term.as_slice()[c] != T_OPEN {
+            self.misuse(BAD_TERMINATED);
+            return;
+        }
+        self.f.b.b_term.as_mut_slice()[c] = kind;
+        self.f.b.b_topnd.as_mut_slice()[c] = o;
+        self.f.b.b_tgt_lo.as_mut_slice()[c] = g_lo;
+        self.f.b.b_tgt_n.as_mut_slice()[c] = gn;
     }
 
     // Ends the current block with a branch to b.
     pub fn br(&mut self, b: u32, args: &[u64]) {
-        self.stub(lw.U_BUILD, "br");
+        let g = self.target(b, args, false, 0, 0);
+        self.terminate(model.TM_BR, NO, g, 1);
     }
 
     // Ends the current block with a branch on c: to t with ta when true, else to e with
     // ea.
     pub fn cbr(&mut self, c: u64, t: u32, ta: &[u64], e: u32, ea: &[u64]) {
-        self.stub(lw.U_BUILD, "cbr");
+        let g = self.target(t, ta, false, 0, 0);
+        let _ = self.target(e, ea, false, 0, 0);
+        self.terminate(model.TM_CBR, c, g, 2);
     }
 
     // One more case, value (hi, lo) to block b, of the `switch` made next.
     pub fn case_add(&mut self, hi: u64, lo: u64, b: u32) {
-        self.stub(lw.U_BUILD, "case_add");
+        self.f.b.sw_hi.push(hi);
+        self.f.b.sw_lo.push(lo);
+        self.f.b.sw_blk.push(b);
     }
 
     // Ends the current block with a switch on scrut over the cases added, else to
     // default.
     pub fn switch(&mut self, scrut: u64, default: u32) {
-        self.stub(lw.U_BUILD, "switch");
+        let none = vec.Vec::<u64>.new();
+        let g = self.f.b.g_blk.len() as% u32;
+        let n = self.f.b.sw_blk.len();
+        for k in 0..n {
+            let b = self.f.b.sw_blk.as_slice()[k];
+            let hi = self.f.b.sw_hi.as_slice()[k];
+            let lo = self.f.b.sw_lo.as_slice()[k];
+            let _ = self.target(b, none.as_slice(), true, hi, lo);
+        }
+        self.f.b.sw_hi.clear();
+        self.f.b.sw_lo.clear();
+        self.f.b.sw_blk.clear();
+        let _ = self.target(default, none.as_slice(), false, 0, 0);
+        self.terminate(model.TM_SWITCH, scrut, g, (n + 1) as% u32);
     }
 
     // Ends the current block with a return of v (`NO`: of nothing).
     pub fn ret(&mut self, v: u64) {
-        self.stub(lw.U_BUILD, "ret");
+        self.terminate(model.TM_RET, v, self.f.b.g_blk.len() as% u32, 0);
     }
 
     // Ends the current block as one no path leaves.
     pub fn unreachable(&mut self) {
-        self.stub(lw.U_BUILD, "unreachable");
+        self.terminate(model.TM_UNREACHABLE, NO, self.f.b.g_blk.len() as% u32, 0);
     }
 
-    // Every block without a terminator gets `unreachable`.
+    // Every block without a terminator that no path from `b0` reaches gets `unreachable`
+    // (a block made for code after an operand that diverged); an open block a path reaches
+    // stays open, and `finish` refuses the body.
     pub fn seal_unreached(&mut self) {
-        self.stub(lw.U_BUILD, "seal_unreached");
+        let nb = self.f.b.blocks();
+        let mut seen = col.filled(nb, false);
+        let mut work = vec.Vec::<u32>.new();
+        if nb > 0 {
+            seen.as_mut_slice()[0] = true;
+            work.push(0);
+        }
+        while work.len() > 0 {
+            let b = work.as_slice()[work.len() - 1] as usize;
+            work.truncate(work.len() - 1);
+            if self.f.b.b_term.as_slice()[b] == T_OPEN { continue; }
+            let lo = self.f.b.b_tgt_lo.as_slice()[b] as usize;
+            let n = self.f.b.b_tgt_n.as_slice()[b] as usize;
+            for g in lo..lo + n {
+                let s = self.f.b.g_blk.as_slice()[g];
+                if (s as usize) < nb && !seen.as_slice()[s as usize] {
+                    seen.as_mut_slice()[s as usize] = true;
+                    work.push(s);
+                }
+            }
+        }
+        for b in 0..nb {
+            if !seen.as_slice()[b] && self.f.b.b_term.as_slice()[b] == T_OPEN {
+                self.f.b.b_term.as_mut_slice()[b] = model.TM_UNREACHABLE;
+                self.f.b.b_topnd.as_mut_slice()[b] = NO;
+                self.f.b.b_tgt_lo.as_mut_slice()[b] = self.f.b.g_blk.len() as% u32;
+                self.f.b.b_tgt_n.as_mut_slice()[b] = 0;
+            }
+        }
     }
 
     // Appends the body to m as the raw body of a new fn (the last one of m). False: the
     // builder was misused, and the job is an internal error.
     pub fn finish(&mut self, m: &mut model.Module) -> bool {
-        self.stub(lw.U_BUILD, "finish");
-        return false;
+        let nb = self.f.b.blocks();
+        if nb == 0 { self.misuse(BAD_NO_BLOCK); }
+        if self.f.b.bad == 0 {
+            for b in 0..nb {
+                if self.f.b.b_term.as_slice()[b] == T_OPEN {
+                    self.f.b.bad = BAD_OPEN;
+                    break;
+                }
+            }
+        }
+        if self.f.b.bad != 0 {
+            self.internal(NONE, bad_text(self.f.b.bad));
+            return false;
+        }
+        let b = &self.f.b;
+        let ni = b.insts();
+        // the instructions of each block in their order: `b0`'s slots and entry stores first
+        let mut in_b0 = col.filled(ni, false);
+        for k in 0..b.slots.len() {
+            in_b0.as_mut_slice()[b.slots.as_slice()[k] as usize] = true;
+        }
+        for k in 0..b.entry.len() {
+            in_b0.as_mut_slice()[b.entry.as_slice()[k] as usize] = true;
+        }
+        let mut cnt = col.filled(nb + 1, 0u32);
+        for i in 0..ni {
+            let bi = b.i_blk.as_slice()[i];
+            if bi == NONE || in_b0.as_slice()[i] { continue; }
+            let w = cnt.as_slice()[bi as usize + 1] + 1;
+            cnt.as_mut_slice()[bi as usize + 1] = w;
+        }
+        let head = (b.slots.len() + b.entry.len()) as% u32;
+        let w = cnt.as_slice()[1] + head;
+        cnt.as_mut_slice()[1] = w;
+        for k in 1..nb + 1 {
+            let w = cnt.as_slice()[k] + cnt.as_slice()[k - 1];
+            cnt.as_mut_slice()[k] = w;
+        }
+        let total = cnt.as_slice()[nb] as usize;
+        let mut order = col.filled(total, 0u32);
+        let mut fill = vec.Vec::<u32>.new();
+        fill.extend_from_slice(cnt.as_slice());
+        for k in 0..b.slots.len() {
+            order.as_mut_slice()[k] = b.slots.as_slice()[k];
+        }
+        for k in 0..b.entry.len() {
+            order.as_mut_slice()[b.slots.len() + k] = b.entry.as_slice()[k];
+        }
+        fill.as_mut_slice()[0] = head;
+        for i in 0..ni {
+            let bi = b.i_blk.as_slice()[i];
+            if bi == NONE || in_b0.as_slice()[i] { continue; }
+            let at = fill.as_slice()[bi as usize];
+            order.as_mut_slice()[at as usize] = i as% u32;
+            fill.as_mut_slice()[bi as usize] = at + 1;
+        }
+        // values: per block its params, then its results, in that order
+        let mut num = col.filled(b.values(), NONE);
+        let mut pcnt = col.filled(nb + 1, 0u32);
+        for k in 0..b.par.len() {
+            let pb = b.par_blk.as_slice()[k] as usize;
+            let w = pcnt.as_slice()[pb + 1] + 1;
+            pcnt.as_mut_slice()[pb + 1] = w;
+        }
+        for k in 1..nb + 1 {
+            let w = pcnt.as_slice()[k] + pcnt.as_slice()[k - 1];
+            pcnt.as_mut_slice()[k] = w;
+        }
+        let mut pars = col.filled(b.par.len(), 0u32);
+        let mut pfill = vec.Vec::<u32>.new();
+        pfill.extend_from_slice(pcnt.as_slice());
+        for k in 0..b.par.len() {
+            let pb = b.par_blk.as_slice()[k] as usize;
+            let at = pfill.as_slice()[pb];
+            pars.as_mut_slice()[at as usize] = b.par.as_slice()[k];
+            pfill.as_mut_slice()[pb] = at + 1;
+        }
+        let mut vt = vec.Vec::<u32>.new();
+        let mut vlo = col.filled(nb, 0u32);
+        for bi in 0..nb {
+            vlo.as_mut_slice()[bi] = vt.len() as% u32;
+            for k in pcnt.as_slice()[bi] as usize..pcnt.as_slice()[bi + 1] as usize {
+                let v = pars.as_slice()[k];
+                num.as_mut_slice()[v as usize] = vt.len() as% u32;
+                vt.push(b.v_ty.as_slice()[v as usize]);
+            }
+            for k in cnt.as_slice()[bi] as usize..cnt.as_slice()[bi + 1] as usize {
+                let r = b.i_res.as_slice()[order.as_slice()[k] as usize];
+                if r == NONE { continue; }
+                num.as_mut_slice()[r as usize] = vt.len() as% u32;
+                vt.push(b.v_ty.as_slice()[r as usize]);
+            }
+        }
+        // the fn row: the segments; the header columns empty until the assembly
+        m.fn_inst.end_row();
+        m.fn_path.end_row();
+        m.fn_targ.end_row();
+        m.fn_params.end_row();
+        m.fn_ret.push(NONE);
+        m.fn_feat.push(0);
+        m.fn_sym.end_row();
+        m.fn_flags.push(model.F_BODY);
+        m.fn_known.push(NONE);
+        m.fn_site.push(NONE);
+        m.fn_blk_lo.push(m.blk_tkind.len() as% u32);
+        m.fn_blk_n.push(nb as% u32);
+        m.fn_val_lo.push(m.val_ty.len() as% u32);
+        m.fn_val_n.push(vt.len() as% u32);
+        m.fn_const_lo.push(m.const_kind.len() as% u32);
+        m.fn_const_n.push(b.c_kind.len() as% u32);
+        m.fn_claim_lo.push(m.claim_kind.len() as% u32);
+        m.fn_claim_n.push(0);
+        m.val_ty.extend_from_slice(vt.as_slice());
+        for c in 0..b.c_kind.len() {
+            let k = b.c_kind.as_slice()[c];
+            let mut bits = b.c_lo.as_slice()[c];
+            if k == model.C_INT { bits = m.wide.intern(b.c_hi.as_slice()[c], bits) as u64; }
+            m.const_kind.push(k);
+            m.const_bits.push(bits);
+        }
+        for bi in 0..nb {
+            m.blk_val_lo.push(vlo.as_slice()[bi]);
+            m.blk_param_n.push(pcnt.as_slice()[bi + 1] - pcnt.as_slice()[bi]);
+            m.blk_ins_lo.push(m.ins_op.len() as% u32);
+            m.blk_ins_n.push(cnt.as_slice()[bi + 1] - cnt.as_slice()[bi]);
+            for k in cnt.as_slice()[bi] as usize..cnt.as_slice()[bi + 1] as usize {
+                let i = order.as_slice()[k] as usize;
+                let olo = m.opnd_kind.len() as% u32;
+                let al = b.i_arg_lo.as_slice()[i] as usize;
+                let an = b.i_arg_n.as_slice()[i] as usize;
+                for a in al..al + an {
+                    push_opnd(m, num.as_slice(), b.args.as_slice()[a]);
+                }
+                let r = b.i_res.as_slice()[i];
+                m.ins_op.push(b.i_op.as_slice()[i]);
+                m.ins_intr.push(b.i_intr.as_slice()[i]);
+                m.ins_ty.push(b.i_ty.as_slice()[i]);
+                m.ins_res.push(if r == NONE then NONE else num.as_slice()[r as usize]);
+                m.ins_opnd_lo.push(olo);
+                m.ins_opnd_n.push(an as% u32);
+                m.ins_site.push(b.i_site.as_slice()[i]);
+            }
+            m.blk_tkind.push(b.b_term.as_slice()[bi]);
+            let top = b.b_topnd.as_slice()[bi];
+            if top == NO {
+                m.blk_topnd.push(NONE);
+            } else {
+                m.blk_topnd.push(m.opnd_kind.len() as% u32);
+                push_opnd(m, num.as_slice(), top);
+            }
+            m.blk_tgt_lo.push(m.tgt_blk.len() as% u32);
+            let gl = b.b_tgt_lo.as_slice()[bi] as usize;
+            let gn = b.b_tgt_n.as_slice()[bi] as usize;
+            m.blk_tgt_n.push(gn as% u32);
+            for g in gl..gl + gn {
+                let olo = m.opnd_kind.len() as% u32;
+                let al = b.g_arg_lo.as_slice()[g] as usize;
+                let an = b.g_arg_n.as_slice()[g] as usize;
+                for a in al..al + an {
+                    push_opnd(m, num.as_slice(), b.args.as_slice()[a]);
+                }
+                m.tgt_blk.push(b.g_blk.as_slice()[g]);
+                m.tgt_opnd_lo.push(olo);
+                m.tgt_opnd_n.push(an as% u32);
+                let mut case = NONE;
+                if b.g_case.as_slice()[g] { case = m.wide.intern(b.g_hi.as_slice()[g], b.g_lo.as_slice()[g]); }
+                m.tgt_case.push(case);
+            }
+        }
+        return true;
+    }
+}
+
+// Appends operand o of a body whose values are numbered by num (a value it does not number,
+// none of its own, is NONE).
+fn push_opnd(m: &mut model.Module, num: &[u32], o: u64) {
+    let k = lw.o_kind(o);
+    let id = lw.o_id(o);
+    m.opnd_kind.push(k);
+    if k == model.O_VALUE {
+        m.opnd_id.push(if (id as usize) < num.len() then num[id as usize] else NONE);
+    } else {
+        m.opnd_id.push(id);
     }
 }
