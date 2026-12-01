@@ -62,6 +62,10 @@ test fn fault_texts_are_stage0s() {
     debug.assert(text_is(&cg.unsup("f16 lanes"), 7, "x86-64 backend: unsupported in fn #7: f16 lanes"), "unsupported");
     debug.assert(text_is(&cg.bad("value %3 out of range"), cg.NONE, "x86-64 backend: malformed IR: value %3 out of range"), "malformed");
     debug.assert(text_is(&cg.not_built("ops.int_bin"), 0, "x86-64 backend: not built in fn #0: ops.int_bin"), "not built");
+    let mut own = cg.unsup("f16 lanes");
+    own.func = 3;
+    debug.assert(text_is(&own, 7, "x86-64 backend: unsupported in fn #3: f16 lanes") && text_is(&own, cg.NONE, "x86-64 backend: unsupported in fn #3: f16 lanes"), "the fault's own fn wins");
+    debug.assert(text_is(&cg.fault(cg.FK_OBJ, "symbol `x` defined twice"), 7, "ELF writer: symbol `x` defined twice"), "an image error names no fn");
     let mut a = asm.Asm.new();
     let l = a.new_label();
     let _ = a.bind(l);

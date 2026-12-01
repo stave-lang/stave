@@ -86,7 +86,7 @@ fn finished(r: Result<asm.FuncCode, asm.EncError>) -> Result<asm.FuncCode, cg.Fa
         Result.Err(e) => {
             let mut msg = vec.Vec::<u8>.new();
             asm.push_error(&mut msg, &e);
-            return Result.Err(cg.Fault.{ kind: cg.FK_ENCODE, msg: msg });
+            return Result.Err(cg.Fault.{ kind: cg.FK_ENCODE, msg: msg, func: cg.NONE });
         }
     }
 }
@@ -105,8 +105,20 @@ fn over_aligned(c: Option<abi.VCls>, above: u32) -> bool {
     }
 }
 
-// Compiles fn `f` of `m`, which has a body, with the symbols and classes of `cx`.
+// Compiles fn `f` of `m`, which has a body, with the symbols and classes of `cx`. A fault
+// carries `f`.
 pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
+    match compile_fn(m, cx, f) {
+        Result.Ok(c) => { return Result.Ok(c); }
+        Result.Err(e) => {
+            let mut at = e;
+            if at.func == cg.NONE { at.func = f; }
+            return Result.Err(at);
+        }
+    }
+}
+
+fn compile_fn(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
     if (f as usize) >= m.fns() { return Result.Err(cg.bad("unknown function")); }
     if !m.has_body(f as usize) { return Result.Err(cg.bad("function has no body")); }
     if cx.release { return Result.Err(cg.not_built("func.release")); }
