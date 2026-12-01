@@ -84,7 +84,7 @@ fn same_place(a: asm.Mem, b: asm.Mem) -> bool {
     }
 }
 
-// The base and displacement of a `[base + disp]` operand whose base is no scratch register.
+// The base and displacement of a `[base + disp]` operand.
 fn block_base(m: asm.Mem) -> Result<(asm.Gpr, i32), cg.Fault> {
     match m {
         asm.Mem.Sib.{ base, index, disp } => {
@@ -93,11 +93,7 @@ fn block_base(m: asm.Mem) -> Result<(asm.Gpr, i32), cg.Fault> {
                 Option.None => {}
             }
             match base {
-                Option.Some(b) => {
-                    if b.num() == cg.S0.num() || b.num() == cg.S1.num() { return Result.Err(cg.bad("internal: block copy base is a scratch register")); }
-                    if disp < -0x7fff_fff8 { return Result.Err(cg.unsup("disp")); }
-                    return Result.Ok((b, disp));
-                }
+                Option.Some(b) => { return Result.Ok((b, disp)); }
                 Option.None => { return Result.Err(cg.bad("internal: block copy needs base+disp operands")); }
             }
         }
@@ -173,6 +169,10 @@ impl cg.Cg {
         } else {
             let (sb, sd) = block_base(sm)?;
             let (db, dd) = block_base(dst)?;
+            if sb.num() == cg.S0.num() || sb.num() == cg.S1.num() || db.num() == cg.S0.num() || db.num() == cg.S1.num() {
+                return Result.Err(cg.bad("internal: block copy base is a scratch register"));
+            }
+            if sd < -0x7fff_fff8 || dd < -0x7fff_fff8 { return Result.Err(cg.unsup("disp")); }
             cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, n8 as i64))?;
             let top = self.a.new_label();
             cg.ck(self.a.bind(top))?;

@@ -697,9 +697,10 @@ impl cg.Cg {
             if vi >= self.in_home.len() { return Result.Err(no_home(o.id)); }
             if !self.in_home[vi] {
                 let mut size: u32 = 0;
+                let t = self.vty(o.id)?;
                 match self.vreg_x(o.id) {
                     Option.Some(x) => {
-                        match self.vcls(self.vty(o.id)?) {
+                        match self.vcls(t) {
                             Result.Ok(c) => {
                                 match c {
                                     abi.VCls.V.{ size: n } => { size = n; }

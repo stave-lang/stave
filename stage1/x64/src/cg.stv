@@ -34,6 +34,7 @@ import ir.bytes;
 import ir.features;
 import ir.grammar;
 import ir.model;
+import ir.print as irtext;
 import ir.types;
 import ir.vtypes;
 import prims.col;
@@ -643,16 +644,42 @@ impl Cg {
             }
         }
         let mut msg = vec.Vec::<u8>.new();
-        let tag = if (t as usize) < self.m.types.len() then self.m.types.tag_of(t) else types.TK_NEVER;
+        let m = self.m;
+        let known = (t as usize) < m.types.len();
+        let tag = if known then m.types.tag_of(t) else types.TK_NEVER;
         if tag == types.TK_VECTOR || tag == types.TK_MASK {
-            bytes.push_str(&mut msg, "vector type t");
-            bytes.push_u32(&mut msg, t);
+            bytes.push_str(&mut msg, "vector type ");
+            irtext.key_text(m, t, &mut msg);
             bytes.push_str(&mut msg, ": f16 / bf16 lanes, or wider than the fn's ");
             bytes.push_u32(&mut msg, 8 * self.fx.vector_bytes());
             bytes.push_str(&mut msg, "-bit vector registers");
+            // a vector past 256 bits needs the whole AVX-512 set: what the fn lacks of it
+            let mut nbytes: u32 = 0;
+            let (vok, lane, lc, vn) = vtypes.vec_shape(m, t);
+            if vok {
+                nbytes = vtypes.lane_bits(lc) / 8 * vn;
+            } else {
+                let (mok, mw, mn) = vtypes.mask_shape(m, t);
+                if mok { nbytes = mw / 8 * mn; }
+            }
+            let lacks = V4_SET & ~self.fx.set;
+            if lacks != 0 && nbytes > 32 {
+                bytes.push_str(&mut msg, " (512-bit vectors need `");
+                push_feature_list(&mut msg, V4_SET);
+                bytes.push_str(&mut msg, "`: the fn lacks `");
+                push_feature_list(&mut msg, lacks);
+                bytes.push_str(&mut msg, "`)");
+            }
         } else {
             bytes.push_str(&mut msg, "values of type t");
             bytes.push_u32(&mut msg, t);
+            bytes.push_str(&mut msg, " (");
+            if known {
+                irtext.key_text(m, t, &mut msg);
+            } else {
+                bytes.push_str(&mut msg, "?");
+            }
+            bytes.push_str(&mut msg, ")");
         }
         return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg, func: NONE });
     }
@@ -670,13 +697,7 @@ impl Cg {
             msg.extend_from_slice(g.spell(op as u32));
         }
         bytes.push_str(&mut msg, " needs `");
-        let mut first = true;
-        for f in 0..features.COUNT {
-            if ((missing >> (f as u64)) & 1) == 0 { continue; }
-            if !first { bytes.push_str(&mut msg, "`, `"); }
-            first = false;
-            features.push_name(&mut msg, f);
-        }
+        push_feature_list(&mut msg, missing);
         bytes.push_str(&mut msg, "`, which the fn's features lack");
         return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg, func: NONE });
     }
@@ -959,6 +980,17 @@ impl Cg {
         self.vpool_label.push(l);
         self.vpool_bytes.push_row(b);
         return asm.Mem.rip_label(l, 0);
+    }
+}
+
+// Appends the names of the features of `set`, in table order, separated by "`, `".
+pub fn push_feature_list(buf: &mut vec.Vec<u8>, set: u64) {
+    let mut first = true;
+    for f in 0..features.COUNT {
+        if ((set >> (f as u64)) & 1) == 0 { continue; }
+        if !first { bytes.push_str(buf, "`, `"); }
+        first = false;
+        features.push_name(buf, f);
     }
 }
 
