@@ -1,7 +1,8 @@
 // Tests of the release plan on shapes the corpus lacks or holds rarely: an empty body, a loop
 // whose test rotates, a back edge into the entry, critical edges, more values than registers in
-// each class, values across calls with every clobber set, and loads read in place. Expected
-// values follow stage0's `inplace`, `layout`, and `regalloc` on the same bodies and columns.
+// each class, values across calls with every clobber set, loads read in place, two back edges of
+// one header around an inner loop, and a call's own result. Expected values follow stage0's
+// `inplace`, `layout`, and `regalloc` on the same bodies and columns.
 import blocks;
 import inplace;
 import regalloc;
@@ -239,4 +240,27 @@ test fn a_load_with_two_uses_or_called_is_no_in_place_load() {
     // %4 is the callee of `call.ind`, %6 is stored and then passed: only %7 (returned) qualifies
     want.as_mut_slice()[7] = 3;
     debug.assert(ip.as_slice().eq(want.as_slice()), "the in-place loads");
+}
+
+fn module_d() -> read.Loaded {
+    let lines = ["fn @0 t.sink(t0) {", "b0(%0: t0):", "  ret", "}", "fn @1 t.callee(t0) -> t0 {", "b0(%0: t0):", "  ret %0", "}", "fn @2 t.split(t0) -> t0 {", "b0(%0: t0):", "  br b1(%0)", "b1(%1: t0):", "  %2 = lt t1 %1 100", "  cbr %2 b2() b6()", "b2():", "  %3 = lt t1 %1 50", "  %4 = add.wrap t0 %1 3", "  cbr %3 b1(%4) b3()", "b3():", "  %5 = lt t1 %1 10", "  cbr %5 b4() b5()", "b4():", "  call () @0 %1", "  br b3()", "b5():", "  %6 = add.wrap t0 %1 1", "  br b1(%6)", "b6():", "  ret %1", "}", "fn @3 t.callres(t0) -> t0 {", "b0(%0: t0):", "  %1 = call t0 @1 %0", "  %2 = add.wrap t0 %0 1", "  br b1()", "b1():", "  %3 = add.wrap t0 %1 %2", "  ret %3", "}"];
+    return loaded(&lines);
+}
+
+test fn the_back_edges_of_one_header_make_one_loop() {
+    let ld = module_d();
+    let m = &ld.m;
+    debug.assert(blocks.order(m, 2).as_slice().eq(&[0u32, 1, 2, 3, 4, 5, 6]), "order");
+    // b1's latches b2 and b5 make one loop b1..b5 around the inner loop b3, b4: b1 moves after
+    // b5, then the inner loop rotates where b1's rotation left it
+    debug.assert(blocks.rotated_order(m, 2, bits("1111111").as_slice()).as_slice().eq(&[0u32, 2, 4, 3, 5, 1, 6]), "both loops rotated");
+}
+
+test fn a_call_result_is_not_clobbered_by_its_call() {
+    let ld = module_d();
+    let m = &ld.m;
+    let o = blocks.order(m, 3);
+    let a = regalloc.assign(m, 3, o.as_slice(), digits("1111").as_slice(), bits("100").as_slice(), x64());
+    debug.assert(a.reg.as_slice().eq(regs(4, &[1u8, 5, 2, 6]).as_slice()), "the result and a later value take scratch registers");
+    debug.assert(a.first.as_slice()[1] == 0 && a.last.as_slice()[1] == 1 && a.int_used == 96, "interval and mask");
 }
