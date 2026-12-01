@@ -1,0 +1,70 @@
+//~ CHECK-ONLY
+// One component gets at most 16 E0423 reports, in source order: each `Pi` holds `H`, which
+// holds every `Pi`; the report at `P0` cuts `P0.h`, and each later `Pi` still holds itself
+// through `H`. `P0` to `P15` are reported; the component is not split again after that.
+struct P0 { h: H } //~ ERROR E0423
+
+struct P1 { h: H } //~ ERROR E0423
+
+struct P2 { h: H } //~ ERROR E0423
+
+struct P3 { h: H } //~ ERROR E0423
+
+struct P4 { h: H } //~ ERROR E0423
+
+struct P5 { h: H } //~ ERROR E0423
+
+struct P6 { h: H } //~ ERROR E0423
+
+struct P7 { h: H } //~ ERROR E0423
+
+struct P8 { h: H } //~ ERROR E0423
+
+struct P9 { h: H } //~ ERROR E0423
+
+struct P10 { h: H } //~ ERROR E0423
+
+struct P11 { h: H } //~ ERROR E0423
+
+struct P12 { h: H } //~ ERROR E0423
+
+struct P13 { h: H } //~ ERROR E0423
+
+struct P14 { h: H } //~ ERROR E0423
+
+struct P15 { h: H } //~ ERROR E0423
+
+struct P16 { h: H }
+
+struct P17 { h: H }
+
+struct P18 { h: H }
+
+struct P19 { h: H }
+
+struct H {
+    p0: P0,
+    p1: P1,
+    p2: P2,
+    p3: P3,
+    p4: P4,
+    p5: P5,
+    p6: P6,
+    p7: P7,
+    p8: P8,
+    p9: P9,
+    p10: P10,
+    p11: P11,
+    p12: P12,
+    p13: P13,
+    p14: P14,
+    p15: P15,
+    p16: P16,
+    p17: P17,
+    p18: P18,
+    p19: P19,
+}
+
+fn main() -> i32 {
+    return 0;
+}

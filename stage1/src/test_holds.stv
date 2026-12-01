@@ -55,7 +55,7 @@ test fn cycles_left_after_a_report() {
     debug.assert(test_kit.has(ms, "`main.Q` holds itself by value") && !test_kit.has(ms, "`main.S`"), "a cycle left beside the reported one in its component, once");
 }
 
-test fn many_cycles_through_one_generic() {
+test fn many_cycles_through_one_generic_bounded() {
     let mut src = vec.Vec::<u8>.new();
     src.extend_from_slice(mem.str_bytes("struct G<T, U> { n: Option<G<U, T>>, t: T }\n"));
     let n: u32 = 2000;
@@ -70,8 +70,8 @@ test fn many_cycles_through_one_generic() {
     }
     src.extend_from_slice(mem.str_bytes("fn main() -> i32 {\n    return 0;\n}\n"));
     let m = holds_messages(text.string_of(src.as_slice()).as_str());
-    debug.assert(lines(m.as_slice()) == n + 1, "`G`, then every `X` of the one component");
-    debug.assert(test_kit.has(m.as_slice(), "`main.X1999` holds itself by value"), "the last one too");
+    debug.assert(lines(m.as_slice()) == 17, "`G`, then the first 16 `X` of the one component");
+    debug.assert(test_kit.has(m.as_slice(), "`main.X15` holds itself by value") && !test_kit.has(m.as_slice(), "`main.X16`"), "in source order, then the component is not split again");
 }
 
 test fn long_ring() {

@@ -19,10 +19,10 @@
 // declaration whose type is in the reported sub-component, at each of its instances there); a
 // component is split on its own members into the cycles left once the fields of every report
 // before are cut, and they are reported in turn, best first by the same rule, until none is
-// left: one with no cycle left is the same cycle at other args and is not reported, every other
-// is reported in the same run. Only the sub-components with an instance of a reported
-// declaration are split again: the cost is linear in the parts graph plus the parts split
-// again, plus, per member, the written parts of its declaration's fields.
+// left or the component has MAX_COMPONENT_REPORTS reports: one with no cycle left is the same
+// cycle at other args and is not reported. Only the sub-components with an instance of a
+// reported declaration are split again: the cost is linear in the parts graph times at most
+// that many splits, plus, per member, the written parts of its declaration's fields.
 //
 // The type budget (E0902 case `types`): on top of the types the signatures' alias substitutions
 // created (`sigs`), the walk counts the types its field substitutions create, over the roots in
@@ -76,6 +76,9 @@ const NONE: u32 = idx.NONE;
 const ERR: u32 = types.ERR;
 const TALL: u32 = layout.TALL;
 const MAX_DEPTH: u32 = layout.MAX_DEPTH;
+// The most E0423 reports one component (as the walk closed it) gets: past it the component is
+// not split again, so each report costs at most one split of it.
+const MAX_COMPONENT_REPORTS: u32 = 16;
 
 // The depth walk: per type its state, the open types, and a frame per type being measured.
 struct Walk {
@@ -708,6 +711,7 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
         }
         split(&mut cy, tab, &sh, &pa, ds, md, lx, set, t, ms, nodes.as_slice(), &mut sub, cut.as_slice(), &mut mk, &mut tmp);
         // the cycles left, best report first (module docs)
+        let mut reports: u32 = 0;
         loop {
             let id = cy.pop();
             if id == NONE { break; }
@@ -737,6 +741,8 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
                 d.role("field", ff, fs2, fz);
             }
             d.end(nf, ns, nz);
+            reports = reports + 1;
+            if reports == MAX_COMPONENT_REPORTS { break; }
             // the parts the cut fields change: this one and each with an instance of `def`
             touched.clear();
             touched.push(id);

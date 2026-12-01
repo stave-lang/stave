@@ -30,9 +30,10 @@
 //! the first declaration with an instance in it. Components are taken in that order of reports.
 //! A report cuts the fields of its declaration that lie on its cycle (a fix there fixes every
 //! instance); the cycles a component has left once the fields of every report before are cut
-//! are reported in turn, best first by the same rule, until none is left: the same cycle at
-//! other args is reported once, every other cycle in the same run (one that meets a reported
-//! cycle only at a cut field, one left beside the reported one in its component). A component
+//! are reported in turn, best first by the same rule, until none is left or the component has
+//! [`MAX_COMPONENT_REPORTS`] reports: the same cycle at other args is reported once, every other
+//! cycle left in the same run (one that meets a reported cycle only at a cut field, one left
+//! beside the reported one in its component). A component
 //! with no struct or enum in it (none exists) is E0005 where the walk met it. So a type that only
 //! reaches a cycle (a struct with a field of it) is not reported itself, nor is any type on or
 //! above a cycle too deep (E0005): it has no depth, and its cycle has its report.
@@ -67,6 +68,10 @@ pub const MAX_TYPE_DEPTH: u32 = stave_ir::types::MAX_TYPE_DEPTH as u32;
 /// The most distinct types the declarations of a program may reach (E0902 case `types`,
 /// [`decl_phase`]).
 pub const MAX_DECL_TYPES: u32 = 1 << 20;
+
+/// The most E0423 reports one component (as the walk closed it) gets ([`holds_itself`]): past
+/// it the component is not split again, so each report costs at most one split of it.
+pub const MAX_COMPONENT_REPORTS: usize = 16;
 
 struct Walk<'a, 'g> {
     cx: Overlay<'g>,
@@ -654,8 +659,9 @@ impl<'m> Cycles<'m> {
 
     /// E0423 for each cycle the component has left (module docs): best report first; a report
     /// cuts its declaration's fields on its cycle, and every sub-component with an instance of
-    /// that declaration is split again, until no cycle is left. A sub-component no cut touches
-    /// is split once, so the cost is linear in the component plus the parts split again.
+    /// that declaration is split again, until no cycle is left or the component has
+    /// [`MAX_COMPONENT_REPORTS`] reports. A sub-component no cut touches is split once, so the
+    /// cost is linear in the component times at most that many splits.
     fn report(
         mut self,
         prog: &Program,
@@ -666,6 +672,7 @@ impl<'m> Cycles<'m> {
     ) {
         let all: Vec<u32> = (0..self.members.len() as u32).collect();
         self.split(prog, sigs, w, &all, cut);
+        let mut reports = 0;
         while let Some(Reverse((.., id))) = self.queue.pop() {
             let Some((_, at, def, field, s, _)) = self.pick[id as usize].take() else { continue };
             for &k in &self.subs[id as usize] {
@@ -682,6 +689,10 @@ impl<'m> Cycles<'m> {
             let name = prog.decl_path(def);
             let roles: Vec<(&str, Span)> = field.map(|(_, f)| ("field", f)).into_iter().collect();
             out.extend(mk("E0423", None, &[("name", &name)], at, &roles));
+            reports += 1;
+            if reports == MAX_COMPONENT_REPORTS {
+                break;
+            }
             // the parts the cut fields change: this one and each with an instance of `def`
             let mut touched = vec![id];
             for &k in self.inst.get(&def).map_or(&[][..], |v| v) {
