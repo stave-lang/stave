@@ -2,7 +2,7 @@
 //
 // The rules are stave-driver's `stack` (its module docs say why each holds), over the module code
 // generation compiles (a release build: the optimizer's output) and its IR stack section, plus the
-// frame each fn's code takes (`frame`, `traps`: what code generation reports, stage0 `StackUse`).
+// frame each fn's code takes (`frame`, `traps`: what code generation reports, stave-obj `StackUse`).
 //
 // **Graph** (`graph`, before code generation). Nodes: the call-graph nodes of the stack section,
 // then one node per fn with a body that stands for none (drop glue, `dispatch` bodies), in fn
@@ -20,10 +20,10 @@
 // is iterated at most `RESERVE_ROUNDS` times; main's stack, each thread start fn's, the panic
 // report's and the signal handler's, then the stack table and the reserve table from those.
 //
-// Order: every list the bound reads is in a fixed order. Sorted where stage0 sorts: the edges by
+// Order: every list the bound reads is in a fixed order. Sorted where stave-driver sorts: the edges by
 // (from, to, through a fn value), deduplicated; the thread rows by (fn, node). Not sorted where
 // the order decides nothing: the direct callees and fn-value types of a body (each only feeds
-// the edge list, sorted after, or an `any`). stage0 visits nodes "sinks first" with an unstable
+// the edge list, sorted after, or an `any`). stave-driver visits nodes "sinks first" with an unstable
 // sort by component; this one is stable (by component, then node): within one component no step
 // reads a value another node of it writes in the same pass, and the only answer that could
 // depend on the order is which `Why` of a component's acyclic bound wins, of which only
@@ -994,8 +994,12 @@ pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main:
     let mut seen = col.filled(total, false);
     let mut touched = vec.Vec::<u32>.new();
     for _round in 0..RESERVE_ROUNDS {
+        // each pass starts from nothing: a value of the pass before is never read
         for s in 0..next.len() {
             next[s] = 0;
+        }
+        for x in 0..total {
+            acyc[x] = 0;
         }
         for k in 0..order.len() {
             let x = order[k] as usize;

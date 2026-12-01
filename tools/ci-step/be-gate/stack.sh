@@ -37,10 +37,12 @@
 # T.uses: `nomain` and `nostack` are equal when betool refuses too (exit 1, counted apart);
 # `codegen unsupported: ..` is counted apart (stage1 has no code generation to give the INPUT
 # part); any other reason fails the gate.
-# Fails below the floors (texts compared, fns in them), when stage0's dump did not build, run,
-# or write a file for a text, and on each difference.
-stk_min_compared=2000
-stk_min_fns=300000
+# Fails below the floors (the counts of the corpus when the gate was written: texts compared, fns
+# in them, texts refused by both), when stage0's dump did not build, run, or write a file for a
+# text, and on each difference.
+stk_min_compared=2036
+stk_min_fns=293716
+stk_min_refused=4
 stk_dir="$OUT/stack"
 stk_w="$stk_dir/w"
 mkdir -p "$stk_dir"
@@ -201,5 +203,9 @@ if [ "$stk_all" -lt "$stk_min_compared" ]; then
 fi
 if [ "$stk_fns" -lt "$stk_min_fns" ]; then
   echo "stage1-be-gate: stack: $stk_fns fns compared, fewer than the floor $stk_min_fns"
+  fail=1
+fi
+if [ "$stk_all_ref" -lt "$stk_min_refused" ]; then
+  echo "stage1-be-gate: stack: $stk_all_ref texts refused by both, fewer than the floor $stk_min_refused"
   fail=1
 fi
