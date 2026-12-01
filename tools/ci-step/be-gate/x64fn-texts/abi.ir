@@ -1,0 +1,263 @@
+stave.ir 4 "x86_64-linux-v2" debug checked
+type t0 int u 8
+type t1 int u 16
+type t2 int u size
+type t3 int s 32
+type t4 int s 64
+type t5 float 16
+type t6 float 32
+type t7 float 64
+type t8 float b16
+type t9 bool
+type t10 char
+type t11 str
+type t12 ref t11
+type t13 ptr const t4
+type t14 array t0 7
+type t15 array t0 5000
+type t16 array t0 40000
+type t17 array t4 20
+type t18 array t7 2
+type t19 tuple
+type t20 tuple t0 t0 t0
+type t21 tuple t4 t4
+type t22 tuple t4 t4 t4
+type t23 tuple t4 t7
+type t24 tuple t6 t6 t6 t6
+type t25 tuple t7 t4
+type t26 tuple t7 t7
+type t27 fntype t4 -> t4
+type t28 fntype t4 t4 t4 t4 t4 t4 -> t4
+str s0 "hello"
+site 0 "src/abi.stv" 1 4 abi.main
+site 1 "src/abi.stv" 5 9 abi.main
+site 2 "lib/other.stv" 7 1 abi.ints8
+site 3 "src/abi.stv" 9 2 abi.call_ints8
+main @0
+fn @0 abi.main() -> t3 site 0 {
+b0():
+  ret 0
+}
+fn @1 abi.id_i64(t4) -> t4 {
+b0(%0: t4):
+  ret %0
+}
+fn @2 abi.ints8(t4, t4, t4, t4, t4, t4, t4, t4) -> t4 site 2 {
+b0(%0: t4, %1: t4, %2: t4, %3: t4, %4: t4, %5: t4, %6: t4, %7: t4):
+  ret %7
+}
+fn @3 abi.call_ints8(t4) -> t4 site 3 {
+b0(%0: t4):
+  %1 = call t4 @2 0 -1 4294967296 %0 5 -9223372036854775808 7 8589934592 !1
+  %2 = call t4 @2 %1 %0 %1 %0 %1 %0 %1 %0 !3
+  ret %2
+}
+fn @4 abi.f9(t7, t7, t7, t7, t7, t7, t7, t7, t7) -> t7 {
+b0(%0: t7, %1: t7, %2: t7, %3: t7, %4: t7, %5: t7, %6: t7, %7: t7, %8: t7):
+  ret %8
+}
+fn @5 abi.call_f9(t7) -> t7 {
+b0(%0: t7):
+  %1 = call t7 @4 0x0000000000000000 0x3ff8000000000000 %0 %0 %0 %0 %0 %0 0x4000000000000000
+  %2 = call t7 @4 %1 %0 %1 %0 %1 %0 %1 %0 %1
+  ret %2
+}
+fn @6 abi.f32s(t6, t6) -> t6 {
+b0(%0: t6, %1: t6):
+  ret %1
+}
+fn @7 abi.call_f32s(t6) -> t6 {
+b0(%0: t6):
+  %1 = call t6 @6 0x00000000 0x3fc00000
+  %2 = call t6 @6 %0 %1
+  ret %2
+}
+fn @8 abi.pass6(t21) -> t21 {
+b0(%0: t21):
+  ret %0
+}
+fn @9 abi.pass7(t26) -> t26 {
+b0(%0: t26):
+  ret %0
+}
+fn @10 abi.pass8(t23) -> t23 {
+b0(%0: t23):
+  ret %0
+}
+fn @11 abi.pass23(t25) -> t25 {
+b0(%0: t25):
+  ret %0
+}
+fn @12 abi.pass9(t22) -> t22 {
+b0(%0: t22):
+  ret %0
+}
+fn @13 abi.call_aggs(t21, t26, t23, t25, t22) -> t22 {
+b0(%0: t21, %1: t26, %2: t23, %3: t25, %4: t22):
+  %5 = call t21 @8 %0
+  %6 = call t26 @9 %1
+  %7 = call t23 @10 %2
+  %8 = call t25 @11 %3
+  %9 = call t22 @12 %4
+  %10 = call t21 @8 %5
+  %11 = call t26 @9 %6
+  ret %9
+}
+fn @14 abi.takes_str(t12) -> t4 {
+b0(%0: t12):
+  ret 0
+}
+fn @15 abi.str7(t4, t4, t4, t4, t4, t4, t12) -> t12 {
+b0(%0: t4, %1: t4, %2: t4, %3: t4, %4: t4, %5: t4, %6: t12):
+  ret %6
+}
+fn @16 abi.call_str() -> t12 {
+b0():
+  %0 = call t4 @14 s0
+  %1 = call t12 @15 1 2 3 4 5 %0 s0
+  ret s0
+}
+fn @17 abi.apply(t27, t4) -> t4 {
+b0(%0: t27, %1: t4):
+  %2 = call.ind t4 %0 %1
+  ret %2
+}
+fn @18 abi.apply_item(t4) -> t4 {
+b0(%0: t4):
+  %1 = call.ind t4 @1 %0
+  %2 = call t4 @17 @1 %1
+  ret %2
+}
+fn @19 abi.six(t4, t4, t4, t4, t4, t4) -> t4 {
+b0(%0: t4, %1: t4, %2: t4, %3: t4, %4: t4, %5: t4):
+  ret %5
+}
+fn @20 abi.apply6(t28) -> t4 {
+b0(%0: t28):
+  %1 = call.ind t4 %0 1 2 3 4 5 6
+  %2 = call.ind t4 @19 6 5 4 3 2 %1
+  ret %2
+}
+fn @21 abi.fn7(t4, t4, t4, t4, t4, t4, t27) -> t27 {
+b0(%0: t4, %1: t4, %2: t4, %3: t4, %4: t4, %5: t4, %6: t27):
+  ret %6
+}
+fn @22 abi.call_fn7() -> t27 {
+b0():
+  %0 = call t27 @21 1 2 3 4 5 6 @1
+  ret @1
+}
+fn @23 abi.pass13(t17) -> t17 {
+b0(%0: t17):
+  ret %0
+}
+fn @24 abi.call13(t17) -> t17 {
+b0(%0: t17):
+  %1 = call t17 @23 %0
+  ret %1
+}
+fn @25 abi.odd(t4, t4, t4, t4, t4, t4, t20, t14) -> t14 {
+b0(%0: t4, %1: t4, %2: t4, %3: t4, %4: t4, %5: t4, %6: t20, %7: t14):
+  ret %7
+}
+fn @26 abi.call_odd(t20, t14) -> t14 {
+b0(%0: t20, %1: t14):
+  %2 = call t14 @25 1 2 3 4 5 6 %0 %1
+  ret %2
+}
+fn @27 abi.eat20(t15) {
+b0(%0: t15):
+  ret
+}
+fn @28 abi.eat21(t16) {
+b0(%0: t16):
+  ret
+}
+fn @29 abi.call_big(t15, t16) {
+b0(%0: t15, %1: t16):
+  call () @27 %0
+  call () @28 %1
+  ret
+}
+fn @30 abi.make20() -> t15 {
+b0():
+  unreachable
+}
+fn @31 abi.make21() -> t16 {
+b0():
+  unreachable
+}
+fn @32 abi.frame20() {
+b0():
+  %0 = call t15 @30
+  ret
+}
+fn @33 abi.frame21() {
+b0():
+  %0 = call t16 @31
+  ret
+}
+fn @34 abi.unit() -> t19 {
+b0():
+  unreachable
+}
+fn @35 abi.call_unit() -> t19 {
+b0():
+  %0 = call t19 @34
+  ret %0
+}
+fn @36 abi.scalars(t9, t10, t0, t1, t5, t8, t13, t2, t3) -> t5 {
+b0(%0: t9, %1: t10, %2: t0, %3: t1, %4: t5, %5: t8, %6: t13, %7: t2, %8: t3):
+  ret %4
+}
+fn @37 abi.call_scalars(t9, t10, t0, t1, t5, t8, t13, t2, t3) -> t5 {
+b0(%0: t9, %1: t10, %2: t0, %3: t1, %4: t5, %5: t8, %6: t13, %7: t2, %8: t3):
+  %9 = call t5 @36 %0 %1 %2 %3 %4 %5 %6 %7 %8
+  %10 = call t5 @36 1 65 255 65535 0x3c00 bf16 0x3f80 %6 18446744073709551615 -1
+  ret %10
+}
+fn @38 abi.fsecond(t7, t7) -> t7 {
+b0(%0: t7, %1: t7):
+  ret %1
+}
+fn @39 abi.reload(t7, t4) -> t7 {
+b0(%0: t7, %1: t4):
+  %2 = call t4 @1 %1
+  %3 = call t7 @38 %0 %0
+  %4 = call t4 @1 %1
+  %5 = call t7 @38 %3 %0
+  ret %5
+}
+fn @40 abi.vex(t7, t6) -> t7 needs(avx) {
+b0(%0: t7, %1: t6):
+  %2 = call t7 @38 %0 %0
+  %3 = call t6 @6 %1 0x3fc00000
+  %4 = call t7 @38 0x3ff8000000000000 %0
+  ret %0
+}
+fn @41 abi.floats4(t24, t18) -> t24 {
+b0(%0: t24, %1: t18):
+  ret %0
+}
+fn @42 abi.call_floats4(t24, t18) -> t24 {
+b0(%0: t24, %1: t18):
+  %2 = call t24 @41 %0 %1
+  ret %2
+}
+fn @43 abi.traps(t9, t9) {
+b0(%0: t9, %1: t9):
+  cbr %0 b1() b2()
+b1():
+  panic.bounds () !1
+  unreachable
+b2():
+  cbr %1 b3() b4()
+b3():
+  panic.bounds () !1
+  unreachable
+b4():
+  panic.overflow () !1
+  panic.assert () !3
+  panic.unwrap ()
+  unreachable
+}
