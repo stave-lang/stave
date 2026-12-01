@@ -15,7 +15,7 @@ cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # One tree always tests the same random cases in `test` and `test-shard`: proptest draws them from
@@ -28,7 +28,7 @@ rand_part() {
 }
 case "$step" in
   fmt)     cargo fmt --all --check ;;
-  stave-fmt) cargo run -q --locked -p stave-cli -- fmt --check std runtime stage1/src stage1/prims stage1/ir stage1/opt ;;
+  stave-fmt) cargo run -q --locked -p stave-cli -- fmt --check std runtime stage1/src stage1/prims stage1/ir stage1/opt stage1/obj stage1/be stage1/x64 stage1/betool ;;
   clippy)  cargo clippy --locked --workspace --all-targets -- -D warnings ;;
   build)   cargo build --locked --workspace "$@" ;;
   test)    fixed_seed; cargo test --locked --workspace "$@" ;;
@@ -89,20 +89,25 @@ case "$step" in
   # output is the normal stage1's, and the conformance run programs built through the optimizer behave
   # as the plain release builds. Prints counts and times (no time is judged).
   stage1-opt-gate) sh tools/ci-step/stage1-opt-gate.sh ;;
+  # stage1's back-end parts (object writer, layouts, plan, stack tables, encoders) against stage0's output for the
+  # IR text corpus; `stage1-be-gate UNIT...` runs the named units only.
+  stage1-be-gate) sh tools/ci-step/stage1-be-gate.sh "$@" ;;
   # The unit tests of the stage1 library packages and of stage1 itself.
-  stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1 ;;
+  stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1/obj && cargo run -q --locked -p stave-cli -- test stage1/be && cargo run -q --locked -p stave-cli -- test stage1/x64 && cargo run -q --locked -p stave-cli -- test stage1/betool && cargo run -q --locked -p stave-cli -- test stage1 ;;
   lang-budget)
            cargo run -q --locked -p lang-budget -- LANG.md --limit 15000 ;;
   # No new class of fns with the same code in the shipped trees (stage1 with ir, prims, std, runtime
-  # for x86_64-linux) beyond tools/ci-step/dup-baseline.txt; STAVE_BLESS=1 rewrites the baseline
-  # (review the diff: a new line is a new duplicate).
+  # for x86_64-linux) beyond tools/ci-step/dup-baseline.txt, and the same for the back-end tool
+  # `stage1/betool` (with `be`, `obj`, `x64`) beyond tools/ci-step/dup-baseline-be.txt;
+  # STAVE_BLESS=1 rewrites both baselines (review the diff: a new line is a new duplicate).
   dup-gate)
-           set -- dup stage1 --all --target x86_64-linux
-           if [ -n "${STAVE_BLESS:-}" ]; then
-             cargo run -q --locked -p stave-cli -- "$@" --write-baseline tools/ci-step/dup-baseline.txt
-           else
-             cargo run -q --locked -p stave-cli -- "$@" --baseline tools/ci-step/dup-baseline.txt
-           fi ;;
+           for dup_pkg in stage1:dup-baseline.txt stage1/betool:dup-baseline-be.txt; do
+             if [ -n "${STAVE_BLESS:-}" ]; then
+               cargo run -q --locked -p stave-cli -- dup "${dup_pkg%%:*}" --all --target x86_64-linux --write-baseline "tools/ci-step/${dup_pkg#*:}"
+             else
+               cargo run -q --locked -p stave-cli -- dup "${dup_pkg%%:*}" --all --target x86_64-linux --baseline "tools/ci-step/${dup_pkg#*:}"
+             fi
+           done ;;
   # `check` in parts that need nothing from each other, so each can run on its own machine:
   # `check-test` (whole, or shard 1 with the lints and shards 2 to 4), `check-gates-rest`,
   # `stage1-ir-gate` (whole or in shards), and `stage1-opt-gate`.
