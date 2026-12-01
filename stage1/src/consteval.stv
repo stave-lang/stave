@@ -427,6 +427,10 @@ pub struct Cx {
     // what const evaluations reported, and the running one's failure that reports nothing
     pub rep: Reports,
     pub dfr: Defer,
+    // an evaluation that only types (`type_stop`), and the token of the node the last
+    // evaluation's typing failed at (NONE: it typed every node)
+    pub typing_only: bool,
+    pub stop: u32,
     // per type T (grown on demand): the leaves of a value of T once decided (`NO_TY`: not yet)
     pub leaf_memo: vec.Vec<u64>,
     // per decl D (grown on demand): a struct's fields in declaration order, rows
@@ -713,6 +717,10 @@ struct Ev {
     // order does)
     own: vec.Vec<u32>,
     out: u8,
+    // the token of the node being decided (or of the frame a result returns to), and its value
+    // at the first failure
+    at: u32,
+    stop: u32,
 }
 
 // Aggregate forms: an access chain (parts, fields, and indexes after a head), a tuple literal, a
@@ -762,6 +770,7 @@ impl Ev {
     }
 
     fn fail(&mut self, why: u8) {
+        if self.out == CV_OK { self.stop = self.at; }
         if self.out == CV_OK || (why != CV_FAIL && self.out == CV_FAIL) { self.out = why; }
     }
 
@@ -1127,6 +1136,7 @@ pub fn eval(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
     let p0 = cx.consts.pmag.len();
     cx.dfr = no_defer();
     cx.consts.at_lo = NONE;
+    cx.stop = NONE;
     let r = eval_in(cx, tree, t, nm, set, cut, ds, it, g, want);
     let c = &mut cx.consts;
     let vl = c.at_lo;
@@ -1152,6 +1162,7 @@ fn eval_in(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, se
     let base = tree.item_node.as_slice()[it as usize] as usize;
     let a = tree.tok.as_slice()[g];
     if kind(tree, g) == K_PRIMARY && tk(t, a) == terminals.T_INT_LIT && tree.tok_end.as_slice()[g] == a + 1 {
+        if cx.typing_only { return (CV_OK, types.ERR, false, 0); }
         return lone_literal(cx, tree, t, set, cut, it, g, want);
     }
     let lo = g - tree.size.as_slice()[g] as usize;
@@ -1182,9 +1193,15 @@ fn eval_in(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, se
         sty: vec.Vec::<u32>.new(),
         own: col.filled(n, NONE),
         out: CV_OK,
+        at: a,
+        stop: NONE,
     };
     let top = decide(cx, tree, t, nm, set, cut, ds, &mut ev, g, want);
-    if ev.out != CV_OK { return (ev.out, types.ERR, false, 0); }
+    if ev.out != CV_OK {
+        cx.stop = ev.stop;
+        return (ev.out, types.ERR, false, 0);
+    }
+    if cx.typing_only { return (CV_OK, types.ERR, false, 0); }
     if want != NONE {
         if !ev.coerce(cx, tree, g, top, want) { return (ev.out, types.ERR, false, 0); }
     } else if ev.resolve(top) & LIT != 0 {
@@ -1540,6 +1557,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
             let k = kind(tree, cur);
             let ks = tree.kids.row(cur);
             let a = tree.tok.as_slice()[cur];
+            ev.at = a;
             // stage0 decides a node at the depth of its frames plus one, the head path of an
             // index without deciding it; past `MAX_DEPTH` it reports E0904 case `depth` (not a
             // code here) and there is no value
@@ -1764,6 +1782,17 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                 ev.fail(CV_FAIL);
                                 continue;
                             }
+                            if cx.typing_only {
+                                // a `usize` whatever the layout
+                                let x = cur - ev.lo;
+                                ev.lit.as_mut_slice()[x] = 2;
+                                ev.vneg.as_mut_slice()[x] = false;
+                                ev.vmag.as_mut_slice()[x] = 0;
+                                ret = cx.tab.usize_t() as u64;
+                                ev.nty.as_mut_slice()[x] = ret;
+                                entering = false;
+                                continue;
+                            }
                             let r = cx.lay.find(cur as% u32);
                             if r == NONE {
                                 cx.lay.add(cur as% u32, it, cx.sc);
@@ -1835,6 +1864,8 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
         let fh = fr.hint.as_slice()[f];
         let kk = fr.k.as_slice()[f] as usize;
         let ftok = tree.tok.as_slice()[fnode];
+        // a failure from here on comes after the child just decided: at its last token
+        ev.at = if kk > 0 && kk <= fks.len() then tree.tok_end.as_slice()[base + fks[kk - 1] as usize] - 1 else ftok;
         // the next child of the frame: `nk` with hint `nh`
         let mut nk: usize = 0;
         let mut nh = NONE;
@@ -2559,6 +2590,21 @@ pub fn eval_u64(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     if st == CV_UNSUP { cx.note_skip(st); }
     if st == CV_LAYOUT { cx.hits = cx.hits + 1; }
     return (types.GA_ERROR, 0, 0);
+}
+
+// The typing alone of the const-expr at row g of item it (scope sc, expected type want, NONE:
+// none), as the first pass of an evaluation types it, a `size_of` / `align_of` of a type without
+// params typed `usize` without its layout: (`CV_OK`, NONE) when every node is typed, else the
+// outcome (`CV_FAIL`: typing stops there, `CV_UNSUP`: a form not typed here) and the token of
+// the node it stopped at. Nothing is reported; what the typing records in `cx` is the caller's
+// to drop.
+pub fn type_stop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, it: u32, g: usize, want: u32, sc: Scope) -> (u8, u32) {
+    cx.typing_only = true;
+    cx.sc = sc;
+    let (st, _, _, _) = eval(cx, tree, t, nm, set, cut, ds, it, g, want);
+    cx.typing_only = false;
+    if st == CV_OK { return (CV_OK, NONE); }
+    return (st, cx.stop);
 }
 
 // Const param idx given at node row g of item it where a const of type `want` is required:

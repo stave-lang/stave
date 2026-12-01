@@ -1967,7 +1967,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     let n = ds.decls();
     let gens = consteval.Gens.{ lo: vec.Vec::<u32>.new(), name: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), is_const: vec.Vec::<bool>.new(), cty: vec.Vec::<u32>.new(), is_view: vec.Vec::<bool>.new() };
     let consts = consteval.Consts.new(n);
-    let cx = consteval.Cx.{ tab: types.Table.new(), uses: consteval.Uses.new(res), parent: consteval.parents(tree), gens: gens, consts: consts, ty: col.filled(n, ERR), ready: col.filled(n, false), skip: consteval.CV_NONE, lay: lay, sc: consteval.no_scope(), hits: 0, wait: col.filled(n, false), rep: consteval.Reports.new(), dfr: consteval.no_defer(), leaf_memo: vec.Vec::<u64>.new(), sf_lo: vec.Vec::<u32>.new(), sf_n: vec.Vec::<u32>.new(), sf_pool: vec.Vec::<u32>.new(), fpos: vec.Vec::<u32>.new() };
+    let cx = consteval.Cx.{ tab: types.Table.new(), uses: consteval.Uses.new(res), parent: consteval.parents(tree), gens: gens, consts: consts, ty: col.filled(n, ERR), ready: col.filled(n, false), skip: consteval.CV_NONE, lay: lay, sc: consteval.no_scope(), hits: 0, wait: col.filled(n, false), rep: consteval.Reports.new(), dfr: consteval.no_defer(), typing_only: false, stop: NONE, leaf_memo: vec.Vec::<u64>.new(), sf_lo: vec.Vec::<u32>.new(), sf_n: vec.Vec::<u32>.new(), sf_pool: vec.Vec::<u32>.new(), fpos: vec.Vec::<u32>.new() };
     let mut sg = Sigs.{
         cx: cx,
         sflags: col.filled(n, 0u16),

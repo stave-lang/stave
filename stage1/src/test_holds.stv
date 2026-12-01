@@ -1,6 +1,7 @@
-// Tests of `holds`: every separate struct or enum cycle reported once, the same cycle at other
-// args not again, a long ring of structs as one report, and alias cycles in the order signature
-// building meets them (a fn type's return before its params).
+// Tests of `holds`: every separate struct or enum cycle reported once, also those a component has
+// left after a report, the same cycle at other args not again, a long ring of structs as one
+// report, and alias cycles in the order signature building meets them (a fn type's return before
+// its params).
 import diag;
 import files;
 import holds;
@@ -46,6 +47,33 @@ test fn separate_cycles() {
     debug.assert(!test_kit.has(ms, "`main.O`") && !test_kit.has(ms, "`main.P`"), "neither a holder of a cycle nor a cycle through a pointer");
 }
 
+test fn cycles_left_after_a_report() {
+    let m = holds_messages("struct G<T, U> { n: Option<G<U, T>>, t: T }\nstruct X { g: G<X, Y> }\nstruct Y { g: G<Y, X> }\nstruct P { q: Q }\nstruct Q { p: P, s: S }\nstruct S { q: Q }\nfn main() -> i32 {\n    return 0;\n}\n");
+    let ms = m.as_slice();
+    debug.assert(lines(ms) == 5, "`G`, `X`, `Y`, `P`, `Q`");
+    debug.assert(test_kit.has(ms, "`main.Y` holds itself by value"), "a cycle that meets a reported one only at a cut field");
+    debug.assert(test_kit.has(ms, "`main.Q` holds itself by value") && !test_kit.has(ms, "`main.S`"), "a cycle left beside the reported one in its component, once");
+}
+
+test fn many_cycles_through_one_generic_bounded() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("struct G<T, U> { n: Option<G<U, T>>, t: T }\n"));
+    let n: u32 = 2000;
+    for i in 0..n {
+        src.extend_from_slice(mem.str_bytes("struct X"));
+        text.push_u32(&mut src, i);
+        src.extend_from_slice(mem.str_bytes(" { g: G<X"));
+        text.push_u32(&mut src, i);
+        src.extend_from_slice(mem.str_bytes(", X"));
+        text.push_u32(&mut src, (i + 1) % n);
+        src.extend_from_slice(mem.str_bytes("> }\n"));
+    }
+    src.extend_from_slice(mem.str_bytes("fn main() -> i32 {\n    return 0;\n}\n"));
+    let m = holds_messages(text.string_of(src.as_slice()).as_str());
+    debug.assert(lines(m.as_slice()) == 17, "`G`, then the first 16 `X` of the one component");
+    debug.assert(test_kit.has(m.as_slice(), "`main.X15` holds itself by value") && !test_kit.has(m.as_slice(), "`main.X16`"), "in source order, then the component is not split again");
+}
+
 test fn long_ring() {
     let mut src = vec.Vec::<u8>.new();
     let n: u32 = 3000;
@@ -69,6 +97,12 @@ test fn alias_cycles_in_lowering_order() {
     let ms = m.as_slice();
     debug.assert(lines(ms) == 3, "`F -> H -> F` and `G -> F -> G` are two cycles, `P` a third");
     debug.assert(test_kit.has(ms, "type alias `main.H` names itself") && test_kit.has(ms, "type alias `main.G` names itself"), "the return first: the cycle through `H` is met before the one through `G`");
+}
+
+test fn typing_stops_at_an_operand_without_a_value() {
+    let m = holds_messages("static M: usize = 1;\nfn f() -> usize {\n    return 1;\n}\ntype A = [u8; M + size_of::<B>()];\ntype B = (u8, A);\ntype C = [u8; f + size_of::<D>()];\ntype D = (u8, C);\ntype E = [u8; nope + size_of::<F>()];\ntype F = (u8, E);\ntype G = [u8; size_of::<H>() + M];\ntype H = (u8, G);\nfn main() -> i32 {\n    return 0;\n}\n");
+    let ms = m.as_slice();
+    debug.assert(lines(ms) == 1 && test_kit.has(ms, "type alias `main.G` names itself"), "a static, a fn, an unresolved name stop the typing before `size_of`; after it they do not");
 }
 
 test fn cycle_past_a_slice_alignment() {
