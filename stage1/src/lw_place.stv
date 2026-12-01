@@ -2,121 +2,544 @@
 // value as an operand, a place read, moved out of, borrowed, assigned, and projected. `e` is
 // an index of the value stack. No fn here pops it: a fn reads value e, or changes it in
 // place where it says "becomes", and the caller pops; a fn that says "pushes" leaves one
-// more value on top. Not written yet: every fn here answers `stub`.
+// more value on top.
+//
+// A place is a base and its projections. A local kept as an SSA value is read by `get` steps
+// from its value and written by rebuilding the aggregates along the path (`set`); memory is
+// read and written through the address of the last step (`addr.field`, `addr.elem` after its
+// bounds check, `addr.enum_field`); an rvalue is read by `get` steps and gets a slot of its
+// own each time its address is asked for.
+//
+// An assignment decides the drop of the value it overwrites through the owners' part: this
+// file names the key (the assignment's point at the destination's node row, the old value)
+// and never tests a flag or emits a drop itself.
+import consteval;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_fn_st;
+import mb_core;
+import tc_facts;
+import ir.generated.ir_text_terminals;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+
+const PT_ASSIGN: u8 = lw_fn_st.PT_ASSIGN;
 
 impl lw.Lower {
     // Value e as an operand: an `E_V`'s operand, the unit value, a place read by value;
     // `NO` for `E_NEVER`.
     pub fn operand_of(&mut self, x: &lw.In, e: usize) -> u64 {
-        self.stub(lw.U_PLACE, "operand_of");
-        return lw.NO;
+        let k = self.e_kind.as_slice()[e];
+        if k == lw.E_V { return self.e_op.as_slice()[e]; }
+        if k == lw.E_UNIT { return self.unit_val(); }
+        if k == lw.E_NEVER { return lw.NO; }
+        return self.read(x, e);
     }
 
     // Value e as an operand that is not moved out of its place: a place is read without
     // a move of its owner.
     pub fn ref_operand(&mut self, x: &lw.In, e: usize) -> u64 {
-        self.stub(lw.U_PLACE, "ref_operand");
-        return lw.NO;
+        if self.e_kind.as_slice()[e] == lw.E_PLACE { return self.peek(x, e); }
+        return self.operand_of(x, e);
     }
 
     // Value e becomes a place: an operand becomes an rvalue base. False for `E_NEVER`.
     pub fn place_of(&mut self, x: &lw.In, e: usize) -> bool {
-        self.stub(lw.U_PLACE, "place_of");
-        return false;
+        let k = self.e_kind.as_slice()[e];
+        if k == lw.E_PLACE { return true; }
+        if k == lw.E_NEVER { return false; }
+        let mut v = self.e_op.as_slice()[e];
+        let mut t = self.e_ty.as_slice()[e];
+        if k == lw.E_UNIT {
+            v = self.unit_val();
+            t = self.t_unit();
+        }
+        self.e_kind.as_mut_slice()[e] = lw.E_PLACE;
+        self.e_op.as_mut_slice()[e] = lw.NO;
+        self.e_ty.as_mut_slice()[e] = t;
+        self.e_base.as_mut_slice()[e] = lw.B_VAL;
+        self.e_bop.as_mut_slice()[e] = v;
+        self.e_bty.as_mut_slice()[e] = t;
+        self.e_root.as_mut_slice()[e] = NONE;
+        self.e_pn.as_mut_slice()[e] = 0;
+        return true;
     }
 
     // The type of value e (unit for `E_UNIT`, NONE for `E_NEVER`).
     pub fn ty_of(&mut self, x: &lw.In, e: usize) -> u32 {
-        self.stub(lw.U_PLACE, "ty_of");
-        return NONE;
+        let k = self.e_kind.as_slice()[e];
+        if k == lw.E_UNIT { return self.t_unit(); }
+        if k == lw.E_NEVER { return NONE; }
+        return self.e_ty.as_slice()[e];
     }
 
     // Reads place e by value: a move of its owner when the type has drop glue.
     pub fn read(&mut self, x: &lw.In, e: usize) -> u64 {
-        self.stub(lw.U_PLACE, "read");
-        return lw.NO;
+        let r = self.take(x, e);
+        // only a place rooted at an owner with drop glue can move one
+        let root = self.e_root.as_slice()[e];
+        if root != NONE && self.l_drop.as_slice()[root as usize] { self.note_move(x, e); }
+        return r;
     }
 
     // Reads place e without moving out of it.
     pub fn peek(&mut self, x: &lw.In, e: usize) -> u64 {
-        self.stub(lw.U_PLACE, "peek");
-        return lw.NO;
+        let t = self.e_ty.as_slice()[e];
+        if self.is_unit(t) { return self.unit_val(); }
+        let base = self.e_base.as_slice()[e];
+        if base == lw.B_MEM {
+            if !mb_core.is_ty(t) || self.tab.tag_of(t) == types.TK_SLICE || self.tab.tag_of(t) == types.TK_STR {
+                self.internal(NONE, "read of an unsized place");
+                return lw.NO;
+            }
+            let a = self.addr(x, e, NONE);
+            if a == lw.NO { return lw.NO; }
+            return self.op1(ir_text_terminals.IR_T_KW_LOAD, t, a);
+        }
+        let mut v = self.e_bop.as_slice()[e];
+        if base == lw.B_LOCAL {
+            let l = v as usize;
+            v = self.f.vals.as_slice()[l];
+            if v == lw.NO {
+                let lt = self.l_ty.as_slice()[l];
+                v = self.dummy(x, lt);
+            }
+        }
+        return self.read_steps(x, v, e);
+    }
+
+    // The value of place e's projections applied to value v0.
+    fn read_steps(&mut self, x: &lw.In, v0: u64, e: usize) -> u64 {
+        let lo = self.e_plo.as_slice()[e] as usize;
+        let n = self.e_pn.as_slice()[e] as usize;
+        let mut v = v0;
+        for r in lo..lo + n {
+            let pk = self.pj_kind.as_slice()[r];
+            let t = self.pj_ty.as_slice()[r];
+            let a = self.pj_a.as_slice()[r];
+            if pk == lw.PJ_FIELD {
+                let i = self.int(a as u64);
+                v = self.op2(ir_text_terminals.IR_T_KW_GET, t, v, i);
+            } else if pk == lw.PJ_ELEM {
+                let i = self.pj_op.as_slice()[r];
+                let tok = self.pj_tok.as_slice()[r];
+                v = self.trapping(x, tok, ir_text_terminals.IR_T_KW_GET, t, &[v, i]);
+                if v == lw.NO { return lw.NO; }
+            } else {
+                let b = self.pj_b.as_slice()[r];
+                let va = self.int(a as u64);
+                let fi = self.int(b as u64);
+                v = self.opn(ir_text_terminals.IR_T_ENUM_DOT_GET, t, &[v, va, fi]);
+            }
+        }
+        return v;
     }
 
     // The value of place e moved out of it without the move of its owner (a part a
     // pattern binds).
     pub fn take(&mut self, x: &lw.In, e: usize) -> u64 {
-        self.stub(lw.U_PLACE, "take");
-        return lw.NO;
+        return self.peek(x, e);
     }
 
     // The address of place e as a pointer of type want (NONE: `&mut` of its type); an
     // rvalue is spilled.
     pub fn addr(&mut self, x: &lw.In, e: usize, want: u32) -> u64 {
-        self.stub(lw.U_PLACE, "addr");
-        return lw.NO;
+        let (a, _) = self.addr_t(x, e, want);
+        return a;
     }
 
     // `addr` with the pointer's type.
     pub fn addr_t(&mut self, x: &lw.In, e: usize, want: u32) -> (u64, u32) {
-        self.stub(lw.U_PLACE, "addr_t");
-        return (lw.NO, NONE);
+        let base = self.e_base.as_slice()[e];
+        let mut cur = self.e_bop.as_slice()[e];
+        let mut cur_t = self.e_bty.as_slice()[e];
+        if base == lw.B_LOCAL {
+            // every form that takes the address of a local gives it a slot in the
+            // pre-pass: a copy here would be read and written in the local's stead
+            self.internal(NONE, "the address of a local kept as an SSA value");
+            return (lw.NO, NONE);
+        }
+        if base == lw.B_VAL {
+            let (s, st) = self.spill(x, cur, cur_t);
+            cur = s;
+            cur_t = st;
+        }
+        let lo = self.e_plo.as_slice()[e] as usize;
+        let n = self.e_pn.as_slice()[e] as usize;
+        for k in 0..n {
+            let r = lo + k;
+            let pk = self.pj_kind.as_slice()[r];
+            let ft = self.pj_ty.as_slice()[r];
+            let a = self.pj_a.as_slice()[r];
+            if pk == lw.PJ_ELEM {
+                let i = self.pj_op.as_slice()[r];
+                let tok = self.pj_tok.as_slice()[r];
+                let len = self.elems_of(cur, cur_t);
+                let _ = self.trapping(x, tok, ir_text_terminals.IR_T_CHECK_DOT_BOUNDS, NONE, &[i, len]);
+                let nt = if k + 1 == n && want != NONE then want else self.ptr_like(cur_t, ft);
+                cur = self.op2(ir_text_terminals.IR_T_ADDR_DOT_ELEM, nt, cur, i);
+                cur_t = nt;
+                continue;
+            }
+            let nt = if k + 1 == n && want != NONE then want else self.ptr_like(cur_t, ft);
+            if pk == lw.PJ_FIELD {
+                let i = self.int(a as u64);
+                cur = self.op2(ir_text_terminals.IR_T_ADDR_DOT_FIELD, nt, cur, i);
+            } else {
+                let b = self.pj_b.as_slice()[r];
+                let va = self.int(a as u64);
+                let fi = self.int(b as u64);
+                cur = self.opn(ir_text_terminals.IR_T_ADDR_DOT_ENUM_FIELD, nt, &[cur, va, fi]);
+            }
+            cur_t = nt;
+        }
+        if want != NONE && n == 0 {
+            cur = self.convert_ptr(cur, cur_t, want);
+            cur_t = want;
+        }
+        return (cur, cur_t);
+    }
+
+    // The number of elements behind pointer p of type pt: the length of an array type,
+    // else the length the pointer carries.
+    fn elems_of(&mut self, p: u64, pt: u32) -> u64 {
+        let (t, _, _) = self.pointee(pt);
+        if t != NONE && self.tab.tag_of(t) == types.TK_ARRAY {
+            let len = self.tab.x(t);
+            if len.len() == 3 && len[0] == types.GA_VALUE {
+                let v = ((len[1] as u64) << 32) | (len[2] as u64);
+                return self.int(v);
+            }
+        }
+        let us = self.t_usize();
+        return self.op1(ir_text_terminals.IR_T_SLICE_DOT_LEN, us, p);
+    }
+
+    // Writes v into place e, without a drop of the value there.
+    fn write(&mut self, x: &lw.In, e: usize, v: u64) {
+        let base = self.e_base.as_slice()[e];
+        if base == lw.B_MEM {
+            let a = self.addr(x, e, NONE);
+            if a != lw.NO {
+                let _ = self.inst(ir_text_terminals.IR_T_KW_STORE, NONE, NONE, &[a, v]);
+            }
+            return;
+        }
+        if base == lw.B_VAL {
+            self.internal(NONE, "assignment to a temporary");
+            return;
+        }
+        let l = self.e_bop.as_slice()[e] as usize;
+        let lo = self.e_plo.as_slice()[e] as usize;
+        let n = self.e_pn.as_slice()[e] as usize;
+        if n == 0 {
+            self.f.vals.as_mut_slice()[l] = v;
+            return;
+        }
+        let root = self.f.vals.as_slice()[l];
+        if root == lw.NO { return; }
+        let mut agg = mem.replace(&mut self.s_place.agg, vec.Vec::<u64>.new());
+        let mut agg_ty = mem.replace(&mut self.s_place.agg_ty, vec.Vec::<u32>.new());
+        agg.clear();
+        agg_ty.clear();
+        agg.push(root);
+        agg_ty.push(self.l_ty.as_slice()[l]);
+        let nv = self.rebuild(x, lo, n, v, &mut agg, &mut agg_ty);
+        if nv != lw.NO { self.f.vals.as_mut_slice()[l] = nv; }
+        self.s_place.agg = agg;
+        self.s_place.agg_ty = agg_ty;
+    }
+
+    // The value of an SSA aggregate with v stored at the end of the projection rows
+    // lo..lo + n: the aggregates along the path are read (agg holds the outermost one, with
+    // its type), then each is rebuilt around the new value of its part, innermost first.
+    // `NO`: nothing is stored.
+    fn rebuild(&mut self, x: &lw.In, lo: usize, n: usize, v: u64, agg: &mut vec.Vec<u64>, agg_ty: &mut vec.Vec<u32>) -> u64 {
+        for k in 0..n - 1 {
+            let r = lo + k;
+            let pk = self.pj_kind.as_slice()[r];
+            let t = self.pj_ty.as_slice()[r];
+            let cur = agg.as_slice()[k];
+            let mut next = lw.NO;
+            if pk == lw.PJ_FIELD {
+                let i = self.int(self.pj_a.as_slice()[r] as u64);
+                next = self.op2(ir_text_terminals.IR_T_KW_GET, t, cur, i);
+            } else if pk == lw.PJ_ELEM {
+                let i = self.pj_op.as_slice()[r];
+                let tok = self.pj_tok.as_slice()[r];
+                next = self.trapping(x, tok, ir_text_terminals.IR_T_KW_GET, t, &[cur, i]);
+            } else {
+                self.internal(NONE, "assignment to an enum payload of an SSA value");
+            }
+            if next == lw.NO { return lw.NO; }
+            agg.push(next);
+            agg_ty.push(t);
+        }
+        let mut nv = v;
+        let mut k = n;
+        while k > 0 {
+            k = k - 1;
+            let r = lo + k;
+            let pk = self.pj_kind.as_slice()[r];
+            let a = agg.as_slice()[k];
+            let at = agg_ty.as_slice()[k];
+            if pk == lw.PJ_FIELD {
+                let i = self.int(self.pj_a.as_slice()[r] as u64);
+                nv = self.opn(ir_text_terminals.IR_T_KW_SET, at, &[a, i, nv]);
+            } else if pk == lw.PJ_ELEM {
+                let i = self.pj_op.as_slice()[r];
+                let tok = self.pj_tok.as_slice()[r];
+                nv = self.trapping(x, tok, ir_text_terminals.IR_T_KW_SET, at, &[a, i, nv]);
+            } else {
+                return lw.NO;
+            }
+            if nv == lw.NO { return lw.NO; }
+        }
+        return nv;
     }
 
     // Place e = v: drops the old value where the place holds one, then writes; `at` the
     // node row of the destination expression.
     pub fn assign(&mut self, x: &lw.In, e: usize, v: u64, at: u32) {
-        self.stub(lw.U_PLACE, "assign");
+        self.decided(x, PT_ASSIGN, at, lw.OW_OLD, NONE, NONE, NONE);
+        let root = self.e_root.as_slice()[e];
+        let ty = self.e_ty.as_slice()[e];
+        let mut captured = false;
+        for i in 0..self.f.captures.len() {
+            if self.f.captures.as_slice()[i] == root { captured = true; }
+        }
+        if root == NONE || captured {
+            // memory no owner of this fn stands for, or a captured place, which always
+            // holds a value (the closure's owner states say nothing about a local of the
+            // fn around)
+            if self.needs_drop(x, ty) { self.scheduled(x, PT_ASSIGN, at, lw.OW_OLD, NONE, NONE, NONE, ty); }
+            self.drop_place(x, e);
+            self.write(x, e, v);
+            return;
+        }
+        if !self.l_drop.as_slice()[root as usize] {
+            // a part of a local without drop glue has none either
+            if self.needs_drop(x, ty) { self.internal(NONE, "an overwritten value with drop glue in a local without"); }
+            self.write(x, e, v);
+            return;
+        }
+        let whole = self.e_pn.as_slice()[e] == 0;
+        // the right side is read before the old value is dropped: an owner it moved out
+        // holds no old value, and the schedule must find it gone too
+        if whole && self.st(root) == lw.GONE && self.needs_drop(x, ty) && self.open() {
+            let (runs, _) = self.runs(x, root, PT_ASSIGN, at, lw.OW_OLD, NONE, NONE, NONE);
+            if runs == lw.RUNS_ALWAYS {
+                self.internal(NONE, "an old value the code moved out is dropped");
+                return;
+            }
+        }
+        self.drop_if_held(x, root, e, PT_ASSIGN, at, lw.OW_OLD, NONE, NONE, NONE);
+        self.write(x, e, v);
+        if !whole { return; }
+        // an owner assigned as a whole holds its value again
+        self.set_st(root, lw.FULL);
+        self.set_flag(x, root, true);
     }
 
     // Pushes the place `*v` for a pointer v of type pt.
     pub fn deref(&mut self, x: &lw.In, v: u64, pt: u32) {
-        self.stub(lw.U_PLACE, "deref");
+        let (inner, _, _) = self.pointee(pt);
+        self.place_value(lw.B_MEM, v, pt, NONE, inner);
     }
 
     // Place e becomes its field i, of type t.
     pub fn proj_field(&mut self, x: &lw.In, e: usize, i: u32, t: u32) {
-        self.stub(lw.U_PLACE, "proj_field");
+        self.proj(e, lw.PJ_FIELD, i, 0, lw.NO, t, NONE);
     }
 
     // Place e becomes its element at index operand i, of type t; tok the `[` (the site
     // of its bounds check).
     pub fn proj_elem(&mut self, x: &lw.In, e: usize, i: u64, t: u32, tok: u32) {
-        self.stub(lw.U_PLACE, "proj_elem");
+        self.proj(e, lw.PJ_ELEM, 0, 0, i, t, tok);
     }
 
     // Place e becomes field i of its variant v, of type t.
     pub fn proj_enum(&mut self, x: &lw.In, e: usize, v: u32, i: u32, t: u32) {
-        self.stub(lw.U_PLACE, "proj_enum");
+        self.proj(e, lw.PJ_ENUM_FIELD, v, i, lw.NO, t, NONE);
     }
 
     // Copies rvalue v of type t into a fresh slot, which owns nothing: the pointer and
     // its type.
     pub fn spill(&mut self, x: &lw.In, v: u64, t: u32) -> (u64, u32) {
-        self.stub(lw.U_PLACE, "spill");
-        return (lw.NO, NONE);
+        let p = self.new_slot(t);
+        let pt = self.t_ref(true, t);
+        let _ = self.inst(ir_text_terminals.IR_T_KW_STORE, NONE, NONE, &[p, v]);
+        return (p, pt);
     }
 
     // Pushes the place of local l.
     pub fn local_place(&mut self, x: &lw.In, l: u32) {
-        self.stub(lw.U_PLACE, "local_place");
+        let li = l as usize;
+        let ty = self.l_ty.as_slice()[li];
+        if self.l_temp.as_slice()[li] {
+            let at = self.t_ha.as_slice()[li];
+            if self.t_home.as_slice()[li] == lw.H_VAL {
+                self.place_value(lw.B_VAL, at, ty, l, ty);
+            } else {
+                let pt = self.t_ref(true, ty);
+                self.place_value(lw.B_MEM, at, pt, l, ty);
+            }
+            return;
+        }
+        let slot = self.f.slot.as_slice()[li];
+        if slot == lw.NO {
+            self.place_value(lw.B_LOCAL, l as u64, NONE, l, ty);
+        } else {
+            let pt = self.slot_ptr_ty(x, l);
+            self.place_value(lw.B_MEM, slot, pt, l, ty);
+        }
     }
 
     // The local the place expression at node row n is rooted at without a dereference
     // (NONE: none).
     pub fn place_root(&mut self, x: &lw.In, n: u32) -> u32 {
-        self.stub(lw.U_PLACE, "place_root");
-        return NONE;
+        return self.root_walk(x, n, false);
     }
 
     // The root local of the place the postfix chain at node row n denotes (NONE: none);
     // with autoref, the locals a method call or sub-slice of the chain borrows at their
     // root are added to `self.root_list`.
     pub fn chain_root(&mut self, x: &lw.In, n: u32, autoref: bool) -> u32 {
-        self.stub(lw.U_PLACE, "chain_root");
+        let k = x.tree.kind.as_slice()[n as usize];
+        if k != K_POSTFIX && k != K_PRIMARY { return NONE; }
+        return self.root_walk(x, n, autoref);
+    }
+
+    // The local the expression at row n is rooted at: through `unsafe(..)` and
+    // parentheses down to a name or `self`, then out again through the steps of each
+    // chain passed on the way. `report`: chain n itself adds what it borrows at its root
+    // to `self.root_list`.
+    fn root_walk(&mut self, x: &lw.In, n: u32, report: bool) -> u32 {
+        let kind = x.tree.kind.as_slice();
+        let tok = x.tree.tok.as_slice();
+        let mut chains = mem.replace(&mut self.s_place.chains, vec.Vec::<u32>.new());
+        chains.clear();
+        let mut c = n as usize;
+        let mut root = NONE;
+        loop {
+            let k = kind[c];
+            let ks = x.tree.kids.row(c);
+            if k == K_UNARY {
+                if consteval.tk(x.t, tok[c]) != terminals.T_KW_UNSAFE || ks.len() == 0 { break; }
+                c = self.base + ks[ks.len() - 1] as usize;
+                continue;
+            }
+            let mut prim = c;
+            if k == K_POSTFIX {
+                if ks.len() == 0 { break; }
+                chains.push(c as% u32);
+                prim = self.base + ks[0] as usize;
+            } else if k != K_PRIMARY {
+                break;
+            }
+            let pa = tok[prim];
+            let pk = consteval.tk(x.t, pa);
+            let (ulo, uhi) = x.sg.cx.uses.range(self.it, (prim - self.base) as% u32);
+            if pk == terminals.T_IDENT {
+                let u = self.use_at(x, ulo, uhi, pa);
+                root = self.local_of(x, u);
+                break;
+            }
+            if pk == terminals.T_KW_SELF {
+                if ulo < uhi { root = self.local_of(x, ulo as% u32); }
+                break;
+            }
+            // one expression in parentheses stands for itself; a tuple is no place
+            let inner = x.tree.kids.row(prim);
+            if pk != terminals.T_L_PAREN || inner.len() != 1 || consteval.tk(x.t, x.mate[pa as usize] - 1) == terminals.T_COMMA { break; }
+            c = self.base + inner[0] as usize;
+        }
+        let mut i = chains.len();
+        while i > 0 && root != NONE {
+            i = i - 1;
+            let ch = chains.as_slice()[i];
+            root = self.chain_steps(x, ch, root, report && ch == n);
+        }
+        self.s_place.chains = chains;
+        return root;
+    }
+
+    // The use among rows ulo..uhi of the identifier at token t (NONE: none).
+    fn use_at(&self, x: &lw.In, ulo: usize, uhi: usize, t: u32) -> u32 {
+        let off = x.t.start.as_slice()[t as usize];
+        for u in ulo..uhi {
+            if x.sg.cx.uses.off.as_slice()[u] == off { return u as% u32; }
+        }
         return NONE;
+    }
+
+    // The root of the place the steps of postfix chain n make of a head rooted at local
+    // root0: a field, a tuple element, and an index of an array or slice in place keep
+    // it; any step through a pointer, a call, a path, a `?`, or an element of a
+    // `std.vec.Vec` (which is in its buffer) loses it.
+    fn chain_steps(&mut self, x: &lw.In, n: u32, root0: u32, report: bool) -> u32 {
+        let ks = x.tree.kids.row(n as usize);
+        let prim = self.base + ks[0] as usize;
+        let (ulo, uhi) = x.sg.cx.uses.range(self.it, (prim - self.base) as% u32);
+        let end = x.tree.tok_end.as_slice()[n as usize];
+        let mut p = x.tree.tok_end.as_slice()[prim];
+        let mut kid: usize = 1;
+        while p < end {
+            let t = consteval.tk(x.t, p);
+            let t1 = consteval.tk(x.t, p + 1);
+            if t == terminals.T_DOT && t1 == terminals.T_IDENT {
+                let seg = p + 1;
+                let mut q = p + 2;
+                if consteval.tk(x.t, q) == terminals.T_COLON_COLON {
+                    // the generic arguments are the chain's next child from here
+                    while kid < ks.len() && x.tree.tok.as_slice()[self.base + ks[kid] as usize] < q {
+                        kid = kid + 1;
+                    }
+                    if kid >= ks.len() || x.tree.kind.as_slice()[self.base + ks[kid] as usize] != node_kinds.KIND_GENERIC_ARGS { return NONE; }
+                    q = x.tree.tok_end.as_slice()[self.base + ks[kid] as usize];
+                }
+                // a path step names no part of a value
+                if self.use_at(x, ulo, uhi, seg) != NONE { return NONE; }
+                let r = x.fx.find(seg);
+                if consteval.tk(x.t, q) == terminals.T_L_PAREN {
+                    if report && self.step_is(x, r, tc_facts.T_METHOD) && x.fx.adj.as_slice()[r as usize] & tc_facts.A_AUTOREF != 0 { self.root_list.push(root0); }
+                    return NONE;
+                }
+                if !self.step_is(x, r, tc_facts.T_FIELD) { return NONE; }
+                p = q;
+            } else if t == terminals.T_DOT && t1 == terminals.T_INT_LIT {
+                if !self.step_is(x, x.fx.find(p + 1), tc_facts.T_TUPLE) { return NONE; }
+                p = p + 2;
+            } else if t == terminals.T_L_BRACKET {
+                let r = x.fx.find(p);
+                if self.step_is(x, r, tc_facts.T_SLICE) {
+                    // a sub-slice is formed from the root's address
+                    if report { self.root_list.push(root0); }
+                } else if !self.step_is(x, r, tc_facts.T_INDEX) {
+                    return NONE;
+                }
+                p = x.mate[p as usize] + 1;
+            } else {
+                // a call, a struct literal, a `?`: a value of its own; anything else ends
+                // the chain
+                let step = t == terminals.T_L_PAREN || t == terminals.T_DOT_L_BRACE || t == terminals.T_QUESTION;
+                return if step then NONE else root0;
+            }
+        }
+        return root0;
+    }
+
+    // Whether target row r (NONE: none) is a step of kind k on the place itself, with no
+    // dereference before it.
+    fn step_is(&self, x: &lw.In, r: u32, k: u8) -> bool {
+        return r != NONE && x.fx.kind.as_slice()[r as usize] == k && x.fx.derefs.as_slice()[r as usize] == 0;
     }
 }
