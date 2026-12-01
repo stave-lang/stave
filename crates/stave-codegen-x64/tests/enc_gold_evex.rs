@@ -3,7 +3,8 @@
 //! (`tools/ci-step/be-gate/x64evex.sh`). Ignored: the gate runs it.
 //!
 //! `STAVE_X64EVEX_GOLD`: the output file, in the format of `enc_gold.rs` (one line per case,
-//! `STEPS => RESULT`; memory operands, labels, symbols, `labels N`, `bind L`, `nops N` as there).
+//! `STEPS => RESULT`; memory operands, labels, symbols, `labels N`, `bind L`, `nops N`,
+//! `line FILE LINE COLUMN` as there).
 //! The other words:
 //! - `evex OP VL REG VVVV RM K Z IMM`: `Asm::evex` of `Ev::new(OP, VL, REG, VVVV, RM).mask(K, Z)`,
 //!   with `.imm(IMM)` unless IMM is `-`. OP is an `EOp` by its variant name, VL `128 256 512`,
@@ -24,7 +25,7 @@ use std::fmt::Write as _;
 use stave_codegen_x64::enc::{
     Asm, EOp, ERm, EShiftI, EVL, EVsib, EncError, Ev, Gpr, KBin, KReg, KSize, Label, Mem, Scale, Xmm,
 };
-use stave_obj::{RelocKind, SymbolId};
+use stave_obj::{FileId, RelocKind, SymbolId};
 
 const REGS: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
@@ -255,6 +256,11 @@ impl Run {
                 a.raw(&[KReg::new(int(t[1])).map_or(0xff, |k| k.num())]);
                 Ok(())
             }
+            "line" => {
+                arity(4);
+                a.line(FileId(int(t[1])), int(t[2]), int(t[3]));
+                Ok(())
+            }
             w => panic!("step {w}"),
         }
     }
@@ -474,6 +480,7 @@ fn evex_cases(c: &mut Cases) {
                 c.add(format!("{h} 1 2 {r} k0 m -"));
             }
             c.add(format!("{h} 16 2 3 k0 z -"));
+            c.add(format!("{h} 1 16 3 k0 z -"));
             c.add(format!("{h} 1 2 16 k0 z -"));
             c.add(format!("{h} 1 16 m:rax:rsp:1:0 k0 m -"));
             c.add(format!("{h} 1 2 m:rax:rsp:1:0 k0 z -"));
@@ -652,6 +659,13 @@ fn seq_cases(c: &mut Cases) {
     c.add("evex Paddd 512 1 2 3 k0 m - ; evex Paddb 256 1 2 3 k0 m - ; kmov_kk b k1 k2".into());
     c.add("evex Plzcntq 512 1 2 3 k0 m - ; evex Andps 128 4 5 6 k1 z -".into());
     c.add("kmov_kk w k1 k2 ; kmov_kk d k1 k2 ; kmov_kk q k1 k2".into());
+    // line rows around the steps (a second row at one offset replaces the first), and labels
+    // never bound: the error of `finish`
+    c.add("line 1 2 3 ; evex Paddd 512 1 2 3 k0 m - ; line 1 4 5 ; kmov_kk b k1 k2 ; line 2 6 7".into());
+    c.add("line 1 2 3 ; line 1 9 9 ; evex_vsib Pgatherdd 512 x1 rax x2 4 0 k1 ; line 3 1 1".into());
+    c.add("labels 1 ; evex Paddd 512 1 2 rl:0:0 k0 m -".into());
+    c.add("labels 2 ; kmov_km w k1 rl:1:0 ; bind L0 ; evex_shift_i Psllq 256 1 rl:0:0 7 k0 m".into());
+    c.add("labels 1 ; line 1 2 3 ; try evex Paddd 512 1 2 rl:9:0 k0 m - ; kmov_mk q rl:0:0 k3".into());
     c.add("evex_vsib Pscatterqq 256 x1 rax x1 8 0 k1 ; evex_shift_i Psraw 512 1 2 3 k0 m".into());
     for (op, vl) in [("Paddd", "512"), ("Pmovsxbq", "128"), ("Pcompressq", "256"), ("Pabsb", "128")] {
         let ok = format!("evex {op} {vl} 1 2 3 k0 m -");
