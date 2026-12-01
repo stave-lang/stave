@@ -3,7 +3,7 @@
 // it keeps on the GPU.
 //
 // Command line (a subset of stage0's): `stage1 build|check [PATH]
-// [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags --dump-dir DIR] [--diagnostics human|json]
+// [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,lir,diags --dump-dir DIR] [--diagnostics human|json]
 // [--target T] [-o OUT]`, `stage1 fmt [PATH...] [--check]` (`fmt_cmd`), `stage1 ir check|fmt FILE`, and
 // `stage1 ir opt --dump=inline [--limit NAME=N]... FILE` (`ir_cmd`). PATH (default `.`) is a
 // `.stv` file or a package directory; the build
@@ -14,8 +14,11 @@
 // E0502 reports it does not decide (`diag_moved`). `-o` is accepted and unused: no code is
 // generated yet. A `sigs` or `kinds`
 // dump whose signatures need a const form stage1 does not evaluate yet is not written; one line
-// on stderr says so. Exit codes: 0 done,
-// 1 an error diagnostic, 2 usage, 3 internal error (a diagnostic the registry cannot build).
+// on stderr says so. The `lir` dump lowers the program (only it does; `lw`): not written when
+// the program has an error diagnostic, and while lowering is partial the fns it does not lower
+// are marked `?` in it (`dump_lir`). Exit codes: 0 done,
+// 1 an error diagnostic, 2 usage (or a valid program lowering refuses), 3 internal error (a
+// diagnostic the registry cannot build, a fault of lowering).
 import bkinds;
 import callgraph;
 import captures;
@@ -32,6 +35,7 @@ import diag_out;
 import diag_syn;
 import diag_tc;
 import dump;
+import dump_lir;
 import dump_mir;
 import files;
 import fmt_cmd;
@@ -41,6 +45,8 @@ import ir_cmd;
 import items;
 import kinds;
 import lex;
+import lw;
+import lw_known;
 import mb;
 import modules;
 import parse;
@@ -53,7 +59,11 @@ import source;
 import stmts;
 import text;
 import tc_rows;
+import tc_traits;
 import typeck;
+import ir.bytes;
+import ir.canon;
+import ir.model;
 import std.env;
 import std.io;
 import std.mem;
@@ -85,6 +95,7 @@ struct Cli {
     want_kinds: bool,
     want_types: bool,
     want_mir: bool,
+    want_lir: bool,
     want_diags: bool,
 }
 
@@ -106,7 +117,7 @@ fn split_flag(a: &string.String) -> (string.String, Option<string.String>) {
 
 fn parse_args(cli: &mut Cli) -> Result<(), string.String> {
     let n = env.count();
-    if n < 2 { return Result.Err(string.String.from_str("usage: stage1 build|check [PATH] [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags --dump-dir DIR]")); }
+    if n < 2 { return Result.Err(string.String.from_str("usage: stage1 build|check [PATH] [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,lir,diags --dump-dir DIR]")); }
     let cmd = arg(1);
     if !text.eq_str(cmd.as_bytes(), "build") && !text.eq_str(cmd.as_bytes(), "check") {
         return Result.Err(f"unknown command `{cmd}` (stage1 runs build and check)");
@@ -176,6 +187,8 @@ fn parse_args(cli: &mut Cli) -> Result<(), string.String> {
                 cli.want_types = true;
             } else if text.eq_str(st.as_bytes(), "mir") {
                 cli.want_mir = true;
+            } else if text.eq_str(st.as_bytes(), "lir") {
+                cli.want_lir = true;
             } else if text.eq_str(st.as_bytes(), "diags") {
                 cli.want_diags = true;
             } else if d.len() > 0 {
@@ -273,7 +286,7 @@ fn root_dir(root: &str) -> string.String {
 fn main() -> i32 {
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "ir") { return ir_cmd.run(); }
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "fmt") { return fmt_cmd.run(); }
-    let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_diags: false };
+    let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_lir: false, want_diags: false };
     match parse_args(&mut cli) {
         Result.Ok(_) => {}
         Result.Err(m) => { return usage(m.as_str()); }
@@ -427,6 +440,11 @@ fn main() -> i32 {
     // its init dataflow (E0502). The kinds of the bodies' types grow the type table, so it is
     // built after every dump that numbers types.
     let mut mir_out: Option<vec.Vec<u8>> = Option.None;
+    // The lowered module's text, when asked for and the program has no error diagnostic; else
+    // the state lowering ended in (`lw.S_*`) with its message.
+    let mut lir_out: Option<vec.Vec<u8>> = Option.None;
+    let mut lir_state = lw.S_OK;
+    let mut lir_msg = vec.Vec::<u8>.new();
     let mut undecided = vec.Vec::<(u32, u32, u32)>.new();
     match &mut tc {
         Option.Some(c) => {
@@ -441,6 +459,26 @@ fn main() -> i32 {
             let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
             undecided = diag_moved.moved_diags(&mut d, &src);
             if cli.want_mir { mir_out = Option.Some(dump_mir.mir_txt(&m, &sg, &ds, &cut, &toks, &tree)); }
+            let so_far = d.order(ft.rank.as_slice());
+            if cli.want_lir && !d.has_errors(so_far.as_slice()) {
+                // lowering owns the type table and the solver while it runs: both go back after
+                let kn = lw_known.build(&fl, &md, &ds, &nm);
+                let spare = tc_traits.new(&sg, &ds, &fl, &md, &nm);
+                let tq = mem.replace(&mut c.tq, spare);
+                let mut lo = lw.new(tq, bk, &ds, sg.cx.tab.len());
+                lo.adopt(&mut sg.cx.tab);
+                let mut module = model.Module.new();
+                let done = lw.lower(&mut lo, &mut module, &sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, c, &st, &cp, &m, &kn, x86, bytes.target_row(target.name.as_bytes()), sigs.baseline(target.name.as_bytes()));
+                lo.adopt(&mut sg.cx.tab);
+                mem.swap(&mut c.tq, &mut lo.tq);
+                if done {
+                    if !dump_lir.partial(&lo) { canon.canon(&mut module); }
+                    lir_out = Option.Some(dump_lir.lir_txt(&module, &lo));
+                } else {
+                    lir_state = lo.state;
+                    lir_msg.extend_from_slice(lo.err_msg.as_slice());
+                }
+            }
         }
         Option.None => {}
     }
@@ -451,7 +489,23 @@ fn main() -> i32 {
         return EXIT_BUG;
     }
     let _ = io.write_all(2, shown.as_slice());
+    if lir_state != lw.S_OK {
+        let msg = text.string_of(lir_msg.as_slice());
+        if lir_state == lw.S_INTERNAL {
+            io.eprint(f"stage1: internal compiler error: lowering: {msg}\n");
+            return EXIT_BUG;
+        }
+        io.eprint(f"stage1: not supported: {msg}\n");
+        return EXIT_USAGE;
+    }
     if cli.dump_dir.len() > 0 {
+        match &lir_out {
+            Option.Some(out) => {
+                let code = write_dump(cli.dump_dir.as_str(), "lir.txt", out.as_slice());
+                if code != EXIT_OK { return code; }
+            }
+            Option.None => {}
+        }
         match &mir_out {
             Option.Some(out) => {
                 let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
