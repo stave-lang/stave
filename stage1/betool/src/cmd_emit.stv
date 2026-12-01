@@ -8,7 +8,8 @@
 // Exit 0 printed; 1 the IR text or the module refused, with stage0's message after `betool: `
 // (or its `FILE:1: error: ..` line); 2 usage, an unreadable FILE, or a text the back end has no
 // part for yet (another arch, level `lowered`, a release text before the release passes, a stack
-// section, an entry not built outside a fn body): `betool: emit: not built: ..`.
+// section, an entry not built outside a fn body): `betool: emit: not built: ..`; 3 a broken
+// invariant (a fn without code whose symbol holds a definition).
 import cmd_objin;
 import x64.cg;
 import x64.module;
@@ -69,15 +70,16 @@ pub fn run(args: &[string.String]) -> i32 {
         return 1;
     }
     let m = &ld.m;
+    // stage0 checks `main` before it looks at the level, the stack section, or the arch
+    if m.main == model.NONE {
+        io.eprint(f"{file}:1: error: the file has no `main` line: nothing to build\n");
+        return 1;
+    }
     // rows 0 .. 2 of `bytes.TARGETS` are the x86-64 targets
     if m.target > 2 { return not_built("a target of another arch"); }
     if m.level == model.LEVEL_LOWERED { return not_built("level `lowered` (the removal of proven checks)"); }
     if m.mode == model.MODE_RELEASE && m.level != model.LEVEL_OPT { return not_built("a release text before the release passes"); }
     if m.has_stack { return not_built("a stack section (the stack and reserve tables)"); }
-    if m.main == model.NONE {
-        io.eprint(f"{file}:1: error: the file has no `main` line: nothing to build\n");
-        return 1;
-    }
     let release = m.mode == model.MODE_RELEASE;
     let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
     let mut img = image.Image.new(image.M_X86_64, opts);
@@ -112,6 +114,19 @@ pub fn run(args: &[string.String]) -> i32 {
     match module.finish(&mut img, &e) {
         Result.Ok(u) => {}
         Result.Err(f) => { return refuse(&f, cg.NONE, "link"); }
+    }
+    // only an undefined symbol's record is replaced: never another record's bytes under the line
+    let ps = e.pending.as_slice();
+    for k in 0..ps.len() {
+        let s = e.func_syms.as_slice()[ps[k] as usize] as usize;
+        if img.kind(s) != image.S_UNDEF {
+            let mut b = vec.Vec::<u8>.new();
+            bytes.push_str(&mut b, "betool: emit: a fn without code has a defined symbol: ");
+            bytes.quote(&mut b, img.name(s));
+            b.push(10);
+            let _ = io.write_all(2, b.as_slice());
+            return 3;
+        }
     }
     let text = objin.write(&img);
     let out = mark_pending(&img, text.as_slice(), &e);

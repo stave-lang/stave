@@ -40,14 +40,15 @@
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
 xm_min_debug=496
 xm_min_release=506
-xm_min_fixed_accept=10
-xm_min_fixed_refuse=7
-xm_min_both=120
+xm_min_fixed_accept=12
+xm_min_fixed_refuse=18
+xm_min_both=131
 xm_max_notbuilt=13
-# KIND:FLOOR, the records compared of each kind over all inputs
-xm_min_kinds="option:12084 file:16125 fn-masked:152956 str:32588 stub.main:1007 stub.signal:1003 stub.thread:72
-  stub.fallback:4 stub.fma32:4 stub.fma64:4 stub.start:1007 panic-names:4 site-file:16126 fnpath:144900
-  site-table:1007 pc-table:1007 stack-table:1007 reserve-table:1007 bss:2058 data:1248 entry:1007 end:1007"
+# KIND:FLOOR, the records compared of each kind over all inputs; KIND+KIND: the sum (a module fn
+# is `fn-masked` while its body is pending and `fn` once built, so their sum is the fn count)
+xm_min_kinds="option:12168 file:16134 fn+fn-masked:152985 str:32590 stub.main:1014 stub.signal:1004 stub.thread:72
+  stub.fallback:11 stub.fma32:4 stub.fma64:4 stub.start:1014 panic-names:11 site-file:16136 fnpath:144902
+  site-table:1014 pc-table:1014 stack-table:1013 reserve-table:1013 bss:2080 data:1267 entry:1014 end:1014"
 xm_dir="$OUT/x64mod"
 xm_fixed="$xm_dir/fixed"
 mkdir -p "$xm_dir"
@@ -279,7 +280,7 @@ for xm_p in "debug:$xm_n_debug:$xm_min_debug" "release:$xm_n_release:$xm_min_rel
   fi
 done
 for xm_k in $xm_min_kinds; do
-  xm_c=$(awk -v k="${xm_k%%:*}" '$1 == k { print $2 }' "$xm_dir/kinds.txt")
+  xm_c=$(awk -v k="${xm_k%%:*}" 'BEGIN { n = split(k, ks, "+"); for (i = 1; i <= n; i++) w[ks[i]] = 1 } $1 in w { s += $2 } END { print s + 0 }' "$xm_dir/kinds.txt")
   if [ "${xm_c:-0}" -lt "${xm_k#*:}" ]; then
     echo "stage1-be-gate: x64mod: ${xm_c:-0} \`${xm_k%%:*}\` records compared, the floor is ${xm_k#*:}"
     fail=1
