@@ -1,1 +1,227 @@
-// Tests of the stack bound.
+// Tests of the stack bound: hand-written emit-form texts (read without the verifier, so a known
+// fn needs no real signature) and the frames code generation would report, compared line by line
+// with the dump of `stack.dump`. They cover what the corpus lacks: recursion of every shape, fn
+// values, C calls, the alternate stack, threads, the signal handler, an incomplete call graph,
+// and the largest table bytes.
+import stack;
+import ir.bytes;
+import ir.read;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+const HDR: &str = "stave.ir 4 \"x86_64-linux-v2\" debug checked";
+
+// Appends each line and a newline.
+fn add(o: &mut vec.Vec<u8>, lines: &[&str]) {
+    for i in 0..lines.len() {
+        bytes.push_str(o, lines[i]);
+        o.push(10);
+    }
+}
+
+fn lines_of(lines: &[&str]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    add(&mut o, lines);
+    return o;
+}
+
+fn uses_of(uses: &[&str]) -> vec.Vec<u8> {
+    let mut u = vec.Vec::<u8>.new();
+    bytes.push_str(&mut u, "uses ");
+    bytes.push_u64(&mut u, uses.len() as u64);
+    u.push(10);
+    for i in 0..uses.len() {
+        bytes.push_str(&mut u, uses[i]);
+        u.push(10);
+    }
+    return u;
+}
+
+// The dump of the text `body` (the lines after the header) with the INPUT part `uses` (one
+// `<frame> <traps> <symbol>` per fn).
+fn dump_of(body: &[u8], uses: &[&str]) -> vec.Vec<u8> {
+    let mut src = lines_of(&[HDR]);
+    src.extend_from_slice(body);
+    let ld = read.read(src.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(mem.str_bytes("test.ir"));
+        let _ = io.write_all(2, msg.as_slice());
+    }
+    debug.assert(ld.ok(), "the text reads");
+    let mut frame = vec.Vec::<u32>.new();
+    let mut traps = vec.Vec::<bool>.new();
+    let mut sym = vec.Vec::<bool>.new();
+    debug.assert(stack.read_uses(uses_of(uses).as_slice(), ld.m.fns(), &mut frame, &mut traps, &mut sym), "the uses read");
+    let g = stack.graph(&ld.m);
+    let r = stack.compute(&g, &ld.m, frame.as_slice(), traps.as_slice(), ld.m.main);
+    let mut d = vec.Vec::<u8>.new();
+    stack.dump(&g, &ld.m, &r, sym.as_slice(), &mut d);
+    return d;
+}
+
+fn expect(lines: &[&str], uses: &[&str], want: &[&str]) {
+    expect_text(lines_of(lines).as_slice(), uses, want);
+}
+
+fn expect_text(body: &[u8], uses: &[&str], want: &[&str]) {
+    let d = dump_of(body, uses);
+    let w = lines_of(want);
+    if !d.as_slice().eq(w.as_slice()) {
+        io.eprint("got:\n");
+        let _ = io.write_all(2, d.as_slice());
+        io.eprint("want:\n");
+        let _ = io.write_all(2, w.as_slice());
+    }
+    debug.assert(d.as_slice().eq(w.as_slice()), "the dump");
+}
+
+// main -> walk, walk -> walk: the cycle names its `rec fn`; the self call is plain (no slot);
+// main's row is the default plus the acyclic bound (main 32 + walk 48 + the stub 16).
+// `rs`: a `runstack` line, or empty.
+fn direct(rs: &str) -> vec.Vec<u8> {
+    let mut o = lines_of(&["main @0", rs]);
+    add(&mut o, &["node 0", "node 1 rec", "edge 0 1 call", "edge 1 1 call", "nodes @0 0", "nodes @1 1"]);
+    add(&mut o, &["fn @0 main.main() {", "b0():", "  call () @1", "  ret", "}", "fn @1 main.walk() {", "b0():", "  call () @1", "  ret", "}"]);
+    return o;
+}
+
+test fn direct_recursion() {
+    expect_text(direct("").as_slice(), &["32 0 1", "48 0 1"], &["fns 2 nodes 2", "members 1 g1", "slots 0", "main !rec:g1 96", "threads 0", "alt 0", "signal 0", "table 0 8392800 0", "rtable 0"]);
+}
+
+// main -> a, main -> b, a <-> b, b -> c: one cycle reached twice. b's call of c leaves the cycle,
+// so b probes (slot 0) and reserves c's depth; a's call of b is plain.
+test fn mutual_recursion_reached_twice() {
+    let t = ["main @0", "node 0", "node 1 rec", "node 2 rec", "node 3", "edge 0 1 call", "edge 0 2 call", "edge 1 2 call", "edge 2 1 call", "edge 2 3 call", "nodes @0 0", "nodes @1 1", "nodes @2 2", "nodes @3 3", "fn @0 main.main() {", "b0():", "  call () @1", "  call () @2", "  ret", "}", "fn @1 main.a() {", "b0():", "  call () @2", "  ret", "}", "fn @2 main.b() {", "b0():", "  call () @1", "  call () @3", "  ret", "}", "fn @3 main.c() {", "b0():", "  ret", "}"];
+    expect(&t, &["32 0 1", "64 0 1", "80 0 1", "112 0 1"], &["fns 4 nodes 4", "members 2 g1 g2", "slots 1", "slot 0 f2 112", "main !rec:g1 240", "threads 0", "alt 0", "signal 0", "table 0 8392944 0", "rtable 112"]);
+}
+
+// Two fns with no call-graph node (drop glue) that call each other: their own nodes and the
+// edges of the direct calls the call graph lacks close a cycle with no `rec fn`, named by its fn.
+test fn cycle_of_own_nodes() {
+    let t = ["main @0", "node 0", "nodes @0 0", "fn @0 main.main() {", "b0():", "  call () @1", "  ret", "}", "fn @1 main.d1() {", "b0():", "  call () @2", "  ret", "}", "fn @2 main.d2() {", "b0():", "  call () @1", "  ret", "}"];
+    expect(&t, &["8 0 1", "24 0 1", "40 0 1"], &["fns 3 nodes 1", "members 0", "slots 0", "main !cycle:f1 64", "threads 0", "alt 0", "signal 0", "table 0 8392768 0", "rtable 0"]);
+}
+
+// Spawn edges start threads; `runtime.thread.entry` runs the body in place of its fn-value call,
+// with its other calls. main has no frame. f2 has no symbol: no row. `[run] stack` is the
+// table's default.
+test fn threads_and_a_fn_without_frame() {
+    let t = ["type t0 tuple", "type t1 fntype -> t0", "type t2 int u size", "main @0", "runstack 65536", "node 0", "node 1", "node 2", "node 3", "node 4", "node 5", "edge 0 1 spawn", "edge 0 2 spawn", "edge 3 1 indirect", "edge 3 2 indirect", "edge 3 4 call", "edge 3 5 call", "nodes @0 0", "nodes @1 1", "nodes @2 2", "nodes @3 3", "nodes @4 4", "nodes @5 5", "fn @0 main.main() {", "b0():", "  ret", "}", "fn @1 main.t1() {", "b0():", "  ret", "}", "fn @2 main.t2() {", "b0():", "  ret", "}", "fn @3 runtime.thread.entry(t2) -> t2 known {", "b0(%0: t2):", "  %1 = call t1 @5", "  call.ind () %1", "  call () @4", "  ret %0", "}", "fn @4 main.help() {", "b0():", "  ret", "}", "fn @5 main.get() -> t1 {", "b0():", "  ret @1", "}"];
+    expect(&t, &["0 0 1", "48 0 1", "40 0 0", "64 0 1", "8 0 1", "0 0 1"], &["fns 6 nodes 6", "members 0", "slots 0", "main 16 -", "threads 2", "thread f1 128 - starts g1", "thread f2 120 - starts g2", "alt 0", "signal 0", "table 65536 4112 1", "row f1 4224", "rtable 0"]);
+}
+
+// A table row saturates: `[run] stack` one below the largest that fits, then u64::MAX; the
+// largest frame.
+test fn largest_bytes_and_overflow() {
+    expect_text(direct("runstack 18446744073709547422").as_slice(), &["32 0 1", "48 0 1"], &["fns 2 nodes 2", "members 1 g1", "slots 0", "main !rec:g1 96", "threads 0", "alt 0", "signal 0", "table 18446744073709547422 18446744073709551614 0", "rtable 0"]);
+    expect_text(direct("runstack 18446744073709547423").as_slice(), &["32 0 1", "48 0 1"], &["fns 2 nodes 2", "members 1 g1", "slots 0", "main !rec:g1 96", "threads 0", "alt 0", "signal 0", "table 18446744073709547423 18446744073709551615 0", "rtable 0"]);
+    expect_text(direct("runstack 18446744073709551615").as_slice(), &["32 0 1", "48 0 1"], &["fns 2 nodes 2", "members 1 g1", "slots 0", "main !rec:g1 96", "threads 0", "alt 0", "signal 0", "table 18446744073709551615 18446744073709551615 0", "rtable 0"]);
+    let one = ["main @0", "node 0", "nodes @0 0", "fn @0 main.main() {", "b0():", "  ret", "}"];
+    expect(&one, &["4294967295 0 1"], &["fns 1 nodes 1", "members 0", "slots 0", "main 4294967311 -", "threads 0", "alt 0", "signal 0", "table 0 4294971407 0", "rtable 0"]);
+}
+
+// The fn-value text: main calls through a `fn()` value; cb (no call-graph node, made a value of
+// that type) is reached, cb1 (made at another return type) is not, with or without an env.
+fn values_text(p0: &str, p2: &str, more: &str, extra: &[&str]) -> vec.Vec<u8> {
+    let mut t = vec.Vec::<u8>.new();
+    add(&mut t, &["type t0 tuple", "type t1 int u 32", "type t2 fntype -> t0", "type t3 fntype t1 -> t1", "main @0", "node 0", "node 1", "edge 0 1 indirect", "nodes @0 0", "nodes @1 1", "fn @0 main.main() {", "b0():"]);
+    add(&mut t, &[p0, p2, "  call.ind () %0", more, "  ret", "}"]);
+    add(&mut t, &["fn @1 main.helper() {", "b0():", "  ret", "}", "fn @2 main.cb() {", "b0():", "  ret", "}", "fn @3 main.cb1(t1) -> t1 {", "b0(%0: t1):", "  ret %0", "}"]);
+    add(&mut t, extra);
+    return t;
+}
+
+test fn fn_values() {
+    let u4 = ["16 0 1", "8 0 1", "32 0 1", "48 0 1"];
+    let u5 = ["16 0 1", "8 0 1", "32 0 1", "48 0 1", "0 0 0"];
+    // a typed call reaches cb only: 16 + 32 + the stub
+    let t = values_text("  br b1(@2, @3)", "b1(%0: t2, %1: t3):", "", &[""]);
+    expect_text(t.as_slice(), &u4, &["fns 4 nodes 2", "members 0", "slots 0", "main 64 -", "threads 0", "alt 0", "signal 0", "table 0 4160 0", "rtable 0"]);
+    // a call through a value whose type is no fn type reaches every fn made a value, cb1 too (no
+    // verified text has one: this arm is the safe answer for a module made in memory)
+    let t2 = values_text("  br b1(@2, @3)", "b1(%0: t1, %1: t3):", "", &[""]);
+    expect_text(t2.as_slice(), &u4, &["fns 4 nodes 2", "members 0", "slots 0", "main 80 -", "threads 0", "alt 0", "signal 0", "table 0 4176 0", "rtable 0"]);
+    // a fn made a value that stands for no node at all leaves the call unresolved
+    let t3 = values_text("  br b1(@2, @4)", "b1(%0: t2, %1: t2):", "", &["fn @4 main.ext()"]);
+    expect_text(t3.as_slice(), &u5, &["fns 5 nodes 2", "members 0", "slots 0", "main !fnvalue:g0 -", "threads 0", "alt 0", "signal 0", "table 0 0 0", "rtable 0"]);
+    // a call of an import runs C code
+    let t4 = values_text("  br b1(@2, @3)", "b1(%0: t2, %1: t3):", "  call () @4", &["fn @4 main.puts() symbol \"puts\""]);
+    expect_text(t4.as_slice(), &u5, &["fns 5 nodes 2", "members 0", "slots 0", "main !foreign:g0 -", "threads 0", "alt 0", "signal 0", "table 0 0 0", "rtable 0"]);
+}
+
+// A node with a fn-value call and no `indirect` edge of the call graph is unresolved.
+test fn fn_value_call_without_edges() {
+    let t = ["type t0 tuple", "type t1 fntype -> t0", "main @0", "node 0", "nodes @0 0", "fn @0 main.main(t1) {", "b0(%0: t1):", "  call.ind () %0", "  ret", "}"];
+    expect(&t, &["16 0 1"], &["fns 1 nodes 1", "members 0", "slots 0", "main !fnvalue:g0 -", "threads 0", "alt 0", "signal 0", "table 0 0 0", "rtable 0"]);
+}
+
+// `copy_bytes` calls `std.slice.copy_raw` (no call-graph edge: the bound adds it).
+test fn intrinsic_calls() {
+    let t = ["type t0 int u 8", "type t1 ptr mut t0", "type t2 ptr const t0", "type t3 int u size", "main @0", "node 0", "nodes @0 0", "fn @0 main.main(t1, t2, t3) {", "b0(%0: t1, %1: t2, %2: t3):", "  intrinsic.copy_bytes () %0 %1 %2", "  ret", "}", "fn @1 std.slice.copy_raw(t1, t2, t3) known {", "b0(%0: t1, %1: t2, %2: t3):", "  ret", "}"];
+    expect(&t, &["8 0 1", "64 0 1"], &["fns 2 nodes 1", "members 0", "slots 0", "main 88 -", "threads 0", "alt 0", "signal 0", "table 0 4184 0", "rtable 0"]);
+}
+
+// The panic report on the alternate stack: its entry (trap) with what it calls, twice; main's
+// trap stub puts down `ENTRY`. A `begin` that traps leaves the report and every trapping stack
+// without a bound.
+test fn alternate_stack() {
+    let alt = ["type t0 int u 32", "main @0", "node 0", "node 1", "node 2", "edge 1 2 call", "nodes @0 0", "nodes @1 1", "nodes @2 2", "fn @0 main.main() {", "b0():", "  ret", "}", "fn @1 runtime.panic.trap(t0, t0) known altstack {", "b0(%0: t0, %1: t0):", "  call () @2", "  ret", "}", "fn @2 runtime.panic.begin() known {", "b0():", "  ret", "}"];
+    expect(&alt, &["32 1 1", "100 0 1", "200 0 1"], &["fns 3 nodes 3", "members 0", "slots 0", "main 64 -", "threads 0", "alt 600", "signal 0", "table 0 4160 0", "rtable 0"]);
+    expect(&alt, &["32 1 1", "100 0 1", "200 1 1"], &["fns 3 nodes 3", "members 0", "slots 0", "main !cycle:g2 -", "threads 0", "alt !cycle:g2", "signal 0", "table 0 0 0", "rtable 0"]);
+}
+
+// A `runtime.panic.trap` that runs where it is called: every member with code probes, and a trap
+// stub puts down the whole report (another alternate-stack fn, 50, twice).
+test fn trap_off_the_alternate_stack() {
+    let t = ["type t0 int u 32", "main @0", "node 0", "node 1", "node 2", "node 3 rec", "node 4", "edge 0 3 call", "edge 1 2 call", "edge 3 3 call", "nodes @0 0", "nodes @1 1", "nodes @2 2", "nodes @3 3", "nodes @4 4", "fn @0 main.main() {", "b0():", "  call () @3", "  ret", "}", "fn @1 runtime.panic.trap(t0, t0) known {", "b0(%0: t0, %1: t0):", "  call () @2", "  ret", "}", "fn @2 runtime.panic.begin() known {", "b0():", "  ret", "}", "fn @3 main.r() {", "b0():", "  call () @3", "  ret", "}", "fn @4 runtime.panic.abort() known altstack {", "b0():", "  ret", "}"];
+    expect(&t, &["32 1 1", "100 0 1", "200 0 1", "24 1 1", "50 0 1"], &["fns 5 nodes 5", "members 1 g3", "slots 1", "slot 0 f3 100", "main !rec:g3 172", "threads 0", "alt 100", "signal 0", "table 0 8392876 0", "rtable 100"]);
+}
+
+// The signal handler's own stack; an incomplete call graph bounds no stack.
+test fn signal_and_incomplete() {
+    let t = ["type t0 int u size", "main @0", "truncated", "node 0", "node 1", "nodes @0 0", "nodes @1 1", "fn @0 main.main() {", "b0():", "  ret", "}", "fn @1 runtime.panic.on_signal(t0, t0, t0) known {", "b0(%0: t0, %1: t0, %2: t0):", "  ret", "}"];
+    expect(&t, &["32 0 1", "72 0 1"], &["fns 2 nodes 2", "members 0", "slots 0", "main !incomplete -", "threads 0", "alt 0", "signal 72", "table 0 0 0", "rtable 0"]);
+}
+
+test fn made_at_shapes() {
+    let mut src = lines_of(&[HDR]);
+    add(&mut src, &["type t0 tuple", "type t1 int u 32", "type t2 fntype -> t0", "type t3 fntype t1 -> t1", "type t4 fntype t1 -> t0", "fn @0 m.a()", "fn @1 m.b(t1) -> t1", "fn @2 m.c(t1, t1) -> t1"]);
+    let ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    let m = &ld.m;
+    debug.assert(stack.made_at(m, 0, false, 2), "a at fn() -> ()");
+    debug.assert(!stack.made_at(m, 0, true, 2), "a has no env param");
+    debug.assert(stack.made_at(m, 1, true, 2) == false, "b returns t1");
+    debug.assert(stack.made_at(m, 1, false, 3), "b at fn(t1) -> t1");
+    debug.assert(stack.made_at(m, 2, true, 3), "c with env at fn(t1) -> t1");
+    debug.assert(!stack.made_at(m, 1, false, 4), "the return differs");
+    debug.assert(!stack.made_at(m, 0, false, 1), "no fn type");
+}
+
+test fn uses_text() {
+    let mut f = vec.Vec::<u32>.new();
+    let mut t = vec.Vec::<bool>.new();
+    let mut s = vec.Vec::<bool>.new();
+    debug.assert(stack.read_uses(mem.str_bytes("uses 2\n0 0 1\n4294967295 1 0\n"), 2, &mut f, &mut t, &mut s), "two fns");
+    debug.assert(f.as_slice()[1] == 4294967295 && t.as_slice()[1] && !s.as_slice()[1], "the fields");
+    debug.assert(!stack.read_uses(mem.str_bytes("uses 2\n0 0 1\n"), 2, &mut f, &mut t, &mut s), "a line short");
+    debug.assert(!stack.read_uses(mem.str_bytes("uses 1\n0 0 1\n"), 2, &mut f, &mut t, &mut s), "another count");
+    debug.assert(!stack.read_uses(mem.str_bytes("uses 1\n4294967296 0 1\n"), 1, &mut f, &mut t, &mut s), "a frame past u32");
+    debug.assert(!stack.read_uses(mem.str_bytes("uses 1\n01 0 1\n"), 1, &mut f, &mut t, &mut s), "a leading zero");
+    debug.assert(!stack.read_uses(mem.str_bytes("uses 1\n1 2 1\n"), 1, &mut f, &mut t, &mut s), "traps past 1");
+    debug.assert(!stack.read_uses(mem.str_bytes("uses 1\n1 0 1\nx"), 1, &mut f, &mut t, &mut s), "trailing bytes");
+    debug.assert(!stack.read_uses(mem.str_bytes("uses 1\n1 0 1"), 1, &mut f, &mut t, &mut s), "no final newline");
+    debug.assert(stack.read_uses(mem.str_bytes("uses 0\n"), 0, &mut f, &mut t, &mut s), "no fn");
+}
+
+test fn depth_rules() {
+    let a = stack.bounded(5);
+    let b = stack.unbounded(stack.W_CYCLE, 3);
+    let c = stack.unbounded(stack.W_REC, 4);
+    debug.assert(stack.max_d(a, stack.bounded(9)).bytes == 9, "the larger");
+    debug.assert(stack.max_d(a, b).why == stack.W_CYCLE, "no bound wins");
+    debug.assert(stack.max_d(c, b).at == 4, "the first without a bound");
+}
