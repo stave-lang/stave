@@ -11,8 +11,11 @@ import ir.model;
 import ir.types;
 import ir.vtypes;
 
-// The panic kind (`cg.PK_*`) of a `panic.*` op.
-fn panic_kind(op: u16) -> u8 {
+// What `panic_kind` answers for an op that is no `panic.*`.
+pub const NO_PANIC: u8 = 255;
+
+// The panic kind (`cg.PK_*`) of a `panic.*` op; `NO_PANIC` for any other op.
+pub fn panic_kind(op: u16) -> u8 {
     if op == tk.IR_T_PANIC_DOT_BOUNDS { return cg.PK_BOUNDS; }
     if op == tk.IR_T_PANIC_DOT_OVERFLOW { return cg.PK_OVERFLOW; }
     if op == tk.IR_T_PANIC_DOT_DIV_BY_ZERO { return cg.PK_DIV_BY_ZERO; }
@@ -22,22 +25,28 @@ fn panic_kind(op: u16) -> u8 {
     if op == tk.IR_T_PANIC_DOT_UNWRAP { return cg.PK_UNWRAP; }
     if op == tk.IR_T_PANIC_DOT_UNSUPPORTED_CPU { return cg.PK_UNSUPPORTED_CPU; }
     if op == tk.IR_T_PANIC_DOT_DEADLOCK { return cg.PK_DEADLOCK; }
-    return cg.PK_CONTRACT;
+    if op == tk.IR_T_PANIC_DOT_CONTRACT { return cg.PK_CONTRACT; }
+    return NO_PANIC;
 }
 
-fn is_panic(op: u16) -> bool {
-    return op >= tk.IR_T_PANIC_DOT_ASSERT && op <= tk.IR_T_PANIC_DOT_UNWRAP;
+// A scalar cast op.
+pub fn is_cast(op: u16) -> bool {
+    return op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_SAT || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_TRY;
 }
 
-fn is_cast(op: u16) -> bool {
-    return op >= tk.IR_T_KW_CAST && op <= tk.IR_T_CAST_DOT_WRAP;
+// A `mem.prefetch_*` op.
+pub fn is_prefetch(op: u16) -> bool {
+    if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA { return true; }
+    return op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA;
 }
 
-fn is_prefetch(op: u16) -> bool {
-    return op >= tk.IR_T_MEM_DOT_PREFETCH_READ_L1 && op <= tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA;
+// A vector cast op.
+pub fn is_vec_cast(op: u16) -> bool {
+    return op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND || op == tk.IR_T_VEC_DOT_CAST_DOT_TRY;
 }
 
-// A `vec.*` or `mask.*` op.
+// A `vec.*` or `mask.*` op: the generated terminal ids are in spelling order, so each family is
+// one range of them.
 pub fn is_vec(op: u16) -> bool {
     return (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR) || (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR);
 }
@@ -190,7 +199,8 @@ impl cg.Cg {
         if op == tk.IR_T_CALL_DOT_IND { return self.inst_call_ind(a, res); }
         if op == tk.IR_T_FN_DOT_MAKE { return self.op_fn_make(self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
         if op == tk.IR_T_INTR { return self.intrinsic(i); }
-        if is_panic(op) { return self.trap_now(panic_kind(op)); }
+        let pk = panic_kind(op);
+        if pk != NO_PANIC { return self.trap_now(pk); }
         return Result.Err(cg.bad("not an instruction op"));
     }
 
@@ -320,7 +330,7 @@ impl cg.Cg {
         }
         if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP { return self.v_shift(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_SCAN_ADD || op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP { return self.v_scan(self.arg(a, 0)?, rt, rv); }
-        if op >= tk.IR_T_VEC_DOT_CAST && op <= tk.IR_T_VEC_DOT_CAST_DOT_WRAP { return self.v_cast(op, self.arg(a, 0)?, rt, rv); }
+        if is_vec_cast(op) { return self.v_cast(op, self.arg(a, 0)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_BITCAST || op == tk.IR_T_MASK_DOT_TO_VEC { return self.v_copy(self.arg(a, 0)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_SPLIT { return self.v_split(self.arg(a, 0)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_JOIN { return self.v_join(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }

@@ -1,9 +1,12 @@
 // Tests of the code generator's state: the state of a fresh fn, the texts of faults, operand
 // runs, displacements, and the constant pool.
+import abi;
 import asm;
 import cg;
+import dispatch;
 import ir.bytes;
 import ir.features;
+import ir.grammar;
 import ir.model;
 import ir.read;
 import std.debug;
@@ -106,4 +109,59 @@ test fn displacements_stay_in_32_bits() {
         Result.Ok(n) => { debug.assert(false, "far past i32"); }
         Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED, "unsupported"); }
     }
+}
+
+fn refused_with(r: Result<abi.VCls, cg.Fault>, want: &str) -> bool {
+    match r {
+        Result.Ok(c) => { return false; }
+        Result.Err(e) => { return e.kind == cg.FK_UNSUPPORTED && e.msg.as_slice().eq(mem.str_bytes(want)); }
+    }
+}
+
+test fn a_type_without_a_class_is_refused_in_stage0s_words() {
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int s 32", "type t1 str", "type t2 int u 8", "type t3 vec t2 32", "type t4 vec t2 64", "type t5 mask 8 64", "fn @0 app.f() -> t0 {", "b0():", "  ret 0", "}"];
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    let g = cg.Cg.new(&ld.m, &cx, 0);
+    debug.assert(refused_with(g.vcls(1), "values of type t1 (str)"), "a type that is no value");
+    debug.assert(refused_with(g.vcls(9), "values of type t9 (?)"), "a type the module lacks");
+    debug.assert(refused_with(g.vcls(3), "vector type vec t2 32: f16 / bf16 lanes, or wider than the fn's 128-bit vector registers"), "a vector wider than the registers");
+    debug.assert(refused_with(g.vcls(4), "vector type vec t2 64: f16 / bf16 lanes, or wider than the fn's 128-bit vector registers (512-bit vectors need `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`: the fn lacks `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`)"), "a 512-bit vector names the features");
+    debug.assert(refused_with(g.vcls(5), "vector type mask 8 64: f16 / bf16 lanes, or wider than the fn's 128-bit vector registers (512-bit vectors need `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`: the fn lacks `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`)"), "a 512-bit mask too");
+}
+
+fn starts(b: &[u8], p: &str) -> bool {
+    let q = mem.str_bytes(p);
+    if b.len() < q.len() { return false; }
+    return b[0..q.len()].eq(q);
+}
+
+test fn op_families_are_the_spellings_of_the_grammar() {
+    let g = grammar.Grammar.new();
+    let mut panics: u32 = 0;
+    for t in 0..g.nterm() {
+        let s = g.spell(t as% u32);
+        let op = t as% u16;
+        let is_panic = dispatch.panic_kind(op) != dispatch.NO_PANIC;
+        debug.assert(is_panic == starts(s, "panic."), "the panic ops are the `panic.` spellings, each with a kind");
+        if is_panic { panics = panics + 1; }
+        debug.assert(dispatch.is_vec(op) == (starts(s, "vec.") || starts(s, "mask.")), "the vector ops are the `vec.` and `mask.` spellings");
+        debug.assert(dispatch.is_vec_cast(op) == (s.eq(mem.str_bytes("vec.cast")) || starts(s, "vec.cast.")), "the vector casts");
+        debug.assert(dispatch.is_cast(op) == (s.eq(mem.str_bytes("cast")) || starts(s, "cast.")), "the scalar casts");
+        debug.assert(dispatch.is_prefetch(op) == starts(s, "mem.prefetch_"), "the prefetches");
+    }
+    debug.assert(panics == 10, "ten panic ops");
+    // the kinds in the order `runtime.panic.trap` numbers them
+    let names = ["panic.bounds", "panic.overflow", "panic.div_by_zero", "panic.assert", "panic.out_of_memory", "panic.stack_overflow", "panic.unwrap", "panic.unsupported_cpu", "panic.deadlock", "panic.contract"];
+    for k in 0..names.len() {
+        let t = g.keyword(mem.str_bytes(names[k]));
+        debug.assert(t != cg.NONE && dispatch.panic_kind(t as% u16) == (k as% u8), "each spelling has its kind");
+    }
+    debug.assert(cg.PK_BOUNDS == 0 && cg.PK_CONTRACT == 9, "from Bounds to Contract");
 }
