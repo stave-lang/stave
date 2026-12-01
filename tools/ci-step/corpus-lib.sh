@@ -1,0 +1,44 @@
+# The IR text corpus of the stage1 gates, as shell functions (sourced, not run). The caller sets
+# ROOT, the repository root.
+#
+# The roots of the corpus: every package and other `.stv` file below tests/conformance, the bench
+# programs, and the stage1 package itself.
+
+# corpus_roots DIR: the roots, one per line (stage1 last). DIR gets `pkgs.txt`, the packages found.
+corpus_roots() {
+  _conf="$ROOT/tests/conformance"
+  find "$_conf" -name stave.toml | sed 's|/stave.toml$||' | sort > "$1/pkgs.txt"
+  # a package nested in another one is that package's path dependency, not a root
+  awk '{ inside = 0; for (i = 1; i <= n; i++) if (index($0, roots[i] "/") == 1) { inside = 1; break }
+         if (!inside) { print; roots[++n] = $0 } }' "$1/pkgs.txt"
+  find "$_conf" -name '*.stv' | sort | awk -v pk="$1/pkgs.txt" '
+    BEGIN { while ((getline p < pk) > 0) pkgs[++n] = p }
+    { inside = 0; for (i = 1; i <= n; i++) if (index($0, pkgs[i] "/") == 1) { inside = 1; break }
+      if (!inside) print }'
+  for _b in "$ROOT"/bench/kernels/* "$ROOT"/bench/simd/*; do
+    if [ -f "$_b/stave.toml" ] || { [ -f "$_b" ] && [ "${_b%.stv}" != "$_b" ]; }; then echo "$_b"; fi
+  done
+  echo "$ROOT/stage1"
+}
+
+# corpus_dump S0 ROOT DIR TARGET MODE FLAGS...: stage0's `check ROOT --target TARGET FLAGS
+# --dump-dir DIR`, its stderr in DIR/stage0.err. An exit of 0, 1 (error diagnostics), or 2 (not
+# implemented) is stage0's; any other status prints an `ICE` line (a compiler bug). MODE (`debug`
+# or `release`) is only a label of that line.
+corpus_dump() {
+  _s0="$1"
+  _root="$2"
+  _dir="$3"
+  _target="$4"
+  _mode="$5"
+  shift 5
+  _status=0
+  "$_s0" check "$_root" --target "$_target" "$@" --dump-dir "$_dir" >/dev/null 2>"$_dir/stage0.err" || _status=$?
+  case "$_status" in
+    0 | 1 | 2) ;;
+    *)
+      _why=$({ grep -m1 -E 'internal compiler error|overflowed its stack' "$_dir/stage0.err" || tail -n 3 "$_dir/stage0.err"; } | tr '\n' ' ' | head -c 300)
+      echo "ICE $_target $_mode $_root: stage0 exit $_status ($_why)"
+      ;;
+  esac
+}

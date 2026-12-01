@@ -1,0 +1,40 @@
+// betool: the internal tool of the back-end gates, `betool link|layout|plan|stack|objin|build ...`.
+// Each verb is the `run` of its `cmd_<verb>` module and returns the exit code. Exit codes: 0 done,
+// 1 the input is refused, 2 usage (a missing or unknown verb, a bad command line, a verb not built).
+import cmd_build;
+import cmd_layout;
+import cmd_link;
+import cmd_objin;
+import cmd_plan;
+import cmd_stack;
+import std.env;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn usage() -> i32 {
+    io.eprint("betool: usage: betool link|layout|plan|stack|objin|build ARGS...\n");
+    return 2;
+}
+
+fn main() -> i32 {
+    let n = env.count();
+    let mut args = vec.Vec::<string.String>.with_capacity(n);
+    for i in 0..n {
+        match env.arg(i) {
+            Option.Some(s) => { args.push(s); }
+            Option.None => { args.push(string.String.new()); }
+        }
+    }
+    let a = args.as_slice();
+    if n < 2 { return usage(); }
+    let verb = a[1].as_bytes();
+    if verb.eq(mem.str_bytes("link")) { return cmd_link.run(a); }
+    if verb.eq(mem.str_bytes("layout")) { return cmd_layout.run(a); }
+    if verb.eq(mem.str_bytes("plan")) { return cmd_plan.run(a); }
+    if verb.eq(mem.str_bytes("stack")) { return cmd_stack.run(a); }
+    if verb.eq(mem.str_bytes("objin")) { return cmd_objin.run(a); }
+    if verb.eq(mem.str_bytes("build")) { return cmd_build.run(a); }
+    return usage();
+}
