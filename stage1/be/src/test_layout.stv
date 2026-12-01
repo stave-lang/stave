@@ -300,7 +300,7 @@ test fn accessors() {
 // Every accessor refuses a type of another shape, an index past the last, and an id out of
 // range: never another type's rows, never a trap.
 test fn accessors_refuse_out_of_contract() {
-    let lines = ["decl d0 enum a.E", "decl d1 enum a.F", "decl d2 enum a.G", "type t0 int u 8", "type t1 tuple t0 t0", "type t2 adt d0", "type t3 adt d1", "type t4 tuple t0 t0 t0", "type t5 str", "type t6 array t0 2", "type t7 adt d2","shape t2 enum | t0", "shape t3 enum | t0 t0"];
+    let lines = ["decl d0 enum a.E", "decl d1 enum a.F", "decl d2 enum a.G", "type t0 int u 8", "type t1 tuple t0 t0", "type t2 adt d0", "type t3 adt d1", "type t4 tuple t0 t0 t0", "type t5 str", "type t6 array t0 2", "type t7 adt d2", "shape t2 enum | t0", "shape t3 enum | t0 t0"];
     let ld = loaded(X64, &lines);
     let l = layout.Layouts.compute(&ld.m);
     // variants: of a tuple, past the last, of the last enum, out of range
