@@ -221,6 +221,19 @@ test fn float_and_char_values() {
     debug.assert(r.code.as_slice()[1] == consteval.EV_NO_OP && r.code.as_slice()[2] == consteval.EV_FLOAT, "an operator `bool` lacks; an infinite literal");
 }
 
+test fn float_literal_checks() {
+    // an int literal with an `f32` suffix: its range as stage0 checks it (rounded to an `f64`,
+    // then to an `f32`), its value read in `f32` once
+    let src = "const NEAR: f32 = 340282356779733661637539395458142568447f32;\nconst MAXF: f32 = 340282346638528859811704183484516925440f32;\nfn main() -> i32 { return 0; }\n";
+    let (o, sg) = build(src);
+    debug.assert(fails(&o, &sg, "NEAR"), "below the f32 midpoint, but its f64 rounds past it");
+    debug.assert(value_is(&o, &sg, "MAXF", false, 0x7f7f_ffff), "f32::MAX written as an int");
+    let (_, lg) = build("fn f(a: [u8; 340282356779733661637539395458142568447f32 as| usize], b: [u8; 1.0u8 as| usize], c: [u8; 1.5f33 as| usize]) {}\nfn main() -> i32 { return 0; }\n");
+    let r = &lg.cx.rep;
+    debug.assert(r.len() == 3 && r.code.as_slice()[0] == consteval.EV_FLOAT, "E0203 `float` for the int literal");
+    debug.assert(r.code.as_slice()[1] == consteval.EV_MALFORMED && r.code.as_slice()[2] == consteval.EV_MALFORMED, "E0203 `malformed` for a float literal with an int or unknown suffix");
+}
+
 test fn static_values() {
     let src = "struct T2 { x: u32 }\nstruct P { a: u8, b: u16 }\nconst C: u32 = 5;\nconst OVER: u8 = 255 + 1;\nstatic S1: u32 = 7;\nstatic S2: u32 = C * 2;\nstatic S3: u32 = S1;\nstatic OV: u8 = 255 + 1;\nstatic OPT: Option<u32> = Option.None;\nstatic SZ: usize = size_of::<T2>();\nstatic AG: P = P.{ a: 1, b: 2 };\nstatic REP: [u32; 3] = [C; 3];\nfn main() -> i32 { return 0; }\n";
     let (o, sg) = build(src);

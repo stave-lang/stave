@@ -117,8 +117,11 @@ MEMBER_MATCH_MIN=83
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0502|E0514|E0515|E0520|E0521|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
-# value of unknown type, or with a const pattern of a type the evaluator gives no value (`&str`,
-# `f16`, `bf16`, pointer, fn); it reports neither there.
+# value of unknown type, or with a const pattern whose const the evaluator gives no value: one of
+# a type it holds no value of (`f16`, `bf16`), or an int, `bool`, `char`, `f32`, or `f64` const
+# whose initializer has a form it does not evaluate (`as?`, an `f16` operand, a struct with
+# generic params, an aggregate past its leaf limit); it reports neither there. A `&str` const
+# pattern is decided (E0206).
 # Shapes of codes outside S1_CODES that stage1 has (E0208's pattern that leaves fields out; its
 # plain shape, shared with member lookups, is kept where stage1 has the same line, below; E0606's
 # cases `power` and `max`, a slice alignment out of range, not an aligned access; E0902's case

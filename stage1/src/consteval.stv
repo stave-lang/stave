@@ -262,6 +262,8 @@ pub fn evaluable(cx: &mut Cx, ds: &decls.Decls, t: u32) -> bool {
 //   span a type;
 // - `EV_FLOAT` (E0203 case `float`): the float literal at the span is not finite in type `ty`;
 // - `EV_NO_OP` (E0206): type `ty` does not define the operator at the span;
+// - `EV_MALFORMED` (E0203 case `malformed`): the literal at the span has bad digits or a suffix
+//   of the wrong kind;
 // - `EV_INFER` (E0202 case `infer`): nothing gives the array literal `[]` at the span its type;
 // - `EV_LOSSY` (E0204): the `as` at the span (the operator through the type) can lose
 //   information: from type `ty` to type x;
@@ -324,6 +326,7 @@ pub const EV_ALIGN_MAX: u8 = 8;
 pub const EV_NOT_TYPE: u8 = 9;
 pub const EV_FLOAT: u8 = 10;
 pub const EV_NO_OP: u8 = 11;
+pub const EV_MALFORMED: u8 = 12;
 
 // Whether a `Reports` row of code c comes from lowering a written type (E0606, E0101
 // `not-type`): such a row is met each time that type is lowered, and is one diagnostic per span.
@@ -549,18 +552,21 @@ fn lit_text(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, 
 }
 
 // The source bytes of global token tok of item it, up to the end of its word (letters, digits,
-// `_`; with `float`, also `.` and an exponent sign).
+// `_`; with `float`, also an exponent sign and the one `.` a digit follows, as the lexer reads a
+// float literal: `1.0..2.0` is `1.0` then `..`).
 pub fn tok_text(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, tok: u32, float: bool) -> &[u8] from set {
     let f = cut.file.as_slice()[it as usize] as usize;
     let src = set.file(f);
     let s = t.start.as_slice()[tok as usize] as usize;
     let mut e = s;
+    let mut dotted = false;
     while e < src.len() {
         let c = src[e];
         let word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
-        let dot = float && c == 46;
+        let dot = float && c == 46 && !dotted && e + 1 < src.len() && src[e + 1] >= 48 && src[e + 1] <= 57;
         let sign = float && (c == 43 || c == 45) && e > s && (src[e - 1] == 101 || src[e - 1] == 69);
         if !word && !dot && !sign { break; }
+        if dot { dotted = true; }
         e = e + 1;
     }
     return &src[s..e];
@@ -779,6 +785,15 @@ pub fn float_read(b: &[u8], single: bool) -> (bool, u64) {
         }
         Result.Err(_) => { return (false, 0); }
     }
+}
+
+// Whether int literal text b with a float suffix is finite in float format fk (1 `f32`, 2
+// `f64`), as stage0 checks it: the integer rounded to an `f64`, that rounded to an `f32` for `f32`
+// (an `f64` holds every int literal). A number part no float reads fits.
+fn int_float_fits(b: &[u8], fk: u32) -> bool {
+    let (read, bits) = float_read(b, false);
+    if !read || fk != 1 { return true; }
+    return bits & 0x7fff_ffff_ffff_ffff < 0x47ef_ffff_f000_0000;
 }
 
 // A float literal's suffix (after the number part: digits, `.` digits, an exponent).
@@ -1542,7 +1557,10 @@ fn lone_literal(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.Source
     let f = cut.file.as_slice()[it as usize] as usize;
     let (s, e) = lit_text(t, set, cut, it, tree.tok.as_slice()[g]);
     let (mag, big, suf) = parse_int(&set.file(f)[s..e]);
-    if suf == 0xff { return (CV_FAIL, types.ERR, false, 0); }
+    if suf == 0xff {
+        note(cx, tree, it, EV_MALFORMED, g, NONE, NONE);
+        return (CV_FAIL, types.ERR, false, 0);
+    }
     if suf == 100 { return (CV_NONE, types.ERR, false, 0); }
     let ty = if suf != 0 then suffix_ty(&mut cx.tab, suf) else want;
     if ty == NONE || cx.tab.is_err(ty) { return (CV_FAIL, types.ERR, false, 0); }
@@ -1928,7 +1946,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                 if op == terminals.T_MINUS {
                     let p = down_to_primary(tree, t, base, c);
                     if p != NONE && tree.tok.as_slice()[p as usize] == a + 1 && (tk(t, a + 1) == terminals.T_INT_LIT || tk(t, a + 1) == terminals.T_FLOAT_LIT) {
-                        let r = literal(cx, t, set, cut, ev, cur, a + 1, true, hint);
+                        let r = literal(cx, tree, t, set, cut, ev, cur, a + 1, true, hint);
                         let mut x = c;
                         while x != p as usize {
                             ev.nty.as_mut_slice()[x - ev.lo] = r;
@@ -2026,7 +2044,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
             if k == K_PRIMARY {
                 let op = tk(t, a);
                 if op == terminals.T_INT_LIT || op == terminals.T_FLOAT_LIT {
-                    ret = literal(cx, t, set, cut, ev, cur, a, false, hint);
+                    ret = literal(cx, tree, t, set, cut, ev, cur, a, false, hint);
                     entering = false;
                     continue;
                 }
@@ -2501,7 +2519,7 @@ fn down_to_primary(tree: &ast.Ast, t: &lex.Tokens, base: usize, c: usize) -> u32
 // A literal at token tok (node row g; `neg`: a folded unary minus): an int literal, or a float
 // literal (also an int literal with a float suffix: `5f32`), whose value is read in its decided
 // type (`L_FLOAT`, its token kept). A suffix of the wrong kind is malformed (no value).
-fn literal(cx: &mut Cx, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, ev: &mut Ev, g: usize, tok: u32, neg: bool, hint: u32) -> u64 {
+fn literal(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, ev: &mut Ev, g: usize, tok: u32, neg: bool, hint: u32) -> u64 {
     let x = g - ev.lo;
     let mut float = tk(t, tok) == terminals.T_FLOAT_LIT;
     let mut suf: u8 = 0;
@@ -2510,7 +2528,7 @@ fn literal(cx: &mut Cx, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Item
         let (s, e) = lit_text(t, set, cut, ev.it, tok);
         let (mag, big, sk) = parse_int(&set.file(f)[s..e]);
         if sk == 0xff {
-            ev.fail(CV_FAIL);
+            ev.defer(cx, tree, EV_MALFORMED, g, NONE, NONE);
             return NO_TY;
         }
         float = sk == 100;
@@ -2526,7 +2544,7 @@ fn literal(cx: &mut Cx, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Item
         if sx.len() > 0 {
             fmt = float_suffix(sx);
             if fmt == NONE {
-                ev.fail(CV_FAIL);
+                ev.defer(cx, tree, EV_MALFORMED, g, NONE, NONE);
                 return NO_TY;
             }
         }
@@ -2579,7 +2597,11 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
             // an `f32` or `f64` literal is finite in its type (stage0 checks no other format here)
             let fm = cx.tab.a_of(rt as% u32);
             let tok = ev.lmag.as_slice()[x] as% u32;
-            if (fm == 1 || fm == 2) && !float_fits(tok_text(t, set, cut, ev.it, tok, true), fm) {
+            let txt = tok_text(t, set, cut, ev.it, tok, true);
+            // an int literal with a float suffix (`5f32`) is checked as stage0 does: its value
+            // rounded to an `f64`, that rounded to the type (its value is read in the type once)
+            let fits = if tk(t, tok) == terminals.T_INT_LIT then int_float_fits(txt, fm) else float_fits(txt, fm);
+            if (fm == 1 || fm == 2) && !fits {
                 ev.defer(cx, tree, EV_FLOAT, row, rt as% u32, NONE);
                 return false;
             }
