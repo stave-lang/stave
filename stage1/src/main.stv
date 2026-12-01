@@ -462,7 +462,7 @@ fn main() -> i32 {
             let so_far = d.order(ft.rank.as_slice());
             if cli.want_lir && !d.has_errors(so_far.as_slice()) {
                 // lowering owns the type table and the solver while it runs: both go back after
-                let kn = lw_known.build(&fl, &md, &ds, &nm);
+                let kn = lw_known.build(&fl, &md, &ds, &nm, c);
                 let spare = tc_traits.new(&sg, &ds, &fl, &md, &nm);
                 let tq = mem.replace(&mut c.tq, spare);
                 let mut lo = lw.new(tq, bk, &ds, sg.cx.tab.len());

@@ -4,9 +4,11 @@
 // round inputs). An item the program lacks is NONE; the code that needs it refuses the job.
 import decls;
 import files;
+import inst;
 import intern;
 import modules;
 import sigs;
+import tc_rows;
 import ir.known;
 import prims.search;
 import std.idx;
@@ -34,7 +36,8 @@ pub struct Known {
     pub opt_some: u32,
     pub res_ok: u32,
     pub res_err: u32,
-    // the name of the `Drop` trait's method (NONE: no such trait)
+    // the name of the `Drop` trait's method (NONE: no such trait); with `tr_drop` the two
+    // words of `inst.drop_words`
     pub drop_name: u32,
     // `std.string.String.new`, `.push_str`, `.as_str`
     pub string_new: u32,
@@ -92,7 +95,7 @@ impl Known {
     }
 }
 
-pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> Known {
+pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, tc: &tc_rows.Typeck) -> Known {
     let kt = known.Table.new();
     let mut decl = vec.Vec::<u32>.with_capacity(kt.len());
     for k in 0..kt.len() {
@@ -137,15 +140,14 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     kn.t_option = kn.find("std.core.Option");
     kn.t_result = kn.find("std.core.Result");
     kn.tr_copy = kn.find("std.core.Copy");
-    kn.tr_drop = kn.find("std.core.Drop");
+    let (tr_drop, drop_name) = inst.drop_words(ds, tc);
+    kn.tr_drop = tr_drop;
+    kn.drop_name = drop_name;
     kn.tr_display = kn.find("std.core.Display");
     kn.t_string = kn.find("std.string.String");
     kn.t_vec = kn.find("std.vec.Vec");
     kn.t_soa = kn.find("std.soa.Soa");
     kn.t_cell = kn.find("std.cell.UnsafeCell");
-    for e in 0..ds.decls() {
-        if kn.tr_drop != NONE && kn.drop_name == NONE && ds.kind.as_slice()[e] == decls.DK_TRAIT_METHOD && ds.parent.as_slice()[e] == kn.tr_drop { kn.drop_name = ds.name.as_slice()[e]; }
-    }
     kn.opt_none = variant(ds, nm, kn.t_option, "None");
     kn.opt_some = variant(ds, nm, kn.t_option, "Some");
     kn.res_ok = variant(ds, nm, kn.t_result, "Ok");
