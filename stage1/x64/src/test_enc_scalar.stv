@@ -831,6 +831,42 @@ test fn immediate_ranges_reject() {
     debug.assert(a.offset() == 0, "a rejected instruction writes nothing");
 }
 
+// The number of memory-operand encoders that reject m (each must write nothing).
+fn rejections(a: &mut asm.Asm, m: asm.Mem) -> u32 {
+    let mut n: u32 = 0;
+    if a.mov_rm(asm.Size.Q, asm.RCX, m).is_err() { n = n + 1; }
+    if a.mov_mi(asm.Size.D, m, 1).is_err() { n = n + 1; }
+    if a.alu_mi(inst.AluOp.Add, asm.Size.Q, m, 1000).is_err() { n = n + 1; }
+    if a.test_ri(asm.Size.W, asm.Rm.M(m), 1).is_err() { n = n + 1; }
+    if a.imul_rri(asm.Size.D, asm.RDX, asm.Rm.M(m), 70000).is_err() { n = n + 1; }
+    if a.shift_ri(inst.ShiftOp.Shl, asm.Size.Q, asm.Rm.M(m), 3).is_err() { n = n + 1; }
+    if a.sse(inst.SseOp.Add, inst.Prec.F64, asm.Xmm.of_low(1), asm.XRm.M(m)).is_err() { n = n + 1; }
+    if a.movs_store(inst.Prec.F32, m, asm.Xmm.of_low(9)).is_err() { n = n + 1; }
+    if a.cvtsi2s(inst.Prec.F64, asm.Xmm.of_low(2), asm.Size.Q, asm.Rm.M(m)).is_err() { n = n + 1; }
+    if a.fld(inst.Prec.F64, m).is_err() { n = n + 1; }
+    if a.jmp_rm(asm.Rm.M(m)).is_err() { n = n + 1; }
+    return n;
+}
+
+test fn rejected_forms_write_nothing() {
+    let mut a = asm.Asm.new();
+    let mut other = asm.Asm.new();
+    let l = other.new_label();
+    let by_index = rejections(&mut a, asm.Mem.index(asm.RAX, asm.RSP, asm.Scale.S1, 8));
+    let by_label = rejections(&mut a, asm.Mem.rip_label(l, 0));
+    let m = asm.Mem.rip_sym(3, 0);
+    let mut by_imm: u32 = 0;
+    if a.mov_mi(asm.Size.Q, m, 0x1_0000_0000).is_err() { by_imm = by_imm + 1; }
+    if a.alu_mi(inst.AluOp.Add, asm.Size.B, m, 256).is_err() { by_imm = by_imm + 1; }
+    if a.test_ri(asm.Size.B, asm.Rm.M(m), 256).is_err() { by_imm = by_imm + 1; }
+    if a.imul_rri(asm.Size.W, asm.RAX, asm.Rm.M(m), 65536).is_err() { by_imm = by_imm + 1; }
+    if a.shift_ri(inst.ShiftOp.Sar, asm.Size.D, asm.Rm.M(m), 32).is_err() { by_imm = by_imm + 1; }
+    a.set_vex_scalars(true);
+    let by_vex = rejections(&mut a, asm.Mem.index(asm.RBX, asm.RSP, asm.Scale.S8, 0));
+    debug.assert(by_index == 11 && by_label == 11 && by_imm == 5 && by_vex == 11, "every form rejects");
+    debug.assert(a.offset() == 0 && a.relocs().len() == 0, "a rejected instruction writes nothing");
+}
+
 test fn mov_ri_picks_the_shortest_form() {
     let mut a = asm.Asm.new();
     let _ = a.mov_ri(asm.Size.Q, asm.R9, 0xffff_ffff);
