@@ -1,9 +1,345 @@
 // `__stave_fma32` and `__stave_fma64`: the software fused multiply-add of one lane, for a
-// `vec.fma` in a fn without the `fma` feature. Baseline instructions only.
+// `vec.fma` in a fn without the `fma` feature: `a * b + c` with one rounding (round to nearest
+// even) in integer arithmetic. Baseline instructions only.
+//
+// Convention: `a`, `b`, `c` in the low lanes of `xmm0`, `xmm1`, `xmm2`; the result in `xmm0`.
+// Clobbers `rax rcx rdx rsi rdi r8`-`r11` and `xmm0`-`xmm2`; uses no stack.
+//
+// A NaN, infinity, or zero among `a`, `b` gives `a * b + c` with the ordinary instructions (the
+// product is exact or special). With finite nonzero `a`, `b`: a NaN or infinity `c` is the
+// result (quieted; the exact product is finite even where its rounding overflows), a zero `c`
+// gives `a * b`. Otherwise the exact product (106 bits) and `c` are aligned in 128 bits with a
+// sticky bit, added or subtracted, normalized, and rounded once to the format (the f32 entry
+// widens its operands to f64 first, exactly, and rounds the 128-bit sum to 24 bits).
+import asm;
 import cg;
+import inst;
+import stubs;
 import obj.image;
+import std.mem;
+
+const RAX: asm.Gpr = asm.RAX;
+const RCX: asm.Gpr = asm.RCX;
+const RDX: asm.Gpr = asm.RDX;
+const RSI: asm.Gpr = asm.RSI;
+const RDI: asm.Gpr = asm.RDI;
+const R8: asm.Gpr = asm.R8;
+const R9: asm.Gpr = asm.R9;
+const R10: asm.Gpr = asm.R10;
+const R11: asm.Gpr = asm.R11;
+
+const Q: asm.Size = asm.Size.Q;
+const D: asm.Size = asm.Size.D;
+
+// The result format: the bits of the stored mantissa, the exponent field of infinity.
+struct Format {
+    prec: inst.Prec,
+    single: bool,
+    mant: u8,
+    emax: i64,
+}
+
+impl Copy for Format {}
+
+const F32: Format = Format.{ prec: inst.Prec.F32, single: true, mant: 23, emax: 255 };
+const F64: Format = Format.{ prec: inst.Prec.F64, single: false, mant: 52, emax: 2047 };
 
 // Declares and defines both routines; returns the symbols of the f32 and the f64 one.
 pub fn define(img: &mut image.Image) -> Result<(u32, u32), cg.Fault> {
-    return Result.Err(cg.not_built("softfma.define"));
+    let c32 = stubs.finish(emit(F32)?)?;
+    let s32 = stubs.func(img, mem.str_bytes("__stave_fma32"), &c32)?;
+    let c64 = stubs.finish(emit(F64)?)?;
+    let s64 = stubs.func(img, mem.str_bytes("__stave_fma64"), &c64)?;
+    return Result.Ok((s32, s64));
+}
+
+fn x(n: u8) -> asm.Xmm {
+    return asm.Xmm.of_low(n);
+}
+
+fn r(g: asm.Gpr) -> asm.Rm {
+    return asm.Rm.R(g);
+}
+
+fn xr(n: u8) -> asm.XRm {
+    return asm.XRm.X(x(n));
+}
+
+// Splits the finite nonzero f64 bits in `bits` into the mantissa with its leading bit at bit 52
+// (left in `bits`) and the exponent `e` with value = mantissa * 2^(e - 1075). `one` holds 2^52.
+// Clobbers `rcx`.
+fn decompose(a: &mut asm.Asm, bits: asm.Gpr, e: asm.Gpr, one: asm.Gpr) -> Result<(), cg.Fault> {
+    let normal = a.new_label();
+    let done = a.new_label();
+    a.mov_rr(Q, e, bits);
+    cg.ck(a.shift_ri(inst.ShiftOp.Shr, Q, r(e), 52))?;
+    cg.ck(a.alu_ri(inst.AluOp.And, D, e, 0x7ff))?;
+    cg.ck(a.shift_ri(inst.ShiftOp.Shl, Q, r(bits), 12))?;
+    cg.ck(a.shift_ri(inst.ShiftOp.Shr, Q, r(bits), 12))?;
+    a.test_rr(D, e, e);
+    cg.ck(a.jcc(asm.Cond.Ne, normal))?;
+    // subnormal: the top bit p moves to bit 52, the exponent is 1 - (52 - p)
+    cg.ck(a.bsr(Q, RCX, r(bits)))?;
+    cg.ck(a.lea(Q, e, asm.Mem.base(RCX, -51)))?;
+    cg.ck(a.unary(inst.UnaryOp.Neg, D, r(RCX)))?;
+    cg.ck(a.alu_ri(inst.AluOp.Add, D, RCX, 52))?;
+    cg.ck(a.shift_cl(inst.ShiftOp.Shl, Q, r(bits)))?;
+    cg.ck(a.jmp(done))?;
+    cg.ck(a.bind(normal))?;
+    a.alu_rr(inst.AluOp.Or, Q, bits, one);
+    cg.ck(a.bind(done))?;
+    return Result.Ok(());
+}
+
+// `g = (g != 0) as u64`.
+fn nonzero(a: &mut asm.Asm, g: asm.Gpr) -> Result<(), cg.Fault> {
+    a.test_rr(Q, g, g);
+    a.setcc(asm.Cond.Ne, g);
+    return cg.ck(a.movzx(D, g, asm.Size.B, r(g)));
+}
+
+fn emit(f: Format) -> Result<asm.Asm, cg.Fault> {
+    let mut a = asm.Asm.new();
+    let single = f.single;
+    let special = a.new_label();
+    let cspecial = a.new_label();
+    let czero = a.new_label();
+    // Operand classes from the raw bits: `bits << 1` is at least `top` for a NaN or infinity.
+    let s = if single then D else Q;
+    let top: i64 = if single then -16777216 else -(1i64 << 53);
+    cg.ck(a.mov_gx(s, RAX, x(0)))?;
+    cg.ck(a.mov_gx(s, RSI, x(1)))?;
+    cg.ck(a.mov_gx(s, RDI, x(2)))?;
+    cg.ck(a.mov_ri(s, R11, top))?;
+    let regs = [RAX, RSI, RDI];
+    let naninf = [special, special, cspecial];
+    let zero = [special, special, czero];
+    for k in 0..3usize {
+        cg.ck(a.lea(s, R8, asm.Mem.index(regs[k], regs[k], asm.Scale.S1, 0)))?;
+        a.alu_rr(inst.AluOp.Cmp, s, R8, R11);
+        cg.ck(a.jcc(asm.Cond.Ae, naninf[k]))?;
+        a.test_rr(s, R8, R8);
+        cg.ck(a.jcc(asm.Cond.E, zero[k]))?;
+    }
+    if single {
+        for n in 0..3u8 {
+            cg.ck(a.cvts2s(inst.Prec.F32, x(n), xr(n)))?;
+        }
+        cg.ck(a.mov_gx(Q, RAX, x(0)))?;
+        cg.ck(a.mov_gx(Q, RSI, x(1)))?;
+        cg.ck(a.mov_gx(Q, RDI, x(2)))?;
+    }
+    // Mantissas ma (rax), mb (rsi), mc (rdi); exponents ea + eb (r9), ec (r11).
+    cg.ck(a.mov_ri(Q, R8, 1i64 << 52))?;
+    decompose(&mut a, RAX, R9, R8)?;
+    decompose(&mut a, RSI, R10, R8)?;
+    a.alu_rr(inst.AluOp.Add, Q, R9, R10);
+    decompose(&mut a, RDI, R11, R8)?;
+    // P = ma * mb << 20 in rdx:rax, in [2^124, 2^126), value P * 2^(ea + eb - 2170).
+    cg.ck(a.unary(inst.UnaryOp.Mul, Q, r(RSI)))?;
+    a.mov_rr(Q, RCX, RAX);
+    cg.ck(a.shift_ri(inst.ShiftOp.Shr, Q, r(RCX), 44))?;
+    cg.ck(a.shift_ri(inst.ShiftOp.Shl, Q, r(RDX), 20))?;
+    a.alu_rr(inst.AluOp.Or, Q, RDX, RCX);
+    cg.ck(a.shift_ri(inst.ShiftOp.Shl, Q, r(RAX), 20))?;
+    // C = mc << 73 in r8:rsi, in [2^125, 2^126), value C * 2^(ec - 1148).
+    a.mov_rr(Q, R8, RDI);
+    cg.ck(a.shift_ri(inst.ShiftOp.Shl, Q, r(R8), 9))?;
+    a.alu_rr(inst.AluOp.Xor, D, RSI, RSI);
+    // d = exponent of P - exponent of C. The operand with the larger exponent stays in rdx:rax
+    // (X), the other goes to r8:rsi (Y) and is shifted right by |d| into X's scale. r9 = the
+    // exponent of X's unit, edi = 1 when X is C.
+    let cbig = a.new_label();
+    let shift = a.new_label();
+    a.mov_rr(Q, R10, R9);
+    a.alu_rr(inst.AluOp.Sub, Q, R10, R11);
+    cg.ck(a.alu_ri(inst.AluOp.Sub, Q, R10, 1022))?;
+    cg.ck(a.jcc(asm.Cond.S, cbig))?;
+    cg.ck(a.lea(Q, R9, asm.Mem.base(R9, -2170)))?;
+    a.alu_rr(inst.AluOp.Xor, D, RDI, RDI);
+    a.mov_rr(Q, RCX, R10);
+    cg.ck(a.jmp(shift))?;
+    cg.ck(a.bind(cbig))?;
+    cg.ck(a.lea(Q, R9, asm.Mem.base(R11, -1148)))?;
+    cg.ck(a.mov_ri(D, RDI, 1))?;
+    a.mov_rr(Q, RCX, R10);
+    cg.ck(a.unary(inst.UnaryOp.Neg, Q, r(RCX)))?;
+    a.mov_rr(Q, R11, RDX);
+    a.mov_rr(Q, RDX, R8);
+    a.mov_rr(Q, R8, R11);
+    a.mov_rr(Q, R11, RAX);
+    a.mov_rr(Q, RAX, RSI);
+    a.mov_rr(Q, RSI, R11);
+    cg.ck(a.bind(shift))?;
+    // Y >>= rcx; a lost nonzero bit sets bit 0 (sticky).
+    let mid = a.new_label();
+    let all = a.new_label();
+    let shifted = a.new_label();
+    a.test_rr(Q, RCX, RCX);
+    cg.ck(a.jcc(asm.Cond.E, shifted))?;
+    cg.ck(a.alu_ri(inst.AluOp.Cmp, Q, RCX, 128))?;
+    cg.ck(a.jcc(asm.Cond.Ae, all))?;
+    cg.ck(a.alu_ri(inst.AluOp.Cmp, Q, RCX, 64))?;
+    cg.ck(a.jcc(asm.Cond.Ae, mid))?;
+    a.mov_rr(Q, R10, RSI);
+    a.mov_rr(Q, R11, R8);
+    cg.ck(a.shift_cl(inst.ShiftOp.Shr, Q, r(RSI)))?;
+    cg.ck(a.shift_cl(inst.ShiftOp.Shr, Q, r(R8)))?;
+    cg.ck(a.unary(inst.UnaryOp.Neg, D, r(RCX)))?;
+    cg.ck(a.alu_ri(inst.AluOp.Add, D, RCX, 64))?;
+    cg.ck(a.shift_cl(inst.ShiftOp.Shl, Q, r(R11)))?;
+    a.alu_rr(inst.AluOp.Or, Q, RSI, R11);
+    cg.ck(a.shift_cl(inst.ShiftOp.Shl, Q, r(R10)))?;
+    nonzero(&mut a, R10)?;
+    a.alu_rr(inst.AluOp.Or, Q, RSI, R10);
+    cg.ck(a.jmp(shifted))?;
+    cg.ck(a.bind(mid))?;
+    a.mov_rr(Q, R10, RSI);
+    a.mov_rr(Q, R11, R8);
+    a.mov_rr(Q, RSI, R8);
+    cg.ck(a.alu_ri(inst.AluOp.Sub, D, RCX, 64))?;
+    cg.ck(a.shift_cl(inst.ShiftOp.Shr, Q, r(RSI)))?;
+    a.mov_rr(Q, R8, RSI);
+    cg.ck(a.shift_cl(inst.ShiftOp.Shl, Q, r(R8)))?;
+    a.alu_rr(inst.AluOp.Xor, Q, R11, R8);
+    a.alu_rr(inst.AluOp.Or, Q, R10, R11);
+    a.alu_rr(inst.AluOp.Xor, D, R8, R8);
+    nonzero(&mut a, R10)?;
+    a.alu_rr(inst.AluOp.Or, Q, RSI, R10);
+    cg.ck(a.jmp(shifted))?;
+    cg.ck(a.bind(all))?;
+    a.alu_rr(inst.AluOp.Xor, D, R8, R8);
+    cg.ck(a.mov_ri(D, RSI, 1))?;
+    cg.ck(a.bind(shifted))?;
+    // Signs (bit 63): r10 = X's, r11 = Y's.
+    let ordered = a.new_label();
+    let sub = a.new_label();
+    let signed = a.new_label();
+    let zero_sum = a.new_label();
+    cg.ck(a.mov_gx(Q, R10, x(0)))?;
+    cg.ck(a.mov_gx(Q, R11, x(1)))?;
+    a.alu_rr(inst.AluOp.Xor, Q, R10, R11);
+    cg.ck(a.mov_gx(Q, R11, x(2)))?;
+    a.test_rr(D, RDI, RDI);
+    cg.ck(a.jcc(asm.Cond.E, ordered))?;
+    a.mov_rr(Q, RCX, R10);
+    a.mov_rr(Q, R10, R11);
+    a.mov_rr(Q, R11, RCX);
+    cg.ck(a.bind(ordered))?;
+    a.mov_rr(Q, RCX, R10);
+    a.alu_rr(inst.AluOp.Xor, Q, RCX, R11);
+    cg.ck(a.jcc(asm.Cond.S, sub))?;
+    a.alu_rr(inst.AluOp.Add, Q, RAX, RSI);
+    a.alu_rr(inst.AluOp.Adc, Q, RDX, R8);
+    cg.ck(a.jmp(signed))?;
+    cg.ck(a.bind(sub))?;
+    a.alu_rr(inst.AluOp.Sub, Q, RAX, RSI);
+    a.alu_rr(inst.AluOp.Sbb, Q, RDX, R8);
+    cg.ck(a.jcc(asm.COND_NC, signed))?;
+    // Y was larger: the sum is -(X - Y) with Y's sign
+    cg.ck(a.unary(inst.UnaryOp.Not, Q, r(RDX)))?;
+    cg.ck(a.unary(inst.UnaryOp.Neg, Q, r(RAX)))?;
+    cg.ck(a.alu_ri(inst.AluOp.Sbb, Q, RDX, -1))?;
+    a.mov_rr(Q, R10, R11);
+    cg.ck(a.bind(signed))?;
+    a.mov_rr(Q, RCX, RAX);
+    a.alu_rr(inst.AluOp.Or, Q, RCX, RDX);
+    cg.ck(a.jcc(asm.Cond.E, zero_sum))?;
+    // Normalize: leading bit of rdx:rax to bit 127.
+    let high = a.new_label();
+    let norm = a.new_label();
+    a.test_rr(Q, RDX, RDX);
+    cg.ck(a.jcc(asm.Cond.Ne, high))?;
+    a.mov_rr(Q, RDX, RAX);
+    a.alu_rr(inst.AluOp.Xor, D, RAX, RAX);
+    cg.ck(a.alu_ri(inst.AluOp.Sub, Q, R9, 64))?;
+    cg.ck(a.bind(high))?;
+    cg.ck(a.bsr(Q, RCX, r(RDX)))?;
+    cg.ck(a.alu_ri(inst.AluOp.Xor, D, RCX, 63))?;
+    a.alu_rr(inst.AluOp.Sub, Q, R9, RCX);
+    a.test_rr(D, RCX, RCX);
+    cg.ck(a.jcc(asm.Cond.E, norm))?;
+    a.mov_rr(Q, R8, RAX);
+    cg.ck(a.shift_cl(inst.ShiftOp.Shl, Q, r(RDX)))?;
+    cg.ck(a.shift_cl(inst.ShiftOp.Shl, Q, r(RAX)))?;
+    cg.ck(a.unary(inst.UnaryOp.Neg, D, r(RCX)))?;
+    cg.ck(a.alu_ri(inst.AluOp.Add, D, RCX, 64))?;
+    cg.ck(a.shift_cl(inst.ShiftOp.Shr, Q, r(R8)))?;
+    a.alu_rr(inst.AluOp.Or, Q, RDX, R8);
+    cg.ck(a.bind(norm))?;
+    // The sum is rdx:rax * 2^r9 with bit 127 set. Its exponent field E: the mantissa is the top
+    // `mant + 1` bits, so E - (bias + mant) = r9 + 127 - mant.
+    let mant = f.mant as i64;
+    let bias = f.emax / 2;
+    let inf = a.new_label();
+    let tiny = a.new_label();
+    let normal = a.new_label();
+    let up = a.new_label();
+    let rounded = a.new_label();
+    let sign = a.new_label();
+    cg.ck(a.alu_ri(inst.AluOp.Add, Q, R9, 127 + bias))?;
+    cg.ck(a.alu_ri(inst.AluOp.Cmp, Q, R9, f.emax))?;
+    cg.ck(a.jcc(asm.Cond.Ge, inf))?;
+    // rcx = how far the mantissa's last bit is above bit 64; r8 = the result bits without it.
+    cg.ck(a.mov_ri(D, RCX, 63 - mant))?;
+    cg.ck(a.lea(Q, R8, asm.Mem.base(R9, -1)))?;
+    cg.ck(a.shift_ri(inst.ShiftOp.Shl, Q, r(R8), f.mant))?;
+    a.test_rr(Q, R9, R9);
+    cg.ck(a.jcc(asm.Cond.G, normal))?;
+    // subnormal: 1 - E more bits are dropped and the exponent field is 0
+    cg.ck(a.mov_ri(D, R8, 1))?;
+    a.alu_rr(inst.AluOp.Sub, Q, R8, R9);
+    a.alu_rr(inst.AluOp.Add, Q, RCX, R8);
+    a.alu_rr(inst.AluOp.Xor, D, R8, R8);
+    cg.ck(a.alu_ri(inst.AluOp.Cmp, Q, RCX, 65))?;
+    cg.ck(a.jcc(asm.Cond.Ae, tiny))?;
+    cg.ck(a.bind(normal))?;
+    // rsi = mantissa and round bit, rdi != 0 iff a lower bit is set
+    cg.ck(a.alu_ri(inst.AluOp.Sub, D, RCX, 1))?;
+    a.mov_rr(Q, RSI, RDX);
+    cg.ck(a.shift_cl(inst.ShiftOp.Shr, Q, r(RSI)))?;
+    a.mov_rr(Q, RDI, RSI);
+    cg.ck(a.shift_cl(inst.ShiftOp.Shl, Q, r(RDI)))?;
+    a.alu_rr(inst.AluOp.Xor, Q, RDI, RDX);
+    a.alu_rr(inst.AluOp.Or, Q, RDI, RAX);
+    a.mov_rr(Q, RAX, RSI);
+    cg.ck(a.shift_ri(inst.ShiftOp.Shr, Q, r(RAX), 1))?;
+    cg.ck(a.test_ri(D, r(RSI), 1))?;
+    cg.ck(a.jcc(asm.Cond.E, rounded))?;
+    a.test_rr(Q, RDI, RDI);
+    cg.ck(a.jcc(asm.Cond.Ne, up))?;
+    cg.ck(a.test_ri(D, r(RAX), 1))?;
+    cg.ck(a.jcc(asm.Cond.E, rounded))?;
+    cg.ck(a.bind(up))?;
+    cg.ck(a.alu_ri(inst.AluOp.Add, Q, RAX, 1))?;
+    cg.ck(a.bind(rounded))?;
+    // the mantissa's leading bit carries into the exponent field (and a round-up carry too)
+    a.alu_rr(inst.AluOp.Add, Q, RAX, R8);
+    cg.ck(a.jmp(sign))?;
+    cg.ck(a.bind(inf))?;
+    cg.ck(a.mov_ri(Q, RAX, f.emax << (f.mant as i64)))?;
+    cg.ck(a.jmp(sign))?;
+    cg.ck(a.bind(tiny))?;
+    a.alu_rr(inst.AluOp.Xor, D, RAX, RAX);
+    cg.ck(a.bind(sign))?;
+    cg.ck(a.shift_ri(inst.ShiftOp.Shr, Q, r(R10), 63))?;
+    cg.ck(a.shift_ri(inst.ShiftOp.Shl, Q, r(R10), if single then 31u8 else 63u8))?;
+    a.alu_rr(inst.AluOp.Or, Q, RAX, R10);
+    cg.ck(a.mov_xg(if single then D else Q, x(0), RAX))?;
+    a.ret();
+    cg.ck(a.bind(zero_sum))?;
+    cg.ck(a.logic_p(inst.PLogic.Xor, f.prec, x(0), xr(0)))?;
+    a.ret();
+    cg.ck(a.bind(special))?;
+    cg.ck(a.sse(inst.SseOp.Mul, f.prec, x(0), xr(1)))?;
+    cg.ck(a.sse(inst.SseOp.Add, f.prec, x(0), xr(2)))?;
+    a.ret();
+    cg.ck(a.bind(cspecial))?;
+    cg.ck(a.sse(inst.SseOp.Add, f.prec, x(2), xr(2)))?;
+    a.movaps(x(0), x(2));
+    a.ret();
+    cg.ck(a.bind(czero))?;
+    cg.ck(a.sse(inst.SseOp.Mul, f.prec, x(0), xr(1)))?;
+    a.ret();
+    return Result.Ok(a);
 }

@@ -2,10 +2,19 @@
 // `__stave_signal`, `__stave_thread_start`, the trap fallback `__stave_panic_fallback` of a
 // module without `runtime.panic.trap`, the tables `__stave_site_table` and `__stave_pc_table`,
 // and the statics. Each fn declares and defines its symbol in the image and returns its id.
+//
+// The image refuses a definition with a code (`image.DEF_*`); here that is a fault of kind
+// `FK_OBJ`, whose message is the ELF writer's text.
+import asm;
 import cg;
+import inst;
 import be.layout;
+import be.link;
+import ir.bytes;
 import ir.model;
+import ir.types;
 import obj.image;
+import std.mem;
 import std.vec;
 
 pub const MAIN: &str = "__stave_main";
@@ -15,37 +24,377 @@ pub const SITE_TABLE: &str = "__stave_site_table";
 pub const PC_TABLE: &str = "__stave_pc_table";
 pub const FALLBACK: &str = "__stave_panic_fallback";
 
+// A fault of the image (stage0 `ObjError`): printed as `ELF writer: MSG`.
+pub const FK_OBJ: u8 = 4;
+
+// The report names of the panic kinds, in `cg.PK_*` order.
+const KIND_NAMES: &str = "Bounds Overflow DivByZero Assert OutOfMemory StackOverflow Unwrap UnsupportedCpu Deadlock Contract";
+const N_KINDS: usize = 10;
+
+pub fn obj_fault(msg: &vec.Vec<u8>) -> cg.Fault {
+    let mut b = vec.Vec::<u8>.new();
+    b.extend_from_slice(msg.as_slice());
+    return cg.Fault.{ kind: FK_OBJ, msg: b };
+}
+
+// The answer of a definition of symbol `id`.
+pub fn defined(img: &image.Image, r: u8, id: u32) -> Result<(), cg.Fault> {
+    if r == image.DEF_OK { return Result.Ok(()); }
+    let mut msg = vec.Vec::<u8>.new();
+    if r == image.DEF_TWICE {
+        bytes.push_str(&mut msg, "symbol `");
+        msg.extend_from_slice(img.name(id as usize));
+        bytes.push_str(&mut msg, "` defined twice");
+    } else if r == image.DEF_ALIGN {
+        bytes.push_str(&mut msg, "invalid option: alignment must be a power of two");
+    } else {
+        bytes.push_str(&mut msg, "unknown symbol id ");
+        bytes.push_u32(&mut msg, id);
+    }
+    return Result.Err(obj_fault(&msg));
+}
+
+// Defines symbol `id` as the fn `code`: its bytes, relocations, and line rows, in order.
+pub fn define_code(img: &mut image.Image, id: u32, code: &asm.FuncCode) -> Result<(), cg.Fault> {
+    let r = img.define_func(id, code.code.as_slice());
+    defined(img, r, id)?;
+    let rs = code.relocs.as_slice();
+    for i in 0..rs.len() {
+        let k = match rs[i].kind {
+            asm.RelocKind.X86Pc32 => image.R_X86_PC32,
+            asm.RelocKind.Abs64 => image.R_ABS64,
+        };
+        let _ = img.add_reloc(rs[i].offset, k, rs[i].sym, rs[i].addend);
+    }
+    let ls = code.lines.as_slice();
+    for i in 0..ls.len() {
+        let _ = img.add_row(ls[i].offset, ls[i].file, ls[i].line, ls[i].column);
+    }
+    return Result.Ok(());
+}
+
+// Declares `name` and defines it as the fn `code`.
+pub fn func(img: &mut image.Image, name: &[u8], code: &asm.FuncCode) -> Result<u32, cg.Fault> {
+    let id = img.declare(name);
+    define_code(img, id, code)?;
+    return Result.Ok(id);
+}
+
+// Declares `name` and defines it as read-only data `b` with alignment `al`, no relocation yet.
+pub fn rodata(img: &mut image.Image, name: &[u8], b: &[u8], al: u32) -> Result<u32, cg.Fault> {
+    let id = img.declare(name);
+    let r = img.define_rodata(id, b, al);
+    defined(img, r, id)?;
+    return Result.Ok(id);
+}
+
+// The finished code of `a`.
+pub fn finish(a: asm.Asm) -> Result<asm.FuncCode, cg.Fault> {
+    match a.finish() {
+        Result.Ok(c) => { return Result.Ok(c); }
+        Result.Err(e) => {
+            let mut msg = vec.Vec::<u8>.new();
+            asm.push_error(&mut msg, &e);
+            return Result.Err(cg.Fault.{ kind: cg.FK_ENCODE, msg: msg });
+        }
+    }
+}
+
+fn push64(b: &mut vec.Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        b.push((v >> (8 * i)) as% u8);
+    }
+}
+
+fn push32(b: &mut vec.Vec<u8>, v: u32) {
+    for i in 0..4u32 {
+        b.push((v >> (8 * i)) as% u8);
+    }
+}
+
 // `__stave_main(arg: usize) -> usize` (C ABI): calls `main` (fn `f`, symbol `sym`) and returns
 // its status sign-extended, 0 for a unit `main`.
 pub fn stave_main(m: &model.Module, img: &mut image.Image, f: u32, sym: u32) -> Result<u32, cg.Fault> {
-    return Result.Err(cg.not_built("stubs.stave_main"));
+    if (f as usize) >= m.fns() { return Result.Err(cg.bad("main out of range")); }
+    if sym == cg.NONE { return Result.Err(cg.bad("main has no symbol")); }
+    if m.fn_params.row_len(f as usize) != 0 { return Result.Err(cg.unsup("`main` with parameters")); }
+    let ret = m.fn_ret.as_slice()[f as usize];
+    let mut unit = true;
+    if ret != cg.NONE {
+        let tag = m.types.tag_of(ret);
+        if tag == types.TK_TUPLE && m.types.x(ret).len() == 0 {
+            unit = true;
+        } else if tag == types.TK_INT {
+            unit = false;
+        } else {
+            return Result.Err(cg.unsup("`main` must return unit or an integer"));
+        }
+    }
+    let mut a = asm.Asm.new();
+    a.push(asm.RBP);
+    a.mov_rr(asm.Size.Q, asm.RBP, asm.RSP);
+    a.call_sym(sym);
+    if unit { a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RAX, asm.RAX); }
+    a.pop(asm.RBP);
+    a.ret();
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(MAIN), &code);
 }
 
 // A C-ABI stub `name` that tail-jumps to the Stave fn `target` with the same register
 // arguments (`zext_edi`: first zero-extend the C `int` in `edi`).
 pub fn tail_stub(img: &mut image.Image, name: &str, target: u32, zext_edi: bool) -> Result<u32, cg.Fault> {
-    return Result.Err(cg.not_built("stubs.tail_stub"));
+    let mut a = asm.Asm.new();
+    if zext_edi { a.mov_rr(asm.Size.D, asm.RDI, asm.RDI); }
+    a.jmp_sym(target);
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(name), &code);
 }
 
-// `__stave_panic_fallback`: writes `panic: <Kind>` to fd 2 and exits 101.
+// `__stave_panic_fallback`: writes `panic: <Kind>` to fd 2 and exits 101. Its table
+// `__stave_panic_names` has one 32-byte row per kind and one for an unknown kind: the line,
+// zero padded to 31 bytes, then its length.
 pub fn panic_fallback(img: &mut image.Image) -> Result<u32, cg.Fault> {
-    return Result.Err(cg.not_built("stubs.panic_fallback"));
+    let mut table = vec.Vec::<u8>.with_capacity(32 * (N_KINDS + 1));
+    let names = mem.str_bytes(KIND_NAMES);
+    let mut at: usize = 0;
+    for k in 0..N_KINDS + 1 {
+        let mut stop = at;
+        while stop < names.len() && names[stop] != 32 {
+            stop = stop + 1;
+        }
+        let n = if k < N_KINDS then &names[at..stop] else mem.str_bytes("Unknown");
+        let row = table.len();
+        bytes.push_str(&mut table, "panic: ");
+        table.extend_from_slice(n);
+        table.push(10);
+        while table.len() < row + 31 {
+            table.push(0);
+        }
+        table.push((n.len() + 8) as% u8);
+        at = stop + 1;
+    }
+    let t = rodata(img, mem.str_bytes("__stave_panic_names"), table.as_slice(), 32)?;
+    let mut a = asm.Asm.new();
+    let known = a.new_label();
+    cg.ck(a.alu_ri(inst.AluOp.Cmp, asm.Size.D, asm.RDI, N_KINDS as% i64))?;
+    cg.ck(a.jcc(asm.Cond.B, known))?;
+    cg.ck(a.mov_ri(asm.Size.D, asm.RDI, N_KINDS as% i64))?;
+    cg.ck(a.bind(known))?;
+    a.mov_rr(asm.Size.D, asm.RAX, asm.RDI);
+    cg.ck(a.shift_ri(inst.ShiftOp.Shl, asm.Size.D, asm.Rm.R(asm.RAX), 5))?;
+    cg.ck(a.lea(asm.Size.Q, asm.RSI, asm.Mem.rip_sym(t, 0)))?;
+    a.alu_rr(inst.AluOp.Add, asm.Size.Q, asm.RSI, asm.RAX);
+    cg.ck(a.movzx(asm.Size.D, asm.RDX, asm.Size.B, asm.Rm.M(asm.Mem.base(asm.RSI, 31))))?;
+    cg.ck(a.mov_ri(asm.Size.D, asm.RDI, 2))?;
+    cg.ck(a.mov_ri(asm.Size.D, asm.RAX, 1))?;
+    a.syscall();
+    cg.ck(a.mov_ri(asm.Size.D, asm.RDI, 101))?;
+    cg.ck(a.mov_ri(asm.Size.D, asm.RAX, 231))?;
+    a.syscall();
+    a.ud2();
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(FALLBACK), &code);
+}
+
+// Appends the site-table text of file path `p`: the path as its line-table directory and name
+// give it back (`dir/name`, only `name` for the directory `.` or an empty one).
+pub fn push_file_path(out: &mut vec.Vec<u8>, p: &[u8]) {
+    let k = link.split_file(p);
+    if k == 0 {
+        out.extend_from_slice(p);
+        return;
+    }
+    let dir = &p[0..k - 1];
+    if dir.len() != 0 && !dir.eq(mem.str_bytes(".")) {
+        out.extend_from_slice(dir);
+        out.push(47);
+    }
+    out.extend_from_slice(&p[k..p.len()]);
 }
 
 // `__stave_site_table` from the site rows of `m`; `file_of`: per site row its index in the
-// file list (first-use order of the site files).
+// file list (first-use order of the site files). `u64 count`, then 32-byte rows `{file u64,
+// file_len u32, line u32, fn u64, fn_len u32, col u32}`; the file and fn path words are `abs64`
+// relocations to the strings `__stave_file.K` and `__stave_fnpath.K` (an empty fn path: none,
+// 0). The fn path strings are numbered in first-use order.
 pub fn site_table(m: &model.Module, file_of: &[u32], img: &mut image.Image) -> Result<u32, cg.Fault> {
-    return Result.Err(cg.not_built("stubs.site_table"));
+    let n = file_of.len();
+    let mut nfiles: usize = 0;
+    for r in 0..n {
+        if (file_of[r] as usize) + 1 > nfiles { nfiles = (file_of[r] as usize) + 1; }
+    }
+    let mut file_sym = vec.Vec::<u32>.with_capacity(nfiles);
+    let mut file_len = vec.Vec::<u32>.with_capacity(nfiles);
+    let mut p = vec.Vec::<u8>.new();
+    let mut name = vec.Vec::<u8>.new();
+    for r in 0..n {
+        if (file_of[r] as usize) != file_sym.len() { continue; }
+        p.clear();
+        push_file_path(&mut p, m.site_file.row(r));
+        name.clear();
+        bytes.push_str(&mut name, "__stave_file.");
+        bytes.push_u64(&mut name, file_sym.len() as u64);
+        let s = rodata(img, name.as_slice(), p.as_slice(), 1)?;
+        file_sym.push(s);
+        file_len.push(p.len() as% u32);
+    }
+    let mut ids = vec.Vec::<u32>.with_capacity(n);
+    for r in 0..n {
+        ids.push(r as% u32);
+    }
+    let first = link.first_equal(&m.site_fn, ids.as_slice());
+    let mut fn_sym = vec.Vec::<u32>.with_capacity(n);
+    let mut nfn: u64 = 0;
+    let mut b = vec.Vec::<u8>.with_capacity(8 + 32 * n);
+    let mut rel_off = vec.Vec::<u32>.new();
+    let mut rel_sym = vec.Vec::<u32>.new();
+    push64(&mut b, n as u64);
+    for r in 0..n {
+        let at = b.len() as% u32;
+        let mut fs = cg.NONE;
+        let mut fl: u32 = 0;
+        let fi = file_of[r] as usize;
+        if fi < file_sym.len() {
+            fs = file_sym.as_slice()[fi];
+            fl = file_len.as_slice()[fi];
+        }
+        let path = m.site_fn.row(r);
+        let mut ps = cg.NONE;
+        if path.len() != 0 {
+            let j = first.as_slice()[r] as usize;
+            if j == r {
+                name.clear();
+                bytes.push_str(&mut name, "__stave_fnpath.");
+                bytes.push_u64(&mut name, nfn);
+                nfn = nfn + 1;
+                ps = rodata(img, name.as_slice(), path, 1)?;
+            } else {
+                ps = fn_sym.as_slice()[j];
+            }
+        }
+        fn_sym.push(ps);
+        push64(&mut b, 0);
+        push32(&mut b, fl);
+        push32(&mut b, m.site_line.as_slice()[r]);
+        push64(&mut b, 0);
+        push32(&mut b, if ps == cg.NONE then 0u32 else path.len() as% u32);
+        push32(&mut b, m.site_col.as_slice()[r]);
+        if fs != cg.NONE {
+            rel_off.push(at);
+            rel_sym.push(fs);
+        }
+        if ps != cg.NONE {
+            rel_off.push(at + 16);
+            rel_sym.push(ps);
+        }
+    }
+    let id = rodata(img, mem.str_bytes(SITE_TABLE), b.as_slice(), 8)?;
+    for k in 0..rel_off.len() {
+        let _ = img.add_reloc(rel_off.as_slice()[k], image.R_ABS64, rel_sym.as_slice()[k], 0);
+    }
+    return Result.Ok(id);
+}
+
+// The size and alignment of type t, or its layout error (`layout.E_*`). The one place this
+// file reads the layouts.
+fn sized(l: &layout.Layouts, t: u32) -> Result<(u64, u64), u8> {
+    let e = l.err(t);
+    if e != layout.E_OK { return Result.Err(e); }
+    return Result.Ok((l.size(t), l.alignment(t)));
 }
 
 // The statics of `m`: `.bss` when zero-initialized with no address word, else `.data`; an
 // address word is a relocation to a string (`str_sym`) or a static. Returns the symbol of each.
+// Every symbol is declared first: an address word may name a later static. At least one byte
+// each, so distinct statics have distinct addresses.
 pub fn statics(m: &model.Module, l: &layout.Layouts, str_sym: &[u32], img: &mut image.Image) -> Result<vec.Vec<u32>, cg.Fault> {
-    return Result.Err(cg.not_built("stubs.statics"));
+    let ns = m.st_ty.len();
+    let mut out = vec.Vec::<u32>.with_capacity(ns);
+    let mut name = vec.Vec::<u8>.new();
+    for i in 0..ns {
+        let taken = img.lookup(m.st_path.row(i)) != image.NONE;
+        name.clear();
+        link.static_symbol(m, i, taken, &mut name);
+        out.push(img.declare(name.as_slice()));
+    }
+    for i in 0..ns {
+        let sym = out.as_slice()[i];
+        let mut size: u64 = 0;
+        let mut al: u64 = 0;
+        match sized(l, m.st_ty.as_slice()[i]) {
+            Result.Ok(sa) => {
+                size = sa.0;
+                al = sa.1;
+            }
+            Result.Err(e) => {
+                let mut msg = vec.Vec::<u8>.new();
+                bytes.push_str(&mut msg, "static `");
+                msg.extend_from_slice(m.st_path.row(i));
+                bytes.push_str(&mut msg, "`: ");
+                bytes.push_str(&mut msg, layout.error_msg(e));
+                return Result.Err(cg.Fault.{ kind: cg.FK_UNSUPPORTED, msg: msg });
+            }
+        }
+        if al == 0 { al = 1; }
+        if al > 0xffff_ffff { return Result.Err(cg.unsup("static alignment")); }
+        let n = if size == 0 then 1u64 else size;
+        let mut b = vec.Vec::<u8>.with_capacity(n as usize);
+        for k in 0..n {
+            b.push(0);
+        }
+        let dl = m.st_data_lo.as_slice()[i] as usize;
+        for r in dl..dl + (m.st_data_n.as_slice()[i] as usize) {
+            let at = m.data_off.as_slice()[r] as usize;
+            let d = m.data_bytes.row(r);
+            for k in 0..d.len() {
+                if at + k < b.len() { b.as_mut_slice()[at + k] = d[k]; }
+            }
+        }
+        let nref = m.st_ref_n.as_slice()[i] as usize;
+        let mut zero = true;
+        for k in 0..b.len() {
+            if b.as_slice()[k] != 0 { zero = false; }
+        }
+        if nref == 0 && zero {
+            let r = img.define_bss(sym, n, al as% u32);
+            defined(img, r, sym)?;
+            continue;
+        }
+        let rl = m.st_ref_lo.as_slice()[i] as usize;
+        let mut tgt = vec.Vec::<u32>.with_capacity(nref);
+        for r in rl..rl + nref {
+            let to = m.ref_to.as_slice()[r] as usize;
+            let s = if m.ref_kind.as_slice()[r] == model.REF_STR then (if to < str_sym.len() then str_sym[to] else cg.NONE) else (if to < ns then out.as_slice()[to] else cg.NONE);
+            if s == cg.NONE { return Result.Err(cg.bad("static address word target")); }
+            tgt.push(s);
+        }
+        let r = img.define_data(sym, b.as_slice(), al as% u32);
+        defined(img, r, sym)?;
+        for k in 0..nref {
+            let row = rl + k;
+            let _ = img.add_reloc(m.ref_off.as_slice()[row], image.R_ABS64, tgt.as_slice()[k], m.ref_add.as_slice()[row] as i64);
+        }
+    }
+    return Result.Ok(out);
 }
 
 // Defines `__stave_pc_table` (symbol `id`): one row per fn in address order, its body's address
-// and the site of its name token.
+// and the site of its name token. `u64 count`, then 16-byte rows `{pc_lo u64, site u32, pad
+// u32}`; each `pc_lo` is an `abs64_body` relocation (the fn's body, never its jump-table stub).
 pub fn pc_table(img: &mut image.Image, id: u32, row_sym: &[u32], row_site: &[u32]) -> Result<(), cg.Fault> {
-    return Result.Err(cg.not_built("stubs.pc_table"));
+    let n = row_sym.len();
+    let mut b = vec.Vec::<u8>.with_capacity(8 + 16 * n);
+    push64(&mut b, n as u64);
+    for k in 0..n {
+        push64(&mut b, 0);
+        push32(&mut b, row_site[k]);
+        push32(&mut b, 0);
+    }
+    let r = img.define_rodata(id, b.as_slice(), 8);
+    defined(img, r, id)?;
+    for k in 0..n {
+        let _ = img.add_reloc((8 + 16 * k) as% u32, image.R_ABS64_BODY, row_sym[k], 0);
+    }
+    return Result.Ok(());
 }
