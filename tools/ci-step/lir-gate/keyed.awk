@@ -21,7 +21,8 @@
 # - stage1's fn keys are in stage0's order;
 # - stage1's strings, decls, and shapes are among stage0's; a static of stage1 has stage0's type,
 #   and with a value stage0's image; `main` and `cell`, when stage1 has them, are stage0's;
-# - a REASON listed in `forms` (the reasons whose forms are done) is a failure;
+# - a REASON listed in `forms` (the reasons whose forms are done: the forms-<part>.txt lists) is
+#   a failure;
 # - stage1's `run ? ..` and `job .. ? ..` lines are counted by reason.
 # Written: `cnt`: `FNS MATCHED UNKNOWN` (stage0's fns; those of them stage1 has with an equal
 # body; stage1's `?` fns and jobs); `reasons`: one line `REASON [WORD]` per `?` fn or job, and
