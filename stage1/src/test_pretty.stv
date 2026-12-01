@@ -1,0 +1,130 @@
+// Tests of `pretty`, the layout `stage1 fmt` writes: stage0's golden layouts
+// (crates/stave-syntax/tests/fmt.rs), a rule per test, each result a fixed point; files with
+// lexical or syntax diagnostics refused.
+import pretty;
+import text;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn fmt(pr: &mut pretty.Printer, src: &str, out: &mut vec.Vec<u8>) -> u8 {
+    let p = pr.parse(mem.str_bytes(src));
+    return pr.format(&p, out);
+}
+
+// src formats to want, and want is a fixed point.
+fn golden(src: &str, want: &str) {
+    let mut pr = pretty.printer();
+    let mut out = vec.Vec::<u8>.new();
+    debug.assert(fmt(&mut pr, src, &mut out) == pretty.OK, "the source is formatted");
+    debug.assert(text.eq(out.as_slice(), mem.str_bytes(want)), "the golden layout");
+    debug.assert(fmt(&mut pr, want, &mut out) == pretty.OK, "the layout is formatted");
+    debug.assert(text.eq(out.as_slice(), mem.str_bytes(want)), "the layout is a fixed point");
+}
+
+// t is already canonical.
+fn fixed(t: &str) {
+    golden(t, t);
+}
+
+fn refused(src: &[u8]) {
+    let mut pr = pretty.printer();
+    let mut out = vec.Vec::<u8>.new();
+    let p = pr.parse(src);
+    debug.assert(pr.format(&p, &mut out) == pretty.REFUSED && p.d.len() > 0, "refused with its diagnostics");
+}
+
+test fn spacing_and_one_statement_per_line() {
+    golden("fn f(x:i32)->i32{let a=x+1;let b=a*2;return b;}", "fn f(x: i32) -> i32 {\n    let a = x + 1;\n    let b = a * 2;\n    return b;\n}\n");
+    golden("fn  f ( p : * const S , v : & mut [ u8 ] ) -> u8 {\n\treturn unsafe ( \"p is valid\" ) ( * p ) . x +% v [ 0 ] as% u8 ;\n}", "fn f(p: *const S, v: &mut [u8]) -> u8 {\n    return unsafe(\"p is valid\") (*p).x +% v[0] as% u8;\n}\n");
+    golden("import  a . b  as c ;import d;", "import a.b as c;\nimport d;\n");
+    golden("fn f() {}\r\nfn g() {}\r\n", "fn f() {}\nfn g() {}\n");
+    golden("fn f() {} fn g() {} const N: u8 = 1; struct S {}", "fn f() {}\nfn g() {}\nconst N: u8 = 1;\nstruct S {}\n");
+}
+
+test fn no_space_inside_generics_ranges_and_after_unary_operators() {
+    fixed("fn f<T: Add<T>>(a: Vec<Vec<T>>) -> Option<Vec<T>> {\n    let n = g::<Vec<u8>>(a) >> 1;\n    return h(n);\n}\n");
+    fixed("fn f(t: ((u8, u8), u8), xs: &[i32]) -> u8 {\n    for i in 0..xs.len() { g(-xs[i], !b, ~m, &mut *p, 1..=2); }\n    return t.0.1;\n}\n");
+    golden("pub unsafe(\"x\")rec fn f(g:fn(u32)->u32 needs(avx2)without(trap))->(fn()without(io,block)){return h;}", "pub unsafe(\"x\") rec fn f(g: fn(u32) -> u32 needs(avx2) without(trap)) -> (fn() without(io, block)) { return h; }\n");
+}
+
+test fn a_block_stays_on_one_line_only_as_written_with_one_statement() {
+    fixed("fn f(c: bool) -> i32 {\n    if c { return 1; }\n    return 0;\n}\n");
+    fixed("impl Area for Unit { fn area(self) -> f64 { return 1.0; } }\n");
+    golden("fn f() -> i32 { return 1;\n}\n", "fn f() -> i32 {\n    return 1;\n}\n");
+    golden("fn f(c: bool) { if c { a(); b(); } }\n", "fn f(c: bool) {\n    if c {\n        a();\n        b();\n    }\n}\n");
+    golden("trait T { fn a(self); fn b(self); }\n", "trait T {\n    fn a(self);\n    fn b(self);\n}\n");
+    golden("fn f() { g(fn(x: i32) -> i32 { let y = x; return y; }, 1); }\n", "fn f() {\n    g(fn(x: i32) -> i32 {\n        let y = x;\n        return y;\n    }, 1);\n}\n");
+}
+
+test fn empty_brackets_close_up() {
+    golden("fn f() {\n}\nstruct S { }\nimpl Copy for S {\n\n}\n", "fn f() {}\nstruct S {}\nimpl Copy for S {}\n");
+    golden("fn f() { g( ); let a: [u8; 0] = [ ]; let s = S.{ }; loop { } }\n", "fn f() {\n    g();\n    let a: [u8; 0] = [];\n    let s = S.{};\n    loop {}\n}\n");
+}
+
+test fn else_and_tail_follow_a_broken_block_and_chains_break_together() {
+    golden("fn f(c: bool) {\n    if c {\n        a();\n    }\n    else if d {\n        b();\n    }\n    else\n    {\n        e();\n    }\n}\n", "fn f(c: bool) {\n    if c {\n        a();\n    } else if d {\n        b();\n    } else {\n        e();\n    }\n}\n");
+    fixed("fn f(c: bool) {\n    if c { a(); }\n    else if d { b(); }\n    else { e(); }\n}\n");
+    golden("fn f(c: bool) {\n    if c { a(); }\n    else if d { b(); e(); }\n    else {}\n}\n", "fn f(c: bool) {\n    if c {\n        a();\n    } else if d {\n        b();\n        e();\n    } else {}\n}\n");
+    golden("fn f(xs: &[f32]) {\n    for v: f32x4 in xs { a(); b(); } tail scalar (x) { c(); }\n    for v: f32x4 in xs {\n        a();\n    }\n    tail exact;\n}\n", "fn f(xs: &[f32]) {\n    for v: f32x4 in xs {\n        a();\n        b();\n    } tail scalar (x) {\n        c();\n    }\n    for v: f32x4 in xs {\n        a();\n    } tail exact;\n}\n");
+}
+
+test fn a_list_breaks_iff_the_source_breaks_after_its_opener() {
+    golden("fn f() {\n    g(\n      a, b,\n      c);\n}\n", "fn f() {\n    g(\n        a, b,\n        c\n    );\n}\n");
+    golden("fn f() {\n    g(a,\n      b\n    );\n}\n", "fn f() {\n    g(a,\n        b);\n}\n");
+    golden("struct S {\n  a: i32,\n      pub b: u8,\n}\n", "struct S {\n    a: i32,\n    pub b: u8,\n}\n");
+    fixed("enum E { A, B(u8), C { x: i32 } }\n");
+    fixed("dispatch fn sum(xs: &[f32]) -> f32 {\n    avx2 => sum_v3,\n    _ => sum_base,\n}\n");
+}
+
+test fn continuation_lines_sit_one_level_deeper() {
+    golden("fn f() -> bool {\n    return a\n    && b\n            || c;\n}\n", "fn f() -> bool {\n    return a\n        && b\n        || c;\n}\n");
+    golden("fn f() {\n    let x = a\n    .b()\n    .c(\n    1,\n    );\n}\n", "fn f() {\n    let x = a\n        .b()\n        .c(\n            1,\n        );\n}\n");
+    golden("fn f\n(x\n: i32\n)\n{\n    g\n    (x\n    )\n    ;\n}\n", "fn f(x: i32) {\n    g(x);\n}\n");
+    fixed("pub unsafe(\"p is valid\")\nfn f(p: *const u8) {}\n");
+    fixed("fn f(p: *const u8) -> u8 {\n    return unsafe(\"p is valid\")\n        *p;\n}\n");
+}
+
+test fn match_arms() {
+    golden("fn f(x: i32) -> i32 {\n    match x {\n    1 => { a(); }\n    2 | 3 => {\n    b(); }\n    n if n > 3 => {}\n    _ => {}\n    }\n    return match x { 1 => 2, _ => 3 };\n}\n", "fn f(x: i32) -> i32 {\n    match x {\n        1 => { a(); }\n        2 | 3 => {\n            b();\n        }\n        n if n > 3 => {}\n        _ => {}\n    }\n    return match x { 1 => 2, _ => 3 };\n}\n");
+}
+
+test fn one_blank_line_is_kept_between_lines_never_inside_a_statement() {
+    golden("\n\nimport a;\n\n\n\nimport b;\nfn f() {\n\n    a();\n\n\n    b();\n\n}\n\n\n\nfn g() {}\n\n\n", "import a;\n\nimport b;\nfn f() {\n    a();\n\n    b();\n}\n\nfn g() {}\n");
+    golden("fn f() {\n    let x = a\n\n        + b;\n\n    g(a,\n\n        b);\n}\n", "fn f() {\n    let x = a\n        + b;\n\n    g(a,\n        b);\n}\n");
+    golden("", "");
+    golden("\n \n\t\n", "");
+}
+
+test fn trailing_comments_of_consecutive_lines_are_aligned() {
+    golden("fn f() {\n    a();// one\n    let x = b();        // two\n\n    c();   // alone\n}   // end\n", "fn f() {\n    a();         // one\n    let x = b(); // two\n\n    c(); // alone\n}        // end\n");
+    golden("fn f() { // why\n    a(); }\n", "fn f() { // why\n    a();\n}\n");
+    golden("fn f() {} // x  \t\n", "fn f() {} // x\n");
+    golden("fn f() {} // c\r\n", "fn f() {} // c\n");
+}
+
+test fn comments_keep_their_lines() {
+    golden("// head\n//\n// more\n\n\nimport a; // the import\n   // about f\nfn f() {}\n\n\n// tail\n", "// head\n//\n// more\n\nimport a; // the import\n// about f\nfn f() {}\n\n// tail\n");
+    fixed("// only a comment\n");
+    golden("// no newline at the end", "// no newline at the end\n");
+    golden("fn f() {\n// nothing to do\n}\n", "fn f() {\n    // nothing to do\n}\n");
+    golden("fn f() {\n    g(a, // first\n      b);\n    g(\n        a,\n          // second\n        b, // last\n    );\n    g(a,\n      b // closing\n    );\n}\n", "fn f() {\n    g(a, // first\n        b);\n    g(\n        a,\n        // second\n        b, // last\n    );\n    g(\n        a,\n        b // closing\n    );\n}\n");
+    golden("#!/usr/bin/env -S stave run  \nfn main() {}", "#!/usr/bin/env -S stave run\nfn main() {}\n");
+}
+
+test fn a_separator_that_would_join_tokens_is_a_space() {
+    golden("fn f(x: &u32) { let a = & &x; let b = 1 .5; }\n", "fn f(x: &u32) {\n    let a = & &x;\n    let b = 1. 5;\n}\n");
+}
+
+test fn files_with_diagnostics_are_refused() {
+    refused(mem.str_bytes("fn f( {"));
+    refused(mem.str_bytes("fn f() { let = 1; }\n"));
+    refused(mem.str_bytes("fn f() {}\nfn g() { let s = S { a: 1 }; }\n"));
+    refused(mem.str_bytes("fn f() { let c = 'a; }\n"));
+    refused(mem.str_bytes("fn f() { /* no */ }\n"));
+    refused(mem.str_bytes("\u{FEFF}fn f() {}\n"));
+    refused(mem.str_bytes("fn f() {}\nimport a;\n"));
+    refused(mem.str_bytes("x fn f() {}\n"));
+    let bad = [102u8, 110, 32, 102, 40, 41, 32, 123, 125, 32, 47, 47, 32, 255, 10];
+    refused(&bad);
+}

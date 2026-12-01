@@ -16,6 +16,26 @@ FILE or a bad command line exits 2. The stage1 IR gate (`tools/ci-step/run.sh st
 holds `fmt` to stage0's printed text byte for byte and both verbs to stage0's verdict on mutated
 text; a stage0 run behind those texts that ends in an internal compiler error or a crash fails it.
 
+**`stage1 fmt [PKG_DIR | FILE...] [--check]`** (the stage1 binary's source formatter, run
+directly; `stave fmt` stays stage0's): [cli.md](cli.md) `stave fmt`, byte for byte. The same
+layout (the rules of `crates/stave-syntax/src/print.rs`, carried by `stage1/src/pretty.stv`), the
+same files in the same order (an argument is a file, or a directory standing for every `.stv`
+file below it, hidden directories and symbolic links below it skipped; none means `.`; files in
+Rust's `Path` order, a path given twice once), the same stdout (`--check`: each file that would
+change, one per line), the same diagnostics on stderr for a file with a lexical or syntax error
+(left unchanged, the others still formatted), and the same exit codes: 0 done, 1 a file refused
+or (`--check`) listed, 2 a bad command line or a path that cannot be read or written (the run
+stops there), 3 a result that fails the printer's self-check (it parses without diagnostics to the
+same tokens, AST, and comments; the run stops there). The command line is stage0's for `fmt`:
+`--check` is the only flag (given twice, or as `--check=V`: exit 2), `-h`/`--help` prints a
+usage line, an unknown flag or `--` is exit 2. Messages are stage0's with `stage1:` for its
+`stave:` (stage0's usage hint line included); OS errors print as Rust's `io::Error` does
+(`No such file or directory (os error 2)`). An argument that is not UTF-8 is exit 2 (`argument N
+is not valid UTF-8`, N its position); a directory entry whose name is not UTF-8 is skipped.
+The stage1 fmt gate (`tools/ci-step/run.sh stage1-fmt-gate`) holds both runs, `--check` and
+writing, to stage0's stdout, stderr, exit status, and written bytes over every `.stv` file of
+`std`, `runtime`, `stage1/src`, `tests`, and `bench`, and the written trees to a fixed point.
+
 **`stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
 [--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer, run directly; `stave ir opt` stays
 stage0's base passes): loads FILE with stage1's IR library (checked-ir.md "Loading" steps 1-3);

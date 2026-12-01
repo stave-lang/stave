@@ -19,6 +19,9 @@
 //   flag follows the type's right edge (past rules that may derive nothing), and a flagged
 //   `GenericArgs` records its `<` until its `>` is consumed.
 // - The first error stops the item: it has no nodes, and the state is kept (`ast.Fail`).
+// - Trace (the printer's `trace_item`): every step one by one (no macros), recording per token
+//   the rule whose production consumed it and the innermost named node open then, and every
+//   named node opened with its parent, pass-through nodes left out of the AST included.
 //
 // Items are independent of each other: the tables are read-only, the machine's state is per
 // item, and an item's nodes are appended after those of the items before it.
@@ -333,6 +336,72 @@ pub fn scratch() -> Scratch {
     return s;
 }
 
+// A traced run of one item (`trace_item`). Per token `first + k`: `producer[k]`, the nonterminal
+// whose production pushed the terminal that first consumed it (`NONE16` if none did), and
+// `owner[k]`, the innermost named node open then (`ast.NONE` if none). Per named node in opening
+// order: its kind (its nonterminal) and the node open when it opened (`ast.NONE` for the root).
+pub struct Trace {
+    on: bool,
+    pub first: usize,
+    pub producer: vec.Vec<u32>,
+    pub owner: vec.Vec<u32>,
+    pub kind: vec.Vec<u32>,
+    pub parent: vec.Vec<u32>,
+    open: vec.Vec<u32>,
+}
+
+impl Trace {
+    // A trace that records nothing: the plain parse.
+    pub fn off() -> Trace {
+        return Trace.{ on: false, first: 0, producer: vec.Vec::<u32>.new(), owner: vec.Vec::<u32>.new(), kind: vec.Vec::<u32>.new(), parent: vec.Vec::<u32>.new(), open: vec.Vec::<u32>.new() };
+    }
+
+    pub fn new() -> Trace {
+        let mut t = Trace.off();
+        t.on = true;
+        return t;
+    }
+
+    fn reset(&mut self, lo: usize, hi: usize) {
+        self.first = lo;
+        self.producer.clear();
+        self.owner.clear();
+        for _ in lo..hi {
+            self.producer.push(NONE16);
+            self.owner.push(ast.NONE);
+        }
+        self.kind.clear();
+        self.parent.clear();
+        self.open.clear();
+    }
+
+    fn top(&self) -> u32 {
+        let n = self.open.len();
+        return if n == 0 then ast.NONE else self.open.as_slice()[n - 1];
+    }
+
+    fn open_node(&mut self, kind: usize) {
+        let p = self.top();
+        let id = self.kind.len() as% u32;
+        self.open.push(id);
+        self.kind.push(kind as% u32);
+        self.parent.push(p);
+    }
+
+    fn close_node(&mut self) {
+        let _ = self.open.pop();
+    }
+
+    fn term(&mut self, tok: usize, e: u32) {
+        if tok < self.first || tok - self.first >= self.producer.len() { return; }
+        let k = tok - self.first;
+        if self.producer.as_slice()[k] != NONE16 { return; }
+        let top = self.top();
+        self.producer.as_mut_slice()[k] = (e >> PROD_SHIFT) & PROD_MASK;
+        self.owner.as_mut_slice()[k] = top;
+    }
+}
+
 // Lengthens v (zero-filled) to at least `need` entries, at least doubling it.
 fn grow(v: &mut vec.Vec<u32>, need: usize) {
     let mut n = v.len() * 2;
@@ -360,8 +429,9 @@ fn grow_nodes(out: &mut ast.Ast, need: usize) {
 
 // Runs the machine over kinds[begin..end] (global token indices) from `[EOF, start]` and appends
 // the nodes to out. Returns false at the first error, its state in s.fail (the caller drops the
-// rows from its start on).
-fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, start: u32, out: &mut ast.Ast) -> bool {
+// rows from its start on). A trace that is on takes every step one by one and records into tr.
+fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, start: u32, out: &mut ast.Ast, tr: &mut Trace) -> bool {
+    let tracing = tr.on;
     let table = t.table.as_slice();
     let rhs = t.rhs.as_slice();
     let off = t.off.as_slice();
@@ -426,12 +496,13 @@ fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, star
                     nsize[nn] = b;
                     nn = nn + 1;
                 }
+                if tracing { tr.close_node(); }
             }
             continue;
         }
         if sym & NT_BIT != 0 {
             let nt = (sym & NT_MASK) as usize;
-            let mi = if e & (F_CAST | F_D2) != 0 then SLOW else mcell[nt * W + (cur as usize)];
+            let mi = if tracing || e & (F_CAST | F_D2) != 0 then SLOW else mcell[nt * W + (cur as usize)];
             if mi == EPS { continue; }
             if mi != SLOW {
                 let mk = mi as usize;
@@ -507,6 +578,7 @@ fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, star
                     osp = osp + 4;
                     st[sp] = CLOSE;
                     sp = sp + 1;
+                    if tracing { tr.open_node(nt); }
                 }
                 let s0 = sp;
                 for k in ra..rb {
@@ -537,6 +609,7 @@ fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, star
         let ts = e & SYM_MASK;
         if osp > 0 { op[osp - 4] = op[osp - 4] | OWN; }
         if ts == cur {
+            if tracing { tr.term(i, e); }
             if e & F_D2 != 0 { let _ = s.d2.pop(); }
             nterm = nterm + 1;
             i = i + 1;
@@ -546,6 +619,7 @@ fn run(t: &Tables, s: &mut Scratch, kinds: &[u8], begin: usize, end: usize, star
             continue;
         }
         if sf[cur as usize] == ts {
+            if tracing { tr.term(i, e); }
             if e & F_D2 != 0 { let _ = s.d2.pop(); }
             nterm = nterm + 1;
             last_end = (i + 1) as% u32;
@@ -635,7 +709,7 @@ fn ret_fn_clause(kinds: &[u8], out: &ast.Ast, base: usize, lo: usize, hi: usize)
 }
 
 // Parses item r of the cut and appends its nodes (none when it is dropped) and verdict to out.
-fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, r: usize, out: &mut ast.Ast) {
+fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, r: usize, out: &mut ast.Ast, tr: &mut Trace) {
     let kinds = toks.kind.as_slice();
     let lo = cut.tok_lo.as_slice()[r] as usize;
     let hi = cut.tok_hi.as_slice()[r] as usize;
@@ -660,7 +734,7 @@ fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.To
     }
     let root = if kd == items.ITEM_IMPORT then node_kinds.KIND_IMPORT else node_kinds.KIND_ITEM;
     let base = out.kind.len();
-    if !run(t, s, kinds, lo, hi, root as u32, out) {
+    if !run(t, s, kinds, lo, hi, root as u32, out, tr) {
         out.truncate(base);
         out.end_item(ast.DROP_SYNTAX, s.fail);
         return;
@@ -690,9 +764,24 @@ fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.To
 pub fn build(set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items) -> ast.Ast {
     let t = tables();
     let mut s = scratch();
+    return build_with(&t, &mut s, set, toks, cut);
+}
+
+// `build` with tables and scratch kept across calls (one parse per file of `stage1 fmt`).
+pub fn build_with(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items) -> ast.Ast {
+    let mut off = Trace.off();
     let mut out = ast.Ast.new();
     for r in 0..cut.len() {
-        parse_item(&t, &mut s, set, toks, cut, r, &mut out);
+        parse_item(t, s, set, toks, cut, r, &mut out, &mut off);
     }
     return out;
+}
+
+// Runs the machine traced over kinds[lo..hi] from `Item` (`Import` when `is_import`) into tr;
+// false if the tokens do not derive from it.
+pub fn trace_item(t: &Tables, s: &mut Scratch, kinds: &[u8], lo: usize, hi: usize, is_import: bool, tr: &mut Trace) -> bool {
+    tr.reset(lo, hi);
+    let root = if is_import then node_kinds.KIND_IMPORT else node_kinds.KIND_ITEM;
+    let mut nodes = ast.Ast.new();
+    return run(t, s, kinds, lo, hi, root as u32, &mut nodes, tr);
 }
