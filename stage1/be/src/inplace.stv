@@ -1,1 +1,82 @@
 // The release plan: loads a consumer can use in place.
+//
+// The value of `%v = load %s` (`%s` the result of a `slot`) qualifies when its one use is the next
+// thing its block runs and that use copies the value out as it runs: the stored value of a
+// `store`, an argument of a `call` / `call.ind` (not the callee), or the operand of the block's
+// `ret`. Nothing runs between the load and that copy, so the slot's bytes are still the loaded
+// value: the back end may give `%v` the slot's bytes as its home. Whether `%v` is a value kept in
+// memory at all (an aggregate), and which loads write a copy of their own anyway, is the back
+// end's to decide.
+//
+// Uses count every value operand of every block of the body: instruction operands, the operand a
+// terminator tests or returns, and target arguments.
+import blocks;
+import ir.generated.ir_text_terminals;
+import ir.model;
+import prims.col;
+import std.vec;
+
+const NONE: u32 = blocks.NONE;
+
+// Whether operand row k is value v.
+fn is_value(m: &model.Module, k: usize, v: u32) -> bool {
+    return blocks.value_of(m, k) == v;
+}
+
+// Per value of fn f: the slot value a qualifying load reads, else NONE.
+pub fn in_place_loads(m: &model.Module, f: usize) -> vec.Vec<u32> {
+    let bd = blocks.body(m, f);
+    let nv = bd.nv;
+    let mut out = col.filled(nv, NONE);
+    let mut uses = col.filled(nv, 0u32);
+    let mut slot = col.filled(nv, false);
+    let mut seen = vec.Vec::<u32>.new();
+    for b in 0..bd.nb {
+        seen.clear();
+        blocks.block_uses(m, &bd, b, &mut seen);
+        for j in 0..seen.len() {
+            let v = seen.as_slice()[j] as usize;
+            if v < nv {
+                let n = uses.as_slice()[v] +| 1;
+                uses.as_mut_slice()[v] = n;
+            }
+        }
+        let (il, ih) = bd.insts(m, b);
+        for i in il..ih {
+            let r = m.ins_res.as_slice()[i];
+            if m.ins_op.as_slice()[i] == ir_text_terminals.IR_T_KW_SLOT && r != NONE && (r as usize) < nv {
+                slot.as_mut_slice()[r as usize] = true;
+            }
+        }
+    }
+    for b in 0..bd.nb {
+        let (il, ih) = bd.insts(m, b);
+        for k in il..ih {
+            if m.ins_op.as_slice()[k] != ir_text_terminals.IR_T_KW_LOAD { continue; }
+            let v = m.ins_res.as_slice()[k];
+            if v == NONE || v as usize >= nv { continue; }
+            if m.ins_opnd_n.as_slice()[k] == 0 { continue; }
+            let s = blocks.value_of(m, m.ins_opnd_lo.as_slice()[k] as usize);
+            if s == NONE || s as usize >= nv || !slot.as_slice()[s as usize] || uses.as_slice()[v as usize] != 1 { continue; }
+            let mut copied = false;
+            if k + 1 < ih {
+                let n = k + 1;
+                let op = m.ins_op.as_slice()[n];
+                let ol = m.ins_opnd_lo.as_slice()[n] as usize;
+                let on = m.ins_opnd_n.as_slice()[n] as usize;
+                if op == ir_text_terminals.IR_T_KW_STORE {
+                    copied = on > 1 && is_value(m, ol + 1, v);
+                } else if op == ir_text_terminals.IR_T_KW_CALL || op == ir_text_terminals.IR_T_CALL_DOT_IND {
+                    for o in ol + 1..ol + on {
+                        if is_value(m, o, v) { copied = true; }
+                    }
+                }
+            } else {
+                let top = m.blk_topnd.as_slice()[bd.blo + b];
+                copied = m.blk_tkind.as_slice()[bd.blo + b] == model.TM_RET && top != NONE && is_value(m, top as usize, v);
+            }
+            if copied { out.as_mut_slice()[v as usize] = s; }
+        }
+    }
+    return out;
+}
