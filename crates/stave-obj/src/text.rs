@@ -163,7 +163,9 @@ mod tests {
                     jump_table 1\ntext_reserve 65536\ndebug_info 1\nsymtab 1\ncu_name \"main.stv\"\n\
                     comp_dir \".\"\nfile \"src\" \"a\\\"b.stv\"\nfunc \"app.main\" 70\nhex ";
         assert!(t.starts_with(want), "{t}");
-        assert!(t.contains("\nhex 404142434445\nreloc 1 x86_pc32 \"t\" -4\nrow 5 0 3 0\nundef \"never\\n\"\n"));
+        assert!(
+            t.contains("\nhex 404142434445\nreloc 1 x86_pc32 \"t\" -4\nrow 5 0 3 0\nundef \"never\\n\"\n")
+        );
         assert!(t.contains("\nrodata \"t\" 1 8\nhex ab\nbss \"z\" 16 4\nfunc \"_start\" 16\n"));
         assert!(t.ends_with("reloc 10 x86_pc32 \"app.main\" -4\nentry \"_start\"\nend\n"), "{t}");
         assert_eq!(FileId(0), f);
