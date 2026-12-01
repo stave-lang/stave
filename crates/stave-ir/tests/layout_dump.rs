@@ -3,8 +3,10 @@
 //! the gate runs it.
 //!
 //! `STAVE_LAYOUT_LIST`: a file of lines `IN OUT`; each IN is read as IR text (every step of
-//! `text::read`) and OUT gets its dump, or the one line `refused` when the reader refuses it. One
-//! process for the whole list, the texts split over the host's threads.
+//! `text::read`) and OUT gets its dump, or, when the reader refuses it, the one line
+//! `refused <step> <line>: <msg>` of its first error (`step`: `error` for the line and structure
+//! steps, `verify`, `audit`). One process for the whole list, the texts split over the host's
+//! threads.
 //!
 //! Dump of a module of N types: the line `types N`, then one line per type `t<i>`, in id order:
 //!   `t<i> err <msg>` (the `LayoutError` text), or `t<i> <shape> <size> <align>` and per shape:
@@ -12,13 +14,13 @@
 //!   ` t<elem> <stride> <len>`; `enum` ` |` per variant, then ` <off>:t<T>` per field of it;
 //! then ` ; masks none` (`mask_steps` with `MASK_STEPS_MAX` gives no answer) or ` ; masks <n>`
 //! and per step ` L<off>:t<T>` (`Lanes`) or ` ?<off>=<tag>/<skip>` (`IfTag`); then ` ; may 0|1`
-//! (`may_hold_mask`).
+//! (`may_hold_mask`); then ` ; size_of <n>|none` (`size_of`).
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use stave_ir::layout::{Layouts, MASK_STEPS_MAX, MaskStep, Shape};
-use stave_ir::text::read;
+use stave_ir::text::{ErrorKind, read};
 use stave_ir::types::{TypeId, TypeTable};
 
 fn dump(types: &TypeTable) -> String {
@@ -75,7 +77,11 @@ fn dump(types: &TypeTable) -> String {
                 }
             }
         }
-        let _ = writeln!(s, " ; may {}", u8::from(l.may_hold_mask(types, t)));
+        let _ = write!(s, " ; may {}", u8::from(l.may_hold_mask(types, t)));
+        let _ = match l.size_of(t) {
+            Some(n) => writeln!(s, " ; size_of {n}"),
+            None => writeln!(s, " ; size_of none"),
+        };
     }
     s
 }
@@ -84,7 +90,17 @@ fn dump_one(inp: &str, out: &str) {
     let src = std::fs::read(inp).unwrap_or_else(|e| panic!("{inp}: {e}"));
     let text = match read(&src) {
         Ok(ld) => dump(&ld.module.types),
-        Err(_) => "refused\n".to_string(),
+        Err(errs) => match errs.first() {
+            Some(e) => {
+                let step = match e.kind {
+                    ErrorKind::Syntax | ErrorKind::Structure => "error",
+                    ErrorKind::Verify => "verify",
+                    ErrorKind::Audit => "audit",
+                };
+                format!("refused {step} {}: {}\n", e.line, e.msg)
+            }
+            None => "refused\n".to_string(),
+        },
     };
     std::fs::write(out, text).unwrap_or_else(|e| panic!("{out}: {e}"));
 }
