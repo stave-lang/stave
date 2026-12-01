@@ -590,8 +590,7 @@ pub fn inst_in(x: &In, bk: &bkinds.BKinds) -> inst.In from copy x + bk {
 // A lowering state for a program of these decls whose type table has ntypes types now. Its own
 // table is empty: `adopt` gives it the program's.
 pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize) -> Lower {
-    let mut ix = inst.St.new(ntypes);
-    ix.index_impls(ds);
+    let ix = inst.St.new(ntypes, ds);
     return Lower.{
         tab: types.Table.new(),
         tq: tq,
