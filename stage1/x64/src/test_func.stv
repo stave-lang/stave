@@ -170,6 +170,6 @@ test fn release_code_generation_is_not_built() {
     }
     match func.compile(&ld.m, &cx, 7) {
         Result.Ok(c) => { debug.assert(false, "no such fn"); }
-        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "malformed"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED && e.func == 7, "malformed, in fn 7"); }
     }
 }
