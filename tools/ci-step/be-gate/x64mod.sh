@@ -1,9 +1,11 @@
 # Gate of the x86-64 module level (stage1/x64/src/module.stv, stubs.stv, softfma.stv,
 # stage1/be/src/link.stv), sourced by stage1-be-gate.sh. Inputs: every corpus text T.txt of
 # x86_64-linux, debug (`ir`) and release (`opt`), and the fixed texts of
-# tools/ci-step/be-gate/x64mod-texts (what the corpus lacks: the trap fallback, refused `main`s,
-# soft FMA and its absence, static, string, and site-file shapes, symbol collisions, references
-# to fns without a body), `accept/*.ir` built by both and `refuse/*.ir` refused by both. For each
+# tools/ci-step/be-gate/x64mod-texts (what the corpus lacks: the trap fallback, a unit-tuple and
+# refused `main`s, soft FMA and its absence, static, string, and site-file shapes, two spellings
+# of one site file, instance-qualified symbols, the first of two known fns, symbol collisions,
+# references to fns without a body), `accept/*.ir` built by both and `refuse/*.ir` refused by
+# both. For each
 # input T:
 #   T.objin       stage0's link input text (be-gate/lib.sh `be_objin`; the fixed texts through
 #                 the same ignored test `objin_dump`);
@@ -31,13 +33,17 @@
 # `refuse` text refused by both.
 #
 # Prints `x64mod: N compared, M equal`, the records compared and equal by kind, each difference.
-# Fails on a difference, when stage0's dump did not run, and below the floors: texts equal per
-# mode, fixed texts, and records compared per kind.
+# Fails on a difference, when stage0's dump did not run, below the floors (texts equal per mode,
+# fixed texts, texts refused by both, and records compared per kind), and above the ceiling of
+# texts not built: a refusal that turned into `not built` lowers the first, a text that newly
+# answers `not built` raises the second.
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
 xm_min_debug=496
 xm_min_release=506
-xm_min_fixed_accept=5
+xm_min_fixed_accept=10
 xm_min_fixed_refuse=7
+xm_min_both=120
+xm_max_notbuilt=13
 # KIND:FLOOR, the records compared of each kind over all inputs
 xm_min_kinds="option:12084 file:16125 fn-masked:152956 str:32588 stub.main:1007 stub.signal:1003 stub.thread:72
   stub.fallback:4 stub.fma32:4 stub.fma64:4 stub.start:1007 panic-names:4 site-file:16126 fnpath:144900
@@ -260,7 +266,11 @@ echo "stage1-be-gate: x64mod: records (kind compared equal): $(tr '\n' ';' < "$x
 if [ -s "$xm_dir/notbuilt.txt" ]; then
   echo "stage1-be-gate: x64mod: not built: $(sort "$xm_dir/notbuilt.txt" | uniq -c | sed 's/^ *//' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"
 fi
-for xm_p in "debug:$xm_n_debug:$xm_min_debug" "release:$xm_n_release:$xm_min_release" "fixed accept:$xm_fa:$xm_min_fixed_accept" "fixed refuse:$xm_fr:$xm_min_fixed_refuse"; do
+if [ "$xm_nb" -gt "$xm_max_notbuilt" ]; then
+  echo "stage1-be-gate: x64mod: not built: $xm_nb texts, the ceiling is $xm_max_notbuilt"
+  fail=1
+fi
+for xm_p in "debug:$xm_n_debug:$xm_min_debug" "release:$xm_n_release:$xm_min_release" "fixed accept:$xm_fa:$xm_min_fixed_accept" "fixed refuse:$xm_fr:$xm_min_fixed_refuse" "refused by both:$xm_both:$xm_min_both"; do
   xm_w="${xm_p%%:*}"
   xm_v="${xm_p#*:}"
   if [ "${xm_v%%:*}" -lt "${xm_v#*:}" ]; then

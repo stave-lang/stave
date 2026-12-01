@@ -1,0 +1,25 @@
+stave.ir 4 "x86_64-linux-v2" debug checked
+type t0 int u size
+type t1 ptr const t0
+type t2 int s 32
+site 0 "a.stv" 1 1 main.main
+site 1 "./a.stv" 2 2 main.main
+site 2 "a.stv" 3 3 app.g
+site 3 "/a.stv" 4 4 ""
+site 4 "//a.stv" 5 5 ""
+site 5 "./sub/a.stv" 6 6 ""
+site 6 "sub/a.stv" 7 7 ""
+site 7 "././a.stv" 8 8 ""
+site 8 "sub/" 9 9 ""
+site 9 "./" 10 10 ""
+site 10 "." 11 11 ""
+main @1
+fn @0 runtime.start.entry(t1) known {
+b0(%0: t1):
+  %1 = call t2 @1
+  unreachable
+}
+fn @1 main.main() -> t2 {
+b0():
+  ret 0
+}
