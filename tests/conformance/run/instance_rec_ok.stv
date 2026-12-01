@@ -1,0 +1,49 @@
+//~ STDOUT instance_rec_ok.stdout
+// Recursion through generic instances with every fn of each cycle a `rec fn`: a generic fn's
+// instances, a trait method through a bound, and a type whose `Vec` of itself is cleared when it
+// is dropped (a drop cycle: no marker needed) build and run.
+import std.io;
+import std.vec;
+
+rec fn deep<X>(x: X, n: u32) -> u32 {
+    if n == 0u32 {
+        return 0u32;
+    }
+    return 1u32 + deep(x, n - 1u32);
+}
+
+trait Walk {
+    fn go(&self, n: u32) -> u32;
+}
+
+struct S {
+    k: u32,
+}
+
+impl Walk for S {
+    rec fn go(&self, n: u32) -> u32 {
+        return self.k + run(self, n);
+    }
+}
+
+rec fn run<T: Walk>(x: &T, n: u32) -> u32 {
+    if n == 0u32 {
+        return 0u32;
+    }
+    return x.go(n - 1u32);
+}
+
+struct N {
+    kids: vec.Vec<N>,
+}
+
+fn main() {
+    let a = deep(true, 3u32);
+    let b = deep(1u8, 4u32);
+    let s = S.{ k: 2u32 };
+    let c = run(&s, 5u32);
+    let mut t = N.{ kids: vec.Vec::<N>.new() };
+    t.kids.push(N.{ kids: vec.Vec::<N>.new() });
+    let k = t.kids.len();
+    io.print(f"{a} {b} {c} {k}\n");
+}

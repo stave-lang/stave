@@ -1,0 +1,31 @@
+// Without `rec`, a `Drop` that hands values of its own type to std's generic code that drops them
+// (`Vec.truncate`, a `Vec` taken out by `mem.replace`) is E1402 at the user impl; std's fns on the
+// cycle need no marker.
+import std.mem;
+import std.vec;
+
+struct T {
+    kids: vec.Vec<T>,
+}
+
+impl Drop for T {
+    fn drop(&mut self) {
+        self.kids.truncate(0); //~ ERROR E1402
+    }
+}
+
+struct M {
+    kids: vec.Vec<M>,
+}
+
+impl Drop for M {
+    fn drop(&mut self) {
+        let old = mem.replace(&mut self.kids, vec.Vec::<M>.new()); //~ ERROR E1402
+    }
+}
+
+fn main() {
+    let mut t = T.{ kids: vec.Vec::<T>.new() };
+    t.kids.push(T.{ kids: vec.Vec::<T>.new() });
+    let m = M.{ kids: vec.Vec::<M>.new() };
+}
