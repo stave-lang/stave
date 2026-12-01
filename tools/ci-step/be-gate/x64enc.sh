@@ -21,6 +21,12 @@ elif ! { STAVE_X64ENC_GOLD="$D/gold.txt" STAVE_X64ENC_OUT="$D/report.txt" \
 else
   read -r _ n _ m < "$D/report.txt"
   echo "stage1-be-gate: x64enc: $n compared, $m equal"
+  case "$n" in '' | *[!0-9]*) n=0 ;; esac
+  # The case list only grows: a count below the floor is a cut list, not a passing gate.
+  if [ "$n" -lt 30361 ]; then
+    echo "stage1-be-gate: x64enc: $n cases, the floor is 30361"
+    fail=1
+  fi
   if [ "$n" = 0 ] || [ "$n" != "$m" ]; then
     # each difference is two lines: `diff CASE => WANT`, `got RESULT`
     grep -E '^(diff|got) ' "$D/report.txt" | head -200
