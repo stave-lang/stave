@@ -1,0 +1,724 @@
+// The block-local register cache of the code generator and the ways an op gets its operands
+// into registers. Twelve general registers and `xmm0`..`xmm13` (and `k1`..`k7` in the AVX-512
+// mode) hold values and temporaries; `r10`, `r11`, `xmm14`, `xmm15`, `k0` are scratch. A register
+// an instruction asked for stays locked until the instruction ends; a value that is still needed
+// is written to its home before its register is taken for something else.
+import abi;
+import asm;
+import cg;
+import inst;
+import ir.bytes;
+import ir.model;
+import std.vec;
+
+// The general registers of the cache, in the order they are tried.
+pub const ALLOC_G: [asm.Gpr; 12] = [asm.RSI, asm.RDI, asm.R8, asm.R9, asm.RAX, asm.RCX, asm.RDX, asm.RBX, asm.R12, asm.R13, asm.R14, asm.R15];
+pub const CALLER_SAVED: [asm.Gpr; 7] = [asm.RSI, asm.RDI, asm.R8, asm.R9, asm.RAX, asm.RCX, asm.RDX];
+pub const CALLEE_SAVED: [asm.Gpr; 5] = [asm.RBX, asm.R12, asm.R13, asm.R14, asm.R15];
+// `rbx`, `r12`..`r15` as a register set.
+pub const CALLEE_SAVED_SET: u16 = 0xf008;
+// `xmm0`..`xmm13` hold values.
+pub const NXMM: u8 = 14;
+// `k1`..`k7` hold mask values.
+pub const NK: u8 = 8;
+
+pub fn bit(g: asm.Gpr) -> u16 {
+    return 1u16 <<% (g.num() as u16);
+}
+
+pub fn xbit(x: asm.Xmm) -> u16 {
+    return 1u16 <<% (x.num() as u16);
+}
+
+pub fn kbit(k: u8) -> u8 {
+    return 1u8 <<% (k & 7);
+}
+
+pub fn same_reg(a: cg.R, b: cg.R) -> bool {
+    match a {
+        cg.R.G(x) => {
+            match b {
+                cg.R.G(y) => { return x.num() == y.num(); }
+                _ => { return false; }
+            }
+        }
+        cg.R.X(x) => {
+            match b {
+                cg.R.X(y) => { return x.num() == y.num(); }
+                _ => { return false; }
+            }
+        }
+        cg.R.K(x) => {
+            match b {
+                cg.R.K(y) => { return x == y; }
+                _ => { return false; }
+            }
+        }
+    }
+}
+
+// The fault of a value that is in no register and not in its home.
+fn no_location(v: u32) -> cg.Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "internal: %");
+    bytes.push_u32(&mut msg, v);
+    bytes.push_str(&mut msg, " has no location");
+    return cg.Fault.{ kind: cg.FK_MALFORMED, msg: msg };
+}
+
+fn no_home(v: u32) -> cg.Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "internal: aggregate %");
+    bytes.push_u32(&mut msg, v);
+    bytes.push_str(&mut msg, " has no home");
+    return cg.Fault.{ kind: cg.FK_MALFORMED, msg: msg };
+}
+
+impl cg.Cg {
+    // ---- the cache
+
+    pub fn occ(&self, r: cg.R) -> u32 {
+        return match r {
+            cg.R.G(g) => self.gocc[g.num() as usize],
+            cg.R.X(x) => self.xocc[x.num() as usize],
+            cg.R.K(k) => self.kocc[(k & 7) as usize],
+        };
+    }
+
+    pub fn set_occ(&mut self, r: cg.R, o: u32) {
+        match r {
+            cg.R.G(g) => { self.gocc[g.num() as usize] = o; }
+            cg.R.X(x) => { self.xocc[x.num() as usize] = o; }
+            cg.R.K(k) => { self.kocc[(k & 7) as usize] = o; }
+        }
+    }
+
+    pub fn locked(&self, r: cg.R) -> bool {
+        return match r {
+            cg.R.G(g) => (self.glock & bit(g)) != 0,
+            cg.R.X(x) => (self.xlock & xbit(x)) != 0,
+            cg.R.K(k) => (self.klock & kbit(k)) != 0,
+        };
+    }
+
+    pub fn lock(&mut self, r: cg.R) {
+        match r {
+            cg.R.G(g) => {
+                self.glock = self.glock | bit(g);
+                if (CALLEE_SAVED_SET & bit(g)) != 0 { self.used_callee = self.used_callee | bit(g); }
+            }
+            cg.R.X(x) => { self.xlock = self.xlock | xbit(x); }
+            cg.R.K(k) => { self.klock = self.klock | kbit(k); }
+        }
+    }
+
+    // The register value v is in, when it is of that file.
+    pub fn vreg_g(&self, v: u32) -> Option<asm.Gpr> {
+        if (v as usize) >= self.vreg.len() { return Option.None; }
+        match self.vreg[v as usize] {
+            Option.Some(r) => {
+                match r {
+                    cg.R.G(g) => { return Option.Some(g); }
+                    _ => { return Option.None; }
+                }
+            }
+            Option.None => { return Option.None; }
+        }
+    }
+
+    pub fn vreg_x(&self, v: u32) -> Option<asm.Xmm> {
+        if (v as usize) >= self.vreg.len() { return Option.None; }
+        match self.vreg[v as usize] {
+            Option.Some(r) => {
+                match r {
+                    cg.R.X(x) => { return Option.Some(x); }
+                    _ => { return Option.None; }
+                }
+            }
+            Option.None => { return Option.None; }
+        }
+    }
+
+    pub fn vreg_k(&self, v: u32) -> Option<u8> {
+        if (v as usize) >= self.vreg.len() { return Option.None; }
+        match self.vreg[v as usize] {
+            Option.Some(r) => {
+                match r {
+                    cg.R.K(k) => { return Option.Some(k); }
+                    _ => { return Option.None; }
+                }
+            }
+            Option.None => { return Option.None; }
+        }
+    }
+
+    // Keeps the operand alive up to position `at` of the block being compiled (a later
+    // instruction reads it though it is not one of its operands).
+    pub fn extend_use(&mut self, o: cg.Opnd, at: u32) {
+        if o.kind != model.O_VALUE || (o.id as usize) >= self.last_use.len() { return; }
+        let lu = self.last_use[o.id as usize];
+        if lu == cg.NONE || lu < at {
+            self.last_use[o.id as usize] = at;
+            self.touched.push(o.id);
+        }
+    }
+
+    // Still needed by the instruction being compiled or after it.
+    pub fn needed(&self, v: u32) -> bool {
+        if (v as usize) >= self.last_use.len() { return false; }
+        let lu = self.last_use[v as usize];
+        return lu != cg.NONE && lu >= self.pos;
+    }
+
+    pub fn needed_after(&self, v: u32) -> bool {
+        if (v as usize) >= self.last_use.len() { return false; }
+        let lu = self.last_use[v as usize];
+        return lu != cg.NONE && lu > self.pos;
+    }
+
+    // Writes v, held in r, to its home.
+    pub fn store_home(&mut self, v: u32, r: cg.R) -> Result<(), cg.Fault> {
+        let m = self.hmem(v)?;
+        match r {
+            cg.R.G(g) => { cg.ck(self.a.mov_mr(asm.Size.Q, m, g))?; }
+            cg.R.X(x) => {
+                match self.vcls(self.vty(v)?)? {
+                    abi.VCls.X(p) => { cg.ck(self.a.movs_store(p, m, x))?; }
+                    abi.VCls.V.{ size } => { self.vstore(m, x, size)?; }
+                    _ => { cg.ck(self.a.movs_store(inst.Prec.F64, m, x))?; }
+                }
+            }
+            cg.R.K(k) => { self.kmov_mk(m, k)?; }
+        }
+        self.in_home[v as usize] = true;
+        return Result.Ok(());
+    }
+
+    // d = s for the register holding v: the whole vector, or the low 128 bits of a float.
+    pub fn xmove(&mut self, v: u32, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        if d.num() == s.num() { return Result.Ok(()); }
+        match self.vcls(self.vty(v)?)? {
+            abi.VCls.V.{ size } => { return self.vmov_sized(size, d, s); }
+            _ => {
+                self.a.movaps(d, s);
+                return Result.Ok(());
+            }
+        }
+    }
+
+    pub fn free_reg(&mut self, r: cg.R) {
+        let o = self.occ(r);
+        if o != cg.OCC_FREE && o != cg.OCC_TEMP && (o as usize) < self.vreg.len() { self.vreg[o as usize] = Option.None; }
+        self.set_occ(r, cg.OCC_FREE);
+    }
+
+    // Frees r, saving its value first if it is still needed and not in its home.
+    pub fn evict(&mut self, r: cg.R) -> Result<(), cg.Fault> {
+        let o = self.occ(r);
+        if o == cg.OCC_FREE { return Result.Ok(()); }
+        if o == cg.OCC_TEMP { return Result.Err(cg.bad("internal: evicting a temporary register")); }
+        let vi = o as usize;
+        if !self.in_home[vi] && (self.needed(o) || self.an.escapes[vi]) { self.store_home(o, r)?; }
+        self.free_reg(r);
+        return Result.Ok(());
+    }
+
+    // How costly taking r is: 0 free, 1 a value no longer needed, 2 a value in its home, 3 and
+    // up a value that must be stored first (more inside loops); `cg.NONE`: not to be taken.
+    fn victim_score(&self, r: cg.R) -> u32 {
+        if self.locked(r) { return cg.NONE; }
+        let o = self.occ(r);
+        if o == cg.OCC_FREE { return 0; }
+        if o == cg.OCC_TEMP { return cg.NONE; }
+        let vi = o as usize;
+        if !self.needed(o) { return 1; }
+        if self.in_home[vi] { return 2; }
+        let mut d: u32 = 0;
+        if vi < self.an.def_block.len() {
+            let b = self.an.def_block[vi] as usize;
+            if b < self.an.loop_depth.len() { d = self.an.loop_depth[b] as u32; }
+        }
+        return 3 + d;
+    }
+
+    // A general register as a temporary, held until the instruction ends.
+    pub fn alloc_g(&mut self) -> Result<asm.Gpr, cg.Fault> {
+        let mut best: u32 = cg.NONE;
+        let mut pick = asm.RAX;
+        for k in 0..ALLOC_G.len() {
+            let g = ALLOC_G[k];
+            if (self.gskip & bit(g)) != 0 { continue; }
+            let s = self.victim_score(cg.R.G(g));
+            if s == cg.NONE { continue; }
+            if s < best {
+                best = s;
+                pick = g;
+            }
+            if s == 0 { break; }
+        }
+        if best == cg.NONE { return Result.Err(cg.bad("internal: out of general registers")); }
+        self.evict(cg.R.G(pick))?;
+        self.set_occ(cg.R.G(pick), cg.OCC_TEMP);
+        self.lock(cg.R.G(pick));
+        return Result.Ok(pick);
+    }
+
+    pub fn alloc_x(&mut self) -> Result<asm.Xmm, cg.Fault> {
+        let mut best: u32 = cg.NONE;
+        let mut pick: u8 = 0;
+        for n in 0..NXMM {
+            let x = asm.Xmm.of_low(n);
+            if (self.xown & xbit(x)) != 0 { continue; }
+            let s = self.victim_score(cg.R.X(x));
+            if s == cg.NONE { continue; }
+            if s < best {
+                best = s;
+                pick = n;
+            }
+            if s == 0 { break; }
+        }
+        if best == cg.NONE { return Result.Err(cg.bad("internal: out of vector registers")); }
+        let x = asm.Xmm.of_low(pick);
+        self.evict(cg.R.X(x))?;
+        self.set_occ(cg.R.X(x), cg.OCC_TEMP);
+        self.lock(cg.R.X(x));
+        return Result.Ok(x);
+    }
+
+    // A mask register `k1`..`k7` as a temporary.
+    pub fn alloc_k(&mut self) -> Result<u8, cg.Fault> {
+        let mut best: u32 = cg.NONE;
+        let mut pick: u8 = 0;
+        for k in 1..NK {
+            if (self.kown & kbit(k)) != 0 { continue; }
+            let s = self.victim_score(cg.R.K(k));
+            if s == cg.NONE { continue; }
+            if s < best {
+                best = s;
+                pick = k;
+            }
+            if s == 0 { break; }
+        }
+        if best == cg.NONE { return Result.Err(cg.bad("internal: out of mask registers")); }
+        self.evict(cg.R.K(pick))?;
+        self.set_occ(cg.R.K(pick), cg.OCC_TEMP);
+        self.lock(cg.R.K(pick));
+        return Result.Ok(pick);
+    }
+
+    // Takes this very register as a temporary (its value is saved first).
+    pub fn reserve(&mut self, r: cg.R) -> Result<(), cg.Fault> {
+        if self.locked(r) { return Result.Err(cg.bad("internal: fixed register already in use")); }
+        self.evict(r)?;
+        self.set_occ(r, cg.OCC_TEMP);
+        self.lock(r);
+        return Result.Ok(());
+    }
+
+    pub fn reserve_g(&mut self, g: asm.Gpr) -> Result<(), cg.Fault> {
+        return self.reserve(cg.R.G(g));
+    }
+
+    // Makes r hold value v (the instruction's result). A value used in another block is also
+    // written to its home.
+    pub fn bind(&mut self, v: u32, r: cg.R) -> Result<(), cg.Fault> {
+        let vi = v as usize;
+        if vi >= self.vreg.len() { return Result.Err(cg.bad("result value out of range")); }
+        let old = self.occ(r);
+        if old != cg.OCC_FREE && old != cg.OCC_TEMP && old != v { self.free_reg(r); }
+        self.set_occ(r, v);
+        self.vreg[vi] = Option.Some(r);
+        self.lock(r);
+        self.in_home[vi] = false;
+        if self.an.escapes[vi] { self.store_home(v, r)?; }
+        return Result.Ok(());
+    }
+
+    pub fn bind_g(&mut self, v: u32, g: asm.Gpr) -> Result<(), cg.Fault> {
+        return self.bind(v, cg.R.G(g));
+    }
+
+    // Saves every caller-saved register (a call follows).
+    pub fn spill_caller_saved(&mut self) -> Result<(), cg.Fault> {
+        for k in 0..CALLER_SAVED.len() {
+            self.evict(cg.R.G(CALLER_SAVED[k]))?;
+        }
+        for n in 0..NXMM {
+            self.evict(cg.R.X(asm.Xmm.of_low(n)))?;
+        }
+        for k in 1..NK {
+            self.evict(cg.R.K(k))?;
+        }
+        return Result.Ok(());
+    }
+
+    // Forgets every register: a block starts with an empty cache.
+    pub fn reset_regs(&mut self) {
+        for n in 0..16u8 {
+            match asm.Gpr.new(n) {
+                Option.Some(g) => { self.free_reg(cg.R.G(g)); }
+                Option.None => {}
+            }
+            self.free_reg(cg.R.X(asm.Xmm.of_low(n)));
+        }
+        for k in 0..NK {
+            self.free_reg(cg.R.K(k));
+        }
+        self.glock = 0;
+        self.xlock = 0;
+        self.klock = 0;
+    }
+
+    // After instruction i: frees the registers of the values it used last and of a result
+    // nothing reads later, and every temporary; unlocks all.
+    pub fn end_inst(&mut self, i: u32) -> Result<(), cg.Fault> {
+        let pos = self.pos;
+        let a = self.args(i);
+        for k in 0..a.n {
+            let o = self.arg(a, k)?;
+            if o.kind != model.O_VALUE || (o.id as usize) >= self.vreg.len() { continue; }
+            if self.last_use[o.id as usize] != pos { continue; }
+            match self.vreg[o.id as usize] {
+                Option.Some(r) => { self.free_reg(r); }
+                Option.None => {}
+            }
+        }
+        let v = self.ins_res(i);
+        if v != cg.NONE && (v as usize) < self.vreg.len() && !self.needed_after(v) {
+            match self.vreg[v as usize] {
+                Option.Some(r) => { self.free_reg(r); }
+                Option.None => {}
+            }
+        }
+        for n in 0..16usize {
+            if self.gocc[n] == cg.OCC_TEMP { self.gocc[n] = cg.OCC_FREE; }
+            if self.xocc[n] == cg.OCC_TEMP { self.xocc[n] = cg.OCC_FREE; }
+        }
+        for n in 0..8usize {
+            if self.kocc[n] == cg.OCC_TEMP { self.kocc[n] = cg.OCC_FREE; }
+        }
+        self.glock = 0;
+        self.xlock = 0;
+        self.klock = 0;
+        return Result.Ok(());
+    }
+
+    // ---- operands
+
+    // Puts the current value of v into dst without changing the cache.
+    pub fn load_val(&mut self, v: u32, dst: cg.R) -> Result<(), cg.Fault> {
+        let vi = v as usize;
+        if vi >= self.vreg.len() { return Result.Err(no_location(v)); }
+        match self.vreg[vi] {
+            Option.Some(r) => {
+                match r {
+                    cg.R.G(s) => {
+                        match dst {
+                            cg.R.G(d) => {
+                                if s.num() != d.num() { self.a.mov_rr(asm.Size.Q, d, s); }
+                            }
+                            cg.R.X(d) => { cg.ck(self.a.mov_xg(asm.Size.Q, d, s))?; }
+                            cg.R.K(d) => { self.kmov_kg(d, s)?; }
+                        }
+                    }
+                    cg.R.X(s) => {
+                        match dst {
+                            cg.R.G(d) => { cg.ck(self.a.mov_gx(asm.Size.Q, d, s))?; }
+                            cg.R.X(d) => { self.xmove(v, d, s)?; }
+                            cg.R.K(d) => { return Result.Err(cg.bad("internal: a mask moved to or from a vector register")); }
+                        }
+                    }
+                    cg.R.K(s) => {
+                        match dst {
+                            cg.R.G(d) => { self.kmov_gk(d, s, 64)?; }
+                            cg.R.X(d) => { return Result.Err(cg.bad("internal: a mask moved to or from a vector register")); }
+                            cg.R.K(d) => {
+                                if s != d { self.kmov_kk(d, s)?; }
+                            }
+                        }
+                    }
+                }
+                return Result.Ok(());
+            }
+            Option.None => {}
+        }
+        if !self.in_home[vi] { return Result.Err(no_location(v)); }
+        let m = asm.Mem.base(asm.RBP, self.home_off[vi]);
+        if self.is_slot[vi] {
+            match dst {
+                cg.R.G(d) => { return cg.ck(self.a.lea(asm.Size.Q, d, m)); }
+                _ => { return Result.Err(cg.bad("slot address in a vector register")); }
+            }
+        }
+        match dst {
+            cg.R.G(d) => { cg.ck(self.a.mov_rm(asm.Size.Q, d, m))?; }
+            cg.R.K(d) => { self.kmov_km(d, m)?; }
+            cg.R.X(d) => {
+                match self.vcls(self.vty(v)?)? {
+                    abi.VCls.X(p) => { cg.ck(self.a.movs(p, d, asm.XRm.M(m)))?; }
+                    abi.VCls.V.{ size } => { self.vload(d, m, size)?; }
+                    _ => { cg.ck(self.a.movs(inst.Prec.F64, d, asm.XRm.M(m)))?; }
+                }
+            }
+        }
+        return Result.Ok(());
+    }
+
+    // Copies an integer-class operand into dst (no cache change).
+    pub fn copy_to_g(&mut self, o: cg.Opnd, dst: asm.Gpr) -> Result<(), cg.Fault> {
+        if o.kind == model.O_VALUE { return self.load_val(o.id, cg.R.G(dst)); }
+        if o.kind == model.O_CONST {
+            match self.const_bits(o) {
+                Option.Some(x) => {
+                    if x == 0 {
+                        self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, dst, dst);
+                        return Result.Ok(());
+                    }
+                    return cg.ck(self.a.mov_ri(asm.Size.Q, dst, x));
+                }
+                Option.None => { return Result.Err(cg.bad("constant")); }
+            }
+        }
+        if o.kind == model.O_FUNC {
+            let s = self.func_sym(o.id)?;
+            return cg.ck(self.a.lea(asm.Size.Q, dst, asm.Mem.rip_sym(s, 0)));
+        }
+        if o.kind == model.O_STR { return Result.Err(cg.bad("string literal where a scalar is expected")); }
+        return Result.Err(cg.bad("type operand used as a value"));
+    }
+
+    // Copies a float operand into dst (no cache change).
+    pub fn copy_to_x(&mut self, o: cg.Opnd, p: inst.Prec, dst: asm.Xmm) -> Result<(), cg.Fault> {
+        if o.kind == model.O_VALUE { return self.load_val(o.id, cg.R.X(dst)); }
+        if o.kind == model.O_CONST {
+            match self.const_bits(o) {
+                Option.Some(x) => {
+                    if x == 0 { return cg.ck(self.a.logic_p(inst.PLogic.Xor, p, dst, asm.XRm.X(dst))); }
+                    cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, x))?;
+                    return cg.ck(self.a.mov_xg(asm.Size.Q, dst, cg.S0));
+                }
+                Option.None => { return Result.Err(cg.bad("constant")); }
+            }
+        }
+        return Result.Err(cg.bad("non-float operand where a float is expected"));
+    }
+
+    // Copies a mask operand into dst (no cache change).
+    pub fn copy_to_k(&mut self, o: cg.Opnd, dst: u8) -> Result<(), cg.Fault> {
+        let v = self.vec_value(o)?;
+        return self.load_val(v, cg.R.K(dst));
+    }
+
+    // The bits of a mask operand of `n` lanes into dst, zero above the lanes (no cache change).
+    pub fn copy_mask_bits(&mut self, o: cg.Opnd, n: u32, dst: asm.Gpr) -> Result<(), cg.Fault> {
+        let v = self.vec_value(o)?;
+        match self.vreg_k(v) {
+            Option.Some(k) => { return self.kmov_gk(dst, k, n); }
+            Option.None => {}
+        }
+        if self.in_home[v as usize] {
+            return self.sized_load(dst, asm.Mem.base(asm.RBP, self.home_off[v as usize]), (n / 8) as% u8, false);
+        }
+        return Result.Err(cg.bad("internal: mask value has no location"));
+    }
+
+    // An integer-class operand in a register (cached for later uses in the block); locked until
+    // the end of the instruction.
+    pub fn read_g(&mut self, o: cg.Opnd) -> Result<asm.Gpr, cg.Fault> {
+        if o.kind == model.O_VALUE {
+            match self.vreg_g(o.id) {
+                Option.Some(g) => {
+                    self.lock(cg.R.G(g));
+                    return Result.Ok(g);
+                }
+                Option.None => {}
+            }
+            let g = self.alloc_g()?;
+            self.load_val(o.id, cg.R.G(g))?;
+            self.set_occ(cg.R.G(g), o.id);
+            self.vreg[o.id as usize] = Option.Some(cg.R.G(g));
+            return Result.Ok(g);
+        }
+        let g = self.alloc_g()?;
+        self.copy_to_g(o, g)?;
+        return Result.Ok(g);
+    }
+
+    // A register, or an immediate for an int constant whose 64-bit image fits 32 bits signed.
+    pub fn read_gi(&mut self, o: cg.Opnd) -> Result<cg.GI, cg.Fault> {
+        if o.kind == model.O_CONST {
+            match self.const_bits(o) {
+                Option.Some(x) => {
+                    if x >= -0x8000_0000 && x <= 0x7fff_ffff { return Result.Ok(cg.GI.I(x as% i32)); }
+                }
+                Option.None => {}
+            }
+        }
+        return Result.Ok(cg.GI.R(self.read_g(o)?));
+    }
+
+    pub fn read_x(&mut self, o: cg.Opnd, p: inst.Prec) -> Result<asm.Xmm, cg.Fault> {
+        if o.kind == model.O_VALUE {
+            match self.vreg_x(o.id) {
+                Option.Some(x) => {
+                    self.lock(cg.R.X(x));
+                    return Result.Ok(x);
+                }
+                Option.None => {}
+            }
+            let x = self.alloc_x()?;
+            self.load_val(o.id, cg.R.X(x))?;
+            self.set_occ(cg.R.X(x), o.id);
+            self.vreg[o.id as usize] = Option.Some(cg.R.X(x));
+            return Result.Ok(x);
+        }
+        let x = self.alloc_x()?;
+        self.copy_to_x(o, p, x)?;
+        return Result.Ok(x);
+    }
+
+    // A mask operand in its mask register (cached for later uses in the block); locked until
+    // the end of the instruction.
+    pub fn read_k(&mut self, o: cg.Opnd) -> Result<u8, cg.Fault> {
+        let v = self.vec_value(o)?;
+        match self.vreg_k(v) {
+            Option.Some(k) => {
+                self.lock(cg.R.K(k));
+                return Result.Ok(k);
+            }
+            Option.None => {}
+        }
+        let k = self.alloc_k()?;
+        self.load_val(v, cg.R.K(k))?;
+        self.set_occ(cg.R.K(k), v);
+        self.vreg[v as usize] = Option.Some(cg.R.K(k));
+        return Result.Ok(k);
+    }
+
+    // A fresh temporary holding a copy of o.
+    pub fn new_g(&mut self, o: cg.Opnd) -> Result<asm.Gpr, cg.Fault> {
+        let g = self.alloc_g()?;
+        self.copy_to_g(o, g)?;
+        return Result.Ok(g);
+    }
+
+    pub fn new_x(&mut self, o: cg.Opnd, p: inst.Prec) -> Result<asm.Xmm, cg.Fault> {
+        let x = self.alloc_x()?;
+        self.copy_to_x(o, p, x)?;
+        return Result.Ok(x);
+    }
+
+    // The value's register may be overwritten: this is its last use in the block and its home
+    // holds it or nothing outside the block reads it.
+    fn takeable(&self, v: u32) -> bool {
+        let vi = v as usize;
+        return self.last_use[vi] == self.pos && (self.in_home[vi] || !self.an.escapes[vi]);
+    }
+
+    // A register holding o that the instruction may overwrite: o's own register when this is
+    // its last use in the block, else a fresh copy.
+    pub fn take_g(&mut self, o: cg.Opnd) -> Result<asm.Gpr, cg.Fault> {
+        if o.kind == model.O_VALUE {
+            match self.vreg_g(o.id) {
+                Option.Some(g) => {
+                    if self.takeable(o.id) {
+                        self.vreg[o.id as usize] = Option.None;
+                        self.set_occ(cg.R.G(g), cg.OCC_TEMP);
+                        self.lock(cg.R.G(g));
+                        return Result.Ok(g);
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        return self.new_g(o);
+    }
+
+    pub fn take_x(&mut self, o: cg.Opnd, p: inst.Prec) -> Result<asm.Xmm, cg.Fault> {
+        if o.kind == model.O_VALUE {
+            match self.vreg_x(o.id) {
+                Option.Some(x) => {
+                    if self.takeable(o.id) {
+                        self.vreg[o.id as usize] = Option.None;
+                        self.set_occ(cg.R.X(x), cg.OCC_TEMP);
+                        self.lock(cg.R.X(x));
+                        return Result.Ok(x);
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        return self.new_x(o, p);
+    }
+
+    // The value a vector or mask operand is.
+    pub fn vec_value(&self, o: cg.Opnd) -> Result<u32, cg.Fault> {
+        if o.kind == model.O_VALUE && (o.id as usize) < self.vreg.len() { return Result.Ok(o.id); }
+        return Result.Err(cg.bad("vector operand must be a value"));
+    }
+
+    // Release code generation keeps vectors in registers: an operand in a register the op may
+    // overwrite, one it only reads, and a result bound to the register that computed it.
+    pub fn vec_take(&mut self, o: cg.Opnd) -> Result<asm.Xmm, cg.Fault> {
+        return Result.Err(cg.not_built("regs.vec_take"));
+    }
+
+    pub fn vec_read(&mut self, o: cg.Opnd) -> Result<asm.Xmm, cg.Fault> {
+        return Result.Err(cg.not_built("regs.vec_read"));
+    }
+
+    pub fn vec_bind(&mut self, v: u32, x: asm.Xmm, size: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("regs.vec_bind"));
+    }
+
+    // Copies a vector operand into dst (no cache change).
+    pub fn vec_copy(&mut self, o: cg.Opnd, dst: asm.Xmm) -> Result<(), cg.Fault> {
+        let v = self.vec_value(o)?;
+        return self.load_val(v, cg.R.X(dst));
+    }
+
+    // Stores the `size` bytes of a vector operand at dst.
+    pub fn vec_store(&mut self, o: cg.Opnd, dst: asm.Mem, size: u32) -> Result<(), cg.Fault> {
+        if o.kind == model.O_VALUE {
+            match self.vreg_x(o.id) {
+                Option.Some(x) => { return self.vstore(dst, x, size); }
+                Option.None => {}
+            }
+        }
+        let s = self.msrc(o)?;
+        return self.copy_mem(dst, s, size);
+    }
+
+    // Where the bytes of an aggregate-class operand are. A vector held in a register is
+    // written to its home here.
+    pub fn msrc(&mut self, o: cg.Opnd) -> Result<cg.MSrc, cg.Fault> {
+        if o.kind == model.O_VALUE {
+            let vi = o.id as usize;
+            if vi >= self.in_home.len() { return Result.Err(no_home(o.id)); }
+            if !self.in_home[vi] {
+                let mut size: u32 = 0;
+                match self.vreg_x(o.id) {
+                    Option.Some(x) => {
+                        match self.vcls(self.vty(o.id)?) {
+                            Result.Ok(c) => {
+                                match c {
+                                    abi.VCls.V.{ size: n } => { size = n; }
+                                    _ => { return Result.Err(no_home(o.id)); }
+                                }
+                            }
+                            Result.Err(e) => { return Result.Err(no_home(o.id)); }
+                        }
+                        let m = self.hmem(o.id)?;
+                        self.vstore(m, x, size)?;
+                        self.in_home[vi] = true;
+                    }
+                    Option.None => { return Result.Err(no_home(o.id)); }
+                }
+            }
+            return Result.Ok(cg.MSrc.Mem(asm.Mem.base(asm.RBP, self.home_off[vi])));
+        }
+        if o.kind == model.O_STR { return Result.Ok(cg.MSrc.Str(o.id)); }
+        if o.kind == model.O_FUNC { return Result.Ok(cg.MSrc.Func(o.id)); }
+        return Result.Err(cg.bad("scalar operand where an aggregate is expected"));
+    }
+}
