@@ -806,6 +806,41 @@ test fn golden() {
     play(&NoSteps.{}, "STAVE_X64ENC_GOLD", "STAVE_X64ENC_OUT", text);
 }
 
+// The steps of a test player: `int3x` writes `int3`; every other word is none of them.
+struct Int3Steps {}
+
+impl Steps for Int3Steps {
+    fn step(&self, a: &mut asm.Asm, p: &mut Parse) -> Option<Result<(), asm.EncError>> {
+        if p.is(0, "int3x") {
+            a.int3();
+            return Option.Some(Result.Ok(()));
+        }
+        return Option.None;
+    }
+}
+
+// A case is equal only when the whole result text is: a longer or shorter result, an unknown step
+// word, a step after the first error, and a line without a result all differ, and every line counts.
+test fn compare_counts_every_difference() {
+    let mut t = vec.Vec::<u8>.new();
+    sample_line(&mut t, "ret => c3");
+    sample_line(&mut t, "align 3 ; ret => !invalid operands: alignment must be a power of two ≤ 4096");
+    sample_line(&mut t, "int3x ; ret => ccc3");
+    sample_line(&mut t, "int3x => cc");
+    sample_line(&mut t, "ret => c3 f:1");
+    sample_line(&mut t, "ret ; ret => c3");
+    sample_line(&mut t, "ret ; bogus => c3");
+    sample_line(&mut t, "align 3 ; ret => c3");
+    sample_line(&mut t, "align 3 ; ret => !invalid operands: alignment must be a power of two");
+    sample_line(&mut t, "ret");
+    let mut report = vec.Vec::<u8>.new();
+    let (n, same) = compare(t.as_slice(), &mut report, &Int3Steps.{});
+    debug.assert(n == 10 && same == 4, "the extra steps run, every other difference counts");
+    let mut plain = vec.Vec::<u8>.new();
+    let (n2, same2) = compare(t.as_slice(), &mut plain, &NoSteps.{});
+    debug.assert(n2 == 10 && same2 == 2, "without the extra steps their word is unknown");
+}
+
 // ---- the edges of the bit arithmetic the encoders rely on ----
 
 fn enc_bytes(a: asm.Asm) -> vec.Vec<u8> {
