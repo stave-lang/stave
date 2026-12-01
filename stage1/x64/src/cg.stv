@@ -47,16 +47,25 @@ pub const FK_UNSUPPORTED: u8 = 0;
 pub const FK_MALFORMED: u8 = 1;
 pub const FK_ENCODE: u8 = 2;
 pub const FK_NOT_BUILT: u8 = 3;
+// The image refused a definition (`ELF writer: MSG`).
+pub const FK_OBJ: u8 = 4;
 
 pub struct Fault {
     pub kind: u8,
     pub msg: vec.Vec<u8>,
+    // The fn it happened in (`func.compile` sets it); `NONE` outside one.
+    pub func: u32,
 }
 
 pub fn fault(kind: u8, what: &str) -> Fault {
     let mut msg = vec.Vec::<u8>.new();
     msg.extend_from_slice(mem.str_bytes(what));
-    return Fault.{ kind: kind, msg: msg };
+    return Fault.{ kind: kind, msg: msg, func: NONE };
+}
+
+// A fault of `kind` with a message built by the caller.
+pub fn fault_bytes(kind: u8, msg: vec.Vec<u8>) -> Fault {
+    return Fault.{ kind: kind, msg: msg, func: NONE };
 }
 
 pub fn unsup(what: &str) -> Fault {
@@ -79,13 +88,20 @@ pub fn ck(r: Result<(), asm.EncError>) -> Result<(), Fault> {
         Result.Err(e) => {
             let mut msg = vec.Vec::<u8>.new();
             asm.push_error(&mut msg, &e);
-            return Result.Err(Fault.{ kind: FK_ENCODE, msg: msg });
+            return Result.Err(Fault.{ kind: FK_ENCODE, msg: msg, func: NONE });
         }
     }
 }
 
-// The fault's text as stage0 prints it; `f`: the fn it happened in, `NONE` outside one.
+// The fault's text as stage0 prints it. The fn is the fault's own when it has one, else `f`
+// (`NONE`: outside a fn).
 pub fn push_fault(buf: &mut vec.Vec<u8>, e: &Fault, f: u32) {
+    if e.kind == FK_OBJ {
+        bytes.push_str(buf, "ELF writer: ");
+        buf.extend_from_slice(e.msg.as_slice());
+        return;
+    }
+    let at = if e.func != NONE then e.func else f;
     if e.kind == FK_UNSUPPORTED {
         bytes.push_str(buf, "x86-64 backend: unsupported");
     } else if e.kind == FK_MALFORMED {
@@ -95,9 +111,9 @@ pub fn push_fault(buf: &mut vec.Vec<u8>, e: &Fault, f: u32) {
     } else {
         bytes.push_str(buf, "x86-64 backend: not built");
     }
-    if f != NONE {
+    if at != NONE {
         bytes.push_str(buf, " in fn #");
-        bytes.push_u32(buf, f);
+        bytes.push_u32(buf, at);
     }
     bytes.push_str(buf, ": ");
     buf.extend_from_slice(e.msg.as_slice());
@@ -638,7 +654,7 @@ impl Cg {
             bytes.push_str(&mut msg, "values of type t");
             bytes.push_u32(&mut msg, t);
         }
-        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg });
+        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg, func: NONE });
     }
 
     // Fails when the code so far has an instruction of a feature outside the fn's set (`op`: the
@@ -662,7 +678,7 @@ impl Cg {
             features.push_name(&mut msg, f);
         }
         bytes.push_str(&mut msg, "`, which the fn's features lack");
-        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg });
+        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg, func: NONE });
     }
 
     // The type of value v.
@@ -679,7 +695,7 @@ impl Cg {
         bytes.push_u32(&mut msg, t);
         bytes.push_str(&mut msg, ": ");
         bytes.push_str(&mut msg, layout.error_msg(self.cx.layouts.err(t)));
-        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg });
+        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg, func: NONE });
     }
 
     pub fn sk(&self, t: u32) -> Option<Sk> {
@@ -952,5 +968,5 @@ pub fn bad_value(v: u32) -> Fault {
     bytes.push_str(&mut msg, "value %");
     bytes.push_u32(&mut msg, v);
     bytes.push_str(&mut msg, " out of range");
-    return Fault.{ kind: FK_MALFORMED, msg: msg };
+    return Fault.{ kind: FK_MALFORMED, msg: msg, func: NONE };
 }

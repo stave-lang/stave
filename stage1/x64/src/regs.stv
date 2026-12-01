@@ -63,7 +63,7 @@ fn no_location(v: u32) -> cg.Fault {
     bytes.push_str(&mut msg, "internal: %");
     bytes.push_u32(&mut msg, v);
     bytes.push_str(&mut msg, " has no location");
-    return cg.Fault.{ kind: cg.FK_MALFORMED, msg: msg };
+    return cg.Fault.{ kind: cg.FK_MALFORMED, msg: msg, func: cg.NONE };
 }
 
 fn no_home(v: u32) -> cg.Fault {
@@ -71,7 +71,7 @@ fn no_home(v: u32) -> cg.Fault {
     bytes.push_str(&mut msg, "internal: aggregate %");
     bytes.push_u32(&mut msg, v);
     bytes.push_str(&mut msg, " has no home");
-    return cg.Fault.{ kind: cg.FK_MALFORMED, msg: msg };
+    return cg.Fault.{ kind: cg.FK_MALFORMED, msg: msg, func: cg.NONE };
 }
 
 impl cg.Cg {
