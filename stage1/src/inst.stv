@@ -221,15 +221,28 @@ pub view struct In {
     pub drop_name: u32,
 }
 
+// The `Drop` trait of a checked program (the checker's) and the name of its method, NONE where
+// there is none: the two words `In` holds of them. It walks the decls: a pass that makes `In`
+// more than once finds them once and makes each with `In.make`.
+pub fn drop_words(ds: &decls.Decls, tc: &tc_rows.Typeck) -> (u32, u32) {
+    let lang_drop = tc.tq.tr.lang.drop;
+    let mut drop_name = NONE;
+    for e in 0..ds.decls() {
+        if lang_drop != NONE && ds.kind.as_slice()[e] == decls.DK_TRAIT_METHOD && ds.parent.as_slice()[e] == lang_drop && drop_name == NONE { drop_name = ds.name.as_slice()[e]; }
+    }
+    return (lang_drop, drop_name);
+}
+
 impl In {
     // The tables of a checked program; the `Drop` trait and its method's name from the checker.
     pub fn new(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, tree: &ast.Ast, t: &lex.Tokens, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, nm: &intern.Interned, cut: &items.Items) -> In from sg + ds + md + fl + tree + t + tc + bk + nm + cut {
-        let lang_drop = tc.tq.tr.lang.drop;
-        let mut drop_name = NONE;
-        for e in 0..ds.decls() {
-            if lang_drop != NONE && ds.kind.as_slice()[e] == decls.DK_TRAIT_METHOD && ds.parent.as_slice()[e] == lang_drop && drop_name == NONE { drop_name = ds.name.as_slice()[e]; }
-        }
-        return In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: &tc.fx, bk: bk, nm: nm, cut: cut, lang_drop: lang_drop, drop_name: drop_name };
+        let (lang_drop, drop_name) = drop_words(ds, tc);
+        return In.make(sg, ds, md, fl, tree, t, &tc.fx, bk, nm, cut, lang_drop, drop_name);
+    }
+
+    // The tables, with the checker's target rows and the two words of `drop_words` given.
+    pub fn make(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, tree: &ast.Ast, t: &lex.Tokens, fx: &tc_facts.Facts, bk: &bkinds.BKinds, nm: &intern.Interned, cut: &items.Items, lang_drop: u32, drop_name: u32) -> In from sg + ds + md + fl + tree + t + fx + bk + nm + cut {
+        return In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: fx, bk: bk, nm: nm, cut: cut, lang_drop: lang_drop, drop_name: drop_name };
     }
 
     pub fn pkg_kind(&self, d: u32) -> u8 {
