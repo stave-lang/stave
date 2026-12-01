@@ -1,85 +1,211 @@
 // The instance facts lowering asks (`lw`): thin calls into `inst` with `self.tab`,
 // `self.bk`, and `self.tq` (`lw.inst_in` makes the tables `inst` reads). Lowering decides
-// none of these itself, and the call graph asks the same module. An answer `inst` does not
-// have ends the job with `U_FACT`, never with a guess. The trait answers behind them (add
-// the goal, expand, solve, read) stay inside these fns. Not written yet: every fn here
-// answers `stub`.
+// none of these itself, and the call graph asks the same module. A type asked about is made
+// when the table lacks it, and its kinds when they lack its row, so every type of a concrete
+// instance has its answer; an answer `inst` still does not have ends the job with `U_FACT`
+// and the word of what was asked (`type`, `args`, `kind`, `drop`, `field`, `impl`, `target`,
+// `const-if`), never with a guess: after such a call the job is not `going`, and what the fn
+// returned is not read. The trait answers behind the kinds (add the goal, expand, solve,
+// read) stay inside `bkinds.extend`.
+import bkinds;
+import decls;
+import inst;
 import lw;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import generated.node_kinds;
 import ir.types;
 
 const NONE: u32 = lw.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
 
 impl lw.Lower {
+    // The kind bits (`bkinds.B_*`) of concrete type t; not known: the job ends.
+    fn fact_bits(&mut self, x: &lw.In, t: u32) -> u16 {
+        let b = inst.kinds_in(x.sg, x.ds, x.md, &mut self.tab, &mut self.tq, &mut self.bk, t);
+        if b & bkinds.B_KNOWN == 0 { self.unsupported(lw.U_FACT, "kind"); }
+        return b;
+    }
+
     // Type t with the instance's generic arguments and `Self` put in (interned into
-    // `self.tab`).
+    // `self.tab`); NONE for NONE. A type that is not concrete after that (a param without
+    // an argument, the error type inside) ends the job.
     pub fn sub(&mut self, x: &lw.In, t: u32) -> u32 {
-        self.stub(lw.U_FACTS, "sub");
-        return NONE;
+        if t == NONE { return NONE; }
+        let ix = lw.inst_in(x, &self.bk);
+        let mut s = ix.sub_in(&mut self.tab, &mut self.ix, t);
+        if s == NONE && self.self_ty != NONE {
+            let u = tc_traits.subst_self(&mut self.tab, t, self.self_ty);
+            s = ix.sub_in(&mut self.tab, &mut self.ix, u);
+        }
+        if s == NONE || s == UNK || s == ERR {
+            self.unsupported(lw.U_FACT, "type");
+            return NONE;
+        }
+        return s;
     }
 
     // Generic argument (k, a, b) with the instance's arguments put in.
     pub fn sub_arg(&mut self, x: &lw.In, k: u32, a: u32, b: u32) -> (u32, u32, u32) {
-        self.stub(lw.U_FACTS, "sub_arg");
+        if k == types.GA_TYPE {
+            let s = self.sub(x, a);
+            if s != NONE { return (types.GA_TYPE, s, 0); }
+        } else {
+            let ix = lw.inst_in(x, &self.bk);
+            let (k2, a2, b2) = ix.arg_in(&mut self.tab, &mut self.ix, k, a, b);
+            if k2 != types.GA_ERROR { return (k2, a2, b2); }
+        }
+        self.unsupported(lw.U_FACT, "args");
         return (types.GA_ERROR, 0, 0);
     }
 
     // Whether dropping a value of concrete type t runs code.
     pub fn needs_drop(&mut self, x: &lw.In, t: u32) -> bool {
-        self.stub(lw.U_FACTS, "needs_drop");
-        return false;
+        if t == NONE { return false; }
+        return self.fact_bits(x, t) & bkinds.B_DROP != 0;
     }
 
     // Whether a by-value use of a place of concrete type t copies it.
     pub fn is_copy(&mut self, x: &lw.In, t: u32) -> bool {
-        self.stub(lw.U_FACTS, "is_copy");
-        return false;
+        if t == NONE { return true; }
+        return self.fact_bits(x, t) & bkinds.B_COPY != 0;
     }
 
     // Whether concrete type t has an `impl Drop` of its own.
     pub fn drop_impl(&mut self, x: &lw.In, t: u32) -> bool {
-        self.stub(lw.U_FACTS, "drop_impl");
-        return false;
+        if t == NONE { return false; }
+        return self.fact_bits(x, t) & bkinds.B_DROP_IMPL != 0;
     }
 
     // The `drop` method of the `impl Drop` of concrete type t (NONE: none), its generic
     // arguments in `self.cargs`.
     pub fn drop_method(&mut self, x: &lw.In, t: u32) -> u32 {
-        self.stub(lw.U_FACTS, "drop_method");
-        return NONE;
+        self.cargs.clear();
+        if t == NONE || self.fact_bits(x, t) & bkinds.B_DROP_IMPL == 0 { return NONE; }
+        let ix = lw.inst_in(x, &self.bk);
+        let (known, m) = inst.drop_method_in(&ix, &self.tab, &mut self.ix, t, &mut self.cargs);
+        if !known {
+            self.cargs.clear();
+            self.unsupported(lw.U_FACT, "drop");
+            return NONE;
+        }
+        return m;
     }
 
     // The field types of struct or enum instance t into `self.fields`, per variant from
     // `self.fields_lo[v]` to `self.fields_lo[v + 1]` (a struct: one variant). False: t
     // is no such type.
     pub fn adt_fields(&mut self, x: &lw.In, t: u32) -> bool {
-        self.stub(lw.U_FACTS, "adt_fields");
-        return false;
+        let r = inst.fields_in(&mut self.tab, &mut self.tq, t, &mut self.fields, &mut self.fields_lo);
+        if r == inst.FL_UNKNOWN { self.unsupported(lw.U_FACT, "field"); }
+        return r == inst.FL_MADE;
     }
 
     // Whether concrete type t has a layout, and its size and alignment in bytes.
     pub fn layout(&mut self, x: &lw.In, t: u32) -> (bool, u64, u64) {
-        self.stub(lw.U_FACTS, "layout");
-        return (false, 0, 0);
+        return inst.layout_in(&mut self.tab, &mut self.tq, &mut self.ix, t);
     }
 
-    // What the condition at node row n is in this instance: `lw.CC_*`.
+    // What the condition at node row n is in this instance: `lw.CC_*`. Each condition of
+    // the job is answered once (`self.tk_node`, by node).
     pub fn const_cond(&mut self, x: &lw.In, n: u32) -> u8 {
-        self.stub(lw.U_FACTS, "const_cond");
-        return 0;
+        let mut at: usize = 0;
+        while at < self.tk_node.len() && self.tk_node.as_slice()[at] < n {
+            at = at + 1;
+        }
+        if at < self.tk_node.len() && self.tk_node.as_slice()[at] == n { return self.tk_val.as_slice()[at]; }
+        let v = self.fact_cond(x, n);
+        if !self.going() { return lw.CC_NOT; }
+        self.tk_node.push(n);
+        self.tk_val.push(v);
+        let mut k = self.tk_node.len() - 1;
+        while k > at {
+            let pn = self.tk_node.as_slice()[k - 1];
+            let pv = self.tk_val.as_slice()[k - 1];
+            self.tk_node.as_mut_slice()[k] = pn;
+            self.tk_val.as_mut_slice()[k] = pv;
+            k = k - 1;
+        }
+        self.tk_node.as_mut_slice()[at] = n;
+        self.tk_val.as_mut_slice()[at] = v;
+        return v;
+    }
+
+    // `const_cond`, decided now: the form of the condition of `if` node n (`inst.cond_form`;
+    // any other node has none), and for a type query the instance's answer: the type it
+    // names is made and its kinds are, then the one rule reads both (`inst.cond_value`).
+    fn fact_cond(&mut self, x: &lw.In, n: u32) -> u8 {
+        let k = x.tree.kind.as_slice()[n as usize];
+        if k != node_kinds.KIND_IF_STMT && k != node_kinds.KIND_IF_EXPR { return lw.CC_NOT; }
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() < 2 { return lw.CC_NOT; }
+        let (form, neg, r) = self.fact_cond_form(x, self.base + ks[0] as usize);
+        if form == inst.CF_NONE { return lw.CC_NOT; }
+        if form == inst.CF_DROP {
+            let s = self.sub(x, x.fx.ty.as_slice()[r as usize]);
+            if !self.going() { return lw.CC_NOT; }
+            let _ = self.fact_bits(x, s);
+            if !self.going() { return lw.CC_NOT; }
+        }
+        let ix = lw.inst_in(x, &self.bk);
+        let v = inst.cond_value(&ix, &self.tab, &mut self.ix, form, neg, r);
+        if v == 2 {
+            self.unsupported(lw.U_FACT, "const-if");
+            return lw.CC_NOT;
+        }
+        return if v == 1 then lw.CC_TRUE else lw.CC_FALSE;
+    }
+
+    fn fact_cond_form(&self, x: &lw.In, c: usize) -> (u8, bool, u32) {
+        let ix = lw.inst_in(x, &self.bk);
+        return inst.cond_form(&ix, self.base, c);
     }
 
     // The generic arguments target row r gives callee c in this instance (recv: a method
     // called on a receiver), into `self.cargs`. False: not known.
     pub fn row_args(&mut self, x: &lw.In, r: u32, c: u32, recv: bool) -> bool {
-        self.stub(lw.U_FACTS, "row_args");
-        return false;
+        self.cargs.clear();
+        let ix = lw.inst_in(x, &self.bk);
+        let ok = c != NONE && (c as usize) < x.ds.decls() && (r as usize) < x.fx.rows() && inst.callee_args_in(&ix, &mut self.tab, &mut self.ix, r as usize, c, recv);
+        if !ok {
+            self.unsupported(lw.U_FACT, "args");
+            return false;
+        }
+        self.cargs.extend_from_slice(self.ix.cargs.as_slice());
+        return true;
     }
 
     // The method target row r calls in this instance: (`lw.RS_INST`, its decl) with the
     // arguments in `self.cargs`, (`lw.RS_BUILTIN_OP`, the operator's position), or
-    // `lw.RS_NONE`.
+    // `lw.RS_NONE`. The rows of a call of a fn, a method, a trait method, a user operator,
+    // a `for` loop's `next`, and an f-string hole's `Display.fmt` (the impl's arguments
+    // alone: the writer type that follows them is the caller's); a trait method is the
+    // method of the impl `Self` has in this instance.
     pub fn resolve_row(&mut self, x: &lw.In, r: u32) -> (u8, u32) {
-        self.stub(lw.U_FACTS, "resolve_row");
-        return (lw.RS_NONE, NONE);
+        self.cargs.clear();
+        let ri = r as usize;
+        let k = if ri < x.fx.rows() then x.fx.kind.as_slice()[ri] else tc_facts.T_UNK;
+        let calls = k == tc_facts.T_FN || k == tc_facts.T_METHOD || k == tc_facts.T_TRAIT || k == tc_facts.T_OP || k == tc_facts.T_NEXT || k == tc_facts.T_DISPLAY;
+        let c = if !calls then NONE else if k == tc_facts.T_OP then x.fx.meth.as_slice()[ri] else x.fx.decl.as_slice()[ri];
+        if c == NONE || c as usize >= x.ds.decls() {
+            self.unsupported(lw.U_FACT, "target");
+            return (lw.RS_NONE, NONE);
+        }
+        if x.ds.kind.as_slice()[c as usize] != decls.DK_TRAIT_METHOD {
+            let recv = k == tc_facts.T_METHOD || k == tc_facts.T_NEXT || k == tc_facts.T_OP;
+            if !self.row_args(x, r, c, recv) { return (lw.RS_NONE, NONE); }
+            return (lw.RS_INST, c);
+        }
+        let ix = lw.inst_in(x, &self.bk);
+        let (found, m) = inst.trait_method_in(&ix, &mut self.tab, &mut self.ix, self.tq.tr.lang.ops.as_slice(), ri, c, k != tc_facts.T_DISPLAY);
+        if found == inst.TM_OP { return (lw.RS_BUILTIN_OP, m); }
+        if found != inst.TM_FOUND {
+            self.unsupported(lw.U_FACT, "impl");
+            return (lw.RS_NONE, NONE);
+        }
+        self.cargs.extend_from_slice(self.ix.cargs.as_slice());
+        return (lw.RS_INST, m);
     }
 }
