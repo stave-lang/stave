@@ -684,6 +684,33 @@ fn cases() -> Vec<String> {
     c.add("labels 2 ; bind L0 ; mov_rm q rax rl:5:0".into());
     c.add("labels 1".into());
     c.add("labels 0".into());
+    // several labels never bound: `finish` names the one of the first fixup
+    c.add("labels 3 ; jmp L1 ; call L0 ; jcc e L2 ; bind L2".into());
+    c.add("labels 3 ; lea q rax rl:2:0 ; jmp L0 ; bind L1".into());
+    // one step with two faults (a bad memory operand and a bad size or immediate): the first check wins
+    for m in ["m:rax:rsp:1:0", "rl:9:0"] {
+        for st in [
+            "mov_mi q M 4294967296",
+            "mov_mi b M 256",
+            "alu_mi add w M 65536",
+            "test_ri d M 4294967296",
+            "imul_rri b rax M 1",
+            "imul_rri w rax M 65536",
+            "shift_ri shl d M 32",
+            "lea w rax M",
+            "cmov e b rax M",
+            "movzx b rax b M",
+            "movsx d rax q M",
+            "imul_rr b rax M",
+            "bsr b rax M",
+            "bsf b rax M",
+            "cvtsi2s f64 x0 w M",
+            "cvtts2si f32 b rax M",
+            "vexs ; cvts2si f64 w rax M",
+        ] {
+            c.add(st.replace('M', m));
+        }
+    }
     // alignment, raw bytes, line rows
     for al in [0u32, 1, 2, 3, 4, 8, 16, 32, 64, 4096, 8192, 12] {
         c.add(format!("align {al}"));
