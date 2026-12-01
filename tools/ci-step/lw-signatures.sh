@@ -9,7 +9,8 @@
 # `lw-signatures.txt` is the list that only grows: `stage1-rules` fails when a line of it is not
 # among the lines printed here, so a signature, an op or reason number, or a field's type that
 # changes shows as a removed line of that file in the same change. New signatures are added to
-# it with `--write`.
+# it with `--write`. A line is keyed by its file, not by its struct or impl: a field moved from
+# one struct to another inside one file leaves its line as it is, and is not seen here.
 set -eu
 cd "$(dirname "$0")/../.."
 list() {

@@ -584,7 +584,7 @@ pub struct Lower {
 // place that makes them. A view of what is there, made per question at the cost of its words:
 // the `Drop` trait and its method's name are found once per run (`lw_known`).
 pub fn inst_in(x: &In, bk: &bkinds.BKinds) -> inst.In from copy x + bk {
-    return inst.In.{ sg: x.sg, ds: x.ds, mod_pkg: x.md.mod_pkg.as_slice(), builtin: x.fl.pkg_builtin.as_slice(), tree: x.tree, t: x.t, fx: x.fx, bk: bk, nm: x.nm, cut: x.cut, lang_drop: x.kn.tr_drop, drop_name: x.kn.drop_name };
+    return inst.In.make(x.sg, x.ds, x.md, x.fl, x.tree, x.t, x.fx, bk, x.nm, x.cut, x.kn.tr_drop, x.kn.drop_name);
 }
 
 // A lowering state for a program of these decls whose type table has ntypes types now. Its own
