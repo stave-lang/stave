@@ -188,7 +188,7 @@ impl asm.Asm {
     }
 
     // `op dst, src, imm8` (`cmpps`, `shufps`, `blendps`, `palignr`, `insertps`, ...). Compares take
-    // a predicate below 8 (`vex_ops.CmpPred`).
+    // a predicate below 8 (`vex_ops.CMP_*`).
     pub fn sse_bin_i(&mut self, op: vex_ops.VBinI, dst: asm.Xmm, src: asm.XRm, imm: u8) -> Result<(), asm.EncError> {
         let d = op.desc();
         check_imm(d, imm, 8)?;
