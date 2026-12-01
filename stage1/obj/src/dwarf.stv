@@ -1,1 +1,233 @@
-// The debug sections: line table, abbreviations, and info entries.
+// The DWARF v5 debug sections: `.debug_line` with one sequence per function that has line rows,
+// and a one-unit `.debug_info` / `.debug_abbrev` whose `DW_AT_stmt_list` points at it.
+import image;
+import stub;
+import std.mem;
+import std.vec;
+
+const LINE_BASE: i64 = -5;
+const LINE_RANGE: u64 = 14;
+const OPCODE_BASE: u8 = 13;
+const STD_OPCODE_LENGTHS: [u8; 12] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
+
+const DW_LNS_COPY: u8 = 1;
+const DW_LNS_ADVANCE_PC: u8 = 2;
+const DW_LNS_ADVANCE_LINE: u8 = 3;
+const DW_LNS_SET_FILE: u8 = 4;
+const DW_LNS_SET_COLUMN: u8 = 5;
+const DW_LNE_END_SEQUENCE: u8 = 1;
+const DW_LNE_SET_ADDRESS: u8 = 2;
+const DW_LNCT_PATH: u64 = 1;
+const DW_LNCT_DIRECTORY_INDEX: u64 = 2;
+const DW_FORM_STRING: u64 = 0x08;
+const DW_FORM_UDATA: u64 = 0x0f;
+
+// The producer the compile unit names.
+const PRODUCER: &str = "stave stage0";
+
+// code 1, DW_TAG_compile_unit, DW_CHILDREN_no; then (attribute, form): producer string, name
+// string, comp_dir string, stmt_list sec_offset, low_pc addr, high_pc data8 (a length); 0 0; 0.
+const ABBREV: [u8; 18] = [1, 0x11, 0, 0x25, 0x08, 0x03, 0x08, 0x1b, 0x08, 0x10, 0x17, 0x11, 0x01, 0x12, 0x07, 0, 0, 0];
+
+pub fn uleb(out: &mut vec.Vec<u8>, v: u64) {
+    let mut x = v;
+    loop {
+        let b = (x & 0x7f) as% u8;
+        x = x >> 7;
+        if x == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+pub fn sleb(out: &mut vec.Vec<u8>, v: i64) {
+    let mut x = v;
+    loop {
+        let b = (x & 0x7f) as% u8;
+        x = x >> 7;
+        if (x == 0 && (b & 0x40) == 0) || (x == -1 && (b & 0x40) != 0) {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+// The bytes of s but its NULs (one would end the name early), then a NUL.
+fn cstr(out: &mut vec.Vec<u8>, s: &[u8]) {
+    for i in 0..s.len() {
+        if s[i] != 0 { out.push(s[i]); }
+    }
+    out.push(0);
+}
+
+pub fn push32(out: &mut vec.Vec<u8>, v: u32) {
+    for i in 0..4u32 {
+        out.push((v >> (8 * i)) as% u8);
+    }
+}
+
+pub fn debug_abbrev() -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    v.extend_from_slice(&ABBREV);
+    return v;
+}
+
+// `.debug_info`: one v5 compile unit over [low, low + len), line table at offset 0.
+pub fn debug_info(cu_name: &[u8], comp_dir: &[u8], low: u64, len: u64) -> vec.Vec<u8> {
+    let mut die = vec.Vec::<u8>.new();
+    uleb(&mut die, 1);
+    cstr(&mut die, mem.str_bytes(PRODUCER));
+    cstr(&mut die, cu_name);
+    cstr(&mut die, comp_dir);
+    push32(&mut die, 0);
+    stub.push64(&mut die, low);
+    stub.push64(&mut die, len);
+    let mut out = vec.Vec::<u8>.new();
+    push32(&mut out, (8 + die.len()) as% u32);
+    out.push(5);
+    out.push(0);
+    out.push(0x01);
+    out.push(8);
+    push32(&mut out, 0);
+    out.extend_from_slice(die.as_slice());
+    return out;
+}
+
+// `.debug_line` of img: `FileId(n)` is file entry n + 1; entry 0 (the v5 primary file) repeats
+// file 0, or is `cu_name` when there is no file (entry 1 must exist: the line program starts at
+// file 1). Directory 0 is `comp_dir`, then each distinct file directory in first-use order.
+// `funcs` are the function symbols in slot order, `addr` their slot addresses; `order` lists each
+// function's rows sorted by offset (stable), `order[lo..hi]` for the function whose rows are lo..hi.
+pub fn debug_line(img: &image.Image, funcs: &[u32], addr: &[u64], order: &[u32]) -> vec.Vec<u8> {
+    let nf = img.files();
+    // directory of each file: 0 for comp_dir, else 1 + the index of the first file with that dir
+    let mut first = vec.Vec::<u32>.new();
+    let mut file_dir = vec.Vec::<u64>.with_capacity(nf);
+    for f in 0..nf {
+        let d = img.file_dir(f);
+        let mut k: u64 = 0;
+        if !d.eq(img.opts.comp_dir.as_slice()) {
+            let fs = first.as_slice();
+            let mut j: usize = 0;
+            while j < fs.len() && !img.file_dir(fs[j] as usize).eq(d) {
+                j = j + 1;
+            }
+            if j == fs.len() { first.push(f as% u32); }
+            k = (j + 1) as u64;
+        }
+        file_dir.push(k);
+    }
+    let mut hdr = vec.Vec::<u8>.new();
+    hdr.push(1);
+    hdr.push(1);
+    hdr.push(1);
+    hdr.push(LINE_BASE as% u8);
+    hdr.push(LINE_RANGE as% u8);
+    hdr.push(OPCODE_BASE);
+    hdr.extend_from_slice(&STD_OPCODE_LENGTHS);
+    hdr.push(1);
+    uleb(&mut hdr, DW_LNCT_PATH);
+    uleb(&mut hdr, DW_FORM_STRING);
+    uleb(&mut hdr, (first.len() + 1) as u64);
+    cstr(&mut hdr, img.opts.comp_dir.as_slice());
+    for j in 0..first.len() {
+        cstr(&mut hdr, img.file_dir(first.as_slice()[j] as usize));
+    }
+    hdr.push(2);
+    uleb(&mut hdr, DW_LNCT_PATH);
+    uleb(&mut hdr, DW_FORM_STRING);
+    uleb(&mut hdr, DW_LNCT_DIRECTORY_INDEX);
+    uleb(&mut hdr, DW_FORM_UDATA);
+    if nf == 0 {
+        uleb(&mut hdr, 2);
+        for _ in 0..2usize {
+            cstr(&mut hdr, img.opts.cu_name.as_slice());
+            uleb(&mut hdr, 0);
+        }
+    } else {
+        uleb(&mut hdr, (nf + 1) as u64);
+        cstr(&mut hdr, img.file_name(0));
+        uleb(&mut hdr, file_dir.as_slice()[0]);
+        for f in 0..nf {
+            cstr(&mut hdr, img.file_name(f));
+            uleb(&mut hdr, file_dir.as_slice()[f]);
+        }
+    }
+    let mut prog = vec.Vec::<u8>.new();
+    for i in 0..funcs.len() {
+        let (lo, hi) = img.rows(funcs[i] as usize);
+        if lo < hi { sequence(&mut prog, img, addr[i], img.size(funcs[i] as usize), &order[lo..hi]); }
+    }
+    let mut out = vec.Vec::<u8>.with_capacity(12 + hdr.len() + prog.len());
+    push32(&mut out, (8 + hdr.len() + prog.len()) as% u32);
+    out.push(5);
+    out.push(0);
+    out.push(8);
+    out.push(0);
+    push32(&mut out, hdr.len() as% u32);
+    out.extend_from_slice(hdr.as_slice());
+    out.extend_from_slice(prog.as_slice());
+    return out;
+}
+
+// One sequence: the function at addr of len bytes, its rows (ids of the row columns) by offset.
+fn sequence(out: &mut vec.Vec<u8>, img: &image.Image, addr: u64, len: u64, rows: &[u32]) {
+    out.push(0);
+    out.push(9);
+    out.push(DW_LNE_SET_ADDRESS);
+    stub.push64(out, addr);
+    let mut file: u64 = 1;
+    let mut line: i64 = 1;
+    let mut col: u64 = 0;
+    let mut off: u64 = 0;
+    let offs = img.row_offsets();
+    for k in 0..rows.len() {
+        let w = rows[k] as usize;
+        let f = (img.row_file(w) as u64) + 1;
+        let c = img.row_col(w) as u64;
+        if f != file {
+            out.push(DW_LNS_SET_FILE);
+            uleb(out, f);
+            file = f;
+        }
+        if c != col {
+            out.push(DW_LNS_SET_COLUMN);
+            uleb(out, c);
+            col = c;
+        }
+        let o = offs[w] as u64;
+        let da = if o > off then o - off else 0;
+        let mut dl = (img.row_line(w) as i64) - line;
+        if dl < LINE_BASE || dl >= LINE_BASE + (LINE_RANGE as% i64) {
+            out.push(DW_LNS_ADVANCE_LINE);
+            sleb(out, dl);
+            dl = 0;
+        }
+        let special = ((dl - LINE_BASE) as% u64) + LINE_RANGE * da + (OPCODE_BASE as u64);
+        if special <= 255 {
+            out.push(special as% u8);
+        } else {
+            if da != 0 {
+                out.push(DW_LNS_ADVANCE_PC);
+                uleb(out, da);
+            }
+            if dl != 0 {
+                out.push(DW_LNS_ADVANCE_LINE);
+                sleb(out, dl);
+            }
+            out.push(DW_LNS_COPY);
+        }
+        line = img.row_line(w) as i64;
+        off = off + da;
+    }
+    if len > off {
+        out.push(DW_LNS_ADVANCE_PC);
+        uleb(out, len - off);
+    }
+    out.push(0);
+    out.push(1);
+    out.push(DW_LNE_END_SEQUENCE);
+}

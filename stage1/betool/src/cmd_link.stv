@@ -1,8 +1,47 @@
-// `betool link`: the entry of the verb.
+// `betool link OBJIN -o FILE`: reads the link input text OBJIN (contracts/obj-input.md), links it,
+// and writes the ELF to FILE. Exit 0 written; 1 the text or the link refused (`OBJIN:LINE: error:
+// MSG`, or `betool: link: MSG`); 2 usage, or a file that cannot be read or written.
+import cmd_objin;
+import obj.elf;
+import obj.objin;
 import std.io;
+import std.mem;
 import std.string;
+import std.vec;
 
 pub fn run(args: &[string.String]) -> i32 {
-    io.eprint("betool: link is not built\n");
-    return 2;
+    if args.len() != 5 || !args[3].as_bytes().eq(mem.str_bytes("-o")) {
+        io.eprint("betool: usage: betool link OBJIN -o FILE\n");
+        return 2;
+    }
+    let mut src = vec.Vec::<u8>.new();
+    if !cmd_objin.read_input(&args[2], &mut src) { return 2; }
+    match objin.read(src.as_slice()) {
+        Result.Ok(img) => {
+            match elf.link(&img) {
+                Result.Ok(b) => {
+                    let out = &args[4];
+                    match io.write_file(out.as_str(), b.as_slice()) {
+                        Result.Ok(_) => { return 0; }
+                        Result.Err(e) => {
+                            io.eprint(f"betool: cannot write {out}: {e}\n");
+                            return 2;
+                        }
+                    }
+                }
+                Result.Err(m) => {
+                    let mut v = vec.Vec::<u8>.new();
+                    v.extend_from_slice(mem.str_bytes("betool: link: "));
+                    v.extend_from_slice(m.as_slice());
+                    v.push(10);
+                    let _ = io.write_all(2, v.as_slice());
+                    return 1;
+                }
+            }
+        }
+        Result.Err(f) => {
+            cmd_objin.report(&args[2], &f);
+            return 1;
+        }
+    }
 }

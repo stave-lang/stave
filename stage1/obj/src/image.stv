@@ -1,1 +1,393 @@
-// The image under construction: sections, symbols, and the layout of the output file.
+// The image under construction: the machine, the layout options, the source files of the line
+// table, and the symbols (in declaration order, which is the order of `.text`, of each data section,
+// and of `.symtab`) with their code or data bytes, relocations, and line rows. The ELF writer
+// (`elf.link`) reads it; `objin` reads and writes it as text (contracts/obj-input.md).
+//
+// A symbol is declared once by name (a relocation may name it before it is defined) and defined at
+// most once. The relocations and rows added after a definition belong to it, so each symbol's
+// relocations and rows are one run of their columns, in the order added.
+import ir.bytes;
+import prims.col;
+import prims.ragged;
+import prims.xxhash;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+// The machines: `e_machine` 62 and 183.
+pub const M_X86_64: u8 = 0;
+pub const M_AARCH64: u8 = 1;
+
+// What a symbol is.
+pub const S_UNDEF: u8 = 0;
+pub const S_FUNC: u8 = 1;
+pub const S_RODATA: u8 = 2;
+pub const S_DATA: u8 = 3;
+pub const S_BSS: u8 = 4;
+
+// Relocation kinds (reloc.stv: their fields and machines). `R_A64_LDST_LO12 + shift`, shift 0..4,
+// is the load/store imm12 of an access of 2^shift bytes.
+pub const R_X86_PC32: u8 = 0;
+pub const R_ABS64: u8 = 1;
+pub const R_ABS64_BODY: u8 = 2;
+pub const R_A64_BRANCH26: u8 = 3;
+pub const R_A64_ADR_PAGE21: u8 = 4;
+pub const R_A64_ADD_LO12: u8 = 5;
+pub const R_A64_LDST_LO12: u8 = 6;
+pub const N_RELOC_KINDS: u8 = 11;
+
+// The results of a definition.
+pub const DEF_OK: u8 = 0;
+pub const DEF_UNKNOWN: u8 = 1;
+pub const DEF_TWICE: u8 = 2;
+pub const DEF_ALIGN: u8 = 3;
+
+// Layout and content options; `release` and `debug` are the two presets of a machine.
+pub struct Options {
+    // Virtual address of the ELF header; page aligned.
+    pub base_addr: u64,
+    // Segment alignment (`p_align`).
+    pub page_size: u64,
+    // Alignment of each function slot.
+    pub func_align: u32,
+    // Slot padding for in-place patching: capacity = align_up(len + max(min, len * percent / 100)).
+    pub slack: bool,
+    pub slack_min: u32,
+    pub slack_percent: u32,
+    // Every reference to a function goes through its jump-table stub.
+    pub jump_table: bool,
+    // Spare trap-filled bytes at the end of `.text` (with the jump table only).
+    pub text_reserve: u32,
+    // `.debug_abbrev`, `.debug_info`, `.debug_line`.
+    pub debug_info: bool,
+    // `.symtab`, `.strtab`.
+    pub symtab: bool,
+    pub cu_name: vec.Vec<u8>,
+    pub comp_dir: vec.Vec<u8>,
+}
+
+impl Options {
+    // Packed layout, symbols and line tables, no patching support.
+    pub fn release(m: u8) -> Options {
+        let mut cu = vec.Vec::<u8>.new();
+        bytes.push_str(&mut cu, "main.stv");
+        let mut dir = vec.Vec::<u8>.new();
+        dir.push(46);
+        return Options.{
+            base_addr: 0x40_0000,
+            page_size: if m == M_AARCH64 then 0x1_0000 else 0x1000,
+            func_align: 16,
+            slack: false,
+            slack_min: 0,
+            slack_percent: 0,
+            jump_table: false,
+            text_reserve: 0,
+            debug_info: true,
+            symtab: true,
+            cu_name: cu,
+            comp_dir: dir,
+        };
+    }
+
+    // Padded slots, a jump table, and a 64 KiB reserve.
+    pub fn debug(m: u8) -> Options {
+        let mut o = Options.release(m);
+        o.slack = true;
+        o.slack_min = 32;
+        o.slack_percent = 25;
+        o.jump_table = true;
+        o.text_reserve = 0x1_0000;
+        return o;
+    }
+}
+
+pub fn is_pow2(x: u64) -> bool {
+    return x != 0 && (x & (x - 1)) == 0;
+}
+
+pub struct Image {
+    pub machine: u8,
+    pub opts: Options,
+    // the entry symbol, or NONE
+    pub entry: u32,
+    names: ragged.Ragged<u8>,
+    hash: vec.Vec<u32>,
+    // open addressing over `hash`: symbol ids, NONE for an empty slot
+    slots: vec.Vec<u32>,
+    kind: vec.Vec<u8>,
+    // data and bss: the alignment; a function: 1
+    alignment: vec.Vec<u32>,
+    // bss: the size; else the length of the bytes
+    size: vec.Vec<u64>,
+    body_at: vec.Vec<usize>,
+    pool: vec.Vec<u8>,
+    rel_lo: vec.Vec<u32>,
+    rel_hi: vec.Vec<u32>,
+    r_off: vec.Vec<u32>,
+    r_kind: vec.Vec<u8>,
+    r_sym: vec.Vec<u32>,
+    r_add: vec.Vec<i64>,
+    row_lo: vec.Vec<u32>,
+    row_hi: vec.Vec<u32>,
+    w_off: vec.Vec<u32>,
+    w_file: vec.Vec<u32>,
+    w_line: vec.Vec<u32>,
+    w_col: vec.Vec<u32>,
+    file_dir: ragged.Ragged<u8>,
+    file_name: ragged.Ragged<u8>,
+    // the symbol defined last: relocations and rows go to it
+    open: u32,
+}
+
+impl Image {
+    pub fn new(machine: u8, opts: Options) -> Image {
+        return Image.{
+            machine: machine,
+            opts: opts,
+            entry: NONE,
+            names: ragged.Ragged::<u8>.new(),
+            hash: vec.Vec::<u32>.new(),
+            slots: col.filled(16, NONE),
+            kind: vec.Vec::<u8>.new(),
+            alignment: vec.Vec::<u32>.new(),
+            size: vec.Vec::<u64>.new(),
+            body_at: vec.Vec::<usize>.new(),
+            pool: vec.Vec::<u8>.new(),
+            rel_lo: vec.Vec::<u32>.new(),
+            rel_hi: vec.Vec::<u32>.new(),
+            r_off: vec.Vec::<u32>.new(),
+            r_kind: vec.Vec::<u8>.new(),
+            r_sym: vec.Vec::<u32>.new(),
+            r_add: vec.Vec::<i64>.new(),
+            row_lo: vec.Vec::<u32>.new(),
+            row_hi: vec.Vec::<u32>.new(),
+            w_off: vec.Vec::<u32>.new(),
+            w_file: vec.Vec::<u32>.new(),
+            w_line: vec.Vec::<u32>.new(),
+            w_col: vec.Vec::<u32>.new(),
+            file_dir: ragged.Ragged::<u8>.new(),
+            file_name: ragged.Ragged::<u8>.new(),
+            open: NONE,
+        };
+    }
+
+    // The number of symbols.
+    pub fn len(&self) -> usize {
+        return self.kind.len();
+    }
+
+    // The id of `name`, or NONE.
+    pub fn lookup(&self, name: &[u8]) -> u32 {
+        let h = xxhash.hash32(name, 0);
+        let s = self.slots.as_slice();
+        let mask = s.len() - 1;
+        let mut at = (h as usize) & mask;
+        while s[at] != NONE {
+            let id = s[at];
+            if self.hash.as_slice()[id as usize] == h && self.names.row(id as usize).eq(name) { return id; }
+            at = (at + 1) & mask;
+        }
+        return NONE;
+    }
+
+    // Declares `name` (an existing name returns its id); defining it is separate.
+    pub fn declare(&mut self, name: &[u8]) -> u32 {
+        let found = self.lookup(name);
+        if found != NONE { return found; }
+        let id = col.ids(self.kind.len());
+        let h = xxhash.hash32(name, 0);
+        self.names.push_row(name);
+        self.hash.push(h);
+        self.kind.push(S_UNDEF);
+        self.alignment.push(1);
+        self.size.push(0);
+        self.body_at.push(0);
+        self.rel_lo.push(0);
+        self.rel_hi.push(0);
+        self.row_lo.push(0);
+        self.row_hi.push(0);
+        if self.kind.len() * 2 > self.slots.len() {
+            let cap = self.slots.len() * 2;
+            let mut slots = col.filled(cap, NONE);
+            {
+                let s = slots.as_mut_slice();
+                let hs = self.hash.as_slice();
+                for k in 0..hs.len() {
+                    let mut at = (hs[k] as usize) & (cap - 1);
+                    while s[at] != NONE {
+                        at = (at + 1) & (cap - 1);
+                    }
+                    s[at] = k as% u32;
+                }
+            }
+            self.slots = slots;
+        } else {
+            let s = self.slots.as_mut_slice();
+            let mask = s.len() - 1;
+            let mut at = (h as usize) & mask;
+            while s[at] != NONE {
+                at = (at + 1) & mask;
+            }
+            s[at] = id;
+        }
+        return id;
+    }
+
+    pub fn name(&self, id: usize) -> &[u8] from self {
+        return self.names.row(id);
+    }
+
+    pub fn kind(&self, id: usize) -> u8 {
+        return self.kind.as_slice()[id];
+    }
+
+    pub fn alignment(&self, id: usize) -> u32 {
+        return self.alignment.as_slice()[id];
+    }
+
+    // A bss object's size, else the length of the symbol's bytes.
+    pub fn size(&self, id: usize) -> u64 {
+        return self.size.as_slice()[id];
+    }
+
+    // The code or data bytes (none for bss and undefined symbols).
+    pub fn body(&self, id: usize) -> &[u8] from self {
+        let k = self.kind.as_slice()[id];
+        if k == S_UNDEF || k == S_BSS { return &self.pool.as_slice()[0..0]; }
+        let at = self.body_at.as_slice()[id];
+        return &self.pool.as_slice()[at..at + (self.size.as_slice()[id] as usize)];
+    }
+
+    // The relocations of symbol id: rows lo..hi of the relocation columns.
+    pub fn relocs(&self, id: usize) -> (usize, usize) {
+        return (self.rel_lo.as_slice()[id] as usize, self.rel_hi.as_slice()[id] as usize);
+    }
+
+    pub fn reloc_off(&self, r: usize) -> u32 {
+        return self.r_off.as_slice()[r];
+    }
+
+    pub fn reloc_kind(&self, r: usize) -> u8 {
+        return self.r_kind.as_slice()[r];
+    }
+
+    pub fn reloc_sym(&self, r: usize) -> u32 {
+        return self.r_sym.as_slice()[r];
+    }
+
+    pub fn reloc_addend(&self, r: usize) -> i64 {
+        return self.r_add.as_slice()[r];
+    }
+
+    // The line rows of function id: rows lo..hi of the row columns, in the order added.
+    pub fn rows(&self, id: usize) -> (usize, usize) {
+        return (self.row_lo.as_slice()[id] as usize, self.row_hi.as_slice()[id] as usize);
+    }
+
+    pub fn row_offsets(&self) -> &[u32] from self {
+        return self.w_off.as_slice();
+    }
+
+    pub fn row_file(&self, w: usize) -> u32 {
+        return self.w_file.as_slice()[w];
+    }
+
+    pub fn row_line(&self, w: usize) -> u32 {
+        return self.w_line.as_slice()[w];
+    }
+
+    pub fn row_col(&self, w: usize) -> u32 {
+        return self.w_col.as_slice()[w];
+    }
+
+    pub fn files(&self) -> usize {
+        return self.file_dir.rows();
+    }
+
+    pub fn file_dir(&self, f: usize) -> &[u8] from self {
+        return self.file_dir.row(f);
+    }
+
+    pub fn file_name(&self, f: usize) -> &[u8] from self {
+        return self.file_name.row(f);
+    }
+
+    // Adds a source file to the line table (an existing one returns its id).
+    pub fn add_file(&mut self, dir: &[u8], name: &[u8]) -> u32 {
+        for f in 0..self.file_dir.rows() {
+            if self.file_dir.row(f).eq(dir) && self.file_name.row(f).eq(name) { return f as% u32; }
+        }
+        self.file_dir.push_row(dir);
+        self.file_name.push_row(name);
+        return col.ids(self.file_dir.rows() - 1);
+    }
+
+    fn define(&mut self, id: u32, k: u8, b: &[u8], size: u64, alignment: u32) -> u8 {
+        if (id as usize) >= self.kind.len() { return DEF_UNKNOWN; }
+        if self.kind.as_slice()[id as usize] != S_UNDEF { return DEF_TWICE; }
+        if k != S_FUNC && !is_pow2(alignment as u64) { return DEF_ALIGN; }
+        let i = id as usize;
+        self.kind.as_mut_slice()[i] = k;
+        self.alignment.as_mut_slice()[i] = alignment;
+        self.size.as_mut_slice()[i] = size;
+        self.body_at.as_mut_slice()[i] = self.pool.len();
+        self.pool.extend_from_slice(b);
+        let nr = col.ids(self.r_off.len());
+        self.rel_lo.as_mut_slice()[i] = nr;
+        self.rel_hi.as_mut_slice()[i] = nr;
+        let nw = col.ids(self.w_off.len());
+        self.row_lo.as_mut_slice()[i] = nw;
+        self.row_hi.as_mut_slice()[i] = nw;
+        self.open = id;
+        return DEF_OK;
+    }
+
+    pub fn define_func(&mut self, id: u32, code: &[u8]) -> u8 {
+        return self.define(id, S_FUNC, code, code.len() as u64, 1);
+    }
+
+    pub fn define_rodata(&mut self, id: u32, b: &[u8], alignment: u32) -> u8 {
+        return self.define(id, S_RODATA, b, b.len() as u64, alignment);
+    }
+
+    pub fn define_data(&mut self, id: u32, b: &[u8], alignment: u32) -> u8 {
+        return self.define(id, S_DATA, b, b.len() as u64, alignment);
+    }
+
+    pub fn define_bss(&mut self, id: u32, size: u64, alignment: u32) -> u8 {
+        let none = [0u8; 0];
+        return self.define(id, S_BSS, &none, size, alignment);
+    }
+
+    // A relocation of the symbol defined last (a function or data object; false otherwise).
+    pub fn add_reloc(&mut self, off: u32, kind: u8, sym: u32, addend: i64) -> bool {
+        if self.open == NONE { return false; }
+        let k = self.kind.as_slice()[self.open as usize];
+        if k != S_FUNC && k != S_RODATA && k != S_DATA { return false; }
+        self.r_off.push(off);
+        self.r_kind.push(kind);
+        self.r_sym.push(sym);
+        self.r_add.push(addend);
+        self.rel_hi.as_mut_slice()[self.open as usize] = col.ids(self.r_off.len());
+        return true;
+    }
+
+    // A line row of the function defined last (false when that is no function).
+    pub fn add_row(&mut self, off: u32, file: u32, line: u32, column: u32) -> bool {
+        if self.open == NONE || self.kind.as_slice()[self.open as usize] != S_FUNC { return false; }
+        self.w_off.push(off);
+        self.w_file.push(file);
+        self.w_line.push(line);
+        self.w_col.push(column);
+        self.row_hi.as_mut_slice()[self.open as usize] = col.ids(self.w_off.len());
+        return true;
+    }
+
+    // Sets the entry point (false: no such symbol).
+    pub fn set_entry(&mut self, id: u32) -> bool {
+        if (id as usize) >= self.kind.len() { return false; }
+        self.entry = id;
+        return true;
+    }
+}
