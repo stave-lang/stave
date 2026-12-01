@@ -32,6 +32,7 @@ import tc_facts;
 import tc_traits;
 import tc_useful;
 import ir.types;
+import prims.search;
 import prims.sort;
 import std.idx;
 import std.vec;
@@ -110,6 +111,12 @@ pub struct Typeck {
     // (`headless_impls`)
     pub hl_name: vec.Vec<u32>,
     pub hl_m: vec.Vec<u32>,
+    // the methods of impls with a struct or enum head, by (head, name) sorted, and their decls:
+    // of inherent impls, of trait impls (`adt_impls`)
+    pub ai_key: vec.Vec<u64>,
+    pub ai_m: vec.Vec<u32>,
+    pub at_key: vec.Vec<u64>,
+    pub at_m: vec.Vec<u32>,
     // the pattern walk of `tc_pat`: pattern rows, the type each matches, the binding mode
     pub pat_row: vec.Vec<u32>,
     pub pat_ty: vec.Vec<u32>,
@@ -1006,6 +1013,49 @@ pub fn headless_impls(ds: &decls.Decls) -> (vec.Vec<u32>, vec.Vec<u32>) {
         imps.push(ps.as_slice()[i]);
     }
     return (names, imps);
+}
+
+// The methods of impls with a struct or enum head, keyed `search.pair(head, name)` and sorted
+// (methods of one key in declaration order): of the inherent impls, then of the trait impls. An
+// impl is a trait impl when its signature has a trait ref (`trait_of`, NONE: none): one whose
+// trait path names no trait, or a trait with other arguments than it takes, is inherent, as for
+// stage0 (`sigs.rs` `build_impl`: no `trait_ref`), whatever its syntax says.
+pub fn adt_impls(ds: &decls.Decls, trait_of: &[u32]) -> (vec.Vec<u64>, vec.Vec<u32>, vec.Vec<u64>, vec.Vec<u32>) {
+    let mut ik = vec.Vec::<u64>.new();
+    let mut im = vec.Vec::<u32>.new();
+    let mut tk = vec.Vec::<u64>.new();
+    let mut tm = vec.Vec::<u32>.new();
+    for m in 0..ds.decls() {
+        if ds.kind.as_slice()[m] != decls.DK_METHOD { continue; }
+        let p = ds.parent.as_slice()[m];
+        if p == NONE || ds.kind.as_slice()[p as usize] != decls.DK_IMPL { continue; }
+        let h = ds.impl_head.as_slice()[p as usize];
+        if h == NONE { continue; }
+        let key = search.pair(h, ds.name.as_slice()[m]);
+        if trait_of[p as usize] == NONE {
+            ik.push(key);
+            im.push(m as% u32);
+        } else {
+            tk.push(key);
+            tm.push(m as% u32);
+        }
+    }
+    let (a, b) = by_key(ik.as_slice(), im.as_slice());
+    let (c, d) = by_key(tk.as_slice(), tm.as_slice());
+    return (a, b, c, d);
+}
+
+// Keys sorted, and the values in their order (equal keys in input order).
+fn by_key(keys: &[u64], vals: &[u32]) -> (vec.Vec<u64>, vec.Vec<u32>) {
+    let perm = sort.sort_perm(keys);
+    let mut ks = vec.Vec::<u64>.with_capacity(keys.len());
+    let mut vs = vec.Vec::<u32>.with_capacity(keys.len());
+    for k in 0..perm.len() {
+        let i = perm.as_slice()[k] as usize;
+        ks.push(keys[i]);
+        vs.push(vals[i]);
+    }
+    return (ks, vs);
 }
 
 // Whether v (decided) is a gather / scatter index for want as it is: a vector of unsigned lanes

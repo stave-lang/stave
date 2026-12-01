@@ -126,10 +126,10 @@ impl tc_rows.Typeck {
         let key = search.pair(sg.cx.tab.a_of(c), s);
         // every candidate is asked in the same round, also after one that waits
         let mut wait = false;
-        let mut k = search.lower_bound(ds.inh_key.as_slice(), key);
+        let mut k = search.lower_bound(self.ai_key.as_slice(), key);
         let mut prev = NONE;
-        while k < ds.inh_key.len() && ds.inh_key.as_slice()[k] == key {
-            let m = ds.inh_decl.as_slice()[k];
+        while k < self.ai_key.len() && self.ai_key.as_slice()[k] == key {
+            let m = self.ai_m.as_slice()[k];
             let imp = ds.parent.as_slice()[m as usize];
             k = k + 1;
             // an impl's first method of the name is the one looked up
@@ -165,10 +165,10 @@ impl tc_rows.Typeck {
         // `fargs`
         let mut ms = vec.Vec::<u32>.new();
         let mut qo = vec.Vec::<u32>.new();
-        let mut t = search.lower_bound(ds.tr_key.as_slice(), key);
+        let mut t = search.lower_bound(self.at_key.as_slice(), key);
         let mut prev = NONE;
-        while t < ds.tr_key.len() && ds.tr_key.as_slice()[t] == key {
-            let m = ds.tr_decl.as_slice()[t];
+        while t < self.at_key.len() && self.at_key.as_slice()[t] == key {
+            let m = self.at_m.as_slice()[t];
             let imp = ds.parent.as_slice()[m as usize];
             t = t + 1;
             if imp == prev { continue; }
@@ -212,7 +212,7 @@ impl tc_rows.Typeck {
             let m = self.hl_m.as_slice()[k];
             k = k + 1;
             let imp = ds.parent.as_slice()[m as usize];
-            if ds.impl_trait_ty.as_slice()[imp as usize] == NONE { continue; }
+            if !self.trait_impl(imp) { continue; }
             let tp = self.takes_part(ds, imp, owner);
             if tp != tc_traits.A_YES {
                 if tp == tc_traits.A_WAIT { r = tp; }
@@ -258,7 +258,7 @@ impl tc_rows.Typeck {
         for k in lo..hi {
             let m = self.hl_m.as_slice()[k];
             let imp = ds.parent.as_slice()[m as usize];
-            if (ds.impl_trait_ty.as_slice()[imp as usize] == NONE) != inherent || imp == prev { continue; }
+            if self.trait_impl(imp) == inherent || imp == prev { continue; }
             prev = imp;
             if !inherent {
                 let tp = self.takes_part(ds, imp, owner);
@@ -307,6 +307,13 @@ impl tc_rows.Typeck {
         self.tq.qargs.extend_from_slice(&fargs.as_slice()[a0..a0 + n0]);
         let (x, y, z) = self.impl_method(sg, ds, mh.as_slice()[0], c);
         return (x, y, z, true);
+    }
+
+    // Whether impl decl imp is a trait impl: its signature has a trait ref (`traits.Impls`
+    // `trait_of`). Every lookup reads this one answer, so an impl whose trait path names no
+    // trait is inherent to all of them (`tc_rows.adt_impls`).
+    fn trait_impl(&self, imp: u32) -> bool {
+        return self.tq.tr.im.trait_of.as_slice()[imp as usize] != NONE;
     }
 
     // The package type c belongs to for trait impls (`traits.lookup_pkg`).
@@ -504,14 +511,14 @@ impl tc_rows.Typeck {
             let mut ms = vec.Vec::<u32>.new();
             if sg.cx.tab.tag_of(c) == types.TK_ADT {
                 let key = search.pair(sg.cx.tab.a_of(c), s);
-                let mut k = search.lower_bound(ds.inh_key.as_slice(), key);
-                while k < ds.inh_key.len() && ds.inh_key.as_slice()[k] == key {
-                    ms.push(ds.inh_decl.as_slice()[k]);
+                let mut k = search.lower_bound(self.ai_key.as_slice(), key);
+                while k < self.ai_key.len() && self.ai_key.as_slice()[k] == key {
+                    ms.push(self.ai_m.as_slice()[k]);
                     k = k + 1;
                 }
-                k = search.lower_bound(ds.tr_key.as_slice(), key);
-                while k < ds.tr_key.len() && ds.tr_key.as_slice()[k] == key {
-                    ms.push(ds.tr_decl.as_slice()[k]);
+                k = search.lower_bound(self.at_key.as_slice(), key);
+                while k < self.at_key.len() && self.at_key.as_slice()[k] == key {
+                    ms.push(self.at_m.as_slice()[k]);
                     k = k + 1;
                 }
             }
@@ -530,7 +537,7 @@ impl tc_rows.Typeck {
                 let generic = gl[imp as usize + 1] != gl[imp as usize];
                 let a = self.tq.applies(sg, e, imp, c);
                 if a == tc_traits.A_WAIT || self.tq.tr.view_refused || (a == tc_traits.A_NO && generic && vw) { unsure = true; }
-                if a != tc_traits.A_YES || ds.impl_trait_ty.as_slice()[imp as usize] == NONE { continue; }
+                if a != tc_traits.A_YES || !self.trait_impl(imp) { continue; }
                 let p = traits.decl_pkg(ds, self.tq.tr.pk.mod_pkg.as_slice(), imp);
                 let tp = self.takes_part(ds, imp, owner);
                 if tp == tc_traits.A_WAIT { unsure = true; }

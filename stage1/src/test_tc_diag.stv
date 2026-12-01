@@ -530,6 +530,23 @@ test fn impl_in_error_and_view_refused() {
     debug.assert(!test_kit.has(ms, "`bk`"), "a view refused: no E0208");
 }
 
+// An impl whose trait path names no trait (an unknown name, a struct, a trait given arguments it
+// does not take) has no trait ref: it is inherent to every lookup, so its method wins over the
+// trait impls of the name, on a value, through the type, and as a pattern step; no E0908.
+test fn impl_of_no_trait_is_inherent() {
+    let (d, tc, ty) = run("trait K1 {\n    fn k(&self) -> u32;\n    fn ks() -> u32;\n}\ntrait K2 {\n    fn k(&self) -> u32;\n    fn ks() -> u32;\n}\nstruct S {\n    a: u32,\n}\nstruct NT {\n    b: u32,\n}\nimpl K1 for u32 {\n    fn k(&self) -> u32 { return 1; }\n    fn ks() -> u32 { return 1; }\n}\nimpl K2 for u32 {\n    fn k(&self) -> u32 { return 2; }\n    fn ks() -> u32 { return 2; }\n}\nimpl NoTrait for u32 {\n    fn k(&self) -> u32 { return 3; }\n    fn ks() -> u32 { return 3; }\n}\nimpl K1 for S {\n    fn k(&self) -> u32 { return 1; }\n    fn ks() -> u32 { return 1; }\n}\nimpl NT for S {\n    fn k(&self) -> u32 { return 4; }\n    fn ks() -> u32 { return 4; }\n}\nimpl K1<u8> for bool {\n    fn k(&self) -> u32 { return 5; }\n    fn ks() -> u32 { return 5; }\n}\nimpl K2 for bool {\n    fn k(&self) -> u32 { return 6; }\n    fn ks() -> u32 { return 6; }\n}\nfn main() {\n    let x: u32 = 1;\n    let s = S.{ a: 1 };\n    let a: u32 = x.k();\n    let b: u32 = s.k();\n    let c: u32 = u32.ks();\n    let e: u32 = true.k();\n    match x { u32.ks => {} _ => {} }\n}\n");
+    let mut n = 0u32;
+    for k in 0..tc.dg.len() {
+        let c = tc.dg.code.as_slice()[k];
+        if c == 908 || c == 208 { n = n + 1; }
+    }
+    debug.assert(n == 0, "no member lookup report: the inherent method is found");
+    let m = messages(&d);
+    debug.assert(occurrences(m.as_slice(), "is not a value\n") == 1, "a pattern step naming the inherent method is no pattern");
+    // the calls on a value are typed; the call through the type is not modeled yet (`?`)
+    debug.assert(occurrences(ty.as_slice(), " ?\n") == 1, "the calls on values are decided");
+}
+
 // The number of times needle occurs in hay.
 fn occurrences(hay: &[u8], needle: &str) -> u32 {
     let n = mem.str_bytes(needle);

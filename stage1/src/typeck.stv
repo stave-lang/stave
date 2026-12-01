@@ -2026,6 +2026,10 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         args: vec.Vec::<u32>.new(),
         hl_name: hl_name,
         hl_m: hl_m,
+        ai_key: vec.Vec::<u64>.new(),
+        ai_m: vec.Vec::<u32>.new(),
+        at_key: vec.Vec::<u64>.new(),
+        at_m: vec.Vec::<u32>.new(),
         pat_row: vec.Vec::<u32>.new(),
         pat_ty: vec.Vec::<u32>.new(),
         pat_mode: vec.Vec::<u8>.new(),
@@ -2101,6 +2105,11 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
     tc.op_tm = op_tm;
     tc.op_imp = op_imp;
     tc.op_im = op_im;
+    let (ai_key, ai_m, at_key, at_m) = tc_rows.adt_impls(ds, tc.tq.tr.im.trait_of.as_slice());
+    tc.ai_key = ai_key;
+    tc.ai_m = ai_m;
+    tc.at_key = at_key;
+    tc.at_m = at_m;
     // rounds (`tc_traits`): the bodies that asked a trait question without an answer are checked
     // again after the questions are solved
     let mut todo = vec.Vec::<u32>.new();
