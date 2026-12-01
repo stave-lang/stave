@@ -35,14 +35,19 @@
 # `!incomplete` (`<at>`: `g<node>` or `f<fn>`, a fn with no call-graph node); an acyclic bound
 # its bytes or `-`. A text stage0 does not build has the dump `refused <reason>` and an empty
 # T.uses: `nomain` and `nostack` are equal when betool refuses too (exit 1, counted apart);
-# `codegen unsupported: ..` is counted apart (stage1 has no code generation to give the INPUT
+# `codegen unsupported: ..` of a fn without a body (an extern import: stage0 links no C) is
+# counted apart, at most stk_max_unbuilt texts (stage1 has no code generation to give the INPUT
 # part); any other reason fails the gate.
 # Fails below the floors (the counts of the corpus when the gate was written: texts compared, fns
-# in them, texts refused by both), when stage0's dump did not build, run, or write a file for a
-# text, and on each difference.
+# in them, texts refused by both, and the shapes the compared dumps hold), above the ceiling of
+# texts not built, when stage0's dump did not build, run, or write a file for a text, and on each
+# difference.
 stk_min_compared=2036
 stk_min_fns=293716
 stk_min_refused=4
+stk_max_unbuilt=30
+# texts with members, slots, threads, table rows, unbounded mains, mains with an acyclic bound
+stk_min_shapes="76 154 186 186 78 76"
 stk_dir="$OUT/stack"
 stk_w="$stk_dir/w"
 mkdir -p "$stk_dir"
@@ -150,7 +155,7 @@ for stk_t in $TARGETS; do
           fi
           continue
           ;;
-        "refused codegen unsupported: "*)
+        "refused codegen unsupported: "*" without a body (extern imports need a C linker)")
           stk_cg=$((stk_cg + 1))
           continue
           ;;
@@ -188,10 +193,12 @@ done
 # what the compared dumps cover
 xargs cat < "$stk_dir/compared.txt" > "$stk_dir/all.txt" 2>/dev/null || true
 stk_fns=$(awk '$1 == "fns" { s += $2 } END { print s + 0 }' "$stk_dir/all.txt")
-stk_cov=$(awk '$1 == "members" && $2 > 0 { mem++ } $1 == "slot" { slot++ } $1 == "thread" { th++ }
+stk_shapes=$(awk '$1 == "members" && $2 > 0 { mem++ } $1 == "slot" { slot++ } $1 == "thread" { th++ }
   $1 == "main" && $2 ~ /^!/ { unb++ } $1 == "main" && $3 != "-" { acy++ } $1 == "row" { row++ }
-  END { printf "%d with members, %d slots, %d threads, %d table rows, %d mains unbounded (%d with an acyclic bound)",
-    mem, slot, th, row, unb, acy }' "$stk_dir/all.txt")
+  END { print mem + 0, slot + 0, th + 0, row + 0, unb + 0, acy + 0 }' "$stk_dir/all.txt")
+stk_cov=$(echo "$stk_shapes" | awk '{ printf "%d with members, %d slots, %d threads, %d table rows, %d mains unbounded (%d with an acyclic bound)",
+  $1, $2, $3, $4, $5, $6 }')
+stk_short=$(echo "$stk_shapes $stk_min_shapes" | awk '{ for (i = 1; i <= 6; i++) if ($i < $(i + 6)) printf " %s %d < %d", i, $i, $(i + 6) }')
 stk_s4=$(date +%s)
 echo "stage1-be-gate: stack: $stk_all compared, $stk_all_eq equal"
 echo "stage1-be-gate: stack: $stk_fns fns; $stk_cov"
@@ -207,5 +214,13 @@ if [ "$stk_fns" -lt "$stk_min_fns" ]; then
 fi
 if [ "$stk_all_ref" -lt "$stk_min_refused" ]; then
   echo "stage1-be-gate: stack: $stk_all_ref texts refused by both, fewer than the floor $stk_min_refused"
+  fail=1
+fi
+if [ "$stk_all_cg" -gt "$stk_max_unbuilt" ]; then
+  echo "stage1-be-gate: stack: $stk_all_cg texts not built by stage0, more than the ceiling $stk_max_unbuilt"
+  fail=1
+fi
+if [ -n "$stk_short" ]; then
+  echo "stage1-be-gate: stack: shapes below their floors (field: count < floor):$stk_short"
   fail=1
 fi
