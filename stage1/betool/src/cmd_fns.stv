@@ -6,6 +6,7 @@
 // the generator refuses is `fn ID fault TEXT`. Exit 0 printed; 1 the IR text refused; 2 usage or
 // an unreadable FILE.
 import ir.bytes;
+import ir.canon;
 import ir.features;
 import ir.load;
 import ir.model;
@@ -100,12 +101,14 @@ pub fn run(args: &[string.String]) -> i32 {
             return 2;
         }
     }
-    let ld = load.load(src.as_slice());
+    let mut ld = load.load(src.as_slice());
     if !ld.ok() {
         let msg = ld.errs.render(file.as_bytes());
         let _ = io.write_all(2, msg.as_slice());
         return 1;
     }
+    // the canonical module, as stage0 builds from: ids of a text that is not canonical differ
+    canon.canon(&mut ld.m);
     let cx = roles.ctx(&ld.m, ld.m.mode == model.MODE_RELEASE, features.baseline(ld.m.target));
     let mut out = vec.Vec::<u8>.new();
     bytes.push_str(&mut out, "fns 1\n");

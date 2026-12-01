@@ -1,9 +1,7 @@
 // The one analysis pass of the code generator: the reverse postorder of the reachable blocks,
 // loop nesting depth, and value liveness as the block-local register cache needs it: which
 // values are used outside their defining block (they live in their frame home across block
-// boundaries) and which are used at all. Blocks and values are the fn's local ids. Also the
-// loads that read their slot in place.
-import ir.generated.ir_text_terminals as tk;
+// boundaries) and which are used at all. Blocks and values are the fn's local ids.
 import ir.model;
 import prims.col;
 import std.vec;
@@ -195,87 +193,4 @@ pub fn analyze(m: &model.Module, f: u32) -> Analysis {
         }
     }
     return Analysis.{ rpo: rpo, loop_depth: loop_depth, def_block: def_block, escapes: escapes, used: used };
-}
-
-// Whether operand row k is the value v.
-fn is_value(m: &model.Module, k: usize, v: u32) -> bool {
-    return m.opnd_kind.as_slice()[k] == model.O_VALUE && m.opnd_id.as_slice()[k] == v;
-}
-
-fn count_use(m: &model.Module, k: usize, uses: &mut [u8]) {
-    if m.opnd_kind.as_slice()[k] != model.O_VALUE { return; }
-    let v = m.opnd_id.as_slice()[k] as usize;
-    if v < uses.len() { uses[v] = uses[v] +| 1; }
-}
-
-// Per value of fn `f`: the slot a load reads in place, else `NONE`. The value of `%v = load %s`
-// (`%s` a `slot`) qualifies when its one use is the next thing its block runs and that use copies
-// the value out as it runs: the stored value of a `store`, an argument of a `call` / `call.ind`,
-// or the operand of the block's `ret`. Nothing runs between the load and that copy, so the slot's
-// bytes are still the loaded value and may be the home of `%v`.
-pub fn in_place_loads(m: &model.Module, f: u32) -> vec.Vec<u32> {
-    let fi = f as usize;
-    let blo = m.fn_blk_lo.as_slice()[fi] as usize;
-    let nb = m.fn_blk_n.as_slice()[fi] as usize;
-    let nv = m.fn_val_n.as_slice()[fi] as usize;
-    let mut out = col.filled(nv, NONE);
-    let mut uses = col.filled(nv, 0u8);
-    let mut slot = col.filled(nv, false);
-    for b in blo..blo + nb {
-        let il = m.blk_ins_lo.as_slice()[b] as usize;
-        let ih = il + m.blk_ins_n.as_slice()[b] as usize;
-        for i in il..ih {
-            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-            let on = m.ins_opnd_n.as_slice()[i] as usize;
-            for o in ol..ol + on {
-                count_use(m, o, uses.as_mut_slice());
-            }
-            let r = m.ins_res.as_slice()[i];
-            if m.ins_op.as_slice()[i] == tk.IR_T_KW_SLOT && r != NONE && (r as usize) < nv { slot.as_mut_slice()[r as usize] = true; }
-        }
-        let top = m.blk_topnd.as_slice()[b];
-        if top != NONE { count_use(m, top as usize, uses.as_mut_slice()); }
-        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-        let tn = m.blk_tgt_n.as_slice()[b] as usize;
-        for t in tl..tl + tn {
-            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
-            let on = m.tgt_opnd_n.as_slice()[t] as usize;
-            for o in ol..ol + on {
-                count_use(m, o, uses.as_mut_slice());
-            }
-        }
-    }
-    for b in blo..blo + nb {
-        let il = m.blk_ins_lo.as_slice()[b] as usize;
-        let ih = il + m.blk_ins_n.as_slice()[b] as usize;
-        for k in il..ih {
-            if m.ins_op.as_slice()[k] != tk.IR_T_KW_LOAD { continue; }
-            let v = m.ins_res.as_slice()[k];
-            if v == NONE || (v as usize) >= nv { continue; }
-            if m.ins_opnd_n.as_slice()[k] == 0 { continue; }
-            let p = m.ins_opnd_lo.as_slice()[k] as usize;
-            if m.opnd_kind.as_slice()[p] != model.O_VALUE { continue; }
-            let s = m.opnd_id.as_slice()[p];
-            if (s as usize) >= nv || !slot.as_slice()[s as usize] || uses.as_slice()[v as usize] != 1 { continue; }
-            let mut copied_out = false;
-            if k + 1 < ih {
-                let n = k + 1;
-                let op = m.ins_op.as_slice()[n];
-                let ol = m.ins_opnd_lo.as_slice()[n] as usize;
-                let on = m.ins_opnd_n.as_slice()[n] as usize;
-                if op == tk.IR_T_KW_STORE {
-                    copied_out = on > 1 && is_value(m, ol + 1, v);
-                } else if (op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND) && on > 0 {
-                    for o in ol + 1..ol + on {
-                        if is_value(m, o, v) { copied_out = true; }
-                    }
-                }
-            } else {
-                let top = m.blk_topnd.as_slice()[b];
-                copied_out = m.blk_tkind.as_slice()[b] == model.TM_RET && top != NONE && is_value(m, top as usize, v);
-            }
-            if copied_out { out.as_mut_slice()[v as usize] = s; }
-        }
-    }
-    return out;
 }
