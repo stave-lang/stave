@@ -180,7 +180,7 @@ impl tc_rows.Typeck {
             if lt == NONE || lt == UNK || lt == ERR { return false; }
             let el = if tab.tag_of(lt) == types.TK_VECTOR then tab.a_of(lt) else lt;
             if tab.tag_of(el) != types.TK_INT { return false; }
-            let (mag, big, _) = consteval.parse_int(tc_rows.tok_text(t, set, cut, self.it, a, false));
+            let (mag, big, _) = consteval.parse_int(consteval.tok_text(t, set, cut, self.it, a, false));
             return big || mag >= tab.int_bits(el) as u64;
         }
         for r in self.fx_lo..self.fx.rows() {

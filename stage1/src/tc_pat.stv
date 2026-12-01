@@ -200,7 +200,7 @@ impl tc_rows.Typeck {
             return;
         }
         if dk == decls.DK_CONST {
-            self.const_pattern(sg, n, d, ty, m, slot);
+            self.const_pattern(sg, set, t, cut, tree, n, d, ty, m, slot);
             return;
         }
         if dk != decls.DK_ERROR { self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE); }
@@ -216,11 +216,11 @@ impl tc_rows.Typeck {
     // `not-value`, as for a struct's method.
     fn builtin_headed(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, n: usize, a: u32) {
         if sg.cx.uses.unresolved(self.it, (n - self.base) as% u32) { return; }
-        let (pk, px, py) = sigs.prim_of(tc_rows.tok_text(t, set, cut, self.it, a, false));
+        let (pk, px, py) = sigs.prim_of(consteval.tok_text(t, set, cut, self.it, a, false));
         let step = a + 2;
         if pk >= 1 && pk <= 3 && consteval.tk(t, a + 1) == terminals.T_DOT && consteval.tk(t, step) == terminals.T_IDENT {
             let ty = prim_ty(&mut sg.cx.tab, pk, px, py);
-            if pk == 2 && tc_rows.tok_text(t, set, cut, self.it, step, false).eq(mem.str_bytes("load_first_fault")) {
+            if pk == 2 && consteval.tok_text(t, set, cut, self.it, step, false).eq(mem.str_bytes("load_first_fault")) {
                 let mask = tc_builtins.mask_of(&mut sg.cx.tab, ty);
                 self.report_span(208, tc_rows.C_RESERVED, step, step, n as% u32, ty, mask, NONE);
                 return;
@@ -390,7 +390,7 @@ impl tc_rows.Typeck {
 
     // A const pattern n naming const d against type ty in mode m: its type has `==` (E0206), is
     // the value's (E0201), and its value is the constructor.
-    fn const_pattern(&mut self, sg: &mut sigs.Sigs, n: usize, d: u32, ty: u32, m: u8, slot: u32) {
+    fn const_pattern(&mut self, sg: &mut sigs.Sigs, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, n: usize, d: u32, ty: u32, m: u8, slot: u32) {
         let ct = sg.cx.ty.as_slice()[d as usize];
         if ct != ERR && !scalar_eq(&sg.cx.tab, ct) {
             self.no_eq_pattern(&sg.cx.tab, n, ct);
@@ -410,13 +410,24 @@ impl tc_rows.Typeck {
             return;
         }
         let tag = sg.cx.tab.tag_of(ct);
-        if st != consteval.CV_OK || (tag != types.TK_INT && tag != types.TK_BOOL) {
+        if st != consteval.CV_OK {
             self.pat_unk = true;
             return;
         }
         let mag = cs.mag.as_slice()[d as usize];
         if tag == types.TK_BOOL {
             self.set_ctor(slot, tc_useful.C_BOOL, 0, if mag != 0 then 1u64 else 0u64, 0, 0);
+            return;
+        }
+        if tag != types.TK_INT && tag != types.TK_CHAR {
+            // a value of no finite constructor set (a float): stage0 keys it by the pattern's
+            // text
+            let (h, known) = node_hash(set, t, cut, self.it, tree, n);
+            if known {
+                self.set_ctor(slot, tc_useful.C_OPAQUE, 0, h, 0, 0);
+            } else {
+                self.pat_unk = true;
+            }
             return;
         }
         let (h, l) = tc_useful.signed(cs.neg.as_slice()[d as usize], 0, mag);
@@ -445,7 +456,7 @@ impl tc_rows.Typeck {
             neg[j] = ng;
             let mut ok = true;
             if lt == terminals.T_INT_LIT {
-                let b = tc_rows.tok_text(t, set, cut, self.it, tok, false);
+                let b = consteval.tok_text(t, set, cut, self.it, tok, false);
                 let (mg, bg, suf) = consteval.parse_int(b);
                 ok = suf != 255;
                 let (mh, ml) = if bg then consteval.parse_wide(b) else (0u64, mg);
@@ -463,8 +474,8 @@ impl tc_rows.Typeck {
                 kind[j] = L_STR;
                 vh[j] = tc_useful.SIGN;
             } else if lt == terminals.T_CHAR_LIT {
-                let b = tc_rows.quoted_text(t, set, cut, self.it, tok);
-                let (cnt, cp) = if b.len() >= 2 then tc_rows.unescape(&b[1..b.len() - 1]) else (NONE, 0u32);
+                let b = consteval.quoted_text(t, set, cut, self.it, tok);
+                let (cnt, cp) = if b.len() >= 2 then consteval.unescape(&b[1..b.len() - 1]) else (NONE, 0u32);
                 ok = cnt == 1;
                 kind[j] = L_CHAR;
                 vh[j] = tc_useful.SIGN;
@@ -1009,11 +1020,11 @@ fn node_hash(set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, it: u32,
     let k = consteval.tk(t, z);
     let mut e = zs;
     if k == terminals.T_STR_LIT || k == terminals.T_CHAR_LIT {
-        e = zs + tc_rows.quoted_text(t, set, cut, it, z).len();
+        e = zs + consteval.quoted_text(t, set, cut, it, z).len();
     } else if k == terminals.T_R_PAREN || k == terminals.T_R_BRACE {
         e = zs + 1;
     } else if k == terminals.T_IDENT || k == terminals.T_INT_LIT || k == terminals.T_FLOAT_LIT || k == terminals.T_KW_TRUE || k == terminals.T_KW_FALSE {
-        e = zs + tc_rows.tok_text(t, set, cut, it, z, k == terminals.T_FLOAT_LIT).len();
+        e = zs + consteval.tok_text(t, set, cut, it, z, k == terminals.T_FLOAT_LIT).len();
     } else {
         return (0, false);
     }

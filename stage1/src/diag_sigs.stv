@@ -361,6 +361,18 @@ pub fn int_bounds(d: &mut diag.Diags, buf: &mut vec.Vec<u8>, tab: &types.Table, 
     d.arg("max", buf.as_slice());
 }
 
+// Type ty as shown, or the kind of a literal without a type (`consteval.LIT_INT`, `LIT_FLOAT`).
+fn lit_or_type(buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, ty: u32) {
+    if ty == consteval.LIT_INT {
+        buf.extend_from_slice(mem.str_bytes("{integer}"));
+    } else if ty == consteval.LIT_FLOAT {
+        buf.extend_from_slice(mem.str_bytes("{float}"));
+    } else {
+        let sc = [0u32, 0u32, 0u32, 0u32];
+        display(buf, sg, ds, nm, &sc, ty);
+    }
+}
+
 // Each row const evaluation reported (`consteval.Reports`) as a diagnostic; an operand is its
 // span's text as written.
 pub fn eval_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items) {
@@ -389,17 +401,29 @@ pub fn eval_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
         let ty = r.ty.as_slice()[k];
         let x = r.x.as_slice()[k];
         if code == consteval.EV_NO_TYPE || code == consteval.EV_INFER {
-            d.begin(202, if code == consteval.EV_INFER then "infer" else "");
+            d.begin(202, if code == consteval.EV_INFER then "infer" else if x == consteval.LIT_FLOAT then "float" else "");
             d.arg("literal", src);
         } else if code == consteval.EV_MISMATCH {
             d.begin(201, "no-cast");
             buf.clear();
-            display(&mut buf, sg, ds, nm, &sc, ty);
+            lit_or_type(&mut buf, sg, ds, nm, ty);
             d.arg("expected", buf.as_slice());
             buf.clear();
-            if x == consteval.LIT_INT { buf.extend_from_slice(mem.str_bytes("{integer}")); } else { display(&mut buf, sg, ds, nm, &sc, x); }
+            lit_or_type(&mut buf, sg, ds, nm, x);
             d.arg("found", buf.as_slice());
             d.arg("operand", src);
+        } else if code == consteval.EV_NO_OP {
+            d.begin(206, "");
+            d.arg("op", src);
+            buf.clear();
+            display(&mut buf, sg, ds, nm, &sc, ty);
+            d.arg("type", buf.as_slice());
+        } else if code == consteval.EV_FLOAT {
+            d.begin(203, "float");
+            d.arg("literal", src);
+            buf.clear();
+            display(&mut buf, sg, ds, nm, &sc, ty);
+            d.arg("type", buf.as_slice());
         } else if code == consteval.EV_LOSSY {
             d.begin(204, "");
             buf.clear();

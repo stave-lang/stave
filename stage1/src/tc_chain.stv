@@ -175,7 +175,7 @@ impl tc_rows.Typeck {
         if ft == terminals.T_IDENT {
             self.head_state(sg, ds, nm, set, t, cut, tree, r, head);
             if self.chain.as_slice()[r] == S_ERR && self.acc.as_slice()[r] == NONE {
-                let ty = self.bt.type_head(&mut sg.cx.tab, tc_rows.tok_text(t, set, cut, self.it, a, false));
+                let ty = self.bt.type_head(&mut sg.cx.tab, consteval.tok_text(t, set, cut, self.it, a, false));
                 let s = nm.tok_str.as_slice()[a as usize];
                 if ty != UNK {
                     self.set_chain(r, S_TYPE, ty);
@@ -830,7 +830,7 @@ impl tc_rows.Typeck {
                     self.report_span(208, 0, p + 1, p + 1, r as% u32, recv, NONE, NONE);
                 }
                 if recv != ERR && recv != UNK && e != ERR && e != UNK {
-                    let i = lit_index(tc_rows.tok_text(t, set, cut, self.it, p + 1, false)) as% u32;
+                    let i = lit_index(consteval.tok_text(t, set, cut, self.it, p + 1, false)) as% u32;
                     let x = self.fact(p + 1, tc_facts.T_TUPLE, NONE, i, tc_facts.ref_depth(&sg.cx.tab, recv), 0, NONE, NONE);
                     self.fx.set_val(x, e);
                 }
@@ -2307,7 +2307,7 @@ impl tc_rows.Typeck {
         if recv == NONE { return self.err(); }
         let inner = peel_refs(tab, recv);
         if tab.tag_of(inner) != types.TK_TUPLE { return ERR; }
-        let i = lit_index(tc_rows.tok_text(t, set, cut, self.it, tok, false));
+        let i = lit_index(consteval.tok_text(t, set, cut, self.it, tok, false));
         let xs = tab.x(inner);
         if i >= xs.len() { return ERR; }
         return xs[i];

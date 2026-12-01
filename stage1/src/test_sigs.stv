@@ -200,6 +200,27 @@ test fn size_of_in_signatures() {
 // (the shape cannot arise from the shipped packages, which declare it on no such fn).
 const RUNTIME_ENTRY_LINE: &str = "{\"kind\":\"diagnostic\",\"code\":\"E0709\",\"severity\":\"error\",\"message\":\"a runtime entry fn cannot declare `needs`\",\"case\":\"\",\"primary\":{\"file\":\"/probe/lib709/std/string.stv\",\"line\":23,\"col\":28,\"len\":10,\"offset\":130},\"related\":[{\"span\":{\"file\":\"/probe/lib709/std/string.stv\",\"line\":23,\"col\":28,\"len\":10,\"offset\":130},\"label\":\"`needs` here\"}],\"fix\":{\"description\":\"remove `needs(...)` here, and call the feature-specific code through a `dispatch` function\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
 
+test fn float_and_char_values() {
+    let src = "const F1: f64 = 0.1 + 0.2;\nconst F2: f32 = 16777217.0;\nconst F3: f64 = 5.5 % 2.0;\nconst F4: f64 = -0.0;\nconst F5: f64 = 9007199254740993u64 as~ f64;\nconst F6: f32 = 0.1f64 as~ f32;\nconst F7: f32 = 5f32;\nconst C1: char = 'z';\nconst C2: char = 98u8 as char;\nconst N1: usize = 'c' as usize - 97;\nconst N2: u8 = -5.0f64 as| u8;\nconst N3: i8 = 300.7f64 as| i8;\nconst N4: i32 = -2.9f64 as| i32;\nconst N5: u8 = true as u8 + 1;\nconst B1: bool = (0.0f64 / 0.0) != (0.0f64 / 0.0);\nconst B2: bool = 'a' < 'b';\nconst AG: (f32, char) = (1.5, 'q');\nconst BAD1: f32 = 1e39;\nconst BAD2: f64 = 1.0 & 2.0;\nconst BAD3: u8 = 'a' as u8;\nconst BAD4: f64 = 1;\nconst U16: f16 = 1.0;\nfn main() -> i32 { return 0; }\n";
+    let (o, sg) = build(src);
+    debug.assert(value_is(&o, &sg, "F1", false, 0x3fd3_3333_3333_3334) && value_is(&o, &sg, "F2", false, 0x4b80_0000), "a float is its bits in its format, read once in it");
+    debug.assert(value_is(&o, &sg, "F3", false, 0x3ff8_0000_0000_0000) && value_is(&o, &sg, "F4", false, 0x8000_0000_0000_0000), "`%` truncates; a folded minus flips the sign of zero");
+    debug.assert(value_is(&o, &sg, "F5", false, 0x4340_0000_0000_0000) && value_is(&o, &sg, "F6", false, 0x3dcc_cccd), "`as~` rounds to nearest even");
+    debug.assert(value_is(&o, &sg, "F7", false, 0x40a0_0000), "an int literal with a float suffix");
+    debug.assert(value_is(&o, &sg, "C1", false, 122) && value_is(&o, &sg, "C2", false, 98) && value_is(&o, &sg, "N1", false, 2), "chars and their casts");
+    debug.assert(value_is(&o, &sg, "N2", false, 0) && value_is(&o, &sg, "N3", false, 127) && value_is(&o, &sg, "N4", true, 2), "`as|` from a float saturates and truncates");
+    debug.assert(value_is(&o, &sg, "N5", false, 2) && value_is(&o, &sg, "B1", false, 1) && value_is(&o, &sg, "B2", false, 1), "`bool` to int, NaN != NaN, char order");
+    let (lo, n, _) = consteval.const_leaves(&sg.cx, o.item(o.module("main"), "AG"));
+    debug.assert(lo != NONE && n == 2 && sg.cx.consts.pmag.as_slice()[lo as usize] == 0x3fc0_0000 && sg.cx.consts.pmag.as_slice()[lo as usize + 1] == 113, "a tuple of a float and a char");
+    debug.assert(fails(&o, &sg, "BAD1") && fails(&o, &sg, "BAD2") && fails(&o, &sg, "BAD3") && fails(&o, &sg, "BAD4"), "an infinite literal, an operator floats lack, a lossy `as`, an int literal for a float");
+    let (st, _, _) = const_of(&o, &sg, "U16");
+    debug.assert(st == consteval.CV_UNSUP, "an `f16` value is not held");
+    let (_, lg) = build("fn f(a: [u8; 1.0], b: [u8; (true + true) as usize], c: [u8; 1e400f64 as| usize]) {}\nfn main() -> i32 { return 0; }\n");
+    let r = &lg.cx.rep;
+    debug.assert(r.len() == 3 && r.code.as_slice()[0] == consteval.EV_MISMATCH && r.x.as_slice()[0] == consteval.LIT_FLOAT, "a float literal where a length is expected");
+    debug.assert(r.code.as_slice()[1] == consteval.EV_NO_OP && r.code.as_slice()[2] == consteval.EV_FLOAT, "an operator `bool` lacks; an infinite literal");
+}
+
 test fn static_values() {
     let src = "struct T2 { x: u32 }\nstruct P { a: u8, b: u16 }\nconst C: u32 = 5;\nconst OVER: u8 = 255 + 1;\nstatic S1: u32 = 7;\nstatic S2: u32 = C * 2;\nstatic S3: u32 = S1;\nstatic OV: u8 = 255 + 1;\nstatic OPT: Option<u32> = Option.None;\nstatic SZ: usize = size_of::<T2>();\nstatic AG: P = P.{ a: 1, b: 2 };\nstatic REP: [u32; 3] = [C; 3];\nfn main() -> i32 { return 0; }\n";
     let (o, sg) = build(src);
