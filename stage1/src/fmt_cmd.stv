@@ -1,0 +1,245 @@
+// `stage1 fmt [PATH...] [--check]` (contracts/cli-stage1.md): stage0's `stave fmt` verb, its
+// command line, file order, output, and exit codes; messages start `stage1:` where stage0's
+// start `stave:`.
+//
+// Each argument is a file, or a directory standing for every `.stv` file below it (hidden
+// directories and symbolic links below it are skipped); no argument means `.`. Files are handled
+// in Rust's `Path` order (`paths.cmp`), a path given twice once, each on its own:
+// - a file with lexical or syntax diagnostics is left unchanged, its diagnostics go to stderr,
+//   and the exit status is 1;
+// - a file already in the canonical layout (`pretty`) is not written;
+// - `--check` writes nothing: it prints the path of each file that would change on stdout, one
+//   per line, and exits 1 if there is any.
+// A path that cannot be read or written stops the run (exit 2); a result that fails the
+// printer's self-check is an internal error (exit 3).
+import diag_out;
+import paths;
+import pretty;
+import text;
+import std.env;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+const EXIT_OK: i32 = 0;
+const EXIT_USER: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+const EXIT_BUG: i32 = 3;
+
+// Whether f is a flag stage0's command line knows: another is "unknown", one of these but
+// `--check` is one `fmt` "does not take".
+fn known_flag(f: &[u8]) -> bool {
+    let known = ["--release", "--target", "--features", "-o", "--compiler", "--dump", "--dump-dir", "--diagnostics", "--timings", "--cache", "--runner", "--filter", "--exact", "--input", "--timeout", "--watch", "--alloc-check", "--json", "--dry-run", "--check", "--op", "--help", "--all", "--min-size", "--baseline", "--write-baseline", "--interp"];
+    for k in 0..known.len() {
+        if text.eq_str(f, known[k]) { return true; }
+    }
+    return false;
+}
+
+fn usage_error(msg: &str) -> i32 {
+    io.eprint(f"stage1: {msg}\nrun `stave --help` for usage\n");
+    return EXIT_USAGE;
+}
+
+fn internal_error(msg: &str) -> i32 {
+    io.eprint(f"stage1: internal compiler error: {msg}\nnote: this is a bug in Stave (exit status 3), never in your program.\n");
+    return EXIT_BUG;
+}
+
+// The text of an OS error as Rust's `io::Error` prints it: the C library's message and the
+// error number.
+pub fn os_message(e: io.Error) -> string.String {
+    let n: i32 = match e {
+        io.Error.NotFound => 2,
+        io.Error.PermissionDenied => 13,
+        io.Error.IsDirectory => 21,
+        io.Error.Os(x) => x,
+        io.Error.InvalidData => 0 - 1,
+        io.Error.InvalidInput => 0 - 2,
+    };
+    if n == 0 - 1 { return string.String.from_str("stream did not contain valid UTF-8"); }
+    if n == 0 - 2 { return string.String.from_str("file name contained an unexpected NUL byte"); }
+    let m = match n {
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        5 => "Input/output error",
+        6 => "No such device or address",
+        9 => "Bad file descriptor",
+        12 => "Cannot allocate memory",
+        13 => "Permission denied",
+        16 => "Device or resource busy",
+        17 => "File exists",
+        20 => "Not a directory",
+        21 => "Is a directory",
+        22 => "Invalid argument",
+        23 => "Too many open files in system",
+        24 => "Too many open files",
+        26 => "Text file busy",
+        27 => "File too large",
+        28 => "No space left on device",
+        30 => "Read-only file system",
+        36 => "File name too long",
+        40 => "Too many levels of symbolic links",
+        122 => "Disk quota exceeded",
+        _ => "",
+    };
+    if mem.str_bytes(m).len() == 0 { return f"Unknown error {n} (os error {n})"; }
+    return f"{m} (os error {n})";
+}
+
+// The command line after `fmt`: the paths and `--check`, stage0's rules for `stave fmt`. Ok(true)
+// asks for the usage text.
+fn parse_args(paths_out: &mut vec.Vec<string.String>, check: &mut bool) -> Result<bool, string.String> {
+    let n = env.count();
+    // every argument is checked before any is read, as stage0 does (which also prints the bytes)
+    for k in 2..n {
+        if env.arg(k).is_none() { return Result.Err(f"argument {k} is not valid UTF-8"); }
+    }
+    let mut i: usize = 2;
+    while i < n {
+        let a = env.arg(i).unwrap();
+        i = i + 1;
+        let ab = a.as_bytes();
+        if text.eq_str(ab, "--") { return Result.Err(string.String.from_str("`--` is only accepted by `stave run`, not `stave fmt`")); }
+        if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") { return Result.Ok(true); }
+        if ab.len() == 0 || ab[0] != 45 || ab.len() == 1 {
+            paths_out.push(a);
+            continue;
+        }
+        // `--flag=value` splits at the first `=`
+        let mut flag = text.string_of(ab);
+        let mut inline = false;
+        match ab.find_byte(61) {
+            Option.Some(k) => {
+                if ab.len() >= 2 && ab[0] == 45 && ab[1] == 45 && k >= 2 {
+                    flag = text.string_of(&ab[0..k]);
+                    inline = true;
+                }
+            }
+            Option.None => {}
+        }
+        if !known_flag(flag.as_bytes()) { return Result.Err(f"unknown flag `{flag}`"); }
+        if !text.eq_str(flag.as_bytes(), "--check") { return Result.Err(f"`stave fmt` does not take {flag}"); }
+        if inline { return Result.Err(f"{flag} takes no value"); }
+        if *check { return Result.Err(f"{flag} given twice"); }
+        *check = true;
+    }
+    return Result.Ok(false);
+}
+
+// Appends path if it is not a directory, else every `.stv` file below it (hidden directories and
+// symbolic links skipped).
+fn collect(path: &str, files: &mut vec.Vec<string.String>) -> Result<(), io.Error> {
+    let k = io.kind(path)?;
+    if !k.is_dir() {
+        files.push(string.String.from_str(path));
+        return Result.Ok(());
+    }
+    let mut todo = vec.Vec::<string.String>.new();
+    todo.push(string.String.from_str(path));
+    while todo.len() > 0 {
+        let dir = todo.pop().unwrap();
+        let entries = io.read_dir(dir.as_str())?;
+        for e in 0..entries.len() {
+            let ent = entries.get_ref(e);
+            // a name that is not UTF-8 has no `&str` path
+            let (valid, _) = text.utf8_valid_up_to(ent.name.as_slice());
+            if valid < ent.name.len() { continue; }
+            let name = text.string_of(ent.name.as_slice());
+            let p = paths.join(dir.as_str(), name.as_str());
+            if !ent.kind.is_dir() && !ent.kind.is_file() { continue; }
+            // the entry itself, not what a symlink names (a target that is not UTF-8 is a symlink's)
+            match io.read_link(p.as_str()) {
+                Result.Ok(Option.Some(_)) => { continue; }
+                Result.Ok(Option.None) => {}
+                Result.Err(io.Error.InvalidData) => { continue; }
+                Result.Err(x) => { return Result.Err(x); }
+            }
+            if ent.kind.is_dir() {
+                if ent.name.len() == 0 || ent.name.as_slice()[0] != 46 { todo.push(p); }
+            } else if paths.has_extension(p.as_str(), "stv") {
+                files.push(p);
+            }
+        }
+    }
+    return Result.Ok(());
+}
+
+pub fn run() -> i32 {
+    let mut roots = vec.Vec::<string.String>.new();
+    let mut check = false;
+    match parse_args(&mut roots, &mut check) {
+        Result.Ok(help) => {
+            if help {
+                io.print("usage: stage1 fmt [PKG_DIR | FILE...] [--check]\n");
+                return EXIT_OK;
+            }
+        }
+        Result.Err(m) => { return usage_error(m.as_str()); }
+    }
+    if roots.len() == 0 { roots.push(string.String.from_str(".")); }
+    let mut found = vec.Vec::<string.String>.new();
+    for r in 0..roots.len() {
+        let root = roots.get_ref(r).as_str();
+        match collect(root, &mut found) {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                let m = os_message(e);
+                io.eprint(f"stage1: {root}: {m}\n");
+                return EXIT_USAGE;
+            }
+        }
+    }
+    let order = text.sorted(found.len(), fn(a: u32, b: u32) -> bool { return paths.cmp(found.get_ref(a as usize).as_str(), found.get_ref(b as usize).as_str()) < 0; });
+    let mut pr = pretty.printer();
+    let mut out = vec.Vec::<u8>.new();
+    let mut code = EXIT_OK;
+    for k in 0..order.len() {
+        let fi = order.as_slice()[k] as usize;
+        let name = found.get_ref(fi).as_str();
+        if k > 0 && paths.cmp(found.get_ref(order.as_slice()[k - 1] as usize).as_str(), name) == 0 { continue; }
+        let mut src = vec.Vec::<u8>.new();
+        match io.read_file(name) {
+            Result.Ok(b) => { src = b; }
+            Result.Err(e) => {
+                let m = os_message(e);
+                io.eprint(f"stage1: {name}: {m}\n");
+                return EXIT_USAGE;
+            }
+        }
+        let p = pr.parse(src.as_slice());
+        let r = pr.format(&p, &mut out);
+        if r == pretty.REFUSED {
+            let mut ft = diag_out.FileTable.sources();
+            ft.rank.push(0);
+            ft.path.push(mem.str_bytes(name));
+            ft.nsrc = 1;
+            let rows = p.d.order(ft.rank.as_slice());
+            let shown = diag_out.render(&p.d, rows.as_slice(), &ft, &p.set, false);
+            if p.d.bad.get() { return internal_error("a diagnostic could not be built from its registry template"); }
+            let _ = io.write_all(2, shown.as_slice());
+            code = EXIT_USER;
+            continue;
+        }
+        if r != pretty.OK {
+            let what = pretty.internal_what(r);
+            return internal_error(f"fmt: {name}: {what}");
+        }
+        if text.eq(out.as_slice(), src.as_slice()) { continue; }
+        if check {
+            io.print(f"{name}\n");
+            code = EXIT_USER;
+            continue;
+        }
+        match io.write_file(name, out.as_slice()) {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                let m = os_message(e);
+                io.eprint(f"stage1: {name}: {m}\n");
+                return EXIT_USAGE;
+            }
+        }
+    }
+    return code;
+}

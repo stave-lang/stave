@@ -15,7 +15,7 @@ cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # One tree always tests the same random cases in `test` and `test-shard`: proptest draws them from
@@ -82,6 +82,8 @@ case "$step" in
            cargo run -q --locked -p gen-tables ;;
   # stage1 dumps and diagnostics against stage0's on the conformance corpus and stage1 itself.
   stage1-gate) sh tools/ci-step/stage1-gate.sh ;;
+  # stage1's `fmt` against stage0's on every `.stv` file of std, runtime, stage1, tests, bench.
+  stage1-fmt-gate) sh tools/ci-step/stage1-fmt-gate.sh ;;
   # stage1's IR library against stage0's IR text: round trip of every dumped text, mutant verdicts.
   # K/N: only shard K of N of the corpus roots; the N shards together cover every root.
   stage1-ir-gate) sh tools/ci-step/stage1-ir-gate.sh "$@" ;;
@@ -114,7 +116,7 @@ case "$step" in
            esac
            if [ -n "${1:-}" ]; then "$0" test-shard "$1"; else "$0" test; fi ;;
   check-gates-rest)
-           "$0" stage1-rules; "$0" interp-gate; "$0" stage1-gate; "$0" stage1-test; "$0" gen-check; "$0" lang-budget; "$0" dup-gate ;;
+           "$0" stage1-rules; "$0" interp-gate; "$0" stage1-gate; "$0" stage1-fmt-gate; "$0" stage1-test; "$0" gen-check; "$0" lang-budget; "$0" dup-gate ;;
   check-gates)
            "$0" check-gates-rest; "$0" stage1-ir-gate; "$0" stage1-opt-gate ;;
   check)   "$0" check-test; "$0" check-gates ;;

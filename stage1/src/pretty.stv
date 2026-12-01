@@ -1,0 +1,877 @@
+// The pretty-printer of `stage1 fmt`: stage0's (crates/stave-syntax print.rs), rule for rule.
+// Tokens and comments are never added, removed, or reordered: only the whitespace between them
+// is chosen. On a line the spacing is fixed (`style`), indentation is 4 spaces, and no line is
+// ever wrapped by width. Where lines break:
+//
+// - Every item starts a line.
+// - A block (fn body, statement block, `match` statement, trait / impl / extern body) holds one
+//   statement or member per line, `}` on its own line. It stays on one line only when the source
+//   has it on one line and it holds at most one statement or member, and so do the blocks inside
+//   it. The blocks of one `if` / `else` chain, and of a `for` and its `tail`, are broken together.
+//   `{` never starts a line.
+// - `else` and `tail` follow a broken block's `}` on its line; after a one-line block they keep
+//   the source's line break.
+// - A list (`( )`, `[ ]`, `.{ }`, struct / enum / dispatch body, value `match` arms) is broken
+//   after its opener and before its closer iff the source has a line break directly after the
+//   opener (or a comment directly before the closer); its elements then sit one level deeper.
+// - Any other line break of the source stays where the separator is a space (not before `{`),
+//   and before the `.` of a field or method step: a continuation line, one level deeper than its
+//   statement, member, or list element. The line after a broken list's `,` and after an item's or
+//   member's `unsafe("..")` is no continuation.
+// - A comment on its own line keeps its own line, indented like the code that follows it (before
+//   a broken closer: like that bracket's elements). A comment after code stays on that line; such
+//   comments on consecutive lines start in one column, one space after the longest code of the
+//   run. Trailing whitespace in a comment is removed. A shebang line is kept as the first line.
+// - Blank lines: one is kept where the source has one or more before an item, a statement, a
+//   member, a line of a broken list, or a comment; none after an opener, before a closer, or
+//   inside a statement. None at the start of the file; the file ends with one newline.
+//
+// The layout comes from the parser itself: each item is run again through the machine with a
+// trace (`parse.trace_item`) that gives per token the rule whose production consumed it (`-` in
+// `Unary` is not `-` in `Add`, `<` in `GenericArgs` not `<` in `CmpOp`) and the node that owns
+// it. Every separator is checked by lexing the last tokens again (`1 .5` must not become `1.5`,
+// `& &x` not `&&x`), and the whole item at its end: an item whose tokens differ is copied
+// verbatim and counted as a fallback. `format` then checks the whole result: it parses without
+// diagnostics to the same tokens, AST, and comments.
+import ast;
+import diag;
+import diag_lex;
+import diag_syn;
+import generated.ll1_table;
+import generated.node_kinds;
+import generated.terminals;
+import items;
+import lex;
+import parse;
+import source;
+import text;
+import std.vec;
+
+const INDENT: usize = 4;
+const NONE: u32 = ast.NONE;
+// No node kind (a token or node without one).
+const NOK: u32 = 0xffff;
+
+// The layout of a bracket pair: broken (a line break after the opener and before the closer),
+// holding statements or members (else a list), a closure body (the expression goes on after
+// its `}`).
+const BR_ML: u8 = 1;
+const BR_BLOCK: u8 = 2;
+const BR_EXPR: u8 = 4;
+
+const SEP_NONE: u8 = 0;
+const SEP_SPACE: u8 = 1;
+const SEP_NEWLINE: u8 = 2;
+
+const K_BLOCK: u32 = node_kinds.KIND_BLOCK as u32;
+const K_EXTERN_FN: u32 = node_kinds.KIND_EXTERN_FN as u32;
+const K_EXTERN_ITEM: u32 = node_kinds.KIND_EXTERN_ITEM as u32;
+const K_FN_DECL: u32 = node_kinds.KIND_FN_DECL as u32;
+const K_FOR_STMT: u32 = node_kinds.KIND_FOR_STMT as u32;
+const K_GENERIC_ARGS: u32 = node_kinds.KIND_GENERIC_ARGS as u32;
+const K_GENERICS: u32 = node_kinds.KIND_GENERICS as u32;
+const K_IF_STMT: u32 = node_kinds.KIND_IF_STMT as u32;
+const K_IMPL_DECL: u32 = node_kinds.KIND_IMPL_DECL as u32;
+const K_LITERAL: u32 = node_kinds.KIND_LITERAL as u32;
+const K_PATTERN: u32 = node_kinds.KIND_PATTERN as u32;
+const K_POSTFIX: u32 = node_kinds.KIND_POSTFIX as u32;
+const K_PRIMARY: u32 = node_kinds.KIND_PRIMARY as u32;
+const K_RANGE_EXPR: u32 = node_kinds.KIND_RANGE_EXPR as u32;
+const K_SELF_PARAM: u32 = node_kinds.KIND_SELF_PARAM as u32;
+const K_STMT: u32 = node_kinds.KIND_STMT as u32;
+const K_STMT_ARM: u32 = node_kinds.KIND_STMT_ARM as u32;
+const K_TAIL_CLAUSE: u32 = node_kinds.KIND_TAIL_CLAUSE as u32;
+const K_TRAIT_DECL: u32 = node_kinds.KIND_TRAIT_DECL as u32;
+const K_TRAIT_FN: u32 = node_kinds.KIND_TRAIT_FN as u32;
+const K_TYPE_BASE: u32 = node_kinds.KIND_TYPE_BASE as u32;
+const K_UNARY: u32 = node_kinds.KIND_UNARY as u32;
+const K_UNSAFE: u32 = node_kinds.KIND_UNSAFE as u32;
+
+// Why `format` gives no text.
+pub const OK: u8 = 0;
+// The file has lexical or syntax diagnostics (in the `Parsed`): it is not formatted.
+pub const REFUSED: u8 = 1;
+// The result failed a self-check (a printer bug); `internal_what` says which.
+pub const INTERNAL_LAYOUT: u8 = 2;
+pub const INTERNAL_DIAGS: u8 = 3;
+pub const INTERNAL_TOKENS: u8 = 4;
+pub const INTERNAL_AST: u8 = 5;
+pub const INTERNAL_COMMENTS: u8 = 6;
+
+pub fn internal_what(code: u8) -> &str {
+    if code == INTERNAL_LAYOUT { return "an item could not be laid out"; }
+    if code == INTERNAL_DIAGS { return "the formatted text has diagnostics"; }
+    if code == INTERNAL_TOKENS { return "the formatted text has other tokens"; }
+    if code == INTERNAL_AST { return "the formatted text has another AST"; }
+    return "the formatted text has other comments";
+}
+
+// The tokens of one file: kinds and starts end with its `EOF` token.
+view struct File {
+    lx: &lex.Lexer,
+    src: &[u8],
+    kinds: &[u8],
+    starts: &[u32],
+}
+
+impl File {
+    fn end(&self, i: usize) -> usize {
+        return self.lx.token_end(self.src, self.kinds, self.starts, i);
+    }
+
+    // The source range of token i.
+    fn span(&self, i: usize) -> (usize, usize) {
+        let n = self.src.len();
+        let s0 = self.starts[i] as usize;
+        let s = if s0 < n then s0 else n;
+        let e0 = self.end(i);
+        let e = if e0 < s then s else if e0 > n then n else e0;
+        return (s, e);
+    }
+}
+
+fn is_trailing_space(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 13;
+}
+
+// What the source holds between consecutive tokens: the `//` comments (and the shebang line,
+// kept like a comment that starts the file) and the newlines.
+// - Comment c: `cs[c]..ce[c]` (trailing ` \t\r` cut), and `cn[c]` the newlines between the
+//   previous token or comment and it (0: it follows code on its line).
+// - Per token i (`EOF` included): comments `first[i]..first[i + 1]` lie between token i - 1 (or
+//   the file start) and it; `nl[i]` newlines between the last of them (else token i - 1) and it.
+pub struct Gaps {
+    cs: vec.Vec<u32>,
+    ce: vec.Vec<u32>,
+    cn: vec.Vec<u32>,
+    first: vec.Vec<u32>,
+    nl: vec.Vec<u32>,
+}
+
+impl Gaps {
+    fn scan(f: &File) -> Gaps {
+        let src = f.src;
+        let n = f.kinds.len();
+        let mut g = Gaps.{ cs: vec.Vec::<u32>.new(), ce: vec.Vec::<u32>.new(), cn: vec.Vec::<u32>.new(), first: vec.Vec::<u32>.with_capacity(n + 1), nl: vec.Vec::<u32>.with_capacity(n) };
+        let mut prev_end: usize = 0;
+        for i in 0..n {
+            g.first.push(g.cs.len() as% u32);
+            let st = f.starts[i] as usize;
+            let to = if st < src.len() then st else src.len();
+            let mut nl: u32 = 0;
+            let mut j = if prev_end < to then prev_end else to;
+            if i == 0 {
+                let se = lex.shebang_end(src);
+                let stop = if se < to then se else to;
+                if stop > 0 {
+                    let mut end = stop;
+                    while end > 0 && is_trailing_space(src[end - 1]) { end = end - 1; }
+                    g.push(0, end, 0);
+                    j = stop;
+                }
+            }
+            while j < to {
+                if src[j] == 10 {
+                    nl = nl + 1;
+                    j = j + 1;
+                } else if src[j] == 47 && j + 1 < src.len() && src[j + 1] == 47 {
+                    let stop = match src[j..to].find_byte(10) {
+                        Option.Some(p) => j + p,
+                        Option.None => to,
+                    };
+                    let mut end = stop;
+                    while end > j && is_trailing_space(src[end - 1]) { end = end - 1; }
+                    g.push(j, end, nl);
+                    nl = 0;
+                    j = stop;
+                } else {
+                    j = j + 1;
+                }
+            }
+            g.nl.push(nl);
+            prev_end = f.end(i);
+        }
+        g.first.push(g.cs.len() as% u32);
+        return g;
+    }
+
+    fn push(&mut self, s: usize, e: usize, nl: u32) {
+        self.cs.push(s as% u32);
+        self.ce.push(e as% u32);
+        self.cn.push(nl);
+    }
+
+    // The comments before token i: `lo(i)..hi(i)` (empty past the end).
+    fn lo(&self, i: usize) -> usize {
+        let f = self.first.as_slice();
+        if i + 1 >= f.len() { return 0; }
+        return f[i] as usize;
+    }
+
+    fn hi(&self, i: usize) -> usize {
+        let f = self.first.as_slice();
+        if i + 1 >= f.len() { return 0; }
+        return f[i + 1] as usize;
+    }
+
+    fn has_before(&self, i: usize) -> bool {
+        return self.hi(i) > self.lo(i);
+    }
+
+    // Newlines between the last comment before token i (else the previous token) and it.
+    fn nl_at(&self, i: usize) -> u32 {
+        let v = self.nl.as_slice();
+        return if i < v.len() then v[i] else 0;
+    }
+
+    // All newlines between token i - 1 and token i.
+    fn newlines(&self, i: usize) -> u32 {
+        let mut n = self.nl_at(i);
+        for c in self.lo(i)..self.hi(i) { n = n + self.cn.as_slice()[c]; }
+        return n;
+    }
+}
+
+// Appends comment c of g, with invalid UTF-8 replaced.
+fn push_comment(out: &mut vec.Vec<u8>, g: &Gaps, src: &[u8], c: usize) {
+    let s = g.cs.as_slice()[c] as usize;
+    let e = g.ce.as_slice()[c] as usize;
+    out.extend_from_slice(text.lossy(&src[s..e]).as_slice());
+}
+
+// The traced item: node, kind, parent, and rule lookups (`NOK` / `NONE` where there is none).
+fn owner(tr: &parse.Trace, i: usize) -> u32 {
+    if i < tr.first { return NONE; }
+    let k = i - tr.first;
+    if k >= tr.owner.len() { return NONE; }
+    return tr.owner.as_slice()[k];
+}
+
+fn node_kind(tr: &parse.Trace, n: u32) -> u32 {
+    if n == NONE || n as usize >= tr.kind.len() { return NOK; }
+    return tr.kind.as_slice()[n as usize];
+}
+
+fn parent(tr: &parse.Trace, n: u32) -> u32 {
+    if n == NONE || n as usize >= tr.parent.len() { return NONE; }
+    return tr.parent.as_slice()[n as usize];
+}
+
+// The rule that produced token i (its production's origin node kind).
+fn origin(tr: &parse.Trace, i: usize) -> u32 {
+    if i < tr.first { return NOK; }
+    let k = i - tr.first;
+    if k >= tr.producer.len() { return NOK; }
+    let p = tr.producer.as_slice()[k] as usize;
+    if p >= ll1_table.NT_ORIGIN.len() { return NOK; }
+    return ll1_table.NT_ORIGIN[p] as u32;
+}
+
+// Per traced node: its direct children that are statements or members (elems), and for an
+// `IfStmt` the outermost `IfStmt` of the chain of `IfStmt` parents it is in (chain). A node opens
+// after its parent, so one pass in node order sees each parent first.
+fn elements(tr: &parse.Trace, elems: &mut vec.Vec<u32>, chain: &mut vec.Vec<u32>) {
+    elems.clear();
+    chain.clear();
+    let n = tr.kind.len();
+    for v in 0..n {
+        elems.push(0);
+        let k = tr.kind.as_slice()[v];
+        let p = tr.parent.as_slice()[v];
+        let elem = k == K_STMT || k == K_STMT_ARM || k == K_TRAIT_FN || k == K_EXTERN_FN || k == K_FN_DECL;
+        if elem && p != NONE {
+            let c = elems.as_slice()[p as usize] + 1;
+            elems.as_mut_slice()[p as usize] = c;
+        }
+        let up = k == K_IF_STMT && node_kind(tr, p) == K_IF_STMT;
+        let top = if up then chain.as_slice()[p as usize] else v as% u32;
+        chain.push(top);
+    }
+}
+
+// For the `{` (token i) of a block of an `if` / `else` chain or of a `for` with its `tail`: the
+// statement's node, whose blocks are laid out alike; else NONE.
+fn statement(tr: &parse.Trace, chain: &[u32], i: usize) -> u32 {
+    let n = owner(tr, i);
+    if node_kind(tr, n) != K_BLOCK { return NONE; }
+    let p = parent(tr, n);
+    let k = node_kind(tr, p);
+    if k == K_IF_STMT { return chain[p as usize]; }
+    if k == K_FOR_STMT { return p; }
+    if k == K_TAIL_CLAUSE { return parent(tr, p); }
+    return NONE;
+}
+
+// Token i is the `)` of an `unsafe("..")` that prefixes an item, a method, or a trait method
+// (not a statement or an operand).
+fn ends_unsafe_prefix(tr: &parse.Trace, kinds: &[u8], i: usize) -> bool {
+    if kinds[i] != terminals.T_R_PAREN { return false; }
+    let n = owner(tr, i);
+    if n == NONE || n as usize >= tr.kind.len() { return false; }
+    let pk = node_kind(tr, parent(tr, n));
+    return node_kind(tr, n) == K_UNSAFE && pk != K_UNARY && pk != K_STMT;
+}
+
+fn is_opener(k: u8) -> bool {
+    return k == terminals.T_L_PAREN || k == terminals.T_L_BRACKET || k == terminals.T_L_BRACE || k == terminals.T_DOT_L_BRACE;
+}
+
+fn is_closer(k: u8) -> bool {
+    return k == terminals.T_R_PAREN || k == terminals.T_R_BRACKET || k == terminals.T_R_BRACE;
+}
+
+// The layout of every bracket pair of item b..e into out, indexed by the opener's token
+// (item-relative); false if the brackets do not pair or a bracket has no node.
+fn brackets(f: &File, g: &Gaps, tr: &parse.Trace, elems: &[u32], chain: &[u32], b: usize, e: usize, out: &mut vec.Vec<u8>) -> bool {
+    out.clear();
+    for _ in b..e { out.push(0); }
+    // the open brackets: opener, a bracket inside is broken, newlines inside
+    let mut so = vec.Vec::<usize>.new();
+    let mut sm = vec.Vec::<bool>.new();
+    let mut sn = vec.Vec::<u32>.new();
+    // blocks of `if` / `else` chains and `for` / `tail` statements, and the statements with a
+    // broken block
+    let mut ch_stmt = vec.Vec::<u32>.new();
+    let mut ch_open = vec.Vec::<usize>.new();
+    let mut broken = vec.Vec::<bool>.new();
+    for _ in 0..tr.kind.len() { broken.push(false); }
+    for i in b..e {
+        let k = f.kinds[i];
+        let d = so.len();
+        if i > b && d > 0 {
+            let x = sn.as_slice()[d - 1] + g.newlines(i);
+            sn.as_mut_slice()[d - 1] = x;
+        }
+        if is_opener(k) {
+            so.push(i);
+            sm.push(false);
+            sn.push(0);
+        } else if is_closer(k) {
+            if d == 0 { return false; }
+            let o = so.as_slice()[d - 1];
+            let inner_ml = sm.as_slice()[d - 1];
+            let nl = sn.as_slice()[d - 1];
+            so.truncate(d - 1);
+            sm.truncate(d - 1);
+            sn.truncate(d - 1);
+            let node = owner(tr, o);
+            if node == NONE || node as usize >= tr.kind.len() { return false; }
+            let kind = node_kind(tr, node);
+            let pkind = node_kind(tr, parent(tr, node));
+            let block = f.kinds[o] == terminals.T_L_BRACE && (kind == K_BLOCK || kind == K_TRAIT_DECL || kind == K_IMPL_DECL || kind == K_EXTERN_ITEM || kind == K_STMT);
+            let expr = kind == K_BLOCK && pkind == K_PRIMARY;
+            let ml = if i == o + 1 then g.has_before(i) else if block then nl > 0 || inner_ml || elems[node as usize] > 1 else g.newlines(o + 1) > 0 || g.has_before(i);
+            let mut fl: u8 = 0;
+            if ml { fl = fl | BR_ML; }
+            if block { fl = fl | BR_BLOCK; }
+            if expr { fl = fl | BR_EXPR; }
+            out.as_mut_slice()[o - b] = fl;
+            let d2 = so.len();
+            if d2 > 0 {
+                let m = sm.as_slice()[d2 - 1] || ml || inner_ml;
+                sm.as_mut_slice()[d2 - 1] = m;
+                let x = sn.as_slice()[d2 - 1] + nl;
+                sn.as_mut_slice()[d2 - 1] = x;
+            }
+            let s = statement(tr, chain, o);
+            if s != NONE {
+                ch_stmt.push(s);
+                ch_open.push(o);
+                if ml { broken.as_mut_slice()[s as usize] = true; }
+            }
+        }
+    }
+    // a bracket around a statement that gets broken here already holds a broken block of it
+    for c in 0..ch_stmt.len() {
+        let s = ch_stmt.as_slice()[c] as usize;
+        let o = ch_open.as_slice()[c];
+        let empty = o + 1 < f.kinds.len() && is_closer(f.kinds[o + 1]);
+        if !empty && broken.as_slice()[s] {
+            let fl = out.as_slice()[o - b] | BR_ML;
+            out.as_mut_slice()[o - b] = fl;
+        }
+    }
+    return so.len() == 0;
+}
+
+// The preferred separator between two tokens on one line (previous kind and rule, current
+// kind and rule).
+fn style(pk: u8, po: u32, ck: u8, co: u32) -> u8 {
+    // never a space before these
+    if ck == terminals.T_R_PAREN || ck == terminals.T_R_BRACKET || ck == terminals.T_COMMA || ck == terminals.T_SEMI || ck == terminals.T_QUESTION || ck == terminals.T_COLON || ck == terminals.T_COLON_COLON || ck == terminals.T_DOT || ck == terminals.T_DOT_L_BRACE { return SEP_NONE; }
+    // never a space after these
+    if pk == terminals.T_L_PAREN || pk == terminals.T_L_BRACKET || pk == terminals.T_DOT || pk == terminals.T_COLON_COLON { return SEP_NONE; }
+    // `unsafe("..") (*p).f`: the operand is not a call of the obligation
+    if pk == terminals.T_R_PAREN && po == K_UNSAFE { return SEP_SPACE; }
+    // unary operators and reference / pointer type constructors
+    let unary_tok = pk == terminals.T_MINUS || pk == terminals.T_BANG || pk == terminals.T_TILDE || pk == terminals.T_STAR || pk == terminals.T_AMP || pk == terminals.T_AMP_AMP;
+    if unary_tok && (po == K_UNARY || po == K_LITERAL || po == K_TYPE_BASE || po == K_SELF_PARAM) { return SEP_NONE; }
+    // type arguments and generic parameters
+    let cgen = co == K_GENERICS || co == K_GENERIC_ARGS;
+    let pgen = po == K_GENERICS || po == K_GENERIC_ARGS;
+    if (ck == terminals.T_LT && cgen) || (pk == terminals.T_LT && pgen) { return SEP_NONE; }
+    if (ck == terminals.T_GT || ck == terminals.T_GT_GT || ck == terminals.T_GT_EQ || ck == terminals.T_GT_GT_EQ) && cgen { return SEP_NONE; }
+    // ranges
+    let crange = co == K_RANGE_EXPR || co == K_PATTERN;
+    let prange = po == K_RANGE_EXPR || po == K_PATTERN;
+    if ((ck == terminals.T_DOT_DOT || ck == terminals.T_DOT_DOT_EQ) && crange) || ((pk == terminals.T_DOT_DOT || pk == terminals.T_DOT_DOT_EQ) && prange) { return SEP_NONE; }
+    // a call, parameter list, tuple variant or pattern, `needs(`, `without(`, `requires(`,
+    // `ensures(`, `unsafe(`, `fn(`
+    if ck == terminals.T_L_PAREN && co != K_TAIL_CLAUSE {
+        let operand_end = pk == terminals.T_IDENT || pk == terminals.T_KW_FN || pk == terminals.T_KW_NEEDS || pk == terminals.T_KW_WITHOUT || pk == terminals.T_KW_REQUIRES || pk == terminals.T_KW_ENSURES || pk == terminals.T_KW_UNSAFE || pk == terminals.T_KW_SELF_TYPE || pk == terminals.T_R_PAREN || pk == terminals.T_R_BRACKET || pk == terminals.T_QUESTION || ((pk == terminals.T_GT || pk == terminals.T_GT_GT) && pgen);
+        if operand_end { return SEP_NONE; }
+    }
+    // indexing
+    if ck == terminals.T_L_BRACKET && co == K_POSTFIX { return SEP_NONE; }
+    return SEP_SPACE;
+}
+
+// One emitted token, for the lexing checks: its source range, kind, whether it directly follows
+// a `.` token in the output (lexed in after-dot mode), and whether nothing separates it from the
+// token before.
+struct Emitted {
+    s: usize,
+    e: usize,
+    kind: u8,
+    after_dot: bool,
+    glued: bool,
+}
+
+impl Copy for Emitted {}
+
+// An open bracket while printing: its layout; `base`, the indentation of the closer when broken;
+// `elem`, the indentation of a statement, member, or list element directly inside (one level
+// deeper than `base` when broken, else as around the bracket).
+struct Open {
+    br: u8,
+    base: usize,
+    elem: usize,
+}
+
+impl Copy for Open {}
+
+fn push_line(out: &mut vec.Vec<u8>, blank: bool, indent: usize) {
+    out.push(10);
+    if blank { out.push(10); }
+    for _ in 0..indent { out.push(32); }
+}
+
+// The printer's tables and scratch, kept across items and files.
+pub struct Printer {
+    pub lx: lex.Lexer,
+    pub t: parse.Tables,
+    w: Work,
+}
+
+// The scratch of laying out one item.
+struct Work {
+    s: parse.Scratch,
+    tr: parse.Trace,
+    elems: vec.Vec<u32>,
+    chain: vec.Vec<u32>,
+    layout: vec.Vec<u8>,
+    item: vec.Vec<u8>,
+    item_marks: vec.Vec<usize>,
+    buf: vec.Vec<u8>,
+    got_kind: vec.Vec<u8>,
+    got_start: vec.Vec<u32>,
+}
+
+pub fn printer() -> Printer {
+    let w = Work.{
+        s: parse.scratch(),
+        tr: parse.Trace.new(),
+        elems: vec.Vec::<u32>.new(),
+        chain: vec.Vec::<u32>.new(),
+        layout: vec.Vec::<u8>.new(),
+        item: vec.Vec::<u8>.new(),
+        item_marks: vec.Vec::<usize>.new(),
+        buf: vec.Vec::<u8>.new(),
+        got_kind: vec.Vec::<u8>.new(),
+        got_start: vec.Vec::<u32>.new(),
+    };
+    return Printer.{ lx: lex.Lexer.new(), t: parse.tables(), w: w };
+}
+
+// One file lexed, cut, and parsed (a source set of that file alone, so its token indices are the
+// file's), with its lexical and syntax diagnostics.
+pub struct Parsed {
+    pub set: source.SourceSet,
+    pub toks: lex.Tokens,
+    pub cut: items.Items,
+    pub tree: ast.Ast,
+    pub d: diag.Diags,
+}
+
+impl Parsed {
+    // The file has a diagnostic, or was not lexed or cut to its end.
+    pub fn refused(&self) -> bool {
+        return self.d.len() > 0 || self.toks.stop.as_slice()[0] != lex.STOP_NONE || self.cut.file_state.as_slice()[0] != items.FILE_OK;
+    }
+}
+
+impl Printer {
+    pub fn parse(&mut self, src: &[u8]) -> Parsed {
+        let mut set = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+        set.bytes.extend_from_slice(src);
+        set.file_off.push(0);
+        set.file_off.push(src.len() as u64);
+        set.read_err.push(source.READ_OK);
+        let mut toks = lex.Tokens.new();
+        self.lx.lex_file(set.file(0), &mut toks);
+        let cut = items.build(&self.lx, &set, &toks);
+        let tree = parse.build_with(&self.t, &mut self.w.s, &set, &toks, &cut);
+        let mut d = diag.Diags.new();
+        diag_lex.lexical(&mut d, &toks, &set);
+        diag_syn.syntactic(&mut d, &self.lx, &set, &toks, &cut, &tree);
+        return Parsed.{ set: set, toks: toks, cut: cut, tree: tree, d: d };
+    }
+
+    // The canonical layout of p's file into out, checked (`OK`): the result parses without
+    // diagnostics to the same tokens (kind and text), AST, and comments. Else `REFUSED` (p has
+    // diagnostics) or an `INTERNAL_` code, and out is unspecified.
+    pub fn format(&mut self, p: &Parsed, out: &mut vec.Vec<u8>) -> u8 {
+        if p.refused() { return REFUSED; }
+        let fallbacks = self.print_file(p, out);
+        if fallbacks != 0 { return INTERNAL_LAYOUT; }
+        let q = self.parse(out.as_slice());
+        if q.refused() { return INTERNAL_DIAGS; }
+        let src = p.set.file(0);
+        let res = q.set.file(0);
+        let (ka, kb) = (p.toks.kind.as_slice(), q.toks.kind.as_slice());
+        if ka.len() != kb.len() { return INTERNAL_TOKENS; }
+        let fa = File.{ lx: &self.lx, src: src, kinds: ka, starts: p.toks.start.as_slice() };
+        let fb = File.{ lx: &self.lx, src: res, kinds: kb, starts: q.toks.start.as_slice() };
+        for i in 0..ka.len() {
+            if ka[i] != kb[i] { return INTERNAL_TOKENS; }
+            let (sa, ea) = fa.span(i);
+            let (sb, eb) = fb.span(i);
+            if !text.eq(&src[sa..ea], &res[sb..eb]) { return INTERNAL_TOKENS; }
+        }
+        if !same_ast(&p.tree, &q.tree) { return INTERNAL_AST; }
+        let ga = Gaps.scan(&fa);
+        let gb = Gaps.scan(&fb);
+        if !ga.first.as_slice().eq(gb.first.as_slice()) || ga.cs.len() != gb.cs.len() { return INTERNAL_COMMENTS; }
+        for c in 0..ga.cs.len() {
+            let (s1, e1) = (ga.cs.as_slice()[c] as usize, ga.ce.as_slice()[c] as usize);
+            let (s2, e2) = (gb.cs.as_slice()[c] as usize, gb.ce.as_slice()[c] as usize);
+            if !text.eq(&src[s1..e1], &res[s2..e2]) { return INTERNAL_COMMENTS; }
+        }
+        return OK;
+    }
+
+    // Prints p's file into out; returns the fallbacks: ok items printed verbatim because their
+    // layout did not lex to the same tokens (a printer bug), plus a file not lexed or cut to its
+    // end (copied verbatim, invalid UTF-8 replaced).
+    pub fn print_file(&mut self, p: &Parsed, out: &mut vec.Vec<u8>) -> usize {
+        out.clear();
+        let src = p.set.file(0);
+        if p.toks.stop.as_slice()[0] != lex.STOP_NONE || p.cut.file_state.as_slice()[0] != items.FILE_OK {
+            out.extend_from_slice(text.lossy(src).as_slice());
+            return 1;
+        }
+        let f = File.{ lx: &self.lx, src: src, kinds: p.toks.kind.as_slice(), starts: p.toks.start.as_slice() };
+        let g = Gaps.scan(&f);
+        let ntok = f.kinds.len();
+        // offsets in out of the space before each comment that follows code on its line
+        let mut marks = vec.Vec::<usize>.new();
+        let mut fallbacks: usize = 0;
+        for r in 0..p.cut.len() {
+            let b = p.cut.tok_lo.as_slice()[r] as usize;
+            let e = p.cut.tok_hi.as_slice()[r] as usize;
+            if b >= e || e > ntok { continue; }
+            let ok = p.tree.ok(r);
+            top_level_comments(out, &mut marks, &g, src, b);
+            if out.len() > 0 {
+                out.push(10);
+                if g.nl_at(b) > 1 { out.push(10); }
+            }
+            let laid = ok && self.w.format_item(&self.t, &f, &g, b, e);
+            if laid {
+                let at = out.len();
+                for k in 0..self.w.item_marks.len() { marks.push(self.w.item_marks.as_slice()[k] + at); }
+                out.extend_from_slice(self.w.item.as_slice());
+            } else {
+                if ok { fallbacks = fallbacks + 1; }
+                let s = f.starts[b] as usize;
+                let end = f.end(e - 1);
+                out.extend_from_slice(text.lossy(&src[s..end]).as_slice());
+            }
+        }
+        let eof = if ntok > 0 then ntok - 1 else 0;
+        top_level_comments(out, &mut marks, &g, src, eof);
+        let nit = p.cut.len();
+        let ends_line = nit == 0 || p.tree.ok(nit - 1) || g.has_before(eof);
+        if ends_line && out.len() > 0 { out.push(10); }
+        let aligned = align_comments(out.as_slice(), marks.as_slice());
+        out.clear();
+        // a dropped first item copied verbatim that starts with U+FEFF or `#!` (not at offset 0
+        // of the source) is kept off offset 0, where it would read as a byte-order mark or a
+        // shebang line
+        let a = aligned.as_slice();
+        let bom = a.len() >= 3 && a[0] == 0xef && a[1] == 0xbb && a[2] == 0xbf;
+        let bang = lex.shebang_end(src) == 0 && a.len() >= 2 && a[0] == 35 && a[1] == 33;
+        if bom { out.push(10); }
+        if !bom && bang { out.push(10); }
+        out.extend_from_slice(a);
+        return fallbacks;
+    }
+}
+
+impl Work {
+    // Lays out item b..e into self.item (and the offsets in it of the space before each comment
+    // that follows code into self.item_marks); false if it cannot be printed safely.
+    fn format_item(&mut self, t: &parse.Tables, f: &File, g: &Gaps, b: usize, e: usize) -> bool {
+        let is_import = f.kinds[b] == terminals.T_KW_IMPORT;
+        if !parse.trace_item(t, &mut self.s, f.kinds, b, e, is_import, &mut self.tr) { return false; }
+        elements(&self.tr, &mut self.elems, &mut self.chain);
+        if !brackets(f, g, &self.tr, self.elems.as_slice(), self.chain.as_slice(), b, e, &mut self.layout) { return false; }
+        let tr = &self.tr;
+        let out = &mut self.item;
+        let marks = &mut self.item_marks;
+        out.clear();
+        marks.clear();
+        let mut stack = vec.Vec::<Open>.new();
+        let mut last = vec.Vec::<Emitted>.new();
+        // the indentation of the current output line
+        let mut line: usize = 0;
+        // the previous token opened the innermost bracket; ended a statement or member of the
+        // innermost bracket (a block); closed a one-line block
+        let mut prev_open = false;
+        let mut prev_end = false;
+        let mut prev_flat = false;
+        let none = Open.{ br: 0, base: 0, elem: 0 };
+        for i in b..e {
+            let ck = f.kinds[i];
+            let co = origin(tr, i);
+            let (ts, te) = f.span(i);
+            let mut has_closing = false;
+            let mut closing = none;
+            if is_closer(ck) {
+                match stack.pop() {
+                    Option.Some(c) => {
+                        has_closing = true;
+                        closing = c;
+                    }
+                    Option.None => {}
+                }
+            }
+            let has_top = stack.len() > 0;
+            let top = if has_top then *stack.get_ref(stack.len() - 1) else none;
+            // where a statement, member, or list element starts in the innermost broken bracket
+            let elem = if has_top then top.elem else 0;
+            let top_ml = has_top && top.br & BR_ML != 0;
+            let mut glued = true;
+            if i > b {
+                let pk = f.kinds[i - 1];
+                let po = origin(tr, i - 1);
+                let clo = g.lo(i);
+                let chi = g.hi(i);
+                let has_comments = chi > clo;
+                // the separator, and the indentation if the token starts a line
+                let mut sep = SEP_NONE;
+                let mut indent = elem + INDENT;
+                if has_closing {
+                    if closing.br & BR_ML != 0 {
+                        sep = SEP_NEWLINE;
+                        indent = closing.base;
+                    } else if prev_open {
+                        sep = SEP_NONE;
+                    } else if closing.br & BR_BLOCK != 0 {
+                        sep = SEP_SPACE;
+                    } else {
+                        sep = style(pk, po, ck, co);
+                    }
+                } else if prev_open {
+                    if top_ml {
+                        sep = SEP_NEWLINE;
+                        indent = top.base + INDENT;
+                    } else {
+                        sep = style(pk, po, ck, co);
+                    }
+                } else if prev_end {
+                    // `else` and `tail` stay on the line of a broken block's `}`; after a
+                    // one-line block they keep the source's line break
+                    let stays = if ck == terminals.T_KW_ELSE || ck == terminals.T_KW_TAIL then !(prev_flat && g.nl_at(i) > 0) else !top_ml;
+                    sep = if stays then SEP_SPACE else SEP_NEWLINE;
+                    indent = elem;
+                } else {
+                    let st = style(pk, po, ck, co);
+                    let starts_element = (pk == terminals.T_COMMA && top_ml && top.br & BR_BLOCK == 0) || ends_unsafe_prefix(tr, f.kinds, i - 1);
+                    let may_break = if st == SEP_SPACE then ck != terminals.T_L_BRACE else ck == terminals.T_DOT && co == K_POSTFIX;
+                    sep = if may_break && g.nl_at(i) > 0 then SEP_NEWLINE else st;
+                    if starts_element { indent = elem; }
+                }
+                let before_closer = has_closing && closing.br & BR_ML != 0;
+                for c in clo..chi {
+                    let cnl = g.cn.as_slice()[c];
+                    if cnl == 0 {
+                        marks.push(out.len());
+                        out.push(32);
+                    } else {
+                        let at = if before_closer then closing.base + INDENT else indent;
+                        push_line(out, cnl > 1 && !(c == clo && prev_open), at);
+                    }
+                    push_comment(out, g, f.src, c);
+                }
+                if has_comments { sep = SEP_NEWLINE; }
+                glued = sep == SEP_NONE;
+                if !relex_ok(f, last.as_slice(), glued, ts, te, ck, &mut self.buf, &mut self.got_kind, &mut self.got_start) {
+                    glued = !glued;
+                    if has_comments || !relex_ok(f, last.as_slice(), glued, ts, te, ck, &mut self.buf, &mut self.got_kind, &mut self.got_start) { return false; }
+                }
+                if glued {
+                    // nothing between the tokens
+                } else if sep == SEP_NEWLINE {
+                    // a blank line stays before a statement, member, or list line, not inside one
+                    let blank = g.nl_at(i) > 1 && indent == elem && !before_closer && !(prev_open && !has_comments);
+                    push_line(out, blank, indent);
+                    line = indent;
+                } else {
+                    out.push(32);
+                }
+            }
+            out.extend_from_slice(text.lossy(&f.src[ts..te]).as_slice());
+            let nl = last.len();
+            let after_dot = i > b && glued && nl > 0 && last.as_slice()[nl - 1].kind == terminals.T_DOT;
+            last.push(Emitted.{ s: ts, e: te, kind: ck, after_dot: after_dot, glued: glued });
+            if last.len() > 2 {
+                let x = last.as_slice()[1];
+                let y = last.as_slice()[2];
+                last.clear();
+                last.push(x);
+                last.push(y);
+            }
+            prev_open = false;
+            prev_end = false;
+            prev_flat = has_closing && closing.br & BR_BLOCK != 0 && closing.br & BR_ML == 0;
+            let in_block = stack.len() > 0 && stack.get_ref(stack.len() - 1).br & BR_BLOCK != 0;
+            if is_opener(ck) {
+                let br = self.layout.as_slice()[i - b];
+                let base = if br & BR_BLOCK != 0 && br & BR_EXPR == 0 then elem else line;
+                stack.push(Open.{ br: br, base: base, elem: if br & BR_ML != 0 then base + INDENT else elem });
+                prev_open = true;
+            } else if ck == terminals.T_SEMI {
+                prev_end = in_block;
+            } else if has_closing {
+                prev_end = in_block && closing.br & BR_BLOCK != 0 && closing.br & BR_EXPR == 0;
+            }
+        }
+        // the item text lexes to the item's token kinds
+        self.got_kind.clear();
+        self.got_start.clear();
+        f.lx.lex_kinds(out.as_slice(), false, &mut self.got_kind, &mut self.got_start);
+        let got = self.got_kind.as_slice();
+        if got.len() != e - b { return false; }
+        for k in 0..got.len() {
+            if got[k] != f.kinds[b + k] { return false; }
+        }
+        return true;
+    }
+}
+
+// Appends the comments before token i, a token at item level (or `EOF`).
+fn top_level_comments(out: &mut vec.Vec<u8>, marks: &mut vec.Vec<usize>, g: &Gaps, src: &[u8], i: usize) {
+    for c in g.lo(i)..g.hi(i) {
+        let cnl = g.cn.as_slice()[c];
+        if out.len() == 0 {
+            // the first line of the file
+        } else if cnl == 0 {
+            marks.push(out.len());
+            out.push(32);
+        } else {
+            out.push(10);
+            if cnl > 1 { out.push(10); }
+        }
+        push_comment(out, g, src, c);
+    }
+}
+
+// Whether appending the token at src[s..e] (kind `kind`) after the last emitted tokens, glued
+// or after a space, lexes to the same tokens.
+fn relex_ok(f: &File, last: &[Emitted], glued: bool, s: usize, e: usize, kind: u8, buf: &mut vec.Vec<u8>, kinds: &mut vec.Vec<u8>, starts: &mut vec.Vec<u32>) -> bool {
+    buf.clear();
+    kinds.clear();
+    starts.clear();
+    let mut want_kind = [0u8; 3];
+    let mut want_start = [0u32; 3];
+    for k in 0..last.len() {
+        let t = last[k];
+        if k > 0 && !t.glued { buf.push(32); }
+        want_kind[k] = t.kind;
+        want_start[k] = buf.len() as% u32;
+        buf.extend_from_slice(&f.src[t.s..t.e]);
+    }
+    if !glued { buf.push(32); }
+    let n = last.len();
+    want_kind[n] = kind;
+    want_start[n] = buf.len() as% u32;
+    buf.extend_from_slice(&f.src[s..e]);
+    let after_dot = n > 0 && last[0].after_dot;
+    f.lx.lex_kinds(buf.as_slice(), after_dot, kinds, starts);
+    if kinds.len() != n + 1 { return false; }
+    for k in 0..n + 1 {
+        if kinds.as_slice()[k] != want_kind[k] || starts.as_slice()[k] != want_start[k] { return false; }
+    }
+    return true;
+}
+
+// The characters (UTF-8 lead bytes) of b.
+fn chars(b: &[u8]) -> usize {
+    let mut n: usize = 0;
+    for k in 0..b.len() {
+        if b[k] & 0xc0 != 0x80 { n = n + 1; }
+    }
+    return n;
+}
+
+// Pads the space at each of marks (ascending offsets in t, each before a comment that follows
+// code) so that such comments on consecutive lines start in one column: one space after the
+// longest code of the run.
+fn align_comments(t: &[u8], marks: &[usize]) -> vec.Vec<u8> {
+    let n = marks.len();
+    // per mark: its line number and the width of the code before it
+    let mut at_line = vec.Vec::<usize>.with_capacity(n);
+    let mut at_width = vec.Vec::<usize>.with_capacity(n);
+    let mut pos: usize = 0;
+    let mut line: usize = 0;
+    let mut line_start: usize = 0;
+    for k in 0..n {
+        let m = marks[k];
+        for q in pos..m {
+            if t[q] == 10 {
+                line = line + 1;
+                line_start = q + 1;
+            }
+        }
+        pos = m;
+        at_line.push(line);
+        at_width.push(chars(&t[line_start..m]));
+    }
+    let mut out = vec.Vec::<u8>.with_capacity(t.len() + n);
+    let mut copied: usize = 0;
+    let mut k: usize = 0;
+    while k < n {
+        let mut end = k + 1;
+        while end < n && at_line.as_slice()[end] == at_line.as_slice()[end - 1] + 1 { end = end + 1; }
+        let mut width: usize = 0;
+        for q in k..end {
+            if at_width.as_slice()[q] > width { width = at_width.as_slice()[q]; }
+        }
+        for q in k..end {
+            let m = marks[q];
+            out.extend_from_slice(&t[copied..m]);
+            for _ in at_width.as_slice()[q]..width { out.push(32); }
+            copied = m;
+        }
+        k = end;
+    }
+    out.extend_from_slice(&t[copied..t.len()]);
+    return out;
+}
+
+// The two ASTs have the same nodes (kind, first token, subtree size) in the same order.
+fn same_ast(a: &ast.Ast, b: &ast.Ast) -> bool {
+    if a.nodes() != b.nodes() { return false; }
+    return a.kind.as_slice().eq(b.kind.as_slice()) && a.tok.as_slice().eq(b.tok.as_slice()) && a.size.as_slice().eq(b.size.as_slice());
+}

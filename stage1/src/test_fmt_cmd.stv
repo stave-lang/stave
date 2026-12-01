@@ -1,0 +1,19 @@
+// Tests of `fmt_cmd`: OS errors print as Rust's `io::Error` prints them (stage0's messages).
+import fmt_cmd;
+import text;
+import std.debug;
+import std.io;
+
+fn says(e: io.Error, want: &str) -> bool {
+    let m = fmt_cmd.os_message(e);
+    return text.eq_str(m.as_bytes(), want);
+}
+
+test fn os_errors_print_the_c_library_message_and_the_number() {
+    debug.assert(says(io.Error.NotFound, "No such file or directory (os error 2)"), "ENOENT");
+    debug.assert(says(io.Error.PermissionDenied, "Permission denied (os error 13)"), "EACCES");
+    debug.assert(says(io.Error.IsDirectory, "Is a directory (os error 21)"), "EISDIR");
+    debug.assert(says(io.Error.Os(20), "Not a directory (os error 20)"), "ENOTDIR");
+    debug.assert(says(io.Error.Os(40), "Too many levels of symbolic links (os error 40)"), "ELOOP");
+    debug.assert(says(io.Error.Os(999), "Unknown error 999 (os error 999)"), "an unknown number");
+}

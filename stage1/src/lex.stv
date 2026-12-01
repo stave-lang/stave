@@ -214,7 +214,7 @@ fn line_end(src: &[u8], j: usize) -> usize {
 }
 
 // The end of the shebang line when src starts with `#!`, else 0.
-fn shebang_end(src: &[u8]) -> usize {
+pub fn shebang_end(src: &[u8]) -> usize {
     if src.len() >= 2 && src[0] == B_HASH && src[1] == B_BANG { return line_end(src, 2); }
     return 0;
 }
@@ -371,6 +371,33 @@ impl Lexer {
             return if end < next then end else next;
         }
         return end;
+    }
+
+    // The kinds and starts of the tokens of text, without `EOF` and with no byte-order-mark,
+    // shebang, or UTF-8 handling; `after_dot`: text directly follows a `.` token. The printer's
+    // check that its output lexes to the same tokens.
+    pub fn lex_kinds(&self, text: &[u8], after_dot: bool, kinds: &mut vec.Vec<u8>, starts: &mut vec.Vec<u32>) {
+        let n = text.len();
+        let mut errs = Errs.new();
+        let mut i: usize = 0;
+        let mut dot_end = if after_dot then 0 else n + 1;
+        while i < n {
+            let c = text[i];
+            if self.class[c as usize] & C_WS != 0 {
+                i = i + 1;
+                continue;
+            }
+            if c == B_SLASH && at(text, i + 1) == B_SLASH {
+                i = line_end(text, i + 2);
+                continue;
+            }
+            errs.truncate(0);
+            let (kind, end) = self.scan(text, i, dot_end == i, &mut errs);
+            kinds.push(kind);
+            starts.push(i as% u32);
+            dot_end = if kind == terminals.T_DOT then end else n + 1;
+            i = end;
+        }
     }
 
     // The token starting at i (not whitespace, not a comment): its kind and end.

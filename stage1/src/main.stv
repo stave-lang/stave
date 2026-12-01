@@ -4,7 +4,7 @@
 //
 // Command line (a subset of stage0's): `stage1 build|check [PATH]
 // [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags --dump-dir DIR] [--diagnostics human|json]
-// [--target T] [-o OUT]`, `stage1 ir check|fmt FILE`, and
+// [--target T] [-o OUT]`, `stage1 fmt [PATH...] [--check]` (`fmt_cmd`), `stage1 ir check|fmt FILE`, and
 // `stage1 ir opt --dump=inline [--limit NAME=N]... FILE` (`ir_cmd`). PATH (default `.`) is a
 // `.stv` file or a package directory; the build
 // covers it, its path dependencies, and the shipped `std` and `runtime` from the library
@@ -34,6 +34,7 @@ import diag_tc;
 import dump;
 import dump_mir;
 import files;
+import fmt_cmd;
 import holds;
 import intern;
 import ir_cmd;
@@ -271,6 +272,7 @@ fn root_dir(root: &str) -> string.String {
 
 fn main() -> i32 {
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "ir") { return ir_cmd.run(); }
+    if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "fmt") { return fmt_cmd.run(); }
     let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_diags: false };
     match parse_args(&mut cli) {
         Result.Ok(_) => {}
