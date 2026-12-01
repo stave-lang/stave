@@ -4,7 +4,8 @@
 // `Asm` and writes the result the same way. `golden` reads the file STAVE_X64ENC_GOLD names (the
 // gate tools/ci-step/be-gate/x64enc.sh makes it), else the cases of `SAMPLE`; with
 // STAVE_X64ENC_OUT it writes a report there: `compared N equal M`, a line `fn NAME N M` per
-// encoder (`v:` before a VEX-scalar case's), and `diff CASE` / `got RESULT` per difference.
+// encoder (`v:` before a VEX-scalar case's), and `diff CASE` / `got RESULT` per difference. The
+// players of other encoder units reuse this one: `play` with their `Steps`.
 import asm;
 import inst;
 import ir.bytes;
@@ -24,7 +25,7 @@ const SHIFT: &str = "rol ror shl shr sar";
 const SSE: &str = "sqrt add mul sub min div max";
 const PLOG: &str = "and andn or xor";
 const PRECS: &str = "f32 f64";
-const NONE: u32 = 0xffff_ffff;
+pub const NONE: u32 = 0xffff_ffff;
 
 // Cases of the golden file, compared when the gate gives none (appended to t): the edges the encoder's special
 // cases decide (REX bits, byte registers, RSP / R12 / RBP / R13 bases, disp8 / disp32, immediate
@@ -73,15 +74,15 @@ fn sample_line(t: &mut vec.Vec<u8>, l: &str) {
     t.push(10);
 }
 
-struct Span {
-    a: usize,
-    b: usize,
+pub struct Span {
+    pub a: usize,
+    pub b: usize,
 }
 
 impl Copy for Span {}
 
 // The position of t in the space-separated list, or NONE.
-fn index_in(t: &[u8], list: &str) -> u32 {
+pub fn index_in(t: &[u8], list: &str) -> u32 {
     let w = mem.str_bytes(list);
     let mut at: usize = 0;
     let mut k: u32 = 0;
@@ -96,7 +97,7 @@ fn index_in(t: &[u8], list: &str) -> u32 {
 }
 
 // The spans of the pieces of s[a..b] between separators `sep` (one byte, or ` ; ` when 0).
-fn split(s: &[u8], a: usize, b: usize, sep: u8, out: &mut vec.Vec<Span>) {
+pub fn split(s: &[u8], a: usize, b: usize, sep: u8, out: &mut vec.Vec<Span>) {
     out.clear();
     let mut at = a;
     let mut i = a;
@@ -133,28 +134,28 @@ fn parse_int(t: &[u8]) -> Option<i64> {
 }
 
 // The operands of one step; a malformed one sets `bad` and reads as a harmless value.
-view struct Parse {
-    s: &[u8],
-    toks: vec.Vec<Span>,
-    parts: vec.Vec<Span>,
-    labels: vec.Vec<asm.Label>,
-    foreign: vec.Vec<asm.Label>,
-    bad: bool,
+pub view struct Parse {
+    pub s: &[u8],
+    pub toks: vec.Vec<Span>,
+    pub parts: vec.Vec<Span>,
+    pub labels: vec.Vec<asm.Label>,
+    pub foreign: vec.Vec<asm.Label>,
+    pub bad: bool,
 }
 
 impl Parse {
-    fn tok(&self, i: usize) -> Span {
+    pub fn tok(&self, i: usize) -> Span {
         if i >= self.toks.len() { return Span.{ a: 0, b: 0 }; }
         return self.toks.as_slice()[i];
     }
 
-    fn is(&self, i: usize, w: &str) -> bool {
+    pub fn is(&self, i: usize, w: &str) -> bool {
         let t = self.tok(i);
         return (&self.s[t.a..t.b]).eq(mem.str_bytes(w));
     }
 
     // The position of token i in the list; a token not in it is bad.
-    fn pick(&mut self, i: usize, list: &str) -> u32 {
+    pub fn pick(&mut self, i: usize, list: &str) -> u32 {
         let t = self.tok(i);
         let k = index_in(&self.s[t.a..t.b], list);
         if k == NONE {
@@ -164,7 +165,7 @@ impl Parse {
         return k;
     }
 
-    fn int_at(&mut self, a: usize, b: usize) -> i64 {
+    pub fn int_at(&mut self, a: usize, b: usize) -> i64 {
         match parse_int(&self.s[a..b]) {
             Option.Some(v) => { return v; }
             Option.None => {
@@ -174,12 +175,12 @@ impl Parse {
         }
     }
 
-    fn int(&mut self, i: usize) -> i64 {
+    pub fn int(&mut self, i: usize) -> i64 {
         let t = self.tok(i);
         return self.int_at(t.a, t.b);
     }
 
-    fn uint(&mut self, i: usize, max: i64) -> u64 {
+    pub fn uint(&mut self, i: usize, max: i64) -> u64 {
         let v = self.int(i);
         if v < 0 || v > max {
             self.bad = true;
@@ -188,22 +189,27 @@ impl Parse {
         return v as% u64;
     }
 
-    fn gpr(&mut self, i: usize) -> asm.Gpr {
+    pub fn gpr(&mut self, i: usize) -> asm.Gpr {
         return gpr_of(self.pick(i, REGS));
     }
 
-    fn xmm(&mut self, i: usize) -> asm.Xmm {
+    pub fn xmm(&mut self, i: usize) -> asm.Xmm {
+        return asm.Xmm.of_low(self.vec_num(i, 120));
+    }
+
+    // The number of vector register token i: letter c (`x`, `y`, ...), then 0..16.
+    pub fn vec_num(&mut self, i: usize, c: u8) -> u8 {
         let t = self.tok(i);
-        if t.b - t.a < 2 || self.s[t.a] != 120 {
+        if t.b - t.a < 2 || self.s[t.a] != c {
             self.bad = true;
-            return asm.Xmm.of_low(0);
+            return 0;
         }
         let n = self.int_at(t.a + 1, t.b);
         if n < 0 || n > 15 { self.bad = true; }
-        return asm.Xmm.of_low(n as% u8);
+        return n as% u8;
     }
 
-    fn size(&mut self, i: usize) -> asm.Size {
+    pub fn size(&mut self, i: usize) -> asm.Size {
         return match self.pick(i, SIZES) {
             0 => asm.Size.B,
             1 => asm.Size.W,
@@ -212,11 +218,11 @@ impl Parse {
         };
     }
 
-    fn prec(&mut self, i: usize) -> inst.Prec {
+    pub fn prec(&mut self, i: usize) -> inst.Prec {
         return if self.pick(i, PRECS) == 0 then inst.Prec.F32 else inst.Prec.F64;
     }
 
-    fn cond(&mut self, i: usize) -> asm.Cond {
+    pub fn cond(&mut self, i: usize) -> asm.Cond {
         return asm.Cond.of_code(self.pick(i, CONDS) as% u8);
     }
 
@@ -227,7 +233,7 @@ impl Parse {
         return self.foreign.as_slice()[0];
     }
 
-    fn label(&mut self, i: usize) -> asm.Label {
+    pub fn label(&mut self, i: usize) -> asm.Label {
         let t = self.tok(i);
         if t.b - t.a < 2 || self.s[t.a] != 76 {
             self.bad = true;
@@ -241,7 +247,7 @@ impl Parse {
         return self.label_n(n as% u64);
     }
 
-    fn sym(&mut self, i: usize) -> u32 {
+    pub fn sym(&mut self, i: usize) -> u32 {
         let t = self.tok(i);
         if t.b - t.a < 2 || self.s[t.a] != 115 {
             self.bad = true;
@@ -252,7 +258,7 @@ impl Parse {
         return n as% u32;
     }
 
-    fn is_mem(&self, i: usize) -> bool {
+    pub fn is_mem(&self, i: usize) -> bool {
         let t = self.tok(i);
         return (&self.s[t.a..t.b]).find(58).is_some();
     }
@@ -275,7 +281,7 @@ impl Parse {
         return (&self.s[t.a..t.b]).eq(mem.str_bytes(w));
     }
 
-    fn mem(&mut self, i: usize) -> asm.Mem {
+    pub fn mem(&mut self, i: usize) -> asm.Mem {
         let t = self.tok(i);
         split(self.s, t.a, t.b, 58, &mut self.parts);
         let n = self.parts.len();
@@ -318,12 +324,12 @@ impl Parse {
         return asm.Mem.base(asm.RAX, 0);
     }
 
-    fn rm(&mut self, i: usize) -> asm.Rm {
+    pub fn rm(&mut self, i: usize) -> asm.Rm {
         if self.is_mem(i) { return asm.Rm.M(self.mem(i)); }
         return asm.Rm.R(self.gpr(i));
     }
 
-    fn xrm(&mut self, i: usize) -> asm.XRm {
+    pub fn xrm(&mut self, i: usize) -> asm.XRm {
         if self.is_mem(i) { return asm.XRm.M(self.mem(i)); }
         return asm.XRm.X(self.xmm(i));
     }
@@ -391,8 +397,28 @@ fn gpr_of(k: u32) -> asm.Gpr {
     };
 }
 
-// One step of a case on `a`.
-fn step(a: &mut asm.Asm, p: &mut Parse) -> Result<(), asm.EncError> {
+// The steps another unit's player adds to the scalar ones: `Option.None` for a step that is none
+// of them.
+pub trait Steps {
+    fn step(&self, a: &mut asm.Asm, p: &mut Parse) -> Option<Result<(), asm.EncError>>;
+}
+
+// The scalar steps alone.
+struct NoSteps {}
+
+impl Steps for NoSteps {
+    fn step(&self, a: &mut asm.Asm, p: &mut Parse) -> Option<Result<(), asm.EncError>> {
+        return Option.None;
+    }
+}
+
+// One scalar step of a case on `a`.
+pub fn step(a: &mut asm.Asm, p: &mut Parse) -> Result<(), asm.EncError> {
+    return step_with(a, p, &NoSteps.{});
+}
+
+// One step of a case on `a`: a scalar one, else one of `ext`.
+fn step_with<S: Steps>(a: &mut asm.Asm, p: &mut Parse, ext: &S) -> Result<(), asm.EncError> {
     if p.is(0, "labels") {
         let n = p.uint(1, 64);
         for _k in 0..n {
@@ -512,6 +538,10 @@ fn step(a: &mut asm.Asm, p: &mut Parse) -> Result<(), asm.EncError> {
     if p.is(0, "bsf") { return a.bsf(p.size(1), p.gpr(2), p.rm(3)); }
     if p.is(0, "fld") { return a.fld(p.prec(1), p.mem(2)); }
     if p.is(0, "fstp") { return a.fstp(p.prec(1), p.mem(2)); }
+    match ext.step(a, p) {
+        Option.Some(r) => { return r; }
+        Option.None => {}
+    }
     return no_operand(a, p);
 }
 
@@ -539,13 +569,13 @@ fn hex_val(c: u8) -> u8 {
     return if c >= 97 then c - 87 else if c >= 65 then c - 55 else c -% 48;
 }
 
-fn push_hex_min(buf: &mut vec.Vec<u8>, v: u64) {
+pub fn push_hex_min(buf: &mut vec.Vec<u8>, v: u64) {
     let digits: usize = if v == 0 then 1 else ((67 - (v.clz() as usize)) / 4);
     bytes.push_hex(buf, v, digits);
 }
 
 // Replays the case steps s[a..b] and appends its result text to out.
-fn run_case(s: &[u8], a: usize, b: usize, out: &mut vec.Vec<u8>) {
+fn run_case<S: Steps>(s: &[u8], a: usize, b: usize, out: &mut vec.Vec<u8>, ext: &S) {
     let mut other = asm.Asm.new();
     let mut p = Parse.{ s: s, toks: vec.Vec::<Span>.new(), parts: vec.Vec::<Span>.new(), labels: vec.Vec::<asm.Label>.new(), foreign: vec.Vec::<asm.Label>.new(), bad: false };
     for _k in 0..64u32 {
@@ -558,7 +588,7 @@ fn run_case(s: &[u8], a: usize, b: usize, out: &mut vec.Vec<u8>) {
     for k in 0..steps.len() {
         let st = steps.as_slice()[k];
         split(s, st.a, st.b, 32, &mut p.toks);
-        let r = step(&mut asmb, &mut p);
+        let r = step_with(&mut asmb, &mut p, ext);
         if p.bad {
             bytes.push_str(out, "?malformed step");
             return;
@@ -619,7 +649,7 @@ fn run_case(s: &[u8], a: usize, b: usize, out: &mut vec.Vec<u8>) {
 }
 
 // The encoder a case is counted under: its first step other than `labels`, `bind`, `vexs`.
-fn case_key(s: &[u8], a: usize, b: usize, key: &mut vec.Vec<u8>) {
+pub fn case_key(s: &[u8], a: usize, b: usize, key: &mut vec.Vec<u8>) {
     key.clear();
     let mut steps = vec.Vec::<Span>.new();
     split(s, a, b, 0, &mut steps);
@@ -643,15 +673,15 @@ fn case_key(s: &[u8], a: usize, b: usize, key: &mut vec.Vec<u8>) {
 }
 
 // Per-encoder counts: keys concatenated in `names` (ends in `ends`), compared and equal cases.
-struct Tally {
-    names: vec.Vec<u8>,
-    ends: vec.Vec<usize>,
-    n: vec.Vec<u32>,
-    eq: vec.Vec<u32>,
+pub struct Tally {
+    pub names: vec.Vec<u8>,
+    pub ends: vec.Vec<usize>,
+    pub n: vec.Vec<u32>,
+    pub eq: vec.Vec<u32>,
 }
 
 impl Tally {
-    fn add(&mut self, key: &[u8], same: bool) {
+    pub fn add(&mut self, key: &[u8], same: bool) {
         let mut at: usize = 0;
         let mut found = self.ends.len();
         for i in 0..self.ends.len() {
@@ -679,7 +709,7 @@ impl Tally {
 }
 
 // Compares every case line of text; returns (compared, equal) and appends the report.
-fn compare(text: &[u8], report: &mut vec.Vec<u8>) -> (u32, u32) {
+fn compare<S: Steps>(text: &[u8], report: &mut vec.Vec<u8>, ext: &S) -> (u32, u32) {
     let mut diffs = vec.Vec::<u8>.new();
     let mut tally = Tally.{ names: vec.Vec::<u8>.new(), ends: vec.Vec::<usize>.new(), n: vec.Vec::<u32>.new(), eq: vec.Vec::<u32>.new() };
     let mut got = vec.Vec::<u8>.new();
@@ -702,7 +732,7 @@ fn compare(text: &[u8], report: &mut vec.Vec<u8>) -> (u32, u32) {
             if m + 4 > e {
                 bytes.push_str(&mut got, "?no result");
             } else {
-                run_case(text, at, m, &mut got);
+                run_case(text, at, m, &mut got, ext);
             }
             let ok = m + 4 <= e && got.as_slice().eq(&text[m + 4..e]);
             n = n + 1;
@@ -740,27 +770,26 @@ fn compare(text: &[u8], report: &mut vec.Vec<u8>) -> (u32, u32) {
     return (n, same);
 }
 
-test fn golden() {
+// Compares the cases of the file the variable `gold` names, else those of `sample`, replaying
+// each with the scalar steps and those of `ext`; writes the report to the file `out` names.
+pub fn play<S: Steps>(ext: &S, gold: &str, out: &str, sample: vec.Vec<u8>) {
     let mut report = vec.Vec::<u8>.new();
-    let mut text = vec.Vec::<u8>.new();
-    let mut given = false;
-    match env.var("STAVE_X64ENC_GOLD") {
+    let mut text = sample;
+    match env.var(gold) {
         Option.Some(path) => {
-            given = true;
             match io.read_file(path.as_str()) {
                 Result.Ok(t) => { text = t; }
-                Result.Err(_) => { debug.assert(false, "STAVE_X64ENC_GOLD names no readable file"); }
+                Result.Err(_) => { debug.assert(false, "the golden file is not readable"); }
             }
         }
         Option.None => {}
     }
-    if !given { sample(&mut text); }
-    let (n, same) = compare(text.as_slice(), &mut report);
-    match env.var("STAVE_X64ENC_OUT") {
+    let (n, same) = compare(text.as_slice(), &mut report, ext);
+    match env.var(out) {
         Option.Some(path) => {
             match io.write_file(path.as_str(), report.as_slice()) {
                 Result.Ok(_) => {}
-                Result.Err(_) => { debug.assert(false, "cannot write STAVE_X64ENC_OUT"); }
+                Result.Err(_) => { debug.assert(false, "cannot write the report"); }
             }
         }
         Option.None => {}
@@ -769,6 +798,12 @@ test fn golden() {
         let _ = io.write_all(1, report.as_slice());
     }
     debug.assert(n > 0 && n == same, "encodings differ from stage0's");
+}
+
+test fn golden() {
+    let mut text = vec.Vec::<u8>.new();
+    sample(&mut text);
+    play(&NoSteps.{}, "STAVE_X64ENC_GOLD", "STAVE_X64ENC_OUT", text);
 }
 
 // ---- the edges of the bit arithmetic the encoders rely on ----
