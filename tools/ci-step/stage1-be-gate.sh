@@ -35,8 +35,8 @@ S0="$ROOT/target/$PROFILE/stave"
 BETOOL="$OUT/betool"
 TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
 UNITS="obj layout plan stack x64enc x64vex x64evex"
-# units whose gate reads no corpus text
-NO_CORPUS="x64enc x64vex x64evex"
+# units whose gate reads no text of this corpus (`stack` makes texts of its own)
+NO_CORPUS="x64enc x64vex x64evex stack"
 export STAVE_STD_DIR="$ROOT"
 . "$ROOT/tools/ci-step/corpus-lib.sh"
 
