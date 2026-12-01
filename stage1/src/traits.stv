@@ -119,6 +119,17 @@ pub fn head(tab: &types.Table, t: u32) -> u64 {
     return H_NONE;
 }
 
+// The struct or enum decl of head h, NONE when h names none.
+pub fn head_decl(h: u64) -> u32 {
+    if h & H_ADT == 0 || h & H_PRIM != 0 { return NONE; }
+    return (h & 0xffff_ffff) as% u32;
+}
+
+// Whether head h names a built-in type (its spelling: `head_text`).
+pub fn head_prim(h: u64) -> bool {
+    return h & H_PRIM != 0;
+}
+
 fn push_str(buf: &mut vec.Vec<u8>, s: &str) {
     buf.extend_from_slice(mem.str_bytes(s));
 }
