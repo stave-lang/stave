@@ -38,10 +38,13 @@
 //
 // Refusals. A job is never lowered by guess. `unsupported(why, what)` ends it at once: its fn
 // prints `? <why> <what>` in the `lir` dump (`why` one of the `U_*` names, the unit the gate
-// counts and the `forms-<lane>.txt` lists name; `what` a word of the caller's). A stub of a part
+// counts and the `forms-<part>.txt` lists name; `what` a word of the caller's). A stub of a part
 // not written yet answers `stub(U_<FILE>, "<fn>")`. `refuse` is stage0's `Unsupported` (a valid
 // program this compiler does not lower), `internal` its `Internal` (a bug); the first of any of
-// them stays, and nothing more of the job is lowered.
+// them stays, and nothing more of the job is lowered. The state is a job's from `reset_job` to
+// `end_job`; the module's assembly, after the last job, has a state of its own
+// (`begin_assembly`, `end_assembly`): a part of it that is not written makes the run not whole,
+// a refusal or an internal error there ends the run as a job's does.
 //
 // Conventions of every lowering file:
 // - a method that reads the program takes `x: &In` first; one that can end a fn takes the
@@ -49,15 +52,26 @@
 // - a type is a `u32` row of `self.tab`, a block, token, node row, and owner a `u32`, an operand
 //   a `u64` (`opnd`; `NO`: none); NONE is no id;
 // - a list result goes into the scratch column the fn names (`sig`, `cargs`, `fields`, `eargs`,
-//   `assigned`, `root_list`), valid until the next call that writes it;
+//   `assigned`, `root_list`), valid until the next call that writes it: a fact asked or a call
+//   lowered in between writes it, so a caller that goes on reading copies it out first (the
+//   param types of an argument list: `push_args` copies them);
 // - a list argument is not a column of `self`: move it out for the call (`mem.replace`) or
-//   copy it (`ops_out` for operands).
+//   copy it (`ops_out` for operands);
+// - `e` is an index of the value stack. No method pops the value it is given: it reads it,
+//   or changes it in place where its comment says "becomes", and the caller pops. A method
+//   whose comment says "pushes" leaves one more value. Only a frame consumes values (the `F_*`
+//   comments say which);
+// - a record a form keeps in its module's state is found through a word of its frame, never
+//   through an index of the fn being built: a closure body's loop 0 is not its fn's.
 //
 // Changes to this file and to `lw_fn_st`, `lw_build_st`, `lw_job_st`, `lw_known`, `lw_ty`,
-// `dump_lir` are additive only, and made by their owner alone (a lane asks for them): a new
-// field with its initial value and its reset, a new `U_*` or `F_*` at the end of its list, a new
-// method beside an old one. No number changes, no signature changes, no field changes type or
-// meaning. State that one module's files alone read goes into that module's `lw_<mod>_st`.
+// `dump_lir` are additive only, and made by their owner alone (whoever needs one asks for it):
+// a new field with its initial value and its reset, a new `U_*` or `F_*` at the end of its list,
+// a new method beside an old one. No number changes, no signature changes, no field changes
+// type or meaning. The same holds for the signatures of the other lowering files once another
+// file calls them. `tools/ci-step/lw-signatures.txt` lists them all, one line each, and
+// `stage1-rules` fails when a listed line is gone from the sources. State that one module's
+// files alone read goes into that module's `lw_<mod>_st`.
 import ast;
 import bkinds;
 import captures;
@@ -93,6 +107,7 @@ import tc_rows;
 import tc_traits;
 import ir.model;
 import ir.types;
+import prims.col;
 import prims.search;
 import std.idx;
 import std.mem;
@@ -114,8 +129,9 @@ pub const F_EXPR: u8 = 1;
 pub const F_BLOCK: u8 = 2;
 pub const F_STMT: u8 = 3;
 // `F_ARGS`: n = the `Args` row (NONE: no argument list); a = where the param types begin in
-//   `self.sig`, b = their count. Leaves b operands on the operand stack, or nothing there and
-//   1 value `E_NEVER` when an argument closed the path.
+//   `self.arg_tys` (their own copy: `push_args`), b = their count. Leaves b operands on the
+//   operand stack, or nothing there and 1 value `E_NEVER` when an argument closed the path. Its
+//   handler ends with `pop_args`.
 // `F_OPERAND`: one operand of a list evaluated left to right; a = the wanted type (NONE), b, c =
 //   the first and last token of the operands after it (NONE: none). Leaves 1 value; when one of
 //   those may leave the fn by `?`, the value is held (`lw_temp.hold`) until `release`.
@@ -124,8 +140,11 @@ pub const F_OPERAND: u8 = 33;
 // `F_PAT`: tests a pattern against a place and binds its names; a = `M_*`, b = the block a
 //   mismatch goes to (NONE: irrefutable), c = 1: the top-level discriminant is already tested.
 //   Consumes 1 place. Leaves `self.pat_ok`.
-// `F_BIND`: binds an irrefutable pattern (`let`, the item of a `for`) and commits it; a, b = the
-//   first and last token of the value it takes (its key in the drop schedule). Consumes 1 value.
+// `F_BIND`: binds an irrefutable pattern (`let`, the item of a `for`) to a place and commits it
+//   (its binding point). The place is the pusher's: it has run `owned_for` where the value
+//   needs a temporary (a `let`: of the statement, and `let _` its own slot; the item of a `for`
+//   over a sequence: of the scope; the counter of a range: none), so no temporary is made
+//   here. Consumes 1 place.
 // `F_MATCH`: n = a `match` statement or expression row; a = 1: the value form. Leaves 1 value
 //   when a = 1.
 pub const F_PAT: u8 = 64;
@@ -246,7 +265,7 @@ pub const S_REFUSED: u8 = 2;
 pub const S_INTERNAL: u8 = 3;
 
 // Why a job is not lowered: `why_text` is the word the dump prints and the gate counts.
-// A fact the checker lanes do not give yet, a form that waits for them:
+// A fact the checker does not give yet, a form that waits for one:
 pub const U_FACT: u8 = 1;
 pub const U_FN_COERCION: u8 = 2;
 pub const U_CONST_IF: u8 = 3;
@@ -369,10 +388,10 @@ pub fn o_id(o: u64) -> u32 {
 
 // What lowering reads and never changes: the tree, tokens, brackets, and source; the decls,
 // modules, names, and files; the signatures (`sg`: never its type table, `sg.cx.tab`); the
-// checker's node types, locals, and facts (`tc` whole for the fns that take it: its solver,
-// `tc.tq`, is a spare while lowering runs, the program's is `Lower.tq`); the statement table
-// with the contracts; the closure bodies and their captures; the MIR (for the drop schedule of
-// each body: `mir.d_*`); the items known by path; the target.
+// checker's node types, locals, and facts (not its solver: the program's is `Lower.tq` while
+// lowering runs, and the checker holds a spare); the statement table with the contracts; the
+// closure bodies and their captures; the MIR (for the drop schedule of each body: `mir.d_*`);
+// the items known by path; the target.
 pub view struct In {
     pub tree: &ast.Ast,
     pub t: &lex.Tokens,
@@ -385,7 +404,6 @@ pub view struct In {
     pub ds: &decls.Decls,
     pub nm: &intern.Interned,
     pub sg: &sigs.Sigs,
-    pub tc: &tc_rows.Typeck,
     pub nty: &[u32],
     pub loc: &[u32],
     pub fx: &tc_facts.Facts,
@@ -455,7 +473,7 @@ pub struct Lower {
     pub f_ob: vec.Vec<u32>,
     // values: `E_*`, the operand and type of an `E_V`; of a place its type, base (`B_*`, with
     // `e_bop`, `e_bty`), the local it is rooted at without a dereference (NONE: none), its
-    // projections (rows of `pj_*`), and where the projection pool ended when it was pushed
+    // projections (rows `e_plo .. e_plo + e_pn` of `pj_*`)
     pub e_kind: vec.Vec<u8>,
     pub e_op: vec.Vec<u64>,
     pub e_ty: vec.Vec<u32>,
@@ -465,7 +483,6 @@ pub struct Lower {
     pub e_root: vec.Vec<u32>,
     pub e_plo: vec.Vec<u32>,
     pub e_pn: vec.Vec<u32>,
-    pub e_pm: vec.Vec<u32>,
     pub pj_kind: vec.Vec<u8>,
     pub pj_a: vec.Vec<u32>,
     pub pj_b: vec.Vec<u32>,
@@ -541,6 +558,13 @@ pub struct Lower {
     pub eargs: vec.Vec<u64>,
     pub assigned: vec.Vec<u32>,
     pub root_list: vec.Vec<u32>,
+    // the param types of the open argument lists, a stack: the run of an `F_ARGS` frame begins
+    // at its word a (`push_args`, `pop_args`)
+    pub arg_tys: vec.Vec<u32>,
+    // for the run: the statics of the module in index order (`intrinsic.static_addr <i>` takes
+    // the index): the decl of each, and per decl its index (NONE: no static of the module)
+    pub st_decl: vec.Vec<u32>,
+    pub st_of: vec.Vec<u32>,
     // the fn being built, and the fns around it (a closure body is built inside its fn)
     pub f: lw_fn_st.Fs,
     pub fstack: vec.Vec<lw_fn_st.Fs>,
@@ -557,9 +581,10 @@ pub struct Lower {
 }
 
 // The tables the instance facts read (`inst`), from lowering's inputs and its kinds: the one
-// place that makes them. It walks the decls: made once per job at most, never per question.
+// place that makes them. A view of what is there, made per question at the cost of its words:
+// the `Drop` trait and its method's name are found once per run (`lw_known`).
 pub fn inst_in(x: &In, bk: &bkinds.BKinds) -> inst.In from copy x + bk {
-    return inst.In.new(x.sg, x.ds, x.md, x.fl, x.tree, x.t, x.tc, bk, x.nm, x.cut);
+    return inst.In.{ sg: x.sg, ds: x.ds, mod_pkg: x.md.mod_pkg.as_slice(), builtin: x.fl.pkg_builtin.as_slice(), tree: x.tree, t: x.t, fx: x.fx, bk: bk, nm: x.nm, cut: x.cut, lang_drop: x.kn.tr_drop, drop_name: x.kn.drop_name };
 }
 
 // A lowering state for a program of these decls whose type table has ntypes types now. Its own
@@ -614,7 +639,6 @@ pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize)
         e_root: vec.Vec::<u32>.new(),
         e_plo: vec.Vec::<u32>.new(),
         e_pn: vec.Vec::<u32>.new(),
-        e_pm: vec.Vec::<u32>.new(),
         pj_kind: vec.Vec::<u8>.new(),
         pj_a: vec.Vec::<u32>.new(),
         pj_b: vec.Vec::<u32>.new(),
@@ -664,6 +688,9 @@ pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize)
         eargs: vec.Vec::<u64>.new(),
         assigned: vec.Vec::<u32>.new(),
         root_list: vec.Vec::<u32>.new(),
+        arg_tys: vec.Vec::<u32>.new(),
+        st_decl: vec.Vec::<u32>.new(),
+        st_of: col.filled(ds.decls(), NONE),
         f: lw_fn_st.new(),
         fstack: vec.Vec::<lw_fn_st.Fs>.new(),
         s_core: lw_core_st.new(),
@@ -694,7 +721,6 @@ pub fn lower(lo: &mut Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &dec
         ds: ds,
         nm: nm,
         sg: sg,
-        tc: tc,
         nty: tc.nty.as_slice(),
         loc: tc.loc.as_slice(),
         fx: &tc.fx,
@@ -848,8 +874,34 @@ impl Lower {
         self.frame(F_STMT, n);
     }
 
-    pub fn push_args(&mut self, n: u32, sig_lo: u32, count: u32) {
-        self.frame3(F_ARGS, n, sig_lo, count, 0);
+    // The frame of the argument list at `Args` row n (NONE: none) for the param types that are
+    // in `self.sig` now. They are copied, so `self.sig` may be written again while the
+    // arguments are lowered.
+    pub fn push_args(&mut self, n: u32) {
+        let lo = self.arg_tys.len();
+        self.arg_tys.extend_from_slice(self.sig.as_slice());
+        let count = self.arg_tys.len() - lo;
+        self.frame3(F_ARGS, n, lo as% u32, count as% u32, 0);
+    }
+
+    // As `push_args`, for these param types.
+    pub fn push_args_of(&mut self, n: u32, tys: &[u32]) {
+        let lo = self.arg_tys.len();
+        self.arg_tys.extend_from_slice(tys);
+        self.frame3(F_ARGS, n, lo as% u32, tys.len() as% u32, 0);
+    }
+
+    // The param types of `F_ARGS` frame top: words lo..hi of `self.arg_tys`.
+    pub fn args_range(&self, top: usize) -> (usize, usize) {
+        let lo = self.f_a.as_slice()[top] as usize;
+        return (lo, lo + self.f_b.as_slice()[top] as usize);
+    }
+
+    // Pops `F_ARGS` frame top, the top frame, with its param types.
+    pub fn pop_args(&mut self, top: usize) {
+        let lo = self.f_a.as_slice()[top] as usize;
+        self.arg_tys.truncate(lo);
+        self.pop_frame();
     }
 
     pub fn push_operand(&mut self, n: u32, want: u32, rest_from: u32, rest_to: u32) {
@@ -860,8 +912,8 @@ impl Lower {
         self.frame3(F_PAT, n, mode as u32, fail, if skip_top then 1u32 else 0u32);
     }
 
-    pub fn push_bind(&mut self, n: u32, first: u32, last: u32) {
-        self.frame3(F_BIND, n, first, last, 0);
+    pub fn push_bind(&mut self, n: u32) {
+        self.frame(F_BIND, n);
     }
 
     pub fn push_match(&mut self, n: u32, value: bool) {
@@ -924,7 +976,6 @@ impl Lower {
         self.e_root.push(NONE);
         self.e_plo.push(self.pj_kind.len() as% u32);
         self.e_pn.push(0);
-        self.e_pm.push(self.pj_kind.len() as% u32);
     }
 
     // Pushes operand op of type ty.
@@ -951,10 +1002,17 @@ impl Lower {
         self.e_root.as_mut_slice()[e] = root;
     }
 
-    // Pops the top value with the projections made since it was pushed.
+    // Pops the top value. The projection pool is cut to what the values that remain hold: a
+    // place below the top keeps the steps it got while values lay above it.
     pub fn pop_value(&mut self) {
         let n = self.e_kind.len() - 1;
-        self.cut_proj(self.e_pm.as_slice()[n] as usize);
+        let mut keep: usize = 0;
+        for i in 0..n {
+            let pn = self.e_pn.as_slice()[i] as usize;
+            let hi = self.e_plo.as_slice()[i] as usize + pn;
+            if pn > 0 && hi > keep { keep = hi; }
+        }
+        self.cut_proj(keep);
         self.e_kind.truncate(n);
         self.e_op.truncate(n);
         self.e_ty.truncate(n);
@@ -964,7 +1022,6 @@ impl Lower {
         self.e_root.truncate(n);
         self.e_plo.truncate(n);
         self.e_pn.truncate(n);
-        self.e_pm.truncate(n);
     }
 
     pub fn pop_values(&mut self, k: usize) {
@@ -1171,8 +1228,8 @@ impl Lower {
         self.ix.leave();
     }
 
-    // Scratch back to empty for job j, its instance fields from the job list. The lane of each
-    // field group fills the rest when the job's fn begins.
+    // Scratch back to empty for job j, its instance fields from the job list. The code that
+    // owns each field group fills the rest when the job's fn begins.
     pub fn reset_job(&mut self, x: &In, j: usize) {
         self.job = j as% u32;
         self.state = S_OK;
@@ -1212,6 +1269,7 @@ impl Lower {
         self.eargs.clear();
         self.assigned.clear();
         self.root_list.clear();
+        self.arg_tys.clear();
         self.fstack.clear();
         let none = vec.Vec::<u32>.new();
         self.f.reset(none.as_slice(), NONE, 0);
@@ -1278,6 +1336,63 @@ impl Lower {
             return true;
         }
         return false;
+    }
+
+    // The last job is over and the module is assembled next: the refusals from here on are
+    // not a job's.
+    pub fn begin_assembly(&mut self) {
+        self.job = NONE;
+        self.state = S_OK;
+        self.why = 0;
+        self.what.clear();
+        self.err_tok = NONE;
+        self.err_msg.clear();
+    }
+
+    // Assembly is over. A part of it that is not written (`stub`, `unsupported`) makes the run
+    // not whole, for that reason unless the run has one already. False when it ended in a
+    // refusal of stage0's or an internal error: there is no module.
+    pub fn end_assembly(&mut self) -> bool {
+        if self.state == S_PARTIAL {
+            if self.run_why == 0 {
+                self.run_why = self.why;
+                self.run_what.clear();
+                self.run_what.extend_from_slice(self.what.as_slice());
+            }
+            self.state = S_OK;
+            return true;
+        }
+        return self.state == S_OK;
+    }
+
+    // ---------- statics ----------
+
+    pub fn statics(&self) -> usize {
+        return self.st_decl.len();
+    }
+
+    // Decl d is the next static of the module (each decl once, before the first job): its
+    // index.
+    pub fn add_static(&mut self, d: u32) -> u32 {
+        let i = self.st_decl.len() as% u32;
+        self.st_decl.push(d);
+        self.st_of.as_mut_slice()[d as usize] = i;
+        return i;
+    }
+
+    // The index of decl d among the statics of the module (NONE: it is none of them).
+    pub fn static_of(&self, d: u32) -> u32 {
+        if d as usize >= self.st_of.len() { return NONE; }
+        return self.st_of.as_slice()[d as usize];
+    }
+
+    // ---------- keys of the drop schedule ----------
+
+    // The first and last token of the value of expression row n, through parentheses: what
+    // names a temporary that holds it in the drop schedule (stage0's `Made`), the rule the MIR
+    // builder keys its drop rows by.
+    pub fn value_key(&self, x: &In, n: u32) -> (u32, u32) {
+        return stmts.value_key(x.tree, x.t, x.mate, self.base, n);
     }
 
     // Why the body of decl d cannot be lowered whatever the instance: `U_*` with its word in

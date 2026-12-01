@@ -8,6 +8,13 @@ import std.vec;
 const NONE: u32 = lw.NONE;
 
 impl lw.Lower {
+    // The statics of the module in index order (`self.add_static`, before the first job):
+    // every `static`, and every const of more than 64 cells, in decl order. Not written: the
+    // module has no static, and the run is not whole.
+    pub fn static_list(&mut self, x: &lw.In) {
+        self.run_unsupported(lw.U_MONO, "static_list");
+    }
+
     // The jobs lowering starts from (stage0's root rule). Not written: the run is `? mono`, and
     // every fn body the MIR was built for is a job without arguments, so that each body's
     // reason is counted.

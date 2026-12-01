@@ -1,12 +1,18 @@
 // Tests of the shared state of lowering (`lw` and its state modules): the frame stack with its
-// stack heights, the value stack with the projection pool, the operand stack, the refusal
-// states, the fn stack of closure bodies, the owners, the builder rows, the job list with its
-// pools, the reason words, the frame dispatch into the files' entries, and a whole run over a
-// program while no form is lowered yet (every body a `?` with its reason).
+// stack heights, the value stack with the projection pool (a place held below other values
+// keeps its steps), the operand stack, the param types of nested argument lists, the refusal
+// states of a job and of the assembly after the last one, the fn stack of closure bodies, the
+// owners, the loops, scopes, and saved environments of a fn, the builder rows, the job list
+// with its pools, the statics, the key of a value in the drop schedule, the reason words, the
+// frame dispatch into the files' entries, and a whole run over a program while no form is
+// lowered yet (every body a `?` with its reason).
 import bkinds;
 import captures;
+import consteval;
 import dump;
 import dump_lir;
+import generated.node_kinds;
+import generated.terminals;
 import kinds;
 import lw;
 import lw_build_st;
@@ -133,17 +139,20 @@ test fn frames_keep_their_words_and_heights() {
 
 test fn pushers_give_each_op_its_words() {
     let mut lo = bare("fn main() {}\n");
-    lo.push_args(5, 2, 3);
+    lo.sig.push(9);
+    lo.sig.push(8);
+    lo.sig.push(7);
+    lo.push_args(5);
     lo.push_operand(6, 11, 20, 30);
-    lo.push_bind(7, 100, 110);
+    lo.push_bind(7);
     lo.push_match(8, true);
     lo.push_closure(9, 4, 77);
     lo.push_ensures(55, true);
     lo.push_vec_assoc(56, 1, 2, 3);
     lo.push_glue(88);
     let ops = [lw.F_ARGS, lw.F_OPERAND, lw.F_BIND, lw.F_MATCH, lw.F_CLOSURE, lw.F_ENSURES, lw.F_VEC_ASSOC, lw.F_GLUE];
-    let a = [2u32, 11, 100, 1, 4, 1, 1, 88];
-    let b = [3u32, 20, 110, 0, 77, 0, 2, 0];
+    let a = [0u32, 11, 0, 1, 4, 1, 1, 88];
+    let b = [3u32, 20, 0, 0, 77, 0, 2, 0];
     for k in 0..ops.len() {
         debug.assert(lo.f_op.as_slice()[k] == ops[k], "the op");
         debug.assert(lo.f_a.as_slice()[k] == a[k] && lo.f_b.as_slice()[k] == b[k], "words a and b");
@@ -190,10 +199,167 @@ test fn values_and_projections() {
     lo.set_never(0);
     debug.assert(lo.e_kind.as_slice()[0] == lw.E_NEVER && lo.e_op.as_slice()[0] == lw.NO, "a path that ended");
     lo.pop_values(2);
-    debug.assert(lo.values() == 0 && lo.pj_kind.len() == 0 && lo.pj_op.len() == 0 && lo.e_pm.len() == 0, "everything popped, the pool empty");
+    debug.assert(lo.values() == 0 && lo.pj_kind.len() == 0 && lo.pj_op.len() == 0 && lo.e_plo.len() == 0, "everything popped, the pool empty");
     lo.unit_value();
     lo.never_value();
     debug.assert(lo.e_kind.as_slice()[0] == lw.E_UNIT && lo.e_kind.as_slice()[1] == lw.E_NEVER, "unit and never");
+}
+
+test fn a_held_place_keeps_its_steps() {
+    let mut lo = bare("fn main() {}\n");
+    // a place, a value above it, then a step on the place: the step outlives the value
+    lo.place_value(lw.B_LOCAL, 0, NONE, 0, 20);
+    lo.value(lw.opnd(model.O_VALUE, 3), 5);
+    lo.proj(0, lw.PJ_ELEM, 0, 0, lw.opnd(model.O_VALUE, 3), 21, 40);
+    lo.pop_value();
+    let p = lo.e_plo.as_slice()[0] as usize;
+    debug.assert(lo.e_pn.as_slice()[0] == 1 && p + 1 <= lo.pj_kind.len(), "the place's step is in the pool");
+    debug.assert(lo.pj_kind.as_slice()[p] == lw.PJ_ELEM && lo.pj_tok.as_slice()[p] == 40 && lo.e_ty.as_slice()[0] == 21, "and is the one made");
+    // a second step made under another value moves the first: both stay
+    lo.unit_value();
+    lo.place_value(lw.B_MEM, lw.opnd(model.O_VALUE, 9), 30, NONE, 31);
+    lo.proj(2, lw.PJ_FIELD, 1, 0, lw.NO, 32, NONE);
+    lo.proj(0, lw.PJ_FIELD, 6, 0, lw.NO, 22, NONE);
+    lo.pop_values(2);
+    let q = lo.e_plo.as_slice()[0] as usize;
+    debug.assert(lo.e_pn.as_slice()[0] == 2 && q + 2 == lo.pj_kind.len(), "the pool ends with the place's two steps");
+    debug.assert(lo.pj_kind.as_slice()[q] == lw.PJ_ELEM && lo.pj_a.as_slice()[q + 1] == 6, "in the order made");
+    lo.pop_value();
+    debug.assert(lo.pj_kind.len() == 0 && lo.pj_ty.len() == 0, "the last value takes the pool with it");
+}
+
+test fn argument_types_outlive_the_scratch_list() {
+    let mut lo = bare("fn main() {}\n");
+    lo.sig.push(1);
+    lo.sig.push(2);
+    lo.push_args(5);
+    // an argument's own call asks for a signature: the scratch list is written again
+    lo.sig.clear();
+    lo.sig.push(9);
+    lo.push_args(6);
+    let (a, b) = lo.args_range(0);
+    let (c, d) = lo.args_range(1);
+    debug.assert(b - a == 2 && lo.arg_tys.as_slice()[a] == 1 && lo.arg_tys.as_slice()[a + 1] == 2, "the outer list has its own types");
+    debug.assert(d - c == 1 && lo.arg_tys.as_slice()[c] == 9, "the inner list its own");
+    let more = [4u32, 4, 4];
+    lo.push_args_of(NONE, &more);
+    debug.assert(lo.f_b.as_slice()[2] == 3 && lo.f_n.as_slice()[2] == NONE && lo.arg_tys.len() == 6, "types given by the caller");
+    lo.pop_args(2);
+    lo.pop_args(1);
+    debug.assert(lo.frames() == 1 && lo.arg_tys.len() == 2, "an ended list takes its types with it");
+    lo.pop_args(0);
+    debug.assert(lo.frames() == 0 && lo.arg_tys.len() == 0, "none left");
+}
+
+test fn assembly_has_a_state_of_its_own() {
+    let mut lo = bare("fn main() {}\n");
+    lo.unsupported(lw.U_CORE, "let");
+    debug.assert(!lo.going(), "the last job was refused");
+    lo.begin_assembly();
+    debug.assert(lo.going() && lo.job == NONE && lo.what.len() == 0, "assembly starts open, in no job");
+    lo.stub(lw.U_ASM, "assemble");
+    debug.assert(lo.end_assembly() && lo.run_why == lw.U_ASM && lo.run_what.as_slice().eq(mem.str_bytes("assemble")), "a part of assembly not written: the run is not whole");
+    debug.assert(lo.going(), "and the state is no job's");
+    lo.begin_assembly();
+    lo.stub(lw.U_STATIC, "static_image");
+    debug.assert(lo.end_assembly() && lo.run_why == lw.U_ASM, "the run's first reason stays");
+    lo.begin_assembly();
+    debug.assert(lo.end_assembly(), "an assembly that refused nothing is whole");
+    lo.begin_assembly();
+    lo.internal(NONE, "a job without its fn");
+    debug.assert(!lo.end_assembly() && lo.state == lw.S_INTERNAL, "an internal error in assembly ends the run");
+    lo.begin_assembly();
+    lo.refuse(NONE, "a vector outside the fn's features");
+    debug.assert(!lo.end_assembly() && lo.state == lw.S_REFUSED, "so does a refusal");
+}
+
+test fn statics_by_decl() {
+    let mut lo = bare("static A: u32 = 1;\n\nstatic B: u32 = 2;\n\nfn main() {}\n");
+    debug.assert(lo.statics() == 0 && lo.static_of(0) == NONE && lo.static_of(1000000) == NONE, "no static at first, none for a decl there is not");
+    let n = lo.st_of.len() as% u32;
+    debug.assert(n >= 3, "a decl per item");
+    let i0 = lo.add_static(n - 1);
+    let i1 = lo.add_static(0);
+    debug.assert(i0 == 0 && i1 == 1 && lo.statics() == 2, "indexes in the order added");
+    debug.assert(lo.static_of(n - 1) == 0 && lo.static_of(0) == 1 && lo.st_decl.as_slice()[1] == 0, "found by decl");
+    debug.assert(lo.static_of(1) == NONE, "a decl that is no static of the module");
+}
+
+test fn loops_scopes_and_saved_environments() {
+    let mut f = lw_fn_st.new();
+    let none = vec.Vec::<u32>.new();
+    f.reset(none.as_slice(), NONE, 3);
+    f.open_scope();
+    f.scope_local(0);
+    f.temps.push(7);
+    f.open_scope();
+    f.scope_local(1);
+    f.scope_local(2);
+    let l0 = f.push_loop(4, 5, lw_fn_st.LP_PLAIN, lw_fn_st.NO, NONE, lw_fn_st.NO, 0);
+    debug.assert(l0 == 0 && f.loops() == 1 && f.lp_scope.as_slice()[0] == 2 && f.lp_mt.as_slice()[0] == 1, "a loop notes the scopes and temporaries there are");
+    f.open_scope();
+    let l1 = f.push_loop(6, 7, lw_fn_st.LP_COUNT, 11, 3, 12, 8);
+    debug.assert(l1 == 1 && f.lp_kind.as_slice()[1] == lw_fn_st.LP_COUNT && f.lp_i.as_slice()[1] == 11 && f.lp_end.as_slice()[1] == 12 && f.lp_step.as_slice()[1] == 8 && f.lp_scope.as_slice()[1] == 3, "a count loop with its counter");
+    f.pop_loop();
+    debug.assert(f.loops() == 1 && f.lp_i.len() == 1 && f.lp_mt.len() == 1 && f.lp_head.as_slice()[0] == 4, "the inner loop closed, every column");
+    // write-backs and handles belong to the innermost scope when pushed
+    f.push_write_back(21, 9, 22, 23, lw_fn_st.NO, 50);
+    f.push_handle(31);
+    debug.assert(f.wb_depth.as_slice()[0] == 3 && f.h_depth.as_slice()[0] == 3 && f.wb_tok.as_slice()[0] == 50 && f.h_op.as_slice()[0] == 31, "the depth is the number of open scopes");
+    f.pop_write_back();
+    f.pop_handle();
+    debug.assert(f.wb_depth.len() == 0 && f.wb_mask.len() == 0 && f.h_depth.len() == 0 && f.h_op.len() == 0, "popped, every column");
+    // a path that is left: its environment saved before, put back after
+    f.vals.as_mut_slice()[1] = 41;
+    f.set_state(1, lw_fn_st.FULL);
+    let mut sv = vec.Vec::<u64>.new();
+    let mut ss = vec.Vec::<u8>.new();
+    sv.push(99);
+    let (nv, ns) = f.save_env(&mut sv, &mut ss);
+    debug.assert(nv == 3 && ns == 3 && sv.len() == 4 && ss.len() == 3, "appended to the caller's pools");
+    f.vals.as_mut_slice()[1] = 42;
+    f.set_state(1, lw_fn_st.GONE);
+    f.set_state(2, lw_fn_st.FULL);
+    f.grow(5);
+    f.open_scope();
+    f.scope_local(4);
+    f.cut_scopes(3);
+    debug.assert(f.scopes() == 3 && f.sc_local.len() == 3, "the scope the path opened is forgotten, no drop");
+    f.cut_scopes(7);
+    debug.assert(f.scopes() == 3, "nothing to cut above the open scopes");
+    f.restore_env(&sv.as_slice()[1..1 + nv], &ss.as_slice()[0..ns]);
+    debug.assert(f.vals.as_slice()[1] == 41 && f.state_of(1) == lw_fn_st.FULL && f.state_of(2) == lw_fn_st.GONE, "the environment of before");
+    debug.assert(f.vals.len() == 5 && f.vals.as_slice()[4] == lw_fn_st.NO && f.state_of(4) == lw_fn_st.GONE, "an owner made since has no value");
+    // a scope taken apart and put back
+    let mut ls = vec.Vec::<u32>.new();
+    f.take_scope(&mut ls);
+    f.take_scope(&mut ls);
+    debug.assert(f.scopes() == 1 && ls.len() == 2 && ls.as_slice()[0] == 1 && ls.as_slice()[1] == 2 && f.sc_local.len() == 1, "the innermost scopes closed, their locals in the order declared");
+    f.put_scope(ls.as_slice());
+    let (a, b) = f.scope_range(1);
+    debug.assert(f.scopes() == 2 && a == 1 && b == 3, "open again with its locals");
+}
+
+test fn a_value_is_keyed_through_its_parentheses() {
+    let mut p = prog("fn f(a: u32) -> u32 {\n    return ((a));\n}\n");
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let none = vec.Vec::<u32>.new();
+    let mut d: u32 = NONE;
+    for e in 0..p.o.ds.decls() {
+        if d == NONE && p.m.of_decl.as_slice()[e] != NONE { d = e as% u32; }
+    }
+    debug.assert(d != NONE, "the fn has a body");
+    let j = p.lo.inst_job(d, none.as_slice(), NONE);
+    p.lo.reset_job(&x, j as usize);
+    // the outermost parenthesized primary of the body: the last one in row order
+    let mut outer: u32 = NONE;
+    for r in p.lo.lo..p.lo.g + 1 {
+        if consteval.kind(&p.o.tree, r) == node_kinds.KIND_PRIMARY && consteval.tk(&p.o.toks, p.o.tree.tok.as_slice()[r]) == terminals.T_L_PAREN { outer = r as% u32; }
+    }
+    debug.assert(outer != NONE, "a parenthesized primary");
+    let (first, last) = p.lo.value_key(&x, outer);
+    debug.assert(first == last && consteval.tk(&p.o.toks, first) == terminals.T_IDENT, "the value is the name inside");
+    debug.assert(first == p.o.tree.tok.as_slice()[outer as usize] + 2, "two parentheses in");
 }
 
 test fn operands_wait_in_order() {
@@ -257,6 +423,7 @@ test fn a_closure_body_is_built_inside_its_fn() {
     let ps = [5u32, 6];
     lo.fresh_fs(&ps, 7);
     debug.assert(lo.f.params.len() == 2 && lo.f.ret == 7 && lo.f.slot.len() == 2 && lo.f.vals.len() == 2, "a fn with room for the owners");
+    debug.assert(lo.f.own_temps == 2, "the owners there are when a fn begins are not its own temporaries");
     debug.assert(lo.f.slot.as_slice()[1] == lw.NO && lo.f.state_of(1) == lw.GONE, "no slot, no value");
     lo.f.set_state(1, lw.FULL);
     lo.f.deleted = 3;
@@ -313,7 +480,6 @@ test fn fn_state_sizes() {
     let (c, d) = f.scope_range(1);
     debug.assert(a == 0 && b == 2 && c == 2 && d == 3, "the locals of each open scope");
     f.holds.push(1);
-    f.gm_on = true;
     f.run_on = true;
     f.ticket = true;
     f.wb_tok.push(1);
@@ -322,7 +488,7 @@ test fn fn_state_sizes() {
     let ps = [9u32];
     f.reset(&ps, 8, 2);
     debug.assert(f.slot.len() == 2 && f.st.len() == 2 && f.params.len() == 1 && f.ret == 8, "reset to a fn of two owners");
-    debug.assert(f.scopes() == 0 && f.joins() == 0 && f.loops() == 0 && f.holds.len() == 0 && !f.gm_on && !f.run_on && !f.ticket && f.wb_tok.len() == 0 && f.sc_local.len() == 0, "nothing of the fn before");
+    debug.assert(f.scopes() == 0 && f.joins() == 0 && f.loops() == 0 && f.holds.len() == 0 && !f.run_on && !f.ticket && f.wb_tok.len() == 0 && f.sc_local.len() == 0, "nothing of the fn before");
 }
 
 test fn builder_rows() {
@@ -396,7 +562,7 @@ test fn jobs_and_their_rows() {
 test fn a_frame_reaches_its_file() {
     let mut p = prog("fn main() {}\n");
     let mut m = model.Module.new();
-    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, tc: &p.tc, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
     let ops = [lw.F_EXPR, lw.F_ARGS, lw.F_PAT, lw.F_MATCH, lw.F_FOR, lw.F_CLOSURE, lw.F_ENTRY, lw.F_VEC, lw.F_BODY, lw.R_FN_BODY, lw.F_GLUE, lw.R_FN_GLUE, lw.F_UNBUILT, lw.R_FN_DISPATCH, lw.R_END, 0];
     let why = [lw.U_CORE, lw.U_CALLX, lw.U_PAT, lw.U_MATCH, lw.U_LOOP, lw.U_CLOSURE, lw.U_CONTRACT, lw.U_SIMD, lw.U_FN, lw.U_FN, lw.U_GLUE, lw.U_GLUE, lw.U_DISPATCH, lw.U_DISPATCH, lw.U_FORM, lw.U_FORM];
     for k in 0..ops.len() {

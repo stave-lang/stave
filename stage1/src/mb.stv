@@ -705,16 +705,7 @@ impl Builder {
 
     // The token range of the value of expression row n, through parentheses.
     pub fn value_key(&self, x: &In, n: u32) -> (u32, u32) {
-        let mut r = n as usize;
-        loop {
-            let a = x.tree.tok.as_slice()[r];
-            if consteval.kind(x.tree, r) != K_PRIMARY || consteval.tk(x.t, a) != terminals.T_L_PAREN { break; }
-            if consteval.tk(x.t, x.mate[a as usize] - 1) == terminals.T_COMMA { break; }
-            let ks = x.tree.kids.row(r);
-            if ks.len() != 1 { break; }
-            r = self.base + ks[0] as usize;
-        }
-        return (x.tree.tok.as_slice()[r], x.tree.tok_end.as_slice()[r] - 1);
+        return stmts.value_key(x.tree, x.t, x.mate, self.base, n);
     }
 
     // The drop of the value in the place at schedule point (point, at), owner (owner, oa): its

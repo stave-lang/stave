@@ -64,9 +64,10 @@ impl lw.Lower {
         self.stub(lw.U_CORE, "step_counter");
     }
 
-    // Place e, which pattern pat is matched against: an rvalue with drop glue becomes a
-    // temporary (of the statement, or of the innermost scope when scoped), unless the
-    // pattern is one name.
+    // Place e, which pattern pat is matched against, becomes the place the pattern binds
+    // from: an rvalue with drop glue becomes a temporary (of the statement, or of the
+    // innermost scope when scoped), unless the pattern is one name. Run by whoever
+    // pushes `F_BIND`, before it; `F_BIND` makes no temporary.
     pub fn owned_for(&mut self, x: &lw.In, pat: u32, e: usize, scoped: bool, first: u32, last: u32) {
         self.stub(lw.U_CORE, "owned_for");
     }

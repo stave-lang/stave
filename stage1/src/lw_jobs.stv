@@ -16,13 +16,15 @@ impl lw.Lower {
     // (`self.state`, `self.err_msg`), and m is not a module.
     pub fn lower_all(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
         self.roots(x);
+        self.static_list(x);
         let mut j: usize = 0;
         while j < self.jobs.len() {
             if !self.lower_job(x, m, j) { return false; }
             j = j + 1;
         }
+        self.begin_assembly();
         self.assemble(x, m);
-        return true;
+        return self.end_assembly();
     }
 
     // Lowers job j to its end. A body with a fact not decided is refused before any of it is

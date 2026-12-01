@@ -64,8 +64,9 @@ impl lw.Lower {
         self.stub(lw.U_CALL, "call_runtime");
     }
 
-    // Emits a call of the job's request f with opnds and result type ret (NONE: none),
-    // at token tok: its result.
+    // Emits a call of the job's request f with opnds and IR result type ret (NONE: none;
+    // `ret_of` of the callee's return type), at token tok: its result (`NO`: none). It
+    // pushes nothing and ends no path: `call_result` does both.
     pub fn emit_call(&mut self, x: &lw.In, f: u32, opnds: &[u64], ret: u32, tok: u32) -> u64 {
         self.stub(lw.U_CALL, "emit_call");
         return lw.NO;

@@ -8,8 +8,11 @@ import ir.model;
 const NONE: u32 = lw.NONE;
 
 impl lw.Lower {
-    // The frames of this file: `F_BODY` (the pre-pass, the slots and flags, the params,
-    // `F_ENTRY`, the block, `end_fn`) and the ops 200 to 207.
+    // The frames of this file: `F_BODY` and the ops 200 to 207. `F_BODY`: the pre-pass,
+    // the slots and flags, the params, `F_ENTRY`, the block; then, the path still open,
+    // the scopes are left (`pop_scope_at(true)`) and a unit fn with `ensures` clauses
+    // gets its checks as a child (`push_ensures(self.f.ensures_end, false)`); last
+    // `end_fn`.
     pub fn fn_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
         self.stub(lw.U_FN, "fn_frame");
     }
@@ -31,8 +34,10 @@ impl lw.Lower {
         self.stub(lw.U_FN, "bind_params");
     }
 
-    // The end of the fn being built: the checks and drops of a body that falls off its
-    // end, its return, `finish_fn`, and its row in the job list (`jobs.add_fn`).
+    // The end of the fn being built, when its frame has left the scopes and run the
+    // `ensures` checks of a path that falls off the end (they lower expressions, which
+    // only a frame can): the return of an open path, `finish_fn`, and the fn's row in
+    // the job list (`jobs.add_fn`). It evaluates nothing.
     pub fn end_fn(&mut self, x: &lw.In, m: &mut model.Module) {
         self.stub(lw.U_FN, "end_fn");
     }
@@ -124,7 +129,8 @@ impl lw.Lower {
     }
 
     // An instruction that can trap, with the site of token tok; result type t (NONE:
-    // none). `NO` when the trap is known at compile time and the path ended.
+    // none): its result (`NO`: none). A caller that knows the trap at compile time calls
+    // `after_trap` next.
     pub fn trapping(&mut self, x: &lw.In, tok: u32, op: u16, t: u32, args: &[u64]) -> u64 {
         self.stub(lw.U_FN, "trapping");
         return lw.NO;
