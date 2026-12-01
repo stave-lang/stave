@@ -2,8 +2,9 @@
 // application (the ELF psABI formulas). `S` is the target address, `A` the addend, `P` the
 // address of the field. Instruction fields keep their opcode bits and replace only the immediate.
 //
-// Addresses are below 2^47 (the link bounds the base address by 2^46 and every size by 2^32), so
-// `S - P` is exact in i64; an addend beyond +-2^62 puts every pc-relative result out of range.
+// Addresses are below 2^58 (the link bounds the base address by 2^46, every size by 2^32, the
+// number of symbols by 2^26, and an alignment by 2^31), so `S - P` is exact in i64; an addend
+// beyond +-2^62 puts every pc-relative result out of range.
 import image;
 import std.mem;
 
