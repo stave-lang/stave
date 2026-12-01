@@ -1,0 +1,98 @@
+// Vector arithmetic outside the AVX-512 mode: `vec.splat`, float and int lane arithmetic in its
+// wrapping, saturating, and checked forms, `vec.fma` (the software routine where the fn lacks
+// `fma`), min / max, lane division, shifts, compares, reductions, and scans. The `v_*` entries
+// are called by `dispatch`; `viminmax` is shared.
+import asm;
+import cg;
+
+impl cg.Cg {
+    pub fn v_splat(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_splat"));
+    }
+
+    // `vec.add sub mul div min_x86 max_x86` on float lanes.
+    pub fn v_float_bin(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_float_bin"));
+    }
+
+    // `vec.neg abs sqrt floor ceil round trunc`.
+    pub fn v_float_un(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_float_un"));
+    }
+
+    pub fn v_copysign(&mut self, a: cg.Opnd, s: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_copysign"));
+    }
+
+    pub fn v_fma(&mut self, a: cg.Opnd, b: cg.Opnd, c: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_fma"));
+    }
+
+    // a = min (`min`) or max of a and b per int lane of `w` bytes; on equal lanes either.
+    // Clobbers both scratch `xmm` registers for 64-bit lanes.
+    pub fn viminmax(&mut self, w: u32, signed: bool, wide: bool, min: bool, a: asm.Xmm, b: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.viminmax"));
+    }
+
+    // `vec.min max min_num max_num`.
+    pub fn v_minmax(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_minmax"));
+    }
+
+    pub fn v_mul_hi(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_mul_hi"));
+    }
+
+    // `vec.add.wrap sub.wrap mul.wrap and or xor andnot`, `mask.and or xor`.
+    pub fn v_int_bin(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_int_bin"));
+    }
+
+    // `vec.add.sat sub.sat`.
+    pub fn v_sat(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_sat"));
+    }
+
+    pub fn v_mul_sat(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_mul_sat"));
+    }
+
+    // `vec.checked_add checked_sub checked_mul`.
+    pub fn v_checked(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_checked"));
+    }
+
+    // `vec.div_lanes div_const`.
+    pub fn v_div(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_div"));
+    }
+
+    // `vec.abs_wrap popcount clz not`, `mask.not`.
+    pub fn v_int_un(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_int_un"));
+    }
+
+    // `vec.shl shr shl.wrap`.
+    pub fn v_shift(&mut self, op: u16, a: cg.Opnd, amt: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_shift"));
+    }
+
+    // `vec.eq ne lt le gt ge`: the mask result.
+    pub fn v_compare(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_compare"));
+    }
+
+    // `vec.reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or`.
+    pub fn v_reduce(&mut self, op: u16, a: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_reduce"));
+    }
+
+    pub fn v_reduce_ordered(&mut self, v: cg.Opnd, start: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_reduce_ordered"));
+    }
+
+    // `vec.scan_add scan_add_wrap`.
+    pub fn v_scan(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_arith.v_scan"));
+    }
+}

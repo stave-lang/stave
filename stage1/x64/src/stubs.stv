@@ -1,0 +1,51 @@
+// The compiler-emitted symbols of an x86-64 image (contracts/intrinsics.md): `__stave_main`,
+// `__stave_signal`, `__stave_thread_start`, the trap fallback `__stave_panic_fallback` of a
+// module without `runtime.panic.trap`, the tables `__stave_site_table` and `__stave_pc_table`,
+// and the statics. Each fn declares and defines its symbol in the image and returns its id.
+import cg;
+import be.layout;
+import ir.model;
+import obj.image;
+import std.vec;
+
+pub const MAIN: &str = "__stave_main";
+pub const SIGNAL: &str = "__stave_signal";
+pub const THREAD: &str = "__stave_thread_start";
+pub const SITE_TABLE: &str = "__stave_site_table";
+pub const PC_TABLE: &str = "__stave_pc_table";
+pub const FALLBACK: &str = "__stave_panic_fallback";
+
+// `__stave_main(arg: usize) -> usize` (C ABI): calls `main` (fn `f`, symbol `sym`) and returns
+// its status sign-extended, 0 for a unit `main`.
+pub fn stave_main(m: &model.Module, img: &mut image.Image, f: u32, sym: u32) -> Result<u32, cg.Fault> {
+    return Result.Err(cg.not_built("stubs.stave_main"));
+}
+
+// A C-ABI stub `name` that tail-jumps to the Stave fn `target` with the same register
+// arguments (`zext_edi`: first zero-extend the C `int` in `edi`).
+pub fn tail_stub(img: &mut image.Image, name: &str, target: u32, zext_edi: bool) -> Result<u32, cg.Fault> {
+    return Result.Err(cg.not_built("stubs.tail_stub"));
+}
+
+// `__stave_panic_fallback`: writes `panic: <Kind>` to fd 2 and exits 101.
+pub fn panic_fallback(img: &mut image.Image) -> Result<u32, cg.Fault> {
+    return Result.Err(cg.not_built("stubs.panic_fallback"));
+}
+
+// `__stave_site_table` from the site rows of `m`; `file_of`: per site row its index in the
+// file list (first-use order of the site files).
+pub fn site_table(m: &model.Module, file_of: &[u32], img: &mut image.Image) -> Result<u32, cg.Fault> {
+    return Result.Err(cg.not_built("stubs.site_table"));
+}
+
+// The statics of `m`: `.bss` when zero-initialized with no address word, else `.data`; an
+// address word is a relocation to a string (`str_sym`) or a static. Returns the symbol of each.
+pub fn statics(m: &model.Module, l: &layout.Layouts, str_sym: &[u32], img: &mut image.Image) -> Result<vec.Vec<u32>, cg.Fault> {
+    return Result.Err(cg.not_built("stubs.statics"));
+}
+
+// Defines `__stave_pc_table` (symbol `id`): one row per fn in address order, its body's address
+// and the site of its name token.
+pub fn pc_table(img: &mut image.Image, id: u32, row_sym: &[u32], row_site: &[u32]) -> Result<(), cg.Fault> {
+    return Result.Err(cg.not_built("stubs.pc_table"));
+}

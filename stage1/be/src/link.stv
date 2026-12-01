@@ -1,0 +1,42 @@
+// Image-level rules every back end follows when it lays a module out: the text order of the fns,
+// the symbol of each fn and static, and how a site's file path splits into a line-table
+// directory and name. Not built: every answer is the empty one.
+import ir.model;
+import prims.ragged;
+import std.vec;
+
+// The image entry symbol.
+pub const START: &str = "_start";
+
+// Symbols the compiler defines itself all start with this prefix.
+pub const RESERVED_PREFIX: &str = "__stave";
+
+// Whether a Stave path would clash with a compiler-defined symbol if used as a symbol.
+pub fn is_reserved(path: &[u8]) -> bool {
+    return false;
+}
+
+// The fns with a body in text order: by instance, then by id.
+pub fn text_order(m: &model.Module) -> vec.Vec<u32> {
+    return vec.Vec::<u32>.new();
+}
+
+// Per FuncId: the symbol name of each fn of `fns` (an empty row for the others): the link
+// symbol of an `extern "C"` fn; else its path, or `path@instance` when another fn of `fns` has
+// the same path or the path is reserved.
+pub fn func_symbols(m: &model.Module, fns: &[u32]) -> ragged.Ragged<u8> {
+    return ragged.Ragged::<u8>.new();
+}
+
+// Appends the symbol of static `i`: its path, or `__stave_static.<i>` when the path is empty,
+// reserved, or `taken` (already a symbol of the image).
+pub fn static_symbol(m: &model.Module, i: usize, taken: bool, out: &mut vec.Vec<u8>) {}
+
+// The index where a site's file path splits into directory and name: one past its last `/`,
+// 0 for a path without one (it is in the compilation directory `.`).
+pub fn split_file(path: &[u8]) -> usize {
+    return 0;
+}
+
+// Appends why a static image cannot hold a reference to fn `g`, which has no body.
+pub fn bodiless_reference(m: &model.Module, g: u32, out: &mut vec.Vec<u8>) {}

@@ -1,0 +1,346 @@
+// The op table of the code generator: every instruction op to the entry that lowers it. The
+// entries are methods of `cg.Cg` in the file of their part: `func` (calls), `cg` (panics), `ops`
+// (scalar ops, aggregates, memory), `cast`, `intrin`, `simd`, `simd_mem`, `simd_shape`,
+// `simd_arith` (vector and mask ops), `k` (every vector and mask op of a fn in the AVX-512 mode).
+// An op whose result is unused and that neither traps nor has another effect emits nothing.
+import cg;
+import inst;
+import ir.arith;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+
+// The panic kind (`cg.PK_*`) of a `panic.*` op.
+fn panic_kind(op: u16) -> u8 {
+    if op == tk.IR_T_PANIC_DOT_BOUNDS { return cg.PK_BOUNDS; }
+    if op == tk.IR_T_PANIC_DOT_OVERFLOW { return cg.PK_OVERFLOW; }
+    if op == tk.IR_T_PANIC_DOT_DIV_BY_ZERO { return cg.PK_DIV_BY_ZERO; }
+    if op == tk.IR_T_PANIC_DOT_ASSERT { return cg.PK_ASSERT; }
+    if op == tk.IR_T_PANIC_DOT_OUT_OF_MEMORY { return cg.PK_OUT_OF_MEMORY; }
+    if op == tk.IR_T_PANIC_DOT_STACK_OVERFLOW { return cg.PK_STACK_OVERFLOW; }
+    if op == tk.IR_T_PANIC_DOT_UNWRAP { return cg.PK_UNWRAP; }
+    if op == tk.IR_T_PANIC_DOT_UNSUPPORTED_CPU { return cg.PK_UNSUPPORTED_CPU; }
+    if op == tk.IR_T_PANIC_DOT_DEADLOCK { return cg.PK_DEADLOCK; }
+    return cg.PK_CONTRACT;
+}
+
+fn is_panic(op: u16) -> bool {
+    return op >= tk.IR_T_PANIC_DOT_ASSERT && op <= tk.IR_T_PANIC_DOT_UNWRAP;
+}
+
+fn is_cast(op: u16) -> bool {
+    return op >= tk.IR_T_KW_CAST && op <= tk.IR_T_CAST_DOT_WRAP;
+}
+
+fn is_prefetch(op: u16) -> bool {
+    return op >= tk.IR_T_MEM_DOT_PREFETCH_READ_L1 && op <= tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA;
+}
+
+// A `vec.*` or `mask.*` op.
+pub fn is_vec(op: u16) -> bool {
+    return (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR) || (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR);
+}
+
+fn is_compare(op: u16) -> bool {
+    return op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE;
+}
+
+// The arithmetic ops that trap on an int and never on a float.
+fn is_arith(op: u16) -> bool {
+    return op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM || op == tk.IR_T_KW_NEG;
+}
+
+fn is_wrap_sat(op: u16) -> bool {
+    return op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT;
+}
+
+// Never traps and has no effect besides its result. `float`: the result is a float; `fixed`: a
+// `get` / `set` that cannot trap.
+fn is_pure(op: u16, float: bool, fixed: bool) -> bool {
+    if is_arith(op) { return float; }
+    if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET { return fixed; }
+    if is_wrap_sat(op) || is_compare(op) || is_cast(op) { return true; }
+    if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
+    if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_MUL_DOT_WIDE || op == tk.IR_T_KW_SELECT { return true; }
+    if op == tk.IR_T_KW_MAKE || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ENUM_DOT_TAG || op == tk.IR_T_ENUM_DOT_GET || op == tk.IR_T_KW_SLOT { return true; }
+    if op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_ADDR_DOT_ELEM { return true; }
+    return op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_SLICE_DOT_LEN || op == tk.IR_T_SLICE_DOT_PTR || op == tk.IR_T_FN_DOT_MAKE;
+}
+
+// A vector op that can trap, or that reads or writes memory: emitted also when its result is
+// unused.
+fn vec_kept(op: u16) -> bool {
+    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_DIV_CONST { return true; }
+    if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_ALIGNED { return true; }
+    if op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_STORE_MASKED { return true; }
+    return op == tk.IR_T_VEC_DOT_GATHER || op == tk.IR_T_VEC_DOT_SCATTER;
+}
+
+impl cg.Cg {
+    // The result value of instruction i, which must have one.
+    fn need_res(&self, i: u32) -> Result<u32, cg.Fault> {
+        let v = self.ins_res(i);
+        if v == cg.NONE { return Result.Err(cg.bad("instruction without its result")); }
+        return Result.Ok(v);
+    }
+
+    fn need_ty(&self, i: u32) -> Result<u32, cg.Fault> {
+        let t = self.ins_ty(i);
+        if t == cg.NONE { return Result.Err(cg.bad("instruction without its result type")); }
+        return Result.Ok(t);
+    }
+
+    // The value is read somewhere reachable.
+    fn is_used(&self, v: u32) -> bool {
+        let u = self.an.used.as_slice();
+        return (v as usize) >= u.len() || u[v as usize];
+    }
+
+    // Whether the `get` / `set` instruction i fixes its element, so it cannot trap.
+    fn access_fixed(&self, a: cg.Args) -> bool {
+        if a.n < 2 { return false; }
+        let m = self.m;
+        let at = (a.lo as usize);
+        if m.opnd_kind.as_slice()[at] != model.O_VALUE { return false; }
+        let agg = self.oty(cg.Opnd.{ kind: model.O_VALUE, id: m.opnd_id.as_slice()[at] });
+        if agg == cg.NONE { return false; }
+        let k = cg.Opnd.{ kind: m.opnd_kind.as_slice()[at + 1], id: m.opnd_id.as_slice()[at + 1] };
+        match self.int_const(k) {
+            Option.Some(c) => { return vtypes.fixed_index(m, agg, true, c.hi, c.lo); }
+            Option.None => { return vtypes.fixed_index(m, agg, false, 0, 0); }
+        }
+    }
+
+    // Lowers instruction i (its row in the module's instruction columns).
+    pub fn inst(&mut self, i: u32) -> Result<(), cg.Fault> {
+        let op = self.op(i);
+        let a = self.args(i);
+        let res = self.ins_res(i);
+        let ty = self.ins_ty(i);
+        if is_vec(op) { return self.vec_op(op, a, ty, res); }
+        if res != cg.NONE && !self.is_used(res) {
+            let mut float = false;
+            if ty != cg.NONE {
+                match self.sk(ty) {
+                    Option.Some(k) => {
+                        match k {
+                            cg.Sk.Float(_) => { float = true; }
+                            _ => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            let fixed = (op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET) && self.access_fixed(a);
+            if is_pure(op, float, fixed) { return Result.Ok(()); }
+        }
+        if is_arith(op) || is_wrap_sat(op) || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR { return self.inst_arith(i, op, a); }
+        if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
+            let rt = self.need_ty(i)?;
+            match self.sk(rt) {
+                Option.Some(k) => {
+                    match k {
+                        cg.Sk.Int(t) => { return self.shift(op, t, self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+            return Result.Err(cg.bad("shift of a non-int type"));
+        }
+        if op == tk.IR_T_KW_NOT { return self.op_not(self.arg(a, 0)?, self.need_ty(i)?, self.need_res(i)?); }
+        if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ {
+            let rt = self.need_ty(i)?;
+            match self.sk(rt) {
+                Option.Some(k) => {
+                    match k {
+                        cg.Sk.Int(t) => { return self.count(op, t, self.arg(a, 0)?, self.need_res(i)?); }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+            return Result.Err(cg.bad("bit count of a non-int type"));
+        }
+        if op == tk.IR_T_MUL_DOT_WIDE { return self.mul_wide(self.arg(a, 0)?, self.arg(a, 1)?, self.need_ty(i)?, self.need_res(i)?); }
+        if is_compare(op) { return self.compare(op, self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
+        if op == tk.IR_T_KW_SELECT { return self.select(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, self.need_ty(i)?, self.need_res(i)?); }
+        if is_cast(op) { return self.cast(op, self.arg(a, 0)?, self.need_ty(i)?, self.need_res(i)?); }
+        if op == tk.IR_T_KW_MAKE { return self.make(a, self.need_ty(i)?, self.need_res(i)?); }
+        if op == tk.IR_T_KW_GET { return self.get(self.arg(a, 0)?, self.arg(a, 1)?, self.need_ty(i)?, self.need_res(i)?); }
+        if op == tk.IR_T_KW_SET { return self.set(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, self.need_ty(i)?, self.need_res(i)?); }
+        if op == tk.IR_T_ENUM_DOT_MAKE { return self.enum_make(a, self.need_ty(i)?, self.need_res(i)?); }
+        if op == tk.IR_T_ENUM_DOT_TAG { return self.op_enum_tag(self.arg(a, 0)?, self.need_res(i)?); }
+        if op == tk.IR_T_ENUM_DOT_GET { return self.op_enum_get(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, self.need_res(i)?); }
+        if op == tk.IR_T_KW_SLOT { return self.op_slot(self.need_ty(i)?, self.need_res(i)?); }
+        if op == tk.IR_T_KW_LOAD { return self.op_load(self.arg(a, 0)?, self.need_ty(i)?, self.need_res(i)?); }
+        if op == tk.IR_T_KW_STORE { return self.op_store(self.arg(a, 0)?, self.arg(a, 1)?); }
+        if op == tk.IR_T_ADDR_DOT_FIELD { return self.op_field_addr(self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
+        if op == tk.IR_T_ADDR_DOT_ENUM_FIELD { return self.op_enum_field_addr(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, self.need_res(i)?); }
+        if op == tk.IR_T_ADDR_DOT_ELEM { return self.elem_addr(self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
+        if op == tk.IR_T_SLICE_DOT_MAKE { return self.op_slice_make(self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
+        if op == tk.IR_T_SLICE_DOT_LEN { return self.op_slice_part(true, self.arg(a, 0)?, self.need_res(i)?); }
+        if op == tk.IR_T_SLICE_DOT_PTR { return self.op_slice_part(false, self.arg(a, 0)?, self.need_res(i)?); }
+        if op == tk.IR_T_CHECK_DOT_BOUNDS { return self.bounds(self.arg(a, 0)?, self.arg(a, 1)?); }
+        if is_prefetch(op) { return self.prefetch(op, self.arg(a, 0)?, self.arg(a, 1)?); }
+        if op == tk.IR_T_MEM_DOT_STORE_STREAM { return self.op_store_stream(self.arg(a, 0)?, self.arg(a, 1)?); }
+        if op == tk.IR_T_MEM_DOT_FENCE_STREAM { return self.op_fence_stream(); }
+        if op == tk.IR_T_KW_CALL { return self.inst_call(a, res); }
+        if op == tk.IR_T_CALL_DOT_IND { return self.inst_call_ind(a, res); }
+        if op == tk.IR_T_FN_DOT_MAKE { return self.op_fn_make(self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
+        if op == tk.IR_T_INTR { return self.intrinsic(i); }
+        if is_panic(op) { return self.trap_now(panic_kind(op)); }
+        return Result.Err(cg.bad("not an instruction op"));
+    }
+
+    // `add sub mul div rem neg` by the result's kind, and the int-only wrapping, saturating, and
+    // bitwise forms.
+    fn inst_arith(&mut self, i: u32, op: u16, a: cg.Args) -> Result<(), cg.Fault> {
+        let rt = self.need_ty(i)?;
+        let v = self.need_res(i)?;
+        match self.sk(rt) {
+            Option.Some(k) => {
+                match k {
+                    cg.Sk.Int(t) => {
+                        if op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM { return self.int_divrem(op, t, self.arg(a, 0)?, self.arg(a, 1)?, v); }
+                        if op == tk.IR_T_KW_NEG { return self.int_neg(t, self.arg(a, 0)?, v); }
+                        return self.int_bin(op, t, self.arg(a, 0)?, self.arg(a, 1)?, v);
+                    }
+                    cg.Sk.Bool => {
+                        if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR {
+                            return self.int_bin(op, arith.IntTy.new(8, false), self.arg(a, 0)?, self.arg(a, 1)?, v);
+                        }
+                    }
+                    cg.Sk.Float(f) => {
+                        if is_arith(op) {
+                            if f == vtypes.F32 { return self.float_op(op, inst.Prec.F32, a, v); }
+                            if f == vtypes.F64 { return self.float_op(op, inst.Prec.F64, a, v); }
+                            return Result.Err(cg.unsup("arithmetic on this type"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        if is_arith(op) { return Result.Err(cg.unsup("arithmetic on this type")); }
+        return Result.Err(cg.bad("int op on a non-int type"));
+    }
+
+    // `call`: the callee is a fn item.
+    fn inst_call(&mut self, a: cg.Args, res: u32) -> Result<(), cg.Fault> {
+        let c = self.arg(a, 0)?;
+        if c.kind != model.O_FUNC { return Result.Err(cg.bad("call callee must be a fn item")); }
+        let m = self.m;
+        if (c.id as usize) >= m.fns() { return Result.Err(cg.bad("callee out of range")); }
+        let ca = self.abi_of(m.fn_params.row(c.id as usize), m.fn_ret.as_slice()[c.id as usize])?;
+        let sym = self.func_sym(c.id)?;
+        return self.call(cg.Callee.Sym(sym), a.rest(1), &ca, res, false);
+    }
+
+    // `call.ind`: the callee is a fn value (a fn item counts as one with a null environment).
+    fn inst_call_ind(&mut self, a: cg.Args, res: u32) -> Result<(), cg.Fault> {
+        let c = self.arg(a, 0)?;
+        let m = self.m;
+        if c.kind == model.O_FUNC {
+            if (c.id as usize) >= m.fns() { return Result.Err(cg.bad("callee out of range")); }
+            let ca = self.abi_of_env(m.fn_params.row(c.id as usize), m.fn_ret.as_slice()[c.id as usize])?;
+            return self.call(cg.Callee.Fn(c), a.rest(1), &ca, res, false);
+        }
+        let ft = self.oty(c);
+        if ft == cg.NONE { return Result.Err(cg.bad("call.ind callee must be a value")); }
+        if m.types.tag_of(ft) != types.TK_FN { return Result.Err(cg.bad("call.ind of a non-fn value")); }
+        let n = m.types.a_of(ft) as usize;
+        let xs = m.types.x(ft);
+        let ca = self.abi_of_env(&xs[0..n], xs[n])?;
+        return self.call(cg.Callee.Fn(c), a.rest(1), &ca, res, false);
+    }
+
+    // A `vec.*` / `mask.*` op: by the fn's mode, then the upper halves cleaned and the features
+    // of the emitted instructions checked against the fn's.
+    pub fn vec_op(&mut self, op: u16, a: cg.Args, ty: u32, res: u32) -> Result<(), cg.Fault> {
+        if res != cg.NONE && !self.is_used(res) && !vec_kept(op) { return Result.Ok(()); }
+        let mut r: Result<(), cg.Fault> = Result.Ok(());
+        if self.fx.v4 {
+            r = self.kvec_emit(op, a, ty, res);
+        } else {
+            r = self.vec_emit(op, a, ty, res);
+        }
+        let mut c: Result<(), cg.Fault> = Result.Ok(());
+        if !(self.rel && self.ywide) { c = self.vclean(); }
+        r?;
+        c?;
+        return self.check_features(op);
+    }
+
+    // The SSE / AVX lowering of a vector op.
+    fn vec_emit(&mut self, op: u16, a: cg.Args, ty: u32, res: u32) -> Result<(), cg.Fault> {
+        if op == tk.IR_T_VEC_DOT_STORE { return self.v_store(false, self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?); }
+        if op == tk.IR_T_VEC_DOT_STORE_ALIGNED { return self.v_store(true, self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?); }
+        if op == tk.IR_T_VEC_DOT_STORE_STREAM { return self.v_store_stream(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?); }
+        if op == tk.IR_T_VEC_DOT_STORE_MASKED { return self.v_store_masked(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, self.arg(a, 3)?); }
+        if op == tk.IR_T_VEC_DOT_SCATTER { return self.v_scatter(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?); }
+        if res == cg.NONE { return Result.Err(cg.bad("vector op without its result")); }
+        let rv = res;
+        if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE {
+            return self.v_compare(op, self.arg(a, 0)?, self.arg(a, 1)?, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR {
+            return self.v_reduce(op, self.arg(a, 0)?, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED { return self.v_reduce_ordered(self.arg(a, 0)?, self.arg(a, 1)?, rv); }
+        if op == tk.IR_T_MASK_DOT_TO_BITS { return self.v_to_bits(self.arg(a, 0)?, rv); }
+        if ty == cg.NONE { return Result.Err(cg.bad("vector op without its result type")); }
+        let rt = ty;
+        if op == tk.IR_T_VEC_DOT_SPLAT { return self.v_splat(self.arg(a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 {
+            return self.v_float_bin(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC {
+            return self.v_float_un(op, self.arg(a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_COPYSIGN { return self.v_copysign(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_FMA { return self.v_fma(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM {
+            return self.v_minmax(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR {
+            return self.v_int_bin(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT { return self.v_sat(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_MUL_DOT_SAT { return self.v_mul_sat(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_MUL_HI { return self.v_mul_hi(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB || op == tk.IR_T_VEC_DOT_CHECKED_MUL {
+            return self.v_checked(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_DIV_CONST { return self.v_div(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_CLZ || op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_MASK_DOT_NOT {
+            return self.v_int_un(op, self.arg(a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP { return self.v_shift(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_SCAN_ADD || op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP { return self.v_scan(self.arg(a, 0)?, rt, rv); }
+        if op >= tk.IR_T_VEC_DOT_CAST && op <= tk.IR_T_VEC_DOT_CAST_DOT_WRAP { return self.v_cast(op, self.arg(a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_BITCAST || op == tk.IR_T_MASK_DOT_TO_VEC { return self.v_copy(self.arg(a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_SPLIT { return self.v_split(self.arg(a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_JOIN { return self.v_join(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_WIDEN_LO { return self.v_widen(false, self.arg(a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_WIDEN_HI { return self.v_widen(true, self.arg(a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_NARROW_WRAP { return self.v_narrow(false, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_NARROW_SAT { return self.v_narrow(true, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_PERMUTE { return self.v_permute(a, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_LOOKUP { return self.v_lookup(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_COMPRESS { return self.v_compress(false, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_EXPAND { return self.v_compress(true, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_LOAD { return self.v_load(false, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED { return self.v_load(true, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_LOAD_MASKED { return self.v_load_masked(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_GATHER { return self.v_gather(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_MASK_DOT_SELECT { return self.v_select(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, rt, rv); }
+        if op == tk.IR_T_MASK_DOT_FIRST_N { return self.v_first_n(self.arg(a, 0)?, rt, rv); }
+        if op == tk.IR_T_MASK_DOT_REWIDEN { return self.v_rewiden(self.arg(a, 0)?, rt, rv); }
+        if op == tk.IR_T_MASK_DOT_ALL { return self.v_mask_const(true, rt, rv); }
+        if op == tk.IR_T_MASK_DOT_NONE { return self.v_mask_const(false, rt, rv); }
+        return Result.Err(cg.bad("not a vector op"));
+    }
+}

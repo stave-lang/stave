@@ -1,0 +1,66 @@
+// The AVX-512 mode: a fn whose features hold `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, and
+// `avx512cd` has 512-bit vectors and holds its masks as one bit per lane in mask registers
+// (`k1`..`k7` in the cache, `k0` scratch; 8-byte homes). `kvec_emit` lowers every vector and
+// mask op of such a fn, EVEX-encoded (`k_cast`, `k_ops` hold the casts and the remaining ops).
+// A mask keeps the form of the vector of its lanes in memory and across calls: the fn core
+// converts through `kmask_*` and moves mask registers through `kmov_*`. A mask register is its
+// number here, as in `cg.R.K`.
+import asm;
+import cg;
+
+impl cg.Cg {
+    // The lowering of a vector op in the AVX-512 mode: `a` its operands, `ty` and `res` its
+    // result type and value (`cg.NONE`: none).
+    pub fn kvec_emit(&mut self, op: u16, a: cg.Args, ty: u32, res: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kvec_emit"));
+    }
+
+    // The vector of the lanes of mask k (`n` lanes of `w` bytes) in x: all ones where set.
+    pub fn kmask_to_vec(&mut self, x: asm.Xmm, k: u8, n: u32, w: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kmask_to_vec"));
+    }
+
+    // The mask of the lanes of the vector in x into k: a lane is set by its sign bit.
+    pub fn kmask_from_vec(&mut self, k: u8, x: asm.Xmm, n: u32, w: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kmask_from_vec"));
+    }
+
+    // Stores mask k at dst in its memory form, the vector of its lanes. Clobbers `cg.xs0()`.
+    pub fn kmask_store(&mut self, dst: asm.Mem, k: u8, n: u32, w: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kmask_store"));
+    }
+
+    // Loads the mask stored at src as the vector of its lanes into k: a lane is set iff any of
+    // its bits is. Clobbers `cg.xs0()`.
+    pub fn kmask_load(&mut self, k: u8, src: asm.Mem, n: u32, w: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kmask_load"));
+    }
+
+    // The bits of mask k of `n` lanes in g, zero above the lanes.
+    pub fn kbits(&mut self, g: asm.Gpr, k: u8, n: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kbits"));
+    }
+
+    // `kmovq` between mask registers, a mask register and its 8-byte home, and a mask register
+    // and a general register.
+    pub fn kmov_kk(&mut self, d: u8, s: u8) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kmov_kk"));
+    }
+
+    pub fn kmov_km(&mut self, d: u8, m: asm.Mem) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kmov_km"));
+    }
+
+    pub fn kmov_mk(&mut self, m: asm.Mem, s: u8) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kmov_mk"));
+    }
+
+    pub fn kmov_kg(&mut self, d: u8, g: asm.Gpr) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kmov_kg"));
+    }
+
+    // g = the bits of s: the `kmov` of the size that holds `lanes` bits (64: `kmovq`).
+    pub fn kmov_gk(&mut self, g: asm.Gpr, s: u8, lanes: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k.kmov_gk"));
+    }
+}

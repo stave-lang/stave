@@ -1,0 +1,47 @@
+// The fn core of the code generator: `compile` (one fn of a module to its code and stack use),
+// the block loop, the prologue and epilogue, branches with their block-param moves, `switch`,
+// returns, calls by the Stave calling convention (`abi`), trap stubs, and the vector constants
+// after the code. Each instruction goes through `dispatch`.
+import abi;
+import asm;
+import cg;
+import ir.model;
+
+pub struct Compiled {
+    pub code: asm.FuncCode,
+    pub stack: cg.StackUse,
+}
+
+// Compiles fn `f` of `m`, which has a body, with the symbols and classes of `cx`.
+pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
+    return Result.Err(cg.not_built("func.compile"));
+}
+
+impl cg.Cg {
+    // The call ABI of a signature in this fn's classes (`ret`: `cg.NONE` for none); a type
+    // without a class is unsupported.
+    pub fn abi_of(&self, params: &[u32], ret: u32) -> Result<abi.CallAbi, cg.Fault> {
+        return Result.Err(cg.not_built("func.abi_of"));
+    }
+
+    // `abi_of` plus the trailing environment argument of a fn-value call.
+    pub fn abi_of_env(&self, params: &[u32], ret: u32) -> Result<abi.CallAbi, cg.Fault> {
+        return Result.Err(cg.not_built("func.abi_of_env"));
+    }
+
+    // A call with the Stave calling convention: the arguments `args` by `ca`, the result into
+    // `res` (`cg.NONE`: none or unused). `ccall`: a C callee (`eax` = 0 for a variadic one).
+    pub fn call(&mut self, callee: cg.Callee, args: cg.Args, ca: &abi.CallAbi, res: u32, ccall: bool) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("func.call"));
+    }
+
+    // Loads an aggregate's eightbytes into the registers `ps`.
+    pub fn load_pieces(&mut self, s: cg.MSrc, ps: abi.Pieces) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("func.load_pieces"));
+    }
+
+    // Stores the registers `ps` as the eightbytes of the aggregate at d.
+    pub fn store_pieces(&mut self, d: asm.Mem, ps: abi.Pieces) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("func.store_pieces"));
+    }
+}

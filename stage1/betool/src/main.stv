@@ -1,7 +1,9 @@
-// betool: the internal tool of the back-end gates, `betool link|layout|plan|stack|objin|build ...`.
+// betool: the internal tool of the back-end gates, `betool link|layout|plan|stack|objin|emit|fns|build ...`.
 // Each verb is the `run` of its `cmd_<verb>` module and returns the exit code. Exit codes: 0 done,
 // 1 the input is refused, 2 usage (a missing or unknown verb, a bad command line, a verb not built).
 import cmd_build;
+import cmd_emit;
+import cmd_fns;
 import cmd_layout;
 import cmd_link;
 import cmd_objin;
@@ -14,7 +16,7 @@ import std.string;
 import std.vec;
 
 fn usage() -> i32 {
-    io.eprint("betool: usage: betool link|layout|plan|stack|objin|build ARGS...\n");
+    io.eprint("betool: usage: betool link|layout|plan|stack|objin|emit|fns|build ARGS...\n");
     return 2;
 }
 
@@ -35,6 +37,8 @@ fn main() -> i32 {
     if verb.eq(mem.str_bytes("plan")) { return cmd_plan.run(a); }
     if verb.eq(mem.str_bytes("stack")) { return cmd_stack.run(a); }
     if verb.eq(mem.str_bytes("objin")) { return cmd_objin.run(a); }
+    if verb.eq(mem.str_bytes("emit")) { return cmd_emit.run(a); }
+    if verb.eq(mem.str_bytes("fns")) { return cmd_fns.run(a); }
     if verb.eq(mem.str_bytes("build")) { return cmd_build.run(a); }
     return usage();
 }
