@@ -103,7 +103,7 @@ export STAVE_STD_DIR="$ROOT"
 # as the bracket depth form (the item cut) and the expression form (the body checker); its type
 # form is a later stage's.
 TYPES_EXACT_MIN=1075
-TYPES_UNKNOWN_PPM=6
+TYPES_UNKNOWN_PPM=4
 MIR_EXACT_MIN=0
 MIR_UNKNOWN_PPM=400
 MIR_RUNS_UNKNOWN_PPM=0
