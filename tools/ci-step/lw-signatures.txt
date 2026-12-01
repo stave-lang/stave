@@ -1,0 +1,788 @@
+# The signatures of stage1 lowering that may not change (tools/ci-step/lw-signatures.sh).
+dump_lir.stv: pub fn lir_txt(m: &model.Module, lo: &lw.Lower) -> vec.Vec<u8>
+dump_lir.stv: pub fn partial(lo: &lw.Lower) -> bool
+lw.stv: pub any_requires: bool
+lw.stv: pub arg_tys: vec.Vec<u32>
+lw.stv: pub args: vec.Vec<u32>
+lw.stv: pub as_local: vec.Vec<u32>
+lw.stv: pub as_stmt: vec.Vec<u32>
+lw.stv: pub assigned: vec.Vec<u32>
+lw.stv: pub base: u64
+lw.stv: pub base: usize
+lw.stv: pub bk: bkinds.BKinds
+lw.stv: pub by_node: vec.Vec<u32>
+lw.stv: pub cargs: vec.Vec<u32>
+lw.stv: pub cl_hi: u32
+lw.stv: pub cl_lo: u32
+lw.stv: pub const B_LOCAL: u8 = 0;
+lw.stv: pub const B_MEM: u8 = 1;
+lw.stv: pub const B_VAL: u8 = 2;
+lw.stv: pub const CC_FALSE: u8 = 1;
+lw.stv: pub const CC_NOT: u8 = 0;
+lw.stv: pub const CC_TRUE: u8 = 2;
+lw.stv: pub const EN_SCOPE: u8 = 1;
+lw.stv: pub const EN_STMT: u8 = 0;
+lw.stv: pub const E_NEVER: u8 = 2;
+lw.stv: pub const E_PLACE: u8 = 3;
+lw.stv: pub const E_UNIT: u8 = 1;
+lw.stv: pub const E_V: u8 = 0;
+lw.stv: pub const FULL: u8 = lw_fn_st.FULL;
+lw.stv: pub const F_ARGS: u8 = 32;
+lw.stv: pub const F_BIND: u8 = 65;
+lw.stv: pub const F_BLOCK: u8 = 2;
+lw.stv: pub const F_BODY: u8 = 192;
+lw.stv: pub const F_CLOSURE: u8 = 128;
+lw.stv: pub const F_DISPATCH: u8 = 194;
+lw.stv: pub const F_ENSURES: u8 = 160;
+lw.stv: pub const F_ENTRY: u8 = 161;
+lw.stv: pub const F_EXPR: u8 = 1;
+lw.stv: pub const F_FOR: u8 = 96;
+lw.stv: pub const F_GLUE: u8 = 193;
+lw.stv: pub const F_MATCH: u8 = 66;
+lw.stv: pub const F_OPERAND: u8 = 33;
+lw.stv: pub const F_PAT: u8 = 64;
+lw.stv: pub const F_STMT: u8 = 3;
+lw.stv: pub const F_UNBUILT: u8 = 195;
+lw.stv: pub const F_VEC: u8 = 162;
+lw.stv: pub const F_VEC_ASSOC: u8 = 163;
+lw.stv: pub const GONE: u8 = lw_fn_st.GONE;
+lw.stv: pub const H_REST: u8 = 2;
+lw.stv: pub const H_SLOT: u8 = 0;
+lw.stv: pub const H_VAL: u8 = 1;
+lw.stv: pub const M_MOVE: u8 = 0;
+lw.stv: pub const M_REF: u8 = 1;
+lw.stv: pub const M_REF_MUT: u8 = 2;
+lw.stv: pub const NO: u64 = lw_build_st.NO;
+lw.stv: pub const NONE: u32 = idx.NONE;
+lw.stv: pub const OW_LOCAL: u8 = 0;
+lw.stv: pub const OW_OLD: u8 = 3;
+lw.stv: pub const OW_PART: u8 = 2;
+lw.stv: pub const OW_TEMP: u8 = 1;
+lw.stv: pub const PJ_ELEM: u8 = 1;
+lw.stv: pub const PJ_ENUM_FIELD: u8 = 2;
+lw.stv: pub const PJ_FIELD: u8 = 0;
+lw.stv: pub const RS_BUILTIN_OP: u8 = 2;
+lw.stv: pub const RS_INST: u8 = 1;
+lw.stv: pub const RS_NONE: u8 = 0;
+lw.stv: pub const RUNS_ALWAYS: u8 = 1;
+lw.stv: pub const RUNS_FLAG: u8 = 3;
+lw.stv: pub const RUNS_NEVER: u8 = 2;
+lw.stv: pub const R_CHAIN: u8 = 32;
+lw.stv: pub const R_CLOSURE: u8 = 128;
+lw.stv: pub const R_CONTRACT: u8 = 160;
+lw.stv: pub const R_END: u8 = 224;
+lw.stv: pub const R_FN: u8 = 192;
+lw.stv: pub const R_FN_BODY: u8 = 200;
+lw.stv: pub const R_FN_DISPATCH: u8 = 216;
+lw.stv: pub const R_FN_GLUE: u8 = 208;
+lw.stv: pub const R_LOOP: u8 = 96;
+lw.stv: pub const R_PAT: u8 = 64;
+lw.stv: pub const S_INTERNAL: u8 = 3;
+lw.stv: pub const S_OK: u8 = 0;
+lw.stv: pub const S_PARTIAL: u8 = 1;
+lw.stv: pub const S_REFUSED: u8 = 2;
+lw.stv: pub const U_ASM: u8 = 19;
+lw.stv: pub const U_BUILD: u8 = 16;
+lw.stv: pub const U_BUILTIN: u8 = 37;
+lw.stv: pub const U_CALL: u8 = 27;
+lw.stv: pub const U_CALLX: u8 = 36;
+lw.stv: pub const U_CHAIN: u8 = 35;
+lw.stv: pub const U_CHUNK: u8 = 40;
+lw.stv: pub const U_CHUNK_LOOP: u8 = 7;
+lw.stv: pub const U_CLOSURE: u8 = 43;
+lw.stv: pub const U_CONST_IF: u8 = 3;
+lw.stv: pub const U_CONST_VALUE: u8 = 4;
+lw.stv: pub const U_CONTRACT: u8 = 44;
+lw.stv: pub const U_CORE: u8 = 32;
+lw.stv: pub const U_DISPATCH: u8 = 45;
+lw.stv: pub const U_DROP: u8 = 30;
+lw.stv: pub const U_ERROR: u8 = 9;
+lw.stv: pub const U_FACT: u8 = 1;
+lw.stv: pub const U_FACTS: u8 = 23;
+lw.stv: pub const U_FENCE: u8 = 18;
+lw.stv: pub const U_FMT: u8 = 38;
+lw.stv: pub const U_FN: u8 = 24;
+lw.stv: pub const U_FN_COERCION: u8 = 2;
+lw.stv: pub const U_FORM: u8 = 47;
+lw.stv: pub const U_GLUE: u8 = 31;
+lw.stv: pub const U_INST_FEATURES: u8 = 5;
+lw.stv: pub const U_JOBS: u8 = 22;
+lw.stv: pub const U_JOIN: u8 = 25;
+lw.stv: pub const U_LIT: u8 = 34;
+lw.stv: pub const U_LOOP: u8 = 39;
+lw.stv: pub const U_MATCH: u8 = 41;
+lw.stv: pub const U_MIR: u8 = 10;
+lw.stv: pub const U_MONO: u8 = 21;
+lw.stv: pub const U_NOT_CHECKED: u8 = 8;
+lw.stv: pub const U_OPS: u8 = 33;
+lw.stv: pub const U_PAT: u8 = 42;
+lw.stv: pub const U_PLACE: u8 = 26;
+lw.stv: pub const U_POST: u8 = 17;
+lw.stv: pub const U_SCHED: u8 = 28;
+lw.stv: pub const U_SIMD: u8 = 46;
+lw.stv: pub const U_STATIC: u8 = 20;
+lw.stv: pub const U_TEMP: u8 = 29;
+lw.stv: pub const U_VECTOR: u8 = 6;
+lw.stv: pub cp: &captures.Captures
+lw.stv: pub cur_tok: u32
+lw.stv: pub cut: &items.Items
+lw.stv: pub decl: u32
+lw.stv: pub depth: u32
+lw.stv: pub ds: &decls.Decls
+lw.stv: pub e_base: vec.Vec<u8>
+lw.stv: pub e_bop: vec.Vec<u64>
+lw.stv: pub e_bty: vec.Vec<u32>
+lw.stv: pub e_kind: vec.Vec<u8>
+lw.stv: pub e_op: vec.Vec<u64>
+lw.stv: pub e_plo: vec.Vec<u32>
+lw.stv: pub e_pn: vec.Vec<u32>
+lw.stv: pub e_root: vec.Vec<u32>
+lw.stv: pub e_ty: vec.Vec<u32>
+lw.stv: pub eargs: vec.Vec<u64>
+lw.stv: pub err_msg: vec.Vec<u8>
+lw.stv: pub err_tok: u32
+lw.stv: pub f: lw_fn_st.Fs
+lw.stv: pub f_a: vec.Vec<u32>
+lw.stv: pub f_b: vec.Vec<u32>
+lw.stv: pub f_c: vec.Vec<u32>
+lw.stv: pub f_d: vec.Vec<u32>
+lw.stv: pub f_n: vec.Vec<u32>
+lw.stv: pub f_ob: vec.Vec<u32>
+lw.stv: pub f_op: vec.Vec<u8>
+lw.stv: pub f_ph: vec.Vec<u32>
+lw.stv: pub f_vb: vec.Vec<u32>
+lw.stv: pub feats: u64
+lw.stv: pub fields: vec.Vec<u32>
+lw.stv: pub fields_lo: vec.Vec<u32>
+lw.stv: pub file: &[u32]
+lw.stv: pub fl: &files.FileList
+lw.stv: pub fn add_owner(&mut self, node: u32, ty: u32, in_mem: bool, has_drop: bool, temp: bool) -> u32
+lw.stv: pub fn add_static(&mut self, d: u32) -> u32
+lw.stv: pub fn adopt(&mut self, tab: &mut types.Table)
+lw.stv: pub fn args_range(&self, top: usize) -> (usize, usize)
+lw.stv: pub fn begin_assembly(&mut self)
+lw.stv: pub fn body_why(&mut self, x: &In, d: u32) -> u8
+lw.stv: pub fn cut_owners(&mut self, n: usize)
+lw.stv: pub fn drop_ops(&mut self, k: usize)
+lw.stv: pub fn dup_value(&mut self, e: usize)
+lw.stv: pub fn end_assembly(&mut self) -> bool
+lw.stv: pub fn end_job(&mut self, j: usize, done: u8) -> bool
+lw.stv: pub fn enter_expr(&mut self, x: &In, n: u32, want: u32)
+lw.stv: pub fn enter_stmt(&mut self, x: &In, s: u32)
+lw.stv: pub fn frame(&mut self, op: u8, n: u32)
+lw.stv: pub fn frame3(&mut self, op: u8, n: u32, a: u32, b: u32, c: u32)
+lw.stv: pub fn frames(&self) -> usize
+lw.stv: pub fn fresh_fs(&mut self, params: &[u32], ret: u32)
+lw.stv: pub fn glue_job(&mut self, t: u32, parent: u32) -> u32
+lw.stv: pub fn going(&self) -> bool
+lw.stv: pub fn inst_in(x: &In, bk: &bkinds.BKinds) -> inst.In from copy x + bk
+lw.stv: pub fn inst_job(&mut self, decl: u32, args: &[u32], parent: u32) -> u32
+lw.stv: pub fn internal(&mut self, tok: u32, msg: &str)
+lw.stv: pub fn left(&self, top: usize, k: usize) -> bool
+lw.stv: pub fn local_at(&self, n: u32) -> u32
+lw.stv: pub fn lower(lo: &mut Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, m: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64) -> bool
+lw.stv: pub fn never_value(&mut self)
+lw.stv: pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize) -> Lower
+lw.stv: pub fn o_id(o: u64) -> u32
+lw.stv: pub fn o_kind(o: u64) -> u8
+lw.stv: pub fn open(&self) -> bool
+lw.stv: pub fn opnd(k: u8, i: u32) -> u64
+lw.stv: pub fn ops_out(&mut self, k: usize, out: &mut vec.Vec<u64>)
+lw.stv: pub fn owners(&self) -> usize
+lw.stv: pub fn phase(&mut self, top: usize, ph: u32)
+lw.stv: pub fn place_value(&mut self, base: u8, bop: u64, bty: u32, root: u32, ty: u32)
+lw.stv: pub fn pop_args(&mut self, top: usize)
+lw.stv: pub fn pop_frame(&mut self)
+lw.stv: pub fn pop_fs(&mut self)
+lw.stv: pub fn pop_value(&mut self)
+lw.stv: pub fn pop_values(&mut self, k: usize)
+lw.stv: pub fn proj(&mut self, e: usize, kind: u8, a: u32, b: u32, op: u64, ty: u32, tok: u32)
+lw.stv: pub fn push_args(&mut self, n: u32)
+lw.stv: pub fn push_args_of(&mut self, n: u32, tys: &[u32])
+lw.stv: pub fn push_bind(&mut self, n: u32)
+lw.stv: pub fn push_block(&mut self, n: u32)
+lw.stv: pub fn push_body(&mut self, n: u32)
+lw.stv: pub fn push_closure(&mut self, n: u32, k: u32, fn_ty: u32)
+lw.stv: pub fn push_dispatch(&mut self, d: u32)
+lw.stv: pub fn push_ensures(&mut self, tok: u32, has_value: bool)
+lw.stv: pub fn push_entry(&mut self, n: u32)
+lw.stv: pub fn push_expr(&mut self, n: u32, want: u32)
+lw.stv: pub fn push_for(&mut self, n: u32)
+lw.stv: pub fn push_fs(&mut self, params: &[u32], ret: u32)
+lw.stv: pub fn push_glue(&mut self, t: u32)
+lw.stv: pub fn push_match(&mut self, n: u32, value: bool)
+lw.stv: pub fn push_op(&mut self, o: u64, t: u32)
+lw.stv: pub fn push_operand(&mut self, n: u32, want: u32, rest_from: u32, rest_to: u32)
+lw.stv: pub fn push_pat(&mut self, n: u32, mode: u8, fail: u32, skip_top: bool)
+lw.stv: pub fn push_stmt(&mut self, n: u32)
+lw.stv: pub fn push_unbuilt(&mut self, d: u32)
+lw.stv: pub fn push_vec(&mut self, tok: u32, result: u32, args: u32)
+lw.stv: pub fn push_vec_assoc(&mut self, tok: u32, result: u32, args: u32, ty: u32)
+lw.stv: pub fn pushed_ops(&self, top: usize) -> usize
+lw.stv: pub fn refuse(&mut self, tok: u32, msg: &str)
+lw.stv: pub fn reset_job(&mut self, x: &In, j: usize)
+lw.stv: pub fn run(&mut self, x: &In, m: &mut model.Module)
+lw.stv: pub fn run_unsupported(&mut self, why: u8, what: &str)
+lw.stv: pub fn set_never(&mut self, e: usize)
+lw.stv: pub fn set_value(&mut self, e: usize, op: u64, ty: u32)
+lw.stv: pub fn static_of(&self, d: u32) -> u32
+lw.stv: pub fn statics(&self) -> usize
+lw.stv: pub fn stub(&mut self, why: u8, what: &str)
+lw.stv: pub fn unit_value(&mut self)
+lw.stv: pub fn unsupported(&mut self, why: u8, what: &str)
+lw.stv: pub fn unsupported_as(&mut self, why: u8)
+lw.stv: pub fn value(&mut self, op: u64, ty: u32)
+lw.stv: pub fn value_key(&self, x: &In, n: u32) -> (u32, u32)
+lw.stv: pub fn values(&self) -> usize
+lw.stv: pub fn why_text(u: u8) -> &str
+lw.stv: pub fstack: vec.Vec<lw_fn_st.Fs>
+lw.stv: pub fx: &tc_facts.Facts
+lw.stv: pub g: usize
+lw.stv: pub guard_moved: bool
+lw.stv: pub guard_on: bool
+lw.stv: pub guard_st: vec.Vec<u8>
+lw.stv: pub has_body: bool
+lw.stv: pub hold_site: bool
+lw.stv: pub it: u32
+lw.stv: pub ix: inst.St
+lw.stv: pub job: u32
+lw.stv: pub jobs: lw_job_st.Jobs
+lw.stv: pub keys: inst.Keys
+lw.stv: pub kn: &lw_known.Known
+lw.stv: pub l_drop: vec.Vec<bool>
+lw.stv: pub l_flag: vec.Vec<u64>
+lw.stv: pub l_mem: vec.Vec<bool>
+lw.stv: pub l_node: vec.Vec<u32>
+lw.stv: pub l_temp: vec.Vec<bool>
+lw.stv: pub l_ty: vec.Vec<u32>
+lw.stv: pub lo: usize
+lw.stv: pub loc: &[u32]
+lw.stv: pub mate: &[u32]
+lw.stv: pub md: &modules.Modules
+lw.stv: pub mir_body: u32
+lw.stv: pub mr: &mir.Mir
+lw.stv: pub n_locals: u32
+lw.stv: pub n_parent: u32
+lw.stv: pub nm: &intern.Interned
+lw.stv: pub nty: &[u32]
+lw.stv: pub old_op: vec.Vec<u64>
+lw.stv: pub old_tok: vec.Vec<u32>
+lw.stv: pub old_ty: vec.Vec<u32>
+lw.stv: pub ops: vec.Vec<u64>
+lw.stv: pub ops_ty: vec.Vec<u32>
+lw.stv: pub pat_ok: bool
+lw.stv: pub pj_a: vec.Vec<u32>
+lw.stv: pub pj_b: vec.Vec<u32>
+lw.stv: pub pj_kind: vec.Vec<u8>
+lw.stv: pub pj_op: vec.Vec<u64>
+lw.stv: pub pj_tok: vec.Vec<u32>
+lw.stv: pub pj_ty: vec.Vec<u32>
+lw.stv: pub raw_self_ty: u32
+lw.stv: pub result_local: u32
+lw.stv: pub root_list: vec.Vec<u32>
+lw.stv: pub run_what: vec.Vec<u8>
+lw.stv: pub run_why: u8
+lw.stv: pub s_chain: lw_chain_st.St
+lw.stv: pub s_closure: lw_closure_st.St
+lw.stv: pub s_core: lw_core_st.St
+lw.stv: pub s_drop: lw_drop_st.St
+lw.stv: pub s_emit: lw_emit_st.St
+lw.stv: pub s_loop: lw_loop_st.St
+lw.stv: pub s_mono: lw_mono_st.St
+lw.stv: pub s_pat: lw_pat_st.St
+lw.stv: pub s_place: lw_place_st.St
+lw.stv: pub self_ty: u32
+lw.stv: pub set: &source.SourceSet
+lw.stv: pub sg: &sigs.Sigs
+lw.stv: pub sig: vec.Vec<u32>
+lw.stv: pub st: &stmts.Stmts
+lw.stv: pub st_decl: vec.Vec<u32>
+lw.stv: pub st_of: vec.Vec<u32>
+lw.stv: pub state: u8
+lw.stv: pub t: &lex.Tokens
+lw.stv: pub t_ei: vec.Vec<u32>
+lw.stv: pub t_ends: vec.Vec<u8>
+lw.stv: pub t_from: vec.Vec<u32>
+lw.stv: pub t_ha: vec.Vec<u64>
+lw.stv: pub t_hb: vec.Vec<u64>
+lw.stv: pub t_home: vec.Vec<u8>
+lw.stv: pub t_stmt: vec.Vec<u32>
+lw.stv: pub t_to: vec.Vec<u32>
+lw.stv: pub tab: types.Table
+lw.stv: pub target: u32
+lw.stv: pub tk_node: vec.Vec<u32>
+lw.stv: pub tk_val: vec.Vec<u8>
+lw.stv: pub tq: tc_traits.Tq
+lw.stv: pub tree: &ast.Ast
+lw.stv: pub try_toks: vec.Vec<u32>
+lw.stv: pub user: bool
+lw.stv: pub what: vec.Vec<u8>
+lw.stv: pub why: u8
+lw.stv: pub x86: bool
+lw_asm.stv: pub fn assemble(&mut self, x: &lw.In, m: &mut model.Module)
+lw_build.stv: pub fn add_param(&mut self, b: u32, t: u32) -> u64
+lw_build.stv: pub fn b_new(&mut self, params: &[u32])
+lw_build.stv: pub fn br(&mut self, b: u32, args: &[u64])
+lw_build.stv: pub fn case_add(&mut self, hi: u64, lo: u64, b: u32)
+lw_build.stv: pub fn cbr(&mut self, c: u64, t: u32, ta: &[u64], e: u32, ea: &[u64])
+lw_build.stv: pub fn create_block(&mut self) -> u32
+lw_build.stv: pub fn current(&mut self) -> u32
+lw_build.stv: pub fn entry_store(&mut self, p: u64, v: u64)
+lw_build.stv: pub fn finish(&mut self, m: &mut model.Module) -> bool
+lw_build.stv: pub fn inst(&mut self, op: u16, intr: u32, t: u32, args: &[u64]) -> u64
+lw_build.stv: pub fn inst_ops(&mut self, op: u16, intr: u32, t: u32, k: usize) -> u64
+lw_build.stv: pub fn is_terminated(&mut self, b: u32) -> bool
+lw_build.stv: pub fn konst_f(&mut self, kind: u8, bits: u64) -> u64
+lw_build.stv: pub fn konst_int(&mut self, hi: u64, lo: u64) -> u64
+lw_build.stv: pub fn ret(&mut self, v: u64)
+lw_build.stv: pub fn seal_unreached(&mut self)
+lw_build.stv: pub fn set_site(&mut self, s: u32)
+lw_build.stv: pub fn slot_at(&mut self, pt: u32, at: usize) -> u64
+lw_build.stv: pub fn slot_count(&mut self) -> usize
+lw_build.stv: pub fn switch(&mut self, scrut: u64, default: u32)
+lw_build.stv: pub fn switch_to(&mut self, b: u32)
+lw_build.stv: pub fn unreachable(&mut self)
+lw_build_st.stv: pub args: vec.Vec<u64>
+lw_build_st.stv: pub b_par_n: vec.Vec<u32>
+lw_build_st.stv: pub b_term: vec.Vec<u8>
+lw_build_st.stv: pub b_tgt_lo: vec.Vec<u32>
+lw_build_st.stv: pub b_tgt_n: vec.Vec<u32>
+lw_build_st.stv: pub b_topnd: vec.Vec<u64>
+lw_build_st.stv: pub bad: u8
+lw_build_st.stv: pub c_hi: vec.Vec<u64>
+lw_build_st.stv: pub c_kind: vec.Vec<u8>
+lw_build_st.stv: pub c_lo: vec.Vec<u64>
+lw_build_st.stv: pub const NO: u64 = 0xffff_ffff_ffff_ffff;
+lw_build_st.stv: pub const NONE: u32 = idx.NONE;
+lw_build_st.stv: pub const T_OPEN: u8 = 255;
+lw_build_st.stv: pub cur: u32
+lw_build_st.stv: pub entry: vec.Vec<u32>
+lw_build_st.stv: pub fn block(&mut self) -> u32
+lw_build_st.stv: pub fn blocks(&self) -> usize
+lw_build_st.stv: pub fn clear(&mut self)
+lw_build_st.stv: pub fn insts(&self) -> usize
+lw_build_st.stv: pub fn is_open(&self, b: u32) -> bool
+lw_build_st.stv: pub fn new() -> Bld
+lw_build_st.stv: pub fn value(&mut self, t: u32, b: u32, ins: u32) -> u32
+lw_build_st.stv: pub fn values(&self) -> usize
+lw_build_st.stv: pub g_arg_lo: vec.Vec<u32>
+lw_build_st.stv: pub g_arg_n: vec.Vec<u32>
+lw_build_st.stv: pub g_blk: vec.Vec<u32>
+lw_build_st.stv: pub g_case: vec.Vec<bool>
+lw_build_st.stv: pub g_hi: vec.Vec<u64>
+lw_build_st.stv: pub g_lo: vec.Vec<u64>
+lw_build_st.stv: pub i_arg_lo: vec.Vec<u32>
+lw_build_st.stv: pub i_arg_n: vec.Vec<u32>
+lw_build_st.stv: pub i_blk: vec.Vec<u32>
+lw_build_st.stv: pub i_intr: vec.Vec<u32>
+lw_build_st.stv: pub i_op: vec.Vec<u16>
+lw_build_st.stv: pub i_res: vec.Vec<u32>
+lw_build_st.stv: pub i_site: vec.Vec<u32>
+lw_build_st.stv: pub i_ty: vec.Vec<u32>
+lw_build_st.stv: pub par: vec.Vec<u32>
+lw_build_st.stv: pub par_blk: vec.Vec<u32>
+lw_build_st.stv: pub site: u32
+lw_build_st.stv: pub slots: vec.Vec<u32>
+lw_build_st.stv: pub sw_blk: vec.Vec<u32>
+lw_build_st.stv: pub sw_hi: vec.Vec<u64>
+lw_build_st.stv: pub sw_lo: vec.Vec<u64>
+lw_build_st.stv: pub v_blk: vec.Vec<u32>
+lw_build_st.stv: pub v_ins: vec.Vec<u32>
+lw_build_st.stv: pub v_ty: vec.Vec<u32>
+lw_builtin.stv: pub fn enter_builtin(&mut self, x: &lw.In, r: u32, tok: u32)
+lw_call.stv: pub fn call_inst(&mut self, x: &lw.In, decl: u32, args: &[u32], opnds: &[u64], tok: u32)
+lw_call.stv: pub fn call_result(&mut self, x: &lw.In, r: u64, ret: u32)
+lw_call.stv: pub fn call_runtime(&mut self, x: &lw.In, d: u32, opnds: &[u64], row: u32, tok: u32)
+lw_call.stv: pub fn emit_call(&mut self, x: &lw.In, f: u32, opnds: &[u64], ret: u32, tok: u32) -> u64
+lw_call.stv: pub fn errtrace_hook(&mut self, x: &lw.In, d: u32, tok: u32)
+lw_call.stv: pub fn intrinsic(&mut self, x: &lw.In, k: u32) -> u32
+lw_call.stv: pub fn req_closure(&mut self, x: &lw.In, k: u32) -> u32
+lw_call.stv: pub fn req_glue(&mut self, x: &lw.In, t: u32) -> u32
+lw_call.stv: pub fn req_inst(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32
+lw_call.stv: pub fn site(&mut self, x: &lw.In, tok: u32) -> u32
+lw_call.stv: pub fn string(&mut self, x: &lw.In, bytes: &[u8]) -> u32
+lw_call.stv: pub fn user_site(&mut self, x: &lw.In, tok: u32)
+lw_callx.stv: pub fn args_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_callx.stv: pub fn vec_elems(&mut self, x: &lw.In, e: usize, tok: u32) -> (u64, u32)
+lw_chain.stv: pub fn chain_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_chain.stv: pub fn enter_chain(&mut self, x: &lw.In, n: u32, want: u32)
+lw_chunk.stv: pub fn enter_chunk(&mut self, x: &lw.In, s: u32)
+lw_closure.stv: pub fn closure_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_closure.stv: pub fn enter_scope(&mut self, x: &lw.In, s: u32)
+lw_closure.stv: pub fn enter_spawn(&mut self, x: &lw.In, s: u32)
+lw_closure.stv: pub fn env_type(&mut self, x: &lw.In, k: u32) -> bool
+lw_closure.stv: pub fn tail_call(&mut self, x: &lw.In, decl: u32, args: &[u32], opnds: &[u64], ret: u32)
+lw_contract.stv: pub fn contract_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_contract.stv: pub fn old_value(&mut self, x: &lw.In, tok: u32)
+lw_contract.stv: pub fn result_slot(&mut self, x: &lw.In, ret: u32)
+lw_core.stv: pub fn binding_ty(&mut self, x: &lw.In, pat: u32) -> u32
+lw_core.stv: pub fn core_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_core.stv: pub fn enter_expr_stmt(&mut self, x: &lw.In, s: u32)
+lw_core.stv: pub fn enter_if(&mut self, x: &lw.In, s: u32)
+lw_core.stv: pub fn enter_if_expr(&mut self, x: &lw.In, n: u32)
+lw_core.stv: pub fn enter_jump(&mut self, x: &lw.In, s: u32, is_break: bool)
+lw_core.stv: pub fn enter_let(&mut self, x: &lw.In, s: u32)
+lw_core.stv: pub fn enter_loop(&mut self, x: &lw.In, s: u32)
+lw_core.stv: pub fn enter_return(&mut self, x: &lw.In, s: u32)
+lw_core.stv: pub fn enter_while(&mut self, x: &lw.In, s: u32)
+lw_core.stv: pub fn lower_type(&mut self, x: &lw.In, n: u32) -> u32
+lw_core.stv: pub fn own_temp(&mut self, x: &lw.In, e: usize, first: u32, last: u32)
+lw_core.stv: pub fn owned_for(&mut self, x: &lw.In, pat: u32, e: usize, scoped: bool, first: u32, last: u32)
+lw_core.stv: pub fn step_counter(&mut self, x: &lw.In, lp: usize)
+lw_dispatch.stv: pub fn dispatch_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_drop.stv: pub fn drop_if_held(&mut self, x: &lw.In, l: u32, e: usize, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32)
+lw_drop.stv: pub fn drop_owner(&mut self, x: &lw.In, l: u32)
+lw_drop.stv: pub fn drop_place(&mut self, x: &lw.In, e: usize)
+lw_drop.stv: pub fn drop_ptr(&mut self, x: &lw.In, a: u64, t: u32)
+lw_drop.stv: pub fn exit_drops(&mut self, x: &lw.In, pk: u8, ptok: u32, stmts: usize, scopes: usize, mt: usize)
+lw_drop.stv: pub fn pop_scope(&mut self, x: &lw.In)
+lw_drop.stv: pub fn pop_scope_at(&mut self, x: &lw.In, frame_exit: bool)
+lw_drop.stv: pub fn push_scope(&mut self, x: &lw.In)
+lw_drop.stv: pub fn scope_join(&mut self, x: &lw.In, depth: usize)
+lw_drop.stv: pub fn write_back(&mut self, x: &lw.In, i: usize)
+lw_facts.stv: pub fn adt_fields(&mut self, x: &lw.In, t: u32) -> bool
+lw_facts.stv: pub fn const_cond(&mut self, x: &lw.In, n: u32) -> u8
+lw_facts.stv: pub fn drop_impl(&mut self, x: &lw.In, t: u32) -> bool
+lw_facts.stv: pub fn drop_method(&mut self, x: &lw.In, t: u32) -> u32
+lw_facts.stv: pub fn is_copy(&mut self, x: &lw.In, t: u32) -> bool
+lw_facts.stv: pub fn layout(&mut self, x: &lw.In, t: u32) -> (bool, u64, u64)
+lw_facts.stv: pub fn needs_drop(&mut self, x: &lw.In, t: u32) -> bool
+lw_facts.stv: pub fn resolve_row(&mut self, x: &lw.In, r: u32) -> (u8, u32)
+lw_facts.stv: pub fn row_args(&mut self, x: &lw.In, r: u32, c: u32, recv: bool) -> bool
+lw_facts.stv: pub fn sub(&mut self, x: &lw.In, t: u32) -> u32
+lw_facts.stv: pub fn sub_arg(&mut self, x: &lw.In, k: u32, a: u32, b: u32) -> (u32, u32, u32)
+lw_fence.stv: pub fn place_fences(&mut self, m: &mut model.Module, f: usize)
+lw_fmt.stv: pub fn enter_fstring(&mut self, x: &lw.In, n: u32)
+lw_fmt.stv: pub fn hole_roots(&mut self, x: &lw.In, n: u32, tok: u32)
+lw_fn.stv: pub fn after_trap(&mut self)
+lw_fn.stv: pub fn bind(&mut self, x: &lw.In, l: u32, v: u64)
+lw_fn.stv: pub fn bind_params(&mut self, x: &lw.In, n: u32)
+lw_fn.stv: pub fn convert_ptr(&mut self, v: u64, src: u32, dst: u32) -> u64
+lw_fn.stv: pub fn end_fn(&mut self, x: &lw.In, m: &mut model.Module)
+lw_fn.stv: pub fn end_locals(&mut self, x: &lw.In, lo: usize, hi: usize)
+lw_fn.stv: pub fn finish_fn(&mut self, x: &lw.In, m: &mut model.Module) -> u32
+lw_fn.stv: pub fn fn_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_fn.stv: pub fn int(&mut self, v: u64) -> u64
+lw_fn.stv: pub fn int_wide(&mut self, hi: u64, lo: u64) -> u64
+lw_fn.stv: pub fn kval(&mut self, o: u64) -> (bool, u64, u64)
+lw_fn.stv: pub fn local_of(&mut self, x: &lw.In, u: u32) -> u32
+lw_fn.stv: pub fn make_slots(&mut self, x: &lw.In, owner: u32)
+lw_fn.stv: pub fn new_slot(&mut self, t: u32) -> u64
+lw_fn.stv: pub fn op1(&mut self, op: u16, t: u32, a: u64) -> u64
+lw_fn.stv: pub fn op2(&mut self, op: u16, t: u32, a: u64, b: u64) -> u64
+lw_fn.stv: pub fn opn(&mut self, op: u16, t: u32, args: &[u64]) -> u64
+lw_fn.stv: pub fn owner_of(&mut self, x: &lw.In, n: u32) -> u32
+lw_fn.stv: pub fn set_st(&mut self, l: u32, s: u8)
+lw_fn.stv: pub fn setup(&mut self, x: &lw.In, root: u32)
+lw_fn.stv: pub fn slot_ptr_ty(&mut self, x: &lw.In, l: u32) -> u32
+lw_fn.stv: pub fn st(&mut self, l: u32) -> u8
+lw_fn.stv: pub fn trapping(&mut self, x: &lw.In, tok: u32, op: u16, t: u32, args: &[u64]) -> u64
+lw_fn.stv: pub fn unit_val(&mut self) -> u64
+lw_fn_st.stv: pub b: lw_build_st.Bld
+lw_fn_st.stv: pub captures: vec.Vec<u32>
+lw_fn_st.stv: pub cl_row: u32
+lw_fn_st.stv: pub const FULL: u8 = 1;
+lw_fn_st.stv: pub const GONE: u8 = 0;
+lw_fn_st.stv: pub const LP_COUNT: u8 = 1;
+lw_fn_st.stv: pub const LP_PLAIN: u8 = 0;
+lw_fn_st.stv: pub const NO: u64 = lw_build_st.NO;
+lw_fn_st.stv: pub const NONE: u32 = idx.NONE;
+lw_fn_st.stv: pub const PT_ASSIGN: u8 = 5;
+lw_fn_st.stv: pub const PT_BIND: u8 = 4;
+lw_fn_st.stv: pub const PT_END: u8 = 0;
+lw_fn_st.stv: pub const PT_JUMP: u8 = 3;
+lw_fn_st.stv: pub const PT_RETURN: u8 = 1;
+lw_fn_st.stv: pub const PT_TRY: u8 = 2;
+lw_fn_st.stv: pub cur: u32
+lw_fn_st.stv: pub deleted: u32
+lw_fn_st.stv: pub ensures_end: u32
+lw_fn_st.stv: pub fill_local: u32
+lw_fn_st.stv: pub fill_node: u32
+lw_fn_st.stv: pub flag_at: u32
+lw_fn_st.stv: pub fn cut_scopes(&mut self, d: usize)
+lw_fn_st.stv: pub fn grow(&mut self, n: usize)
+lw_fn_st.stv: pub fn joins(&self) -> usize
+lw_fn_st.stv: pub fn loops(&self) -> usize
+lw_fn_st.stv: pub fn new() -> Fs
+lw_fn_st.stv: pub fn open_scope(&mut self)
+lw_fn_st.stv: pub fn pop_handle(&mut self)
+lw_fn_st.stv: pub fn pop_loop(&mut self)
+lw_fn_st.stv: pub fn pop_write_back(&mut self)
+lw_fn_st.stv: pub fn push_handle(&mut self, op: u64)
+lw_fn_st.stv: pub fn push_loop(&mut self, head: u32, exit: u32, kind: u8, i: u64, ty: u32, end: u64, step: u32) -> usize
+lw_fn_st.stv: pub fn push_write_back(&mut self, slot: u64, vt: u32, s: u64, i: u64, mask: u64, tok: u32)
+lw_fn_st.stv: pub fn put_scope(&mut self, locals: &[u32])
+lw_fn_st.stv: pub fn reset(&mut self, params: &[u32], ret: u32, n: usize)
+lw_fn_st.stv: pub fn restore_env(&mut self, vals: &[u64], st: &[u8])
+lw_fn_st.stv: pub fn save_env(&self, vals: &mut vec.Vec<u64>, st: &mut vec.Vec<u8>) -> (usize, usize)
+lw_fn_st.stv: pub fn scope_local(&mut self, l: u32)
+lw_fn_st.stv: pub fn scope_range(&self, s: usize) -> (usize, usize)
+lw_fn_st.stv: pub fn scopes(&self) -> usize
+lw_fn_st.stv: pub fn set_state(&mut self, l: usize, s: u8)
+lw_fn_st.stv: pub fn state_of(&self, l: usize) -> u8
+lw_fn_st.stv: pub fn take_scope(&mut self, out: &mut vec.Vec<u32>)
+lw_fn_st.stv: pub h_depth: vec.Vec<u32>
+lw_fn_st.stv: pub h_op: vec.Vec<u64>
+lw_fn_st.stv: pub holds: vec.Vec<u32>
+lw_fn_st.stv: pub j_blk: vec.Vec<u32>
+lw_fn_st.stv: pub j_loc_lo: vec.Vec<u32>
+lw_fn_st.stv: pub j_loc_n: vec.Vec<u32>
+lw_fn_st.stv: pub j_outer: vec.Vec<u32>
+lw_fn_st.stv: pub j_par_lo: vec.Vec<u32>
+lw_fn_st.stv: pub j_par_n: vec.Vec<u32>
+lw_fn_st.stv: pub j_pre_lo: vec.Vec<u32>
+lw_fn_st.stv: pub j_pre_n: vec.Vec<u32>
+lw_fn_st.stv: pub j_scopes: vec.Vec<u32>
+lw_fn_st.stv: pub j_st_lo: vec.Vec<u32>
+lw_fn_st.stv: pub j_st_n: vec.Vec<u32>
+lw_fn_st.stv: pub j_stmts: vec.Vec<u32>
+lw_fn_st.stv: pub jl: vec.Vec<u32>
+lw_fn_st.stv: pub js: vec.Vec<u8>
+lw_fn_st.stv: pub jv: vec.Vec<u32>
+lw_fn_st.stv: pub k: u32
+lw_fn_st.stv: pub kv_has: vec.Vec<bool>
+lw_fn_st.stv: pub kv_hi: vec.Vec<u64>
+lw_fn_st.stv: pub kv_lo: vec.Vec<u64>
+lw_fn_st.stv: pub last_blk: u32
+lw_fn_st.stv: pub last_site: u32
+lw_fn_st.stv: pub lp_end: vec.Vec<u64>
+lw_fn_st.stv: pub lp_exit: vec.Vec<u32>
+lw_fn_st.stv: pub lp_head: vec.Vec<u32>
+lw_fn_st.stv: pub lp_i: vec.Vec<u64>
+lw_fn_st.stv: pub lp_kind: vec.Vec<u8>
+lw_fn_st.stv: pub lp_mt: vec.Vec<u32>
+lw_fn_st.stv: pub lp_scope: vec.Vec<u32>
+lw_fn_st.stv: pub lp_step: vec.Vec<u32>
+lw_fn_st.stv: pub lp_ty: vec.Vec<u32>
+lw_fn_st.stv: pub mir_body: u32
+lw_fn_st.stv: pub open: vec.Vec<u32>
+lw_fn_st.stv: pub own_temps: u32
+lw_fn_st.stv: pub params: vec.Vec<u32>
+lw_fn_st.stv: pub point_kind: u8
+lw_fn_st.stv: pub point_tok: u32
+lw_fn_st.stv: pub ret: u32
+lw_fn_st.stv: pub run: vec.Vec<u32>
+lw_fn_st.stv: pub run_on: bool
+lw_fn_st.stv: pub sc_lo: vec.Vec<u32>
+lw_fn_st.stv: pub sc_local: vec.Vec<u32>
+lw_fn_st.stv: pub shared: vec.Vec<u32>
+lw_fn_st.stv: pub site_consts: vec.Vec<u32>
+lw_fn_st.stv: pub slot: vec.Vec<u64>
+lw_fn_st.stv: pub st: vec.Vec<u8>
+lw_fn_st.stv: pub stmt_depth: vec.Vec<u32>
+lw_fn_st.stv: pub stmts: vec.Vec<u32>
+lw_fn_st.stv: pub temps: vec.Vec<u32>
+lw_fn_st.stv: pub ticket: bool
+lw_fn_st.stv: pub vals: vec.Vec<u64>
+lw_fn_st.stv: pub wb_depth: vec.Vec<u32>
+lw_fn_st.stv: pub wb_i: vec.Vec<u64>
+lw_fn_st.stv: pub wb_mask: vec.Vec<u64>
+lw_fn_st.stv: pub wb_s: vec.Vec<u64>
+lw_fn_st.stv: pub wb_slot: vec.Vec<u64>
+lw_fn_st.stv: pub wb_tok: vec.Vec<u32>
+lw_fn_st.stv: pub wb_vt: vec.Vec<u32>
+lw_glue.stv: pub fn glue_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_job_st.stv: pub const D_DECLARED: u8 = 2;
+lw_job_st.stv: pub const D_LOWERED: u8 = 1;
+lw_job_st.stv: pub const D_PENDING: u8 = 0;
+lw_job_st.stv: pub const D_REFUSED: u8 = 3;
+lw_job_st.stv: pub const J_GLUE: u8 = 1;
+lw_job_st.stv: pub const J_INST: u8 = 0;
+lw_job_st.stv: pub const NONE: u32 = idx.NONE;
+lw_job_st.stv: pub const R_CLOSURE: u8 = 2;
+lw_job_st.stv: pub const R_GLUE: u8 = 1;
+lw_job_st.stv: pub const R_INST: u8 = 0;
+lw_job_st.stv: pub decl: vec.Vec<u32>
+lw_job_st.stv: pub done: vec.Vec<u8>
+lw_job_st.stv: pub feat: vec.Vec<u64>
+lw_job_st.stv: pub fn add_fn(&mut self, k: u32, params: &[u32], ret: u32, body: u32, sites: &[u32], tok: u32) -> u32
+lw_job_st.stv: pub fn add_glue(&mut self, t: u32, parent: u32) -> u32
+lw_job_st.stv: pub fn add_inst(&mut self, decl: u32, parent: u32) -> u32
+lw_job_st.stv: pub fn add_req(&mut self, kind: u8, a: u32, args: &[u32]) -> u32
+lw_job_st.stv: pub fn add_str(&mut self, b: &[u8]) -> u32
+lw_job_st.stv: pub fn begin(&mut self, j: usize)
+lw_job_st.stv: pub fn depth(&self, j: usize) -> u32
+lw_job_st.stv: pub fn end(&mut self, j: usize, done: u8, why: u8, what: &[u8])
+lw_job_st.stv: pub fn job_of_fn(&self, f: u32) -> u32
+lw_job_st.stv: pub fn len(&self) -> usize
+lw_job_st.stv: pub fn new() -> Jobs
+lw_job_st.stv: pub fn rows_of(lo: &[u32], j: usize, len: usize) -> (usize, usize)
+lw_job_st.stv: pub fn str_of(&self, s: usize) -> &[u8] from self
+lw_job_st.stv: pub fn what_of(&self, j: usize) -> &[u8] from self
+lw_job_st.stv: pub fo_body: vec.Vec<u32>
+lw_job_st.stv: pub fo_k: vec.Vec<u32>
+lw_job_st.stv: pub fo_lo: vec.Vec<u32>
+lw_job_st.stv: pub fo_par_lo: vec.Vec<u32>
+lw_job_st.stv: pub fo_par_n: vec.Vec<u32>
+lw_job_st.stv: pub fo_params: vec.Vec<u32>
+lw_job_st.stv: pub fo_ret: vec.Vec<u32>
+lw_job_st.stv: pub fo_sc_lo: vec.Vec<u32>
+lw_job_st.stv: pub fo_sc_n: vec.Vec<u32>
+lw_job_st.stv: pub fo_sites: vec.Vec<u32>
+lw_job_st.stv: pub fo_tok: vec.Vec<u32>
+lw_job_st.stv: pub intr_lo: vec.Vec<u32>
+lw_job_st.stv: pub intrs: vec.Vec<u32>
+lw_job_st.stv: pub kind: vec.Vec<u8>
+lw_job_st.stv: pub m_fo: vec.Vec<u32>
+lw_job_st.stv: pub m_job: vec.Vec<u32>
+lw_job_st.stv: pub m_static: vec.Vec<u8>
+lw_job_st.stv: pub name_tok: vec.Vec<u32>
+lw_job_st.stv: pub parent: vec.Vec<u32>
+lw_job_st.stv: pub rq_a: vec.Vec<u32>
+lw_job_st.stv: pub rq_arg_lo: vec.Vec<u32>
+lw_job_st.stv: pub rq_arg_n: vec.Vec<u32>
+lw_job_st.stv: pub rq_args: vec.Vec<u32>
+lw_job_st.stv: pub rq_job: vec.Vec<u32>
+lw_job_st.stv: pub rq_kind: vec.Vec<u8>
+lw_job_st.stv: pub rq_lo: vec.Vec<u32>
+lw_job_st.stv: pub site_lo: vec.Vec<u32>
+lw_job_st.stv: pub sites: vec.Vec<u32>
+lw_job_st.stv: pub st_bytes: vec.Vec<u8>
+lw_job_st.stv: pub st_lo: vec.Vec<u32>
+lw_job_st.stv: pub st_n: vec.Vec<u32>
+lw_job_st.stv: pub str_lo: vec.Vec<u32>
+lw_job_st.stv: pub ty: vec.Vec<u32>
+lw_job_st.stv: pub unbuilt: vec.Vec<bool>
+lw_job_st.stv: pub what: vec.Vec<u8>
+lw_job_st.stv: pub what_lo: vec.Vec<u32>
+lw_job_st.stv: pub what_n: vec.Vec<u32>
+lw_job_st.stv: pub why: vec.Vec<u8>
+lw_jobs.stv: pub fn lower_all(&mut self, x: &lw.In, m: &mut model.Module) -> bool
+lw_jobs.stv: pub fn lower_job(&mut self, x: &lw.In, m: &mut model.Module, j: usize) -> bool
+lw_join.stv: pub fn assigned_in(&mut self, x: &lw.In, n: u32)
+lw_join.stv: pub fn br_join(&mut self, x: &lw.In, j: u32, prefix: &[u64])
+lw_join.stv: pub fn dummy(&mut self, x: &lw.In, t: u32) -> u64
+lw_join.stv: pub fn edge(&mut self, x: &lw.In, j: u32, prefix: &[u64])
+lw_join.stv: pub fn enter(&mut self, x: &lw.In, j: u32)
+lw_join.stv: pub fn enter_live(&mut self, x: &lw.In, j: u32) -> bool
+lw_join.stv: pub fn join(&mut self, x: &lw.In, n: u32, prefix: &[u32]) -> u32
+lw_join.stv: pub fn merge_states(&mut self, x: &lw.In, merged: &mut vec.Vec<u8>, st: &[u8])
+lw_known.stv: pub const NONE: u32 = idx.NONE;
+lw_known.stv: pub copy_raw: u32
+lw_known.stv: pub cpu_features: u32
+lw_known.stv: pub cpu_init: u32
+lw_known.stv: pub cpu_trace: u32
+lw_known.stv: pub cpu_word: u32
+lw_known.stv: pub decl: vec.Vec<u32>
+lw_known.stv: pub drop_name: u32
+lw_known.stv: pub ensures_failed: u32
+lw_known.stv: pub errtrace_push: u32
+lw_known.stv: pub errtrace_restart: u32
+lw_known.stv: pub errtrace_restore: u32
+lw_known.stv: pub errtrace_save: u32
+lw_known.stv: pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> Known
+lw_known.stv: pub fn find(&self, path: &str) -> u32
+lw_known.stv: pub fn row_of(&self, d: u32) -> u32
+lw_known.stv: pub kt: known.Table
+lw_known.stv: pub opt_none: u32
+lw_known.stv: pub opt_some: u32
+lw_known.stv: pub requires_failed: u32
+lw_known.stv: pub res_err: u32
+lw_known.stv: pub res_ok: u32
+lw_known.stv: pub set_user_site: u32
+lw_known.stv: pub string_as_str: u32
+lw_known.stv: pub string_new: u32
+lw_known.stv: pub string_push_str: u32
+lw_known.stv: pub t_cell: u32
+lw_known.stv: pub t_option: u32
+lw_known.stv: pub t_result: u32
+lw_known.stv: pub t_soa: u32
+lw_known.stv: pub t_string: u32
+lw_known.stv: pub t_vec: u32
+lw_known.stv: pub test_input: u32
+lw_known.stv: pub test_skip: u32
+lw_known.stv: pub thread_entry: u32
+lw_known.stv: pub tr_copy: u32
+lw_known.stv: pub tr_display: u32
+lw_known.stv: pub tr_drop: u32
+lw_lit.stv: pub fn const_use(&mut self, x: &lw.In, d: u32, tok: u32)
+lw_lit.stv: pub fn enter_primary(&mut self, x: &lw.In, n: u32, want: u32)
+lw_lit.stv: pub fn literal(&mut self, x: &lw.In, tok: u32, neg: bool, t: u32)
+lw_lit.stv: pub fn path_val(&mut self, x: &lw.In, u: u32, tok: u32, n: u32)
+lw_lit.stv: pub fn repeat_fill(&mut self, x: &lw.In, v: u64, elem: u32, t: u32, len: u64, into: u64)
+lw_lit.stv: pub fn static_place(&mut self, x: &lw.In, d: u32, tok: u32)
+lw_lit.stv: pub fn string_ty(&mut self, x: &lw.In) -> u32
+lw_loop.stv: pub fn loop_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_match.stv: pub fn match_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_ops.stv: pub fn binop(&mut self, x: &lw.In, tok: u32, op: u8, a: u64, b: u64, t: u32) -> u64
+lw_ops.stv: pub fn builtin_unop(&mut self, x: &lw.In, tok: u32, op: u16, v: u64, t: u32)
+lw_ops.stv: pub fn enter_binary(&mut self, x: &lw.In, n: u32)
+lw_ops.stv: pub fn enter_cast(&mut self, x: &lw.In, n: u32)
+lw_ops.stv: pub fn enter_compare(&mut self, x: &lw.In, n: u32)
+lw_ops.stv: pub fn enter_logic(&mut self, x: &lw.In, n: u32)
+lw_ops.stv: pub fn enter_range(&mut self, x: &lw.In, n: u32)
+lw_ops.stv: pub fn enter_unary(&mut self, x: &lw.In, n: u32, want: u32)
+lw_pat.stv: pub fn array_slice(&mut self, x: &lw.In, a: u64, mutable: bool, elem: u32, len: u64) -> u64
+lw_pat.stv: pub fn commit(&mut self, x: &lw.In, p: u32, e: usize)
+lw_pat.stv: pub fn pat_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_place.stv: pub fn addr(&mut self, x: &lw.In, e: usize, want: u32) -> u64
+lw_place.stv: pub fn addr_t(&mut self, x: &lw.In, e: usize, want: u32) -> (u64, u32)
+lw_place.stv: pub fn assign(&mut self, x: &lw.In, e: usize, v: u64, at: u32)
+lw_place.stv: pub fn chain_root(&mut self, x: &lw.In, n: u32, autoref: bool) -> u32
+lw_place.stv: pub fn deref(&mut self, x: &lw.In, v: u64, pt: u32)
+lw_place.stv: pub fn local_place(&mut self, x: &lw.In, l: u32)
+lw_place.stv: pub fn operand_of(&mut self, x: &lw.In, e: usize) -> u64
+lw_place.stv: pub fn peek(&mut self, x: &lw.In, e: usize) -> u64
+lw_place.stv: pub fn place_of(&mut self, x: &lw.In, e: usize) -> bool
+lw_place.stv: pub fn place_root(&mut self, x: &lw.In, n: u32) -> u32
+lw_place.stv: pub fn proj_elem(&mut self, x: &lw.In, e: usize, i: u64, t: u32, tok: u32)
+lw_place.stv: pub fn proj_enum(&mut self, x: &lw.In, e: usize, v: u32, i: u32, t: u32)
+lw_place.stv: pub fn proj_field(&mut self, x: &lw.In, e: usize, i: u32, t: u32)
+lw_place.stv: pub fn read(&mut self, x: &lw.In, e: usize) -> u64
+lw_place.stv: pub fn ref_operand(&mut self, x: &lw.In, e: usize) -> u64
+lw_place.stv: pub fn spill(&mut self, x: &lw.In, v: u64, t: u32) -> (u64, u32)
+lw_place.stv: pub fn take(&mut self, x: &lw.In, e: usize) -> u64
+lw_place.stv: pub fn ty_of(&mut self, x: &lw.In, e: usize) -> u32
+lw_post.stv: pub fn finalize(&mut self, m: &mut model.Module, f: usize)
+lw_sched.stv: pub fn begin_run(&mut self, x: &lw.In)
+lw_sched.stv: pub fn check_asked(&mut self, x: &lw.In)
+lw_sched.stv: pub fn decided(&mut self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32)
+lw_sched.stv: pub fn end_run(&mut self, x: &lw.In)
+lw_sched.stv: pub fn flagged(&mut self, x: &lw.In, l: u32) -> bool
+lw_sched.stv: pub fn instance_flags(&mut self, x: &lw.In)
+lw_sched.stv: pub fn runs(&mut self, x: &lw.In, l: u32, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) -> (u8, bool)
+lw_sched.stv: pub fn scheduled(&mut self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32, t: u32)
+lw_simd.stv: pub fn align_to(&mut self, x: &lw.In, rt: u32, s: u64, st: u32, tok: u32)
+lw_simd.stv: pub fn simd_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8)
+lw_simd.stv: pub fn vec_binop(&mut self, x: &lw.In, tok: u32, op: u16, a: u64, b: u64, t: u32) -> u64
+lw_simd.stv: pub fn vec_cast(&mut self, x: &lw.In, tok: u32, kind: u8, v: u64, rt: u32) -> u64
+lw_simd.stv: pub fn vec_compare(&mut self, x: &lw.In, tok: u32, op: u16, a: u64, b: u64, ot: u32, rt: u32)
+lw_simd.stv: pub fn vec_unop(&mut self, x: &lw.In, tok: u32, op: u16, v: u64, t: u32)
+lw_simd.stv: pub fn vop(&mut self, x: &lw.In, tok: u32, v: u16, t: u32, args: &[u64]) -> u64
+lw_static.stv: pub fn static_image(&mut self, x: &lw.In, m: &mut model.Module, d: u32) -> bool
+lw_temp.stv: pub fn begin_temps(&mut self, x: &lw.In, n: u32)
+lw_temp.stv: pub fn end_temps(&mut self, x: &lw.In)
+lw_temp.stv: pub fn hold(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32)
+lw_temp.stv: pub fn make_flags(&mut self, x: &lw.In, owner: u32)
+lw_temp.stv: pub fn mark_moved(&mut self, x: &lw.In, l: u32)
+lw_temp.stv: pub fn new_temp(&mut self, x: &lw.In, t: u32, home: u8, ha: u64, hb: u64, scoped: bool, first: u32, last: u32) -> u32
+lw_temp.stv: pub fn no_temp(&mut self, x: &lw.In, first: u32, last: u32)
+lw_temp.stv: pub fn note_move(&mut self, x: &lw.In, e: usize)
+lw_temp.stv: pub fn release(&mut self, x: &lw.In, mark: usize)
+lw_temp.stv: pub fn set_flag(&mut self, x: &lw.In, l: u32, on: bool)
+lw_temp.stv: pub fn slot_temp(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32)
+lw_temp.stv: pub fn slot_temp_at(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32) -> (u64, u32, u32)
+lw_temp.stv: pub fn stmts_inside(&mut self, x: &lw.In, sc: usize) -> usize
+lw_temp.stv: pub fn try_between(&mut self, x: &lw.In, a: u32, b: u32) -> bool
+lw_temp.stv: pub fn value_temp(&mut self, x: &lw.In, v: u64, t: u32, scoped: bool, first: u32, last: u32)
+lw_ty.stv: pub fn is_never(&self, t: u32) -> bool
+lw_ty.stv: pub fn is_simd(&self, t: u32) -> bool
+lw_ty.stv: pub fn is_unit(&self, t: u32) -> bool
+lw_ty.stv: pub fn nty(&mut self, x: &lw.In, n: u32) -> u32
+lw_ty.stv: pub fn pointee(&self, t: u32) -> (u32, bool, bool)
+lw_ty.stv: pub fn ptr_like(&mut self, like: u32, inner: u32) -> u32
+lw_ty.stv: pub fn ret_of(&self, t: u32) -> u32
+lw_ty.stv: pub fn t_bool(&mut self) -> u32
+lw_ty.stv: pub fn t_int(&mut self, signed: bool, w: u32) -> u32
+lw_ty.stv: pub fn t_ptr(&mut self, mutable: bool, t: u32) -> u32
+lw_ty.stv: pub fn t_ref(&mut self, mutable: bool, t: u32) -> u32
+lw_ty.stv: pub fn t_u32(&mut self) -> u32
+lw_ty.stv: pub fn t_unit(&mut self) -> u32
+lw_ty.stv: pub fn t_usize(&mut self) -> u32
+mono.stv: pub fn features(&mut self, x: &lw.In, job: usize) -> u64
+mono.stv: pub fn fn_path(&mut self, x: &lw.In, out: &mut vec.Vec<u8>, d: u32)
+mono.stv: pub fn inst_sig(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32
+mono.stv: pub fn job_of_glue(&mut self, x: &lw.In, t: u32) -> u32
+mono.stv: pub fn job_of_inst(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32
+mono.stv: pub fn roots(&mut self, x: &lw.In)
+mono.stv: pub fn static_list(&mut self, x: &lw.In)

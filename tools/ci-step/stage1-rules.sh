@@ -5,7 +5,10 @@
 #   - no recursion: no `rec fn` beyond the ones listed below (explicit stacks instead);
 #   - lowering and the instance facts (`src/lw*.stv`, `mono.stv`, `inst.stv`, `dump_lir.stv`)
 #     never name the signatures' type table (`cx.tab`): lowering owns the table while it runs,
-#     and the signatures hold an empty one.
+#     and the signatures hold an empty one;
+#   - the signatures of lowering that several files rely on only grow: every line of
+#     tools/ci-step/lw-signatures.txt is still in the sources (tools/ci-step/lw-signatures.sh
+#     prints them from the sources; a changed or removed one is an edit of that list).
 # Comments and the contents of string and char literals are cut before the search; Stave has no
 # block comments and no literal spans lines.
 #   tools/ci-step/run.sh stage1-rules
@@ -52,6 +55,14 @@ EOF
 if ! cmp -s "$OUT/rec.want" "$OUT/rec.got"; then
   echo "stage1-rules: \`rec fn\` counts differ from the list in $0 (< listed, > found):"
   diff "$OUT/rec.want" "$OUT/rec.got" || true
+  fail=1
+fi
+
+sh tools/ci-step/lw-signatures.sh > "$OUT/lw-signatures.now"
+grep -v '^#' tools/ci-step/lw-signatures.txt | LC_ALL=C sort | LC_ALL=C comm -23 - "$OUT/lw-signatures.now" > "$OUT/lw-signatures.gone"
+if [ -s "$OUT/lw-signatures.gone" ]; then
+  echo "stage1-rules: signatures of lowering listed in tools/ci-step/lw-signatures.txt are gone from the sources (a signature other files rely on does not change; one that must is removed from the list in the same change):"
+  cat "$OUT/lw-signatures.gone"
   fail=1
 fi
 
