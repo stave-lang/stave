@@ -1,1 +1,500 @@
 // The release plan: the order of the blocks of a body.
+//
+// - `order`: every reachable block, the entry first, a definition before the blocks it dominates.
+//   It is a reverse postorder whose depth-first search visits the successors of the lowest loop
+//   depth first (equal depths in terminator order; the successor visited last lands right after
+//   the block): a loop's blocks follow its header, and the blocks after the loop come after all
+//   of them. Then the cold blocks move to the end, both parts in that order, the entry first.
+// - A block is cold when it cannot return: it ends in `unreachable`, or every successor is cold.
+// - `rotated_order`: `order` with every loop whose header tests (a `cbr` with one target in the
+//   loop and one out of it) rotated: the header moves after the loop's last block when that
+//   block branches back to it. The header then comes after blocks it dominates, so a value it
+//   defines and another block reads must stay in a register for its whole life: a loop is left
+//   as it is when one such value fails `in_register`, or when a block between the header and the
+//   loop's end has params (their registers would cost a copy per iteration).
+//
+// The control flow (`Edges`): per reachable block the targets of its terminator in order (`then`,
+// `else`; the cases, then the default), one per edge, a target outside the body none; per block
+// the reachable blocks with an edge into it, ascending, one per edge. Loop depth: per back edge
+// l -> h of the depth-first search from b0 (successors in edge order), h and every block that
+// reaches l over the predecessors without passing h count one, at most 255. A natural loop is the
+// header and those blocks; the loops of one header are merged, in ascending header order.
+//
+// Everything is local to fn f: block k is the model's block row `fn_blk_lo + k`, values are the
+// fn's value ids, and instruction k is the k-th of the body counted from block 0's first row (the
+// rows of a body's blocks follow each other: `Body.contiguous`).
+import ir.canon;
+import ir.generated.ir_text_terminals;
+import ir.model;
+import prims.col;
+import prims.ragged;
+import prims.sort;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+// Where fn f's body lies in the model's columns.
+pub struct Body {
+    pub f: usize,
+    // the first block row and the number of blocks
+    pub blo: usize,
+    pub nb: usize,
+    pub nv: usize,
+    // block 0's first instruction row and the number of instructions of all blocks
+    pub ilo: usize,
+    pub ni: usize,
+}
+
+impl Copy for Body {}
+
+pub fn body(m: &model.Module, f: usize) -> Body {
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    let mut ni: usize = 0;
+    for b in blo..blo + nb {
+        ni = ni + m.blk_ins_n.as_slice()[b] as usize;
+    }
+    let ilo = if nb > 0 then m.blk_ins_lo.as_slice()[blo] as usize else 0usize;
+    return Body.{ f: f, blo: blo, nb: nb, nv: m.fn_val_n.as_slice()[f] as usize, ilo: ilo, ni: ni };
+}
+
+impl Body {
+    // Whether block k's instruction rows start where block k - 1's end.
+    pub fn contiguous(&self, m: &model.Module) -> bool {
+        let mut at = self.ilo;
+        for b in self.blo..self.blo + self.nb {
+            if m.blk_ins_lo.as_slice()[b] as usize != at { return false; }
+            at = at + m.blk_ins_n.as_slice()[b] as usize;
+        }
+        return true;
+    }
+
+    // The first param value of block k and the number of params.
+    pub fn params(&self, m: &model.Module, k: usize) -> (u32, u32) {
+        return (m.blk_val_lo.as_slice()[self.blo + k], m.blk_param_n.as_slice()[self.blo + k]);
+    }
+
+    // The instruction rows of block k.
+    pub fn insts(&self, m: &model.Module, k: usize) -> (usize, usize) {
+        let il = m.blk_ins_lo.as_slice()[self.blo + k] as usize;
+        return (il, il + m.blk_ins_n.as_slice()[self.blo + k] as usize);
+    }
+
+    // The target rows of block k's terminator.
+    pub fn targets(&self, m: &model.Module, k: usize) -> (usize, usize) {
+        let tl = m.blk_tgt_lo.as_slice()[self.blo + k] as usize;
+        return (tl, tl + m.blk_tgt_n.as_slice()[self.blo + k] as usize);
+    }
+}
+
+// The value operand row k names, NONE for any other operand.
+pub fn value_of(m: &model.Module, k: usize) -> u32 {
+    return if m.opnd_kind.as_slice()[k] == model.O_VALUE then m.opnd_id.as_slice()[k] else NONE;
+}
+
+// Every value operand of block k in reading order: its instructions' operands, the operand its
+// terminator tests or returns, then its targets' arguments, appended to `out`.
+pub fn block_uses(m: &model.Module, bd: &Body, k: usize, out: &mut vec.Vec<u32>) {
+    let (il, ih) = bd.insts(m, k);
+    for i in il..ih {
+        let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+        for o in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
+            let v = value_of(m, o);
+            if v != NONE { out.push(v); }
+        }
+    }
+    let top = m.blk_topnd.as_slice()[bd.blo + k];
+    if top != NONE {
+        let v = value_of(m, top as usize);
+        if v != NONE { out.push(v); }
+    }
+    let (tl, th) = bd.targets(m, k);
+    for t in tl..th {
+        let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+        for o in ol..ol + m.tgt_opnd_n.as_slice()[t] as usize {
+            let v = value_of(m, o);
+            if v != NONE { out.push(v); }
+        }
+    }
+}
+
+pub struct Edges {
+    pub nb: usize,
+    pub reach: vec.Vec<bool>,
+    pub succ_off: vec.Vec<u32>,
+    pub succ: vec.Vec<u32>,
+    pub pred_off: vec.Vec<u32>,
+    pub pred: vec.Vec<u32>,
+}
+
+// The natural loops: header k is `hdr[k]`, its blocks are row k of `blocks` (the header first).
+pub struct Loops {
+    pub hdr: vec.Vec<u32>,
+    pub blocks: ragged.Ragged<u32>,
+}
+
+pub fn edges(m: &model.Module, f: usize) -> Edges {
+    let bd = body(m, f);
+    let nb = bd.nb;
+    let reach = canon.reached(m, bd.blo, nb);
+    let mut succ_off = vec.Vec::<u32>.with_capacity(nb + 1);
+    let mut succ = vec.Vec::<u32>.new();
+    let mut at = col.filled(nb + 1, 0u32);
+    for b in 0..nb {
+        succ_off.push(col.ids(succ.len()));
+        if !reach.as_slice()[b] { continue; }
+        let (tl, th) = bd.targets(m, b);
+        for t in tl..th {
+            let y = m.tgt_blk.as_slice()[t] as usize;
+            if y >= nb { continue; }
+            succ.push(y as% u32);
+            let n = at.as_slice()[y + 1] + 1;
+            at.as_mut_slice()[y + 1] = n;
+        }
+    }
+    succ_off.push(col.ids(succ.len()));
+    for b in 0..nb {
+        let n = at.as_slice()[b + 1] + at.as_slice()[b];
+        at.as_mut_slice()[b + 1] = n;
+    }
+    let mut pred_off = vec.Vec::<u32>.with_capacity(nb + 1);
+    pred_off.extend_from_slice(at.as_slice());
+    let mut pred = col.filled(succ.len(), 0u32);
+    for b in 0..nb {
+        for e in succ_off.as_slice()[b] as usize..succ_off.as_slice()[b + 1] as usize {
+            let y = succ.as_slice()[e] as usize;
+            let a = at.as_slice()[y] as usize;
+            pred.as_mut_slice()[a] = b as% u32;
+            at.as_mut_slice()[y] = a as% u32 + 1;
+        }
+    }
+    return Edges.{ nb: nb, reach: reach, succ_off: succ_off, succ: succ, pred_off: pred_off, pred: pred };
+}
+
+// The depth-first search from b0 over the successor rows `off`/`succ`, successors in row order:
+// its postorder into `post`; each edge into a block still on the search's stack into
+// `back_from` / `back_to`, in the order the search meets them.
+fn search(off: &[u32], succ: &[u32], nb: usize, post: &mut vec.Vec<u32>, back_from: &mut vec.Vec<u32>, back_to: &mut vec.Vec<u32>) {
+    if nb == 0 { return; }
+    // per block: 0 unseen, 1 on the stack, 2 done
+    let mut state = col.filled(nb, 0u8);
+    let mut sv = vec.Vec::<u32>.new();
+    let mut se = vec.Vec::<u32>.new();
+    state.as_mut_slice()[0] = 1;
+    sv.push(0);
+    se.push(off[0]);
+    while sv.len() > 0 {
+        let top = sv.len() - 1;
+        let x = sv.as_slice()[top] as usize;
+        let e = se.as_slice()[top];
+        if e < off[x + 1] {
+            se.as_mut_slice()[top] = e + 1;
+            let y = succ[e as usize];
+            let st = state.as_slice()[y as usize];
+            if st == 0 {
+                state.as_mut_slice()[y as usize] = 1;
+                sv.push(y);
+                se.push(off[y as usize]);
+            } else if st == 1 {
+                back_from.push(x as% u32);
+                back_to.push(y);
+            }
+            continue;
+        }
+        state.as_mut_slice()[x] = 2;
+        post.push(x as% u32);
+        sv.truncate(top);
+        se.truncate(top);
+    }
+}
+
+impl Edges {
+    pub fn succs(&self, b: usize) -> &[u32] from self {
+        return &self.succ.as_slice()[self.succ_off.as_slice()[b] as usize..self.succ_off.as_slice()[b + 1] as usize];
+    }
+
+    pub fn preds(&self, b: usize) -> &[u32] from self {
+        return &self.pred.as_slice()[self.pred_off.as_slice()[b] as usize..self.pred_off.as_slice()[b + 1] as usize];
+    }
+
+    fn back_edges(&self) -> (vec.Vec<u32>, vec.Vec<u32>) {
+        let mut post = vec.Vec::<u32>.new();
+        let mut latch = vec.Vec::<u32>.new();
+        let mut to = vec.Vec::<u32>.new();
+        search(self.succ_off.as_slice(), self.succ.as_slice(), self.nb, &mut post, &mut latch, &mut to);
+        return (latch, to);
+    }
+
+    pub fn loop_depths(&self) -> vec.Vec<u8> {
+        let nb = self.nb;
+        let mut depth = col.filled(nb, 0u8);
+        let (latch, to) = self.back_edges();
+        let mut mark = col.filled(nb, NONE);
+        let mut work = vec.Vec::<u32>.new();
+        for li in 0..latch.len() {
+            let l = li as% u32;
+            let h = to.as_slice()[li] as usize;
+            mark.as_mut_slice()[h] = l;
+            let n = depth.as_slice()[h] +| 1;
+            depth.as_mut_slice()[h] = n;
+            work.clear();
+            work.push(latch.as_slice()[li]);
+            while work.len() > 0 {
+                let top = work.len() - 1;
+                let x = work.as_slice()[top] as usize;
+                work.truncate(top);
+                if mark.as_slice()[x] == l { continue; }
+                mark.as_mut_slice()[x] = l;
+                let n = depth.as_slice()[x] +| 1;
+                depth.as_mut_slice()[x] = n;
+                work.extend_from_slice(self.preds(x));
+            }
+        }
+        return depth;
+    }
+
+    pub fn natural_loops(&self) -> Loops {
+        let nb = self.nb;
+        let mut out = Loops.{ hdr: vec.Vec::<u32>.new(), blocks: ragged.Ragged::<u32>.new() };
+        let (latch, to) = self.back_edges();
+        // by (header, latch); equal pairs are one loop twice, so their order does not matter
+        let mut keys = vec.Vec::<u64>.with_capacity(latch.len());
+        for k in 0..latch.len() {
+            keys.push(((to.as_slice()[k] as u64) << 32) | latch.as_slice()[k] as u64);
+        }
+        let perm = sort.sort_perm(keys.as_slice());
+        let mut mark = col.filled(nb, NONE);
+        let mut work = vec.Vec::<u32>.new();
+        for j in 0..perm.len() {
+            let k = perm.as_slice()[j] as usize;
+            let header = to.as_slice()[k];
+            let n = out.hdr.len();
+            if n == 0 || out.hdr.as_slice()[n - 1] != header {
+                if n > 0 { out.blocks.end_row(); }
+                mark.as_mut_slice()[header as usize] = header;
+                out.hdr.push(header);
+                out.blocks.push(header);
+            }
+            work.clear();
+            work.push(latch.as_slice()[k]);
+            while work.len() > 0 {
+                let top = work.len() - 1;
+                let x = work.as_slice()[top] as usize;
+                work.truncate(top);
+                if mark.as_slice()[x] == header { continue; }
+                mark.as_mut_slice()[x] = header;
+                out.blocks.push(x as% u32);
+                work.extend_from_slice(self.preds(x));
+            }
+        }
+        if out.hdr.len() > 0 { out.blocks.end_row(); }
+        return out;
+    }
+}
+
+// The emission order of a release build: every reachable block, the entry first, a definition
+// before the blocks it dominates.
+pub fn order(m: &model.Module, f: usize) -> vec.Vec<u32> {
+    let g = edges(m, f);
+    let nb = g.nb;
+    if nb == 0 { return vec.Vec::<u32>.new(); }
+    let depth = g.loop_depths();
+    // each block's successors by depth, equal depths in edge order: one stable sort of all edges
+    // by (source block, depth of the target)
+    let mut keys = vec.Vec::<u64>.with_capacity(g.succ.len());
+    for b in 0..nb {
+        for e in g.succ_off.as_slice()[b] as usize..g.succ_off.as_slice()[b + 1] as usize {
+            keys.push(((b as u64) << 8) | depth.as_slice()[g.succ.as_slice()[e] as usize] as u64);
+        }
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut sorted = vec.Vec::<u32>.with_capacity(perm.len());
+    for j in 0..perm.len() {
+        sorted.push(g.succ.as_slice()[perm.as_slice()[j] as usize]);
+    }
+    let mut post = vec.Vec::<u32>.with_capacity(nb);
+    let mut latch = vec.Vec::<u32>.new();
+    let mut to = vec.Vec::<u32>.new();
+    search(g.succ_off.as_slice(), sorted.as_slice(), nb, &mut post, &mut latch, &mut to);
+    let mut rpo = vec.Vec::<u32>.with_capacity(post.len());
+    let mut k = post.len();
+    while k > 0 {
+        k = k - 1;
+        rpo.push(post.as_slice()[k]);
+    }
+    return cold_last(m, f, rpo.as_slice());
+}
+
+// Per block: cold. `rpo`: the reachable blocks in reverse postorder.
+pub fn cold_blocks(m: &model.Module, f: usize, rpo: &[u32]) -> vec.Vec<bool> {
+    let bd = body(m, f);
+    let nb = bd.nb;
+    let mut cold = col.filled(nb, false);
+    // Successors come first in reverse `rpo`, except along back edges: repeat until stable. A
+    // block found cold counts at once for the blocks after it in the same round.
+    loop {
+        let mut changed = false;
+        let mut k = rpo.len();
+        while k > 0 {
+            k = k - 1;
+            let bi = rpo[k] as usize;
+            if bi >= nb || cold.as_slice()[bi] { continue; }
+            let kind = m.blk_tkind.as_slice()[bd.blo + bi];
+            let mut c = false;
+            if kind == model.TM_UNREACHABLE {
+                c = true;
+            } else if kind != model.TM_RET {
+                // every target cold, and at least one
+                let (tl, th) = bd.targets(m, bi);
+                c = th > tl;
+                for t in tl..th {
+                    let y = m.tgt_blk.as_slice()[t] as usize;
+                    if y >= nb || !cold.as_slice()[y] {
+                        c = false;
+                        break;
+                    }
+                }
+            }
+            if c {
+                cold.as_mut_slice()[bi] = true;
+                changed = true;
+            }
+        }
+        if !changed { return cold; }
+    }
+}
+
+// The emission order: `rpo` with the cold blocks moved to the end (both parts keep their order;
+// the entry stays first).
+pub fn cold_last(m: &model.Module, f: usize, rpo: &[u32]) -> vec.Vec<u32> {
+    let cold = cold_blocks(m, f, rpo);
+    let nb = cold.len();
+    let mut hot = vec.Vec::<u32>.with_capacity(rpo.len());
+    let mut late = vec.Vec::<u32>.new();
+    for k in 0..rpo.len() {
+        let bi = rpo[k] as usize;
+        if bi != 0 && bi < nb && cold.as_slice()[bi] {
+            late.push(rpo[k]);
+        } else {
+            hot.push(rpo[k]);
+        }
+    }
+    hot.extend_from_slice(late.as_slice());
+    return hot;
+}
+
+// Per value: read in a block other than the one defining it (a value no block defines counts as
+// read elsewhere wherever it is read).
+fn used_outside_def(m: &model.Module, bd: &Body) -> vec.Vec<bool> {
+    let nv = bd.nv;
+    let mut def = col.filled(nv, NONE);
+    for b in 0..bd.nb {
+        let (p0, pn) = bd.params(m, b);
+        for v in p0..p0 + pn {
+            if (v as usize) < nv { def.as_mut_slice()[v as usize] = b as% u32; }
+        }
+        let (il, ih) = bd.insts(m, b);
+        for i in il..ih {
+            let r = m.ins_res.as_slice()[i];
+            if r != NONE && (r as usize) < nv { def.as_mut_slice()[r as usize] = b as% u32; }
+        }
+    }
+    let mut out = col.filled(nv, false);
+    let mut uses = vec.Vec::<u32>.new();
+    for b in 0..bd.nb {
+        uses.clear();
+        block_uses(m, bd, b, &mut uses);
+        for j in 0..uses.len() {
+            let v = uses.as_slice()[j] as usize;
+            if v < nv && def.as_slice()[v] as usize != b { out.as_mut_slice()[v] = true; }
+        }
+    }
+    return out;
+}
+
+// `order` with every loop whose header tests rotated (head comment); `in_register`: per value,
+// whether the backend keeps it in a register for its whole life.
+pub fn rotated_order(m: &model.Module, f: usize, in_register: &[bool]) -> vec.Vec<u32> {
+    let mut ord = order(m, f);
+    let g = edges(m, f);
+    let loops = g.natural_loops();
+    if loops.hdr.len() == 0 { return ord; }
+    let bd = body(m, f);
+    let nb = bd.nb;
+    let mut pos = col.filled(nb, NONE);
+    for k in 0..ord.len() {
+        pos.as_mut_slice()[ord.as_slice()[k] as usize] = k as% u32;
+    }
+    // `stamp[x] == k + 1`: block x is in loop k
+    let mut stamp = col.filled(nb, 0u32);
+    let mut outside = vec.Vec::<bool>.new();
+    let mut have_outside = false;
+    for k in 0..loops.hdr.len() {
+        let id = k as% u32 + 1;
+        let row = loops.blocks.row(k);
+        for j in 0..row.len() {
+            stamp.as_mut_slice()[row[j] as usize] = id;
+        }
+        let h = loops.hdr.as_slice()[k] as usize;
+        if h == 0 { continue; }
+        if m.blk_tkind.as_slice()[bd.blo + h] != model.TM_CBR { continue; }
+        let (tl, _) = bd.targets(m, h);
+        let t = m.tgt_blk.as_slice()[tl] as usize;
+        let e = m.tgt_blk.as_slice()[tl + 1] as usize;
+        let tin = t < nb && stamp.as_slice()[t] == id;
+        let ein = e < nb && stamp.as_slice()[e] == id;
+        if t == h || e == h || tin == ein { continue; }
+        let p = pos.as_slice()[h] as usize;
+        if p >= ord.len() { continue; }
+        let mut end = p + 1;
+        while end < ord.len() && stamp.as_slice()[ord.as_slice()[end] as usize] == id {
+            end = end + 1;
+        }
+        if end == p + 1 { continue; }
+        let last = ord.as_slice()[end - 1] as usize;
+        if m.blk_tkind.as_slice()[bd.blo + last] != model.TM_BR { continue; }
+        let (ll, _) = bd.targets(m, last);
+        if m.tgt_blk.as_slice()[ll] as usize != h { continue; }
+        let mut with_params = false;
+        for q in p + 1..end {
+            let (_, pn) = bd.params(m, ord.as_slice()[q] as usize);
+            if pn > 0 { with_params = true; }
+        }
+        if with_params { continue; }
+        if !have_outside {
+            outside = used_outside_def(m, &bd);
+            have_outside = true;
+        }
+        // a value the header defines, read in another block, without a register for its life
+        let mut held = true;
+        let (p0, pn) = bd.params(m, h);
+        for v in p0..p0 + pn {
+            if !kept(outside.as_slice(), in_register, v) { held = false; }
+        }
+        let (il, ih) = bd.insts(m, h);
+        for i in il..ih {
+            let r = m.ins_res.as_slice()[i];
+            if r != NONE && !kept(outside.as_slice(), in_register, r) { held = false; }
+        }
+        if !held { continue; }
+        let s = ord.as_mut_slice();
+        let first = s[p];
+        for q in p..end - 1 {
+            s[q] = s[q + 1];
+        }
+        s[end - 1] = first;
+        for q in p..end {
+            pos.as_mut_slice()[s[q] as usize] = q as% u32;
+        }
+    }
+    return ord;
+}
+
+// Whether value v may come after the uses a rotation puts before it: read only in its own block,
+// or kept in a register.
+fn kept(outside: &[bool], in_register: &[bool], v: u32) -> bool {
+    let i = v as usize;
+    if i >= outside.len() || !outside[i] { return true; }
+    return i < in_register.len() && in_register[i];
+}

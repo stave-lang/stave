@@ -1,8 +1,269 @@
-// `betool plan`: the entry of the verb.
+// `betool plan TEXT DUMP`: the release plan of every fn of the IR text TEXT, computed by `be` from
+// the body and the input lines of DUMP (the format: tools/ci-step/be-gate/plan.sh). DUMP holds
+// `plan 1`, then per fn with a body, in FuncId order, its `fn` line and its `in` lines, then
+// `end`; an `out` line is refused, so no output can come from the dump. Prints `plan 1`, per fn
+// its `fn` line (number and path from TEXT) and its `out` lines, then `end`. Exit 0 printed; 1
+// TEXT or DUMP refused (`FILE:LINE: error: MSG`); 2 usage, or a file that cannot be read.
+import be.blocks;
+import be.inplace;
+import be.regalloc;
+import ir.bytes;
+import ir.load;
+import ir.model;
 import std.io;
+import std.mem;
 import std.string;
+import std.vec;
+
+const NONE: u32 = blocks.NONE;
+const OUT_LINE: &str = "an `out` line: the input of the plan holds no output";
+
+// The dump's lines, read in order: the current one is src[lo..hi]; `no` counts from 1.
+struct Cursor {
+    lo: usize,
+    hi: usize,
+    next: usize,
+    no: u32,
+}
+
+// Moves to the next line; false at the end of src.
+fn advance(c: &mut Cursor, src: &[u8]) -> bool {
+    if c.next >= src.len() { return false; }
+    c.lo = c.next;
+    let mut e = c.lo;
+    while e < src.len() && src[e] != 10 {
+        e = e + 1;
+    }
+    c.hi = e;
+    c.next = e + 1;
+    c.no = c.no + 1;
+    return true;
+}
+
+// The fields of src[lo..hi], split at single spaces, as (start, end) pairs appended to `f`.
+fn fields(src: &[u8], lo: usize, hi: usize, f: &mut vec.Vec<usize>) {
+    f.clear();
+    let mut s = lo;
+    for i in lo..hi + 1 {
+        if i == hi || src[i] == 32 {
+            f.push(s);
+            f.push(i);
+            s = i + 1;
+        }
+    }
+}
+
+// Field k of a split line equals the bytes of w.
+fn field_is(src: &[u8], f: &[usize], k: usize, w: &str) -> bool {
+    if 2 * k + 1 >= f.len() { return false; }
+    return src[f[2 * k]..f[2 * k + 1]].eq(mem.str_bytes(w));
+}
+
+// A decimal number without a sign or a leading zero, below 2^32: (ok, value).
+fn number(b: &[u8]) -> (bool, u32) {
+    if b.len() == 0 || b.len() > 10 || (b.len() > 1 && b[0] == 48) { return (false, 0); }
+    let mut v: u64 = 0;
+    for i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { return (false, 0); }
+        v = v * 10 + (b[i] - 48) as u64;
+    }
+    if v > 0xffff_ffff { return (false, 0); }
+    return (true, v as% u32);
+}
+
+// The digits of a column of n entries (`-` for none), each at most `top`, appended to `out`.
+fn column(b: &[u8], n: usize, top: u8, out: &mut vec.Vec<u8>) -> bool {
+    if n == 0 { return b.eq(mem.str_bytes("-")); }
+    if b.len() != n { return false; }
+    for i in 0..n {
+        if b[i] < 48 || b[i] > 48 + top { return false; }
+        out.push(b[i] - 48);
+    }
+    return true;
+}
+
+fn refuse(path: &string.String, line: u32, msg: &str) -> i32 {
+    let mut v = vec.Vec::<u8>.new();
+    v.extend_from_slice(path.as_bytes());
+    v.push(58);
+    bytes.push_u32(&mut v, line);
+    bytes.push_str(&mut v, ": error: ");
+    bytes.push_str(&mut v, msg);
+    v.push(10);
+    let _ = io.write_all(2, v.as_slice());
+    return 1;
+}
+
+fn push_list(o: &mut vec.Vec<u8>, what: &str, xs: &[u32]) {
+    bytes.push_str(o, what);
+    for k in 0..xs.len() {
+        o.push(32);
+        bytes.push_u32(o, xs[k]);
+    }
+    o.push(10);
+}
+
+fn push_assign(o: &mut vec.Vec<u8>, k: usize, name: &str, a: &regalloc.Assignment) {
+    bytes.push_str(o, "out assign ");
+    bytes.push_u64(o, k as u64);
+    o.push(32);
+    bytes.push_str(o, name);
+    o.push(32);
+    bytes.push_u32(o, a.int_used);
+    o.push(32);
+    bytes.push_u32(o, a.float_used);
+    for v in 0..a.reg.len() {
+        let r = a.reg.as_slice()[v];
+        if r == regalloc.NO_REG { continue; }
+        o.push(32);
+        bytes.push_u64(o, v as u64);
+        o.push(58);
+        bytes.push_u32(o, r as u32);
+        o.push(58);
+        bytes.push_u32(o, a.first.as_slice()[v]);
+        o.push(58);
+        bytes.push_u32(o, a.last.as_slice()[v]);
+    }
+    o.push(10);
+}
+
+// The `out` lines of fn f from its input columns: `reg` per value, `clobber` per instruction,
+// and per pass its pools and the class column (`class[k * nv..]`).
+fn plan_fn(m: &model.Module, f: usize, reg: &[bool], clobber: &[bool], pools: &[regalloc.Pools], class: &[u8], o: &mut vec.Vec<u8>) {
+    let nv = m.fn_val_n.as_slice()[f] as usize;
+    bytes.push_str(o, "fn ");
+    bytes.push_u64(o, f as u64);
+    o.push(32);
+    o.extend_from_slice(m.fn_path.row(f));
+    o.push(10);
+    bytes.push_str(o, "out inplace");
+    let ip = inplace.in_place_loads(m, f);
+    for v in 0..ip.len() {
+        let s = ip.as_slice()[v];
+        if s == NONE { continue; }
+        o.push(32);
+        bytes.push_u64(o, v as u64);
+        o.push(58);
+        bytes.push_u32(o, s);
+    }
+    o.push(10);
+    let ord = blocks.order(m, f);
+    let rot = blocks.rotated_order(m, f, reg);
+    push_list(o, "out order", ord.as_slice());
+    push_list(o, "out rotated", rot.as_slice());
+    for k in 0..pools.len() {
+        let c = &class[k * nv..(k + 1) * nv];
+        let a = regalloc.assign(m, f, ord.as_slice(), c, clobber, pools[k]);
+        push_assign(o, k, "order", &a);
+        let b = regalloc.assign(m, f, rot.as_slice(), c, clobber, pools[k]);
+        push_assign(o, k, "rotated", &b);
+    }
+}
 
 pub fn run(args: &[string.String]) -> i32 {
-    io.eprint("betool: plan is not built\n");
-    return 2;
+    if args.len() != 4 {
+        io.eprint("betool: usage: betool plan TEXT DUMP\n");
+        return 2;
+    }
+    let mut text = vec.Vec::<u8>.new();
+    let mut src = vec.Vec::<u8>.new();
+    for k in 2usize..4 {
+        match io.read_file(args[k].as_str()) {
+            Result.Ok(b) => {
+                if k == 2 { text = b; } else { src = b; }
+            }
+            Result.Err(e) => {
+                let p = &args[k];
+                io.eprint(f"betool: cannot read {p}: {e}\n");
+                return 2;
+            }
+        }
+    }
+    let ld = load.load(text.as_slice());
+    if !ld.ok() {
+        let r = ld.errs.render(args[2].as_bytes());
+        let _ = io.write_all(2, r.as_slice());
+        return 1;
+    }
+    let m = &ld.m;
+    let dump = &args[3];
+    let s = src.as_slice();
+    let mut c = Cursor.{ lo: 0, hi: 0, next: 0, no: 0 };
+    let mut fl = vec.Vec::<usize>.new();
+    let mut o = vec.Vec::<u8>.new();
+    if !advance(&mut c, s) || !s[c.lo..c.hi].eq(mem.str_bytes("plan 1")) { return refuse(dump, c.no, "expected `plan 1`"); }
+    bytes.push_str(&mut o, "plan 1\n");
+    let mut more = advance(&mut c, s);
+    let mut reg = vec.Vec::<bool>.new();
+    let mut clobber = vec.Vec::<bool>.new();
+    let mut pools = vec.Vec::<regalloc.Pools>.new();
+    let mut class = vec.Vec::<u8>.new();
+    let mut digits = vec.Vec::<u8>.new();
+    for f in 0..m.fn_flags.len() {
+        if m.fn_flags.as_slice()[f] & model.F_BODY == 0 { continue; }
+        if !more { return refuse(dump, c.no + 1, "the dump ends before a fn with a body"); }
+        fields(s, c.lo, c.hi, &mut fl);
+        if field_is(s, fl.as_slice(), 0, "out") { return refuse(dump, c.no, OUT_LINE); }
+        let (ok, n) = if fl.len() >= 4 && field_is(s, fl.as_slice(), 0, "fn") then number(&s[fl.as_slice()[2]..fl.as_slice()[3]]) else (false, 0u32);
+        if !ok || n as usize != f { return refuse(dump, c.no, "expected the `fn` line of the next fn with a body"); }
+        let bd = blocks.body(m, f);
+        let nv = bd.nv;
+        if !bd.contiguous(m) { return refuse(dump, c.no, "the body's instructions are not in block order"); }
+        // in size V I B
+        more = advance(&mut c, s);
+        fields(s, c.lo, c.hi, &mut fl);
+        if !more || fl.len() != 10 || !field_is(s, fl.as_slice(), 0, "in") || !field_is(s, fl.as_slice(), 1, "size") { return refuse(dump, c.no, "expected `in size V I B`"); }
+        let (a1, v1) = number(&s[fl.as_slice()[4]..fl.as_slice()[5]]);
+        let (a2, v2) = number(&s[fl.as_slice()[6]..fl.as_slice()[7]]);
+        let (a3, v3) = number(&s[fl.as_slice()[8]..fl.as_slice()[9]]);
+        if !a1 || !a2 || !a3 || v1 as usize != nv || v2 as usize != bd.ni || v3 as usize != bd.nb { return refuse(dump, c.no, "the size differs from the body's"); }
+        // in reg BITS, in clobber BITS
+        more = advance(&mut c, s);
+        fields(s, c.lo, c.hi, &mut fl);
+        digits.clear();
+        if !more || fl.len() != 6 || !field_is(s, fl.as_slice(), 0, "in") || !field_is(s, fl.as_slice(), 1, "reg") || !column(&s[fl.as_slice()[4]..fl.as_slice()[5]], nv, 1, &mut digits) { return refuse(dump, c.no, "expected `in reg` and a bit per value"); }
+        reg.clear();
+        for i in 0..digits.len() {
+            reg.push(digits.as_slice()[i] == 1);
+        }
+        more = advance(&mut c, s);
+        fields(s, c.lo, c.hi, &mut fl);
+        digits.clear();
+        if !more || fl.len() != 6 || !field_is(s, fl.as_slice(), 0, "in") || !field_is(s, fl.as_slice(), 1, "clobber") || !column(&s[fl.as_slice()[4]..fl.as_slice()[5]], bd.ni, 1, &mut digits) { return refuse(dump, c.no, "expected `in clobber` and a bit per instruction"); }
+        clobber.clear();
+        for i in 0..digits.len() {
+            clobber.push(digits.as_slice()[i] == 1);
+        }
+        // in assign IS IX FS FX VS CLASSES, one or more
+        pools.clear();
+        class.clear();
+        more = advance(&mut c, s);
+        while more {
+            fields(s, c.lo, c.hi, &mut fl);
+            if !field_is(s, fl.as_slice(), 0, "in") || !field_is(s, fl.as_slice(), 1, "assign") { break; }
+            if fl.len() != 16 { return refuse(dump, c.no, "expected `in assign` with five pool sizes and a class per value"); }
+            let mut p = [0u8; 5];
+            for j in 0usize..5 {
+                let (ok, n) = number(&s[fl.as_slice()[4 + 2 * j]..fl.as_slice()[5 + 2 * j]]);
+                if !ok || n > 255 { return refuse(dump, c.no, "a pool size is not a number below 256"); }
+                p[j] = n as% u8;
+            }
+            pools.push(regalloc.Pools.{ int_saved: p[0], int_scratch: p[1], float_saved: p[2], float_scratch: p[3], vec_saved: p[4] });
+            if !column(&s[fl.as_slice()[14]..fl.as_slice()[15]], nv, 9, &mut class) { return refuse(dump, c.no, "expected a class digit per value"); }
+            more = advance(&mut c, s);
+        }
+        if pools.len() == 0 { return refuse(dump, c.no, "expected `in assign`"); }
+        plan_fn(m, f, reg.as_slice(), clobber.as_slice(), pools.as_slice(), class.as_slice(), &mut o);
+    }
+    if !more || !s[c.lo..c.hi].eq(mem.str_bytes("end")) {
+        fields(s, c.lo, c.hi, &mut fl);
+        if more && field_is(s, fl.as_slice(), 0, "out") { return refuse(dump, c.no, OUT_LINE); }
+        return refuse(dump, c.no, "expected `end` after the last fn with a body");
+    }
+    if advance(&mut c, s) { return refuse(dump, c.no, "a line after `end`"); }
+    bytes.push_str(&mut o, "end\n");
+    match io.write_all(1, o.as_slice()) {
+        Result.Ok(_) => { return 0; }
+        Result.Err(_) => { return 2; }
+    }
 }
