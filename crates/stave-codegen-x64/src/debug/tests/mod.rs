@@ -11,6 +11,7 @@ mod features;
 mod harness;
 mod kmode;
 mod native;
+mod plan_dump;
 mod props;
 mod randgen;
 mod regress;
