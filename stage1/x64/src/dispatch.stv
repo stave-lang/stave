@@ -5,51 +5,12 @@
 // An op whose result is unused and that neither traps nor has another effect emits nothing.
 import cg;
 import inst;
+import opfam;
 import ir.arith;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
 import ir.vtypes;
-
-// What `panic_kind` answers for an op that is no `panic.*`.
-pub const NO_PANIC: u8 = 255;
-
-// The panic kind (`cg.PK_*`) of a `panic.*` op; `NO_PANIC` for any other op.
-pub fn panic_kind(op: u16) -> u8 {
-    if op == tk.IR_T_PANIC_DOT_BOUNDS { return cg.PK_BOUNDS; }
-    if op == tk.IR_T_PANIC_DOT_OVERFLOW { return cg.PK_OVERFLOW; }
-    if op == tk.IR_T_PANIC_DOT_DIV_BY_ZERO { return cg.PK_DIV_BY_ZERO; }
-    if op == tk.IR_T_PANIC_DOT_ASSERT { return cg.PK_ASSERT; }
-    if op == tk.IR_T_PANIC_DOT_OUT_OF_MEMORY { return cg.PK_OUT_OF_MEMORY; }
-    if op == tk.IR_T_PANIC_DOT_STACK_OVERFLOW { return cg.PK_STACK_OVERFLOW; }
-    if op == tk.IR_T_PANIC_DOT_UNWRAP { return cg.PK_UNWRAP; }
-    if op == tk.IR_T_PANIC_DOT_UNSUPPORTED_CPU { return cg.PK_UNSUPPORTED_CPU; }
-    if op == tk.IR_T_PANIC_DOT_DEADLOCK { return cg.PK_DEADLOCK; }
-    if op == tk.IR_T_PANIC_DOT_CONTRACT { return cg.PK_CONTRACT; }
-    return NO_PANIC;
-}
-
-// A scalar cast op.
-pub fn is_cast(op: u16) -> bool {
-    return op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_SAT || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_TRY;
-}
-
-// A `mem.prefetch_*` op.
-pub fn is_prefetch(op: u16) -> bool {
-    if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA { return true; }
-    return op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA;
-}
-
-// A vector cast op.
-pub fn is_vec_cast(op: u16) -> bool {
-    return op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND || op == tk.IR_T_VEC_DOT_CAST_DOT_TRY;
-}
-
-// A `vec.*` or `mask.*` op: the generated terminal ids are in spelling order, so each family is
-// one range of them.
-pub fn is_vec(op: u16) -> bool {
-    return (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR) || (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR);
-}
 
 fn is_compare(op: u16) -> bool {
     return op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE;
@@ -69,7 +30,7 @@ fn is_wrap_sat(op: u16) -> bool {
 fn is_pure(op: u16, float: bool, fixed: bool) -> bool {
     if is_arith(op) { return float; }
     if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET { return fixed; }
-    if is_wrap_sat(op) || is_compare(op) || is_cast(op) { return true; }
+    if is_wrap_sat(op) || is_compare(op) || opfam.is_cast(op) { return true; }
     if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
     if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_MUL_DOT_WIDE || op == tk.IR_T_KW_SELECT { return true; }
     if op == tk.IR_T_KW_MAKE || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ENUM_DOT_TAG || op == tk.IR_T_ENUM_DOT_GET || op == tk.IR_T_KW_SLOT { return true; }
@@ -127,7 +88,7 @@ impl cg.Cg {
         let a = self.args(i);
         let res = self.ins_res(i);
         let ty = self.ins_ty(i);
-        if is_vec(op) { return self.vec_op(op, a, ty, res); }
+        if opfam.is_vec(op) { return self.vec_op(op, a, ty, res); }
         if res != cg.NONE && !self.is_used(res) {
             let mut float = false;
             if ty != cg.NONE {
@@ -175,7 +136,7 @@ impl cg.Cg {
         if op == tk.IR_T_MUL_DOT_WIDE { return self.mul_wide(self.arg(a, 0)?, self.arg(a, 1)?, self.need_ty(i)?, self.need_res(i)?); }
         if is_compare(op) { return self.compare(op, self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
         if op == tk.IR_T_KW_SELECT { return self.select(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, self.need_ty(i)?, self.need_res(i)?); }
-        if is_cast(op) { return self.cast(op, self.arg(a, 0)?, self.need_ty(i)?, self.need_res(i)?); }
+        if opfam.is_cast(op) { return self.cast(op, self.arg(a, 0)?, self.need_ty(i)?, self.need_res(i)?); }
         if op == tk.IR_T_KW_MAKE { return self.make(a, self.need_ty(i)?, self.need_res(i)?); }
         if op == tk.IR_T_KW_GET { return self.get(self.arg(a, 0)?, self.arg(a, 1)?, self.need_ty(i)?, self.need_res(i)?); }
         if op == tk.IR_T_KW_SET { return self.set(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, self.need_ty(i)?, self.need_res(i)?); }
@@ -192,15 +153,15 @@ impl cg.Cg {
         if op == tk.IR_T_SLICE_DOT_LEN { return self.op_slice_part(true, self.arg(a, 0)?, self.need_res(i)?); }
         if op == tk.IR_T_SLICE_DOT_PTR { return self.op_slice_part(false, self.arg(a, 0)?, self.need_res(i)?); }
         if op == tk.IR_T_CHECK_DOT_BOUNDS { return self.bounds(self.arg(a, 0)?, self.arg(a, 1)?); }
-        if is_prefetch(op) { return self.prefetch(op, self.arg(a, 0)?, self.arg(a, 1)?); }
+        if opfam.is_prefetch(op) { return self.prefetch(op, self.arg(a, 0)?, self.arg(a, 1)?); }
         if op == tk.IR_T_MEM_DOT_STORE_STREAM { return self.op_store_stream(self.arg(a, 0)?, self.arg(a, 1)?); }
         if op == tk.IR_T_MEM_DOT_FENCE_STREAM { return self.op_fence_stream(); }
         if op == tk.IR_T_KW_CALL { return self.inst_call(a, res); }
         if op == tk.IR_T_CALL_DOT_IND { return self.inst_call_ind(a, res); }
         if op == tk.IR_T_FN_DOT_MAKE { return self.op_fn_make(self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
         if op == tk.IR_T_INTR { return self.intrinsic(i); }
-        let pk = panic_kind(op);
-        if pk != NO_PANIC { return self.trap_now(pk); }
+        let pk = opfam.panic_kind(op);
+        if pk != opfam.NO_PANIC { return self.trap_now(pk); }
         return Result.Err(cg.bad("not an instruction op"));
     }
 
@@ -330,7 +291,7 @@ impl cg.Cg {
         }
         if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP { return self.v_shift(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_SCAN_ADD || op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP { return self.v_scan(self.arg(a, 0)?, rt, rv); }
-        if is_vec_cast(op) { return self.v_cast(op, self.arg(a, 0)?, rt, rv); }
+        if opfam.is_vec_cast(op) { return self.v_cast(op, self.arg(a, 0)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_BITCAST || op == tk.IR_T_MASK_DOT_TO_VEC { return self.v_copy(self.arg(a, 0)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_SPLIT { return self.v_split(self.arg(a, 0)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_JOIN { return self.v_join(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
