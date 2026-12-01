@@ -262,3 +262,30 @@ test fn mask_step_limit_with_tags() {
     debug.assert(w.steps(&l, &ld.m, 2, 4, &mut out) && out.len() == 4 && out[2].off == 32 && out[3].off == 48, "two enums");
     debug.assert(!w.steps(&l, &ld.m, 2, 3, &mut out), "two enums past the limit");
 }
+
+// A type without a layout has no size, whatever its error.
+test fn no_size_without_layout() {
+    let ld = loaded(X64, &["decl d0 struct a.S", "type t0 str", "type t1 adt d0", "type t2 tuple t1 t0", "type t3 int u 8"]);
+    let l = layout.Layouts.compute(&ld.m);
+    debug.assert(l.err(0) == layout.E_UNSIZED && l.err(1) == layout.E_NO_SHAPE && l.err(2) == layout.E_NO_SHAPE, "the errors");
+    let mut t: u32 = 0;
+    while t < 3 {
+        match l.size_of(t) {
+            Option.Some(_) => { debug.assert(false, "no size"); }
+            Option.None => {}
+        }
+        t = t + 1;
+    }
+    match l.size_of(3) {
+        Option.Some(s) => { debug.assert(s == 1, "size 1"); }
+        Option.None => { debug.assert(false, "a size"); }
+    }
+}
+
+// Two variants carrying masks around one without and before an empty one: each tag step skips
+// only its own variant's steps, and moves with the enum in a holder.
+test fn tag_steps_of_two_variants() {
+    let lines = ["decl d0 enum a.E", "type t0 int u 8", "type t1 mask 32 4", "type t2 adt d0", "type t3 tuple t0 t2", "shape t2 enum | t1 | t0 | t1 t1 |"];
+    let want = ["t0 scalar 1 1 ; masks 0 ; may 0", "t1 bytes 16 16 ; masks 1 L0:t1 ; may 1", "t2 enum 48 16 | 16:t1 | 4:t0 | 16:t1 32:t1 | ; masks 5 ?0=0/1 L16:t1 ?0=2/2 L16:t1 L32:t1 ; may 1", "t3 fields 64 16 0:t0 16:t2 ; masks 5 ?16=0/1 L32:t1 ?16=2/2 L32:t1 L48:t1 ; may 1"];
+    expect(&lines, &want);
+}
