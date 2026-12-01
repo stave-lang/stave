@@ -265,6 +265,9 @@ pub fn emit_at(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[
     }
     let entry = known_sym(m, &kt, "runtime.start.entry", func_sym.as_slice());
     if entry != cg.NONE {
+        // a pending fn named `_start` holds its symbol: stage0 defined the fn's code above
+        let st = img.lookup(mem.str_bytes(stub.START));
+        if st != image.NONE && pending_sym(func_sym.as_slice(), pending.as_slice(), st) { stubs.defined(img, image.DEF_TWICE, st)?; }
         let r = stub.add_start(img, entry);
         let s = if r == image.DEF_UNKNOWN then entry else img.lookup(mem.str_bytes(stub.START));
         stubs.defined(img, r, s)?;
@@ -308,17 +311,36 @@ fn tables(m: &model.Module, baseline: u64, img: &mut image.Image) -> Result<[u32
     }
 }
 
+// Whether symbol s is the symbol of a pending fn (one of `pending`, by `func_syms`).
+fn pending_sym(func_syms: &[u32], pending: &[u32], s: u32) -> bool {
+    for k in 0..pending.len() {
+        if func_syms[pending[k] as usize] == s { return true; }
+    }
+    return false;
+}
+
+impl Emitted {
+    // Whether symbol s is held by a fn left without code: undefined in the image, while stage0
+    // has the fn's code there.
+    pub fn holds_pending(&self, s: u32) -> bool {
+        return pending_sym(self.func_syms.as_slice(), self.pending.as_slice(), s);
+    }
+}
+
 // Defines the PC table, and the empty stack table and the zero reserve table unless the caller
-// defined them: the image's last state before the link.
+// defined them: the image's last state before the link. A pending fn counts as defined, as its
+// code would be: its symbol as the PC table is defined twice, as the stack or reserve table it
+// is kept (the fn's code is the table).
 pub fn finish(img: &mut image.Image, e: &Emitted) -> Result<(), cg.Fault> {
+    if e.holds_pending(e.pc_table) { return stubs.defined(img, image.DEF_TWICE, e.pc_table); }
     stubs.pc_table(img, e.pc_table, e.pc_row_sym.as_slice(), e.pc_row_site.as_slice())?;
-    if img.kind(e.stack_table as usize) == image.S_UNDEF {
+    if img.kind(e.stack_table as usize) == image.S_UNDEF && !e.holds_pending(e.stack_table) {
         let none = [0u32; 0];
         let zero = [0u64; 0];
         let r = stub.define_stack_table(img, e.stack_table, 0, 0, &none, &zero);
         stubs.defined(img, r, e.stack_table)?;
     }
-    if img.kind(e.reserve_table as usize) == image.S_UNDEF {
+    if img.kind(e.reserve_table as usize) == image.S_UNDEF && !e.holds_pending(e.reserve_table) {
         let mut slots = vec.Vec::<u64>.with_capacity(e.reserve_count);
         for k in 0..e.reserve_count {
             slots.push(0);
