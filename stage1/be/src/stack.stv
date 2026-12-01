@@ -38,6 +38,7 @@ import ir.vtypes;
 import prims.col;
 import prims.ragged;
 import prims.sort;
+import std.debug;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -407,8 +408,11 @@ impl Graph {
     }
 }
 
-// The bound's graph of module m (with a stack section; without one every list is empty).
+// The bound's graph of module m, which has a stack section. A module without one has no bound
+// (no reserve slots, the empty tables): built without the call graph, this graph would find
+// cycles and slots stave-driver never has.
 pub fn graph(m: &model.Module) -> Graph {
+    debug.assert(m.has_stack, "the stack bound of a module without a stack section");
     let n = m.node_rec.len();
     let nf = m.fns();
     let ne = m.edge_from.len();
@@ -439,6 +443,7 @@ pub fn graph(m: &model.Module) -> Graph {
         ids.end_row();
     }
     let total = n + pseudo.len();
+    // `edge_key` keeps a node id in bits 33 to 63: every node id is below 2^31
     let _ = col.ids(total * 2);
     let mut fo_start = col.filled(total + 1, 0u32);
     for f in 0..nf {
