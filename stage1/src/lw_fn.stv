@@ -87,17 +87,29 @@ impl lw.Lower {
         let ret = self.inst_sig(x, self.decl, args.as_slice());
         self.args = args;
         if !self.going() { return; }
+        if ret == NONE {
+            self.internal(NONE, "body of a fn without a signature");
+            return;
+        }
         let sig = mem.replace(&mut self.sig, vec.Vec::<u32>.new());
         let clauses = x.st.contract(n) != NONE;
-        if clauses { self.result_slot(x, ret); }
+        if clauses {
+            self.result_slot(x, ret);
+            if !self.going() { return; }
+        }
         self.fresh_fs(sig.as_slice(), ret);
         self.f.mir_body = self.mir_body;
         self.b_new(sig.as_slice());
+        if !self.going() { return; }
         self.make_slots(x, NONE);
+        if !self.going() { return; }
         self.make_flags(x, NONE);
+        if !self.going() { return; }
         self.push_scope(x);
+        if !self.going() { return; }
         let params = consteval.child(x.tree, self.base, n as usize, node_kinds.KIND_PARAMS);
         self.bind_params(x, params);
+        if !self.going() { return; }
         self.phase(top, 1);
         let inputs = params != NONE && x.tree.kids.row(params as usize).len() > 0 && x.ds.flags.as_slice()[self.decl as usize] & decls.F_TEST != 0;
         if clauses || inputs { self.push_entry(n); }
@@ -120,11 +132,13 @@ impl lw.Lower {
             if ks.len() == 0 { continue; }
             let c = (self.base + ks[0] as usize) as% u32;
             let v = self.const_cond(x, c);
+            if !self.going() { return; }
             if v == lw.CC_NOT { continue; }
             self.tk_node.push(c);
             self.tk_val.push(v);
         }
         self.instance_flags(x);
+        if !self.going() { return; }
         let mut keys = mem.replace(&mut self.s_place.keys, vec.Vec::<u64>.new());
         keys.clear();
         let canon = x.fx.canon.as_slice();
@@ -138,7 +152,15 @@ impl lw.Lower {
         for i in 0..order.len() {
             let node = keys.as_slice()[order.as_slice()[i] as usize] as% u32;
             let ty = self.sub(x, x.loc[node as usize]);
+            if !self.going() {
+                self.s_place.keys = keys;
+                return;
+            }
             let drop = self.needs_drop(x, ty);
+            if !self.going() {
+                self.s_place.keys = keys;
+                return;
+            }
             let l = self.add_owner(node, ty, drop, drop, false);
             self.by_node.as_mut_slice()[node as usize - lo] = l;
             if kind[node as usize] != K_PARAM { continue; }
@@ -161,7 +183,10 @@ impl lw.Lower {
             let k = kind[m];
             if k == K_PRIMARY {
                 // an f-string hole is a `&self` call on the place it names
-                if consteval.tk(x.t, tok[m]) == terminals.T_FMT_LIT { self.hole_roots(x, m as% u32, tok[m]); }
+                if consteval.tk(x.t, tok[m]) == terminals.T_FMT_LIT {
+                    self.hole_roots(x, m as% u32, tok[m]);
+                    if !self.going() { return; }
+                }
             } else if k == K_UNARY {
                 let a = consteval.tk(x.t, tok[m]);
                 let ks = x.tree.kids.row(m);
@@ -288,13 +313,15 @@ impl lw.Lower {
     // of m (NONE: none).
     pub fn finish_fn(&mut self, x: &lw.In, m: &mut model.Module) -> u32 {
         self.seal_unreached();
+        if !self.going() { return NONE; }
         if !self.finish(m) {
-            self.internal(NONE, "the body builder was misused");
+            if self.going() { self.internal(NONE, "the body builder was misused"); }
             return NONE;
         }
         if !self.going() || m.fns() == 0 { return NONE; }
         let f = m.fns() - 1;
         self.finalize(m, f);
+        if !self.going() { return NONE; }
         self.place_fences(m, f);
         return f as% u32;
     }

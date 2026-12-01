@@ -454,7 +454,11 @@ impl lw.Lower {
                 break;
             }
             if pk == terminals.T_KW_SELF {
-                if ulo < uhi { root = self.local_of(x, ulo as% u32); }
+                if ulo < uhi {
+                    root = self.local_of(x, ulo as% u32);
+                } else {
+                    root = self.self_local(x);
+                }
                 break;
             }
             // one expression in parentheses stands for itself; a tuple is no place
@@ -470,6 +474,20 @@ impl lw.Lower {
         }
         self.s_place.chains = chains;
         return root;
+    }
+
+    // The `self` parameter's local of the fn being lowered (NONE: the fn has none).
+    // `resolve` checks `self` uses without writing rows to `x.sg.cx.uses`.
+    fn self_local(&self, x: &lw.In) -> u32 {
+        if !self.has_body { return NONE; }
+        let ps = consteval.child(x.tree, self.base, self.g, node_kinds.KIND_PARAMS);
+        if ps == NONE { return NONE; }
+        let ks = x.tree.kids.row(ps as usize);
+        for i in 0..ks.len() {
+            let p = self.base + ks[i] as usize;
+            if consteval.child(x.tree, self.base, p, node_kinds.KIND_SELF_PARAM) != NONE { return self.local_at(p as% u32); }
+        }
+        return NONE;
     }
 
     // The use among rows ulo..uhi of the identifier at token t (NONE: none).

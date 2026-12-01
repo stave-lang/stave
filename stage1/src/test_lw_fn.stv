@@ -1,0 +1,696 @@
+// Unit tests of the fn state of lowering (`lw_fn`, `lw_join`, `lw_place`, `lw_call`) on the
+// real checked front-end tables without other lowering parts filled in yet: frame dispatch,
+// local and closure ownership, slot pointer types, environment bindings and states, constant
+// tracking, joins (`assigned_in`, `edge`, `edge_state`, `merge_states`, closed `br_join`),
+// places (`place_of`, `ty_of`, `operand_of`, `ref_operand`, `peek`, `take`, `read`, `deref`,
+// projections, `local_place`, `place_root`, `chain_root`), job lists (`req_inst` with implied
+// `cpu_init`, `req_glue`, `req_closure`, `string`, `intrinsic`, `site`), call results,
+// rejecting arms, and nested-frame shapes.
+import bkinds;
+import captures;
+import consteval;
+import decls;
+import dump;
+import generated.node_kinds;
+import generated.terminals;
+import kinds;
+import lw;
+import lw_known;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import tc_rows;
+import tc_traits;
+import test_kit;
+import typeck;
+import ir.generated.intrinsic_table;
+import ir.model;
+import ir.types;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+struct Cx {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    mr: mir.Mir,
+    kn: lw_known.Known,
+    base: u64,
+}
+
+fn build_cx(src: &str) -> (Cx, lw.Lower) {
+    let o = test_kit.single(src);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, ord) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, ord.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    return (Cx.{ o: o, sg: sg, tc: tc, st: st, cp: cp, mr: mr, kn: kn, base: base }, lo);
+}
+
+fn mk_in(c: &Cx) -> lw.In from c {
+    return lw.In.{
+        tree: &c.o.tree,
+        t: &c.o.toks,
+        mate: c.o.cut.mate.as_slice(),
+        cut: &c.o.cut,
+        set: &c.o.set,
+        file: c.o.cut.file.as_slice(),
+        fl: &c.o.fl,
+        md: &c.o.md,
+        ds: &c.o.ds,
+        nm: &c.o.nm,
+        sg: &c.sg,
+        nty: c.tc.nty.as_slice(),
+        loc: c.tc.loc.as_slice(),
+        fx: &c.tc.fx,
+        st: &c.st,
+        cp: &c.cp,
+        mr: &c.mr,
+        kn: &c.kn,
+        x86: true,
+        target: 0,
+        base: c.base,
+    };
+}
+
+fn find_fn(c: &Cx, name: &str) -> u32 {
+    let want = mem.str_bytes(name);
+    for d in 0..c.o.ds.decls() {
+        if c.o.ds.kind.as_slice()[d] != decls.DK_FN && c.o.ds.kind.as_slice()[d] != decls.DK_METHOD { continue; }
+        let s = c.o.nm.tab.text(c.o.ds.name.as_slice()[d] as usize);
+        if s.eq(want) { return d as% u32; }
+    }
+    return NONE;
+}
+
+fn start_job(c: &Cx, lo: &mut lw.Lower, name: &str) {
+    let d = find_fn(c, name);
+    debug.assert(d != NONE, "test fn decl exists");
+    let none = vec.Vec::<u32>.new();
+    let j = lo.inst_job(d, none.as_slice(), NONE);
+    let x = mk_in(c);
+    lo.reset_job(&x, j as usize);
+    lo.has_body = true;
+}
+
+// Populates `l_*` and `by_node` from `tc.loc` in token order without calling stubbed facts,
+// for unit tests of `place_root`, `chain_root`, `local_of`, `owner_of`, and `assigned_in`.
+fn seed_locals(c: &Cx, lo: &mut lw.Lower) {
+    let start = lo.lo;
+    let hi = lo.g;
+    let kind = c.o.tree.kind.as_slice();
+    let tok = c.o.tree.tok.as_slice();
+    let canon = c.tc.fx.canon.as_slice();
+    let mut rows = vec.Vec::<u32>.new();
+    for r in start..hi + 1 {
+        let k = kind[r];
+        if k != node_kinds.KIND_PARAM && k != node_kinds.KIND_PATTERN && k != node_kinds.KIND_FIELD_PAT && k != node_kinds.KIND_TAIL_BIND { continue; }
+        let t = c.tc.loc.as_slice()[r];
+        if t == NONE || t == types.ERR || t == tc_rows.UNK || canon[r] != NONE { continue; }
+        let mut at = rows.len();
+        while at > 0 {
+            let pr = rows.as_slice()[at - 1] as usize;
+            if tok[pr] < tok[r] || (tok[pr] == tok[r] && pr < r) { break; }
+            at = at - 1;
+        }
+        rows.push(r as% u32);
+        let rs = rows.as_mut_slice();
+        let mut k2 = rs.len() - 1;
+        while k2 > at {
+            rs[k2] = rs[k2 - 1];
+            k2 = k2 - 1;
+        }
+        rs[at] = r as% u32;
+    }
+    for i in 0..rows.len() {
+        let node = rows.as_slice()[i];
+        let ty = c.tc.loc.as_slice()[node as usize];
+        let l = lo.add_owner(node, ty, false, false, false);
+        lo.by_node.as_mut_slice()[node as usize - start] = l;
+        if kind[node as usize] == node_kinds.KIND_PARAM {
+            let sp = consteval.child(&c.o.tree, lo.base, node as usize, node_kinds.KIND_SELF_PARAM);
+            if sp != NONE { lo.by_node.as_mut_slice()[sp as usize - start] = l; }
+        }
+    }
+    lo.n_locals = lo.owners() as% u32;
+    for r in start..hi + 1 {
+        if canon[r] == NONE { continue; }
+        let l = lo.local_at(canon[r]);
+        if l != NONE { lo.by_node.as_mut_slice()[r - start] = l; }
+    }
+}
+
+test fn fn_frame_rejects_unknown_op_and_drives_phases() {
+    let (c, mut lo) = build_cx("fn f() {}\n");
+    start_job(&c, &mut lo, "f");
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    // unknown op in fn_frame's range answers U_FORM
+    lo.frame(lw.R_FN_BODY, lo.g as% u32);
+    lo.run(&x, &mut m);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "unknown fn op is U_FORM");
+    lo.pop_frame();
+
+    // F_BODY phase 0 reaches setup -> instance_flags stub (U_SCHED)
+    lo.state = lw.S_OK;
+    lo.push_body(lo.g as% u32);
+    lo.run(&x, &mut m);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SCHED, "phase 0 reaches instance_flags");
+    lo.pop_frame();
+
+    // F_BODY phase 1 pushes F_BLOCK for the fn's block
+    lo.state = lw.S_OK;
+    lo.push_body(lo.g as% u32);
+    lo.phase(0, 1);
+    lo.fn_frame(&x, &mut m, 0, lw.F_BODY);
+    debug.assert(lo.frames() == 2 && lo.f_op.as_slice()[1] == lw.F_BLOCK && lo.f_ph.as_slice()[0] == 2, "phase 1 pushes block and advances to 2");
+    lo.pop_frame();
+
+    // F_BODY phase 2 on an open path with unit return and ensures_end pushes F_ENSURES
+    let u = lo.t_unit();
+    let none = vec.Vec::<u32>.new();
+    lo.fresh_fs(none.as_slice(), u);
+    let b0 = lo.f.b.block();
+    lo.f.b.cur = b0;
+    lo.f.ensures_end = 42;
+    lo.fn_frame(&x, &mut m, 0, lw.F_BODY);
+    debug.assert(lo.frames() == 2 && lo.f_op.as_slice()[1] == lw.F_ENSURES && lo.f_n.as_slice()[1] == 42 && lo.f_a.as_slice()[1] == 0, "phase 2 pushes ensures for open unit fn");
+    lo.pop_frame();
+    lo.pop_frame();
+}
+
+test fn owner_of_finds_innermost_closure() {
+    let (c, mut lo) = build_cx("fn f(a: u32) -> u32 {\n    let x = a;\n    let g = fn(b: u32) -> u32 {\n        let h = fn(d: u32) -> u32 { return x + b + d; };\n        return h(b);\n    };\n    return g(a);\n}\n");
+    start_job(&c, &mut lo, "f");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    debug.assert(lo.cl_hi - lo.cl_lo == 2, "two nested closures");
+    let na = lo.l_node.as_slice()[0];
+    let nx = lo.l_node.as_slice()[1];
+    let nb = lo.l_node.as_slice()[3];
+    let nd = lo.l_node.as_slice()[5];
+    debug.assert(lo.owner_of(&x, na) == NONE && lo.owner_of(&x, nx) == NONE, "outer locals owned by fn");
+    let ob = lo.owner_of(&x, nb);
+    let od = lo.owner_of(&x, nd);
+    debug.assert(ob != NONE && od != NONE && ob != od, "nested closure params owned by distinct closures");
+    let sb = c.o.tree.size.as_slice()[c.cp.node.as_slice()[ob as usize] as usize];
+    let sd = c.o.tree.size.as_slice()[c.cp.node.as_slice()[od as usize] as usize];
+    debug.assert(sd < sb, "inner param owned by smaller closure");
+    debug.assert(lo.owner_of(&x, NONE) == NONE, "NONE node owned by fn");
+}
+
+test fn local_of_resolves_uses_and_rejects_non_locals() {
+    let (c, mut lo) = build_cx("fn helper(z: u32) -> u32 {\n    return z;\n}\n\nfn f(a: u32) -> u32 {\n    return helper(a);\n}\n");
+    start_job(&c, &mut lo, "f");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    debug.assert(lo.local_of(&x, NONE) == NONE, "NONE use gives NONE");
+    let mut saw_local: usize = 0;
+    let mut saw_non: usize = 0;
+    for r in lo.lo..lo.g + 1 {
+        let (ulo, uhi) = c.sg.cx.uses.range(lo.it, (r - lo.base) as% u32);
+        for u in ulo..uhi {
+            let l = lo.local_of(&x, u as% u32);
+            if l != NONE {
+                debug.assert(l == 0, "the only local is param a");
+                saw_local = saw_local + 1;
+            } else {
+                saw_non = saw_non + 1;
+            }
+        }
+    }
+    debug.assert(saw_local >= 1 && saw_non >= 1, "saw both local use and fn use");
+}
+
+test fn bind_states_slot_ptr_ty_and_kval() {
+    let (c, mut lo) = build_cx("fn f() {}\n");
+    start_job(&c, &mut lo, "f");
+    let x = mk_in(&c);
+    let u32_t = lo.t_u32();
+    let l0 = lo.add_owner(1, u32_t, false, false, false);
+    let l1 = lo.add_owner(2, u32_t, true, false, false);
+    let none = vec.Vec::<u32>.new();
+    lo.fresh_fs(none.as_slice(), u32_t);
+    let v7 = lw.opnd(model.O_VALUE, 7);
+    lo.bind(&x, l0, v7);
+    debug.assert(lo.f.vals.as_slice()[l0 as usize] == v7 && lo.going(), "SSA local bound in env");
+    // out-of-bounds local triggers internal error
+    lo.bind(&x, 99, v7);
+    debug.assert(lo.state == lw.S_INTERNAL, "binding past owner list is internal error");
+    lo.state = lw.S_OK;
+
+    // st / set_st
+    debug.assert(lo.st(l0) == lw.GONE && lo.st(50) == lw.GONE, "starts GONE");
+    lo.set_st(l0, lw.FULL);
+    debug.assert(lo.st(l0) == lw.FULL, "set_st FULL");
+    lo.set_st(l0, lw.GONE);
+    debug.assert(lo.st(l0) == lw.GONE, "set_st GONE");
+
+    // slot_ptr_ty: &mut T normally, &T when listed in f.shared
+    let p_mut = lo.slot_ptr_ty(&x, l1);
+    let (in1, m1, raw1) = lo.pointee(p_mut);
+    debug.assert(in1 == u32_t && m1 && !raw1, "default slot ptr is &mut T");
+    lo.f.shared.push(l1);
+    let p_sh = lo.slot_ptr_ty(&x, l1);
+    let (in2, m2, raw2) = lo.pointee(p_sh);
+    debug.assert(in2 == u32_t && !m2 && !raw2, "shared capture slot ptr is &T");
+
+    // end_locals is a clean no-op without borrow side table
+    lo.end_locals(&x, 0, 0);
+    debug.assert(lo.going(), "end_locals clean");
+
+    // kval lookup
+    let (ok0, _, _) = lo.kval(lw.NO);
+    let (ok1, _, _) = lo.kval(v7);
+    let c3 = lw.opnd(model.O_CONST, 3);
+    let (ok2, _, _) = lo.kval(c3);
+    debug.assert(!ok0 && !ok1 && !ok2, "non-const and unknown const have no kval");
+    for _i in 0..4usize {
+        lo.f.kv_has.push(false);
+        lo.f.kv_hi.push(0);
+        lo.f.kv_lo.push(0);
+    }
+    lo.f.kv_has.as_mut_slice()[3] = true;
+    lo.f.kv_hi.as_mut_slice()[3] = 5;
+    lo.f.kv_lo.as_mut_slice()[3] = 99;
+    let (ok3, hi3, lo3) = lo.kval(c3);
+    debug.assert(ok3 && hi3 == 5 && lo3 == 99, "recorded wide int constant returned");
+
+    // convert_ptr identity and non-pointer dst
+    debug.assert(lo.convert_ptr(v7, p_mut, p_mut) == v7, "same ptr type is identity");
+    debug.assert(lo.convert_ptr(v7, p_mut, u32_t) == v7, "non-pointer dst returns operand");
+}
+
+test fn assigned_in_sorts_by_local_order_and_filters() {
+    let (c, mut lo) = build_cx("fn f(a: u32, b: u32, d: u32) -> u32 {\n    let mut x: u32 = a;\n    let mut y: u32 = b;\n    let mut z: u32 = d;\n    if a == 0 {\n        let mut inner: u32 = 1;\n        z = 10;\n        x = 20;\n        z = 30;\n        inner = 40;\n        y = 50;\n    }\n    return x + y + z;\n}\n");
+    start_job(&c, &mut lo, "f");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    let mut if_n: u32 = NONE;
+    for r in lo.lo..lo.g + 1 {
+        if consteval.kind(&c.o.tree, r) == node_kinds.KIND_IF_STMT { if_n = r as% u32; }
+    }
+    debug.assert(if_n != NONE, "found if stmt");
+    for r in lo.lo..lo.g + 1 {
+        if consteval.kind(&c.o.tree, r) != node_kinds.KIND_EXPR_STMT { continue; }
+        let ks = c.o.tree.kids.row(r);
+        if ks.len() < 3 { continue; }
+        let l = lo.place_root(&x, (lo.base + ks[0] as usize) as% u32);
+        if l != NONE {
+            lo.as_stmt.push(r as% u32);
+            lo.as_local.push(l);
+        }
+    }
+    // locals: 0=a, 1=b, 2=d, 3=x, 4=y, 5=z, 6=inner
+    // mark y (4) as living in memory (excluded); leave x (3) and z (5) as SSA with values
+    lo.l_mem.as_mut_slice()[4] = true;
+    let u32_t = lo.t_u32();
+    let none = vec.Vec::<u32>.new();
+    lo.fresh_fs(none.as_slice(), u32_t);
+    for l in 0..lo.owners() {
+        lo.f.vals.as_mut_slice()[l] = lw.opnd(model.O_VALUE, l as% u32);
+    }
+    lo.assigned_in(&x, if_n);
+    // z (5) was assigned before x (3) and twice; inner (6) is declared inside; y (4) is in mem
+    debug.assert(lo.assigned.len() == 2, "two outer SSA locals assigned");
+    debug.assert(lo.assigned.as_slice()[0] == 3 && lo.assigned.as_slice()[1] == 5, "sorted by local index, not assignment order");
+    lo.f.vals.as_mut_slice()[3] = lw.NO;
+    lo.assigned_in(&x, if_n);
+    debug.assert(lo.assigned.len() == 1 && lo.assigned.as_slice()[0] == 5, "unbound SSA local excluded");
+    lo.has_body = false;
+    lo.assigned_in(&x, if_n);
+    debug.assert(lo.assigned.len() == 0, "no body gives no assigned locals");
+}
+
+test fn join_edge_merges_states_and_filters_by_lifetime() {
+    let (c, mut lo) = build_cx("fn f() {}\n");
+    start_job(&c, &mut lo, "f");
+    let x = mk_in(&c);
+    let u32_t = lo.t_u32();
+    // 0: outer drop local (10 < 50); 1: inner drop local (60 >= 50); 2: outer SSA local (12)
+    let _ = lo.add_owner(10, u32_t, true, true, false);
+    let _ = lo.add_owner(60, u32_t, true, true, false);
+    let _ = lo.add_owner(12, u32_t, false, false, false);
+    let none = vec.Vec::<u32>.new();
+    lo.fresh_fs(none.as_slice(), u32_t);
+    // own_temps == 3; add statement and scope temporaries inside and outside the join
+    let t3 = lo.add_owner(NONE, u32_t, true, true, true);
+    lo.t_ends.as_mut_slice()[t3 as usize] = lw.EN_STMT;
+    lo.t_ei.as_mut_slice()[t3 as usize] = 0;
+    let t4 = lo.add_owner(NONE, u32_t, true, true, true);
+    lo.t_ends.as_mut_slice()[t4 as usize] = lw.EN_STMT;
+    lo.t_ei.as_mut_slice()[t4 as usize] = 1;
+    let t5 = lo.add_owner(NONE, u32_t, true, true, true);
+    lo.t_ends.as_mut_slice()[t5 as usize] = lw.EN_SCOPE;
+    lo.t_ei.as_mut_slice()[t5 as usize] = 0;
+    let t6 = lo.add_owner(NONE, u32_t, true, true, true);
+    lo.t_ends.as_mut_slice()[t6 as usize] = lw.EN_SCOPE;
+    lo.t_ei.as_mut_slice()[t6 as usize] = 1;
+    lo.f.stmts.push(1);
+    lo.f.open_scope();
+
+    // join 0: block 1, 1 prefix param, local 2, outer 50, j_stmts 0, j_scopes 1
+    lo.f.j_blk.push(1);
+    lo.f.j_pre_lo.push(0);
+    lo.f.j_pre_n.push(1);
+    lo.f.j_loc_lo.push(0);
+    lo.f.j_loc_n.push(1);
+    lo.f.jl.push(2);
+    lo.f.j_par_lo.push(1);
+    lo.f.j_par_n.push(1);
+    lo.f.jv.push(10);
+    lo.f.jv.push(11);
+    lo.f.j_st_lo.push(NONE);
+    lo.f.j_st_n.push(0);
+    lo.f.j_outer.push(50);
+    lo.f.j_stmts.push(0);
+    lo.f.j_scopes.push(1);
+
+    let v20 = lw.opnd(model.O_VALUE, 20);
+    let v99 = lw.opnd(model.O_VALUE, 99);
+    lo.f.vals.as_mut_slice()[2] = v20;
+    for l in 0..7u32 {
+        lo.set_st(l, lw.FULL);
+    }
+    lo.edge(&x, 0, &[v99]);
+    debug.assert(lo.eargs.len() == 2 && lo.eargs.as_slice()[0] == v99 && lo.eargs.as_slice()[1] == v20, "prefix then local value");
+    let slo = lo.f.j_st_lo.as_slice()[0] as usize;
+    debug.assert(lo.f.j_st_n.as_slice()[0] == 7, "seven owner states recorded");
+    let js = lo.f.js.as_slice();
+    debug.assert(js[slo] == lw.FULL && js[slo + 1] == lw.GONE && js[slo + 2] == lw.GONE, "locals filtered by outer and drop");
+    debug.assert(js[slo + 3] == lw.FULL && js[slo + 4] == lw.GONE, "stmt temps filtered by j_stmts");
+    debug.assert(js[slo + 5] == lw.FULL && js[slo + 6] == lw.GONE, "scope temps filtered by j_scopes");
+
+    // second edge: 0 and 3 become GONE, a new owner 7 appears FULL -> pool row relocates, OR merge
+    lo.set_st(0, lw.GONE);
+    lo.set_st(3, lw.GONE);
+    let _ = lo.add_owner(5, u32_t, true, true, false);
+    lo.set_st(7, lw.FULL);
+    lo.edge(&x, 0, &[v99]);
+    let slo2 = lo.f.j_st_lo.as_slice()[0] as usize;
+    debug.assert(lo.f.j_st_n.as_slice()[0] == 8 && slo2 > slo, "grown state vector moved to pool end");
+    let js2 = lo.f.js.as_slice();
+    debug.assert(js2[slo2] == lw.FULL && js2[slo2 + 3] == lw.FULL && js2[slo2 + 5] == lw.FULL && js2[slo2 + 7] == lw.FULL, "OR merge keeps FULL from either edge");
+    debug.assert(js2[slo2 + 1] == lw.GONE && js2[slo2 + 4] == lw.GONE && js2[slo2 + 6] == lw.GONE, "ended owners stay GONE");
+
+    // merge_states directly
+    let mut mg = vec.Vec::<u8>.new();
+    mg.push(lw.GONE);
+    mg.push(lw.FULL);
+    let edge_b = [lw.FULL, lw.GONE, lw.FULL];
+    lo.merge_states(&x, &mut mg, &edge_b);
+    debug.assert(mg.len() == 3 && mg.as_slice()[0] == lw.FULL && mg.as_slice()[1] == lw.FULL && mg.as_slice()[2] == lw.FULL, "merge_states ORs and grows");
+
+    // br_join on a closed path does nothing
+    lo.br_join(&x, 0, &[v99]);
+    debug.assert(lo.going(), "closed br_join is a no-op");
+
+    // enter updates SSA env from join params, restores merged states, and marks inner locals GONE
+    lo.set_st(1, lw.FULL);
+    lo.f.vals.as_mut_slice()[2] = lw.NO;
+    lo.enter(&x, 0);
+    // switch_to is stubbed without the builder, but enter still restores env and owner states
+    debug.assert(lo.f.vals.as_slice()[2] == lw.opnd(model.O_VALUE, 11), "enter binds join param to SSA local");
+    debug.assert(lo.st(0) == lw.FULL && lo.st(1) == lw.GONE && lo.st(7) == lw.FULL, "enter restores merged states and clears inner local");
+}
+
+test fn places_values_projections_and_rejecting_arms() {
+    let (c, mut lo) = build_cx("fn f() {}\n");
+    start_job(&c, &mut lo, "f");
+    let x = mk_in(&c);
+    let u32_t = lo.t_u32();
+    let u64_t = lo.t_int(false, types.W_64);
+    let mut_u32 = lo.t_ref(true, u32_t);
+    let slice_u32 = lo.tab.key(types.TK_SLICE, u32_t, 0);
+    let ref_slice = lo.t_ref(false, slice_u32);
+    let l0 = lo.add_owner(1, u32_t, false, false, false);
+    let l1 = lo.add_owner(2, u32_t, true, false, false);
+    let none = vec.Vec::<u32>.new();
+    lo.fresh_fs(none.as_slice(), u32_t);
+    let v1 = lw.opnd(model.O_VALUE, 1);
+    let v2 = lw.opnd(model.O_VALUE, 2);
+    lo.f.vals.as_mut_slice()[l0 as usize] = v1;
+    lo.f.slot.as_mut_slice()[l1 as usize] = v2;
+
+    // ty_of, operand_of, ref_operand, place_of
+    lo.value(v1, u32_t);
+    lo.unit_value();
+    lo.never_value();
+    debug.assert(lo.ty_of(&x, 0) == u32_t && lo.ty_of(&x, 1) == lo.t_unit() && lo.ty_of(&x, 2) == NONE, "ty_of for V, UNIT, NEVER");
+    debug.assert(lo.operand_of(&x, 0) == v1 && lo.operand_of(&x, 2) == lw.NO, "operand_of for V and NEVER");
+    debug.assert(lo.ref_operand(&x, 0) == v1, "ref_operand for V");
+    debug.assert(!lo.place_of(&x, 2), "place_of rejects NEVER");
+    debug.assert(lo.place_of(&x, 0) && lo.e_kind.as_slice()[0] == lw.E_PLACE && lo.e_base.as_slice()[0] == lw.B_VAL && lo.e_root.as_slice()[0] == NONE, "place_of turns V into B_VAL place");
+    debug.assert(lo.peek(&x, 0) == v1 && lo.take(&x, 0) == v1 && lo.read(&x, 0) == v1, "reading unprojected B_VAL returns its value");
+    lo.pop_values(3);
+
+    // local_place for SSA local + rejecting addr_t of B_LOCAL
+    lo.local_place(&x, l0);
+    debug.assert(lo.e_base.as_slice()[0] == lw.B_LOCAL && lo.e_root.as_slice()[0] == l0 && lo.read(&x, 0) == v1 && lo.ref_operand(&x, 0) == v1, "SSA local_place reads from env");
+    let (bad_a, bad_t) = lo.addr_t(&x, 0, NONE);
+    debug.assert(bad_a == lw.NO && bad_t == NONE && lo.state == lw.S_INTERNAL, "addr_t of SSA local is internal error");
+    lo.state = lw.S_OK;
+    lo.pop_value();
+
+    lo.local_place(&x, l1);
+    debug.assert(lo.e_base.as_slice()[0] == lw.B_MEM && lo.e_bop.as_slice()[0] == v2 && lo.e_bty.as_slice()[0] == mut_u32, "slot local_place is B_MEM &mut T");
+    let (a1, at1) = lo.addr_t(&x, 0, NONE);
+    debug.assert(a1 == v2 && at1 == mut_u32 && lo.going(), "unprojected B_MEM addr_t returns base ptr");
+    lo.pop_value();
+
+    // deref + projections keep value in place
+    lo.deref(&x, v2, mut_u32);
+    debug.assert(lo.values() == 1 && lo.e_base.as_slice()[0] == lw.B_MEM && lo.e_ty.as_slice()[0] == u32_t && lo.e_root.as_slice()[0] == NONE, "deref pushes B_MEM");
+    lo.proj_field(&x, 0, 2, u64_t);
+    lo.proj_elem(&x, 0, v1, u32_t, 77);
+    lo.proj_enum(&x, 0, 1, 0, u64_t);
+    debug.assert(lo.values() == 1 && lo.e_pn.as_slice()[0] == 3 && lo.e_ty.as_slice()[0] == u64_t, "projections update place in place");
+    let plo = lo.e_plo.as_slice()[0] as usize;
+    debug.assert(lo.pj_kind.as_slice()[plo] == lw.PJ_FIELD && lo.pj_a.as_slice()[plo] == 2, "field step");
+    debug.assert(lo.pj_kind.as_slice()[plo + 1] == lw.PJ_ELEM && lo.pj_op.as_slice()[plo + 1] == v1 && lo.pj_tok.as_slice()[plo + 1] == 77, "elem step");
+    debug.assert(lo.pj_kind.as_slice()[plo + 2] == lw.PJ_ENUM_FIELD && lo.pj_a.as_slice()[plo + 2] == 1 && lo.pj_b.as_slice()[plo + 2] == 0, "enum step");
+    lo.pop_value();
+
+    // rejecting arm: peek of unsized B_MEM place is internal error
+    lo.deref(&x, v2, ref_slice);
+    debug.assert(lo.peek(&x, 0) == lw.NO && lo.state == lw.S_INTERNAL, "peek of slice place is internal error");
+    lo.state = lw.S_OK;
+    lo.pop_value();
+
+    // local_place for H_VAL and H_SLOT temporaries
+    let tv = lo.add_owner(NONE, u32_t, false, true, true);
+    lo.t_home.as_mut_slice()[tv as usize] = lw.H_VAL;
+    lo.t_ha.as_mut_slice()[tv as usize] = v1;
+    let ts = lo.add_owner(NONE, u32_t, true, true, true);
+    lo.t_home.as_mut_slice()[ts as usize] = lw.H_SLOT;
+    lo.t_ha.as_mut_slice()[ts as usize] = v2;
+    lo.local_place(&x, tv);
+    lo.local_place(&x, ts);
+    debug.assert(lo.e_base.as_slice()[0] == lw.B_VAL && lo.e_bop.as_slice()[0] == v1 && lo.e_root.as_slice()[0] == tv, "H_VAL temp place");
+    debug.assert(lo.e_base.as_slice()[1] == lw.B_MEM && lo.e_bop.as_slice()[1] == v2 && lo.e_root.as_slice()[1] == ts, "H_SLOT temp place");
+    lo.pop_values(2);
+}
+
+test fn place_root_and_chain_root_follow_syntax_and_derefs() {
+    let (c, mut lo) = build_cx("struct Inner { v: u32 }\nstruct Outer { a: Inner, arr: [u32; 4] }\nimpl Outer {\n    fn get(&self) -> u32 { return self.a.v; }\n    fn id<T>(&self, x: T) -> T { return x; }\n}\nfn mk() -> Outer { return Outer.{ a: Inner.{ v: 1 }, arr: [1, 2, 3, 4] }; }\nfn f(p: Outer, r: &Outer, t: (u32, u64)) -> u32 {\n    let e0 = &p;\n    let e1 = &((p.a.v));\n    let e2 = &t.0;\n    let e3 = &p.arr[1];\n    let e4 = &r.a.v;\n    let e5 = &mk().a.v;\n    let e6 = p.get();\n    let e7 = p.id::<u32>(3);\n    let e8 = &p.arr[0..2];\n    let _ = (e0, e1, e2, e3, e4, e5, e6, e7, e8);\n    return 0;\n}\n");
+    start_job(&c, &mut lo, "f");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    let mut amps = vec.Vec::<u32>.new();
+    for r in lo.lo..lo.g + 1 {
+        if consteval.kind(&c.o.tree, r) != node_kinds.KIND_UNARY { continue; }
+        let tk = consteval.tk(&c.o.toks, c.o.tree.tok.as_slice()[r]);
+        if tk != terminals.T_AMP { continue; }
+        let ks = c.o.tree.kids.row(r);
+        amps.push((lo.base + ks[ks.len() - 1] as usize) as% u32);
+    }
+    debug.assert(amps.len() == 7, "seven & expressions");
+    debug.assert(lo.place_root(&x, amps.as_slice()[0]) == 0, "&p rooted at p");
+    debug.assert(lo.place_root(&x, amps.as_slice()[1]) == 0, "&((p.a.v)) rooted at p");
+    debug.assert(lo.place_root(&x, amps.as_slice()[2]) == 2, "&t.0 rooted at t");
+    debug.assert(lo.place_root(&x, amps.as_slice()[3]) == 0, "&p.arr[1] rooted at p");
+    debug.assert(lo.place_root(&x, amps.as_slice()[4]) == NONE, "&r.a.v goes through deref: NONE");
+    debug.assert(lo.place_root(&x, amps.as_slice()[5]) == NONE, "&mk().a.v base is call: NONE");
+    debug.assert(lo.place_root(&x, amps.as_slice()[6]) == 0, "&p.arr[0..2] keeps root p");
+
+    // chain_root with autoref=true records p for p.get(), p.id::<u32>(3), and p.arr[0..2]
+    lo.root_list.clear();
+    for r in lo.lo..lo.g + 1 {
+        if consteval.kind(&c.o.tree, r) == node_kinds.KIND_POSTFIX {
+            let _ = lo.chain_root(&x, r as% u32, true);
+        }
+    }
+    debug.assert(lo.root_list.len() == 3, "three autoref/sub-slice borrows of p");
+    debug.assert(lo.root_list.as_slice()[0] == 0 && lo.root_list.as_slice()[1] == 0 && lo.root_list.as_slice()[2] == 0, "all three borrow local p");
+}
+
+test fn job_lists_dedup_order_and_cpu_init() {
+    let (mut c, mut lo) = build_cx("fn a() {}\nfn b() {}\nfn f() {}\n");
+    start_job(&c, &mut lo, "f");
+    let da = find_fn(&c, "a");
+    let db = find_fn(&c, "b");
+    let none = vec.Vec::<u32>.new();
+    let g1 = [0u32, 10, 0];
+    let g2 = [0u32, 11, 0];
+    {
+        let x = mk_in(&c);
+        let r0 = lo.req_inst(&x, da, none.as_slice());
+        let r1 = lo.req_inst(&x, da, &g1);
+        let r2 = lo.req_inst(&x, da, &g2);
+        let r3 = lo.req_glue(&x, 10);
+        let r4 = lo.req_closure(&x, 0);
+        let r5 = lo.req_inst(&x, db, none.as_slice());
+        debug.assert(r0 == 0 && r1 == 1 && r2 == 2 && r3 == 3 && r4 == 4 && r5 == 5, "first-use numbering");
+        debug.assert(lo.req_inst(&x, da, &g1) == r1 && lo.req_glue(&x, 10) == r3 && lo.req_closure(&x, 0) == r4, "deduplication returns existing index");
+
+        let s0 = lo.string(&x, mem.str_bytes("alpha"));
+        let s1 = lo.string(&x, mem.str_bytes(""));
+        let s2 = lo.string(&x, mem.str_bytes("beta"));
+        debug.assert(s0 == 0 && s1 == 1 && s2 == 2, "strings numbered in order");
+        debug.assert(lo.string(&x, mem.str_bytes("alpha")) == s0 && lo.string(&x, mem.str_bytes("")) == s1, "string dedup");
+
+        let i0 = lo.intrinsic(&x, 2);
+        let i1 = lo.intrinsic(&x, 0);
+        debug.assert(i0 == 0 && i1 == 1 && lo.intrinsic(&x, 2) == 0, "intrinsic dedup in first-use order");
+        debug.assert(lo.intrinsic(&x, intrinsic_table.INTR_N as% u32) == NONE && lo.state == lw.S_INTERNAL, "out-of-range intrinsic is internal error");
+        lo.state = lw.S_OK;
+
+        let k0 = lo.site(&x, 5);
+        let k1 = lo.site(&x, 12);
+        debug.assert(k0 == 0 && k1 == 1 && lo.site(&x, 5) == 0 && lo.site(&x, NONE) == NONE, "site dedup and NONE");
+        lo.has_body = false;
+        debug.assert(lo.site(&x, 99) == NONE, "no body gives NONE site");
+        lo.has_body = true;
+    }
+
+    // implied cpu_init when cpu_features is requested on a fresh job
+    c.kn.cpu_features = da;
+    c.kn.cpu_init = db;
+    let j1 = lo.inst_job(da, none.as_slice(), NONE);
+    {
+        let x2 = mk_in(&c);
+        lo.reset_job(&x2, j1 as usize);
+        let rf = lo.req_inst(&x2, da, none.as_slice());
+        let lo_rq = lo.jobs.rq_lo.as_slice()[j1 as usize] as usize;
+        debug.assert(rf == 0 && lo.jobs.rq_kind.len() - lo_rq == 2 && lo.jobs.rq_a.as_slice()[lo_rq + 1] == db, "cpu_features implies cpu_init request");
+        // requesting cpu_features again does not duplicate cpu_init
+        let rf2 = lo.req_inst(&x2, da, none.as_slice());
+        debug.assert(rf2 == 0 && lo.jobs.rq_kind.len() - lo_rq == 2, "repeated cpu_features does not duplicate");
+    }
+}
+
+test fn call_result_and_runtime_rejecting_arms() {
+    let (c, mut lo) = build_cx("fn f() {}\n");
+    start_job(&c, &mut lo, "f");
+    let x = mk_in(&c);
+    let u32_t = lo.t_u32();
+    let u_t = lo.t_unit();
+    let v5 = lw.opnd(model.O_VALUE, 5);
+
+    lo.call_result(&x, v5, u32_t);
+    lo.call_result(&x, lw.NO, u_t);
+    debug.assert(lo.values() == 2 && lo.e_kind.as_slice()[0] == lw.E_V && lo.e_op.as_slice()[0] == v5 && lo.e_ty.as_slice()[0] == u32_t, "valued call result");
+    debug.assert(lo.e_kind.as_slice()[1] == lw.E_UNIT, "unit call result");
+    lo.pop_values(2);
+
+    // call_runtime rejects a site row for a decl without a site param, and rejects NONE for one that requires it
+    let df = find_fn(&c, "f");
+    let none = vec.Vec::<u64>.new();
+    lo.call_runtime(&x, df, none.as_slice(), 0, 1);
+    debug.assert(lo.state == lw.S_INTERNAL, "unexpected site row is internal error");
+    lo.state = lw.S_OK;
+    if c.kn.set_user_site != NONE {
+        lo.call_runtime(&x, c.kn.set_user_site, none.as_slice(), NONE, 1);
+        debug.assert(lo.state == lw.S_INTERNAL, "missing site row for set_user_site is internal error");
+        lo.state = lw.S_OK;
+    }
+
+    // user_site and errtrace_hook no-op guards
+    lo.hold_site = true;
+    lo.user_site(&x, 1);
+    debug.assert(lo.going(), "hold_site skips user_site");
+    lo.hold_site = false;
+    lo.errtrace_hook(&x, NONE, 1);
+    lo.user = false;
+    lo.errtrace_hook(&x, df, 1);
+    debug.assert(lo.going(), "non-user or NONE hook is no-op");
+}
+
+test fn place_root_handles_self_unsafe_tuple_and_or_patterns() {
+    let (c, mut lo) = build_cx("enum E { A(u32), B(u32) }\nstruct S { x: u32 }\nimpl S {\n    fn m(self, e: E) -> u32 {\n        let a = &self.x;\n        let b = &unsafe(\"ok\") self.x;\n        let d = &(self.x,);\n        let mut r: u32 = 0;\n        match e {\n            E.A(v) | E.B(v) => { r = v; }\n        }\n        let _ = (a, b, d);\n        return r;\n    }\n}\n");
+    start_job(&c, &mut lo, "m");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    // locals: 0=self, 1=e, 2=a, 3=b, 4=d, 5=r, 6=v (both alternatives of E.A(v) | E.B(v) map to 6)
+    let mut amps = vec.Vec::<u32>.new();
+    for r in lo.lo..lo.g + 1 {
+        if consteval.kind(&c.o.tree, r) != node_kinds.KIND_UNARY { continue; }
+        let tk = consteval.tk(&c.o.toks, c.o.tree.tok.as_slice()[r]);
+        if tk != terminals.T_AMP { continue; }
+        let ks = c.o.tree.kids.row(r);
+        amps.push((lo.base + ks[ks.len() - 1] as usize) as% u32);
+    }
+    debug.assert(amps.len() == 3, "three & expressions");
+    debug.assert(lo.place_root(&x, amps.as_slice()[0]) == 0, "&self.x rooted at self");
+    debug.assert(lo.place_root(&x, amps.as_slice()[1]) == 0, "&unsafe(self.x) rooted at self");
+    debug.assert(lo.place_root(&x, amps.as_slice()[2]) == NONE, "&(self.x,) tuple is no place");
+    // both alternatives of the or-pattern resolve to the same local
+    let mut v_count: usize = 0;
+    for r in lo.lo..lo.g + 1 {
+        if lo.local_at(r as% u32) == 6 { v_count = v_count + 1; }
+    }
+    debug.assert(v_count == 2, "or-pattern alias shares the first binding's local");
+}
+
+test fn nested_frames_preserve_places_and_arg_tys_across_children() {
+    let (c, mut lo) = build_cx("fn f(a: u32) -> u32 {\n    let mut x: u32 = a;\n    return x;\n}\n");
+    start_job(&c, &mut lo, "f");
+    let x = mk_in(&c);
+    let u32_t = lo.t_u32();
+    let u64_t = lo.t_int(false, types.W_64);
+    let mut_u32 = lo.t_ref(true, u32_t);
+    let _ = lo.add_owner(1, u32_t, false, false, false);
+    let none = vec.Vec::<u32>.new();
+    lo.fresh_fs(none.as_slice(), u32_t);
+    let v1 = lw.opnd(model.O_VALUE, 1);
+    let v2 = lw.opnd(model.O_VALUE, 2);
+
+    // outer frame holds a projected place (e.g. base computed by a call), then nested
+    // call args push arg_tys, then a match child pushes a place and pops it
+    lo.frame(lw.F_EXPR, 10);
+    lo.deref(&x, v1, mut_u32);
+    lo.proj_field(&x, 0, 1, u64_t);
+    lo.sig.push(u32_t);
+    lo.sig.push(u64_t);
+    lo.push_args(20);
+    lo.push_match(30, true);
+    lo.value(v2, u32_t);
+    let _ = lo.place_of(&x, 1);
+    lo.proj_elem(&x, 1, v1, u32_t, 55);
+    lo.pop_value();
+    lo.pop_frame();
+    let (a, b) = lo.args_range(1);
+    debug.assert(b - a == 2 && lo.arg_tys.as_slice()[a] == u32_t && lo.arg_tys.as_slice()[a + 1] == u64_t, "arg_tys preserved across match child");
+    lo.pop_args(1);
+    debug.assert(lo.values() == 1 && lo.e_pn.as_slice()[0] == 1 && lo.e_ty.as_slice()[0] == u64_t, "outer projected place preserved across child frames");
+    let p = lo.e_plo.as_slice()[0] as usize;
+    debug.assert(lo.pj_kind.as_slice()[p] == lw.PJ_FIELD && lo.pj_a.as_slice()[p] == 1, "outer projection step intact");
+    lo.pop_value();
+    lo.pop_frame();
+}

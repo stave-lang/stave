@@ -114,7 +114,7 @@ impl lw.Lower {
 
     // The site of token tok: its index in the job.
     pub fn site(&mut self, x: &lw.In, tok: u32) -> u32 {
-        if !self.has_body { return NONE; }
+        if !self.has_body || tok == NONE { return NONE; }
         let at = self.s_place.site_at.get(tok as u64);
         if at != NONE { return at; }
         let lo = self.jobs.site_lo.as_slice()[self.jobs.site_lo.len() - 1] as usize;
@@ -143,8 +143,21 @@ impl lw.Lower {
     // result.
     pub fn call_inst(&mut self, x: &lw.In, decl: u32, args: &[u32], opnds: &[u64], tok: u32) {
         let ret = self.inst_sig(x, decl, args);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        if ret == NONE {
+            self.internal(tok, "call of a fn without a signature");
+            self.never_value();
+            return;
+        }
         let builtin = lw.inst_in(x, &self.bk).pkg_kind(decl) == inst.PK_BUILTIN;
         let checks = self.reaches_requires(x, decl);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
         if self.user && (builtin || checks) {
             self.user_site(x, tok);
         } else {
