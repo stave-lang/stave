@@ -55,6 +55,7 @@ PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 S1="$OUT/stage1"
 export STAVE_STD_DIR="$ROOT"
+. "$ROOT/tools/ci-step/corpus-lib.sh"
 MUTANTS="${STAVE_IR_MUTANTS:-4000}"
 
 if [ "${1:-}" = "--one" ]; then
@@ -67,17 +68,8 @@ if [ "${1:-}" = "--one" ]; then
     done
     for m in debug release; do
       if [ "$m" = release ]; then flags="--release --dump=lir,ir,opt"; else flags="--dump=lir,ir"; fi
-      err="$d/$t-$m/stage0.err"
-      status=0
       # shellcheck disable=SC2086
-      "$S0" check "$root" --target "$t" $flags --dump-dir "$d/$t-$m" >/dev/null 2>"$err" || status=$?
-      case "$status" in
-        0 | 1 | 2) ;;
-        *)
-          why=$({ grep -m1 -E 'internal compiler error|overflowed its stack' "$err" || tail -n 3 "$err"; } | tr '\n' ' ' | head -c 300)
-          echo "ICE $t $m $root: stage0 exit $status ($why)"
-          ;;
-      esac
+      corpus_dump "$S0" "$root" "$d/$t-$m" "$t" "$m" $flags
     done
     for m in debug release; do
       for lv in lir ir opt; do
@@ -262,20 +254,8 @@ EOF
 echo "stage1-ir-gate: opt command line $cliok / $clicases cases exit and report as cli-stage1.md says"
 
 LIST="$OUT/roots.txt"
-CONF="$ROOT/tests/conformance"
-find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | sort > "$OUT/pkgs.txt"
 {
-  # a package nested in another one is that package's path dependency, not a root
-  awk '{ inside = 0; for (i = 1; i <= n; i++) if (index($0, roots[i] "/") == 1) { inside = 1; break }
-         if (!inside) { print; roots[++n] = $0 } }' "$OUT/pkgs.txt"
-  find "$CONF" -name '*.stv' | sort | awk -v pk="$OUT/pkgs.txt" '
-    BEGIN { while ((getline p < pk) > 0) pkgs[++n] = p }
-    { inside = 0; for (i = 1; i <= n; i++) if (index($0, pkgs[i] "/") == 1) { inside = 1; break }
-      if (!inside) print }'
-  for b in "$ROOT"/bench/kernels/* "$ROOT"/bench/simd/*; do
-    if [ -f "$b/stave.toml" ] || { [ -f "$b" ] && [ "${b%.stv}" != "$b" ]; }; then echo "$b"; fi
-  done
-  echo "$ROOT/stage1"
+  corpus_roots "$OUT"
 } | awk -v k="$K" -v n="$N" -v heavy="$ROOT/stage1" -v hw=250 '
   { root[NR] = $0; if ($0 == heavy) h = NR }
   END {
