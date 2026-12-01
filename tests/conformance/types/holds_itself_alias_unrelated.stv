@@ -1,0 +1,14 @@
+//~ CHECK-ONLY
+// E0423 case `alias` for a cycle no const-expr leads into: a const elsewhere in the program,
+// whatever forms it holds (enum variants here), changes nothing about it.
+enum E { V, W }
+
+const A: [E; 2] = [E.V, E.W];
+
+type L = (u8, L2); //~ ERROR E0423
+
+type L2 = [L; 2];
+
+fn main() -> i32 {
+    return 0;
+}
