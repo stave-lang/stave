@@ -1,8 +1,34 @@
-// `betool layout`: the entry of the verb.
+// `betool layout FILE`: loads IR text FILE (lines, structure, verification) and prints the layout
+// of every type, `be.layout.dump`, on stdout. A text the loader refuses prints its faults on
+// stderr and exits 1; an unreadable FILE or a bad command line exits 2.
+import be.layout;
+import ir.load;
 import std.io;
 import std.string;
+import std.vec;
 
 pub fn run(args: &[string.String]) -> i32 {
-    io.eprint("betool: layout is not built\n");
-    return 2;
+    if args.len() != 3 {
+        io.eprint("betool: usage: betool layout FILE\n");
+        return 2;
+    }
+    let file = &args[2];
+    let mut src = vec.Vec::<u8>.new();
+    match io.read_file(file.as_str()) {
+        Result.Ok(b) => { src = b; }
+        Result.Err(e) => {
+            io.eprint(f"betool: cannot read {file}: {e}\n");
+            return 2;
+        }
+    }
+    let ld = load.load(src.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(file.as_bytes());
+        let _ = io.write_all(2, msg.as_slice());
+        return 1;
+    }
+    let mut out = vec.Vec::<u8>.new();
+    layout.dump(&ld.m, &mut out);
+    let _ = io.write_all(1, out.as_slice());
+    return 0;
 }
