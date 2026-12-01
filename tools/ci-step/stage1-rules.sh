@@ -2,7 +2,10 @@
 # The house rules of stage1 source (every `.stv` file below stage1/), checked by search:
 #   - no parameter `from` clause (a result's `-> R from x` is allowed);
 #   - no stored borrow: no `Vec` of references (ids and spans instead);
-#   - no recursion: no `rec fn` beyond the ones listed below (explicit stacks instead).
+#   - no recursion: no `rec fn` beyond the ones listed below (explicit stacks instead);
+#   - lowering and the instance facts (`src/lw*.stv`, `mono.stv`, `inst.stv`, `dump_lir.stv`)
+#     never name the signatures' type table (`cx.tab`): lowering owns the table while it runs,
+#     and the signatures hold an empty one.
 # Comments and the contents of string and char literals are cut before the search; Stave has no
 # block comments and no literal spans lines.
 #   tools/ci-step/run.sh stage1-rules
@@ -35,6 +38,7 @@ origin="(copy +)?$name"
 # clause of the fn, or `;`
 rule 'parameter `from` clause' "(^|[^A-Za-z0-9_])from +$origin( *\+ *$origin)* *[,)]"
 rule 'stored borrow (a `Vec` of references)' '(^|[^A-Za-z0-9_])Vec(::)?<[^>;{]*&'
+rule "the signatures' type table named by lowering" '^stage1/src/(lw(_[a-z_]+)?|mono|inst|dump_lir)\.stv:[0-9]+:.*(^|[^A-Za-z0-9_])cx\.tab([^A-Za-z0-9_]|$)'
 
 # The recursion stage1 still has, as `FILE COUNT` in file order. A new `rec fn` fails, and so
 # does a count that dropped, so the list only shrinks.
