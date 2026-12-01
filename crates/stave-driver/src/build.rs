@@ -585,7 +585,10 @@ fn x64(
         prof::mark("stack");
     }
     let t1 = Instant::now();
-    let img = stave_codegen_x64::link(b, &e).map_err(|e| classify(Stage::Link, e))?;
+    stave_codegen_x64::finish(&mut b, &e).map_err(|e| classify(Stage::Link, e))?;
+    #[cfg(test)]
+    objin_tap::tap(&b);
+    let img = b.link().map_err(|e| classify(Stage::Link, e.into()))?;
     prof::mark("link");
     Ok(Built { image: img, codegen_ms, link_ms: ms(t1), funcs, stack: report })
 }
@@ -635,14 +638,92 @@ fn a64(
     b.define_rodata(syms.reserve_table, reserve).map_err(link_err)?;
     prof::mark("stack");
     let t1 = Instant::now();
+    #[cfg(test)]
+    objin_tap::tap(&b);
     let img = b.link().map_err(|e| Failure::Internal { stage: Stage::Link, message: e.to_string() })?;
     prof::mark("link");
     Ok(Built { image: img, codegen_ms, link_ms: ms(t1), funcs, stack: report })
 }
 
+/// The `objin` text (contracts/obj-input.md) of the image this thread links last, taken just
+/// before the link, while a unit test has started the tap.
+#[cfg(test)]
+mod objin_tap {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TEXT: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn start() {
+        TEXT.with(|t| *t.borrow_mut() = Some(String::new()));
+    }
+
+    pub(super) fn take() -> Option<String> {
+        TEXT.with(|t| t.borrow_mut().take())
+    }
+
+    pub(super) fn tap(b: &stave_obj::ImageBuilder) {
+        TEXT.with(|t| {
+            if let Some(s) = t.borrow_mut().as_mut() {
+                *s = stave_obj::text::objin(b).unwrap_or_else(|e| panic!("objin text: {e}"));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The link input of `stave ir build` for the stage1 back-end gate (its unit `obj`,
+    /// tools/ci-step/be-gate/obj.sh). Ignored: the gate runs it. `STAVE_OBJIN_LIST`: a file of
+    /// lines `IN OUT`; for each, `ir_cmd::load` and `ir_cmd::build` of the IR text IN, as `stave
+    /// ir build IN` runs them, and the `objin` text of the image just before its link to OUT.
+    /// Nothing is written for an IN either refuses. `STAVE_OBJIN_JOBS` texts at a time (default:
+    /// the number of CPUs), each built on one thread from start to link.
+    #[test]
+    #[ignore]
+    fn objin_dump() {
+        let list = std::env::var("STAVE_OBJIN_LIST").expect("set STAVE_OBJIN_LIST");
+        let text = std::fs::read_to_string(&list).expect("read the list");
+        let jobs: Vec<(String, String)> = text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let (i, o) = l.split_once(' ').unwrap_or_else(|| panic!("{list}: `{l}` is not `IN OUT`"));
+                (i.to_string(), o.to_string())
+            })
+            .collect();
+        let n = std::env::var("STAVE_OBJIN_JOBS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..n {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(s, || {
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((input, out)) = jobs.get(k) else { return };
+                            let _ = std::fs::remove_file(out);
+                            let src = std::fs::read(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+                            let Ok(l) = crate::ir_cmd::load(input, &src) else { continue };
+                            objin_tap::start();
+                            let built = crate::ir_cmd::build(&l, None);
+                            let t = objin_tap::take();
+                            if let (Ok(_), Some(t)) = (built, t) {
+                                std::fs::write(out, t).unwrap_or_else(|e| panic!("{out}: {e}"));
+                            }
+                        }
+                    })
+                    .expect("spawn a dump thread");
+            }
+        });
+    }
 
     /// `app.at(a: &[u32; 4], i: usize)`: `check.bounds 2 4` (provable), then `check.bounds i 4`
     /// (not provable), each before its `addr.elem`.

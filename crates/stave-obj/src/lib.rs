@@ -12,6 +12,7 @@ pub mod dwarf;
 mod elf;
 mod reloc;
 pub mod stub;
+pub mod text;
 
 use std::fmt;
 
