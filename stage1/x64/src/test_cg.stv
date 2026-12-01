@@ -3,7 +3,7 @@
 import abi;
 import asm;
 import cg;
-import dispatch;
+import opfam;
 import ir.bytes;
 import ir.features;
 import ir.grammar;
@@ -148,20 +148,20 @@ test fn op_families_are_the_spellings_of_the_grammar() {
     for t in 0..g.nterm() {
         let s = g.spell(t as% u32);
         let op = t as% u16;
-        let is_panic = dispatch.panic_kind(op) != dispatch.NO_PANIC;
+        let is_panic = opfam.panic_kind(op) != opfam.NO_PANIC;
         debug.assert(is_panic == starts(s, "panic."), "the panic ops are the `panic.` spellings, each with a kind");
         if is_panic { panics = panics + 1; }
-        debug.assert(dispatch.is_vec(op) == (starts(s, "vec.") || starts(s, "mask.")), "the vector ops are the `vec.` and `mask.` spellings");
-        debug.assert(dispatch.is_vec_cast(op) == (s.eq(mem.str_bytes("vec.cast")) || starts(s, "vec.cast.")), "the vector casts");
-        debug.assert(dispatch.is_cast(op) == (s.eq(mem.str_bytes("cast")) || starts(s, "cast.")), "the scalar casts");
-        debug.assert(dispatch.is_prefetch(op) == starts(s, "mem.prefetch_"), "the prefetches");
+        debug.assert(opfam.is_vec(op) == (starts(s, "vec.") || starts(s, "mask.")), "the vector ops are the `vec.` and `mask.` spellings");
+        debug.assert(opfam.is_vec_cast(op) == (s.eq(mem.str_bytes("vec.cast")) || starts(s, "vec.cast.")), "the vector casts");
+        debug.assert(opfam.is_cast(op) == (s.eq(mem.str_bytes("cast")) || starts(s, "cast.")), "the scalar casts");
+        debug.assert(opfam.is_prefetch(op) == starts(s, "mem.prefetch_"), "the prefetches");
     }
     debug.assert(panics == 10, "ten panic ops");
     // the kinds in the order `runtime.panic.trap` numbers them
     let names = ["panic.bounds", "panic.overflow", "panic.div_by_zero", "panic.assert", "panic.out_of_memory", "panic.stack_overflow", "panic.unwrap", "panic.unsupported_cpu", "panic.deadlock", "panic.contract"];
     for k in 0..names.len() {
         let t = g.keyword(mem.str_bytes(names[k]));
-        debug.assert(t != cg.NONE && dispatch.panic_kind(t as% u16) == (k as% u8), "each spelling has its kind");
+        debug.assert(t != cg.NONE && opfam.panic_kind(t as% u16) == (k as% u8), "each spelling has its kind");
     }
     debug.assert(cg.PK_BOUNDS == 0 && cg.PK_CONTRACT == 9, "from Bounds to Contract");
 }
