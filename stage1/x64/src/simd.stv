@@ -1,0 +1,291 @@
+// Vector and mask values outside the AVX-512 mode: the shape of a vector type, where a vector
+// operand is (`vget` a register the op may overwrite, `vread` one it only reads, `vput` the
+// result, `vmem` the home bytes), and the register-to-register helpers every vector op is built
+// from, encoded by the fn's features: legacy SSE without `avx`, VEX with it (`ymm` for 32-byte
+// values). The fn core moves vector values through `vload`, `vstore`, `vmov_sized`, `vnorm`,
+// `vmask_norm`, `vclean`, and `vzeroupper`.
+//
+// In a debug build a vector value lives in its frame home: an op loads its operands and stores
+// its result, and the `ymm` upper halves are clean between instructions. A value of fewer than
+// 16 bytes is loaded and stored at its exact size, with zeros above it in the register.
+//
+// The helpers that take an instruction of the SSE / VEX encoder (`vex`, `vex_ops`) are added
+// here with that encoder's op types, under stage0's names and parameter order: `vb`, `vb_rm`,
+// `vb_x`, `vb3` (binary), `vu`, `vu_x` (unary), `vbi`, `vui` (with an immediate), `vcvt_n`,
+// `vsh` (shift by an immediate), `vmsk`, `pmovx`, and `y` (the `ymm` view of a register).
+import asm;
+import cg;
+import inst;
+import ir.arith;
+import ir.vtypes;
+
+// The shape of a vector or mask value.
+pub struct Sh {
+    // The lane class (`vtypes.K_INT` or `K_FLOAT`); a mask has unsigned int lanes of its width.
+    pub lane: vtypes.Cls,
+    // Lane count.
+    pub n: u32,
+    // Bytes per lane.
+    pub w: u32,
+    // Bytes of the value.
+    pub size: u32,
+}
+
+impl Copy for Sh {}
+
+impl Sh {
+    // Held in a `ymm` register.
+    pub fn wide(self) -> bool {
+        return self.size > 16;
+    }
+
+    pub fn bits(self) -> u32 {
+        return self.w * 8;
+    }
+
+    // The int type of the lanes (float lanes: none).
+    pub fn int(self) -> Option<arith.IntTy> {
+        if self.lane.k != vtypes.K_INT { return Option.None; }
+        return Option.Some(arith.IntTy.new((self.w * 8) as% u8, self.lane.signed));
+    }
+
+    // The precision of `f32` / `f64` lanes (any other lanes: none).
+    pub fn float(self) -> Option<inst.Prec> {
+        if self.lane.k != vtypes.K_FLOAT { return Option.None; }
+        if self.lane.fmt == vtypes.F32 { return Option.Some(inst.Prec.F32); }
+        if self.lane.fmt == vtypes.F64 { return Option.Some(inst.Prec.F64); }
+        return Option.None;
+    }
+
+    // The bit of the lane's sign.
+    pub fn sign(self) -> u64 {
+        return 1u64 <<% ((self.w * 8 - 1) as u64);
+    }
+
+    // All bits of a lane.
+    pub fn ones(self) -> u64 {
+        if self.w >= 8 { return 0xffff_ffff_ffff_ffff; }
+        return (1u64 <<% ((self.w * 8) as u64)) - 1;
+    }
+}
+
+// A vector operand an op only reads: its register, or the memory of the `vec.load` that was left
+// to the op.
+pub enum VSrc {
+    R(asm.Xmm),
+    M(asm.Mem),
+}
+
+impl Copy for VSrc {}
+
+// The encoding of one vector instruction.
+pub enum Form {
+    Sse,
+    X,
+    Y,
+}
+
+impl Copy for Form {}
+
+// The index scale and the operand size of lanes of `w` bytes (1, 2, 4, 8).
+pub fn scale_of(w: u32) -> asm.Scale {
+    if w == 1 { return asm.Scale.S1; }
+    if w == 2 { return asm.Scale.S2; }
+    if w == 4 { return asm.Scale.S4; }
+    return asm.Scale.S8;
+}
+
+pub fn size_of(w: u32) -> asm.Size {
+    if w == 1 { return asm.Size.B; }
+    if w == 2 { return asm.Size.W; }
+    if w == 4 { return asm.Size.D; }
+    return asm.Size.Q;
+}
+
+// The memory operand of lane `k` (`w` bytes per lane) of the vector at `m`.
+pub fn lane(m: asm.Mem, k: u32, w: u32) -> Result<asm.Mem, cg.Fault> {
+    return cg.disp(m, (k as i64) * (w as i64));
+}
+
+impl cg.Cg {
+    // ---- shapes
+
+    pub fn vshape(&self, t: u32) -> Result<Sh, cg.Fault> {
+        return Result.Err(cg.not_built("simd.vshape"));
+    }
+
+    pub fn voshape(&self, o: cg.Opnd) -> Result<Sh, cg.Fault> {
+        return Result.Err(cg.not_built("simd.voshape"));
+    }
+
+    // The float precision of a shape's lanes; other lanes are unsupported.
+    pub fn vprec(&self, sh: Sh) -> Result<inst.Prec, cg.Fault> {
+        match sh.float() {
+            Option.Some(p) => { return Result.Ok(p); }
+            Option.None => { return Result.Err(cg.unsup("float vector op on other lanes")); }
+        }
+    }
+
+    // The int type of a shape's lanes.
+    pub fn vint(&self, sh: Sh) -> Result<arith.IntTy, cg.Fault> {
+        match sh.int() {
+            Option.Some(t) => { return Result.Ok(t); }
+            Option.None => { return Result.Err(cg.bad("int vector op on float lanes")); }
+        }
+    }
+
+    // ---- encodings
+
+    // The form of an instruction on a 128-bit (`wide`: 256-bit) register in this fn; a 256-bit
+    // one marks the upper halves dirty.
+    pub fn vform(&mut self, wide: bool) -> Result<Form, cg.Fault> {
+        return Result.Err(cg.not_built("simd.vform"));
+    }
+
+    // Vector instructions are VEX-encoded.
+    pub fn vex(&self) -> bool {
+        return self.fx.avx;
+    }
+
+    // Clears the `ymm` upper halves if a 256-bit instruction dirtied them.
+    pub fn vclean(&mut self) -> Result<(), cg.Fault> {
+        if !self.ydirty { return Result.Ok(()); }
+        return Result.Err(cg.not_built("simd.vclean"));
+    }
+
+    // `vzeroupper`, whatever the state.
+    pub fn vzeroupper(&mut self) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vzeroupper"));
+    }
+
+    // d = s, whole registers.
+    pub fn vmov(&mut self, wide: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vmov"));
+    }
+
+    // d = s for a value of `size` bytes.
+    pub fn vmov_sized(&mut self, size: u32, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vmov_sized"));
+    }
+
+    pub fn vzero(&mut self, d: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vzero"));
+    }
+
+    // d = all ones.
+    pub fn vones(&mut self, wide: bool, d: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vones"));
+    }
+
+    // x = the low `s` bytes of g, zeros above.
+    pub fn vmovd_xg(&mut self, s: asm.Size, x: asm.Xmm, g: asm.Gpr) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vmovd_xg"));
+    }
+
+    // g = the low `s` bytes of x.
+    pub fn vmovd_gx(&mut self, s: asm.Size, g: asm.Gpr, x: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vmovd_gx"));
+    }
+
+    // The flags of `ptest a, b`.
+    pub fn vptest(&mut self, wide: bool, a: asm.Xmm, b: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vptest"));
+    }
+
+    // d = the upper 128 bits of the `ymm` s.
+    pub fn vhigh(&mut self, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vhigh"));
+    }
+
+    // The upper 128 bits of the `ymm` d = s.
+    pub fn vset_high(&mut self, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vset_high"));
+    }
+
+    // ---- values
+
+    // Loads the `size` bytes of a vector at m into x; the bytes above are zero. Uses `cg.S0`
+    // for a 2-byte value.
+    pub fn vload(&mut self, x: asm.Xmm, m: asm.Mem, size: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vload"));
+    }
+
+    // Stores the low `size` bytes of x at m.
+    pub fn vstore(&mut self, m: asm.Mem, x: asm.Xmm, size: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vstore"));
+    }
+
+    // The streaming store of a vector of shape sh to m; a vector narrower than 16 bytes is
+    // stored plainly.
+    pub fn vstore_nt(&mut self, m: asm.Mem, x: asm.Xmm, sh: Sh) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vstore_nt"));
+    }
+
+    // The home of a vector operand, holding its bytes.
+    pub fn vmem(&mut self, o: cg.Opnd) -> Result<asm.Mem, cg.Fault> {
+        return Result.Err(cg.not_built("simd.vmem"));
+    }
+
+    // A vector operand in a register the op may overwrite.
+    pub fn vget(&mut self, o: cg.Opnd, size: u32) -> Result<asm.Xmm, cg.Fault> {
+        return Result.Err(cg.not_built("simd.vget"));
+    }
+
+    // A vector operand in a register the op must not write.
+    pub fn vread(&mut self, o: cg.Opnd, size: u32) -> Result<asm.Xmm, cg.Fault> {
+        return Result.Err(cg.not_built("simd.vread"));
+    }
+
+    // `vread`, or the memory of the load left to this op.
+    pub fn vsrc(&mut self, o: cg.Opnd, sh: Sh) -> Result<VSrc, cg.Fault> {
+        return Result.Err(cg.not_built("simd.vsrc"));
+    }
+
+    // Defines the vector result v from register x, which the op allocated or took.
+    pub fn vput(&mut self, v: u32, x: asm.Xmm, size: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vput"));
+    }
+
+    // Zeroes the bytes of x above a value of `size` bytes.
+    pub fn vnorm(&mut self, x: asm.Xmm, size: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vnorm"));
+    }
+
+    // ---- constants
+
+    // d = `b`: 16 bytes (repeated in the upper half of a `ymm`) or 32.
+    pub fn vconst(&mut self, d: asm.Xmm, wide: bool, b: &[u8]) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vconst"));
+    }
+
+    // d = `value` in every lane of `w` bytes.
+    pub fn vsplat(&mut self, d: asm.Xmm, wide: bool, w: u32, value: u64) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vsplat"));
+    }
+
+    // Copies lane 0 (`w` bytes) of x into every lane.
+    pub fn vbroadcast(&mut self, w: u32, wide: bool, x: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vbroadcast"));
+    }
+
+    // d = s where the full-lane mask m is set, else d; t is clobbered.
+    pub fn vblend(&mut self, wide: bool, d: asm.Xmm, s: asm.Xmm, m: asm.Xmm, t: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vblend"));
+    }
+
+    // d = d > s per lane of `w` bytes as a full-lane mask. Unsigned: clobbers `cg.xs1()`.
+    pub fn vcmp_gt(&mut self, w: u32, signed: bool, wide: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vcmp_gt"));
+    }
+
+    // Makes each lane (`w` bytes) of the `size`-byte mask in x all ones if any of its bits is
+    // set, else zero; zero bytes above `size` stay zero. Clobbers `cg.xs1()`, which x is not.
+    pub fn vmask_norm(&mut self, x: asm.Xmm, size: u32, w: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.vmask_norm"));
+    }
+
+    // `mask.all` (`all`) or `mask.none` of type rt.
+    pub fn v_mask_const(&mut self, all: bool, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd.v_mask_const"));
+    }
+}

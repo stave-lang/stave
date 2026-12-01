@@ -1,0 +1,16 @@
+// `betool emit FILE`: loads IR text FILE and prints the link input text (contracts/obj-input.md)
+// of its x86-64 image, for the target, mode, and level the text names: what `x64.module.emit`
+// and `finish` leave in the image. A fn the code generator does not lower yet has, in place of
+// its `func` record with its `hex`, `reloc`, and `row` lines, the one line
+//   unsupported NAME ENTRY
+// with NAME the fn's symbol and ENTRY the entry that is not built (`ops.int_bin`), both quoted
+// as the text quotes names; such a text is no link input, and `betool link` refuses it.
+// Exit 0 printed; 1 the IR text or the module refused (stage0 refuses it too); 2 usage, an
+// unreadable FILE, or the verb is not built.
+import std.io;
+import std.string;
+
+pub fn run(args: &[string.String]) -> i32 {
+    io.eprint("betool: emit is not built\n");
+    return 2;
+}

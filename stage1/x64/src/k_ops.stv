@@ -1,0 +1,19 @@
+// The AVX-512 mode, continued: integer scans, saturating and checked multiplies, division by a
+// constant, bit counts, permutes, table lookups, compress / expand, gathers / scatters,
+// streaming stores, and 8-bit lanes shifted by a vector. Only the five features of the mode's
+// set are used; what no instruction sequence does well runs lane by lane on the home bytes.
+import cg;
+
+impl cg.Cg {
+    // The ops `k.kvec_emit` hands on: `a` the operands, `ty` and `res` the result type and
+    // value (`cg.NONE`: none).
+    pub fn kops_emit(&mut self, op: u16, a: cg.Args, ty: u32, res: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k_ops.kops_emit"));
+    }
+
+    // 8-bit lanes shifted by a vector of amounts. Amounts of 8 or more trap (`vec.shl`,
+    // `vec.shr`) or are masked (`vec.shl.wrap`).
+    pub fn k_shift_bytes(&mut self, op: u16, a: cg.Opnd, amt: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("k_ops.k_shift_bytes"));
+    }
+}

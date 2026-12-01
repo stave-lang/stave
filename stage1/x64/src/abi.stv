@@ -1,0 +1,172 @@
+// Value classes and the Stave calling convention on x86-64 (System V AMD64).
+//
+// - A scalar of integer class (ints, `bool`, `char`, thin pointers, `f16` / `bf16` as their bits)
+//   is one INTEGER eightbyte, passed and returned normalized to 64 bits (sign-extended when
+//   signed, zero-extended otherwise).
+// - `f32` / `f64`: one SSE eightbyte (`xmm0`..`xmm7`, return `xmm0`).
+// - An aggregate (tuple, struct, array, enum, fat pointer, fn value) is classified per eightbyte
+//   as System V classifies a C struct of the same layout; up to 16 bytes go in registers when
+//   every eightbyte fits the registers left, else on the stack; a larger one is MEMORY. A
+//   zero-sized value takes nothing.
+// - Returns: `rax` / `xmm0`; an aggregate up to 16 bytes in `rax`, `rdx`, `xmm0`, `xmm1` by
+//   eightbyte class; a larger one through the hidden pointer in `rdi`, returned in `rax`.
+// - `rbx rbp r12`..`r15` are callee-saved, every other register caller-saved; `rsp` is 16-byte
+//   aligned at every call.
+// - A fn-value call passes the environment word as one more INTEGER argument after the declared
+//   ones.
+// - Stack arguments: 8-byte slots, the first argument lowest, the area rounded up to 16.
+// - A vector or mask of up to 16 bytes is one argument in the next of `xmm0`..`xmm7`, a wider
+//   one in the `ymm` / `zmm` view of it; with no register left its bytes go on the stack at an
+//   offset aligned to its size, at most 16. An aggregate with a vector or mask inside is MEMORY.
+//   A mask travels as the vector of its lanes, one of more than 32 bytes as its bits in a
+//   general register.
+// The convention follows the types of a signature only, never the features of either side.
+import asm;
+import inst;
+import be.layout;
+import ir.model;
+import std.vec;
+
+// How a value of a type is held.
+pub enum VCls {
+    // An integer-class scalar of `bytes` bytes, held normalized in a general register.
+    G { bytes: u8, signed: bool },
+    // `f32` / `f64` in the low lane of an `xmm` register.
+    X(inst.Prec),
+    // A value in memory (aggregate or fat pointer): its home holds `size` bytes.
+    M { size: u32, al: u32 },
+    // A vector or mask of `size` bytes, lanes in order from the lowest address, a mask as one
+    // lane of its width per lane, all ones or zero. Its home holds the bytes; an op has it in an
+    // `xmm` / `ymm` / `zmm` register with zeros above `size` up to 16.
+    V { size: u32 },
+    // A mask of `n` lanes of `w` bytes in a fn compiled for the AVX-512 set: one bit per lane in
+    // a mask register, zero from bit `n` up; its home is 8 bytes holding those bits. In memory
+    // behind a pointer, in an aggregate, and at a call it keeps the form of `V`.
+    K { n: u32, w: u32 },
+}
+
+impl Copy for VCls {}
+
+impl VCls {
+    // Size and alignment of the frame home of a value of this class.
+    pub fn home(self) -> (u32, u32) {
+        return match self {
+            VCls.G.{ bytes: _, signed: _ } => (8u32, 8u32),
+            VCls.X(_) => (8u32, 8u32),
+            VCls.K.{ n: _, w: _ } => (8u32, 8u32),
+            VCls.M.{ size, al } => ((size + 7) / 8 * 8, if al > 8 then al else 8u32),
+            VCls.V.{ size } => (if size > 8 then size else 8u32, if size > 8 then size else 8u32),
+        };
+    }
+
+    // The class the value has at a call: a mask register value travels as the vector of its
+    // lanes, or as its bits (an integer) when that vector has more than 32 bytes.
+    pub fn boundary(self) -> VCls {
+        match self {
+            VCls.K.{ n, w } => {
+                if n * w <= 32 { return VCls.V.{ size: n * w }; }
+                return VCls.G.{ bytes: 8, signed: false };
+            }
+            _ => { return self; }
+        }
+    }
+
+    // The value takes a `ymm` or `zmm` register at a call.
+    pub fn wide_at_boundary(self) -> bool {
+        return match self.boundary() {
+            VCls.V.{ size } => size > 16,
+            _ => false,
+        };
+    }
+}
+
+// The largest aggregate held by value (frame offsets are `i32`).
+pub const MAX_VALUE_SIZE: u64 = 0x1000_0000;
+
+// The class of every type of the module (`None`: no value of the type can be held: unsized, too
+// large, a vector wider than `vmax` bytes or with f16 / bf16 lanes). `vmax`: the widest vector
+// register of the fn in bytes (16, 32, or 64); `kmask`: masks live in mask registers.
+pub fn classify_all(m: &model.Module, l: &layout.Layouts, vmax: u32, kmask: bool) -> vec.Vec<Option<VCls>> {
+    let n = m.types.len();
+    let mut out = vec.Vec::<Option<VCls>>.with_capacity(n);
+    for i in 0..n {
+        out.push(Option.None);
+    }
+    return out;
+}
+
+// The class of one eightbyte of an aggregate.
+pub enum Eb {
+    Int,
+    Sse,
+}
+
+impl Copy for Eb {}
+
+// The eightbyte classes of an aggregate of at most 16 bytes: (count, first, second); count 0
+// when it is larger, empty, or has a vector or mask inside (such an aggregate is MEMORY).
+pub fn eightbytes(m: &model.Module, l: &layout.Layouts, t: u32, size: u32) -> (u8, Eb, Eb) {
+    return (0, Eb.Int, Eb.Int);
+}
+
+// A register holding one eightbyte (or a scalar).
+pub enum Piece {
+    G(asm.Gpr),
+    X(asm.Xmm),
+}
+
+impl Copy for Piece {}
+
+// The registers of an aggregate passed eightbyte by eightbyte: `p[0..n]`, n 1 or 2.
+pub struct Pieces {
+    pub n: u8,
+    pub p: [Piece; 2],
+}
+
+impl Copy for Pieces {}
+
+// Where one argument lives at a call.
+pub enum Loc {
+    // Zero-sized: nothing is passed.
+    Ignore,
+    // A scalar in one register.
+    Reg(Piece),
+    // An aggregate in one or two registers.
+    Regs(Pieces),
+    // A vector or mask in an `xmm` register (its `ymm` / `zmm` view for a wider value).
+    Vec(asm.Xmm),
+    // At this offset of the stack argument area: `[rsp + off]` at the call, `[rbp + 16 + off]`
+    // in the callee (from the entry frame of a callee that realigns its stack).
+    Stack(u32),
+}
+
+impl Copy for Loc {}
+
+// Where the return value lives.
+pub enum RetLoc {
+    None,
+    Reg(Piece),
+    Regs(Pieces),
+    // A vector or mask in `xmm0` (its wider view for a wider value).
+    Vec,
+    // Through the hidden pointer in `rdi`; the callee returns it in `rax`.
+    Sret,
+}
+
+impl Copy for RetLoc {}
+
+pub struct CallAbi {
+    pub args: vec.Vec<Loc>,
+    pub ret: RetLoc,
+    // Size of the stack argument area, a multiple of 16.
+    pub stack: u32,
+}
+
+pub const ARG_GPRS: [asm.Gpr; 6] = [asm.RDI, asm.RSI, asm.RDX, asm.RCX, asm.R8, asm.R9];
+
+// The call ABI of a signature under the classes `cls`; `None` when a parameter or the return
+// type has no class. `ret`: the return type, `model.NONE` for none. `env`: one more INTEGER
+// argument after `params` (the environment of a fn value).
+pub fn call_abi(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], params: &[u32], ret: u32, env: bool) -> Option<CallAbi> {
+    return Option.None;
+}

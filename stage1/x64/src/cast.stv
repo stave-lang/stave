@@ -1,0 +1,52 @@
+// Scalar casts: `cast` (exact), `cast.wrap`, `cast.sat`, `cast.round`, `cast.try` between ints,
+// `bool`, `char`, floats (f16 / bf16 as their bits), and thin pointers. `cast` is called by
+// `dispatch`; the other entries are the conversion steps the vector casts share.
+import asm;
+import cg;
+import inst;
+import ir.arith;
+
+impl cg.Cg {
+    // The cast `op` (`cast` .. `cast.wrap`) of a to type rt.
+    pub fn cast(&mut self, op: u16, a: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("cast.cast"));
+    }
+
+    // (none variant, some variant, payload type) of an `Option`-shaped enum type.
+    pub fn option_shape(&self, t: u32) -> Result<(u32, u32, u32), cg.Fault> {
+        return Result.Err(cg.not_built("cast.option_shape"));
+    }
+
+    // Allocates and zeroes the `Option` result v of type rt (`some`: its some variant); returns
+    // its home, the payload offset, and the payload size.
+    pub fn option_home(&mut self, rt: u32, some: u32, v: u32) -> Result<(asm.Mem, i64, u32), cg.Fault> {
+        return Result.Err(cg.not_built("cast.option_home"));
+    }
+
+    // Clamps the normalized value r of source type s to the range of t.
+    pub fn sat_clamp(&mut self, r: asm.Gpr, s: arith.IntTy, t: arith.IntTy) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("cast.sat_clamp"));
+    }
+
+    // Jumps to `fail` unless the normalized value r of type s is in the range of t.
+    pub fn range_jump(&mut self, r: asm.Gpr, s: arith.IntTy, t: arith.IntTy, fail: asm.Label) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("cast.range_jump"));
+    }
+
+    // x = the normalized integer r of type s as a float of precision p.
+    pub fn cvt_int(&mut self, p: inst.Prec, x: asm.Xmm, r: asm.Gpr, s: arith.IntTy) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("cast.cvt_int"));
+    }
+
+    // r = the float in `cg.xs0()` as a `t`: saturating, truncating, NaN to 0. Clobbers both
+    // scratch `xmm` registers.
+    pub fn f64_to_int_sat(&mut self, r: asm.Gpr, t: arith.IntTy) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("cast.f64_to_int_sat"));
+    }
+
+    // r = the float in `cg.xs0()` as an i64 when it is integral and in the range of t, else a
+    // jump to `lnone`; may jump to `lsome` (u64 values from 2^63).
+    pub fn float_try_int(&mut self, r: asm.Gpr, t: arith.IntTy, lnone: asm.Label, lsome: asm.Label) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("cast.float_try_int"));
+    }
+}

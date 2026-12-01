@@ -1,0 +1,66 @@
+// Vector memory ops outside the AVX-512 mode: `vec.load`, `vec.store` and their aligned,
+// streaming, and masked forms, `vec.gather`, `vec.scatter`, with their bounds and alignment
+// checks. The `v_*` entries are called by `dispatch`; `vslice`, `vbase`, `valigned`, and
+// `kmasked_check` are shared with the AVX-512 mode.
+import asm;
+import cg;
+
+// The length of a vector memory operand: a slice's, in a register, or an array's.
+pub enum VLen {
+    R(asm.Gpr),
+    K(u64),
+}
+
+impl Copy for VLen {}
+
+impl cg.Cg {
+    // The address of element i (lanes of `w` bytes) of the slice or array behind s.
+    pub fn vslice(&mut self, s: cg.Opnd, i: cg.Opnd, w: u32) -> Result<asm.Mem, cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.vslice"));
+    }
+
+    // Traps `Bounds` unless i is a multiple of the lane count n.
+    pub fn valigned(&mut self, i: cg.Opnd, n: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.valigned"));
+    }
+
+    // The address and the length of the slice or array behind s.
+    pub fn vbase(&mut self, s: cg.Opnd) -> Result<(asm.Gpr, VLen), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.vbase"));
+    }
+
+    // The bounds check of a masked access for masks of up to 64 lanes: `bits` the mask's bits,
+    // i the first element, `len` the length.
+    pub fn kmasked_check(&mut self, bits: asm.Gpr, i: asm.Gpr, len: VLen) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.kmasked_check"));
+    }
+
+    // `vec.load` (`aligned`: `vec.load_aligned`) of type rt from element i of s.
+    pub fn v_load(&mut self, aligned: bool, s: cg.Opnd, i: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.v_load"));
+    }
+
+    pub fn v_store(&mut self, aligned: bool, s: cg.Opnd, i: cg.Opnd, v: cg.Opnd) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.v_store"));
+    }
+
+    pub fn v_store_stream(&mut self, s: cg.Opnd, i: cg.Opnd, v: cg.Opnd) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.v_store_stream"));
+    }
+
+    pub fn v_load_masked(&mut self, s: cg.Opnd, i: cg.Opnd, m: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.v_load_masked"));
+    }
+
+    pub fn v_store_masked(&mut self, s: cg.Opnd, i: cg.Opnd, v: cg.Opnd, m: cg.Opnd) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.v_store_masked"));
+    }
+
+    pub fn v_gather(&mut self, s: cg.Opnd, idx: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.v_gather"));
+    }
+
+    pub fn v_scatter(&mut self, s: cg.Opnd, idx: cg.Opnd, v: cg.Opnd) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_mem.v_scatter"));
+    }
+}

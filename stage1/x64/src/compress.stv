@@ -1,0 +1,23 @@
+// `vec.compress` / `vec.expand` with shuffle-control tables in read-only data: the mask bits
+// index a table of lane indices and one shuffle moves every lane at once. A module gets the
+// tables its shapes need and no others: `define` declares and defines them in the image (the
+// module level calls it), `v_compress_packed` is the table-driven lowering (`simd_shape` falls
+// back to lanes where a shape has none).
+import cg;
+import ir.model;
+import obj.image;
+
+// Defines the tables the `compress` / `expand` shapes of `m` use, for fns of the module
+// `baseline` and their own features: per table of `cg.NTAB` its symbol, `cg.NONE` for a table
+// no shape needs.
+pub fn define(m: &model.Module, baseline: u64, img: &mut image.Image) -> Result<[u32; cg.NTAB], cg.Fault> {
+    return Result.Err(cg.not_built("compress.define"));
+}
+
+impl cg.Cg {
+    // The table-driven form of `vec.compress` (`expand`: `vec.expand`), where the shape has
+    // one; false: nothing emitted.
+    pub fn v_compress_packed(&mut self, expand: bool, a: cg.Opnd, m: cg.Opnd, rt: u32, rv: u32) -> Result<bool, cg.Fault> {
+        return Result.Err(cg.not_built("compress.v_compress_packed"));
+    }
+}

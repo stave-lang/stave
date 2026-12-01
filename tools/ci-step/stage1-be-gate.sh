@@ -20,8 +20,11 @@
 # the non-empty ones, sorted. It prints one line `stage1-be-gate: UNIT: N compared, M equal` (or
 # the unit's own counts) and prints each difference.
 #
-# Units: obj layout plan stack x64enc x64vex x64evex. The corpus is made only when a named unit reads it
-# (every unit but those in NO_CORPUS).
+# Units: obj layout plan stack x64enc x64vex x64evex x64mod x64fn. The corpus is made only when a named unit
+# reads it (every unit but those in NO_CORPUS). The units of the code generator share
+# tools/ci-step/be-gate/lib.sh (stage0's link input texts, the landed lowerings of
+# be-gate/ops-UNIT.txt); `x64fn` compares a fn once every lowering it needs is landed
+# (be-gate/x64fn.sh).
 #   tools/ci-step/run.sh stage1-be-gate [UNIT...]
 # STAVE_BE_CORPUS=keep reuses the corpus an earlier run left (for work on one unit: the texts
 # are stage0's, so they stay valid until stage0, std, or a root changes). A gate run leaves it unset.
@@ -34,7 +37,7 @@ PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 BETOOL="$OUT/betool"
 TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
-UNITS="obj layout plan stack x64enc x64vex x64evex"
+UNITS="obj layout plan stack x64enc x64vex x64evex x64mod x64fn"
 # units whose gate reads no text of this corpus (`stack` makes texts of its own)
 NO_CORPUS="x64enc x64vex x64evex stack"
 export STAVE_STD_DIR="$ROOT"
