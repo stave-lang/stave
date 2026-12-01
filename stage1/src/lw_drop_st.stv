@@ -1,0 +1,67 @@
+// The private state of the owners (`lw_sched`, `lw_temp`, `lw_drop`, `lw_glue`): what the job
+// did with the drop schedule of its bodies, stage0's `Tested` and `Ledger`. Only those files
+// read or write it (every other file asks through their methods: `scheduled`, `runs`,
+// `decided`, `flagged`, `check_asked`); whoever writes those files owns this one and adds what
+// they need here (a field with its value in `new` and in `reset`), never to `lw.Lower`.
+//
+// The schedule is the drop rows of the MIR (`mir.d_*`) of the job's fn and of its closure
+// bodies, which follow it: rows `lo..hi` of the pool, each keyed by syntax (point, owner). The
+// per-row columns here are indexed by row minus `lo`.
+import std.vec;
+
+pub struct St {
+    pub lo: u32,
+    pub hi: u32,
+    // per row: a tested drop this instance keeps (not in an arm it deletes); its owner has a
+    // flag in the instance
+    pub kept: vec.Vec<bool>,
+    pub flag: vec.Vec<bool>,
+    // per row: decided (emitted, or left out because the owner holds no value there or its
+    // type has no drop glue in this instance); emitted, at most once
+    pub asked: vec.Vec<bool>,
+    pub consumed: vec.Vec<bool>,
+    // the values the open statements made, by key (statement node, first and last token):
+    // true a temporary, false a value whose type has no drop glue in this instance
+    pub md_stmt: vec.Vec<u32>,
+    pub md_from: vec.Vec<u32>,
+    pub md_to: vec.Vec<u32>,
+    pub md_temp: vec.Vec<bool>,
+    // the statements lowered: node, first token
+    pub op_node: vec.Vec<u32>,
+    pub op_tok: vec.Vec<u32>,
+}
+
+pub fn new() -> St {
+    return St.{
+        lo: 0,
+        hi: 0,
+        kept: vec.Vec::<bool>.new(),
+        flag: vec.Vec::<bool>.new(),
+        asked: vec.Vec::<bool>.new(),
+        consumed: vec.Vec::<bool>.new(),
+        md_stmt: vec.Vec::<u32>.new(),
+        md_from: vec.Vec::<u32>.new(),
+        md_to: vec.Vec::<u32>.new(),
+        md_temp: vec.Vec::<bool>.new(),
+        op_node: vec.Vec::<u32>.new(),
+        op_tok: vec.Vec::<u32>.new(),
+    };
+}
+
+impl St {
+    // Back to empty, for the next job.
+    pub fn reset(&mut self) {
+        self.lo = 0;
+        self.hi = 0;
+        self.kept.clear();
+        self.flag.clear();
+        self.asked.clear();
+        self.consumed.clear();
+        self.md_stmt.clear();
+        self.md_from.clear();
+        self.md_to.clear();
+        self.md_temp.clear();
+        self.op_node.clear();
+        self.op_tok.clear();
+    }
+}

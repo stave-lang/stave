@@ -1,0 +1,92 @@
+// The type shortcuts of lowering (`lw`): the types every form names (made in `self.tab`), and
+// what a type is without asking an instance fact. A type that is NONE, the error type, or not
+// decided has none of the shapes asked for.
+import lw;
+import tc_rows;
+import ir.types;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    fn is_type(&self, t: u32) -> bool {
+        return t != NONE && t != types.ERR && t != tc_rows.UNK;
+    }
+
+    pub fn t_bool(&mut self) -> u32 {
+        return self.tab.key(types.TK_BOOL, 0, 0);
+    }
+
+    pub fn t_unit(&mut self) -> u32 {
+        return self.tab.unit();
+    }
+
+    // The int type of width code w (`types.W_*`).
+    pub fn t_int(&mut self, signed: bool, w: u32) -> u32 {
+        return self.tab.int(signed, w);
+    }
+
+    pub fn t_usize(&mut self) -> u32 {
+        return self.tab.usize_t();
+    }
+
+    pub fn t_u32(&mut self) -> u32 {
+        return self.tab.int(false, types.W_32);
+    }
+
+    pub fn t_ref(&mut self, mutable: bool, t: u32) -> u32 {
+        return self.tab.mk_ref(mutable, t);
+    }
+
+    pub fn t_ptr(&mut self, mutable: bool, t: u32) -> u32 {
+        return self.tab.mk_ptr(mutable, t);
+    }
+
+    // A pointer type like `like` (reference or raw, the same mutability) to inner; `&mut inner`
+    // when `like` is no pointer.
+    pub fn ptr_like(&mut self, like: u32, inner: u32) -> u32 {
+        if self.is_type(like) {
+            let tag = self.tab.tag_of(like);
+            let mutable = self.tab.a_of(like) != 0;
+            if tag == types.TK_PTR { return self.tab.mk_ptr(mutable, inner); }
+            if tag == types.TK_REF { return self.tab.mk_ref(mutable, inner); }
+        }
+        return self.tab.mk_ref(true, inner);
+    }
+
+    pub fn is_unit(&self, t: u32) -> bool {
+        return self.is_type(t) && self.tab.tag_of(t) == types.TK_TUPLE && self.tab.x(t).len() == 0;
+    }
+
+    pub fn is_never(&self, t: u32) -> bool {
+        return self.is_type(t) && self.tab.tag_of(t) == types.TK_NEVER;
+    }
+
+    // The IR return type of a fn that returns t: NONE for no type, unit, and `never`.
+    pub fn ret_of(&self, t: u32) -> u32 {
+        if !self.is_type(t) || self.is_unit(t) || self.is_never(t) { return NONE; }
+        return t;
+    }
+
+    // Of a reference or raw pointer type: (the pointee, mutable, raw); of any other type the
+    // pointee is NONE.
+    pub fn pointee(&self, t: u32) -> (u32, bool, bool) {
+        if !self.is_type(t) { return (NONE, false, false); }
+        let tag = self.tab.tag_of(t);
+        if tag != types.TK_REF && tag != types.TK_PTR { return (NONE, false, false); }
+        return (self.tab.b_of(t), self.tab.a_of(t) != 0, tag == types.TK_PTR);
+    }
+
+    // Whether t is a vector or a mask type.
+    pub fn is_simd(&self, t: u32) -> bool {
+        if !self.is_type(t) { return false; }
+        let tag = self.tab.tag_of(t);
+        return tag == types.TK_VECTOR || tag == types.TK_MASK;
+    }
+
+    // The type of node row n in this instance (NONE: it has none).
+    pub fn nty(&mut self, x: &lw.In, n: u32) -> u32 {
+        let t = x.nty[n as usize];
+        if !self.is_type(t) { return NONE; }
+        return self.sub(x, t);
+    }
+}

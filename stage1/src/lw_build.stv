@@ -1,0 +1,140 @@
+// The body builder of lowering (`lw`), stage0's `FuncBuilder`: the rows of the fn being
+// built (`self.f.b`, `lw_build_st.Bld`) and their layout into the module. Blocks are
+// numbered as they are made, an instruction goes to the current block, any block can be
+// continued (`switch_to`); `finish` sorts the rows by block (stable), puts the slots and
+// entry stores first in `b0`, and appends the body to the module as the raw body of a new
+// fn. None of its ops reads the program. Not written yet: every fn here answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // Starts the body of the fn being built: `b0` with one param per type of params,
+    // current.
+    pub fn b_new(&mut self, params: &[u32]) {
+        self.stub(lw.U_BUILD, "b_new");
+    }
+
+    // A new block, without params or terminator.
+    pub fn create_block(&mut self) -> u32 {
+        self.stub(lw.U_BUILD, "create_block");
+        return NONE;
+    }
+
+    // One more param of type t for block b: its value.
+    pub fn add_param(&mut self, b: u32, t: u32) -> u64 {
+        self.stub(lw.U_BUILD, "add_param");
+        return lw.NO;
+    }
+
+    // Block b is current.
+    pub fn switch_to(&mut self, b: u32) {
+        self.stub(lw.U_BUILD, "switch_to");
+    }
+
+    // The current block.
+    pub fn current(&mut self) -> u32 {
+        self.stub(lw.U_BUILD, "current");
+        return NONE;
+    }
+
+    // Whether block b has its terminator.
+    pub fn is_terminated(&mut self, b: u32) -> bool {
+        self.stub(lw.U_BUILD, "is_terminated");
+        return false;
+    }
+
+    // The instructions emitted from here on have site row s (NONE: none).
+    pub fn set_site(&mut self, s: u32) {
+        self.stub(lw.U_BUILD, "set_site");
+    }
+
+    // Emits into the current block the instruction op (a terminal of the IR text
+    // grammar; for `IR_T_INTR` intr is the job's intrinsic index, else NONE) with result
+    // type t (NONE: no result) and these operands. Its result (`NO`: none).
+    pub fn inst(&mut self, op: u16, intr: u32, t: u32, args: &[u64]) -> u64 {
+        self.stub(lw.U_BUILD, "inst");
+        return lw.NO;
+    }
+
+    // `inst` with the last k waiting operands of the operand stack, which it takes.
+    pub fn inst_ops(&mut self, op: u16, intr: u32, t: u32, k: usize) -> u64 {
+        self.stub(lw.U_BUILD, "inst_ops");
+        return lw.NO;
+    }
+
+    // A slot whose pointer has type pt, at position `at` among the slots of `b0`: the
+    // pointer.
+    pub fn slot_at(&mut self, pt: u32, at: usize) -> u64 {
+        self.stub(lw.U_BUILD, "slot_at");
+        return lw.NO;
+    }
+
+    // The number of slots of `b0`.
+    pub fn slot_count(&mut self) -> usize {
+        self.stub(lw.U_BUILD, "slot_count");
+        return 0;
+    }
+
+    // A store of v through p in `b0`, after the slots and the entry stores made before.
+    pub fn entry_store(&mut self, p: u64, v: u64) {
+        self.stub(lw.U_BUILD, "entry_store");
+    }
+
+    // The int constant (hi, lo) (an i128 in two's complement) as an operand.
+    pub fn konst_int(&mut self, hi: u64, lo: u64) -> u64 {
+        self.stub(lw.U_BUILD, "konst_int");
+        return lw.NO;
+    }
+
+    // The float constant of kind (`ir.model.C_F*`) with these bits as an operand.
+    pub fn konst_f(&mut self, kind: u8, bits: u64) -> u64 {
+        self.stub(lw.U_BUILD, "konst_f");
+        return lw.NO;
+    }
+
+    // Ends the current block with a branch to b.
+    pub fn br(&mut self, b: u32, args: &[u64]) {
+        self.stub(lw.U_BUILD, "br");
+    }
+
+    // Ends the current block with a branch on c: to t with ta when true, else to e with
+    // ea.
+    pub fn cbr(&mut self, c: u64, t: u32, ta: &[u64], e: u32, ea: &[u64]) {
+        self.stub(lw.U_BUILD, "cbr");
+    }
+
+    // One more case, value (hi, lo) to block b, of the `switch` made next.
+    pub fn case_add(&mut self, hi: u64, lo: u64, b: u32) {
+        self.stub(lw.U_BUILD, "case_add");
+    }
+
+    // Ends the current block with a switch on scrut over the cases added, else to
+    // default.
+    pub fn switch(&mut self, scrut: u64, default: u32) {
+        self.stub(lw.U_BUILD, "switch");
+    }
+
+    // Ends the current block with a return of v (`NO`: of nothing).
+    pub fn ret(&mut self, v: u64) {
+        self.stub(lw.U_BUILD, "ret");
+    }
+
+    // Ends the current block as one no path leaves.
+    pub fn unreachable(&mut self) {
+        self.stub(lw.U_BUILD, "unreachable");
+    }
+
+    // Every block without a terminator gets `unreachable`.
+    pub fn seal_unreached(&mut self) {
+        self.stub(lw.U_BUILD, "seal_unreached");
+    }
+
+    // Appends the body to m as the raw body of a new fn (the last one of m). False: the
+    // builder was misused, and the job is an internal error.
+    pub fn finish(&mut self, m: &mut model.Module) -> bool {
+        self.stub(lw.U_BUILD, "finish");
+        return false;
+    }
+}

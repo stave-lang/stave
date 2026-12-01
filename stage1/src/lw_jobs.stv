@@ -1,0 +1,48 @@
+// The job driver of lowering (`lw`), stage0's rounds as one queue: the roots, then every job
+// in index order, each to its end before the next begins; then the module's assembly. A
+// job's kind (the body, a dispatch plan, the trap of a fn the target lacks, a declaration
+// alone, drop glue) and the lookup of its requests when it is over (new ones appended with
+// it as parent, in the order it made them, under the depth limit) belong here: only this
+// file knows the queue. Written: the queue, and the refusal of a body with a fact not
+// decided. Not written: the job kinds and the request lookup.
+import lw;
+import lw_job_st;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // Lowers the program into m. False: a job ended in a refusal or an internal error
+    // (`self.state`, `self.err_msg`), and m is not a module.
+    pub fn lower_all(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
+        self.roots(x);
+        self.static_list(x);
+        let mut j: usize = 0;
+        while j < self.jobs.len() {
+            if !self.lower_job(x, m, j) { return false; }
+            j = j + 1;
+        }
+        self.begin_assembly();
+        self.assemble(x, m);
+        return self.end_assembly();
+    }
+
+    // Lowers job j to its end. A body with a fact not decided is refused before any of it is
+    // lowered. False as for `lower_all`.
+    pub fn lower_job(&mut self, x: &lw.In, m: &mut model.Module, j: usize) -> bool {
+        self.reset_job(x, j);
+        if self.jobs.kind.as_slice()[j] == lw_job_st.J_GLUE {
+            self.push_glue(self.jobs.ty.as_slice()[j]);
+        } else {
+            let why = self.body_why(x, self.decl);
+            if why != 0 {
+                self.unsupported_as(why);
+            } else {
+                self.has_body = true;
+                self.push_body(self.g as% u32);
+            }
+        }
+        self.run(x, m);
+        return self.end_job(j, lw_job_st.D_LOWERED);
+    }
+}

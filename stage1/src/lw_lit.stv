@@ -1,0 +1,47 @@
+// The primaries of lowering (`lw`): literals, parenthesized expressions, tuple and array
+// values (with the in-place fill of a repeat), `unsafe` expressions, the value of a name (a
+// local, a const, a static, a fn item), and the forms a primary hands on (a closure literal:
+// `F_CLOSURE`; an f-string: `lw_fmt`). Not written yet: every fn here answers `stub`.
+import lw;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The primary at row n that is no path head, with the wanted type. Leaves 1 value.
+    pub fn enter_primary(&mut self, x: &lw.In, n: u32, want: u32) {
+        self.stub(lw.U_LIT, "enter_primary");
+    }
+
+    // The literal at token tok (negated: neg) as a value of type t. Pushes 1 value.
+    pub fn literal(&mut self, x: &lw.In, tok: u32, neg: bool, t: u32) {
+        self.stub(lw.U_LIT, "literal");
+    }
+
+    // A use of const d at token tok: its value made in place. Pushes 1 value.
+    pub fn const_use(&mut self, x: &lw.In, d: u32, tok: u32) {
+        self.stub(lw.U_LIT, "const_use");
+    }
+
+    // The value of the path whose use row is u (`x.sg.cx.uses`), ending at token tok,
+    // for chain node n. Pushes 1 value.
+    pub fn path_val(&mut self, x: &lw.In, u: u32, tok: u32, n: u32) {
+        self.stub(lw.U_LIT, "path_val");
+    }
+
+    // Pushes the place of static d, used at token tok.
+    pub fn static_place(&mut self, x: &lw.In, d: u32, tok: u32) {
+        self.stub(lw.U_LIT, "static_place");
+    }
+
+    // The type `std.string.String`.
+    pub fn string_ty(&mut self, x: &lw.In) -> u32 {
+        self.stub(lw.U_LIT, "string_ty");
+        return NONE;
+    }
+
+    // Fills the array of type t (len elements of type elem) behind pointer `into` with
+    // v.
+    pub fn repeat_fill(&mut self, x: &lw.In, v: u64, elem: u32, t: u32, len: u64, into: u64) {
+        self.stub(lw.U_LIT, "repeat_fill");
+    }
+}

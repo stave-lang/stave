@@ -1,0 +1,1547 @@
+// Lowering to the checked IR (ir/lower): one fn instance or drop glue at a time from the typed
+// program, the rules of stage0's lowering: the order blocks are made and instructions emitted,
+// the slots of `b0`, the join params, strings, and sites are stage0's; value, block, constant,
+// and type numbers are not made here (`ir.canon` decides them).
+//
+// Shape, as the MIR builder (`mb`): no recursion, a stack of frames (`f_*`), each a form being
+// lowered with the phase it is in. A form that evaluates a child pushes the child's frame and
+// returns; when that frame is gone it goes on with the child's result. An expression frame
+// leaves one value on the value stack (`e_*`: an operand with its type, unit, a place, or
+// `E_NEVER` for a path that ended); operands of a list wait on the operand stack (`ops`).
+// What a form keeps across a child is in its frame's words or in its module's own state
+// (`lw_<mod>_st`).
+//
+// State. `Lower` owns what lowering changes for the whole run: the type table (`tab`: instance
+// types are interned into it), the trait solver and ADT parts (`tq`), the kinds (`bk`), the
+// instance facts (`ix`), the instance keys (`keys`: its own, a node per job; the call graph's
+// are another run's), the jobs and their output (`jobs`). `In` is everything else, read-only.
+// `x.sg.cx.tab` is the empty table while lowering runs: no lowering file reads it (a fn of
+// another module that takes the signatures and the table gets `x.sg` and `&mut self.tab`).
+// Per job: the locals and temporaries (`l_*`, `t_*`: the owners), the instance, the scratch
+// lists. Per fn being built (the job's fn, or a closure body inside it): `f` (`lw_fn_st.Fs`);
+// the fns around a closure body wait on `fstack`.
+//
+// Frame ops by range, each range one file's (`run` sends a frame to its file's entry):
+//     1..31     `lw_core.core_frame`          statements, operators, literals
+//     32..63    `lw_chain.chain_frame`        postfix chains, calls, arguments
+//     64..95    `lw_pat.pat_frame`            patterns, `match`
+//     96..127   `lw_loop.loop_frame`          `for`
+//     128..159  `lw_closure.closure_frame`    closures, `scope`, `spawn`
+//     160..191  `lw_contract.contract_frame`  clauses, test entries, vector methods
+//     192, 200..207  `lw_fn.fn_frame`         the body of a fn
+//     193, 208..215  `lw_glue.glue_frame`     drop glue
+//     194, 195, 216..223  `lw_dispatch.dispatch_frame`  dispatch bodies, fns the target lacks
+// The ops another file pushes are named here with what they consume and leave (`F_*`, pushed
+// by the `push_*` fns below); every other op is private to its file, numbered inside its range.
+// The dispatch from syntax to entry points (`enter_stmt`, `enter_expr`) is complete: a form's
+// file fills the entry point, nobody adds an arm.
+//
+// Refusals. A job is never lowered by guess. `unsupported(why, what)` ends it at once: its fn
+// prints `? <why> <what>` in the `lir` dump (`why` one of the `U_*` names, the unit the gate
+// counts and the `forms-<part>.txt` lists name; `what` a word of the caller's). A stub of a part
+// not written yet answers `stub(U_<FILE>, "<fn>")`. `refuse` is stage0's `Unsupported` (a valid
+// program this compiler does not lower), `internal` its `Internal` (a bug); the first of any of
+// them stays, and nothing more of the job is lowered. The state is a job's from `reset_job` to
+// `end_job`; the module's assembly, after the last job, has a state of its own
+// (`begin_assembly`, `end_assembly`): a part of it that is not written makes the run not whole,
+// a refusal or an internal error there ends the run as a job's does.
+//
+// Conventions of every lowering file:
+// - a method that reads the program takes `x: &In` first; one that can end a fn takes the
+//   module `m` next; the builder's own ops (`lw_build`) and the stacks here take neither;
+// - a type is a `u32` row of `self.tab`, a block, token, node row, and owner a `u32`, an operand
+//   a `u64` (`opnd`; `NO`: none); NONE is no id;
+// - a list result goes into the scratch column the fn names (`sig`, `cargs`, `fields`, `eargs`,
+//   `assigned`, `root_list`), valid until the next call that writes it: a fact asked or a call
+//   lowered in between writes it, so a caller that goes on reading copies it out first (the
+//   param types of an argument list: `push_args` copies them);
+// - a list argument is not a column of `self`: move it out for the call (`mem.replace`) or
+//   copy it (`ops_out` for operands);
+// - `e` is an index of the value stack. No method pops the value it is given: it reads it,
+//   or changes it in place where its comment says "becomes", and the caller pops. A method
+//   whose comment says "pushes" leaves one more value. Only a frame consumes values (the `F_*`
+//   comments say which);
+// - a record a form keeps in its module's state is found through a word of its frame, never
+//   through an index of the fn being built: a closure body's loop 0 is not its fn's.
+//
+// Changes to this file and to `lw_fn_st`, `lw_build_st`, `lw_job_st`, `lw_known`, `lw_ty`,
+// `dump_lir` are additive only, and made by their owner alone (whoever needs one asks for it):
+// a new field with its initial value and its reset, a new `U_*` or `F_*` at the end of its list,
+// a new method beside an old one. No number changes, no signature changes, no field changes
+// type or meaning. The same holds for the signatures of the other lowering files once another
+// file calls them. `tools/ci-step/lw-signatures.txt` lists them all, one line each, and
+// `stage1-rules` fails when a listed line is gone from the sources. State that one module's
+// files alone read goes into that module's `lw_<mod>_st`.
+import ast;
+import bkinds;
+import captures;
+import consteval;
+import decls;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import intern;
+import items;
+import lex;
+import lw_build_st;
+import lw_chain_st;
+import lw_closure_st;
+import lw_core_st;
+import lw_drop_st;
+import lw_emit_st;
+import lw_fn_st;
+import lw_job_st;
+import lw_known;
+import lw_loop_st;
+import lw_mono_st;
+import lw_pat_st;
+import lw_place_st;
+import mir;
+import modules;
+import sigs;
+import source;
+import stmts;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import ir.model;
+import ir.types;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+pub const NO: u64 = lw_build_st.NO;
+
+// ---------- frame ops ----------
+
+// The ops pushed across files. `n` is the frame's node row unless said otherwise; a, b, c its
+// words. "Leaves 1 value": one more entry on the value stack than when the frame was pushed.
+//
+// `F_EXPR`: an expression; a = the wanted type of a coercion site (NONE: none). Leaves 1 value,
+//   coerced. On a closed path it leaves `E_NEVER` and lowers nothing.
+// `F_BLOCK`: a block in its own scope; stops at the first statement that closes the path.
+// `F_STMT`: a statement with its temporaries.
+pub const F_EXPR: u8 = 1;
+pub const F_BLOCK: u8 = 2;
+pub const F_STMT: u8 = 3;
+// `F_ARGS`: n = the `Args` row (NONE: no argument list); a = where the param types begin in
+//   `self.arg_tys` (their own copy: `push_args`), b = their count. Leaves b operands on the
+//   operand stack, or nothing there and 1 value `E_NEVER` when an argument closed the path. Its
+//   handler ends with `pop_args`.
+// `F_OPERAND`: one operand of a list evaluated left to right; a = the wanted type (NONE), b, c =
+//   the first and last token of the operands after it (NONE: none). Leaves 1 value; when one of
+//   those may leave the fn by `?`, the value is held (`lw_temp.hold`) until `release`.
+pub const F_ARGS: u8 = 32;
+pub const F_OPERAND: u8 = 33;
+// `F_PAT`: tests a pattern against a place and binds its names; a = `M_*`, b = the block a
+//   mismatch goes to (NONE: irrefutable), c = 1: the top-level discriminant is already tested.
+//   Consumes 1 place. Leaves `self.pat_ok`.
+// `F_BIND`: binds an irrefutable pattern (`let`, the item of a `for`) to a place and commits it
+//   (its binding point). The place is the pusher's: it has run `owned_for` where the value
+//   needs a temporary (a `let`: of the statement, and `let _` its own slot; the item of a `for`
+//   over a sequence: of the scope; the counter of a range: none), so no temporary is made
+//   here. Consumes 1 place.
+// `F_MATCH`: n = a `match` statement or expression row; a = 1: the value form. Leaves 1 value
+//   when a = 1.
+pub const F_PAT: u8 = 64;
+pub const F_BIND: u8 = 65;
+pub const F_MATCH: u8 = 66;
+// `F_FOR`: n = the `for` statement row.
+pub const F_FOR: u8 = 96;
+// `F_CLOSURE`: n = a closure literal's or a `spawn` statement's row; a = its index k among the
+//   job's closure bodies, b = its fn type. Lowers the body as fn k of the job. Leaves 1 value:
+//   the fn value.
+pub const F_CLOSURE: u8 = 128;
+// `F_ENSURES`: the `ensures` checks of a return; n = the token of the exit; a = 1: the returned
+//   value is on the value stack, and stays.
+// `F_ENTRY`: n = the fn row; after the params are bound: the `requires` checks, the `old`
+//   snapshots, a test fn's input loop.
+// `F_VEC`: a method of a vector or mask value; n = the method's name token; a = the result type,
+//   b = the `Args` row (NONE). Consumes 1 place (the receiver). Leaves 1 value.
+// `F_VEC_ASSOC`: a fn of a vector or mask type (`f32x4.splat(..)`); n = the name token; a = the
+//   result type, b = the `Args` row (NONE), c = the type. Leaves 1 value.
+pub const F_ENSURES: u8 = 160;
+pub const F_ENTRY: u8 = 161;
+pub const F_VEC: u8 = 162;
+pub const F_VEC_ASSOC: u8 = 163;
+// `F_BODY`: n = the fn row of the job's decl (the job fields are set). Leaves the job's fns in
+//   the job list (`jobs.add_fn`), their bodies appended to the module.
+// `F_GLUE`: a = the type whose drop glue the job is. `F_DISPATCH`, `F_UNBUILT`: a = the decl
+//   (a `dispatch` fn's plan body; the trap body of a fn the target does not build). Each leaves
+//   the job's fn as `F_BODY` does.
+pub const F_BODY: u8 = 192;
+pub const F_GLUE: u8 = 193;
+pub const F_DISPATCH: u8 = 194;
+pub const F_UNBUILT: u8 = 195;
+
+// Where each range begins.
+pub const R_CHAIN: u8 = 32;
+pub const R_PAT: u8 = 64;
+pub const R_LOOP: u8 = 96;
+pub const R_CLOSURE: u8 = 128;
+pub const R_CONTRACT: u8 = 160;
+pub const R_FN: u8 = 192;
+pub const R_FN_BODY: u8 = 200;
+pub const R_FN_GLUE: u8 = 208;
+pub const R_FN_DISPATCH: u8 = 216;
+pub const R_END: u8 = 224;
+
+// ---------- value, place, owner kinds ----------
+
+// Values (stage0's `E`): an operand with its type; unit; a path that ended; a place.
+pub const E_V: u8 = 0;
+pub const E_UNIT: u8 = 1;
+pub const E_NEVER: u8 = 2;
+pub const E_PLACE: u8 = 3;
+
+// Place bases (stage0's `Base`): a local (`e_bop` its owner index); memory at a pointer
+// (`e_bop` the pointer, thin, or fat for a slice or `str` place; `e_bty` its type); an rvalue
+// aggregate (`e_bop` the value, `e_bty` its type).
+pub const B_LOCAL: u8 = 0;
+pub const B_MEM: u8 = 1;
+pub const B_VAL: u8 = 2;
+
+// Projections (stage0's `Proj`): field `pj_a` of a struct or tuple; an element (`pj_op` the
+// index, `pj_tok` the `[`); field `pj_b` of variant `pj_a`. `pj_ty` is the type after the step.
+pub const PJ_FIELD: u8 = 0;
+pub const PJ_ELEM: u8 = 1;
+pub const PJ_ENUM_FIELD: u8 = 2;
+
+// Where a temporary's value is (stage0's `Home`): a slot (`t_ha`); an SSA value (`t_ha`), put
+// into a slot only where a part of it is dropped; the array of a `for` over an array value in
+// a slot (`t_ha`), of which the owner holds the elements from the index in slot `t_hb` on.
+pub const H_SLOT: u8 = 0;
+pub const H_VAL: u8 = 1;
+pub const H_REST: u8 = 2;
+
+// What ends a temporary (stage0's `Ends`): its statement (`t_ei` its own index in
+// `self.f.temps`), or a scope (`t_ei` its index among the open scopes).
+pub const EN_STMT: u8 = 0;
+pub const EN_SCOPE: u8 = 1;
+
+pub const GONE: u8 = lw_fn_st.GONE;
+pub const FULL: u8 = lw_fn_st.FULL;
+
+// Owners of the drop schedule (stage0's `Owner`; the numbers of `mir.DO_*`): the local of a
+// binding node; a temporary of a statement, holding the value of a token range; an ignored
+// part of the pattern at the point; the value an assignment overwrites.
+pub const OW_LOCAL: u8 = 0;
+pub const OW_TEMP: u8 = 1;
+pub const OW_PART: u8 = 2;
+pub const OW_OLD: u8 = 3;
+
+// Whether a scheduled drop runs (the numbers of `mir.RUNS_*`).
+pub const RUNS_ALWAYS: u8 = 1;
+pub const RUNS_NEVER: u8 = 2;
+pub const RUNS_FLAG: u8 = 3;
+
+// Binding modes of `F_PAT`.
+pub const M_MOVE: u8 = 0;
+pub const M_REF: u8 = 1;
+pub const M_REF_MUT: u8 = 2;
+
+// A condition in this instance (`lw_facts.const_cond`): not constant, constant false, true.
+pub const CC_NOT: u8 = 0;
+pub const CC_FALSE: u8 = 1;
+pub const CC_TRUE: u8 = 2;
+
+// What a target row's method is in this instance (`lw_facts.resolve_row`): not decided; an
+// instance (its decl, arguments in `cargs`); a built-in operator (its position in
+// `traits.OPS`).
+pub const RS_NONE: u8 = 0;
+pub const RS_INST: u8 = 1;
+pub const RS_BUILTIN_OP: u8 = 2;
+
+// ---------- refusals ----------
+
+// The state of the job being lowered.
+pub const S_OK: u8 = 0;
+pub const S_PARTIAL: u8 = 1;
+pub const S_REFUSED: u8 = 2;
+pub const S_INTERNAL: u8 = 3;
+
+// Why a job is not lowered: `why_text` is the word the dump prints and the gate counts.
+// A fact the checker does not give yet, a form that waits for one:
+pub const U_FACT: u8 = 1;
+pub const U_FN_COERCION: u8 = 2;
+pub const U_CONST_IF: u8 = 3;
+pub const U_CONST_VALUE: u8 = 4;
+pub const U_INST_FEATURES: u8 = 5;
+pub const U_VECTOR: u8 = 6;
+pub const U_CHUNK_LOOP: u8 = 7;
+// A body that is never lowered as it is: not checked, a type error, no MIR (no drop schedule).
+pub const U_NOT_CHECKED: u8 = 8;
+pub const U_ERROR: u8 = 9;
+pub const U_MIR: u8 = 10;
+// A part of lowering not written yet, one per file.
+pub const U_BUILD: u8 = 16;
+pub const U_POST: u8 = 17;
+pub const U_FENCE: u8 = 18;
+pub const U_ASM: u8 = 19;
+pub const U_STATIC: u8 = 20;
+pub const U_MONO: u8 = 21;
+pub const U_JOBS: u8 = 22;
+pub const U_FACTS: u8 = 23;
+pub const U_FN: u8 = 24;
+pub const U_JOIN: u8 = 25;
+pub const U_PLACE: u8 = 26;
+pub const U_CALL: u8 = 27;
+pub const U_SCHED: u8 = 28;
+pub const U_TEMP: u8 = 29;
+pub const U_DROP: u8 = 30;
+pub const U_GLUE: u8 = 31;
+pub const U_CORE: u8 = 32;
+pub const U_OPS: u8 = 33;
+pub const U_LIT: u8 = 34;
+pub const U_CHAIN: u8 = 35;
+pub const U_CALLX: u8 = 36;
+pub const U_BUILTIN: u8 = 37;
+pub const U_FMT: u8 = 38;
+pub const U_LOOP: u8 = 39;
+pub const U_CHUNK: u8 = 40;
+pub const U_MATCH: u8 = 41;
+pub const U_PAT: u8 = 42;
+pub const U_CLOSURE: u8 = 43;
+pub const U_CONTRACT: u8 = 44;
+pub const U_DISPATCH: u8 = 45;
+pub const U_SIMD: u8 = 46;
+// A frame op or a syntax form no file takes.
+pub const U_FORM: u8 = 47;
+const U_COUNT: usize = 48;
+
+// The word of reason u.
+pub fn why_text(u: u8) -> &str {
+    let names = [
+        "?",
+        "fact",
+        "fn-coercion",
+        "const-if",
+        "const-value",
+        "inst-features",
+        "vector",
+        "chunk-loop",
+        "not-checked",
+        "error",
+        "mir",
+        "?",
+        "?",
+        "?",
+        "?",
+        "?",
+        "build",
+        "post",
+        "fence",
+        "asm",
+        "static",
+        "mono",
+        "jobs",
+        "facts",
+        "fn",
+        "join",
+        "place",
+        "call",
+        "sched",
+        "temp",
+        "drop",
+        "glue",
+        "core",
+        "ops",
+        "lit",
+        "chain",
+        "callx",
+        "builtin",
+        "fmt",
+        "loop",
+        "chunk",
+        "match",
+        "pat",
+        "closure",
+        "contract",
+        "dispatch",
+        "simd",
+        "form",
+    ];
+    if u as usize >= U_COUNT { return "?"; }
+    return names[u as usize];
+}
+
+// ---------- operands ----------
+
+// The operand of kind k (`ir.model.O_*`) and id i.
+pub fn opnd(k: u8, i: u32) -> u64 {
+    return ((k as u64) << 32) | (i as u64);
+}
+
+pub fn o_kind(o: u64) -> u8 {
+    return (o >> 32) as% u8;
+}
+
+pub fn o_id(o: u64) -> u32 {
+    return o as% u32;
+}
+
+// ---------- inputs ----------
+
+// What lowering reads and never changes: the tree, tokens, brackets, and source; the decls,
+// modules, names, and files; the signatures (`sg`: never its type table, `sg.cx.tab`); the
+// checker's node types, locals, and facts (not its solver: the program's is `Lower.tq` while
+// lowering runs, and the checker holds a spare); the statement table with the contracts; the
+// closure bodies and their captures; the MIR (for the drop schedule of each body: `mir.d_*`);
+// the items known by path; the target.
+pub view struct In {
+    pub tree: &ast.Ast,
+    pub t: &lex.Tokens,
+    pub mate: &[u32],
+    pub cut: &items.Items,
+    pub set: &source.SourceSet,
+    pub file: &[u32],
+    pub fl: &files.FileList,
+    pub md: &modules.Modules,
+    pub ds: &decls.Decls,
+    pub nm: &intern.Interned,
+    pub sg: &sigs.Sigs,
+    pub nty: &[u32],
+    pub loc: &[u32],
+    pub fx: &tc_facts.Facts,
+    pub st: &stmts.Stmts,
+    pub cp: &captures.Captures,
+    pub mr: &mir.Mir,
+    pub kn: &lw_known.Known,
+    // the target: x86-64 (else AArch64), its row in `ir.bytes.TARGETS`, its baseline features
+    pub x86: bool,
+    pub target: u32,
+    pub base: u64,
+}
+
+// ---------- the lowering state ----------
+
+pub struct Lower {
+    // for the run: the type table, the solver with the ADT parts, the kinds, the instance facts
+    pub tab: types.Table,
+    pub tq: tc_traits.Tq,
+    pub bk: bkinds.BKinds,
+    pub ix: inst.St,
+    pub keys: inst.Keys,
+    pub jobs: lw_job_st.Jobs,
+    // the run is not whole, for this reason with this word (0: it is): a part that makes no
+    // job's fn (the root set, the module's assembly) is not written
+    pub run_why: u8,
+    pub run_what: vec.Vec<u8>,
+    // some fn checks a `requires`: a call that can reach one stores the user site first
+    pub any_requires: bool,
+    // the job being lowered: its index, `S_*`, the reason (`U_*`) and word of a job not
+    // lowered, the token and message of a refusal or an internal error
+    pub job: u32,
+    pub state: u8,
+    pub why: u8,
+    pub what: vec.Vec<u8>,
+    pub err_tok: u32,
+    pub err_msg: vec.Vec<u8>,
+    // the instance: its decl (NONE: glue), item, the item's first row, the fn's row, the first
+    // row of the fn's subtree, its body in the MIR (NONE: none)
+    pub decl: u32,
+    pub it: u32,
+    pub base: usize,
+    pub g: usize,
+    pub lo: usize,
+    pub mir_body: u32,
+    // its generic arguments (three words each), its `Self` type substituted and as the impl
+    // writes it (NONE: none), the number of generic params of the parents of its signature
+    pub args: vec.Vec<u32>,
+    pub self_ty: u32,
+    pub raw_self_ty: u32,
+    pub n_parent: u32,
+    // the fn is outside the built-in packages; it has a checked body (false: glue); its
+    // feature bits (its closures have the same)
+    pub user: bool,
+    pub has_body: bool,
+    pub feats: u64,
+    // frames: op, node row, phase, four words of the form's own, and the heights of the value
+    // and operand stacks when the frame was pushed
+    pub f_op: vec.Vec<u8>,
+    pub f_n: vec.Vec<u32>,
+    pub f_ph: vec.Vec<u32>,
+    pub f_a: vec.Vec<u32>,
+    pub f_b: vec.Vec<u32>,
+    pub f_c: vec.Vec<u32>,
+    pub f_d: vec.Vec<u32>,
+    pub f_vb: vec.Vec<u32>,
+    pub f_ob: vec.Vec<u32>,
+    // values: `E_*`, the operand and type of an `E_V`; of a place its type, base (`B_*`, with
+    // `e_bop`, `e_bty`), the local it is rooted at without a dereference (NONE: none), its
+    // projections (rows `e_plo .. e_plo + e_pn` of `pj_*`)
+    pub e_kind: vec.Vec<u8>,
+    pub e_op: vec.Vec<u64>,
+    pub e_ty: vec.Vec<u32>,
+    pub e_base: vec.Vec<u8>,
+    pub e_bop: vec.Vec<u64>,
+    pub e_bty: vec.Vec<u32>,
+    pub e_root: vec.Vec<u32>,
+    pub e_plo: vec.Vec<u32>,
+    pub e_pn: vec.Vec<u32>,
+    pub pj_kind: vec.Vec<u8>,
+    pub pj_a: vec.Vec<u32>,
+    pub pj_b: vec.Vec<u32>,
+    pub pj_op: vec.Vec<u64>,
+    pub pj_ty: vec.Vec<u32>,
+    pub pj_tok: vec.Vec<u32>,
+    // operands waiting for the instruction that takes them, each with its type
+    pub ops: vec.Vec<u64>,
+    pub ops_ty: vec.Vec<u32>,
+    // owners: the locals of the body by index (binding nodes sorted by first token), then the
+    // temporaries in the order made. Per owner: binding node (a temporary: NONE), type, lives in
+    // a slot, has drop glue, its flag slot (`NO`: none), is a temporary
+    pub l_node: vec.Vec<u32>,
+    pub l_ty: vec.Vec<u32>,
+    pub l_mem: vec.Vec<bool>,
+    pub l_drop: vec.Vec<bool>,
+    pub l_flag: vec.Vec<u64>,
+    pub l_temp: vec.Vec<bool>,
+    // per owner, of a temporary: `H_*` with its operands, `EN_*` with its index, the innermost
+    // statement open when it was made, the first and last token of the value it holds (with
+    // the statement its owner key in the drop schedule)
+    pub t_home: vec.Vec<u8>,
+    pub t_ha: vec.Vec<u64>,
+    pub t_hb: vec.Vec<u64>,
+    pub t_ends: vec.Vec<u8>,
+    pub t_ei: vec.Vec<u32>,
+    pub t_stmt: vec.Vec<u32>,
+    pub t_from: vec.Vec<u32>,
+    pub t_to: vec.Vec<u32>,
+    // the number of locals (the owners from here on are temporaries); per row of the fn's
+    // subtree (from `lo`): the local bound there (NONE: none)
+    pub n_locals: u32,
+    pub by_node: vec.Vec<u32>,
+    // assignment statements: (statement row, local), sorted
+    pub as_stmt: vec.Vec<u32>,
+    pub as_local: vec.Vec<u32>,
+    // the closure bodies of the decl: rows `cl_lo..cl_hi` of the capture table (`@d.k` is row
+    // `cl_lo + k`)
+    pub cl_lo: u32,
+    pub cl_hi: u32,
+    // the `?` tokens of the body, sorted
+    pub try_toks: vec.Vec<u32>,
+    // the constant conditions of the body in node order with this instance's answers (`CC_*`)
+    pub tk_node: vec.Vec<u32>,
+    pub tk_val: vec.Vec<u8>,
+    // while a match guard is lowered (`guard_on`): the owner states when it started, and
+    // whether an owner that held a value then was moved out of since
+    pub guard_on: bool,
+    pub guard_st: vec.Vec<u8>,
+    pub guard_moved: bool,
+    // the expression nesting; the token of the call being lowered (the site of calls lowering
+    // adds)
+    pub depth: u32,
+    pub cur_tok: u32,
+    // the `old(e)` snapshots taken at entry: the call's `(` token, the value, its type
+    pub old_tok: vec.Vec<u32>,
+    pub old_op: vec.Vec<u64>,
+    pub old_ty: vec.Vec<u32>,
+    // the local `result` names in the `ensures` clauses (NONE: none)
+    pub result_local: u32,
+    // a `requires` clause is being lowered: no user-site stores
+    pub hold_site: bool,
+    // whether the last `F_PAT` can match (false: its place holds no such value)
+    pub pat_ok: bool,
+    // list results (see the head comment): the param types of `inst_sig`; the generic
+    // arguments of the last fact answer (three words each); the field types of `adt_fields`,
+    // per variant from `fields_lo[v]` to `fields_lo[v + 1]`; the branch arguments of `edge`;
+    // the locals of `assigned_in`; the locals of `hole_roots` and `chain_root`
+    pub sig: vec.Vec<u32>,
+    pub cargs: vec.Vec<u32>,
+    pub fields: vec.Vec<u32>,
+    pub fields_lo: vec.Vec<u32>,
+    pub eargs: vec.Vec<u64>,
+    pub assigned: vec.Vec<u32>,
+    pub root_list: vec.Vec<u32>,
+    // the param types of the open argument lists, a stack: the run of an `F_ARGS` frame begins
+    // at its word a (`push_args`, `pop_args`)
+    pub arg_tys: vec.Vec<u32>,
+    // for the run: the statics of the module in index order (`intrinsic.static_addr <i>` takes
+    // the index): the decl of each, and per decl its index (NONE: no static of the module)
+    pub st_decl: vec.Vec<u32>,
+    pub st_of: vec.Vec<u32>,
+    // the fn being built, and the fns around it (a closure body is built inside its fn)
+    pub f: lw_fn_st.Fs,
+    pub fstack: vec.Vec<lw_fn_st.Fs>,
+    // each module's own state
+    pub s_core: lw_core_st.St,
+    pub s_chain: lw_chain_st.St,
+    pub s_pat: lw_pat_st.St,
+    pub s_loop: lw_loop_st.St,
+    pub s_closure: lw_closure_st.St,
+    pub s_drop: lw_drop_st.St,
+    pub s_emit: lw_emit_st.St,
+    pub s_mono: lw_mono_st.St,
+    pub s_place: lw_place_st.St,
+}
+
+// The tables the instance facts read (`inst`), from lowering's inputs and its kinds: the one
+// place that makes them. A view of what is there, made per question at the cost of its words:
+// the `Drop` trait and its method's name are found once per run (`lw_known`).
+pub fn inst_in(x: &In, bk: &bkinds.BKinds) -> inst.In from copy x + bk {
+    return inst.In.make(x.sg, x.ds, x.md, x.fl, x.tree, x.t, x.fx, bk, x.nm, x.cut, x.kn.tr_drop, x.kn.drop_name);
+}
+
+// A lowering state for a program of these decls whose type table has ntypes types now. Its own
+// table is empty: `adopt` gives it the program's.
+pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize) -> Lower {
+    let ix = inst.St.new(ntypes, ds);
+    return Lower.{
+        tab: types.Table.new(),
+        tq: tq,
+        bk: bk,
+        ix: ix,
+        keys: inst.Keys.new(ds.decls()),
+        jobs: lw_job_st.new(),
+        run_why: 0,
+        run_what: vec.Vec::<u8>.new(),
+        any_requires: false,
+        job: NONE,
+        state: S_OK,
+        why: 0,
+        what: vec.Vec::<u8>.new(),
+        err_tok: NONE,
+        err_msg: vec.Vec::<u8>.new(),
+        decl: NONE,
+        it: NONE,
+        base: 0,
+        g: 0,
+        lo: 0,
+        mir_body: NONE,
+        args: vec.Vec::<u32>.new(),
+        self_ty: NONE,
+        raw_self_ty: NONE,
+        n_parent: 0,
+        user: false,
+        has_body: false,
+        feats: 0,
+        f_op: vec.Vec::<u8>.new(),
+        f_n: vec.Vec::<u32>.new(),
+        f_ph: vec.Vec::<u32>.new(),
+        f_a: vec.Vec::<u32>.new(),
+        f_b: vec.Vec::<u32>.new(),
+        f_c: vec.Vec::<u32>.new(),
+        f_d: vec.Vec::<u32>.new(),
+        f_vb: vec.Vec::<u32>.new(),
+        f_ob: vec.Vec::<u32>.new(),
+        e_kind: vec.Vec::<u8>.new(),
+        e_op: vec.Vec::<u64>.new(),
+        e_ty: vec.Vec::<u32>.new(),
+        e_base: vec.Vec::<u8>.new(),
+        e_bop: vec.Vec::<u64>.new(),
+        e_bty: vec.Vec::<u32>.new(),
+        e_root: vec.Vec::<u32>.new(),
+        e_plo: vec.Vec::<u32>.new(),
+        e_pn: vec.Vec::<u32>.new(),
+        pj_kind: vec.Vec::<u8>.new(),
+        pj_a: vec.Vec::<u32>.new(),
+        pj_b: vec.Vec::<u32>.new(),
+        pj_op: vec.Vec::<u64>.new(),
+        pj_ty: vec.Vec::<u32>.new(),
+        pj_tok: vec.Vec::<u32>.new(),
+        ops: vec.Vec::<u64>.new(),
+        ops_ty: vec.Vec::<u32>.new(),
+        l_node: vec.Vec::<u32>.new(),
+        l_ty: vec.Vec::<u32>.new(),
+        l_mem: vec.Vec::<bool>.new(),
+        l_drop: vec.Vec::<bool>.new(),
+        l_flag: vec.Vec::<u64>.new(),
+        l_temp: vec.Vec::<bool>.new(),
+        t_home: vec.Vec::<u8>.new(),
+        t_ha: vec.Vec::<u64>.new(),
+        t_hb: vec.Vec::<u64>.new(),
+        t_ends: vec.Vec::<u8>.new(),
+        t_ei: vec.Vec::<u32>.new(),
+        t_stmt: vec.Vec::<u32>.new(),
+        t_from: vec.Vec::<u32>.new(),
+        t_to: vec.Vec::<u32>.new(),
+        n_locals: 0,
+        by_node: vec.Vec::<u32>.new(),
+        as_stmt: vec.Vec::<u32>.new(),
+        as_local: vec.Vec::<u32>.new(),
+        cl_lo: 0,
+        cl_hi: 0,
+        try_toks: vec.Vec::<u32>.new(),
+        tk_node: vec.Vec::<u32>.new(),
+        tk_val: vec.Vec::<u8>.new(),
+        guard_on: false,
+        guard_st: vec.Vec::<u8>.new(),
+        guard_moved: false,
+        depth: 0,
+        cur_tok: NONE,
+        old_tok: vec.Vec::<u32>.new(),
+        old_op: vec.Vec::<u64>.new(),
+        old_ty: vec.Vec::<u32>.new(),
+        result_local: NONE,
+        hold_site: false,
+        pat_ok: false,
+        sig: vec.Vec::<u32>.new(),
+        cargs: vec.Vec::<u32>.new(),
+        fields: vec.Vec::<u32>.new(),
+        fields_lo: vec.Vec::<u32>.new(),
+        eargs: vec.Vec::<u64>.new(),
+        assigned: vec.Vec::<u32>.new(),
+        root_list: vec.Vec::<u32>.new(),
+        arg_tys: vec.Vec::<u32>.new(),
+        st_decl: vec.Vec::<u32>.new(),
+        st_of: col.filled(ds.decls(), NONE),
+        f: lw_fn_st.new(),
+        fstack: vec.Vec::<lw_fn_st.Fs>.new(),
+        s_core: lw_core_st.new(),
+        s_chain: lw_chain_st.new(),
+        s_pat: lw_pat_st.new(),
+        s_loop: lw_loop_st.new(),
+        s_closure: lw_closure_st.new(),
+        s_drop: lw_drop_st.new(),
+        s_emit: lw_emit_st.new(),
+        s_mono: lw_mono_st.new(),
+        s_place: lw_place_st.new(),
+    };
+}
+
+// Lowers the program into module (debug mode, level `lowered`) with the run state lo, which
+// holds the program's type table meanwhile (`adopt`). False: a job ended in a refusal or an
+// internal error (`lo.state`, `lo.err_msg`), and module is not a module.
+pub fn lower(lo: &mut Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, m: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64) -> bool {
+    let x = In.{
+        tree: tree,
+        t: t,
+        mate: cut.mate.as_slice(),
+        cut: cut,
+        set: set,
+        file: cut.file.as_slice(),
+        fl: fl,
+        md: md,
+        ds: ds,
+        nm: nm,
+        sg: sg,
+        nty: tc.nty.as_slice(),
+        loc: tc.loc.as_slice(),
+        fx: &tc.fx,
+        st: st,
+        cp: cp,
+        mr: m,
+        kn: kn,
+        x86: x86,
+        target: target,
+        base: base,
+    };
+    module.target = target;
+    module.mode = model.MODE_DEBUG;
+    module.level = model.LEVEL_LOWERED;
+    return lo.lower_all(&x, module);
+}
+
+impl Lower {
+    // Exchanges the type table with tab: called with the program's table before the run (which
+    // leaves the empty one behind, so nothing else interns meanwhile) and again after it.
+    pub fn adopt(&mut self, tab: &mut types.Table) {
+        mem.swap(&mut self.tab, tab);
+    }
+
+    // ---------- refusals ----------
+
+    // Whether the job is still being lowered.
+    pub fn going(&self) -> bool {
+        return self.state == S_OK;
+    }
+
+    // The job is not lowered, for reason why (`U_*`) with the caller's word; the first refusal
+    // of a job stays.
+    pub fn unsupported(&mut self, why: u8, what: &str) {
+        if self.state != S_OK { return; }
+        self.state = S_PARTIAL;
+        self.why = why;
+        self.what.clear();
+        self.what.extend_from_slice(mem.str_bytes(what));
+    }
+
+    // The part of lowering fn `what` stands for is not written; `why` names its file.
+    pub fn stub(&mut self, why: u8, what: &str) {
+        self.unsupported(why, what);
+    }
+
+    // `unsupported` with the word that is in `self.what` already.
+    pub fn unsupported_as(&mut self, why: u8) {
+        if self.state != S_OK { return; }
+        self.state = S_PARTIAL;
+        self.why = why;
+    }
+
+    // A valid program this compiler does not lower (stage0's `Unsupported`), at token tok
+    // (NONE: no place).
+    pub fn refuse(&mut self, tok: u32, msg: &str) {
+        if self.state != S_OK { return; }
+        self.state = S_REFUSED;
+        self.err_tok = tok;
+        self.err_msg.clear();
+        self.err_msg.extend_from_slice(mem.str_bytes(msg));
+    }
+
+    // The checked program and lowering disagree: a compiler bug (stage0's `Internal`).
+    pub fn internal(&mut self, tok: u32, msg: &str) {
+        if self.state != S_OK { return; }
+        self.state = S_INTERNAL;
+        self.err_tok = tok;
+        self.err_msg.clear();
+        self.err_msg.extend_from_slice(mem.str_bytes(msg));
+    }
+
+    // The run is not whole for reason why: the first reason stays.
+    pub fn run_unsupported(&mut self, why: u8, what: &str) {
+        if self.run_why != 0 { return; }
+        self.run_why = why;
+        self.run_what.clear();
+        self.run_what.extend_from_slice(mem.str_bytes(what));
+    }
+
+    // Whether the path is open: the fn being built has a current block without a terminator.
+    pub fn open(&self) -> bool {
+        return self.f.b.is_open(self.f.b.cur);
+    }
+
+    // ---------- frames ----------
+
+    pub fn frames(&self) -> usize {
+        return self.f_op.len();
+    }
+
+    // Pushes a frame of op for node row n, in phase 0 with its words 0.
+    pub fn frame(&mut self, op: u8, n: u32) {
+        self.f_op.push(op);
+        self.f_n.push(n);
+        self.f_ph.push(0);
+        self.f_a.push(0);
+        self.f_b.push(0);
+        self.f_c.push(0);
+        self.f_d.push(0);
+        self.f_vb.push(self.e_kind.len() as% u32);
+        self.f_ob.push(self.ops.len() as% u32);
+    }
+
+    // Pushes a frame with its first three words.
+    pub fn frame3(&mut self, op: u8, n: u32, a: u32, b: u32, c: u32) {
+        self.frame(op, n);
+        let top = self.f_op.len() - 1;
+        self.f_a.as_mut_slice()[top] = a;
+        self.f_b.as_mut_slice()[top] = b;
+        self.f_c.as_mut_slice()[top] = c;
+    }
+
+    pub fn pop_frame(&mut self) {
+        let n = self.f_op.len() - 1;
+        self.f_op.truncate(n);
+        self.f_n.truncate(n);
+        self.f_ph.truncate(n);
+        self.f_a.truncate(n);
+        self.f_b.truncate(n);
+        self.f_c.truncate(n);
+        self.f_d.truncate(n);
+        self.f_vb.truncate(n);
+        self.f_ob.truncate(n);
+    }
+
+    // Frame top goes on in phase ph when it is next run.
+    pub fn phase(&mut self, top: usize, ph: u32) {
+        self.f_ph.as_mut_slice()[top] = ph;
+    }
+
+    // Whether frame top has left k values more than there were when it was pushed.
+    pub fn left(&self, top: usize, k: usize) -> bool {
+        return self.e_kind.len() == self.f_vb.as_slice()[top] as usize + k;
+    }
+
+    // The operands frame top has put on the operand stack since it was pushed.
+    pub fn pushed_ops(&self, top: usize) -> usize {
+        return self.ops.len() - self.f_ob.as_slice()[top] as usize;
+    }
+
+    pub fn push_expr(&mut self, n: u32, want: u32) {
+        self.frame3(F_EXPR, n, want, 0, 0);
+    }
+
+    pub fn push_block(&mut self, n: u32) {
+        self.frame(F_BLOCK, n);
+    }
+
+    pub fn push_stmt(&mut self, n: u32) {
+        self.frame(F_STMT, n);
+    }
+
+    // The frame of the argument list at `Args` row n (NONE: none) for the param types that are
+    // in `self.sig` now. They are copied, so `self.sig` may be written again while the
+    // arguments are lowered.
+    pub fn push_args(&mut self, n: u32) {
+        let lo = self.arg_tys.len();
+        self.arg_tys.extend_from_slice(self.sig.as_slice());
+        let count = self.arg_tys.len() - lo;
+        self.frame3(F_ARGS, n, lo as% u32, count as% u32, 0);
+    }
+
+    // As `push_args`, for these param types.
+    pub fn push_args_of(&mut self, n: u32, tys: &[u32]) {
+        let lo = self.arg_tys.len();
+        self.arg_tys.extend_from_slice(tys);
+        self.frame3(F_ARGS, n, lo as% u32, tys.len() as% u32, 0);
+    }
+
+    // The param types of `F_ARGS` frame top: words lo..hi of `self.arg_tys`.
+    pub fn args_range(&self, top: usize) -> (usize, usize) {
+        let lo = self.f_a.as_slice()[top] as usize;
+        return (lo, lo + self.f_b.as_slice()[top] as usize);
+    }
+
+    // Pops `F_ARGS` frame top, the top frame, with its param types.
+    pub fn pop_args(&mut self, top: usize) {
+        let lo = self.f_a.as_slice()[top] as usize;
+        self.arg_tys.truncate(lo);
+        self.pop_frame();
+    }
+
+    pub fn push_operand(&mut self, n: u32, want: u32, rest_from: u32, rest_to: u32) {
+        self.frame3(F_OPERAND, n, want, rest_from, rest_to);
+    }
+
+    pub fn push_pat(&mut self, n: u32, mode: u8, fail: u32, skip_top: bool) {
+        self.frame3(F_PAT, n, mode as u32, fail, if skip_top then 1u32 else 0u32);
+    }
+
+    pub fn push_bind(&mut self, n: u32) {
+        self.frame(F_BIND, n);
+    }
+
+    pub fn push_match(&mut self, n: u32, value: bool) {
+        self.frame3(F_MATCH, n, if value then 1u32 else 0u32, 0, 0);
+    }
+
+    pub fn push_for(&mut self, n: u32) {
+        self.frame(F_FOR, n);
+    }
+
+    pub fn push_closure(&mut self, n: u32, k: u32, fn_ty: u32) {
+        self.frame3(F_CLOSURE, n, k, fn_ty, 0);
+    }
+
+    pub fn push_ensures(&mut self, tok: u32, has_value: bool) {
+        self.frame3(F_ENSURES, tok, if has_value then 1u32 else 0u32, 0, 0);
+    }
+
+    pub fn push_entry(&mut self, n: u32) {
+        self.frame(F_ENTRY, n);
+    }
+
+    pub fn push_vec(&mut self, tok: u32, result: u32, args: u32) {
+        self.frame3(F_VEC, tok, result, args, 0);
+    }
+
+    pub fn push_vec_assoc(&mut self, tok: u32, result: u32, args: u32, ty: u32) {
+        self.frame3(F_VEC_ASSOC, tok, result, args, ty);
+    }
+
+    pub fn push_body(&mut self, n: u32) {
+        self.frame(F_BODY, n);
+    }
+
+    pub fn push_glue(&mut self, t: u32) {
+        self.frame3(F_GLUE, NONE, t, 0, 0);
+    }
+
+    pub fn push_dispatch(&mut self, d: u32) {
+        self.frame3(F_DISPATCH, NONE, d, 0, 0);
+    }
+
+    pub fn push_unbuilt(&mut self, d: u32) {
+        self.frame3(F_UNBUILT, NONE, d, 0, 0);
+    }
+
+    // ---------- values ----------
+
+    pub fn values(&self) -> usize {
+        return self.e_kind.len();
+    }
+
+    fn push_value(&mut self, kind: u8, op: u64, ty: u32) {
+        self.e_kind.push(kind);
+        self.e_op.push(op);
+        self.e_ty.push(ty);
+        self.e_base.push(B_VAL);
+        self.e_bop.push(NO);
+        self.e_bty.push(NONE);
+        self.e_root.push(NONE);
+        self.e_plo.push(self.pj_kind.len() as% u32);
+        self.e_pn.push(0);
+    }
+
+    // Pushes operand op of type ty.
+    pub fn value(&mut self, op: u64, ty: u32) {
+        self.push_value(E_V, op, ty);
+    }
+
+    pub fn unit_value(&mut self) {
+        self.push_value(E_UNIT, NO, NONE);
+    }
+
+    pub fn never_value(&mut self) {
+        self.push_value(E_NEVER, NO, NONE);
+    }
+
+    // Pushes a place of type ty without projections: its base (`B_*` with bop, bty) and the
+    // local it is rooted at (NONE: none).
+    pub fn place_value(&mut self, base: u8, bop: u64, bty: u32, root: u32, ty: u32) {
+        self.push_value(E_PLACE, NO, ty);
+        let e = self.e_kind.len() - 1;
+        self.e_base.as_mut_slice()[e] = base;
+        self.e_bop.as_mut_slice()[e] = bop;
+        self.e_bty.as_mut_slice()[e] = bty;
+        self.e_root.as_mut_slice()[e] = root;
+    }
+
+    // Pops the top value. The projection pool is cut to what the values that remain hold: a
+    // place below the top keeps the steps it got while values lay above it.
+    pub fn pop_value(&mut self) {
+        let n = self.e_kind.len() - 1;
+        let mut keep: usize = 0;
+        for i in 0..n {
+            let pn = self.e_pn.as_slice()[i] as usize;
+            let hi = self.e_plo.as_slice()[i] as usize + pn;
+            if pn > 0 && hi > keep { keep = hi; }
+        }
+        self.cut_proj(keep);
+        self.e_kind.truncate(n);
+        self.e_op.truncate(n);
+        self.e_ty.truncate(n);
+        self.e_base.truncate(n);
+        self.e_bop.truncate(n);
+        self.e_bty.truncate(n);
+        self.e_root.truncate(n);
+        self.e_plo.truncate(n);
+        self.e_pn.truncate(n);
+    }
+
+    pub fn pop_values(&mut self, k: usize) {
+        for _i in 0..k {
+            self.pop_value();
+        }
+    }
+
+    fn cut_proj(&mut self, n: usize) {
+        self.pj_kind.truncate(n);
+        self.pj_a.truncate(n);
+        self.pj_b.truncate(n);
+        self.pj_op.truncate(n);
+        self.pj_ty.truncate(n);
+        self.pj_tok.truncate(n);
+    }
+
+    fn push_proj(&mut self, kind: u8, a: u32, b: u32, op: u64, ty: u32, tok: u32) {
+        self.pj_kind.push(kind);
+        self.pj_a.push(a);
+        self.pj_b.push(b);
+        self.pj_op.push(op);
+        self.pj_ty.push(ty);
+        self.pj_tok.push(tok);
+    }
+
+    // Pushes a copy of value e, a place with projections of its own.
+    pub fn dup_value(&mut self, e: usize) {
+        self.push_value(self.e_kind.as_slice()[e], self.e_op.as_slice()[e], self.e_ty.as_slice()[e]);
+        let d = self.e_kind.len() - 1;
+        let base = self.e_base.as_slice()[e];
+        let bop = self.e_bop.as_slice()[e];
+        let bty = self.e_bty.as_slice()[e];
+        let root = self.e_root.as_slice()[e];
+        self.e_base.as_mut_slice()[d] = base;
+        self.e_bop.as_mut_slice()[d] = bop;
+        self.e_bty.as_mut_slice()[d] = bty;
+        self.e_root.as_mut_slice()[d] = root;
+        let lo = self.e_plo.as_slice()[e] as usize;
+        let n = self.e_pn.as_slice()[e] as usize;
+        for k in lo..lo + n {
+            self.push_proj(self.pj_kind.as_slice()[k], self.pj_a.as_slice()[k], self.pj_b.as_slice()[k], self.pj_op.as_slice()[k], self.pj_ty.as_slice()[k], self.pj_tok.as_slice()[k]);
+        }
+        self.e_pn.as_mut_slice()[d] = n as% u32;
+    }
+
+    // Place e gets one more projection, and its type is ty. Its rows move to the pool's end
+    // first when another value's lie behind them.
+    pub fn proj(&mut self, e: usize, kind: u8, a: u32, b: u32, op: u64, ty: u32, tok: u32) {
+        let lo = self.e_plo.as_slice()[e] as usize;
+        let n = self.e_pn.as_slice()[e] as usize;
+        if lo + n != self.pj_kind.len() {
+            self.e_plo.as_mut_slice()[e] = self.pj_kind.len() as% u32;
+            for k in lo..lo + n {
+                self.push_proj(self.pj_kind.as_slice()[k], self.pj_a.as_slice()[k], self.pj_b.as_slice()[k], self.pj_op.as_slice()[k], self.pj_ty.as_slice()[k], self.pj_tok.as_slice()[k]);
+            }
+        }
+        self.push_proj(kind, a, b, op, ty, tok);
+        self.e_pn.as_mut_slice()[e] = (n + 1) as% u32;
+        self.e_ty.as_mut_slice()[e] = ty;
+    }
+
+    // Value e becomes operand op of type ty (a place that was read, a value that was coerced).
+    pub fn set_value(&mut self, e: usize, op: u64, ty: u32) {
+        self.e_kind.as_mut_slice()[e] = E_V;
+        self.e_op.as_mut_slice()[e] = op;
+        self.e_ty.as_mut_slice()[e] = ty;
+        self.e_pn.as_mut_slice()[e] = 0;
+    }
+
+    // Value e becomes `E_NEVER`: the path ended while it was made.
+    pub fn set_never(&mut self, e: usize) {
+        self.e_kind.as_mut_slice()[e] = E_NEVER;
+        self.e_op.as_mut_slice()[e] = NO;
+        self.e_pn.as_mut_slice()[e] = 0;
+    }
+
+    // ---------- operands ----------
+
+    pub fn push_op(&mut self, o: u64, t: u32) {
+        self.ops.push(o);
+        self.ops_ty.push(t);
+    }
+
+    // Forgets the last k waiting operands.
+    pub fn drop_ops(&mut self, k: usize) {
+        let n = self.ops.len() - k;
+        self.ops.truncate(n);
+        self.ops_ty.truncate(n);
+    }
+
+    // Moves the last k waiting operands, in order, to the end of out.
+    pub fn ops_out(&mut self, k: usize, out: &mut vec.Vec<u64>) {
+        let n = self.ops.len() - k;
+        out.extend_from_slice(&self.ops.as_slice()[n..n + k]);
+        self.drop_ops(k);
+    }
+
+    // ---------- the fn being built ----------
+
+    // The fn being built starts over as a fn with these param types and return type: no block,
+    // and slots and an environment for the owners there are (none with a slot or a value).
+    pub fn fresh_fs(&mut self, params: &[u32], ret: u32) {
+        self.f.reset(params, ret, self.l_node.len());
+    }
+
+    // A closure body begins: the fn being built waits, and a fresh one is built.
+    pub fn push_fs(&mut self, params: &[u32], ret: u32) {
+        let outer = mem.replace(&mut self.f, lw_fn_st.new());
+        self.fstack.push(outer);
+        self.fresh_fs(params, ret);
+    }
+
+    // The closure body is done: the fn around it is built again.
+    pub fn pop_fs(&mut self) {
+        match self.fstack.pop() {
+            Option.Some(outer) => { self.f = outer; }
+            Option.None => { self.internal(NONE, "no fn around the fn being built"); }
+        }
+    }
+
+    // ---------- owners ----------
+
+    pub fn owners(&self) -> usize {
+        return self.l_node.len();
+    }
+
+    // Appends an owner: a local (its binding node) or a temporary (node NONE, temp true); its
+    // index. The fn being built gets room for it.
+    pub fn add_owner(&mut self, node: u32, ty: u32, in_mem: bool, has_drop: bool, temp: bool) -> u32 {
+        self.l_node.push(node);
+        self.l_ty.push(ty);
+        self.l_mem.push(in_mem);
+        self.l_drop.push(has_drop);
+        self.l_flag.push(NO);
+        self.l_temp.push(temp);
+        self.t_home.push(H_VAL);
+        self.t_ha.push(NO);
+        self.t_hb.push(NO);
+        self.t_ends.push(EN_STMT);
+        self.t_ei.push(NONE);
+        self.t_stmt.push(NONE);
+        self.t_from.push(NONE);
+        self.t_to.push(NONE);
+        self.f.grow(self.l_node.len());
+        return (self.l_node.len() - 1) as% u32;
+    }
+
+    // Forgets the owners from index n on (the temporaries a closure body made).
+    pub fn cut_owners(&mut self, n: usize) {
+        self.l_node.truncate(n);
+        self.l_ty.truncate(n);
+        self.l_mem.truncate(n);
+        self.l_drop.truncate(n);
+        self.l_flag.truncate(n);
+        self.l_temp.truncate(n);
+        self.t_home.truncate(n);
+        self.t_ha.truncate(n);
+        self.t_hb.truncate(n);
+        self.t_ends.truncate(n);
+        self.t_ei.truncate(n);
+        self.t_stmt.truncate(n);
+        self.t_from.truncate(n);
+        self.t_to.truncate(n);
+    }
+
+    // The local bound at node row n of the fn's subtree (NONE: none, or n outside it).
+    pub fn local_at(&self, n: u32) -> u32 {
+        let i = n as usize;
+        if i < self.lo || i - self.lo >= self.by_node.len() { return NONE; }
+        return self.by_node.as_slice()[i - self.lo];
+    }
+
+    // ---------- jobs ----------
+
+    // The job of instance (decl, args: three words each), appended with parent (NONE: a root)
+    // when it is new. Every job is a node of the instance keys, which alone hold the arguments
+    // (`self.keys.args_of(j)`): jobs are made here and in `glue_job` only.
+    pub fn inst_job(&mut self, decl: u32, args: &[u32], parent: u32) -> u32 {
+        let v = self.keys.find(self.jobs.decl.as_slice(), decl, args);
+        if v != NONE { return v; }
+        let j = self.jobs.add_inst(decl, parent);
+        self.keys.add_node();
+        self.keys.insert(j, decl, args);
+        return j;
+    }
+
+    // A new job for the drop glue of type t, asked for by parent (the lookup by type is the
+    // job driver's).
+    pub fn glue_job(&mut self, t: u32, parent: u32) -> u32 {
+        let j = self.jobs.add_glue(t, parent);
+        self.keys.add_node();
+        return j;
+    }
+
+    // The instance facts (`self.ix`) answer for the job's instance from here on: its generic
+    // arguments (`self.args`), and no substitution of the instance before. With `leave_inst`
+    // the one place that switches the instance `inst` reads.
+    fn enter_inst(&mut self) {
+        self.ix.enter(self.args.as_slice());
+    }
+
+    fn leave_inst(&mut self) {
+        self.ix.leave();
+    }
+
+    // Scratch back to empty for job j, its instance fields from the job list. The code that
+    // owns each field group fills the rest when the job's fn begins.
+    pub fn reset_job(&mut self, x: &In, j: usize) {
+        self.job = j as% u32;
+        self.state = S_OK;
+        self.why = 0;
+        self.what.clear();
+        self.err_tok = NONE;
+        self.err_msg.clear();
+        while self.f_op.len() > 0 {
+            self.pop_frame();
+        }
+        self.pop_values(self.e_kind.len());
+        self.cut_proj(0);
+        self.drop_ops(self.ops.len());
+        self.cut_owners(0);
+        self.n_locals = 0;
+        self.by_node.clear();
+        self.as_stmt.clear();
+        self.as_local.clear();
+        self.try_toks.clear();
+        self.tk_node.clear();
+        self.tk_val.clear();
+        self.guard_on = false;
+        self.guard_st.clear();
+        self.guard_moved = false;
+        self.depth = 0;
+        self.cur_tok = NONE;
+        self.old_tok.clear();
+        self.old_op.clear();
+        self.old_ty.clear();
+        self.result_local = NONE;
+        self.hold_site = false;
+        self.pat_ok = false;
+        self.sig.clear();
+        self.cargs.clear();
+        self.fields.clear();
+        self.fields_lo.clear();
+        self.eargs.clear();
+        self.assigned.clear();
+        self.root_list.clear();
+        self.arg_tys.clear();
+        self.fstack.clear();
+        let none = vec.Vec::<u32>.new();
+        self.f.reset(none.as_slice(), NONE, 0);
+        self.s_core.reset();
+        self.s_chain.reset();
+        self.s_pat.reset();
+        self.s_loop.reset();
+        self.s_closure.reset();
+        self.s_drop.reset();
+        self.s_emit.reset();
+        self.s_place.reset();
+        self.self_ty = NONE;
+        self.raw_self_ty = NONE;
+        self.n_parent = 0;
+        self.user = false;
+        self.feats = 0;
+        self.args.clear();
+        self.args.extend_from_slice(self.keys.args_of(j as% u32));
+        self.enter_inst();
+        let d = self.jobs.decl.as_slice()[j];
+        self.decl = d;
+        self.has_body = false;
+        self.it = NONE;
+        self.base = 0;
+        self.g = 0;
+        self.lo = 0;
+        self.mir_body = NONE;
+        self.cl_lo = 0;
+        self.cl_hi = 0;
+        if d != NONE {
+            let it = x.ds.item.as_slice()[d as usize];
+            self.it = it;
+            self.base = x.tree.item_node.as_slice()[it as usize] as usize;
+            self.g = self.base + x.ds.node.as_slice()[d as usize] as usize;
+            self.lo = self.g - x.tree.size.as_slice()[self.g] as usize;
+            self.mir_body = x.mr.of_decl.as_slice()[d as usize];
+            let (clo, chi) = x.cp.bodies(d);
+            self.cl_lo = clo as% u32;
+            self.cl_hi = chi as% u32;
+            for _r in self.lo..self.g + 1 {
+                self.by_node.push(NONE);
+            }
+        }
+        self.jobs.begin(j);
+    }
+
+    // Job j is over: lowered or declared (`done`, a `lw_job_st.D_*`) when nothing refused it,
+    // else refused with its reason. False when it ended in a refusal of stage0's or an
+    // internal error: the run ends.
+    pub fn end_job(&mut self, j: usize, done: u8) -> bool {
+        while self.f_op.len() > 0 {
+            self.pop_frame();
+        }
+        self.leave_inst();
+        if self.state == S_OK {
+            let none = vec.Vec::<u8>.new();
+            self.jobs.end(j, done, 0, none.as_slice());
+            return true;
+        }
+        if self.state == S_PARTIAL {
+            let what = mem.replace(&mut self.what, vec.Vec::<u8>.new());
+            self.jobs.end(j, lw_job_st.D_REFUSED, self.why, what.as_slice());
+            self.what = what;
+            return true;
+        }
+        return false;
+    }
+
+    // The last job is over and the module is assembled next: the refusals from here on are
+    // not a job's.
+    pub fn begin_assembly(&mut self) {
+        self.job = NONE;
+        self.state = S_OK;
+        self.why = 0;
+        self.what.clear();
+        self.err_tok = NONE;
+        self.err_msg.clear();
+    }
+
+    // Assembly is over. A part of it that is not written (`stub`, `unsupported`) makes the run
+    // not whole, for that reason unless the run has one already. False when it ended in a
+    // refusal of stage0's or an internal error: there is no module.
+    pub fn end_assembly(&mut self) -> bool {
+        if self.state == S_PARTIAL {
+            if self.run_why == 0 {
+                self.run_why = self.why;
+                self.run_what.clear();
+                self.run_what.extend_from_slice(self.what.as_slice());
+            }
+            self.state = S_OK;
+            return true;
+        }
+        return self.state == S_OK;
+    }
+
+    // ---------- statics ----------
+
+    pub fn statics(&self) -> usize {
+        return self.st_decl.len();
+    }
+
+    // Decl d is the next static of the module (each decl once, before the first job): its
+    // index.
+    pub fn add_static(&mut self, d: u32) -> u32 {
+        let i = self.st_decl.len() as% u32;
+        self.st_decl.push(d);
+        self.st_of.as_mut_slice()[d as usize] = i;
+        return i;
+    }
+
+    // The index of decl d among the statics of the module (NONE: it is none of them).
+    pub fn static_of(&self, d: u32) -> u32 {
+        if d as usize >= self.st_of.len() { return NONE; }
+        return self.st_of.as_slice()[d as usize];
+    }
+
+    // ---------- keys of the drop schedule ----------
+
+    // The first and last token of the value of expression row n, through parentheses: what
+    // names a temporary that holds it in the drop schedule (stage0's `Made`), the rule the MIR
+    // builder keys its drop rows by.
+    pub fn value_key(&self, x: &In, n: u32) -> (u32, u32) {
+        return stmts.value_key(x.tree, x.t, x.mate, self.base, n);
+    }
+
+    // Why the body of decl d cannot be lowered whatever the instance: `U_*` with its word in
+    // `self.what`, or 0. A body the checker left a fact of undecided is refused here, before
+    // any of it is lowered: its type error or unchecked state, a node without a type, a body
+    // the MIR builder refused (its reason is the word), a step without a decided target, a
+    // coercion not decided.
+    pub fn body_why(&mut self, x: &In, d: u32) -> u8 {
+        self.what.clear();
+        let fl = x.fx.body.as_slice()[d as usize];
+        if fl & tc_facts.B_CHECKED == 0 { return U_NOT_CHECKED; }
+        if fl & tc_facts.B_ERROR != 0 { return U_ERROR; }
+        if fl & tc_facts.B_UNKNOWN != 0 {
+            self.what.extend_from_slice(mem.str_bytes("type"));
+            return U_FACT;
+        }
+        let b = x.mr.of_decl.as_slice()[d as usize];
+        if b == NONE {
+            self.what.extend_from_slice(mem.str_bytes("none"));
+            return U_MIR;
+        }
+        let s = x.mr.state.as_slice()[b as usize];
+        if s == mir.S_ERROR { return U_ERROR; }
+        if s == mir.S_UNKNOWN {
+            self.what.extend_from_slice(mem.str_bytes(mir.why_text(x.mr.why.as_slice()[b as usize])));
+            return U_MIR;
+        }
+        if s != mir.S_OK {
+            self.what.extend_from_slice(mem.str_bytes(if s == mir.S_INTERNAL then "internal" else "unsupported"));
+            return U_MIR;
+        }
+        let it = x.ds.item.as_slice()[d as usize];
+        let base = x.tree.item_node.as_slice()[it as usize] as usize;
+        let g = base + x.ds.node.as_slice()[d as usize] as usize;
+        let lo = g - x.tree.size.as_slice()[g] as usize;
+        let ta = x.tree.tok.as_slice()[g];
+        let tb = x.tree.tok_end.as_slice()[g];
+        let r0 = search.lower_bound(x.fx.tok.as_slice(), ta);
+        let r1 = search.lower_bound(x.fx.tok.as_slice(), tb);
+        for r in r0..r1 {
+            if x.fx.kind.as_slice()[r] == tc_facts.T_UNK {
+                self.what.extend_from_slice(mem.str_bytes("target"));
+                return U_FACT;
+            }
+        }
+        for n in lo..g + 1 {
+            if x.fx.co.as_slice()[n] & tc_facts.C_KIND == tc_facts.C_UNK { return U_FN_COERCION; }
+        }
+        return 0;
+    }
+
+    // ---------- the walk ----------
+
+    // The form of statement row s: its frame, or its entry point.
+    pub fn enter_stmt(&mut self, x: &In, s: u32) {
+        let su = s as usize;
+        let a = consteval.tk(x.t, x.tree.tok.as_slice()[su]);
+        let ks = x.tree.kids.row(su);
+        if a == terminals.T_KW_LET {
+            self.enter_let(x, s);
+        } else if a == terminals.T_KW_IF {
+            if ks.len() > 0 { self.enter_if(x, s); }
+        } else if a == terminals.T_KW_WHILE {
+            if ks.len() > 1 { self.enter_while(x, s); }
+        } else if a == terminals.T_KW_LOOP {
+            if ks.len() > 0 { self.enter_loop(x, s); }
+        } else if a == terminals.T_KW_FOR {
+            if ks.len() > 0 { self.push_for(s); }
+        } else if a == terminals.T_KW_MATCH {
+            self.push_match(s, false);
+        } else if a == terminals.T_KW_RETURN {
+            self.enter_return(x, s);
+        } else if a == terminals.T_KW_BREAK || a == terminals.T_KW_CONTINUE {
+            self.enter_jump(x, s, a == terminals.T_KW_BREAK);
+        } else if a == terminals.T_KW_SPAWN {
+            self.enter_spawn(x, s);
+        } else if a == terminals.T_KW_SCOPE {
+            if ks.len() > 0 { self.enter_scope(x, s); }
+        } else if a == terminals.T_KW_UNSAFE {
+            let b = consteval.child(x.tree, self.base, su, node_kinds.KIND_BLOCK);
+            if b != NONE { self.push_block(b); }
+        } else if a == terminals.T_KW_STRICT || a == terminals.T_KW_EMULATE || a == terminals.T_L_BRACE {
+            if ks.len() > 0 { self.push_block((self.base + ks[0] as usize) as% u32); }
+        } else if ks.len() > 0 {
+            self.enter_expr_stmt(x, s);
+        }
+    }
+
+    // The form of expression row n, with the wanted type of its coercion site (NONE: none):
+    // its frame, or its value at once.
+    pub fn enter_expr(&mut self, x: &In, n: u32, want: u32) {
+        let k = consteval.kind(x.tree, n as usize);
+        if k == node_kinds.KIND_IF_EXPR {
+            self.enter_if_expr(x, n);
+        } else if k == node_kinds.KIND_MATCH_EXPR {
+            self.push_match(n, true);
+        } else if k == node_kinds.KIND_RANGE_EXPR {
+            self.enter_range(x, n);
+        } else if k == node_kinds.KIND_OR_EXPR || k == node_kinds.KIND_AND_EXPR {
+            self.enter_logic(x, n);
+        } else if k == node_kinds.KIND_CMP_EXPR {
+            self.enter_compare(x, n);
+        } else if k == node_kinds.KIND_BIT_OR || k == node_kinds.KIND_BIT_XOR || k == node_kinds.KIND_BIT_AND || k == node_kinds.KIND_SHIFT || k == node_kinds.KIND_ADD || k == node_kinds.KIND_MUL {
+            self.enter_binary(x, n);
+        } else if k == node_kinds.KIND_CAST {
+            self.enter_cast(x, n);
+        } else if k == node_kinds.KIND_UNARY {
+            self.enter_unary(x, n, want);
+        } else if k == node_kinds.KIND_POSTFIX {
+            self.enter_chain(x, n, want);
+        } else if k == node_kinds.KIND_PRIMARY {
+            let a = consteval.tk(x.t, x.tree.tok.as_slice()[n as usize]);
+            if a == terminals.T_IDENT || a == terminals.T_KW_SELF_TYPE || a == terminals.T_KW_SELF {
+                self.enter_chain(x, n, want);
+            } else {
+                self.enter_primary(x, n, want);
+            }
+        } else {
+            self.internal(x.tree.tok.as_slice()[n as usize], "unexpected expression node");
+        }
+    }
+
+    // Runs the frames until none is left or the job is given up.
+    pub fn run(&mut self, x: &In, m: &mut model.Module) {
+        while self.f_op.len() > 0 && self.going() {
+            let top = self.f_op.len() - 1;
+            let op = self.f_op.as_slice()[top];
+            if op == 0 {
+                self.unsupported(U_FORM, "frame");
+            } else if op < R_CHAIN {
+                self.core_frame(x, m, top, op);
+            } else if op < R_PAT {
+                self.chain_frame(x, m, top, op);
+            } else if op < R_LOOP {
+                self.pat_frame(x, m, top, op);
+            } else if op < R_CLOSURE {
+                self.loop_frame(x, m, top, op);
+            } else if op < R_CONTRACT {
+                self.closure_frame(x, m, top, op);
+            } else if op < R_FN {
+                self.contract_frame(x, m, top, op);
+            } else if op == F_BODY || (op >= R_FN_BODY && op < R_FN_GLUE) {
+                self.fn_frame(x, m, top, op);
+            } else if op == F_GLUE || (op >= R_FN_GLUE && op < R_FN_DISPATCH) {
+                self.glue_frame(x, m, top, op);
+            } else if op == F_DISPATCH || op == F_UNBUILT || (op >= R_FN_DISPATCH && op < R_END) {
+                self.dispatch_frame(x, m, top, op);
+            } else {
+                self.unsupported(U_FORM, "frame");
+            }
+        }
+    }
+}

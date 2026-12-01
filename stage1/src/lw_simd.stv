@@ -1,0 +1,50 @@
+// The vector code of lowering (`lw`): operators, comparisons, casts, and methods of vector
+// and mask values, each a vector op of the IR with its trap site. Not written yet: every fn
+// here answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The frames `F_VEC` and `F_VEC_ASSOC`.
+    pub fn simd_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
+        self.stub(lw.U_SIMD, "simd_frame");
+    }
+
+    // Emits vector op v (a terminal of the IR text grammar) with result type t (NONE:
+    // none); a trapping op gets the site of token tok. Its result.
+    pub fn vop(&mut self, x: &lw.In, tok: u32, v: u16, t: u32, args: &[u64]) -> u64 {
+        self.stub(lw.U_SIMD, "vop");
+        return lw.NO;
+    }
+
+    // The binary operator instruction op on vectors a and b of type t.
+    pub fn vec_binop(&mut self, x: &lw.In, tok: u32, op: u16, a: u64, b: u64, t: u32) -> u64 {
+        self.stub(lw.U_SIMD, "vec_binop");
+        return lw.NO;
+    }
+
+    // The unary operator instruction op on vector v of type t. Pushes 1 value.
+    pub fn vec_unop(&mut self, x: &lw.In, tok: u32, op: u16, v: u64, t: u32) {
+        self.stub(lw.U_SIMD, "vec_unop");
+    }
+
+    // The comparison op of vectors a and b of type ot, giving mask type rt. Pushes 1
+    // value.
+    pub fn vec_compare(&mut self, x: &lw.In, tok: u32, op: u16, a: u64, b: u64, ot: u32, rt: u32) {
+        self.stub(lw.U_SIMD, "vec_compare");
+    }
+
+    // The cast of kind (a token kind of the `as` family) of vector v to type rt.
+    pub fn vec_cast(&mut self, x: &lw.In, tok: u32, kind: u8, v: u64, rt: u32) -> u64 {
+        self.stub(lw.U_SIMD, "vec_cast");
+        return lw.NO;
+    }
+
+    // `s.align_to::<A>()` for slice reference s of type st, result type rt. Pushes 1
+    // value.
+    pub fn align_to(&mut self, x: &lw.In, rt: u32, s: u64, st: u32, tok: u32) {
+        self.stub(lw.U_SIMD, "align_to");
+    }
+}

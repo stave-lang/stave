@@ -1,0 +1,23 @@
+// The calls of lowering (`lw`): argument lists evaluated left to right against the callee's
+// param types, each operand held while a later one may leave by `?`; calls of fns, methods,
+// trait methods, and fn values; struct and variant literals. Not written yet: every fn here
+// answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The frames `F_ARGS` and `F_OPERAND`.
+    pub fn args_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
+        self.stub(lw.U_CALLX, "args_frame");
+    }
+
+    // The elements of the `std.vec.Vec<T>` behind reference place e as a slice reference
+    // and its type: the reference, then `ptr` and `len`, are read here, once; tok the
+    // site.
+    pub fn vec_elems(&mut self, x: &lw.In, e: usize, tok: u32) -> (u64, u32) {
+        self.stub(lw.U_CALLX, "vec_elems");
+        return (lw.NO, NONE);
+    }
+}

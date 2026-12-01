@@ -1,10 +1,12 @@
 #!/bin/sh
-# stage1 `tokens`, `items`, `ast`, `strings`, `names`, `sigs`, `kinds`, `types`, `mir`, and
+# stage1 `tokens`, `items`, `ast`, `strings`, `names`, `sigs`, `kinds`, `types`, `mir`, `lir`, and
 # `diags` equivalence gate (contracts/stage-gates.md): builds stage0 (the debug build `test`
 # leaves, or STAVE_GATE_PROFILE=release), builds stage1 with it, then runs both once per root of
-# the corpus with `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags` and
+# the corpus with `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags,lir`
+# (`lir` only in the runs for the default target) and
 # compares the `tokens.txt`, `items.txt`, `ast.txt`, `strings.txt`, `names.txt`, `sigs.txt`, and
-# `kinds.txt` of the two byte for byte, `types.txt` by key and `mir.txt` by section (below), and
+# `kinds.txt` of the two byte for byte, `types.txt` by key, `mir.txt` by section, and `lir.txt` by
+# fn (below), and
 # stage1's `diags.txt` with stage0's
 # restricted to the codes of the stages stage1 has (S1_CODES: read, lex, item cut, parse, modules,
 # decls, resolve, manifests, signatures, impl checks, types that hold themselves by value (E0423),
@@ -70,6 +72,42 @@
 # stage1's held. A root's `mir.txt` files are removed once it passes (about 4.8 times the bytes of
 # `types.txt` in stage0), unless STAVE_GATE_KEEP=1.
 #
+# `lir.txt` (x86_64-linux, debug; the aarch64 run of the stage1 package has no `lir`): compared
+# where stage0 wrote one that is not empty (a program without error diagnostics that it lowers);
+# stage1 must then have written one too. A `lir.txt` of stage1 whose first line does not end in
+# ` ?` must be stage0's bytes. Otherwise stage1 marked what its lowering did not make (contracts/stage-gates.md
+# `lir`): a fn as its header ending in ` ? REASON [WORD]`, a static without a value as its
+# `static` line ending in ` ?`, and with no module at all a `job .. ? REASON [WORD]` line per job
+# and a `run ? REASON [WORD]` line. Both texts are then rewritten by key (every type, fn, string,
+# site row, and static id replaced by what it names, one id per type key as for `types`) and
+# compared per fn (tools/ci-step/lir-gate/keyed.awk): a fn of stage1 is one of stage0's with the
+# same header; a fn it lowered has stage0's body; its fns are in stage0's order; its strings,
+# decls, and shapes are among stage0's; a static has stage0's type, and with a value its image.
+# A REASON listed in a tools/ci-step/lir-gate/forms-<part>.txt (one name per line; `#` starts a
+# comment line) names a form that is done: it fails wherever it appears. Ratchets, each moved
+# only toward completion: at most LIR_UNMATCHED_PPM of every million fns of stage0's `lir.txt`
+# files have no fn of stage1 with an equal body (rounded up): a fn stage1 marks `?`, one it never
+# reached, and one of a root whose module it did not assemble all count, so a fn that falls
+# back to `?` and takes its callees out of the job set raises the share; and at least
+# LIR_EQUAL_MIN fns have an equal body (a count, which a new root never lowers, where the share
+# moves with every root added). The `?` records are
+# counted by reason into target/stage1-gate/lir-reasons.txt. With no `?` left the keyed compare,
+# the forms lists, and the counts go: every `lir.txt` must be stage0's bytes. A root's `lir.txt`
+# files are removed once it passes, unless STAVE_GATE_KEEP=1.
+#
+# A program stage0's lowering refuses (a valid program it does not lower: it exits with its
+# refusal status, 2 or above, and leaves the `lir.txt` it had opened empty) is compared too:
+# stage1 must refuse it, with the same exit status and no `lir.txt`; a stage1 that refuses a
+# program stage0 lowers fails by its exit status. While stage1's lowering is partial it cannot
+# tell such a program. The roots where it does not are named in
+# tools/ci-step/lir-gate/refused-open.txt (one per line, relative to tests/conformance; `#`
+# starts a comment line), a list that only shrinks: for a root on it stage1 writes, under exit
+# status 0 or 1, a `lir.txt` whose first line is marked ` ?` and that holds no fn body (every
+# `fn` line is a `?` header: a body lowered by guess cannot hide there). Anything else fails:
+# such a root that is not on the list, a listed root where stage1 refuses too or stage0 no
+# longer refuses (its line must go), a `lir.txt` without the mark or with a body, another exit
+# status, a refusal that wrote a `lir.txt`.
+#
 # The recursion check's codes (S1_SOME: E1402 E1409 E1411) stage1 reports only where its call
 # graph over source items decides them (stage1 `recursion`): each such line of stage1 must be one
 # of stage0's lines, and stage1's lines keep stage0's order and count among the lines compared
@@ -111,6 +149,13 @@ TYPES_UNKNOWN_PPM=4
 MIR_EXACT_MIN=0
 MIR_UNKNOWN_PPM=400
 MIR_RUNS_UNKNOWN_PPM=0
+LIR_UNMATCHED_PPM=1000000
+LIR_EQUAL_MIN=0
+# The roots stage0's lowering refuses and stage1 does not refuse yet.
+LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
+# The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
+# lines are).
+LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
 E0502_UNDECIDED_MAX=9
 REC_MATCH_MIN=36
 MEMBER_MATCH_MIN=83
@@ -285,6 +330,76 @@ mir_keyed() {
     }' || return 1
 }
 
+# lir_keyed DIR: compares DIR/0/lir.txt and DIR/1/lir.txt (above); writes DIR/lir.count (`FNS
+# MATCHED UNKNOWN EXACT REFUSED REFUSED_TOO`: stage0's fns, those stage1 has with an equal body,
+# stage1's `?` fns and jobs, the root is byte-equal, and two counts of `lir_refused`, 0 here),
+# DIR/lir.reasons (a line per `?` record: its reason and word), and, on a difference,
+# DIR/lir.diff (its first line).
+lir_keyed() {
+  rm -f "$1/lir.diff" "$1/lir.count" "$1/lir.fns"
+  : > "$1/lir.reasons"
+  if cmp -s "$1/0/lir.txt" "$1/1/lir.txt"; then
+    n=$(grep -c '^fn @' "$1/0/lir.txt" || true)
+    echo "$n $n 0 1 0 0" > "$1/lir.count"
+    return 0
+  fi
+  if ! head -1 "$1/1/lir.txt" | grep -q ' ?$'; then
+    cmp "$1/0/lir.txt" "$1/1/lir.txt" > "$1/lir.diff" 2>&1 || true
+    return 1
+  fi
+  awk -v forms="$LIR_DONE" -v cnt="$1/lir.fns" -v reasons="$1/lir.reasons" -v diff="$1/lir.diff" \
+    -f "$ROOT/tools/ci-step/lir-gate/keyed.awk" \
+    g=0 pass=1 "$1/0/lir.txt" pass=2 "$1/0/lir.txt" g=1 pass=1 "$1/1/lir.txt" pass=2 "$1/1/lir.txt" || return 1
+  echo "$(cat "$1/lir.fns") 0 0 0" > "$1/lir.count"
+}
+
+# lir_refused DIR S0 S1 LISTED: stage0's lowering refused the program with exit status S0
+# (above); LISTED is 1 for a root of refused-open.txt. Passes when stage1, with exit status S1,
+# refused it too (S1 = S0, no DIR/1/lir.txt) and the root is not listed, or when the root is
+# listed and stage1 wrote a DIR/1/lir.txt marked ` ?` without a fn body under status 0 or 1
+# (counted: `REFUSED` 1, `REFUSED_TOO` 0, its `?` records as `lir_keyed` counts them). Writes
+# DIR/lir.count, DIR/lir.reasons, for an open root DIR/lir.open, and, on a difference,
+# DIR/lir.diff.
+lir_refused() {
+  rm -f "$1/lir.diff"
+  : > "$1/lir.reasons"
+  if [ "$3" = "$2" ]; then
+    if [ -f "$1/1/lir.txt" ]; then
+      echo "stage1 refuses the program (exit $3) and wrote a lir.txt" > "$1/lir.diff"
+      return 1
+    fi
+    if [ "$4" = 1 ]; then
+      echo "stage1 refuses the program as stage0 does: remove its line from tools/ci-step/lir-gate/refused-open.txt" > "$1/lir.diff"
+      return 1
+    fi
+    echo "0 0 0 0 1 1" > "$1/lir.count"
+    return 0
+  fi
+  if [ "$3" -le 1 ] && [ -f "$1/1/lir.txt" ] && head -1 "$1/1/lir.txt" | grep -q ' ?$'; then
+    if [ "$4" != 1 ]; then
+      echo "stage0's lowering refuses the program (exit $2) and stage1 (exit $3) does not: the root is not in tools/ci-step/lir-gate/refused-open.txt, a list that only shrinks" > "$1/lir.diff"
+      return 1
+    fi
+    awk -v forms="$LIR_DONE" -v diff="$1/lir.diff" '
+      BEGIN { n = split(forms, fw, " "); for (i = 1; i <= n; i++) done[fw[i]] = 1 }
+      NR > 1 && $1 == "fn" && index($0, " ? ") == 0 && bad == "" { bad = "stage0 refuses the program and stage1 lowered a fn of it: " $0 }
+      NR > 1 && ($0 == "}" || $0 ~ /^b[0-9]+\(/ || $0 ~ /^  /) && bad == "" { bad = "stage0 refuses the program and the text of stage1 holds a body line: " $0 }
+      NR > 1 && (p = index($0, " ? ")) > 0 {
+        r = substr($0, p + 3)
+        split(r, rw, " ")
+        if (rw[1] in done && bad == "") bad = "reason `" rw[1] "` is listed in a forms file as done: " $0
+        print ($1 == "run" ? "run " : "") r
+      }
+      END { if (bad != "") { print bad > diff; exit 1 } }' "$1/1/lir.txt" > "$1/lir.reasons" || return 1
+    n=$(grep -cv '^run ' "$1/lir.reasons" || true)
+    echo "0 0 $n 0 1 0" > "$1/lir.count"
+    : > "$1/lir.open"
+    return 0
+  fi
+  echo "stage0's lowering refuses the program (exit $2); stage1 (exit $3) neither refuses it nor marks its lir.txt" > "$1/lir.diff"
+  return 1
+}
+
 # undecided IN UND COUNT: the lines of IN but stage0's E0502 lines whose primary span starts
 # inside a span of stage1's UND (`START END "FILE"`); writes COUNT (`COMPARED EXCUSED`: the E0502
 # lines kept and dropped).
@@ -334,7 +449,7 @@ if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   mkdir -p "$d"
   for k in 0 1; do
-    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/diags.txt" "$d/$k/diags.undecided"
+    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/lir.txt" "$d/$k/diags.txt" "$d/$k/diags.undecided"
   done
   if [ -n "${4:-}" ]; then set -- "$2" "$3" --target "$4"; else set -- "$2" "$3"; fi
   root="$2"
@@ -342,11 +457,30 @@ if [ "${1:-}" = "--one" ]; then
   s0=0
   s1=0
   dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags
+  # lowering is compared for the default target only
+  # (last in the list: stage0 writes the dumps in the list's order and stops at a program its
+  # lowering refuses, leaving an empty `lir.txt`)
+  lir=0
+  if [ "$#" = 0 ]; then
+    lir=1
+    dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags,lir
+  fi
+  echo "0 0 0 0 0 0" > "$d/lir.count"
+  rm -f "$d/lir.open"
+  # the root as refused-open.txt names it
+  rel="${root#"$ROOT/tests/conformance/"}"
+  listed=0
+  case " $LIR_OPEN " in *" $rel "*) listed=1 ;; esac
+  : > "$d/lir.reasons"
   "$S0" build "$root" "$@" -o "$d/exe" --dump=$dumps --dump-dir "$d/0" >/dev/null 2>&1 || s0=$?
   "$S1" build "$root" "$@" --dump=$dumps --dump-dir "$d/1" >"$d/stage1.err" 2>&1 || s1=$?
   over=0
   if grep -q '"code":"E0902".*"message":"type instance limit ' "$d/0/diags.txt" 2>/dev/null; then over=1; fi
-  if [ "$s1" -gt 1 ]; then
+  # stage0's lowering refused the program: its refusal status, and the `lir.txt` it had opened
+  # left empty
+  refused=0
+  if [ "$lir" = 1 ] && [ "$s0" -ge 2 ] && [ -f "$d/0/lir.txt" ] && [ ! -s "$d/0/lir.txt" ]; then refused=1; fi
+  if [ "$s1" -gt 1 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
@@ -378,6 +512,12 @@ if [ "${1:-}" = "--one" ]; then
     echo "FAIL no stage1 mir: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
   elif [ "$over" = 0 ] && ! mir_keyed "$d"; then
     echo "DIFF mir $root $* (first: $(head -c 300 "$d/mir.diff"))"
+  elif [ "$refused" = 1 ] && ! lir_refused "$d" "$s0" "$s1" "$listed"; then
+    echo "DIFF lir $root $* (first: $(head -c 300 "$d/lir.diff"))"
+  elif [ -s "$d/0/lir.txt" ] && [ ! -f "$d/1/lir.txt" ]; then
+    echo "FAIL no stage1 lir: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
+  elif [ -s "$d/0/lir.txt" ] && ! lir_keyed "$d"; then
+    echo "DIFF lir $root $* (first: $(head -c 300 "$d/lir.diff"))"
   else
     if [ "$over" = 1 ]; then
       echo "0 0 0" > "$d/types.count"
@@ -419,13 +559,13 @@ if [ "${1:-}" = "--one" ]; then
       echo "DIFF diags $root $* (first: $(cmp "$d/0/diags.rest" "$d/1/diags.rest" 2>&1 | head -1))"
     elif [ "$extra" -gt 0 ]; then
       echo "DIFF diags E0106 of stage1 not among stage0's: $root $*"
-    elif [ "$s1" != "$([ "$errs" -gt 0 ] && echo 1 || echo 0)" ]; then
+    elif [ "$s1" -le 1 ] && [ "$s1" != "$([ "$errs" -gt 0 ] && echo 1 || echo 0)" ]; then
       echo "FAIL stage1 exit $s1 with $errs errors: $root $*"
     elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
     else
-      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $(cat "$d/e0502.count") $rec_ours $rec_all $mem_ours $mem_all"
-      [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/0/mir.txt" "$d/1/mir.txt"
+      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $(cat "$d/e0502.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count")"
+      [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/lir.txt" "$d/1/lir.txt"
     fi
   fi
   exit 0
@@ -519,7 +659,18 @@ rmatch=$(awk '$1 == "SAME" { s += $20 } END { print s + 0 }' "$OUT/result.txt")
 rall=$(awk '$1 == "SAME" { s += $21 } END { print s + 0 }' "$OUT/result.txt")
 gmatch=$(awk '$1 == "SAME" { s += $22 } END { print s + 0 }' "$OUT/result.txt")
 gall=$(awk '$1 == "SAME" { s += $23 } END { print s + 0 }' "$OUT/result.txt")
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, recursion $rmatch of $rall lines, member $gmatch of $gall lines, diags $dlines lines, E0502 $ekept lines compared and $eexc undecided), $((end - start)) s"
+lfns=$(awk '$1 == "SAME" { s += $24 } END { print s + 0 }' "$OUT/result.txt")
+lsame=$(awk '$1 == "SAME" { s += $25 } END { print s + 0 }' "$OUT/result.txt")
+lunk=$(awk '$1 == "SAME" { s += $26 } END { print s + 0 }' "$OUT/result.txt")
+lexact=$(awk '$1 == "SAME" { s += $27 } END { print s + 0 }' "$OUT/result.txt")
+lroots=$(awk '$1 == "SAME" && $24 > 0 { s++ } END { print s + 0 }' "$OUT/result.txt")
+lref=$(awk '$1 == "SAME" { s += $28 } END { print s + 0 }' "$OUT/result.txt")
+lreftoo=$(awk '$1 == "SAME" { s += $29 } END { print s + 0 }' "$OUT/result.txt")
+# the `?` records of stage1's `lir` by reason and word, and by reason alone
+awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
+  sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
+lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, recursion $rmatch of $rall lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines, E0502 $ekept lines compared and $eexc undecided), $((end - start)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
@@ -533,6 +684,18 @@ if [ "$mppm" -gt "$MIR_UNKNOWN_PPM" ]; then echo "stage1-gate: mir: $munk ? of $
 rppm=0
 if [ "$mdrops" -gt 0 ]; then rppm=$(( (mrunk * 1000000 + mdrops - 1) / mdrops )); fi
 if [ "$rppm" -gt "$MIR_RUNS_UNKNOWN_PPM" ]; then echo "stage1-gate: mir: $mrunk runs ? of $mdrops drops = $rppm per million, more than $MIR_RUNS_UNKNOWN_PPM"; fail=1; fi
+lppm=0
+if [ "$lfns" -gt 0 ]; then lppm=$(( ((lfns - lsame) * 1000000 + lfns - 1) / lfns )); fi
+if [ "$lppm" -gt "$LIR_UNMATCHED_PPM" ]; then echo "stage1-gate: lir: $((lfns - lsame)) of $lfns fns without an equal stage1 body = $lppm per million, more than $LIR_UNMATCHED_PPM"; fail=1; fi
+if [ "$lsame" -lt "$LIR_EQUAL_MIN" ]; then echo "stage1-gate: lir: $lsame fns with an equal stage1 body, fewer than $LIR_EQUAL_MIN"; fail=1; fi
+# every root of refused-open.txt was open in this run: the list holds no line that is done
+for r in $LIR_OPEN; do
+  n=$(awk -v r="$ROOT/tests/conformance/$r" '$2 == r && NF == 2 { print $1 }' "$LIST")
+  if [ -z "$n" ] || [ ! -f "$OUT/w/$n/lir.open" ]; then
+    echo "stage1-gate: lir: $r is in tools/ci-step/lir-gate/refused-open.txt and is not a root stage0's lowering refuses and stage1 does not: remove its line"
+    fail=1
+  fi
+done
 if [ "$eexc" -gt "$E0502_UNDECIDED_MAX" ]; then echo "stage1-gate: E0502: $eexc lines undecided, more than $E0502_UNDECIDED_MAX"; fail=1; fi
 if [ "$rmatch" -lt "$REC_MATCH_MIN" ]; then echo "stage1-gate: recursion: $rmatch of stage0's lines, fewer than $REC_MATCH_MIN"; fail=1; fi
 if [ "$gmatch" -lt "$MEMBER_MATCH_MIN" ]; then echo "stage1-gate: member: $gmatch of stage0's lines, fewer than $MEMBER_MATCH_MIN"; fail=1; fi

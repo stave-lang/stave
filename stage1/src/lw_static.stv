@@ -1,0 +1,17 @@
+// The images of statics (`lw`), stage0's `write_val`: the bytes of a `static` (and of a
+// const of more than 64 cells) from its evaluated value, with the address words of the
+// strings and statics it names. A static whose value the evaluator does not give keeps its
+// row without an image. Not written yet: every fn here answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // Writes the image of static d as the next static of m. False: no value (its row is
+    // written without data, and marked in `jobs.m_static`).
+    pub fn static_image(&mut self, x: &lw.In, m: &mut model.Module, d: u32) -> bool {
+        self.stub(lw.U_STATIC, "static_image");
+        return false;
+    }
+}

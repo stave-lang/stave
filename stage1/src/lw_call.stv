@@ -1,0 +1,86 @@
+// The calls and the job's lists of lowering (`lw`): a request of an instance, a glue, or a
+// closure (the fn id a body names it by), strings, intrinsic names, and sites, each once per
+// job in first-use order; direct calls with the user-site store, and the calls lowering
+// adds. Not written yet: every fn here answers `stub`.
+import lw;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The request of instance (decl, args: three words each): its index in the job, with
+    // the requests it implies.
+    pub fn req_inst(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32 {
+        self.stub(lw.U_CALL, "req_inst");
+        return NONE;
+    }
+
+    // The request of the drop glue of type t.
+    pub fn req_glue(&mut self, x: &lw.In, t: u32) -> u32 {
+        self.stub(lw.U_CALL, "req_glue");
+        return NONE;
+    }
+
+    // The request of closure body k of the job.
+    pub fn req_closure(&mut self, x: &lw.In, k: u32) -> u32 {
+        self.stub(lw.U_CALL, "req_closure");
+        return NONE;
+    }
+
+    // The string with these bytes: its index in the job.
+    pub fn string(&mut self, x: &lw.In, bytes: &[u8]) -> u32 {
+        self.stub(lw.U_CALL, "string");
+        return NONE;
+    }
+
+    // The intrinsic whose name is row k of the IR text grammar's intrinsic names: its
+    // index in the job.
+    pub fn intrinsic(&mut self, x: &lw.In, k: u32) -> u32 {
+        self.stub(lw.U_CALL, "intrinsic");
+        return NONE;
+    }
+
+    // The site of token tok: its index in the job.
+    pub fn site(&mut self, x: &lw.In, tok: u32) -> u32 {
+        self.stub(lw.U_CALL, "site");
+        return NONE;
+    }
+
+    // Emits a direct call of instance (decl, args) with opnds, at token tok (a user fn
+    // calling into a built-in package stores the user site first). Pushes 1 value: the
+    // result.
+    pub fn call_inst(&mut self, x: &lw.In, decl: u32, args: &[u32], opnds: &[u64], tok: u32) {
+        self.stub(lw.U_CALL, "call_inst");
+    }
+
+    // Pushes the value of a call that returned r (`NO`: nothing) for a callee returning
+    // type ret: unit, `E_NEVER` after a `never` callee (the path ends), or r.
+    pub fn call_result(&mut self, x: &lw.In, r: u64, ret: u32) {
+        self.stub(lw.U_CALL, "call_result");
+    }
+
+    // Emits a call of d, a runtime fn without generics or a result that lowering adds,
+    // with opnds and the site row (NONE: none) at the param the known-item table names.
+    pub fn call_runtime(&mut self, x: &lw.In, d: u32, opnds: &[u64], row: u32, tok: u32) {
+        self.stub(lw.U_CALL, "call_runtime");
+    }
+
+    // Emits a call of the job's request f with opnds and IR result type ret (NONE: none;
+    // `ret_of` of the callee's return type), at token tok: its result (`NO`: none). It
+    // pushes nothing and ends no path: `call_result` does both.
+    pub fn emit_call(&mut self, x: &lw.In, f: u32, opnds: &[u64], ret: u32, tok: u32) -> u64 {
+        self.stub(lw.U_CALL, "emit_call");
+        return lw.NO;
+    }
+
+    // In a user fn: stores the site of token tok as the user site, unless the block
+    // stored it last.
+    pub fn user_site(&mut self, x: &lw.In, tok: u32) {
+        self.stub(lw.U_CALL, "user_site");
+    }
+
+    // In a user fn: a call of error-trace hook d (NONE: the program has none) with the
+    // site of token tok.
+    pub fn errtrace_hook(&mut self, x: &lw.In, d: u32, tok: u32) {
+        self.stub(lw.U_CALL, "errtrace_hook");
+    }
+}

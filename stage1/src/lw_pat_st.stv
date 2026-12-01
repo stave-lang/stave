@@ -1,0 +1,30 @@
+// The private state of the patterns and matches (`lw_pat`, `lw_match`). Only those files
+// read or write it; whoever writes them owns this file and adds what they need here (a
+// field with its value in `new` and in `reset`), never to `lw.Lower`.
+import std.vec;
+
+pub struct St {
+    // the words of the patterns and matches being lowered, a stack
+    pub words: vec.Vec<u32>,
+    // the rows of the matches being lowered: (case value, block) words
+    pub rows: vec.Vec<u64>,
+    // per row of the matches being lowered: its test is made
+    pub tested: vec.Vec<bool>,
+}
+
+pub fn new() -> St {
+    return St.{
+        words: vec.Vec::<u32>.new(),
+        rows: vec.Vec::<u64>.new(),
+        tested: vec.Vec::<bool>.new(),
+    };
+}
+
+impl St {
+    // Back to empty, for the next job.
+    pub fn reset(&mut self) {
+        self.words.clear();
+        self.rows.clear();
+        self.tested.clear();
+    }
+}

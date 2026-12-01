@@ -1,0 +1,30 @@
+// The private state of the job driver (`mono`, `lw_jobs`). Only those files
+// read or write it; whoever writes them owns this file and adds what they need here (a
+// field with its value in `new` and in `reset`), never to `lw.Lower`.
+import std.vec;
+
+pub struct St {
+    // the root decls, in job order
+    pub roots: vec.Vec<u32>,
+    // the glue jobs by type: sorted (type, job) pairs
+    pub glue: vec.Vec<u64>,
+    // per job: the kind of fn it is, once decided
+    pub kinds: vec.Vec<u8>,
+}
+
+pub fn new() -> St {
+    return St.{
+        roots: vec.Vec::<u32>.new(),
+        glue: vec.Vec::<u64>.new(),
+        kinds: vec.Vec::<u8>.new(),
+    };
+}
+
+impl St {
+    // Back to empty.
+    pub fn reset(&mut self) {
+        self.roots.clear();
+        self.glue.clear();
+        self.kinds.clear();
+    }
+}

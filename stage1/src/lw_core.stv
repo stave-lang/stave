@@ -1,0 +1,92 @@
+// The core forms of lowering (`lw`): expressions with their coercion (`F_EXPR`), blocks,
+// statements with their temporaries, `let`, assignments, `if`, `while`, `loop`, `break`,
+// `continue`, `return`, the value `if`, and the types written in a body. Each handler
+// follows the stage0 fn of its form step by step; what it calls of another file is that
+// file's frame or method. Not written yet: every fn here answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The frames of this file and of `lw_ops`, `lw_lit`: `F_EXPR` (the open check, the
+    // nesting limit, `enter_expr`, the coercion), `F_BLOCK`, `F_STMT` (`begin_temps`,
+    // `enter_stmt`, `end_temps`), and the ops 4 to 31.
+    pub fn core_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
+        self.stub(lw.U_CORE, "core_frame");
+    }
+
+    // The `let` statement at row s.
+    pub fn enter_let(&mut self, x: &lw.In, s: u32) {
+        self.stub(lw.U_CORE, "enter_let");
+    }
+
+    // The `if` statement at row s (a constant condition lowers one arm into the path and
+    // the other into blocks nothing reaches).
+    pub fn enter_if(&mut self, x: &lw.In, s: u32) {
+        self.stub(lw.U_CORE, "enter_if");
+    }
+
+    // The `while` statement at row s.
+    pub fn enter_while(&mut self, x: &lw.In, s: u32) {
+        self.stub(lw.U_CORE, "enter_while");
+    }
+
+    // The `loop` statement at row s.
+    pub fn enter_loop(&mut self, x: &lw.In, s: u32) {
+        self.stub(lw.U_CORE, "enter_loop");
+    }
+
+    // The `return` statement at row s.
+    pub fn enter_return(&mut self, x: &lw.In, s: u32) {
+        self.stub(lw.U_CORE, "enter_return");
+    }
+
+    // The `break` or `continue` statement at row s.
+    pub fn enter_jump(&mut self, x: &lw.In, s: u32, is_break: bool) {
+        self.stub(lw.U_CORE, "enter_jump");
+    }
+
+    // The expression or assignment statement at row s.
+    pub fn enter_expr_stmt(&mut self, x: &lw.In, s: u32) {
+        self.stub(lw.U_CORE, "enter_expr_stmt");
+    }
+
+    // The value `if` at row n. Its frame leaves 1 value.
+    pub fn enter_if_expr(&mut self, x: &lw.In, n: u32) {
+        self.stub(lw.U_CORE, "enter_if_expr");
+    }
+
+    // The branch prefix of a `continue` of open loop lp into `self.eargs`: none for a
+    // plain loop, the stepped counter (and the `more` flag of an inclusive range) for a
+    // count loop.
+    pub fn step_counter(&mut self, x: &lw.In, lp: usize) {
+        self.stub(lw.U_CORE, "step_counter");
+    }
+
+    // Place e, which pattern pat is matched against, becomes the place the pattern binds
+    // from: an rvalue with drop glue becomes a temporary (of the statement, or of the
+    // innermost scope when scoped), unless the pattern is one name. Run by whoever
+    // pushes `F_BIND`, before it; `F_BIND` makes no temporary.
+    pub fn owned_for(&mut self, x: &lw.In, pat: u32, e: usize, scoped: bool, first: u32, last: u32) {
+        self.stub(lw.U_CORE, "owned_for");
+    }
+
+    // Place e with an rvalue base of a type with drop glue becomes a statement
+    // temporary.
+    pub fn own_temp(&mut self, x: &lw.In, e: usize, first: u32, last: u32) {
+        self.stub(lw.U_CORE, "own_temp");
+    }
+
+    // The type written at `Type` row n of the body, in this instance.
+    pub fn lower_type(&mut self, x: &lw.In, n: u32) -> u32 {
+        self.stub(lw.U_CORE, "lower_type");
+        return NONE;
+    }
+
+    // The type of the binding at pattern row pat, in this instance.
+    pub fn binding_ty(&mut self, x: &lw.In, pat: u32) -> u32 {
+        self.stub(lw.U_CORE, "binding_ty");
+        return NONE;
+    }
+}

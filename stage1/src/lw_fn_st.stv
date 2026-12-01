@@ -1,0 +1,482 @@
+// One fn being lowered (`lw`): the job's fn, one of its closure or `spawn` bodies, or a drop
+// glue; stage0's `FnState` with its `Env`, `Join`, `LoopCx`, and `WriteBack` as columns. The fn
+// around a closure body waits on `lw.Lower.fstack` while the body is lowered (`push_fs`,
+// `pop_fs`); what the fn and its closures share (the locals, the job's lists) is in `lw.Lower`.
+//
+// Owners are indexed as in `lw.Lower` (`l_*`): the body's locals, then the temporaries in the
+// order made. `slot`, `vals`, and `st` are per owner; `st` may be shorter than the owner list
+// (the temporaries made since hold no value: `GONE`).
+//
+// Who writes what, where more than one part does. The environment (`vals`, `st`): the fn
+// state binds and joins, the owners move and drop, and a form that lowers a path it then leaves
+// (a `match` arm, a deleted arm of a constant `if`, a chunk tail) saves it and puts it back
+// (`save_env`, `restore_env`). Scopes (`sc_*`): opened and closed with their drops by the
+// owners (`lw_drop`), cut without drops by such a form (`cut_scopes`, `take_scope`,
+// `put_scope`). Loops (`lp_*`): pushed and popped by the form of the loop, `while` / `loop` and
+// `for` alike (`push_loop`, `pop_loop`). Write-backs (`wb_*`) are pushed by the chunk loop and
+// thread handles (`h_*`) by the `scope` statement (`push_write_back`, `push_handle`); both are
+// popped by the owners when the scope they belong to ends, and read by them on a path that
+// leaves it. The depth stored with either is the number of open scopes when it was pushed: it
+// belongs to the innermost scope then, the one with index depth - 1.
+//
+// Not here, because stage1 does not lower the borrow side table: stage0's `borrows`, `events`,
+// `stmt_slots`, `slot_marks`, `stmt_site`, and `held` (the moves of a guarded arm's pattern,
+// which only that table records).
+import lw_build_st;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+pub const NO: u64 = lw_build_st.NO;
+
+// Whether an owner holds its value (stage0's `Init`): no (not bound yet, moved out, dropped), yes.
+pub const GONE: u8 = 0;
+pub const FULL: u8 = 1;
+
+// Loop kinds (stage0's `LoopKind`): `while` / `loop` (`continue` goes to the head with no
+// prefix); `for` over a range or a sequence (`continue` steps the counter).
+pub const LP_PLAIN: u8 = 0;
+pub const LP_COUNT: u8 = 1;
+
+// Where a drop runs (stage0's `Point`; the numbers of `mir.DP_*`), with a token or node.
+pub const PT_END: u8 = 0;
+pub const PT_RETURN: u8 = 1;
+pub const PT_TRY: u8 = 2;
+pub const PT_JUMP: u8 = 3;
+pub const PT_BIND: u8 = 4;
+pub const PT_ASSIGN: u8 = 5;
+
+pub struct Fs {
+    pub b: lw_build_st.Bld,
+    // which fn: closure index k (NONE: the job's own fn or a glue), its row of the capture
+    // table (NONE: none), its body in the MIR (NONE: none), its param types, its return type
+    pub k: u32,
+    pub cl_row: u32,
+    pub mir_body: u32,
+    pub params: vec.Vec<u32>,
+    pub ret: u32,
+    // per owner: its slot (`NO`: none)
+    pub slot: vec.Vec<u64>,
+    // the environment: per owner its SSA value (`NO`: none), and whether it holds its value
+    pub vals: vec.Vec<u64>,
+    pub st: vec.Vec<u8>,
+    // open scopes: where each one's locals begin in `sc_local`
+    pub sc_lo: vec.Vec<u32>,
+    pub sc_local: vec.Vec<u32>,
+    // open loops: head and exit joins, the number of scopes open where the loop began, `LP_*`;
+    // of a count loop the counter, its type, the end of an inclusive range (`NO`: none), the
+    // step; the length of `temps` where the loop began (a `break` or `continue` leaves the
+    // scopes and temporaries above)
+    pub lp_head: vec.Vec<u32>,
+    pub lp_exit: vec.Vec<u32>,
+    pub lp_scope: vec.Vec<u32>,
+    pub lp_kind: vec.Vec<u8>,
+    pub lp_i: vec.Vec<u64>,
+    pub lp_ty: vec.Vec<u32>,
+    pub lp_end: vec.Vec<u64>,
+    pub lp_step: vec.Vec<u32>,
+    pub lp_mt: vec.Vec<u32>,
+    // joins under construction (stage0's `Join`): the block; its leading params (values, rows of
+    // `jv`); the locals it merges (rows of `jl`) and their params (values, rows of `jv`); the
+    // merged owner states of the edges so far (rows of `js` from `j_st_lo`, one per owner there
+    // was when the first edge came; NONE: no edge yet) and their number; the locals declared
+    // before the construct, and the statements and scopes open when the join was made
+    pub j_blk: vec.Vec<u32>,
+    pub j_pre_lo: vec.Vec<u32>,
+    pub j_pre_n: vec.Vec<u32>,
+    pub j_loc_lo: vec.Vec<u32>,
+    pub j_loc_n: vec.Vec<u32>,
+    pub j_par_lo: vec.Vec<u32>,
+    pub j_par_n: vec.Vec<u32>,
+    pub j_st_lo: vec.Vec<u32>,
+    pub j_st_n: vec.Vec<u32>,
+    pub j_outer: vec.Vec<u32>,
+    pub j_stmts: vec.Vec<u32>,
+    pub j_scopes: vec.Vec<u32>,
+    pub jv: vec.Vec<u32>,
+    pub jl: vec.Vec<u32>,
+    pub js: vec.Vec<u8>,
+    // the temporaries of the open statements in creation order; per open statement (or
+    // condition, guard, value branch or arm, clause) where its temporaries begin in `temps`,
+    // its node, and the scopes open when it was opened
+    pub temps: vec.Vec<u32>,
+    pub stmts: vec.Vec<u32>,
+    pub open: vec.Vec<u32>,
+    pub stmt_depth: vec.Vec<u32>,
+    // the node being lowered: a temporary made now is made by it (NONE: none)
+    pub cur: u32,
+    // the owners from this index on are this fn's own temporaries; those below belong to the
+    // fns around a closure body (and are the locals)
+    pub own_temps: u32,
+    // where the next temporary's flag goes among the slots of `b0`
+    pub flag_at: u32,
+    // the arms of constant conditions the instance deletes that are being lowered
+    pub deleted: u32,
+    // the constants that are user site rows; per int constant made by `int`: whether its value
+    // is kept, and the value
+    pub site_consts: vec.Vec<u32>,
+    pub kv_has: vec.Vec<bool>,
+    pub kv_hi: vec.Vec<u64>,
+    pub kv_lo: vec.Vec<u64>,
+    // the user site stored last in a block: the block and the site row (NONE: none stored)
+    pub last_blk: u32,
+    pub last_site: u32,
+    // open `scope` statements: the number of scopes open when the handle was made (its block's
+    // scope is the innermost then), the thread-list handle
+    pub h_depth: vec.Vec<u32>,
+    pub h_op: vec.Vec<u64>,
+    // while a `let` initializer is lowered: its node and the local the `let` binds, which is in
+    // a slot (an array repeat at that node fills the slot in place); NONE: none
+    pub fill_node: u32,
+    pub fill_local: u32,
+    // the fn has `ensures` clauses: the token of the body's `}` (NONE: none; never a closure)
+    pub ensures_end: u32,
+    // `&mut` chunk bindings to write back when their scope ends or is left: the number of
+    // scopes open when the binding was made, the binding's slot, the vector type, the slice,
+    // the index, the mask of a masked tail (`NO`: none), the token
+    pub wb_depth: vec.Vec<u32>,
+    pub wb_slot: vec.Vec<u64>,
+    pub wb_vt: vec.Vec<u32>,
+    pub wb_s: vec.Vec<u64>,
+    pub wb_i: vec.Vec<u64>,
+    pub wb_mask: vec.Vec<u64>,
+    pub wb_tok: vec.Vec<u32>,
+    // the operands held as temporaries until their list is consumed (`lw_temp.hold`,
+    // `release`): owners, a stack
+    pub holds: vec.Vec<u32>,
+    // the exit being lowered, whose drops are the ones emitted now (`PT_END`: none)
+    pub point_kind: u8,
+    pub point_tok: u32,
+    // the drop about to be emitted was found on the schedule
+    pub ticket: bool,
+    // while the owners of one end or exit are dropped (`run_on`): the drop rows of the ones
+    // dropped so far, in order
+    pub run_on: bool,
+    pub run: vec.Vec<u32>,
+    // a closure or `spawn` body: the locals it captures, and those of them it only reads
+    // (their slot is a `&`)
+    pub captures: vec.Vec<u32>,
+    pub shared: vec.Vec<u32>,
+}
+
+// A fn with nothing made: no block, no owner.
+pub fn new() -> Fs {
+    return Fs.{
+        b: lw_build_st.new(),
+        k: NONE,
+        cl_row: NONE,
+        mir_body: NONE,
+        params: vec.Vec::<u32>.new(),
+        ret: NONE,
+        slot: vec.Vec::<u64>.new(),
+        vals: vec.Vec::<u64>.new(),
+        st: vec.Vec::<u8>.new(),
+        sc_lo: vec.Vec::<u32>.new(),
+        sc_local: vec.Vec::<u32>.new(),
+        lp_head: vec.Vec::<u32>.new(),
+        lp_exit: vec.Vec::<u32>.new(),
+        lp_scope: vec.Vec::<u32>.new(),
+        lp_kind: vec.Vec::<u8>.new(),
+        lp_i: vec.Vec::<u64>.new(),
+        lp_ty: vec.Vec::<u32>.new(),
+        lp_end: vec.Vec::<u64>.new(),
+        lp_step: vec.Vec::<u32>.new(),
+        lp_mt: vec.Vec::<u32>.new(),
+        j_blk: vec.Vec::<u32>.new(),
+        j_pre_lo: vec.Vec::<u32>.new(),
+        j_pre_n: vec.Vec::<u32>.new(),
+        j_loc_lo: vec.Vec::<u32>.new(),
+        j_loc_n: vec.Vec::<u32>.new(),
+        j_par_lo: vec.Vec::<u32>.new(),
+        j_par_n: vec.Vec::<u32>.new(),
+        j_st_lo: vec.Vec::<u32>.new(),
+        j_st_n: vec.Vec::<u32>.new(),
+        j_outer: vec.Vec::<u32>.new(),
+        j_stmts: vec.Vec::<u32>.new(),
+        j_scopes: vec.Vec::<u32>.new(),
+        jv: vec.Vec::<u32>.new(),
+        jl: vec.Vec::<u32>.new(),
+        js: vec.Vec::<u8>.new(),
+        temps: vec.Vec::<u32>.new(),
+        stmts: vec.Vec::<u32>.new(),
+        open: vec.Vec::<u32>.new(),
+        stmt_depth: vec.Vec::<u32>.new(),
+        cur: NONE,
+        own_temps: 0,
+        flag_at: 0,
+        deleted: 0,
+        site_consts: vec.Vec::<u32>.new(),
+        kv_has: vec.Vec::<bool>.new(),
+        kv_hi: vec.Vec::<u64>.new(),
+        kv_lo: vec.Vec::<u64>.new(),
+        last_blk: NONE,
+        last_site: NONE,
+        h_depth: vec.Vec::<u32>.new(),
+        h_op: vec.Vec::<u64>.new(),
+        fill_node: NONE,
+        fill_local: NONE,
+        ensures_end: NONE,
+        wb_depth: vec.Vec::<u32>.new(),
+        wb_slot: vec.Vec::<u64>.new(),
+        wb_vt: vec.Vec::<u32>.new(),
+        wb_s: vec.Vec::<u64>.new(),
+        wb_i: vec.Vec::<u64>.new(),
+        wb_mask: vec.Vec::<u64>.new(),
+        wb_tok: vec.Vec::<u32>.new(),
+        holds: vec.Vec::<u32>.new(),
+        point_kind: PT_END,
+        point_tok: NONE,
+        ticket: false,
+        run_on: false,
+        run: vec.Vec::<u32>.new(),
+        captures: vec.Vec::<u32>.new(),
+        shared: vec.Vec::<u32>.new(),
+    };
+}
+
+impl Fs {
+    // Everything back to a fn with nothing made, for a fn with these param types and return
+    // type whose slots and environment have room for n owners (none with a slot or a value).
+    pub fn reset(&mut self, params: &[u32], ret: u32, n: usize) {
+        self.b.clear();
+        self.k = NONE;
+        self.cl_row = NONE;
+        self.mir_body = NONE;
+        self.params.clear();
+        self.params.extend_from_slice(params);
+        self.ret = ret;
+        self.slot.clear();
+        self.vals.clear();
+        self.st.clear();
+        for _i in 0..n {
+            self.slot.push(NO);
+            self.vals.push(NO);
+            self.st.push(GONE);
+        }
+        self.sc_lo.clear();
+        self.sc_local.clear();
+        self.lp_head.clear();
+        self.lp_exit.clear();
+        self.lp_scope.clear();
+        self.lp_kind.clear();
+        self.lp_i.clear();
+        self.lp_ty.clear();
+        self.lp_end.clear();
+        self.lp_step.clear();
+        self.lp_mt.clear();
+        self.j_blk.clear();
+        self.j_pre_lo.clear();
+        self.j_pre_n.clear();
+        self.j_loc_lo.clear();
+        self.j_loc_n.clear();
+        self.j_par_lo.clear();
+        self.j_par_n.clear();
+        self.j_st_lo.clear();
+        self.j_st_n.clear();
+        self.j_outer.clear();
+        self.j_stmts.clear();
+        self.j_scopes.clear();
+        self.jv.clear();
+        self.jl.clear();
+        self.js.clear();
+        self.temps.clear();
+        self.stmts.clear();
+        self.open.clear();
+        self.stmt_depth.clear();
+        self.cur = NONE;
+        self.own_temps = n as% u32;
+        self.flag_at = 0;
+        self.deleted = 0;
+        self.site_consts.clear();
+        self.kv_has.clear();
+        self.kv_hi.clear();
+        self.kv_lo.clear();
+        self.last_blk = NONE;
+        self.last_site = NONE;
+        self.h_depth.clear();
+        self.h_op.clear();
+        self.fill_node = NONE;
+        self.fill_local = NONE;
+        self.ensures_end = NONE;
+        self.wb_depth.clear();
+        self.wb_slot.clear();
+        self.wb_vt.clear();
+        self.wb_s.clear();
+        self.wb_i.clear();
+        self.wb_mask.clear();
+        self.wb_tok.clear();
+        self.holds.clear();
+        self.point_kind = PT_END;
+        self.point_tok = NONE;
+        self.ticket = false;
+        self.run_on = false;
+        self.run.clear();
+        self.captures.clear();
+        self.shared.clear();
+    }
+
+    // The state of owner l: `GONE` for one made after the states were last sized.
+    pub fn state_of(&self, l: usize) -> u8 {
+        return if l < self.st.len() then self.st.as_slice()[l] else GONE;
+    }
+
+    // Owner l holds its value or not; the states grow to reach it.
+    pub fn set_state(&mut self, l: usize, s: u8) {
+        while self.st.len() <= l {
+            self.st.push(GONE);
+        }
+        self.st.as_mut_slice()[l] = s;
+    }
+
+    // The slots and values grow to n owners (the new ones without a slot or a value).
+    pub fn grow(&mut self, n: usize) {
+        while self.slot.len() < n {
+            self.slot.push(NO);
+        }
+        while self.vals.len() < n {
+            self.vals.push(NO);
+        }
+    }
+
+    pub fn joins(&self) -> usize {
+        return self.j_blk.len();
+    }
+
+    pub fn loops(&self) -> usize {
+        return self.lp_head.len();
+    }
+
+    pub fn scopes(&self) -> usize {
+        return self.sc_lo.len();
+    }
+
+    // The locals of open scope s: rows lo..hi of `sc_local`.
+    pub fn scope_range(&self, s: usize) -> (usize, usize) {
+        let lo = self.sc_lo.as_slice()[s] as usize;
+        let hi = if s + 1 < self.sc_lo.len() then self.sc_lo.as_slice()[s + 1] as usize else self.sc_local.len();
+        return (lo, hi);
+    }
+
+    // Opens a scope without locals.
+    pub fn open_scope(&mut self) {
+        self.sc_lo.push(self.sc_local.len() as% u32);
+    }
+
+    // Local l belongs to the innermost open scope.
+    pub fn scope_local(&mut self, l: u32) {
+        self.sc_local.push(l);
+    }
+
+    // Forgets the open scopes from depth d on with their locals: no drop, no end (the path
+    // that opened them was left).
+    pub fn cut_scopes(&mut self, d: usize) {
+        if d >= self.sc_lo.len() { return; }
+        let n = self.sc_lo.as_slice()[d] as usize;
+        self.sc_local.truncate(n);
+        self.sc_lo.truncate(d);
+    }
+
+    // Closes the innermost scope without drops and moves its locals, in the order declared, to
+    // the end of out.
+    pub fn take_scope(&mut self, out: &mut vec.Vec<u32>) {
+        let d = self.sc_lo.len() - 1;
+        let n = self.sc_lo.as_slice()[d] as usize;
+        out.extend_from_slice(&self.sc_local.as_slice()[n..self.sc_local.len()]);
+        self.sc_local.truncate(n);
+        self.sc_lo.truncate(d);
+    }
+
+    // Opens a scope with these locals (one `take_scope` closed).
+    pub fn put_scope(&mut self, locals: &[u32]) {
+        self.sc_lo.push(self.sc_local.len() as% u32);
+        self.sc_local.extend_from_slice(locals);
+    }
+
+    // Opens a loop of kind `LP_*` with its head and exit joins; of a count loop the counter, its
+    // type, the end of an inclusive range (`NO`: none), and the step. The scopes open and the
+    // length of `temps` are taken as they are now. Its index.
+    pub fn push_loop(&mut self, head: u32, exit: u32, kind: u8, i: u64, ty: u32, end: u64, step: u32) -> usize {
+        self.lp_head.push(head);
+        self.lp_exit.push(exit);
+        self.lp_scope.push(self.sc_lo.len() as% u32);
+        self.lp_kind.push(kind);
+        self.lp_i.push(i);
+        self.lp_ty.push(ty);
+        self.lp_end.push(end);
+        self.lp_step.push(step);
+        self.lp_mt.push(self.temps.len() as% u32);
+        return self.lp_head.len() - 1;
+    }
+
+    // Closes the innermost loop.
+    pub fn pop_loop(&mut self) {
+        let n = self.lp_head.len() - 1;
+        self.lp_head.truncate(n);
+        self.lp_exit.truncate(n);
+        self.lp_scope.truncate(n);
+        self.lp_kind.truncate(n);
+        self.lp_i.truncate(n);
+        self.lp_ty.truncate(n);
+        self.lp_end.truncate(n);
+        self.lp_step.truncate(n);
+        self.lp_mt.truncate(n);
+    }
+
+    // Appends the environment to the caller's pools: every owner's value to vals, every state
+    // there is to st. The numbers appended, for `restore_env`.
+    pub fn save_env(&self, vals: &mut vec.Vec<u64>, st: &mut vec.Vec<u8>) -> (usize, usize) {
+        vals.extend_from_slice(self.vals.as_slice());
+        st.extend_from_slice(self.st.as_slice());
+        return (self.vals.len(), self.st.len());
+    }
+
+    // The environment is what `save_env` appended: these values and states. An owner made
+    // since has no value and holds none.
+    pub fn restore_env(&mut self, vals: &[u64], st: &[u8]) {
+        let n = self.vals.len();
+        self.vals.clear();
+        self.vals.extend_from_slice(vals);
+        while self.vals.len() < n {
+            self.vals.push(NO);
+        }
+        self.st.clear();
+        self.st.extend_from_slice(st);
+    }
+
+    // A `&mut` chunk binding of the innermost open scope, written back when that scope ends or
+    // is left.
+    pub fn push_write_back(&mut self, slot: u64, vt: u32, s: u64, i: u64, mask: u64, tok: u32) {
+        self.wb_depth.push(self.sc_lo.len() as% u32);
+        self.wb_slot.push(slot);
+        self.wb_vt.push(vt);
+        self.wb_s.push(s);
+        self.wb_i.push(i);
+        self.wb_mask.push(mask);
+        self.wb_tok.push(tok);
+    }
+
+    // Forgets the last write-back (its scope ended).
+    pub fn pop_write_back(&mut self) {
+        let n = self.wb_depth.len() - 1;
+        self.wb_depth.truncate(n);
+        self.wb_slot.truncate(n);
+        self.wb_vt.truncate(n);
+        self.wb_s.truncate(n);
+        self.wb_i.truncate(n);
+        self.wb_mask.truncate(n);
+        self.wb_tok.truncate(n);
+    }
+
+    // The thread-list handle of a `scope` statement whose block is the innermost open scope.
+    pub fn push_handle(&mut self, op: u64) {
+        self.h_depth.push(self.sc_lo.len() as% u32);
+        self.h_op.push(op);
+    }
+
+    // Forgets the last handle (its scope ended).
+    pub fn pop_handle(&mut self) {
+        let n = self.h_depth.len() - 1;
+        self.h_depth.truncate(n);
+        self.h_op.truncate(n);
+    }
+}

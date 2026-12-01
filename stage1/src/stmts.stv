@@ -274,6 +274,23 @@ fn has_clause(tree: &ast.Ast, base: usize, g: usize) -> bool {
 }
 
 // The statements and contracts of every item.
+// The first and last token of the value of expression row n of the item whose first row is
+// base, through parentheses (`(e)` is the value of `e`; a tuple is its own value). A
+// temporary that holds the value is named by this range in the drop schedule; the MIR builder
+// and lowering both ask here.
+pub fn value_key(tree: &ast.Ast, t: &lex.Tokens, mate: &[u32], base: usize, n: u32) -> (u32, u32) {
+    let mut r = n as usize;
+    loop {
+        let a = tree.tok.as_slice()[r];
+        if consteval.kind(tree, r) != K_PRIMARY || consteval.tk(t, a) != terminals.T_L_PAREN { break; }
+        if consteval.tk(t, mate[a as usize] - 1) == terminals.T_COMMA { break; }
+        let ks = tree.kids.row(r);
+        if ks.len() != 1 { break; }
+        r = base + ks[0] as usize;
+    }
+    return (tree.tok.as_slice()[r], tree.tok_end.as_slice()[r] - 1);
+}
+
 pub fn build(nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> Stmts {
     let n = tree.nodes();
     let mut s = Stmts.{

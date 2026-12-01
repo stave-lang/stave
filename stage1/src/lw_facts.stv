@@ -1,0 +1,85 @@
+// The instance facts lowering asks (`lw`): thin calls into `inst` with `self.tab`,
+// `self.bk`, and `self.tq` (`lw.inst_in` makes the tables `inst` reads). Lowering decides
+// none of these itself, and the call graph asks the same module. An answer `inst` does not
+// have ends the job with `U_FACT`, never with a guess. The trait answers behind them (add
+// the goal, expand, solve, read) stay inside these fns. Not written yet: every fn here
+// answers `stub`.
+import lw;
+import ir.types;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // Type t with the instance's generic arguments and `Self` put in (interned into
+    // `self.tab`).
+    pub fn sub(&mut self, x: &lw.In, t: u32) -> u32 {
+        self.stub(lw.U_FACTS, "sub");
+        return NONE;
+    }
+
+    // Generic argument (k, a, b) with the instance's arguments put in.
+    pub fn sub_arg(&mut self, x: &lw.In, k: u32, a: u32, b: u32) -> (u32, u32, u32) {
+        self.stub(lw.U_FACTS, "sub_arg");
+        return (types.GA_ERROR, 0, 0);
+    }
+
+    // Whether dropping a value of concrete type t runs code.
+    pub fn needs_drop(&mut self, x: &lw.In, t: u32) -> bool {
+        self.stub(lw.U_FACTS, "needs_drop");
+        return false;
+    }
+
+    // Whether a by-value use of a place of concrete type t copies it.
+    pub fn is_copy(&mut self, x: &lw.In, t: u32) -> bool {
+        self.stub(lw.U_FACTS, "is_copy");
+        return false;
+    }
+
+    // Whether concrete type t has an `impl Drop` of its own.
+    pub fn drop_impl(&mut self, x: &lw.In, t: u32) -> bool {
+        self.stub(lw.U_FACTS, "drop_impl");
+        return false;
+    }
+
+    // The `drop` method of the `impl Drop` of concrete type t (NONE: none), its generic
+    // arguments in `self.cargs`.
+    pub fn drop_method(&mut self, x: &lw.In, t: u32) -> u32 {
+        self.stub(lw.U_FACTS, "drop_method");
+        return NONE;
+    }
+
+    // The field types of struct or enum instance t into `self.fields`, per variant from
+    // `self.fields_lo[v]` to `self.fields_lo[v + 1]` (a struct: one variant). False: t
+    // is no such type.
+    pub fn adt_fields(&mut self, x: &lw.In, t: u32) -> bool {
+        self.stub(lw.U_FACTS, "adt_fields");
+        return false;
+    }
+
+    // Whether concrete type t has a layout, and its size and alignment in bytes.
+    pub fn layout(&mut self, x: &lw.In, t: u32) -> (bool, u64, u64) {
+        self.stub(lw.U_FACTS, "layout");
+        return (false, 0, 0);
+    }
+
+    // What the condition at node row n is in this instance: `lw.CC_*`.
+    pub fn const_cond(&mut self, x: &lw.In, n: u32) -> u8 {
+        self.stub(lw.U_FACTS, "const_cond");
+        return 0;
+    }
+
+    // The generic arguments target row r gives callee c in this instance (recv: a method
+    // called on a receiver), into `self.cargs`. False: not known.
+    pub fn row_args(&mut self, x: &lw.In, r: u32, c: u32, recv: bool) -> bool {
+        self.stub(lw.U_FACTS, "row_args");
+        return false;
+    }
+
+    // The method target row r calls in this instance: (`lw.RS_INST`, its decl) with the
+    // arguments in `self.cargs`, (`lw.RS_BUILTIN_OP`, the operator's position), or
+    // `lw.RS_NONE`.
+    pub fn resolve_row(&mut self, x: &lw.In, r: u32) -> (u8, u32) {
+        self.stub(lw.U_FACTS, "resolve_row");
+        return (lw.RS_NONE, NONE);
+    }
+}

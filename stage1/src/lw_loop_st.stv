@@ -1,0 +1,26 @@
+// The private state of the `for` loops (`lw_loop`, `lw_chunk`). Only those files
+// read or write it; whoever writes them owns this file and adds what they need here (a
+// field with its value in `new` and in `reset`), never to `lw.Lower`.
+import std.vec;
+
+pub struct St {
+    // the words of the loops being lowered, a stack
+    pub words: vec.Vec<u32>,
+    // the operands the open loops keep across their bodies
+    pub opnds: vec.Vec<u64>,
+}
+
+pub fn new() -> St {
+    return St.{
+        words: vec.Vec::<u32>.new(),
+        opnds: vec.Vec::<u64>.new(),
+    };
+}
+
+impl St {
+    // Back to empty, for the next job.
+    pub fn reset(&mut self) {
+        self.words.clear();
+        self.opnds.clear();
+    }
+}

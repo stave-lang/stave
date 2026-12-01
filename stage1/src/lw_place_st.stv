@@ -1,0 +1,30 @@
+// The private state of the fn state (`lw_fn`, `lw_join`, `lw_place`, `lw_call`). Only those files
+// read or write it; whoever writes them owns this file and adds what they need here (a
+// field with its value in `new` and in `reset`), never to `lw.Lower`.
+import std.vec;
+
+pub struct St {
+    // the locals a construct assigns, of the join being made
+    pub assigned: vec.Vec<u32>,
+    // the keys of the requests of the job, for their lookup
+    pub reqs: vec.Vec<u64>,
+    // the keys of the strings of the job, for their lookup
+    pub strs: vec.Vec<u64>,
+}
+
+pub fn new() -> St {
+    return St.{
+        assigned: vec.Vec::<u32>.new(),
+        reqs: vec.Vec::<u64>.new(),
+        strs: vec.Vec::<u64>.new(),
+    };
+}
+
+impl St {
+    // Back to empty, for the next job.
+    pub fn reset(&mut self) {
+        self.assigned.clear();
+        self.reqs.clear();
+        self.strs.clear();
+    }
+}
