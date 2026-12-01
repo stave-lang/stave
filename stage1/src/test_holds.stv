@@ -99,6 +99,12 @@ test fn alias_cycles_in_lowering_order() {
     debug.assert(test_kit.has(ms, "type alias `main.H` names itself") && test_kit.has(ms, "type alias `main.G` names itself"), "the return first: the cycle through `H` is met before the one through `G`");
 }
 
+test fn typing_stops_at_an_operand_without_a_value() {
+    let m = holds_messages("static M: usize = 1;\nfn f() -> usize {\n    return 1;\n}\ntype A = [u8; M + size_of::<B>()];\ntype B = (u8, A);\ntype C = [u8; f + size_of::<D>()];\ntype D = (u8, C);\ntype E = [u8; nope + size_of::<F>()];\ntype F = (u8, E);\ntype G = [u8; size_of::<H>() + M];\ntype H = (u8, G);\nfn main() -> i32 {\n    return 0;\n}\n");
+    let ms = m.as_slice();
+    debug.assert(lines(ms) == 1 && test_kit.has(ms, "type alias `main.G` names itself"), "a static, a fn, an unresolved name stop the typing before `size_of`; after it they do not");
+}
+
 test fn cycle_past_a_slice_alignment() {
     let m = holds_messages("const K: usize = size_of::<(*const [u8 align 5], C)>();\ntype C = [u8; K];\nfn main() -> i32 {\n    return 0;\n}\n");
     debug.assert(lines(m.as_slice()) == 1 && test_kit.has(m.as_slice(), "type alias `main.C` names itself"), "an alignment out of range (E0606) keeps its type: the const-expr goes on to the alias");

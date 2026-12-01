@@ -1,0 +1,29 @@
+//~ CHECK-ONLY
+// The typing of a const-expr stops at its first operand that has no const value (a static, a fn,
+// a name that resolves to nothing): the `size_of::<B>()` after it is never laid out, so `B` is
+// not built while `A` is, and no alias cycle is met. With the operand after `size_of`, it is.
+static M: usize = 1;
+
+fn f() -> usize {
+    return 1;
+}
+
+type A = [u8; M + size_of::<B>()]; //~ ERROR E0904
+
+type B = (u8, A);
+
+type C = [u8; f + size_of::<D>()]; //~ ERROR E0904
+
+type D = (u8, C);
+
+type E = [u8; nope + size_of::<F>()]; //~ ERROR E0101
+
+type F = (u8, E);
+
+type G = [u8; size_of::<H>() + M]; //~ ERROR E0423
+
+type H = (u8, G);
+
+fn main() -> i32 {
+    return 0;
+}

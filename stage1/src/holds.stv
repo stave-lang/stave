@@ -40,6 +40,10 @@
 // struct or enum it meets, and stops at the first part without a layout. Reaching an alias whose
 // target is being lowered closes a cycle: unless that alias is on one reported before, it is
 // reported once, at the first of the aliases being lowered from that one on, by name span.
+// Where the typing of a const-expr stops is const evaluation's answer (`consteval.type_stop`,
+// a `size_of` typed without its layout, which the walk lays out itself): the first typing error,
+// or a form this compiler does not type, past which the walk cannot tell what stage0's typing
+// reached: once it would build or lay out past such a place it reports nothing more.
 import ast;
 import decls;
 import diag;
@@ -1054,6 +1058,10 @@ struct Ens {
     // that is laying it out, and whether it is laid out there
     failed: vec.Vec<bool>,
     s_cut: vec.Vec<u32>,
+    // per session the token past which its typing is not known (NONE: it is); whether the walk
+    // went past such a token, after which it reports nothing
+    s_blind: vec.Vec<u32>,
+    undecided: bool,
     lay_mark: vec.Vec<u32>,
     lay_done: vec.Vec<bool>,
     kids: vec.Vec<u32>,
@@ -1114,16 +1122,30 @@ impl Ens {
         self.failed.as_mut_slice()[s as usize] = true;
     }
 
-    // A session for the const-expr at row g: its cut is the first typing error inside it.
-    fn session(&mut self, tree: &ast.Ast, it: u32, g: usize) -> u32 {
+    // A session for the const-expr at row g, typed with outcome st stopping at token stop
+    // (`consteval.type_stop`): its cut is the first typing error inside it; a form not typed
+    // before that is where its typing stops being known.
+    fn session(&mut self, tree: &ast.Ast, it: u32, g: usize, st: u8, stop: u32) -> u32 {
         let lo = tree.tok.as_slice()[g];
         let hi = tree.tok_end.as_slice()[g];
         let k = search.lower_bound(self.err_at.as_slice(), search.pair(it, lo));
         let mut cut = NONE;
         if k < self.err_at.len() && self.err_at.as_slice()[k] < search.pair(it, hi) { cut = (self.err_at.as_slice()[k] & 0xffff_ffff) as% u32; }
+        let mut blind = NONE;
+        if stop != NONE && (cut == NONE || stop < cut) {
+            if st == consteval.CV_FAIL { cut = stop; } else { blind = stop; }
+        }
         self.failed.push(false);
         self.s_cut.push(cut);
+        self.s_blind.push(blind);
         return (self.failed.len() - 1) as% u32;
+    }
+
+    // Session s would build or lay out past where its typing is known: nothing is reported from
+    // here on.
+    fn undecide(&mut self, s: u32) {
+        self.undecided = true;
+        self.fail(s);
     }
 }
 
@@ -1315,12 +1337,14 @@ fn layout_name(nm: &intern.Interned, tok: u32) -> bool {
 fn node(e: &mut Ens, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, row: u32, it: u32, s0: u32) {
     let r = row as usize;
     let k = tree.kind.as_slice()[r];
-    let mut sess = s0;
-    if sess == NONE && consteval.is_expr_kind(k) { sess = e.session(tree, it, r); }
+    let sess = s0;
+    let mut past = false;
     if sess != NONE {
         if e.failed.as_slice()[sess as usize] { return; }
         let cut = e.s_cut.as_slice()[sess as usize];
         if cut != NONE && tree.tok.as_slice()[r] > cut { return; }
+        let blind = e.s_blind.as_slice()[sess as usize];
+        past = blind != NONE && tree.tok.as_slice()[r] > blind;
     }
     let base = tree.item_node.as_slice()[it as usize] as usize;
     let u = &sg.cx.uses;
@@ -1335,6 +1359,10 @@ fn node(e: &mut Ens, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: 
                 let ga = consteval.child(tree, base, head, node_kinds.KIND_GENERIC_ARGS);
                 if ga == NONE || tree.kids.row(ga as usize).len() != 1 || sess == NONE { return; }
                 let arg = (base as% u32) + tree.kids.row(ga as usize)[0];
+                if past {
+                    e.undecide(sess);
+                    return;
+                }
                 e.push(A_LAY_OF, arg, it, sess);
                 e.push(A_NODE, arg, it, sess);
                 return;
@@ -1347,6 +1375,11 @@ fn node(e: &mut Ens, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: 
         let y = u.target.as_slice()[ur as usize];
         let yk = ds.kind.as_slice()[y as usize];
         let in_type = k == node_kinds.KIND_TYPE_BASE || k == node_kinds.KIND_BOUND_ITEM;
+        let acts = yk == decls.DK_CONST || yk == decls.DK_TYPE_ALIAS || yk == decls.DK_TRAIT || yk == decls.DK_STRUCT || yk == decls.DK_ENUM || (yk == decls.DK_VARIANT && !in_type);
+        if past && acts {
+            e.undecide(sess);
+            return;
+        }
         if yk == decls.DK_CONST && sess != NONE && !in_type {
             e.push(A_ENSURE, y, 0, 0);
             e.push(A_VALUE, y, sess, 0);
@@ -1470,6 +1503,7 @@ fn report_alias(e: &mut Ens, d: &mut diag.Diags, ds: &decls.Decls, md: &modules.
             fs = (f, st, sz);
         }
     }
+    if e.undecided { return; }
     let (f, st, sz) = fs;
     e.path.clear();
     diag_kinds.decl_path(&mut e.path, ds, md, nm, first);
@@ -1523,7 +1557,7 @@ pub fn over_at(sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &
 
 fn new_ens(sg: &sigs.Sigs, ds: &decls.Decls, typing: &[u64]) -> Ens {
     let n = ds.decls();
-    let mut e = Ens.{ op: vec.Vec::<u8>.new(), xa: vec.Vec::<u32>.new(), xb: vec.Vec::<u32>.new(), xc: vec.Vec::<u32>.new(), state: col.filled(n, 0u8), gen: col.filled(n, false), on_cycle: col.filled(n, false), aliases: vec.Vec::<u32>.new(), err_at: vec.Vec::<u64>.new(), failed: vec.Vec::<bool>.new(), s_cut: vec.Vec::<u32>.new(), lay_mark: vec.Vec::<u32>.new(), lay_done: vec.Vec::<bool>.new(), kids: vec.Vec::<u32>.new(), path: vec.Vec::<u8>.new(), recount: false, cur: vec.Vec::<u32>.new(), discard: 0, over_at: NONE, sv_d: vec.Vec::<u32>.new(), sv_ty: vec.Vec::<u32>.new() };
+    let mut e = Ens.{ op: vec.Vec::<u8>.new(), xa: vec.Vec::<u32>.new(), xb: vec.Vec::<u32>.new(), xc: vec.Vec::<u32>.new(), state: col.filled(n, 0u8), gen: col.filled(n, false), on_cycle: col.filled(n, false), aliases: vec.Vec::<u32>.new(), err_at: vec.Vec::<u64>.new(), failed: vec.Vec::<bool>.new(), s_cut: vec.Vec::<u32>.new(), s_blind: vec.Vec::<u32>.new(), undecided: false, lay_mark: vec.Vec::<u32>.new(), lay_done: vec.Vec::<bool>.new(), kids: vec.Vec::<u32>.new(), path: vec.Vec::<u8>.new(), recount: false, cur: vec.Vec::<u32>.new(), discard: 0, over_at: NONE, sv_d: vec.Vec::<u32>.new(), sv_ty: vec.Vec::<u32>.new() };
     // typing errors; a value out of range or a bad index is found after typing
     let mut at = vec.Vec::<u64>.new();
     for r in 0..sg.cx.rep.len() {
@@ -1575,7 +1609,9 @@ fn drive(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, 
             } else if op == A_GEN {
                 generics(e, ds, tree, a);
             } else if op == A_NODE {
-                node(e, sg, ds, nm, t, tree, a, b, c);
+                let mut s = c;
+                if s == NONE && consteval.is_expr_kind(tree.kind.as_slice()[a as usize]) { s = open_session(e, sg, ds, nm, set, t, cut, tree, a, b); }
+                node(e, sg, ds, nm, t, tree, a, b, s);
             } else if op == A_ALIAS {
                 e.aliases.push(a);
             } else if op == A_VALUE {
@@ -1634,6 +1670,25 @@ fn drive(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, 
         }
     }
     restore(&mut sg.cx, n_rep, n_lay, hits, skip);
+}
+
+// A session for the const-expr at row g of item it, typed as const evaluation types it, under
+// the type of the const or static it initializes, if it does (the recount: not typed).
+fn open_session(e: &mut Ens, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, g: u32, it: u32) -> u32 {
+    if e.recount { return e.session(tree, it, g as usize, consteval.CV_OK, NONE); }
+    let owner = ds.item_decl.as_slice()[it as usize];
+    let sc = if owner == NONE then consteval.no_scope() else sigs.scope_of(&sg.cx, ds, owner, NONE);
+    let mut want = NONE;
+    if owner != NONE {
+        let ok = ds.kind.as_slice()[owner as usize];
+        let on = decl_node(ds, tree, owner as usize);
+        if (ok == decls.DK_CONST || ok == decls.DK_STATIC) && on != NONE && sg.cx.parent.as_slice()[g as usize] == on {
+            let ty = sg.cx.ty.as_slice()[owner as usize];
+            if ty != ERR { want = ty; }
+        }
+    }
+    let (st, stop) = consteval.type_stop(&mut sg.cx, tree, t, nm, set, cut, ds, it, g as usize, want, sc);
+    return e.session(tree, it, g as usize, st, stop);
 }
 
 // The generic scope of decl owner's signature (NONE: none), `Self` its impl's self type.
