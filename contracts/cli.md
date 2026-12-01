@@ -299,7 +299,8 @@ Outputs and statuses of the code-generating commands:
 
   The CI step `tools/ci-step/run.sh dup-gate` (part of `check`) runs `stave dup stage1 --all
   --target x86_64-linux --baseline tools/ci-step/dup-baseline.txt` (stage1 with `ir`, `prims`, `std`,
-  `runtime`); `STAVE_BLESS=1` writes the baseline instead.
+  `runtime`), then the same for `stage1/betool` (with `be`, `obj`, `x64`) and
+  `tools/ci-step/dup-baseline-be.txt`; `STAVE_BLESS=1` writes the baselines instead.
 
 - `stave fix [PKG_DIR] [--dry-run]`: runs `stave check` (always stage0), applies every fix whose
   `applicability` is `exact` to the source files of the root package (never `std`, `runtime`, or

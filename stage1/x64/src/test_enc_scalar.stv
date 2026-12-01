@@ -1,1 +1,924 @@
-// Tests of the scalar instruction encoders against golden bytes.
+// Tests of the scalar instruction encoders against stage0's golden bytes. A case line (written by
+// stage0's ignored test `write_scalar_goldens`, crates/stave-codegen-x64/tests/enc_gold.rs, whose
+// head comment defines the format) is `STEPS => RESULT`; `run_case` replays the steps on a fresh
+// `Asm` and writes the result the same way. `golden` reads the file STAVE_X64ENC_GOLD names (the
+// gate tools/ci-step/be-gate/x64enc.sh makes it), else the cases of `SAMPLE`; with
+// STAVE_X64ENC_OUT it writes a report there: `compared N equal M`, a line `fn NAME N M` per
+// encoder (`v:` before a VEX-scalar case's), and `diff CASE` / `got RESULT` per difference.
+import asm;
+import inst;
+import ir.bytes;
+import ir.features;
+import std.debug;
+import std.env;
+import std.io;
+import std.mem;
+import std.vec;
+
+const REGS: &str = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15";
+const CONDS: &str = "o no b ae e ne be a s ns p np l ge le g";
+const SIZES: &str = "b w d q";
+const ALU: &str = "add or adc sbb and sub xor cmp";
+const UNARY: &str = "not neg mul imul div idiv";
+const SHIFT: &str = "rol ror shl shr sar";
+const SSE: &str = "sqrt add mul sub min div max";
+const PLOG: &str = "and andn or xor";
+const PRECS: &str = "f32 f64";
+const NONE: u32 = 0xffff_ffff;
+
+// Cases of the golden file, compared when the gate gives none (appended to t): the edges the encoder's special
+// cases decide (REX bits, byte registers, RSP / R12 / RBP / R13 bases, disp8 / disp32, immediate
+// widths, rel32 at the short-jump distance, VEX prefix length, errors).
+fn sample(t: &mut vec.Vec<u8>) {
+    sample_line(t, "mov_rr b rax rsp => 4088e0");
+    sample_line(t, "mov_ri b rsp 255 => 40b4ff");
+    sample_line(t, "mov_rm d rcx m:r12:-:1:0 => 418b0c24");
+    sample_line(t, "mov_rr q r8 r15 => 4d89f8");
+    sample_line(t, "mov_rm q r10 m:r13:-:1:0 => 4d8b5500");
+    sample_line(t, "mov_rm q rcx m:rax:rsp:1:0 => !invalid operands: rsp cannot be an index register");
+    sample_line(t, "mov_rm q r10 m:rax:r9:1:0 => 4e8b1408");
+    sample_line(t, "mov_rm q rcx m:r9:r14:8:-8 => 4b8b4cf1f8");
+    sample_line(t, "mov_mr q m:-:r9:8:16 r10 => 4e8914cd10000000");
+    sample_line(t, "mov_ri q rdi 4294967295 => bfffffffff");
+    sample_line(t, "mov_ri q r15 -9223372036854775808 => 49bf0000000000000080");
+    sample_line(t, "mov_r_sym r9 s5 -8 => 49b90000000000000000 r:2:abs64:5:-8");
+    sample_line(t, "movzx q r8 b rsi => 4c0fb6c6");
+    sample_line(t, "movsx q r9 d m:r13:-:1:0 => 4d634d00");
+    sample_line(t, "test_ri b rdi 1 => 40f6c701");
+    sample_line(t, "shift_ri sar b rdx 8 => !immediate 8 does not fit 3 bits");
+    sample_line(t, "alu_ri sub w rax -32769 => !immediate -32769 does not fit 16 bits");
+    sample_line(t, "alu_ri add q rax 128 => 4881c080000000");
+    sample_line(t, "alu_ri add q rax 2147483648 => !immediate 2147483648 does not fit 32 bits");
+    sample_line(t, "alu_mi add q m:rsp:-:1:127 1000 => 488144247fe8030000");
+    sample_line(t, "setcc e rdi => 400f94c7");
+    sample_line(t, "push r12 => 4154");
+    sample_line(t, "push_i -129 => 687fffffff");
+    sample_line(t, "jmp_sym s4 => e900000000 r:1:pc32:4:-4");
+    sample_line(t, "labels 1 ; jcc e L5 => !unknown label 5");
+    sample_line(t, "labels 1 ; bind L0 ; nops 126 ; jcc b L0 => 9090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090900f827cffffff");
+    sample_line(t, "labels 1 ; jmp L0 ; nops 127 ; bind L0 => e97f00000090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090");
+    sample_line(t, "labels 1 ; bind L0 ; nops 127 ; jmp L0 => 90909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090e97cffffff");
+    sample_line(t, "labels 1 ; bind L0 ; bind L0 => !label 0 bound twice");
+    sample_line(t, "labels 2 ; jmp L0 ; bind L1 => !label 0 never bound");
+    sample_line(t, "align 8192 => !invalid operands: alignment must be a power of two ≤ 4096");
+    sample_line(t, "labels 2 ; bind L0 ; movs f32 x10 rl:0:-5 ; nops 2 ; bind L1 => f3440f1015f2ffffff9090");
+    sample_line(t, "cvtsi2s f64 x3 q r11 => f2490f2adb");
+    sample_line(t, "vexs ; sse add f64 x9 x2 => c53358ca f:3");
+    sample_line(t, "vexs ; cvtsi2s f64 x3 q r11 => c4c1e32adb f:3");
+    sample_line(t, "vexs ; mov_gx q r8 x15 => c441f97ef8 f:3");
+}
+
+fn sample_line(t: &mut vec.Vec<u8>, l: &str) {
+    bytes.push_str(t, l);
+    t.push(10);
+}
+
+struct Span {
+    a: usize,
+    b: usize,
+}
+
+impl Copy for Span {}
+
+// The position of t in the space-separated list, or NONE.
+fn index_in(t: &[u8], list: &str) -> u32 {
+    let w = mem.str_bytes(list);
+    let mut at: usize = 0;
+    let mut k: u32 = 0;
+    for i in 0..w.len() + 1 {
+        if i == w.len() || w[i] == 32 {
+            if (&w[at..i]).eq(t) { return k; }
+            k = k + 1;
+            at = i + 1;
+        }
+    }
+    return NONE;
+}
+
+// The spans of the pieces of s[a..b] between separators `sep` (one byte, or ` ; ` when 0).
+fn split(s: &[u8], a: usize, b: usize, sep: u8, out: &mut vec.Vec<Span>) {
+    out.clear();
+    let mut at = a;
+    let mut i = a;
+    while i < b {
+        if sep != 0 && s[i] == sep {
+            out.push(Span.{ a: at, b: i });
+            at = i + 1;
+        } else if sep == 0 && i + 3 <= b && s[i] == 32 && s[i + 1] == 59 && s[i + 2] == 32 {
+            out.push(Span.{ a: at, b: i });
+            at = i + 3;
+            i = i + 2;
+        }
+        i = i + 1;
+    }
+    out.push(Span.{ a: at, b: b });
+}
+
+// A signed decimal, or None.
+fn parse_int(t: &[u8]) -> Option<i64> {
+    let neg = t.len() > 0 && t[0] == 45;
+    let start: usize = if neg then 1 else 0;
+    if t.len() == start || t.len() - start > 19 { return Option.None; }
+    let mut v: u64 = 0;
+    for i in start..t.len() {
+        if t[i] < 48 || t[i] > 57 { return Option.None; }
+        v = v *% 10 +% ((t[i] - 48) as u64);
+    }
+    if neg {
+        if v > 0x8000_0000_0000_0000 { return Option.None; }
+        return Option.Some((0u64 -% v) as% i64);
+    }
+    if v > 0x7fff_ffff_ffff_ffff { return Option.None; }
+    return Option.Some(v as% i64);
+}
+
+// The operands of one step; a malformed one sets `bad` and reads as a harmless value.
+view struct Parse {
+    s: &[u8],
+    toks: vec.Vec<Span>,
+    parts: vec.Vec<Span>,
+    labels: vec.Vec<asm.Label>,
+    foreign: vec.Vec<asm.Label>,
+    bad: bool,
+}
+
+impl Parse {
+    fn tok(&self, i: usize) -> Span {
+        if i >= self.toks.len() { return Span.{ a: 0, b: 0 }; }
+        return self.toks.as_slice()[i];
+    }
+
+    fn is(&self, i: usize, w: &str) -> bool {
+        let t = self.tok(i);
+        return (&self.s[t.a..t.b]).eq(mem.str_bytes(w));
+    }
+
+    // The position of token i in the list; a token not in it is bad.
+    fn pick(&mut self, i: usize, list: &str) -> u32 {
+        let t = self.tok(i);
+        let k = index_in(&self.s[t.a..t.b], list);
+        if k == NONE {
+            self.bad = true;
+            return 0;
+        }
+        return k;
+    }
+
+    fn int_at(&mut self, a: usize, b: usize) -> i64 {
+        match parse_int(&self.s[a..b]) {
+            Option.Some(v) => { return v; }
+            Option.None => {
+                self.bad = true;
+                return 0;
+            }
+        }
+    }
+
+    fn int(&mut self, i: usize) -> i64 {
+        let t = self.tok(i);
+        return self.int_at(t.a, t.b);
+    }
+
+    fn uint(&mut self, i: usize, max: i64) -> u64 {
+        let v = self.int(i);
+        if v < 0 || v > max {
+            self.bad = true;
+            return 0;
+        }
+        return v as% u64;
+    }
+
+    fn gpr(&mut self, i: usize) -> asm.Gpr {
+        return gpr_of(self.pick(i, REGS));
+    }
+
+    fn xmm(&mut self, i: usize) -> asm.Xmm {
+        let t = self.tok(i);
+        if t.b - t.a < 2 || self.s[t.a] != 120 {
+            self.bad = true;
+            return asm.Xmm.of_low(0);
+        }
+        let n = self.int_at(t.a + 1, t.b);
+        if n < 0 || n > 15 { self.bad = true; }
+        return asm.Xmm.of_low(n as% u8);
+    }
+
+    fn size(&mut self, i: usize) -> asm.Size {
+        return match self.pick(i, SIZES) {
+            0 => asm.Size.B,
+            1 => asm.Size.W,
+            2 => asm.Size.D,
+            _ => asm.Size.Q,
+        };
+    }
+
+    fn prec(&mut self, i: usize) -> inst.Prec {
+        return if self.pick(i, PRECS) == 0 then inst.Prec.F32 else inst.Prec.F64;
+    }
+
+    fn cond(&mut self, i: usize) -> asm.Cond {
+        return asm.Cond.of_code(self.pick(i, CONDS) as% u8);
+    }
+
+    fn label_n(&mut self, n: u64) -> asm.Label {
+        if n < self.labels.len() as u64 { return self.labels.as_slice()[n as usize]; }
+        if n < self.foreign.len() as u64 { return self.foreign.as_slice()[n as usize]; }
+        self.bad = true;
+        return self.foreign.as_slice()[0];
+    }
+
+    fn label(&mut self, i: usize) -> asm.Label {
+        let t = self.tok(i);
+        if t.b - t.a < 2 || self.s[t.a] != 76 {
+            self.bad = true;
+            return self.foreign.as_slice()[0];
+        }
+        let n = self.int_at(t.a + 1, t.b);
+        if n < 0 {
+            self.bad = true;
+            return self.foreign.as_slice()[0];
+        }
+        return self.label_n(n as% u64);
+    }
+
+    fn sym(&mut self, i: usize) -> u32 {
+        let t = self.tok(i);
+        if t.b - t.a < 2 || self.s[t.a] != 115 {
+            self.bad = true;
+            return 0;
+        }
+        let n = self.int_at(t.a + 1, t.b);
+        if n < 0 || n > 0xffff_ffff { self.bad = true; }
+        return n as% u32;
+    }
+
+    fn is_mem(&self, i: usize) -> bool {
+        let t = self.tok(i);
+        return (&self.s[t.a..t.b]).find(58).is_some();
+    }
+
+    fn part_reg(&mut self, p: Span) -> Option<asm.Gpr> {
+        if p.b - p.a == 1 && self.s[p.a] == 45 { return Option.None; }
+        let k = index_in(&self.s[p.a..p.b], REGS);
+        if k == NONE { self.bad = true; }
+        return Option.Some(gpr_of(k));
+    }
+
+    // Piece k of the last split, or the first one.
+    fn part(&self, k: usize) -> Span {
+        let ps = self.parts.as_slice();
+        return if k < ps.len() then ps[k] else ps[0];
+    }
+
+    fn part_is(&self, k: usize, w: &str) -> bool {
+        let t = self.part(k);
+        return (&self.s[t.a..t.b]).eq(mem.str_bytes(w));
+    }
+
+    fn mem(&mut self, i: usize) -> asm.Mem {
+        let t = self.tok(i);
+        split(self.s, t.a, t.b, 58, &mut self.parts);
+        let n = self.parts.len();
+        let (p1, p2, p3, p4) = (self.part(1), self.part(2), self.part(3), self.part(4));
+        let is_rl = self.part_is(0, "rl");
+        if self.part_is(0, "m") && n == 5 {
+            let base = self.part_reg(p1);
+            let sc = match self.int_at(p3.a, p3.b) {
+                1 => asm.Scale.S1,
+                2 => asm.Scale.S2,
+                4 => asm.Scale.S4,
+                8 => asm.Scale.S8,
+                _ => asm.Scale.S1,
+            };
+            let index = match self.part_reg(p2) {
+                Option.Some(r) => Option.Some((r, sc)),
+                Option.None => Option.None,
+            };
+            let d = self.int_at(p4.a, p4.b);
+            if d < -0x8000_0000 || d > 0x7fff_ffff { self.bad = true; }
+            let disp = d as% i32;
+            match base {
+                Option.Some(b) => {
+                    match index {
+                        Option.Some((r, s)) => { return asm.Mem.index(b, r, s, disp); }
+                        Option.None => { return asm.Mem.base(b, disp); }
+                    }
+                }
+                Option.None => { return asm.Mem.Sib.{ base: base, index: index, disp: disp }; }
+            }
+        }
+        if n == 3 && (is_rl || self.part_is(0, "rs")) {
+            let k = self.int_at(p1.a, p1.b);
+            let disp = self.int_at(p2.a, p2.b);
+            if k < 0 || k > 0xffff_ffff || disp < -0x8000_0000 || disp > 0x7fff_ffff { self.bad = true; }
+            if is_rl { return asm.Mem.rip_label(self.label_n(k as% u64), disp as% i32); }
+            return asm.Mem.rip_sym(k as% u32, disp as% i32);
+        }
+        self.bad = true;
+        return asm.Mem.base(asm.RAX, 0);
+    }
+
+    fn rm(&mut self, i: usize) -> asm.Rm {
+        if self.is_mem(i) { return asm.Rm.M(self.mem(i)); }
+        return asm.Rm.R(self.gpr(i));
+    }
+
+    fn xrm(&mut self, i: usize) -> asm.XRm {
+        if self.is_mem(i) { return asm.XRm.M(self.mem(i)); }
+        return asm.XRm.X(self.xmm(i));
+    }
+
+    fn alu(&mut self, i: usize) -> inst.AluOp {
+        return match self.pick(i, ALU) {
+            0 => inst.AluOp.Add,
+            1 => inst.AluOp.Or,
+            2 => inst.AluOp.Adc,
+            3 => inst.AluOp.Sbb,
+            4 => inst.AluOp.And,
+            5 => inst.AluOp.Sub,
+            6 => inst.AluOp.Xor,
+            _ => inst.AluOp.Cmp,
+        };
+    }
+
+    fn unary(&mut self, i: usize) -> inst.UnaryOp {
+        return match self.pick(i, UNARY) {
+            0 => inst.UnaryOp.Not,
+            1 => inst.UnaryOp.Neg,
+            2 => inst.UnaryOp.Mul,
+            3 => inst.UnaryOp.Imul,
+            4 => inst.UnaryOp.Div,
+            _ => inst.UnaryOp.Idiv,
+        };
+    }
+
+    fn shift(&mut self, i: usize) -> inst.ShiftOp {
+        return match self.pick(i, SHIFT) {
+            0 => inst.ShiftOp.Rol,
+            1 => inst.ShiftOp.Ror,
+            2 => inst.ShiftOp.Shl,
+            3 => inst.ShiftOp.Shr,
+            _ => inst.ShiftOp.Sar,
+        };
+    }
+
+    fn sse(&mut self, i: usize) -> inst.SseOp {
+        return match self.pick(i, SSE) {
+            0 => inst.SseOp.Sqrt,
+            1 => inst.SseOp.Add,
+            2 => inst.SseOp.Mul,
+            3 => inst.SseOp.Sub,
+            4 => inst.SseOp.Min,
+            5 => inst.SseOp.Div,
+            _ => inst.SseOp.Max,
+        };
+    }
+
+    fn plogic(&mut self, i: usize) -> inst.PLogic {
+        return match self.pick(i, PLOG) {
+            0 => inst.PLogic.And,
+            1 => inst.PLogic.Andn,
+            2 => inst.PLogic.Or,
+            _ => inst.PLogic.Xor,
+        };
+    }
+}
+
+fn gpr_of(k: u32) -> asm.Gpr {
+    return match asm.Gpr.new((k & 15) as% u8) {
+        Option.Some(r) => r,
+        Option.None => asm.RAX,
+    };
+}
+
+// One step of a case on `a`.
+fn step(a: &mut asm.Asm, p: &mut Parse) -> Result<(), asm.EncError> {
+    if p.is(0, "labels") {
+        let n = p.uint(1, 64);
+        for _k in 0..n {
+            let l = a.new_label();
+            p.labels.push(l);
+        }
+        return Result.Ok(());
+    }
+    if p.is(0, "bind") { return a.bind(p.label(1)); }
+    if p.is(0, "vexs") {
+        a.set_vex_scalars(true);
+        return Result.Ok(());
+    }
+    if p.is(0, "nops") {
+        for _k in 0..p.uint(1, 100000) {
+            a.nop();
+        }
+        return Result.Ok(());
+    }
+    if p.is(0, "align") { return a.align_to(p.uint(1, 0xffff_ffff) as% u32); }
+    if p.is(0, "raw") {
+        let t = p.tok(1);
+        let mut i = t.a;
+        while i + 2 <= t.b {
+            a.put((hex_val(p.s[i]) << 4) | hex_val(p.s[i + 1]));
+            i = i + 2;
+        }
+        return Result.Ok(());
+    }
+    if p.is(0, "line") {
+        a.line(p.uint(1, 0xffff_ffff) as% u32, p.uint(2, 0xffff_ffff) as% u32, p.uint(3, 0xffff_ffff) as% u32);
+        return Result.Ok(());
+    }
+    if p.is(0, "mov_rr") {
+        a.mov_rr(p.size(1), p.gpr(2), p.gpr(3));
+        return Result.Ok(());
+    }
+    if p.is(0, "mov_rm") { return a.mov_rm(p.size(1), p.gpr(2), p.mem(3)); }
+    if p.is(0, "mov_mr") { return a.mov_mr(p.size(1), p.mem(2), p.gpr(3)); }
+    if p.is(0, "mov_ri") { return a.mov_ri(p.size(1), p.gpr(2), p.int(3)); }
+    if p.is(0, "mov_mi") { return a.mov_mi(p.size(1), p.mem(2), p.int(3)); }
+    if p.is(0, "mov_r_sym") {
+        a.mov_r_sym(p.gpr(1), p.sym(2), p.int(3));
+        return Result.Ok(());
+    }
+    if p.is(0, "lea") { return a.lea(p.size(1), p.gpr(2), p.mem(3)); }
+    if p.is(0, "movzx") { return a.movzx(p.size(1), p.gpr(2), p.size(3), p.rm(4)); }
+    if p.is(0, "movsx") { return a.movsx(p.size(1), p.gpr(2), p.size(3), p.rm(4)); }
+    if p.is(0, "cmov") { return a.cmov(p.cond(1), p.size(2), p.gpr(3), p.rm(4)); }
+    if p.is(0, "alu_rr") {
+        a.alu_rr(p.alu(1), p.size(2), p.gpr(3), p.gpr(4));
+        return Result.Ok(());
+    }
+    if p.is(0, "alu_rm") { return a.alu_rm(p.alu(1), p.size(2), p.gpr(3), p.mem(4)); }
+    if p.is(0, "alu_mr") { return a.alu_mr(p.alu(1), p.size(2), p.mem(3), p.gpr(4)); }
+    if p.is(0, "alu_ri") { return a.alu_ri(p.alu(1), p.size(2), p.gpr(3), p.int(4)); }
+    if p.is(0, "alu_mi") { return a.alu_mi(p.alu(1), p.size(2), p.mem(3), p.int(4)); }
+    if p.is(0, "test_rr") {
+        a.test_rr(p.size(1), p.gpr(2), p.gpr(3));
+        return Result.Ok(());
+    }
+    if p.is(0, "test_mr") { return a.test_mr(p.size(1), p.mem(2), p.gpr(3)); }
+    if p.is(0, "test_ri") { return a.test_ri(p.size(1), p.rm(2), p.int(3)); }
+    if p.is(0, "imul_rr") { return a.imul_rr(p.size(1), p.gpr(2), p.rm(3)); }
+    if p.is(0, "imul_rri") { return a.imul_rri(p.size(1), p.gpr(2), p.rm(3), p.int(4)); }
+    if p.is(0, "unary") { return a.unary(p.unary(1), p.size(2), p.rm(3)); }
+    if p.is(0, "shift_ri") { return a.shift_ri(p.shift(1), p.size(2), p.rm(3), p.uint(4, 255) as% u8); }
+    if p.is(0, "shift_cl") { return a.shift_cl(p.shift(1), p.size(2), p.rm(3)); }
+    if p.is(0, "setcc") {
+        a.setcc(p.cond(1), p.gpr(2));
+        return Result.Ok(());
+    }
+    if p.is(0, "jcc") { return a.jcc(p.cond(1), p.label(2)); }
+    if p.is(0, "jmp") { return a.jmp(p.label(1)); }
+    if p.is(0, "jmp_sym") {
+        a.jmp_sym(p.sym(1));
+        return Result.Ok(());
+    }
+    if p.is(0, "jmp_rm") { return a.jmp_rm(p.rm(1)); }
+    if p.is(0, "call") { return a.call(p.label(1)); }
+    if p.is(0, "call_sym") {
+        a.call_sym(p.sym(1));
+        return Result.Ok(());
+    }
+    if p.is(0, "call_rm") { return a.call_rm(p.rm(1)); }
+    if p.is(0, "push") {
+        a.push(p.gpr(1));
+        return Result.Ok(());
+    }
+    if p.is(0, "pop") {
+        a.pop(p.gpr(1));
+        return Result.Ok(());
+    }
+    if p.is(0, "push_i") {
+        let v = p.int(1);
+        if v < -0x8000_0000 || v > 0x7fff_ffff { p.bad = true; }
+        a.push_i(v as% i32);
+        return Result.Ok(());
+    }
+    if p.is(0, "sse") { return a.sse(p.sse(1), p.prec(2), p.xmm(3), p.xrm(4)); }
+    if p.is(0, "movs") { return a.movs(p.prec(1), p.xmm(2), p.xrm(3)); }
+    if p.is(0, "movs_store") { return a.movs_store(p.prec(1), p.mem(2), p.xmm(3)); }
+    if p.is(0, "ucomis") { return a.ucomis(p.prec(1), p.xmm(2), p.xrm(3)); }
+    if p.is(0, "comis") { return a.comis(p.prec(1), p.xmm(2), p.xrm(3)); }
+    if p.is(0, "cvtsi2s") { return a.cvtsi2s(p.prec(1), p.xmm(2), p.size(3), p.rm(4)); }
+    if p.is(0, "cvtts2si") { return a.cvtts2si(p.prec(1), p.size(2), p.gpr(3), p.xrm(4)); }
+    if p.is(0, "cvts2si") { return a.cvts2si(p.prec(1), p.size(2), p.gpr(3), p.xrm(4)); }
+    if p.is(0, "cvts2s") { return a.cvts2s(p.prec(1), p.xmm(2), p.xrm(3)); }
+    if p.is(0, "mov_xg") { return a.mov_xg(p.size(1), p.xmm(2), p.gpr(3)); }
+    if p.is(0, "mov_gx") { return a.mov_gx(p.size(1), p.gpr(2), p.xmm(3)); }
+    if p.is(0, "logic_p") { return a.logic_p(p.plogic(1), p.prec(2), p.xmm(3), p.xrm(4)); }
+    if p.is(0, "movaps") {
+        a.movaps(p.xmm(1), p.xmm(2));
+        return Result.Ok(());
+    }
+    if p.is(0, "bsr") { return a.bsr(p.size(1), p.gpr(2), p.rm(3)); }
+    if p.is(0, "bsf") { return a.bsf(p.size(1), p.gpr(2), p.rm(3)); }
+    if p.is(0, "fld") { return a.fld(p.prec(1), p.mem(2)); }
+    if p.is(0, "fstp") { return a.fstp(p.prec(1), p.mem(2)); }
+    return no_operand(a, p);
+}
+
+// The steps without operands.
+fn no_operand(a: &mut asm.Asm, p: &mut Parse) -> Result<(), asm.EncError> {
+    if p.toks.len() != 1 { p.bad = true; }
+    if p.is(0, "cqo") { a.cqo(); }
+    else if p.is(0, "cdq") { a.cdq(); }
+    else if p.is(0, "ret") { a.ret(); }
+    else if p.is(0, "leave") { a.leave(); }
+    else if p.is(0, "syscall") { a.syscall(); }
+    else if p.is(0, "ud2") { a.ud2(); }
+    else if p.is(0, "int3") { a.int3(); }
+    else if p.is(0, "nop") { a.nop(); }
+    else if p.is(0, "cpuid") { a.cpuid(); }
+    else if p.is(0, "xgetbv") { a.xgetbv(); }
+    else if p.is(0, "fprem") { a.fprem(); }
+    else if p.is(0, "fnstsw_ax") { a.fnstsw_ax(); }
+    else if p.is(0, "fstp_st0") { a.fstp_st0(); }
+    else { p.bad = true; }
+    return Result.Ok(());
+}
+
+fn hex_val(c: u8) -> u8 {
+    return if c >= 97 then c - 87 else if c >= 65 then c - 55 else c -% 48;
+}
+
+fn push_hex_min(buf: &mut vec.Vec<u8>, v: u64) {
+    let digits: usize = if v == 0 then 1 else ((67 - (v.clz() as usize)) / 4);
+    bytes.push_hex(buf, v, digits);
+}
+
+// Replays the case steps s[a..b] and appends its result text to out.
+fn run_case(s: &[u8], a: usize, b: usize, out: &mut vec.Vec<u8>) {
+    let mut other = asm.Asm.new();
+    let mut p = Parse.{ s: s, toks: vec.Vec::<Span>.new(), parts: vec.Vec::<Span>.new(), labels: vec.Vec::<asm.Label>.new(), foreign: vec.Vec::<asm.Label>.new(), bad: false };
+    for _k in 0..64u32 {
+        let l = other.new_label();
+        p.foreign.push(l);
+    }
+    let mut steps = vec.Vec::<Span>.new();
+    split(s, a, b, 0, &mut steps);
+    let mut asmb = asm.Asm.new();
+    for k in 0..steps.len() {
+        let st = steps.as_slice()[k];
+        split(s, st.a, st.b, 32, &mut p.toks);
+        let r = step(&mut asmb, &mut p);
+        if p.bad {
+            bytes.push_str(out, "?malformed step");
+            return;
+        }
+        match r {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                out.push(33);
+                asm.push_error(out, &e);
+                return;
+            }
+        }
+    }
+    let feats = asmb.features();
+    match asmb.finish() {
+        Result.Err(e) => {
+            out.push(33);
+            asm.push_error(out, &e);
+        }
+        Result.Ok(fc) => {
+            let code = fc.code.as_slice();
+            if code.len() == 0 { out.push(45); }
+            for i in 0..code.len() {
+                bytes.push_hex(out, code[i] as u64, 2);
+            }
+            let rs = fc.relocs.as_slice();
+            for i in 0..rs.len() {
+                let r = rs[i];
+                bytes.push_str(out, " r:");
+                bytes.push_u32(out, r.offset);
+                let kind = match r.kind {
+                    asm.RelocKind.X86Pc32 => ":pc32:",
+                    asm.RelocKind.Abs64 => ":abs64:",
+                };
+                bytes.push_str(out, kind);
+                bytes.push_u32(out, r.sym);
+                out.push(58);
+                asm.push_i64(out, r.addend);
+            }
+            let ls = fc.lines.as_slice();
+            for i in 0..ls.len() {
+                let l = ls[i];
+                bytes.push_str(out, " l:");
+                bytes.push_u32(out, l.offset);
+                out.push(58);
+                bytes.push_u32(out, l.file);
+                out.push(58);
+                bytes.push_u32(out, l.line);
+                out.push(58);
+                bytes.push_u32(out, l.column);
+            }
+            if feats != 0 {
+                bytes.push_str(out, " f:");
+                push_hex_min(out, feats);
+            }
+        }
+    }
+}
+
+// The encoder a case is counted under: its first step other than `labels`, `bind`, `vexs`.
+fn case_key(s: &[u8], a: usize, b: usize, key: &mut vec.Vec<u8>) {
+    key.clear();
+    let mut steps = vec.Vec::<Span>.new();
+    split(s, a, b, 0, &mut steps);
+    let mut vex = false;
+    for k in 0..steps.len() {
+        let st = steps.as_slice()[k];
+        let mut e = st.a;
+        while e < st.b && s[e] != 32 {
+            e = e + 1;
+        }
+        let w = &s[st.a..e];
+        if w.eq(mem.str_bytes("vexs")) {
+            vex = true;
+        } else if !w.eq(mem.str_bytes("labels")) && !w.eq(mem.str_bytes("bind")) {
+            if vex { bytes.push_str(key, "v:"); }
+            key.extend_from_slice(w);
+            return;
+        }
+    }
+    bytes.push_str(key, "-");
+}
+
+// Per-encoder counts: keys concatenated in `names` (ends in `ends`), compared and equal cases.
+struct Tally {
+    names: vec.Vec<u8>,
+    ends: vec.Vec<usize>,
+    n: vec.Vec<u32>,
+    eq: vec.Vec<u32>,
+}
+
+impl Tally {
+    fn add(&mut self, key: &[u8], same: bool) {
+        let mut at: usize = 0;
+        let mut found = self.ends.len();
+        for i in 0..self.ends.len() {
+            let e = self.ends.as_slice()[i];
+            if (&self.names.as_slice()[at..e]).eq(key) {
+                found = i;
+                break;
+            }
+            at = e;
+        }
+        if found == self.ends.len() {
+            self.names.extend_from_slice(key);
+            let e = self.names.len();
+            self.ends.push(e);
+            self.n.push(0);
+            self.eq.push(0);
+        }
+        let c = self.n.as_slice()[found];
+        self.n.as_mut_slice()[found] = c + 1;
+        if same {
+            let q = self.eq.as_slice()[found];
+            self.eq.as_mut_slice()[found] = q + 1;
+        }
+    }
+}
+
+// Compares every case line of text; returns (compared, equal) and appends the report.
+fn compare(text: &[u8], report: &mut vec.Vec<u8>) -> (u32, u32) {
+    let mut diffs = vec.Vec::<u8>.new();
+    let mut tally = Tally.{ names: vec.Vec::<u8>.new(), ends: vec.Vec::<usize>.new(), n: vec.Vec::<u32>.new(), eq: vec.Vec::<u32>.new() };
+    let mut got = vec.Vec::<u8>.new();
+    let mut key = vec.Vec::<u8>.new();
+    let mut n: u32 = 0;
+    let mut same: u32 = 0;
+    let mut at: usize = 0;
+    while at < text.len() {
+        let mut e = at;
+        while e < text.len() && text[e] != 10 {
+            e = e + 1;
+        }
+        // the ` => ` that ends the steps
+        let mut m = at;
+        while m + 4 <= e && !(text[m] == 32 && text[m + 1] == 61 && text[m + 2] == 62 && text[m + 3] == 32) {
+            m = m + 1;
+        }
+        if e > at {
+            got.clear();
+            if m + 4 > e {
+                bytes.push_str(&mut got, "?no result");
+            } else {
+                run_case(text, at, m, &mut got);
+            }
+            let ok = m + 4 <= e && got.as_slice().eq(&text[m + 4..e]);
+            n = n + 1;
+            if ok { same = same + 1; }
+            if !ok {
+                bytes.push_str(&mut diffs, "diff ");
+                diffs.extend_from_slice(&text[at..e]);
+                bytes.push_str(&mut diffs, "\ngot ");
+                diffs.extend_from_slice(got.as_slice());
+                diffs.push(10);
+            }
+            case_key(text, at, if m + 4 > e then e else m, &mut key);
+            tally.add(key.as_slice(), ok);
+        }
+        at = e + 1;
+    }
+    bytes.push_str(report, "compared ");
+    bytes.push_u32(report, n);
+    bytes.push_str(report, " equal ");
+    bytes.push_u32(report, same);
+    report.push(10);
+    let mut k0: usize = 0;
+    for i in 0..tally.ends.len() {
+        let e = tally.ends.as_slice()[i];
+        bytes.push_str(report, "fn ");
+        report.extend_from_slice(&tally.names.as_slice()[k0..e]);
+        report.push(32);
+        bytes.push_u32(report, tally.n.as_slice()[i]);
+        report.push(32);
+        bytes.push_u32(report, tally.eq.as_slice()[i]);
+        report.push(10);
+        k0 = e;
+    }
+    report.extend_from_slice(diffs.as_slice());
+    return (n, same);
+}
+
+test fn golden() {
+    let mut report = vec.Vec::<u8>.new();
+    let mut text = vec.Vec::<u8>.new();
+    let mut given = false;
+    match env.var("STAVE_X64ENC_GOLD") {
+        Option.Some(path) => {
+            given = true;
+            match io.read_file(path.as_str()) {
+                Result.Ok(t) => { text = t; }
+                Result.Err(_) => { debug.assert(false, "STAVE_X64ENC_GOLD names no readable file"); }
+            }
+        }
+        Option.None => {}
+    }
+    if !given { sample(&mut text); }
+    let (n, same) = compare(text.as_slice(), &mut report);
+    match env.var("STAVE_X64ENC_OUT") {
+        Option.Some(path) => {
+            match io.write_file(path.as_str(), report.as_slice()) {
+                Result.Ok(_) => {}
+                Result.Err(_) => { debug.assert(false, "cannot write STAVE_X64ENC_OUT"); }
+            }
+        }
+        Option.None => {}
+    }
+    if n != same {
+        let _ = io.write_all(1, report.as_slice());
+    }
+    debug.assert(n > 0 && n == same, "encodings differ from stage0's");
+}
+
+// ---- the edges of the bit arithmetic the encoders rely on ----
+
+fn enc_bytes(a: asm.Asm) -> vec.Vec<u8> {
+    match a.finish() {
+        Result.Ok(fc) => {
+            let asm.FuncCode.{ code, relocs: _, lines: _ } = fc;
+            return code;
+        }
+        Result.Err(_) => { return vec.Vec::<u8>.new(); }
+    }
+}
+
+fn same_bytes(got: &vec.Vec<u8>, want: &[u8]) -> bool {
+    return got.as_slice().eq(want);
+}
+
+test fn put_le_truncates_two_complement() {
+    let mut a = asm.Asm.new();
+    a.put_le(-1, 4);
+    a.put_le(-0x8000_0000_0000_0000, 8);
+    a.put_le(0x1_0000_0080, 1);
+    a.put_le(-129, 2);
+    let b = enc_bytes(a);
+    debug.assert(same_bytes(&b, &[0xffu8, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x80, 0x7f, 0xff]), "put_le");
+}
+
+test fn immediates_sign_extend_from_operand_size() {
+    let mut a = asm.Asm.new();
+    let _ = a.alu_ri(inst.AluOp.Add, asm.Size.B, asm.RAX, 200);
+    let _ = a.alu_ri(inst.AluOp.Add, asm.Size.W, asm.RAX, 0xff80);
+    let _ = a.alu_ri(inst.AluOp.Add, asm.Size.D, asm.RAX, 0xffff_ff80);
+    let _ = a.alu_ri(inst.AluOp.Add, asm.Size.D, asm.RAX, 0x80);
+    let b = enc_bytes(a);
+    debug.assert(same_bytes(&b, &[0x80u8, 0xc0, 0xc8, 0x66, 0x83, 0xc0, 0x80, 0x83, 0xc0, 0x80, 0x81, 0xc0, 0x80, 0, 0, 0]), "sext");
+}
+
+test fn immediate_ranges_reject() {
+    let mut a = asm.Asm.new();
+    let q = a.alu_ri(inst.AluOp.Add, asm.Size.Q, asm.RAX, 0x8000_0000);
+    let b = a.mov_ri(asm.Size.B, asm.RAX, 256);
+    let s = a.shift_ri(inst.ShiftOp.Shl, asm.Size.D, asm.Rm.R(asm.RAX), 32);
+    let mut t = vec.Vec::<u8>.new();
+    match q {
+        Result.Err(e) => { asm.push_error(&mut t, &e); }
+        Result.Ok(_) => {}
+    }
+    t.push(10);
+    match b {
+        Result.Err(e) => { asm.push_error(&mut t, &e); }
+        Result.Ok(_) => {}
+    }
+    t.push(10);
+    match s {
+        Result.Err(e) => { asm.push_error(&mut t, &e); }
+        Result.Ok(_) => {}
+    }
+    debug.assert(t.as_slice().eq(mem.str_bytes("immediate 2147483648 does not fit 32 bits\nimmediate 256 does not fit 8 bits\nimmediate 32 does not fit 5 bits")), "ranges");
+    debug.assert(a.offset() == 0, "a rejected instruction writes nothing");
+}
+
+// The number of memory-operand encoders that reject m (each must write nothing).
+fn rejections(a: &mut asm.Asm, m: asm.Mem) -> u32 {
+    let mut n: u32 = 0;
+    if a.mov_rm(asm.Size.Q, asm.RCX, m).is_err() { n = n + 1; }
+    if a.mov_mi(asm.Size.D, m, 1).is_err() { n = n + 1; }
+    if a.alu_mi(inst.AluOp.Add, asm.Size.Q, m, 1000).is_err() { n = n + 1; }
+    if a.test_ri(asm.Size.W, asm.Rm.M(m), 1).is_err() { n = n + 1; }
+    if a.imul_rri(asm.Size.D, asm.RDX, asm.Rm.M(m), 70000).is_err() { n = n + 1; }
+    if a.shift_ri(inst.ShiftOp.Shl, asm.Size.Q, asm.Rm.M(m), 3).is_err() { n = n + 1; }
+    if a.sse(inst.SseOp.Add, inst.Prec.F64, asm.Xmm.of_low(1), asm.XRm.M(m)).is_err() { n = n + 1; }
+    if a.movs_store(inst.Prec.F32, m, asm.Xmm.of_low(9)).is_err() { n = n + 1; }
+    if a.cvtsi2s(inst.Prec.F64, asm.Xmm.of_low(2), asm.Size.Q, asm.Rm.M(m)).is_err() { n = n + 1; }
+    if a.fld(inst.Prec.F64, m).is_err() { n = n + 1; }
+    if a.jmp_rm(asm.Rm.M(m)).is_err() { n = n + 1; }
+    return n;
+}
+
+test fn rejected_forms_write_nothing() {
+    let mut a = asm.Asm.new();
+    let mut other = asm.Asm.new();
+    let l = other.new_label();
+    let by_index = rejections(&mut a, asm.Mem.index(asm.RAX, asm.RSP, asm.Scale.S1, 8));
+    let by_label = rejections(&mut a, asm.Mem.rip_label(l, 0));
+    let m = asm.Mem.rip_sym(3, 0);
+    let mut by_imm: u32 = 0;
+    if a.mov_mi(asm.Size.Q, m, 0x1_0000_0000).is_err() { by_imm = by_imm + 1; }
+    if a.alu_mi(inst.AluOp.Add, asm.Size.B, m, 256).is_err() { by_imm = by_imm + 1; }
+    if a.test_ri(asm.Size.B, asm.Rm.M(m), 256).is_err() { by_imm = by_imm + 1; }
+    if a.imul_rri(asm.Size.W, asm.RAX, asm.Rm.M(m), 65536).is_err() { by_imm = by_imm + 1; }
+    if a.shift_ri(inst.ShiftOp.Sar, asm.Size.D, asm.Rm.M(m), 32).is_err() { by_imm = by_imm + 1; }
+    a.set_vex_scalars(true);
+    let by_vex = rejections(&mut a, asm.Mem.index(asm.RBX, asm.RSP, asm.Scale.S8, 0));
+    debug.assert(by_index == 11 && by_label == 11 && by_imm == 5 && by_vex == 11, "every form rejects");
+    debug.assert(a.offset() == 0 && a.relocs().len() == 0, "a rejected instruction writes nothing");
+}
+
+test fn mov_ri_picks_the_shortest_form() {
+    let mut a = asm.Asm.new();
+    let _ = a.mov_ri(asm.Size.Q, asm.R9, 0xffff_ffff);
+    let _ = a.mov_ri(asm.Size.Q, asm.R9, -1);
+    let _ = a.mov_ri(asm.Size.Q, asm.R9, 0x1_0000_0000);
+    let b = enc_bytes(a);
+    debug.assert(same_bytes(&b, &[0x41u8, 0xb9, 0xff, 0xff, 0xff, 0xff, 0x49, 0xc7, 0xc1, 0xff, 0xff, 0xff, 0xff, 0x49, 0xb9, 0, 0, 0, 0, 1, 0, 0, 0]), "mov_ri");
+}
+
+test fn backward_fixup_is_negative() {
+    let mut a = asm.Asm.new();
+    let l = a.new_label();
+    let _ = a.bind(l);
+    a.nop();
+    let _ = a.jmp(l);
+    let b = enc_bytes(a);
+    debug.assert(same_bytes(&b, &[0x90u8, 0xe9, 0xfa, 0xff, 0xff, 0xff]), "jmp back");
+}
+
+test fn decimal_text_of_extremes() {
+    let mut t = vec.Vec::<u8>.new();
+    asm.push_i64(&mut t, -0x8000_0000_0000_0000);
+    t.push(32);
+    asm.push_i64(&mut t, 0x7fff_ffff_ffff_ffff);
+    t.push(32);
+    asm.push_i64(&mut t, 0);
+    debug.assert(t.as_slice().eq(mem.str_bytes("-9223372036854775808 9223372036854775807 0")), "push_i64");
+    debug.assert(parse_int(mem.str_bytes("-9223372036854775808")).unwrap() == -0x8000_0000_0000_0000, "parse min");
+    debug.assert(parse_int(mem.str_bytes("9223372036854775808")).is_none(), "parse past max");
+}
+
+test fn labels_report_their_offsets() {
+    let mut a = asm.Asm.new();
+    let l = a.new_label();
+    let m = a.new_label();
+    a.cqo();
+    let _ = a.bind(l);
+    debug.assert(a.label_offset(l).unwrap() == 2 && a.label_offset(m).is_none(), "label_offset");
+    let b = asm.Asm.new();
+    debug.assert(b.label_offset(l).is_none() && a.bytes().len() == 2 && a.relocs().len() == 0, "foreign label");
+}
+
+test fn conditions_pair_up() {
+    for c in 0..16u8 {
+        let k = asm.Cond.of_code(c);
+        debug.assert(k.code() == c && k.negate().code() == (c ^ 1), "cond");
+    }
+}
+
+test fn avx_bit_matches_the_feature_table() {
+    debug.assert(features.index(mem.str_bytes("avx")) as usize == asm.F_AVX, "F_AVX");
+    let mut a = asm.Asm.new();
+    a.note(asm.F_AVX);
+    debug.assert(a.features() == 3, "avx implies sse42");
+}
