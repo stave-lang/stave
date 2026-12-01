@@ -79,8 +79,6 @@ import ir.types;
 import prims.col;
 import prims.sort;
 import std.mem;
-import std.num;
-import std.string;
 import std.vec;
 
 const NONE: u32 = tc_rows.NONE;
@@ -289,7 +287,7 @@ impl tc_rows.Typeck {
             let p = parent[r];
             let inner = p != NONE && kind(tree, p as usize) == K_UNARY && folded(t, tree, p as usize, terminals.T_INT_LIT);
             if !neg && (inner || !(k == K_PRIMARY && tk(t, a) == terminals.T_INT_LIT)) { continue; }
-            let b = tc_rows.tok_text(t, set, cut, self.it, if neg then a + 1 else a, false);
+            let b = consteval.tok_text(t, set, cut, self.it, if neg then a + 1 else a, false);
             let (mag, big, suf) = consteval.parse_int(b);
             if suf == 255 {
                 self.report(203, tc_rows.C_MALFORMED, r as% u32, NONE, NONE, NONE);
@@ -314,8 +312,8 @@ impl tc_rows.Typeck {
             if inner || !(neg || k == K_PRIMARY) || tk(t, tok) != terminals.T_FLOAT_LIT { continue; }
             let x = self.resolve_at(r);
             if x == NONE || x == UNK || is_lit(x) || tab.tag_of(x) != types.TK_FLOAT { continue; }
-            let b = tc_rows.tok_text(t, set, cut, self.it, tok, true);
-            if !float_fits(b, tab.a_of(x)) { self.report(203, tc_rows.C_FLOAT_RANGE, r as% u32, x, NONE, NONE); }
+            let b = consteval.tok_text(t, set, cut, self.it, tok, true);
+            if !consteval.float_fits(b, tab.a_of(x)) { self.report(203, tc_rows.C_FLOAT_RANGE, r as% u32, x, NONE, NONE); }
         }
     }
 
@@ -1056,9 +1054,9 @@ impl tc_rows.Typeck {
         // a bad escape, or a char literal of other than one char, is E0203 `malformed` (stage0's
         // `primary`)
         if ft == terminals.T_CHAR_LIT {
-            let q = tc_rows.quoted_text(t, set, cut, self.it, a);
+            let q = consteval.quoted_text(t, set, cut, self.it, a);
             if q.len() < 2 { return UNK; }
-            let (nc, _) = tc_rows.unescape(&q[1..q.len() - 1]);
+            let (nc, _) = consteval.unescape(&q[1..q.len() - 1]);
             if nc != 1 {
                 self.report(203, tc_rows.C_MALFORMED, r as% u32, NONE, NONE, NONE);
                 return ERR;
@@ -1066,9 +1064,9 @@ impl tc_rows.Typeck {
             return self.t_char;
         }
         if ft == terminals.T_STR_LIT {
-            let q = tc_rows.quoted_text(t, set, cut, self.it, a);
+            let q = consteval.quoted_text(t, set, cut, self.it, a);
             if q.len() < 2 { return UNK; }
-            let (nc, _) = tc_rows.unescape(&q[1..q.len() - 1]);
+            let (nc, _) = consteval.unescape(&q[1..q.len() - 1]);
             if nc == NONE {
                 self.report(203, tc_rows.C_MALFORMED, r as% u32, NONE, NONE, NONE);
                 return ERR;
@@ -1197,14 +1195,14 @@ impl tc_rows.Typeck {
     fn literal(&mut self, tab: &mut types.Table, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tok: u32, neg: bool, h: u32) -> u32 {
         let _ = neg;
         if tk(t, tok) == terminals.T_INT_LIT {
-            let b = tc_rows.tok_text(t, set, cut, self.it, tok, false);
+            let b = consteval.tok_text(t, set, cut, self.it, tok, false);
             let (_, _, suf) = consteval.parse_int(b);
             if suf == 255 {
                 return UNK;
             }
             if suf >= 1 && suf <= 10 { return consteval.suffix_ty(tab, suf); }
             if suf == 100 {
-                let fs = if b.len() >= 4 && float_suffix(&b[b.len() - 4..b.len()]) == 3 then 3u32 else float_suffix(&b[b.len() - 3..b.len()]);
+                let fs = if b.len() >= 4 && consteval.float_suffix(&b[b.len() - 4..b.len()]) == 3 then 3u32 else consteval.float_suffix(&b[b.len() - 3..b.len()]);
                 return tab.key(types.TK_FLOAT, fs, 0);
             }
             if h == UNK { return UNK; }
@@ -1215,10 +1213,10 @@ impl tc_rows.Typeck {
             }
             return g;
         }
-        let b = tc_rows.tok_text(t, set, cut, self.it, tok, true);
-        let suf = float_lit_suffix(b);
+        let b = consteval.tok_text(t, set, cut, self.it, tok, true);
+        let suf = consteval.float_lit_suffix(b);
         if suf.len() > 0 {
-            let f = float_suffix(suf);
+            let f = consteval.float_suffix(suf);
             if f == NONE {
                 return UNK;
             }
@@ -1603,7 +1601,7 @@ impl tc_rows.Typeck {
                 continue;
             }
             if acc == UNK || acc == NONE { return UNK; }
-            if !tc_rows.cast_ok(&sg.cx.tab, op, acc, to) {
+            if !consteval.cast_ok(&sg.cx.tab, op, acc, to) {
                 // E0204 from the operator through the type
                 let e = tree.tok_end.as_slice()[tn];
                 self.report_span(204, 0, first_tok(tree, tn) - 1, e - 1, NONE, acc, to, NONE);
@@ -1870,76 +1868,6 @@ fn is_bit(op: u8) -> bool {
 
 fn is_shift(op: u8) -> bool {
     return op == terminals.T_LT_LT || op == terminals.T_GT_GT || op == terminals.T_LT_LT_PERCENT;
-}
-
-// The float format of a float suffix (types FLOAT a), or NONE.
-fn float_suffix(b: &[u8]) -> u32 {
-    if b.len() == 3 && b[0] == 102 && b[1] == 49 && b[2] == 54 { return 0; }
-    if b.len() == 3 && b[0] == 102 && b[1] == 51 && b[2] == 50 { return 1; }
-    if b.len() == 3 && b[0] == 102 && b[1] == 54 && b[2] == 52 { return 2; }
-    if b.len() == 4 && b[0] == 98 && b[1] == 102 && b[2] == 49 && b[3] == 54 { return 3; }
-    return NONE;
-}
-
-// Whether float literal text b (its number part and suffix) is finite in the float type of kind
-// fk (0 `f16`, 1 `f32`, 2 `f64`, 3 `bf16`), as stage0's `float_fits`: the number part without
-// `_` read correctly rounded as an `f32` with an `f32` suffix, else as an `f64`; an `f32` holds
-// a value whose magnitude is below 2^128 - 2^103 (rounding past it gives the infinity), `f16` and
-// `bf16` one up to 65504, `f64` any finite one. A number part no float reads fits.
-fn float_fits(b: &[u8], fk: u32) -> bool {
-    let suf = float_lit_suffix(b);
-    let mut digits = vec.Vec::<u8>.new();
-    for i in 0..b.len() - suf.len() {
-        if b[i] != 95 { digits.push(b[i]); }
-    }
-    let f32_suffix = suf.len() > 0 && float_suffix(suf) == 1;
-    let mut bits: u64 = 0;
-    match string.String.from_utf8(digits) {
-        Result.Ok(s) => {
-            if f32_suffix {
-                match num.parse_f32(s.as_str()) {
-                    Option.Some(v) => { bits = mem.f32_bits(v) as u64; }
-                    Option.None => { return true; }
-                }
-            } else {
-                match num.parse_f64(s.as_str()) {
-                    Option.Some(v) => { bits = mem.f64_bits(v); }
-                    Option.None => { return true; }
-                }
-            }
-        }
-        Result.Err(_) => { return true; }
-    }
-    if f32_suffix { return bits & 0x7fff_ffff < 0x7f80_0000; }
-    let mag = bits & 0x7fff_ffff_ffff_ffff;
-    if fk == 1 { return mag < 0x47ef_ffff_f000_0000; }
-    if fk == 2 { return mag < 0x7ff0_0000_0000_0000; }
-    return mag <= 0x40ef_fc00_0000_0000;
-}
-
-// A float literal's suffix (after the number part: digits, `.` digits, an exponent).
-fn float_lit_suffix(b: &[u8]) -> &[u8] from b {
-    let mut i: usize = 0;
-    while i < b.len() && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) {
-        i = i + 1;
-    }
-    if i < b.len() && b[i] == 46 {
-        i = i + 1;
-        while i < b.len() && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) {
-            i = i + 1;
-        }
-    }
-    if i < b.len() && (b[i] == 101 || b[i] == 69) {
-        let save = i;
-        i = i + 1;
-        if i < b.len() && (b[i] == 43 || b[i] == 45) { i = i + 1; }
-        let ds = i;
-        while i < b.len() && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) {
-            i = i + 1;
-        }
-        if ds == i { i = save; }
-    }
-    return &b[i..b.len()];
 }
 
 // Whether a fn needing feature bits `feats` is built for the target.

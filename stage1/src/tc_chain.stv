@@ -175,7 +175,7 @@ impl tc_rows.Typeck {
         if ft == terminals.T_IDENT {
             self.head_state(sg, ds, nm, set, t, cut, tree, r, head);
             if self.chain.as_slice()[r] == S_ERR && self.acc.as_slice()[r] == NONE {
-                let ty = self.bt.type_head(&mut sg.cx.tab, tc_rows.tok_text(t, set, cut, self.it, a, false));
+                let ty = self.bt.type_head(&mut sg.cx.tab, consteval.tok_text(t, set, cut, self.it, a, false));
                 let s = nm.tok_str.as_slice()[a as usize];
                 if ty != UNK {
                     self.set_chain(r, S_TYPE, ty);
@@ -830,7 +830,7 @@ impl tc_rows.Typeck {
                     self.report_span(208, 0, p + 1, p + 1, r as% u32, recv, NONE, NONE);
                 }
                 if recv != ERR && recv != UNK && e != ERR && e != UNK {
-                    let i = lit_index(tc_rows.tok_text(t, set, cut, self.it, p + 1, false)) as% u32;
+                    let i = lit_index(consteval.tok_text(t, set, cut, self.it, p + 1, false)) as% u32;
                     let x = self.fact(p + 1, tc_facts.T_TUPLE, NONE, i, tc_facts.ref_depth(&sg.cx.tab, recv), 0, NONE, NONE);
                     self.fx.set_val(x, e);
                 }
@@ -2115,7 +2115,7 @@ impl tc_rows.Typeck {
             return tab.intern(types.TK_ADT, a, 0);
         }
         if st == S_ERR && a == NONE && seg == tree.tok_end.as_slice()[head] + 1 && tree.kids.row(head).len() == 0 {
-            let (pk, px, _) = sigs.prim_of(tc_rows.tok_text(t, set, cut, self.it, first_tok(tree, head), false));
+            let (pk, px, _) = sigs.prim_of(consteval.tok_text(t, set, cut, self.it, first_tok(tree, head), false));
             if pk == 1 { return sigs.scalar_ty(&mut sg.cx.tab, px); }
         }
         return NONE;
@@ -2126,7 +2126,7 @@ impl tc_rows.Typeck {
     // of a vector or mask takes the name, E0208 for none (`rel_lookup`) and E0908 for two.
     // Whether it reported.
     fn rel_miss(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, base: u32, seg: u32, r: usize) -> bool {
-        if sg.cx.tab.tag_of(base) == types.TK_VECTOR && tc_rows.tok_text(t, set, cut, self.it, seg, false).eq(mem.str_bytes("load_first_fault")) {
+        if sg.cx.tab.tag_of(base) == types.TK_VECTOR && consteval.tok_text(t, set, cut, self.it, seg, false).eq(mem.str_bytes("load_first_fault")) {
             let mask = tc_builtins.mask_of(&mut sg.cx.tab, base);
             self.report_span(208, tc_rows.C_RESERVED, seg, seg, r as% u32, base, mask, NONE);
             return true;
@@ -2307,7 +2307,7 @@ impl tc_rows.Typeck {
         if recv == NONE { return self.err(); }
         let inner = peel_refs(tab, recv);
         if tab.tag_of(inner) != types.TK_TUPLE { return ERR; }
-        let i = lit_index(tc_rows.tok_text(t, set, cut, self.it, tok, false));
+        let i = lit_index(consteval.tok_text(t, set, cut, self.it, tok, false));
         let xs = tab.x(inner);
         if i >= xs.len() { return ERR; }
         return xs[i];

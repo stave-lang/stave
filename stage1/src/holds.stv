@@ -1540,7 +1540,7 @@ fn new_ens(sg: &sigs.Sigs, ds: &decls.Decls, typing: &[u64]) -> Ens {
     let mut at = vec.Vec::<u64>.new();
     for r in 0..sg.cx.rep.len() {
         let c = sg.cx.rep.code.as_slice()[r];
-        if c == consteval.EV_RANGE || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX { continue; }
+        if c == consteval.EV_RANGE || c == consteval.EV_FLOAT || c == consteval.EV_NO_OP || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX { continue; }
         at.push(search.pair(sg.cx.rep.item.as_slice()[r], sg.cx.rep.lo.as_slice()[r]));
     }
     at.extend_from_slice(typing);
@@ -1729,12 +1729,7 @@ fn recount_args(e: &mut Ens, sg: &sigs.Sigs, lw: &mut sigs.Lw, tree: &ast.Ast, r
 }
 
 fn restore(cx: &mut consteval.Cx, n_rep: usize, n_lay: usize, hits: u32, skip: u8) {
-    cx.rep.code.truncate(n_rep);
-    cx.rep.item.truncate(n_rep);
-    cx.rep.lo.truncate(n_rep);
-    cx.rep.hi.truncate(n_rep);
-    cx.rep.ty.truncate(n_rep);
-    cx.rep.x.truncate(n_rep);
+    cx.rep.truncate(n_rep);
     cx.lay.row.truncate(n_lay);
     cx.lay.st.truncate(n_lay);
     cx.lay.size.truncate(n_lay);

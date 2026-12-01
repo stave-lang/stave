@@ -14,9 +14,8 @@
 // `unify_operands`); `set_hint`; `known` (a type from the signatures); `err` (a type error whose
 // value is not modeled: `UNK`); `resolve_e`,
 // `force_e`, `fix_err` (the error type, see `typeck`); `report`, `report_span`,
-// `mismatch` (a type error stage0 reports: a row of `dg`); `cast_ok` (the cast table);
-// `poison_kids`, `unknown` (a
-// form not checked yet); `expr_kid`; `tok_text`, `is_lit`; the calls of the built-ins of
+// `mismatch` (a type error stage0 reports: a row of `dg`); `poison_kids`, `unknown` (a
+// form not checked yet); `expr_kid`; `is_lit`; the calls of the built-ins of
 // `tc_builtins` (`bi_call`, `bi_hint`, `bi_targs`); the methods of impls with no struct or enum
 // head (`headless_impls`, looked up by `tc_method.headless_method`).
 import ast;
@@ -983,7 +982,7 @@ impl Typeck {
             let k = consteval.tk(t, tok);
             if k == terminals.T_COMMA { continue; }
             if k != terminals.T_INT_LIT { return self.err(); }
-            let (v, big, suf) = consteval.parse_int(tok_text(t, set, cut, self.it, tok, false));
+            let (v, big, suf) = consteval.parse_int(consteval.tok_text(t, set, cut, self.it, tok, false));
             if big || suf != 0 || v >= n as u64 { return self.err(); }
             count = count + 1;
         }
@@ -1066,180 +1065,12 @@ fn index_ok(tab: &types.Table, v: u32, want: u32) -> bool {
     return tab.tag_of(l) == types.TK_INT && !tab.is_signed(l);
 }
 
-// The source bytes of global token tok of item it, up to the end of its word (letters, digits,
-// `_`; with `float`, also `.` and an exponent sign).
-pub fn tok_text(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, tok: u32, float: bool) -> &[u8] from set {
-    let f = cut.file.as_slice()[it as usize] as usize;
-    let src = set.file(f);
-    let s = t.start.as_slice()[tok as usize] as usize;
-    let mut e = s;
-    while e < src.len() {
-        let c = src[e];
-        let word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
-        let dot = float && c == 46;
-        let sign = float && (c == 43 || c == 45) && e > s && (src[e - 1] == 101 || src[e - 1] == 69);
-        if !word && !dot && !sign { break; }
-        e = e + 1;
-    }
-    return &src[s..e];
-}
-
 fn kind(tree: &ast.Ast, g: usize) -> u8 {
     return tree.kind.as_slice()[g];
 }
 
 fn is_expr(k: u8) -> bool {
     return consteval.is_expr_kind(k);
-}
-
-// The significand bits of a float type (format a).
-fn sig_bits(f: u32) -> u32 {
-    return if f == 0 then 11u32 else if f == 3 then 8u32 else if f == 1 then 24u32 else 53u32;
-}
-
-fn is_64(tab: &types.Table, ty: u32) -> bool {
-    return tab.tag_of(ty) == types.TK_INT && tab.b_of(ty) >= types.W_64;
-}
-
-// stage0's cast table for `as`, `as%`, `as|`, `as~`, `as?`: whether `src op dst` is allowed; the
-// result type is `dst` (`Option<dst>` for `as?`).
-pub fn cast_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
-    let fk = tab.tag_of(src);
-    let tk2 = tab.tag_of(dst);
-    let plain = op == terminals.T_KW_AS;
-    let identity = src == dst && (fk == types.TK_INT || fk == types.TK_FLOAT || fk == types.TK_BOOL || fk == types.TK_CHAR || fk == types.TK_VECTOR || fk == types.TK_MASK || fk == types.TK_REF || fk == types.TK_PTR);
-    if identity { return true; }
-    if fk == types.TK_VECTOR && tk2 == types.TK_VECTOR {
-        if tab.b_of(src) != tab.b_of(dst) { return false; }
-        return scalar_ok(tab, op, tab.a_of(src), tab.a_of(dst));
-    }
-    if fk == types.TK_REF {
-        if tk2 == types.TK_PTR && plain && tab.b_of(dst) == tab.b_of(src) && (tab.a_of(src) == 1 || tab.a_of(dst) == 0) { return true; }
-        return false;
-    }
-    return scalar_ok(tab, op, src, dst);
-}
-
-fn scalar_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
-    let fk = tab.tag_of(src);
-    let tk2 = tab.tag_of(dst);
-    let fint = fk == types.TK_INT;
-    let tint = tk2 == types.TK_INT;
-    let ffloat = fk == types.TK_FLOAT;
-    let tfloat = tk2 == types.TK_FLOAT;
-    if op == terminals.T_KW_AS {
-        if fint && tint {
-            let fs = tab.a_of(src) == 1;
-            let ts = tab.a_of(dst) == 1;
-            let fb = tab.int_bits(src);
-            let tb = tab.int_bits(dst);
-            return (fs == ts && tb >= fb) || (!fs && ts && tb > fb);
-        }
-        if fk == types.TK_BOOL && tint { return true; }
-        if fk == types.TK_CHAR {
-            if !tint { return false; }
-            let w = tab.b_of(dst);
-            if tab.a_of(dst) == 0 { return w == types.W_32 || w == types.W_64 || w == types.W_SIZE; }
-            return w == types.W_64 || w == types.W_SIZE;
-        }
-        if fint && tab.a_of(src) == 0 && tab.b_of(src) == types.W_8 && tk2 == types.TK_CHAR { return true; }
-        if fint && tfloat {
-            let fb = tab.int_bits(src);
-            let need = if tab.a_of(src) == 1 then fb - 1 else fb;
-            return need <= sig_bits(tab.a_of(dst));
-        }
-        if ffloat && tfloat {
-            let f = tab.a_of(src);
-            let g = tab.a_of(dst);
-            return ((f == 0 || f == 3) && (g == 1 || g == 2)) || (f == 1 && g == 2);
-        }
-        if fk == types.TK_PTR && tk2 == types.TK_PTR { return true; }
-        return (fk == types.TK_PTR && is_64(tab, dst)) || (is_64(tab, src) && tk2 == types.TK_PTR);
-    }
-    if op == terminals.T_AS_PERCENT { return tint && (fint || fk == types.TK_BOOL || fk == types.TK_CHAR || fk == types.TK_PTR); }
-    if op == terminals.T_AS_PIPE { return tint && (fint || ffloat || fk == types.TK_CHAR); }
-    if op == terminals.T_AS_TILDE { return tfloat && (fint || ffloat); }
-    if op == terminals.T_AS_QUESTION {
-        if tint { return fint || ffloat || fk == types.TK_CHAR; }
-        if tk2 == types.TK_CHAR || tfloat { return fint || (ffloat && tfloat); }
-    }
-    return false;
-}
-
-// The bytes of a string or char literal token (quotes included): from its start to the closing
-// quote on its line.
-pub fn quoted_text(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, tok: u32) -> &[u8] from set {
-    let f = cut.file.as_slice()[it as usize] as usize;
-    let src = set.file(f);
-    let s = t.start.as_slice()[tok as usize] as usize;
-    let q = src[s];
-    let mut e = s + 1;
-    while e < src.len() && src[e] != q && src[e] != 10 {
-        if src[e] == 92 { e = e + 1; }
-        e = e + 1;
-    }
-    if e >= src.len() { return &src[s..src.len()]; }
-    return &src[s..e + 1];
-}
-
-fn hex(c: u8) -> u32 {
-    if c >= 48 && c <= 57 { return (c - 48) as u32; }
-    if c >= 97 && c <= 102 { return (c - 87) as u32; }
-    if c >= 65 && c <= 70 { return (c - 55) as u32; }
-    return NONE;
-}
-
-// What a literal body unescapes to: its number of chars (UTF-8 lead bytes and escapes), or NONE
-// for a `\` that starts no escape of rule `Escape` of the grammar (`\x` above 0x7F and `\u{..}`
-// past six digits included); and its last char.
-pub fn unescape(b: &[u8]) -> (u32, u32) {
-    let mut n: u32 = 0;
-    let mut cp: u32 = 0;
-    let mut i: usize = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c != 92 {
-            if c & 0xc0 != 0x80 {
-                n = n + 1;
-                cp = if c < 0x80 then c as u32 else if c >= 0xf0 then (c & 0x07) as u32 else if c >= 0xe0 then (c & 0x0f) as u32 else (c & 0x1f) as u32;
-            } else {
-                cp = (cp << 6) | (c & 0x3f) as u32;
-            }
-            i = i + 1;
-            continue;
-        }
-        if i + 1 >= b.len() { return (NONE, 0); }
-        let e = b[i + 1];
-        i = i + 2;
-        n = n + 1;
-        if e == 110 || e == 116 || e == 114 || e == 48 || e == 92 || e == 39 || e == 34 || e == 123 || e == 125 {
-            // `\n` `\t` `\r` `\0`; any other stands for itself
-            cp = if e == 110 then 10u32 else if e == 116 then 9u32 else if e == 114 then 13u32 else if e == 48 then 0u32 else e as u32;
-        } else if e == 120 {
-            if i + 2 > b.len() { return (NONE, 0); }
-            let h = hex(b[i]);
-            let l = hex(b[i + 1]);
-            if h == NONE || l == NONE || h > 7 { return (NONE, 0); }
-            cp = h * 16 + l;
-            i = i + 2;
-        } else if e == 117 {
-            if i >= b.len() || b[i] != 123 { return (NONE, 0); }
-            let mut j = i + 1;
-            let mut u: u32 = 0;
-            while j < b.len() && b[j] != 125 {
-                let d = hex(b[j]);
-                if d == NONE || u > 0x10_ffff { return (NONE, 0); }
-                u = u * 16 + d;
-                j = j + 1;
-            }
-            if j >= b.len() || j == i + 1 || j > i + 7 || u > 0x10_ffff || (u >= 0xd800 && u <= 0xdfff) { return (NONE, 0); }
-            cp = u;
-            i = j + 1;
-        } else {
-            return (NONE, 0);
-        }
-    }
-    return (n, cp);
 }
 
 // Whether each literal part of the f-string whose text starts at src[j0] (after `f"`) unescapes,
@@ -1252,7 +1083,7 @@ pub fn fmt_escapes_ok(src: &[u8], j0: usize) -> bool {
         let b = src[j];
         if b == 34 || b == 123 {
             if j > lit {
-                let (n, _) = unescape(&src[lit..j]);
+                let (n, _) = consteval.unescape(&src[lit..j]);
                 if n == NONE { return false; }
             }
             if b == 34 { return true; }

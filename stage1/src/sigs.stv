@@ -9,8 +9,10 @@
 // 2. the declared type of each const param;
 // 3. aliases, consts, statics, and the field types of structs without generic params in
 //    dependency rounds (an alias target, a const's type, or a field type may name another alias
-//    or const; a const's value may use other consts and waits for the structs it holds by
-//    value); what a cycle leaves has no value (consts) or the error type (aliases);
+//    or const; a const's or static's value may use consts and waits for the structs it holds by
+//    value); what a cycle leaves has no value (consts, statics) or the error type (aliases). A
+//    static's initializer is evaluated as a const's, silently: what its evaluation reports is
+//    dropped, and its layout requests mark no decl as waiting;
 // 4. impl self types and traits;
 // 5. bounds of every generic param (`Self` is the impl's self type, or a trait's `Self`);
 // 6. fn signatures, the field types step 3 left, and variant payloads, by D.
@@ -1904,8 +1906,12 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
         let mut aln: u64 = 0;
         if ga != NONE && tree.kids.row(ga as usize).len() == 1 {
             let h0 = sg.cx.hits;
+            let n_rep = sg.cx.rep.len();
             let arg = base + tree.kids.row(ga as usize)[0] as usize;
             let ty = lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, arg, sc);
+            // a static's value is evaluated silently, its requests too
+            let od = ds.item_decl.as_slice()[it as usize];
+            if od != NONE && ds.kind.as_slice()[od as usize] == decls.DK_STATIC { sg.cx.rep.truncate(n_rep); }
             if sg.cx.hits > h0 { continue; }
             if ty != ERR && !has_params(&sg.cx.tab, ty) {
                 let mut pa = layout.Parts.new();
@@ -2081,7 +2087,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     // and statics left are lowered with that
     for j in 0..pend.len() {
         let d = pend.as_slice()[j] as usize;
-        if !done.as_slice()[d] && ds.kind.as_slice()[d] == decls.DK_CONST { sg.cx.consts.state.as_mut_slice()[d] = consteval.CV_FAIL; }
+        if !done.as_slice()[d] && has_value(ds.kind.as_slice()[d]) { sg.cx.consts.state.as_mut_slice()[d] = consteval.CV_FAIL; }
     }
     for j in 0..pend.len() {
         let d = pend.as_slice()[j];
@@ -2092,7 +2098,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         lw.cur = d;
         let _ = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), stamp, d, true);
         if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
-        if ds.kind.as_slice()[d as usize] == decls.DK_CONST { sg.cx.consts.state.as_mut_slice()[d as usize] = consteval.CV_FAIL; }
+        if has_value(ds.kind.as_slice()[d as usize]) { sg.cx.consts.state.as_mut_slice()[d as usize] = consteval.CV_FAIL; }
     }
     // 4. impl self types and traits
     for d in 0..n {
@@ -2473,8 +2479,13 @@ fn waits_on_struct(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, 
     }
 }
 
-// An alias target, or a const's or static's type and a const's value: false when the value
-// waits on a struct (`waits_on_struct`, unless `force`: a cycle's leftovers), nothing kept.
+// Whether a decl of kind k has a value its initializer gives: a const or a static.
+fn has_value(k: u8) -> bool {
+    return k == decls.DK_CONST || k == decls.DK_STATIC;
+}
+
+// An alias target, or a const's or static's type and value: false when the value waits on a
+// struct (`waits_on_struct`, unless `force`: a cycle's leftovers), nothing kept.
 fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, done: &[bool], seen: &mut [u32], typed: &mut [bool], stamp: u32, d: u32, force: bool) -> bool {
     let du = d as usize;
     let it = ds.item.as_slice()[du];
@@ -2503,7 +2514,7 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
         }
     }
     let ty = sg.cx.ty.as_slice()[du];
-    if k != decls.DK_CONST { return true; }
+    if !has_value(k) { return true; }
     if e == NONE || ty == ERR {
         sg.cx.consts.state.as_mut_slice()[du] = consteval.CV_FAIL;
         return true;
@@ -2514,8 +2525,13 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
         return true;
     }
     sg.cx.sc = consteval.no_scope();
+    let n_rep = sg.cx.rep.len();
     let (st, _, neg, mag) = consteval.eval(&mut sg.cx, tree, t, nm, set, cut, ds, it, e as usize, ty);
-    if st == consteval.CV_LAYOUT { sg.cx.hits = sg.cx.hits + 1; }
+    if k == decls.DK_STATIC {
+        sg.cx.rep.truncate(n_rep);
+    } else if st == consteval.CV_LAYOUT {
+        sg.cx.hits = sg.cx.hits + 1;
+    }
     let c = &mut sg.cx.consts;
     c.state.as_mut_slice()[du] = st;
     c.neg.as_mut_slice()[du] = neg;

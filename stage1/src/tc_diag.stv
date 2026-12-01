@@ -1,8 +1,9 @@
 // The fixes the body checker's E0201 rows name (types/check, see `typeck`), as stage0's
 // `mismatch_fix`: decided when the body's walk is done, from the expected and the found type of
 // each row, with the conversions the checker itself allows (`coercible`, the cast table
-// `tc_rows.cast_ok`) and the one trait solver (`Copy`).
+// `consteval.cast_ok`) and the one trait solver (`Copy`).
 import ast;
+import consteval;
 import generated.node_kinds;
 import lex;
 import sigs;
@@ -87,10 +88,10 @@ impl tc_rows.Typeck {
             }
         }
         let tab = &sg.cx.tab;
-        if tc_rows.cast_ok(tab, terminals.T_KW_AS, t, want) { return tc_rows.C_CAST; }
-        if tc_rows.cast_ok(tab, terminals.T_AS_PERCENT, t, want) { return tc_rows.C_AS_PERCENT; }
-        if tc_rows.cast_ok(tab, terminals.T_AS_PIPE, t, want) { return tc_rows.C_AS_PIPE; }
-        if tc_rows.cast_ok(tab, terminals.T_AS_TILDE, t, want) { return tc_rows.C_AS_TILDE; }
+        if consteval.cast_ok(tab, terminals.T_KW_AS, t, want) { return tc_rows.C_CAST; }
+        if consteval.cast_ok(tab, terminals.T_AS_PERCENT, t, want) { return tc_rows.C_AS_PERCENT; }
+        if consteval.cast_ok(tab, terminals.T_AS_PIPE, t, want) { return tc_rows.C_AS_PIPE; }
+        if consteval.cast_ok(tab, terminals.T_AS_TILDE, t, want) { return tc_rows.C_AS_TILDE; }
         return tc_rows.C_NO_CAST;
     }
 
