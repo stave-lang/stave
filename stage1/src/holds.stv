@@ -22,6 +22,13 @@
 // component is handled once: the cost is linear in the parts graph, plus, per member, the
 // written parts of its declaration's fields.
 //
+// The type budget (E0902 case `types`): on top of the types the signatures' alias substitutions
+// created (`sigs`), the walk counts the types its field substitutions create, over the roots in
+// source order, as each is created. At the declaration whose signature (or root) created the
+// type past MAX_DECL_TYPES it reports once and stops, and nothing after the signatures runs.
+// The count after a declaration is the size of a union of what it and those before create,
+// whatever the walk's order inside one.
+//
 // Alias cycles (case `alias`), as stage0 meets them while it builds signatures on demand: every
 // decl in decl order is built (an explicit stack of actions stands for stage0's recursion), a
 // signature lowering what it writes in source order (a fn type's return before its params). A
@@ -94,6 +101,8 @@ struct Walk {
     kids: vec.Vec<u32>,
     // the components with a cycle as they close, members in preorder
     comps: ragged.Ragged<u32>,
+    // a field substitution passed the type budget: the walk is over
+    over: bool,
 }
 
 fn new_walk() -> Walk {
@@ -120,6 +129,7 @@ fn new_walk() -> Walk {
         parts: vec.Vec::<u32>.new(),
         kids: vec.Vec::<u32>.new(),
         comps: ragged.Ragged::<u32>.new(),
+        over: false,
     };
 }
 
@@ -171,6 +181,7 @@ fn enter(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layou
         w.met = true;
         return h;
     }
+    if w.over { return h; }
     w.active.as_mut_slice()[i] = true;
     let outer = w.met;
     w.met = false;
@@ -182,7 +193,10 @@ fn enter(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layou
     } else if tag == types.TK_TUPLE {
         w.parts.extend_from_slice(tab.x(t));
     } else if tag == types.TK_ADT && sh.kind_of(tab.a_of(t)) != layout.SK_NONE {
+        tab.cnt_on = true;
         pa.make(tab, sh, t);
+        tab.cnt_on = false;
+        if tab.cnt_over { w.over = true; }
         let fs = pa.fields(t);
         for k in 0..fs.len() {
             // a field taller than the table holds makes its holder too deep
@@ -293,6 +307,10 @@ fn measure(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut lay
 fn check_root(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, r: u32) {
     w.queue.push(r);
     while w.queue.len() > 0 {
+        if w.over {
+            w.queue.clear();
+            return;
+        }
         let u = w.queue.as_slice()[w.queue.len() - 1];
         w.queue.truncate(w.queue.len() - 1);
         w.grow(tab.len());
@@ -329,7 +347,7 @@ fn parsed(ds: &decls.Decls, tree: &ast.Ast, d: usize) -> bool {
 }
 
 // The roots of the walk, in the order of their spans (module docs).
-fn roots(tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast) -> vec.Vec<u32> {
+fn roots(tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast, of: &mut vec.Vec<u32>) -> vec.Vec<u32> {
     let mut keys = vec.Vec::<u64>.new();
     let mut ids = vec.Vec::<u32>.new();
     for d in 0..ds.decls() {
@@ -359,6 +377,9 @@ fn roots(tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, ds: &decls.D
             }
         } else {
             out.push(sg.cx.ty.as_slice()[du]);
+        }
+        while of.len() < out.len() {
+            of.push(d);
         }
     }
     return out;
@@ -571,24 +592,58 @@ fn field_span(ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &sour
 
 // E0423 for every struct or enum cycle (module docs). The type table grows (own types, fields
 // after substitution) and is put back.
-pub fn holds_itself(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
-    let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
-    holds_in(d, &mut tab, sg, ds, md, nm, lx, set, t, tree);
-    sg.cx.tab = tab;
+// E0902 case `types` at decl dj.
+fn report_over(d: &mut diag.Diags, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, dj: u32) {
+    let (f, s, z) = decls.span(ds, md, lx, set, t, dj);
+    let mut path = vec.Vec::<u8>.new();
+    diag_kinds.decl_path(&mut path, ds, md, nm, dj);
+    d.begin(902, "types");
+    d.arg("generic", path.as_slice());
+    d.end(f, s, z);
 }
 
-fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+// Past the type budget (E0902 case `types`, reported here): OVER_SIGS when it passed while the
+// signatures were built (the table is cut there), OVER_WALK when it passed in this walk, after
+// every signature was built; OVER_NONE under it. Past it nothing after the signatures is
+// checked, and no walk over the types the declarations reach runs.
+pub const OVER_NONE: u8 = 0;
+pub const OVER_SIGS: u8 = 1;
+pub const OVER_WALK: u8 = 2;
+
+pub fn holds_itself(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> u8 {
+    // past the budget in the signatures: the declaration is the one the recount in stage0's
+    // order of building them finds (this compiler builds them in another order)
+    if sg.cx.tab.cnt_over {
+        let at = over_at(sg, ds, md, nm, lx, set, t, cut, tree);
+        report_over(d, ds, md, nm, lx, set, t, if at == NONE then sg.cx.tab.cnt_at else at);
+        return OVER_SIGS;
+    }
+    let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
+    let over = holds_in(d, &mut tab, sg, ds, md, nm, lx, set, t, tree);
+    sg.cx.tab = tab;
+    return if over then OVER_WALK else OVER_NONE;
+}
+
+fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) -> bool {
     let nopend = col.filled(ds.decls(), false);
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
     let mut pa = layout.Parts.new();
-    let rs = roots(tab, sg, &sh, ds, md, tree);
+    let mut of = vec.Vec::<u32>.new();
+    let rs = roots(tab, sg, &sh, ds, md, tree, &mut of);
     let mut w = new_walk();
+    // The type budget: past it at a signature, or at the root of the declaration that created the
+    // type past it. Reported once; the walk stops there.
     for j in 0..rs.len() {
         let r = rs.as_slice()[j];
-        if kinds.real(r) { check_root(&mut w, tab, &sh, &mut pa, r); }
+        if !kinds.real(r) { continue; }
+        check_root(&mut w, tab, &sh, &mut pa, r);
+        if w.over {
+            report_over(d, ds, md, nm, lx, set, t, of.as_slice()[j]);
+            return true;
+        }
     }
     let nc = w.comps.rows();
-    if nc == 0 { return; }
+    if nc == 0 { return false; }
     let n = tab.len();
     let mut sub = col.filled(n, NONE);
     let mut pos = col.filled(n, NONE);
@@ -701,6 +756,7 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
             pos.as_mut_slice()[ms[k] as usize] = NONE;
         }
     }
+    return false;
 }
 
 // Actions of the signature walk (module docs), run last pushed first; each holds three words.
@@ -719,6 +775,16 @@ const A_LAY: u8 = 6;
 const A_FIELDS: u8 = 7;
 const A_DONE: u8 = 8;
 const A_VALUE: u8 = 9;
+// The recount of the type budget (`over_at`): SUBST row it s: substitute the alias application
+// at `row` (counted unless in a const-expr session s or a discarded argument). ARGS row it s:
+// its generic arguments, one for a param the alias target does not hold discarded (DSC_IN ..
+// DSC_OUT). CUR d / CURPOP: d's signature or generics are being lowered.
+const A_SUBST: u8 = 10;
+const A_ARGS: u8 = 11;
+const A_DSC_IN: u8 = 12;
+const A_DSC_OUT: u8 = 13;
+const A_CUR: u8 = 14;
+const A_CURPOP: u8 = 15;
 
 struct Ens {
     op: vec.Vec<u8>,
@@ -742,6 +808,15 @@ struct Ens {
     lay_done: vec.Vec<bool>,
     kids: vec.Vec<u32>,
     path: vec.Vec<u8>,
+    // the recount of the type budget: on; the declarations being built, innermost last; the
+    // nesting of discarded arguments; the declaration whose substitution created the type past
+    // the budget (NONE: none yet); the alias targets it replaced (decl, old target)
+    recount: bool,
+    cur: vec.Vec<u32>,
+    discard: u32,
+    over_at: u32,
+    sv_d: vec.Vec<u32>,
+    sv_ty: vec.Vec<u32>,
 }
 
 impl Ens {
@@ -827,7 +902,7 @@ fn ensure(e: &mut Ens, d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md:
     let k = ds.kind.as_slice()[xu];
     let st = e.state.as_slice()[xu];
     if st != 0 {
-        if st == 1 && k == decls.DK_TYPE_ALIAS && !e.on_cycle.as_slice()[xu] {
+        if st == 1 && k == decls.DK_TYPE_ALIAS && !e.on_cycle.as_slice()[xu] && !e.recount {
             let mut at = e.aliases.len();
             for j in 0..e.aliases.len() {
                 if e.aliases.as_slice()[j] == x {
@@ -841,6 +916,7 @@ fn ensure(e: &mut Ens, d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md:
     }
     e.state.as_mut_slice()[xu] = 1;
     let start = e.op.len();
+    if e.recount { e.push(A_CUR, x, 0, 0); }
     if has_generics(k) || k == decls.DK_TRAIT { e.push(A_GEN, x, 0, 0); }
     let g = decl_node(ds, tree, xu);
     if g != NONE {
@@ -945,6 +1021,7 @@ fn generics(e: &mut Ens, ds: &decls.Decls, tree: &ast.Ast, x: u32) {
         e.push(A_GEN, p, 0, 0);
         if ds.kind.as_slice()[p as usize] == decls.DK_IMPL { e.push(A_ENSURE, p, 0, 0); }
     }
+    if e.recount { e.push(A_CUR, x, 0, 0); }
     let g = decl_node(ds, tree, xu);
     if g != NONE {
         let it = ds.item.as_slice()[xu];
@@ -966,6 +1043,7 @@ fn generics(e: &mut Ens, ds: &decls.Decls, tree: &ast.Ast, x: u32) {
             }
         }
     }
+    if e.recount { e.push(A_CURPOP, x, 0, 0); }
     e.reverse_from(start);
 }
 
@@ -1022,6 +1100,14 @@ fn node(e: &mut Ens, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: 
         if yk == decls.DK_CONST && sess != NONE && !in_type {
             e.push(A_ENSURE, y, 0, 0);
             e.push(A_VALUE, y, sess, 0);
+        } else if yk == decls.DK_TYPE_ALIAS && in_type && e.recount {
+            // as the signatures build it: the alias first, then its arguments, then the
+            // substitution
+            e.push(A_ENSURE, y, 0, 0);
+            e.push(A_ARGS, row, it, sess);
+            e.push(A_SUBST, row, it, sess);
+            e.reverse_from(start);
+            return;
         } else if yk == decls.DK_TYPE_ALIAS || yk == decls.DK_CONST {
             e.push(A_ENSURE, y, 0, 0);
         } else if yk == decls.DK_TRAIT || ((yk == decls.DK_STRUCT || yk == decls.DK_ENUM) && in_type) {
@@ -1163,8 +1249,31 @@ pub fn typing_errors(tc: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast) -> v
 // E0423 case `alias` (module docs). The type table grows (the types `size_of` lays out) and is
 // put back as it is.
 pub fn alias_cycles(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, typing: &[u64]) {
+    let mut e = new_ens(sg, ds, typing);
+    drive(&mut e, d, sg, ds, md, nm, lx, set, t, cut, tree);
+}
+
+// The declaration that took the signatures' alias substitutions past the type budget, counted
+// again in the order stage0 builds the signatures on demand (module docs): every decl in decl
+// order, an alias built where it is first written, then its arguments, then the substitution.
+// What a substitution creates is decided as in the signatures; the count starts from nothing.
+// NONE if the recount stays under the budget.
+pub fn over_at(sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> u32 {
+    let none = vec.Vec::<u64>.new();
+    let mut e = new_ens(sg, ds, none.as_slice());
+    e.recount = true;
+    sg.cx.tab.count_reset();
+    let mut d = diag.Diags.new();
+    drive(&mut e, &mut d, sg, ds, md, nm, lx, set, t, cut, tree);
+    for k in 0..e.sv_d.len() {
+        sg.cx.ty.as_mut_slice()[e.sv_d.as_slice()[k] as usize] = e.sv_ty.as_slice()[k];
+    }
+    return e.over_at;
+}
+
+fn new_ens(sg: &sigs.Sigs, ds: &decls.Decls, typing: &[u64]) -> Ens {
     let n = ds.decls();
-    let mut e = Ens.{ op: vec.Vec::<u8>.new(), xa: vec.Vec::<u32>.new(), xb: vec.Vec::<u32>.new(), xc: vec.Vec::<u32>.new(), state: col.filled(n, 0u8), gen: col.filled(n, false), on_cycle: col.filled(n, false), aliases: vec.Vec::<u32>.new(), err_at: vec.Vec::<u64>.new(), failed: vec.Vec::<bool>.new(), s_cut: vec.Vec::<u32>.new(), lay_mark: vec.Vec::<u32>.new(), lay_done: vec.Vec::<bool>.new(), kids: vec.Vec::<u32>.new(), path: vec.Vec::<u8>.new() };
+    let mut e = Ens.{ op: vec.Vec::<u8>.new(), xa: vec.Vec::<u32>.new(), xb: vec.Vec::<u32>.new(), xc: vec.Vec::<u32>.new(), state: col.filled(n, 0u8), gen: col.filled(n, false), on_cycle: col.filled(n, false), aliases: vec.Vec::<u32>.new(), err_at: vec.Vec::<u64>.new(), failed: vec.Vec::<bool>.new(), s_cut: vec.Vec::<u32>.new(), lay_mark: vec.Vec::<u32>.new(), lay_done: vec.Vec::<bool>.new(), kids: vec.Vec::<u32>.new(), path: vec.Vec::<u8>.new(), recount: false, cur: vec.Vec::<u32>.new(), discard: 0, over_at: NONE, sv_d: vec.Vec::<u32>.new(), sv_ty: vec.Vec::<u32>.new() };
     // typing errors; a value out of range or a bad index is found after typing
     let mut at = vec.Vec::<u64>.new();
     for r in 0..sg.cx.rep.len() {
@@ -1177,6 +1286,12 @@ pub fn alias_cycles(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md
     for j in 0..perm.len() {
         e.err_at.push(at.as_slice()[perm.as_slice()[j] as usize]);
     }
+    return e;
+}
+
+// Runs the signature walk over every decl in decl order (module docs).
+fn drive(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+    let n = ds.decls();
     let (keys, ids) = layout.members(ds);
     let nopend = col.filled(n, false);
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
@@ -1185,6 +1300,7 @@ pub fn alias_cycles(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md
     // what lowering a `size_of` argument again records is dropped: signature building has it
     let (n_rep, n_lay, hits, skip) = (sg.cx.rep.len(), sg.cx.lay.len(), sg.cx.hits, sg.cx.skip);
     for x in 0..n {
+        if e.over_at != NONE { break; }
         e.push(A_ENSURE, x as% u32, 0, 0);
         while e.op.len() > 0 {
             let top = e.op.len() - 1;
@@ -1197,15 +1313,19 @@ pub fn alias_cycles(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md
             e.xb.truncate(top);
             e.xc.truncate(top);
             if op == A_ENSURE {
-                ensure(&mut e, d, sg, ds, md, nm, lx, set, t, tree, keys.as_slice(), ids.as_slice(), a);
+                ensure(e, d, sg, ds, md, nm, lx, set, t, tree, keys.as_slice(), ids.as_slice(), a);
             } else if op == A_END {
                 e.state.as_mut_slice()[a as usize] = 2;
                 let na = e.aliases.len();
                 if na > 0 && e.aliases.as_slice()[na - 1] == a { e.aliases.truncate(na - 1); }
+                if e.recount {
+                    if ds.kind.as_slice()[a as usize] == decls.DK_TYPE_ALIAS { recount_target(e, sg, &mut lw, ds, nm, set, t, cut, tree, a); }
+                    if e.cur.len() > 0 { e.cur.truncate(e.cur.len() - 1); }
+                }
             } else if op == A_GEN {
-                generics(&mut e, ds, tree, a);
+                generics(e, ds, tree, a);
             } else if op == A_NODE {
-                node(&mut e, sg, ds, nm, t, tree, a, b, c);
+                node(e, sg, ds, nm, t, tree, a, b, c);
             } else if op == A_ALIAS {
                 e.aliases.push(a);
             } else if op == A_VALUE {
@@ -1215,14 +1335,15 @@ pub fn alias_cycles(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md
                 let s = c;
                 let owner = ds.item_decl.as_slice()[b as usize];
                 let sc = if owner == NONE then consteval.no_scope() else sigs.scope_of(&sg.cx, ds, owner, NONE);
+                lw.set_counting(false, NONE);
                 let ty = sigs.lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, b, a as usize, sc);
                 if !kinds.real(ty) || has_params(&sg.cx.tab, ty) {
                     e.fail(s);
                 } else {
-                    lay(&mut e, &sg.cx.tab, &sh, ty, s, 0);
+                    lay(e, &sg.cx.tab, &sh, ty, s, 0);
                 }
             } else if op == A_LAY {
-                lay(&mut e, &sg.cx.tab, &sh, a, b, c);
+                lay(e, &sg.cx.tab, &sh, a, b, c);
             } else if op == A_FIELDS {
                 if e.failed.as_slice()[b as usize] { continue; }
                 pa.make(&mut sg.cx.tab, &sh, a);
@@ -1235,10 +1356,93 @@ pub fn alias_cycles(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md
                 e.reverse_from(start);
             } else if op == A_DONE {
                 if !e.failed.as_slice()[b as usize] { e.lay_done.as_mut_slice()[a as usize] = true; }
+            } else if op == A_CUR {
+                e.cur.push(a);
+            } else if op == A_CURPOP {
+                if e.cur.len() > 0 { e.cur.truncate(e.cur.len() - 1); }
+            } else if op == A_DSC_IN {
+                e.discard = e.discard + 1;
+            } else if op == A_DSC_OUT {
+                e.discard = e.discard - 1;
+            } else if op == A_ARGS {
+                recount_args(e, sg, &mut lw, tree, a, b, c);
+            } else if op == A_SUBST {
+                if c != NONE || e.discard > 0 || e.cur.len() == 0 { continue; }
+                let owner = ds.item_decl.as_slice()[b as usize];
+                let sc = scope_at(sg, ds, owner);
+                lw.set_counting(true, e.cur.as_slice()[e.cur.len() - 1]);
+                let _ = sigs.lower(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, b, a as usize, false, sc);
+                lw.set_counting(false, NONE);
+                if sg.cx.tab.cnt_over {
+                    e.over_at = e.cur.as_slice()[e.cur.len() - 1];
+                    e.op.clear();
+                    e.xa.clear();
+                    e.xb.clear();
+                    e.xc.clear();
+                }
             }
         }
     }
     restore(&mut sg.cx, n_rep, n_lay, hits, skip);
+}
+
+// The generic scope of decl owner's signature (NONE: none), `Self` its impl's self type.
+fn scope_at(sg: &mut sigs.Sigs, ds: &decls.Decls, owner: u32) -> consteval.Scope {
+    if owner == NONE { return consteval.no_scope(); }
+    let st = sigs.self_of(&mut sg.cx, ds, owner);
+    return sigs.scope_of(&sg.cx, ds, owner, st);
+}
+
+// The recount's target of alias x, built again (its substitutions counted for x) in place of
+// the signatures' (restored after the recount).
+fn recount_target(e: &mut Ens, sg: &mut sigs.Sigs, lw: &mut sigs.Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x: u32) {
+    let g = decl_node(ds, tree, x as usize);
+    if g == NONE { return; }
+    let it = ds.item.as_slice()[x as usize];
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let tn = consteval.child(tree, base, g as usize, node_kinds.KIND_TYPE);
+    e.sv_d.push(x);
+    e.sv_ty.push(sg.cx.ty.as_slice()[x as usize]);
+    let mut ty = ERR;
+    if tn != NONE {
+        let sc = sigs.scope_of(&sg.cx, ds, x, NONE);
+        lw.set_counting(true, x);
+        ty = sigs.lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, tn as usize, true, sc);
+        lw.set_counting(false, NONE);
+    }
+    sg.cx.ty.as_mut_slice()[x as usize] = ty;
+    sg.cx.ready.as_mut_slice()[x as usize] = true;
+    if sg.cx.tab.cnt_over && e.over_at == NONE {
+        e.over_at = x;
+        e.op.clear();
+        e.xa.clear();
+        e.xb.clear();
+        e.xc.clear();
+    }
+}
+
+// The arguments of the alias application at `row` (item it, session s): a type argument for a
+// param its target does not hold is walked discarded, as the signatures lower it; none when
+// their number is wrong (the signatures lower none then).
+fn recount_args(e: &mut Ens, sg: &sigs.Sigs, lw: &mut sigs.Lw, tree: &ast.Ast, row: u32, it: u32, s: u32) {
+    let r = row as usize;
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let y = sg.cx.uses.target.as_slice()[sg.cx.uses.last(it, (r - base) as% u32) as usize];
+    let glo = sg.cx.gens.lo.as_slice()[y as usize] as usize;
+    let ghi = sg.cx.gens.lo.as_slice()[y as usize + 1] as usize;
+    let ga = consteval.child(tree, base, r, node_kinds.KIND_GENERIC_ARGS);
+    let n = if ga == NONE then 0usize else tree.kids.row(ga as usize).len();
+    if n != ghi - glo { return; }
+    let target = sg.cx.ty.as_slice()[y as usize];
+    let start = e.op.len();
+    for j in 0..n {
+        let arg = (base as% u32) + tree.kids.row(ga as usize)[j];
+        let drop = !sg.cx.gens.is_const.as_slice()[glo + j] && !lw.holds_param_k(&sg.cx.tab, y, target, n, j);
+        if drop { e.push(A_DSC_IN, 0, 0, 0); }
+        e.push(A_NODE, arg, it, s);
+        if drop { e.push(A_DSC_OUT, 0, 0, 0); }
+    }
+    e.reverse_from(start);
 }
 
 fn restore(cx: &mut consteval.Cx, n_rep: usize, n_lay: usize, hits: u32, skip: u8) {

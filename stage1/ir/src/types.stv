@@ -83,8 +83,21 @@ pub struct Table {
     pub b: vec.Vec<u32>,
     pub extra: ragged.Ragged<u32>,
     pub height: vec.Vec<u32>,
+    // per type: whether it holds a type or const parameter or `Self` (a substitution leaves a
+    // type without one as it is)
+    pflag: vec.Vec<bool>,
     pub refused: u32,
     usize_id: u32,
+    // while `cnt_on`: the types substitutions create (the results at the composite components
+    // that hold a parameter), per type whether counted, how many, the most there may be, and
+    // whether a substitution passed that (then it, and every later counted one, is `ERR`)
+    pub cnt_on: bool,
+    cnt_mark: vec.Vec<bool>,
+    pub cnt_n: u32,
+    pub cnt_max: u32,
+    pub cnt_over: bool,
+    // the declaration whose substitution passed it (set by the caller), NONE before
+    pub cnt_at: u32,
     // the interning index: open addressing over the keys' hashes
     slots: vec.Vec<u32>,
     hashes: vec.Vec<u64>,
@@ -100,8 +113,15 @@ impl Table {
             b: vec.Vec::<u32>.new(),
             extra: ragged.Ragged::<u32>.new(),
             height: vec.Vec::<u32>.new(),
+            pflag: vec.Vec::<bool>.new(),
             refused: 0,
             usize_id: NONE,
+            cnt_on: false,
+            cnt_mark: vec.Vec::<bool>.new(),
+            cnt_n: 0,
+            cnt_max: NONE,
+            cnt_over: false,
+            cnt_at: NONE,
             slots: col.filled(64, NONE),
             hashes: vec.Vec::<u64>.new(),
             pend: vec.Vec::<u32>.new(),
@@ -221,12 +241,14 @@ impl Table {
             self.refused = self.refused + 1;
             return ERR;
         }
+        let p = comp_params(self.pflag.as_slice(), tag, a, b, pend);
         let id = self.tag.len() as% u32;
         self.tag.push(tag);
         self.a.push(a);
         self.b.push(b);
         self.extra.push_row(pend);
         self.height.push(h + 1);
+        self.pflag.push(p);
         self.hashes.push(hash);
         self.slots.as_mut_slice()[at] = id;
         if self.tag.len() * 2 > self.slots.len() { self.grow(); }
@@ -244,6 +266,8 @@ impl Table {
         self.b.push(b);
         self.extra.push_row(pend);
         self.height.push(0);
+        // components may come later: taken as holding a parameter (substitution descends)
+        self.pflag.push(true);
         self.hashes.push(Table.hash_of(tag, a, b, pend));
         return id;
     }
@@ -344,10 +368,55 @@ impl Table {
     // Type ty with the generic arguments `args` (3 words each) for its params: `ERR` if the result
     // holds the error type or is taller than `MAX_HEIGHT`.
     pub fn subst(&mut self, ty: u32, args: &[u32]) -> u32 {
-        if args.len() == 0 || ty == ERR { return ty; }
-        // memo over the type's components, by postorder with an explicit stack
-        let mut mk = vec.Vec::<u32>.new();
-        let mut mv = vec.Vec::<u32>.new();
+        if args.len() == 0 || ty == ERR || !self.pflag.as_slice()[ty as usize] { return ty; }
+        let mut memo = new_memo();
+        return self.subst_memo(ty, args, &mut memo);
+    }
+
+    // `subst`, and into `out` the result of every component of ty that holds a parameter (its
+    // distinct ones once each, ty included if it holds one).
+    pub fn subst_into(&mut self, ty: u32, args: &[u32], out: &mut vec.Vec<u32>) -> u32 {
+        if args.len() == 0 || ty == ERR || !self.pflag.as_slice()[ty as usize] { return ty; }
+        let mut memo = new_memo();
+        let r = self.subst_memo(ty, args, &mut memo);
+        out.extend_from_slice(memo.vs.as_slice());
+        return r;
+    }
+
+    // Whether t holds a type or const parameter or `Self`.
+    pub fn holds_param(&self, t: u32) -> bool {
+        return t != ERR && self.pflag.as_slice()[t as usize];
+    }
+
+    // Starts the count of created types again from none.
+    pub fn count_reset(&mut self) {
+        let m = self.cnt_mark.as_mut_slice();
+        for k in 0..m.len() {
+            m[k] = false;
+        }
+        self.cnt_n = 0;
+        self.cnt_over = false;
+        self.cnt_at = NONE;
+    }
+
+    // Counts r as created while counting is on: true once the count passed `cnt_max`.
+    fn created(&mut self, r: u32) -> bool {
+        if !self.cnt_on { return false; }
+        while self.cnt_mark.len() < self.tag.len() {
+            self.cnt_mark.push(false);
+        }
+        if !self.cnt_mark.as_slice()[r as usize] {
+            self.cnt_mark.as_mut_slice()[r as usize] = true;
+            self.cnt_n = self.cnt_n + 1;
+            if self.cnt_n > self.cnt_max { self.cnt_over = true; }
+        }
+        return self.cnt_over;
+    }
+
+    fn subst_memo(&mut self, ty: u32, args: &[u32], memo: &mut Memo) -> u32 {
+        if self.cnt_on && self.cnt_over { return ERR; }
+        // memo over the type's components that hold a parameter, by postorder with an explicit
+        // stack; one without is its own result
         let mut stack = vec.Vec::<u32>.new();
         let mut done = vec.Vec::<bool>.new();
         stack.push(ty);
@@ -359,7 +428,7 @@ impl Table {
             if n == 0 { break; }
             let u = stack.as_slice()[n - 1];
             let expanded = done.as_slice()[n - 1];
-            if memo_get(mk.as_slice(), mv.as_slice(), u) != NONE {
+            if memo.get(u) != NONE {
                 stack.truncate(n - 1);
                 done.truncate(n - 1);
                 continue;
@@ -368,16 +437,14 @@ impl Table {
             if tag == TK_PARAM {
                 let i = self.a_of(u) as usize;
                 let r = if 3 * i + 2 < args.len() && args[3 * i] == GA_TYPE then args[3 * i + 1] else u;
-                mk.push(u);
-                mv.push(r);
+                memo.put(u, r);
                 stack.truncate(n - 1);
                 done.truncate(n - 1);
                 continue;
             }
             self.kids(u, &mut kids);
             if kids.len() == 0 && tag != TK_ADT && tag != TK_ARRAY {
-                mk.push(u);
-                mv.push(u);
+                memo.put(u, u);
                 stack.truncate(n - 1);
                 done.truncate(n - 1);
                 continue;
@@ -386,7 +453,7 @@ impl Table {
                 done.as_mut_slice()[n - 1] = true;
                 for k in 0..kids.len() {
                     let c = kids.as_slice()[k];
-                    if memo_get(mk.as_slice(), mv.as_slice(), c) == NONE {
+                    if self.pflag.as_slice()[c as usize] && memo.get(c) == NONE {
                         stack.push(c);
                         done.push(false);
                     }
@@ -402,10 +469,10 @@ impl Table {
             let mut na = a0;
             let mut nb = b0;
             if tag == TK_REF || tag == TK_PTR {
-                nb = memo_get(mk.as_slice(), mv.as_slice(), b0);
+                nb = sub_of(self.pflag.as_slice(), memo, b0);
                 err = nb == ERR;
             } else if tag == TK_ARRAY || tag == TK_SLICE || tag == TK_VECTOR || tag == TK_RANGE {
-                na = memo_get(mk.as_slice(), mv.as_slice(), a0);
+                na = sub_of(self.pflag.as_slice(), memo, a0);
                 err = na == ERR;
                 if tag == TK_ARRAY && xs.as_slice()[0] == GA_PARAM {
                     let i = xs.as_slice()[1] as usize;
@@ -417,7 +484,7 @@ impl Table {
                 }
             } else if tag == TK_TUPLE {
                 for k in 0..xs.len() {
-                    let m = memo_get(mk.as_slice(), mv.as_slice(), xs.as_slice()[k]);
+                    let m = sub_of(self.pflag.as_slice(), memo, xs.as_slice()[k]);
                     if m == ERR { err = true; }
                     xs.as_mut_slice()[k] = m;
                 }
@@ -426,7 +493,7 @@ impl Table {
                 while k + 2 < xs.len() {
                     let w = xs.as_slice()[k];
                     if w == GA_TYPE {
-                        let m = memo_get(mk.as_slice(), mv.as_slice(), xs.as_slice()[k + 1]);
+                        let m = sub_of(self.pflag.as_slice(), memo, xs.as_slice()[k + 1]);
                         if m == ERR { err = true; }
                         xs.as_mut_slice()[k + 1] = m;
                     } else if w == GA_PARAM {
@@ -442,7 +509,7 @@ impl Table {
             } else if tag == TK_FN {
                 let np = a0 as usize;
                 for k in 0..np + 1 {
-                    let m = memo_get(mk.as_slice(), mv.as_slice(), xs.as_slice()[k]);
+                    let m = sub_of(self.pflag.as_slice(), memo, xs.as_slice()[k]);
                     if m == ERR { err = true; }
                     xs.as_mut_slice()[k] = m;
                 }
@@ -454,13 +521,13 @@ impl Table {
                     self.push(xs.as_slice()[k]);
                 }
                 r = self.intern(tag, na, nb);
+                if r != ERR && self.created(r) { return ERR; }
             }
-            mk.push(u);
-            mv.push(r);
+            memo.put(u, r);
             stack.truncate(n - 1);
             done.truncate(n - 1);
         }
-        return memo_get(mk.as_slice(), mv.as_slice(), ty);
+        return memo.get(ty);
     }
 
     // The height of ty with the type arguments of `args` substituted (MAX_HEIGHT + 1 past it).
@@ -468,8 +535,7 @@ impl Table {
         if ty == ERR { return 0; }
         // heights of the types reachable from ty, params replaced by their argument's height
         let mut stack = vec.Vec::<u32>.new();
-        let mut mk = vec.Vec::<u32>.new();
-        let mut hs = vec.Vec::<u32>.new();
+        let mut memo = new_memo();
         let mut done = vec.Vec::<bool>.new();
         let mut kids = vec.Vec::<u32>.new();
         stack.push(ty);
@@ -478,7 +544,13 @@ impl Table {
             let n = stack.len();
             if n == 0 { break; }
             let u = stack.as_slice()[n - 1];
-            if memo_get(mk.as_slice(), hs.as_slice(), u) != NONE {
+            if memo.get(u) != NONE {
+                stack.truncate(n - 1);
+                done.truncate(n - 1);
+                continue;
+            }
+            if !self.pflag.as_slice()[u as usize] {
+                memo.put(u, self.height.as_slice()[u as usize]);
                 stack.truncate(n - 1);
                 done.truncate(n - 1);
                 continue;
@@ -487,8 +559,7 @@ impl Table {
                 let i = self.a_of(u) as usize;
                 if 3 * i + 2 < args.len() && args[3 * i] == GA_TYPE {
                     let x = args[3 * i + 1];
-                    mk.push(u);
-                    hs.push(if x == ERR then 0u32 else self.height.as_slice()[x as usize]);
+                    memo.put(u, if x == ERR then 0u32 else self.height.as_slice()[x as usize]);
                     stack.truncate(n - 1);
                     done.truncate(n - 1);
                     continue;
@@ -505,15 +576,14 @@ impl Table {
             }
             let mut h: u32 = 0;
             for k in 0..kids.len() {
-                let x = memo_get(mk.as_slice(), hs.as_slice(), kids.as_slice()[k]);
+                let x = memo.get(kids.as_slice()[k]);
                 if x > h { h = x; }
             }
-            mk.push(u);
-            hs.push(h + 1);
+            memo.put(u, h + 1);
             stack.truncate(n - 1);
             done.truncate(n - 1);
         }
-        return memo_get(mk.as_slice(), hs.as_slice(), ty);
+        return memo.get(ty);
     }
 
     // The height of every type into `out` (one above its tallest component; 1 without
@@ -766,6 +836,41 @@ impl Table {
 }
 
 // The tallest component height of key (tag, a, b, xs), or ERR if a component is the error type.
+// The result of component x in a substitution: its memo entry, itself without a parameter.
+fn sub_of(pflag: &[bool], memo: &mut Memo, x: u32) -> u32 {
+    if x == ERR || x == NONE || !pflag[x as usize] { return x; }
+    return memo.get(x);
+}
+
+// Whether the key (tag, a, b, xs) holds a type or const parameter or `Self`, by its own form
+// or a component's (components already in the table).
+fn comp_params(pflag: &[bool], tag: u8, a: u32, b: u32, xs: &[u32]) -> bool {
+    if tag == TK_PARAM || tag == TK_CONSTPARAM || tag == TK_SELF { return true; }
+    if tag == TK_REF || tag == TK_PTR { return b != ERR && b != NONE && pflag[b as usize]; }
+    if tag == TK_ARRAY && xs.len() > 0 && xs[0] == GA_PARAM { return true; }
+    if tag == TK_ARRAY || tag == TK_SLICE || tag == TK_VECTOR || tag == TK_RANGE { return a != ERR && a != NONE && pflag[a as usize]; }
+    if tag == TK_TUPLE || tag == TK_FN {
+        let n = if tag == TK_FN then a as usize + 1 else xs.len();
+        for k in 0..n {
+            let c = xs[k];
+            if c != ERR && c != NONE && pflag[c as usize] { return true; }
+        }
+        return false;
+    }
+    if tag == TK_ADT {
+        let mut k: usize = 0;
+        while k + 2 < xs.len() {
+            if xs[k] == GA_PARAM { return true; }
+            if xs[k] == GA_TYPE {
+                let c = xs[k + 1];
+                if c != ERR && c != NONE && pflag[c as usize] { return true; }
+            }
+            k = k + 3;
+        }
+    }
+    return false;
+}
+
 fn comp_height(height: &[u32], tag: u8, a: u32, b: u32, xs: &[u32]) -> u32 {
     let mut h: u32 = 0;
     if tag == TK_REF || tag == TK_PTR {
@@ -851,10 +956,68 @@ fn const_arg(xs: &[u32], k: usize, wh: &[u64], wl: &[u64]) -> (bool, u64, u64) {
     return (false, 0, 0);
 }
 
-// The value of key u in the pairs (ks, vs), or NONE.
-fn memo_get(ks: &[u32], vs: &[u32], u: u32) -> u32 {
-    for k in 0..ks.len() {
-        if ks[k] == u { return vs[k]; }
+// A memo from type ids to u32 values: a list scanned while it is short, indexed by open
+// addressing from MEMO_SCAN entries on (a type with many distinct components would make the
+// scan quadratic).
+const MEMO_SCAN: usize = 32;
+
+struct Memo {
+    ks: vec.Vec<u32>,
+    vs: vec.Vec<u32>,
+    // per slot, the position in `ks` plus one (0: empty); no slots while the list is short
+    slots: vec.Vec<u32>,
+}
+
+fn new_memo() -> Memo {
+    return Memo.{ ks: vec.Vec::<u32>.new(), vs: vec.Vec::<u32>.new(), slots: vec.Vec::<u32>.new() };
+}
+
+impl Memo {
+    // The value of key u, or NONE.
+    fn get(&self, u: u32) -> u32 {
+        let ks = self.ks.as_slice();
+        if self.slots.len() == 0 {
+            for k in 0..ks.len() {
+                if ks[k] == u { return self.vs.as_slice()[k]; }
+            }
+            return NONE;
+        }
+        let mask = self.slots.len() - 1;
+        let mut at = (mix(u as u64) as usize) & mask;
+        loop {
+            let s = self.slots.as_slice()[at];
+            if s == 0 { return NONE; }
+            if ks[(s - 1) as usize] == u { return self.vs.as_slice()[(s - 1) as usize]; }
+            at = (at + 1) & mask;
+        }
     }
-    return NONE;
+
+    // Sets key u, absent so far, to v.
+    fn put(&mut self, u: u32, v: u32) {
+        self.ks.push(u);
+        self.vs.push(v);
+        let n = self.ks.len();
+        if n < MEMO_SCAN { return; }
+        if n * 2 > self.slots.len() {
+            let mut cap: usize = 64;
+            while cap < 4 * n {
+                cap = cap * 2;
+            }
+            self.slots = col.filled(cap, 0u32);
+            for k in 0..n {
+                self.slot(k);
+            }
+        } else {
+            self.slot(n - 1);
+        }
+    }
+
+    fn slot(&mut self, k: usize) {
+        let mask = self.slots.len() - 1;
+        let mut at = (mix(self.ks.as_slice()[k] as u64) as usize) & mask;
+        while self.slots.as_slice()[at] != 0 {
+            at = (at + 1) & mask;
+        }
+        self.slots.as_mut_slice()[at] = (k + 1) as% u32;
+    }
 }

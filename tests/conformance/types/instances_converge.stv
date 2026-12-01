@@ -1,0 +1,30 @@
+//~ CHECK-ONLY
+// Types whose instances converge are accepted, however a declaration recurs: through a raw
+// pointer, `Option` of one, or a `vec.Vec`, at its own args or at others whose family is finite
+// (`M<T>` reaches `M<Option<u8>>`, which reaches only itself; `Sw` swaps its args back; `Two`
+// branches into two instances that reach only each other; `Wide` branches without recurring).
+import std.vec;
+
+struct Node { next: *const Node, v: u32 }
+
+struct List<T> { head: Option<*const List<T>>, v: T }
+
+struct Tree<T> { kids: vec.Vec<Tree<T>>, v: T }
+
+struct M<T> { m: *const M<Option<u8>>, t: T }
+
+struct Sw<T, U> { s: *const Sw<U, T>, t: T, u: U }
+
+struct Two<T> { a: *const Two<(u8, u16)>, b: *const Two<(u16, u8)>, t: T }
+
+struct Wide<T> { a: Wide2<(T, u8)>, b: Wide2<(T, u16)> }
+
+struct Wide2<T> { a: (T, u8), b: (T, u16) }
+
+fn f(n: &Node, l: &List<u32>, t: &Tree<u8>, m: &M<u32>, s: &Sw<u8, u16>, w: &Two<u32>, x: &Wide<u8>) -> u32 {
+    return n.v + l.v;
+}
+
+fn main() -> i32 {
+    return 0;
+}

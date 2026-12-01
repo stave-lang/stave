@@ -1,5 +1,5 @@
 //! `dispatch fn` arms:
-//! - E0708: an arm feature name no target owns;
+//! - E0708: an arm feature name no target owns ([`arm_names`], with the signatures);
 //! - E0705: an arm target that is not a fn with a body (case `dispatch`: a `dispatch fn`; name
 //!   its arms instead), or whose type is not the dispatch's signature with needs = the
 //!   dispatch's needs plus the arm's features (the `_` arm: plus nothing);
@@ -38,6 +38,37 @@ struct Arm {
     unknown: bool,
 }
 
+/// E0708 for every feature name of a dispatch arm that no target owns. A fact of the written
+/// signature, like the names in `needs`: reported with the signatures, so also past the type
+/// budget, where [`check_dispatches`] does not run.
+pub(crate) fn arm_names(prog: &Program, brackets: &[Brackets]) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for d in &prog.decls {
+        if d.kind != DeclKind::Fn || !d.flags.has(DeclFlags::DISPATCH) || d.node == u32::MAX {
+            continue;
+        }
+        let Some(icx) = brackets.get(d.item.idx()).and_then(|b| ItemCx::new(prog, d.item, b)) else {
+            continue;
+        };
+        for c in icx.kids_vec(d.node) {
+            if icx.kind(c) != Some(NodeKind::DispArm) {
+                continue;
+            }
+            for x in icx.kids_vec(c) {
+                if icx.kind(x) != Some(NodeKind::Feature) {
+                    continue;
+                }
+                let t = icx.a(x);
+                let s = icx.tok_str(t);
+                if FeatureSet::of_name(s).is_none() {
+                    out.extend(mk("E0708", None, &[("name", s)], icx.tok_span(t), &[]));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn check_dispatches(
     prog: &Program,
     sigs: &Sigs,
@@ -54,7 +85,7 @@ pub(crate) fn check_dispatches(
         let Some(icx) = brackets.get(d.item.idx()).and_then(|b| ItemCx::new(prog, d.item, b)) else {
             continue;
         };
-        let arms = arms_of(&icx, d.node, &mut out);
+        let arms = arms_of(&icx, d.node);
         let own = FeatureSet::from_bits(sig.features).unwrap_or_default();
         shadowed(&icx, own, &arms, &mut out);
         if !own.is_owned_by(arch) {
@@ -74,8 +105,9 @@ pub(crate) fn check_dispatches(
     out
 }
 
-/// The arms of dispatch node `n` in order (the `_` arm last); E0708 for unknown feature names.
-fn arms_of(icx: &ItemCx<'_>, n: u32, out: &mut Vec<Diagnostic>) -> Vec<Arm> {
+/// The arms of dispatch node `n` in order (the `_` arm last), each marked if a feature name is
+/// unknown ([`arm_names`] reports it).
+fn arms_of(icx: &ItemCx<'_>, n: u32) -> Vec<Arm> {
     let mut arms = Vec::new();
     for c in icx.kids_vec(n) {
         match icx.kind(c) {
@@ -90,10 +122,7 @@ fn arms_of(icx: &ItemCx<'_>, n: u32, out: &mut Vec<Diagnostic>) -> Vec<Arm> {
                             let s = icx.tok_str(t);
                             match FeatureSet::of_name(s) {
                                 Some(f) => fs = fs.union(f),
-                                None => {
-                                    unknown = true;
-                                    out.extend(mk("E0708", None, &[("name", s)], icx.tok_span(t), &[]));
-                                }
+                                None => unknown = true,
                             }
                         }
                         Some(NodeKind::Name) => name = Some(x),
@@ -250,7 +279,7 @@ pub(crate) fn plan(prog: &Program, tc: &Typeck, icx: &ItemCx<'_>, d: DeclId) -> 
     let arch = prog.target.arch();
     let known = prog.target.baseline().union(own);
     let mut tests = Vec::new();
-    for arm in arms_of(icx, decl.node, &mut Vec::new()) {
+    for arm in arms_of(icx, decl.node) {
         let fs = arm.features.unwrap_or(FeatureSet::EMPTY);
         if !own.union(fs).is_owned_by(arch) {
             continue;
@@ -284,7 +313,7 @@ pub(crate) fn arm_targets(prog: &Program, sigs: &Sigs, icx: &ItemCx<'_>, d: Decl
     };
     let arch = prog.target.arch();
     let mut out = Vec::new();
-    for arm in arms_of(icx, decl.node, &mut Vec::new()) {
+    for arm in arms_of(icx, decl.node) {
         if !own.union(arm.features.unwrap_or(FeatureSet::EMPTY)).is_owned_by(arch) {
             continue;
         }

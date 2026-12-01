@@ -116,8 +116,9 @@ S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E001
 # float, pointer, fn); it reports neither there.
 # Shapes of codes outside S1_CODES that stage1 has (E0208's pattern that leaves fields out; its
 # plain shape, shared with member lookups, is kept where stage1 has the same line, below; E0606's
-# cases `power` and `max`, a slice alignment out of range, not an aligned access).
-S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment '
+# cases `power` and `max`, a slice alignment out of range, not an aligned access; E0902's case
+# `types`, the type budget, decided by the walk over the declarations' types).
+S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment |"code":"E0902".*"message":"type instance limit '
 # Messages of the shapes of those codes that later stages raise.
 LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
 
@@ -304,6 +305,26 @@ undecided() {
     END { print kept + 0, exc + 0 > cnt }' "$1"
 }
 
+# body_dumps K: DIR/K has the dumps of the walks over types (`kinds`, `types`, `mir`) exactly when
+# the root is not past the type budget (E0902 `types`: the run stops after the signatures), and
+# `sigs` when it is under the budget. Past it, `sigs` is written when the budget passed in the
+# declaration walk (the table is whole) and not when it passed in the signatures (cut there):
+# both compilers must agree (`has_sigs`), and a written one is compared.
+has_sigs() {
+  if [ -f "$d/$1/sigs.txt" ]; then echo 1; else echo 0; fi
+}
+
+body_dumps() {
+  if [ "$over" = 0 ] && [ ! -f "$d/$1/sigs.txt" ]; then return 1; fi
+  for f in kinds types mir; do
+    if [ "$over" = 1 ]; then
+      [ ! -f "$d/$1/$f.txt" ] || return 1
+    else
+      [ -f "$d/$1/$f.txt" ] || return 1
+    fi
+  done
+}
+
 if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   mkdir -p "$d"
@@ -318,9 +339,11 @@ if [ "${1:-}" = "--one" ]; then
   dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags
   "$S0" build "$root" "$@" -o "$d/exe" --dump=$dumps --dump-dir "$d/0" >/dev/null 2>&1 || s0=$?
   "$S1" build "$root" "$@" --dump=$dumps --dump-dir "$d/1" >"$d/stage1.err" 2>&1 || s1=$?
+  over=0
+  if grep -q '"code":"E0902".*"message":"type instance limit ' "$d/0/diags.txt" 2>/dev/null; then over=1; fi
   if [ "$s1" -gt 1 ]; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
-  elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || [ ! -f "$d/0/sigs.txt" ] || [ ! -f "$d/0/kinds.txt" ] || [ ! -f "$d/0/types.txt" ] || [ ! -f "$d/0/mir.txt" ] || [ ! -f "$d/0/diags.txt" ]; then
+  elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
   elif [ ! -f "$d/1/strings.txt" ] || [ ! -f "$d/1/names.txt" ] || [ ! -f "$d/1/diags.txt" ] || [ ! -f "$d/1/diags.undecided" ]; then
     echo "FAIL no stage1 dump: $root $* ($(head -c 200 "$d/stage1.err"))"
@@ -334,22 +357,30 @@ if [ "${1:-}" = "--one" ]; then
     echo "DIFF strings $root $* (first: $(cmp "$d/0/strings.txt" "$d/1/strings.txt" 2>&1 | head -1))"
   elif ! cmp -s "$d/0/names.txt" "$d/1/names.txt"; then
     echo "DIFF names $root $* (first: $(cmp "$d/0/names.txt" "$d/1/names.txt" 2>&1 | head -1))"
-  elif [ ! -f "$d/1/sigs.txt" ] || [ ! -f "$d/1/kinds.txt" ]; then
-    echo "FAIL no stage1 sigs or kinds: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
-  elif ! cmp -s "$d/0/sigs.txt" "$d/1/sigs.txt"; then
+  elif ! body_dumps 1; then
+    echo "FAIL stage1 sigs, kinds, types, mir written past the type budget or missing before it: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
+  elif [ "$(has_sigs 0)" != "$(has_sigs 1)" ]; then
+    echo "DIFF sigs written by one compiler only: $root $*"
+  elif [ -f "$d/0/sigs.txt" ] && ! cmp -s "$d/0/sigs.txt" "$d/1/sigs.txt"; then
     echo "DIFF sigs $root $* (first: $(cmp "$d/0/sigs.txt" "$d/1/sigs.txt" 2>&1 | head -1))"
-  elif ! cmp -s "$d/0/kinds.txt" "$d/1/kinds.txt"; then
+  elif [ "$over" = 0 ] && ! cmp -s "$d/0/kinds.txt" "$d/1/kinds.txt"; then
     echo "DIFF kinds $root $* (first: $(cmp "$d/0/kinds.txt" "$d/1/kinds.txt" 2>&1 | head -1))"
-  elif [ ! -f "$d/1/types.txt" ]; then
+  elif [ "$over" = 0 ] && [ ! -f "$d/1/types.txt" ]; then
     echo "FAIL no stage1 types: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
-  elif ! types_keyed "$d"; then
+  elif [ "$over" = 0 ] && ! types_keyed "$d"; then
     echo "DIFF types $root $* (first: $(head -c 300 "$d/types.diff"))"
-  elif [ ! -f "$d/1/mir.txt" ]; then
+  elif [ "$over" = 0 ] && [ ! -f "$d/1/mir.txt" ]; then
     echo "FAIL no stage1 mir: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
-  elif ! mir_keyed "$d"; then
+  elif [ "$over" = 0 ] && ! mir_keyed "$d"; then
     echo "DIFF mir $root $* (first: $(head -c 300 "$d/mir.diff"))"
   else
-    sigs="$(wc -l < "$d/0/sigs.txt") $(wc -l < "$d/0/kinds.txt")"
+    if [ "$over" = 1 ]; then
+      echo "0 0 0" > "$d/types.count"
+      echo "0 0 0 0 0" > "$d/mir.count"
+      sigs="$( [ -f "$d/0/sigs.txt" ] && wc -l < "$d/0/sigs.txt" || echo 0) 0"
+    else
+      sigs="$(wc -l < "$d/0/sigs.txt") $(wc -l < "$d/0/kinds.txt")"
+    fi
     plain='^{"kind":"diagnostic","code":"E0208","severity":"error","message":"no method or field `'
     reserved='^{"kind":"diagnostic","code":"E0208","severity":"error","message":"`[^`]*` is reserved'
     { grep "$plain" "$d/1/diags.txt"; grep "$reserved" "$d/1/diags.txt"; } > "$d/1/diags.plain" || true

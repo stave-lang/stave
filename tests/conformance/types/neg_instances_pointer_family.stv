@@ -1,0 +1,13 @@
+//~ CHECK-ONLY
+// A family reached through pointers counts too: `Y<T>` points at `Y<(T, u8)>` and
+// `Y<(T, u16)>`, two new instances per level, used or not, each with fields of its own. The
+// declaration that created the type past the budget is E0902 case `types`, once; the instances
+// past the depth limit are not reported.
+struct Y<T> { //~ ERROR E0902
+    a: *const Y<(T, u8)>,
+    b: *const Y<(T, u16)>,
+}
+
+fn main() -> i32 {
+    return 0;
+}

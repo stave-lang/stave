@@ -1,0 +1,48 @@
+//~ CHECK-ONLY
+// Generic aliases that branch: the target of `A1` would have 2^39 distinct parts. The alias whose
+// target's substitutions create the type past 1,048,576 is reported (E0902 case `types`, once);
+// every substitution after it gives the error type, so nothing more is built.
+type A1<T> = (A2<(T, u8)>, A2<(T, u16)>);
+type A2<T> = (A3<(T, u8)>, A3<(T, u16)>);
+type A3<T> = (A4<(T, u8)>, A4<(T, u16)>);
+type A4<T> = (A5<(T, u8)>, A5<(T, u16)>);
+type A5<T> = (A6<(T, u8)>, A6<(T, u16)>);
+type A6<T> = (A7<(T, u8)>, A7<(T, u16)>);
+type A7<T> = (A8<(T, u8)>, A8<(T, u16)>);
+type A8<T> = (A9<(T, u8)>, A9<(T, u16)>);
+type A9<T> = (A10<(T, u8)>, A10<(T, u16)>);
+type A10<T> = (A11<(T, u8)>, A11<(T, u16)>);
+type A11<T> = (A12<(T, u8)>, A12<(T, u16)>);
+type A12<T> = (A13<(T, u8)>, A13<(T, u16)>);
+type A13<T> = (A14<(T, u8)>, A14<(T, u16)>);
+type A14<T> = (A15<(T, u8)>, A15<(T, u16)>);
+type A15<T> = (A16<(T, u8)>, A16<(T, u16)>);
+type A16<T> = (A17<(T, u8)>, A17<(T, u16)>);
+type A17<T> = (A18<(T, u8)>, A18<(T, u16)>);
+type A18<T> = (A19<(T, u8)>, A19<(T, u16)>);
+type A19<T> = (A20<(T, u8)>, A20<(T, u16)>);
+type A20<T> = (A21<(T, u8)>, A21<(T, u16)>);
+type A21<T> = (A22<(T, u8)>, A22<(T, u16)>); //~ ERROR E0902
+type A22<T> = (A23<(T, u8)>, A23<(T, u16)>);
+type A23<T> = (A24<(T, u8)>, A24<(T, u16)>);
+type A24<T> = (A25<(T, u8)>, A25<(T, u16)>);
+type A25<T> = (A26<(T, u8)>, A26<(T, u16)>);
+type A26<T> = (A27<(T, u8)>, A27<(T, u16)>);
+type A27<T> = (A28<(T, u8)>, A28<(T, u16)>);
+type A28<T> = (A29<(T, u8)>, A29<(T, u16)>);
+type A29<T> = (A30<(T, u8)>, A30<(T, u16)>);
+type A30<T> = (A31<(T, u8)>, A31<(T, u16)>);
+type A31<T> = (A32<(T, u8)>, A32<(T, u16)>);
+type A32<T> = (A33<(T, u8)>, A33<(T, u16)>);
+type A33<T> = (A34<(T, u8)>, A34<(T, u16)>);
+type A34<T> = (A35<(T, u8)>, A35<(T, u16)>);
+type A35<T> = (A36<(T, u8)>, A36<(T, u16)>);
+type A36<T> = (A37<(T, u8)>, A37<(T, u16)>);
+type A37<T> = (A38<(T, u8)>, A38<(T, u16)>);
+type A38<T> = (A39<(T, u8)>, A39<(T, u16)>);
+type A39<T> = (A40<(T, u8)>, A40<(T, u16)>);
+type A40<T> = T;
+
+fn main() -> i32 {
+    return 0;
+}

@@ -1,0 +1,31 @@
+//~ CHECK-ONLY
+// Past the type budget in the signatures, the E0902 is the only diagnostic of signature building:
+// a layout read by `size_of` in a signature after the budget passed (no layout, E0911, from a cut
+// table) is not reported.
+struct aaxS { //~ ERROR E0902
+    a: (A1<u8>, A1<u16>, A1<u32>),
+}
+fn aax(x: [u8; size_of::<aaxS>()]) -> u8 {
+    return 0;
+}
+type A1<T> = (A2<(T, u8)>, A2<(T, u16)>);
+type A2<T> = (A3<(T, u8)>, A3<(T, u16)>);
+type A3<T> = (A4<(T, u8)>, A4<(T, u16)>);
+type A4<T> = (A5<(T, u8)>, A5<(T, u16)>);
+type A5<T> = (A6<(T, u8)>, A6<(T, u16)>);
+type A6<T> = (A7<(T, u8)>, A7<(T, u16)>);
+type A7<T> = (A8<(T, u8)>, A8<(T, u16)>);
+type A8<T> = (A9<(T, u8)>, A9<(T, u16)>);
+type A9<T> = (A10<(T, u8)>, A10<(T, u16)>);
+type A10<T> = (A11<(T, u8)>, A11<(T, u16)>);
+type A11<T> = (A12<(T, u8)>, A12<(T, u16)>);
+type A12<T> = (A13<(T, u8)>, A13<(T, u16)>);
+type A13<T> = (A14<(T, u8)>, A14<(T, u16)>);
+type A14<T> = (A15<(T, u8)>, A15<(T, u16)>);
+type A15<T> = (A16<(T, u8)>, A16<(T, u16)>);
+type A16<T> = (A17<(T, u8)>, A17<(T, u16)>);
+type A17<T> = T;
+type zzy = (A1<i8>, A1<i16>, A1<i32>);
+fn main() -> i32 {
+    return 0;
+}

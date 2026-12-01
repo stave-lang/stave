@@ -1,0 +1,25 @@
+//~ CHECK-ONLY
+// Past the type budget (E0902 case `types`) the E0902 is the only diagnostic of signature
+// building: an unknown feature name in a dispatch arm, reported with the signatures under the
+// budget, is not reported here.
+struct Y<T> { //~ ERROR E0902
+    a: *const Y<(T, u8)>,
+    b: *const Y<(T, u16)>,
+}
+
+fn fa() -> u32 {
+    return 1;
+}
+
+fn fb() -> u32 {
+    return 2;
+}
+
+dispatch fn pick() -> u32 {
+    nosuchfeature => fa,
+    _ => fb,
+}
+
+fn main() -> i32 {
+    return 0;
+}

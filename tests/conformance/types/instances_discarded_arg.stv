@@ -1,0 +1,32 @@
+//~ CHECK-ONLY
+// A type argument for an alias param the target does not hold is checked, not built: `K<A1<u64>>`
+// creates nothing, however many types `A1<u64>` would create (the three here would take the
+// program past the type budget of 1,048,576; the alias targets alone stay under it).
+type A1<T> = (A2<(T, u8)>, A2<(T, u16)>);
+type A2<T> = (A3<(T, u8)>, A3<(T, u16)>);
+type A3<T> = (A4<(T, u8)>, A4<(T, u16)>);
+type A4<T> = (A5<(T, u8)>, A5<(T, u16)>);
+type A5<T> = (A6<(T, u8)>, A6<(T, u16)>);
+type A6<T> = (A7<(T, u8)>, A7<(T, u16)>);
+type A7<T> = (A8<(T, u8)>, A8<(T, u16)>);
+type A8<T> = (A9<(T, u8)>, A9<(T, u16)>);
+type A9<T> = (A10<(T, u8)>, A10<(T, u16)>);
+type A10<T> = (A11<(T, u8)>, A11<(T, u16)>);
+type A11<T> = (A12<(T, u8)>, A12<(T, u16)>);
+type A12<T> = (A13<(T, u8)>, A13<(T, u16)>);
+type A13<T> = (A14<(T, u8)>, A14<(T, u16)>);
+type A14<T> = (A15<(T, u8)>, A15<(T, u16)>);
+type A15<T> = (A16<(T, u8)>, A16<(T, u16)>);
+type A16<T> = (A17<(T, u8)>, A17<(T, u16)>);
+type A17<T> = (A18<(T, u8)>, A18<(T, u16)>);
+type A18<T> = T;
+type K<T> = u8;
+type Z = (K<A1<u64>>, K<A1<i64>>, K<A1<u32>>);
+
+fn f(z: Z) -> u8 {
+    return z.0;
+}
+
+fn main() -> i32 {
+    return 0;
+}

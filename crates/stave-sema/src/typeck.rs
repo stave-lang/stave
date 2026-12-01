@@ -380,6 +380,13 @@ pub struct Typeck {
     pub error_type: TypeId,
     /// Internal errors of the checker (const evaluation): the compilation stops with the first.
     pub internal: Vec<String>,
+    /// The declarations reach more types than the budget (E0902 case `types`,
+    /// [`crate::typedepth::decl_phase`]): the check stopped after the signatures (no impl
+    /// checks, no bodies, no call graph), and no walk over types may run on this program.
+    pub over_budget: bool,
+    /// The budget passed while the signatures were built: the signature table is cut where the
+    /// count passed (else it passed in the declaration walk, after every signature was built).
+    pub over_in_signatures: bool,
 }
 
 impl Typeck {
@@ -514,11 +521,28 @@ fn check_in_pool(prog: &Program) -> Typeck {
     let mut sb = SigBuilder::new(prog, &brackets);
     sb.build_all();
     let mut internal = std::mem::take(&mut sb.internal);
+    let (created, over_at) = sb.take_created();
+    let over_in_signatures = over_at.is_some();
     let (mut tys, sigs_table, mut diags) = sb.finish();
-    diags.extend(crate::traits::check_impls(prog, &sigs_table, &mut tys, &brackets));
-    diags.extend(crate::builtins::check_intrinsics(prog, &sigs_table, &tys, &brackets));
-    diags.extend(crate::ffi::check(prog, &sigs_table, &tys));
-    diags.extend(crate::dispatch::check_dispatches(prog, &sigs_table, &mut tys, &brackets));
+    diags.extend(crate::dispatch::arm_names(prog, &brackets));
+    // The declarations are measured once, here, before any other walk over the types they
+    // reach; the type budget is decided with them: past it nothing after the signatures runs.
+    let (decl_diags, decl_state) = crate::typedepth::decl_phase(prog, &sigs_table, &tys, created, over_at);
+    let over_budget = decl_state.is_none();
+    if over_budget {
+        // Past the budget the signatures were cut where the count passed, a point that depends
+        // on the order they are built in: none of their diagnostics stays, only the E0902 (the
+        // diagnostics of reading, parsing, and name resolution are the program's, not these).
+        diags = decl_diags;
+    } else {
+        diags.extend(decl_diags);
+    }
+    if !over_budget {
+        diags.extend(crate::traits::check_impls(prog, &sigs_table, &mut tys, &brackets));
+        diags.extend(crate::builtins::check_intrinsics(prog, &sigs_table, &tys, &brackets));
+        diags.extend(crate::ffi::check(prog, &sigs_table, &tys));
+        diags.extend(crate::dispatch::check_dispatches(prog, &sigs_table, &mut tys, &brackets));
+    }
     let t_sigs = t0.elapsed();
 
     // Bodies.
@@ -546,6 +570,9 @@ fn check_in_pool(prog: &Program) -> Typeck {
             _ => continue,
         };
         jobs.push(Job { decl, item: d.item, node: d.node, kind });
+    }
+    if over_budget {
+        jobs.clear();
     }
     sigs_table.queries.arm(tys.len());
     let w = World { prog, sigs: &sigs_table };
@@ -592,6 +619,28 @@ fn check_in_pool(prog: &Program) -> Typeck {
     remap_sigs(&mut sigs_table, &map_sig);
     // the table was renumbered: answers about the old ids are gone
     sigs_table.queries.arm(tys.len());
+    if over_budget {
+        return Typeck {
+            types: tys,
+            sigs: sigs_table,
+            bodies,
+            instances: Vec::new(),
+            call_graph: CallGraph { truncated: true, ..CallGraph::default() },
+            inst_features: rustc_hash::FxHashMap::default(),
+            glue_features: rustc_hash::FxHashMap::default(),
+            diagnostics: stave_diag::canonical_order(diags, &prog.source_map),
+            timings: TypeckTimings {
+                sigs: t_sigs,
+                bodies: t_bodies,
+                canon: t2.elapsed(),
+                graph: Duration::ZERO,
+            },
+            error_type: err,
+            internal,
+            over_budget,
+            over_in_signatures,
+        };
+    }
     diags.extend(data_total(prog, &sigs_table, &tys));
     let gated = crate::inherit::gate_bodies(prog, &sigs_table, &tys, &bodies, &brackets);
     diags.extend(gated.diagnostics);
@@ -626,7 +675,18 @@ fn check_in_pool(prog: &Program) -> Typeck {
         let generic = what.map_or_else(|| "drop glue".to_string(), |d| prog.decl_path(d));
         diags.extend(mk("E0902", Some("graph"), &[("generic", &generic)], span, &[]));
     }
-    diags.extend(crate::typedepth::check(prog, &sigs_table, &tys, &bodies, &call_graph, &brackets));
+    if let Some(decl) = decl_state {
+        diags.extend(crate::typedepth::check(
+            prog,
+            &sigs_table,
+            &tys,
+            &bodies,
+            &call_graph,
+            &brackets,
+            decl,
+            &remap,
+        ));
+    }
     if !call_graph.truncated {
         diags.extend(instance_sizes(prog, &sigs_table, &tys, &bodies, &call_graph));
     }
@@ -654,6 +714,8 @@ fn check_in_pool(prog: &Program) -> Typeck {
         timings: TypeckTimings { sigs: t_sigs, bodies: t_bodies, canon: t_canon, graph: t_graph },
         error_type: err,
         internal,
+        over_budget,
+        over_in_signatures,
     }
 }
 
@@ -3224,5 +3286,8 @@ impl Interner for Ck<'_> {
 
     fn fixed_ty(&self, f: TypeId) -> TypeId {
         self.tys.fixed_ty(f)
+    }
+    fn stored(&self, t: TypeId) -> Option<crate::types::Stored> {
+        self.tys.stored(t)
     }
 }

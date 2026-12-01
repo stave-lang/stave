@@ -35,6 +35,14 @@
 //! exists) is E0005 where the walk met it. So a type that only
 //! reaches a cycle (a struct with a field of it) is not reported itself, nor is any type on or
 //! above a cycle too deep (E0005): it has no depth, and its cycle has its report.
+//!
+//! **The type budget** (E0902 case `types`). The declarations are measured once, right after the
+//! signatures ([`decl_phase`]); the bodies and instances are measured after the bodies, the walk
+//! going on from that state ([`check`]). The types substitutions create (the result at each
+//! component that holds a parameter: [`crate::types::Created`]) are counted as each is created,
+//! the signatures' alias substitutions first, then the declaration phase's field substitutions;
+//! past [`MAX_DECL_TYPES`] the program is rejected at the declaration that created the type past
+//! it, and nothing after the signatures runs.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use stave_diag::{Diagnostic, Span};
@@ -46,11 +54,15 @@ use crate::ids::DeclId;
 use crate::itemcx::{Brackets, ItemCx};
 use crate::sigs::{DeclSig, Sigs};
 use crate::typeck::TypedBody;
-use crate::types::{ConstArg, GArg, Interner, Overlay, TypeId, TypeKind, TypeTable};
+use crate::types::{ConstArg, Created, GArg, Interner, Overlay, TypeId, TypeKind, TypeTable};
 
 /// The deepest type nesting a program may use (module docs), shared by every recursion over
 /// type structure in the checker, lowering, layout, and the IR.
 pub const MAX_TYPE_DEPTH: u32 = stave_ir::types::MAX_TYPE_DEPTH as u32;
+
+/// The most distinct types the declarations of a program may reach (E0902 case `types`,
+/// [`decl_phase`]).
+pub const MAX_DECL_TYPES: u32 = 1 << 20;
 
 struct Walk<'a, 'g> {
     cx: Overlay<'g>,
@@ -86,6 +98,12 @@ struct Walk<'a, 'g> {
     components: Vec<(Vec<TypeId>, Option<Span>)>,
     /// The place being measured (a declaration, a body node, a call site).
     site: Option<Span>,
+    /// In the declaration phase ([`decl_phase`]): the types created so far, the signatures'
+    /// alias substitutions and the fields substituted here ([`crate::types::Created`]).
+    created: Option<Created>,
+    /// A field substitution passed the type budget: every measure since ends without parts and
+    /// [`Walk::check`] stops.
+    over: bool,
 }
 
 /// One type of [`Walk::depth`] whose parts are being measured.
@@ -134,6 +152,8 @@ impl<'a, 'g> Walk<'a, 'g> {
             next_index: 0,
             components: Vec::new(),
             site: None,
+            created: None,
+            over: false,
         }
     }
 
@@ -200,9 +220,20 @@ impl<'a, 'g> Walk<'a, 'g> {
                 let fields: Vec<TypeId> =
                     adt.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty)).collect();
                 let mut out = Vec::with_capacity(fields.len());
+                // the arguments' heights are their term heights, measured once per type
+                let heights: Vec<Option<u32>> = args
+                    .iter()
+                    .map(|a| match a {
+                        GArg::Type(x) => Some(self.term(*x).0),
+                        GArg::Const(_) => None,
+                    })
+                    .collect();
                 for f in fields {
-                    if crate::types::subst_height(&self.cx, f, &args) > MAX_TYPE_DEPTH {
+                    if crate::types::subst_height_of(&self.cx, f, &heights) > MAX_TYPE_DEPTH {
                         self.tall_part = true;
+                    } else if let Some(c) = self.created.as_mut() {
+                        out.push(crate::types::subst_counted(&mut self.cx, f, &args, c));
+                        self.over |= c.over;
                     } else {
                         out.push(self.cx.subst(f, &args, None));
                     }
@@ -268,6 +299,10 @@ impl<'a, 'g> Walk<'a, 'g> {
         }
         if !self.active.insert(t) {
             self.met_cycle = true;
+            return Ok(k);
+        }
+        if self.over {
+            self.active.remove(&t);
             return Ok(k);
         }
         let outer_met = std::mem::take(&mut self.met_cycle);
@@ -354,6 +389,10 @@ impl<'a, 'g> Walk<'a, 'g> {
         let before = self.causes.len();
         self.queue.push(t);
         while let Some(u) = self.queue.pop() {
+            if self.over {
+                self.queue.clear();
+                break;
+            }
             if !self.seen.insert(u) {
                 continue;
             }
@@ -595,21 +634,11 @@ fn holds_itself(prog: &Program, sigs: &Sigs, w: &mut Walk<'_, '_>) -> Vec<Diagno
     out
 }
 
-/// E0005 case `type` and E0423 diagnostics (module docs). `bodies` sorted by decl.
-pub(crate) fn check(
-    prog: &Program,
-    sigs: &Sigs,
-    table: &TypeTable,
-    bodies: &[TypedBody],
-    graph: &CallGraph,
-    brackets: &[Brackets],
-) -> Vec<Diagnostic> {
-    let mut w = Walk::new(graph.types(table), sigs);
-    let mut out = Vec::new();
-    let mut report = |at: Span| out.extend(mk("E0005", Some("type"), &[], at, &[]));
-
-    // Declarations, in source order; one report per declaration. The type of each struct and
-    // enum declaration (its params as args) is its first root.
+/// The roots of the declarations, sorted by span: per declaration of an item that parsed, a
+/// fn's params and return, a struct's or enum's own type (its params as args, used or not) and
+/// field types, an alias target, an impl self type, a const's or static's type; each with its
+/// declaration.
+fn decl_roots(prog: &Program, sigs: &Sigs, cx: &mut Overlay<'_>) -> Vec<(Span, u32, TypeId)> {
     let mut roots: Vec<(Span, u32, TypeId)> = Vec::new();
     for (k, d) in prog.decls.iter().enumerate() {
         if !prog.item(d.item).is_some_and(|it| it.ok) {
@@ -626,14 +655,10 @@ pub(crate) fn check(
                 let args: Box<[GArg]> = (0..a.generics.len() as u32)
                     .zip(&a.generics)
                     .map(|(i, g)| {
-                        if g.is_const {
-                            GArg::Const(ConstArg::Param(i))
-                        } else {
-                            GArg::Type(w.cx.mk_param(i))
-                        }
+                        if g.is_const { GArg::Const(ConstArg::Param(i)) } else { GArg::Type(cx.mk_param(i)) }
                     })
                     .collect();
-                let own = w.cx.intern(TypeKind::Adt { def: DeclId(k), args });
+                let own = cx.intern(TypeKind::Adt { def: DeclId(k), args });
                 roots.push((d.name_span, k, own));
                 roots.extend(a.variants.iter().flat_map(|v| v.fields.iter().map(|f| (f.span, k, f.ty))));
             }
@@ -644,13 +669,113 @@ pub(crate) fn check(
         }
     }
     roots.sort();
+    roots
+}
+
+/// The walk's state after the declaration phase, for the phases after the bodies: ids of the
+/// signature table (renumbered by [`TypeTable::canonicalize`] later) and of the phase's own
+/// types (`local`, by index).
+pub(crate) struct DeclState {
+    local: Vec<TypeKind>,
+    depth: FxHashMap<TypeId, u32>,
+    seen: FxHashSet<TypeId>,
+    causes: FxHashSet<TypeId>,
+    cyclic: FxHashSet<TypeId>,
+    components: Vec<(Vec<TypeId>, Option<Span>)>,
+    next_index: u32,
+}
+
+/// The declaration phase of the walk, run once, right after the signatures (module docs): the
+/// roots of [`decl_roots`] in source order, E0005 case `type` once per declaration. It counts
+/// the type budget on: the types its field substitutions create, on top of `created`, the types
+/// the signatures' alias substitutions created. Past [`MAX_DECL_TYPES`] (or already past at
+/// `over_at`) the one diagnostic is E0902 case `types` at the declaration whose root (or
+/// signature) created the type past it, and the walk stops; nothing after the signatures runs.
+/// The count after a declaration is the size of a union of what it and those before create,
+/// whatever order a walk takes inside one.
+pub(crate) fn decl_phase(
+    prog: &Program,
+    sigs: &Sigs,
+    table: &TypeTable,
+    created: Created,
+    over_at: Option<DeclId>,
+) -> (Vec<Diagnostic>, Option<DeclState>) {
+    let over = |k: DeclId| -> Vec<Diagnostic> {
+        let generic = prog.decl_path(k);
+        prog.decl(k)
+            .and_then(|d| mk("E0902", Some("types"), &[("generic", &generic)], d.name_span, &[]))
+            .into_iter()
+            .collect()
+    };
+    if let Some(k) = over_at {
+        return (over(k), None);
+    }
+    let mut w = Walk::new(Overlay::new(table), sigs);
+    w.created = Some(created);
+    let mut out = Vec::new();
+    let roots = decl_roots(prog, sigs, &mut w.cx);
     let mut reported: FxHashSet<u32> = FxHashSet::default();
     for (at, k, t) in roots {
-        if !t.is_none() && !reported.contains(&k) && w.check(t, at) {
-            reported.insert(k);
-            report(at);
+        if t.is_none() {
+            continue;
+        }
+        let cause = w.check(t, at);
+        if w.over {
+            return (over(DeclId(k)), None);
+        }
+        if cause && reported.insert(k) {
+            out.extend(mk("E0005", Some("type"), &[], at, &[]));
         }
     }
+    let Walk { cx, depth, seen, causes, cyclic, components, next_index, .. } = w;
+    let state = DeclState { local: cx.local, depth, seen, causes, cyclic, components, next_index };
+    (out, Some(state))
+}
+
+/// E0005 case `type` and E0423 diagnostics (module docs). `bodies` sorted by decl.
+///
+/// The declarations were measured before the bodies ([`decl_phase`]): the walk goes on from
+/// `decl`, its ids taken through `remap` (the canonical renumbering) and its own types interned
+/// again here, so no type is measured twice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check(
+    prog: &Program,
+    sigs: &Sigs,
+    table: &TypeTable,
+    bodies: &[TypedBody],
+    graph: &CallGraph,
+    brackets: &[Brackets],
+    decl: DeclState,
+    remap: &[TypeId],
+) -> Vec<Diagnostic> {
+    let mut w = Walk::new(graph.types(table), sigs);
+    let err = w.cx.error_ty();
+    let mut local: Vec<TypeId> = Vec::with_capacity(decl.local.len());
+    let tr = |local: &[TypeId], t: TypeId| -> TypeId {
+        if t.is_none() {
+            t
+        } else if t.is_local() {
+            local.get(t.idx()).copied().unwrap_or(err)
+        } else {
+            remap.get(t.idx()).copied().unwrap_or(err)
+        }
+    };
+    for k in &decl.local {
+        let g = k.map(|c| tr(&local, c));
+        local.push(w.cx.intern(g));
+    }
+    w.depth = decl.depth.into_iter().map(|(t, d)| (tr(&local, t), d)).collect();
+    w.seen = decl.seen.into_iter().map(|t| tr(&local, t)).collect();
+    w.causes = decl.causes.into_iter().map(|t| tr(&local, t)).collect();
+    w.cyclic = decl.cyclic.into_iter().map(|t| tr(&local, t)).collect();
+    w.components = decl
+        .components
+        .into_iter()
+        .map(|(ms, site)| (ms.into_iter().map(|t| tr(&local, t)).collect(), site))
+        .collect();
+    w.next_index = decl.next_index;
+    let mut out = Vec::new();
+    let mut report = |at: Span| out.extend(mk("E0005", Some("type"), &[], at, &[]));
 
     // Bodies, generic ones with their parameters as leaves; one report per body.
     let body_types = |b: &TypedBody| -> Vec<(TypeId, u32)> {
