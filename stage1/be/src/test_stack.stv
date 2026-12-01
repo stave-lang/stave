@@ -125,6 +125,13 @@ test fn call_beside_a_spawn() {
     expect(&t, &["8 0 1", "40 0 1"], &["fns 2 nodes 2", "members 0", "slots 0", "main 64 -", "threads 1", "thread f1 40 - starts g1", "alt 0", "signal 0", "table 0 4160 1", "row f1 4136", "rtable 0"]);
 }
 
+// A thread that starts a thread: main spawns t1, t1 spawns t2. t2 is live through t1's spawn
+// edge, so it gets a row too.
+test fn thread_started_by_a_thread() {
+    let t = ["main @0", "node 0", "node 1", "node 2", "edge 0 1 spawn", "edge 1 2 spawn", "nodes @0 0", "nodes @1 1", "nodes @2 2", "fn @0 main.main() {", "b0():", "  ret", "}", "fn @1 main.t1() {", "b0():", "  ret", "}", "fn @2 main.t2() {", "b0():", "  ret", "}"];
+    expect(&t, &["8 0 1", "40 0 1", "56 0 1"], &["fns 3 nodes 3", "members 0", "slots 0", "main 24 -", "threads 2", "thread f1 40 - starts g1", "thread f2 56 - starts g2", "alt 0", "signal 0", "table 0 4120 2", "row f1 4136", "row f2 4152", "rtable 0"]);
+}
+
 // Two fns with no call-graph node (drop glue) that call each other: their own nodes and the
 // edges of the direct calls the call graph lacks close a cycle with no `rec fn`, named by its fn.
 test fn cycle_of_own_nodes() {
@@ -177,6 +184,27 @@ test fn fn_values() {
     // a call of an import runs C code
     let t4 = values_text("  br b1(@2, @3)", "b1(%0: t2, %1: t3):", "  call () @4", &["fn @4 main.puts() symbol \"puts\""]);
     expect_text(t4.as_slice(), &u5, &["fns 5 nodes 2", "members 0", "slots 0", "main !foreign:g0 -", "threads 0", "alt 0", "signal 0", "table 0 0 0", "rtable 0"]);
+}
+
+// A closure body (no call-graph node, a trailing environment param) made a value is reached by a
+// call through a fn type with its params but the environment: main 16 + clo 48 + the stub.
+test fn fn_value_with_environment() {
+    let t = ["type t0 tuple", "type t1 fntype -> t0", "type t2 int u size", "type t3 fntype t2 -> t0", "main @0", "node 0", "node 1", "edge 0 1 indirect", "nodes @0 0", "nodes @1 1", "fn @0 main.main() {", "b0():", "  br b1(@1, @2)", "b1(%0: t1, %1: t3):", "  call.ind () %0", "  ret", "}", "fn @1 main.helper() {", "b0():", "  ret", "}", "fn @2 main.clo(t2) {", "b0(%0: t2):", "  ret", "}"];
+    expect(&t, &["16 0 1", "8 0 1", "48 0 1"], &["fns 3 nodes 2", "members 0", "slots 0", "main 80 -", "threads 0", "alt 0", "signal 0", "table 0 4176 0", "rtable 0"]);
+}
+
+// Two fns stand for one node (instances of one fn): the node weighs the larger frame, whichever
+// fn comes last.
+test fn node_of_two_fns() {
+    let t = ["main @0", "node 0", "node 1", "edge 0 1 call", "nodes @0 0", "nodes @1 1", "nodes @2 1", "fn @0 main.main() {", "b0():", "  ret", "}", "fn @1 main.a() {", "b0():", "  ret", "}", "fn @2 main.b() {", "b0():", "  ret", "}"];
+    expect(&t, &["8 0 1", "40 0 1", "24 0 1"], &["fns 3 nodes 2", "members 0", "slots 0", "main 64 -", "threads 0", "alt 0", "signal 0", "table 0 4160 0", "rtable 0"]);
+}
+
+// A fn with no call-graph node (drop glue) that calls an import runs C code: its own node has no
+// bound, named by the fn.
+test fn import_called_from_an_own_node() {
+    let t = ["main @0", "node 0", "nodes @0 0", "fn @0 main.main() {", "b0():", "  call () @1", "  ret", "}", "fn @1 main.glue() {", "b0():", "  call () @2", "  ret", "}", "fn @2 main.puts() symbol \"puts\""];
+    expect(&t, &["8 0 1", "24 0 1", "0 0 0"], &["fns 3 nodes 1", "members 0", "slots 0", "main !foreign:f1 -", "threads 0", "alt 0", "signal 0", "table 0 0 0", "rtable 0"]);
 }
 
 // A node with a fn-value call and no `indirect` edge of the call graph is unresolved.
