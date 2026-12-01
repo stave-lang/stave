@@ -467,6 +467,9 @@ pub struct Traits {
     s_sub: vec.Vec<u32>,
     s_stack: vec.Vec<u32>,
     s_bargs: vec.Vec<u32>,
+    // whether the last `applies` refused the impl by the `view` rule alone so far (a param
+    // without `view` matched a type that is a view)
+    pub view_refused: bool,
 }
 
 pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned) -> Traits {
@@ -515,6 +518,7 @@ pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileL
         s_sub: vec.Vec::<u32>.new(),
         s_stack: vec.Vec::<u32>.new(),
         s_bargs: vec.Vec::<u32>.new(),
+        view_refused: false,
     };
 }
 
@@ -611,6 +615,12 @@ impl Pkgs {
         let k = caller as usize * n + p as usize;
         if self.direct.as_slice()[k] { return true; }
         return (p == self.std_pkg || p == owner) && self.sees.as_slice()[k];
+    }
+
+    // Whether package caller sees package p (itself, or a dependency at any depth).
+    pub fn sees_pkg(&self, caller: u32, p: u32) -> bool {
+        if !self.has(caller) || !self.has(p) { return false; }
+        return self.sees.as_slice()[caller as usize * self.n + p as usize];
     }
 
     // Whether p is a package of the build. Every module belongs to one, so a checked body or an
@@ -734,7 +744,7 @@ fn match_const(pk: u32, px: u32, py: u32, xk: u32, xx: u32, xy: u32, bk: &mut ve
 }
 
 // Generic argument words xs with the params replaced by `args` (3 words each), into out.
-fn subst_args(tab: &mut types.Table, xs: &[u32], args: &[u32], out: &mut vec.Vec<u32>) {
+pub fn subst_args(tab: &mut types.Table, xs: &[u32], args: &[u32], out: &mut vec.Vec<u32>) {
     let mut k: usize = 0;
     while k + 2 < xs.len() {
         if xs[k] == types.GA_TYPE {
@@ -805,6 +815,7 @@ impl Traits {
 
     fn applies_in(&mut self, tab: &mut types.Table, sg: &sigs.Sigs, i: u32, t: u32, ms: &mut vec.Vec<u32>, args: &mut vec.Vec<u32>, stack: &mut vec.Vec<u32>, bargs: &mut vec.Vec<u32>) -> bool {
         args.clear();
+        self.view_refused = false;
         let st = sg.cx.ty.as_slice()[i as usize];
         if !real(st) { return false; }
         let lo = sg.cx.gens.lo.as_slice()[i as usize] as usize;
@@ -826,7 +837,10 @@ impl Traits {
         for k in 0..hi - lo {
             if args.as_slice()[3 * k] != types.GA_TYPE { continue; }
             let a = args.as_slice()[3 * k + 1];
-            if real(a) && !sg.cx.gens.is_view.as_slice()[lo + k] && self.view_in(tab, a) { return false; }
+            if real(a) && !sg.cx.gens.is_view.as_slice()[lo + k] && self.view_in(tab, a) {
+                self.view_refused = true;
+                return false;
+            }
         }
         for k in 0..hi - lo {
             if args.as_slice()[3 * k] != types.GA_TYPE { continue; }
@@ -1341,6 +1355,15 @@ impl Traits {
         let ok = self.applies(tab, sg, i, t, ms, args);
         self.cur_env = 0;
         return ok;
+    }
+
+    // Whether type t is or holds a view in environment e (a param with the `view` flag counts).
+    pub fn holds_view(&mut self, tab: &types.Table, e: u32, t: u32) -> bool {
+        self.comp.ensure(tab, self.adt_view.as_slice());
+        self.cur_env = e;
+        let v = self.view_in(tab, t);
+        self.cur_env = 0;
+        return v;
     }
 
     // A query in environment e: the goal "t implements tr with args" (answered by `decided` and

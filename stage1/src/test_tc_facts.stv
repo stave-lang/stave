@@ -192,17 +192,19 @@ const SILENT: &str = "fn ends(c: bool) -> u32 {\n    if c {\n        return 1;\n
 
 const AMBIGUOUS_STEP: &str = "trait K1 {\n    fn k(self) -> u32;\n}\ntrait K2 {\n    fn k(self) -> u32;\n}\nimpl K1 for u32 {\n    fn k(self) -> u32 { return 1; }\n}\nimpl K2 for u32 {\n    fn k(self) -> u32 { return 2; }\n}\nfn one(x: u32) -> u32 {\n    return match x { u32.k => 0, _ => 1 };\n}\nfn two(x: u32) -> u32 {\n    return match x { u32.nope => 0, _ => 1 };\n}\nfn main() {}\n";
 
-// A pattern step two traits supply is stage0's E0908, which this stage does not report (nor for a
-// call): no report here, and the body's error state is unknown; a name no impl has is E0208.
+// A pattern step two traits supply is E0908 (the lookup an expression's step makes), a name no
+// impl has E0208: both are the checker's, and each body has an error it knows of.
 test fn pattern_step_two_traits_supply() {
     let (o, sg, tc) = check(AMBIGUOUS_STEP);
     let mut d = diag.Diags.new();
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 208, "only the absent name is reported");
+    debug.assert(d.len() == 2 && d.code.as_slice()[0] == 908 && d.code.as_slice()[1] == 208, "the ambiguous step, then the absent name");
     let one = item(&o, "one") as usize;
     let two = item(&o, "two") as usize;
-    debug.assert(tc.fx.body.as_slice()[one] & tc_facts.B_ERROR_UNK != 0, "an ambiguous step: error state unknown");
-    debug.assert(tc.fx.body.as_slice()[two] & tc_facts.B_ERROR_UNK == 0, "an absent name is the checker's");
+    let b1 = tc.fx.body.as_slice()[one];
+    let b2 = tc.fx.body.as_slice()[two];
+    debug.assert(b1 & tc_facts.B_ERROR != 0 && b1 & tc_facts.B_ERROR_UNK == 0, "an ambiguous step: an error the checker reports");
+    debug.assert(b2 & tc_facts.B_ERROR != 0 && b2 & tc_facts.B_ERROR_UNK == 0, "an absent name is the checker's");
 }
 
 // Bodies where stage0 may report a code the checker does not: flagged, the others not.
