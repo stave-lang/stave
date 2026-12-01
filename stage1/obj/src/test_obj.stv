@@ -251,6 +251,39 @@ test fn the_link_refuses_what_the_text_may_hold() {
     }
 }
 
+// The writable segment's file offset is aligned to at most a page; an object aligned beyond the
+// page moves only its address. Values as stage0 writes them for this text.
+test fn a_data_alignment_above_the_page_moves_only_the_address() {
+    let src = text(21, "data \"z\" 1 65536\nhex 01");
+    match objin.read(src.as_slice()) {
+        Result.Ok(img) => {
+            match elf.link(&img) {
+                Result.Ok(b) => {
+                    let e = b.as_slice();
+                    // the third program header: p_offset, p_vaddr, p_filesz
+                    debug.assert(rd64(e, 184) == 0x1_1000 && rd64(e, 192) == 0x41_2000 && rd64(e, 208) == 0xe001, "the RW segment");
+                }
+                Result.Err(_) => { debug.assert(false, "the image links"); }
+            }
+        }
+        Result.Err(_) => { debug.assert(false, "the text is read"); }
+    }
+}
+
+// With no `file` line, a row may name file 0 (the line table's entry is `cu_name`).
+test fn a_row_names_file_0_when_there_is_no_file() {
+    let src = text(13, "");
+    match objin.read(src.as_slice()) {
+        Result.Ok(img) => {
+            match elf.link(&img) {
+                Result.Ok(_) => {}
+                Result.Err(_) => { debug.assert(false, "the image links"); }
+            }
+        }
+        Result.Err(_) => { debug.assert(false, "the text is read"); }
+    }
+}
+
 test fn the_start_stub_and_the_tables() {
     let mut img = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
     let main = img.declare(mem.str_bytes("app.main"));

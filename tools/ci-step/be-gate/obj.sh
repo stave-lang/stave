@@ -4,9 +4,9 @@
 #     image just before its link, written by the ignored stave-driver test `objin_dump`);
 #   - `betool link T.objin -o T.s1.elf`: equal to T.elf (`cmp`);
 #   - `betool objin T.objin` (the text read and printed back): equal to T.objin.
-# A text `ir build` refuses (exit 1: no `main`, or the input; 2: not implemented) is counted apart
-# by its exit code, and betool does not run on it. Any other exit of `ir build`, and every
-# difference, fails the gate.
+# A text `ir build` refuses (exit 1: no `main`; 2: not implemented) is counted apart by its exit
+# code, and betool does not run on it. Any other exit of `ir build`, an exit 1 for another reason,
+# fewer than 507 texts compared for a target and mode, and every difference fail the gate.
 obj_dir="$OUT/obj"
 mkdir -p "$obj_dir"
 : > "$obj_dir/texts.txt"
@@ -68,7 +68,14 @@ for obj_t in $TARGETS; do
             fail=1
           fi
           ;;
-        1) obj_r1=$((obj_r1 + 1)) ;;
+        1)
+          obj_r1=$((obj_r1 + 1))
+          # the only input refusal a corpus text may meet: a link refusal here would hide a text
+          if ! grep -q 'has no `main` line' "$obj_b.build.err" 2>/dev/null; then
+            echo "stage1-be-gate: obj: stage0 \`ir build\` refused $obj_f: $(head -c 300 "$obj_b.build.err" 2>/dev/null | tr '\n' ' ')"
+            fail=1
+          fi
+          ;;
         2) obj_r2=$((obj_r2 + 1)) ;;
         *)
           echo "stage1-be-gate: obj: stage0 \`ir build\` exit $obj_s on $obj_f: $(head -c 300 "$obj_b.build.err" 2>/dev/null | tr '\n' ' ')"
@@ -77,6 +84,11 @@ for obj_t in $TARGETS; do
       esac
     done
     echo "stage1-be-gate: obj: $obj_t ${obj_m%%:*}: $obj_n compared, $obj_eq equal, $obj_rt texts read back equal; \`ir build\` refused $obj_r1 (exit 1), $obj_r2 (exit 2)"
+    # The corpus only grows: fewer texts compared is a lost corpus or a stage0 regression, not a pass.
+    if [ "$obj_n" -lt 507 ]; then
+      echo "stage1-be-gate: obj: $obj_t ${obj_m%%:*}: $obj_n compared, the floor is 507"
+      fail=1
+    fi
     obj_all=$((obj_all + obj_n))
     obj_all_eq=$((obj_all_eq + obj_eq))
   done
