@@ -9,12 +9,12 @@
 // the caller's `rbp` are copied below the aligned boundary and the entry frame address is kept
 // at `[rbp - 8]`.
 import abi;
-import analysis;
 import asm;
 import cg;
 import inst;
 import lay;
 import regs;
+import be.inplace;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
@@ -183,7 +183,7 @@ fn compile_fn(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Faul
     // baseline has `avx` it is legacy SSE (no 256-bit value is live between instructions), and
     // in a fn that adds `avx` to the baseline it is VEX like the rest of the fn's float code.
     g.a.set_vex_scalars(g.fx.avx && ((cx.baseline >> (asm.F_AVX as u64)) & 1) == 0);
-    let mut in_place = analysis.in_place_loads(m, f);
+    let mut in_place = inplace.in_place_loads(m, fi);
     for v in 0..nv {
         if in_place[v] == cg.NONE { continue; }
         // a load that normalizes masks writes its own copy, never the slot
