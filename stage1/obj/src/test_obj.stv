@@ -1,1 +1,306 @@
-// Tests of the object writer.
+// Tests of the object writer: relocation arithmetic, LEB128, the link input text (its round trip
+// and every refusal, at its line), and the ELF of a small image.
+import dwarf;
+import elf;
+import image;
+import objin;
+import reloc;
+import stub;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn rd64(b: &[u8], at: usize) -> u64 {
+    return (reloc.rd32(b, at) as u64) | ((reloc.rd32(b, at + 4) as u64) << 32);
+}
+
+test fn pc32_fields_and_their_limits() {
+    let mut b = [0xe8u8, 0, 0, 0, 0];
+    debug.assert(reloc.apply(image.R_X86_PC32, &mut b, 1, 0x1001, 0x2000, -4) == reloc.OK, "in range");
+    debug.assert(reloc.rd32(&b, 1) == 0x2000 - 4 - 0x1001, "S + A - P");
+    debug.assert(reloc.apply(image.R_X86_PC32, &mut b, 1, 0, 0x100_0000_0000, 0) == reloc.FAIL_OVERFLOW, "too far");
+    debug.assert(reloc.apply(image.R_X86_PC32, &mut b, 2, 0, 0, 0) == reloc.FAIL_BOUNDS, "past the end");
+    debug.assert(reloc.apply(image.R_X86_PC32, &mut b, 1, 0x2000, 0x1000, -0x7fff_ffff_ffff_ffff) == reloc.FAIL_OVERFLOW, "a huge addend");
+    let mut c = [0u8; 8];
+    debug.assert(reloc.apply(image.R_ABS64, &mut c, 0, 0, 0x40_1000, -0x1000) == reloc.OK && rd64(&c, 0) == 0x40_0000, "S + A");
+    debug.assert(reloc.apply(image.R_ABS64, &mut c, 0, 0, 0x10, -0x11) == reloc.FAIL_OVERFLOW, "below 0");
+}
+
+test fn aarch64_fields() {
+    let mut b = [0u8; 4];
+    reloc.wr32(&mut b, 0, 0x9400_0000);
+    debug.assert(reloc.apply(image.R_A64_BRANCH26, &mut b, 0, 0x1000, 0x0ff8, 0) == reloc.OK && reloc.rd32(&b, 0) == 0x97ff_fffe, "bl back 8");
+    reloc.wr32(&mut b, 0, 0x9000_0000);
+    debug.assert(reloc.apply(image.R_A64_ADR_PAGE21, &mut b, 0, 0x40_1234, 0x40_4000, 0) == reloc.OK && reloc.rd32(&b, 0) == (0x9000_0000 | (3u32 << 29)), "adrp 3 pages");
+    reloc.wr32(&mut b, 0, 0xf940_0000);
+    debug.assert(reloc.apply(image.R_A64_LDST_LO12 + 3, &mut b, 0, 0, 0x40_0018, 0) == reloc.OK && reloc.rd32(&b, 0) == (0xf940_0000 | (3u32 << 10)), "ldr x scaled");
+    debug.assert(reloc.apply(image.R_A64_LDST_LO12 + 3, &mut b, 0, 0, 0x40_0014, 0) == reloc.FAIL_OVERFLOW, "misaligned");
+    debug.assert(reloc.apply(image.R_A64_BRANCH26, &mut b, 0, 0, 0x800_0000, 0) == reloc.FAIL_OVERFLOW, "beyond 128 MiB");
+    debug.assert(reloc.fits(image.R_ABS64, image.M_AARCH64) && !reloc.fits(image.R_X86_PC32, image.M_AARCH64) && !reloc.fits(image.R_A64_ADD_LO12, image.M_X86_64), "machines");
+    debug.assert(reloc.kind_of(mem.str_bytes("a64_ldst_lo12_4")) == image.R_A64_LDST_LO12 + 4 && reloc.kind_of(mem.str_bytes("a64_ldst_lo12_5")) == image.N_RELOC_KINDS, "names");
+}
+
+test fn leb128() {
+    let mut v = vec.Vec::<u8>.new();
+    dwarf.uleb(&mut v, 624485);
+    debug.assert(v.as_slice().eq(&[0xe5u8, 0x8e, 0x26]), "uleb");
+    v.clear();
+    dwarf.sleb(&mut v, -123456);
+    debug.assert(v.as_slice().eq(&[0xc0u8, 0xbb, 0x78]), "sleb");
+    v.clear();
+    dwarf.sleb(&mut v, 63);
+    dwarf.sleb(&mut v, 64);
+    dwarf.sleb(&mut v, -64);
+    dwarf.sleb(&mut v, -65);
+    debug.assert(v.as_slice().eq(&[0x3fu8, 0xc0, 0x00, 0x40, 0xbf, 0x7f]), "sleb edges");
+}
+
+fn base() -> [&str; 27] {
+    return [
+        "objin 1",
+        "machine x86_64",
+        "base_addr 4194304",
+        "page_size 4096",
+        "func_align 16",
+        "slack 32 25",
+        "jump_table 1",
+        "text_reserve 65536",
+        "debug_info 1",
+        "symtab 1",
+        "cu_name \"main.stv\"",
+        "comp_dir \".\"",
+        "file \"src\" \"a\\\"b\\x01.stv\"",
+        "func \"app.main\" 16",
+        "hex 554889e5e8000000005dc3cccccccccc",
+        "reloc 5 x86_pc32 \"t\" -4",
+        "row 4 0 7 3",
+        "row 0 0 6 1",
+        "rodata \"t\" 8 8",
+        "hex 0102030405060708",
+        "bss \"z\" 16 8",
+        "func \"_start\" 16",
+        "hex 31ed4889e74883e4f0e8000000000f0b",
+        "reloc 10 x86_pc32 \"app.main\" -4",
+        "entry \"_start\"",
+        "end",
+        "",
+    ];
+}
+
+// The base text with line `at` (from 1) replaced by `with` (a `\n` in it splits lines; "" drops it).
+fn text(at: usize, with: &str) -> vec.Vec<u8> {
+    let lines = base();
+    let mut v = vec.Vec::<u8>.new();
+    for i in 0..lines.len() - 1 {
+        if i + 1 == at {
+            let w = mem.str_bytes(with);
+            if w.len() > 0 {
+                v.extend_from_slice(w);
+                v.push(10);
+            }
+        } else {
+            v.extend_from_slice(mem.str_bytes(lines[i]));
+            v.push(10);
+        }
+    }
+    return v;
+}
+
+// The text is refused at line `line`.
+fn refused(src: &[u8], line: u32, what: &str) {
+    match objin.read(src) {
+        Result.Ok(_) => { debug.assert(false, what); }
+        Result.Err(f) => { debug.assert(f.line == line, what); }
+    }
+}
+
+test fn the_text_reads_back_to_itself() {
+    let src = text(0, "");
+    match objin.read(src.as_slice()) {
+        Result.Ok(img) => {
+            debug.assert(img.len() == 4 && img.files() == 1, "4 symbols, 1 file");
+            debug.assert(img.file_name(0).eq(&[97u8, 34, 98, 1, 46, 115, 116, 118]), "escapes decoded");
+            debug.assert(img.lookup(mem.str_bytes("t")) == 1 && img.entry == 3, "ids in text order");
+            debug.assert(img.reloc_sym(0) == 1 && img.reloc_addend(0) == -4, "a target declared later");
+            let out = objin.write(&img);
+            debug.assert(out.as_slice().eq(src.as_slice()), "the one spelling");
+        }
+        Result.Err(_) => { debug.assert(false, "the base text is read"); }
+    }
+}
+
+test fn every_malformed_record_is_refused_at_its_line() {
+    let empty = vec.Vec::<u8>.new();
+    refused(empty.as_slice(), 1, "an empty text");
+    let mut no_nl = text(0, "");
+    no_nl.truncate(no_nl.len() - 1);
+    refused(no_nl.as_slice(), 26, "no final newline");
+    refused(text(1, "objin 2").as_slice(), 1, "version");
+    refused(text(2, "machine arm").as_slice(), 2, "machine");
+    refused(text(2, "").as_slice(), 2, "an option missing");
+    refused(text(5, "func_align 016").as_slice(), 5, "a leading zero");
+    refused(text(5, "func_align +16").as_slice(), 5, "a plus");
+    refused(text(5, "func_align 4294967296").as_slice(), 5, "u32 range");
+    refused(text(3, "base_addr 18446744073709551616").as_slice(), 3, "u64 range");
+    refused(text(5, "func_align 16 ").as_slice(), 5, "a trailing space");
+    refused(text(6, "slack 32  25").as_slice(), 6, "two spaces");
+    refused(text(6, "slack\t32 25").as_slice(), 6, "a tab");
+    refused(text(6, "slack 32 25\r").as_slice(), 6, "a carriage return");
+    refused(text(6, "slack 32").as_slice(), 6, "a field missing");
+    refused(text(7, "jump_table 2").as_slice(), 7, "a flag");
+    refused(text(7, "jump_table 1 1").as_slice(), 7, "a field too many");
+    refused(text(11, "cu_name main.stv").as_slice(), 11, "an unquoted string");
+    refused(text(11, "cu_name \"main.stv").as_slice(), 11, "an unterminated string");
+    refused(text(11, "cu_name \"ma\\qin\"").as_slice(), 11, "an unknown escape");
+    refused(text(11, "cu_name \"m\\x61in\"").as_slice(), 11, "an escape with a shorter form");
+    refused(text(11, "cu_name \"m\\x0ain\"").as_slice(), 11, "`\\x0a` for `\\n`");
+    refused(text(11, "cu_name \"m\\x0Ein\"").as_slice(), 11, "uppercase escape");
+    refused(text(11, "cu_name \"main\"x").as_slice(), 11, "bytes after a string");
+    refused(text(13, "file \"src\"").as_slice(), 13, "a file field missing");
+    refused(text(14, "file \"src\" \"a\\\"b\\x01.stv\"\nfunc \"app.main\" 16").as_slice(), 14, "a repeated file");
+    refused(text(15, "hex 554889E5e8000000005dc3cccccccccc").as_slice(), 15, "uppercase hex");
+    refused(text(15, "hex 554889e5e8000000005dc3ccccccccc").as_slice(), 15, "odd hex");
+    refused(text(15, "hex 554889e5e8000000005dc3cccccc\nhex cccc").as_slice(), 15, "a short hex line before the last");
+    refused(text(15, "hex 554889e5e8000000005dc3cccccccccccc").as_slice(), 15, "more bytes than LEN");
+    refused(text(15, "hex 554889e5e8000000005dc3cccccc").as_slice(), 15, "fewer bytes than LEN");
+    refused(text(14, "func \"app.main\" 16\nrodata \"x\" 0 1").as_slice(), 15, "a symbol before the bytes of the last");
+    refused(text(14, "func \"app.main\" 16\nreloc 5 x86_pc32 \"t\" -4").as_slice(), 15, "a reloc before the bytes");
+    refused(text(16, "reloc 5 x86_pc33 \"t\" -4").as_slice(), 16, "an unknown kind");
+    refused(text(16, "reloc 5 a64_ldst_lo12_5 \"t\" -4").as_slice(), 16, "a shift past 4");
+    refused(text(16, "reloc 5 x86_pc32 \"nope\" -4").as_slice(), 16, "a target that names no symbol");
+    refused(text(16, "reloc 5 x86_pc32 \"t\" -0").as_slice(), 16, "minus zero");
+    refused(text(16, "reloc 5 x86_pc32 \"t\" -9223372036854775809").as_slice(), 16, "i64 range");
+    refused(text(16, "reloc 5 x86_pc32 \"t\" 4 9").as_slice(), 16, "an extra field");
+    refused(text(18, "row 0 0 6 1\nreloc 5 x86_pc32 \"t\" -4").as_slice(), 19, "a reloc after the rows");
+    refused(text(20, "hex 0102030405060708\nrow 0 0 6 1").as_slice(), 21, "a row in data");
+    refused(text(19, "rodata \"t\" 8 3").as_slice(), 19, "an alignment of 3");
+    refused(text(21, "bss \"z\" 16 0").as_slice(), 21, "an alignment of 0");
+    refused(text(21, "bss \"t\" 16 8").as_slice(), 21, "a repeated name");
+    refused(text(21, "bss \"z\" 16 8\nfile \"x\" \"y\"").as_slice(), 22, "a file after a symbol");
+    refused(text(21, "undef \"u\" 1").as_slice(), 21, "undef takes no size");
+    refused(text(21, "bss \"z\" 16 8\nhex 00").as_slice(), 22, "hex in bss");
+    refused(text(25, "entry \"nope\"").as_slice(), 25, "an entry that names nothing");
+    refused(text(25, "entry \"_start\"\nbss \"y\" 8 8").as_slice(), 26, "a symbol after the entry");
+    refused(text(25, "").as_slice(), 25, "end before entry");
+    refused(text(26, "end\nend").as_slice(), 27, "a line after end");
+    refused(text(26, "").as_slice(), 25, "no end");
+    refused(text(26, "ends").as_slice(), 26, "an unknown record");
+    refused(text(26, "end x").as_slice(), 26, "end takes nothing");
+    refused(text(14, "funky \"app.main\" 16").as_slice(), 14, "an unknown symbol kind");
+}
+
+test fn entry_and_slack_none_are_spelled_none() {
+    let a = text(6, "slack none");
+    let b = text(25, "entry none");
+    match objin.read(a.as_slice()) {
+        Result.Ok(img) => { debug.assert(!img.opts.slack && objin.write(&img).as_slice().eq(a.as_slice()), "slack none"); }
+        Result.Err(_) => { debug.assert(false, "slack none is read"); }
+    }
+    match objin.read(b.as_slice()) {
+        Result.Ok(img) => {
+            debug.assert(img.entry == image.NONE && objin.write(&img).as_slice().eq(b.as_slice()), "entry none");
+            match elf.link(&img) {
+                Result.Ok(_) => { debug.assert(false, "the link needs an entry"); }
+                Result.Err(_) => {}
+            }
+        }
+        Result.Err(_) => { debug.assert(false, "entry none is read"); }
+    }
+}
+
+test fn a_small_image_links() {
+    let src = text(0, "");
+    let img = match objin.read(src.as_slice()) {
+        Result.Ok(x) => x,
+        Result.Err(_) => image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64)),
+    };
+    debug.assert(img.machine == image.M_X86_64, "read");
+    match elf.link(&img) {
+        Result.Ok(b) => {
+            let e = b.as_slice();
+            debug.assert(e[0] == 0x7f && e[1] == 69 && e[4] == 2 && e[16] == 2 && e[18] == 62, "ELF64 ET_EXEC x86-64");
+            // headers 288 bytes, .rodata 8 at 288, .text at file 304 and 0x401130: jump table (2
+            // stubs), app.main at 0x401140, _start at 0x401170 (slots of 48 bytes)
+            debug.assert(rd64(e, 24) == 0x40_1170, "the entry is _start's slot");
+            debug.assert(e[304] == 0xe9 && reloc.rd32(e, 305) == 0xb && e[309] == 0xcc, "stub 0 jumps to app.main");
+            debug.assert(reloc.rd32(e, 368 + 10) == 0xffff_ffb2, "_start calls app.main's stub");
+            debug.assert(reloc.rd32(e, 320 + 5) == (0x40_0120u32 -% 4 -% 0x40_1145), "app.main reaches t");
+            debug.assert(e[288] == 1 && e[295] == 8, "the rodata bytes");
+        }
+        Result.Err(_) => { debug.assert(false, "the image links"); }
+    }
+}
+
+test fn the_link_refuses_what_the_text_may_hold() {
+    let undef = text(21, "undef \"z\"");
+    let wrong = text(16, "reloc 5 a64_add_lo12 \"t\" 0");
+    let out = text(16, "reloc 14 x86_pc32 \"t\" -4");
+    let row = text(17, "row 16 0 7 3");
+    let file = text(17, "row 4 1 7 3");
+    let srcs = [undef, wrong, out, row, file];
+    for i in 0..srcs.len() {
+        match objin.read(srcs[i].as_slice()) {
+            Result.Ok(img) => {
+                match elf.link(&img) {
+                    Result.Ok(_) => { debug.assert(false, "the link refuses"); }
+                    Result.Err(_) => {}
+                }
+            }
+            Result.Err(_) => { debug.assert(false, "the text is read"); }
+        }
+    }
+}
+
+// The writable segment's file offset is aligned to at most a page; an object aligned beyond the
+// page moves only its address. Values as stage0 writes them for this text.
+test fn a_data_alignment_above_the_page_moves_only_the_address() {
+    let src = text(21, "data \"z\" 1 65536\nhex 01");
+    match objin.read(src.as_slice()) {
+        Result.Ok(img) => {
+            match elf.link(&img) {
+                Result.Ok(b) => {
+                    let e = b.as_slice();
+                    // the third program header: p_offset, p_vaddr, p_filesz
+                    debug.assert(rd64(e, 184) == 0x1_1000 && rd64(e, 192) == 0x41_2000 && rd64(e, 208) == 0xe001, "the RW segment");
+                }
+                Result.Err(_) => { debug.assert(false, "the image links"); }
+            }
+        }
+        Result.Err(_) => { debug.assert(false, "the text is read"); }
+    }
+}
+
+// With no `file` line, a row may name file 0 (the line table's entry is `cu_name`).
+test fn a_row_names_file_0_when_there_is_no_file() {
+    let src = text(13, "");
+    match objin.read(src.as_slice()) {
+        Result.Ok(img) => {
+            match elf.link(&img) {
+                Result.Ok(_) => {}
+                Result.Err(_) => { debug.assert(false, "the image links"); }
+            }
+        }
+        Result.Err(_) => { debug.assert(false, "the text is read"); }
+    }
+}
+
+test fn the_start_stub_and_the_tables() {
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
+    let main = img.declare(mem.str_bytes("app.main"));
+    debug.assert(stub.add_start(&mut img, main) == image.DEF_OK, "defined");
+    let s = img.lookup(mem.str_bytes(stub.START));
+    debug.assert(img.entry == s && img.size(s as usize) == 20 && reloc.rd32(img.body(s as usize), 12) == 0x9400_0000, "bl entry");
+    let (lo, hi) = img.relocs(s as usize);
+    debug.assert(hi == lo + 1 && img.reloc_kind(lo) == image.R_A64_BRANCH26 && img.reloc_off(lo) == 12 && img.reloc_sym(lo) == main, "its relocation");
+    debug.assert(stub.add_start(&mut img, main) == image.DEF_TWICE, "once");
+    let t = img.declare(mem.str_bytes(stub.STACK_TABLE));
+    let funcs = [main, s];
+    let sizes = [4096u64, 0];
+    debug.assert(stub.define_stack_table(&mut img, t, 7, 9, &funcs, &sizes) == image.DEF_OK, "stack table");
+    debug.assert(img.size(t as usize) == 56 && rd64(img.body(t as usize), 16) == 2 && rd64(img.body(t as usize), 32) == 4096, "rows");
+    let (tl, th) = img.relocs(t as usize);
+    debug.assert(th == tl + 2 && img.reloc_off(tl + 1) == 40 && img.reloc_sym(tl + 1) == s, "abs64 per row");
+    let r = img.declare(mem.str_bytes(stub.RESERVE_TABLE));
+    let none = [0u64; 0];
+    debug.assert(stub.define_reserve_table(&mut img, r, &none) == image.DEF_OK && img.size(r as usize) == 8, "never empty");
+}

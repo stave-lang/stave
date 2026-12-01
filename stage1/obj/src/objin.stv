@@ -1,1 +1,664 @@
-// The text form of an image (names, code bytes, relocations by target name): its reader and writer.
+// The link input text (contracts/obj-input.md): its reader, which builds an image or refuses the
+// text at its first fault with the line, and its writer, which prints an image in the one spelling
+// the reader takes.
+//
+// The reader runs twice over the lines: the first pass declares the name of every symbol record,
+// in text order, so a relocation or the entry may name a symbol of a later line; the second reads
+// every record and defines the symbols. Untrusted input: every loop is bounded by the input.
+import image;
+import reloc;
+import ir.bytes;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = image.NONE;
+
+// The option records, in order, after `objin 1`.
+const HEADER: &str = "objin machine base_addr page_size func_align slack jump_table text_reserve debug_info symtab cu_name comp_dir";
+const N_HEADER: u32 = 12;
+
+// Within a symbol: which records may come next.
+const IN_HEX: u8 = 0;
+const IN_RELOCS: u8 = 1;
+const IN_ROWS: u8 = 2;
+
+// A refused text: the line (from 1) and the message.
+pub struct Fault {
+    pub line: u32,
+    pub msg: vec.Vec<u8>,
+}
+
+// The reader's cursor: the current line is src[lo..end], its next field starts at `at`.
+view struct Rd {
+    src: &[u8],
+    lo: usize,
+    at: usize,
+    end: usize,
+    line: u32,
+    msg: vec.Vec<u8>,
+}
+
+// The byte of two lowercase hex digits.
+fn hex_byte(hi: u8, lo: u8) -> u8 {
+    let h = if hi <= 57 then hi - 48 else hi - 87;
+    let l = if lo <= 57 then lo - 48 else lo - 87;
+    return (h << 4) | l;
+}
+
+impl Rd {
+    // Records the first fault; always false.
+    fn fail(&mut self, m: &str) -> bool {
+        if self.msg.len() == 0 { bytes.push_str(&mut self.msg, m); }
+        return false;
+    }
+
+    // Starts line src[lo..end]: every byte printable ASCII. Moves `at` past the keyword.
+    fn start(&mut self, lo: usize, end: usize) -> bool {
+        self.lo = lo;
+        self.end = end;
+        self.line = self.line +| 1;
+        for i in lo..end {
+            let c = self.src[i];
+            if c < 32 || c > 126 {
+                self.msg.clear();
+                bytes.push_str(&mut self.msg, "byte 0x");
+                bytes.push_hex(&mut self.msg, c as u64, 2);
+                bytes.push_str(&mut self.msg, " in a line (tab, carriage return, or another byte outside printable ASCII)");
+                return false;
+            }
+        }
+        let mut k = lo;
+        while k < end && self.src[k] != 32 {
+            k = k + 1;
+        }
+        self.at = k;
+        return true;
+    }
+
+    fn keyword(&self) -> &[u8] from copy self {
+        let mut k = self.lo;
+        while k < self.end && self.src[k] != 32 {
+            k = k + 1;
+        }
+        return &self.src[self.lo..k];
+    }
+
+    // The bounds of the next field (a quoted string with its quotes).
+    fn field(&mut self) -> (bool, usize, usize) {
+        if self.at >= self.end { return (self.fail("a field is missing"), 0, 0); }
+        let a = self.at + 1;
+        if a >= self.end { return (self.fail("a trailing space"), 0, 0); }
+        if self.src[a] == 32 { return (self.fail("two spaces between fields"), 0, 0); }
+        let mut b = a;
+        if self.src[a] == 34 {
+            b = a + 1;
+            loop {
+                if b >= self.end { return (self.fail("a string without its closing quote"), 0, 0); }
+                let c = self.src[b];
+                if c == 34 { break; }
+                b = b + (if c == 92 then 2 else 1);
+            }
+            b = b + 1;
+            if b < self.end && self.src[b] != 32 { return (self.fail("a string followed by more than a space"), 0, 0); }
+        } else {
+            while b < self.end && self.src[b] != 32 {
+                b = b + 1;
+            }
+        }
+        self.at = b;
+        return (true, a, b);
+    }
+
+    // The line has no field left.
+    fn done(&mut self) -> bool {
+        if self.at < self.end { return self.fail("a field too many"); }
+        return true;
+    }
+
+    // The next field is the word w.
+    fn word_is(&mut self, w: &str) -> (bool, bool) {
+        let (ok, a, b) = self.field();
+        if !ok { return (false, false); }
+        return (true, self.src[a..b].eq(mem.str_bytes(w)));
+    }
+
+    // A decimal number at most max: `0` or digits without a leading zero.
+    fn num(&mut self, max: u64) -> (bool, u64) {
+        let (ok, a, b) = self.field();
+        if !ok { return (false, 0); }
+        return self.digits(a, b, max);
+    }
+
+    fn digits(&mut self, a: usize, b: usize, max: u64) -> (bool, u64) {
+        let d = &self.src[a..b];
+        if d.len() == 0 || (d.len() > 1 && d[0] == 48) { return (self.fail("a number is not plain decimal (no sign, no leading zero)"), 0); }
+        let mut v: u64 = 0;
+        for i in 0..d.len() {
+            let c = d[i];
+            if c < 48 || c > 57 { return (self.fail("a number is not plain decimal (no sign, no leading zero)"), 0); }
+            let x = (c - 48) as u64;
+            if v > max / 10 || (v == max / 10 && x > max % 10) { return (self.fail("a number out of the field's range"), 0); }
+            v = v * 10 + x;
+        }
+        return (true, v);
+    }
+
+    // A decimal i64: a `-` only before a nonzero number.
+    fn signed(&mut self) -> (bool, i64) {
+        let (ok, a, b) = self.field();
+        if !ok { return (false, 0); }
+        if self.src[a] != 45 {
+            let (ok2, v) = self.digits(a, b, 0x7fff_ffff_ffff_ffff);
+            return (ok2, v as% i64);
+        }
+        let (ok3, m) = self.digits(a + 1, b, 0x8000_0000_0000_0000);
+        if !ok3 { return (false, 0); }
+        if m == 0 { return (self.fail("`-0`"), 0); }
+        return (true, (0u64 -% m) as% i64);
+    }
+
+    fn flag(&mut self) -> (bool, bool) {
+        let (ok, v) = self.num(1);
+        return (ok, v == 1);
+    }
+
+    // A quoted string, its bytes appended to out.
+    fn string(&mut self, out: &mut vec.Vec<u8>) -> bool {
+        let (ok, a, b) = self.field();
+        if !ok { return false; }
+        if self.src[a] != 34 { return self.fail("a string field without quotes"); }
+        let mut i = a + 1;
+        while i < b - 1 {
+            let c = self.src[i];
+            if c != 92 {
+                out.push(c);
+                i = i + 1;
+                continue;
+            }
+            let e = self.src[i + 1];
+            if e == 92 || e == 34 {
+                out.push(e);
+                i = i + 2;
+            } else if e == 110 {
+                out.push(10);
+                i = i + 2;
+            } else if e == 116 {
+                out.push(9);
+                i = i + 2;
+            } else if e == 120 {
+                if i + 3 >= b - 1 || !bytes.is_lower_hex(self.src[i + 2]) || !bytes.is_lower_hex(self.src[i + 3]) { return self.fail("`\\x` takes two lowercase hex digits"); }
+                let x = hex_byte(self.src[i + 2], self.src[i + 3]);
+                if (x >= 32 && x <= 126) || x == 10 || x == 9 { return self.fail("an escape `\\xHH` of a byte with a shorter form"); }
+                out.push(x);
+                i = i + 4;
+            } else {
+                return self.fail("an unknown escape (the escapes are `\\\\ \\\" \\n \\t \\xHH`)");
+            }
+        }
+        return true;
+    }
+
+    // A field of lowercase hex, two digits per byte, appended to out; the byte count.
+    fn hex(&mut self, out: &mut vec.Vec<u8>) -> (bool, u64) {
+        let (ok, a, b) = self.field();
+        if !ok { return (false, 0); }
+        if (b - a) % 2 != 0 { return (self.fail("hex with an odd number of digits"), 0); }
+        let mut i = a;
+        while i < b {
+            if !bytes.is_lower_hex(self.src[i]) || !bytes.is_lower_hex(self.src[i + 1]) { return (self.fail("hex digits are 0-9 and a-f"), 0); }
+            out.push(hex_byte(self.src[i], self.src[i + 1]));
+            i = i + 2;
+        }
+        return (true, ((b - a) / 2) as u64);
+    }
+}
+
+fn kw(k: &[u8], w: &str) -> bool {
+    return k.eq(mem.str_bytes(w));
+}
+
+// The symbol kind a record keyword opens, or NONE-like 255.
+fn sym_kind(k: &[u8]) -> u8 {
+    if kw(k, "undef") { return image.S_UNDEF; }
+    if kw(k, "func") { return image.S_FUNC; }
+    if kw(k, "rodata") { return image.S_RODATA; }
+    if kw(k, "data") { return image.S_DATA; }
+    if kw(k, "bss") { return image.S_BSS; }
+    return 255;
+}
+
+// The i-th word of HEADER.
+fn header_word(i: u32) -> &[u8] {
+    return reloc.nth_word(mem.str_bytes(HEADER), i as usize);
+}
+
+// The end of the line starting at lo (its `\n`), or src.len() when it has none.
+fn line_end(src: &[u8], lo: usize) -> usize {
+    let mut k = lo;
+    while k < src.len() && src[k] != 10 {
+        k = k + 1;
+    }
+    return k;
+}
+
+fn refuse(rd: &Rd) -> Result<image.Image, Fault> {
+    let mut m = vec.Vec::<u8>.new();
+    m.extend_from_slice(rd.msg.as_slice());
+    let f = Fault.{ line: rd.line, msg: m };
+    return Result.Err(f);
+}
+
+// Reads the link input text src.
+pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    let mut rd = Rd.{ src: src, lo: 0, at: 0, end: 0, line: 0, msg: vec.Vec::<u8>.new() };
+    // pass 1: the names of the symbol records, in order
+    let mut lo: usize = 0;
+    while lo < src.len() {
+        let end = line_end(src, lo);
+        if rd.start(lo, end) && sym_kind(rd.keyword()) != 255 {
+            let mut name = vec.Vec::<u8>.new();
+            if rd.string(&mut name) { let _ = img.declare(name.as_slice()); }
+        }
+        lo = end + 1;
+    }
+    rd.msg.clear();
+    rd.line = 0;
+
+    // pass 2
+    if src.len() == 0 {
+        rd.line = 1;
+        let _ = rd.fail("an empty text (the first line is `objin 1`)");
+        return refuse(&rd);
+    }
+    let mut want: u32 = 0;
+    let mut nsym: u32 = 0;
+    let mut cur: u32 = NONE;
+    let mut ck: u8 = image.S_UNDEF;
+    let mut stage: u8 = IN_ROWS;
+    let mut need: u64 = 0;
+    let mut alignment: u32 = 0;
+    let mut buf = vec.Vec::<u8>.new();
+    let mut entry_seen = false;
+    let mut ended = false;
+    lo = 0;
+    while lo < src.len() {
+        let end = line_end(src, lo);
+        if !rd.start(lo, end) { return refuse(&rd); }
+        if end == src.len() {
+            let _ = rd.fail("the last line has no `\\n`");
+            return refuse(&rd);
+        }
+        if ended {
+            let _ = rd.fail("a line after `end`");
+            return refuse(&rd);
+        }
+        lo = end + 1;
+        let mut k = vec.Vec::<u8>.new();
+        k.extend_from_slice(rd.keyword());
+        let ks = k.as_slice();
+        if want < N_HEADER {
+            if !ks.eq(header_word(want)) {
+                let _ = rd.fail("an option record missing or out of order (the header is `objin 1`, `machine`, `base_addr`, `page_size`, `func_align`, `slack`, `jump_table`, `text_reserve`, `debug_info`, `symtab`, `cu_name`, `comp_dir`)");
+                return refuse(&rd);
+            }
+            if !header(&mut rd, &mut img, want) { return refuse(&rd); }
+            want = want + 1;
+            continue;
+        }
+        if kw(ks, "hex") {
+            if cur == NONE || ck == image.S_UNDEF || ck == image.S_BSS || need == 0 {
+                let _ = rd.fail("a `hex` line where the symbol's bytes are complete, or outside a function or data symbol");
+                return refuse(&rd);
+            }
+            let (ok, got) = rd.hex(&mut buf);
+            if !ok || !rd.done() { return refuse(&rd); }
+            let full: u64 = if need < 64 then need else 64;
+            if got != full {
+                let _ = rd.fail("a `hex` line holds 64 bytes, the symbol's last one the rest");
+                return refuse(&rd);
+            }
+            need = need - got;
+            if need == 0 && !define(&mut rd, &mut img, cur, ck, buf.as_slice(), alignment) { return refuse(&rd); }
+            continue;
+        }
+        if kw(ks, "reloc") {
+            if cur == NONE || (ck != image.S_FUNC && ck != image.S_RODATA && ck != image.S_DATA) || need != 0 || stage == IN_ROWS {
+                let _ = rd.fail("a `reloc` line outside a function or data symbol, before its bytes are complete, or after its rows");
+                return refuse(&rd);
+            }
+            stage = IN_RELOCS;
+            let (ok1, off) = rd.num(0xffff_ffff);
+            if !ok1 { return refuse(&rd); }
+            let (ok2, ka, kb) = rd.field();
+            if !ok2 { return refuse(&rd); }
+            let kind = reloc.kind_of(&src[ka..kb]);
+            if kind == image.N_RELOC_KINDS {
+                let _ = rd.fail("an unknown relocation kind");
+                return refuse(&rd);
+            }
+            let mut tn = vec.Vec::<u8>.new();
+            if !rd.string(&mut tn) { return refuse(&rd); }
+            let (ok3, addend) = rd.signed();
+            if !ok3 || !rd.done() { return refuse(&rd); }
+            let t = img.lookup(tn.as_slice());
+            if t == NONE {
+                let _ = rd.fail("a relocation target that names no symbol of the text");
+                return refuse(&rd);
+            }
+            let _ = img.add_reloc(off as% u32, kind, t, addend);
+            continue;
+        }
+        if kw(ks, "row") {
+            if cur == NONE || ck != image.S_FUNC || need != 0 {
+                let _ = rd.fail("a `row` line outside a function, or before its bytes are complete");
+                return refuse(&rd);
+            }
+            stage = IN_ROWS;
+            let (o1, off) = rd.num(0xffff_ffff);
+            if !o1 { return refuse(&rd); }
+            let (o2, file) = rd.num(0xffff_ffff);
+            if !o2 { return refuse(&rd); }
+            let (o3, line) = rd.num(0xffff_ffff);
+            if !o3 { return refuse(&rd); }
+            let (o4, column) = rd.num(0xffff_ffff);
+            if !o4 || !rd.done() { return refuse(&rd); }
+            let _ = img.add_row(off as% u32, file as% u32, line as% u32, column as% u32);
+            continue;
+        }
+        // every other record closes the symbol before it
+        if need != 0 {
+            let _ = rd.fail("the symbol before this line has fewer bytes than its length");
+            return refuse(&rd);
+        }
+        cur = NONE;
+        let sk = sym_kind(ks);
+        if sk != 255 {
+            if entry_seen {
+                let _ = rd.fail("a symbol after `entry`");
+                return refuse(&rd);
+            }
+            let mut name = vec.Vec::<u8>.new();
+            if !rd.string(&mut name) { return refuse(&rd); }
+            let id = img.lookup(name.as_slice());
+            if id != nsym {
+                let _ = rd.fail("a symbol name repeated");
+                return refuse(&rd);
+            }
+            nsym = nsym + 1;
+            ck = sk;
+            cur = id;
+            stage = IN_HEX;
+            alignment = 1;
+            need = 0;
+            buf.clear();
+            if sk == image.S_FUNC || sk == image.S_RODATA || sk == image.S_DATA {
+                let (o1, len) = rd.num(0xffff_ffff);
+                if !o1 { return refuse(&rd); }
+                need = len;
+                if sk != image.S_FUNC {
+                    let (o2, al) = rd.num(0xffff_ffff);
+                    if !o2 { return refuse(&rd); }
+                    if !image.is_pow2(al) {
+                        let _ = rd.fail("an alignment that is not a power of two");
+                        return refuse(&rd);
+                    }
+                    alignment = al as% u32;
+                }
+                if !rd.done() { return refuse(&rd); }
+                if need == 0 && !define(&mut rd, &mut img, cur, ck, buf.as_slice(), alignment) { return refuse(&rd); }
+            } else if sk == image.S_BSS {
+                let (o3, size) = rd.num(0xffff_ffff_ffff_ffff);
+                if !o3 { return refuse(&rd); }
+                let (o4, al) = rd.num(0xffff_ffff);
+                if !o4 || !rd.done() { return refuse(&rd); }
+                let r = img.define_bss(cur, size, al as% u32);
+                if r == image.DEF_ALIGN {
+                    let _ = rd.fail("an alignment that is not a power of two");
+                    return refuse(&rd);
+                }
+            } else if !rd.done() {
+                return refuse(&rd);
+            }
+            continue;
+        }
+        if kw(ks, "file") {
+            if nsym != 0 || entry_seen {
+                let _ = rd.fail("a `file` line after a symbol");
+                return refuse(&rd);
+            }
+            let mut dir = vec.Vec::<u8>.new();
+            let mut name = vec.Vec::<u8>.new();
+            if !rd.string(&mut dir) || !rd.string(&mut name) || !rd.done() { return refuse(&rd); }
+            let had = img.files();
+            if (img.add_file(dir.as_slice(), name.as_slice()) as usize) < had {
+                let _ = rd.fail("a `file` line repeated");
+                return refuse(&rd);
+            }
+            continue;
+        }
+        if kw(ks, "entry") {
+            if entry_seen {
+                let _ = rd.fail("a second `entry` line");
+                return refuse(&rd);
+            }
+            entry_seen = true;
+            if rd.at + 5 == rd.end && src[rd.at + 1..rd.end].eq(mem.str_bytes("none")) {
+                rd.at = rd.end;
+                continue;
+            }
+            let mut name = vec.Vec::<u8>.new();
+            if !rd.string(&mut name) || !rd.done() { return refuse(&rd); }
+            let e = img.lookup(name.as_slice());
+            if e == NONE {
+                let _ = rd.fail("an entry that names no symbol of the text");
+                return refuse(&rd);
+            }
+            let _ = img.set_entry(e);
+            continue;
+        }
+        if kw(ks, "end") {
+            if !entry_seen {
+                let _ = rd.fail("`end` before the `entry` line");
+                return refuse(&rd);
+            }
+            if !rd.done() { return refuse(&rd); }
+            ended = true;
+            continue;
+        }
+        let _ = rd.fail("an unknown record");
+        return refuse(&rd);
+    }
+    if !ended {
+        let _ = rd.fail("the text ends before its `end` line");
+        return refuse(&rd);
+    }
+    return Result.Ok(img);
+}
+
+// Defines symbol id of kind k with bytes b.
+fn define(rd: &mut Rd, img: &mut image.Image, id: u32, k: u8, b: &[u8], alignment: u32) -> bool {
+    let r = if k == image.S_FUNC then img.define_func(id, b) else if k == image.S_RODATA then img.define_rodata(id, b, alignment) else img.define_data(id, b, alignment);
+    if r == image.DEF_ALIGN { return rd.fail("an alignment that is not a power of two"); }
+    if r != image.DEF_OK { return rd.fail("a symbol defined twice"); }
+    return true;
+}
+
+// Header record i (the keyword matched).
+fn header(rd: &mut Rd, img: &mut image.Image, i: u32) -> bool {
+    if i == 0 {
+        let (ok, one) = rd.word_is("1");
+        if !ok { return false; }
+        if !one { return rd.fail("the version is `objin 1`"); }
+    } else if i == 1 {
+        let (ok, x86) = rd.word_is("x86_64");
+        if !ok { return false; }
+        if x86 {
+            img.machine = image.M_X86_64;
+        } else if rd.src[rd.lo..rd.end].eq(mem.str_bytes("machine aarch64")) {
+            img.machine = image.M_AARCH64;
+        } else {
+            return rd.fail("the machines are `x86_64` and `aarch64`");
+        }
+    } else if i == 2 {
+        let (ok, v) = rd.num(0xffff_ffff_ffff_ffff);
+        if !ok { return false; }
+        img.opts.base_addr = v;
+    } else if i == 3 {
+        let (ok, v) = rd.num(0xffff_ffff_ffff_ffff);
+        if !ok { return false; }
+        img.opts.page_size = v;
+    } else if i == 4 {
+        let (ok, v) = rd.num(0xffff_ffff);
+        if !ok { return false; }
+        img.opts.func_align = v as% u32;
+    } else if i == 5 {
+        if rd.at + 5 == rd.end && rd.src[rd.at + 1..rd.end].eq(mem.str_bytes("none")) {
+            img.opts.slack = false;
+            img.opts.slack_min = 0;
+            img.opts.slack_percent = 0;
+            rd.at = rd.end;
+        } else {
+            let (ok, m) = rd.num(0xffff_ffff);
+            if !ok { return false; }
+            let (ok2, pc) = rd.num(0xffff_ffff);
+            if !ok2 { return false; }
+            img.opts.slack = true;
+            img.opts.slack_min = m as% u32;
+            img.opts.slack_percent = pc as% u32;
+        }
+    } else if i == 6 {
+        let (ok, v) = rd.flag();
+        if !ok { return false; }
+        img.opts.jump_table = v;
+    } else if i == 7 {
+        let (ok, v) = rd.num(0xffff_ffff);
+        if !ok { return false; }
+        img.opts.text_reserve = v as% u32;
+    } else if i == 8 {
+        let (ok, v) = rd.flag();
+        if !ok { return false; }
+        img.opts.debug_info = v;
+    } else if i == 9 {
+        let (ok, v) = rd.flag();
+        if !ok { return false; }
+        img.opts.symtab = v;
+    } else if i == 10 {
+        img.opts.cu_name.clear();
+        if !rd.string(&mut img.opts.cu_name) { return false; }
+    } else if i == 11 {
+        img.opts.comp_dir.clear();
+        if !rd.string(&mut img.opts.comp_dir) { return false; }
+    } else {
+        return rd.fail("an unknown option record");
+    }
+    return rd.done();
+}
+
+fn push_dec(out: &mut vec.Vec<u8>, v: u64) {
+    out.push(32);
+    bytes.push_u64(out, v);
+}
+
+fn push_name(out: &mut vec.Vec<u8>, b: &[u8]) {
+    out.push(32);
+    bytes.quote(out, b);
+}
+
+fn push_flag(out: &mut vec.Vec<u8>, kw: &str, v: bool) {
+    bytes.push_str(out, kw);
+    bytes.push_str(out, if v then " 1\n" else " 0\n");
+}
+
+// The text of img.
+pub fn write(img: &image.Image) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let o = &img.opts;
+    bytes.push_str(&mut out, "objin 1\nmachine ");
+    bytes.push_str(&mut out, if img.machine == image.M_X86_64 then "x86_64\n" else "aarch64\n");
+    bytes.push_str(&mut out, "base_addr");
+    push_dec(&mut out, o.base_addr);
+    bytes.push_str(&mut out, "\npage_size");
+    push_dec(&mut out, o.page_size);
+    bytes.push_str(&mut out, "\nfunc_align");
+    push_dec(&mut out, o.func_align as u64);
+    if o.slack {
+        bytes.push_str(&mut out, "\nslack");
+        push_dec(&mut out, o.slack_min as u64);
+        push_dec(&mut out, o.slack_percent as u64);
+        out.push(10);
+    } else {
+        bytes.push_str(&mut out, "\nslack none\n");
+    }
+    push_flag(&mut out, "jump_table", o.jump_table);
+    bytes.push_str(&mut out, "text_reserve");
+    push_dec(&mut out, o.text_reserve as u64);
+    out.push(10);
+    push_flag(&mut out, "debug_info", o.debug_info);
+    push_flag(&mut out, "symtab", o.symtab);
+    bytes.push_str(&mut out, "cu_name");
+    push_name(&mut out, o.cu_name.as_slice());
+    bytes.push_str(&mut out, "\ncomp_dir");
+    push_name(&mut out, o.comp_dir.as_slice());
+    out.push(10);
+    for f in 0..img.files() {
+        bytes.push_str(&mut out, "file");
+        push_name(&mut out, img.file_dir(f));
+        push_name(&mut out, img.file_name(f));
+        out.push(10);
+    }
+    for i in 0..img.len() {
+        let k = img.kind(i);
+        bytes.push_str(&mut out, if k == image.S_UNDEF then "undef" else if k == image.S_FUNC then "func" else if k == image.S_RODATA then "rodata" else if k == image.S_DATA then "data" else "bss");
+        push_name(&mut out, img.name(i));
+        if k != image.S_UNDEF { push_dec(&mut out, img.size(i)); }
+        if k == image.S_RODATA || k == image.S_DATA || k == image.S_BSS { push_dec(&mut out, img.alignment(i) as u64); }
+        out.push(10);
+        let b = img.body(i);
+        let mut at: usize = 0;
+        while at < b.len() {
+            let stop = if b.len() - at < 64 then b.len() else at + 64;
+            bytes.push_str(&mut out, "hex ");
+            for j in at..stop {
+                bytes.push_hex(&mut out, b[j] as u64, 2);
+            }
+            out.push(10);
+            at = stop;
+        }
+        let (rlo, rhi) = img.relocs(i);
+        for r in rlo..rhi {
+            bytes.push_str(&mut out, "reloc");
+            push_dec(&mut out, img.reloc_off(r) as u64);
+            out.push(32);
+            out.extend_from_slice(reloc.name(img.reloc_kind(r)));
+            push_name(&mut out, img.name(img.reloc_sym(r) as usize));
+            out.push(32);
+            let a = img.reloc_addend(r);
+            if a < 0 {
+                out.push(45);
+                bytes.push_u64(&mut out, 0u64 -% (a as% u64));
+            } else {
+                bytes.push_u64(&mut out, a as% u64);
+            }
+            out.push(10);
+        }
+        let (wlo, whi) = img.rows(i);
+        for w in wlo..whi {
+            bytes.push_str(&mut out, "row");
+            push_dec(&mut out, img.row_offsets()[w] as u64);
+            push_dec(&mut out, img.row_file(w) as u64);
+            push_dec(&mut out, img.row_line(w) as u64);
+            push_dec(&mut out, img.row_col(w) as u64);
+            out.push(10);
+        }
+    }
+    if img.entry == NONE {
+        bytes.push_str(&mut out, "entry none\n");
+    } else {
+        bytes.push_str(&mut out, "entry");
+        push_name(&mut out, img.name(img.entry as usize));
+        out.push(10);
+    }
+    bytes.push_str(&mut out, "end\n");
+    return out;
+}

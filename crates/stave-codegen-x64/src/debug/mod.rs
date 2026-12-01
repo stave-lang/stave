@@ -602,6 +602,12 @@ pub fn compile_module(m: &Module, o: &Options) -> Result<ObjectImage, Error> {
 /// did not define is the empty one: every stack gets the runtime's default; a reserve table the
 /// caller did not define has every slot 0.
 pub fn link(mut b: ImageBuilder, e: &Emitted) -> Result<ObjectImage, Error> {
+    finish(&mut b, e)?;
+    Ok(b.link()?)
+}
+
+/// The definitions [`link`] adds before it links: the image's last state before the ELF writer.
+pub fn finish(b: &mut ImageBuilder, e: &Emitted) -> Result<(), Error> {
     b.define_rodata(e.pc_table, stubs::pc_table(&e.pc_rows))?;
     if !b.is_defined(e.stack_table) {
         b.define_rodata(e.stack_table, stave_obj::stub::stack_table(0, 0, &[]))?;
@@ -609,7 +615,7 @@ pub fn link(mut b: ImageBuilder, e: &Emitted) -> Result<ObjectImage, Error> {
     if !b.is_defined(e.reserve_table) {
         b.define_rodata(e.reserve_table, stave_obj::stub::reserve_table(&vec![0; e.reserve_count]))?;
     }
-    Ok(b.link()?)
+    Ok(())
 }
 
 /// Builds the per-function context without an image (benchmarks, tests): every function gets a

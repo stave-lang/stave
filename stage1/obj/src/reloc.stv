@@ -1,1 +1,134 @@
-// Relocations: the kinds of each machine and their application.
+// Relocations: the kinds of each machine, their names in the link input text, and their
+// application (the ELF psABI formulas). `S` is the target address, `A` the addend, `P` the
+// address of the field. Instruction fields keep their opcode bits and replace only the immediate.
+//
+// Addresses are below 2^58 (the link bounds the base address by 2^46, every size by 2^32, the
+// number of symbols by 2^26, and an alignment by 2^31), so `S - P` is exact in i64; an addend
+// beyond +-2^62 puts every pc-relative result out of range.
+import image;
+import std.mem;
+
+pub const OK: u8 = 0;
+pub const FAIL_BOUNDS: u8 = 1;
+pub const FAIL_OVERFLOW: u8 = 2;
+
+// The names of the kinds, by kind, space-separated.
+const NAMES: &str = "x86_pc32 abs64 abs64_body a64_branch26 a64_adr_page21 a64_add_lo12 a64_ldst_lo12_0 a64_ldst_lo12_1 a64_ldst_lo12_2 a64_ldst_lo12_3 a64_ldst_lo12_4";
+
+// The i-th word of the space-separated list w (empty past the last).
+pub fn nth_word(w: &[u8], i: usize) -> &[u8] from w {
+    let mut at: usize = 0;
+    let mut seen: usize = 0;
+    for j in 0..w.len() + 1 {
+        if j == w.len() || w[j] == 32 {
+            if seen == i { return &w[at..j]; }
+            seen = seen + 1;
+            at = j + 1;
+        }
+    }
+    return &w[0..0];
+}
+
+// The name of kind k (empty past the last kind).
+pub fn name(k: u8) -> &[u8] {
+    return nth_word(mem.str_bytes(NAMES), k as usize);
+}
+
+// The kind named b, or `image.N_RELOC_KINDS`.
+pub fn kind_of(b: &[u8]) -> u8 {
+    for k in 0..image.N_RELOC_KINDS {
+        if name(k).eq(b) { return k; }
+    }
+    return image.N_RELOC_KINDS;
+}
+
+// Bytes of the patched field.
+pub fn width(k: u8) -> usize {
+    return if k == image.R_ABS64 || k == image.R_ABS64_BODY then 8 else 4;
+}
+
+// Whether kind k exists on machine m.
+pub fn fits(k: u8, m: u8) -> bool {
+    if k == image.R_ABS64 || k == image.R_ABS64_BODY { return true; }
+    if k == image.R_X86_PC32 { return m == image.M_X86_64; }
+    return k < image.N_RELOC_KINDS && m == image.M_AARCH64;
+}
+
+// The little-endian word at buf[at..at + 4].
+pub fn rd32(buf: &[u8], at: usize) -> u32 {
+    let mut v: u32 = 0;
+    for i in 0..4usize {
+        v = v | ((buf[at + i] as u32) << ((8 * i) as% u32));
+    }
+    return v;
+}
+
+pub fn wr32(buf: &mut [u8], at: usize, v: u32) {
+    for i in 0..4usize {
+        buf[at + i] = (v >> ((8 * i) as% u32)) as% u8;
+    }
+}
+
+pub fn wr64(buf: &mut [u8], at: usize, v: u64) {
+    for i in 0..8usize {
+        buf[at + i] = (v >> ((8 * i) as u64)) as% u8;
+    }
+}
+
+// Patches the field at buf[at..] of kind k for target s + a seen from field address p.
+pub fn apply(k: u8, buf: &mut [u8], at: usize, p: u64, s: u64, a: i64) -> u8 {
+    if at > buf.len() || buf.len() - at < width(k) { return FAIL_BOUNDS; }
+    if k == image.R_ABS64 || k == image.R_ABS64_BODY {
+        // s + a in 0..2^64
+        let mut t: u64 = 0;
+        if a >= 0 {
+            t = s +% (a as% u64);
+            if t < s { return FAIL_OVERFLOW; }
+        } else {
+            let mag = 0u64 -% (a as% u64);
+            if mag > s { return FAIL_OVERFLOW; }
+            t = s - mag;
+        }
+        wr64(buf, at, t);
+        return OK;
+    }
+    if k >= image.N_RELOC_KINDS { return FAIL_OVERFLOW; }
+    // the low 12 bits of s + a
+    let lo = ((s +% (a as% u64)) & 0xfff) as% u32;
+    if k == image.R_A64_ADD_LO12 {
+        let ins = rd32(buf, at) & ~(0xfffu32 << 10);
+        wr32(buf, at, ins | (lo << 10));
+        return OK;
+    }
+    if k >= image.R_A64_LDST_LO12 {
+        let shift = (k - image.R_A64_LDST_LO12) as u32;
+        if (lo & ((1u32 << shift) - 1)) != 0 { return FAIL_OVERFLOW; }
+        let ins = rd32(buf, at) & ~(0xfffu32 << 10);
+        wr32(buf, at, ins | ((lo >> shift) << 10));
+        return OK;
+    }
+    if a > 0x4000_0000_0000_0000 || a < -0x4000_0000_0000_0000 { return FAIL_OVERFLOW; }
+    let t = (s as% i64) + a;
+    let pc = p as% i64;
+    if k == image.R_X86_PC32 {
+        let d = t - pc;
+        if d < -0x8000_0000 || d > 0x7fff_ffff { return FAIL_OVERFLOW; }
+        wr32(buf, at, (d as% u64) as% u32);
+        return OK;
+    }
+    if k == image.R_A64_BRANCH26 {
+        let d = t - pc;
+        if (d & 3) != 0 || d < -0x800_0000 || d >= 0x800_0000 { return FAIL_OVERFLOW; }
+        let imm = ((d >> 2) as% u64) as% u32;
+        let ins = rd32(buf, at) & ~0x03ff_ffffu32;
+        wr32(buf, at, ins | (imm & 0x03ff_ffff));
+        return OK;
+    }
+    // ADRP: the 4 KiB page of the target less the page of the field
+    let pages = (t >> 12) - (pc >> 12);
+    if pages < -0x10_0000 || pages >= 0x10_0000 { return FAIL_OVERFLOW; }
+    let imm = ((pages as% u64) as% u32) & 0x1f_ffff;
+    let ins = rd32(buf, at) & ~((3u32 << 29) | (0x7ffffu32 << 5));
+    wr32(buf, at, ins | ((imm & 3) << 29) | ((imm >> 2) << 5));
+    return OK;
+}
