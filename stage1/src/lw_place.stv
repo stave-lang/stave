@@ -1,7 +1,8 @@
 // The values and places of lowering (`lw`), stage0's `E` and `Place` over the value stack: a
 // value as an operand, a place read, moved out of, borrowed, assigned, and projected. `e` is
-// an index of the value stack; a fn that pushes says so. Not written yet: every fn here
-// answers `stub`.
+// an index of the value stack. No fn here pops it: a fn reads value e, or changes it in
+// place where it says "becomes", and the caller pops; a fn that says "pushes" leaves one
+// more value on top. Not written yet: every fn here answers `stub`.
 import lw;
 
 const NONE: u32 = lw.NONE;

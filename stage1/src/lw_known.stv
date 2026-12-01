@@ -1,7 +1,7 @@
 // The items lowering knows by path (`lw`): the decl of every compiler-known item (`ir.known`:
 // contracts/intrinsics.md "Paths fixed by the compiler", the lang types and traits), and by name
 // the ones lowered code calls or tests (stage0's `LangFns` and the variant positions of its
-// round inputs). An item the program lacks is NONE; the lane that needs it refuses the job.
+// round inputs). An item the program lacks is NONE; the code that needs it refuses the job.
 import decls;
 import files;
 import intern;
@@ -34,7 +34,7 @@ pub struct Known {
     pub opt_some: u32,
     pub res_ok: u32,
     pub res_err: u32,
-    // the name `drop` (NONE: not interned, or no `Drop` trait)
+    // the name of the `Drop` trait's method (NONE: no such trait)
     pub drop_name: u32,
     // `std.string.String.new`, `.push_str`, `.as_str`
     pub string_new: u32,
@@ -114,7 +114,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         opt_some: NONE,
         res_ok: NONE,
         res_err: NONE,
-        drop_name: modules.lookup(&nm.tab, mem.str_bytes("drop")),
+        drop_name: NONE,
         string_new: NONE,
         string_push_str: NONE,
         string_as_str: NONE,
@@ -143,7 +143,9 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     kn.t_vec = kn.find("std.vec.Vec");
     kn.t_soa = kn.find("std.soa.Soa");
     kn.t_cell = kn.find("std.cell.UnsafeCell");
-    if kn.tr_drop == NONE { kn.drop_name = NONE; }
+    for e in 0..ds.decls() {
+        if kn.tr_drop != NONE && kn.drop_name == NONE && ds.kind.as_slice()[e] == decls.DK_TRAIT_METHOD && ds.parent.as_slice()[e] == kn.tr_drop { kn.drop_name = ds.name.as_slice()[e]; }
+    }
     kn.opt_none = variant(ds, nm, kn.t_option, "None");
     kn.opt_some = variant(ds, nm, kn.t_option, "Some");
     kn.res_ok = variant(ds, nm, kn.t_result, "Ok");

@@ -1,8 +1,8 @@
 // The private state of the owners (`lw_sched`, `lw_temp`, `lw_drop`, `lw_glue`): what the job
 // did with the drop schedule of its bodies, stage0's `Tested` and `Ledger`. Only those files
-// read or write it (the other lanes ask through their methods: `scheduled`, `runs`, `decided`,
-// `flagged`, `check_asked`); their lane owns this file and adds what it needs here (a field
-// with its value in `new` and in `reset`), never to `lw.Lower`.
+// read or write it (every other file asks through their methods: `scheduled`, `runs`,
+// `decided`, `flagged`, `check_asked`); whoever writes those files owns this one and adds what
+// they need here (a field with its value in `new` and in `reset`), never to `lw.Lower`.
 //
 // The schedule is the drop rows of the MIR (`mir.d_*`) of the job's fn and of its closure
 // bodies, which follow it: rows `lo..hi` of the pool, each keyed by syntax (point, owner). The

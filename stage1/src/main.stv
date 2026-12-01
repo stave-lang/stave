@@ -489,15 +489,6 @@ fn main() -> i32 {
         return EXIT_BUG;
     }
     let _ = io.write_all(2, shown.as_slice());
-    if lir_state != lw.S_OK {
-        let msg = text.string_of(lir_msg.as_slice());
-        if lir_state == lw.S_INTERNAL {
-            io.eprint(f"stage1: internal compiler error: lowering: {msg}\n");
-            return EXIT_BUG;
-        }
-        io.eprint(f"stage1: not supported: {msg}\n");
-        return EXIT_USAGE;
-    }
     if cli.dump_dir.len() > 0 {
         match &lir_out {
             Option.Some(out) => {
@@ -521,6 +512,17 @@ fn main() -> i32 {
             let code2 = write_dump(cli.dump_dir.as_str(), "diags.undecided", und.as_slice());
             if code2 != EXIT_OK { return code2; }
         }
+    }
+    // a program lowering refuses, or a fault of lowering: every other dump is written, no
+    // `lir.txt`
+    if lir_state != lw.S_OK {
+        let msg = text.string_of(lir_msg.as_slice());
+        if lir_state == lw.S_INTERNAL {
+            io.eprint(f"stage1: internal compiler error: lowering: {msg}\n");
+            return EXIT_BUG;
+        }
+        io.eprint(f"stage1: not supported: {msg}\n");
+        return EXIT_USAGE;
     }
     if d.has_errors(rows.as_slice()) { return EXIT_USER; }
     return EXIT_OK;

@@ -12,8 +12,9 @@ impl lw.Lower {
         self.stub(lw.U_DROP, "push_scope");
     }
 
-    // Ends the innermost scope: joins its `scope` threads, writes back its chunk
-    // bindings, drops its locals last declared first, ends them.
+    // Ends the innermost scope: writes back its chunk bindings and joins its `scope`
+    // threads (popping the `wb_*` and `h_*` rows whose depth is the number of open
+    // scopes), drops its locals last declared first, ends them.
     pub fn pop_scope(&mut self, x: &lw.In) {
         self.stub(lw.U_DROP, "pop_scope");
     }
@@ -26,18 +27,20 @@ impl lw.Lower {
 
     // The drops of the exit at point (pk, ptok), which leaves the open statements from
     // index stmts on, the scopes from scopes on, and the temporaries above mt (a length
-    // of `self.f.temps`; ms: of `self.f.stmts`); a frame exit: 0.
-    pub fn exit_drops(&mut self, x: &lw.In, pk: u8, ptok: u32, stmts: usize, scopes: usize, mt: usize, ms: usize) {
+    // of `self.f.temps`; a frame exit: 0). It reads the scopes, the write-backs, and the
+    // thread handles, and pops none.
+    pub fn exit_drops(&mut self, x: &lw.In, pk: u8, ptok: u32, stmts: usize, scopes: usize, mt: usize) {
         self.stub(lw.U_DROP, "exit_drops");
     }
 
-    // Drops the value in place e (memory).
+    // Drops the value in place e (memory). Value e stays: the caller pops it.
     pub fn drop_place(&mut self, x: &lw.In, e: usize) {
         self.stub(lw.U_DROP, "drop_place");
     }
 
     // Drops the value in place e, which is owner l or a part of it, as the schedule says
-    // for this key: always, never, or where the owner's flag is set.
+    // for this key: always, never, or where the owner's flag is set. Value e stays: the
+    // caller pops it.
     pub fn drop_if_held(&mut self, x: &lw.In, l: u32, e: usize, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) {
         self.stub(lw.U_DROP, "drop_if_held");
     }
