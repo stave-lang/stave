@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A merge queue tests the tree main would become before main moves to it.
+  merge_group:
 permissions:
   contents: read
 concurrency:
@@ -14,7 +16,7 @@ env:
   STAVE_REQUIRE_LEGS: v2,v3,aarch64
 jobs:
   # A pull request that changes only *.md files skips the build and test jobs. Any other diff,
-  # a push, an empty diff, or a diff that cannot be computed runs everything.
+  # a push, a merge group, an empty diff, or a diff that cannot be computed runs everything.
   # LANG.md and contracts/ are read by tests and generators, so they count as code.
   scope:
     runs-on: ubuntu-24.04
