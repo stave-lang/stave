@@ -1653,27 +1653,30 @@ pub fn builtin_module(fl: &files.FileList, md: &modules.Modules, b: &[u8]) -> u3
     return NONE;
 }
 
-// Whether fn or method d is a compiler-known item (`ir.known`, the table stave-ir's `Known` comes
-// from; a method: the first inherent one of that name). Items that are no fn (types, traits,
-// statics) are never a fn decl d.
+// The decl of item k of the compiler-known items kt (`ir.known`, the table stave-ir's `Known`
+// comes from; a method: the first inherent one of that name), or NONE when the program has none.
+pub fn known_decl(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, kt: &known.Table, k: usize) -> u32 {
+    let m = builtin_module(fl, md, kt.part(k, 0));
+    let name = modules.lookup(&nm.tab, kt.part(k, 1));
+    if m == NONE || name == NONE { return NONE; }
+    let item = ds.module_item(m, name);
+    if item == NONE { return NONE; }
+    let meth = kt.part(k, 2);
+    if meth.len() == 0 { return item; }
+    let ms = modules.lookup(&nm.tab, meth);
+    if ms == NONE { return NONE; }
+    let key = search.pair(item, ms);
+    let j = search.lower_bound(ds.inh_key.as_slice(), key);
+    if j < ds.inh_key.len() && ds.inh_key.as_slice()[j] == key { return ds.inh_decl.as_slice()[j]; }
+    return NONE;
+}
+
+// Whether fn or method d is a compiler-known item. Items that are no fn (types, traits, statics)
+// are never a fn decl d.
 fn is_known_fn(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, d: u32) -> bool {
     let kt = known.Table.new();
     for k in 0..kt.len() {
-        let m = builtin_module(fl, md, kt.part(k, 0));
-        let name = modules.lookup(&nm.tab, kt.part(k, 1));
-        if m == NONE || name == NONE { continue; }
-        let item = ds.module_item(m, name);
-        if item == NONE { continue; }
-        let meth = kt.part(k, 2);
-        if meth.len() == 0 {
-            if item == d { return true; }
-            continue;
-        }
-        let ms = modules.lookup(&nm.tab, meth);
-        if ms == NONE { continue; }
-        let key = search.pair(item, ms);
-        let j = search.lower_bound(ds.inh_key.as_slice(), key);
-        if j < ds.inh_key.len() && ds.inh_key.as_slice()[j] == key && ds.inh_decl.as_slice()[j] == d { return true; }
+        if known_decl(fl, md, ds, nm, &kt, k) == d { return true; }
     }
     return false;
 }
