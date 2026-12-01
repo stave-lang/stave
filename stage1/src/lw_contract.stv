@@ -1,0 +1,30 @@
+// The contracts of lowering (`lw`): the `requires` checks and `old` snapshots at entry, the
+// `ensures` checks at each return, the local `result`, and the input loop of a `test fn`
+// with params. Not written yet: every fn here answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The frames of this file: `F_ENSURES`, `F_ENTRY`, the ops 164 to 191, and `F_VEC`,
+    // `F_VEC_ASSOC` (`lw_simd.simd_frame`).
+    pub fn contract_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
+        if op == lw.F_VEC || op == lw.F_VEC_ASSOC {
+            self.simd_frame(x, m, top, op);
+        } else {
+            self.stub(lw.U_CONTRACT, "contract_frame");
+        }
+    }
+
+    // The `old(e)` snapshot of the call whose `(` is token tok. Pushes 1 value.
+    pub fn old_value(&mut self, x: &lw.In, tok: u32) {
+        self.stub(lw.U_CONTRACT, "old_value");
+    }
+
+    // Makes the local `result` names in the `ensures` clauses, for a fn returning type
+    // ret (`self.result_local`).
+    pub fn result_slot(&mut self, x: &lw.In, ret: u32) {
+        self.stub(lw.U_CONTRACT, "result_slot");
+    }
+}

@@ -1,0 +1,59 @@
+// The joins of lowering (`lw`), stage0's `Join`: a join block of a construct with a param
+// per SSA local the construct assigns, the branch arguments of an edge from the environment,
+// the merged owner states of its edges, and entering it. Not written yet: every fn here
+// answers `stub`.
+import lw;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The SSA locals declared before the construct at node row n and assigned inside it,
+    // in local order, into `self.assigned`.
+    pub fn assigned_in(&mut self, x: &lw.In, n: u32) {
+        self.stub(lw.U_JOIN, "assigned_in");
+    }
+
+    // A join for the construct at node row n whose block has leading params of the types
+    // prefix, then one per local of `assigned_in`: its index in `self.f.j_*`.
+    pub fn join(&mut self, x: &lw.In, n: u32, prefix: &[u32]) -> u32 {
+        self.stub(lw.U_JOIN, "join");
+        return NONE;
+    }
+
+    // The branch arguments to join j from the environment, after prefix, into
+    // `self.eargs`; the edge's owner states are merged into the join's.
+    pub fn edge(&mut self, x: &lw.In, j: u32, prefix: &[u64]) {
+        self.stub(lw.U_JOIN, "edge");
+    }
+
+    // Ends the current block with a branch to join j (`edge`).
+    pub fn br_join(&mut self, x: &lw.In, j: u32, prefix: &[u64]) {
+        self.stub(lw.U_JOIN, "br_join");
+    }
+
+    // Goes on in join j's block, its params the environment and its merged states the
+    // owners' states.
+    pub fn enter(&mut self, x: &lw.In, j: u32) {
+        self.stub(lw.U_JOIN, "enter");
+    }
+
+    // `enter`; false when no edge reached the join: the code after it is lowered into a
+    // block nothing reaches.
+    pub fn enter_live(&mut self, x: &lw.In, j: u32) -> bool {
+        self.stub(lw.U_JOIN, "enter_live");
+        return false;
+    }
+
+    // A value of type t for a path on which a local has none.
+    pub fn dummy(&mut self, x: &lw.In, t: u32) -> u64 {
+        self.stub(lw.U_JOIN, "dummy");
+        return lw.NO;
+    }
+
+    // Merges the owner states st of one more edge into merged: an owner that holds its
+    // value on one edge may hold it after the join.
+    pub fn merge_states(&mut self, x: &lw.In, merged: &mut vec.Vec<u8>, st: &[u8]) {
+        self.stub(lw.U_JOIN, "merge_states");
+    }
+}

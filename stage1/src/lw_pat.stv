@@ -1,0 +1,33 @@
+// The patterns of lowering (`lw`): the test of a pattern against a place with its bindings
+// (`F_PAT`), the binding of an irrefutable one (`F_BIND`), and the binding point where a
+// pattern that moves takes its value and the parts it ignores are dropped. Not written yet:
+// every fn here answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The frames of this file and of `lw_match`: `F_PAT`, `F_BIND`, the ops 67 to 95, and
+    // `F_MATCH` (`lw_match.match_frame`).
+    pub fn pat_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
+        if op == lw.F_MATCH {
+            self.match_frame(x, m, top, op);
+        } else {
+            self.stub(lw.U_PAT, "pat_frame");
+        }
+    }
+
+    // The binding point of pattern p on scrutinee place e: a pattern that binds a part
+    // with drop glue by value moves the scrutinee's owner and drops the parts it
+    // ignores, in field order.
+    pub fn commit(&mut self, x: &lw.In, p: u32, e: usize) {
+        self.stub(lw.U_PAT, "commit");
+    }
+
+    // The slice reference to the len elements of type elem behind array pointer a.
+    pub fn array_slice(&mut self, x: &lw.In, a: u64, mutable: bool, elem: u32, len: u64) -> u64 {
+        self.stub(lw.U_PAT, "array_slice");
+        return lw.NO;
+    }
+}

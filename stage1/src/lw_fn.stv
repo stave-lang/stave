@@ -1,0 +1,155 @@
+// The fn being lowered (`lw`): the pre-pass over a body (its locals in index order, which of
+// them live in a slot, the assignments, the `?` tokens), the slots and params, the body
+// driver (`F_BODY`), the end of a fn, and the plain emitters every form uses (constants,
+// ops, traps, slots, pointer conversions). Not written yet: every fn here answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The frames of this file: `F_BODY` (the pre-pass, the slots and flags, the params,
+    // `F_ENTRY`, the block, `end_fn`) and the ops 200 to 207.
+    pub fn fn_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
+        self.stub(lw.U_FN, "fn_frame");
+    }
+
+    // The pre-pass over the fn at row root: the owners of its locals (`add_owner`, in
+    // local order), `by_node`, the assignments, the `?` tokens, the constant conditions.
+    pub fn setup(&mut self, x: &lw.In, root: u32) {
+        self.stub(lw.U_FN, "setup");
+    }
+
+    // The slots of the locals in memory that closure body `owner` (a row of the capture
+    // table; NONE: the fn itself) owns, in local order.
+    pub fn make_slots(&mut self, x: &lw.In, owner: u32) {
+        self.stub(lw.U_FN, "make_slots");
+    }
+
+    // Binds the params of the `Params` row n (NONE: none) to the values of `b0`.
+    pub fn bind_params(&mut self, x: &lw.In, n: u32) {
+        self.stub(lw.U_FN, "bind_params");
+    }
+
+    // The end of the fn being built: the checks and drops of a body that falls off its
+    // end, its return, `finish_fn`, and its row in the job list (`jobs.add_fn`).
+    pub fn end_fn(&mut self, x: &lw.In, m: &mut model.Module) {
+        self.stub(lw.U_FN, "end_fn");
+    }
+
+    // Seals and finishes the body being built, with the post pass and the fences: its fn
+    // of m (NONE: none).
+    pub fn finish_fn(&mut self, x: &lw.In, m: &mut model.Module) -> u32 {
+        self.stub(lw.U_FN, "finish_fn");
+        return NONE;
+    }
+
+    // The innermost closure body that holds node row n: its row of the capture table
+    // (NONE: the fn itself).
+    pub fn owner_of(&mut self, x: &lw.In, n: u32) -> u32 {
+        self.stub(lw.U_FN, "owner_of");
+        return NONE;
+    }
+
+    // The local a use resolves to: u a row of the uses (`x.sg.cx.uses`); NONE: no local.
+    pub fn local_of(&mut self, x: &lw.In, u: u32) -> u32 {
+        self.stub(lw.U_FN, "local_of");
+        return NONE;
+    }
+
+    // Local l is bound to v (`NO`: it has no value): stored to its slot or set in the
+    // environment; it holds its value.
+    pub fn bind(&mut self, x: &lw.In, l: u32, v: u64) {
+        self.stub(lw.U_FN, "bind");
+    }
+
+    // Whether owner l holds its value (`lw.GONE`, `lw.FULL`).
+    pub fn st(&mut self, l: u32) -> u8 {
+        self.stub(lw.U_FN, "st");
+        return 0;
+    }
+
+    // Owner l holds its value or not from here on (a match guard notes a move).
+    pub fn set_st(&mut self, l: u32, s: u8) {
+        self.stub(lw.U_FN, "set_st");
+    }
+
+    // The locals `self.f.sc_local[lo..hi]` of a scope end, last declared first, after
+    // their drops.
+    pub fn end_locals(&mut self, x: &lw.In, lo: usize, hi: usize) {
+        self.stub(lw.U_FN, "end_locals");
+    }
+
+    // The pointer type of local l's slot: `&mut T`, or `&T` for a capture the body only
+    // reads.
+    pub fn slot_ptr_ty(&mut self, x: &lw.In, l: u32) -> u32 {
+        self.stub(lw.U_FN, "slot_ptr_ty");
+        return NONE;
+    }
+
+    // The int constant v as an operand, its value kept for `kval`.
+    pub fn int(&mut self, v: u64) -> u64 {
+        self.stub(lw.U_FN, "int");
+        return lw.NO;
+    }
+
+    // The int constant (hi, lo) as an operand, its value kept for `kval`.
+    pub fn int_wide(&mut self, hi: u64, lo: u64) -> u64 {
+        self.stub(lw.U_FN, "int_wide");
+        return lw.NO;
+    }
+
+    // Whether o is an int constant made by `int`, and its value (hi, lo).
+    pub fn kval(&mut self, o: u64) -> (bool, u64, u64) {
+        self.stub(lw.U_FN, "kval");
+        return (false, 0, 0);
+    }
+
+    // An instruction with one operand and a result of type t.
+    pub fn op1(&mut self, op: u16, t: u32, a: u64) -> u64 {
+        self.stub(lw.U_FN, "op1");
+        return lw.NO;
+    }
+
+    // An instruction with two operands and a result of type t.
+    pub fn op2(&mut self, op: u16, t: u32, a: u64, b: u64) -> u64 {
+        self.stub(lw.U_FN, "op2");
+        return lw.NO;
+    }
+
+    // An instruction with these operands and a result of type t.
+    pub fn opn(&mut self, op: u16, t: u32, args: &[u64]) -> u64 {
+        self.stub(lw.U_FN, "opn");
+        return lw.NO;
+    }
+
+    // An instruction that can trap, with the site of token tok; result type t (NONE:
+    // none). `NO` when the trap is known at compile time and the path ended.
+    pub fn trapping(&mut self, x: &lw.In, tok: u32, op: u16, t: u32, args: &[u64]) -> u64 {
+        self.stub(lw.U_FN, "trapping");
+        return lw.NO;
+    }
+
+    // The unit value as an operand.
+    pub fn unit_val(&mut self) -> u64 {
+        self.stub(lw.U_FN, "unit_val");
+        return lw.NO;
+    }
+
+    // The code after a trap known at compile time goes on in a block nothing reaches.
+    pub fn after_trap(&mut self) {
+        self.stub(lw.U_FN, "after_trap");
+    }
+
+    // A slot for a value of type t, after the slots there are: the pointer.
+    pub fn new_slot(&mut self, t: u32) -> u64 {
+        self.stub(lw.U_FN, "new_slot");
+        return lw.NO;
+    }
+
+    // Pointer v of type src as type dst (a cast when the IR types differ).
+    pub fn convert_ptr(&mut self, v: u64, src: u32, dst: u32) -> u64 {
+        self.stub(lw.U_FN, "convert_ptr");
+        return lw.NO;
+    }
+}

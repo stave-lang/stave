@@ -1,0 +1,26 @@
+// The postfix chains of lowering (`lw`): a path head and its steps left to right (fields,
+// tuple elements, indexes and sub-slices, method calls with their receiver adjustment,
+// calls, `?`, struct and variant literals), each step from its target row. The argument
+// lists are `lw_callx`'s, the built-in methods `lw_builtin`'s, f-strings `lw_fmt`'s. Not
+// written yet: every fn here answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The frames of this file and of `lw_callx`, `lw_builtin`, `lw_fmt`: the ops 34 to 63, and
+    // `F_ARGS`, `F_OPERAND` (`lw_callx.args_frame`).
+    pub fn chain_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
+        if op == lw.F_ARGS || op == lw.F_OPERAND {
+            self.args_frame(x, m, top, op);
+        } else {
+            self.stub(lw.U_CHAIN, "chain_frame");
+        }
+    }
+
+    // The postfix chain or bare name at row n, with the wanted type. Leaves 1 value.
+    pub fn enter_chain(&mut self, x: &lw.In, n: u32, want: u32) {
+        self.stub(lw.U_CHAIN, "enter_chain");
+    }
+}

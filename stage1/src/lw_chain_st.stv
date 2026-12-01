@@ -1,0 +1,30 @@
+// The private state of the postfix chains (`lw_chain`, `lw_callx`, `lw_builtin`, `lw_fmt`). Only those files
+// read or write it; their lane owns this file and adds what it needs here (a field with its
+// value in `new` and in `reset`), never to `lw.Lower`.
+import std.vec;
+
+pub struct St {
+    // the words of the chains being lowered, a stack
+    pub words: vec.Vec<u32>,
+    // the steps of the chains being lowered: tokens
+    pub steps: vec.Vec<u32>,
+    // the kind of each of those steps
+    pub kinds: vec.Vec<u8>,
+}
+
+pub fn new() -> St {
+    return St.{
+        words: vec.Vec::<u32>.new(),
+        steps: vec.Vec::<u32>.new(),
+        kinds: vec.Vec::<u8>.new(),
+    };
+}
+
+impl St {
+    // Back to empty, for the next job.
+    pub fn reset(&mut self) {
+        self.words.clear();
+        self.steps.clear();
+        self.kinds.clear();
+    }
+}

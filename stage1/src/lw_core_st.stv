@@ -1,0 +1,20 @@
+// The private state of the core forms (`lw_core`, `lw_ops`, `lw_lit`): statements, operators, literals. Only those files
+// read or write it; their lane owns this file and adds what it needs here (a field with its
+// value in `new` and in `reset`), never to `lw.Lower`.
+import std.vec;
+
+pub struct St {
+    // the words of the open frames that do not fit a frame's own, a stack
+    pub words: vec.Vec<u32>,
+}
+
+pub fn new() -> St {
+    return St.{ words: vec.Vec::<u32>.new() };
+}
+
+impl St {
+    // Back to empty, for the next job.
+    pub fn reset(&mut self) {
+        self.words.clear();
+    }
+}

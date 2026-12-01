@@ -1,0 +1,192 @@
+// The rows of one fn body while it is lowered (`lw_build`): blocks, instructions, operands,
+// values, and constants in the order they are made, as stage0's `FuncBuilder` holds them. An
+// instruction carries its block, so any block can be appended to; `lw_build.finish` lays the
+// rows out by block (a stable sort) and appends the body to the module.
+//
+// Ids are local to the body: a block, a value, and a constant count from 0 in creation order.
+// An operand is one word, `kind << 32 | id` (`ir.model.O_*`); `NO` is no operand.
+//
+// The entry block `b0` begins with three lists, in this order whatever the order they were made
+// in: the slots (`slots`: a flag slot is inserted among them at its position), the entry stores
+// (`entry`), then the instructions emitted into `b0`.
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+pub const NO: u64 = 0xffff_ffff_ffff_ffff;
+
+// Terminators: `T_OPEN` until the block gets one, else `ir.model.TM_*`.
+pub const T_OPEN: u8 = 255;
+
+pub struct Bld {
+    // blocks: the number of params, terminator, the operand it tests or returns (`NO`: none),
+    // its targets (rows of `g_*`)
+    pub b_par_n: vec.Vec<u32>,
+    pub b_term: vec.Vec<u8>,
+    pub b_topnd: vec.Vec<u64>,
+    pub b_tgt_lo: vec.Vec<u32>,
+    pub b_tgt_n: vec.Vec<u32>,
+    // block params in the order made: block, value (a block's params are its rows, in order;
+    // any block can get one more)
+    pub par_blk: vec.Vec<u32>,
+    pub par: vec.Vec<u32>,
+    // targets: block, operands (words of `args`), and for a `switch` case its value (the default
+    // target, last, has none: `g_case` false)
+    pub g_blk: vec.Vec<u32>,
+    pub g_arg_lo: vec.Vec<u32>,
+    pub g_arg_n: vec.Vec<u32>,
+    pub g_case: vec.Vec<bool>,
+    pub g_hi: vec.Vec<u64>,
+    pub g_lo: vec.Vec<u64>,
+    // the cases of the `switch` being made (`case_add`), taken by `switch`
+    pub sw_hi: vec.Vec<u64>,
+    pub sw_lo: vec.Vec<u64>,
+    pub sw_blk: vec.Vec<u32>,
+    // instructions in emission order: block, op (a terminal of the IR text grammar), the
+    // intrinsic's name row for `IR_T_INTR` (else NONE), result type and value (NONE: none),
+    // operands (words of `args`), site row (NONE: none)
+    pub i_blk: vec.Vec<u32>,
+    pub i_op: vec.Vec<u16>,
+    pub i_intr: vec.Vec<u32>,
+    pub i_ty: vec.Vec<u32>,
+    pub i_res: vec.Vec<u32>,
+    pub i_arg_lo: vec.Vec<u32>,
+    pub i_arg_n: vec.Vec<u32>,
+    pub i_site: vec.Vec<u32>,
+    pub args: vec.Vec<u64>,
+    // values: type, defining block, and the instruction that makes it (NONE: a block param)
+    pub v_ty: vec.Vec<u32>,
+    pub v_blk: vec.Vec<u32>,
+    pub v_ins: vec.Vec<u32>,
+    // constants: `ir.model.C_*`; an int's i128 as (hi, lo), a float's bits in `c_lo`
+    pub c_kind: vec.Vec<u8>,
+    pub c_hi: vec.Vec<u64>,
+    pub c_lo: vec.Vec<u64>,
+    // the current block (NONE: none), the site of the instructions emitted next (NONE: none)
+    pub cur: u32,
+    pub site: u32,
+    // the slot instructions of `b0` in slot order, its entry stores in order
+    pub slots: vec.Vec<u32>,
+    pub entry: vec.Vec<u32>,
+    // a misuse of the builder (an instruction into a terminated block, a value of another
+    // body): the first one, as a row of `lw_build`'s messages; 0: none
+    pub bad: u8,
+}
+
+pub fn new() -> Bld {
+    return Bld.{
+        b_par_n: vec.Vec::<u32>.new(),
+        b_term: vec.Vec::<u8>.new(),
+        b_topnd: vec.Vec::<u64>.new(),
+        b_tgt_lo: vec.Vec::<u32>.new(),
+        b_tgt_n: vec.Vec::<u32>.new(),
+        par_blk: vec.Vec::<u32>.new(),
+        par: vec.Vec::<u32>.new(),
+        g_blk: vec.Vec::<u32>.new(),
+        g_arg_lo: vec.Vec::<u32>.new(),
+        g_arg_n: vec.Vec::<u32>.new(),
+        g_case: vec.Vec::<bool>.new(),
+        g_hi: vec.Vec::<u64>.new(),
+        g_lo: vec.Vec::<u64>.new(),
+        sw_hi: vec.Vec::<u64>.new(),
+        sw_lo: vec.Vec::<u64>.new(),
+        sw_blk: vec.Vec::<u32>.new(),
+        i_blk: vec.Vec::<u32>.new(),
+        i_op: vec.Vec::<u16>.new(),
+        i_intr: vec.Vec::<u32>.new(),
+        i_ty: vec.Vec::<u32>.new(),
+        i_res: vec.Vec::<u32>.new(),
+        i_arg_lo: vec.Vec::<u32>.new(),
+        i_arg_n: vec.Vec::<u32>.new(),
+        i_site: vec.Vec::<u32>.new(),
+        args: vec.Vec::<u64>.new(),
+        v_ty: vec.Vec::<u32>.new(),
+        v_blk: vec.Vec::<u32>.new(),
+        v_ins: vec.Vec::<u32>.new(),
+        c_kind: vec.Vec::<u8>.new(),
+        c_hi: vec.Vec::<u64>.new(),
+        c_lo: vec.Vec::<u64>.new(),
+        cur: NONE,
+        site: NONE,
+        slots: vec.Vec::<u32>.new(),
+        entry: vec.Vec::<u32>.new(),
+        bad: 0,
+    };
+}
+
+impl Bld {
+    pub fn blocks(&self) -> usize {
+        return self.b_term.len();
+    }
+
+    pub fn insts(&self) -> usize {
+        return self.i_op.len();
+    }
+
+    pub fn values(&self) -> usize {
+        return self.v_ty.len();
+    }
+
+    // No row: a builder with nothing made, not even `b0`.
+    pub fn clear(&mut self) {
+        self.b_par_n.clear();
+        self.b_term.clear();
+        self.b_topnd.clear();
+        self.b_tgt_lo.clear();
+        self.b_tgt_n.clear();
+        self.par_blk.clear();
+        self.par.clear();
+        self.g_blk.clear();
+        self.g_arg_lo.clear();
+        self.g_arg_n.clear();
+        self.g_case.clear();
+        self.g_hi.clear();
+        self.g_lo.clear();
+        self.sw_hi.clear();
+        self.sw_lo.clear();
+        self.sw_blk.clear();
+        self.i_blk.clear();
+        self.i_op.clear();
+        self.i_intr.clear();
+        self.i_ty.clear();
+        self.i_res.clear();
+        self.i_arg_lo.clear();
+        self.i_arg_n.clear();
+        self.i_site.clear();
+        self.args.clear();
+        self.v_ty.clear();
+        self.v_blk.clear();
+        self.v_ins.clear();
+        self.c_kind.clear();
+        self.c_hi.clear();
+        self.c_lo.clear();
+        self.cur = NONE;
+        self.site = NONE;
+        self.slots.clear();
+        self.entry.clear();
+        self.bad = 0;
+    }
+
+    // A block without params or terminator; its id.
+    pub fn block(&mut self) -> u32 {
+        self.b_par_n.push(0);
+        self.b_term.push(T_OPEN);
+        self.b_topnd.push(NO);
+        self.b_tgt_lo.push(0);
+        self.b_tgt_n.push(0);
+        return (self.b_term.len() - 1) as% u32;
+    }
+
+    // A value of type t made in block b by instruction ins (NONE: a param of b); its id.
+    pub fn value(&mut self, t: u32, b: u32, ins: u32) -> u32 {
+        self.v_ty.push(t);
+        self.v_blk.push(b);
+        self.v_ins.push(ins);
+        return (self.v_ty.len() - 1) as% u32;
+    }
+
+    // Whether block b has no terminator yet.
+    pub fn is_open(&self, b: u32) -> bool {
+        return b != NONE && self.b_term.as_slice()[b as usize] == T_OPEN;
+    }
+}

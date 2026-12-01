@@ -1,0 +1,30 @@
+// The private state of the emitter (`lw_build`, `lw_post`, `lw_fence`, `lw_asm`, `lw_static`). Only those files
+// read or write it; their lane owns this file and adds what it needs here (a field with its
+// value in `new` and in `reset`), never to `lw.Lower`.
+import std.vec;
+
+pub struct St {
+    // the row order of the body being finished
+    pub order: vec.Vec<u32>,
+    // an id map of the pass running
+    pub map: vec.Vec<u32>,
+    // per row of the pass running: kept
+    pub live: vec.Vec<bool>,
+}
+
+pub fn new() -> St {
+    return St.{
+        order: vec.Vec::<u32>.new(),
+        map: vec.Vec::<u32>.new(),
+        live: vec.Vec::<bool>.new(),
+    };
+}
+
+impl St {
+    // Back to empty, for the next job.
+    pub fn reset(&mut self) {
+        self.order.clear();
+        self.map.clear();
+        self.live.clear();
+    }
+}

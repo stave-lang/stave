@@ -1,0 +1,430 @@
+// Tests of the shared state of lowering (`lw` and its state modules): the frame stack with its
+// stack heights, the value stack with the projection pool, the operand stack, the refusal
+// states, the fn stack of closure bodies, the owners, the builder rows, the job list with its
+// pools, the reason words, the frame dispatch into the files' entries, and a whole run over a
+// program while no form is lowered yet (every body a `?` with its reason).
+import bkinds;
+import captures;
+import dump;
+import dump_lir;
+import kinds;
+import lw;
+import lw_build_st;
+import lw_fn_st;
+import lw_job_st;
+import lw_known;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import tc_rows;
+import tc_traits;
+import test_kit;
+import typeck;
+import ir.model;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+// A lowering state over the program src, without kinds and before any job.
+fn bare(src: &str) -> lw.Lower {
+    let o = test_kit.single(src);
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let tq = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let bk = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    return lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+}
+
+// The program src through the body checker and the MIR, with a lowering state that holds its
+// type table.
+struct Prog {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    m: mir.Mir,
+    kn: lw_known.Known,
+    lo: lw.Lower,
+    // the types the table had before lowering took it
+    types: usize,
+    base: u64,
+}
+
+fn prog(src: &str) -> Prog {
+    let o = test_kit.single(src);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let m = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let types = sg.cx.tab.len();
+    let mut lo = lw.new(tq, bk, &o.ds, types);
+    lo.adopt(&mut sg.cx.tab);
+    return Prog.{ o: o, sg: sg, tc: tc, st: st, cp: cp, m: m, kn: kn, lo: lo, types: types, base: base };
+}
+
+// What a run over a program gave: the `lir` text, whether it ran to its end, and the jobs.
+struct Run {
+    text: vec.Vec<u8>,
+    done: bool,
+    jobs: usize,
+    refused: usize,
+    partial: bool,
+}
+
+fn lowered(src: &str) -> Run {
+    let mut p = prog(src);
+    debug.assert(p.sg.cx.tab.len() == 0 && p.lo.tab.len() == p.types, "the signatures keep an empty table while lowering runs");
+    let mut module = model.Module.new();
+    let done = lw.lower(&mut p.lo, &mut module, &p.sg, &p.o.ds, &p.o.fl, &p.o.md, &p.o.nm, &p.o.set, &p.o.toks, &p.o.cut, &p.o.tree, &p.tc, &p.st, &p.cp, &p.m, &p.kn, true, 0, p.base);
+    p.lo.adopt(&mut p.sg.cx.tab);
+    debug.assert(p.sg.cx.tab.len() >= p.types && p.lo.tab.len() == 0, "the table goes back with every type it had");
+    let mut refused: usize = 0;
+    for j in 0..p.lo.jobs.len() {
+        if p.lo.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED { refused = refused + 1; }
+    }
+    return Run.{ text: dump_lir.lir_txt(&module, &p.lo), done: done, jobs: p.lo.jobs.len(), refused: refused, partial: dump_lir.partial(&p.lo) };
+}
+
+fn count(hay: &[u8], needle: &str) -> usize {
+    let n = mem.str_bytes(needle);
+    let mut c: usize = 0;
+    let mut i: usize = 0;
+    while i + n.len() <= hay.len() {
+        if hay[i..i + n.len()].eq(n) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+test fn frames_keep_their_words_and_heights() {
+    let mut lo = bare("fn main() {}\n");
+    debug.assert(lo.frames() == 0, "no frame at first");
+    lo.value(lw.opnd(model.O_VALUE, 7), 3);
+    lo.push_op(lw.opnd(model.O_CONST, 1), 3);
+    lo.push_pat(40, lw.M_REF_MUT, 9, true);
+    let top = lo.frames() - 1;
+    debug.assert(lo.f_op.as_slice()[top] == lw.F_PAT && lo.f_n.as_slice()[top] == 40, "op and node");
+    debug.assert(lo.f_a.as_slice()[top] == lw.M_REF_MUT as u32 && lo.f_b.as_slice()[top] == 9 && lo.f_c.as_slice()[top] == 1, "words a, b, c");
+    debug.assert(lo.f_ph.as_slice()[top] == 0 && lo.f_d.as_slice()[top] == 0, "phase and word d start at 0");
+    debug.assert(lo.left(top, 0) && lo.pushed_ops(top) == 0, "nothing left yet");
+    lo.unit_value();
+    lo.push_op(lw.NO, NONE);
+    debug.assert(lo.left(top, 1) && !lo.left(top, 0) && lo.pushed_ops(top) == 1, "one value and one operand since the push");
+    lo.phase(top, 2);
+    lo.push_expr(41, NONE);
+    debug.assert(lo.frames() == 2 && lo.f_ph.as_slice()[top] == 2, "a child above, the phase kept");
+    debug.assert(lo.left(1, 0) && lo.f_a.as_slice()[1] == NONE, "the child starts from the heights there are");
+    lo.pop_frame();
+    lo.pop_frame();
+    debug.assert(lo.frames() == 0 && lo.f_a.len() == 0 && lo.f_vb.len() == 0 && lo.f_ob.len() == 0, "every column popped");
+    debug.assert(lo.values() == 2 && lo.ops.len() == 2, "popping a frame leaves the stacks");
+}
+
+test fn pushers_give_each_op_its_words() {
+    let mut lo = bare("fn main() {}\n");
+    lo.push_args(5, 2, 3);
+    lo.push_operand(6, 11, 20, 30);
+    lo.push_bind(7, 100, 110);
+    lo.push_match(8, true);
+    lo.push_closure(9, 4, 77);
+    lo.push_ensures(55, true);
+    lo.push_vec_assoc(56, 1, 2, 3);
+    lo.push_glue(88);
+    let ops = [lw.F_ARGS, lw.F_OPERAND, lw.F_BIND, lw.F_MATCH, lw.F_CLOSURE, lw.F_ENSURES, lw.F_VEC_ASSOC, lw.F_GLUE];
+    let a = [2u32, 11, 100, 1, 4, 1, 1, 88];
+    let b = [3u32, 20, 110, 0, 77, 0, 2, 0];
+    for k in 0..ops.len() {
+        debug.assert(lo.f_op.as_slice()[k] == ops[k], "the op");
+        debug.assert(lo.f_a.as_slice()[k] == a[k] && lo.f_b.as_slice()[k] == b[k], "words a and b");
+    }
+    debug.assert(lo.f_c.as_slice()[1] == 30 && lo.f_c.as_slice()[6] == 3, "word c");
+    debug.assert(lo.f_n.as_slice()[7] == NONE, "a glue frame has no node");
+}
+
+test fn ranges_are_apart() {
+    debug.assert(lw.F_STMT < lw.R_CHAIN && lw.F_OPERAND < lw.R_PAT && lw.F_MATCH < lw.R_LOOP, "core, chain, pattern");
+    debug.assert(lw.F_FOR < lw.R_CLOSURE && lw.F_CLOSURE < lw.R_CONTRACT && lw.F_VEC_ASSOC < lw.R_FN, "loop, closure, contract");
+    debug.assert(lw.F_UNBUILT < lw.R_FN_BODY && lw.R_FN_BODY < lw.R_FN_GLUE && lw.R_FN_GLUE < lw.R_FN_DISPATCH && lw.R_FN_DISPATCH < lw.R_END, "the fn range");
+}
+
+test fn values_and_projections() {
+    let mut lo = bare("fn main() {}\n");
+    lo.value(lw.opnd(model.O_VALUE, 1), 10);
+    lo.place_value(lw.B_LOCAL, 4, NONE, 4, 20);
+    lo.proj(1, lw.PJ_FIELD, 2, 0, lw.NO, 21, NONE);
+    lo.proj(1, lw.PJ_ELEM, 0, 0, lw.opnd(model.O_VALUE, 9), 22, 300);
+    debug.assert(lo.e_kind.as_slice()[1] == lw.E_PLACE && lo.e_ty.as_slice()[1] == 22, "the place has the last step's type");
+    debug.assert(lo.e_pn.as_slice()[1] == 2 && lo.pj_kind.len() == 2, "two steps");
+    lo.place_value(lw.B_MEM, lw.opnd(model.O_VALUE, 5), 30, NONE, 31);
+    lo.proj(2, lw.PJ_ENUM_FIELD, 1, 0, lw.NO, 32, NONE);
+    debug.assert(lo.pj_kind.len() == 3, "the upper place's step follows");
+    // a step on the lower place, whose rows are no longer the pool's last: they move
+    lo.proj(1, lw.PJ_FIELD, 7, 0, lw.NO, 23, NONE);
+    let p = lo.e_plo.as_slice()[1] as usize;
+    debug.assert(lo.e_pn.as_slice()[1] == 3 && p + 3 == lo.pj_kind.len(), "its three steps end the pool");
+    debug.assert(lo.pj_kind.as_slice()[p] == lw.PJ_FIELD && lo.pj_a.as_slice()[p] == 2, "the first step kept");
+    debug.assert(lo.pj_kind.as_slice()[p + 1] == lw.PJ_ELEM && lo.pj_tok.as_slice()[p + 1] == 300, "the second step kept");
+    debug.assert(lo.pj_a.as_slice()[p + 2] == 7 && lo.e_ty.as_slice()[1] == 23, "the new step last");
+    let q = lo.e_plo.as_slice()[2] as usize;
+    debug.assert(lo.e_pn.as_slice()[2] == 1 && lo.pj_kind.as_slice()[q] == lw.PJ_ENUM_FIELD, "the upper place untouched");
+    lo.dup_value(1);
+    debug.assert(lo.values() == 4 && lo.e_pn.as_slice()[3] == 3 && lo.e_root.as_slice()[3] == 4 && lo.e_base.as_slice()[3] == lw.B_LOCAL, "a copy with the base and steps");
+    lo.proj(3, lw.PJ_FIELD, 1, 0, lw.NO, 24, NONE);
+    debug.assert(lo.e_pn.as_slice()[1] == 3 && lo.e_ty.as_slice()[1] == 23, "a step on the copy leaves the original");
+    lo.pop_value();
+    lo.pop_value();
+    debug.assert(lo.values() == 2 && lo.e_pn.as_slice()[1] == 3, "the lower place lives on");
+    lo.set_value(1, lw.opnd(model.O_VALUE, 8), 23);
+    debug.assert(lo.e_kind.as_slice()[1] == lw.E_V && lo.e_pn.as_slice()[1] == 0, "a place that was read is a value");
+    lo.set_never(0);
+    debug.assert(lo.e_kind.as_slice()[0] == lw.E_NEVER && lo.e_op.as_slice()[0] == lw.NO, "a path that ended");
+    lo.pop_values(2);
+    debug.assert(lo.values() == 0 && lo.pj_kind.len() == 0 && lo.pj_op.len() == 0 && lo.e_pm.len() == 0, "everything popped, the pool empty");
+    lo.unit_value();
+    lo.never_value();
+    debug.assert(lo.e_kind.as_slice()[0] == lw.E_UNIT && lo.e_kind.as_slice()[1] == lw.E_NEVER, "unit and never");
+}
+
+test fn operands_wait_in_order() {
+    let mut lo = bare("fn main() {}\n");
+    debug.assert(lw.o_kind(lw.opnd(model.O_FUNC, 12)) == model.O_FUNC && lw.o_id(lw.opnd(model.O_FUNC, 12)) == 12, "an operand's two parts");
+    debug.assert(lw.opnd(model.O_TYPE, 0xffff_ffff) != lw.NO, "no operand is NO");
+    for k in 0..5usize {
+        lo.push_op(lw.opnd(model.O_VALUE, k as% u32), k as% u32 + 100);
+    }
+    let mut out = vec.Vec::<u64>.new();
+    out.push(lw.NO);
+    lo.ops_out(3, &mut out);
+    debug.assert(out.len() == 4 && lw.o_id(out.as_slice()[1]) == 2 && lw.o_id(out.as_slice()[3]) == 4, "the last three, in order, after what out held");
+    debug.assert(lo.ops.len() == 2 && lo.ops_ty.len() == 2 && lo.ops_ty.as_slice()[1] == 101, "two wait on");
+    lo.drop_ops(2);
+    debug.assert(lo.ops.len() == 0 && lo.ops_ty.len() == 0, "none waits");
+}
+
+test fn the_first_refusal_stays() {
+    let mut lo = bare("fn main() {}\n");
+    debug.assert(lo.going() && lo.state == lw.S_OK, "a job starts open to lowering");
+    lo.unsupported(lw.U_VECTOR, "splat");
+    debug.assert(!lo.going() && lo.state == lw.S_PARTIAL && lo.why == lw.U_VECTOR, "refused");
+    lo.internal(3, "later");
+    lo.refuse(3, "later");
+    lo.stub(lw.U_CORE, "core_frame");
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_VECTOR && lo.what.as_slice().eq(mem.str_bytes("splat")), "the first reason and word");
+    let mut li = bare("fn main() {}\n");
+    li.internal(9, "two rows for one drop");
+    li.unsupported(lw.U_CORE, "x");
+    debug.assert(li.state == lw.S_INTERNAL && li.err_tok == 9 && li.err_msg.as_slice().eq(mem.str_bytes("two rows for one drop")), "an internal error stays too");
+    let mut lr = bare("fn main() {}\n");
+    lr.refuse(NONE, "f16 constant");
+    debug.assert(lr.state == lw.S_REFUSED && !lr.going(), "stage0's refusal");
+    lr.run_unsupported(lw.U_MONO, "roots");
+    lr.run_unsupported(lw.U_ASM, "assemble");
+    debug.assert(lr.run_why == lw.U_MONO && lr.run_what.as_slice().eq(mem.str_bytes("roots")), "the run's first reason");
+}
+
+test fn reason_words_are_their_own() {
+    let all = [lw.U_FACT, lw.U_FN_COERCION, lw.U_CONST_IF, lw.U_CONST_VALUE, lw.U_INST_FEATURES, lw.U_VECTOR, lw.U_CHUNK_LOOP, lw.U_NOT_CHECKED, lw.U_ERROR, lw.U_MIR, lw.U_BUILD, lw.U_POST, lw.U_FENCE, lw.U_ASM, lw.U_STATIC, lw.U_MONO, lw.U_JOBS, lw.U_FACTS, lw.U_FN, lw.U_JOIN, lw.U_PLACE, lw.U_CALL, lw.U_SCHED, lw.U_TEMP, lw.U_DROP, lw.U_GLUE, lw.U_CORE, lw.U_OPS, lw.U_LIT, lw.U_CHAIN, lw.U_CALLX, lw.U_BUILTIN, lw.U_FMT, lw.U_LOOP, lw.U_CHUNK, lw.U_MATCH, lw.U_PAT, lw.U_CLOSURE, lw.U_CONTRACT, lw.U_DISPATCH, lw.U_SIMD, lw.U_FORM];
+    for i in 0..all.len() {
+        let a = mem.str_bytes(lw.why_text(all[i]));
+        debug.assert(a.len() > 1, "every reason has a word");
+        for k in 0..a.len() {
+            debug.assert(a[k] == 45 || (a[k] >= 97 && a[k] <= 122), "a word of lower-case letters and `-`");
+        }
+        for j in 0..i {
+            debug.assert(!a.eq(mem.str_bytes(lw.why_text(all[j]))), "no two reasons share a word");
+        }
+    }
+    debug.assert(mem.str_bytes(lw.why_text(0)).eq(mem.str_bytes("?")) && mem.str_bytes(lw.why_text(200)).eq(mem.str_bytes("?")), "no reason has no word");
+    debug.assert(mem.str_bytes(lw.why_text(lw.U_FN_COERCION)).eq(mem.str_bytes("fn-coercion")) && mem.str_bytes(lw.why_text(lw.U_SIMD)).eq(mem.str_bytes("simd")), "the list and the numbers agree at both ends");
+}
+
+test fn a_closure_body_is_built_inside_its_fn() {
+    let mut lo = bare("fn main() {}\n");
+    let l0 = lo.add_owner(10, 1, true, false, false);
+    let l1 = lo.add_owner(11, 2, false, true, false);
+    debug.assert(l0 == 0 && l1 == 1 && lo.owners() == 2, "two locals");
+    let ps = [5u32, 6];
+    lo.fresh_fs(&ps, 7);
+    debug.assert(lo.f.params.len() == 2 && lo.f.ret == 7 && lo.f.slot.len() == 2 && lo.f.vals.len() == 2, "a fn with room for the owners");
+    debug.assert(lo.f.slot.as_slice()[1] == lw.NO && lo.f.state_of(1) == lw.GONE, "no slot, no value");
+    lo.f.set_state(1, lw.FULL);
+    lo.f.deleted = 3;
+    lo.f.cur = 44;
+    let b = lo.f.b.block();
+    lo.f.b.cur = b;
+    debug.assert(lo.open(), "a current block without a terminator: the path is open");
+    let none = vec.Vec::<u32>.new();
+    lo.push_fs(none.as_slice(), NONE);
+    debug.assert(lo.fstack.len() == 1 && lo.f.deleted == 0 && lo.f.cur == NONE && lo.f.b.blocks() == 0 && !lo.open(), "a fresh fn, the outer one waiting");
+    debug.assert(lo.f.slot.len() == 2 && lo.f.state_of(1) == lw.GONE, "the closure body sees the owners, none with a value of its own");
+    let t = lo.add_owner(NONE, 9, true, true, true);
+    debug.assert(t == 2 && lo.l_temp.as_slice()[2] && lo.f.slot.len() == 3 && lo.t_home.len() == 3, "a temporary of the closure body");
+    lo.cut_owners(2);
+    lo.pop_fs();
+    debug.assert(lo.fstack.len() == 0 && lo.f.deleted == 3 && lo.f.cur == 44 && lo.f.state_of(1) == lw.FULL && lo.open(), "the outer fn as it was");
+    debug.assert(lo.owners() == 2 && lo.t_to.len() == 2 && lo.going(), "the owners as they were");
+    lo.pop_fs();
+    debug.assert(lo.state == lw.S_INTERNAL, "no fn around the outermost one");
+}
+
+test fn an_instance_has_one_job() {
+    let mut lo = bare("fn main() {}\n");
+    let none = vec.Vec::<u32>.new();
+    let a = [0u32, 5, 0];
+    let b = [0u32, 6, 0];
+    let j0 = lo.inst_job(0, none.as_slice(), NONE);
+    let j1 = lo.inst_job(0, &a, j0);
+    let j2 = lo.inst_job(0, &b, j0);
+    debug.assert(j0 == 0 && j1 == 1 && j2 == 2 && lo.jobs.len() == 3, "three instances of one decl");
+    debug.assert(lo.inst_job(0, &a, j2) == j1 && lo.inst_job(0, none.as_slice(), j2) == j0 && lo.jobs.len() == 3, "an instance asked for again is its job");
+    debug.assert(lo.jobs.parent.as_slice()[1] == j0 && lo.jobs.depth(1) == 1, "the first asker is the parent");
+    let g = lo.glue_job(77, j1);
+    let j4 = lo.inst_job(3, &a, g);
+    debug.assert(g == 3 && j4 == 4 && lo.jobs.ty.as_slice()[3] == 77 && lo.keys.args_of(3).len() == 0, "a glue job is a node without arguments");
+    debug.assert(lo.keys.args_of(1).eq(&a) && lo.keys.args_of(4).eq(&a) && lo.keys.args_of(0).len() == 0, "the keys hold each job's arguments");
+    debug.assert(lo.inst_job(3, &a, NONE) == j4 && lo.inst_job(3, &b, NONE) == 5, "the same arguments of another decl are another instance");
+}
+
+test fn fn_state_sizes() {
+    let mut f = lw_fn_st.new();
+    debug.assert(f.joins() == 0 && f.loops() == 0 && f.scopes() == 0 && f.k == NONE && f.point_kind == lw_fn_st.PT_END, "nothing made");
+    debug.assert(f.state_of(100) == lw_fn_st.GONE, "an owner past the states holds nothing");
+    f.set_state(3, lw_fn_st.FULL);
+    debug.assert(f.st.len() == 4 && f.state_of(3) == lw_fn_st.FULL && f.state_of(2) == lw_fn_st.GONE, "the states grow to the owner");
+    f.grow(6);
+    debug.assert(f.slot.len() == 6 && f.vals.len() == 6 && f.slot.as_slice()[5] == lw_fn_st.NO, "room for six owners");
+    f.sc_lo.push(0);
+    f.sc_local.push(1);
+    f.sc_local.push(2);
+    f.sc_lo.push(2);
+    f.sc_local.push(5);
+    let (a, b) = f.scope_range(0);
+    let (c, d) = f.scope_range(1);
+    debug.assert(a == 0 && b == 2 && c == 2 && d == 3, "the locals of each open scope");
+    f.holds.push(1);
+    f.gm_on = true;
+    f.run_on = true;
+    f.ticket = true;
+    f.wb_tok.push(1);
+    f.j_blk.push(1);
+    f.lp_head.push(0);
+    let ps = [9u32];
+    f.reset(&ps, 8, 2);
+    debug.assert(f.slot.len() == 2 && f.st.len() == 2 && f.params.len() == 1 && f.ret == 8, "reset to a fn of two owners");
+    debug.assert(f.scopes() == 0 && f.joins() == 0 && f.loops() == 0 && f.holds.len() == 0 && !f.gm_on && !f.run_on && !f.ticket && f.wb_tok.len() == 0 && f.sc_local.len() == 0, "nothing of the fn before");
+}
+
+test fn builder_rows() {
+    let mut b = lw_build_st.new();
+    debug.assert(b.blocks() == 0 && b.cur == NONE && !b.is_open(NONE), "no block, no current block");
+    let b0 = b.block();
+    let b1 = b.block();
+    debug.assert(b0 == 0 && b1 == 1 && b.is_open(0) && b.b_par_n.as_slice()[1] == 0 && b.b_topnd.as_slice()[0] == lw_build_st.NO, "blocks in the order made, open");
+    b.b_term.as_mut_slice()[0] = model.TM_RET;
+    debug.assert(!b.is_open(0) && b.is_open(1), "a terminated block is closed");
+    let v = b.value(7, b1, NONE);
+    let w = b.value(8, b1, 0);
+    debug.assert(v == 0 && w == 1 && b.values() == 2 && b.v_ins.as_slice()[0] == NONE && b.v_blk.as_slice()[1] == 1, "values in the order made");
+    b.slots.push(0);
+    b.bad = 1;
+    b.clear();
+    debug.assert(b.blocks() == 0 && b.values() == 0 && b.insts() == 0 && b.slots.len() == 0 && b.bad == 0 && b.cur == NONE, "cleared");
+}
+
+test fn jobs_and_their_rows() {
+    let mut js = lw_job_st.new();
+    let none = vec.Vec::<u32>.new();
+    let nob = vec.Vec::<u8>.new();
+    let a3 = [0u32, 17, 0];
+    let j0 = js.add_inst(5, NONE);
+    js.begin(0);
+    let r0 = js.add_req(lw_job_st.R_INST, 9, &a3);
+    let r1 = js.add_req(lw_job_st.R_GLUE, 17, none.as_slice());
+    debug.assert(r0 == 0 && r1 == 1, "requests are numbered within their job");
+    let s0 = js.add_str(mem.str_bytes("ab"));
+    let ps = [1u32, 2];
+    let sc = [4u32];
+    let f0 = js.add_fn(NONE, &ps, 3, 0, &sc, NONE);
+    let f1 = js.add_fn(0, none.as_slice(), NONE, 1, none.as_slice(), 77);
+    debug.assert(s0 == 0 && f0 == 0 && f1 == 1, "strings and fns too");
+    js.sites.push(100);
+    js.intrs.push(3);
+    js.end(0, lw_job_st.D_LOWERED, 0, nob.as_slice());
+    let j1 = js.add_inst(9, j0);
+    let j2 = js.add_glue(17, j0);
+    let j3 = js.add_inst(6, j1);
+    debug.assert(j1 == 1 && j2 == 2 && j3 == 3 && js.len() == 4, "jobs in the order asked for");
+    debug.assert(js.kind.as_slice()[2] == lw_job_st.J_GLUE && js.decl.as_slice()[2] == NONE && js.ty.as_slice()[2] == 17, "a glue job has a type and no decl");
+    debug.assert(js.depth(0) == 0 && js.depth(2) == 1 && js.depth(3) == 2, "the chain to the root");
+    // job 1 makes rows and is refused: none of them stays
+    js.begin(1);
+    let r2 = js.add_req(lw_job_st.R_CLOSURE, 0, none.as_slice());
+    let s1 = js.add_str(mem.str_bytes("cde"));
+    debug.assert(r2 == 0 && s1 == 0, "the next job numbers from 0 again");
+    let _ = js.add_fn(NONE, &ps, NONE, 2, &sc, NONE);
+    js.sites.push(200);
+    js.end(1, lw_job_st.D_REFUSED, 7, mem.str_bytes("splat"));
+    debug.assert(js.done.as_slice()[1] == lw_job_st.D_REFUSED && js.why.as_slice()[1] == 7 && js.what_of(1).eq(mem.str_bytes("splat")), "its reason and word");
+    debug.assert(js.what_of(0).len() == 0, "a lowered job has no word");
+    debug.assert(js.rq_kind.len() == 2 && js.rq_args.len() == 3 && js.st_lo.len() == 1 && js.st_bytes.len() == 2, "its requests and strings are gone");
+    debug.assert(js.fo_k.len() == 2 && js.fo_params.len() == 2 && js.fo_sites.len() == 1 && js.sites.len() == 1 && js.intrs.len() == 1, "its fns and sites are gone");
+    // job 2 makes one fn; the rows of each job
+    js.begin(2);
+    let f2 = js.add_fn(NONE, &ps, NONE, 2, none.as_slice(), NONE);
+    js.end(2, lw_job_st.D_LOWERED, 0, nob.as_slice());
+    debug.assert(f2 == 2 && js.str_of(0).eq(mem.str_bytes("ab")), "rows go on after the refused job's");
+    let (a, b) = lw_job_st.rows_of(js.fo_lo.as_slice(), 0, js.fo_k.len());
+    let (c, d) = lw_job_st.rows_of(js.fo_lo.as_slice(), 1, js.fo_k.len());
+    let (e, g) = lw_job_st.rows_of(js.fo_lo.as_slice(), 2, js.fo_k.len());
+    debug.assert(a == 0 && b == 2 && c == 2 && d == 2 && e == 2 && g == 3, "two fns, none, one");
+    debug.assert(js.job_of_fn(0) == 0 && js.job_of_fn(1) == 0 && js.job_of_fn(2) == 2, "the job of a fn");
+    debug.assert(js.fo_k.as_slice()[1] == 0 && js.fo_tok.as_slice()[1] == 77 && js.fo_ret.as_slice()[0] == 3 && js.fo_body.as_slice()[2] == 2, "a fn's columns");
+    debug.assert(js.rq_job.as_slice()[0] == NONE && js.rq_a.as_slice()[1] == 17, "a request waits for its job");
+}
+
+test fn a_frame_reaches_its_file() {
+    let mut p = prog("fn main() {}\n");
+    let mut m = model.Module.new();
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, tc: &p.tc, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let ops = [lw.F_EXPR, lw.F_ARGS, lw.F_PAT, lw.F_MATCH, lw.F_FOR, lw.F_CLOSURE, lw.F_ENTRY, lw.F_VEC, lw.F_BODY, lw.R_FN_BODY, lw.F_GLUE, lw.R_FN_GLUE, lw.F_UNBUILT, lw.R_FN_DISPATCH, lw.R_END, 0];
+    let why = [lw.U_CORE, lw.U_CALLX, lw.U_PAT, lw.U_MATCH, lw.U_LOOP, lw.U_CLOSURE, lw.U_CONTRACT, lw.U_SIMD, lw.U_FN, lw.U_FN, lw.U_GLUE, lw.U_GLUE, lw.U_DISPATCH, lw.U_DISPATCH, lw.U_FORM, lw.U_FORM];
+    for k in 0..ops.len() {
+        p.lo.state = lw.S_OK;
+        p.lo.frame(ops[k], 0);
+        p.lo.run(&x, &mut m);
+        debug.assert(p.lo.state == lw.S_PARTIAL && p.lo.why == why[k], "the op's file answers, with its own reason");
+        debug.assert(p.lo.frames() == 1, "a refused job's frames wait for the job's end");
+        p.lo.pop_frame();
+    }
+    // the entry points of the syntax forms: each form's file answers
+    p.lo.state = lw.S_OK;
+    p.lo.enter_expr(&x, 0, NONE);
+    debug.assert(p.lo.state != lw.S_OK, "a row that is no expression, or a form not written");
+}
+
+test fn every_body_is_a_job_with_its_reason() {
+    let r = lowered("struct P { a: u32 }\n\nfn get(p: &P) -> u32 {\n    return p.a;\n}\n\nfn id<T>(x: T) -> T {\n    return x;\n}\n\nfn main() {\n    let p = P.{ a: 1 };\n    let _ = id::<u32>(get(&p));\n}\n");
+    debug.assert(r.done && r.partial, "the run ends, not whole");
+    debug.assert(r.jobs == 3 && r.refused == 3, "one job per fn body, none lowered");
+    debug.assert(test_kit.has(r.text.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" debug lowered ?\n"), "the first line is marked");
+    debug.assert(test_kit.has(r.text.as_slice(), "\nrun ? mono roots\n"), "the run's reason");
+    debug.assert(count(r.text.as_slice(), "\njob d") == 3 && count(r.text.as_slice(), " ? fn fn_frame\n") == 3, "each body refused by the first part not written");
+    debug.assert(count(r.text.as_slice(), "\n") == 5 && count(r.text.as_slice(), "\nfn @") == 0, "nothing else: no module was assembled");
+}
+
+test fn a_body_with_an_error_is_never_lowered() {
+    let r = lowered("fn bad() -> u32 {\n    return true;\n}\n\nfn main() {}\n");
+    debug.assert(r.done && r.jobs == 2 && r.refused == 2, "two bodies, both refused");
+    debug.assert(count(r.text.as_slice(), " ? error\n") == 1 && count(r.text.as_slice(), " ? fn fn_frame\n") == 1, "the one with the type error for that reason");
+}
