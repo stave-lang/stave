@@ -41,7 +41,7 @@ xm_min_fixed_refuse=7
 # KIND:FLOOR, the records compared of each kind over all inputs
 xm_min_kinds="option:12084 file:16125 fn-masked:152956 str:32588 stub.main:1007 stub.signal:1003 stub.thread:72
   stub.fallback:4 stub.fma32:4 stub.fma64:4 stub.start:1007 panic-names:4 site-file:16126 fnpath:144900
-  site-table:1007 pc-table:1007 stack-table:1007 reserve-table:1007 bss:2058 data:1247 entry:1007 end:1007"
+  site-table:1007 pc-table:1007 stack-table:1007 reserve-table:1007 bss:2058 data:1248 entry:1007 end:1007"
 xm_dir="$OUT/x64mod"
 xm_fixed="$xm_dir/fixed"
 mkdir -p "$xm_dir"
