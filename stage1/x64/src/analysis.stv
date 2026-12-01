@@ -1,0 +1,32 @@
+// The one analysis pass of the code generator: the reverse postorder of the reachable blocks,
+// loop nesting depth, and value liveness as the block-local register cache needs it: which
+// values are used outside their defining block (they live in their frame home across block
+// boundaries) and which are used at all. Blocks and values are the fn's local ids.
+import ir.model;
+import std.vec;
+
+pub const NONE: u32 = model.NONE;
+
+pub struct Analysis {
+    // Reachable blocks in reverse postorder (block 0 first).
+    pub rpo: vec.Vec<u32>,
+    // Loop nesting depth per block (0: not in a loop; unreachable blocks 0).
+    pub loop_depth: vec.Vec<u16>,
+    // Defining block per value (`NONE`: no definition in a reachable block).
+    pub def_block: vec.Vec<u32>,
+    // Used in a reachable block other than its defining block.
+    pub escapes: vec.Vec<bool>,
+    // Used anywhere reachable.
+    pub used: vec.Vec<bool>,
+}
+
+// The analysis of fn `f` of `m`, which has a body.
+pub fn analyze(m: &model.Module, f: u32) -> Analysis {
+    return Analysis.{
+        rpo: vec.Vec::<u32>.new(),
+        loop_depth: vec.Vec::<u16>.new(),
+        def_block: vec.Vec::<u32>.new(),
+        escapes: vec.Vec::<bool>.new(),
+        used: vec.Vec::<bool>.new(),
+    };
+}

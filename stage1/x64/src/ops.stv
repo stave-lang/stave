@@ -1,0 +1,165 @@
+// Scalar instruction selection: integer ops in their trapping, wrapping, and saturating forms,
+// `f32` / `f64` arithmetic, compares, `select`, aggregates and enums, memory and address ops,
+// bounds checks, prefetches, and streaming stores. Each entry is called by `dispatch` with the
+// operands, result type `rt`, and result value `v` of one instruction; `clamp`, `half_to_f32`,
+// and `pointee` are also used by `cast` and the vector files.
+//
+// Integer values are held normalized to 64 bits, so most ops run at 64 bits; trapping ops on 32-
+// and 64-bit types use the native width and the flags, narrower ones check that the 64-bit
+// result is unchanged by normalization.
+import asm;
+import cg;
+import inst;
+import ir.arith;
+
+impl cg.Cg {
+    // `add sub mul` and their wrapping and saturating forms, `and or xor`, on ints of type t.
+    pub fn int_bin(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.int_bin"));
+    }
+
+    // `div rem` on ints.
+    pub fn int_divrem(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.int_divrem"));
+    }
+
+    pub fn int_neg(&mut self, t: arith.IntTy, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.int_neg"));
+    }
+
+    // `shl shr shl.wrap`.
+    pub fn shift(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, n: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.shift"));
+    }
+
+    // `popcount clz ctz`.
+    pub fn count(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.count"));
+    }
+
+    pub fn mul_wide(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.mul_wide"));
+    }
+
+    // `add sub mul div rem neg` on floats of precision p; `args`: the one or two operands.
+    pub fn float_op(&mut self, op: u16, p: inst.Prec, args: cg.Args, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.float_op"));
+    }
+
+    // `eq ne lt le gt ge` on any scalar kind: the bool result.
+    pub fn compare(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.compare"));
+    }
+
+    pub fn select(&mut self, c: cg.Opnd, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.select"));
+    }
+
+    // `not` on an int or a bool.
+    pub fn op_not(&mut self, a: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_not"));
+    }
+
+    // `make`: `args` are the fields or elements.
+    pub fn make(&mut self, args: cg.Args, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.make"));
+    }
+
+    pub fn get(&mut self, agg: cg.Opnd, k: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.get"));
+    }
+
+    pub fn set(&mut self, agg: cg.Opnd, k: cg.Opnd, val: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.set"));
+    }
+
+    // `enum.make`: `args` are the variant, then its fields.
+    pub fn enum_make(&mut self, args: cg.Args, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.enum_make"));
+    }
+
+    pub fn op_enum_tag(&mut self, e: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_enum_tag"));
+    }
+
+    // `enum.get`: field `fld` of variant `var` of the enum value e.
+    pub fn op_enum_get(&mut self, e: cg.Opnd, var: cg.Opnd, fld: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_enum_get"));
+    }
+
+    // `slot`: rt is the pointer type of the result.
+    pub fn op_slot(&mut self, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_slot"));
+    }
+
+    pub fn op_load(&mut self, p: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_load"));
+    }
+
+    pub fn op_store(&mut self, p: cg.Opnd, val: cg.Opnd) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_store"));
+    }
+
+    // `addr.field`: the address of field k behind p.
+    pub fn op_field_addr(&mut self, p: cg.Opnd, k: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_field_addr"));
+    }
+
+    pub fn op_enum_field_addr(&mut self, p: cg.Opnd, var: cg.Opnd, fld: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_enum_field_addr"));
+    }
+
+    pub fn elem_addr(&mut self, p: cg.Opnd, k: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.elem_addr"));
+    }
+
+    // `slice.make`: (pointer, length).
+    pub fn op_slice_make(&mut self, p: cg.Opnd, n: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_slice_make"));
+    }
+
+    // `slice.len` (`len`) or `slice.ptr`.
+    pub fn op_slice_part(&mut self, len: bool, s: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_slice_part"));
+    }
+
+    // `check.bounds`: traps `Bounds` unless k < n.
+    pub fn bounds(&mut self, k: cg.Opnd, n: cg.Opnd) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.bounds"));
+    }
+
+    // `mem.prefetch_*` (`op`: which) of element k behind p.
+    pub fn prefetch(&mut self, op: u16, p: cg.Opnd, k: cg.Opnd) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.prefetch"));
+    }
+
+    pub fn op_store_stream(&mut self, p: cg.Opnd, val: cg.Opnd) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_store_stream"));
+    }
+
+    pub fn op_fence_stream(&mut self) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_fence_stream"));
+    }
+
+    // `fn.make`: (code address, environment).
+    pub fn op_fn_make(&mut self, code: cg.Opnd, env: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.op_fn_make"));
+    }
+
+    // The pointee of pointer type pt.
+    pub fn pointee(&self, pt: u32) -> Result<u32, cg.Fault> {
+        return Result.Err(cg.not_built("ops.pointee"));
+    }
+
+    // Clamps r (a 64-bit result of exact arithmetic on normalized values) to the range of t;
+    // `signed_cmp` selects the comparison of the 64-bit value.
+    pub fn clamp(&mut self, r: asm.Gpr, t: arith.IntTy, lo: bool, hi: bool, signed_cmp: bool) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.clamp"));
+    }
+
+    // Converts the f16 (`bf16`: bf16) bits in g to an f32 in x, exactly; a NaN becomes the
+    // canonical quiet NaN with its sign kept.
+    pub fn half_to_f32(&mut self, g: asm.Gpr, bf16: bool, x: asm.Xmm) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("ops.half_to_f32"));
+    }
+}

@@ -1,0 +1,46 @@
+// The module level of the x86-64 back end: one symbol per fn with a body in text order
+// (`be.link`), the string literals, the compiler-emitted stubs and tables (`stubs`, `softfma`,
+// `compress.define`), the statics, the context of the per-fn generators (`cg.Ctx`), and each
+// fn's code (`func.compile`) defined in the image. `finish` adds the definitions that need every
+// fn defined: the PC table, and the stack and reserve tables the caller did not define.
+//
+// A fn whose compilation ends in `cg.FK_NOT_BUILT` stays declared and undefined, and is listed
+// in `Emitted.pending` with the entry that is not built; any other fault fails `emit`.
+import cg;
+import ir.model;
+import obj.image;
+import prims.ragged;
+import std.vec;
+
+// What `emit` defined.
+pub struct Emitted {
+    // Per FuncId: the fn's symbol (`cg.NONE` for a fn without a body).
+    pub func_syms: vec.Vec<u32>,
+    pub pc_table: u32,
+    // PC table rows in address order: the fn's symbol and the site of its name token.
+    pub pc_row_sym: vec.Vec<u32>,
+    pub pc_row_site: vec.Vec<u32>,
+    // Per FuncId: what the fn's code takes of the stack.
+    pub stack: vec.Vec<cg.StackUse>,
+    // Declared; defined by the caller or else by `finish`.
+    pub stack_table: u32,
+    pub reserve_table: u32,
+    // Slots of the reserve table the code reads.
+    pub reserve_count: usize,
+    // The fns left without code, in text order, and per such fn the entry that is not built.
+    pub pending: vec.Vec<u32>,
+    pub pending_entry: ragged.Ragged<u8>,
+}
+
+// Declares and defines everything of `m` in `img`, an x86-64 image: `release` selects release
+// code generation, `baseline` is the feature set every fn may use, `reserve_slots` per FuncId
+// the reserve-table slot the fn's entry probes (`cg.NONE`, and every fn past the end: none).
+pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
+    return Result.Err(cg.not_built("module.emit"));
+}
+
+// Defines the PC table, and the empty stack table and the zero reserve table unless the caller
+// defined them: the image's last state before the link.
+pub fn finish(img: &mut image.Image, e: &Emitted) -> Result<(), cg.Fault> {
+    return Result.Err(cg.not_built("module.finish"));
+}
