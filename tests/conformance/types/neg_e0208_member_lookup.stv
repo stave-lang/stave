@@ -1,0 +1,83 @@
+//~ CHECK-ONLY
+// E0208 for a member no lookup finds, in every expression position: a field read, written, or
+// borrowed; a method call on a struct, enum, tuple, scalar, vector, slice, or generic param's
+// value; an element past a tuple; a method without `self` called on a value; `max` of a scalar
+// (case `scalar-order`); a type-relative call and value; a struct literal's field. A step after
+// one is of the error type: nothing more is reported along the chain.
+struct S {
+    a: u32,
+    t: (u32, u32),
+}
+
+enum E {
+    A,
+    B(u32),
+}
+
+trait One {
+    fn one(&self) -> u32;
+}
+
+impl S {
+    fn mk(a: u32) -> S {
+        return S.{ a: a, t: (a, a) };
+    }
+
+    fn get(&self) -> u32 {
+        return self.a;
+    }
+}
+
+impl One for u32 {
+    fn one(&self) -> u32 {
+        return 1;
+    }
+}
+
+fn take(x: u32) -> u32 {
+    return x;
+}
+
+fn fields(s: S, r: &S, q: &mut S) -> u32 {
+    let a = s.nofield; //~ ERROR E0208
+    q.nofield = 1; //~ ERROR E0208
+    let b = take(r.nofield); //~ ERROR E0208
+    let c = &s.t.nofield; //~ ERROR E0208
+    let d = s.nofield.deeper.nomethod(); //~ ERROR E0208
+    return s.t.5; //~ ERROR E0208
+}
+
+fn methods(s: S, e: E, t: (u32, u32), x: u32, xs: &[u32]) -> u32 {
+    let a = s.nomethod(); //~ ERROR E0208
+    let b = e.nomethod(1); //~ ERROR E0208
+    let c = t.nomethod(); //~ ERROR E0208
+    let d = x.nomethod(); //~ ERROR E0208
+    let g = xs.nomethod(); //~ ERROR E0208
+    let h = s.get().nofield; //~ ERROR E0208
+    let i = s.mk(1); //~ ERROR E0208
+    let j = true.one(); //~ ERROR E0208
+    return x.max(x); //~ ERROR E0208
+}
+
+fn vector(v: f32x4) -> u32 {
+    return v.nomethod(); //~ ERROR E0208
+}
+
+fn generic<T: One>(x: &T) -> u32 {
+    return x.nofield; //~ ERROR E0208
+}
+
+fn through_type(x: u32) -> u32 {
+    let a = u32.nope(x); //~ ERROR E0208
+    let b = u32.nope; //~ ERROR E0208
+    let c = f32x4.nope; //~ ERROR E0208
+    return u32.count_ones(x); //~ ERROR E0208
+}
+
+fn literal() -> S {
+    return S.{ a: 1, t: (1, 1), nofield: 2 }; //~ ERROR E0208
+}
+
+fn main() -> i32 {
+    return 0;
+}

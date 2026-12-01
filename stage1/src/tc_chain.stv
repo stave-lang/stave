@@ -670,7 +670,7 @@ impl tc_rows.Typeck {
                     } else if u == NONE {
                         let recv = self.force(recv0);
                         let (m0, inst, b) = self.method_of(sg, ds, nm, r, recv, seg);
-                        if m0 == NOT_FOUND {
+                        if self.step_miss(sg, ds, nm, set, t, cut, tree, r, head, recv, m0, seg) {
                             // no method: the value is of the error type, whatever arguments follow
                             self.set_chain(r, S_VAL, ERR);
                             self.pos.as_mut_slice()[r] = tree.tok_end.as_slice()[c as usize];
@@ -752,7 +752,7 @@ impl tc_rows.Typeck {
                     }
                     let recv = self.force(recv0);
                     let (m, inst, b) = self.method_of(sg, ds, nm, r, recv, seg);
-                    if m == NOT_FOUND {
+                    if self.step_miss(sg, ds, nm, set, t, cut, tree, r, head, recv, m, seg) {
                         self.set_chain(r, S_VAL, ERR);
                         if close == q + 1 {
                             p = close + 1;
@@ -790,6 +790,12 @@ impl tc_rows.Typeck {
                             continue;
                         }
                     }
+                    let base = self.rel_base(sg, set, t, cut, tree, r, head, seg);
+                    if base != NONE && self.rel_miss(sg, ds, nm, set, t, cut, base, seg, r) {
+                        self.set_chain(r, S_VAL, ERR);
+                        p = q;
+                        continue;
+                    }
                     let _ = self.chain_value(r);
                     self.set_chain(r, S_ERR, UNK);
                     p = q;
@@ -799,6 +805,12 @@ impl tc_rows.Typeck {
                 let recv = self.force_e(a0);
                 // a field of a value of the error type is of it
                 let f = if recv == ERR then ERR else self.field_of(sg, ds, nm, recv, seg);
+                if recv != ERR && self.fabsent {
+                    // E0208 at the name: the value's type, a `Soa`'s for a column it lacks
+                    let col = self.fcol;
+                    let a = if col then peel_refs(&sg.cx.tab, recv) else recv;
+                    self.report_span(208, if col then tc_rows.C_COLUMN else 0u8, seg, seg, r as% u32, a, NONE, NONE);
+                }
                 let fd = self.fdecl;
                 if fd != NONE {
                     let kd = if self.fcol then tc_facts.T_COLUMN else tc_facts.T_FIELD;
@@ -813,6 +825,10 @@ impl tc_rows.Typeck {
                 let recv0 = self.chain_value(r);
                 let recv = self.force_e(recv0);
                 let e = if recv == ERR then ERR else self.tuple_field(&sg.cx.tab, set, t, cut, recv, p + 1);
+                if e == ERR && recv != ERR && recv != UNK && recv != NONE && self.chain.as_slice()[r] == S_VAL && tuple_miss(&sg.cx.tab, recv) {
+                    // E0208 at the index: no such element
+                    self.report_span(208, 0, p + 1, p + 1, r as% u32, recv, NONE, NONE);
+                }
                 if recv != ERR && recv != UNK && e != ERR && e != UNK {
                     let i = lit_index(tc_rows.tok_text(t, set, cut, self.it, p + 1, false)) as% u32;
                     let x = self.fact(p + 1, tc_facts.T_TUPLE, NONE, i, tc_facts.ref_depth(&sg.cx.tab, recv), 0, NONE, NONE);
@@ -1188,6 +1204,15 @@ impl tc_rows.Typeck {
         }
         if ds.kind.as_slice()[d as usize] == decls.DK_ENUM { return (NONE, self.err(), NONE); }
         let owner = if ds.kind.as_slice()[d as usize] == decls.DK_VARIANT then ds.parent.as_slice()[d as usize] else d;
+        // a name no field of d has: E0208 at it (the struct's or enum's name its type), whatever
+        // else the literal gives
+        let kk = tree.kids.row(sl);
+        for j in 0..kk.len() {
+            let nt = first_tok(tree, self.base + kk[j] as usize) - 2;
+            if tk(t, nt) == terminals.T_IDENT && tk(t, nt + 1) == terminals.T_COLON && member(ds, d, nm.tok_str.as_slice()[nt as usize]) == NONE {
+                self.report_span(208, tc_rows.C_LIT_FIELD, nt, nt, r as% u32, NONE, owner, NONE);
+            }
+        }
         let gl = sg.cx.gens.lo.as_slice();
         let lo = gl[owner as usize] as usize;
         let n = gl[owner as usize + 1] as usize - lo;
@@ -2047,9 +2072,85 @@ impl tc_rows.Typeck {
         return self.recv_method(sg, ds, recv, s);
     }
 
-    // Method s on a receiver value of type recv, as `method_of`.
+    // Whether member step seg of chain r (head row `head`), which the lookup did not take, is
+    // reported (the step is then of the error type), as stage0 decides it: on a value (receiver
+    // type recv), `method_of`'s answer m0 NOT_FOUND (`call_miss`), or a method without `self`
+    // (E0208); after a type (`rel_base`), `rel_miss`.
+    fn step_miss(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, head: usize, recv: u32, m0: u32, seg: u32) -> bool {
+        let val = self.chain.as_slice()[r] == S_VAL;
+        if m0 == NOT_FOUND {
+            if val { self.call_miss(sg, ds, nm, recv, seg, r as% u32); }
+            return true;
+        }
+        if m0 != NONE { return false; }
+        if val {
+            if self.lk != tc_rows.LK_NOSELF || recv == UNK { return false; }
+            self.report_span(208, 0, seg, seg, r as% u32, recv, NONE, NONE);
+            return true;
+        }
+        let base = self.rel_base(sg, set, t, cut, tree, r, head, seg);
+        return base != NONE && self.rel_miss(sg, ds, nm, set, t, cut, base, seg, r);
+    }
+
+    // The type a type-relative step (name token seg) after chain r's state looks its name up in,
+    // as stage0's `type_rel` takes it: a built-in type, a generic param, or an impl's `Self` of
+    // neither struct nor enum (`S_TYPE`); a built-in scalar type the head names (no use names
+    // it); a struct or enum named by a path, with its written arguments or none it takes. NONE
+    // for any other state (a generic struct or enum written without arguments: stage0's step is
+    // of the error type with no report, not modeled here).
+    fn rel_base(&mut self, sg: &mut sigs.Sigs, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, head: usize, seg: u32) -> u32 {
+        let st = self.chain.as_slice()[r];
+        let a = self.acc.as_slice()[r];
+        if st == S_TYPE {
+            if a == NONE || a == UNK || a == ERR || sg.cx.tab.tag_of(a) == types.TK_ADT { return NONE; }
+            return a;
+        }
+        if st == S_ADT {
+            let b = self.blo.as_slice()[r];
+            if b != NONE { return if b == UNK || b == ERR then NONE else b; }
+            let gl = sg.cx.gens.lo.as_slice();
+            if gl[a as usize + 1] != gl[a as usize] { return NONE; }
+            let tab = &mut sg.cx.tab;
+            tab.begin();
+            return tab.intern(types.TK_ADT, a, 0);
+        }
+        if st == S_ERR && a == NONE && seg == tree.tok_end.as_slice()[head] + 1 && tree.kids.row(head).len() == 0 {
+            let (pk, px, _) = sigs.prim_of(tc_rows.tok_text(t, set, cut, self.it, first_tok(tree, head), false));
+            if pk == 1 { return sigs.scalar_ty(&mut sg.cx.tab, px); }
+        }
+        return NONE;
+    }
+
+    // Type-relative step seg (of chain row r) after type base, reported as stage0's `type_rel`
+    // reports it: E0208 case `reserved` for a reserved name of a vector; else, unless a built-in
+    // of a vector or mask takes the name, E0208 for none (`rel_lookup`) and E0908 for two.
+    // Whether it reported.
+    fn rel_miss(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, base: u32, seg: u32, r: usize) -> bool {
+        if sg.cx.tab.tag_of(base) == types.TK_VECTOR && tc_rows.tok_text(t, set, cut, self.it, seg, false).eq(mem.str_bytes("load_first_fault")) {
+            let mask = tc_builtins.mask_of(&mut sg.cx.tab, base);
+            self.report_span(208, tc_rows.C_RESERVED, seg, seg, r as% u32, base, mask, NONE);
+            return true;
+        }
+        let s = nm.tok_str.as_slice()[seg as usize];
+        if self.bt.type_rel(&sg.cx.tab, base, s) != UNK { return false; }
+        let lk = self.rel_lookup(sg, ds, base, s);
+        if lk == tc_rows.LK_ABSENT {
+            self.report_span(208, 0, seg, seg, r as% u32, base, NONE, NONE);
+            return true;
+        }
+        if lk == tc_rows.LK_AMBIG {
+            self.report_amb(seg, r as% u32);
+            return true;
+        }
+        return false;
+    }
+
+    // Method s on a receiver value of type recv, as `method_of`; the answer in `lk`. NOT_FOUND
+    // when stage0's lookup finds none (`LK_ABSENT`; `LK_NOBOUND` for a param), or two
+    // (`LK_AMBIG`).
     pub fn recv_method(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, recv: u32, s: u32) -> (u32, u32, u32) {
         self.lv = 0;
+        self.lk = tc_rows.LK_OPEN;
         if s == NONE || recv == UNK || recv == NONE { return (NONE, NONE, NONE); }
         // stage0's `lookup_method`: the inherent impls and built-ins of every level, outside in
         // (a reference has no built-in), then the trait impls of every level, a param's bounds
@@ -2057,7 +2158,7 @@ impl tc_rows.Typeck {
         let mut c = recv;
         while sg.cx.tab.tag_of(c) == types.TK_REF {
             let (m, i, b, open) = self.headless_method(sg, ds, c, s, true);
-            if m != NONE || open { return (m, i, b); }
+            if m != NONE || open { return self.looked(m, i, b); }
             c = sg.cx.tab.b_of(c);
             self.lv = self.lv + 1;
         }
@@ -2065,31 +2166,52 @@ impl tc_rows.Typeck {
         let ct = sg.cx.tab.tag_of(last);
         if ct == types.TK_ADT {
             let (m, i, b, open) = self.adt_inherent(sg, ds, last, s);
-            if m != NONE || open { return (m, i, b); }
+            if m != NONE || open { return self.looked(m, i, b); }
         }
         if ct != types.TK_PARAM {
             let (m, i, b, open) = self.headless_method(sg, ds, last, s, true);
-            if m != NONE || open { return (m, i, b); }
+            if m != NONE || open { return self.looked(m, i, b); }
         }
         if ct != types.TK_PARAM && ct != types.TK_ADT {
             let (bi, bc) = builtin_callee(self.bt.method(&sg.cx.tab, last, s), last);
-            if bi != NONE { return (bi, bc, NONE); }
+            if bi != NONE { return self.looked(bi, bc, NONE); }
         }
         // the trait levels are counted from the receiver again
         c = recv;
         self.lv = 0;
         while sg.cx.tab.tag_of(c) == types.TK_REF {
             let (m, i, b, open) = self.headless_method(sg, ds, c, s, false);
-            if m != NONE || open { return (m, i, b); }
+            if m != NONE || open { return self.looked(m, i, b); }
             c = sg.cx.tab.b_of(c);
             self.lv = self.lv + 1;
         }
-        if ct == types.TK_PARAM { return self.bound_method(sg, ds, last, s); }
-        if ct == types.TK_ADT { return self.adt_trait(sg, ds, last, s); }
-        let (m, i, b, open) = self.headless_method(sg, ds, last, s, false);
-        if m != NONE || open { return (m, i, b); }
-        // a built-in type: no impl and no built-in has the method
-        if builtin_kind(ct) { return (NOT_FOUND, NONE, NONE); }
+        if ct == types.TK_PARAM {
+            let (m, i, b) = self.bound_method(sg, ds, last, s);
+            return if m == NOT_FOUND then (m, i, b) else self.looked(m, i, b);
+        }
+        if ct == types.TK_ADT {
+            let (m, i, b, open) = self.adt_trait(sg, ds, last, s);
+            if m != NONE || open { return self.looked(m, i, b); }
+        } else {
+            let (m, i, b, open) = self.headless_method(sg, ds, last, s, false);
+            if m != NONE || open { return self.looked(m, i, b); }
+        }
+        // a struct, enum, or built-in type: no impl and no built-in has the method
+        if ct == types.TK_ADT || builtin_kind(ct) {
+            self.lk = tc_rows.LK_ABSENT;
+            return (NOT_FOUND, NONE, NONE);
+        }
+        return (NONE, NONE, NONE);
+    }
+
+    // A lookup's answer (method, `Self`, bindings row): found, else open or two (`lk` as the
+    // lookup left it), the latter NOT_FOUND.
+    fn looked(&mut self, m: u32, i: u32, b: u32) -> (u32, u32, u32) {
+        if m != NONE {
+            self.lk = tc_rows.LK_FOUND;
+            return (m, i, b);
+        }
+        if self.lk == tc_rows.LK_AMBIG { return (NOT_FOUND, NONE, NONE); }
         return (NONE, NONE, NONE);
     }
 
@@ -2135,16 +2257,23 @@ impl tc_rows.Typeck {
         return self.field_sym(sg, ds, recv, nm.tok_str.as_slice()[seg as usize]);
     }
 
-    // Field named s of a value of type recv; no such field is stage0's E0208 (not reported
-    // here): the error type.
+    // Field named s of a value of type recv; no such field is stage0's E0208 (reported by the
+    // caller): the error type, with `fabsent` set (and `fcol` for a column).
     fn field_sym(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, recv: u32, s: u32) -> u32 {
         self.fdecl = NONE;
+        self.fabsent = false;
+        self.fcol = false;
         if recv == UNK || is_lit(recv) { return UNK; }
         if recv == NONE { return self.err(); }
         if recv == ERR { return ERR; }
         let tab = &mut sg.cx.tab;
         let mut inner = peel_refs(tab, recv);
-        if tab.tag_of(inner) != types.TK_ADT { return ERR; }
+        let it = tab.tag_of(inner);
+        if it != types.TK_ADT {
+            // a trait's `Self` and `never` are not modeled here
+            self.fabsent = it != types.TK_SELF && it != types.TK_NEVER;
+            return ERR;
+        }
         // a `Soa<P>` outside its module: column s, field s of the struct P as a `[F]` place
         let column = tab.a_of(inner) == self.soa && self.module != self.soa_mod;
         if column {
@@ -2154,9 +2283,12 @@ impl tc_rows.Typeck {
             if tab.tag_of(inner) != types.TK_ADT { return self.err(); }
         }
         let d = tab.a_of(inner);
-        if ds.kind.as_slice()[d as usize] != decls.DK_STRUCT { return ERR; }
-        let f = member(ds, d, s);
-        if f == NONE { return ERR; }
+        let f = if ds.kind.as_slice()[d as usize] != decls.DK_STRUCT then NONE else member(ds, d, s);
+        if f == NONE {
+            self.fabsent = true;
+            self.fcol = column;
+            return ERR;
+        }
         let ft = sg.cx.ty.as_slice()[f as usize];
         if ft == ERR { return ERR; }
         if ft == NONE { return self.err(); }
@@ -2289,6 +2421,13 @@ fn lit_index(b: &[u8]) -> usize {
         v = v * 10 + (b[i] - 48) as usize;
     }
     return v;
+}
+
+// Whether a tuple element step on a value of type recv (no element of it) is stage0's E0208: a
+// trait's `Self` and `never` are not modeled here.
+fn tuple_miss(tab: &types.Table, recv: u32) -> bool {
+    let tag = tab.tag_of(peel_refs(tab, recv));
+    return tag != types.TK_SELF && tag != types.TK_NEVER;
 }
 
 fn is_lit(v: u32) -> bool {

@@ -1,0 +1,95 @@
+//~ CHECK-ONLY
+// E0908 in every position of a method lookup: a call on a value (also through a reference), a
+// call and a value through the type, a pattern step, a param with two bounds that supply the
+// method, two instances of one generic trait (case `impls`; `impls-static` for a method without
+// `self`), three traits (the first two by declaration). The step is of the error type: its
+// arguments get no type context and nothing more is reported along the chain.
+trait K1 {
+    fn k(self) -> u32;
+}
+
+trait K2 {
+    fn k(self) -> u32;
+}
+
+trait K3 {
+    fn k(self) -> u32;
+}
+
+trait G<T> {
+    fn g(&self) -> u32;
+    fn gs() -> u32;
+}
+
+struct S {
+    a: u32,
+}
+
+impl K3 for u32 {
+    fn k(self) -> u32 {
+        return 3;
+    }
+}
+
+impl K2 for u32 {
+    fn k(self) -> u32 {
+        return 2;
+    }
+}
+
+impl K1 for u32 {
+    fn k(self) -> u32 {
+        return 1;
+    }
+}
+
+impl G<u8> for S {
+    fn g(&self) -> u32 {
+        return 8;
+    }
+
+    fn gs() -> u32 {
+        return 8;
+    }
+}
+
+impl G<u16> for S {
+    fn g(&self) -> u32 {
+        return 16;
+    }
+
+    fn gs() -> u32 {
+        return 16;
+    }
+}
+
+fn on_value(x: u32, r: &u32) -> u32 {
+    let a = x.k(); //~ ERROR E0908
+    let b = r.k(5); //~ ERROR E0908
+    return x.k().nofield; //~ ERROR E0908
+}
+
+fn through_type(x: u32) -> u32 {
+    let f = u32.k; //~ ERROR E0908
+    return u32.k(x); //~ ERROR E0908
+}
+
+fn pattern(x: u32) -> u32 {
+    return match x {
+        u32.k => 0, //~ ERROR E0908
+        _ => 1,
+    };
+}
+
+fn bounds<T: K1 + K2>(t: T) -> u32 {
+    return t.k(); //~ ERROR E0908
+}
+
+fn instances(s: &S) -> u32 {
+    let a = s.g(); //~ ERROR E0908
+    return S.gs(); //~ ERROR E0908
+}
+
+fn main() -> i32 {
+    return 0;
+}

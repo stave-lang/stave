@@ -23,11 +23,12 @@
 # given twice in a struct literal: E0105; a private field or column: E0106; a view argument for a
 # param without `view`: E0414 outside its `drop` case). The shapes with a message of their
 # own (LATER) are cut from stage0's lines; a private field or method reached by a value has
-# E0106's plain message, so the E0106 lines of stage1 need only be among stage0's. E0208 for a
-# field a pattern names that its type lacks has the plain message of the member lookups stage1
-# does not report yet: of stage0's plain E0208 lines, those stage1 also has are kept, in stage0's
-# order and count, and compared with stage1's lines like the rest. So are the E0208 lines of case
-# `reserved` (a reserved vector name as a pattern step), which stage1 reports there only.
+# E0106's plain message, so the E0106 lines of stage1 need only be among stage0's. The member
+# lookups (E0208, E0908) stage1 reports where it decides them (a field, element, method, or
+# type-relative step; a pattern's field or path step), not elsewhere (a struct literal's field,
+# an f-string hole, a `for` source's `next`, a step whose lookup it does not decide): of
+# stage0's E0208 lines (but the pattern shape of S1_SHAPES) and E0908 lines, those stage1 also
+# has are kept, in stage0's order and count, and compared with stage1's lines like the rest.
 #
 # Every root's `sigs.txt` and `kinds.txt` must be stage0's.
 #
@@ -381,12 +382,11 @@ if [ "${1:-}" = "--one" ]; then
     else
       sigs="$(wc -l < "$d/0/sigs.txt") $(wc -l < "$d/0/kinds.txt")"
     fi
-    plain='^{"kind":"diagnostic","code":"E0208","severity":"error","message":"no method or field `'
-    reserved='^{"kind":"diagnostic","code":"E0208","severity":"error","message":"`[^`]*` is reserved'
-    { grep "$plain" "$d/1/diags.txt"; grep "$reserved" "$d/1/diags.txt"; } > "$d/1/diags.plain" || true
+    member='^\{"kind":"diagnostic","code":"E0(208|908)","severity":"error","message":"'
+    { grep -E "$member" "$d/1/diags.txt" || true; } | grep -v '"message":"a pattern of `' > "$d/1/diags.plain" || true
     grep -E "$S1_SOME" "$d/1/diags.txt" > "$d/1/diags.rec" || true
-    # stage0's lines of stage1's codes and shapes, and its plain E0208 and recursion lines stage1
-    # also has, in stage0's order and count
+    # stage0's lines of stage1's codes and shapes, and its member lookup and recursion lines
+    # stage1 also has, in stage0's order and count
     { grep -nE "^\{\"kind\":\"diagnostic\",(\"code\":\"(($S1_CODES)\"|E0005\",\"severity\":\"error\",\"message\":\"(brackets|expression))|$S1_SHAPES)" "$d/0/diags.txt" | grep -vE "$LATER" || true
       grep -nxFf "$d/1/diags.plain" "$d/0/diags.txt" || true
       grep -nxFf "$d/1/diags.rec" "$d/0/diags.txt" || true

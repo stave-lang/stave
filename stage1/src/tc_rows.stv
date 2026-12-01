@@ -222,6 +222,14 @@ pub struct Typeck {
     pub lv: u32,
     pub fdecl: u32,
     pub fcol: bool,
+    // the answer of the last member lookup (`LK_*`), and whether the last `field_sym` found that
+    // the value has no field of the name (its E0208 is the caller's)
+    pub lk: u8,
+    pub fabsent: bool,
+    // E0908: the pair of the last lookup that answered `LK_AMBIG` (`AMB_W` words, `tc_method`),
+    // and the pairs the rows of the code name (`x` of a row: the start of its words)
+    pub amb_c: vec.Vec<u32>,
+    pub amb: vec.Vec<u32>,
     // the coercion sites of a fn type, their coercions decided when the body's check ends
     // (`tc_closure.fn_coercions`): node, wanted type
     pub fq_node: vec.Vec<u32>,
@@ -232,6 +240,22 @@ pub const LIT_INT: u32 = 0xffff_fff0;
 // A method lookup's callee when stage0's lookup finds no method or two (its E0208, E0901, or
 // E0908, not reported here): the call is of the error type.
 pub const NOT_FOUND: u32 = 0xffff_fefa;
+// The answer of a member lookup, as stage0's `lookup_method` gives it: found; found, a method
+// without `self` (a call on a value is E0208, a type names it as any other); absent (E0208); two
+// traits, or two instances of one trait, supply it (E0908, the pair in `amb_c`); a generic param
+// no bound of which has it (E0901, not reported here); not decided here (an answer not given yet,
+// a form this stage does not take).
+pub const LK_FOUND: u8 = 0;
+pub const LK_NOSELF: u8 = 1;
+pub const LK_ABSENT: u8 = 2;
+pub const LK_AMBIG: u8 = 3;
+pub const LK_NOBOUND: u8 = 4;
+pub const LK_OPEN: u8 = 5;
+// The words of an E0908 pair: the two traits, the two method decls the labels name, the two
+// trait instances (`TK_ADT` keys of the trait with the arguments of the impl or bound), the
+// method the first supplies (an impl's), the instance of its impl (a `TK_ADT` key of the impl
+// with its arguments; NONE: a bound's), the type the lookup met it at.
+pub const AMB_W: usize = 9;
 pub const LIT_FLOAT: u32 = 0xffff_fff1;
 pub const WHY_DECL: u32 = 0x8000_0000;
 
@@ -274,6 +298,17 @@ pub const C_INFER: u8 = 2;
 // type a holds no finite value of).
 pub const C_MALFORMED: u8 = 1;
 pub const C_FLOAT_RANGE: u8 = 2;
+// E0208 cases `column` (a = the `Soa` type), `scalar-order` (a = the receiver type),
+// `dependency` (a = the receiver type, b = the package); E0208 (case 0) at a member step: a = the
+// type. E0908 at a step (cases 0, `impls`, `impls-static`): x = the pair's start in `amb`.
+pub const C_COLUMN: u8 = 4;
+pub const C_SCALAR_ORDER: u8 = 5;
+pub const C_DEPENDENCY: u8 = 6;
+// E0208 (case 0) at a struct literal's field name its struct or variant lacks: b = the struct or
+// enum, whose name is the type.
+pub const C_LIT_FIELD: u8 = 7;
+pub const C_IMPLS: u8 = 1;
+pub const C_IMPLS_STATIC: u8 = 2;
 // E0201 case `arity`: a = the arguments taken, b = given, x = the call's first token.
 pub const C_ARITY: u8 = 15;
 // E0201 case `type-args`: a = the generic arguments taken, b = given; the span is the list.
