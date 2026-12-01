@@ -23,8 +23,8 @@ else
   echo "stage1-be-gate: x64evex: $n compared, $m equal"
   case "$n" in '' | *[!0-9]*) n=0 ;; esac
   # The case list only grows: a count below the floor is a cut list, not a passing gate.
-  if [ "$n" -lt 127744 ]; then
-    echo "stage1-be-gate: x64evex: $n cases, the floor is 127744"
+  if [ "$n" -lt 128469 ]; then
+    echo "stage1-be-gate: x64evex: $n cases, the floor is 128469"
     fail=1
   fi
   if [ "$n" = 0 ] || [ "$n" != "$m" ]; then
