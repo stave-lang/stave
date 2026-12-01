@@ -1,0 +1,70 @@
+stave.ir 4 "x86_64-linux-v2" debug checked
+type t0 int s 32
+type t1 bool
+type t2 int u 8
+site 0 "src/tr.stv" 1 1 tr.main
+site 1 "src/tr.stv" 2 3 tr.kinds
+site 2 "src/tr.stv" 3 5 tr.kinds
+site 3 "lib/other.stv" 9 9 tr.kinds
+main @0
+fn @0 tr.main() -> t0 site 0 {
+b0():
+  ret 0
+}
+fn @1 tr.kinds(t2) -> t0 site 1 {
+b0(%0: t2):
+  switch %0 0:b1() 1:b2() 2:b3() 3:b4() 4:b5() 5:b6() 6:b7() 7:b8() 8:b9() 9:b10() _:b11()
+b1():
+  panic.contract () !1
+  unreachable
+b2():
+  panic.deadlock () !1
+  unreachable
+b3():
+  panic.div_by_zero () !2
+  unreachable
+b4():
+  panic.out_of_memory () !2
+  unreachable
+b5():
+  panic.stack_overflow () !3
+  unreachable
+b6():
+  panic.unsupported_cpu () !3
+  unreachable
+b7():
+  panic.bounds () !1
+  unreachable
+b8():
+  panic.bounds () !2
+  unreachable
+b9():
+  panic.bounds () !1
+  unreachable
+b10():
+  panic.bounds ()
+  unreachable
+b11():
+  ret 0
+}
+fn @2 tr.no_site(t1) -> t0 {
+b0(%0: t1):
+  cbr %0 b1() b2()
+b1():
+  panic.overflow ()
+  unreachable
+b2():
+  panic.overflow ()
+  panic.contract ()
+  unreachable
+}
+fn @3 tr.after_call(t1) -> t0 site 2 {
+b0(%0: t1):
+  %1 = call t0 @0 !2
+  cbr %0 b1() b2()
+b1():
+  panic.unwrap () !3
+  unreachable
+b2():
+  ret %1
+}
