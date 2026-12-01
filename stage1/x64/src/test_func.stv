@@ -1,0 +1,175 @@
+// Tests of the fn core on frame shapes: a fn without a frame, the largest frame without a probe
+// and the smallest with one, callee-saved registers saved below the locals, and the reserve
+// probe at entry.
+import asm;
+import cg;
+import func;
+import regs;
+import roles;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn loaded(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" debug checked\n");
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = load.load(o.as_slice());
+    debug.assert(ld.ok(), "the text loads");
+    return ld;
+}
+
+// Whether `code` starts with the bytes written as hex in `want`.
+fn starts_with(code: &[u8], want: &str) -> bool {
+    let mut h = vec.Vec::<u8>.new();
+    let n = mem.str_bytes(want).len() / 2;
+    if code.len() < n { return false; }
+    for k in 0..n {
+        bytes.push_hex(&mut h, code[k] as u64, 2);
+    }
+    return h.as_slice().eq(mem.str_bytes(want));
+}
+
+fn is_code(code: &[u8], want: &str) -> bool {
+    return code.len() * 2 == mem.str_bytes(want).len() && starts_with(code, want);
+}
+
+fn empty() -> read.Loaded {
+    let lines = ["main @0", "fn @0 t.f() {", "b0():", "  ret", "}"];
+    return loaded(&lines);
+}
+
+test fn a_fn_without_values_has_no_frame() {
+    let ld = empty();
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &cx, 0) {
+        Result.Ok(c) => {
+            // push rbp; mov rbp, rsp; jmp epilogue; leave; ret
+            debug.assert(is_code(c.code.code.as_slice(), "554889e5e900000000c9c3"), "no `sub rsp`");
+            debug.assert(c.stack.frame == 16 && !c.stack.traps, "the return address and the saved rbp");
+            debug.assert(c.code.relocs.len() == 0 && c.code.lines.len() == 0, "no relocation, no line row");
+        }
+        Result.Err(e) => { debug.assert(false, "it compiles"); }
+    }
+}
+
+test fn a_frame_is_probed_from_one_page_up() {
+    let lines = ["type t0 int u 8", "type t1 array t0 4080", "type t2 array t0 4096", "type t3 array t0 4081", "main @3", "fn @0 t.a() -> t1 {", "b0():", "  unreachable", "}", "fn @1 t.b() -> t2 {", "b0():", "  unreachable", "}", "fn @2 t.c() -> t3 {", "b0():", "  unreachable", "}", "fn @3 t.fa() {", "b0():", "  %0 = call t1 @0", "  ret", "}", "fn @4 t.fb() {", "b0():", "  %0 = call t2 @1", "  ret", "}", "fn @5 t.fc() {", "b0():", "  %0 = call t3 @2", "  ret", "}"];
+    let ld = loaded(&lines);
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &cx, 3) {
+        Result.Ok(c) => {
+            // sub rsp, 4080; lea rdi, [rbp - 4080]; call
+            debug.assert(starts_with(c.code.code.as_slice(), "554889e54881ecf00f0000488dbd10f0ffffe8"), "one `sub`, no probe");
+            debug.assert(c.stack.frame == 4096, "16 and the frame");
+            debug.assert(c.code.relocs.len() == 1 && c.code.relocs[0].sym == 0 && c.code.relocs[0].addend == -4 && c.code.relocs[0].offset == 19, "the call");
+        }
+        Result.Err(e) => { debug.assert(false, "it compiles"); }
+    }
+    match func.compile(&ld.m, &cx, 4) {
+        Result.Ok(c) => {
+            // sub rsp, 4096; or qword [rsp], 0; lea rdi, [rbp - 4096]
+            debug.assert(starts_with(c.code.code.as_slice(), "554889e54881ec0010000048830c2400488dbd00f0ffffe8"), "a page: touched");
+            debug.assert(c.stack.frame == 4112, "16 and the frame");
+        }
+        Result.Err(e) => { debug.assert(false, "it compiles"); }
+    }
+    match func.compile(&ld.m, &cx, 5) {
+        Result.Ok(c) => {
+            // 4081 bytes take 4088 of home, 4096 of frame
+            debug.assert(starts_with(c.code.code.as_slice(), "554889e54881ec0010000048830c2400488dbd08f0ffffe8"), "the frame is rounded up to 16");
+            debug.assert(c.stack.frame == 4112, "16 and the frame");
+        }
+        Result.Err(e) => { debug.assert(false, "it compiles"); }
+    }
+}
+
+test fn callee_saved_registers_the_cache_used_are_saved_below_the_locals() {
+    let ld = empty();
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    // the cache hands out the seven caller-saved registers first, then rbx
+    let mut last: u8 = 255;
+    for k in 0..8u32 {
+        match g.alloc_g() {
+            Result.Ok(r) => { last = r.num(); }
+            Result.Err(e) => { debug.assert(false, "a register is free"); }
+        }
+    }
+    debug.assert(last == 3 && g.used_callee == regs.bit(asm.RBX), "the eighth temporary is rbx");
+    match g.finish(cg.NONE) {
+        Result.Ok(c) => {
+            // push rbp; mov rbp, rsp; sub rsp, 16; mov [rbp - 8], rbx | mov rbx, [rbp - 8]; leave; ret
+            debug.assert(is_code(c.code.code.as_slice(), "554889e54883ec1048895df8488b5df8c9c3"), "saved in the prologue, restored in the epilogue");
+            debug.assert(c.stack.frame == 32, "the save slot rounds the frame to 16");
+        }
+        Result.Err(e) => { debug.assert(false, "it finishes"); }
+    }
+    let mut h = cg.Cg.new(&ld.m, &cx, 0);
+    match h.alloc_frame(24, 8) {
+        Result.Ok(off) => { debug.assert(off == -24, "24 bytes of locals"); }
+        Result.Err(e) => { debug.assert(false, "a frame"); }
+    }
+    for k in 0..9u32 {
+        match h.alloc_g() {
+            Result.Ok(r) => { last = r.num(); }
+            Result.Err(e) => { debug.assert(false, "a register is free"); }
+        }
+    }
+    debug.assert(last == 12, "the ninth temporary is r12");
+    match h.finish(cg.NONE) {
+        Result.Ok(c) => {
+            // locals 24 -> 32; rbx at rbp - 40, r12 at rbp - 48; the frame is 48
+            debug.assert(is_code(c.code.code.as_slice(), "554889e54883ec3048895dd84c8965d0488b5dd84c8b65d0c9c3"), "two saves below the rounded locals");
+            debug.assert(c.stack.frame == 64, "16 and the frame");
+        }
+        Result.Err(e) => { debug.assert(false, "it finishes"); }
+    }
+    for k in 0..4u32 {
+        match h.alloc_g() {
+            Result.Ok(r) => { debug.assert(k < 3, "twelve registers"); }
+            Result.Err(e) => { debug.assert(k == 3, "then none"); }
+        }
+    }
+}
+
+test fn a_fn_with_a_reserve_slot_probes_at_entry() {
+    let ld = empty();
+    let mut cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    cx.reserve_slots.push(2);
+    match func.compile(&ld.m, &cx, 0) {
+        Result.Ok(c) => {
+            // push rbp; mov rbp, rsp; mov r11, [rip + table + 16]
+            debug.assert(starts_with(c.code.code.as_slice(), "554889e54c8b1d00000000"), "the reserve word is read first");
+            debug.assert(c.code.relocs.len() == 1 && c.code.relocs[0].sym == cx.reserve_sym && c.code.relocs[0].offset == 7 && c.code.relocs[0].addend == 12, "slot 2 of the reserve table");
+            debug.assert(c.code.code.len() > 40 && c.stack.frame == 16, "the probe loop takes no stack");
+        }
+        Result.Err(e) => { debug.assert(false, "it compiles"); }
+    }
+    let mut none = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    none.reserve_slots.push(cg.NONE);
+    match func.compile(&ld.m, &none, 0) {
+        Result.Ok(c) => { debug.assert(c.code.code.len() == 11, "no slot, no probe"); }
+        Result.Err(e) => { debug.assert(false, "it compiles"); }
+    }
+}
+
+test fn release_code_generation_is_not_built() {
+    let ld = empty();
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &cx, 0) {
+        Result.Ok(c) => { debug.assert(false, "release is another unit's"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_NOT_BUILT && e.msg.as_slice().eq(mem.str_bytes("func.release")), "marked"); }
+    }
+    match func.compile(&ld.m, &cx, 7) {
+        Result.Ok(c) => { debug.assert(false, "no such fn"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "malformed"); }
+    }
+}

@@ -1,0 +1,130 @@
+stave.ir 4 "x86_64-linux-v2" debug checked
+type t0 int u 8
+type t1 int u 64
+type t2 int s 32
+type t3 int s 64
+type t4 float 32
+type t5 float 64
+type t6 bool
+type t7 str
+type t8 ref t7
+type t9 tuple t3 t3
+type t10 tuple t3 t3 t3
+type t11 fntype t3 -> t3
+str s0 "branch"
+site 0 "src/cfg.stv" 1 4 cfg.main
+site 1 "src/cfg.stv" 3 5 cfg.swap
+site 2 "src/cfg.stv" 4 5 cfg.swap
+main @0
+fn @0 cfg.main() -> t2 site 0 {
+b0():
+  ret 0
+}
+fn @1 cfg.id(t3) -> t3 {
+b0(%0: t3):
+  ret %0
+}
+fn @2 cfg.swap(t3, t3, t6) -> t3 site 1 {
+b0(%0: t3, %1: t3, %2: t6):
+  br b1(%0, %1)
+b1(%3: t3, %4: t3):
+  cbr %2 b1(%4, %3) b2(%3)
+b2(%5: t3):
+  ret %5
+}
+fn @3 cfg.swap_f(t5, t5, t6) -> t5 {
+b0(%0: t5, %1: t5, %2: t6):
+  br b1(%0, %1, 0x0000000000000000)
+b1(%3: t5, %4: t5, %5: t5):
+  cbr %2 b1(%4, %3, 0x4000000000000000) b2(%5)
+b2(%6: t5):
+  ret %6
+}
+fn @4 cfg.swap_m(t9, t9, t10, t10, t6) -> t10 {
+b0(%0: t9, %1: t9, %2: t10, %3: t10, %4: t6):
+  br b1(%0, %1, %2, %3)
+b1(%5: t9, %6: t9, %7: t10, %8: t10):
+  cbr %4 b1(%6, %5, %8, %7) b2(%7)
+b2(%9: t10):
+  ret %9
+}
+fn @5 cfg.consts(t6) -> t3 {
+b0(%0: t6):
+  cbr %0 b1(5, 4294967296123, s0, @1) b1(0, -1, s0, @1)
+b1(%1: t3, %2: t3, %3: t8, %4: t11):
+  %5 = call.ind t3 %4 %2
+  ret %1
+}
+fn @6 cfg.branches(t6, t6, t6, t6, t3) -> t3 {
+b0(%0: t6, %1: t6, %2: t6, %3: t6, %4: t3):
+  cbr %0 b1() b2()
+b1():
+  cbr %1 b3() b2()
+b2():
+  cbr %2 b4(%4) b3()
+b3():
+  cbr %3 b5() b4(7)
+b4(%5: t3):
+  ret %5
+b5():
+  cbr %0 b6() b5()
+b6():
+  unreachable
+}
+fn @7 cfg.loop_reload(t3, t5, t6) -> t5 {
+b0(%0: t3, %1: t5, %2: t6):
+  br b1(%0, %1)
+b1(%3: t3, %4: t5):
+  %5 = call t3 @1 %3
+  cbr %2 b1(%5, %4) b2()
+b2():
+  %6 = call t3 @1 %0
+  ret %1
+}
+fn @8 cfg.switch3(t3) -> t3 {
+b0(%0: t3):
+  switch %0 1:b1() 2:b2() -5:b3() _:b4()
+b1():
+  ret 10
+b2():
+  ret 20
+b3():
+  ret 30
+b4():
+  ret 40
+}
+fn @9 cfg.switch_tree(t3) -> t3 {
+b0(%0: t3):
+  switch %0 9:b1(9) -3:b2() 4294967296:b1(1) 7:b2() 0:b3() -9223372036854775808:b2() 100:b1(2) 55:b3() 12:b2() 13:b1(3) 14:b3() _:b1(0)
+b1(%1: t3):
+  ret %1
+b2():
+  ret 2
+b3():
+  ret 3
+}
+fn @10 cfg.switch_u(t1, t0) -> t1 {
+b0(%0: t1, %1: t0):
+  switch %0 9:b1() 3:b2() 18446744073709551615:b1() 7:b2() 0:b3() 9223372036854775808:b2() 100:b1() _:b4(%0)
+b1():
+  switch %1 0:b2() 255:b3() _:b4(1)
+b2():
+  ret 2
+b3():
+  ret 3
+b4(%2: t1):
+  ret %2
+}
+fn @11 cfg.float_params(t4, t5) -> t4 {
+b0(%0: t4, %1: t5):
+  br b1(%0, 0x3fc00000)
+b1(%2: t4, %3: t4):
+  %4 = call t3 @1 1
+  br b2(%2, %3)
+b2(%5: t4, %6: t4):
+  ret %5
+}
+fn @12 cfg.empty() {
+b0():
+  ret
+}
