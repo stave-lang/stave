@@ -1,47 +1,979 @@
 // The fn core of the code generator: `compile` (one fn of a module to its code and stack use),
-// the block loop, the prologue and epilogue, branches with their block-param moves, `switch`,
-// returns, calls by the Stave calling convention (`abi`), trap stubs, and the vector constants
-// after the code. Each instruction goes through `dispatch`.
+// the entry (params arrive by the ABI), the block loop in reverse postorder, branches with their
+// block-param copies, `switch`, returns, the prologue and epilogue, trap stubs, and the vector
+// constants after the code. Each instruction goes through `dispatch`.
+//
+// The frame: `rbp` is the frame pointer; the locals lie below it, then the callee-saved
+// registers the cache used, the whole rounded up to 16. A frame of a page or more is probed page
+// by page. A fn with a 32- or 64-byte-aligned value realigns its stack: the return address and
+// the caller's `rbp` are copied below the aligned boundary and the entry frame address is kept
+// at `[rbp - 8]`.
 import abi;
+import analysis;
 import asm;
 import cg;
+import inst;
+import lay;
+import regs;
+import ir.generated.ir_text_terminals as tk;
 import ir.model;
+import ir.types;
+import obj.stub;
+import std.mem;
+import std.vec;
 
 pub struct Compiled {
     pub code: asm.FuncCode,
     pub stack: cg.StackUse,
 }
 
+// The `rbp` displacement of the stack argument at `off` above the return address.
+fn stack_arg_disp(off: u32) -> Result<i32, cg.Fault> {
+    if off > 0x7fff_ffef { return Result.Err(cg.unsup("stack arguments beyond 2 GiB")); }
+    return Result.Ok((off as% i32) + 16);
+}
+
+// The entry of a fn on the alternate stack, before anything touches the stack: unless `rsp` is
+// on the thread's alternate signal stack already, or the thread has none yet, `rsp` moves to its
+// top with a copy of the return address, so the fn's frame and everything it calls lie there.
+// Reads the thread's block (`fs:[0]`); uses both scratch registers.
+fn alt_entry(p: &mut asm.Asm) -> Result<(), cg.Fault> {
+    let skip = p.new_label();
+    // mov r11, fs:[0]
+    let load: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    p.raw(&load);
+    cg.ck(p.mov_rm(asm.Size.Q, cg.S1, asm.Mem.base(cg.S0, stub.BLOCK_ALT_SIZE as% i32)))?;
+    cg.ck(p.alu_ri(inst.AluOp.Cmp, asm.Size.Q, cg.S1, 0))?;
+    cg.ck(p.jcc(asm.Cond.E, skip))?;
+    cg.ck(p.mov_rm(asm.Size.Q, cg.S0, asm.Mem.base(cg.S0, stub.BLOCK_ALT_TOP as% i32)))?;
+    // top - rsp below the size: on the alternate stack
+    p.alu_rr(inst.AluOp.Sub, asm.Size.Q, cg.S0, asm.RSP);
+    p.alu_rr(inst.AluOp.Cmp, asm.Size.Q, cg.S0, cg.S1);
+    cg.ck(p.jcc(asm.Cond.B, skip))?;
+    cg.ck(p.mov_rm(asm.Size.Q, cg.S1, asm.Mem.base(asm.RSP, 0)))?;
+    p.alu_rr(inst.AluOp.Add, asm.Size.Q, asm.RSP, cg.S0);
+    p.push(cg.S1);
+    return cg.ck(p.bind(skip));
+}
+
+// `sub rsp, total`, page by page from a page up so a large frame cannot jump the guard page.
+fn sub_frame(p: &mut asm.Asm, total: u32) -> Result<(), cg.Fault> {
+    if total == 0 { return Result.Ok(()); }
+    let pages = total / 4096;
+    if pages == 0 { return cg.ck(p.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, total as i64)); }
+    if pages <= 8 {
+        for k in 0..pages {
+            cg.ck(p.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, 4096))?;
+            cg.ck(p.alu_mi(inst.AluOp.Or, asm.Size.Q, asm.Mem.base(asm.RSP, 0), 0))?;
+        }
+    } else {
+        cg.ck(p.mov_ri(asm.Size.Q, cg.S0, pages as i64))?;
+        let top = p.new_label();
+        cg.ck(p.bind(top))?;
+        cg.ck(p.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, 4096))?;
+        cg.ck(p.alu_mi(inst.AluOp.Or, asm.Size.Q, asm.Mem.base(asm.RSP, 0), 0))?;
+        cg.ck(p.alu_ri(inst.AluOp.Sub, asm.Size.Q, cg.S0, 1))?;
+        cg.ck(p.jcc(asm.Cond.Ne, top))?;
+    }
+    let rest = total % 4096;
+    if rest > 0 { cg.ck(p.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, rest as i64))?; }
+    return Result.Ok(());
+}
+
+fn finished(r: Result<asm.FuncCode, asm.EncError>) -> Result<asm.FuncCode, cg.Fault> {
+    match r {
+        Result.Ok(c) => { return Result.Ok(c); }
+        Result.Err(e) => {
+            let mut msg = vec.Vec::<u8>.new();
+            asm.push_error(&mut msg, &e);
+            return Result.Err(cg.Fault.{ kind: cg.FK_ENCODE, msg: msg });
+        }
+    }
+}
+
+// Whether a value of class c needs a frame aligned above 16 (`above`: 16 or 32).
+fn over_aligned(c: Option<abi.VCls>, above: u32) -> bool {
+    match c {
+        Option.Some(x) => {
+            match x {
+                abi.VCls.V.{ size } => { return size > above; }
+                abi.VCls.M.{ size: _, al } => { return al > above; }
+                _ => { return false; }
+            }
+        }
+        Option.None => { return false; }
+    }
+}
+
 // Compiles fn `f` of `m`, which has a body, with the symbols and classes of `cx`.
 pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
-    return Result.Err(cg.not_built("func.compile"));
+    if (f as usize) >= m.fns() { return Result.Err(cg.bad("unknown function")); }
+    if !m.has_body(f as usize) { return Result.Err(cg.bad("function has no body")); }
+    if cx.release { return Result.Err(cg.not_built("func.release")); }
+    let mut g = cg.Cg.new(m, cx, f);
+    let fi = f as usize;
+    let nv = g.vreg.len();
+    let cls = cx.cls_of(g.fx);
+    // a param of a block other than the entry is rewritten by every branch into the block
+    let nb = m.fn_blk_n.as_slice()[fi] as usize;
+    for b in 0..nb {
+        if b == 0 { continue; }
+        let p0 = m.blk_val_lo.as_slice()[g.blk_lo as usize + b] as usize;
+        let pn = m.blk_param_n.as_slice()[g.blk_lo as usize + b] as usize;
+        for v in p0..p0 + pn {
+            if v < nv { g.stable[v] = false; }
+        }
+    }
+    let mut realign = false;
+    let mut align64 = false;
+    let mut ywide = false;
+    for v in 0..nv {
+        let t = m.val_ty.as_slice()[g.val_lo as usize + v] as usize;
+        if t >= cls.len() { continue; }
+        if over_aligned(cls[t], 16) { realign = true; }
+        if over_aligned(cls[t], 32) { align64 = true; }
+        match cls[t] {
+            Option.Some(c) => {
+                match c {
+                    abi.VCls.V.{ size: _ } => {
+                        if c.wide_at_boundary() { ywide = true; }
+                    }
+                    abi.VCls.K.{ n: _, w: _ } => {
+                        if c.wide_at_boundary() { ywide = true; }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    // a `slot` of an over-aligned type
+    for b in 0..nb {
+        let il = m.blk_ins_lo.as_slice()[g.blk_lo as usize + b];
+        let ih = il + m.blk_ins_n.as_slice()[g.blk_lo as usize + b];
+        for i in il..ih {
+            if g.op(i) != tk.IR_T_KW_SLOT { continue; }
+            let t = g.ins_ty(i);
+            if t == cg.NONE || (t as usize) >= m.types.len() { continue; }
+            let tag = m.types.tag_of(t);
+            if tag != types.TK_REF && tag != types.TK_PTR { continue; }
+            let (ok, size, al, shape) = lay.of(&cx.layouts, m.types.b_of(t));
+            if ok && al > 16 { realign = true; }
+            if ok && al > 32 { align64 = true; }
+        }
+    }
+    g.realign = realign;
+    g.frame_align = if g.fx.v4 && align64 then 64u32 else 32u32;
+    g.ywide = ywide;
+    // the entry frame address of a realigned frame
+    g.frame = if realign then 8u32 else 0u32;
+    // Scalar float code next to `ymm` values must not depend on their upper halves: where the
+    // baseline has `avx` it is legacy SSE (no 256-bit value is live between instructions), and
+    // in a fn that adds `avx` to the baseline it is VEX like the rest of the fn's float code.
+    g.a.set_vex_scalars(g.fx.avx && ((cx.baseline >> (asm.F_AVX as u64)) & 1) == 0);
+    let mut in_place = analysis.in_place_loads(m, f);
+    for v in 0..nv {
+        if in_place[v] == cg.NONE { continue; }
+        // a load that normalizes masks writes its own copy, never the slot
+        if g.walk.may_hold_mask(&cx.layouts, m, m.val_ty.as_slice()[g.val_lo as usize + v]) {
+            in_place[v] = cg.NONE;
+            continue;
+        }
+        // its home is the slot's bytes, which later stores rewrite
+        g.stable[v] = false;
+    }
+    g.in_place = in_place;
+    if cx.reserve_sym != cg.NONE && fi < cx.reserve_slots.len() && cx.reserve_slots[fi] != cg.NONE {
+        let off = (cx.reserve_slots[fi] as u64) * 8;
+        if off > 0x7fff_ffff { return Result.Err(cg.unsup("reserve table over 2 GiB")); }
+        g.reserve_sym = cx.reserve_sym;
+        g.reserve_off = off as% i32;
+    }
+    let fn_site = if fi < cx.fn_sites.len() then cx.fn_sites[fi] else cg.NONE;
+    g.run()?;
+    return g.finish(fn_site);
 }
 
 impl cg.Cg {
-    // The call ABI of a signature in this fn's classes (`ret`: `cg.NONE` for none); a type
-    // without a class is unsupported.
-    pub fn abi_of(&self, params: &[u32], ret: u32) -> Result<abi.CallAbi, cg.Fault> {
-        return Result.Err(cg.not_built("func.abi_of"));
+    // ---- blocks
+
+    // The last use of every value in block bi: instruction positions, the terminator one past
+    // the last instruction.
+    fn prescan(&mut self, bi: u32) {
+        for k in 0..self.touched.len() {
+            let v = self.touched[k] as usize;
+            if v < self.last_use.len() { self.last_use[v] = cg.NONE; }
+        }
+        self.touched.clear();
+        let m = self.m;
+        let b = (self.blk_lo + bi) as usize;
+        let nv = self.last_use.len();
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let n = m.blk_ins_n.as_slice()[b];
+        for k in 0..n {
+            let i = il + k as usize;
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            for o in ol..ol + on {
+                if m.opnd_kind.as_slice()[o] != model.O_VALUE { continue; }
+                let v = m.opnd_id.as_slice()[o];
+                if (v as usize) >= nv { continue; }
+                let lu = self.last_use[v as usize];
+                if lu == cg.NONE || lu < k { self.last_use[v as usize] = k; }
+                self.touched.push(v);
+            }
+        }
+        let top = m.blk_topnd.as_slice()[b];
+        if top != cg.NONE { self.term_use(top as usize, n); }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        for t in tl..tl + tn {
+            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            let on = m.tgt_opnd_n.as_slice()[t] as usize;
+            for o in ol..ol + on {
+                self.term_use(o, n);
+            }
+        }
     }
 
-    // `abi_of` plus the trailing environment argument of a fn-value call.
-    pub fn abi_of_env(&self, params: &[u32], ret: u32) -> Result<abi.CallAbi, cg.Fault> {
-        return Result.Err(cg.not_built("func.abi_of_env"));
+    // Operand row o is read by the terminator, at position n.
+    fn term_use(&mut self, o: usize, n: u32) {
+        if self.m.opnd_kind.as_slice()[o] != model.O_VALUE { return; }
+        let v = self.m.opnd_id.as_slice()[o];
+        if (v as usize) >= self.last_use.len() { return; }
+        self.last_use[v as usize] = n;
+        self.touched.push(v);
     }
 
-    // A call with the Stave calling convention: the arguments `args` by `ca`, the result into
-    // `res` (`cg.NONE`: none or unused). `ccall`: a C callee (`eax` = 0 for a variadic one).
-    pub fn call(&mut self, callee: cg.Callee, args: cg.Args, ca: &abi.CallAbi, res: u32, ccall: bool) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("func.call"));
+    // Operand row k of the module's operand columns.
+    fn opnd(&self, k: u32) -> cg.Opnd {
+        return cg.Opnd.{ kind: self.m.opnd_kind.as_slice()[k as usize], id: self.m.opnd_id.as_slice()[k as usize] };
     }
 
-    // Loads an aggregate's eightbytes into the registers `ps`.
-    pub fn load_pieces(&mut self, s: cg.MSrc, ps: abi.Pieces) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("func.load_pieces"));
+    // `jcc` to l when the condition holds.
+    pub fn jump_if(&mut self, jc: cg.Jc, l: asm.Label) -> Result<(), cg.Fault> {
+        match jc {
+            cg.Jc.Flag(c) => { return cg.ck(self.a.jcc(c, l)); }
+            cg.Jc.FloatEq => {
+                let skip = self.a.new_label();
+                cg.ck(self.a.jcc(asm.Cond.P, skip))?;
+                cg.ck(self.a.jcc(asm.Cond.E, l))?;
+                return cg.ck(self.a.bind(skip));
+            }
+            cg.Jc.FloatNe => {
+                cg.ck(self.a.jcc(asm.Cond.P, l))?;
+                return cg.ck(self.a.jcc(asm.Cond.Ne, l));
+            }
+        }
     }
 
-    // Stores the registers `ps` as the eightbytes of the aggregate at d.
-    pub fn store_pieces(&mut self, d: asm.Mem, ps: abi.Pieces) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("func.store_pieces"));
+    // `jcc` to l when the condition does not hold.
+    pub fn jump_unless(&mut self, jc: cg.Jc, l: asm.Label) -> Result<(), cg.Fault> {
+        match jc {
+            cg.Jc.Flag(c) => { return cg.ck(self.a.jcc(c.negate(), l)); }
+            cg.Jc.FloatEq => { return self.jump_if(cg.Jc.FloatNe, l); }
+            cg.Jc.FloatNe => { return self.jump_if(cg.Jc.FloatEq, l); }
+        }
+    }
+
+    // The line row of instruction i, when its site differs from the last row's.
+    fn line_for(&mut self, i: u32) {
+        let site = self.m.ins_site.as_slice()[i as usize];
+        self.cur_site = site;
+        if site == self.line_site || (site as usize) >= self.cx.line_file.len() { return; }
+        let file = self.cx.line_file[site as usize];
+        if file == cg.NONE { return; }
+        self.a.line(file, self.cx.line_line[site as usize], self.cx.line_col[site as usize]);
+        self.line_site = site;
+    }
+
+    // The entry and every block of the fn.
+    pub fn run(&mut self) -> Result<(), cg.Fault> {
+        let m = self.m;
+        let fi = self.f as usize;
+        if self.an.rpo.len() == 0 || self.an.rpo[0] != 0 { return Result.Err(cg.bad("body has no entry block")); }
+        let ca = self.abi_of(m.fn_params.row(fi), m.fn_ret.as_slice()[fi])?;
+        if (m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
+            for k in 0..ca.args.len() {
+                match ca.args[k] {
+                    // its entry leaves the stack its caller put them on
+                    abi.Loc.Stack(off) => { return Result.Err(cg.unsup("stack arguments of a fn that runs on the alternate stack")); }
+                    _ => {}
+                }
+            }
+        }
+        self.ret_abi = ca.ret;
+        let b0 = self.blk_lo as usize;
+        let p0 = m.blk_val_lo.as_slice()[b0];
+        let pn = m.blk_param_n.as_slice()[b0] as usize;
+        if pn != ca.args.len() { return Result.Err(cg.bad("b0 params differ from the fn params")); }
+        self.prescan(0);
+        // Entry: params arrive by the ABI.
+        match ca.ret {
+            abi.RetLoc.Sret => {
+                let h = self.alloc_frame(8, 8)?;
+                cg.ck(self.a.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, h), asm.RDI))?;
+                self.sret_home = Option.Some(h);
+            }
+            _ => {}
+        }
+        let mut entry_base = false;
+        for k in 0..pn {
+            let p = p0 + (k as% u32);
+            if (p as usize) >= self.vreg.len() { return Result.Err(cg.bad("param out of range")); }
+            entry_base = self.entry_param(p, ca.args[k], entry_base)?;
+        }
+        self.vclean()?;
+        self.glock = 0;
+        self.xlock = 0;
+        self.klock = 0;
+        let nr = self.an.rpo.len();
+        for k in 0..nr {
+            self.cur_at = k as% u32;
+            let bi = self.an.rpo[k];
+            let next = if k + 1 < nr then self.an.rpo[k + 1] else cg.NONE;
+            if (bi as usize) >= self.labels.len() { return Result.Err(cg.bad("block out of range")); }
+            let b = (self.blk_lo + bi) as usize;
+            let l = self.labels[bi as usize];
+            cg.ck(self.a.bind(l))?;
+            if bi != 0 {
+                self.reset_regs();
+                self.prescan(bi);
+                self.ydirty = false;
+                let q0 = m.blk_val_lo.as_slice()[b];
+                let qn = m.blk_param_n.as_slice()[b];
+                for j in 0..qn {
+                    // written by the branches into this block
+                    let h = self.home(q0 + j)?;
+                    self.in_home[(q0 + j) as usize] = true;
+                }
+            }
+            let il = m.blk_ins_lo.as_slice()[b];
+            let n = m.blk_ins_n.as_slice()[b];
+            for pos in 0..n {
+                let i = il + pos;
+                self.pos = pos;
+                self.cur_inst = i;
+                self.line_for(i);
+                self.inst(i)?;
+                self.end_inst(i)?;
+            }
+            self.pos = n;
+            self.term(b, next)?;
+        }
+        return Result.Ok(());
+    }
+
+    // Defines entry param p from where the ABI passed it. `entry_base`: `rax` holds the entry
+    // frame address of a realigned frame; returns that state.
+    fn entry_param(&mut self, p: u32, loc: abi.Loc, entry_base: bool) -> Result<bool, cg.Fault> {
+        let pi = p as usize;
+        match loc {
+            abi.Loc.Ignore => {
+                let d = self.def_mem(p)?;
+                return Result.Ok(entry_base);
+            }
+            abi.Loc.Reg(piece) => {
+                match piece {
+                    abi.Piece.G(g) => {
+                        match self.vcls(self.vty(p)?)? {
+                            abi.VCls.K.{ n: _, w: _ } => {
+                                // a mask passed as its bits
+                                let k = self.alloc_k()?;
+                                self.kmov_kg(k, g)?;
+                                self.bind(p, cg.R.K(k))?;
+                            }
+                            _ => { self.bind(p, cg.R.G(g))?; }
+                        }
+                    }
+                    abi.Piece.X(x) => { self.bind(p, cg.R.X(x))?; }
+                }
+                return Result.Ok(entry_base);
+            }
+            abi.Loc.Regs(ps) => {
+                let d = self.def_mem(p)?;
+                self.store_pieces(d, ps)?;
+                return Result.Ok(entry_base);
+            }
+            abi.Loc.Vec(x) => {
+                match self.vcls(self.vty(p)?)? {
+                    abi.VCls.V.{ size } => {
+                        let d = self.def_mem(p)?;
+                        self.vstore(d, x, size)?;
+                    }
+                    abi.VCls.K.{ n, w } => {
+                        let k = self.alloc_k()?;
+                        self.kmask_from_vec(k, x, n, w)?;
+                        self.bind(p, cg.R.K(k))?;
+                    }
+                    _ => { return Result.Err(cg.bad("internal: a non-vector param in a vector register")); }
+                }
+                return Result.Ok(entry_base);
+            }
+            abi.Loc.Stack(off) => {
+                let c = self.vcls(self.vty(p)?)?;
+                let at = stack_arg_disp(off)?;
+                let mut based = entry_base;
+                match c {
+                    abi.VCls.K.{ n, w } => {
+                        if n * w <= 32 {
+                            // a mask on the stack as the vector of its lanes: into a mask register
+                            let mut src = asm.Mem.base(asm.RBP, at);
+                            if self.realign {
+                                if !based {
+                                    cg.ck(self.a.mov_rm(asm.Size.Q, asm.RAX, asm.Mem.base(asm.RBP, -8)))?;
+                                    based = true;
+                                }
+                                src = asm.Mem.base(asm.RAX, at);
+                            }
+                            let k = self.alloc_k()?;
+                            self.kmask_load(k, src, n, w)?;
+                            self.bind(p, cg.R.K(k))?;
+                            return Result.Ok(based);
+                        }
+                    }
+                    _ => {}
+                }
+                if self.realign {
+                    // A realigned frame is at no fixed distance from the stack arguments: they
+                    // are copied into homes (`rax` carries nothing at entry).
+                    let mut size: u32 = 8;
+                    match c {
+                        abi.VCls.M.{ size: n, al: _ } => { size = n; }
+                        abi.VCls.V.{ size: n } => { size = n; }
+                        _ => {}
+                    }
+                    if !based {
+                        cg.ck(self.a.mov_rm(asm.Size.Q, asm.RAX, asm.Mem.base(asm.RBP, -8)))?;
+                        based = true;
+                    }
+                    let d = self.def_mem(p)?;
+                    self.copy_mem(d, cg.MSrc.Mem(asm.Mem.base(asm.RAX, at)), size)?;
+                    return Result.Ok(based);
+                }
+                self.home_off[pi] = at;
+                self.has_home[pi] = true;
+                self.in_home[pi] = true;
+                return Result.Ok(based);
+            }
+        }
+    }
+
+    // ---- branches
+
+    fn block_label(&self, b: u32) -> Result<asm.Label, cg.Fault> {
+        if (b as usize) >= self.labels.len() { return Result.Err(cg.bad("branch target out of range")); }
+        return Result.Ok(self.labels[b as usize]);
+    }
+
+    // A jump to block b, unless it is the block emitted next.
+    fn jump_block(&mut self, b: u32, next: u32) -> Result<(), cg.Fault> {
+        if next == b { return Result.Ok(()); }
+        let l = self.block_label(b)?;
+        return cg.ck(self.a.jmp(l));
+    }
+
+    // Whether the branch to target row t has arguments to copy.
+    fn has_copies(&self, t: usize) -> bool {
+        return self.m.tgt_opnd_n.as_slice()[t] > 0;
+    }
+
+    // Writes the arguments of the branch to target row t into the target's param homes (a
+    // parallel copy). Uses scratch registers and memory only, so the register cache is
+    // unchanged.
+    fn edge(&mut self, t: usize) -> Result<(), cg.Fault> {
+        let m = self.m;
+        let tb = m.tgt_blk.as_slice()[t];
+        if (tb as usize) >= self.labels.len() { return Result.Err(cg.bad("branch target out of range")); }
+        let b = (self.blk_lo + tb) as usize;
+        let p0 = m.blk_val_lo.as_slice()[b];
+        let pn = m.blk_param_n.as_slice()[b];
+        let ol = m.tgt_opnd_lo.as_slice()[t];
+        if pn != m.tgt_opnd_n.as_slice()[t] { return Result.Err(cg.bad("branch argument count differs from the target's params")); }
+        // A source that is another param of the target is saved first.
+        let mut saved = vec.Vec::<i32>.with_capacity(pn as usize);
+        let mut is_saved = vec.Vec::<bool>.with_capacity(pn as usize);
+        for j in 0..pn {
+            let o = self.opnd(ol + j);
+            let mut tmp: i32 = 0;
+            let mut sv = false;
+            if o.kind == model.O_VALUE && o.id >= p0 && o.id < p0 + pn && o.id != p0 + j {
+                let c = self.vcls(self.vty(o.id)?)?;
+                let (hs, ha) = c.home();
+                tmp = self.alloc_frame(hs, 16)?;
+                self.copy_value_to(o, c, asm.Mem.base(asm.RBP, tmp))?;
+                sv = true;
+            }
+            saved.push(tmp);
+            is_saved.push(sv);
+        }
+        for j in 0..pn {
+            let p = p0 + j;
+            let o = self.opnd(ol + j);
+            if o.kind == model.O_VALUE && o.id == p { continue; }
+            let c = self.vcls(self.vty(p)?)?;
+            let dst = self.hmem(p)?;
+            if !is_saved[j as usize] {
+                self.copy_value_to(o, c, dst)?;
+                continue;
+            }
+            let src = asm.Mem.base(asm.RBP, saved[j as usize]);
+            match c {
+                abi.VCls.M.{ size, al: _ } => { self.copy_mem(dst, cg.MSrc.Mem(src), size)?; }
+                abi.VCls.V.{ size } => { self.copy_mem(dst, cg.MSrc.Mem(src), size)?; }
+                _ => {
+                    cg.ck(self.a.mov_rm(asm.Size.Q, cg.S0, src))?;
+                    cg.ck(self.a.mov_mr(asm.Size.Q, dst, cg.S0))?;
+                }
+            }
+        }
+        return Result.Ok(());
+    }
+
+    // Writes operand o, of class c, to a place in home form (8 bytes for a scalar) without
+    // changing the register cache.
+    fn copy_value_to(&mut self, o: cg.Opnd, c: abi.VCls, dst: asm.Mem) -> Result<(), cg.Fault> {
+        match c {
+            abi.VCls.G.{ bytes: _, signed: _ } => {
+                if o.kind == model.O_VALUE {
+                    match self.vreg_g(o.id) {
+                        Option.Some(g) => { return cg.ck(self.a.mov_mr(asm.Size.Q, dst, g)); }
+                        Option.None => {}
+                    }
+                }
+                if o.kind == model.O_CONST {
+                    match self.const_bits(o) {
+                        Option.Some(x) => { return self.store_imm(dst, 8, x); }
+                        Option.None => { return Result.Err(cg.bad("constant")); }
+                    }
+                }
+                self.copy_to_g(o, cg.S0)?;
+                return cg.ck(self.a.mov_mr(asm.Size.Q, dst, cg.S0));
+            }
+            abi.VCls.X(p) => {
+                if o.kind == model.O_VALUE {
+                    match self.vreg_x(o.id) {
+                        Option.Some(x) => { return cg.ck(self.a.movs_store(p, dst, x)); }
+                        Option.None => {}
+                    }
+                }
+                if o.kind == model.O_CONST {
+                    match self.const_bits(o) {
+                        Option.Some(x) => { return self.store_imm(dst, 8, x); }
+                        Option.None => { return Result.Err(cg.bad("constant")); }
+                    }
+                }
+                if o.kind == model.O_VALUE && (o.id as usize) < self.in_home.len() && self.in_home[o.id as usize] {
+                    cg.ck(self.a.mov_rm(asm.Size.Q, cg.S0, asm.Mem.base(asm.RBP, self.home_off[o.id as usize])))?;
+                    return cg.ck(self.a.mov_mr(asm.Size.Q, dst, cg.S0));
+                }
+                return Result.Err(cg.bad("internal: float value has no location"));
+            }
+            abi.VCls.K.{ n: _, w: _ } => {
+                let v = self.vec_value(o)?;
+                match self.vreg_k(v) {
+                    Option.Some(k) => { return self.kmov_mk(dst, k); }
+                    Option.None => {}
+                }
+                if self.in_home[v as usize] {
+                    cg.ck(self.a.mov_rm(asm.Size.Q, cg.S0, asm.Mem.base(asm.RBP, self.home_off[v as usize])))?;
+                    return cg.ck(self.a.mov_mr(asm.Size.Q, dst, cg.S0));
+                }
+                return Result.Err(cg.bad("internal: mask value has no location"));
+            }
+            abi.VCls.M.{ size, al: _ } => {
+                let s = self.msrc(o)?;
+                return self.copy_mem(dst, s, size);
+            }
+            abi.VCls.V.{ size } => {
+                let s = self.msrc(o)?;
+                return self.copy_mem(dst, s, size);
+            }
+        }
+    }
+
+    // The branch to target row t: its copies, then the jump unless the target comes next.
+    fn goto(&mut self, t: usize, next: u32) -> Result<(), cg.Fault> {
+        self.edge(t)?;
+        return self.jump_block(self.m.tgt_blk.as_slice()[t], next);
+    }
+
+    // The terminator of block row b; `next`: the block emitted after this one (`cg.NONE`: none).
+    fn term(&mut self, b: usize, next: u32) -> Result<(), cg.Fault> {
+        let m = self.m;
+        let kind = m.blk_tkind.as_slice()[b];
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let top = m.blk_topnd.as_slice()[b];
+        if kind == model.TM_BR { return self.goto(tl, next); }
+        if kind == model.TM_CBR {
+            let cond = self.opnd(top);
+            let tt = tl;
+            let els = tl + 1;
+            match self.int_const(cond) {
+                Option.Some(c) => {
+                    if c.hi != 0 || c.lo != 0 { return self.goto(tt, next); }
+                    return self.goto(els, next);
+                }
+                Option.None => {}
+            }
+            let c = self.read_g(cond)?;
+            self.a.test_rr(asm.Size.D, c, c);
+            let jc = cg.Jc.Flag(asm.Cond.Ne);
+            let tb = m.tgt_blk.as_slice()[tt];
+            let eb = m.tgt_blk.as_slice()[els];
+            let tlab = self.block_label(tb)?;
+            let elab = self.block_label(eb)?;
+            let tc = self.has_copies(tt);
+            let ec = self.has_copies(els);
+            if !tc && !ec {
+                if next == tb { return self.jump_unless(jc, elab); }
+                self.jump_if(jc, tlab)?;
+                return self.jump_block(eb, next);
+            }
+            if !tc {
+                self.jump_if(jc, tlab)?;
+                return self.goto(els, next);
+            }
+            if !ec {
+                self.jump_unless(jc, elab)?;
+                return self.goto(tt, next);
+            }
+            let l = self.a.new_label();
+            self.jump_unless(jc, l)?;
+            self.edge(tt)?;
+            cg.ck(self.a.jmp(tlab))?;
+            cg.ck(self.a.bind(l))?;
+            return self.goto(els, next);
+        }
+        if kind == model.TM_SWITCH { return self.switch(b, next); }
+        if kind == model.TM_RET {
+            if top != cg.NONE { self.ret_value(self.opnd(top))?; }
+            let l = self.epilogue;
+            return cg.ck(self.a.jmp(l));
+        }
+        if kind == model.TM_UNREACHABLE {
+            self.a.ud2();
+            return Result.Ok(());
+        }
+        return Result.Err(cg.bad("not a terminator"));
+    }
+
+    // `cmp s, v`.
+    fn cmp_imm(&mut self, s: asm.Gpr, v: i64) -> Result<(), cg.Fault> {
+        if v >= -0x8000_0000 && v <= 0x7fff_ffff { return cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, s, v)); }
+        cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, v))?;
+        self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, s, cg.S0);
+        return Result.Ok(());
+    }
+
+    // `switch`: a binary search over the sorted case values, then the default; a target with
+    // copies gets a stub after the search.
+    fn switch(&mut self, b: usize, next: u32) -> Result<(), cg.Fault> {
+        let m = self.m;
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        if tn == 0 { return Result.Err(cg.bad("switch without a default")); }
+        let ncase = tn - 1;
+        let default = tl + ncase;
+        let scrut = self.opnd(m.blk_topnd.as_slice()[b]);
+        match self.int_const(scrut) {
+            Option.Some(x) => {
+                for t in tl..default {
+                    let w = m.tgt_case.as_slice()[t] as usize;
+                    if m.wide.hi.as_slice()[w] == x.hi && m.wide.lo.as_slice()[w] == x.lo { return self.goto(t, next); }
+                }
+                return self.goto(default, next);
+            }
+            Option.None => {}
+        }
+        let mut signed = false;
+        match self.osk(scrut) {
+            Option.Some(k) => {
+                match k {
+                    cg.Sk.Int(t) => { signed = t.signed; }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        let s = self.read_g(scrut)?;
+        // per case, in text order: the value, the label, whether the target needs copies
+        let mut vals = vec.Vec::<i64>.with_capacity(ncase);
+        let mut labs = vec.Vec::<asm.Label>.with_capacity(ncase);
+        for t in tl..default {
+            let w = m.tgt_case.as_slice()[t] as usize;
+            vals.push(m.wide.lo.as_slice()[w] as% i64);
+            if self.has_copies(t) {
+                labs.push(self.a.new_label());
+            } else {
+                labs.push(self.block_label(m.tgt_blk.as_slice()[t])?);
+            }
+        }
+        // the cases in ascending value order (stable)
+        let mut order = vec.Vec::<u32>.with_capacity(ncase);
+        for k in 0..ncase {
+            order.push(k as% u32);
+            let mut j = k;
+            while j > 0 {
+                let x = vals[order[j - 1] as usize];
+                let y = vals[order[j] as usize];
+                let less = if signed then y < x else (y as% u64) < (x as% u64);
+                if !less { break; }
+                order.swap(j - 1, j);
+                j = j - 1;
+            }
+        }
+        let mut dl = self.epilogue;
+        if self.has_copies(default) {
+            dl = self.a.new_label();
+        } else {
+            dl = self.block_label(m.tgt_blk.as_slice()[default])?;
+        }
+        // The search tree without recursion: a range of the sorted cases, and the label to bind
+        // before it. A range of more than four splits at its middle; the upper half follows.
+        let mut wlo = vec.Vec::<usize>.new();
+        let mut whi = vec.Vec::<usize>.new();
+        let mut wlab = vec.Vec::<Option<asm.Label>>.new();
+        wlo.push(0);
+        whi.push(ncase);
+        wlab.push(Option.None);
+        while wlo.len() > 0 {
+            let mut lo: usize = 0;
+            let mut hi: usize = 0;
+            match wlo.pop() {
+                Option.Some(x) => { lo = x; }
+                Option.None => {}
+            }
+            match whi.pop() {
+                Option.Some(x) => { hi = x; }
+                Option.None => {}
+            }
+            match wlab.pop() {
+                Option.Some(ol) => {
+                    match ol {
+                        Option.Some(l) => { cg.ck(self.a.bind(l))?; }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            if hi - lo <= 4 {
+                for k in lo..hi {
+                    let c = order[k] as usize;
+                    self.cmp_imm(s, vals[c])?;
+                    cg.ck(self.a.jcc(asm.Cond.E, labs[c]))?;
+                }
+                cg.ck(self.a.jmp(dl))?;
+                continue;
+            }
+            let mid = lo + (hi - lo) / 2;
+            let c = order[mid] as usize;
+            self.cmp_imm(s, vals[c])?;
+            cg.ck(self.a.jcc(asm.Cond.E, labs[c]))?;
+            let left = self.a.new_label();
+            let below = if signed then asm.Cond.L else asm.Cond.B;
+            cg.ck(self.a.jcc(below, left))?;
+            wlo.push(lo);
+            whi.push(mid);
+            wlab.push(Option.Some(left));
+            wlo.push(mid + 1);
+            whi.push(hi);
+            wlab.push(Option.None);
+        }
+        for k in 0..ncase {
+            let c = order[k] as usize;
+            let t = tl + c;
+            if !self.has_copies(t) { continue; }
+            cg.ck(self.a.bind(labs[c]))?;
+            self.edge(t)?;
+            let l = self.block_label(m.tgt_blk.as_slice()[t])?;
+            cg.ck(self.a.jmp(l))?;
+        }
+        if self.has_copies(default) {
+            cg.ck(self.a.bind(dl))?;
+            self.edge(default)?;
+            let l = self.block_label(m.tgt_blk.as_slice()[default])?;
+            cg.ck(self.a.jmp(l))?;
+        }
+        return Result.Ok(());
+    }
+
+    // ---- returns
+
+    // The returned operand into the place the ABI gives the result.
+    fn ret_value(&mut self, o: cg.Opnd) -> Result<(), cg.Fault> {
+        let rt = self.m.fn_ret.as_slice()[self.f as usize];
+        match self.ret_abi {
+            abi.RetLoc.None => { return Result.Ok(()); }
+            abi.RetLoc.Reg(piece) => {
+                match piece {
+                    abi.Piece.G(g) => {
+                        match self.ocls(o, rt)? {
+                            abi.VCls.K.{ n, w: _ } => { return self.copy_mask_bits(o, n, g); }
+                            _ => { return self.copy_to_g(o, g); }
+                        }
+                    }
+                    abi.Piece.X(x) => {
+                        match self.ocls(o, rt)? {
+                            abi.VCls.X(p) => { return self.copy_to_x(o, p, x); }
+                            _ => { return self.copy_to_x(o, inst.Prec.F64, x); }
+                        }
+                    }
+                }
+            }
+            abi.RetLoc.Regs(ps) => {
+                let s = self.msrc(o)?;
+                return self.load_pieces(s, ps);
+            }
+            abi.RetLoc.Vec => {
+                let x0 = asm.Xmm.of_low(0);
+                match self.ocls(o, rt)? {
+                    abi.VCls.V.{ size } => {
+                        match self.msrc(o)? {
+                            cg.MSrc.Mem(sm) => { self.vload(x0, sm, size)?; }
+                            _ => { return Result.Err(cg.bad("vector result")); }
+                        }
+                    }
+                    abi.VCls.K.{ n, w } => {
+                        self.copy_to_k(o, cg.KS0)?;
+                        self.kmask_to_vec(x0, cg.KS0, n, w)?;
+                    }
+                    _ => { return Result.Err(cg.bad("internal: a non-vector result in a vector register")); }
+                }
+                // control leaves here: the code emitted next starts clean
+                self.ydirty = false;
+                return Result.Ok(());
+            }
+            abi.RetLoc.Sret => {
+                let mut h: i32 = 0;
+                match self.sret_home {
+                    Option.Some(x) => { h = x; }
+                    Option.None => { return Result.Err(cg.bad("internal: no sret home")); }
+                }
+                let mut size: u32 = 0;
+                match self.ocls(o, rt)? {
+                    abi.VCls.M.{ size: n, al: _ } => { size = n; }
+                    _ => { return Result.Err(cg.bad("sret of a non-aggregate")); }
+                }
+                let s = self.msrc(o)?;
+                cg.ck(self.a.mov_rm(asm.Size.Q, asm.RAX, asm.Mem.base(asm.RBP, h)))?;
+                return self.copy_mem(asm.Mem.base(asm.RAX, 0), s, size);
+            }
+        }
+    }
+
+    // ---- prologue, epilogue
+
+    // The epilogue, the trap stubs, the constants, and the prologue in front of it all: the
+    // fn's code and what it takes of the stack. `fn_site`: the site of the fn's name token.
+    pub fn finish(&mut self, fn_site: u32) -> Result<Compiled, cg.Fault> {
+        let cx = self.cx;
+        // The callee-saved registers the cache happened to use are saved below the locals.
+        let mut saved = vec.Vec::<asm.Gpr>.new();
+        for k in 0..regs.CALLEE_SAVED.len() {
+            if (self.used_callee & regs.bit(regs.CALLEE_SAVED[k])) != 0 { saved.push(regs.CALLEE_SAVED[k]); }
+        }
+        let locals = (self.frame + 15) / 16 * 16;
+        let total = (locals + 8 * (saved.len() as% u32) + 15) / 16 * 16;
+        let ep = self.epilogue;
+        cg.ck(self.a.bind(ep))?;
+        for k in 0..saved.len() {
+            let off = 0 - ((locals + 8 * (k as% u32 + 1)) as% i32);
+            cg.ck(self.a.mov_rm(asm.Size.Q, saved[k], asm.Mem.base(asm.RBP, off)))?;
+        }
+        // A realigned frame is left through the entry frame address.
+        if self.realign {
+            cg.ck(self.a.mov_rm(asm.Size.Q, asm.RSP, asm.Mem.base(asm.RBP, -8)))?;
+            self.a.pop(asm.RBP);
+        } else {
+            self.a.leave();
+        }
+        self.a.ret();
+        let ntraps = self.traps.len();
+        for k in 0..ntraps {
+            let t = self.traps[k];
+            cg.ck(self.a.bind(t.label))?;
+            if (t.site as usize) < cx.line_file.len() && cx.line_file[t.site as usize] != cg.NONE {
+                self.a.line(cx.line_file[t.site as usize], cx.line_line[t.site as usize], cx.line_col[t.site as usize]);
+            }
+            if self.yused { self.vzeroupper()?; }
+            cg.ck(self.a.mov_ri(asm.Size.D, asm.RDI, t.kind as i64))?;
+            cg.ck(self.a.mov_ri(asm.Size.D, asm.RSI, t.site as i64))?;
+            self.a.call_sym(cx.trap_sym);
+            self.a.ud2();
+        }
+        for k in 0..self.vpool_label.len() {
+            cg.ck(self.a.bind(self.vpool_label[k]))?;
+            self.a.raw(self.vpool_bytes.row(k));
+        }
+        self.check_features(0)?;
+        let body = finished(mem.replace(&mut self.a, asm.Asm.new()).finish())?;
+
+        let mut p = asm.Asm.new();
+        if (fn_site as usize) < cx.line_file.len() && cx.line_file[fn_site as usize] != cg.NONE {
+            p.line(cx.line_file[fn_site as usize], cx.line_line[fn_site as usize], cx.line_col[fn_site as usize]);
+        }
+        if (self.m.fn_flags.as_slice()[self.f as usize] & model.F_ALTSTACK) != 0 { alt_entry(&mut p)?; }
+        p.push(asm.RBP);
+        if self.realign {
+            // The return address and the caller's `rbp` are copied below the aligned boundary,
+            // so the frame chain reads as in any other fn.
+            p.mov_rr(asm.Size.Q, cg.S1, asm.RSP);
+            cg.ck(p.alu_ri(inst.AluOp.And, asm.Size.Q, asm.RSP, 0 - (self.frame_align as i64)))?;
+            cg.ck(p.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, 16))?;
+            cg.ck(p.mov_rm(asm.Size.Q, cg.S0, asm.Mem.base(cg.S1, 8)))?;
+            cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RSP, 8), cg.S0))?;
+            cg.ck(p.mov_rm(asm.Size.Q, cg.S0, asm.Mem.base(cg.S1, 0)))?;
+            cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RSP, 0), cg.S0))?;
+        }
+        p.mov_rr(asm.Size.Q, asm.RBP, asm.RSP);
+        sub_frame(&mut p, total)?;
+        if self.realign { cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, -8), cg.S1))?; }
+        if self.reserve_sym != cg.NONE {
+            // Read the reserve below the frame's lowest byte, from `rsp` down in steps of at
+            // most `stub.PROBE_STRIDE`, so a stack too short for what runs below faults here, in
+            // the guard. `cg.S0`: the lowest byte; `cg.S1`: the read address.
+            cg.ck(p.mov_rm(asm.Size.Q, cg.S0, asm.Mem.rip_sym(self.reserve_sym, self.reserve_off)))?;
+            if self.below > 0 { cg.ck(p.alu_ri(inst.AluOp.Add, asm.Size.Q, cg.S0, self.below as i64))?; }
+            p.mov_rr(asm.Size.Q, cg.S1, asm.RSP);
+            p.alu_rr(inst.AluOp.Sub, asm.Size.Q, cg.S1, cg.S0);
+            p.mov_rr(asm.Size.Q, cg.S0, cg.S1);
+            p.mov_rr(asm.Size.Q, cg.S1, asm.RSP);
+            let top = p.new_label();
+            let probe = p.new_label();
+            cg.ck(p.jmp(probe))?;
+            cg.ck(p.bind(top))?;
+            cg.ck(p.alu_mi(inst.AluOp.Cmp, asm.Size.Q, asm.Mem.base(cg.S1, 0), 0))?;
+            cg.ck(p.bind(probe))?;
+            cg.ck(p.alu_ri(inst.AluOp.Sub, asm.Size.Q, cg.S1, stub.PROBE_STRIDE as% i64))?;
+            p.alu_rr(inst.AluOp.Cmp, asm.Size.Q, cg.S1, cg.S0);
+            cg.ck(p.jcc(asm.Cond.A, top))?;
+            cg.ck(p.alu_mi(inst.AluOp.Cmp, asm.Size.Q, asm.Mem.base(cg.S0, 0), 0))?;
+        }
+        for k in 0..saved.len() {
+            let off = 0 - ((locals + 8 * (k as% u32 + 1)) as% i32);
+            cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, off), saved[k]))?;
+        }
+        let pro = finished(p.finish())?;
+        // Return address and saved `rbp`, the frame, the realignment gap (at most the alignment:
+        // `rsp` is 16-aligned after the push), and what goes below the frame.
+        let realigned = if self.realign then self.frame_align else 0u32;
+        let stack = cg.StackUse.{ frame: 16u32 +| total +| realigned +| self.below, traps: ntraps > 0 };
+        let asm.FuncCode.{ code: pcode, relocs: prelocs, lines: plines } = pro;
+        let asm.FuncCode.{ code: bcode, relocs: brelocs, lines: blines } = body;
+        let shift = pcode.len() as% u32;
+        let mut code = pcode;
+        code.extend_from_slice(bcode.as_slice());
+        let mut relocs = prelocs;
+        for k in 0..brelocs.len() {
+            let r = brelocs[k];
+            relocs.push(asm.Reloc.{ offset: r.offset + shift, kind: r.kind, sym: r.sym, addend: r.addend });
+        }
+        let mut lines = plines;
+        for k in 0..blines.len() {
+            let r = blines[k];
+            lines.push(asm.LineRow.{ offset: r.offset + shift, file: r.file, line: r.line, column: r.column });
+        }
+        return Result.Ok(Compiled.{ code: asm.FuncCode.{ code: code, relocs: relocs, lines: lines }, stack: stack });
     }
 }

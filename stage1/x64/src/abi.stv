@@ -23,8 +23,11 @@
 // The convention follows the types of a signature only, never the features of either side.
 import asm;
 import inst;
+import lay;
 import be.layout;
 import ir.model;
+import ir.types;
+import ir.vtypes;
 import std.vec;
 
 // How a value of a type is held.
@@ -90,9 +93,57 @@ pub fn classify_all(m: &model.Module, l: &layout.Layouts, vmax: u32, kmask: bool
     let n = m.types.len();
     let mut out = vec.Vec::<Option<VCls>>.with_capacity(n);
     for i in 0..n {
-        out.push(Option.None);
+        out.push(classify(m, l, i as% u32, vmax, kmask));
     }
     return out;
+}
+
+fn int_cls(nbytes: u8, signed: bool) -> Option<VCls> {
+    return Option.Some(VCls.G.{ bytes: nbytes, signed: signed });
+}
+
+fn classify(m: &model.Module, l: &layout.Layouts, t: u32, vmax: u32, kmask: bool) -> Option<VCls> {
+    let tag = m.types.tag_of(t);
+    if tag == types.TK_INT {
+        let w = m.types.b_of(t);
+        let nbytes: u8 = if w == types.W_8 then 1u8 else if w == types.W_16 then 2u8 else if w == types.W_32 then 4u8 else 8u8;
+        return int_cls(nbytes, m.types.a_of(t) == 1);
+    }
+    if tag == types.TK_BOOL { return int_cls(1, false); }
+    if tag == types.TK_CHAR { return int_cls(4, false); }
+    if tag == types.TK_FLOAT {
+        let f = m.types.a_of(t);
+        if f == vtypes.F32 { return Option.Some(VCls.X(inst.Prec.F32)); }
+        if f == vtypes.F64 { return Option.Some(VCls.X(inst.Prec.F64)); }
+        return int_cls(2, false);
+    }
+    if tag == types.TK_FN || tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_TUPLE || tag == types.TK_ARRAY || tag == types.TK_ADT {
+        let (ok, size, al, shape) = lay.of(l, t);
+        if !ok { return Option.None; }
+        if shape == layout.SH_SCALAR { return int_cls(8, false); }
+        if shape == layout.SH_FAT || shape == layout.SH_FIELDS || shape == layout.SH_ARRAY || shape == layout.SH_ENUM {
+            if size > MAX_VALUE_SIZE || al > (vmax as u64) { return Option.None; }
+            return Option.Some(VCls.M.{ size: size as% u32, al: (if al > 1 then al else 1u64) as% u32 });
+        }
+        return Option.None;
+    }
+    if tag == types.TK_VECTOR {
+        let (ok, lane, c, n) = vtypes.vec_shape(m, t);
+        if !ok { return Option.None; }
+        if c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F16 || c.fmt == vtypes.BF16) { return Option.None; }
+        let size = (vtypes.lane_bits(c) / 8) as u64 * (n as u64);
+        if size > (vmax as u64) { return Option.None; }
+        return Option.Some(VCls.V.{ size: size as% u32 });
+    }
+    if tag == types.TK_MASK {
+        let (ok, w, n) = vtypes.mask_shape(m, t);
+        if !ok { return Option.None; }
+        let size = (w / 8) as u64 * (n as u64);
+        if size > (vmax as u64) { return Option.None; }
+        if kmask { return Option.Some(VCls.K.{ n: n, w: w / 8 }); }
+        return Option.Some(VCls.V.{ size: size as% u32 });
+    }
+    return Option.None;
 }
 
 // The class of one eightbyte of an aggregate.
@@ -106,7 +157,88 @@ impl Copy for Eb {}
 // The eightbyte classes of an aggregate of at most 16 bytes: (count, first, second); count 0
 // when it is larger, empty, or has a vector or mask inside (such an aggregate is MEMORY).
 pub fn eightbytes(m: &model.Module, l: &layout.Layouts, t: u32, size: u32) -> (u8, Eb, Eb) {
-    return (0, Eb.Int, Eb.Int);
+    if size == 0 || size > 16 { return (0, Eb.Int, Eb.Int); }
+    // per eightbyte: 0 no leaf yet, 1 only float leaves, 2 an integer-class leaf
+    let mut c0: u8 = 0;
+    let mut c1: u8 = 0;
+    // The leaves below offset 16 from an explicit work list: a type of any nesting depth
+    // classifies, and zero-size parts have none.
+    let mut wt = vec.Vec::<u32>.new();
+    let mut wo = vec.Vec::<u64>.new();
+    wt.push(t);
+    wo.push(0);
+    loop {
+        let mut ty: u32 = 0;
+        let mut off: u64 = 0;
+        match wt.pop() {
+            Option.Some(x) => { ty = x; }
+            Option.None => { break; }
+        }
+        match wo.pop() {
+            Option.Some(x) => { off = x; }
+            Option.None => { break; }
+        }
+        if off >= 16 { continue; }
+        let (ok, sz, al, shape) = lay.of(l, ty);
+        if !ok { return (0, Eb.Int, Eb.Int); }
+        if sz == 0 { continue; }
+        if shape == layout.SH_SCALAR {
+            let mut e: u8 = 2;
+            if m.types.tag_of(ty) == types.TK_FLOAT {
+                let f = m.types.a_of(ty);
+                if f == vtypes.F32 || f == vtypes.F64 { e = 1; }
+            }
+            if off < 8 {
+                if e > c0 { c0 = e; }
+            } else {
+                if e > c1 { c1 = e; }
+            }
+        } else if shape == layout.SH_FAT {
+            if off < 8 {
+                c0 = 2;
+                if off + 8 < 16 { c1 = 2; }
+            } else {
+                c1 = 2;
+            }
+        } else if shape == layout.SH_FIELDS {
+            let n = lay.fields(l, ty);
+            for k in 0..n {
+                let (fok, fo, ft) = lay.field(l, ty, k);
+                if !fok { return (0, Eb.Int, Eb.Int); }
+                wt.push(ft);
+                wo.push(off +| fo);
+            }
+        } else if shape == layout.SH_ARRAY {
+            let (aok, elem, stride, len) = lay.array(l, m, ty);
+            if !aok { return (0, Eb.Int, Eb.Int); }
+            let n = if len < 16 then len else 16u64;
+            for k in 0..n {
+                wt.push(elem);
+                wo.push(off +| (k *| stride));
+            }
+        } else if shape == layout.SH_ENUM {
+            if off < 8 {
+                c0 = 2;
+            } else {
+                c1 = 2;
+            }
+            let nv = lay.variants(l, ty);
+            for v in 0..nv {
+                let n = lay.variant_fields(l, ty, v);
+                for k in 0..n {
+                    let (fok, fo, ft) = lay.variant_field(l, ty, v, k);
+                    if !fok { return (0, Eb.Int, Eb.Int); }
+                    wt.push(ft);
+                    wo.push(off +| fo);
+                }
+            }
+        } else {
+            return (0, Eb.Int, Eb.Int);
+        }
+    }
+    let e0 = if c0 == 1 then Eb.Sse else Eb.Int;
+    let e1 = if c1 == 1 then Eb.Sse else Eb.Int;
+    return (if size > 8 then 2u8 else 1u8, e0, e1);
 }
 
 // A register holding one eightbyte (or a scalar).
@@ -168,5 +300,150 @@ pub const ARG_GPRS: [asm.Gpr; 6] = [asm.RDI, asm.RSI, asm.RDX, asm.RCX, asm.R8, 
 // type has no class. `ret`: the return type, `model.NONE` for none. `env`: one more INTEGER
 // argument after `params` (the environment of a fn value).
 pub fn call_abi(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], params: &[u32], ret: u32, env: bool) -> Option<CallAbi> {
-    return Option.None;
+    let mut st = Slots.{ ng: 0, nx: 0, stack: 0 };
+    let mut rl = RetLoc.None;
+    if ret != model.NONE {
+        match boundary_of(cls, ret) {
+            Option.None => { return Option.None; }
+            Option.Some(c) => {
+                match c {
+                    VCls.G.{ bytes: _, signed: _ } => { rl = RetLoc.Reg(Piece.G(asm.RAX)); }
+                    VCls.X(_) => { rl = RetLoc.Reg(Piece.X(asm.Xmm.of_low(0))); }
+                    VCls.V.{ size: _ } => { rl = RetLoc.Vec; }
+                    VCls.K.{ n: _, w: _ } => { return Option.None; }
+                    VCls.M.{ size, al: _ } => {
+                        if size != 0 {
+                            let (n, e0, e1) = eightbytes(m, l, ret, size);
+                            if n == 0 {
+                                st.ng = 1;
+                                rl = RetLoc.Sret;
+                            } else {
+                                // the integer eightbytes take `rax`, `rdx`, the float ones `xmm0`, `xmm1`
+                                let mut ps = Pieces.{ n: n, p: [Piece.G(asm.RAX), Piece.G(asm.RAX)] };
+                                let mut gi: u8 = 0;
+                                let mut xi: u8 = 0;
+                                for k in 0..(n as usize) {
+                                    let e = if k == 0 then e0 else e1;
+                                    match e {
+                                        Eb.Int => {
+                                            ps.p[k] = Piece.G(if gi == 0 then asm.RAX else asm.RDX);
+                                            gi = gi + 1;
+                                        }
+                                        Eb.Sse => {
+                                            ps.p[k] = Piece.X(asm.Xmm.of_low(xi));
+                                            xi = xi + 1;
+                                        }
+                                    }
+                                }
+                                rl = RetLoc.Regs(ps);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut args = vec.Vec::<Loc>.with_capacity(params.len() + 1);
+    for i in 0..params.len() {
+        let p = params[i];
+        match boundary_of(cls, p) {
+            Option.None => { return Option.None; }
+            Option.Some(c) => {
+                match c {
+                    VCls.G.{ bytes: _, signed: _ } => { args.push(st.int_arg()); }
+                    VCls.X(_) => {
+                        if st.nx < 8 {
+                            st.nx = st.nx + 1;
+                            args.push(Loc.Reg(Piece.X(asm.Xmm.of_low(st.nx - 1))));
+                        } else {
+                            args.push(Loc.Stack(st.on_stack(8, 8)));
+                        }
+                    }
+                    VCls.V.{ size } => {
+                        if st.nx < 8 {
+                            st.nx = st.nx + 1;
+                            args.push(Loc.Vec(asm.Xmm.of_low(st.nx - 1)));
+                        } else {
+                            args.push(Loc.Stack(st.on_stack(size, size)));
+                        }
+                    }
+                    VCls.K.{ n: _, w: _ } => { return Option.None; }
+                    VCls.M.{ size, al } => {
+                        if size == 0 {
+                            args.push(Loc.Ignore);
+                        } else {
+                            let (n, e0, e1) = eightbytes(m, l, p, size);
+                            let mut need_g: u8 = 0;
+                            for k in 0..n {
+                                let e = if k == 0 then e0 else e1;
+                                match e {
+                                    Eb.Int => { need_g = need_g + 1; }
+                                    Eb.Sse => {}
+                                }
+                            }
+                            let need_x = n - need_g;
+                            if n != 0 && st.ng + need_g <= 6 && st.nx + need_x <= 8 {
+                                let mut ps = Pieces.{ n: n, p: [Piece.G(asm.RAX), Piece.G(asm.RAX)] };
+                                for k in 0..(n as usize) {
+                                    let e = if k == 0 then e0 else e1;
+                                    match e {
+                                        Eb.Int => {
+                                            ps.p[k] = Piece.G(ARG_GPRS[st.ng as usize]);
+                                            st.ng = st.ng + 1;
+                                        }
+                                        Eb.Sse => {
+                                            ps.p[k] = Piece.X(asm.Xmm.of_low(st.nx));
+                                            st.nx = st.nx + 1;
+                                        }
+                                    }
+                                }
+                                args.push(Loc.Regs(ps));
+                            } else {
+                                args.push(Loc.Stack(st.on_stack(size, al)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if env { args.push(st.int_arg()); }
+    let total = (st.stack +| 15) & 0xffff_fff0;
+    return Option.Some(CallAbi.{ args: args, ret: rl, stack: total });
+}
+
+// The class of type t at a call, if it has one.
+fn boundary_of(cls: &[Option<VCls>], t: u32) -> Option<VCls> {
+    if (t as usize) >= cls.len() { return Option.None; }
+    match cls[t as usize] {
+        Option.Some(c) => { return Option.Some(c.boundary()); }
+        Option.None => { return Option.None; }
+    }
+}
+
+// The argument registers taken and the stack argument bytes so far.
+struct Slots {
+    ng: u8,
+    nx: u8,
+    stack: u32,
+}
+
+impl Slots {
+    // The offset of `size` bytes in the stack argument area, aligned to `al` clamped to 8..16.
+    // Saturates: an area this large is refused at the call.
+    fn on_stack(&mut self, size: u32, al: u32) -> u32 {
+        let a = if al < 8 then 8u32 else if al > 16 then 16u32 else al;
+        let up = (self.stack / a + (if self.stack % a != 0 then 1u32 else 0u32)) *| a;
+        self.stack = up +| ((size / 8 + (if size % 8 != 0 then 1u32 else 0u32)) *| 8);
+        return up;
+    }
+
+    // The place of one INTEGER argument.
+    fn int_arg(&mut self) -> Loc {
+        if self.ng < 6 {
+            self.ng = self.ng + 1;
+            return Loc.Reg(Piece.G(ARG_GPRS[(self.ng - 1) as usize]));
+        }
+        return Loc.Stack(self.on_stack(8, 8));
+    }
 }

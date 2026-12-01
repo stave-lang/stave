@@ -1,0 +1,126 @@
+// A context for the per-fn generators without an image: every symbol a fn's code may refer to
+// is an id that stands for its role, printed `fn.F`, `str.S`, `static.K`, `trap`, `main`,
+// `signal`, `thread`, `site_table`, `pc_table`, `stack_table`, `reserve_table`, `fma32`,
+// `fma64`, `ctab.K`. The ids: fns by FuncId, then the strings, the statics, and the fixed roles
+// in that order. Line rows name a site's file by its index among the site files in first-use
+// order, the id the module level gives it.
+import cg;
+import ir.bytes;
+import ir.known;
+import ir.model;
+import std.mem;
+import std.vec;
+
+const FIXED: usize = 10;
+
+fn base(m: &model.Module) -> u32 {
+    return (m.fns() + m.strs.rows() + m.st_ty.len()) as% u32;
+}
+
+// The context of `m` with role symbols. Traps call the module's `runtime.panic.trap` when it
+// has a body, else the fallback (`trap`).
+pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> cg.Ctx {
+    let mut cx = cg.Ctx.new(m, release, baseline);
+    let nf = m.fns();
+    let ns = m.strs.rows();
+    let nk = m.st_ty.len();
+    let b = base(m);
+    let kt = known.Table.new();
+    let trap = kt.find(mem.str_bytes("runtime.panic.trap"));
+    cx.trap_sym = b;
+    let mut found = false;
+    for f in 0..nf {
+        let body = m.has_body(f);
+        cx.func_sym.push(if body then f as% u32 else cg.NONE);
+        if body && !found && trap != cg.NONE && m.fn_known.as_slice()[f] == trap {
+            cx.trap_sym = f as% u32;
+            found = true;
+        }
+        cx.fn_sites.push(m.fn_site.as_slice()[f]);
+    }
+    for s in 0..ns {
+        cx.str_sym.push((nf + s) as% u32);
+    }
+    for k in 0..nk {
+        cx.static_sym.push((nf + ns + k) as% u32);
+    }
+    cx.main_sym = b + 1;
+    cx.signal_sym = b + 2;
+    cx.thread_sym = b + 3;
+    cx.site_table_sym = b + 4;
+    cx.pc_table_sym = b + 5;
+    cx.stack_table_sym = b + 6;
+    cx.reserve_sym = b + 7;
+    cx.fma32_sym = b + 8;
+    cx.fma64_sym = b + 9;
+    for t in 0..cg.NTAB {
+        cx.ctab[t] = b + (FIXED as% u32) + (t as% u32);
+    }
+    // the site files in first-use order
+    let mut files = vec.Vec::<u32>.new();
+    for s in 0..m.site_line.len() {
+        let path = m.site_file.row(s);
+        let mut at = files.len();
+        for j in 0..files.len() {
+            if m.site_file.row(files[j] as usize).eq(path) {
+                at = j;
+                break;
+            }
+        }
+        if at == files.len() { files.push(s as% u32); }
+        cx.line_file.push(at as% u32);
+        cx.line_line.push(m.site_line.as_slice()[s]);
+        cx.line_col.push(m.site_col.as_slice()[s]);
+    }
+    return cx;
+}
+
+// Appends the role of symbol `sym` of `ctx(m, ..)`; `?N` for an id that is none.
+pub fn push_role(m: &model.Module, sym: u32, out: &mut vec.Vec<u8>) {
+    let nf = m.fns() as% u32;
+    let ns = m.strs.rows() as% u32;
+    let nk = m.st_ty.len() as% u32;
+    if sym < nf {
+        bytes.push_str(out, "fn.");
+        bytes.push_u32(out, sym);
+        return;
+    }
+    if sym - nf < ns {
+        bytes.push_str(out, "str.");
+        bytes.push_u32(out, sym - nf);
+        return;
+    }
+    if sym - nf - ns < nk {
+        bytes.push_str(out, "static.");
+        bytes.push_u32(out, sym - nf - ns);
+        return;
+    }
+    let k = sym - nf - ns - nk;
+    if k == 0 {
+        bytes.push_str(out, "trap");
+    } else if k == 1 {
+        bytes.push_str(out, "main");
+    } else if k == 2 {
+        bytes.push_str(out, "signal");
+    } else if k == 3 {
+        bytes.push_str(out, "thread");
+    } else if k == 4 {
+        bytes.push_str(out, "site_table");
+    } else if k == 5 {
+        bytes.push_str(out, "pc_table");
+    } else if k == 6 {
+        bytes.push_str(out, "stack_table");
+    } else if k == 7 {
+        bytes.push_str(out, "reserve_table");
+    } else if k == 8 {
+        bytes.push_str(out, "fma32");
+    } else if k == 9 {
+        bytes.push_str(out, "fma64");
+    } else if (k as usize) < FIXED + cg.NTAB {
+        bytes.push_str(out, "ctab.");
+        bytes.push_u32(out, k - (FIXED as% u32));
+    } else {
+        bytes.push_str(out, "?");
+        bytes.push_u32(out, sym);
+    }
+}
