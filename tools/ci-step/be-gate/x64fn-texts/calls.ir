@@ -1,0 +1,173 @@
+stave.ir 4 "x86_64-linux-v2" debug checked
+type t0 int s 32
+type t1 int s 64
+type t2 float 64
+type t3 float 32
+type t4 array t3 4
+type t5 array t2 2
+type t6 tuple t3 t0
+type t7 tuple t3 t3 t3
+type t8 tuple t1 t2
+type t9 tuple t1 t1
+type t10 int u 8
+type t11 array t10 1
+type t12 array t10 2
+type t13 array t10 5
+type t14 array t10 6
+type t15 str
+type t16 ref t15
+type t17 tuple
+type t18 fntype t1 t1 t1 t1 t1 t1 t1 -> t1
+type t19 fntype t2 t2 t2 t2 t2 t2 t2 t2 t1 t1 t1 t1 t1 t1 -> t2
+type t20 bool
+type t21 char
+type t22 int u 16
+type t23 float 16
+type t24 tuple t2 t1
+type t25 vec t10 16
+type t26 tuple t25
+str s0 "probe"
+main @0
+fn @0 ca.main() -> t0 {
+b0():
+  ret 0
+}
+fn @1 ca.mix16(t1, t2, t1, t2, t1, t2, t1, t2, t1, t2, t1, t2, t1, t2, t1, t2) -> t2 {
+b0(%0: t1, %1: t2, %2: t1, %3: t2, %4: t1, %5: t2, %6: t1, %7: t2, %8: t1, %9: t2, %10: t1, %11: t2, %12: t1, %13: t2, %14: t1, %15: t2):
+  ret %15
+}
+fn @2 ca.call_mix16(t1, t2) -> t2 {
+b0(%0: t1, %1: t2):
+  %2 = call t2 @1 %0 %1 1 0x3ff0000000000000 2 %1 %0 0x0000000000000000 4294967295 %1 -1 %1 %0 0x8000000000000000 2147483648 %1
+  ret %2
+}
+fn @3 ca.arrs(t4, t5, t6, t7) -> t4 {
+b0(%0: t4, %1: t5, %2: t6, %3: t7):
+  ret %0
+}
+fn @4 ca.call_arrs(t4, t5, t6, t7) -> t5 {
+b0(%0: t4, %1: t5, %2: t6, %3: t7):
+  %4 = call t4 @3 %0 %1 %2 %3
+  %5 = call t5 @5 %1
+  ret %5
+}
+fn @5 ca.f2(t5) -> t5 {
+b0(%0: t5):
+  ret %0
+}
+fn @6 ca.late_agg(t1, t1, t1, t1, t1, t9, t1, t8, t2, t2, t2, t2, t2, t2, t2, t2, t8) -> t1 {
+b0(%0: t1, %1: t1, %2: t1, %3: t1, %4: t1, %5: t9, %6: t1, %7: t8, %8: t2, %9: t2, %10: t2, %11: t2, %12: t2, %13: t2, %14: t2, %15: t2, %16: t8):
+  ret %6
+}
+fn @7 ca.call_late_agg(t9, t8, t2) -> t1 {
+b0(%0: t9, %1: t8, %2: t2):
+  %3 = call t1 @6 1 2 3 4 5 %0 6 %1 %2 %2 %2 %2 %2 %2 %2 %2 %1
+  ret %3
+}
+fn @8 ca.tails(t1, t1, t1, t1, t1, t1, t11, t12, t13, t14, t13) -> t14 {
+b0(%0: t1, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t11, %7: t12, %8: t13, %9: t14, %10: t13):
+  ret %9
+}
+fn @9 ca.call_tails(t11, t12, t13, t14) -> t14 {
+b0(%0: t11, %1: t12, %2: t13, %3: t14):
+  %4 = call t14 @8 1 2 3 4 5 6 %0 %1 %2 %3 %2
+  %5 = call t14 @10 %0 %1 %2 %3
+  ret %4
+}
+fn @10 ca.tails_reg(t11, t12, t13, t14) -> t14 {
+b0(%0: t11, %1: t12, %2: t13, %3: t14):
+  ret %3
+}
+fn @11 ca.ind7(t18, t1) -> t1 {
+b0(%0: t18, %1: t1):
+  %2 = call.ind t1 %0 %1 2 3 4 5 6 7
+  ret %2
+}
+fn @12 ca.ind14(t19, t2, t1) -> t2 {
+b0(%0: t19, %1: t2, %2: t1):
+  %3 = call.ind t2 %0 %1 %1 %1 %1 %1 %1 %1 %1 %2 %2 %2 %2 %2 %2
+  ret %3
+}
+fn @13 ca.str_on_stack(t1, t1, t1, t1, t1, t16) -> t16 {
+b0(%0: t1, %1: t1, %2: t1, %3: t1, %4: t1, %5: t16):
+  ret %5
+}
+fn @14 ca.call_str_on_stack(t16) -> t16 {
+b0(%0: t16):
+  %1 = call t16 @13 1 2 3 4 5 s0
+  %2 = call t16 @13 1 2 3 4 5 %0
+  ret %2
+}
+fn @15 ca.rf32() -> t3 {
+b0():
+  ret 0x00000000
+}
+fn @16 ca.rf64() -> t2 {
+b0():
+  ret 0x0000000000000000
+}
+fn @17 ca.rf32neg() -> t3 {
+b0():
+  ret 0x80000000
+}
+fn @18 ca.zeros(t17, t1, t17, t2, t17, t1) -> t1 {
+b0(%0: t17, %1: t1, %2: t17, %3: t2, %4: t17, %5: t1):
+  ret %5
+}
+fn @19 ca.call_zeros(t17, t1) -> t1 {
+b0(%0: t17, %1: t1):
+  %2 = call t1 @18 %0 %1 %0 0x3ff0000000000000 %0 %1
+  %3 = call t17 @20
+  %4 = call t1 @18 %3 %2 %3 0x0000000000000000 %3 %2
+  ret %4
+}
+fn @20 ca.unit() -> t17 {
+b0():
+  %0 = call t17 @20
+  ret %0
+}
+fn @21 ca.small(t20, t21, t10, t22, t23, t3) -> t22 {
+b0(%0: t20, %1: t21, %2: t10, %3: t22, %4: t23, %5: t3):
+  ret %3
+}
+fn @22 ca.call_small() -> t22 {
+b0():
+  %0 = call t22 @21 1 1114111 255 65535 0xfc00 0xff800000
+  %1 = call t22 @21 0 0 0 0 0x0000 0x00000000
+  ret %0
+}
+fn @23 ca.odd1(t1, t1, t1, t1, t1, t1, t1) -> t1 {
+b0(%0: t1, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1):
+  ret %6
+}
+fn @24 ca.odd3(t1, t1, t1, t1, t1, t1, t1, t1, t1) -> t1 {
+b0(%0: t1, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1, %8: t1):
+  ret %8
+}
+fn @25 ca.al16(t1, t1, t1, t1, t1, t1, t1, t26, t1, t26) -> t1 {
+b0(%0: t1, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t26, %8: t1, %9: t26):
+  ret %8
+}
+fn @26 ca.call_odd(t26) -> t1 {
+b0(%0: t26):
+  %1 = call t1 @23 1 2 3 4 5 6 7
+  %2 = call t1 @24 1 2 3 4 5 6 7 8 9
+  %3 = call t1 @25 1 2 3 4 5 6 7 %0 8 %0
+  %4 = call t2 @16
+  ret %3
+}
+fn @27 ca.mixret(t24) -> t24 {
+b0(%0: t24):
+  %1 = call t24 @27 %0
+  ret %1
+}
+fn @28 ca.zero_args() -> t1 {
+b0():
+  %0 = call t1 @28
+  call () @29
+  ret %0
+}
+fn @29 ca.noret() {
+b0():
+  ret
+}
