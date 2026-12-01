@@ -14,25 +14,17 @@ import std.io;
 import std.mem;
 import std.vec;
 
-fn loaded(lines: &[&str]) -> read.Loaded {
+// A module of `runtime.start.entry` and an `i32` `main`.
+fn small() -> read.Loaded {
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u size", "type t1 ptr const t0", "type t2 int s 32", "main @1", "fn @0 runtime.start.entry(t1) known {", "b0(%0: t1):", "  %1 = call t2 @1", "  unreachable", "}", "fn @1 main.main() -> t2 {", "b0():", "  ret 0", "}"];
     let mut o = vec.Vec::<u8>.new();
-    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" debug checked");
-    o.push(10);
     for i in 0..lines.len() {
         bytes.push_str(&mut o, lines[i]);
         o.push(10);
     }
     let ld = read.read(o.as_slice());
-    if !ld.ok() {
-        let msg = ld.errs.render(mem.str_bytes("test.ir"));
-        let _ = io.write_all(2, msg.as_slice());
-    }
     debug.assert(ld.ok(), "the text reads");
     return ld;
-}
-
-fn small() -> read.Loaded {
-    return loaded(&["type t0 int u size", "type t1 ptr const t0", "type t2 int s 32", "main @1", "fn @0 runtime.start.entry(t1) known {", "b0(%0: t1):", "  %1 = call t2 @1", "  unreachable", "}", "fn @1 main.main() -> t2 {", "b0():", "  ret 0", "}"]);
 }
 
 fn fault_is(e: &cg.Fault, want: &str) -> bool {
