@@ -561,7 +561,7 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         fields: umap.Map.new(),
         d_gty: vec.Vec::<u32>.new(),
         d_dead: vec.Vec::<bool>.new(),
-        ix: inst.St.new(nt),
+        ix: inst.St.new(nt, ds),
         phase2: false,
         cur: NONE,
         sure_ctx: true,
@@ -599,9 +599,8 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
         g.ord.as_mut_slice()[n as usize] = true;
         g.of_decl.as_mut_slice()[d] = n;
     }
-    st.ix.index_impls(ds);
     // a user `Drop` impl's `drop` runs from the glue of the struct or enum it names
-    let drop_tr = tc.tq.tr.lang.drop;
+    let drop_tr = x.ix.lang_drop;
     for n in 0..g.nodes() {
         let d = g.decl.as_slice()[n] as usize;
         let p = ds.parent.as_slice()[d];

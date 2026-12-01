@@ -26,6 +26,7 @@ import ir.umap;
 import prims.col;
 import prims.search;
 import prims.sort;
+import std.debug;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -48,10 +49,11 @@ pub const TM_OPEN: u8 = 0;
 pub const TM_SCALAR: u8 = 1;
 pub const TM_FOUND: u8 = 2;
 
-// The instances made: for each node of the caller's graph (one `add_node` each, in order) its
-// generic arguments (3 words each; none for a node that is no instance), the nodes chained by
-// the hash of their key, and how many instances each decl has. The decl of a node is the
-// caller's: `find` is given its column.
+// The instances made: for each node of the caller's graph its generic arguments (3 words each;
+// none for a node that is no instance), the nodes chained by the hash of their key, and how many
+// instances each decl has. The owner numbers its nodes densely: `add_node` once per node, in
+// order. The decl of a node is the owner's: `find` takes that owner's decl column, one entry per
+// node. A node is keyed at most once (`insert`).
 pub struct Keys {
     map: umap.Map,
     next: vec.Vec<u32>,
@@ -73,7 +75,7 @@ impl Keys {
         };
     }
 
-    // A new node, no instance until `insert`.
+    // The next node, no instance until `insert`.
     pub fn add_node(&mut self) {
         self.next.push(NONE);
         self.lo.push(self.words.len() as% u32);
@@ -86,8 +88,10 @@ impl Keys {
         return &self.words.as_slice()[a..a + self.n.as_slice()[v as usize] as usize];
     }
 
-    // The node made for decl c with arguments w (3 words each), NONE; decl: the decl of each node.
+    // The node made for decl c with arguments w (3 words each), NONE; decl: the decl of each node
+    // (a column of another length is a bug of the caller: trap).
     pub fn find(&self, decl: &[u32], c: u32, w: &[u32]) -> u32 {
+        debug.assert(decl.len() == self.n.len(), "Keys.find: the decl column has one entry per node");
         let mut v = self.map.get(key_hash(c, w));
         while v != NONE {
             if decl[v as usize] == c && self.args_of(v).eq(w) { return v; }
@@ -101,11 +105,13 @@ impl Keys {
         return self.count.as_slice()[c as usize];
     }
 
-    // Notes the last node added, v, as the instance of decl c with arguments w, which `find` has
-    // not found.
+    // Notes node v as the instance of decl c with arguments w, which `find` has not found; v has
+    // no key yet (a second `insert` for one node traps).
     pub fn insert(&mut self, v: u32, c: u32, w: &[u32]) {
+        debug.assert(self.n.as_slice()[v as usize] == 0, "Keys.insert: the node has a key already");
         let h = key_hash(c, w);
         let first = self.map.get(h);
+        self.lo.as_mut_slice()[v as usize] = self.words.len() as% u32;
         self.n.as_mut_slice()[v as usize] = w.len() as% u32;
         self.words.extend_from_slice(w);
         if first == NONE {
@@ -144,8 +150,10 @@ pub struct St {
 }
 
 impl St {
-    pub fn new(ntypes: usize) -> St {
-        return St.{
+    // The scratch for a table of ntypes types, with the impls of each trait and the methods of
+    // each impl of ds read.
+    pub fn new(ntypes: usize, ds: &decls.Decls) -> St {
+        let mut st = St.{
             args: vec.Vec::<u32>.new(),
             sm: umap.Map.new(),
             hp: col.filled(ntypes, 0u8),
@@ -153,6 +161,8 @@ impl St {
             imeth: umap.Map.new(),
             cargs: vec.Vec::<u32>.new(),
         };
+        st.index_impls(ds);
+        return st;
     }
 
     // Reads the types of the instance with arguments args (3 words each; none: no instance).
@@ -174,7 +184,7 @@ impl St {
     }
 
     // Reads the impls of each trait and the methods of each impl of ds.
-    pub fn index_impls(&mut self, ds: &decls.Decls) {
+    fn index_impls(&mut self, ds: &decls.Decls) {
         let nd = ds.decls();
         for e in 0..nd {
             let k = ds.kind.as_slice()[e];
