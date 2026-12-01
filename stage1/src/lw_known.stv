@@ -1,0 +1,170 @@
+// The items lowering knows by path (`lw`): the decl of every compiler-known item (`ir.known`:
+// contracts/intrinsics.md "Paths fixed by the compiler", the lang types and traits), and by name
+// the ones lowered code calls or tests (stage0's `LangFns` and the variant positions of its
+// round inputs). An item the program lacks is NONE; the lane that needs it refuses the job.
+import decls;
+import files;
+import intern;
+import modules;
+import sigs;
+import ir.known;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+pub struct Known {
+    pub kt: known.Table,
+    // per row of `kt`: the item's decl
+    pub decl: vec.Vec<u32>,
+    // lang types and traits
+    pub t_option: u32,
+    pub t_result: u32,
+    pub tr_copy: u32,
+    pub tr_drop: u32,
+    pub tr_display: u32,
+    pub t_string: u32,
+    pub t_vec: u32,
+    pub t_soa: u32,
+    pub t_cell: u32,
+    // the positions of `Option.None`, `Option.Some`, `Result.Ok`, `Result.Err`
+    pub opt_none: u32,
+    pub opt_some: u32,
+    pub res_ok: u32,
+    pub res_err: u32,
+    // the name `drop` (NONE: not interned, or no `Drop` trait)
+    pub drop_name: u32,
+    // `std.string.String.new`, `.push_str`, `.as_str`
+    pub string_new: u32,
+    pub string_push_str: u32,
+    pub string_as_str: u32,
+    // `std.slice.copy_raw`: the native code of the `copy_bytes` intrinsic (a body that uses the
+    // intrinsic requests it)
+    pub copy_raw: u32,
+    // `runtime.panic`: `set_user_site`, `requires_failed`, `ensures_failed`, `test_input`,
+    // `test_skip`
+    pub set_user_site: u32,
+    pub requires_failed: u32,
+    pub ensures_failed: u32,
+    pub test_input: u32,
+    pub test_skip: u32,
+    // `runtime.errtrace`: `push`, `restart`, `save`, `restore`
+    pub errtrace_push: u32,
+    pub errtrace_restart: u32,
+    pub errtrace_save: u32,
+    pub errtrace_restore: u32,
+    // `runtime.thread.entry` (requested by a body that starts a thread)
+    pub thread_entry: u32,
+    // `runtime.cpu`: `features`, the static `WORD`, `init`, `trace`
+    pub cpu_features: u32,
+    pub cpu_word: u32,
+    pub cpu_init: u32,
+    pub cpu_trace: u32,
+}
+
+// The position of the variant named name in enum e (NONE: none).
+fn variant(ds: &decls.Decls, nm: &intern.Interned, e: u32, name: &str) -> u32 {
+    if e == NONE { return NONE; }
+    let s = modules.lookup(&nm.tab, mem.str_bytes(name));
+    if s == NONE { return NONE; }
+    let key = search.pair(e, s);
+    let j = search.lower_bound(ds.mem_key.as_slice(), key);
+    if j >= ds.mem_key.len() || ds.mem_key.as_slice()[j] != key { return NONE; }
+    return ds.index.as_slice()[ds.mem_decl.as_slice()[j] as usize];
+}
+
+impl Known {
+    // The decl of the known item with this path (`std.string.String.new`), NONE when the table
+    // or the program has none.
+    pub fn find(&self, path: &str) -> u32 {
+        let k = self.kt.find(mem.str_bytes(path));
+        return if k == NONE then NONE else self.decl.as_slice()[k as usize];
+    }
+
+    // The row of `kt` whose item is decl d (NONE: d is not a known item).
+    pub fn row_of(&self, d: u32) -> u32 {
+        for k in 0..self.decl.len() {
+            if self.decl.as_slice()[k] == d { return k as% u32; }
+        }
+        return NONE;
+    }
+}
+
+pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> Known {
+    let kt = known.Table.new();
+    let mut decl = vec.Vec::<u32>.with_capacity(kt.len());
+    for k in 0..kt.len() {
+        decl.push(sigs.known_decl(fl, md, ds, nm, &kt, k));
+    }
+    let mut kn = Known.{
+        kt: kt,
+        decl: decl,
+        t_option: NONE,
+        t_result: NONE,
+        tr_copy: NONE,
+        tr_drop: NONE,
+        tr_display: NONE,
+        t_string: NONE,
+        t_vec: NONE,
+        t_soa: NONE,
+        t_cell: NONE,
+        opt_none: NONE,
+        opt_some: NONE,
+        res_ok: NONE,
+        res_err: NONE,
+        drop_name: modules.lookup(&nm.tab, mem.str_bytes("drop")),
+        string_new: NONE,
+        string_push_str: NONE,
+        string_as_str: NONE,
+        copy_raw: NONE,
+        set_user_site: NONE,
+        requires_failed: NONE,
+        ensures_failed: NONE,
+        test_input: NONE,
+        test_skip: NONE,
+        errtrace_push: NONE,
+        errtrace_restart: NONE,
+        errtrace_save: NONE,
+        errtrace_restore: NONE,
+        thread_entry: NONE,
+        cpu_features: NONE,
+        cpu_word: NONE,
+        cpu_init: NONE,
+        cpu_trace: NONE,
+    };
+    kn.t_option = kn.find("std.core.Option");
+    kn.t_result = kn.find("std.core.Result");
+    kn.tr_copy = kn.find("std.core.Copy");
+    kn.tr_drop = kn.find("std.core.Drop");
+    kn.tr_display = kn.find("std.core.Display");
+    kn.t_string = kn.find("std.string.String");
+    kn.t_vec = kn.find("std.vec.Vec");
+    kn.t_soa = kn.find("std.soa.Soa");
+    kn.t_cell = kn.find("std.cell.UnsafeCell");
+    if kn.tr_drop == NONE { kn.drop_name = NONE; }
+    kn.opt_none = variant(ds, nm, kn.t_option, "None");
+    kn.opt_some = variant(ds, nm, kn.t_option, "Some");
+    kn.res_ok = variant(ds, nm, kn.t_result, "Ok");
+    kn.res_err = variant(ds, nm, kn.t_result, "Err");
+    kn.string_new = kn.find("std.string.String.new");
+    kn.string_push_str = kn.find("std.string.String.push_str");
+    kn.string_as_str = kn.find("std.string.String.as_str");
+    kn.copy_raw = kn.find("std.slice.copy_raw");
+    kn.set_user_site = kn.find("runtime.panic.set_user_site");
+    kn.requires_failed = kn.find("runtime.panic.requires_failed");
+    kn.ensures_failed = kn.find("runtime.panic.ensures_failed");
+    kn.test_input = kn.find("runtime.panic.test_input");
+    kn.test_skip = kn.find("runtime.panic.test_skip");
+    kn.errtrace_push = kn.find("runtime.errtrace.push");
+    kn.errtrace_restart = kn.find("runtime.errtrace.restart");
+    kn.errtrace_save = kn.find("runtime.errtrace.save");
+    kn.errtrace_restore = kn.find("runtime.errtrace.restore");
+    kn.thread_entry = kn.find("runtime.thread.entry");
+    kn.cpu_features = kn.find("runtime.cpu.features");
+    kn.cpu_word = kn.find("runtime.cpu.WORD");
+    kn.cpu_init = kn.find("runtime.cpu.init");
+    kn.cpu_trace = kn.find("runtime.cpu.trace");
+    return kn;
+}

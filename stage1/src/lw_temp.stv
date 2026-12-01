@@ -1,0 +1,98 @@
+// The temporaries and flags of lowering (`lw`): an owner for a value a statement makes (in a
+// slot, as an SSA value, or the rest of an array a `for` takes apart), the statements that
+// end them, the flag slots of owners whose drop tests one, and moves. first, last: the first
+// and last token of the value a temporary holds (stage0's `Made`). Not written yet: every fn
+// here answers `stub`.
+import lw;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The flag slots of the locals closure body `owner` (NONE: the fn itself) owns, in
+    // local order, directly after the locals' slots.
+    pub fn make_flags(&mut self, x: &lw.In, owner: u32) {
+        self.stub(lw.U_TEMP, "make_flags");
+    }
+
+    // Sets the flag of owner l, if it has one.
+    pub fn set_flag(&mut self, x: &lw.In, l: u32, on: bool) {
+        self.stub(lw.U_TEMP, "set_flag");
+    }
+
+    // A temporary that owns a value of type t (with drop glue) at home (`lw.H_*` with
+    // ha, hb): it ends with the innermost open statement, or with the innermost scope
+    // when scoped. Its owner index.
+    pub fn new_temp(&mut self, x: &lw.In, t: u32, home: u8, ha: u64, hb: u64, scoped: bool, first: u32, last: u32) -> u32 {
+        self.stub(lw.U_TEMP, "new_temp");
+        return NONE;
+    }
+
+    // A temporary for rvalue v in a slot of its own. Pushes its place.
+    pub fn slot_temp(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32) {
+        self.stub(lw.U_TEMP, "slot_temp");
+    }
+
+    // `slot_temp` as the slot, its pointer type, and the owner.
+    pub fn slot_temp_at(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32) -> (u64, u32, u32) {
+        self.stub(lw.U_TEMP, "slot_temp_at");
+        return (lw.NO, NONE, NONE);
+    }
+
+    // A temporary for rvalue v, read as the value it is (in a slot when it has a flag).
+    // Pushes its place.
+    pub fn value_temp(&mut self, x: &lw.In, v: u64, t: u32, scoped: bool, first: u32, last: u32) {
+        self.stub(lw.U_TEMP, "value_temp");
+    }
+
+    // The value the schedule may name as a temporary gets none: its type has no drop
+    // glue in this instance.
+    pub fn no_temp(&mut self, x: &lw.In, first: u32, last: u32) {
+        self.stub(lw.U_TEMP, "no_temp");
+    }
+
+    // Operand v, already evaluated, becomes a temporary on `self.f.holds` until
+    // `release`: a `?` in a later operand drops it.
+    pub fn hold(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32) {
+        self.stub(lw.U_TEMP, "hold");
+    }
+
+    // The operands held above mark (a length of `self.f.holds`) were consumed.
+    pub fn release(&mut self, x: &lw.In, mark: usize) {
+        self.stub(lw.U_TEMP, "release");
+    }
+
+    // Opens statement n (a row the statement table names): the temporaries made from
+    // here on end at the matching `end_temps`.
+    pub fn begin_temps(&mut self, x: &lw.In, n: u32) {
+        self.stub(lw.U_TEMP, "begin_temps");
+    }
+
+    // Ends the innermost open statement: drops its temporaries, last made first.
+    pub fn end_temps(&mut self, x: &lw.In) {
+        self.stub(lw.U_TEMP, "end_temps");
+    }
+
+    // Whether a `?` token lies in the tokens a..=b (an operand there may leave the fn).
+    pub fn try_between(&mut self, x: &lw.In, a: u32, b: u32) -> bool {
+        self.stub(lw.U_TEMP, "try_between");
+        return false;
+    }
+
+    // The index of the first open statement that was opened inside the scopes from sc
+    // on.
+    pub fn stmts_inside(&mut self, x: &lw.In, sc: usize) -> usize {
+        self.stub(lw.U_TEMP, "stmts_inside");
+        return 0;
+    }
+
+    // Owner l is moved out: it holds no value, and its flag is cleared.
+    pub fn mark_moved(&mut self, x: &lw.In, l: u32) {
+        self.stub(lw.U_TEMP, "mark_moved");
+    }
+
+    // A by-value read of place e moves the owner it is rooted at (types with drop glue
+    // only).
+    pub fn note_move(&mut self, x: &lw.In, e: usize) {
+        self.stub(lw.U_TEMP, "note_move");
+    }
+}

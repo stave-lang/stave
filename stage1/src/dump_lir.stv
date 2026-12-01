@@ -1,0 +1,139 @@
+// The `lir` dump (contracts/stage-gates.md): the IR text of the lowered module, and while
+// lowering is partial the records it did not make, each marked `?`:
+// - the first line ends in ` ?` when any record below is marked;
+// - a fn whose job was not lowered is its header line, without the ` {` and the body, ending in
+//   ` ? REASON [WORD]`;
+// - a static without a value is its `static` line ending in ` ?`, without `data` and `ref` lines;
+// - a run that is not whole has a line `run ? REASON [WORD]` after the module's lines;
+// - a job the module has no fn for (the module was not assembled) has a line `job d<D> ? REASON
+//   [WORD]`, or `job glue ? ..` for a drop glue, in job order; a module that was not assembled
+//   has no line of its own but the first.
+// REASON is the word of a `lw.U_*`, WORD what the refusing code adds (the part not written, the
+// fact not decided). A dump without `?` is the canonical module's text, byte for byte.
+import lw;
+import lw_job_st;
+import text;
+import ir.bytes;
+import ir.model;
+import ir.print;
+import std.mem;
+import std.vec;
+
+fn reason(o: &mut vec.Vec<u8>, why: u8, what: &[u8]) {
+    bytes.push_str(o, " ? ");
+    bytes.push_str(o, lw.why_text(why));
+    if what.len() > 0 {
+        o.push(32);
+        o.extend_from_slice(what);
+    }
+}
+
+// The header line of m, without its line end.
+fn first_line(o: &mut vec.Vec<u8>, m: &model.Module) {
+    bytes.push_str(o, "stave.ir 4 ");
+    let mut tn = vec.Vec::<u8>.new();
+    bytes.push_target(&mut tn, m.target);
+    bytes.quote(o, tn.as_slice());
+    bytes.push_str(o, if m.mode == model.MODE_DEBUG then " debug " else " release ");
+    bytes.push_str(o, if m.level == model.LEVEL_LOWERED then "lowered" else if m.level == model.LEVEL_CHECKED then "checked" else "opt");
+}
+
+// Whether the dump of this run has a `?` record.
+pub fn partial(lo: &lw.Lower) -> bool {
+    if lo.run_why != 0 { return true; }
+    for j in 0..lo.jobs.len() {
+        if lo.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED { return true; }
+    }
+    for s in 0..lo.jobs.m_static.len() {
+        if lo.jobs.m_static.as_slice()[s] != 0 { return true; }
+    }
+    return lo.jobs.len() > 0 && lo.jobs.m_job.len() == 0;
+}
+
+// The `lir` text of module m as the run lo made it.
+pub fn lir_txt(m: &model.Module, lo: &lw.Lower) -> vec.Vec<u8> {
+    let jobs = &lo.jobs;
+    let part = partial(lo);
+    let assembled = jobs.m_job.len() > 0 || jobs.len() == 0;
+    if !part { return print.print(m); }
+    let mut o = vec.Vec::<u8>.new();
+    first_line(&mut o, m);
+    bytes.push_str(&mut o, " ?\n");
+    let mut seen = vec.Vec::<bool>.with_capacity(jobs.len());
+    for _j in 0..jobs.len() {
+        seen.push(false);
+    }
+    if assembled {
+        let t = print.print(m);
+        let b = t.as_slice();
+        let fn_head = mem.str_bytes("fn @");
+        let st_head = mem.str_bytes("static ");
+        let open = mem.str_bytes(" {");
+        let mut f: usize = 0;
+        let mut st: usize = 0;
+        let mut skip = false;
+        let mut first = true;
+        let mut lo_b: usize = 0;
+        for i in 0..b.len() {
+            if b[i] != 10 { continue; }
+            let line = &b[lo_b..i];
+            lo_b = i + 1;
+            if first {
+                first = false;
+                continue;
+            }
+            if skip {
+                if line.len() == 1 && line[0] == 125 { skip = false; }
+                continue;
+            }
+            if text.starts_with(line, fn_head) {
+                let j = if f < jobs.m_job.len() then jobs.m_job.as_slice()[f] as usize else jobs.len();
+                f = f + 1;
+                if j < jobs.len() {
+                    seen.as_mut_slice()[j] = true;
+                    if jobs.done.as_slice()[j] == lw_job_st.D_REFUSED {
+                        let body = text.ends_with(line, open);
+                        let n = if body then line.len() - 2 else line.len();
+                        o.extend_from_slice(&line[0..n]);
+                        reason(&mut o, jobs.why.as_slice()[j], jobs.what_of(j));
+                        o.push(10);
+                        skip = body;
+                        continue;
+                    }
+                }
+            } else if text.starts_with(line, st_head) {
+                let w = if st < jobs.m_static.len() then jobs.m_static.as_slice()[st] else 0u8;
+                st = st + 1;
+                if w != 0 {
+                    o.extend_from_slice(line);
+                    bytes.push_str(&mut o, " ?\n");
+                    continue;
+                }
+            }
+            o.extend_from_slice(line);
+            o.push(10);
+        }
+    }
+    if lo.run_why != 0 {
+        bytes.push_str(&mut o, "run");
+        reason(&mut o, lo.run_why, lo.run_what.as_slice());
+        o.push(10);
+    }
+    for j in 0..jobs.len() {
+        if seen.as_slice()[j] { continue; }
+        bytes.push_str(&mut o, "job ");
+        if jobs.kind.as_slice()[j] == lw_job_st.J_GLUE {
+            bytes.push_str(&mut o, "glue");
+        } else {
+            o.push(100);
+            bytes.push_u32(&mut o, jobs.decl.as_slice()[j]);
+        }
+        if jobs.done.as_slice()[j] == lw_job_st.D_REFUSED {
+            reason(&mut o, jobs.why.as_slice()[j], jobs.what_of(j));
+        } else {
+            reason(&mut o, lo.run_why, lo.run_what.as_slice());
+        }
+        o.push(10);
+    }
+    return o;
+}

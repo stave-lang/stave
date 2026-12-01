@@ -1,0 +1,55 @@
+// The instances of lowering (`lw`), stage0's `mono`: the root set, the job of an instance or
+// of a drop glue (found or appended: `lw.inst_job`, `lw.glue_job`; the keys are
+// `self.keys`), the signature and features of an instance, and the IR path of a fn. Not
+// written yet: every fn here answers `stub`, and `roots` stands in for the root rule.
+import lw;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The jobs lowering starts from (stage0's root rule). Not written: the run is `? mono`, and
+    // every fn body the MIR was built for is a job without arguments, so that each body's
+    // reason is counted.
+    pub fn roots(&mut self, x: &lw.In) {
+        self.run_unsupported(lw.U_MONO, "roots");
+        let none = vec.Vec::<u32>.new();
+        for d in 0..x.ds.decls() {
+            if x.mr.of_decl.as_slice()[d] != NONE {
+                let _ = self.inst_job(d as% u32, none.as_slice(), NONE);
+            }
+        }
+    }
+
+    // The job of instance (decl, args: three words each), appended with the job being
+    // lowered as its parent when it is new (`lw.inst_job`).
+    pub fn job_of_inst(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32 {
+        self.stub(lw.U_MONO, "job_of_inst");
+        return NONE;
+    }
+
+    // The job of the drop glue of type t, appended when it is new (`lw.glue_job`).
+    pub fn job_of_glue(&mut self, x: &lw.In, t: u32) -> u32 {
+        self.stub(lw.U_MONO, "job_of_glue");
+        return NONE;
+    }
+
+    // The signature of instance (decl, args): its param types into `self.sig`
+    // (replaced), its return type.
+    pub fn inst_sig(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32 {
+        self.stub(lw.U_MONO, "inst_sig");
+        return NONE;
+    }
+
+    // The feature bits of job: those its fn declares and those its type arguments hold
+    // by value.
+    pub fn features(&mut self, x: &lw.In, job: usize) -> u64 {
+        self.stub(lw.U_MONO, "features");
+        return lw.NO;
+    }
+
+    // Appends the checked-IR path of fn or method d to out.
+    pub fn fn_path(&mut self, x: &lw.In, out: &mut vec.Vec<u8>, d: u32) {
+        self.stub(lw.U_MONO, "fn_path");
+    }
+}

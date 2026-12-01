@@ -1,0 +1,59 @@
+// The drop schedule as lowering reads it (`lw`): the drop rows of the job's bodies in the
+// MIR (`x.mr`, keyed by point and owner), which of the tested drops this instance keeps, and
+// the ledger of what the job did with each row (stage0's `Tested`, `Ledger`; state in
+// `self.s_drop`). A drop the schedule lacks, or a due row nothing asked, is an internal
+// error. A key is a point (pk: a `lw_fn_st.PT_*`, ptok: its token or node) and an owner (ok:
+// a `lw.OW_*`, oa: its node, part index, or statement, first and last: the tokens of a
+// temporary's value). Not written yet: every fn here answers `stub`.
+import lw;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // Decides once per job which tested drops of the schedule the instance keeps, and so
+    // which owners have a flag.
+    pub fn instance_flags(&mut self, x: &lw.In) {
+        self.stub(lw.U_SCHED, "instance_flags");
+    }
+
+    // A drop of a value of type t at this key is about to be emitted: the schedule must
+    // have it, unconsumed.
+    pub fn scheduled(&mut self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32, t: u32) {
+        self.stub(lw.U_SCHED, "scheduled");
+    }
+
+    // The scheduled drop at this key is decided without being emitted (the owner holds
+    // no value there, or its type has no drop glue in this instance).
+    pub fn decided(&mut self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) {
+        self.stub(lw.U_SCHED, "decided");
+    }
+
+    // Whether the drop of owner l at this key runs (`lw.RUNS_*`), and whether it is a
+    // tested drop in an arm the instance deletes.
+    pub fn runs(&mut self, x: &lw.In, l: u32, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) -> (u8, bool) {
+        self.stub(lw.U_SCHED, "runs");
+        return (lw.RUNS_NEVER, false);
+    }
+
+    // Whether owner l has a flag in this instance.
+    pub fn flagged(&mut self, x: &lw.In, l: u32) -> bool {
+        self.stub(lw.U_SCHED, "flagged");
+        return false;
+    }
+
+    // The owners of one end or exit are dropped from here on (their order is checked at
+    // `end_run`).
+    pub fn begin_run(&mut self, x: &lw.In) {
+        self.stub(lw.U_SCHED, "begin_run");
+    }
+
+    // The drops since `begin_run` are in the schedule's order for the point.
+    pub fn end_run(&mut self, x: &lw.In) {
+        self.stub(lw.U_SCHED, "end_run");
+    }
+
+    // At the end of the job: every due row of the schedule was decided.
+    pub fn check_asked(&mut self, x: &lw.In) {
+        self.stub(lw.U_SCHED, "check_asked");
+    }
+}

@@ -1,0 +1,121 @@
+// The values and places of lowering (`lw`), stage0's `E` and `Place` over the value stack: a
+// value as an operand, a place read, moved out of, borrowed, assigned, and projected. `e` is
+// an index of the value stack; a fn that pushes says so. Not written yet: every fn here
+// answers `stub`.
+import lw;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // Value e as an operand: an `E_V`'s operand, the unit value, a place read by value;
+    // `NO` for `E_NEVER`.
+    pub fn operand_of(&mut self, x: &lw.In, e: usize) -> u64 {
+        self.stub(lw.U_PLACE, "operand_of");
+        return lw.NO;
+    }
+
+    // Value e as an operand that is not moved out of its place: a place is read without
+    // a move of its owner.
+    pub fn ref_operand(&mut self, x: &lw.In, e: usize) -> u64 {
+        self.stub(lw.U_PLACE, "ref_operand");
+        return lw.NO;
+    }
+
+    // Value e becomes a place: an operand becomes an rvalue base. False for `E_NEVER`.
+    pub fn place_of(&mut self, x: &lw.In, e: usize) -> bool {
+        self.stub(lw.U_PLACE, "place_of");
+        return false;
+    }
+
+    // The type of value e (unit for `E_UNIT`, NONE for `E_NEVER`).
+    pub fn ty_of(&mut self, x: &lw.In, e: usize) -> u32 {
+        self.stub(lw.U_PLACE, "ty_of");
+        return NONE;
+    }
+
+    // Reads place e by value: a move of its owner when the type has drop glue.
+    pub fn read(&mut self, x: &lw.In, e: usize) -> u64 {
+        self.stub(lw.U_PLACE, "read");
+        return lw.NO;
+    }
+
+    // Reads place e without moving out of it.
+    pub fn peek(&mut self, x: &lw.In, e: usize) -> u64 {
+        self.stub(lw.U_PLACE, "peek");
+        return lw.NO;
+    }
+
+    // The value of place e moved out of it without the move of its owner (a part a
+    // pattern binds).
+    pub fn take(&mut self, x: &lw.In, e: usize) -> u64 {
+        self.stub(lw.U_PLACE, "take");
+        return lw.NO;
+    }
+
+    // The address of place e as a pointer of type want (NONE: `&mut` of its type); an
+    // rvalue is spilled.
+    pub fn addr(&mut self, x: &lw.In, e: usize, want: u32) -> u64 {
+        self.stub(lw.U_PLACE, "addr");
+        return lw.NO;
+    }
+
+    // `addr` with the pointer's type.
+    pub fn addr_t(&mut self, x: &lw.In, e: usize, want: u32) -> (u64, u32) {
+        self.stub(lw.U_PLACE, "addr_t");
+        return (lw.NO, NONE);
+    }
+
+    // Place e = v: drops the old value where the place holds one, then writes; `at` the
+    // node row of the destination expression.
+    pub fn assign(&mut self, x: &lw.In, e: usize, v: u64, at: u32) {
+        self.stub(lw.U_PLACE, "assign");
+    }
+
+    // Pushes the place `*v` for a pointer v of type pt.
+    pub fn deref(&mut self, x: &lw.In, v: u64, pt: u32) {
+        self.stub(lw.U_PLACE, "deref");
+    }
+
+    // Place e becomes its field i, of type t.
+    pub fn proj_field(&mut self, x: &lw.In, e: usize, i: u32, t: u32) {
+        self.stub(lw.U_PLACE, "proj_field");
+    }
+
+    // Place e becomes its element at index operand i, of type t; tok the `[` (the site
+    // of its bounds check).
+    pub fn proj_elem(&mut self, x: &lw.In, e: usize, i: u64, t: u32, tok: u32) {
+        self.stub(lw.U_PLACE, "proj_elem");
+    }
+
+    // Place e becomes field i of its variant v, of type t.
+    pub fn proj_enum(&mut self, x: &lw.In, e: usize, v: u32, i: u32, t: u32) {
+        self.stub(lw.U_PLACE, "proj_enum");
+    }
+
+    // Copies rvalue v of type t into a fresh slot, which owns nothing: the pointer and
+    // its type.
+    pub fn spill(&mut self, x: &lw.In, v: u64, t: u32) -> (u64, u32) {
+        self.stub(lw.U_PLACE, "spill");
+        return (lw.NO, NONE);
+    }
+
+    // Pushes the place of local l.
+    pub fn local_place(&mut self, x: &lw.In, l: u32) {
+        self.stub(lw.U_PLACE, "local_place");
+    }
+
+    // The local the place expression at node row n is rooted at without a dereference
+    // (NONE: none).
+    pub fn place_root(&mut self, x: &lw.In, n: u32) -> u32 {
+        self.stub(lw.U_PLACE, "place_root");
+        return NONE;
+    }
+
+    // The root local of the place the postfix chain at node row n denotes (NONE: none);
+    // with autoref, the locals a method call or sub-slice of the chain borrows at their
+    // root are added to `self.root_list`.
+    pub fn chain_root(&mut self, x: &lw.In, n: u32, autoref: bool) -> u32 {
+        self.stub(lw.U_PLACE, "chain_root");
+        return NONE;
+    }
+}

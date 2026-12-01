@@ -1,0 +1,315 @@
+// The jobs of one lowering run and what each produced (`lw`, `lw_jobs`): stage0's `Job`, `Req`,
+// `FnOut`, and `JobOut` as columns.
+//
+// A job is one fn instance with its closures (`J_INST`: a decl, with its generic arguments in
+// the instance keys, `lw.Lower.keys`, of which every job is a node) or the drop glue of one type
+// (`J_GLUE`). A job is made through `lw.Lower.inst_job` or `glue_job` only. Jobs are lowered in
+// index order, each to its end; the requests of job i are then looked up in the order made and
+// the new ones appended with parent i, so the list is stage0's job list. A job that is not
+// lowered keeps its reason (`why`, a `lw.U_*`, with a detail word): its fn prints `? <reason>`.
+//
+// The lists a job makes (its fns, requests, strings, site tokens, intrinsic names) are rows of
+// run-wide pools, each job's rows contiguous: a job's rows are `*_lo[j] .. *_lo[j + 1]`, and the
+// rows from the last `*_lo` on belong to the job being lowered.
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+pub const J_INST: u8 = 0;
+pub const J_GLUE: u8 = 1;
+
+// What became of a job: not lowered yet; lowered (its fns have bodies); declared only (no body,
+// an import, or an intrinsic ABI); not lowered, with its reason.
+pub const D_PENDING: u8 = 0;
+pub const D_LOWERED: u8 = 1;
+pub const D_DECLARED: u8 = 2;
+pub const D_REFUSED: u8 = 3;
+
+// Request kinds (stage0's `Req`): an instance (`rq_a` the decl, with arguments), the drop glue
+// of a type (`rq_a` the type), closure `rq_a` of the same job.
+pub const R_INST: u8 = 0;
+pub const R_GLUE: u8 = 1;
+pub const R_CLOSURE: u8 = 2;
+
+pub struct Jobs {
+    // jobs: kind; the decl (NONE: glue); the glue's type (NONE: an instance); the job that
+    // asked for it first (NONE: a root)
+    pub kind: vec.Vec<u8>,
+    pub decl: vec.Vec<u32>,
+    pub ty: vec.Vec<u32>,
+    pub parent: vec.Vec<u32>,
+    // per job, once it ran: `D_*`; the reason it was refused (0: none) and its detail word
+    // (bytes of `what`); the target does not build the fn; its feature bits; the fn's name token
+    // (NONE: none)
+    pub done: vec.Vec<u8>,
+    pub why: vec.Vec<u8>,
+    pub what_lo: vec.Vec<u32>,
+    pub what_n: vec.Vec<u32>,
+    pub what: vec.Vec<u8>,
+    pub unbuilt: vec.Vec<bool>,
+    pub feat: vec.Vec<u64>,
+    pub name_tok: vec.Vec<u32>,
+    // per job: where its rows begin in the pools below
+    pub fo_lo: vec.Vec<u32>,
+    pub rq_lo: vec.Vec<u32>,
+    pub str_lo: vec.Vec<u32>,
+    pub site_lo: vec.Vec<u32>,
+    pub intr_lo: vec.Vec<u32>,
+    // the fns lowered (stage0's `FnOut`): closure index (NONE: the job's own fn); param types
+    // (rows of `fo_params`) and return type (NONE: none); the fn of the module that holds its
+    // raw body (NONE: no body); its user-site constants (rows of `fo_sites`, constant ids of
+    // that body); a closure's `fn` token (NONE)
+    pub fo_k: vec.Vec<u32>,
+    pub fo_par_lo: vec.Vec<u32>,
+    pub fo_par_n: vec.Vec<u32>,
+    pub fo_ret: vec.Vec<u32>,
+    pub fo_body: vec.Vec<u32>,
+    pub fo_sc_lo: vec.Vec<u32>,
+    pub fo_sc_n: vec.Vec<u32>,
+    pub fo_tok: vec.Vec<u32>,
+    pub fo_params: vec.Vec<u32>,
+    pub fo_sites: vec.Vec<u32>,
+    // requests in first-request order (a body names request i of its job as fn i): kind, decl
+    // or type or closure index, generic arguments (words of `rq_args`), and the job that
+    // answers it once looked up (NONE: not yet, or a closure)
+    pub rq_kind: vec.Vec<u8>,
+    pub rq_a: vec.Vec<u32>,
+    pub rq_arg_lo: vec.Vec<u32>,
+    pub rq_arg_n: vec.Vec<u32>,
+    pub rq_job: vec.Vec<u32>,
+    pub rq_args: vec.Vec<u32>,
+    // strings in first-use order (a body names string i of its job as string i): bytes of
+    // `st_bytes`
+    pub st_lo: vec.Vec<u32>,
+    pub st_n: vec.Vec<u32>,
+    pub st_bytes: vec.Vec<u8>,
+    // site tokens in first-use order
+    pub sites: vec.Vec<u32>,
+    // intrinsic names in first-use order: rows of the IR text grammar's intrinsic names
+    pub intrs: vec.Vec<u32>,
+    // assembly's: per fn of the module, its job and its row of `fo_*` (NONE: the header of a
+    // job that was not lowered); per static of the module, the reason it has no value (0: it
+    // has one)
+    pub m_job: vec.Vec<u32>,
+    pub m_fo: vec.Vec<u32>,
+    pub m_static: vec.Vec<u8>,
+}
+
+pub fn new() -> Jobs {
+    return Jobs.{
+        kind: vec.Vec::<u8>.new(),
+        decl: vec.Vec::<u32>.new(),
+        ty: vec.Vec::<u32>.new(),
+        parent: vec.Vec::<u32>.new(),
+        done: vec.Vec::<u8>.new(),
+        why: vec.Vec::<u8>.new(),
+        what_lo: vec.Vec::<u32>.new(),
+        what_n: vec.Vec::<u32>.new(),
+        what: vec.Vec::<u8>.new(),
+        unbuilt: vec.Vec::<bool>.new(),
+        feat: vec.Vec::<u64>.new(),
+        name_tok: vec.Vec::<u32>.new(),
+        fo_lo: vec.Vec::<u32>.new(),
+        rq_lo: vec.Vec::<u32>.new(),
+        str_lo: vec.Vec::<u32>.new(),
+        site_lo: vec.Vec::<u32>.new(),
+        intr_lo: vec.Vec::<u32>.new(),
+        fo_k: vec.Vec::<u32>.new(),
+        fo_par_lo: vec.Vec::<u32>.new(),
+        fo_par_n: vec.Vec::<u32>.new(),
+        fo_ret: vec.Vec::<u32>.new(),
+        fo_body: vec.Vec::<u32>.new(),
+        fo_sc_lo: vec.Vec::<u32>.new(),
+        fo_sc_n: vec.Vec::<u32>.new(),
+        fo_tok: vec.Vec::<u32>.new(),
+        fo_params: vec.Vec::<u32>.new(),
+        fo_sites: vec.Vec::<u32>.new(),
+        rq_kind: vec.Vec::<u8>.new(),
+        rq_a: vec.Vec::<u32>.new(),
+        rq_arg_lo: vec.Vec::<u32>.new(),
+        rq_arg_n: vec.Vec::<u32>.new(),
+        rq_job: vec.Vec::<u32>.new(),
+        rq_args: vec.Vec::<u32>.new(),
+        st_lo: vec.Vec::<u32>.new(),
+        st_n: vec.Vec::<u32>.new(),
+        st_bytes: vec.Vec::<u8>.new(),
+        sites: vec.Vec::<u32>.new(),
+        intrs: vec.Vec::<u32>.new(),
+        m_job: vec.Vec::<u32>.new(),
+        m_fo: vec.Vec::<u32>.new(),
+        m_static: vec.Vec::<u8>.new(),
+    };
+}
+
+impl Jobs {
+    pub fn len(&self) -> usize {
+        return self.kind.len();
+    }
+
+    // Appends a job (no check that it is new); its index.
+    fn add(&mut self, kind: u8, decl: u32, ty: u32, parent: u32) -> u32 {
+        self.kind.push(kind);
+        self.decl.push(decl);
+        self.ty.push(ty);
+        self.parent.push(parent);
+        self.done.push(D_PENDING);
+        self.why.push(0);
+        self.what_lo.push(0);
+        self.what_n.push(0);
+        self.unbuilt.push(false);
+        self.feat.push(0);
+        self.name_tok.push(NONE);
+        return (self.kind.len() - 1) as% u32;
+    }
+
+    // A job of an instance of decl, asked for first by job parent (NONE: a root).
+    pub fn add_inst(&mut self, decl: u32, parent: u32) -> u32 {
+        return self.add(J_INST, decl, NONE, parent);
+    }
+
+    // A job of the drop glue of type t.
+    pub fn add_glue(&mut self, t: u32, parent: u32) -> u32 {
+        return self.add(J_GLUE, NONE, t, parent);
+    }
+
+    // The number of jobs between job j and its root, the root counted (a root: 0).
+    pub fn depth(&self, j: usize) -> u32 {
+        let mut d: u32 = 0;
+        let mut p = self.parent.as_slice()[j];
+        while p != NONE {
+            d = d + 1;
+            p = self.parent.as_slice()[p as usize];
+        }
+        return d;
+    }
+
+    // Job j starts: the rows made from here on are its own. Jobs start in index order.
+    pub fn begin(&mut self, j: usize) {
+        if self.fo_lo.len() != j { return; }
+        self.fo_lo.push(self.fo_k.len() as% u32);
+        self.rq_lo.push(self.rq_kind.len() as% u32);
+        self.str_lo.push(self.st_lo.len() as% u32);
+        self.site_lo.push(self.sites.len() as% u32);
+        self.intr_lo.push(self.intrs.len() as% u32);
+    }
+
+    // Job j ends as `done` (`D_*`), refused for reason why (0: none) with detail word what. A
+    // refused job keeps none of its rows: nothing of a body that was given up reaches the
+    // module.
+    pub fn end(&mut self, j: usize, done: u8, why: u8, what: &[u8]) {
+        self.done.as_mut_slice()[j] = done;
+        self.why.as_mut_slice()[j] = why;
+        if done != D_REFUSED { return; }
+        self.what_lo.as_mut_slice()[j] = self.what.len() as% u32;
+        self.what_n.as_mut_slice()[j] = what.len() as% u32;
+        self.what.extend_from_slice(what);
+        self.cut(j);
+    }
+
+    // The detail word of job j's refusal.
+    pub fn what_of(&self, j: usize) -> &[u8] from self {
+        let lo = self.what_lo.as_slice()[j] as usize;
+        return &self.what.as_slice()[lo..lo + self.what_n.as_slice()[j] as usize];
+    }
+
+    // Drops the rows job j made (it must be the job that began last).
+    fn cut(&mut self, j: usize) {
+        if j + 1 != self.fo_lo.len() { return; }
+        let f = self.fo_lo.as_slice()[j] as usize;
+        if f < self.fo_k.len() {
+            self.fo_params.truncate(self.fo_par_lo.as_slice()[f] as usize);
+            self.fo_sites.truncate(self.fo_sc_lo.as_slice()[f] as usize);
+        }
+        self.fo_k.truncate(f);
+        self.fo_par_lo.truncate(f);
+        self.fo_par_n.truncate(f);
+        self.fo_ret.truncate(f);
+        self.fo_body.truncate(f);
+        self.fo_sc_lo.truncate(f);
+        self.fo_sc_n.truncate(f);
+        self.fo_tok.truncate(f);
+        let r = self.rq_lo.as_slice()[j] as usize;
+        if r < self.rq_kind.len() { self.rq_args.truncate(self.rq_arg_lo.as_slice()[r] as usize); }
+        self.rq_kind.truncate(r);
+        self.rq_a.truncate(r);
+        self.rq_arg_lo.truncate(r);
+        self.rq_arg_n.truncate(r);
+        self.rq_job.truncate(r);
+        let s = self.str_lo.as_slice()[j] as usize;
+        if s < self.st_lo.len() { self.st_bytes.truncate(self.st_lo.as_slice()[s] as usize); }
+        self.st_lo.truncate(s);
+        self.st_n.truncate(s);
+        self.sites.truncate(self.site_lo.as_slice()[j] as usize);
+        self.intrs.truncate(self.intr_lo.as_slice()[j] as usize);
+    }
+
+    // A fn of the job being lowered (closure k, NONE: its own): its row. `body`: the fn of the
+    // module holding its raw body (NONE: none); `sites`: its user-site constants; `tok`: a
+    // closure's `fn` token.
+    pub fn add_fn(&mut self, k: u32, params: &[u32], ret: u32, body: u32, sites: &[u32], tok: u32) -> u32 {
+        self.fo_k.push(k);
+        self.fo_par_lo.push(self.fo_params.len() as% u32);
+        self.fo_par_n.push(params.len() as% u32);
+        self.fo_params.extend_from_slice(params);
+        self.fo_ret.push(ret);
+        self.fo_body.push(body);
+        self.fo_sc_lo.push(self.fo_sites.len() as% u32);
+        self.fo_sc_n.push(sites.len() as% u32);
+        self.fo_sites.extend_from_slice(sites);
+        self.fo_tok.push(tok);
+        return (self.fo_k.len() - 1) as% u32;
+    }
+
+    // A request of the job being lowered, not looked for among its earlier ones (`lw_call`
+    // owns that memo): its index within the job, the fn id its bodies name it by.
+    pub fn add_req(&mut self, kind: u8, a: u32, args: &[u32]) -> u32 {
+        let lo = self.rq_lo.as_slice()[self.rq_lo.len() - 1];
+        self.rq_kind.push(kind);
+        self.rq_a.push(a);
+        self.rq_arg_lo.push(self.rq_args.len() as% u32);
+        self.rq_arg_n.push(args.len() as% u32);
+        self.rq_args.extend_from_slice(args);
+        self.rq_job.push(NONE);
+        return (self.rq_kind.len() - 1) as% u32 - lo;
+    }
+
+    // A string of the job being lowered, not looked for among its earlier ones: its index
+    // within the job.
+    pub fn add_str(&mut self, b: &[u8]) -> u32 {
+        let lo = self.str_lo.as_slice()[self.str_lo.len() - 1];
+        self.st_lo.push(self.st_bytes.len() as% u32);
+        self.st_n.push(b.len() as% u32);
+        self.st_bytes.extend_from_slice(b);
+        return (self.st_lo.len() - 1) as% u32 - lo;
+    }
+
+    // String row s of the pool.
+    pub fn str_of(&self, s: usize) -> &[u8] from self {
+        let lo = self.st_lo.as_slice()[s] as usize;
+        return &self.st_bytes.as_slice()[lo..lo + self.st_n.as_slice()[s] as usize];
+    }
+
+    // The job of row f of `fo_*`: the last job that began at or before it (`fo_lo` is sorted,
+    // and a job without a fn begins where the next one does).
+    pub fn job_of_fn(&self, f: u32) -> u32 {
+        let mut a: usize = 0;
+        let mut b = self.fo_lo.len();
+        while a + 1 < b {
+            let mid = (a + b) / 2;
+            if self.fo_lo.as_slice()[mid] <= f {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        return a as% u32;
+    }
+}
+
+// The rows of a pool that job j made: a..b, given the pool's `*_lo` column and its length now.
+pub fn rows_of(lo: &[u32], j: usize, len: usize) -> (usize, usize) {
+    let a = lo[j] as usize;
+    let b = if j + 1 < lo.len() then lo[j + 1] as usize else len;
+    return (a, b);
+}

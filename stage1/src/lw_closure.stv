@@ -1,0 +1,37 @@
+// The closures and threads of lowering (`lw`): a closure literal's or `spawn` body lowered
+// as fn k of the job inside its fn (`push_fs`, the body, `end_fn`, `pop_fs`), its
+// environment of captured locals' addresses, the fn value; `scope` statements with their
+// thread-list handle. Not written yet: every fn here answers `stub`.
+import lw;
+import ir.model;
+
+const NONE: u32 = lw.NONE;
+
+impl lw.Lower {
+    // The frames of this file: `F_CLOSURE` and the ops 129 to 159.
+    pub fn closure_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
+        self.stub(lw.U_CLOSURE, "closure_frame");
+    }
+
+    // The `spawn` statement at row s.
+    pub fn enter_spawn(&mut self, x: &lw.In, s: u32) {
+        self.stub(lw.U_CLOSURE, "enter_spawn");
+    }
+
+    // The `scope` statement at row s.
+    pub fn enter_scope(&mut self, x: &lw.In, s: u32) {
+        self.stub(lw.U_CLOSURE, "enter_scope");
+    }
+
+    // Whether closure body k of the job has an environment (it captures a local).
+    pub fn env_type(&mut self, x: &lw.In, k: u32) -> bool {
+        self.stub(lw.U_CLOSURE, "env_type");
+        return false;
+    }
+
+    // Ends the fn being built with a call of instance (decl, args) with opnds and a
+    // return of its result (type ret, NONE: none).
+    pub fn tail_call(&mut self, x: &lw.In, decl: u32, args: &[u32], opnds: &[u64], ret: u32) {
+        self.stub(lw.U_CLOSURE, "tail_call");
+    }
+}
