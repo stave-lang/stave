@@ -29,7 +29,7 @@ fn small() -> read.Loaded {
 
 fn fault_is(e: &cg.Fault, want: &str) -> bool {
     let mut b = vec.Vec::<u8>.new();
-    if e.kind == stubs.FK_OBJ {
+    if e.kind == cg.FK_OBJ {
         b.extend_from_slice(e.msg.as_slice());
     } else {
         cg.push_fault(&mut b, e, cg.NONE);
@@ -58,11 +58,12 @@ test fn reserve_slots_and_pending_fns() {
     let ld = small();
     let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
     let slots = [cg.NONE, 4u32, 1u32];
-    match module.emit(&ld.m, false, features.baseline(ld.m.target), &slots, &mut img) {
+    // release mode: no release body is built, so every fn stays pending
+    match module.emit(&ld.m, true, features.baseline(ld.m.target), &slots, &mut img) {
         Result.Ok(e) => {
             debug.assert(e.reserve_count == 5, "the highest slot read, plus one");
             debug.assert(e.pending.len() == 2 && e.pending.as_slice()[0] == 0 && e.pending.as_slice()[1] == 1, "every fn pending, in text order");
-            debug.assert(e.pending_entry.row(0).eq(mem.str_bytes("func.compile")), "the entry not built");
+            debug.assert(e.pending_entry.row(0).eq(mem.str_bytes("func.release")), "the entry not built");
             debug.assert(e.pc_row_sym.len() == 2 && e.pc_row_site.as_slice()[0] == cg.NONE, "a PC row per fn, no name site");
             match module.finish(&mut img, &e) {
                 Result.Ok(u) => {}
@@ -151,7 +152,8 @@ fn export_as(sym: &str) -> vec.Vec<u8> {
     let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
     let none = [0u32; 0];
     let mut out = vec.Vec::<u8>.new();
-    match module.emit(&ld.m, false, features.baseline(ld.m.target), &none, &mut img) {
+    // release mode: no release body is built, so the export stays pending
+    match module.emit(&ld.m, true, features.baseline(ld.m.target), &none, &mut img) {
         Result.Ok(e) => {
             match module.finish(&mut img, &e) {
                 Result.Ok(u) => {
@@ -191,7 +193,7 @@ test fn image_refusals() {
     debug.assert(img.define_rodata(id, &b, 1) == image.DEF_OK, "defined once");
     match stubs.rodata(&mut img, mem.str_bytes("x"), &b, 1) {
         Result.Ok(u) => { debug.assert(false, "x twice"); }
-        Result.Err(f) => { debug.assert(f.kind == stubs.FK_OBJ && fault_is(&f, "symbol `x` defined twice"), "twice"); }
+        Result.Err(f) => { debug.assert(f.kind == cg.FK_OBJ && fault_is(&f, "symbol `x` defined twice"), "twice"); }
     }
 }
 

@@ -13,8 +13,8 @@
 import cmd_objin;
 import x64.cg;
 import x64.module;
-import x64.stubs;
 import ir.bytes;
+import ir.canon;
 import ir.features;
 import ir.load;
 import ir.model;
@@ -32,8 +32,8 @@ fn not_built(what: &str) -> i32 {
 }
 
 // The fault on stderr as stage0's `stave ir build` prints it after `stave: `, for a fault of
-// stage `stage` (`codegen`: `emit`; `link`: `finish`) in fn f (`cg.NONE`: outside one).
-fn refuse(e: &cg.Fault, f: u32, stage: &str) -> i32 {
+// stage `stage` (`codegen`: `emit`; `link`: `finish`).
+fn refuse(e: &cg.Fault, stage: &str) -> i32 {
     let mut b = vec.Vec::<u8>.new();
     bytes.push_str(&mut b, "betool: ");
     if e.kind == cg.FK_UNSUPPORTED {
@@ -44,12 +44,7 @@ fn refuse(e: &cg.Fault, f: u32, stage: &str) -> i32 {
         bytes.push_str(&mut b, stage);
         bytes.push_str(&mut b, " failed: ");
     }
-    if e.kind == stubs.FK_OBJ {
-        bytes.push_str(&mut b, "ELF writer: ");
-        b.extend_from_slice(e.msg.as_slice());
-    } else {
-        cg.push_fault(&mut b, e, f);
-    }
+    cg.push_fault(&mut b, e, cg.NONE);
     b.push(10);
     let _ = io.write_all(2, b.as_slice());
     return 1;
@@ -63,12 +58,14 @@ pub fn run(args: &[string.String]) -> i32 {
     let file = &args[2];
     let mut src = vec.Vec::<u8>.new();
     if !cmd_objin.read_input(file, &mut src) { return 2; }
-    let ld = load.load(src.as_slice());
+    let mut ld = load.load(src.as_slice());
     if !ld.ok() {
         let msg = ld.errs.render(file.as_bytes());
         let _ = io.write_all(2, msg.as_slice());
         return 1;
     }
+    // the canonical module, as stage0 builds from: ids of a text that is not canonical differ
+    canon.canon(&mut ld.m);
     let m = &ld.m;
     // stage0 checks `main` before it looks at the level, the stack section, or the arch
     if m.main == model.NONE {
@@ -84,7 +81,6 @@ pub fn run(args: &[string.String]) -> i32 {
     let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
     let mut img = image.Image.new(image.M_X86_64, opts);
     let none = [0u32; 0];
-    let mut at = cg.NONE;
     let mut e = module.Emitted.{
         func_syms: vec.Vec::<u32>.new(),
         pc_table: cg.NONE,
@@ -97,7 +93,7 @@ pub fn run(args: &[string.String]) -> i32 {
         pending: vec.Vec::<u32>.new(),
         pending_entry: ragged.Ragged::<u8>.new(),
     };
-    match module.emit_at(m, release, features.baseline(m.target), &none, &mut img, &mut at) {
+    match module.emit(m, release, features.baseline(m.target), &none, &mut img) {
         Result.Ok(x) => { e = x; }
         Result.Err(f) => {
             if f.kind == cg.FK_NOT_BUILT {
@@ -108,12 +104,12 @@ pub fn run(args: &[string.String]) -> i32 {
                 let _ = io.write_all(2, b.as_slice());
                 return 2;
             }
-            return refuse(&f, at, "codegen");
+            return refuse(&f, "codegen");
         }
     }
     match module.finish(&mut img, &e) {
         Result.Ok(u) => {}
-        Result.Err(f) => { return refuse(&f, cg.NONE, "link"); }
+        Result.Err(f) => { return refuse(&f, "link"); }
     }
     // only an undefined symbol's record is replaced: never another record's bytes under the line
     let ps = e.pending.as_slice();

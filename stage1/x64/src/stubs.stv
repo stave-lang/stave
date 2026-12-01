@@ -4,10 +4,11 @@
 // and the statics. Each fn declares and defines its symbol in the image and returns its id.
 //
 // The image refuses a definition with a code (`image.DEF_*`); here that is a fault of kind
-// `FK_OBJ`, whose message is the ELF writer's text.
+// `cg.FK_OBJ`, whose message is the ELF writer's text.
 import asm;
 import cg;
 import inst;
+import lay;
 import be.layout;
 import be.link;
 import ir.bytes;
@@ -26,18 +27,9 @@ pub const SITE_TABLE: &str = "__stave_site_table";
 pub const PC_TABLE: &str = "__stave_pc_table";
 pub const FALLBACK: &str = "__stave_panic_fallback";
 
-// A fault of the image (stage0 `ObjError`): printed as `ELF writer: MSG`.
-pub const FK_OBJ: u8 = 4;
-
 // The report names of the panic kinds, in `cg.PK_*` order.
 const KIND_NAMES: &str = "Bounds Overflow DivByZero Assert OutOfMemory StackOverflow Unwrap UnsupportedCpu Deadlock Contract";
 const N_KINDS: usize = 10;
-
-pub fn obj_fault(msg: &vec.Vec<u8>) -> cg.Fault {
-    let mut b = vec.Vec::<u8>.new();
-    b.extend_from_slice(msg.as_slice());
-    return cg.Fault.{ kind: FK_OBJ, msg: b };
-}
 
 // The answer of a definition of symbol `id`.
 pub fn defined(img: &image.Image, r: u8, id: u32) -> Result<(), cg.Fault> {
@@ -53,7 +45,7 @@ pub fn defined(img: &image.Image, r: u8, id: u32) -> Result<(), cg.Fault> {
         bytes.push_str(&mut msg, "unknown symbol id ");
         bytes.push_u32(&mut msg, id);
     }
-    return Result.Err(obj_fault(&msg));
+    return Result.Err(cg.fault_bytes(cg.FK_OBJ, msg));
 }
 
 // Defines symbol `id` as the fn `code`: its bytes, relocations, and line rows, in order.
@@ -97,7 +89,7 @@ pub fn finish(a: asm.Asm) -> Result<asm.FuncCode, cg.Fault> {
         Result.Err(e) => {
             let mut msg = vec.Vec::<u8>.new();
             asm.push_error(&mut msg, &e);
-            return Result.Err(cg.Fault.{ kind: cg.FK_ENCODE, msg: msg });
+            return Result.Err(cg.fault_bytes(cg.FK_ENCODE, msg));
         }
     }
 }
@@ -286,14 +278,6 @@ pub fn site_table(m: &model.Module, file_of: &[u32], img: &mut image.Image) -> R
     return Result.Ok(id);
 }
 
-// The size and alignment of type t, or its layout error (`layout.E_*`). The one place this
-// file reads the layouts.
-fn sized(l: &layout.Layouts, t: u32) -> Result<(u64, u64), u8> {
-    let e = l.err(t);
-    if e != layout.E_OK { return Result.Err(e); }
-    return Result.Ok((l.size(t), l.alignment(t)));
-}
-
 // The statics of `m`: `.bss` when zero-initialized with no address word, else `.data`; an
 // address word is a relocation to a string (`str_sym`) or a static. Returns the symbol of each.
 // Every symbol is declared first: an address word may name a later static. At least one byte
@@ -310,22 +294,17 @@ pub fn statics(m: &model.Module, l: &layout.Layouts, str_sym: &[u32], img: &mut 
     }
     for i in 0..ns {
         let sym = out.as_slice()[i];
-        let mut size: u64 = 0;
-        let mut al: u64 = 0;
-        match sized(l, m.st_ty.as_slice()[i]) {
-            Result.Ok(sa) => {
-                size = sa.0;
-                al = sa.1;
-            }
-            Result.Err(e) => {
-                let mut msg = vec.Vec::<u8>.new();
-                bytes.push_str(&mut msg, "static `");
-                msg.extend_from_slice(m.st_path.row(i));
-                bytes.push_str(&mut msg, "`: ");
-                bytes.push_str(&mut msg, layout.error_msg(e));
-                return Result.Err(cg.Fault.{ kind: cg.FK_UNSUPPORTED, msg: msg });
-            }
+        let t = m.st_ty.as_slice()[i];
+        let (has, size, al0, _) = lay.of(l, t);
+        if !has {
+            let mut msg = vec.Vec::<u8>.new();
+            bytes.push_str(&mut msg, "static `");
+            msg.extend_from_slice(m.st_path.row(i));
+            bytes.push_str(&mut msg, "`: ");
+            bytes.push_str(&mut msg, layout.error_msg(l.err(t)));
+            return Result.Err(cg.fault_bytes(cg.FK_UNSUPPORTED, msg));
         }
+        let mut al = al0;
         if al == 0 { al = 1; }
         if al > 0xffff_ffff { return Result.Err(cg.unsup("static alignment")); }
         let n = if size == 0 then 1u64 else size;

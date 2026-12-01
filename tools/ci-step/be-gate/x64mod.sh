@@ -45,10 +45,12 @@ xm_min_fixed_refuse=20
 xm_min_both=133
 xm_max_notbuilt=13
 # KIND:FLOOR, the records compared of each kind over all inputs; KIND+KIND: the sum (a module fn
-# is `fn-masked` while its body is pending and `fn` once built, so their sum is the fn count)
-xm_min_kinds="option:12168 file:16134 fn+fn-masked:152985 str:32590 stub.main:1014 stub.signal:1004 stub.thread:72
-  stub.fallback:11 stub.fma32:4 stub.fma64:4 stub.start:1014 panic-names:11 site-file:16136 fnpath:144902
-  site-table:1014 pc-table:1014 stack-table:1013 reserve-table:1013 bss:2080 data:1267 entry:1014 end:1014"
+# is `fn-masked` while its body is pending and `fn` once built, so their sum is the fn count;
+# `fn` alone, the bodies built, only grows as lowerings land)
+xm_min_kinds="option:12192 file:16134 fn+fn-masked:152991 fn:7751 str:32590 stub.main:1016 stub.signal:1004
+  stub.thread:72 stub.fallback:13 stub.fma32:4 stub.fma64:4 stub.start:1016 panic-names:13 site-file:16136
+  fnpath:144902 site-table:1016 pc-table:1016 stack-table:1014 reserve-table:1014 bss:2080 data:1267 entry:1016
+  end:1016"
 xm_dir="$OUT/x64mod"
 xm_fixed="$xm_dir/fixed"
 mkdir -p "$xm_dir"
