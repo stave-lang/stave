@@ -47,13 +47,14 @@ fn trait_ir_op(k: u32) -> (u16, bool) {
     return (ops[k as usize], traps[k as usize]);
 }
 
-fn cmp_ir_op(op: u8) -> u16 {
+pub fn cmp_ir_op(op: u8) -> u16 {
     if op == terminals.T_EQ_EQ { return ir_text_terminals.IR_T_KW_EQ; }
     if op == terminals.T_BANG_EQ { return ir_text_terminals.IR_T_KW_NE; }
     if op == terminals.T_LT { return ir_text_terminals.IR_T_KW_LT; }
     if op == terminals.T_LT_EQ { return ir_text_terminals.IR_T_KW_LE; }
     if op == terminals.T_GT { return ir_text_terminals.IR_T_KW_GT; }
-    return ir_text_terminals.IR_T_KW_GE;
+    if op == terminals.T_GT_EQ { return ir_text_terminals.IR_T_KW_GE; }
+    return 0;
 }
 
 impl lw.Lower {
@@ -289,6 +290,11 @@ impl lw.Lower {
         }
         let tok = x.tree.tok.as_slice()[opn];
         let o = cmp_ir_op(consteval.tk(x.t, tok));
+        if o == 0 {
+            self.internal(tok, "bad comparison");
+            self.never_value();
+            return;
+        }
         let rt = self.nty(x, n);
         if !self.going() {
             self.never_value();
@@ -389,6 +395,7 @@ impl lw.Lower {
                 if trap { return self.trapping(x, tok, ir_op, t, &[a, b]); }
                 return self.op2(ir_op, t, a, b);
             }
+            self.internal(tok, "unresolved operator method");
             return lw.NO;
         }
         let tk = tc_ops.binop_trait(op);
@@ -599,6 +606,7 @@ impl lw.Lower {
                 return;
             }
             if rk != lw.RS_BUILTIN_OP {
+                self.internal(tok, "unresolved operator method");
                 self.never_value();
                 return;
             }
