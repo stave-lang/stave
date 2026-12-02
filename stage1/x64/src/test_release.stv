@@ -308,6 +308,15 @@ test fn par_moves_breaks_cycles_across_all_register_files() {
     debug.assert(g5r.kmov_kk(1, 2).is_ok(), "kmov2");
     debug.assert(g5r.kmov_kk(2, cg.KS0).is_ok(), "kmov3");
     debug.assert(g5.a.bytes().eq(g5r.a.bytes()), "mask cycle parks destination in KS0 (k0)");
+
+    // Mask move from memory home into GPR uses `(n / 8)` byte width, not an 8-byte load.
+    let mut g6 = cg.Cg.new(&ld.m, &cx, 0);
+    let mut m_gm = vec.Vec::<cg.PMove>.new();
+    m_gm.push(cg.PMove.{ dst: cg.PLoc.G(asm.RDI), src: cg.PSrc.Loc(cg.PLoc.M(-8)), kind: cg.MK.Mask.{ n: 16, w: 16 } });
+    debug.assert(g6.par_moves(m_gm).is_ok(), "mask mem-to-gpr par_move");
+    let mut g6r = cg.Cg.new(&ld.m, &cx, 0);
+    debug.assert(g6r.sized_load(asm.RDI, asm.Mem.base(asm.RBP, -8), 2, false).is_ok(), "sized_load 2B");
+    debug.assert(g6.a.bytes().eq(g6r.a.bytes()), "PLoc.G <- PLoc.M loads (n/8) bytes");
 }
 
 test fn calls_save_drop_par_moves_and_vzeroupper() {
@@ -343,6 +352,18 @@ test fn calls_save_drop_par_moves_and_vzeroupper() {
         "b2():",
         "  ret %1",
         "}",
+        "fn @4 rel.make_ymm() -> t2 needs(avx2) {",
+        "b0():",
+        "  %0 = vec.splat t2 1",
+        "  ret %0",
+        "}",
+        "fn @5 rel.retloc_ydirty() -> t0 needs(avx2) {",
+        "b0():",
+        "  %0 = call t0 @1 1",
+        "  %1 = call t2 @4",
+        "  %2 = call t0 @1 2",
+        "  ret %2",
+        "}",
     ];
     let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
     let c = compile_rel(&ld.m, true, 3);
@@ -353,6 +374,9 @@ test fn calls_save_drop_par_moves_and_vzeroupper() {
     // `@2` returns 32B ymm and takes 32B ymm arg: verify only ONE `vzeroupper` is NOT emitted before `@2` itself.
     let c2 = compile_rel(&ld.m, true, 2);
     debug.assert(!has_pat(c2.code.code.as_slice(), &vzu), "returning a 32-byte ymm skips vzeroupper");
+    // `RetLoc.Vec` returning a 32-byte ymm sets `ydirty = true` so the next scalar call emits `vzeroupper`.
+    let c5 = compile_rel(&ld.m, true, 5);
+    debug.assert(count_subslice(c5.code.code.as_slice(), &vzu) == 2, "32-byte vector return dirties upper ymm before next scalar call");
 }
 
 test fn fusable_compares_positive_and_negative() {
@@ -429,7 +453,8 @@ test fn fusable_compares_positive_and_negative() {
     let c2_rel = compile_rel(&ld.m, true, 2);
     let c3_rel = compile_rel(&ld.m, true, 3);
     let c4_rel = compile_rel(&ld.m, true, 4);
-    debug.assert(c2_rel.code.code.len() > 20, "f16 compare lowers without fusing");
+    let ucomisd: [u8; 3] = [0x66, 0x0f, 0x2e];
+    debug.assert(c2_rel.code.code.len() > 20 && !has_pat(c2_rel.code.code.as_slice(), &ucomisd), "f16 compare lowers via conversion without fusing");
     debug.assert(has_pat(c3_rel.code.code.as_slice(), &setl) || c3_rel.code.code.len() >= c0_rel.code.code.len(), "multi-use condition keeps materialized bool");
     debug.assert(c4_rel.code.code.len() > c0_rel.code.code.len(), "cross-block compare materializes in b0");
 }
@@ -438,11 +463,17 @@ test fn cache_reads_never_steal_result_hint_and_hints_guide_temps() {
     let lines = [
         "type t0 int s 64",
         "type t1 float 64",
+        "type t2 mask 16 16",
         "fn @0 rel.hint_check(t0, t1) -> t0 {",
         "b0(%0: t0, %1: t1):",
         "  %2 = add.wrap t0 %0 42",
         "  %3 = add t1 %1 0x3ff8000000000000",
         "  ret %2",
+        "}",
+        "fn @1 rel.khint_check(t2) -> t2 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t2):",
+        "  %1 = mask.not t2 %0",
+        "  ret %1",
         "}",
     ];
     let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
@@ -479,6 +510,25 @@ test fn cache_reads_never_steal_result_hint_and_hints_guide_temps() {
         Result.Err(_) => { debug.assert(false, "alloc_x succeeds"); }
     }
     debug.assert(rx_res.num() == xhint.num(), "alloc_x uses XMM result hint");
+
+    // Also verify `alloc_k_cache` (`read_k`) never steals a K result hint, whereas `alloc_k` does.
+    let mut gk = cg.Cg.new(&ld.m, &cx, 1);
+    gk.rel = true;
+    gk.in_home[0] = true;
+    gk.home_off[0] = -8;
+    gk.hint = Option.Some(cg.R.K(4));
+    let mut rk_op: u8 = 0;
+    match gk.read_k(cg.Opnd.{ kind: model.O_VALUE, id: 0 }) {
+        Result.Ok(rk) => { rk_op = rk; }
+        Result.Err(_) => { debug.assert(false, "read_k from home succeeds"); }
+    }
+    debug.assert(rk_op != 4, "read_k does not consume K result hint k4");
+    let mut rk_res: u8 = 0;
+    match gk.alloc_k() {
+        Result.Ok(rk) => { rk_res = rk; }
+        Result.Err(_) => { debug.assert(false, "alloc_k succeeds"); }
+    }
+    debug.assert(rk_res == 4, "alloc_k uses K result hint k4");
 }
 
 test fn fold_addr_and_fold_vload_positive_and_negative() {
@@ -542,6 +592,12 @@ test fn fold_addr_and_fold_vload_positive_and_negative() {
         "  %2 = vec.add t12 %1 %1",
         "  ret %2",
         "}",
+        "fn @6 rel.vfold_dead_user(t11, t12, t9) -> t9 needs(avx2) {",
+        "b0(%0: t11, %1: t12, %2: t9):",
+        "  %3 = vec.load t12 %0 0",
+        "  %4 = vec.add t12 %1 %3",
+        "  ret %2",
+        "}",
     ];
     let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
 
@@ -574,9 +630,25 @@ test fn fold_addr_and_fold_vload_positive_and_negative() {
     let c3_rel = compile_rel(&ld.m, true, 3);
     let c4_rel = compile_rel(&ld.m, true, 4);
     let c5_rel = compile_rel(&ld.m, true, 5);
-    debug.assert(c3_rel.code.code.len() < c5_rel.code.code.len(), "folded vaddps is shorter than separate vmovups + self-add");
+    debug.assert(c3_rel.code.code.len() < c4_rel.code.code.len() && c3_rel.code.code.len() < c5_rel.code.code.len(), "folded vaddps is shorter than unfolded SSE and separate vmovups + self-add");
     let sse_movdqu: [u8; 3] = [0xf3, 0x0f, 0x6f];
     debug.assert(c4_rel.code.code.len() >= 16 && has_pat(c4_rel.code.code.as_slice(), &sse_movdqu), "SSE vec.load keeps separate movdqu instead of folding into addps");
+
+    // `fold_vload` rejects a dead-result user (`an.used[r1] == false`).
+    let mut g6 = cg.Cg.new(&ld.m, &cx_rel, 6);
+    g6.rel = true;
+    for _ in 0..5usize {
+        g6.uses.push(1);
+        g6.folded.push(cg.NONE);
+    }
+    let il6 = g6.m.blk_ins_lo.as_slice()[g6.blk_lo as usize];
+    let ih6 = il6 + g6.m.blk_ins_n.as_slice()[g6.blk_lo as usize];
+    let mut folded_dead = true;
+    match g6.fold_vload(il6, ih6) {
+        Result.Ok(b) => { folded_dead = b; }
+        Result.Err(_) => { debug.assert(false, "fold_vload check on dead user"); }
+    }
+    debug.assert(!folded_dead, "fold_vload rejects dead-result user");
 }
 
 test fn scalar_vex_owned_guards_in_place_and_traps_yused() {
@@ -641,6 +713,7 @@ test fn owned_msrc_and_out_of_regs_guards() {
         "type t4 ref t3",
         "type t5 mask 32 4",
         "type t6 ref t5",
+        "type t7 mask 16 16",
         "fn @0 rel.vec_fn(t1) -> t1 needs(avx2) {",
         "b0(%0: t1):",
         "  ret %0",
@@ -659,12 +732,23 @@ test fn owned_msrc_and_out_of_regs_guards() {
         "  %1 = load t5 %0",
         "  ret %1",
         "}",
+        "fn @4 rel.k_owned_cross_block(t7) -> t7 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t7):",
+        "  br b1()",
+        "b1():",
+        "  %1 = mask.not t7 %0",
+        "  ret %1",
+        "}",
     ];
     let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
     let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
     let c_plain = compile_rel(&ld.m, true, 2);
     let c_mask = compile_rel(&ld.m, true, 3);
     debug.assert(c_mask.code.code.len() > c_plain.code.code.len(), "release mask load normalizes lanes");
+    // Cross-block mask owns `k4..k7` without spilling to a stack frame home.
+    let c_kown = compile_rel(&ld.m, true, 4);
+    let c_kown_dbg = compile_rel(&ld.m, false, 4);
+    debug.assert(c_kown.stack.frame <= 16 && c_kown.stack.frame < c_kown_dbg.stack.frame && c_kown.code.code.len() < c_kown_dbg.code.code.len(), "cross-block mask owns k4..k7 without a stack home");
 
     // msrc of an owned vector stores into home WITHOUT marking `in_home` (because its owner
     // stays canonical across blocks), whereas an unowned vector sets `in_home`.
@@ -845,4 +929,20 @@ test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
         Result.Err(_) => { debug.assert(false, "take_g succeeds"); }
     }
     debug.assert(taken.num() != asm.RBX.num(), "take_g allocates fresh register instead of clobbering owned RBX");
+
+    // `end_inst` preserves an owned operand even when `last_use` equals `pos`.
+    go.last_use[0] = 0;
+    let il_go = go.m.blk_ins_lo.as_slice()[go.blk_lo as usize];
+    debug.assert(go.end_inst(il_go).is_ok(), "end_inst succeeds");
+    debug.assert(go.vreg[0].is_some() && go.occ(cg.R.G(asm.RBX)) == 0, "end_inst preserves owned operand at its last use");
+
+    // `bind` skips `store_home` when the result already owns a register across blocks.
+    let mut gb = cg.Cg.new(&ld.m, &cx, 2);
+    gb.rel = true;
+    gb.own.push(Option.Some(cg.R.G(asm.R12)));
+    gb.own.push(Option.None);
+    gb.an.escapes[0] = true;
+    let before_bind = gb.a.bytes().len();
+    debug.assert(gb.bind(0, cg.R.G(asm.R12)).is_ok(), "bind owned escaping value");
+    debug.assert(gb.a.bytes().len() == before_bind && !gb.has_home[0], "bind skips store_home for owned result");
 }

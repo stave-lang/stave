@@ -352,4 +352,108 @@ b1():
   %23 = add.wrap t2 %22 %17
   ret %23
 }
+fn @21 rel.mixed_zmm_f64_callee(t6, t21) -> t6 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t6, %1: t21):
+  ret %0
+}
+fn @22 rel.mixed_zmm_f64_cycle(t21, t6) -> t6 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t21, %1: t6):
+  %2 = call t6 @21 %1 %0
+  ret %2
+}
+fn @23 rel.settle_unowned_conflict(t6, t6, t6, t6, t6, t6, t6) -> t6 {
+b0(%0: t6, %1: t6, %2: t6, %3: t6, %4: t6, %5: t6, %6: t6):
+  %7 = add t6 %6 %1
+  br b1(%7)
+b1(%8: t6):
+  %9 = add t6 %8 %0
+  ret %9
+}
+fn @24 rel.edge_hint_lu_hazard(t21, t2, t2) -> t2 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t21, %1: t2, %2: t2):
+  br b1(%0, 0, 0)
+b1(%3: t21, %4: t2, %5: t2):
+  %6 = lt t7 %4 %2
+  cbr %6 b2() b3()
+b2():
+  %7 = vec.splat t21 %4
+  %8 = vec.reduce_add_wrap t2 %3
+  %9 = add.wrap t2 %4 1
+  %10 = add.wrap t2 %5 %8
+  br b1(%7, %9, %10)
+b3():
+  ret %5
+}
+fn @25 rel.k_cache_hint_owned(t25, t25, t2) -> t25 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t25, %1: t25, %2: t2):
+  %3 = call t2 @1 %2
+  %4 = mask.and t25 %0 %1
+  %5 = lt t7 %3 0
+  cbr %5 b1() b2()
+b1():
+  ret %4
+b2():
+  %6 = mask.not t25 %4
+  ret %6
+}
+fn @26 rel.ccall_temp_ptr(t4, t4) -> t4 {
+b0(%0: t4, %1: t4):
+  %2 = add.wrap t4 %0 1
+  %3 = intrinsic.ccall1 t4 %2 %1
+  ret %3
+}
+fn @27 rel.vfold_16b_vex(t29, t38) -> t38 needs(avx2) {
+b0(%0: t29, %1: t38):
+  %2 = vec.load t38 %0 0
+  %3 = vec.add t38 %1 %2
+  ret %3
+}
+fn @28 rel.out_of_k_fallback(t25, t25, t25, t25, t25, t25, t25) -> t25 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t25, %1: t25, %2: t25, %3: t25, %4: t25, %5: t25, %6: t25):
+  %7 = mask.select t25 %4 %5 %6
+  br b1()
+b1():
+  %8 = mask.and t25 %0 %1
+  %9 = mask.or t25 %2 %3
+  %10 = mask.xor t25 %8 %9
+  %11 = mask.and t25 %10 %7
+  ret %11
+}
+fn @29 rel.sink_15_vecs(t38, t38, t38, t38, t38, t38, t38, t38, t38, t38, t38, t38, t38, t38, t38) -> t38 {
+b0(%0: t38, %1: t38, %2: t38, %3: t38, %4: t38, %5: t38, %6: t38, %7: t38, %8: t38, %9: t38, %10: t38, %11: t38, %12: t38, %13: t38, %14: t38):
+  ret %0
+}
+fn @30 rel.out_of_x_fallback(t38, t38, t38, t38, t38, t38, t38, t38, t7) -> t38 {
+b0(%0: t38, %1: t38, %2: t38, %3: t38, %4: t38, %5: t38, %6: t38, %7: t38, %8: t7):
+  cbr %8 b1() b2()
+b1():
+  %9 = vec.add t38 %0 %1
+  %10 = vec.add t38 %1 %2
+  %11 = vec.add t38 %2 %3
+  %12 = vec.add t38 %3 %4
+  %13 = vec.add t38 %4 %5
+  %14 = vec.add t38 %5 %6
+  %15 = vec.add t38 %6 %7
+  %16 = call t38 @29 %0 %1 %2 %3 %4 %5 %6 %7 %9 %10 %11 %12 %13 %14 %15
+  ret %16
+b2():
+  %17 = vec.add t38 %0 %1
+  %18 = vec.add t38 %1 %2
+  %19 = vec.add t38 %2 %3
+  %20 = vec.add t38 %3 %4
+  %21 = vec.add t38 %4 %5
+  %22 = vec.add t38 %5 %6
+  %23 = vec.add t38 %6 %7
+  %24 = vec.sub t38 %0 %1
+  br b3()
+b3():
+  %25 = vec.add t38 %17 %18
+  %26 = vec.add t38 %19 %20
+  %27 = vec.add t38 %21 %22
+  %28 = vec.add t38 %23 %24
+  %29 = vec.add t38 %25 %26
+  %30 = vec.add t38 %27 %28
+  %31 = vec.add t38 %29 %30
+  ret %31
+}
 
