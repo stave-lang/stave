@@ -15,7 +15,10 @@ use stave_driver::package;
 use stave_driver::pipeline::{self, Goal, Options};
 
 use crate::args::Args;
-use crate::{EXIT_OK, EXIT_USAGE, EXIT_USER, internal_error, library, pkg_path, threads_from_env};
+use crate::{
+    EXIT_OK, EXIT_USAGE, EXIT_USER, internal_error, library, pkg_path, stop_on_failure_or_errors,
+    threads_from_env,
+};
 
 pub(crate) fn run(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let path = pkg_path(a);
@@ -56,29 +59,21 @@ pub(crate) fn run(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return EXIT_USAGE;
         }
     };
-    if output.has_errors() {
-        let text = if a.json {
-            stave_diag::emit_json(&output.diagnostics, output.files())
-        } else {
-            stave_diag::emit_human(&output.diagnostics, output.files())
-        };
-        return match text {
-            Ok(t) => {
-                let _ = err.write_all(t.as_bytes());
-                EXIT_USER
-            }
-            Err(e) => internal_error(&e.to_string(), err),
-        };
-    }
-    if let Some(f) = &output.failure {
-        if matches!(f, Failure::Internal { .. }) {
-            return internal_error(&f.to_string(), err);
-        }
-        let _ = writeln!(err, "stave: {f}");
-        return EXIT_USAGE;
+    handle_output(a, &output, baseline.as_ref(), out, err)
+}
+
+pub(crate) fn handle_output(
+    a: &Args,
+    output: &pipeline::Output,
+    baseline: Option<&dup::Baseline>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if let Some(code) = stop_on_failure_or_errors(output, a.json, err) {
+        return code;
     }
     let dopts = dup::Options { all: a.all, min_size: a.min_size.unwrap_or(dup::DEFAULT_MIN_SIZE) };
-    let report = match dup::report(&output, &dopts) {
+    let report = match dup::report(output, &dopts) {
         Ok(r) => r,
         Err(f @ Failure::Internal { .. }) => return internal_error(&f.to_string(), err),
         Err(f) => {
@@ -93,7 +88,7 @@ pub(crate) fn run(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
         return EXIT_OK;
     }
-    if let Some(b) = &baseline {
+    if let Some(b) = baseline {
         let v = dup::check(&report, b);
         for l in &v.new {
             let _ = writeln!(out, "{l}");

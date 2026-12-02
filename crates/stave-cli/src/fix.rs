@@ -26,8 +26,10 @@ use stave_driver::build::Failure;
 use stave_driver::package;
 use stave_driver::pipeline::{self, Goal, Options, Output};
 
-use crate::args::{Args, DiagFormat};
-use crate::{EXIT_ICE, EXIT_OK, EXIT_USAGE, EXIT_USER, internal_error, library, pkg_path, threads_from_env};
+use crate::args::Args;
+use crate::{
+    EXIT_OK, EXIT_USAGE, emit_diagnostics, internal_error, library, pkg_path, stopped, threads_from_env,
+};
 
 /// Rounds that may apply edits.
 pub const MAX_ROUNDS: usize = 8;
@@ -171,13 +173,29 @@ pub(crate) fn run(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let mut opts = Options::new(Goal::Check).threads(threads);
     opts.target = Some(a.target.triple);
+    run_with(a, out, err, |o| pipeline::run_on(&pool, &path, &lib, o), opts)
+}
 
+pub(crate) fn run_with(
+    a: &Args,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    mut run_pipeline: impl FnMut(&Options) -> Output,
+    mut opts: Options,
+) -> i32 {
     let mut changed: BTreeMap<PathBuf, Changed> = BTreeMap::new();
     let mut log = String::new();
     let mut rounds = 0;
     let output = loop {
         opts.sources = changed.iter().map(|(p, c)| (p.clone(), c.current.clone())).collect();
-        let output = pipeline::run_on(&pool, &path, &lib, &opts);
+        let output = run_pipeline(&opts);
+        // Never apply edits or write files after an internal compiler error in any round.
+        if let Some(f @ Failure::Internal { .. }) = &output.failure {
+            if let Err(code) = emit_diagnostics(&output, a.diagnostics, err) {
+                return code;
+            }
+            return internal_error(&f.to_string(), err);
+        }
         if rounds == MAX_ROUNDS {
             break output;
         }
@@ -204,30 +222,10 @@ pub(crate) fn run(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = out.write_all(log.as_bytes());
     }
 
-    let text = match a.diagnostics {
-        DiagFormat::Human => stave_diag::emit_human(&output.diagnostics, output.files()),
-        DiagFormat::Json => stave_diag::emit_json(&output.diagnostics, output.files()),
-    };
-    match text {
-        Ok(t) => {
-            let _ = err.write_all(t.as_bytes());
-        }
-        Err(e) => return internal_error(&e.to_string(), err),
+    if let Err(code) = emit_diagnostics(&output, a.diagnostics, err) {
+        return code;
     }
-    if output.has_errors() {
-        return EXIT_USER;
-    }
-    match &output.failure {
-        Some(f @ Failure::Internal { .. }) => {
-            let _ = internal_error(&f.to_string(), err);
-            EXIT_ICE
-        }
-        Some(f) => {
-            let _ = writeln!(err, "stave: {f}");
-            EXIT_USAGE
-        }
-        None => EXIT_OK,
-    }
+    stopped(&output, None, err).unwrap_or(EXIT_OK)
 }
 
 // ---------- unified diff ----------

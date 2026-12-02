@@ -863,6 +863,7 @@ fn ir_dump_of_a_check_is_refused() {
     // `ir` needs a lowered module: a plain check has none.
     let e = write_dumps(&out, &[DumpStage::Ir], &dir).unwrap_err();
     assert!(e.to_string().contains("stopped before its stage"), "{e}");
+    assert!(!dir.join("ir.txt").exists());
 }
 
 /// The `ir_<construct>` cases, in name order.

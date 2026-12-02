@@ -52,6 +52,15 @@ pub fn run(
     all: bool,
     drops: Option<&stave_sema::drops::Schedules>,
 ) -> Result<EffectRun, Failure> {
+    run_with(prog, tc, all, |nodes| node_ir(prog, tc, nodes, drops))
+}
+
+fn run_with(
+    prog: &Program,
+    tc: &Typeck,
+    all: bool,
+    mut lower: impl FnMut(&[u32]) -> Result<NodeIrs, Failure>,
+) -> Result<EffectRun, Failure> {
     let plan = effects::plan(prog, tc);
     let contracts = effects::contract_nodes(tc);
     let mut lowered = 0;
@@ -64,21 +73,25 @@ pub fn run(
         nodes.extend(&contracts);
         nodes.sort_unstable();
         nodes.dedup();
-        match node_ir(prog, tc, &nodes, drops) {
+        match lower(&nodes) {
             Ok(l) => {
                 lowered = l.funcs;
                 diagnostics = l.contracts;
                 proved = l.proved;
                 Some(l.ir)
             }
-            // A fn lowered only for its contract checks may use what stage0 cannot lower yet (or
-            // hit a lowering bug): `check` stays as it was without those checks, and a build
-            // reports the failure where it lowers the fn. Each such fn alone still gets its
-            // contract diagnostics when it lowers.
-            Err(_) if !contracts.is_empty() => {
+            // A fn lowered only for its contract checks may use what stage0 cannot lower yet:
+            // `check` stays as it was without those checks, and a build reports the failure where
+            // it lowers the fn. Each such fn alone still gets its contract diagnostics when it
+            // lowers.
+            Err(Failure::Unsupported { .. }) if !contracts.is_empty() => {
                 let mut seen: Vec<(&'static str, Option<Span>, String)> = Vec::new();
                 for &c in &contracts {
-                    let Ok(l) = node_ir(prog, tc, &[c], drops) else { continue };
+                    let l = match lower(&[c]) {
+                        Ok(l) => l,
+                        Err(Failure::Unsupported { .. }) => continue,
+                        Err(f) => return Err(f),
+                    };
                     lowered += l.funcs;
                     for d in l.contracts {
                         let key = (d.code(), d.primary(), d.message().to_string());
@@ -89,7 +102,7 @@ pub fn run(
                     }
                 }
                 if traps {
-                    let l = node_ir(prog, tc, &planned, drops)?;
+                    let l = lower(&planned)?;
                     lowered += l.funcs;
                     proved = l.proved;
                     Some(l.ir)
@@ -330,5 +343,73 @@ pub(crate) fn contract_diag(
             Some(("E0217", ret, Some(span(x.site))))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::pipeline::{self, Goal, Options};
+    use crate::shipped::Library;
+
+    fn repo() -> &'static Path {
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+    }
+
+    fn checked_contract_program() -> crate::pipeline::Output {
+        let opts = Options::new(Goal::Check).threads(Some(1));
+        pipeline::run(
+            &repo().join("tests/conformance/effects/contract_call_fails.stv"),
+            &Library::in_dir(repo()),
+            &opts,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn run_with_propagates_internal_on_initial_call() {
+        let out = checked_contract_program();
+        let tc = out.typeck.as_ref().unwrap();
+        assert!(!effects::contract_nodes(tc).is_empty());
+        let mut calls = 0usize;
+        let res = run_with(&out.program, tc, false, |_| {
+            calls += 1;
+            Err(Failure::Internal { stage: Stage::Lower, message: "ir verifier".to_string() })
+        });
+        assert_eq!(calls, 1, "Failure::Internal must not enter the per-node Unsupported retry loop");
+        assert!(matches!(res, Err(Failure::Internal { stage: Stage::Lower, .. })));
+    }
+
+    #[test]
+    fn run_with_propagates_internal_in_contract_retry_loop() {
+        let out = checked_contract_program();
+        let tc = out.typeck.as_ref().unwrap();
+        let contracts = effects::contract_nodes(tc);
+        assert!(contracts.len() >= 2);
+        let mut calls = 0usize;
+        let res = run_with(&out.program, tc, false, |_| {
+            calls += 1;
+            match calls {
+                1 => Err(Failure::Unsupported { stage: Stage::Lower, message: "vec".to_string() }),
+                2 => Err(Failure::Unsupported { stage: Stage::Lower, message: "vec".to_string() }),
+                _ => Err(Failure::Internal { stage: Stage::Lower, message: "bounds audit".to_string() }),
+            }
+        });
+        assert_eq!(calls, 3);
+        assert!(matches!(res, Err(Failure::Internal { stage: Stage::Lower, .. })));
+    }
+
+    #[test]
+    fn run_with_skips_only_unsupported_in_contract_retry_loop() {
+        let out = checked_contract_program();
+        let tc = out.typeck.as_ref().unwrap();
+        let contracts = effects::contract_nodes(tc);
+        assert!(!contracts.is_empty());
+        let res = run_with(&out.program, tc, false, |_| {
+            Err(Failure::Unsupported { stage: Stage::Lower, message: "vec".to_string() })
+        });
+        assert!(res.is_ok());
     }
 }

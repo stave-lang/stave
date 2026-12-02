@@ -14,7 +14,6 @@
 use std::io::Write;
 
 use stave_diag::{LocateError, json_string as quote};
-use stave_driver::build::Failure;
 use stave_driver::package;
 use stave_driver::pipeline::{self, Goal, Options};
 use stave_sema::lanecheck::{LaneClass, Reason};
@@ -22,7 +21,9 @@ use stave_sema::loops::{LoopForm, LoopInfo};
 
 use crate::args::Args;
 use crate::effects_report::report_file;
-use crate::{EXIT_OK, EXIT_USAGE, EXIT_USER, internal_error, library, pkg_path, threads_from_env};
+use crate::{
+    EXIT_OK, EXIT_USAGE, internal_error, library, pkg_path, stop_on_failure_or_errors, threads_from_env,
+};
 
 /// The classes, in the order of the summary line.
 #[derive(Clone, Copy)]
@@ -91,29 +92,20 @@ pub(crate) fn run(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return EXIT_USAGE;
         }
     };
-    if output.has_errors() {
-        let text = if a.json {
-            stave_diag::emit_json(&output.diagnostics, output.files())
-        } else {
-            stave_diag::emit_human(&output.diagnostics, output.files())
-        };
-        return match text {
-            Ok(t) => {
-                let _ = err.write_all(t.as_bytes());
-                EXIT_USER
-            }
-            Err(e) => internal_error(&e.to_string(), err),
-        };
-    }
-    if let Some(f) = &output.failure {
-        if matches!(f, Failure::Internal { .. }) {
-            return internal_error(&f.to_string(), err);
-        }
-        let _ = writeln!(err, "stave: {f}");
-        return EXIT_USAGE;
+    handle_output(a, &output, out, err)
+}
+
+pub(crate) fn handle_output(
+    a: &Args,
+    output: &pipeline::Output,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if let Some(code) = stop_on_failure_or_errors(output, a.json, err) {
+        return code;
     }
     let Some(tc) = &output.typeck else { return internal_error("loops: no checked program", err) };
-    match render(&output, tc, a) {
+    match render(output, tc, a) {
         Ok(t) => {
             let _ = out.write_all(t.as_bytes());
             EXIT_OK
