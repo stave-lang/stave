@@ -1301,7 +1301,13 @@ impl Lower {
         if d != NONE {
             let it = x.ds.item.as_slice()[d as usize];
             self.it = it;
-            if (it as usize) < x.cut.tok_lo.len() {
+            if (it as usize) < x.file.len() {
+                let f = x.file[it as usize] as usize;
+                if f + 1 < x.t.file_tok.len() && x.t.file_tok.as_slice()[f] < x.t.file_tok.as_slice()[f + 1] {
+                    self.cur_tok = x.t.file_tok.as_slice()[f];
+                }
+            }
+            if self.cur_tok == NONE && (it as usize) < x.cut.tok_lo.len() {
                 self.cur_tok = x.cut.tok_lo.as_slice()[it as usize];
             }
             self.base = x.tree.item_node.as_slice()[it as usize] as usize;

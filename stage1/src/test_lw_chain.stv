@@ -1362,20 +1362,18 @@ test fn builtins_scalar_ptr_soa_prefetch_and_vector_refusals() {
     lo.emit_prefetch(irt.IR_T_MEM_DOT_PREFETCH_WRITE_NTA, vsl, raw_sl_t, k3);
     debug.assert(lo.going(), "emit_prefetch emits slice.ptr + prefetch");
 
-    // 4. type-relative f32x4.splat(1.0) hands off to `F_VEC_ASSOC` (`U_SIMD`)
+    // 4. type-relative f32x4.splat(1.0) lowers via `F_VEC_ASSOC`
     let rows_bi = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
     debug.assert(rows_bi.len() == 1, "one vector postfix in f");
     lo.enter_chain(&x, rows_bi.as_slice()[0], NONE);
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SIMD, "vector assoc method hands off to lw_simd");
-    while lo.frames() > 0 { lo.pop_frame(); }
+    debug.assert(lo.going() && lo.values() == 1 && lo.e_ty.as_slice()[0] == f4_t, "vector assoc method lowers via lw_simd");
     lo.pop_values(lo.values());
-    lo.state = lw.S_OK;
 
     let uv = lo.unit_val();
     lo.ret(uv);
     let out = finish_ir(&mut lo, m, &[u32t, p_mut, sl_t, mut_sl_t, bt, f4_t], ut);
-    debug.assert(test_kit.has(out.as_slice(), "int s 32") && test_kit.has(out.as_slice(), "mul.wide ") && test_kit.has(out.as_slice(), " = get ") && test_kit.has(out.as_slice(), " = shr ") && test_kit.has(out.as_slice(), "cast.wrap ") && test_kit.has(out.as_slice(), "select ") && test_kit.has(out.as_slice(), "slice.ptr ") && test_kit.has(out.as_slice(), "mem.prefetch_read_l1 ") && test_kit.has(out.as_slice(), "mem.prefetch_write_nta "), "builtins emit signed i32 mul_hi, mul.wide/get/shr/cast.wrap, select, slice.ptr, mem.prefetch_*");
+    debug.assert(test_kit.has(out.as_slice(), "int s 32") && test_kit.has(out.as_slice(), "mul.wide ") && test_kit.has(out.as_slice(), " = get ") && test_kit.has(out.as_slice(), " = shr ") && test_kit.has(out.as_slice(), "cast.wrap ") && test_kit.has(out.as_slice(), "select ") && test_kit.has(out.as_slice(), "slice.ptr ") && test_kit.has(out.as_slice(), "mem.prefetch_read_l1 ") && test_kit.has(out.as_slice(), "mem.prefetch_write_nta ") && test_kit.has(out.as_slice(), "vec.splat "), "builtins emit signed i32 mul_hi, mul.wide/get/shr/cast.wrap, select, slice.ptr, mem.prefetch_*, vec.splat");
 
     // 5. `finish_select` on a droppable type emits `[c, a, b]` then `[c, b, a]` before `slot_temp_at`.
     let dsrc = "import std.core;\nstruct Droppable { v: u32 }\nimpl core.Drop for Droppable { fn drop(&mut self) {} }\nfn sel_drop(c: bool, a: Droppable, b: Droppable) -> Droppable { return a; }\n";

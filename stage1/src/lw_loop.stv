@@ -1,15 +1,672 @@
-// The `for` loops of lowering (`lw`): over a range, an array value, a slice or `Vec`
-// reference, and an iterator, each from the loop's kind fact; the source read once at the
-// head and held to the end, the item bound per iteration (`F_BIND`), the counter stepped at
-// `continue`. Not written yet: every fn here answers `stub`.
+// The element `for` loops of lowering (`lw`): ranges (`..`, `..=`), array values (with `H_REST`
+// remaining-element drops on early exit when elements have drop glue), slice/array/`Vec`
+// references, and owned or `&mut` iterators (`T_NEXT`). Chunk loops dispatch to `lw_chunk`.
+import consteval;
+import generated.node_kinds;
+import inst;
 import lw;
+import lw_fn_st;
+import lw_loop_st;
+import mb_core;
+import tc_facts;
+import ir.generated.ir_text_terminals as irt;
 import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_RANGE_EXPR: u8 = node_kinds.KIND_RANGE_EXPR;
+const K_TAIL_CLAUSE: u8 = node_kinds.KIND_TAIL_CLAUSE;
+
+const PH_INIT: u32 = 0;
+const PH_RANGE_LO: u32 = 1;
+const PH_RANGE_HI: u32 = 2;
+const PH_RANGE_VAL: u32 = 3;
+const PH_ITER_SRC: u32 = 4;
+const PH_COUNT_BODY: u32 = 5;
+const PH_ITER_BODY: u32 = 6;
+
+const SEQ_NONE: u8 = 0;
+const SEQ_REF: u8 = 1;
+const SEQ_VAL: u8 = 2;
+const SEQ_OWNED: u8 = 3;
+
 impl lw.Lower {
-    // The frames of this file and of `lw_chunk`: `F_FOR` and the ops 97 to 127.
+    fn alloc_for_loop(&mut self, pat: u32, iter: u32, body: u32, elem: u32, inc: bool) -> usize {
+        let lid = self.s_loop.f_pat.len();
+        self.s_loop.f_pat.push(pat);
+        self.s_loop.f_iter.push(iter);
+        self.s_loop.f_body.push(body);
+        self.s_loop.f_elem.push(elem);
+        self.s_loop.f_inc.push(inc);
+        self.s_loop.f_outer_sc.push(false);
+        self.s_loop.f_head.push(NONE);
+        self.s_loop.f_exit.push(NONE);
+        self.s_loop.f_start.push(lw.NO);
+        return lid;
+    }
+
+    fn free_for_loop(&mut self, lid: usize) {
+        self.s_loop.f_pat.truncate(lid);
+        self.s_loop.f_iter.truncate(lid);
+        self.s_loop.f_body.truncate(lid);
+        self.s_loop.f_elem.truncate(lid);
+        self.s_loop.f_inc.truncate(lid);
+        self.s_loop.f_outer_sc.truncate(lid);
+        self.s_loop.f_head.truncate(lid);
+        self.s_loop.f_exit.truncate(lid);
+        self.s_loop.f_start.truncate(lid);
+    }
+
+    // The frames of this file and of `lw_chunk`: `F_FOR` and `FL_CHUNK`.
     pub fn loop_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        self.stub(lw.U_LOOP, "loop_frame");
+        let _ = m;
+        if op == lw_loop_st.FL_CHUNK {
+            self.chunk_frame(x, top);
+            return;
+        }
+        if op != lw.F_FOR {
+            self.unsupported(lw.U_FORM, "loop_frame");
+            return;
+        }
+        let mut s = self.f_n.as_slice()[top];
+        let ph = self.f_ph.as_slice()[top];
+        if ph == PH_INIT {
+            if consteval.kind(x.tree, s as usize) == node_kinds.KIND_STMT {
+                let sks = x.tree.kids.row(s as usize);
+                if sks.len() == 0 {
+                    self.pop_frame();
+                    return;
+                }
+                s = (self.base + sks[0] as usize) as% u32;
+                self.f_n.as_mut_slice()[top] = s;
+            }
+            let ks = x.tree.kids.row(s as usize);
+            if ks.len() == 0 {
+                self.pop_frame();
+                return;
+            }
+            let pat = (self.base + ks[0] as usize) as% u32;
+            let mut iter = NONE;
+            let mut body = NONE;
+            let mut tl = NONE;
+            for j in 0..ks.len() {
+                let c = self.base + ks[j] as usize;
+                let ck = consteval.kind(x.tree, c);
+                if iter == NONE && consteval.is_expr_kind(ck) {
+                    iter = c as% u32;
+                } else if body == NONE && ck == K_BLOCK {
+                    body = c as% u32;
+                } else if tl == NONE && ck == K_TAIL_CLAUSE {
+                    tl = c as% u32;
+                }
+            }
+            if iter == NONE || body == NONE {
+                self.pop_frame();
+                return;
+            }
+            let fk = x.fx.fk.as_slice()[s as usize];
+            if fk & tc_facts.FK_CHUNK != 0 {
+                self.pop_frame();
+                self.enter_chunk(x, s);
+                return;
+            }
+            let tok = x.tree.tok.as_slice()[s as usize];
+            let err_unk = self.decl != NONE && x.fx.body.as_slice()[self.decl as usize] & tc_facts.B_ERROR_UNK != 0;
+            if tl != NONE {
+                if err_unk {
+                    self.unsupported(lw.U_ERROR, "tail");
+                } else {
+                    self.internal(tok, "a tail clause on an element loop");
+                }
+                self.pop_frame();
+                return;
+            }
+            let kind = fk & tc_facts.FK_KIND;
+            if kind == tc_facts.FK_NONE {
+                if err_unk {
+                    self.unsupported(lw.U_ERROR, "for");
+                } else {
+                    self.internal(tok, "`for` over a type that is not a `for` source");
+                }
+                self.pop_frame();
+                return;
+            }
+            if kind == tc_facts.FK_RANGE {
+                let it_ty = self.nty(x, iter);
+                if !self.going() {
+                    self.pop_frame();
+                    return;
+                }
+                if !mb_core.is_ty(it_ty) || self.tab.tag_of(it_ty) != types.TK_RANGE {
+                    self.internal(tok, "a `for` over a range whose instance type is no range");
+                    self.pop_frame();
+                    return;
+                }
+                let elem = self.tab.a_of(it_ty);
+                let inc = self.tab.b_of(it_ty) == 1;
+                if !mb_core.is_ty(elem) || self.tab.tag_of(elem) != types.TK_INT {
+                    self.internal(tok, "a `for` over a range of non-integers");
+                    self.pop_frame();
+                    return;
+                }
+                let lid = self.alloc_for_loop(pat, iter, body, elem, inc);
+                self.f_a.as_mut_slice()[top] = lid as% u32;
+                self.f_b.as_mut_slice()[top] = kind as u32;
+                if consteval.kind(x.tree, iter as usize) == K_RANGE_EXPR {
+                    let rk = x.tree.kids.row(iter as usize);
+                    if rk.len() < 2 {
+                        self.free_for_loop(lid);
+                        self.pop_frame();
+                        return;
+                    }
+                    let lo_n = (self.base + rk[0] as usize) as% u32;
+                    self.phase(top, PH_RANGE_LO);
+                    self.push_expr(lo_n, elem);
+                } else {
+                    self.phase(top, PH_RANGE_VAL);
+                    self.push_expr(iter, NONE);
+                }
+                return;
+            }
+            let lid = self.alloc_for_loop(pat, iter, body, NONE, false);
+            self.f_a.as_mut_slice()[top] = lid as% u32;
+            self.f_b.as_mut_slice()[top] = kind as u32;
+            self.phase(top, PH_ITER_SRC);
+            self.push_expr(iter, NONE);
+            return;
+        }
+        let lid = self.f_a.as_slice()[top] as usize;
+        let kind = self.f_b.as_slice()[top] as% u8;
+        if ph == PH_RANGE_LO {
+            let e = self.values() - 1;
+            let a = self.operand_of(x, e);
+            self.pop_value();
+            if a == lw.NO || !self.going() {
+                self.free_for_loop(lid);
+                self.pop_frame();
+                return;
+            }
+            self.s_loop.f_start.as_mut_slice()[lid] = a;
+            let iter = self.s_loop.f_iter.as_slice()[lid];
+            let elem = self.s_loop.f_elem.as_slice()[lid];
+            let rk = x.tree.kids.row(iter as usize);
+            let hi_n = (self.base + rk[1] as usize) as% u32;
+            self.phase(top, PH_RANGE_HI);
+            self.push_expr(hi_n, elem);
+            return;
+        }
+        if ph == PH_RANGE_HI {
+            let e = self.values() - 1;
+            let b = self.operand_of(x, e);
+            self.pop_value();
+            if b == lw.NO || !self.going() {
+                self.free_for_loop(lid);
+                self.pop_frame();
+                return;
+            }
+            let a = self.s_loop.f_start.as_slice()[lid];
+            let elem = self.s_loop.f_elem.as_slice()[lid];
+            let inc = self.s_loop.f_inc.as_slice()[lid];
+            self.start_counted_loop(x, top, lid, s, elem, a, b, inc, SEQ_NONE, lw.NO, NONE);
+            return;
+        }
+        if ph == PH_RANGE_VAL {
+            let e = self.values() - 1;
+            let rv = self.operand_of(x, e);
+            self.pop_value();
+            if rv == lw.NO || !self.going() {
+                self.free_for_loop(lid);
+                self.pop_frame();
+                return;
+            }
+            let elem = self.s_loop.f_elem.as_slice()[lid];
+            let inc = self.s_loop.f_inc.as_slice()[lid];
+            let z = self.int(0);
+            let o = self.int(1);
+            let a = self.op2(irt.IR_T_KW_GET, elem, rv, z);
+            let b = self.op2(irt.IR_T_KW_GET, elem, rv, o);
+            self.start_counted_loop(x, top, lid, s, elem, a, b, inc, SEQ_NONE, lw.NO, NONE);
+            return;
+        }
+        if ph == PH_ITER_SRC {
+            let e = self.values() - 1;
+            if !self.place_of(x, e) {
+                self.pop_value();
+                self.free_for_loop(lid);
+                self.pop_frame();
+                return;
+            }
+            let tok = x.tree.tok.as_slice()[s as usize];
+            let pt = self.e_ty.as_slice()[e];
+            if kind == tc_facts.FK_SEQ || kind == tc_facts.FK_SEQ_MUT {
+                let want_m = kind == tc_facts.FK_SEQ_MUT;
+                if !mb_core.is_ty(pt) || self.tab.tag_of(pt) != types.TK_REF || (self.tab.a_of(pt) == 1) != want_m {
+                    self.internal(tok, "a `for` over a reference to a sequence whose instance type is none");
+                    self.pop_value();
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                let inner = self.tab.b_of(pt);
+                let itag = if mb_core.is_ty(inner) then self.tab.tag_of(inner) else 255u8;
+                if itag != types.TK_ARRAY && itag != types.TK_SLICE {
+                    self.internal(tok, "a `for` over a reference to a sequence whose instance type is none");
+                    self.pop_value();
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                let v = self.peek(x, e);
+                self.pop_value();
+                if v == lw.NO || !self.going() {
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                let us = self.t_usize();
+                let mut len_op = lw.NO;
+                if itag == types.TK_ARRAY {
+                    let (_, _, alen) = self.array_elems(inner);
+                    len_op = self.int(alen);
+                } else {
+                    len_op = self.op1(irt.IR_T_SLICE_DOT_LEN, us, v);
+                }
+                let z = self.int(0);
+                self.start_counted_loop(x, top, lid, s, us, z, len_op, false, SEQ_REF, v, pt);
+                return;
+            }
+            if kind == tc_facts.FK_VEC_SEQ || kind == tc_facts.FK_VEC_SEQ_MUT {
+                let want_m = kind == tc_facts.FK_VEC_SEQ_MUT;
+                if !mb_core.is_ty(pt) || self.tab.tag_of(pt) != types.TK_REF || (self.tab.a_of(pt) == 1) != want_m {
+                    self.internal(tok, "a `for` over a reference to a Vec whose instance type is none");
+                    self.pop_value();
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                let (sv, srt) = self.vec_elems(x, e, tok);
+                self.pop_value();
+                if sv == lw.NO || !self.going() {
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                let us = self.t_usize();
+                let len_op = self.op1(irt.IR_T_SLICE_DOT_LEN, us, sv);
+                let z = self.int(0);
+                self.start_counted_loop(x, top, lid, s, us, z, len_op, false, SEQ_REF, sv, srt);
+                return;
+            }
+            if kind == tc_facts.FK_ARRAY {
+                let (is_arr, elem, alen) = self.array_elems(pt);
+                if !is_arr {
+                    self.internal(tok, "a `for` over an array value whose instance type is no array");
+                    self.pop_value();
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                let us = self.t_usize();
+                let len_op = self.int(alen);
+                let z = self.int(0);
+                let iter = self.s_loop.f_iter.as_slice()[lid];
+                let elem_drop = self.needs_drop(x, elem);
+                if !self.going() {
+                    self.pop_value();
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                let (fk0, fk1) = self.value_key(x, iter);
+                if !elem_drop {
+                    self.no_temp(x, fk0, fk1);
+                    self.no_temp(x, tok, tok);
+                    if !self.going() {
+                        self.pop_value();
+                        self.free_for_loop(lid);
+                        self.pop_frame();
+                        return;
+                    }
+                    self.start_counted_loop(x, top, lid, s, us, z, len_op, false, SEQ_VAL, lw.NO, NONE);
+                    return;
+                }
+                let v = self.read(x, e);
+                self.pop_value();
+                if v == lw.NO || !self.going() {
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                self.push_scope(x);
+                if !self.going() {
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                self.s_loop.f_outer_sc.as_mut_slice()[lid] = true;
+                let (slot_s, slot_st) = self.spill(x, v, pt);
+                let taken = self.new_slot(us);
+                let _ = self.inst(irt.IR_T_KW_STORE, NONE, NONE, &[taken, z]);
+                let l = self.new_temp(x, pt, lw.H_REST, slot_s, taken, true, fk0, fk1);
+                if !self.going() {
+                    self.free_for_loop(lid);
+                    self.pop_frame();
+                    return;
+                }
+                self.place_value(lw.B_MEM, slot_s, slot_st, l, pt);
+                self.start_counted_loop(x, top, lid, s, us, z, len_op, false, SEQ_OWNED, taken, NONE);
+                return;
+            }
+            if kind == tc_facts.FK_ITER || kind == tc_facts.FK_ITER_MUT {
+                self.start_iter_loop(x, top, lid, s, e, kind == tc_facts.FK_ITER_MUT);
+                return;
+            }
+            self.internal(tok, "unknown `for` kind");
+            self.pop_value();
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        if ph == PH_COUNT_BODY {
+            let head = self.s_loop.f_head.as_slice()[lid];
+            let exit = self.s_loop.f_exit.as_slice()[lid];
+            let outer_sc = self.s_loop.f_outer_sc.as_slice()[lid];
+            self.pop_scope(x);
+            if !self.going() { return; }
+            if self.open() {
+                let lp = self.f.loops() - 1;
+                self.step_counter(x, lp);
+                let pre = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+                self.br_join(x, head, pre.as_slice());
+                self.eargs = pre;
+            }
+            self.f.pop_loop();
+            let _ = self.enter_live(x, exit);
+            if outer_sc && self.going() {
+                self.pop_scope(x);
+            }
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        if ph == PH_ITER_BODY {
+            let head = self.s_loop.f_head.as_slice()[lid];
+            let exit = self.s_loop.f_exit.as_slice()[lid];
+            let none64 = vec.Vec::<u64>.new();
+            self.pop_scope(x);
+            if !self.going() { return; }
+            self.br_join(x, head, none64.as_slice());
+            self.f.pop_loop();
+            let _ = self.enter_live(x, exit);
+            if self.going() {
+                self.pop_scope(x);
+            }
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        self.unsupported(lw.U_FORM, "for_phase");
+    }
+
+    // Emits the counted loop header, binds the iteration item, and pushes `body`. For `SEQ_VAL`
+    // and `SEQ_OWNED`, the array place sits on top of the value stack and is consumed here.
+    fn start_counted_loop(&mut self, x: &lw.In, top: usize, lid: usize, s: u32, ty: u32, start: u64, end: u64, inc: bool, seq_kind: u8, seq_op: u64, seq_ty: u32) {
+        let pat = self.s_loop.f_pat.as_slice()[lid];
+        let iter = self.s_loop.f_iter.as_slice()[lid];
+        let body = self.s_loop.f_body.as_slice()[lid];
+        let bt = self.t_bool();
+        let none32 = vec.Vec::<u32>.new();
+        let none64 = vec.Vec::<u64>.new();
+        let head = if inc then self.join(x, s, &[ty, bt]) else self.join(x, s, &[ty]);
+        let bb = self.create_block();
+        let exit = self.join(x, s, none32.as_slice());
+        self.s_loop.f_head.as_mut_slice()[lid] = head;
+        self.s_loop.f_exit.as_mut_slice()[lid] = exit;
+        if inc {
+            let more = self.op2(irt.IR_T_KW_LE, bt, start, end);
+            self.br_join(x, head, &[start, more]);
+        } else {
+            self.br_join(x, head, &[start]);
+        }
+        self.enter(x, head);
+        let pre_lo = self.f.j_pre_lo.as_slice()[head as usize] as usize;
+        let i = lw.opnd(model.O_VALUE, self.f.jv.as_slice()[pre_lo]);
+        let c = if inc then lw.opnd(model.O_VALUE, self.f.jv.as_slice()[pre_lo + 1]) else self.op2(irt.IR_T_KW_LT, bt, i, end);
+        self.edge(x, exit, none64.as_slice());
+        let eargs = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+        let eb = self.f.j_blk.as_slice()[exit as usize];
+        self.cbr(c, bb, none64.as_slice(), eb, eargs.as_slice());
+        self.eargs = eargs;
+        self.switch_to(bb);
+        let lp_end = if inc then end else lw.NO;
+        let _ = self.f.push_loop(head, exit, lw_fn_st.LP_COUNT, i, ty, lp_end, 1);
+        self.push_scope(x);
+        if !self.going() {
+            if seq_kind == SEQ_VAL || seq_kind == SEQ_OWNED { self.pop_value(); }
+            return;
+        }
+        let mut have_item = false;
+        if seq_kind == SEQ_NONE {
+            self.place_value(lw.B_VAL, i, ty, NONE, ty);
+            have_item = true;
+        } else if seq_kind == SEQ_REF {
+            let (inner, mutable, _) = self.pointee(seq_ty);
+            let mut elem = NONE;
+            if inner != NONE && (self.tab.tag_of(inner) == types.TK_ARRAY || self.tab.tag_of(inner) == types.TK_SLICE) {
+                elem = self.tab.a_of(inner);
+            }
+            let et = self.t_ref(mutable, elem);
+            let a = self.op2(irt.IR_T_ADDR_DOT_ELEM, et, seq_op, i);
+            self.place_value(lw.B_VAL, a, et, NONE, et);
+            have_item = true;
+        } else if seq_kind == SEQ_VAL {
+            let ae = self.values() - 1;
+            let (_, elem, _) = self.array_elems(self.e_ty.as_slice()[ae]);
+            let itok = x.tree.tok.as_slice()[iter as usize];
+            self.proj_elem(x, ae, i, elem, itok);
+            have_item = true;
+        } else if seq_kind == SEQ_OWNED {
+            let ae = self.values() - 1;
+            let (_, elem, _) = self.array_elems(self.e_ty.as_slice()[ae]);
+            let one = self.int(1);
+            let next = self.op2(irt.IR_T_ADD_DOT_WRAP, ty, i, one);
+            let _ = self.inst(irt.IR_T_KW_STORE, NONE, NONE, &[seq_op, next]);
+            let itok = x.tree.tok.as_slice()[iter as usize];
+            self.proj_elem(x, ae, i, elem, itok);
+            let xv = self.take(x, ae);
+            self.pop_value();
+            if xv != lw.NO && self.going() {
+                let ftok = x.tree.tok.as_slice()[s as usize];
+                self.place_value(lw.B_VAL, xv, elem, NONE, elem);
+                let ie = self.values() - 1;
+                self.owned_for(x, pat, ie, true, ftok, ftok);
+                have_item = self.going();
+                if !have_item { self.pop_value(); }
+            }
+        }
+        if have_item {
+            let ie = self.values() - 1;
+            let ok = self.run_pat(x, pat, ie, lw.M_MOVE, NONE, false);
+            if ok && self.going() {
+                self.commit(x, pat, ie);
+            }
+            self.pop_value();
+            if !self.going() { return; }
+        }
+        self.phase(top, PH_COUNT_BODY);
+        self.push_block(body);
+    }
+
+    fn start_iter_loop(&mut self, x: &lw.In, top: usize, lid: usize, s: u32, e: usize, is_mut: bool) {
+        let pat = self.s_loop.f_pat.as_slice()[lid];
+        let iter = self.s_loop.f_iter.as_slice()[lid];
+        let body = self.s_loop.f_body.as_slice()[lid];
+        let tok = x.tree.tok.as_slice()[s as usize];
+        self.push_scope(x);
+        if !self.going() {
+            self.pop_value();
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        let pt = self.e_ty.as_slice()[e];
+        if is_mut {
+            if !mb_core.is_ty(pt) || self.tab.tag_of(pt) != types.TK_REF || self.tab.a_of(pt) != 1 {
+                self.internal(tok, "a `for` over a `&mut` iterator whose instance type is no `&mut`");
+                self.pop_value();
+                self.pop_scope(x);
+                self.free_for_loop(lid);
+                self.pop_frame();
+                return;
+            }
+            let inner = self.tab.b_of(pt);
+            let v = self.read(x, e);
+            self.pop_value();
+            if v == lw.NO || !self.going() {
+                if self.going() { self.pop_scope(x); }
+                self.free_for_loop(lid);
+                self.pop_frame();
+                return;
+            }
+            self.place_value(lw.B_MEM, v, pt, NONE, inner);
+        } else {
+            let v = self.read(x, e);
+            self.pop_value();
+            if v == lw.NO || !self.going() {
+                if self.going() { self.pop_scope(x); }
+                self.free_for_loop(lid);
+                self.pop_frame();
+                return;
+            }
+            let (slot_s, slot_st) = self.spill(x, v, pt);
+            let (fk0, fk1) = self.value_key(x, iter);
+            let has_d = self.needs_drop(x, pt);
+            if !self.going() {
+                self.free_for_loop(lid);
+                self.pop_frame();
+                return;
+            }
+            let mut root = NONE;
+            if has_d {
+                root = self.new_temp(x, pt, lw.H_SLOT, slot_s, lw.NO, true, fk0, fk1);
+            } else {
+                self.no_temp(x, fk0, fk1);
+            }
+            if !self.going() {
+                self.free_for_loop(lid);
+                self.pop_frame();
+                return;
+            }
+            self.place_value(lw.B_MEM, slot_s, slot_st, root, pt);
+        }
+        let it_e = self.values() - 1;
+        let ix = lw.inst_in(x, &self.bk);
+        let r = inst.row_at(&ix, tok, tc_facts.T_NEXT);
+        if r == NONE {
+            self.internal(tok, "a `for` over an iterator without the `next` the type checker resolved");
+            self.pop_value();
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        let (rk, m_decl) = self.resolve_row(x, r);
+        if !self.going() {
+            self.pop_value();
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        if rk != lw.RS_INST || m_decl == NONE {
+            self.internal(tok, "unresolved `next`");
+            self.pop_value();
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        let mut cargs = mem.replace(&mut self.s_loop.cargs, vec.Vec::<u32>.new());
+        cargs.clear();
+        cargs.extend_from_slice(self.cargs.as_slice());
+        let ret = self.inst_sig(x, m_decl, cargs.as_slice());
+        if !self.going() || ret == NONE {
+            self.s_loop.cargs = cargs;
+            self.pop_value();
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        let want = if self.sig.len() > 0 then self.sig.as_slice()[0] else NONE;
+        let none32 = vec.Vec::<u32>.new();
+        let none64 = vec.Vec::<u64>.new();
+        let head = self.join(x, s, none32.as_slice());
+        let bb = self.create_block();
+        let exit = self.join(x, s, none32.as_slice());
+        self.s_loop.f_head.as_mut_slice()[lid] = head;
+        self.s_loop.f_exit.as_mut_slice()[lid] = exit;
+        self.br_join(x, head, none64.as_slice());
+        self.enter(x, head);
+        let a = self.addr(x, it_e, want);
+        self.pop_value();
+        if a == lw.NO || !self.going() {
+            self.s_loop.cargs = cargs;
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        self.call_inst(x, m_decl, cargs.as_slice(), &[a], tok);
+        self.s_loop.cargs = cargs;
+        if !self.going() {
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        let re = self.values() - 1;
+        let rv = self.operand_of(x, re);
+        self.pop_value();
+        if rv == lw.NO || !self.going() {
+            self.free_for_loop(lid);
+            self.pop_frame();
+            return;
+        }
+        let u32t = self.t_u32();
+        let tag = self.op1(irt.IR_T_ENUM_DOT_TAG, u32t, rv);
+        let some = self.int(x.kn.opt_some as u64);
+        let bt = self.t_bool();
+        let c = self.op2(irt.IR_T_KW_EQ, bt, tag, some);
+        self.edge(x, exit, none64.as_slice());
+        let eargs = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+        let eb = self.f.j_blk.as_slice()[exit as usize];
+        self.cbr(c, bb, none64.as_slice(), eb, eargs.as_slice());
+        self.eargs = eargs;
+        self.switch_to(bb);
+        let _ = self.f.push_loop(head, exit, lw_fn_st.LP_PLAIN, lw.NO, NONE, lw.NO, 0);
+        self.push_scope(x);
+        if !self.going() { return; }
+        let mut xt = NONE;
+        if mb_core.is_ty(ret) && self.tab.tag_of(ret) == types.TK_ADT {
+            let rx = self.tab.x(ret);
+            if rx.len() >= 2 && rx[0] == types.GA_TYPE { xt = rx[1]; }
+        }
+        let s_idx = self.int(x.kn.opt_some as u64);
+        let z = self.int(0);
+        let xv = self.opn(irt.IR_T_ENUM_DOT_GET, xt, &[rv, s_idx, z]);
+        self.place_value(lw.B_VAL, xv, xt, NONE, xt);
+        let ie = self.values() - 1;
+        self.owned_for(x, pat, ie, true, tok, tok);
+        if !self.going() {
+            self.pop_value();
+            return;
+        }
+        let ok = self.run_pat(x, pat, ie, lw.M_MOVE, NONE, false);
+        if ok && self.going() {
+            self.commit(x, pat, ie);
+        }
+        self.pop_value();
+        if !self.going() { return; }
+        self.phase(top, PH_ITER_BODY);
+        self.push_block(body);
     }
 }

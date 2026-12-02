@@ -34,15 +34,13 @@
 // `Frozen`, which no row answers.
 import bkinds;
 import consteval;
-import decls;
 import generated.node_kinds;
 import generated.terminals;
-import layout;
 import mb;
 import mb_core;
 import mb_place;
 import mir;
-import resolve;
+import pat_shape;
 import tc_facts;
 import tc_rows;
 import ir.types;
@@ -96,54 +94,6 @@ pub struct Place {
 }
 
 impl Copy for Place {}
-
-// The position among its fields of the field of struct or record variant d named by token
-// tok, or NONE.
-fn field_at(x: &mb.In, d: u32, tok: u32) -> u32 {
-    let s = x.nm.tok_str.as_slice()[tok as usize];
-    if s == NONE { return NONE; }
-    let key = search.pair(d, s);
-    let k = search.lower_bound(x.ds.mem_key.as_slice(), key);
-    if k == x.ds.mem_key.len() || x.ds.mem_key.as_slice()[k] != key { return NONE; }
-    let f = x.ds.mem_decl.as_slice()[k];
-    let (lo, hi) = layout.run_of(x.tq.mem_k.as_slice(), d);
-    for q in lo..hi {
-        if x.tq.mem_d.as_slice()[q] == f { return (q - lo) as% u32; }
-    }
-    return NONE;
-}
-
-// The type of field fi of variant vi (0: a struct's, a tuple's) of type t, or NONE when t has
-// no such field or its fields are not made.
-fn field_ty(x: &mb.In, t: u32, vi: u32, fi: u32) -> u32 {
-    if !mb_core.is_ty(t) || fi == NONE { return NONE; }
-    let tab = &x.sg.cx.tab;
-    let tag = tab.tag_of(t);
-    if tag == types.TK_TUPLE {
-        let es = tab.x(t);
-        return if vi == 0 && (fi as usize) < es.len() then es[fi as usize] else NONE;
-    }
-    if tag != types.TK_ADT { return NONE; }
-    let vs = x.tq.pa.variants(t);
-    if vi as usize >= vs.len() || fi >= vs[vi as usize] { return NONE; }
-    let mut off: usize = 0;
-    for k in 0..vi as usize {
-        off = off + vs[k] as usize;
-    }
-    let f = x.tq.pa.fields(t)[off + fi as usize];
-    return if mb_core.is_ty(f) && f != layout.TALL then f else NONE;
-}
-
-// The number of fields of variant vi of type t (a tuple: its elements), or NONE.
-fn field_count(x: &mb.In, t: u32, vi: u32) -> u32 {
-    if !mb_core.is_ty(t) { return NONE; }
-    let tab = &x.sg.cx.tab;
-    let tag = tab.tag_of(t);
-    if tag == types.TK_TUPLE { return tab.x(t).len() as% u32; }
-    if tag != types.TK_ADT { return NONE; }
-    let vs = x.tq.pa.variants(t);
-    return if (vi as usize) < vs.len() then vs[vi as usize] else NONE;
-}
 
 // An entry of a pattern walk: row q as `kind`, against place p, in mode `mode` at nesting
 // level lvl.
@@ -223,30 +173,25 @@ impl mb.Builder {
 
     // Whether the binding at row b takes a non-Copy value by value.
     fn by_move(&mut self, x: &mb.In, b: usize) -> bool {
-        return x.fx.bm.as_slice()[b] == tc_facts.BM_MOVE && !self.is_copy(x, x.loc[b]);
+        let (st, mv) = pat_shape.by_move(x.fx, x.loc, x.bk, self.env, b);
+        if st == pat_shape.PS_TYPE { self.unknown(mir.Q_TYPE); }
+        if st == pat_shape.PS_KIND { self.unknown(mir.Q_KIND); }
+        return mv;
     }
 
     // Whether pattern row p binds a non-Copy part by value: such a pattern moves the value it
     // is bound against, any other only reads it.
     pub fn pattern_moves(&mut self, x: &mb.In, p: usize) -> bool {
-        let lo = p - x.tree.size.as_slice()[p] as usize;
-        for r in lo..p + 1 {
-            if x.fx.bm.as_slice()[r] != tc_facts.BM_MOVE { continue; }
-            if self.by_move(x, r) { return true; }
-        }
-        return false;
+        let (st, mv) = pat_shape.pattern_moves(x.tree, x.fx, x.loc, x.bk, self.env, p);
+        if st == pat_shape.PS_TYPE { self.unknown(mir.Q_TYPE); }
+        if st == pat_shape.PS_KIND { self.unknown(mir.Q_KIND); }
+        return mv;
     }
 
     // Whether pattern row q is one name; else its path's last token (NONE: it starts with no
     // identifier).
     fn name_or_path(&self, x: &mb.In, q: usize) -> (bool, u32) {
-        let a = x.tree.tok.as_slice()[q];
-        let ak = consteval.tk(x.t, a);
-        if ak == terminals.T_KW_MUT { return (true, NONE); }
-        if ak != terminals.T_IDENT { return (false, NONE); }
-        let e = consteval.path_end(x.t, a);
-        let nx = consteval.tk(x.t, e + 1);
-        return (e == a && nx != terminals.T_L_PAREN && nx != terminals.T_DOT_L_BRACE, e);
+        return pat_shape.name_or_path(x.tree, x.t, q);
     }
 
     // The struct or variant pattern row q names against the type t behind the references:
@@ -254,25 +199,13 @@ impl mb.Builder {
     // (a test), and the body is refused for a path that names nothing, another type's part, or
     // a decl of no other kind.
     fn adt_of(&mut self, x: &mb.In, q: usize, t: u32) -> (u32, u32, bool) {
-        let u = x.sg.cx.uses.last(self.it, (q - self.base) as% u32);
-        if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
+        let (ak, d, vi) = pat_shape.adt_of(&x.sg.cx.uses, x.ds, &x.sg.cx.tab, self.it, self.base, q, t);
+        if ak == pat_shape.AK_BAD {
             self.unknown(mir.Q_PATTERN);
             return (NONE, 0, false);
         }
-        let d = x.sg.cx.uses.target.as_slice()[u as usize];
-        let dk = x.ds.kind.as_slice()[d as usize];
-        if dk != decls.DK_VARIANT && dk != decls.DK_STRUCT {
-            if dk != decls.DK_CONST { self.unknown(mir.Q_PATTERN); }
-            return (NONE, 0, false);
-        }
-        let variant = dk == decls.DK_VARIANT;
-        let adt = if variant then x.ds.parent.as_slice()[d as usize] else d;
-        let tab = &x.sg.cx.tab;
-        if !mb_core.is_ty(t) || tab.tag_of(t) != types.TK_ADT || tab.a_of(t) != adt {
-            self.unknown(mir.Q_PATTERN);
-            return (NONE, 0, false);
-        }
-        return (d, if variant then x.ds.index.as_slice()[d as usize] else 0u32, variant);
+        if ak == pat_shape.AK_CONST { return (NONE, 0, false); }
+        return (d, vi, ak == pat_shape.AK_VARIANT);
     }
 
     // Why the non-Copy part p may not be taken by value out of the value a pattern takes
@@ -434,7 +367,7 @@ impl mb.Builder {
                 let mut row = c;
                 if record {
                     if consteval.kind(x.tree, c) != K_FIELD_PAT { continue; }
-                    fi = field_at(x, d, x.tree.tok.as_slice()[c]);
+                    fi = pat_shape.field_at(x.nm, x.ds, x.tq.mem_k.as_slice(), x.tq.mem_d.as_slice(), d, x.tree.tok.as_slice()[c]);
                     let sp = consteval.child(x.tree, self.base, c, K_PATTERN);
                     if sp == NONE {
                         ek = E_NAME;
@@ -442,7 +375,7 @@ impl mb.Builder {
                         row = sp as usize;
                     }
                 }
-                let ft = field_ty(x, dp.ty, vi, fi);
+                let ft = pat_shape.field_ty(&x.sg.cx.tab, &x.tq.pa, dp.ty, vi, fi);
                 if ft == NONE {
                     self.unknown(mir.Q_PATTERN);
                     continue;
@@ -550,105 +483,41 @@ impl mb.Builder {
     // in field order, a nested part in place of its field; each part has its number, with drop
     // glue or not.
     fn drop_ignored(&mut self, x: &mb.In, m: &mut mir.Mir, p: usize, src: Place) {
-        if !self.pattern_moves(x, p) { return; }
-        let tab = &x.sg.cx.tab;
-        let mut st = vec.Vec::<u32>.new();
-        let mut subs = vec.Vec::<u32>.new();
-        let mut part: u32 = 0;
-        push_entry(&mut st, p, E_PAT, src, PM_MOVE, 0);
-        while st.len() > 0 && self.state != mir.S_UNKNOWN {
-            let e = st.len() - 7;
-            let mut q = st.as_slice()[e] as usize;
-            let kind = st.as_slice()[e + 1];
-            let pl = Place.{ local: src.local, plo: st.as_slice()[e + 2], pn: st.as_slice()[e + 3], ty: st.as_slice()[e + 4] };
-            st.truncate(e);
-            let moves = if kind == E_NAME then self.by_move(x, q) else self.pattern_moves(x, q);
-            if !moves {
-                if self.needs_drop(x, pl.ty) { self.drop_at(x, m, pl.local, pl.plo, pl.pn, pl.ty, mir.DP_BIND, p as% u32, mir.DO_PART, part, p as% u32); }
-                part = part + 1;
-                continue;
+        let mut parts = pat_shape.new_parts();
+        let st = pat_shape.ignored_parts(&mut parts, x.tree, x.t, x.mate, x.nm, &x.sg.cx.uses, x.ds, &x.sg.cx.tab, x.tq, x.bk, x.fx, x.loc, self.it, self.base, self.env, self.env, p, src.ty);
+        if st == pat_shape.PS_TYPE {
+            self.unknown(mir.Q_TYPE);
+            return;
+        }
+        if st == pat_shape.PS_KIND {
+            self.unknown(mir.Q_KIND);
+            return;
+        }
+        if st == pat_shape.PS_SELF {
+            self.unknown(mir.Q_SELF_CHECK);
+            return;
+        }
+        if st == pat_shape.PS_DROP_IMPL {
+            self.unknown(mir.Q_FINDING);
+            return;
+        }
+        if st != pat_shape.PS_OK {
+            self.unknown(mir.Q_PATTERN);
+            return;
+        }
+        for part in 0..parts.len() {
+            let (lo, hi) = parts.range(part);
+            let mut pl = src;
+            for k in lo..hi {
+                let v = parts.variant.as_slice()[k];
+                let f = parts.field.as_slice()[k];
+                let ft = parts.ty.as_slice()[k];
+                pl = if v != NONE then self.sub_place(m, pl, mir.PJ_ENUM_FIELD, v, f, ft) else self.sub_place(m, pl, mir.PJ_FIELD, f, 0, ft);
             }
-            if kind == E_NAME { continue; }
-            // through parentheses
-            let mut ks = x.tree.kids.row(q);
-            let mut a = x.tree.tok.as_slice()[q];
-            while consteval.tk(x.t, a) == terminals.T_L_PAREN && ks.len() == 1 && consteval.tk(x.t, x.mate[a as usize] - 1) != terminals.T_COMMA {
-                q = self.base + ks[0] as usize;
-                ks = x.tree.kids.row(q);
-                a = x.tree.tok.as_slice()[q];
+            if self.needs_drop(x, pl.ty) {
+                self.drop_at(x, m, pl.local, pl.plo, pl.pn, pl.ty, mir.DP_BIND, p as% u32, mir.DO_PART, part as% u32, p as% u32);
             }
-            let (name, pe) = self.name_or_path(x, q);
-            // a name takes its part whole
-            if name { continue; }
-            // a moving pattern takes apart a value, never one behind a reference
-            if !mb_core.is_ty(pl.ty) || tab.tag_of(pl.ty) == types.TK_REF {
-                self.unknown(mir.Q_SELF_CHECK);
-                continue;
-            }
-            let mut vi: u32 = 0;
-            let mut variant = false;
-            let mut d = NONE;
-            if consteval.tk(x.t, a) != terminals.T_L_PAREN {
-                if pe == NONE {
-                    self.unknown(mir.Q_PATTERN);
-                    continue;
-                }
-                let (dd, v, is_v) = self.adt_of(x, q, pl.ty);
-                if dd == NONE {
-                    self.unknown(mir.Q_PATTERN);
-                    continue;
-                }
-                d = dd;
-                vi = v;
-                variant = is_v;
-            }
-            if self.bits(x, pl.ty) & bkinds.B_DROP_IMPL != 0 {
-                self.unknown(mir.Q_FINDING);
-                continue;
-            }
-            let nf = field_count(x, pl.ty, vi);
-            if nf == NONE {
-                self.unknown(mir.Q_PATTERN);
-                continue;
-            }
-            // per field its sub-pattern row (a field named without one: its `FieldPat`)
-            subs.clear();
-            for _f in 0..nf as usize {
-                subs.push(NONE);
-                subs.push(E_PAT);
-            }
-            let record = d != NONE && consteval.tk(x.t, pe + 1) == terminals.T_DOT_L_BRACE;
-            for i in 0..ks.len() {
-                let c = self.base + ks[i] as usize;
-                let mut fi = i as% u32;
-                let mut ek = E_PAT;
-                let mut row = c;
-                if record {
-                    if consteval.kind(x.tree, c) != K_FIELD_PAT { continue; }
-                    fi = field_at(x, d, x.tree.tok.as_slice()[c]);
-                    let sp = consteval.child(x.tree, self.base, c, K_PATTERN);
-                    if sp == NONE {
-                        ek = E_NAME;
-                    } else {
-                        row = sp as usize;
-                    }
-                }
-                if fi == NONE || fi >= nf { continue; }
-                subs.as_mut_slice()[2 * fi as usize] = row as% u32;
-                subs.as_mut_slice()[2 * fi as usize + 1] = ek;
-            }
-            let mut fi = nf;
-            while fi > 0 {
-                fi = fi - 1;
-                let row = subs.as_slice()[2 * fi as usize];
-                let ft = field_ty(x, pl.ty, vi, fi);
-                if row == NONE || ft == NONE {
-                    self.unknown(mir.Q_PATTERN);
-                    break;
-                }
-                let sub = if variant then self.sub_place(m, pl, mir.PJ_ENUM_FIELD, vi, fi, ft) else self.sub_place(m, pl, mir.PJ_FIELD, fi, 0, ft);
-                push_entry(&mut st, row as usize, subs.as_slice()[2 * fi as usize + 1], sub, PM_MOVE, 0);
-            }
+            if self.state == mir.S_UNKNOWN { return; }
         }
     }
 

@@ -1,0 +1,776 @@
+// Unit and end-to-end lowering tests for `pat_shape`, `lw_pat`, `lw_match`, `lw_loop`, and
+// `lw_chunk`: shared pattern shapes and ignored-part declaration order, destructuring and
+// reference-peeling patterns, statement and value `match` (switch duplicate-case ordering,
+// 128-bit and negative switch cases, sequential fallback, guards, or-patterns with SSA params and
+// guarded `taken` switch, `shape_empty` temporary flag clearing, unreached arms), element `for`
+// loops across ranges, slices/arrays, `Vec` refs, owned droppable arrays (`H_REST` remaining-
+// element drops on early exit), and iterators (`FK_ITER` / `FK_ITER_MUT`), SIMD chunk loop
+// headers, scalar/exact tails, write-backs, and rejecting fallback arms.
+import bkinds;
+import captures;
+import consteval;
+import decls;
+import dump;
+import dump_lir;
+import generated.node_kinds;
+import kinds;
+import lw;
+import lw_fn_st;
+import lw_job_st;
+import lw_known;
+import lw_loop_st;
+import lw_pat_st;
+import mb;
+import mir;
+import pat_shape;
+import sigs;
+import stmts;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import test_kit;
+import typeck;
+import ir.canon;
+import ir.generated.ir_text_terminals as irt;
+import ir.model;
+import ir.print;
+import ir.read;
+import ir.types;
+import ir.verify;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+const STD_CELL: &str = "pub struct UnsafeCell<T> { v: T }\n";
+const STD_CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub enum Option<T> { None, Some(T) }\npub enum Result<T, E> { Ok(T), Err(E) }\n";
+const STD_STRING: &str = "pub struct String { n: usize }\n";
+const STD_VEC: &str = "pub struct Vec<T> {\n    ptr: *mut T,\n    len: usize,\n    cap: usize,\n}\n";
+
+struct Built {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    mr: mir.Mir,
+    kn: lw_known.Known,
+    base: u64,
+}
+
+fn build_env_mod(src: &str, mod_name: &str, mod_src: &str) -> (Built, lw.Lower) {
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "std", sp);
+    k.file(mp, "main", src);
+    if mem.str_bytes(mod_name).len() > 0 {
+        k.file(mp, mod_name, mod_src);
+    }
+    k.file(sp, "cell", STD_CELL);
+    k.file(sp, "core", STD_CORE);
+    k.file(sp, "string", STD_STRING);
+    k.file(sp, "vec", STD_VEC);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, ord) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, ord.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    return (Built.{ o: o, sg: sg, tc: tc, st: st, cp: cp, mr: mr, kn: kn, base: base }, lo);
+}
+
+fn build_env(src: &str) -> (Built, lw.Lower) {
+    return build_env_mod(src, "", "");
+}
+
+fn compile_prog_mod(src: &str, mod_name: &str, mod_src: &str) -> (Built, lw.Lower, model.Module, vec.Vec<u8>) {
+    let (mut b, mut lo) = build_env_mod(src, mod_name, mod_src);
+    let mut m = model.Module.new();
+    let ok = lw.lower(&mut lo, &mut m, &b.sg, &b.o.ds, &b.o.fl, &b.o.md, &b.o.nm, &b.o.set, &b.o.toks, &b.o.cut, &b.o.tree, &b.tc, &b.st, &b.cp, &b.mr, &b.kn, true, 0, b.base);
+    lo.adopt(&mut b.sg.cx.tab);
+    debug.assert(ok && !dump_lir.partial(&lo), "program lowers completely without ?");
+    let txt = dump_lir.lir_txt(&m, &lo);
+    let mut ld = read.read(txt.as_slice());
+    debug.assert(ld.ok(), "lowered IR text parses cleanly");
+    verify.verify(&mut ld);
+    debug.assert(ld.ok(), "lowered IR passes IR verifier");
+    canon.canon(&mut ld.m);
+    let ctxt = print.print(&ld.m);
+    let read.Loaded.{ m: ir_m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return (b, lo, ir_m, ctxt);
+}
+
+fn compile_prog(src: &str) -> (Built, lw.Lower, model.Module, vec.Vec<u8>) {
+    return compile_prog_mod(src, "", "");
+}
+
+fn mk_in(b: &Built) -> lw.In from b {
+    return lw.In.{
+        tree: &b.o.tree,
+        t: &b.o.toks,
+        mate: b.o.cut.mate.as_slice(),
+        cut: &b.o.cut,
+        set: &b.o.set,
+        file: b.o.cut.file.as_slice(),
+        fl: &b.o.fl,
+        md: &b.o.md,
+        ds: &b.o.ds,
+        nm: &b.o.nm,
+        sg: &b.sg,
+        nty: b.tc.nty.as_slice(),
+        loc: b.tc.loc.as_slice(),
+        fx: &b.tc.fx,
+        st: &b.st,
+        cp: &b.cp,
+        mr: &b.mr,
+        kn: &b.kn,
+        x86: true,
+        target: 0,
+        base: b.base,
+    };
+}
+
+fn decl_of(b: &Built, name: &str, kind: u8) -> u32 {
+    let want = mem.str_bytes(name);
+    for d in 0..b.o.ds.decls() {
+        if kind != 255 && b.o.ds.kind.as_slice()[d] != kind { continue; }
+        if b.o.nm.tab.text(b.o.ds.name.as_slice()[d] as usize).eq(want) { return d as% u32; }
+    }
+    return NONE;
+}
+
+fn find_at(hay: &[u8], needle: &str, start: usize) -> usize {
+    let n = mem.str_bytes(needle);
+    if start > hay.len() || n.len() > hay.len() - start { return hay.len(); }
+    for i in start..hay.len() - n.len() + 1 {
+        if hay[i..i + n.len()].eq(n) { return i; }
+    }
+    return hay.len();
+}
+
+fn in_order(hay: &[u8], first: &str, second: &str) -> bool {
+    let p = find_at(hay, first, 0);
+    if p >= hay.len() { return false; }
+    return find_at(hay, second, p + mem.str_bytes(first).len()) < hay.len();
+}
+
+fn count_str(hay: &[u8], needle: &str) -> usize {
+    let n = mem.str_bytes(needle);
+    if n.len() == 0 || n.len() > hay.len() { return 0; }
+    let mut c: usize = 0;
+    for i in 0..hay.len() - n.len() + 1 {
+        if hay[i..i + n.len()].eq(n) { c = c + 1; }
+    }
+    return c;
+}
+
+fn fn_slice(ir_txt: &[u8], header: &str) -> &[u8] from ir_txt {
+    let s = find_at(ir_txt, header, 0);
+    debug.assert(s < ir_txt.len(), "found fn header in IR text");
+    let rest = &ir_txt[s..ir_txt.len()];
+    let e = find_at(rest, "\n}\n", 0);
+    if e < rest.len() { return &rest[0..e + 3]; }
+    return rest;
+}
+
+fn inst_count(lo: &lw.Lower, op: u16) -> usize {
+    let mut n: usize = 0;
+    for i in 0..lo.f.b.i_op.len() {
+        if lo.f.b.i_blk.as_slice()[i] != NONE && lo.f.b.i_op.as_slice()[i] == op { n = n + 1; }
+    }
+    return n;
+}
+
+fn inst_arg(lo: &lw.Lower, op: u16, idx: usize) -> u64 {
+    for i in 0..lo.f.b.i_op.len() {
+        if lo.f.b.i_blk.as_slice()[i] != NONE && lo.f.b.i_op.as_slice()[i] == op {
+            let al = lo.f.b.i_arg_lo.as_slice()[i] as usize;
+            let an = lo.f.b.i_arg_n.as_slice()[i] as usize;
+            if idx < an { return lo.f.b.args.as_slice()[al + idx]; }
+        }
+    }
+    return lw.NO;
+}
+
+fn inst_res(lo: &lw.Lower, op: u16) -> u64 {
+    for i in 0..lo.f.b.i_op.len() {
+        if lo.f.b.i_blk.as_slice()[i] != NONE && lo.f.b.i_op.as_slice()[i] == op {
+            let r = lo.f.b.i_res.as_slice()[i];
+            if r != NONE { return lw.opnd(model.O_VALUE, r); }
+        }
+    }
+    return lw.NO;
+}
+
+fn find_chunk_stmt(b: &Built, lo: &lw.Lower) -> u32 {
+    for r in lo.lo..lo.g + 1 {
+        if b.o.tree.kind.as_slice()[r] == node_kinds.KIND_FOR_STMT && b.tc.fx.fk.as_slice()[r] & tc_facts.FK_CHUNK != 0 {
+            return r as% u32;
+        }
+    }
+    return NONE;
+}
+
+test fn pat_shape_ignored_parts_drop_in_decl_order_and_generic_copy_instance() {
+    let src = "struct Tok { pub v: i32 }\nimpl Drop for Tok {\n    fn drop(&mut self) {}\n}\nstruct Keep { pub v: i32 }\nstruct W { pub a: Tok, pub b: Tok, pub keep: Keep }\nstruct Gen<T> { pub x: T, pub d: Tok }\n\nfn drop_rev(w: W) -> i32 {\n    let W.{ keep, b: _, a: _ } = w;\n    return keep.v;\n}\n\nfn take_gen<T>(g: Gen<T>) -> T {\n    let Gen.{ d: _, x } = g;\n    return x;\n}\n\nfn take_copy<A, B: Copy>(g: Gen<B>, a: A) -> B {\n    let _ = a;\n    let Gen.{ d: _, x } = g;\n    return x;\n}\n\nfn take_copy_with_drop<A, B: Copy>(p: (Keep, B, Tok), a: A) -> B {\n    let _ = a;\n    let (k, t, _) = p;\n    let _ = k;\n    return t;\n}\n\nfn main() -> i32 {\n    let a = drop_rev(W.{ a: Tok.{ v: 1 }, b: Tok.{ v: 2 }, keep: Keep.{ v: 7 } });\n    let b = take_gen::<i32>(Gen::<i32>.{ x: 35, d: Tok.{ v: 9 } });\n    let c = take_copy::<i32, i32>(Gen::<i32>.{ x: 4, d: Tok.{ v: 8 } }, 1);\n    let d = take_copy_with_drop::<i32, i32>((Keep.{ v: 1 }, 5, Tok.{ v: 2 }), 1);\n    return a + b + c + d;\n}\n";
+    let (mut b, mut lo, _, txt) = compile_prog(src);
+    let rev_ir = fn_slice(txt.as_slice(), " main.drop_rev(");
+    debug.assert(in_order(rev_ir, " 0\n", " 1\n"), "ignored parts drop field 0 before field 1 despite reverse pattern");
+
+    // Inspect `pat_shape.ignored_parts` directly on `let W.{ keep, b: _, a: _ } = w;`.
+    lo.adopt(&mut b.sg.cx.tab);
+    let d_rev = decl_of(&b, "drop_rev", decls.DK_FN);
+    let def_env = lo.bk.env.as_slice()[d_rev as usize];
+    let it = b.o.ds.item.as_slice()[d_rev as usize];
+    let base = b.o.tree.item_node.as_slice()[it as usize] as usize;
+    let end = b.o.tree.item_node.as_slice()[it as usize + 1] as usize;
+    let mut checked = false;
+    for r in base..end {
+        if b.o.tree.kind.as_slice()[r] != node_kinds.KIND_STMT { continue; }
+        let ks = b.o.tree.kids.row(r);
+        if ks.len() < 2 { continue; }
+        let pat = base + ks[0] as usize;
+        let init = base + ks[1] as usize;
+        let ty = b.tc.nty.as_slice()[init];
+        let mut parts = pat_shape.new_parts();
+        let st = pat_shape.ignored_parts(&mut parts, &b.o.tree, &b.o.toks, b.o.cut.mate.as_slice(), &b.o.nm, &b.sg.cx.uses, &b.o.ds, &lo.tab, &lo.tq, &lo.bk, &b.tc.fx, b.tc.loc.as_slice(), it, base, def_env, 0, pat, ty);
+        debug.assert(st == pat_shape.PS_OK && parts.len() == 2, "two ignored Tok fields recorded");
+        debug.assert(parts.field.as_slice()[0] == 0 && parts.field.as_slice()[1] == 1, "recorded in struct field declaration order");
+        checked = true;
+    }
+    lo.adopt(&mut b.sg.cx.tab);
+    debug.assert(checked, "found let statement in drop_rev");
+}
+
+test fn pat_destructures_tuples_structs_variants_written_order_and_ref_peeling() {
+    let src = "struct Pair { pub a: i32, pub b: i32 }\nenum Shape { Dot, Circle(i32), Rect { w: i32, h: i32 } }\nenum EV { V(i32, i32), Z }\n\nfn written_order(p: Pair) -> i32 {\n    return match p {\n        Pair.{ b: 20, a: 10 } => 1,\n        _ => 0,\n    };\n}\n\nfn tuple_order(p: (i32, i32)) -> i32 {\n    return match p {\n        (11, 22) => 1,\n        _ => 0,\n    };\n}\n\nfn variant_order(v: EV) -> i32 {\n    return match v {\n        EV.V(33, 44) => 1,\n        EV.Z => 2,\n        _ => 0,\n    };\n}\n\nfn peel_both(p: &Pair, s: &mut Shape, rr: &&mut Shape) -> i32 {\n    let Pair.{ b, a: (x) } = *p;\n    let ((u,), _) = ((10i32,), 99i32);\n    match s {\n        Shape.Circle(r) => { *r = *r + x + b + u; }\n        Shape.Rect.{ h, w } => { *w = *w + *h; }\n        Shape.Dot => {}\n    }\n    let k = match rr {\n        Shape.Circle(v) => *v,\n        Shape.Rect.{ w, h } => *w * 10 + *h,\n        Shape.Dot => -1,\n    };\n    return k;\n}\n\nfn main() -> i32 {\n    let p = Pair.{ a: 3, b: 4 };\n    let mut s1 = Shape.Circle(5);\n    let mut s2 = Shape.Rect.{ w: 2, h: 6 };\n    let a = written_order(p) + tuple_order((11, 22)) + variant_order(EV.V(33, 44));\n    let b = peel_both(&p, &mut s1, &&mut s2);\n    return a + b;\n}\n";
+    let (_, _, _, txt) = compile_prog(src);
+    let ord_ir = fn_slice(txt.as_slice(), " main.written_order(");
+    debug.assert(in_order(ord_ir, " 20\n", " 10\n"), "record pattern tests fields in written AST order");
+
+    let tup_ir = fn_slice(txt.as_slice(), " main.tuple_order(");
+    debug.assert(in_order(tup_ir, " 11\n", " 22\n"), "tuple pattern tests elements left to right");
+
+    let var_ir = fn_slice(txt.as_slice(), " main.variant_order(");
+    debug.assert(in_order(var_ir, " 33\n", " 44\n"), "positional variant pattern tests fields left to right");
+
+    let peel_ir = fn_slice(txt.as_slice(), " main.peel_both(");
+    debug.assert(test_kit.has(peel_ir, "addr.enum_field") && test_kit.has(peel_ir, "store ()"), "mutable ref peeling writes through enum field pointer");
+
+    let (b, mut lo) = build_env(src);
+    let x = mk_in(&b);
+    let none32 = vec.Vec::<u32>.new();
+    let d_pb = decl_of(&b, "peel_both", decls.DK_FN);
+    let j_pb = lo.inst_job(d_pb, none32.as_slice(), NONE);
+    lo.reset_job(&x, j_pb as usize);
+    let u32_t = lo.t_u32();
+    lo.fresh_fs(none32.as_slice(), u32_t);
+    lo.b_new(none32.as_slice());
+    let d_pair = decl_of(&b, "Pair", decls.DK_STRUCT);
+    let pair_ty = lo.tab.intern(types.TK_ADT, d_pair, 0);
+    let ref_pair = lo.t_ref(false, pair_ty);
+    let mut_ref_pair = lo.t_ref(true, ref_pair);
+    let dv = lo.dummy(&x, mut_ref_pair);
+    lo.place_value(lw.B_VAL, dv, mut_ref_pair, NONE, mut_ref_pair);
+    let pe = lo.values() - 1;
+    let (pok, md) = lo.peel_place(&x, pe, lw.M_MOVE);
+    debug.assert(pok && md == lw.M_REF && lo.e_ty.as_slice()[pe] == pair_ty, "peel_place downgrades M_REF_MUT through immutable reference to M_REF");
+    lo.pop_value();
+}
+
+test fn match_switch_duplicates_consts_wide_ints_and_ranges() {
+    let csrc = "pub const K_ZERO: i32 = 0;\npub const K_NEG: i32 = -5;\npub const K_CH: char = 'z';\n";
+    let src = "import consts;\n\nenum Sw { A(bool), B }\n\nfn sw(x: i32, c: bool) -> i32 {\n    return match x {\n        consts.K_NEG if c => 10,\n        -5 => 999,\n        consts.K_ZERO => 20,\n        1 | 2 => 30,\n        _ => 40,\n    };\n}\n\nfn sw_interleaved(s: Sw) -> i32 {\n    return match s {\n        Sw.A(true) => 10,\n        Sw.B => 20,\n        Sw.A(false) => 30,\n    };\n}\n\nfn sw_wide(x: u64, y: i64) -> i32 {\n    let a = match x {\n        0x8000_0000_0000_0005u64 => 7i32,\n        _ => 0i32,\n    };\n    let b = match y {\n        -9223372036854775808i64 => 3i32,\n        _ => 0i32,\n    };\n    return a + b;\n}\n\nfn rng(c: char, n: i32) -> i32 {\n    let a = match c {\n        'a'..='f' => 1i32,\n        consts.K_CH => 2i32,\n        _ => 3i32,\n    };\n    let b = match n {\n        -10..0 => 100i32,\n        0..=5 => 200i32,\n        _ => 300i32,\n    };\n    let k = match true {\n        false => 0i32,\n        true => 7i32,\n    };\n    let k2 = match 3i32 {\n        3 => 8i32,\n        _ => 0i32,\n    };\n    return a + b + k + k2;\n}\n\nfn main() -> i32 {\n    return sw(-5, true) + sw_interleaved(Sw.A(false)) + sw_wide(0u64, 0i64) + rng('c', -1);\n}\n";
+    let (_, _, _, txt) = compile_prog_mod(src, "consts", csrc);
+    let sw_ir = fn_slice(txt.as_slice(), " main.sw(");
+    debug.assert(test_kit.has(sw_ir, "switch ") && count_str(sw_ir, "-5:b") == 1, "switch deduplicates repeated -5 case");
+    debug.assert(test_kit.has(sw_ir, "(10)") && test_kit.has(sw_ir, "(999)"), "first -5 arm enters guard and falls back to second -5 arm");
+
+    let swi_ir = fn_slice(txt.as_slice(), " main.sw_interleaved(");
+    debug.assert(test_kit.has(swi_ir, "switch ") && test_kit.has(swi_ir, "1:b3()") && test_kit.has(swi_ir, "cbr %3 b8() b5()"), "interleaved switch filters fail target to next matching variant row");
+
+    let wide_ir = fn_slice(txt.as_slice(), " main.sw_wide(");
+    debug.assert(test_kit.has(wide_ir, "switch ") && test_kit.has(wide_ir, "9223372036854775813:b") && test_kit.has(wide_ir, "-9223372036854775808:b"), "64-bit high-bit and MIN integer literals lower to switch cases");
+
+    let rng_ir = fn_slice(txt.as_slice(), " main.rng(");
+    debug.assert(test_kit.has(rng_ir, " = lt ") && test_kit.has(rng_ir, " = le ") && test_kit.has(rng_ir, " = ge "), "exclusive and inclusive range patterns emit ge+lt and ge+le");
+}
+
+test fn match_guards_or_patterns_and_shape_empty() {
+    let src = "struct D { pub n: i32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nstruct Keep { pub k: i32 }\nenum E {\n    P(i32, D),\n    Q(D, i32),\n    Empty,\n}\nenum EKeep {\n    P(Keep, D),\n    Q(D, Keep),\n}\nenum EO { Empty, HasD(D) }\nenum Tok { Plus, Minus, Num(u32), Pair { a: u32, b: u32 }, Eof }\n\nfn pick(e: E, gate: bool) -> i32 {\n    return match e {\n        E.P(x, _) | E.Q(_, x) if gate && x > 5 => x + 100,\n        E.P(x, _) => x + 10,\n        E.Q(_, x) => x + 20,\n        E.Empty => 1,\n    };\n}\n\nfn unguarded_keep(e: EKeep) -> i32 {\n    return match e {\n        EKeep.P(x, _) | EKeep.Q(_, x) => x.k,\n    };\n}\n\nfn unguarded_mixed_or(g: bool) -> i32 {\n    return match (if g then EO.Empty else EO.HasD(D.{ n: 5 })) {\n        EO.Empty | EO.HasD(_) => 9,\n    };\n}\n\nfn linear(t: Tok, c: bool) -> u32 {\n    return match t {\n        Tok.Plus | Tok.Minus if c => 1,\n        Tok.Plus => 2,\n        _ => 0,\n    };\n}\n\nfn slot_or(t: Tok) -> u32 {\n    match t {\n        Tok.Num(n) | Tok.Pair.{ a: _, b: n } => {\n            let r = &n;\n            return *r;\n        }\n        _ => { return 0; }\n    }\n}\n\nfn temp_empty(k: i32, g: bool) -> i32 {\n    let mut out: i32 = 0;\n    match (if k == 0 then Option::<D>.None else Option.Some(D.{ n: k })) {\n        Option.None if g => { out = 5; }\n        Option.None => { out = 7; }\n        Option.Some(d) => { out = d.n; }\n    }\n    return out;\n}\n\nfn temp_drop_impl(g: bool, g2: bool) -> i32 {\n    let mut out: i32 = 0;\n    match (if g then Option.Some(D.{ n: 11 }) else Option.None) {\n        Option.Some(D.{ n }) if g2 => { out = n; }\n        Option.Some(d) => { out = d.n; }\n        Option.None => { out = 0; }\n    }\n    return out;\n}\n\nfn main() -> i32 {\n    let a = pick(E.P(8, D.{ n: 1 }), true);\n    let ak = unguarded_keep(EKeep.P(Keep.{ k: 2 }, D.{ n: 3 }));\n    let am = unguarded_mixed_or(false);\n    let b = linear(Tok.Plus, false) as% i32;\n    let c = slot_or(Tok.Num(4)) as% i32;\n    let d = temp_empty(0, true) + temp_empty(0, false) + temp_empty(6, true) + temp_drop_impl(true, true);\n    return a + ak + am + b + c + d;\n}\n";
+    let (mut b, mut lo, _, txt) = compile_prog(src);
+    let pick_ir = fn_slice(txt.as_slice(), " main.pick(");
+    debug.assert(test_kit.has(pick_ir, "br b3(") && test_kit.has(pick_ir, "):\n  cbr %1 ") && test_kit.has(pick_ir, " 5\n") && test_kit.has(pick_ir, "b4() b5()"), "guarded or-pattern passes SSA param into guard before arm body");
+
+    let keep_ir = fn_slice(txt.as_slice(), " main.unguarded_keep(");
+    debug.assert(test_kit.has(keep_ir, "call () @"), "unguarded moving or-pattern drops ignored D part per alternative");
+
+    let mixed_ir = fn_slice(txt.as_slice(), " main.unguarded_mixed_or(");
+    debug.assert(test_kit.has(mixed_ir, "call () @"), "mixed reads_empty or-pattern merges drop state across alternatives");
+
+    // Exercise `commit_taken` with an explicit `taken` alternative selector on `EKeep`.
+    {
+        lo.adopt(&mut b.sg.cx.tab);
+        let d_uk = decl_of(&b, "unguarded_keep", decls.DK_FN);
+        let it_uk = b.o.ds.item.as_slice()[d_uk as usize] as usize;
+        let lo_uk = b.o.tree.item_node.as_slice()[it_uk] as usize;
+        let hi_uk = b.o.tree.item_node.as_slice()[it_uk + 1] as usize;
+        let mut p0 = NONE;
+        let mut p1 = NONE;
+        for r in lo_uk..hi_uk {
+            if b.o.tree.kind.as_slice()[r] == node_kinds.KIND_ARM_PATTERN {
+                let aks = b.o.tree.kids.row(r);
+                if aks.len() >= 2 {
+                    p0 = (lo_uk + aks[0] as usize) as% u32;
+                    p1 = (lo_uk + aks[1] as usize) as% u32;
+                }
+            }
+        }
+        debug.assert(p0 != NONE && p1 != NONE, "found or-pattern arms in unguarded_keep");
+        let none32 = vec.Vec::<u32>.new();
+        let j_uk = lo.inst_job(d_uk, none32.as_slice(), NONE);
+        let x = mk_in(&b);
+        lo.reset_job(&x, j_uk as usize);
+        lo.has_body = true;
+        lo.setup(&x, lo.g as% u32);
+        let ek_d = decl_of(&b, "EKeep", decls.DK_ENUM);
+        let ek_ty = lo.tab.intern(types.TK_ADT, ek_d, 0);
+        let u32_t = lo.t_u32();
+        lo.fresh_fs(&[ek_ty, u32_t], u32_t);
+        lo.b_new(&[ek_ty, u32_t]);
+        let scrut_v = lw.opnd(model.O_VALUE, lo.f.b.par.as_slice()[0]);
+        let taken_v = lw.opnd(model.O_VALUE, lo.f.b.par.as_slice()[1]);
+        lo.place_value(lw.B_VAL, scrut_v, ek_ty, NONE, ek_ty);
+        let e_idx = lo.values() - 1;
+        lo.push_scope(&x);
+        lo.f.deleted = 1;
+        lo.commit_taken(&x, taken_v, &[p0, p1], e_idx);
+        debug.assert(lo.going() && inst_count(&lo, irt.IR_T_KW_CALL) >= 2, "commit_taken switches on taken and emits drops for each alternative");
+        lo.pop_value();
+        lo.adopt(&mut b.sg.cx.tab);
+    }
+
+    // Drive `match_frame` (`F_MATCH`) directly on a guarded droppable or-pattern (`EKeep.P(x, _) | EKeep.Q(_, x) if g => x.k`)
+    // so `run_match_arms` allocates the `taken` block parameter and `enter_match_arm_body` switches on it after `cbr`.
+    {
+        let gk_src = "struct D { pub n: i32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nstruct Keep { pub k: i32 }\nenum EKeep {\n    P(Keep, D),\n    Q(D, Keep),\n}\nfn guarded_keep(e: EKeep, g: bool) -> i32 {\n    return match e {\n        EKeep.P(x, _) | EKeep.Q(_, x) if g => x.k,\n        _ => 0,\n    };\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+        let (gb, mut glo) = build_env(gk_src);
+        let none32 = vec.Vec::<u32>.new();
+        let d_gk = decl_of(&gb, "guarded_keep", decls.DK_FN);
+        let j_gk = glo.inst_job(d_gk, none32.as_slice(), NONE);
+        let gx = mk_in(&gb);
+        glo.reset_job(&gx, j_gk as usize);
+        glo.has_body = true;
+        glo.setup(&gx, glo.g as% u32);
+        let args = mem.replace(&mut glo.args, vec.Vec::<u32>.new());
+        let ret = glo.inst_sig(&gx, d_gk, args.as_slice());
+        glo.args = args;
+        let sig = mem.replace(&mut glo.sig, vec.Vec::<u32>.new());
+        glo.fresh_fs(sig.as_slice(), ret);
+        glo.b_new(sig.as_slice());
+        glo.sig = sig;
+        glo.make_slots(&gx, NONE);
+        glo.make_flags(&gx, NONE);
+        glo.push_scope(&gx);
+        let ps = consteval.child(gx.tree, glo.base, glo.g, node_kinds.KIND_PARAMS);
+        glo.bind_params(&gx, ps);
+        let mut m_node = NONE;
+        for r in glo.lo..glo.g + 1 {
+            if gx.tree.kind.as_slice()[r] == node_kinds.KIND_MATCH_EXPR {
+                m_node = r as% u32;
+                break;
+            }
+        }
+        debug.assert(m_node != NONE, "found match node in guarded_keep");
+        let mut gm = model.Module.new();
+        glo.push_match(m_node, true);
+        glo.run(&gx, &mut gm);
+        debug.assert(glo.going() && glo.state == lw.S_OK && glo.values() == 1, "guarded_keep match lowers cleanly");
+        let mut sw_n: usize = 0;
+        let mut sw2: usize = NONE as usize;
+        let mut first_cbr: usize = NONE as usize;
+        for bi in 0..glo.f.b.b_term.len() {
+            let tm = glo.f.b.b_term.as_slice()[bi];
+            if tm == model.TM_CBR && first_cbr == (NONE as usize) { first_cbr = bi; }
+            if tm == model.TM_SWITCH {
+                sw_n = sw_n + 1;
+                if sw_n == 2 { sw2 = bi; }
+            }
+        }
+        debug.assert(sw_n == 2 && first_cbr != (NONE as usize) && first_cbr < sw2 && inst_count(&glo, irt.IR_T_KW_CALL) >= 2, "guarded moving or-pattern commits taken switch after guard cbr");
+        glo.pop_value();
+    }
+
+    let lin_ir = fn_slice(txt.as_slice(), " main.linear(");
+    debug.assert(!test_kit.has(lin_ir, "switch "), "guarded multi-value arm followed by specific value arm disables switch");
+
+    let slot_ir = fn_slice(txt.as_slice(), " main.slot_or(");
+    debug.assert(test_kit.has(slot_ir, "switch ") && test_kit.has(slot_ir, " = slot "), "slot-allocated or-pattern local stores in each alternative");
+
+    let te_ir = fn_slice(txt.as_slice(), " main.temp_empty(");
+    debug.assert(in_order(te_ir, "b1():\n  br b2()\nb2():\n  cbr %1 b3() b4()\nb3():\n  store () ", "br b8(5)") && in_order(te_ir, "b5():\n  store () ", "br b8(7)"), "Option.None arm clears temporary scrutinee drop flag in bb after guard cbr via shape_empty");
+
+    let tdi_ir = fn_slice(txt.as_slice(), " main.temp_drop_impl(");
+    debug.assert(test_kit.has(tdi_ir, "b3():\n  br b8(%7)") && count_str(tdi_ir, "store () ") == 7, "Drop impl struct matched by Copy field does not clear temporary drop flag");
+
+    // Drive `F_MATCH` directly on `unguarded_mixed_or` before `end_temps` so `lo.st(temp_l)`
+    // directly observes `merge_states` (`EO.Empty` cleared it to GONE, `EO.HasD(_)` keeps FULL).
+    {
+        let mo_src = "struct D { pub n: i32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nenum EO { Empty, HasD(D) }\nfn unguarded_mixed_or(g: bool) -> i32 {\n    return match (if g then EO.Empty else EO.HasD(D.{ n: 5 })) {\n        EO.Empty | EO.HasD(_) => 9,\n    };\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+        let (mb, mut mlo) = build_env(mo_src);
+        let none32 = vec.Vec::<u32>.new();
+        let d_mo = decl_of(&mb, "unguarded_mixed_or", decls.DK_FN);
+        let j_mo = mlo.inst_job(d_mo, none32.as_slice(), NONE);
+        let mx = mk_in(&mb);
+        mlo.reset_job(&mx, j_mo as usize);
+        mlo.has_body = true;
+        mlo.setup(&mx, mlo.g as% u32);
+        let args = mem.replace(&mut mlo.args, vec.Vec::<u32>.new());
+        let ret = mlo.inst_sig(&mx, d_mo, args.as_slice());
+        mlo.args = args;
+        let sig = mem.replace(&mut mlo.sig, vec.Vec::<u32>.new());
+        mlo.fresh_fs(sig.as_slice(), ret);
+        mlo.b_new(sig.as_slice());
+        mlo.sig = sig;
+        mlo.make_slots(&mx, NONE);
+        mlo.make_flags(&mx, NONE);
+        mlo.push_scope(&mx);
+        let ps = consteval.child(mx.tree, mlo.base, mlo.g, node_kinds.KIND_PARAMS);
+        mlo.bind_params(&mx, ps);
+        let mut m_node = NONE;
+        for r in mlo.lo..mlo.g + 1 {
+            if mx.tree.kind.as_slice()[r] == node_kinds.KIND_MATCH_EXPR {
+                m_node = r as% u32;
+                break;
+            }
+        }
+        debug.assert(m_node != NONE, "found match in unguarded_mixed_or");
+        let stmt_node = mx.st.of.as_slice()[m_node as usize];
+        mlo.f.cur = stmt_node;
+        mlo.begin_temps(&mx, stmt_node);
+        let mut mm = model.Module.new();
+        mlo.push_match(m_node, true);
+        mlo.run(&mx, &mut mm);
+        debug.assert(mlo.going() && mlo.state == lw.S_OK && mlo.f.temps.len() == 1 && mlo.values() == 1, "unguarded_mixed_or match lowers cleanly with one scrutinee temp");
+        let temp_l = mlo.f.temps.as_slice()[0];
+        debug.assert(mlo.st(temp_l) == lw.FULL, "merge_states keeps scrutinee temp FULL when second or-alternative does not clear it");
+        mlo.pop_value();
+    }
+}
+
+test fn for_loops_ranges_seqs_vec_h_rest_and_iterators() {
+    let src = "import std.vec;\n\nstruct D { pub v: i32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\n\nstruct Counter { pub cur: i32, pub hi: i32 }\nimpl Counter {\n    pub fn next(&mut self) -> Option<i32> {\n        if self.cur >= self.hi { return Option.None; }\n        let v = self.cur;\n        self.cur = self.cur + 1;\n        return Option.Some(v);\n    }\n}\n\nstruct OwnedIter { pub cur: i32, pub hi: i32, pub tag: D }\nimpl OwnedIter {\n    pub fn next(&mut self) -> Option<i32> {\n        if self.cur >= self.hi { return Option.None; }\n        let v = self.cur;\n        self.cur = self.cur + 1;\n        return Option.Some(v);\n    }\n}\n\nstruct DIter { pub cur: i32, pub hi: i32 }\nimpl DIter {\n    pub fn next(&mut self) -> Option<D> {\n        if self.cur >= self.hi { return Option.None; }\n        let v = self.cur;\n        self.cur = self.cur + 1;\n        return Option.Some(D.{ v: v });\n    }\n}\n\npub fn sum_seqs(xs: &mut [i32], v: &vec.Vec<i32>, vm: &mut vec.Vec<i32>) -> i32 {\n    for x in xs {\n        *x = *x + 1;\n    }\n    for x in vm {\n        *x = *x + 2;\n    }\n    let arr = [2i32, 4i32, 6i32];\n    let mut total: i32 = 0;\n    for a in &arr {\n        total = total + *a;\n    }\n    for y in v {\n        total = total + *y;\n    }\n    for n in [1i32, 2i32, 3i32] {\n        total = total + n;\n    }\n    return total;\n}\n\nfn sum_ranges() -> i32 {\n    let mut s: i32 = 0;\n    for i in 1i32..5i32 {\n        if i == 2 { continue; }\n        s = s + i;\n    }\n    let r = 10i32..=12i32;\n    for j in r {\n        s = s + j;\n    }\n    return s;\n}\n\nfn drop_array_early(stop: i32) -> i32 {\n    let mut acc: i32 = 0;\n    for d in [D.{ v: 10 }, D.{ v: 20 }, D.{ v: 30 }] {\n        acc = acc + d.v;\n        if d.v == stop { break; }\n    }\n    return acc;\n}\n\nfn iter_both() -> i32 {\n    let mut c = Counter.{ cur: 0, hi: 4 };\n    let mut s: i32 = 0;\n    for x in &mut c {\n        s = s + x;\n        if x == 1 { break; }\n    }\n    for y in (OwnedIter.{ cur: 1, hi: 4, tag: D.{ v: 9 } }) {\n        s = s + y;\n        if y == 2 { break; }\n    }\n    return s;\n}\n\nfn iter_drop_elem() -> i32 {\n    let mut n: i32 = 0;\n    for _ in (DIter.{ cur: 0, hi: 2 }) {\n        n = n + 1;\n    }\n    return n;\n}\n\nfn main() -> i32 {\n    return sum_ranges() + drop_array_early(20) + iter_both() + iter_drop_elem();\n}\n";
+    let (_, _, _, txt) = compile_prog(src);
+    let rng_ir = fn_slice(txt.as_slice(), " main.sum_ranges(");
+    debug.assert(test_kit.has(rng_ir, " = lt ") && test_kit.has(rng_ir, " = le ") && test_kit.has(rng_ir, " = get "), "exclusive and inclusive value ranges lower cleanly");
+
+    let seq_ir = fn_slice(txt.as_slice(), " main.sum_seqs(");
+    debug.assert(count_str(seq_ir, "slice.len ") >= 3 && count_str(seq_ir, "slice.make ") >= 2, "slice and Vec sequence loops read slice.len once in header");
+
+    let arr_ir = fn_slice(txt.as_slice(), " main.drop_array_early(");
+    let p_aw = find_at(arr_ir, "add.wrap ", 0);
+    let p_st = find_at(arr_ir, "store () ", p_aw);
+    let p_cb = find_at(arr_ir, "check.bounds ", p_aw);
+    debug.assert(count_str(arr_ir, "add.wrap ") == 3 && p_st < p_cb && p_cb < find_at(arr_ir, " = add ", 0), "FK_ARRAY stores i + 1 into H_REST taken slot before element access and body");
+
+    let it_ir = fn_slice(txt.as_slice(), " main.iter_both(");
+    debug.assert(count_str(it_ir, "enum.tag ") >= 2 && count_str(it_ir, "enum.get ") >= 2, "FK_ITER and FK_ITER_MUT test Option tag and extract payload");
+
+    let ide_ir = fn_slice(txt.as_slice(), " main.iter_drop_elem(");
+    debug.assert(test_kit.has(ide_ir, "call () @"), "iterator yielding Drop element owns and drops ignored element per iteration");
+}
+
+fn init_fn_body(x: &lw.In, lo: &mut lw.Lower, d: u32, j: u32) {
+    lo.reset_job(x, j as usize);
+    lo.has_body = true;
+    lo.setup(x, lo.g as% u32);
+    let args = mem.replace(&mut lo.args, vec.Vec::<u32>.new());
+    let ret = lo.inst_sig(x, d, args.as_slice());
+    lo.args = args;
+    let sig = mem.replace(&mut lo.sig, vec.Vec::<u32>.new());
+    lo.fresh_fs(sig.as_slice(), ret);
+    lo.b_new(sig.as_slice());
+    lo.sig = sig;
+    lo.make_slots(x, NONE);
+    lo.make_flags(x, NONE);
+}
+
+test fn chunk_loops_headers_tails_write_backs_and_rejects() {
+    let src = "import std.vec;\n\npub fn chunk_exact(xs: &[i32]) {\n    for _v: i32x4 in xs {\n    } tail exact;\n}\n\npub fn chunk_scalar(xs: &[i32]) -> i32 {\n    let mut s: i32 = 0;\n    for _v: i32x4 in xs {\n    } tail scalar (x) {\n        s = s + x;\n    }\n    return s;\n}\n\npub fn chunk_mut_masked(xs: &mut [i32]) {\n    for _v: &mut i32x4 in xs {\n    } tail masked (tv, tm) {\n        let _ = tv;\n        let _ = tm;\n    }\n}\n\npub fn chunk_arr_vec(v: &vec.Vec<i32>) {\n    for _a: i32x4 in [1i32, 2, 3, 4, 5, 6, 7, 8] {\n    }\n    for _b: &i32x4 in v {\n    } tail exact;\n}\n\nfn main() {}\n";
+    let (mut b, mut lo) = build_env(src);
+    let mut m = model.Module.new();
+    let done = lw.lower(&mut lo, &mut m, &b.sg, &b.o.ds, &b.o.fl, &b.o.md, &b.o.nm, &b.o.set, &b.o.toks, &b.o.cut, &b.o.tree, &b.tc, &b.st, &b.cp, &b.mr, &b.kn, true, 0, b.base);
+    debug.assert(done && lo.run_why == 0 && lo.jobs.len() >= 4, "chunk loop module run finishes cleanly");
+    for j in 0..lo.jobs.len() {
+        debug.assert(lo.jobs.done.as_slice()[j] == lw_job_st.D_LOWERED, "every chunk loop job lowers cleanly");
+    }
+
+    // Drive `chunk_scalar` through `PH_SRC`, then exercise `enter_chunk` + `PH_MAIN_BODY` ->
+    // `PH_SCALAR_BODY` on the real scalar tail AST (`tail scalar (x) { s = s + x; }`).
+    let none32 = vec.Vec::<u32>.new();
+    let none64 = vec.Vec::<u64>.new();
+    let d_sc = decl_of(&b, "chunk_scalar", decls.DK_FN);
+    let j_sc = lo.inst_job(d_sc, none32.as_slice(), NONE);
+    {
+        let x = mk_in(&b);
+        lo.reset_job(&x, j_sc as usize);
+        lo.frame(lw.F_BODY, lo.g as% u32);
+        lo.run(&x, &mut m);
+        debug.assert(lo.state == lw.S_OK && lo.frames() == 0, "chunk_scalar lowers cleanly through vec.load");
+        debug.assert(inst_count(&lo, irt.IR_T_SLICE_DOT_LEN) == 1 && inst_count(&lo, irt.IR_T_SUB_DOT_SAT) == 1, "chunk header emits slice.len and sub.sat (lanes - 1)");
+        let (sat_ok, sat_hi, sat_lo) = lo.kval(inst_arg(&lo, irt.IR_T_SUB_DOT_SAT, 1));
+        debug.assert(sat_ok && sat_hi == 0 && sat_lo == 3, "chunk header sub.sat uses lanes - 1");
+        debug.assert(inst_count(&lo, irt.IR_T_VEC_DOT_LOAD) == 1, "chunk_scalar emits vec.load");
+        debug.assert(lo.s_loop.c_tk.len() == 0, "free_chunk_loop cleans active state on finish");
+
+        while lo.frames() > 0 { lo.pop_frame(); }
+        let nv = lo.values();
+        if nv > 0 { lo.pop_values(nv); }
+        lo.state = lw.S_OK;
+    }
+
+    // Exercise `enter_chunk` + `PH_MAIN_BODY` on `chunk_scalar` and `chunk_exact`.
+    {
+        let x = mk_in(&b);
+        init_fn_body(&x, &mut lo, d_sc, j_sc);
+        let b0 = lo.create_block();
+        lo.switch_to(b0);
+        let s_for = find_chunk_stmt(&b, &lo);
+        debug.assert(s_for != NONE, "located chunk for statement");
+        lo.enter_chunk(&x, s_for);
+        debug.assert(lo.s_loop.c_tk.len() == 1 && lo.s_loop.c_tk.as_slice()[0] == lw_loop_st.TK_SCALAR && lo.s_loop.c_lanes.as_slice()[0] == 4, "enter_chunk records TK_SCALAR and 4 lanes");
+        lo.pop_frame();
+        let us = lo.t_usize();
+        let s_op = lw.opnd(model.O_VALUE, lo.f.b.par.as_slice()[0]);
+        let n_op = lo.op1(irt.IR_T_SLICE_DOT_LEN, us, s_op);
+        let head = lo.join(&x, s_for, &[us]);
+        let bb = lo.create_block();
+        let ta = lo.join(&x, s_for, &[us]);
+        let tb = lo.create_block();
+        let exit = lo.join(&x, s_for, none32.as_slice());
+        let z = lo.int(0);
+        lo.br_join(&x, head, &[z]);
+        lo.enter(&x, head);
+        let i_op = lw.opnd(model.O_VALUE, lo.f.jv.as_slice()[lo.f.j_pre_lo.as_slice()[head as usize] as usize]);
+        lo.edge(&x, ta, &[i_op]);
+        let eargs = mem.replace(&mut lo.eargs, vec.Vec::<u64>.new());
+        let hb = lo.f.j_blk.as_slice()[ta as usize];
+        let bt = lo.t_bool();
+        let cond = lo.op2(irt.IR_T_KW_LT, bt, i_op, n_op);
+        lo.cbr(cond, bb, none64.as_slice(), hb, eargs.as_slice());
+        lo.eargs = eargs;
+        lo.switch_to(bb);
+        let _ = lo.f.push_loop(head, exit, lw_fn_st.LP_COUNT, i_op, us, lw.NO, 4);
+        lo.push_scope(&x);
+        lo.s_loop.c_s.as_mut_slice()[0] = s_op;
+        lo.s_loop.c_n.as_mut_slice()[0] = n_op;
+        lo.s_loop.c_i.as_mut_slice()[0] = i_op;
+        lo.s_loop.c_head.as_mut_slice()[0] = head;
+        lo.s_loop.c_exit.as_mut_slice()[0] = exit;
+        lo.s_loop.c_ta.as_mut_slice()[0] = ta;
+        lo.s_loop.c_tb.as_mut_slice()[0] = tb;
+        let top = lo.frames() - 1;
+        lo.phase(top, 1);
+        lo.run(&x, &mut m);
+        debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.s_loop.c_tk.len() == 0, "scalar tail body and finish complete cleanly");
+        debug.assert(inst_count(&lo, irt.IR_T_ADDR_DOT_ELEM) >= 1 && inst_count(&lo, irt.IR_T_KW_LOAD) >= 1, "scalar tail loads remaining elements");
+    }
+
+    // Exercise `TK_EXACT` `PH_MAIN_BODY` (`sub.wrap` + `check.bounds`).
+    let d_ex = decl_of(&b, "chunk_exact", decls.DK_FN);
+    let j_ex = lo.inst_job(d_ex, none32.as_slice(), NONE);
+    {
+        let x = mk_in(&b);
+        init_fn_body(&x, &mut lo, d_ex, j_ex);
+        let b0 = lo.create_block();
+        lo.switch_to(b0);
+        let s_for = find_chunk_stmt(&b, &lo);
+        lo.enter_chunk(&x, s_for);
+        debug.assert(lo.s_loop.c_tk.as_slice()[0] == lw_loop_st.TK_EXACT, "enter_chunk records TK_EXACT");
+        lo.pop_frame();
+        let us = lo.t_usize();
+        let s_op = lw.opnd(model.O_VALUE, lo.f.b.par.as_slice()[0]);
+        let n_op = lo.op1(irt.IR_T_SLICE_DOT_LEN, us, s_op);
+        let head = lo.join(&x, s_for, &[us]);
+        let bb = lo.create_block();
+        let ta = lo.create_block();
+        let exit = lo.join(&x, s_for, none32.as_slice());
+        let z = lo.int(0);
+        lo.br_join(&x, head, &[z]);
+        lo.enter(&x, head);
+        let i_op = lw.opnd(model.O_VALUE, lo.f.jv.as_slice()[lo.f.j_pre_lo.as_slice()[head as usize] as usize]);
+        let ev_lo = lo.s_loop.env_vals.len() as% u32;
+        let es_lo = lo.s_loop.env_st.len() as% u32;
+        let (ev_n, es_n) = lo.f.save_env(&mut lo.s_loop.env_vals, &mut lo.s_loop.env_st);
+        let bt = lo.t_bool();
+        let cond = lo.op2(irt.IR_T_KW_LT, bt, i_op, n_op);
+        lo.cbr(cond, bb, none64.as_slice(), ta, none64.as_slice());
+        lo.switch_to(bb);
+        let _ = lo.f.push_loop(head, exit, lw_fn_st.LP_COUNT, i_op, us, lw.NO, 4);
+        lo.push_scope(&x);
+        lo.s_loop.c_s.as_mut_slice()[0] = s_op;
+        lo.s_loop.c_n.as_mut_slice()[0] = n_op;
+        lo.s_loop.c_i.as_mut_slice()[0] = i_op;
+        lo.s_loop.c_head.as_mut_slice()[0] = head;
+        lo.s_loop.c_exit.as_mut_slice()[0] = exit;
+        lo.s_loop.c_ta.as_mut_slice()[0] = ta;
+        lo.s_loop.c_ev_lo.as_mut_slice()[0] = ev_lo;
+        lo.s_loop.c_ev_n.as_mut_slice()[0] = ev_n as% u32;
+        lo.s_loop.c_es_lo.as_mut_slice()[0] = es_lo;
+        lo.s_loop.c_es_n.as_mut_slice()[0] = es_n as% u32;
+        let top = lo.frames() - 1;
+        lo.phase(top, 1);
+        lo.run(&x, &mut m);
+        debug.assert(lo.state == lw.S_OK && inst_count(&lo, irt.IR_T_CHECK_DOT_BOUNDS) == 1, "exact tail emits check.bounds (len - i) 1");
+        let r_val = inst_res(&lo, irt.IR_T_SUB_DOT_WRAP);
+        let (cb_ok, cb_hi, cb_lo) = lo.kval(inst_arg(&lo, irt.IR_T_CHECK_DOT_BOUNDS, 1));
+        debug.assert(r_val != lw.NO && inst_arg(&lo, irt.IR_T_CHECK_DOT_BOUNDS, 0) == r_val && cb_ok && cb_hi == 0 && cb_lo == 1, "exact tail check.bounds receives (len - i) and 1");
+    }
+
+    // Exercise `TK_MASKED` `PH_MAIN_BODY -> mask.first_n` with `i64x2` (64-bit lane width != 32).
+    {
+        let m_src = "pub fn chunk_masked_i64(xs: &[i64]) {\n    for _v: i64x2 in xs {\n    } tail masked (tv, tm) {\n        let _ = tv;\n        let _ = tm;\n    }\n}\nfn main() {}\n";
+        let (mb_env, mut mlo) = build_env(m_src);
+        let mx = mk_in(&mb_env);
+        let mut mm = model.Module.new();
+        let d_mk = decl_of(&mb_env, "chunk_masked_i64", decls.DK_FN);
+        let j_mk = mlo.inst_job(d_mk, none32.as_slice(), NONE);
+        init_fn_body(&mx, &mut mlo, d_mk, j_mk);
+        let mb0 = mlo.create_block();
+        mlo.switch_to(mb0);
+        let ms_for = find_chunk_stmt(&mb_env, &mlo);
+        mlo.enter_chunk(&mx, ms_for);
+        debug.assert(mlo.s_loop.c_tk.as_slice()[0] == lw_loop_st.TK_MASKED && mlo.s_loop.c_lanes.as_slice()[0] == 2, "enter_chunk records TK_MASKED and 2 lanes");
+        mlo.pop_frame();
+        let us = mlo.t_usize();
+        let s_op = lw.opnd(model.O_VALUE, mlo.f.b.par.as_slice()[0]);
+        let n_op = mlo.op1(irt.IR_T_SLICE_DOT_LEN, us, s_op);
+        let head = mlo.join(&mx, ms_for, &[us]);
+        let bb = mlo.create_block();
+        let ta = mlo.create_block();
+        let tb = mlo.create_block();
+        let exit = mlo.join(&mx, ms_for, none32.as_slice());
+        let z = mlo.int(0);
+        mlo.br_join(&mx, head, &[z]);
+        mlo.enter(&mx, head);
+        let i_op = lw.opnd(model.O_VALUE, mlo.f.jv.as_slice()[mlo.f.j_pre_lo.as_slice()[head as usize] as usize]);
+        let ev_lo = mlo.s_loop.env_vals.len() as% u32;
+        let es_lo = mlo.s_loop.env_st.len() as% u32;
+        let (ev_n, es_n) = mlo.f.save_env(&mut mlo.s_loop.env_vals, &mut mlo.s_loop.env_st);
+        let bt = mlo.t_bool();
+        let cond = mlo.op2(irt.IR_T_KW_LT, bt, i_op, n_op);
+        mlo.cbr(cond, bb, none64.as_slice(), ta, none64.as_slice());
+        mlo.switch_to(bb);
+        let _ = mlo.f.push_loop(head, exit, lw_fn_st.LP_COUNT, i_op, us, lw.NO, 2);
+        mlo.push_scope(&mx);
+        mlo.s_loop.c_s.as_mut_slice()[0] = s_op;
+        mlo.s_loop.c_n.as_mut_slice()[0] = n_op;
+        mlo.s_loop.c_i.as_mut_slice()[0] = i_op;
+        mlo.s_loop.c_head.as_mut_slice()[0] = head;
+        mlo.s_loop.c_exit.as_mut_slice()[0] = exit;
+        mlo.s_loop.c_ta.as_mut_slice()[0] = ta;
+        mlo.s_loop.c_tb.as_mut_slice()[0] = tb;
+        mlo.s_loop.c_ev_lo.as_mut_slice()[0] = ev_lo;
+        mlo.s_loop.c_ev_n.as_mut_slice()[0] = ev_n as% u32;
+        mlo.s_loop.c_es_lo.as_mut_slice()[0] = es_lo;
+        mlo.s_loop.c_es_n.as_mut_slice()[0] = es_n as% u32;
+        let tab_before = mlo.tab.len();
+        let mtop = mlo.frames() - 1;
+        mlo.phase(mtop, 1);
+        mlo.run(&mx, &mut mm);
+        debug.assert(mlo.state == lw.S_OK && mlo.frames() == 0, "TK_MASKED PH_MAIN_BODY lowers mask.first_n and completes");
+        debug.assert(mlo.tab.len() == tab_before, "TK_MASKED uses lane bitwidth w=64 rather than interning w=32");
+    }
+
+    // Verify `push_chunk_item` registers unmasked and masked `&mut` write-backs, and `array_slice`
+    // plus unknown frame ops behave cleanly.
+    {
+        let x = mk_in(&b);
+        lo.state = lw.S_OK;
+        let i32_t = lo.tab.key(types.TK_INT, 1, types.W_32);
+        let vt = lo.tab.key(types.TK_VECTOR, i32_t, 4);
+        let ref_vt = lo.t_ref(false, vt);
+        let mut_vt = lo.t_ref(true, vt);
+        lo.fresh_fs(none32.as_slice(), i32_t);
+        lo.b_new(none32.as_slice());
+        lo.push_scope(&x);
+        let s_op = lo.int(0);
+        let i_op = lo.int(0);
+        let m_op = lo.int(1);
+        let dummy_vec = lo.dummy(&x, vt);
+        lo.push_chunk_item(dummy_vec, vt, vt, false, s_op, i_op, lw.NO, 0);
+        lo.pop_value();
+        lo.push_chunk_item(dummy_vec, vt, ref_vt, true, s_op, i_op, lw.NO, 0);
+        lo.pop_value();
+        debug.assert(lo.f.wb_slot.len() == 0, "by-value and shared-ref chunk items register no write-back");
+        lo.push_chunk_item(dummy_vec, vt, mut_vt, true, s_op, i_op, lw.NO, 0);
+        lo.pop_value();
+        lo.push_chunk_item(dummy_vec, vt, mut_vt, true, s_op, i_op, m_op, 0);
+        lo.pop_value();
+        debug.assert(lo.f.wb_slot.len() == 2 && lo.f.wb_mask.as_slice()[0] == lw.NO && lo.f.wb_mask.as_slice()[1] == m_op, "&mut chunk items register unmasked and masked write-backs");
+
+        let slot = lo.new_slot(i32_t);
+        let sl = lo.array_slice(&x, slot, false, i32_t, 4);
+        debug.assert(sl != lw.NO && lo.state == lw.S_OK, "array_slice builds slice ref");
+
+        lo.pat_frame(&x, &mut m, 0, 95);
+        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "unknown pat_frame op rejects");
+        lo.state = lw.S_OK;
+        lo.match_frame(&x, &mut m, 0, lw_pat_st.FM_MATCH);
+        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "unknown match_frame op rejects");
+        lo.state = lw.S_OK;
+        lo.loop_frame(&x, &mut m, 0, 127);
+        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "unknown loop_frame op rejects");
+    }
+    lo.adopt(&mut b.sg.cx.tab);
+}
+
+test fn pat_cv_fail_const_and_invalid_chunk_loops_refuse_cleanly() {
+    let csrc = "pub const BAD: i32 = 1 << 32;\n";
+    let src = "import consts;\n\nfn bad_const_pat(x: i32) -> i32 {\n    return match x {\n        consts.BAD if x > 0 => 1,\n        _ => 2,\n    };\n}\n\nfn main() -> i32 {\n    return bad_const_pat(1);\n}\n";
+    let (b, mut lo) = build_env_mod(src, "consts", csrc);
+    let mut m = model.Module.new();
+    let done = lw.lower(&mut lo, &mut m, &b.sg, &b.o.ds, &b.o.fl, &b.o.md, &b.o.nm, &b.o.set, &b.o.toks, &b.o.cut, &b.o.tree, &b.tc, &b.st, &b.cp, &b.mr, &b.kn, true, 0, b.base);
+    debug.assert(done, "CV_FAIL const pattern refuses without internal error");
+    let d_bad = decl_of(&b, "bad_const_pat", decls.DK_FN);
+    let mut saw_not_checked = false;
+    for j in 0..lo.jobs.len() {
+        if lo.jobs.decl.as_slice()[j] == d_bad {
+            debug.assert(lo.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED && lo.jobs.why.as_slice()[j] == lw.U_NOT_CHECKED, "CV_FAIL const pattern refuses with U_NOT_CHECKED");
+            saw_not_checked = true;
+        }
+    }
+    debug.assert(saw_not_checked, "found bad_const_pat job");
+
+    let c_err_src = "pub fn bad_mut_chunk(xs: &[f32]) {\n    for _v: &mut f32x4 in xs {\n    } tail exact;\n}\n\npub fn bad_arr_mut_chunk() {\n    for _v: &mut f32x4 in [1.0f32, 2.0f32, 3.0f32, 4.0f32] {\n    } tail exact;\n}\n\npub fn bad_no_tail(xs: &[f32]) {\n    for _v: f32x4 in xs {\n    }\n}\n\npub fn bad_lane_mismatch(xs: &[i32]) {\n    for _v: f32x4 in xs {\n    } tail exact;\n}\n\nfn main() {}\n";
+    let (cb, mut clo) = build_env(c_err_src);
+    let mut cm = model.Module.new();
+    let cdone = lw.lower(&mut clo, &mut cm, &cb.sg, &cb.o.ds, &cb.o.fl, &cb.o.md, &cb.o.nm, &cb.o.set, &cb.o.toks, &cb.o.cut, &cb.o.tree, &cb.tc, &cb.st, &cb.cp, &cb.mr, &cb.kn, true, 0, cb.base);
+    debug.assert(cdone, "invalid chunk loops refuse cleanly without internal error");
+    let bad_names = ["bad_mut_chunk", "bad_arr_mut_chunk", "bad_no_tail", "bad_lane_mismatch"];
+    for ni in 0..bad_names.len() {
+        let d = decl_of(&cb, bad_names[ni], decls.DK_FN);
+        let mut found = false;
+        for j in 0..clo.jobs.len() {
+            if clo.jobs.decl.as_slice()[j] == d {
+                debug.assert(clo.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED && clo.jobs.why.as_slice()[j] == lw.U_ERROR, "invalid chunk loop refuses with U_ERROR");
+                let wlo = clo.jobs.what_lo.as_slice()[j] as usize;
+                let wn = clo.jobs.what_n.as_slice()[j] as usize;
+                debug.assert(clo.jobs.what.as_slice()[wlo..wlo + wn].eq(mem.str_bytes("chunk")), "invalid chunk loop refusal detail is chunk");
+                found = true;
+            }
+        }
+        debug.assert(found, "found invalid chunk loop job");
+    }
+}

@@ -1,37 +1,320 @@
-// The closures and threads of lowering (`lw`): a closure literal's or `spawn` body lowered
-// as fn k of the job inside its fn (`push_fs`, the body, `end_fn`, `pop_fs`), its
-// environment of captured locals' addresses, the fn value; `scope` statements with their
-// thread-list handle. Not written yet: every fn here answers `stub`.
+// Closures, `scope` thread handles, `spawn` bodies, and tail calls of lowering (`lw`).
+import captures;
+import consteval;
+import generated.node_kinds;
 import lw;
+import lw_closure_st;
+import ir.generated.ir_text_terminals as irt;
 import ir.model;
+import ir.types;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
 impl lw.Lower {
-    // The frames of this file: `F_CLOSURE` and the ops 129 to 159.
+    // Handles `F_CLOSURE`, `FC_SCOPE`, and `FC_SPAWN`.
     pub fn closure_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        self.stub(lw.U_CLOSURE, "closure_frame");
+        if op == lw.F_CLOSURE {
+            self.run_closure(x, m, top);
+        } else if op == lw_closure_st.FC_SCOPE {
+            self.run_scope(x, top);
+        } else if op == lw_closure_st.FC_SPAWN {
+            self.run_spawn(x, top);
+        } else {
+            self.unsupported(lw.U_FORM, "closure");
+        }
+    }
+
+    fn run_closure(&mut self, x: &lw.In, m: &mut model.Module, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let k = self.f_a.as_slice()[top];
+        let fn_ty = self.f_b.as_slice()[top];
+        let row = self.cl_lo + k;
+        if self.f_ph.as_slice()[top] == 0 {
+            if row >= self.cl_hi || (row as usize) >= x.cp.node.len() || !x.cp.known.as_slice()[row as usize] {
+                self.unsupported(lw.U_CLOSURE, "closure");
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            let tok = x.cp.tok.as_slice()[row as usize];
+            if fn_ty == NONE || fn_ty == types.ERR || (fn_ty as usize) >= self.tab.len() || self.tab.tag_of(fn_ty) != types.TK_FN {
+                self.internal(tok, "closure type");
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            let np = self.tab.a_of(fn_ty) as usize;
+            let xs = self.tab.x(fn_ty);
+            let ret = xs[np];
+            let mut all = vec.Vec::<u32>.with_capacity(np + 1);
+            all.extend_from_slice(&xs[0..np]);
+            let has_env = self.env_type(x, k);
+            if !self.going() {
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            if has_env { all.push(self.s_closure.env_ptr); }
+            self.push_fs(all.as_slice(), ret);
+            self.f.k = k;
+            self.f.cl_row = row;
+            self.f.mir_body = self.mir_body;
+            self.b_new(all.as_slice());
+            if !self.going() {
+                self.abort_closure(top);
+                return;
+            }
+            if has_env && np < self.f.b.par.len() {
+                let ep = lw.opnd(model.O_VALUE, self.f.b.par.as_slice()[np]);
+                let mut locs = vec.Vec::<u32>.new();
+                let mut refs = vec.Vec::<u32>.new();
+                locs.extend_from_slice(self.s_closure.env_loc.as_slice());
+                refs.extend_from_slice(self.s_closure.env_ref.as_slice());
+                for i in 0..locs.len() {
+                    let l = locs.as_slice()[i];
+                    let rt = refs.as_slice()[i];
+                    let fp = self.t_ref(true, rt);
+                    let ix = self.int(i as u64);
+                    let a = self.op2(irt.IR_T_ADDR_DOT_FIELD, fp, ep, ix);
+                    let p = self.op1(irt.IR_T_KW_LOAD, rt, a);
+                    self.f.slot.as_mut_slice()[l as usize] = p;
+                    self.f.captures.push(l);
+                    if self.tab.a_of(rt) == 0 { self.f.shared.push(l); }
+                }
+            }
+            self.make_slots(x, row);
+            if !self.going() {
+                self.abort_closure(top);
+                return;
+            }
+            self.make_flags(x, row);
+            if !self.going() {
+                self.abort_closure(top);
+                return;
+            }
+            self.push_scope(x);
+            if !self.going() {
+                self.abort_closure(top);
+                return;
+            }
+            if x.cp.kind.as_slice()[row as usize] == captures.CK_LITERAL {
+                let ps = consteval.child(x.tree, self.base, n as usize, node_kinds.KIND_PARAMS);
+                self.bind_params(x, ps);
+                if !self.going() {
+                    self.abort_closure(top);
+                    return;
+                }
+            }
+            let blk = consteval.child(x.tree, self.base, n as usize, node_kinds.KIND_BLOCK);
+            self.phase(top, 1);
+            if blk != NONE { self.push_block(blk); }
+            return;
+        }
+        if self.open() {
+            while self.f.scopes() > 0 && self.going() {
+                self.pop_scope_at(x, true);
+            }
+        }
+        if self.going() { self.end_fn(x, m); }
+        let ok = self.going();
+        let orig = self.f.own_temps as usize;
+        self.pop_fs();
+        self.cut_owners(orig);
+        if !ok {
+            self.pop_frame();
+            self.never_value();
+            return;
+        }
+        let f = self.req_closure(x, k);
+        let has_env = self.env_type(x, k);
+        if !self.going() {
+            self.pop_frame();
+            self.never_value();
+            return;
+        }
+        if !has_env {
+            self.pop_frame();
+            self.value(lw.opnd(model.O_FUNC, f), fn_ty);
+            return;
+        }
+        let env = self.new_slot(self.s_closure.env_tup);
+        let mut locs = vec.Vec::<u32>.new();
+        let mut refs = vec.Vec::<u32>.new();
+        locs.extend_from_slice(self.s_closure.env_loc.as_slice());
+        refs.extend_from_slice(self.s_closure.env_ref.as_slice());
+        for i in 0..locs.len() {
+            let l = locs.as_slice()[i];
+            let rt = refs.as_slice()[i];
+            let p = if (l as usize) < self.f.slot.len() then self.f.slot.as_slice()[l as usize] else lw.NO;
+            if p == lw.NO {
+                self.internal(x.cp.tok.as_slice()[row as usize], "captured local without a slot");
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            let fp = self.t_ref(true, rt);
+            let ix = self.int(i as u64);
+            let a = self.op2(irt.IR_T_ADDR_DOT_FIELD, fp, env, ix);
+            let from_ty = self.slot_ptr_ty(x, l);
+            let cp = self.convert_ptr(p, from_ty, rt);
+            let _ = self.inst(irt.IR_T_KW_STORE, NONE, NONE, &[a, cp]);
+        }
+        let fv = self.op2(irt.IR_T_FN_DOT_MAKE, fn_ty, lw.opnd(model.O_FUNC, f), env);
+        self.pop_frame();
+        self.value(fv, fn_ty);
+    }
+
+    fn abort_closure(&mut self, top: usize) {
+        let orig = self.f.own_temps as usize;
+        self.pop_fs();
+        self.cut_owners(orig);
+        self.pop_frame();
+        self.never_value();
     }
 
     // The `spawn` statement at row s.
     pub fn enter_spawn(&mut self, x: &lw.In, s: u32) {
-        self.stub(lw.U_CLOSURE, "enter_spawn");
+        if self.f.h_op.len() == 0 {
+            self.unsupported(lw.U_CLOSURE, "spawn");
+            return;
+        }
+        let h = self.f.h_op.as_slice()[self.f.h_op.len() - 1];
+        let mut k = NONE;
+        for r in self.cl_lo..self.cl_hi {
+            if x.cp.node.as_slice()[r as usize] == s {
+                k = r - self.cl_lo;
+                break;
+            }
+        }
+        if k == NONE {
+            self.unsupported(lw.U_CLOSURE, "spawn");
+            return;
+        }
+        let unit = self.t_unit();
+        self.tab.begin();
+        self.tab.push(unit);
+        self.tab.push(0);
+        self.tab.push(0);
+        self.tab.push(0);
+        let ft = self.tab.intern(types.TK_FN, 0, 0);
+        let oi = self.s_closure.opnds.len() as% u32;
+        self.s_closure.opnds.push(h);
+        self.frame3(lw_closure_st.FC_SPAWN, s, oi, 0, 0);
+        self.push_closure(s, k, ft);
+    }
+
+    fn run_spawn(&mut self, x: &lw.In, top: usize) {
+        let s = self.f_n.as_slice()[top];
+        let oi = self.f_a.as_slice()[top] as usize;
+        let vb = self.f_vb.as_slice()[top] as usize;
+        let h = self.s_closure.opnds.as_slice()[oi];
+        self.s_closure.opnds.truncate(oi);
+        if !self.left(top, 1) {
+            if self.values() > vb { self.pop_values(self.values() - vb); }
+            self.pop_frame();
+            return;
+        }
+        let fv = self.operand_of(x, vb);
+        self.pop_values(self.values() - vb);
+        self.pop_frame();
+        if fv == lw.NO || !self.open() { return; }
+        let d = x.kn.find("runtime.thread.scope_spawn");
+        if d == NONE {
+            self.internal(x.tree.tok.as_slice()[s as usize], "`runtime.thread.scope_spawn` not found");
+            return;
+        }
+        let none = vec.Vec::<u32>.new();
+        self.call_inst(x, d, none.as_slice(), &[h, fv], x.tree.tok.as_slice()[s as usize]);
+        if self.values() > vb { self.pop_values(self.values() - vb); }
     }
 
     // The `scope` statement at row s.
     pub fn enter_scope(&mut self, x: &lw.In, s: u32) {
-        self.stub(lw.U_CLOSURE, "enter_scope");
+        let blk = consteval.child(x.tree, self.base, s as usize, node_kinds.KIND_BLOCK);
+        if blk == NONE { return; }
+        let us = self.t_usize();
+        let h = self.new_slot(us);
+        let z = self.int(0);
+        let _ = self.inst(irt.IR_T_KW_STORE, NONE, NONE, &[h, z]);
+        self.push_scope(x);
+        let d = self.f.scopes() as% u32;
+        self.f.push_handle(h);
+        self.frame3(lw_closure_st.FC_SCOPE, blk, d, 0, 0);
+    }
+
+    fn run_scope(&mut self, x: &lw.In, top: usize) {
+        let b = self.f_n.as_slice()[top] as usize;
+        let d = self.f_a.as_slice()[top];
+        let i = self.f_ph.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(b);
+        if i < ks.len() && self.open() {
+            self.phase(top, (i + 1) as% u32);
+            self.push_stmt((self.base + ks[i] as usize) as% u32);
+            return;
+        }
+        self.pop_frame();
+        self.pop_scope(x);
+        // Handles left by an early exit were already joined along that exit path.
+        let mut keep: usize = 0;
+        let n = self.f.h_depth.len();
+        for j in 0..n {
+            if self.f.h_depth.as_slice()[j] < d {
+                let hd = self.f.h_depth.as_slice()[j];
+                let ho = self.f.h_op.as_slice()[j];
+                self.f.h_depth.as_mut_slice()[keep] = hd;
+                self.f.h_op.as_mut_slice()[keep] = ho;
+                keep = keep + 1;
+            }
+        }
+        self.f.h_depth.truncate(keep);
+        self.f.h_op.truncate(keep);
     }
 
     // Whether closure body k of the job has an environment (it captures a local).
     pub fn env_type(&mut self, x: &lw.In, k: u32) -> bool {
-        self.stub(lw.U_CLOSURE, "env_type");
-        return false;
+        self.s_closure.env_tup = NONE;
+        self.s_closure.env_ptr = NONE;
+        self.s_closure.env_loc.clear();
+        self.s_closure.env_ref.clear();
+        let row = self.cl_lo + k;
+        if row >= self.cl_hi || (row as usize) >= x.cp.node.len() { return false; }
+        let caps = x.cp.caps.row(row as usize);
+        if caps.len() == 0 { return false; }
+        for i in 0..caps.len() {
+            let l = self.local_at(caps[i].binding);
+            if l == NONE {
+                self.unsupported(lw.U_CLOSURE, "capture");
+                return false;
+            }
+            let rt = self.t_ref(caps[i].mode == captures.M_MUT, self.l_ty.as_slice()[l as usize]);
+            self.s_closure.env_loc.push(l);
+            self.s_closure.env_ref.push(rt);
+        }
+        self.tab.begin();
+        for i in 0..self.s_closure.env_ref.len() {
+            self.tab.push(self.s_closure.env_ref.as_slice()[i]);
+        }
+        let tup = self.tab.intern(types.TK_TUPLE, 0, 0);
+        let pt = self.t_ref(true, tup);
+        self.s_closure.env_tup = tup;
+        self.s_closure.env_ptr = pt;
+        return true;
     }
 
     // Ends the fn being built with a call of instance (decl, args) with opnds and a
     // return of its result (type ret, NONE: none).
     pub fn tail_call(&mut self, x: &lw.In, decl: u32, args: &[u32], opnds: &[u64], ret: u32) {
-        self.stub(lw.U_CLOSURE, "tail_call");
+        let f = self.req_inst(x, decl, args);
+        let rt = self.ret_of(ret);
+        let mut call = vec.Vec::<u64>.with_capacity(1 + opnds.len());
+        call.push(lw.opnd(model.O_FUNC, f));
+        call.extend_from_slice(opnds);
+        let r = self.inst(irt.IR_T_KW_CALL, NONE, rt, call.as_slice());
+        if self.is_never(ret) {
+            self.unreachable();
+        } else {
+            self.ret(r);
+        }
     }
 }

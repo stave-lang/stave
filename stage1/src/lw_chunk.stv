@@ -1,13 +1,603 @@
-// The chunk loops of lowering (`lw`): `for v: f32x8 in xs { .. } tail ..`, the full chunks,
-// then the masked, scalar, or exact tail, with the write-back of a `&mut` binding. Not
-// written yet: every fn here answers `stub`.
+// The SIMD chunk loops of lowering (`lw`): `for v: f32x8 in xs { .. } tail ..`, full vector
+// chunks up to `sub.sat (slice.len s) (N - 1)`, then the masked, scalar, or exact tail, with
+// `&mut` chunk write-back (`lw_fn_st.push_write_back` / `lw_drop.write_back`).
+import consteval;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_fn_st;
+import lw_loop_st;
+import mb_core;
+import tc_facts;
+import ir.generated.ir_text_terminals as irt;
+import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_TAIL_BIND: u8 = node_kinds.KIND_TAIL_BIND;
+const K_TAIL_CLAUSE: u8 = node_kinds.KIND_TAIL_CLAUSE;
+const K_TYPE: u8 = node_kinds.KIND_TYPE;
+
+const PH_SRC: u32 = 0;
+const PH_MAIN_BODY: u32 = 1;
+const PH_MASKED_BODY: u32 = 2;
+const PH_SCALAR_BODY: u32 = 3;
+
 impl lw.Lower {
+    fn alloc_chunk_loop(&mut self, s: u32, pat: u32, iter: u32, body: u32, tl: u32, tk: u8, bind_t: u32, vt: u32, lane: u32, lanes: u32, by_ref: bool) -> usize {
+        let cid = self.s_loop.c_stmt.len();
+        self.s_loop.c_stmt.push(s);
+        self.s_loop.c_pat.push(pat);
+        self.s_loop.c_iter.push(iter);
+        self.s_loop.c_body.push(body);
+        self.s_loop.c_tail.push(tl);
+        self.s_loop.c_tk.push(tk);
+        self.s_loop.c_bind_t.push(bind_t);
+        self.s_loop.c_vt.push(vt);
+        self.s_loop.c_lane.push(lane);
+        self.s_loop.c_lanes.push(lanes);
+        self.s_loop.c_by_ref.push(by_ref);
+        self.s_loop.c_s.push(lw.NO);
+        self.s_loop.c_n.push(lw.NO);
+        self.s_loop.c_i.push(lw.NO);
+        self.s_loop.c_j.push(lw.NO);
+        self.s_loop.c_head.push(NONE);
+        self.s_loop.c_exit.push(NONE);
+        self.s_loop.c_ta.push(NONE);
+        self.s_loop.c_tb.push(NONE);
+        self.s_loop.c_ev_lo.push(0);
+        self.s_loop.c_ev_n.push(0);
+        self.s_loop.c_es_lo.push(0);
+        self.s_loop.c_es_n.push(0);
+        return cid;
+    }
+
+    fn free_chunk_loop(&mut self, cid: usize) {
+        let ev_lo = self.s_loop.c_ev_lo.as_slice()[cid] as usize;
+        let es_lo = self.s_loop.c_es_lo.as_slice()[cid] as usize;
+        if self.s_loop.c_ev_n.as_slice()[cid] != 0 || self.s_loop.c_es_n.as_slice()[cid] != 0 {
+            self.s_loop.env_vals.truncate(ev_lo);
+            self.s_loop.env_st.truncate(es_lo);
+        }
+        self.s_loop.c_stmt.truncate(cid);
+        self.s_loop.c_pat.truncate(cid);
+        self.s_loop.c_iter.truncate(cid);
+        self.s_loop.c_body.truncate(cid);
+        self.s_loop.c_tail.truncate(cid);
+        self.s_loop.c_tk.truncate(cid);
+        self.s_loop.c_bind_t.truncate(cid);
+        self.s_loop.c_vt.truncate(cid);
+        self.s_loop.c_lane.truncate(cid);
+        self.s_loop.c_lanes.truncate(cid);
+        self.s_loop.c_by_ref.truncate(cid);
+        self.s_loop.c_s.truncate(cid);
+        self.s_loop.c_n.truncate(cid);
+        self.s_loop.c_i.truncate(cid);
+        self.s_loop.c_j.truncate(cid);
+        self.s_loop.c_head.truncate(cid);
+        self.s_loop.c_exit.truncate(cid);
+        self.s_loop.c_ta.truncate(cid);
+        self.s_loop.c_tb.truncate(cid);
+        self.s_loop.c_ev_lo.truncate(cid);
+        self.s_loop.c_ev_n.truncate(cid);
+        self.s_loop.c_es_lo.truncate(cid);
+        self.s_loop.c_es_n.truncate(cid);
+    }
+
+    // Pushes the chunk binding place for loaded vector `xv`, registering `&mut` write-back when
+    // `bind_t` is `&mut vt`.
+    pub fn push_chunk_item(&mut self, xv: u64, vt: u32, bind_t: u32, by_ref: bool, s_op: u64, i_op: u64, mask: u64, tok: u32) {
+        if !by_ref {
+            self.place_value(lw.B_VAL, xv, vt, NONE, vt);
+            return;
+        }
+        let slot = self.new_slot(vt);
+        let _ = self.inst(irt.IR_T_KW_STORE, NONE, NONE, &[slot, xv]);
+        if self.tab.tag_of(bind_t) != types.TK_REF || self.tab.a_of(bind_t) != 1 {
+            let st = self.t_ref(true, vt);
+            let p = self.convert_ptr(slot, st, bind_t);
+            self.place_value(lw.B_VAL, p, bind_t, NONE, bind_t);
+            return;
+        }
+        self.f.push_write_back(slot, vt, s_op, i_op, mask, tok);
+        self.place_value(lw.B_VAL, slot, bind_t, NONE, bind_t);
+    }
+
+    fn bind_chunk_pat(&mut self, x: &lw.In, pat: u32) {
+        let ie = self.values() - 1;
+        let _ = self.run_pat(x, pat, ie, lw.M_MOVE, NONE, false);
+        self.pop_value();
+    }
+
+    fn chunk_bad(&mut self, x: &lw.In, tok: u32, msg: &str) {
+        let err_unk = self.decl != NONE && x.fx.body.as_slice()[self.decl as usize] & tc_facts.B_ERROR_UNK != 0;
+        if err_unk {
+            self.unsupported(lw.U_ERROR, "chunk");
+        } else {
+            self.internal(tok, msg);
+        }
+    }
+
     // The chunk loop at `for` statement row s.
     pub fn enter_chunk(&mut self, x: &lw.In, s: u32) {
-        self.stub(lw.U_CHUNK, "enter_chunk");
+        let ks = x.tree.kids.row(s as usize);
+        if ks.len() == 0 { return; }
+        let pat = (self.base + ks[0] as usize) as% u32;
+        let mut bt_node = NONE;
+        let mut iter = NONE;
+        let mut body = NONE;
+        let mut tl = NONE;
+        for j in 0..ks.len() {
+            let c = self.base + ks[j] as usize;
+            let ck = consteval.kind(x.tree, c);
+            if bt_node == NONE && ck == K_TYPE {
+                bt_node = c as% u32;
+            } else if iter == NONE && consteval.is_expr_kind(ck) {
+                iter = c as% u32;
+            } else if body == NONE && ck == K_BLOCK {
+                body = c as% u32;
+            } else if tl == NONE && ck == K_TAIL_CLAUSE {
+                tl = c as% u32;
+            }
+        }
+        let tok = x.tree.tok.as_slice()[s as usize];
+        let fk = x.fx.fk.as_slice()[s as usize] & tc_facts.FK_KIND;
+        if fk != tc_facts.FK_ARRAY && fk != tc_facts.FK_SEQ && fk != tc_facts.FK_SEQ_MUT && fk != tc_facts.FK_VEC_SEQ && fk != tc_facts.FK_VEC_SEQ_MUT {
+            self.chunk_bad(x, tok, "chunk loop over a non-sequence");
+            return;
+        }
+        if bt_node == NONE {
+            self.chunk_bad(x, tok, "a chunk loop without its annotation");
+            return;
+        }
+        if iter == NONE || body == NONE { return; }
+        let bind_t = self.lower_type(x, bt_node);
+        if !self.going() { return; }
+        let by_ref = mb_core.is_ty(bind_t) && self.tab.tag_of(bind_t) == types.TK_REF;
+        let vt = if by_ref then self.tab.b_of(bind_t) else bind_t;
+        if !mb_core.is_ty(vt) || self.tab.tag_of(vt) != types.TK_VECTOR {
+            self.chunk_bad(x, tok, "chunk loop binding of no vector type");
+            return;
+        }
+        if by_ref && self.tab.a_of(bind_t) == 1 && fk != tc_facts.FK_SEQ_MUT && fk != tc_facts.FK_VEC_SEQ_MUT {
+            self.chunk_bad(x, tok, "mutable chunk binding over an immutable sequence");
+            return;
+        }
+        let lane = self.tab.a_of(vt);
+        let lanes = self.tab.b_of(vt);
+        if lanes == 0 {
+            self.chunk_bad(x, tok, "chunk loop vector has zero lanes");
+            return;
+        }
+        let mut tk = lw_loop_st.TK_NONE;
+        if tl != NONE {
+            let ta = x.tree.tok.as_slice()[tl as usize];
+            let kw = consteval.tk(x.t, ta + 1);
+            if kw == terminals.T_KW_MASKED {
+                tk = lw_loop_st.TK_MASKED;
+            } else if kw == terminals.T_KW_SCALAR {
+                tk = lw_loop_st.TK_SCALAR;
+            } else {
+                tk = lw_loop_st.TK_EXACT;
+            }
+        }
+        let cid = self.alloc_chunk_loop(s, pat, iter, body, tl, tk, bind_t, vt, lane, lanes, by_ref);
+        self.frame3(lw_loop_st.FL_CHUNK, s, cid as% u32, 0, 0);
+        self.phase(self.frames() - 1, PH_SRC);
+        self.push_expr(iter, NONE);
+    }
+
+    pub fn chunk_frame(&mut self, x: &lw.In, top: usize) {
+        let cid = self.f_a.as_slice()[top] as usize;
+        let ph = self.f_ph.as_slice()[top];
+        let s = self.s_loop.c_stmt.as_slice()[cid];
+        let tok = x.tree.tok.as_slice()[s as usize];
+        let none32 = vec.Vec::<u32>.new();
+        let none64 = vec.Vec::<u64>.new();
+        if ph == PH_SRC {
+            let e = self.values() - 1;
+            if !self.place_of(x, e) {
+                self.pop_value();
+                self.free_chunk_loop(cid);
+                self.pop_frame();
+                return;
+            }
+            let fk = x.fx.fk.as_slice()[s as usize] & tc_facts.FK_KIND;
+            let pt = self.e_ty.as_slice()[e];
+            let lane = self.s_loop.c_lane.as_slice()[cid];
+            let lanes = self.s_loop.c_lanes.as_slice()[cid];
+            let tl = self.s_loop.c_tail.as_slice()[cid];
+            let mut s_op = lw.NO;
+            if fk == tc_facts.FK_SEQ || fk == tc_facts.FK_SEQ_MUT {
+                let want_m = fk == tc_facts.FK_SEQ_MUT;
+                if !mb_core.is_ty(pt) || self.tab.tag_of(pt) != types.TK_REF || (self.tab.a_of(pt) == 1) != want_m {
+                    self.chunk_bad(x, tok, "chunk loop whose kind and instance type disagree");
+                    self.pop_value();
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                let inner = self.tab.b_of(pt);
+                let itag = if mb_core.is_ty(inner) then self.tab.tag_of(inner) else 255u8;
+                let mut elem = NONE;
+                let mut has_len = false;
+                let mut alen: u64 = 0;
+                if itag == types.TK_SLICE {
+                    elem = self.tab.a_of(inner);
+                } else if itag == types.TK_ARRAY {
+                    let (_, ae, n) = self.array_elems(inner);
+                    elem = ae;
+                    has_len = true;
+                    alen = n;
+                } else {
+                    self.chunk_bad(x, tok, "chunk loop over a non-sequence");
+                    self.pop_value();
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                if elem != lane || (tl == NONE && (!has_len || alen % (lanes as u64) != 0)) {
+                    self.chunk_bad(x, tok, "chunk loop shape mismatch");
+                    self.pop_value();
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                let v = self.peek(x, e);
+                self.pop_value();
+                if v == lw.NO || !self.going() {
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                if itag == types.TK_SLICE {
+                    let sl = self.tab.key(types.TK_SLICE, lane, 0);
+                    let st = self.t_ref(want_m, sl);
+                    s_op = self.convert_ptr(v, pt, st);
+                } else {
+                    s_op = self.array_slice(x, v, want_m, lane, alen);
+                }
+            } else if fk == tc_facts.FK_VEC_SEQ || fk == tc_facts.FK_VEC_SEQ_MUT {
+                let want_m = fk == tc_facts.FK_VEC_SEQ_MUT;
+                if !mb_core.is_ty(pt) || self.tab.tag_of(pt) != types.TK_REF || (self.tab.a_of(pt) == 1) != want_m {
+                    self.chunk_bad(x, tok, "chunk loop whose kind and instance type disagree");
+                    self.pop_value();
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                if tl == NONE {
+                    self.chunk_bad(x, tok, "chunk loop without a tail clause");
+                    self.pop_value();
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                let (sv, srt) = self.vec_elems(x, e, tok);
+                self.pop_value();
+                if sv == lw.NO || !self.going() {
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                let (sl, _, _) = self.pointee(srt);
+                let elem = if sl != NONE && self.tab.tag_of(sl) == types.TK_SLICE then self.tab.a_of(sl) else NONE;
+                if elem != lane {
+                    self.chunk_bad(x, tok, "chunk loop element type mismatch");
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                s_op = sv;
+            } else if fk == tc_facts.FK_ARRAY {
+                let (is_arr, elem, alen) = self.array_elems(pt);
+                if !is_arr {
+                    self.chunk_bad(x, tok, "chunk loop whose kind and instance type disagree");
+                    self.pop_value();
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                if elem != lane || (tl == NONE && alen % (lanes as u64) != 0) {
+                    self.chunk_bad(x, tok, "chunk loop shape mismatch");
+                    self.pop_value();
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                let a = self.addr(x, e, NONE);
+                self.pop_value();
+                if a == lw.NO || !self.going() {
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                s_op = self.array_slice(x, a, false, lane, alen);
+            } else {
+                self.chunk_bad(x, tok, "chunk loop whose kind and instance type disagree");
+                self.pop_value();
+                self.free_chunk_loop(cid);
+                self.pop_frame();
+                return;
+            }
+            let us = self.t_usize();
+            let bt = self.t_bool();
+            let lanes = self.s_loop.c_lanes.as_slice()[cid];
+            let tk = self.s_loop.c_tk.as_slice()[cid];
+            let n_op = self.op1(irt.IR_T_SLICE_DOT_LEN, us, s_op);
+            let k_op = self.int((lanes - 1) as u64);
+            let lim = self.op2(irt.IR_T_SUB_DOT_SAT, us, n_op, k_op);
+            let head = self.join(x, s, &[us]);
+            let bb = self.create_block();
+            let mut ta = NONE;
+            let mut tb = NONE;
+            if tk == lw_loop_st.TK_MASKED {
+                ta = self.create_block();
+                tb = self.create_block();
+            } else if tk == lw_loop_st.TK_SCALAR {
+                ta = self.join(x, s, &[us]);
+                tb = self.create_block();
+            } else if tk == lw_loop_st.TK_EXACT {
+                ta = self.create_block();
+            }
+            let exit = self.join(x, s, none32.as_slice());
+            let z = self.int(0);
+            self.br_join(x, head, &[z]);
+            self.enter(x, head);
+            let pre_lo = self.f.j_pre_lo.as_slice()[head as usize] as usize;
+            let i_op = lw.opnd(model.O_VALUE, self.f.jv.as_slice()[pre_lo]);
+            let c = self.op2(irt.IR_T_KW_LT, bt, i_op, lim);
+            let ev_lo = self.s_loop.env_vals.len() as% u32;
+            let es_lo = self.s_loop.env_st.len() as% u32;
+            let (ev_n, es_n) = self.f.save_env(&mut self.s_loop.env_vals, &mut self.s_loop.env_st);
+            self.s_loop.c_ev_lo.as_mut_slice()[cid] = ev_lo;
+            self.s_loop.c_ev_n.as_mut_slice()[cid] = ev_n as% u32;
+            self.s_loop.c_es_lo.as_mut_slice()[cid] = es_lo;
+            self.s_loop.c_es_n.as_mut_slice()[cid] = es_n as% u32;
+            self.s_loop.c_s.as_mut_slice()[cid] = s_op;
+            self.s_loop.c_n.as_mut_slice()[cid] = n_op;
+            self.s_loop.c_i.as_mut_slice()[cid] = i_op;
+            self.s_loop.c_head.as_mut_slice()[cid] = head;
+            self.s_loop.c_exit.as_mut_slice()[cid] = exit;
+            self.s_loop.c_ta.as_mut_slice()[cid] = ta;
+            self.s_loop.c_tb.as_mut_slice()[cid] = tb;
+            if tk == lw_loop_st.TK_SCALAR {
+                self.edge(x, ta, &[i_op]);
+                let eargs = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+                let hb = self.f.j_blk.as_slice()[ta as usize];
+                self.cbr(c, bb, none64.as_slice(), hb, eargs.as_slice());
+                self.eargs = eargs;
+            } else if tk == lw_loop_st.TK_MASKED || tk == lw_loop_st.TK_EXACT {
+                self.cbr(c, bb, none64.as_slice(), ta, none64.as_slice());
+            } else {
+                self.edge(x, exit, none64.as_slice());
+                let eargs = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+                let eb = self.f.j_blk.as_slice()[exit as usize];
+                self.cbr(c, bb, none64.as_slice(), eb, eargs.as_slice());
+                self.eargs = eargs;
+            }
+            self.switch_to(bb);
+            let _ = self.f.push_loop(head, exit, lw_fn_st.LP_COUNT, i_op, us, lw.NO, lanes);
+            self.push_scope(x);
+            if !self.going() {
+                self.f.pop_loop();
+                self.free_chunk_loop(cid);
+                self.pop_frame();
+                return;
+            }
+            let vt = self.s_loop.c_vt.as_slice()[cid];
+            let bind_t = self.s_loop.c_bind_t.as_slice()[cid];
+            let by_ref = self.s_loop.c_by_ref.as_slice()[cid];
+            let pat = self.s_loop.c_pat.as_slice()[cid];
+            let body = self.s_loop.c_body.as_slice()[cid];
+            let xv = self.vop(x, tok, irt.IR_T_VEC_DOT_LOAD, vt, &[s_op, i_op]);
+            if xv == lw.NO || !self.going() {
+                self.f.pop_loop();
+                self.free_chunk_loop(cid);
+                self.pop_frame();
+                return;
+            }
+            self.push_chunk_item(xv, vt, bind_t, by_ref, s_op, i_op, lw.NO, tok);
+            self.bind_chunk_pat(x, pat);
+            if !self.going() {
+                self.f.pop_loop();
+                self.free_chunk_loop(cid);
+                self.pop_frame();
+                return;
+            }
+            self.phase(top, PH_MAIN_BODY);
+            self.push_block(body);
+            return;
+        }
+        if ph == PH_MAIN_BODY {
+            let head = self.s_loop.c_head.as_slice()[cid];
+            let exit = self.s_loop.c_exit.as_slice()[cid];
+            let tl = self.s_loop.c_tail.as_slice()[cid];
+            let tk = self.s_loop.c_tk.as_slice()[cid];
+            self.pop_scope(x);
+            if !self.going() { return; }
+            if self.open() {
+                let lp = self.f.loops() - 1;
+                self.step_counter(x, lp);
+                let pre = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+                self.br_join(x, head, pre.as_slice());
+                self.eargs = pre;
+            }
+            self.f.pop_loop();
+            if tl == NONE || tk == lw_loop_st.TK_NONE {
+                let _ = self.enter_live(x, exit);
+                self.free_chunk_loop(cid);
+                self.pop_frame();
+                return;
+            }
+            let us = self.t_usize();
+            let bt = self.t_bool();
+            let s_op = self.s_loop.c_s.as_slice()[cid];
+            let n_op = self.s_loop.c_n.as_slice()[cid];
+            let i_op = self.s_loop.c_i.as_slice()[cid];
+            let ta = self.s_loop.c_ta.as_slice()[cid];
+            let tb = self.s_loop.c_tb.as_slice()[cid];
+            let ttok = x.tree.tok.as_slice()[tl as usize];
+            let tkids = x.tree.kids.row(tl as usize);
+            let mut b0 = NONE;
+            let mut b1 = NONE;
+            let mut tbody = NONE;
+            for k in 0..tkids.len() {
+                let c = self.base + tkids[k] as usize;
+                let ck = consteval.kind(x.tree, c);
+                if ck == K_TAIL_BIND {
+                    if b0 == NONE { b0 = c as% u32; } else if b1 == NONE { b1 = c as% u32; }
+                } else if ck == K_BLOCK && tbody == NONE {
+                    tbody = c as% u32;
+                }
+            }
+            if tk == lw_loop_st.TK_MASKED {
+                let ev_lo = self.s_loop.c_ev_lo.as_slice()[cid] as usize;
+                let ev_n = self.s_loop.c_ev_n.as_slice()[cid] as usize;
+                let es_lo = self.s_loop.c_es_lo.as_slice()[cid] as usize;
+                let es_n = self.s_loop.c_es_n.as_slice()[cid] as usize;
+                self.f.restore_env(&self.s_loop.env_vals.as_slice()[ev_lo..ev_lo + ev_n], &self.s_loop.env_st.as_slice()[es_lo..es_lo + es_n]);
+                self.switch_to(ta);
+                let r = self.op2(irt.IR_T_SUB_DOT_WRAP, us, n_op, i_op);
+                let z = self.int(0);
+                let any = self.op2(irt.IR_T_KW_NE, bt, r, z);
+                self.edge(x, exit, none64.as_slice());
+                let eargs = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+                let eb = self.f.j_blk.as_slice()[exit as usize];
+                self.cbr(any, tb, none64.as_slice(), eb, eargs.as_slice());
+                self.eargs = eargs;
+                self.switch_to(tb);
+                let lane = self.s_loop.c_lane.as_slice()[cid];
+                let lanes = self.s_loop.c_lanes.as_slice()[cid];
+                let vt = self.s_loop.c_vt.as_slice()[cid];
+                let bind_t = self.s_loop.c_bind_t.as_slice()[cid];
+                let by_ref = self.s_loop.c_by_ref.as_slice()[cid];
+                let w = if self.tab.tag_of(lane) == types.TK_INT then self.tab.int_bits(lane) else if self.tab.a_of(lane) == 1 then 32u32 else if self.tab.a_of(lane) == 2 then 64u32 else 16u32;
+                let mt = self.tab.key(types.TK_MASK, w, lanes);
+                let m_op = self.vop(x, ttok, irt.IR_T_MASK_DOT_FIRST_N, mt, &[r]);
+                if m_op == lw.NO || !self.going() {
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                let xv = self.vop(x, ttok, irt.IR_T_VEC_DOT_LOAD_MASKED, vt, &[s_op, i_op, m_op]);
+                if xv == lw.NO || !self.going() {
+                    self.free_chunk_loop(cid);
+                    self.pop_frame();
+                    return;
+                }
+                self.push_scope(x);
+                if !self.going() { return; }
+                self.push_chunk_item(xv, vt, bind_t, by_ref, s_op, i_op, m_op, ttok);
+                if b0 != NONE {
+                    self.bind_chunk_pat(x, b0);
+                } else {
+                    self.pop_value();
+                }
+                if !self.going() { return; }
+                if b1 != NONE {
+                    self.place_value(lw.B_VAL, m_op, mt, NONE, mt);
+                    self.bind_chunk_pat(x, b1);
+                    if !self.going() { return; }
+                }
+                if tbody != NONE {
+                    self.phase(top, PH_MASKED_BODY);
+                    self.push_block(tbody);
+                    return;
+                }
+                self.pop_scope(x);
+                if self.going() {
+                    self.br_join(x, exit, none64.as_slice());
+                    let _ = self.enter_live(x, exit);
+                }
+                self.free_chunk_loop(cid);
+                self.pop_frame();
+                return;
+            }
+            if tk == lw_loop_st.TK_SCALAR {
+                self.enter(x, ta);
+                let pre_lo = self.f.j_pre_lo.as_slice()[ta as usize] as usize;
+                let j_op = lw.opnd(model.O_VALUE, self.f.jv.as_slice()[pre_lo]);
+                self.s_loop.c_j.as_mut_slice()[cid] = j_op;
+                let c2 = self.op2(irt.IR_T_KW_LT, bt, j_op, n_op);
+                self.edge(x, exit, none64.as_slice());
+                let eargs = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+                let eb = self.f.j_blk.as_slice()[exit as usize];
+                self.cbr(c2, tb, none64.as_slice(), eb, eargs.as_slice());
+                self.eargs = eargs;
+                self.switch_to(tb);
+                self.push_scope(x);
+                if !self.going() { return; }
+                let lane = self.s_loop.c_lane.as_slice()[cid];
+                let ep = self.t_ref(false, lane);
+                let a = self.op2(irt.IR_T_ADDR_DOT_ELEM, ep, s_op, j_op);
+                let xv = self.op1(irt.IR_T_KW_LOAD, lane, a);
+                if b0 != NONE {
+                    self.place_value(lw.B_VAL, xv, lane, NONE, lane);
+                    self.bind_chunk_pat(x, b0);
+                    if !self.going() { return; }
+                }
+                if tbody != NONE {
+                    self.phase(top, PH_SCALAR_BODY);
+                    self.push_block(tbody);
+                    return;
+                }
+                self.finish_scalar_tail(x, cid, us, j_op, ta, exit);
+                self.free_chunk_loop(cid);
+                self.pop_frame();
+                return;
+            }
+            let ev_lo = self.s_loop.c_ev_lo.as_slice()[cid] as usize;
+            let ev_n = self.s_loop.c_ev_n.as_slice()[cid] as usize;
+            let es_lo = self.s_loop.c_es_lo.as_slice()[cid] as usize;
+            let es_n = self.s_loop.c_es_n.as_slice()[cid] as usize;
+            self.f.restore_env(&self.s_loop.env_vals.as_slice()[ev_lo..ev_lo + ev_n], &self.s_loop.env_st.as_slice()[es_lo..es_lo + es_n]);
+            self.switch_to(ta);
+            let r = self.op2(irt.IR_T_SUB_DOT_WRAP, us, n_op, i_op);
+            let one = self.int(1);
+            let _ = self.trapping(x, ttok, irt.IR_T_CHECK_DOT_BOUNDS, NONE, &[r, one]);
+            self.br_join(x, exit, none64.as_slice());
+            let _ = self.enter_live(x, exit);
+            self.free_chunk_loop(cid);
+            self.pop_frame();
+            return;
+        }
+        if ph == PH_MASKED_BODY {
+            let exit = self.s_loop.c_exit.as_slice()[cid];
+            self.pop_scope(x);
+            if self.going() {
+                self.br_join(x, exit, none64.as_slice());
+                let _ = self.enter_live(x, exit);
+            }
+            self.free_chunk_loop(cid);
+            self.pop_frame();
+            return;
+        }
+        if ph == PH_SCALAR_BODY {
+            let us = self.t_usize();
+            let j_op = self.s_loop.c_j.as_slice()[cid];
+            let ta = self.s_loop.c_ta.as_slice()[cid];
+            let exit = self.s_loop.c_exit.as_slice()[cid];
+            self.finish_scalar_tail(x, cid, us, j_op, ta, exit);
+            self.free_chunk_loop(cid);
+            self.pop_frame();
+            return;
+        }
+        self.unsupported(lw.U_FORM, "chunk_phase");
+    }
+
+    fn finish_scalar_tail(&mut self, x: &lw.In, _cid: usize, us: u32, j_op: u64, ta: u32, exit: u32) {
+        self.pop_scope(x);
+        if !self.going() { return; }
+        if self.open() {
+            let one = self.int(1);
+            let next = self.op2(irt.IR_T_ADD_DOT_WRAP, us, j_op, one);
+            self.br_join(x, ta, &[next]);
+        }
+        let _ = self.enter_live(x, exit);
     }
 }

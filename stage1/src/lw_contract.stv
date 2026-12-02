@@ -1,30 +1,572 @@
-// The contracts of lowering (`lw`): the `requires` checks and `old` snapshots at entry, the
-// `ensures` checks at each return, the local `result`, and the input loop of a `test fn`
-// with params. Not written yet: every fn here answers `stub`.
+// Contracts of lowering (`lw`): `requires` checks and `old` snapshots at entry, `ensures`
+// checks at every return and `?` exit, `result` slot setup, and `test fn` input filtering.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_closure_st;
+import stmts;
+import tc_facts;
+import ir.generated.ir_text_terminals as irt;
 import ir.model;
+import ir.types;
+import prims.search;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+fn is_ws(ch: u8) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 12 || ch == 13;
+}
+
 impl lw.Lower {
-    // The frames of this file: `F_ENSURES`, `F_ENTRY`, the ops 164 to 191, and `F_VEC`,
-    // `F_VEC_ASSOC` (`lw_simd.simd_frame`).
+    // Handles `F_ENSURES`, `F_ENTRY`, private contract ops `FC_CHECK`/`FC_TEST_CHK`,
+    // and dispatches vector/mask frames to `simd_frame`.
     pub fn contract_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        if op == lw.F_VEC || op == lw.F_VEC_ASSOC {
+        if op == lw.F_VEC || op == lw.F_VEC_ASSOC || op == lw_closure_st.FC_VEC_CALL {
             self.simd_frame(x, m, top, op);
+        } else if op == lw.F_ENTRY {
+            self.run_entry(x, top);
+        } else if op == lw.F_ENSURES {
+            self.run_ensures(x, top);
+        } else if op == lw_closure_st.FC_CHECK {
+            self.run_check(x, top);
+        } else if op == lw_closure_st.FC_TEST_CHK {
+            self.run_test_chk(x, top);
         } else {
-            self.stub(lw.U_CONTRACT, "contract_frame");
+            self.unsupported(lw.U_FORM, "contract");
         }
     }
 
     // The `old(e)` snapshot of the call whose `(` is token tok. Pushes 1 value.
     pub fn old_value(&mut self, x: &lw.In, tok: u32) {
-        self.stub(lw.U_CONTRACT, "old_value");
+        for i in 0..self.old_tok.len() {
+            if self.old_tok.as_slice()[i] == tok {
+                self.value(self.old_op.as_slice()[i], self.old_ty.as_slice()[i]);
+                return;
+            }
+        }
+        self.internal(tok, "`old(..)` without an entry snapshot");
+        self.never_value();
     }
 
     // Makes the local `result` names in the `ensures` clauses, for a fn returning type
     // ret (`self.result_local`).
     pub fn result_slot(&mut self, x: &lw.In, ret: u32) {
-        self.stub(lw.U_CONTRACT, "result_slot");
+        let c = x.st.contract(self.g as% u32);
+        if c == NONE { return; }
+        if !x.st.known.as_slice()[c as usize] {
+            self.unsupported(lw.U_CONTRACT, "contract");
+            return;
+        }
+        let r = x.st.result.as_slice()[c as usize];
+        if r == NONE { return; }
+        let l = self.add_owner(r, ret, false, false, false);
+        self.by_node.as_mut_slice()[r as usize - self.lo] = l;
+        self.result_local = l;
+        let tag = if ret != NONE && ret != types.ERR && (ret as usize) < self.tab.len() then self.tab.tag_of(ret) else types.TK_NEVER;
+        let is_scalar = tag == types.TK_INT || tag == types.TK_BOOL;
+        if !is_scalar {
+            let mem_slot = !self.is_unit(ret) && !self.is_never(ret);
+            self.l_mem.as_mut_slice()[l as usize] = mem_slot;
+            return;
+        }
+        self.root_list.clear();
+        let gks = x.tree.kids.row(self.g);
+        let kind = x.tree.kind.as_slice();
+        let tok = x.tree.tok.as_slice();
+        for j in 0..gks.len() {
+            let cl = self.base + gks[j] as usize;
+            if kind[cl] != node_kinds.KIND_ENSURES { continue; }
+            let c_lo = cl - x.tree.size.as_slice()[cl] as usize;
+            for m in c_lo..cl + 1 {
+                let k = kind[m];
+                if k == node_kinds.KIND_UNARY {
+                    let a = consteval.tk(x.t, tok[m]);
+                    let mks = x.tree.kids.row(m);
+                    if (a != terminals.T_AMP && a != terminals.T_AMP_AMP) || mks.len() == 0 { continue; }
+                    let root = self.place_root(x, (self.base + mks[mks.len() - 1] as usize) as% u32);
+                    if root != NONE { self.root_list.push(root); }
+                } else if k == node_kinds.KIND_POSTFIX {
+                    let _ = self.chain_root(x, m as% u32, true);
+                }
+            }
+        }
+        for i in 0..self.root_list.len() {
+            if self.root_list.as_slice()[i] == l {
+                self.l_mem.as_mut_slice()[l as usize] = true;
+                return;
+            }
+        }
+    }
+
+    fn run_entry(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let ph = self.f_ph.as_slice()[top];
+        let is_test = (x.ds.flags.as_slice()[self.decl as usize] & decls.F_TEST) != 0;
+        let c = x.st.contract(n);
+        if ph == 0 {
+            if c != NONE && !x.st.known.as_slice()[c as usize] {
+                self.unsupported(lw.U_CONTRACT, "contract");
+                self.pop_frame();
+                return;
+            }
+            let ps = consteval.child(x.tree, self.base, n as usize, node_kinds.KIND_PARAMS);
+            let inputs = is_test && ps != NONE && x.tree.kids.row(ps as usize).len() > 0;
+            if inputs {
+                if x.kn.test_input == NONE || x.kn.test_skip == NONE {
+                    self.internal(NONE, "`runtime.panic` has no `test fn` input markers");
+                    self.pop_frame();
+                    return;
+                }
+                let empty = vec.Vec::<u32>.new();
+                let fi = self.req_inst(x, x.kn.test_input, empty.as_slice());
+                self.f.last_blk = NONE;
+                self.f.last_site = NONE;
+                let _ = self.inst(irt.IR_T_KW_CALL, NONE, NONE, &[lw.opnd(model.O_FUNC, fi)]);
+                if c != NONE && x.st.req.row_len(c as usize) > 0 {
+                    let calls = self.any_runs_code(x, x.st.req.row(c as usize));
+                    if !self.going() {
+                        self.pop_frame();
+                        return;
+                    }
+                    let oo = self.s_closure.opnds.len() as% u32;
+                    let mut sv_t = NONE;
+                    if calls {
+                        let (ok, sp, st) = self.trace_save(x);
+                        if !ok {
+                            self.pop_frame();
+                            return;
+                        }
+                        if st != NONE {
+                            self.s_closure.opnds.push(sp);
+                            sv_t = st;
+                        }
+                    }
+                    self.f_b.as_mut_slice()[top] = sv_t;
+                    self.f_c.as_mut_slice()[top] = oo;
+                    self.phase(top, 1);
+                    self.frame3(lw_closure_st.FC_TEST_CHK, c, 0, 0, 0);
+                    return;
+                }
+            }
+            self.f_b.as_mut_slice()[top] = NONE;
+            self.phase(top, 1);
+        }
+        let ph1 = self.f_ph.as_slice()[top];
+        if ph1 == 1 {
+            let sv_t = self.f_b.as_slice()[top];
+            let oo = self.f_c.as_slice()[top] as usize;
+            if sv_t != NONE {
+                let sv_p = self.s_closure.opnds.as_slice()[oo];
+                self.s_closure.opnds.truncate(oo);
+                if self.open() { self.trace_restore(x, sv_p, sv_t); }
+            }
+            if !self.open() || c == NONE {
+                self.pop_frame();
+                return;
+            }
+            let req = x.st.req.row(c as usize);
+            let olds = x.st.olds.row(c as usize);
+            let has_req = !is_test && req.len() > 0;
+            let mut calls = if has_req then self.any_runs_code(x, req) else false;
+            if !calls && self.going() {
+                for i in 0..olds.len() {
+                    if self.clause_runs_code(x, olds[i].node) {
+                        calls = true;
+                        break;
+                    }
+                }
+            }
+            if !self.going() {
+                self.pop_frame();
+                return;
+            }
+            let oo2 = self.s_closure.opnds.len() as% u32;
+            let mut sv_t2 = NONE;
+            if calls {
+                let (ok, sp, st) = self.trace_save(x);
+                if !ok {
+                    self.pop_frame();
+                    return;
+                }
+                if st != NONE {
+                    self.s_closure.opnds.push(sp);
+                    sv_t2 = st;
+                }
+            }
+            self.f_a.as_mut_slice()[top] = 0;
+            self.f_b.as_mut_slice()[top] = sv_t2;
+            self.f_c.as_mut_slice()[top] = oo2;
+            self.f_d.as_mut_slice()[top] = c;
+            self.phase(top, 2);
+            if has_req {
+                let tr_idx = if sv_t2 != NONE then oo2 else NONE;
+                self.frame3(lw_closure_st.FC_CHECK, NONE, c, 0, tr_idx);
+                let top2 = self.frames() - 1;
+                self.f_d.as_mut_slice()[top2] = sv_t2;
+                return;
+            }
+        }
+        let ph2 = self.f_ph.as_slice()[top];
+        let k = self.f_a.as_slice()[top] as usize;
+        let sv_t = self.f_b.as_slice()[top];
+        let oo = self.f_c.as_slice()[top] as usize;
+        let ci = self.f_d.as_slice()[top] as usize;
+        let olds = x.st.olds.row(ci);
+        if ph2 == 3 {
+            let e_idx = self.values() - 1;
+            let v = self.operand_of(x, e_idx);
+            self.pop_value();
+            self.end_temps(x);
+            if !self.going() || v == lw.NO {
+                if sv_t != NONE { self.s_closure.opnds.truncate(oo); }
+                self.pop_frame();
+                return;
+            }
+            let oe = olds[k].node;
+            let t = self.nty(x, oe);
+            if !self.going() {
+                if sv_t != NONE { self.s_closure.opnds.truncate(oo); }
+                self.pop_frame();
+                return;
+            }
+            self.old_tok.push(olds[k].paren);
+            self.old_op.push(v);
+            self.old_ty.push(t);
+            self.f_a.as_mut_slice()[top] = (k + 1) as% u32;
+            self.phase(top, 2);
+        }
+        let next_k = self.f_a.as_slice()[top] as usize;
+        if !self.open() {
+            if sv_t != NONE { self.s_closure.opnds.truncate(oo); }
+            self.pop_frame();
+            return;
+        }
+        if next_k < olds.len() {
+            let oe = olds[next_k].node;
+            let t = self.nty(x, oe);
+            if !self.going() {
+                if sv_t != NONE { self.s_closure.opnds.truncate(oo); }
+                self.pop_frame();
+                return;
+            }
+            self.begin_temps(x, oe);
+            if !self.going() {
+                if sv_t != NONE { self.s_closure.opnds.truncate(oo); }
+                self.pop_frame();
+                return;
+            }
+            self.phase(top, 3);
+            self.push_expr(oe, t);
+            return;
+        }
+        if sv_t != NONE {
+            let sv_p = self.s_closure.opnds.as_slice()[oo];
+            self.s_closure.opnds.truncate(oo);
+            self.trace_restore(x, sv_p, sv_t);
+        }
+        if x.st.ens.row_len(ci) > 0 {
+            let blk = consteval.child(x.tree, self.base, n as usize, node_kinds.KIND_BLOCK);
+            let end_tok = if blk != NONE then x.mate[x.tree.tok.as_slice()[blk as usize] as usize] else NONE;
+            if end_tok == NONE {
+                self.internal(NONE, "`ensures` on a fn without a body");
+            } else {
+                self.f.ensures_end = end_tok;
+            }
+        }
+        self.pop_frame();
+    }
+
+    fn run_ensures(&mut self, x: &lw.In, top: usize) {
+        let ph = self.f_ph.as_slice()[top];
+        if ph == 0 {
+            if self.f.ensures_end == NONE || !self.open() {
+                self.pop_frame();
+                return;
+            }
+            let c = x.st.contract(self.g as% u32);
+            if c == NONE {
+                self.pop_frame();
+                return;
+            }
+            if !x.st.known.as_slice()[c as usize] {
+                self.unsupported(lw.U_CONTRACT, "contract");
+                self.pop_frame();
+                return;
+            }
+            if self.result_local != NONE {
+                let has_val = self.f_a.as_slice()[top] == 1;
+                let v = if has_val && self.values() > 0 then self.operand_of(x, self.values() - 1) else self.unit_val();
+                if v != lw.NO { self.bind(x, self.result_local, v); }
+            }
+            let calls = self.any_runs_code(x, x.st.ens.row(c as usize));
+            if !self.going() {
+                self.pop_frame();
+                return;
+            }
+            let oo = self.s_closure.opnds.len() as% u32;
+            let mut sv_t = NONE;
+            if calls {
+                let (ok, sp, st) = self.trace_save(x);
+                if !ok {
+                    self.pop_frame();
+                    return;
+                }
+                if st != NONE {
+                    self.s_closure.opnds.push(sp);
+                    sv_t = st;
+                }
+            }
+            self.f_b.as_mut_slice()[top] = sv_t;
+            self.f_c.as_mut_slice()[top] = oo;
+            self.phase(top, 1);
+            let at = self.f_n.as_slice()[top];
+            let tr_idx = if sv_t != NONE then oo else NONE;
+            self.frame3(lw_closure_st.FC_CHECK, at, c | 0x8000_0000u32, 0, tr_idx);
+            let top2 = self.frames() - 1;
+            self.f_d.as_mut_slice()[top2] = sv_t;
+            return;
+        }
+        let sv_t = self.f_b.as_slice()[top];
+        let oo = self.f_c.as_slice()[top] as usize;
+        if sv_t != NONE {
+            let sv_p = self.s_closure.opnds.as_slice()[oo];
+            self.s_closure.opnds.truncate(oo);
+            if self.open() { self.trace_restore(x, sv_p, sv_t); }
+        }
+        self.pop_frame();
+    }
+
+    fn run_test_chk(&mut self, x: &lw.In, top: usize) {
+        let ci = self.f_n.as_slice()[top] as usize;
+        let k = self.f_a.as_slice()[top] as usize;
+        let checks = x.st.req.row(ci);
+        if self.f_ph.as_slice()[top] == 0 {
+            if !self.open() || k >= checks.len() {
+                self.pop_frame();
+                return;
+            }
+            let e = checks[k].node;
+            let bt = self.t_bool();
+            self.hold_site = true;
+            self.begin_temps(x, e);
+            if !self.going() {
+                self.hold_site = false;
+                self.pop_frame();
+                return;
+            }
+            self.phase(top, 1);
+            self.push_expr(e, bt);
+            return;
+        }
+        let e_idx = self.values() - 1;
+        let v = self.operand_of(x, e_idx);
+        self.pop_value();
+        self.end_temps(x);
+        self.hold_site = false;
+        if !self.going() || v == lw.NO || !self.open() {
+            self.pop_frame();
+            return;
+        }
+        let no = self.create_block();
+        let ok = self.create_block();
+        let empty = vec.Vec::<u64>.new();
+        self.cbr(v, ok, empty.as_slice(), no, empty.as_slice());
+        self.switch_to(no);
+        let none = vec.Vec::<u32>.new();
+        let fs = self.req_inst(x, x.kn.test_skip, none.as_slice());
+        self.f.last_blk = NONE;
+        self.f.last_site = NONE;
+        let _ = self.inst(irt.IR_T_KW_CALL, NONE, NONE, &[lw.opnd(model.O_FUNC, fs)]);
+        self.ret(lw.NO);
+        self.switch_to(ok);
+        self.f_a.as_mut_slice()[top] = (k + 1) as% u32;
+        self.phase(top, 0);
+    }
+
+    fn run_check(&mut self, x: &lw.In, top: usize) {
+        let is_ens = (self.f_a.as_slice()[top] >> 31) != 0;
+        let ci = (self.f_a.as_slice()[top] & 0x7fff_ffffu32) as usize;
+        let k = self.f_b.as_slice()[top] as usize;
+        let checks = if is_ens then x.st.ens.row(ci) else x.st.req.row(ci);
+        if self.f_ph.as_slice()[top] == 0 {
+            if !self.open() || k >= checks.len() {
+                self.pop_frame();
+                return;
+            }
+            let e = checks[k].node;
+            let bt = self.t_bool();
+            self.hold_site = !is_ens;
+            self.begin_temps(x, e);
+            if !self.going() {
+                self.hold_site = false;
+                self.pop_frame();
+                return;
+            }
+            self.phase(top, 1);
+            self.push_expr(e, bt);
+            return;
+        }
+        let at = self.f_n.as_slice()[top];
+        let tr_idx = self.f_c.as_slice()[top];
+        let sv_t = self.f_d.as_slice()[top];
+        let e_idx = self.values() - 1;
+        let c = self.operand_of(x, e_idx);
+        self.pop_value();
+        self.end_temps(x);
+        self.hold_site = false;
+        if !self.going() || c == lw.NO || !self.open() {
+            self.pop_frame();
+            return;
+        }
+        let fail = self.create_block();
+        let ok = self.create_block();
+        let empty = vec.Vec::<u64>.new();
+        self.cbr(c, ok, empty.as_slice(), fail, empty.as_slice());
+        self.switch_to(fail);
+        if tr_idx != NONE {
+            self.trace_restore(x, self.s_closure.opnds.as_slice()[tr_idx as usize], sv_t);
+        }
+        self.contract_fail(x, checks[k].clause, checks[k].node, at);
+        self.switch_to(ok);
+        if !self.going() {
+            self.pop_frame();
+            return;
+        }
+        self.f_b.as_mut_slice()[top] = (k + 1) as% u32;
+        self.phase(top, 0);
+    }
+
+    fn any_runs_code(&mut self, x: &lw.In, checks: &[stmts.Check]) -> bool {
+        for i in 0..checks.len() {
+            if self.clause_runs_code(x, checks[i].node) { return true; }
+            if !self.going() { return true; }
+        }
+        return false;
+    }
+
+    fn clause_runs_code(&mut self, x: &lw.In, e: u32) -> bool {
+        let eu = e as usize;
+        let lo = x.tree.tok.as_slice()[eu];
+        let hi = x.tree.tok_end.as_slice()[eu] - 1;
+        let ft = x.fx.tok.as_slice();
+        let r0 = search.lower_bound(ft, lo);
+        let r1 = search.upper_bound(ft, hi);
+        for r in r0..r1 {
+            let k = x.fx.kind.as_slice()[r];
+            let is_pure = k == tc_facts.T_FIELD || k == tc_facts.T_TUPLE || k == tc_facts.T_COLUMN || k == tc_facts.T_INDEX || k == tc_facts.T_SLICE || k == tc_facts.T_VEC_INDEX || k == tc_facts.T_VEC_SLICE || k == tc_facts.T_GLOBAL || k == tc_facts.T_BIFN || k == tc_facts.T_OLD || k == tc_facts.T_BUILTIN;
+            if !is_pure { return true; }
+        }
+        let nlo = eu - x.tree.size.as_slice()[eu] as usize;
+        for n in nlo..eu + 1 {
+            let co = x.fx.co.as_slice()[n];
+            let ck = co & tc_facts.C_KIND;
+            if ck == tc_facts.C_STRING_STR || ck == tc_facts.C_FMT_STR || ck == tc_facts.C_UNK { return true; }
+            if co & tc_facts.C_REBORROW != 0 && tc_facts.taken(co) == tc_facts.TAKE_UNK { return true; }
+        }
+        for n in nlo..eu + 1 {
+            let t = self.nty(x, n as% u32);
+            if !self.going() { return true; }
+            if t != NONE && (self.tab.tag_of(t) == types.TK_FN || self.needs_drop(x, t)) { return true; }
+            if !self.going() { return true; }
+        }
+        return false;
+    }
+
+    fn trace_save(&mut self, x: &lw.In) -> (bool, u64, u32) {
+        let save = x.kn.errtrace_save;
+        let restore = x.kn.errtrace_restore;
+        if save == NONE || restore == NONE || !self.open() { return (true, lw.NO, NONE); }
+        let empty = vec.Vec::<u32>.new();
+        let trace = self.inst_sig(x, save, empty.as_slice());
+        if !self.going() { return (false, lw.NO, NONE); }
+        if trace == NONE { return (true, lw.NO, NONE); }
+        let r2 = self.inst_sig(x, restore, empty.as_slice());
+        if !self.going() { return (false, lw.NO, NONE); }
+        if r2 == NONE { return (true, lw.NO, NONE); }
+        let f = self.req_inst(x, save, empty.as_slice());
+        let rt = self.ret_of(trace);
+        if rt == NONE { return (self.going(), lw.NO, NONE); }
+        let v = self.inst(irt.IR_T_KW_CALL, NONE, rt, &[lw.opnd(model.O_FUNC, f)]);
+        if v == lw.NO { return (self.going(), lw.NO, NONE); }
+        let (p, _) = self.spill(x, v, trace);
+        return (true, p, trace);
+    }
+
+    fn trace_restore(&mut self, x: &lw.In, p: u64, trace: u32) {
+        let restore = x.kn.errtrace_restore;
+        if restore == NONE || !self.open() { return; }
+        let empty = vec.Vec::<u32>.new();
+        let r2 = self.inst_sig(x, restore, empty.as_slice());
+        if !self.going() || r2 == NONE || self.sig.len() == 0 { return; }
+        let want = self.sig.as_slice()[0];
+        let from_ty = self.t_ref(true, trace);
+        let a = self.convert_ptr(p, from_ty, want);
+        let f = self.req_inst(x, restore, empty.as_slice());
+        let _ = self.inst(irt.IR_T_KW_CALL, NONE, NONE, &[lw.opnd(model.O_FUNC, f), a]);
+        self.f.last_blk = NONE;
+        self.f.last_site = NONE;
+    }
+
+    fn contract_fail(&mut self, x: &lw.In, cl: u32, e: u32, at: u32) {
+        let line = self.clause_line(x, cl);
+        let s = self.string(x, line.as_slice());
+        let decl = if at != NONE then x.kn.ensures_failed else x.kn.requires_failed;
+        let first = x.tree.tok.as_slice()[e as usize];
+        let err_at = if at != NONE then at else first;
+        if decl == NONE {
+            self.internal(err_at, "`runtime.panic` has no contract failure fn");
+            return;
+        }
+        self.f.last_blk = NONE;
+        self.f.last_site = NONE;
+        let here = self.site(x, first);
+        let saved = self.f.b.site;
+        self.set_site(here);
+        let row = if at != NONE then self.site(x, at) else NONE;
+        self.call_runtime(x, decl, &[lw.opnd(model.O_STR, s)], row, err_at);
+        self.unreachable();
+        self.set_site(saved);
+    }
+
+    fn clause_line(&self, x: &lw.In, cl: u32) -> vec.Vec<u8> {
+        let mut out = vec.Vec::<u8>.new();
+        let tok0 = x.tree.tok.as_slice()[cl as usize];
+        let close = x.mate[(tok0 + 1) as usize];
+        if close == NONE { return out; }
+        let file = x.file[self.it as usize] as usize;
+        let src = x.set.file(file);
+        let a = x.t.start.as_slice()[tok0 as usize] as usize;
+        let b = x.t.start.as_slice()[close as usize] as usize + 1;
+        let mut in_ws = false;
+        let mut ws_nl = false;
+        let mut ws_lo: usize = 0;
+        let mut ws_hi: usize = 0;
+        for i in a..b {
+            let ch = src[i];
+            if is_ws(ch) {
+                if !in_ws {
+                    ws_lo = i;
+                    in_ws = true;
+                    ws_nl = false;
+                }
+                ws_hi = i + 1;
+                if ch == 10 || ch == 13 { ws_nl = true; }
+                continue;
+            }
+            if in_ws {
+                if ws_nl {
+                    out.push(32);
+                } else {
+                    out.extend_from_slice(&src[ws_lo..ws_hi]);
+                }
+                in_ws = false;
+            }
+            out.push(ch);
+        }
+        return out;
     }
 }
