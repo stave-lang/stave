@@ -3,21 +3,337 @@
 // tables its shapes need and no others: `define` declares and defines them in the image (the
 // module level calls it), `v_compress_packed` is the table-driven lowering (`simd_shape` falls
 // back to lanes where a shape has none).
+import asm;
 import cg;
+import inst;
+import simd;
+import stubs;
+import vex;
+import vex_ops;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
 import ir.model;
+import ir.vtypes;
 import obj.image;
+import std.vec;
+
+// A shuffle table; `expand`: the inverse permutation.
+pub enum Tab {
+    Lanes8 { expand: bool },
+    Pairs4 { expand: bool },
+    Shuf { w: u32, expand: bool },
+    Slide,
+}
+
+impl Copy for Tab {}
+
+impl Tab {
+    pub fn index(self) -> usize {
+        return match self {
+            Tab.Lanes8.{ expand } => if expand then 1usize else 0usize,
+            Tab.Pairs4.{ expand } => 2usize + (if expand then 1usize else 0usize),
+            Tab.Shuf.{ w, expand } => 4usize + 2usize * ((w.ctz() as usize) - 1usize) + (if expand then 1usize else 0usize),
+            Tab.Slide => 10usize,
+        };
+    }
+
+    pub fn all() -> [Tab; cg.NTAB] {
+        return [
+            Tab.Lanes8.{ expand: false },
+            Tab.Lanes8.{ expand: true },
+            Tab.Pairs4.{ expand: false },
+            Tab.Pairs4.{ expand: true },
+            Tab.Shuf.{ w: 2, expand: false },
+            Tab.Shuf.{ w: 2, expand: true },
+            Tab.Shuf.{ w: 4, expand: false },
+            Tab.Shuf.{ w: 4, expand: true },
+            Tab.Shuf.{ w: 8, expand: false },
+            Tab.Shuf.{ w: 8, expand: true },
+            Tab.Slide,
+        ];
+    }
+
+    pub fn push_name(self, buf: &mut vec.Vec<u8>) {
+        match self {
+            Tab.Lanes8.{ expand } => {
+                bytes.push_str(buf, if expand then "__stave_expand" else "__stave_compress");
+                bytes.push_str(buf, ".lanes8");
+            }
+            Tab.Pairs4.{ expand } => {
+                bytes.push_str(buf, if expand then "__stave_expand" else "__stave_compress");
+                bytes.push_str(buf, ".pairs4");
+            }
+            Tab.Shuf.{ w, expand } => {
+                bytes.push_str(buf, if expand then "__stave_expand" else "__stave_compress");
+                bytes.push_str(buf, ".shuf");
+                bytes.push_u32(buf, w * 8);
+            }
+            Tab.Slide => { bytes.push_str(buf, "__stave_compress.slide"); }
+        }
+    }
+
+    pub fn bytes(self) -> vec.Vec<u8> {
+        match self {
+            Tab.Lanes8.{ expand } => { return entries(8, 1, expand); }
+            Tab.Pairs4.{ expand } => { return entries(4, 2, expand); }
+            Tab.Shuf.{ w, expand } => { return entries(16 / w, w, expand); }
+            Tab.Slide => {
+                let mut v = vec.Vec::<u8>.with_capacity(64);
+                for _ in 0..2usize {
+                    for _ in 0..16usize {
+                        v.push(0x80u8);
+                    }
+                    for b in 0..16u8 {
+                        v.push(b);
+                    }
+                }
+                return v;
+            }
+        }
+    }
+}
+
+// One entry per `n`-bit mask, `unit` index bytes per lane: lane p takes source lane s as bytes
+// `s * unit ..`, or `0x80` (zero) where it takes none.
+fn entries(n: u32, unit: u32, expand: bool) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.with_capacity(((n * unit) as usize) << (n as usize));
+    let limit = 1u32 << n;
+    for m in 0..limit {
+        let mut src = [0u32; 8];
+        let mut has = [false; 8];
+        let mut k: u32 = 0;
+        for j in 0..n {
+            if ((m >> j) & 1) != 0 {
+                if expand {
+                    src[j as usize] = k;
+                    has[j as usize] = true;
+                } else {
+                    src[k as usize] = j;
+                    has[k as usize] = true;
+                }
+                k = k + 1;
+            }
+        }
+        for p in 0..(n as usize) {
+            for b in 0..unit {
+                v.push(if has[p] then ((src[p] * unit + b) as% u8) else 0x80u8);
+            }
+        }
+    }
+    return v;
+}
+
+// The tables `compress` (`expand`) of `n` lanes of `w` bytes uses, or false: lane by lane.
+fn shape_tabs(avx2: bool, w: u32, n: u32, expand: bool) -> (bool, u8, Tab, Tab) {
+    let size = w * n;
+    if size > 32 || (size > 16 && !avx2) { return (false, 0, Tab.Slide, Tab.Slide); }
+    if w == 4 && size > 16 { return (true, 1, Tab.Lanes8.{ expand: expand }, Tab.Slide); }
+    if w == 8 && size > 16 { return (true, 1, Tab.Pairs4.{ expand: expand }, Tab.Slide); }
+    if w == 2 && size > 16 { return (true, 2, Tab.Shuf.{ w: w, expand: expand }, Tab.Slide); }
+    if w == 1 && size > 16 { return (true, 2, Tab.Lanes8.{ expand: expand }, Tab.Slide); }
+    if w == 1 && n > 8 && !expand { return (true, 2, Tab.Lanes8.{ expand: expand }, Tab.Slide); }
+    if w == 1 { return (true, 1, Tab.Lanes8.{ expand: expand }, Tab.Slide); }
+    return (true, 1, Tab.Shuf.{ w: w, expand: expand }, Tab.Slide);
+}
 
 // Defines the tables the `compress` / `expand` shapes of `m` use, for fns of the module
 // `baseline` and their own features: per table of `cg.NTAB` its symbol, `cg.NONE` for a table
 // no shape needs.
 pub fn define(m: &model.Module, baseline: u64, img: &mut image.Image) -> Result<[u32; cg.NTAB], cg.Fault> {
-    return Result.Err(cg.not_built("compress.define"));
+    let mut used = [false; cg.NTAB];
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let avx2 = cg.Feats.of(baseline | m.fn_feat.as_slice()[f]).avx2;
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        for b in blo..blo + (m.fn_blk_n.as_slice()[f] as usize) {
+            let ilo = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in ilo..ilo + (m.blk_ins_n.as_slice()[b] as usize) {
+                let op = m.ins_op.as_slice()[i];
+                if op != tk.IR_T_VEC_DOT_COMPRESS && op != tk.IR_T_VEC_DOT_EXPAND { continue; }
+                let t = m.ins_ty.as_slice()[i];
+                if t == cg.NONE { continue; }
+                let (ok, _, lane, n) = vtypes.vec_shape(m, t);
+                if !ok { continue; }
+                let (has, cnt, t0, t1) = shape_tabs(avx2, vtypes.lane_bits(lane) / 8, n, op == tk.IR_T_VEC_DOT_EXPAND);
+                if !has { continue; }
+                if cnt >= 1 { used[t0.index()] = true; }
+                if cnt >= 2 { used[t1.index()] = true; }
+            }
+        }
+    }
+    let all = Tab.all();
+    let mut syms = [cg.NONE; cg.NTAB];
+    let mut name = vec.Vec::<u8>.new();
+    for k in 0..cg.NTAB {
+        if !used[k] { continue; }
+        let t = all[k];
+        name.clear();
+        t.push_name(&mut name);
+        let b = t.bytes();
+        // 16: a legacy SSE `pshufb` reads a 16-byte entry as an aligned memory operand
+        syms[k] = stubs.rodata(img, name.as_slice(), b.as_slice(), 16)?;
+    }
+    return Result.Ok(syms);
 }
 
 impl cg.Cg {
+    // g = the address of table t.
+    fn tab_addr(&mut self, t: Tab, g: asm.Gpr) -> Result<(), cg.Fault> {
+        let s = self.cx.ctab[t.index()];
+        if s == cg.NONE { return Result.Err(cg.bad("internal: no compress table in the image")); }
+        return cg.ck(self.a.lea(asm.Size.Q, g, asm.Mem.rip_sym(s, 0)));
+    }
+
+    // d = pshufb(v, ctl) (128 bits).
+    fn shuf(&mut self, d: asm.Xmm, v: asm.Xmm, ctl: asm.XRm) -> Result<(), cg.Fault> {
+        if self.vex() {
+            let vrm = match ctl {
+                asm.XRm.X(x) => vex.VRm.R(vex.VReg.X(x)),
+                asm.XRm.M(m) => vex.VRm.M(m),
+            };
+            return cg.ck(self.a.vex_bin(vex_ops.VBin.Pshufb, d, v, vrm));
+        }
+        self.vmov(false, d, v)?;
+        return cg.ck(self.a.sse_bin(vex_ops.VBin.Pshufb, d, ctl));
+    }
+
+    // x = [m], 8 bytes, zero above.
+    fn movq_load(&mut self, x: asm.Xmm, m: asm.Mem) -> Result<(), cg.Fault> {
+        if self.vex() { return cg.ck(self.a.vex_un(vex_ops.VUn.Movq, x, vex.VRm.M(m))); }
+        return cg.ck(self.a.sse_un(vex_ops.VUn.Movq, x, asm.XRm.M(m)));
+    }
+
+    // x = [m], 16 bytes, unaligned.
+    fn movdqu_load(&mut self, x: asm.Xmm, m: asm.Mem) -> Result<(), cg.Fault> {
+        if self.vex() { return cg.ck(self.a.vex_un(vex_ops.VUn.Movdqu, x, vex.VRm.M(m))); }
+        return cg.ck(self.a.sse_un(vex_ops.VUn.Movdqu, x, asm.XRm.M(m)));
+    }
+
     // The table-driven form of `vec.compress` (`expand`: `vec.expand`), where the shape has
     // one; false: nothing emitted.
     pub fn v_compress_packed(&mut self, expand: bool, a: cg.Opnd, m: cg.Opnd, rt: u32, rv: u32) -> Result<bool, cg.Fault> {
-        return Result.Err(cg.not_built("compress.v_compress_packed"));
+        let sh = self.vshape(rt)?;
+        let (has, _, _, _) = shape_tabs(self.fx.avx2, sh.w, sh.n, expand);
+        if !has { return Result.Ok(false); }
+        let mx = self.vread(m, sh.size)?;
+        let bits = self.alloc_g()?;
+        self.vmask_bits(bits, mx, sh)?;
+        if sh.wide() && sh.w >= 4 {
+            let x = self.vget(a, sh.size)?;
+            let t = if sh.w == 4 then Tab.Lanes8.{ expand: expand } else Tab.Pairs4.{ expand: expand };
+            self.tab_addr(t, cg.S1)?;
+            let _ = self.vform(true)?;
+            cg.ck(self.a.vex_un(vex_ops.VUn.Pmovsxbd, simd.y(cg.xs0()), vex.VRm.M(asm.Mem.index(cg.S1, bits, asm.Scale.S8, 0))))?;
+            cg.ck(self.a.vex_bin(vex_ops.VBin.Permd, simd.y(x), simd.y(cg.xs0()), vex.VRm.R(vex.VReg.Y(simd.y(x)))))?;
+            cg.ck(self.a.vex_shift_i(vex_ops.VShiftI.Psrad, simd.y(cg.xs0()), simd.y(cg.xs0()), 31))?;
+            cg.ck(self.a.vex_bin(vex_ops.VBin.Pandn, simd.y(x), simd.y(cg.xs0()), vex.VRm.R(vex.VReg.Y(simd.y(x)))))?;
+            self.vput(rv, x, sh.size)?;
+            return Result.Ok(true);
+        }
+        if !sh.wide() {
+            let v = self.vread(a, sh.size)?;
+            let d = self.alloc_x()?;
+            self.part128(expand, sh, d, v, bits)?;
+            self.vput(rv, d, sh.size)?;
+            return Result.Ok(true);
+        }
+        // 8/16-bit lanes in two 128-bit halves
+        let v = self.vread(a, sh.size)?;
+        let nh = sh.n / 2;
+        let half = simd.Sh.{ lane: sh.lane, n: nh, w: sh.w, size: 16 };
+        let hb = self.alloc_g()?;
+        let cnt = self.alloc_g()?;
+        self.a.mov_rr(asm.Size.D, hb, bits);
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, asm.Size.D, asm.Rm.R(hb), nh as% u8))?;
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, bits, (1i64 << (nh as i64)) - 1))?;
+        cg.ck(self.a.popcnt(asm.Size.D, cnt, asm.Rm.R(bits)))?;
+        let scale = if sh.w == 2 then asm.Scale.S2 else asm.Scale.S1;
+        let d = self.alloc_x()?;
+        let vh = self.alloc_x()?;
+        let rh = self.alloc_x()?;
+        self.vhigh(vh, v)?;
+        let mut hi = vh;
+        if expand {
+            self.part128(true, half, d, v, bits)?;
+            // the source lanes from the low count on: v shifted down by their bytes
+            self.tab_addr(Tab.Slide, cg.S1)?;
+            self.movdqu_load(cg.xs0(), asm.Mem.index(cg.S1, cnt, scale, 16))?;
+            self.shuf(rh, v, asm.XRm.X(cg.xs0()))?;
+            self.movdqu_load(cg.xs0(), asm.Mem.index(cg.S1, cnt, scale, 32))?;
+            self.shuf(cg.xs1(), vh, asm.XRm.X(cg.xs0()))?;
+            self.vb(vex_ops.VBin.Por, false, rh, cg.xs1())?;
+            self.part128(true, half, vh, rh, hb)?;
+            hi = vh;
+        } else {
+            self.part128(false, half, d, v, bits)?;
+            self.part128(false, half, rh, vh, hb)?;
+            // the high half's lanes go up by the low count, across the 128-bit boundary
+            cg.ck(self.a.unary(inst.UnaryOp.Neg, asm.Size.Q, asm.Rm.R(cnt)))?;
+            self.tab_addr(Tab.Slide, cg.S1)?;
+            self.movdqu_load(cg.xs0(), asm.Mem.index(cg.S1, cnt, scale, 16))?;
+            self.shuf(cg.xs1(), rh, asm.XRm.X(cg.xs0()))?;
+            self.vb(vex_ops.VBin.Por, false, d, cg.xs1())?;
+            self.movdqu_load(cg.xs0(), asm.Mem.index(cg.S1, cnt, scale, 32))?;
+            self.shuf(rh, rh, asm.XRm.X(cg.xs0()))?;
+            hi = rh;
+        }
+        let _ = self.vform(true)?;
+        cg.ck(self.a.vex_bin_i(vex_ops.VBinI.Inserti128, simd.y(d), simd.y(d), vex.VRm.R(vex.VReg.X(hi)), 1))?;
+        self.vput(rv, d, sh.size)?;
+        return Result.Ok(true);
+    }
+
+    // d = the compress (expand) of the vector of at most 128 bits in v under the mask bits `bits`
+    // (clobbered), zero above its lanes. Clobbers `cg.xs0()`, `cg.xs1()`, `cg.S0`, `cg.S1`.
+    fn part128(&mut self, expand: bool, sh: simd.Sh, d: asm.Xmm, v: asm.Xmm, bits: asm.Gpr) -> Result<(), cg.Fault> {
+        if sh.w >= 2 {
+            self.tab_addr(Tab.Shuf.{ w: sh.w, expand: expand }, cg.S1)?;
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.D, asm.Rm.R(bits), 4))?;
+            // 16-byte entries of a 16-aligned table: an aligned operand for legacy SSE
+            return self.shuf(d, v, asm.XRm.M(asm.Mem.index(cg.S1, bits, asm.Scale.S1, 0)));
+        }
+        self.tab_addr(Tab.Lanes8.{ expand: expand }, cg.S1)?;
+        if sh.n <= 8 {
+            self.movq_load(cg.xs0(), asm.Mem.index(cg.S1, bits, asm.Scale.S8, 0))?;
+            self.shuf(d, v, asm.XRm.X(cg.xs0()))?;
+            // the entry's upper 8 control bytes were zero: they picked lane 0
+            return self.vu(vex_ops.VUn.Movq, false, d, d);
+        }
+        let hi = self.alloc_g()?;
+        self.a.mov_rr(asm.Size.D, hi, bits);
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, asm.Size.D, asm.Rm.R(hi), 8))?;
+        cg.ck(self.a.movzx(asm.Size.D, bits, asm.Size.B, asm.Rm.R(bits)))?;
+        if expand {
+            // high entry + the low count in every byte: the source lanes after the low ones
+            // (an inactive `0x80` stays at or above `0x80`)
+            let c = self.alloc_g()?;
+            cg.ck(self.a.popcnt(asm.Size.D, c, asm.Rm.R(bits)))?;
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, 0x0101_0101_0101_0101))?;
+            cg.ck(self.a.imul_rr(asm.Size.Q, c, asm.Rm.R(cg.S0)))?;
+            cg.ck(self.a.alu_rm(inst.AluOp.Add, asm.Size.Q, c, asm.Mem.index(cg.S1, hi, asm.Scale.S8, 0)))?;
+            self.vmovd_xg(asm.Size.Q, cg.xs1(), c)?;
+            self.movq_load(cg.xs0(), asm.Mem.index(cg.S1, bits, asm.Scale.S8, 0))?;
+            self.vb(vex_ops.VBin.Punpcklqdq, false, cg.xs0(), cg.xs1())?;
+            return self.shuf(d, v, asm.XRm.X(cg.xs0()));
+        }
+        self.movq_load(cg.xs0(), asm.Mem.index(cg.S1, bits, asm.Scale.S8, 0))?;
+        self.movq_load(cg.xs1(), asm.Mem.index(cg.S1, hi, asm.Scale.S8, 0))?;
+        self.shuf(d, v, asm.XRm.X(cg.xs0()))?;
+        self.vu(vex_ops.VUn.Movq, false, d, d)?;
+        let t = self.alloc_x()?;
+        if self.vex() {
+            cg.ck(self.a.vex_shift_i(vex_ops.VShiftI.Psrldq, t, v, 8))?;
+        } else {
+            self.vmov(false, t, v)?;
+            self.vsh(vex_ops.VShiftI.Psrldq, false, t, 8)?;
+        }
+        self.shuf(t, t, asm.XRm.X(cg.xs1()))?;
+        self.vu(vex_ops.VUn.Movq, false, t, t)?;
+        cg.ck(self.a.popcnt(asm.Size.D, bits, asm.Rm.R(bits)))?;
+        cg.ck(self.a.unary(inst.UnaryOp.Neg, asm.Size.Q, asm.Rm.R(bits)))?;
+        self.tab_addr(Tab.Slide, cg.S1)?;
+        self.movdqu_load(cg.xs0(), asm.Mem.index(cg.S1, bits, asm.Scale.S1, 16))?;
+        self.shuf(t, t, asm.XRm.X(cg.xs0()))?;
+        return self.vb(vex_ops.VBin.Por, false, d, t);
     }
 }
