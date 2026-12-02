@@ -135,7 +135,8 @@ impl lw.Lower {
 
     // `const_cond`, decided now: the form of the condition of `if` node n (`inst.cond_form`;
     // any other node has none), and for a type query the instance's answer: the type it
-    // names is made and its kinds are, then the one rule reads both (`inst.cond_value`).
+    // names (including `Self`) is made and its kinds are, then the one rule reads both
+    // (`inst.cond_value_of`).
     fn fact_cond(&mut self, x: &lw.In, n: u32) -> u8 {
         let k = x.tree.kind.as_slice()[n as usize];
         if k != node_kinds.KIND_IF_STMT && k != node_kinds.KIND_IF_EXPR { return lw.CC_NOT; }
@@ -143,14 +144,15 @@ impl lw.Lower {
         if ks.len() < 2 { return lw.CC_NOT; }
         let (form, neg, r) = self.fact_cond_form(x, self.base + ks[0] as usize);
         if form == inst.CF_NONE { return lw.CC_NOT; }
+        let mut s = NONE;
         if form == inst.CF_DROP {
-            let s = self.sub(x, x.fx.ty.as_slice()[r as usize]);
+            s = self.sub(x, x.fx.ty.as_slice()[r as usize]);
             if !self.going() { return lw.CC_NOT; }
             let _ = self.fact_bits(x, s);
             if !self.going() { return lw.CC_NOT; }
         }
         let ix = lw.inst_in(x, &self.bk);
-        let v = inst.cond_value(&ix, &self.tab, &mut self.ix, form, neg, r);
+        let v = inst.cond_value_of(&ix, &self.tab, &mut self.ix, form, neg, s);
         if v == 2 {
             self.unsupported(lw.U_FACT, "const-if");
             return lw.CC_NOT;

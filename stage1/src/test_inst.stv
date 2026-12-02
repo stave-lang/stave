@@ -51,14 +51,15 @@ struct Checked {
     base: u64,
 }
 
-fn build_env(main_src: &str, extra_std: &str) -> (Checked, lw.Lower) {
+fn build_env_with(main_src: &str, core_src: &str, cell_src: &str, extra_std: &str) -> (Checked, lw.Lower) {
     let mut k = test_kit.kit();
     let mp = k.package("main", false, true, false);
     let sp = k.package("std", true, false, false);
     k.dep(mp, "std", sp);
     k.file(mp, "main", main_src);
-    k.file(sp, "core", MINI_CORE);
+    k.file(sp, "core", core_src);
     k.file(sp, "string", "pub struct String {}\n");
+    if cell_src.len() > 0 { k.file(sp, "cell", cell_src); }
     if extra_std.len() > 0 { k.file(sp, "bag", extra_std); }
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -76,6 +77,10 @@ fn build_env(main_src: &str, extra_std: &str) -> (Checked, lw.Lower) {
     let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
     lo.adopt(&mut sg.cx.tab);
     return (Checked.{ o: o, sg: sg, tc: tc, st: st, cp: cp, m: m, kn: kn, base: base }, lo);
+}
+
+fn build_env(main_src: &str, extra_std: &str) -> (Checked, lw.Lower) {
+    return build_env_with(main_src, MINI_CORE, "", extra_std);
 }
 
 impl Checked {
@@ -418,7 +423,7 @@ test fn resolve_trait_args_builtin_ops_display_and_const_impl() {
     let (g3, _) = inst.trait_method(&ix, &lo.tab, &mut lo.ix, mr.as_slice()[0] as usize, tm_d, tr_d, 0, 1, NONE);
     debug.assert(g1 == inst.TM_OPEN && g2 == inst.TM_OPEN && g3 == inst.TM_OPEN, "trait_method guards reject par>0, NONE tr, NONE self");
     // 7. Rejecting arm: out-of-range row returns RS_NONE and marks U_FACT target.
-    enter_job(&x, &mut lo, cb_d, &[types.GA_VALUE, 4, 0]);
+    enter_job(&x, &mut lo, cb_d, &[types.GA_VALUE, 0, 4]);
     let (rk8, _) = lo.resolve_row(&x, 999999);
     debug.assert(rk8 == lw.RS_NONE && !lo.going() && lo.why == lw.U_FACT, "invalid target row refuses with U_FACT");
 }
@@ -632,4 +637,146 @@ test fn resolve_row_next_direct_fn_and_non_constant_cond() {
         }
     }
     debug.assert(ifs == 2, "both non-constant ifs checked");
+}
+
+test fn unify_dag_25_and_mixed_sub() {
+    let src = "struct Pair<A, B> { a: A, b: B }\nfn take(p: Pair<u32, u8>) {}\nfn main() {}\n";
+    let (p, mut lo) = build_env(src, "");
+    let pair_d = p.decl_of("Pair", decls.DK_STRUCT);
+    let p0 = lo.tab.key(types.TK_PARAM, 0, 0);
+    let u8_ty = lo.tab.int(false, types.W_8);
+    let u16_ty = lo.tab.int(false, types.W_16);
+    let u32_ty = lo.tab.int(false, types.W_32);
+    let u64_ty = lo.tab.int(false, types.W_64);
+    // 25-level doubling tuple DAG: `(p0, p0)` vs `(u32, u32)` resolves linearly.
+    let mut pat_d = p0;
+    let mut con_d = u32_ty;
+    let mut con_d64 = u64_ty;
+    for _ in 0..25usize {
+        lo.tab.begin();
+        lo.tab.push(pat_d);
+        lo.tab.push(pat_d);
+        pat_d = lo.tab.intern(types.TK_TUPLE, 0, 0);
+        lo.tab.begin();
+        lo.tab.push(con_d);
+        lo.tab.push(con_d);
+        con_d = lo.tab.intern(types.TK_TUPLE, 0, 0);
+        lo.tab.begin();
+        lo.tab.push(con_d64);
+        lo.tab.push(con_d64);
+        con_d64 = lo.tab.intern(types.TK_TUPLE, 0, 0);
+    }
+    lo.tab.begin();
+    lo.tab.push(pat_d);
+    lo.tab.push(pat_d);
+    let pat_pair = lo.tab.intern(types.TK_TUPLE, 0, 0);
+    lo.tab.begin();
+    lo.tab.push(con_d);
+    lo.tab.push(con_d64);
+    let con_bad = lo.tab.intern(types.TK_TUPLE, 0, 0);
+    // `Pair<T, u8>` with `Pair<u32, u8>` already interned (no prior `sub_in` on `Pair<T, u8>`).
+    let pair_t_u8 = adt_ty(&mut lo.tab, pair_d, &[p0, u8_ty]);
+    let pair_u32_u8 = lo.tab.find(types.TK_ADT, pair_d, 0, &[types.GA_TYPE, u32_ty, 0, types.GA_TYPE, u8_ty, 0]);
+    let pair_t_u16 = adt_ty(&mut lo.tab, pair_d, &[p0, u16_ty]);
+    debug.assert(pair_u32_u8 != NONE, "Pair<u32, u8> already interned");
+    let x = p.lw_in();
+    let ix = lw.inst_in(&x, &lo.bk);
+    let mut out = vec.Vec::<u32>.new();
+    for _ in 0..3usize {
+        out.push(NONE);
+    }
+    debug.assert(ix.unify(&lo.tab, &mut lo.ix, pat_d, con_d, &mut out) && out.as_slice().eq(&[types.GA_TYPE, u32_ty, 0]), "25-level DAG unifies and binds T");
+    out.clear();
+    for _ in 0..3usize {
+        out.push(NONE);
+    }
+    debug.assert(!ix.unify(&lo.tab, &mut lo.ix, pat_pair, con_bad, &mut out), "conflicting 25-level DAG rejects");
+    lo.ix.enter(&[types.GA_TYPE, u32_ty, 0]);
+    debug.assert(ix.sub(&lo.tab, &mut lo.ix, pair_t_u8) == pair_u32_u8, "non-interning sub keeps concrete sibling arg in Pair<T, u8>");
+    debug.assert(ix.sub(&lo.tab, &mut lo.ix, pair_t_u16) == NONE, "non-interning sub misses uninterned Pair<u32, u16>");
+}
+
+test fn needs_drop_and_const_cond_self() {
+    let src = "struct D { v: u32 }\nimpl Drop for D { fn drop(&mut self) {} }\nstruct P { v: u32 }\nfn f() -> u32 {\n    if needs_drop::<u32>() { return 1; }\n    return 2;\n}\nfn main() {}\n";
+    let (mut p, mut lo) = build_env(src, "");
+    let empty = vec.Vec::<u32>.new();
+    let d_d = p.decl_of("D", decls.DK_STRUCT);
+    let p_d = p.decl_of("P", decls.DK_STRUCT);
+    let f_d = p.decl_of("f", decls.DK_FN);
+    let d_ty = adt_ty(&mut lo.tab, d_d, empty.as_slice());
+    let p_ty = adt_ty(&mut lo.tab, p_d, empty.as_slice());
+    let u32_ty = lo.tab.int(false, types.W_32);
+    let self_tk = lo.tab.key(types.TK_SELF, 0, 0);
+    let if_f = p.first_if(f_d);
+    let bifn_rows = p.rows_in(f_d, tc_facts.T_BIFN);
+    debug.assert(if_f != NONE && bifn_rows.len() == 1, "f has one needs_drop if");
+    let r_nd = bifn_rows.as_slice()[0];
+    p.tc.fx.ty.as_mut_slice()[r_nd as usize] = self_tk;
+    let x = p.lw_in();
+    let ix = lw.inst_in(&x, &lo.bk);
+    lo.ix.leave();
+    debug.assert(ix.needs_drop(&lo.tab, &mut lo.ix, self_tk) == 2, "TK_SELF outside instance is unknown (2)");
+    lo.ix.enter(&[types.GA_TYPE, u32_ty, 0]);
+    debug.assert(ix.needs_drop(&lo.tab, &mut lo.ix, self_tk) == 2, "TK_SELF inside instance is unknown (2)");
+    debug.assert(inst.cond_value(&ix, &lo.tab, &mut lo.ix, inst.CF_DROP, false, r_nd) == 2, "cond_value returns 2 for TK_SELF");
+    enter_job(&x, &mut lo, f_d, empty.as_slice());
+    debug.assert(lo.const_cond(&x, if_f) == lw.CC_NOT && !lo.going() && lo.why == lw.U_FACT, "fact_cond refuses unresolved Self");
+    enter_job(&x, &mut lo, f_d, empty.as_slice());
+    lo.self_ty = d_ty;
+    debug.assert(lo.const_cond(&x, if_f) == lw.CC_TRUE && lo.going(), "fact_cond resolves Self to D -> CC_TRUE");
+    enter_job(&x, &mut lo, f_d, empty.as_slice());
+    lo.self_ty = p_ty;
+    debug.assert(lo.const_cond(&x, if_f) == lw.CC_FALSE && lo.going(), "fact_cond resolves Self to P -> CC_FALSE");
+}
+
+test fn traits_one_node_coinductive_self_loop() {
+    let core = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Send {}\npub trait Sync {}\nunsafe(\"coinductive test\") impl<T: Sync> Sync for T {}\n";
+    let cell = "pub struct UnsafeCell<T> { v: T }\n";
+    let src = "import std.cell;\nstruct Node { next: *const Node }\nfn main() {}\n";
+    let (p, mut lo) = build_env_with(src, core, cell, "");
+    let empty = vec.Vec::<u32>.new();
+    let uc_d = p.decl_of("UnsafeCell", decls.DK_STRUCT);
+    let node_d = p.decl_of("Node", decls.DK_STRUCT);
+    let u8_ty = lo.tab.int(false, types.W_8);
+    let uc_u8 = adt_ty(&mut lo.tab, uc_d, &[u8_ty]);
+    let node_ty = adt_ty(&mut lo.tab, node_d, empty.as_slice());
+    let sync_tr = lo.tq.tr.lang.sync;
+    let send_tr = lo.tq.tr.lang.send;
+    debug.assert(sync_tr != NONE && send_tr != NONE, "Send and Sync registered");
+    let g_sync = lo.tq.tr.goal_env(&lo.tab, 0, uc_u8, sync_tr, empty.as_slice());
+    lo.tq.tr.expand(&mut lo.tab, &p.sg, &lo.tq.sh, &mut lo.tq.pa);
+    lo.tq.tr.solve();
+    debug.assert(lo.tq.tr.decided(g_sync) && lo.tq.tr.is(g_sync), "1-node coinductive Sync self-loop holds");
+    let g_send = lo.tq.tr.goal_env(&lo.tab, 0, node_ty, send_tr, empty.as_slice());
+    lo.tq.tr.expand(&mut lo.tab, &p.sg, &lo.tq.sh, &mut lo.tq.pa);
+    lo.tq.tr.solve();
+    debug.assert(lo.tq.tr.decided(g_send) && !lo.tq.tr.is(g_send), "Node with *const Node is not Send");
+}
+
+test fn bkinds_extend_preserves_deep_across_existing_rows() {
+    let src = "view struct VD { r: &u32 }\nimpl Drop for VD { fn drop(&mut self) {} }\nview struct Wrap<T: view> { v: T }\nfn keep(v: VD) {}\nfn main() {}\n";
+    let (mut p, mut lo) = build_env(src, "");
+    let empty = vec.Vec::<u32>.new();
+    let vd_d = p.decl_of("VD", decls.DK_STRUCT);
+    let wrap_d = p.decl_of("Wrap", decls.DK_STRUCT);
+    let vd_ty = adt_ty(&mut lo.tab, vd_d, empty.as_slice());
+    let u32_ty = lo.tab.int(false, types.W_32);
+    debug.assert(lo.bk.row(0, vd_ty) != NONE && (lo.bk.at(0, vd_ty) & bkinds.B_DEEP) != 0, "VD already in bkinds with B_DEEP");
+    let wrap_vd = adt_ty(&mut lo.tab, wrap_d, &[vd_ty]);
+    lo.tab.begin();
+    lo.tab.push(vd_ty);
+    lo.tab.push(u32_ty);
+    let tup_vd = lo.tab.intern(types.TK_TUPLE, 0, 0);
+    debug.assert(lo.bk.row(0, wrap_vd) == NONE && lo.bk.row(0, tup_vd) == NONE, "Wrap<VD> and (VD, u32) are not yet in bkinds");
+    let roots = [wrap_vd, tup_vd];
+    bkinds.extend(&mut lo.bk, &mut lo.tq, &p.sg, &mut lo.tab, &p.o.ds, &p.o.md, &roots);
+    let wb = lo.bk.at(0, wrap_vd);
+    let tb = lo.bk.at(0, tup_vd);
+    debug.assert((wb & bkinds.B_KNOWN) != 0 && (wb & bkinds.B_DROP) != 0 && (wb & bkinds.B_REF) != 0 && (wb & bkinds.B_DEEP) != 0 && (wb & bkinds.B_DROP_IMPL) == 0, "Wrap<VD> keeps B_DEEP through existing VD row");
+    debug.assert((tb & bkinds.B_KNOWN) != 0 && (tb & bkinds.B_DROP) != 0 && (tb & bkinds.B_REF) != 0 && (tb & bkinds.B_DEEP) != 0 && (tb & bkinds.B_DROP_IMPL) == 0, "(VD, u32) keeps B_DEEP through existing VD row");
+    lo.adopt(&mut p.sg.cx.tab);
+    mem.swap(&mut p.tc.tq, &mut lo.tq);
+    let re = [0u32, 0u32];
+    let fresh = bkinds.build_roots(&mut p.tc, &mut p.sg, &p.o.ds, &p.o.md, &re, &roots);
+    debug.assert(lo.bk.at(0, wrap_vd) == fresh.at(0, wrap_vd) && lo.bk.at(0, tup_vd) == fresh.at(0, tup_vd), "extend matches fresh build_roots for deep existing rows");
 }
