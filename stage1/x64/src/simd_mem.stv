@@ -5,11 +5,19 @@
 import asm;
 import cg;
 import inst;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
 import ir.types;
 import ir.vtypes;
 import simd;
 import vex;
 import vex_ops;
+
+fn foldable_vload_user(op: u16) -> bool {
+    if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV { return true; }
+    if op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP { return true; }
+    return op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR;
+}
 
 // The length of a vector memory operand: a slice's, in a register, or an array's.
 pub enum VLen {
@@ -131,6 +139,36 @@ impl cg.Cg {
         if flt { return (true, vex_ops.VBin.Maskmovpd, vex_ops.VMaskStore.Maskmovpd); }
         if sh.w == 4 { return (true, vex_ops.VBin.Pmaskmovd, vex_ops.VMaskStore.Pmaskmovd); }
         return (true, vex_ops.VBin.Pmaskmovq, vex_ops.VMaskStore.Pmaskmovq);
+    }
+
+    // Release: whether the `vec.load` i of a whole xmm/ymm is left to the vector op right after
+    // it, its only reader, as that op's second operand (VEX only: legacy SSE memory operands must
+    // be aligned).
+    pub fn fold_vload(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        if self.op(i) != tk.IR_T_VEC_DOT_LOAD || !self.vex() || i + 1 >= ih { return Result.Ok(false); }
+        let v = self.ins_res(i);
+        let t = self.ins_ty(i);
+        if v == cg.NONE || t == cg.NONE { return Result.Ok(false); }
+        if !foldable_vload_user(self.op(i + 1)) { return Result.Ok(false); }
+        let a1 = self.args(i + 1);
+        if a1.n != 2 { return Result.Ok(false); }
+        let x = self.arg(a1, 0)?;
+        let y = self.arg(a1, 1)?;
+        if y.kind != model.O_VALUE || y.id != v || (x.kind == model.O_VALUE && x.id == v) { return Result.Ok(false); }
+        let r1 = self.ins_res(i + 1);
+        if r1 == cg.NONE || ((r1 as usize) < self.an.used.len() && !self.an.used[r1 as usize]) {
+            return Result.Ok(false);
+        }
+        if self.ins_ty(i + 1) != t || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 {
+            return Result.Ok(false);
+        }
+        if self.vshape(t)?.size < 16 { return Result.Ok(false); }
+        let a0 = self.args(i);
+        for k in 0..a0.n {
+            self.extend_use(self.arg(a0, k)?, self.pos + 1);
+        }
+        self.folded[v as usize] = i;
+        return Result.Ok(true);
     }
 
     // `vec.load` (`aligned`: `vec.load_aligned`) of type rt from element i of s.

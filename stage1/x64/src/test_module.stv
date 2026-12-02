@@ -54,16 +54,14 @@ test fn another_machine_is_refused() {
     debug.assert(img.len() == 0, "nothing declared");
 }
 
-test fn reserve_slots_and_pending_fns() {
+test fn reserve_slots_and_defined_release_fns() {
     let ld = small();
     let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
     let slots = [cg.NONE, 4u32, 1u32];
-    // release mode: no release body is built, so every fn stays pending
     match module.emit(&ld.m, true, features.baseline(ld.m.target), &slots, &mut img) {
         Result.Ok(e) => {
             debug.assert(e.reserve_count == 5, "the highest slot read, plus one");
-            debug.assert(e.pending.len() == 2 && e.pending.as_slice()[0] == 0 && e.pending.as_slice()[1] == 1, "every fn pending, in text order");
-            debug.assert(e.pending_entry.row(0).eq(mem.str_bytes("func.release")), "the entry not built");
+            debug.assert(e.pending.len() == 0, "every release fn is built");
             debug.assert(e.pc_row_sym.len() == 2 && e.pc_row_site.as_slice()[0] == cg.NONE, "a PC row per fn, no name site");
             match module.finish(&mut img, &e) {
                 Result.Ok(u) => {}
@@ -71,7 +69,8 @@ test fn reserve_slots_and_pending_fns() {
             }
             debug.assert(img.size(e.reserve_table as usize) == 40, "five zero slots");
             debug.assert(img.size(e.stack_table as usize) == 24, "the empty stack table");
-            debug.assert(img.kind(e.func_syms.as_slice()[1] as usize) == image.S_UNDEF, "a pending fn stays undefined");
+            debug.assert(img.kind(e.func_syms.as_slice()[0] as usize) == image.S_FUNC, "entry defined");
+            debug.assert(img.kind(e.func_syms.as_slice()[1] as usize) == image.S_FUNC, "main defined");
         }
         Result.Err(f) => { debug.assert(false, "the module emits"); }
     }
@@ -136,7 +135,7 @@ test fn the_first_known_fn_wins() {
 }
 
 // `small` plus an export with symbol `sym`, emitted and finished; the fault text, or `ok` and
-// whether the symbol is still undefined.
+// whether the symbol is undefined or defined.
 fn export_as(sym: &str) -> vec.Vec<u8> {
     let head = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u size", "type t1 ptr const t0", "type t2 int s 32", "main @1", "fn @0 runtime.start.entry(t1) known {", "b0(%0: t1):", "  %1 = call t2 @1", "  unreachable", "}", "fn @1 main.main() -> t2 {", "b0():", "  ret 0", "}"];
     let mut o = vec.Vec::<u8>.new();
@@ -152,7 +151,6 @@ fn export_as(sym: &str) -> vec.Vec<u8> {
     let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
     let none = [0u32; 0];
     let mut out = vec.Vec::<u8>.new();
-    // release mode: no release body is built, so the export stays pending
     match module.emit(&ld.m, true, features.baseline(ld.m.target), &none, &mut img) {
         Result.Ok(e) => {
             match module.finish(&mut img, &e) {
@@ -168,12 +166,12 @@ fn export_as(sym: &str) -> vec.Vec<u8> {
     return out;
 }
 
-test fn a_pending_export_keeps_the_later_symbols_stage0_gives_it() {
+test fn a_release_export_keeps_the_later_symbols_stage0_gives_it() {
     debug.assert(export_as("_start").as_slice().eq(mem.str_bytes("symbol `_start` defined twice")), "`_start` twice");
     debug.assert(export_as("__stave_pc_table").as_slice().eq(mem.str_bytes("symbol `__stave_pc_table` defined twice")), "the PC table twice");
-    debug.assert(export_as("__stave_stack_table").as_slice().eq(mem.str_bytes("ok undef")), "the fn is the stack table");
-    debug.assert(export_as("__stave_reserve_table").as_slice().eq(mem.str_bytes("ok undef")), "the fn is the reserve table");
-    debug.assert(export_as("app_x").as_slice().eq(mem.str_bytes("ok undef")), "no clash");
+    debug.assert(export_as("__stave_stack_table").as_slice().eq(mem.str_bytes("ok defined")), "the fn is the stack table");
+    debug.assert(export_as("__stave_reserve_table").as_slice().eq(mem.str_bytes("ok defined")), "the fn is the reserve table");
+    debug.assert(export_as("app_x").as_slice().eq(mem.str_bytes("ok defined")), "no clash");
 }
 
 test fn image_refusals() {

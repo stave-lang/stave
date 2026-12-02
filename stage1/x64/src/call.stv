@@ -6,6 +6,7 @@ import asm;
 import cg;
 import inst;
 import ir.model;
+import std.vec;
 
 impl cg.Cg {
     // The call ABI of a signature in this fn's classes (`ret`: `cg.NONE` for none); a type
@@ -149,7 +150,17 @@ impl cg.Cg {
             _ => {}
         }
         if (args.n as usize) + nenv != ca.args.len() { return Result.Err(cg.bad("call argument count differs from the callee's parameters")); }
-        self.spill_caller_saved()?;
+        let mut is_val = false;
+        match callee {
+            cg.Callee.Val(_) => { is_val = true; }
+            _ => {}
+        }
+        let direct = self.rel && !is_val;
+        if direct {
+            self.save_for_call()?;
+        } else {
+            self.spill_caller_saved()?;
+        }
         let mut res_home: Option<i32> = Option.None;
         match ca.ret {
             abi.RetLoc.Sret => {
@@ -184,7 +195,49 @@ impl cg.Cg {
             }
             Option.None => {}
         }
+        if direct {
+            let mut moves = vec.Vec::<cg.PMove>.new();
+            for k in 0..args.n {
+                let o = self.arg(args, k)?;
+                match ca.args[k as usize] {
+                    abi.Loc.Reg(piece) => {
+                        match piece {
+                            abi.Piece.G(g) => {
+                                let kind = match self.ocls(o, cg.NONE)? {
+                                    abi.VCls.K.{ n, w } => cg.MK.Mask.{ n: n, w: w },
+                                    _ => cg.MK.G,
+                                };
+                                moves.push(cg.PMove.{ dst: cg.PLoc.G(g), src: self.psrc(o)?, kind: kind });
+                            }
+                            abi.Piece.X(x) => {
+                                let p = match self.ocls(o, cg.NONE)? {
+                                    abi.VCls.X(q) => q,
+                                    _ => inst.Prec.F64,
+                                };
+                                moves.push(cg.PMove.{ dst: cg.PLoc.X(x), src: self.psrc(o)?, kind: cg.MK.Float(p) });
+                            }
+                        }
+                    }
+                    abi.Loc.Vec(x) => {
+                        let kind = cg.mk_of(self.ocls(o, cg.NONE)?);
+                        moves.push(cg.PMove.{ dst: cg.PLoc.X(x), src: self.psrc(o)?, kind: kind });
+                    }
+                    _ => {}
+                }
+            }
+            self.par_moves(moves)?;
+            self.drop_caller_saved();
+        }
         for k in 0..args.n {
+            let mut skip = false;
+            if direct {
+                match ca.args[k as usize] {
+                    abi.Loc.Reg(_) => { skip = true; }
+                    abi.Loc.Vec(_) => { skip = true; }
+                    _ => {}
+                }
+            }
+            if skip { continue; }
             let o = self.arg(args, k)?;
             self.reg_arg(o, ca.args[k as usize])?;
         }
@@ -207,6 +260,16 @@ impl cg.Cg {
             Option.None => {}
         }
         if ccall { self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RAX, asm.RAX); }
+        let mut ymm_arg = false;
+        for k in 0..args.n {
+            match ca.args[k as usize] {
+                abi.Loc.Vec(_) => {
+                    if self.ocls(self.arg(args, k)?, cg.NONE)?.wide_at_boundary() { ymm_arg = true; }
+                }
+                _ => {}
+            }
+        }
+        if self.rel && !ymm_arg { self.vclean()?; }
         match callee {
             cg.Callee.Sym(s) => { self.a.call_sym(s); }
             cg.Callee.Val(o) => {
@@ -267,6 +330,11 @@ impl cg.Cg {
                 let x0 = asm.Xmm.of_low(0);
                 match self.vcls(self.vty(res)?)? {
                     abi.VCls.V.{ size } => {
+                        if self.rel {
+                            self.ydirty = size > 16;
+                            self.set_occ(cg.R.X(x0), cg.OCC_TEMP);
+                            return self.vec_bind(res, x0, size);
+                        }
                         let d = self.def_mem(res)?;
                         self.vstore(d, x0, size)?;
                         return self.vclean();
@@ -274,7 +342,7 @@ impl cg.Cg {
                     abi.VCls.K.{ n, w } => {
                         let k = self.alloc_k()?;
                         self.kmask_from_vec(k, x0, n, w)?;
-                        self.vclean()?;
+                        if !self.rel { self.vclean()?; }
                         return self.bind(res, cg.R.K(k));
                     }
                     _ => { return Result.Err(cg.bad("internal: a non-vector result in a vector register")); }

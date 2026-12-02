@@ -111,6 +111,14 @@ fn is_scratch_gpr(g: asm.Gpr) -> bool {
     return g.num() == cg.S0.num() || g.num() == cg.S1.num();
 }
 
+enum AddrForm {
+    None,
+    Scale(asm.Scale),
+    Disp(i32),
+}
+
+impl Copy for AddrForm {}
+
 impl cg.Cg {
     // ---- helpers
 
@@ -124,11 +132,138 @@ impl cg.Cg {
         return Result.Err(cg.bad("pointer operand of a non-pointer type"));
     }
 
-    // `[p]` for a thin pointer operand (a slot address needs no register).
+    // The displacement or index scale an address instruction adds to its base pointer when it
+    // fits one x86 addressing mode.
+    fn addr_form(&self, i: u32) -> Result<AddrForm, cg.Fault> {
+        let a = self.args(i);
+        if a.n < 2 { return Result.Ok(AddrForm.None); }
+        let p = self.arg(a, 0)?;
+        let k = self.arg(a, 1)?;
+        let pt = self.oty(p);
+        if pt == cg.NONE { return Result.Ok(AddrForm.None); }
+        let inner = self.pointee(pt)?;
+        let op = self.op(i);
+        let mut off: i64 = 0;
+        if op == tk.IR_T_ADDR_DOT_FIELD {
+            let (o, _) = self.field(inner, k)?;
+            off = o;
+        } else if op == tk.IR_T_ADDR_DOT_ENUM_FIELD {
+            if a.n < 3 { return Result.Ok(AddrForm.None); }
+            let (o, _) = self.enum_field(inner, k, self.arg(a, 2)?)?;
+            off = o;
+        } else if op == tk.IR_T_ADDR_DOT_ELEM {
+            let tag = if (inner as usize) < self.m.types.len() then self.m.types.tag_of(inner) else types.TK_NEVER;
+            let mut elem = inner;
+            if tag == types.TK_ARRAY {
+                elem = self.m.types.a_of(inner);
+            } else if tag == types.TK_SLICE {
+                return Result.Ok(AddrForm.None);
+            }
+            self.layout_of(elem)?;
+            let (_, stride, _, _) = lay.of(&self.cx.layouts, elem);
+            match self.int_const(k) {
+                Option.Some(c) => { off = (c.lo as% i64) *% (stride as% i64); }
+                Option.None => {
+                    if stride == 1 { return Result.Ok(AddrForm.Scale(asm.Scale.S1)); }
+                    if stride == 2 { return Result.Ok(AddrForm.Scale(asm.Scale.S2)); }
+                    if stride == 4 { return Result.Ok(AddrForm.Scale(asm.Scale.S4)); }
+                    if stride == 8 { return Result.Ok(AddrForm.Scale(asm.Scale.S8)); }
+                    return Result.Ok(AddrForm.None);
+                }
+            }
+        } else {
+            return Result.Ok(AddrForm.None);
+        }
+        if fits_i32(off) { return Result.Ok(AddrForm.Disp(off as% i32)); }
+        return Result.Ok(AddrForm.None);
+    }
+
+    // Release: whether address instruction i is left to the load or store that reads its result:
+    // the result has that one use within WINDOW instructions as the address.
+    pub fn fold_addr(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        let window: u32 = 4;
+        let op = self.op(i);
+        if op != tk.IR_T_ADDR_DOT_ELEM && op != tk.IR_T_ADDR_DOT_FIELD && op != tk.IR_T_ADDR_DOT_ENUM_FIELD {
+            return Result.Ok(false);
+        }
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 {
+            return Result.Ok(false);
+        }
+        let a = self.args(i);
+        if a.n < 2 { return Result.Ok(false); }
+        let base = self.arg(a, 0)?;
+        let index = self.arg(a, 1)?;
+        if base.kind != model.O_VALUE || self.slot_off(base).is_some() { return Result.Ok(false); }
+        let form = self.addr_form(i)?;
+        let mut scaled = false;
+        match form {
+            AddrForm.None => { return Result.Ok(false); }
+            AddrForm.Scale(_) => { scaled = true; }
+            AddrForm.Disp(_) => {}
+        }
+        let lim = if i + 1 + window < ih then i + 1 + window else ih;
+        for k in i + 1..lim {
+            let ka = self.args(k);
+            let mut has_me = false;
+            for j in 0..ka.n {
+                let at = (ka.lo + j) as usize;
+                if self.m.opnd_kind.as_slice()[at] == model.O_VALUE && self.m.opnd_id.as_slice()[at] == v {
+                    has_me = true;
+                    break;
+                }
+            }
+            if !has_me { continue; }
+            let kop = self.op(k);
+            let mut cls = abi.VCls.G.{ bytes: 8, signed: false };
+            if kop == tk.IR_T_KW_LOAD && ka.n == 1 && self.arg(ka, 0)?.id == v && self.arg(ka, 0)?.kind == model.O_VALUE {
+                let kt = self.ins_ty(k);
+                if kt == cg.NONE { return Result.Ok(false); }
+                cls = self.vcls(kt)?;
+            } else if kop == tk.IR_T_KW_STORE && ka.n == 2 && self.arg(ka, 0)?.kind == model.O_VALUE && self.arg(ka, 0)?.id == v && (self.arg(ka, 1)?.kind != model.O_VALUE || self.arg(ka, 1)?.id != v) {
+                cls = self.vcls(self.pointee(self.vty(v)?)?)?;
+            } else {
+                return Result.Ok(false);
+            }
+            if scaled {
+                let bad_cls = match cls {
+                    abi.VCls.M.{ size: _, al: _ } => true,
+                    abi.VCls.V.{ size: _ } => true,
+                    abi.VCls.K.{ n: _, w: _ } => true,
+                    _ => false,
+                };
+                if bad_cls { return Result.Ok(false); }
+            }
+            let at = self.pos + (k - i);
+            self.extend_use(base, at);
+            if scaled { self.extend_use(index, at); }
+            self.folded[v as usize] = i;
+            return Result.Ok(true);
+        }
+        return Result.Ok(false);
+    }
+
+    // `[p]` for a thin pointer operand (a slot address or a folded address needs no register).
     fn ptr_mem(&mut self, p: cg.Opnd) -> Result<asm.Mem, cg.Fault> {
         match self.slot_off(p) {
             Option.Some(off) => { return Result.Ok(asm.Mem.base(asm.RBP, off)); }
             Option.None => {}
+        }
+        if p.kind == model.O_VALUE && (p.id as usize) < self.folded.len() {
+            let i = self.folded[p.id as usize];
+            if i != cg.NONE {
+                let a = self.args(i);
+                if a.n < 2 { return Result.Err(cg.bad("internal: folded address")); }
+                let base = self.read_g(self.arg(a, 0)?)?;
+                match self.addr_form(i)? {
+                    AddrForm.Scale(scale) => {
+                        let idx = self.read_g(self.arg(a, 1)?)?;
+                        return Result.Ok(asm.Mem.index(base, idx, scale, 0));
+                    }
+                    AddrForm.Disp(d) => { return Result.Ok(asm.Mem.base(base, d)); }
+                    AddrForm.None => { return Result.Err(cg.bad("internal: folded address")); }
+                }
+            }
         }
         let r = self.read_g(p)?;
         return Result.Ok(asm.Mem.base(r, 0));
@@ -693,6 +828,60 @@ impl cg.Cg {
         }
     }
 
+    // Compares integer-class operands and leaves the result in flags.
+    fn int_compare_flags(&mut self, op: u16, signed: bool, a: cg.Opnd, b: cg.Opnd) -> Result<asm.Cond, cg.Fault> {
+        let mut lhs = a;
+        let mut rhs = b;
+        let mut cop = op;
+        if a.kind == model.O_CONST && b.kind != model.O_CONST {
+            lhs = b;
+            rhs = a;
+            cop = mirror(op);
+        }
+        let ar = self.read_g(lhs)?;
+        let bo = self.read_gi(rhs)?;
+        self.alu_gi(inst.AluOp.Cmp, asm.Size.Q, ar, bo)?;
+        return cmp_cond(cop, signed);
+    }
+
+    // Compares two scalars (ints, pointers, `bool`, `char`, `f32`, `f64`) and leaves the result
+    // in the flags: the returned test holds iff `a op b`.
+    pub fn compare_flags(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd) -> Result<cg.Jc, cg.Fault> {
+        let k = match self.osk(a) {
+            Option.Some(s) => Option.Some(s),
+            Option.None => self.osk(b),
+        };
+        match k {
+            Option.None => { return Result.Err(cg.bad("compare of non-scalar operands")); }
+            Option.Some(sk) => {
+                match sk {
+                    cg.Sk.Float(f) => {
+                        let p = if f == vtypes.F32 then inst.Prec.F32 else inst.Prec.F64;
+                        let ax = self.read_x(a, p)?;
+                        let bx = self.read_x(b, p)?;
+                        if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE {
+                            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+                            return Result.Ok(if op == tk.IR_T_KW_EQ then cg.Jc.FloatEq else cg.Jc.FloatNe);
+                        }
+                        if op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE {
+                            cg.ck(self.a.ucomis(p, bx, asm.XRm.X(ax)))?;
+                            return Result.Ok(cg.Jc.Flag(if op == tk.IR_T_KW_LT then asm.Cond.A else asm.Cond.Ae));
+                        }
+                        cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+                        return Result.Ok(cg.Jc.Flag(if op == tk.IR_T_KW_GT then asm.Cond.A else asm.Cond.Ae));
+                    }
+                    _ => {
+                        let signed = match sk {
+                            cg.Sk.Int(t) => t.signed,
+                            _ => false,
+                        };
+                        return Result.Ok(cg.Jc.Flag(self.int_compare_flags(op, signed, a, b)?));
+                    }
+                }
+            }
+        }
+    }
+
     // `eq ne lt le gt ge` on any scalar kind: the bool result.
     pub fn compare(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
         if self.is_fn_operand(a) || self.is_fn_operand(b) {
@@ -767,19 +956,8 @@ impl cg.Cg {
                             cg.Sk.Int(t) => t.signed,
                             _ => false,
                         };
-                        let mut lhs = a;
-                        let mut rhs = b;
-                        let mut cop = op;
-                        if a.kind == model.O_CONST && b.kind != model.O_CONST {
-                            lhs = b;
-                            rhs = a;
-                            cop = mirror(op);
-                        }
-                        let ar = self.read_g(lhs)?;
-                        let bo = self.read_gi(rhs)?;
+                        let c = self.int_compare_flags(op, signed, a, b)?;
                         let r = self.alloc_g()?;
-                        self.alu_gi(inst.AluOp.Cmp, asm.Size.Q, ar, bo)?;
-                        let c = cmp_cond(cop, signed)?;
                         self.a.setcc(c, r);
                         cg.ck(self.a.movzx(asm.Size.D, r, asm.Size.B, asm.Rm.R(r)))?;
                         return self.bind_g(v, r);

@@ -374,6 +374,13 @@ impl cg.Cg {
                 return self.bind(res, cg.R.K(k));
             }
             abi.VCls.V.{ size } => {
+                if self.rel {
+                    let x = self.alloc_x()?;
+                    self.vload(x, src, size)?;
+                    let w = self.mask_lane_bytes(res)?;
+                    if w != 0 { self.vmask_norm(x, size, w)?; }
+                    return self.bind(res, cg.R.X(x));
+                }
                 let d = self.def_mem(res)?;
                 let w = self.mask_lane_bytes(res)?;
                 if w == 0 { return self.copy_mem(d, cg.MSrc.Mem(src), size); }
