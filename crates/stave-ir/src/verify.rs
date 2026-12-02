@@ -59,9 +59,9 @@ pub fn verify_module(m: &Module) -> Result<(), Vec<VerifyError>> {
 /// Verifies the whole module by the rules of `level` (contracts/checked-ir.md "Loading" step 3:
 /// only level `opt` differs, in the `switch` scrutinee and the array index of `get`/`set`).
 pub fn verify_module_at(m: &Module, level: Level) -> Result<(), Vec<VerifyError>> {
-    let mut errs = verify_types(m)?;
+    let (mut errs, layouts) = verify_types_and_layouts(m)?;
     for fi in 0..m.funcs.len() {
-        errs.extend(verify_func_body(m, FuncId(fi as u32), level));
+        errs.extend(verify_func_body_with(m, &layouts, FuncId(fi as u32), level));
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
@@ -70,6 +70,12 @@ pub fn verify_module_at(m: &Module, level: Level) -> Result<(), Vec<VerifyError>
 /// errors (the functions can still be verified); `Err`: the type table is malformed and the
 /// functions cannot be verified.
 pub fn verify_types(m: &Module) -> Result<Vec<VerifyError>, Vec<VerifyError>> {
+    verify_types_and_layouts(m).map(|(errs, _)| errs)
+}
+
+pub(crate) fn verify_types_and_layouts(
+    m: &Module,
+) -> Result<(Vec<VerifyError>, crate::layout::Layouts), Vec<VerifyError>> {
     let mut errs = Vec::new();
     let module_err = |msg: String| VerifyError { func: None, block: None, inst: None, msg };
     let types_ok = match m.types.check_well_formed() {
@@ -96,11 +102,14 @@ pub fn verify_types(m: &Module) -> Result<Vec<VerifyError>, Vec<VerifyError>> {
     errs.extend(verify_static_refs(m).into_iter().map(module_err));
     if types_ok {
         errs.extend(verify_lanes(&m.types).into_iter().map(module_err));
+        errs.extend(verify_slice_aligns(&m.types).into_iter().map(module_err));
         let layouts = crate::layout::Layouts::compute(&m.types);
         errs.extend(verify_layouts(&m.types, &layouts).into_iter().map(module_err));
         errs.extend(verify_static_layout(m, &layouts).into_iter().map(module_err));
+        Ok((errs, layouts))
+    } else {
+        Err(errs)
     }
-    if types_ok { Ok(errs) } else { Err(errs) }
 }
 
 /// The keys the text can spell and the decls they name: no generic parameter (the module is
@@ -168,6 +177,19 @@ fn verify_lanes(types: &TypeTable) -> Vec<String> {
         };
         if !ok {
             errs.push(format!("t{i}: not a vector or mask shape ({})", types.key_text(TypeId(i as u32))));
+        }
+    }
+    errs
+}
+
+/// Every explicit `Slice::align` must be a non-zero power of two at most [`crate::types::MAX_SLICE_ALIGN`].
+fn verify_slice_aligns(types: &TypeTable) -> Vec<String> {
+    let mut errs = Vec::new();
+    for i in 0..types.len() {
+        if let Some(TypeKey::Slice { align: Some(a), .. }) = types.key(TypeId(i as u32))
+            && (!a.is_power_of_two() || *a > crate::types::MAX_SLICE_ALIGN)
+        {
+            errs.push(format!("t{i}: invalid slice alignment ({})", types.key_text(TypeId(i as u32))));
         }
     }
     errs
@@ -242,9 +264,19 @@ fn verify_static_refs(m: &Module) -> Vec<String> {
 /// Functions are independent, so a caller may verify them in parallel; [`verify_module_at`]'s
 /// errors are [`verify_types`]'s, then every function's in id order.
 pub fn verify_func_body(m: &Module, fid: FuncId, level: Level) -> Vec<VerifyError> {
+    let layouts = crate::layout::Layouts::compute(&m.types);
+    verify_func_body_with(m, &layouts, fid, level)
+}
+
+pub(crate) fn verify_func_body_with(
+    m: &Module,
+    layouts: &crate::layout::Layouts,
+    fid: FuncId,
+    level: Level,
+) -> Vec<VerifyError> {
     let mut errs = Vec::new();
     if let Some(f) = m.func(fid) {
-        FnVerifier { m, f, fid, level, errs: &mut errs, body: None }.run();
+        FnVerifier { m, layouts, f, fid, level, errs: &mut errs, body: None }.run();
     }
     errs
 }
@@ -284,6 +316,7 @@ pub fn verify_func(m: &Module, fid: FuncId) -> Result<(), Vec<VerifyError>> {
         errs.push(VerifyError { func: None, block: None, inst: None, msg: format!("type table: {e:?}") });
         return Err(errs);
     }
+    let layouts = crate::layout::Layouts::compute(&m.types);
     match m.func(fid) {
         None => errs.push(VerifyError {
             func: Some(fid),
@@ -291,7 +324,10 @@ pub fn verify_func(m: &Module, fid: FuncId) -> Result<(), Vec<VerifyError>> {
             inst: None,
             msg: "unknown function".into(),
         }),
-        Some(f) => FnVerifier { m, f, fid, level: Level::Checked, errs: &mut errs, body: None }.run(),
+        Some(f) => {
+            FnVerifier { m, layouts: &layouts, f, fid, level: Level::Checked, errs: &mut errs, body: None }
+                .run()
+        }
     }
     if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
@@ -403,6 +439,7 @@ pub(crate) fn option_shape(types: &TypeTable, t: TypeId) -> Option<(u32, u32, Ty
 
 struct FnVerifier<'a> {
     m: &'a Module,
+    layouts: &'a crate::layout::Layouts,
     f: &'a Func,
     fid: FuncId,
     level: Level,
@@ -441,6 +478,11 @@ impl<'a> FnVerifier<'a> {
             if !self.ty_ok(t) {
                 self.err(None, None, format!("signature type t{} out of range", t.0));
                 return;
+            }
+        }
+        for &t in f.params.iter().chain(f.ret.iter()) {
+            if let Err(e) = self.layouts.get_layout(t) {
+                self.err(None, None, format!("value type {} has no layout ({e})", self.tname(t)));
             }
         }
         if !self.site_ok(f.name_site) {
@@ -488,6 +530,9 @@ impl<'a> FnVerifier<'a> {
             self.err(None, None, format!("alt_stack is {} for {k}", f.alt_stack));
         }
         let Some(k) = f.known else { return };
+        if known::is_contract_failed(f) && f.ret.is_some() {
+            self.err(None, None, format!("`{k}` must return unit"));
+        }
         let Some((params, ret)) = known::abi_signature(k) else { return };
         let ty = |x: ITy| ity_type(&self.m.types, x);
         let ps_ok =
@@ -521,6 +566,13 @@ impl<'a> FnVerifier<'a> {
         for (i, v) in b.values.iter().enumerate() {
             if !self.ty_ok(v.ty) {
                 self.err(None, None, format!("%{i}: type t{} out of range", v.ty.0));
+            } else if let Err(e) = self.layouts.get_layout(v.ty) {
+                let (blk, inst) = match v.def {
+                    ValueDef::Param { block, .. } if block.index() < b.blocks.len() => (Some(block), None),
+                    ValueDef::Inst(k) if (k as usize) < ni => (None, Some(k)),
+                    _ => (None, None),
+                };
+                self.err(blk, inst, format!("%{i}: value type {} has no layout ({e})", self.tname(v.ty)));
             }
         }
         // Block spans: params in range, insts consecutive and covering all instructions.
@@ -1183,8 +1235,8 @@ impl<'a> FnVerifier<'a> {
                     return Err("slot after a non-slot instruction of b0 (slots are a prefix of b0)".into());
                 }
                 let p = pointee(types, t).ok_or("slot result must be a pointer type")?;
-                if crate::layout::is_unsized_pointee(types, p) {
-                    return Err("slot of an unsized type".into());
+                if self.layouts.get_layout(p).is_err() {
+                    return Err(format!("slot of unsized or shapeless type {}", tn(p)));
                 }
                 Ok(())
             }
@@ -1192,8 +1244,11 @@ impl<'a> FnVerifier<'a> {
                 arity(1)?;
                 let t = res()?;
                 let pt = self.operand_ty(b, args[0]).ok_or("load from a non-value")?;
-                if pointee(types, pt) != Some(t) {
+                if self.cls(pt) != Cls::Ptr || pointee(types, pt) != Some(t) {
                     return Err(format!("load of {} through {}", tn(t), tn(pt)));
+                }
+                if self.layouts.get_layout(t).is_err() {
+                    return Err(format!("load of unsized or shapeless type {}", tn(t)));
                 }
                 Ok(())
             }
@@ -1202,6 +1257,12 @@ impl<'a> FnVerifier<'a> {
                 no_res()?;
                 let pt = self.operand_ty(b, args[0]).ok_or("store to a non-value")?;
                 let p = pointee(types, pt).ok_or("store through a non-pointer")?;
+                if self.cls(pt) != Cls::Ptr {
+                    return Err(format!("store through fat pointer {}", tn(pt)));
+                }
+                if self.layouts.get_layout(p).is_err() {
+                    return Err(format!("store of unsized or shapeless type {}", tn(p)));
+                }
                 self.check_operand(b, args[1], p)
             }
             Op::FieldAddr => {
@@ -1209,6 +1270,9 @@ impl<'a> FnVerifier<'a> {
                 let t = res()?;
                 let pt = self.operand_ty(b, args[0]).ok_or("addr.field of a non-value")?;
                 let rt = pointee(types, pt).ok_or("addr.field through a non-pointer")?;
+                if self.layouts.get_layout(rt).is_err() {
+                    return Err(format!("addr.field of unsized or shapeless type {}", tn(rt)));
+                }
                 let fs = record_fields(types, rt).ok_or_else(|| format!("addr.field of {}", tn(rt)))?;
                 let k = b.int_const(args[1]).ok_or("field index must be a constant")?;
                 let ft =
@@ -1224,6 +1288,9 @@ impl<'a> FnVerifier<'a> {
                 let t = res()?;
                 let pt = self.operand_ty(b, args[0]).ok_or("addr.enum_field of a non-value")?;
                 let et = pointee(types, pt).ok_or("addr.enum_field through a non-pointer")?;
+                if self.layouts.get_layout(et).is_err() {
+                    return Err(format!("addr.enum_field of unsized or shapeless type {}", tn(et)));
+                }
                 let ft = self.enum_field(b, et, args[1], args[2])?;
                 if pointee(types, t) != Some(ft) {
                     Err("addr.enum_field result must point to the field type".into())
@@ -1242,6 +1309,9 @@ impl<'a> FnVerifier<'a> {
                     _ if raw => inner,
                     _ => return Err(format!("addr.elem of {}", tn(pt))),
                 };
+                if self.layouts.get_layout(et).is_err() {
+                    return Err(format!("addr.elem of unsized or shapeless element {}", tn(et)));
+                }
                 if raw {
                     self.word_index(b, args[1], "element index must be an int (a constant in 64 bits)")?;
                 } else {
@@ -1329,8 +1399,11 @@ impl<'a> FnVerifier<'a> {
                 arity(2)?;
                 no_res()?;
                 let pt = self.operand_ty(b, args[0]).ok_or("prefetch of a non-value")?;
-                if pointee(types, pt).is_none() || self.cls(pt) != Cls::Ptr {
+                let Some(p) = pointee(types, pt).filter(|_| self.cls(pt) == Cls::Ptr) else {
                     return Err("prefetch address must be a thin pointer".into());
+                };
+                if self.layouts.get_layout(p).is_err() {
+                    return Err(format!("prefetch of unsized or shapeless type {}", tn(p)));
                 }
                 self.word_index(b, args[1], "prefetch index must be an int (a constant in 64 bits)")
             }

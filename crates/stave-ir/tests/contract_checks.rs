@@ -334,3 +334,90 @@ fn a_dead_point_is_proved_around_its_contradiction() {
     assert_eq!(why(&m, &with(&|e| e.mul -= 1)), Reject::Weak);
     assert_eq!(why(&m, &with(&|e| e.mul = stave_ir::witness::MAX_MUL + 1)), Reject::Edge);
 }
+
+/// Even on unverified modules constructed in memory, a `requires_failed`/`ensures_failed` call
+/// with a result is never treated as a contract check nor deleted leaving dangling values.
+#[test]
+fn contract_failed_call_with_result_is_not_removed() {
+    let mut m = Module::new();
+    let u32t = m.types.u32();
+    let bt = m.types.bool();
+    let fail = define_known(&mut m, &[9], stave_ir::Known::RequiresFailed, &[], Some(u32t), |b, _| {
+        b.inst(Op::Panic(PanicKind::Contract), None, &[]);
+        b.unreachable();
+    });
+    let f = define(&mut m, &[1], "app.f", &[u32t], Some(u32t), |b, _| {
+        let x = b.param(0).unwrap();
+        let ten = b.int(10);
+        let c = b.cmp(Op::Lt, bt, x, ten);
+        let (bad, ok) = (b.create_block(), b.create_block());
+        b.cbr(c, ok, &[], bad, &[]);
+        b.switch_to(bad);
+        let _r = b.call(fail, Some(u32t), &[]).unwrap();
+        b.unreachable();
+        b.switch_to(ok);
+        let twenty = b.int(20);
+        let c2 = b.cmp(Op::Lt, bt, x, twenty);
+        let (bad2, ok2) = (b.create_block(), b.create_block());
+        b.cbr(c2, ok2, &[], bad2, &[]);
+        b.switch_to(bad2);
+        let _r2 = b.call(fail, Some(u32t), &[]).unwrap();
+        b.unreachable();
+        b.switch_to(ok2);
+        b.ret(Some(x.into()));
+    });
+    assert!(verify_module(&m).is_err(), "non-unit RequiresFailed must fail verification");
+    let q = calls(&m, f);
+    assert_eq!(q.len(), 2);
+    assert!(prove_func(&m, f).is_none());
+
+    // Even a hand-forged witness targeting q[1] is rejected by the witness checker.
+    let x = x_of(&m, f);
+    let ok0 = body(&m, f).blocks[0].term;
+    let then = match ok0 {
+        stave_ir::Term::Cbr { then, .. } => then.block,
+        _ => unreachable!(),
+    };
+    let w = witness(
+        &m,
+        f,
+        &[(q[1], vec![edge(x, Node::Zero, 9, Source::Branch { block: then.0 })], vec![])],
+        &[],
+    );
+    assert_eq!(why(&m, &w), Reject::NotACheck);
+
+    // When a valid unit contract check feeds facts into a `requires_failed` call that produces
+    // a result, `prove_func` still produces a summary from the unit check without removing the
+    // result-producing call.
+    let mut mixed = Module::new();
+    let u32t = mixed.types.u32();
+    let bt = mixed.types.bool();
+    let fail_unit = define_known(&mut mixed, &[9], stave_ir::Known::RequiresFailed, &[], None, |b, _| {
+        b.inst(Op::Panic(PanicKind::Contract), None, &[]);
+        b.unreachable();
+    });
+    let fail_res =
+        define_known(&mut mixed, &[10], stave_ir::Known::RequiresFailed, &[], Some(u32t), |b, _| {
+            b.inst(Op::Panic(PanicKind::Contract), None, &[]);
+            b.unreachable();
+        });
+    let f_mixed = define(&mut mixed, &[1], "app.g", &[u32t], Some(u32t), |b, _| {
+        let x = b.param(0).unwrap();
+        let ten = b.int(10);
+        let c = b.cmp(Op::Lt, bt, x, ten);
+        require(b, fail_unit, c);
+        let twenty = b.int(20);
+        let c2 = b.cmp(Op::Lt, bt, x, twenty);
+        let (bad2, ok2) = (b.create_block(), b.create_block());
+        b.cbr(c2, ok2, &[], bad2, &[]);
+        b.switch_to(bad2);
+        let _r2 = b.call(fail_res, Some(u32t), &[]).unwrap();
+        b.unreachable();
+        b.switch_to(ok2);
+        b.ret(Some(x.into()));
+    });
+    let p = prove_func(&mixed, f_mixed).expect("unit check gives a summary");
+    assert!(p.witness.removed.is_empty());
+    assert!(p.witness.refuted.is_empty());
+    check_func(&mixed, &p.witness).unwrap_or_else(|r| panic!("{r}"));
+}

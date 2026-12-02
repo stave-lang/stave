@@ -1177,3 +1177,61 @@ b0(%0: t0, %1: t0):
         assert_eq!(checks(&m, FuncId(0)), kept, "{name}");
     }
 }
+
+/// Repeated `check.bounds` on mixed unsigned operand widths (`u32` vs `usize`, constant `300` vs
+/// `u8`) produce a valid `Dominated` witness that `witness::check` accepts and `elide` removes.
+#[test]
+fn mixed_width_twin_checks_elide_cleanly() {
+    let head = "stave.ir 4 \"x86_64-linux-v2\" release lowered
+type t0 int u size
+type t1 int u 32
+type t2 slice t1
+type t3 ref t2
+type t4 int u 8
+";
+    let cases = [
+        (
+            "u32 index against two slice.len reads",
+            "fn @0 m.f(t1, t3) -> t0 {
+b0(%0: t1, %1: t3):
+  %2 = slice.len t0 %1
+  check.bounds () %0 %2
+  %3 = slice.len t0 %1
+  check.bounds () %0 %3
+  ret %3
+}
+",
+            1,
+        ),
+        (
+            "constant 300 against u8 parameter twice",
+            "fn @0 m.f(t4) {
+b0(%0: t4):
+  check.bounds () 300 %0
+  check.bounds () 300 %0
+  ret
+}
+",
+            1,
+        ),
+        (
+            "u8 index against u32 length twice",
+            "fn @0 m.f(t4, t1) {
+b0(%0: t4, %1: t1):
+  check.bounds () %0 %1
+  check.bounds () %0 %1
+  ret
+}
+",
+            1,
+        ),
+    ];
+    for (name, body, kept) in cases {
+        let src = format!("{head}{body}");
+        let mut m = stave_ir::text::read(src.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e:?}")).module;
+        let proofs = elide(&mut m).unwrap_or_else(|r| panic!("{name}: witness refused: {r:?}"));
+        assert!(proofs.iter().any(|p| matches!(p.proof, Proof::Dominated { .. })), "{name}: {proofs:?}");
+        verify_module(&m).unwrap_or_else(|e| panic!("{name}: post-elide verify: {e:?}"));
+        assert_eq!(checks(&m, FuncId(0)), kept, "{name}");
+    }
+}

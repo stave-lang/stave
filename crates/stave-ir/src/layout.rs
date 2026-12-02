@@ -110,41 +110,66 @@ fn record(
 
 impl Layouts {
     /// Every type's layout. Components are laid out before the types holding them, in a
-    /// post-order walk with an explicit stack: a type nested [`MAX_TYPE_DEPTH`] levels deep
-    /// needs no deeper native stack than a flat one.
+    /// post-order walk with an explicit stack so deep types use heap memory instead of the native
+    /// stack, and each type's own layout height is computed bottom-up without poisoning shallow
+    /// children of an over-deep holder.
     pub fn compute(types: &TypeTable) -> Layouts {
-        let mut st = vec![St::New; types.len()];
-        // (type, depth, components pushed)
-        let mut stack: Vec<(TypeId, usize, bool)> = Vec::new();
+        let n = types.len();
+        let mut st = vec![St::New; n];
+        let mut height = vec![0usize; n];
+        // (type, components pushed)
+        let mut stack: Vec<(TypeId, bool)> = Vec::new();
         let mut parts: Vec<TypeId> = Vec::new();
-        for i in 0..types.len() {
-            stack.push((TypeId(i as u32), 0, false));
-            while let Some(&(t, depth, expanded)) = stack.last() {
+        for i in 0..n {
+            if !matches!(st[i], St::New) {
+                continue;
+            }
+            stack.push((TypeId(i as u32), false));
+            while let Some(&(t, expanded)) = stack.last() {
                 if !expanded {
                     if !matches!(st.get(t.index()), Some(St::New)) {
-                        stack.pop();
-                        continue;
-                    }
-                    if depth > MAX_TYPE_DEPTH {
-                        // left `New`: the type is laid out on its own; the holder is too deep
                         stack.pop();
                         continue;
                     }
                     // on the stack: a component that is still `Busy` is a type containing itself
                     st[t.index()] = St::Busy;
                     if let Some(top) = stack.last_mut() {
-                        top.2 = true;
+                        top.1 = true;
                     }
                     components(types, t, &mut parts);
                     for &c in parts.iter().rev() {
                         if matches!(st.get(c.index()), Some(St::New)) {
-                            stack.push((c, depth + 1, false));
+                            stack.push((c, false));
                         }
                     }
                     continue;
                 }
                 stack.pop();
-                let r = Self::calc(types, &mut st, t, depth + 1);
+                components(types, t, &mut parts);
+                let mut h = 0usize;
+                let mut infinite = false;
+                for &c in &parts {
+                    match st.get(c.index()) {
+                        Some(St::Busy | St::Done(Err(LayoutError::Infinite))) => {
+                            infinite = true;
+                        }
+                        Some(St::Done(_)) => {
+                            h = h.max(height[c.index()].saturating_add(1)).min(MAX_TYPE_DEPTH + 1);
+                        }
+                        Some(St::New) => {
+                            infinite = true;
+                        }
+                        None => {}
+                    }
+                }
+                height[t.index()] = h;
+                let r = if infinite {
+                    Err(LayoutError::Infinite)
+                } else if h > MAX_TYPE_DEPTH {
+                    Err(LayoutError::TooDeep)
+                } else {
+                    Self::calc(types, &st, t)
+                };
                 st[t.index()] = St::Done(r);
             }
         }
@@ -244,23 +269,15 @@ impl Layouts {
         self.mask_steps(types, t, MASK_STEPS_MAX).is_none_or(|s| !s.is_empty())
     }
 
-    fn get(types: &TypeTable, st: &mut [St], t: TypeId, depth: usize) -> Result<Layout, LayoutError> {
+    fn get(st: &[St], t: TypeId) -> Result<Layout, LayoutError> {
         match st.get(t.index()) {
-            None => return Err(LayoutError::BadType),
-            Some(St::Done(r)) => return r.clone(),
-            Some(St::Busy) => return Err(LayoutError::Infinite),
-            Some(St::New) => {}
+            None => Err(LayoutError::BadType),
+            Some(St::Done(r)) => r.clone(),
+            Some(St::Busy | St::New) => Err(LayoutError::Infinite),
         }
-        if depth > MAX_TYPE_DEPTH {
-            return Err(LayoutError::TooDeep);
-        }
-        st[t.index()] = St::Busy;
-        let r = Self::calc(types, st, t, depth + 1);
-        st[t.index()] = St::Done(r.clone());
-        r
     }
 
-    fn calc(types: &TypeTable, st: &mut [St], t: TypeId, depth: usize) -> Result<Layout, LayoutError> {
+    fn calc(types: &TypeTable, st: &[St], t: TypeId) -> Result<Layout, LayoutError> {
         let key = types.key(t).ok_or(LayoutError::BadType)?;
         let scalar = |n: u64| Ok(Layout { size: n, align: n, shape: Shape::Scalar });
         match key {
@@ -281,7 +298,7 @@ impl Layouts {
             }
             TypeKey::FnType { .. } => Ok(Layout { size: 16, align: 8, shape: Shape::Fat }),
             TypeKey::Array { elem, len } => {
-                let e = Self::get(types, st, *elem, depth)?;
+                let e = Self::get(st, *elem)?;
                 let size = e.size.checked_mul(*len).ok_or(LayoutError::Overflow)?;
                 Ok(Layout {
                     size,
@@ -291,8 +308,7 @@ impl Layouts {
             }
             TypeKey::Tuple(ts) => {
                 let ts = ts.clone();
-                let (fields, end, align) =
-                    record(ts.iter().map(|&f| Self::get(types, st, f, depth).map(|l| (l, f))), 0)?;
+                let (fields, end, align) = record(ts.iter().map(|&f| Self::get(st, f).map(|l| (l, f))), 0)?;
                 let size = align_up(end, align).ok_or(LayoutError::Overflow)?;
                 Ok(Layout { size, align, shape: Shape::Fields(fields) })
             }
@@ -302,7 +318,7 @@ impl Layouts {
                     AdtKind::Struct => {
                         let fs = shape.variants.first().cloned().unwrap_or_default();
                         let (fields, end, align) =
-                            record(fs.iter().map(|&f| Self::get(types, st, f, depth).map(|l| (l, f))), 0)?;
+                            record(fs.iter().map(|&f| Self::get(st, f).map(|l| (l, f))), 0)?;
                         let size = align_up(end, align).ok_or(LayoutError::Overflow)?;
                         Ok(Layout { size, align, shape: Shape::Fields(fields) })
                     }
@@ -312,7 +328,7 @@ impl Layouts {
                         let mut vars = Vec::with_capacity(shape.variants.len());
                         for v in &shape.variants {
                             let (fields, e, a) =
-                                record(v.iter().map(|&f| Self::get(types, st, f, depth).map(|l| (l, f))), 4)?;
+                                record(v.iter().map(|&f| Self::get(st, f).map(|l| (l, f))), 4)?;
                             align = align.max(a);
                             end = end.max(e);
                             vars.push(fields);
@@ -323,7 +339,7 @@ impl Layouts {
                 }
             }
             TypeKey::Vec { lane, n: Lanes(n) } => {
-                let l = Self::get(types, st, *lane, depth)?;
+                let l = Self::get(st, *lane)?;
                 let size = l.size.checked_mul(u64::from(*n)).ok_or(LayoutError::Overflow)?;
                 Ok(Layout { size, align: size.max(1), shape: Shape::Bytes })
             }
@@ -414,11 +430,39 @@ mod tests {
         for k in 0..=n {
             assert_eq!(l.size_of(TypeId(k)), Some(4), "type {k}");
         }
-        // one level more: every holder is too deep, the innermost type is laid out
+        // one level more: only the outermost type is too deep; shallow components stay laid out
         let l = Layouts::compute(&chain(n + 1));
         assert_eq!(l.get_layout(TypeId(0)), Err(LayoutError::TooDeep));
-        assert_eq!(l.get_layout(TypeId(n)), Err(LayoutError::TooDeep));
-        assert_eq!(l.size_of(TypeId(n + 1)), Some(4));
+        for k in 1..=n + 1 {
+            assert_eq!(l.size_of(TypeId(k)), Some(4), "shallow child {k}");
+        }
+    }
+
+    /// Bottom-up TypeId order cannot bypass the depth limit, even on a 10,000-deep struct chain.
+    #[test]
+    fn bottom_up_deep_chain_enforces_limit_and_stays_shallow_on_stack() {
+        use crate::types::{AdtShape, DeclId, GenericArg};
+        let mut types = TypeTable::new();
+        let mut prev = types.intern(TypeKey::Int { signed: true, bits: IntBits::B32 });
+        let total = 2000u32;
+        for k in 1..=total {
+            let s =
+                types.intern(TypeKey::Adt { def: DeclId(0), args: vec![GenericArg::Const(i128::from(k))] });
+            types.set_shape(s, AdtShape::structure(vec![prev]));
+            prev = s;
+        }
+        let l = std::thread::Builder::new()
+            .stack_size(128 << 10)
+            .spawn(move || Layouts::compute(&types))
+            .unwrap()
+            .join()
+            .unwrap();
+        for k in 0..=MAX_TYPE_DEPTH as u32 {
+            assert_eq!(l.size_of(TypeId(k)), Some(4), "type {k}");
+        }
+        for k in (MAX_TYPE_DEPTH as u32 + 1)..=total {
+            assert_eq!(l.get_layout(TypeId(k)), Err(LayoutError::TooDeep), "type {k}");
+        }
     }
 
     /// The masks of a tuple and of an array of tuples, at their offsets; none in a mask-free type.

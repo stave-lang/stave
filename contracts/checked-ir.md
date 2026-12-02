@@ -320,8 +320,13 @@ step stops before the next.
    be an int constant in `0 ..= 2^64 - 1` at or past the length (the access then traps `Bounds`
    where it stands, as a value out of range does; opt-passes.md P4), the index of an `addr.elem`
    through a reference to be an unsigned int value or an int constant in `0 ..= 2^64 - 1`
-   (through a raw pointer, any int value or int constant in `-2^63 ..= 2^64 - 1`), and a `known` fn to have
-   its item's signature; against the
+   (through a raw pointer, any int value or int constant in `-2^63 ..= 2^64 - 1`), every value
+   type (fn params and returns, block params, instruction results) and every `slot`/`load`/`store`/
+   `addr.field`/`addr.enum_field`/`addr.elem`/`mem.prefetch_*` pointee or element type to have a
+   sized, shaped layout (with `load` and `store` using thin pointers), every `slice` `align <A>` to
+   be a power of two at most 1048576 (2^20), and a `known` fn to have
+   its item's signature (with `runtime.panic.requires_failed` / `ensures_failed` returning no
+   value); against the
    header, every intrinsic must be built for the target's arch (intrinsics.md, the rule E0704
    applies to a declaration). The verifier checks the mutability of pointers ("Mutability").
 4. **Checks.** At level `lowered`: the removal of proven checks, as after lowering ("Bounds
@@ -446,7 +451,8 @@ Vector and mask ops are ops of their own, not intrinsics: `vec.*` and `mask.*` a
 names (`intrinsic.vec.add` is rejected).
 
 Mask `==` / `!=` are `mask.not (mask.xor a b)` / `mask.xor a b`. `s.align_to::<A>()` is
-`slice.ptr`, `cast` to `usize`, `rem` by A, `eq 0`, and a `select` between the two `enum.make`s.
+`slice.ptr`, exact `cast` to 64-bit unsigned (`usize`/`u64`), `rem` by A (power of two ≤ 2^20),
+`eq 0`, and a `select` between the two `enum.make`s.
 
 **Casts** (`arith::cast_allowed`): `cast` = lossless only (ints when the target holds every
 value; `bool` → int; `char` → `u32 u64 i64 usize isize`; `u8` → `char`; int → float when the

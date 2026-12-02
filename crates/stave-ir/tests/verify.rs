@@ -989,3 +989,239 @@ fn static_addr_operands() {
     has(&one(0, ru64, false), "must be a raw pointer to t");
     has(&one(0, pu64, true), "2 operands, expected 1");
 }
+
+#[test]
+fn bottom_up_deep_adt_chain_and_shallow_child_layout() {
+    use stave_ir::{AdtShape, DeclId, GenericArg, layout::LayoutError, layout::Layouts};
+    let build = |depth: usize| {
+        let mut m = Module::new();
+        let mut t = m.types.u32();
+        record_decl(&mut m, DeclId(0), stave_ir::types::AdtKind::Struct, "t.Wrap");
+        for k in 1..=depth {
+            let s = m.types.intern(TypeKey::Adt { def: DeclId(0), args: vec![GenericArg::Const(k as i128)] });
+            m.types.set_shape(s, AdtShape::structure(vec![t]));
+            t = s;
+        }
+        (m, t)
+    };
+    let (m_ok, _) = build(1000);
+    assert!(errs(&m_ok).is_empty(), "{:#?}", errs(&m_ok));
+    let (m_deep, _) = build(1001);
+    has(&m_deep, "type nesting too deep");
+
+    // Top-down TypeId order: t0 is too deep, but shallow child t1000 stays valid.
+    let mut m = Module::new();
+    let total = 1001u32;
+    record_decl(&mut m, DeclId(0), stave_ir::types::AdtKind::Struct, "t.Link");
+    for k in 0..total {
+        m.types.intern(TypeKey::Adt { def: DeclId(0), args: vec![GenericArg::Const(i128::from(k))] });
+    }
+    let u32t = m.types.u32();
+    for k in 0..total {
+        let child = if k + 1 == total { u32t } else { stave_ir::TypeId(k + 1) };
+        m.types.set_shape(stave_ir::TypeId(k), AdtShape::structure(vec![child]));
+    }
+    let l = Layouts::compute(&m.types);
+    assert_eq!(l.get_layout(stave_ir::TypeId(0)), Err(LayoutError::TooDeep));
+    assert_eq!(l.size_of(stave_ir::TypeId(total - 1)), Some(4));
+    assert_eq!(l.size_of(u32t), Some(4));
+    has(&m, "t0: type nesting too deep");
+}
+
+#[test]
+fn unsized_and_shapeless_types_and_fat_loads_are_rejected() {
+    use stave_ir::{AdtShape, DeclId};
+    // Valid ZSTs and fat pointers pass cleanly.
+    let mut ok = Module::new();
+    let unit = ok.types.unit();
+    let u8t = ok.types.u8();
+    let zarr = ok.types.array(u8t, 0);
+    let str_t = ok.types.str();
+    let rstr = ok.types.ref_(false, str_t);
+    let zst = ok.types.adt(DeclId(0), vec![], AdtShape::structure(vec![]));
+    record_decl(&mut ok, DeclId(0), stave_ir::types::AdtKind::Struct, "t.Z");
+    let pzst = ok.types.ref_(true, zst);
+    let nop = ok.types.intern(TypeKey::Adt { def: DeclId(1), args: vec![] });
+    record_decl(&mut ok, DeclId(1), stave_ir::types::AdtKind::Struct, "t.N");
+    let pnop = ok.types.ptr(false, nop);
+    define(&mut ok, &[0], "t.ok", &[unit, zarr, rstr, zst, pnop], Some(zst), |b, _| {
+        let z = b.param(3).unwrap();
+        let p = b.slot(pzst);
+        b.store(p, z);
+        let l = b.load(zst, p);
+        b.ret(Some(l.into()));
+    });
+    assert!(errs(&ok).is_empty(), "{:#?}", errs(&ok));
+
+    // Bodiless fn with unsized / shapeless param or return is rejected.
+    for make_bad in [
+        (|m: &mut Module| m.types.str()) as fn(&mut Module) -> stave_ir::TypeId,
+        |m| {
+            let u8t = m.types.u8();
+            m.types.slice(u8t)
+        },
+        |m| {
+            record_decl(m, DeclId(0), stave_ir::types::AdtKind::Struct, "t.Opaque");
+            m.types.intern(TypeKey::Adt { def: DeclId(0), args: vec![] })
+        },
+        |m| {
+            let st = m.types.str();
+            m.types.tuple(vec![st])
+        },
+        |m| {
+            let st = m.types.str();
+            m.types.array(st, 0)
+        },
+    ] {
+        let mut m1 = Module::new();
+        let bad = make_bad(&mut m1);
+        m1.declare(inst(&[0]), "t.ext_p", vec![bad], None);
+        has(&m1, "has no layout");
+
+        let mut m2 = Module::new();
+        let bad = make_bad(&mut m2);
+        m2.declare(inst(&[0]), "t.ext_r", vec![], Some(bad));
+        has(&m2, "has no layout");
+    }
+
+    // Shapeless ADT as slot / load / store / addr.elem / addr.field / addr.enum_field / prefetch pointee.
+    let mut m_slot = Module::new();
+    record_decl(&mut m_slot, DeclId(0), stave_ir::types::AdtKind::Struct, "t.Opaque");
+    let op = m_slot.types.intern(TypeKey::Adt { def: DeclId(0), args: vec![] });
+    let r_mut_op = m_slot.types.ref_(true, op);
+    define(&mut m_slot, &[0], "t.f", &[], None, |b, _| {
+        b.slot(r_mut_op);
+        b.ret(None);
+    });
+    has(&m_slot, "slot of unsized or shapeless type");
+
+    let mut m_load = Module::new();
+    let u8t = m_load.types.u8();
+    let str_t = m_load.types.str();
+    let rstr = m_load.types.ref_(false, str_t);
+    define(&mut m_load, &[0], "t.f", &[rstr], Some(u8t), |b, _| {
+        let p = b.param(0).unwrap();
+        b.load(str_t, p);
+        let k = b.int(0);
+        b.ret(Some(k));
+    });
+    has(&m_load, "has no layout");
+
+    let mut m_load_fat = Module::new();
+    let u8t = m_load_fat.types.u8();
+    let sl = m_load_fat.types.slice(u8t);
+    let rsl = m_load_fat.types.ref_(false, sl);
+    define(&mut m_load_fat, &[0], "t.f", &[rsl], Some(u8t), |b, _| {
+        let p = b.param(0).unwrap();
+        let x = b.load(u8t, p);
+        b.ret(Some(x.into()));
+    });
+    has(&m_load_fat, "load of");
+
+    let mut m_store = Module::new();
+    let str_t = m_store.types.str();
+    let mut_str = m_store.types.ref_(true, str_t);
+    let rstr = m_store.types.ref_(false, str_t);
+    define(&mut m_store, &[0], "t.f", &[mut_str, rstr], None, |b, _| {
+        let p = b.param(0).unwrap();
+        let v = b.param(1).unwrap();
+        b.store(p, v);
+        b.ret(None);
+    });
+    has(&m_store, "store through fat pointer");
+
+    let mut m_elem = Module::new();
+    record_decl(&mut m_elem, DeclId(0), stave_ir::types::AdtKind::Struct, "t.Opaque");
+    let op = m_elem.types.intern(TypeKey::Adt { def: DeclId(0), args: vec![] });
+    let pop = m_elem.types.ptr(false, op);
+    define(&mut m_elem, &[0], "t.f", &[pop], Some(pop), |b, _| {
+        let p = b.param(0).unwrap();
+        let k = b.int(1);
+        let q = b.op(Op::ElemAddr, pop, &[p.into(), k]);
+        b.ret(Some(q.into()));
+    });
+    has(&m_elem, "addr.elem of unsized or shapeless element");
+
+    let mut m_pre = Module::new();
+    record_decl(&mut m_pre, DeclId(0), stave_ir::types::AdtKind::Struct, "t.Opaque");
+    let op = m_pre.types.intern(TypeKey::Adt { def: DeclId(0), args: vec![] });
+    let pop = m_pre.types.ptr(false, op);
+    define(&mut m_pre, &[0], "t.f", &[pop], None, |b, _| {
+        let p = b.param(0).unwrap();
+        let k = b.int(0);
+        b.inst(
+            Op::Prefetch(stave_ir::Prefetch { write: false, loc: stave_ir::PrefetchLoc::L1 }),
+            None,
+            &[p.into(), k],
+        );
+        b.ret(None);
+    });
+    has(&m_pre, "prefetch of unsized or shapeless type");
+
+    let mut m_field = Module::new();
+    let u8t = m_field.types.u8();
+    let str_t = m_field.types.str();
+    let tup = m_field.types.tuple(vec![u8t, str_t]);
+    let ptup = m_field.types.ptr(false, tup);
+    let pu8 = m_field.types.ptr(false, u8t);
+    define(&mut m_field, &[0], "t.f", &[ptup], Some(pu8), |b, _| {
+        let p = b.param(0).unwrap();
+        let k = b.int(0);
+        let q = b.op(Op::FieldAddr, pu8, &[p.into(), k]);
+        b.ret(Some(q.into()));
+    });
+    has(&m_field, "addr.field of unsized or shapeless type");
+}
+
+#[test]
+fn slice_align_must_be_power_of_two_up_to_max() {
+    use stave_ir::{Lanes, VecOp, types::MAX_SLICE_ALIGN};
+    let check_align = |a: u32| {
+        let mut m = Module::new();
+        let u8t = m.types.u8();
+        m.types.intern(TypeKey::Slice { elem: u8t, align: Some(a) });
+        m
+    };
+    assert!(errs(&check_align(1)).is_empty());
+    assert!(errs(&check_align(16)).is_empty());
+    assert!(errs(&check_align(MAX_SLICE_ALIGN)).is_empty());
+    for bad in [0u32, 3, 17, 24, MAX_SLICE_ALIGN + 1, MAX_SLICE_ALIGN * 2] {
+        has(&check_align(bad), "invalid slice alignment");
+    }
+
+    // Aligned vector load also rejects non-power-of-two slice alignments directly.
+    let mut m = Module::new();
+    let f32t = m.types.f32();
+    let v = m.types.intern(TypeKey::Vec { lane: f32t, n: Lanes(4) });
+    let s17 = m.types.intern(TypeKey::Slice { elem: f32t, align: Some(17) });
+    let rs17 = m.types.ref_(false, s17);
+    define(&mut m, &[0], "t.f", &[rs17], Some(v), |b, _| {
+        let s = b.param(0).unwrap();
+        let k = b.int(0);
+        let r = b.op(Op::Vec(VecOp::LoadAligned), v, &[s.into(), k]);
+        b.ret(Some(r.into()));
+    });
+    has(&m, "invalid slice alignment");
+    has(&m, "aligned vector access needs a slice aligned to 16 bytes");
+}
+
+#[test]
+fn contract_failed_items_must_return_unit() {
+    use stave_ir::Known;
+    for k in [Known::RequiresFailed, Known::EnsuresFailed] {
+        let mut m = Module::new();
+        let u32t = m.types.u32();
+        let params = if k == Known::EnsuresFailed { vec![u32t] } else { vec![] };
+        define_known(&mut m, &[0], k, &params, None, |b, _| b.unreachable());
+        assert!(errs(&m).is_empty(), "{k}: {:#?}", errs(&m));
+
+        let mut bad = Module::new();
+        let bad_u32t = bad.types.u32();
+        let bad_params = if k == Known::EnsuresFailed { vec![bad_u32t] } else { vec![] };
+        define_known(&mut bad, &[0], k, &bad_params, Some(bad_u32t), |b, _| {
+            let z = b.int(0);
+            b.ret(Some(z));
+        });
+        has(&bad, &format!("`{k}` must return unit"));
+    }
+}

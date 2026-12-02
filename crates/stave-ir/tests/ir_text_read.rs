@@ -1910,7 +1910,7 @@ fn @1 main.base() -> t4 symbol \"base\"
 /// the address.
 #[test]
 fn a_slice_rebuilt_from_its_parts_keeps_its_type() {
-    let module = |level: &str, body: &str| {
+    let module = |level: &str, extra_types: &str, body: &str| {
         format!(
             "stave.ir 4 \"x86_64-linux-v2\" release {level}
 decl d0 enum std.core.Option
@@ -1926,7 +1926,7 @@ type t8 adt d0 t5
 type t9 ref mut t2
 type t10 ref mut t1
 type t11 ref mut t3
-shape t8 enum | | t5
+{extra_types}shape t8 enum | | t5
 {body}"
         )
     };
@@ -1966,16 +1966,16 @@ b0(%0: t4):
     for to in ["t11", "t9"] {
         let body = rebuild("t4", to);
         for level in LEVELS {
-            let src = module(level, &body);
+            let src = module(level, "", &body);
             let line = line_of(&src, "slice.make");
             rejects(&src, &format!("t.ir:{line}: verify: mutable pointer from a shared pointer operand"));
         }
     }
     let refused = [rebuild("t4", "t5"), align_to("8", "%8", "%9"), align_to("16", "%9", "%8")];
     for body in &refused {
-        load(&module("opt", body));
+        load(&module("opt", "", body));
         for level in AUDITED {
-            let src = module(level, body);
+            let src = module(level, "", body);
             // the `slice.ptr` the `slice.make` reads
             let line = line_of(
                 &src,
@@ -1989,8 +1989,51 @@ b0(%0: t4):
         [rebuild("t4", "t4"), rebuild("t5", "t4"), rebuild("t9", "t4"), align_to("16", "%8", "%9")];
     for body in &accepted {
         for level in LEVELS {
-            load(&module(level, body));
+            load(&module(level, "", body));
         }
+    }
+
+    // `align_to_form` requires an exact cast to `usize`/`u64` and a power-of-two divisor.
+    let bad_cast_u8 = "fn @0 main.aligned(t4) -> t8 {
+b0(%0: t4):
+  %1 = slice.ptr t6 %0
+  %2 = cast.wrap t12 %1
+  %3 = rem t12 %2 16
+  %4 = eq t7 %3 0
+  %5 = slice.ptr t6 %0
+  %6 = slice.len t0 %0
+  %7 = slice.make t5 %5 %6
+  %8 = enum.make t8 1 %7
+  %9 = enum.make t8 0
+  %10 = select t8 %4 %8 %9
+  ret %10
+}
+";
+    let bad_cast_wrap_usize = align_to("16", "%8", "%9").replace("cast t0 %1", "cast.wrap t0 %1");
+    for (extra, bad_body) in [("type t12 int u 8\n", bad_cast_u8), ("", &bad_cast_wrap_usize)] {
+        for level in AUDITED {
+            let src = module(level, extra, bad_body);
+            let line = line_of(&src, "%5 = slice.ptr");
+            rejects(&src, &format!("t.ir:{line}: verify: {ELEM_PTR_MISUSE}"));
+        }
+    }
+    let align_to_u64 = "fn @0 main.aligned(t4) -> t8 {
+b0(%0: t4):
+  %1 = slice.ptr t6 %0
+  %2 = cast t12 %1
+  %3 = rem t12 %2 16
+  %4 = eq t7 %3 0
+  %5 = slice.ptr t6 %0
+  %6 = slice.len t0 %0
+  %7 = slice.make t5 %5 %6
+  %8 = enum.make t8 1 %7
+  %9 = enum.make t8 0
+  %10 = select t8 %4 %8 %9
+  ret %10
+}
+";
+    for level in LEVELS {
+        load(&module(level, "type t12 int u 64\n", align_to_u64));
     }
 }
 

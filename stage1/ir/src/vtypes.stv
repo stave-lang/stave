@@ -357,6 +357,7 @@ pub const L_OVERFLOW: u8 = 4;
 pub const L_TOO_DEEP: u8 = 5;
 
 pub const MAX_DEPTH: u32 = 1000;
+pub const MAX_SLICE_ALIGN: u32 = 1048576;
 
 pub fn layout_msg(e: u8) -> &str {
     return if e == L_UNSIZED then "unsized type has no layout" else if e == L_NO_SHAPE then "ADT type has no shape" else if e == L_INFINITE then "type contains itself without indirection" else if e == L_OVERFLOW then "size overflows u64" else "type nesting too deep";
@@ -407,34 +408,33 @@ fn components(m: &model.Module, sh: &[u32], t: u32, out: &mut vec.Vec<u32>) {
 }
 
 impl Layouts {
-    // Every type's layout; the table must be well formed. A component still being laid out is
-    // a type containing itself; one past the depth bound is too deep.
+    // Every type's layout; the table must be well formed. Components are laid out before their
+    // holders, computing each type's own layout height bottom-up without poisoning shallow children.
     pub fn compute(m: &model.Module, sh: &[u32]) -> Layouts {
         let n = m.types.len();
         let mut l = Layouts.{ size: vec.Vec::<u64>.with_capacity(n), aln: vec.Vec::<u64>.with_capacity(n), err: vec.Vec::<u8>.with_capacity(n) };
         let mut st = vec.Vec::<u8>.with_capacity(n);
+        let mut h = vec.Vec::<u32>.with_capacity(n);
         for _ in 0..n {
             l.size.push(0);
             l.aln.push(0);
             l.err.push(L_INFINITE);
             st.push(ST_NEW);
+            h.push(0);
         }
         let mut stk_t = vec.Vec::<u32>.new();
-        let mut stk_d = vec.Vec::<u32>.new();
         let mut stk_x = vec.Vec::<bool>.new();
         let mut parts = vec.Vec::<u32>.new();
         for i in 0..n {
+            if st.as_slice()[i] != ST_NEW { continue; }
             stk_t.push(i as% u32);
-            stk_d.push(0);
             stk_x.push(false);
             while stk_t.len() > 0 {
                 let top = stk_t.len() - 1;
                 let t = stk_t.as_slice()[top];
-                let depth = stk_d.as_slice()[top];
                 if !stk_x.as_slice()[top] {
-                    if st.as_slice()[t as usize] != ST_NEW || depth > MAX_DEPTH {
+                    if st.as_slice()[t as usize] != ST_NEW {
                         stk_t.truncate(top);
-                        stk_d.truncate(top);
                         stk_x.truncate(top);
                         continue;
                     }
@@ -447,16 +447,30 @@ impl Layouts {
                         let c = parts.as_slice()[k];
                         if (c as usize) < n && st.as_slice()[c as usize] == ST_NEW {
                             stk_t.push(c);
-                            stk_d.push(depth + 1);
                             stk_x.push(false);
                         }
                     }
                     continue;
                 }
                 stk_t.truncate(top);
-                stk_d.truncate(top);
                 stk_x.truncate(top);
-                let (e, size, al) = l.calc(m, sh, st.as_slice(), t, depth + 1, &mut parts);
+                components(m, sh, t, &mut parts);
+                let mut th: u32 = 0;
+                let mut inf = false;
+                for k in 0..parts.len() {
+                    let c = parts.as_slice()[k];
+                    if (c as usize) < n {
+                        let s = st.as_slice()[c as usize];
+                        if s != ST_DONE || l.err.as_slice()[c as usize] == L_INFINITE {
+                            inf = true;
+                        } else {
+                            let ch = h.as_slice()[c as usize] + 1;
+                            if ch > th { th = if ch > MAX_DEPTH + 1 then MAX_DEPTH + 1 else ch; }
+                        }
+                    }
+                }
+                h.as_mut_slice()[t as usize] = th;
+                let (e, size, al) = if inf then (L_INFINITE, 0u64, 0u64) else if th > MAX_DEPTH then (L_TOO_DEEP, 0u64, 0u64) else l.calc(m, sh, st.as_slice(), t, &mut parts);
                 l.err.as_mut_slice()[t as usize] = e;
                 l.size.as_mut_slice()[t as usize] = size;
                 l.aln.as_mut_slice()[t as usize] = al;
@@ -466,21 +480,20 @@ impl Layouts {
         return l;
     }
 
-    // The layout of component c seen from a type at depth `depth`.
-    fn get(&self, st: &[u8], c: u32, depth: u32) -> (u8, u64, u64) {
+    // The layout of component c.
+    fn get(&self, st: &[u8], c: u32) -> (u8, u64, u64) {
         if (c as usize) >= st.len() { return (L_INFINITE, 0, 0); }
         let s = st[c as usize];
         if s == ST_DONE { return (self.err.as_slice()[c as usize], self.size.as_slice()[c as usize], self.aln.as_slice()[c as usize]); }
-        if s == ST_BUSY { return (L_INFINITE, 0, 0); }
-        return (if depth > MAX_DEPTH then L_TOO_DEEP else L_INFINITE, 0, 0);
+        return (L_INFINITE, 0, 0);
     }
 
     // Fields fs laid out from offset `start`: (error, end, alignment).
-    fn record(&self, st: &[u8], fs: &[u32], start: u64, depth: u32) -> (u8, u64, u64) {
+    fn record(&self, st: &[u8], fs: &[u32], start: u64) -> (u8, u64, u64) {
         let mut off = start;
         let mut al: u64 = 1;
         for k in 0..fs.len() {
-            let (e, size, fa) = self.get(st, fs[k], depth);
+            let (e, size, fa) = self.get(st, fs[k]);
             if e != L_OK { return (e, 0, 0); }
             let (ok, o2) = align_up(off, fa);
             if !ok { return (L_OVERFLOW, 0, 0); }
@@ -492,7 +505,7 @@ impl Layouts {
         return (L_OK, off, al);
     }
 
-    fn calc(&self, m: &model.Module, sh: &[u32], st: &[u8], t: u32, depth: u32, tmp: &mut vec.Vec<u32>) -> (u8, u64, u64) {
+    fn calc(&self, m: &model.Module, sh: &[u32], st: &[u8], t: u32, tmp: &mut vec.Vec<u32>) -> (u8, u64, u64) {
         let tag = m.types.tag_of(t);
         let a = m.types.a_of(t);
         let b = m.types.b_of(t);
@@ -513,7 +526,7 @@ impl Layouts {
         }
         if tag == types.TK_FN { return (L_OK, 16, 8); }
         if tag == types.TK_ARRAY {
-            let (e, es, ea) = self.get(st, a, depth);
+            let (e, es, ea) = self.get(st, a);
             if e != L_OK { return (e, 0, 0); }
             let xs = m.types.x(t);
             let len = ((xs[1] as u64) << 32) | (xs[2] as u64);
@@ -522,7 +535,7 @@ impl Layouts {
             return (L_OK, size, ea);
         }
         if tag == types.TK_TUPLE {
-            let (e, end, al) = self.record(st, m.types.x(t), 0, depth);
+            let (e, end, al) = self.record(st, m.types.x(t), 0);
             if e != L_OK { return (e, 0, 0); }
             let (ok, size) = align_up(end, al);
             if !ok { return (L_OVERFLOW, 0, 0); }
@@ -535,7 +548,7 @@ impl Layouts {
             if m.shape_kind.as_slice()[s as usize] == model.KIND_STRUCT {
                 tmp.clear();
                 if vars.len() > 0 { tmp.extend_from_slice(m.var_fields.row(vars[0] as usize)); }
-                let (e, end, al) = self.record(st, tmp.as_slice(), 0, depth);
+                let (e, end, al) = self.record(st, tmp.as_slice(), 0);
                 if e != L_OK { return (e, 0, 0); }
                 let (ok, size) = align_up(end, al);
                 if !ok { return (L_OVERFLOW, 0, 0); }
@@ -544,7 +557,7 @@ impl Layouts {
             let mut al: u64 = 4;
             let mut end: u64 = 4;
             for v in 0..vars.len() {
-                let (e, ve, va) = self.record(st, m.var_fields.row(vars[v] as usize), 4, depth);
+                let (e, ve, va) = self.record(st, m.var_fields.row(vars[v] as usize), 4);
                 if e != L_OK { return (e, 0, 0); }
                 if va > al { al = va; }
                 if ve > end { end = ve; }
@@ -554,7 +567,7 @@ impl Layouts {
             return (L_OK, size, al);
         }
         if tag == types.TK_VECTOR {
-            let (e, ls, _) = self.get(st, a, depth);
+            let (e, ls, _) = self.get(st, a);
             if e != L_OK { return (e, 0, 0); }
             let (ok, size) = mul_ok(ls, b as u64);
             if !ok { return (L_OVERFLOW, 0, 0); }

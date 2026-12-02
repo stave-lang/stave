@@ -547,7 +547,9 @@ fn remove_checks(b: &mut Body, dead: &[u32], jumps: &[u32], moved: &mut [u32]) {
     let n = b.insts.len();
     let mut keep = vec![true; n];
     for &d in dead {
-        if matches!(b.insts.op.get(d as usize), Some(Op::BoundsCheck | Op::Call)) {
+        if matches!(b.insts.op.get(d as usize), Some(Op::BoundsCheck | Op::Call))
+            && b.insts.result.get(d as usize).is_some_and(Option::is_none)
+        {
             keep[d as usize] = false;
         }
     }
@@ -1147,7 +1149,10 @@ impl<'a> Cx<'a> {
     /// call), if `q` is one.
     fn contract(&self, q: u32) -> Option<(u32, Operand)> {
         let (Some(Op::Call), [Operand::Func(f), ..]) = (self.op(q), self.b.args(q)) else { return None };
-        if !crate::known::is_contract_failed(self.m.func(*f)?) {
+        if !crate::known::is_contract_failed(self.m.func(*f)?)
+            || self.b.insts.result.get(q as usize).is_some_and(Option::is_some)
+            || self.b.insts.ty.get(q as usize).is_some_and(Option::is_some)
+        {
             return None;
         }
         let fb = *self.block_of.get(q as usize)?;
@@ -1335,10 +1340,17 @@ impl<'a> Cx<'a> {
                 if !self.before(inst, at) {
                     return Err(Reject::Region);
                 }
-                // `check.bounds` compares unsigned
-                self.unsigned(x)?;
-                self.unsigned(y)?;
-                self.less(x, y, &mut stated)?;
+                // `check.bounds` compares unsigned in mathematical integers (widths may differ)
+                let (nx, kx) = self.unsigned(x)?;
+                let (ny, ky) = self.unsigned(y)?;
+                let w = ky.checked_sub(kx).and_then(|d| d.checked_sub(1)).ok_or(Reject::Operand)?;
+                stated.push(nx, ny, w);
+                if matches!(compare_ty(self.m, self.b, x, y), Some(Some((false, _))))
+                    && let Some((n, c)) = self.sub_sat(y)
+                    && let Ok((nn, kn)) = self.unsigned(n)
+                {
+                    stated.push(nx, nn, kn - c - kx - 1);
+                }
             }
             Source::Arith { inst } => {
                 let (v, args) = self.defined(inst, at)?;
@@ -1603,7 +1615,10 @@ impl<'a> Cx<'a> {
             // Every reachable call of the failure fn is one row, in order.
             let mut rows = s.entry.iter();
             for q in 0..self.b.insts.len() as u32 {
-                let Some((f, _, _)) = self.direct_call(q) else { continue };
+                let Some((f, _, None)) = self.direct_call(q) else { continue };
+                if self.b.insts.ty.get(q as usize).is_some_and(Option::is_some) {
+                    continue;
+                }
                 let bk = self.block_of.get(q as usize).copied().unwrap_or(NO_BLOCK) as usize;
                 if self.m.func(f).is_some_and(crate::known::is_requires_failed)
                     && self.encloses(bk, bk)

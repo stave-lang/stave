@@ -569,6 +569,11 @@ fn has_check(m: &Module, b: &Body, claims: Option<&Claims>) -> bool {
 
 /// The kind of contract check whose failure call instruction `i` is, by its callee.
 fn fail_clause(funcs: &[Func], b: &Body, i: u32) -> Option<Clause> {
+    if b.insts.result.get(i as usize).is_some_and(Option::is_some)
+        || b.insts.ty.get(i as usize).is_some_and(Option::is_some)
+    {
+        return None;
+    }
     let Some(&Operand::Func(f)) = b.args(i).first() else { return None };
     match funcs.get(f.index())?.known? {
         crate::Known::RequiresFailed => Some(Clause::Requires),
@@ -751,6 +756,8 @@ fn contract_checks(
             || bd.insts.len != 1
             || !matches!(bd.term, Term::Unreachable)
             || b.insts.op.get(q as usize) != Some(&Op::Call)
+            || b.insts.result.get(q as usize).is_some_and(Option::is_some)
+            || b.insts.ty.get(q as usize).is_some_and(Option::is_some)
         {
             continue;
         }
@@ -1028,9 +1035,13 @@ impl<'a> Cx<'a> {
     }
 
     /// Whether the slice `slice.make` instruction `m` makes is only the `Some` of `align_to`:
-    /// its one use is an `enum.make`, whose one use is the second operand of `select c yes no`
-    /// with `c = eq (rem (cast (slice.ptr s)) align) 0`.
+    /// `align` is a power of two at most [`crate::types::MAX_SLICE_ALIGN`], its one use is an
+    /// `enum.make`, whose one use is the second operand of `select c yes no` with
+    /// `c = eq (rem (cast exact u64/usize (slice.ptr s)) align) 0`.
     fn align_to_form(&self, m: u32, s: Operand, align: u32) -> bool {
+        if !align.is_power_of_two() || align > crate::types::MAX_SLICE_ALIGN {
+            return false;
+        }
         let sole_use_of =
             |i: u32| self.b.insts.result.get(i as usize).copied().flatten().and_then(|r| self.sole_use(r));
         let Some((e, _)) = sole_use_of(m) else { return false };
@@ -1045,11 +1056,22 @@ impl<'a> Cx<'a> {
         let Some(eq) = arg(sel, 0).and_then(|c| self.def_inst(c)) else { return false };
         let Some(rem) = arg(eq, 0).and_then(|x| self.def_inst(x)) else { return false };
         let Some(addr) = arg(rem, 0).and_then(|x| self.def_inst(x)) else { return false };
+        let is_u64_unsigned = |i: u32| {
+            matches!(
+                self.b.insts.ty.get(i as usize).copied().flatten().and_then(|t| self.key(t)),
+                Some(TypeKey::Int {
+                    signed: false,
+                    bits: crate::types::IntBits::B64 | crate::types::IntBits::Size,
+                })
+            )
+        };
         self.b.insts.op[eq as usize] == Op::Eq
             && arg(eq, 1).and_then(|z| self.konst(z)) == Some(0)
             && self.b.insts.op[rem as usize] == Op::Rem
+            && is_u64_unsigned(rem)
             && arg(rem, 1).and_then(|a| self.konst(a)) == Some(u64::from(align))
-            && matches!(self.b.insts.op[addr as usize], Op::Cast(_))
+            && self.b.insts.op[addr as usize] == Op::Cast(crate::ir::CastKind::Exact)
+            && is_u64_unsigned(addr)
             && arg(addr, 0).and_then(|p| self.elem_ptr_of(p)) == Some(s)
     }
 
@@ -1847,6 +1869,11 @@ impl<'a> Cx<'a> {
             .enumerate()
             .filter_map(|(k, &i)| {
                 let &[idx, n] = self.b.args(i) else { return None };
+                if !(self.unsigned_op(idx) || self.konst(idx).is_some())
+                    || !(self.unsigned_op(n) || self.konst(n).is_some())
+                {
+                    return None;
+                }
                 let order = self.dom.preorder(self.block_of[i as usize] as usize);
                 Some((self.same_key(idx), self.same_key(n), order, i, k as u32))
             })
