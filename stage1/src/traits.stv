@@ -23,8 +23,14 @@
 // 4. solving: strongly connected components of the goal graph (Tarjan, explicit stack), each
 //    decided after the components it depends on (`decide`): a cycle holds only when every goal
 //    on it is coinductive.
-// Passes 2-4 may run again with more queries: a goal's clauses name only goals expanded with it,
-// so the goals decided before keep their answers (`decided`).
+// Passes 2-4 may run again with more queries, and `solve` then decides only the goals expanded
+// since the last one. The answers before stand: a goal's clauses are made once, when it is
+// expanded, and name only goals that exist by the end of that expansion, all of them decided by
+// the `solve` after it. So no later goal is reachable from a decided one: its component, and
+// every component that one reaches, are the same in every later goal graph. An answer is a
+// function of those alone: a clause is a conjunction of goals and a goal the disjunction of its
+// clauses (no clause asks that a goal fail), and what the clauses are made from (the impl table,
+// the environments, the `view` and `Drop` marks of the decls, the parts of a type) never changes.
 import decls;
 import files;
 import intern;
@@ -466,7 +472,7 @@ pub struct Traits {
     // the arguments; the environment of the goal being made or expanded
     envs: Keys,
     cur_env: u32,
-    // the goals decided by the last `solve`: `0..solved`
+    // the goals decided by the `solve`s so far: `0..solved`
     solved: usize,
     // scratch: a goal key; the lists of `each`, `impl_clauses`, and `applies`, kept between
     // calls (taken out while in use)
@@ -1106,17 +1112,25 @@ impl Traits {
         return false;
     }
 
-    // Decides every goal: Tarjan's strongly connected components over the goal graph (an edge to
-    // each goal of each clause), with an explicit stack; a component is emitted after every
-    // component it reaches and decided then.
+    // Decides every goal expanded since the last `solve` (the goals before keep their answers:
+    // the head of this file): Tarjan's strongly connected components over the graph of those
+    // goals, goal `base + g` its node g (an edge to each of them in each clause; a goal decided
+    // before is a leaf, read by `eval`), with an explicit stack; a component is emitted after
+    // every component it reaches and decided then. A goal not expanded yet waits for the `solve`
+    // after its expansion.
     pub fn solve(&mut self) {
-        let n = self.keys.len();
+        let base = self.solved;
+        let n = self.done - base;
+        if n == 0 { return; }
         let mut e_lo = col.filled(n + 1, 0u32);
         let mut edge = vec.Vec::<u32>.new();
         for g in 0..n {
             e_lo.as_mut_slice()[g] = edge.len() as% u32;
-            for c in self.cl_lo.as_slice()[g] as usize..self.cl_hi.as_slice()[g] as usize {
-                edge.extend_from_slice(self.cl.row(c));
+            for c in self.cl_lo.as_slice()[base + g] as usize..self.cl_hi.as_slice()[base + g] as usize {
+                let ms = self.cl.row(c);
+                for j in 0..ms.len() {
+                    if ms[j] as usize >= base { edge.push(ms[j] - base as% u32); }
+                }
             }
         }
         e_lo.as_mut_slice()[n] = edge.len() as% u32;
@@ -1170,17 +1184,19 @@ impl Traits {
                     let x = st.as_slice()[st.len() - 1];
                     st.truncate(st.len() - 1);
                     on.as_mut_slice()[x as usize] = false;
-                    comp.push(x);
+                    comp.push(base as% u32 + x);
                     if x as usize == g { break; }
                 }
-                self.decide(comp.as_slice(), edge.as_slice(), e_lo.as_slice());
+                let cyclic = comp.len() > 1 || self_edge(edge.as_slice(), e_lo.as_slice(), g);
+                self.decide(comp.as_slice(), cyclic);
             }
         }
-        self.solved = n;
+        self.solved = base + n;
     }
 
-    // Decides one component (the components it reaches are decided): a goal without a cycle
-    // from its clauses is its clauses' answer. Else a goal holds when it has a proof in which a
+    // Decides one component (its goals; the components it reaches are decided; `cyclic`: a goal
+    // of it is reached from its own clauses): a goal without a cycle from its clauses is its
+    // clauses' answer. Else a goal holds when it has a proof in which a
     // goal met again on its own path holds through that path only if every goal of the cycle is
     // coinductive (contracts/lang-details.md "Trait cycles"). In a component of one kind the
     // members start true (coinductive) or false (inductive) and are re-evaluated until none
@@ -1189,18 +1205,12 @@ impl Traits {
     // X, and the greatest fixpoint of the coinductive ones given those. X starts false and only
     // grows, so at most size + 1 rounds, each settling the coinductive members within their
     // count.
-    fn decide(&mut self, comp: &[u32], edge: &[u32], e_lo: &[u32]) {
-        if comp.len() == 1 {
+    fn decide(&mut self, comp: &[u32], cyclic: bool) {
+        if !cyclic {
             let g = comp[0] as usize;
-            let mut cyc = false;
-            for e in e_lo[g] as usize..e_lo[g + 1] as usize {
-                if edge[e] as usize == g { cyc = true; }
-            }
-            if !cyc {
-                let v = self.eval(g);
-                self.val.as_mut_slice()[g] = v;
-                return;
-            }
+            let v = self.eval(g);
+            self.val.as_mut_slice()[g] = v;
+            return;
         }
         let mut nco: usize = 0;
         for k in 0..comp.len() {
@@ -1427,6 +1437,15 @@ impl Traits {
             at = at + 2 + na;
         }
     }
+}
+
+// Whether node g of a graph (the edges of node k: `edge[e_lo[k]..e_lo[k + 1]]`) has an edge to
+// itself.
+fn self_edge(edge: &[u32], e_lo: &[u32], g: usize) -> bool {
+    for e in e_lo[g] as usize..e_lo[g + 1] as usize {
+        if edge[e] as usize == g { return true; }
+    }
+    return false;
 }
 
 // The method named s of trait tr, or NONE.

@@ -1,11 +1,23 @@
 // The facts about the instances of generic code, answered once for every reader (the call graph,
-// lowering): a type with the arguments of an instance put in (`sub`: no type is made, so one the
-// table lacks is not known), whether a type holds a generic param, whether a value of an
-// instance's type needs dropping, the impl of a trait that applies to a concrete type, the
-// arguments a call asks for, the method a trait call reaches (`trait_method`), the `drop` of a
-// built-in generic type (`drop_method`), the constant `if` conditions (`cond_form`,
-// `cond_value`), and the table of the instances made (`Keys`). The tables (`In`) are only read;
-// the table of types is a parameter, and `St` holds what the answers are made of.
+// lowering): a type with the arguments of an instance put in, whether a type holds a generic
+// param, the kinds of an instance's type (Copy, drop glue, a `Drop` impl of its own), the impl of
+// a trait that applies to a concrete type, the arguments a call asks for, the method a trait
+// call reaches, the `drop` method of a type's `Drop` impl, the constant `if` conditions
+// (`cond_form`, `cond_value`), the fields and the layout of an instance's type, and the table
+// of the instances made (`Keys`).
+//
+// Two kinds of reader. One only looks up (the call graph): the tables (`In`) and the table of
+// types are read, no type is made, and a type the table lacks or kinds without a row are "not
+// known" (`sub`, `needs_drop`, `callee_args`, `trait_method`, `drop_method`). The other owns the
+// table of types, the solver, and the kinds (lowering) and gets an answer for every type of an
+// instance: the `_in` fns make what the answer needs (the substituted types, the rows of the
+// kinds), then ask the same rule. "Not known" stays an answer of both: a reader never guesses.
+//
+// An impl is chosen by its self type and its trait's arguments alone, never by the bounds of its
+// params: two impls of one trait whose self types and trait arguments have a common instance are
+// rejected where they are declared, whatever their bounds, so at most one impl has the type and
+// arguments of a question; whether it applies (its bounds, the `view` rule) is decided where the
+// call is checked, and for `Drop` by the kinds (`drop-impl`).
 import ast;
 import bkinds;
 import consteval;
@@ -15,11 +27,13 @@ import generated.node_kinds;
 import generated.terminals;
 import intern;
 import items;
+import layout;
 import lex;
 import modules;
 import sigs;
 import tc_facts;
 import tc_rows;
+import tc_traits;
 import traits;
 import ir.types;
 import ir.umap;
@@ -44,10 +58,18 @@ pub const PK_USER: u8 = 0;
 pub const PK_BUILTIN: u8 = 1;
 pub const PK_NONE: u8 = 2;
 
-// The answers of `trait_method`: no impl is fixed here, a scalar's built-in impl, a method.
+// The answers of `trait_method` and `trait_method_in`: no impl is fixed here, a scalar's
+// built-in impl, a method, a built-in operator (its position in the operator traits).
 pub const TM_OPEN: u8 = 0;
 pub const TM_SCALAR: u8 = 1;
 pub const TM_FOUND: u8 = 2;
+pub const TM_OP: u8 = 3;
+
+// The answers of `fields_in`: no struct or enum type, its fields, a field whose type cannot be
+// made.
+pub const FL_NONE: u8 = 0;
+pub const FL_MADE: u8 = 1;
+pub const FL_UNKNOWN: u8 = 2;
 
 // The instances made: for each node of the caller's graph its generic arguments (3 words each;
 // none for a node that is no instance), the nodes chained by the hash of their key, and how many
@@ -61,6 +83,8 @@ pub struct Keys {
     n: vec.Vec<u32>,
     words: vec.Vec<u32>,
     count: vec.Vec<u32>,
+    // per node: `insert` gave it its key (an instance without arguments has one too)
+    keyed: vec.Vec<bool>,
 }
 
 impl Keys {
@@ -72,6 +96,7 @@ impl Keys {
             n: vec.Vec::<u32>.new(),
             words: vec.Vec::<u32>.new(),
             count: col.filled(ndecl, 0u32),
+            keyed: vec.Vec::<bool>.new(),
         };
     }
 
@@ -80,6 +105,7 @@ impl Keys {
         self.next.push(NONE);
         self.lo.push(self.words.len() as% u32);
         self.n.push(0);
+        self.keyed.push(false);
     }
 
     // The generic arguments of node v (3 words each; none for a node that is no instance).
@@ -106,9 +132,11 @@ impl Keys {
     }
 
     // Notes node v as the instance of decl c with arguments w, which `find` has not found; v has
-    // no key yet (a second `insert` for one node traps).
+    // no key yet (a second `insert` for one node traps, whatever its arguments: it would link the
+    // node into its chain twice).
     pub fn insert(&mut self, v: u32, c: u32, w: &[u32]) {
-        debug.assert(self.n.as_slice()[v as usize] == 0, "Keys.insert: the node has a key already");
+        debug.assert(!self.keyed.as_slice()[v as usize], "Keys.insert: the node has a key already");
+        self.keyed.as_mut_slice()[v as usize] = true;
         let h = key_hash(c, w);
         let first = self.map.get(h);
         self.lo.as_mut_slice()[v as usize] = self.words.len() as% u32;
@@ -134,53 +162,100 @@ fn key_hash(c: u32, w: &[u32]) -> u64 {
     return h;
 }
 
-// What the answers are made of.
-pub struct St {
-    // the generic arguments of the instance being read (3 words each; none for a fn), its
-    // substitutions (type -> type, `NF`: no such type in the table); changed only by `enter`
-    args: vec.Vec<u32>,
-    sm: umap.Map,
-    // per type: 0 not asked, 1 no generic param or `Self` in it, 2 one
+// What the answers about a type as it is are made of, the same in every instance. A fn that is
+// given only this cannot read the instance `St` is in: the impl of a type, a unification, a
+// layout answer alike whichever instance was entered last.
+struct Tables {
+    // per type: 0 not asked, 1 no generic param or `Self` in it, 2 one; as long as the table of
+    // types was when `has_params` last ran
     hp: vec.Vec<u8>,
     // pair(trait, impl) of each impl of a trait, sorted; an impl's methods by pair(impl, name)
     ti_keys: vec.Vec<u64>,
     imeth: umap.Map,
+    // the layouts asked: a type's row of its answer (whether it has one, its size, its alignment)
+    lay: umap.Map,
+    lay_ok: vec.Vec<bool>,
+    lay_size: vec.Vec<u64>,
+    lay_aln: vec.Vec<u64>,
+    // pairs `(pat, t)` already visited in the current `unify_at` walk
+    unify_seen: umap.Map,
+}
+
+// What the answers are made of.
+pub struct St {
+    // the generic arguments of the instance being read (3 words each; none for a fn), its
+    // substitutions (a type's row of `sv`: the type it becomes, `NF`: none the reader has);
+    // changed only by `enter`
+    args: vec.Vec<u32>,
+    sm: umap.Map,
+    sv: vec.Vec<u32>,
+    tb: Tables,
     // the arguments the call being read asks for (3 words each)
     pub cargs: vec.Vec<u32>,
 }
 
 impl St {
-    // The scratch for a table of ntypes types, with the impls of each trait and the methods of
-    // each impl of ds read.
+    // The scratch for a table of ntypes types (it may grow), with the impls of each trait and the
+    // methods of each impl of ds read.
     pub fn new(ntypes: usize, ds: &decls.Decls) -> St {
         let mut st = St.{
             args: vec.Vec::<u32>.new(),
             sm: umap.Map.new(),
-            hp: col.filled(ntypes, 0u8),
-            ti_keys: vec.Vec::<u64>.new(),
-            imeth: umap.Map.new(),
+            sv: vec.Vec::<u32>.new(),
+            tb: Tables.{
+                hp: col.filled(ntypes, 0u8),
+                ti_keys: vec.Vec::<u64>.new(),
+                imeth: umap.Map.new(),
+                lay: umap.Map.new(),
+                lay_ok: vec.Vec::<bool>.new(),
+                lay_size: vec.Vec::<u64>.new(),
+                lay_aln: vec.Vec::<u64>.new(),
+                unify_seen: umap.Map.new(),
+            },
             cargs: vec.Vec::<u32>.new(),
         };
         st.index_impls(ds);
         return st;
     }
 
-    // Reads the types of the instance with arguments args (3 words each; none: no instance).
+    // Reads the types of the instance with arguments args (3 words each; none: no instance). A
+    // reader enters every body it reads, one without arguments too: what `sub`, `callee_args`,
+    // `trait_method`, and `cond_value` answer is the entered instance's.
     pub fn enter(&mut self, args: &[u32]) {
         self.args.clear();
         self.args.extend_from_slice(args);
         self.sm.reset();
+        self.sv.clear();
     }
 
     // Leaves the instance: no arguments, no substitutions.
     pub fn leave(&mut self) {
         self.args.clear();
         self.sm.reset();
+        self.sv.clear();
     }
 
     // The generic arguments of the instance being read (none: no instance).
     pub fn current(&self) -> &[u32] from self {
         return self.args.as_slice();
+    }
+
+    // What type u becomes in the instance being read, as noted (`NF`); NONE: not noted.
+    fn memo(&self, u: u32) -> u32 {
+        let i = self.sm.get(u as u64);
+        return if i == NONE then NONE else self.sv.as_slice()[i as usize];
+    }
+
+    // Notes that type u becomes v (`NF`: no type the reader has); a later note replaces an
+    // earlier one.
+    fn put(&mut self, u: u32, v: u32) {
+        let n = self.sv.len() as% u32;
+        let i = self.sm.insert(u as u64, n);
+        if i == n {
+            self.sv.push(v);
+        } else {
+            self.sv.as_mut_slice()[i as usize] = v;
+        }
     }
 
     // Reads the impls of each trait and the methods of each impl of ds.
@@ -190,17 +265,17 @@ impl St {
             let k = ds.kind.as_slice()[e];
             let p = ds.parent.as_slice()[e];
             if k == decls.DK_IMPL && ds.impl_trait.as_slice()[e] != NONE {
-                self.ti_keys.push(search.pair(ds.impl_trait.as_slice()[e], e as% u32));
+                self.tb.ti_keys.push(search.pair(ds.impl_trait.as_slice()[e], e as% u32));
             } else if k == decls.DK_METHOD && p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_IMPL {
-                let _ = self.imeth.insert(search.pair(p, ds.name.as_slice()[e]), e as% u32);
+                let _ = self.tb.imeth.insert(search.pair(p, ds.name.as_slice()[e]), e as% u32);
             }
         }
-        let tp = sort.sort_perm(self.ti_keys.as_slice());
+        let tp = sort.sort_perm(self.tb.ti_keys.as_slice());
         let mut tk = vec.Vec::<u64>.with_capacity(tp.len());
         for j in 0..tp.len() {
-            tk.push(self.ti_keys.as_slice()[tp.as_slice()[j] as usize]);
+            tk.push(self.tb.ti_keys.as_slice()[tp.as_slice()[j] as usize]);
         }
-        self.ti_keys = tk;
+        self.tb.ti_keys = tk;
     }
 }
 
@@ -231,6 +306,127 @@ pub fn drop_words(ds: &decls.Decls, tc: &tc_rows.Typeck) -> (u32, u32) {
         if lang_drop != NONE && ds.kind.as_slice()[e] == decls.DK_TRAIT_METHOD && ds.parent.as_slice()[e] == lang_drop && drop_name == NONE { drop_name = ds.name.as_slice()[e]; }
     }
     return (lang_drop, drop_name);
+}
+
+// Whether type t holds a generic param (type or const) or `Self`. Each type is answered once
+// its components are, in postorder on a stack.
+fn has_params_at(tab: &types.Table, tb: &mut Tables, t: u32) -> bool {
+    if t as usize >= tab.len() { return false; }
+    while tb.hp.len() < tab.len() {
+        tb.hp.push(0);
+    }
+    if tb.hp.as_slice()[t as usize] != 0 { return tb.hp.as_slice()[t as usize] == 2; }
+    let mut stk = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    stk.push(t);
+    while stk.len() > 0 {
+        let u = stk.as_slice()[stk.len() - 1];
+        if tb.hp.as_slice()[u as usize] != 0 {
+            stk.truncate(stk.len() - 1);
+            continue;
+        }
+        let tag = tab.tag_of(u);
+        let mut p = tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF;
+        if !p && (tag == types.TK_ADT || tag == types.TK_ARRAY) {
+            let xs = tab.x(u);
+            let mut k: usize = 0;
+            while k + 2 < xs.len() {
+                if xs[k] == types.GA_PARAM { p = true; }
+                k = k + 3;
+            }
+        }
+        let mut pending = false;
+        if !p {
+            tab.kids(u, &mut kids);
+            for j in 0..kids.len() {
+                let c = kids.as_slice()[j];
+                if c as usize >= tab.len() { continue; }
+                let m = tb.hp.as_slice()[c as usize];
+                if m == 0 {
+                    stk.push(c);
+                    pending = true;
+                } else if m == 2 {
+                    p = true;
+                }
+            }
+        }
+        if pending { continue; }
+        tb.hp.as_mut_slice()[u as usize] = if p then 2u8 else 1u8;
+        stk.truncate(stk.len() - 1);
+    }
+    return tb.hp.as_slice()[t as usize] == 2;
+}
+
+// Whether the generic params of type pat (of an impl's self type, or of an argument of its
+// trait) take arguments that make it the concrete type t: each param's argument into out (3
+// words at 3 times its index; NONE in the first word: none yet).
+fn unify_at(tab: &types.Table, tb: &mut Tables, pat: u32, t: u32, out: &mut vec.Vec<u32>) -> bool {
+    tb.unify_seen.reset();
+    let mut sp = vec.Vec::<u64>.new();
+    sp.push(search.pair(pat, t));
+    while sp.len() > 0 {
+        let w = sp.as_slice()[sp.len() - 1];
+        sp.truncate(sp.len() - 1);
+        let p = (w >> 32) as% u32;
+        let q = (w & 0xffff_ffff) as% u32;
+        if p == q { continue; }
+        if p as usize >= tab.len() || q as usize >= tab.len() { return false; }
+        if tb.unify_seen.get(w) != NONE { continue; }
+        let _ = tb.unify_seen.insert(w, 0);
+        let tag = tab.tag_of(p);
+        if tag == types.TK_PARAM {
+            let i = 3 * tab.a_of(p) as usize;
+            if i + 2 >= out.len() { return false; }
+            if out.as_slice()[i] == NONE {
+                out.as_mut_slice()[i] = types.GA_TYPE;
+                out.as_mut_slice()[i + 1] = q;
+                out.as_mut_slice()[i + 2] = 0;
+            } else if out.as_slice()[i] != types.GA_TYPE || out.as_slice()[i + 1] != q {
+                return false;
+            }
+            continue;
+        }
+        if !has_params_at(tab, tb, p) || tag != tab.tag_of(q) { return false; }
+        let elem = tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_VECTOR || tag == types.TK_RANGE;
+        if !elem && tab.a_of(p) != tab.a_of(q) { return false; }
+        let xp = tab.x(p);
+        let xq = tab.x(q);
+        if xp.len() != xq.len() { return false; }
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            sp.push(search.pair(tab.b_of(p), tab.b_of(q)));
+        } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_VECTOR || tag == types.TK_RANGE {
+            if tab.b_of(p) != tab.b_of(q) { return false; }
+            sp.push(search.pair(tab.a_of(p), tab.a_of(q)));
+            if tag == types.TK_ARRAY && xp.len() >= 3 && !unify_const(xp, xq, 0, out) { return false; }
+            if tag != types.TK_ARRAY && !xp.eq(xq) { return false; }
+        } else if tag == types.TK_TUPLE {
+            for k in 0..xp.len() {
+                sp.push(search.pair(xp[k], xq[k]));
+            }
+        } else if tag == types.TK_ADT {
+            let mut k: usize = 0;
+            while k + 2 < xp.len() {
+                if xp[k] == types.GA_TYPE && xq[k] == types.GA_TYPE {
+                    sp.push(search.pair(xp[k + 1], xq[k + 1]));
+                } else if !unify_const(xp, xq, k, out) {
+                    return false;
+                }
+                k = k + 3;
+            }
+        } else if tag == types.TK_FN {
+            let np = tab.a_of(p) as usize;
+            for k in 0..xp.len() {
+                if k <= np {
+                    sp.push(search.pair(xp[k], xq[k]));
+                } else if xp[k] != xq[k] {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 impl In {
@@ -271,66 +467,26 @@ impl In {
         return if m == NONE then tok else m;
     }
 
-    // Whether type t holds a generic param (type or const) or `Self`. Each type is answered once
-    // its components are, in postorder on a stack.
+    // Whether type t holds a generic param (type or const) or `Self`; a type the table gained
+    // since the last question is answered as any other.
     pub fn has_params(&self, tab: &types.Table, st: &mut St, t: u32) -> bool {
-        if t as usize >= tab.len() { return false; }
-        if st.hp.as_slice()[t as usize] != 0 { return st.hp.as_slice()[t as usize] == 2; }
-        let mut stk = vec.Vec::<u32>.new();
-        let mut kids = vec.Vec::<u32>.new();
-        stk.push(t);
-        while stk.len() > 0 {
-            let u = stk.as_slice()[stk.len() - 1];
-            if st.hp.as_slice()[u as usize] != 0 {
-                stk.truncate(stk.len() - 1);
-                continue;
-            }
-            let tag = tab.tag_of(u);
-            let mut p = tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF;
-            if !p && (tag == types.TK_ADT || tag == types.TK_ARRAY) {
-                let xs = tab.x(u);
-                let mut k: usize = 0;
-                while k + 2 < xs.len() {
-                    if xs[k] == types.GA_PARAM { p = true; }
-                    k = k + 3;
-                }
-            }
-            let mut pending = false;
-            if !p {
-                tab.kids(u, &mut kids);
-                for j in 0..kids.len() {
-                    let c = kids.as_slice()[j];
-                    if c as usize >= tab.len() { continue; }
-                    let m = st.hp.as_slice()[c as usize];
-                    if m == 0 {
-                        stk.push(c);
-                        pending = true;
-                    } else if m == 2 {
-                        p = true;
-                    }
-                }
-            }
-            if pending { continue; }
-            st.hp.as_mut_slice()[u as usize] = if p then 2u8 else 1u8;
-            stk.truncate(stk.len() - 1);
-        }
-        return st.hp.as_slice()[t as usize] == 2;
+        return has_params_at(tab, &mut st.tb, t);
     }
 
     // Type t of the body being read in its instance (`St.args`): the table's type with the
-    // arguments substituted, NONE when the table has no such type (this stage interns none). Each
-    // type is substituted once its components are, in postorder on a stack.
+    // arguments substituted, NONE when the table has no such type (no type is made). Each type
+    // is substituted once its components are, in postorder on a stack.
     pub fn sub(&self, tab: &types.Table, st: &mut St, t: u32) -> u32 {
         if st.args.len() == 0 || t == NONE || t == UNK || t == ERR { return t; }
         if t as usize >= tab.len() { return NONE; }
-        if !self.has_params(tab, st, t) { return t; }
+        if !has_params_at(tab, &mut st.tb, t) { return t; }
         let mut stk = vec.Vec::<u32>.new();
         let mut kids = vec.Vec::<u32>.new();
         let mut xs = vec.Vec::<u32>.new();
         stk.push(t);
         while stk.len() > 0 {
             let u = stk.as_slice()[stk.len() - 1];
-            if st.sm.get(u as u64) != NONE {
+            if st.memo(u) != NONE {
                 stk.truncate(stk.len() - 1);
                 continue;
             }
@@ -344,7 +500,7 @@ impl In {
                 let mut pending = false;
                 for j in 0..kids.len() {
                     let c = kids.as_slice()[j];
-                    if (c as usize) < tab.len() && self.has_params(tab, st, c) && st.sm.get(c as u64) == NONE {
+                    if (c as usize) < tab.len() && has_params_at(tab, &mut st.tb, c) && st.memo(c) == NONE {
                         stk.push(c);
                         pending = true;
                     }
@@ -391,7 +547,7 @@ impl In {
                 }
                 if ok { r = tab.find(tag, a, b, xs.as_slice()); }
             }
-            let _ = st.sm.insert(u as u64, if r == NONE then NF else r);
+            st.put(u, if r == NONE then NF else r);
             stk.truncate(stk.len() - 1);
         }
         return self.subbed(tab, st, t);
@@ -400,9 +556,26 @@ impl In {
     // Component c of a type `sub` is making: itself without params, else its substitution (NONE:
     // none in the table).
     fn subbed(&self, tab: &types.Table, st: &mut St, c: u32) -> u32 {
-        if !self.has_params(tab, st, c) { return c; }
-        let m = st.sm.get(c as u64);
+        if !has_params_at(tab, &mut st.tb, c) { return c; }
+        let m = st.memo(c);
         return if m == NF || m == NONE then NONE else m;
+    }
+
+    // Type t of the body being read in its instance, made when the table lacks it, and noted so
+    // that `sub` gives it from here on. NONE when it is no concrete type: a param without an
+    // argument (a generic body outside an instance too), or a type the table cannot hold (the
+    // error type inside, or too tall).
+    pub fn sub_in(&self, tab: &mut types.Table, st: &mut St, t: u32) -> u32 {
+        if t == NONE || t == UNK || t == ERR { return t; }
+        if t as usize >= tab.len() { return NONE; }
+        if !has_params_at(tab, &mut st.tb, t) { return t; }
+        if st.args.len() == 0 { return NONE; }
+        let m = st.memo(t);
+        if m != NONE && m != NF { return m; }
+        let r = tab.subst(t, st.args.as_slice());
+        let ok = r != ERR && !has_params_at(tab, &mut st.tb, r);
+        st.put(t, if ok then r else NF);
+        return if ok then r else NONE;
     }
 
     // The const argument at words k.. of xs in the instance: a const param's argument put in;
@@ -417,83 +590,36 @@ impl In {
         return true;
     }
 
+    // Generic argument (k, a, b) of the body being read in its instance, a type argument made
+    // when the table lacks it (`sub_in`); `GA_ERROR` when it is not known.
+    pub fn arg_in(&self, tab: &mut types.Table, st: &mut St, k: u32, a: u32, b: u32) -> (u32, u32, u32) {
+        if k == types.GA_TYPE {
+            let s = self.sub_in(tab, st, a);
+            if s == NONE || s == UNK || s == ERR { return (types.GA_ERROR, 0, 0); }
+            return (types.GA_TYPE, s, 0);
+        }
+        if k != types.GA_VALUE && k != types.GA_WIDE && k != types.GA_PARAM { return (types.GA_ERROR, 0, 0); }
+        let mut ws = [k, a, b];
+        if !self.sub_const(st, &mut ws, 0) { return (types.GA_ERROR, 0, 0); }
+        return (ws[0], ws[1], ws[2]);
+    }
+
     // Whether the generic params of type pat (of an impl's self type) take arguments that make
     // it the concrete type t: each param's argument into out (3 words at 3 times its index; NONE
     // in the first word: none yet).
     pub fn unify(&self, tab: &types.Table, st: &mut St, pat: u32, t: u32, out: &mut vec.Vec<u32>) -> bool {
-        let mut sp = vec.Vec::<u64>.new();
-        sp.push(search.pair(pat, t));
-        while sp.len() > 0 {
-            let w = sp.as_slice()[sp.len() - 1];
-            sp.truncate(sp.len() - 1);
-            let p = (w >> 32) as% u32;
-            let q = (w & 0xffff_ffff) as% u32;
-            if p == q { continue; }
-            if p as usize >= tab.len() || q as usize >= tab.len() { return false; }
-            let tag = tab.tag_of(p);
-            if tag == types.TK_PARAM {
-                let i = 3 * tab.a_of(p) as usize;
-                if i + 2 >= out.len() { return false; }
-                if out.as_slice()[i] == NONE {
-                    out.as_mut_slice()[i] = types.GA_TYPE;
-                    out.as_mut_slice()[i + 1] = q;
-                    out.as_mut_slice()[i + 2] = 0;
-                } else if out.as_slice()[i] != types.GA_TYPE || out.as_slice()[i + 1] != q {
-                    return false;
-                }
-                continue;
-            }
-            if !self.has_params(tab, st, p) || tag != tab.tag_of(q) { return false; }
-            let elem = tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_VECTOR || tag == types.TK_RANGE;
-            if !elem && tab.a_of(p) != tab.a_of(q) { return false; }
-            let xp = tab.x(p);
-            let xq = tab.x(q);
-            if xp.len() != xq.len() { return false; }
-            if tag == types.TK_REF || tag == types.TK_PTR {
-                sp.push(search.pair(tab.b_of(p), tab.b_of(q)));
-            } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_VECTOR || tag == types.TK_RANGE {
-                if tab.b_of(p) != tab.b_of(q) { return false; }
-                sp.push(search.pair(tab.a_of(p), tab.a_of(q)));
-                if tag == types.TK_ARRAY && xp.len() >= 3 && !unify_const(xp, xq, 0, out) { return false; }
-                if tag != types.TK_ARRAY && !xp.eq(xq) { return false; }
-            } else if tag == types.TK_TUPLE {
-                for k in 0..xp.len() {
-                    sp.push(search.pair(xp[k], xq[k]));
-                }
-            } else if tag == types.TK_ADT {
-                let mut k: usize = 0;
-                while k + 2 < xp.len() {
-                    if xp[k] == types.GA_TYPE && xq[k] == types.GA_TYPE {
-                        sp.push(search.pair(xp[k + 1], xq[k + 1]));
-                    } else if !unify_const(xp, xq, k, out) {
-                        return false;
-                    }
-                    k = k + 3;
-                }
-            } else if tag == types.TK_FN {
-                let np = tab.a_of(p) as usize;
-                for k in 0..xp.len() {
-                    if k <= np {
-                        sp.push(search.pair(xp[k], xq[k]));
-                    } else if xp[k] != xq[k] {
-                        return false;
-                    }
-                }
-            } else {
-                return false;
-            }
-        }
-        return true;
+        return unify_at(tab, &mut st.tb, pat, t, out);
     }
 
     // Whether a value of type t of the body being read (in its instance) needs dropping: 0 no,
     // 1 yes, 2 not known (no such type in the table, kinds not known).
     pub fn needs_drop(&self, tab: &types.Table, st: &mut St, t: u32) -> u8 {
         let gtag = tab.tag_of(t);
-        if (t as usize) < tab.len() && gtag != types.TK_ADT && gtag != types.TK_TUPLE && gtag != types.TK_ARRAY && gtag != types.TK_PARAM { return 0; }
+        if (t as usize) < tab.len() && gtag != types.TK_ADT && gtag != types.TK_TUPLE && gtag != types.TK_ARRAY && gtag != types.TK_PARAM && gtag != types.TK_SELF { return 0; }
         let s = self.sub(tab, st, t);
         if s == NONE || s == UNK || s == ERR || s as usize >= tab.len() { return 2; }
         let tag = tab.tag_of(s);
+        if tag == types.TK_SELF { return 2; }
         if tag != types.TK_ADT && tag != types.TK_TUPLE && tag != types.TK_ARRAY && tag != types.TK_PARAM { return 0; }
         let b = self.bk.at(0, s);
         if b & bkinds.B_KNOWN == 0 { return 2; }
@@ -516,6 +642,19 @@ fn unify_const(xp: &[u32], xq: &[u32], k: usize, out: &mut vec.Vec<u32>) -> bool
     return out.as_slice()[i] == xq[k] && out.as_slice()[i + 1] == xq[k + 1] && out.as_slice()[i + 2] == xq[k + 2];
 }
 
+// The kind bits (`bkinds.B_*`) of type t as it is (the empty environment: for a concrete type,
+// its kinds), the rows of t and of what it reaches made when the kinds lack them
+// (`bkinds.extend`: the table gains the fields' types, the solver tq goals). Without
+// `bkinds.B_KNOWN`: not known (no type of the table, or a field's type cannot be made).
+pub fn kinds_in(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, t: u32) -> u16 {
+    if t == NONE || t == UNK || t == ERR || t as usize >= tab.len() { return 0; }
+    if bk.row(0, t) == NONE {
+        let roots = [t];
+        bkinds.extend(bk, tq, sg, tab, ds, md, &roots);
+    }
+    return bk.at(0, t);
+}
+
 // The row of kind k at token tok, NONE.
 pub fn row_at(x: &In, tok: u32, k: u8) -> u32 {
     let (lo, hi) = x.fx.at(tok);
@@ -530,6 +669,25 @@ pub fn row_at(x: &In, tok: u32, k: u8) -> u32 {
 // param the row does not bind from the receiver type (an impl's params all occur in its self
 // type). False when one is not known.
 pub fn callee_args(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, recv: bool) -> bool {
+    return callee_args_at(x, tab, st, r, c, recv, false);
+}
+
+// `callee_args` for a reader that makes types: the types the row's bindings and its receiver
+// become in the instance are made first, and the arguments are those of a concrete instance
+// (false when one still holds a generic param: a generic body outside an instance). A method
+// without generics of its own in an impl with a const param carries the impl decl's key with
+// its arguments as `fx.ty`.
+pub fn callee_args_in(x: &In, tab: &mut types.Table, st: &mut St, r: usize, c: u32, recv: bool) -> bool {
+    let (par, own) = x.gens(c);
+    for i in 0..(par + own) as usize {
+        let (k, a, _) = x.fx.binding(r, i);
+        if k == types.GA_TYPE { let _ = x.sub_in(tab, st, a); }
+    }
+    if recv { let _ = x.sub_in(tab, st, x.fx.ty.as_slice()[r]); }
+    return callee_args_at(x, tab, st, r, c, recv, true) && concrete(tab, st);
+}
+
+fn callee_args_at(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, recv: bool, impl_key: bool) -> bool {
     let (par, own) = x.gens(c);
     st.cargs.clear();
     let mut from_recv = false;
@@ -560,7 +718,15 @@ pub fn callee_args(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, rec
     let self_t = x.sub(tab, st, x.fx.ty.as_slice()[r]);
     if self_t == NONE || self_t == UNK || self_t == ERR { return false; }
     let mut out = col.filled(3 * par as usize, NONE);
-    if !x.unify(tab, st, x.sg.cx.ty.as_slice()[imp as usize], self_t, &mut out) { return false; }
+    if impl_key && tab.tag_of(self_t) == types.TK_ADT && tab.a_of(self_t) == imp {
+        let xs = tab.x(self_t);
+        if xs.len() != 3 * par as usize { return false; }
+        for j in 0..xs.len() {
+            out.as_mut_slice()[j] = xs[j];
+        }
+    } else if !unify_at(tab, &mut st.tb, x.sg.cx.ty.as_slice()[imp as usize], self_t, &mut out) {
+        return false;
+    }
     for i in 0..par as usize {
         if st.cargs.as_slice()[3 * i] != NONE { continue; }
         if out.as_slice()[3 * i] == NONE { return false; }
@@ -571,22 +737,46 @@ pub fn callee_args(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, rec
     return true;
 }
 
-// The impl of trait tr that applies to concrete type t, its params' arguments into out (3 words
-// each): the one impl of tr whose self type t is an instance of (an impl whose bounds fail is
-// rejected where the call is checked); NONE when none is, TWO when more than one is.
-pub fn find_impl(x: &In, tab: &types.Table, st: &mut St, tr: u32, t: u32, out: &mut vec.Vec<u32>) -> u32 {
+// Whether the arguments in `St.cargs` are those of a concrete instance: every type without a
+// generic param, every const a value.
+fn concrete(tab: &types.Table, st: &mut St) -> bool {
+    let mut k: usize = 0;
+    while k + 2 < st.cargs.len() {
+        let w = st.cargs.as_slice()[k];
+        let a = st.cargs.as_slice()[k + 1];
+        if w == types.GA_TYPE {
+            if a as usize >= tab.len() || has_params_at(tab, &mut st.tb, a) { return false; }
+        } else if w != types.GA_VALUE && w != types.GA_WIDE {
+            return false;
+        }
+        k = k + 3;
+    }
+    return true;
+}
+
+// The impl of trait tr with arguments targs (3 words each; none: the trait's arguments are not
+// asked about) that concrete type t has, its params' arguments into out (3 words each): the one
+// impl of tr whose self type, and trait arguments when asked, t and targs are an instance of
+// (whether its bounds hold is not decided here: the head of this file); NONE when none is, TWO
+// when more than one is.
+pub fn find_impl(x: &In, tab: &types.Table, st: &mut St, tr: u32, targs: &[u32], t: u32, out: &mut vec.Vec<u32>) -> u32 {
+    return impl_of(x, tab, &mut st.tb, tr, targs, t, out);
+}
+
+fn impl_of(x: &In, tab: &types.Table, tb: &mut Tables, tr: u32, targs: &[u32], t: u32, out: &mut vec.Vec<u32>) -> u32 {
     let mut found = NONE;
-    let mut j = search.lower_bound(st.ti_keys.as_slice(), search.pair(tr, 0));
+    let mut j = search.lower_bound(tb.ti_keys.as_slice(), search.pair(tr, 0));
     let mut w = vec.Vec::<u32>.new();
-    while j < st.ti_keys.len() && (st.ti_keys.as_slice()[j] >> 32) as% u32 == tr {
-        let imp = (st.ti_keys.as_slice()[j] & 0xffff_ffff) as% u32;
+    while j < tb.ti_keys.len() && (tb.ti_keys.as_slice()[j] >> 32) as% u32 == tr {
+        let imp = (tb.ti_keys.as_slice()[j] & 0xffff_ffff) as% u32;
         j = j + 1;
         let (_, own) = x.gens(imp);
         w.clear();
         for _k in 0..3 * own as usize {
             w.push(NONE);
         }
-        if !x.unify(tab, st, x.sg.cx.ty.as_slice()[imp as usize], t, &mut w) { continue; }
+        if !unify_at(tab, tb, x.sg.cx.ty.as_slice()[imp as usize], t, &mut w) { continue; }
+        if targs.len() > 0 && !trait_args_fit(x, tab, tb, imp, targs, &mut w) { continue; }
         for k in 0..own as usize {
             if w.as_slice()[3 * k] == NONE { return TWO; }
         }
@@ -596,6 +786,25 @@ pub fn find_impl(x: &In, tab: &types.Table, st: &mut St, tr: u32, t: u32, out: &
         out.extend_from_slice(w.as_slice());
     }
     return found;
+}
+
+// Whether the arguments impl imp gives its trait take the concrete ones targs (3 words each),
+// with the impl's params bound in w so far (as `In.unify`).
+fn trait_args_fit(x: &In, tab: &types.Table, tb: &mut Tables, imp: u32, targs: &[u32], w: &mut vec.Vec<u32>) -> bool {
+    let r = x.sg.trait_ref.as_slice()[imp as usize];
+    if r == NONE { return false; }
+    let pa = x.sg.b_args.row(r as usize);
+    if pa.len() != targs.len() { return false; }
+    let mut k: usize = 0;
+    while k + 2 < pa.len() {
+        if pa[k] == types.GA_TYPE && targs[k] == types.GA_TYPE {
+            if !unify_at(tab, tb, pa[k + 1], targs[k + 1], w) { return false; }
+        } else if pa[k] == types.GA_TYPE || targs[k] == types.GA_TYPE || !unify_const(pa, targs, k, w) {
+            return false;
+        }
+        k = k + 3;
+    }
+    return true;
 }
 
 // The constant form of an `if` condition, `!`s folded in (`cond_form`).
@@ -640,51 +849,128 @@ pub fn cond_form(x: &In, base: usize, c0: usize) -> (u8, bool, u32) {
 // The value of a constant condition form (`cond_form`) in the instance being read: 0 false, 1
 // true, 2 not known here (a type whose drop is not known).
 pub fn cond_value(x: &In, tab: &types.Table, st: &mut St, form: u8, neg: bool, r: u32) -> u8 {
+    let ty = if form == CF_DROP then x.fx.ty.as_slice()[r as usize] else NONE;
+    return cond_value_of(x, tab, st, form, neg, ty);
+}
+
+// The value of a constant condition form (`cond_form`) for type ty (read when `form == CF_DROP`)
+// in the instance being read: 0 false, 1 true, 2 not known here.
+pub fn cond_value_of(x: &In, tab: &types.Table, st: &mut St, form: u8, neg: bool, ty: u32) -> u8 {
     let mut v = form == CF_TRUE;
     if form == CF_DROP {
-        let dr = x.needs_drop(tab, st, x.fx.ty.as_slice()[r as usize]);
+        let dr = x.needs_drop(tab, st, ty);
         if dr == 2 { return 2; }
         v = dr == 1;
     }
     return if v != neg then 1u8 else 0u8;
 }
 
-// The instance of the `drop` method of the `Drop` impl of a built-in package's generic type ty
-// (its one impl ty is an instance of), its arguments into out; NONE when not known.
-pub fn drop_method(x: &In, tab: &types.Table, st: &mut St, ty: u32, out: &mut vec.Vec<u32>) -> u32 {
-    let drop_tr = x.lang_drop;
-    if drop_tr == NONE { return NONE; }
-    let imp = find_impl(x, tab, st, drop_tr, ty, out);
-    if imp == NONE || imp == TWO || x.pkg_kind(imp) != PK_BUILTIN { return NONE; }
-    let m = st.imeth.get(search.pair(imp, x.drop_name));
+// The `drop` method of `Drop` impl imp, whose params' arguments are out (the method has none of
+// its own); NONE when the impl has no such method.
+fn drop_of_impl(x: &In, tb: &Tables, imp: u32, out: &vec.Vec<u32>) -> u32 {
+    let m = tb.imeth.get(search.pair(imp, x.drop_name));
     if m == NONE { return NONE; }
     let (par, own) = x.gens(m);
     if own != 0 || 3 * par as usize != out.len() { return NONE; }
     return m;
 }
 
+// The instance of the `drop` method of the `Drop` impl of a built-in package's generic type ty
+// (its one impl ty is an instance of), its arguments into out; NONE when not known. The caller
+// has read in the kinds that ty has a `Drop` impl of its own.
+pub fn drop_method(x: &In, tab: &types.Table, st: &mut St, ty: u32, out: &mut vec.Vec<u32>) -> u32 {
+    let drop_tr = x.lang_drop;
+    if drop_tr == NONE { return NONE; }
+    let none = vec.Vec::<u32>.new();
+    let imp = impl_of(x, tab, &mut st.tb, drop_tr, none.as_slice(), ty, out);
+    if imp == NONE || imp == TWO || x.pkg_kind(imp) != PK_BUILTIN { return NONE; }
+    return drop_of_impl(x, &st.tb, imp, out);
+}
+
+// The `drop` method of the `Drop` impl of concrete type ty, user or built-in, its arguments into
+// out: whether the answer is known, and the method (NONE: ty has no `Drop` impl of its own). The
+// kinds (`x.bk`: a row of ty is there, `kinds_in`) say whether an impl of the type's package
+// applies; it is then the one impl ty is an instance of. Not known: no row, an impl of another
+// package, or one without the method.
+pub fn drop_method_in(x: &In, tab: &types.Table, st: &mut St, ty: u32, out: &mut vec.Vec<u32>) -> (bool, u32) {
+    out.clear();
+    let b = x.bk.at(0, ty);
+    if b & bkinds.B_KNOWN == 0 { return (false, NONE); }
+    if b & bkinds.B_DROP_IMPL == 0 { return (true, NONE); }
+    let none = vec.Vec::<u32>.new();
+    let imp = if x.lang_drop == NONE then NONE else impl_of(x, tab, &mut st.tb, x.lang_drop, none.as_slice(), ty, out);
+    if imp == NONE || imp == TWO || traits.decl_pkg(x.ds, x.mod_pkg, imp) != traits.decl_pkg(x.ds, x.mod_pkg, tab.a_of(ty)) { return (false, NONE); }
+    let m = drop_of_impl(x, &st.tb, imp, out);
+    return (m != NONE, m);
+}
+
 // The method a call of trait method c (of trait tr, which has par params, c own more) through
 // row r reaches for the concrete type self_t in the instance being read: `TM_FOUND` and the
 // method, its arguments in `St.cargs`; `TM_SCALAR`: a type with no impl that is a scalar or
 // vector, whose impls are built in; `TM_OPEN`: no impl, more than one, none of the method's name
-// in it (an impl in error), or arguments not known.
+// in it (an impl in error), arguments not known, a `Self` type not known, or a trait with params
+// (their arguments are not read here, so no impl is chosen: `trait_method_in` reads them).
 pub fn trait_method(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, tr: u32, par: u32, own: u32, self_t: u32) -> (u8, u32) {
+    if tr == NONE || par > 0 || self_t == NONE || self_t == UNK || self_t == ERR { return (TM_OPEN, NONE); }
+    let none = vec.Vec::<u32>.new();
+    return method_of(x, tab, st, r, c, tr, par, own, own, self_t, none.as_slice());
+}
+
+// The method of the impl of trait tr with arguments targs for type self_t that a call of trait
+// method c through row r reaches, as `trait_method` answers; the row binds the first `bound` of
+// the method's own params (after the trait's par), which follow the impl's arguments in
+// `St.cargs`.
+fn method_of(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, tr: u32, par: u32, own: u32, bound: u32, self_t: u32, targs: &[u32]) -> (u8, u32) {
     let mut out = vec.Vec::<u32>.new();
-    let imp = find_impl(x, tab, st, tr, self_t, &mut out);
+    let imp = impl_of(x, tab, &mut st.tb, tr, targs, self_t, &mut out);
     if imp == NONE && scalar_ty(tab, self_t) { return (TM_SCALAR, NONE); }
-    let m = if imp == NONE || imp == TWO then NONE else st.imeth.get(search.pair(imp, x.ds.name.as_slice()[c as usize]));
+    let m = if imp == NONE || imp == TWO then NONE else st.tb.imeth.get(search.pair(imp, x.ds.name.as_slice()[c as usize]));
     if m == NONE { return (TM_OPEN, NONE); }
     st.cargs.clear();
     st.cargs.extend_from_slice(out.as_slice());
-    for i in par as usize..(par + own) as usize {
+    for i in par as usize..(par + bound) as usize {
         let (bk, a, b) = x.fx.binding(r, i);
         let s = if bk == types.GA_TYPE then x.sub(tab, st, a) else a;
         let mut ws = [bk, s, b];
-        if s == NONE || bk == types.GA_ERROR || !x.sub_const(st, &mut ws, 0) { return (TM_OPEN, NONE); }
+        if (bk == types.GA_TYPE && s == NONE) || bk == types.GA_ERROR || !x.sub_const(st, &mut ws, 0) { return (TM_OPEN, NONE); }
         st.cargs.extend_from_slice(&ws);
     }
     let (mpar, mown) = x.gens(m);
-    if 3 * (mpar + mown) as usize != st.cargs.len() { return (TM_OPEN, NONE); }
+    if mown != own || 3 * (mpar + bound) as usize != st.cargs.len() { return (TM_OPEN, NONE); }
+    return (TM_FOUND, m);
+}
+
+// `trait_method` for a reader that makes types, with everything it asks derived here: the method
+// a call of trait method c through target row r reaches in the instance being read. The row's
+// type is `Self`, its first bindings the trait's arguments, then the method's own (`own_bound`
+// false: the row binds none of those, as an f-string hole's row: the caller adds them after the
+// impl's). `TM_OP`: a built-in operator, the one impl of its trait for its type, with its
+// position in ops (the operator traits, `traits.Lang.ops`); `TM_FOUND`: the impl's method, the
+// arguments of a concrete instance in `St.cargs`; `TM_OPEN`: not known (as `trait_method`, and a
+// type or argument that is not concrete).
+pub fn trait_method_in(x: &In, tab: &mut types.Table, st: &mut St, ops: &[u32], r: usize, c: u32, own_bound: bool) -> (u8, u32) {
+    if c == NONE || c as usize >= x.ds.decls() || x.ds.kind.as_slice()[c as usize] != decls.DK_TRAIT_METHOD { return (TM_OPEN, NONE); }
+    let tr = x.ds.parent.as_slice()[c as usize];
+    let self_t = x.sub_in(tab, st, x.fx.ty.as_slice()[r]);
+    if tr == NONE || self_t == NONE || self_t == UNK || self_t == ERR { return (TM_OPEN, NONE); }
+    for k in 0..ops.len() {
+        if ops[k] == tr && traits.builtin_op(tab, k, self_t) { return (TM_OP, k as% u32); }
+    }
+    let (par, own) = x.gens(c);
+    let bound = if own_bound then own else 0u32;
+    let mut targs = vec.Vec::<u32>.new();
+    for i in 0..(par + bound) as usize {
+        let (k, a, b) = x.fx.binding(r, i);
+        let (k2, a2, b2) = x.arg_in(tab, st, k, a, b);
+        if k2 == types.GA_ERROR { return (TM_OPEN, NONE); }
+        if i < par as usize {
+            targs.push(k2);
+            targs.push(a2);
+            targs.push(b2);
+        }
+    }
+    let (found, m) = method_of(x, tab, st, r, c, tr, par, own, bound, self_t, targs.as_slice());
+    if found != TM_FOUND || !concrete(tab, st) { return (TM_OPEN, NONE); }
     return (TM_FOUND, m);
 }
 
@@ -693,4 +979,49 @@ pub fn trait_method(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, tr
 fn scalar_ty(tab: &types.Table, t: u32) -> bool {
     let tag = tab.tag_of(t);
     return tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK;
+}
+
+// The field types of struct or enum type t, the variants in order (a struct: one), into fields;
+// variant v's are `fields[lo[v]..lo[v + 1]]`. `FL_NONE`: t is no struct or enum type; `FL_MADE`;
+// `FL_UNKNOWN`: a field's type cannot be made (the error type inside, or too tall). The table
+// gains the fields' types.
+pub fn fields_in(tab: &mut types.Table, tq: &mut tc_traits.Tq, t: u32, fields: &mut vec.Vec<u32>, lo: &mut vec.Vec<u32>) -> u8 {
+    fields.clear();
+    lo.clear();
+    if t as usize >= tab.len() || tab.tag_of(t) != types.TK_ADT || tq.sh.kind_of(tab.a_of(t)) == layout.SK_NONE { return FL_NONE; }
+    tq.pa.make(tab, &tq.sh, t);
+    let fs = tq.pa.fields(t);
+    let vs = tq.pa.variants(t);
+    let mut at: usize = 0;
+    let mut ok = true;
+    lo.push(0);
+    for v in 0..vs.len() {
+        for _k in 0..vs[v] as usize {
+            let f = fs[at];
+            if f == ERR || f == layout.TALL || f == NONE { ok = false; }
+            fields.push(f);
+            at = at + 1;
+        }
+        lo.push(fields.len() as% u32);
+    }
+    return if ok then FL_MADE else FL_UNKNOWN;
+}
+
+// Whether type t has a layout, and its size and alignment in bytes; each type asked is laid out
+// once. The table gains the fields' types of what t reaches.
+pub fn layout_in(tab: &mut types.Table, tq: &mut tc_traits.Tq, st: &mut St, t: u32) -> (bool, u64, u64) {
+    if t as usize >= tab.len() { return (false, 0, 0); }
+    let m = st.tb.lay.get(t as u64);
+    if m != NONE { return (st.tb.lay_ok.as_slice()[m as usize], st.tb.lay_size.as_slice()[m as usize], st.tb.lay_aln.as_slice()[m as usize]); }
+    let roots = [t];
+    let w = layout.closure(tab, &tq.sh, &mut tq.pa, &roots);
+    let ly = layout.layouts(tab, &tq.sh, &tq.pa, w.as_slice());
+    let ok = ly.at(t, 0) == layout.LS_OK;
+    let size = if ok then ly.size.as_slice()[t as usize] else 0u64;
+    let aln = if ok then ly.aln.as_slice()[t as usize] else 0u64;
+    let _ = st.tb.lay.insert(t as u64, st.tb.lay_ok.len() as% u32);
+    st.tb.lay_ok.push(ok);
+    st.tb.lay_size.push(size);
+    st.tb.lay_aln.push(aln);
+    return (ok, size, aln);
 }
