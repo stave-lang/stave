@@ -1,0 +1,399 @@
+// Unit tests of AVX-512 K-mode (`k.stv`, `k_cast.stv`, `k_ops.stv`): EVEX and mask-register
+// plumbing, `fbits` rounding and overflow, v4 feature enforcement, mask/512-bit codegen properties,
+// and malformed/unsupported error paths.
+import asm;
+import cg;
+import evex;
+import func;
+import inst;
+import k;
+import k_cast;
+import k_ops;
+import roles;
+import ir.arith;
+import ir.bytes;
+import ir.features;
+import ir.generated.ir_text_terminals as tk;
+import ir.load;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn load_k_ir(target: &str, verify: bool, lines: &[&str]) -> read.Loaded {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"");
+    bytes.push_str(&mut src, target);
+    bytes.push_str(&mut src, "\" debug checked\n");
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10);
+    }
+    let ld = if verify then load.load(src.as_slice()) else read.read(src.as_slice());
+    debug.assert(ld.ok(), "test IR module loads");
+    return ld;
+}
+
+fn compile_k_fn(m: &model.Module, f: u32) -> func.Compiled {
+    let cx = roles.ctx(m, false, features.baseline(m.target));
+    match func.compile(m, &cx, f) {
+        Result.Ok(c) => { return c; }
+        Result.Err(_) => {
+            debug.assert(false, "k-mode fn compiles without fault");
+            return func.Compiled.{
+                code: asm.FuncCode.{ code: vec.Vec::<u8>.new(), relocs: vec.Vec::<asm.Reloc>.new(), lines: vec.Vec::<asm.LineRow>.new() },
+                stack: cg.StackUse.{ frame: 0, traps: false },
+            };
+        }
+    }
+}
+
+fn bytes_contain(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 || hay.len() < needle.len() { return false; }
+    let limit = hay.len() - needle.len() + 1;
+    let mut i: usize = 0;
+    while i < limit {
+        if hay[i..i + needle.len()].eq(needle) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn expect_fault(res: Result<(), cg.Fault>, want_kind: u8, needle: &str) {
+    match res {
+        Result.Ok(_) => { debug.assert(false, needle); }
+        Result.Err(f) => {
+            debug.assert(f.kind == want_kind && bytes_contain(f.msg.as_slice(), mem.str_bytes(needle)), needle);
+        }
+    }
+}
+
+fn assert_ok(res: Result<(), cg.Fault>, label: &str) {
+    match res {
+        Result.Ok(_) => {}
+        Result.Err(_) => { debug.assert(false, label); }
+    }
+}
+
+fn check_fbits(p: inst.Prec, lo: u64, hi: u64, want: u64, label: &str) {
+    match k_cast.fbits(p, arith.I128.{ lo: lo, hi: hi }) {
+        Result.Ok(got) => { debug.assert(got == want, label); }
+        Result.Err(_) => { debug.assert(false, label); }
+    }
+}
+
+test fn k_evex_plumbing_and_masks() {
+    let lines = [
+        "type t0 int s 32",
+        "fn @0 ktest.stub() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ];
+    let ld = load_k_ir("x86_64-linux-v4", true, &lines);
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    g.realign = true;
+    g.frame_align = 64;
+
+    // kmov_kk / kmov_km / kmov_mk / kmov_kg / kmov_gk emit exact VEX kmovq encodings.
+    let mhome = asm.Mem.base(asm.RBP, -16);
+    assert_ok(g.kmov_kk(2, 5), "kmov_kk");
+    // c4 e1 f8 90 d5 = kmovq k2, k5
+    let pat_kk: [u8; 5] = [0xc4, 0xe1, 0xf8, 0x90, 0xd5];
+    debug.assert(g.a.bytes().eq(&pat_kk), "kmov_kk encodes kmovq k2, k5");
+
+    let at_km = g.a.bytes().len();
+    assert_ok(g.kmov_km(3, mhome), "kmov_km");
+    // c4 e1 f8 90 5d f0 = kmovq k3, [rbp - 16]
+    let pat_km: [u8; 6] = [0xc4, 0xe1, 0xf8, 0x90, 0x5d, 0xf0];
+    debug.assert(g.a.bytes()[at_km..g.a.bytes().len()].eq(&pat_km), "kmov_km encodes kmovq mem load");
+
+    let at_mk = g.a.bytes().len();
+    assert_ok(g.kmov_mk(mhome, 4), "kmov_mk");
+    // c4 e1 f8 91 65 f0 = kmovq [rbp - 16], k4
+    let pat_mk: [u8; 6] = [0xc4, 0xe1, 0xf8, 0x91, 0x65, 0xf0];
+    debug.assert(g.a.bytes()[at_mk..g.a.bytes().len()].eq(&pat_mk), "kmov_mk encodes kmovq mem store");
+
+    let at_kg = g.a.bytes().len();
+    assert_ok(g.kmov_kg(6, asm.RAX), "kmov_kg");
+    // c4 e1 fb 92 f0 = kmovq k6, rax
+    let pat_kg: [u8; 5] = [0xc4, 0xe1, 0xfb, 0x92, 0xf0];
+    debug.assert(g.a.bytes()[at_kg..g.a.bytes().len()].eq(&pat_kg), "kmov_kg encodes kmovq k6, rax");
+
+    let at_gk = g.a.bytes().len();
+    assert_ok(g.kmov_gk(asm.RDX, 7, 16), "kmov_gk 16 lanes");
+    // c5 f8 93 d7 = kmovw edx, k7
+    let pat_gk: [u8; 4] = [0xc5, 0xf8, 0x93, 0xd7];
+    debug.assert(g.a.bytes()[at_gk..g.a.bytes().len()].eq(&pat_gk), "kmov_gk(16) encodes kmovw edx, k7");
+
+    let at_gk_q = g.a.bytes().len();
+    assert_ok(g.kmov_gk(asm.RDX, 7, 64), "kmov_gk 64 lanes");
+    // c4 e1 fb 93 d7 = kmovq rdx, k7
+    let pat_gk_q: [u8; 5] = [0xc4, 0xe1, 0xfb, 0x93, 0xd7];
+    debug.assert(g.a.bytes()[at_gk_q..g.a.bytes().len()].eq(&pat_gk_q), "kmov_gk(64) encodes kmovq rdx, k7");
+
+    // kbits: non-power-of-mask-reg-width (4) masks off high bits with `and`; 16 uses kmovw; 64 uses kmovq.
+    let at_kb4 = g.a.bytes().len();
+    assert_ok(g.kbits(asm.RAX, 1, 4), "kbits 4");
+    let slice_kb4 = &g.a.bytes()[at_kb4..g.a.bytes().len()];
+    // c5 f9 93 c1 = kmovb eax, k1; 83 e0 0f = and eax, 0xf
+    let pat_kmovb: [u8; 4] = [0xc5, 0xf9, 0x93, 0xc1];
+    let pat_and0f: [u8; 3] = [0x83, 0xe0, 0x0f];
+    debug.assert(bytes_contain(slice_kb4, &pat_kmovb) && bytes_contain(slice_kb4, &pat_and0f), "kbits(4) emits kmovb + and 0xf");
+
+    let at_kb16 = g.a.bytes().len();
+    assert_ok(g.kbits(asm.RAX, 1, 16), "kbits 16");
+    debug.assert(g.a.bytes().len() - at_kb16 == 4, "kbits(16) emits bare 4-byte kmovw");
+
+    let at_kb64 = g.a.bytes().len();
+    assert_ok(g.kbits(asm.RAX, 1, 64), "kbits 64");
+    debug.assert(g.a.bytes().len() - at_kb64 == 5, "kbits(64) emits bare 5-byte kmovq");
+
+    // kmask_to_vec / kmask_from_vec / kmask_store / kmask_load across lane widths & sub-16 sizes.
+    g.ydirty = false;
+    assert_ok(g.kmask_to_vec(asm.Xmm.of_low(1), 2, 16, 4), "kmask_to_vec 512b i32x16");
+    debug.assert(g.ydirty, "512-bit kmask_to_vec sets ydirty");
+    assert_ok(g.kmask_to_vec(asm.Xmm.of_low(2), 3, 2, 4), "kmask_to_vec sub16 i32x2");
+    assert_ok(g.kmask_from_vec(4, asm.Xmm.of_low(1), 64, 1), "kmask_from_vec 512b i8x64");
+    assert_ok(g.kmask_store(mhome, 5, 8, 2), "kmask_store i16x8");
+    assert_ok(g.kmask_load(6, mhome, 32, 2), "kmask_load i16x32");
+    // RSP as SIB index rejects cleanly from kmov_km / kmov_mk.
+    let bad_mem = asm.Mem.index(asm.RAX, asm.RSP, asm.Scale.S1, 0);
+    expect_fault(g.kmov_km(1, bad_mem), cg.FK_ENCODE, "index");
+    expect_fault(g.kmov_mk(bad_mem, 1), cg.FK_ENCODE, "index");
+}
+
+test fn fbits_exact_rounding_and_overflows() {
+    // Zero, small positive/negative.
+    check_fbits(inst.Prec.F32, 0, 0, 0, "fbits f32 zero");
+    check_fbits(inst.Prec.F64, 0, 0, 0, "fbits f64 zero");
+    check_fbits(inst.Prec.F64, 1, 0, 0x3ff0_0000_0000_0000u64, "fbits f64 1");
+    check_fbits(inst.Prec.F32, 0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64, 0xbf80_0000u64, "fbits f32 -1");
+
+    // +/- 2^64 and -2^127.
+    check_fbits(inst.Prec.F64, 0, 1, 0x43f0_0000_0000_0000u64, "fbits f64 2^64");
+    check_fbits(inst.Prec.F64, 0, 0xffff_ffff_ffff_ffffu64, 0xc3f0_0000_0000_0000u64, "fbits f64 -2^64");
+    check_fbits(inst.Prec.F64, 0, 0x8000_0000_0000_0000u64, 0xc7e0_0000_0000_0000u64, "fbits f64 -2^127");
+    check_fbits(inst.Prec.F32, 0, 0x8000_0000_0000_0000u64, 0xff00_0000u64, "fbits f32 -2^127");
+
+    // F32 tie-to-even at 2^126..2^127 boundary: odd LSB carries into +2^127, even LSB stays 0x7eff_fffe,
+    // and sticky bit from low 64 bits breaks the tie upward to 0x7eff_ffff.
+    check_fbits(inst.Prec.F32, 0, 0x7fff_ffc0_0000_0000u64, 0x7f00_0000u64, "fbits f32 tie-odd carries to 2^127");
+    check_fbits(inst.Prec.F32, 0, 0x7fff_ff40_0000_0000u64, 0x7eff_fffeu64, "fbits f32 tie-even stays down");
+    check_fbits(inst.Prec.F32, 1, 0x7fff_ff40_0000_0000u64, 0x7eff_ffffu64, "fbits f32 low sticky bit rounds up");
+    // F64 tie/round with carry into exponent at i128 MAX (2^127 - 1 -> 2^127).
+    check_fbits(inst.Prec.F64, 0xffff_ffff_ffff_ffffu64, 0x7fff_ffff_ffff_ffffu64, 0x47e0_0000_0000_0000u64, "fbits f64 max i128 carries into exponent");
+    check_fbits(inst.Prec.F32, 0xffff_ffff_ffff_ffffu64, 0x7fff_ffff_ffff_ffffu64, 0x7f00_0000u64, "fbits f32 max i128 carries into exponent");
+}
+
+test fn k_feature_mode_and_encoding_checks() {
+    // Missing any required AVX-512 feature must fail with Error::Unsupported naming missing feature(s).
+    let zmm_lines = [
+        "type t0 int s 32",
+        "type t1 float 32",
+        "type t2 vec t1 16",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.zmm_no_cd(t2, t2) -> t2 needs(avx512bw, avx512vl, avx512dq) {",
+        "b0(%0: t2, %1: t2):",
+        "  %2 = vec.add t2 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 t.zmm_no_vl_dq_cd(t2, t2) -> t2 needs(avx512bw) {",
+        "b0(%0: t2, %1: t2):",
+        "  %2 = vec.add t2 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let ld_u = load_k_ir("x86_64-linux-v2", true, &zmm_lines);
+    let cx_u = roles.ctx(&ld_u.m, false, features.baseline(ld_u.m.target));
+    match func.compile(&ld_u.m, &cx_u, 1) {
+        Result.Err(f) => {
+            debug.assert(f.kind == cg.FK_UNSUPPORTED, "zmm lacking avx512cd rejected unsupported");
+            debug.assert(bytes_contain(f.msg.as_slice(), mem.str_bytes("`avx512cd`")), "message names avx512cd");
+        }
+        Result.Ok(_) => { debug.assert(false, "zmm without avx512cd must fail"); }
+    }
+    match func.compile(&ld_u.m, &cx_u, 2) {
+        Result.Err(f) => {
+            debug.assert(f.kind == cg.FK_UNSUPPORTED, "zmm lacking vl/dq/cd rejected unsupported");
+            debug.assert(bytes_contain(f.msg.as_slice(), mem.str_bytes("`avx512vl`, `avx512dq`, `avx512cd`")), "message lists missing features");
+        }
+        Result.Ok(_) => { debug.assert(false, "zmm without vl/dq/cd must fail"); }
+    }
+
+    // K-mode codegen specifics: 8-bit vector shift (ternlog 0xd8 + trap), compress >16 lanes (no compress tables),
+    // div_const trap vs no-trap, and mixed v3/v4 EVEX boundary.
+    let k_lines = [
+        "type t0 int u 8",
+        "type t1 int s 16",
+        "type t2 int s 32",
+        "type t3 vec t0 64",
+        "type t4 vec t1 32",
+        "type t5 vec t2 16",
+        "type t6 mask 8 64",
+        "type t7 mask 16 32",
+        "type t8 tuple t3 t4 t5",
+        "type t9 vec t2 8",
+        "site 0 \"src/kfeat.stv\" 1 1 kfeat.main",
+        "site 1 \"src/kfeat.stv\" 2 1 kfeat.k",
+        "main @0",
+        "fn @0 kfeat.main() -> t2 site 0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 kfeat.k_traps_and_compress(t3, t4, t5, t6, t7) -> t8 needs(avx512bw, avx512vl, avx512dq, avx512cd) site 1 {",
+        "b0(%0: t3, %1: t4, %2: t5, %3: t6, %4: t7):",
+        "  %5 = vec.shl t3 %0 %0 !1",
+        "  %6 = vec.compress t3 %5 %3",
+        "  %7 = vec.expand t4 %1 %4",
+        "  %8 = vec.div_const t5 %2 -7",
+        "  %9 = make t8 %6 %7 %8",
+        "  ret %9",
+        "}",
+        "fn @2 kfeat.shift8_wrap_notrap(t3, t5) -> t3 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t3, %1: t5):",
+        "  %2 = vec.shl.wrap t3 %0 %0",
+        "  ret %2",
+        "}",
+        "fn @3 kfeat.div_trap_neg1(t5) -> t5 needs(avx512bw, avx512vl, avx512dq, avx512cd) site 1 {",
+        "b0(%0: t5):",
+        "  %1 = vec.div_const t5 %0 -1 !1",
+        "  ret %1",
+        "}",
+        "fn @4 kfeat.v3_no_evex(t9, t9) -> t9 needs(avx2, fma, bmi2, f16c) {",
+        "b0(%0: t9, %1: t9):",
+        "  %2 = vec.add.wrap t9 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let ld = load_k_ir("x86_64-linux-v2", true, &k_lines);
+    let c1 = compile_k_fn(&ld.m, 1);
+    debug.assert(c1.stack.traps, "vec.shl u8x64 sets traps");
+    let evex_pfx: [u8; 1] = [0x62u8];
+    debug.assert(bytes_contain(c1.code.code.as_slice(), &evex_pfx), "k-mode emits EVEX prefix 0x62");
+    let mut role = vec.Vec::<u8>.new();
+    let rs = c1.code.relocs.as_slice();
+    for i in 0..rs.len() {
+        role.clear();
+        roles.push_role(&ld.m, rs[i].sym, &mut role);
+        debug.assert(!bytes_contain(role.as_slice(), mem.str_bytes("ctab.")), "k-mode compress uses EVEX instead of compress tables");
+    }
+
+    let c2 = compile_k_fn(&ld.m, 2);
+    debug.assert(!c2.stack.traps, "vec.shl.wrap u8x64 does not trap");
+    // vpternlogd ternlog imm8 0xd8 in shift_bytes
+    let pat_tern: [u8; 1] = [0xd8u8];
+    debug.assert(bytes_contain(c2.code.code.as_slice(), &pat_tern), "u8 shift merges bytes with vpternlogd 0xd8");
+
+    let c3 = compile_k_fn(&ld.m, 3);
+    debug.assert(c3.stack.traps, "signed div_const -1 sets traps");
+
+    let c4 = compile_k_fn(&ld.m, 4);
+    debug.assert(!bytes_contain(c4.code.code.as_slice(), &evex_pfx), "v3 fn emits no EVEX 0x62 byte");
+}
+
+test fn k_malformed_and_fault_arms() {
+    let lines = [
+        "decl d0 enum kbad.NotOpt",
+        "type t0 int u 32",
+        "type t1 int u 8",
+        "type t2 float 32",
+        "type t3 vec t0 16",
+        "type t4 vec t2 16",
+        "type t5 vec t1 64",
+        "type t6 mask 32 16",
+        "type t7 mask 8 32",
+        "type t8 adt d0",
+        "shape t8 enum | t0",
+        "fn @0 kbad.bad(t0, t3, t4, t5, t6, t7, t8) -> t0 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t0, %1: t3, %2: t4, %3: t5, %4: t6, %5: t7, %6: t8):",
+        "  %7 = vec.add.wrap t3 %1 %1",
+        "  %8 = vec.not t4 %2",
+        "  %9 = vec.add.wrap t3 %1 %0",
+        "  %10 = vec.permute t3 %1 999",
+        "  %11 = vec.permute t3 %1 0",
+        "  %12 = vec.compress t3 %1 %5",
+        "  %13 = vec.add.wrap t4 %2 %2",
+        "  ret %0",
+        "}",
+    ];
+    let ld = load_k_ir("x86_64-linux-v4", false, &lines);
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    g.realign = true;
+    g.frame_align = 64;
+    for v in 1u32..5u32 {
+        match g.def_mem(v) {
+            Result.Ok(_) => {}
+            Result.Err(_) => { debug.assert(false, "def_mem"); }
+        }
+    }
+    let o_f32v = cg.Opnd.{ kind: model.O_VALUE, id: 2 };
+    let args2 = g.args(0);
+    let args1 = cg.Args.{ lo: args2.lo, n: 1 };
+    let args0 = cg.Args.{ lo: args2.lo, n: 0 };
+    let f_args = g.args(1);
+    let s_args = g.args(2);
+    let p_args = g.args(3);
+    let p2_args = g.args(4);
+    let f2_args = g.args(6);
+    // kvec_emit & kops_emit missing operand / type / result & unsupported op arms
+    expect_fault(g.kvec_emit(tk.IR_T_VEC_DOT_ADD, args0, 4, cg.NONE), cg.FK_MALFORMED, "vec.add: missing result");
+    expect_fault(g.kvec_emit(tk.IR_T_VEC_DOT_ADD, args1, cg.NONE, 1), cg.FK_MALFORMED, "vec.add: missing result type");
+    expect_fault(g.kvec_emit(tk.IR_T_VEC_DOT_ADD, args1, 3, 1), cg.FK_MALFORMED, "vec.add: missing operand 1");
+    expect_fault(g.kops_emit(tk.IR_T_KW_ADD, args2, 3, 1), cg.FK_MALFORMED, "add: not a K-mode op of this module");
+
+    // k.stv lane & shape checks
+    expect_fault(g.kvec_emit(tk.IR_T_VEC_DOT_ABS_WRAP, args1, 3, 1), cg.FK_MALFORMED, "vec.abs_wrap on these lanes");
+    expect_fault(g.kvec_emit(tk.IR_T_VEC_DOT_CHECKED_ADD, args2, 8, 1), cg.FK_MALFORMED, "checked vector op result must be an Option");
+    expect_fault(g.kvec_emit(tk.IR_T_VEC_DOT_REDUCE_ADD, args1, 0, 0), cg.FK_MALFORMED, "vec.reduce_add on these lanes");
+    expect_fault(g.kvec_emit(tk.IR_T_VEC_DOT_REDUCE_AND, f_args, 0, 0), cg.FK_MALFORMED, "vec.reduce_and on these lanes");
+    expect_fault(g.kvec_emit(tk.IR_T_VEC_DOT_SPLIT, args1, 0, 1), cg.FK_MALFORMED, "split result must be a pair");
+
+    // k_cast.stv checks
+    expect_fault(g.k_cast(tk.IR_T_KW_ADD, o_f32v, 3, 1), cg.FK_MALFORMED, "not a vec.cast op");
+    expect_fault(g.k_cast(tk.IR_T_VEC_DOT_CAST, o_f32v, 3, 1), cg.FK_MALFORMED, "Exact cast from float to int lanes");
+    expect_fault(g.k_cast(tk.IR_T_VEC_DOT_CAST_DOT_WRAP, o_f32v, 3, 1), cg.FK_MALFORMED, "Wrap cast from float to int lanes");
+    expect_fault(g.k_cast(tk.IR_T_VEC_DOT_CAST_DOT_ROUND, o_f32v, 3, 1), cg.FK_MALFORMED, "Round cast from float to int lanes");
+    expect_fault(g.k_cast(tk.IR_T_VEC_DOT_CAST_DOT_TRY, o_f32v, 8, 1), cg.FK_MALFORMED, "vec.cast.try result must be an Option");
+
+    // k_ops.stv checks
+    expect_fault(g.kops_emit(tk.IR_T_VEC_DOT_DIV_CONST, s_args, 3, 1), cg.FK_MALFORMED, "div_const divisor must be a constant");
+    expect_fault(g.kops_emit(tk.IR_T_VEC_DOT_CHECKED_MUL, args2, 8, 1), cg.FK_MALFORMED, "checked vector op result must be an Option");
+    expect_fault(g.kops_emit(tk.IR_T_VEC_DOT_MUL_HI, f2_args, 4, 2), cg.FK_MALFORMED, "int");
+    expect_fault(g.kops_emit(tk.IR_T_VEC_DOT_PERMUTE, args0, 3, 1), cg.FK_MALFORMED, "permute operand");
+    expect_fault(g.kops_emit(tk.IR_T_VEC_DOT_PERMUTE, args2, 3, 1), cg.FK_MALFORMED, "permute index");
+    expect_fault(g.kops_emit(tk.IR_T_VEC_DOT_PERMUTE, p_args, 3, 1), cg.FK_MALFORMED, "permute index");
+    expect_fault(g.kops_emit(tk.IR_T_VEC_DOT_PERMUTE, p2_args, 3, 1), cg.FK_MALFORMED, "permute shape");
+    match g.alloc_x() {
+        Result.Ok(rx1) => { assert_ok(g.bind(1, cg.R.X(rx1)), "bind xmm"); }
+        Result.Err(_) => { debug.assert(false, "alloc_x"); }
+    }
+    expect_fault(g.kops_emit(tk.IR_T_VEC_DOT_COMPRESS, args2, 3, 1), cg.FK_MALFORMED, "a mask moved to or from a vector register");
+
+    // Exhausting mask registers in a single instruction (>7 mask fields in one `make`) returns OUT_OF_K cleanly.
+    let oo_lines = [
+        "type t0 int s 32",
+        "type t1 mask 32 16",
+        "type t2 tuple t1 t1 t1 t1 t1 t1 t1 t1",
+        "fn @0 kbad.too_many_masks(t1, t1, t1, t1, t1, t1, t1, t1) -> t2 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1):",
+        "  %8 = make t2 %0 %1 %2 %3 %4 %5 %6 %7",
+        "  ret %8",
+        "}",
+    ];
+    let ld2 = load_k_ir("x86_64-linux-v2", true, &oo_lines);
+    let cx2 = roles.ctx(&ld2.m, false, features.baseline(ld2.m.target));
+    match func.compile(&ld2.m, &cx2, 0) {
+        Result.Ok(_) => { debug.assert(false, ">7 simultaneously locked masks must fail with OUT_OF_K"); }
+        Result.Err(f) => {
+            debug.assert(f.kind == cg.FK_MALFORMED && bytes_contain(f.msg.as_slice(), mem.str_bytes("internal: out of mask registers")), "exceeding 7 mask registers reports OUT_OF_K");
+        }
+    }
+}

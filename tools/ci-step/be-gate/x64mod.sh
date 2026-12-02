@@ -47,7 +47,7 @@ xm_max_notbuilt=0
 # KIND:FLOOR, the records compared of each kind over all inputs; KIND+KIND: the sum (a module fn
 # is `fn-masked` while its body is pending and `fn` once built, so their sum is the fn count;
 # `fn` alone, the bodies built, only grows as lowerings land)
-xm_min_kinds="option:12348 file:16380 fn+fn-masked:155273 fn:78879 str:32980 stub.main:1029 stub.signal:1017
+xm_min_kinds="option:12348 file:16380 fn+fn-masked:155273 fn:78890 str:32980 stub.main:1029 stub.signal:1017
   stub.thread:72 stub.fallback:13 stub.fma32:5 stub.fma64:5 stub.start:1029 panic-names:13 site-file:16382
   fnpath:147070 site-table:1029 pc-table:1029 stack-table:1027 reserve-table:1027 rodata:14 bss:2106 data:1280 entry:1029
   end:1029"

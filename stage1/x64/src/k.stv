@@ -5,62 +5,1212 @@
 // A mask keeps the form of the vector of its lanes in memory and across calls: the fn core
 // converts through `kmask_*` and moves mask registers through `kmov_*`. A mask register is its
 // number here, as in `cg.R.K`.
+import abi;
 import asm;
 import cg;
+import evex;
+import inst;
+import lay;
+import opfam;
+import simd;
+import vex;
+import vex_ops;
+import be.layout;
+import ir.arith;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.grammar;
+import ir.model;
+import ir.vtypes;
+import std.vec;
+
+pub const KPADD: [evex.EOp; 4] = [evex.EOp.Paddb, evex.EOp.Paddw, evex.EOp.Paddd, evex.EOp.Paddq];
+pub const KPSUB: [evex.EOp; 4] = [evex.EOp.Psubb, evex.EOp.Psubw, evex.EOp.Psubd, evex.EOp.Psubq];
+pub const KPMINS: [evex.EOp; 4] = [evex.EOp.Pminsb, evex.EOp.Pminsw, evex.EOp.Pminsd, evex.EOp.Pminsq];
+pub const KPMINU: [evex.EOp; 4] = [evex.EOp.Pminub, evex.EOp.Pminuw, evex.EOp.Pminud, evex.EOp.Pminuq];
+pub const KPMAXS: [evex.EOp; 4] = [evex.EOp.Pmaxsb, evex.EOp.Pmaxsw, evex.EOp.Pmaxsd, evex.EOp.Pmaxsq];
+pub const KPMAXU: [evex.EOp; 4] = [evex.EOp.Pmaxub, evex.EOp.Pmaxuw, evex.EOp.Pmaxud, evex.EOp.Pmaxuq];
+pub const KPCMPEQ: [evex.EOp; 4] = [evex.EOp.Pcmpeqb, evex.EOp.Pcmpeqw, evex.EOp.Pcmpeqd, evex.EOp.Pcmpeqq];
+pub const KPTESTM: [evex.EOp; 4] = [evex.EOp.Ptestmb, evex.EOp.Ptestmw, evex.EOp.Ptestmd, evex.EOp.Ptestmq];
+pub const KPCMPGT: [evex.EOp; 4] = [evex.EOp.Pcmpgtb, evex.EOp.Pcmpgtw, evex.EOp.Pcmpgtd, evex.EOp.Pcmpgtq];
+pub const KPCMP: [evex.EOp; 4] = [evex.EOp.Pcmpb, evex.EOp.Pcmpw, evex.EOp.Pcmpd, evex.EOp.Pcmpq];
+pub const KPCMPU: [evex.EOp; 4] = [evex.EOp.Pcmpub, evex.EOp.Pcmpuw, evex.EOp.Pcmpud, evex.EOp.Pcmpuq];
+pub const KPBLENDM: [evex.EOp; 4] = [evex.EOp.Pblendmb, evex.EOp.Pblendmw, evex.EOp.Pblendmd, evex.EOp.Pblendmq];
+pub const KMOVDQU: [evex.EOp; 4] = [evex.EOp.Movdqu8, evex.EOp.Movdqu16, evex.EOp.Movdqu32, evex.EOp.Movdqu64];
+pub const KMOVDQU_ST: [evex.EOp; 4] = [evex.EOp.Movdqu8St, evex.EOp.Movdqu16St, evex.EOp.Movdqu32St, evex.EOp.Movdqu64St];
+pub const KPBROADCAST: [evex.EOp; 4] = [evex.EOp.Pbroadcastb, evex.EOp.Pbroadcastw, evex.EOp.Pbroadcastd, evex.EOp.Pbroadcastq];
+
+// Predicates of `vpcmp*` / `vpcmpu*`.
+pub const K_LT: u8 = 1;
+pub const K_LE: u8 = 2;
+pub const K_NE: u8 = 4;
+pub const K_NLT: u8 = 5;
+pub const K_NLE: u8 = 6;
+// Predicate of `vcmpp*`: unordered.
+pub const K_UNORD: u8 = 3;
+
+pub fn fp_bytes(p: inst.Prec) -> u32 {
+    return match p {
+        inst.Prec.F32 => 4,
+        inst.Prec.F64 => 8,
+    };
+}
+
+pub fn fp(p: inst.Prec, ps: evex.EOp, pd: evex.EOp) -> evex.EOp {
+    return match p {
+        inst.Prec.F32 => ps,
+        inst.Prec.F64 => pd,
+    };
+}
+
+pub fn rx(x: asm.Xmm) -> evex.ERm {
+    return evex.ERm.R(x.num());
+}
+
+pub fn erm(s: simd.VSrc) -> evex.ERm {
+    return match s {
+        simd.VSrc.R(x) => evex.ERm.R(x.num()),
+        simd.VSrc.M(m) => evex.ERm.M(m),
+    };
+}
+
+pub fn kr(k: u8) -> evex.KReg {
+    return evex.KReg.of_low(k);
+}
+
+// Malformed fault whose message begins with the IR spelling of `op`.
+pub fn kfail(op: u16, suffix: &str) -> cg.Fault {
+    let g = grammar.Grammar.new();
+    let mut msg = vec.Vec::<u8>.new();
+    msg.extend_from_slice(g.spell(op as u32));
+    bytes.push_str(&mut msg, suffix);
+    return cg.fault_bytes(cg.FK_MALFORMED, msg);
+}
+
+pub fn kfail_arg(op: u16, idx: u32) -> cg.Fault {
+    let g = grammar.Grammar.new();
+    let mut msg = vec.Vec::<u8>.new();
+    msg.extend_from_slice(g.spell(op as u32));
+    bytes.push_str(&mut msg, ": missing operand ");
+    bytes.push_u32(&mut msg, idx);
+    return cg.fault_bytes(cg.FK_MALFORMED, msg);
+}
+
+fn kiminmax(sh: simd.Sh, signed: bool, min: bool) -> evex.EOp {
+    if min { return simd.by_w(sh.w, if signed then KPMINS else KPMINU); }
+    return simd.by_w(sh.w, if signed then KPMAXS else KPMAXU);
+}
+
+fn i128_in_0_bits(k: arith.I128, bits: u32) -> bool {
+    return k.hi == 0 && k.lo < (bits as u64);
+}
+
+fn le_bytes_u64(v: u64) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    for j in 0usize..8 {
+        b[j] = (v >> ((j * 8) as u64)) as% u8;
+    }
+    return b;
+}
 
 impl cg.Cg {
-    // The lowering of a vector op in the AVX-512 mode: `a` its operands, `ty` and `res` its
-    // result type and value (`cg.NONE`: none).
-    pub fn kvec_emit(&mut self, op: u16, a: cg.Args, ty: u32, res: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kvec_emit"));
+    // ---- encodings ----
+
+    // Emits one EVEX instruction; one on `ymm` / `zmm` registers leaves upper parts dirty.
+    pub fn ev(&mut self, e: evex.Ev) -> Result<(), cg.Fault> {
+        if e.vl.code() != 0 {
+            self.ydirty = true;
+            self.yused = true;
+        }
+        return cg.ck(self.a.evex(e));
     }
+
+    // `d = a op b` on vectors of `size` bytes.
+    pub fn kb(&mut self, op: evex.EOp, size: u32, d: asm.Xmm, a: asm.Xmm, b: evex.ERm) -> Result<(), cg.Fault> {
+        return self.ev(evex.Ev.new(op, evex.EVL.of_size(size), d.num(), a.num(), b));
+    }
+
+    // `d = a op b, imm`.
+    pub fn kbi(&mut self, op: evex.EOp, size: u32, d: asm.Xmm, a: asm.Xmm, b: evex.ERm, imm: u8) -> Result<(), cg.Fault> {
+        return self.ev(evex.Ev.new(op, evex.EVL.of_size(size), d.num(), a.num(), b).imm(imm));
+    }
+
+    // `d = op s`.
+    pub fn ku(&mut self, op: evex.EOp, size: u32, d: asm.Xmm, s: evex.ERm) -> Result<(), cg.Fault> {
+        return self.ev(evex.Ev.new(op, evex.EVL.of_size(size), d.num(), 0, s));
+    }
+
+    // `d = op s, imm`.
+    pub fn kui(&mut self, op: evex.EOp, size: u32, d: asm.Xmm, s: evex.ERm, imm: u8) -> Result<(), cg.Fault> {
+        return self.ev(evex.Ev.new(op, evex.EVL.of_size(size), d.num(), 0, s).imm(imm));
+    }
+
+    // `k = a cmp b` (`imm`: the predicate of the instructions that take one).
+    pub fn kcmp(&mut self, op: evex.EOp, size: u32, k: u8, a: asm.Xmm, b: asm.Xmm, imm: Option<u8>) -> Result<(), cg.Fault> {
+        let mut e = evex.Ev.new(op, evex.EVL.of_size(size), kr(k).num(), a.num(), rx(b));
+        e.imm = imm;
+        return self.ev(e);
+    }
+
+    // `d = s shift imm` per lane (or per 128-bit lane for the byte shifts).
+    pub fn kshv(&mut self, op: evex.EShiftI, size: u32, d: asm.Xmm, s: asm.Xmm, imm: u8) -> Result<(), cg.Fault> {
+        let vl = evex.EVL.of_size(size);
+        if vl.code() != 0 {
+            self.ydirty = true;
+            self.yused = true;
+        }
+        return cg.ck(self.a.evex_shift_i(op, vl, d.num(), rx(s), imm, kr(cg.KS0), false));
+    }
+
+    // `d = d shift imm` per lane.
+    pub fn ksh(&mut self, op: evex.EShiftI, size: u32, d: asm.Xmm, imm: u8) -> Result<(), cg.Fault> {
+        return self.kshv(op, size, d, d, imm);
+    }
+
+    // `d = value` in every lane of `w` bytes, from the constant pool.
+    pub fn ksplat(&mut self, d: asm.Xmm, size: u32, w: u32, value: u64) -> Result<(), cg.Fault> {
+        let b = le_bytes_u64(value);
+        let wu = if w <= 8 then w as usize else 8usize;
+        let m = self.vpool_mem(&b[0..wu]);
+        return self.ku(simd.by_w(w, KPBROADCAST), size, d, evex.ERm.M(m));
+    }
+
+    // Writes the `Option` tag at `d` from `ZF` after `kortest`: `some` when `ZF`, else `none`.
+    pub fn koption_tag_eq(&mut self, d: asm.Mem, none: u32, some: u32) -> Result<(), cg.Fault> {
+        if none == 0 && some == 1 {
+            self.a.setcc(asm.Cond.E, cg.S0);
+            cg.ck(self.a.movzx(asm.Size.D, cg.S0, asm.Size.B, asm.Rm.R(cg.S0)))?;
+        } else {
+            cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, none as i64))?;
+            cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, some as i64))?;
+            cg.ck(self.a.cmov(asm.Cond.E, asm.Size.D, cg.S0, asm.Rm.R(cg.S1)))?;
+        }
+        return cg.ck(self.a.mov_mr(asm.Size.D, d, cg.S0));
+    }
+
+    // ---- masks ----
 
     // The vector of the lanes of mask k (`n` lanes of `w` bytes) in x: all ones where set.
     pub fn kmask_to_vec(&mut self, x: asm.Xmm, k: u8, n: u32, w: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kmask_to_vec"));
+        let op = simd.by_w(w, [evex.EOp.Pmovm2b, evex.EOp.Pmovm2w, evex.EOp.Pmovm2d, evex.EOp.Pmovm2q]);
+        return self.ev(evex.Ev.new(op, evex.EVL.of_size(n * w), x.num(), 0, evex.ERm.R(kr(k).num())));
     }
 
     // The mask of the lanes of the vector in x into k: a lane is set by its sign bit.
     pub fn kmask_from_vec(&mut self, k: u8, x: asm.Xmm, n: u32, w: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kmask_from_vec"));
+        let op = simd.by_w(w, [evex.EOp.Pmovb2m, evex.EOp.Pmovw2m, evex.EOp.Pmovd2m, evex.EOp.Pmovq2m]);
+        return self.ev(evex.Ev.new(op, evex.EVL.of_size(n * w), kr(k).num(), 0, rx(x)));
     }
 
     // Stores mask k at dst in its memory form, the vector of its lanes. Clobbers `cg.xs0()`.
     pub fn kmask_store(&mut self, dst: asm.Mem, k: u8, n: u32, w: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kmask_store"));
+        self.kmask_to_vec(cg.xs0(), k, n, w)?;
+        self.vstore(dst, cg.xs0(), n * w)?;
+        if !self.rel { self.vclean()?; }
+        return Result.Ok(());
     }
 
     // Loads the mask stored at src as the vector of its lanes into k: a lane is set iff any of
     // its bits is. Clobbers `cg.xs0()`.
     pub fn kmask_load(&mut self, k: u8, src: asm.Mem, n: u32, w: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kmask_load"));
+        self.vload(cg.xs0(), src, n * w)?;
+        self.kcmp(simd.by_w(w, KPTESTM), n * w, k, cg.xs0(), cg.xs0(), Option.None)?;
+        if !self.rel { self.vclean()?; }
+        return Result.Ok(());
     }
 
     // The bits of mask k of `n` lanes in g, zero above the lanes.
     pub fn kbits(&mut self, g: asm.Gpr, k: u8, n: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kbits"));
+        self.a.kmov_gk(evex.KSize.of_lanes(n), g, kr(k));
+        if n != 8 && n != 16 && n != 32 && n != 64 {
+            let mask = if n < 63 then (1i64 << (n as i64)) - 1 else -1;
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, g, mask))?;
+        }
+        return Result.Ok(());
+    }
+
+    // The write mask for the lanes of a value of shape sh under mask k: k itself for a value
+    // that fills its register, else a copy without the bits above the lanes (`bits`: a general
+    // register holding them already, from `kbits`).
+    fn kwrite_mask(&mut self, k: u8, sh: simd.Sh, bits: asm.Gpr) -> Result<u8, cg.Fault> {
+        if sh.size >= 16 { return Result.Ok(k); }
+        let t = self.alloc_k()?;
+        self.a.kmov_kg(evex.KSize.D, kr(t), bits);
+        return Result.Ok(t);
     }
 
     // `kmovq` between mask registers, a mask register and its 8-byte home, and a mask register
     // and a general register.
     pub fn kmov_kk(&mut self, d: u8, s: u8) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kmov_kk"));
+        self.a.kmov_kk(evex.KSize.Q, kr(d), kr(s));
+        return Result.Ok(());
     }
 
     pub fn kmov_km(&mut self, d: u8, m: asm.Mem) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kmov_km"));
+        return cg.ck(self.a.kmov_km(evex.KSize.Q, kr(d), m));
     }
 
     pub fn kmov_mk(&mut self, m: asm.Mem, s: u8) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kmov_mk"));
+        return cg.ck(self.a.kmov_mk(evex.KSize.Q, m, kr(s)));
     }
 
     pub fn kmov_kg(&mut self, d: u8, g: asm.Gpr) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kmov_kg"));
+        self.a.kmov_kg(evex.KSize.Q, kr(d), g);
+        return Result.Ok(());
     }
 
     // g = the bits of s: the `kmov` of the size that holds `lanes` bits (64: `kmovq`).
     pub fn kmov_gk(&mut self, g: asm.Gpr, s: u8, lanes: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k.kmov_gk"));
+        self.a.kmov_gk(evex.KSize.of_lanes(lanes), g, kr(s));
+        return Result.Ok(());
+    }
+
+    fn k_mask_bin(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        let ka = self.read_k(a)?;
+        let kb = self.read_k(b)?;
+        let r = self.alloc_k()?;
+        let o = if op == tk.IR_T_MASK_DOT_AND then evex.KBin.And else if op == tk.IR_T_MASK_DOT_OR then evex.KBin.Or else evex.KBin.Xor;
+        self.a.kbin(o, evex.KSize.Q, kr(r), kr(ka), kr(kb));
+        return self.bind(rv, cg.R.K(r));
+    }
+
+    fn k_mask_not(&mut self, a: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        let ka = self.read_k(a)?;
+        let r = self.alloc_k()?;
+        self.a.knot(evex.KSize.Q, kr(r), kr(ka));
+        return self.bind(rv, cg.R.K(r));
+    }
+
+    fn k_mask_const(&mut self, all: bool, rv: u32) -> Result<(), cg.Fault> {
+        let r = self.alloc_k()?;
+        self.a.kbin(if all then evex.KBin.Xnor else evex.KBin.Xor, evex.KSize.Q, kr(r), kr(r), kr(r));
+        return self.bind(rv, cg.R.K(r));
+    }
+
+    fn k_to_bits(&mut self, m: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.voshape(m)?;
+        let k = self.read_k(m)?;
+        let g = self.alloc_g()?;
+        self.kbits(g, k, sh.n)?;
+        return self.bind_g(rv, g);
+    }
+
+    fn k_to_vec(&mut self, m: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let k = self.read_k(m)?;
+        let x = self.alloc_x()?;
+        self.kmask_to_vec(x, k, sh.n, sh.w)?;
+        return self.vput(rv, x, sh.size);
+    }
+
+    // The same lanes at another lane width: the same bits.
+    fn k_rewiden(&mut self, m: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        let k = self.read_k(m)?;
+        let r = self.alloc_k()?;
+        self.a.kmov_kk(evex.KSize.Q, kr(r), kr(k));
+        return self.bind(rv, cg.R.K(r));
+    }
+
+    // Lanes j < k set: the low min(k, n) bits.
+    fn k_first_n(&mut self, k: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        if !self.fx.bmi2 { self.reserve_g(asm.RCX)?; }
+        let g = self.read_g(k)?;
+        let t = self.alloc_g()?;
+        let r = self.alloc_k()?;
+        self.a.mov_rr(asm.Size.Q, t, g);
+        cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, sh.n as i64))?;
+        self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, t, cg.S0);
+        cg.ck(self.a.cmov(asm.Cond.A, asm.Size.Q, t, asm.Rm.R(cg.S0)))?;
+        cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, -1))?;
+        if self.fx.bmi2 {
+            cg.ck(self.a.bzhi(asm.Size.Q, t, asm.Rm.R(cg.S0), t))?;
+        } else {
+            // (1 << t) - 1, and all ones for a count of 64, which the shift takes as 0
+            self.a.mov_rr(asm.Size.Q, asm.RCX, t);
+            cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 1))?;
+            cg.ck(self.a.shift_cl(inst.ShiftOp.Shl, asm.Size.Q, asm.Rm.R(cg.S1)))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Sub, asm.Size.Q, cg.S1, 1))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, t, 64))?;
+            cg.ck(self.a.cmov(asm.Cond.B, asm.Size.Q, cg.S0, asm.Rm.R(cg.S1)))?;
+            self.a.mov_rr(asm.Size.Q, t, cg.S0);
+        }
+        self.a.kmov_kg(evex.KSize.Q, kr(r), t);
+        return self.bind(rv, cg.R.K(r));
+    }
+
+    // Lanes of a where the mask is set, else of b.
+    fn k_select(&mut self, m: cg.Opnd, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let km = self.read_k(m)?;
+        let is_k = match self.vcls(rt)? {
+            abi.VCls.K.{ n: _, w: _ } => true,
+            _ => false,
+        };
+        if is_k {
+            let ka = self.read_k(a)?;
+            let kb = self.read_k(b)?;
+            let r = self.alloc_k()?;
+            self.a.kbin(evex.KBin.And, evex.KSize.Q, kr(cg.KS0), kr(km), kr(ka));
+            self.a.kbin(evex.KBin.Andn, evex.KSize.Q, kr(r), kr(km), kr(kb));
+            self.a.kbin(evex.KBin.Or, evex.KSize.Q, kr(r), kr(r), kr(cg.KS0));
+            return self.bind(rv, cg.R.K(r));
+        }
+        let xa = self.vread(a, sh.size)?;
+        let xb = self.vread(b, sh.size)?;
+        let r = self.alloc_x()?;
+        let e = evex.Ev.new(simd.by_w(sh.w, KPBLENDM), evex.EVL.of_size(sh.size), r.num(), xb.num(), rx(xa));
+        self.ev(e.mask(kr(km), false))?;
+        return self.vput(rv, r, sh.size);
+    }
+
+    // ---- lanes ----
+
+    fn k_splat(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        match sh.float() {
+            Option.Some(p) => {
+                let s = self.read_x(a, p)?;
+                let x = self.alloc_x()?;
+                // `vbroadcastsd` has no `xmm` form
+                let op = if fp_bytes(p) == 4 then evex.EOp.Broadcastss else if sh.size > 16 then evex.EOp.Broadcastsd else evex.EOp.Pbroadcastq;
+                self.ku(op, sh.size, x, rx(s))?;
+                return self.vput(rv, x, sh.size);
+            }
+            Option.None => {
+                let g = self.read_g(a)?;
+                let x = self.alloc_x()?;
+                let op = simd.by_w(sh.w, [evex.EOp.PbroadcastbR, evex.EOp.PbroadcastwR, evex.EOp.PbroadcastdR, evex.EOp.PbroadcastqR]);
+                self.ku(op, sh.size, x, evex.ERm.R(g.num()))?;
+                return self.vput(rv, x, sh.size);
+            }
+        }
+    }
+
+    fn k_float_bin(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let p = self.vprec(sh)?;
+        let mut o = fp(p, evex.EOp.Maxps, evex.EOp.Maxpd);
+        if op == tk.IR_T_VEC_DOT_ADD {
+            o = fp(p, evex.EOp.Addps, evex.EOp.Addpd);
+        } else if op == tk.IR_T_VEC_DOT_SUB {
+            o = fp(p, evex.EOp.Subps, evex.EOp.Subpd);
+        } else if op == tk.IR_T_VEC_DOT_MUL {
+            o = fp(p, evex.EOp.Mulps, evex.EOp.Mulpd);
+        } else if op == tk.IR_T_VEC_DOT_DIV {
+            o = fp(p, evex.EOp.Divps, evex.EOp.Divpd);
+        } else if op == tk.IR_T_VEC_DOT_MIN_X86 {
+            o = fp(p, evex.EOp.Minps, evex.EOp.Minpd);
+        }
+        let s = self.vsrc(b, sh)?;
+        let x = self.vget(a, sh.size)?;
+        self.kb(o, sh.size, x, x, erm(s))?;
+        return self.vput(rv, x, sh.size);
+    }
+
+    fn k_float_un(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let p = self.vprec(sh)?;
+        let sz = sh.size;
+        let x = self.vget(a, sz)?;
+        let round = fp(p, evex.EOp.Rndscaleps, evex.EOp.Rndscalepd);
+        if op == tk.IR_T_VEC_DOT_NEG {
+            self.ksplat(cg.xs0(), sz, sh.w, sh.sign())?;
+            self.kb(fp(p, evex.EOp.Xorps, evex.EOp.Xorpd), sz, x, x, rx(cg.xs0()))?;
+        } else if op == tk.IR_T_VEC_DOT_ABS {
+            self.ksplat(cg.xs0(), sz, sh.w, sh.ones() ^ sh.sign())?;
+            self.kb(fp(p, evex.EOp.Andps, evex.EOp.Andpd), sz, x, x, rx(cg.xs0()))?;
+        } else if op == tk.IR_T_VEC_DOT_SQRT {
+            self.ku(fp(p, evex.EOp.Sqrtps, evex.EOp.Sqrtpd), sz, x, rx(x))?;
+        } else if op == tk.IR_T_VEC_DOT_ROUND {
+            // imm8: bit 3 = no precision exception; bits 1:0 = nearest even, down, up, toward zero
+            self.kui(round, sz, x, rx(x), 8)?;
+        } else if op == tk.IR_T_VEC_DOT_FLOOR {
+            self.kui(round, sz, x, rx(x), 9)?;
+        } else if op == tk.IR_T_VEC_DOT_CEIL {
+            self.kui(round, sz, x, rx(x), 10)?;
+        } else {
+            self.kui(round, sz, x, rx(x), 11)?;
+        }
+        return self.vput(rv, x, sz);
+    }
+
+    fn k_copysign(&mut self, a: cg.Opnd, s: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let sx = self.vread(s, sh.size)?;
+        let x = self.vget(a, sh.size)?;
+        self.ksplat(cg.xs0(), sh.size, sh.w, sh.sign())?;
+        // per bit: the sign mask picks s, else a
+        self.kbi(evex.EOp.Pternlogq, sh.size, x, cg.xs0(), rx(sx), 0xb8)?;
+        return self.vput(rv, x, sh.size);
+    }
+
+    fn k_fma(&mut self, a: cg.Opnd, b: cg.Opnd, c: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let p = self.vprec(sh)?;
+        let bx = self.vread(b, sh.size)?;
+        let cx = self.vread(c, sh.size)?;
+        let x = self.vget(a, sh.size)?;
+        // x = bx * x + cx
+        self.kb(fp(p, evex.EOp.Fmadd213ps, evex.EOp.Fmadd213pd), sh.size, x, bx, rx(cx))?;
+        return self.vput(rv, x, sh.size);
+    }
+
+    // `cg.xs0()` = minimum(a, b) / maximum(a, b) on the low `size` bytes: a NaN in either gives a
+    // quiet NaN, -0 is below +0. `vminp` returns its second operand for an unordered or equal
+    // pair, so the two operand orders differ only for (NaN, x) and (+-0, -+0): OR (min) or AND
+    // (max) of the two picks the zero by sign, and an unordered lane takes the sum, a quiet NaN.
+    // Clobbers `cg.xs1()` and k.
+    fn kfminmax(&mut self, size: u32, p: inst.Prec, min: bool, a: asm.Xmm, b: asm.Xmm, k: u8) -> Result<(), cg.Fault> {
+        let m = if min then fp(p, evex.EOp.Minps, evex.EOp.Minpd) else fp(p, evex.EOp.Maxps, evex.EOp.Maxpd);
+        let join = if min then fp(p, evex.EOp.Orps, evex.EOp.Orpd) else fp(p, evex.EOp.Andps, evex.EOp.Andpd);
+        self.kb(m, size, cg.xs0(), b, rx(a))?;
+        self.kb(m, size, cg.xs1(), a, rx(b))?;
+        self.kb(join, size, cg.xs0(), cg.xs0(), rx(cg.xs1()))?;
+        self.kcmp(fp(p, evex.EOp.Cmpps, evex.EOp.Cmppd), size, k, a, b, Option.Some(K_UNORD))?;
+        let add = evex.Ev.new(fp(p, evex.EOp.Addps, evex.EOp.Addpd), evex.EVL.of_size(size), cg.xs0().num(), a.num(), rx(b));
+        return self.ev(add.mask(kr(k), false));
+    }
+
+    fn k_minmax(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let sz = sh.size;
+        let min = op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MIN_NUM;
+        match sh.int() {
+            Option.Some(t) => {
+                let s = self.vread(b, sz)?;
+                let x = self.vget(a, sz)?;
+                self.kb(kiminmax(sh, t.signed, min), sz, x, x, rx(s))?;
+                return self.vput(rv, x, sz);
+            }
+            Option.None => {}
+        }
+        let p = self.vprec(sh)?;
+        let xa = self.vread(a, sz)?;
+        let xb = self.vread(b, sz)?;
+        if op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX {
+            let k = self.alloc_k()?;
+            self.kfminmax(sz, p, min, xa, xb, k)?;
+            return self.vput(rv, cg.xs0(), sz);
+        }
+        // min_num / max_num: a NaN lane is missing, so each operand takes the other's lane where
+        // it is NaN; two NaNs stay, and adding -0 (which changes no other value) quiets them.
+        let r = self.alloc_x()?;
+        let ka = self.alloc_k()?;
+        let kb = self.alloc_k()?;
+        let m = if min then fp(p, evex.EOp.Minps, evex.EOp.Minpd) else fp(p, evex.EOp.Maxps, evex.EOp.Maxpd);
+        let cmp = fp(p, evex.EOp.Cmpps, evex.EOp.Cmppd);
+        let mov = fp(p, evex.EOp.Movaps, evex.EOp.Movapd);
+        let vl = evex.EVL.of_size(sz);
+        self.kcmp(cmp, sz, ka, xa, xa, Option.Some(K_UNORD))?;
+        self.kcmp(cmp, sz, kb, xb, xb, Option.Some(K_UNORD))?;
+        self.ku(mov, sz, cg.xs0(), rx(xa))?;
+        self.ev(evex.Ev.new(mov, vl, cg.xs0().num(), 0, rx(xb)).mask(kr(ka), false))?;
+        self.ku(mov, sz, cg.xs1(), rx(xb))?;
+        self.ev(evex.Ev.new(mov, vl, cg.xs1().num(), 0, rx(xa)).mask(kr(kb), false))?;
+        self.kb(m, sz, r, cg.xs0(), rx(cg.xs1()))?;
+        self.kb(m, sz, cg.xs0(), cg.xs1(), rx(cg.xs0()))?;
+        let join = if min then fp(p, evex.EOp.Orps, evex.EOp.Orpd) else fp(p, evex.EOp.Andps, evex.EOp.Andpd);
+        self.kb(join, sz, r, r, rx(cg.xs0()))?;
+        self.ksplat(cg.xs1(), sz, sh.w, sh.sign())?;
+        self.kb(fp(p, evex.EOp.Addps, evex.EOp.Addpd), sz, r, r, rx(cg.xs1()))?;
+        return self.vput(rv, r, sz);
+    }
+
+    fn k_int_bin(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let sz = sh.size;
+        if op == tk.IR_T_VEC_DOT_ANDNOT {
+            // a & !b, computed into b's register
+            let x = self.vread(a, sz)?;
+            let s = self.vget(b, sz)?;
+            self.kb(evex.EOp.Pandnq, sz, s, s, rx(x))?;
+            return self.vput(rv, s, sz);
+        }
+        if op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP {
+            let s = self.vread(b, sz)?;
+            let x = self.vget(a, sz)?;
+            if sh.w == 1 {
+                // even bytes: the low bytes of the word products. Odd bytes: the product of the
+                // high bytes, which b's high byte in place moves to the high byte.
+                let lo = self.alloc_x()?;
+                self.ksplat(cg.xs0(), sz, 2, 0xff00)?;
+                self.kb(evex.EOp.Pmullw, sz, lo, x, rx(s))?;
+                self.ksh(evex.EShiftI.Psrlw, sz, x, 8)?;
+                self.kb(evex.EOp.Pandq, sz, cg.xs1(), s, rx(cg.xs0()))?;
+                self.kb(evex.EOp.Pmullw, sz, x, x, rx(cg.xs1()))?;
+                // per bit: x | (lo & !mask)
+                self.kbi(evex.EOp.Pternlogq, sz, x, lo, rx(cg.xs0()), 0xf4)?;
+            } else if sh.w == 2 {
+                self.kb(evex.EOp.Pmullw, sz, x, x, rx(s))?;
+            } else if sh.w == 4 {
+                self.kb(evex.EOp.Pmulld, sz, x, x, rx(s))?;
+            } else {
+                self.kb(evex.EOp.Pmullq, sz, x, x, rx(s))?;
+            }
+            return self.vput(rv, x, sz);
+        }
+        let s = self.vsrc(b, sh)?;
+        let x = self.vget(a, sz)?;
+        let mut o = evex.EOp.Pxorq;
+        if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP {
+            o = simd.by_w(sh.w, KPADD);
+        } else if op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP {
+            o = simd.by_w(sh.w, KPSUB);
+        } else if op == tk.IR_T_VEC_DOT_AND {
+            o = evex.EOp.Pandq;
+        } else if op == tk.IR_T_VEC_DOT_OR {
+            o = evex.EOp.Porq;
+        }
+        self.kb(o, sz, x, x, erm(s))?;
+        return self.vput(rv, x, sz);
+    }
+
+    fn k_int_un(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let t = self.vint(sh)?;
+        let x = self.vget(a, sh.size)?;
+        if op == tk.IR_T_VEC_DOT_NOT {
+            // per bit: !x
+            self.kbi(evex.EOp.Pternlogq, sh.size, x, x, rx(x), 0x0f)?;
+        } else if t.signed {
+            let o = simd.by_w(sh.w, [evex.EOp.Pabsb, evex.EOp.Pabsw, evex.EOp.Pabsd, evex.EOp.Pabsq]);
+            self.ku(o, sh.size, x, rx(x))?;
+        } else {
+            return Result.Err(kfail(op, " on these lanes"));
+        }
+        return self.vput(rv, x, sh.size);
+    }
+
+    // The wrapped sum or difference of signed lanes in r and, in `cg.xs0()`, a vector whose
+    // lane sign bits are set where it overflowed (`tern`: the bitwise `vpternlog` form).
+    fn ksigned_ovf(&mut self, sh: simd.Sh, add: bool, tern: evex.EOp, r: asm.Xmm, a: asm.Xmm, b: asm.Xmm) -> Result<(), cg.Fault> {
+        let sz = sh.size;
+        self.kb(simd.by_w(sh.w, if add then KPADD else KPSUB), sz, r, a, rx(b))?;
+        self.ku(evex.EOp.Movdqa64, sz, cg.xs0(), rx(a))?;
+        // per bit, of (a, b, r): add: (a ^ r) & (b ^ r); sub: (a ^ b) & (a ^ r)
+        return self.kbi(tern, sz, cg.xs0(), b, rx(r), if add then 0x42u8 else 0x18u8);
+    }
+
+    fn k_sat(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let t = self.vint(sh)?;
+        let sz = sh.size;
+        let add = op == tk.IR_T_VEC_DOT_ADD_DOT_SAT;
+        if sh.w <= 2 {
+            let k = (sh.w - 1) as usize;
+            let sadd = [evex.EOp.Paddsb, evex.EOp.Paddsw];
+            let uadd = [evex.EOp.Paddusb, evex.EOp.Paddusw];
+            let ssub = [evex.EOp.Psubsb, evex.EOp.Psubsw];
+            let usub = [evex.EOp.Psubusb, evex.EOp.Psubusw];
+            let o = if add then (if t.signed then sadd[k] else uadd[k]) else (if t.signed then ssub[k] else usub[k]);
+            let s = self.vread(b, sz)?;
+            let x = self.vget(a, sz)?;
+            self.kb(o, sz, x, x, rx(s))?;
+            return self.vput(rv, x, sz);
+        }
+        let q = sh.w == 8;
+        if !t.signed {
+            let s = self.vread(b, sz)?;
+            let x = self.vget(a, sz)?;
+            if add {
+                // min(a, !b) + b
+                self.kbi(if q then evex.EOp.Pternlogq else evex.EOp.Pternlogd, sz, cg.xs0(), s, rx(s), 0x55)?;
+                self.kb(simd.by_w(sh.w, KPMINU), sz, x, x, rx(cg.xs0()))?;
+                self.kb(simd.by_w(sh.w, KPADD), sz, x, x, rx(s))?;
+            } else {
+                // max(a, b) - b
+                self.kb(simd.by_w(sh.w, KPMAXU), sz, x, x, rx(s))?;
+                self.kb(simd.by_w(sh.w, KPSUB), sz, x, x, rx(s))?;
+            }
+            return self.vput(rv, x, sz);
+        }
+        let xa = self.vread(a, sz)?;
+        let xb = self.vread(b, sz)?;
+        let r = self.alloc_x()?;
+        let k = self.alloc_k()?;
+        self.ksigned_ovf(sh, add, if q then evex.EOp.Pternlogq else evex.EOp.Pternlogd, r, xa, xb)?;
+        self.kmask_from_vec(k, cg.xs0(), sh.n, sh.w)?;
+        // the bound on a's side: MAX, or MIN = !MAX for a negative a
+        self.ku(evex.EOp.Movdqa64, sz, cg.xs0(), rx(xa))?;
+        self.ksh(if q then evex.EShiftI.Psraq else evex.EShiftI.Psrad, sz, cg.xs0(), (sh.bits() - 1) as% u8)?;
+        self.ksplat(cg.xs1(), sz, sh.w, sh.sign() - 1)?;
+        self.kb(if q then evex.EOp.Pxorq else evex.EOp.Pxord, sz, cg.xs0(), cg.xs0(), rx(cg.xs1()))?;
+        let mov = if q then evex.EOp.Movdqa64 else evex.EOp.Movdqa32;
+        self.ev(evex.Ev.new(mov, evex.EVL.of_size(sz), r.num(), 0, rx(cg.xs0())).mask(kr(k), false))?;
+        return self.vput(rv, r, sz);
+    }
+
+    // `Some(a op b)` iff no lane overflows: the tag from the flags without a branch.
+    fn k_checked(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let mut none: u32 = 0;
+        let mut some: u32 = 0;
+        let mut pty: u32 = 0;
+        match self.option_shape(rt) {
+            Result.Ok(o) => {
+                let (n, s, p) = o;
+                none = n;
+                some = s;
+                pty = p;
+            }
+            Result.Err(_) => { return Result.Err(cg.bad("checked vector op result must be an Option")); }
+        }
+        let sh = self.vshape(pty)?;
+        let t = self.vint(sh)?;
+        let sz = sh.size;
+        let add = op == tk.IR_T_VEC_DOT_CHECKED_ADD;
+        let xa = self.vread(a, sz)?;
+        let xb = self.vread(b, sz)?;
+        let r = self.alloc_x()?;
+        let k = self.alloc_k()?;
+        let (d, off, _) = self.option_home(rt, some, rv)?;
+        // ZF = no lane overflowed
+        if t.signed {
+            self.ksigned_ovf(sh, add, evex.EOp.Pternlogd, r, xa, xb)?;
+            self.ksplat(cg.xs1(), sz, sh.w, sh.sign())?;
+            self.kcmp(evex.EOp.Ptestmq, sz, k, cg.xs0(), cg.xs1(), Option.None)?;
+            self.a.kortest(evex.KSize.B, kr(k), kr(k));
+        } else {
+            self.kb(simd.by_w(sh.w, if add then KPADD else KPSUB), sz, r, xa, rx(xb))?;
+            // a wrapped sum is below a; a difference wraps when a is below b
+            let l = if add then r else xa;
+            let h = if add then xa else xb;
+            // the zero lanes above a value of fewer than 16 bytes compare false
+            self.kcmp(simd.by_w(sh.w, KPCMPU), sz, k, l, h, Option.Some(K_LT))?;
+            self.a.kortest(evex.KSize.Q, kr(k), kr(k));
+        }
+        self.koption_tag_eq(d, none, some)?;
+        return self.vstore(cg.disp(d, off)?, r, sz);
+    }
+
+    // The count of a per-vector shift: `Some(k)` for a constant (masked by the lane width), else
+    // in `cg.xs1()` after the range check (`trap`) or masked.
+    fn kshift_count(&mut self, amt: cg.Opnd, bits: i64, trap: bool) -> Result<Option<u8>, cg.Fault> {
+        match self.int_const(amt) {
+            Option.Some(k) => { return Result.Ok(Option.Some((k.lo & ((bits - 1) as% u64)) as% u8)); }
+            Option.None => {}
+        }
+        let g = self.read_g(amt)?;
+        if trap {
+            cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, g, bits))?;
+            self.jtrap(asm.Cond.Ae, cg.PK_OVERFLOW)?;
+            self.vmovd_xg(asm.Size.Q, cg.xs1(), g)?;
+        } else {
+            self.a.mov_rr(asm.Size.D, cg.S0, g);
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S0, bits - 1))?;
+            self.vmovd_xg(asm.Size.D, cg.xs1(), cg.S0)?;
+        }
+        return Result.Ok(Option.None);
+    }
+
+    // `d = value shifted right by the count` in every byte, for the masks of the byte shifts:
+    // the count is k, or in `cg.xs1()`. `left`: shifted left, within the byte.
+    fn kbyte_mask(&mut self, d: asm.Xmm, size: u32, value: u8, left: bool, k: Option<u8>) -> Result<(), cg.Fault> {
+        match k {
+            Option.Some(kk) => {
+                let v = if left then value <<% (kk as u8) else value >> (kk as u8);
+                return self.ksplat(d, size, 1, v as u64);
+            }
+            Option.None => {}
+        }
+        // the low byte of the shifted word is the shifted byte
+        self.ksplat(d, 16, 2, value as u64)?;
+        self.kb(if left then evex.EOp.PsllwX else evex.EOp.PsrlwX, 16, d, d, rx(cg.xs1()))?;
+        return self.ku(evex.EOp.Pbroadcastb, size, d, rx(d));
+    }
+
+    fn k_shift(&mut self, op: u16, a: cg.Opnd, amt: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let t = self.vint(sh)?;
+        let sz = sh.size;
+        let bits = sh.bits() as i64;
+        let trap = op != tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
+        let right = op == tk.IR_T_VEC_DOT_SHR;
+        let arith = right && t.signed;
+        if self.oty(amt) != rt {
+            // one amount for every lane
+            let x = self.vget(a, sz)?;
+            if trap {
+                match self.int_const(amt) {
+                    Option.Some(ckv) => {
+                        if !i128_in_0_bits(ckv, sh.bits()) {
+                            self.vput(rv, x, sz)?;
+                            return self.trap_now(cg.PK_OVERFLOW);
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            let k = self.kshift_count(amt, bits, trap)?;
+            // bytes shift as words
+            let tz = sh.w.ctz() as usize;
+            let i = if tz > 0 then tz - 1 else 0usize;
+            let shl_i = [evex.EShiftI.Psllw, evex.EShiftI.Pslld, evex.EShiftI.Psllq];
+            let shl_x = [evex.EOp.PsllwX, evex.EOp.PslldX, evex.EOp.PsllqX];
+            let srl_i = [evex.EShiftI.Psrlw, evex.EShiftI.Psrld, evex.EShiftI.Psrlq];
+            let srl_x = [evex.EOp.PsrlwX, evex.EOp.PsrldX, evex.EOp.PsrlqX];
+            let sra_i = [evex.EShiftI.Psraw, evex.EShiftI.Psrad, evex.EShiftI.Psraq];
+            let sra_x = [evex.EOp.PsrawX, evex.EOp.PsradX, evex.EOp.PsraqX];
+            let oi = if !right then shl_i[i] else if !(arith && sh.w > 1) then srl_i[i] else sra_i[i];
+            let ox = if !right then shl_x[i] else if !(arith && sh.w > 1) then srl_x[i] else sra_x[i];
+            if sh.w == 1 {
+                // the bits that stay in their byte
+                self.kbyte_mask(cg.xs0(), sz, 0xff, !right, k)?;
+            }
+            match k {
+                Option.Some(kk) => { self.ksh(oi, sz, x, kk)?; }
+                Option.None => { self.kb(ox, sz, x, x, rx(cg.xs1()))?; }
+            }
+            if sh.w == 1 && arith {
+                // (x & mask) ^ s - s extends the shifted sign bit s
+                let s = self.alloc_x()?;
+                self.kbyte_mask(s, sz, 0x80, false, k)?;
+                self.kbi(evex.EOp.Pternlogq, sz, x, cg.xs0(), rx(s), 0x6a)?;
+                self.kb(evex.EOp.Psubb, sz, x, x, rx(s))?;
+            } else if sh.w == 1 {
+                self.kb(evex.EOp.Pandq, sz, x, x, rx(cg.xs0()))?;
+            }
+            return self.vput(rv, x, sz);
+        }
+        if sh.w == 1 { return self.k_shift_bytes(op, a, amt, rt, rv); }
+        let s_rd = self.vread(amt, sz)?;
+        let x = self.vget(a, sz)?;
+        self.ksplat(cg.xs0(), sz, sh.w, (bits - 1) as% u64)?;
+        let mut s = s_rd;
+        if trap {
+            // the zero lanes above a value of fewer than 16 bytes are in range
+            let k = self.alloc_k()?;
+            self.kcmp(simd.by_w(sh.w, KPCMPU), sz, k, s_rd, cg.xs0(), Option.Some(K_NLE))?;
+            self.a.kortest(evex.KSize.Q, kr(k), kr(k));
+            self.jtrap(asm.Cond.Ne, cg.PK_OVERFLOW)?;
+        } else {
+            self.kb(if sh.w == 4 then evex.EOp.Pandd else evex.EOp.Pandq, sz, cg.xs0(), s_rd, rx(cg.xs0()))?;
+            s = cg.xs0();
+        }
+        let tz = sh.w.ctz() as usize;
+        let i = if tz > 0 then tz - 1 else 0usize;
+        let vshl = [evex.EOp.Psllvw, evex.EOp.Psllvd, evex.EOp.Psllvq];
+        let vsrl = [evex.EOp.Psrlvw, evex.EOp.Psrlvd, evex.EOp.Psrlvq];
+        let vsra = [evex.EOp.Psravw, evex.EOp.Psravd, evex.EOp.Psravq];
+        let o = if !right then vshl[i] else if !arith then vsrl[i] else vsra[i];
+        self.kb(o, sz, x, x, rx(s))?;
+        return self.vput(rv, x, sz);
+    }
+
+    fn k_compare(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.voshape(a)?;
+        let sz = sh.size;
+        let xa = self.vread(a, sz)?;
+        let xb = self.vread(b, sz)?;
+        let k = self.alloc_k()?;
+        match sh.int() {
+            Option.None => {
+                let p = self.vprec(sh)?;
+                // an unordered pair is only `ne`
+                let mut pred: u8 = 0x0d;
+                if op == tk.IR_T_VEC_DOT_EQ {
+                    pred = 0x00;
+                } else if op == tk.IR_T_VEC_DOT_NE {
+                    pred = 0x04;
+                } else if op == tk.IR_T_VEC_DOT_LT {
+                    pred = 0x01;
+                } else if op == tk.IR_T_VEC_DOT_LE {
+                    pred = 0x02;
+                } else if op == tk.IR_T_VEC_DOT_GT {
+                    pred = 0x0e;
+                }
+                self.kcmp(fp(p, evex.EOp.Cmpps, evex.EOp.Cmppd), sz, k, xa, xb, Option.Some(pred))?;
+            }
+            Option.Some(t) => {
+                if op == tk.IR_T_VEC_DOT_EQ {
+                    self.kcmp(simd.by_w(sh.w, KPCMPEQ), sz, k, xa, xb, Option.None)?;
+                } else if op == tk.IR_T_VEC_DOT_NE {
+                    self.kcmp(simd.by_w(sh.w, KPCMP), sz, k, xa, xb, Option.Some(K_NE))?;
+                } else if t.signed {
+                    if op == tk.IR_T_VEC_DOT_GT {
+                        self.kcmp(simd.by_w(sh.w, KPCMPGT), sz, k, xa, xb, Option.None)?;
+                    } else if op == tk.IR_T_VEC_DOT_LT {
+                        self.kcmp(simd.by_w(sh.w, KPCMPGT), sz, k, xb, xa, Option.None)?;
+                    } else if op == tk.IR_T_VEC_DOT_LE {
+                        self.kcmp(simd.by_w(sh.w, KPCMP), sz, k, xa, xb, Option.Some(K_LE))?;
+                    } else {
+                        self.kcmp(simd.by_w(sh.w, KPCMP), sz, k, xa, xb, Option.Some(K_NLT))?;
+                    }
+                } else {
+                    if op == tk.IR_T_VEC_DOT_LT {
+                        self.kcmp(simd.by_w(sh.w, KPCMPU), sz, k, xa, xb, Option.Some(K_LT))?;
+                    } else if op == tk.IR_T_VEC_DOT_GT {
+                        self.kcmp(simd.by_w(sh.w, KPCMPU), sz, k, xa, xb, Option.Some(K_NLE))?;
+                    } else if op == tk.IR_T_VEC_DOT_LE {
+                        self.kcmp(simd.by_w(sh.w, KPCMPU), sz, k, xa, xb, Option.Some(K_LE))?;
+                    } else {
+                        self.kcmp(simd.by_w(sh.w, KPCMPU), sz, k, xa, xb, Option.Some(K_NLT))?;
+                    }
+                }
+            }
+        }
+        return self.bind(rv, cg.R.K(k));
+    }
+
+    // ---- reductions ----
+
+    // One step of the tree at `size` bytes: `x = x op t`. Clobbers `cg.xs0()`, `cg.xs1()`, k.
+    fn kfold(&mut self, op: u16, sh: simd.Sh, size: u32, x: asm.Xmm, t: asm.Xmm, k: u8) -> Result<(), cg.Fault> {
+        let min = op == tk.IR_T_VEC_DOT_REDUCE_MIN;
+        match sh.int() {
+            Option.None => {
+                if op == tk.IR_T_VEC_DOT_REDUCE_ADD {
+                    let p = self.vprec(sh)?;
+                    return self.kb(fp(p, evex.EOp.Addps, evex.EOp.Addpd), size, x, x, rx(t));
+                }
+                if op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX {
+                    let p = self.vprec(sh)?;
+                    self.kfminmax(size, p, min, x, t, k)?;
+                    return self.ku(evex.EOp.Movdqa64, size, x, rx(cg.xs0()));
+                }
+                return Result.Err(kfail(op, " on these lanes"));
+            }
+            Option.Some(it) => {
+                if op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP {
+                    return self.kb(simd.by_w(sh.w, KPADD), size, x, x, rx(t));
+                }
+                // on an xmm the recipes name the VEX forms
+                if op == tk.IR_T_VEC_DOT_REDUCE_AND {
+                    if size <= 16 { return self.vb(vex_ops.VBin.Pand, false, x, t); }
+                    return self.kb(evex.EOp.Pandq, size, x, x, rx(t));
+                }
+                if op == tk.IR_T_VEC_DOT_REDUCE_OR {
+                    if size <= 16 { return self.vb(vex_ops.VBin.Por, false, x, t); }
+                    return self.kb(evex.EOp.Porq, size, x, x, rx(t));
+                }
+                if op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX {
+                    return self.kb(kiminmax(sh, it.signed, min), size, x, x, rx(t));
+                }
+                return Result.Err(kfail(op, " on these lanes"));
+            }
+        }
+    }
+
+    // The fixed tree: lane i with lane i + n/2 until one lane is left.
+    fn k_reduce(&mut self, op: u16, a: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.voshape(a)?;
+        let float = sh.float();
+        let is_float = float.is_some();
+        let x = self.vget(a, sh.size)?;
+        let t = self.alloc_x()?;
+        let k = if is_float && op != tk.IR_T_VEC_DOT_REDUCE_ADD then self.alloc_k()? else cg.KS0;
+        let mut size = sh.size;
+        if size == 64 {
+            let ext = if is_float then evex.EOp.Extractf64x4 else evex.EOp.Extracti64x4;
+            self.ev(evex.Ev.new(ext, evex.EVL.L512, x.num(), 0, rx(t)).imm(1))?;
+            size = 32;
+            self.kfold(op, sh, size, x, t, k)?;
+        }
+        if size == 32 {
+            let ext = if is_float then vex_ops.VExtract.Extractf128 else vex_ops.VExtract.Extracti128;
+            self.ydirty = true;
+            self.yused = true;
+            cg.ck(self.a.vex_extract(ext, asm.XRm.X(t), simd.y(x), 1))?;
+            size = 16;
+            self.kfold(op, sh, size, x, t, k)?;
+        }
+        let mut n = size / sh.w;
+        if !is_float && op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP && sh.w == 1 {
+            // the sums of the two halves' bytes as quadwords
+            self.vzero(cg.xs0())?;
+            self.kb(evex.EOp.Psadbw, 16, x, x, rx(cg.xs0()))?;
+            self.vui(vex_ops.VUnI.Pshufd, false, t, x, 0xee)?;
+            self.vb(vex_ops.VBin.Paddq, false, x, t)?;
+            n = 1;
+        } else if !is_float && op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP && sh.w == 2 {
+            // the sums of adjacent words as doublewords (their low words are the sums)
+            self.ksplat(cg.xs0(), 16, 2, 1)?;
+            self.kb(evex.EOp.Pmaddwd, 16, x, x, rx(cg.xs0()))?;
+            let imms: [u8; 2] = [0xee, 0x55];
+            for idx in 0usize..2 {
+                self.vui(vex_ops.VUnI.Pshufd, false, t, x, imms[idx])?;
+                self.vb(vex_ops.VBin.Paddd, false, x, t)?;
+            }
+            n = 1;
+        }
+        while n > 1 {
+            let h = n / 2;
+            let hb = h * sh.w;
+            // t = the upper half of the remaining lanes
+            match float {
+                Option.Some(p) => {
+                    if fp_bytes(p) == 4 {
+                        if hb == 8 {
+                            cg.ck(self.a.vex_bin(vex_ops.VBin.Movhlps, t, t, x.vrm()))?;
+                        } else {
+                            self.ku(evex.EOp.Movshdup, 16, t, rx(x))?;
+                        }
+                    } else {
+                        cg.ck(self.a.vex_bin(vex_ops.VBin.Unpckhpd, t, x, x.vrm()))?;
+                    }
+                }
+                Option.None => {
+                    if hb == 8 {
+                        self.vui(vex_ops.VUnI.Pshufd, false, t, x, 0xee)?;
+                    } else if hb == 4 {
+                        self.vui(vex_ops.VUnI.Pshufd, false, t, x, 0x55)?;
+                    } else if hb == 2 {
+                        self.vui(vex_ops.VUnI.Pshuflw, false, t, x, 0x55)?;
+                    } else {
+                        self.vmov(false, t, x)?;
+                        self.vsh(vex_ops.VShiftI.Psrlw, false, t, 8)?;
+                    }
+                }
+            }
+            if op == tk.IR_T_VEC_DOT_REDUCE_ADD && h == 1 {
+                match float {
+                    Option.Some(p) => { cg.ck(self.a.sse(inst.SseOp.Add, p, x, asm.XRm.X(t)))?; }
+                    Option.None => { self.kfold(op, sh, 16, x, t, k)?; }
+                }
+            } else {
+                self.kfold(op, sh, 16, x, t, k)?;
+            }
+            n = h;
+        }
+        match sh.int() {
+            Option.None => { return self.bind(rv, cg.R.X(x)); }
+            Option.Some(it) => {
+                let g = self.alloc_g()?;
+                self.vmovd_gx(if sh.w == 8 then asm.Size.Q else asm.Size.D, g, x)?;
+                self.norm(g, it)?;
+                return self.bind_g(rv, g);
+            }
+        }
+    }
+
+    // `((init + v[0]) + v[1]) + ...`: lane by lane out of each 128-bit quarter.
+    fn k_reduce_ordered(&mut self, v: cg.Opnd, init: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.voshape(v)?;
+        let p = self.vprec(sh)?;
+        let x = self.vread(v, sh.size)?;
+        let acc = self.new_x(init, p)?;
+        let per = 16 / sh.w;
+        let quarters = (sh.size + 15) / 16;
+        let vl = evex.EVL.of_size(sh.size);
+        for q in 0..quarters {
+            let mut src = x;
+            if q != 0 {
+                self.ev(evex.Ev.new(evex.EOp.Extractf32x4, vl, x.num(), 0, rx(cg.xs0())).imm(q as% u8))?;
+                src = cg.xs0();
+            }
+            let rem = sh.n - q * per;
+            let limit = if per < rem then per else rem;
+            for j in 0..limit {
+                let mut lane = src;
+                if j > 0 {
+                    if fp_bytes(p) != 4 {
+                        cg.ck(self.a.vex_bin(vex_ops.VBin.Unpckhpd, cg.xs1(), src, src.vrm()))?;
+                    } else if j == 1 {
+                        self.ku(evex.EOp.Movshdup, 16, cg.xs1(), rx(src))?;
+                    } else if j == 2 {
+                        cg.ck(self.a.vex_bin(vex_ops.VBin.Movhlps, cg.xs1(), cg.xs1(), src.vrm()))?;
+                    } else {
+                        cg.ck(self.a.vex_bin_i(vex_ops.VBinI.Shufps, cg.xs1(), src, src.vrm(), 0xff))?;
+                    }
+                    lane = cg.xs1();
+                }
+                cg.ck(self.a.sse(inst.SseOp.Add, p, acc, asm.XRm.X(lane)))?;
+            }
+        }
+        return self.bind(rv, cg.R.X(acc));
+    }
+
+    // ---- halves ----
+
+    fn k_split(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.voshape(a)?;
+        if sh.size < 32 { return self.v_split(a, rt, rv); }
+        self.layout_of(rt)?;
+        let l = &self.cx.layouts;
+        let (ok, _, _, lsh) = lay.of(l, rt);
+        if !ok || lsh != layout.SH_FIELDS || lay.fields(l, rt) != 2 {
+            return Result.Err(cg.bad("split result must be a pair"));
+        }
+        let (ok0, off0, _) = lay.field(l, rt, 0);
+        let (ok1, off1, _) = lay.field(l, rt, 1);
+        if !ok0 || !ok1 { return Result.Err(cg.bad("split result must be a pair")); }
+        let h = sh.size / 2;
+        let x = self.vread(a, sh.size)?;
+        let d = self.def_mem(rv)?;
+        self.vstore(cg.disp(d, off0 as% i64)?, x, h)?;
+        let ext = if sh.size == 64 then evex.EOp.Extracti64x4 else evex.EOp.Extracti32x4;
+        return self.ev(evex.Ev.new(ext, evex.EVL.of_size(sh.size), x.num(), 0, evex.ERm.M(cg.disp(d, off1 as% i64)?)).imm(1));
+    }
+
+    fn k_join(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        if sh.size < 32 { return self.v_join(a, b, rt, rv); }
+        let xb = self.vread(b, sh.size / 2)?;
+        let x = self.vget(a, sh.size / 2)?;
+        let ins = if sh.size == 64 then evex.EOp.Inserti64x4 else evex.EOp.Inserti32x4;
+        self.ev(evex.Ev.new(ins, evex.EVL.of_size(sh.size), x.num(), x.num(), rx(xb)).imm(1))?;
+        return self.vput(rv, x, sh.size);
+    }
+
+    // ---- memory ----
+
+    fn k_load(&mut self, aligned: bool, s: cg.Opnd, i: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        if aligned { self.valigned(i, sh.n)?; }
+        let m = self.vslice(s, i, sh.w)?;
+        let x = self.alloc_x()?;
+        if sh.size < 16 {
+            self.vload(x, m, sh.size)?;
+        } else {
+            // an aligned access: the slice is aligned to the vector and the index to its lanes
+            self.ku(if aligned then evex.EOp.Movdqa64 else evex.EOp.Movdqu64, sh.size, x, evex.ERm.M(m))?;
+        }
+        return self.vput(rv, x, sh.size);
+    }
+
+    fn k_store(&mut self, aligned: bool, s: cg.Opnd, i: cg.Opnd, v: cg.Opnd) -> Result<(), cg.Fault> {
+        let sh = self.voshape(v)?;
+        if aligned { self.valigned(i, sh.n)?; }
+        let m = self.vslice(s, i, sh.w)?;
+        let x = self.vread(v, sh.size)?;
+        if sh.size < 16 { return self.vstore(m, x, sh.size); }
+        return self.ku(if aligned then evex.EOp.Movdqa64St else evex.EOp.Movdqu64St, sh.size, x, evex.ERm.M(m));
+    }
+
+    // Active lanes only: inactive lanes read as zero and their memory is not touched.
+    fn k_load_masked(&mut self, s: cg.Opnd, i: cg.Opnd, m: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let km = self.read_k(m)?;
+        let (base, len) = self.vbase(s)?;
+        let ig = self.read_g(i)?;
+        let bits = self.alloc_g()?;
+        let x = self.alloc_x()?;
+        self.kbits(bits, km, sh.n)?;
+        self.kmasked_check(bits, ig, len)?;
+        let k = self.kwrite_mask(km, sh, bits)?;
+        let mem = asm.Mem.index(base, ig, simd.scale_of(sh.w), 0);
+        let e = evex.Ev.new(simd.by_w(sh.w, KMOVDQU), evex.EVL.of_size(sh.size), x.num(), 0, evex.ERm.M(mem));
+        self.ev(e.mask(kr(k), true))?;
+        return self.vput(rv, x, sh.size);
+    }
+
+    // Active lanes only: the memory of inactive lanes is not touched.
+    fn k_store_masked(&mut self, s: cg.Opnd, i: cg.Opnd, v: cg.Opnd, m: cg.Opnd) -> Result<(), cg.Fault> {
+        let sh = self.voshape(v)?;
+        let km = self.read_k(m)?;
+        let x = self.vread(v, sh.size)?;
+        let (base, len) = self.vbase(s)?;
+        let ig = self.read_g(i)?;
+        let bits = self.alloc_g()?;
+        self.kbits(bits, km, sh.n)?;
+        self.kmasked_check(bits, ig, len)?;
+        let k = self.kwrite_mask(km, sh, bits)?;
+        let mem = asm.Mem.index(base, ig, simd.scale_of(sh.w), 0);
+        let e = evex.Ev.new(simd.by_w(sh.w, KMOVDQU_ST), evex.EVL.of_size(sh.size), x.num(), 0, evex.ERm.M(mem));
+        return self.ev(e.mask(kr(k), false));
+    }
+
+    // ---- dispatch ----
+
+    pub fn karg(&self, op: u16, a: cg.Args, k: u32) -> Result<cg.Opnd, cg.Fault> {
+        if k >= a.n { return Result.Err(kfail_arg(op, k)); }
+        return self.arg(a, k);
+    }
+
+    pub fn kneed_ty(&self, op: u16, ty: u32) -> Result<u32, cg.Fault> {
+        if ty == cg.NONE { return Result.Err(kfail(op, ": missing result type")); }
+        return Result.Ok(ty);
+    }
+
+    pub fn kneed_res(&self, op: u16, res: u32) -> Result<u32, cg.Fault> {
+        if res == cg.NONE { return Result.Err(kfail(op, ": missing result")); }
+        return Result.Ok(res);
+    }
+
+    // The lowering of a vector op in the AVX-512 mode: `a` its operands, `ty` and `res` its
+    // result type and value (`cg.NONE`: none).
+    pub fn kvec_emit(&mut self, op: u16, a: cg.Args, ty: u32, res: u32) -> Result<(), cg.Fault> {
+        if op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED {
+            return self.k_store(op == tk.IR_T_VEC_DOT_STORE_ALIGNED, self.karg(op, a, 0)?, self.karg(op, a, 1)?, self.karg(op, a, 2)?);
+        }
+        if op == tk.IR_T_VEC_DOT_STORE_MASKED {
+            return self.k_store_masked(self.karg(op, a, 0)?, self.karg(op, a, 1)?, self.karg(op, a, 2)?, self.karg(op, a, 3)?);
+        }
+        if op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_SCATTER {
+            return self.kops_emit(op, a, ty, res);
+        }
+        let rv = self.kneed_res(op, res)?;
+        if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE {
+            return self.k_compare(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR {
+            return self.k_reduce(op, self.karg(op, a, 0)?, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED {
+            return self.k_reduce_ordered(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rv);
+        }
+        if op == tk.IR_T_MASK_DOT_TO_BITS { return self.k_to_bits(self.karg(op, a, 0)?, rv); }
+        if op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR {
+            return self.k_mask_bin(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rv);
+        }
+        if op == tk.IR_T_MASK_DOT_NOT { return self.k_mask_not(self.karg(op, a, 0)?, rv); }
+        if op == tk.IR_T_MASK_DOT_REWIDEN { return self.k_rewiden(self.karg(op, a, 0)?, rv); }
+        if op == tk.IR_T_MASK_DOT_ALL || op == tk.IR_T_MASK_DOT_NONE {
+            return self.k_mask_const(op == tk.IR_T_MASK_DOT_ALL, rv);
+        }
+        let rt = self.kneed_ty(op, ty)?;
+        if op == tk.IR_T_VEC_DOT_SPLAT { return self.k_splat(self.karg(op, a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 {
+            return self.k_float_bin(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC {
+            return self.k_float_un(op, self.karg(op, a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_COPYSIGN { return self.k_copysign(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_FMA { return self.k_fma(self.karg(op, a, 0)?, self.karg(op, a, 1)?, self.karg(op, a, 2)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM {
+            return self.k_minmax(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT {
+            return self.k_int_bin(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT {
+            return self.k_sat(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB {
+            return self.k_checked(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_NOT {
+            return self.k_int_un(op, self.karg(op, a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+            return self.k_shift(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_BITCAST { return self.v_copy(self.karg(op, a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_SPLIT { return self.k_split(self.karg(op, a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_JOIN { return self.k_join(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED {
+            return self.k_load(op == tk.IR_T_VEC_DOT_LOAD_ALIGNED, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_LOAD_MASKED {
+            return self.k_load_masked(self.karg(op, a, 0)?, self.karg(op, a, 1)?, self.karg(op, a, 2)?, rt, rv);
+        }
+        if op == tk.IR_T_MASK_DOT_SELECT {
+            return self.k_select(self.karg(op, a, 0)?, self.karg(op, a, 1)?, self.karg(op, a, 2)?, rt, rv);
+        }
+        if op == tk.IR_T_MASK_DOT_TO_VEC { return self.k_to_vec(self.karg(op, a, 0)?, rt, rv); }
+        if op == tk.IR_T_MASK_DOT_FIRST_N { return self.k_first_n(self.karg(op, a, 0)?, rt, rv); }
+        if opfam.is_vec_cast(op) { return self.k_cast(op, self.karg(op, a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI {
+            return self.k_widen(op == tk.IR_T_VEC_DOT_WIDEN_HI, self.karg(op, a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_NARROW_WRAP || op == tk.IR_T_VEC_DOT_NARROW_SAT {
+            return self.k_narrow(op == tk.IR_T_VEC_DOT_NARROW_SAT, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        // no vector form at any tier: lane by lane on the home bytes
+        if op == tk.IR_T_VEC_DOT_DIV_LANES {
+            return self.v_div(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        return self.kops_emit(op, a, ty, res);
     }
 }
