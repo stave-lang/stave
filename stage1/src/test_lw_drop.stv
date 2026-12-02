@@ -614,15 +614,14 @@ test fn scopes_interleaved_exits_rest_loops_write_backs_and_scope_joins() {
     lo.check_asked(&x);
     debug.assert(lo.going(), "all 5 due rows of b_syn were decided");
 
-    // Verify `write_back` dispatches to `vop` (which stubs with `U_SIMD` until SIMD lane lands):
+    // Verify `write_back` emits `vec.store` and `vec.store_masked` through `vop`:
     let wb_slot = lo.new_slot(v4_ty);
     lo.f.push_write_back(wb_slot, v4_ty, h_slot, h_slot, lw.NO, 1);
     lo.write_back(&x, 0);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SIMD, "unmasked write_back loads vector and calls vop");
-    lo.state = lw.S_OK;
+    debug.assert(lo.going() && count_inst(&lo, irt.IR_T_VEC_DOT_STORE, NONE) == 1, "unmasked write_back loads vector and emits vec.store");
     lo.f.wb_mask.as_mut_slice()[0] = h_slot;
     lo.write_back(&x, 0);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SIMD, "masked write_back calls vop");
+    debug.assert(lo.going() && count_inst(&lo, irt.IR_T_VEC_DOT_STORE_MASKED, NONE) == 1, "masked write_back emits vec.store_masked");
 }
 
 // Lowers a single glue job for `t` into a fresh module and returns the canonical printed IR text.

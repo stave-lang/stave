@@ -1,33 +1,786 @@
-// The patterns of lowering (`lw`): the test of a pattern against a place with its bindings
-// (`F_PAT`), the binding of an irrefutable one (`F_BIND`), and the binding point where a
-// pattern that moves takes its value and the parts it ignores are dropped. Not written yet:
-// every fn here answers `stub`.
+// The patterns of lowering (`lw`): testing and binding a pattern against a place (`F_PAT`),
+// binding and committing an irrefutable pattern (`F_BIND`), the binding point (`commit`,
+// `commit_taken`) where a moving pattern drops the parts it ignores in field declaration order
+// and moves its scrutinee's owner, and forming a slice reference over an array pointer
+// (`array_slice`).
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_fn_st;
+import lw_pat_st;
+import mb_core;
+import pat_shape;
+import resolve;
+import tc_facts;
+import ir.generated.ir_text_terminals as irt;
 import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+const K_FIELD_PAT: u8 = node_kinds.KIND_FIELD_PAT;
+const K_LITERAL: u8 = node_kinds.KIND_LITERAL;
+const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
+
+const PK_PAT: u8 = 0;
+const PK_NAME: u8 = 1;
+
+fn push_pat_task(st: &mut lw_pat_st.St, node: u32, kind: u8, mode: u8, skip: bool) {
+    st.tk_node.push(node);
+    st.tk_kind.push(kind);
+    st.tk_mode.push(mode);
+    st.tk_skip.push(skip);
+}
+
 impl lw.Lower {
-    // The frames of this file and of `lw_match`: `F_PAT`, `F_BIND`, the ops 67 to 95, and
-    // `F_MATCH` (`lw_match.match_frame`).
+    // The frames of this file and of `lw_match`: `F_PAT`, `F_BIND`, and `F_MATCH` / `FM_MATCH`.
     pub fn pat_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        if op == lw.F_MATCH {
+        if op == lw.F_MATCH || op == lw_pat_st.FM_MATCH {
             self.match_frame(x, m, top, op);
-        } else {
-            self.stub(lw.U_PAT, "pat_frame");
+            return;
         }
+        if op == lw.F_PAT {
+            let p = self.f_n.as_slice()[top];
+            let mode = self.f_a.as_slice()[top] as% u8;
+            let fail = self.f_b.as_slice()[top];
+            let skip_top = self.f_c.as_slice()[top] != 0;
+            self.pop_frame();
+            if self.values() == 0 {
+                self.internal(x.tree.tok.as_slice()[p as usize], "pattern without scrutinee place");
+                self.pat_ok = false;
+                return;
+            }
+            let e = self.values() - 1;
+            let ok = self.run_pat(x, p, e, mode, fail, skip_top);
+            self.pop_value();
+            self.pat_ok = ok;
+            return;
+        }
+        if op == lw.F_BIND {
+            let p = self.f_n.as_slice()[top];
+            self.pop_frame();
+            if self.values() == 0 {
+                self.internal(x.tree.tok.as_slice()[p as usize], "binding without scrutinee place");
+                return;
+            }
+            let e = self.values() - 1;
+            let ok = self.run_pat(x, p, e, lw.M_MOVE, NONE, false);
+            if ok && self.going() {
+                self.commit(x, p, e);
+            }
+            self.pop_value();
+            return;
+        }
+        self.unsupported(lw.U_FORM, "pat_frame");
+    }
+
+    // Peels reference layers off place `e` in place, updating binding mode `mode`.
+    pub fn peel_place(&mut self, x: &lw.In, e: usize, mode: u8) -> (bool, u8) {
+        let mut md = mode;
+        for _i in 0..1_000_000usize {
+            let ty = self.e_ty.as_slice()[e];
+            if !mb_core.is_ty(ty) || self.tab.tag_of(ty) != types.TK_REF { break; }
+            let mutable = self.tab.a_of(ty) == 1;
+            if !self.derefs(x, e, 1) || !self.going() { return (false, md); }
+            if md == lw.M_MOVE {
+                md = if mutable then lw.M_REF_MUT else lw.M_REF;
+            } else if md == lw.M_REF_MUT && !mutable {
+                md = lw.M_REF;
+            }
+        }
+        return (true, md);
+    }
+
+    // Branches to `fail` when `c` is false and switches to a fresh continuation block; in an
+    // irrefutable context (`fail == NONE`), succeeds directly.
+    fn emit_pat_test(&mut self, c: u64, fail: u32) -> bool {
+        if fail == NONE { return true; }
+        let cont = self.create_block();
+        let none = vec.Vec::<u64>.new();
+        self.cbr(c, cont, none.as_slice(), fail, none.as_slice());
+        self.switch_to(cont);
+        return true;
+    }
+
+    // Evaluates one literal child node `l` of a literal or range pattern to an operand of `t`.
+    fn pat_lit_opnd(&mut self, x: &lw.In, l: u32, t: u32) -> u64 {
+        let a = x.tree.tok.as_slice()[l as usize];
+        let neg = consteval.tk(x.t, a) == terminals.T_MINUS;
+        let tok = if neg then a + 1 else a;
+        let tk = consteval.tk(x.t, tok);
+        if tk == terminals.T_KW_TRUE || tk == terminals.T_KW_FALSE {
+            return self.int(if tk == terminals.T_KW_TRUE then 1u64 else 0u64);
+        }
+        if tk == terminals.T_CHAR_LIT {
+            let q = consteval.quoted_text(x.t, x.set, x.cut, self.it, tok);
+            if q.len() < 2 {
+                self.internal(tok, "malformed char");
+                return lw.NO;
+            }
+            let (cnt, cp) = consteval.unescape(&q[1..q.len() - 1]);
+            if cnt != 1 {
+                self.internal(tok, "malformed char");
+                return lw.NO;
+            }
+            return self.int(cp as u64);
+        }
+        self.literal(x, tok, neg, t);
+        let le = self.values() - 1;
+        let op = self.operand_of(x, le);
+        self.pop_value();
+        return op;
+    }
+
+    // Tests literal or range pattern `p` (`kids`: 1 or 2 `Literal` children) against peeled
+    // place `e`.
+    fn lit_test(&mut self, x: &lw.In, l0: u32, l1: u32, e: usize, fail: u32) -> bool {
+        let t = self.e_ty.as_slice()[e];
+        let v = self.peek(x, e);
+        if v == lw.NO || !self.going() { return false; }
+        let bt = self.t_bool();
+        if l1 != NONE {
+            let sep = x.tree.tok_end.as_slice()[l0 as usize];
+            let inclusive = consteval.tk(x.t, sep) == terminals.T_DOT_DOT_EQ;
+            let lo = self.pat_lit_opnd(x, l0, t);
+            if lo == lw.NO || !self.going() { return false; }
+            let hi = self.pat_lit_opnd(x, l1, t);
+            if hi == lw.NO || !self.going() { return false; }
+            let ca = self.op2(irt.IR_T_KW_GE, bt, v, lo);
+            let cb = self.op2(if inclusive then irt.IR_T_KW_LE else irt.IR_T_KW_LT, bt, v, hi);
+            let c = self.op2(irt.IR_T_KW_AND, bt, ca, cb);
+            return self.emit_pat_test(c, fail);
+        }
+        let k = self.pat_lit_opnd(x, l0, t);
+        if k == lw.NO || !self.going() { return false; }
+        let c = self.op2(irt.IR_T_KW_EQ, bt, v, k);
+        return self.emit_pat_test(c, fail);
+    }
+
+    // Binds local at binding node `b` to place `e` in `mode` (`M_*`).
+    fn bind_pat_name(&mut self, x: &lw.In, b: u32, e: usize, mode: u8) -> bool {
+        let l = self.local_at(b);
+        if l == NONE {
+            self.internal(x.tree.tok.as_slice()[b as usize], "binding without a local");
+            return false;
+        }
+        let li = l as usize;
+        let lt = self.l_ty.as_slice()[li];
+        if mode == lw.M_MOVE
+            && self.e_pn.as_slice()[e] == 0
+            && self.e_root.as_slice()[e] == NONE
+            && !self.l_drop.as_slice()[li]
+            && self.e_base.as_slice()[e] == lw.B_MEM
+            && li < self.f.slot.len()
+            && self.f.slot.as_slice()[li] == self.e_bop.as_slice()[e] {
+            return true;
+        }
+        let v = if mode == lw.M_MOVE then self.take(x, e) else self.addr(x, e, lt);
+        if v == lw.NO || !self.going() { return false; }
+        self.bind(x, l, v);
+        return self.going();
+    }
+
+    // Saves place `e`'s projections into `s_pat.pj_*` and pops `e`, returning `(base, bop, bty,
+    // root, ty, pj_lo, pj_n)` so callers can push N projected child places in reverse order.
+    fn take_place_template(&mut self, e: usize) -> (u8, u64, u32, u32, u32, usize, usize) {
+        let base = self.e_base.as_slice()[e];
+        let bop = self.e_bop.as_slice()[e];
+        let bty = self.e_bty.as_slice()[e];
+        let root = self.e_root.as_slice()[e];
+        let ty = self.e_ty.as_slice()[e];
+        let plo = self.e_plo.as_slice()[e] as usize;
+        let pn = self.e_pn.as_slice()[e] as usize;
+        let dst_lo = self.s_pat.pj_kind.len();
+        for k in plo..plo + pn {
+            self.s_pat.pj_kind.push(self.pj_kind.as_slice()[k]);
+            self.s_pat.pj_a.push(self.pj_a.as_slice()[k]);
+            self.s_pat.pj_b.push(self.pj_b.as_slice()[k]);
+            self.s_pat.pj_op.push(self.pj_op.as_slice()[k]);
+            self.s_pat.pj_ty.push(self.pj_ty.as_slice()[k]);
+            self.s_pat.pj_tok.push(self.pj_tok.as_slice()[k]);
+        }
+        self.pop_value();
+        return (base, bop, bty, root, ty, dst_lo, pn);
+    }
+
+    fn push_from_template(&mut self, base: u8, bop: u64, bty: u32, root: u32, ty: u32, pj_lo: usize, pj_n: usize) -> usize {
+        self.place_value(base, bop, bty, root, ty);
+        let d = self.values() - 1;
+        for k in pj_lo..pj_lo + pj_n {
+            let pk = self.s_pat.pj_kind.as_slice()[k];
+            let pa = self.s_pat.pj_a.as_slice()[k];
+            let pb = self.s_pat.pj_b.as_slice()[k];
+            let pop = self.s_pat.pj_op.as_slice()[k];
+            let pty = self.s_pat.pj_ty.as_slice()[k];
+            let ptok = self.s_pat.pj_tok.as_slice()[k];
+            self.proj(d, pk, pa, pb, pop, pty, ptok);
+        }
+        return d;
+    }
+
+    fn truncate_template(&mut self, pj_lo: usize) {
+        self.s_pat.pj_kind.truncate(pj_lo);
+        self.s_pat.pj_a.truncate(pj_lo);
+        self.s_pat.pj_b.truncate(pj_lo);
+        self.s_pat.pj_op.truncate(pj_lo);
+        self.s_pat.pj_ty.truncate(pj_lo);
+        self.s_pat.pj_tok.truncate(pj_lo);
+    }
+
+    // Tests pattern `p` against place `e_scrut` (leaving `e_scrut` intact) and binds its names,
+    // branching to `fail` (`NONE`: irrefutable) on mismatch. `skip_top`: the top-level
+    // discriminant was already tested by a `switch`.
+    pub fn run_pat(&mut self, x: &lw.In, p: u32, e_scrut: usize, mode: u8, fail: u32, skip_top: bool) -> bool {
+        let tk_base = self.s_pat.tk_node.len();
+        self.dup_value(e_scrut);
+        push_pat_task(&mut self.s_pat, p, PK_PAT, mode, skip_top);
+        let mut ok = true;
+        while self.s_pat.tk_node.len() > tk_base {
+            let ti = self.s_pat.tk_node.len() - 1;
+            let q = self.s_pat.tk_node.as_slice()[ti];
+            let tkind = self.s_pat.tk_kind.as_slice()[ti];
+            let md = self.s_pat.tk_mode.as_slice()[ti];
+            let skip = self.s_pat.tk_skip.as_slice()[ti];
+            self.s_pat.tk_node.truncate(ti);
+            self.s_pat.tk_kind.truncate(ti);
+            self.s_pat.tk_mode.truncate(ti);
+            self.s_pat.tk_skip.truncate(ti);
+            let pe = self.values() - 1;
+            if !ok || !self.going() {
+                self.pop_value();
+                continue;
+            }
+            if tkind == PK_NAME {
+                ok = self.bind_pat_name(x, q, pe, md);
+                self.pop_value();
+                continue;
+            }
+            let qu = q as usize;
+            let a = x.tree.tok.as_slice()[qu];
+            let ak = consteval.tk(x.t, a);
+            if ak == terminals.T_UNDERSCORE {
+                self.pop_value();
+                continue;
+            }
+            if ak == terminals.T_KW_MUT {
+                ok = self.bind_pat_name(x, q, pe, md);
+                self.pop_value();
+                continue;
+            }
+            let ks = x.tree.kids.row(qu);
+            if ks.len() > 0 && consteval.kind(x.tree, self.base + ks[0] as usize) == K_LITERAL {
+                let l0 = (self.base + ks[0] as usize) as% u32;
+                if consteval.tk(x.t, x.tree.tok.as_slice()[l0 as usize]) == terminals.T_STR_LIT {
+                    self.internal(a, "a string literal pattern");
+                    ok = false;
+                    self.pop_value();
+                    continue;
+                }
+                let (pok, _) = self.peel_place(x, pe, md);
+                if !pok {
+                    ok = false;
+                    self.pop_value();
+                    continue;
+                }
+                if !skip {
+                    let l1 = if ks.len() == 2 then (self.base + ks[1] as usize) as% u32 else NONE;
+                    ok = self.lit_test(x, l0, l1, pe, fail);
+                }
+                self.pop_value();
+                continue;
+            }
+            if ak == terminals.T_L_PAREN {
+                let close = x.mate[a as usize];
+                if ks.len() == 1 && consteval.tk(x.t, close - 1) != terminals.T_COMMA {
+                    let inner = (self.base + ks[0] as usize) as% u32;
+                    push_pat_task(&mut self.s_pat, inner, PK_PAT, md, skip);
+                    continue;
+                }
+                let (pok, pm) = self.peel_place(x, pe, md);
+                if !pok {
+                    ok = false;
+                    self.pop_value();
+                    continue;
+                }
+                let dty = self.e_ty.as_slice()[pe];
+                if !mb_core.is_ty(dty) || self.tab.tag_of(dty) != types.TK_TUPLE {
+                    self.internal(a, "tuple pattern type");
+                    ok = false;
+                    self.pop_value();
+                    continue;
+                }
+                let fts_lo = self.s_pat.fts.len();
+                self.s_pat.fts.extend_from_slice(self.tab.x(dty));
+                let nf = self.s_pat.fts.len() - fts_lo;
+                let (tbase, tbop, tbty, troot, tty, pj_lo, pj_n) = self.take_place_template(pe);
+                let mut i = ks.len();
+                while i > 0 {
+                    i = i - 1;
+                    let et = if i < nf then self.s_pat.fts.as_slice()[fts_lo + i] else NONE;
+                    let ce = self.push_from_template(tbase, tbop, tbty, troot, tty, pj_lo, pj_n);
+                    self.proj_field(x, ce, i as% u32, et);
+                    let child = (self.base + ks[i] as usize) as% u32;
+                    push_pat_task(&mut self.s_pat, child, PK_PAT, pm, false);
+                }
+                self.truncate_template(pj_lo);
+                self.s_pat.fts.truncate(fts_lo);
+                continue;
+            }
+            if ak != terminals.T_IDENT {
+                self.internal(a, "pattern");
+                ok = false;
+                self.pop_value();
+                continue;
+            }
+            let (is_name, pe_tok) = pat_shape.name_or_path(x.tree, x.t, qu);
+            if is_name {
+                ok = self.bind_pat_name(x, q, pe, md);
+                self.pop_value();
+                continue;
+            }
+            let u = x.sg.cx.uses.last(self.it, (qu - self.base) as% u32);
+            if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
+                self.internal(a, "unresolved pattern");
+                ok = false;
+                self.pop_value();
+                continue;
+            }
+            let d = x.sg.cx.uses.target.as_slice()[u as usize];
+            let (pok, pm) = self.peel_place(x, pe, md);
+            if !pok {
+                ok = false;
+                self.pop_value();
+                continue;
+            }
+            let dk = x.ds.kind.as_slice()[d as usize];
+            if dk == decls.DK_CONST {
+                if !skip {
+                    let (cst, _, _, _) = consteval.const_value(&x.sg.cx, d);
+                    if cst != consteval.CV_OK {
+                        if cst == consteval.CV_NONE || cst == consteval.CV_UNSUP || cst == consteval.CV_LAYOUT {
+                            self.unsupported(lw.U_CONST_VALUE, "const");
+                        } else if cst == consteval.CV_FAIL {
+                            self.unsupported(lw.U_NOT_CHECKED, "const");
+                        } else {
+                            self.internal(a, "const without a value");
+                        }
+                        ok = false;
+                        self.pop_value();
+                        continue;
+                    }
+                    self.const_use(x, d, a);
+                    let ce = self.values() - 1;
+                    let kv = self.operand_of(x, ce);
+                    self.pop_value();
+                    if kv == lw.NO || !self.going() {
+                        ok = false;
+                        self.pop_value();
+                        continue;
+                    }
+                    let pv = self.peek(x, pe);
+                    if pv == lw.NO || !self.going() {
+                        ok = false;
+                        self.pop_value();
+                        continue;
+                    }
+                    let bt = self.t_bool();
+                    let cond = self.op2(irt.IR_T_KW_EQ, bt, pv, kv);
+                    ok = self.emit_pat_test(cond, fail);
+                }
+                self.pop_value();
+                continue;
+            }
+            if dk != decls.DK_VARIANT && dk != decls.DK_STRUCT {
+                self.internal(a, "pattern");
+                ok = false;
+                self.pop_value();
+                continue;
+            }
+            let is_variant = dk == decls.DK_VARIANT;
+            let vi = if is_variant then x.ds.index.as_slice()[d as usize] else 0u32;
+            let dty = self.e_ty.as_slice()[pe];
+            let adt_parent = if is_variant then x.ds.parent.as_slice()[d as usize] else d;
+            if !mb_core.is_ty(dty) || self.tab.tag_of(dty) != types.TK_ADT || self.tab.a_of(dty) != adt_parent || !self.adt_fields(x, dty) {
+                if self.going() { self.internal(a, "pattern type"); }
+                ok = false;
+                self.pop_value();
+                continue;
+            }
+            if (vi as usize) + 1 >= self.fields_lo.len() {
+                self.internal(a, "pattern type");
+                ok = false;
+                self.pop_value();
+                continue;
+            }
+            let vlo = self.fields_lo.as_slice()[vi as usize] as usize;
+            let vhi = self.fields_lo.as_slice()[vi as usize + 1] as usize;
+            let fts_lo = self.s_pat.fts.len();
+            self.s_pat.fts.extend_from_slice(&self.fields.as_slice()[vlo..vhi]);
+            let nf = vhi - vlo;
+            if is_variant && !skip {
+                let pv = self.peek(x, pe);
+                if pv == lw.NO || !self.going() {
+                    self.s_pat.fts.truncate(fts_lo);
+                    ok = false;
+                    self.pop_value();
+                    continue;
+                }
+                let u32t = self.t_u32();
+                let tag = self.op1(irt.IR_T_ENUM_DOT_TAG, u32t, pv);
+                let want = self.int(vi as u64);
+                let bt = self.t_bool();
+                let cond = self.op2(irt.IR_T_KW_EQ, bt, tag, want);
+                if !self.emit_pat_test(cond, fail) {
+                    self.s_pat.fts.truncate(fts_lo);
+                    ok = false;
+                    self.pop_value();
+                    continue;
+                }
+            }
+            let nx = consteval.tk(x.t, pe_tok + 1);
+            let has_rec = nx == terminals.T_DOT_L_BRACE;
+            let has_paren = nx == terminals.T_L_PAREN;
+            let (tbase, tbop, tbty, troot, tty, pj_lo, pj_n) = self.take_place_template(pe);
+            if has_rec {
+                // Validate field names forward so an unknown field reports in source order,
+                // then push children in reverse so testing and binding run in source order.
+                let mut bad_fp = NONE;
+                for j in 0..ks.len() {
+                    let fp = self.base + ks[j] as usize;
+                    if consteval.kind(x.tree, fp) != K_FIELD_PAT { continue; }
+                    let fi = pat_shape.field_at(x.nm, x.ds, self.tq.mem_k.as_slice(), self.tq.mem_d.as_slice(), d, x.tree.tok.as_slice()[fp]);
+                    if fi == NONE || (fi as usize) >= nf {
+                        bad_fp = x.tree.tok.as_slice()[fp];
+                        break;
+                    }
+                }
+                if bad_fp != NONE {
+                    self.internal(bad_fp, "unknown field");
+                    ok = false;
+                } else {
+                    let mut j = ks.len();
+                    while j > 0 {
+                        j = j - 1;
+                        let fp = self.base + ks[j] as usize;
+                        if consteval.kind(x.tree, fp) != K_FIELD_PAT { continue; }
+                        let fi = pat_shape.field_at(x.nm, x.ds, self.tq.mem_k.as_slice(), self.tq.mem_d.as_slice(), d, x.tree.tok.as_slice()[fp]);
+                        let ft = self.s_pat.fts.as_slice()[fts_lo + fi as usize];
+                        let ce = self.push_from_template(tbase, tbop, tbty, troot, tty, pj_lo, pj_n);
+                        if is_variant {
+                            self.proj_enum(x, ce, vi, fi, ft);
+                        } else {
+                            self.proj_field(x, ce, fi, ft);
+                        }
+                        let sp = consteval.child(x.tree, self.base, fp, K_PATTERN);
+                        if sp != NONE {
+                            push_pat_task(&mut self.s_pat, sp, PK_PAT, pm, false);
+                        } else {
+                            push_pat_task(&mut self.s_pat, fp as% u32, PK_NAME, pm, false);
+                        }
+                    }
+                }
+            } else if has_paren {
+                let mut fi = ks.len();
+                while fi > 0 {
+                    fi = fi - 1;
+                    let ft = if fi < nf then self.s_pat.fts.as_slice()[fts_lo + fi] else NONE;
+                    let ce = self.push_from_template(tbase, tbop, tbty, troot, tty, pj_lo, pj_n);
+                    if is_variant {
+                        self.proj_enum(x, ce, vi, fi as% u32, ft);
+                    } else {
+                        self.proj_field(x, ce, fi as% u32, ft);
+                    }
+                    let child = (self.base + ks[fi] as usize) as% u32;
+                    push_pat_task(&mut self.s_pat, child, PK_PAT, pm, false);
+                }
+            }
+            self.truncate_template(pj_lo);
+            self.s_pat.fts.truncate(fts_lo);
+        }
+        return ok && self.going();
+    }
+
+    // ---------- `commit`, `ignored_parts`, `shape_empty` ----------
+
+    fn def_env_of(&self) -> u32 {
+        if self.decl != NONE && (self.decl as usize) < self.bk.env.len() {
+            let e = self.bk.env.as_slice()[self.decl as usize];
+            if e != NONE { return e; }
+        }
+        return 0;
+    }
+
+    // Verifies the definition's `by_move` invariant against the instance's locals on `p`, and
+    // returns whether pattern `p` moves a part by value on the definition.
+    pub fn pat_moves_def(&mut self, x: &lw.In, p: u32) -> bool {
+        let pu = p as usize;
+        let lo = pu - x.tree.size.as_slice()[pu] as usize;
+        let env = self.def_env_of();
+        let mut any = false;
+        for r in lo..pu + 1 {
+            if x.fx.bm.as_slice()[r] != tc_facts.BM_MOVE { continue; }
+            let (st, mv) = pat_shape.by_move(x.fx, x.loc, &self.bk, env, r);
+            if st != pat_shape.PS_OK {
+                self.unsupported(lw.U_FACT, "kind");
+                return false;
+            }
+            if mv {
+                any = true;
+                continue;
+            }
+            let l = self.local_at(r as% u32);
+            if l == NONE {
+                self.internal(x.tree.tok.as_slice()[r], "a pattern binding without a local");
+                return true;
+            }
+            let lt = self.l_ty.as_slice()[l as usize];
+            if !self.is_copy(x, lt) {
+                if self.going() {
+                    self.internal(x.tree.tok.as_slice()[r], "a binding that is Copy on the definition is not Copy in an instance");
+                }
+                return true;
+            }
+        }
+        return any;
+    }
+
+    fn report_pat_shape_err(&mut self, x: &lw.In, p: u32, st: u8) {
+        let tok = x.tree.tok.as_slice()[p as usize];
+        if st == pat_shape.PS_TYPE || st == pat_shape.PS_KIND {
+            self.unsupported(lw.U_FACT, "kind");
+        } else if st == pat_shape.PS_DROP_IMPL {
+            self.internal(tok, "a pattern takes apart a value whose type has a `Drop` impl");
+        } else if st == pat_shape.PS_DUP_FIELD {
+            self.internal(tok, "a pattern names a field twice");
+        } else if st == pat_shape.PS_MISSING_FIELD {
+            self.internal(tok, "a pattern leaves a field out");
+        } else {
+            self.internal(tok, "a pattern of no known shape");
+        }
+    }
+
+    // Populates `out` with the ignored-part paths of pattern `p` against scrutinee place `e`,
+    // marking every part decided in the drop ledger and returning whether at least one ignored
+    // part has drop glue in this instance.
+    pub fn collect_ignored(&mut self, x: &lw.In, p: u32, e: usize, out: &mut pat_shape.Parts) -> bool {
+        out.clear();
+        let sp_ty = self.e_ty.as_slice()[e];
+        let _ = self.needs_drop(x, sp_ty);
+        if !self.going() { return false; }
+        let _ = self.pat_moves_def(x, p);
+        if !self.going() { return false; }
+        let def_env = self.def_env_of();
+        let st = pat_shape.ignored_parts(out, x.tree, x.t, x.mate, x.nm, &x.sg.cx.uses, x.ds, &self.tab, &self.tq, &self.bk, x.fx, x.loc, self.it, self.base, def_env, 0, p as usize, sp_ty);
+        if st != pat_shape.PS_OK {
+            self.report_pat_shape_err(x, p, st);
+            return false;
+        }
+        let mut any_drop = false;
+        for k in 0..out.len() {
+            self.decided(x, lw_fn_st.PT_BIND, p, lw.OW_PART, k as% u32, NONE, NONE);
+            if !self.going() { return false; }
+            let (lo, hi) = out.range(k);
+            let part_ty = if hi > lo then out.ty.as_slice()[hi - 1] else sp_ty;
+            if self.needs_drop(x, part_ty) { any_drop = true; }
+            if !self.going() { return false; }
+        }
+        return any_drop;
+    }
+
+    // Emits drops for the ignored parts in `parts` that have drop glue in this instance.
+    fn drop_ignored_parts(&mut self, x: &lw.In, p: u32, e: usize, parts: &pat_shape.Parts, any_drop: bool) {
+        if !any_drop || !self.going() { return; }
+        let sp_ty = self.e_ty.as_slice()[e];
+        let mut spilled = false;
+        let mut spill_s = lw.NO;
+        let mut spill_st = NONE;
+        if self.e_base.as_slice()[e] == lw.B_VAL {
+            let v = self.e_bop.as_slice()[e];
+            let t = self.e_bty.as_slice()[e];
+            let (s, st) = self.spill(x, v, t);
+            spilled = true;
+            spill_s = s;
+            spill_st = st;
+        }
+        for k in 0..parts.len() {
+            if !self.going() { return; }
+            let (lo, hi) = parts.range(k);
+            let part_ty = if hi > lo then parts.ty.as_slice()[hi - 1] else sp_ty;
+            if !self.needs_drop(x, part_ty) || !self.going() { continue; }
+            self.dup_value(e);
+            let pe = self.values() - 1;
+            if spilled {
+                self.e_base.as_mut_slice()[pe] = lw.B_MEM;
+                self.e_bop.as_mut_slice()[pe] = spill_s;
+                self.e_bty.as_mut_slice()[pe] = spill_st;
+            }
+            for s in lo..hi {
+                let v = parts.variant.as_slice()[s];
+                let fi = parts.field.as_slice()[s];
+                let ft = parts.ty.as_slice()[s];
+                if v != NONE {
+                    self.proj_enum(x, pe, v, fi, ft);
+                } else {
+                    self.proj_field(x, pe, fi, ft);
+                }
+            }
+            self.scheduled(x, lw_fn_st.PT_BIND, p, lw.OW_PART, k as% u32, NONE, NONE, part_ty);
+            if self.going() { self.drop_place(x, pe); }
+            self.pop_value();
+        }
+    }
+
+    // Whether place `e` is NOT a field or enum-field sub-part of its root owner.
+    fn place_is_whole(&self, e: usize) -> bool {
+        let pn = self.e_pn.as_slice()[e] as usize;
+        if pn == 0 { return true; }
+        let pk = self.pj_kind.as_slice()[self.e_plo.as_slice()[e] as usize];
+        return pk != lw.PJ_FIELD && pk != lw.PJ_ENUM_FIELD;
+    }
+
+    pub fn moved_whole(&mut self, x: &lw.In, e: usize) {
+        let l = self.e_root.as_slice()[e];
+        if l == NONE { return; }
+        let li = l as usize;
+        if li >= self.l_drop.len() || !self.l_drop.as_slice()[li] { return; }
+        if self.place_is_whole(e) {
+            self.mark_moved(x, l);
+        } else {
+            self.internal(NONE, "a pattern takes a part of a value apart");
+        }
+    }
+
+    // Non-recursive port of `shape_empty`: whether a value of type `t` matched by `p` without
+    // binding a part by value holds nothing with drop glue.
+    fn shape_empty(&mut self, x: &lw.In, p: u32, t: u32) -> bool {
+        if !self.needs_drop(x, t) || !self.going() { return true; }
+        let mut st_q = vec.Vec::<u32>.new();
+        let mut st_t = vec.Vec::<u32>.new();
+        let mut step = pat_shape.new_step();
+        st_q.push(p);
+        st_t.push(t);
+        let mut empty = true;
+        while st_q.len() > 0 && self.going() {
+            let top = st_q.len() - 1;
+            let q = st_q.as_slice()[top];
+            let ct = st_t.as_slice()[top];
+            st_q.truncate(top);
+            st_t.truncate(top);
+            if !self.needs_drop(x, ct) || !self.going() { continue; }
+            pat_shape.pat_step(&mut step, x.tree, x.t, x.mate, x.nm, &x.sg.cx.uses, x.ds, &self.tab, &self.tq, self.it, self.base, q as usize, ct, pat_shape.PM_MOVE);
+            if step.shape == pat_shape.SH_BAD {
+                self.report_pat_shape_err(x, q, step.status);
+                return false;
+            }
+            if step.shape != pat_shape.SH_PARTS {
+                empty = false;
+                continue;
+            }
+            if step.mode != pat_shape.PM_MOVE || self.drop_impl(x, step.ty) {
+                empty = false;
+                continue;
+            }
+            let mut fi = step.sub_row.len();
+            while fi > 0 {
+                fi = fi - 1;
+                let ft = step.sub_ty.as_slice()[fi];
+                if step.sub_kind.as_slice()[fi] == pat_shape.SUB_PAT {
+                    st_q.push(step.sub_row.as_slice()[fi]);
+                    st_t.push(ft);
+                } else if self.needs_drop(x, ft) {
+                    empty = false;
+                }
+            }
+        }
+        return empty;
+    }
+
+    pub fn reads_empty(&mut self, x: &lw.In, pats: &[u32], e: usize) -> bool {
+        let root = self.e_root.as_slice()[e];
+        let is_temp = root != NONE && (root as usize) < self.l_temp.len() && self.l_temp.as_slice()[root as usize];
+        let sp_ty = self.e_ty.as_slice()[e];
+        if !is_temp || self.e_pn.as_slice()[e] != 0 || !self.needs_drop(x, sp_ty) || !self.going() {
+            return false;
+        }
+        let mut empty = true;
+        for i in 0..pats.len() {
+            if !self.shape_empty(x, pats[i], sp_ty) { empty = false; }
+            if !self.going() { return false; }
+        }
+        return empty;
     }
 
     // The binding point of pattern p on scrutinee place e: a pattern that binds a part
     // with drop glue by value moves the scrutinee's owner and drops the parts it
     // ignores, in field order.
     pub fn commit(&mut self, x: &lw.In, p: u32, e: usize) {
-        self.stub(lw.U_PAT, "commit");
+        if !self.open() || !self.going() { return; }
+        if self.pat_moves_def(x, p) {
+            if !self.going() { return; }
+            let mut parts = pat_shape.new_parts();
+            let any_drop = self.collect_ignored(x, p, e, &mut parts);
+            if !self.going() { return; }
+            self.drop_ignored_parts(x, p, e, &parts, any_drop);
+            if self.going() { self.moved_whole(x, e); }
+        } else if self.going() && self.reads_empty(x, &[p], e) {
+            if self.going() { self.moved_whole(x, e); }
+        }
+    }
+
+    // `commit` for a guarded or-pattern arm: `taken` is `lw.NO` when no alternative leaves a
+    // droppable part behind, or the guard block's `u32` alternative-index parameter.
+    pub fn commit_taken(&mut self, x: &lw.In, taken: u64, pats: &[u32], e: usize) {
+        if !self.open() || !self.going() || pats.len() == 0 { return; }
+        if taken == lw.NO {
+            let moves = self.pat_moves_def(x, pats[0]);
+            if !self.going() { return; }
+            if moves || self.reads_empty(x, pats, e) {
+                if self.going() { self.moved_whole(x, e); }
+            }
+            return;
+        }
+        let mut blks = vec.Vec::<u32>.with_capacity(pats.len());
+        for _i in 0..pats.len() {
+            blks.push(self.create_block());
+        }
+        let body = self.create_block();
+        for i in 1..blks.len() {
+            self.case_add(0, i as u64, blks.as_slice()[i]);
+        }
+        self.switch(taken, blks.as_slice()[0]);
+        let mut before_v = vec.Vec::<u64>.new();
+        let mut before_s = vec.Vec::<u8>.new();
+        let _ = self.f.save_env(&mut before_v, &mut before_s);
+        let none64 = vec.Vec::<u64>.new();
+        let mut parts = pat_shape.new_parts();
+        for i in 0..pats.len() {
+            if !self.going() { return; }
+            self.f.restore_env(before_v.as_slice(), before_s.as_slice());
+            self.switch_to(blks.as_slice()[i]);
+            let any_drop = self.collect_ignored(x, pats[i], e, &mut parts);
+            if !self.going() { return; }
+            self.drop_ignored_parts(x, pats[i], e, &parts, any_drop);
+            if self.going() { self.moved_whole(x, e); }
+            if self.going() && self.open() {
+                self.br(body, none64.as_slice());
+            }
+        }
+        self.switch_to(body);
     }
 
     // The slice reference to the len elements of type elem behind array pointer a.
     pub fn array_slice(&mut self, x: &lw.In, a: u64, mutable: bool, elem: u32, len: u64) -> u64 {
-        self.stub(lw.U_PAT, "array_slice");
-        return lw.NO;
+        let _ = x;
+        let ep = self.t_ref(mutable, elem);
+        let z = self.int(0);
+        let p = self.op2(irt.IR_T_ADDR_DOT_ELEM, ep, a, z);
+        let sl = self.tab.key(types.TK_SLICE, elem, 0);
+        let st = self.t_ref(mutable, sl);
+        let n = self.int(len);
+        return self.op2(irt.IR_T_SLICE_DOT_MAKE, st, p, n);
     }
 }

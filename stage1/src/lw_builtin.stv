@@ -211,7 +211,7 @@ impl lw.Lower {
             let (ok_pre, pre) = self.soa_prefix(x, cols.as_slice(), k);
             let (ok_lay, size, _) = self.layout(x, ft);
             if !ok_pre || !ok_lay {
-                self.internal(tok, "layout");
+                self.unsupported(lw.U_ERROR, "layout");
                 self.never_value();
                 return;
             }
@@ -301,7 +301,7 @@ impl lw.Lower {
             if name.eq(mem.str_bytes("size_of")) || name.eq(mem.str_bytes("align_of")) {
                 let (ok, sz, al) = self.layout(x, t);
                 if !ok {
-                    self.internal(tok, "layout");
+                    self.unsupported(lw.U_ERROR, "layout");
                     return;
                 }
                 let iv = self.int(if name.eq(mem.str_bytes("align_of")) then al else sz);
@@ -315,7 +315,7 @@ impl lw.Lower {
                 if !self.going() { return; }
                 let (ok, total) = self.soa_prefix(x, cols.as_slice(), cols.len());
                 if !ok {
-                    self.internal(tok, "layout");
+                    self.unsupported(lw.U_ERROR, "layout");
                     return;
                 }
                 let iv = self.int(total);
@@ -330,7 +330,7 @@ impl lw.Lower {
                 if !self.going() { return; }
                 let (ok, _) = self.soa_prefix(x, cols.as_slice(), cols.len());
                 if !ok {
-                    self.internal(tok, "layout");
+                    self.unsupported(lw.U_ERROR, "layout");
                     return;
                 }
                 let us = self.t_usize();

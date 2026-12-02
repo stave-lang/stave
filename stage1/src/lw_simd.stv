@@ -1,50 +1,697 @@
-// The vector code of lowering (`lw`): operators, comparisons, casts, and methods of vector
-// and mask values, each a vector op of the IR with its trap site. Not written yet: every fn
-// here answers `stub`.
+// Vector and mask lowering (`lw`): vector/mask operators, comparisons, casts, built-in
+// methods and type-relative functions, and `s.align_to::<A>()`.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_closure_st;
+import resolve;
+import sigs;
+import ir.generated.ir_text_terminals as irt;
 import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+const VK_UNARY: u8 = 0;
+const VK_BINARY: u8 = 1;
+const VK_STORE: u8 = 2;
+const VK_STORE_MASKED: u8 = 3;
+const VK_LOAD: u8 = 4;
+
+fn vop_traps(v: u16) -> bool {
+    return v == irt.IR_T_VEC_DOT_SHL || v == irt.IR_T_VEC_DOT_SHR || v == irt.IR_T_VEC_DOT_DIV_LANES || v == irt.IR_T_VEC_DOT_DIV_CONST || v == irt.IR_T_VEC_DOT_LOAD_ALIGNED || v == irt.IR_T_VEC_DOT_STORE_ALIGNED || v == irt.IR_T_VEC_DOT_STORE_STREAM || v == irt.IR_T_VEC_DOT_LOAD_MASKED || v == irt.IR_T_VEC_DOT_STORE_MASKED || v == irt.IR_T_VEC_DOT_GATHER || v == irt.IR_T_VEC_DOT_SCATTER;
+}
+
+fn unary_vec_op(name: &[u8]) -> u16 {
+    if name.eq(mem.str_bytes("sqrt")) { return irt.IR_T_VEC_DOT_SQRT; }
+    if name.eq(mem.str_bytes("abs")) { return irt.IR_T_VEC_DOT_ABS; }
+    if name.eq(mem.str_bytes("floor")) { return irt.IR_T_VEC_DOT_FLOOR; }
+    if name.eq(mem.str_bytes("ceil")) { return irt.IR_T_VEC_DOT_CEIL; }
+    if name.eq(mem.str_bytes("round")) { return irt.IR_T_VEC_DOT_ROUND; }
+    if name.eq(mem.str_bytes("trunc")) { return irt.IR_T_VEC_DOT_TRUNC; }
+    if name.eq(mem.str_bytes("abs_wrap")) { return irt.IR_T_VEC_DOT_ABS_WRAP; }
+    if name.eq(mem.str_bytes("popcount")) { return irt.IR_T_VEC_DOT_POPCOUNT; }
+    if name.eq(mem.str_bytes("clz")) { return irt.IR_T_VEC_DOT_CLZ; }
+    if name.eq(mem.str_bytes("scan_add")) { return irt.IR_T_VEC_DOT_SCAN_ADD; }
+    if name.eq(mem.str_bytes("scan_add_wrap")) { return irt.IR_T_VEC_DOT_SCAN_ADD_WRAP; }
+    if name.eq(mem.str_bytes("reduce_add")) { return irt.IR_T_VEC_DOT_REDUCE_ADD; }
+    if name.eq(mem.str_bytes("reduce_add_wrap")) { return irt.IR_T_VEC_DOT_REDUCE_ADD_WRAP; }
+    if name.eq(mem.str_bytes("reduce_min")) { return irt.IR_T_VEC_DOT_REDUCE_MIN; }
+    if name.eq(mem.str_bytes("reduce_max")) { return irt.IR_T_VEC_DOT_REDUCE_MAX; }
+    if name.eq(mem.str_bytes("reduce_and")) { return irt.IR_T_VEC_DOT_REDUCE_AND; }
+    if name.eq(mem.str_bytes("reduce_or")) { return irt.IR_T_VEC_DOT_REDUCE_OR; }
+    if name.eq(mem.str_bytes("split")) { return irt.IR_T_VEC_DOT_SPLIT; }
+    if name.eq(mem.str_bytes("bitcast")) { return irt.IR_T_VEC_DOT_BITCAST; }
+    if name.eq(mem.str_bytes("widen_lo")) { return irt.IR_T_VEC_DOT_WIDEN_LO; }
+    if name.eq(mem.str_bytes("widen_hi")) { return irt.IR_T_VEC_DOT_WIDEN_HI; }
+    return 0xffffu16;
+}
+
+fn binary_vec_op(name: &[u8]) -> u16 {
+    if name.eq(mem.str_bytes("copysign")) { return irt.IR_T_VEC_DOT_COPYSIGN; }
+    if name.eq(mem.str_bytes("min")) { return irt.IR_T_VEC_DOT_MIN; }
+    if name.eq(mem.str_bytes("max")) { return irt.IR_T_VEC_DOT_MAX; }
+    if name.eq(mem.str_bytes("min_num")) { return irt.IR_T_VEC_DOT_MIN_NUM; }
+    if name.eq(mem.str_bytes("max_num")) { return irt.IR_T_VEC_DOT_MAX_NUM; }
+    if name.eq(mem.str_bytes("min_x86")) { return irt.IR_T_VEC_DOT_MIN_X86; }
+    if name.eq(mem.str_bytes("max_x86")) { return irt.IR_T_VEC_DOT_MAX_X86; }
+    if name.eq(mem.str_bytes("andnot")) { return irt.IR_T_VEC_DOT_ANDNOT; }
+    if name.eq(mem.str_bytes("div_lanes")) { return irt.IR_T_VEC_DOT_DIV_LANES; }
+    if name.eq(mem.str_bytes("lookup")) { return irt.IR_T_VEC_DOT_LOOKUP; }
+    if name.eq(mem.str_bytes("narrow_wrap")) { return irt.IR_T_VEC_DOT_NARROW_WRAP; }
+    if name.eq(mem.str_bytes("narrow_sat")) { return irt.IR_T_VEC_DOT_NARROW_SAT; }
+    if name.eq(mem.str_bytes("checked_add")) { return irt.IR_T_VEC_DOT_CHECKED_ADD; }
+    if name.eq(mem.str_bytes("checked_sub")) { return irt.IR_T_VEC_DOT_CHECKED_SUB; }
+    if name.eq(mem.str_bytes("checked_mul")) { return irt.IR_T_VEC_DOT_CHECKED_MUL; }
+    if name.eq(mem.str_bytes("mul_hi")) { return irt.IR_T_VEC_DOT_MUL_HI; }
+    return 0xffffu16;
+}
+
+fn vec_binop_op(o: u16, mask: bool) -> u16 {
+    if mask {
+        if o == irt.IR_T_KW_AND { return irt.IR_T_MASK_DOT_AND; }
+        if o == irt.IR_T_KW_OR { return irt.IR_T_MASK_DOT_OR; }
+        if o == irt.IR_T_KW_XOR { return irt.IR_T_MASK_DOT_XOR; }
+        return 0xffffu16;
+    }
+    if o == irt.IR_T_KW_ADD { return irt.IR_T_VEC_DOT_ADD; }
+    if o == irt.IR_T_KW_SUB { return irt.IR_T_VEC_DOT_SUB; }
+    if o == irt.IR_T_KW_MUL { return irt.IR_T_VEC_DOT_MUL; }
+    if o == irt.IR_T_KW_DIV { return irt.IR_T_VEC_DOT_DIV; }
+    if o == irt.IR_T_ADD_DOT_WRAP { return irt.IR_T_VEC_DOT_ADD_DOT_WRAP; }
+    if o == irt.IR_T_SUB_DOT_WRAP { return irt.IR_T_VEC_DOT_SUB_DOT_WRAP; }
+    if o == irt.IR_T_MUL_DOT_WRAP { return irt.IR_T_VEC_DOT_MUL_DOT_WRAP; }
+    if o == irt.IR_T_ADD_DOT_SAT { return irt.IR_T_VEC_DOT_ADD_DOT_SAT; }
+    if o == irt.IR_T_SUB_DOT_SAT { return irt.IR_T_VEC_DOT_SUB_DOT_SAT; }
+    if o == irt.IR_T_MUL_DOT_SAT { return irt.IR_T_VEC_DOT_MUL_DOT_SAT; }
+    if o == irt.IR_T_KW_SHL { return irt.IR_T_VEC_DOT_SHL; }
+    if o == irt.IR_T_KW_SHR { return irt.IR_T_VEC_DOT_SHR; }
+    if o == irt.IR_T_SHL_DOT_WRAP { return irt.IR_T_VEC_DOT_SHL_DOT_WRAP; }
+    if o == irt.IR_T_KW_AND { return irt.IR_T_VEC_DOT_AND; }
+    if o == irt.IR_T_KW_OR { return irt.IR_T_VEC_DOT_OR; }
+    if o == irt.IR_T_KW_XOR { return irt.IR_T_VEC_DOT_XOR; }
+    return 0xffffu16;
+}
+
+fn copy_u32s(dst: &mut vec.Vec<u32>, src: &[u32]) {
+    dst.clear();
+    dst.extend_from_slice(src);
+}
+
+fn copy_u64s(dst: &mut vec.Vec<u64>, src: &[u64]) {
+    dst.clear();
+    dst.extend_from_slice(src);
+}
+
+fn copy_bools(dst: &mut vec.Vec<bool>, src: &[bool]) {
+    dst.clear();
+    dst.extend_from_slice(src);
+}
+
 impl lw.Lower {
-    // The frames `F_VEC` and `F_VEC_ASSOC`.
+    // Handles `F_VEC`, `F_VEC_ASSOC`, and `FC_VEC_CALL`.
     pub fn simd_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        self.stub(lw.U_SIMD, "simd_frame");
+        let _ = m;
+        if op == lw.F_VEC {
+            self.run_vec_method(x, top);
+        } else if op == lw.F_VEC_ASSOC {
+            self.run_vec_assoc(x, top);
+        } else if op == lw_closure_st.FC_VEC_CALL {
+            self.run_vec_call(x, top);
+        } else {
+            self.unsupported(lw.U_FORM, "simd");
+        }
     }
 
     // Emits vector op v (a terminal of the IR text grammar) with result type t (NONE:
     // none); a trapping op gets the site of token tok. Its result.
     pub fn vop(&mut self, x: &lw.In, tok: u32, v: u16, t: u32, args: &[u64]) -> u64 {
-        self.stub(lw.U_SIMD, "vop");
-        return lw.NO;
+        if vop_traps(v) { return self.trapping(x, tok, v, t, args); }
+        return self.inst(v, NONE, t, args);
     }
 
     // The binary operator instruction op on vectors a and b of type t.
     pub fn vec_binop(&mut self, x: &lw.In, tok: u32, op: u16, a: u64, b: u64, t: u32) -> u64 {
-        self.stub(lw.U_SIMD, "vec_binop");
-        return lw.NO;
+        let mask = self.tab.tag_of(t) == types.TK_MASK;
+        let v = vec_binop_op(op, mask);
+        if v == 0xffffu16 {
+            self.internal(tok, "vector operator");
+            return lw.NO;
+        }
+        return self.vop(x, tok, v, t, &[a, b]);
     }
 
     // The unary operator instruction op on vector v of type t. Pushes 1 value.
     pub fn vec_unop(&mut self, x: &lw.In, tok: u32, op: u16, v: u64, t: u32) {
-        self.stub(lw.U_SIMD, "vec_unop");
+        let vo: u16 = if op == irt.IR_T_KW_NEG then irt.IR_T_VEC_DOT_NEG else if self.tab.tag_of(t) == types.TK_MASK then irt.IR_T_MASK_DOT_NOT else irt.IR_T_VEC_DOT_NOT;
+        let r = self.vop(x, tok, vo, t, &[v]);
+        if r == lw.NO { self.never_value(); } else { self.value(r, t); }
     }
 
     // The comparison op of vectors a and b of type ot, giving mask type rt. Pushes 1
     // value.
     pub fn vec_compare(&mut self, x: &lw.In, tok: u32, op: u16, a: u64, b: u64, ot: u32, rt: u32) {
-        self.stub(lw.U_SIMD, "vec_compare");
+        if self.tab.tag_of(ot) == types.TK_MASK {
+            let xr = self.vop(x, tok, irt.IR_T_MASK_DOT_XOR, rt, &[a, b]);
+            if xr == lw.NO {
+                self.never_value();
+                return;
+            }
+            if op == irt.IR_T_KW_NE {
+                self.value(xr, rt);
+                return;
+            }
+            let nr = self.vop(x, tok, irt.IR_T_MASK_DOT_NOT, rt, &[xr]);
+            if nr == lw.NO { self.never_value(); } else { self.value(nr, rt); }
+            return;
+        }
+        let vo: u16 = if op == irt.IR_T_KW_EQ then irt.IR_T_VEC_DOT_EQ else if op == irt.IR_T_KW_NE then irt.IR_T_VEC_DOT_NE else if op == irt.IR_T_KW_LT then irt.IR_T_VEC_DOT_LT else if op == irt.IR_T_KW_LE then irt.IR_T_VEC_DOT_LE else if op == irt.IR_T_KW_GT then irt.IR_T_VEC_DOT_GT else irt.IR_T_VEC_DOT_GE;
+        let r = self.vop(x, tok, vo, rt, &[a, b]);
+        if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
     }
 
     // The cast of kind (a token kind of the `as` family) of vector v to type rt.
     pub fn vec_cast(&mut self, x: &lw.In, tok: u32, kind: u8, v: u64, rt: u32) -> u64 {
-        self.stub(lw.U_SIMD, "vec_cast");
-        return lw.NO;
+        let vo: u16 = if kind == terminals.T_AS_PERCENT then irt.IR_T_VEC_DOT_CAST_DOT_WRAP else if kind == terminals.T_AS_PIPE then irt.IR_T_VEC_DOT_CAST_DOT_SAT else if kind == terminals.T_AS_TILDE then irt.IR_T_VEC_DOT_CAST_DOT_ROUND else if kind == terminals.T_AS_QUESTION then irt.IR_T_VEC_DOT_CAST_DOT_TRY else irt.IR_T_VEC_DOT_CAST;
+        return self.vop(x, tok, vo, rt, &[v]);
     }
 
     // `s.align_to::<A>()` for slice reference s of type st, result type rt. Pushes 1
     // value.
     pub fn align_to(&mut self, x: &lw.In, rt: u32, s: u64, st: u32, tok: u32) {
-        self.stub(lw.U_SIMD, "align_to");
+        if rt == NONE || rt == types.ERR || (rt as usize) >= self.tab.len() || self.tab.tag_of(rt) != types.TK_ADT {
+            self.internal(tok, "align_to result");
+            self.never_value();
+            return;
+        }
+        let xs = self.tab.x(rt);
+        if xs.len() < 3 || xs[0] != types.GA_TYPE {
+            self.internal(tok, "align_to result");
+            self.never_value();
+            return;
+        }
+        let at = xs[1];
+        let (inner, _, _) = self.pointee(at);
+        if inner == NONE || self.tab.tag_of(inner) != types.TK_SLICE {
+            self.internal(tok, "align_to result");
+            self.never_value();
+            return;
+        }
+        let elem = self.tab.a_of(inner);
+        let aln = self.tab.b_of(inner);
+        let us = self.t_usize();
+        let bt = self.t_bool();
+        let ep = self.t_ref(false, elem);
+        let p = self.op1(irt.IR_T_SLICE_DOT_PTR, ep, s);
+        let addr = self.op1(irt.IR_T_KW_CAST, us, p);
+        let mut c = lw.NO;
+        if aln <= 1 {
+            c = self.int(1);
+        } else {
+            let a = self.int(aln as u64);
+            let r = self.trapping(x, tok, irt.IR_T_KW_REM, us, &[addr, a]);
+            if r == lw.NO {
+                self.never_value();
+                return;
+            }
+            let z = self.int(0);
+            c = self.op2(irt.IR_T_KW_EQ, bt, r, z);
+        }
+        let s2 = self.convert_ptr(s, st, at);
+        let some_tag = self.int(x.kn.opt_some as u64);
+        let none_tag = self.int(x.kn.opt_none as u64);
+        let yes = self.opn(irt.IR_T_ENUM_DOT_MAKE, rt, &[some_tag, s2]);
+        let no = self.opn(irt.IR_T_ENUM_DOT_MAKE, rt, &[none_tag]);
+        let res = self.opn(irt.IR_T_KW_SELECT, rt, &[c, yes, no]);
+        self.value(res, rt);
+    }
+
+    fn slice_ref(&mut self, mutable: bool, elem: u32) -> u32 {
+        let s = self.tab.key(types.TK_SLICE, elem, 0);
+        return self.t_ref(mutable, s);
+    }
+
+    fn vec_bounds(&mut self, x: &lw.In, tok: u32, s: u64, i: u64, lanes: u32) {
+        let us = self.t_usize();
+        let n = self.op1(irt.IR_T_SLICE_DOT_LEN, us, s);
+        let k = self.int((lanes - 1) as u64);
+        let lim = self.op2(irt.IR_T_SUB_DOT_SAT, us, n, k);
+        let _ = self.trapping(x, tok, irt.IR_T_CHECK_DOT_BOUNDS, NONE, &[i, lim]);
+    }
+
+    fn run_vec_method(&mut self, x: &lw.In, top: usize) {
+        let tok = self.f_n.as_slice()[top];
+        let rt = self.f_a.as_slice()[top];
+        let args_node = self.f_b.as_slice()[top];
+        let e = self.values() - 1;
+        let t = self.e_ty.as_slice()[e];
+        let recv = self.read(x, e);
+        self.pop_value();
+        self.pop_frame();
+        if recv == lw.NO || !self.going() {
+            self.never_value();
+            return;
+        }
+        let name = consteval.tok_text(x.t, x.set, x.cut, self.it, tok, false);
+        if self.tab.tag_of(t) == types.TK_MASK {
+            if name.eq(mem.str_bytes("select")) {
+                self.sig.clear();
+                self.sig.push(rt);
+                self.sig.push(rt);
+                self.launch_vec_call(tok, rt, irt.IR_T_MASK_DOT_SELECT, VK_UNARY, 0, recv, true, args_node, 2);
+                return;
+            }
+            let mut mop = 0xffffu16;
+            if name.eq(mem.str_bytes("to_bits")) {
+                mop = irt.IR_T_MASK_DOT_TO_BITS;
+            } else if name.eq(mem.str_bytes("to_vec")) {
+                mop = irt.IR_T_MASK_DOT_TO_VEC;
+            } else if name.eq(mem.str_bytes("rewiden")) {
+                mop = irt.IR_T_MASK_DOT_REWIDEN;
+            }
+            if mop == 0xffffu16 {
+                self.unsupported(lw.U_VECTOR, "vector");
+                self.never_value();
+                return;
+            }
+            let r = self.vop(x, tok, mop, rt, &[recv]);
+            if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+            return;
+        }
+        if self.tab.tag_of(t) != types.TK_VECTOR {
+            self.internal(tok, "receiver type");
+            self.never_value();
+            return;
+        }
+        let lane = self.tab.a_of(t);
+        let lanes = self.tab.b_of(t);
+        let uop = unary_vec_op(name);
+        if uop != 0xffffu16 {
+            let r = self.vop(x, tok, uop, rt, &[recv]);
+            if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+            return;
+        }
+        let bop = binary_vec_op(name);
+        if bop != 0xffffu16 {
+            self.sig.clear();
+            self.sig.push(t);
+            self.launch_vec_call(tok, rt, bop, VK_UNARY, 0, recv, true, args_node, 1);
+            return;
+        }
+        if name.eq(mem.str_bytes("fma")) {
+            self.sig.clear();
+            self.sig.push(t);
+            self.sig.push(t);
+            self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_FMA, VK_UNARY, 0, recv, true, args_node, 2);
+            return;
+        }
+        if name.eq(mem.str_bytes("reduce_add_ordered")) {
+            self.sig.clear();
+            self.sig.push(lane);
+            self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_REDUCE_ADD_ORDERED, VK_UNARY, 0, recv, true, args_node, 1);
+            return;
+        }
+        if name.eq(mem.str_bytes("compress")) || name.eq(mem.str_bytes("expand")) {
+            let cop = if name.eq(mem.str_bytes("compress")) then irt.IR_T_VEC_DOT_COMPRESS else irt.IR_T_VEC_DOT_EXPAND;
+            self.sig.clear();
+            self.sig.push(NONE);
+            self.launch_vec_call(tok, rt, cop, VK_UNARY, 0, recv, true, args_node, 1);
+            return;
+        }
+        if name.eq(mem.str_bytes("div_const")) {
+            let (ok, kval) = self.eval_div_const(x, tok, lane, args_node);
+            if !ok {
+                if self.going() { self.never_value(); }
+                return;
+            }
+            let r = self.vop(x, tok, irt.IR_T_VEC_DOT_DIV_CONST, rt, &[recv, kval]);
+            if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+            return;
+        }
+        if name.eq(mem.str_bytes("permute")) {
+            let mut ops = vec.Vec::<u64>.with_capacity(1 + lanes as usize);
+            ops.push(recv);
+            if !self.collect_permute(x, tok, lanes, &mut ops) {
+                self.never_value();
+                return;
+            }
+            let r = self.vop(x, tok, irt.IR_T_VEC_DOT_PERMUTE, rt, ops.as_slice());
+            if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+            return;
+        }
+        let is_store = name.eq(mem.str_bytes("store"));
+        let is_aligned = name.eq(mem.str_bytes("store_aligned"));
+        let is_stream = name.eq(mem.str_bytes("store_stream"));
+        let is_masked = name.eq(mem.str_bytes("store_masked"));
+        if is_store || is_aligned || is_stream || is_masked {
+            let sr = if is_store || is_masked then self.slice_ref(true, lane) else NONE;
+            let us = self.t_usize();
+            self.sig.clear();
+            self.sig.push(sr);
+            self.sig.push(us);
+            if is_masked {
+                self.sig.push(NONE);
+                self.launch_vec_call(tok, NONE, irt.IR_T_VEC_DOT_STORE_MASKED, VK_STORE_MASKED, lanes, recv, true, args_node, 3);
+                return;
+            }
+            let sop = if is_store then irt.IR_T_VEC_DOT_STORE else if is_stream then irt.IR_T_VEC_DOT_STORE_STREAM else irt.IR_T_VEC_DOT_STORE_ALIGNED;
+            self.launch_vec_call(tok, NONE, sop, VK_STORE, lanes, recv, true, args_node, 2);
+            return;
+        }
+        if name.eq(mem.str_bytes("scatter")) {
+            let sr = self.slice_ref(true, lane);
+            self.sig.clear();
+            self.sig.push(sr);
+            self.sig.push(NONE);
+            self.launch_vec_call(tok, NONE, irt.IR_T_VEC_DOT_SCATTER, VK_STORE_MASKED, lanes, recv, true, args_node, 2);
+            return;
+        }
+        self.unsupported(lw.U_VECTOR, "vector");
+        self.never_value();
+    }
+
+    fn run_vec_assoc(&mut self, x: &lw.In, top: usize) {
+        let tok = self.f_n.as_slice()[top];
+        let rt = self.f_a.as_slice()[top];
+        let args_node = self.f_b.as_slice()[top];
+        let t = self.f_c.as_slice()[top];
+        self.pop_frame();
+        let name = consteval.tok_text(x.t, x.set, x.cut, self.it, tok, false);
+        if t == NONE || t == types.ERR || (t as usize) >= self.tab.len() {
+            self.internal(tok, "vector type");
+            self.never_value();
+            return;
+        }
+        if self.tab.tag_of(t) == types.TK_MASK {
+            if name.eq(mem.str_bytes("first_n")) {
+                let us = self.t_usize();
+                self.sig.clear();
+                self.sig.push(us);
+                self.launch_vec_call(tok, rt, irt.IR_T_MASK_DOT_FIRST_N, VK_UNARY, 0, lw.NO, false, args_node, 1);
+                return;
+            }
+            if name.eq(mem.str_bytes("all")) || name.eq(mem.str_bytes("none")) {
+                let empty = vec.Vec::<u64>.new();
+                let op = if name.eq(mem.str_bytes("all")) then irt.IR_T_MASK_DOT_ALL else irt.IR_T_MASK_DOT_NONE;
+                let r = self.vop(x, tok, op, rt, empty.as_slice());
+                if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+                return;
+            }
+            self.unsupported(lw.U_VECTOR, "vector");
+            self.never_value();
+            return;
+        }
+        if self.tab.tag_of(t) != types.TK_VECTOR {
+            self.internal(tok, "vector type");
+            self.never_value();
+            return;
+        }
+        let lane = self.tab.a_of(t);
+        let lanes = self.tab.b_of(t);
+        let us = self.t_usize();
+        if name.eq(mem.str_bytes("splat")) {
+            self.sig.clear();
+            self.sig.push(lane);
+            self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_SPLAT, VK_UNARY, 0, lw.NO, false, args_node, 1);
+            return;
+        }
+        if name.eq(mem.str_bytes("join")) {
+            self.sig.clear();
+            self.sig.push(NONE);
+            self.sig.push(NONE);
+            self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_JOIN, VK_UNARY, 0, lw.NO, false, args_node, 2);
+            return;
+        }
+        let is_load = name.eq(mem.str_bytes("load"));
+        let is_aligned = name.eq(mem.str_bytes("load_aligned"));
+        let is_masked = name.eq(mem.str_bytes("load_masked"));
+        if is_load || is_aligned || is_masked {
+            let sr = if is_aligned then NONE else self.slice_ref(false, lane);
+            self.sig.clear();
+            self.sig.push(sr);
+            self.sig.push(us);
+            if is_masked {
+                self.sig.push(NONE);
+                self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_LOAD_MASKED, VK_BINARY, lanes, lw.NO, false, args_node, 3);
+                return;
+            }
+            let lop = if is_load then irt.IR_T_VEC_DOT_LOAD else irt.IR_T_VEC_DOT_LOAD_ALIGNED;
+            self.launch_vec_call(tok, rt, lop, VK_LOAD, lanes, lw.NO, false, args_node, 2);
+            return;
+        }
+        if name.eq(mem.str_bytes("gather")) {
+            let sr = self.slice_ref(false, lane);
+            self.sig.clear();
+            self.sig.push(sr);
+            self.sig.push(NONE);
+            self.launch_vec_call(tok, rt, irt.IR_T_VEC_DOT_GATHER, VK_BINARY, lanes, lw.NO, false, args_node, 2);
+            return;
+        }
+        self.unsupported(lw.U_VECTOR, "vector");
+        self.never_value();
+    }
+
+    fn launch_vec_call(&mut self, tok: u32, rt: u32, vop_code: u16, kind: u8, lanes: u32, recv: u64, has_recv: bool, args_node: u32, min_args: u32) {
+        let wo = self.s_closure.words.len() as% u32;
+        let oo = self.s_closure.opnds.len() as% u32;
+        self.s_closure.words.push(tok);
+        self.s_closure.words.push(rt);
+        self.s_closure.words.push((vop_code as u32) | ((kind as u32) << 16) | ((if has_recv then 1u32 else 0u32) << 24));
+        self.s_closure.words.push(lanes);
+        self.s_closure.words.push(min_args);
+        self.s_closure.opnds.push(recv);
+        self.frame3(lw_closure_st.FC_VEC_CALL, tok, wo, oo, 0);
+        self.push_args(args_node);
+    }
+
+    fn run_vec_call(&mut self, x: &lw.In, top: usize) {
+        let wo = self.f_a.as_slice()[top] as usize;
+        let oo = self.f_b.as_slice()[top] as usize;
+        let tok = self.s_closure.words.as_slice()[wo];
+        let rt = self.s_closure.words.as_slice()[wo + 1];
+        let packed = self.s_closure.words.as_slice()[wo + 2];
+        let lanes = self.s_closure.words.as_slice()[wo + 3];
+        let min_args = self.s_closure.words.as_slice()[wo + 4] as usize;
+        let vop_code = (packed & 0xffffu32) as% u16;
+        let kind = ((packed >> 16) & 0xffu32) as% u8;
+        let has_recv = (packed >> 24) != 0;
+        let recv = self.s_closure.opnds.as_slice()[oo];
+        self.s_closure.words.truncate(wo);
+        self.s_closure.opnds.truncate(oo);
+        if !self.left(top, 0) {
+            self.pop_frame();
+            return;
+        }
+        let n_ops = self.pushed_ops(top);
+        let mut args = vec.Vec::<u64>.new();
+        self.ops_out(n_ops, &mut args);
+        self.pop_frame();
+        if args.len() < min_args {
+            self.internal(tok, "vector call arguments");
+            self.never_value();
+            return;
+        }
+        if kind == VK_LOAD {
+            self.vec_bounds(x, tok, args.as_slice()[0], args.as_slice()[1], lanes);
+            let r = self.vop(x, tok, vop_code, rt, &[args.as_slice()[0], args.as_slice()[1]]);
+            if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+            return;
+        }
+        if kind == VK_STORE {
+            self.vec_bounds(x, tok, args.as_slice()[0], args.as_slice()[1], lanes);
+            let _ = self.vop(x, tok, vop_code, NONE, &[args.as_slice()[0], args.as_slice()[1], recv]);
+            self.unit_value();
+            return;
+        }
+        if kind == VK_STORE_MASKED {
+            let mut ops = vec.Vec::<u64>.with_capacity(args.len() + 1);
+            ops.push(args.as_slice()[0]);
+            ops.push(args.as_slice()[1]);
+            ops.push(recv);
+            for i in 2..args.len() {
+                ops.push(args.as_slice()[i]);
+            }
+            let _ = self.vop(x, tok, vop_code, NONE, ops.as_slice());
+            self.unit_value();
+            return;
+        }
+        let mut ops = vec.Vec::<u64>.with_capacity(args.len() + 1);
+        if has_recv { ops.push(recv); }
+        ops.extend_from_slice(args.as_slice());
+        let r = self.vop(x, tok, vop_code, rt, ops.as_slice());
+        if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+    }
+
+    fn collect_permute(&mut self, x: &lw.In, seg: u32, lanes: u32, ops: &mut vec.Vec<u64>) -> bool {
+        let cur = self.f.cur;
+        if cur == NONE {
+            self.internal(seg, "permute lane indices");
+            return false;
+        }
+        let ks = x.tree.kids.row(cur as usize);
+        let mut ga = NONE;
+        for j in 0..ks.len() {
+            let c = self.base + ks[j] as usize;
+            if x.tree.kind.as_slice()[c] == node_kinds.KIND_GENERIC_ARGS && x.tree.tok.as_slice()[c] == seg + 2 {
+                ga = c as% u32;
+                break;
+            }
+        }
+        if ga == NONE || x.tree.kids.row(ga as usize).len() != 1 {
+            self.internal(seg, "permute lane indices");
+            return false;
+        }
+        let arr = self.base + x.tree.kids.row(ga as usize)[0] as usize;
+        let a = x.tree.tok.as_slice()[arr];
+        if consteval.tk(x.t, a) != terminals.T_L_BRACKET {
+            self.internal(seg, "permute lane indices");
+            return false;
+        }
+        let close = x.mate[a as usize];
+        if close == NONE {
+            self.internal(seg, "permute lane indices");
+            return false;
+        }
+        let mut cnt: u32 = 0;
+        for tok in a + 1..close {
+            let tk = consteval.tk(x.t, tok);
+            if tk == terminals.T_COMMA { continue; }
+            if tk != terminals.T_INT_LIT {
+                self.internal(seg, "permute lane index");
+                return false;
+            }
+            let txt = consteval.tok_text(x.t, x.set, x.cut, self.it, tok, false);
+            let (v, big, _) = consteval.parse_int(txt);
+            if big || v >= lanes as u64 {
+                self.internal(seg, "permute lane index");
+                return false;
+            }
+            ops.push(self.int(v));
+            cnt = cnt + 1;
+        }
+        if cnt != lanes {
+            self.internal(seg, "permute lane count");
+            return false;
+        }
+        return true;
+    }
+
+    fn sync_simd_ev(&mut self, x: &lw.In) {
+        let src = &x.sg.cx;
+        let ev = &mut self.s_core.ev;
+        if self.s_core.ev_ready && ev.parent.len() == src.parent.len() && ev.ty.len() == src.ty.len() && ev.uses.key.len() == src.uses.key.len() && ev.consts.pmag.len() == src.consts.pmag.len() { return; }
+        self.s_core.ev_ready = true;
+        copy_u64s(&mut ev.uses.key, src.uses.key.as_slice());
+        copy_u32s(&mut ev.uses.off, src.uses.off.as_slice());
+        ev.uses.tag.clear();
+        ev.uses.tag.extend_from_slice(src.uses.tag.as_slice());
+        copy_u32s(&mut ev.uses.target, src.uses.target.as_slice());
+        copy_u64s(&mut ev.uses.unres, src.uses.unres.as_slice());
+        copy_u64s(&mut ev.uses.lost, src.uses.lost.as_slice());
+        copy_u32s(&mut ev.parent, src.parent.as_slice());
+        copy_u32s(&mut ev.gens.lo, src.gens.lo.as_slice());
+        copy_u32s(&mut ev.gens.name, src.gens.name.as_slice());
+        copy_u32s(&mut ev.gens.node, src.gens.node.as_slice());
+        copy_bools(&mut ev.gens.is_const, src.gens.is_const.as_slice());
+        copy_u32s(&mut ev.gens.cty, src.gens.cty.as_slice());
+        copy_bools(&mut ev.gens.is_view, src.gens.is_view.as_slice());
+        ev.consts.state.clear();
+        ev.consts.state.extend_from_slice(src.consts.state.as_slice());
+        copy_u32s(&mut ev.consts.ty, src.consts.ty.as_slice());
+        copy_bools(&mut ev.consts.neg, src.consts.neg.as_slice());
+        copy_u64s(&mut ev.consts.mag, src.consts.mag.as_slice());
+        copy_u32s(&mut ev.consts.alo, src.consts.alo.as_slice());
+        copy_u32s(&mut ev.consts.an, src.consts.an.as_slice());
+        copy_bools(&mut ev.consts.arep, src.consts.arep.as_slice());
+        copy_bools(&mut ev.consts.pneg, src.consts.pneg.as_slice());
+        copy_u64s(&mut ev.consts.pmag, src.consts.pmag.as_slice());
+        ev.consts.at_lo = NONE;
+        ev.consts.at_n = 0;
+        ev.consts.at_rep = false;
+        copy_u32s(&mut ev.ty, src.ty.as_slice());
+        copy_bools(&mut ev.ready, src.ready.as_slice());
+        copy_u32s(&mut ev.lay.row, src.lay.row.as_slice());
+        ev.lay.st.clear();
+        ev.lay.st.extend_from_slice(src.lay.st.as_slice());
+        copy_u64s(&mut ev.lay.size, src.lay.size.as_slice());
+        copy_u64s(&mut ev.lay.aln, src.lay.aln.as_slice());
+        copy_u32s(&mut ev.lay.it, src.lay.it.as_slice());
+        ev.lay.sc.clear();
+        ev.lay.sc.extend_from_slice(src.lay.sc.as_slice());
+        copy_bools(&mut ev.lay.met, src.lay.met.as_slice());
+        copy_u64s(&mut ev.leaf_memo, src.leaf_memo.as_slice());
+        copy_u32s(&mut ev.sf_lo, src.sf_lo.as_slice());
+        copy_u32s(&mut ev.sf_n, src.sf_n.as_slice());
+        copy_u32s(&mut ev.sf_pool, src.sf_pool.as_slice());
+        copy_u32s(&mut ev.fpos, src.fpos.as_slice());
+    }
+
+    fn eval_div_const(&mut self, x: &lw.In, seg: u32, lane: u32, args_node: u32) -> (bool, u64) {
+        if args_node == NONE || x.tree.kids.row(args_node as usize).len() < 1 {
+            self.internal(seg, "div_const divisor");
+            return (false, lw.NO);
+        }
+        let arg = self.base + x.tree.kids.row(args_node as usize)[0] as usize;
+        // Handle bare const generic parameter before falling back to consteval.eval.
+        if x.tree.kind.as_slice()[arg] == node_kinds.KIND_PRIMARY && consteval.tk(x.t, x.tree.tok.as_slice()[arg]) == terminals.T_IDENT && x.tree.tok_end.as_slice()[arg] == x.tree.tok.as_slice()[arg] + 1 {
+            let (ulo, uhi) = x.sg.cx.uses.range(self.it, (arg - self.base) as% u32);
+            if ulo < uhi && x.sg.cx.uses.tag.as_slice()[ulo] == resolve.TAG_LOCAL {
+                let gp = self.base + x.sg.cx.uses.target.as_slice()[ulo] as usize;
+                if x.tree.kind.as_slice()[gp] == node_kinds.KIND_GENERIC_PARAM && consteval.tk(x.t, x.tree.tok.as_slice()[gp]) == terminals.T_KW_CONST {
+                    let sc = if self.decl != NONE then sigs.scope_of(&x.sg.cx, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
+                    let (idx, _, _) = consteval.generic_index(&x.sg.cx, x.tree, x.t, x.ds, self.it, gp, sc);
+                    if idx != NONE && (3 * idx as usize + 2) < self.args.len() {
+                        let lo = 3 * idx as usize;
+                        if self.args.as_slice()[lo] == types.GA_VALUE {
+                            let v = ((self.args.as_slice()[lo + 1] as u64) << 32) | (self.args.as_slice()[lo + 2] as u64);
+                            return (true, self.int_wide(0, v));
+                        }
+                    }
+                    self.unsupported(lw.U_CONST_VALUE, "div_const");
+                    return (false, lw.NO);
+                }
+            }
+        }
+        self.sync_simd_ev(x);
+        let sc = if self.decl != NONE then sigs.scope_of(&self.s_core.ev, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
+        let lay0 = self.s_core.ev.lay.len();
+        let pm0 = self.s_core.ev.consts.pmag.len();
+        self.s_core.ev.sc = sc;
+        self.s_core.ev.skip = consteval.CV_NONE;
+        self.s_core.ev.hits = 0;
+        self.s_core.ev.rep.truncate(0);
+        mem.swap(&mut self.tab, &mut self.s_core.ev.tab);
+        let (st, _, neg, mag) = consteval.eval(&mut self.s_core.ev, x.tree, x.t, x.nm, x.set, x.cut, x.ds, self.it, arg, lane);
+        mem.swap(&mut self.tab, &mut self.s_core.ev.tab);
+        if self.s_core.ev.lay.len() > lay0 {
+            self.s_core.ev.lay.row.truncate(lay0);
+            self.s_core.ev.lay.st.truncate(lay0);
+            self.s_core.ev.lay.size.truncate(lay0);
+            self.s_core.ev.lay.aln.truncate(lay0);
+            self.s_core.ev.lay.it.truncate(lay0);
+            self.s_core.ev.lay.sc.truncate(lay0);
+            self.s_core.ev.lay.met.truncate(lay0);
+        }
+        if self.s_core.ev.consts.pmag.len() > pm0 {
+            self.s_core.ev.consts.pneg.truncate(pm0);
+            self.s_core.ev.consts.pmag.truncate(pm0);
+        }
+        self.s_core.ev.consts.at_lo = NONE;
+        self.s_core.ev.consts.at_n = 0;
+        self.s_core.ev.consts.at_rep = false;
+        if st == consteval.CV_OK {
+            if neg && mag != 0 { return (true, self.int_wide(0xffff_ffff_ffff_ffffu64, 0u64 -% mag)); }
+            return (true, self.int_wide(0, mag));
+        }
+        if st == consteval.CV_UNSUP || st == consteval.CV_LAYOUT {
+            self.unsupported(lw.U_CONST_VALUE, "div_const");
+        } else {
+            self.internal(seg, "div_const divisor");
+        }
+        return (false, lw.NO);
     }
 }

@@ -1,15 +1,331 @@
-// The fns of lowering without a source body of their own (`lw`): the plan body of a
-// `dispatch` fn (the feature word tested arm by arm, the trace line, the tail call of the
-// arm) and the trap body of a fn the target does not build. Not written yet: every fn here
-// answers `stub`.
+// Dispatch plan bodies (`F_DISPATCH`) and trap bodies for unbuilt fns (`F_UNBUILT`).
+import consteval;
+import decls;
+import generated.node_kinds;
 import lw;
+import lw_job_st;
+import resolve;
+import sigs;
+import tc_facts;
+import ir.features;
+import ir.generated.intrinsic_table;
+import ir.generated.ir_text_terminals as irt;
 import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+const X86_FEATS: u64 = 0x1ffff;
+const A64_FEATS: u64 = 0x7e_0000;
+const TARGET_GPU: u32 = 6;
+const TRACE_BIT: u64 = 1u64 << 63;
+
 impl lw.Lower {
-    // The frames of this file: `F_DISPATCH`, `F_UNBUILT`, and the ops 216 to 223.
+    // Handles `F_DISPATCH` and `F_UNBUILT`.
     pub fn dispatch_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        self.stub(lw.U_DISPATCH, "dispatch_frame");
+        let d = self.f_a.as_slice()[top];
+        if op == lw.F_UNBUILT {
+            self.run_unbuilt(x, m, top, d);
+        } else if op == lw.F_DISPATCH {
+            self.run_dispatch(x, m, top, d);
+        } else {
+            self.unsupported(lw.U_FORM, "dispatch");
+        }
+    }
+
+    fn run_unbuilt(&mut self, x: &lw.In, m: &mut model.Module, top: usize, d: u32) {
+        let args = mem.replace(&mut self.args, vec.Vec::<u32>.new());
+        let ret = self.inst_sig(x, d, args.as_slice());
+        self.args = args;
+        if !self.going() {
+            self.pop_frame();
+            return;
+        }
+        if ret == NONE {
+            self.internal(NONE, "unbuilt fn without a signature");
+            self.pop_frame();
+            return;
+        }
+        let sig = mem.replace(&mut self.sig, vec.Vec::<u32>.new());
+        self.fresh_fs(sig.as_slice(), ret);
+        self.b_new(sig.as_slice());
+        self.unreachable();
+        let body = self.finish_fn(x, m);
+        if self.going() {
+            let empty = vec.Vec::<u32>.new();
+            let _ = self.jobs.add_fn(NONE, sig.as_slice(), self.ret_of(ret), body, empty.as_slice(), NONE);
+        }
+        self.sig = sig;
+        self.pop_frame();
+    }
+
+    fn run_dispatch(&mut self, x: &lw.In, m: &mut model.Module, top: usize, d: u32) {
+        let du = d as usize;
+        let df = x.ds.flags.as_slice()[du];
+        if x.ds.kind.as_slice()[du] != decls.DK_FN || (df & decls.F_DISPATCH) == 0 || x.ds.node.as_slice()[du] == NONE {
+            self.internal(NONE, "dispatch job without a dispatch decl");
+            self.pop_frame();
+            return;
+        }
+        let args = mem.replace(&mut self.args, vec.Vec::<u32>.new());
+        let ret = self.inst_sig(x, d, args.as_slice());
+        self.args = args;
+        if !self.going() {
+            self.pop_frame();
+            return;
+        }
+        if ret == NONE {
+            self.internal(NONE, "dispatch without a signature");
+            self.pop_frame();
+            return;
+        }
+        let sig = mem.replace(&mut self.sig, vec.Vec::<u32>.new());
+        let own = x.sg.feats.as_slice()[du];
+        let known = x.base | own;
+
+        // Parse arms from AST in order, validating E0718 across all arms and stopping the
+        // live plan at the first live arm covered by `known`.
+        let mut arm_fs = vec.Vec::<u64>.new();
+        let mut arm_wild = vec.Vec::<bool>.new();
+        let mut arm_unk = vec.Vec::<bool>.new();
+        let mut arm_nm = vec.Vec::<u32>.new();
+        let gks = x.tree.kids.row(self.g);
+        for j in 0..gks.len() {
+            let c = self.base + gks[j] as usize;
+            let k = x.tree.kind.as_slice()[c];
+            if k == node_kinds.KIND_DISP_ARM {
+                let mut fs: u64 = 0;
+                let mut nm = NONE;
+                let mut unk = false;
+                let cks = x.tree.kids.row(c);
+                for q in 0..cks.len() {
+                    let y = self.base + cks[q] as usize;
+                    let yk = x.tree.kind.as_slice()[y];
+                    if yk == node_kinds.KIND_FEATURE {
+                        let s = x.nm.tok_str.as_slice()[x.tree.tok.as_slice()[y] as usize];
+                        if s == NONE {
+                            unk = true;
+                        } else {
+                            let b = x.nm.tab.text(s as usize);
+                            let fi = features.index(b);
+                            if fi != NONE {
+                                fs = fs | features.closure(1u64 << fi as u64);
+                            } else if b.eq(mem.str_bytes("v3")) {
+                                fs = fs | features.closure(60u64);
+                            } else if b.eq(mem.str_bytes("v4")) {
+                                fs = fs | features.closure(2040u64);
+                            } else {
+                                unk = true;
+                            }
+                        }
+                    } else if yk == node_kinds.KIND_NAME {
+                        nm = y as% u32;
+                    }
+                }
+                if nm != NONE {
+                    arm_fs.push(fs);
+                    arm_wild.push(false);
+                    arm_unk.push(unk);
+                    arm_nm.push(nm);
+                }
+            } else if k == node_kinds.KIND_NAME {
+                arm_fs.push(0);
+                arm_wild.push(true);
+                arm_unk.push(false);
+                arm_nm.push(c as% u32);
+            }
+        }
+
+        // E0718 check: no later non-wildcard arm includes an earlier non-wildcard arm's features.
+        for j in 0..arm_fs.len() {
+            if arm_wild.as_slice()[j] || arm_unk.as_slice()[j] { continue; }
+            let sj = own | arm_fs.as_slice()[j];
+            for i in 0..j {
+                if arm_wild.as_slice()[i] || arm_unk.as_slice()[i] { continue; }
+                let si = own | arm_fs.as_slice()[i];
+                if (si & ~sj) == 0 {
+                    self.sig = sig;
+                    self.unsupported(lw.U_DISPATCH, "dispatch");
+                    self.pop_frame();
+                    return;
+                }
+            }
+        }
+
+        let mut test_masks = vec.Vec::<u64>.new();
+        let mut test_decls = vec.Vec::<u32>.new();
+        let mut last = NONE;
+        for i in 0..arm_fs.len() {
+            let fs = arm_fs.as_slice()[i];
+            let wild = arm_wild.as_slice()[i];
+            let unk = arm_unk.as_slice()[i];
+            if unk {
+                self.sig = sig;
+                self.unsupported(lw.U_DISPATCH, "dispatch");
+                self.pop_frame();
+                return;
+            }
+            let want = own | fs;
+            if x.target == TARGET_GPU {
+                if want & (X86_FEATS | A64_FEATS) != 0 { continue; }
+            } else if x.x86 {
+                if want & A64_FEATS != 0 { continue; }
+            } else if want & X86_FEATS != 0 {
+                continue;
+            }
+            let nm_node = arm_nm.as_slice()[i];
+            let u = x.sg.cx.uses.last(self.it, (nm_node - self.base as% u32));
+            if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
+                self.sig = sig;
+                self.unsupported(lw.U_DISPATCH, "dispatch");
+                self.pop_frame();
+                return;
+            }
+            let t = x.sg.cx.uses.target.as_slice()[u as usize];
+            if !self.valid_disp_arm(x, d, t, sig.as_slice(), ret, want, wild) {
+                self.sig = sig;
+                self.unsupported(lw.U_DISPATCH, "dispatch");
+                self.pop_frame();
+                return;
+            }
+            if (fs & ~known) == 0 {
+                last = t;
+                break;
+            }
+            test_masks.push(fs);
+            test_decls.push(t);
+        }
+        if last == NONE {
+            self.sig = sig;
+            self.unsupported(lw.U_DISPATCH, "dispatch");
+            self.pop_frame();
+            return;
+        }
+
+        self.fresh_fs(sig.as_slice(), ret);
+        self.b_new(sig.as_slice());
+        let np = sig.len();
+        let mut par_ops = vec.Vec::<u64>.with_capacity(np);
+        for i in 0..np {
+            par_ops.push(lw.opnd(model.O_VALUE, self.f.b.par.as_slice()[i]));
+        }
+        let wd = x.kn.cpu_word;
+        let none32 = vec.Vec::<u32>.new();
+        if wd != NONE && test_decls.len() > 0 {
+            let u64t = self.t_int(false, types.W_64);
+            let bt = self.t_bool();
+            let sidx = self.static_of(wd);
+            if sidx == NONE {
+                self.internal(NONE, "runtime.cpu.WORD without a value");
+                self.sig = sig;
+                self.pop_frame();
+                return;
+            }
+            let wty = x.sg.cx.consts.ty.as_slice()[wd as usize];
+            let st_ty = if wty != NONE && wty != types.ERR then wty else x.sg.cx.ty.as_slice()[wd as usize];
+            if st_ty != u64t {
+                self.internal(NONE, "runtime.cpu.WORD is not a u64");
+                self.sig = sig;
+                self.pop_frame();
+                return;
+            }
+            if x.kn.cpu_init != NONE {
+                let _ = self.req_inst(x, x.kn.cpu_init, none32.as_slice());
+            }
+            let pt = self.t_ptr(false, u64t);
+            let sa = self.intrinsic(x, intrinsic_table.INTR_STATIC_ADDR);
+            if !self.going() {
+                self.sig = sig;
+                self.pop_frame();
+                return;
+            }
+            let ix = self.int(sidx as u64);
+            let p = self.inst(irt.IR_T_INTR, sa, pt, &[ix]);
+            let w = self.op1(irt.IR_T_KW_LOAD, u64t, p);
+            let empty = vec.Vec::<u64>.new();
+            for i in 0..test_decls.len() {
+                let mask = test_masks.as_slice()[i];
+                let t = test_decls.as_slice()[i];
+                let hit = self.create_block();
+                let next = self.create_block();
+                let mv = self.int(mask);
+                let msk = self.op2(irt.IR_T_KW_AND, u64t, w, mv);
+                let cmp = self.op2(irt.IR_T_KW_EQ, bt, msk, mv);
+                self.cbr(cmp, hit, empty.as_slice(), next, empty.as_slice());
+                self.switch_to(hit);
+                self.trace_arm(x, d, w, t);
+                self.tail_call(x, t, none32.as_slice(), par_ops.as_slice(), ret);
+                self.switch_to(next);
+            }
+            self.trace_arm(x, d, w, last);
+        }
+        self.tail_call(x, last, none32.as_slice(), par_ops.as_slice(), ret);
+        let body = self.finish_fn(x, m);
+        if self.going() {
+            let _ = self.jobs.add_fn(NONE, sig.as_slice(), self.ret_of(ret), body, none32.as_slice(), NONE);
+        }
+        self.sig = sig;
+        self.pop_frame();
+    }
+
+    fn valid_disp_arm(&mut self, x: &lw.In, d: u32, t: u32, d_params: &[u32], d_ret: u32, want: u64, wild: bool) -> bool {
+        let tu = t as usize;
+        if tu >= x.ds.decls() { return false; }
+        let tk = x.ds.kind.as_slice()[tu];
+        if tk != decls.DK_FN && tk != decls.DK_METHOD { return false; }
+        let tf = x.ds.flags.as_slice()[tu];
+        let tsf = x.sg.sflags.as_slice()[tu];
+        if tf & (decls.F_DISPATCH | decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT | decls.F_UNSAFE) != 0 { return false; }
+        if tsf & (sigs.SF_ABI_INTRINSIC | sigs.SF_UNSAFE | sigs.SF_VARIADIC) != 0 { return false; }
+        if x.ds.node.as_slice()[tu] == NONE || x.kn.row_of(t) != NONE { return false; }
+        let fl = x.fx.body.as_slice()[tu];
+        if (fl & tc_facts.B_CHECKED) == 0 || (fl & tc_facts.B_ERROR) != 0 { return false; }
+        let par = x.ds.parent.as_slice()[tu];
+        if x.kn.tr_drop != NONE && (par == x.kn.tr_drop || (par != NONE && (par as usize) < x.sg.trait_ref.len() && x.sg.trait_ref.as_slice()[par as usize] != NONE && x.sg.b_trait.as_slice()[x.sg.trait_ref.as_slice()[par as usize] as usize] == x.kn.tr_drop)) {
+            return false;
+        }
+        let ii = lw.inst_in(x, &self.bk);
+        let (np, no) = ii.gens(t);
+        if np + no != 0 { return false; }
+        let tp = x.sg.params.row(tu);
+        if tp.len() != d_params.len() { return false; }
+        for i in 0..tp.len() {
+            if tp[i] != d_params[i] { return false; }
+        }
+        if x.sg.cx.ty.as_slice()[tu] != d_ret { return false; }
+        if !x.sg.rfrom.row(tu).eq(x.sg.rfrom.row(d as usize)) || !x.sg.pfrom.row(tu).eq(x.sg.pfrom.row(d as usize)) { return false; }
+        let have = x.sg.feats.as_slice()[tu];
+        if wild { return (have & ~(want | x.base)) == 0; }
+        return have == want;
+    }
+
+    fn trace_arm(&mut self, x: &lw.In, d: u32, w: u64, arm: u32) {
+        let tr = x.kn.cpu_trace;
+        if tr == NONE { return; }
+        let u64t = self.t_int(false, types.W_64);
+        let bt = self.t_bool();
+        let on = self.create_block();
+        let go = self.create_block();
+        let bit = self.int(TRACE_BIT);
+        let zero = self.int(0);
+        let msk = self.op2(irt.IR_T_KW_AND, u64t, w, bit);
+        let cmp = self.op2(irt.IR_T_KW_NE, bt, msk, zero);
+        let empty = vec.Vec::<u64>.new();
+        self.cbr(cmp, on, empty.as_slice(), go, empty.as_slice());
+        self.switch_to(on);
+        let mut line = vec.Vec::<u8>.new();
+        line.extend_from_slice(mem.str_bytes("dispatch: "));
+        self.fn_path(x, &mut line, d);
+        line.extend_from_slice(mem.str_bytes(" -> "));
+        self.fn_path(x, &mut line, arm);
+        line.push(10);
+        let s = self.string(x, line.as_slice());
+        let none = vec.Vec::<u32>.new();
+        let f = self.req_inst(x, tr, none.as_slice());
+        let _ = self.inst(irt.IR_T_KW_CALL, NONE, NONE, &[lw.opnd(model.O_FUNC, f), lw.opnd(model.O_STR, s)]);
+        self.br(go, empty.as_slice());
+        self.switch_to(go);
     }
 }

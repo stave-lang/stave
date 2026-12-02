@@ -445,22 +445,22 @@ test fn job_kinds_queue_lookup_and_refused_requests() {
         let j_wide = e.lo.inst_job(d_wide, none.as_slice(), NONE) as usize;
         debug.assert(e.lo.lower_job(&x, &mut module, j_wide), "unbuilt wide succeeds");
         debug.assert(e.lo.jobs.done.as_slice()[j_wide] == lw_job_st.D_DECLARED && e.lo.jobs.unbuilt.as_slice()[j_wide], "unbuilt wide is declared only and marked unbuilt");
-        // 2: unbuilt trap -> F_UNBUILT -> U_DISPATCH with unbuilt = true
+        // 2: unbuilt trap -> F_UNBUILT -> D_LOWERED with trap body and unbuilt = true
         let j_arm = e.lo.inst_job(d_arm, none.as_slice(), NONE) as usize;
         debug.assert(e.lo.lower_job(&x, &mut module, j_arm), "unbuilt trap handled");
-        debug.assert(e.lo.jobs.done.as_slice()[j_arm] == lw_job_st.D_REFUSED && e.lo.jobs.why.as_slice()[j_arm] == lw.U_DISPATCH && e.lo.jobs.unbuilt.as_slice()[j_arm], "unbuilt trap routes to dispatch_frame");
-        // 3: dispatch -> F_DISPATCH -> U_DISPATCH
+        debug.assert(e.lo.jobs.done.as_slice()[j_arm] == lw_job_st.D_LOWERED && e.lo.jobs.fo_k.len() == 3 && e.lo.jobs.fo_body.as_slice()[2] != NONE && e.lo.jobs.unbuilt.as_slice()[j_arm], "unbuilt trap lowers through dispatch_frame");
+        // 3: dispatch -> F_DISPATCH -> D_LOWERED with plan body
         let j_disp = e.lo.inst_job(d_disp, none.as_slice(), NONE) as usize;
         debug.assert(e.lo.lower_job(&x, &mut module, j_disp), "dispatch handled");
-        debug.assert(e.lo.jobs.done.as_slice()[j_disp] == lw_job_st.D_REFUSED && e.lo.jobs.why.as_slice()[j_disp] == lw.U_DISPATCH && !e.lo.jobs.unbuilt.as_slice()[j_disp], "dispatch routes to dispatch_frame");
+        debug.assert(e.lo.jobs.done.as_slice()[j_disp] == lw_job_st.D_LOWERED && e.lo.jobs.fo_k.len() == 4 && e.lo.jobs.fo_body.as_slice()[3] != NONE && !e.lo.jobs.unbuilt.as_slice()[j_disp], "dispatch lowers through dispatch_frame");
         // 4: glue -> F_GLUE -> D_LOWERED with glue fn body
         let j_glue = e.lo.glue_job(t_u32, NONE) as usize;
         debug.assert(e.lo.lower_job(&x, &mut module, j_glue), "glue handled");
-        debug.assert(e.lo.jobs.done.as_slice()[j_glue] == lw_job_st.D_LOWERED && e.lo.jobs.fo_k.len() == 3 && e.lo.jobs.fo_body.as_slice()[2] != NONE, "glue lowers through glue_frame");
+        debug.assert(e.lo.jobs.done.as_slice()[j_glue] == lw_job_st.D_LOWERED && e.lo.jobs.fo_k.len() == 5 && e.lo.jobs.fo_body.as_slice()[4] != NONE, "glue lowers through glue_frame");
         // 5: method body -> F_BODY -> D_LOWERED with instance fields populated
         let j_m = e.lo.inst_job(d_m, none.as_slice(), NONE) as usize;
         debug.assert(e.lo.lower_job(&x, &mut module, j_m), "method body handled");
-        debug.assert(e.lo.jobs.done.as_slice()[j_m] == lw_job_st.D_LOWERED && e.lo.jobs.fo_k.len() == 4 && e.lo.jobs.fo_body.as_slice()[3] != NONE, "body lowers through fn_frame");
+        debug.assert(e.lo.jobs.done.as_slice()[j_m] == lw_job_st.D_LOWERED && e.lo.jobs.fo_k.len() == 6 && e.lo.jobs.fo_body.as_slice()[5] != NONE, "body lowers through fn_frame");
         debug.assert(e.lo.has_body && e.lo.user && e.lo.raw_self_ty != NONE && e.lo.n_parent == 0, "method job fields set");
         // 6: refused job cuts its requests: none become jobs
         let j_cut = e.lo.inst_job(d_main, none.as_slice(), NONE) as usize;

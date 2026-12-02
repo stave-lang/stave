@@ -1,15 +1,821 @@
-// The `match` of lowering (`lw`), statement and value form: the scrutinee's place, the
-// switch over the top-level discriminant or constant where the rows allow it, each arm's
-// pattern, guard, and body, the binding point of an arm, and the join of the value form. Not
-// written yet: every fn here answers `stub`.
+// The `match` of lowering (`lw`), statement and value form: scrutinee evaluation and temporary
+// ownership, `switch` optimization over scalar/enum discriminants when all arms and guards
+// permit it, or-pattern shared continuations, read-only guard evaluation with move detection,
+// arm commitment, dead/unreached arm sealing, and join merging.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_pat_st;
+import mb_core;
+import pat_shape;
+import prims.sort;
+import resolve;
+import ir.generated.ir_text_terminals as irt;
 import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+const K_LITERAL: u8 = node_kinds.KIND_LITERAL;
+
+const PH_INIT: u32 = 0;
+const PH_SCRUT: u32 = 1;
+const PH_GUARD: u32 = 2;
+const PH_EXPR_BODY: u32 = 3;
+const PH_STMT_BODY: u32 = 4;
+
 impl lw.Lower {
-    // The frame `F_MATCH` and the ops of `match` among 67 to 95.
+    fn alloc_match(&mut self, vt: u32, join: u32, scrut: u32, arm_lo: u32, arm_n: u32, row_lo: u32, row_n: u32) -> usize {
+        let mid = self.s_pat.m_vt.len();
+        self.s_pat.m_vt.push(vt);
+        self.s_pat.m_join.push(join);
+        self.s_pat.m_unreach.push(NONE);
+        self.s_pat.m_scrut.push(scrut);
+        self.s_pat.m_switch.push(false);
+        self.s_pat.m_arm_lo.push(arm_lo);
+        self.s_pat.m_arm_n.push(arm_n);
+        self.s_pat.m_arm_cur.push(0);
+        self.s_pat.m_row_lo.push(row_lo);
+        self.s_pat.m_row_n.push(row_n);
+        self.s_pat.m_sc_base.push(0);
+        self.s_pat.m_ev_lo.push(0);
+        self.s_pat.m_ev_n.push(0);
+        self.s_pat.m_es_lo.push(0);
+        self.s_pat.m_es_n.push(0);
+        self.s_pat.m_taken.push(lw.NO);
+        self.s_pat.m_gv_lo.push(0);
+        self.s_pat.m_gv_n.push(0);
+        self.s_pat.m_gon.push(false);
+        self.s_pat.m_gmoved.push(false);
+        self.s_pat.m_gbs_lo.push(0);
+        self.s_pat.m_gbs_n.push(0);
+        return mid;
+    }
+
+    fn free_match(&mut self, mid: usize) {
+        let arm_lo = self.s_pat.m_arm_lo.as_slice()[mid] as usize;
+        let row_lo = self.s_pat.m_row_lo.as_slice()[mid] as usize;
+        let ev_lo = self.s_pat.m_ev_lo.as_slice()[mid] as usize;
+        let es_lo = self.s_pat.m_es_lo.as_slice()[mid] as usize;
+        self.s_pat.a_guard.truncate(arm_lo);
+        self.s_pat.a_body.truncate(arm_lo);
+        self.s_pat.a_rlo.truncate(arm_lo);
+        self.s_pat.a_rhi.truncate(arm_lo);
+        self.s_pat.a_gb.truncate(arm_lo);
+        self.s_pat.a_bb.truncate(arm_lo);
+        self.s_pat.a_gfail.truncate(arm_lo);
+        self.s_pat.r_pat.truncate(row_lo);
+        self.s_pat.r_blk.truncate(row_lo);
+        self.s_pat.r_top.truncate(row_lo);
+        self.s_pat.r_hi.truncate(row_lo);
+        self.s_pat.r_lo.truncate(row_lo);
+        if self.s_pat.m_ev_n.as_slice()[mid] != 0 || self.s_pat.m_es_n.as_slice()[mid] != 0 {
+            self.s_pat.env_vals.truncate(ev_lo);
+            self.s_pat.env_st.truncate(es_lo);
+        }
+        self.s_pat.m_vt.truncate(mid);
+        self.s_pat.m_join.truncate(mid);
+        self.s_pat.m_unreach.truncate(mid);
+        self.s_pat.m_scrut.truncate(mid);
+        self.s_pat.m_switch.truncate(mid);
+        self.s_pat.m_arm_lo.truncate(mid);
+        self.s_pat.m_arm_n.truncate(mid);
+        self.s_pat.m_arm_cur.truncate(mid);
+        self.s_pat.m_row_lo.truncate(mid);
+        self.s_pat.m_row_n.truncate(mid);
+        self.s_pat.m_sc_base.truncate(mid);
+        self.s_pat.m_ev_lo.truncate(mid);
+        self.s_pat.m_ev_n.truncate(mid);
+        self.s_pat.m_es_lo.truncate(mid);
+        self.s_pat.m_es_n.truncate(mid);
+        self.s_pat.m_taken.truncate(mid);
+        self.s_pat.m_gv_lo.truncate(mid);
+        self.s_pat.m_gv_n.truncate(mid);
+        self.s_pat.m_gon.truncate(mid);
+        self.s_pat.m_gmoved.truncate(mid);
+        self.s_pat.m_gbs_lo.truncate(mid);
+        self.s_pat.m_gbs_n.truncate(mid);
+    }
+
+    // Classifies top-level pattern `p` against peeled scrutinee type `dp_ty` (`TOP_*`, with
+    // 128-bit case value `(hi, lo)` when `TOP_VAL`).
+    fn top_of_pat(&self, x: &lw.In, p: u32, dp_ty: u32) -> (u8, u64, u64) {
+        let mut q = p as usize;
+        loop {
+            let a0 = x.tree.tok.as_slice()[q];
+            let ks0 = x.tree.kids.row(q);
+            if consteval.tk(x.t, a0) == terminals.T_L_PAREN && ks0.len() == 1 && consteval.tk(x.t, x.mate[a0 as usize] - 1) != terminals.T_COMMA {
+                q = self.base + ks0[0] as usize;
+                continue;
+            }
+            break;
+        }
+        let a = x.tree.tok.as_slice()[q];
+        let ak = consteval.tk(x.t, a);
+        if ak == terminals.T_UNDERSCORE || ak == terminals.T_KW_MUT {
+            return (lw_pat_st.TOP_ANY, 0, 0);
+        }
+        let ks = x.tree.kids.row(q);
+        if ks.len() > 0 && consteval.kind(x.tree, self.base + ks[0] as usize) == K_LITERAL {
+            if ks.len() != 1 || (mb_core.is_ty(dp_ty) && self.tab.tag_of(dp_ty) == types.TK_FLOAT) {
+                return (lw_pat_st.TOP_COMPLEX, 0, 0);
+            }
+            let l = self.base + ks[0] as usize;
+            let la = x.tree.tok.as_slice()[l];
+            let neg = consteval.tk(x.t, la) == terminals.T_MINUS;
+            let tok = if neg then la + 1 else la;
+            let tk = consteval.tk(x.t, tok);
+            if tk == terminals.T_INT_LIT {
+                let txt = consteval.tok_text(x.t, x.set, x.cut, self.it, tok, false);
+                let (_, _, suf) = consteval.parse_int(txt);
+                if suf == 255 || suf == 100 { return (lw_pat_st.TOP_COMPLEX, 0, 0); }
+                let (mut hi, mut lo) = consteval.parse_wide(txt);
+                if neg && (hi != 0 || lo != 0) {
+                    lo = 0u64 -% lo;
+                    hi = (~hi) +% (if lo == 0 then 1u64 else 0u64);
+                }
+                return (lw_pat_st.TOP_VAL, hi, lo);
+            }
+            if tk == terminals.T_CHAR_LIT {
+                let qt = consteval.quoted_text(x.t, x.set, x.cut, self.it, tok);
+                if qt.len() < 2 { return (lw_pat_st.TOP_COMPLEX, 0, 0); }
+                let (cnt, cp) = consteval.unescape(&qt[1..qt.len() - 1]);
+                if cnt != 1 { return (lw_pat_st.TOP_COMPLEX, 0, 0); }
+                return (lw_pat_st.TOP_VAL, 0, cp as u64);
+            }
+            if tk == terminals.T_KW_TRUE { return (lw_pat_st.TOP_VAL, 0, 1); }
+            if tk == terminals.T_KW_FALSE { return (lw_pat_st.TOP_VAL, 0, 0); }
+            return (lw_pat_st.TOP_COMPLEX, 0, 0);
+        }
+        if ak != terminals.T_IDENT { return (lw_pat_st.TOP_COMPLEX, 0, 0); }
+        let (is_name, _) = pat_shape.name_or_path(x.tree, x.t, q);
+        if is_name { return (lw_pat_st.TOP_ANY, 0, 0); }
+        let u = x.sg.cx.uses.last(self.it, (q - self.base) as% u32);
+        if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
+            return (lw_pat_st.TOP_COMPLEX, 0, 0);
+        }
+        let d = x.sg.cx.uses.target.as_slice()[u as usize];
+        let dk = x.ds.kind.as_slice()[d as usize];
+        if dk == decls.DK_VARIANT {
+            return (lw_pat_st.TOP_VAL, 0, x.ds.index.as_slice()[d as usize] as u64);
+        }
+        if dk == decls.DK_CONST {
+            let (cst, cty, neg, mag) = consteval.const_value(&x.sg.cx, d);
+            let (alo, _, _) = consteval.const_leaves(&x.sg.cx, d);
+            if cst != consteval.CV_OK || alo != NONE || !mb_core.is_ty(cty) || (cty as usize) >= self.tab.len() {
+                return (lw_pat_st.TOP_COMPLEX, 0, 0);
+            }
+            let ctag = self.tab.tag_of(cty);
+            if ctag == types.TK_INT {
+                let lo = if neg && mag != 0 then 0u64 -% mag else mag;
+                let hi = if neg && mag != 0 then 0xffff_ffff_ffff_ffffu64 else 0u64;
+                return (lw_pat_st.TOP_VAL, hi, lo);
+            }
+            if ctag == types.TK_BOOL { return (lw_pat_st.TOP_VAL, 0, if mag != 0 then 1u64 else 0u64); }
+            if ctag == types.TK_CHAR { return (lw_pat_st.TOP_VAL, 0, mag); }
+        }
+        return (lw_pat_st.TOP_COMPLEX, 0, 0);
+    }
+
+    fn arm_top_val(&self, rlo: usize, rhi: usize) -> (u8, u64, u64) {
+        if rlo >= rhi || self.s_pat.r_top.as_slice()[rlo] != lw_pat_st.TOP_VAL {
+            return (lw_pat_st.TOP_ANY, 0, 0);
+        }
+        let hi0 = self.s_pat.r_hi.as_slice()[rlo];
+        let lo0 = self.s_pat.r_lo.as_slice()[rlo];
+        for r in rlo + 1..rhi {
+            if self.s_pat.r_top.as_slice()[r] != lw_pat_st.TOP_VAL
+                || self.s_pat.r_hi.as_slice()[r] != hi0
+                || self.s_pat.r_lo.as_slice()[r] != lo0 {
+                return (lw_pat_st.TOP_ANY, 0, 0);
+            }
+        }
+        return (lw_pat_st.TOP_VAL, hi0, lo0);
+    }
+
+    fn next_match_row(&self, mid: usize, start: usize, tk: u8, thi: u64, tlo: u64) -> u32 {
+        let row_lo = self.s_pat.m_row_lo.as_slice()[mid] as usize;
+        let nr = self.s_pat.m_row_n.as_slice()[mid] as usize;
+        let row_hi = row_lo + nr;
+        if !self.s_pat.m_switch.as_slice()[mid] {
+            return if start < row_hi then start as% u32 else NONE;
+        }
+        for m in start..row_hi {
+            let mk = self.s_pat.r_top.as_slice()[m];
+            if mk == lw_pat_st.TOP_ANY { return m as% u32; }
+            if tk == lw_pat_st.TOP_VAL && mk == lw_pat_st.TOP_VAL
+                && self.s_pat.r_hi.as_slice()[m] == thi
+                && self.s_pat.r_lo.as_slice()[m] == tlo {
+                return m as% u32;
+            }
+        }
+        return NONE;
+    }
+
+    fn match_target(&mut self, mid: usize, row_idx: u32) -> u32 {
+        if row_idx != NONE {
+            return self.s_pat.r_blk.as_slice()[row_idx as usize];
+        }
+        let u = self.s_pat.m_unreach.as_slice()[mid];
+        if u != NONE { return u; }
+        let nb = self.create_block();
+        self.s_pat.m_unreach.as_mut_slice()[mid] = nb;
+        return nb;
+    }
+
+    fn restore_match_snap(&mut self, mid: usize) {
+        let ev_lo = self.s_pat.m_ev_lo.as_slice()[mid] as usize;
+        let ev_n = self.s_pat.m_ev_n.as_slice()[mid] as usize;
+        let es_lo = self.s_pat.m_es_lo.as_slice()[mid] as usize;
+        let es_n = self.s_pat.m_es_n.as_slice()[mid] as usize;
+        self.f.restore_env(&self.s_pat.env_vals.as_slice()[ev_lo..ev_lo + ev_n], &self.s_pat.env_st.as_slice()[es_lo..es_lo + es_n]);
+    }
+
+    // Collects the SSA locals bound by the first alternative `p` of an or-pattern, sorted.
+    fn ssa_bindings(&self, x: &lw.In, p: u32, out: &mut vec.Vec<u32>) {
+        out.clear();
+        let pu = p as usize;
+        let lo = pu - x.tree.size.as_slice()[pu] as usize;
+        for r in lo..pu + 1 {
+            let l = self.local_at(r as% u32);
+            if l == NONE { continue; }
+            let li = l as usize;
+            if li >= self.n_locals as usize || self.l_temp.as_slice()[li] { continue; }
+            if li < self.f.slot.len() && self.f.slot.as_slice()[li] != lw.NO { continue; }
+            let mut at = out.len();
+            while at > 0 && out.as_slice()[at - 1] > l {
+                at = at - 1;
+            }
+            if at > 0 && out.as_slice()[at - 1] == l { continue; }
+            out.push(l);
+            let s = out.as_mut_slice();
+            let mut k = s.len() - 1;
+            while k > at {
+                s[k] = s[k - 1];
+                k = k - 1;
+            }
+            s[at] = l;
+        }
+    }
+
+    // The frame `F_MATCH` and private match ops among 67..95.
     pub fn match_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        self.stub(lw.U_MATCH, "match_frame");
+        let _ = m;
+        if op != lw.F_MATCH {
+            self.unsupported(lw.U_FORM, "match_frame");
+            return;
+        }
+        let n = self.f_n.as_slice()[top];
+        let is_expr = self.f_a.as_slice()[top] == 1;
+        let ph = self.f_ph.as_slice()[top];
+        if ph == PH_INIT {
+            let ks = x.tree.kids.row(n as usize);
+            if ks.len() == 0 {
+                self.internal(x.tree.tok.as_slice()[n as usize], "match");
+                self.pop_frame();
+                if is_expr { self.never_value(); }
+                return;
+            }
+            let scrut = (self.base + ks[0] as usize) as% u32;
+            let ty = if is_expr then self.nty(x, n) else NONE;
+            if !self.going() {
+                self.pop_frame();
+                if is_expr { self.never_value(); }
+                return;
+            }
+            let vt = if !is_expr || ty == NONE || self.is_never(ty) then self.t_unit() else ty;
+            let arm_lo = self.s_pat.a_guard.len() as% u32;
+            let row_lo = self.s_pat.r_pat.len() as% u32;
+            for ai in 1..ks.len() {
+                let arm = self.base + ks[ai] as usize;
+                let ak = x.tree.kids.row(arm);
+                if ak.len() < 2 { continue; }
+                let ap = self.base + ak[0] as usize;
+                let body = (self.base + ak[ak.len() - 1] as usize) as% u32;
+                let guard = if ak.len() >= 3 then (self.base + ak[1] as usize) as% u32 else NONE;
+                let rlo = self.s_pat.r_pat.len() as% u32;
+                let apk = x.tree.kids.row(ap);
+                for pk in 0..apk.len() {
+                    let pat = (self.base + apk[pk] as usize) as% u32;
+                    let rb = self.create_block();
+                    self.s_pat.r_pat.push(pat);
+                    self.s_pat.r_blk.push(rb);
+                    self.s_pat.r_top.push(lw_pat_st.TOP_ANY);
+                    self.s_pat.r_hi.push(0);
+                    self.s_pat.r_lo.push(0);
+                }
+                let rhi = self.s_pat.r_pat.len() as% u32;
+                let gb = if guard != NONE then self.create_block() else NONE;
+                let bb = self.create_block();
+                self.s_pat.a_guard.push(guard);
+                self.s_pat.a_body.push(body);
+                self.s_pat.a_rlo.push(rlo);
+                self.s_pat.a_rhi.push(rhi);
+                self.s_pat.a_gb.push(gb);
+                self.s_pat.a_bb.push(bb);
+                self.s_pat.a_gfail.push(NONE);
+            }
+            let arm_n = (self.s_pat.a_guard.len() as% u32) - arm_lo;
+            let row_n = (self.s_pat.r_pat.len() as% u32) - row_lo;
+            let none32 = vec.Vec::<u32>.new();
+            let j = if is_expr then self.join(x, n, &[vt]) else self.join(x, n, none32.as_slice());
+            let mid = self.alloc_match(vt, j, scrut, arm_lo, arm_n, row_lo, row_n);
+            self.f_b.as_mut_slice()[top] = mid as% u32;
+            self.phase(top, PH_SCRUT);
+            self.push_expr(scrut, NONE);
+            return;
+        }
+        let mid = self.f_b.as_slice()[top] as usize;
+        if ph == PH_SCRUT {
+            let e = self.f_vb.as_slice()[top] as usize;
+            if self.values() <= e || !self.place_of(x, e) {
+                if self.values() > e { self.pop_values(self.values() - e); }
+                self.free_match(mid);
+                self.pop_frame();
+                if is_expr { self.never_value(); }
+                return;
+            }
+            let scrut = self.s_pat.m_scrut.as_slice()[mid];
+            if self.e_base.as_slice()[e] == lw.B_VAL && self.e_pn.as_slice()[e] == 0 && self.e_root.as_slice()[e] == NONE {
+                let v = self.e_bop.as_slice()[e];
+                let t = self.e_bty.as_slice()[e];
+                let (fk0, fk1) = self.value_key(x, scrut);
+                let has_d = self.needs_drop(x, t);
+                if !self.going() {
+                    self.pop_value();
+                    self.free_match(mid);
+                    self.pop_frame();
+                    if is_expr { self.never_value(); }
+                    return;
+                }
+                if has_d {
+                    self.pop_values(self.values() - e);
+                    self.value_temp(x, v, t, false, fk0, fk1);
+                    if !self.going() {
+                        if self.values() > e { self.pop_values(self.values() - e); }
+                        self.free_match(mid);
+                        self.pop_frame();
+                        if is_expr { self.never_value(); }
+                        return;
+                    }
+                } else {
+                    self.no_temp(x, fk0, fk1);
+                }
+            }
+            self.dup_value(e);
+            let dpe = self.values() - 1;
+            let (pok, _) = self.peel_place(x, dpe, lw.M_MOVE);
+            if !pok || !self.going() {
+                self.pop_values(self.values() - e);
+                self.free_match(mid);
+                self.pop_frame();
+                if is_expr { self.never_value(); }
+                return;
+            }
+            let dp_ty = self.e_ty.as_slice()[dpe];
+            let row_lo = self.s_pat.m_row_lo.as_slice()[mid] as usize;
+            let nr = self.s_pat.m_row_n.as_slice()[mid] as usize;
+            let row_hi = row_lo + nr;
+            let mut all_simple = true;
+            let mut any_val = false;
+            for r in row_lo..row_hi {
+                let pat = self.s_pat.r_pat.as_slice()[r];
+                let (tk, hi, lo) = self.top_of_pat(x, pat, dp_ty);
+                self.s_pat.r_top.as_mut_slice()[r] = tk;
+                self.s_pat.r_hi.as_mut_slice()[r] = hi;
+                self.s_pat.r_lo.as_mut_slice()[r] = lo;
+                if tk == lw_pat_st.TOP_COMPLEX { all_simple = false; }
+                if tk == lw_pat_st.TOP_VAL { any_val = true; }
+            }
+            let dtag = if mb_core.is_ty(dp_ty) then self.tab.tag_of(dp_ty) else 255u8;
+            let discr = dtag == types.TK_INT
+                || dtag == types.TK_BOOL
+                || dtag == types.TK_CHAR
+                || (dtag == types.TK_ADT && x.ds.kind.as_slice()[self.tab.a_of(dp_ty) as usize] == decls.DK_ENUM);
+            let arm_lo = self.s_pat.m_arm_lo.as_slice()[mid] as usize;
+            let arm_n = self.s_pat.m_arm_n.as_slice()[mid] as usize;
+            let mut guards_ok = true;
+            for ai in arm_lo..arm_lo + arm_n {
+                if self.s_pat.a_guard.as_slice()[ai] == NONE { continue; }
+                let arlo = self.s_pat.a_rlo.as_slice()[ai] as usize;
+                let arhi = self.s_pat.a_rhi.as_slice()[ai] as usize;
+                let (atk, _, _) = self.arm_top_val(arlo, arhi);
+                if atk != lw_pat_st.TOP_ANY || arhi == row_hi || self.s_pat.r_top.as_slice()[arhi] == lw_pat_st.TOP_ANY {
+                    continue;
+                }
+                guards_ok = false;
+                break;
+            }
+            let switch_mode = discr && nr > 0 && all_simple && any_val && guards_ok;
+            self.s_pat.m_switch.as_mut_slice()[mid] = switch_mode;
+            let ev_lo = self.s_pat.env_vals.len() as% u32;
+            let es_lo = self.s_pat.env_st.len() as% u32;
+            let (ev_n, es_n) = self.f.save_env(&mut self.s_pat.env_vals, &mut self.s_pat.env_st);
+            self.s_pat.m_ev_lo.as_mut_slice()[mid] = ev_lo;
+            self.s_pat.m_ev_n.as_mut_slice()[mid] = ev_n as% u32;
+            self.s_pat.m_es_lo.as_mut_slice()[mid] = es_lo;
+            self.s_pat.m_es_n.as_mut_slice()[mid] = es_n as% u32;
+            self.s_pat.m_sc_base.as_mut_slice()[mid] = self.f.scopes() as% u32;
+            if switch_mode {
+                let pv = self.peek(x, dpe);
+                self.pop_value();
+                if pv == lw.NO || !self.going() {
+                    self.pop_value();
+                    self.free_match(mid);
+                    self.pop_frame();
+                    if is_expr { self.never_value(); }
+                    return;
+                }
+                let mut d_op = pv;
+                if dtag == types.TK_ADT {
+                    let u32t = self.t_u32();
+                    d_op = self.op1(irt.IR_T_ENUM_DOT_TAG, u32t, pv);
+                } else if lw.o_kind(pv) == model.O_CONST {
+                    if dtag == types.TK_BOOL {
+                        let one = self.int(1);
+                        let bt = self.t_bool();
+                        d_op = self.op2(irt.IR_T_KW_EQ, bt, pv, one);
+                    } else {
+                        d_op = self.op1(irt.IR_T_KW_CAST, dp_ty, pv);
+                    }
+                }
+                let mut def_row = row_hi - 1;
+                for r in row_lo..row_hi {
+                    if self.s_pat.r_top.as_slice()[r] == lw_pat_st.TOP_ANY {
+                        def_row = r;
+                        break;
+                    }
+                }
+                for r in row_lo..def_row {
+                    if self.s_pat.r_top.as_slice()[r] != lw_pat_st.TOP_VAL { continue; }
+                    let rhi_v = self.s_pat.r_hi.as_slice()[r];
+                    let rlo_v = self.s_pat.r_lo.as_slice()[r];
+                    let mut seen = false;
+                    for prev in row_lo..r {
+                        if self.s_pat.r_top.as_slice()[prev] == lw_pat_st.TOP_VAL
+                            && self.s_pat.r_hi.as_slice()[prev] == rhi_v
+                            && self.s_pat.r_lo.as_slice()[prev] == rlo_v {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if !seen {
+                        self.case_add(rhi_v, rlo_v, self.s_pat.r_blk.as_slice()[r]);
+                    }
+                }
+                self.switch(d_op, self.s_pat.r_blk.as_slice()[def_row]);
+            } else {
+                self.pop_value();
+                if nr > 0 {
+                    let none64 = vec.Vec::<u64>.new();
+                    self.br(self.s_pat.r_blk.as_slice()[row_lo], none64.as_slice());
+                } else {
+                    self.unreachable();
+                }
+            }
+            self.run_match_arms(x, top, mid, is_expr);
+            return;
+        }
+        if ph == PH_GUARD {
+            let ai = (self.s_pat.m_arm_lo.as_slice()[mid] + self.s_pat.m_arm_cur.as_slice()[mid]) as usize;
+            let g = self.s_pat.a_guard.as_slice()[ai];
+            let bb = self.s_pat.a_bb.as_slice()[ai];
+            let gfail = self.s_pat.a_gfail.as_slice()[ai];
+            let ge = self.values() - 1;
+            let gv = self.operand_of(x, ge);
+            self.pop_value();
+            self.end_temps(x);
+            let moved = self.guard_moved;
+            self.guard_on = self.s_pat.m_gon.as_slice()[mid];
+            self.guard_moved = self.s_pat.m_gmoved.as_slice()[mid];
+            let gv_lo = self.s_pat.m_gv_lo.as_slice()[mid] as usize;
+            let gv_n = self.s_pat.m_gv_n.as_slice()[mid] as usize;
+            self.guard_st.clear();
+            self.guard_st.extend_from_slice(&self.s_pat.guard_save.as_slice()[gv_lo..gv_lo + gv_n]);
+            let gbs_lo = self.s_pat.m_gbs_lo.as_slice()[mid] as usize;
+            let gbs_n = self.s_pat.m_gbs_n.as_slice()[mid] as usize;
+            if gv != lw.NO && self.going() {
+                let max_l = if gbs_n > self.f.st.len() then gbs_n else self.f.st.len();
+                let mut changed = moved;
+                for l in 0..max_l {
+                    let before_s = if l < gbs_n then self.s_pat.guard_save.as_slice()[gbs_lo + l] else lw.GONE;
+                    if before_s != self.st(l as% u32) {
+                        changed = true;
+                        break;
+                    }
+                }
+                if changed {
+                    self.internal(x.tree.tok.as_slice()[g as usize], "a match guard moved a value or made one");
+                }
+                let none64 = vec.Vec::<u64>.new();
+                self.cbr(gv, bb, none64.as_slice(), gfail, none64.as_slice());
+            }
+            self.s_pat.guard_save.truncate(gv_lo);
+            if !self.going() { return; }
+            self.enter_match_arm_body(x, top, mid, ai, is_expr);
+            return;
+        }
+        if ph == PH_EXPR_BODY {
+            let j = self.s_pat.m_join.as_slice()[mid];
+            let sc_base = self.s_pat.m_sc_base.as_slice()[mid] as usize;
+            let ve = self.values() - 1;
+            let v = self.operand_of(x, ve);
+            self.pop_value();
+            self.end_temps(x);
+            if !self.going() { return; }
+            if v != lw.NO {
+                self.pop_scope(x);
+                if !self.going() { return; }
+                self.br_join(x, j, &[v]);
+            }
+            self.f.cut_scopes(sc_base);
+            let next_cur = self.s_pat.m_arm_cur.as_slice()[mid] + 1;
+            self.s_pat.m_arm_cur.as_mut_slice()[mid] = next_cur;
+            self.run_match_arms(x, top, mid, is_expr);
+            return;
+        }
+        if ph == PH_STMT_BODY {
+            let j = self.s_pat.m_join.as_slice()[mid];
+            let sc_base = self.s_pat.m_sc_base.as_slice()[mid] as usize;
+            let none64 = vec.Vec::<u64>.new();
+            if self.going() {
+                self.pop_scope(x);
+                if !self.going() { return; }
+                self.br_join(x, j, none64.as_slice());
+            }
+            self.f.cut_scopes(sc_base);
+            let next_cur = self.s_pat.m_arm_cur.as_slice()[mid] + 1;
+            self.s_pat.m_arm_cur.as_mut_slice()[mid] = next_cur;
+            self.run_match_arms(x, top, mid, is_expr);
+            return;
+        }
+        self.unsupported(lw.U_FORM, "match_phase");
+    }
+
+    // Steps through arms from `m_arm_cur` until an arm pushes a guard or body child frame, or
+    // finishes the `match` after the last arm.
+    fn run_match_arms(&mut self, x: &lw.In, top: usize, mid: usize, is_expr: bool) {
+        let arm_lo = self.s_pat.m_arm_lo.as_slice()[mid] as usize;
+        let arm_n = self.s_pat.m_arm_n.as_slice()[mid] as usize;
+        let e_scrut = self.f_vb.as_slice()[top] as usize;
+        let switch_mode = self.s_pat.m_switch.as_slice()[mid];
+        let sc_base = self.s_pat.m_sc_base.as_slice()[mid] as usize;
+        let none64 = vec.Vec::<u64>.new();
+        while (self.s_pat.m_arm_cur.as_slice()[mid] as usize) < arm_n && self.going() {
+            let cur = self.s_pat.m_arm_cur.as_slice()[mid] as usize;
+            let ai = arm_lo + cur;
+            let arlo = self.s_pat.a_rlo.as_slice()[ai] as usize;
+            let arhi = self.s_pat.a_rhi.as_slice()[ai] as usize;
+            let gb = self.s_pat.a_gb.as_slice()[ai];
+            let bb = self.s_pat.a_bb.as_slice()[ai];
+            let guard = self.s_pat.a_guard.as_slice()[ai];
+            let (atk, athi, atlo) = self.arm_top_val(arlo, arhi);
+            let gfail_row = self.next_match_row(mid, arhi, atk, athi, atlo);
+            let gfail = self.match_target(mid, gfail_row);
+            self.s_pat.a_gfail.as_mut_slice()[ai] = gfail;
+            self.s_pat.m_taken.as_mut_slice()[mid] = lw.NO;
+            let mut ok = false;
+            if arhi - arlo == 1 {
+                let rtk = self.s_pat.r_top.as_slice()[arlo];
+                let rhi = self.s_pat.r_hi.as_slice()[arlo];
+                let rlo = self.s_pat.r_lo.as_slice()[arlo];
+                let fail_row = self.next_match_row(mid, arlo + 1, rtk, rhi, rlo);
+                let fail = self.match_target(mid, fail_row);
+                self.restore_match_snap(mid);
+                self.switch_to(self.s_pat.r_blk.as_slice()[arlo]);
+                self.push_scope(x);
+                if !self.going() { return; }
+                let pat = self.s_pat.r_pat.as_slice()[arlo];
+                ok = self.run_pat(x, pat, e_scrut, lw.M_MOVE, fail, switch_mode);
+                if !self.going() { return; }
+                if ok {
+                    if gb != NONE {
+                        self.br(gb, none64.as_slice());
+                    } else if self.open() {
+                        self.br(bb, none64.as_slice());
+                    }
+                } else if self.open() {
+                    self.internal(x.tree.tok.as_slice()[pat as usize], "pattern failed without terminating block");
+                    return;
+                }
+            } else {
+                let shared = if gb != NONE then gb else bb;
+                let mut ls = mem.replace(&mut self.s_pat.ls, vec.Vec::<u32>.new());
+                let mut params = mem.replace(&mut self.s_pat.params, vec.Vec::<u64>.new());
+                self.ssa_bindings(x, self.s_pat.r_pat.as_slice()[arlo], &mut ls);
+                params.clear();
+                for i in 0..ls.len() {
+                    let lt = self.l_ty.as_slice()[ls.as_slice()[i] as usize];
+                    params.push(self.add_param(shared, lt));
+                }
+                let mut taken = lw.NO;
+                if gb != NONE {
+                    let mut drops = false;
+                    let mut parts = pat_shape.new_parts();
+                    for r in arlo..arhi {
+                        let q = self.s_pat.r_pat.as_slice()[r];
+                        if self.collect_ignored(x, q, e_scrut, &mut parts) { drops = true; }
+                        if !self.going() {
+                            self.s_pat.ls = ls;
+                            self.s_pat.params = params;
+                            return;
+                        }
+                    }
+                    if drops {
+                        let u32t = self.t_u32();
+                        taken = self.add_param(shared, u32t);
+                    }
+                }
+                self.s_pat.m_taken.as_mut_slice()[mid] = taken;
+                let mut has_bound = false;
+                let mut b_vals = mem.replace(&mut self.s_pat.b_vals, vec.Vec::<u64>.new());
+                let mut b_st = mem.replace(&mut self.s_pat.b_st, vec.Vec::<u8>.new());
+                let mut b_sc = mem.replace(&mut self.s_pat.b_sc, vec.Vec::<u32>.new());
+                let mut cur_sc = mem.replace(&mut self.s_pat.cur_sc, vec.Vec::<u32>.new());
+                b_vals.clear();
+                b_st.clear();
+                b_sc.clear();
+                for k in arlo..arhi {
+                    let ktk = self.s_pat.r_top.as_slice()[k];
+                    let khi = self.s_pat.r_hi.as_slice()[k];
+                    let klo = self.s_pat.r_lo.as_slice()[k];
+                    let fail_row = self.next_match_row(mid, k + 1, ktk, khi, klo);
+                    let fail = self.match_target(mid, fail_row);
+                    self.restore_match_snap(mid);
+                    self.switch_to(self.s_pat.r_blk.as_slice()[k]);
+                    self.push_scope(x);
+                    if !self.going() { break; }
+                    let pat = self.s_pat.r_pat.as_slice()[k];
+                    let alt_ok = self.run_pat(x, pat, e_scrut, lw.M_MOVE, fail, switch_mode);
+                    if !self.going() { break; }
+                    if !alt_ok {
+                        if self.open() {
+                            self.internal(x.tree.tok.as_slice()[pat as usize], "pattern failed without terminating block");
+                            break;
+                        }
+                        self.f.cut_scopes(sc_base);
+                        continue;
+                    }
+                    if !self.open() {
+                        self.f.cut_scopes(sc_base);
+                        continue;
+                    }
+                    if gb == NONE {
+                        self.commit(x, pat, e_scrut);
+                        if !self.going() { break; }
+                    }
+                    let mut br_args = vec.Vec::<u64>.with_capacity(ls.len() + 1);
+                    for i in 0..ls.len() {
+                        let l = ls.as_slice()[i] as usize;
+                        let mut v = if l < self.f.vals.len() then self.f.vals.as_slice()[l] else lw.NO;
+                        if v == lw.NO {
+                            v = self.dummy(x, self.l_ty.as_slice()[l]);
+                        }
+                        br_args.push(v);
+                    }
+                    if taken != lw.NO {
+                        br_args.push(self.int((k - arlo) as u64));
+                    }
+                    self.br(shared, br_args.as_slice());
+                    cur_sc.clear();
+                    self.f.take_scope(&mut cur_sc);
+                    if has_bound {
+                        let mut s1 = vec.Vec::<u64>.with_capacity(b_sc.len());
+                        let mut s2 = vec.Vec::<u64>.with_capacity(cur_sc.len());
+                        for i in 0..b_sc.len() { s1.push(b_sc.as_slice()[i] as u64); }
+                        for i in 0..cur_sc.len() { s2.push(cur_sc.as_slice()[i] as u64); }
+                        let p1 = sort.sort_perm(s1.as_slice());
+                        let p2 = sort.sort_perm(s2.as_slice());
+                        let mut same = p1.len() == p2.len();
+                        if same {
+                            for i in 0..p1.len() {
+                                if s1.as_slice()[p1.as_slice()[i] as usize] != s2.as_slice()[p2.as_slice()[i] as usize] {
+                                    same = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !same {
+                            self.internal(x.tree.tok.as_slice()[pat as usize], "or-pattern alternatives bind differently");
+                            break;
+                        }
+                        let mut st_copy = vec.Vec::<u8>.new();
+                        st_copy.extend_from_slice(self.f.st.as_slice());
+                        self.merge_states(x, &mut b_st, st_copy.as_slice());
+                    } else {
+                        b_vals.clear();
+                        b_st.clear();
+                        let _ = self.f.save_env(&mut b_vals, &mut b_st);
+                        b_sc.clear();
+                        b_sc.extend_from_slice(cur_sc.as_slice());
+                        has_bound = true;
+                    }
+                }
+                if has_bound && self.going() {
+                    self.f.restore_env(b_vals.as_slice(), b_st.as_slice());
+                    self.f.put_scope(b_sc.as_slice());
+                    for i in 0..ls.len() {
+                        let l = ls.as_slice()[i] as usize;
+                        self.f.vals.as_mut_slice()[l] = params.as_slice()[i];
+                    }
+                    ok = true;
+                }
+                self.s_pat.ls = ls;
+                self.s_pat.params = params;
+                self.s_pat.b_vals = b_vals;
+                self.s_pat.b_st = b_st;
+                self.s_pat.b_sc = b_sc;
+                self.s_pat.cur_sc = cur_sc;
+                if !self.going() { return; }
+            }
+            if ok {
+                if guard != NONE && gb != NONE {
+                    self.switch_to(gb);
+                    let bt = self.t_bool();
+                    let gv_lo = self.s_pat.guard_save.len() as% u32;
+                    self.s_pat.guard_save.extend_from_slice(self.guard_st.as_slice());
+                    let gv_n = (self.s_pat.guard_save.len() as% u32) - gv_lo;
+                    let gbs_lo = self.s_pat.guard_save.len() as% u32;
+                    self.s_pat.guard_save.extend_from_slice(self.f.st.as_slice());
+                    let gbs_n = (self.s_pat.guard_save.len() as% u32) - gbs_lo;
+                    self.s_pat.m_gv_lo.as_mut_slice()[mid] = gv_lo;
+                    self.s_pat.m_gv_n.as_mut_slice()[mid] = gv_n;
+                    self.s_pat.m_gbs_lo.as_mut_slice()[mid] = gbs_lo;
+                    self.s_pat.m_gbs_n.as_mut_slice()[mid] = gbs_n;
+                    self.s_pat.m_gon.as_mut_slice()[mid] = self.guard_on;
+                    self.s_pat.m_gmoved.as_mut_slice()[mid] = self.guard_moved;
+                    self.guard_on = true;
+                    self.guard_st.clear();
+                    self.guard_st.extend_from_slice(self.f.st.as_slice());
+                    self.guard_moved = false;
+                    self.begin_temps(x, guard);
+                    if !self.going() { return; }
+                    self.phase(top, PH_GUARD);
+                    self.push_expr(guard, bt);
+                    return;
+                }
+                self.enter_match_arm_body(x, top, mid, ai, is_expr);
+                return;
+            }
+            self.f.cut_scopes(sc_base);
+            let next_cur = cur + 1;
+            self.s_pat.m_arm_cur.as_mut_slice()[mid] = next_cur as% u32;
+        }
+        if !self.going() { return; }
+        let unreach = self.s_pat.m_unreach.as_slice()[mid];
+        if unreach != NONE {
+            self.switch_to(unreach);
+            self.unreachable();
+        }
+        let j = self.s_pat.m_join.as_slice()[mid];
+        let vt = self.s_pat.m_vt.as_slice()[mid];
+        let reached = self.enter_live(x, j);
+        self.pop_values(self.values() - e_scrut);
+        self.free_match(mid);
+        self.pop_frame();
+        if !reached {
+            if is_expr { self.never_value(); }
+            return;
+        }
+        if is_expr {
+            let jv = lw.opnd(model.O_VALUE, self.f.jv.as_slice()[self.f.j_pre_lo.as_slice()[j as usize] as usize]);
+            self.value(jv, vt);
+        }
+    }
+
+    fn enter_match_arm_body(&mut self, x: &lw.In, top: usize, mid: usize, ai: usize, is_expr: bool) {
+        let bb = self.s_pat.a_bb.as_slice()[ai];
+        let gb = self.s_pat.a_gb.as_slice()[ai];
+        let body = self.s_pat.a_body.as_slice()[ai];
+        let arlo = self.s_pat.a_rlo.as_slice()[ai] as usize;
+        let arhi = self.s_pat.a_rhi.as_slice()[ai] as usize;
+        let e_scrut = self.f_vb.as_slice()[top] as usize;
+        self.switch_to(bb);
+        if arhi - arlo == 1 {
+            let p0 = self.s_pat.r_pat.as_slice()[arlo];
+            self.commit(x, p0, e_scrut);
+        } else if gb != NONE {
+            let taken = self.s_pat.m_taken.as_slice()[mid];
+            let mut pats = mem.replace(&mut self.s_pat.pats, vec.Vec::<u32>.new());
+            pats.clear();
+            pats.extend_from_slice(&self.s_pat.r_pat.as_slice()[arlo..arhi]);
+            self.commit_taken(x, taken, pats.as_slice(), e_scrut);
+            self.s_pat.pats = pats;
+        }
+        if !self.going() { return; }
+        if is_expr {
+            let vt = self.s_pat.m_vt.as_slice()[mid];
+            self.begin_temps(x, body);
+            if !self.going() { return; }
+            self.phase(top, PH_EXPR_BODY);
+            self.push_expr(body, vt);
+        } else {
+            self.phase(top, PH_STMT_BODY);
+            self.push_block(body);
+        }
     }
 }

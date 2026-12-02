@@ -1,30 +1,199 @@
-// The private state of the patterns and matches (`lw_pat`, `lw_match`). Only those files
-// read or write it; whoever writes them owns this file and adds what they need here (a
-// field with its value in `new` and in `reset`), never to `lw.Lower`.
+// The private state of patterns and matches (`lw_pat`, `lw_match`). Only those files read or
+// write it. Active `match` frames allocate records on the stacks below and truncate them back on
+// exit so nested matches in scrutinees, guards, and arm bodies never collide.
 import std.vec;
 
+// Private frame op for `lw_match` (inside 64..95).
+pub const FM_MATCH: u8 = 67;
+
+// Top-level pattern classification for `match` switch construction.
+pub const TOP_ANY: u8 = 0;
+pub const TOP_VAL: u8 = 1;
+pub const TOP_COMPLEX: u8 = 2;
+
 pub struct St {
-    // the words of the patterns and matches being lowered, a stack
-    pub words: vec.Vec<u32>,
-    // the rows of the matches being lowered: (case value, block) words
-    pub rows: vec.Vec<u64>,
-    // per row of the matches being lowered: its test is made
-    pub tested: vec.Vec<bool>,
+    // Per active `match` (`mid`): metadata and pool bases.
+    pub m_vt: vec.Vec<u32>,
+    pub m_join: vec.Vec<u32>,
+    pub m_unreach: vec.Vec<u32>,
+    pub m_scrut: vec.Vec<u32>,
+    pub m_switch: vec.Vec<bool>,
+    pub m_arm_lo: vec.Vec<u32>,
+    pub m_arm_n: vec.Vec<u32>,
+    pub m_arm_cur: vec.Vec<u32>,
+    pub m_row_lo: vec.Vec<u32>,
+    pub m_row_n: vec.Vec<u32>,
+    pub m_sc_base: vec.Vec<u32>,
+    pub m_ev_lo: vec.Vec<u32>,
+    pub m_ev_n: vec.Vec<u32>,
+    pub m_es_lo: vec.Vec<u32>,
+    pub m_es_n: vec.Vec<u32>,
+    pub m_taken: vec.Vec<u64>,
+    pub m_gv_lo: vec.Vec<u32>,
+    pub m_gv_n: vec.Vec<u32>,
+    pub m_gon: vec.Vec<bool>,
+    pub m_gmoved: vec.Vec<bool>,
+    pub m_gbs_lo: vec.Vec<u32>,
+    pub m_gbs_n: vec.Vec<u32>,
+
+    // Arms pool across active matches (`m_arm_lo .. m_arm_lo + m_arm_n`).
+    pub a_guard: vec.Vec<u32>,
+    pub a_body: vec.Vec<u32>,
+    pub a_rlo: vec.Vec<u32>,
+    pub a_rhi: vec.Vec<u32>,
+    pub a_gb: vec.Vec<u32>,
+    pub a_bb: vec.Vec<u32>,
+    pub a_gfail: vec.Vec<u32>,
+
+    // Alternative rows pool across active matches (`m_row_lo .. m_row_lo + m_row_n`).
+    pub r_pat: vec.Vec<u32>,
+    pub r_blk: vec.Vec<u32>,
+    pub r_top: vec.Vec<u8>,
+    pub r_hi: vec.Vec<u64>,
+    pub r_lo: vec.Vec<u64>,
+
+    // Saved environments (`save_env`) and guard state snapshots across active matches.
+    pub env_vals: vec.Vec<u64>,
+    pub env_st: vec.Vec<u8>,
+    pub guard_save: vec.Vec<u8>,
+
+    // Scratch buffers for synchronous pattern walks and commits (never live across a child frame).
+    pub tk_node: vec.Vec<u32>,
+    pub tk_kind: vec.Vec<u8>,
+    pub tk_mode: vec.Vec<u8>,
+    pub tk_skip: vec.Vec<bool>,
+    pub pj_kind: vec.Vec<u8>,
+    pub pj_a: vec.Vec<u32>,
+    pub pj_b: vec.Vec<u32>,
+    pub pj_op: vec.Vec<u64>,
+    pub pj_ty: vec.Vec<u32>,
+    pub pj_tok: vec.Vec<u32>,
+    pub fts: vec.Vec<u32>,
+    pub ls: vec.Vec<u32>,
+    pub params: vec.Vec<u64>,
+    pub b_vals: vec.Vec<u64>,
+    pub b_st: vec.Vec<u8>,
+    pub b_sc: vec.Vec<u32>,
+    pub cur_sc: vec.Vec<u32>,
+    pub pats: vec.Vec<u32>,
 }
 
 pub fn new() -> St {
     return St.{
-        words: vec.Vec::<u32>.new(),
-        rows: vec.Vec::<u64>.new(),
-        tested: vec.Vec::<bool>.new(),
+        m_vt: vec.Vec::<u32>.new(),
+        m_join: vec.Vec::<u32>.new(),
+        m_unreach: vec.Vec::<u32>.new(),
+        m_scrut: vec.Vec::<u32>.new(),
+        m_switch: vec.Vec::<bool>.new(),
+        m_arm_lo: vec.Vec::<u32>.new(),
+        m_arm_n: vec.Vec::<u32>.new(),
+        m_arm_cur: vec.Vec::<u32>.new(),
+        m_row_lo: vec.Vec::<u32>.new(),
+        m_row_n: vec.Vec::<u32>.new(),
+        m_sc_base: vec.Vec::<u32>.new(),
+        m_ev_lo: vec.Vec::<u32>.new(),
+        m_ev_n: vec.Vec::<u32>.new(),
+        m_es_lo: vec.Vec::<u32>.new(),
+        m_es_n: vec.Vec::<u32>.new(),
+        m_taken: vec.Vec::<u64>.new(),
+        m_gv_lo: vec.Vec::<u32>.new(),
+        m_gv_n: vec.Vec::<u32>.new(),
+        m_gon: vec.Vec::<bool>.new(),
+        m_gmoved: vec.Vec::<bool>.new(),
+        m_gbs_lo: vec.Vec::<u32>.new(),
+        m_gbs_n: vec.Vec::<u32>.new(),
+        a_guard: vec.Vec::<u32>.new(),
+        a_body: vec.Vec::<u32>.new(),
+        a_rlo: vec.Vec::<u32>.new(),
+        a_rhi: vec.Vec::<u32>.new(),
+        a_gb: vec.Vec::<u32>.new(),
+        a_bb: vec.Vec::<u32>.new(),
+        a_gfail: vec.Vec::<u32>.new(),
+        r_pat: vec.Vec::<u32>.new(),
+        r_blk: vec.Vec::<u32>.new(),
+        r_top: vec.Vec::<u8>.new(),
+        r_hi: vec.Vec::<u64>.new(),
+        r_lo: vec.Vec::<u64>.new(),
+        env_vals: vec.Vec::<u64>.new(),
+        env_st: vec.Vec::<u8>.new(),
+        guard_save: vec.Vec::<u8>.new(),
+        tk_node: vec.Vec::<u32>.new(),
+        tk_kind: vec.Vec::<u8>.new(),
+        tk_mode: vec.Vec::<u8>.new(),
+        tk_skip: vec.Vec::<bool>.new(),
+        pj_kind: vec.Vec::<u8>.new(),
+        pj_a: vec.Vec::<u32>.new(),
+        pj_b: vec.Vec::<u32>.new(),
+        pj_op: vec.Vec::<u64>.new(),
+        pj_ty: vec.Vec::<u32>.new(),
+        pj_tok: vec.Vec::<u32>.new(),
+        fts: vec.Vec::<u32>.new(),
+        ls: vec.Vec::<u32>.new(),
+        params: vec.Vec::<u64>.new(),
+        b_vals: vec.Vec::<u64>.new(),
+        b_st: vec.Vec::<u8>.new(),
+        b_sc: vec.Vec::<u32>.new(),
+        cur_sc: vec.Vec::<u32>.new(),
+        pats: vec.Vec::<u32>.new(),
     };
 }
 
 impl St {
-    // Back to empty, for the next job.
     pub fn reset(&mut self) {
-        self.words.clear();
-        self.rows.clear();
-        self.tested.clear();
+        self.m_vt.clear();
+        self.m_join.clear();
+        self.m_unreach.clear();
+        self.m_scrut.clear();
+        self.m_switch.clear();
+        self.m_arm_lo.clear();
+        self.m_arm_n.clear();
+        self.m_arm_cur.clear();
+        self.m_row_lo.clear();
+        self.m_row_n.clear();
+        self.m_sc_base.clear();
+        self.m_ev_lo.clear();
+        self.m_ev_n.clear();
+        self.m_es_lo.clear();
+        self.m_es_n.clear();
+        self.m_taken.clear();
+        self.m_gv_lo.clear();
+        self.m_gv_n.clear();
+        self.m_gon.clear();
+        self.m_gmoved.clear();
+        self.m_gbs_lo.clear();
+        self.m_gbs_n.clear();
+        self.a_guard.clear();
+        self.a_body.clear();
+        self.a_rlo.clear();
+        self.a_rhi.clear();
+        self.a_gb.clear();
+        self.a_bb.clear();
+        self.a_gfail.clear();
+        self.r_pat.clear();
+        self.r_blk.clear();
+        self.r_top.clear();
+        self.r_hi.clear();
+        self.r_lo.clear();
+        self.env_vals.clear();
+        self.env_st.clear();
+        self.guard_save.clear();
+        self.tk_node.clear();
+        self.tk_kind.clear();
+        self.tk_mode.clear();
+        self.tk_skip.clear();
+        self.pj_kind.clear();
+        self.pj_a.clear();
+        self.pj_b.clear();
+        self.pj_op.clear();
+        self.pj_ty.clear();
+        self.pj_tok.clear();
+        self.fts.clear();
+        self.ls.clear();
+        self.params.clear();
+        self.b_vals.clear();
+        self.b_st.clear();
+        self.b_sc.clear();
+        self.cur_sc.clear();
+        self.pats.clear();
     }
 }

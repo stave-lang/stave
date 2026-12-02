@@ -1,19 +1,39 @@
-// The private state of the closures, threads, contracts, dispatch bodies, and vector code (`lw_closure`, `lw_contract`, `lw_dispatch`, `lw_simd`). Only those files
-// read or write it; whoever writes them owns this file and adds what they need here (a
-// field with its value in `new` and in `reset`), never to `lw.Lower`.
+// Private state and private frame opcodes for closures, threads, contracts, dispatch bodies,
+// and vector ops (`lw_closure`, `lw_contract`, `lw_dispatch`, `lw_simd`).
+import std.idx;
 import std.vec;
 
+const NONE: u32 = idx.NONE;
+
+// Closure and thread frame opcodes (`lw_closure`, range 129..159).
+pub const FC_SCOPE: u8 = 129;
+pub const FC_SPAWN: u8 = 130;
+
+// Contract and SIMD frame opcodes (`lw_contract`, `lw_simd`, range 164..191).
+pub const FC_CHECK: u8 = 164;
+pub const FC_TEST_CHK: u8 = 166;
+pub const FC_VEC_CALL: u8 = 167;
+
 pub struct St {
-    // the words of the closure and clause frames, a stack
+    // 32-bit word stack for open closure, contract, and SIMD frames.
     pub words: vec.Vec<u32>,
-    // per closure body of the job, by k: a lowered body evaluates it
-    pub reached: vec.Vec<bool>,
+    // Last `env_type` answer for the current job's closure environment.
+    pub env_tup: u32,
+    pub env_ptr: u32,
+    pub env_loc: vec.Vec<u32>,
+    pub env_ref: vec.Vec<u32>,
+    // 64-bit operand stack for open contract and SIMD frames.
+    pub opnds: vec.Vec<u64>,
 }
 
 pub fn new() -> St {
     return St.{
         words: vec.Vec::<u32>.new(),
-        reached: vec.Vec::<bool>.new(),
+        env_tup: NONE,
+        env_ptr: NONE,
+        env_loc: vec.Vec::<u32>.new(),
+        env_ref: vec.Vec::<u32>.new(),
+        opnds: vec.Vec::<u64>.new(),
     };
 }
 
@@ -21,6 +41,10 @@ impl St {
     // Back to empty, for the next job.
     pub fn reset(&mut self) {
         self.words.clear();
-        self.reached.clear();
+        self.env_tup = NONE;
+        self.env_ptr = NONE;
+        self.env_loc.clear();
+        self.env_ref.clear();
+        self.opnds.clear();
     }
 }

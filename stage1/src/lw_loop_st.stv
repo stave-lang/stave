@@ -1,26 +1,135 @@
-// The private state of the `for` loops (`lw_loop`, `lw_chunk`). Only those files
-// read or write it; whoever writes them owns this file and adds what they need here (a
-// field with its value in `new` and in `reset`), never to `lw.Lower`.
+// The private state of `for` and SIMD chunk loops (`lw_loop`, `lw_chunk`). Active loops allocate
+// records by index stored in their frame words and truncate them back on exit so nested loops in
+// range bounds, iterables, bodies, and tails never collide.
 import std.vec;
 
+// Private frame op for `lw_chunk` (inside 97..127).
+pub const FL_CHUNK: u8 = 97;
+
+// Tail forms of a chunk loop.
+pub const TK_NONE: u8 = 0;
+pub const TK_MASKED: u8 = 1;
+pub const TK_SCALAR: u8 = 2;
+pub const TK_EXACT: u8 = 3;
+
 pub struct St {
-    // the words of the loops being lowered, a stack
-    pub words: vec.Vec<u32>,
-    // the operands the open loops keep across their bodies
-    pub opnds: vec.Vec<u64>,
+    // Active element `for` loops (`lid`).
+    pub f_pat: vec.Vec<u32>,
+    pub f_iter: vec.Vec<u32>,
+    pub f_body: vec.Vec<u32>,
+    pub f_elem: vec.Vec<u32>,
+    pub f_inc: vec.Vec<bool>,
+    pub f_outer_sc: vec.Vec<bool>,
+    pub f_head: vec.Vec<u32>,
+    pub f_exit: vec.Vec<u32>,
+    pub f_start: vec.Vec<u64>,
+
+    // Active chunk loops (`cid`).
+    pub c_stmt: vec.Vec<u32>,
+    pub c_pat: vec.Vec<u32>,
+    pub c_iter: vec.Vec<u32>,
+    pub c_body: vec.Vec<u32>,
+    pub c_tail: vec.Vec<u32>,
+    pub c_tk: vec.Vec<u8>,
+    pub c_bind_t: vec.Vec<u32>,
+    pub c_vt: vec.Vec<u32>,
+    pub c_lane: vec.Vec<u32>,
+    pub c_lanes: vec.Vec<u32>,
+    pub c_by_ref: vec.Vec<bool>,
+    pub c_s: vec.Vec<u64>,
+    pub c_n: vec.Vec<u64>,
+    pub c_i: vec.Vec<u64>,
+    pub c_j: vec.Vec<u64>,
+    pub c_head: vec.Vec<u32>,
+    pub c_exit: vec.Vec<u32>,
+    pub c_ta: vec.Vec<u32>,
+    pub c_tb: vec.Vec<u32>,
+    pub c_ev_lo: vec.Vec<u32>,
+    pub c_ev_n: vec.Vec<u32>,
+    pub c_es_lo: vec.Vec<u32>,
+    pub c_es_n: vec.Vec<u32>,
+
+    pub env_vals: vec.Vec<u64>,
+    pub env_st: vec.Vec<u8>,
+    pub cargs: vec.Vec<u32>,
 }
 
 pub fn new() -> St {
     return St.{
-        words: vec.Vec::<u32>.new(),
-        opnds: vec.Vec::<u64>.new(),
+        f_pat: vec.Vec::<u32>.new(),
+        f_iter: vec.Vec::<u32>.new(),
+        f_body: vec.Vec::<u32>.new(),
+        f_elem: vec.Vec::<u32>.new(),
+        f_inc: vec.Vec::<bool>.new(),
+        f_outer_sc: vec.Vec::<bool>.new(),
+        f_head: vec.Vec::<u32>.new(),
+        f_exit: vec.Vec::<u32>.new(),
+        f_start: vec.Vec::<u64>.new(),
+        c_stmt: vec.Vec::<u32>.new(),
+        c_pat: vec.Vec::<u32>.new(),
+        c_iter: vec.Vec::<u32>.new(),
+        c_body: vec.Vec::<u32>.new(),
+        c_tail: vec.Vec::<u32>.new(),
+        c_tk: vec.Vec::<u8>.new(),
+        c_bind_t: vec.Vec::<u32>.new(),
+        c_vt: vec.Vec::<u32>.new(),
+        c_lane: vec.Vec::<u32>.new(),
+        c_lanes: vec.Vec::<u32>.new(),
+        c_by_ref: vec.Vec::<bool>.new(),
+        c_s: vec.Vec::<u64>.new(),
+        c_n: vec.Vec::<u64>.new(),
+        c_i: vec.Vec::<u64>.new(),
+        c_j: vec.Vec::<u64>.new(),
+        c_head: vec.Vec::<u32>.new(),
+        c_exit: vec.Vec::<u32>.new(),
+        c_ta: vec.Vec::<u32>.new(),
+        c_tb: vec.Vec::<u32>.new(),
+        c_ev_lo: vec.Vec::<u32>.new(),
+        c_ev_n: vec.Vec::<u32>.new(),
+        c_es_lo: vec.Vec::<u32>.new(),
+        c_es_n: vec.Vec::<u32>.new(),
+        env_vals: vec.Vec::<u64>.new(),
+        env_st: vec.Vec::<u8>.new(),
+        cargs: vec.Vec::<u32>.new(),
     };
 }
 
 impl St {
-    // Back to empty, for the next job.
     pub fn reset(&mut self) {
-        self.words.clear();
-        self.opnds.clear();
+        self.f_pat.clear();
+        self.f_iter.clear();
+        self.f_body.clear();
+        self.f_elem.clear();
+        self.f_inc.clear();
+        self.f_outer_sc.clear();
+        self.f_head.clear();
+        self.f_exit.clear();
+        self.f_start.clear();
+        self.c_stmt.clear();
+        self.c_pat.clear();
+        self.c_iter.clear();
+        self.c_body.clear();
+        self.c_tail.clear();
+        self.c_tk.clear();
+        self.c_bind_t.clear();
+        self.c_vt.clear();
+        self.c_lane.clear();
+        self.c_lanes.clear();
+        self.c_by_ref.clear();
+        self.c_s.clear();
+        self.c_n.clear();
+        self.c_i.clear();
+        self.c_j.clear();
+        self.c_head.clear();
+        self.c_exit.clear();
+        self.c_ta.clear();
+        self.c_tb.clear();
+        self.c_ev_lo.clear();
+        self.c_ev_n.clear();
+        self.c_es_lo.clear();
+        self.c_es_n.clear();
+        self.env_vals.clear();
+        self.env_st.clear();
+        self.cargs.clear();
     }
 }

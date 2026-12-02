@@ -922,7 +922,7 @@ test fn assignments_let_and_control_flow_frames() {
     debug.assert(lo.binding_ty(&x, cm_pat) == u32_t, "binding_ty returns local type for let mut pattern");
     lo.enter_let(&x, s_let);
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_PAT && lo.f_op.as_slice()[lo.frames() - 1] == lw.F_BIND, "single-name let reaches F_BIND without U_TEMP");
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 0 && lo.f.vals.as_slice()[lo.local_at(c_pat) as usize] != lw.NO, "single-name let completes F_BIND without U_TEMP");
     while lo.frames() > 0 { lo.pop_frame(); }
     let nv2 = lo.values();
     lo.pop_values(nv2);
@@ -1090,14 +1090,14 @@ test fn rejecting_error_and_unbuilt_arms() {
         debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "unknown lit_frame op");
         lo.state = lw.S_OK;
 
-        // unbuilt match stmt -> U_MATCH
+        // match stmt completes cleanly now that F_MATCH lowers
         lo.enter_stmt(&x, ms);
         lo.run(&x, &mut m);
-        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_MATCH, "match stmt forwards U_MATCH");
-        while lo.frames() > 0 { lo.pop_frame(); }
-        lo.state = lw.S_OK;
+        debug.assert(lo.state == lw.S_OK && lo.frames() == 0, "match stmt completes cleanly");
 
         // closed path f_expr -> clean S_OK + never_value; deep depth -> S_INTERNAL
+        let b_unr = lo.create_block();
+        lo.switch_to(b_unr);
         lo.unreachable();
         lo.push_expr(0, NONE);
         lo.run(&x, &mut m);
@@ -1150,7 +1150,7 @@ test fn rejecting_error_and_unbuilt_arms() {
         lo.state = lw.S_OK;
     }
 
-    // unbuilt for stmt -> U_LOOP
+    // for stmt completes cleanly now that F_FOR lowers
     let (ef, mut lof) = env_new("fn f() { for i in 0u32..3u32 {} }\n");
     open_fn(&ef, &mut lof, "f", none32.as_slice());
     let xf = mk_in(&ef);
@@ -1158,7 +1158,7 @@ test fn rejecting_error_and_unbuilt_arms() {
     let fs = row_at(&ef, &lof, "for i in", 0, node_kinds.KIND_STMT);
     lof.enter_stmt(&xf, fs);
     lof.run(&xf, &mut mf);
-    debug.assert(lof.state == lw.S_PARTIAL && lof.why == lw.U_LOOP, "for stmt forwards U_LOOP");
+    debug.assert(lof.state == lw.S_OK && lof.frames() == 0, "for stmt completes cleanly");
 
     // non-constant array length in lower_type -> U_CONST_VALUE
     let (el, mut lol) = env_new("fn h(n: usize) -> [u32; n] { return [0u32; 0]; }\n");
