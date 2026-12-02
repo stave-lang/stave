@@ -459,7 +459,7 @@ impl FnVerifier<'_> {
     fn aligned(&self, mo: simd::MemOperand, lane: LaneTy, n: u32) -> R {
         let bytes = lane.bits() / 8 * n;
         match mo.align {
-            Some(a) if a >= bytes => Ok(()),
+            Some(a) if a >= bytes && a.is_power_of_two() && a <= crate::types::MAX_SLICE_ALIGN => Ok(()),
             _ => Err(format!("aligned vector access needs a slice aligned to {bytes} bytes")),
         }
     }

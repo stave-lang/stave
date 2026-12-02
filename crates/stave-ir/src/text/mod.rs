@@ -30,7 +30,7 @@ use crate::bounds;
 use crate::ir::{FuncId, Module};
 use crate::layout::Layouts;
 use crate::types::CanonError;
-use crate::verify::{VerifyError, verify_func_body, verify_target, verify_types};
+use crate::verify::{VerifyError, verify_func_body_with, verify_target, verify_types_and_layouts};
 
 /// At most this many errors are reported.
 pub const MAX_ERRORS: usize = 100;
@@ -317,12 +317,12 @@ fn check_data_inside_statics(errs: &mut Vec<ReadError>, i: usize, s: &build::Sta
 /// the header's target.
 fn verify(l: &Loaded) -> Result<(), Vec<ReadError>> {
     let m = &l.module;
-    let mut errs: Vec<VerifyError> = match verify_types(m) {
-        Ok(es) => es,
+    let (mut errs, layouts) = match verify_types_and_layouts(m) {
+        Ok(ok) => ok,
         Err(es) => return Err(es.iter().map(|e| locate(l, e)).take(MAX_ERRORS).collect()),
     };
     for f in 0..m.funcs.len() {
-        errs.extend(verify_func_body(m, FuncId(f as u32), l.header.level));
+        errs.extend(verify_func_body_with(m, &layouts, FuncId(f as u32), l.header.level));
         if errs.len() >= MAX_ERRORS {
             break;
         }
@@ -366,7 +366,11 @@ fn verify_error_line(map: &LineMap, e: &VerifyError) -> u32 {
     match (e.block, e.inst) {
         (_, Some(i)) => f.insts.get(i as usize).copied().unwrap_or(f.header),
         (Some(b), None) => {
-            let lines = if e.msg.starts_with("b0 params") { &f.blocks } else { &f.terms };
+            let lines = if e.msg.starts_with("b0 params") || e.msg.contains(": value type ") {
+                &f.blocks
+            } else {
+                &f.terms
+            };
             lines.get(b.index()).copied().unwrap_or(f.header)
         }
         (None, None) => f.header,

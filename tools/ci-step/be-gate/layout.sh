@@ -30,7 +30,7 @@
 lay_min_compared=2262
 lay_min_types=242107
 lay_min_fixed_accept=40
-lay_min_fixed_refuse=36
+lay_min_fixed_refuse=37
 lay_dir="$OUT/layout"
 lay_fixed="$lay_dir/fixed"
 mkdir -p "$lay_dir"

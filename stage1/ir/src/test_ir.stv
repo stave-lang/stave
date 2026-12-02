@@ -11,6 +11,7 @@ import print;
 import read;
 import test_scramble;
 import verify;
+import vtypes;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -23,6 +24,20 @@ fn text(lines: &[&str]) -> vec.Vec<u8> {
         v.push(10);
     }
     return v;
+}
+
+// Whether any fault's message contains s.
+fn any_has(ld: &read.Loaded, s: &str) -> bool {
+    let p = mem.str_bytes(s);
+    for k in 0..ld.errs.len() {
+        let m = ld.errs.msg.row(k);
+        if p.len() <= m.len() {
+            for i in 0..m.len() - p.len() + 1 {
+                if m[i..i + p.len()].eq(p) { return true; }
+            }
+        }
+    }
+    return false;
 }
 
 // Whether the first fault's message contains s.
@@ -302,13 +317,13 @@ fn canon_prints(src: &[u8], want: &[u8], what: &str) {
 }
 
 fn types_text() -> vec.Vec<u8> {
-    let lines = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "decl d0 struct a.S", "decl d1 struct a.Unused", "type t0 slice t2 align 0", "type t1 adt d0 5", "type t2 int u 8", "type t3 adt d0 -3", "type t4 slice t2", "type t5 adt d1", "type t6 ref t3", "type t7 ref t1", "type t8 ref t0", "type t9 ref t4", "shape t1 struct t2", "shape t3 struct t2", "fn @0 a.f(t7, t6) {", "b0(%0: t7, %1: t6):", "  ret", "}", "fn @1 a.g(t8, t9)"];
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "decl d0 struct a.S", "decl d1 struct a.Unused", "type t0 slice t2 align 16", "type t1 adt d0 5", "type t2 int u 8", "type t3 adt d0 -3", "type t4 slice t2", "type t5 adt d1", "type t6 ref t3", "type t7 ref t1", "type t8 ref t0", "type t9 ref t4", "shape t1 struct t2", "shape t3 struct t2", "fn @0 a.f(t7, t6) {", "b0(%0: t7, %1: t6):", "  ret", "}", "fn @1 a.g(t8, t9)"];
     return text(&lines);
 }
 
 test fn types_are_p_then_s_in_canonical_order_and_unused_ones_go() {
-    let want = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "decl d0 struct a.S", "type t0 ref t2", "type t1 ref t3", "type t2 adt d0 -3", "type t3 adt d0 5", "type t4 int u 8", "type t5 ref t7", "type t6 ref t8", "type t7 slice t4", "type t8 slice t4 align 0", "shape t2 struct t4", "shape t3 struct t4", "fn @0 a.f(t1, t0) {", "b0(%0: t1, %1: t0):", "  ret", "}", "fn @1 a.g(t6, t5)"];
-    canon_prints(types_text().as_slice(), text(&want).as_slice(), "P (the body's), then S (shapes, bodiless fns); -3 before 5; no alignment before `align 0`");
+    let want = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "decl d0 struct a.S", "type t0 ref t2", "type t1 ref t3", "type t2 adt d0 -3", "type t3 adt d0 5", "type t4 int u 8", "type t5 ref t7", "type t6 ref t8", "type t7 slice t4", "type t8 slice t4 align 16", "shape t2 struct t4", "shape t3 struct t4", "fn @0 a.f(t1, t0) {", "b0(%0: t1, %1: t0):", "  ret", "}", "fn @1 a.g(t6, t5)"];
+    canon_prints(types_text().as_slice(), text(&want).as_slice(), "P (the body's), then S (shapes, bodiless fns); -3 before 5; no alignment before `align 16`");
 }
 
 test fn a_canonical_text_is_unchanged() {
@@ -452,4 +467,154 @@ test fn canon_undoes_every_scramble() {
             debug.assert(ld.ok(), "the verifier accepts the canonical module");
         }
     }
+}
+
+fn adt_chain_text(n: u32) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    bytes.push_str(&mut v, "stave.ir 4 \"x86_64-linux-v2\" debug checked\ndecl d0 struct a.S\ntype t0 int u 32\n");
+    for k in 1..n + 1 {
+        bytes.push_str(&mut v, "type t");
+        bytes.push_u32(&mut v, k);
+        bytes.push_str(&mut v, " adt d0 ");
+        bytes.push_u32(&mut v, k);
+        v.push(10);
+    }
+    for k in 1..n + 1 {
+        bytes.push_str(&mut v, "shape t");
+        bytes.push_u32(&mut v, k);
+        bytes.push_str(&mut v, " struct t");
+        bytes.push_u32(&mut v, k - 1);
+        v.push(10);
+    }
+    return v;
+}
+
+test fn bottom_up_layout_depth_limit_and_shallow_child() {
+    let ld_ok = load.load(adt_chain_text(1000).as_slice());
+    debug.assert(ld_ok.ok(), "1000-deep bottom-up struct chain passes");
+    let ld_deep = load.load(adt_chain_text(1001).as_slice());
+    debug.assert(!ld_deep.ok() && first_has(&ld_deep, "type nesting too deep"), "1001-deep bottom-up struct chain fails");
+
+    // Top-down TypeId order: t0 is too deep, but t1..t1000 stay L_OK without poisoning.
+    let mut v = vec.Vec::<u8>.new();
+    bytes.push_str(&mut v, "stave.ir 4 \"x86_64-linux-v2\" debug checked\ndecl d0 struct a.S\n");
+    let total: u32 = 1001;
+    for k in 0..total {
+        bytes.push_str(&mut v, "type t");
+        bytes.push_u32(&mut v, k);
+        bytes.push_str(&mut v, " adt d0 ");
+        bytes.push_u32(&mut v, k);
+        v.push(10);
+    }
+    bytes.push_str(&mut v, "type t1001 int u 32\n");
+    for k in 0..total {
+        bytes.push_str(&mut v, "shape t");
+        bytes.push_u32(&mut v, k);
+        bytes.push_str(&mut v, " struct t");
+        bytes.push_u32(&mut v, k + 1);
+        v.push(10);
+    }
+    let ld_top = read.read(v.as_slice());
+    debug.assert(ld_top.ok(), "top-down chain parses");
+    let sh = vtypes.shape_rows(&ld_top.m);
+    let lay = vtypes.Layouts.compute(&ld_top.m, sh.as_slice());
+    debug.assert(lay.err.as_slice()[0] == vtypes.L_TOO_DEEP, "t0 is too deep");
+    debug.assert(lay.err.as_slice()[1] == vtypes.L_OK && lay.size.as_slice()[1] == 4, "t1 not poisoned");
+    debug.assert(lay.err.as_slice()[1000] == vtypes.L_OK && lay.size.as_slice()[1000] == 4, "t1000 shallow child laid out");
+}
+
+test fn infinite_beats_too_deep_in_every_order() {
+    let mut v = vec.Vec::<u8>.new();
+    bytes.push_str(&mut v, "stave.ir 4 \"x86_64-linux-v2\" debug checked\n");
+    bytes.push_str(&mut v, "type t0 tuple t1\ntype t1 tuple t0\n");
+    let n: u32 = 1001;
+    for k in 0..n {
+        bytes.push_str(&mut v, "type t");
+        bytes.push_u32(&mut v, 2 + k);
+        bytes.push_str(&mut v, " tuple t");
+        bytes.push_u32(&mut v, 2 + k + 1);
+        v.push(10);
+    }
+    bytes.push_str(&mut v, "type t1003 int u 32\ntype t1004 tuple t2 t0\ntype t1005 tuple t0 t2\n");
+    let ld = read.read(v.as_slice());
+    debug.assert(ld.ok(), "sibling tie table parses");
+    let sh = vtypes.shape_rows(&ld.m);
+    let lay = vtypes.Layouts.compute(&ld.m, sh.as_slice());
+    debug.assert(lay.err.as_slice()[0] == vtypes.L_INFINITE, "cycle is infinite");
+    debug.assert(lay.err.as_slice()[2] == vtypes.L_TOO_DEEP, "deep chain is too deep");
+    debug.assert(lay.err.as_slice()[1004] == vtypes.L_INFINITE, "deep then cycle is infinite");
+    debug.assert(lay.err.as_slice()[1005] == vtypes.L_INFINITE, "cycle then deep is infinite");
+
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "stave.ir 4 \"x86_64-linux-v2\" debug checked\n");
+    for k in 0..n {
+        bytes.push_str(&mut b, "type t");
+        bytes.push_u32(&mut b, k);
+        bytes.push_str(&mut b, " tuple t");
+        bytes.push_u32(&mut b, k + 1);
+        b.push(10);
+    }
+    bytes.push_str(&mut b, "type t1001 tuple t1002\ntype t1002 tuple t1001 t1001\n");
+    let ldb = read.read(b.as_slice());
+    debug.assert(ldb.ok(), "below-limit cycle parses");
+    let shb = vtypes.shape_rows(&ldb.m);
+    let layb = vtypes.Layouts.compute(&ldb.m, shb.as_slice());
+    debug.assert(layb.err.as_slice()[0] == vtypes.L_INFINITE, "outermost reaches cycle below limit");
+    debug.assert(layb.err.as_slice()[1001] == vtypes.L_INFINITE, "cycle below limit is infinite");
+}
+
+test fn unsized_shapeless_values_and_fat_loads_are_rejected() {
+    let hdr = "stave.ir 4 \"x86_64-linux-v2\" debug checked";
+    let ok = [hdr, "decl d0 struct a.Z", "decl d1 struct a.N", "type t0 int u 8", "type t1 array t0 0", "type t2 str", "type t3 ref t2", "type t4 tuple", "type t5 adt d0", "type t6 ref mut t5", "type t7 adt d1", "type t8 ptr const t7", "shape t5 struct", "fn @0 a.ok(t4, t1, t3, t5, t8) -> t5 {", "b0(%0: t4, %1: t1, %2: t3, %3: t5, %4: t8):", "  %5 = slot t6", "  store () %5 %3", "  %6 = load t5 %5", "  ret %6", "}"];
+    debug.assert(load.load(text(&ok).as_slice()).ok(), "ZSTs, fat refs, and thin ptr to shapeless ADT pass");
+
+    let bad_param = [hdr, "type t0 str", "fn @0 a.f(t0)"];
+    debug.assert(first_has(&load.load(text(&bad_param).as_slice()), "has no layout"), "str param");
+    let bad_ret = [hdr, "type t0 int u 8", "type t1 slice t0", "fn @0 a.f() -> t1"];
+    debug.assert(first_has(&load.load(text(&bad_ret).as_slice()), "has no layout"), "slice ret");
+    let bad_noshape = [hdr, "decl d0 struct a.N", "type t0 adt d0", "fn @0 a.f(t0)"];
+    debug.assert(first_has(&load.load(text(&bad_noshape).as_slice()), "has no layout"), "shapeless param");
+    let bad_b1 = [hdr, "type t0 tuple", "type t1 str", "type t2 ref t1", "fn @0 a.f(t2) {", "b0(%0: t2):", "  br b1()", "b1(%1: t1):", "  ret", "}"];
+    let ld_b1 = load.load(text(&bad_b1).as_slice());
+    debug.assert(ld_b1.errs.len() == 1 && first_has(&ld_b1, "has no layout"), "b1 str param stops before typing");
+    let bad_slot = [hdr, "decl d0 struct a.N", "type t0 adt d0", "type t1 ref mut t0", "fn @0 a.f() {", "b0():", "  %0 = slot t1", "  ret", "}"];
+    debug.assert(any_has(&load.load(text(&bad_slot).as_slice()), "slot of unsized or shapeless type"), "shapeless slot");
+    let bad_load = [hdr, "type t0 int u 8", "type t1 str", "type t2 ref t1", "fn @0 a.f(t2) -> t0 {", "b0(%0: t2):", "  %1 = load t1 %0", "  ret 0", "}"];
+    let ld_load = load.load(text(&bad_load).as_slice());
+    debug.assert(ld_load.errs.len() == 1 && first_has(&ld_load, "has no layout"), "str load stops before typing");
+    let bad_load_fat = [hdr, "type t0 int u 8", "type t1 slice t0", "type t2 ref t1", "fn @0 a.f(t2) -> t0 {", "b0(%0: t2):", "  %1 = load t0 %0", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&bad_load_fat).as_slice()), "load through"), "fat load");
+    let bad_store = [hdr, "type t0 str", "type t1 ref mut t0", "type t2 ref t0", "fn @0 a.f(t1, t2) {", "b0(%0: t1, %1: t2):", "  store () %0 %1", "  ret", "}"];
+    debug.assert(first_has(&load.load(text(&bad_store).as_slice()), "store through fat pointer"), "fat store");
+    let bad_elem = [hdr, "decl d0 struct a.N", "type t0 adt d0", "type t1 ptr const t0", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = addr.elem t1 %0 1", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&bad_elem).as_slice()), "addr.elem of unsized or shapeless element"), "shapeless addr.elem");
+    let bad_pre = [hdr, "decl d0 struct a.N", "type t0 adt d0", "type t1 ptr const t0", "fn @0 a.f(t1) {", "b0(%0: t1):", "  mem.prefetch_read_l1 () %0 0", "  ret", "}"];
+    debug.assert(first_has(&load.load(text(&bad_pre).as_slice()), "prefetch of unsized or shapeless type"), "shapeless prefetch");
+}
+
+test fn slice_align_and_contract_failed_rules() {
+    let hdr = "stave.ir 4 \"x86_64-linux-v2\" debug checked";
+    for al in ["1", "16", "1048576"] {
+        let mut s = vec.Vec::<u8>.new();
+        bytes.push_str(&mut s, hdr);
+        bytes.push_str(&mut s, "\ntype t0 int u 8\ntype t1 slice t0 align ");
+        bytes.push_str(&mut s, al);
+        s.push(10);
+        debug.assert(load.load(s.as_slice()).ok(), "valid power-of-two slice align");
+    }
+    for al in ["0", "3", "17", "2097152"] {
+        let mut s = vec.Vec::<u8>.new();
+        bytes.push_str(&mut s, hdr);
+        bytes.push_str(&mut s, "\ntype t0 int u 8\ntype t1 slice t0 align ");
+        bytes.push_str(&mut s, al);
+        s.push(10);
+        let ld = load.load(s.as_slice());
+        debug.assert(!ld.ok() && first_has(&ld, "invalid slice alignment"), "invalid slice align rejected");
+    }
+    let bad_req = [hdr, "type t0 int u 32", "fn @0 runtime.panic.requires_failed() -> t0 known"];
+    debug.assert(first_has(&load.load(text(&bad_req).as_slice()), "must return unit"), "requires_failed non-unit");
+    let bad_ens = [hdr, "type t0 int u 32", "fn @0 runtime.panic.ensures_failed(t0) -> t0 known"];
+    debug.assert(first_has(&load.load(text(&bad_ens).as_slice()), "must return unit"), "ensures_failed non-unit");
+    let ok_req = [hdr, "type t0 int u 32", "fn @0 runtime.panic.requires_failed() known", "fn @1 runtime.panic.ensures_failed(t0) known"];
+    debug.assert(load.load(text(&ok_req).as_slice()).ok(), "contract failed with unit return passes");
 }

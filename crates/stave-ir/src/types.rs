@@ -273,6 +273,9 @@ pub enum CanonError {
 /// The deepest type nesting the recursive type algorithms (canonical compare, layout) accept.
 pub const MAX_TYPE_DEPTH: usize = 1_000;
 
+/// Largest slice alignment (`align <A>`) accepted in verified IR (`2^20`, matching `sema`).
+pub const MAX_SLICE_ALIGN: u32 = 1 << 20;
+
 /// Interned type table. Equal keys get equal ids.
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {

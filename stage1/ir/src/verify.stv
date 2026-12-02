@@ -31,6 +31,8 @@ pub struct V {
     pub sh: vec.Vec<u32>,
     pub lay: vtypes.Layouts,
     kt: known.Table,
+    kn_req: u32,
+    kn_ens: u32,
     intr_off: vec.Vec<u32>,
     intr_name: vec.Vec<u8>,
     intr_ret: vec.Vec<u8>,
@@ -64,6 +66,8 @@ pub fn verify(ld: &mut read.Loaded) {
         sh: vtypes.shape_rows(&ld.m),
         lay: vtypes.Layouts.{ size: vec.Vec::<u64>.new(), aln: vec.Vec::<u64>.new(), err: vec.Vec::<u8>.new() },
         kt: known.Table.new(),
+        kn_req: NONE,
+        kn_ens: NONE,
         intr_off: vec.Vec::<u32>.new(),
         intr_name: vec.Vec::<u8>.new(),
         intr_ret: vec.Vec::<u8>.new(),
@@ -98,6 +102,8 @@ pub fn verify(ld: &mut read.Loaded) {
     v.suf.extend_from_slice(&intrinsic_table.PTX_SUFFIX);
     v.ity_off.extend_from_slice(&known_items.ITY_NAME_OFF);
     v.ity.extend_from_slice(&known_items.ITY_NAME);
+    v.kn_req = v.kt.find(mem.str_bytes("runtime.panic.requires_failed"));
+    v.kn_ens = v.kt.find(mem.str_bytes("runtime.panic.ensures_failed"));
     let m = &ld.m;
     let er = &mut ld.errs;
     // the type table: acyclic, bounded depth
@@ -264,13 +270,26 @@ fn static_refs(m: &model.Module, st_size: &[u64], st_line: &[u32], me: &mut errs
 }
 
 // Vector types have a lane type and a valid lane count; mask types a width of 8, 16, 32, or 64
-// bits and such a count.
+// bits and such a count; explicit slice alignments are powers of two at most MAX_SLICE_ALIGN.
 fn lanes(m: &model.Module, ty_line: &[u32], me: &mut errs.Errs) {
     let mut e = vec.Vec::<u8>.new();
     for t in 0..m.types.len() {
         let id = t as% u32;
         let tag = m.types.tag_of(id);
         let n = m.types.b_of(id);
+        if tag == types.TK_SLICE {
+            let has = n != 0 || m.types.x(id).len() > 0;
+            if has && (n == 0 || (n & (n - 1)) != 0 || n > vtypes.MAX_SLICE_ALIGN) {
+                e.clear();
+                e.push(116);
+                bytes.push_u32(&mut e, id);
+                bytes.push_str(&mut e, ": invalid slice alignment (");
+                print.key_text(m, id, &mut e);
+                e.push(41);
+                me.add(errs.K_VERIFY, ty_line[t], 0, e.as_slice());
+            }
+            continue;
+        }
         let count_ok = vtypes.valid_lanes(n);
         let mut ok = true;
         if tag == types.TK_VECTOR {
@@ -518,8 +537,25 @@ impl V {
         out.extend_from_slice(row(self.ity_off.as_slice(), self.ity.as_slice(), x as usize));
     }
 
+    fn has_layout(&self, t: u32) -> bool {
+        return (t as usize) < self.lay.err.len() && self.lay.err.as_slice()[t as usize] == vtypes.L_OK;
+    }
+
+    fn check_val_layout(&mut self, m: &model.Module, t: u32, line: u32, er: &mut errs.Errs) {
+        if self.has_layout(t) { return; }
+        let _ = self.fail_t(m, "value type has no layout: ", t);
+        er.add(errs.K_VERIFY, line, 0, self.msg.as_slice());
+    }
+
     fn func(&mut self, m: &model.Module, f: usize, er: &mut errs.Errs, ln_f: &[u32], ln_b: &[u32], ln_t: &[u32], ln_i: &[u32]) {
         self.f = f;
+        // signature value types (params and return) must have a layout
+        let ps = m.fn_params.row(f);
+        for j in 0..ps.len() {
+            self.check_val_layout(m, ps[j], ln_f[f], er);
+        }
+        let fret = m.fn_ret.as_slice()[f];
+        if fret != NONE { self.check_val_layout(m, fret, ln_f[f], er); }
         // known items: the ABI signature the stages assume; only a report entry on the alt stack
         let flags = m.fn_flags.as_slice()[f];
         let kn = m.fn_known.as_slice()[f];
@@ -533,6 +569,14 @@ impl V {
                 e.extend_from_slice(self.kt.path(kn as usize));
                 e.push(96);
             }
+            self.msg = e;
+            er.add(errs.K_VERIFY, ln_f[f], 0, self.msg.as_slice());
+        }
+        if kn != NONE && (kn == self.kn_req || kn == self.kn_ens) && fret != NONE {
+            let mut e = vec.Vec::<u8>.new();
+            e.push(96);
+            e.extend_from_slice(self.kt.path(kn as usize));
+            bytes.push_str(&mut e, "` must return unit");
             self.msg = e;
             er.add(errs.K_VERIFY, ln_f[f], 0, self.msg.as_slice());
         }
@@ -598,7 +642,19 @@ impl V {
         self.blo = m.fn_blk_lo.as_slice()[f] as usize;
         let nb = m.fn_blk_n.as_slice()[f] as usize;
         let n0 = er.len();
-        // structure: b0 is no branch target; its params are the fn's params
+        // structure: value layouts, b0 is no branch target, and b0 params match the fn params
+        for b in self.blo..self.blo + nb {
+            let pv = m.blk_val_lo.as_slice()[b] as usize;
+            let pn2 = m.blk_param_n.as_slice()[b] as usize;
+            for j in 0..pn2 {
+                self.check_val_layout(m, m.val_ty.as_slice()[self.vlo + pv + j], ln_b[b], er);
+            }
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
+                let rt = m.ins_ty.as_slice()[i];
+                if rt != NONE { self.check_val_layout(m, rt, ln_i[i], er); }
+            }
+        }
         for b in self.blo..self.blo + nb {
             let tl = m.blk_tgt_lo.as_slice()[b] as usize;
             for g in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
@@ -1182,14 +1238,15 @@ impl V {
             if i > m.blk_ins_lo.as_slice()[self.blo] as usize && m.ins_op.as_slice()[i - 1] != ir_text_terminals.IR_T_KW_SLOT { return self.fail("slot after a non-slot instruction of b0 (slots are a prefix of b0)"); }
             let p = vtypes.pointee(m, ty);
             if p == NONE { return self.fail("slot result must be a pointer type"); }
-            if vtypes.is_unsized_pointee(m, p) { return self.fail("slot of an unsized type"); }
+            if !self.has_layout(p) { return self.fail_t(m, "slot of unsized or shapeless type ", p); }
             return true;
         }
         if op == ir_text_terminals.IR_T_KW_LOAD {
             if !self.arity(n, 1) || !self.res(ty) { return false; }
             let pt = self.opnd_ty(m, ol);
             if pt == NONE { return self.fail("load from a non-value"); }
-            if vtypes.pointee(m, pt) != ty { return self.fail_t(m, "load through ", pt); }
+            if vtypes.classify(m, pt).k != vtypes.K_PTR || vtypes.pointee(m, pt) != ty { return self.fail_t(m, "load through ", pt); }
+            if !self.has_layout(ty) { return self.fail_t(m, "load of unsized or shapeless type ", ty); }
             return true;
         }
         if op == ir_text_terminals.IR_T_KW_STORE {
@@ -1198,6 +1255,8 @@ impl V {
             if pt == NONE { return self.fail("store to a non-value"); }
             let p = vtypes.pointee(m, pt);
             if p == NONE { return self.fail("store through a non-pointer"); }
+            if vtypes.classify(m, pt).k != vtypes.K_PTR { return self.fail_t(m, "store through fat pointer ", pt); }
+            if !self.has_layout(p) { return self.fail_t(m, "store of unsized or shapeless type ", p); }
             return self.check_operand(m, ol + 1, p);
         }
         if op == ir_text_terminals.IR_T_ADDR_DOT_FIELD {
@@ -1206,6 +1265,7 @@ impl V {
             if pt == NONE { return self.fail("addr.field of a non-value"); }
             let rt = vtypes.pointee(m, pt);
             if rt == NONE { return self.fail("addr.field through a non-pointer"); }
+            if !self.has_layout(rt) { return self.fail_t(m, "addr.field of unsized or shapeless type ", rt); }
             let mut fs = vec.Vec::<u32>.new();
             if !vtypes.record_fields(m, self.sh.as_slice(), rt, &mut fs) { return self.fail_t(m, "addr.field of ", rt); }
             let (c, hi, lo) = self.int_const(m, ol + 1);
@@ -1220,6 +1280,7 @@ impl V {
             if pt == NONE { return self.fail("addr.enum_field of a non-value"); }
             let et = vtypes.pointee(m, pt);
             if et == NONE { return self.fail("addr.enum_field through a non-pointer"); }
+            if !self.has_layout(et) { return self.fail_t(m, "addr.enum_field of unsized or shapeless type ", et); }
             let ft = self.enum_field(m, et, ol + 1, ol + 2);
             if ft == NONE { return false; }
             if vtypes.pointee(m, ty) != ft { return self.fail("addr.enum_field result must point to the field type"); }
@@ -1241,6 +1302,7 @@ impl V {
             } else {
                 return self.fail_t(m, "addr.elem of ", pt);
             }
+            if !self.has_layout(et) { return self.fail_t(m, "addr.elem of unsized or shapeless element ", et); }
             if raw {
                 if !self.word_index(m, ol + 1, "element index must be an int (a constant in 64 bits)") { return false; }
             } else if !self.unsigned_index(m, ol + 1, "element index of a reference must be an unsigned int (a constant below 2^64)") {
@@ -1304,7 +1366,9 @@ impl V {
             if !self.arity(n, 2) || !self.no_res(ty) { return false; }
             let pt = self.opnd_ty(m, ol);
             if pt == NONE { return self.fail("prefetch of a non-value"); }
-            if vtypes.pointee(m, pt) == NONE || vtypes.classify(m, pt).k != vtypes.K_PTR { return self.fail("prefetch address must be a thin pointer"); }
+            let p = vtypes.pointee(m, pt);
+            if p == NONE || vtypes.classify(m, pt).k != vtypes.K_PTR { return self.fail("prefetch address must be a thin pointer"); }
+            if !self.has_layout(p) { return self.fail_t(m, "prefetch of unsized or shapeless type ", p); }
             return self.word_index(m, ol + 1, "prefetch index must be an int (a constant in 64 bits)");
         }
         if op == ir_text_terminals.IR_T_MEM_DOT_STORE_STREAM {
@@ -1612,7 +1676,7 @@ impl V {
 
     fn aligned(&mut self, has: bool, al: u32, lane: vtypes.Cls, n: u32) -> bool {
         let need = vtypes.lane_bits(lane) / 8 * n;
-        if has && al >= need { return true; }
+        if has && al >= need && al != 0 && (al & (al - 1)) == 0 && al <= vtypes.MAX_SLICE_ALIGN { return true; }
         return self.fail("aligned vector access needs a slice aligned to the vector's size");
     }
 
