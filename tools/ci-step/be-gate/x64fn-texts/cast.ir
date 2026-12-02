@@ -1,0 +1,445 @@
+stave.ir 4 "x86_64-linux-v2" debug checked
+decl d0 enum app.OptI8
+decl d1 enum app.OptU8
+decl d2 enum app.OptU16
+decl d3 enum app.OptI32
+decl d4 enum app.OptU32
+decl d5 enum app.OptI64
+decl d6 enum app.OptU64
+decl d7 enum app.OptF32
+decl d8 enum app.OptF64
+decl d9 enum app.OptChar
+decl d10 enum app.OptF16
+decl d11 enum app.OptBF16
+decl d12 enum app.OptRevI64
+type t0 int s 8
+type t1 int u 8
+type t2 int s 16
+type t3 int u 16
+type t4 int s 32
+type t5 int u 32
+type t6 int s 64
+type t7 int u 64
+type t8 int u size
+type t9 int s size
+type t10 float 16
+type t11 float b16
+type t12 float 32
+type t13 float 64
+type t14 bool
+type t15 char
+type t16 ptr const t1
+type t17 ptr mut t1
+type t18 ptr const t8
+type t19 tuple t5 t5 t5 t5
+type t20 adt d0
+type t21 adt d1
+type t22 adt d2
+type t23 adt d3
+type t24 adt d4
+type t25 adt d5
+type t26 adt d6
+type t27 adt d7
+type t28 adt d8
+type t29 adt d9
+type t30 adt d10
+type t31 adt d11
+type t32 adt d12
+type t33 ptr const t4
+type t34 ptr const t7
+type t35 tuple t6 t7 t13 t12 t16 t15
+type t36 tuple t19 t7 t8 t8 t8 t8 t8 t8 t8 t8 t8
+type t37 tuple t20 t21 t22 t23 t24 t25 t26 t27 t28 t29 t32
+type t38 tuple t20 t21 t22 t23 t24 t25 t26 t27 t28 t29 t30 t31 t32
+type t39 tuple t38 t6 t7 t13 t12 t10 t11
+shape t20 enum | | t0
+shape t21 enum | | t1
+shape t22 enum | | t3
+shape t23 enum | | t4
+shape t24 enum | | t5
+shape t25 enum | | t6
+shape t26 enum | | t7
+shape t27 enum | | t12
+shape t28 enum | | t13
+shape t29 enum | | t15
+shape t30 enum | | t10
+shape t31 enum | | t11
+shape t32 enum | t6 |
+site 0 "src/cast.stv" 1 1 main.main
+static 0 t4 app.S0
+data 0 0 x2a
+static 1 t7 app.S1
+main @1
+fn @0 runtime.start.entry(t18) known site 0 {
+b0(%0: t18):
+  %1 = call t4 @1
+  unreachable
+}
+fn @1 main.main() -> t4 site 0 {
+b0():
+  ret 0
+}
+fn @2 runtime.cpu.init() known {
+b0():
+  ret
+}
+fn @3 runtime.panic.on_signal(t8, t8, t8) known {
+b0(%0: t8, %1: t8, %2: t8):
+  ret
+}
+fn @4 runtime.thread.entry(t8) -> t8 known {
+b0(%0: t8):
+  ret %0
+}
+fn @5 std.slice.copy_raw(t17, t16, t8) known {
+b0(%0: t17, %1: t16, %2: t8):
+  ret
+}
+fn @6 app.target(t7) -> t7 {
+b0(%0: t7):
+  ret %0
+}
+fn @7 app.exact_and_wrap(t0, t1, t2, t4, t6, t7, t14, t15, t10, t11, t12, t13, t16) -> t35 {
+b0(%0: t0, %1: t1, %2: t2, %3: t4, %4: t6, %5: t7, %6: t14, %7: t15, %8: t10, %9: t11, %10: t12, %11: t13, %12: t16):
+  %13 = cast t6 %0
+  %14 = cast t7 %1
+  %15 = cast t2 %1
+  %16 = cast t0 %6
+  %17 = cast t15 %1
+  %18 = cast t6 %7
+  %19 = cast t12 %2
+  %20 = cast t13 %3
+  %21 = cast t12 %8
+  %22 = cast t12 %9
+  %23 = cast t13 %8
+  %24 = cast t13 %9
+  %25 = cast t13 %10
+  %26 = cast t12 %10
+  %27 = cast t13 %11
+  %28 = cast t8 %12
+  %29 = cast t8 @6
+  %30 = cast t16 %28
+  %31 = cast t16 @6
+  %32 = cast.wrap t0 %4
+  %33 = cast.wrap t1 %5
+  %34 = cast.wrap t3 %5
+  %35 = cast.wrap t5 %12
+  %36 = cast.wrap t5 %7
+  %37 = cast.wrap t4 %6
+  %38 = cast.wrap t6 %15
+  %39 = add.wrap t6 %13 %18
+  %40 = add.wrap t6 %39 %38
+  %41 = cast.wrap t6 %16
+  %42 = add.wrap t6 %40 %41
+  %43 = cast.wrap t6 %28
+  %44 = add.wrap t6 %42 %43
+  %45 = cast.wrap t6 %29
+  %46 = add.wrap t6 %44 %45
+  %47 = cast.wrap t7 %37
+  %48 = add.wrap t7 %14 %5
+  %49 = add.wrap t7 %48 %47
+  %50 = cast.wrap t7 %32
+  %51 = add.wrap t7 %49 %50
+  %52 = cast.wrap t7 %33
+  %53 = add.wrap t7 %51 %52
+  %54 = add t13 %20 %23
+  %55 = add t13 %54 %24
+  %56 = add t13 %55 %25
+  %57 = add t13 %56 %27
+  %58 = add t12 %19 %21
+  %59 = add t12 %58 %22
+  %60 = add t12 %59 %26
+  %61 = add.wrap t5 %35 %36
+  %62 = cast.wrap t5 %34
+  %63 = add.wrap t5 %61 %62
+  %64 = cast.wrap t1 %63
+  %65 = cast t15 %64
+  %66 = eq t14 %30 %31
+  %67 = select t15 %66 %17 %65
+  %68 = make t35 %46 %53 %57 %60 %31 %67
+  ret %68
+}
+fn @8 app.sat_and_round(t0, t1, t6, t7, t10, t11, t12, t13, t15, t16) -> t35 {
+b0(%0: t0, %1: t1, %2: t6, %3: t7, %4: t10, %5: t11, %6: t12, %7: t13, %8: t15, %9: t16):
+  %10 = cast.sat t0 %2
+  %11 = cast.sat t1 %2
+  %12 = cast.sat t0 %3
+  %13 = cast.sat t5 %3
+  %14 = cast.sat t7 %0
+  %15 = cast.sat t6 %1
+  %16 = cast.sat t1 %8
+  %17 = cast.sat t0 %7
+  %18 = cast.sat t1 %7
+  %19 = cast.sat t6 %7
+  %20 = cast.sat t7 %7
+  %21 = cast.sat t6 %6
+  %22 = cast.sat t7 %6
+  %23 = cast.sat t4 %4
+  %24 = cast.sat t7 %5
+  %25 = cast.round t12 %2
+  %26 = cast.round t13 %2
+  %27 = cast.round t12 %3
+  %28 = cast.round t13 %3
+  %29 = cast.round t12 %7
+  %30 = add t12 %25 %27
+  %31 = add t12 %30 %29
+  %32 = add t13 %26 %28
+  %33 = cast.wrap t6 %10
+  %34 = add.wrap t6 %33 %15
+  %35 = cast.wrap t6 %17
+  %36 = add.wrap t6 %34 %35
+  %37 = add.wrap t6 %36 %19
+  %38 = add.wrap t6 %37 %21
+  %39 = cast.wrap t6 %23
+  %40 = add.wrap t6 %38 %39
+  %41 = cast.wrap t7 %11
+  %42 = cast.wrap t7 %12
+  %43 = add.wrap t7 %41 %42
+  %44 = cast.wrap t7 %13
+  %45 = add.wrap t7 %43 %44
+  %46 = add.wrap t7 %45 %14
+  %47 = cast.wrap t7 %16
+  %48 = add.wrap t7 %46 %47
+  %49 = cast.wrap t7 %18
+  %50 = add.wrap t7 %48 %49
+  %51 = add.wrap t7 %50 %20
+  %52 = add.wrap t7 %51 %22
+  %53 = add.wrap t7 %52 %24
+  %54 = make t35 %40 %53 %32 %31 %9 %8
+  ret %54
+}
+fn @9 app.try_dynamic(t6, t7, t5, t10, t11, t12, t13, t15) -> t37 {
+b0(%0: t6, %1: t7, %2: t5, %3: t10, %4: t11, %5: t12, %6: t13, %7: t15):
+  %8 = cast.try t20 %0
+  %9 = cast.try t21 %0
+  %10 = cast.try t22 %7
+  %11 = cast.try t23 %1
+  %12 = cast.try t24 %0
+  %13 = cast.try t25 %1
+  %14 = cast.try t26 %0
+  %15 = cast.try t27 %0
+  %16 = cast.try t28 %1
+  %17 = cast.try t29 %0
+  %18 = cast.try t32 %6
+  %19 = cast.try t26 %6
+  %20 = cast.try t20 %6
+  %21 = cast.try t25 %5
+  %22 = cast.try t26 %5
+  %23 = cast.try t23 %3
+  %24 = cast.try t26 %4
+  %25 = cast.try t27 %6
+  %26 = cast.try t28 %3
+  %27 = cast.try t28 %4
+  %28 = cast.try t28 %5
+  %29 = cast.try t27 %5
+  %30 = cast.try t29 %2
+  %31 = cast.try t21 %2
+  %32 = cast.try t27 %1
+  %33 = cast.try t28 %0
+  %34 = enum.get t7 %19 1 0
+  %35 = enum.get t7 %22 1 0
+  %36 = enum.get t7 %24 1 0
+  %37 = enum.get t6 %21 1 0
+  %38 = enum.get t4 %23 1 0
+  %39 = enum.get t0 %20 1 0
+  %40 = enum.get t1 %31 1 0
+  %41 = enum.get t13 %26 1 0
+  %42 = enum.get t13 %27 1 0
+  %43 = enum.get t13 %28 1 0
+  %44 = enum.get t13 %33 1 0
+  %45 = enum.get t12 %29 1 0
+  %46 = enum.get t12 %32 1 0
+  %47 = enum.get t15 %30 1 0
+  %48 = eq t14 %34 %35
+  %49 = select t26 %48 %19 %14
+  %50 = eq t14 %36 0
+  %51 = select t26 %50 %22 %49
+  %52 = eq t14 %37 0
+  %53 = select t25 %52 %21 %13
+  %54 = eq t14 %38 0
+  %55 = select t23 %54 %23 %11
+  %56 = eq t14 %39 0
+  %57 = select t20 %56 %20 %8
+  %58 = eq t14 %40 0
+  %59 = select t21 %58 %31 %9
+  %60 = eq t14 %41 %42
+  %61 = select t28 %60 %26 %27
+  %62 = eq t14 %43 %44
+  %63 = select t28 %62 %28 %61
+  %64 = select t28 %62 %16 %63
+  %65 = eq t14 %45 %46
+  %66 = select t27 %65 %29 %32
+  %67 = select t27 %65 %15 %66
+  %68 = select t27 %65 %25 %67
+  %69 = eq t14 %47 %7
+  %70 = select t29 %69 %30 %17
+  %71 = make t37 %57 %59 %10 %55 %12 %53 %51 %68 %64 %70 %18
+  ret %71
+}
+fn @10 app.const_casts(t14) -> t39 {
+b0(%0: t14):
+  %1 = cast.wrap t0 -129
+  %2 = cast.sat t1 -5
+  %3 = cast.sat t0 200
+  %4 = cast.round t12 16777217
+  %5 = cast.round t13 9223372036854775808
+  %6 = cast.round t10 69632
+  %7 = cast.round t11 1000
+  %8 = cast t13 0x0001
+  %9 = cast t13 bf16 0x0001
+  %10 = cast.sat t6 0x43e0000000000000
+  %11 = cast.sat t7 0x43ef000000000000
+  %12 = cast.sat t7 0x43f0000000000000
+  %13 = cast.sat t7 0x7ff8000000000000
+  %14 = cast.sat t7 0xc3e0000000000000
+  %15 = cast.sat t0 0x7fc00000
+  %16 = cast.sat t1 0x7e00
+  %17 = cast.sat t7 bf16 0x3f80
+  %18 = cast.try t20 -129
+  %19 = cast.try t21 255
+  %20 = cast.try t25 -9223372036854775808
+  %21 = cast.try t26 9223372036854775808
+  %22 = cast.try t26 0x43ef000000000000
+  %23 = cast.try t26 0x43f0000000000000
+  %24 = cast.try t25 0x3ff8000000000000
+  %25 = cast.try t27 16777217
+  %26 = cast.try t28 9007199254740993
+  %27 = cast.try t27 0x3ff0000000000001
+  %28 = cast.try t27 0x7ff8000000000000
+  %29 = cast.try t29 55296
+  %30 = cast.try t29 65
+  %31 = cast.try t30 0x400921fb54442d18
+  %32 = cast.try t30 2048
+  %33 = cast.try t30 0x7e00
+  %34 = cast.try t31 257
+  %35 = cast.try t31 bf16 0x7fc0
+  %36 = cast.try t32 0x7c00
+  %37 = cast.try t22 100
+  %38 = cast.try t23 -2000000000
+  %39 = cast.try t24 3000000000
+  %40 = select t26 %0 %21 %22
+  %41 = select t26 %0 %40 %23
+  %42 = select t25 %0 %20 %24
+  %43 = select t27 %0 %25 %27
+  %44 = select t27 %0 %43 %28
+  %45 = select t29 %0 %29 %30
+  %46 = select t30 %0 %31 %32
+  %47 = select t30 %0 %46 %33
+  %48 = select t31 %0 %34 %35
+  %49 = make t38 %18 %19 %37 %38 %39 %42 %41 %44 %26 %45 %47 %48 %36
+  %50 = cast.wrap t6 %1
+  %51 = cast.wrap t6 %3
+  %52 = cast.wrap t6 %15
+  %53 = add.wrap t6 %10 %50
+  %54 = add.wrap t6 %53 %51
+  %55 = add.wrap t6 %54 %52
+  %56 = cast.wrap t7 %2
+  %57 = cast.wrap t7 %16
+  %58 = add.wrap t7 %11 %12
+  %59 = add.wrap t7 %58 %13
+  %60 = add.wrap t7 %59 %14
+  %61 = add.wrap t7 %60 %17
+  %62 = add.wrap t7 %61 %56
+  %63 = add.wrap t7 %62 %57
+  %64 = add t13 %5 %8
+  %65 = add t13 %64 %9
+  %66 = make t39 %49 %55 %63 %65 %4 %6 %7
+  ret %66
+}
+fn @11 app.intrinsics(t8, t17, t16) -> t36 {
+b0(%0: t8, %1: t17, %2: t16):
+  %3 = intrinsic.syscall0 t9 %0
+  %4 = intrinsic.syscall1 t9 %0 1
+  %5 = intrinsic.syscall2 t9 %0 1 2
+  %6 = intrinsic.syscall3 t9 %0 1 2 3
+  %7 = intrinsic.syscall4 t9 %0 1 2 3 4
+  %8 = intrinsic.syscall5 t9 %0 1 2 3 4 5
+  %9 = intrinsic.syscall6 t9 %0 1 2 3 4 5 6
+  %10 = intrinsic.ccall0 t8 %0
+  %11 = intrinsic.ccall1 t8 %0 1
+  %12 = intrinsic.ccall2 t8 %0 1 2
+  %13 = intrinsic.ccall3 t8 %0 1 2 3
+  %14 = intrinsic.ccall4 t8 %0 1 2 3 4
+  %15 = intrinsic.ccall5 t8 %0 1 2 3 4 5
+  %16 = intrinsic.ccall6 t8 %0 1 2 3 4 5 6
+  %17 = intrinsic.ccall7 t8 %0 1 2 3 4 5 6 7
+  %18 = intrinsic.ccall8 t8 %0 1 2 3 4 5 6 7 8
+  %19 = intrinsic.ccall9 t8 %0 1 2 3 4 5 6 7 8 9
+  %20 = intrinsic.ccall10 t8 %0 1 2 3 4 5 6 7 8 9 10
+  %21 = intrinsic.ccall11 t8 %0 1 2 3 4 5 6 7 8 9 10 11
+  %22 = intrinsic.ccall12 t8 %0 1 2 3 4 5 6 7 8 9 10 11 12
+  %23 = intrinsic.atomic_load_u32 t5 %0
+  %24 = intrinsic.atomic_load_u64 t7 %0
+  %25 = intrinsic.atomic_xchg_u32 t5 %0 7
+  %26 = intrinsic.atomic_xchg_u64 t7 %0 9
+  %27 = intrinsic.atomic_add_u32 t5 %0 1
+  %28 = intrinsic.atomic_add_u64 t7 %0 2
+  %29 = intrinsic.atomic_cas_u32 t5 %0 3 4
+  %30 = intrinsic.atomic_cas_u64 t7 %0 5 6
+  %31 = intrinsic.cpuid t19 1 0
+  %32 = intrinsic.xgetbv t7 0
+  %33 = intrinsic.thread_block t8
+  %34 = intrinsic.call_on_stack t8 %0 %0 %0
+  intrinsic.cpu_init ()
+  intrinsic.copy_bytes () %1 %2 16
+  %35 = intrinsic.thread_clone t9 %0 1 2 3 4 5 99
+  %36 = intrinsic.thread_start_addr t8
+  %37 = intrinsic.main_addr t8
+  %38 = intrinsic.signal_handler_addr t8
+  %39 = intrinsic.site_table t8
+  %40 = intrinsic.pc_table t8
+  %41 = intrinsic.stack_table t8
+  %42 = intrinsic.static_addr t33 0
+  %43 = intrinsic.static_addr t34 1
+  %44 = cast t8 %42
+  %45 = cast t8 %43
+  %46 = cast.wrap t8 %3
+  %47 = cast.wrap t8 %4
+  %48 = cast.wrap t8 %5
+  %49 = cast.wrap t8 %6
+  %50 = cast.wrap t8 %7
+  %51 = cast.wrap t8 %8
+  %52 = cast.wrap t8 %9
+  %53 = add.wrap t8 %46 %47
+  %54 = add.wrap t8 %53 %48
+  %55 = add.wrap t8 %54 %49
+  %56 = add.wrap t8 %55 %50
+  %57 = add.wrap t8 %56 %51
+  %58 = add.wrap t8 %57 %52
+  %59 = add.wrap t8 %58 %10
+  %60 = add.wrap t8 %59 %11
+  %61 = add.wrap t8 %60 %12
+  %62 = add.wrap t8 %61 %13
+  %63 = add.wrap t8 %62 %14
+  %64 = add.wrap t8 %63 %15
+  %65 = add.wrap t8 %64 %16
+  %66 = add.wrap t8 %65 %17
+  %67 = add.wrap t8 %66 %18
+  %68 = add.wrap t8 %67 %19
+  %69 = add.wrap t8 %68 %20
+  %70 = add.wrap t8 %69 %21
+  %71 = add.wrap t8 %70 %22
+  %72 = cast.wrap t7 %23
+  %73 = cast.wrap t7 %25
+  %74 = cast.wrap t7 %27
+  %75 = cast.wrap t7 %29
+  %76 = add.wrap t7 %24 %26
+  %77 = add.wrap t7 %76 %28
+  %78 = add.wrap t7 %77 %30
+  %79 = add.wrap t7 %78 %72
+  %80 = add.wrap t7 %79 %73
+  %81 = add.wrap t7 %80 %74
+  %82 = add.wrap t7 %81 %75
+  %83 = add.wrap t7 %82 %32
+  %84 = cast.wrap t8 %35
+  %85 = add.wrap t8 %71 %33
+  %86 = add.wrap t8 %85 %34
+  %87 = add.wrap t8 %86 %84
+  %88 = make t36 %31 %83 %87 %36 %37 %38 %39 %40 %41 %44 %45
+  ret %88
+}
+fn @12 app.call_on_stack_only(t8) -> t8 {
+b0(%0: t8):
+  %1 = intrinsic.call_on_stack t8 %0 1 2
+  ret %1
+}

@@ -1,52 +1,822 @@
 // Scalar casts: `cast` (exact), `cast.wrap`, `cast.sat`, `cast.round`, `cast.try` between ints,
 // `bool`, `char`, floats (f16 / bf16 as their bits), and thin pointers. `cast` is called by
 // `dispatch`; the other entries are the conversion steps the vector casts share.
+import abi;
 import asm;
 import cg;
 import inst;
+import lay;
+import be.layout;
 import ir.arith;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import std.mem;
+import std.vec;
+
+const F64_2P63: i64 = 0x43e0_0000_0000_0000;
+const F64_2P64: i64 = 0x43f0_0000_0000_0000;
+const F64_M2P63: i64 = 0xc3e0_0000_0000_0000u64 as% i64;
+const F64_M1: i64 = 0xbff0_0000_0000_0000u64 as% i64;
+
+fn prec(f: u32) -> Result<inst.Prec, cg.Fault> {
+    if f == vtypes.F32 { return Result.Ok(inst.Prec.F32); }
+    if f == vtypes.F64 { return Result.Ok(inst.Prec.F64); }
+    return Result.Err(cg.unsup("f16 / bf16 as a cast target (needs software rounding)"));
+}
+
+// The integer view of an int-like runtime source.
+fn int_like(s: cg.Sk) -> Option<arith.IntTy> {
+    return match s {
+        cg.Sk.Int(t) => Option.Some(t),
+        cg.Sk.Bool => Option.Some(arith.IntTy.new(8, false)),
+        cg.Sk.Char => Option.Some(arith.IntTy.new(32, false)),
+        cg.Sk.Ptr => Option.Some(arith.IntTy.new(64, false)),
+        cg.Sk.Float(_) => Option.None,
+    };
+}
+
+fn is_fn_type(m: &model.Module, t: u32) -> bool {
+    return t != cg.NONE && (t as usize) < m.types.len() && m.types.tag_of(t) == types.TK_FN;
+}
+
+fn gbytes(c: abi.VCls) -> u8 {
+    return match c {
+        abi.VCls.G.{ bytes, signed: _ } => bytes,
+        _ => 8u8,
+    };
+}
+
+fn i128_lt(a: arith.I128, b: arith.I128) -> bool {
+    return match arith.wide_cmp(tk.IR_T_KW_LT, a, b) {
+        Result.Ok(r) => r != 0,
+        Result.Err(_) => false,
+    };
+}
+
+fn pow2(k: i32) -> f64 {
+    return mem.f64_from_bits(((k + 1023) as% u64) << 52);
+}
+
+// Decodes a 16-bit float (f16: 5/10, bf16: 8/7) exactly into f64.
+fn small_to_f64(bits: u16, exp_bits: u32, man_bits: u32) -> f64 {
+    let neg = (bits >> 15) == 1;
+    let sign: f64 = if neg then -1.0 else 1.0;
+    let emax = (1u32 << exp_bits) - 1;
+    let bias = (emax >> 1) as% i32;
+    let e = ((bits as u32) >> man_bits) & emax;
+    let m = (bits as u32) & ((1u32 << man_bits) - 1);
+    if e == emax {
+        let sbit: u64 = if neg then 0x8000_0000_0000_0000u64 else 0u64;
+        return mem.f64_from_bits(sbit | (if m == 0 then 0x7ff0_0000_0000_0000u64 else 0x7ff8_0000_0000_0000u64));
+    }
+    let mut mant = m;
+    let mut exp: i32 = 0;
+    if e == 0 {
+        exp = 1i32 - bias - (man_bits as% i32);
+    } else {
+        mant = m | (1u32 << man_bits);
+        exp = (e as% i32) - bias - (man_bits as% i32);
+    }
+    return sign * (mant as f64) * pow2(exp);
+}
+
+fn to_f64(f: u32, a: u64) -> f64 {
+    if f == vtypes.F64 { return mem.f64_from_bits(a); }
+    if f == vtypes.F32 { return mem.f32_from_bits(a as% u32) as f64; }
+    if f == vtypes.F16 { return small_to_f64(a as% u16, 5, 10); }
+    return small_to_f64(a as% u16, 8, 7);
+}
+
+// Rounds (-1)^neg * m * 2^e to a binary format (exp_bits, man_bits <= 52), RNE, overflow to inf.
+fn round_to_format(neg: bool, m: u64, e: i32, exp_bits: u32, man_bits: u32) -> u64 {
+    let sign = (neg as u64) << ((exp_bits + man_bits) as u64);
+    if m == 0 { return sign; }
+    let bias = (1i32 << ((exp_bits - 1) as% i32)) - 1;
+    let emax_biased = (1u64 << (exp_bits as u64)) - 1;
+    let msb = 63i32 - (m.clz() as% i32);
+    let ue = msb + e;
+    let min_exp = 1i32 - bias;
+    let mut q = (if ue > min_exp then ue else min_exp) - (man_bits as% i32);
+    let shift = q - e;
+    let mut r: u64 = 0;
+    if shift <= 0 {
+        r = m << ((-shift) as% u64);
+    } else if shift < 65 {
+        let s64 = shift as% u64;
+        let mut keep: u64 = 0;
+        let mut rem: u64 = 0;
+        let mut half: u64 = 0;
+        if shift == 64 {
+            rem = m;
+            half = 1u64 << 63;
+        } else {
+            keep = m >> s64;
+            rem = m & ((1u64 << s64) - 1);
+            half = 1u64 << (s64 - 1);
+        }
+        r = if rem > half || (rem == half && (keep & 1) == 1) then keep + 1 else keep;
+    }
+    if (r >> ((man_bits + 1) as u64)) != 0 {
+        r = r >> 1;
+        q = q + 1;
+    }
+    let implicit = 1u64 << (man_bits as u64);
+    if r < implicit { return sign | r; }
+    let biased = (q + (man_bits as% i32) + bias) as i64;
+    if biased >= (emax_biased as% i64) { return sign | (emax_biased << (man_bits as u64)); }
+    return sign | ((biased as% u64) << (man_bits as u64)) | (r - implicit);
+}
+
+fn f64_to_small(x: f64, exp_bits: u32, man_bits: u32) -> u16 {
+    let bits = mem.f64_bits(x);
+    let neg = (bits >> 63) == 1;
+    let sign = (neg as u64) << ((exp_bits + man_bits) as u64);
+    let inf = ((1u64 << (exp_bits as u64)) - 1) << (man_bits as u64);
+    if x != x { return (sign | inf | (1u64 << ((man_bits - 1) as u64))) as% u16; }
+    if (bits & 0x7fff_ffff_ffff_ffffu64) == 0x7ff0_0000_0000_0000u64 { return (sign | inf) as% u16; }
+    let e = ((bits >> 52) & 0x7ff) as% i32;
+    let f = bits & ((1u64 << 52) - 1);
+    let m = if e == 0 then f else f | (1u64 << 52);
+    let ex = if e == 0 then -1074i32 else e - 1075i32;
+    return round_to_format(neg, m, ex, exp_bits, man_bits) as% u16;
+}
+
+fn f64_to_float(x: f64, f: u32) -> u64 {
+    if f == vtypes.F64 { return mem.f64_bits(x); }
+    if f == vtypes.F32 { return (mem.f32_bits(x as~ f32)) as u64; }
+    if f == vtypes.F16 { return f64_to_small(x, 5, 10) as u64; }
+    return f64_to_small(x, 8, 7) as u64;
+}
+
+fn int_to_float(val: arith.I128, f: u32) -> u64 {
+    let neg = vtypes.is_neg(val.hi);
+    if f == vtypes.F64 { return mem.f64_bits(if neg then (val.lo as% i64) as~ f64 else val.lo as~ f64); }
+    if f == vtypes.F32 { return (mem.f32_bits(if neg then (val.lo as% i64) as~ f32 else val.lo as~ f32)) as u64; }
+    let mag = if neg then 0u64 -% val.lo else val.lo;
+    if f == vtypes.F16 { return round_to_format(neg, mag, 0, 5, 10); }
+    return round_to_format(neg, mag, 0, 8, 7);
+}
+
+fn float_to_int_sat(x: f64, t: arith.IntTy) -> u64 {
+    if x != x { return 0; }
+    let mut lo: f64 = 0.0;
+    let mut hi: f64 = 0.0;
+    if t.bits < 64 {
+        lo = (t.min().lo as% i64) as~ f64;
+        hi = (t.max().lo as% i64) as~ f64;
+    } else if t.signed {
+        lo = mem.f64_from_bits(F64_M2P63 as% u64);
+        hi = mem.f64_from_bits(F64_2P63 as% u64);
+    } else {
+        lo = 0.0;
+        hi = mem.f64_from_bits(F64_2P64 as% u64);
+    }
+    if x <= lo { return t.wrap(t.min()); }
+    if x >= hi { return t.wrap(t.max()); }
+    if !t.signed && t.bits == 64 { return x as| u64; }
+    return t.norm((x as| i64) as% u64);
+}
+
+fn f64_exact_int(x: f64) -> Option<arith.I128> {
+    let f_m2p63 = mem.f64_from_bits(F64_M2P63 as% u64);
+    let f_2p63 = mem.f64_from_bits(F64_2P63 as% u64);
+    let f_2p64 = mem.f64_from_bits(F64_2P64 as% u64);
+    if !(x >= f_m2p63 && x < f_2p64) { return Option.None; }
+    if x < f_2p63 {
+        let iv = x as| i64;
+        if (iv as~ f64) != x { return Option.None; }
+        return Option.Some(arith.I128.{ hi: if iv < 0 then 0xffff_ffff_ffff_ffffu64 else 0u64, lo: iv as% u64 });
+    }
+    return Option.Some(arith.I128.{ hi: 0u64, lo: x as| u64 });
+}
+
+fn convert_const(kind: u8, from_float: bool, ff: u32, from_int: arith.IntTy, to: cg.Sk, bits: u64) -> Option<u64> {
+    if from_float {
+        match to {
+            cg.Sk.Float(tf) => {
+                if tf == ff { return Option.Some(bits); }
+                let x = to_f64(ff, bits);
+                let r = f64_to_float(x, tf);
+                if kind == vtypes.C_TRY && x == x && to_f64(tf, r) != x { return Option.None; }
+                return Option.Some(r);
+            }
+            cg.Sk.Int(t) => {
+                let x = to_f64(ff, bits);
+                if kind == vtypes.C_TRY {
+                    return match f64_exact_int(x) {
+                        Option.Some(iv) => t.fit(iv),
+                        Option.None => Option.None,
+                    };
+                }
+                return Option.Some(float_to_int_sat(x, t));
+            }
+            _ => { return Option.None; }
+        }
+    }
+    let val = from_int.value(bits);
+    match to {
+        cg.Sk.Int(t) => {
+            if kind == vtypes.C_SAT { return Option.Some(t.clamp(val)); }
+            if kind == vtypes.C_TRY { return t.fit(val); }
+            return Option.Some(t.wrap(val));
+        }
+        cg.Sk.Ptr => { return Option.Some(val.lo); }
+        cg.Sk.Char => { return if vtypes.is_char(val.hi, val.lo) then Option.Some(val.lo) else Option.None; }
+        cg.Sk.Float(tf) => {
+            let r = int_to_float(val, tf);
+            if kind == vtypes.C_TRY {
+                match f64_exact_int(to_f64(tf, r)) {
+                    Option.Some(bv) => {
+                        if bv.hi == val.hi && bv.lo == val.lo { return Option.Some(r); }
+                        return Option.None;
+                    }
+                    Option.None => { return Option.None; }
+                }
+            }
+            return Option.Some(r);
+        }
+        cg.Sk.Bool => { return Option.None; }
+    }
+}
+
+fn push_sk(buf: &mut vec.Vec<u8>, s: cg.Sk) {
+    match s {
+        cg.Sk.Int(t) => {
+            bytes.push_str(buf, if t.signed then "i" else "u");
+            bytes.push_u32(buf, t.bits as u32);
+        }
+        cg.Sk.Bool => { bytes.push_str(buf, "bool"); }
+        cg.Sk.Char => { bytes.push_str(buf, "char"); }
+        cg.Sk.Float(f) => {
+            if f == vtypes.F16 {
+                bytes.push_str(buf, "f16");
+            } else if f == vtypes.BF16 {
+                bytes.push_str(buf, "bf16");
+            } else if f == vtypes.F32 {
+                bytes.push_str(buf, "f32");
+            } else {
+                bytes.push_str(buf, "f64");
+            }
+        }
+        cg.Sk.Ptr => { bytes.push_str(buf, "ptr"); }
+    }
+}
+
+fn unsup_pair(prefix: &str, fk: cg.Sk, to: cg.Sk) -> cg.Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, prefix);
+    push_sk(&mut msg, fk);
+    bytes.push_str(&mut msg, " -> ");
+    push_sk(&mut msg, to);
+    return cg.fault_bytes(cg.FK_UNSUPPORTED, msg);
+}
+
+enum TryPayload {
+    G(asm.Gpr, u8),
+    X(asm.Xmm, inst.Prec),
+}
+
+impl Copy for TryPayload {}
 
 impl cg.Cg {
     // The cast `op` (`cast` .. `cast.wrap`) of a to type rt.
     pub fn cast(&mut self, op: u16, a: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("cast.cast"));
+        let kind = vtypes.cast_kind(op);
+        if kind == 255 { return Result.Err(cg.bad("not a cast op")); }
+        let mut has_opt = false;
+        let mut none: u32 = 0;
+        let mut some: u32 = 0;
+        let mut to_t = rt;
+        if kind == vtypes.C_TRY {
+            let (n, s, p) = self.option_shape(rt)?;
+            has_opt = true;
+            none = n;
+            some = s;
+            to_t = p;
+        }
+        // fn values are (code, environment) pairs: only a fn item `@f` casts (as a pointer)
+        if is_fn_type(self.m, to_t) || is_fn_type(self.m, self.oty(a)) {
+            return Result.Err(cg.bad("cast of a fn value or to a fn type"));
+        }
+        let mut to = cg.Sk.Bool;
+        match self.sk(to_t) {
+            Option.Some(s) => { to = s; }
+            Option.None => { return Result.Err(cg.bad("cast to a non-scalar type")); }
+        }
+        if a.kind == model.O_CONST {
+            return self.cast_const(kind, a, rt, to, has_opt, none, some, to_t, v);
+        }
+        let mut fk = cg.Sk.Bool;
+        match self.osk(a) {
+            Option.Some(s) => { fk = s; }
+            Option.None => { return Result.Err(cg.bad("cast of a non-scalar operand")); }
+        }
+        if !has_opt { return self.cast_plain(kind, fk, to, a, v); }
+        return self.cast_try(fk, to, a, rt, none, some, to_t, v);
     }
 
     // (none variant, some variant, payload type) of an `Option`-shaped enum type.
     pub fn option_shape(&self, t: u32) -> Result<(u32, u32, u32), cg.Fault> {
-        return Result.Err(cg.not_built("cast.option_shape"));
+        let m = self.m;
+        if (t as usize) < m.types.len() && m.types.tag_of(t) == types.TK_ADT {
+            for s in 0..m.shape_ty.len() {
+                if m.shape_ty.as_slice()[s] != t { continue; }
+                if m.shape_kind.as_slice()[s] != model.KIND_ENUM { break; }
+                let vars = m.shape_vars.row(s);
+                if vars.len() != 2 { break; }
+                let a = m.var_fields.row(vars[0] as usize);
+                let b = m.var_fields.row(vars[1] as usize);
+                if a.len() == 0 && b.len() == 1 { return Result.Ok((0u32, 1u32, b[0])); }
+                if a.len() == 1 && b.len() == 0 { return Result.Ok((1u32, 0u32, a[0])); }
+                break;
+            }
+        }
+        return Result.Err(cg.bad("cast.try result must be an Option-shaped enum"));
+    }
+
+    fn cast_const(&mut self, kind: u8, a: cg.Opnd, rt: u32, to: cg.Sk, has_opt: bool, none: u32, some: u32, pty: u32, v: u32) -> Result<(), cg.Fault> {
+        let (ck, cb) = self.konst(a);
+        if ck == 255 { return Result.Err(cg.bad("constant out of range")); }
+        let mut from_float = false;
+        let mut ff = vtypes.F64;
+        let mut from_int = arith.IntTy.new(64, false);
+        let mut bits = cb;
+        if ck == model.C_INT {
+            match self.int_const(a) {
+                Option.Some(c) => {
+                    from_int = arith.IntTy.new(64, vtypes.is_neg(c.hi));
+                    bits = c.lo;
+                }
+                Option.None => { return Result.Err(cg.bad("constant out of range")); }
+            }
+        } else if ck == model.C_F32 {
+            from_float = true;
+            ff = vtypes.F32;
+        } else if ck == model.C_F64 {
+            from_float = true;
+            ff = vtypes.F64;
+        } else if ck == model.C_F16 {
+            from_float = true;
+            ff = vtypes.F16;
+        } else if ck == model.C_BF16 {
+            from_float = true;
+            ff = vtypes.BF16;
+        } else {
+            return Result.Err(cg.bad("constant out of range"));
+        }
+        let r = convert_const(kind, from_float, ff, from_int, to, bits);
+        if !has_opt {
+            let mut val: i64 = 0;
+            match r {
+                Option.Some(rb) => { val = rb as% i64; }
+                Option.None => { return Result.Err(cg.bad("constant cast has no value")); }
+            }
+            match self.vcls(rt)? {
+                abi.VCls.G.{ bytes: _, signed: _ } => {
+                    let g = self.alloc_g()?;
+                    cg.ck(self.a.mov_ri(asm.Size.Q, g, val))?;
+                    return self.bind_g(v, g);
+                }
+                abi.VCls.X(_) => {
+                    let x = self.alloc_x()?;
+                    cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, val))?;
+                    cg.ck(self.a.mov_xg(asm.Size.Q, x, cg.S0))?;
+                    return self.bind(v, cg.R.X(x));
+                }
+                _ => { return Result.Err(cg.bad("cast to an aggregate")); }
+            }
+        }
+        let (d, off, _) = self.option_home(rt, some, v)?;
+        match r {
+            Option.Some(rb) => {
+                self.store_imm(d, 4, some as i64)?;
+                let mut nbytes: u8 = 0;
+                match self.vcls(pty)? {
+                    abi.VCls.G.{ bytes, signed: _ } => { nbytes = bytes; }
+                    abi.VCls.X(p) => {
+                        nbytes = match p {
+                            inst.Prec.F32 => 4u8,
+                            inst.Prec.F64 => 8u8,
+                        };
+                    }
+                    _ => { return Result.Err(cg.bad("cast.try to an aggregate")); }
+                }
+                return self.store_imm(cg.disp(d, off)?, nbytes, rb as% i64);
+            }
+            Option.None => { return self.store_imm(d, 4, none as i64); }
+        }
     }
 
     // Allocates and zeroes the `Option` result v of type rt (`some`: its some variant); returns
     // its home, the payload offset, and the payload size.
     pub fn option_home(&mut self, rt: u32, some: u32, v: u32) -> Result<(asm.Mem, i64, u32), cg.Fault> {
-        return Result.Err(cg.not_built("cast.option_home"));
+        self.layout_of(rt)?;
+        let l = &self.cx.layouts;
+        let (_, lsize, _, sh) = lay.of(l, rt);
+        if sh != layout.SH_ENUM { return Result.Err(cg.bad("cast.try result is not an enum")); }
+        let (fok, off, _) = lay.variant_field(l, rt, some, 0);
+        if !fok { return Result.Err(cg.bad("Option")); }
+        if lsize > 0xffff_ffff { return Result.Err(cg.bad("Option size")); }
+        let size = lsize as% u32;
+        let d = self.def_mem(v)?;
+        self.zero_mem(d, size)?;
+        return Result.Ok((d, off as% i64, size));
+    }
+
+    fn cast_plain(&mut self, kind: u8, fk: cg.Sk, to: cg.Sk, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        match fk {
+            cg.Sk.Float(ff) => {
+                match to {
+                    cg.Sk.Float(tf) => { return self.float_to_float(ff, tf, a, v); }
+                    cg.Sk.Int(t) => {
+                        self.f64_work(a, ff)?;
+                        let r = self.alloc_g()?;
+                        self.f64_to_int_sat(r, t)?;
+                        return self.bind_g(v, r);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        match to {
+            cg.Sk.Float(tf) => {
+                let mut s = arith.IntTy.new(64, false);
+                match int_like(fk) {
+                    Option.Some(it) => { s = it; }
+                    Option.None => { return Result.Err(cg.bad("cast source")); }
+                }
+                let p = prec(tf)?;
+                let r = self.read_g(a)?;
+                let x = self.alloc_x()?;
+                self.cvt_int(p, x, r, s)?;
+                return self.bind(v, cg.R.X(x));
+            }
+            cg.Sk.Int(t) => {
+                let mut s = arith.IntTy.new(64, false);
+                match int_like(fk) {
+                    Option.Some(it) => { s = it; }
+                    Option.None => { return Result.Err(cg.bad("cast source")); }
+                }
+                let r = self.take_g(a)?;
+                if kind == vtypes.C_WRAP {
+                    self.norm(r, t)?;
+                } else if kind == vtypes.C_SAT {
+                    self.sat_clamp(r, s, t)?;
+                }
+                return self.bind_g(v, r);
+            }
+            cg.Sk.Char => {
+                let r = self.take_g(a)?;
+                return self.bind_g(v, r);
+            }
+            cg.Sk.Ptr => {
+                let r = self.take_g(a)?;
+                return self.bind_g(v, r);
+            }
+            _ => { return Result.Err(unsup_pair("cast ", fk, to)); }
+        }
     }
 
     // Clamps the normalized value r of source type s to the range of t.
     pub fn sat_clamp(&mut self, r: asm.Gpr, s: arith.IntTy, t: arith.IntTy) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("cast.sat_clamp"));
+        if s.signed {
+            let hi = i128_lt(t.max(), s.max());
+            let lo = i128_lt(s.min(), t.min());
+            return self.clamp(r, t, lo, hi, true);
+        }
+        return self.clamp(r, t, false, i128_lt(t.max(), s.max()), false);
+    }
+
+    fn cmp_i128(&mut self, r: asm.Gpr, x: arith.I128) -> Result<(), cg.Fault> {
+        let xv = x.lo as% i64;
+        if xv >= -0x8000_0000 && xv <= 0x7fff_ffff {
+            return cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, r, xv));
+        }
+        cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, xv))?;
+        self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, r, cg.S0);
+        return Result.Ok(());
     }
 
     // Jumps to `fail` unless the normalized value r of type s is in the range of t.
     pub fn range_jump(&mut self, r: asm.Gpr, s: arith.IntTy, t: arith.IntTy, fail: asm.Label) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("cast.range_jump"));
+        if s.signed {
+            if i128_lt(t.max(), s.max()) {
+                self.cmp_i128(r, t.max())?;
+                cg.ck(self.a.jcc(asm.Cond.G, fail))?;
+            }
+            if i128_lt(s.min(), t.min()) {
+                self.cmp_i128(r, t.min())?;
+                cg.ck(self.a.jcc(asm.Cond.L, fail))?;
+            }
+        } else if i128_lt(t.max(), s.max()) {
+            self.cmp_i128(r, t.max())?;
+            cg.ck(self.a.jcc(asm.Cond.A, fail))?;
+        }
+        return Result.Ok(());
     }
 
-    // x = the normalized integer r of type s as a float of precision p.
+    // x = the normalized integer r of type s as a float of precision p (u64 via halving with sticky bit).
     pub fn cvt_int(&mut self, p: inst.Prec, x: asm.Xmm, r: asm.Gpr, s: arith.IntTy) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("cast.cvt_int"));
+        if s.signed || s.bits < 64 {
+            return cg.ck(self.a.cvtsi2s(p, x, asm.Size.Q, asm.Rm.R(r)));
+        }
+        let big = self.a.new_label();
+        let done = self.a.new_label();
+        self.a.test_rr(asm.Size.Q, r, r);
+        cg.ck(self.a.jcc(asm.Cond.S, big))?;
+        cg.ck(self.a.cvtsi2s(p, x, asm.Size.Q, asm.Rm.R(r)))?;
+        cg.ck(self.a.jmp(done))?;
+        cg.ck(self.a.bind(big))?;
+        self.a.mov_rr(asm.Size.Q, cg.S0, r);
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, asm.Size.Q, asm.Rm.R(cg.S0), 1))?;
+        self.a.mov_rr(asm.Size.D, cg.S1, r);
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S1, 1))?;
+        self.a.alu_rr(inst.AluOp.Or, asm.Size.Q, cg.S0, cg.S1);
+        cg.ck(self.a.cvtsi2s(p, x, asm.Size.Q, asm.Rm.R(cg.S0)))?;
+        cg.ck(self.a.sse(inst.SseOp.Add, p, x, asm.XRm.X(x)))?;
+        return cg.ck(self.a.bind(done));
+    }
+
+    fn f64_work(&mut self, a: cg.Opnd, f: u32) -> Result<(), cg.Fault> {
+        if f == vtypes.F64 { return self.copy_to_x(a, inst.Prec.F64, cg.xs0()); }
+        if f == vtypes.F32 {
+            let x = self.read_x(a, inst.Prec.F32)?;
+            return cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.X(x)));
+        }
+        let g = self.read_g(a)?;
+        self.half_to_f32(g, f == vtypes.BF16, cg.xs0())?;
+        return cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.X(cg.xs0())));
+    }
+
+    pub fn f64_const(&mut self, x: asm.Xmm, bits: i64) -> Result<(), cg.Fault> {
+        cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, bits))?;
+        return cg.ck(self.a.mov_xg(asm.Size.Q, x, cg.S0));
     }
 
     // r = the float in `cg.xs0()` as a `t`: saturating, truncating, NaN to 0. Clobbers both
     // scratch `xmm` registers.
     pub fn f64_to_int_sat(&mut self, r: asm.Gpr, t: arith.IntTy) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("cast.f64_to_int_sat"));
+        let lmax = self.a.new_label();
+        let lzero = self.a.new_label();
+        let done = self.a.new_label();
+        if !t.signed && t.bits == 64 {
+            let lhigh = self.a.new_label();
+            self.f64_const(cg.xs1(), F64_2P64)?;
+            cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+            cg.ck(self.a.jcc(asm.Cond.Ae, lmax))?;
+            self.f64_const(cg.xs1(), F64_2P63)?;
+            cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+            cg.ck(self.a.jcc(asm.Cond.Ae, lhigh))?;
+            self.f64_const(cg.xs1(), F64_M1)?;
+            cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+            cg.ck(self.a.jcc(asm.Cond.Be, lzero))?;
+            cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(cg.xs0())))?;
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(lhigh))?;
+            cg.ck(self.a.sse(inst.SseOp.Sub, inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+            cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(cg.xs0())))?;
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, -0x7fff_ffff_ffff_ffff - 1))?;
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, r, cg.S0);
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(lmax))?;
+            cg.ck(self.a.mov_ri(asm.Size.Q, r, -1))?;
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(lzero))?;
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, r, r);
+            return cg.ck(self.a.bind(done));
+        }
+        self.f64_const(cg.xs1(), F64_2P63)?;
+        cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+        cg.ck(self.a.jcc(asm.Cond.Ae, lmax))?;
+        cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs0())))?;
+        cg.ck(self.a.jcc(asm.Cond.P, lzero))?;
+        cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(cg.xs0())))?;
+        cg.ck(self.a.jmp(done))?;
+        cg.ck(self.a.bind(lmax))?;
+        cg.ck(self.a.mov_ri(asm.Size.Q, r, 0x7fff_ffff_ffff_ffff))?;
+        cg.ck(self.a.jmp(done))?;
+        cg.ck(self.a.bind(lzero))?;
+        self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, r, r);
+        cg.ck(self.a.bind(done))?;
+        if t.bits < 64 { return self.clamp(r, t, true, true, true); }
+        return Result.Ok(());
+    }
+
+    fn float_to_float(&mut self, ff: u32, tf: u32, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let tp = prec(tf)?;
+        if ff == vtypes.F16 || ff == vtypes.BF16 {
+            let g = self.read_g(a)?;
+            let x = self.alloc_x()?;
+            self.half_to_f32(g, ff == vtypes.BF16, x)?;
+            match tp {
+                inst.Prec.F64 => { cg.ck(self.a.cvts2s(inst.Prec.F32, x, asm.XRm.X(x)))?; }
+                inst.Prec.F32 => {}
+            }
+            return self.bind(v, cg.R.X(x));
+        }
+        let fp = prec(ff)?;
+        let same = match fp {
+            inst.Prec.F32 => match tp {
+                inst.Prec.F32 => true,
+                inst.Prec.F64 => false,
+            },
+            inst.Prec.F64 => match tp {
+                inst.Prec.F64 => true,
+                inst.Prec.F32 => false,
+            },
+        };
+        if same {
+            let x = self.take_x(a, fp)?;
+            return self.bind(v, cg.R.X(x));
+        }
+        let ax = self.read_x(a, fp)?;
+        let x = self.alloc_x()?;
+        cg.ck(self.a.cvts2s(fp, x, asm.XRm.X(ax)))?;
+        return self.bind(v, cg.R.X(x));
+    }
+
+    fn cast_try(&mut self, fk: cg.Sk, to: cg.Sk, a: cg.Opnd, rt: u32, none: u32, some: u32, pty: u32, v: u32) -> Result<(), cg.Fault> {
+        let pcls = self.vcls(pty)?;
+        let lnone = self.a.new_label();
+        let lsome = self.a.new_label();
+        let lend = self.a.new_label();
+        // Every register is taken before the first branch (the cache must agree on all paths).
+        let mut pl = TryPayload.G(asm.RAX, 8);
+        let mut d = asm.Mem.base(asm.RBP, 0);
+        let mut off: i64 = 0;
+        let mut handled = false;
+        match fk {
+            cg.Sk.Float(ff) => {
+                match to {
+                    cg.Sk.Int(t) => {
+                        self.f64_work(a, ff)?;
+                        let r = self.alloc_g()?;
+                        let (hd, hoff, _) = self.option_home(rt, some, v)?;
+                        d = hd;
+                        off = hoff;
+                        self.float_try_int(r, t, lnone, lsome)?;
+                        pl = TryPayload.G(r, gbytes(pcls));
+                        handled = true;
+                    }
+                    cg.Sk.Float(tf) => {
+                        let tp = prec(tf)?;
+                        let tp_f32 = match tp {
+                            inst.Prec.F32 => true,
+                            inst.Prec.F64 => false,
+                        };
+                        if ff == vtypes.F64 && tp_f32 {
+                            let ax = self.read_x(a, inst.Prec.F64)?;
+                            let x = self.alloc_x()?;
+                            let (hd, hoff, _) = self.option_home(rt, some, v)?;
+                            d = hd;
+                            off = hoff;
+                            cg.ck(self.a.cvts2s(inst.Prec.F64, x, asm.XRm.X(ax)))?;
+                            cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.X(x)))?;
+                            cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(ax)))?;
+                            cg.ck(self.a.jcc(asm.Cond.Ne, lnone))?;
+                            pl = TryPayload.X(x, tp);
+                        } else {
+                            let x = self.alloc_x()?;
+                            if ff == vtypes.F16 || ff == vtypes.BF16 {
+                                let g = self.read_g(a)?;
+                                self.half_to_f32(g, ff == vtypes.BF16, x)?;
+                                if !tp_f32 { cg.ck(self.a.cvts2s(inst.Prec.F32, x, asm.XRm.X(x)))?; }
+                            } else {
+                                let fp = prec(ff)?;
+                                let ax = self.read_x(a, fp)?;
+                                let fp_f32 = match fp {
+                                    inst.Prec.F32 => true,
+                                    inst.Prec.F64 => false,
+                                };
+                                if fp_f32 == tp_f32 {
+                                    self.a.movaps(x, ax);
+                                } else {
+                                    cg.ck(self.a.cvts2s(fp, x, asm.XRm.X(ax)))?;
+                                }
+                            }
+                            let (hd, hoff, _) = self.option_home(rt, some, v)?;
+                            d = hd;
+                            off = hoff;
+                            pl = TryPayload.X(x, tp);
+                        }
+                        handled = true;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if !handled {
+            match to {
+                cg.Sk.Float(tf) => {
+                    let mut s = arith.IntTy.new(64, false);
+                    match int_like(fk) {
+                        Option.Some(it) => { s = it; }
+                        Option.None => { return Result.Err(cg.bad("cast source")); }
+                    }
+                    let p = prec(tf)?;
+                    let digits: i64 = match p {
+                        inst.Prec.F32 => 24i64,
+                        inst.Prec.F64 => 53i64,
+                    };
+                    let r = self.read_g(a)?;
+                    let t2 = self.alloc_g()?;
+                    let x = self.alloc_x()?;
+                    let (hd, hoff, _) = self.option_home(rt, some, v)?;
+                    d = hd;
+                    off = hoff;
+                    let lexact = self.a.new_label();
+                    self.a.mov_rr(asm.Size.Q, cg.S0, r);
+                    if s.signed {
+                        self.a.mov_rr(asm.Size.Q, cg.S1, cg.S0);
+                        cg.ck(self.a.shift_ri(inst.ShiftOp.Sar, asm.Size.Q, asm.Rm.R(cg.S1), 63))?;
+                        self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, cg.S0, cg.S1);
+                        self.a.alu_rr(inst.AluOp.Sub, asm.Size.Q, cg.S0, cg.S1);
+                    }
+                    self.a.test_rr(asm.Size.Q, cg.S0, cg.S0);
+                    cg.ck(self.a.jcc(asm.Cond.E, lexact))?;
+                    cg.ck(self.a.bsr(asm.Size.Q, cg.S1, asm.Rm.R(cg.S0)))?;
+                    cg.ck(self.a.bsf(asm.Size.Q, t2, asm.Rm.R(cg.S0)))?;
+                    self.a.alu_rr(inst.AluOp.Sub, asm.Size.Q, cg.S1, t2);
+                    cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, cg.S1, digits))?;
+                    cg.ck(self.a.jcc(asm.Cond.Ae, lnone))?;
+                    cg.ck(self.a.bind(lexact))?;
+                    self.cvt_int(p, x, r, s)?;
+                    pl = TryPayload.X(x, p);
+                }
+                cg.Sk.Int(t) => {
+                    let mut s = arith.IntTy.new(64, false);
+                    match int_like(fk) {
+                        Option.Some(it) => { s = it; }
+                        Option.None => { return Result.Err(cg.bad("cast source")); }
+                    }
+                    let r = self.new_g(a)?;
+                    let (hd, hoff, _) = self.option_home(rt, some, v)?;
+                    d = hd;
+                    off = hoff;
+                    self.range_jump(r, s, t, lnone)?;
+                    pl = TryPayload.G(r, gbytes(pcls));
+                }
+                cg.Sk.Char => {
+                    let r = self.new_g(a)?;
+                    let (hd, hoff, _) = self.option_home(rt, some, v)?;
+                    d = hd;
+                    off = hoff;
+                    cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, r, 0x10_ffff))?;
+                    cg.ck(self.a.jcc(asm.Cond.A, lnone))?;
+                    cg.ck(self.a.lea(asm.Size.Q, cg.S0, asm.Mem.base(r, -0xd800)))?;
+                    cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, cg.S0, 0x7ff))?;
+                    cg.ck(self.a.jcc(asm.Cond.Be, lnone))?;
+                    pl = TryPayload.G(r, 4);
+                }
+                _ => { return Result.Err(unsup_pair("cast.try ", fk, to)); }
+            }
+        }
+        cg.ck(self.a.bind(lsome))?;
+        self.store_imm(d, 4, some as i64)?;
+        let pm = cg.disp(d, off)?;
+        match pl {
+            TryPayload.G(r, bytes) => { cg.ck(self.a.mov_mr(cg.size_of_bytes(bytes), pm, r))?; }
+            TryPayload.X(x, p) => { cg.ck(self.a.movs_store(p, pm, x))?; }
+        }
+        cg.ck(self.a.jmp(lend))?;
+        cg.ck(self.a.bind(lnone))?;
+        self.store_imm(d, 4, none as i64)?;
+        return cg.ck(self.a.bind(lend));
     }
 
     // r = the float in `cg.xs0()` as an i64 when it is integral and in the range of t, else a
     // jump to `lnone`; may jump to `lsome` (u64 values from 2^63).
     pub fn float_try_int(&mut self, r: asm.Gpr, t: arith.IntTy, lnone: asm.Label, lsome: asm.Label) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("cast.float_try_int"));
+        let lhigh = self.a.new_label();
+        self.f64_const(cg.xs1(), F64_M2P63)?;
+        cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+        cg.ck(self.a.jcc(asm.Cond.B, lnone))?;
+        self.f64_const(cg.xs1(), F64_2P63)?;
+        cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+        cg.ck(self.a.jcc(asm.Cond.Ae, lhigh))?;
+        cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(cg.xs0())))?;
+        cg.ck(self.a.cvtsi2s(inst.Prec.F64, cg.xs1(), asm.Size.Q, asm.Rm.R(r)))?;
+        cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs1(), asm.XRm.X(cg.xs0())))?;
+        cg.ck(self.a.jcc(asm.Cond.Ne, lnone))?;
+        self.range_jump(r, arith.IntTy.new(64, true), t, lnone)?;
+        cg.ck(self.a.jmp(lsome))?;
+        cg.ck(self.a.bind(lhigh))?;
+        if !t.signed && t.bits == 64 {
+            self.f64_const(cg.xs1(), F64_2P64)?;
+            cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+            cg.ck(self.a.jcc(asm.Cond.Ae, lnone))?;
+            self.f64_const(cg.xs1(), F64_2P63)?;
+            cg.ck(self.a.sse(inst.SseOp.Sub, inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+            cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(cg.xs0())))?;
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, -0x7fff_ffff_ffff_ffff - 1))?;
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, r, cg.S0);
+            return cg.ck(self.a.jmp(lsome));
+        }
+        return cg.ck(self.a.jmp(lnone));
     }
 }

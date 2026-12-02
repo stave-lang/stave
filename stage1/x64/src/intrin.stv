@@ -2,12 +2,391 @@
 // `cpuid` / `xgetbv`, the addresses of the compiler-emitted symbols and tables, the thread
 // block, atomics, `call_on_stack`, `copy_bytes`, and the CPU start checks. `intrinsic` is called
 // by `dispatch`.
+import abi;
+import asm;
 import cg;
+import inst;
+import lay;
+import be.layout;
+import ir.bytes;
+import ir.generated.intrinsic_table;
+import ir.known;
+import std.mem;
+import std.vec;
+
+const SYSCALL_ARGS: [asm.Gpr; 6] = [asm.RDI, asm.RSI, asm.RDX, asm.R10, asm.R8, asm.R9];
+
+const ATOMIC_LOAD: u8 = 0;
+const ATOMIC_XCHG: u8 = 1;
+const ATOMIC_ADD: u8 = 2;
+const ATOMIC_CAS: u8 = 3;
+
+fn find_intr(name: &[u8]) -> u32 {
+    let off = intrinsic_table.INTR_NAME_OFF;
+    let names = intrinsic_table.INTR_NAME;
+    for r in 0..intrinsic_table.INTR_N {
+        if names[off[r] as usize..off[r + 1] as usize].eq(name) { return r as% u32; }
+    }
+    return cg.NONE;
+}
+
+fn is_ptx_name(name: &[u8]) -> bool {
+    let off = intrinsic_table.PTX_NAME_OFF;
+    let ptx = intrinsic_table.PTX_NAME;
+    for r in 0..off.len() - 1 {
+        if ptx[off[r] as usize..off[r + 1] as usize].eq(name) { return true; }
+    }
+    let po = intrinsic_table.PTX_PREFIX_OFF;
+    let pre = intrinsic_table.PTX_PREFIX;
+    let mut has_pre = false;
+    for r in 0..po.len() - 1 {
+        let p = &pre[po[r] as usize..po[r + 1] as usize];
+        if name.len() >= p.len() && name[0..p.len()].eq(p) {
+            has_pre = true;
+            break;
+        }
+    }
+    if !has_pre { return false; }
+    let so = intrinsic_table.PTX_SUFFIX_OFF;
+    let suf = intrinsic_table.PTX_SUFFIX;
+    for r in 0..so.len() - 1 {
+        let s = &suf[so[r] as usize..so[r + 1] as usize];
+        if name.len() >= s.len() && name[name.len() - s.len()..name.len()].eq(s) { return true; }
+    }
+    return false;
+}
+
+// Parses `<prefix><digits>` when the suffix is a canonical unsigned decimal integer <= `max`.
+fn parse_numbered(name: &[u8], prefix: &str, max: usize) -> Option<usize> {
+    let pb = mem.str_bytes(prefix);
+    if name.len() <= pb.len() || !name[0..pb.len()].eq(pb) { return Option.None; }
+    let rest = &name[pb.len()..name.len()];
+    if rest.len() > 1 && rest[0] == 48 { return Option.None; }
+    let mut n: usize = 0;
+    for i in 0..rest.len() {
+        let c = rest[i];
+        if c < 48 || c > 57 { return Option.None; }
+        n = n * 10 + ((c - 48) as usize);
+        if n > max { return Option.None; }
+    }
+    return Option.Some(n);
+}
+
+fn parse_atomic(name: &[u8]) -> Option<(u8, bool)> {
+    if name.eq(mem.str_bytes("atomic_load_u32")) { return Option.Some((ATOMIC_LOAD, false)); }
+    if name.eq(mem.str_bytes("atomic_load_u64")) { return Option.Some((ATOMIC_LOAD, true)); }
+    if name.eq(mem.str_bytes("atomic_xchg_u32")) { return Option.Some((ATOMIC_XCHG, false)); }
+    if name.eq(mem.str_bytes("atomic_xchg_u64")) { return Option.Some((ATOMIC_XCHG, true)); }
+    if name.eq(mem.str_bytes("atomic_add_u32")) { return Option.Some((ATOMIC_ADD, false)); }
+    if name.eq(mem.str_bytes("atomic_add_u64")) { return Option.Some((ATOMIC_ADD, true)); }
+    if name.eq(mem.str_bytes("atomic_cas_u32")) { return Option.Some((ATOMIC_CAS, false)); }
+    if name.eq(mem.str_bytes("atomic_cas_u64")) { return Option.Some((ATOMIC_CAS, true)); }
+    return Option.None;
+}
+
+fn bad_arity(name: &[u8], got: u32) -> cg.Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "intrinsic.");
+    msg.extend_from_slice(name);
+    bytes.push_str(&mut msg, ": ");
+    bytes.push_u32(&mut msg, got);
+    bytes.push_str(&mut msg, " operands");
+    return cg.fault_bytes(cg.FK_MALFORMED, msg);
+}
+
+fn unsup_intr(name: &[u8], mid: &str, suffix: &str) -> cg.Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "intrinsic.");
+    msg.extend_from_slice(name);
+    bytes.push_str(&mut msg, mid);
+    bytes.push_str(&mut msg, suffix);
+    return cg.fault_bytes(cg.FK_UNSUPPORTED, msg);
+}
 
 impl cg.Cg {
+    fn intr_arity(&self, name: &[u8], args: cg.Args, want: usize) -> Result<(), cg.Fault> {
+        if (args.n as usize) == want { return Result.Ok(()); }
+        return Result.Err(bad_arity(name, args.n));
+    }
+
+    fn intr_addr(&mut self, name: &[u8], sym: u32, what: &str, res: u32) -> Result<(), cg.Fault> {
+        if sym == cg.NONE { return Result.Err(unsup_intr(name, ": the program has no ", what)); }
+        if res == cg.NONE { return Result.Err(cg.bad("address intrinsic without a result")); }
+        let r = self.alloc_g()?;
+        cg.ck(self.a.lea(asm.Size.Q, r, asm.Mem.rip_sym(sym, 0)))?;
+        return self.bind_g(res, r);
+    }
+
+    fn bind_opt_rax(&mut self, res: u32) -> Result<(), cg.Fault> {
+        if res != cg.NONE { return self.bind_g(res, asm.RAX); }
+        return Result.Ok(());
+    }
+
+    fn reserve_syscall_gprs(&mut self) -> Result<(), cg.Fault> {
+        let regs = [asm.RAX, asm.RDI, asm.RSI, asm.RDX, asm.R8, asm.R9, asm.RCX];
+        for k in 0..regs.len() {
+            self.reserve_g(regs[k])?;
+        }
+        return Result.Ok(());
+    }
+
+    fn call_known(&mut self, path: &str, args: cg.Args, missing_msg: &str) -> Result<(), cg.Fault> {
+        let m = self.m;
+        let kt = known.Table.new();
+        let k = kt.find(mem.str_bytes(path));
+        let mut g = cg.NONE;
+        if k != cg.NONE {
+            for f in 0..m.fns() {
+                if m.fn_known.as_slice()[f] == k && m.has_body(f) {
+                    g = f as% u32;
+                    break;
+                }
+            }
+        }
+        if g == cg.NONE {
+            if mem.str_bytes(missing_msg).len() == 0 { return Result.Ok(()); }
+            return Result.Err(cg.bad(missing_msg));
+        }
+        let abi = self.abi_of(m.fn_params.row(g as usize), m.fn_ret.as_slice()[g as usize])?;
+        let sym = self.func_sym(g)?;
+        return self.call(cg.Callee.Sym(sym), args, &abi, cg.NONE, false);
+    }
+
     // The `intrinsic.<name>` instruction i: its name is row `ins_intr[i]` of the module's
     // intrinsic names. A name outside the x86-64 table is unsupported.
     pub fn intrinsic(&mut self, i: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("intrin.intrinsic"));
+        let intr_id = self.m.ins_intr.as_slice()[i as usize];
+        if (intr_id as usize) >= self.m.intr.rows() { return Result.Err(cg.bad("intrinsic out of range")); }
+        let mut name = vec.Vec::<u8>.new();
+        name.extend_from_slice(self.m.intr.row(intr_id as usize));
+        let nbytes = name.as_slice();
+        let row = find_intr(nbytes);
+        if row == cg.NONE {
+            if is_ptx_name(nbytes) { return Result.Err(unsup_intr(mem.str_bytes("(PTX intrinsic)"), " on x86-64", "")); }
+            return Result.Err(cg.bad("unknown intrinsic"));
+        }
+        let args = self.args(i);
+        let ty = self.ins_ty(i);
+        let res = self.ins_res(i);
+
+        match parse_numbered(nbytes, "syscall", 6) {
+            Option.Some(k) => {
+                self.intr_arity(nbytes, args, k + 1)?;
+                self.reserve_syscall_gprs()?;
+                let mut idx = k;
+                while idx >= 1 {
+                    self.copy_to_g(self.arg(args, idx as% u32)?, SYSCALL_ARGS[idx - 1])?;
+                    idx = idx - 1;
+                }
+                self.copy_to_g(self.arg(args, 0)?, asm.RAX)?;
+                self.a.syscall();
+                return self.bind_opt_rax(res);
+            }
+            Option.None => {}
+        }
+
+        match parse_numbered(nbytes, "ccall", 12) {
+            Option.Some(k) => {
+                self.intr_arity(nbytes, args, k + 1)?;
+                let mut locs = vec.Vec::<abi.Loc>.with_capacity(k);
+                for j in 0..k {
+                    if j < 6 {
+                        locs.push(abi.Loc.Reg(abi.Piece.G(abi.ARG_GPRS[j])));
+                    } else {
+                        locs.push(abi.Loc.Stack(8 * ((j as% u32) - 6)));
+                    }
+                }
+                let stack_raw = if k > 6 then 8 * ((k as% u32) - 6) else 0u32;
+                let stack = (stack_raw + 15) / 16 * 16;
+                let ca = abi.CallAbi.{ args: locs, ret: abi.RetLoc.Reg(abi.Piece.G(asm.RAX)), stack: stack };
+                return self.call(cg.Callee.Val(self.arg(args, 0)?), args.rest(1), &ca, res, true);
+            }
+            Option.None => {}
+        }
+
+        match parse_atomic(nbytes) {
+            Option.Some(at) => {
+                let (op, wide) = at;
+                self.reserve_g(asm.RAX)?;
+                self.reserve_g(asm.RCX)?;
+                self.reserve_g(asm.RDX)?;
+                if op == ATOMIC_LOAD {
+                    self.intr_arity(nbytes, args, 1)?;
+                    self.copy_to_g(self.arg(args, 0)?, asm.RCX)?;
+                    if wide { self.a.put(0x48); }
+                    self.a.put(0x8B);
+                    self.a.put(0x01);
+                } else if op == ATOMIC_XCHG {
+                    self.intr_arity(nbytes, args, 2)?;
+                    self.copy_to_g(self.arg(args, 1)?, asm.RAX)?;
+                    self.copy_to_g(self.arg(args, 0)?, asm.RCX)?;
+                    if wide { self.a.put(0x48); }
+                    self.a.put(0x87);
+                    self.a.put(0x01);
+                } else if op == ATOMIC_ADD {
+                    self.intr_arity(nbytes, args, 2)?;
+                    self.copy_to_g(self.arg(args, 1)?, asm.RAX)?;
+                    self.copy_to_g(self.arg(args, 0)?, asm.RCX)?;
+                    self.a.put(0xF0);
+                    if wide { self.a.put(0x48); }
+                    self.a.put(0x0F);
+                    self.a.put(0xC1);
+                    self.a.put(0x01);
+                } else {
+                    self.intr_arity(nbytes, args, 3)?;
+                    self.copy_to_g(self.arg(args, 2)?, asm.RDX)?;
+                    self.copy_to_g(self.arg(args, 1)?, asm.RAX)?;
+                    self.copy_to_g(self.arg(args, 0)?, asm.RCX)?;
+                    self.a.put(0xF0);
+                    if wide { self.a.put(0x48); }
+                    self.a.put(0x0F);
+                    self.a.put(0xB1);
+                    self.a.put(0x11);
+                }
+                return self.bind_opt_rax(res);
+            }
+            Option.None => {}
+        }
+
+        if nbytes.eq(mem.str_bytes("thread_clone")) {
+            self.intr_arity(nbytes, args, 7)?;
+            let thread = self.cx.thread_sym;
+            if thread == cg.NONE {
+                return Result.Err(unsup_intr(nbytes, ": the program has no ", "`runtime.thread.entry`"));
+            }
+            self.reserve_syscall_gprs()?;
+            self.copy_to_g(self.arg(args, 6)?, asm.R9)?;
+            let mut idx: usize = 5;
+            while idx >= 1 {
+                self.copy_to_g(self.arg(args, idx as% u32)?, SYSCALL_ARGS[idx - 1])?;
+                idx = idx - 1;
+            }
+            self.copy_to_g(self.arg(args, 0)?, asm.RAX)?;
+            self.a.syscall();
+            let parent = self.a.new_label();
+            let test_rax: [u8; 3] = [0x48, 0x85, 0xC0];
+            self.a.raw(&test_rax);
+            cg.ck(self.a.jcc(asm.Cond.Ne, parent))?;
+            let mov_rdi_r9: [u8; 3] = [0x4C, 0x89, 0xCF];
+            let xor_ebp: [u8; 2] = [0x31, 0xED];
+            let align_rsp: [u8; 4] = [0x48, 0x83, 0xE4, 0xF0];
+            self.a.raw(&mov_rdi_r9);
+            self.a.raw(&xor_ebp);
+            self.a.raw(&align_rsp);
+            if self.rel && self.ydirty { self.vzeroupper()?; }
+            self.a.call_sym(thread);
+            let mov_edi_eax: [u8; 2] = [0x89, 0xC7];
+            let mov_eax_60: [u8; 5] = [0xB8, 60, 0, 0, 0];
+            self.a.raw(&mov_edi_eax);
+            self.a.raw(&mov_eax_60);
+            self.a.syscall();
+            self.a.ud2();
+            cg.ck(self.a.bind(parent))?;
+            return self.bind_opt_rax(res);
+        }
+
+        if nbytes.eq(mem.str_bytes("cpu_init")) {
+            self.intr_arity(nbytes, args, 0)?;
+            return self.call_known("runtime.cpu.init", args, "");
+        }
+
+        if nbytes.eq(mem.str_bytes("copy_bytes")) {
+            self.intr_arity(nbytes, args, 3)?;
+            return self.call_known("std.slice.copy_raw", args, "intrinsic.copy_bytes without `std.slice.copy_raw`");
+        }
+
+        if nbytes.eq(mem.str_bytes("thread_start_addr")) { return self.intr_addr(nbytes, self.cx.thread_sym, "`runtime.thread.entry`", res); }
+        if nbytes.eq(mem.str_bytes("main_addr")) { return self.intr_addr(nbytes, self.cx.main_sym, "`main`", res); }
+        if nbytes.eq(mem.str_bytes("signal_handler_addr")) { return self.intr_addr(nbytes, self.cx.signal_sym, "`runtime.panic.on_signal`", res); }
+        if nbytes.eq(mem.str_bytes("site_table")) { return self.intr_addr(nbytes, self.cx.site_table_sym, "site table", res); }
+        if nbytes.eq(mem.str_bytes("pc_table")) { return self.intr_addr(nbytes, self.cx.pc_table_sym, "PC table", res); }
+        if nbytes.eq(mem.str_bytes("stack_table")) { return self.intr_addr(nbytes, self.cx.stack_table_sym, "stack table", res); }
+
+        if row == intrinsic_table.INTR_STATIC_ADDR {
+            self.intr_arity(nbytes, args, 1)?;
+            let mut k: u64 = 0;
+            match self.int_const(self.arg(args, 0)?) {
+                Option.Some(c) => {
+                    if c.hi != 0 || c.lo >= (self.cx.static_sym.len() as u64) {
+                        return Result.Err(cg.bad("intrinsic.static_addr index out of range"));
+                    }
+                    k = c.lo;
+                }
+                Option.None => { return Result.Err(cg.unsup("intrinsic.static_addr of a non-constant index")); }
+            }
+            return self.intr_addr(nbytes, self.cx.static_sym[k as usize], "static", res);
+        }
+
+        if nbytes.eq(mem.str_bytes("cpuid")) {
+            self.intr_arity(nbytes, args, 2)?;
+            if res == cg.NONE { return Result.Err(cg.bad("cpuid without a result")); }
+            if ty == cg.NONE { return Result.Err(cg.bad("cpuid without a result type")); }
+            self.layout_of(ty)?;
+            let l = &self.cx.layouts;
+            let (_, _, _, sh) = lay.of(l, ty);
+            if sh != layout.SH_FIELDS || lay.fields(l, ty) != 4 {
+                return Result.Err(cg.bad("cpuid result must be a 4-tuple"));
+            }
+            let mut offs: [i64; 4] = [0; 4];
+            for k in 0..4usize {
+                let (_, fo, _) = lay.field(l, ty, k);
+                offs[k] = fo as% i64;
+            }
+            let cpuid_regs = [asm.RAX, asm.RBX, asm.RCX, asm.RDX];
+            for k in 0..4usize {
+                self.reserve_g(cpuid_regs[k])?;
+            }
+            self.copy_to_g(self.arg(args, 1)?, asm.RCX)?;
+            self.copy_to_g(self.arg(args, 0)?, asm.RAX)?;
+            self.a.cpuid();
+            let d = self.def_mem(res)?;
+            for k in 0..4usize {
+                cg.ck(self.a.mov_mr(asm.Size.D, cg.disp(d, offs[k])?, cpuid_regs[k]))?;
+            }
+            return Result.Ok(());
+        }
+
+        if nbytes.eq(mem.str_bytes("xgetbv")) {
+            self.intr_arity(nbytes, args, 1)?;
+            self.reserve_g(asm.RAX)?;
+            self.reserve_g(asm.RCX)?;
+            self.reserve_g(asm.RDX)?;
+            self.copy_to_g(self.arg(args, 0)?, asm.RCX)?;
+            self.a.xgetbv();
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.Q, asm.Rm.R(asm.RDX), 32))?;
+            self.a.mov_rr(asm.Size.D, asm.RAX, asm.RAX);
+            self.a.alu_rr(inst.AluOp.Or, asm.Size.Q, asm.RAX, asm.RDX);
+            return self.bind_opt_rax(res);
+        }
+
+        if nbytes.eq(mem.str_bytes("thread_block")) {
+            self.intr_arity(nbytes, args, 0)?;
+            self.reserve_g(asm.RAX)?;
+            let mov_fs0: [u8; 9] = [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0];
+            self.a.raw(&mov_fs0);
+            return self.bind_opt_rax(res);
+        }
+
+        if nbytes.eq(mem.str_bytes("call_on_stack")) {
+            self.intr_arity(nbytes, args, 3)?;
+            self.spill_caller_saved()?;
+            self.reserve_g(asm.RAX)?;
+            self.reserve_g(asm.RDI)?;
+            self.copy_to_g(self.arg(args, 0)?, cg.S0)?;
+            self.copy_to_g(self.arg(args, 1)?, asm.RDI)?;
+            self.copy_to_g(self.arg(args, 2)?, asm.RAX)?;
+            if 8u32 > self.below { self.below = 8u32; }
+            self.a.push(asm.RBX);
+            self.a.mov_rr(asm.Size.Q, asm.RBX, asm.RSP);
+            self.a.mov_rr(asm.Size.Q, asm.RSP, asm.RAX);
+            if self.rel { self.vclean()?; }
+            cg.ck(self.a.call_rm(asm.Rm.R(cg.S0)))?;
+            self.ydirty = false;
+            self.a.mov_rr(asm.Size.Q, asm.RSP, asm.RBX);
+            self.a.pop(asm.RBX);
+            return self.bind_opt_rax(res);
+        }
+
+        return Result.Err(unsup_intr(nbytes, " on x86-64", ""));
     }
 }
