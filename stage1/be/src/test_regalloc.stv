@@ -1,0 +1,48 @@
+// Tests of register allocation invariants on malformed body layouts.
+import blocks;
+import regalloc;
+import ir.bytes;
+import ir.load;
+import prims.col;
+import std.debug;
+import std.vec;
+
+fn all_no_reg(a: &regalloc.Assignment, nv: usize) -> bool {
+    if !a.is_empty() || a.reg.len() != nv || a.first.len() != nv || a.last.len() != nv { return false; }
+    for v in 0..nv {
+        if a.reg.as_slice()[v] != regalloc.NO_REG || a.first.as_slice()[v] != 0 || a.last.as_slice()[v] != 0 { return false; }
+    }
+    return true;
+}
+
+test fn non_contiguous_body_is_rejected_cleanly() {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"x86_64-linux-v2\" release opt\ntype t0 int u 64\ntype t1 bool\nfn @0 t.f(t0) -> t0 {\nb0(%0: t0):\n  %1 = add.wrap t0 %0 1\n  %2 = lt t1 %1 10\n  cbr %2 b1() b2()\nb1():\n  %3 = add.wrap t0 %1 2\n  ret %3\nb2():\n  ret %1\n}\n");
+    let mut ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "base module loads");
+    let ord = blocks.order(&ld.m, 0);
+    let cls = col.filled(4, regalloc.CLASS_INT);
+    let clob = col.filled(3, false);
+    let pools = regalloc.Pools.{ int_saved: 5, int_scratch: 2, float_saved: 0, float_scratch: 8, vec_saved: 0 };
+    debug.assert(blocks.body(&ld.m, 0).contiguous(&ld.m), "loaded body is contiguous");
+    let ok = regalloc.assign(&ld.m, 0, ord.as_slice(), cls.as_slice(), clob.as_slice(), pools);
+    debug.assert(!ok.is_empty(), "contiguous body receives registers");
+
+    // Case 1: block 1's instruction slice starts before block 0's (`row < bd.ilo` must not underflow).
+    ld.m.blk_ins_lo.as_mut_slice()[0] = 1;
+    ld.m.blk_ins_n.as_mut_slice()[0] = 1;
+    ld.m.blk_ins_lo.as_mut_slice()[1] = 0;
+    ld.m.blk_ins_n.as_mut_slice()[1] = 1;
+    debug.assert(!blocks.body(&ld.m, 0).contiguous(&ld.m), "reordered body is non-contiguous");
+    let rev = regalloc.assign(&ld.m, 0, ord.as_slice(), cls.as_slice(), clob.as_slice(), pools);
+    debug.assert(all_no_reg(&rev, 4), "out-of-order blocks return empty assignment");
+
+    // Case 2: gap between block 0 and block 1 instruction slices.
+    ld.m.blk_ins_lo.as_mut_slice()[0] = 0;
+    ld.m.blk_ins_n.as_mut_slice()[0] = 1;
+    ld.m.blk_ins_lo.as_mut_slice()[1] = 2;
+    ld.m.blk_ins_n.as_mut_slice()[1] = 1;
+    debug.assert(!blocks.body(&ld.m, 0).contiguous(&ld.m), "gapped body is non-contiguous");
+    let gap = regalloc.assign(&ld.m, 0, ord.as_slice(), cls.as_slice(), clob.as_slice(), pools);
+    debug.assert(all_no_reg(&gap, 4), "gapped blocks return empty assignment");
+}

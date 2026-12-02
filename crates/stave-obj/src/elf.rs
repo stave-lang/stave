@@ -252,12 +252,21 @@ pub(crate) fn link(b: ImageBuilder) -> Result<ObjectImage, ObjError> {
     } else {
         let al = rodata_objs.iter().map(|(_, o)| u64::from(o.align)).max().unwrap_or(1);
         off = align_up(opts.base_addr + off, al) - opts.base_addr;
+        if off > MAX_SIZE {
+            return Err(ObjError::TooLarge);
+        }
         let start = off;
         for (id, o) in &rodata_objs {
             // align the address (the base may be less aligned than the object)
             off = align_up(opts.base_addr + off, u64::from(o.align)) - opts.base_addr;
+            if off > MAX_SIZE {
+                return Err(ObjError::TooLarge);
+            }
             addr[id.0 as usize] = opts.base_addr + off;
             off += o.bytes.len() as u64;
+            if off > MAX_SIZE {
+                return Err(ObjError::TooLarge);
+            }
         }
         Some(SectionInfo { offset: start, addr: opts.base_addr + start, size: off - start, align: al })
     };
@@ -266,6 +275,9 @@ pub(crate) fn link(b: ImageBuilder) -> Result<ObjectImage, ObjError> {
     // Segment 1: .text.
     let text_align = falign.max(16);
     off = align_up(off, text_align);
+    if off > MAX_SIZE {
+        return Err(ObjError::TooLarge);
+    }
     let text_off = off;
     let text_addr = align_up(opts.base_addr + seg0_end, page) + text_off % page;
     let mut cur = text_addr;
@@ -296,6 +308,9 @@ pub(crate) fn link(b: ImageBuilder) -> Result<ObjectImage, ObjError> {
         (cur, cur)
     };
     let text_end = reserve.1.max(cur);
+    if text_end - text_addr > MAX_SIZE || text_off + (text_end - text_addr) > MAX_SIZE {
+        return Err(ObjError::TooLarge);
+    }
     let text =
         SectionInfo { offset: text_off, addr: text_addr, size: text_end - text_addr, align: text_align };
     off = text_off + text.size;
@@ -305,35 +320,52 @@ pub(crate) fn link(b: ImageBuilder) -> Result<ObjectImage, ObjError> {
     let mut bss = None;
     let mut rw_seg = None;
     if has_rw {
-        let al = data_objs
-            .iter()
-            .map(|(_, o)| u64::from(o.align))
-            .chain(bss_objs.iter().map(|b| u64::from(b.2)))
-            .max()
-            .unwrap_or(1)
-            .min(page);
+        let dal = data_objs.iter().map(|(_, o)| u64::from(o.align)).max().unwrap_or(0);
+        let bal = bss_objs.iter().map(|b| u64::from(b.2)).max().unwrap_or(0);
+        let al = dal.max(bal).max(1).min(page);
         off = align_up(off, al);
+        if off > MAX_SIZE {
+            return Err(ObjError::TooLarge);
+        }
         let seg_off = off;
-        let seg_addr = align_up(text_addr + text.size, page) + seg_off % page;
+        // File offsets stay aligned to at most a page; alignment beyond a page shifts `seg_addr`.
+        let va_al = (if dal != 0 { dal } else { bal }).max(page);
+        let seg_addr = align_up(text_addr + text.size, va_al) + seg_off % page;
         let mut a = seg_addr;
         if !data_objs.is_empty() {
-            let dal = data_objs.iter().map(|(_, o)| u64::from(o.align)).max().unwrap_or(1);
             for (id, o) in &data_objs {
                 a = align_up(a, u64::from(o.align));
+                if a - seg_addr > MAX_SIZE {
+                    return Err(ObjError::TooLarge);
+                }
                 addr[id.0 as usize] = a;
                 a += o.bytes.len() as u64;
+                if a - seg_addr > MAX_SIZE {
+                    return Err(ObjError::TooLarge);
+                }
             }
             data = Some(SectionInfo { offset: seg_off, addr: seg_addr, size: a - seg_addr, align: dal });
         }
         let filesz = a - seg_addr;
+        if seg_off + filesz > MAX_SIZE {
+            return Err(ObjError::TooLarge);
+        }
         if !bss_objs.is_empty() {
-            let bal = bss_objs.iter().map(|b| u64::from(b.2)).max().unwrap_or(1);
             a = align_up(a, bal);
+            if a - seg_addr > MAX_SIZE {
+                return Err(ObjError::TooLarge);
+            }
             let bstart = a;
             for (id, s, al) in &bss_objs {
                 a = align_up(a, u64::from(*al));
+                if a - seg_addr > MAX_SIZE {
+                    return Err(ObjError::TooLarge);
+                }
                 addr[id.0 as usize] = a;
                 a += s;
+                if a - seg_addr > MAX_SIZE {
+                    return Err(ObjError::TooLarge);
+                }
             }
             bss = Some(SectionInfo { offset: seg_off + filesz, addr: bstart, size: a - bstart, align: bal });
         }
@@ -625,50 +657,64 @@ impl ObjectImage {
             (a, cap)
         };
         let ofo = self.file_off(old.addr) as usize;
-        bytes[ofo..ofo + old.cap as usize].fill(fill);
-        ranges.push((ofo as u64, u64::from(old.cap)));
-        self.slots[si].addr = new_addr;
-        self.slots[si].cap = new_cap as u32;
-        self.slots[si].len = len as u32;
-        self.addr[id.0 as usize] = new_addr;
-        self.size[id.0 as usize] = len;
-        let nfo = self.file_off(new_addr) as usize;
-        bytes[nfo..nfo + code.code.len()].copy_from_slice(&code.code);
-        if let Err(e) = self.relocate(&mut bytes, id, &code.relocs) {
-            // Restore the previous state.
+        let old_reserve = self.reserve;
+        let mut undo: Vec<(usize, Vec<u8>)> = Vec::new();
+        let res = (|| -> Result<(), ObjError> {
+            undo.push((ofo, bytes[ofo..ofo + old.cap as usize].to_vec()));
+            bytes[ofo..ofo + old.cap as usize].fill(fill);
+            ranges.push((ofo as u64, u64::from(old.cap)));
+            self.slots[si].addr = new_addr;
+            self.slots[si].cap = new_cap as u32;
+            self.slots[si].len = len as u32;
+            self.addr[id.0 as usize] = new_addr;
+            self.size[id.0 as usize] = len;
+            let nfo = self.file_off(new_addr) as usize;
+            if moved {
+                undo.push((nfo, bytes[nfo..nfo + code.code.len()].to_vec()));
+            }
+            bytes[nfo..nfo + code.code.len()].copy_from_slice(&code.code);
+            self.relocate(&mut bytes, id, &code.relocs)?;
+            if moved {
+                ranges.push((nfo as u64, new_cap));
+                self.reserve.0 = new_addr + new_cap;
+                let jt_range = self.jt.as_ref().map(|t| {
+                    let sa = t.addr + si as u64 * u64::from(t.stub_size);
+                    (self.file_off(sa), u64::from(t.stub_size))
+                });
+                if let Some((sfo, slen)) = jt_range {
+                    undo.push((sfo as usize, bytes[sfo as usize..sfo as usize + slen as usize].to_vec()));
+                }
+                self.write_stub(&mut bytes, si)?;
+                // Fields holding the moved function's body address (PC tables).
+                let refs: Vec<(SymbolId, Reloc)> =
+                    self.body_refs.iter().filter(|(at, r)| r.sym == id && *at != id).copied().collect();
+                for (at, r) in refs {
+                    let fo = self.file_off(self.addr[at.0 as usize] + u64::from(r.offset));
+                    undo.push((fo as usize, bytes[fo as usize..fo as usize + 8].to_vec()));
+                    self.relocate(&mut bytes, at, &[r])?;
+                    ranges.push((fo, 8));
+                }
+                if let Some(r) = jt_range {
+                    ranges.push(r);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
             self.slots[si] = old;
             self.addr[id.0 as usize] = old.addr;
             self.size[id.0 as usize] = u64::from(old.len);
-            bytes[nfo..nfo + code.code.len()].fill(fill);
-            let prev = &self.code[si];
-            bytes[ofo..ofo + prev.code.len()].copy_from_slice(&prev.code);
-            let relocs = prev.relocs.clone();
-            let r = self.relocate(&mut bytes, id, &relocs);
+            self.reserve = old_reserve;
+            for (fo, prev) in undo.into_iter().rev() {
+                bytes[fo..fo + prev.len()].copy_from_slice(&prev);
+            }
             self.bytes = bytes;
-            r?;
             return Err(e);
         }
-        // Body references: drop the old code's, add the new code's.
+        // Body references: update only after all fallible rewrites succeed.
         self.body_refs.retain(|(at, _)| *at != id);
         self.body_refs
             .extend(code.relocs.iter().filter(|r| r.kind == RelocKind::Abs64Body).map(|r| (id, *r)));
-        if moved {
-            ranges.push((nfo as u64, new_cap));
-            self.reserve.0 = new_addr + new_cap;
-            self.write_stub(&mut bytes, si)?;
-            // Fields holding the moved function's body address (PC tables).
-            let refs: Vec<(SymbolId, Reloc)> =
-                self.body_refs.iter().filter(|(at, r)| r.sym == id && *at != id).copied().collect();
-            for (at, r) in refs {
-                self.relocate(&mut bytes, at, &[r])?;
-                let fo = self.file_off(self.addr[at.0 as usize] + u64::from(r.offset));
-                ranges.push((fo, 8));
-            }
-            if let Some(t) = &self.jt {
-                let sa = t.addr + si as u64 * u64::from(t.stub_size);
-                ranges.push((self.file_off(sa), u64::from(t.stub_size)));
-            }
-        }
         self.code[si] = code;
         self.bytes = bytes;
         self.write_tail();

@@ -4,7 +4,7 @@ use super::{Cls, FnVerifier, option_shape};
 use crate::arith;
 use crate::ir::{Body, CastKind, Operand};
 use crate::simd::{self, LaneTy, VecOp};
-use crate::types::{IntBits, Lanes, TypeId, TypeKey};
+use crate::types::{FloatBits, IntBits, Lanes, TypeId, TypeKey};
 
 type R = Result<(), String>;
 
@@ -95,6 +95,13 @@ impl FnVerifier<'_> {
         }
     }
 
+    fn fma_lanes(&self, t: TypeId) -> Result<(), String> {
+        match self.vshape(t)? {
+            (_, LaneTy::Float(FloatBits::F32 | FloatBits::F64), _) => Ok(()),
+            _ => Err(format!("fma vector op on {}", self.tname(t))),
+        }
+    }
+
     pub(super) fn check_vec(&self, b: &Body, op: VecOp, ty: Option<TypeId>, args: &[Operand]) -> R {
         use VecOp::*;
         let n = args.len();
@@ -125,7 +132,7 @@ impl FnVerifier<'_> {
             Fma => {
                 arity(3)?;
                 let t = res()?;
-                self.float_lanes(t)?;
+                self.fma_lanes(t)?;
                 self.check_args(b, args, &[t, t, t])
             }
             Min | Max => {

@@ -252,7 +252,7 @@ test fn the_link_refuses_what_the_text_may_hold() {
 }
 
 // The writable segment's file offset is aligned to at most a page; an object aligned beyond the
-// page moves only its address. Values as stage0 writes them for this text.
+// page shifts `seg_addr` so `sh_addr % sh_addralign == 0` without leading file padding.
 test fn a_data_alignment_above_the_page_moves_only_the_address() {
     let src = text(21, "data \"z\" 1 65536\nhex 01");
     match objin.read(src.as_slice()) {
@@ -260,13 +260,48 @@ test fn a_data_alignment_above_the_page_moves_only_the_address() {
             match elf.link(&img) {
                 Result.Ok(b) => {
                     let e = b.as_slice();
-                    // the third program header: p_offset, p_vaddr, p_filesz
-                    debug.assert(rd64(e, 184) == 0x1_1000 && rd64(e, 192) == 0x41_2000 && rd64(e, 208) == 0xe001, "the RW segment");
+                    // the third program header: p_offset, p_vaddr, p_filesz, p_memsz, p_align
+                    debug.assert(rd64(e, 184) == 0x1_1000 && rd64(e, 192) == 0x42_0000 && rd64(e, 208) == 1 && rd64(e, 216) == 1 && rd64(e, 224) == 0x1000, "the RW segment");
+                    // `.data` is shdr[3] (0=null, 1=.rodata, 2=.text, 3=.data): check sh_addr == 0x42_0000, sh_addralign == 65536
+                    let shoff = rd64(e, 40) as usize;
+                    let d = shoff + 3 * 64;
+                    debug.assert(rd64(e, d + 16) == 0x42_0000 && rd64(e, d + 24) == 0x1_1000 && rd64(e, d + 32) == 1 && rd64(e, d + 48) == 65536, "data section alignment");
                 }
                 Result.Err(_) => { debug.assert(false, "the image links"); }
             }
         }
         Result.Err(_) => { debug.assert(false, "the text is read"); }
+    }
+
+    let bss_src = text(21, "bss \"z\" 16 65536");
+    match objin.read(bss_src.as_slice()) {
+        Result.Ok(img) => {
+            match elf.link(&img) {
+                Result.Ok(b) => {
+                    let e = b.as_slice();
+                    debug.assert(rd64(e, 184) == 0x1_1000 && rd64(e, 192) == 0x42_0000 && rd64(e, 208) == 0 && rd64(e, 216) == 16 && rd64(e, 224) == 0x1000, "bss-only RW segment");
+                }
+                Result.Err(_) => { debug.assert(false, "bss image links"); }
+            }
+        }
+        Result.Err(_) => { debug.assert(false, "bss text reads"); }
+    }
+
+    // Over-aligned objects pushing a segment past 4 GiB fail cleanly with `TooLarge`.
+    let over_ro = text(21, "rodata \"r0\" 4 2147483648\nhex 01020304\nrodata \"r1\" 4 2147483648\nhex 01020304\nrodata \"r2\" 4 2147483648\nhex 01020304");
+    let over_data = text(21, "data \"d0\" 4 2147483648\nhex 01020304\ndata \"d1\" 4 2147483648\nhex 01020304\ndata \"d2\" 4 2147483648\nhex 01020304");
+    let over_bss = text(21, "bss \"b0\" 4 2147483648\nbss \"b1\" 4 2147483648\nbss \"b2\" 4 2147483648");
+    let overs = [over_ro, over_data, over_bss];
+    for i in 0..overs.len() {
+        match objin.read(overs[i].as_slice()) {
+            Result.Ok(img) => {
+                match elf.link(&img) {
+                    Result.Ok(_) => { debug.assert(false, "oversized alignment must fail"); }
+                    Result.Err(_) => {}
+                }
+            }
+            Result.Err(_) => { debug.assert(false, "oversized text reads"); }
+        }
     }
 }
 

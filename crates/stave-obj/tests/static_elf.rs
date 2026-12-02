@@ -725,3 +725,169 @@ fn write_file_replaces_the_path() {
         .collect();
     assert!(stray.is_empty(), "temporary files left: {stray:?}");
 }
+
+#[test]
+fn patch_func_failure_restores_image_atomically() {
+    for m in MACHINES {
+        let mut b = ImageBuilder::new(m, Options::debug(m));
+        let file = b.add_file("src", "hello.stv");
+        let entry = b.declare(stub::RUNTIME_ENTRY);
+        let msg = b.rodata("hello.msg", DataObj::new(b"hi\n".to_vec(), 1)).unwrap();
+        let mut tab = DataObj::new(vec![0u8; 8], 8);
+        tab.relocs.push(Reloc { offset: 0, kind: RelocKind::Abs64Body, sym: entry, addend: 0 });
+        let table = b.rodata("body.table", tab).unwrap();
+        b.add_start_stub(entry).unwrap();
+        b.define_func(entry, hello_entry(m, msg, 3, file)).unwrap();
+        let mut img = b.link().unwrap();
+
+        let read_table = |img: &stave_obj::ObjectImage| {
+            let r = img.rodata().unwrap();
+            let a = img.symbol_addr(table).unwrap();
+            u64_at(img.bytes(), (r.offset + (a - r.addr)) as usize)
+        };
+
+        let slot0 = *img.slot(entry).unwrap();
+        let bytes_before = img.bytes().to_vec();
+        let reserve_before = img.reserve_left();
+        let kind = if m == Machine::X86_64 { RelocKind::X86Pc32 } else { RelocKind::A64Branch26 };
+
+        // Relocation failure after moving to reserve and filling the old slot rolls everything back.
+        let mut bad_moved = hello_entry(m, msg, 3, file);
+        let pad_len = (slot0.cap as usize + 32 + 3) & !3;
+        bad_moved.code = vec![0; pad_len];
+        bad_moved.lines.clear();
+        bad_moved.relocs = vec![Reloc { offset: 0, kind, sym: entry, addend: i64::MAX }];
+        assert!(matches!(img.patch_func(entry, bad_moved), Err(ObjError::RelocOverflow { .. })));
+        assert_eq!(img.bytes(), &bytes_before[..]);
+        assert_eq!(img.reserve_left(), reserve_before);
+        assert_eq!(img.slot(entry), Some(&slot0));
+        assert_eq!(img.symbol_addr(entry), Some(slot0.addr));
+        assert_eq!(img.symbol_size(entry), Some(u64::from(slot0.len)));
+        assert_eq!(read_table(&img), slot0.addr);
+
+        // Relocation failure inside the existing slot also leaves the image unchanged.
+        let bad_in_place = FuncCode {
+            code: vec![0; 8],
+            relocs: vec![Reloc { offset: 0, kind, sym: entry, addend: i64::MAX }],
+            lines: vec![],
+        };
+        assert!(matches!(img.patch_func(entry, bad_in_place), Err(ObjError::RelocOverflow { .. })));
+        assert_eq!(img.bytes(), &bytes_before[..]);
+        assert_eq!(img.reserve_left(), reserve_before);
+
+        // Subsequent valid move succeeds and updates `body_refs` cleanly.
+        let mut good_moved = hello_entry(m, msg, 3, file);
+        let nop: &[u8] = if m == Machine::X86_64 { &[0x90] } else { &[0x1f, 0x20, 0x03, 0xd5] };
+        let mut code = Vec::new();
+        while code.len() <= slot0.cap as usize {
+            code.extend_from_slice(nop);
+        }
+        let shift = code.len() as u32;
+        code.extend_from_slice(&good_moved.code);
+        good_moved.code = code;
+        for r in &mut good_moved.relocs {
+            r.offset += shift;
+        }
+        for l in &mut good_moved.lines {
+            l.offset += shift;
+        }
+        let patch = img.patch_func(entry, good_moved).unwrap();
+        assert!(patch.moved);
+        let new_addr = img.symbol_addr(entry).unwrap();
+        assert_ne!(new_addr, slot0.addr);
+        assert_eq!(read_table(&img), new_addr);
+    }
+
+    // Jump-table stub overflow on AArch64 when reserve lies >= 128 MiB from the stub rolls back.
+    let mut b = ImageBuilder::new(
+        Machine::Aarch64,
+        Options { text_reserve: 0x1000, ..Options::debug(Machine::Aarch64) },
+    );
+    let entry = b.declare("app.main");
+    b.define_func(entry, FuncCode { code: vec![0x1f, 0x20, 0x03, 0xd5], ..FuncCode::default() }).unwrap();
+    b.add_start_stub(entry).unwrap();
+    b.func("app.big", FuncCode { code: vec![0; 0x0800_0000], ..FuncCode::default() }).unwrap();
+    let mut img = b.link().unwrap();
+    let bytes_before = img.bytes().to_vec();
+    let slot0 = *img.slot(entry).unwrap();
+    let reserve_before = img.reserve_left();
+    let grown = FuncCode { code: vec![0; slot0.cap as usize + 16], ..FuncCode::default() };
+    assert!(matches!(
+        img.patch_func(entry, grown),
+        Err(ObjError::RelocOverflow { kind: RelocKind::A64Branch26, .. })
+    ));
+    assert_eq!(img.bytes(), &bytes_before[..]);
+    assert_eq!(img.reserve_left(), reserve_before);
+    assert_eq!(img.slot(entry), Some(&slot0));
+    assert_eq!(img.symbol_addr(entry), Some(slot0.addr));
+    assert_eq!(img.symbol_size(entry), Some(u64::from(slot0.len)));
+}
+
+#[test]
+fn over_page_data_and_bss_alignment_and_max_size() {
+    for m in MACHINES {
+        let page = m.default_page_size();
+        let big_align = u32::try_from(page * 16).unwrap();
+
+        // Data object aligned above the page moves `seg_addr` without leading file padding.
+        let mut b = ImageBuilder::new(m, Options::release(m));
+        let f = b.func("f", FuncCode { code: vec![0; 4], ..FuncCode::default() }).unwrap();
+        b.set_entry(f).unwrap();
+        let d = b.data("aligned_data", DataObj::new(vec![0xaa, 0xbb, 0xcc, 0xdd], big_align)).unwrap();
+        let img = b.link().unwrap();
+        let bytes = img.bytes();
+        let data_sec = img.data().unwrap();
+        assert_eq!(data_sec.addr % u64::from(big_align), 0, "sh_addr % sh_addralign == 0");
+        assert_eq!(data_sec.size, 4, "no leading zero padding in .data");
+        assert_eq!(img.symbol_addr(d), Some(data_sec.addr));
+        let rw = *phdrs(bytes).iter().rfind(|p| p.ty == PT_LOAD).unwrap();
+        assert_eq!(rw.align, page);
+        assert_eq!(rw.vaddr % page, rw.offset % page);
+        assert_eq!(rw.filesz, 4);
+        assert_eq!(bytes[data_sec.offset as usize..data_sec.offset as usize + 4], [0xaa, 0xbb, 0xcc, 0xdd]);
+
+        // BSS-only RW segment with alignment above the page also aligns `seg_addr` and `sh_addr`.
+        let mut b = ImageBuilder::new(m, Options::release(m));
+        let f = b.func("f", FuncCode { code: vec![0; 4], ..FuncCode::default() }).unwrap();
+        b.set_entry(f).unwrap();
+        let z = b.bss("aligned_bss", 32, big_align).unwrap();
+        let img = b.link().unwrap();
+        let bss_sec = img.bss().unwrap();
+        assert_eq!(bss_sec.addr % u64::from(big_align), 0);
+        assert_eq!(img.symbol_addr(z), Some(bss_sec.addr));
+        let rw = *phdrs(img.bytes()).iter().rfind(|p| p.ty == PT_LOAD).unwrap();
+        assert_eq!(rw.vaddr, bss_sec.addr);
+        assert_eq!(rw.filesz, 0);
+        assert_eq!(rw.memsz, 32);
+
+        // Alignment padding pushing a segment past `MAX_SIZE` (4 GiB) is rejected as `TooLarge`.
+        for kind in 0..3u8 {
+            let mut b = ImageBuilder::new(m, Options::release(m));
+            let f = b.func("f", FuncCode { code: vec![0; 4], ..FuncCode::default() }).unwrap();
+            b.set_entry(f).unwrap();
+            for i in 0..3 {
+                let name = format!("o{i}");
+                match kind {
+                    0 => b.rodata(&name, DataObj::new(vec![1; 4], 1 << 31)).unwrap(),
+                    1 => b.data(&name, DataObj::new(vec![2; 4], 1 << 31)).unwrap(),
+                    _ => b.bss(&name, 4, 1 << 31).unwrap(),
+                };
+            }
+            assert_eq!(b.link().unwrap_err(), ObjError::TooLarge, "kind={kind}");
+        }
+
+        // `text_reserve` pushing `.text` past `MAX_SIZE` is also rejected.
+        let mut b = ImageBuilder::new(
+            m,
+            Options {
+                slack: Some(stave_obj::Slack { min: 0xffff_ff00, percent: 0 }),
+                jump_table: true,
+                text_reserve: 0x1_0000,
+                ..Options::release(m)
+            },
+        );
+        let f = b.func("f", FuncCode { code: vec![0; 4], ..FuncCode::default() }).unwrap();
+        b.set_entry(f).unwrap();
+        assert_eq!(b.link().unwrap_err(), ObjError::TooLarge);
+    }
+}

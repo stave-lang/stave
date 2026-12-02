@@ -1152,6 +1152,17 @@ fn verifier_rejects_mistyped_vector_ops() {
             let t = m.types.intern(k);
             (vec![t], Some(t))
         }),
+        // vec.fma is defined only on f32 and f64 lanes
+        (VecOp::Fma, |m| {
+            let k = vk(m, F16, 8);
+            let t = m.types.intern(k);
+            (vec![t, t, t], Some(t))
+        }),
+        (VecOp::Fma, |m| {
+            let k = vk(m, TypeKey::Float(FloatBits::B16), 8);
+            let t = m.types.intern(k);
+            (vec![t, t, t], Some(t))
+        }),
         // compare into a mask of the wrong width
         (VecOp::Lt, |m| {
             let t = i32x4(m);

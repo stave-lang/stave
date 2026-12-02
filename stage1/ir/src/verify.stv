@@ -1395,7 +1395,15 @@ impl V {
                 if !self.check_args(m, ol + 1, gp.len(), gp) { return false; }
                 for k in ol + 1 + gp.len()..ol + n {
                     let c = self.opnd_cls(m, k);
-                    let ok = if c.k == vtypes.K_CONST then true else if c.k == vtypes.K_INT then c.bits == 32 || c.bits == 64 else (c.k == vtypes.K_FLOAT && c.fmt == vtypes.F64) || c.k == vtypes.K_PTR;
+                    let mut ok = false;
+                    if c.k == vtypes.K_CONST {
+                        let (ic, hi, lo) = self.int_const(m, k);
+                        ok = ic && vtypes.fits_word(hi, lo);
+                    } else if c.k == vtypes.K_INT {
+                        ok = c.bits == 32 || c.bits == 64;
+                    } else {
+                        ok = (c.k == vtypes.K_FLOAT && c.fmt == vtypes.F64) || c.k == vtypes.K_PTR;
+                    }
                     if !ok { return self.fail("variadic argument: not a C variadic type"); }
                 }
                 return true;
@@ -1628,6 +1636,13 @@ impl V {
         return true;
     }
 
+    fn fma_lanes(&mut self, m: &model.Module, t: u32) -> bool {
+        let (ok, _, c, _) = self.vshape(m, t);
+        if !ok { return false; }
+        if c.k != vtypes.K_FLOAT || (c.fmt != vtypes.F32 && c.fmt != vtypes.F64) { return self.fail_t(m, "fma vector op on ", t); }
+        return true;
+    }
+
     // A gather / scatter index: n unsigned int lanes of any width.
     fn index_lanes(&mut self, m: &model.Module, t: u32, n: u32) -> bool {
         let (ok, c, k) = self.int_lanes(m, t);
@@ -1699,7 +1714,7 @@ impl V {
             return self.args1(m, ol, ty);
         }
         if op == ir_text_terminals.IR_T_VEC_DOT_FMA {
-            if !self.arity(n, 3) || !self.res(ty) || !self.float_lanes(m, ty) { return false; }
+            if !self.arity(n, 3) || !self.res(ty) || !self.fma_lanes(m, ty) { return false; }
             let ts = [ty, ty, ty];
             return self.check_args(m, ol, 3, &ts);
         }

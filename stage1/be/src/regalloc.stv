@@ -30,7 +30,8 @@
 // holding that register at the end of P is not live into T (it would overlap the param at T's
 // first block), so the write is safe on the edge.
 //
-// A body whose liveness walk visits more than WALK_LIMIT blocks is left without registers.
+// A body that is not contiguous (`!Body.contiguous`) or whose liveness walk visits more than WALK_LIMIT
+// blocks is left without registers.
 import blocks;
 import ir.model;
 import prims.col;
@@ -105,6 +106,7 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
     let nb = bd.nb;
     let nv = bd.nv;
     let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0 };
+    if !bd.contiguous(m) { return out; }
     let ints = pools.int_saved as usize + pools.int_scratch as usize;
     let floats = pools.float_saved as usize + pools.float_scratch as usize;
     if order.len() < 2 || (ints == 0 && floats == 0) || ints > 32 || floats > 32 || class.len() < nv { return out; }

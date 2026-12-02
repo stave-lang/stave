@@ -242,21 +242,27 @@ fn variadic_import_calls() {
     define(&mut m, &[0], "t.f", &[p, i32t], None, |b, _| {
         let (s, x) = (b.param(0).unwrap(), b.param(1).unwrap());
         let (k, d) = (b.int(7), b.f64(1.5));
-        b.call(g, Some(i32t), &[s.into(), x.into(), k, d, s.into()]);
+        let min_i64 = b.int(i128::from(i64::MIN));
+        let max_u64 = b.int(i128::from(u64::MAX));
+        b.call(g, Some(i32t), &[s.into(), x.into(), k, d, s.into(), min_i64, max_u64]);
         b.call(g, Some(i32t), &[s.into()]);
         b.ret(None);
     });
     assert_eq!(errs(&m), Vec::<String>::new());
     define(&mut m, &[2], "t.h", &[p, u8t, f32t], None, |b, _| {
         let (s, c, x) = (b.param(0).unwrap(), b.param(1).unwrap(), b.param(2).unwrap());
+        let too_low = b.int(i128::from(i64::MIN) - 1);
+        let too_high = b.int(i128::from(u64::MAX) + 1);
         b.call(g, Some(i32t), &[s.into(), c.into()]);
         b.call(g, Some(i32t), &[s.into(), x.into()]);
+        b.call(g, Some(i32t), &[s.into(), too_low]);
+        b.call(g, Some(i32t), &[s.into(), too_high]);
         b.call(g, Some(i32t), &[]);
         b.ret(None);
     });
     let e = errs(&m);
     let bad = e.iter().filter(|s| s.contains("variadic argument 1: not a C variadic type")).count();
-    assert_eq!(bad, 2, "{e:#?}");
+    assert_eq!(bad, 4, "{e:#?}");
     has(&m, "0 arguments, expected 1");
 }
 
@@ -1223,5 +1229,27 @@ fn contract_failed_items_must_return_unit() {
             b.ret(Some(z));
         });
         has(&bad, &format!("`{k}` must return unit"));
+    }
+}
+
+#[test]
+fn vec_fma_requires_f32_or_f64_lanes() {
+    use stave_ir::{FloatBits, Lanes, VecOp};
+    for (bits, ok) in
+        [(FloatBits::F16, false), (FloatBits::B16, false), (FloatBits::F32, true), (FloatBits::F64, true)]
+    {
+        let mut m = Module::new();
+        let lane = m.types.intern(TypeKey::Float(bits));
+        let v = m.types.intern(TypeKey::Vec { lane, n: Lanes(4) });
+        define(&mut m, &[0], "t.f", &[v], Some(v), |b, _| {
+            let x = b.param(0).unwrap();
+            let r = b.op(Op::Vec(VecOp::Fma), v, &[x.into(), x.into(), x.into()]);
+            b.ret(Some(r.into()));
+        });
+        if ok {
+            assert!(errs(&m).is_empty(), "{bits:?}: {:#?}", errs(&m));
+        } else {
+            has(&m, "fma vector op on");
+        }
     }
 }

@@ -1663,8 +1663,8 @@ impl<'a> Cx<'a> {
     /// `pre` row `clause` is goal `p.half` of entry row `p.entry` read through equalities: the
     /// proof of that goal is one `Requires` edge of this row and edges of sources that state an
     /// equality, each once, with the goal's exact weight. Then the row holds iff the goal does.
-    /// The check's true side is also the only way to every reachable `ret`, so a call that
-    /// returned passed the check.
+    /// There is at least one reachable `ret`, and the check's true side is the only way to every
+    /// reachable `ret`, so a call that returned passed the check.
     fn exact(&self, w: &FnWitness, clause: u32, p: &Pre) -> Result<(), Reject> {
         let r = self.own.entry.get(p.entry as usize).ok_or(Reject::Summary)?;
         let (_, goals, _) = self.read_check(r.inst)?;
@@ -1674,10 +1674,18 @@ impl<'a> Cx<'a> {
         };
         let ok = then.block.index();
         let only = ok != 0 && self.in_count.get(ok) == Some(&1);
-        let returns = (0..self.b.blocks.len())
-            .filter(|&u| self.reach[u] && matches!(self.b.blocks[u].term, Term::Ret(_)))
-            .all(|u| self.encloses(ok, u));
-        if !only || !returns {
+        let mut has_ret = false;
+        let mut returns = true;
+        for u in 0..self.b.blocks.len() {
+            if self.reach[u] && matches!(self.b.blocks[u].term, Term::Ret(_)) {
+                has_ret = true;
+                if !self.encloses(ok, u) {
+                    returns = false;
+                    break;
+                }
+            }
+        }
+        if !only || !has_ret || !returns {
             return Err(Reject::Summary);
         }
         let half = usize::from(p.half);

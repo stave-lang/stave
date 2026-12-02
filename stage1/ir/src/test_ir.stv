@@ -618,3 +618,22 @@ test fn slice_align_and_contract_failed_rules() {
     let ok_req = [hdr, "type t0 int u 32", "fn @0 runtime.panic.requires_failed() known", "fn @1 runtime.panic.ensures_failed(t0) known"];
     debug.assert(load.load(text(&ok_req).as_slice()).ok(), "contract failed with unit return passes");
 }
+
+test fn variadic_int_consts_and_vec_fma_lanes() {
+    let hdr = "stave.ir 4 \"x86_64-linux-v2\" debug checked";
+    let var_ok = [hdr, "type t0 int s 32", "type t1 int u 8", "type t2 ptr const t1", "fn @1 libc.printf(t2) -> t0 symbol \"printf\" variadic", "fn @0 a.f(t2) -> t0 {", "b0(%0: t2):", "  %1 = call t0 @1 %0 -9223372036854775808 18446744073709551615", "  ret %1", "}"];
+    debug.assert(load.load(text(&var_ok).as_slice()).ok(), "variadic 64-bit word boundary constants");
+    let var_low = [hdr, "type t0 int s 32", "type t1 int u 8", "type t2 ptr const t1", "fn @1 libc.printf(t2) -> t0 symbol \"printf\" variadic", "fn @0 a.f(t2) -> t0 {", "b0(%0: t2):", "  %1 = call t0 @1 %0 -9223372036854775809", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&var_low).as_slice()), "variadic argument: not a C variadic type"), "variadic below i64::MIN");
+    let var_high = [hdr, "type t0 int s 32", "type t1 int u 8", "type t2 ptr const t1", "fn @1 libc.printf(t2) -> t0 symbol \"printf\" variadic", "fn @0 a.f(t2) -> t0 {", "b0(%0: t2):", "  %1 = call t0 @1 %0 18446744073709551616", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&var_high).as_slice()), "variadic argument: not a C variadic type"), "variadic above u64::MAX");
+
+    let fma_f32 = [hdr, "type t0 float 32", "type t1 vec t0 4", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = vec.fma t1 %0 %0 %0", "  ret %1", "}"];
+    debug.assert(load.load(text(&fma_f32).as_slice()).ok(), "vec.fma f32x4");
+    let fma_f64 = [hdr, "type t0 float 64", "type t1 vec t0 2", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = vec.fma t1 %0 %0 %0", "  ret %1", "}"];
+    debug.assert(load.load(text(&fma_f64).as_slice()).ok(), "vec.fma f64x2");
+    let fma_f16 = [hdr, "type t0 float 16", "type t1 vec t0 8", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = vec.fma t1 %0 %0 %0", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&fma_f16).as_slice()), "fma vector op on"), "vec.fma f16x8 rejected");
+    let fma_bf16 = [hdr, "type t0 float b16", "type t1 vec t0 8", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = vec.fma t1 %0 %0 %0", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&fma_bf16).as_slice()), "fma vector op on"), "vec.fma bf16x8 rejected");
+}

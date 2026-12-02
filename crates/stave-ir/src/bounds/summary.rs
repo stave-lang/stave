@@ -96,14 +96,24 @@ impl Cx<'_> {
         self.range_of(val_node(*self.b.params(Block(0)).get(i as usize)?))
     }
 
-    /// Whether every reachable `ret` is reached only through the true side of check `c`.
+    /// Whether at least one `ret` is reachable and every reachable `ret` is reached only through the
+    /// true side of check `c`.
     fn passed_at_returns(&self, c: &ContractCheck) -> bool {
         let IrTerm::Cbr { then, .. } = self.b.blocks[c.branch as usize].term else { return false };
         let t = then.block.index();
-        matches!(facts::edge_cond(self.b, &self.preds, t), Some((_, true)))
-            && (0..self.b.blocks.len())
-                .filter(|&u| self.dom.reachable(u) && matches!(self.b.blocks[u].term, IrTerm::Ret(_)))
-                .all(|u| self.dom.dominates(t, u))
+        if !matches!(facts::edge_cond(self.b, &self.preds, t), Some((_, true))) {
+            return false;
+        }
+        let mut has_ret = false;
+        for u in 0..self.b.blocks.len() {
+            if self.dom.reachable(u) && matches!(self.b.blocks[u].term, IrTerm::Ret(_)) {
+                has_ret = true;
+                if !self.dom.dominates(t, u) {
+                    return false;
+                }
+            }
+        }
+        has_ret
     }
 
     /// The entry of `s`: one proof per `requires` check, each goal a `pre` row. `None`: a check
