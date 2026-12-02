@@ -1093,6 +1093,17 @@ impl Asm {
         Ok(())
     }
 
+    /// `fcvt hd, sn/dn`: single-rounding conversion to IEEE binary16.
+    pub fn fcvt_to_f16(&mut self, vd: VReg, from: Fp, vn: VReg) {
+        self.word(0x1e20_4000 | from.ftype() | (7 << 15) | (v(vn) << 5) | v(vd));
+    }
+
+    /// `fcvt sd/dd, hn`: lossless conversion from IEEE binary16.
+    pub fn fcvt_from_f16(&mut self, to: Fp, vd: VReg, vn: VReg) {
+        let opc = if to == Fp::S { 4 } else { 5 };
+        self.word(0x1e20_4000 | (3 << 22) | (opc << 15) | (v(vn) << 5) | v(vd));
+    }
+
     /// `fcmp vn, vm` (unordered sets C and V).
     pub fn fcmp(&mut self, fp: Fp, vn: VReg, vm: VReg) {
         self.word(0x1e20_2000 | fp.ftype() | (v(vm) << 16) | (v(vn) << 5));

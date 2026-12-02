@@ -469,6 +469,10 @@ fn scalar_fp() {
             a.fp_un(FpUn::RintI, Fp::S, vr(0), vr(1));
             a.fcvt(Fp::D, vr(0), Fp::S, vr(1))?;
             a.fcvt(Fp::S, vr(0), Fp::D, vr(1))?;
+            a.fcvt_to_f16(vr(0), Fp::S, vr(1));
+            a.fcvt_to_f16(vr(0), Fp::D, vr(1));
+            a.fcvt_from_f16(Fp::S, vr(0), vr(1));
+            a.fcvt_from_f16(Fp::D, vr(0), vr(1));
             a.fcmp(Fp::D, vr(0), vr(1));
             a.fcmp_zero(Fp::S, vr(0));
             a.fcmpe(Fp::D, vr(0), vr(1));
@@ -520,6 +524,10 @@ fn scalar_fp() {
             "frinti s0, s1",
             "fcvt d0, s1",
             "fcvt s0, d1",
+            "fcvt h0, s1",
+            "fcvt h0, d1",
+            "fcvt s0, h1",
+            "fcvt d0, h1",
             "fcmp d0, d1",
             "fcmp s0, #0.0",
             "fcmpe d0, d1",

@@ -81,6 +81,8 @@ pub struct T {
     pub i32: TypeId,
     pub i64: TypeId,
     pub isize: TypeId,
+    pub f16: TypeId,
+    pub bf16: TypeId,
     pub f32: TypeId,
     pub f64: TypeId,
     pub bool: TypeId,
@@ -106,6 +108,8 @@ impl T {
             i32: m.types.i32(),
             i64: m.types.i64(),
             isize: m.types.isize(),
+            f16: m.types.intern(stave_ir::TypeKey::Float(stave_ir::FloatBits::F16)),
+            bf16: m.types.intern(stave_ir::TypeKey::Float(stave_ir::FloatBits::B16)),
             f32: m.types.f32(),
             f64: m.types.f64(),
             bool: m.types.bool(),
@@ -130,6 +134,8 @@ pub struct Prog {
     pub out_u64: FuncId,
     pub out_f64: FuncId,
     pub out_f32: FuncId,
+    pub out_f16: FuncId,
+    pub out_bf16: FuncId,
     pub out_str: FuncId,
     pub entry: FuncId,
     pub trap: FuncId,
@@ -150,6 +156,8 @@ impl Prog {
         let out_u64 = m.declare(inst(), "rt.out_u64", vec![t.u64], None);
         let out_f64 = m.declare(inst(), "rt.out_f64", vec![t.f64], None);
         let out_f32 = m.declare(inst(), "rt.out_f32", vec![t.f32], None);
+        let out_f16 = m.declare(inst(), "rt.out_f16", vec![t.f16], None);
+        let out_bf16 = m.declare(inst(), "rt.out_bf16", vec![t.bf16], None);
         let out_str = m.declare(inst(), "rt.out_str", vec![t.str_ref], None);
         let sp = m.types.ptr(false, t.usize);
         let entry = m.declare(inst(), "runtime.start.entry", vec![sp], None);
@@ -157,7 +165,21 @@ impl Prog {
         let main = m.declare(inst(), "app.main", vec![], None);
         m.funcs[entry.index()].known = Some(stave_ir::Known::StartEntry);
         m.funcs[trap.index()].known = Some(stave_ir::Known::Trap);
-        let mut p = Prog { m, t, main, out_u64, out_f64, out_f32, out_str, entry, trap, sys1, sys3 };
+        let mut p = Prog {
+            m,
+            t,
+            main,
+            out_u64,
+            out_f64,
+            out_f32,
+            out_f16,
+            out_bf16,
+            out_str,
+            entry,
+            trap,
+            sys1,
+            sys3,
+        };
         p.define_runtime();
         p
     }
@@ -183,17 +205,18 @@ impl Prog {
         self.write(&mut b, 1, s.into(), n);
         b.ret(None);
         self.m.define(self.out_u64, b.finish().unwrap());
-        // out_f64 / out_f32 with NaN canonicalized (NaN bits differ across hosts)
-        for (f, ft, size) in [(self.out_f64, t.f64, 8), (self.out_f32, t.f32, 4)] {
+        // float out helpers with NaN canonicalized (NaN bits differ across hosts/formats)
+        for (f, ft, size, qnan) in [
+            (self.out_f64, t.f64, 8, stave_ir::Const::F64(0x7ff8_0000_0000_0000)),
+            (self.out_f32, t.f32, 4, stave_ir::Const::F32(0x7fc0_0000)),
+            (self.out_f16, t.f16, 2, stave_ir::Const::F16(0x7e00)),
+            (self.out_bf16, t.bf16, 2, stave_ir::Const::BF16(0x7fc0)),
+        ] {
             let pf = self.m.types.ref_(true, ft);
             let mut b = FuncBuilder::new(&[ft]);
             let x = b.param(0).unwrap();
             let c = b.cmp(Op::Ne, t.bool, x, x);
-            let q = if size == 8 {
-                b.konst(stave_ir::Const::F64(0x7ff8_0000_0000_0000))
-            } else {
-                b.konst(stave_ir::Const::F32(0x7fc0_0000))
-            };
+            let q = b.konst(qnan);
             let y = b.select(ft, c, q, x);
             let s = b.slot(pf);
             b.store(s, y);
@@ -288,6 +311,10 @@ impl Prog {
             b.call(self.out_f64, None, &[v.into()]);
         } else if ty == t.f32 {
             b.call(self.out_f32, None, &[v.into()]);
+        } else if ty == t.f16 {
+            b.call(self.out_f16, None, &[v.into()]);
+        } else if ty == t.bf16 {
+            b.call(self.out_bf16, None, &[v.into()]);
         } else if ty == t.u64 {
             b.call(self.out_u64, None, &[v.into()]);
         } else {

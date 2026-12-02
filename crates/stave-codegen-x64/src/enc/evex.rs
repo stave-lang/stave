@@ -295,6 +295,84 @@ eops! {
     }
 }
 
+impl EOp {
+    fn allows_mask(self) -> bool {
+        !matches!(
+            self,
+            EOp::Psadbw
+                | EOp::MovntpsSt
+                | EOp::MovntpdSt
+                | EOp::MovntdqSt
+                | EOp::Pmovm2b
+                | EOp::Pmovm2w
+                | EOp::Pmovm2d
+                | EOp::Pmovm2q
+                | EOp::Pmovb2m
+                | EOp::Pmovw2m
+                | EOp::Pmovd2m
+                | EOp::Pmovq2m
+        )
+    }
+
+    fn allows_zero(self, mem_dst: bool) -> bool {
+        match self {
+            EOp::Cmpps
+            | EOp::Cmppd
+            | EOp::Pcmpeqb
+            | EOp::Pcmpeqw
+            | EOp::Pcmpeqd
+            | EOp::Pcmpeqq
+            | EOp::Pcmpgtb
+            | EOp::Pcmpgtw
+            | EOp::Pcmpgtd
+            | EOp::Pcmpgtq
+            | EOp::Pcmpb
+            | EOp::Pcmpw
+            | EOp::Pcmpd
+            | EOp::Pcmpq
+            | EOp::Pcmpub
+            | EOp::Pcmpuw
+            | EOp::Pcmpud
+            | EOp::Pcmpuq
+            | EOp::Ptestmb
+            | EOp::Ptestmw
+            | EOp::Ptestmd
+            | EOp::Ptestmq
+            | EOp::Movdqu8St
+            | EOp::Movdqu16St
+            | EOp::Movdqu32St
+            | EOp::Movdqu64St
+            | EOp::Movdqa32St
+            | EOp::Movdqa64St => false,
+            EOp::Pcompressd
+            | EOp::Pcompressq
+            | EOp::Pmovwb
+            | EOp::Pmovswb
+            | EOp::Pmovuswb
+            | EOp::Pmovdb
+            | EOp::Pmovsdb
+            | EOp::Pmovusdb
+            | EOp::Pmovdw
+            | EOp::Pmovsdw
+            | EOp::Pmovusdw
+            | EOp::Pmovqb
+            | EOp::Pmovsqb
+            | EOp::Pmovusqb
+            | EOp::Pmovqw
+            | EOp::Pmovsqw
+            | EOp::Pmovusqw
+            | EOp::Pmovqd
+            | EOp::Pmovsqd
+            | EOp::Pmovusqd
+            | EOp::Extracti64x4
+            | EOp::Extractf64x4
+            | EOp::Extracti32x4
+            | EOp::Extractf32x4 => !mem_dst,
+            _ => true,
+        }
+    }
+}
+
 /// Packed shifts by an immediate: `vop dst, src, imm8` with the destination in `vvvv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EShiftI {
@@ -342,6 +420,10 @@ impl EShiftI {
             EShiftI::Pslldq => (0x73, 7, false, Ef::Bw),
             EShiftI::Psrldq => (0x73, 3, false, Ef::Bw),
         }
+    }
+
+    fn allows_mask(self) -> bool {
+        !matches!(self, EShiftI::Pslldq | EShiftI::Psrldq)
     }
 }
 
@@ -490,6 +572,12 @@ impl Asm {
             ERm::R(r) => RmEnc::Reg(r),
             ERm::M(m) => RmEnc::Mem(m),
         };
+        if !e.op.allows_mask() && (e.k.0 != 0 || e.z) {
+            return Err(EncError::Invalid("instruction has no write mask"));
+        }
+        if e.z && !e.op.allows_zero(matches!(e.rm, ERm::M(_))) {
+            return Err(EncError::Invalid("instruction has no zeroing form"));
+        }
         self.evex_raw(d.pp, d.map, d.w, d.opc, e.vl, e.reg, e.vvvv, rm, e.k, e.z, d.tt, e.imm)?;
         self.note(d.f.feature());
         if e.vl != EVL::L512 {
@@ -519,6 +607,9 @@ impl Asm {
             ERm::R(r) => RmEnc::Reg(r),
             ERm::M(m) => RmEnc::Mem(m),
         };
+        if !op.allows_mask() && (k.0 != 0 || z) {
+            return Err(EncError::Invalid("byte shift has no write mask"));
+        }
         self.evex_raw(Pp::P66, Map::M0F, w, opc, vl, digit, dst, rm, k, z, Tt::Full, Some(imm))?;
         self.note(f.feature());
         if vl != EVL::L512 {
@@ -543,6 +634,9 @@ impl Asm {
         tt: Tt,
         imm: Option<u8>,
     ) -> Result<(), EncError> {
+        if z && k.0 == 0 {
+            return Err(EncError::Invalid("zeroing without a write mask"));
+        }
         let (x, b) = self.rm_xb(&rm)?;
         let r = (reg >> 3) & 1;
         // R, X, B, R' and V' are stored inverted; R' and V' select registers 16..32.

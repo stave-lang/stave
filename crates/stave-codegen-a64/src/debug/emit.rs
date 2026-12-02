@@ -606,6 +606,17 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
+    /// The bits of a 16-bit float constant (zero-extended).
+    pub fn half_bits(&self, o: Operand) -> Option<u64> {
+        match o {
+            Operand::Const(c) => match self.b.konst(c) {
+                Some(Const::F16(b) | Const::BF16(b)) => Some(u64::from(b)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The bits of an int constant operand (normalized two's complement).
     pub fn int_bits(&self, o: Operand) -> Option<u64> {
         self.b.int_const(o).map(|v| v as u64)
@@ -640,7 +651,10 @@ impl<'a, 'm> Gen<'a, 'm> {
                 }
             }
             Operand::Const(_) => {
-                let bits = self.int_bits(o).ok_or_else(|| bad("float constant in an integer position"))?;
+                let bits = self
+                    .int_bits(o)
+                    .or(self.half_bits(o))
+                    .ok_or_else(|| bad("float constant in an integer position"))?;
                 let r = self.tmp_g()?;
                 self.a.mov_imm(X, r, bits)?;
                 Ok(r)
@@ -930,7 +944,11 @@ impl<'a, 'm> Gen<'a, 'm> {
                         k => return Err(bad(format!("%{} ({k:?}) as a scalar", v.0))),
                     },
                     Operand::Const(_) => {
-                        let bits = self.int_bits(o).or(self.float_bits(o)).ok_or_else(|| bad("constant"))?;
+                        let bits = self
+                            .int_bits(o)
+                            .or(self.half_bits(o))
+                            .or(self.float_bits(o))
+                            .ok_or_else(|| bad("constant"))?;
                         if bits == 0 {
                             return self.st(sz, ZR, base, off);
                         }
@@ -1637,7 +1655,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 }
             }
             Operand::Const(_) => {
-                Ok(PSrc::Imm(self.int_bits(o).or(self.float_bits(o)).ok_or_else(|| bad("constant"))?))
+                Ok(PSrc::Imm(self.int_bits(o).or(self.half_bits(o)).or(self.float_bits(o)).ok_or_else(|| bad("constant"))?))
             }
             Operand::Func(f) => Ok(PSrc::Func(f)),
             _ => Err(bad("string or type operand as a scalar")),
@@ -1751,7 +1769,11 @@ impl<'a, 'm> Gen<'a, 'm> {
                 }
             }
             Operand::Const(_) => {
-                let bits = self.int_bits(o).or(self.float_bits(o)).ok_or_else(|| bad("constant"))?;
+                let bits = self
+                    .int_bits(o)
+                    .or(self.half_bits(o))
+                    .or(self.float_bits(o))
+                    .ok_or_else(|| bad("constant"))?;
                 Ok(self.a.mov_imm(X, rd, bits)?)
             }
             Operand::Func(f) => {

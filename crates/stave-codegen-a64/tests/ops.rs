@@ -427,13 +427,17 @@ fn float_ops() {
 fn scalar_tys(p: &Prog) -> Vec<TypeId> {
     let t = p.t;
     let mut v = t.ints().to_vec();
-    v.extend([t.f32, t.f64, t.bool, t.char]);
+    v.extend([t.f16, t.bf16, t.f32, t.f64, t.bool, t.char]);
     v
 }
 
 fn cast_ty(p: &Prog, ty: TypeId) -> CastTy {
     let t = p.t;
-    if ty == t.f32 {
+    if ty == t.f16 {
+        CastTy::Float(FloatBits::F16)
+    } else if ty == t.bf16 {
+        CastTy::Float(FloatBits::B16)
+    } else if ty == t.f32 {
         CastTy::Float(FloatBits::F32)
     } else if ty == t.f64 {
         CastTy::Float(FloatBits::F64)
@@ -449,6 +453,8 @@ fn cast_ty(p: &Prog, ty: TypeId) -> CastTy {
 #[derive(Clone, Copy)]
 enum In {
     I(i128),
+    F16(u16),
+    BF16(u16),
     F32(f32),
     F64(f64),
 }
@@ -456,6 +462,8 @@ enum In {
 fn operand(b: &mut FuncBuilder, x: In) -> Operand {
     match x {
         In::I(v) => b.int(v),
+        In::F16(bits) => b.konst(stave_ir::Const::F16(bits)),
+        In::BF16(bits) => b.konst(stave_ir::Const::BF16(bits)),
         In::F32(v) => b.f32(v),
         In::F64(v) => b.f64(v),
     }
@@ -464,7 +472,25 @@ fn operand(b: &mut FuncBuilder, x: In) -> Operand {
 /// Edge inputs of a scalar type.
 fn inputs(p: &Prog, ty: TypeId) -> Vec<In> {
     let t = p.t;
-    if ty == t.f64 {
+    if ty == t.f16 {
+        [
+            0x0000u16, 0x8000, 0x3c00, 0xbc00, 0x3800, 0xb800, 0x3e00, 0x4100, 0xc100, 0x4300, 0x319a,
+            0x5640, 0x7bff, 0xfbff, 0x0001, 0x8001, 0x03ff, 0x0400, 0x7c00, 0xfc00, 0x7e00, 0xfe00,
+            0x7d00, 0xfd55, 0x3555, 0x3c01,
+        ]
+        .into_iter()
+        .map(In::F16)
+        .collect()
+    } else if ty == t.bf16 {
+        [
+            0x0000u16, 0x8000, 0x3f80, 0xbf80, 0x3f00, 0xbf00, 0x3fc0, 0x4020, 0xc020, 0x4060, 0x3dcc,
+            0x437f, 0x4780, 0x4f00, 0x5f00, 0x5f01, 0xdf00, 0x7f7f, 0xff7f, 0x0001, 0x8001, 0x007f,
+            0x0080, 0x7f80, 0xff80, 0x7fc0, 0xffc0, 0x7f81, 0xff99, 0x4049,
+        ]
+        .into_iter()
+        .map(In::BF16)
+        .collect()
+    } else if ty == t.f64 {
         let mut v = f64_edges();
         v.extend([
             2147483647.5,
@@ -479,9 +505,29 @@ fn inputs(p: &Prog, ty: TypeId) -> Vec<In> {
             9.223_372_036_854_776e18,
             -9.223_372_036_854_776e18,
             1.8446744073709552e19,
+            65504.0,
+            65519.0,
+            65520.0,
             65535.99,
             -0.75,
         ]);
+        for bits in [
+            0x3ff0_0bff_ffff_ffffu64,
+            0x3ff0_0fff_ffff_ffff,
+            0x3ff0_2fff_ffff_ffff,
+            0x3ff0_1000_0000_0000,
+            0x3ff0_3000_0000_0000,
+            0x380f_e000_0000_0000,
+            0xb80f_e000_0000_0000,
+            0x37a0_0000_0000_0000,
+            0x3790_0000_0000_0000,
+            0x3790_0000_0000_0001,
+            0x47ef_e000_0000_0000,
+            0x47ef_ffff_ffff_ffff,
+            0x3e6f_f800_0000_0000,
+        ] {
+            v.push(f64::from_bits(bits));
+        }
         v.into_iter().map(In::F64).collect()
     } else if ty == t.f32 {
         let mut v = f32_edges();
@@ -494,8 +540,23 @@ fn inputs(p: &Prog, ty: TypeId) -> Vec<In> {
             -129.0,
             9.223372e18,
             1.8446744e19,
+            65519.0,
+            65520.0,
             -0.75,
         ]);
+        for bits in [
+            0x0000_8000u32,
+            0x8001_8000,
+            0x007f_ffff,
+            0x7f7f_ffff,
+            0xff7f_ffff,
+            0x3f80_8000,
+            0x3f81_8000,
+            0x7f80_0001,
+            0xff80_0001,
+        ] {
+            v.push(f32::from_bits(bits));
+        }
         v.into_iter().map(In::F32).collect()
     } else if ty == t.bool {
         vec![In::I(0), In::I(1)]
@@ -511,10 +572,24 @@ fn inputs(p: &Prog, ty: TypeId) -> Vec<In> {
             0x110000,
             255,
             256,
+            2048,
+            2049,
+            -2049,
+            65504,
+            65519,
+            65520,
+            -65520,
             65535,
             1 << 24,
             (1 << 24) + 1,
             (1 << 53) + 1,
+            0x817f_ffff_ffff_fc00u64 as i128,
+            0x817f_ffff_ffff_ffffu64 as i128,
+            0x8080_0000_0000_0000u64 as i128,
+            0x8180_0000_0000_0000u64 as i128,
+            0xff80_0000_0000_0000u64 as i128,
+            -(1i128 << 55),
+            -(1i128 << 56),
         ]);
         v.retain(|x| it.fits(*x));
         v.sort();
@@ -632,4 +707,255 @@ fn casts() {
     });
     let r = check(&p, "casts");
     assert!(r.stdout.len() > 8 * 1000);
+}
+
+/// Scalar `f16` / `bf16`: exact raw bits on self-casts/select/load/store/aggregates/ABI,
+/// materialized and fused branch compares, loops/stack args, and double-rounding bit probes.
+#[test]
+fn half_scalars_abi_and_precision() {
+    let mut p = Prog::new();
+    let t = p.t;
+    let f16_ref = p.m.types.ref_(true, t.f16);
+    let bf16_ref = p.m.types.ref_(true, t.bf16);
+    let u16_ptr = p.m.types.ptr(false, t.u16);
+    let out_raw = |p: &Prog, b: &mut FuncBuilder, v: stave_ir::Value, pr: TypeId| {
+        let s = b.slot(pr);
+        b.store(s, v);
+        let q = b.cast(CastKind::Exact, u16_ptr, s);
+        let raw = b.load(t.u16, q);
+        p.out(b, raw, t.u16);
+    };
+    let tup = p.m.types.tuple(vec![t.u8, t.f16, t.bf16, t.u32]);
+    let arr = p.m.types.array(t.bf16, 4);
+    p.m.record_decl(stave_ir::DeclId(40_000), stave_ir::types::AdtKind::Enum, "t.HalfEnum");
+    let half_en = p.m.types.adt(
+        stave_ir::DeclId(40_000),
+        vec![],
+        stave_ir::AdtShape::enumeration(vec![vec![], vec![t.f16, t.bf16]]),
+    );
+
+    // Compares (materialized + fused cbr branch) and exact bit copy / select / aggregates
+    let mut cmp_drivers = Vec::new();
+    for &(ty, pr, is_bf16) in &[(t.f16, f16_ref, false), (t.bf16, bf16_ref, true)] {
+        let cfn = p.func("app.hcmp", &[ty, ty], None, |b, p| {
+            let (x, y) = (b.param(0).unwrap(), b.param(1).unwrap());
+            for op in CMP {
+                let c = b.cmp(op, t.bool, x, y);
+                p.out(b, c, t.bool);
+                // Fused compare branch (`compare_flags`)
+                let (yes, no, join) = (b.create_block(), b.create_block(), b.create_block());
+                let cf = b.cmp(op, t.bool, x, y);
+                b.cbr(cf, yes, &[], no, &[]);
+                b.switch_to(yes);
+                p.mark(b, 11);
+                b.br(join, &[]);
+                b.switch_to(no);
+                p.mark(b, 22);
+                b.br(join, &[]);
+                b.switch_to(join);
+            }
+            b.ret(None);
+        });
+        let self_fn = p.func("app.hself", &[ty, ty, t.bool], Some(ty), |b, _| {
+            let (x, y, cond) = (b.param(0).unwrap(), b.param(1).unwrap(), b.param(2).unwrap());
+            let c1 = b.cast(CastKind::Exact, ty, x);
+            let c2 = b.cast(CastKind::Round, ty, c1);
+            let sel = b.select(ty, cond, c2, y);
+            b.ret(Some(sel.into()));
+        });
+        let konsts: &[u16] = if is_bf16 {
+            &[0x0000, 0x8000, 0x3f80, 0xbf80, 0x0001, 0x7f80, 0xff80, 0x7fc0, 0x7f81, 0xff99]
+        } else {
+            &[0x0000, 0x8000, 0x3c00, 0xbc00, 0x0001, 0x7c00, 0xfc00, 0x7e00, 0x7d00, 0xfd55]
+        };
+        let vals = inputs(&p, ty);
+        let drive_cmp = p.func("app.hdrive_cmp", &[], None, |b, p| {
+            let mk = |b: &mut FuncBuilder, bits: u16| {
+                b.konst(if is_bf16 { stave_ir::Const::BF16(bits) } else { stave_ir::Const::F16(bits) })
+            };
+            for &xb in konsts {
+                for &yb in konsts {
+                    let (xa, ya) = (mk(b, xb), mk(b, yb));
+                    b.call(cfn, None, &[xa, ya]);
+                    // Direct constant-constant compare in caller too
+                    for op in CMP {
+                        let c = b.cmp(op, t.bool, xa, ya);
+                        p.out(b, c, t.bool);
+                    }
+                }
+            }
+            for w in vals.windows(2) {
+                let (xa, ya) = (operand(b, w[0]), operand(b, w[1]));
+                for cond in [0i128, 1] {
+                    let cc = b.int(cond);
+                    let r = b.call(self_fn, Some(ty), &[xa, ya, cc]).unwrap();
+                    let s = b.slot(pr);
+                    b.store(s, r);
+                    let q = b.cast(CastKind::Exact, u16_ptr, s);
+                    let raw = b.load(t.u16, q);
+                    p.out(b, raw, t.u16);
+                }
+            }
+            b.ret(None);
+        });
+        cmp_drivers.push(drive_cmp);
+    }
+
+    // 15 args mixing ints, f32/f64, and f16/bf16 (stack spill) + loop block-param rotation
+    let mut params = vec![t.f16; 6];
+    params.extend([t.bf16; 6]);
+    params.insert(3, t.f32);
+    params.insert(8, t.f64);
+    params.insert(11, t.u32);
+    let fnty = p.m.types.fn_type(params.clone(), t.f64, stave_target::FeatureSet::EMPTY);
+    let abi_fn = p.func("app.habi", &params, Some(t.f64), |b, _| {
+        let f3 = b.cast(CastKind::Exact, t.f64, b.param(3).unwrap());
+        let f8 = b.param(8).unwrap();
+        let u11 = b.cast(CastKind::Exact, t.f64, b.param(11).unwrap());
+        let mut acc = b.binary(Op::Add, t.f64, f3, f8);
+        acc = b.binary(Op::Add, t.f64, acc, u11);
+        for idx in [0usize, 1, 2, 4, 5, 6, 7, 9, 10, 12, 13, 14] {
+            let x = b.param(idx).unwrap();
+            let w = b.cast(CastKind::Exact, t.f64, x);
+            acc = b.binary(Op::Add, t.f64, acc, w);
+        }
+        b.ret(Some(acc.into()));
+    });
+    let rot_fn = p.func("app.hrot", &[t.f16, t.f16, t.bf16, t.bf16, t.usize], Some(t.bf16), |b, _| {
+        let (a0, a1, b0, b1, n) = (
+            b.param(0).unwrap(),
+            b.param(1).unwrap(),
+            b.param(2).unwrap(),
+            b.param(3).unwrap(),
+            b.param(4).unwrap(),
+        );
+        let z = b.int(0);
+        let (head, hp) = b.create_block_with(&[t.usize, t.f16, t.f16, t.bf16, t.bf16]);
+        let (body, exit) = (b.create_block(), b.create_block());
+        b.br(head, &[z, a0.into(), a1.into(), b0.into(), b1.into()]);
+        b.switch_to(head);
+        let c = b.cmp(Op::Lt, t.bool, hp[0], n);
+        b.cbr(c, body, &[], exit, &[]);
+        b.switch_to(body);
+        let one = b.int(1);
+        let i1 = b.binary(Op::AddWrap, t.usize, hp[0], one);
+        let m = b.cast(CastKind::Round, t.bf16, hp[1]);
+        b.br(head, &[i1.into(), hp[2].into(), hp[1].into(), m.into(), hp[3].into()]);
+        b.switch_to(exit);
+        b.ret(Some(hp[4].into()));
+    });
+    let h_probe = p.func("app.pf16", &[t.f64], Some(t.f16), |b, _| {
+        let x = b.param(0).unwrap();
+        let r = b.cast(CastKind::Round, t.f16, x);
+        b.ret(Some(r.into()));
+    });
+    let bf_probe = p.func("app.pbf16", &[t.f64], Some(t.bf16), |b, _| {
+        let x = b.param(0).unwrap();
+        let r = b.cast(CastKind::Round, t.bf16, x);
+        b.ret(Some(r.into()));
+    });
+    let u64_probe = p.func("app.pubf", &[t.u64], Some(t.bf16), |b, _| {
+        let x = b.param(0).unwrap();
+        let r = b.cast(CastKind::Round, t.bf16, x);
+        b.ret(Some(r.into()));
+    });
+
+    p.set_main(|b, p| {
+        for &d in &cmp_drivers {
+            b.call(d, None, &[]);
+        }
+        // Precise single-rounding bit probes printed via raw 16-bit bits
+        let f64_to_f16_val = f64::from_bits(0x3ff0_0bff_ffff_ffff);
+        let f64_to_bf16_vals = [
+            0x3ff0_0fff_ffff_ffffu64,
+            0x3ff0_2fff_ffff_ffff,
+            0x3ff0_1000_0000_0000,
+            0x3ff0_3000_0000_0000,
+            0x380f_e000_0000_0000,
+            0xb80f_e000_0000_0000,
+            0x37a0_0000_0000_0000,
+            0x3790_0000_0000_0000,
+            0x3790_0000_0000_0001,
+        ];
+        let v64 = b.f64(f64_to_f16_val);
+        let hr = b.call(h_probe, Some(t.f16), &[v64]).unwrap();
+        out_raw(p, b, hr, f16_ref);
+        for &bits in &f64_to_bf16_vals {
+            let arg = b.f64(f64::from_bits(bits));
+            let r = b.call(bf_probe, Some(t.bf16), &[arg]).unwrap();
+            out_raw(p, b, r, bf16_ref);
+        }
+        for &u in &[
+            0u64,
+            0x817f_ffff_ffff_fc00,
+            0x817f_ffff_ffff_ffff,
+            0x8080_0000_0000_0000,
+            0x8180_0000_0000_0000,
+            u64::MAX,
+        ] {
+            let arg = b.int(i128::from(u));
+            let r = b.call(u64_probe, Some(t.bf16), &[arg]).unwrap();
+            out_raw(p, b, r, bf16_ref);
+        }
+        // Aggregates + memory (tuple, array, enum) carrying raw half floats incl. sNaNs
+        let f16_snan = b.konst(stave_ir::Const::F16(0x7d55));
+        let bf16_snan = b.konst(stave_ir::Const::BF16(0xff99));
+        let bf1 = b.konst(stave_ir::Const::BF16(0x3f80));
+        let bf2 = b.konst(stave_ir::Const::BF16(0xc020));
+        let bf3 = b.konst(stave_ir::Const::BF16(0x0001));
+        let (k9, k42) = (b.int(9), b.int(42));
+        let tupv = b.op(Op::Make, tup, &[k9, f16_snan, bf16_snan, k42]);
+        let (k0, k1, k2) = (b.int(0), b.int(1), b.int(2));
+        let tg1 = b.binary(Op::Get, t.f16, tupv, k1);
+        let tg2 = b.binary(Op::Get, t.bf16, tupv, k2);
+        out_raw(p, b, tg1, f16_ref);
+        out_raw(p, b, tg2, bf16_ref);
+        let arrv = b.op(Op::Make, arr, &[bf1, bf2, bf3, bf16_snan]);
+        let idx = b.int(3);
+        let ag = b.binary(Op::Get, t.bf16, arrv, idx);
+        out_raw(p, b, ag, bf16_ref);
+        let e1 = b.op(Op::EnumMake, half_en, &[k1, f16_snan, bf16_snan]);
+        let eg0 = b.op(Op::EnumGet, t.f16, &[e1.into(), k1, k0]);
+        let eg1 = b.op(Op::EnumGet, t.bf16, &[e1.into(), k1, k1]);
+        out_raw(p, b, eg0, f16_ref);
+        out_raw(p, b, eg1, bf16_ref);
+        // Calls with 15 args (direct + indirect CallInd) and block-param rotation
+        let zero = b.int(0);
+        let fnv = b.fn_make(fnty, abi_fn, zero);
+        let mut args = vec![
+            b.konst(stave_ir::Const::F16(0x3c00)),
+            b.konst(stave_ir::Const::F16(0x4000)),
+            b.konst(stave_ir::Const::F16(0x4200)),
+            b.f32(1.5),
+            b.konst(stave_ir::Const::F16(0x4400)),
+            b.konst(stave_ir::Const::F16(0x4500)),
+            b.konst(stave_ir::Const::F16(0x4600)),
+            b.konst(stave_ir::Const::BF16(0x3f80)),
+            b.f64(2.25),
+            b.konst(stave_ir::Const::BF16(0x4000)),
+            b.konst(stave_ir::Const::BF16(0x4040)),
+            b.int(7),
+            b.konst(stave_ir::Const::BF16(0x4080)),
+            b.konst(stave_ir::Const::BF16(0x40a0)),
+            b.konst(stave_ir::Const::BF16(0x40c0)),
+        ];
+        let r1 = b.call(abi_fn, Some(t.f64), &args).unwrap();
+        p.out(b, r1, t.f64);
+        let mut ind_args = vec![fnv.into()];
+        ind_args.append(&mut args);
+        let r2 = b.inst(Op::CallInd, Some(t.f64), &ind_args).unwrap();
+        p.out(b, r2, t.f64);
+        let (ra0, ra1, rb0, rb1) = (
+            b.konst(stave_ir::Const::F16(0x4200)),
+            b.konst(stave_ir::Const::F16(0xc400)),
+            b.konst(stave_ir::Const::BF16(0x3f80)),
+            b.konst(stave_ir::Const::BF16(0x7fc0)),
+        );
+        for steps in [0i128, 1, 2, 5] {
+            let st = b.int(steps);
+            let rr = b.call(rot_fn, Some(t.bf16), &[ra0, ra1, rb0, rb1, st]).unwrap();
+            p.out(b, rr, t.bf16);
+        }
+    });
+    check(&p, "half_scalars");
 }

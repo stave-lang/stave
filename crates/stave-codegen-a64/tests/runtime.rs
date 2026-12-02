@@ -443,14 +443,86 @@ fn rejects_x86_intrinsics_and_unsupported_types() {
     assert!(matches!(&e.kind, ErrorKind::Unsupported(s) if s.contains("x86-64 only")), "{e}");
     assert_eq!(e.func, Some(f));
 
-    let mut p = Prog::new();
-    let h = p.m.types.intern(stave_ir::TypeKey::Float(stave_ir::FloatBits::F16));
-    let g = p.func("app.h", &[h], Some(h), |b, _| {
-        let x = b.param(0).unwrap();
-        b.ret(Some(x.into()));
-    });
-    p.set_main(|_, _| {});
-    let e = build_image(&p.m, &BuildConfig::new(None)).unwrap_err();
-    assert!(matches!(&e.kind, ErrorKind::Unsupported(_)), "{e}");
-    assert_eq!(e.func, Some(g));
+    for fb in [stave_ir::FloatBits::F16, stave_ir::FloatBits::B16] {
+        let mut p = Prog::new();
+        let h = p.m.types.intern(stave_ir::TypeKey::Float(fb));
+        let _id = p.func("app.h", &[h], Some(h), |b, _| {
+            let x = b.param(0).unwrap();
+            b.ret(Some(x.into()));
+        });
+        p.set_main(|_, _| {});
+        build_image(&p.m, &BuildConfig::new(None)).unwrap();
+
+        let ops: &[(&str, fn(&mut stave_ir::FuncBuilder, stave_ir::TypeId, stave_ir::TypeId, stave_ir::TypeId))] = &[
+            ("vec_add", |b, h, vh, _| {
+                let (x, y) = (b.param(0).unwrap(), b.param(1).unwrap());
+                let r = b.op(Op::Vec(stave_ir::simd::VecOp::Add), vh, &[x.into(), y.into()]);
+                let _ = h;
+                b.ret(Some(r.into()));
+            }),
+            ("vec_neg", |b, _, vh, _| {
+                let x = b.param(0).unwrap();
+                let r = b.op(Op::Vec(stave_ir::simd::VecOp::Neg), vh, &[x.into()]);
+                b.ret(Some(r.into()));
+            }),
+            ("vec_fma", |b, _, vh, _| {
+                let x = b.param(0).unwrap();
+                let r = b.op(Op::Vec(stave_ir::simd::VecOp::Fma), vh, &[x.into(), x.into(), x.into()]);
+                b.ret(Some(r.into()));
+            }),
+            ("vec_eq", |b, _, _, mh| {
+                let (x, y) = (b.param(0).unwrap(), b.param(1).unwrap());
+                let r = b.op(Op::Vec(stave_ir::simd::VecOp::Eq), mh, &[x.into(), y.into()]);
+                b.ret(Some(r.into()));
+            }),
+            ("vec_reduce_add", |b, h, _, _| {
+                let x = b.param(0).unwrap();
+                let r = b.op(Op::Vec(stave_ir::simd::VecOp::ReduceAdd), h, &[x.into()]);
+                b.ret(Some(r.into()));
+            }),
+            ("vec_reduce_add_ordered", |b, h, _, _| {
+                let (x, init) = (b.param(0).unwrap(), b.param(0).unwrap());
+                let _ = init;
+                let k = b.op(Op::Vec(stave_ir::simd::VecOp::ReduceAddOrdered), h, &[x.into(), x.into()]);
+                b.ret(Some(k.into()));
+            }),
+            ("vec_scan_add", |b, _, vh, _| {
+                let x = b.param(0).unwrap();
+                let r = b.op(Op::Vec(stave_ir::simd::VecOp::ScanAdd), vh, &[x.into()]);
+                b.ret(Some(r.into()));
+            }),
+            ("scalar_add", |b, h, _, _| {
+                let (x, y) = (b.param(0).unwrap(), b.param(1).unwrap());
+                let r = b.op(Op::Add, h, &[x.into(), y.into()]);
+                b.ret(Some(r.into()));
+            }),
+        ];
+        for &(name, build) in ops {
+            let mut p = Prog::new();
+            let h = p.m.types.intern(stave_ir::TypeKey::Float(fb));
+            let vh = p.m.types.intern(stave_ir::TypeKey::Vec { lane: h, n: stave_ir::Lanes(4) });
+            let mh = p.m.types.intern(stave_ir::TypeKey::Mask { width: 16, n: stave_ir::Lanes(4) });
+            let (params, ret) = match name {
+                "vec_neg" | "vec_scan_add" => (vec![vh], vh),
+                "vec_reduce_add" => (vec![vh], h),
+                "vec_reduce_add_ordered" => (vec![vh, h], h),
+                "vec_eq" => (vec![vh, vh], mh),
+                "scalar_add" => (vec![h, h], h),
+                _ => (vec![vh, vh], vh),
+            };
+            let g = if name == "vec_reduce_add_ordered" {
+                p.func(&format!("app.{name}"), &params, Some(ret), |b, _| {
+                    let (x, init) = (b.param(0).unwrap(), b.param(1).unwrap());
+                    let r = b.op(Op::Vec(stave_ir::simd::VecOp::ReduceAddOrdered), h, &[x.into(), init.into()]);
+                    b.ret(Some(r.into()));
+                })
+            } else {
+                p.func(&format!("app.{name}"), &params, Some(ret), |b, _| build(b, h, vh, mh))
+            };
+            p.set_main(|_, _| {});
+            let e = build_image(&p.m, &BuildConfig::new(None)).unwrap_err();
+            assert!(matches!(&e.kind, ErrorKind::Unsupported(_)), "{fb:?} {name}: {e}");
+            assert_eq!(e.func, Some(g), "{fb:?} {name}");
+        }
+    }
 }
