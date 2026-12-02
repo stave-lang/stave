@@ -1,0 +1,444 @@
+// Memory moves of the code generator: sized loads and normalization of integers, block copies
+// and zeroing through the scratch registers, and the store and load of a value of any class
+// (`store_cls`, `load_cls`), with the normalization of mask lanes read from memory.
+import abi;
+import asm;
+import cg;
+import inst;
+import regs;
+import be.layout;
+import ir.arith;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import std.vec;
+
+fn same_gpr(a: Option<asm.Gpr>, b: Option<asm.Gpr>) -> bool {
+    match a {
+        Option.Some(x) => {
+            match b {
+                Option.Some(y) => { return x.num() == y.num(); }
+                Option.None => { return false; }
+            }
+        }
+        Option.None => {
+            match b {
+                Option.Some(y) => { return false; }
+                Option.None => { return true; }
+            }
+        }
+    }
+}
+
+// Whether two memory operands are the same operand.
+fn same_place(a: asm.Mem, b: asm.Mem) -> bool {
+    match a {
+        asm.Mem.Sib.{ base: ab, index: ai, disp: ad } => {
+            match b {
+                asm.Mem.Sib.{ base: bb, index: bi, disp: bd } => {
+                    if ad != bd || !same_gpr(ab, bb) { return false; }
+                    match ai {
+                        Option.Some(x) => {
+                            match bi {
+                                Option.Some(y) => {
+                                    let (xg, xs) = x;
+                                    let (yg, ys) = y;
+                                    return xg.num() == yg.num() && xs.sib_ss() == ys.sib_ss();
+                                }
+                                Option.None => { return false; }
+                            }
+                        }
+                        Option.None => {
+                            match bi {
+                                Option.Some(y) => { return false; }
+                                Option.None => { return true; }
+                            }
+                        }
+                    }
+                }
+                asm.Mem.Rip.{ target, disp } => { return false; }
+            }
+        }
+        asm.Mem.Rip.{ target: at, disp: ad } => {
+            match b {
+                asm.Mem.Sib.{ base, index, disp } => { return false; }
+                asm.Mem.Rip.{ target: bt, disp: bd } => {
+                    if ad != bd { return false; }
+                    match at {
+                        asm.Target.Label(x) => {
+                            match bt {
+                                asm.Target.Label(y) => { return x.id() == y.id(); }
+                                asm.Target.Sym(y) => { return false; }
+                            }
+                        }
+                        asm.Target.Sym(x) => {
+                            match bt {
+                                asm.Target.Label(y) => { return false; }
+                                asm.Target.Sym(y) => { return x == y; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The base and displacement of a `[base + disp]` operand.
+fn block_base(m: asm.Mem) -> Result<(asm.Gpr, i32), cg.Fault> {
+    match m {
+        asm.Mem.Sib.{ base, index, disp } => {
+            match index {
+                Option.Some(x) => { return Result.Err(cg.bad("internal: block copy needs base+disp operands")); }
+                Option.None => {}
+            }
+            match base {
+                Option.Some(b) => { return Result.Ok((b, disp)); }
+                Option.None => { return Result.Err(cg.bad("internal: block copy needs base+disp operands")); }
+            }
+        }
+        asm.Mem.Rip.{ target, disp } => { return Result.Err(cg.bad("internal: block copy needs base+disp operands")); }
+    }
+}
+
+impl cg.Cg {
+    // dst = the integer of `nbytes` bytes at m, normalized to 64 bits.
+    pub fn sized_load(&mut self, dst: asm.Gpr, m: asm.Mem, nbytes: u8, signed: bool) -> Result<(), cg.Fault> {
+        let s = asm.Rm.M(m);
+        if nbytes == 1 && signed { return cg.ck(self.a.movsx(asm.Size.Q, dst, asm.Size.B, s)); }
+        if nbytes == 1 { return cg.ck(self.a.movzx(asm.Size.D, dst, asm.Size.B, s)); }
+        if nbytes == 2 && signed { return cg.ck(self.a.movsx(asm.Size.Q, dst, asm.Size.W, s)); }
+        if nbytes == 2 { return cg.ck(self.a.movzx(asm.Size.D, dst, asm.Size.W, s)); }
+        if nbytes == 4 && signed { return cg.ck(self.a.movsx(asm.Size.Q, dst, asm.Size.D, s)); }
+        if nbytes == 4 { return cg.ck(self.a.mov_rm(asm.Size.D, dst, m)); }
+        return cg.ck(self.a.mov_rm(asm.Size.Q, dst, m));
+    }
+
+    // dst = the low bits of src normalized as a `t` (sign- or zero-extended to 64 bits).
+    pub fn norm_into(&mut self, dst: asm.Gpr, src: asm.Gpr, t: arith.IntTy) -> Result<(), cg.Fault> {
+        let s = asm.Rm.R(src);
+        if t.bits == 8 && t.signed { return cg.ck(self.a.movsx(asm.Size.Q, dst, asm.Size.B, s)); }
+        if t.bits == 8 { return cg.ck(self.a.movzx(asm.Size.D, dst, asm.Size.B, s)); }
+        if t.bits == 16 && t.signed { return cg.ck(self.a.movsx(asm.Size.Q, dst, asm.Size.W, s)); }
+        if t.bits == 16 { return cg.ck(self.a.movzx(asm.Size.D, dst, asm.Size.W, s)); }
+        if t.bits == 32 && t.signed { return cg.ck(self.a.movsx(asm.Size.Q, dst, asm.Size.D, s)); }
+        if t.bits == 32 {
+            self.a.mov_rr(asm.Size.D, dst, src);
+            return Result.Ok(());
+        }
+        if dst.num() != src.num() { self.a.mov_rr(asm.Size.Q, dst, src); }
+        return Result.Ok(());
+    }
+
+    pub fn norm(&mut self, r: asm.Gpr, t: arith.IntTy) -> Result<(), cg.Fault> {
+        if t.bits < 64 { return self.norm_into(r, r, t); }
+        return Result.Ok(());
+    }
+
+    // Copies `size` bytes through the scratch registers (no cache change). dst and a memory
+    // src are `[base + disp]` with a base other than the scratch registers.
+    pub fn copy_mem(&mut self, dst: asm.Mem, src: cg.MSrc, size: u32) -> Result<(), cg.Fault> {
+        let mut sm = dst;
+        match src {
+            cg.MSrc.Str(s) => {
+                if size != 16 { return Result.Err(cg.bad("string literal copied as a non-fat value")); }
+                let sym = self.str_sym(s)?;
+                let n = self.str_len(s)?;
+                cg.ck(self.a.lea(asm.Size.Q, cg.S0, asm.Mem.rip_sym(sym, 0)))?;
+                cg.ck(self.a.mov_mr(asm.Size.Q, dst, cg.S0))?;
+                return self.store_imm(cg.disp(dst, 8)?, 8, n);
+            }
+            cg.MSrc.Func(f) => {
+                if size != 16 { return Result.Err(cg.bad("fn item copied as a non-fn value")); }
+                let sym = self.func_sym(f)?;
+                cg.ck(self.a.lea(asm.Size.Q, cg.S0, asm.Mem.rip_sym(sym, 0)))?;
+                cg.ck(self.a.mov_mr(asm.Size.Q, dst, cg.S0))?;
+                return self.store_imm(cg.disp(dst, 8)?, 8, 0);
+            }
+            cg.MSrc.Mem(m) => { sm = m; }
+        }
+        if size == 0 || same_place(sm, dst) { return Result.Ok(()); }
+        let n8 = size / 8;
+        let mut off: i64 = 0;
+        if n8 <= 16 {
+            for k in 0..n8 {
+                cg.ck(self.a.mov_rm(asm.Size.Q, cg.S0, cg.disp(sm, off)?))?;
+                cg.ck(self.a.mov_mr(asm.Size.Q, cg.disp(dst, off)?, cg.S0))?;
+                off = off + 8;
+            }
+        } else {
+            let (sb, sd) = block_base(sm)?;
+            let (db, dd) = block_base(dst)?;
+            if sb.num() == cg.S0.num() || sb.num() == cg.S1.num() || db.num() == cg.S0.num() || db.num() == cg.S1.num() {
+                return Result.Err(cg.bad("internal: block copy base is a scratch register"));
+            }
+            if sd < -0x7fff_fff8 || dd < -0x7fff_fff8 { return Result.Err(cg.unsup("disp")); }
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, n8 as i64))?;
+            let top = self.a.new_label();
+            cg.ck(self.a.bind(top))?;
+            cg.ck(self.a.mov_rm(asm.Size.Q, cg.S0, asm.Mem.index(sb, cg.S1, asm.Scale.S8, sd - 8)))?;
+            cg.ck(self.a.mov_mr(asm.Size.Q, asm.Mem.index(db, cg.S1, asm.Scale.S8, dd - 8), cg.S0))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Sub, asm.Size.Q, cg.S1, 1))?;
+            cg.ck(self.a.jcc(asm.Cond.Ne, top))?;
+            off = (n8 as i64) * 8;
+        }
+        let rest = size % 8;
+        if rest >= 4 {
+            cg.ck(self.a.mov_rm(asm.Size.D, cg.S0, cg.disp(sm, off)?))?;
+            cg.ck(self.a.mov_mr(asm.Size.D, cg.disp(dst, off)?, cg.S0))?;
+            off = off + 4;
+        }
+        if rest % 4 >= 2 {
+            cg.ck(self.a.mov_rm(asm.Size.W, cg.S0, cg.disp(sm, off)?))?;
+            cg.ck(self.a.mov_mr(asm.Size.W, cg.disp(dst, off)?, cg.S0))?;
+            off = off + 2;
+        }
+        if rest % 2 == 1 {
+            cg.ck(self.a.mov_rm(asm.Size.B, cg.S0, cg.disp(sm, off)?))?;
+            cg.ck(self.a.mov_mr(asm.Size.B, cg.disp(dst, off)?, cg.S0))?;
+        }
+        return Result.Ok(());
+    }
+
+    // Zeroes `size` bytes at dst.
+    pub fn zero_mem(&mut self, dst: asm.Mem, size: u32) -> Result<(), cg.Fault> {
+        let n8 = size / 8;
+        let mut off: i64 = 0;
+        if n8 <= 16 {
+            for k in 0..n8 {
+                cg.ck(self.a.mov_mi(asm.Size.Q, cg.disp(dst, off)?, 0))?;
+                off = off + 8;
+            }
+        } else {
+            let mut db = asm.RBP;
+            let mut dd: i32 = 0;
+            match dst {
+                asm.Mem.Sib.{ base, index, disp } => {
+                    match index {
+                        Option.Some(x) => { return Result.Err(cg.bad("internal: block zero needs a base+disp operand")); }
+                        Option.None => {}
+                    }
+                    match base {
+                        Option.Some(b) => { db = b; }
+                        Option.None => { return Result.Err(cg.bad("internal: block zero needs a base+disp operand")); }
+                    }
+                    if disp < -0x7fff_fff8 { return Result.Err(cg.unsup("disp")); }
+                    dd = disp;
+                }
+                asm.Mem.Rip.{ target, disp } => { return Result.Err(cg.bad("internal: block zero needs a base+disp operand")); }
+            }
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, cg.S0, cg.S0);
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, n8 as i64))?;
+            let top = self.a.new_label();
+            cg.ck(self.a.bind(top))?;
+            cg.ck(self.a.mov_mr(asm.Size.Q, asm.Mem.index(db, cg.S1, asm.Scale.S8, dd - 8), cg.S0))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Sub, asm.Size.Q, cg.S1, 1))?;
+            cg.ck(self.a.jcc(asm.Cond.Ne, top))?;
+            off = (n8 as i64) * 8;
+        }
+        let rest = size % 8;
+        if rest >= 4 {
+            cg.ck(self.a.mov_mi(asm.Size.D, cg.disp(dst, off)?, 0))?;
+            off = off + 4;
+        }
+        if rest % 4 >= 2 {
+            cg.ck(self.a.mov_mi(asm.Size.W, cg.disp(dst, off)?, 0))?;
+            off = off + 2;
+        }
+        if rest % 2 == 1 { cg.ck(self.a.mov_mi(asm.Size.B, cg.disp(dst, off)?, 0))?; }
+        return Result.Ok(());
+    }
+
+    // Stores the low `nbytes` bytes of the immediate x at dst.
+    pub fn store_imm(&mut self, dst: asm.Mem, nbytes: u8, x: i64) -> Result<(), cg.Fault> {
+        let s = cg.size_of_bytes(nbytes);
+        let v: i64 = if nbytes == 1 then (x as% i8) as i64 else if nbytes == 2 then (x as% i16) as i64 else if nbytes == 4 then (x as% i32) as i64 else x;
+        if v >= -0x8000_0000 && v <= 0x7fff_ffff { return cg.ck(self.a.mov_mi(s, dst, v)); }
+        cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, x))?;
+        return cg.ck(self.a.mov_mr(s, dst, cg.S0));
+    }
+
+    // Stores operand o, a value of class c, at dst (its natural size).
+    pub fn store_cls(&mut self, o: cg.Opnd, c: abi.VCls, dst: asm.Mem) -> Result<(), cg.Fault> {
+        match c {
+            abi.VCls.G.{ bytes: nbytes, signed: _ } => {
+                if o.kind == model.O_CONST {
+                    match self.const_bits(o) {
+                        Option.Some(x) => { return self.store_imm(dst, nbytes, x); }
+                        Option.None => { return Result.Err(cg.bad("constant")); }
+                    }
+                }
+                if o.kind == model.O_FUNC {
+                    self.copy_to_g(o, cg.S0)?;
+                    return cg.ck(self.a.mov_mr(asm.Size.Q, dst, cg.S0));
+                }
+                let g = self.read_g(o)?;
+                cg.ck(self.a.mov_mr(cg.size_of_bytes(nbytes), dst, g))?;
+                self.release(cg.R.G(g), dst);
+                return Result.Ok(());
+            }
+            abi.VCls.X(p) => {
+                if o.kind == model.O_CONST {
+                    match self.const_bits(o) {
+                        Option.Some(x) => {
+                            match p {
+                                inst.Prec.F32 => { return self.store_imm(dst, 4, x); }
+                                inst.Prec.F64 => { return self.store_imm(dst, 8, x); }
+                            }
+                        }
+                        Option.None => { return Result.Err(cg.bad("constant")); }
+                    }
+                }
+                let x = self.read_x(o, p)?;
+                cg.ck(self.a.movs_store(p, dst, x))?;
+                self.release(cg.R.X(x), dst);
+                return Result.Ok(());
+            }
+            abi.VCls.V.{ size } => { return self.vec_store(o, dst, size); }
+            abi.VCls.K.{ n, w } => {
+                let k = self.read_k(o)?;
+                return self.kmask_store(dst, k, n, w);
+            }
+            abi.VCls.M.{ size, al: _ } => {
+                let s = self.msrc(o)?;
+                return self.copy_mem(dst, s, size);
+            }
+        }
+    }
+
+    // Unlocks a cached operand register the rest of the instruction does not need (so a `make`
+    // of many operands cannot run out of registers), unless `keep` addresses through it.
+    pub fn release(&mut self, r: cg.R, keep: asm.Mem) {
+        match r {
+            cg.R.G(g) => {
+                match keep {
+                    asm.Mem.Sib.{ base, index, disp } => {
+                        match base {
+                            Option.Some(b) => {
+                                if b.num() == g.num() { return; }
+                            }
+                            Option.None => {}
+                        }
+                        match index {
+                            Option.Some(ix) => {
+                                let (ig, sc) = ix;
+                                if ig.num() == g.num() { return; }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    asm.Mem.Rip.{ target, disp } => {}
+                }
+            }
+            _ => {}
+        }
+        let o = self.occ(r);
+        if o == cg.OCC_FREE || o == cg.OCC_TEMP { return; }
+        match r {
+            cg.R.G(g) => { self.glock = self.glock & ~regs.bit(g); }
+            cg.R.X(x) => { self.xlock = self.xlock & ~regs.xbit(x); }
+            cg.R.K(k) => { self.klock = self.klock & ~regs.kbit(k); }
+        }
+    }
+
+    // The lane bytes of v when it is a mask (0: it is none).
+    fn mask_lane_bytes(&self, v: u32) -> Result<u32, cg.Fault> {
+        let t = self.vty(v)?;
+        if self.m.types.tag_of(t) == types.TK_MASK { return Result.Ok(self.m.types.a_of(t) / 8); }
+        return Result.Ok(0);
+    }
+
+    // Defines `res`, of class c, from memory at src; an aggregate is copied to a fresh home.
+    pub fn load_cls(&mut self, res: u32, c: abi.VCls, src: asm.Mem) -> Result<(), cg.Fault> {
+        match c {
+            abi.VCls.G.{ bytes: nbytes, signed } => {
+                let g = self.alloc_g()?;
+                self.sized_load(g, src, nbytes, signed)?;
+                // a bool byte read from memory is true iff nonzero
+                let t = self.vty(res)?;
+                if self.m.types.tag_of(t) == types.TK_BOOL {
+                    self.a.test_rr(asm.Size.D, g, g);
+                    self.a.setcc(asm.Cond.Ne, g);
+                    cg.ck(self.a.movzx(asm.Size.D, g, asm.Size.B, asm.Rm.R(g)))?;
+                }
+                return self.bind_g(res, g);
+            }
+            abi.VCls.X(p) => {
+                let x = self.alloc_x()?;
+                cg.ck(self.a.movs(p, x, asm.XRm.M(src)))?;
+                return self.bind(res, cg.R.X(x));
+            }
+            abi.VCls.K.{ n, w } => {
+                let k = self.alloc_k()?;
+                self.kmask_load(k, src, n, w)?;
+                return self.bind(res, cg.R.K(k));
+            }
+            abi.VCls.V.{ size } => {
+                let d = self.def_mem(res)?;
+                let w = self.mask_lane_bytes(res)?;
+                if w == 0 { return self.copy_mem(d, cg.MSrc.Mem(src), size); }
+                // a mask lane read from memory is set iff any of its bits is
+                self.vload(cg.xs0(), src, size)?;
+                self.vmask_norm(cg.xs0(), size, w)?;
+                self.vstore(d, cg.xs0(), size)?;
+                return self.vclean();
+            }
+            abi.VCls.M.{ size, al: _ } => {
+                let d = self.def_mem(res)?;
+                return self.copy_mem(d, cg.MSrc.Mem(src), size);
+            }
+        }
+    }
+
+    // Makes every lane of the masks inside the value of type t at `at` all ones if any of its
+    // bits is set, else zero, as a typed load does. Clobbers both scratch `xmm` registers and
+    // `cg.S0`.
+    pub fn norm_masks(&mut self, t: u32, at: asm.Mem) -> Result<(), cg.Fault> {
+        let cx = self.cx;
+        let m = self.m;
+        let mut steps = vec.Vec::<layout.MaskStep>.new();
+        if !self.walk.steps(&cx.layouts, m, t, layout.MASK_STEPS_MAX, &mut steps) {
+            return Result.Err(cg.unsup("a load of an aggregate holding too many masks"));
+        }
+        // per open variant: the index of the first step past its steps, and the label there
+        let mut end_at = vec.Vec::<usize>.new();
+        let mut end_label = vec.Vec::<asm.Label>.new();
+        for k in 0..steps.len() {
+            let s = steps[k];
+            if s.off > 0x7fff_ffff_ffff_ffff { return Result.Err(cg.bad("mask offset")); }
+            let part = cg.disp(at, s.off as% i64)?;
+            if s.kind == layout.STEP_LANES {
+                let (ok, wbits, n) = vtypes.mask_shape(m, s.ty);
+                if !ok { return Result.Err(cg.bad("mask step of a non-mask type")); }
+                // 16 bytes at a time, whatever the fn's vector width: no lane is wider than 8
+                let w = wbits / 8;
+                let size = w * n;
+                let chunk = if size < 16 then size else 16u32;
+                let mut c: u32 = 0;
+                while c < size {
+                    let pm = cg.disp(part, c as i64)?;
+                    self.vload(cg.xs0(), pm, chunk)?;
+                    self.vmask_norm(cg.xs0(), chunk, w)?;
+                    self.vstore(pm, cg.xs0(), chunk)?;
+                    c = c + 16;
+                }
+            } else if s.kind == layout.STEP_IF_TAG {
+                let l = self.a.new_label();
+                cg.ck(self.a.alu_mi(inst.AluOp.Cmp, asm.Size.D, part, s.tag as i64))?;
+                cg.ck(self.a.jcc(asm.Cond.Ne, l))?;
+                end_at.push(k + 1 + s.skip);
+                end_label.push(l);
+            } else {
+                return Result.Err(cg.bad("internal: mask step"));
+            }
+            while end_at.len() > 0 && end_at[end_at.len() - 1] == k + 1 {
+                let _ = end_at.pop();
+                match end_label.pop() {
+                    Option.Some(l) => { cg.ck(self.a.bind(l))?; }
+                    Option.None => {}
+                }
+            }
+        }
+        return Result.Ok(());
+    }
+}

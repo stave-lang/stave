@@ -1,0 +1,1004 @@
+// The state of the code generator for one fn, and the part of it every op lowering stands on:
+// type and operand queries, the frame and the value homes, the block-local register cache, and
+// the moves between registers, homes, and memory.
+//
+// `Cg` is the one state type of the generator. Every lowering is a method of it, each in the file
+// of its part (`impl cg.Cg`): this file and `func` (the fn core), `dispatch` (op to entry), `ops`,
+// `cast`, `intrin` (scalar ops), `simd*`, `compress` (vector ops), `k*` (the AVX-512 mode). A
+// method call needs no import, so the parts call each other freely; a file imports another only
+// for its types and free fns, and those imports are acyclic: `abi`, `analysis` <- `cg` <- every
+// other file.
+//
+// Every value has a frame home (an 8-byte slot, or the bytes of an aggregate or vector). Inside a
+// block values live in registers; a value used in another block is written to its home when
+// defined, so block boundaries carry no register state.
+//
+// Ids: a fn is its FuncId; blocks, values, and pool constants are the fn's local ids; an
+// instruction is its row in the module's instruction columns, an operand run a range of the
+// module's operand columns. `NONE` stands for an absent id (no result, no result type, no
+// symbol).
+//
+// A lowering that fails returns a `Fault`: `FK_UNSUPPORTED` (valid IR the back end does not
+// lower: stage0 refuses the program the same way), `FK_MALFORMED` (IR the verifier should have
+// refused, or a broken invariant), `FK_ENCODE` (the assembler refused an instruction), and
+// `FK_NOT_BUILT`: the entry is not ported yet. The message of the last names the entry
+// (`ops.int_bin`); a fn whose compilation ends in it has no code, never some bytes.
+import abi;
+import analysis;
+import asm;
+import inst;
+import lay;
+import be.layout;
+import ir.arith;
+import ir.bytes;
+import ir.features;
+import ir.grammar;
+import ir.model;
+import ir.print as irtext;
+import ir.types;
+import ir.vtypes;
+import prims.col;
+import prims.ragged;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = model.NONE;
+
+pub const FK_UNSUPPORTED: u8 = 0;
+pub const FK_MALFORMED: u8 = 1;
+pub const FK_ENCODE: u8 = 2;
+pub const FK_NOT_BUILT: u8 = 3;
+// The image refused a definition (`ELF writer: MSG`).
+pub const FK_OBJ: u8 = 4;
+
+pub struct Fault {
+    pub kind: u8,
+    pub msg: vec.Vec<u8>,
+    // The fn it happened in (`func.compile` sets it); `NONE` outside one.
+    pub func: u32,
+}
+
+pub fn fault(kind: u8, what: &str) -> Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    msg.extend_from_slice(mem.str_bytes(what));
+    return Fault.{ kind: kind, msg: msg, func: NONE };
+}
+
+// A fault of `kind` with a message built by the caller.
+pub fn fault_bytes(kind: u8, msg: vec.Vec<u8>) -> Fault {
+    return Fault.{ kind: kind, msg: msg, func: NONE };
+}
+
+pub fn unsup(what: &str) -> Fault {
+    return fault(FK_UNSUPPORTED, what);
+}
+
+pub fn bad(what: &str) -> Fault {
+    return fault(FK_MALFORMED, what);
+}
+
+// The answer of an entry that is not ported yet; `entry` is `<file>.<fn>`.
+pub fn not_built(entry: &str) -> Fault {
+    return fault(FK_NOT_BUILT, entry);
+}
+
+// The assembler's answer as the generator's.
+pub fn ck(r: Result<(), asm.EncError>) -> Result<(), Fault> {
+    match r {
+        Result.Ok(u) => { return Result.Ok(()); }
+        Result.Err(e) => {
+            let mut msg = vec.Vec::<u8>.new();
+            asm.push_error(&mut msg, &e);
+            return Result.Err(Fault.{ kind: FK_ENCODE, msg: msg, func: NONE });
+        }
+    }
+}
+
+// The fault's text as stage0 prints it. The fn is the fault's own when it has one, else `f`
+// (`NONE`: outside a fn).
+pub fn push_fault(buf: &mut vec.Vec<u8>, e: &Fault, f: u32) {
+    if e.kind == FK_OBJ {
+        bytes.push_str(buf, "ELF writer: ");
+        buf.extend_from_slice(e.msg.as_slice());
+        return;
+    }
+    let at = if e.func != NONE then e.func else f;
+    if e.kind == FK_UNSUPPORTED {
+        bytes.push_str(buf, "x86-64 backend: unsupported");
+    } else if e.kind == FK_MALFORMED {
+        bytes.push_str(buf, "x86-64 backend: malformed IR");
+    } else if e.kind == FK_ENCODE {
+        bytes.push_str(buf, "x86-64 encoder");
+    } else {
+        bytes.push_str(buf, "x86-64 backend: not built");
+    }
+    if at != NONE {
+        bytes.push_str(buf, " in fn #");
+        bytes.push_u32(buf, at);
+    }
+    bytes.push_str(buf, ": ");
+    buf.extend_from_slice(e.msg.as_slice());
+}
+
+// Panic kinds, as `runtime.panic.trap` numbers them.
+pub const PK_BOUNDS: u8 = 0;
+pub const PK_OVERFLOW: u8 = 1;
+pub const PK_DIV_BY_ZERO: u8 = 2;
+pub const PK_ASSERT: u8 = 3;
+pub const PK_OUT_OF_MEMORY: u8 = 4;
+pub const PK_STACK_OVERFLOW: u8 = 5;
+pub const PK_UNWRAP: u8 = 6;
+pub const PK_UNSUPPORTED_CPU: u8 = 7;
+pub const PK_DEADLOCK: u8 = 8;
+pub const PK_CONTRACT: u8 = 9;
+
+// Scratch registers, never allocated to values.
+pub const S0: asm.Gpr = asm.R11;
+pub const S1: asm.Gpr = asm.R10;
+pub fn xs0() -> asm.Xmm {
+    return asm.Xmm.of_low(15);
+}
+
+pub fn xs1() -> asm.Xmm {
+    return asm.Xmm.of_low(14);
+}
+
+// The scratch mask register: `k0` cannot be a write mask.
+pub const KS0: u8 = 0;
+
+// Bits of `ir.features` the generator asks for (`asm.F_AVX` is bit 1).
+pub const F_AVX2: usize = 2;
+pub const F_FMA: usize = 3;
+pub const F_BMI2: usize = 4;
+// `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`: the set of the AVX-512 mode.
+pub const V4_SET: u64 = 0x7c0;
+
+// The CPU features one fn is compiled for. SSE4.2 is assumed everywhere.
+pub struct Feats {
+    // The closed set the predicates come from.
+    pub set: u64,
+    // VEX encoding; 256-bit vectors with float instructions.
+    pub avx: bool,
+    // 256-bit integer instructions, and the AVX2-only ones at 128 bits.
+    pub avx2: bool,
+    pub fma: bool,
+    pub bmi2: bool,
+    // The AVX-512 mode: masks live in mask registers, vector ops are EVEX-encoded, and 512-bit
+    // vectors exist.
+    pub v4: bool,
+}
+
+impl Copy for Feats {}
+
+impl Feats {
+    pub fn of(set: u64) -> Feats {
+        return Feats.{
+            set: set,
+            avx: ((set >> (asm.F_AVX as u64)) & 1) == 1,
+            avx2: ((set >> (F_AVX2 as u64)) & 1) == 1,
+            fma: ((set >> (F_FMA as u64)) & 1) == 1,
+            bmi2: ((set >> (F_BMI2 as u64)) & 1) == 1,
+            v4: (set & V4_SET) == V4_SET,
+        };
+    }
+
+    // The widest vector register in bytes.
+    pub fn vector_bytes(self) -> u32 {
+        return if self.v4 then 64u32 else if self.avx then 32u32 else 16u32;
+    }
+}
+
+// What a fn's code takes of the stack.
+pub struct StackUse {
+    // Upper bound of the bytes the fn takes below the stack pointer its caller had just before
+    // the call: the return address, the saved frame pointer, locals, register saves, realignment
+    // padding, the stack arguments of its calls, and what a helper it calls pushes.
+    pub frame: u32,
+    // The code calls `runtime.panic.trap`.
+    pub traps: bool,
+}
+
+impl Copy for StackUse {}
+
+// The number of `compress` / `expand` tables (`compress`).
+pub const NTAB: usize = 11;
+
+// Module-wide facts the per-fn generators read: the layouts and classes of the types, and the
+// symbol of everything a fn's code refers to. A symbol is an id of the image being built; `NONE`
+// where the module has no such symbol.
+pub struct Ctx {
+    pub layouts: layout.Layouts,
+    // The class of every type for a fn without 256-bit vector registers, with them, and in the
+    // AVX-512 mode. They differ in which types have a class and in how a fn holds a mask, not in
+    // how a value crosses a call.
+    pub cls16: vec.Vec<Option<abi.VCls>>,
+    pub cls32: vec.Vec<Option<abi.VCls>>,
+    pub cls64: vec.Vec<Option<abi.VCls>>,
+    // Per FuncId (`NONE`: no body), per string, per static.
+    pub func_sym: vec.Vec<u32>,
+    pub str_sym: vec.Vec<u32>,
+    pub static_sym: vec.Vec<u32>,
+    pub trap_sym: u32,
+    pub main_sym: u32,
+    pub signal_sym: u32,
+    pub thread_sym: u32,
+    pub site_table_sym: u32,
+    pub pc_table_sym: u32,
+    pub stack_table_sym: u32,
+    // `__stave_reserve_table`, and per FuncId the slot of it the fn's entry probes below its
+    // frame (`NONE`, and every fn past the end: no probe).
+    pub reserve_sym: u32,
+    pub reserve_slots: vec.Vec<u32>,
+    // The line-table position of each site row: the file id (`NONE`: no row), line, column.
+    pub line_file: vec.Vec<u32>,
+    pub line_line: vec.Vec<u32>,
+    pub line_col: vec.Vec<u32>,
+    // Per FuncId: the site of the name token.
+    pub fn_sites: vec.Vec<u32>,
+    pub release: bool,
+    // The module baseline: the features every fn may use; a fn adds its own.
+    pub baseline: u64,
+    // `__stave_fma32`, `__stave_fma64`: the software `fma` of one lane.
+    pub fma32_sym: u32,
+    pub fma64_sym: u32,
+    // The `compress` / `expand` tables the module's shapes use.
+    pub ctab: [u32; NTAB],
+}
+
+impl Ctx {
+    // The layouts and classes of `m`, with no symbol: the caller fills the symbol fields.
+    pub fn new(m: &model.Module, release: bool, baseline: u64) -> Ctx {
+        let l = layout.Layouts.compute(m);
+        let c16 = abi.classify_all(m, &l, 16, false);
+        let c32 = abi.classify_all(m, &l, 32, false);
+        let c64 = abi.classify_all(m, &l, 64, true);
+        return Ctx.{
+            layouts: l,
+            cls16: c16,
+            cls32: c32,
+            cls64: c64,
+            func_sym: vec.Vec::<u32>.new(),
+            str_sym: vec.Vec::<u32>.new(),
+            static_sym: vec.Vec::<u32>.new(),
+            trap_sym: NONE,
+            main_sym: NONE,
+            signal_sym: NONE,
+            thread_sym: NONE,
+            site_table_sym: NONE,
+            pc_table_sym: NONE,
+            stack_table_sym: NONE,
+            reserve_sym: NONE,
+            reserve_slots: vec.Vec::<u32>.new(),
+            line_file: vec.Vec::<u32>.new(),
+            line_line: vec.Vec::<u32>.new(),
+            line_col: vec.Vec::<u32>.new(),
+            fn_sites: vec.Vec::<u32>.new(),
+            release: release,
+            baseline: baseline,
+            fma32_sym: NONE,
+            fma64_sym: NONE,
+            ctab: [NONE; NTAB],
+        };
+    }
+
+    // The features fn `f` is compiled for.
+    pub fn feats(&self, m: &model.Module, f: u32) -> Feats {
+        return Feats.of(self.baseline | m.fn_feat.as_slice()[f as usize]);
+    }
+
+    // The type classes of a fn with features `fx`.
+    pub fn cls_of(&self, fx: Feats) -> &[Option<abi.VCls>] from self {
+        if fx.v4 { return self.cls64.as_slice(); }
+        if fx.avx { return self.cls32.as_slice(); }
+        return self.cls16.as_slice();
+    }
+}
+
+// An operand: its kind (`model.O_*`) and id.
+pub struct Opnd {
+    pub kind: u8,
+    pub id: u32,
+}
+
+impl Copy for Opnd {}
+
+// A run of operands: rows `lo .. lo + n` of the module's operand columns.
+pub struct Args {
+    pub lo: u32,
+    pub n: u32,
+}
+
+impl Copy for Args {}
+
+impl Args {
+    // The run without its first `k` operands (empty when it has no more).
+    pub fn rest(self, k: u32) -> Args {
+        if k >= self.n { return Args.{ lo: self.lo + self.n, n: 0 }; }
+        return Args.{ lo: self.lo + k, n: self.n - k };
+    }
+}
+
+// A register of one of the three files; a mask register is its number.
+pub enum R {
+    G(asm.Gpr),
+    X(asm.Xmm),
+    K(u8),
+}
+
+impl Copy for R {}
+
+// An integer operand: a register or a sign-extended 32-bit immediate.
+pub enum GI {
+    R(asm.Gpr),
+    I(i32),
+}
+
+impl Copy for GI {}
+
+// Where an aggregate's bytes are.
+pub enum MSrc {
+    Mem(asm.Mem),
+    // A string literal (`&str`: address, length).
+    Str(u32),
+    // A fn item as a fn value (code address, null environment).
+    Func(u32),
+}
+
+impl Copy for MSrc {}
+
+// Scalar kinds for op selection. `Float`: the format, `ir.vtypes.F16` .. `BF16`.
+pub enum Sk {
+    Int(arith.IntTy),
+    Bool,
+    Char,
+    Float(u32),
+    // Thin pointer or fn value.
+    Ptr,
+}
+
+impl Copy for Sk {}
+
+// How a conditional branch tests its condition.
+pub enum Jc {
+    // One flag condition.
+    Flag(asm.Cond),
+    // Float `==` after `ucomis`: equal and ordered (`ZF` and not `PF`).
+    FloatEq,
+    // Float `!=` after `ucomis`: not equal or unordered.
+    FloatNe,
+}
+
+impl Copy for Jc {}
+
+pub enum Callee {
+    Sym(u32),
+    // A code address in an integer-class operand.
+    Val(Opnd),
+    // A fn value (code, environment): the environment is the last argument.
+    Fn(Opnd),
+}
+
+impl Copy for Callee {}
+
+// An out-of-line trap stub: its kind (`PK_*`), site row, and label.
+pub struct Trap {
+    pub kind: u8,
+    pub site: u32,
+    pub label: asm.Label,
+}
+
+impl Copy for Trap {}
+
+// What a register of the cache holds: a value id, or one of these.
+pub const OCC_FREE: u32 = 0xffff_ffff;
+pub const OCC_TEMP: u32 = 0xffff_fffe;
+
+pub view struct Cg {
+    pub m: &model.Module,
+    pub cx: &Ctx,
+    // The fn, and the starts of its segments in the module's block, value, and constant columns.
+    pub f: u32,
+    pub blk_lo: u32,
+    pub val_lo: u32,
+    pub const_lo: u32,
+    // The features the fn is compiled for.
+    pub fx: Feats,
+    pub an: analysis.Analysis,
+    pub a: asm.Asm,
+    // Scratch of the mask walks (`norm_masks`).
+    pub walk: layout.MaskWalk,
+    // Per value: the register it is in, whether its home holds it, the home's `rbp` offset once
+    // it has one, whether it is a `slot`.
+    pub vreg: vec.Vec<Option<R>>,
+    pub in_home: vec.Vec<bool>,
+    pub home_off: vec.Vec<i32>,
+    pub has_home: vec.Vec<bool>,
+    pub is_slot: vec.Vec<bool>,
+    // The value's home is never rewritten (it is no param of a later block), so `get` and
+    // `enum.get` results may alias into it.
+    pub stable: vec.Vec<bool>,
+    // Per value: the slot a load reads in place (`NONE`: none).
+    pub in_place: vec.Vec<u32>,
+    // Per value: its last use in the block being compiled, and the values that have one.
+    pub last_use: vec.Vec<u32>,
+    pub touched: vec.Vec<u32>,
+    // The register cache: per register `OCC_FREE`, `OCC_TEMP`, or the value it holds; the
+    // registers the instruction being compiled holds on to.
+    pub gocc: [u32; 16],
+    pub xocc: [u32; 16],
+    pub kocc: [u32; 8],
+    pub glock: u16,
+    pub xlock: u16,
+    pub klock: u8,
+    // Callee-saved registers the fn writes.
+    pub used_callee: u16,
+    // Frame bytes below `rbp` so far.
+    pub frame: u32,
+    pub labels: vec.Vec<asm.Label>,
+    pub traps: vec.Vec<Trap>,
+    pub epilogue: asm.Label,
+    pub sret_home: Option<i32>,
+    pub fscratch_off: Option<i32>,
+    // The instruction being compiled, its site row, and the site of the last line row.
+    pub pos: u32,
+    pub cur_site: u32,
+    pub line_site: u32,
+    pub ret_abi: abi.RetLoc,
+    // Release code generation: values used across blocks own registers (`own`), the callee-saved
+    // registers in use are known up front and saved at fixed slots, and the first `ret` carries
+    // the epilogue.
+    pub rel: bool,
+    // Release: the register a value owns from its definition to its last use; empty otherwise.
+    pub own: vec.Vec<Option<R>>,
+    // Release: per value, read in a block emitted before its definition.
+    pub early: vec.Vec<bool>,
+    // Registers owned by some value of the fn; the cache never allocates them.
+    pub gown: u16,
+    pub xown: u16,
+    pub kown: u8,
+    // General registers the cache does not allocate.
+    pub gskip: u16,
+    pub epilogue_bound: bool,
+    // Release: per owned value, the first and last block (emission index) of its interval.
+    pub first: vec.Vec<u32>,
+    pub last: vec.Vec<u32>,
+    // Emission index of the block being compiled.
+    pub cur_at: u32,
+    // The register the result of the instruction being compiled should end up in: the next
+    // temporary an op asks for lands there.
+    pub hint: Option<R>,
+    // Release: uses per value, saturating; empty otherwise.
+    pub uses: vec.Vec<u8>,
+    // Release: per value, the instruction defining it that its one reader emits as part of
+    // itself (`NONE`: none); empty otherwise.
+    pub folded: vec.Vec<u32>,
+    // Release: the compare of the block being compiled that its `cbr` emits (`NONE`: none).
+    pub fused: u32,
+    // The frame holds a 32- or 64-byte-aligned value: the prologue realigns the stack so that
+    // `rbp` is 16 above a multiple of `frame_align` and keeps the entry frame address at
+    // `[rbp - 8]`.
+    pub realign: bool,
+    pub frame_align: u32,
+    // The `ymm` / `zmm` upper parts may be dirty here.
+    pub ydirty: bool,
+    // The fn has vector values of 32 bytes or more (or masks that cross a call as such).
+    pub ywide: bool,
+    pub cur_inst: u32,
+    // The fn has 256-bit code: its trap stubs clear the upper halves before the call.
+    pub yused: bool,
+    // Vector constants, emitted after the code and read `rip`-relative: a label and the bytes
+    // of each.
+    pub vpool_label: vec.Vec<asm.Label>,
+    pub vpool_bytes: ragged.Ragged<u8>,
+    // Most bytes the code puts below the frame at once.
+    pub below: u32,
+    // The reserve-table word (symbol, byte offset) of a fn that probes its reserve at entry;
+    // `NONE`: no probe.
+    pub reserve_sym: u32,
+    pub reserve_off: i32,
+}
+
+// `m` moved by `d` bytes; a displacement outside 32 bits is unsupported.
+pub fn disp(m: asm.Mem, d: i64) -> Result<asm.Mem, Fault> {
+    if d < -0x1_0000_0000 || d > 0x1_0000_0000 { return Result.Err(unsup("displacement out of range")); }
+    match m {
+        asm.Mem.Sib.{ base, index, disp: d0 } => {
+            let nd = (d0 as i64) + d;
+            if nd < -0x8000_0000 || nd > 0x7fff_ffff { return Result.Err(unsup("displacement out of range")); }
+            return Result.Ok(asm.Mem.Sib.{ base: base, index: index, disp: nd as% i32 });
+        }
+        asm.Mem.Rip.{ target, disp: d0 } => {
+            let nd = (d0 as i64) + d;
+            if nd < -0x8000_0000 || nd > 0x7fff_ffff { return Result.Err(unsup("displacement out of range")); }
+            return Result.Ok(asm.Mem.Rip.{ target: target, disp: nd as% i32 });
+        }
+    }
+}
+
+// The operand size of an integer of `bytes` bytes (8 for any other count).
+pub fn size_of_bytes(nbytes: u8) -> asm.Size {
+    if nbytes == 1 { return asm.Size.B; }
+    if nbytes == 2 { return asm.Size.W; }
+    if nbytes == 4 { return asm.Size.D; }
+    return asm.Size.Q;
+}
+
+impl Cg {
+    // The state at the start of fn `f` of `m`, which has a body, for debug code generation:
+    // no value has a register or a home, every register is free, the frame is empty.
+    pub fn new(m: &model.Module, cx: &Ctx, f: u32) -> Cg from m + cx {
+        let fi = f as usize;
+        let nv = m.fn_val_n.as_slice()[fi] as usize;
+        let nb = m.fn_blk_n.as_slice()[fi] as usize;
+        let mut a = asm.Asm.with_capacity(64, nb * 2 + 8);
+        let epilogue = a.new_label();
+        let mut labels = vec.Vec::<asm.Label>.with_capacity(nb);
+        for b in 0..nb {
+            labels.push(a.new_label());
+        }
+        let mut vreg = vec.Vec::<Option<R>>.with_capacity(nv);
+        for v in 0..nv {
+            vreg.push(Option.None);
+        }
+        return Cg.{
+            m: m,
+            cx: cx,
+            f: f,
+            blk_lo: m.fn_blk_lo.as_slice()[fi],
+            val_lo: m.fn_val_lo.as_slice()[fi],
+            const_lo: m.fn_const_lo.as_slice()[fi],
+            fx: cx.feats(m, f),
+            an: analysis.analyze(m, f),
+            a: a,
+            walk: layout.MaskWalk.new(),
+            vreg: vreg,
+            in_home: col.filled(nv, false),
+            home_off: col.filled(nv, 0i32),
+            has_home: col.filled(nv, false),
+            is_slot: col.filled(nv, false),
+            stable: col.filled(nv, true),
+            in_place: col.filled(nv, NONE),
+            last_use: col.filled(nv, NONE),
+            touched: vec.Vec::<u32>.new(),
+            gocc: [OCC_FREE; 16],
+            xocc: [OCC_FREE; 16],
+            kocc: [OCC_FREE; 8],
+            glock: 0,
+            xlock: 0,
+            klock: 0,
+            used_callee: 0,
+            frame: 0,
+            labels: labels,
+            traps: vec.Vec::<Trap>.new(),
+            epilogue: epilogue,
+            sret_home: Option.None,
+            fscratch_off: Option.None,
+            pos: 0,
+            cur_site: NONE,
+            line_site: NONE,
+            ret_abi: abi.RetLoc.None,
+            rel: false,
+            own: vec.Vec::<Option<R>>.new(),
+            early: vec.Vec::<bool>.new(),
+            gown: 0,
+            xown: 0,
+            kown: 0,
+            gskip: 0,
+            epilogue_bound: false,
+            first: vec.Vec::<u32>.new(),
+            last: vec.Vec::<u32>.new(),
+            cur_at: 0,
+            hint: Option.None,
+            uses: vec.Vec::<u8>.new(),
+            folded: vec.Vec::<u32>.new(),
+            fused: NONE,
+            realign: false,
+            frame_align: 32,
+            ydirty: false,
+            ywide: false,
+            cur_inst: NONE,
+            yused: false,
+            vpool_label: vec.Vec::<asm.Label>.new(),
+            vpool_bytes: ragged.Ragged::<u8>.new(),
+            below: 0,
+            reserve_sym: NONE,
+            reserve_off: 0,
+        };
+    }
+
+    // ---- instructions and operands
+
+    pub fn op(&self, i: u32) -> u16 {
+        return self.m.ins_op.as_slice()[i as usize];
+    }
+
+    // The result type and result value of instruction i (`NONE`: none).
+    pub fn ins_ty(&self, i: u32) -> u32 {
+        return self.m.ins_ty.as_slice()[i as usize];
+    }
+
+    pub fn ins_res(&self, i: u32) -> u32 {
+        return self.m.ins_res.as_slice()[i as usize];
+    }
+
+    pub fn args(&self, i: u32) -> Args {
+        return Args.{ lo: self.m.ins_opnd_lo.as_slice()[i as usize], n: self.m.ins_opnd_n.as_slice()[i as usize] };
+    }
+
+    // Operand k of the run.
+    pub fn arg(&self, a: Args, k: u32) -> Result<Opnd, Fault> {
+        if k >= a.n { return Result.Err(bad("missing operand")); }
+        let at = (a.lo + k) as usize;
+        return Result.Ok(Opnd.{ kind: self.m.opnd_kind.as_slice()[at], id: self.m.opnd_id.as_slice()[at] });
+    }
+
+    // ---- types
+
+    // The class of type t in this fn; a type without one is unsupported.
+    pub fn vcls(&self, t: u32) -> Result<abi.VCls, Fault> {
+        let cls = self.cx.cls_of(self.fx);
+        if (t as usize) < cls.len() {
+            match cls[t as usize] {
+                Option.Some(c) => { return Result.Ok(c); }
+                Option.None => {}
+            }
+        }
+        let mut msg = vec.Vec::<u8>.new();
+        let m = self.m;
+        let known = (t as usize) < m.types.len();
+        let tag = if known then m.types.tag_of(t) else types.TK_NEVER;
+        if tag == types.TK_VECTOR || tag == types.TK_MASK {
+            bytes.push_str(&mut msg, "vector type ");
+            irtext.key_text(m, t, &mut msg);
+            bytes.push_str(&mut msg, ": f16 / bf16 lanes, or wider than the fn's ");
+            bytes.push_u32(&mut msg, 8 * self.fx.vector_bytes());
+            bytes.push_str(&mut msg, "-bit vector registers");
+            // a vector past 256 bits needs the whole AVX-512 set: what the fn lacks of it
+            let mut nbytes: u32 = 0;
+            let (vok, lane, lc, vn) = vtypes.vec_shape(m, t);
+            if vok {
+                nbytes = vtypes.lane_bits(lc) / 8 * vn;
+            } else {
+                let (mok, mw, mn) = vtypes.mask_shape(m, t);
+                if mok { nbytes = mw / 8 * mn; }
+            }
+            let lacks = V4_SET & ~self.fx.set;
+            if lacks != 0 && nbytes > 32 {
+                bytes.push_str(&mut msg, " (512-bit vectors need `");
+                push_feature_list(&mut msg, V4_SET);
+                bytes.push_str(&mut msg, "`: the fn lacks `");
+                push_feature_list(&mut msg, lacks);
+                bytes.push_str(&mut msg, "`)");
+            }
+        } else {
+            bytes.push_str(&mut msg, "values of type t");
+            bytes.push_u32(&mut msg, t);
+            bytes.push_str(&mut msg, " (");
+            if known {
+                irtext.key_text(m, t, &mut msg);
+            } else {
+                bytes.push_str(&mut msg, "?");
+            }
+            bytes.push_str(&mut msg, ")");
+        }
+        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg, func: NONE });
+    }
+
+    // Fails when the code so far has an instruction of a feature outside the fn's set (`op`: the
+    // op being compiled, named in the message; 0: the fn's code as a whole).
+    pub fn check_features(&self, op: u16) -> Result<(), Fault> {
+        let missing = self.a.features() & ~self.fx.set;
+        if missing == 0 { return Result.Ok(()); }
+        let mut msg = vec.Vec::<u8>.new();
+        if op == 0 {
+            bytes.push_str(&mut msg, "the fn's code");
+        } else {
+            let g = grammar.Grammar.new();
+            msg.extend_from_slice(g.spell(op as u32));
+        }
+        bytes.push_str(&mut msg, " needs `");
+        push_feature_list(&mut msg, missing);
+        bytes.push_str(&mut msg, "`, which the fn's features lack");
+        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg, func: NONE });
+    }
+
+    // The type of value v.
+    pub fn vty(&self, v: u32) -> Result<u32, Fault> {
+        if (v as usize) >= self.vreg.len() { return Result.Err(bad_value(v)); }
+        return Result.Ok(self.m.val_ty.as_slice()[(self.val_lo + v) as usize]);
+    }
+
+    // Type t has a layout (read it through `lay`); else unsupported, with the reason.
+    pub fn layout_of(&self, t: u32) -> Result<(), Fault> {
+        if lay.ok(&self.cx.layouts, t) { return Result.Ok(()); }
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "layout of t");
+        bytes.push_u32(&mut msg, t);
+        bytes.push_str(&mut msg, ": ");
+        bytes.push_str(&mut msg, layout.error_msg(self.cx.layouts.err(t)));
+        return Result.Err(Fault.{ kind: FK_UNSUPPORTED, msg: msg, func: NONE });
+    }
+
+    pub fn sk(&self, t: u32) -> Option<Sk> {
+        let m = self.m;
+        if (t as usize) >= m.types.len() { return Option.None; }
+        let tag = m.types.tag_of(t);
+        if tag == types.TK_INT {
+            let w = m.types.b_of(t);
+            let nbits: u8 = if w == types.W_8 then 8u8 else if w == types.W_16 then 16u8 else if w == types.W_32 then 32u8 else 64u8;
+            return Option.Some(Sk.Int(arith.IntTy.new(nbits, m.types.a_of(t) == 1)));
+        }
+        if tag == types.TK_BOOL { return Option.Some(Sk.Bool); }
+        if tag == types.TK_CHAR { return Option.Some(Sk.Char); }
+        if tag == types.TK_FLOAT { return Option.Some(Sk.Float(m.types.a_of(t))); }
+        if tag == types.TK_FN { return Option.Some(Sk.Ptr); }
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            let inner = m.types.b_of(t);
+            if (inner as usize) < m.types.len() && vtypes.is_unsized_pointee(m, inner) { return Option.None; }
+            return Option.Some(Sk.Ptr);
+        }
+        return Option.None;
+    }
+
+    // The type of a value operand (`NONE` for any other operand).
+    pub fn oty(&self, o: Opnd) -> u32 {
+        if o.kind != model.O_VALUE || (o.id as usize) >= self.vreg.len() { return NONE; }
+        return self.m.val_ty.as_slice()[(self.val_lo + o.id) as usize];
+    }
+
+    // The kind (`model.C_*`) and bits of a constant operand; (255, 0) for a constant out of
+    // range. An int's bits are the low 64 of its value.
+    pub fn konst(&self, o: Opnd) -> (u8, u64) {
+        let m = self.m;
+        if o.kind != model.O_CONST || o.id >= m.fn_const_n.as_slice()[self.f as usize] { return (255, 0); }
+        let c = (self.const_lo + o.id) as usize;
+        let k = m.const_kind.as_slice()[c];
+        let b = m.const_bits.as_slice()[c];
+        if k == model.C_INT { return (k, m.wide.lo.as_slice()[b as usize]); }
+        return (k, b);
+    }
+
+    // The scalar kind of an operand (`None` for an int constant, typed by context).
+    pub fn osk(&self, o: Opnd) -> Option<Sk> {
+        if o.kind == model.O_VALUE {
+            let t = self.oty(o);
+            if t == NONE { return Option.None; }
+            return self.sk(t);
+        }
+        if o.kind == model.O_CONST {
+            let (k, b) = self.konst(o);
+            if k == model.C_F32 { return Option.Some(Sk.Float(vtypes.F32)); }
+            if k == model.C_F64 { return Option.Some(Sk.Float(vtypes.F64)); }
+            if k == model.C_F16 { return Option.Some(Sk.Float(vtypes.F16)); }
+            if k == model.C_BF16 { return Option.Some(Sk.Float(vtypes.BF16)); }
+            return Option.None;
+        }
+        if o.kind == model.O_FUNC { return Option.Some(Sk.Ptr); }
+        return Option.None;
+    }
+
+    // The class of an operand; `ctx` types an int constant (`NONE`: a signed 64-bit one).
+    pub fn ocls(&self, o: Opnd, ctx: u32) -> Result<abi.VCls, Fault> {
+        if o.kind == model.O_VALUE { return self.vcls(self.vty(o.id)?); }
+        if o.kind == model.O_CONST {
+            let (k, b) = self.konst(o);
+            if k == model.C_F32 { return Result.Ok(abi.VCls.X(inst.Prec.F32)); }
+            if k == model.C_F64 { return Result.Ok(abi.VCls.X(inst.Prec.F64)); }
+            if k == model.C_F16 || k == model.C_BF16 { return Result.Ok(abi.VCls.G.{ bytes: 2, signed: false }); }
+            if k == model.C_INT {
+                if ctx != NONE { return self.vcls(ctx); }
+                return Result.Ok(abi.VCls.G.{ bytes: 8, signed: true });
+            }
+            return Result.Err(bad("constant out of range"));
+        }
+        if o.kind == model.O_STR || o.kind == model.O_FUNC { return Result.Ok(abi.VCls.M.{ size: 16, al: 8 }); }
+        return Result.Err(bad("type operand used as a value"));
+    }
+
+    // The 64-bit register image of an integer-like constant: an int as its low 64 bits, a float
+    // as its bits.
+    pub fn const_bits(&self, o: Opnd) -> Option<i64> {
+        let (k, b) = self.konst(o);
+        if k == 255 { return Option.None; }
+        return Option.Some(b as% i64);
+    }
+
+    // The int constant an operand denotes, if it is one.
+    pub fn int_const(&self, o: Opnd) -> Option<arith.I128> {
+        let m = self.m;
+        if o.kind != model.O_CONST || o.id >= m.fn_const_n.as_slice()[self.f as usize] { return Option.None; }
+        let c = (self.const_lo + o.id) as usize;
+        if m.const_kind.as_slice()[c] != model.C_INT { return Option.None; }
+        let w = m.const_bits.as_slice()[c] as usize;
+        return Option.Some(arith.I128.{ hi: m.wide.hi.as_slice()[w], lo: m.wide.lo.as_slice()[w] });
+    }
+
+    pub fn str_len(&self, s: u32) -> Result<i64, Fault> {
+        if (s as usize) >= self.m.strs.rows() { return Result.Err(bad("string out of range")); }
+        return Result.Ok(self.m.strs.row_len(s as usize) as% i64);
+    }
+
+    pub fn str_sym(&self, s: u32) -> Result<u32, Fault> {
+        if (s as usize) >= self.cx.str_sym.len() { return Result.Err(bad("string out of range")); }
+        return Result.Ok(self.cx.str_sym[s as usize]);
+    }
+
+    pub fn func_sym(&self, f: u32) -> Result<u32, Fault> {
+        if (f as usize) < self.cx.func_sym.len() {
+            let s = self.cx.func_sym[f as usize];
+            if s != NONE { return Result.Ok(s); }
+        }
+        return Result.Err(unsup("reference to a fn without a body"));
+    }
+
+    // ---- frame
+
+    // Frame bytes at the returned `rbp` offset. Alignment above 16 needs a realigned frame.
+    pub fn alloc_frame(&mut self, size: u32, al: u32) -> Result<i32, Fault> {
+        let a = (if al < 1 then 1u32 else if al > 64 then 64u32 else al) as u64;
+        let mut end = (self.frame as u64) + (size as u64);
+        if a >= 32 {
+            if !self.realign || a > (self.frame_align as u64) {
+                return Result.Err(bad("internal: an over-aligned value in a frame that is not realigned"));
+            }
+            // `rbp` is 16 above a multiple of the frame alignment
+            end = (end + 16 + a - 1) / a * a - 16;
+        } else {
+            end = (end + a - 1) / a * a;
+        }
+        // the checker's frame bound admits no such frame
+        if end > 0x4000_0000 { return Result.Err(bad("stack frame larger than 1 GiB, past the checker's frame bound")); }
+        self.frame = end as% u32;
+        return Result.Ok(0 - (end as% i32));
+    }
+
+    // The value's home (allocated on first use).
+    pub fn home(&mut self, v: u32) -> Result<i32, Fault> {
+        let i = v as usize;
+        if i >= self.home_off.len() { return Result.Err(bad_value(v)); }
+        if !self.has_home[i] {
+            let (size, al) = self.vcls(self.vty(v)?)?.home();
+            let h = self.alloc_frame(size, al)?;
+            self.home_off[i] = h;
+            self.has_home[i] = true;
+        }
+        return Result.Ok(self.home_off[i]);
+    }
+
+    pub fn hmem(&mut self, v: u32) -> Result<asm.Mem, Fault> {
+        return Result.Ok(asm.Mem.base(asm.RBP, self.home(v)?));
+    }
+
+    // Defines an aggregate-class result: allocates its home.
+    pub fn def_mem(&mut self, v: u32) -> Result<asm.Mem, Fault> {
+        let m = self.hmem(v)?;
+        self.in_home[v as usize] = true;
+        return Result.Ok(m);
+    }
+
+    // Makes v's home the bytes at `off` of root's home (an immutable part of an aggregate) when
+    // that home is never rewritten; false: v needs its own copy.
+    pub fn alias(&mut self, v: u32, root: u32, off: i64) -> Result<bool, Fault> {
+        let vi = v as usize;
+        let ri = root as usize;
+        if vi >= self.home_off.len() || ri >= self.home_off.len() || !self.stable[ri] || self.is_slot[ri] { return Result.Ok(false); }
+        let h = self.home(root)? as i64;
+        if off < -0x1_0000_0000 || off > 0x1_0000_0000 { return Result.Err(unsup("frame offset out of range")); }
+        let nh = h + off;
+        if nh < -0x8000_0000 || nh > 0x7fff_ffff { return Result.Err(unsup("frame offset out of range")); }
+        self.home_off[vi] = nh as% i32;
+        self.has_home[vi] = true;
+        self.in_home[vi] = true;
+        return Result.Ok(true);
+    }
+
+    // Gives the load result v the bytes of the slot behind p as its home, when its one use
+    // copies it out before anything can write the slot (`be.inplace.in_place_loads`).
+    pub fn load_in_place(&mut self, v: u32, p: Opnd) -> bool {
+        let i = v as usize;
+        if i >= self.in_place.len() { return false; }
+        let s = self.in_place[i];
+        if s == NONE || p.kind != model.O_VALUE || p.id != s { return false; }
+        match self.slot_off(p) {
+            Option.Some(off) => {
+                self.home_off[i] = off;
+                self.has_home[i] = true;
+                self.in_home[i] = true;
+                return true;
+            }
+            Option.None => { return false; }
+        }
+    }
+
+    // Defines v as the frame address `rbp + off` (a `slot`, or a constant offset into one),
+    // rematerialized at each use.
+    pub fn def_slot(&mut self, v: u32, off: i32) -> Result<(), Fault> {
+        let i = v as usize;
+        if i >= self.home_off.len() { return Result.Err(bad("slot result out of range")); }
+        self.home_off[i] = off;
+        self.has_home[i] = true;
+        self.in_home[i] = true;
+        self.is_slot[i] = true;
+        return Result.Ok(());
+    }
+
+    // The `rbp` offset of the slot an operand is the address of.
+    pub fn slot_off(&self, o: Opnd) -> Option<i32> {
+        if o.kind == model.O_VALUE && (o.id as usize) < self.is_slot.len() && self.is_slot[o.id as usize] {
+            return Option.Some(self.home_off[o.id as usize]);
+        }
+        return Option.None;
+    }
+
+    // 16 bytes of frame scratch (the x87 remainder), one per fn.
+    pub fn fscratch(&mut self) -> Result<asm.Mem, Fault> {
+        match self.fscratch_off {
+            Option.Some(h) => { return Result.Ok(asm.Mem.base(asm.RBP, h)); }
+            Option.None => {}
+        }
+        let h = self.alloc_frame(16, 16)?;
+        self.fscratch_off = Option.Some(h);
+        return Result.Ok(asm.Mem.base(asm.RBP, h));
+    }
+
+    // ---- traps
+
+    // The label of the out-of-line stub that traps with kind k (`PK_*`) at the site of the
+    // instruction being compiled: one stub per (kind, site).
+    pub fn trap_label(&mut self, k: u8) -> asm.Label {
+        let site = self.cur_site;
+        for j in 0..self.traps.len() {
+            let t = self.traps[j];
+            if t.kind == k && t.site == site { return t.label; }
+        }
+        let l = self.a.new_label();
+        self.traps.push(Trap.{ kind: k, site: site, label: l });
+        return l;
+    }
+
+    // Traps with kind k when c holds.
+    pub fn jtrap(&mut self, c: asm.Cond, k: u8) -> Result<(), Fault> {
+        let l = self.trap_label(k);
+        return ck(self.a.jcc(c, l));
+    }
+
+    // An unconditional trap.
+    pub fn trap_now(&mut self, k: u8) -> Result<(), Fault> {
+        let l = self.trap_label(k);
+        return ck(self.a.jmp(l));
+    }
+
+    // ---- constants
+
+    // The address of the constant `b` in the fn's pool, which holds each byte string once.
+    pub fn vpool_mem(&mut self, b: &[u8]) -> asm.Mem {
+        let n = self.vpool_label.len();
+        for k in 0..n {
+            if self.vpool_bytes.row(k).eq(b) { return asm.Mem.rip_label(self.vpool_label.as_slice()[k], 0); }
+        }
+        let l = self.a.new_label();
+        self.vpool_label.push(l);
+        self.vpool_bytes.push_row(b);
+        return asm.Mem.rip_label(l, 0);
+    }
+}
+
+// Appends the names of the features of `set`, in table order, separated by "`, `".
+pub fn push_feature_list(buf: &mut vec.Vec<u8>, set: u64) {
+    let mut first = true;
+    for f in 0..features.COUNT {
+        if ((set >> (f as u64)) & 1) == 0 { continue; }
+        if !first { bytes.push_str(buf, "`, `"); }
+        first = false;
+        features.push_name(buf, f);
+    }
+}
+
+// The fault of a value id past the fn's values.
+pub fn bad_value(v: u32) -> Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "value %");
+    bytes.push_u32(&mut msg, v);
+    bytes.push_str(&mut msg, " out of range");
+    return Fault.{ kind: FK_MALFORMED, msg: msg, func: NONE };
+}

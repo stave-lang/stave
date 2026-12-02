@@ -1,0 +1,74 @@
+// Vector ops that change the shape of a value, outside the AVX-512 mode: casts between lane
+// types, `vec.bitcast`, `mask.to_vec`, `vec.split`, `vec.join`, widening and narrowing,
+// `vec.permute`, `vec.lookup`, `vec.compress` / `vec.expand` (lane by lane where `compress` has
+// no table form), and the mask ops `mask.select`, `mask.to_bits`, `mask.first_n`,
+// `mask.rewiden`. The `v_*` entries are called by `dispatch`; `vmask_bits` is shared.
+import asm;
+import cg;
+import simd;
+
+impl cg.Cg {
+    // The vector cast `op` (`vec.cast` .. `vec.cast.wrap`) of a to type rt.
+    pub fn v_cast(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_cast"));
+    }
+
+    // `vec.bitcast`, `mask.to_vec`: the same bytes as type rt.
+    pub fn v_copy(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_copy"));
+    }
+
+    pub fn v_split(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_split"));
+    }
+
+    pub fn v_join(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_join"));
+    }
+
+    // `vec.widen_lo` (`hi`: `vec.widen_hi`).
+    pub fn v_widen(&mut self, hi: bool, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_widen"));
+    }
+
+    // `vec.narrow_wrap` (`sat`: `vec.narrow_sat`).
+    pub fn v_narrow(&mut self, sat: bool, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_narrow"));
+    }
+
+    // `vec.permute`: `args` are the vector, then the lane indices.
+    pub fn v_permute(&mut self, args: cg.Args, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_permute"));
+    }
+
+    pub fn v_lookup(&mut self, tbl: cg.Opnd, idx: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_lookup"));
+    }
+
+    // `vec.compress` (`expand`: `vec.expand`) of a by the mask m.
+    pub fn v_compress(&mut self, expand: bool, a: cg.Opnd, m: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_compress"));
+    }
+
+    // `mask.select`: a where m is set, else b.
+    pub fn v_select(&mut self, m: cg.Opnd, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_select"));
+    }
+
+    // g = bit j set iff lane j of the mask in x is set. Clobbers `cg.xs0()`, `cg.S0`.
+    pub fn vmask_bits(&mut self, g: asm.Gpr, x: asm.Xmm, sh: simd.Sh) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.vmask_bits"));
+    }
+
+    pub fn v_to_bits(&mut self, m: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_to_bits"));
+    }
+
+    pub fn v_first_n(&mut self, k: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_first_n"));
+    }
+
+    pub fn v_rewiden(&mut self, m: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        return Result.Err(cg.not_built("simd_shape.v_rewiden"));
+    }
+}

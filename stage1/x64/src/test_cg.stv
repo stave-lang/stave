@@ -1,0 +1,167 @@
+// Tests of the code generator's state: the state of a fresh fn, the texts of faults, operand
+// runs, displacements, and the constant pool.
+import abi;
+import asm;
+import cg;
+import opfam;
+import ir.bytes;
+import ir.features;
+import ir.grammar;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn max_text() -> vec.Vec<u8> {
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int s 32", "type t1 bool", "site 0 \"src/app.stv\" 1 4 app.max", "fn @0 app.max(t0, t0) -> t0 site 0 {", "b0(%0: t0, %1: t0):", "  %2 = gt t1 %0 %1", "  cbr %2 b1() b2()", "b1():", "  ret %0", "b2():", "  ret %1", "}"];
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    return o;
+}
+
+fn text_is(e: &cg.Fault, f: u32, want: &str) -> bool {
+    let mut b = vec.Vec::<u8>.new();
+    cg.push_fault(&mut b, e, f);
+    return b.as_slice().eq(mem.str_bytes(want));
+}
+
+test fn a_fresh_fn_has_no_register_no_home_and_no_frame() {
+    let ld = read.read(max_text().as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    debug.assert(!cx.release && cx.trap_sym == cg.NONE && cx.cls16.len() == 2, "a context without symbols");
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    debug.assert(g.vreg.len() == 3 && g.has_home.len() == 3 && g.labels.len() == 3, "three values, three blocks");
+    debug.assert(g.frame == 0 && !g.rel && !g.realign && !g.fx.avx && !g.fx.v4, "an empty debug frame");
+    let nreg: usize = 16;
+    for r in 0..nreg {
+        debug.assert(g.gocc[r] == cg.OCC_FREE && g.xocc[r] == cg.OCC_FREE, "free registers");
+    }
+    let i = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[0] as usize];
+    debug.assert(g.ins_res(i) == 2 && g.ins_ty(i) == 1, "the compare defines %2: t1");
+    let a = g.args(i);
+    debug.assert(a.n == 2 && a.rest(1).n == 1 && a.rest(1).lo == a.lo + 1 && a.rest(5).n == 0, "operand runs");
+    match g.arg(a, 1) {
+        Result.Ok(o) => { debug.assert(o.kind == model.O_VALUE && o.id == 1, "the second operand is %1"); }
+        Result.Err(e) => { debug.assert(false, "operand 1 exists"); }
+    }
+    match g.arg(a, 2) {
+        Result.Ok(o) => { debug.assert(false, "no operand 2"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "a missing operand is malformed IR"); }
+    }
+    let k = [1u8, 2, 3];
+    let p = g.vpool_mem(&k);
+    let q = g.vpool_mem(&k);
+    let k2 = [1u8, 2];
+    let r = g.vpool_mem(&k2);
+    debug.assert(g.vpool_label.len() == 2 && g.vpool_bytes.rows() == 2, "one pool entry per byte string");
+}
+
+test fn fault_texts_are_stage0s() {
+    debug.assert(text_is(&cg.unsup("f16 lanes"), 7, "x86-64 backend: unsupported in fn #7: f16 lanes"), "unsupported");
+    debug.assert(text_is(&cg.bad("value %3 out of range"), cg.NONE, "x86-64 backend: malformed IR: value %3 out of range"), "malformed");
+    debug.assert(text_is(&cg.not_built("ops.int_bin"), 0, "x86-64 backend: not built in fn #0: ops.int_bin"), "not built");
+    let mut own = cg.unsup("f16 lanes");
+    own.func = 3;
+    debug.assert(text_is(&own, 7, "x86-64 backend: unsupported in fn #3: f16 lanes") && text_is(&own, cg.NONE, "x86-64 backend: unsupported in fn #3: f16 lanes"), "the fault's own fn wins");
+    debug.assert(text_is(&cg.fault(cg.FK_OBJ, "symbol `x` defined twice"), 7, "ELF writer: symbol `x` defined twice"), "an image error names no fn");
+    let mut a = asm.Asm.new();
+    let l = a.new_label();
+    let _ = a.bind(l);
+    match cg.ck(a.bind(l)) {
+        Result.Ok(u) => { debug.assert(false, "a label binds once"); }
+        Result.Err(e) => {
+            debug.assert(e.kind == cg.FK_ENCODE, "an encoder fault");
+            debug.assert(text_is(&e, 2, "x86-64 encoder in fn #2: label 0 bound twice"), "the encoder's text");
+        }
+    }
+    let l2 = a.new_label();
+    match cg.ck(a.bind(l2)) {
+        Result.Ok(u) => {}
+        Result.Err(e) => { debug.assert(false, "a fresh label binds"); }
+    }
+}
+
+test fn displacements_stay_in_32_bits() {
+    let m = asm.Mem.base(asm.RBP, -16);
+    match cg.disp(m, 8) {
+        Result.Ok(n) => {
+            match n {
+                asm.Mem.Sib.{ base, index, disp } => { debug.assert(disp == -8, "rbp - 8"); }
+                asm.Mem.Rip.{ target, disp } => { debug.assert(false, "a base stays a base"); }
+            }
+        }
+        Result.Err(e) => { debug.assert(false, "in range"); }
+    }
+    match cg.disp(asm.Mem.base(asm.RBP, 0x7fff_fff0), 16) {
+        Result.Ok(n) => { debug.assert(false, "past i32"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED, "unsupported, as stage0"); }
+    }
+    match cg.disp(asm.Mem.base(asm.RBP, -0x7fff_fff0), -17) {
+        Result.Ok(n) => { debug.assert(false, "below i32"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED, "unsupported"); }
+    }
+    match cg.disp(asm.Mem.base(asm.RBP, 0), 0x7fff_ffff_ffff_ffff) {
+        Result.Ok(n) => { debug.assert(false, "far past i32"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED, "unsupported"); }
+    }
+}
+
+fn refused_with(r: Result<abi.VCls, cg.Fault>, want: &str) -> bool {
+    match r {
+        Result.Ok(c) => { return false; }
+        Result.Err(e) => { return e.kind == cg.FK_UNSUPPORTED && e.msg.as_slice().eq(mem.str_bytes(want)); }
+    }
+}
+
+test fn a_type_without_a_class_is_refused_in_stage0s_words() {
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int s 32", "type t1 str", "type t2 int u 8", "type t3 vec t2 32", "type t4 vec t2 64", "type t5 mask 8 64", "fn @0 app.f() -> t0 {", "b0():", "  ret 0", "}"];
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    let g = cg.Cg.new(&ld.m, &cx, 0);
+    debug.assert(refused_with(g.vcls(1), "values of type t1 (str)"), "a type that is no value");
+    debug.assert(refused_with(g.vcls(9), "values of type t9 (?)"), "a type the module lacks");
+    debug.assert(refused_with(g.vcls(3), "vector type vec t2 32: f16 / bf16 lanes, or wider than the fn's 128-bit vector registers"), "a vector wider than the registers");
+    debug.assert(refused_with(g.vcls(4), "vector type vec t2 64: f16 / bf16 lanes, or wider than the fn's 128-bit vector registers (512-bit vectors need `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`: the fn lacks `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`)"), "a 512-bit vector names the features");
+    debug.assert(refused_with(g.vcls(5), "vector type mask 8 64: f16 / bf16 lanes, or wider than the fn's 128-bit vector registers (512-bit vectors need `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`: the fn lacks `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`)"), "a 512-bit mask too");
+}
+
+fn starts(b: &[u8], p: &str) -> bool {
+    let q = mem.str_bytes(p);
+    if b.len() < q.len() { return false; }
+    return b[0..q.len()].eq(q);
+}
+
+test fn op_families_are_the_spellings_of_the_grammar() {
+    let g = grammar.Grammar.new();
+    let mut panics: u32 = 0;
+    for t in 0..g.nterm() {
+        let s = g.spell(t as% u32);
+        let op = t as% u16;
+        let is_panic = opfam.panic_kind(op) != opfam.NO_PANIC;
+        debug.assert(is_panic == starts(s, "panic."), "the panic ops are the `panic.` spellings, each with a kind");
+        if is_panic { panics = panics + 1; }
+        debug.assert(opfam.is_vec(op) == (starts(s, "vec.") || starts(s, "mask.")), "the vector ops are the `vec.` and `mask.` spellings");
+        debug.assert(opfam.is_vec_cast(op) == (s.eq(mem.str_bytes("vec.cast")) || starts(s, "vec.cast.")), "the vector casts");
+        debug.assert(opfam.is_cast(op) == (s.eq(mem.str_bytes("cast")) || starts(s, "cast.")), "the scalar casts");
+        debug.assert(opfam.is_prefetch(op) == starts(s, "mem.prefetch_"), "the prefetches");
+    }
+    debug.assert(panics == 10, "ten panic ops");
+    // the kinds in the order `runtime.panic.trap` numbers them
+    let names = ["panic.bounds", "panic.overflow", "panic.div_by_zero", "panic.assert", "panic.out_of_memory", "panic.stack_overflow", "panic.unwrap", "panic.unsupported_cpu", "panic.deadlock", "panic.contract"];
+    for k in 0..names.len() {
+        let t = g.keyword(mem.str_bytes(names[k]));
+        debug.assert(t != cg.NONE && opfam.panic_kind(t as% u16) == (k as% u8), "each spelling has its kind");
+    }
+    debug.assert(cg.PK_BOUNDS == 0 && cg.PK_CONTRACT == 9, "from Bounds to Contract");
+}

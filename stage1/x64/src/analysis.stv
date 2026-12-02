@@ -1,0 +1,196 @@
+// The one analysis pass of the code generator: the reverse postorder of the reachable blocks,
+// loop nesting depth, and value liveness as the block-local register cache needs it: which
+// values are used outside their defining block (they live in their frame home across block
+// boundaries) and which are used at all. Blocks and values are the fn's local ids.
+import ir.model;
+import prims.col;
+import std.vec;
+
+pub const NONE: u32 = model.NONE;
+
+pub struct Analysis {
+    // Reachable blocks in reverse postorder (block 0 first).
+    pub rpo: vec.Vec<u32>,
+    // Loop nesting depth per block (0: not in a loop; unreachable blocks 0).
+    pub loop_depth: vec.Vec<u16>,
+    // Defining block per value (`NONE`: no definition in a reachable block).
+    pub def_block: vec.Vec<u32>,
+    // Used in a reachable block other than its defining block.
+    pub escapes: vec.Vec<bool>,
+    // Used anywhere reachable.
+    pub used: vec.Vec<bool>,
+}
+
+// Records a use of operand row k in block bi.
+fn note(m: &model.Module, k: usize, bi: u32, def_block: &[u32], escapes: &mut [bool], used: &mut [bool]) {
+    if m.opnd_kind.as_slice()[k] != model.O_VALUE { return; }
+    let v = m.opnd_id.as_slice()[k] as usize;
+    if v >= used.len() { return; }
+    used[v] = true;
+    if def_block[v] != bi { escapes[v] = true; }
+}
+
+// The analysis of fn `f` of `m`, which has a body.
+pub fn analyze(m: &model.Module, f: u32) -> Analysis {
+    let fi = f as usize;
+    let blo = m.fn_blk_lo.as_slice()[fi] as usize;
+    let nb = m.fn_blk_n.as_slice()[fi] as usize;
+    let nv = m.fn_val_n.as_slice()[fi] as usize;
+    // Successor lists (blocks in range only), flat: `flat[start[i]..start[i + 1]]`.
+    let mut start = vec.Vec::<u32>.with_capacity(nb + 1);
+    let mut flat = vec.Vec::<u32>.with_capacity(nb * 2);
+    for b in 0..nb {
+        start.push(flat.len() as% u32);
+        let tl = m.blk_tgt_lo.as_slice()[blo + b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[blo + b] as usize;
+        for t in tl..tl + tn {
+            let s = m.tgt_blk.as_slice()[t];
+            if (s as usize) < nb { flat.push(s); }
+        }
+    }
+    start.push(flat.len() as% u32);
+    // Depth-first search without recursion: postorder, and the back edges (the target is on the
+    // search stack).
+    let mut state = col.filled(nb, 0u8);
+    let mut post = vec.Vec::<u32>.with_capacity(nb);
+    let mut back_from = vec.Vec::<u32>.new();
+    let mut back_to = vec.Vec::<u32>.new();
+    if nb > 0 {
+        let mut snode = vec.Vec::<u32>.new();
+        let mut snext = vec.Vec::<u32>.new();
+        snode.push(0);
+        snext.push(0);
+        state.as_mut_slice()[0] = 1;
+        while snode.len() > 0 {
+            let top = snode.len() - 1;
+            let node = snode.as_slice()[top] as usize;
+            let k = snext.as_slice()[top];
+            let lo = start.as_slice()[node];
+            let hi = start.as_slice()[node + 1];
+            if lo + k < hi {
+                snext.as_mut_slice()[top] = k + 1;
+                let s = flat.as_slice()[(lo + k) as usize];
+                let st = state.as_slice()[s as usize];
+                if st == 0 {
+                    state.as_mut_slice()[s as usize] = 1;
+                    snode.push(s);
+                    snext.push(0);
+                } else if st == 1 {
+                    back_from.push(node as% u32);
+                    back_to.push(s);
+                }
+            } else {
+                state.as_mut_slice()[node] = 2;
+                post.push(node as% u32);
+                let _ = snode.pop();
+                let _ = snext.pop();
+            }
+        }
+    }
+    let mut rpo = vec.Vec::<u32>.with_capacity(post.len());
+    let mut k = post.len();
+    while k > 0 {
+        k = k - 1;
+        rpo.push(post.as_slice()[k]);
+    }
+    // Natural loops of the back edges: the header plus every block that reaches the latch
+    // without passing through the header.
+    let mut loop_depth = col.filled(nb, 0u16);
+    if back_from.len() > 0 {
+        // predecessor lists of the reachable blocks, flat, in ascending source order
+        let mut pcount = col.filled(nb + 1, 0u32);
+        for i in 0..nb {
+            if state.as_slice()[i] != 2 { continue; }
+            for e in start.as_slice()[i]..start.as_slice()[i + 1] {
+                let s = flat.as_slice()[e as usize] as usize;
+                let c = pcount.as_slice()[s + 1];
+                pcount.as_mut_slice()[s + 1] = c + 1;
+            }
+        }
+        for i in 0..nb {
+            let c = pcount.as_slice()[i + 1] + pcount.as_slice()[i];
+            pcount.as_mut_slice()[i + 1] = c;
+        }
+        let mut pfill = col.filled(nb, 0u32);
+        let mut preds = col.filled(pcount.as_slice()[nb] as usize, 0u32);
+        for i in 0..nb {
+            if state.as_slice()[i] != 2 { continue; }
+            for e in start.as_slice()[i]..start.as_slice()[i + 1] {
+                let s = flat.as_slice()[e as usize] as usize;
+                let at = pcount.as_slice()[s] + pfill.as_slice()[s];
+                preds.as_mut_slice()[at as usize] = i as% u32;
+                let c = pfill.as_slice()[s];
+                pfill.as_mut_slice()[s] = c + 1;
+            }
+        }
+        let mut mark = col.filled(nb, NONE);
+        let mut work = vec.Vec::<u32>.new();
+        for li in 0..back_from.len() {
+            let id = li as% u32;
+            let header = back_to.as_slice()[li] as usize;
+            mark.as_mut_slice()[header] = id;
+            let hd = loop_depth.as_slice()[header];
+            loop_depth.as_mut_slice()[header] = hd +| 1;
+            work.clear();
+            work.push(back_from.as_slice()[li]);
+            loop {
+                let mut x: usize = 0;
+                match work.pop() {
+                    Option.Some(w) => { x = w as usize; }
+                    Option.None => { break; }
+                }
+                if mark.as_slice()[x] == id { continue; }
+                mark.as_mut_slice()[x] = id;
+                let xd = loop_depth.as_slice()[x];
+                loop_depth.as_mut_slice()[x] = xd +| 1;
+                for e in pcount.as_slice()[x]..pcount.as_slice()[x + 1] {
+                    work.push(preds.as_slice()[e as usize]);
+                }
+            }
+        }
+    }
+    // Definitions.
+    let mut def_block = col.filled(nv, NONE);
+    for b in 0..nb {
+        if state.as_slice()[b] != 2 { continue; }
+        let p0 = m.blk_val_lo.as_slice()[blo + b] as usize;
+        let pn = m.blk_param_n.as_slice()[blo + b] as usize;
+        for v in p0..p0 + pn {
+            if v < nv { def_block.as_mut_slice()[v] = b as% u32; }
+        }
+        let il = m.blk_ins_lo.as_slice()[blo + b] as usize;
+        let ih = il + m.blk_ins_n.as_slice()[blo + b] as usize;
+        for i in il..ih {
+            let r = m.ins_res.as_slice()[i];
+            if r != NONE && (r as usize) < nv { def_block.as_mut_slice()[r as usize] = b as% u32; }
+        }
+    }
+    // Uses.
+    let mut escapes = col.filled(nv, false);
+    let mut used = col.filled(nv, false);
+    for q in 0..rpo.len() {
+        let bi = rpo.as_slice()[q];
+        let b = blo + bi as usize;
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let ih = il + m.blk_ins_n.as_slice()[b] as usize;
+        for i in il..ih {
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            for o in ol..ol + on {
+                note(m, o, bi, def_block.as_slice(), escapes.as_mut_slice(), used.as_mut_slice());
+            }
+        }
+        let top = m.blk_topnd.as_slice()[b];
+        if top != NONE { note(m, top as usize, bi, def_block.as_slice(), escapes.as_mut_slice(), used.as_mut_slice()); }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        for t in tl..tl + tn {
+            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            let on = m.tgt_opnd_n.as_slice()[t] as usize;
+            for o in ol..ol + on {
+                note(m, o, bi, def_block.as_slice(), escapes.as_mut_slice(), used.as_mut_slice());
+            }
+        }
+    }
+    return Analysis.{ rpo: rpo, loop_depth: loop_depth, def_block: def_block, escapes: escapes, used: used };
+}

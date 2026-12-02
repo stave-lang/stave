@@ -1,0 +1,44 @@
+// The op families the op table sorts by: which terminal ids of the IR text grammar are panic
+// ops (and their kinds), casts, prefetches, vector casts, and vector or mask ops.
+import cg;
+import ir.generated.ir_text_terminals as tk;
+
+// What `panic_kind` answers for an op that is no `panic.*`.
+pub const NO_PANIC: u8 = 255;
+
+// The panic kind (`cg.PK_*`) of a `panic.*` op; `NO_PANIC` for any other op.
+pub fn panic_kind(op: u16) -> u8 {
+    if op == tk.IR_T_PANIC_DOT_BOUNDS { return cg.PK_BOUNDS; }
+    if op == tk.IR_T_PANIC_DOT_OVERFLOW { return cg.PK_OVERFLOW; }
+    if op == tk.IR_T_PANIC_DOT_DIV_BY_ZERO { return cg.PK_DIV_BY_ZERO; }
+    if op == tk.IR_T_PANIC_DOT_ASSERT { return cg.PK_ASSERT; }
+    if op == tk.IR_T_PANIC_DOT_OUT_OF_MEMORY { return cg.PK_OUT_OF_MEMORY; }
+    if op == tk.IR_T_PANIC_DOT_STACK_OVERFLOW { return cg.PK_STACK_OVERFLOW; }
+    if op == tk.IR_T_PANIC_DOT_UNWRAP { return cg.PK_UNWRAP; }
+    if op == tk.IR_T_PANIC_DOT_UNSUPPORTED_CPU { return cg.PK_UNSUPPORTED_CPU; }
+    if op == tk.IR_T_PANIC_DOT_DEADLOCK { return cg.PK_DEADLOCK; }
+    if op == tk.IR_T_PANIC_DOT_CONTRACT { return cg.PK_CONTRACT; }
+    return NO_PANIC;
+}
+
+// A scalar cast op.
+pub fn is_cast(op: u16) -> bool {
+    return op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_SAT || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_TRY;
+}
+
+// A `mem.prefetch_*` op.
+pub fn is_prefetch(op: u16) -> bool {
+    if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA { return true; }
+    return op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA;
+}
+
+// A vector cast op.
+pub fn is_vec_cast(op: u16) -> bool {
+    return op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND || op == tk.IR_T_VEC_DOT_CAST_DOT_TRY;
+}
+
+// A `vec.*` or `mask.*` op: the generated terminal ids are in spelling order, so each family is
+// one range of them.
+pub fn is_vec(op: u16) -> bool {
+    return (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR) || (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR);
+}
