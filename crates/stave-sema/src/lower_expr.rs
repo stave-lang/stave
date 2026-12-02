@@ -8,11 +8,11 @@ use stave_ir::{CastKind, Op, Operand, PanicKind};
 use stave_syntax::{NodeKind, Term};
 
 use crate::drops::Made;
-use crate::lower_fn::{Base, E, FnCx, Home, Place, Proj, Ty};
+use crate::lower_fn::{Base, E, Ends, FnCx, Home, Place, Proj, Ty};
 use crate::mono::{InstKey, Req, Resolved};
 use crate::resolve::{DeferKind, Res};
 use crate::sigs::TraitRef;
-use crate::traits::Adjust;
+use crate::traits::{Adjust, MethodRef};
 use crate::typeck::{Coercion, Taken, Target};
 use crate::types::{ConstArg, FloatBits, GArg, Interner, TypeId, TypeKind};
 
@@ -265,40 +265,28 @@ impl<'a> FnCx<'a> {
                 let r = self.convert_ptr(v, t, w);
                 E::V(self.borrowed(r, w), w)
             }
-            Coercion::ArrayToSlice(_) => {
+            Coercion::ArrayToSlice(taken) => {
                 let t = self.e_ty(&e);
                 let Some(v) = self.ref_operand(e) else { return E::Never };
                 let Some((inner, m, _)) = self.pointee(t) else { return E::V(v, t) };
                 let TypeKind::Array { elem, len } = self.kind(inner) else { return E::V(v, t) };
                 let n = len.value().unwrap_or(0);
-                let w = match want {
-                    Some(w) => w,
-                    None => {
-                        let s = self.tys.intern(TypeKind::Slice { elem, align: 0 });
-                        self.t_ref(m, s)
-                    }
-                };
+                let w = self.slice_coerce_target(want, elem, m, *taken);
                 let ep = self.t_ref(m, elem);
                 let z = self.int(0);
                 let p = self.op2(Op::ElemAddr, ep, v, z);
                 let n = self.int(n as i128);
                 let r = self.op2(Op::SliceMake, w, p, n);
-                E::V(self.reborrowed(r, c, want), w)
+                E::V(self.reborrowed(r, c, w), w)
             }
-            Coercion::Unalign(_) => {
+            Coercion::Unalign(taken) => {
                 let t = self.e_ty(&e);
                 let Some(v) = self.ref_operand(e) else { return E::Never };
                 let Some((inner, m, _)) = self.pointee(t) else { return E::V(v, t) };
                 let TypeKind::Slice { elem, .. } = self.kind(inner) else { return E::V(v, t) };
-                let w = match want {
-                    Some(w) => w,
-                    None => {
-                        let s = self.tys.intern(TypeKind::Slice { elem, align: 0 });
-                        self.t_ref(m, s)
-                    }
-                };
+                let w = self.slice_coerce_target(want, elem, m, *taken);
                 let r = self.convert_ptr(v, t, w);
-                E::V(self.reborrowed(r, c, want), w)
+                E::V(self.reborrowed(r, c, w), w)
             }
             Coercion::StringToStr(_) => {
                 let t = self.e_ty(&e);
@@ -306,7 +294,7 @@ impl<'a> FnCx<'a> {
                 let s = self.string_ty();
                 let want_ref = self.t_ref(false, s);
                 let v = self.convert_ptr(v, t, want_ref);
-                let v = self.reborrowed(v, c, Some(want_ref));
+                let v = self.reborrowed(v, c, want_ref);
                 self.as_str(v)
             }
             Coercion::FmtToStr => {
@@ -602,14 +590,23 @@ impl<'a> FnCx<'a> {
         c
     }
 
+    fn slice_coerce_target(&mut self, want: Option<Ty>, elem: Ty, m: bool, taken: Taken) -> Ty {
+        match want {
+            Some(w) => w,
+            None => {
+                let s = self.tys.intern(TypeKind::Slice { elem, align: 0 });
+                self.t_ref(m && taken != Taken::Shared, s)
+            }
+        }
+    }
+
     /// The reference `r` a coercion that changes the pointee type made, as a borrow of its own
     /// where the type checker says the coercion reborrows the reference it is given
-    /// ([`Coercion::reborrow`], M6). Without a wanted type the mutability of `r`'s type is the
-    /// source's, not the reborrow's: `r` keeps the source's tag.
-    fn reborrowed(&mut self, r: Operand, c: &Coercion, want: Option<Ty>) -> Operand {
-        match (c.reborrow(), want) {
-            (Some(_), Some(w)) => self.borrowed(r, w),
-            _ => r,
+    /// ([`Coercion::reborrow`], M6).
+    fn reborrowed(&mut self, r: Operand, c: &Coercion, w: Ty) -> Operand {
+        match c.reborrow() {
+            Some(_) => self.borrowed(r, w),
+            None => r,
         }
     }
 
@@ -1773,6 +1770,16 @@ impl<'a> FnCx<'a> {
 
     // ---------- calls ----------
 
+    /// If `p` is the whole place of an existing statement temporary of the current statement,
+    /// returns its owner index so a caller holding operands across `?` can keep it live until
+    /// `release` instead of creating a second temporary under the same `Made` key.
+    fn stmt_temp_owner(&self, p: &Place) -> Option<usize> {
+        let l = p.root?;
+        let t = self.locals.get(l)?.temp?;
+        let stmt = self.f.open.last().copied().unwrap_or(crate::temps::NONE);
+        (p.proj.is_empty() && t.stmt == stmt && matches!(t.ends, Ends::Stmt(_))).then_some(l)
+    }
+
     /// The value and type of operand `n`, one of a list evaluated left to right. When a later
     /// operand (`rest`) may leave the fn by `?`, the value is held as a temporary, which that
     /// exit drops; the caller releases `held` once the list is consumed.
@@ -1785,8 +1792,22 @@ impl<'a> FnCx<'a> {
     ) -> Option<(Operand, Ty)> {
         let e = self.expr(n, want);
         let t = self.e_ty(&e);
+        let will_hold = self.try_in(rest);
+        if will_hold && matches!(self.coercion_of(n), Some(Coercion::FmtToStr)) {
+            // `Coercion::FmtToStr` already made the `String` temporary under `n`'s key; the
+            // resulting `&str` needs no drop of its own.
+            return Some((self.operand_of(e)?, t));
+        }
+        if will_hold
+            && let E::P(ref p) = e
+            && let Some(l) = self.stmt_temp_owner(p)
+        {
+            let v = self.peek(p)?;
+            held.push(l);
+            return Some((v, t));
+        }
         let v = self.operand_of(e)?;
-        if self.try_in(rest) {
+        if will_hold {
             self.hold(v, t, held, crate::drops::value_key(&self.icx, n));
         }
         Some((v, t))
@@ -1888,18 +1909,7 @@ impl<'a> FnCx<'a> {
                     }
                     Some(Resolved::BuiltinOp(name)) => {
                         let Some(vs) = self.args(args, &[st, st]) else { return E::Never };
-                        let Some((o, trap)) = trait_op(name) else { return self.fail_at(Some(ctok), "op") };
-                        let r = if vs.len() == 1 {
-                            return self.builtin_unop(ctok, o, vs[0], st);
-                        } else if trap {
-                            match self.trapping(ctok, o, Some(st), &vs) {
-                                Some(r) => r,
-                                None => return E::Never,
-                            }
-                        } else {
-                            self.opn(o, st, &vs)
-                        };
-                        E::V(r, st)
+                        self.builtin_trait_op(ctok, name, st, &vs)
                     }
                     None => self.fail_at(Some(ctok), "no impl for a trait method call"),
                 }
@@ -2046,11 +2056,27 @@ impl<'a> FnCx<'a> {
         E::V(self.opn(op, ty, &ops), ty)
     }
 
-    /// The receiver after typeck's adjustment; `rk`: its value in the drop schedule.
-    fn receiver(&mut self, recv: E, adj: Adjust, want: Option<Ty>, rk: Made) -> Option<Operand> {
+    fn builtin_trait_op(&mut self, tok: u32, name: &str, ty: Ty, vs: &[Operand]) -> E {
+        let Some((o, trap)) = trait_op(name) else { return self.fail_at(Some(tok), "op") };
+        if vs.len() == 1 {
+            return self.builtin_unop(tok, o, vs[0], ty);
+        }
+        let r = if trap { self.trapping(tok, o, Some(ty), vs) } else { Some(self.opn(o, ty, vs)) };
+        match r {
+            Some(r) => E::V(r, ty),
+            None => E::Never,
+        }
+    }
+
+    fn receiver_place(&mut self, recv: E, adj: Adjust, rk: Made) -> Option<Place> {
         let p = self.place_of(recv)?;
         let p = if adj.autoref.is_some() { self.own_temp(p, rk) } else { p };
-        let p = self.derefs(p, adj.derefs)?;
+        self.derefs(p, adj.derefs)
+    }
+
+    /// The receiver after typeck's adjustment; `rk`: its value in the drop schedule.
+    fn receiver(&mut self, recv: E, adj: Adjust, want: Option<Ty>, rk: Made) -> Option<Operand> {
+        let p = self.receiver_place(recv, adj, rk)?;
         match adj.autoref {
             Some(m) => {
                 let w = match want {
@@ -2077,16 +2103,25 @@ impl<'a> FnCx<'a> {
                 Some(Resolved::Inst(k)) => {
                     let Some((ps, _)) = self.inst_sig(&k) else { return self.fail_at(Some(seg), "callee") };
                     let by_value = adjust.autoref.is_none();
-                    let Some(rv) = self.receiver(recv, adjust, ps.first().copied(), rk) else {
-                        return E::Never;
-                    };
+                    let hold_recv = by_value && self.try_in(args);
                     let mut held = Vec::new();
-                    if by_value
-                        && self.try_in(args)
-                        && let Some(&t) = ps.first()
+                    let rv = if hold_recv
+                        && adjust.derefs == 0
+                        && let E::P(ref p) = recv
+                        && let Some(l) = self.stmt_temp_owner(p)
                     {
-                        self.hold(rv, t, &mut held, rk);
-                    }
+                        let Some(rv) = self.peek(p) else { return E::Never };
+                        held.push(l);
+                        rv
+                    } else {
+                        let Some(rv) = self.receiver(recv, adjust, ps.first().copied(), rk) else {
+                            return E::Never;
+                        };
+                        if hold_recv && let Some(&t) = ps.first() {
+                            self.hold(rv, t, &mut held, rk);
+                        }
+                        rv
+                    };
                     let Some(mut vs) = self.args_after(args, ps.get(1..).unwrap_or(&[]), held) else {
                         return E::Never;
                     };
@@ -2094,26 +2129,20 @@ impl<'a> FnCx<'a> {
                     self.call_inst(k, &vs, seg)
                 }
                 Some(Resolved::BuiltinOp(name)) => {
+                    let ty = match method {
+                        MethodRef::Bound { self_ty, .. } => self.sub(self_ty),
+                        _ => return self.fail_at(Some(seg), "builtin op without self type"),
+                    };
                     let Some(rv) = self.receiver(recv, adjust, None, rk) else { return E::Never };
-                    let ty = self.nty(n);
                     let Some(mut vs) = self.args(args, &[ty]) else { return E::Never };
                     vs.insert(0, rv);
-                    let Some((o, trap)) = trait_op(name) else { return self.fail_at(Some(seg), "op") };
-                    if vs.len() == 1 {
-                        return self.builtin_unop(seg, o, vs[0], ty);
-                    }
-                    let r =
-                        if trap { self.trapping(seg, o, Some(ty), &vs) } else { Some(self.opn(o, ty, &vs)) };
-                    match r {
-                        Some(r) => E::V(r, ty),
-                        None => E::Never,
-                    }
+                    self.builtin_trait_op(seg, name, ty, &vs)
                 }
                 None => self.fail_at(Some(seg), "unresolved method"),
             },
             Some(Target::Builtin { name, adjust, ret, consts, .. }) => {
                 let rt = self.sub(ret);
-                self.builtin_method(n, recv, name, adjust, args, seg, (rt, &consts))
+                self.builtin_method(n, recv, name, adjust, args, seg, (rt, &consts), rk)
             }
             _ => self.fail_at(Some(seg), "method call without a target"),
         }
@@ -2129,9 +2158,9 @@ impl<'a> FnCx<'a> {
         args: &[u32],
         seg: u32,
         (rt, consts): (Ty, &[u64]),
+        rk: Made,
     ) -> E {
-        let Some(p) = self.place_of(recv) else { return E::Never };
-        let Some(p) = self.derefs(p, adj.derefs) else { return E::Never };
+        let Some(p) = self.receiver_place(recv, adj, rk) else { return E::Never };
         if self.is_simd(p.ty) {
             return self.vec_method(rt, p, name, args, seg, consts);
         }
@@ -2259,6 +2288,7 @@ impl<'a> FnCx<'a> {
                 let Some(b) = self.val(bn, Some(rt)) else { return E::Never };
                 self.release(&held);
                 if self.is_unit(rt) {
+                    self.no_temp(Made::tok(seg));
                     return E::Unit;
                 }
                 let r = self.opn(Op::Select, rt, &[c, a, b]);
@@ -2647,4 +2677,451 @@ impl crate::consteval::CEnv for TyHost<'_, '_> {
     }
     // The checker lowered the same type first and stopped on the same internal error.
     fn internal(&mut self, _msg: String) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use rustc_hash::FxHashMap;
+    use stave_ir::interp::{Config as IConfig, Interp, Outcome, Val};
+    use stave_ir::{BufferHost, Module, Op, SyscallAbi, TypeKey};
+    use stave_syntax::{NodeKind, Term};
+
+    use crate::drops::{Head, Made, Owner, Point, Row, Runs, Schedule, Schedules, value_key};
+    use crate::ids::DeclId;
+    use crate::itemcx::{Brackets, ItemCx};
+    use crate::temps::StmtEnds;
+    use crate::{Config, Fs, Mode, Program, Typeck};
+
+    fn load_checked(src: &str) -> (Program, Typeck) {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut m = BTreeMap::new();
+        m.insert(PathBuf::from("/m/stave.toml"), b"name = \"m\"\nkind = \"bin\"\n".to_vec());
+        m.insert(PathBuf::from("/m/src/main.stv"), src.as_bytes().to_vec());
+        for e in std::fs::read_dir(repo.join("std")).unwrap() {
+            let e = e.unwrap().path();
+            if e.extension().is_some_and(|x| x == "stv") {
+                m.insert(PathBuf::from("/std").join(e.file_name().unwrap()), std::fs::read(&e).unwrap());
+            }
+        }
+        for sub in ["", "x86_64", "aarch64"] {
+            for e in std::fs::read_dir(repo.join("runtime").join(sub)).unwrap() {
+                let e = e.unwrap().path();
+                if e.is_file() {
+                    let rel = if sub.is_empty() {
+                        PathBuf::from(e.file_name().unwrap())
+                    } else {
+                        Path::new(sub).join(e.file_name().unwrap())
+                    };
+                    m.insert(PathBuf::from("/runtime").join(rel), std::fs::read(&e).unwrap());
+                }
+            }
+        }
+        let mut c = Config::new("/m").with_shipped("/std", "/runtime");
+        c.fs = Fs::Mem(m);
+        c.target = stave_target::Triple::parse("x86_64-linux").ok();
+        let p = Program::load(&c);
+        let tc = crate::check(&p);
+        let errs: Vec<_> = tc
+            .all_diagnostics(&p)
+            .into_iter()
+            .filter(|d| d.severity() != stave_diag::Severity::Warning)
+            .collect();
+        assert!(
+            errs.is_empty(),
+            "diagnostics:\n{}",
+            stave_diag::emit_human(&errs, &p.source_map).unwrap_or_default()
+        );
+        (p, tc)
+    }
+
+    fn lower_prog(
+        src: &str,
+        mode: Mode,
+        borrows: bool,
+        drops: Option<&Schedules>,
+    ) -> (Program, Typeck, Module) {
+        let (p, tc) = load_checked(src);
+        let (res, _) = crate::lower_mapped(&p, &tc, mode, borrows, drops);
+        let (m, _) = res.unwrap_or_else(|es| {
+            let msgs: Vec<_> = es.iter().map(ToString::to_string).collect();
+            panic!("lowering failed:\n{}", msgs.join("\n"));
+        });
+        if !borrows {
+            stave_ir::verify_module(&m).unwrap_or_else(|es| {
+                let msgs: Vec<_> = es.iter().map(ToString::to_string).collect();
+                panic!("IR verification failed:\n{}", msgs.join("\n"));
+            });
+        }
+        (p, tc, m)
+    }
+
+    fn run_entry(m: &mut Module, path: &str) -> (i32, String, String) {
+        let stub = crate::lower::interp_main_stub(m, path).expect("entry stub");
+        let entry = m.find_func("runtime.start.entry").expect("runtime.start.entry");
+        let mut host = BufferHost::new(SyscallAbi::X86_64);
+        host.values.insert(stave_ir::intrinsics::Kind::MainAddr, stave_ir::fn_word(stub));
+        host.values.insert(stave_ir::intrinsics::Kind::SignalHandlerAddr, 0);
+        let cfg = IConfig { max_steps: 20_000_000, max_depth: 2000, ..IConfig::default() };
+        let m_ref: &Module = m;
+        let mut it = Interp::new(m_ref, host, cfg).expect("interp");
+        let st_bytes_len = crate::lower::site_table_bytes(m_ref, 0).len().max(8) as u64;
+        let st = it.mem.alloc(st_bytes_len, 8).expect("site table");
+        let st_bytes = crate::lower::site_table_bytes(m_ref, st);
+        it.mem.write(st, &st_bytes).expect("site table write");
+        let pc = it.mem.alloc(8, 8).expect("pc table");
+        it.host.values.insert(stave_ir::intrinsics::Kind::SiteTable, st);
+        it.host.values.insert(stave_ir::intrinsics::Kind::PcTable, pc);
+        let sp = it.process_stack(&[b"prog"], &[]).expect("stack");
+        let out = it.run(entry, vec![Val::S(sp)]).expect("run");
+        let code = match out {
+            Outcome::Exit(c) => c,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        let h = it.into_host();
+        (
+            code,
+            String::from_utf8_lossy(&h.stdout).into_owned(),
+            String::from_utf8_lossy(&h.stderr).into_owned(),
+        )
+    }
+
+    fn decl_by_path(p: &Program, path: &str) -> DeclId {
+        (0..p.decls.len())
+            .map(|i| DeclId(i as u32))
+            .find(|&d| p.decl_path(d) == path)
+            .unwrap_or_else(|| panic!("missing decl {path}"))
+    }
+
+    #[test]
+    fn fstring_before_try_lowers_and_runs_without_duplicate_temp_or_leak() {
+        let src = r#"
+import std.string;
+
+struct Boxed {
+    s: string.String,
+    n: usize,
+}
+
+trait TakeWith {
+    fn take_with(self, extra: usize) -> usize;
+}
+
+impl TakeWith for string.String {
+    fn take_with(self, extra: usize) -> usize {
+        return self.as_str().len() + extra;
+    }
+}
+
+fn may(ok: bool, v: usize) -> Result<usize, i32> {
+    if !ok {
+        return Result.Err(7);
+    }
+    return Result.Ok(v);
+}
+
+fn may_str(ok: bool) -> Result<string.String, i32> {
+    if !ok {
+        return Result.Err(9);
+    }
+    return Result.Ok(f"right");
+}
+
+fn take_string(s: string.String, n: usize) -> usize {
+    return s.as_str().len() + n;
+}
+
+fn take_str(s: &str, n: usize) -> usize {
+    return s.len() + n;
+}
+
+fn via_tuple(ok: bool) -> Result<usize, i32> {
+    let k: usize = 1;
+    let p = (f"ab{k}", may(ok, 10)?);
+    return Result.Ok(p.0.as_str().len() + p.1);
+}
+
+fn via_array(ok: bool) -> Result<usize, i32> {
+    let a = [f"cd", if ok then f"efg" else may_str(ok)?];
+    return Result.Ok(a[0].as_str().len() + a[1].as_str().len());
+}
+
+fn via_call_owned(ok: bool) -> Result<usize, i32> {
+    let k: usize = 2;
+    return Result.Ok(take_string(f"owned{k}", may(ok, 3)?));
+}
+
+fn via_call_fmt_to_str(ok: bool) -> Result<usize, i32> {
+    let k: usize = 2;
+    return Result.Ok(take_str(f"borrowed{k}", may(ok, 4)?));
+}
+
+fn via_struct(ok: bool) -> Result<usize, i32> {
+    let b = Boxed.{ s: f"box", n: may(ok, 5)? };
+    return Result.Ok(b.s.as_str().len() + b.n);
+}
+
+fn via_select(pick_first: bool, ok: bool) -> Result<usize, i32> {
+    let s = pick_first.select(f"left", may_str(ok)?);
+    return Result.Ok(s.as_str().len());
+}
+
+fn via_method(ok: bool) -> Result<usize, i32> {
+    return Result.Ok(f"recv".take_with(may(ok, 6)?));
+}
+
+fn via_paren_method(ok: bool) -> Result<usize, i32> {
+    return Result.Ok((f"paren").take_with(may(ok, 7)?));
+}
+
+fn is_err(r: Result<usize, i32>, want: i32) -> bool {
+    return match r {
+        Result.Err(e) => e == want,
+        Result.Ok(_) => false,
+    };
+}
+
+fn main() -> i32 {
+    let ok = via_tuple(true).unwrap() == 13
+        && via_array(true).unwrap() == 5
+        && via_call_owned(true).unwrap() == 9
+        && via_call_fmt_to_str(true).unwrap() == 13
+        && via_struct(true).unwrap() == 8
+        && via_select(true, true).unwrap() == 4
+        && via_select(false, true).unwrap() == 5
+        && via_method(true).unwrap() == 10
+        && via_paren_method(true).unwrap() == 12;
+    let err_ok = is_err(via_tuple(false), 7)
+        && is_err(via_array(false), 9)
+        && is_err(via_call_owned(false), 7)
+        && is_err(via_call_fmt_to_str(false), 7)
+        && is_err(via_struct(false), 7)
+        && is_err(via_select(true, false), 9)
+        && is_err(via_method(false), 7)
+        && is_err(via_paren_method(false), 7);
+    if ok && err_ok {
+        return 0;
+    }
+    return 1;
+}
+"#;
+        let (_, _, mut m) = lower_prog(src, Mode::Debug, false, None);
+        for name in [
+            "main.via_tuple",
+            "main.via_array",
+            "main.via_call_owned",
+            "main.via_call_fmt_to_str",
+            "main.via_struct",
+            "main.via_select",
+            "main.via_method",
+            "main.via_paren_method",
+        ] {
+            let fid = m.find_func(name).unwrap_or_else(|| panic!("missing {name}"));
+            let f = m.func(fid).unwrap();
+            let b = f.body.as_ref().unwrap();
+            let has_drop = b.insts.op.iter().enumerate().any(|(i, op)| {
+                *op == Op::Call
+                    && matches!(b.args(i as u32).first().copied(), Some(stave_ir::Operand::Func(d))
+                        if m.func(d).is_some_and(|df| df.path == "drop_glue" || df.path.ends_with(".drop")))
+            });
+            assert!(has_drop, "{name} must drop its f-string temporary on early `?` exit");
+        }
+        let (code, _, stderr) = run_entry(&mut m, "main.main");
+        assert_eq!(code, 0, "stderr: {stderr}");
+    }
+
+    #[test]
+    fn rvalue_array_len_owns_temp_and_satisfies_drop_schedule() {
+        let src = r#"
+import std.atomic;
+
+static DROPS: atomic.U64 = atomic.U64.new(0);
+
+struct Guard { n: usize }
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1);
+    }
+}
+
+fn arr_len<T>(x: T) -> usize {
+    let n = [x].len();
+    return n;
+}
+
+fn main() -> i32 {
+    let a = [Guard.{ n: 3 }].len();
+    let b = arr_len::<Guard>(Guard.{ n: 4 });
+    let c = arr_len::<u32>(9);
+    if a == 1 && b == 1 && c == 1 && DROPS.load() == 2 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+        let (p, tc) = load_checked(src);
+        let decl = decl_by_path(&p, "main.arr_len");
+        let tb = tc.body(decl).expect("arr_len body");
+        let it = p.item(tb.item).expect("item");
+        let file = p.file(it.file).expect("file");
+        let info = &file.parsed.items[it.index as usize];
+        let br = Brackets::new(&file.parsed.tokens, info.start, info.end);
+        let icx = ItemCx::new(&p, tb.item, &br).expect("icx");
+        let arr_node = (tb.lo..=tb.node)
+            .find(|&n| icx.kind(n) == Some(NodeKind::Primary) && icx.is(icx.a(n), Term::LBracket))
+            .expect("array node");
+        let ends = StmtEnds::new(&icx, tb.node, tb.lo, None);
+        let stmt = ends.of(arr_node);
+        let owner = Owner::Temp(stmt, value_key(&icx, arr_node));
+        let mut sched = Schedule::default();
+        sched.add(Row { point: Point::End, owner, head: Head::Array });
+        sched.require(Point::End, owner);
+        sched.set_runs(Point::End, owner, Runs::Flag, owner);
+        sched.seal();
+        let mut schedules: Schedules = FxHashMap::default();
+        schedules.insert(decl, sched);
+
+        let (_, _, mut m) = lower_prog(src, Mode::Debug, false, Some(&schedules));
+        let (code, _, stderr) = run_entry(&mut m, "main.main");
+        assert_eq!(code, 0, "stderr: {stderr}");
+    }
+
+    #[test]
+    fn builtin_op_method_step_uses_receiver_self_ty() {
+        let src = r#"
+trait Tag {
+    fn tag(self) -> u64;
+}
+
+impl Tag for i32 {
+    fn tag(self) -> u64 {
+        return (self as% u64) + 100;
+    }
+}
+
+fn add_then_tag<T: Add + Tag + Copy>(a: T, b: T) -> u64 {
+    return a.add(b).tag();
+}
+
+fn add_chain<T: Add + Tag + Copy>(a: T, b: T, c: T) -> u64 {
+    return a.add(b).add(c).tag();
+}
+
+fn main() -> i32 {
+    let t = add_then_tag::<i32>(10, 20);
+    let c = add_chain::<i32>(1, 2, 3);
+    if t == 130 && c == 106 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+        let (_, _, mut m) = lower_prog(src, Mode::Debug, false, None);
+        let (code, _, stderr) = run_entry(&mut m, "main.main");
+        assert_eq!(code, 0, "stderr: {stderr}");
+    }
+
+    #[test]
+    fn bool_select_at_unit_decides_its_temp_for_schedule() {
+        let src = r#"
+struct Dummy { v: i32 }
+
+fn pick<T>(c: bool, a: T, b: T) -> T {
+    return c.select(a, b);
+}
+
+fn main() -> i32 {
+    let u = pick::<()>(true, (), ());
+    let d = pick::<Dummy>(false, Dummy.{ v: 1 }, Dummy.{ v: 2 });
+    let _ = u;
+    if d.v == 2 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+        let (p, tc) = load_checked(src);
+        let decl = decl_by_path(&p, "main.pick");
+        let tb = tc.body(decl).expect("pick body");
+        let it = p.item(tb.item).expect("item");
+        let file = p.file(it.file).expect("file");
+        let info = &file.parsed.items[it.index as usize];
+        let br = Brackets::new(&file.parsed.tokens, info.start, info.end);
+        let icx = ItemCx::new(&p, tb.item, &br).expect("icx");
+        let select_node = (tb.lo..=tb.node)
+            .find(|&n| {
+                icx.kind(n) == Some(NodeKind::Postfix)
+                    && (icx.a(n)..=icx.end_tok(n)).any(|t| icx.tok_str(t) == "select")
+            })
+            .expect("select node");
+        let seg = (icx.a(select_node)..=icx.end_tok(select_node))
+            .find(|&t| icx.tok_str(t) == "select")
+            .expect("select token");
+        let ends = StmtEnds::new(&icx, tb.node, tb.lo, None);
+        let stmt = ends.of(select_node);
+        let owner = Owner::Temp(stmt, Made::tok(seg));
+        let mut sched = Schedule::default();
+        sched.add(Row { point: Point::End, owner, head: Head::Any });
+        sched.require(Point::End, owner);
+        sched.set_runs(Point::End, owner, Runs::Flag, owner);
+        sched.seal();
+        let mut schedules: Schedules = FxHashMap::default();
+        schedules.insert(decl, sched);
+
+        let (_, _, _) = lower_prog(src, Mode::Debug, false, Some(&schedules));
+        let (_, _, mut m) = lower_prog(src, Mode::Debug, false, None);
+        let (code, _, stderr) = run_entry(&mut m, "main.main");
+        assert_eq!(code, 0, "stderr: {stderr}");
+    }
+
+    #[test]
+    fn shared_slice_coercion_marks_borrow_shared_for_paren_and_wild_lets() {
+        let src = r#"
+fn array_forms(a: &mut [u32; 4]) -> u32 {
+    let (s1): &[u32] = a;
+    let _: &[u32] = a;
+    return s1[0];
+}
+
+fn unalign_forms(al: &mut [u32 align 16]) -> u32 {
+    let (s2): &[u32] = al;
+    let _: &[u32] = al;
+    return s2[0];
+}
+
+fn main() -> i32 {
+    let mut arr: [u32; 4] = [3, 4, 5, 6];
+    let r = array_forms(&mut arr);
+    if r == 3 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+        let (_, _, m_borrows) = lower_prog(src, Mode::Debug, true, None);
+        for fname in ["main.array_forms", "main.unalign_forms"] {
+            let fid = m_borrows.find_func(fname).unwrap_or_else(|| panic!("missing {fname}"));
+            let body = m_borrows.func(fid).unwrap().body.as_ref().unwrap();
+            assert!(!body.borrows.is_empty(), "{fname}: expected borrow marks for shared coercions");
+            for bm in &body.borrows {
+                assert!(
+                    !bm.mutable,
+                    "{fname} coerced `&mut` to `&[u32]`, must emit shared borrow mark: {bm:?}"
+                );
+                let ty = body.values[bm.value.index()].ty;
+                assert!(
+                    !matches!(m_borrows.types.key(ty), Some(TypeKey::Ref { mutable: true, .. })),
+                    "{fname}: expected immutable slice ref type, got {:?}",
+                    m_borrows.types.key(ty)
+                );
+            }
+        }
+
+        let (_, _, mut m) = lower_prog(src, Mode::Debug, false, None);
+        let (code, _, stderr) = run_entry(&mut m, "main.main");
+        assert_eq!(code, 0, "stderr: {stderr}");
+    }
 }

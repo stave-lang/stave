@@ -558,6 +558,9 @@ impl Ck<'_> {
         }
         if ok {
             self.domain = Some(Box::new(Domain { params, filters }));
+            if let Some(c) = self.contracts.as_deref_mut() {
+                c.check_requires = false;
+            }
         }
     }
 

@@ -768,6 +768,14 @@ impl cg.Cg {
         return Result.Ok(());
     }
 
+    // Binds entry mask parameter `p` to `k` and unlocks `k` at once so later mask parameters can
+    // evict earlier ones to their homes instead of exhausting `k1..k7`.
+    fn bind_entry_k(&mut self, p: u32, k: u8) -> Result<(), cg.Fault> {
+        self.bind(p, cg.R.K(k))?;
+        self.klock = self.klock & ~regs.kbit(k);
+        return Result.Ok(());
+    }
+
     // Defines entry param p from where the ABI passed it. `entry_base`: `rax` holds the entry
     // frame address of a realigned frame; returns that state.
     fn entry_param(&mut self, p: u32, loc: abi.Loc, entry_base: bool) -> Result<bool, cg.Fault> {
@@ -785,7 +793,7 @@ impl cg.Cg {
                                 // a mask passed as its bits
                                 let k = self.alloc_k()?;
                                 self.kmov_kg(k, g)?;
-                                self.bind(p, cg.R.K(k))?;
+                                self.bind_entry_k(p, k)?;
                             }
                             _ => { self.bind(p, cg.R.G(g))?; }
                         }
@@ -814,7 +822,7 @@ impl cg.Cg {
                     abi.VCls.K.{ n, w } => {
                         let k = self.alloc_k()?;
                         self.kmask_from_vec(k, x, n, w)?;
-                        self.bind(p, cg.R.K(k))?;
+                        self.bind_entry_k(p, k)?;
                     }
                     _ => { return Result.Err(cg.bad("internal: a non-vector param in a vector register")); }
                 }
@@ -838,7 +846,7 @@ impl cg.Cg {
                             }
                             let k = self.alloc_k()?;
                             self.kmask_load(k, src, n, w)?;
-                            self.bind(p, cg.R.K(k))?;
+                            self.bind_entry_k(p, k)?;
                             return Result.Ok(based);
                         }
                     }

@@ -1205,9 +1205,23 @@ impl<'a> FnCx<'a> {
         self.borrowed(p, rt)
     }
 
-    /// The type of a binding pattern (a single name), for the coercion site of its initializer.
-    fn binding_ty(&self, pat: u32) -> Option<Ty> {
+    /// The type of a binding pattern (a single name, through parentheses), for the coercion site
+    /// of its initializer.
+    fn binding_ty(&self, mut pat: u32) -> Option<Ty> {
         let icx = self.icx;
+        for _ in 0..1000 {
+            let a = icx.a(pat);
+            if !icx.is(a, Term::LParen) {
+                break;
+            }
+            let close = icx.close(a);
+            let kids = icx.kids_vec(pat);
+            if kids.len() == 1 && !icx.is(close - 1, Term::Comma) {
+                pat = kids[0];
+                continue;
+            }
+            return None;
+        }
         let a = icx.a(pat);
         let single = icx.is(a, Term::KwMut)
             || (icx.is(a, Term::Ident)
@@ -1223,8 +1237,9 @@ impl<'a> FnCx<'a> {
     fn let_stmt(&mut self, kids: &[u32]) {
         let icx = self.icx;
         let Some(&pat) = kids.first() else { return };
+        let ty_node = kids.iter().copied().find(|&c| icx.kind(c) == Some(NodeKind::Type));
         let Some(init) = kids.iter().copied().find(|&c| icx.is_expr(c)) else { return };
-        let want = self.binding_ty(pat);
+        let want = self.binding_ty(pat).or_else(|| ty_node.map(|tn| self.lower_type(tn)));
         // a name bound to a local in a slot: an array repeat initializer fills that slot
         self.f.fill_into = self
             .by_node
@@ -3020,4 +3035,216 @@ fn lit_int(icx: crate::itemcx::ItemCx<'_>, l: u32) -> Option<i128> {
         return Some(0);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use rustc_hash::FxHashMap;
+    use stave_ir::interp::{Config as IConfig, Interp, Outcome, Val};
+    use stave_ir::{BufferHost, Module, Op, SyscallAbi, TypeKey};
+    use stave_syntax::{NodeKind, Term};
+
+    use crate::drops::{Head, Owner, Point, Row, Runs, Schedule, Schedules};
+    use crate::ids::DeclId;
+    use crate::itemcx::{Brackets, ItemCx};
+    use crate::temps::{StmtEnds, conjuncts};
+    use crate::{Config, Fs, Mode, Program};
+
+    fn load_test_prog(src: &str) -> (Program, crate::Typeck) {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut m = BTreeMap::new();
+        m.insert(PathBuf::from("/m/stave.toml"), b"name = \"m\"\nkind = \"bin\"\n".to_vec());
+        m.insert(PathBuf::from("/m/src/main.stv"), src.as_bytes().to_vec());
+        for e in std::fs::read_dir(repo.join("std")).unwrap() {
+            let e = e.unwrap().path();
+            if e.extension().is_some_and(|x| x == "stv") {
+                m.insert(PathBuf::from("/std").join(e.file_name().unwrap()), std::fs::read(&e).unwrap());
+            }
+        }
+        for sub in ["", "x86_64", "aarch64"] {
+            for e in std::fs::read_dir(repo.join("runtime").join(sub)).unwrap() {
+                let e = e.unwrap().path();
+                if e.is_file() {
+                    let rel = if sub.is_empty() {
+                        PathBuf::from(e.file_name().unwrap())
+                    } else {
+                        Path::new(sub).join(e.file_name().unwrap())
+                    };
+                    m.insert(PathBuf::from("/runtime").join(rel), std::fs::read(&e).unwrap());
+                }
+            }
+        }
+        let mut c = Config::new("/m").with_shipped("/std", "/runtime");
+        c.fs = Fs::Mem(m);
+        c.target = stave_target::Triple::parse("x86_64-linux").ok();
+        let p = Program::load(&c);
+        let tc = crate::check(&p);
+        let errs: Vec<_> = tc
+            .all_diagnostics(&p)
+            .into_iter()
+            .filter(|d| d.severity() != stave_diag::Severity::Warning)
+            .collect();
+        assert!(
+            errs.is_empty(),
+            "diagnostics:\n{}",
+            stave_diag::emit_human(&errs, &p.source_map).unwrap_or_default()
+        );
+        (p, tc)
+    }
+
+    fn run_fn_as_main(m: &mut Module, path: &str) -> (i32, String) {
+        let stub = crate::lower::interp_main_stub(m, path).expect("stub");
+        let entry = m.find_func("runtime.start.entry").expect("runtime.start.entry");
+        let mut host = BufferHost::new(SyscallAbi::X86_64);
+        host.values.insert(stave_ir::intrinsics::Kind::MainAddr, stave_ir::fn_word(stub));
+        host.values.insert(stave_ir::intrinsics::Kind::SignalHandlerAddr, 0);
+        let cfg = IConfig { max_steps: 20_000_000, max_depth: 2000, ..IConfig::default() };
+        let m_ref: &Module = m;
+        let mut it = Interp::new(m_ref, host, cfg).expect("interp");
+        let st_bytes_len = crate::lower::site_table_bytes(m_ref, 0).len().max(8) as u64;
+        let st = it.mem.alloc(st_bytes_len, 8).expect("site table");
+        let st_bytes = crate::lower::site_table_bytes(m_ref, st);
+        it.mem.write(st, &st_bytes).expect("site table write");
+        let pc = it.mem.alloc(8, 8).expect("pc table");
+        it.host.values.insert(stave_ir::intrinsics::Kind::SiteTable, st);
+        it.host.values.insert(stave_ir::intrinsics::Kind::PcTable, pc);
+        let sp = it.process_stack(&[b"prog"], &[]).expect("stack");
+        let out = it.run(entry, vec![Val::S(sp)]).expect("run");
+        let code = match out {
+            Outcome::Exit(c) => c,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        let h = it.into_host();
+        (code, String::from_utf8_lossy(&h.stderr).into_owned())
+    }
+
+    #[test]
+    fn parameterless_test_fn_checks_requires_and_decides_clause_temp_drops() {
+        let src = r#"
+struct Tok { n: i32 }
+
+impl Drop for Tok {
+    fn drop(&mut self) {}
+}
+
+fn make_tok(v: i32) -> Tok {
+    return Tok.{ n: v };
+}
+
+test fn pass_req() requires(make_tok(7).n == 7) {}
+
+test fn fail_req() requires(make_tok(0).n == 7) {}
+
+fn main() -> i32 {
+    return 0;
+}
+"#;
+        let (p, tc) = load_test_prog(src);
+        let tok_decl = (0..p.decls.len())
+            .map(|i| DeclId(i as u32))
+            .find(|&d| p.decl_path(d) == "main.Tok")
+            .expect("Tok decl");
+        let mut schedules: Schedules = FxHashMap::default();
+        for name in ["main.pass_req", "main.fail_req"] {
+            let decl =
+                (0..p.decls.len()).map(|i| DeclId(i as u32)).find(|&d| p.decl_path(d) == name).unwrap();
+            let tb = tc.body(decl).expect("body");
+            let it = p.item(tb.item).expect("item");
+            let file = p.file(it.file).expect("file");
+            let info = &file.parsed.items[it.index as usize];
+            let br = Brackets::new(&file.parsed.tokens, info.start, info.end);
+            let icx = ItemCx::new(&p, tb.item, &br).expect("icx");
+            let c = tb.contracts.as_deref().expect("contracts");
+            assert!(c.check_requires);
+            let conj = conjuncts(&icx, c.requires[0].expr)[0];
+            let expr_node = (tb.lo..=conj)
+                .find(|&n| {
+                    icx.kind(n) == Some(NodeKind::Postfix)
+                        && icx.is(icx.a(n), Term::Ident)
+                        && icx.tok_str(icx.a(n)) == "make_tok"
+                })
+                .expect("make_tok call");
+            let from = icx.a(expr_node);
+            let close = icx.close(from + 1);
+            let ends = StmtEnds::new(&icx, tb.node, tb.lo, Some(c));
+            let stmt = ends.of(expr_node);
+            assert_eq!(stmt, conj);
+            let owner = Owner::Temp(stmt, crate::drops::Made { from, to: close });
+            let mut sched = Schedule::default();
+            sched.add(Row { point: Point::End, owner, head: Head::Adt(tok_decl) });
+            sched.require(Point::End, owner);
+            sched.set_runs(Point::End, owner, Runs::Flag, owner);
+            sched.seal();
+            schedules.insert(decl, sched);
+        }
+
+        let (res, _) = crate::lower_mapped(&p, &tc, Mode::Test, false, Some(&schedules));
+        let (mut m, _) = res.unwrap_or_else(|es| {
+            panic!("lowering failed:\n{}", es.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"));
+        });
+        stave_ir::verify_module(&m).expect("IR verifies");
+
+        let drop_id = m.find_func("main.Tok.drop").expect("Tok.drop");
+        let req_fail = m.find_func("runtime.panic.requires_failed").expect("requires_failed");
+        let fail_id = m.find_func("main.fail_req").expect("fail_req");
+        let fail_body = m.func(fail_id).unwrap().body.as_ref().unwrap();
+        let has_call = |target| {
+            fail_body.insts.op.iter().enumerate().any(|(i, op)| {
+                *op == Op::Call
+                    && matches!(fail_body.args(i as u32).first().copied(), Some(stave_ir::Operand::Func(d)) if d == target)
+            })
+        };
+        assert!(has_call(drop_id), "fail_req must drop its requires() temporary");
+        assert!(has_call(req_fail), "fail_req must call requires_failed");
+
+        let (pass_code, pass_err) = run_fn_as_main(&mut m.clone(), "main.pass_req");
+        assert_eq!(pass_code, 0, "pass_req stderr: {pass_err}");
+        let (fail_code, fail_err) = run_fn_as_main(&mut m, "main.fail_req");
+        assert_eq!(fail_code, 101, "fail_req should fail contract, stderr: {fail_err}");
+        assert!(fail_err.contains("Contract"), "expected Contract panic: {fail_err}");
+    }
+
+    #[test]
+    fn let_stmt_uses_paren_and_explicit_type_want() {
+        let src = r#"
+fn coerce_array(a: &mut [u32; 3]) -> u32 {
+    let (s1): &[u32] = a;
+    let _: &[u32] = a;
+    return s1[0];
+}
+
+fn coerce_unalign(al: &mut [u32 align 16]) -> u32 {
+    let (s2): &[u32] = al;
+    let _: &[u32] = al;
+    return s2[0];
+}
+
+fn main() -> i32 {
+    let mut x: [u32; 3] = [1, 2, 3];
+    if coerce_array(&mut x) == 1 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+        let (p, tc) = load_test_prog(src);
+        let m = crate::lower(&p, &tc, Mode::Debug).expect("lowers");
+        for fname in ["main.coerce_array", "main.coerce_unalign"] {
+            let fid = m.find_func(fname).unwrap_or_else(|| panic!("missing {fname}"));
+            let body = m.func(fid).unwrap().body.as_ref().unwrap();
+            let mut_slice = body.insts.op.iter().enumerate().any(|(i, op)| {
+                (*op == Op::SliceMake || *op == Op::Cast(stave_ir::CastKind::Exact))
+                    && body.insts.result[i].is_some_and(|v| {
+                        matches!(
+                            m.types.key(body.values[v.index()].ty),
+                            Some(TypeKey::Ref { mutable: true, .. })
+                        )
+                    })
+            });
+            assert!(!mut_slice, "{fname}: slice coercions in let statements must produce shared refs");
+        }
+    }
 }

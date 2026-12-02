@@ -1039,3 +1039,30 @@ b0(%0: t169, %1: t171, %2: t173, %3: t36, %4: t27, %5: t18):
   %10 = make t175 %6 %7 %8 %9
   ret %10
 }
+fn @17 kmode.eight_mask_vec_params(t11, t60, t60, t60, t60, t60, t60, t60, t60) -> t60 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t11, %1: t60, %2: t60, %3: t60, %4: t60, %5: t60, %6: t60, %7: t60, %8: t60):
+  cbr %0 b1(%1, %2) b1(%3, %4)
+b1(%9: t60, %10: t60):
+  %11 = mask.xor t60 %9 %10
+  %12 = mask.xor t60 %11 %5
+  %13 = mask.xor t60 %12 %6
+  %14 = mask.xor t60 %13 %7
+  %15 = mask.xor t60 %14 %8
+  ret %15
+}
+fn @18 kmode.ten_mask_params(t64, t64, t64, t64, t64, t64, t60, t60, t60, t60, t60, t60) -> t64 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t64, %1: t64, %2: t64, %3: t64, %4: t64, %5: t64, %6: t60, %7: t60, %8: t60, %9: t60, %10: t60, %11: t60):
+  %12 = mask.xor t64 %0 %1
+  %13 = mask.xor t64 %12 %2
+  %14 = mask.xor t64 %13 %3
+  %15 = mask.xor t64 %14 %4
+  %16 = mask.xor t64 %15 %5
+  %17 = mask.xor t60 %6 %7
+  %18 = mask.xor t60 %17 %8
+  %19 = mask.xor t60 %18 %9
+  %20 = mask.xor t60 %19 %10
+  %21 = mask.xor t60 %20 %11
+  %22 = mask.rewiden t64 %21
+  %23 = mask.xor t64 %16 %22
+  ret %23
+}

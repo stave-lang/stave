@@ -31,9 +31,10 @@
 //! checks below run, so the rules above need not catch what it catches: an `old(e)` value whose
 //! borrow the body breaks, an `ensures` over a `&mut` param the body moved.
 //!
-//! **Checks** (lowering): the `requires` clauses at entry in order (on a `test fn` they never
-//! panic: with parameters they filter its inputs, [`crate::testgen`]; without, they are not
-//! evaluated), then the `old(e)` snapshots, then the `ensures` clauses in order at each return;
+//! **Checks** (lowering): the `requires` clauses at entry in order (on a `test fn` with
+//! parameters they filter its inputs without panicking, [`crate::testgen`]; on a parameterless
+//! `test fn` they run at entry and panic on failure), then the `old(e)` snapshots, then the
+//! `ensures` clauses in order at each return;
 //! each operand of a clause's top-level `&&` is its own check. A false one calls
 //! `runtime.panic.requires_failed` (located at the caller's user site, which every call that can
 //! reach a `requires` stores first) or `runtime.panic.ensures_failed` (at the return). The removal
@@ -75,7 +76,8 @@ pub struct Contracts {
     pub olds: Vec<(u32, u32)>,
     /// The binding node of `result` (the first `Ensures` node; `u32::MAX` without one).
     pub result: u32,
-    /// The `requires` clauses run at entry: not on a `test fn`.
+    /// Whether the `requires` clauses run as contract checks at entry (`false` when lowered as
+    /// input filters of a `test fn` with a domain).
     pub check_requires: bool,
 }
 
@@ -144,11 +146,7 @@ impl Ck<'_> {
             let d = mk("E0211", Some("trait-impl"), &[], icx.tok_span(icx.a(first)), &[]);
             self.report(d);
         }
-        let mut c = Contracts {
-            result: u32::MAX,
-            check_requires: !decl.is_some_and(|d| d.flags.has(DeclFlags::TEST)),
-            ..Contracts::default()
-        };
+        let mut c = Contracts { result: u32::MAX, check_requires: true, ..Contracts::default() };
         let (diverges, reachable) = (self.diverges, self.reachable);
         for &(k, ensures) in &clauses {
             let Some(e) = icx.first_child(k) else { continue };
@@ -734,4 +732,77 @@ pub fn shared_statics(prog: &Program, tc: &Typeck) -> Vec<Diagnostic> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use crate::ids::DeclId;
+    use crate::{Config, Fs, Program};
+
+    #[test]
+    fn parameterless_test_fn_keeps_checked_requires_while_parameterized_clears_it() {
+        let src = r#"
+fn pred(v: i32) -> bool {
+    return v > 0;
+}
+
+test fn no_params() requires(pred(1)) {}
+
+test fn with_params(x: i32) requires(x > 0 && pred(x)) {}
+
+fn main() -> i32 {
+    return 0;
+}
+"#;
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut m = BTreeMap::new();
+        m.insert(PathBuf::from("/m/stave.toml"), b"name = \"m\"\nkind = \"bin\"\n".to_vec());
+        m.insert(PathBuf::from("/m/src/main.stv"), src.as_bytes().to_vec());
+        for e in std::fs::read_dir(repo.join("std")).unwrap() {
+            let e = e.unwrap().path();
+            if e.extension().is_some_and(|x| x == "stv") {
+                m.insert(PathBuf::from("/std").join(e.file_name().unwrap()), std::fs::read(&e).unwrap());
+            }
+        }
+        for sub in ["", "x86_64", "aarch64"] {
+            for e in std::fs::read_dir(repo.join("runtime").join(sub)).unwrap() {
+                let e = e.unwrap().path();
+                if e.is_file() {
+                    let rel = if sub.is_empty() {
+                        PathBuf::from(e.file_name().unwrap())
+                    } else {
+                        Path::new(sub).join(e.file_name().unwrap())
+                    };
+                    m.insert(PathBuf::from("/runtime").join(rel), std::fs::read(&e).unwrap());
+                }
+            }
+        }
+        let mut c = Config::new("/m").with_shipped("/std", "/runtime");
+        c.fs = Fs::Mem(m);
+        c.target = stave_target::Triple::parse("x86_64-linux").ok();
+        let p = Program::load(&c);
+        let tc = crate::check(&p);
+        assert!(tc.diagnostics.is_empty(), "{:?}", tc.diagnostics);
+
+        let body_of = |path: &str| {
+            let d =
+                (0..p.decls.len()).map(|i| DeclId(i as u32)).find(|&d| p.decl_path(d) == path).expect("decl");
+            tc.body(d).expect("body")
+        };
+
+        let no_params = body_of("main.no_params");
+        assert!(no_params.test_domain.is_none());
+        let npc = no_params.contracts.as_deref().expect("contracts");
+        assert!(npc.check_requires);
+        assert_eq!(npc.checked_requires().len(), 1);
+
+        let with_params = body_of("main.with_params");
+        assert!(with_params.test_domain.is_some());
+        let wpc = with_params.contracts.as_deref().expect("contracts");
+        assert!(!wpc.check_requires);
+        assert!(wpc.checked_requires().is_empty());
+    }
 }

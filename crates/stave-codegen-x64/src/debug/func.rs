@@ -1350,6 +1350,14 @@ impl<'a, 'm> Cg<'a, 'm> {
         Ok(())
     }
 
+    /// Binds an entry mask parameter and immediately unlocks `k` so later mask parameters can
+    /// evict earlier ones to their homes instead of exhausting `k1..k7`.
+    fn bind_entry_k(&mut self, p: Value, k: KReg) -> Res<()> {
+        self.bind(p, R::K(k))?;
+        self.klock &= !kbit(k);
+        Ok(())
+    }
+
     pub fn bind_g(&mut self, v: Value, g: Gpr) -> Res<()> {
         self.bind(v, R::G(g))
     }
@@ -2734,7 +2742,7 @@ impl<'a, 'm> Cg<'a, 'm> {
                     // a mask passed as its bits
                     let k = self.alloc_k()?;
                     self.a.kmov_kg(KSize::Q, k, *g);
-                    self.bind(p, R::K(k))?;
+                    self.bind_entry_k(p, k)?;
                 }
                 Loc::Reg(Piece::G(g)) => self.bind(p, R::G(*g))?,
                 Loc::Reg(Piece::X(x)) => self.bind(p, R::X(*x))?,
@@ -2748,7 +2756,7 @@ impl<'a, 'm> Cg<'a, 'm> {
                         VCls::K { n, w } => {
                             let k = self.alloc_k()?;
                             self.kmask_from_vec(k, *x, n, w)?;
-                            self.bind(p, R::K(k))?;
+                            self.bind_entry_k(p, k)?;
                             continue;
                         }
                         _ => return Err(bad("internal: a non-vector param in a vector register")),
@@ -2781,7 +2789,7 @@ impl<'a, 'm> Cg<'a, 'm> {
                     };
                     let k = self.alloc_k()?;
                     self.kmask_load(k, src, n, w)?;
-                    self.bind(p, R::K(k))?;
+                    self.bind_entry_k(p, k)?;
                 }
                 // A realigned frame is at no fixed distance from the stack arguments: they are
                 // copied into homes (`rax` carries nothing at entry).
@@ -3629,5 +3637,129 @@ impl<'a, 'm> Cg<'a, 'm> {
             r
         }));
         Ok((FuncCode { code, relocs, lines }, stack))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stave_ir::Module;
+    use stave_ir::layout::Layouts;
+    use stave_obj::SymbolId;
+
+    use super::*;
+
+    fn test_ctx(m: &Module, baseline: stave_target::FeatureSet, release: bool) -> Ctx<'_> {
+        let layouts = Layouts::compute(&m.types);
+        let cls = crate::debug::classify(m, &layouts);
+        let s = SymbolId(0);
+        Ctx {
+            m,
+            layouts,
+            cls,
+            func_sym: vec![Some(s); m.funcs.len()],
+            str_sym: vec![s; m.strings.len()],
+            trap_sym: s,
+            main_sym: None,
+            signal_sym: None,
+            thread_sym: None,
+            site_table_sym: s,
+            pc_table_sym: s,
+            stack_table_sym: s,
+            reserve_sym: Some(s),
+            reserve_slots: Vec::new(),
+            lines: Vec::new(),
+            fn_sites: vec![Site::NONE; m.funcs.len()],
+            static_sym: Vec::new(),
+            release,
+            baseline,
+            fma_sym: None,
+            ctab: [None; crate::debug::simd::compress::NTAB],
+        }
+    }
+
+    fn compile_ir_modes(ir: &str) {
+        let loaded = stave_ir::text::read(ir.as_bytes()).expect("test IR parses");
+        let m = &loaded.module;
+        stave_ir::verify_module(m).expect("test IR verifies");
+        for fid in (0..m.funcs.len() as u32).map(FuncId) {
+            for rel in [false, true] {
+                let cx = test_ctx(m, loaded.header.target.baseline(), rel);
+                let res = compile_with(&cx, fid, rel);
+                assert!(res.is_ok(), "compile_with(fid={}, release={rel}) failed: {:?}", fid.0, res.err());
+            }
+        }
+    }
+
+    #[test]
+    fn kmode_entry_handles_eight_and_ten_mask_params_in_debug_and_release() {
+        let ir = "\
+stave.ir 4 \"x86_64-linux-v2\" debug checked
+type t0 bool
+type t1 mask 32 8
+type t2 mask 64 8
+fn @0 kmask.four_vec(t0, t1, t1, t1, t1) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t0, %1: t1, %2: t1, %3: t1, %4: t1):
+  cbr %0 b1(%1, %2) b1(%3, %4)
+b1(%5: t1, %6: t1):
+  %7 = mask.xor t1 %5 %6
+  %8 = mask.xor t1 %7 %1
+  ret %8
+}
+fn @1 kmask.eight_vec(t0, t1, t1, t1, t1, t1, t1, t1, t1) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t0, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1, %8: t1):
+  cbr %0 b1(%1, %2) b1(%3, %4)
+b1(%9: t1, %10: t1):
+  %11 = mask.xor t1 %9 %10
+  %12 = mask.xor t1 %11 %5
+  %13 = mask.xor t1 %12 %6
+  %14 = mask.xor t1 %13 %7
+  %15 = mask.xor t1 %14 %8
+  ret %15
+}
+fn @2 kmask.ten_vec_with_stack(t0, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t0, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1, %8: t1, %9: t1, %10: t1):
+  cbr %0 b1(%1, %9) b1(%2, %10)
+b1(%11: t1, %12: t1):
+  %13 = mask.xor t1 %11 %12
+  %14 = mask.xor t1 %13 %3
+  %15 = mask.xor t1 %14 %4
+  %16 = mask.xor t1 %15 %5
+  %17 = mask.xor t1 %16 %6
+  %18 = mask.xor t1 %17 %7
+  %19 = mask.xor t1 %18 %8
+  ret %19
+}
+fn @3 kmask.ten_reg_mixed(t2, t2, t2, t2, t2, t2, t1, t1, t1, t1) -> t2 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t2, %1: t2, %2: t2, %3: t2, %4: t2, %5: t2, %6: t1, %7: t1, %8: t1, %9: t1):
+  %10 = mask.xor t2 %0 %1
+  %11 = mask.xor t2 %10 %2
+  %12 = mask.xor t2 %11 %3
+  %13 = mask.xor t2 %12 %4
+  %14 = mask.xor t2 %13 %5
+  %15 = mask.xor t1 %6 %7
+  %16 = mask.xor t1 %15 %8
+  %17 = mask.xor t1 %16 %9
+  %18 = mask.rewiden t2 %17
+  %19 = mask.xor t2 %14 %18
+  ret %19
+}
+";
+        compile_ir_modes(ir);
+
+        // Exceeding 7 simultaneously live masks inside one `make` instruction still fails cleanly.
+        let bad_ir = "\
+stave.ir 4 \"x86_64-linux-v2\" debug checked
+type t0 mask 32 16
+type t1 tuple t0 t0 t0 t0 t0 t0 t0 t0
+fn @0 kbad.too_many(t0, t0, t0, t0, t0, t0, t0, t0) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0):
+  %8 = make t1 %0 %1 %2 %3 %4 %5 %6 %7
+  ret %8
+}
+";
+        let loaded = stave_ir::text::read(bad_ir.as_bytes()).expect("bad IR parses");
+        let cx = test_ctx(&loaded.module, loaded.header.target.baseline(), false);
+        let err = compile_with(&cx, FuncId(0), false).unwrap_err();
+        assert!(matches!(err, Error::Malformed { what, .. } if what == OUT_OF_K));
     }
 }
