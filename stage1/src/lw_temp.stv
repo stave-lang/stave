@@ -67,6 +67,19 @@ impl lw.Lower {
             if l < self.f.slot.len() { self.f.slot.as_mut_slice()[l] = lw.NO; }
             if l < self.f.vals.len() { self.f.vals.as_mut_slice()[l] = lw.NO; }
         }
+        let n_own = self.owners();
+        let n_holds = self.f.holds.len();
+        let mut keep: usize = 0;
+        for i in 0..n_holds {
+            let l = self.f.holds.as_slice()[i];
+            if (l as usize) < n_own {
+                self.f.holds.as_mut_slice()[keep] = l;
+                keep = keep + 1;
+            }
+        }
+        if keep < n_holds {
+            self.f.holds.truncate(keep);
+        }
     }
 
     // The flag slots of the locals closure body `owner` (NONE: the fn itself) owns, in
@@ -172,7 +185,9 @@ impl lw.Lower {
     }
 
     // Operand v, already evaluated, becomes a temporary on `self.f.holds` until
-    // `release`: a `?` in a later operand drops it.
+    // `release`: a `?` in a later operand drops it. Callers aborting early on
+    // `E_NEVER` must truncate `self.f.holds` back to `mark` rather than calling
+    // `release`.
     pub fn hold(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32) {
         if t != NONE && self.needs_drop(x, t) {
             if !self.going() { return; }
@@ -184,7 +199,8 @@ impl lw.Lower {
         }
     }
 
-    // The operands held above mark (a length of `self.f.holds`) were consumed.
+    // The operands held above mark (a length of `self.f.holds`) were consumed. Callers
+    // aborting early on `E_NEVER` must truncate `self.f.holds` back to `mark` instead.
     pub fn release(&mut self, x: &lw.In, mark: usize) {
         if mark >= self.f.holds.len() { return; }
         for i in mark..self.f.holds.len() {
