@@ -610,14 +610,7 @@ fn run_stages(root: &Path, lib: &Library, opts: &Options) -> Output {
     // A body the borrow checker could not model is not known to be sound: the run fails (check
     // and build alike) instead of accepting it without its E05xx diagnostics.
     // An internal error of the checker stops the run whatever else it reported.
-    let mut failure = if let Some(m) = tc.internal.first() {
-        Some(Failure::Internal { stage: Stage::Typeck, message: m.clone() })
-    } else if has_errors {
-        None
-    } else {
-        silent_error(&tc, |d| program.decl_path(d))
-            .or_else(|| unchecked_failure(&bc, |d| program.decl_path(d)))
-    };
+    let mut failure = initial_failure(&tc, &bc, has_errors, |d| program.decl_path(d));
 
     // ---- effects: deny clauses against the effect sets of the call graph.
     let mut effect_sets = None;
@@ -682,36 +675,17 @@ fn run_stages(root: &Path, lib: &Library, opts: &Options) -> Output {
     }
 
     // ---- mono + lower + verify + removal of the bounds checks with a checked witness.
-    let t0 = Instant::now();
-    let drops = out.borrowck.as_ref().map(|b| &b.schedules);
-    let lowered =
-        build::lower_keeping(&out.program, &tc, opts.mode(), opts.borrow_marks, drops, opts.keep_lowered);
-    let funcs = lowered.as_ref().map_or(0, |l| l.module.funcs.iter().filter(|f| f.body.is_some()).count());
-    out.timings.push(timing(Stage::Lower, ms(t0.elapsed()), funcs as u64));
-    out.typeck = Some(tc);
-    let (module, nodes_of_func) = match lowered {
-        Ok(l) => {
-            out.removed_checks = l.removed;
-            out.lowered = l.lowered;
-            (l.module, l.nodes_of_func)
-        }
-        Err(f) => {
-            out.failure = Some(f);
-            return out;
-        }
+    let Some((module, nodes_of_func)) = lower_with(
+        &mut out,
+        tc,
+        opts,
+        |program, tc, drops| {
+            build::lower_keeping(program, tc, opts.mode(), opts.borrow_marks, drops, opts.keep_lowered)
+        },
+        |program, tc, drops| build::lower(program, tc, opts.mode(), true, drops),
+    ) else {
+        return out;
     };
-    if opts.tracked
-        && !opts.borrow_marks
-        && let Some(tc) = &out.typeck
-    {
-        match build::lower(&out.program, tc, opts.mode(), true, drops) {
-            Ok(l) => out.tracked = Some(l.module),
-            Err(f) => {
-                out.failure = Some(f);
-                return out;
-            }
-        }
-    }
     if opts.goal == Goal::Build {
         // ---- codegen + link.
         let triple = opts.target.or_else(Triple::host);
@@ -743,6 +717,78 @@ fn run_stages(root: &Path, lib: &Library, opts: &Options) -> Output {
     out
 }
 
+fn initial_failure(
+    tc: &stave_sema::Typeck,
+    bc: &stave_borrow::Borrowck,
+    has_errors: bool,
+    path: impl Fn(stave_sema::DeclId) -> String,
+) -> Option<Failure> {
+    if let Some(m) = tc.internal.first() {
+        Some(Failure::Internal { stage: Stage::Typeck, message: m.clone() })
+    } else if let Some(f) = borrowck_internal(bc, &path) {
+        Some(f)
+    } else if has_errors {
+        None
+    } else {
+        silent_error(tc, &path).or_else(|| unchecked_failure(bc, &path))
+    }
+}
+
+fn set_failure(slot: &mut Option<Failure>, next: Failure) {
+    // Keep an earlier internal error (e.g. from borrowck under `unchecked_borrows`) over any
+    // later failure so an ICE is never masked as Unsupported or a later stage error.
+    if !matches!(slot, Some(Failure::Internal { .. })) {
+        *slot = Some(next);
+    }
+}
+
+fn lower_with(
+    out: &mut Output,
+    tc: stave_sema::Typeck,
+    opts: &Options,
+    lower_primary: impl FnOnce(
+        &Program,
+        &stave_sema::Typeck,
+        Option<&stave_sema::drops::Schedules>,
+    ) -> Result<build::Lowered, Failure>,
+    lower_tracked: impl FnOnce(
+        &Program,
+        &stave_sema::Typeck,
+        Option<&stave_sema::drops::Schedules>,
+    ) -> Result<build::Lowered, Failure>,
+) -> Option<(stave_ir::Module, Vec<Vec<u32>>)> {
+    let t0 = Instant::now();
+    let drops = out.borrowck.as_ref().map(|b| &b.schedules);
+    let lowered = lower_primary(&out.program, &tc, drops);
+    let funcs = lowered.as_ref().map_or(0, |l| l.module.funcs.iter().filter(|f| f.body.is_some()).count());
+    out.timings.push(timing(Stage::Lower, ms(t0.elapsed()), funcs as u64));
+    out.typeck = Some(tc);
+    let (module, nodes_of_func) = match lowered {
+        Ok(l) => {
+            out.removed_checks = l.removed;
+            out.lowered = l.lowered;
+            (l.module, l.nodes_of_func)
+        }
+        Err(f) => {
+            set_failure(&mut out.failure, f);
+            return None;
+        }
+    };
+    if opts.tracked
+        && !opts.borrow_marks
+        && let Some(tc) = &out.typeck
+    {
+        match lower_tracked(&out.program, tc, drops) {
+            Ok(l) => out.tracked = Some(l.module),
+            Err(f) => {
+                set_failure(&mut out.failure, f);
+                return None;
+            }
+        }
+    }
+    Some((module, nodes_of_func))
+}
+
 /// The failure for the first body borrowck could not check (its decl path from `path`), if any.
 /// A body the checker gave an error type while no error diagnostic was reported: the checker
 /// lost an error, so the program is not known to be well typed (exit 3, check and build alike).
@@ -754,15 +800,23 @@ fn silent_error(tc: &stave_sema::Typeck, path: impl Fn(stave_sema::DeclId) -> St
     })
 }
 
+fn borrowck_internal(
+    bc: &stave_borrow::Borrowck,
+    path: impl Fn(stave_sema::DeclId) -> String,
+) -> Option<Failure> {
+    let &(d, why) = bc.internal.first()?;
+    Some(Failure::Internal {
+        stage: Stage::Borrowck,
+        message: format!("the borrow checker failed on `{}` ({why})", path(d)),
+    })
+}
+
 fn unchecked_failure(
     bc: &stave_borrow::Borrowck,
     path: impl Fn(stave_sema::DeclId) -> String,
 ) -> Option<Failure> {
-    if let Some(&(d, why)) = bc.internal.first() {
-        return Some(Failure::Internal {
-            stage: Stage::Borrowck,
-            message: format!("the borrow checker failed on `{}` ({why})", path(d)),
-        });
+    if let Some(f) = borrowck_internal(bc, &path) {
+        return Some(f);
     }
     let (d, why) = bc.unchecked()?;
     Some(Failure::Unsupported {
@@ -830,6 +884,81 @@ mod tests {
             f.to_string(),
             "borrowck failed: the borrow checker failed on `pkg.f8` (a capture held by `&` is mutated)"
         );
+    }
+
+    #[test]
+    fn borrowck_internal_survives_has_errors() {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/dumps/valid_small/input");
+        let lib = Library::in_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let out = run(&root, &lib, &Options::new(Goal::Check).threads(Some(1))).unwrap();
+        let tc = out.typeck.as_ref().unwrap();
+
+        let mut bc = stave_borrow::Borrowck::default();
+        bc.internal.push((stave_sema::DeclId(3), "synthetic borrowck disagreement"));
+        let f = initial_failure(tc, &bc, true, |d| format!("pkg.f{}", d.0));
+        assert_eq!(
+            f,
+            Some(Failure::Internal {
+                stage: Stage::Borrowck,
+                message: "the borrow checker failed on `pkg.f3` (synthetic borrowck disagreement)"
+                    .to_string(),
+            })
+        );
+
+        bc.internal.clear();
+        bc.unsupported.push((stave_sema::DeclId(4), "nested body"));
+        assert_eq!(initial_failure(tc, &bc, true, |d| format!("pkg.f{}", d.0)), None);
+        assert!(matches!(
+            initial_failure(tc, &bc, false, |d| format!("pkg.f{}", d.0)),
+            Some(Failure::Unsupported { stage: Stage::Borrowck, .. })
+        ));
+    }
+
+    #[test]
+    fn unchecked_borrows_preserves_internal_across_lowering() {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/dumps/valid_small/input");
+        let lib = Library::in_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let mut out = run(&root, &lib, &Options::new(Goal::Check).threads(Some(1))).unwrap();
+        let tc = out.typeck.take().unwrap();
+        let ice = Failure::Internal { stage: Stage::Borrowck, message: "borrowck ice".to_string() };
+        out.failure = Some(ice.clone());
+        let mut opts = Options::new(Goal::Check).threads(Some(1));
+        opts.unchecked_borrows = true;
+        let res = lower_with(
+            &mut out,
+            tc,
+            &opts,
+            |_, _, _| Err(Failure::Unsupported { stage: Stage::Lower, message: "vec".to_string() }),
+            |_, _, _| unreachable!(),
+        );
+        assert!(res.is_none());
+        assert_eq!(out.failure, Some(ice));
+
+        let mut out2 = run(&root, &lib, &Options::new(Goal::Check).threads(Some(1))).unwrap();
+        let tc2 = out2.typeck.take().unwrap();
+        let ice2 = Failure::Internal { stage: Stage::Borrowck, message: "borrowck ice 2".to_string() };
+        out2.failure = Some(ice2.clone());
+        let mut opts2 = Options::new(Goal::Check).threads(Some(1));
+        opts2.unchecked_borrows = true;
+        opts2.tracked = true;
+        let res2 = lower_with(
+            &mut out2,
+            tc2,
+            &opts2,
+            |p, tc, d| build::lower_keeping(p, tc, opts2.mode(), false, d, false),
+            |_, _, _| {
+                Err(Failure::Unsupported { stage: Stage::Lower, message: "tracked unsupported".to_string() })
+            },
+        );
+        assert!(res2.is_none());
+        assert_eq!(out2.failure, Some(ice2));
+
+        let mut f = Some(Failure::Unsupported { stage: Stage::Borrowck, message: "u".to_string() });
+        let ice3 = Failure::Internal { stage: Stage::Lower, message: "l".to_string() };
+        set_failure(&mut f, ice3.clone());
+        assert_eq!(f, Some(ice3));
     }
 
     #[test]

@@ -592,6 +592,53 @@ pub fn render_timings(timings: &[StageTiming], total_ms: f64, format: DiagFormat
     s
 }
 
+fn exit_rank(code: i32) -> u8 {
+    match code {
+        EXIT_ICE => 3,
+        EXIT_USER => 2,
+        EXIT_USAGE => 1,
+        _ => 0,
+    }
+}
+
+fn combine_exit(current: i32, next: i32) -> i32 {
+    if exit_rank(next) > exit_rank(current) { next } else { current }
+}
+
+fn harness_failure(f: Failure, err: &mut dyn Write) -> i32 {
+    match f {
+        Failure::Internal { .. } => internal_error(&format!("test fns: {f}"), err),
+        Failure::Unsupported { .. } | Failure::NoMain | Failure::Target(_) | Failure::NoHostTarget => {
+            let _ = writeln!(err, "stave: test fns: {f}");
+            EXIT_USAGE
+        }
+    }
+}
+
+fn handle_harness(
+    res: Result<harness::TestFnReport, HarnessError>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    match res {
+        Ok(r) => {
+            let _ = out.write_all(r.render().as_bytes());
+            if r.failed() == 0 { EXIT_OK } else { EXIT_USER }
+        }
+        // The conformance run reported the diagnostics already.
+        Err(HarnessError::Diagnostics) => EXIT_USER,
+        Err(HarnessError::Failure(f)) => harness_failure(f, err),
+        Err(HarnessError::Io(e)) => {
+            let _ = writeln!(err, "stave: test fns: {e}");
+            EXIT_USER
+        }
+        Err(HarnessError::Selection(e)) => {
+            let _ = writeln!(err, "stave: {e}");
+            EXIT_USAGE
+        }
+    }
+}
+
 /// `stave test [DIR]`: the conformance runner over DIR (default `.`) with the stage0 compiler.
 fn test(
     a: &Args,
@@ -600,11 +647,31 @@ fn test(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let root = pkg_path(a);
     let lib = match library(err) {
         Ok(l) => l,
         Err(code) => return code,
     };
+    test_with(a, threads, selection, lib, out, err, |root, lib, opts, sel| {
+        let pool = pipeline::thread_pool(threads).map_err(|e| e.to_string())?;
+        Ok(harness::run(&pool, root, lib, opts, sel))
+    })
+}
+
+fn test_with(
+    a: &Args,
+    threads: Option<usize>,
+    selection: &Selection,
+    lib: Library,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    run_harness: impl FnOnce(
+        &Path,
+        &Library,
+        &Options,
+        harness::Selection<'_>,
+    ) -> Result<Result<harness::TestFnReport, HarnessError>, String>,
+) -> i32 {
+    let root = pkg_path(a);
     let start = Instant::now();
     let mut compiler = match stage0::Stage0::new(threads, lib.clone()) {
         Ok(c) => c,
@@ -635,17 +702,9 @@ fn test(
         }
     };
     let _ = out.write_all(report.render().as_bytes());
-    let mut ok = report.is_success();
-    let mut usage = false;
+    let mut code = if report.is_success() { EXIT_OK } else { EXIT_USER };
     // A package: its `test fn`s too.
     if root.join("stave.toml").is_file() {
-        let pool = match pipeline::thread_pool(threads) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = writeln!(err, "stave: {e}");
-                return EXIT_USAGE;
-            }
-        };
         let mut opts = Options::new(Goal::Check).threads(threads);
         opts.target = Some(a.target.triple);
         opts.release = a.release;
@@ -656,41 +715,24 @@ fn test(
             input: a.input,
             timeout,
         };
-        match harness::run(&pool, &root, &lib, &opts, sel) {
-            Ok(r) => {
-                let _ = out.write_all(r.render().as_bytes());
-                ok &= r.failed() == 0;
-            }
-            // The conformance run reported the diagnostics already.
-            Err(HarnessError::Diagnostics) => ok = false,
-            Err(HarnessError::Failure(f)) => {
-                let _ = writeln!(err, "stave: test fns: {f}");
-                ok = false;
-            }
-            Err(HarnessError::Io(e)) => {
-                let _ = writeln!(err, "stave: test fns: {e}");
-                ok = false;
-            }
-            Err(HarnessError::Selection(e)) => {
+        let res = match run_harness(&root, &lib, &opts, sel) {
+            Ok(r) => r,
+            Err(e) => {
                 let _ = writeln!(err, "stave: {e}");
-                usage = true;
+                return EXIT_USAGE;
             }
-        }
+        };
+        let next = handle_harness(res, out, err);
+        code = combine_exit(code, next);
     } else if let Some(i) = a.input {
         let _ =
             writeln!(err, "stave: --input {i}: {} is not a package, so it has no test fn", display(&root));
-        usage = true;
+        code = combine_exit(code, EXIT_USAGE);
     }
     note_fallback(&mut false, err);
     let ms = start.elapsed().as_millis() as u64;
     let _ = writeln!(err, "{}", select::summary_line(selection, ms));
-    if usage {
-        EXIT_USAGE
-    } else if ok {
-        EXIT_OK
-    } else {
-        EXIT_USER
-    }
+    code
 }
 
 fn display(p: &Path) -> String {
@@ -1098,6 +1140,68 @@ mod tests {
         assert!(err_s.contains("dump `ir`: the run stopped before its stage"), "{err_s}");
         assert!(d4.join("tokens.txt").is_file());
         assert!(!d4.join("ir.txt").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_exit_precedence_with_harness_failures() {
+        let tmp = std::env::temp_dir().join(format!("stave_test_prec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let pass_pkg = tmp.join("pass");
+        std::fs::create_dir_all(pass_pkg.join("src")).unwrap();
+        std::fs::write(pass_pkg.join("stave.toml"), "name = \"pass\"\nkind = \"bin\"\n").unwrap();
+        std::fs::write(pass_pkg.join("src/main.stv"), "fn main() -> i32 {\n    return 0;\n}\n").unwrap();
+
+        let fail_pkg = tmp.join("fail");
+        std::fs::create_dir_all(fail_pkg.join("src")).unwrap();
+        std::fs::write(fail_pkg.join("stave.toml"), "name = \"fail\"\nkind = \"bin\"\n").unwrap();
+        std::fs::write(fail_pkg.join("src/main.stv"), "//~ EXIT 1\nfn main() -> i32 {\n    return 0;\n}\n")
+            .unwrap();
+
+        let lib = Library::in_dir(&repo());
+        let sel = Selection::Stage0Forced;
+
+        let run_case = |pkg: &Path, err_to_return: Failure| {
+            let a = parse_args(&["test", &pkg.display().to_string()]);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = test_with(&a, Some(1), &sel, lib.clone(), &mut out, &mut err, |_, _, _, _| {
+                Ok(Err(HarnessError::Failure(err_to_return)))
+            });
+            (code, String::from_utf8(err).unwrap())
+        };
+
+        // Failure::Internal exits 3 regardless of whether conformance passed or failed.
+        let (code, err_s) = run_case(
+            &pass_pkg,
+            Failure::Internal { stage: pipeline::Stage::Lower, message: "synthetic ice".to_string() },
+        );
+        assert_eq!(code, EXIT_ICE, "{err_s}");
+        assert!(err_s.contains("internal compiler error: test fns: lower failed: synthetic ice"), "{err_s}");
+
+        let (code, err_s) = run_case(
+            &fail_pkg,
+            Failure::Internal { stage: pipeline::Stage::Typeck, message: "synthetic ice".to_string() },
+        );
+        assert_eq!(code, EXIT_ICE, "{err_s}");
+        assert!(err_s.contains("internal compiler error: test fns: typeck failed: synthetic ice"), "{err_s}");
+
+        // Non-Internal failures exit 2 when conformance passes, and lose to conformance failure (1).
+        for f in [
+            Failure::Unsupported { stage: pipeline::Stage::Codegen, message: "extern".to_string() },
+            Failure::NoMain,
+            Failure::Target(Triple::GpuSm86),
+            Failure::NoHostTarget,
+        ] {
+            let (code, err_s) = run_case(&pass_pkg, f.clone());
+            assert_eq!(code, EXIT_USAGE, "{f:?}: {err_s}");
+            assert!(err_s.contains("stave: test fns:"), "{err_s}");
+
+            let (code, err_s) = run_case(&fail_pkg, f.clone());
+            assert_eq!(code, EXIT_USER, "{f:?}: {err_s}");
+            assert!(err_s.contains("stave: test fns:"), "{err_s}");
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

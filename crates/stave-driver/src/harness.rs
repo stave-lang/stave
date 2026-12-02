@@ -294,12 +294,7 @@ pub fn run(
     o.tests = true;
     o.lower = true;
     let mut out = pipeline::run_on(pool, root, lib, &o);
-    if out.has_errors() {
-        return Err(HarnessError::Diagnostics);
-    }
-    if let Some(f) = out.failure.take() {
-        return Err(HarnessError::Failure(f));
-    }
+    check_output(&mut out)?;
     let Some(mut module) = out.module.take() else { return Ok(TestFnReport::default()) };
     let triple = opts
         .target
@@ -420,6 +415,19 @@ pub fn run(
         report.results.push(TestFnResult { name, outcome, inputs: Some(inputs) });
     }
     Ok(report)
+}
+
+/// Compiler bugs beat error diagnostics, which beat unsupported/usage failures (`3 > 1 > 2`).
+fn check_output(out: &mut pipeline::Output) -> Result<(), HarnessError> {
+    match out.failure.take() {
+        Some(f @ Failure::Internal { .. }) => Err(HarnessError::Failure(f)),
+        other if out.has_errors() => {
+            out.failure = other;
+            Err(HarnessError::Diagnostics)
+        }
+        Some(f) => Err(HarnessError::Failure(f)),
+        None => Ok(()),
+    }
 }
 
 /// How often `pat` occurs in `hay` (non-overlapping).
@@ -683,5 +691,38 @@ mod tests {
         assert_eq!(line(Some(DEFAULT_TIMEOUT)), base);
         assert_eq!(line(Some(Duration::from_secs(5))), format!("{base} --timeout 5"));
         assert_eq!(line(None), format!("{base} --timeout 0"));
+    }
+
+    #[test]
+    fn check_output_precedence() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lib = Library::in_dir(&repo);
+        let opts = Options::new(Goal::Check).threads(Some(1));
+
+        let mut err_out =
+            pipeline::run(&repo.join("tests/conformance/effects/unknown_effect.stv"), &lib, &opts).unwrap();
+        assert!(err_out.has_errors());
+        err_out.failure =
+            Some(Failure::Internal { stage: pipeline::Stage::Typeck, message: "synthetic ice".to_string() });
+        assert!(matches!(
+            check_output(&mut err_out),
+            Err(HarnessError::Failure(Failure::Internal { stage: pipeline::Stage::Typeck, .. }))
+        ));
+
+        err_out.failure =
+            Some(Failure::Unsupported { stage: pipeline::Stage::Codegen, message: "extern".to_string() });
+        assert!(matches!(check_output(&mut err_out), Err(HarnessError::Diagnostics)));
+
+        let mut ok_out =
+            pipeline::run(&repo.join("tests/conformance/dumps/valid_small/input"), &lib, &opts).unwrap();
+        assert!(!ok_out.has_errors());
+        assert!(check_output(&mut ok_out).is_ok());
+
+        ok_out.failure =
+            Some(Failure::Unsupported { stage: pipeline::Stage::Codegen, message: "extern".to_string() });
+        assert!(matches!(
+            check_output(&mut ok_out),
+            Err(HarnessError::Failure(Failure::Unsupported { stage: pipeline::Stage::Codegen, .. }))
+        ));
     }
 }

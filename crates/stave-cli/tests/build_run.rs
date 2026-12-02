@@ -1281,3 +1281,37 @@ fn bodiless_reference_names_backend_and_reason() {
         }
     }
 }
+
+/// An unsupported `test fn` exits 2 when conformance passes, and yields to a conformance failure
+/// (exit 1).
+#[test]
+fn test_fn_unsupported_exit_precedence() {
+    let pass = tmp("testfn_unsup_pass");
+    std::fs::create_dir_all(pass.join("src")).unwrap();
+    std::fs::write(pass.join("stave.toml"), "name = \"unsup_pass\"\nkind = \"bin\"\n").unwrap();
+    let body = "unsafe(\"abs as declared in stdlib.h\") extern \"C\" {\n\
+        \x20   fn abs(x: i32) -> i32 without(alloc, trap, rec, lock, io, block);\n\
+        }\n\n\
+        fn main() -> i32 {\n\
+        \x20   return 0;\n\
+        }\n\n\
+        test fn calls_extern() {\n\
+        \x20   let _ = unsafe(\"abs has no preconditions\") abs(-1);\n\
+        }\n";
+    std::fs::write(pass.join("src/main.stv"), body).unwrap();
+    let (c, out, err) = stave_in(&pass, &["test", "."]);
+    assert_eq!(c, 2, "{out}{err}");
+    assert!(err.contains("stave: test fns: `codegen` is not implemented yet"), "{err}");
+
+    if !host_runs() {
+        return;
+    }
+    let fail = tmp("testfn_unsup_fail");
+    std::fs::create_dir_all(fail.join("src")).unwrap();
+    std::fs::write(fail.join("stave.toml"), "name = \"unsup_fail\"\nkind = \"bin\"\n").unwrap();
+    std::fs::write(fail.join("src/main.stv"), format!("//~ EXIT 1\n{body}")).unwrap();
+    let (c, out, err) = stave_in(&fail, &["test", "."]);
+    assert_eq!(c, 1, "{out}{err}");
+    assert!(out.contains("FAILED"), "{out}");
+    assert!(err.contains("stave: test fns: `codegen` is not implemented yet"), "{err}");
+}
