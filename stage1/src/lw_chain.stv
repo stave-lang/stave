@@ -184,8 +184,6 @@ impl lw.Lower {
         self.s_chain.ch_named_tok.push(nt);
         self.s_chain.ch_hk0.push(hk0);
         self.s_chain.ch_hk1.push(hk1);
-        self.s_chain.ch_rk0.push(hk0);
-        self.s_chain.ch_rk1.push(hk1);
         self.s_chain.ch_args.push(NONE);
         self.s_chain.ch_has_recv.push(false);
         self.s_chain.ch_step_tok.push(NONE);
@@ -219,8 +217,6 @@ impl lw.Lower {
         self.s_chain.ch_named_tok.truncate(cid);
         self.s_chain.ch_hk0.truncate(cid);
         self.s_chain.ch_hk1.truncate(cid);
-        self.s_chain.ch_rk0.truncate(cid);
-        self.s_chain.ch_rk1.truncate(cid);
         self.s_chain.ch_args.truncate(cid);
         self.s_chain.ch_has_recv.truncate(cid);
         self.s_chain.ch_step_tok.truncate(cid);
@@ -242,7 +238,7 @@ impl lw.Lower {
         let cid = self.f_a.as_slice()[top] as usize;
         if ph == PH_CHECK_VAL {
             let e = self.f_vb.as_slice()[top] as usize;
-            if self.e_kind.as_slice()[e] == lw.E_NEVER {
+            if e >= self.values() || self.e_kind.as_slice()[e] == lw.E_NEVER {
                 self.finish_chain_never(top, cid);
                 return;
             }
@@ -377,7 +373,7 @@ impl lw.Lower {
                     self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
                     if self.start_method_call(x, top, cid, seg, args_node, rk0, rk1) { return; }
                     if !self.going() { return; }
-                    if self.values() > vb && self.e_kind.as_slice()[vb] == lw.E_NEVER {
+                    if self.values() <= vb || self.e_kind.as_slice()[vb] == lw.E_NEVER {
                         self.finish_chain_never(top, cid);
                         return;
                     }

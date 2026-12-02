@@ -42,12 +42,6 @@ pub const BL_PREFETCH: u8 = 6;
 pub const BL_SOA: u8 = 7;
 
 pub struct St {
-    // the words of the chains being lowered, a stack
-    pub words: vec.Vec<u32>,
-    // the steps of the chains being lowered: tokens
-    pub steps: vec.Vec<u32>,
-    // the kind of each of those steps
-    pub kinds: vec.Vec<u8>,
     // active `OP_CHAIN` records
     pub ch_cur: vec.Vec<u8>,
     pub ch_u: vec.Vec<u32>,
@@ -64,8 +58,6 @@ pub struct St {
     pub ch_named_tok: vec.Vec<u32>,
     pub ch_hk0: vec.Vec<u32>,
     pub ch_hk1: vec.Vec<u32>,
-    pub ch_rk0: vec.Vec<u32>,
-    pub ch_rk1: vec.Vec<u32>,
     pub ch_args: vec.Vec<u32>,
     pub ch_has_recv: vec.Vec<bool>,
     pub ch_step_tok: vec.Vec<u32>,
@@ -109,9 +101,6 @@ pub struct St {
 
 pub fn new() -> St {
     return St.{
-        words: vec.Vec::<u32>.new(),
-        steps: vec.Vec::<u32>.new(),
-        kinds: vec.Vec::<u8>.new(),
         ch_cur: vec.Vec::<u8>.new(),
         ch_u: vec.Vec::<u32>.new(),
         ch_tok: vec.Vec::<u32>.new(),
@@ -127,8 +116,6 @@ pub fn new() -> St {
         ch_named_tok: vec.Vec::<u32>.new(),
         ch_hk0: vec.Vec::<u32>.new(),
         ch_hk1: vec.Vec::<u32>.new(),
-        ch_rk0: vec.Vec::<u32>.new(),
-        ch_rk1: vec.Vec::<u32>.new(),
         ch_args: vec.Vec::<u32>.new(),
         ch_has_recv: vec.Vec::<bool>.new(),
         ch_step_tok: vec.Vec::<u32>.new(),
@@ -170,9 +157,6 @@ pub fn new() -> St {
 impl St {
     // Back to empty, for the next job.
     pub fn reset(&mut self) {
-        self.words.clear();
-        self.steps.clear();
-        self.kinds.clear();
         self.ch_cur.clear();
         self.ch_u.clear();
         self.ch_tok.clear();
@@ -188,8 +172,6 @@ impl St {
         self.ch_named_tok.clear();
         self.ch_hk0.clear();
         self.ch_hk1.clear();
-        self.ch_rk0.clear();
-        self.ch_rk1.clear();
         self.ch_args.clear();
         self.ch_has_recv.clear();
         self.ch_step_tok.clear();

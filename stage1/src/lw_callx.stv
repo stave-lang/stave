@@ -127,10 +127,8 @@ impl lw.Lower {
         if rest_from != NONE && self.try_between(x, rest_from, rest_to) {
             let (fk0, fk1) = self.value_key(x, n);
             self.hold(x, v, ty, fk0, fk1);
-        } else if !self.going() {
-            // `try_between` refused on a stubbed owner pass
-            return;
         }
+        if !self.going() { return; }
         self.pop_frame();
     }
 
@@ -377,6 +375,8 @@ impl lw.Lower {
                 self.value(made, ty);
             }
         }
+        self.s_chain.gargs.truncate(glo);
+        self.s_chain.fidxs.truncate(flo);
         if !self.going() { return; }
         self.pop_call(cid);
         self.pop_frame();
@@ -490,13 +490,14 @@ impl lw.Lower {
                     if !self.going() { return false; }
                     self.sig.push(pt);
                 }
-                return self.launch_args_call(x, top, cid, CA_INTR, decl, ctok, ret, intr_id, lw.NO, false, 0, 0, args_node);
+                let glo = self.s_chain.gargs.len();
+                return self.launch_args_call(x, top, cid, CA_INTR, decl, ctok, ret, intr_id, lw.NO, false, glo, 0, args_node);
             }
             let (rk, callee) = self.resolve_row(x, r);
             if !self.going() || rk != lw.RS_INST { return false; }
             if x.sg.sflags.as_slice()[callee as usize] & sigs.SF_VARIADIC != 0 {
                 let nk = if args_node == NONE then 0usize else x.tree.kids.row(args_node as usize).len();
-                if nk != x.sg.params.row(callee as usize).len() {
+                if nk < x.sg.params.row(callee as usize).len() {
                     self.unsupported(lw.U_FACT, "variadic");
                     return false;
                 }
@@ -532,7 +533,8 @@ impl lw.Lower {
             let vhi = self.fields_lo.as_slice()[vidx as usize + 1] as usize;
             self.sig.clear();
             self.sig.extend_from_slice(&self.fields.as_slice()[vlo..vhi]);
-            return self.launch_args_call(x, top, cid, CA_VARIANT, adt, ctok, ty, vidx, lw.NO, false, 0, 0, args_node);
+            let glo = self.s_chain.gargs.len();
+            return self.launch_args_call(x, top, cid, CA_VARIANT, adt, ctok, ty, vidx, lw.NO, false, glo, 0, args_node);
         }
         if kind == tc_facts.T_TRAIT {
             let st = self.sub(x, x.fx.ty.as_slice()[ri]);
@@ -558,7 +560,8 @@ impl lw.Lower {
                 self.sig.clear();
                 self.sig.push(st);
                 if nk > 1 { self.sig.push(st); }
-                return self.launch_args_call(x, top, cid, CA_TRAIT_OP, NONE, ctok, st, m, lw.NO, false, 0, 0, args_node);
+                let glo = self.s_chain.gargs.len();
+                return self.launch_args_call(x, top, cid, CA_TRAIT_OP, NONE, ctok, st, m, lw.NO, false, glo, 0, args_node);
             }
             return false;
         }
@@ -578,16 +581,18 @@ impl lw.Lower {
             let ret = xs[np];
             self.sig.clear();
             self.sig.extend_from_slice(&xs[0..np]);
-            return self.launch_args_call(x, top, cid, CA_FN_VAL, NONE, ctok, ret, 0, fv, false, 0, 0, args_node);
+            let glo = self.s_chain.gargs.len();
+            return self.launch_args_call(x, top, cid, CA_FN_VAL, NONE, ctok, ret, 0, fv, false, glo, 0, args_node);
         }
-        self.unsupported(lw.U_VECTOR, "vector built-in");
+        self.internal(ctok, "unexpected call target");
         return false;
     }
 
     fn launch_args_call(&mut self, _x: &lw.In, top: usize, cid: usize, kind: u8, decl: u32, tok: u32, ty: u32, aux: u32, op: u64, has_recv: bool, glo: usize, gn: usize, args_node: u32) -> bool {
         let _ = top;
         self.s_chain.ch_cur.as_mut_slice()[cid] = lw_chain_st.CUR_VAL;
-        let ca_id = self.alloc_call(kind, decl, tok, ty, aux, op, has_recv, glo, gn, 0, 0);
+        let flo = self.s_chain.fidxs.len();
+        let ca_id = self.alloc_call(kind, decl, tok, ty, aux, op, has_recv, glo, gn, flo, 0);
         self.frame3(lw_chain_st.OP_CALL, NONE, ca_id as% u32, 0, 0);
         self.push_args(args_node);
         return true;
@@ -655,7 +660,8 @@ impl lw.Lower {
                 let ahi = x.tree.tok_end.as_slice()[self.base + ks[ks.len() - 1] as usize] - 1;
                 if self.try_between(x, alo, ahi) {
                     self.hold(x, rv, p0, rk0, rk1);
-                } else if !self.going() {
+                }
+                if !self.going() {
                     self.s_chain.gargs.truncate(glo);
                     return false;
                 }
@@ -663,7 +669,8 @@ impl lw.Lower {
             // Remove receiver type from `self.sig`, leaving only explicit call argument types.
             let mut rest_ps = vec.Vec::<u32>.new();
             if self.sig.len() > 1 { rest_ps.extend_from_slice(&self.sig.as_slice()[1..self.sig.len()]); }
-            let ca_id = self.alloc_call(CA_INST, m, seg, ret, 0, rv, true, glo, gn, 0, 0);
+            let flo = self.s_chain.fidxs.len();
+            let ca_id = self.alloc_call(CA_INST, m, seg, ret, 0, rv, true, glo, gn, flo, 0);
             self.frame3(lw_chain_st.OP_CALL, NONE, ca_id as% u32, 0, 0);
             self.push_args_of(args_node, rest_ps.as_slice());
             let args_top = self.frames() - 1;
@@ -674,21 +681,45 @@ impl lw.Lower {
         }
         if rk == lw.RS_BUILTIN_OP {
             let rv = self.receiver(x, vb, adj, derefs, NONE, rk0, rk1);
+            let recv_ty = if self.values() > vb then self.e_ty.as_slice()[vb] else NONE;
             self.pop_values(self.values() - vb);
             if rv == lw.NO {
                 self.never_value();
                 return false;
             }
-            let ty = if raw_val != tc_rows.UNK && raw_val != NONE then self.sub(x, raw_val) else self.nty(x, self.f_n.as_slice()[top]);
+            let raw_ty = x.fx.ty.as_slice()[ri];
+            let is_last = self.s_chain.ch_p.as_slice()[cid] > self.s_chain.ch_pend.as_slice()[cid];
+            let mut ty = NONE;
+            if raw_val != tc_rows.UNK && raw_val != NONE {
+                ty = self.sub(x, raw_val);
+            } else if raw_ty != tc_rows.UNK && raw_ty != NONE {
+                ty = self.sub(x, raw_ty);
+            } else if is_last {
+                ty = self.nty(x, self.f_n.as_slice()[top]);
+            } else {
+                ty = recv_ty;
+            }
             if !self.going() { return false; }
+            if ty == NONE {
+                self.internal(seg, "builtin op type");
+                self.never_value();
+                return false;
+            }
             if args_node == NONE {
                 let (ir_op, _) = trait_op_info(m);
+                if ir_op == 0xffffu16 {
+                    self.internal(seg, "unknown builtin unary op");
+                    self.never_value();
+                    return false;
+                }
                 self.builtin_unop(x, seg, ir_op, rv, ty);
                 return false;
             }
             self.sig.clear();
             self.sig.push(ty);
-            let ca_id = self.alloc_call(CA_TRAIT_OP, NONE, seg, ty, m, rv, true, 0, 0, 0, 0);
+            let glo = self.s_chain.gargs.len();
+            let flo = self.s_chain.fidxs.len();
+            let ca_id = self.alloc_call(CA_TRAIT_OP, NONE, seg, ty, m, rv, true, glo, 0, flo, 0);
             self.frame3(lw_chain_st.OP_CALL, NONE, ca_id as% u32, 0, 0);
             self.push_args(args_node);
             return true;
@@ -768,7 +799,8 @@ impl lw.Lower {
             }
             return false;
         }
-        let ca_id = self.alloc_call(CA_STRUCT, nf as% u32, tok, ty, vidx, lw.NO, false, 0, 0, flo, nk);
+        let glo = self.s_chain.gargs.len();
+        let ca_id = self.alloc_call(CA_STRUCT, nf as% u32, tok, ty, vidx, lw.NO, false, glo, 0, flo, nk);
         self.frame3(lw_chain_st.OP_CALL, NONE, ca_id as% u32, 0, 0);
         self.push_args(sl);
         return true;
