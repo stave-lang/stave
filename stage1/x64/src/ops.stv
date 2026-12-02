@@ -1121,9 +1121,12 @@ impl cg.Cg {
                     let d = self.def_mem(v)?;
                     self.copy_mem(d, src, size)?;
                     let mut off: i64 = 0;
-                    match checked_mul_i64(kc, stride) {
-                        Option.Some(o) => { off = o; }
-                        Option.None => { return Result.Err(cg.unsup("displacement out of range")); }
+                    // Zero-sized elements stay at offset 0 even when the constant index exceeds `i64::MAX`.
+                    if stride != 0 {
+                        match checked_mul_i64(kc, stride) {
+                            Option.Some(o) => { off = o; }
+                            Option.None => { return Result.Err(cg.unsup("displacement out of range")); }
+                        }
                     }
                     dst = cg.disp(d, off)?;
                 }

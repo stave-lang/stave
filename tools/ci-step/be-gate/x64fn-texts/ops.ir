@@ -33,6 +33,14 @@ type t30 slice t7
 type t31 ref t30
 type t32 slice t4
 type t33 ref t32
+type t34 array t7 64
+type t35 tuple
+type t36 array t35 2147483648
+type t37 array t1 2147483648
+type t38 tuple t37
+type t39 ptr const t38
+type t40 array t35 9223372036854775809
+type t41 ref t39
 str s0 "hello"
 main @0
 fn @0 ops.main() -> t4 {
@@ -185,4 +193,36 @@ b0(%0: t31, %1: t33, %2: t28, %3: t23, %4: t24, %5: t25, %6: t1):
   check.bounds () 1 3
   check.bounds () 5 3
   ret %13
+}
+fn @17 ops.shift_hi_const(t6) -> t6 {
+b0(%0: t6):
+  %1 = shl t6 %0 -18446744073709551616
+  ret %1
+}
+fn @18 ops.select_unroll_64(t12, t34, t34) -> t34 {
+b0(%0: t12, %1: t34, %2: t34):
+  %3 = select t34 %0 %1 %2
+  ret %3
+}
+fn @19 ops.zst_dyn_get(t36, t28) -> t35 {
+b0(%0: t36, %1: t28):
+  %2 = get t35 %0 %1
+  ret %2
+}
+fn @20 ops.zst_dyn_set(t36, t28, t35) -> t36 {
+b0(%0: t36, %1: t28, %2: t35):
+  %3 = set t36 %0 %1 %2
+  ret %3
+}
+fn @21 ops.zst_set_hi(t40, t35) -> t40 {
+b0(%0: t40, %1: t35):
+  %2 = set t40 %0 9223372036854775808 %1
+  ret %2
+}
+fn @22 ops.big_stride_addr(t41, t28) -> t39 {
+b0(%0: t41, %1: t28):
+  %2 = load t39 %0
+  mem.prefetch_read_l1 () %2 %1
+  %3 = addr.elem t39 %2 %1
+  ret %3
 }
