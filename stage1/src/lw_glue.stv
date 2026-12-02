@@ -1,15 +1,225 @@
 // The drop glue of lowering (`lw`), stage0's `lower_glue`: the fn `drop_glue<T>(&mut T)` of
 // one type, flat: the `Drop` method of the type when it has one, then the drop of each part,
-// the glue of a part being a request of its own job. Not written yet: every fn here answers
-// `stub`.
+// the glue of a part being a request of its own job.
+import decls;
 import lw;
+import tc_rows;
+import ir.generated.ir_text_terminals;
 import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
 impl lw.Lower {
+    // Drops the droppable fields of struct or tuple `p` in declaration order.
+    fn glue_fields(&mut self, x: &lw.In, p: u64, fts: &[u32]) {
+        for i in 0..fts.len() {
+            let ft = fts[i];
+            if self.needs_drop(x, ft) {
+                if !self.going() { return; }
+                let fp = self.t_ref(true, ft);
+                let idx_op = self.int(i as u64);
+                let a = self.op2(ir_text_terminals.IR_T_ADDR_DOT_FIELD, fp, p, idx_op);
+                self.drop_ptr(x, a, ft);
+                if !self.going() { return; }
+            } else if !self.going() {
+                return;
+            }
+        }
+    }
+
+    // Emits the variant switch and payload drops of enum `t` at pointer `p`.
+    fn glue_variants(&mut self, x: &lw.In, p: u64, t: u32, fts: &[u32], flos: &[u32]) {
+        let mut vis = mem.replace(&mut self.s_drop.g_vi, vec.Vec::<u32>.new());
+        let mut blks = mem.replace(&mut self.s_drop.g_blk, vec.Vec::<u32>.new());
+        vis.clear();
+        blks.clear();
+        let nv = if flos.len() > 0 then flos.len() - 1 else 0;
+        for vi in 0..nv {
+            let lo = flos[vi] as usize;
+            let hi = flos[vi + 1] as usize;
+            let mut any = false;
+            for k in lo..hi {
+                if self.needs_drop(x, fts[k]) {
+                    any = true;
+                    break;
+                }
+                if !self.going() {
+                    self.s_drop.g_vi = vis;
+                    self.s_drop.g_blk = blks;
+                    return;
+                }
+            }
+            if !self.going() {
+                self.s_drop.g_vi = vis;
+                self.s_drop.g_blk = blks;
+                return;
+            }
+            if any {
+                vis.push(vi as% u32);
+                blks.push(self.create_block());
+            }
+        }
+        let end = self.create_block();
+        let v = self.op1(ir_text_terminals.IR_T_KW_LOAD, t, p);
+        let u32t = self.t_u32();
+        let tag = self.op1(ir_text_terminals.IR_T_ENUM_DOT_TAG, u32t, v);
+        for k in 0..vis.len() {
+            self.case_add(0, vis.as_slice()[k] as u64, blks.as_slice()[k]);
+        }
+        self.switch(tag, end);
+        let empty = vec.Vec::<u64>.new();
+        for k in 0..vis.len() {
+            let vi = vis.as_slice()[k] as usize;
+            let b = blks.as_slice()[k];
+            self.switch_to(b);
+            let lo = flos[vi] as usize;
+            let hi = flos[vi + 1] as usize;
+            for fi in 0..hi - lo {
+                let ft = fts[lo + fi];
+                if self.needs_drop(x, ft) {
+                    if !self.going() {
+                        self.s_drop.g_vi = vis;
+                        self.s_drop.g_blk = blks;
+                        return;
+                    }
+                    let fp = self.t_ref(true, ft);
+                    let a = self.int(vi as u64);
+                    let c = self.int(fi as u64);
+                    let addr = self.opn(ir_text_terminals.IR_T_ADDR_DOT_ENUM_FIELD, fp, &[p, a, c]);
+                    self.drop_ptr(x, addr, ft);
+                    if !self.going() {
+                        self.s_drop.g_vi = vis;
+                        self.s_drop.g_blk = blks;
+                        return;
+                    }
+                } else if !self.going() {
+                    self.s_drop.g_vi = vis;
+                    self.s_drop.g_blk = blks;
+                    return;
+                }
+            }
+            self.br(end, empty.as_slice());
+        }
+        self.switch_to(end);
+        self.s_drop.g_vi = vis;
+        self.s_drop.g_blk = blks;
+    }
+
+    // Emits the element loop of array glue for `[elem; n]` at pointer `p`.
+    fn glue_elems(&mut self, x: &lw.In, p: u64, elem: u32, n: u64) {
+        let us = self.t_usize();
+        let head = self.create_block();
+        let i = self.add_param(head, us);
+        let body = self.create_block();
+        let exit = self.create_block();
+        let z = self.int(0);
+        self.br(head, &[z]);
+        self.switch_to(head);
+        let nn = self.int(n);
+        let bt = self.t_bool();
+        let c = self.op2(ir_text_terminals.IR_T_KW_LT, bt, i, nn);
+        let empty = vec.Vec::<u64>.new();
+        self.cbr(c, body, empty.as_slice(), exit, empty.as_slice());
+        self.switch_to(body);
+        let ep = self.t_ref(true, elem);
+        let a = self.op2(ir_text_terminals.IR_T_ADDR_DOT_ELEM, ep, p, i);
+        self.drop_ptr(x, a, elem);
+        if !self.going() { return; }
+        let one = self.int(1);
+        let next = self.op2(ir_text_terminals.IR_T_ADD_DOT_WRAP, us, i, one);
+        self.br(head, &[next]);
+        self.switch_to(exit);
+    }
+
     // The frames of this file: `F_GLUE` and the ops 208 to 215.
     pub fn glue_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        self.stub(lw.U_GLUE, "glue_frame");
+        if op != lw.F_GLUE {
+            self.unsupported(lw.U_FORM, "frame");
+            return;
+        }
+        let t = self.f_a.as_slice()[top];
+        if t == NONE || t == types.ERR || t == tc_rows.UNK || (t as usize) >= self.tab.len() {
+            self.unsupported(lw.U_FACT, "type");
+            return;
+        }
+        let tag = self.tab.tag_of(t);
+        if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF || tag > types.TK_SELF {
+            self.unsupported(lw.U_FACT, "type");
+            return;
+        }
+        let pt = self.t_ref(true, t);
+        let unit = self.t_unit();
+        self.fresh_fs(&[pt], unit);
+        self.b_new(&[pt]);
+        if !self.going() { return; }
+        let none_sites = vec.Vec::<u32>.new();
+        if self.f.b.par.len() == 0 || self.f.b.par_blk.as_slice()[0] != 0 {
+            let _ = self.jobs.add_fn(NONE, &[pt], NONE, NONE, none_sites.as_slice(), NONE);
+            self.pop_frame();
+            return;
+        }
+        let p = lw.opnd(model.O_VALUE, self.f.b.par.as_slice()[0]);
+        let m_decl = self.drop_method(x, t);
+        if !self.going() { return; }
+        if m_decl != NONE {
+            let mut g_args = mem.replace(&mut self.s_drop.g_args, vec.Vec::<u32>.new());
+            g_args.clear();
+            g_args.extend_from_slice(self.cargs.as_slice());
+            let f = self.req_inst(x, m_decl, g_args.as_slice());
+            self.s_drop.g_args = g_args;
+            let _ = self.inst(ir_text_terminals.IR_T_KW_CALL, NONE, NONE, &[lw.opnd(model.O_FUNC, f), p]);
+        } else {
+            let has_impl = self.drop_impl(x, t);
+            if !self.going() { return; }
+            if has_impl {
+                self.internal(NONE, "drop glue of a type whose `Drop` impl has no `drop` method");
+                return;
+            }
+        }
+        if tag == types.TK_ADT {
+            let def = self.tab.a_of(t);
+            let is_enum = (def as usize) < x.ds.decls() && x.ds.kind.as_slice()[def as usize] == decls.DK_ENUM;
+            let has_f = self.adt_fields(x, t);
+            if !self.going() { return; }
+            let mut fts = mem.replace(&mut self.s_drop.g_fts, vec.Vec::<u32>.new());
+            let mut flos = mem.replace(&mut self.s_drop.g_flos, vec.Vec::<u32>.new());
+            fts.clear();
+            flos.clear();
+            if has_f {
+                fts.extend_from_slice(self.fields.as_slice());
+                flos.extend_from_slice(self.fields_lo.as_slice());
+            }
+            if is_enum {
+                self.glue_variants(x, p, t, fts.as_slice(), flos.as_slice());
+            } else {
+                let n0 = if flos.len() >= 2 then flos.as_slice()[1] as usize else 0;
+                self.glue_fields(x, p, &fts.as_slice()[0..n0]);
+            }
+            self.s_drop.g_fts = fts;
+            self.s_drop.g_flos = flos;
+        } else if tag == types.TK_TUPLE {
+            let mut fts = mem.replace(&mut self.s_drop.g_fts, vec.Vec::<u32>.new());
+            fts.clear();
+            fts.extend_from_slice(self.tab.x(t));
+            self.glue_fields(x, p, fts.as_slice());
+            self.s_drop.g_fts = fts;
+        } else if tag == types.TK_ARRAY {
+            let lx = self.tab.x(t);
+            if lx.len() == 3 && (lx[0] == types.GA_PARAM || lx[0] == types.GA_ERROR) {
+                self.unsupported(lw.U_FACT, "type");
+                return;
+            }
+            let (_, elem, n) = self.array_elems(t);
+            self.glue_elems(x, p, elem, n);
+        }
+        if !self.going() { return; }
+        self.ret(lw.NO);
+        let body = self.finish_fn(x, m);
+        if !self.going() { return; }
+        let _ = self.jobs.add_fn(NONE, &[pt], NONE, body, none_sites.as_slice(), NONE);
+        self.pop_frame();
     }
 }

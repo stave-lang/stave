@@ -1,28 +1,198 @@
 // The scopes, exits, and drops of lowering (`lw`): what ends where a scope ends or a path
 // leaves it (`return`, `?`, `break`, `continue`), in the schedule's order, and the drop of
 // one place, owner, or pointee (the `Drop` method, then the glue of the parts, each a
-// request). Not written yet: every fn here answers `stub`.
+// request).
 import lw;
+import lw_fn_st;
+import tc_rows;
+import ir.generated.ir_text_terminals;
+import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
 impl lw.Lower {
+    // Extracts `(is_array, elem_ty, len)` for a concrete array type in `self.tab`.
+    pub fn array_elems(&self, t: u32) -> (bool, u32, u64) {
+        if t == NONE || t == types.ERR || t == tc_rows.UNK || self.tab.tag_of(t) != types.TK_ARRAY {
+            return (false, NONE, 0);
+        }
+        let elem = self.tab.a_of(t);
+        let lx = self.tab.x(t);
+        let mut n: u64 = 0;
+        if lx.len() == 3 && lx[0] == types.GA_VALUE {
+            n = ((lx[1] as u64) << 32) | (lx[2] as u64);
+        }
+        return (true, elem, n);
+    }
+
+    // Drops what owner l holds of its value in place e: the whole value, or for an array
+    // a `for` loop consumes element by element, the remaining elements from `taken` on.
+    fn drop_held(&mut self, x: &lw.In, l: u32, e: usize, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) {
+        let ty = self.e_ty.as_slice()[e];
+        self.scheduled(x, pk, ptok, ok, oa, first, last, ty);
+        if !self.going() { return; }
+        let li = l as usize;
+        if li < self.l_temp.len() && self.l_temp.as_slice()[li] && self.t_home.as_slice()[li] == lw.H_REST {
+            let s = self.t_ha.as_slice()[li];
+            let taken = self.t_hb.as_slice()[li];
+            self.drop_rest(x, s, taken, ty);
+            return;
+        }
+        self.drop_place(x, e);
+    }
+
+    // Drops the elements of array type t in slot s from the index in slot taken on.
+    fn drop_rest(&mut self, x: &lw.In, s: u64, taken: u64, t: u32) {
+        let (is_arr, elem, len_val) = self.array_elems(t);
+        if !is_arr {
+            self.internal(NONE, "a `for` loop owns a value that is no array");
+            return;
+        }
+        let us = self.t_usize();
+        let bt = self.t_bool();
+        let head = self.create_block();
+        let i = self.add_param(head, us);
+        let body = self.create_block();
+        let exit = self.create_block();
+        let first = self.op1(ir_text_terminals.IR_T_KW_LOAD, us, taken);
+        self.br(head, &[first]);
+        self.switch_to(head);
+        let n = self.int(len_val);
+        let c = self.op2(ir_text_terminals.IR_T_KW_LT, bt, i, n);
+        let empty = vec.Vec::<u64>.new();
+        self.cbr(c, body, empty.as_slice(), exit, empty.as_slice());
+        self.switch_to(body);
+        let ep = self.t_ref(true, elem);
+        let a = self.op2(ir_text_terminals.IR_T_ADDR_DOT_ELEM, ep, s, i);
+        self.drop_ptr(x, a, elem);
+        if !self.going() { return; }
+        let one = self.int(1);
+        let next = self.op2(ir_text_terminals.IR_T_ADD_DOT_WRAP, us, i, one);
+        self.br(head, &[next]);
+        self.switch_to(exit);
+    }
+
+    // Drops, on an exit path, the temporaries of open statement i, keeping them for the
+    // paths that stay.
+    fn exit_stmt(&mut self, x: &lw.In, i: usize) {
+        if i >= self.f.stmts.len() {
+            self.internal(NONE, "an exit's temporaries outside the marks of its statements");
+            return;
+        }
+        let t0 = self.f.stmts.as_slice()[i] as usize;
+        self.exit_temps(x, t0, i + 1);
+    }
+
+    // Drops, on an exit path, the temporaries from `temps[t0]` up to where open
+    // statement `to` begins (or `temps.len()` when none), last made first.
+    fn exit_temps(&mut self, x: &lw.In, t0: usize, to: usize) {
+        let t1 = if to < self.f.stmts.len() then self.f.stmts.as_slice()[to] as usize else self.f.temps.len();
+        if t0 > t1 || t1 > self.f.temps.len() {
+            self.internal(NONE, "an exit's temporaries outside the marks of its statements");
+            return;
+        }
+        let mut ts = mem.replace(&mut self.s_drop.exit_ts, vec.Vec::<u32>.new());
+        ts.clear();
+        ts.extend_from_slice(&self.f.temps.as_slice()[t0..t1]);
+        let mut k = ts.len();
+        while k > 0 && self.going() {
+            k = k - 1;
+            self.drop_owner(x, ts.as_slice()[k]);
+        }
+        self.s_drop.exit_ts = ts;
+    }
+
+    // Drops the locals of scope s on a path that leaves it without popping the scope,
+    // after running its chunk write-backs and `scope` joins.
+    fn exit_scope(&mut self, x: &lw.In, s: usize, end: bool) {
+        let d = (s + 1) as% u32;
+        let mut wbs = mem.replace(&mut self.s_drop.wbs, vec.Vec::<u32>.new());
+        wbs.clear();
+        let mut k = self.f.wb_depth.len();
+        while k > 0 {
+            k = k - 1;
+            if self.f.wb_depth.as_slice()[k] == d { wbs.push(k as% u32); }
+        }
+        for j in 0..wbs.len() {
+            if !self.going() { break; }
+            self.write_back(x, wbs.as_slice()[j] as usize);
+        }
+        self.s_drop.wbs = wbs;
+        if !self.going() { return; }
+        self.scope_join(x, s + 1);
+        if !self.going() || s >= self.f.scopes() { return; }
+        let (lo, hi) = self.f.scope_range(s);
+        let mut ls = mem.replace(&mut self.s_drop.exit_ls, vec.Vec::<u32>.new());
+        ls.clear();
+        ls.extend_from_slice(&self.f.sc_local.as_slice()[lo..hi]);
+        let mut m = ls.len();
+        while m > 0 && self.going() {
+            m = m - 1;
+            self.drop_owner(x, ls.as_slice()[m]);
+        }
+        self.s_drop.exit_ls = ls;
+        if end && self.going() {
+            self.end_locals(x, lo, hi);
+        }
+    }
+
     // Opens a scope.
     pub fn push_scope(&mut self, x: &lw.In) {
-        self.stub(lw.U_DROP, "push_scope");
+        self.f.open_scope();
     }
 
     // Ends the innermost scope: writes back its chunk bindings and joins its `scope`
     // threads (popping the `wb_*` and `h_*` rows whose depth is the number of open
     // scopes), drops its locals last declared first, ends them.
     pub fn pop_scope(&mut self, x: &lw.In) {
-        self.stub(lw.U_DROP, "pop_scope");
+        self.pop_scope_at(x, false);
     }
 
     // `pop_scope`; frame_exit: the fn returns next, so the locals get no end of their
     // own.
     pub fn pop_scope_at(&mut self, x: &lw.In, frame_exit: bool) {
-        self.stub(lw.U_DROP, "pop_scope_at");
+        let d = self.f.scopes();
+        while self.f.wb_depth.len() > 0 && self.f.wb_depth.as_slice()[self.f.wb_depth.len() - 1] == d as% u32 {
+            let idx = self.f.wb_depth.len() - 1;
+            self.write_back(x, idx);
+            self.f.pop_write_back();
+            if !self.going() { return; }
+        }
+        let mut hs = mem.replace(&mut self.s_drop.hs, vec.Vec::<u64>.new());
+        hs.clear();
+        while self.f.h_depth.len() > 0 && self.f.h_depth.as_slice()[self.f.h_depth.len() - 1] == d as% u32 {
+            let idx = self.f.h_depth.len() - 1;
+            hs.push(self.f.h_op.as_slice()[idx]);
+            self.f.pop_handle();
+        }
+        for i in 0..hs.len() {
+            if !self.going() { break; }
+            self.emit_scope_join(x, hs.as_slice()[i]);
+        }
+        self.s_drop.hs = hs;
+        if !self.going() || d == 0 { return; }
+        let (lo, hi) = self.f.scope_range(d - 1);
+        let mut ls = mem.replace(&mut self.s_drop.sc_ls, vec.Vec::<u32>.new());
+        ls.clear();
+        ls.extend_from_slice(&self.f.sc_local.as_slice()[lo..hi]);
+        self.begin_run(x);
+        let mut k = ls.len();
+        while k > 0 && self.going() {
+            k = k - 1;
+            let l = ls.as_slice()[k];
+            self.drop_owner(x, l);
+            self.set_st(l, lw.GONE);
+        }
+        self.end_run(x);
+        self.s_drop.sc_ls = ls;
+        if !frame_exit && self.going() {
+            self.end_locals(x, lo, hi);
+        }
+        self.f.cut_scopes(d - 1);
+        self.trim_temps();
     }
 
     // The drops of the exit at point (pk, ptok), which leaves the open statements from
@@ -30,39 +200,229 @@ impl lw.Lower {
     // of `self.f.temps`; a frame exit: 0). It reads the scopes, the write-backs, and the
     // thread handles, and pops none.
     pub fn exit_drops(&mut self, x: &lw.In, pk: u8, ptok: u32, stmts: usize, scopes: usize, mt: usize) {
-        self.stub(lw.U_DROP, "exit_drops");
+        let outer_pk = self.f.point_kind;
+        let outer_ptok = self.f.point_tok;
+        self.f.point_kind = pk;
+        self.f.point_tok = ptok;
+        self.begin_run(x);
+        let frame = pk != lw_fn_st.PT_JUMP;
+        let mut i = self.f.stmt_depth.len();
+        let mut s = self.f.scopes();
+        while s > scopes && self.going() {
+            s = s - 1;
+            while i > stmts && (self.f.stmt_depth.as_slice()[i - 1] as usize) > s && self.going() {
+                i = i - 1;
+                self.exit_stmt(x, i);
+            }
+            if self.going() { self.exit_scope(x, s, !frame || i > stmts); }
+        }
+        while i > stmts && self.going() {
+            i = i - 1;
+            self.exit_stmt(x, i);
+        }
+        if self.going() { self.exit_temps(x, mt, stmts); }
+        if self.going() {
+            self.end_run(x);
+        } else {
+            self.f.run_on = false;
+            self.f.run.clear();
+        }
+        self.f.point_kind = outer_pk;
+        self.f.point_tok = outer_ptok;
     }
 
     // Drops the value in place e (memory). Value e stays: the caller pops it.
     pub fn drop_place(&mut self, x: &lw.In, e: usize) {
-        self.stub(lw.U_DROP, "drop_place");
+        let ty = self.e_ty.as_slice()[e];
+        if !self.needs_drop(x, ty) || !self.going() { return; }
+        let pt = self.t_ref(true, ty);
+        let a = self.addr(x, e, pt);
+        if a == lw.NO || !self.going() { return; }
+        self.drop_ptr(x, a, ty);
     }
 
     // Drops the value in place e, which is owner l or a part of it, as the schedule says
     // for this key: always, never, or where the owner's flag is set. Value e stays: the
     // caller pops it.
     pub fn drop_if_held(&mut self, x: &lw.In, l: u32, e: usize, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) {
-        self.stub(lw.U_DROP, "drop_if_held");
+        let ty = self.e_ty.as_slice()[e];
+        if !self.needs_drop(x, ty) || !self.going() || !self.open() { return; }
+        let (runs, deleted) = self.runs(x, l, pk, ptok, ok, oa, first, last);
+        if !self.going() { return; }
+        if deleted && self.f.deleted == 0 {
+            self.internal(NONE, "a tested drop the instance deletes is lowered where it runs");
+            return;
+        }
+        if runs == lw.RUNS_NEVER {
+            if self.st(l) == lw.FULL {
+                self.internal(NONE, "a value the checks find gone is held");
+            }
+            return;
+        }
+        if runs == lw.RUNS_ALWAYS {
+            self.drop_held(x, l, e, pk, ptok, ok, oa, first, last);
+            return;
+        }
+        if runs != lw.RUNS_FLAG {
+            self.internal(NONE, "unknown drop schedule run state");
+            return;
+        }
+        let li = l as usize;
+        let fs = if li < self.l_flag.len() then self.l_flag.as_slice()[li] else lw.NO;
+        if fs == lw.NO {
+            if self.f.deleted > 0 {
+                self.drop_held(x, l, e, pk, ptok, ok, oa, first, last);
+                return;
+            }
+            self.internal(NONE, "a tested drop of an owner without a flag");
+            return;
+        }
+        let bt = self.t_bool();
+        let fv = self.op1(ir_text_terminals.IR_T_KW_LOAD, bt, fs);
+        let yes = self.create_block();
+        let cont = self.create_block();
+        let empty = vec.Vec::<u64>.new();
+        self.cbr(fv, yes, empty.as_slice(), cont, empty.as_slice());
+        self.switch_to(yes);
+        self.drop_held(x, l, e, pk, ptok, ok, oa, first, last);
+        if self.going() && self.open() {
+            self.br(cont, empty.as_slice());
+        }
+        self.switch_to(cont);
     }
 
     // Drops owner l at the point being lowered (`self.f.point_kind`), as the schedule
     // says.
     pub fn drop_owner(&mut self, x: &lw.In, l: u32) {
-        self.stub(lw.U_DROP, "drop_owner");
+        let li = l as usize;
+        if li >= self.l_drop.len() || !self.l_drop.as_slice()[li] { return; }
+        let pk = self.f.point_kind;
+        let ptok = self.f.point_tok;
+        let (ok, oa, first, last) = self.owner_words(l);
+        self.decided(x, pk, ptok, ok, oa, first, last);
+        if !self.going() || !self.open() { return; }
+        let (rn, _) = self.runs(x, l, pk, ptok, ok, oa, first, last);
+        if !self.going() { return; }
+        if rn == lw.RUNS_NEVER && self.st(l) == lw.GONE { return; }
+        self.local_place(x, l);
+        let e = self.values() - 1;
+        if self.e_base.as_slice()[e] == lw.B_VAL {
+            let v = self.e_bop.as_slice()[e];
+            let t = self.e_ty.as_slice()[e];
+            let (s, st) = self.spill(x, v, t);
+            self.e_base.as_mut_slice()[e] = lw.B_MEM;
+            self.e_bop.as_mut_slice()[e] = s;
+            self.e_bty.as_mut_slice()[e] = st;
+        }
+        self.drop_if_held(x, l, e, pk, ptok, ok, oa, first, last);
+        self.pop_value();
+        if !self.going() { return; }
+        if self.l_temp.as_slice()[li] {
+            let hm = self.t_home.as_slice()[li];
+            if hm == lw.H_SLOT || hm == lw.H_REST {
+                let _ = self.t_ref(true, self.l_ty.as_slice()[li]);
+            }
+        }
+        self.set_flag(x, l, false);
     }
 
     // `drop(*a)` for a `&mut T` pointer a, T = t.
     pub fn drop_ptr(&mut self, x: &lw.In, a: u64, t: u32) {
-        self.stub(lw.U_DROP, "drop_ptr");
+        if !self.needs_drop(x, t) || !self.going() { return; }
+        if self.has_body {
+            let had = self.f.ticket;
+            self.f.ticket = false;
+            if !had {
+                self.internal(NONE, "a drop emitted without asking the schedule");
+                return;
+            }
+        }
+        let m = self.drop_method(x, t);
+        if !self.going() { return; }
+        let mut direct = NONE;
+        let mut cargs = mem.replace(&mut self.s_drop.dargs, vec.Vec::<u32>.new());
+        cargs.clear();
+        if m != NONE {
+            cargs.extend_from_slice(self.cargs.as_slice());
+            let mut any = false;
+            if self.adt_fields(x, t) {
+                if !self.going() {
+                    self.s_drop.dargs = cargs;
+                    return;
+                }
+                let mut fts = mem.replace(&mut self.s_drop.fts, vec.Vec::<u32>.new());
+                fts.clear();
+                fts.extend_from_slice(self.fields.as_slice());
+                for i in 0..fts.len() {
+                    if self.needs_drop(x, fts.as_slice()[i]) { any = true; }
+                    if !self.going() {
+                        self.s_drop.fts = fts;
+                        self.s_drop.dargs = cargs;
+                        return;
+                    }
+                }
+                self.s_drop.fts = fts;
+            } else if !self.going() {
+                self.s_drop.dargs = cargs;
+                return;
+            }
+            if !any { direct = m; }
+        }
+        let f = if direct != NONE then self.req_inst(x, direct, cargs.as_slice()) else self.req_glue(x, t);
+        self.s_drop.dargs = cargs;
+        self.f.last_blk = NONE;
+        self.f.last_site = NONE;
+        let _ = self.t_ref(true, t);
+        let _ = self.inst(ir_text_terminals.IR_T_KW_CALL, NONE, NONE, &[lw.opnd(model.O_FUNC, f), a]);
     }
 
     // Stores chunk binding i of `self.f.wb_*` back to its slice.
     pub fn write_back(&mut self, x: &lw.In, i: usize) {
-        self.stub(lw.U_DROP, "write_back");
+        if !self.open() || i >= self.f.wb_slot.len() { return; }
+        let slot = self.f.wb_slot.as_slice()[i];
+        let vt = self.f.wb_vt.as_slice()[i];
+        let s = self.f.wb_s.as_slice()[i];
+        let idx_op = self.f.wb_i.as_slice()[i];
+        let mask = self.f.wb_mask.as_slice()[i];
+        let tok = self.f.wb_tok.as_slice()[i];
+        let v = self.op1(ir_text_terminals.IR_T_KW_LOAD, vt, slot);
+        if mask != lw.NO {
+            let _ = self.vop(x, tok, ir_text_terminals.IR_T_VEC_DOT_STORE_MASKED, NONE, &[s, idx_op, v, mask]);
+        } else {
+            let _ = self.vop(x, tok, ir_text_terminals.IR_T_VEC_DOT_STORE, NONE, &[s, idx_op, v]);
+        }
+    }
+
+    // Emits a single `runtime.thread.scope_join(h)` call when the path is open.
+    fn emit_scope_join(&mut self, x: &lw.In, h: u64) {
+        if !self.open() { return; }
+        let d = x.kn.find("runtime.thread.scope_join");
+        if d == NONE {
+            self.internal(NONE, "`runtime.thread.scope_join` not found");
+            return;
+        }
+        let none = vec.Vec::<u32>.new();
+        let f = self.req_inst(x, d, none.as_slice());
+        self.f.last_blk = NONE;
+        self.f.last_site = NONE;
+        let _ = self.inst(ir_text_terminals.IR_T_KW_CALL, NONE, NONE, &[lw.opnd(model.O_FUNC, f), h]);
     }
 
     // Joins the threads of the `scope` statements whose block is the scope at depth.
     pub fn scope_join(&mut self, x: &lw.In, depth: usize) {
-        self.stub(lw.U_DROP, "scope_join");
+        let mut hs = mem.replace(&mut self.s_drop.hs, vec.Vec::<u64>.new());
+        hs.clear();
+        let mut k = self.f.h_depth.len();
+        while k > 0 {
+            k = k - 1;
+            if self.f.h_depth.as_slice()[k] == depth as% u32 {
+                hs.push(self.f.h_op.as_slice()[k]);
+            }
+        }
+        for i in 0..hs.len() {
+            if !self.going() { break; }
+            self.emit_scope_join(x, hs.as_slice()[i]);
+        }
+        self.s_drop.hs = hs;
     }
 }

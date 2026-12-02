@@ -1,98 +1,290 @@
 // The temporaries and flags of lowering (`lw`): an owner for a value a statement makes (in a
 // slot, as an SSA value, or the rest of an array a `for` takes apart), the statements that
 // end them, the flag slots of owners whose drop tests one, and moves. first, last: the first
-// and last token of the value a temporary holds (stage0's `Made`). Not written yet: every fn
-// here answers `stub`.
+// and last token of the value a temporary holds (stage0's `Made`).
 import lw;
+import stmts;
+import ir.generated.ir_text_terminals;
+import prims.search;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
 impl lw.Lower {
+    // A `bool` flag slot at position `at` among the slots of `b0`, cleared at entry.
+    fn new_flag(&mut self, at: usize) -> u64 {
+        let bt = self.t_bool();
+        let p = self.t_ref(true, bt);
+        let fs = self.slot_at(p, at);
+        let zero = self.int(0);
+        self.entry_store(fs, zero);
+        return fs;
+    }
+
+    // Whether a temporary made now for `(stmt, first, last)` gets a flag: one made inside
+    // an arm the instance deletes has none, as all of its drops lie there.
+    fn temp_flag(&mut self, x: &lw.In, stmt: u32, first: u32, last: u32) -> bool {
+        return self.f.deleted == 0 && self.has_owner_flag(x, lw.OW_TEMP, stmt, first, last);
+    }
+
+    // The innermost open statement, or NONE.
+    fn cur_open_stmt(&self) -> u32 {
+        let n = self.f.open.len();
+        return if n > 0 then self.f.open.as_slice()[n - 1] else NONE;
+    }
+
+    // Verifies that the innermost open statement matches the statement table's entry for
+    // the node currently being lowered.
+    fn check_made_at(&mut self, x: &lw.In, open: u32) {
+        let cur = self.f.cur as usize;
+        let expected = if cur < x.st.of.len() then x.st.of.as_slice()[cur] else NONE;
+        if expected != open {
+            self.internal(NONE, "a temporary outside the statement that ends it");
+        }
+    }
+
+    // Reclaims temporary owners at the tail of the owner list that have already ended so
+    // the owner table stays proportional to live owners.
+    pub fn trim_temps(&mut self) {
+        while self.owners() > self.f.own_temps as usize {
+            let l = self.owners() - 1;
+            if !self.l_temp.as_slice()[l] { break; }
+            let ends = self.t_ends.as_slice()[l];
+            let ei = self.t_ei.as_slice()[l] as usize;
+            let mut alive = false;
+            if ends == lw.EN_STMT {
+                alive = ei < self.f.temps.len() && self.f.temps.as_slice()[ei] == l as% u32;
+            } else if ei < self.f.scopes() {
+                let (lo, hi) = self.f.scope_range(ei);
+                for k in lo..hi {
+                    if self.f.sc_local.as_slice()[k] == l as% u32 { alive = true; }
+                }
+            }
+            if alive { break; }
+            self.cut_owners(l);
+            if l < self.f.st.len() { self.f.st.as_mut_slice()[l] = lw.GONE; }
+            if l < self.f.slot.len() { self.f.slot.as_mut_slice()[l] = lw.NO; }
+            if l < self.f.vals.len() { self.f.vals.as_mut_slice()[l] = lw.NO; }
+        }
+    }
+
     // The flag slots of the locals closure body `owner` (NONE: the fn itself) owns, in
     // local order, directly after the locals' slots.
     pub fn make_flags(&mut self, x: &lw.In, owner: u32) {
-        self.stub(lw.U_TEMP, "make_flags");
+        let n = self.owners();
+        for l in 0..n {
+            if !self.l_drop.as_slice()[l] || self.l_temp.as_slice()[l] { continue; }
+            let node = self.l_node.as_slice()[l];
+            if self.owner_of(x, node) != owner { continue; }
+            let has = self.flagged(x, l as% u32);
+            if !self.going() { return; }
+            if !has { continue; }
+            let at = self.slot_count();
+            let fs = self.new_flag(at);
+            self.l_flag.as_mut_slice()[l] = fs;
+        }
+        self.f.flag_at = self.slot_count() as% u32;
     }
 
     // Sets the flag of owner l, if it has one.
     pub fn set_flag(&mut self, x: &lw.In, l: u32, on: bool) {
-        self.stub(lw.U_TEMP, "set_flag");
+        let li = l as usize;
+        if li >= self.l_flag.len() { return; }
+        let p = self.l_flag.as_slice()[li];
+        if p == lw.NO { return; }
+        if self.open() {
+            let v = self.int(if on then 1u64 else 0u64);
+            let _ = self.inst(ir_text_terminals.IR_T_KW_STORE, NONE, NONE, &[p, v]);
+        }
     }
 
     // A temporary that owns a value of type t (with drop glue) at home (`lw.H_*` with
     // ha, hb): it ends with the innermost open statement, or with the innermost scope
     // when scoped. Its owner index.
     pub fn new_temp(&mut self, x: &lw.In, t: u32, home: u8, ha: u64, hb: u64, scoped: bool, first: u32, last: u32) -> u32 {
-        self.stub(lw.U_TEMP, "new_temp");
-        return NONE;
+        let sc = self.f.scopes();
+        let ends = if scoped then lw.EN_SCOPE else lw.EN_STMT;
+        let ei = (if scoped then (if sc > 0 then sc - 1 else 0) else self.f.temps.len()) as% u32;
+        let stmt = self.cur_open_stmt();
+        let mut flag = lw.NO;
+        if self.temp_flag(x, stmt, first, last) {
+            let fs = self.new_flag(self.f.flag_at as usize);
+            self.f.flag_at = self.f.flag_at + 1;
+            let one = self.int(1);
+            let _ = self.inst(ir_text_terminals.IR_T_KW_STORE, NONE, NONE, &[fs, one]);
+            flag = fs;
+        }
+        self.made_value(x, stmt, first, last, true);
+        let l = self.add_owner(NONE, t, true, true, true);
+        let li = l as usize;
+        self.l_flag.as_mut_slice()[li] = flag;
+        self.t_home.as_mut_slice()[li] = home;
+        self.t_ha.as_mut_slice()[li] = ha;
+        self.t_hb.as_mut_slice()[li] = hb;
+        self.t_ends.as_mut_slice()[li] = ends;
+        self.t_ei.as_mut_slice()[li] = ei;
+        self.t_stmt.as_mut_slice()[li] = stmt;
+        self.t_from.as_mut_slice()[li] = first;
+        self.t_to.as_mut_slice()[li] = last;
+        self.set_st(l, lw.FULL);
+        if scoped {
+            if self.f.scopes() > 0 { self.f.scope_local(l); }
+        } else {
+            self.check_made_at(x, stmt);
+            self.f.temps.push(l);
+        }
+        return l;
     }
 
     // A temporary for rvalue v in a slot of its own. Pushes its place.
     pub fn slot_temp(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32) {
-        self.stub(lw.U_TEMP, "slot_temp");
+        let (s, st, l) = self.slot_temp_at(x, v, t, first, last);
+        self.place_value(lw.B_MEM, s, st, l, t);
     }
 
     // `slot_temp` as the slot, its pointer type, and the owner.
     pub fn slot_temp_at(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32) -> (u64, u32, u32) {
-        self.stub(lw.U_TEMP, "slot_temp_at");
-        return (lw.NO, NONE, NONE);
+        let (s, st) = self.spill(x, v, t);
+        let l = self.new_temp(x, t, lw.H_SLOT, s, lw.NO, false, first, last);
+        return (s, st, l);
     }
 
     // A temporary for rvalue v, read as the value it is (in a slot when it has a flag).
     // Pushes its place.
     pub fn value_temp(&mut self, x: &lw.In, v: u64, t: u32, scoped: bool, first: u32, last: u32) {
-        self.stub(lw.U_TEMP, "value_temp");
+        let stmt = self.cur_open_stmt();
+        if self.temp_flag(x, stmt, first, last) {
+            let (s, st) = self.spill(x, v, t);
+            let l = self.new_temp(x, t, lw.H_SLOT, s, lw.NO, scoped, first, last);
+            self.place_value(lw.B_MEM, s, st, l, t);
+            return;
+        }
+        let l = self.new_temp(x, t, lw.H_VAL, v, lw.NO, scoped, first, last);
+        self.place_value(lw.B_VAL, v, t, l, t);
     }
 
     // The value the schedule may name as a temporary gets none: its type has no drop
     // glue in this instance.
     pub fn no_temp(&mut self, x: &lw.In, first: u32, last: u32) {
-        self.stub(lw.U_TEMP, "no_temp");
+        let stmt = self.cur_open_stmt();
+        self.made_value(x, stmt, first, last, false);
     }
 
     // Operand v, already evaluated, becomes a temporary on `self.f.holds` until
     // `release`: a `?` in a later operand drops it.
     pub fn hold(&mut self, x: &lw.In, v: u64, t: u32, first: u32, last: u32) {
-        self.stub(lw.U_TEMP, "hold");
+        if t != NONE && self.needs_drop(x, t) {
+            if !self.going() { return; }
+            let (_, _, l) = self.slot_temp_at(x, v, t, first, last);
+            self.f.holds.push(l);
+        } else {
+            if !self.going() { return; }
+            self.no_temp(x, first, last);
+        }
     }
 
     // The operands held above mark (a length of `self.f.holds`) were consumed.
     pub fn release(&mut self, x: &lw.In, mark: usize) {
-        self.stub(lw.U_TEMP, "release");
+        if mark >= self.f.holds.len() { return; }
+        for i in mark..self.f.holds.len() {
+            let l = self.f.holds.as_slice()[i];
+            self.mark_moved(x, l);
+        }
+        self.f.holds.truncate(mark);
     }
 
     // Opens statement n (a row the statement table names): the temporaries made from
     // here on end at the matching `end_temps`.
     pub fn begin_temps(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_TEMP, "begin_temps");
+        let nu = n as usize;
+        if nu >= x.st.bound.len() || x.st.bound.as_slice()[nu] == stmts.B_NONE {
+            let tok = if nu < x.tree.tok.len() then x.tree.tok.as_slice()[nu] else NONE;
+            self.internal(tok, "a statement the temporaries table does not name");
+            return;
+        }
+        self.f.stmts.push(self.f.temps.len() as% u32);
+        self.f.open.push(n);
+        self.f.stmt_depth.push(self.f.scopes() as% u32);
+        self.open_stmt_ledger(x, n);
     }
 
     // Ends the innermost open statement: drops its temporaries, last made first.
     pub fn end_temps(&mut self, x: &lw.In) {
-        self.stub(lw.U_TEMP, "end_temps");
+        match self.f.stmts.pop() {
+            Option.Some(t0_u32) => {
+                let t0 = t0_u32 as usize;
+                let mut ts = mem.replace(&mut self.s_drop.end_ts, vec.Vec::<u32>.new());
+                ts.clear();
+                if t0 < self.f.temps.len() {
+                    ts.extend_from_slice(&self.f.temps.as_slice()[t0..self.f.temps.len()]);
+                }
+                self.begin_run(x);
+                let mut i = ts.len();
+                while i > 0 {
+                    i = i - 1;
+                    let l = ts.as_slice()[i];
+                    self.drop_owner(x, l);
+                    self.set_st(l, lw.GONE);
+                }
+                self.end_run(x);
+                self.s_drop.end_ts = ts;
+                if t0 < self.f.temps.len() {
+                    self.f.temps.truncate(t0);
+                }
+                self.trim_temps();
+                let _ = self.f.open.pop();
+                let _ = self.f.stmt_depth.pop();
+            }
+            Option.None => {}
+        }
     }
 
     // Whether a `?` token lies in the tokens a..=b (an operand there may leave the fn).
     pub fn try_between(&mut self, x: &lw.In, a: u32, b: u32) -> bool {
-        self.stub(lw.U_TEMP, "try_between");
-        return false;
+        if a == NONE || b == NONE || a > b { return false; }
+        let i = search.lower_bound(self.try_toks.as_slice(), a);
+        return i < self.try_toks.len() && self.try_toks.as_slice()[i] <= b;
     }
 
     // The index of the first open statement that was opened inside the scopes from sc
     // on.
     pub fn stmts_inside(&mut self, x: &lw.In, sc: usize) -> usize {
-        self.stub(lw.U_TEMP, "stmts_inside");
-        return 0;
+        let mut i: usize = 0;
+        let ds = self.f.stmt_depth.as_slice();
+        while i < ds.len() && (ds[i] as usize) <= sc {
+            i = i + 1;
+        }
+        return i;
     }
 
     // Owner l is moved out: it holds no value, and its flag is cleared.
     pub fn mark_moved(&mut self, x: &lw.In, l: u32) {
-        self.stub(lw.U_TEMP, "mark_moved");
+        let li = l as usize;
+        if self.guard_on && li < self.guard_st.len() && self.guard_st.as_slice()[li] != lw.GONE {
+            self.guard_moved = true;
+        }
+        self.set_st(l, lw.GONE);
+        self.set_flag(x, l, false);
     }
 
     // A by-value read of place e moves the owner it is rooted at (types with drop glue
     // only).
     pub fn note_move(&mut self, x: &lw.In, e: usize) {
-        self.stub(lw.U_TEMP, "note_move");
+        let l = self.e_root.as_slice()[e];
+        if l == NONE { return; }
+        let li = l as usize;
+        if li >= self.l_drop.len() || !self.l_drop.as_slice()[li] { return; }
+        let ty = self.e_ty.as_slice()[e];
+        if !self.needs_drop(x, ty) || !self.going() { return; }
+        let pn = self.e_pn.as_slice()[e] as usize;
+        if pn > 0 {
+            let pk = self.pj_kind.as_slice()[self.e_plo.as_slice()[e] as usize];
+            if pk == lw.PJ_FIELD || pk == lw.PJ_ENUM_FIELD {
+                self.internal(NONE, "a part of a value is moved out");
+                return;
+            }
+        }
+        self.mark_moved(x, l);
     }
 }
