@@ -19,8 +19,10 @@ use super::{Prog, Run, T, interp, native};
 pub enum L {
     /// Bits, signed.
     I(u8, bool),
-    /// Bits (32, 64).
+    /// Bits (16, 32, 64).
     F(u8),
+    /// IEEE bfloat16.
+    BF16,
 }
 
 pub const INTS: [L; 8] = [
@@ -34,16 +36,18 @@ pub const INTS: [L; 8] = [
     L::I(64, true),
 ];
 pub const FLOATS: [L; 2] = [L::F(32), L::F(64)];
+pub const HALF_FLOATS: [L; 2] = [L::F(16), L::BF16];
 
 impl L {
     pub fn bits(self) -> u32 {
         match self {
             L::I(b, _) | L::F(b) => u32::from(b),
+            L::BF16 => 16,
         }
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, L::F(_))
+        matches!(self, L::F(_) | L::BF16)
     }
 
     pub fn signed(self) -> bool {
@@ -53,12 +57,14 @@ impl L {
     pub fn int(self) -> Option<IntTy> {
         match self {
             L::I(b, s) => Some(IntTy::new(b, s)),
-            L::F(_) => None,
+            L::F(_) | L::BF16 => None,
         }
     }
 
     pub fn float(self) -> Option<FloatBits> {
         match self {
+            L::F(16) => Some(FloatBits::F16),
+            L::BF16 => Some(FloatBits::B16),
             L::F(32) => Some(FloatBits::F32),
             L::F(_) => Some(FloatBits::F64),
             L::I(..) => None,
@@ -82,10 +88,11 @@ impl L {
         L::I(self.bits() as u8, false)
     }
 
-    /// The lane twice as wide (ints by signedness, `f32` to `f64`).
+    /// The lane twice as wide (ints by signedness, `f16`/`bf16` to `f32`, `f32` to `f64`).
     pub fn wide(self) -> Option<L> {
         match self {
             L::I(b, s) if b < 64 => Some(L::I(b * 2, s)),
+            L::F(16) | L::BF16 => Some(L::F(32)),
             L::F(32) => Some(L::F(64)),
             _ => None,
         }
@@ -96,6 +103,7 @@ impl L {
             L::I(b, true) => format!("i{b}"),
             L::I(b, false) => format!("u{b}"),
             L::F(b) => format!("f{b}"),
+            L::BF16 => "bf16".into(),
         }
     }
 
@@ -109,6 +117,8 @@ impl L {
             L::I(16, true) => t.i16,
             L::I(32, true) => t.i32,
             L::I(_, true) => t.i64,
+            L::F(16) => t.f16,
+            L::BF16 => t.bf16,
             L::F(32) => t.f32,
             L::F(_) => t.f64,
         }
@@ -118,6 +128,8 @@ impl L {
     pub fn konst(self, b: &mut FuncBuilder, bits: u64) -> Operand {
         match self {
             L::I(w, s) => b.int(IntTy::new(w, s).value(bits)),
+            L::F(16) => b.konst(Const::F16(bits as u16)),
+            L::BF16 => b.konst(Const::BF16(bits as u16)),
             L::F(32) => b.konst(Const::F32(bits as u32)),
             L::F(_) => b.konst(Const::F64(bits)),
         }
@@ -167,6 +179,10 @@ pub fn float_vts() -> Vec<VT> {
     FLOATS.iter().flat_map(|l| vts(*l)).collect()
 }
 
+pub fn half_vts() -> Vec<VT> {
+    HALF_FLOATS.iter().flat_map(|l| vts(*l)).collect()
+}
+
 pub fn all_vts() -> Vec<VT> {
     int_vts().into_iter().chain(float_vts()).collect()
 }
@@ -211,6 +227,16 @@ pub fn edges(l: L) -> Vec<u64> {
             v.dedup();
             v.into_iter().map(|x| it.wrap(x)).collect()
         }
+        L::F(16) => vec![
+            0x0000, 0x8000, 0x3c00, 0xbc00, 0x3800, 0xb800, 0x3e00, 0x4100, 0xc100, 0x4300, 0x319a, 0x5640,
+            0x7bff, 0xfbff, 0x0001, 0x8001, 0x03ff, 0x0400, 0x7c00, 0xfc00, 0x7e00, 0xfe00, 0x7d00, 0xfd55,
+            0x3555, 0x3c01,
+        ],
+        L::BF16 => vec![
+            0x0000, 0x8000, 0x3f80, 0xbf80, 0x3f00, 0xbf00, 0x3fc0, 0x4020, 0xc020, 0x4060, 0x3dcc, 0x437f,
+            0x4780, 0x4f00, 0x5f00, 0x5f01, 0xdf00, 0x7f7f, 0xff7f, 0x0001, 0x8001, 0x007f, 0x0080, 0x7f80,
+            0xff80, 0x7fc0, 0xffc0, 0x7f81, 0xff99, 0x4049,
+        ],
         L::F(32) => {
             let mut v: Vec<u32> = [
                 0.0f32,
@@ -230,6 +256,8 @@ pub fn edges(l: L) -> Vec<u64> {
                 256.0,
                 32767.0,
                 -32769.0,
+                65519.0,
+                65520.0,
                 65535.5,
                 2147483648.0,
                 -2147483648.0,
@@ -251,11 +279,17 @@ pub fn edges(l: L) -> Vec<u64> {
             .iter()
             .map(|x| x.to_bits())
             .collect();
-            // denormals; quiet and signaling NaNs with payloads and signs
+            // denormals; half boundaries; quiet and signaling NaNs with payloads and signs
             v.extend([
                 1,
                 0x8000_0001,
+                0x0000_8000,
+                0x8001_8000,
                 0x007f_ffff,
+                0x7f7f_ffff,
+                0xff7f_ffff,
+                0x3f80_8000,
+                0x3f81_8000,
                 0x7fc0_0000,
                 0x7fc1_2345,
                 0xffc0_0001,
@@ -283,6 +317,8 @@ pub fn edges(l: L) -> Vec<u64> {
                 256.0,
                 32767.0,
                 -32769.0,
+                65519.0,
+                65520.0,
                 65535.5,
                 2147483647.5,
                 -2147483648.5,
@@ -312,6 +348,17 @@ pub fn edges(l: L) -> Vec<u64> {
                 1,
                 0x8000_0000_0000_0001,
                 0x000f_ffff_ffff_ffff,
+                0x3ff0_0bff_ffff_ffff,
+                0x3ff0_0fff_ffff_ffff,
+                0x3ff0_2fff_ffff_ffff,
+                0x3ff0_1000_0000_0000,
+                0x3ff0_3000_0000_0000,
+                0x380f_e000_0000_0000,
+                0x37a0_0000_0000_0000,
+                0x3790_0000_0000_0000,
+                0x3790_0000_0000_0001,
+                0x47ef_e000_0000_0000,
+                0x47ef_ffff_ffff_ffff,
                 0x7ff8_0000_0000_0000,
                 0x7ff8_0000_1234_5678,
                 0xfff8_0000_0000_0001,
@@ -333,6 +380,8 @@ pub fn crit(l: L) -> Vec<u64> {
             v.dedup();
             v.into_iter().map(|x| it.wrap(x)).collect()
         }
+        L::F(16) => vec![0x0000, 0x8000, 0x3c00, 0xbc00, 0x4100, 0x7c00, 0xfc00, 0x7e00, 0x7d00, 0xfd55, 1],
+        L::BF16 => vec![0x0000, 0x8000, 0x3f80, 0xbf80, 0x4020, 0x7f80, 0xff80, 0x7fc0, 0x7f81, 0xff99, 1],
         L::F(32) => [0.0f32, -0.0, 1.0, -1.0, 2.5, f32::INFINITY, f32::NEG_INFINITY]
             .iter()
             .map(|x| u64::from(x.to_bits()))
@@ -386,6 +435,14 @@ impl Rng {
         let e = edges(l);
         match (self.below(8), l) {
             (0..=4, _) => e[self.below(e.len() as u64) as usize],
+            (5 | 6, L::F(16)) => {
+                let exp = 13 + self.below(5);
+                (self.next() & 0x8000) | (exp << 10) | (self.next() & 0x03ff)
+            }
+            (5 | 6, L::BF16) => {
+                let exp = 125 + self.below(5);
+                (self.next() & 0x8000) | (exp << 7) | (self.next() & 0x007f)
+            }
             (5 | 6, L::F(32)) => {
                 let exp = 125 + self.below(5);
                 (self.next() & 0x8000_0000) | (exp << 23) | (self.next() & 0x007f_ffff)
@@ -609,7 +666,6 @@ impl Cx {
         let lane = self.lane(vt.l);
         let bits = self.lane(vt.l.uint());
         let (plane, pbits) = (self.ptr(lane), self.ptr(bits));
-        let wide = vt.l.bits() == 64;
         let f = self.p.func("t.out", &[v], None, |b, p| {
             let x = b.param(0).unwrap();
             let s = b.slot(pv);
@@ -627,16 +683,18 @@ impl Cx {
                 }
                 Canon::Quiet => {
                     let q = b.cast(CastKind::Exact, pbits, s);
-                    let (abs, inf, quiet, qnan, snan) = if wide {
-                        (
+                    let (abs, inf, quiet, qnan, snan) = match vt.l {
+                        L::F(16) => (0x7fff, 0x7c00, 1 << 9, 0x7e00, 0x7d00),
+                        L::F(32) => (0x7fff_ffff, 0x7f80_0000, 1 << 22, 0x7fc0_0000, 0x7fa0_0000),
+                        L::BF16 => (0x7fff, 0x7f80, 1 << 6, 0x7fc0, 0x7fa0),
+                        L::F(_) => (
                             i64::MAX as i128,
                             0x7ff0_0000_0000_0000,
                             1i128 << 51,
                             0x7ff8_0000_0000_0000,
                             0x7ff4_0000_0000_0000,
-                        )
-                    } else {
-                        (0x7fff_ffff, 0x7f80_0000, 1 << 22, 0x7fc0_0000, 0x7fa0_0000)
+                        ),
+                        L::I(..) => unreachable!(),
                     };
                     for k in 0..vt.n {
                         let kk = b.int(i128::from(k));

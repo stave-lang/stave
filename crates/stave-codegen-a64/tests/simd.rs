@@ -278,7 +278,8 @@ fn mask_ops() {
         }
     }
     // select on vectors
-    for vt in all_vts() {
+    let sel_vts: Vec<VT> = all_vts().into_iter().chain(half_vts()).collect();
+    for vt in sel_vts {
         let v = cx.vty(vt);
         let m = cx.mask_of(vt);
         let w = vt.l.bits();
@@ -296,7 +297,7 @@ fn mask_ops() {
 fn shape_ops() {
     use VecOp::*;
     let mut cx = Cx::new(0x54_a9);
-    let all = all_vts();
+    let all: Vec<VT> = all_vts().into_iter().chain(half_vts()).collect();
     for &vt in &all {
         let v = cx.vty(vt);
         let lane = cx.lane(vt.l);
@@ -361,7 +362,7 @@ fn shape_ops() {
                             f,
                             Some(wv),
                             vargs(vt, a),
-                            O::V(wt, Canon::Any),
+                            O::V(wt, Canon::Quiet),
                         );
                     }
                 }
@@ -520,14 +521,20 @@ fn mem_types() -> Vec<VT> {
         (L::I(8, false), 16),
         (L::I(16, true), 8),
         (L::I(32, false), 4),
+        (L::F(16), 8),
+        (L::BF16, 8),
         (L::F(32), 4),
         (L::I(64, false), 2),
         (L::F(64), 2),
         (L::I(8, true), 8),
         (L::I(16, false), 4),
+        (L::F(16), 4),
+        (L::BF16, 4),
         (L::F(32), 2),
         (L::I(8, false), 4),
         (L::I(16, false), 2),
+        (L::F(16), 2),
+        (L::BF16, 2),
         (L::I(8, false), 2),
     ]
     .into_iter()
@@ -855,7 +862,7 @@ fn checked_ops() {
 fn casts() {
     use stave_ir::CastKind::*;
     use stave_ir::arith::cast_allowed;
-    let lanes: Vec<L> = INTS.iter().chain(FLOATS.iter()).copied().collect();
+    let lanes: Vec<L> = INTS.iter().chain(FLOATS.iter()).chain(HALF_FLOATS.iter()).copied().collect();
     for kinds in [vec![Exact, Wrap, Sat, Round], vec![Try]] {
         let mut cx = Cx::new(0xca_57);
         for &kind in &kinds {
@@ -864,6 +871,7 @@ fn casts() {
                     if !cast_allowed(kind, from.cast_ty(), to.cast_ty()) {
                         continue;
                     }
+                    let canon = if from == to { Canon::Exact } else { Canon::Quiet };
                     for n in [2u32, 4, 8, 16] {
                         let (fv, tv) = (VT { l: from, n }, VT { l: to, n });
                         if !fv.fits() || !tv.fits() {
@@ -871,9 +879,9 @@ fn casts() {
                         }
                         let (ft, tt) = (cx.vty(fv), cx.vty(tv));
                         let (ret, out) = if kind == Try {
-                            (cx.option(tt), O::Opt(tv, Canon::Any))
+                            (cx.option(tt), O::Opt(tv, canon))
                         } else {
-                            (tt, O::V(tv, Canon::Any))
+                            (tt, O::V(tv, canon))
                         };
                         let f = cx.wrap_all(VecOp::Cast(kind), &[ft], Some(ret));
                         for a in inputs(&mut cx, fv, 1, 3) {
@@ -886,6 +894,25 @@ fn casts() {
         }
         cx.run(if kinds[0] == Try { "simd-cast-try" } else { "simd-cast" });
     }
+}
+
+/// Constant-operand `splat` of `f16`/`bf16` vectors across every shape.
+#[test]
+fn half_const_splats() {
+    let mut cx = Cx::new(0x16_b1);
+    for vt in half_vts() {
+        let v = cx.vty(vt);
+        let name = vt.name();
+        for bits in edges(vt.l) {
+            let f = cx.p.func("t.splatk", &[], Some(v), |b, _| {
+                let k = vt.l.konst(b, bits);
+                let r = b.inst(stave_ir::Op::Vec(VecOp::Splat), Some(v), &[k]).unwrap();
+                b.ret(Some(r.into()));
+            });
+            cx.case(&format!("vec.splat const {name} {bits:#x}"), f, Some(v), vec![], O::V(vt, Canon::Exact));
+        }
+    }
+    cx.run("simd-half-const-splats");
 }
 
 /// The test of this file that runs each op (the match is exhaustive: a new op must be placed).
@@ -932,7 +959,13 @@ fn values_and_calls() {
     use stave_ir::{Op, Operand};
     let mut cx = Cx::new(0xab_1c);
     let t = cx.p.t;
-    for vt in [VT { l: L::I(32, false), n: 4 }, VT { l: L::I(8, false), n: 4 }, VT { l: L::F(64), n: 2 }] {
+    for vt in [
+        VT { l: L::I(32, false), n: 4 },
+        VT { l: L::I(8, false), n: 4 },
+        VT { l: L::F(64), n: 2 },
+        VT { l: L::F(16), n: 8 },
+        VT { l: L::BF16, n: 4 },
+    ] {
         let v = cx.vty(vt);
         let m = cx.mask_of(vt);
         let w = vt.l.bits();
@@ -1013,7 +1046,8 @@ fn values_and_calls() {
         cx.funcs += 1;
         let not = cx.p.func("t.maskfn", &[m, v], Some(m), |b, _| {
             let (x, y) = (b.param(0).unwrap(), b.param(1).unwrap());
-            let eq = b.op(Op::Vec(VecOp::Eq), m, &[y.into(), y.into()]);
+            let yb = b.op(Op::Vec(VecOp::Bitcast), bv, &[y.into()]);
+            let eq = b.op(Op::Vec(VecOp::Eq), m, &[yb.into(), yb.into()]);
             let r = b.op(Op::Vec(VecOp::MaskXor), m, &[x.into(), eq.into()]);
             b.ret(Some(r.into()));
         });
@@ -1101,6 +1135,8 @@ fn vectors_across_blocks() {
         VT { l: L::F(32), n: 4 },
         VT { l: L::F(32), n: 2 },
         VT { l: L::F(64), n: 2 },
+        VT { l: L::F(16), n: 8 },
+        VT { l: L::BF16, n: 4 },
     ];
     for vt in shapes {
         let v = cx.vty(vt);
@@ -1226,7 +1262,7 @@ fn vectors_across_blocks() {
                 cx.case(&format!("rotating block params {name}"), rotate, Some(v), args, exact);
             }
         }
-        if !vt.l.is_float() {
+        if !matches!(vt.l, L::F(32 | 64)) {
             continue;
         }
         // acc = x * y + acc in place; alt = alt * x + y, which reads alt after writing the result

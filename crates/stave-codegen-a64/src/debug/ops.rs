@@ -94,9 +94,10 @@ impl<'a, 'm> Gen<'a, 'm> {
         match o {
             Operand::Value(v) => Some(self.vty(v)),
             Operand::Const(c) => match self.b.konst(c) {
+                Some(Const::F16(_)) => Some(Ty::Sc(Sc::F16)),
+                Some(Const::BF16(_)) => Some(Ty::Sc(Sc::BF16)),
                 Some(Const::F32(_)) => Some(Ty::Sc(Sc::F32)),
                 Some(Const::F64(_)) => Some(Ty::Sc(Sc::F64)),
-                Some(Const::F16(_) | Const::BF16(_)) => Some(Ty::Bad("f16/bf16 values")),
                 _ => None,
             },
             Operand::Str(_) | Operand::Func(_) => Some(Ty::Fat),
@@ -172,7 +173,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem => {
                 let s = self.sc(ty)?;
                 let v = self.res(i)?;
-                if s.is_fp() {
+                if s.float_bits().is_some() {
                     self.fbin(op, s, arg(0)?, arg(1)?, v)
                 } else {
                     self.ibin(op, s, arg(0)?, arg(1)?, v, site)
@@ -205,6 +206,13 @@ impl<'a, 'm> Gen<'a, 'm> {
             Op::Neg => {
                 let s = self.sc(ty)?;
                 let v = self.res(i)?;
+                if s.is_half() {
+                    let ra = self.use_g(arg(0)?)?;
+                    let rd = self.def_g(v)?;
+                    self.a.logic_imm(Logic::Eor, X, rd, ra, 0x8000)?;
+                    self.a.uxt(rd, rd, Ext::H)?;
+                    return Ok(());
+                }
                 if s.is_fp() {
                     let fa = self.use_f(arg(0)?, s)?;
                     let rd = self.def_f(v)?;
@@ -781,6 +789,9 @@ impl<'a, 'm> Gen<'a, 'm> {
     // ---------------------------------------------------------------- floats
 
     fn fbin(&mut self, op: Op, s: Sc, a: Operand, bo: Operand, v: Value) -> R<()> {
+        if s.is_half() {
+            return Err(unsupported("f16/bf16 scalar arithmetic"));
+        }
         let fp = s.fp();
         if op == Op::Rem {
             self.flush_all()?;
@@ -810,6 +821,51 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
+    /// Converts `bf16` bits in the low 16 bits of `ra` to `f32` bits in `rd`, canonicalizing any
+    /// NaN to a quiet NaN with the same sign (`0x7fc0_0000 | sign`) (clobbers `x15-x17`).
+    pub(super) fn bf16_bits_to_f32(&mut self, ra: Reg, rd: Reg) -> R<()> {
+        self.a.shift_imm(Shift::Lsl, W, S15, ra, 16)?;
+        self.a.logic_imm(Logic::And, W, S16, S15, 0x7fff_ffff)?;
+        self.a.mov_imm(W, S17, 0x7f80_0000)?;
+        self.a.cmp(W, S16, S17)?;
+        self.a.logic_imm(Logic::And, W, S16, S15, 0x8000_0000)?;
+        self.a.logic_imm(Logic::Orr, W, S16, S16, 0x7fc0_0000)?;
+        self.a.csel(W, rd, S16, S15, Cond::Hi)?;
+        Ok(())
+    }
+
+    /// Widens the 16-bit float in bits `0..16` of `ra` to `f32` in `rd` (clobbers `x15-x17`).
+    pub(super) fn half_to_f32(&mut self, ra: Reg, rd: VReg, bf16: bool) -> R<()> {
+        if bf16 {
+            self.bf16_bits_to_f32(ra, S15)?;
+            self.a.fmov_from_gpr(Fp::S, rd, S15)?;
+        } else {
+            self.a.fmov_from_gpr(Fp::S, rd, ra)?;
+            self.a.fcvt_from_f16(Fp::S, rd, rd);
+        }
+        Ok(())
+    }
+
+    /// Float operand `o` of class `s` in a FP register (`f16` / `bf16` widen exactly to `f32`).
+    fn float_in(&mut self, o: Operand, s: Sc) -> R<(VReg, Fp)> {
+        match s {
+            Sc::F32 | Sc::F64 => Ok((self.use_f(o, s)?, s.fp())),
+            Sc::F16 | Sc::BF16 => {
+                let rd = self.tmp_f()?;
+                if let Some(bits) = self.half_bits(o) {
+                    let fb = if s == Sc::F16 { FloatBits::F16 } else { FloatBits::B16 };
+                    let bits32 = u64::from((arith::to_f64(fb, bits) as f32).to_bits());
+                    self.mat_f(rd, Fp::S, bits32)?;
+                } else {
+                    let ra = self.use_g(o)?;
+                    self.half_to_f32(ra, rd, s == Sc::BF16)?;
+                }
+                Ok((rd, Fp::S))
+            }
+            _ => Err(bad("float operand expected")),
+        }
+    }
+
     // ---------------------------------------------------------------- compare / select
 
     /// Emits compare instruction `i` (on int or float scalars) as flags only; the returned
@@ -822,10 +878,10 @@ impl<'a, 'm> Gen<'a, 'm> {
             _ => return Err(bad("compare operands")),
         };
         match self.otype(a).or(self.otype(bo)) {
-            Some(Ty::Sc(s)) if s.is_fp() => {
-                let fa = self.use_f(a, s)?;
-                let fb = self.use_f(bo, s)?;
-                self.a.fcmp(s.fp(), fa, fb);
+            Some(Ty::Sc(s)) if s.float_bits().is_some() => {
+                let (fa, fp) = self.float_in(a, s)?;
+                let (fb, _) = self.float_in(bo, s)?;
+                self.a.fcmp(fp, fa, fb);
                 Ok(fcond(op))
             }
             Some(Ty::Sc(s)) => {
@@ -886,11 +942,11 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.a.mov_imm(X, rd, u64::from(r))?;
                 Ok(())
             }
-            Some(Ty::Sc(s)) if s.is_fp() => {
-                let fa = self.use_f(a, s)?;
-                let fb = self.use_f(bo, s)?;
+            Some(Ty::Sc(s)) if s.float_bits().is_some() => {
+                let (fa, fp) = self.float_in(a, s)?;
+                let (fb, _) = self.float_in(bo, s)?;
                 let rd = self.def_g(v)?;
-                self.a.fcmp(s.fp(), fa, fb);
+                self.a.fcmp(fp, fa, fb);
                 self.a.cset(W, rd, fcond(op))?;
                 Ok(())
             }
@@ -1107,9 +1163,11 @@ impl<'a, 'm> Gen<'a, 'm> {
         let folded = match x {
             Operand::Const(c) => match self.b.konst(c) {
                 Some(Const::Int(k)) => Some((CastTy::Int(IntTy::new(64, k < 0)), k as u64)),
+                Some(Const::F16(b)) => Some((CastTy::Float(FloatBits::F16), u64::from(b))),
+                Some(Const::BF16(b)) => Some((CastTy::Float(FloatBits::B16), u64::from(b))),
                 Some(Const::F32(b)) => Some((CastTy::Float(FloatBits::F32), u64::from(b))),
                 Some(Const::F64(b)) => Some((CastTy::Float(FloatBits::F64), b)),
-                _ => return Err(unsupported("f16/bf16 constants")),
+                None => return Err(bad("constant out of range")),
             },
             _ => None,
         };
@@ -1158,7 +1216,38 @@ impl<'a, 'm> Gen<'a, 'm> {
         src: Payload,
         dst: Payload,
     ) -> R<Option<Reg>> {
+        let want_ok = kind == CastKind::Try;
         match (src, dst) {
+            (Payload::G(ra), Payload::G(rd)) if from.is_half() && to.is_half() => {
+                if from == to {
+                    self.a.uxt(rd, ra, Ext::H)?;
+                    if !want_ok {
+                        return Ok(None);
+                    }
+                    let ok = self.tmp_g()?;
+                    self.a.mov_imm(W, ok, 1)?;
+                    return Ok(Some(ok));
+                }
+                let fx = self.tmp_f()?;
+                self.half_to_f32(ra, fx, from == Sc::BF16)?;
+                if to == Sc::BF16 {
+                    self.f32_to_bf16(fx, rd, want_ok)
+                } else {
+                    self.f_to_f16(fx, Fp::S, rd, want_ok)
+                }
+            }
+            (Payload::G(ra), Payload::G(rd)) if from.is_half() => {
+                let fx = self.tmp_f()?;
+                self.half_to_f32(ra, fx, from == Sc::BF16)?;
+                self.float_to_int(kind, fx, Fp::S, rd, to)
+            }
+            (Payload::G(ra), Payload::G(rd)) if to.is_half() => {
+                if to == Sc::F16 {
+                    self.int_to_f16(ra, from.signed(), rd, want_ok)
+                } else {
+                    self.int_to_bf16(ra, from.signed(), rd, want_ok)
+                }
+            }
             (Payload::G(ra), Payload::G(rd)) => match kind {
                 CastKind::Exact | CastKind::Wrap | CastKind::Round => {
                     self.a.mov(X, rd, ra)?;
@@ -1191,6 +1280,23 @@ impl<'a, 'm> Gen<'a, 'm> {
                     Ok(Some(ok))
                 }
             },
+            (Payload::G(ra), Payload::F(rd, tf)) if from.is_half() => {
+                if from == Sc::F16 {
+                    self.a.fmov_from_gpr(Fp::S, rd, ra)?;
+                    self.a.fcvt_from_f16(tf, rd, rd);
+                } else {
+                    self.half_to_f32(ra, rd, true)?;
+                    if tf == Fp::D {
+                        self.a.fcvt(Fp::D, rd, Fp::S, rd)?;
+                    }
+                }
+                if !want_ok {
+                    return Ok(None);
+                }
+                let ok = self.tmp_g()?;
+                self.a.mov_imm(W, ok, 1)?;
+                Ok(Some(ok))
+            }
             (Payload::G(ra), Payload::F(rd, fp)) => {
                 if from.signed() {
                     self.a.scvtf(fp, rd, X, ra)?;
@@ -1218,52 +1324,19 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.a.logic_reg(Logic::And, W, ok, ok, back, Shift::Lsl, 0)?;
                 Ok(Some(ok))
             }
-            (Payload::F(fx, fp), Payload::G(rd)) => match kind {
-                CastKind::Try => {
-                    let t1 = self.tmp_f()?;
-                    self.a.fp_un(FpUn::RintZ, fp, t1, fx);
-                    self.a.fcmp(fp, t1, fx);
-                    let ok = self.tmp_g()?;
-                    self.a.cset(W, ok, Cond::Eq)?;
-                    let (tmin, tmax) = to.range();
-                    let c2 = self.tmp_g()?;
-                    self.mat_f(t1, fp, fbits(tmin as f64, fp))?;
-                    self.a.fcmp(fp, fx, t1);
-                    self.a.cset(W, c2, Cond::Ge)?;
-                    self.a.logic_reg(Logic::And, W, ok, ok, c2, Shift::Lsl, 0)?;
-                    self.mat_f(t1, fp, fbits((tmax + 1) as f64, fp))?;
-                    self.a.fcmp(fp, fx, t1);
-                    self.a.cset(W, c2, Cond::Mi)?;
-                    self.a.logic_reg(Logic::And, W, ok, ok, c2, Shift::Lsl, 0)?;
-                    if to.signed() {
-                        self.a.fcvtzs(X, rd, fp, fx)?;
+            (Payload::F(fx, fp), Payload::G(rd)) => {
+                if to == Sc::F16 {
+                    return self.f_to_f16(fx, fp, rd, want_ok);
+                }
+                if to == Sc::BF16 {
+                    return if fp == Fp::S {
+                        self.f32_to_bf16(fx, rd, want_ok)
                     } else {
-                        self.a.fcvtzu(X, rd, fp, fx)?;
-                    }
-                    Ok(Some(ok))
+                        self.f64_to_bf16(fx, rd, want_ok)
+                    };
                 }
-                _ => {
-                    match (to.bits(), to.signed()) {
-                        (64, true) => self.a.fcvtzs(X, rd, fp, fx)?,
-                        (64, false) => self.a.fcvtzu(X, rd, fp, fx)?,
-                        (32, true) => {
-                            self.a.fcvtzs(W, rd, fp, fx)?;
-                            self.a.sxt(X, rd, rd, Ext::W)?;
-                        }
-                        (32, false) => self.a.fcvtzu(W, rd, fp, fx)?,
-                        (_, true) => {
-                            self.a.fcvtzs(W, rd, fp, fx)?;
-                            self.a.sxt(X, rd, rd, Ext::W)?;
-                            self.clamp(rd, Sc::Int { bits: 32, signed: true }.range(), true, to)?;
-                        }
-                        (_, false) => {
-                            self.a.fcvtzu(W, rd, fp, fx)?;
-                            self.clamp(rd, Sc::U32.range(), false, to)?;
-                        }
-                    }
-                    Ok(None)
-                }
-            },
+                self.float_to_int(kind, fx, fp, rd, to)
+            }
             (Payload::F(fx, ff), Payload::F(rd, tf)) => {
                 if kind == CastKind::Try && ff == Fp::D && tf == Fp::S {
                     let ok = self.tmp_g()?;
@@ -1290,6 +1363,250 @@ impl<'a, 'm> Gen<'a, 'm> {
                 Ok(Some(ok))
             }
         }
+    }
+
+    fn float_to_int(&mut self, kind: CastKind, fx: VReg, fp: Fp, rd: Reg, to: Sc) -> R<Option<Reg>> {
+        match kind {
+            CastKind::Try => {
+                let t1 = self.tmp_f()?;
+                self.a.fp_un(FpUn::RintZ, fp, t1, fx);
+                self.a.fcmp(fp, t1, fx);
+                let ok = self.tmp_g()?;
+                self.a.cset(W, ok, Cond::Eq)?;
+                let (tmin, tmax) = to.range();
+                let c2 = self.tmp_g()?;
+                self.mat_f(t1, fp, fbits(tmin as f64, fp))?;
+                self.a.fcmp(fp, fx, t1);
+                self.a.cset(W, c2, Cond::Ge)?;
+                self.a.logic_reg(Logic::And, W, ok, ok, c2, Shift::Lsl, 0)?;
+                self.mat_f(t1, fp, fbits((tmax + 1) as f64, fp))?;
+                self.a.fcmp(fp, fx, t1);
+                self.a.cset(W, c2, Cond::Mi)?;
+                self.a.logic_reg(Logic::And, W, ok, ok, c2, Shift::Lsl, 0)?;
+                if to.signed() {
+                    self.a.fcvtzs(X, rd, fp, fx)?;
+                } else {
+                    self.a.fcvtzu(X, rd, fp, fx)?;
+                }
+                Ok(Some(ok))
+            }
+            _ => {
+                match (to.bits(), to.signed()) {
+                    (64, true) => self.a.fcvtzs(X, rd, fp, fx)?,
+                    (64, false) => self.a.fcvtzu(X, rd, fp, fx)?,
+                    (32, true) => {
+                        self.a.fcvtzs(W, rd, fp, fx)?;
+                        self.a.sxt(X, rd, rd, Ext::W)?;
+                    }
+                    (32, false) => self.a.fcvtzu(W, rd, fp, fx)?,
+                    (_, true) => {
+                        self.a.fcvtzs(W, rd, fp, fx)?;
+                        self.a.sxt(X, rd, rd, Ext::W)?;
+                        self.clamp(rd, Sc::Int { bits: 32, signed: true }.range(), true, to)?;
+                    }
+                    (_, false) => {
+                        self.a.fcvtzu(W, rd, fp, fx)?;
+                        self.clamp(rd, Sc::U32.range(), false, to)?;
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn f_to_f16(&mut self, fx: VReg, ff: Fp, rd: Reg, want_ok: bool) -> R<Option<Reg>> {
+        let t = self.tmp_f()?;
+        self.a.fcvt_to_f16(t, ff, fx);
+        self.a.fmov_to_gpr(Fp::S, rd, t)?;
+        self.a.uxt(rd, rd, Ext::H)?;
+        if !want_ok {
+            return Ok(None);
+        }
+        let ok = self.tmp_g()?;
+        let back = self.tmp_f()?;
+        self.a.fcvt_from_f16(ff, back, t);
+        self.a.fcmp(ff, back, fx);
+        self.a.cset(W, ok, Cond::Eq)?;
+        let c2 = self.tmp_g()?;
+        self.a.cset(W, c2, Cond::Vs)?;
+        self.a.logic_reg(Logic::Orr, W, ok, ok, c2, Shift::Lsl, 0)?;
+        Ok(Some(ok))
+    }
+
+    fn int_to_f16(&mut self, ra: Reg, signed: bool, rd: Reg, want_ok: bool) -> R<Option<Reg>> {
+        // Every 64-bit integer fits the f16 threshold without double-rounding through f64.
+        let t = self.tmp_f()?;
+        if signed {
+            self.a.scvtf(Fp::D, t, X, ra)?;
+        } else {
+            self.a.ucvtf(Fp::D, t, X, ra)?;
+        }
+        self.a.fcvt_to_f16(t, Fp::D, t);
+        self.a.fmov_to_gpr(Fp::S, rd, t)?;
+        self.a.uxt(rd, rd, Ext::H)?;
+        if !want_ok {
+            return Ok(None);
+        }
+        let ok = self.tmp_g()?;
+        let back = self.tmp_f()?;
+        let back_g = self.tmp_g()?;
+        // Reject infinities before converting back, since fcvtzs/fcvtzu saturate them into int bounds.
+        self.a.logic_imm(Logic::And, W, ok, rd, 0x7c00)?;
+        self.a.mov_imm(W, S15, 0x7c00)?;
+        self.a.cmp(W, ok, S15)?;
+        self.a.cset(W, ok, Cond::Ne)?;
+        self.a.fcvt_from_f16(Fp::D, back, t);
+        if signed {
+            self.a.fcvtzs(X, back_g, Fp::D, back)?;
+        } else {
+            self.a.fcvtzu(X, back_g, Fp::D, back)?;
+        }
+        self.a.cmp(X, back_g, ra)?;
+        self.a.cset(W, back_g, Cond::Eq)?;
+        self.a.logic_reg(Logic::And, W, ok, ok, back_g, Shift::Lsl, 0)?;
+        Ok(Some(ok))
+    }
+
+    fn f32_to_bf16(&mut self, fx: VReg, rd: Reg, want_ok: bool) -> R<Option<Reg>> {
+        self.a.fmov_to_gpr(Fp::S, rd, fx)?;
+        let ok = if want_ok {
+            let ok = self.tmp_g()?;
+            self.a.tst_imm(X, rd, 0xffff)?;
+            self.a.cset(W, ok, Cond::Eq)?;
+            Some(ok)
+        } else {
+            None
+        };
+        // NaN: preserve sign and make quiet. Non-NaN: add 0x7fff + lsb and take the top 16 bits.
+        self.a.shift_imm(Shift::Lsr, W, S16, rd, 16)?;
+        self.a.logic_imm(Logic::And, W, S16, S16, 0x8000)?;
+        self.a.logic_imm(Logic::Orr, W, S16, S16, 0x7fc0)?;
+        self.a.shift_imm(Shift::Lsr, W, S17, rd, 16)?;
+        self.a.logic_imm(Logic::And, W, S17, S17, 1)?;
+        self.a.mov_imm(W, S15, 0x7fff)?;
+        self.a.add(X, S17, S17, S15)?;
+        self.a.add(X, S17, rd, S17)?;
+        self.a.shift_imm(Shift::Lsr, W, S17, S17, 16)?;
+        self.a.logic_imm(Logic::And, W, S15, rd, 0x7fff_ffff)?;
+        self.a.mov_imm(W, rd, 0x7f80_0000)?;
+        self.a.cmp(W, S15, rd)?;
+        self.a.csel(W, rd, S16, S17, Cond::Hi)?;
+        if let Some(ok) = ok {
+            self.a.cset(W, S15, Cond::Hi)?;
+            self.a.logic_reg(Logic::Orr, W, ok, ok, S15, Shift::Lsl, 0)?;
+        }
+        Ok(ok)
+    }
+
+    fn f64_to_bf16(&mut self, fx: VReg, rd: Reg, want_ok: bool) -> R<Option<Reg>> {
+        // Direct RNE in GPRs avoids double-rounding through f32.
+        let bits = self.tmp_g()?;
+        let exp = self.tmp_g()?;
+        let (l_special, l_sub, l_zero, l_round, l_done) = (
+            self.a.new_label(),
+            self.a.new_label(),
+            self.a.new_label(),
+            self.a.new_label(),
+            self.a.new_label(),
+        );
+        self.a.fmov_to_gpr(Fp::D, bits, fx)?;
+        self.a.logic_imm(Logic::And, X, S15, bits, 0x7fff_ffff_ffff_ffff)?;
+        self.a.shift_imm(Shift::Lsr, X, exp, S15, 52)?;
+        self.a.cmp_imm(X, exp, 1151)?;
+        self.a.b_cond(Cond::Hs, l_special)?;
+        self.a.cmp_imm(X, exp, 889)?;
+        self.a.b_cond(Cond::Lo, l_zero)?;
+        self.a.cmp_imm(X, exp, 897)?;
+        self.a.b_cond(Cond::Lo, l_sub)?;
+        self.a.mov_imm(X, S16, 896u64 << 52)?;
+        self.a.sub(X, S15, S15, S16)?;
+        self.a.shift_imm(Shift::Lsr, X, rd, S15, 45)?;
+        self.a.shift_imm(Shift::Lsl, X, S15, S15, 19)?;
+        self.a.b(l_round)?;
+        self.a.bind(l_sub)?;
+        self.a.logic_imm(Logic::And, X, S15, S15, 0x000f_ffff_ffff_ffff)?;
+        self.a.logic_imm(Logic::Orr, X, S15, S15, 1u64 << 52)?;
+        self.a.mov_imm(X, S16, 942)?;
+        self.a.sub(X, S16, S16, exp)?;
+        self.a.shift_reg(Shift::Lsr, X, rd, S15, S16)?;
+        self.a.mov_imm(X, S17, 64)?;
+        self.a.sub(X, S16, S17, S16)?;
+        self.a.shift_reg(Shift::Lsl, X, S15, S15, S16)?;
+        self.a.bind(l_round)?;
+        self.a.logic_imm(Logic::And, X, S16, rd, 1)?;
+        self.a.add(X, S15, S15, S16)?;
+        self.a.mov_imm(X, S16, 0x8000_0000_0000_0000)?;
+        self.a.cmp(X, S15, S16)?;
+        self.a.cset(W, S16, Cond::Hi)?;
+        self.a.add(X, rd, rd, S16)?;
+        self.a.b(l_done)?;
+        self.a.bind(l_zero)?;
+        self.a.mov(X, rd, ZR)?;
+        self.a.b(l_done)?;
+        self.a.bind(l_special)?;
+        self.a.mov_imm(X, S16, 0x7ff0_0000_0000_0000)?;
+        self.a.cmp(X, S15, S16)?;
+        self.a.mov_imm(X, rd, 0x7f80)?;
+        self.a.mov_imm(X, S16, 0x7fc0)?;
+        self.a.csel(X, rd, S16, rd, Cond::Hi)?;
+        self.a.bind(l_done)?;
+        self.a.shift_imm(Shift::Lsr, X, S15, bits, 48)?;
+        self.a.logic_imm(Logic::And, X, S15, S15, 0x8000)?;
+        self.a.logic_reg(Logic::Orr, X, rd, rd, S15, Shift::Lsl, 0)?;
+        if !want_ok {
+            return Ok(None);
+        }
+        let ok = self.tmp_g()?;
+        let back = self.tmp_f()?;
+        self.a.shift_imm(Shift::Lsl, W, S15, rd, 16)?;
+        self.a.fmov_from_gpr(Fp::S, back, S15)?;
+        self.a.fcvt(Fp::D, back, Fp::S, back)?;
+        self.a.fcmp(Fp::D, back, fx);
+        self.a.cset(W, ok, Cond::Eq)?;
+        self.a.cset(W, S15, Cond::Vs)?;
+        self.a.logic_reg(Logic::Orr, W, ok, ok, S15, Shift::Lsl, 0)?;
+        Ok(Some(ok))
+    }
+
+    fn int_to_bf16(&mut self, ra: Reg, signed: bool, rd: Reg, want_ok: bool) -> R<Option<Reg>> {
+        // Direct RNE in GPRs avoids double-rounding 64-bit ints through f64.
+        let abs_v = self.tmp_g()?;
+        let lz = self.tmp_g()?;
+        let low = self.tmp_g()?;
+        if signed {
+            self.a.cmp_imm(X, ra, 0)?;
+            self.a.csneg(X, abs_v, ra, ra, Cond::Ge)?;
+        } else {
+            self.a.mov(X, abs_v, ra)?;
+        }
+        self.a.clz(X, lz, abs_v)?;
+        self.a.shift_reg(Shift::Lsl, X, low, abs_v, lz)?;
+        self.a.shift_imm(Shift::Lsr, X, rd, low, 56)?;
+        self.a.shift_imm(Shift::Lsl, X, low, low, 8)?;
+        let ok = if want_ok {
+            let ok = self.tmp_g()?;
+            self.a.cmp_imm(X, low, 0)?;
+            self.a.cset(W, ok, Cond::Eq)?;
+            Some(ok)
+        } else {
+            None
+        };
+        self.a.logic_imm(Logic::And, X, S15, rd, 1)?;
+        self.a.add(X, low, low, S15)?;
+        self.a.mov_imm(X, S15, 0x8000_0000_0000_0000)?;
+        self.a.cmp(X, low, S15)?;
+        self.a.cset(W, S15, Cond::Hi)?;
+        self.a.mov_imm(X, S16, 189)?;
+        self.a.sub(X, S16, S16, lz)?;
+        self.a.addsub_reg(AddSub::Add, X, rd, rd, S16, Shift::Lsl, 7)?;
+        self.a.add(X, rd, rd, S15)?;
+        self.a.cmp_imm(X, abs_v, 0)?;
+        self.a.csel(X, rd, rd, ZR, Cond::Ne)?;
+        if signed {
+            self.a.logic_imm(Logic::And, X, S15, ra, 0x8000_0000_0000_0000)?;
+            self.a.logic_reg(Logic::Orr, X, rd, rd, S15, Shift::Lsr, 48)?;
+        }
+        Ok(ok)
     }
 
     /// `ok = value in ra (of type from) fits to`.

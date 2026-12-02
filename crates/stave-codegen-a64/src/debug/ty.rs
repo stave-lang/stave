@@ -19,6 +19,8 @@ pub(crate) enum Sc {
     Char,
     /// Thin pointer or fn value.
     Ptr,
+    F16,
+    BF16,
     F32,
     F64,
 }
@@ -29,6 +31,20 @@ impl Sc {
 
     pub(crate) fn is_fp(self) -> bool {
         matches!(self, Sc::F32 | Sc::F64)
+    }
+
+    pub(crate) fn is_half(self) -> bool {
+        matches!(self, Sc::F16 | Sc::BF16)
+    }
+
+    pub(crate) fn float_bits(self) -> Option<FloatBits> {
+        match self {
+            Sc::F16 => Some(FloatBits::F16),
+            Sc::BF16 => Some(FloatBits::B16),
+            Sc::F32 => Some(FloatBits::F32),
+            Sc::F64 => Some(FloatBits::F64),
+            _ => None,
+        }
     }
 
     pub(crate) fn fp(self) -> Fp {
@@ -44,6 +60,7 @@ impl Sc {
         match self {
             Sc::Int { bits, .. } => bits,
             Sc::Bool => 1,
+            Sc::F16 | Sc::BF16 => 16,
             Sc::Char | Sc::F32 => 32,
             Sc::Ptr | Sc::F64 => 64,
         }
@@ -58,7 +75,7 @@ impl Sc {
         match self {
             Sc::Bool => MemSize::B,
             Sc::Int { bits: 8, .. } => MemSize::B,
-            Sc::Int { bits: 16, .. } => MemSize::H,
+            Sc::Int { bits: 16, .. } | Sc::F16 | Sc::BF16 => MemSize::H,
             Sc::Int { bits: 32, .. } | Sc::Char | Sc::F32 => MemSize::W,
             _ => MemSize::X,
         }
@@ -72,6 +89,8 @@ impl Sc {
             Sc::Bool => CastTy::Bool,
             Sc::Char => CastTy::Char,
             Sc::Ptr => CastTy::Ptr,
+            Sc::F16 => CastTy::Float(FloatBits::F16),
+            Sc::BF16 => CastTy::Float(FloatBits::B16),
             Sc::F32 => CastTy::Float(FloatBits::F32),
             Sc::F64 => CastTy::Float(FloatBits::F64),
         }
@@ -90,7 +109,7 @@ pub(crate) enum LaneKind {
     Int {
         signed: bool,
     },
-    Float,
+    Float(FloatBits),
     /// Mask lanes: all ones (set) or zero.
     Mask,
 }
@@ -124,14 +143,27 @@ impl VTy {
     }
 
     pub(crate) fn is_float(self) -> bool {
-        self.kind == LaneKind::Float
+        matches!(self.kind, LaneKind::Float(_))
+    }
+
+    pub(crate) fn float_bits(self) -> Option<FloatBits> {
+        match self.kind {
+            LaneKind::Float(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_half(self) -> bool {
+        matches!(self.kind, LaneKind::Float(FloatBits::F16 | FloatBits::B16))
     }
 
     /// The scalar class of one lane (a mask lane counts as an unsigned int).
     pub(crate) fn sc(self) -> Sc {
-        match (self.kind, self.lane) {
-            (LaneKind::Float, Lane::S) => Sc::F32,
-            (LaneKind::Float, _) => Sc::F64,
+        match self.kind {
+            LaneKind::Float(FloatBits::F16) => Sc::F16,
+            LaneKind::Float(FloatBits::B16) => Sc::BF16,
+            LaneKind::Float(FloatBits::F32) => Sc::F32,
+            LaneKind::Float(FloatBits::F64) => Sc::F64,
             _ => Sc::Int { bits: self.lane.bits() as u8, signed: self.signed() },
         }
     }
@@ -200,9 +232,10 @@ pub(crate) fn classify(types: &TypeTable, layouts: &Layouts, t: TypeId) -> Ty {
             },
             signed: *signed,
         }),
+        Some(TypeKey::Float(FloatBits::F16)) => Ty::Sc(Sc::F16),
+        Some(TypeKey::Float(FloatBits::B16)) => Ty::Sc(Sc::BF16),
         Some(TypeKey::Float(FloatBits::F32)) => Ty::Sc(Sc::F32),
         Some(TypeKey::Float(FloatBits::F64)) => Ty::Sc(Sc::F64),
-        Some(TypeKey::Float(_)) => Ty::Bad("f16/bf16 values"),
         Some(TypeKey::Bool) => Ty::Sc(Sc::Bool),
         Some(TypeKey::Char) => Ty::Sc(Sc::Char),
         Some(TypeKey::Ref { inner, .. } | TypeKey::RawPtr { inner, .. }) => {
@@ -235,9 +268,7 @@ fn vector(types: &TypeTable, t: TypeId) -> Ty {
     let (bits, n, kind) = match types.key(t) {
         Some(TypeKey::Vec { lane, n: Lanes(n) }) => match simd::lane_ty(types, *lane) {
             Some(LaneTy::Int(it)) => (u32::from(it.bits), u32::from(*n), LaneKind::Int { signed: it.signed }),
-            Some(LaneTy::Float(FloatBits::F32)) => (32, u32::from(*n), LaneKind::Float),
-            Some(LaneTy::Float(FloatBits::F64)) => (64, u32::from(*n), LaneKind::Float),
-            Some(LaneTy::Float(_)) => return Ty::Bad("f16/bf16 vector lanes"),
+            Some(LaneTy::Float(f)) => (u32::from(f.width()), u32::from(*n), LaneKind::Float(f)),
             None => return Ty::Bad("vector lane type"),
         },
         Some(TypeKey::Mask { width, n: Lanes(n) }) => (u32::from(*width), u32::from(*n), LaneKind::Mask),

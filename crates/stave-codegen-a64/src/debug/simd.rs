@@ -47,7 +47,7 @@ use stave_ir::arith::IntTy;
 use stave_ir::divmagic::{DivPlan, div_plan};
 use stave_ir::layout::Shape;
 use stave_ir::simd::{self, VecOp};
-use stave_ir::{CastKind, Operand, PanicKind, Site, TypeId, Value};
+use stave_ir::{CastKind, FloatBits, Operand, PanicKind, Site, TypeId, Value};
 
 use super::emit::{Gen, S15, S16, S17, SP, W, X, ZR};
 use super::ops::Payload;
@@ -131,7 +131,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         match op {
             Add | Sub | Mul | Div | AddWrap | SubWrap | AddSat | SubSat | And | Or | Xor | Andnot
             | MaskAnd | MaskOr | MaskXor => true,
-            Min | Max => vt.is_float() || vt.lane != Lane::D,
+            Min | Max => (vt.is_float() && !vt.is_half()) || vt.lane != Lane::D,
             MulWrap => vt.lane != Lane::D,
             // the addend is copied to the result first
             Fma => {
@@ -312,7 +312,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             Splat => {
                 let v = self.res(i)?;
                 let vt = self.vt_of(ty)?;
-                let rd = if vt.is_float() {
+                let rd = if vt.sc().is_fp() {
                     let fx = self.use_f(arg(0)?, vt.sc())?;
                     let rd = self.dst_vec(v)?;
                     self.a.dup_elem(vt.arr(), rd, fx, 0)?;
@@ -345,6 +345,9 @@ impl<'a, 'm> Gen<'a, 'm> {
             Fma => {
                 let v = self.res(i)?;
                 let (a, vt) = self.use_v(arg(0)?)?;
+                if vt.is_half() {
+                    return Err(unsupported("f16/bf16 vector arithmetic"));
+                }
                 let (c, _) = self.use_v(arg(1)?)?;
                 let (d, _) = self.use_v(arg(2)?)?;
                 let rd = self.dst_vec(v)?;
@@ -364,6 +367,9 @@ impl<'a, 'm> Gen<'a, 'm> {
             ReduceAddOrdered => {
                 let v = self.res(i)?;
                 let (a, vt) = self.use_v(arg(0)?)?;
+                if vt.is_half() {
+                    return Err(unsupported("f16/bf16 vector arithmetic"));
+                }
                 let sc = vt.sc();
                 let init = self.use_f(arg(1)?, sc)?;
                 let t = self.tmp_f()?;
@@ -377,6 +383,9 @@ impl<'a, 'm> Gen<'a, 'm> {
             ScanAdd => {
                 let v = self.res(i)?;
                 let (a, vt) = self.use_v(arg(0)?)?;
+                if vt.is_half() {
+                    return Err(unsupported("f16/bf16 vector arithmetic"));
+                }
                 let fp = vt.sc().fp();
                 let (rd, acc, t) = (self.tmp_f()?, self.tmp_f()?, self.tmp_f()?);
                 self.a.vmov(B16, rd, a)?;
@@ -437,6 +446,16 @@ impl<'a, 'm> Gen<'a, 'm> {
                 let v = self.res(i)?;
                 let (a, from) = self.use_v(arg(0)?)?;
                 let rd = self.tmp_f()?;
+                if from.float_bits() == Some(FloatBits::B16) {
+                    let half = from.lanes() / 2;
+                    let start = if op == WidenHi { half } else { 0 };
+                    for k in 0..half {
+                        self.a.umov(Lane::H, S15, a, start + k)?;
+                        self.bf16_bits_to_f32(S15, S15)?;
+                        self.a.ins_gpr(Lane::S, rd, k, S15)?;
+                    }
+                    return self.set_v(v, rd);
+                }
                 // the upper half: the `2` form of a 128-bit source, else moved down first
                 let (src, arr) = if op == WidenLo {
                     (a, half_arr(from.lane))
@@ -577,7 +596,12 @@ impl<'a, 'm> Gen<'a, 'm> {
             _ => VFpUn::RintZ,
         };
         match op {
-            Neg | Abs | Sqrt | Floor | Ceil | Round | Trunc => self.a.vfp_un(fp(op), arr, rd, a)?,
+            Neg | Abs | Sqrt | Floor | Ceil | Round | Trunc => {
+                if vt.is_half() {
+                    return Err(unsupported("f16/bf16 vector arithmetic"));
+                }
+                self.a.vfp_un(fp(op), arr, rd, a)?;
+            }
             AbsWrap if vt.signed() => self.a.vint_un(VIntUn::Abs, arr, rd, a)?,
             Not | MaskNot => self.a.vint_un(VIntUn::Not, B16, rd, a)?,
             Popcount => {
@@ -606,6 +630,9 @@ impl<'a, 'm> Gen<'a, 'm> {
     /// A lane-wise op of two operands of the result's type: `a`, `c` into `rd` (neither of them).
     fn binary(&mut self, op: VecOp, vt: VTy, rd: VReg, a: VReg, c: VReg) -> R<()> {
         use VecOp::*;
+        if vt.is_half() {
+            return Err(unsupported("f16/bf16 vector arithmetic"));
+        }
         let arr = vt.arr();
         let signed = vt.signed();
         match op {
@@ -976,6 +1003,9 @@ impl<'a, 'm> Gen<'a, 'm> {
         use VecOp::*;
         let v = self.res(i)?;
         let (a, vt) = self.use_v(a)?;
+        if vt.is_half() {
+            return Err(unsupported("f16/bf16 vector comparisons"));
+        }
         let (c, _) = self.use_v(c)?;
         let rd = self.dst_vec(v)?;
         let arr = vt.arr();
@@ -1009,8 +1039,11 @@ impl<'a, 'm> Gen<'a, 'm> {
         use VecOp::*;
         let v = self.res(i)?;
         let (a, vt) = self.use_v(a)?;
-        let arr = vt.arr();
         let float = vt.is_float();
+        if float && vt.is_half() {
+            return Err(unsupported("f16/bf16 vector arithmetic"));
+        }
+        let arr = vt.arr();
         let max = op == ReduceMax;
         let t = self.tmp_f()?;
         // across-lanes instructions fold the whole register: only when it holds exactly the
@@ -1113,7 +1146,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         let (fs, ts) = (from.sc(), to.sc());
         for k in 0..from.lanes() {
             let mark = self.tmp_mark();
-            let src = if from.is_float() {
+            let src = if fs.is_fp() {
                 let f = self.tmp_f()?;
                 self.a.dup_scalar(from.lane, f, a, k)?;
                 Payload::F(f, fs.fp())
@@ -1122,8 +1155,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.lane_get(g, a, from.lane, k, from.signed())?;
                 Payload::G(g)
             };
-            let dst =
-                if to.is_float() { Payload::F(self.tmp_f()?, ts.fp()) } else { Payload::G(self.tmp_g()?) };
+            let dst = if ts.is_fp() { Payload::F(self.tmp_f()?, ts.fp()) } else { Payload::G(self.tmp_g()?) };
             let ok = self.cast_core(kind, fs, ts, src, dst)?;
             match dst {
                 Payload::G(g) => self.a.ins_gpr(to.lane, rd, k, g)?,
@@ -1145,14 +1177,17 @@ impl<'a, 'm> Gen<'a, 'm> {
         match (from.is_float(), to.is_float()) {
             (false, false) if kind == CastKind::Sat => self.int_sat(from, to, rd, a)?,
             (false, false) => self.resize(from.signed(), fl, tl, rd, a)?,
-            (true, true) => match (fl, tl) {
-                (Lane::S, Lane::D) => self.a.fcvtl(Arr::S2, rd, a)?,
-                (Lane::D, Lane::S) => self.a.fcvtn(Arr::S2, rd, a)?,
-                _ => self.a.vmov(B16, rd, a)?,
+            (true, true) => match (from.float_bits(), to.float_bits()) {
+                (Some(ff), Some(tf)) if ff == tf => self.a.vmov(B16, rd, a)?,
+                (Some(FloatBits::F16), Some(FloatBits::F32)) => self.a.fcvtl(Arr::H4, rd, a)?,
+                (Some(FloatBits::F32), Some(FloatBits::F16)) => self.a.fcvtn(Arr::H4, rd, a)?,
+                (Some(FloatBits::F32), Some(FloatBits::F64)) => self.a.fcvtl(Arr::S2, rd, a)?,
+                (Some(FloatBits::F64), Some(FloatBits::F32)) => self.a.fcvtn(Arr::S2, rd, a)?,
+                _ => return Ok(false),
             },
             (false, true) => {
                 // one rounding: the conversion runs at the float's width on the widened ints
-                if (fl as u32) > (tl as u32) {
+                if to.is_half() || (fl as u32) > (tl as u32) {
                     return Ok(false);
                 }
                 self.resize(from.signed(), fl, tl, rd, a)?;
@@ -1163,6 +1198,9 @@ impl<'a, 'm> Gen<'a, 'm> {
                 }
             }
             (true, false) => {
+                if from.is_half() {
+                    return Ok(false);
+                }
                 // saturating at the float's width (f32 → 64-bit ints: at f64, exactly), then a
                 // saturating narrow
                 let signed = to.signed();

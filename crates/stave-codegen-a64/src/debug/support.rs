@@ -381,7 +381,7 @@ fn main_stub(main: SymbolId, ret: Option<Ty>) -> R<FuncCode> {
         Some(Ty::Sc(Sc::Int { bits: 32, signed: true })) => {
             a.sxt(Width::X, Reg::xn(0), Reg::xn(0), Ext::W)?
         }
-        Some(Ty::Sc(s)) if !s.is_fp() => {}
+        Some(Ty::Sc(s)) if s.float_bits().is_none() => {}
         _ => return Err(unsupported("main must return an integer or unit")),
     }
     a.ldp(Width::X, fp, lr, Addr::Post(sp, 16))?;
