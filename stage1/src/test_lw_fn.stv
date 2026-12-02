@@ -1,11 +1,11 @@
 // Unit tests of the fn state of lowering (`lw_fn`, `lw_join`, `lw_place`, `lw_call`) on the
 // real checked front-end tables without other lowering parts filled in yet: frame dispatch,
 // local and closure ownership, slot pointer types, environment bindings and states, constant
-// tracking, joins (`assigned_in`, `edge`, `edge_state`, `merge_states`, closed `br_join`),
-// places (`place_of`, `ty_of`, `operand_of`, `ref_operand`, `peek`, `take`, `read`, `deref`,
-// projections, `local_place`, `place_root`, `chain_root`), job lists (`req_inst` with implied
-// `cpu_init`, `req_glue`, `req_closure`, `string`, `intrinsic`, `site`), call results,
-// rejecting arms, and nested-frame shapes.
+// tracking, joins (`assigned_in`, `edge`, `edge_state`, `merge_states`, `enter`, `enter_live`,
+// closed `br_join`), places (`place_of`, `ty_of`, `operand_of`, `ref_operand`, `peek`, `take`,
+// `read`, `deref`, projections, `local_place`, `place_root`, `chain_root`), job lists
+// (`req_inst` with implied `cpu_init`, `req_glue`, `req_closure`, `string`, `intrinsic`, `site`),
+// call results, rejecting arms, and nested-frame shapes.
 import bkinds;
 import captures;
 import consteval;
@@ -428,6 +428,88 @@ test fn join_edge_merges_states_and_filters_by_lifetime() {
     // switch_to is stubbed without the builder, but enter still restores env and owner states
     debug.assert(lo.f.vals.as_slice()[2] == lw.opnd(model.O_VALUE, 11), "enter binds join param to SSA local");
     debug.assert(lo.st(0) == lw.FULL && lo.st(1) == lw.GONE && lo.st(7) == lw.FULL, "enter restores merged states and clears inner local");
+}
+
+test fn join_enter_zero_edge_clears_inner_drop_locals() {
+    let (c, mut lo) = build_cx("fn f() {}\n");
+    start_job(&c, &mut lo, "f");
+    let x = mk_in(&c);
+    let u32_t = lo.t_u32();
+    // 0: outer drop local (10 < 50); 1: boundary inner drop (50 >= 50); 2: inner drop (60 >= 50)
+    // 3: outer SSA local (12 < 50); 4: inner non-drop local (65 >= 50)
+    let _ = lo.add_owner(10, u32_t, true, true, false);
+    let _ = lo.add_owner(50, u32_t, true, true, false);
+    let _ = lo.add_owner(60, u32_t, true, true, false);
+    let _ = lo.add_owner(12, u32_t, false, false, false);
+    let _ = lo.add_owner(65, u32_t, false, false, false);
+    let none = vec.Vec::<u32>.new();
+    lo.fresh_fs(none.as_slice(), u32_t);
+    // 5: drop temporary (`l_node == NONE >= 50`, `l_temp == true`) must stay untouched by local cleanup
+    let _ = lo.add_owner(NONE, u32_t, true, true, true);
+
+    // join 0: zero-edge join (`j_st_lo == NONE`), binds SSA local 3 to param 11
+    lo.f.j_blk.push(1);
+    lo.f.j_pre_lo.push(0);
+    lo.f.j_pre_n.push(1);
+    lo.f.j_loc_lo.push(0);
+    lo.f.j_loc_n.push(1);
+    lo.f.jl.push(3);
+    lo.f.j_par_lo.push(1);
+    lo.f.j_par_n.push(1);
+    lo.f.jv.push(10);
+    lo.f.jv.push(11);
+    lo.f.j_st_lo.push(NONE);
+    lo.f.j_st_n.push(0);
+    lo.f.j_outer.push(50);
+    lo.f.j_stmts.push(0);
+    lo.f.j_scopes.push(0);
+
+    // join 1: reached join for enter_live comparison
+    lo.f.j_blk.push(2);
+    lo.f.j_pre_lo.push(0);
+    lo.f.j_pre_n.push(0);
+    lo.f.j_loc_lo.push(0);
+    lo.f.j_loc_n.push(0);
+    lo.f.j_par_lo.push(0);
+    lo.f.j_par_n.push(0);
+    lo.f.j_st_lo.push(NONE);
+    lo.f.j_st_n.push(0);
+    lo.f.j_outer.push(50);
+    lo.f.j_stmts.push(0);
+    lo.f.j_scopes.push(0);
+    let empty = vec.Vec::<u64>.new();
+    lo.edge(&x, 1, empty.as_slice());
+
+    lo.set_st(0, lw.FULL);
+    lo.set_st(1, lw.FULL);
+    lo.set_st(2, lw.FULL);
+    lo.set_st(4, lw.FULL);
+    lo.set_st(5, lw.FULL);
+    lo.f.vals.as_mut_slice()[3] = lw.NO;
+    lo.enter(&x, 0);
+    debug.assert(lo.f.vals.as_slice()[3] == lw.opnd(model.O_VALUE, 11), "zero-edge enter binds join param");
+    debug.assert(lo.st(0) == lw.FULL && lo.st(1) == lw.GONE && lo.st(2) == lw.GONE, "zero-edge enter clears inner drop locals");
+    debug.assert(lo.st(4) == lw.FULL && lo.st(5) == lw.FULL, "zero-edge enter keeps non-drop locals and temporaries");
+
+    lo.state = lw.S_OK;
+    lo.set_st(2, lw.FULL);
+    debug.assert(!lo.enter_live(&x, 0) && lo.st(2) == lw.GONE, "zero-edge enter_live reports unreached and cleans up");
+    lo.state = lw.S_OK;
+    debug.assert(lo.enter_live(&x, 1), "reached enter_live reports true");
+}
+
+test fn setup_hits_const_cond_and_instance_flags() {
+    let (c1, mut lo1) = build_cx("fn f(a: u32) -> u32 {\n    if a == 0 { return 1; }\n    return 2;\n}\n");
+    start_job(&c1, &mut lo1, "f");
+    let x1 = mk_in(&c1);
+    lo1.setup(&x1, lo1.g as% u32);
+    debug.assert(lo1.state == lw.S_PARTIAL && lo1.why == lw.U_FACTS, "setup reaches const_cond when an if exists");
+
+    let (c2, mut lo2) = build_cx("fn f(a: u32) -> u32 {\n    return a;\n}\n");
+    start_job(&c2, &mut lo2, "f");
+    let x2 = mk_in(&c2);
+    lo2.setup(&x2, lo2.g as% u32);
+    debug.assert(lo2.state == lw.S_PARTIAL && lo2.why == lw.U_SCHED, "setup reaches instance_flags without ifs");
 }
 
 test fn places_values_projections_and_rejecting_arms() {

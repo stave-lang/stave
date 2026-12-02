@@ -153,7 +153,7 @@ impl lw.Lower {
             return;
         }
         let builtin = lw.inst_in(x, &self.bk).pkg_kind(decl) == inst.PK_BUILTIN;
-        let checks = self.reaches_requires(x, decl);
+        let checks = self.user && self.reaches_requires(x, decl);
         if !self.going() {
             self.never_value();
             return;
