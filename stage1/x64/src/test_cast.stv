@@ -554,18 +554,23 @@ test fn intrinsics_bytes_relocs_and_release_stack() {
     g_tc.rel = true;
     g_tc.ydirty = true;
     let tc_ins = rel_ld.m.blk_ins_lo.as_slice()[rel_ld.m.fn_blk_lo.as_slice()[1] as usize];
+    let vz_pat: [u8; 3] = [0xc5, 0xf8, 0x77];
     match g_tc.intrinsic(tc_ins) {
-        Result.Ok(_) => { debug.assert(false, "dirty-YMM thread_clone delegates to simd.vzeroupper"); }
-        Result.Err(e) => { debug.assert(e.kind == cg.FK_NOT_BUILT, "delegates to vzeroupper stub"); }
+        Result.Ok(_) => {}
+        Result.Err(_) => { debug.assert(false, "dirty-YMM thread_clone emits vzeroupper"); }
     }
+    debug.assert(has_bytes(g_tc.a.bytes(), &vz_pat), "thread_clone emits vzeroupper for dirty YMM child");
+    debug.assert(g_tc.ydirty, "thread_clone leaves parent ydirty set");
     let mut g_cos = cg.Cg.new(&rel_ld.m, &cx, 2);
     g_cos.rel = true;
     g_cos.ydirty = true;
     let cos_ins = rel_ld.m.blk_ins_lo.as_slice()[rel_ld.m.fn_blk_lo.as_slice()[2] as usize];
     match g_cos.intrinsic(cos_ins) {
-        Result.Ok(_) => { debug.assert(false, "dirty-YMM call_on_stack delegates to simd.vclean"); }
-        Result.Err(e) => { debug.assert(e.kind == cg.FK_NOT_BUILT, "delegates to vclean stub"); }
+        Result.Ok(_) => {}
+        Result.Err(_) => { debug.assert(false, "dirty-YMM call_on_stack emits vclean"); }
     }
+    debug.assert(has_bytes(g_cos.a.bytes(), &vz_pat), "call_on_stack emits vzeroupper via vclean");
+    debug.assert(!g_cos.ydirty, "call_on_stack clears ydirty via vclean");
 }
 
 test fn cast_and_intrinsic_error_arms() {
