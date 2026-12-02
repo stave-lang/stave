@@ -12,6 +12,7 @@
 import runtime.errtrace;
 import runtime.os;
 import runtime.panic;
+import std.atomic;
 import std.core;
 import std.mem;
 import std.vec;
@@ -158,12 +159,109 @@ pub fn read_to_string(path: &str) -> Result<string.String, Error> {
     };
 }
 
+fn write_fd_and_close(fd: i32, bytes: &[u8], mode: u32, set_mode: bool) -> Result<(), Error> {
+    let mut r = write_all(fd, bytes);
+    if r.is_ok() && set_mode {
+        let m = os.fchmod(fd, mode);
+        if m < 0 { r = Result.Err(made(error_of(m))); }
+    }
+    let c = os.close(fd);
+    return r;
+}
+
 // Writes bytes as the whole file at path: created with mode 0644 if missing, else truncated first.
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), Error> {
     let fd = open_with(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 420)?;
-    let r = write_all(fd, bytes);
-    let c = os.close(fd);
-    return r;
+    return write_fd_and_close(fd, bytes, 420, false);
+}
+
+// Writes bytes as the whole file at path: created if missing, else truncated first, with file mode
+// `mode` set via `fchmod` so the process umask does not mask requested bits.
+pub fn write_file_mode(path: &str, bytes: &[u8], mode: u32) -> Result<(), Error> {
+    let fd = open_with(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)?;
+    return write_fd_and_close(fd, bytes, mode, true);
+}
+
+fn rename_z(src: &[u8], dst: &[u8]) -> Result<(), Error> {
+    let r = unsafe("src and dst are NUL-terminated and alive during the call") os.renameat2(os.AT_FDCWD, mem.slice_ptr(src), os.AT_FDCWD, mem.slice_ptr(dst), 0);
+    if r < 0 { return Result.Err(made(error_of(r))); }
+    return Result.Ok(());
+}
+
+// Renames `src` to `dst`, replacing `dst` if it exists.
+pub fn rename(src: &str, dst: &str) -> Result<(), Error> {
+    let sz = c_path(src)?;
+    let dz = c_path(dst)?;
+    return rename_z(sz.as_slice(), dz.as_slice());
+}
+
+static ATOMIC_SEQ: atomic.U32 = atomic.U32.new(0);
+
+// Splits path into directory slice end (`0` for `.`) and last component bounds, refusing empty
+// paths (`NotFound`) and `.` / `..` / `/` (`IsDirectory`).
+fn atomic_parts(path: &str) -> Result<(usize, usize, usize), Error> {
+    let pb = mem.str_bytes(path);
+    if pb.len() == 0 { return Result.Err(made(Error.NotFound)); }
+    let mut end = pb.len();
+    while end > 0 && pb[end - 1] == 47 { end = end - 1; }
+    if end == 0 { return Result.Err(made(Error.IsDirectory)); }
+    let mut start = end;
+    while start > 0 && pb[start - 1] != 47 { start = start - 1; }
+    let name = &pb[start..end];
+    if (name.len() == 1 && name[0] == 46) || (name.len() == 2 && name[0] == 46 && name[1] == 46) {
+        return Result.Err(made(Error.IsDirectory));
+    }
+    let mut dir_hi: usize = 0;
+    if start > 0 {
+        let mut dend = start;
+        while dend > 1 && pb[dend - 1] == 47 { dend = dend - 1; }
+        dir_hi = dend;
+    }
+    return Result.Ok((dir_hi, start, end));
+}
+
+// Writes `bytes` to `path` atomically: writes a fresh temporary `.NAME.tmp.PID.SEQ` in `path`'s
+// directory (`O_CREAT | O_EXCL`), sets `mode` with `fchmod`, closes, and renames it over `path`,
+// removing the temporary file on error so `path` is never half-written and a running executable at
+// `path` keeps its old inode.
+pub fn write_file_atomic(path: &str, bytes: &[u8], mode: u32) -> Result<(), Error> {
+    let dst_z = c_path(path)?;
+    let (dir_hi, name_lo, name_hi) = atomic_parts(path)?;
+    let pb = mem.str_bytes(path);
+    let dir = if dir_hi == 0 then mem.str_bytes(".") else &pb[0..dir_hi];
+    let name = &pb[name_lo..name_hi];
+    let pid = os.getpid();
+    let mut tmp = vec.Vec::<u8>.new();
+    let mut fd: i32 = 0 - 1;
+    loop {
+        let seq = ATOMIC_SEQ.fetch_add(1);
+        let suf = f".tmp.{pid}.{seq}";
+        tmp.clear();
+        tmp.extend_from_slice(dir);
+        if dir[dir.len() - 1] != 47 { tmp.push(47); }
+        tmp.push(46);
+        tmp.extend_from_slice(name);
+        tmp.extend_from_slice(suf.as_bytes());
+        tmp.push(0);
+        let r = unsafe("tmp is NUL-terminated and alive during the call") os.openat(
+            os.AT_FDCWD,
+            mem.slice_ptr(tmp.as_slice()),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+            mode,
+        );
+        if r == -os.EEXIST { continue; }
+        if r < 0 { return Result.Err(made(error_of(r))); }
+        fd = r as% i32;
+        break;
+    }
+    let mut res = write_fd_and_close(fd, bytes, mode, true);
+    if res.is_ok() {
+        res = rename_z(tmp.as_slice(), dst_z.as_slice());
+    }
+    if res.is_err() {
+        let _ = unsafe("tmp is NUL-terminated and alive during the call") os.unlinkat(os.AT_FDCWD, mem.slice_ptr(tmp.as_slice()), 0);
+    }
+    return res;
 }
 
 pub enum Kind {

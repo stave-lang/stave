@@ -165,6 +165,9 @@ fn main() -> i32 {
     let a = f"{d}/a";
     let sub = f"{d}/a/b";
     let file = f"{d}/a/b/f.txt";
+    let moved = f"{d}/a/b/g.txt";
+    let atom = f"{d}/a/b/h.bin";
+    let missing = f"{d}/no-dir/f";
     say("mkdir", io.create_dir_all(sub.as_str()));
     say("mkdir again", io.create_dir_all(sub.as_str()));
     say("write", io.write_file(file.as_str(), mem.str_bytes("hello\n")));
@@ -175,7 +178,40 @@ fn main() -> i32 {
     }
     list(a.as_str());
     list(sub.as_str());
+    say("wmode", io.write_file_mode(moved.as_str(), mem.str_bytes("exec1\n"), 493));
+    say("wmode2", io.write_file_mode(moved.as_str(), mem.str_bytes("exec2\n"), 416));
+    say("wmode dir", io.write_file_mode(sub.as_str(), mem.str_bytes("x"), 493));
+    say("wmode missing", io.write_file_mode(missing.as_str(), mem.str_bytes("x"), 493));
+    say("wmode nul", io.write_file_mode("x\0y", mem.str_bytes("x"), 493));
+    say("rename", io.rename(moved.as_str(), atom.as_str()));
+    say("rename missing", io.rename(moved.as_str(), atom.as_str()));
+    say("rename nul", io.rename(atom.as_str(), "x\0y"));
+    say("rename over", io.rename(atom.as_str(), file.as_str()));
+    let sib = f"{d}/a/sib.txt";
+    say("write sib", io.write_file(sib.as_str(), mem.str_bytes("s")));
+    say("rename on dir", io.rename(sib.as_str(), sub.as_str()));
+    say("rm sib", io.remove_file(sib.as_str()));
+    match io.read_to_string(file.as_str()) {
+        Result.Ok(s) => { io.print(f"moved {s}"); }
+        Result.Err(e) => { io.print(f"moved: err {e}\n"); }
+    }
+    say("atom1", io.write_file_atomic(atom.as_str(), mem.str_bytes("atom1\n"), 493));
+    say("atom2", io.write_file_atomic(atom.as_str(), mem.str_bytes("atom2\n"), 420));
+    say("atom dir", io.write_file_atomic(sub.as_str(), mem.str_bytes("x"), 493));
+    say("atom missing", io.write_file_atomic(missing.as_str(), mem.str_bytes("x"), 493));
+    say("atom empty", io.write_file_atomic("", mem.str_bytes("x"), 493));
+    say("atom dot", io.write_file_atomic(".", mem.str_bytes("x"), 493));
+    say("atom dotdot", io.write_file_atomic("..", mem.str_bytes("x"), 493));
+    say("atom root", io.write_file_atomic("/", mem.str_bytes("x"), 493));
+    say("atom nul", io.write_file_atomic("x\0y", mem.str_bytes("x"), 493));
+    match io.read_to_string(atom.as_str()) {
+        Result.Ok(s) => { io.print(s.as_str()); }
+        Result.Err(e) => { io.print(f"atom read: err {e}\n"); }
+    }
+    list(a.as_str());
+    list(sub.as_str());
     say("rmdir full", io.remove_dir(sub.as_str()));
+    say("rm atom", io.remove_file(atom.as_str()));
     say("rm", io.remove_file(file.as_str()));
     say("rmdir b", io.remove_dir(sub.as_str()));
     say("rmdir a", io.remove_dir(a.as_str()));

@@ -10,6 +10,9 @@
 // round, or the canonical module after X, after C*, or after B. With `--passes=base` the rounds
 // are left out (rule P3). The stage1 verifier checks the module printed and, with
 // `--verify-phases`, the canonical module after every phase of every round (a fault: exit 3).
+// `stage1 ir VERB` (contracts/cli-stage1.md): `check|fmt FILE`, `opt ... FILE`, and
+// `build FILE [-o OUT]`.
+import ir_build;
 import ir.canon;
 import ir.load;
 import ir.model;
@@ -38,20 +41,21 @@ pub fn run() -> i32 {
     }
     let a = args.as_slice();
     if n > 2 && text.eq_str(a[2].as_bytes(), "opt") { return opt_run(a); }
+    if n > 2 && text.eq_str(a[2].as_bytes(), "build") { return ir_build.run(base_pass); }
     if n != 4 {
-        io.eprint("stage1: usage: stage1 ir check|fmt FILE, stage1 ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE\n");
+        io.eprint("stage1: usage: stage1 ir check|fmt FILE, stage1 ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE, stage1 ir build FILE [-o OUT]\n");
         return 2;
     }
     let verb = a[2].as_bytes();
     let fmt = text.eq_str(verb, "fmt");
     if !fmt && !text.eq_str(verb, "check") {
         let v = &a[2];
-        io.eprint(f"stage1: unknown ir verb `{v}` (stage1 runs ir check, ir fmt, and ir opt)\n");
+        io.eprint(f"stage1: unknown ir verb `{v}` (stage1 runs ir check, ir fmt, ir opt, and ir build)\n");
         return 2;
     }
     let file = &a[3];
     let mut src = vec.Vec::<u8>.new();
-    if !read_into(file, &mut src) { return 2; }
+    if !ir_build.read_into(file, &mut src) { return 2; }
     let mut ld = load.load(src.as_slice());
     if !ld.ok() {
         let out = ld.errs.render(file.as_bytes());
@@ -66,15 +70,12 @@ pub fn run() -> i32 {
     return 0;
 }
 
-fn read_into(file: &string.String, src: &mut vec.Vec<u8>) -> bool {
-    match io.read_file(file.as_str()) {
-        Result.Ok(b) => { *src = b; }
-        Result.Err(e) => {
-            io.eprint(f"stage1: cannot read {file}: {e}\n");
-            return false;
-        }
-    }
-    return true;
+// Runs only the base passes (`--passes=base`) on a loaded `release checked` module and checks
+// the result with the stage1 IR verifier (exit 3 on verifier failure).
+pub fn base_pass(file: &string.String, m: &mut model.Module, err: &mut vec.Vec<u8>) -> i32 {
+    let lim = decide.Limits.table();
+    let mut out = vec.Vec::<u8>.new();
+    return optimize(file, m, &lim, 0, SHOW_OUTPUT, false, fn(mm: &mut model.Module, r: u64, ph: u8) {}, &mut out, err);
 }
 
 // What `ir opt` prints: the `inline` dump, the module after X or after C* of the last round, or
@@ -139,7 +140,7 @@ fn opt_run(a: &[string.String]) -> i32 {
     if dump { show = SHOW_DUMP; }
     let file = &a[k];
     let mut src = vec.Vec::<u8>.new();
-    if !read_into(file, &mut src) { return 2; }
+    if !ir_build.read_into(file, &mut src) { return 2; }
     let mut ld = load.load(src.as_slice());
     if !ld.ok() {
         let out = ld.errs.render(file.as_bytes());

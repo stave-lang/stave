@@ -65,6 +65,22 @@ output is a compiler bug: `FILE: internal error: <phase>: @<inst>: MSG` on stder
 of `inline clean base`; `@<inst>: ` names the fn the fault is in, and is absent for a fault outside
 every fn), nothing on stdout, exit 3.
 
+**`stage1 ir build FILE [-o OUT]`** (the stage1 binary's IR build verb, run directly): loads FILE
+with stage1's IR library (`checked-ir.md` "Loading" steps 1–3; level `lowered` is refused with exit
+2 because proven-check removal is not built in stage1), checks that FILE names `main` (checked
+before target and level, exit 1 if missing), refuses non-x86-64 targets (exit 2), runs the base
+release passes (`base`: `opt.base`, `canon`, and the stage1 verifier; exit 3 on verifier fault)
+when the header says `release checked`, builds `be.stack` bounds when a stack section is present,
+lowers via `x64.module`, links a static x86-64 ELF64 executable (`obj.elf.link`), and writes it
+atomically with mode `0755` (via `io.write_file_atomic`, ignoring the process umask) to `OUT`,
+default `./<file stem>` (refused unless one plain path component not starting with `-`). Exit codes:
+0 built and written; 1 IR text / verification fault or missing `main`; 2 bad command line,
+unreadable FILE, unwritable or invalid `OUT`, unsupported target, level `lowered`, or unlowerable
+program construct; 3 internal compiler error (`base` verifier fault, missing lowering, backend/link
+failure). The gate `tools/ci-step/run.sh stage1-be-gate irbuild` holds `stage1 ir build` to `stave
+ir build`'s exit status and ELF bytes byte for byte, and `tools/ci-step/run.sh stage1-opt-gate`
+builds `stage1-fast` with it.
+
 **Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
 run in stage0, whatever `--compiler` says. They compile no program and print no summary line.
 `stave fix` checks in stage0 too (its rounds check edits that are not written yet); it takes no

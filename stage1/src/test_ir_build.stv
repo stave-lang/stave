@@ -1,0 +1,348 @@
+// Tests of `stage1 ir build` (`ir_build`): command line, default output file stems, end-to-end
+// debug / release / opt / stack compilation to static ELF64, and exit-code parity (0, 1, 2, 3).
+import ir_build;
+import ir_cmd;
+import text;
+import ir.model;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn opt_args(xs: &[&str]) -> vec.Vec<Option<string.String>> {
+    let mut out = vec.Vec::<Option<string.String>>.new();
+    for i in 0..xs.len() {
+        out.push(Option.Some(string.String.from_str(xs[i])));
+    }
+    return out;
+}
+
+fn contains_str(hay: &[u8], needle: &str) -> bool {
+    let nd = mem.str_bytes(needle);
+    if nd.len() == 0 { return true; }
+    if hay.len() < nd.len() { return false; }
+    for i in 0..hay.len() - nd.len() + 1 {
+        if hay[i..i + nd.len()].eq(nd) { return true; }
+    }
+    return false;
+}
+
+fn check_elf_x64(b: &[u8]) {
+    debug.assert(b.len() >= 64, "ELF header present");
+    debug.assert(b[0] == 0x7f && b[1] == 69 && b[2] == 76 && b[3] == 70, "ELF magic");
+    debug.assert(b[16] == 2 && b[17] == 0, "ET_EXEC");
+    debug.assert(b[18] == 62 && b[19] == 0, "EM_X86_64");
+}
+
+fn check_bad_cli(xs: &[&str], msg_part: &str) {
+    let args = opt_args(xs);
+    let mut file = string.String.new();
+    let mut out: Option<string.String> = Option.None;
+    match ir_build.parse_args(args.as_slice(), 3, &mut file, &mut out) {
+        Result.Err(m) => { debug.assert(contains_str(m.as_bytes(), msg_part), m.as_str()); }
+        Result.Ok(_) => { debug.assert(false, f"expected CLI error `{msg_part}`"); }
+    }
+}
+
+test fn cli_parses_flags_and_rejects_bad_usage() {
+    let a1 = opt_args(&["foo.ir"]);
+    let mut file = string.String.new();
+    let mut out: Option<string.String> = Option.None;
+    let h1 = ir_build.parse_args(a1.as_slice(), 3, &mut file, &mut out).unwrap();
+    debug.assert(!h1 && text.eq_str(file.as_bytes(), "foo.ir") && out.is_none(), "single FILE");
+
+    let a2 = opt_args(&["-o", "bin", "dir/a.ir"]);
+    file = string.String.new();
+    out = Option.None;
+    let h2 = ir_build.parse_args(a2.as_slice(), 3, &mut file, &mut out).unwrap();
+    debug.assert(!h2 && text.eq_str(file.as_bytes(), "dir/a.ir") && text.eq_str(out.unwrap().as_bytes(), "bin"), "-o before FILE");
+
+    let a3 = opt_args(&["dir/a.ir", "-o", "bin2"]);
+    file = string.String.new();
+    out = Option.None;
+    let h3 = ir_build.parse_args(a3.as_slice(), 3, &mut file, &mut out).unwrap();
+    debug.assert(!h3 && text.eq_str(file.as_bytes(), "dir/a.ir") && text.eq_str(out.unwrap().as_bytes(), "bin2"), "-o after FILE");
+
+    let ah = opt_args(&["--help"]);
+    file = string.String.new();
+    out = Option.None;
+    debug.assert(ir_build.parse_args(ah.as_slice(), 3, &mut file, &mut out).unwrap(), "--help asks for usage");
+
+    let mut bad_utf8 = vec.Vec::<Option<string.String>>.new();
+    bad_utf8.push(Option.Some(string.String.from_str("f.ir")));
+    bad_utf8.push(Option.None);
+    file = string.String.new();
+    out = Option.None;
+    match ir_build.parse_args(bad_utf8.as_slice(), 3, &mut file, &mut out) {
+        Result.Err(m) => { debug.assert(contains_str(m.as_bytes(), "argument 4 is not valid UTF-8"), m.as_str()); }
+        Result.Ok(_) => { debug.assert(false, "non-UTF-8 arg must fail"); }
+    }
+
+    let empty: [&str; 0] = [];
+    check_bad_cli(&empty, "needs a FILE");
+    check_bad_cli(&["a.ir", "b.ir"], "unexpected argument");
+    check_bad_cli(&["-o=x", "a.ir"], "unknown flag `-o=x`");
+    check_bad_cli(&["-o", "a", "-o", "b", "f.ir"], "-o given twice");
+    check_bad_cli(&["f.ir", "-o"], "-o needs a value");
+    check_bad_cli(&["-o", "", "f.ir"], "-o needs a non-empty value");
+    check_bad_cli(&["--release", "f.ir"], "no --release");
+    check_bad_cli(&["--release=1", "f.ir"], "--release takes no value");
+    check_bad_cli(&["--target", "x86_64-linux", "f.ir"], "no --target");
+    check_bad_cli(&["--dump", "ir", "f.ir"], "does not take --dump");
+    check_bad_cli(&["f.ir", "--", "arg"], "not `stage1 ir build`");
+}
+
+test fn default_out_matches_rust_file_stem_and_validates_name() {
+    debug.assert(text.eq_str(ir_build.default_out("foo.ir").unwrap().as_bytes(), "foo"), "foo.ir -> foo");
+    debug.assert(text.eq_str(ir_build.default_out("dir/a.b.ir").unwrap().as_bytes(), "a.b"), "dir/a.b.ir -> a.b");
+    debug.assert(text.eq_str(ir_build.default_out(".ir").unwrap().as_bytes(), ".ir"), ".ir -> .ir");
+    debug.assert(text.eq_str(ir_build.default_out(".a.ir").unwrap().as_bytes(), ".a"), ".a.ir -> .a");
+    debug.assert(text.eq_str(ir_build.default_out("plain").unwrap().as_bytes(), "plain"), "plain -> plain");
+    debug.assert(text.eq_str(ir_build.default_out("/").unwrap().as_bytes(), "a.out"), "/ -> a.out");
+    debug.assert(text.eq_str(ir_build.default_out(".").unwrap().as_bytes(), "a.out"), ". -> a.out");
+    debug.assert(ir_build.default_out("..ir").is_err(), "..ir stem `.` rejected");
+    debug.assert(ir_build.default_out("...ir").is_err(), "...ir stem `..` rejected");
+    debug.assert(ir_build.default_out("-bad.ir").is_err(), "-bad.ir rejected");
+    debug.assert(ir_build.default_out("a\\b.ir").is_err(), "a\\b.ir rejected");
+}
+
+fn compile_with(lines: &[&str], pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) -> i32) -> (i32, vec.Vec<u8>, vec.Vec<u8>) {
+    let mut src = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        src.extend_from_slice(mem.str_bytes(lines[i]));
+        src.push(10);
+    }
+    let file = string.String.from_str("t.ir");
+    let mut err = vec.Vec::<u8>.new();
+    return match ir_build.compile_bytes(&file, src.as_slice(), pass, &mut err) {
+        Result.Ok(b) => (0, b, err),
+        Result.Err(code) => (code, vec.Vec::<u8>.new(), err),
+    };
+}
+
+test fn builds_debug_release_opt_and_stack_ir_to_valid_elf() {
+    let (c0, b0, e0) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ], ir_cmd.base_pass);
+    debug.assert(c0 == 0 && e0.len() == 0, "debug checked builds");
+    check_elf_x64(b0.as_slice());
+
+    let (c1, b1, e1) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v3\" release opt",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 7",
+        "}",
+    ], ir_cmd.base_pass);
+    debug.assert(c1 == 0 && e1.len() == 0, "release opt builds");
+    check_elf_x64(b1.as_slice());
+
+    let (c2, b2, e2) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "type t3 str",
+        "str s0 \"hi\"",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  %0 = slice.len t0 s0",
+        "  %1 = cast.wrap t2 %0",
+        "  ret %1",
+        "}",
+    ], ir_cmd.base_pass);
+    debug.assert(c2 == 0 && e2.len() == 0, "release checked builds via base passes");
+    check_elf_x64(b2.as_slice());
+
+    let (c3, b3, e3) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "type t3 bool",
+        "main @1",
+        "node 0",
+        "node 1",
+        "node 2 rec",
+        "node 3",
+        "edge 0 1 call",
+        "edge 1 2 call",
+        "edge 2 2 call",
+        "edge 2 3 call",
+        "nodes @0 0",
+        "nodes @1 1",
+        "nodes @2 2",
+        "nodes @3 3",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  %0 = call t2 @2 0",
+        "  ret %0",
+        "}",
+        "fn @2 main.rec_f(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = eq t3 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  %2 = call t2 @3",
+        "  ret %2",
+        "b2():",
+        "  %3 = sub.wrap t2 %0 1",
+        "  %4 = call t2 @2 %3",
+        "  ret %4",
+        "}",
+        "fn @3 main.leaf() -> t2 {",
+        "b0():",
+        "  ret 42",
+        "}",
+    ], ir_cmd.base_pass);
+    if c3 != 0 || e3.len() != 0 { let _ = io.write_all(2, e3.as_slice()); }
+    debug.assert(c3 == 0 && e3.len() == 0, "stack-annotated IR builds");
+    check_elf_x64(b3.as_slice());
+}
+
+test fn refuses_errors_with_contract_exit_codes() {
+    let (csyn, _, _) = compile_with(&["not valid ir"], ir_cmd.base_pass);
+    debug.assert(csyn == 1, "bad IR exits 1");
+
+    let (cnm, _, enm) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" release lowered",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  unreachable",
+        "}",
+    ], ir_cmd.base_pass);
+    debug.assert(cnm == 1 && contains_str(enm.as_slice(), "no `main` line"), "no_main_lowered exits 1");
+
+    let (ca64, _, ea64) = compile_with(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ], ir_cmd.base_pass);
+    debug.assert(ca64 == 2 && contains_str(ea64.as_slice(), "aarch64-linux"), "aarch64 target exits 2");
+
+    let (clow, _, elow) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" release lowered",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ], ir_cmd.base_pass);
+    debug.assert(clow == 2 && contains_str(elow.as_slice(), "lowered"), "lowered exits 2");
+
+    let (cuns, _, _) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 bool",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 1",
+        "}",
+    ], ir_cmd.base_pass);
+    debug.assert(cuns == 2, "unsupported main return type exits 2");
+
+    let (cbug, _, _) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @2 app.clash() symbol \"__stave_pc_table\" {",
+        "b0():",
+        "  ret",
+        "}",
+    ], ir_cmd.base_pass);
+    debug.assert(cbug == 3, "internal symbol collision exits 3");
+
+    let fail_base = fn(f: &string.String, m: &mut model.Module, err: &mut vec.Vec<u8>) -> i32 {
+        err.extend_from_slice(mem.str_bytes("t.ir: internal error: base: injected\n"));
+        return 3;
+    };
+    let (cver, _, ever) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ], fail_base);
+    debug.assert(cver == 3 && contains_str(ever.as_slice(), "internal error: base"), "base verifier failure exits 3");
+}

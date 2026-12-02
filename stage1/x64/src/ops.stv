@@ -828,8 +828,9 @@ impl cg.Cg {
         }
     }
 
-    // Compares integer-class operands and leaves the result in flags.
-    fn int_compare_flags(&mut self, op: u16, signed: bool, a: cg.Opnd, b: cg.Opnd) -> Result<asm.Cond, cg.Fault> {
+    // Compares integer-class operands, allocating a result register before `cmp` when `dst` is true
+    // so register-cache spills precede flag setting, and leaves the result in flags.
+    fn int_compare(&mut self, op: u16, signed: bool, a: cg.Opnd, b: cg.Opnd, dst: bool) -> Result<(asm.Cond, asm.Gpr), cg.Fault> {
         let mut lhs = a;
         let mut rhs = b;
         let mut cop = op;
@@ -840,8 +841,10 @@ impl cg.Cg {
         }
         let ar = self.read_g(lhs)?;
         let bo = self.read_gi(rhs)?;
+        let r = if dst then self.alloc_g()? else cg.S0;
         self.alu_gi(inst.AluOp.Cmp, asm.Size.Q, ar, bo)?;
-        return cmp_cond(cop, signed);
+        let c = cmp_cond(cop, signed)?;
+        return Result.Ok((c, r));
     }
 
     // Compares two scalars (ints, pointers, `bool`, `char`, `f32`, `f64`) and leaves the result
@@ -875,7 +878,8 @@ impl cg.Cg {
                             cg.Sk.Int(t) => t.signed,
                             _ => false,
                         };
-                        return Result.Ok(cg.Jc.Flag(self.int_compare_flags(op, signed, a, b)?));
+                        let (c, _) = self.int_compare(op, signed, a, b, false)?;
+                        return Result.Ok(cg.Jc.Flag(c));
                     }
                 }
             }
@@ -956,8 +960,7 @@ impl cg.Cg {
                             cg.Sk.Int(t) => t.signed,
                             _ => false,
                         };
-                        let c = self.int_compare_flags(op, signed, a, b)?;
-                        let r = self.alloc_g()?;
+                        let (c, r) = self.int_compare(op, signed, a, b, true)?;
                         self.a.setcc(c, r);
                         cg.ck(self.a.movzx(asm.Size.D, r, asm.Size.B, asm.Rm.R(r)))?;
                         return self.bind_g(v, r);
