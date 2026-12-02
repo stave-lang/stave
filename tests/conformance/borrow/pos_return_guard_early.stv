@@ -1,0 +1,95 @@
+//~ STDOUT pos_return_guard_early.stdout
+// Returning a guard-free enum variant (`Option.None`, `Result.Ok(plain)`) or a multi-variant enum
+// arm holding only a lower-rank guard does not claim an unheld guard across exit drops or `scope`
+// joins, so both early returns and guard-carrying branches execute without deadlocking.
+import std.io;
+import std.sync;
+
+static LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);
+static MID: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);
+
+struct FlushLo {
+    n: u32,
+}
+
+impl Drop for FlushLo {
+    fn drop(&mut self) {
+        let mut g = LO.lock();
+        *g.get_mut() += self.n;
+    }
+}
+
+struct FlushMid {
+    n: u32,
+}
+
+impl Drop for FlushMid {
+    fn drop(&mut self) {
+        let mut g = MID.lock();
+        *g.get_mut() += self.n;
+    }
+}
+
+fn early_none(ready: bool, m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {
+    if !ready {
+        let _f = FlushLo.{ n: 3u32 };
+        return Option.None;
+    }
+    return Option.Some(m.lock());
+}
+
+fn early_ok_scope(ready: bool, m: &sync.Mutex<u32, 2>) -> Result<u32, sync.MutexGuard<u32, 2>> from m {
+    if !ready {
+        scope {
+            spawn {
+                let mut g = LO.lock();
+                *g.get_mut() += 4u32;
+            }
+            return Result.Ok(7u32);
+        }
+    }
+    return Result.Err(m.lock());
+}
+
+fn early_ok_multi_guard(ready: bool, m1: &sync.Mutex<u32, 1>, m3: &sync.Mutex<u32, 3>) -> Result<sync.MutexGuard<u32, 1>, sync.MutexGuard<u32, 3>> from m1 + m3 {
+    if !ready {
+        let _f = FlushMid.{ n: 5u32 };
+        return Result.Ok(m1.lock());
+    }
+    return Result.Err(m3.lock());
+}
+
+fn main() -> i32 {
+    let m1 = sync.Mutex::<u32, 1>.new(11u32);
+    let m2 = sync.Mutex::<u32, 2>.new(22u32);
+    let m3 = sync.Mutex::<u32, 3>.new(33u32);
+
+    let a = match early_none(false, &m2) {
+        Option.Some(g) => *g.get(),
+        Option.None => 0u32,
+    };
+    let b = match early_none(true, &m2) {
+        Option.Some(g) => *g.get(),
+        Option.None => 0u32,
+    };
+    let c = match early_ok_scope(false, &m2) {
+        Result.Ok(v) => v,
+        Result.Err(g) => *g.get(),
+    };
+    let d = match early_ok_scope(true, &m2) {
+        Result.Ok(v) => v,
+        Result.Err(g) => *g.get(),
+    };
+    let e = match early_ok_multi_guard(false, &m1, &m3) {
+        Result.Ok(g1) => *g1.get(),
+        Result.Err(g3) => *g3.get(),
+    };
+    let f = match early_ok_multi_guard(true, &m1, &m3) {
+        Result.Ok(g1) => *g1.get(),
+        Result.Err(g3) => *g3.get(),
+    };
+    let lo_val = *LO.lock().get();
+    let mid_val = *MID.lock().get();
+    io.print(f"{a} {b} {c} {d} {e} {f} {lo_val} {mid_val}\n");
+    return 0;
+}

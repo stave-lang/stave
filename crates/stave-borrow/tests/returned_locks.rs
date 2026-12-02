@@ -8,6 +8,10 @@ use stave_borrow::Options;
 use stave_sema::{Config, Program};
 
 fn rank_codes(name: &str, src: &str) -> Vec<String> {
+    rank_report(name, src).0
+}
+
+fn rank_report(name: &str, src: &str) -> (Vec<String>, String) {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("returned_locks").join(name);
     std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -25,7 +29,8 @@ fn rank_codes(name: &str, src: &str) -> Vec<String> {
     diags.extend(stave_sema::ranks::check(&p, &tc, &bc.locks, &bc.drops));
     let mut codes: Vec<String> = diags.iter().map(|d| d.code().to_string()).collect();
     codes.sort();
-    codes
+    let human = stave_diag::emit_human(&diags, &p.source_map).unwrap_or_default();
+    (codes, human)
 }
 
 #[test]
@@ -99,7 +104,24 @@ fn valid_returned_guards_do_not_self_conflict() {
         "import std.sync;
 
 static LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);
-static HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);
+static MID: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);
+static HI: sync.Mutex<u32, 3> = sync.Mutex::<u32, 3>.new(0u32);
+
+struct FlushLo { n: u32 }
+
+impl Drop for FlushLo {
+    fn drop(&mut self) {
+        let _g = LO.lock();
+    }
+}
+
+struct FlushMid { n: u32 }
+
+impl Drop for FlushMid {
+    fn drop(&mut self) {
+        let _g = MID.lock();
+    }
+}
 
 struct FlushHi { n: u32 }
 
@@ -137,6 +159,48 @@ fn ret_lo_join_hi(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m {
     }
 }
 
+fn early_none(ready: bool, m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {
+    if !ready {
+        let _f = FlushLo.{ n: 1u32 };
+        return Option.None;
+    }
+    return Option.Some(m.lock());
+}
+
+fn early_ok_scope(ready: bool, m: &sync.Mutex<u32, 2>) -> Result<u32, sync.MutexGuard<u32, 2>> from m {
+    if !ready {
+        scope {
+            spawn {
+                let _g = LO.lock();
+            }
+            return Result.Ok(0u32);
+        }
+    }
+    return Result.Err(m.lock());
+}
+
+fn early_ok_multi_guard(
+    ready: bool,
+    m1: &sync.Mutex<u32, 1>,
+    m3: &sync.Mutex<u32, 3>,
+) -> Result<sync.MutexGuard<u32, 1>, sync.MutexGuard<u32, 3>> from m1 + m3 {
+    if !ready {
+        let _f = FlushMid.{ n: 1u32 };
+        return Result.Ok(m1.lock());
+    }
+    return Result.Err(m3.lock());
+}
+
+fn mut_opt_stays_none(ready: bool, m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {
+    let mut opt: Option<sync.MutexGuard<u32, 2>> = Option.None;
+    if !ready {
+        let _f = FlushLo.{ n: 1u32 };
+        return opt;
+    }
+    opt = Option.Some(m.lock());
+    return opt;
+}
+
 fn main() {
     let g = lock_it(&LO);
     let _v = *g.get();
@@ -144,4 +208,145 @@ fn main() {
 ",
     );
     assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn wrapped_and_reassigned_returned_guards_still_report() {
+    let (codes, human) = rank_report(
+        "wrapped_rejects",
+        "import std.mem;
+import std.sync;
+
+static LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);
+static MID: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);
+
+struct FlushLo { n: u32 }
+
+impl Drop for FlushLo {
+    fn drop(&mut self) {
+        let _g = LO.lock();
+    }
+}
+
+struct FlushMid { n: u32 }
+
+impl Drop for FlushMid {
+    fn drop(&mut self) {
+        let _g = MID.lock();
+    }
+}
+
+view struct Holder {
+    g: sync.MutexGuard<u32, 2>,
+}
+
+fn opt_some_drop(m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {
+    let _f = FlushLo.{ n: 1u32 };
+    return Option.Some(m.lock());
+}
+
+fn res_ok_drop(m: &sync.Mutex<u32, 2>) -> Result<sync.MutexGuard<u32, 2>, u32> from m {
+    let _f = FlushLo.{ n: 1u32 };
+    return Result.Ok(m.lock());
+}
+
+fn res_err_multi_drop(
+    m3: &sync.Mutex<u32, 3>,
+) -> Result<sync.MutexGuard<u32, 1>, sync.MutexGuard<u32, 3>> from m3 {
+    let _f = FlushMid.{ n: 1u32 };
+    return Result.Err(m3.lock());
+}
+
+fn tuple_drop(m: &sync.Mutex<u32, 2>) -> (sync.MutexGuard<u32, 2>, u32) from m {
+    let _f = FlushLo.{ n: 1u32 };
+    return (m.lock(), 1u32);
+}
+
+fn holder_drop(m: &sync.Mutex<u32, 2>) -> Holder from m {
+    let _f = FlushLo.{ n: 1u32 };
+    return Holder.{ g: m.lock() };
+}
+
+fn array_drop(m: &sync.Mutex<u32, 2>) -> [sync.MutexGuard<u32, 2>; 1] from m {
+    let _f = FlushLo.{ n: 1u32 };
+    return [m.lock()];
+}
+
+fn generic_view_drop<T: view>(v: T) -> T from v {
+    let _f = FlushLo.{ n: 1u32 };
+    return v;
+}
+
+fn call_generic_drop(m: &sync.Mutex<u32, 2>) -> sync.MutexGuard<u32, 2> from m {
+    return generic_view_drop::<sync.MutexGuard<u32, 2>>(m.lock());
+}
+
+fn helper_opt(m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {
+    return Option.Some(m.lock());
+}
+
+fn mut_opt_some_drop(m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {
+    let mut opt: Option<sync.MutexGuard<u32, 2>> = Option.None;
+    opt = Option.Some(m.lock());
+    let _f = FlushLo.{ n: 1u32 };
+    return opt;
+}
+
+fn mut_opt_call_drop(m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {
+    let mut opt: Option<sync.MutexGuard<u32, 2>> = Option.None;
+    opt = helper_opt(m);
+    let _f = FlushLo.{ n: 1u32 };
+    return opt;
+}
+
+fn mut_opt_ref_drop(m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {
+    let mut opt: Option<sync.MutexGuard<u32, 2>> = Option.None;
+    let g = m.lock();
+    {
+        let r = &mut opt;
+        *r = Option.Some(g);
+    }
+    let _f = FlushLo.{ n: 1u32 };
+    return opt;
+}
+
+fn mut_opt_swap_drop(m: &sync.Mutex<u32, 2>) {
+    let mut a: Option<sync.MutexGuard<u32, 2>> = Option.Some(m.lock());
+    let mut b: Option<sync.MutexGuard<u32, 2>> = Option.None;
+    mem.swap(&mut a, &mut b);
+    mem.drop(a);
+    let _g = LO.lock();
+}
+
+fn holder_scope(m: &sync.Mutex<u32, 2>) -> Holder from m {
+    scope {
+        spawn {
+            let _g = LO.lock();
+        }
+        return Holder.{ g: m.lock() };
+    }
+}
+
+fn mut_opt_scope(m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {
+    let mut opt: Option<sync.MutexGuard<u32, 2>> = Option.None;
+    scope {
+        spawn {
+            let _g = LO.lock();
+        }
+        opt = Option.Some(m.lock());
+        return opt;
+    }
+}
+
+fn main() {}
+",
+    );
+    assert_eq!(
+        codes,
+        vec![
+            "E1405", "E1405", "E1405", "E1405", "E1405", "E1405", "E1405", "E1405", "E1405", "E1405",
+            "E1405", "E1406", "E1406",
+        ],
+        "{human}"
+    );
 }
