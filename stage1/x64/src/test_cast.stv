@@ -121,6 +121,11 @@ test fn scalar_casts_sat_round_and_try() {
         "  %1 = cast.try t8 %0",
         "  ret %1",
         "}",
+        "fn @8 t.round_i64_to_f64(t3) -> t6 {",
+        "b0(%0: t3):",
+        "  %1 = cast.round t6 %0",
+        "  ret %1",
+        "}",
     ];
     let ld = open_ir(true, &lines);
     let c1 = compile_ok(&ld, 1, false);
@@ -141,7 +146,10 @@ test fn scalar_casts_sat_round_and_try() {
     let f64_2p64: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x43];
     // cvttsd2si r64, xmm14 (cg.xs0()) carries REX.W|B (0x49)
     let cvttsd2si: [u8; 4] = [0xf2, 0x49, 0x0f, 0x2c];
-    debug.assert(has_bytes(c3.code.code.as_slice(), &f64_2p64) && has_bytes(c3.code.code.as_slice(), &cvttsd2si), "f64->u64 sat checks 2^64 boundary");
+    // -1.0 check uses `jbe` (0x0f 0x86), never `jb` (0x0f 0x82)
+    let jbe_pat: [u8; 2] = [0x0f, 0x86];
+    let jb_pat: [u8; 2] = [0x0f, 0x82];
+    debug.assert(has_bytes(c3.code.code.as_slice(), &f64_2p64) && has_bytes(c3.code.code.as_slice(), &cvttsd2si) && has_bytes(c3.code.code.as_slice(), &jbe_pat) && !has_bytes(c3.code.code.as_slice(), &jb_pat), "f64->u64 sat checks 2^64 boundary and -1.0 via jbe");
 
     let c4 = compile_ok(&ld, 4, false);
     // `range_jump` compares against i64::MAX and uses unsigned `ja` (0x0F 0x87), never signed `jg` (0x0F 0x8F)
@@ -151,10 +159,11 @@ test fn scalar_casts_sat_round_and_try() {
     debug.assert(has_bytes(c4.code.code.as_slice(), &i64_max_le) && has_bytes(c4.code.code.as_slice(), &ja_pat) && !has_bytes(c4.code.code.as_slice(), &jg_pat), "u64->i64 try uses unsigned ja against i64::MAX");
 
     let c5 = compile_ok(&ld, 5, false);
-    // `bsr S1 (r10), S0 (r11)` encodes REX 0x4D 0F BD; `bsf t2, S0 (r11)` encodes REX 0x49 0F BC
+    // `bsr S1 (r10), S0 (r11)` encodes REX 0x4D 0F BD; `bsf t2, S0 (r11)` encodes REX 0x49 0F BC; precision check uses `jae` (0x0f 0x83), never `ja` (0x0f 0x87)
     let bsr_rex: [u8; 3] = [0x4d, 0x0f, 0xbd];
     let bsf_rex: [u8; 3] = [0x49, 0x0f, 0xbc];
-    debug.assert(has_bytes(c5.code.code.as_slice(), &bsr_rex) && has_bytes(c5.code.code.as_slice(), &bsf_rex), "int->f32 try checks bsr - bsf < 24");
+    let jae_pat: [u8; 2] = [0x0f, 0x83];
+    debug.assert(has_bytes(c5.code.code.as_slice(), &bsr_rex) && has_bytes(c5.code.code.as_slice(), &bsf_rex) && has_bytes(c5.code.code.as_slice(), &jae_pat) && !has_bytes(c5.code.code.as_slice(), &ja_pat), "int->f32 try checks bsr - bsf < 24 via jae");
 
     let c6 = compile_ok(&ld, 6, false);
     // `0x10ffff` upper limit in LE: ff ff 10 00; surrogate lea `[r - 0xd800]` disp32 LE: 00 28 ff ff
@@ -166,6 +175,9 @@ test fn scalar_casts_sat_round_and_try() {
     let f64_m2p63: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xc3];
     let jne_pat: [u8; 2] = [0x0f, 0x85];
     debug.assert(has_bytes(c7.code.code.as_slice(), &f64_m2p63) && has_bytes(c7.code.code.as_slice(), &jne_pat), "float->int try checks -2^63 boundary and exactness via jne");
+
+    let c8 = compile_ok(&ld, 8, false);
+    debug.assert(has_bytes(c8.code.code.as_slice(), &cvtsi2sd) && !has_bytes(c8.code.code.as_slice(), &or_s0_s1) && !has_bytes(c8.code.code.as_slice(), &addsd_self), "i64->f64 uses direct signed cvtsi2sd without u64 halving");
 }
 
 test fn const_casts_half_nan_and_exactness() {
@@ -184,6 +196,8 @@ test fn const_casts_half_nan_and_exactness() {
         "type t7 adt d1",
         "type t8 adt d2",
         "type t9 adt d3",
+        "type t10 int u 8",
+        "type t11 float 32",
         "shape t6 enum | | t0",
         "shape t7 enum | | t1",
         "shape t8 enum | | t3",
@@ -223,6 +237,36 @@ test fn const_casts_half_nan_and_exactness() {
         "  %0 = cast.try t9 55296",
         "  ret %0",
         "}",
+        "fn @7 t.neg_const_sat() -> t10 {",
+        "b0():",
+        "  %0 = cast.sat t10 -5",
+        "  ret %0",
+        "}",
+        "fn @8 t.neg_const_f32() -> t11 {",
+        "b0():",
+        "  %0 = cast.round t11 -1",
+        "  ret %0",
+        "}",
+        "fn @9 t.f16_qnan() -> t0 {",
+        "b0():",
+        "  %0 = cast.round t0 0x7ff0000000000001",
+        "  ret %0",
+        "}",
+        "fn @10 t.bf16_qnan() -> t1 {",
+        "b0():",
+        "  %0 = cast.round t1 0x7fc00000",
+        "  ret %0",
+        "}",
+        "fn @11 t.f16_tie_even() -> t0 {",
+        "b0():",
+        "  %0 = cast.round t0 2051",
+        "  ret %0",
+        "}",
+        "fn @12 t.f16_from_f64_single() -> t0 {",
+        "b0():",
+        "  %0 = cast.round t0 0x3ff0040000000001",
+        "  ret %0",
+        "}",
     ];
     let ld = open_ir(true, &lines);
     let c1 = compile_ok(&ld, 1, false);
@@ -254,6 +298,39 @@ test fn const_casts_half_nan_and_exactness() {
     // surrogate 0xd800 -> LE 00 d8 00 00 must not be stored as Some payload
     let surr_le: [u8; 4] = [0x00, 0xd8, 0x00, 0x00];
     debug.assert(!has_bytes(c6.code.code.as_slice(), &surr_le), "surrogate scalar constant yields None");
+
+    let c7 = compile_ok(&ld, 7, false);
+    // -5 saturates to 0u8, never 255u8 (ff 00 00 00)
+    let u8_max_le: [u8; 4] = [0xff, 0x00, 0x00, 0x00];
+    debug.assert(!has_bytes(c7.code.code.as_slice(), &u8_max_le), "negative int const sat clamps to 0, not u8::MAX");
+
+    let c8 = compile_ok(&ld, 8, false);
+    // -1 as~ f32 is 0xbf80_0000 -> LE 00 00 80 bf
+    let f32_neg1: [u8; 4] = [0x00, 0x00, 0x80, 0xbf];
+    debug.assert(has_bytes(c8.code.code.as_slice(), &f32_neg1), "negative int const rounds to -1.0f32");
+
+    let c9 = compile_ok(&ld, 9, false);
+    // f64 sNaN rounds to quiet f16 NaN 0x7e00 (00 7e 00 00), never sNaN 0x7c00/0x7c01
+    let f16_qnan: [u8; 4] = [0x00, 0x7e, 0x00, 0x00];
+    let f16_snan1: [u8; 4] = [0x01, 0x7c, 0x00, 0x00];
+    debug.assert(has_bytes(c9.code.code.as_slice(), &f16_qnan) && !has_bytes(c9.code.code.as_slice(), &f16_inf) && !has_bytes(c9.code.code.as_slice(), &f16_snan1), "f64 NaN sets f16 quiet bit (0x7e00)");
+
+    let c10 = compile_ok(&ld, 10, false);
+    // f32 qNaN rounds to quiet bf16 NaN 0x7fc0 (c0 7f 00 00), never 0x7f80/0x7f81
+    let bf16_qnan: [u8; 4] = [0xc0, 0x7f, 0x00, 0x00];
+    let bf16_inf: [u8; 4] = [0x80, 0x7f, 0x00, 0x00];
+    let bf16_snan1: [u8; 4] = [0x81, 0x7f, 0x00, 0x00];
+    debug.assert(has_bytes(c10.code.code.as_slice(), &bf16_qnan) && !has_bytes(c10.code.code.as_slice(), &bf16_inf) && !has_bytes(c10.code.code.as_slice(), &bf16_snan1), "f32 NaN sets bf16 quiet bit (0x7fc0)");
+
+    let c11 = compile_ok(&ld, 11, false);
+    // 2051 ties to even 2052 in f16: 0x6802 (02 68 00 00)
+    let f16_2052: [u8; 4] = [0x02, 0x68, 0x00, 0x00];
+    debug.assert(has_bytes(c11.code.code.as_slice(), &f16_2052), "2051 rounds tie-to-even to f16 0x6802");
+
+    let c12 = compile_ok(&ld, 12, false);
+    // 0x3ff0040000000001 -> f16 0x3c01 (01 3c 00 00)
+    let f16_3c01: [u8; 4] = [0x01, 0x3c, 0x00, 0x00];
+    debug.assert(has_bytes(c12.code.code.as_slice(), &f16_3c01), "0x3ff0040000000001 rounds directly to f16 0x3c01");
 }
 
 test fn intrinsics_bytes_relocs_and_release_stack() {
@@ -340,6 +417,37 @@ test fn intrinsics_bytes_relocs_and_release_stack() {
         "  %17 = add.wrap t4 %1 %16",
         "  ret %17",
         "}",
+        "fn @8 t.aload64(t3) -> t2 {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.atomic_load_u64 t2 %0",
+        "  ret %1",
+        "}",
+        "fn @9 t.syscall_rcx_live(t3) -> t4 {",
+        "b0(%0: t3):",
+        "  %1 = add.wrap t3 %0 1",
+        "  %2 = add.wrap t3 %0 2",
+        "  %3 = add.wrap t3 %0 3",
+        "  %4 = add.wrap t3 %0 4",
+        "  %5 = add.wrap t3 %0 5",
+        "  %6 = add.wrap t3 %0 6",
+        "  %7 = intrinsic.syscall0 t4 %0",
+        "  %8 = add.wrap t3 %1 %2",
+        "  %9 = add.wrap t3 %8 %3",
+        "  %10 = add.wrap t3 %9 %4",
+        "  %11 = add.wrap t3 %10 %5",
+        "  %12 = add.wrap t3 %11 %6",
+        "  %13 = cast.wrap t4 %12",
+        "  %14 = add.wrap t4 %7 %13",
+        "  ret %14",
+        "}",
+        "fn @10 t.call_on_stk_spill(t3, t3) -> t3 {",
+        "b0(%0: t3, %1: t3):",
+        "  %2 = add.wrap t3 %0 %1",
+        "  %3 = add.wrap t3 %2 7",
+        "  %4 = intrinsic.call_on_stack t3 %0 1 2",
+        "  %5 = add.wrap t3 %4 %3",
+        "  ret %5",
+        "}",
     ];
     let ld = open_ir(true, &lines);
     let c4 = compile_ok(&ld, 4, false);
@@ -354,8 +462,8 @@ test fn intrinsics_bytes_relocs_and_release_stack() {
     let lock_cmpxchg64: [u8; 5] = [0xf0, 0x48, 0x0f, 0xb1, 0x11];
     // cpuid(1, 0): xor ecx, ecx; mov eax, 1; cpuid
     let cpuid_seq: [u8; 9] = [0x31, 0xc9, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0xa2];
-    // xgetbv shifts rdx left by 32: 48 c1 e2 20
-    let xgetbv_seq: [u8; 7] = [0x0f, 0x01, 0xd0, 0x48, 0xc1, 0xe2, 0x20];
+    // xgetbv zero-extends eax into rax and shifts rdx left by 32: 48 c1 e2 20 89 c0 48 09 d0
+    let xgetbv_seq: [u8; 12] = [0x0f, 0x01, 0xd0, 0x48, 0xc1, 0xe2, 0x20, 0x89, 0xc0, 0x48, 0x09, 0xd0];
     let fs0_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
     debug.assert(has_bytes(c5.code.code.as_slice(), &lock_xadd32) && has_bytes(c5.code.code.as_slice(), &lock_cmpxchg64), "atomics emit LOCK sequences");
     debug.assert(has_bytes(c5.code.code.as_slice(), &cpuid_seq) && has_bytes(c5.code.code.as_slice(), &xgetbv_seq) && has_bytes(c5.code.code.as_slice(), &fs0_pat), "cpuid, xgetbv, thread_block emit expected sequences");
@@ -406,6 +514,21 @@ test fn intrinsics_bytes_relocs_and_release_stack() {
     debug.assert(has_bytes(c7.code.code.as_slice(), &child_exit), "thread_clone ends child with exit(60) + ud2");
     debug.assert(c7.code.relocs.len() == 8, "thread_clone + 7 address intrinsics emit 8 relocs");
 
+    let c8 = compile_ok(&ld, 8, false);
+    // atomic_load_u64 emits REX.W (0x48) 8B 01 (`mov rax, [rcx]`)
+    let load64_pat: [u8; 3] = [0x48, 0x8b, 0x01];
+    debug.assert(has_bytes(c8.code.code.as_slice(), &load64_pat), "atomic_load_u64 emits 0x48 REX.W prefix");
+
+    let c9 = compile_ok(&ld, 9, false);
+    // When RCX holds %6 live across syscall0, reserve_syscall_gprs spills RCX (`48 89 4d <disp8>`)
+    let spill_rcx_prefix: [u8; 3] = [0x48, 0x89, 0x4d];
+    debug.assert(has_bytes(c9.code.code.as_slice(), &spill_rcx_prefix), "syscall evicts live RCX before syscall");
+
+    let c10 = compile_ok(&ld, 10, false);
+    // Dirty caller-saved %3 in R8 is spilled (`4c 89 45 <disp8>`) before `push rbx; mov rbx, rsp`
+    let spill_r8_prefix: [u8; 3] = [0x4c, 0x89, 0x45];
+    debug.assert(has_bytes(c10.code.code.as_slice(), &spill_r8_prefix), "call_on_stack spills dirty caller-saved register");
+
     // Verify dirty-YMM release delegation in thread_clone (`vzeroupper`) and call_on_stack (`vclean`)
     let rel_lines = [
         "type t0 int u size",
@@ -455,6 +578,8 @@ test fn cast_and_intrinsic_error_arms() {
         "type t4 ptr mut t0",
         "type t5 ptr const t0",
         "type t6 int u 8",
+        "type t7 float b16",
+        "type t8 char",
         "static 0 t5 t.S0",
         "main @0",
         "fn @0 t.main() -> t0 {",
@@ -501,14 +626,38 @@ test fn cast_and_intrinsic_error_arms() {
         "  %0 = intrinsic.cpu_baseline t3",
         "  ret %0",
         "}",
+        "fn @9 t.bf16_to_bool(t7) -> t2 {",
+        "b0(%0: t7):",
+        "  %1 = cast t2 %0",
+        "  ret %1",
+        "}",
+        "fn @10 t.i32_to_bool(t0) -> t2 {",
+        "b0(%0: t0):",
+        "  %1 = cast t2 %0",
+        "  ret %1",
+        "}",
+        "fn @11 t.char_to_bool(t8) -> t2 {",
+        "b0(%0: t8):",
+        "  %1 = cast t2 %0",
+        "  ret %1",
+        "}",
+        "fn @12 t.ptr_to_bool(t5) -> t2 {",
+        "b0(%0: t5):",
+        "  %1 = cast t2 %0",
+        "  ret %1",
+        "}",
     ];
     let ld = open_ir(false, &lines);
     debug.assert(compile_err(&ld, 1, cg.FK_UNSUPPORTED, "needs software rounding"), "runtime f16 target unsupported");
-    debug.assert(compile_err(&ld, 2, cg.FK_UNSUPPORTED, "bool -> bool"), "bool -> bool cast unsupported");
+    debug.assert(compile_err(&ld, 2, cg.FK_UNSUPPORTED, "cast Bool -> Bool"), "bool -> bool cast unsupported");
     debug.assert(compile_err(&ld, 3, cg.FK_UNSUPPORTED, "set_thread_block on x86-64"), "a64 intrinsic unsupported");
     debug.assert(compile_err(&ld, 4, cg.FK_UNSUPPORTED, "(PTX intrinsic) on x86-64"), "ptx intrinsic unsupported");
     debug.assert(compile_err(&ld, 7, cg.FK_MALFORMED, "without `std.slice.copy_raw`"), "missing copy_raw malformed");
     debug.assert(compile_err(&ld, 8, cg.FK_UNSUPPORTED, "cpu_baseline on x86-64"), "cpu_baseline unsupported");
+    debug.assert(compile_err(&ld, 9, cg.FK_UNSUPPORTED, "cast Float(B16) -> Bool"), "bf16 -> bool format parity");
+    debug.assert(compile_err(&ld, 10, cg.FK_UNSUPPORTED, "cast Int(IntTy { bits: 32, signed: true }) -> Bool"), "i32 -> bool format parity");
+    debug.assert(compile_err(&ld, 11, cg.FK_UNSUPPORTED, "cast Char -> Bool"), "char -> bool format parity");
+    debug.assert(compile_err(&ld, 12, cg.FK_UNSUPPORTED, "cast Ptr -> Bool"), "ptr -> bool format parity");
     // Missing role symbols require an image-free Ctx (`cg.Ctx.new`), not `roles.ctx` (which assigns dummy ids).
     let no_sym_cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
     match func.compile(&ld.m, &no_sym_cx, 5) {

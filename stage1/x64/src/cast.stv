@@ -245,23 +245,26 @@ fn convert_const(kind: u8, from_float: bool, ff: u32, from_int: arith.IntTy, to:
 fn push_sk(buf: &mut vec.Vec<u8>, s: cg.Sk) {
     match s {
         cg.Sk.Int(t) => {
-            bytes.push_str(buf, if t.signed then "i" else "u");
+            bytes.push_str(buf, "Int(IntTy { bits: ");
             bytes.push_u32(buf, t.bits as u32);
+            bytes.push_str(buf, ", signed: ");
+            bytes.push_str(buf, if t.signed then "true" else "false");
+            bytes.push_str(buf, " })");
         }
-        cg.Sk.Bool => { bytes.push_str(buf, "bool"); }
-        cg.Sk.Char => { bytes.push_str(buf, "char"); }
+        cg.Sk.Bool => { bytes.push_str(buf, "Bool"); }
+        cg.Sk.Char => { bytes.push_str(buf, "Char"); }
         cg.Sk.Float(f) => {
             if f == vtypes.F16 {
-                bytes.push_str(buf, "f16");
+                bytes.push_str(buf, "Float(F16)");
             } else if f == vtypes.BF16 {
-                bytes.push_str(buf, "bf16");
+                bytes.push_str(buf, "Float(B16)");
             } else if f == vtypes.F32 {
-                bytes.push_str(buf, "f32");
+                bytes.push_str(buf, "Float(F32)");
             } else {
-                bytes.push_str(buf, "f64");
+                bytes.push_str(buf, "Float(F64)");
             }
         }
-        cg.Sk.Ptr => { bytes.push_str(buf, "ptr"); }
+        cg.Sk.Ptr => { bytes.push_str(buf, "Ptr"); }
     }
 }
 
