@@ -1,0 +1,180 @@
+// Division of int lanes by a constant through the high half of a product (Granlund and
+// Montgomery, "Division by invariant integers using multiplication"): the plan the backends
+// lower `vec.div_const` with.
+import ir.arith;
+
+// An unsigned 128-bit integer as two 64-bit limbs.
+pub struct U128 {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+impl Copy for U128 {}
+
+// How lanes divide by a constant.
+pub enum DivPlan {
+    // `x`, or `-x` (a signed divisor of -1).
+    Copy { neg: bool },
+    // Unsigned, a power of two: `x >> s`.
+    Shr(u32),
+    // Unsigned 64-bit lanes, `d > 2^63` (its multiplier would need 129 bits): `x >= d`, 1 or 0.
+    Ge(u64),
+    // Unsigned: `t >> s`.
+    Mul { m: u64, s: u32 },
+    // Unsigned, a multiplier one bit too wide (`m` its low bits): `(t + ((x - t) >> 1)) >> s`.
+    MulAdd { m: u64, s: u32 },
+    // Signed, `|d| = 2^l`: `(x + ((x >> (l - 1)) >>> (n - l))) >> l`, negated for `d < 0`.
+    Pow { l: u32, neg: bool },
+    // Signed: `((t [+ x]) >> s) - (x >> (n - 1))` (a negative `x` gains 1), negated for `d < 0`;
+    // with `add`, `m` is the multiplier less `2^n`, negative.
+    SMul { m: i64, s: u32, add: bool, neg: bool },
+}
+
+impl Copy for DivPlan {}
+
+fn u128_shl1(k: u32) -> U128 {
+    if k < 64 { return U128.{ hi: 0, lo: 1u64 << (k as u64) }; }
+    return U128.{ hi: 1u64 << ((k - 64) as u64), lo: 0 };
+}
+
+fn u128_add(a: U128, b: U128) -> U128 {
+    let lo = a.lo +% b.lo;
+    let c: u64 = if lo < a.lo then 1 else 0;
+    return U128.{ hi: a.hi +% b.hi +% c, lo: lo };
+}
+
+fn u128_sub(a: U128, b: U128) -> U128 {
+    let lo = a.lo -% b.lo;
+    let borrow: u64 = if a.lo < b.lo then 1 else 0;
+    return U128.{ hi: a.hi -% b.hi -% borrow, lo: lo };
+}
+
+fn u128_shr1(a: U128) -> U128 {
+    return U128.{ hi: a.hi >> 1, lo: (a.lo >> 1) | (a.hi <<% 63) };
+}
+
+fn u128_lt(a: U128, b: U128) -> bool {
+    return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
+}
+
+fn u128_div_u64(a: U128, d: u64) -> U128 {
+    let qhi = a.hi / d;
+    let mut rem = a.hi % d;
+    let mut qlo: u64 = 0;
+    let mut i: u32 = 64;
+    while i > 0 {
+        i = i - 1;
+        let bit = (a.lo >> (i as u64)) & 1;
+        let top = rem >> 63;
+        rem = (rem <<% 1) | bit;
+        if top != 0 || rem >= d {
+            rem = rem -% d;
+            qlo = qlo | (1u64 << (i as u64));
+        }
+    }
+    return U128.{ hi: qhi, lo: qlo };
+}
+
+// `(m, sh_post)` of the multiplier for a divisor `d` (`1 <= d < 2^n`) of dividends of `prec`
+// bits, with `n`-bit high products (CHOOSE_MULTIPLIER); `m` may have `n + 1` bits. `n + l`
+// stays below 128 (`l` the bits of `d - 1`).
+pub fn choose_multiplier(d: u64, n: u32, prec: u32) -> (U128, u32) {
+    let l: u32 = if d <= 1 then 0u32 else 64u32 - ((d - 1).clz() as% u32);
+    let mut s = l;
+    let top = u128_shl1(n + l);
+    let mut lo = u128_div_u64(top, d);
+    let mut hi = u128_div_u64(u128_add(top, u128_shl1(n + l - prec)), d);
+    loop {
+        if s == 0 { break; }
+        let lo2 = u128_shr1(lo);
+        let hi2 = u128_shr1(hi);
+        if !u128_lt(lo2, hi2) { break; }
+        lo = lo2;
+        hi = hi2;
+        s = s - 1;
+    }
+    return (hi, s);
+}
+
+// The plan for the divisor `d` (not 0; the lane value, sign-extended when `signed`) of dividends
+// of `prec` bits (the sign not counted) in lanes of `n` bits: `prec` is `n` (`n - 1` signed)
+// for lanes of their own width, less for narrower values widened to `n` bits.
+pub fn div_plan(d: i64, n: u32, prec: u32, signed: bool) -> DivPlan {
+    let ud = d as% u64;
+    if !signed {
+        if ud == 1 { return DivPlan.Copy.{ neg: false }; }
+        if ud != 0 && (ud & (ud - 1)) == 0 { return DivPlan.Shr(ud.ctz() as% u32); }
+        if n == 64 && ud > (1u64 << 63) { return DivPlan.Ge(ud); }
+        let (m, s) = choose_multiplier(ud, n, prec);
+        let lim = u128_shl1(n);
+        if u128_lt(m, lim) { return DivPlan.Mul.{ m: m.lo, s: s }; }
+        return DivPlan.MulAdd.{ m: u128_sub(m, lim).lo, s: s - 1 };
+    }
+    let neg = d < 0;
+    let a = if neg then 0u64 -% ud else ud;
+    if a == 1 { return DivPlan.Copy.{ neg: neg }; }
+    if a != 0 && (a & (a - 1)) == 0 { return DivPlan.Pow.{ l: a.ctz() as% u32, neg: neg }; }
+    let (m, s) = choose_multiplier(a, n, prec);
+    let half = u128_shl1(n - 1);
+    if u128_lt(m, half) { return DivPlan.SMul.{ m: m.lo as% i64, s: s, add: false, neg: neg }; }
+    let full = u128_shl1(n);
+    return DivPlan.SMul.{ m: (m.lo -% full.lo) as% i64, s: s, add: true, neg: neg };
+}
+
+// High half of the double-width product `a * b` normalized to `t`.
+pub fn mul_hi(t: arith.IntTy, a: u64, b: u64) -> u64 {
+    if t.bits < 64 {
+        if t.signed {
+            let p = (t.norm(a) as% i64) *% (t.norm(b) as% i64);
+            return t.norm((p >> (t.bits as i64)) as% u64);
+        }
+        return t.norm((t.norm(a) *% t.norm(b)) >> (t.bits as u64));
+    }
+    let ua = a;
+    let ub = b;
+    let (hi, _) = ua.mul_wide(ub);
+    if !t.signed { return hi; }
+    let mut r = hi;
+    if (ua >> 63) == 1 { r = r -% ub; }
+    if (ub >> 63) == 1 { r = r -% ua; }
+    return r;
+}
+
+fn lane_sar(t: arith.IntTy, v: u64, k: u32) -> u64 {
+    return t.norm(((t.norm(v) as% i64) >> (k as i64)) as% u64);
+}
+
+fn lane_shr(u: arith.IntTy, v: u64, k: u32) -> u64 {
+    return u.norm(v) >> (k as u64);
+}
+
+fn lane_neg(t: arith.IntTy, v: u64, on: bool) -> u64 {
+    return if on then t.norm(0u64 -% t.norm(v)) else t.norm(v);
+}
+
+// The plan's quotient of the lane `x` (normalized bits of an `n`-bit lane), with lane
+// arithmetic as the backends do it: wrapping adds, shifts within the lane.
+pub fn apply(plan: DivPlan, x: u64, n: u32, signed: bool) -> u64 {
+    let t = arith.IntTy.new(n as% u8, signed);
+    let u = arith.IntTy.new(n as% u8, false);
+    match plan {
+        DivPlan.Copy.{ neg: on } => { return lane_neg(t, x, on); }
+        DivPlan.Shr(s) => { return lane_shr(u, x, s); }
+        DivPlan.Ge(d) => { return if u.norm(x) >= d then 1u64 else 0u64; }
+        DivPlan.Mul.{ m, s } => { return lane_shr(u, mul_hi(u, x, m), s); }
+        DivPlan.MulAdd.{ m, s } => {
+            let h = mul_hi(u, x, m);
+            let half = lane_shr(u, x -% h, 1);
+            return lane_shr(u, h +% half, s);
+        }
+        DivPlan.Pow.{ l, neg: on } => {
+            let bias = if l > 1 then lane_shr(u, lane_sar(t, x, l - 1), n - l) else lane_shr(u, x, n - 1);
+            return lane_neg(t, lane_sar(t, t.norm(x +% t.norm(bias)), l), on);
+        }
+        DivPlan.SMul.{ m, s, add, neg: on } => {
+            let mut h = mul_hi(t, x, t.norm(m as% u64));
+            if add { h = t.norm(h +% x); }
+            return lane_neg(t, t.norm(lane_sar(t, h, s) -% lane_sar(t, x, n - 1)), on);
+        }
+    }
+}

@@ -1,0 +1,252 @@
+// Tests of the division plans against truncating division: every divisor and dividend of 8-bit
+// lanes (also widened to 16-bit lanes, as x86 divides bytes), 16-bit lanes across divisors and
+// edge/stepped dividends, random and edge dividends of 32- and 64-bit lanes, and occurrence of
+// every plan form.
+import divmagic;
+import ir.arith;
+import std.debug;
+import std.vec;
+
+fn quotient(t: arith.IntTy, x: u64, d: i64) -> Option<u64> {
+    let nx = t.norm(x);
+    let nd = t.norm(d as% u64);
+    if t.signed && nx == (1u64 << ((t.bits as u64) - 1)) | (if t.bits < 64 then ~t.mask() else 0) && nd == 0xffff_ffff_ffff_ffff {
+        return Option.None;
+    }
+    if t.signed { return Option.Some(t.norm(((nx as% i64) / (nd as% i64)) as% u64)); }
+    return Option.Some(t.norm(nx / nd));
+}
+
+fn check_val(n: u32, prec: u32, signed: bool, plan: divmagic.DivPlan, d: i64, x: u64) {
+    let t = arith.IntTy.new(n as% u8, signed);
+    let nx = t.norm(x);
+    match quotient(t, nx, d) {
+        Option.Some(q) => {
+            let got = divmagic.apply(plan, nx, n, signed);
+            debug.assert(got == q, "divmagic plan matches truncating quotient");
+        }
+        Option.None => {}
+    }
+}
+
+fn push_unique_i64(out: &mut vec.Vec<i64>, v: i64) {
+    let s = out.as_slice();
+    for i in 0..s.len() {
+        if s[i] == v { return; }
+    }
+    out.push(v);
+}
+
+fn divisors(n: u32, signed: bool) -> vec.Vec<i64> {
+    let t = arith.IntTy.new(n as% u8, signed);
+    let mut cands = vec.Vec::<arith.I128>.new();
+    for d in 1..71u64 {
+        cands.push(arith.I128.{ hi: 0, lo: d });
+    }
+    for k in 1..n {
+        let p = 1u64 << (k as u64);
+        cands.push(arith.I128.{ hi: 0, lo: p - 1 });
+        cands.push(arith.I128.{ hi: 0, lo: p });
+        cands.push(arith.I128.{ hi: 0, lo: p + 1 });
+    }
+    let extra: [u64; 5] = [641, 1000, 3333, 6700417, 10_000_000];
+    for i in 0..5usize {
+        cands.push(arith.I128.{ hi: 0, lo: extra[i] });
+    }
+    let tmax = t.max();
+    cands.push(tmax);
+    cands.push(arith.I128.{ hi: tmax.hi, lo: tmax.lo -% 1 });
+    let mut out = vec.Vec::<i64>.new();
+    let cs = cands.as_slice();
+    for i in 0..cs.len() {
+        let c = cs[i];
+        if c.lo != 0 && t.fits(c) { push_unique_i64(&mut out, c.lo as% i64); }
+        if signed {
+            let nc = arith.I128.{ hi: if c.lo == 0 then ~c.hi +% 1 else ~c.hi, lo: 0u64 -% c.lo };
+            if nc.lo != 0 && t.fits(nc) { push_unique_i64(&mut out, nc.lo as% i64); }
+        }
+    }
+    if signed && t.fits(t.min()) && t.min().lo != 0 { push_unique_i64(&mut out, t.min().lo as% i64); }
+    return out;
+}
+
+fn next_rng(s: &mut u64) -> u64 {
+    *s = *s +% 0x9e37_79b9_7f4a_7c15;
+    let mut z = *s;
+    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
+    return z ^ (z >> 31);
+}
+
+test fn every_8_bit_division() {
+    let mut s_idx: usize = 0;
+    while s_idx < 2 {
+        let signed = s_idx == 1;
+        let t = arith.IntTy.new(8, signed);
+        let wide = arith.IntTy.new(16, signed);
+        let lo: i64 = if signed then -128 else 1;
+        let hi: i64 = if signed then 127 else 255;
+        let mut d = lo;
+        while d <= hi {
+            if d != 0 {
+                let p8 = divmagic.div_plan(d, 8, if signed then 7 else 8, signed);
+                let p16 = divmagic.div_plan(d, 16, if signed then 7 else 8, signed);
+                for x in 0..256u64 {
+                    check_val(8, if signed then 7 else 8, signed, p8, d, x);
+                    let wx = wide.wrap(t.value(t.norm(x)));
+                    check_val(16, if signed then 7 else 8, signed, p16, d, wx);
+                }
+            }
+            d = d + 1;
+        }
+        s_idx = s_idx + 1;
+    }
+}
+
+test fn sweep_16_bit_divisors_and_dividends() {
+    let mut u_edges = vec.Vec::<u64>.new();
+    let mut s_edges = vec.Vec::<u64>.new();
+    for i in 0..300i64 {
+        u_edges.push(i as% u64);
+        u_edges.push((0xffff - 300 + i) as% u64);
+        s_edges.push((-0x8000 + i) as% u64);
+        s_edges.push((0x7fff - 300 + i) as% u64);
+    }
+    let mut x: i64 = 0;
+    while x <= 0xffff {
+        u_edges.push(x as% u64);
+        x = x + 97;
+    }
+    x = -0x8000;
+    while x <= 0x7fff {
+        s_edges.push(x as% u64);
+        x = x + 97;
+    }
+    let us = u_edges.as_slice();
+    let ss = s_edges.as_slice();
+    for d in 1..0x10000i64 {
+        let pu = divmagic.div_plan(d, 16, 16, false);
+        for i in 0..us.len() {
+            check_val(16, 16, false, pu, d, us[i]);
+        }
+        let sd = (d as% i16) as i64;
+        let ps = divmagic.div_plan(sd, 16, 15, true);
+        for i in 0..ss.len() {
+            check_val(16, 15, true, ps, sd, ss[i]);
+        }
+    }
+    // Every 16-bit dividend across the key divisor shapes
+    for si in 0..2usize {
+        let signed = si == 1;
+        let ds = divisors(16, signed);
+        let dsa = ds.as_slice();
+        for j in 0..dsa.len() {
+            let p = divmagic.div_plan(dsa[j], 16, if signed then 15 else 16, signed);
+            for xv in 0..65536u64 {
+                check_val(16, if signed then 15 else 16, signed, p, dsa[j], xv);
+            }
+        }
+    }
+}
+
+test fn random_32_and_64_bit_dividends() {
+    let mut rng: u64 = 0x5eed;
+    let widths: [u32; 2] = [32, 64];
+    for wi in 0..2usize {
+        let n = widths[wi];
+        for si in 0..2usize {
+            let signed = si == 1;
+            let t = arith.IntTy.new(n as% u8, signed);
+            let mut ds = divisors(n, signed);
+            for d in 1..2000i64 {
+                push_unique_i64(&mut ds, d);
+            }
+            for _ in 0..200usize {
+                let dv = t.norm(next_rng(&mut rng)) as% i64;
+                if dv != 0 { push_unique_i64(&mut ds, dv); }
+            }
+            for k in 0..64u64 {
+                let dv = t.norm(next_rng(&mut rng) >> k) as% i64;
+                if dv != 0 { push_unique_i64(&mut ds, dv); }
+            }
+            let half = 1u64 << ((n - 1) as u64);
+            let edges: [u64; 8] = [0, 1, 2, half - 1, half, half + 1, t.norm(0xffff_ffff_ffff_fffe), t.norm(0xffff_ffff_ffff_ffff)];
+            let dsa = ds.as_slice();
+            let prec = if signed then n - 1 else n;
+            for j in 0..dsa.len() {
+                let plan = divmagic.div_plan(dsa[j], n, prec, signed);
+                for ei in 0..8usize {
+                    check_val(n, prec, signed, plan, dsa[j], edges[ei]);
+                }
+                for k in 0..2000u64 {
+                    check_val(n, prec, signed, plan, dsa[j], next_rng(&mut rng) >> (k % 64));
+                }
+            }
+        }
+    }
+}
+
+fn form_index(plan: divmagic.DivPlan) -> usize {
+    return match plan {
+        divmagic.DivPlan.Copy.{ neg } => if neg then 1usize else 0usize,
+        divmagic.DivPlan.Shr(_) => 2,
+        divmagic.DivPlan.Ge(_) => 2,
+        divmagic.DivPlan.Mul.{ m: _, s: _ } => 3,
+        divmagic.DivPlan.MulAdd.{ m: _, s: _ } => 4,
+        divmagic.DivPlan.Pow.{ l: _, neg: _ } => 5,
+        divmagic.DivPlan.SMul.{ m: _, s: _, add, neg: _ } => if add then 7usize else 6usize,
+    };
+}
+
+fn forms_seen(n: u32, prec: u32, signed: bool) -> [bool; 8] {
+    let mut seen = [false; 8];
+    let dn = if prec < n - 1 then 8u32 else n;
+    let ds = divisors(dn, signed);
+    let dsa = ds.as_slice();
+    for i in 0..dsa.len() {
+        seen[form_index(divmagic.div_plan(dsa[i], n, prec, signed))] = true;
+    }
+    return seen;
+}
+
+test fn every_form_and_mul_hi_edges() {
+    let widths: [u32; 3] = [8, 16, 32];
+    for wi in 0..3usize {
+        let n = widths[wi];
+        let u = forms_seen(n, n, false);
+        debug.assert(u[0] && u[2] && u[3] && u[4], "all unsigned div forms occur");
+        let s = forms_seen(n, n - 1, true);
+        debug.assert(s[0] && s[1] && s[5] && s[6] && s[7], "all signed div forms occur");
+    }
+    // 64-bit includes Ge (> 2^63)
+    let p64 = divmagic.div_plan((1u64 << 63) as% i64 +% 1, 64, 64, false);
+    match p64 {
+        divmagic.DivPlan.Ge(_) => {}
+        _ => { debug.assert(false, "u64 d > 2^63 picks Ge"); }
+    }
+    // bytes widened to words never need the extra multiplier bit
+    let uw = forms_seen(16, 8, false);
+    let sw = forms_seen(16, 7, true);
+    debug.assert(!uw[4] && !sw[7], "widened bytes never set the extra bit");
+    // 64-bit signed/unsigned mul_hi edge products
+    let i64t = arith.IntTy.new(64, true);
+    let u64t = arith.IntTy.new(64, false);
+    let min64 = 0x8000_0000_0000_0000u64;
+    debug.assert(divmagic.mul_hi(i64t, min64, min64) == 0x4000_0000_0000_0000u64, "i64 MIN*MIN high bits");
+    debug.assert(divmagic.mul_hi(i64t, min64, 0xffff_ffff_ffff_ffffu64) == 0, "i64 MIN*-1 high bits");
+    debug.assert(divmagic.mul_hi(i64t, 0xffff_ffff_ffff_fffdu64, 5) == 0xffff_ffff_ffff_ffffu64, "i64 -3*5 high bits");
+    debug.assert(divmagic.mul_hi(u64t, 0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64) == 0xffff_ffff_ffff_fffeu64, "u64 MAX*MAX high bits");
+    // Exact-multiple boundaries in choose_multiplier (2^32 + 1 = 641 * 6700417).
+    let p641 = divmagic.div_plan(641, 32, 32, false);
+    match p641 {
+        divmagic.DivPlan.Mul.{ m, s } => { debug.assert(m == 6700417 && s == 0, "u32 / 641 exact multiplier"); }
+        _ => { debug.assert(false, "u32 / 641 picks Mul"); }
+    }
+    let p670 = divmagic.div_plan(6700417, 32, 32, false);
+    match p670 {
+        divmagic.DivPlan.Mul.{ m, s } => { debug.assert(m == 641 && s == 0, "u32 / 6700417 exact multiplier"); }
+        _ => { debug.assert(false, "u32 / 6700417 picks Mul"); }
+    }
+    check_val(32, 32, false, p641, 641, 0xffff_ffffu64 - 640u64);
+    check_val(32, 32, false, p670, 6700417, 0xffff_ffffu64);
+}

@@ -38,19 +38,19 @@
 # texts not built: a refusal that turned into `not built` lowers the first, a text that newly
 # answers `not built` raises the second.
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
-xm_min_debug=496
-xm_min_release=506
+xm_min_debug=507
+xm_min_release=508
 xm_min_fixed_accept=14
 xm_min_fixed_refuse=20
 xm_min_both=133
-xm_max_notbuilt=13
+xm_max_notbuilt=0
 # KIND:FLOOR, the records compared of each kind over all inputs; KIND+KIND: the sum (a module fn
 # is `fn-masked` while its body is pending and `fn` once built, so their sum is the fn count;
 # `fn` alone, the bodies built, only grows as lowerings land)
-xm_min_kinds="option:12192 file:16134 fn+fn-masked:152991 fn:7751 str:32590 stub.main:1016 stub.signal:1004
-  stub.thread:72 stub.fallback:13 stub.fma32:4 stub.fma64:4 stub.start:1016 panic-names:13 site-file:16136
-  fnpath:144902 site-table:1016 pc-table:1016 stack-table:1014 reserve-table:1014 bss:2080 data:1267 entry:1016
-  end:1016"
+xm_min_kinds="option:12348 file:16380 fn+fn-masked:155273 fn:78879 str:32980 stub.main:1029 stub.signal:1017
+  stub.thread:72 stub.fallback:13 stub.fma32:5 stub.fma64:5 stub.start:1029 panic-names:13 site-file:16382
+  fnpath:147070 site-table:1029 pc-table:1029 stack-table:1027 reserve-table:1027 rodata:14 bss:2106 data:1280 entry:1029
+  end:1029"
 xm_dir="$OUT/x64mod"
 xm_fixed="$xm_dir/fixed"
 mkdir -p "$xm_dir"
