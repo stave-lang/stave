@@ -46,6 +46,13 @@ fn has_bytes(code: &[u8], pat: &[u8]) -> bool {
     return find_pat(code, pat).is_some();
 }
 
+fn has_ordered(code: &[u8], first: &[u8], second: &[u8]) -> bool {
+    return match find_pat(code, first) {
+        Option.Some(i) => has_bytes(&code[i + first.len()..code.len()], second),
+        Option.None => false,
+    };
+}
+
 fn compile_ok(ld: &read.Loaded, f: u32) -> func.Compiled {
     let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
     match func.compile(&ld.m, &cx, f) {
@@ -156,9 +163,69 @@ test fn plumbing_vform_vclean_and_sub16() {
     let extract_pat: [u8; 1] = [0x19u8];
     debug.assert(!has_bytes(&g_avx2.a.bytes()[before_avx2_norm..g_avx2.a.bytes().len()], &extract_pat), "avx2 256B vmask_norm uses 256-bit vpcmpeq without extractf128");
 
-    // Test vcmp_gt signed vs unsigned
-    debug.assert(is_ok(g_avx2.vcmp_gt(4, false, true, asm.Xmm.of_low(0), asm.Xmm.of_low(1))), "unsigned vcmp_gt emits");
-    // Unsigned compare uses vpcmpgtd after xor sign bit
+    // Non-AVX2 vhigh emits vextractf128 (0x19), whereas AVX2 emits vextracti128 (0x39).
+    let before_avx_high = g_avx.a.bytes().len();
+    debug.assert(is_ok(g_avx.vhigh(asm.Xmm.of_low(0), asm.Xmm.of_low(1))), "avx vhigh emits");
+    let avx_high_bytes = &g_avx.a.bytes()[before_avx_high..g_avx.a.bytes().len()];
+    let vextractf128_pat: [u8; 6] = [0xc4, 0xe3, 0x7d, 0x19, 0xc8, 0x01];
+    let vextracti128_opc: [u8; 2] = [0x39, 0xc8];
+    debug.assert(has_bytes(avx_high_bytes, &vextractf128_pat) && !has_bytes(avx_high_bytes, &vextracti128_opc), "avx-only vhigh uses vextractf128");
+
+    let before_avx2_high = g_avx2.a.bytes().len();
+    debug.assert(is_ok(g_avx2.vhigh(asm.Xmm.of_low(0), asm.Xmm.of_low(1))), "avx2 vhigh emits");
+    let vextracti128_pat: [u8; 6] = [0xc4, 0xe3, 0x7d, 0x39, 0xc8, 0x01];
+    debug.assert(has_bytes(&g_avx2.a.bytes()[before_avx2_high..g_avx2.a.bytes().len()], &vextracti128_pat), "avx2 vhigh uses vextracti128");
+
+    // Non-AVX2 w=1 vbroadcast zeroes xs0 before pshufb.
+    let before_bcast = g_avx.a.bytes().len();
+    debug.assert(is_ok(g_avx.vbroadcast(1, false, asm.Xmm.of_low(0))), "avx-only w=1 vbroadcast emits");
+    let vpxor_xs0: [u8; 5] = [0xc4, 0x41, 0x01, 0xef, 0xff];
+    let vpshufb_xs0: [u8; 5] = [0xc4, 0xc2, 0x79, 0x00, 0xc7];
+    debug.assert(has_ordered(&g_avx.a.bytes()[before_bcast..g_avx.a.bytes().len()], &vpxor_xs0, &vpshufb_xs0), "non-avx2 w=1 vbroadcast zeroes xs0 before vpshufb");
+
+    let before_sse_bcast = g_sse.a.bytes().len();
+    debug.assert(is_ok(g_sse.vbroadcast(1, false, asm.Xmm.of_low(0))), "sse w=1 vbroadcast emits");
+    let sse_pxor_xs0: [u8; 5] = [0x66, 0x45, 0x0f, 0xef, 0xff];
+    let sse_pshufb_xs0: [u8; 6] = [0x66, 0x41, 0x0f, 0x38, 0x00, 0xc7];
+    debug.assert(has_ordered(&g_sse.a.bytes()[before_sse_bcast..g_sse.a.bytes().len()], &sse_pxor_xs0, &sse_pshufb_xs0), "sse w=1 vbroadcast zeroes xs0 before pshufb");
+
+    // Signed vcmp_gt emits vpcmpgtd without a pool bias; unsigned splats the sign-bit bias and XORs both operands.
+    let mut g_cmp_s = cg.Cg.new(&ld.m, &cx, 2);
+    debug.assert(is_ok(g_cmp_s.vcmp_gt(4, true, true, asm.Xmm.of_low(0), asm.Xmm.of_low(1))), "signed vcmp_gt emits");
+    let vpcmpgtd_01: [u8; 4] = [0xc5, 0xfd, 0x66, 0xc1];
+    debug.assert(g_cmp_s.vpool_bytes.rows() == 0 && has_bytes(g_cmp_s.a.bytes(), &vpcmpgtd_01), "signed vcmp_gt uses vpcmpgtd with no pool bias");
+
+    let mut g_cmp_u4 = cg.Cg.new(&ld.m, &cx, 2);
+    debug.assert(is_ok(g_cmp_u4.vcmp_gt(4, false, true, asm.Xmm.of_low(0), asm.Xmm.of_low(1))), "unsigned w=4 vcmp_gt emits");
+    let bias_w4: [u8; 4] = [0x00, 0x00, 0x00, 0x80];
+    debug.assert(g_cmp_u4.vpool_bytes.rows() == 1 && g_cmp_u4.vpool_bytes.row(0).len() == 32, "unsigned w=4 vcmp_gt allocates 32B bias constant");
+    let u4_pool = g_cmp_u4.vpool_bytes.row(0);
+    for lane in 0..8usize {
+        debug.assert(u4_pool[lane * 4..lane * 4 + 4].eq(&bias_w4), "unsigned w=4 vcmp_gt splats 0x80000000 bias");
+    }
+    let vpxor_0_14: [u8; 5] = [0xc4, 0xc1, 0x7d, 0xef, 0xc6];
+    let vpxor_14_1: [u8; 4] = [0xc5, 0x0d, 0xef, 0xf1];
+    let vpcmpgtd_0_14: [u8; 5] = [0xc4, 0xc1, 0x7d, 0x66, 0xc6];
+    let u4_code = g_cmp_u4.a.bytes();
+    debug.assert(has_ordered(u4_code, &vpxor_0_14, &vpxor_14_1) && has_ordered(u4_code, &vpxor_14_1, &vpcmpgtd_0_14), "unsigned w=4 vcmp_gt xors bias then emits vpcmpgtd");
+
+    let mut g_cmp_u1 = cg.Cg.new(&ld.m, &cx, 2);
+    debug.assert(is_ok(g_cmp_u1.vcmp_gt(1, false, false, asm.Xmm.of_low(0), asm.Xmm.of_low(1))), "unsigned w=1 vcmp_gt emits");
+    debug.assert(g_cmp_u1.vpool_bytes.rows() == 1 && g_cmp_u1.vpool_bytes.row(0).len() == 16, "unsigned w=1 vcmp_gt allocates 16B bias constant");
+    let u1_pool = g_cmp_u1.vpool_bytes.row(0);
+    for lane in 0..16usize {
+        debug.assert(u1_pool[lane] == 0x80u8, "unsigned w=1 vcmp_gt splats 0x80 bias");
+    }
+    let vpcmpgtb_0_14: [u8; 5] = [0xc4, 0xc1, 0x79, 0x64, 0xc6];
+    debug.assert(has_bytes(g_cmp_u1.a.bytes(), &vpcmpgtb_0_14), "unsigned w=1 vcmp_gt emits vpcmpgtb");
+
+    // 2-byte vload zero-extends with movzx before movd.
+    let before_vload2 = g_sse.a.bytes().len();
+    debug.assert(is_ok(g_sse.vload(asm.Xmm.of_low(0), asm.Mem.base(asm.RBP, -16), 2)), "2B vload emits");
+    let vload2_movzx: [u8; 5] = [0x44, 0x0f, 0xb7, 0x5d, 0xf0];
+    let vload2_movd: [u8; 5] = [0x66, 0x41, 0x0f, 0x6e, 0xc3];
+    debug.assert(has_ordered(&g_sse.a.bytes()[before_vload2..g_sse.a.bytes().len()], &vload2_movzx, &vload2_movd), "2B vload uses movzx rather than 32-bit mov");
+
     // Test size=64 EVEX movdqa64 sets ydirty & yused
     g_avx2.ydirty = false;
     g_avx2.yused = false;
@@ -289,6 +356,10 @@ test fn masked_and_gather_avx_vs_avx2_paths() {
         "type t12 vec t0 16",
         "type t13 mask 32 8",
         "type t14 mask 8 16",
+        "type t15 int u 16",
+        "type t16 vec t0 8",
+        "type t17 mask 8 8",
+        "type t18 vec t15 8",
         "site 0 \"src/m.stv\" 1 1 m.main",
         "main @0",
         "fn @0 m.main() -> t1 site 0 {",
@@ -320,6 +391,16 @@ test fn masked_and_gather_avx_vs_avx2_paths() {
         "  vec.store_masked () %0 %1 %2 %3 !0",
         "  ret %4",
         "}",
+        "fn @5 m.store_masked_u8x8(t7, t3, t16, t17) site 0 {",
+        "b0(%0: t7, %1: t3, %2: t16, %3: t17):",
+        "  vec.store_masked () %0 %1 %2 %3 !0",
+        "  ret",
+        "}",
+        "fn @6 m.gather_u16x8(t5, t18) -> t10 needs(avx2) site 0 {",
+        "b0(%0: t5, %1: t18):",
+        "  %2 = vec.gather t10 %0 %1 !0",
+        "  ret %2",
+        "}",
     ];
     let ld = open_ir("x86_64-linux-v2", true, &lines);
     let c1 = compile_ok(&ld, 1);
@@ -331,17 +412,29 @@ test fn masked_and_gather_avx_vs_avx2_paths() {
     let has_vpmaskmovd_st = has_bytes(c2.code.code.as_slice(), &p_8e);
     debug.assert(has_vpmaskmovd_ld && has_vpmaskmovd_st, "avx2 int masked load/store emits vpmaskmovd");
     debug.assert(!c1.code.code.as_slice().eq(c2.code.code.as_slice()), "avx-only masked int lowers differently from avx2");
+    let je_rel32: [u8; 2] = [0x0f, 0x84];
+    let bsr_opc: [u8; 2] = [0x0f, 0xbd];
+    debug.assert(has_ordered(c1.code.code.as_slice(), &je_rel32, &bsr_opc) && has_ordered(c2.code.code.as_slice(), &je_rel32, &bsr_opc), "masked_check emits empty-mask je bypass before bsr");
 
     let c3 = compile_ok(&ld, 3);
-    // Array of len 16 uses short gather (vpgatherdd, opc 0x90) AND slice uses split two vpgatherqd (opc 0x91) + vinserti128 (opc 0x38)
+    // Array of len 16 uses short gather (vpgatherdd, opc 0x90) AND slice uses split two vpgatherqd (opc 0x91) + vinserti128 ..., 1
     let p_90: [u8; 1] = [0x90u8];
     let p_91: [u8; 1] = [0x91u8];
-    let p_38: [u8; 1] = [0x38u8];
-    debug.assert(has_bytes(c3.code.code.as_slice(), &p_90) && has_bytes(c3.code.code.as_slice(), &p_91) && has_bytes(c3.code.code.as_slice(), &p_38), "gather selects pgatherdd for small array and split pgatherqd for dynamic slice");
+    let vinserti128_1: [u8; 6] = [0xc4, 0xe3, 0x75, 0x38, 0xca, 0x01];
+    debug.assert(has_bytes(c3.code.code.as_slice(), &p_90) && has_bytes(c3.code.code.as_slice(), &p_91) && has_bytes(c3.code.code.as_slice(), &vinserti128_1), "gather selects pgatherdd for small array and split pgatherqd with vinserti128 imm 1 for dynamic slice");
     debug.assert(c3.stack.traps, "gather/scatter bounds check traps");
 
     let c4 = compile_ok(&ld, 4);
     debug.assert(c4.stack.traps, "16-byte masked access bounds check traps");
+
+    let c5 = compile_ok(&ld, 5);
+    let cmovne_opc: [u8; 2] = [0x0f, 0x45];
+    let cmove_opc: [u8; 2] = [0x0f, 0x44];
+    debug.assert(has_bytes(c5.code.code.as_slice(), &cmovne_opc) && !has_bytes(c5.code.code.as_slice(), &cmove_opc), "n <= 8 v_store_masked emits cmovne, not cmove");
+
+    let c6 = compile_ok(&ld, 6);
+    let vpmovzxwd_opc: [u8; 5] = [0xc4, 0xe2, 0x7d, 0x33, 0xc0];
+    debug.assert(has_bytes(c6.code.code.as_slice(), &vpmovzxwd_opc), "u16 index gather zero-extends with vpmovzxwd");
 }
 
 test fn casts_shapes_permute_lookup_and_masks() {
@@ -368,6 +461,10 @@ test fn casts_shapes_permute_lookup_and_masks() {
         "type t18 mask 32 8",
         "type t19 adt d0",
         "type t20 int u 16",
+        "type t21 mask 16 8",
+        "type t22 int s 8",
+        "type t23 vec t1 16",
+        "type t24 vec t22 32",
         "shape t19 enum | | t15",
         "main @0",
         "fn @0 t.main() -> t2 {",
@@ -407,12 +504,35 @@ test fn casts_shapes_permute_lookup_and_masks() {
         "  %1 = mask.to_bits t20 %0",
         "  ret %1",
         "}",
+        "fn @6 t.lookup_u8x32(t9, t9) -> t9 needs(avx2) {",
+        "b0(%0: t9, %1: t9):",
+        "  %2 = vec.lookup t9 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @7 t.mask16x8_non_bmi2(t21) -> t0 {",
+        "b0(%0: t21):",
+        "  %1 = mask.to_bits t0 %0",
+        "  ret %1",
+        "}",
+        "fn @8 t.mask16x8_bmi2(t21) -> t0 needs(bmi2) {",
+        "b0(%0: t21):",
+        "  %1 = mask.to_bits t0 %0",
+        "  ret %1",
+        "}",
+        "fn @9 t.narrow_sat_wide(t23) -> t24 needs(avx2) {",
+        "b0(%0: t23):",
+        "  %1 = vec.narrow_sat t24 %0 %0",
+        "  ret %1",
+        "}",
     ];
     let ld = open_ir("x86_64-linux-v2", true, &lines);
     let c1 = compile_ok(&ld, 1);
-    // Verify u32->f32 casts float constant 65536.0f32 (0x47800000 in LE: 00 00 80 47) and cast.try emits no error
+    // Verify u32->f32 casts float constant 65536.0f32 (0x47800000 in LE: 00 00 80 47) and int->float cast.try jae
     let c_65536: [u8; 4] = [0x00, 0x00, 0x80, 0x47];
+    let cast_try_ae: [u8; 6] = [0x49, 0x83, 0xfa, 0x18, 0x0f, 0x83];
+    let cast_try_a: [u8; 6] = [0x49, 0x83, 0xfa, 0x18, 0x0f, 0x87];
     debug.assert(has_bytes(c1.code.code.as_slice(), &c_65536), "u32->f32 cast embeds 65536.0f32 splat");
+    debug.assert(has_bytes(c1.code.code.as_slice(), &cast_try_ae) && !has_bytes(c1.code.code.as_slice(), &cast_try_a), "int->float cast.try uses jae (not ja) for span >= 24");
 
     let c2 = compile_ok(&ld, 2);
     let c3 = compile_ok(&ld, 3);
@@ -428,6 +548,23 @@ test fn casts_shapes_permute_lookup_and_masks() {
     let mask_even: [u8; 4] = [0xaa, 0xaa, 0xaa, 0xaa];
     debug.assert(!has_bytes(c4.code.code.as_slice(), &mask_even), "non-bmi2 16-bit mask.to_bits uses packsswb instead of pext");
     debug.assert(has_bytes(c5.code.code.as_slice(), &mask_even), "bmi2 16-bit mask.to_bits uses 0xaaaaaaaa pext");
+
+    let c6 = compile_ok(&ld, 6);
+    let flip_10: [u8; 32] = [0x10u8; 32];
+    let flip_20: [u8; 32] = [0x20u8; 32];
+    debug.assert(has_bytes(c6.code.code.as_slice(), &flip_10) && !has_bytes(c6.code.code.as_slice(), &flip_20), "wide vlookup_bytes splats 0x10 upper-half flip constant");
+
+    let c7 = compile_ok(&ld, 7);
+    let c8 = compile_ok(&ld, 8);
+    let and_ff: [u8; 6] = [0x81, 0xe6, 0xff, 0x00, 0x00, 0x00];
+    let imm_ff: [u8; 4] = [0xff, 0x00, 0x00, 0x00];
+    debug.assert(has_bytes(c7.code.code.as_slice(), &and_ff), "non-bmi2 128-bit 16-bit mask.to_bits truncates with & 0xff");
+    debug.assert(has_bytes(c8.code.code.as_slice(), &mask_even) && !has_bytes(c8.code.code.as_slice(), &imm_ff), "bmi2 128-bit 16-bit mask.to_bits omits & 0xff");
+
+    let c9 = compile_ok(&ld, 9);
+    let vpacksswb_opc: [u8; 4] = [0xc5, 0xfd, 0x63, 0xc1];
+    let vpermq_d8: [u8; 6] = [0xc4, 0xe3, 0xfd, 0x00, 0xc0, 0xd8];
+    debug.assert(has_ordered(c9.code.code.as_slice(), &vpacksswb_opc, &vpermq_d8), "wide v_narrow reassembles lanes with vpermq 0xd8 after pack");
 }
 
 test fn simd_malformed_and_unsupported_error_arms() {
