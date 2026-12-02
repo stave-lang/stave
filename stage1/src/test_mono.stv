@@ -457,10 +457,10 @@ test fn job_kinds_queue_lookup_and_refused_requests() {
         let j_glue = e.lo.glue_job(t_u32, NONE) as usize;
         debug.assert(e.lo.lower_job(&x, &mut module, j_glue), "glue handled");
         debug.assert(e.lo.jobs.done.as_slice()[j_glue] == lw_job_st.D_REFUSED && e.lo.jobs.why.as_slice()[j_glue] == lw.U_GLUE, "glue routes to glue_frame");
-        // 5: method body -> F_BODY -> U_FN with instance fields populated
+        // 5: method body -> F_BODY -> U_SCHED with instance fields populated
         let j_m = e.lo.inst_job(d_m, none.as_slice(), NONE) as usize;
         debug.assert(e.lo.lower_job(&x, &mut module, j_m), "method body handled");
-        debug.assert(e.lo.jobs.done.as_slice()[j_m] == lw_job_st.D_REFUSED && e.lo.jobs.why.as_slice()[j_m] == lw.U_FN, "body routes to fn_frame");
+        debug.assert(e.lo.jobs.done.as_slice()[j_m] == lw_job_st.D_REFUSED && e.lo.jobs.why.as_slice()[j_m] == lw.U_SCHED, "body routes through fn_frame to instance_flags");
         debug.assert(e.lo.has_body && e.lo.user && e.lo.raw_self_ty != NONE && e.lo.n_parent == 0, "method job fields set");
         // 6: refused job cuts its requests: none become jobs
         let j_cut = e.lo.inst_job(d_main, none.as_slice(), NONE) as usize;

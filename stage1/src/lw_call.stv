@@ -1,86 +1,268 @@
 // The calls and the job's lists of lowering (`lw`): a request of an instance, a glue, or a
 // closure (the fn id a body names it by), strings, intrinsic names, and sites, each once per
 // job in first-use order; direct calls with the user-site store, and the calls lowering
-// adds. Not written yet: every fn here answers `stub`.
+// adds.
+//
+// The lists are the job's rows of `self.jobs`; `lw_place_st` finds a row again by its key (a
+// hash for a request and a string, checked against the row; the token for a site; the name
+// row for an intrinsic), so the order of the rows is the order of first use and nothing
+// else.
+//
+// The user site. A user fn stores the site of a call into a built-in package, or of a call
+// that can reach a `requires` check, before the call (`runtime.panic.set_user_site`), unless
+// the block stored that site last. Any other call forgets the stored site.
+import decls;
+import inst;
 import lw;
+import lw_job_st;
+import ir.generated.intrinsic_table;
+import ir.generated.ir_text_terminals;
+import ir.model;
+import prims.xxhash;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+// The next key tried for a request or a string whose key k another one holds.
+fn next_key(k: u64) -> u64 {
+    return k *% 0x9e37_79b9_7f4a_7c15 +% 1;
+}
+
 impl lw.Lower {
+    // Whether row r of the request pool is the request (kind, a, args).
+    fn is_request(&self, r: usize, kind: u8, a: u32, args: &[u32]) -> bool {
+        if self.jobs.rq_kind.as_slice()[r] != kind || self.jobs.rq_a.as_slice()[r] != a { return false; }
+        let lo = self.jobs.rq_arg_lo.as_slice()[r] as usize;
+        let n = self.jobs.rq_arg_n.as_slice()[r] as usize;
+        return n == args.len() && self.jobs.rq_args.as_slice()[lo..lo + n].eq(args);
+    }
+
+    // The request (kind, a, args) of the job: its index, a new one when the job has not
+    // made it yet.
+    fn request(&mut self, kind: u8, a: u32, args: &[u32]) -> u32 {
+        let mut k = ((kind as u64) << 32) | (a as u64);
+        for i in 0..args.len() {
+            k = next_key(k ^ (args[i] as u64));
+        }
+        let lo = self.jobs.rq_lo.as_slice()[self.jobs.rq_lo.len() - 1] as usize;
+        loop {
+            let r = self.s_place.req_at.get(k);
+            if r == NONE { break; }
+            if self.is_request(lo + r as usize, kind, a, args) { return r; }
+            k = next_key(k);
+        }
+        let i = self.jobs.add_req(kind, a, args);
+        return self.s_place.req_at.insert(k, i);
+    }
+
     // The request of instance (decl, args: three words each): its index in the job, with
     // the requests it implies.
     pub fn req_inst(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32 {
-        self.stub(lw.U_CALL, "req_inst");
-        return NONE;
+        let known = self.jobs.rq_kind.len();
+        let i = self.request(lw_job_st.R_INST, decl, args);
+        // only start code calls `runtime.cpu.init`: a program gets it exactly when it can
+        // read the feature word
+        if self.jobs.rq_kind.len() != known && decl == x.kn.cpu_features && x.kn.cpu_init != NONE {
+            let none = vec.Vec::<u32>.new();
+            let _ = self.request(lw_job_st.R_INST, x.kn.cpu_init, none.as_slice());
+        }
+        return i;
     }
 
     // The request of the drop glue of type t.
     pub fn req_glue(&mut self, x: &lw.In, t: u32) -> u32 {
-        self.stub(lw.U_CALL, "req_glue");
-        return NONE;
+        let none = vec.Vec::<u32>.new();
+        return self.request(lw_job_st.R_GLUE, t, none.as_slice());
     }
 
     // The request of closure body k of the job.
     pub fn req_closure(&mut self, x: &lw.In, k: u32) -> u32 {
-        self.stub(lw.U_CALL, "req_closure");
-        return NONE;
+        let none = vec.Vec::<u32>.new();
+        return self.request(lw_job_st.R_CLOSURE, k, none.as_slice());
     }
 
     // The string with these bytes: its index in the job.
     pub fn string(&mut self, x: &lw.In, bytes: &[u8]) -> u32 {
-        self.stub(lw.U_CALL, "string");
-        return NONE;
+        let mut k = ((bytes.len() as u64) << 32) | (xxhash.hash32(bytes, 0) as u64);
+        let lo = self.jobs.str_lo.as_slice()[self.jobs.str_lo.len() - 1] as usize;
+        loop {
+            let r = self.s_place.str_at.get(k);
+            if r == NONE { break; }
+            if self.jobs.str_of(lo + r as usize).eq(bytes) { return r; }
+            k = next_key(k);
+        }
+        let i = self.jobs.add_str(bytes);
+        return self.s_place.str_at.insert(k, i);
     }
 
     // The intrinsic whose name is row k of the IR text grammar's intrinsic names: its
     // index in the job.
     pub fn intrinsic(&mut self, x: &lw.In, k: u32) -> u32 {
-        self.stub(lw.U_CALL, "intrinsic");
-        return NONE;
+        if k as usize >= intrinsic_table.INTR_N {
+            self.internal(NONE, "an intrinsic without a name row");
+            return NONE;
+        }
+        let at = self.s_place.intr_at.as_slice()[k as usize];
+        if at != NONE { return at; }
+        let lo = self.jobs.intr_lo.as_slice()[self.jobs.intr_lo.len() - 1] as usize;
+        let i = (self.jobs.intrs.len() - lo) as% u32;
+        self.jobs.intrs.push(k);
+        self.s_place.intr_at.as_mut_slice()[k as usize] = i;
+        return i;
     }
 
     // The site of token tok: its index in the job.
     pub fn site(&mut self, x: &lw.In, tok: u32) -> u32 {
-        self.stub(lw.U_CALL, "site");
-        return NONE;
+        if !self.has_body || tok == NONE { return NONE; }
+        let at = self.s_place.site_at.get(tok as u64);
+        if at != NONE { return at; }
+        let lo = self.jobs.site_lo.as_slice()[self.jobs.site_lo.len() - 1] as usize;
+        let i = (self.jobs.sites.len() - lo) as% u32;
+        self.jobs.sites.push(tok);
+        return self.s_place.site_at.insert(tok as u64, i);
+    }
+
+    // Whether a call of decl d can run a `requires` check, which reports at the user
+    // site: d checks one, or d is a `dispatch` fn (an arm of it may).
+    fn reaches_requires(&mut self, x: &lw.In, d: u32) -> bool {
+        if !self.any_requires { return false; }
+        let di = d as usize;
+        if x.ds.flags.as_slice()[di] & decls.F_DISPATCH != 0 { return true; }
+        let g = x.tree.item_node.as_slice()[x.ds.item.as_slice()[di] as usize] + x.ds.node.as_slice()[di];
+        let c = x.st.contract(g);
+        if c == NONE || x.st.req.row_len(c as usize) == 0 { return false; }
+        // whether a clause the callee writes is checked when it runs, or proved and
+        // removed, is a fact of the clause checks, which this stage does not have yet
+        self.unsupported(lw.U_FACT, "requires");
+        return false;
     }
 
     // Emits a direct call of instance (decl, args) with opnds, at token tok (a user fn
     // calling into a built-in package stores the user site first). Pushes 1 value: the
     // result.
     pub fn call_inst(&mut self, x: &lw.In, decl: u32, args: &[u32], opnds: &[u64], tok: u32) {
-        self.stub(lw.U_CALL, "call_inst");
+        let ret = self.inst_sig(x, decl, args);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        if ret == NONE {
+            self.internal(tok, "call of a fn without a signature");
+            self.never_value();
+            return;
+        }
+        let builtin = lw.inst_in(x, &self.bk).pkg_kind(decl) == inst.PK_BUILTIN;
+        let checks = self.user && self.reaches_requires(x, decl);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        if self.user && (builtin || checks) {
+            self.user_site(x, tok);
+        } else {
+            self.f.last_blk = NONE;
+            self.f.last_site = NONE;
+        }
+        let f = self.req_inst(x, decl, args);
+        let rt = self.ret_of(ret);
+        let r = self.emit_call(x, f, opnds, rt, tok);
+        if checks && !builtin {
+            // user code ran: it may have stored other sites
+            self.f.last_blk = NONE;
+            self.f.last_site = NONE;
+        }
+        self.call_result(x, r, ret);
     }
 
     // Pushes the value of a call that returned r (`NO`: nothing) for a callee returning
     // type ret: unit, `E_NEVER` after a `never` callee (the path ends), or r.
     pub fn call_result(&mut self, x: &lw.In, r: u64, ret: u32) {
-        self.stub(lw.U_CALL, "call_result");
+        if self.is_never(ret) {
+            self.unreachable();
+            self.never_value();
+        } else if r == lw.NO {
+            self.unit_value();
+        } else {
+            self.value(r, ret);
+        }
+    }
+
+    // The param of runtime fn d that takes a site row (NONE: it takes none): the first
+    // one of the user-site store, the error-trace hooks, and the failed `ensures` report.
+    fn site_param(&self, x: &lw.In, d: u32) -> u32 {
+        if d == NONE { return NONE; }
+        if d == x.kn.set_user_site || d == x.kn.ensures_failed || d == x.kn.errtrace_push || d == x.kn.errtrace_restart { return 0; }
+        return NONE;
     }
 
     // Emits a call of d, a runtime fn without generics or a result that lowering adds,
     // with opnds and the site row (NONE: none) at the param the known-item table names.
     pub fn call_runtime(&mut self, x: &lw.In, d: u32, opnds: &[u64], row: u32, tok: u32) {
-        self.stub(lw.U_CALL, "call_runtime");
+        let at = self.site_param(x, d);
+        if (row == NONE) != (at == NONE) || (at != NONE && at as usize > opnds.len()) {
+            self.internal(tok, "a runtime call and the known-item table disagree on its site row");
+            return;
+        }
+        let mut call = mem.replace(&mut self.s_place.call, vec.Vec::<u64>.new());
+        call.clear();
+        call.push(lw.NO);
+        call.extend_from_slice(opnds);
+        if row != NONE {
+            // the row is a constant, which later stages find by its position
+            let c = self.konst_int(0, row as u64);
+            if c != lw.NO && lw.o_kind(c) == model.O_CONST { self.f.site_consts.push(lw.o_id(c)); }
+            call.push(c);
+            let s = call.as_mut_slice();
+            let mut k = s.len() - 1;
+            while k > at as usize + 1 {
+                s[k] = s[k - 1];
+                k = k - 1;
+            }
+            s[k] = c;
+        }
+        let none = vec.Vec::<u32>.new();
+        let f = self.req_inst(x, d, none.as_slice());
+        call.as_mut_slice()[0] = lw.opnd(model.O_FUNC, f);
+        let _ = self.inst(ir_text_terminals.IR_T_KW_CALL, NONE, NONE, call.as_slice());
+        self.s_place.call = call;
     }
 
     // Emits a call of the job's request f with opnds and IR result type ret (NONE: none;
     // `ret_of` of the callee's return type), at token tok: its result (`NO`: none). It
     // pushes nothing and ends no path: `call_result` does both.
     pub fn emit_call(&mut self, x: &lw.In, f: u32, opnds: &[u64], ret: u32, tok: u32) -> u64 {
-        self.stub(lw.U_CALL, "emit_call");
-        return lw.NO;
+        let s = self.site(x, tok);
+        let mut call = mem.replace(&mut self.s_place.call, vec.Vec::<u64>.new());
+        call.clear();
+        call.push(lw.opnd(model.O_FUNC, f));
+        call.extend_from_slice(opnds);
+        self.set_site(s);
+        let r = self.inst(ir_text_terminals.IR_T_KW_CALL, NONE, ret, call.as_slice());
+        self.set_site(NONE);
+        self.s_place.call = call;
+        return r;
     }
 
     // In a user fn: stores the site of token tok as the user site, unless the block
     // stored it last.
     pub fn user_site(&mut self, x: &lw.In, tok: u32) {
-        self.stub(lw.U_CALL, "user_site");
+        if self.hold_site || x.kn.set_user_site == NONE { return; }
+        let s = self.site(x, tok);
+        let b = self.current();
+        if b != NONE && self.f.last_blk == b && self.f.last_site == s { return; }
+        self.f.last_blk = b;
+        self.f.last_site = s;
+        let none = vec.Vec::<u64>.new();
+        self.call_runtime(x, x.kn.set_user_site, none.as_slice(), s, tok);
     }
 
     // In a user fn: a call of error-trace hook d (NONE: the program has none) with the
     // site of token tok.
     pub fn errtrace_hook(&mut self, x: &lw.In, d: u32, tok: u32) {
-        self.stub(lw.U_CALL, "errtrace_hook");
+        if d == NONE || !self.user || !self.open() { return; }
+        let s = self.site(x, tok);
+        let none = vec.Vec::<u64>.new();
+        self.call_runtime(x, d, none.as_slice(), s, tok);
     }
 }

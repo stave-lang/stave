@@ -1,8 +1,22 @@
 // The joins of lowering (`lw`), stage0's `Join`: a join block of a construct with a param
 // per SSA local the construct assigns, the branch arguments of an edge from the environment,
-// the merged owner states of its edges, and entering it. Not written yet: every fn here
-// answers `stub`.
+// the merged owner states of its edges, and entering it.
+//
+// Which locals a join merges is decided when it is made, from the syntax and the
+// environment there: the locals declared before the construct that an assignment inside it
+// names, that are SSA values, and that have a value where the join is made. The params are
+// in local order after the caller's leading ones. A param no path reads is removed by the
+// post pass, with its branch arguments.
+//
+// A join stays for its fn (its index is never reused), so its rows of the pools `jv`, `jl`,
+// and `js` stay too. Its states are one row of `js` per owner there was when an edge came;
+// an edge with more owners moves the row run to the pool's end.
 import lw;
+import ir.generated.ir_text_terminals;
+import ir.model;
+import ir.types;
+import prims.search;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = lw.NONE;
@@ -11,49 +25,200 @@ impl lw.Lower {
     // The SSA locals declared before the construct at node row n and assigned inside it,
     // in local order, into `self.assigned`.
     pub fn assigned_in(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_JOIN, "assigned_in");
+        self.assigned.clear();
+        if !self.has_body { return; }
+        let lo = n - x.tree.size.as_slice()[n as usize];
+        let a = search.lower_bound(self.as_stmt.as_slice(), lo);
+        let b = search.lower_bound(self.as_stmt.as_slice(), n);
+        for i in a..b {
+            let l = self.as_local.as_slice()[i];
+            let li = l as usize;
+            if self.l_node.as_slice()[li] >= lo || self.l_mem.as_slice()[li] { continue; }
+            if li >= self.f.vals.len() || self.f.vals.as_slice()[li] == lw.NO { continue; }
+            // kept sorted, each local once
+            let mut at = self.assigned.len();
+            while at > 0 && self.assigned.as_slice()[at - 1] > l {
+                at = at - 1;
+            }
+            if at > 0 && self.assigned.as_slice()[at - 1] == l { continue; }
+            self.assigned.push(l);
+            let s = self.assigned.as_mut_slice();
+            let mut k = s.len() - 1;
+            while k > at {
+                s[k] = s[k - 1];
+                k = k - 1;
+            }
+            s[at] = l;
+        }
     }
 
     // A join for the construct at node row n whose block has leading params of the types
     // prefix, then one per local of `assigned_in`: its index in `self.f.j_*`.
     pub fn join(&mut self, x: &lw.In, n: u32, prefix: &[u32]) -> u32 {
-        self.stub(lw.U_JOIN, "join");
-        return NONE;
+        self.assigned_in(x, n);
+        let block = self.create_block();
+        let j = self.f.j_blk.len() as% u32;
+        self.f.j_blk.push(block);
+        self.f.j_pre_lo.push(self.f.jv.len() as% u32);
+        self.f.j_pre_n.push(prefix.len() as% u32);
+        for i in 0..prefix.len() {
+            let v = self.add_param(block, prefix[i]);
+            self.f.jv.push(lw.o_id(v));
+        }
+        let count = self.assigned.len();
+        self.f.j_loc_lo.push(self.f.jl.len() as% u32);
+        self.f.j_loc_n.push(count as% u32);
+        self.f.jl.extend_from_slice(self.assigned.as_slice());
+        self.f.j_par_lo.push(self.f.jv.len() as% u32);
+        self.f.j_par_n.push(count as% u32);
+        for i in 0..count {
+            let t = self.l_ty.as_slice()[self.assigned.as_slice()[i] as usize];
+            let v = self.add_param(block, t);
+            self.f.jv.push(lw.o_id(v));
+        }
+        self.f.j_st_lo.push(NONE);
+        self.f.j_st_n.push(0);
+        self.f.j_outer.push(if self.has_body then n - x.tree.size.as_slice()[n as usize] else 0u32);
+        self.f.j_stmts.push(self.f.stmts.len() as% u32);
+        self.f.j_scopes.push(self.f.sc_lo.len() as% u32);
+        return j;
     }
 
     // The branch arguments to join j from the environment, after prefix, into
     // `self.eargs`; the edge's owner states are merged into the join's.
     pub fn edge(&mut self, x: &lw.In, j: u32, prefix: &[u64]) {
-        self.stub(lw.U_JOIN, "edge");
+        let ji = j as usize;
+        self.eargs.clear();
+        self.eargs.extend_from_slice(prefix);
+        let lo = self.f.j_loc_lo.as_slice()[ji] as usize;
+        for i in lo..lo + self.f.j_loc_n.as_slice()[ji] as usize {
+            let l = self.f.jl.as_slice()[i] as usize;
+            let mut v = self.f.vals.as_slice()[l];
+            if v == lw.NO {
+                let t = self.l_ty.as_slice()[l];
+                v = self.dummy(x, t);
+            }
+            self.eargs.push(v);
+        }
+        let mut st = mem.replace(&mut self.s_place.edge_st, vec.Vec::<u8>.new());
+        self.edge_state(ji, &mut st);
+        let slo = self.f.j_st_lo.as_slice()[ji];
+        if slo == NONE {
+            self.f.j_st_lo.as_mut_slice()[ji] = self.f.js.len() as% u32;
+            self.f.j_st_n.as_mut_slice()[ji] = st.len() as% u32;
+            self.f.js.extend_from_slice(st.as_slice());
+        } else {
+            let at = slo as usize;
+            let had = self.f.j_st_n.as_slice()[ji] as usize;
+            let mut merged = mem.replace(&mut self.s_place.merged, vec.Vec::<u8>.new());
+            merged.clear();
+            merged.extend_from_slice(&self.f.js.as_slice()[at..at + had]);
+            self.merge_states(x, &mut merged, st.as_slice());
+            if merged.len() == had {
+                let rows = self.f.js.as_mut_slice();
+                for k in 0..had {
+                    rows[at + k] = merged.as_slice()[k];
+                }
+            } else {
+                self.f.j_st_lo.as_mut_slice()[ji] = self.f.js.len() as% u32;
+                self.f.j_st_n.as_mut_slice()[ji] = merged.len() as% u32;
+                self.f.js.extend_from_slice(merged.as_slice());
+            }
+            self.s_place.merged = merged;
+        }
+        self.s_place.edge_st = st;
+    }
+
+    // The owner states an edge to join ji carries from here, into st: those of the
+    // owners that outlive the construct (a local declared before it, a temporary of a
+    // statement or scope that was open when the join was made); every other owner has
+    // ended.
+    fn edge_state(&self, ji: usize, st: &mut vec.Vec<u8>) {
+        st.clear();
+        let js = self.f.j_stmts.as_slice()[ji] as usize;
+        let stmt_temps = if js < self.f.stmts.len() then self.f.stmts.as_slice()[js] else self.f.temps.len() as% u32;
+        let scopes = self.f.j_scopes.as_slice()[ji];
+        let outer = self.f.j_outer.as_slice()[ji];
+        for l in 0..self.owners() {
+            let mut outlives = self.l_drop.as_slice()[l];
+            if outlives && !self.l_temp.as_slice()[l] {
+                outlives = self.l_node.as_slice()[l] < outer;
+            } else if outlives {
+                let own = l >= self.f.own_temps as usize;
+                let by_stmt = self.t_ends.as_slice()[l] == lw.EN_STMT;
+                outlives = own && self.t_ei.as_slice()[l] < (if by_stmt then stmt_temps else scopes);
+            }
+            st.push(if outlives then self.f.state_of(l) else lw.GONE);
+        }
     }
 
     // Ends the current block with a branch to join j (`edge`).
     pub fn br_join(&mut self, x: &lw.In, j: u32, prefix: &[u64]) {
-        self.stub(lw.U_JOIN, "br_join");
+        if !self.open() { return; }
+        self.edge(x, j, prefix);
+        let args = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+        let b = self.f.j_blk.as_slice()[j as usize];
+        self.br(b, args.as_slice());
+        self.eargs = args;
     }
 
     // Goes on in join j's block, its params the environment and its merged states the
     // owners' states.
     pub fn enter(&mut self, x: &lw.In, j: u32) {
-        self.stub(lw.U_JOIN, "enter");
+        let ji = j as usize;
+        let b = self.f.j_blk.as_slice()[ji];
+        self.switch_to(b);
+        let lo = self.f.j_loc_lo.as_slice()[ji] as usize;
+        let par = self.f.j_par_lo.as_slice()[ji] as usize;
+        for i in 0..self.f.j_loc_n.as_slice()[ji] as usize {
+            let l = self.f.jl.as_slice()[lo + i] as usize;
+            self.f.vals.as_mut_slice()[l] = lw.opnd(model.O_VALUE, self.f.jv.as_slice()[par + i]);
+        }
+        let slo = self.f.j_st_lo.as_slice()[ji];
+        if slo != NONE {
+            let at = slo as usize;
+            let n = self.f.j_st_n.as_slice()[ji] as usize;
+            self.f.st.clear();
+            self.f.st.extend_from_slice(&self.f.js.as_slice()[at..at + n]);
+        }
+        // a local declared inside the construct has ended
+        let outer = self.f.j_outer.as_slice()[ji];
+        let n = if self.f.st.len() < self.owners() then self.f.st.len() else self.owners();
+        for l in 0..n {
+            if self.l_node.as_slice()[l] >= outer && self.l_drop.as_slice()[l] && !self.l_temp.as_slice()[l] { self.f.st.as_mut_slice()[l] = lw.GONE; }
+        }
     }
 
     // `enter`; false when no edge reached the join: the code after it is lowered into a
     // block nothing reaches.
     pub fn enter_live(&mut self, x: &lw.In, j: u32) -> bool {
-        self.stub(lw.U_JOIN, "enter_live");
-        return false;
+        let reached = self.f.j_st_lo.as_slice()[j as usize] != NONE;
+        self.enter(x, j);
+        if !reached { self.unreachable(); }
+        return reached;
     }
 
     // A value of type t for a path on which a local has none.
     pub fn dummy(&mut self, x: &lw.In, t: u32) -> u64 {
-        self.stub(lw.U_JOIN, "dummy");
-        return lw.NO;
+        let tag = self.tab.tag_of(t);
+        if tag == types.TK_INT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.int(0); }
+        if tag == types.TK_FLOAT { return self.konst_f(if self.tab.a_of(t) == 1 then model.C_F32 else model.C_F64, 0); }
+        let pt = self.t_ptr(false, t);
+        let z = self.int(0);
+        let p = self.op1(ir_text_terminals.IR_T_KW_CAST, pt, z);
+        return self.op1(ir_text_terminals.IR_T_KW_LOAD, t, p);
     }
 
     // Merges the owner states st of one more edge into merged: an owner that holds its
     // value on one edge may hold it after the join.
     pub fn merge_states(&mut self, x: &lw.In, merged: &mut vec.Vec<u8>, st: &[u8]) {
-        self.stub(lw.U_JOIN, "merge_states");
+        while merged.len() < st.len() {
+            merged.push(lw.GONE);
+        }
+        let n = if st.len() < self.owners() then st.len() else self.owners();
+        let m = merged.as_mut_slice();
+        for l in 0..n {
+            if st[l] == lw.FULL { m[l] = lw.FULL; }
+        }
     }
 }

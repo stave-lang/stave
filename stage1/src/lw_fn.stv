@@ -1,11 +1,47 @@
 // The fn being lowered (`lw`): the pre-pass over a body (its locals in index order, which of
 // them live in a slot, the assignments, the `?` tokens), the slots and params, the body
 // driver (`F_BODY`), the end of a fn, and the plain emitters every form uses (constants,
-// ops, traps, slots, pointer conversions). Not written yet: every fn here answers `stub`.
+// ops, traps, slots, pointer conversions).
+//
+// Local order. The locals of a body are its binding rows (a param, a pattern that binds a
+// name, a shorthand field pattern, a tail binding; closure params included) sorted by first
+// token; a later alternative of an or-pattern has the local of the first one's binding.
+// The slots of `b0` are made in that order, and the join params of a construct follow it.
+//
+// A local lives in a slot when its type has drop glue, its address is taken (`&`, a method
+// that borrows its receiver, a sub-slice, an f-string hole), a part of it is assigned, or a
+// closure body captures it; every other local is an SSA value of the environment.
+//
+// The body driver calls the contract part only for a fn that has a clause or is a `test fn`
+// with params: for any other fn the entry has nothing to check and the end nothing to ensure.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import mb_core;
+import resolve;
+import tc_facts;
+import ir.generated.ir_text_terminals;
 import ir.model;
+import ir.types;
+import prims.search;
+import prims.sort;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+
+const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
+const K_FIELD_PAT: u8 = node_kinds.KIND_FIELD_PAT;
+const K_IF_EXPR: u8 = node_kinds.KIND_IF_EXPR;
+const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+const K_PARAM: u8 = node_kinds.KIND_PARAM;
+const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_TAIL_BIND: u8 = node_kinds.KIND_TAIL_BIND;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
 
 impl lw.Lower {
     // The frames of this file: `F_BODY` and the ops 200 to 207. `F_BODY`: the pre-pass,
@@ -14,24 +50,236 @@ impl lw.Lower {
     // gets its checks as a child (`push_ensures(self.f.ensures_end, false)`); last
     // `end_fn`.
     pub fn fn_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        self.stub(lw.U_FN, "fn_frame");
+        if op != lw.F_BODY {
+            self.unsupported(lw.U_FORM, "frame");
+            return;
+        }
+        let n = self.f_n.as_slice()[top];
+        let ph = self.f_ph.as_slice()[top];
+        if ph == 0 {
+            self.begin_body(x, top, n);
+        } else if ph == 1 {
+            self.phase(top, 2);
+            let block = consteval.child(x.tree, self.base, n as usize, node_kinds.KIND_BLOCK);
+            if block != NONE { self.push_block(block); }
+        } else if ph == 2 {
+            self.phase(top, 3);
+            if !self.open() { return; }
+            while self.f.scopes() > 0 && self.going() {
+                self.pop_scope_at(x, true);
+            }
+            let r = self.f.ret;
+            let unit = self.ret_of(r) == NONE && !self.is_never(r);
+            if unit && self.f.ensures_end != NONE && self.open() { self.push_ensures(self.f.ensures_end, false); }
+        } else {
+            self.end_fn(x, m);
+            self.pop_frame();
+        }
+    }
+
+    // Phase 0 of `F_BODY` frame top for the fn at row n: everything before the first
+    // child. The local `result` of the clauses is made before the slots (it is the last
+    // local), the params are bound in the fn's own scope.
+    fn begin_body(&mut self, x: &lw.In, top: usize, n: u32) {
+        self.setup(x, n);
+        if !self.going() { return; }
+        let args = mem.replace(&mut self.args, vec.Vec::<u32>.new());
+        let ret = self.inst_sig(x, self.decl, args.as_slice());
+        self.args = args;
+        if !self.going() { return; }
+        if ret == NONE {
+            self.internal(NONE, "body of a fn without a signature");
+            return;
+        }
+        let sig = mem.replace(&mut self.sig, vec.Vec::<u32>.new());
+        let clauses = x.st.contract(n) != NONE;
+        if clauses {
+            self.result_slot(x, ret);
+            if !self.going() { return; }
+        }
+        self.fresh_fs(sig.as_slice(), ret);
+        self.f.mir_body = self.mir_body;
+        self.b_new(sig.as_slice());
+        if !self.going() { return; }
+        self.make_slots(x, NONE);
+        if !self.going() { return; }
+        self.make_flags(x, NONE);
+        if !self.going() { return; }
+        self.push_scope(x);
+        if !self.going() { return; }
+        let params = consteval.child(x.tree, self.base, n as usize, node_kinds.KIND_PARAMS);
+        self.bind_params(x, params);
+        if !self.going() { return; }
+        self.phase(top, 1);
+        let inputs = params != NONE && x.tree.kids.row(params as usize).len() > 0 && x.ds.flags.as_slice()[self.decl as usize] & decls.F_TEST != 0;
+        if clauses || inputs { self.push_entry(n); }
     }
 
     // The pre-pass over the fn at row root: the owners of its locals (`add_owner`, in
     // local order), `by_node`, the assignments, the `?` tokens, the constant conditions.
     pub fn setup(&mut self, x: &lw.In, root: u32) {
-        self.stub(lw.U_FN, "setup");
+        let lo = self.lo;
+        let hi = root as usize;
+        let kind = x.tree.kind.as_slice();
+        let tok = x.tree.tok.as_slice();
+        // the constant conditions come first: which drops the instance keeps follows
+        // from the arms it deletes
+        self.tk_node.clear();
+        self.tk_val.clear();
+        for r in lo..hi + 1 {
+            if kind[r] != K_IF_STMT && kind[r] != K_IF_EXPR { continue; }
+            let _ = self.const_cond(x, r as% u32);
+            if !self.going() { return; }
+        }
+        self.instance_flags(x);
+        if !self.going() { return; }
+        let mut keys = mem.replace(&mut self.s_place.keys, vec.Vec::<u64>.new());
+        keys.clear();
+        let canon = x.fx.canon.as_slice();
+        for r in lo..hi + 1 {
+            let k = kind[r];
+            if k != K_PARAM && k != K_PATTERN && k != K_FIELD_PAT && k != K_TAIL_BIND { continue; }
+            if !mb_core.is_ty(x.loc[r]) || canon[r] != NONE { continue; }
+            keys.push(search.pair(tok[r], r as% u32));
+        }
+        let order = sort.sort_perm(keys.as_slice());
+        for i in 0..order.len() {
+            let node = keys.as_slice()[order.as_slice()[i] as usize] as% u32;
+            let ty = self.sub(x, x.loc[node as usize]);
+            if !self.going() {
+                self.s_place.keys = keys;
+                return;
+            }
+            let drop = self.needs_drop(x, ty);
+            if !self.going() {
+                self.s_place.keys = keys;
+                return;
+            }
+            let l = self.add_owner(node, ty, drop, drop, false);
+            self.by_node.as_mut_slice()[node as usize - lo] = l;
+            if kind[node as usize] != K_PARAM { continue; }
+            let sp = consteval.child(x.tree, self.base, node as usize, node_kinds.KIND_SELF_PARAM);
+            if sp != NONE { self.by_node.as_mut_slice()[sp as usize - lo] = l; }
+        }
+        self.s_place.keys = keys;
+        self.n_locals = self.owners() as% u32;
+        for r in lo..hi + 1 {
+            if canon[r] == NONE { continue; }
+            let l = self.local_at(canon[r]);
+            if l != NONE { self.by_node.as_mut_slice()[r - lo] = l; }
+        }
+        // the locals whose address is taken, and the assignments
+        self.root_list.clear();
+        self.as_stmt.clear();
+        self.as_local.clear();
+        let borrows = self.borrowing_steps(x, root);
+        for m in lo..hi + 1 {
+            let k = kind[m];
+            if k == K_PRIMARY {
+                // an f-string hole is a `&self` call on the place it names
+                if consteval.tk(x.t, tok[m]) == terminals.T_FMT_LIT {
+                    self.hole_roots(x, m as% u32, tok[m]);
+                    if !self.going() { return; }
+                }
+            } else if k == K_UNARY {
+                let a = consteval.tk(x.t, tok[m]);
+                let ks = x.tree.kids.row(m);
+                if (a != terminals.T_AMP && a != terminals.T_AMP_AMP) || ks.len() == 0 { continue; }
+                let l = self.place_root(x, (self.base + ks[ks.len() - 1] as usize) as% u32);
+                if l != NONE { self.root_list.push(l); }
+            } else if k == K_POSTFIX {
+                if borrows {
+                    let _ = self.chain_root(x, m as% u32, true);
+                }
+            } else if k == K_EXPR_STMT {
+                let ks = x.tree.kids.row(m);
+                if ks.len() < 3 { continue; }
+                let dst = (self.base + ks[0] as usize) as% u32;
+                let l = self.place_root(x, dst);
+                if l == NONE { continue; }
+                self.as_stmt.push(m as% u32);
+                self.as_local.push(l);
+                // a store into a part writes the local's bytes in place
+                if self.is_part(x, dst) { self.root_list.push(l); }
+            }
+        }
+        for i in 0..self.root_list.len() {
+            let l = self.root_list.as_slice()[i] as usize;
+            if l < self.l_mem.len() { self.l_mem.as_mut_slice()[l] = true; }
+        }
+        // a captured local lives in a slot: the environment holds its address
+        for r in self.cl_lo as usize..self.cl_hi as usize {
+            let caps = x.cp.caps.row(r);
+            for i in 0..caps.len() {
+                let l = self.local_at(caps[i].binding);
+                if l != NONE { self.l_mem.as_mut_slice()[l as usize] = true; }
+            }
+        }
+        self.try_toks.clear();
+        for t in tok[hi]..x.tree.tok_end.as_slice()[hi] {
+            if consteval.tk(x.t, t) == terminals.T_QUESTION { self.try_toks.push(t); }
+        }
+    }
+
+    // Whether a step of the fn at row root borrows the place before it at its root: a
+    // method call that takes its receiver by reference, a sub-slice. Without one no
+    // chain of the body puts a local in a slot.
+    fn borrowing_steps(&self, x: &lw.In, root: u32) -> bool {
+        let ft = x.fx.tok.as_slice();
+        let r0 = search.lower_bound(ft, x.tree.tok.as_slice()[root as usize]);
+        let r1 = search.lower_bound(ft, x.tree.tok_end.as_slice()[root as usize]);
+        for r in r0..r1 {
+            if x.fx.derefs.as_slice()[r] != 0 { continue; }
+            let k = x.fx.kind.as_slice()[r];
+            if k == tc_facts.T_SLICE || (k == tc_facts.T_METHOD && x.fx.adj.as_slice()[r] & tc_facts.A_AUTOREF != 0) { return true; }
+        }
+        return false;
+    }
+
+    // Whether the place expression at row n, rooted at a local, is a part of that local
+    // (a field or element path) and not the whole local.
+    fn is_part(&self, x: &lw.In, n: u32) -> bool {
+        let mut c = n as usize;
+        loop {
+            let k = x.tree.kind.as_slice()[c];
+            if k == K_POSTFIX { return true; }
+            let ks = x.tree.kids.row(c);
+            if ks.len() == 0 { return false; }
+            if k == K_UNARY {
+                c = self.base + ks[ks.len() - 1] as usize;
+            } else if k == K_PRIMARY && consteval.tk(x.t, x.tree.tok.as_slice()[c]) == terminals.T_L_PAREN {
+                c = self.base + ks[0] as usize;
+            } else {
+                return false;
+            }
+        }
     }
 
     // The slots of the locals in memory that closure body `owner` (a row of the capture
     // table; NONE: the fn itself) owns, in local order.
     pub fn make_slots(&mut self, x: &lw.In, owner: u32) {
-        self.stub(lw.U_FN, "make_slots");
+        for l in 0..self.owners() {
+            if !self.l_mem.as_slice()[l] || self.l_temp.as_slice()[l] { continue; }
+            let node = self.l_node.as_slice()[l];
+            if self.owner_of(x, node) != owner { continue; }
+            let ty = self.l_ty.as_slice()[l];
+            let p = self.new_slot(ty);
+            self.f.slot.as_mut_slice()[l] = p;
+        }
     }
 
     // Binds the params of the `Params` row n (NONE: none) to the values of `b0`.
     pub fn bind_params(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_FN, "bind_params");
+        if n == NONE { return; }
+        let ks = x.tree.kids.row(n as usize);
+        for i in 0..ks.len() {
+            let l = self.local_at((self.base + ks[i] as usize) as% u32);
+            if l == NONE { continue; }
+            // the params of `b0` are the first block params made
+            let own = i < self.f.b.par.len() && self.f.b.par_blk.as_slice()[i] == 0;
+            let v = if own then lw.opnd(model.O_VALUE, self.f.b.par.as_slice()[i]) else lw.NO;
+            self.bind(x, l, v);
+        }
     }
 
     // The end of the fn being built, when its frame has left the scopes and run the
@@ -39,123 +287,202 @@ impl lw.Lower {
     // only a frame can): the return of an open path, `finish_fn`, and the fn's row in
     // the job list (`jobs.add_fn`). It evaluates nothing.
     pub fn end_fn(&mut self, x: &lw.In, m: &mut model.Module) {
-        self.stub(lw.U_FN, "end_fn");
+        let r = self.f.ret;
+        if self.open() {
+            if self.ret_of(r) == NONE && !self.is_never(r) {
+                self.ret(lw.NO);
+            } else {
+                self.unreachable();
+            }
+        }
+        let body = self.finish_fn(x, m);
+        if !self.going() { return; }
+        let row = self.f.cl_row;
+        let tok = if row == NONE then NONE else x.cp.tok.as_slice()[row as usize];
+        let rt = self.ret_of(r);
+        let _ = self.jobs.add_fn(self.f.k, self.f.params.as_slice(), rt, body, self.f.site_consts.as_slice(), tok);
     }
 
     // Seals and finishes the body being built, with the post pass and the fences: its fn
     // of m (NONE: none).
     pub fn finish_fn(&mut self, x: &lw.In, m: &mut model.Module) -> u32 {
-        self.stub(lw.U_FN, "finish_fn");
-        return NONE;
+        self.seal_unreached();
+        if !self.going() { return NONE; }
+        if !self.finish(m) {
+            if self.going() { self.internal(NONE, "the body builder was misused"); }
+            return NONE;
+        }
+        if !self.going() || m.fns() == 0 { return NONE; }
+        let f = m.fns() - 1;
+        self.finalize(m, f);
+        if !self.going() { return NONE; }
+        self.place_fences(m, f);
+        return f as% u32;
     }
 
     // The innermost closure body that holds node row n: its row of the capture table
     // (NONE: the fn itself).
     pub fn owner_of(&mut self, x: &lw.In, n: u32) -> u32 {
-        self.stub(lw.U_FN, "owner_of");
-        return NONE;
+        let mut best = NONE;
+        let mut size = NONE;
+        for r in self.cl_lo..self.cl_hi {
+            let c = x.cp.node.as_slice()[r as usize];
+            let s = x.tree.size.as_slice()[c as usize];
+            if n < c && n >= c - s && s < size {
+                best = r;
+                size = s;
+            }
+        }
+        return best;
     }
 
     // The local a use resolves to: u a row of the uses (`x.sg.cx.uses`); NONE: no local.
     pub fn local_of(&mut self, x: &lw.In, u: u32) -> u32 {
-        self.stub(lw.U_FN, "local_of");
-        return NONE;
+        if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_LOCAL { return NONE; }
+        return self.local_at((self.base + x.sg.cx.uses.target.as_slice()[u as usize] as usize) as% u32);
     }
 
     // Local l is bound to v (`NO`: it has no value): stored to its slot or set in the
     // environment; it holds its value.
     pub fn bind(&mut self, x: &lw.In, l: u32, v: u64) {
-        self.stub(lw.U_FN, "bind");
+        let li = l as usize;
+        if li >= self.f.slot.len() {
+            self.internal(NONE, "a binding without a local");
+            return;
+        }
+        let slot = self.f.slot.as_slice()[li];
+        if slot != lw.NO {
+            if v != lw.NO {
+                let _ = self.inst(ir_text_terminals.IR_T_KW_STORE, NONE, NONE, &[slot, v]);
+            }
+        } else {
+            let val = if v != lw.NO then v else self.unit_val();
+            self.f.vals.as_mut_slice()[li] = val;
+        }
+        if !self.l_drop.as_slice()[li] { return; }
+        self.set_flag(x, l, true);
+        self.set_st(l, lw.FULL);
+        // a scope lists the locals it drops
+        if self.f.scopes() > 0 { self.f.scope_local(l); }
     }
 
     // Whether owner l holds its value (`lw.GONE`, `lw.FULL`).
     pub fn st(&mut self, l: u32) -> u8 {
-        self.stub(lw.U_FN, "st");
-        return 0;
+        return self.f.state_of(l as usize);
     }
 
     // Owner l holds its value or not from here on (a match guard notes a move).
     pub fn set_st(&mut self, l: u32, s: u8) {
-        self.stub(lw.U_FN, "set_st");
+        self.f.set_state(l as usize, s);
     }
 
     // The locals `self.f.sc_local[lo..hi]` of a scope end, last declared first, after
     // their drops.
     pub fn end_locals(&mut self, x: &lw.In, lo: usize, hi: usize) {
-        self.stub(lw.U_FN, "end_locals");
+        // the end of a local is an event of the borrow side table alone, which is not
+        // lowered: nothing is emitted
     }
 
     // The pointer type of local l's slot: `&mut T`, or `&T` for a capture the body only
     // reads.
     pub fn slot_ptr_ty(&mut self, x: &lw.In, l: u32) -> u32 {
-        self.stub(lw.U_FN, "slot_ptr_ty");
-        return NONE;
+        let mut shared = false;
+        for i in 0..self.f.shared.len() {
+            if self.f.shared.as_slice()[i] == l { shared = true; }
+        }
+        return self.t_ref(!shared, self.l_ty.as_slice()[l as usize]);
     }
 
     // The int constant v as an operand, its value kept for `kval`.
     pub fn int(&mut self, v: u64) -> u64 {
-        self.stub(lw.U_FN, "int");
-        return lw.NO;
+        return self.int_wide(0, v);
     }
 
     // The int constant (hi, lo) as an operand, its value kept for `kval`.
     pub fn int_wide(&mut self, hi: u64, lo: u64) -> u64 {
-        self.stub(lw.U_FN, "int_wide");
-        return lw.NO;
+        let o = self.konst_int(hi, lo);
+        if o == lw.NO || lw.o_kind(o) != model.O_CONST { return o; }
+        let i = lw.o_id(o) as usize;
+        while self.f.kv_has.len() <= i {
+            self.f.kv_has.push(false);
+            self.f.kv_hi.push(0);
+            self.f.kv_lo.push(0);
+        }
+        self.f.kv_has.as_mut_slice()[i] = true;
+        self.f.kv_hi.as_mut_slice()[i] = hi;
+        self.f.kv_lo.as_mut_slice()[i] = lo;
+        return o;
     }
 
     // Whether o is an int constant made by `int`, and its value (hi, lo).
     pub fn kval(&mut self, o: u64) -> (bool, u64, u64) {
-        self.stub(lw.U_FN, "kval");
-        return (false, 0, 0);
+        if o == lw.NO || lw.o_kind(o) != model.O_CONST { return (false, 0, 0); }
+        let i = lw.o_id(o) as usize;
+        if i >= self.f.kv_has.len() || !self.f.kv_has.as_slice()[i] { return (false, 0, 0); }
+        return (true, self.f.kv_hi.as_slice()[i], self.f.kv_lo.as_slice()[i]);
     }
 
     // An instruction with one operand and a result of type t.
     pub fn op1(&mut self, op: u16, t: u32, a: u64) -> u64 {
-        self.stub(lw.U_FN, "op1");
-        return lw.NO;
+        return self.inst(op, NONE, t, &[a]);
     }
 
     // An instruction with two operands and a result of type t.
     pub fn op2(&mut self, op: u16, t: u32, a: u64, b: u64) -> u64 {
-        self.stub(lw.U_FN, "op2");
-        return lw.NO;
+        return self.inst(op, NONE, t, &[a, b]);
     }
 
     // An instruction with these operands and a result of type t.
     pub fn opn(&mut self, op: u16, t: u32, args: &[u64]) -> u64 {
-        self.stub(lw.U_FN, "opn");
-        return lw.NO;
+        return self.inst(op, NONE, t, args);
     }
 
     // An instruction that can trap, with the site of token tok; result type t (NONE:
     // none): its result (`NO`: none). A caller that knows the trap at compile time calls
     // `after_trap` next.
     pub fn trapping(&mut self, x: &lw.In, tok: u32, op: u16, t: u32, args: &[u64]) -> u64 {
-        self.stub(lw.U_FN, "trapping");
-        return lw.NO;
+        let s = self.site(x, tok);
+        self.set_site(s);
+        let r = self.inst(op, NONE, t, args);
+        self.set_site(NONE);
+        return r;
     }
 
     // The unit value as an operand.
     pub fn unit_val(&mut self) -> u64 {
-        self.stub(lw.U_FN, "unit_val");
-        return lw.NO;
+        let u = self.t_unit();
+        let none = vec.Vec::<u64>.new();
+        return self.inst(ir_text_terminals.IR_T_KW_MAKE, NONE, u, none.as_slice());
     }
 
     // The code after a trap known at compile time goes on in a block nothing reaches.
     pub fn after_trap(&mut self) {
-        self.stub(lw.U_FN, "after_trap");
+        self.unreachable();
+        let b = self.create_block();
+        self.switch_to(b);
     }
 
     // A slot for a value of type t, after the slots there are: the pointer.
     pub fn new_slot(&mut self, t: u32) -> u64 {
-        self.stub(lw.U_FN, "new_slot");
-        return lw.NO;
+        let p = self.t_ref(true, t);
+        let at = self.slot_count();
+        return self.slot_at(p, at);
     }
 
     // Pointer v of type src as type dst (a cast when the IR types differ).
     pub fn convert_ptr(&mut self, v: u64, src: u32, dst: u32) -> u64 {
-        self.stub(lw.U_FN, "convert_ptr");
-        return lw.NO;
+        if src == dst { return v; }
+        let (inner, _, _) = self.pointee(dst);
+        if inner == NONE { return v; }
+        let tag = self.tab.tag_of(inner);
+        if tag != types.TK_SLICE && tag != types.TK_STR { return self.op1(ir_text_terminals.IR_T_KW_CAST, dst, v); }
+        // a fat pointer is rebuilt; the element pointer is as mutable as the source
+        let (_, mutable, _) = self.pointee(src);
+        let elem = if tag == types.TK_SLICE then self.tab.a_of(inner) else self.t_int(false, types.W_8);
+        let us = self.t_usize();
+        let ep = self.t_ref(mutable, elem);
+        let p = self.op1(ir_text_terminals.IR_T_SLICE_DOT_PTR, ep, v);
+        let n = self.op1(ir_text_terminals.IR_T_SLICE_DOT_LEN, us, v);
+        return self.op2(ir_text_terminals.IR_T_SLICE_DOT_MAKE, dst, p, n);
     }
 }

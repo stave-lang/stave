@@ -564,7 +564,7 @@ test fn a_frame_reaches_its_file() {
     let mut m = model.Module.new();
     let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
     let ops = [lw.F_EXPR, lw.F_ARGS, lw.F_PAT, lw.F_MATCH, lw.F_FOR, lw.F_CLOSURE, lw.F_ENTRY, lw.F_VEC, lw.F_BODY, lw.R_FN_BODY, lw.F_GLUE, lw.R_FN_GLUE, lw.F_UNBUILT, lw.R_FN_DISPATCH, lw.R_END, 0];
-    let why = [lw.U_CORE, lw.U_CALLX, lw.U_PAT, lw.U_MATCH, lw.U_LOOP, lw.U_CLOSURE, lw.U_CONTRACT, lw.U_SIMD, lw.U_FN, lw.U_FN, lw.U_GLUE, lw.U_GLUE, lw.U_DISPATCH, lw.U_DISPATCH, lw.U_FORM, lw.U_FORM];
+    let why = [lw.U_CORE, lw.U_CALLX, lw.U_PAT, lw.U_MATCH, lw.U_LOOP, lw.U_CLOSURE, lw.U_CONTRACT, lw.U_SIMD, lw.U_SCHED, lw.U_FORM, lw.U_GLUE, lw.U_GLUE, lw.U_DISPATCH, lw.U_DISPATCH, lw.U_FORM, lw.U_FORM];
     for k in 0..ops.len() {
         p.lo.state = lw.S_OK;
         p.lo.frame(ops[k], 0);
@@ -584,12 +584,12 @@ test fn every_body_is_a_job_with_its_reason() {
     debug.assert(r.done && r.partial, "the run ends, not whole");
     debug.assert(r.jobs == 2 && r.refused == 2, "one job per non-generic root body, none lowered");
     debug.assert(test_kit.has(r.text.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" debug lowered ?\n"), "the first line is marked");
-    debug.assert(count(r.text.as_slice(), "\njob d") == 0 && count(r.text.as_slice(), " ? fn fn_frame\n") == 2, "each root fn header carries the first part not written");
+    debug.assert(count(r.text.as_slice(), "\njob d") == 0 && count(r.text.as_slice(), " ? sched instance_flags\n") == 2, "each root fn header carries the first part not written");
     debug.assert(count(r.text.as_slice(), "\nfn @") == 2, "both root fn headers assembled");
 }
 
 test fn a_body_with_an_error_is_never_lowered() {
     let r = lowered("fn bad() -> u32 {\n    return true;\n}\n\nfn main() {}\n");
     debug.assert(r.done && r.jobs == 1 && r.refused == 1, "error body excluded from roots, main refused");
-    debug.assert(count(r.text.as_slice(), " ? fn fn_frame\n") == 1, "only main queued");
+    debug.assert(count(r.text.as_slice(), " ? sched instance_flags\n") == 1, "only main queued");
 }

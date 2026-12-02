@@ -1,30 +1,66 @@
 // The private state of the fn state (`lw_fn`, `lw_join`, `lw_place`, `lw_call`). Only those files
 // read or write it; whoever writes them owns this file and adds what they need here (a
 // field with its value in `new` and in `reset`), never to `lw.Lower`.
+import ir.generated.intrinsic_table;
+import ir.umap;
+import prims.col;
+import std.idx;
 import std.vec;
 
 pub struct St {
-    // the locals a construct assigns, of the join being made
-    pub assigned: vec.Vec<u32>,
-    // the keys of the requests of the job, for their lookup
-    pub reqs: vec.Vec<u64>,
-    // the keys of the strings of the job, for their lookup
-    pub strs: vec.Vec<u64>,
+    // the pre-pass: the binding rows of the body as (first token, row) keys
+    pub keys: vec.Vec<u64>,
+    // the root walk of a place expression: the chains it passes, outermost first
+    pub chains: vec.Vec<u32>,
+    // the owner states one edge carries to a join, and a join's states while an edge is merged
+    pub edge_st: vec.Vec<u8>,
+    pub merged: vec.Vec<u8>,
+    // a store into a part of an SSA local: the aggregates along the path, with their types
+    pub agg: vec.Vec<u64>,
+    pub agg_ty: vec.Vec<u32>,
+    // the operands of the call being emitted, the callee first
+    pub call: vec.Vec<u64>,
+    // the job's lists by key: a request and a string by the hash of what they are, a site by
+    // its token (each value an index within the job); per intrinsic name row its index (NONE:
+    // not used yet)
+    pub req_at: umap.Map,
+    pub str_at: umap.Map,
+    pub site_at: umap.Map,
+    pub intr_at: vec.Vec<u32>,
 }
 
 pub fn new() -> St {
     return St.{
-        assigned: vec.Vec::<u32>.new(),
-        reqs: vec.Vec::<u64>.new(),
-        strs: vec.Vec::<u64>.new(),
+        keys: vec.Vec::<u64>.new(),
+        chains: vec.Vec::<u32>.new(),
+        edge_st: vec.Vec::<u8>.new(),
+        merged: vec.Vec::<u8>.new(),
+        agg: vec.Vec::<u64>.new(),
+        agg_ty: vec.Vec::<u32>.new(),
+        call: vec.Vec::<u64>.new(),
+        req_at: umap.Map.new(),
+        str_at: umap.Map.new(),
+        site_at: umap.Map.new(),
+        intr_at: col.filled(intrinsic_table.INTR_N, idx.NONE),
     };
 }
 
 impl St {
     // Back to empty, for the next job.
     pub fn reset(&mut self) {
-        self.assigned.clear();
-        self.reqs.clear();
-        self.strs.clear();
+        self.keys.clear();
+        self.chains.clear();
+        self.edge_st.clear();
+        self.merged.clear();
+        self.agg.clear();
+        self.agg_ty.clear();
+        self.call.clear();
+        self.req_at.reset();
+        self.str_at.reset();
+        self.site_at.reset();
+        let at = self.intr_at.as_mut_slice();
+        for i in 0..at.len() {
+            at[i] = idx.NONE;
+        }
     }
 }
