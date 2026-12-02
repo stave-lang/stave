@@ -167,12 +167,13 @@ test fn fn_frame_rejects_unknown_op_and_drives_phases() {
     debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "unknown fn op is U_FORM");
     lo.pop_frame();
 
-    // F_BODY phase 0 reaches setup -> instance_flags stub (U_SCHED)
+    // F_BODY phase 0 completes setup -> advances to phase 1, and run lowers empty body
     lo.state = lw.S_OK;
     lo.push_body(lo.g as% u32);
+    lo.fn_frame(&x, &mut m, 0, lw.F_BODY);
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 1 && lo.f_ph.as_slice()[0] == 1 && lo.f.b.blocks() == 1 && lo.f.scopes() == 1, "phase 0 completes setup and opens block/scope");
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SCHED, "phase 0 reaches instance_flags");
-    lo.pop_frame();
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.jobs.fo_k.len() == 1, "F_BODY finishes lowering empty fn");
 
     // F_BODY phase 1 pushes F_BLOCK for the fn's block
     lo.state = lw.S_OK;
@@ -503,14 +504,14 @@ test fn setup_hits_const_cond_and_instance_flags() {
     start_job(&c1, &mut lo1, "f");
     let x1 = mk_in(&c1);
     lo1.setup(&x1, lo1.g as% u32);
-    debug.assert(lo1.state == lw.S_PARTIAL && lo1.why == lw.U_SCHED, "setup passes const_cond and reaches instance_flags");
+    debug.assert(lo1.state == lw.S_OK && lo1.n_locals == 1, "setup passes const_cond and instance_flags");
     debug.assert(lo1.tk_node.len() == 2 && lo1.tk_val.as_slice()[0] == lw.CC_TRUE && lo1.tk_val.as_slice()[1] == lw.CC_NOT, "setup records each if node's const_cond answer once");
 
     let (c2, mut lo2) = build_cx("fn f(a: u32) -> u32 {\n    return a;\n}\n");
     start_job(&c2, &mut lo2, "f");
     let x2 = mk_in(&c2);
     lo2.setup(&x2, lo2.g as% u32);
-    debug.assert(lo2.state == lw.S_PARTIAL && lo2.why == lw.U_SCHED, "setup reaches instance_flags without ifs");
+    debug.assert(lo2.state == lw.S_OK && lo2.tk_node.len() == 0 && lo2.n_locals == 1, "setup completes without ifs");
 }
 
 test fn places_values_projections_and_rejecting_arms() {

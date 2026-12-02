@@ -342,12 +342,12 @@ test fn array_empty_repeat_make_loop_slot_and_range() {
     debug.assert(slots_after_ds == slots1 + 1, "preallocated local slot");
     lo.f.fill_node = d_rhs;
     lo.f.fill_local = d_local;
-    let (_, _, _) = eval_expr(&x, &mut lo, &mut m, d_rhs, d_ty);
+    let (_, od, _) = eval_expr(&x, &mut lo, &mut m, d_rhs, d_ty);
     debug.assert(lo.f.b.slots.len() == slots_after_ds, "in-place repeat reuses destination local slot without allocating another");
 
     // zero-sized repeat `[(); 20]` -> slot allocated, zero loop blocks
     let blks_z = lo.f.b.blocks();
-    let (_, _, _) = eval_let(&e, &x, &mut lo, &mut m, "let z =", NONE);
+    let (_, oz, _) = eval_let(&e, &x, &mut lo, &mut m, "let z =", NONE);
     debug.assert(lo.f.b.blocks() == blks_z, "zero-sized element repeat skips loop");
 
     // range `1u32..5u32` (used in `for` header) lowers directly via `enter_range`
@@ -355,27 +355,33 @@ test fn array_empty_repeat_make_loop_slot_and_range() {
     let (_, orng, trng) = eval_expr(&x, &mut lo, &mut m, rng, NONE);
     debug.assert(lw.o_kind(orng) == model.O_VALUE && lo.tab.tag_of(trng) == types.TK_RANGE && lo.f.b.i_op.as_slice()[lo.f.b.i_op.len() - 1] == irt.IR_T_KW_MAKE, "range lowers to make(lo, hi)");
 
-    // tuple and array element drivers (`enter_primary` pushes element 0 via push_operand -> U_CALLX; final step releases -> U_TEMP)
+    // tuple and array element drivers (`enter_primary` lowers tuple end-to-end; FC_ARRAY completes release and make)
+    lo.f.vals.as_mut_slice()[0] = oa;
+    lo.f.vals.as_mut_slice()[1] = ob;
+    lo.f.vals.as_mut_slice()[2] = oc;
+    lo.f.vals.as_mut_slice()[3] = od;
+    lo.f.vals.as_mut_slice()[4] = oz;
+    for li in 0..5usize { lo.f.set_state(li, lw.FULL); }
     let tup_n = row_at(&e, &lo, "(a, b, c, d, z)", 0, node_kinds.KIND_PRIMARY);
+    let tup_i0 = lo.f.b.insts();
     lo.enter_primary(&x, tup_n, NONE);
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_CALLX && lo.f_op.as_slice()[lo.frames() - 1] == lw.F_OPERAND, "tuple element 0 enters F_OPERAND");
-    while lo.frames() > 0 { lo.pop_frame(); }
-    let nv_t = lo.values();
-    lo.pop_values(nv_t);
-    lo.state = lw.S_OK;
+    let tup_ty = lo.ty_of(&x, 0);
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 1 && lo.tab.tag_of(tup_ty) == types.TK_TUPLE && has_inst_since(&lo, tup_i0, irt.IR_T_KW_MAKE), "tuple lowers end-to-end through F_OPERAND to make");
+    lo.pop_value();
 
     let mark_a = lo.f.holds.len() as% u32;
     let u32_t = lo.t_u32();
     let v1 = lo.int(1);
     let v2 = lo.int(2);
+    let arr_i0 = lo.f.b.insts();
     lo.frame3(lw_core_st.FC_ARRAY, row_at(&e, &lo, "[7u32; 4]", 0, node_kinds.KIND_PRIMARY), 1, mark_a, 0);
     lo.push_op(v1, u32_t);
     lo.value(v2, u32_t);
     lo.lit_frame(&x, 0, lw_core_st.FC_ARRAY);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP && lo.frames() == 0 && lo.values() == 1, "array make releases holds -> U_TEMP");
+    let arr_ty = lo.ty_of(&x, 0);
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 1 && lo.tab.tag_of(arr_ty) == types.TK_ARRAY && has_inst_since(&lo, arr_i0, irt.IR_T_KW_MAKE), "array make releases holds and emits make");
     lo.pop_value();
-    lo.state = lw.S_OK;
 }
 
 test fn binary_wrapping_saturating_float_logic_unary_and_overloads() {
@@ -468,15 +474,13 @@ test fn binary_wrapping_saturating_float_logic_unary_and_overloads() {
     debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_NEVER && lo.s_core.words.len() == wo_l, "logic LHS divergence truncates words and yields E_NEVER");
     lo.pop_value();
 
-    // `&rvalue` enters own_temp -> no_temp -> U_TEMP in f_addr
+    // `&rvalue` enters own_temp -> no_temp -> spills rvalue to slot in f_addr
     let rhs_rval = let_rhs(&e, &lo, "let e13 =");
+    let rval_i0 = lo.f.b.insts();
     lo.push_expr(rhs_rval, NONE);
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP, "borrow of rvalue runs own_temp in f_addr");
-    while lo.frames() > 0 { lo.pop_frame(); }
-    let nv_r = lo.values();
-    lo.pop_values(nv_r);
-    lo.state = lw.S_OK;
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_V && lo.tab.tag_of(lo.e_ty.as_slice()[0]) == types.TK_REF && has_inst_since(&lo, rval_i0, irt.IR_T_KW_STORE), "borrow of rvalue spills and yields &u32 in f_addr");
+    lo.pop_value();
 }
 
 test fn compare_casts_and_coercions() {
@@ -519,25 +523,23 @@ test fn compare_casts_and_coercions() {
     {
         let x = mk_in(&e);
 
-        // compare phase 1 pushes F_OPERAND -> U_CALLX
+        // compare lowers `1u32 == 2u32` end-to-end through F_OPERAND to eq
+        let cmp_i0 = lo.f.b.insts();
         lo.push_expr(cmp0, NONE);
         lo.run(&x, &mut m);
-        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_CALLX && lo.frames() >= 2 && lo.f_op.as_slice()[lo.frames() - 1] == lw.F_OPERAND, "compare phase 1 uses F_OPERAND");
-        while lo.frames() > 0 { lo.pop_frame(); }
-        let nv1 = lo.values();
-        lo.pop_values(nv1);
-        lo.state = lw.S_OK;
+        debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 1 && lo.e_ty.as_slice()[0] == bt && has_inst_since(&lo, cmp_i0, irt.IR_T_KW_EQ), "compare lowers through F_OPERAND to eq");
+        lo.pop_value();
 
-        // compare phase 2 enters release(x, mark) -> U_TEMP cleanly without error
+        // compare phase 2 enters release(x, mark) and emits eq cleanly
         let nh1 = lo.f.holds.len() as% u32;
+        let cmp2_i0 = lo.f.b.insts();
         lo.frame3(lw_core_st.FC_COMPARE, cmp0, nh1, 0, 0);
         lo.phase(0, 2);
         lo.push_op(va, NONE);
         lo.value(vb, u32_t);
         lo.core_frame(&x, &mut m, 0, lw_core_st.FC_COMPARE);
-        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP && lo.frames() == 0 && lo.values() == 1, "compare phase 2 pops frame and reaches release -> U_TEMP");
+        debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 1 && lo.e_ty.as_slice()[0] == bt && has_inst_since(&lo, cmp2_i0, irt.IR_T_KW_EQ), "compare phase 2 pops frame, releases, and emits eq");
         lo.pop_value();
-        lo.state = lw.S_OK;
 
         // chained cast `1u32 as i64 as% u32`, sat, round, try, fat pointer cast
         let (_, _, tc2) = eval_expr(&x, &mut lo, &mut m, rhs_c2, NONE);
@@ -895,25 +897,21 @@ test fn assignments_let_and_control_flow_frames() {
     let eq_from = lo.f.b.insts();
     lo.enter_expr_stmt(&x, es_eq);
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SCHED && lo.frames() == 0 && lo.values() == 0 && has_inst_since(&lo, eq_from, irt.IR_T_KW_STORE), "plain assignment hits U_SCHED and writes store");
-    lo.state = lw.S_OK;
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 0 && has_inst_since(&lo, eq_from, irt.IR_T_KW_STORE), "plain assignment completes and writes store");
 
     lo.enter_expr_stmt(&x, es_co);
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SCHED && lo.frames() == 0 && lo.values() == 0, "assignment RHS C_MUT_SHARED uses lhs want = &u32");
-    lo.state = lw.S_OK;
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 0, "assignment RHS C_MUT_SHARED uses lhs want = &u32");
 
     let add_from = lo.f.b.insts();
     lo.enter_expr_stmt(&x, es_add);
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SCHED && lo.frames() == 0 && lo.values() == 0 && has_inst_since(&lo, add_from, irt.IR_T_KW_LOAD) && has_inst_since(&lo, add_from, irt.IR_T_KW_ADD) && has_inst_since(&lo, add_from, irt.IR_T_KW_STORE), "compound assignment loads old, adds, stores new, hits U_SCHED");
-    lo.state = lw.S_OK;
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 0 && has_inst_since(&lo, add_from, irt.IR_T_KW_LOAD) && has_inst_since(&lo, add_from, irt.IR_T_KW_ADD) && has_inst_since(&lo, add_from, irt.IR_T_KW_STORE), "compound assignment loads old, adds, stores new");
 
-    // bare expression statement (ph=9) evaluates expression and stops on `no_temp -> U_TEMP`
+    // bare expression statement (ph=9) evaluates expression and runs `no_temp`
     lo.enter_expr_stmt(&x, es_bare);
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP && lo.frames() == 0 && lo.values() == 0, "bare expr stmt pops frame and calls no_temp");
-    lo.state = lw.S_OK;
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 0, "bare expr stmt pops frame and calls no_temp");
 
     // 2. enter_let on single name `let c = ...` and `let mut cm = ...`
     let s_let = row_at(&e, &lo, "let c =", 0, node_kinds.KIND_STMT);
@@ -930,16 +928,16 @@ test fn assignments_let_and_control_flow_frames() {
     lo.pop_values(nv2);
     lo.state = lw.S_OK;
 
-    // owned_for on single-name pattern skips no_temp; own_temp on B_VAL triggers no_temp
+    // owned_for on single-name pattern skips no_temp; own_temp on B_VAL runs no_temp
     let v7 = lo.int(7);
     lo.value(v7, u32_t);
     debug.assert(lo.place_of(&x, 0), "rvalue becomes B_VAL place");
+    let md_before = lo.s_drop.md_stmt.len();
     lo.owned_for(&x, c_pat, 0, false, 0, 0);
-    debug.assert(lo.state == lw.S_OK, "owned_for skips temp check for single-name binding");
+    debug.assert(lo.state == lw.S_OK && lo.s_drop.md_stmt.len() == md_before, "owned_for skips temp check for single-name binding");
     lo.own_temp(&x, 0, 0, 0);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP, "own_temp calls no_temp for non-drop scalar");
+    debug.assert(lo.state == lw.S_OK && lo.s_drop.md_stmt.len() == md_before + 1 && !lo.s_drop.md_temp.as_slice()[md_before], "own_temp records non-drop scalar via no_temp");
     lo.pop_value();
-    lo.state = lw.S_OK;
 
     // 3. `let _ = *ptr;` on a place completes cleanly without U_TEMP
     let s_wild = row_at(&e, &lo, "let _ = unsafe(\"ok\") *(", 0, node_kinds.KIND_STMT);
@@ -964,26 +962,22 @@ test fn assignments_let_and_control_flow_frames() {
     lo.phase(0, 1);
     lo.value(vcond, bt);
     lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF_EXPR);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP && lo.frames() == 1 && lo.f_ph.as_slice()[0] == 2, "if_expr phase 1 saves env, switches to then, waits on begin_temps");
-    lo.state = lw.S_OK;
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 2 && lo.f_op.as_slice()[1] == lw.F_EXPR && lo.f_ph.as_slice()[0] == 2, "if_expr phase 1 saves env, switches to then, pushes then expr");
+    lo.pop_frame();
     lo.f.vals.as_mut_slice()[0] = 99999;
     lo.f.set_state(0, lw.GONE);
     let v10 = lo.int(10);
     lo.value(v10, u32_t);
     lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF_EXPR);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP && lo.values() == 0 && lo.f_ph.as_slice()[0] == 4, "if_expr phase 2 consumes then value and reaches end_temps");
-    lo.state = lw.S_OK;
-    lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF_EXPR);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP && lo.f_ph.as_slice()[0] == 3, "if_expr phase 4 restores env, switches to else, waits on begin_temps");
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 2 && lo.f_op.as_slice()[1] == lw.F_EXPR && lo.f_ph.as_slice()[0] == 3, "if_expr phase 2 consumes then value, restores env, switches to else, pushes else expr");
     debug.assert(lo.f.vals.as_slice()[0] == va && lo.f.state_of(0) == lw.FULL, "if_expr restores saved core env before else arm");
-    lo.state = lw.S_OK;
+    lo.pop_frame();
     let v20 = lo.int(20);
     lo.value(v20, u32_t);
     lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF_EXPR);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP && lo.values() == 0, "if_expr phase 3 consumes else value and reaches end_temps");
-    lo.state = lw.S_OK;
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 1 && lo.e_ty.as_slice()[0] == u32_t, "if_expr phase 3 consumes else value and enters join");
+    lo.pop_value();
     lo.s_core.words.truncate(saved_words);
-    lo.pop_frame();
 
     // 5. const_cond CC_TRUE and CC_FALSE on `if` stmt without else, and CC_TRUE with else
     let b_if1 = lo.create_block();
@@ -993,12 +987,12 @@ test fn assignments_let_and_control_flow_frames() {
     lo.tk_val.push(lw.CC_TRUE);
     let blks_cc = lo.f.b.blocks();
     lo.frame(lw_core_st.FC_IF, ifs1);
-    lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_DROP && lo.f_ph.as_slice()[0] == 2 && lo.f_b.as_slice()[0] == 0, "CC_TRUE then-arm live (deleted=0)");
+    lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF);
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 2 && lo.f_op.as_slice()[1] == lw.F_BLOCK && lo.f_ph.as_slice()[0] == 2 && lo.f_b.as_slice()[0] == 0, "CC_TRUE then-arm live (deleted=0)");
     debug.assert(lo.f.b.blocks() == blks_cc + 3 && lo.f.b.b_term.as_slice()[blks_cc + 2] == model.TM_BR, "CC_TRUE without else emits unreachable dead_b branching to join");
-    lo.state = lw.S_OK;
+    lo.run(&x, &mut m);
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.f.deleted == 0, "CC_TRUE without else finishes cleanly");
     lo.s_core.words.truncate(saved_words);
-    while lo.frames() > 0 { lo.pop_frame(); }
 
     let b_if2 = lo.create_block();
     lo.switch_to(b_if2);
@@ -1006,10 +1000,9 @@ test fn assignments_let_and_control_flow_frames() {
     lo.tk_node.push(ifs2);
     lo.tk_val.push(lw.CC_FALSE);
     lo.frame(lw_core_st.FC_IF, ifs2);
-    lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_DROP && lo.f_ph.as_slice()[0] == 2 && lo.f_b.as_slice()[0] == 1 && lo.f.deleted == 1, "CC_FALSE marks dead then-arm deleted=1");
+    lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF);
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 2 && lo.f_op.as_slice()[1] == lw.F_BLOCK && lo.f_ph.as_slice()[0] == 2 && lo.f_b.as_slice()[0] == 1 && lo.f.deleted == 1, "CC_FALSE marks dead then-arm deleted=1");
     lo.pop_frame();
-    lo.state = lw.S_OK;
     lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF);
     debug.assert(lo.state == lw.S_OK && lo.f.deleted == 0 && lo.frames() == 0, "CC_FALSE ph=2 restores deleted=0 and enters live join");
 
@@ -1019,14 +1012,12 @@ test fn assignments_let_and_control_flow_frames() {
     lo.tk_node.push(ifs_else);
     lo.tk_val.push(lw.CC_TRUE);
     lo.frame(lw_core_st.FC_IF, ifs_else);
-    lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_DROP && lo.f_ph.as_slice()[0] == 2 && lo.f_b.as_slice()[0] == 0 && lo.f.deleted == 0, "CC_TRUE with else starts with live then-arm");
-    while lo.frames() > 1 { lo.pop_frame(); }
-    lo.state = lw.S_OK;
+    lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF);
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 2 && lo.f_op.as_slice()[1] == lw.F_BLOCK && lo.f_ph.as_slice()[0] == 2 && lo.f_b.as_slice()[0] == 0 && lo.f.deleted == 0, "CC_TRUE with else starts with live then-arm");
+    lo.pop_frame();
     lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF);
     debug.assert(lo.state == lw.S_OK && lo.frames() == 2 && lo.f_ph.as_slice()[0] == 3 && lo.f_b.as_slice()[0] == 1 && lo.f.deleted == 1, "CC_TRUE ph=2 marks dead else-arm deleted=1");
-    while lo.frames() > 1 { lo.pop_frame(); }
-    lo.state = lw.S_OK;
+    lo.pop_frame();
     lo.core_frame(&x, &mut m, 0, lw_core_st.FC_IF);
     debug.assert(lo.state == lw.S_OK && lo.f.deleted == 0 && lo.frames() == 0, "CC_TRUE ph=3 restores deleted=0 and enters live join");
     lo.s_core.words.truncate(saved_words);
@@ -1042,12 +1033,8 @@ test fn assignments_let_and_control_flow_frames() {
     lo.phase(0, 1);
     lo.value(vcond, bt);
     lo.core_frame(&x, &mut m, 0, lw_core_st.FC_WHILE);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_TEMP && lo.frames() == 0 && lo.values() == 0, "while phase 1 consumes cond and reaches end_temps -> U_TEMP");
-    lo.state = lw.S_OK;
-    lo.switch_to(b_body);
-    let _ = lo.f.push_loop(j_head, j_exit, lw_fn_st.LP_PLAIN, lw.NO, NONE, lw.NO, 0);
-    lo.frame3(lw_core_st.FC_WHILE, ws, j_head, b_body, j_exit);
-    lo.phase(0, 2);
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 2 && lo.f_op.as_slice()[1] == lw.F_BLOCK && lo.f.loops() == 1 && lo.f_ph.as_slice()[0] == 2, "while phase 1 consumes cond, ends temps, opens loop, and pushes body");
+    lo.pop_frame();
     lo.core_frame(&x, &mut m, 0, lw_core_st.FC_WHILE);
     debug.assert(lo.state == lw.S_OK && lo.f.loops() == 0 && lo.frames() == 0, "while phase 2 closes loop and enters exit join cleanly");
 
@@ -1055,12 +1042,10 @@ test fn assignments_let_and_control_flow_frames() {
     let b_lp = lo.create_block();
     lo.switch_to(b_lp);
     lo.enter_loop(&x, lps);
-    lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_DROP && lo.f.loops() == 1 && lo.f_ph.as_slice()[0] == 1, "loop phase 0 opens loop and pushes body");
-    lo.pop_frame();
-    lo.state = lw.S_OK;
     lo.core_frame(&x, &mut m, 0, lw_core_st.FC_LOOP);
-    debug.assert(lo.state == lw.S_OK && lo.f.loops() == 0 && lo.frames() == 0, "loop phase 1 branches back to head and enters exit join cleanly");
+    debug.assert(lo.state == lw.S_OK && lo.f.loops() == 1 && lo.f_ph.as_slice()[0] == 1 && lo.frames() == 2 && lo.f_op.as_slice()[1] == lw.F_BLOCK, "loop phase 0 opens loop and pushes body");
+    lo.run(&x, &mut m);
+    debug.assert(lo.state == lw.S_OK && lo.f.loops() == 0 && lo.frames() == 0, "loop body break and phase 1 exit join cleanly");
 
     let b_open = lo.create_block();
     lo.switch_to(b_open);
@@ -1073,14 +1058,12 @@ test fn assignments_let_and_control_flow_frames() {
     debug.assert(lo.eargs.len() == 2 && has_inst(&lo, irt.IR_T_KW_NE), "inclusive count step pushes [next, more]");
     lo.f.pop_loop();
 
-    // 7. enter_return evaluates return operand and runs f_return -> exit_drops (U_DROP)
+    // 7. enter_return evaluates return operand and completes exit_drops + ret
     lo.f.ret = u32_t;
     let rets = row_at(&e, &lo, "return 0u32", 0, node_kinds.KIND_STMT);
     lo.enter_return(&x, rets);
     lo.run(&x, &mut m);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_DROP && lo.frames() == 1 && lo.f_op.as_slice()[0] == lw_core_st.FC_RETURN, "enter_return evaluates 0u32 and stops in f_return at exit_drops");
-    lo.pop_frame();
-    lo.state = lw.S_OK;
+    debug.assert(lo.state == lw.S_OK && lo.frames() == 0 && lo.values() == 0 && !lo.open() && lo.f.b.b_term.as_slice()[b_open as usize] == model.TM_RET && lo.f.b.b_topnd.as_slice()[b_open as usize] != NO, "enter_return evaluates 0u32, runs exit_drops, and emits ret");
 }
 
 test fn rejecting_error_and_unbuilt_arms() {
