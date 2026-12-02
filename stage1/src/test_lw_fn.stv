@@ -499,11 +499,12 @@ test fn join_enter_zero_edge_clears_inner_drop_locals() {
 }
 
 test fn setup_hits_const_cond_and_instance_flags() {
-    let (c1, mut lo1) = build_cx("fn f(a: u32) -> u32 {\n    if a == 0 { return 1; }\n    return 2;\n}\n");
+    let (c1, mut lo1) = build_cx("fn f(a: u32) -> u32 {\n    if true { return 1; }\n    if a == 0 { return 2; }\n    return 3;\n}\n");
     start_job(&c1, &mut lo1, "f");
     let x1 = mk_in(&c1);
     lo1.setup(&x1, lo1.g as% u32);
-    debug.assert(lo1.state == lw.S_PARTIAL && lo1.why == lw.U_FACTS, "setup reaches const_cond when an if exists");
+    debug.assert(lo1.state == lw.S_PARTIAL && lo1.why == lw.U_SCHED, "setup passes const_cond and reaches instance_flags");
+    debug.assert(lo1.tk_node.len() == 2 && lo1.tk_val.as_slice()[0] == lw.CC_TRUE && lo1.tk_val.as_slice()[1] == lw.CC_NOT, "setup records each if node's const_cond answer once");
 
     let (c2, mut lo2) = build_cx("fn f(a: u32) -> u32 {\n    return a;\n}\n");
     start_job(&c2, &mut lo2, "f");

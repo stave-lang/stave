@@ -128,14 +128,8 @@ impl lw.Lower {
         self.tk_val.clear();
         for r in lo..hi + 1 {
             if kind[r] != K_IF_STMT && kind[r] != K_IF_EXPR { continue; }
-            let ks = x.tree.kids.row(r);
-            if ks.len() == 0 { continue; }
-            let c = (self.base + ks[0] as usize) as% u32;
-            let v = self.const_cond(x, c);
+            let _ = self.const_cond(x, r as% u32);
             if !self.going() { return; }
-            if v == lw.CC_NOT { continue; }
-            self.tk_node.push(c);
-            self.tk_val.push(v);
         }
         self.instance_flags(x);
         if !self.going() { return; }
