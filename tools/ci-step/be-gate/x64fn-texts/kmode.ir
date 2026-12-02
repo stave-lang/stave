@@ -22,6 +22,10 @@ decl d19 enum kmode.OptU16_4
 decl d20 enum kmode.OptI32_2
 decl d21 enum kmode.OptI16_8
 decl d22 enum kmode.OptU8_8
+decl d23 enum kmode.OptI32_16_Rev
+decl d24 enum kmode.OptU32_16_Rev
+decl d25 enum kmode.OptI16_16_Rev
+decl d26 enum kmode.OptF64_8_Rev
 type t0 int s 8
 type t1 int u 8
 type t2 int s 16
@@ -180,6 +184,24 @@ type t154 ref mut t152
 type t155 ref mut t50
 type t156 ref mut t58
 type t157 tuple t49 t48 t44 t43 t36 t24 t28 t32 t20 t12 t21 t29 t17 t17 t30 t39 t22 t26 t37 t39 t13 t142 t139 t140 t138 t141 t113 t106 t105 t112 t111 t112 t111 t102 t101 t1 t2 t3 t5 t7 t9 t10 t18 t19 t27 t27 t27 t32 t36 t22 t0 t12 t17 t39 t31
+type t158 adt d23
+type t159 adt d24
+type t160 adt d25
+type t161 adt d26
+type t162 vec t2 2
+type t163 tuple t47 t47
+type t164 tuple t34 t34
+type t165 tuple t40 t40
+type t166 tuple t30 t30
+type t167 tuple t13 t13
+type t168 array t4 2147483648
+type t169 ref t168
+type t170 array t4 2147483649
+type t171 ref t170
+type t172 array t4 4294967296
+type t173 ref t172
+type t174 tuple t14 t13 t23 t12 t22 t31 t47 t44 t45 t48 t15 t13 t12 t15 t12 t163 t164 t165 t166 t167 t48 t35 t41 t31 t158 t158 t159 t159 t160 t160 t161 t111 t113 t132 t132 t21 t21 t19 t14 t28 t102 t104 t106
+type t175 tuple t32 t32 t32 t32
 shape t101 enum | | t15
 shape t102 enum | | t20
 shape t103 enum | | t24
@@ -203,6 +225,10 @@ shape t139 enum | | t25
 shape t140 enum | | t29
 shape t141 enum | | t22
 shape t142 enum | | t17
+shape t158 enum | t32 |
+shape t159 enum | t36 |
+shape t160 enum | t23 |
+shape t161 enum | t49 |
 site 0 "src/kmode.stv" 1 1 kmode.main
 site 1 "src/kmode.stv" 2 1 kmode.work
 main @0
@@ -947,4 +973,69 @@ b0(%0: t144, %1: t145, %2: t147, %3: t148, %4: t150, %5: t151, %6: t153, %7: t15
   %179 = xor t7 %172 %104
   %180 = make t157 %79 %85 %89 %90 %151 %148 %105 %106 %150 %115 %119 %123 %141 %136 %109 %145 %143 %108 %110 %142 %132 %124 %125 %126 %156 %157 %158 %159 %160 %161 %162 %163 %164 %165 %166 %177 %168 %178 %103 %179 %91 %92 %76 %130 %139 %140 %153 %152 %155 %154 %170 %134 %135 %107 %63
   ret %180
+}
+fn @15 kmode.edge_cases(t28, t36, t42, t9, t10, t15, t13, t12, t0, t8, t48, t35, t41, t31, t14, t32, t23, t162, t29, t19, t20) -> t174 needs(avx512bw, avx512vl, avx512dq, avx512cd) site 1 {
+b0(%0: t28, %1: t36, %2: t42, %3: t9, %4: t10, %5: t15, %6: t13, %7: t12, %8: t0, %9: t8, %10: t48, %11: t35, %12: t41, %13: t31, %14: t14, %15: t32, %16: t23, %17: t162, %18: t29, %19: t19, %20: t20):
+  %21 = vec.cast.sat t14 %0
+  %22 = vec.cast.sat t13 %1
+  %23 = vec.cast.sat t23 %1
+  %24 = vec.cast.sat t12 %2
+  %25 = vec.cast.sat t22 %2
+  %26 = vec.cast.sat t31 %2
+  %27 = vec.splat t47 %4
+  %28 = vec.splat t44 %3
+  %29 = vec.splat t45 %3
+  %30 = vec.splat t48 %4
+  %31 = vec.shr t15 %5 3 !1
+  %32 = vec.shr t13 %6 0 !1
+  %33 = vec.shr t12 %7 7 !1
+  %34 = vec.shr t15 %31 %8 !1
+  %35 = vec.shr t12 %33 %9 !1
+  %36 = vec.split t163 %10
+  %37 = vec.split t164 %11
+  %38 = vec.split t165 %12
+  %39 = vec.split t166 %13
+  %40 = vec.split t167 %14
+  %41 = get t47 %36 0
+  %42 = get t47 %36 1
+  %43 = get t34 %37 0
+  %44 = get t34 %37 1
+  %45 = get t40 %38 0
+  %46 = get t40 %38 1
+  %47 = get t30 %39 0
+  %48 = get t30 %39 1
+  %49 = vec.join t48 %41 %42
+  %50 = vec.join t35 %43 %44
+  %51 = vec.join t41 %45 %46
+  %52 = vec.join t31 %47 %48
+  %53 = vec.checked_add t158 %15 %15
+  %54 = vec.cast.try t158 %1
+  %55 = vec.checked_mul t159 %1 %1
+  %56 = vec.cast.try t159 %15
+  %57 = vec.checked_sub t160 %16 %16
+  %58 = vec.cast.try t160 %15
+  %59 = vec.cast.try t161 %2
+  %60 = vec.cast.try t111 %15
+  %61 = vec.cast.try t113 %16
+  %62 = vec.narrow_wrap t132 %17 %17
+  %63 = vec.narrow_sat t132 %17 %17
+  %64 = vec.narrow_wrap t21 %18 %18
+  %65 = vec.narrow_sat t21 %18 %18
+  %66 = vec.lookup t19 %19 %19
+  %67 = vec.lookup t14 %14 %14
+  %68 = vec.lookup t28 %0 %0
+  %69 = vec.checked_mul t102 %20 %20
+  %70 = vec.checked_mul t104 %0 %0
+  %71 = vec.checked_mul t106 %1 %1
+  %72 = make t174 %21 %22 %23 %24 %25 %26 %27 %28 %29 %30 %31 %32 %33 %34 %35 %36 %37 %38 %39 %40 %49 %50 %51 %52 %53 %54 %55 %56 %57 %58 %59 %60 %61 %62 %63 %64 %65 %66 %67 %68 %69 %70 %71
+  ret %72
+}
+fn @16 kmode.arr_bounds(t169, t171, t173, t36, t27, t18) -> t175 needs(avx512bw, avx512vl, avx512dq, avx512cd) site 1 {
+b0(%0: t169, %1: t171, %2: t173, %3: t36, %4: t27, %5: t18):
+  %6 = vec.gather t32 %0 %3 !1
+  %7 = vec.gather t32 %1 %3 !1
+  %8 = vec.gather t32 %2 %4 !1
+  %9 = vec.gather t32 %2 %5 !1
+  %10 = make t175 %6 %7 %8 %9
+  ret %10
 }

@@ -964,8 +964,10 @@ impl cg.Cg {
         let kc = self.alloc_k()?;
         self.kbits(bits, mask_k, sh.n)?;
         let d = self.def_mem(rv)?;
-        if !expand { self.zero_mem(d, sz)?; }
         let sc = simd.scale_of(sh.w);
+        let _ = ce_chunk_mem(ma, sc, 0)?;
+        let _ = ce_chunk_mem(d, sc, 0)?;
+        if !expand { self.zero_mem(d, sz)?; }
         for j in 0..(sh.n / 16) {
             let mut kj = mask_k;
             if j > 0 {

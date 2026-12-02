@@ -202,9 +202,9 @@ impl cg.Cg {
                 }
             }
             Option.None => {
-                let _ = self.vprec(fsh)?;
                 match to.int() {
                     Option.None => {
+                        let _ = self.vprec(fsh)?;
                         let _ = self.vprec(to)?;
                         let x = self.vget(a, fsh.size)?;
                         self.kfloat_to_float(x, x, fsh, to)?;
@@ -236,7 +236,7 @@ impl cg.Cg {
         if to.w > fw {
             self.kext(n, fw, to.w, s.signed, x, x)?;
         } else if to.w < fw {
-            let d = if !sat then DOWN_WRAP else if s.signed && t.signed then DOWN_SIGNED else DOWN_UNSIGNED;
+            let d = if !sat then DOWN_WRAP else if s.signed && t.signed then DOWN_SIGNED else if !t.signed then DOWN_UNSIGNED else DOWN_WRAP;
             self.kdown(down_op(fw, to.w, d), n, fw, x, x)?;
         }
         return self.vput(rv, x, to.size);
