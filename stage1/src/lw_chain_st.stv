@@ -3,6 +3,44 @@
 // field with its value in `new` and in `reset`), never to `lw.Lower`.
 import std.vec;
 
+// Private frame ops in the chain range (34..63).
+pub const OP_CHAIN: u8 = 34;
+pub const OP_CALL: u8 = 35;
+pub const OP_BUILTIN: u8 = 36;
+
+// Cursor states inside an `OP_CHAIN` frame.
+pub const CUR_VAL: u8 = 0;
+pub const CUR_PATH: u8 = 1;
+pub const CUR_SELF_TYPE: u8 = 2;
+pub const CUR_TYPE_REL: u8 = 3;
+
+// Phases of an `OP_CHAIN` frame.
+pub const PH_HEAD: u8 = 0;
+pub const PH_STEP: u8 = 1;
+pub const PH_CHECK_VAL: u8 = 2;
+pub const PH_INDEX: u8 = 3;
+pub const PH_SLICE_L: u8 = 4;
+pub const PH_SLICE_R: u8 = 5;
+pub const PH_TRY_ENS: u8 = 6;
+
+// Pending call continuations of `OP_CALL`.
+pub const CA_INST: u8 = 0;
+pub const CA_INTR: u8 = 1;
+pub const CA_VARIANT: u8 = 2;
+pub const CA_TRAIT_OP: u8 = 3;
+pub const CA_FN_VAL: u8 = 4;
+pub const CA_STRUCT: u8 = 5;
+
+// Pending built-in continuations of `OP_BUILTIN`.
+pub const BL_MUL_WIDE: u8 = 0;
+pub const BL_MUL_HI: u8 = 1;
+pub const BL_WRITE: u8 = 2;
+pub const BL_WRITE_STREAM: u8 = 3;
+pub const BL_STORE_STREAM: u8 = 4;
+pub const BL_SELECT: u8 = 5;
+pub const BL_PREFETCH: u8 = 6;
+pub const BL_SOA: u8 = 7;
+
 pub struct St {
     // the words of the chains being lowered, a stack
     pub words: vec.Vec<u32>,
@@ -10,6 +48,63 @@ pub struct St {
     pub steps: vec.Vec<u32>,
     // the kind of each of those steps
     pub kinds: vec.Vec<u8>,
+    // active `OP_CHAIN` records
+    pub ch_cur: vec.Vec<u8>,
+    pub ch_u: vec.Vec<u32>,
+    pub ch_tok: vec.Vec<u32>,
+    pub ch_prim: vec.Vec<u32>,
+    pub ch_end: vec.Vec<u32>,
+    pub ch_pend: vec.Vec<u32>,
+    pub ch_prim_end: vec.Vec<u32>,
+    pub ch_only: vec.Vec<bool>,
+    pub ch_want: vec.Vec<u32>,
+    pub ch_p: vec.Vec<u32>,
+    pub ch_kid: vec.Vec<u32>,
+    pub ch_named_at: vec.Vec<u32>,
+    pub ch_named_tok: vec.Vec<u32>,
+    pub ch_hk0: vec.Vec<u32>,
+    pub ch_hk1: vec.Vec<u32>,
+    pub ch_rk0: vec.Vec<u32>,
+    pub ch_rk1: vec.Vec<u32>,
+    pub ch_args: vec.Vec<u32>,
+    pub ch_has_recv: vec.Vec<bool>,
+    pub ch_step_tok: vec.Vec<u32>,
+    pub ch_ie: vec.Vec<u32>,
+    pub ch_aux: vec.Vec<u32>,
+    pub ch_elem: vec.Vec<u32>,
+    pub ch_has_len: vec.Vec<bool>,
+    pub ch_len: vec.Vec<u64>,
+    pub ch_a: vec.Vec<u64>,
+    pub ch_cont: vec.Vec<u32>,
+    pub ch_ok: vec.Vec<u32>,
+    pub ch_v: vec.Vec<u64>,
+    pub ch_sv_lo: vec.Vec<u32>,
+    pub ch_ss_lo: vec.Vec<u32>,
+    // saved environments for `try_step` while `ensures` checks run
+    pub snap_vals: vec.Vec<u64>,
+    pub snap_st: vec.Vec<u8>,
+    // active `OP_CALL` records
+    pub ca_kind: vec.Vec<u8>,
+    pub ca_decl: vec.Vec<u32>,
+    pub ca_tok: vec.Vec<u32>,
+    pub ca_ty: vec.Vec<u32>,
+    pub ca_aux: vec.Vec<u32>,
+    pub ca_op: vec.Vec<u64>,
+    pub ca_has_recv: vec.Vec<bool>,
+    pub ca_glo: vec.Vec<u32>,
+    pub ca_gn: vec.Vec<u32>,
+    pub ca_flo: vec.Vec<u32>,
+    pub ca_fn: vec.Vec<u32>,
+    // pools for call generic arguments and struct-literal field indices
+    pub gargs: vec.Vec<u32>,
+    pub fidxs: vec.Vec<u32>,
+    // active `OP_BUILTIN` records
+    pub bl_kind: vec.Vec<u8>,
+    pub bl_tok: vec.Vec<u32>,
+    pub bl_ty: vec.Vec<u32>,
+    pub bl_op: vec.Vec<u64>,
+    pub bl_aux: vec.Vec<u32>,
+    pub bl_op2: vec.Vec<u16>,
 }
 
 pub fn new() -> St {
@@ -17,6 +112,58 @@ pub fn new() -> St {
         words: vec.Vec::<u32>.new(),
         steps: vec.Vec::<u32>.new(),
         kinds: vec.Vec::<u8>.new(),
+        ch_cur: vec.Vec::<u8>.new(),
+        ch_u: vec.Vec::<u32>.new(),
+        ch_tok: vec.Vec::<u32>.new(),
+        ch_prim: vec.Vec::<u32>.new(),
+        ch_end: vec.Vec::<u32>.new(),
+        ch_pend: vec.Vec::<u32>.new(),
+        ch_prim_end: vec.Vec::<u32>.new(),
+        ch_only: vec.Vec::<bool>.new(),
+        ch_want: vec.Vec::<u32>.new(),
+        ch_p: vec.Vec::<u32>.new(),
+        ch_kid: vec.Vec::<u32>.new(),
+        ch_named_at: vec.Vec::<u32>.new(),
+        ch_named_tok: vec.Vec::<u32>.new(),
+        ch_hk0: vec.Vec::<u32>.new(),
+        ch_hk1: vec.Vec::<u32>.new(),
+        ch_rk0: vec.Vec::<u32>.new(),
+        ch_rk1: vec.Vec::<u32>.new(),
+        ch_args: vec.Vec::<u32>.new(),
+        ch_has_recv: vec.Vec::<bool>.new(),
+        ch_step_tok: vec.Vec::<u32>.new(),
+        ch_ie: vec.Vec::<u32>.new(),
+        ch_aux: vec.Vec::<u32>.new(),
+        ch_elem: vec.Vec::<u32>.new(),
+        ch_has_len: vec.Vec::<bool>.new(),
+        ch_len: vec.Vec::<u64>.new(),
+        ch_a: vec.Vec::<u64>.new(),
+        ch_cont: vec.Vec::<u32>.new(),
+        ch_ok: vec.Vec::<u32>.new(),
+        ch_v: vec.Vec::<u64>.new(),
+        ch_sv_lo: vec.Vec::<u32>.new(),
+        ch_ss_lo: vec.Vec::<u32>.new(),
+        snap_vals: vec.Vec::<u64>.new(),
+        snap_st: vec.Vec::<u8>.new(),
+        ca_kind: vec.Vec::<u8>.new(),
+        ca_decl: vec.Vec::<u32>.new(),
+        ca_tok: vec.Vec::<u32>.new(),
+        ca_ty: vec.Vec::<u32>.new(),
+        ca_aux: vec.Vec::<u32>.new(),
+        ca_op: vec.Vec::<u64>.new(),
+        ca_has_recv: vec.Vec::<bool>.new(),
+        ca_glo: vec.Vec::<u32>.new(),
+        ca_gn: vec.Vec::<u32>.new(),
+        ca_flo: vec.Vec::<u32>.new(),
+        ca_fn: vec.Vec::<u32>.new(),
+        gargs: vec.Vec::<u32>.new(),
+        fidxs: vec.Vec::<u32>.new(),
+        bl_kind: vec.Vec::<u8>.new(),
+        bl_tok: vec.Vec::<u32>.new(),
+        bl_ty: vec.Vec::<u32>.new(),
+        bl_op: vec.Vec::<u64>.new(),
+        bl_aux: vec.Vec::<u32>.new(),
+        bl_op2: vec.Vec::<u16>.new(),
     };
 }
 
@@ -26,5 +173,57 @@ impl St {
         self.words.clear();
         self.steps.clear();
         self.kinds.clear();
+        self.ch_cur.clear();
+        self.ch_u.clear();
+        self.ch_tok.clear();
+        self.ch_prim.clear();
+        self.ch_end.clear();
+        self.ch_pend.clear();
+        self.ch_prim_end.clear();
+        self.ch_only.clear();
+        self.ch_want.clear();
+        self.ch_p.clear();
+        self.ch_kid.clear();
+        self.ch_named_at.clear();
+        self.ch_named_tok.clear();
+        self.ch_hk0.clear();
+        self.ch_hk1.clear();
+        self.ch_rk0.clear();
+        self.ch_rk1.clear();
+        self.ch_args.clear();
+        self.ch_has_recv.clear();
+        self.ch_step_tok.clear();
+        self.ch_ie.clear();
+        self.ch_aux.clear();
+        self.ch_elem.clear();
+        self.ch_has_len.clear();
+        self.ch_len.clear();
+        self.ch_a.clear();
+        self.ch_cont.clear();
+        self.ch_ok.clear();
+        self.ch_v.clear();
+        self.ch_sv_lo.clear();
+        self.ch_ss_lo.clear();
+        self.snap_vals.clear();
+        self.snap_st.clear();
+        self.ca_kind.clear();
+        self.ca_decl.clear();
+        self.ca_tok.clear();
+        self.ca_ty.clear();
+        self.ca_aux.clear();
+        self.ca_op.clear();
+        self.ca_has_recv.clear();
+        self.ca_glo.clear();
+        self.ca_gn.clear();
+        self.ca_flo.clear();
+        self.ca_fn.clear();
+        self.gargs.clear();
+        self.fidxs.clear();
+        self.bl_kind.clear();
+        self.bl_tok.clear();
+        self.bl_ty.clear();
+        self.bl_op.clear();
+        self.bl_aux.clear();
+        self.bl_op2.clear();
     }
 }

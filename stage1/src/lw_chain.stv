@@ -1,12 +1,57 @@
 // The postfix chains of lowering (`lw`): a path head and its steps left to right (fields,
-// tuple elements, indexes and sub-slices, method calls with their receiver adjustment,
-// calls, `?`, struct and variant literals), each step from its target row. The argument
-// lists are `lw_callx`'s, the built-in methods `lw_builtin`'s, f-strings `lw_fmt`'s. Not
-// written yet: every fn here answers `stub`.
+// tuple elements, columns of `Soa`, indexes and sub-slices, method calls with their receiver
+// adjustment, calls, `?`, struct and variant literals), each step from its target row.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_chain_st;
+import lw_fn_st;
+import modules;
+import resolve;
+import tc_facts;
+import tc_rows;
+import ir.generated.ir_text_terminals as irt;
 import ir.model;
+import ir.types;
+import prims.search;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+
+const CUR_VAL: u8 = lw_chain_st.CUR_VAL;
+const CUR_PATH: u8 = lw_chain_st.CUR_PATH;
+const CUR_SELF_TYPE: u8 = lw_chain_st.CUR_SELF_TYPE;
+const CUR_TYPE_REL: u8 = lw_chain_st.CUR_TYPE_REL;
+
+const PH_HEAD: u8 = lw_chain_st.PH_HEAD;
+const PH_STEP: u8 = lw_chain_st.PH_STEP;
+const PH_CHECK_VAL: u8 = lw_chain_st.PH_CHECK_VAL;
+const PH_INDEX: u8 = lw_chain_st.PH_INDEX;
+const PH_SLICE_L: u8 = lw_chain_st.PH_SLICE_L;
+const PH_SLICE_R: u8 = lw_chain_st.PH_SLICE_R;
+const PH_TRY_ENS: u8 = lw_chain_st.PH_TRY_ENS;
+
+// Signed 128-bit comparison of two's-complement pairs (h1, l1) vs (h2, l2).
+fn cmp_i128(h1: u64, l1: u64, h2: u64, l2: u64) -> i32 {
+    let s1 = h1 >> 63;
+    let s2 = h2 >> 63;
+    if s1 != s2 { return if s1 != 0 then -1 else 1; }
+    if h1 != h2 { return if h1 < h2 then -1 else 1; }
+    return if l1 < l2 then -1 else if l1 > l2 then 1 else 0;
+}
+
+fn add1_i128(h: u64, l: u64) -> (u64, u64) {
+    if l == 0xffff_ffff_ffff_ffff { return (h +% 1, 0); }
+    return (h, l + 1);
+}
+
+fn sub_i128(h1: u64, l1: u64, h2: u64, l2: u64) -> (u64, u64) {
+    let borrow = if l1 < l2 then 1u64 else 0u64;
+    return (h1 -% h2 -% borrow, l1 -% l2);
+}
 
 impl lw.Lower {
     // The frames of this file and of `lw_callx`, `lw_builtin`, `lw_fmt`: the ops 34 to 63, and
@@ -14,13 +59,1027 @@ impl lw.Lower {
     pub fn chain_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
         if op == lw.F_ARGS || op == lw.F_OPERAND {
             self.args_frame(x, m, top, op);
+        } else if op == lw_chain_st.OP_CALL {
+            self.call_frame(x, top);
+        } else if op == lw_chain_st.OP_BUILTIN {
+            self.builtin_frame(x, top);
+        } else if op == lw_chain_st.OP_CHAIN {
+            self.run_chain(x, top);
         } else {
-            self.stub(lw.U_CHAIN, "chain_frame");
+            self.unsupported(lw.U_FORM, "frame");
         }
     }
 
-    // The postfix chain or bare name at row n, with the wanted type. Leaves 1 value.
+    // The postfix chain or bare path at row n, with wanted type want. Leaves 1 value.
     pub fn enter_chain(&mut self, x: &lw.In, n: u32, want: u32) {
-        self.stub(lw.U_CHAIN, "enter_chain");
+        let ks = x.tree.kids.row(n as usize);
+        let is_post = consteval.kind(x.tree, n as usize) == node_kinds.KIND_POSTFIX;
+        let prim = if is_post then (if ks.len() == 0 then NONE else (self.base + ks[0] as usize) as% u32) else n;
+        if prim == NONE {
+            self.internal(x.tree.tok.as_slice()[n as usize], "empty postfix");
+            return;
+        }
+        let pa = x.tree.tok.as_slice()[prim as usize];
+        let pak = consteval.tk(x.t, pa);
+        let end = x.tree.tok_end.as_slice()[n as usize];
+        let pend = end - 1;
+        let prim_end = x.tree.tok_end.as_slice()[prim as usize] - 1;
+        let only = pend == prim_end;
+        // Fast path for a bare path head without postfix steps.
+        if only && pak == terminals.T_IDENT {
+            let u = self.use_at_off(x, prim, x.t.start.as_slice()[pa as usize]);
+            if u != NONE {
+                self.path_val(x, u, pa, if only then prim else n);
+            } else if self.is_unresolved_head(x, prim) {
+                self.internal(pa, "unresolved name");
+            } else {
+                self.internal(pa, "type-relative path is not a value");
+            }
+            return;
+        }
+        if only && pak == terminals.T_KW_SELF {
+            let u = self.use_at_off(x, prim, x.t.start.as_slice()[pa as usize]);
+            if u != NONE {
+                self.path_val(x, u, pa, if only then prim else n);
+                return;
+            }
+            let l = self.chain_self_local(x);
+            if l == NONE {
+                self.internal(pa, "unresolved self");
+                return;
+            }
+            self.local_place(x, l);
+            return;
+        }
+        if only && pak == terminals.T_KW_SELF_TYPE {
+            self.internal(pa, "type-relative path is not a value");
+            return;
+        }
+        let mut cur = CUR_VAL;
+        let mut u = NONE;
+        let mut tok = NONE;
+        let mut init_ph = PH_STEP;
+        let mut push_self = NONE;
+        if pak == terminals.T_IDENT {
+            u = self.use_at_off(x, prim, x.t.start.as_slice()[pa as usize]);
+            if u != NONE {
+                cur = CUR_PATH;
+                tok = pa;
+            } else if self.is_unresolved_head(x, prim) {
+                self.internal(pa, "unresolved name");
+                return;
+            } else {
+                cur = CUR_TYPE_REL;
+            }
+        } else if pak == terminals.T_KW_SELF_TYPE {
+            cur = CUR_SELF_TYPE;
+        } else if pak == terminals.T_KW_SELF {
+            u = self.use_at_off(x, prim, x.t.start.as_slice()[pa as usize]);
+            if u != NONE {
+                cur = CUR_PATH;
+                tok = pa;
+            } else {
+                let l = self.chain_self_local(x);
+                if l == NONE {
+                    self.internal(pa, "unresolved self");
+                    return;
+                }
+                cur = CUR_VAL;
+                push_self = l;
+            }
+        } else {
+            cur = CUR_VAL;
+            init_ph = PH_HEAD;
+        }
+        let cid = self.alloc_chain_state(x, prim, end, pend, prim_end, only, want, pa, pak, cur, u, tok);
+        self.frame3(lw_chain_st.OP_CHAIN, n, cid as% u32, 0, 0);
+        let top = self.frames() - 1;
+        if push_self != NONE { self.local_place(x, push_self); }
+        if init_ph == PH_HEAD {
+            self.phase(top, PH_CHECK_VAL as u32);
+            self.push_expr(prim, if only then want else NONE);
+            return;
+        }
+        self.phase(top, PH_STEP as u32);
+        self.chain_loop(x, top, cid);
+    }
+
+    fn alloc_chain_state(&mut self, x: &lw.In, prim: u32, end: u32, pend: u32, prim_end: u32, only: bool, want: u32, pa: u32, pak: u8, cur: u8, u: u32, tok: u32) -> usize {
+        let cid = self.s_chain.ch_cur.len();
+        let (hk0, hk1) = self.value_key(x, prim);
+        let p0 = prim_end + 1;
+        let nt = if pak == terminals.T_IDENT then pa else prim_end;
+        self.s_chain.ch_cur.push(cur);
+        self.s_chain.ch_u.push(u);
+        self.s_chain.ch_tok.push(tok);
+        self.s_chain.ch_prim.push(prim);
+        self.s_chain.ch_end.push(end);
+        self.s_chain.ch_pend.push(pend);
+        self.s_chain.ch_prim_end.push(prim_end);
+        self.s_chain.ch_only.push(only);
+        self.s_chain.ch_want.push(want);
+        self.s_chain.ch_p.push(p0);
+        self.s_chain.ch_kid.push(1);
+        self.s_chain.ch_named_at.push(p0);
+        self.s_chain.ch_named_tok.push(nt);
+        self.s_chain.ch_hk0.push(hk0);
+        self.s_chain.ch_hk1.push(hk1);
+        self.s_chain.ch_rk0.push(hk0);
+        self.s_chain.ch_rk1.push(hk1);
+        self.s_chain.ch_args.push(NONE);
+        self.s_chain.ch_has_recv.push(false);
+        self.s_chain.ch_step_tok.push(NONE);
+        self.s_chain.ch_ie.push(NONE);
+        self.s_chain.ch_aux.push(0);
+        self.s_chain.ch_elem.push(NONE);
+        self.s_chain.ch_has_len.push(false);
+        self.s_chain.ch_len.push(0);
+        self.s_chain.ch_a.push(lw.NO);
+        self.s_chain.ch_cont.push(NONE);
+        self.s_chain.ch_ok.push(0);
+        self.s_chain.ch_v.push(lw.NO);
+        self.s_chain.ch_sv_lo.push(0);
+        self.s_chain.ch_ss_lo.push(0);
+        return cid;
+    }
+
+    fn pop_chain_state(&mut self, cid: usize) {
+        self.s_chain.ch_cur.truncate(cid);
+        self.s_chain.ch_u.truncate(cid);
+        self.s_chain.ch_tok.truncate(cid);
+        self.s_chain.ch_prim.truncate(cid);
+        self.s_chain.ch_end.truncate(cid);
+        self.s_chain.ch_pend.truncate(cid);
+        self.s_chain.ch_prim_end.truncate(cid);
+        self.s_chain.ch_only.truncate(cid);
+        self.s_chain.ch_want.truncate(cid);
+        self.s_chain.ch_p.truncate(cid);
+        self.s_chain.ch_kid.truncate(cid);
+        self.s_chain.ch_named_at.truncate(cid);
+        self.s_chain.ch_named_tok.truncate(cid);
+        self.s_chain.ch_hk0.truncate(cid);
+        self.s_chain.ch_hk1.truncate(cid);
+        self.s_chain.ch_rk0.truncate(cid);
+        self.s_chain.ch_rk1.truncate(cid);
+        self.s_chain.ch_args.truncate(cid);
+        self.s_chain.ch_has_recv.truncate(cid);
+        self.s_chain.ch_step_tok.truncate(cid);
+        self.s_chain.ch_ie.truncate(cid);
+        self.s_chain.ch_aux.truncate(cid);
+        self.s_chain.ch_elem.truncate(cid);
+        self.s_chain.ch_has_len.truncate(cid);
+        self.s_chain.ch_len.truncate(cid);
+        self.s_chain.ch_a.truncate(cid);
+        self.s_chain.ch_cont.truncate(cid);
+        self.s_chain.ch_ok.truncate(cid);
+        self.s_chain.ch_v.truncate(cid);
+        self.s_chain.ch_sv_lo.truncate(cid);
+        self.s_chain.ch_ss_lo.truncate(cid);
+    }
+
+    pub fn run_chain(&mut self, x: &lw.In, top: usize) {
+        let ph = self.f_ph.as_slice()[top] as% u8;
+        let cid = self.f_a.as_slice()[top] as usize;
+        if ph == PH_CHECK_VAL {
+            let e = self.f_vb.as_slice()[top] as usize;
+            if self.e_kind.as_slice()[e] == lw.E_NEVER {
+                self.finish_chain_never(top, cid);
+                return;
+            }
+            self.phase(top, PH_STEP as u32);
+            self.chain_loop(x, top, cid);
+            return;
+        }
+        if ph == PH_STEP {
+            let e = self.f_vb.as_slice()[top] as usize;
+            if self.s_chain.ch_cur.as_slice()[cid] == CUR_VAL && (e >= self.values() || self.e_kind.as_slice()[e] == lw.E_NEVER) {
+                self.finish_chain_never(top, cid);
+                return;
+            }
+            self.chain_loop(x, top, cid);
+            return;
+        }
+        if ph == PH_INDEX {
+            if self.finish_index_step(x, top, cid) && self.going() {
+                self.phase(top, PH_STEP as u32);
+                self.chain_loop(x, top, cid);
+            } else if self.going() {
+                self.finish_chain_never(top, cid);
+            }
+            return;
+        }
+        if ph == PH_SLICE_L {
+            self.finish_slice_l(x, top, cid);
+            return;
+        }
+        if ph == PH_SLICE_R {
+            if self.finish_slice_r(x, top, cid) && self.going() {
+                self.phase(top, PH_STEP as u32);
+                self.chain_loop(x, top, cid);
+            } else if self.going() {
+                self.finish_chain_never(top, cid);
+            }
+            return;
+        }
+        if ph == PH_TRY_ENS {
+            let ok = self.finish_try_ens(x, top, cid);
+            if ok && self.going() {
+                self.phase(top, PH_STEP as u32);
+                self.chain_loop(x, top, cid);
+            } else if self.going() {
+                self.finish_chain_never(top, cid);
+            }
+            return;
+        }
+        self.unsupported(lw.U_FORM, "chain");
+    }
+
+    fn finish_chain_never(&mut self, top: usize, cid: usize) {
+        let vb = self.f_vb.as_slice()[top] as usize;
+        if self.values() > vb + 1 { self.pop_values(self.values() - (vb + 1)); }
+        if self.values() == vb {
+            self.never_value();
+        } else {
+            self.set_never(vb);
+        }
+        self.pop_chain_state(cid);
+        self.pop_frame();
+    }
+
+    fn chain_loop(&mut self, x: &lw.In, top: usize, cid: usize) {
+        let n = self.f_n.as_slice()[top];
+        let vb = self.f_vb.as_slice()[top] as usize;
+        let pend = self.s_chain.ch_pend.as_slice()[cid];
+        let prim = self.s_chain.ch_prim.as_slice()[cid];
+        let prim_end = self.s_chain.ch_prim_end.as_slice()[cid];
+        let only = self.s_chain.ch_only.as_slice()[cid];
+        let ks = x.tree.kids.row(n as usize);
+        loop {
+            if !self.open() || !self.going() {
+                if self.going() { self.finish_chain_never(top, cid); }
+                return;
+            }
+            let p = self.s_chain.ch_p.as_slice()[cid];
+            if p > pend { break; }
+            let rk0 = if p == prim_end + 1 then self.s_chain.ch_hk0.as_slice()[cid] else x.tree.tok.as_slice()[n as usize];
+            let rk1 = if p == prim_end + 1 then self.s_chain.ch_hk1.as_slice()[cid] else p - 1;
+            let t = consteval.tk(x.t, p);
+            let t1 = if p + 1 <= pend then consteval.tk(x.t, p + 1) else 255u8;
+            if t == terminals.T_DOT && t1 == terminals.T_IDENT {
+                let seg = p + 1;
+                let mut q = p + 2;
+                let mut kid = self.s_chain.ch_kid.as_slice()[cid];
+                if q <= pend && consteval.tk(x.t, q) == terminals.T_COLON_COLON && (kid as usize) < ks.len() {
+                    let ga = self.base + ks[kid as usize] as usize;
+                    if x.tree.kind.as_slice()[ga] == node_kinds.KIND_GENERIC_ARGS {
+                        q = x.tree.tok_end.as_slice()[ga];
+                        kid = kid + 1;
+                    }
+                }
+                let cur = self.s_chain.ch_cur.as_slice()[cid];
+                if cur != CUR_VAL {
+                    let u = self.use_at_off(x, prim, x.t.start.as_slice()[seg as usize]);
+                    if u != NONE {
+                        self.s_chain.ch_cur.as_mut_slice()[cid] = CUR_PATH;
+                        self.s_chain.ch_u.as_mut_slice()[cid] = u;
+                        self.s_chain.ch_tok.as_mut_slice()[cid] = seg;
+                        self.s_chain.ch_p.as_mut_slice()[cid] = q;
+                        self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
+                        self.s_chain.ch_named_at.as_mut_slice()[cid] = q;
+                        self.s_chain.ch_named_tok.as_mut_slice()[cid] = seg;
+                        continue;
+                    }
+                    let ch_u = self.s_chain.ch_u.as_slice()[cid];
+                    if !self.cur_is_value(x, cur, ch_u) && !self.is_unresolved_head(x, prim) {
+                        self.s_chain.ch_cur.as_mut_slice()[cid] = CUR_TYPE_REL;
+                        self.s_chain.ch_p.as_mut_slice()[cid] = q;
+                        self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
+                        self.s_chain.ch_named_at.as_mut_slice()[cid] = q;
+                        self.s_chain.ch_named_tok.as_mut_slice()[cid] = seg;
+                        continue;
+                    }
+                }
+                if !self.ensure_val(x, top, cid, false) {
+                    if self.going() { self.finish_chain_never(top, cid); }
+                    return;
+                }
+                if q <= pend && consteval.tk(x.t, q) == terminals.T_L_PAREN {
+                    let close = self.close_of(x, q);
+                    let mut args_node = NONE;
+                    if close != q + 1 && (kid as usize) < ks.len() {
+                        let ac = self.base + ks[kid as usize] as usize;
+                        if x.tree.kind.as_slice()[ac] == node_kinds.KIND_ARGS {
+                            args_node = ac as% u32;
+                            kid = kid + 1;
+                        }
+                    }
+                    self.s_chain.ch_p.as_mut_slice()[cid] = close + 1;
+                    self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
+                    if self.start_method_call(x, top, cid, seg, args_node, rk0, rk1) { return; }
+                    if !self.going() { return; }
+                    if self.values() > vb && self.e_kind.as_slice()[vb] == lw.E_NEVER {
+                        self.finish_chain_never(top, cid);
+                        return;
+                    }
+                    continue;
+                }
+                self.s_chain.ch_p.as_mut_slice()[cid] = q;
+                self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
+                if !self.field_step(x, vb, seg, rk0, rk1) {
+                    if self.going() { self.finish_chain_never(top, cid); }
+                    return;
+                }
+                continue;
+            }
+            if t == terminals.T_DOT && t1 == terminals.T_INT_LIT {
+                if !self.ensure_val(x, top, cid, false) {
+                    if self.going() { self.finish_chain_never(top, cid); }
+                    return;
+                }
+                self.s_chain.ch_p.as_mut_slice()[cid] = p + 2;
+                if !self.field_step(x, vb, p + 1, rk0, rk1) {
+                    if self.going() { self.finish_chain_never(top, cid); }
+                    return;
+                }
+                continue;
+            }
+            if t == terminals.T_DOT_L_BRACE {
+                let close = self.close_of(x, p);
+                let mut kid = self.s_chain.ch_kid.as_slice()[cid];
+                let mut sl = NONE;
+                if (kid as usize) < ks.len() {
+                    let sc = self.base + ks[kid as usize] as usize;
+                    if x.tree.kind.as_slice()[sc] == node_kinds.KIND_STRUCT_LIT {
+                        sl = sc as% u32;
+                        kid = kid + 1;
+                    }
+                }
+                if self.s_chain.ch_cur.as_slice()[cid] == CUR_VAL && self.values() > vb { self.pop_values(self.values() - vb); }
+                self.s_chain.ch_cur.as_mut_slice()[cid] = CUR_VAL;
+                self.s_chain.ch_p.as_mut_slice()[cid] = close + 1;
+                self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
+                if self.start_struct_lit(x, top, cid, p, sl) { return; }
+                if !self.going() { return; }
+                if self.values() <= vb || self.e_kind.as_slice()[vb] == lw.E_NEVER {
+                    self.finish_chain_never(top, cid);
+                    return;
+                }
+                continue;
+            }
+            if t == terminals.T_L_PAREN {
+                let close = self.close_of(x, p);
+                let mut kid = self.s_chain.ch_kid.as_slice()[cid];
+                let mut args_node = NONE;
+                if close != p + 1 && (kid as usize) < ks.len() {
+                    let ac = self.base + ks[kid as usize] as usize;
+                    if x.tree.kind.as_slice()[ac] == node_kinds.KIND_ARGS {
+                        args_node = ac as% u32;
+                        kid = kid + 1;
+                    }
+                }
+                let ctok = if self.s_chain.ch_named_at.as_slice()[cid] == p then self.s_chain.ch_named_tok.as_slice()[cid] else p - 1;
+                self.s_chain.ch_p.as_mut_slice()[cid] = close + 1;
+                self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
+                if self.start_call(x, top, cid, prim, p, ctok, args_node) { return; }
+                if !self.going() { return; }
+                if self.values() <= vb || self.e_kind.as_slice()[vb] == lw.E_NEVER {
+                    self.finish_chain_never(top, cid);
+                    return;
+                }
+                continue;
+            }
+            if t == terminals.T_L_BRACKET {
+                let close = self.close_of(x, p);
+                let mut kid = self.s_chain.ch_kid.as_slice()[cid];
+                let mut ie = NONE;
+                if (kid as usize) < ks.len() {
+                    ie = (self.base + ks[kid as usize] as usize) as% u32;
+                    kid = kid + 1;
+                }
+                if !self.ensure_val(x, top, cid, false) {
+                    if self.going() { self.finish_chain_never(top, cid); }
+                    return;
+                }
+                self.s_chain.ch_p.as_mut_slice()[cid] = close + 1;
+                self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
+                if self.start_index_step(x, top, cid, p, ie, rk0, rk1) { return; }
+                if self.going() { self.finish_chain_never(top, cid); }
+                return;
+            }
+            if t == terminals.T_QUESTION {
+                if !self.ensure_val(x, top, cid, false) {
+                    if self.going() { self.finish_chain_never(top, cid); }
+                    return;
+                }
+                self.s_chain.ch_p.as_mut_slice()[cid] = p + 1;
+                if self.start_try_step(x, top, cid, p) { return; }
+                if !self.going() { return; }
+                if self.values() <= vb || self.e_kind.as_slice()[vb] == lw.E_NEVER {
+                    self.finish_chain_never(top, cid);
+                    return;
+                }
+                continue;
+            }
+            break;
+        }
+        if self.s_chain.ch_cur.as_slice()[cid] != CUR_VAL {
+            if !self.ensure_val(x, top, cid, true) {
+                if self.going() { self.finish_chain_never(top, cid); }
+                return;
+            }
+        }
+        let _ = only;
+        self.pop_chain_state(cid);
+        self.pop_frame();
+    }
+
+    // Ensures the cursor of `OP_CHAIN` cid is `CUR_VAL` with 1 value at `f_vb[top]`.
+    pub fn ensure_val(&mut self, x: &lw.In, top: usize, cid: usize, at_end: bool) -> bool {
+        let cur = self.s_chain.ch_cur.as_slice()[cid];
+        let vb = self.f_vb.as_slice()[top] as usize;
+        if cur == CUR_VAL { return self.values() > vb && self.e_kind.as_slice()[vb] != lw.E_NEVER; }
+        let n = self.f_n.as_slice()[top];
+        let prim = self.s_chain.ch_prim.as_slice()[cid];
+        let only = self.s_chain.ch_only.as_slice()[cid];
+        let node = if at_end then (if only then prim else n) else prim;
+        if cur == CUR_PATH {
+            let u = self.s_chain.ch_u.as_slice()[cid];
+            let tok = self.s_chain.ch_tok.as_slice()[cid];
+            let v0 = self.values();
+            self.path_val(x, u, tok, node);
+            if !self.going() || self.values() <= v0 { return false; }
+            self.s_chain.ch_cur.as_mut_slice()[cid] = CUR_VAL;
+            return self.e_kind.as_slice()[vb] != lw.E_NEVER;
+        }
+        self.internal(x.tree.tok.as_slice()[node as usize], "type-relative path is not a value");
+        return false;
+    }
+
+    pub fn cur_is_value(&self, x: &lw.In, cur: u8, u: u32) -> bool {
+        if cur == CUR_VAL { return true; }
+        if cur != CUR_PATH || u == NONE { return false; }
+        let tag = x.sg.cx.uses.tag.as_slice()[u as usize];
+        if tag == resolve.TAG_LOCAL {
+            let b = self.base + x.sg.cx.uses.target.as_slice()[u as usize] as usize;
+            if x.tree.kind.as_slice()[b] == node_kinds.KIND_GENERIC_PARAM {
+                return consteval.tk(x.t, x.tree.tok.as_slice()[b]) == terminals.T_KW_CONST;
+            }
+            return true;
+        }
+        let d = x.sg.cx.uses.target.as_slice()[u as usize];
+        let dk = x.ds.kind.as_slice()[d as usize];
+        return dk == decls.DK_CONST || dk == decls.DK_STATIC || dk == decls.DK_FN || dk == decls.DK_METHOD || dk == decls.DK_VARIANT;
+    }
+
+    pub fn is_unresolved_head(&self, x: &lw.In, prim: u32) -> bool {
+        let rel = (prim as usize - self.base) as% u32;
+        return x.sg.cx.uses.unresolved(self.it, rel) || x.sg.cx.uses.lost(self.it, rel);
+    }
+
+    // The `self` parameter local of the fn being lowered (NONE if none).
+    pub fn chain_self_local(&self, x: &lw.In) -> u32 {
+        if !self.has_body { return NONE; }
+        for l in 0..self.n_locals {
+            let nd = self.l_node.as_slice()[l as usize];
+            if nd != NONE && x.tree.kind.as_slice()[nd as usize] == node_kinds.KIND_PARAM && consteval.child(x.tree, self.base, nd as usize, node_kinds.KIND_SELF_PARAM) != NONE { return l; }
+        }
+        return NONE;
+    }
+
+    // The use keyed at node row node whose name starts at byte offset off, or NONE.
+    pub fn use_at_off(&self, x: &lw.In, node: u32, off: u32) -> u32 {
+        let rel = (node as usize - self.base) as% u32;
+        let (lo, hi) = x.sg.cx.uses.range(self.it, rel);
+        for u in lo..hi {
+            if x.sg.cx.uses.off.as_slice()[u] == off { return u as% u32; }
+        }
+        return NONE;
+    }
+
+    pub fn close_of(&self, x: &lw.In, tok: u32) -> u32 {
+        let m = x.mate[tok as usize];
+        return if m == NONE then tok else m;
+    }
+
+    // Field decl index of field named sym on struct or record variant owner (NONE if none).
+    pub fn adt_field_by_sym(&self, x: &lw.In, owner: u32, sym: u32) -> u32 {
+        if owner == NONE || sym == NONE { return NONE; }
+        let key = search.pair(owner, sym);
+        let k = search.lower_bound(x.ds.mem_key.as_slice(), key);
+        if k >= x.ds.mem_key.len() || x.ds.mem_key.as_slice()[k] != key { return NONE; }
+        let d = x.ds.mem_decl.as_slice()[k];
+        if x.ds.kind.as_slice()[d as usize] != decls.DK_FIELD { return NONE; }
+        return x.ds.index.as_slice()[d as usize];
+    }
+
+    // Replaces value e in place with a memory place rooted at slice ref s (type srt, slice ty st).
+    pub fn set_mem_place(&mut self, e: usize, s: u64, srt: u32, st: u32) {
+        self.e_kind.as_mut_slice()[e] = lw.E_PLACE;
+        self.e_op.as_mut_slice()[e] = lw.NO;
+        self.e_ty.as_mut_slice()[e] = st;
+        self.e_base.as_mut_slice()[e] = lw.B_MEM;
+        self.e_bop.as_mut_slice()[e] = s;
+        self.e_bty.as_mut_slice()[e] = srt;
+        self.e_root.as_mut_slice()[e] = NONE;
+        self.e_pn.as_mut_slice()[e] = 0;
+    }
+
+    // Applies `k` auto-derefs in place to place `e` (pushes deref, copies to `e`, pops temp).
+    pub fn derefs(&mut self, x: &lw.In, e: usize, k: u32) -> bool {
+        for _ in 0..k {
+            let v = self.peek(x, e);
+            if v == lw.NO { return false; }
+            let t = self.e_ty.as_slice()[e];
+            let (inner, _, _) = self.pointee(t);
+            self.e_kind.as_mut_slice()[e] = lw.E_PLACE;
+            self.e_op.as_mut_slice()[e] = lw.NO;
+            self.e_ty.as_mut_slice()[e] = inner;
+            self.e_base.as_mut_slice()[e] = lw.B_MEM;
+            self.e_bop.as_mut_slice()[e] = v;
+            self.e_bty.as_mut_slice()[e] = t;
+            self.e_root.as_mut_slice()[e] = NONE;
+            self.e_pn.as_mut_slice()[e] = 0;
+        }
+        return true;
+    }
+
+    pub fn field_step(&mut self, x: &lw.In, e: usize, tok: u32, rk0: u32, rk1: u32) -> bool {
+        let r = x.fx.find(tok);
+        if r == NONE {
+            self.internal(tok, "field without a target");
+            return false;
+        }
+        let ri = r as usize;
+        let k = x.fx.kind.as_slice()[ri];
+        let index = x.fx.idx.as_slice()[ri];
+        let derefs = x.fx.derefs.as_slice()[ri] as u32;
+        if k == tc_facts.T_COLUMN { return self.column_step(x, e, tok, index, derefs, rk0, rk1); }
+        if k != tc_facts.T_FIELD && k != tc_facts.T_TUPLE {
+            self.internal(tok, "field without a target");
+            return false;
+        }
+        if !self.place_of(x, e) { return false; }
+        self.own_temp(x, e, rk0, rk1);
+        if !self.going() { return false; }
+        if !self.derefs(x, e, derefs) { return false; }
+        let pt = self.e_ty.as_slice()[e];
+        let tag = self.tab.tag_of(pt);
+        let mut ft = NONE;
+        if tag == types.TK_TUPLE {
+            let xs = self.tab.x(pt);
+            if (index as usize) < xs.len() { ft = xs[index as usize]; }
+        } else if tag == types.TK_RANGE {
+            ft = self.tab.a_of(pt);
+        } else if tag == types.TK_ADT {
+            if !self.adt_fields(x, pt) || !self.going() { return false; }
+            if self.fields_lo.len() >= 2 {
+                let lo = self.fields_lo.as_slice()[0];
+                let hi = self.fields_lo.as_slice()[1];
+                if index < hi - lo { ft = self.fields.as_slice()[(lo + index) as usize]; }
+            }
+        }
+        if ft == NONE {
+            self.internal(tok, "field type");
+            return false;
+        }
+        self.proj_field(x, e, index, ft);
+        return true;
+    }
+
+    // The row type of `Soa<T>` and the indices + types of its `(ptr, len, cap)` fields.
+    fn soa_parts(&mut self, x: &lw.In, t: u32) -> (bool, u32, u32, u32, u32, u32, u32, u32) {
+        if self.tab.tag_of(t) != types.TK_ADT { return (false, NONE, 0, NONE, 0, NONE, 0, NONE); }
+        let def = self.tab.a_of(t);
+        if def == NONE || def != x.kn.t_soa { return (false, NONE, 0, NONE, 0, NONE, 0, NONE); }
+        let xs = self.tab.x(t);
+        if xs.len() < 3 || xs[0] != types.GA_TYPE { return (false, NONE, 0, NONE, 0, NONE, 0, NONE); }
+        let row = xs[1];
+        if !self.adt_fields(x, t) || !self.going() || self.fields_lo.len() < 2 { return (false, NONE, 0, NONE, 0, NONE, 0, NONE); }
+        let lo = self.fields_lo.as_slice()[0];
+        let hi = self.fields_lo.as_slice()[1];
+        let mut idx = [0u32, 0, 0];
+        let mut tys = [NONE, NONE, NONE];
+        let names = ["ptr", "len", "cap"];
+        for k in 0..3usize {
+            let sym = modules.lookup(&x.nm.tab, mem.str_bytes(names[k]));
+            let fi = self.adt_field_by_sym(x, def, sym);
+            if fi == NONE || fi >= hi - lo { return (false, NONE, 0, NONE, 0, NONE, 0, NONE); }
+            idx[k] = fi;
+            tys[k] = self.fields.as_slice()[(lo + fi) as usize];
+        }
+        return (true, row, idx[0], tys[0], idx[1], tys[1], idx[2], tys[2]);
+    }
+
+    // Columns of SoA row type `row`: fields in declaration order into `out` (`is_struct` false for non-struct rows).
+    pub fn soa_columns(&mut self, x: &lw.In, row: u32, out: &mut vec.Vec<u32>) -> bool {
+        out.clear();
+        let is_struct = self.tab.tag_of(row) == types.TK_ADT && self.tab.a_of(row) != NONE && x.ds.kind.as_slice()[self.tab.a_of(row) as usize] == decls.DK_STRUCT;
+        if is_struct {
+            if self.adt_fields(x, row) && self.going() && self.fields_lo.len() >= 2 {
+                let lo = self.fields_lo.as_slice()[0] as usize;
+                let hi = self.fields_lo.as_slice()[1] as usize;
+                out.extend_from_slice(&self.fields.as_slice()[lo..hi]);
+            }
+            return true;
+        }
+        out.push(row);
+        return false;
+    }
+
+    // Sum of byte sizes of `cols[0..k]`.
+    pub fn soa_prefix(&mut self, x: &lw.In, cols: &[u32], k: usize) -> (bool, u64) {
+        let mut off: u64 = 0;
+        for i in 0..k {
+            let (ok, sz, _) = self.layout(x, cols[i]);
+            if !ok { return (false, 0); }
+            off = off +% sz;
+        }
+        return (true, off);
+    }
+
+    pub fn column_step(&mut self, x: &lw.In, e: usize, tok: u32, index: u32, derefs: u32, rk0: u32, rk1: u32) -> bool {
+        if !self.place_of(x, e) { return false; }
+        self.own_temp(x, e, rk0, rk1);
+        if !self.going() { return false; }
+        if !self.derefs(x, e, derefs) { return false; }
+        let pt = self.e_ty.as_slice()[e];
+        let (ok_p, row, ip, tp, il, tl, ic, tc) = self.soa_parts(x, pt);
+        if !ok_p {
+            if self.going() { self.internal(tok, "column of a non-Soa value"); }
+            return false;
+        }
+        let mut cols = vec.Vec::<u32>.new();
+        let _ = self.soa_columns(x, row, &mut cols);
+        if !self.going() { return false; }
+        if (index as usize) >= cols.len() {
+            self.internal(tok, "column index");
+            return false;
+        }
+        let ft = cols.as_slice()[index as usize];
+        let (ok_pre, off) = self.soa_prefix(x, cols.as_slice(), index as usize);
+        if !ok_pre {
+            self.internal(tok, "layout");
+            return false;
+        }
+        let idxs = [ip, il, ic];
+        let tys = [tp, tl, tc];
+        let mut vals = [lw.NO, lw.NO, lw.NO];
+        for j in 0..3usize {
+            self.dup_value(e);
+            let q = self.values() - 1;
+            self.proj_field(x, q, idxs[j], tys[j]);
+            let v = self.peek(x, q);
+            self.pop_value();
+            if v == lw.NO { return false; }
+            vals[j] = v;
+        }
+        let base = vals[0];
+        let n_op = vals[1];
+        let cap_op = vals[2];
+        let us = self.t_usize();
+        let k_op = self.int(off);
+        let boff = self.op2(irt.IR_T_MUL_DOT_WRAP, us, cap_op, k_op);
+        let at = self.op2(irt.IR_T_ADDR_DOT_ELEM, tp, base, boff);
+        let mut mutable = true;
+        if self.e_base.as_slice()[e] == lw.B_MEM {
+            let (inner, m, _) = self.pointee(self.e_bty.as_slice()[e]);
+            if inner != NONE { mutable = m; }
+        }
+        let ept = self.t_ptr(mutable, ft);
+        let ep = self.op1(irt.IR_T_KW_CAST, ept, at);
+        let st = self.tab.key(types.TK_SLICE, ft, 0);
+        let srt = self.t_ref(mutable, st);
+        let s = self.op2(irt.IR_T_SLICE_DOT_MAKE, srt, ep, n_op);
+        self.set_mem_place(e, s, srt, st);
+        return true;
+    }
+
+    pub fn start_index_step(&mut self, x: &lw.In, top: usize, cid: usize, tok: u32, ie: u32, rk0: u32, rk1: u32) -> bool {
+        let r = x.fx.find(tok);
+        if r == NONE {
+            self.internal(tok, "index without a target");
+            return false;
+        }
+        let ri = r as usize;
+        let k = x.fx.kind.as_slice()[ri];
+        let derefs = x.fx.derefs.as_slice()[ri] as u32;
+        let is_vec = k == tc_facts.T_VEC_INDEX || k == tc_facts.T_VEC_SLICE;
+        let is_slice = k == tc_facts.T_SLICE || k == tc_facts.T_VEC_SLICE;
+        if k != tc_facts.T_INDEX && k != tc_facts.T_SLICE && k != tc_facts.T_VEC_INDEX && k != tc_facts.T_VEC_SLICE {
+            self.internal(tok, "index without a target");
+            return false;
+        }
+        if ie == NONE {
+            self.internal(tok, if is_slice then "slice" else "index");
+            return false;
+        }
+        let e = self.f_vb.as_slice()[top] as usize;
+        if !self.place_of(x, e) { return false; }
+        self.own_temp(x, e, rk0, rk1);
+        if !self.going() { return false; }
+        if !self.derefs(x, e, derefs) { return false; }
+        if is_vec && !self.vec_place_elems(x, e, tok) { return false; }
+        let pt = self.e_ty.as_slice()[e];
+        let tag = self.tab.tag_of(pt);
+        let mut elem = NONE;
+        let mut has_len = false;
+        let mut len: u64 = 0;
+        if tag == types.TK_ARRAY {
+            elem = self.tab.a_of(pt);
+            let xs = self.tab.x(pt);
+            if xs.len() == 3 && xs[0] == types.GA_VALUE {
+                has_len = true;
+                len = ((xs[1] as u64) << 32) | (xs[2] as u64);
+            }
+        } else if tag == types.TK_SLICE {
+            elem = self.tab.a_of(pt);
+        } else {
+            self.internal(tok, if is_slice then "slicing a non-array" else "indexing a non-array");
+            return false;
+        }
+        self.s_chain.ch_step_tok.as_mut_slice()[cid] = tok;
+        self.s_chain.ch_elem.as_mut_slice()[cid] = elem;
+        self.s_chain.ch_has_len.as_mut_slice()[cid] = has_len;
+        self.s_chain.ch_len.as_mut_slice()[cid] = len;
+        let us = self.t_usize();
+        if !is_slice {
+            self.phase(top, PH_INDEX as u32);
+            self.push_expr(ie, us);
+            return true;
+        }
+        let rt = self.nty(x, ie);
+        if !self.going() { return false; }
+        let inclusive = self.tab.tag_of(rt) == types.TK_RANGE && self.tab.b_of(rt) != 0;
+        if consteval.kind(x.tree, ie as usize) != node_kinds.KIND_RANGE_EXPR {
+            self.internal(tok, "slice without a range");
+            return false;
+        }
+        let rks = x.tree.kids.row(ie as usize);
+        if rks.len() < 2 {
+            self.internal(tok, "slice range");
+            return false;
+        }
+        let l_node = (self.base + rks[0] as usize) as% u32;
+        let r_node = (self.base + rks[1] as usize) as% u32;
+        self.s_chain.ch_aux.as_mut_slice()[cid] = if inclusive then 1u32 else 0u32;
+        self.s_chain.ch_ie.as_mut_slice()[cid] = r_node;
+        self.phase(top, PH_SLICE_L as u32);
+        self.push_expr(l_node, us);
+        return true;
+    }
+
+    pub fn finish_index_step(&mut self, x: &lw.In, top: usize, cid: usize) -> bool {
+        let e = self.f_vb.as_slice()[top] as usize;
+        if self.values() <= e + 1 { return false; }
+        let i_op = self.operand_of(x, e + 1);
+        self.pop_value();
+        if i_op == lw.NO { return false; }
+        let tok = self.s_chain.ch_step_tok.as_slice()[cid];
+        let elem = self.s_chain.ch_elem.as_slice()[cid];
+        let has_len = self.s_chain.ch_has_len.as_slice()[cid];
+        let len = self.s_chain.ch_len.as_slice()[cid];
+        let (is_k, kh, kl) = self.kval(i_op);
+        if is_k && has_len && (kh != 0 || kl >= len) {
+            let empty = vec.Vec::<u64>.new();
+            let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_BOUNDS, NONE, empty.as_slice());
+            self.after_trap();
+        }
+        self.proj_elem(x, e, i_op, elem, tok);
+        return true;
+    }
+
+    pub fn finish_slice_l(&mut self, x: &lw.In, top: usize, cid: usize) {
+        let e = self.f_vb.as_slice()[top] as usize;
+        if !self.going() { return; }
+        if self.values() <= e + 1 {
+            self.finish_chain_never(top, cid);
+            return;
+        }
+        let a = self.operand_of(x, e + 1);
+        self.pop_value();
+        if a == lw.NO {
+            self.finish_chain_never(top, cid);
+            return;
+        }
+        self.s_chain.ch_a.as_mut_slice()[cid] = a;
+        let r_node = self.s_chain.ch_ie.as_slice()[cid];
+        let us = self.t_usize();
+        self.phase(top, PH_SLICE_R as u32);
+        self.push_expr(r_node, us);
+    }
+
+    pub fn finish_slice_r(&mut self, x: &lw.In, top: usize, cid: usize) -> bool {
+        let e = self.f_vb.as_slice()[top] as usize;
+        if self.values() <= e + 1 { return false; }
+        let b = self.operand_of(x, e + 1);
+        self.pop_value();
+        if b == lw.NO { return false; }
+        let a = self.s_chain.ch_a.as_slice()[cid];
+        let tok = self.s_chain.ch_step_tok.as_slice()[cid];
+        let elem = self.s_chain.ch_elem.as_slice()[cid];
+        let has_len = self.s_chain.ch_has_len.as_slice()[cid];
+        let len = self.s_chain.ch_len.as_slice()[cid];
+        let inclusive = self.s_chain.ch_aux.as_slice()[cid] != 0;
+        let (ka_ok, ka_hi, ka_lo) = self.kval(a);
+        let (kb_ok, kb_hi, kb_lo) = self.kval(b);
+        let mut ke_hi = kb_hi;
+        let mut ke_lo = kb_lo;
+        if kb_ok && inclusive {
+            let (nh, nl) = add1_i128(kb_hi, kb_lo);
+            ke_hi = nh;
+            ke_lo = nl;
+        }
+        let out = (kb_ok && has_len && cmp_i128(ke_hi, ke_lo, 0, len) > 0) || (ka_ok && kb_ok && cmp_i128(ka_hi, ka_lo, ke_hi, ke_lo) > 0) || (kb_ok && cmp_i128(ke_hi, ke_lo, 0, 0xffff_ffff_ffff_ffff) > 0);
+        if out {
+            let empty = vec.Vec::<u64>.new();
+            let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_BOUNDS, NONE, empty.as_slice());
+            self.after_trap();
+            let (bp, bt) = self.addr_t(x, e, NONE);
+            if bp == lw.NO { return false; }
+            let z = self.int(0);
+            self.sub_slice(e, bp, bt, elem, z, z);
+            return true;
+        }
+        let (bp, bt) = self.addr_t(x, e, NONE);
+        if bp == lw.NO { return false; }
+        let us = self.t_usize();
+        let n_op = if has_len then self.int(len) else self.op1(irt.IR_T_SLICE_DOT_LEN, us, bp);
+        let mut end_op = b;
+        if inclusive {
+            if !kb_ok || !has_len { self.trap_if(x, irt.IR_T_KW_GE, b, n_op, tok); }
+            if kb_ok {
+                end_op = self.int_wide(ke_hi, ke_lo);
+            } else {
+                let one = self.int(1);
+                end_op = self.trapping(x, tok, irt.IR_T_KW_ADD, us, &[b, one]);
+                if end_op == lw.NO { return false; }
+            }
+        } else {
+            if !kb_ok || !has_len { self.trap_if(x, irt.IR_T_KW_GT, b, n_op, tok); }
+        }
+        if !ka_ok || !kb_ok { self.trap_if(x, irt.IR_T_KW_GT, a, end_op, tok); }
+        let mut res_n = end_op;
+        if !(ka_ok && ka_hi == 0 && ka_lo == 0) {
+            if ka_ok && kb_ok {
+                let (dh, dl) = sub_i128(ke_hi, ke_lo, ka_hi, ka_lo);
+                res_n = self.int_wide(dh, dl);
+            } else if ka_ok {
+                res_n = self.trapping(x, tok, irt.IR_T_KW_SUB, us, &[end_op, a]);
+                if res_n == lw.NO { return false; }
+            } else {
+                res_n = self.op2(irt.IR_T_SUB_DOT_WRAP, us, end_op, a);
+            }
+        }
+        self.sub_slice(e, bp, bt, elem, a, res_n);
+        return true;
+    }
+
+    fn sub_slice(&mut self, e: usize, bp: u64, bt: u32, elem: u32, a: u64, n_op: u64) {
+        let (p_in, mutable, _) = self.pointee(bt);
+        let is_mut = p_in != NONE && mutable;
+        let st = self.tab.key(types.TK_SLICE, elem, 0);
+        let ept = self.ptr_like(bt, elem);
+        let ep = self.op2(irt.IR_T_ADDR_DOT_ELEM, ept, bp, a);
+        let srt = self.t_ref(is_mut, st);
+        let s = self.op2(irt.IR_T_SLICE_DOT_MAKE, srt, ep, n_op);
+        self.set_mem_place(e, s, srt, st);
+    }
+
+    fn trap_if(&mut self, x: &lw.In, op: u16, a: u64, b: u64, tok: u32) {
+        let bt = self.t_bool();
+        let c = self.op2(op, bt, a, b);
+        let trap = self.create_block();
+        let ok = self.create_block();
+        let empty = vec.Vec::<u64>.new();
+        self.cbr(c, trap, empty.as_slice(), ok, empty.as_slice());
+        self.switch_to(trap);
+        let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_BOUNDS, NONE, empty.as_slice());
+        self.unreachable();
+        self.switch_to(ok);
+    }
+
+    pub fn start_try_step(&mut self, x: &lw.In, top: usize, cid: usize, tok: u32) -> bool {
+        let e = self.f_vb.as_slice()[top] as usize;
+        let bt = self.ty_of(x, e);
+        let v = self.operand_of(x, e);
+        if v == lw.NO {
+            self.set_never(e);
+            return false;
+        }
+        if self.tab.tag_of(bt) != types.TK_ADT {
+            self.internal(tok, "`?` operand");
+            return false;
+        }
+        let def = self.tab.a_of(bt);
+        let is_opt = def == x.kn.t_option;
+        if !is_opt && def != x.kn.t_result {
+            self.internal(tok, "`?` operand");
+            return false;
+        }
+        let ok_idx = if is_opt then x.kn.opt_some else x.kn.res_ok;
+        let err_idx = if is_opt then x.kn.opt_none else x.kn.res_err;
+        let xs = self.tab.x(bt);
+        if xs.len() < 3 || xs[0] != types.GA_TYPE {
+            self.internal(tok, "`?` payload");
+            return false;
+        }
+        let payload = xs[1];
+        let mut et = NONE;
+        if !is_opt {
+            if xs.len() < 6 || xs[3] != types.GA_TYPE {
+                self.internal(tok, "`?` error type");
+                return false;
+            }
+            et = xs[4];
+        }
+        let err_ret = self.create_block();
+        let cont = self.create_block();
+        let u32t = self.t_u32();
+        let tag = self.op1(irt.IR_T_ENUM_DOT_TAG, u32t, v);
+        let okc = self.int(ok_idx as u64);
+        let bt2 = self.t_bool();
+        let c = self.op2(irt.IR_T_KW_EQ, bt2, tag, okc);
+        let empty = vec.Vec::<u64>.new();
+        self.cbr(c, cont, empty.as_slice(), err_ret, empty.as_slice());
+        let sv_lo = self.s_chain.snap_vals.len();
+        let ss_lo = self.s_chain.snap_st.len();
+        let _ = self.f.save_env(&mut self.s_chain.snap_vals, &mut self.s_chain.snap_st);
+        self.switch_to(err_ret);
+        let rt = self.f.ret;
+        let mut r_val = lw.NO;
+        if is_opt {
+            let i = self.int(x.kn.opt_none as u64);
+            r_val = self.opn(irt.IR_T_ENUM_DOT_MAKE, rt, &[i]);
+        } else {
+            let a = self.int(err_idx as u64);
+            let b = self.int(0);
+            let err_v = self.opn(irt.IR_T_ENUM_DOT_GET, et, &[v, a, b]);
+            let ri = if self.tab.tag_of(rt) == types.TK_ADT then x.kn.res_err else err_idx;
+            let i = self.int(ri as u64);
+            r_val = self.opn(irt.IR_T_ENUM_DOT_MAKE, rt, &[i, err_v]);
+        }
+        if !is_opt { self.errtrace_hook(x, x.kn.errtrace_push, tok); }
+        self.exit_drops(x, lw_fn_st.PT_TRY, tok, 0, 0, 0);
+        if !self.going() {
+            self.restore_try_env(sv_lo, ss_lo);
+            return false;
+        }
+        self.s_chain.ch_step_tok.as_mut_slice()[cid] = tok;
+        self.s_chain.ch_aux.as_mut_slice()[cid] = payload;
+        self.s_chain.ch_ok.as_mut_slice()[cid] = ok_idx;
+        self.s_chain.ch_cont.as_mut_slice()[cid] = cont;
+        self.s_chain.ch_v.as_mut_slice()[cid] = v;
+        self.s_chain.ch_sv_lo.as_mut_slice()[cid] = sv_lo as% u32;
+        self.s_chain.ch_ss_lo.as_mut_slice()[cid] = ss_lo as% u32;
+        if self.f.ensures_end != NONE && self.open() {
+            self.value(r_val, rt);
+            self.phase(top, PH_TRY_ENS as u32);
+            self.push_ensures(tok, true);
+            return true;
+        }
+        if self.open() { self.ret(r_val); }
+        let _ = self.finish_try_cont(cid, e);
+        return false;
+    }
+
+    fn restore_try_env(&mut self, sv_lo: usize, ss_lo: usize) {
+        let sv = &self.s_chain.snap_vals.as_slice()[sv_lo..self.s_chain.snap_vals.len()];
+        let ss = &self.s_chain.snap_st.as_slice()[ss_lo..self.s_chain.snap_st.len()];
+        self.f.restore_env(sv, ss);
+        self.s_chain.snap_vals.truncate(sv_lo);
+        self.s_chain.snap_st.truncate(ss_lo);
+    }
+
+    pub fn finish_try_ens(&mut self, x: &lw.In, top: usize, cid: usize) -> bool {
+        let e = self.f_vb.as_slice()[top] as usize;
+        if self.values() > e + 1 {
+            let r_val = self.operand_of(x, e + 1);
+            self.pop_value();
+            if self.open() && r_val != lw.NO { self.ret(r_val); }
+        }
+        return self.finish_try_cont(cid, e);
+    }
+
+    pub fn finish_try_cont(&mut self, cid: usize, e: usize) -> bool {
+        let sv_lo = self.s_chain.ch_sv_lo.as_slice()[cid] as usize;
+        let ss_lo = self.s_chain.ch_ss_lo.as_slice()[cid] as usize;
+        let cont = self.s_chain.ch_cont.as_slice()[cid];
+        let payload = self.s_chain.ch_aux.as_slice()[cid];
+        let ok_idx = self.s_chain.ch_ok.as_slice()[cid];
+        let v = self.s_chain.ch_v.as_slice()[cid];
+        self.restore_try_env(sv_lo, ss_lo);
+        self.switch_to(cont);
+        if self.is_unit(payload) {
+            self.e_kind.as_mut_slice()[e] = lw.E_UNIT;
+            self.e_op.as_mut_slice()[e] = lw.NO;
+            self.e_ty.as_mut_slice()[e] = NONE;
+            self.e_pn.as_mut_slice()[e] = 0;
+        } else {
+            let a = self.int(ok_idx as u64);
+            let b = self.int(0);
+            let res = self.opn(irt.IR_T_ENUM_DOT_GET, payload, &[v, a, b]);
+            self.set_value(e, res, payload);
+        }
+        return true;
     }
 }

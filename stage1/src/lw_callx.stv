@@ -1,23 +1,806 @@
 // The calls of lowering (`lw`): argument lists evaluated left to right against the callee's
 // param types, each operand held while a later one may leave by `?`; calls of fns, methods,
-// trait methods, and fn values; struct and variant literals. Not written yet: every fn here
-// answers `stub`.
+// trait methods, intrinsics, and fn values; struct and variant literals; `Vec` elements.
+import consteval;
+import decls;
+import generated.node_kinds;
 import lw;
+import lw_chain_st;
+import modules;
+import sigs;
+import tc_facts;
+import tc_rows;
+import ir.features;
+import ir.generated.intrinsic_table;
+import ir.generated.ir_text_terminals as irt;
 import ir.model;
+import ir.types;
+import prims.col;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+
+const CA_INST: u8 = lw_chain_st.CA_INST;
+const CA_INTR: u8 = lw_chain_st.CA_INTR;
+const CA_VARIANT: u8 = lw_chain_st.CA_VARIANT;
+const CA_TRAIT_OP: u8 = lw_chain_st.CA_TRAIT_OP;
+const CA_FN_VAL: u8 = lw_chain_st.CA_FN_VAL;
+const CA_STRUCT: u8 = lw_chain_st.CA_STRUCT;
+
+// Binary search for intrinsic name bytes in `intrinsic_table.INTR_NAME` (sorted ASCII order).
+fn find_intrinsic(name: &[u8]) -> u32 {
+    let mut lo: usize = 0;
+    let mut hi: usize = intrinsic_table.INTR_N;
+    let offs = intrinsic_table.INTR_NAME_OFF;
+    let buf = intrinsic_table.INTR_NAME;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let a = offs[mid] as usize;
+        let b = offs[mid + 1] as usize;
+        let entry = &buf[a..b];
+        if entry.eq(name) { return mid as% u32; }
+        let mut lt = false;
+        let n = if entry.len() < name.len() then entry.len() else name.len();
+        let mut decided = false;
+        for i in 0..n {
+            if entry[i] != name[i] {
+                lt = entry[i] < name[i];
+                decided = true;
+                break;
+            }
+        }
+        if !decided { lt = entry.len() < name.len(); }
+        if lt {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return NONE;
+}
+
+// IR instruction and trapping flag for operator trait position `pos` (`traits.OPS` 0..19).
+fn trait_op_info(pos: u32) -> (u16, bool) {
+    if pos == 0 { return (irt.IR_T_KW_ADD, true); }
+    if pos == 1 { return (irt.IR_T_ADD_DOT_WRAP, false); }
+    if pos == 2 { return (irt.IR_T_ADD_DOT_SAT, false); }
+    if pos == 3 { return (irt.IR_T_KW_SUB, true); }
+    if pos == 4 { return (irt.IR_T_SUB_DOT_WRAP, false); }
+    if pos == 5 { return (irt.IR_T_SUB_DOT_SAT, false); }
+    if pos == 6 { return (irt.IR_T_KW_MUL, true); }
+    if pos == 7 { return (irt.IR_T_MUL_DOT_WRAP, false); }
+    if pos == 8 { return (irt.IR_T_MUL_DOT_SAT, false); }
+    if pos == 9 { return (irt.IR_T_KW_DIV, true); }
+    if pos == 10 { return (irt.IR_T_KW_REM, true); }
+    if pos == 11 { return (irt.IR_T_KW_SHL, true); }
+    if pos == 12 { return (irt.IR_T_SHL_DOT_WRAP, false); }
+    if pos == 13 { return (irt.IR_T_KW_SHR, true); }
+    if pos == 14 { return (irt.IR_T_KW_AND, false); }
+    if pos == 15 { return (irt.IR_T_KW_OR, false); }
+    if pos == 16 { return (irt.IR_T_KW_XOR, false); }
+    if pos == 17 { return (irt.IR_T_KW_NEG, true); }
+    if pos == 18 { return (irt.IR_T_KW_NOT, false); }
+    return (0xffffu16, false);
+}
 
 impl lw.Lower {
     // The frames `F_ARGS` and `F_OPERAND`.
     pub fn args_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        self.stub(lw.U_CALLX, "args_frame");
+        let _ = m;
+        if op == lw.F_OPERAND {
+            self.run_operand(x, top);
+            return;
+        }
+        if op != lw.F_ARGS {
+            self.unsupported(lw.U_FORM, "args");
+            return;
+        }
+        self.run_args(x, top);
+    }
+
+    fn run_operand(&mut self, x: &lw.In, top: usize) {
+        let ph = self.f_ph.as_slice()[top];
+        let n = self.f_n.as_slice()[top];
+        let want = self.f_a.as_slice()[top];
+        if ph == 0 {
+            self.phase(top, 1);
+            self.push_expr(n, want);
+            return;
+        }
+        let e = self.f_vb.as_slice()[top] as usize;
+        if self.values() <= e || self.e_kind.as_slice()[e] == lw.E_NEVER {
+            if self.values() == e { self.never_value(); }
+            self.pop_frame();
+            return;
+        }
+        let ty = self.ty_of(x, e);
+        let v = self.operand_of(x, e);
+        if v == lw.NO {
+            self.set_never(e);
+            self.pop_frame();
+            return;
+        }
+        self.set_value(e, v, ty);
+        let rest_from = self.f_b.as_slice()[top];
+        let rest_to = self.f_c.as_slice()[top];
+        if rest_from != NONE && self.try_between(x, rest_from, rest_to) {
+            let (fk0, fk1) = self.value_key(x, n);
+            self.hold(x, v, ty, fk0, fk1);
+        } else if !self.going() {
+            // `try_between` refused on a stubbed owner pass
+            return;
+        }
+        self.pop_frame();
+    }
+
+    fn run_args(&mut self, x: &lw.In, top: usize) {
+        let ph = self.f_ph.as_slice()[top];
+        let n = self.f_n.as_slice()[top];
+        if ph == 0 {
+            self.f_c.as_mut_slice()[top] = self.f.holds.len() as% u32;
+            self.f_d.as_mut_slice()[top] = 0;
+            self.phase(top, 1);
+        } else if ph == 2 {
+            let vb = self.f_vb.as_slice()[top] as usize;
+            if !self.going() { return; }
+            if self.values() <= vb || self.e_kind.as_slice()[vb] == lw.E_NEVER {
+                if self.values() > vb { self.pop_values(self.values() - vb); }
+                let pushed = self.pushed_ops(top);
+                if pushed > 0 { self.drop_ops(pushed); }
+                let mark = self.f_c.as_slice()[top] as usize;
+                self.f.holds.truncate(mark);
+                self.never_value();
+                self.pop_args(top);
+                return;
+            }
+            let ov = self.e_op.as_slice()[vb];
+            let ot = self.e_ty.as_slice()[vb];
+            self.pop_values(self.values() - vb);
+            self.push_op(ov, ot);
+            let next_k = self.f_d.as_slice()[top] + 1;
+            self.f_d.as_mut_slice()[top] = next_k;
+            self.phase(top, 1);
+        }
+        let mark = self.f_c.as_slice()[top] as usize;
+        let k = self.f_d.as_slice()[top] as usize;
+        if n == NONE {
+            if self.f.holds.len() > mark {
+                self.release(x, mark);
+                if !self.going() { return; }
+            }
+            self.pop_args(top);
+            return;
+        }
+        let ks = x.tree.kids.row(n as usize);
+        if k >= ks.len() {
+            if self.f.holds.len() > mark {
+                self.release(x, mark);
+                if !self.going() { return; }
+            }
+            self.pop_args(top);
+            return;
+        }
+        let (alo, ahi) = self.args_range(top);
+        let want = if alo + k < ahi then self.arg_tys.as_slice()[alo + k] else NONE;
+        let arg_n = (self.base + ks[k] as usize) as% u32;
+        let mut r_from = NONE;
+        let mut r_to = NONE;
+        if k + 1 < ks.len() {
+            r_from = x.tree.tok.as_slice()[self.base + ks[k + 1] as usize];
+            r_to = x.tree.tok_end.as_slice()[self.base + ks[ks.len() - 1] as usize] - 1;
+        }
+        self.phase(top, 2);
+        self.push_operand(arg_n, want, r_from, r_to);
     }
 
     // The elements of the `std.vec.Vec<T>` behind reference place e as a slice reference
-    // and its type: the reference, then `ptr` and `len`, are read here, once; tok the
-    // site.
+    // and its type: the reference, then `ptr` and `len`, are read here, once; tok the site.
     pub fn vec_elems(&mut self, x: &lw.In, e: usize, tok: u32) -> (u64, u32) {
-        self.stub(lw.U_CALLX, "vec_elems");
-        return (lw.NO, NONE);
+        let v = self.ref_operand(x, e);
+        if v == lw.NO { return (lw.NO, NONE); }
+        let pt = self.e_ty.as_slice()[e];
+        self.deref(x, v, pt);
+        let vp = self.values() - 1;
+        let ok = self.vec_place_elems(x, vp, tok);
+        if !ok {
+            self.pop_value();
+            return (lw.NO, NONE);
+        }
+        let s = self.e_bop.as_slice()[vp];
+        let srt = self.e_bty.as_slice()[vp];
+        self.pop_value();
+        return (s, srt);
+    }
+
+    // Replaces place e (a `std.vec.Vec<T>` place) in place with a memory place `[T]` of its elements.
+    pub fn vec_place_elems(&mut self, x: &lw.In, e: usize, tok: u32) -> bool {
+        let vt = self.e_ty.as_slice()[e];
+        if self.tab.tag_of(vt) != types.TK_ADT || self.tab.a_of(vt) == NONE || self.tab.a_of(vt) != x.kn.t_vec {
+            self.internal(tok, "element of a non-Vec value");
+            return false;
+        }
+        let xs = self.tab.x(vt);
+        if xs.len() < 3 || xs[0] != types.GA_TYPE {
+            self.internal(tok, "element of a non-Vec value");
+            return false;
+        }
+        let elem = xs[1];
+        if !self.adt_fields(x, vt) || !self.going() || self.fields_lo.len() < 2 { return false; }
+        let lo = self.fields_lo.as_slice()[0];
+        let hi = self.fields_lo.as_slice()[1];
+        let ptr_sym = modules.lookup(&x.nm.tab, mem.str_bytes("ptr"));
+        let len_sym = modules.lookup(&x.nm.tab, mem.str_bytes("len"));
+        let ip = self.adt_field_by_sym(x, x.kn.t_vec, ptr_sym);
+        let il = self.adt_field_by_sym(x, x.kn.t_vec, len_sym);
+        if ip == NONE || il == NONE || ip >= hi - lo || il >= hi - lo {
+            self.internal(tok, "element of a non-Vec value");
+            return false;
+        }
+        let tp = self.fields.as_slice()[(lo + ip) as usize];
+        let tl = self.fields.as_slice()[(lo + il) as usize];
+        self.dup_value(e);
+        let qp = self.values() - 1;
+        self.proj_field(x, qp, ip, tp);
+        let pv = self.peek(x, qp);
+        self.pop_value();
+        if pv == lw.NO { return false; }
+        self.dup_value(e);
+        let ql = self.values() - 1;
+        self.proj_field(x, ql, il, tl);
+        let lv = self.peek(x, ql);
+        self.pop_value();
+        if lv == lw.NO { return false; }
+        let mut mutable = true;
+        if self.e_base.as_slice()[e] == lw.B_MEM {
+            let (inner, m, _) = self.pointee(self.e_bty.as_slice()[e]);
+            if inner != NONE { mutable = m; }
+        }
+        let ept = self.t_ptr(mutable, elem);
+        let ep = if ept == tp then pv else self.op1(irt.IR_T_KW_CAST, ept, pv);
+        let st = self.tab.key(types.TK_SLICE, elem, 0);
+        let srt = self.t_ref(mutable, st);
+        let s = self.op2(irt.IR_T_SLICE_DOT_MAKE, srt, ep, lv);
+        self.set_mem_place(e, s, srt, st);
+        return true;
+    }
+
+    fn alloc_call(&mut self, kind: u8, decl: u32, tok: u32, ty: u32, aux: u32, op: u64, has_recv: bool, glo: usize, gn: usize, flo: usize, f_n: usize) -> usize {
+        let id = self.s_chain.ca_kind.len();
+        self.s_chain.ca_kind.push(kind);
+        self.s_chain.ca_decl.push(decl);
+        self.s_chain.ca_tok.push(tok);
+        self.s_chain.ca_ty.push(ty);
+        self.s_chain.ca_aux.push(aux);
+        self.s_chain.ca_op.push(op);
+        self.s_chain.ca_has_recv.push(has_recv);
+        self.s_chain.ca_glo.push(glo as% u32);
+        self.s_chain.ca_gn.push(gn as% u32);
+        self.s_chain.ca_flo.push(flo as% u32);
+        self.s_chain.ca_fn.push(f_n as% u32);
+        return id;
+    }
+
+    fn pop_call(&mut self, id: usize) {
+        self.s_chain.ca_kind.truncate(id);
+        self.s_chain.ca_decl.truncate(id);
+        self.s_chain.ca_tok.truncate(id);
+        self.s_chain.ca_ty.truncate(id);
+        self.s_chain.ca_aux.truncate(id);
+        self.s_chain.ca_op.truncate(id);
+        self.s_chain.ca_has_recv.truncate(id);
+        self.s_chain.ca_glo.truncate(id);
+        self.s_chain.ca_gn.truncate(id);
+        self.s_chain.ca_flo.truncate(id);
+        self.s_chain.ca_fn.truncate(id);
+    }
+
+    // Finishes a pending call frame after its `F_ARGS` child returns.
+    pub fn call_frame(&mut self, x: &lw.In, top: usize) {
+        if !self.going() { return; }
+        let cid = self.f_a.as_slice()[top] as usize;
+        let kind = self.s_chain.ca_kind.as_slice()[cid];
+        let decl = self.s_chain.ca_decl.as_slice()[cid];
+        let tok = self.s_chain.ca_tok.as_slice()[cid];
+        let ty = self.s_chain.ca_ty.as_slice()[cid];
+        let aux = self.s_chain.ca_aux.as_slice()[cid];
+        let op = self.s_chain.ca_op.as_slice()[cid];
+        let has_recv = self.s_chain.ca_has_recv.as_slice()[cid];
+        let glo = self.s_chain.ca_glo.as_slice()[cid] as usize;
+        let gn = self.s_chain.ca_gn.as_slice()[cid] as usize;
+        let flo = self.s_chain.ca_flo.as_slice()[cid] as usize;
+        let f_n = self.s_chain.ca_fn.as_slice()[cid] as usize;
+        if !self.left(top, 0) {
+            self.s_chain.gargs.truncate(glo);
+            self.s_chain.fidxs.truncate(flo);
+            self.pop_call(cid);
+            self.pop_frame();
+            return;
+        }
+        let n_ops = self.pushed_ops(top);
+        let mut vs = vec.Vec::<u64>.new();
+        if has_recv { vs.push(op); }
+        self.ops_out(n_ops, &mut vs);
+        if kind == CA_INST {
+            let mut ga = vec.Vec::<u32>.new();
+            ga.extend_from_slice(&self.s_chain.gargs.as_slice()[glo..glo + gn]);
+            self.s_chain.gargs.truncate(glo);
+            self.call_inst(x, decl, ga.as_slice(), vs.as_slice(), tok);
+        } else if kind == CA_INTR {
+            self.finish_intrinsic(x, decl, aux, ty, tok, vs.as_slice());
+        } else if kind == CA_VARIANT {
+            let mut ops = vec.Vec::<u64>.new();
+            ops.push(self.int(aux as u64));
+            ops.extend_from_slice(vs.as_slice());
+            let r = self.opn(irt.IR_T_ENUM_DOT_MAKE, ty, ops.as_slice());
+            self.value(r, ty);
+            if decl == x.kn.t_result && aux == x.kn.res_err { self.errtrace_hook(x, x.kn.errtrace_restart, tok); }
+        } else if kind == CA_TRAIT_OP {
+            self.emit_trait_op(x, tok, aux, ty, vs.as_slice());
+        } else if kind == CA_FN_VAL {
+            if self.user && self.any_requires { self.user_site(x, tok); }
+            let s = self.site(x, tok);
+            let mut call = vec.Vec::<u64>.new();
+            call.push(op);
+            call.extend_from_slice(vs.as_slice());
+            self.set_site(s);
+            let rt = self.ret_of(ty);
+            let r = self.inst(irt.IR_T_CALL_DOT_IND, NONE, rt, call.as_slice());
+            self.set_site(NONE);
+            self.f.last_site = NONE;
+            self.call_result(x, r, ty);
+        } else if kind == CA_STRUCT {
+            let nf = decl as usize;
+            let mut reord = col.filled(nf, lw.NO);
+            let mut dup_err = false;
+            for k in 0..f_n {
+                let fi = self.s_chain.fidxs.as_slice()[flo + k] as usize;
+                if fi < nf && k < vs.len() {
+                    if reord.as_slice()[fi] != lw.NO { dup_err = true; }
+                    reord.as_mut_slice()[fi] = vs.as_slice()[k];
+                }
+            }
+            self.s_chain.fidxs.truncate(flo);
+            let mut ops = vec.Vec::<u64>.new();
+            if aux != NONE { ops.push(self.int(aux as u64)); }
+            let mut missing = dup_err;
+            for i in 0..nf {
+                let v = reord.as_slice()[i];
+                if v == lw.NO { missing = true; } else { ops.push(v); }
+            }
+            if missing {
+                self.internal(tok, "missing field");
+                self.never_value();
+            } else {
+                let ir_op = if aux != NONE then irt.IR_T_ENUM_DOT_MAKE else irt.IR_T_KW_MAKE;
+                let made = self.opn(ir_op, ty, ops.as_slice());
+                self.value(made, ty);
+            }
+        }
+        if !self.going() { return; }
+        self.pop_call(cid);
+        self.pop_frame();
+    }
+
+    pub fn emit_trait_op(&mut self, x: &lw.In, tok: u32, pos: u32, st: u32, vs: &[u64]) {
+        let (ir_op, trap) = trait_op_info(pos);
+        if ir_op == 0xffffu16 {
+            self.internal(tok, "op");
+            self.never_value();
+            return;
+        }
+        if vs.len() == 1 {
+            self.builtin_unop(x, tok, ir_op, vs[0], st);
+            return;
+        }
+        if trap {
+            let r = self.trapping(x, tok, ir_op, st, vs);
+            if r == lw.NO {
+                self.never_value();
+            } else {
+                self.value(r, st);
+            }
+            return;
+        }
+        let r = self.opn(ir_op, st, vs);
+        self.value(r, st);
+    }
+
+    pub fn finish_intrinsic(&mut self, x: &lw.In, decl: u32, intr_id: u32, ret: u32, tok: u32, vs: &[u64]) {
+        let _ = tok;
+        let name = x.nm.tab.text(x.ds.name.as_slice()[decl as usize] as usize);
+        if intr_id == intrinsic_table.INTR_CPU_BASELINE {
+            let bv = self.int(x.base);
+            self.value(bv, ret);
+            return;
+        }
+        if name.eq(mem.str_bytes("cpu_init")) && x.base != features.baseline(if x.x86 then 0u32 else 3u32) && x.kn.cpu_init != NONE {
+            let empty = vec.Vec::<u32>.new();
+            let _ = self.req_inst(x, x.kn.cpu_init, empty.as_slice());
+        }
+        let id = self.intrinsic(x, intr_id);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        let rt = self.ret_of(ret);
+        let r = self.inst(irt.IR_T_INTR, id, rt, vs);
+        if (name.eq(mem.str_bytes("thread_clone")) || name.eq(mem.str_bytes("thread_start_addr"))) && x.kn.thread_entry != NONE {
+            let empty = vec.Vec::<u32>.new();
+            let _ = self.req_inst(x, x.kn.thread_entry, empty.as_slice());
+        }
+        if name.eq(mem.str_bytes("copy_bytes")) && x.kn.copy_raw != NONE {
+            let empty = vec.Vec::<u32>.new();
+            let _ = self.req_inst(x, x.kn.copy_raw, empty.as_slice());
+        }
+        self.call_result(x, r, ret);
+    }
+
+    // Launches a call expression at token `paren` (`Args` row `args_node` or NONE).
+    pub fn start_call(&mut self, x: &lw.In, top: usize, cid: usize, _prim: u32, paren: u32, ctok: u32, args_node: u32) -> bool {
+        self.cur_tok = ctok;
+        let r = x.fx.find(paren);
+        if r == NONE {
+            let rb = x.fx.find(ctok);
+            if rb != NONE && x.fx.kind.as_slice()[rb as usize] == tc_facts.T_BUILTIN {
+                self.s_chain.ch_args.as_mut_slice()[cid] = args_node;
+                self.s_chain.ch_has_recv.as_mut_slice()[cid] = false;
+                self.s_chain.ch_step_tok.as_mut_slice()[cid] = ctok;
+                self.s_chain.ch_cur.as_mut_slice()[cid] = lw_chain_st.CUR_VAL;
+                self.enter_builtin(x, rb, ctok);
+                return self.frames() - 1 > top;
+            }
+            self.internal(ctok, "call without a target");
+            return false;
+        }
+        let ri = r as usize;
+        let kind = x.fx.kind.as_slice()[ri];
+        if kind == tc_facts.T_BIFN {
+            self.s_chain.ch_args.as_mut_slice()[cid] = args_node;
+            self.s_chain.ch_has_recv.as_mut_slice()[cid] = false;
+            self.s_chain.ch_step_tok.as_mut_slice()[cid] = paren;
+            self.s_chain.ch_cur.as_mut_slice()[cid] = lw_chain_st.CUR_VAL;
+            self.enter_builtin(x, r, paren);
+            return self.frames() - 1 > top;
+        }
+        if kind == tc_facts.T_OLD {
+            self.s_chain.ch_cur.as_mut_slice()[cid] = lw_chain_st.CUR_VAL;
+            self.old_value(x, paren);
+            return false;
+        }
+        if kind == tc_facts.T_FN {
+            let decl = x.fx.decl.as_slice()[ri];
+            if x.ds.flags.as_slice()[decl as usize] & decls.F_DISPATCH != 0 {
+                self.unsupported(lw.U_FACT, "dispatch");
+                return false;
+            }
+            if x.sg.sflags.as_slice()[decl as usize] & sigs.SF_ABI_INTRINSIC != 0 {
+                let name = x.nm.tab.text(x.ds.name.as_slice()[decl as usize] as usize);
+                let intr_id = find_intrinsic(name);
+                if intr_id == NONE {
+                    self.internal(ctok, "intrinsic");
+                    return false;
+                }
+                let ps = x.sg.params.row(decl as usize);
+                let ret = self.sub(x, x.sg.cx.ty.as_slice()[decl as usize]);
+                if !self.going() { return false; }
+                self.sig.clear();
+                for j in 0..ps.len() {
+                    let pt = self.sub(x, ps[j]);
+                    if !self.going() { return false; }
+                    self.sig.push(pt);
+                }
+                return self.launch_args_call(x, top, cid, CA_INTR, decl, ctok, ret, intr_id, lw.NO, false, 0, 0, args_node);
+            }
+            let (rk, callee) = self.resolve_row(x, r);
+            if !self.going() || rk != lw.RS_INST { return false; }
+            if x.sg.sflags.as_slice()[callee as usize] & sigs.SF_VARIADIC != 0 {
+                let nk = if args_node == NONE then 0usize else x.tree.kids.row(args_node as usize).len();
+                if nk != x.sg.params.row(callee as usize).len() {
+                    self.unsupported(lw.U_FACT, "variadic");
+                    return false;
+                }
+            }
+            let glo = self.s_chain.gargs.len();
+            self.s_chain.gargs.extend_from_slice(self.cargs.as_slice());
+            let gn = self.s_chain.gargs.len() - glo;
+            let mut ga = vec.Vec::<u32>.new();
+            ga.extend_from_slice(&self.s_chain.gargs.as_slice()[glo..glo + gn]);
+            let ret = self.inst_sig(x, callee, ga.as_slice());
+            if !self.going() || ret == NONE {
+                if self.going() { self.internal(ctok, "callee"); }
+                self.s_chain.gargs.truncate(glo);
+                return false;
+            }
+            return self.launch_args_call(x, top, cid, CA_INST, callee, ctok, ret, 0, lw.NO, false, glo, gn, args_node);
+        }
+        if kind == tc_facts.T_VARIANT {
+            let decl = x.fx.decl.as_slice()[ri];
+            let vidx = x.fx.idx.as_slice()[ri];
+            let adt = x.ds.parent.as_slice()[decl as usize];
+            let ty = self.made_type(x, paren, adt);
+            if !self.going() || ty == NONE {
+                if self.going() { self.internal(paren, "a variant constructor without the type of its value"); }
+                return false;
+            }
+            if !self.adt_fields(x, ty) || !self.going() { return false; }
+            if (vidx as usize + 1) >= self.fields_lo.len() {
+                self.internal(paren, "variant");
+                return false;
+            }
+            let vlo = self.fields_lo.as_slice()[vidx as usize] as usize;
+            let vhi = self.fields_lo.as_slice()[vidx as usize + 1] as usize;
+            self.sig.clear();
+            self.sig.extend_from_slice(&self.fields.as_slice()[vlo..vhi]);
+            return self.launch_args_call(x, top, cid, CA_VARIANT, adt, ctok, ty, vidx, lw.NO, false, 0, 0, args_node);
+        }
+        if kind == tc_facts.T_TRAIT {
+            let st = self.sub(x, x.fx.ty.as_slice()[ri]);
+            if !self.going() { return false; }
+            let (rk, m) = self.resolve_row(x, r);
+            if !self.going() { return false; }
+            if rk == lw.RS_INST {
+                let glo = self.s_chain.gargs.len();
+                self.s_chain.gargs.extend_from_slice(self.cargs.as_slice());
+                let gn = self.s_chain.gargs.len() - glo;
+                let mut ga = vec.Vec::<u32>.new();
+                ga.extend_from_slice(&self.s_chain.gargs.as_slice()[glo..glo + gn]);
+                let ret = self.inst_sig(x, m, ga.as_slice());
+                if !self.going() || ret == NONE {
+                    if self.going() { self.internal(ctok, "callee"); }
+                    self.s_chain.gargs.truncate(glo);
+                    return false;
+                }
+                return self.launch_args_call(x, top, cid, CA_INST, m, ctok, ret, 0, lw.NO, false, glo, gn, args_node);
+            }
+            if rk == lw.RS_BUILTIN_OP {
+                let nk = if args_node == NONE then 0usize else x.tree.kids.row(args_node as usize).len();
+                self.sig.clear();
+                self.sig.push(st);
+                if nk > 1 { self.sig.push(st); }
+                return self.launch_args_call(x, top, cid, CA_TRAIT_OP, NONE, ctok, st, m, lw.NO, false, 0, 0, args_node);
+            }
+            return false;
+        }
+        if kind == tc_facts.T_FN_VALUE {
+            if !self.ensure_val(x, top, cid, false) { return false; }
+            let vb = self.f_vb.as_slice()[top] as usize;
+            let ft = self.ty_of(x, vb);
+            let fv = self.operand_of(x, vb);
+            self.pop_values(self.values() - vb);
+            if fv == lw.NO { return false; }
+            if self.tab.tag_of(ft) != types.TK_FN {
+                self.internal(ctok, "call of a non-fn value");
+                return false;
+            }
+            let np = self.tab.a_of(ft) as usize;
+            let xs = self.tab.x(ft);
+            let ret = xs[np];
+            self.sig.clear();
+            self.sig.extend_from_slice(&xs[0..np]);
+            return self.launch_args_call(x, top, cid, CA_FN_VAL, NONE, ctok, ret, 0, fv, false, 0, 0, args_node);
+        }
+        self.unsupported(lw.U_VECTOR, "vector built-in");
+        return false;
+    }
+
+    fn launch_args_call(&mut self, _x: &lw.In, top: usize, cid: usize, kind: u8, decl: u32, tok: u32, ty: u32, aux: u32, op: u64, has_recv: bool, glo: usize, gn: usize, args_node: u32) -> bool {
+        let _ = top;
+        self.s_chain.ch_cur.as_mut_slice()[cid] = lw_chain_st.CUR_VAL;
+        let ca_id = self.alloc_call(kind, decl, tok, ty, aux, op, has_recv, glo, gn, 0, 0);
+        self.frame3(lw_chain_st.OP_CALL, NONE, ca_id as% u32, 0, 0);
+        self.push_args(args_node);
+        return true;
+    }
+
+    // Launches a method call at `seg` (`recv` is at `f_vb[top]`).
+    pub fn start_method_call(&mut self, x: &lw.In, top: usize, cid: usize, seg: u32, args_node: u32, rk0: u32, rk1: u32) -> bool {
+        self.cur_tok = seg;
+        let vb = self.f_vb.as_slice()[top] as usize;
+        let r = x.fx.find(seg);
+        if r == NONE {
+            self.internal(seg, "method call without a target");
+            return false;
+        }
+        let ri = r as usize;
+        let kind = x.fx.kind.as_slice()[ri];
+        if kind == tc_facts.T_BUILTIN {
+            self.s_chain.ch_args.as_mut_slice()[cid] = args_node;
+            self.s_chain.ch_has_recv.as_mut_slice()[cid] = true;
+            self.s_chain.ch_step_tok.as_mut_slice()[cid] = seg;
+            self.enter_builtin(x, r, seg);
+            return self.frames() - 1 > top;
+        }
+        if kind != tc_facts.T_METHOD {
+            self.internal(seg, "method call without a target");
+            return false;
+        }
+        let adj = x.fx.adj.as_slice()[ri];
+        let derefs = x.fx.derefs.as_slice()[ri] as u32;
+        let raw_val = x.fx.val.as_slice()[ri];
+        let (rk, m) = self.resolve_row(x, r);
+        if !self.going() { return false; }
+        if rk == lw.RS_INST {
+            let glo = self.s_chain.gargs.len();
+            self.s_chain.gargs.extend_from_slice(self.cargs.as_slice());
+            let gn = self.s_chain.gargs.len() - glo;
+            let mut ga = vec.Vec::<u32>.new();
+            ga.extend_from_slice(&self.s_chain.gargs.as_slice()[glo..glo + gn]);
+            let ret = self.inst_sig(x, m, ga.as_slice());
+            if !self.going() || ret == NONE {
+                if self.going() { self.internal(seg, "callee"); }
+                self.s_chain.gargs.truncate(glo);
+                return false;
+            }
+            let by_value = adj & tc_facts.A_AUTOREF == 0;
+            let p0 = if self.sig.len() > 0 then self.sig.as_slice()[0] else NONE;
+            let rv = self.receiver(x, vb, adj, derefs, p0, rk0, rk1);
+            self.pop_values(self.values() - vb);
+            if rv == lw.NO {
+                self.s_chain.gargs.truncate(glo);
+                self.never_value();
+                return false;
+            }
+            if args_node == NONE {
+                let mut ga = vec.Vec::<u32>.new();
+                ga.extend_from_slice(&self.s_chain.gargs.as_slice()[glo..glo + gn]);
+                self.s_chain.gargs.truncate(glo);
+                self.call_inst(x, m, ga.as_slice(), &[rv], seg);
+                return false;
+            }
+            let mark = self.f.holds.len();
+            let ks = x.tree.kids.row(args_node as usize);
+            if by_value && ks.len() > 0 && p0 != NONE {
+                let alo = x.tree.tok.as_slice()[self.base + ks[0] as usize];
+                let ahi = x.tree.tok_end.as_slice()[self.base + ks[ks.len() - 1] as usize] - 1;
+                if self.try_between(x, alo, ahi) {
+                    self.hold(x, rv, p0, rk0, rk1);
+                } else if !self.going() {
+                    self.s_chain.gargs.truncate(glo);
+                    return false;
+                }
+            }
+            // Remove receiver type from `self.sig`, leaving only explicit call argument types.
+            let mut rest_ps = vec.Vec::<u32>.new();
+            if self.sig.len() > 1 { rest_ps.extend_from_slice(&self.sig.as_slice()[1..self.sig.len()]); }
+            let ca_id = self.alloc_call(CA_INST, m, seg, ret, 0, rv, true, glo, gn, 0, 0);
+            self.frame3(lw_chain_st.OP_CALL, NONE, ca_id as% u32, 0, 0);
+            self.push_args_of(args_node, rest_ps.as_slice());
+            let args_top = self.frames() - 1;
+            self.f_c.as_mut_slice()[args_top] = mark as% u32;
+            self.f_d.as_mut_slice()[args_top] = 0;
+            self.phase(args_top, 1);
+            return true;
+        }
+        if rk == lw.RS_BUILTIN_OP {
+            let rv = self.receiver(x, vb, adj, derefs, NONE, rk0, rk1);
+            self.pop_values(self.values() - vb);
+            if rv == lw.NO {
+                self.never_value();
+                return false;
+            }
+            let ty = if raw_val != tc_rows.UNK && raw_val != NONE then self.sub(x, raw_val) else self.nty(x, self.f_n.as_slice()[top]);
+            if !self.going() { return false; }
+            if args_node == NONE {
+                let (ir_op, _) = trait_op_info(m);
+                self.builtin_unop(x, seg, ir_op, rv, ty);
+                return false;
+            }
+            self.sig.clear();
+            self.sig.push(ty);
+            let ca_id = self.alloc_call(CA_TRAIT_OP, NONE, seg, ty, m, rv, true, 0, 0, 0, 0);
+            self.frame3(lw_chain_st.OP_CALL, NONE, ca_id as% u32, 0, 0);
+            self.push_args(args_node);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn start_struct_lit(&mut self, x: &lw.In, _top: usize, _cid: usize, tok: u32, sl: u32) -> bool {
+        let r = x.fx.find(tok);
+        if r == NONE {
+            self.internal(tok, "struct literal without a target");
+            return false;
+        }
+        let ri = r as usize;
+        let kind = x.fx.kind.as_slice()[ri];
+        let decl = x.fx.decl.as_slice()[ri];
+        let mut adt = NONE;
+        let mut vidx = NONE;
+        let mut owner = NONE;
+        if kind == tc_facts.T_STRUCT {
+            adt = decl;
+            owner = decl;
+        } else if kind == tc_facts.T_VARIANT {
+            adt = x.ds.parent.as_slice()[decl as usize];
+            vidx = x.fx.idx.as_slice()[ri];
+            owner = decl;
+        } else {
+            self.internal(tok, "struct literal without a target");
+            return false;
+        }
+        let ty = self.made_type(x, tok, adt);
+        if !self.going() || ty == NONE {
+            if self.going() { self.internal(tok, "a struct literal without the type of its value"); }
+            return false;
+        }
+        if !self.adt_fields(x, ty) || !self.going() { return false; }
+        let vi = if vidx == NONE then 0usize else vidx as usize;
+        if vi + 1 >= self.fields_lo.len() {
+            self.internal(tok, "variant");
+            return false;
+        }
+        let vlo = self.fields_lo.as_slice()[vi] as usize;
+        let vhi = self.fields_lo.as_slice()[vi + 1] as usize;
+        let nf = vhi - vlo;
+        let nk = if sl == NONE then 0usize else x.tree.kids.row(sl as usize).len();
+        let flo = self.s_chain.fidxs.len();
+        self.sig.clear();
+        if sl != NONE {
+            let ks = x.tree.kids.row(sl as usize);
+            for k in 0..nk {
+                let e = self.base + ks[k] as usize;
+                let nt = x.tree.tok.as_slice()[e] - 2;
+                let sym = x.nm.tok_str.as_slice()[nt as usize];
+                let fi = self.adt_field_by_sym(x, owner, sym);
+                if fi == NONE || (fi as usize) >= nf {
+                    self.s_chain.fidxs.truncate(flo);
+                    self.internal(nt, "unknown field");
+                    return false;
+                }
+                self.s_chain.fidxs.push(fi);
+                self.sig.push(self.fields.as_slice()[vlo + fi as usize]);
+            }
+        }
+        if nk == 0 {
+            if nf > 0 {
+                self.internal(tok, "missing field");
+                return false;
+            }
+            if vidx != NONE {
+                let ti = self.int(vidx as u64);
+                let ev = self.opn(irt.IR_T_ENUM_DOT_MAKE, ty, &[ti]);
+                self.value(ev, ty);
+            } else {
+                let empty = vec.Vec::<u64>.new();
+                let sv = self.opn(irt.IR_T_KW_MAKE, ty, empty.as_slice());
+                self.value(sv, ty);
+            }
+            return false;
+        }
+        let ca_id = self.alloc_call(CA_STRUCT, nf as% u32, tok, ty, vidx, lw.NO, false, 0, 0, flo, nk);
+        self.frame3(lw_chain_st.OP_CALL, NONE, ca_id as% u32, 0, 0);
+        self.push_args(sl);
+        return true;
+    }
+
+    pub fn made_type(&mut self, x: &lw.In, tok: u32, adt: u32) -> u32 {
+        let r = x.fx.find(tok);
+        if r == NONE { return NONE; }
+        let ri = r as usize;
+        let k = x.fx.kind.as_slice()[ri];
+        if k != tc_facts.T_STRUCT && k != tc_facts.T_VARIANT { return NONE; }
+        let raw = x.fx.val.as_slice()[ri];
+        if raw == tc_rows.UNK || raw == NONE { return NONE; }
+        let ty = self.sub(x, raw);
+        if !self.going() || ty == NONE { return NONE; }
+        if self.tab.tag_of(ty) != types.TK_ADT || self.tab.a_of(ty) != adt { return NONE; }
+        return ty;
+    }
+
+    pub fn receiver(&mut self, x: &lw.In, e: usize, adj: u8, derefs: u32, want: u32, rk0: u32, rk1: u32) -> u64 {
+        if !self.place_of(x, e) { return lw.NO; }
+        if adj & tc_facts.A_AUTOREF != 0 {
+            self.own_temp(x, e, rk0, rk1);
+            if !self.going() { return lw.NO; }
+        }
+        if !self.derefs(x, e, derefs) { return lw.NO; }
+        if adj & tc_facts.A_AUTOREF != 0 {
+            let m = adj & tc_facts.A_MUT != 0;
+            let pty = self.e_ty.as_slice()[e];
+            let w = if want != NONE then want else self.t_ref(m, pty);
+            return self.addr(x, e, w);
+        }
+        return self.read(x, e);
     }
 }

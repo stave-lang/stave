@@ -1,19 +1,461 @@
 // The f-strings of lowering (`lw`): a `String` built from the literal's pieces and each
 // hole's `Display.fmt` (the method `lw_facts.resolve_row` names for the hole's type), in a
-// temporary of the statement. Not written yet: every fn here answers `stub`.
+// temporary of the statement.
+import consteval;
+import decls;
 import lw;
+import modules;
+import resolve;
+import tc_facts;
+import tc_rows;
+import ir.generated.ir_text_terminals as irt;
+import ir.model;
+import ir.types;
+import prims.search;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+
+fn is_hole_ident(b: u8) -> bool {
+    let lc = b | 32;
+    return b == 95 || (b >= 48 && b <= 57) || (lc >= 97 && lc <= 122);
+}
+
+fn hex_digit(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { return (b - 48) as u32; }
+    let lc = b | 32;
+    if lc >= 97 && lc <= 102 { return (lc - 87) as u32; }
+    return NONE;
+}
+
+fn append_utf8(out: &mut vec.Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp as% u8);
+        return;
+    }
+    let conts: u32 = if cp < 0x800 then 1 else if cp < 0x1_0000 then 2 else 3;
+    let lead: u32 = if conts == 1 then 0xc0 else if conts == 2 then 0xe0 else 0xf0;
+    out.push((lead | (cp >> (conts * 6))) as% u8);
+    let mut k = conts;
+    while k > 0 {
+        k = k - 1;
+        out.push((0x80 | ((cp >> (k * 6)) & 0x3f)) as% u8);
+    }
+}
+
+// Decodes a literal piece of an f-string (`Escape` grammar rule) into `out`.
+fn unescape_bytes(raw: &[u8], out: &mut vec.Vec<u8>) -> bool {
+    let mut i: usize = 0;
+    while i < raw.len() {
+        let c = raw[i];
+        if c != 92 {
+            out.push(c);
+            i = i + 1;
+            continue;
+        }
+        if i + 1 >= raw.len() { return false; }
+        let e = raw[i + 1];
+        i = i + 2;
+        if e == 110 {
+            out.push(10);
+        } else if e == 116 {
+            out.push(9);
+        } else if e == 114 {
+            out.push(13);
+        } else if e == 48 {
+            out.push(0);
+        } else if e == 92 || e == 39 || e == 34 || e == 123 || e == 125 {
+            out.push(e);
+        } else if e == 120 {
+            if i + 2 > raw.len() { return false; }
+            let hi = hex_digit(raw[i]);
+            let lo = hex_digit(raw[i + 1]);
+            if hi == NONE || lo == NONE || hi > 7 { return false; }
+            out.push((hi * 16 + lo) as% u8);
+            i = i + 2;
+        } else if e == 117 {
+            if i >= raw.len() || raw[i] != 123 { return false; }
+            let mut j = i + 1;
+            let mut cp: u32 = 0;
+            while j < raw.len() && raw[j] != 125 {
+                let d = hex_digit(raw[j]);
+                if d == NONE || cp > 0x10_ffff { return false; }
+                cp = cp * 16 + d;
+                j = j + 1;
+            }
+            if j >= raw.len() || j == i + 1 || j > i + 7 || cp > 0x10_ffff || (cp >= 0xd800 && cp <= 0xdfff) { return false; }
+            append_utf8(out, cp);
+            i = j + 1;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Scans an `FmtLit` token starting at `start` (`f"`): emits literal segments into `lit_bytes`
+// (offsets `[lit_lo[k]..lit_lo[k + 1]]`) when `decode` holds, and hole segment spans into
+// `seg_s` / `seg_e` (hole `h` uses `[hole_lo[h]..hole_lo[h + 1]]`), preserving part order via
+// `is_hole` and `part_idx`.
+pub fn scan_fmt(src: &[u8], start: usize, decode: bool, strict_esc: bool, lit_bytes: &mut vec.Vec<u8>, lit_lo: &mut vec.Vec<u32>, seg_s: &mut vec.Vec<u32>, seg_e: &mut vec.Vec<u32>, hole_lo: &mut vec.Vec<u32>, is_hole: &mut vec.Vec<bool>, part_idx: &mut vec.Vec<u32>) -> bool {
+    lit_bytes.clear();
+    lit_lo.clear();
+    seg_s.clear();
+    seg_e.clear();
+    hole_lo.clear();
+    is_hole.clear();
+    part_idx.clear();
+    lit_lo.push(0);
+    hole_lo.push(0);
+    if start + 2 > src.len() { return !strict_esc; }
+    let mut j = start + 2;
+    let mut raw_a = j;
+    while j < src.len() {
+        let b = src[j];
+        if b == 34 { break; }
+        if b == 92 {
+            if j + 1 >= src.len() { return !strict_esc; }
+            j = j + 2;
+            continue;
+        }
+        if b == 123 {
+            if j > raw_a && decode {
+                if !unescape_bytes(&src[raw_a..j], lit_bytes) { return false; }
+                is_hole.push(false);
+                part_idx.push((lit_lo.len() - 1) as% u32);
+                lit_lo.push(lit_bytes.len() as% u32);
+            }
+            let mut k = j + 1;
+            let n0 = seg_s.len();
+            let mut ok = false;
+            loop {
+                let s = k;
+                while k < src.len() && is_hole_ident(src[k]) { k = k + 1; }
+                if k == s { break; }
+                seg_s.push(s as% u32);
+                seg_e.push(k as% u32);
+                if k < src.len() && src[k] == 46 {
+                    k = k + 1;
+                } else if k < src.len() && src[k] == 125 {
+                    ok = true;
+                    k = k + 1;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if ok {
+                is_hole.push(true);
+                part_idx.push((hole_lo.len() - 1) as% u32);
+                hole_lo.push(seg_s.len() as% u32);
+                j = k;
+                raw_a = j;
+            } else {
+                seg_s.truncate(n0);
+                seg_e.truncate(n0);
+                if strict_esc { return false; }
+                j = if k > j + 1 then k else j + 1;
+                raw_a = j;
+            }
+            continue;
+        }
+        j = j + 1;
+    }
+    if j > raw_a && decode {
+        if !unescape_bytes(&src[raw_a..j], lit_bytes) { return false; }
+        is_hole.push(false);
+        part_idx.push((lit_lo.len() - 1) as% u32);
+        lit_lo.push(lit_bytes.len() as% u32);
+    }
+    return true;
+}
 
 impl lw.Lower {
     // The f-string at primary row n. Leaves 1 value.
     pub fn enter_fstring(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_FMT, "enter_fstring");
+        let tok = x.tree.tok.as_slice()[n as usize];
+        let f = modules.file_of(x.t, tok) as usize;
+        let src = x.set.file(f);
+        let start = x.t.start.as_slice()[tok as usize] as usize;
+        let mut lit_bytes = vec.Vec::<u8>.new();
+        let mut lit_lo = vec.Vec::<u32>.new();
+        let mut seg_s = vec.Vec::<u32>.new();
+        let mut seg_e = vec.Vec::<u32>.new();
+        let mut hole_lo = vec.Vec::<u32>.new();
+        let mut is_hole = vec.Vec::<bool>.new();
+        let mut part_idx = vec.Vec::<u32>.new();
+        if !scan_fmt(src, start, true, true, &mut lit_bytes, &mut lit_lo, &mut seg_s, &mut seg_e, &mut hole_lo, &mut is_hole, &mut part_idx) {
+            self.internal(tok, "malformed f-string");
+            return;
+        }
+        let snew = x.kn.string_new;
+        let spush = x.kn.string_push_str;
+        if snew == NONE || spush == NONE {
+            self.internal(tok, "std.string.String not found");
+            return;
+        }
+        let st = self.string_ty(x);
+        if !self.going() || st == NONE { return; }
+        let ts = self.new_slot(st);
+        let no_ga = vec.Vec::<u32>.new();
+        let no_op = vec.Vec::<u64>.new();
+        self.call_inst(x, snew, no_ga.as_slice(), no_op.as_slice(), tok);
+        if !self.going() { return; }
+        let sv = self.operand_of(x, self.values() - 1);
+        self.pop_value();
+        if sv == lw.NO {
+            self.never_value();
+            return;
+        }
+        let _ = self.inst(irt.IR_T_KW_STORE, NONE, NONE, &[ts, sv]);
+        let (mut d_at, d_hi) = x.fx.at(tok);
+        for p in 0..is_hole.len() {
+            let idx = part_idx.as_slice()[p] as usize;
+            if !is_hole.as_slice()[p] {
+                let a = lit_lo.as_slice()[idx] as usize;
+                let b = lit_lo.as_slice()[idx + 1] as usize;
+                if a == b { continue; }
+                let sid = self.string(x, &lit_bytes.as_slice()[a..b]);
+                let so = lw.opnd(model.O_STR, sid);
+                self.call_inst(x, spush, no_ga.as_slice(), &[ts, so], tok);
+                if !self.going() { return; }
+                let bad = self.e_kind.as_slice()[self.values() - 1] == lw.E_NEVER;
+                self.pop_value();
+                if bad {
+                    self.never_value();
+                    return;
+                }
+            } else {
+                while d_at < d_hi && x.fx.kind.as_slice()[d_at] != tc_facts.T_DISPLAY {
+                    d_at = d_at + 1;
+                }
+                let mut disp_row = NONE;
+                if d_at < d_hi {
+                    disp_row = d_at as% u32;
+                    d_at = d_at + 1;
+                }
+                let ha = hole_lo.as_slice()[idx] as usize;
+                let hb = hole_lo.as_slice()[idx + 1] as usize;
+                if !self.fmt_hole(x, n, tok, disp_row, src, &seg_s.as_slice()[ha..hb], &seg_e.as_slice()[ha..hb], ts, st) {
+                    if self.going() { self.never_value(); }
+                    return;
+                }
+            }
+        }
+        let mt = self.t_ref(true, st);
+        let (fk0, fk1) = self.value_key(x, n);
+        let l = self.new_temp(x, st, lw.H_SLOT, ts, lw.NO, false, fk0, fk1);
+        if !self.going() { return; }
+        self.place_value(lw.B_MEM, ts, mt, l, st);
     }
 
-    // The locals the f-string token tok (primary row n) formats in place, added to
-    // `self.root_list`.
+    pub fn fmt_hole(&mut self, x: &lw.In, n: u32, tok: u32, disp_row: u32, src: &[u8], ss: &[u32], se: &[u32], ts: u64, st: u32) -> bool {
+        if ss.len() == 0 { return false; }
+        let s0 = &src[ss[0] as usize..se[0] as usize];
+        let mut k: usize = 1;
+        let v0 = self.values();
+        if s0.eq(mem.str_bytes("self")) {
+            let u = self.use_at_off(x, n, ss[0]);
+            let l = if u != NONE then self.local_of(x, u) else self.chain_self_local(x);
+            if l == NONE {
+                self.internal(tok, "unresolved self in f-string");
+                return false;
+            }
+            self.local_place(x, l);
+        } else {
+            let u0 = self.use_at_off(x, n, ss[0]);
+            if u0 == NONE {
+                self.internal(tok, "unresolved f-string hole");
+                return false;
+            }
+            let mut u = u0;
+            while k < ss.len() {
+                if x.sg.cx.uses.tag.as_slice()[u as usize] == resolve.TAG_LOCAL { break; }
+                let d = x.sg.cx.uses.target.as_slice()[u as usize];
+                if x.ds.kind.as_slice()[d as usize] != decls.DK_MODULE { break; }
+                let u2 = self.use_at_off(x, n, ss[k]);
+                if u2 == NONE { break; }
+                u = u2;
+                k = k + 1;
+            }
+            let tag = x.sg.cx.uses.tag.as_slice()[u as usize];
+            if tag == resolve.TAG_LOCAL {
+                self.path_val(x, u, tok, n);
+            } else {
+                let d = x.sg.cx.uses.target.as_slice()[u as usize];
+                let dk = x.ds.kind.as_slice()[d as usize];
+                if dk == decls.DK_CONST {
+                    self.const_use(x, d, tok);
+                } else if dk == decls.DK_STATIC {
+                    self.static_place(x, d, tok);
+                } else {
+                    self.internal(tok, "f-string hole is not a value");
+                    return false;
+                }
+            }
+            if !self.going() || self.values() <= v0 { return false; }
+        }
+        let e = v0;
+        for p in k..ss.len() {
+            if !self.place_of(x, e) {
+                self.pop_values(self.values() - v0);
+                return false;
+            }
+            let mut cur_t = self.e_ty.as_slice()[e];
+            while self.tab.tag_of(cur_t) == types.TK_REF {
+                if !self.derefs(x, e, 1) {
+                    self.pop_values(self.values() - v0);
+                    return false;
+                }
+                cur_t = self.e_ty.as_slice()[e];
+            }
+            let (ok_f, fi, ft) = self.hole_field(x, cur_t, &src[ss[p] as usize..se[p] as usize]);
+            if !ok_f {
+                self.pop_values(self.values() - v0);
+                if self.going() { self.internal(tok, "f-string field"); }
+                return false;
+            }
+            self.proj_field(x, e, fi, ft);
+        }
+        if !self.place_of(x, e) {
+            self.pop_values(self.values() - v0);
+            return false;
+        }
+        let mut refs: u32 = 0;
+        let mut d = self.e_ty.as_slice()[e];
+        while self.tab.tag_of(d) == types.TK_REF {
+            d = self.tab.b_of(d);
+            refs = refs + 1;
+        }
+        let rd = self.t_ref(false, d);
+        let mut ptr = lw.NO;
+        if refs == 0 {
+            let base = self.e_base.as_slice()[e];
+            if base == lw.B_VAL || (base == lw.B_LOCAL && self.display_by_copy(x, d)) {
+                ptr = self.hole_copy(x, e, d, rd);
+            } else {
+                ptr = self.addr(x, e, rd);
+            }
+        } else {
+            let mut v = self.peek(x, e);
+            if v != lw.NO {
+                let mut t = self.e_ty.as_slice()[e];
+                for _ in 1..refs {
+                    let (inner, _, _) = self.pointee(t);
+                    if inner == NONE {
+                        v = lw.NO;
+                        break;
+                    }
+                    v = self.op1(irt.IR_T_KW_LOAD, inner, v);
+                    t = inner;
+                }
+                if v != lw.NO { ptr = self.convert_ptr(v, t, rd); }
+            }
+        }
+        self.pop_values(self.values() - v0);
+        if ptr == lw.NO { return false; }
+        if disp_row == NONE {
+            self.unsupported(lw.U_FACT, "target");
+            return false;
+        }
+        let (rk, m) = self.resolve_row(x, disp_row);
+        if !self.going() || rk != lw.RS_INST || m == NONE {
+            if self.going() { self.unsupported(lw.U_FACT, "impl"); }
+            return false;
+        }
+        let mut ga = vec.Vec::<u32>.new();
+        ga.extend_from_slice(self.cargs.as_slice());
+        ga.push(types.GA_TYPE);
+        ga.push(st);
+        ga.push(0);
+        self.call_inst(x, m, ga.as_slice(), &[ptr, ts], tok);
+        if !self.going() { return false; }
+        let never = self.e_kind.as_slice()[self.values() - 1] == lw.E_NEVER;
+        self.pop_value();
+        return !never;
+    }
+
+    fn hole_copy(&mut self, x: &lw.In, e: usize, d: u32, rd: u32) -> u64 {
+        let v = self.read(x, e);
+        if v == lw.NO { return lw.NO; }
+        let (s, mt) = self.spill(x, v, d);
+        return self.convert_ptr(s, mt, rd);
+    }
+
+    // Index and substituted type of struct field `name` on ADT type `t`.
+    fn hole_field(&mut self, x: &lw.In, t: u32, name: &[u8]) -> (bool, u32, u32) {
+        if t == NONE || t == types.ERR || t == tc_rows.UNK || (t as usize) >= self.tab.len() { return (false, 0, NONE); }
+        if self.tab.tag_of(t) != types.TK_ADT { return (false, 0, NONE); }
+        let def = self.tab.a_of(t);
+        let sym = modules.lookup(&x.nm.tab, name);
+        let fi = self.adt_field_by_sym(x, def, sym);
+        if fi == NONE { return (false, 0, NONE); }
+        if !self.adt_fields(x, t) || !self.going() || self.fields_lo.len() < 2 { return (false, 0, NONE); }
+        let lo = self.fields_lo.as_slice()[0];
+        let hi = self.fields_lo.as_slice()[1];
+        if fi >= hi - lo { return (false, 0, NONE); }
+        return (true, fi, self.fields.as_slice()[(lo + fi) as usize]);
+    }
+
+    // Whether `Display.fmt` on a copy of `t` behaves identically to `&value`: scalars or `Frozen`.
+    pub fn display_by_copy(&mut self, x: &lw.In, t: u32) -> bool {
+        if t == NONE || t == types.ERR || t == tc_rows.UNK || (t as usize) >= self.tab.len() { return false; }
+        let tag = self.tab.tag_of(t);
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { return true; }
+        let tr = self.tq.tr.lang.frozen;
+        if tr == NONE { return false; }
+        let empty = vec.Vec::<u32>.new();
+        let g = self.tq.tr.goal_env(&self.tab, 0, t, tr, empty.as_slice());
+        if !self.tq.tr.decided(g) {
+            self.tq.tr.expand(&mut self.tab, x.sg, &self.tq.sh, &mut self.tq.pa);
+            self.tq.tr.solve();
+        }
+        return self.tq.tr.is(g);
+    }
+
+    // Whether `{root.fields..}` takes the address of the local's own bytes in place.
+    pub fn hole_in_place(&mut self, x: &lw.In, root: u32, src: &[u8], ss: &[u32], se: &[u32]) -> bool {
+        let mut t = root;
+        for i in 0..ss.len() {
+            if t == NONE || t == types.ERR || t == tc_rows.UNK || (t as usize) >= self.tab.len() { return true; }
+            if self.tab.tag_of(t) == types.TK_REF { return false; }
+            let (ok, _, ft) = self.hole_field(x, t, &src[ss[i] as usize..se[i] as usize]);
+            if !ok { return true; }
+            t = ft;
+        }
+        if t == NONE || t == types.ERR || t == tc_rows.UNK || (t as usize) >= self.tab.len() { return true; }
+        return self.tab.tag_of(t) != types.TK_REF && !self.display_by_copy(x, t);
+    }
+
+    // The locals the f-string token tok (primary row n) formats in place, added to `self.root_list`.
     pub fn hole_roots(&mut self, x: &lw.In, n: u32, tok: u32) {
-        self.stub(lw.U_FMT, "hole_roots");
+        let f = modules.file_of(x.t, tok) as usize;
+        let src = x.set.file(f);
+        let start = x.t.start.as_slice()[tok as usize] as usize;
+        let mut lit_bytes = vec.Vec::<u8>.new();
+        let mut lit_lo = vec.Vec::<u32>.new();
+        let mut seg_s = vec.Vec::<u32>.new();
+        let mut seg_e = vec.Vec::<u32>.new();
+        let mut hole_lo = vec.Vec::<u32>.new();
+        let mut is_hole = vec.Vec::<bool>.new();
+        let mut part_idx = vec.Vec::<u32>.new();
+        let _ = scan_fmt(src, start, false, false, &mut lit_bytes, &mut lit_lo, &mut seg_s, &mut seg_e, &mut hole_lo, &mut is_hole, &mut part_idx);
+        for h in 0..hole_lo.len() - 1 {
+            let ha = hole_lo.as_slice()[h] as usize;
+            let hb = hole_lo.as_slice()[h + 1] as usize;
+            if ha >= hb { continue; }
+            let off = seg_s.as_slice()[ha];
+            let u = self.use_at_off(x, n, off);
+            let mut l = NONE;
+            if u != NONE {
+                l = self.local_of(x, u);
+            } else if src[off as usize..seg_e.as_slice()[ha] as usize].eq(mem.str_bytes("self")) {
+                l = self.chain_self_local(x);
+            }
+            if l == NONE { continue; }
+            let t = self.l_ty.as_slice()[l as usize];
+            if self.hole_in_place(x, t, src, &seg_s.as_slice()[ha + 1..hb], &seg_e.as_slice()[ha + 1..hb]) { self.root_list.push(l); }
+        }
     }
 }

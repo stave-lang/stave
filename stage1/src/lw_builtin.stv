@@ -1,15 +1,563 @@
 // The built-in methods and fns of lowering (`lw`): `len`, the scalar int methods, raw
 // pointer `read` / `write`, the type queries (`size_of`, `align_of`, `needs_drop`),
-// `select`, the slice hints, and the intrinsics a built-in package calls by name. Not
-// written yet: every fn here answers `stub`.
+// `select`, `fence_stream`, the `soa_*` helpers, the slice prefetch hints, and handing off
+// vector/mask built-ins to `lw_simd`.
+import consteval;
 import lw;
+import lw_chain_st;
+import modules;
+import tc_facts;
+import ir.generated.ir_text_terminals as irt;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+const BL_MUL_WIDE: u8 = lw_chain_st.BL_MUL_WIDE;
+const BL_MUL_HI: u8 = lw_chain_st.BL_MUL_HI;
+const BL_WRITE: u8 = lw_chain_st.BL_WRITE;
+const BL_WRITE_STREAM: u8 = lw_chain_st.BL_WRITE_STREAM;
+const BL_STORE_STREAM: u8 = lw_chain_st.BL_STORE_STREAM;
+const BL_SELECT: u8 = lw_chain_st.BL_SELECT;
+const BL_PREFETCH: u8 = lw_chain_st.BL_PREFETCH;
+const BL_SOA: u8 = lw_chain_st.BL_SOA;
+
+fn prefetch_op(name: &[u8]) -> u16 {
+    if name.eq(mem.str_bytes("prefetch_read_l1")) { return irt.IR_T_MEM_DOT_PREFETCH_READ_L1; }
+    if name.eq(mem.str_bytes("prefetch_read_l2")) { return irt.IR_T_MEM_DOT_PREFETCH_READ_L2; }
+    if name.eq(mem.str_bytes("prefetch_read_l3")) { return irt.IR_T_MEM_DOT_PREFETCH_READ_L3; }
+    if name.eq(mem.str_bytes("prefetch_read_nta")) { return irt.IR_T_MEM_DOT_PREFETCH_READ_NTA; }
+    if name.eq(mem.str_bytes("prefetch_write_l1")) { return irt.IR_T_MEM_DOT_PREFETCH_WRITE_L1; }
+    if name.eq(mem.str_bytes("prefetch_write_l2")) { return irt.IR_T_MEM_DOT_PREFETCH_WRITE_L2; }
+    if name.eq(mem.str_bytes("prefetch_write_l3")) { return irt.IR_T_MEM_DOT_PREFETCH_WRITE_L3; }
+    if name.eq(mem.str_bytes("prefetch_write_nta")) { return irt.IR_T_MEM_DOT_PREFETCH_WRITE_NTA; }
+    return 0xffffu16;
+}
+
 impl lw.Lower {
+    fn tok_bytes_of(&self, x: &lw.In, tok: u32) -> &[u8] from x {
+        if (tok as usize) < x.nm.tok_str.len() && x.nm.tok_str.as_slice()[tok as usize] != NONE { return x.nm.tab.text(x.nm.tok_str.as_slice()[tok as usize] as usize); }
+        return consteval.tok_text(x.t, x.set, x.cut, self.it, tok, false);
+    }
+
+    fn alloc_builtin(&mut self, kind: u8, tok: u32, ty: u32, op: u64, aux: u32, op2: u16) -> usize {
+        let id = self.s_chain.bl_kind.len();
+        self.s_chain.bl_kind.push(kind);
+        self.s_chain.bl_tok.push(tok);
+        self.s_chain.bl_ty.push(ty);
+        self.s_chain.bl_op.push(op);
+        self.s_chain.bl_aux.push(aux);
+        self.s_chain.bl_op2.push(op2);
+        return id;
+    }
+
+    fn pop_builtin(&mut self, id: usize) {
+        self.s_chain.bl_kind.truncate(id);
+        self.s_chain.bl_tok.truncate(id);
+        self.s_chain.bl_ty.truncate(id);
+        self.s_chain.bl_op.truncate(id);
+        self.s_chain.bl_aux.truncate(id);
+        self.s_chain.bl_op2.truncate(id);
+    }
+
+    // Resumes a pending built-in call after its argument list finishes.
+    pub fn builtin_frame(&mut self, x: &lw.In, top: usize) {
+        if !self.going() { return; }
+        let bid = self.f_a.as_slice()[top] as usize;
+        let kind = self.s_chain.bl_kind.as_slice()[bid];
+        let tok = self.s_chain.bl_tok.as_slice()[bid];
+        let ty = self.s_chain.bl_ty.as_slice()[bid];
+        let op0 = self.s_chain.bl_op.as_slice()[bid];
+        let aux = self.s_chain.bl_aux.as_slice()[bid];
+        let op2 = self.s_chain.bl_op2.as_slice()[bid];
+        if !self.left(top, 0) {
+            self.pop_builtin(bid);
+            self.pop_frame();
+            return;
+        }
+        let n_ops = self.pushed_ops(top);
+        let mut vs = vec.Vec::<u64>.new();
+        self.ops_out(n_ops, &mut vs);
+        if kind == BL_MUL_WIDE {
+            if vs.len() < 1 {
+                self.internal(tok, "mul_wide");
+                self.never_value();
+            } else {
+                let r = self.op2(irt.IR_T_MUL_DOT_WIDE, ty, op0, vs.as_slice()[0]);
+                self.value(r, ty);
+            }
+        } else if kind == BL_MUL_HI {
+            self.finish_mul_hi(x, tok, ty, op0, aux, vs.as_slice());
+        } else if kind == BL_WRITE || kind == BL_WRITE_STREAM {
+            if vs.len() < 1 {
+                self.internal(tok, "write");
+                self.never_value();
+            } else {
+                let ir_op = if kind == BL_WRITE then irt.IR_T_KW_STORE else irt.IR_T_MEM_DOT_STORE_STREAM;
+                let _ = self.inst(ir_op, NONE, NONE, &[op0, vs.as_slice()[0]]);
+                self.unit_value();
+            }
+        } else if kind == BL_STORE_STREAM {
+            if vs.len() < 2 {
+                self.internal(tok, "store_stream operands");
+                self.never_value();
+            } else {
+                let us = self.t_usize();
+                let s = vs.as_slice()[0];
+                let i = vs.as_slice()[1];
+                let len = self.op1(irt.IR_T_SLICE_DOT_LEN, us, s);
+                let _ = self.trapping(x, tok, irt.IR_T_CHECK_DOT_BOUNDS, NONE, &[i, len]);
+                let ep = self.t_ref(true, ty);
+                let a = self.op2(irt.IR_T_ADDR_DOT_ELEM, ep, s, i);
+                let _ = self.inst(irt.IR_T_MEM_DOT_STORE_STREAM, NONE, NONE, &[a, op0]);
+                self.unit_value();
+            }
+        } else if kind == BL_SELECT {
+            self.finish_select(x, tok, ty, op0, vs.as_slice());
+        } else if kind == BL_PREFETCH {
+            if vs.len() < 1 {
+                self.internal(tok, "prefetch");
+                self.never_value();
+            } else {
+                self.emit_prefetch(op2, op0, ty, vs.as_slice()[0]);
+                self.unit_value();
+            }
+        } else if kind == BL_SOA {
+            self.finish_soa_row(x, tok, ty, aux != 0, vs.as_slice());
+        }
+        if !self.going() { return; }
+        self.pop_builtin(bid);
+        self.pop_frame();
+    }
+
+    pub fn finish_mul_hi(&mut self, x: &lw.In, tok: u32, t: u32, a: u64, aux: u32, vs: &[u64]) {
+        if vs.len() < 1 {
+            self.internal(tok, "mul_hi");
+            self.never_value();
+            return;
+        }
+        let b = vs[0];
+        let signed = (aux & 0x100) != 0;
+        let bits = aux & 0xff;
+        if bits >= 32 {
+            self.tab.begin();
+            self.tab.push(t);
+            self.tab.push(t);
+            let tt = self.tab.intern(types.TK_TUPLE, 0, 0);
+            let w = self.op2(irt.IR_T_MUL_DOT_WIDE, tt, a, b);
+            let z = self.int(0);
+            let hi = self.op2(irt.IR_T_KW_GET, t, w, z);
+            self.value(hi, t);
+            return;
+        }
+        let wt = self.t_int(signed, types.W_32);
+        let wa = self.op1(irt.IR_T_KW_CAST, wt, a);
+        let wb = self.op1(irt.IR_T_KW_CAST, wt, b);
+        let prod = self.op2(irt.IR_T_MUL_DOT_WRAP, wt, wa, wb);
+        let k = self.int(bits as u64);
+        let hi = self.trapping(x, tok, irt.IR_T_KW_SHR, wt, &[prod, k]);
+        if hi == lw.NO {
+            self.never_value();
+            return;
+        }
+        let r = self.op1(irt.IR_T_CAST_DOT_WRAP, t, hi);
+        self.value(r, t);
+    }
+
+    pub fn finish_select(&mut self, x: &lw.In, tok: u32, rt: u32, c: u64, vs: &[u64]) {
+        if vs.len() < 2 {
+            self.internal(tok, "select operands");
+            self.never_value();
+            return;
+        }
+        if self.is_unit(rt) {
+            self.unit_value();
+            return;
+        }
+        let a = vs[0];
+        let b = vs[1];
+        let r = self.opn(irt.IR_T_KW_SELECT, rt, &[c, a, b]);
+        let d = self.needs_drop(x, rt);
+        if !self.going() { return; }
+        if d {
+            // Evaluate the unselected branch into a statement temporary without branching.
+            let u = self.opn(irt.IR_T_KW_SELECT, rt, &[c, b, a]);
+            let _ = self.slot_temp_at(x, u, rt, tok, tok);
+        } else {
+            self.no_temp(x, tok, tok);
+        }
+        self.value(r, rt);
+    }
+
+    pub fn finish_soa_row(&mut self, x: &lw.In, tok: u32, row: u32, write: bool, vs: &[u64]) {
+        if vs.len() < (if write then 4usize else 3usize) {
+            self.internal(tok, "soa_row");
+            self.never_value();
+            return;
+        }
+        let mut cols = vec.Vec::<u32>.new();
+        let is_struct = self.soa_columns(x, row, &mut cols);
+        if !self.going() { return; }
+        let us = self.t_usize();
+        let u8t = self.t_int(false, types.W_8);
+        let bpt = self.t_ptr(write, u8t);
+        let base = vs[0];
+        let cap = vs[1];
+        let idx = vs[2];
+        let mut loaded = vec.Vec::<u64>.new();
+        for k in 0..cols.len() {
+            let ft = cols.as_slice()[k];
+            let (ok_pre, pre) = self.soa_prefix(x, cols.as_slice(), k);
+            let (ok_lay, size, _) = self.layout(x, ft);
+            if !ok_pre || !ok_lay {
+                self.internal(tok, "layout");
+                self.never_value();
+                return;
+            }
+            let kp = self.int(pre);
+            let ks = self.int(size);
+            let col = self.op2(irt.IR_T_MUL_DOT_WRAP, us, cap, kp);
+            let el = self.op2(irt.IR_T_MUL_DOT_WRAP, us, idx, ks);
+            let off = self.op2(irt.IR_T_ADD_DOT_WRAP, us, col, el);
+            let at = self.op2(irt.IR_T_ADDR_DOT_ELEM, bpt, base, off);
+            let fpt = self.t_ptr(write, ft);
+            let fp = self.op1(irt.IR_T_KW_CAST, fpt, at);
+            if write {
+                let mut v = vs[3];
+                if is_struct {
+                    let ki = self.int(k as u64);
+                    v = self.op2(irt.IR_T_KW_GET, ft, vs[3], ki);
+                }
+                let _ = self.inst(irt.IR_T_KW_STORE, NONE, NONE, &[fp, v]);
+            } else {
+                loaded.push(self.op1(irt.IR_T_KW_LOAD, ft, fp));
+            }
+        }
+        if write {
+            self.unit_value();
+        } else if is_struct {
+            let made = self.opn(irt.IR_T_KW_MAKE, row, loaded.as_slice());
+            self.value(made, row);
+        } else if loaded.len() > 0 {
+            self.value(loaded.as_slice()[0], row);
+        } else {
+            self.internal(tok, "soa_read");
+            self.never_value();
+        }
+    }
+
+    pub fn emit_prefetch(&mut self, pf_op: u16, ptr: u64, pointee: u32, idx: u64) {
+        let ptag = self.tab.tag_of(pointee);
+        let mut a = ptr;
+        if ptag == types.TK_SLICE {
+            let inner = self.tab.a_of(pointee);
+            let ep = self.t_ptr(false, inner);
+            a = self.op1(irt.IR_T_SLICE_DOT_PTR, ep, ptr);
+        } else if ptag == types.TK_STR {
+            let u8t = self.t_int(false, types.W_8);
+            let ep = self.t_ptr(false, u8t);
+            a = self.op1(irt.IR_T_SLICE_DOT_PTR, ep, ptr);
+        }
+        let _ = self.inst(pf_op, NONE, NONE, &[a, idx]);
+    }
+
+    // Reads active `args_node` and `has_recv` when called from a chain step at `tok`.
+    fn chain_builtin_ctx(&self, tok: u32) -> (u32, bool) {
+        let n = self.s_chain.ch_cur.len();
+        if n > 0 && self.s_chain.ch_step_tok.as_slice()[n - 1] == tok { return (self.s_chain.ch_args.as_slice()[n - 1], self.s_chain.ch_has_recv.as_slice()[n - 1]); }
+        return (NONE, false);
+    }
+
     // The built-in of target row r (kind `T_BUILTIN` or `T_BIFN`), at token tok, in the
     // chain being lowered.
     pub fn enter_builtin(&mut self, x: &lw.In, r: u32, tok: u32) {
-        self.stub(lw.U_BUILTIN, "enter_builtin");
+        let ri = r as usize;
+        if ri >= x.fx.rows() {
+            self.internal(tok, "builtin without a target");
+            return;
+        }
+        let kind = x.fx.kind.as_slice()[ri];
+        let (args_node, has_recv) = self.chain_builtin_ctx(tok);
+        if kind == tc_facts.T_BIFN {
+            let decl = x.fx.decl.as_slice()[ri];
+            let name = x.nm.tab.text(decl as usize);
+            if name.eq(mem.str_bytes("fence_stream")) {
+                let empty = vec.Vec::<u64>.new();
+                let _ = self.inst(irt.IR_T_MEM_DOT_FENCE_STREAM, NONE, NONE, empty.as_slice());
+                self.unit_value();
+                return;
+            }
+            let t = self.sub(x, x.fx.ty.as_slice()[ri]);
+            if !self.going() { return; }
+            if name.eq(mem.str_bytes("needs_drop")) {
+                let d = self.needs_drop(x, t);
+                if !self.going() { return; }
+                let bv = self.int(if d then 1u64 else 0u64);
+                let bt = self.t_bool();
+                self.value(bv, bt);
+                return;
+            }
+            if name.eq(mem.str_bytes("size_of")) || name.eq(mem.str_bytes("align_of")) {
+                let (ok, sz, al) = self.layout(x, t);
+                if !ok {
+                    self.internal(tok, "layout");
+                    return;
+                }
+                let iv = self.int(if name.eq(mem.str_bytes("align_of")) then al else sz);
+                let ust = self.t_usize();
+                self.value(iv, ust);
+                return;
+            }
+            if name.eq(mem.str_bytes("soa_row_size")) {
+                let mut cols = vec.Vec::<u32>.new();
+                let _ = self.soa_columns(x, t, &mut cols);
+                if !self.going() { return; }
+                let (ok, total) = self.soa_prefix(x, cols.as_slice(), cols.len());
+                if !ok {
+                    self.internal(tok, "layout");
+                    return;
+                }
+                let iv = self.int(total);
+                let ust = self.t_usize();
+                self.value(iv, ust);
+                return;
+            }
+            if name.eq(mem.str_bytes("soa_read")) || name.eq(mem.str_bytes("soa_write")) {
+                let write = name.eq(mem.str_bytes("soa_write"));
+                let mut cols = vec.Vec::<u32>.new();
+                let _ = self.soa_columns(x, t, &mut cols);
+                if !self.going() { return; }
+                let (ok, _) = self.soa_prefix(x, cols.as_slice(), cols.len());
+                if !ok {
+                    self.internal(tok, "layout");
+                    return;
+                }
+                let us = self.t_usize();
+                let u8t = self.t_int(false, types.W_8);
+                let bpt = self.t_ptr(write, u8t);
+                self.sig.clear();
+                self.sig.push(bpt);
+                self.sig.push(us);
+                self.sig.push(us);
+                if write { self.sig.push(t); }
+                let bid = self.alloc_builtin(BL_SOA, tok, t, lw.NO, if write then 1u32 else 0u32, 0);
+                self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+                self.push_args(args_node);
+                return;
+            }
+            self.internal(tok, "unknown built-in fn");
+            return;
+        }
+        if kind != tc_facts.T_BUILTIN {
+            self.internal(tok, "builtin without a target");
+            return;
+        }
+        let rt = self.sub(x, x.fx.val.as_slice()[ri]);
+        if !self.going() { return; }
+        if !has_recv {
+            let ty = self.sub(x, x.fx.ty.as_slice()[ri]);
+            if !self.going() { return; }
+            self.push_vec_assoc(tok, rt, args_node, ty);
+            return;
+        }
+        let e = self.values() - 1;
+        if !self.place_of(x, e) { return; }
+        let derefs = x.fx.derefs.as_slice()[ri] as u32;
+        if !self.derefs(x, e, derefs) { return; }
+        let pty = self.e_ty.as_slice()[e];
+        if self.is_simd(pty) {
+            self.push_vec(tok, rt, args_node);
+            return;
+        }
+        let name = self.tok_bytes_of(x, tok);
+        if name.eq(mem.str_bytes("align_to")) {
+            if self.e_base.as_slice()[e] == lw.B_MEM && self.e_pn.as_slice()[e] == 0 {
+                let v = self.e_bop.as_slice()[e];
+                let st = self.t_ref(false, pty);
+                self.pop_value();
+                self.align_to(x, rt, v, st, tok);
+            } else {
+                self.internal(tok, "align_to of an unsized place");
+            }
+            return;
+        }
+        if name.eq(mem.str_bytes("len")) {
+            let us = self.t_usize();
+            let tag = self.tab.tag_of(pty);
+            if tag == types.TK_ARRAY {
+                let xs = self.tab.x(pty);
+                let len = if xs.len() == 3 && xs[0] == types.GA_VALUE then ((xs[1] as u64) << 32) | (xs[2] as u64) else 0u64;
+                self.pop_value();
+                let iv = self.int(len);
+                self.value(iv, us);
+                return;
+            }
+            if (tag == types.TK_SLICE || tag == types.TK_STR) && self.e_base.as_slice()[e] == lw.B_MEM && self.e_pn.as_slice()[e] == 0 {
+                let v = self.e_bop.as_slice()[e];
+                self.pop_value();
+                let r = self.op1(irt.IR_T_SLICE_DOT_LEN, us, v);
+                self.value(r, us);
+                return;
+            }
+            self.internal(tok, "len");
+            return;
+        }
+        if name.eq(mem.str_bytes("mul_wide")) {
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return;
+            }
+            self.tab.begin();
+            self.tab.push(pty);
+            self.tab.push(pty);
+            let tt = self.tab.intern(types.TK_TUPLE, 0, 0);
+            self.sig.clear();
+            self.sig.push(pty);
+            let bid = self.alloc_builtin(BL_MUL_WIDE, tok, tt, a, 0, 0);
+            self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+            self.push_args(args_node);
+            return;
+        }
+        if name.eq(mem.str_bytes("mul_hi")) {
+            if self.tab.tag_of(pty) != types.TK_INT {
+                self.internal(tok, "mul_hi");
+                return;
+            }
+            let signed = self.tab.is_signed(pty);
+            let bits = self.tab.int_bits(pty);
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return;
+            }
+            self.sig.clear();
+            self.sig.push(pty);
+            let aux = (if signed then 0x100u32 else 0u32) | bits;
+            let bid = self.alloc_builtin(BL_MUL_HI, tok, pty, a, aux, 0);
+            self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+            self.push_args(args_node);
+            return;
+        }
+        if name.eq(mem.str_bytes("popcount")) || name.eq(mem.str_bytes("clz")) || name.eq(mem.str_bytes("ctz")) {
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return;
+            }
+            let o = if name.eq(mem.str_bytes("popcount")) then irt.IR_T_KW_POPCOUNT else if name.eq(mem.str_bytes("clz")) then irt.IR_T_KW_CLZ else irt.IR_T_KW_CTZ;
+            let r = self.op1(o, pty, a);
+            self.value(r, pty);
+            return;
+        }
+        if name.eq(mem.str_bytes("read")) {
+            let (inner, _, _) = self.pointee(pty);
+            if inner == NONE {
+                self.internal(tok, "read");
+                return;
+            }
+            let v = self.read(x, e);
+            self.pop_value();
+            if v == lw.NO {
+                self.never_value();
+                return;
+            }
+            if self.is_unit(inner) {
+                self.unit_value();
+                return;
+            }
+            let r = self.op1(irt.IR_T_KW_LOAD, inner, v);
+            self.value(r, rt);
+            return;
+        }
+        if name.eq(mem.str_bytes("write")) || name.eq(mem.str_bytes("write_stream")) {
+            let (inner, _, _) = self.pointee(pty);
+            let v = self.read(x, e);
+            self.pop_value();
+            if v == lw.NO {
+                self.never_value();
+                return;
+            }
+            self.sig.clear();
+            self.sig.push(inner);
+            let bk = if name.eq(mem.str_bytes("write")) then BL_WRITE else BL_WRITE_STREAM;
+            let bid = self.alloc_builtin(bk, tok, NONE, v, 0, 0);
+            self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+            self.push_args(args_node);
+            return;
+        }
+        if name.eq(mem.str_bytes("store_stream")) {
+            let st = self.tab.key(types.TK_SLICE, pty, 0);
+            let rs = self.t_ref(true, st);
+            let us = self.t_usize();
+            let xv = self.read(x, e);
+            self.pop_value();
+            if xv == lw.NO {
+                self.never_value();
+                return;
+            }
+            self.sig.clear();
+            self.sig.push(rs);
+            self.sig.push(us);
+            let bid = self.alloc_builtin(BL_STORE_STREAM, tok, pty, xv, 0, 0);
+            self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+            self.push_args(args_node);
+            return;
+        }
+        if name.eq(mem.str_bytes("select")) {
+            if self.tab.tag_of(pty) != types.TK_BOOL {
+                self.pop_value();
+                self.unsupported(lw.U_VECTOR, "mask select");
+                return;
+            }
+            let c = self.read(x, e);
+            self.pop_value();
+            if c == lw.NO {
+                self.never_value();
+                return;
+            }
+            self.sig.clear();
+            self.sig.push(rt);
+            self.sig.push(rt);
+            let bid = self.alloc_builtin(BL_SELECT, tok, rt, c, 0, 0);
+            self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+            self.push_args(args_node);
+            return;
+        }
+        let pf = prefetch_op(name);
+        if pf != 0xffffu16 {
+            let tag = self.tab.tag_of(pty);
+            if tag == types.TK_PTR {
+                let inner = self.tab.b_of(pty);
+                let v = self.read(x, e);
+                self.pop_value();
+                if v == lw.NO {
+                    self.never_value();
+                    return;
+                }
+                let z = self.int(0);
+                self.emit_prefetch(pf, v, inner, z);
+                self.unit_value();
+                return;
+            }
+            if tag == types.TK_SLICE && self.e_base.as_slice()[e] == lw.B_MEM && self.e_pn.as_slice()[e] == 0 {
+                let v = self.e_bop.as_slice()[e];
+                self.pop_value();
+                let ust = self.t_usize();
+                self.sig.clear();
+                self.sig.push(ust);
+                let bid = self.alloc_builtin(BL_PREFETCH, tok, pty, v, 0, pf);
+                self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+                self.push_args(args_node);
+                return;
+            }
+            self.internal(tok, "prefetch receiver");
+            return;
+        }
+        self.refuse(tok, "unsupported built-in method");
     }
 }
