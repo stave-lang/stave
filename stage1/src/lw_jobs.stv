@@ -1,13 +1,30 @@
 // The job driver of lowering (`lw`), stage0's rounds as one queue: the roots, then every job
-// in index order, each to its end before the next begins; then the module's assembly. A
-// job's kind (the body, a dispatch plan, the trap of a fn the target lacks, a declaration
-// alone, drop glue) and the lookup of its requests when it is over (new ones appended with
-// it as parent, in the order it made them, under the depth limit) belong here: only this
-// file knows the queue. Written: the queue, and the refusal of a body with a fact not
-// decided. Not written: the job kinds and the request lookup.
+// in index order, each to its end before the next begins; then the module's assembly. Only
+// this file knows the queue.
+//
+// Order. stage0 lowers a round of jobs at once, then looks up the requests of each in job
+// order, appending the new ones; one FIFO queue makes the same list: job j is lowered to its
+// end, then its requests (the bodies record them, every arm walked, in the order made) are
+// looked up in order and the new ones appended with j as parent (`look_up`). Only the request
+// lookup makes jobs after the roots: a job that is not lowered keeps no request. The printed
+// fn order is not this one: assembly sorts the instance jobs (stably, in job order) by decl
+// and arguments, then the glue jobs by type.
+//
+// A job's kind, as stage0 decides it: drop glue; a fn the target does not build, its code a
+// trap where its params and return can be passed, else declared only; a `dispatch` fn, its
+// plan body; a fn without a checked body, an import, or an intrinsic, declared only (a header
+// without a body); else the body, unless a fact of it is not decided (`body_why`).
+import decls;
+import inst;
 import lw;
 import lw_job_st;
+import mono;
+import sigs;
+import tc_facts;
 import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
@@ -15,11 +32,18 @@ impl lw.Lower {
     // Lowers the program into m. False: a job ended in a refusal or an internal error
     // (`self.state`, `self.err_msg`), and m is not a module.
     pub fn lower_all(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
+        // the root set and the statics are no job's: a part they ask that is not written makes
+        // the run not whole, as one of the assembly does
+        self.begin_assembly();
+        self.any_requires = self.has_checked_requires(x);
         self.roots(x);
         self.static_list(x);
+        if !self.end_assembly() { return false; }
         let mut j: usize = 0;
         while j < self.jobs.len() {
             if !self.lower_job(x, m, j) { return false; }
+            self.look_up(x, j);
+            if self.state == lw.S_INTERNAL { return false; }
             j = j + 1;
         }
         self.begin_assembly();
@@ -27,22 +51,120 @@ impl lw.Lower {
         return self.end_assembly();
     }
 
-    // Lowers job j to its end. A body with a fact not decided is refused before any of it is
-    // lowered. False as for `lower_all`.
+    // Lowers job j to its end, by its kind (the head comment). False as for `lower_all`.
     pub fn lower_job(&mut self, x: &lw.In, m: &mut model.Module, j: usize) -> bool {
         self.reset_job(x, j);
+        let ref0 = self.tab.refused;
+        let feats = self.features(x, j);
+        self.feats = feats;
+        self.jobs.feat.as_mut_slice()[j] = feats;
+        if !self.going() { return self.finish_job(j, lw_job_st.D_LOWERED, ref0); }
         if self.jobs.kind.as_slice()[j] == lw_job_st.J_GLUE {
             self.push_glue(self.jobs.ty.as_slice()[j]);
+            self.run(x, m);
+            return self.finish_job(j, lw_job_st.D_LOWERED, ref0);
+        }
+        let d = self.decl;
+        let k = x.ds.kind.as_slice()[d as usize];
+        if k != decls.DK_FN && k != decls.DK_METHOD {
+            self.internal(NONE, "a lowering job without its fn");
+            return self.finish_job(j, lw_job_st.D_LOWERED, ref0);
+        }
+        let name = self.name_token(x, d);
+        self.jobs.name_tok.as_mut_slice()[j] = name;
+        let bk = self.build_kind(x, d);
+        if !self.going() { return self.finish_job(j, lw_job_st.D_LOWERED, ref0); }
+        let df = x.ds.flags.as_slice()[d as usize];
+        if bk == mono.UNBUILT_TRAP {
+            self.jobs.unbuilt.as_mut_slice()[j] = true;
+            self.push_unbuilt(d);
+            self.run(x, m);
+            return self.finish_job(j, lw_job_st.D_LOWERED, ref0);
+        }
+        if df & decls.F_DISPATCH != 0 && bk == mono.BUILT {
+            self.push_dispatch(d);
+            self.run(x, m);
+            return self.finish_job(j, lw_job_st.D_LOWERED, ref0);
+        }
+        let body = x.fx.body.as_slice()[d as usize] & tc_facts.B_CHECKED != 0;
+        let intrinsic = x.sg.sflags.as_slice()[d as usize] & sigs.SF_ABI_INTRINSIC != 0;
+        if bk != mono.BUILT || !body || df & decls.F_EXTERN_IMPORT != 0 || intrinsic {
+            self.jobs.unbuilt.as_mut_slice()[j] = bk != mono.BUILT;
+            self.declare(x);
+            return self.finish_job(j, lw_job_st.D_DECLARED, ref0);
+        }
+        let why = self.body_why(x, d);
+        if why != 0 {
+            self.unsupported_as(why);
         } else {
-            let why = self.body_why(x, self.decl);
-            if why != 0 {
-                self.unsupported_as(why);
-            } else {
-                self.has_body = true;
-                self.push_body(self.g as% u32);
+            let mut par: u32 = 0;
+            let mut user = false;
+            {
+                let ii = lw.inst_in(x, &self.bk);
+                let (np, _) = ii.gens(d);
+                par = np;
+                user = ii.pkg_kind(d) != inst.PK_BUILTIN;
             }
+            let p = x.ds.parent.as_slice()[d as usize];
+            self.has_body = true;
+            self.n_parent = par;
+            self.raw_self_ty = if k == decls.DK_METHOD && p != NONE then x.sg.cx.ty.as_slice()[p as usize] else NONE;
+            self.user = user;
+            self.push_body(self.g as% u32);
         }
         self.run(x, m);
-        return self.end_job(j, lw_job_st.D_LOWERED);
+        return self.finish_job(j, lw_job_st.D_LOWERED, ref0);
+    }
+
+    // Ends job j, turning any type-height refusal during it into an internal error.
+    fn finish_job(&mut self, j: usize, done: u8, ref0: u32) -> bool {
+        if self.tab.refused > ref0 && self.going() {
+            self.internal(NONE, "lowering built a type taller than the type height limit");
+        }
+        return self.end_job(j, done);
+    }
+
+    // The fn of the job's instance declared only: its signature, no body.
+    fn declare(&mut self, x: &lw.In) {
+        let args = mem.replace(&mut self.args, vec.Vec::<u32>.new());
+        let ret = self.inst_sig(x, self.decl, args.as_slice());
+        self.args = args;
+        let params = mem.replace(&mut self.sig, vec.Vec::<u32>.new());
+        let mut tall = ret == types.ERR;
+        for i in 0..params.len() {
+            if params.as_slice()[i] == types.ERR { tall = true; }
+        }
+        if tall {
+            self.internal(NONE, "lowering built a type taller than the type height limit");
+        } else {
+            let r = self.ret_of(ret);
+            let none = vec.Vec::<u32>.new();
+            let _ = self.jobs.add_fn(NONE, params.as_slice(), r, NONE, none.as_slice(), NONE);
+        }
+        self.sig = params;
+    }
+
+    // The requests job j made, in order: each instance or glue gets its job (appended with
+    // parent j when new); a closure is the job's own.
+    pub fn look_up(&mut self, x: &lw.In, j: usize) {
+        self.job = j as% u32;
+        let (a, b) = lw_job_st.rows_of(self.jobs.rq_lo.as_slice(), j, self.jobs.rq_kind.len());
+        let mut args = vec.Vec::<u32>.new();
+        for r in a..b {
+            if self.state == lw.S_INTERNAL { return; }
+            let k = self.jobs.rq_kind.as_slice()[r];
+            if k == lw_job_st.R_CLOSURE || self.jobs.rq_job.as_slice()[r] != NONE { continue; }
+            let q = self.jobs.rq_a.as_slice()[r];
+            let mut v = NONE;
+            if k == lw_job_st.R_GLUE {
+                v = self.job_of_glue(x, q);
+            } else {
+                let lo = self.jobs.rq_arg_lo.as_slice()[r] as usize;
+                args.clear();
+                args.extend_from_slice(&self.jobs.rq_args.as_slice()[lo..lo + self.jobs.rq_arg_n.as_slice()[r] as usize]);
+                v = self.job_of_inst(x, q, args.as_slice());
+            }
+            self.jobs.rq_job.as_mut_slice()[r] = v;
+        }
     }
 }

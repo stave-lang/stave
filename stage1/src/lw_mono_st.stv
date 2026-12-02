@@ -1,30 +1,40 @@
 // The private state of the job driver (`mono`, `lw_jobs`). Only those files
 // read or write it; whoever writes them owns this file and adds what they need here (a
-// field with its value in `new` and in `reset`), never to `lw.Lower`.
+// field with its value in `new` and in `reset`), never to `lw.Lower`. It is the run's: no
+// job resets it.
+import ir.umap;
 import std.vec;
 
 pub struct St {
-    // the root decls, in job order
-    pub roots: vec.Vec<u32>,
-    // the glue jobs by type: sorted (type, job) pairs
-    pub glue: vec.Vec<u64>,
-    // per job: the kind of fn it is, once decided
-    pub kinds: vec.Vec<u8>,
+    // the glue job of each type (key: the type)
+    pub glue: umap.Map,
+    // the screen for features an instance may inherit, made once per run (`screened`): per
+    // decl of a struct or enum, whether a field or payload type may hold a vector or a mask; a
+    // generic fn of the program has a type that may hold one; per type asked, 1 when it may
+    // hold one (a key without a value: not asked)
+    pub screened: bool,
+    pub adt_simd: vec.Vec<bool>,
+    pub simd_generic: bool,
+    pub simd_memo: umap.Map,
 }
 
 pub fn new() -> St {
     return St.{
-        roots: vec.Vec::<u32>.new(),
-        glue: vec.Vec::<u64>.new(),
-        kinds: vec.Vec::<u8>.new(),
+        glue: umap.Map.new(),
+        screened: false,
+        adt_simd: vec.Vec::<bool>.new(),
+        simd_generic: false,
+        simd_memo: umap.Map.new(),
     };
 }
 
 impl St {
     // Back to empty.
     pub fn reset(&mut self) {
-        self.roots.clear();
-        self.glue.clear();
-        self.kinds.clear();
+        self.glue.reset();
+        self.screened = false;
+        self.adt_simd.clear();
+        self.simd_generic = false;
+        self.simd_memo.reset();
     }
 }

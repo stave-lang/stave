@@ -582,15 +582,15 @@ test fn a_frame_reaches_its_file() {
 test fn every_body_is_a_job_with_its_reason() {
     let r = lowered("struct P { a: u32 }\n\nfn get(p: &P) -> u32 {\n    return p.a;\n}\n\nfn id<T>(x: T) -> T {\n    return x;\n}\n\nfn main() {\n    let p = P.{ a: 1 };\n    let _ = id::<u32>(get(&p));\n}\n");
     debug.assert(r.done && r.partial, "the run ends, not whole");
-    debug.assert(r.jobs == 3 && r.refused == 3, "one job per fn body, none lowered");
+    debug.assert(r.jobs == 2 && r.refused == 2, "one job per non-generic root body, none lowered");
     debug.assert(test_kit.has(r.text.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" debug lowered ?\n"), "the first line is marked");
-    debug.assert(test_kit.has(r.text.as_slice(), "\nrun ? mono roots\n"), "the run's reason");
-    debug.assert(count(r.text.as_slice(), "\njob d") == 3 && count(r.text.as_slice(), " ? fn fn_frame\n") == 3, "each body refused by the first part not written");
-    debug.assert(count(r.text.as_slice(), "\n") == 5 && count(r.text.as_slice(), "\nfn @") == 0, "nothing else: no module was assembled");
+    debug.assert(test_kit.has(r.text.as_slice(), "\nrun ? asm assemble\n"), "the run's reason");
+    debug.assert(count(r.text.as_slice(), "\njob d") == 2 && count(r.text.as_slice(), " ? fn fn_frame\n") == 2, "each root body refused by the first part not written");
+    debug.assert(count(r.text.as_slice(), "\n") == 4 && count(r.text.as_slice(), "\nfn @") == 0, "nothing else: no module was assembled");
 }
 
 test fn a_body_with_an_error_is_never_lowered() {
     let r = lowered("fn bad() -> u32 {\n    return true;\n}\n\nfn main() {}\n");
-    debug.assert(r.done && r.jobs == 2 && r.refused == 2, "two bodies, both refused");
-    debug.assert(count(r.text.as_slice(), " ? error\n") == 1 && count(r.text.as_slice(), " ? fn fn_frame\n") == 1, "the one with the type error for that reason");
+    debug.assert(r.done && r.jobs == 1 && r.refused == 1, "error body excluded from roots, main refused");
+    debug.assert(count(r.text.as_slice(), " ? fn fn_frame\n") == 1, "only main queued");
 }
