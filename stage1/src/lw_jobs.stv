@@ -96,6 +96,8 @@ impl lw.Lower {
         let why = self.body_why(x, d);
         if why != 0 {
             self.unsupported_as(why);
+        } else if self.keys.args_of(j as% u32).len() > 0 && self.same_decl_depth(j as% u32, d) > 64 {
+            self.unsupported(lw.U_NOT_CHECKED, "instantiation-depth");
         } else {
             let mut par: u32 = 0;
             let mut user = false;

@@ -550,6 +550,8 @@ impl lw.Lower {
             let (st, _, _, _) = consteval.const_value(&x.sg.cx, d);
             if st == consteval.CV_NONE || st == consteval.CV_UNSUP || st == consteval.CV_LAYOUT {
                 self.unsupported(lw.U_CONST_VALUE, "static");
+            } else if st == consteval.CV_FAIL {
+                self.unsupported(lw.U_NOT_CHECKED, "static");
             } else {
                 self.internal(tok, "static without a value");
             }
@@ -574,6 +576,11 @@ impl lw.Lower {
         let (st, raw_ty, neg, mag) = consteval.const_value(&x.sg.cx, d);
         if st == consteval.CV_NONE || st == consteval.CV_UNSUP || st == consteval.CV_LAYOUT {
             self.unsupported(lw.U_CONST_VALUE, "const");
+            self.never_value();
+            return;
+        }
+        if st == consteval.CV_FAIL {
+            self.unsupported(lw.U_NOT_CHECKED, "const");
             self.never_value();
             return;
         }
