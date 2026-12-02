@@ -203,7 +203,7 @@ pub(super) struct Facts {
 }
 
 impl Cx<'_> {
-    fn unsigned(&self, v: Value) -> bool {
+    pub(super) fn unsigned(&self, v: Value) -> bool {
         matches!(self.int_ty(v), Some((false, _)))
     }
 

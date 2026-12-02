@@ -845,6 +845,10 @@ impl<'a> Cx<'a> {
         self.b.int_const(o).and_then(|v| u64::try_from(v).ok())
     }
 
+    fn unsigned_op(&self, o: Operand) -> bool {
+        matches!(o, Operand::Value(v) if self.unsigned(v))
+    }
+
     /// The array length, or `None` for a slice, of what pointer `p` points to; `Err` if `p` is not
     /// a reference or raw pointer to an array or slice.
     fn len_of_ptr(&self, p: Operand) -> Result<Option<u64>, ()> {
@@ -1229,6 +1233,9 @@ impl<'a> Cx<'a> {
                     None => self.slice_len_term(p)?,
                 };
                 let t = self.term(idx)?;
+                if !self.non_negative(i, idx, t) {
+                    return None;
+                }
                 if let Some(proof) = self.prove_lt(i, t, n, None) {
                     return Some(Guard::Proof(proof));
                 }
@@ -1282,10 +1289,22 @@ impl<'a> Cx<'a> {
                     Some(l) => facts::Term::constant(l),
                     None => self.slice_len_term(p)?,
                 };
-                let last = self.term(idx)?.plus(i128::from(lanes) - 1)?;
+                let t = self.term(idx)?;
+                if !self.non_negative(i, idx, t) {
+                    return None;
+                }
+                let last = t.plus(i128::from(lanes) - 1)?;
                 self.prove_lt(i, last, n, None).map(Guard::Proof)
             }
         }
+    }
+
+    /// Whether index operand `idx` (folded to `t`) is guaranteed non-negative at instruction `i`:
+    /// an unsigned int value, a non-negative constant, or proven `0 <= t`.
+    fn non_negative(&self, i: u32, idx: Operand, t: facts::Term) -> bool {
+        self.unsigned_op(idx)
+            || self.konst(idx).is_some()
+            || self.prove_le(i, facts::Term::constant(0), t).is_some()
     }
 
     /// A `check.bounds idx n` dominating instruction `i` whose `n` satisfies `len_ok`.
@@ -1338,11 +1357,7 @@ impl<'a> Cx<'a> {
     /// The block ending in `cbr (lt idx n) T F` such that `T` dominates instruction `i` and `T`'s
     /// only predecessor edge is that true edge; `idx` unsigned, `len_ok(n)`.
     fn loop_bound(&self, i: u32, idx: Operand, len_ok: impl Fn(Operand) -> bool) -> Option<u32> {
-        let unsigned = self
-            .ty(idx)
-            .and_then(|t| self.key(t))
-            .is_some_and(|k| matches!(k, TypeKey::Int { signed: false, .. }));
-        if !unsigned {
+        if !self.unsigned_op(idx) {
             return None;
         }
         let target = self.block_of[i as usize] as usize;
@@ -1874,10 +1889,7 @@ impl<'a> Cx<'a> {
                 && let Some(ci) = self.def(c)
                 && self.b.insts.op[ci as usize] == Op::Lt
                 && let &[idx, n] = self.b.args(ci)
-                && self
-                    .ty(idx)
-                    .and_then(|ty| self.key(ty))
-                    .is_some_and(|k| matches!(k, TypeKey::Int { signed: false, .. }))
+                && self.unsigned_op(idx)
             {
                 let bound = self.konst(n).unwrap_or(0);
                 rows.push((self.same_key(idx), len_key(n), self.dom.preorder(t), 0, t as u32, d, bound));
@@ -2206,5 +2218,102 @@ mod tests {
         assert!(!body.insts.op.contains(&Op::BoundsCheck));
         crate::verify_module(&m).unwrap();
         audit(&m).unwrap();
+    }
+
+    /// A negative constant or signed value without `0 <= idx` cannot guard an element access, even
+    /// when `idx < len` holds in signed arithmetic; once `0 <= idx` is proven too, the access is
+    /// guarded.
+    #[test]
+    fn negative_or_unproved_signed_elem_index_is_unguarded() {
+        // `*const [u32; 4]` with constant `-1`: `-1 < 4` in math, rejected by `non_negative`.
+        let (mut m, _, u32t, pa) = module();
+        let arr = m.types.array(u32t, 4);
+        let raw_arr = m.types.ptr(false, arr);
+        let pe = m.types.ptr(false, u32t);
+        let f = m.declare(InstanceId(vec![0]), "app.neg_const", vec![pa], Some(u32t));
+        let mut b = FuncBuilder::new(&[pa]);
+        let a = b.param(0).unwrap();
+        let r = b.cast(crate::CastKind::Exact, raw_arr, a);
+        let neg1 = b.int(-1);
+        let p = b.inst(Op::ElemAddr, Some(pe), &[r.into(), neg1]).unwrap();
+        let x = b.load(u32t, p);
+        b.ret(Some(x.into()));
+        m.define(f, b.finish().unwrap());
+        crate::verify_module(&m).unwrap();
+        assert_eq!(audit(&m).unwrap_err().len(), 1);
+
+        // `*const [u32; 200]` with `i: i8`: `i <= 127 < 200` by signed range, unguarded until
+        // `0 <= i` is proven by a dominating branch.
+        for check_non_neg in [false, true] {
+            let mut m = Module::new();
+            let u32t = m.types.u32();
+            let i8t = m.types.i8();
+            let bt = m.types.bool();
+            let arr = m.types.array(u32t, 200);
+            let pa = m.types.ref_(false, arr);
+            let raw_arr = m.types.ptr(false, arr);
+            let pe = m.types.ptr(false, u32t);
+            let f = m.declare(InstanceId(vec![0]), "app.i8_idx", vec![pa, i8t], Some(u32t));
+            let mut b = FuncBuilder::new(&[pa, i8t]);
+            let (a, i) = (b.param(0).unwrap(), b.param(1).unwrap());
+            if check_non_neg {
+                let z = b.int(0);
+                let bad = b.inst(Op::Lt, Some(bt), &[i.into(), z]).unwrap();
+                let (trap, ok) = (b.create_block(), b.create_block());
+                b.cbr(bad, trap, &[], ok, &[]);
+                b.switch_to(trap);
+                b.inst(Op::Panic(crate::PanicKind::Bounds), None, &[]);
+                b.unreachable();
+                b.switch_to(ok);
+            }
+            let r = b.cast(crate::CastKind::Exact, raw_arr, a);
+            let p = b.inst(Op::ElemAddr, Some(pe), &[r.into(), i.into()]).unwrap();
+            let x = b.load(u32t, p);
+            b.ret(Some(x.into()));
+            m.define(f, b.finish().unwrap());
+            crate::verify_module(&m).unwrap();
+            if check_non_neg {
+                assert!(audit(&m).is_ok());
+            } else {
+                assert_eq!(audit(&m).unwrap_err().len(), 1);
+            }
+        }
+
+        // `slice.ptr` on `&[u32]` with `i: i64 < 0`: `i < 0 <= len` does not guard `load` or
+        // `slice.make` (`SliceStart`).
+        for slice_start in [false, true] {
+            let (mut m, us, u32t, _) = module();
+            let i64t = m.types.i64();
+            let bt = m.types.bool();
+            let sl = m.types.slice(u32t);
+            let ps = m.types.ref_(false, sl);
+            let pe = m.types.ptr(false, u32t);
+            let ret = if slice_start { ps } else { u32t };
+            let f = m.declare(InstanceId(vec![0]), "app.neg_slice", vec![ps, i64t], Some(ret));
+            let mut b = FuncBuilder::new(&[ps, i64t]);
+            let (s, i) = (b.param(0).unwrap(), b.param(1).unwrap());
+            let z = b.int(0);
+            let non_neg = b.inst(Op::Ge, Some(bt), &[i.into(), z]).unwrap();
+            let (trap, neg) = (b.create_block(), b.create_block());
+            b.cbr(non_neg, trap, &[], neg, &[]);
+            b.switch_to(trap);
+            b.inst(Op::Panic(crate::PanicKind::Bounds), None, &[]);
+            b.unreachable();
+            b.switch_to(neg);
+            let base = b.inst(Op::SlicePtr, Some(pe), &[s.into()]).unwrap();
+            let p = b.inst(Op::ElemAddr, Some(pe), &[base.into(), i.into()]).unwrap();
+            if slice_start {
+                let zero = b.int(0);
+                let out = b.inst(Op::SliceMake, Some(ps), &[p.into(), zero]).unwrap();
+                b.ret(Some(out.into()));
+            } else {
+                let x = b.load(u32t, p);
+                b.ret(Some(x.into()));
+            }
+            let _ = us;
+            m.define(f, b.finish().unwrap());
+            crate::verify_module(&m).unwrap();
+            assert_eq!(audit(&m).unwrap_err().len(), 1, "slice_start={slice_start}");
+        }
     }
 }

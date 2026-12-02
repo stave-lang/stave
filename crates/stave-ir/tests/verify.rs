@@ -648,6 +648,51 @@ fn index_constants_fit_a_word() {
     has(&one(1 << 64), "element index must be an int (a constant in 64 bits)");
 }
 
+/// `addr.elem` through a reference requires an unsigned int value or a constant below `2^64`;
+/// through a raw pointer, signed values and negative constants in 64 bits remain legal.
+#[test]
+fn elem_addr_reference_index_must_be_unsigned() {
+    let mut m = Module::new();
+    let u8t = m.types.u8();
+    let us = m.types.usize();
+    let i32t = m.types.i32();
+    let arr = m.types.array(u8t, 4);
+    let ra = m.types.ref_(false, arr);
+    let re = m.types.ref_(false, u8t);
+    let pa = m.types.ptr(false, arr);
+    let pe = m.types.ptr(false, u8t);
+
+    let const_idx = |ptr_ty, res_ty, k: i128| {
+        let mut m = m.clone();
+        define(&mut m, &[0], "t.f", &[ptr_ty], Some(res_ty), |b, _| {
+            let x = b.param(0).unwrap();
+            let i = b.int(k);
+            let p = b.op(Op::ElemAddr, res_ty, &[x.into(), i]);
+            b.ret(Some(p.into()));
+        });
+        m
+    };
+    let val_idx = |ptr_ty, idx_ty, res_ty| {
+        let mut m = m.clone();
+        define(&mut m, &[0], "t.f", &[ptr_ty, idx_ty], Some(res_ty), |b, _| {
+            let (x, i) = (b.param(0).unwrap(), b.param(1).unwrap());
+            let p = b.op(Op::ElemAddr, res_ty, &[x.into(), i.into()]);
+            b.ret(Some(p.into()));
+        });
+        m
+    };
+
+    assert!(errs(&const_idx(ra, re, 0)).is_empty());
+    assert!(errs(&const_idx(ra, re, u64::MAX as i128)).is_empty());
+    assert!(errs(&val_idx(ra, us, re)).is_empty());
+    for bad in [const_idx(ra, re, -1), const_idx(ra, re, 1 << 64), val_idx(ra, i32t, re)] {
+        has(&bad, "element index of a reference must be an unsigned int (a constant below 2^64)");
+    }
+
+    assert!(errs(&const_idx(pa, pe, -1)).is_empty());
+    assert!(errs(&val_idx(pa, i32t, pe)).is_empty());
+}
+
 #[test]
 fn canonical_type_order() {
     let mut m = Module::new();

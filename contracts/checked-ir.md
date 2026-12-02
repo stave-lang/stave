@@ -318,7 +318,9 @@ step stops before the next.
    removes it, opt-passes.md P4), the array index of a `get` or `set` to be an unsigned int
    value or an int constant below the array's length, except at level `opt`, where it may also
    be an int constant in `0 ..= 2^64 - 1` at or past the length (the access then traps `Bounds`
-   where it stands, as a value out of range does; opt-passes.md P4), and a `known` fn to have
+   where it stands, as a value out of range does; opt-passes.md P4), the index of an `addr.elem`
+   through a reference to be an unsigned int value or an int constant in `0 ..= 2^64 - 1`
+   (through a raw pointer, any int value or int constant in `-2^63 ..= 2^64 - 1`), and a `known` fn to have
    its item's signature; against the
    header, every intrinsic must be built for the target's arch (intrinsics.md, the rule E0704
    applies to a declaration). The verifier checks the mutability of pointers ("Mutability").

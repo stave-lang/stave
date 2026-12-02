@@ -908,6 +908,24 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
+    /// An int-class index operand: a constant one word holds, or a value of an int type.
+    fn word_index(&self, b: &Body, o: Operand, msg: &str) -> Result<(), String> {
+        match (b.int_const(o), self.operand_cls(b, o)) {
+            (Some(k), _) if fits_word(k) => Ok(()),
+            (None, Some(Cls::Int(_))) => Ok(()),
+            _ => Err(msg.into()),
+        }
+    }
+
+    /// An unsigned-int index operand: a constant below 2^64, or a value of an unsigned int type.
+    fn unsigned_index(&self, b: &Body, o: Operand, msg: &str) -> Result<(), String> {
+        match (b.int_const(o), self.operand_cls(b, o)) {
+            (Some(k), _) if (0..=u64::MAX as i128).contains(&k) => Ok(()),
+            (None, Some(Cls::Int(it))) if !it.signed => Ok(()),
+            _ => Err(msg.into()),
+        }
+    }
+
     fn check_inst(&self, b: &Body, blk: Block, i: u32) -> Result<(), String> {
         let op = b.insts.op[i as usize];
         let ty = b.insts.ty[i as usize];
@@ -1218,15 +1236,20 @@ impl<'a> FnVerifier<'a> {
                 let t = res()?;
                 let pt = self.operand_ty(b, args[0]).ok_or("addr.elem of a non-value")?;
                 let inner = pointee(types, pt).ok_or("addr.elem through a non-pointer")?;
+                let raw = matches!(self.key(pt), Some(TypeKey::RawPtr { .. }));
                 let et = match self.key(inner) {
                     Some(TypeKey::Array { elem, .. } | TypeKey::Slice { elem, .. }) => *elem,
-                    _ if matches!(self.key(pt), Some(TypeKey::RawPtr { .. })) => inner,
+                    _ if raw => inner,
                     _ => return Err(format!("addr.elem of {}", tn(pt))),
                 };
-                match (b.int_const(args[1]), self.operand_cls(b, args[1])) {
-                    (Some(k), _) if fits_word(k) => {}
-                    (None, Some(Cls::Int(_))) => {}
-                    _ => return Err("element index must be an int (a constant in 64 bits)".into()),
+                if raw {
+                    self.word_index(b, args[1], "element index must be an int (a constant in 64 bits)")?;
+                } else {
+                    self.unsigned_index(
+                        b,
+                        args[1],
+                        "element index of a reference must be an unsigned int (a constant below 2^64)",
+                    )?;
                 }
                 if pointee(types, t) != Some(et) {
                     Err("addr.elem result must point to the element type".into())
@@ -1294,15 +1317,11 @@ impl<'a> FnVerifier<'a> {
                 arity(2)?;
                 no_res()?;
                 for &a in args {
-                    match (b.int_const(a), self.operand_cls(b, a)) {
-                        (Some(k), _) if (0..=u64::MAX as i128).contains(&k) => {}
-                        (None, Some(Cls::Int(it))) if !it.signed => {}
-                        _ => {
-                            return Err(
-                                "check.bounds operands must be unsigned ints (constants below 2^64)".into()
-                            );
-                        }
-                    }
+                    self.unsigned_index(
+                        b,
+                        a,
+                        "check.bounds operands must be unsigned ints (constants below 2^64)",
+                    )?;
                 }
                 Ok(())
             }
@@ -1313,11 +1332,7 @@ impl<'a> FnVerifier<'a> {
                 if pointee(types, pt).is_none() || self.cls(pt) != Cls::Ptr {
                     return Err("prefetch address must be a thin pointer".into());
                 }
-                match (b.int_const(args[1]), self.operand_cls(b, args[1])) {
-                    (Some(k), _) if fits_word(k) => Ok(()),
-                    (None, Some(Cls::Int(_))) => Ok(()),
-                    _ => Err("prefetch index must be an int (a constant in 64 bits)".into()),
-                }
+                self.word_index(b, args[1], "prefetch index must be an int (a constant in 64 bits)")
             }
             Op::StoreStream => {
                 arity(2)?;
