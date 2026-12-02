@@ -584,9 +584,8 @@ test fn every_body_is_a_job_with_its_reason() {
     debug.assert(r.done && r.partial, "the run ends, not whole");
     debug.assert(r.jobs == 2 && r.refused == 2, "one job per non-generic root body, none lowered");
     debug.assert(test_kit.has(r.text.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" debug lowered ?\n"), "the first line is marked");
-    debug.assert(test_kit.has(r.text.as_slice(), "\nrun ? asm assemble\n"), "the run's reason");
-    debug.assert(count(r.text.as_slice(), "\njob d") == 2 && count(r.text.as_slice(), " ? fn fn_frame\n") == 2, "each root body refused by the first part not written");
-    debug.assert(count(r.text.as_slice(), "\n") == 4 && count(r.text.as_slice(), "\nfn @") == 0, "nothing else: no module was assembled");
+    debug.assert(count(r.text.as_slice(), "\njob d") == 0 && count(r.text.as_slice(), " ? fn fn_frame\n") == 2, "each root fn header carries the first part not written");
+    debug.assert(count(r.text.as_slice(), "\nfn @") == 2, "both root fn headers assembled");
 }
 
 test fn a_body_with_an_error_is_never_lowered() {

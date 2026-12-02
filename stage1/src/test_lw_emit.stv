@@ -955,7 +955,7 @@ test fn asm_assembles_types_and_statics_without_jobs() {
     debug.assert(has_sub(b, "main.C ?\n"), "assembled unsup static C marked ?");
 }
 
-test fn asm_rejects_unrun_jobs_and_stops_on_stub() {
+test fn asm_rejects_unrun_jobs_and_assembles_refused_header() {
     let mut p = prog("fn main() {}\n");
     let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
     let none = vec.Vec::<u32>.new();
@@ -970,13 +970,13 @@ test fn asm_rejects_unrun_jobs_and_stops_on_stub() {
     p.lo.assemble(&x, &mut m);
     debug.assert(!p.lo.end_assembly() && p.lo.state == lw.S_INTERNAL, "unrun job fails assembly");
 
-    // job begun and refused, then assemble stops cleanly on mono.fn_path stub
+    // job begun and refused: assemble emits its header and marks the module partial
     p.lo.reset_job(&x, j as usize);
     p.lo.stub(lw.U_FN, "fn_frame");
     debug.assert(p.lo.end_job(j as usize, lw_job_st.D_LOWERED), "job ends refused");
     p.lo.begin_assembly();
     p.lo.assemble(&x, &mut m);
-    debug.assert(p.lo.end_assembly() && p.lo.run_why == lw.U_MONO && p.lo.jobs.m_job.len() == 0, "assembly stops cleanly at stub");
+    debug.assert(p.lo.end_assembly() && p.lo.run_why == 0 && p.lo.jobs.m_job.len() == 1, "refused job header assembled");
 }
 
 fn push_raw_str(jobs: &mut lw_job_st.Jobs, s: &str) {
