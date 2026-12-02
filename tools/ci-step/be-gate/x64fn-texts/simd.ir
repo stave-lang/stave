@@ -1,0 +1,420 @@
+stave.ir 4 "x86_64-linux-v2" debug checked
+decl d0 enum simd.OptVI8_4
+decl d1 enum simd.OptVI32_4
+decl d2 enum simd.OptVF32_4
+decl d3 enum simd.OptVI64_2
+decl d4 enum simd.OptVU64_2
+decl d5 enum simd.OptVF64_2
+decl d6 enum simd.OptVF32_2
+type t0 int s 8
+type t1 int u 8
+type t2 int s 16
+type t3 int u 16
+type t4 int s 32
+type t5 int u 32
+type t6 int s 64
+type t7 int u 64
+type t8 int u size
+type t9 float 32
+type t10 float 64
+type t11 bool
+type t12 slice t4
+type t13 ref t12
+type t14 ref mut t12
+type t15 slice t4 align 16
+type t16 ref t15
+type t17 ref mut t15
+type t18 slice t4 align 32
+type t19 ref t18
+type t20 ref mut t18
+type t21 slice t1
+type t22 ref t21
+type t23 ref mut t21
+type t24 slice t2
+type t25 ref t24
+type t26 ref mut t24
+type t27 slice t9
+type t28 ref t27
+type t29 ref mut t27
+type t30 slice t10 align 32
+type t31 ref t30
+type t32 ref mut t30
+type t33 array t4 8
+type t34 ref t33
+type t35 ref mut t33
+type t36 array t4 64
+type t37 ref mut t36
+type t38 vec t0 4
+type t39 vec t0 8
+type t40 vec t0 16
+type t41 vec t1 4
+type t42 vec t1 8
+type t43 vec t1 16
+type t44 vec t1 32
+type t45 vec t2 4
+type t46 vec t2 8
+type t47 vec t2 16
+type t48 vec t3 2
+type t49 vec t3 4
+type t50 vec t3 8
+type t51 vec t4 2
+type t52 vec t4 4
+type t53 vec t4 8
+type t54 vec t5 2
+type t55 vec t5 4
+type t56 vec t5 8
+type t57 vec t6 2
+type t58 vec t6 4
+type t59 vec t7 2
+type t60 vec t7 4
+type t61 vec t9 2
+type t62 vec t9 4
+type t63 vec t9 8
+type t64 vec t10 2
+type t65 vec t10 4
+type t66 mask 8 8
+type t67 mask 8 16
+type t68 mask 8 32
+type t69 mask 16 4
+type t70 mask 16 8
+type t71 mask 16 16
+type t72 mask 32 4
+type t73 mask 32 8
+type t74 mask 64 2
+type t75 mask 64 4
+type t76 tuple t52 t52
+type t77 tuple t51 t51
+type t78 tuple t43 t43
+type t79 tuple t66 t67 t69 t72
+type t80 adt d0
+type t81 adt d1
+type t82 adt d2
+type t83 adt d3
+type t84 adt d4
+type t85 adt d5
+type t86 adt d6
+type t87 vec t1 2
+type t88 slice t6
+type t89 ref t88
+type t90 ref mut t88
+type t91 vec t2 2
+type t92 ref t36
+type t93 ref t67
+type t94 ref t73
+type t95 tuple t53 t63 t73
+type t96 tuple t41 t87 t91 t61
+type t97 tuple t52 t52 t52 t43 t52
+type t98 tuple t53 t65 t53 t65 t44
+type t99 tuple t53 t53 t53 t52 t58 t58 t53 t53
+type t100 tuple t52 t46
+type t101 tuple t52 t62 t64 t64 t38 t45 t62 t62 t61 t65 t52 t55 t45 t52 t55 t38 t41 t57 t59 t91 t61 t64 t80 t81 t82 t83 t84 t85 t86 t82
+type t102 tuple t53 t63 t53 t56 t52 t55 t65
+type t103 tuple t55 t52 t76 t77 t78 t53 t44 t52 t52 t52 t64 t65 t46 t46 t50 t50 t40 t43 t52 t53 t47 t41 t42 t40
+type t104 tuple t52 t51 t40 t43 t52 t52
+type t105 tuple t53 t44
+type t106 tuple t53 t52 t44 t44 t44 t44
+type t107 tuple t52 t72 t3 t1 t1 t1 t1 t1 t52 t67 t70 t69 t72 t3
+type t108 tuple t68 t73 t53 t65 t5 t3 t1 t1 t68 t73 t73 t53
+type t109 tuple t68 t71 t53 t5 t3 t1 t1 t1 t68 t71 t71 t67 t53 t53
+shape t80 enum | | t38
+shape t81 enum | | t52
+shape t82 enum | | t62
+shape t83 enum | | t57
+shape t84 enum | | t59
+shape t85 enum | | t64
+shape t86 enum | | t61
+site 0 "src/simd.stv" 1 1 simd.main
+site 1 "src/simd.stv" 2 1 simd.mem
+main @0
+fn @0 simd.main() -> t4 site 0 {
+b0():
+  ret 0
+}
+fn @1 simd.abi_id_256(t53, t63, t73) -> t95 needs(avx2) {
+b0(%0: t53, %1: t63, %2: t73):
+  %3 = make t95 %0 %1 %2
+  ret %3
+}
+fn @2 simd.call_256(t53, t63, t73) -> t95 needs(avx2) {
+b0(%0: t53, %1: t63, %2: t73):
+  %3 = call t95 @1 %0 %1 %2
+  ret %3
+}
+fn @3 simd.sse_mem_sub16(t23, t25, t26, t29, t8, t41, t87, t91, t51, t61) -> t96 site 1 {
+b0(%0: t23, %1: t25, %2: t26, %3: t29, %4: t8, %5: t41, %6: t87, %7: t91, %8: t51, %9: t61):
+  %10 = slice.len t8 %0
+  %11 = sub.sat t8 %10 3
+  check.bounds () 0 %11 !1
+  %12 = vec.load t41 %0 0
+  check.bounds () %4 %11 !1
+  vec.store () %0 %4 %5
+  %13 = sub.sat t8 %10 1
+  check.bounds () 0 %13 !1
+  %14 = vec.load t87 %0 0
+  check.bounds () %4 %13 !1
+  vec.store () %0 %4 %6
+  %15 = slice.len t8 %1
+  %16 = sub.sat t8 %15 1
+  check.bounds () 0 %16 !1
+  %17 = vec.load t91 %1 0
+  %18 = slice.len t8 %2
+  %19 = sub.sat t8 %18 1
+  check.bounds () %4 %19 !1
+  vec.store () %2 %4 %7
+  %20 = slice.len t8 %3
+  %21 = sub.sat t8 %20 1
+  check.bounds () %4 %21 !1
+  %22 = vec.load t61 %3 %4
+  check.bounds () 0 %21 !1
+  vec.store () %3 0 %9
+  %23 = make t96 %12 %14 %17 %22
+  ret %23
+}
+fn @4 simd.sse_mem_aligned_and_masked(t16, t17, t22, t23, t8, t52, t72, t43, t67, t34, t35) -> t97 site 1 {
+b0(%0: t16, %1: t17, %2: t22, %3: t23, %4: t8, %5: t52, %6: t72, %7: t43, %8: t67, %9: t34, %10: t35):
+  %11 = slice.len t8 %0
+  %12 = sub.sat t8 %11 3
+  check.bounds () 0 %12 !1
+  %13 = vec.load_aligned t52 %0 0 !1
+  check.bounds () %4 %12 !1
+  %14 = vec.load_aligned t52 %0 %4 !1
+  %15 = slice.len t8 %1
+  %16 = sub.sat t8 %15 3
+  check.bounds () 4 %16 !1
+  vec.store_aligned () %1 4 %14 !1
+  check.bounds () 3 %16 !1
+  vec.store_aligned () %1 3 %14 !1
+  check.bounds () %4 %16 !1
+  vec.store_stream () %1 %4 %5 !1
+  mem.fence_stream ()
+  %17 = vec.load_masked t52 %0 %4 %6 !1
+  vec.store_masked () %1 %4 %17 %6 !1
+  %18 = vec.load_masked t43 %2 %4 %8 !1
+  vec.store_masked () %3 %4 %18 %8 !1
+  %19 = vec.load t52 %9 0
+  vec.store () %10 4 %13
+  %20 = vec.load_masked t52 %9 %4 %6 !1
+  vec.store_masked () %10 %4 %20 %6 !1
+  %21 = make t97 %13 %14 %17 %18 %20
+  ret %21
+}
+fn @5 simd.avx_mem_32_no_avx2(t19, t20, t22, t23, t31, t32, t8, t53, t73, t44, t68, t65, t75) -> t98 needs(avx) site 1 {
+b0(%0: t19, %1: t20, %2: t22, %3: t23, %4: t31, %5: t32, %6: t8, %7: t53, %8: t73, %9: t44, %10: t68, %11: t65, %12: t75):
+  %13 = slice.len t8 %0
+  %14 = sub.sat t8 %13 7
+  check.bounds () 8 %14 !1
+  %15 = vec.load_aligned t53 %0 8 !1
+  %16 = slice.len t8 %1
+  %17 = sub.sat t8 %16 7
+  check.bounds () %6 %17 !1
+  vec.store_aligned () %1 %6 %15 !1
+  %18 = slice.len t8 %4
+  %19 = sub.sat t8 %18 3
+  check.bounds () 0 %19 !1
+  %20 = vec.load_aligned t65 %4 0 !1
+  %21 = slice.len t8 %5
+  %22 = sub.sat t8 %21 3
+  check.bounds () %6 %22 !1
+  vec.store_stream () %5 %6 %20 !1
+  mem.fence_stream ()
+  %23 = vec.load_masked t53 %0 %6 %8 !1
+  vec.store_masked () %1 %6 %23 %8 !1
+  %24 = vec.load_masked t65 %4 %6 %12 !1
+  vec.store_masked () %5 %6 %24 %12 !1
+  %25 = vec.load_masked t44 %2 %6 %10 !1
+  vec.store_masked () %3 %6 %25 %10 !1
+  %26 = make t98 %15 %20 %23 %24 %25
+  ret %26
+}
+fn @6 simd.avx2_mem_and_gather(t19, t20, t14, t89, t90, t8, t53, t73, t43, t55, t56, t60, t50, t92, t37) -> t99 needs(avx2) site 1 {
+b0(%0: t19, %1: t20, %2: t14, %3: t89, %4: t90, %5: t8, %6: t53, %7: t73, %8: t43, %9: t55, %10: t56, %11: t60, %12: t50, %13: t92, %14: t37):
+  %15 = vec.load_masked t53 %0 %5 %7 !1
+  vec.store_masked () %1 %5 %15 %7 !1
+  %16 = vec.gather t53 %0 %10 !1
+  %17 = vec.gather t53 %0 %12 !1
+  %18 = vec.gather t52 %0 %9 !1
+  %19 = vec.gather t58 %3 %9 !1
+  %20 = vec.gather t58 %3 %11 !1
+  %21 = vec.gather t53 %13 %10 !1
+  %22 = vec.gather t53 %13 %12 !1
+  vec.scatter () %2 %10 %21 !1
+  vec.scatter () %14 %10 %22 !1
+  vec.scatter () %4 %9 %19 !1
+  %23 = make t99 %15 %16 %17 %18 %19 %20 %21 %22
+  ret %23
+}
+fn @7 simd.sse_gather_scatter(t13, t14, t25, t26, t55, t42, t52, t46) -> t100 site 1 {
+b0(%0: t13, %1: t14, %2: t25, %3: t26, %4: t55, %5: t42, %6: t52, %7: t46):
+  %8 = vec.gather t52 %0 %4 !1
+  vec.scatter () %1 %4 %6 !1
+  %9 = vec.gather t46 %2 %5 !1
+  vec.scatter () %3 %5 %7 !1
+  %10 = make t100 %8 %9
+  ret %10
+}
+fn @8 simd.casts_sse_and_avx2(t38, t41, t45, t49, t51, t52, t54, t55, t57, t59, t61, t62, t64, t65) -> t101 needs(avx2) {
+b0(%0: t38, %1: t41, %2: t45, %3: t49, %4: t51, %5: t52, %6: t54, %7: t55, %8: t57, %9: t59, %10: t61, %11: t62, %12: t64, %13: t65):
+  %14 = vec.cast t52 %0
+  %15 = vec.cast t62 %2
+  %16 = vec.cast t64 %6
+  %17 = vec.cast t64 %4
+  %18 = vec.cast.wrap t38 %5
+  %19 = vec.cast.wrap t45 %5
+  %20 = vec.cast.round t62 %7
+  %21 = vec.cast.round t62 %5
+  %22 = vec.cast.round t61 %12
+  %23 = vec.cast t65 %11
+  %24 = vec.cast.sat t52 %11
+  %25 = vec.cast.sat t55 %11
+  %26 = vec.cast.sat t45 %11
+  %27 = vec.cast.sat t52 %13
+  %28 = vec.cast.sat t55 %13
+  %29 = vec.cast.sat t38 %13
+  %30 = vec.cast.sat t41 %13
+  %31 = vec.cast.sat t57 %12
+  %32 = vec.cast.sat t59 %12
+  %33 = vec.cast.sat t91 %12
+  %34 = vec.cast.round t61 %8
+  %35 = vec.cast.round t64 %9
+  %36 = vec.cast.try t80 %5
+  %37 = vec.cast.try t81 %11
+  %38 = vec.cast.try t82 %5
+  %39 = vec.cast.try t83 %12
+  %40 = vec.cast.try t84 %12
+  %41 = vec.cast.try t85 %8
+  %42 = vec.cast.try t86 %12
+  %43 = vec.cast.try t82 %11
+  %44 = make t101 %14 %15 %16 %17 %18 %19 %20 %21 %22 %23 %24 %25 %26 %27 %28 %29 %30 %31 %32 %33 %34 %35 %36 %37 %38 %39 %40 %41 %42 %43
+  ret %44
+}
+fn @9 simd.casts_wide_256(t46, t53, t56, t62, t63, t65) -> t102 needs(avx2) {
+b0(%0: t46, %1: t53, %2: t56, %3: t62, %4: t63, %5: t65):
+  %6 = vec.cast t53 %0
+  %7 = vec.cast.round t63 %2
+  %8 = vec.cast.sat t53 %4
+  %9 = vec.cast.sat t56 %4
+  %10 = vec.cast.sat t52 %5
+  %11 = vec.cast.sat t55 %5
+  %12 = vec.cast t65 %3
+  %13 = make t102 %6 %7 %8 %9 %10 %11 %12
+  ret %13
+}
+fn @10 simd.shape_split_join_widen_narrow(t40, t41, t42, t43, t44, t46, t48, t49, t50, t51, t52, t53, t55, t57, t58, t62, t63, t64) -> t103 needs(avx2) {
+b0(%0: t40, %1: t41, %2: t42, %3: t43, %4: t44, %5: t46, %6: t48, %7: t49, %8: t50, %9: t51, %10: t52, %11: t53, %12: t55, %13: t57, %14: t58, %15: t62, %16: t63, %17: t64):
+  %18 = vec.bitcast t55 %10
+  %19 = vec.bitcast t52 %18
+  %20 = vec.split t76 %11
+  %21 = vec.split t77 %19
+  %22 = vec.split t78 %4
+  %23 = vec.join t53 %10 %19
+  %24 = vec.join t44 %3 %3
+  %25 = vec.join t52 %9 %9
+  %26 = vec.widen_lo t52 %5
+  %27 = vec.widen_hi t52 %5
+  %28 = vec.widen_lo t64 %15
+  %29 = vec.widen_hi t65 %16
+  %30 = vec.narrow_wrap t46 %10 %19
+  %31 = vec.narrow_sat t46 %10 %19
+  %32 = vec.narrow_wrap t50 %12 %12
+  %33 = vec.narrow_sat t50 %12 %12
+  %34 = vec.narrow_wrap t40 %5 %5
+  %35 = vec.narrow_sat t43 %8 %8
+  %36 = vec.narrow_wrap t52 %13 %13
+  %37 = vec.narrow_wrap t53 %14 %14
+  %38 = vec.narrow_sat t47 %11 %11
+  %39 = vec.narrow_wrap t41 %6 %6
+  %40 = vec.narrow_wrap t42 %7 %7
+  %41 = vec.narrow_sat t40 %5 %5
+  %42 = make t103 %18 %19 %20 %21 %22 %23 %24 %25 %26 %27 %28 %29 %30 %31 %32 %33 %34 %35 %36 %37 %38 %39 %40 %41
+  ret %42
+}
+fn @11 simd.permute_lookup_sse(t43, t52, t62, t64, t55, t42, t40) -> t104 {
+b0(%0: t43, %1: t52, %2: t62, %3: t64, %4: t55, %5: t42, %6: t40):
+  %7 = vec.permute t52 %1 3 2 1 0
+  %8 = vec.permute t51 %7 3 0
+  %9 = vec.permute t40 %6 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0
+  %10 = vec.lookup t43 %0 %0
+  %11 = vec.lookup t52 %7 %4
+  %12 = vec.lookup t52 %11 %7
+  %13 = make t104 %7 %8 %9 %10 %11 %12
+  ret %13
+}
+fn @12 simd.permute_lookup_avx_no_avx2(t53, t44, t43, t52) -> t105 needs(avx) {
+b0(%0: t53, %1: t44, %2: t43, %3: t52):
+  %4 = vec.permute t53 %0 7 6 5 4 3 2 1 0
+  %5 = vec.permute t44 %2 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0
+  %6 = make t105 %4 %5
+  ret %6
+}
+fn @13 simd.permute_lookup_avx2(t53, t44, t43, t52) -> t106 needs(avx2) {
+b0(%0: t53, %1: t44, %2: t43, %3: t52):
+  %4 = vec.permute t53 %0 7 6 5 4 3 2 1 0
+  %5 = vec.permute t52 %4 7 0 5 2
+  %6 = vec.permute t44 %2 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0
+  %7 = vec.permute t44 %1 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0 31 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16
+  %8 = vec.permute t44 %7 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+  %9 = vec.lookup t44 %8 %1
+  %10 = make t106 %4 %5 %6 %7 %8 %9
+  ret %10
+}
+fn @14 simd.masks_sse(t66, t67, t69, t70, t72, t74, t52, t43, t93, t8) -> t107 {
+b0(%0: t66, %1: t67, %2: t69, %3: t70, %4: t72, %5: t74, %6: t52, %7: t43, %8: t93, %9: t8):
+  %10 = mask.all t67
+  %11 = mask.none t70
+  %12 = mask.all t72
+  %13 = mask.none t74
+  %14 = mask.select t52 %12 %6 %6
+  %15 = mask.select t72 %4 %12 %4
+  %16 = mask.to_bits t3 %10
+  %17 = mask.to_bits t1 %11
+  %18 = mask.to_bits t1 %12
+  %19 = mask.to_bits t1 %13
+  %20 = mask.to_bits t1 %0
+  %21 = mask.to_bits t1 %2
+  %22 = mask.to_vec t52 %12
+  %23 = mask.first_n t67 %9
+  %24 = mask.first_n t70 5
+  %25 = mask.rewiden t69 %12
+  %26 = mask.rewiden t72 %25
+  %27 = load t67 %8
+  %28 = mask.to_bits t3 %27
+  %29 = make t107 %14 %15 %16 %17 %18 %19 %20 %21 %22 %23 %24 %25 %26 %28
+  ret %29
+}
+fn @15 simd.masks_avx_no_avx2(t68, t71, t73, t75, t53, t65, t94, t8) -> t108 needs(avx) {
+b0(%0: t68, %1: t71, %2: t73, %3: t75, %4: t53, %5: t65, %6: t94, %7: t8):
+  %8 = mask.all t68
+  %9 = mask.none t73
+  %10 = mask.select t53 %2 %4 %4
+  %11 = mask.select t65 %3 %5 %5
+  %12 = mask.to_bits t5 %8
+  %13 = mask.to_bits t3 %1
+  %14 = mask.to_bits t1 %2
+  %15 = mask.to_bits t1 %3
+  %16 = mask.first_n t68 %7
+  %17 = mask.first_n t73 3
+  %18 = load t73 %6
+  %19 = mask.select t53 %18 %10 %4
+  %20 = make t108 %8 %9 %10 %11 %12 %13 %14 %15 %16 %17 %18 %19
+  ret %20
+}
+fn @16 simd.masks_avx2_bmi2(t68, t70, t71, t73, t75, t67, t53, t63, t8) -> t109 needs(avx2, bmi2) {
+b0(%0: t68, %1: t70, %2: t71, %3: t73, %4: t75, %5: t67, %6: t53, %7: t63, %8: t8):
+  %9 = mask.all t68
+  %10 = mask.none t71
+  %11 = mask.select t53 %3 %6 %6
+  %12 = mask.to_bits t5 %9
+  %13 = mask.to_bits t3 %10
+  %14 = mask.to_bits t1 %3
+  %15 = mask.to_bits t1 %4
+  %16 = mask.to_bits t1 %1
+  %17 = mask.first_n t68 %8
+  %18 = mask.first_n t71 9
+  %19 = mask.rewiden t71 %5
+  %20 = mask.rewiden t67 %19
+  %21 = mask.to_vec t53 %3
+  %22 = call t95 @1 %11 %7 %3
+  %23 = get t53 %22 0
+  %24 = make t109 %9 %10 %11 %12 %13 %14 %15 %16 %17 %18 %19 %20 %21 %23
+  ret %24
+}

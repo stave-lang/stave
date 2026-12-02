@@ -5,70 +5,811 @@
 // `mask.rewiden`. The `v_*` entries are called by `dispatch`; `vmask_bits` is shared.
 import asm;
 import cg;
+import inst;
+import lay;
+import be.layout;
+import ir.arith;
+import ir.generated.ir_text_terminals as tk;
+import ir.vtypes;
 import simd;
+import std.mem;
+import std.vec;
+import vex;
+import vex_ops;
+
+fn vec_cast_kind(op: u16) -> Result<u8, cg.Fault> {
+    if op == tk.IR_T_VEC_DOT_CAST { return Result.Ok(vtypes.C_EXACT); }
+    if op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP { return Result.Ok(vtypes.C_WRAP); }
+    if op == tk.IR_T_VEC_DOT_CAST_DOT_SAT { return Result.Ok(vtypes.C_SAT); }
+    if op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND { return Result.Ok(vtypes.C_ROUND); }
+    if op == tk.IR_T_VEC_DOT_CAST_DOT_TRY { return Result.Ok(vtypes.C_TRY); }
+    return Result.Err(cg.bad("not a vec.cast op"));
+}
+
+// Whether a lane cast has a packed form: every one but `cast.try` (its result depends on the
+// first failing lane) and the conversions between floats and 64-bit ints.
+fn cast_packed(kind: u8, fsh: simd.Sh, to: simd.Sh) -> bool {
+    if kind == vtypes.C_TRY { return false; }
+    if fsh.lane.k == vtypes.K_INT && to.lane.k == vtypes.K_FLOAT { return fsh.w < 8; }
+    if fsh.lane.k == vtypes.K_FLOAT && to.lane.k == vtypes.K_INT { return to.w < 8; }
+    return true;
+}
+
+fn home_base(m: asm.Mem) -> Result<(asm.Gpr, i32), cg.Fault> {
+    match m {
+        asm.Mem.Sib.{ base, index, disp } => {
+            if index.is_some() { return Result.Err(cg.bad("internal: vector home address")); }
+            match base {
+                Option.Some(b) => { return Result.Ok((b, disp)); }
+                Option.None => { return Result.Err(cg.bad("internal: vector home address")); }
+            }
+        }
+        asm.Mem.Rip.{ target: _, disp: _ } => { return Result.Err(cg.bad("internal: vector home address")); }
+    }
+}
 
 impl cg.Cg {
-    // The vector cast `op` (`vec.cast` .. `vec.cast.wrap`) of a to type rt.
+    // Keeps the low `tw` bytes of each `fw`-byte lane of x, packed low. Clobbers `cg.xs0()`,
+    // `cg.xs1()`.
+    fn vtrunc(&mut self, x: asm.Xmm, fw: u32, tw: u32, wide: bool) -> Result<(), cg.Fault> {
+        let mut ctl = [0x80u8; 16];
+        for j in 0..(16u32 / fw) {
+            for b in 0..tw {
+                ctl[(j * tw + b) as usize] = (j * fw + b) as% u8;
+            }
+        }
+        self.vconst(cg.xs0(), wide, &ctl)?;
+        self.vb(vex_ops.VBin.Pshufb, wide, x, cg.xs0())?;
+        if wide {
+            // each half has its lanes packed low: those of the upper half go right above
+            self.vhigh(cg.xs1(), x)?;
+            let packed_bytes = 16 * tw / fw;
+            let op = if packed_bytes == 8 then vex_ops.VBin.Punpcklqdq else if packed_bytes == 4 then vex_ops.VBin.Punpckldq else vex_ops.VBin.Punpcklwd;
+            self.vb(op, false, x, cg.xs1())?;
+        }
+        return Result.Ok(());
+    }
+
+    // Clamps the lanes of x (of shape sh, lane type s) to the range of t. c is a free register;
+    // clobbers `cg.xs0()`, `cg.xs1()`.
+    fn vclamp(&mut self, x: asm.Xmm, c: asm.Xmm, sh: simd.Sh, s: arith.IntTy, t: arith.IntTy) -> Result<(), cg.Fault> {
+        let wide = sh.wide();
+        let mut clamp_hi = false;
+        match arith.wide_cmp(tk.IR_T_KW_LT, t.max(), s.max()) {
+            Result.Ok(v) => { clamp_hi = v != 0; }
+            Result.Err(_) => {}
+        }
+        if clamp_hi {
+            self.vsplat(c, wide, sh.w, t.max().lo)?;
+            self.viminmax(sh.w, s.signed, wide, true, x, c)?;
+        }
+        let mut clamp_lo = false;
+        match arith.wide_cmp(tk.IR_T_KW_LT, s.min(), t.min()) {
+            Result.Ok(v) => { clamp_lo = v != 0; }
+            Result.Err(_) => {}
+        }
+        if clamp_lo {
+            self.vsplat(c, wide, sh.w, t.min().lo)?;
+            self.viminmax(sh.w, s.signed, wide, false, x, c)?;
+        }
+        return Result.Ok(());
+    }
+
+    // x = x with its NaN lanes replaced by +0. Clobbers `cg.xs0()`.
+    fn vnan_zero(&mut self, p: inst.Prec, wide: bool, x: asm.Xmm) -> Result<(), cg.Fault> {
+        self.vmov(wide, cg.xs0(), x)?;
+        let cmp = match p {
+            inst.Prec.F32 => vex_ops.VBinI.Cmpps,
+            inst.Prec.F64 => vex_ops.VBinI.Cmppd,
+        };
+        self.vbi(cmp, wide, cg.xs0(), x, vex_ops.CMP_ORD)?;
+        return self.vb(vex_ops.VBin.Pand, wide, x, cg.xs0());
+    }
+
+    // The casts of `cast_packed`.
+    fn v_cast_packed(&mut self, kind: u8, a: cg.Opnd, fsh: simd.Sh, to: simd.Sh, rv: u32) -> Result<(), cg.Fault> {
+        let x = self.vget(a, fsh.size)?;
+        if fsh.lane.k == vtypes.K_INT && to.lane.k == vtypes.K_INT {
+            let s = self.vint(fsh)?;
+            let t = self.vint(to)?;
+            if kind == vtypes.C_SAT {
+                let c = self.alloc_x()?;
+                self.vclamp(x, c, fsh, s, t)?;
+            }
+            if to.w > fsh.w {
+                self.vu_x(simd.pmovx(fsh.w, to.w, s.signed), to.wide(), x, x)?;
+            } else if to.w < fsh.w {
+                self.vtrunc(x, fsh.w, to.w, fsh.wide())?;
+            }
+            return self.vput(rv, x, to.size);
+        }
+        if fsh.lane.k == vtypes.K_INT && to.lane.k == vtypes.K_FLOAT {
+            let s = self.vint(fsh)?;
+            let p = self.vprec(to)?;
+            let f32_p = match p {
+                inst.Prec.F32 => true,
+                inst.Prec.F64 => false,
+            };
+            // 32-bit lanes: in an `xmm` for `cvtdq2pd`, at the result's width for `cvtdq2ps`
+            let dw = f32_p && to.wide();
+            if fsh.w < 4 {
+                self.vu_x(simd.pmovx(fsh.w, 4, s.signed), dw, x, x)?;
+            }
+            let unsigned = fsh.w == 4 && !s.signed;
+            if f32_p && !unsigned {
+                self.vu(vex_ops.VUn.Cvtdq2ps, dw, x, x)?;
+            } else if f32_p && unsigned {
+                // high half * 2^16 + low half: both terms are exact, the sum rounds once
+                self.vmov(dw, cg.xs1(), x)?;
+                self.vsh(vex_ops.VShiftI.Psrld, dw, cg.xs1(), 16)?;
+                self.vu(vex_ops.VUn.Cvtdq2ps, dw, cg.xs1(), cg.xs1())?;
+                self.vsplat(cg.xs0(), dw, 4, mem.f32_bits(65536.0f32) as u64)?;
+                self.vb(vex_ops.VBin.Mulps, dw, cg.xs1(), cg.xs0())?;
+                self.vsplat(cg.xs0(), dw, 4, 0xffff)?;
+                self.vb(vex_ops.VBin.Pand, dw, x, cg.xs0())?;
+                self.vu(vex_ops.VUn.Cvtdq2ps, dw, x, x)?;
+                self.vb(vex_ops.VBin.Addps, dw, x, cg.xs1())?;
+            } else if !f32_p && !unsigned {
+                self.vu_x(vex_ops.VUn.Cvtdq2pd, to.wide(), x, x)?;
+            } else {
+                // the lane less 2^31 as a signed one, then 2^31 added back: both exact
+                self.vsplat(cg.xs0(), false, 4, 1u64 << 31)?;
+                self.vb(vex_ops.VBin.Pxor, false, x, cg.xs0())?;
+                self.vu_x(vex_ops.VUn.Cvtdq2pd, to.wide(), x, x)?;
+                self.vsplat(cg.xs0(), to.wide(), 8, mem.f64_bits(2147483648.0f64))?;
+                self.vb(vex_ops.VBin.Addpd, to.wide(), x, cg.xs0())?;
+            }
+            return self.vput(rv, x, to.size);
+        }
+        if fsh.lane.k == vtypes.K_FLOAT && to.lane.k == vtypes.K_INT {
+            let t = self.vint(to)?;
+            let p = self.vprec(fsh)?;
+            let f32_p = match p {
+                inst.Prec.F32 => true,
+                inst.Prec.F64 => false,
+            };
+            let wide = fsh.wide();
+            let r = self.alloc_x()?;
+            let min = if f32_p then vex_ops.VBin.Minps else vex_ops.VBin.Minpd;
+            let max = if f32_p then vex_ops.VBin.Maxps else vex_ops.VBin.Maxpd;
+            if f32_p && to.w == 4 && !t.signed {
+                // `maxps` gives its second operand for a NaN: NaN and negative lanes are 0
+                self.vzero(cg.xs0())?;
+                self.vb(max, wide, x, cg.xs0())?;
+                // r = the lanes below 2^31; x = the lanes from 2^31 on less 2^31. Out of range
+                // `cvttps2dq` gives the sign bit alone, which marks the lanes of r that take x
+                // and the lanes of x (2^32 and above) that saturate.
+                self.vu(vex_ops.VUn.Cvttps2dq, wide, r, x)?;
+                self.vsplat(cg.xs0(), wide, 4, mem.f32_bits(2147483648.0f32) as u64)?;
+                self.vb(vex_ops.VBin.Subps, wide, x, cg.xs0())?;
+                self.vu(vex_ops.VUn.Cvttps2dq, wide, x, x)?;
+                self.vmov(wide, cg.xs0(), x)?;
+                self.vsh(vex_ops.VShiftI.Psrad, wide, cg.xs0(), 31)?;
+                self.vb(vex_ops.VBin.Por, wide, x, cg.xs0())?;
+                self.vmov(wide, cg.xs0(), r)?;
+                self.vsh(vex_ops.VShiftI.Psrad, wide, cg.xs0(), 31)?;
+                self.vb(vex_ops.VBin.Pand, wide, x, cg.xs0())?;
+                self.vb(vex_ops.VBin.Por, wide, r, x)?;
+            } else if f32_p && to.w == 4 && t.signed {
+                self.vnan_zero(p, wide, x)?;
+                // out of range `cvttps2dq` gives MIN: the lanes from 2^31 on flip to MAX
+                self.vu(vex_ops.VUn.Cvttps2dq, wide, r, x)?;
+                self.vsplat(cg.xs0(), wide, 4, mem.f32_bits(2147483648.0f32) as u64)?;
+                self.vbi(vex_ops.VBinI.Cmpps, wide, cg.xs0(), x, vex_ops.CMP_LE)?;
+                self.vb(vex_ops.VBin.Pxor, wide, r, cg.xs0())?;
+            } else {
+                // the bounds of the target are exact in the source format
+                self.vnan_zero(p, wide, x)?;
+                let tmin = t.min().lo as% i64;
+                let tmax = t.max().lo as% i64;
+                let lo_bits = if f32_p then (mem.f32_bits(tmin as~ f32) as u64) else mem.f64_bits(tmin as~ f64);
+                let hi_bits = if f32_p then (mem.f32_bits(tmax as~ f32) as u64) else mem.f64_bits(tmax as~ f64);
+                self.vsplat(cg.xs0(), wide, fsh.w, lo_bits)?;
+                self.vb(max, wide, x, cg.xs0())?;
+                self.vsplat(cg.xs0(), wide, fsh.w, hi_bits)?;
+                self.vb(min, wide, x, cg.xs0())?;
+                if f32_p {
+                    self.vu(vex_ops.VUn.Cvttps2dq, wide, r, x)?;
+                    if to.w < 4 { self.vtrunc(r, 4, to.w, wide)?; }
+                } else {
+                    // `cvttpd2dq` gives signed lanes: an unsigned 32-bit one is truncated first
+                    // (the subtraction is then exact) and moved by 2^31
+                    let unsigned = to.w == 4 && !t.signed;
+                    if unsigned {
+                        self.vui(vex_ops.VUnI.Roundpd, wide, x, x, 11)?;
+                        self.vsplat(cg.xs0(), wide, 8, mem.f64_bits(-2147483648.0f64))?;
+                        self.vb(vex_ops.VBin.Addpd, wide, x, cg.xs0())?;
+                    }
+                    self.vcvt_n(vex_ops.VCvtN.Cvttpd2dq, wide, r, x)?;
+                    if unsigned {
+                        self.vsplat(cg.xs0(), false, 4, 1u64 << 31)?;
+                        self.vb(vex_ops.VBin.Pxor, false, r, cg.xs0())?;
+                    }
+                    if to.w < 4 { self.vtrunc(r, 4, to.w, false)?; }
+                }
+            }
+            return self.vput(rv, r, to.size);
+        }
+        let fp = self.vprec(fsh)?;
+        let tp = self.vprec(to)?;
+        let f_f32 = match fp {
+            inst.Prec.F32 => true,
+            inst.Prec.F64 => false,
+        };
+        let t_f32 = match tp {
+            inst.Prec.F32 => true,
+            inst.Prec.F64 => false,
+        };
+        if f_f32 && !t_f32 {
+            self.vu_x(vex_ops.VUn.Cvtps2pd, to.wide(), x, x)?;
+        } else if !f_f32 && t_f32 {
+            self.vcvt_n(vex_ops.VCvtN.Cvtpd2ps, fsh.wide(), x, x)?;
+        }
+        return self.vput(rv, x, to.size);
+    }
+
+    // The vector cast `op` (`vec.cast` .. `vec.cast.wrap`) of a to type rt: packed where
+    // `cast_packed`, else the register-level sequences of `cast` lane by lane. `cast.try` gives
+    // `None` at the first lane without a value.
     pub fn v_cast(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_cast"));
+        let kind = vec_cast_kind(op)?;
+        let fsh = self.voshape(a)?;
+        if kind != vtypes.C_TRY {
+            let to = self.vshape(rt)?;
+            if cast_packed(kind, fsh, to) {
+                return self.v_cast_packed(kind, a, fsh, to, rv);
+            }
+        }
+        let mut has_opt = false;
+        let mut none: u32 = 0;
+        let mut some: u32 = 0;
+        let mut payload_ty = rt;
+        if kind == vtypes.C_TRY {
+            match self.option_shape(rt) {
+                Result.Ok(o) => {
+                    let (n, s, p) = o;
+                    has_opt = true;
+                    none = n;
+                    some = s;
+                    payload_ty = p;
+                }
+                Result.Err(_) => { return Result.Err(cg.bad("vec.cast.try result must be an Option")); }
+            }
+        }
+        let to = self.vshape(payload_ty)?;
+        let src = self.vmem(a)?;
+        // Every register is taken before the first branch.
+        let r = self.alloc_g()?;
+        let t2 = self.alloc_g()?;
+        let x = self.alloc_x()?;
+        let mut dst = asm.Mem.base(asm.RBP, 0);
+        let mut tag_home = asm.Mem.base(asm.RBP, 0);
+        if has_opt {
+            let (d, off, _) = self.option_home(rt, some, rv)?;
+            tag_home = d;
+            dst = cg.disp(d, off)?;
+        } else {
+            dst = self.def_mem(rv)?;
+        }
+        let fail = self.a.new_label();
+        for k in 0..fsh.n {
+            let sm = simd.lane(src, k, fsh.w)?;
+            let dm = simd.lane(dst, k, to.w)?;
+            if fsh.lane.k == vtypes.K_INT && to.lane.k == vtypes.K_INT {
+                let s = self.vint(fsh)?;
+                let t = self.vint(to)?;
+                self.sized_load(r, sm, fsh.w as% u8, s.signed)?;
+                if kind == vtypes.C_SAT {
+                    self.sat_clamp(r, s, t)?;
+                } else if kind == vtypes.C_TRY {
+                    self.range_jump(r, s, t, fail)?;
+                }
+                cg.ck(self.a.mov_mr(simd.size_of(to.w), dm, r))?;
+            } else if fsh.lane.k == vtypes.K_FLOAT && to.lane.k == vtypes.K_INT {
+                let t = self.vint(to)?;
+                // the lane as f64 in cg.xs0()
+                match self.vprec(fsh)? {
+                    inst.Prec.F64 => { cg.ck(self.a.movs(inst.Prec.F64, cg.xs0(), asm.XRm.M(sm)))?; }
+                    inst.Prec.F32 => { cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.M(sm)))?; }
+                }
+                if kind == vtypes.C_TRY {
+                    let some_lbl = self.a.new_label();
+                    self.float_try_int(r, t, fail, some_lbl)?;
+                    cg.ck(self.a.bind(some_lbl))?;
+                } else {
+                    self.f64_to_int_sat(r, t)?;
+                }
+                cg.ck(self.a.mov_mr(simd.size_of(to.w), dm, r))?;
+            } else if fsh.lane.k == vtypes.K_INT && to.lane.k == vtypes.K_FLOAT {
+                let s = self.vint(fsh)?;
+                let p = self.vprec(to)?;
+                self.sized_load(r, sm, fsh.w as% u8, s.signed)?;
+                if kind == vtypes.C_TRY {
+                    // exact iff the magnitude's set bits span at most the mantissa
+                    let lexact = self.a.new_label();
+                    self.a.mov_rr(asm.Size.Q, cg.S0, r);
+                    if s.signed {
+                        self.a.mov_rr(asm.Size.Q, cg.S1, cg.S0);
+                        cg.ck(self.a.shift_ri(inst.ShiftOp.Sar, asm.Size.Q, asm.Rm.R(cg.S1), 63))?;
+                        self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, cg.S0, cg.S1);
+                        self.a.alu_rr(inst.AluOp.Sub, asm.Size.Q, cg.S0, cg.S1);
+                    }
+                    self.a.test_rr(asm.Size.Q, cg.S0, cg.S0);
+                    cg.ck(self.a.jcc(asm.Cond.E, lexact))?;
+                    cg.ck(self.a.bsr(asm.Size.Q, cg.S1, asm.Rm.R(cg.S0)))?;
+                    cg.ck(self.a.bsf(asm.Size.Q, t2, asm.Rm.R(cg.S0)))?;
+                    self.a.alu_rr(inst.AluOp.Sub, asm.Size.Q, cg.S1, t2);
+                    let digits: i64 = match p {
+                        inst.Prec.F32 => 24i64,
+                        inst.Prec.F64 => 53i64,
+                    };
+                    cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, cg.S1, digits))?;
+                    cg.ck(self.a.jcc(asm.Cond.Ae, fail))?;
+                    cg.ck(self.a.bind(lexact))?;
+                }
+                self.cvt_int(p, x, r, s)?;
+                cg.ck(self.a.movs_store(p, dm, x))?;
+            } else {
+                let fp = self.vprec(fsh)?;
+                let tp = self.vprec(to)?;
+                let fp_f32 = match fp {
+                    inst.Prec.F32 => true,
+                    inst.Prec.F64 => false,
+                };
+                let tp_f32 = match tp {
+                    inst.Prec.F32 => true,
+                    inst.Prec.F64 => false,
+                };
+                if fp_f32 == tp_f32 {
+                    cg.ck(self.a.movs(fp, x, asm.XRm.M(sm)))?;
+                } else if kind == vtypes.C_TRY && !fp_f32 {
+                    // exact iff the rounded value widens back to the lane
+                    cg.ck(self.a.cvts2s(inst.Prec.F64, x, asm.XRm.M(sm)))?;
+                    cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.X(x)))?;
+                    cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.M(sm)))?;
+                    cg.ck(self.a.jcc(asm.Cond.Ne, fail))?;
+                } else {
+                    cg.ck(self.a.cvts2s(fp, x, asm.XRm.M(sm)))?;
+                }
+                cg.ck(self.a.movs_store(tp, dm, x))?;
+            }
+        }
+        if has_opt {
+            let end = self.a.new_label();
+            self.store_imm(tag_home, 4, some as i64)?;
+            cg.ck(self.a.jmp(end))?;
+            cg.ck(self.a.bind(fail))?;
+            self.store_imm(tag_home, 4, none as i64)?;
+            return cg.ck(self.a.bind(end));
+        }
+        return cg.ck(self.a.bind(fail));
     }
 
     // `vec.bitcast`, `mask.to_vec`: the same bytes as type rt.
     pub fn v_copy(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_copy"));
+        let sh = self.vshape(rt)?;
+        let x = self.vget(a, sh.size)?;
+        return self.vput(rv, x, sh.size);
     }
 
     pub fn v_split(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_split"));
+        let sh = self.voshape(a)?;
+        self.layout_of(rt)?;
+        let l = &self.cx.layouts;
+        let (ok, _, _, lsh) = lay.of(l, rt);
+        if !ok || lsh != layout.SH_FIELDS || lay.fields(l, rt) != 2 {
+            return Result.Err(cg.bad("split result must be a pair"));
+        }
+        let (ok0, off0, _) = lay.field(l, rt, 0);
+        let (ok1, off1, _) = lay.field(l, rt, 1);
+        if !ok0 || !ok1 { return Result.Err(cg.bad("split result must be a pair")); }
+        let h = sh.size / 2;
+        let m = self.vmem(a)?;
+        let d = self.def_mem(rv)?;
+        self.copy_mem(cg.disp(d, off0 as% i64)?, cg.MSrc.Mem(m), h)?;
+        return self.copy_mem(cg.disp(d, off1 as% i64)?, cg.MSrc.Mem(cg.disp(m, h as i64)?), h);
     }
 
     pub fn v_join(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_join"));
+        let sh = self.vshape(rt)?;
+        let h = sh.size / 2;
+        let ma = self.vmem(a)?;
+        let mb = self.vmem(b)?;
+        let d = self.def_mem(rv)?;
+        self.copy_mem(d, cg.MSrc.Mem(ma), h)?;
+        return self.copy_mem(cg.disp(d, h as i64)?, cg.MSrc.Mem(mb), h);
     }
 
-    // `vec.widen_lo` (`hi`: `vec.widen_hi`).
+    // `vec.widen_lo` (`hi`: `vec.widen_hi`): the low or high half of the lanes, each converted
+    // exactly to the double-width lane.
     pub fn v_widen(&mut self, hi: bool, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_widen"));
+        let fsh = self.voshape(a)?;
+        let to = self.vshape(rt)?;
+        let x = self.vget(a, fsh.size)?;
+        if hi {
+            if fsh.wide() {
+                self.vhigh(x, x)?;
+            } else {
+                self.vsh(vex_ops.VShiftI.Psrldq, false, x, (fsh.size / 2) as% u8)?;
+            }
+        }
+        let op = if fsh.lane.k == vtypes.K_FLOAT then vex_ops.VUn.Cvtps2pd else simd.pmovx(fsh.w, to.w, fsh.lane.signed);
+        self.vu_x(op, to.wide(), x, x)?;
+        return self.vput(rv, x, to.size);
     }
 
-    // `vec.narrow_wrap` (`sat`: `vec.narrow_sat`).
+    // `vec.narrow_wrap` (`sat`: `vec.narrow_sat`): the lanes of a then b, truncated or saturated
+    // to the half-width lane. `pack*` saturates signed lanes to the signed (`packss*`) or the
+    // unsigned (`packus*`) range, so unsigned saturation clamps first and truncation masks first;
+    // 64-bit lanes have no pack: they are clamped, then `shufps` picks their low halves.
     pub fn v_narrow(&mut self, sat: bool, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_narrow"));
+        let to = self.vshape(rt)?;
+        let fsh = self.voshape(a)?;
+        let t = self.vint(to)?;
+        let s = self.vint(fsh)?;
+        let wide = fsh.wide();
+        let x = self.vget(a, fsh.size)?;
+        let mut xb = self.vget(b, fsh.size)?;
+        let c = self.alloc_x()?;
+        if fsh.size < 16 {
+            // both operands fit one register, the lanes of b right above those of a
+            let op = if fsh.size == 8 then vex_ops.VBin.Punpcklqdq else if fsh.size == 4 then vex_ops.VBin.Punpckldq else vex_ops.VBin.Punpcklwd;
+            self.vb(op, false, x, xb)?;
+            xb = x;
+        }
+        let count: usize = if xb.num() == x.num() then 1 else 2;
+        let srcs = [x, xb];
+        if sat && fsh.w == 8 {
+            for k in 0..count {
+                self.vclamp(srcs[k], c, fsh, s, t)?;
+            }
+        } else if !(sat && s.signed) && fsh.w < 8 {
+            let op = if !sat then vex_ops.VBin.Pand else if fsh.w == 2 then vex_ops.VBin.Pminuw else vex_ops.VBin.Pminud;
+            self.vsplat(c, wide, fsh.w, to.ones())?;
+            for k in 0..count {
+                self.vb(op, wide, srcs[k], c)?;
+            }
+        }
+        if fsh.w == 2 {
+            let pk = if sat && s.signed then vex_ops.VBin.Packsswb else vex_ops.VBin.Packuswb;
+            self.vb(pk, wide, x, xb)?;
+        } else if fsh.w == 4 {
+            let pk = if sat && s.signed then vex_ops.VBin.Packssdw else vex_ops.VBin.Packusdw;
+            self.vb(pk, wide, x, xb)?;
+        } else {
+            self.vbi(vex_ops.VBinI.Shufps, wide, x, xb, 0x88)?;
+        }
+        if wide {
+            // each 128-bit half holds its part of a then of b
+            self.vui(vex_ops.VUnI.Permq, true, x, x, 0xd8)?;
+        }
+        return self.vput(rv, x, to.size);
     }
 
     // `vec.permute`: `args` are the vector, then the lane indices.
     pub fn v_permute(&mut self, args: cg.Args, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_permute"));
+        let to = self.vshape(rt)?;
+        if args.n == 0 { return Result.Err(cg.bad("permute operand")); }
+        let a = self.arg(args, 0)?;
+        let fsh = self.voshape(a)?;
+        let w = to.w as usize;
+        let mut ks = vec.Vec::<usize>.with_capacity(to.n as usize);
+        for j in 1..args.n {
+            let ko = self.arg(args, j)?;
+            match self.int_const(ko) {
+                Option.Some(c) => {
+                    if c.hi != 0 || c.lo >= (fsh.n as u64) { return Result.Err(cg.bad("permute index")); }
+                    ks.push(c.lo as usize);
+                }
+                Option.None => { return Result.Err(cg.bad("permute index")); }
+            }
+        }
+        let ksa = ks.as_slice();
+        if ksa.len() != (to.n as usize) || fsh.w != to.w { return Result.Err(cg.bad("permute shape")); }
+        // the source byte of each result byte
+        let mut has_src = [false; 32];
+        let mut src_b = [0u8; 32];
+        for j in 0..ksa.len() {
+            let k = ksa[j];
+            for b in 0..w {
+                has_src[j * w + b] = true;
+                src_b[j * w + b] = (k * w + b) as% u8;
+            }
+        }
+        if (fsh.wide() || to.wide()) && !self.fx.avx2 {
+            // no shuffle moves lanes between the halves of a `ymm` without AVX2: lane by lane
+            let m = self.vmem(a)?;
+            let d = self.def_mem(rv)?;
+            for j in 0..ksa.len() {
+                self.sized_load(cg.S0, simd.lane(m, ksa[j] as% u32, to.w)?, to.w as% u8, false)?;
+                cg.ck(self.a.mov_mr(simd.size_of(to.w), simd.lane(d, j as% u32, to.w)?, cg.S0))?;
+            }
+            return Result.Ok(());
+        }
+        let x = self.vget(a, fsh.size)?;
+        if !fsh.wide() && !to.wide() {
+            let mut ctl = [0u8; 16];
+            for i in 0..16usize {
+                ctl[i] = if has_src[i] then src_b[i] else 0x80u8;
+            }
+            self.vconst(cg.xs0(), false, &ctl)?;
+            self.vb(vex_ops.VBin.Pshufb, false, x, cg.xs0())?;
+            return self.vput(rv, x, to.size);
+        }
+        if w >= 4 {
+            let mut idx = [0u8; 32];
+            for d in 0..8usize {
+                idx[d * 4] = if has_src[d * 4] then src_b[d * 4] / 4 else 0u8;
+            }
+            self.vconst(cg.xs0(), true, &idx)?;
+            self.vb3(vex_ops.VBin.Permd, true, x, cg.xs0(), x)?;
+            return self.vput(rv, x, to.size);
+        }
+        if !fsh.wide() {
+            // the operand in both halves: every byte shuffle is within a half
+            self.vui(vex_ops.VUnI.Permq, true, x, x, 0x44)?;
+            let mut ctl = [0u8; 32];
+            for i in 0..32usize {
+                ctl[i] = if has_src[i] then src_b[i] else 0x80u8;
+            }
+            self.vconst(cg.xs0(), true, &ctl)?;
+            self.vb(vex_ops.VBin.Pshufb, true, x, cg.xs0())?;
+            return self.vput(rv, x, to.size);
+        }
+        // `pshufb` shuffles within each half: bytes that stay in their half come from the
+        // operand, the others from the operand with its halves swapped
+        let mut same = [0x80u8; 32];
+        let mut other = [0x80u8; 32];
+        let mut any_other = false;
+        for i in 0..32usize {
+            if has_src[i] {
+                let b = src_b[i];
+                let swapped = ((b as usize) / 16) != (i / 16);
+                if swapped {
+                    other[i] = b % 16;
+                    any_other = true;
+                } else {
+                    same[i] = b % 16;
+                }
+            }
+        }
+        if !any_other {
+            self.vconst(cg.xs0(), true, &same)?;
+            self.vb(vex_ops.VBin.Pshufb, true, x, cg.xs0())?;
+            return self.vput(rv, x, to.size);
+        }
+        let sw = self.alloc_x()?;
+        self.vui(vex_ops.VUnI.Permq, true, sw, x, 0x4e)?;
+        self.vconst(cg.xs0(), true, &same)?;
+        self.vb(vex_ops.VBin.Pshufb, true, x, cg.xs0())?;
+        self.vconst(cg.xs0(), true, &other)?;
+        self.vb(vex_ops.VBin.Pshufb, true, sw, cg.xs0())?;
+        self.vb(vex_ops.VBin.Por, true, x, sw)?;
+        return self.vput(rv, x, to.size);
     }
 
+    // Lane j = tbl[idx[j]], zero for an index outside the table (a negative one too).
     pub fn v_lookup(&mut self, tbl: cg.Opnd, idx: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_lookup"));
+        let sh = self.vshape(rt)?;
+        let ish = self.voshape(idx)?;
+        let it = self.vint(ish)?;
+        if sh.w == 1 && ish.w == 1 { return self.vlookup_bytes(tbl, idx, sh, rv); }
+        let mt = self.vmem(tbl)?;
+        let mi = self.vmem(idx)?;
+        let (tb, td) = home_base(mt)?;
+        let r = self.alloc_g()?;
+        let d = self.def_mem(rv)?;
+        for j in 0..sh.n {
+            let skip = self.a.new_label();
+            self.sized_load(r, simd.lane(mi, j, ish.w)?, ish.w as% u8, it.signed)?;
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, cg.S0, cg.S0);
+            cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, r, sh.n as i64))?;
+            cg.ck(self.a.jcc(asm.Cond.Ae, skip))?;
+            self.sized_load(cg.S0, asm.Mem.index(tb, r, simd.scale_of(sh.w), td), sh.w as% u8, false)?;
+            cg.ck(self.a.bind(skip))?;
+            cg.ck(self.a.mov_mr(simd.size_of(sh.w), simd.lane(d, j, sh.w)?, cg.S0))?;
+        }
+        return Result.Ok(());
     }
 
-    // `vec.compress` (`expand`: `vec.expand`) of a by the mask m.
+    // A lookup of byte lanes through byte indices with `pshufb`, which gives zero for an index byte
+    // with its top bit set and else takes the low four bits: adding 0x70 with unsigned saturation
+    // sets the top bit of every index from 16 on and leaves the low four bits of the others. A table
+    // of fewer than 16 lanes has zeros above it in its register; one of 32 lanes is looked up half
+    // by half, the upper half with bit 4 of the indices flipped.
+    fn vlookup_bytes(&mut self, tbl: cg.Opnd, idx: cg.Opnd, sh: simd.Sh, rv: u32) -> Result<(), cg.Fault> {
+        let wide = sh.wide();
+        let t = self.vget(tbl, sh.size)?;
+        let i = self.vget(idx, sh.size)?;
+        self.vsplat(cg.xs0(), wide, 1, 0x70)?;
+        if !wide {
+            self.vb(vex_ops.VBin.Paddusb, false, i, cg.xs0())?;
+            self.vb(vex_ops.VBin.Pshufb, false, t, i)?;
+            return self.vput(rv, t, sh.size);
+        }
+        let hi = self.alloc_x()?;
+        self.vui(vex_ops.VUnI.Permq, true, hi, t, 0xee)?;
+        self.vui(vex_ops.VUnI.Permq, true, t, t, 0x44)?;
+        self.vsplat(cg.xs1(), true, 1, 0x10)?;
+        self.vb(vex_ops.VBin.Pxor, true, cg.xs1(), i)?;
+        self.vb(vex_ops.VBin.Paddusb, true, cg.xs1(), cg.xs0())?;
+        self.vb(vex_ops.VBin.Paddusb, true, i, cg.xs0())?;
+        self.vb(vex_ops.VBin.Pshufb, true, t, i)?;
+        self.vb(vex_ops.VBin.Pshufb, true, hi, cg.xs1())?;
+        self.vb(vex_ops.VBin.Por, true, t, hi)?;
+        return self.vput(rv, t, sh.size);
+    }
+
+    // `vec.compress` (`expand`: `vec.expand`) of a by the mask m: the active lanes packed low or
+    // the low lanes spread to the active positions; other lanes zero. Table-driven where the
+    // shape has tables, else lane by lane with a running count of active lanes.
     pub fn v_compress(&mut self, expand: bool, a: cg.Opnd, m: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_compress"));
+        if self.v_compress_packed(expand, a, m, rt, rv)? { return Result.Ok(()); }
+        let sh = self.vshape(rt)?;
+        let ma = self.vmem(a)?;
+        let mm = self.vmem(m)?;
+        let k = self.alloc_g()?;
+        let d = self.def_mem(rv)?;
+        let (ab, ad) = home_base(ma)?;
+        let (db, dd) = home_base(d)?;
+        let sc = simd.scale_of(sh.w);
+        let sz = simd.size_of(sh.w);
+        let wb = sh.w as% u8;
+        self.zero_mem(d, sh.size)?;
+        self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, k, k);
+        for j in 0..sh.n {
+            let skip = self.a.new_label();
+            cg.ck(self.a.alu_mi(inst.AluOp.Cmp, asm.Size.B, simd.lane(mm, j, sh.w)?, 0))?;
+            cg.ck(self.a.jcc(asm.Cond.E, skip))?;
+            if expand {
+                self.sized_load(cg.S0, asm.Mem.index(ab, k, sc, ad), wb, false)?;
+                cg.ck(self.a.mov_mr(sz, simd.lane(d, j, sh.w)?, cg.S0))?;
+            } else {
+                self.sized_load(cg.S0, simd.lane(ma, j, sh.w)?, wb, false)?;
+                cg.ck(self.a.mov_mr(sz, asm.Mem.index(db, k, sc, dd), cg.S0))?;
+            }
+            cg.ck(self.a.alu_ri(inst.AluOp.Add, asm.Size.D, k, 1))?;
+            cg.ck(self.a.bind(skip))?;
+        }
+        return Result.Ok(());
     }
 
-    // `mask.select`: a where m is set, else b.
+    // `mask.select`: a where m is set, else b: a byte blend (every byte of a mask lane has the
+    // lane's value).
     pub fn v_select(&mut self, m: cg.Opnd, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_select"));
+        let sh = self.vshape(rt)?;
+        if !self.vex() {
+            // `pblendvb` reads its mask from `xmm0`
+            let x0 = asm.Xmm.of_low(0);
+            self.reserve(cg.R.X(x0))?;
+            if self.rel {
+                self.vec_copy(m, x0)?;
+            } else {
+                let mm = self.vmem(m)?;
+                self.vload(x0, mm, sh.size)?;
+            }
+            let x = self.vread(a, sh.size)?;
+            let s = self.vget(b, sh.size)?;
+            cg.ck(self.a.sse_blendv(vex_ops.VBlendV.Pblendvb, s, asm.XRm.X(x)))?;
+            return self.vput(rv, s, sh.size);
+        }
+        let mx = self.vread(m, sh.size)?;
+        let x = self.vread(a, sh.size)?;
+        let s = self.vget(b, sh.size)?;
+        match self.vform(sh.wide())? {
+            simd.Form.Y => {
+                // the 256-bit byte blend is AVX2; AVX blends by the sign of a 32- or 64-bit lane,
+                // which is the mask lane's value
+                let op = if !self.fx.avx2 && sh.w == 4 then vex_ops.VBlendV.Blendvps else if !self.fx.avx2 && sh.w == 8 then vex_ops.VBlendV.Blendvpd else vex_ops.VBlendV.Pblendvb;
+                cg.ck(self.a.vex_blendv(op, simd.y(s), simd.y(s), simd.y(x).vrm(), simd.y(mx)))?;
+            }
+            _ => { cg.ck(self.a.vex_blendv(vex_ops.VBlendV.Pblendvb, s, s, x.vrm(), mx))?; }
+        }
+        return self.vput(rv, s, sh.size);
     }
 
     // g = bit j set iff lane j of the mask in x is set. Clobbers `cg.xs0()`, `cg.S0`.
     pub fn vmask_bits(&mut self, g: asm.Gpr, x: asm.Xmm, sh: simd.Sh) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.vmask_bits"));
+        let wide = sh.wide();
+        // the sign bits of the bytes of a `ymm` are an AVX2 instruction
+        let ybytes = wide && self.fx.avx2;
+        if sh.w == 1 && wide && !ybytes {
+            self.vmsk(vex_ops.VMovMsk.Pmovmskb, false, g, x)?;
+            self.vhigh(cg.xs0(), x)?;
+            self.vmsk(vex_ops.VMovMsk.Pmovmskb, false, cg.S0, cg.xs0())?;
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.D, asm.Rm.R(cg.S0), 16))?;
+            self.a.alu_rr(inst.AluOp.Or, asm.Size.D, g, cg.S0);
+        } else if sh.w == 1 {
+            self.vmsk(vex_ops.VMovMsk.Pmovmskb, wide, g, x)?;
+        } else if sh.w == 4 {
+            self.vmsk(vex_ops.VMovMsk.Movmskps, wide, g, x)?;
+        } else if sh.w == 8 {
+            self.vmsk(vex_ops.VMovMsk.Movmskpd, wide, g, x)?;
+        } else if self.fx.bmi2 && (ybytes || !wide) {
+            // two equal bits per lane: keep one
+            self.vmsk(vex_ops.VMovMsk.Pmovmskb, wide, g, x)?;
+            cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0xaaaa_aaaa))?;
+            cg.ck(self.a.pext(asm.Size.D, g, g, asm.Rm.R(cg.S0)))?;
+        } else if wide {
+            // the lanes of both halves as the bytes of one `xmm`
+            self.vhigh(cg.xs0(), x)?;
+            self.vb3(vex_ops.VBin.Packsswb, false, cg.xs0(), x, cg.xs0())?;
+            self.vmsk(vex_ops.VMovMsk.Pmovmskb, false, g, cg.xs0())?;
+        } else {
+            self.vmov(false, cg.xs0(), x)?;
+            self.vb(vex_ops.VBin.Packsswb, false, cg.xs0(), cg.xs0())?;
+            self.vmsk(vex_ops.VMovMsk.Pmovmskb, false, g, cg.xs0())?;
+        }
+        // a full register gives one bit per lane, except two per lane from `packsswb` of one `xmm`
+        // with itself
+        let exact_mask = (sh.size == 16 || sh.size == 32) && (sh.w != 2 || self.fx.bmi2 || wide);
+        if sh.n < 32 && !exact_mask {
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, g, (1i64 << (sh.n as i64)) - 1))?;
+        }
+        return Result.Ok(());
     }
 
     pub fn v_to_bits(&mut self, m: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_to_bits"));
+        let sh = self.voshape(m)?;
+        let x = self.vread(m, sh.size)?;
+        let g = self.alloc_g()?;
+        self.vmask_bits(g, x, sh)?;
+        return self.bind_g(rv, g);
     }
 
+    // Lanes j < k set: min(k, n) in every lane against the lane numbers.
     pub fn v_first_n(&mut self, k: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_first_n"));
+        let sh = self.vshape(rt)?;
+        let wide = sh.wide();
+        let g = self.read_g(k)?;
+        let x = self.alloc_x()?;
+        let iota = self.alloc_x()?;
+        cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, sh.n as i64))?;
+        self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, g, cg.S0);
+        cg.ck(self.a.cmov(asm.Cond.B, asm.Size.Q, cg.S0, asm.Rm.R(g)))?;
+        self.vmovd_xg(asm.Size.D, x, cg.S0)?;
+        let lanes = (if wide then 32u32 else 16u32) / sh.w;
+        let mut bytes = [0u8; 32];
+        let wu = sh.w as usize;
+        for j in 0..(lanes as usize) {
+            for b in 0..wu {
+                bytes[j * wu + b] = if b == 0 then j as% u8 else 0u8;
+            }
+        }
+        if wide && !self.fx.avx2 {
+            // no 256-bit integer compare without AVX2: each half against its lane numbers
+            let gt = simd.by_w(sh.w, simd.PCMPGT);
+            self.vbroadcast(sh.w, false, x)?;
+            self.vmov(false, cg.xs1(), x)?;
+            self.vconst(iota, false, &bytes[0..16])?;
+            self.vb(gt, false, x, iota)?;
+            self.vconst(iota, false, &bytes[16..32])?;
+            self.vb(gt, false, cg.xs1(), iota)?;
+            self.vset_high(x, cg.xs1())?;
+            return self.vput(rv, x, sh.size);
+        }
+        self.vbroadcast(sh.w, wide, x)?;
+        if wide {
+            self.vconst(iota, true, &bytes[0..32])?;
+        } else {
+            self.vconst(iota, false, &bytes[0..16])?;
+        }
+        self.vb(simd.by_w(sh.w, simd.PCMPGT), wide, x, iota)?;
+        return self.vput(rv, x, sh.size);
     }
 
+    // The same lanes at another lane width: sign extension and truncation keep a lane all ones or
+    // zero.
     pub fn v_rewiden(&mut self, m: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd_shape.v_rewiden"));
+        let fsh = self.voshape(m)?;
+        let to = self.vshape(rt)?;
+        if to.w == fsh.w { return self.v_copy(m, rt, rv); }
+        let x = self.vget(m, fsh.size)?;
+        if to.w > fsh.w {
+            self.vu_x(simd.pmovx(fsh.w, to.w, true), to.wide(), x, x)?;
+        } else {
+            self.vtrunc(x, fsh.w, to.w, fsh.wide())?;
+        }
+        return self.vput(rv, x, to.size);
     }
 }

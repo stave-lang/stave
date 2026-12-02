@@ -13,11 +13,17 @@
 // here with that encoder's op types, under stage0's names and parameter order: `vb`, `vb_rm`,
 // `vb_x`, `vb3` (binary), `vu`, `vu_x` (unary), `vbi`, `vui` (with an immediate), `vcvt_n`,
 // `vsh` (shift by an immediate), `vmsk`, `pmovx`, and `y` (the `ymm` view of a register).
+import abi;
 import asm;
 import cg;
+import evex;
 import inst;
 import ir.arith;
+import ir.model;
 import ir.vtypes;
+import std.vec;
+import vex;
+import vex_ops;
 
 // The shape of a vector or mask value.
 pub struct Sh {
@@ -87,6 +93,16 @@ pub enum Form {
 
 impl Copy for Form {}
 
+pub fn y(x: asm.Xmm) -> vex.Ymm {
+    return vex.Ymm.of_low(x.num());
+}
+
+// Picks by lane bytes (1, 2, 4, 8).
+pub fn by_w<T: Copy>(w: u32, t: [T; 4]) -> T {
+    let z = w.ctz() as usize;
+    return t[if z < 3 then z else 3usize];
+}
+
 // The index scale and the operand size of lanes of `w` bytes (1, 2, 4, 8).
 pub fn scale_of(w: u32) -> asm.Scale {
     if w == 1 { return asm.Scale.S1; }
@@ -102,20 +118,56 @@ pub fn size_of(w: u32) -> asm.Size {
     return asm.Size.Q;
 }
 
+// The extension of `fw`-byte lanes to `tw`-byte ones (`pmovsx*` / `pmovzx*`).
+pub fn pmovx(fw: u32, tw: u32, signed: bool) -> vex_ops.VUn {
+    if signed {
+        if fw == 1 && tw == 2 { return vex_ops.VUn.Pmovsxbw; }
+        if fw == 1 && tw == 4 { return vex_ops.VUn.Pmovsxbd; }
+        if fw == 1 { return vex_ops.VUn.Pmovsxbq; }
+        if fw == 2 && tw == 4 { return vex_ops.VUn.Pmovsxwd; }
+        if fw == 2 { return vex_ops.VUn.Pmovsxwq; }
+        return vex_ops.VUn.Pmovsxdq;
+    }
+    if fw == 1 && tw == 2 { return vex_ops.VUn.Pmovzxbw; }
+    if fw == 1 && tw == 4 { return vex_ops.VUn.Pmovzxbd; }
+    if fw == 1 { return vex_ops.VUn.Pmovzxbq; }
+    if fw == 2 && tw == 4 { return vex_ops.VUn.Pmovzxwd; }
+    if fw == 2 { return vex_ops.VUn.Pmovzxwq; }
+    return vex_ops.VUn.Pmovzxdq;
+}
+
 // The memory operand of lane `k` (`w` bytes per lane) of the vector at `m`.
 pub fn lane(m: asm.Mem, k: u32, w: u32) -> Result<asm.Mem, cg.Fault> {
     return cg.disp(m, (k as i64) * (w as i64));
 }
 
+pub const PADD: [vex_ops.VBin; 4] = [vex_ops.VBin.Paddb, vex_ops.VBin.Paddw, vex_ops.VBin.Paddd, vex_ops.VBin.Paddq];
+pub const PSUB: [vex_ops.VBin; 4] = [vex_ops.VBin.Psubb, vex_ops.VBin.Psubw, vex_ops.VBin.Psubd, vex_ops.VBin.Psubq];
+pub const PCMPEQ: [vex_ops.VBin; 4] = [vex_ops.VBin.Pcmpeqb, vex_ops.VBin.Pcmpeqw, vex_ops.VBin.Pcmpeqd, vex_ops.VBin.Pcmpeqq];
+pub const PCMPGT: [vex_ops.VBin; 4] = [vex_ops.VBin.Pcmpgtb, vex_ops.VBin.Pcmpgtw, vex_ops.VBin.Pcmpgtd, vex_ops.VBin.Pcmpgtq];
+
 impl cg.Cg {
     // ---- shapes
 
     pub fn vshape(&self, t: u32) -> Result<Sh, cg.Fault> {
-        return Result.Err(cg.not_built("simd.vshape"));
+        let mut size: u32 = 0;
+        match self.vcls(t)? {
+            abi.VCls.V.{ size: s } => { size = s; }
+            abi.VCls.K.{ n, w } => { size = n * w; }
+            _ => { return Result.Err(cg.bad("vector op on a non-vector type")); }
+        }
+        let (vok, _, lane, n) = vtypes.vec_shape(self.m, t);
+        if vok { return Result.Ok(Sh.{ lane: lane, n: n, w: vtypes.lane_bits(lane) / 8, size: size }); }
+        let (mok, wbits, mn) = vtypes.mask_shape(self.m, t);
+        if !mok { return Result.Err(cg.bad("vector op on a non-vector type")); }
+        let ml = vtypes.Cls.{ k: vtypes.K_INT, bits: wbits, signed: false, fmt: 0 };
+        return Result.Ok(Sh.{ lane: ml, n: mn, w: wbits / 8, size: size });
     }
 
     pub fn voshape(&self, o: cg.Opnd) -> Result<Sh, cg.Fault> {
-        return Result.Err(cg.not_built("simd.voshape"));
+        let t = self.oty(o);
+        if t == cg.NONE { return Result.Err(cg.bad("vector operand must be a value")); }
+        return self.vshape(t);
     }
 
     // The float precision of a shape's lanes; other lanes are unsupported.
@@ -139,7 +191,14 @@ impl cg.Cg {
     // The form of an instruction on a 128-bit (`wide`: 256-bit) register in this fn; a 256-bit
     // one marks the upper halves dirty.
     pub fn vform(&mut self, wide: bool) -> Result<Form, cg.Fault> {
-        return Result.Err(cg.not_built("simd.vform"));
+        if !self.fx.avx {
+            if wide { return Result.Err(cg.bad("internal: a 256-bit vector instruction without avx")); }
+            return Result.Ok(Form.Sse);
+        }
+        if !wide { return Result.Ok(Form.X); }
+        self.ydirty = true;
+        self.yused = true;
+        return Result.Ok(Form.Y);
     }
 
     // Vector instructions are VEX-encoded.
@@ -147,59 +206,200 @@ impl cg.Cg {
         return self.fx.avx;
     }
 
+    // `op` on 256 bits: without AVX2 a bitwise integer op is its float twin, which AVX has at that
+    // width and which gives the same bits.
+    fn yop(&self, op: vex_ops.VBin) -> vex_ops.VBin {
+        if self.fx.avx2 { return op; }
+        return match op {
+            vex_ops.VBin.Pand => vex_ops.VBin.Andps,
+            vex_ops.VBin.Pandn => vex_ops.VBin.Andnps,
+            vex_ops.VBin.Por => vex_ops.VBin.Orps,
+            vex_ops.VBin.Pxor => vex_ops.VBin.Xorps,
+            _ => op,
+        };
+    }
+
     // Clears the `ymm` upper halves if a 256-bit instruction dirtied them.
     pub fn vclean(&mut self) -> Result<(), cg.Fault> {
         if !self.ydirty { return Result.Ok(()); }
-        return Result.Err(cg.not_built("simd.vclean"));
+        self.a.vzeroupper();
+        self.ydirty = false;
+        return Result.Ok(());
     }
 
     // `vzeroupper`, whatever the state.
     pub fn vzeroupper(&mut self) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vzeroupper"));
+        self.a.vzeroupper();
+        return Result.Ok(());
+    }
+
+    // `d = d op s`.
+    pub fn vb(&mut self, op: vex_ops.VBin, wide: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return match self.vform(wide)? {
+            Form.Sse => cg.ck(self.a.sse_bin(op, d, asm.XRm.X(s))),
+            Form.X => cg.ck(self.a.vex_bin(op, d, d, vex.VRm.R(vex.VReg.X(s)))),
+            Form.Y => cg.ck(self.a.vex_bin(self.yop(op), y(d), y(d), vex.VRm.R(vex.VReg.Y(y(s))))),
+        };
+    }
+
+    // `d = d op s`, the second operand a register or unaligned memory (VEX only).
+    pub fn vb_rm(&mut self, op: vex_ops.VBin, wide: bool, d: asm.Xmm, s: VSrc) -> Result<(), cg.Fault> {
+        let mut m = asm.Mem.base(asm.RBP, 0);
+        match s {
+            VSrc.R(r) => { return self.vb(op, wide, d, r); }
+            VSrc.M(mem) => { m = mem; }
+        }
+        return match self.vform(wide)? {
+            Form.Sse => Result.Err(cg.bad("internal: an unaligned memory operand without avx")),
+            Form.X => cg.ck(self.a.vex_bin(op, d, d, vex.VRm.M(m))),
+            Form.Y => cg.ck(self.a.vex_bin(self.yop(op), y(d), y(d), vex.VRm.M(m))),
+        };
+    }
+
+    // `d = d op s` where the second operand is an `xmm` at every width (shift counts).
+    pub fn vb_x(&mut self, op: vex_ops.VBin, wide: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return match self.vform(wide)? {
+            Form.Sse => cg.ck(self.a.sse_bin(op, d, asm.XRm.X(s))),
+            Form.X => cg.ck(self.a.vex_bin(op, d, d, vex.VRm.R(vex.VReg.X(s)))),
+            Form.Y => cg.ck(self.a.vex_bin(op, y(d), y(d), vex.VRm.R(vex.VReg.X(s)))),
+        };
+    }
+
+    // `d = a op s` (VEX only).
+    pub fn vb3(&mut self, op: vex_ops.VBin, wide: bool, d: asm.Xmm, a: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return match self.vform(wide)? {
+            Form.Sse => Result.Err(cg.bad("internal: a VEX-only instruction without avx")),
+            Form.X => cg.ck(self.a.vex_bin(op, d, a, vex.VRm.R(vex.VReg.X(s)))),
+            Form.Y => cg.ck(self.a.vex_bin(self.yop(op), y(d), y(a), vex.VRm.R(vex.VReg.Y(y(s))))),
+        };
+    }
+
+    // `d = op s`.
+    pub fn vu(&mut self, op: vex_ops.VUn, wide: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return match self.vform(wide)? {
+            Form.Sse => cg.ck(self.a.sse_un(op, d, asm.XRm.X(s))),
+            Form.X => cg.ck(self.a.vex_un(op, d, vex.VRm.R(vex.VReg.X(s)))),
+            Form.Y => cg.ck(self.a.vex_un(op, y(d), vex.VRm.R(vex.VReg.Y(y(s))))),
+        };
+    }
+
+    // `d = op s` where the source is an `xmm` at every width (extensions, broadcasts).
+    pub fn vu_x(&mut self, op: vex_ops.VUn, wide: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return match self.vform(wide)? {
+            Form.Sse => cg.ck(self.a.sse_un(op, d, asm.XRm.X(s))),
+            Form.X => cg.ck(self.a.vex_un(op, d, vex.VRm.R(vex.VReg.X(s)))),
+            Form.Y => cg.ck(self.a.vex_un(op, y(d), vex.VRm.R(vex.VReg.X(s)))),
+        };
+    }
+
+    // `d = d op s, imm`.
+    pub fn vbi(&mut self, op: vex_ops.VBinI, wide: bool, d: asm.Xmm, s: asm.Xmm, imm: u8) -> Result<(), cg.Fault> {
+        return match self.vform(wide)? {
+            Form.Sse => cg.ck(self.a.sse_bin_i(op, d, asm.XRm.X(s), imm)),
+            Form.X => cg.ck(self.a.vex_bin_i(op, d, d, vex.VRm.R(vex.VReg.X(s)), imm)),
+            Form.Y => cg.ck(self.a.vex_bin_i(op, y(d), y(d), vex.VRm.R(vex.VReg.Y(y(s))), imm)),
+        };
+    }
+
+    // `d = op s, imm`.
+    pub fn vui(&mut self, op: vex_ops.VUnI, wide: bool, d: asm.Xmm, s: asm.Xmm, imm: u8) -> Result<(), cg.Fault> {
+        return match self.vform(wide)? {
+            Form.Sse => cg.ck(self.a.sse_un_i(op, d, asm.XRm.X(s), imm)),
+            Form.X => cg.ck(self.a.vex_un_i(op, d, vex.VRm.R(vex.VReg.X(s)), imm)),
+            Form.Y => cg.ck(self.a.vex_un_i(op, y(d), vex.VRm.R(vex.VReg.Y(y(s))), imm)),
+        };
+    }
+
+    // `d = op s` for the conversions that give an `xmm` whatever the source width.
+    pub fn vcvt_n(&mut self, op: vex_ops.VCvtN, wide: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return match self.vform(wide)? {
+            Form.Sse => cg.ck(self.a.sse_cvt_n(op, d, asm.XRm.X(s))),
+            Form.X => cg.ck(self.a.vex_cvt_n(op, d, vex.VRm.R(vex.VReg.X(s)), vex.VLen.X128)),
+            Form.Y => cg.ck(self.a.vex_cvt_n(op, d, vex.VRm.R(vex.VReg.Y(y(s))), vex.VLen.X256)),
+        };
+    }
+
+    // `d = d shift imm` (per lane, or `pslldq` / `psrldq` bytes per 128 bits).
+    pub fn vsh(&mut self, op: vex_ops.VShiftI, wide: bool, d: asm.Xmm, imm: u8) -> Result<(), cg.Fault> {
+        match self.vform(wide)? {
+            Form.Sse => {
+                self.a.sse_shift_i(op, d, imm);
+                return Result.Ok(());
+            }
+            Form.X => { return cg.ck(self.a.vex_shift_i(op, d, d, imm)); }
+            Form.Y => { return cg.ck(self.a.vex_shift_i(op, y(d), y(d), imm)); }
+        }
+    }
+
+    // `g = sign bits of s`.
+    pub fn vmsk(&mut self, op: vex_ops.VMovMsk, wide: bool, g: asm.Gpr, s: asm.Xmm) -> Result<(), cg.Fault> {
+        match self.vform(wide)? {
+            Form.Sse => { self.a.sse_movmsk(op, g, s); }
+            Form.X => { self.a.vex_movmsk(op, g, s); }
+            Form.Y => { self.a.vex_movmsk(op, g, y(s)); }
+        }
+        return Result.Ok(());
     }
 
     // d = s, whole registers.
     pub fn vmov(&mut self, wide: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vmov"));
+        if d.num() == s.num() { return Result.Ok(()); }
+        return self.vu(vex_ops.VUn.Movdqa, wide, d, s);
+    }
+
+    fn ev512(&mut self, e: evex.Ev) -> Result<(), cg.Fault> {
+        self.ydirty = true;
+        self.yused = true;
+        return cg.ck(self.a.evex(e));
     }
 
     // d = s for a value of `size` bytes.
     pub fn vmov_sized(&mut self, size: u32, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vmov_sized"));
+        if size <= 32 { return self.vmov(size > 16, d, s); }
+        if d.num() == s.num() { return Result.Ok(()); }
+        return self.ev512(evex.Ev.new(evex.EOp.Movdqa64, evex.EVL.L512, d.num(), 0, evex.ERm.R(s.num())));
     }
 
     pub fn vzero(&mut self, d: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vzero"));
+        return self.vb(vex_ops.VBin.Pxor, false, d, d);
     }
 
     // d = all ones.
     pub fn vones(&mut self, wide: bool, d: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vones"));
+        // the always-true predicate: no 256-bit integer compare without AVX2
+        if wide && !self.fx.avx2 { return self.vbi(vex_ops.VBinI.Cmpps, true, d, d, 0x0f); }
+        return self.vb(vex_ops.VBin.Pcmpeqd, wide, d, d);
     }
 
     // x = the low `s` bytes of g, zeros above.
     pub fn vmovd_xg(&mut self, s: asm.Size, x: asm.Xmm, g: asm.Gpr) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vmovd_xg"));
+        if self.vex() { return cg.ck(self.a.vex_movd_x(s, x, asm.Rm.R(g))); }
+        return cg.ck(self.a.sse_movd_x(s, x, asm.Rm.R(g)));
     }
 
     // g = the low `s` bytes of x.
     pub fn vmovd_gx(&mut self, s: asm.Size, g: asm.Gpr, x: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vmovd_gx"));
+        if self.vex() { return cg.ck(self.a.vex_movd_r(s, asm.Rm.R(g), x)); }
+        return cg.ck(self.a.sse_movd_r(s, asm.Rm.R(g), x));
     }
 
     // The flags of `ptest a, b`.
     pub fn vptest(&mut self, wide: bool, a: asm.Xmm, b: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vptest"));
+        return self.vu(vex_ops.VUn.Ptest, wide, a, b);
     }
 
     // d = the upper 128 bits of the `ymm` s.
     pub fn vhigh(&mut self, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vhigh"));
+        let _ = self.vform(true)?;
+        let op = if self.fx.avx2 then vex_ops.VExtract.Extracti128 else vex_ops.VExtract.Extractf128;
+        return cg.ck(self.a.vex_extract(op, asm.XRm.X(d), y(s), 1));
     }
 
     // The upper 128 bits of the `ymm` d = s.
     pub fn vset_high(&mut self, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vset_high"));
+        let _ = self.vform(true)?;
+        let op = if self.fx.avx2 then vex_ops.VBinI.Inserti128 else vex_ops.VBinI.Insertf128;
+        return cg.ck(self.a.vex_bin_i(op, y(d), y(d), vex.VRm.R(vex.VReg.X(s)), 1));
     }
 
     // ---- values
@@ -207,85 +407,240 @@ impl cg.Cg {
     // Loads the `size` bytes of a vector at m into x; the bytes above are zero. Uses `cg.S0`
     // for a 2-byte value.
     pub fn vload(&mut self, x: asm.Xmm, m: asm.Mem, size: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vload"));
+        if size == 64 {
+            return self.ev512(evex.Ev.new(evex.EOp.Movdqu64, evex.EVL.L512, x.num(), 0, evex.ERm.M(m)));
+        }
+        let sse = match self.vform(size > 16)? {
+            Form.Sse => true,
+            _ => false,
+        };
+        if size == 32 { return cg.ck(self.a.vex_un(vex_ops.VUn.Movdqu, y(x), vex.VRm.M(m))); }
+        if size == 16 {
+            if sse { return cg.ck(self.a.sse_un(vex_ops.VUn.Movdqu, x, asm.XRm.M(m))); }
+            return cg.ck(self.a.vex_un(vex_ops.VUn.Movdqu, x, vex.VRm.M(m)));
+        }
+        if size == 8 {
+            if sse { return cg.ck(self.a.sse_un(vex_ops.VUn.Movq, x, asm.XRm.M(m))); }
+            return cg.ck(self.a.vex_un(vex_ops.VUn.Movq, x, vex.VRm.M(m)));
+        }
+        if size == 4 {
+            if sse { return cg.ck(self.a.sse_movd_x(asm.Size.D, x, asm.Rm.M(m))); }
+            return cg.ck(self.a.vex_movd_x(asm.Size.D, x, asm.Rm.M(m)));
+        }
+        if size == 2 {
+            cg.ck(self.a.movzx(asm.Size.D, cg.S0, asm.Size.W, asm.Rm.M(m)))?;
+            return self.vmovd_xg(asm.Size.D, x, cg.S0);
+        }
+        return Result.Err(cg.bad("internal: vector size"));
     }
 
     // Stores the low `size` bytes of x at m.
     pub fn vstore(&mut self, m: asm.Mem, x: asm.Xmm, size: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vstore"));
+        if size == 64 {
+            return self.ev512(evex.Ev.new(evex.EOp.Movdqu64St, evex.EVL.L512, x.num(), 0, evex.ERm.M(m)));
+        }
+        let sse = match self.vform(size > 16)? {
+            Form.Sse => true,
+            _ => false,
+        };
+        if size == 32 { return cg.ck(self.a.vex_store(vex_ops.VStore.Movdqu, m, y(x))); }
+        if size == 16 {
+            if sse { return cg.ck(self.a.sse_store(vex_ops.VStore.Movdqu, m, x)); }
+            return cg.ck(self.a.vex_store(vex_ops.VStore.Movdqu, m, x));
+        }
+        if size == 8 {
+            if sse { return cg.ck(self.a.sse_store(vex_ops.VStore.Movq, m, x)); }
+            return cg.ck(self.a.vex_store(vex_ops.VStore.Movq, m, x));
+        }
+        if size == 4 {
+            if sse { return cg.ck(self.a.sse_movd_r(asm.Size.D, asm.Rm.M(m), x)); }
+            return cg.ck(self.a.vex_movd_r(asm.Size.D, asm.Rm.M(m), x));
+        }
+        if size == 2 {
+            if sse { return cg.ck(self.a.sse_pextr(vex_ops.PExtr.Pextrw, asm.Rm.M(m), x, 0)); }
+            return cg.ck(self.a.vex_pextr(vex_ops.PExtr.Pextrw, asm.Rm.M(m), x, 0));
+        }
+        return Result.Err(cg.bad("internal: vector size"));
     }
 
     // The streaming store of a vector of shape sh to m; a vector narrower than 16 bytes is
     // stored plainly.
     pub fn vstore_nt(&mut self, m: asm.Mem, x: asm.Xmm, sh: Sh) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vstore_nt"));
+        let op = match sh.float() {
+            Option.Some(p) => match p {
+                inst.Prec.F32 => vex_ops.VStore.Movntps,
+                inst.Prec.F64 => vex_ops.VStore.Movntpd,
+            },
+            Option.None => vex_ops.VStore.Movntdq,
+        };
+        let sse = match self.vform(sh.wide())? {
+            Form.Sse => true,
+            _ => false,
+        };
+        if sh.size == 32 { return cg.ck(self.a.vex_store(op, m, y(x))); }
+        if sh.size == 16 {
+            if sse { return cg.ck(self.a.sse_store(op, m, x)); }
+            return cg.ck(self.a.vex_store(op, m, x));
+        }
+        return self.vstore(m, x, sh.size);
     }
 
     // The home of a vector operand, holding its bytes.
     pub fn vmem(&mut self, o: cg.Opnd) -> Result<asm.Mem, cg.Fault> {
-        return Result.Err(cg.not_built("simd.vmem"));
+        return match self.msrc(o)? {
+            cg.MSrc.Mem(m) => Result.Ok(m),
+            _ => Result.Err(cg.bad("vector operand must be a value")),
+        };
     }
 
     // A vector operand in a register the op may overwrite.
     pub fn vget(&mut self, o: cg.Opnd, size: u32) -> Result<asm.Xmm, cg.Fault> {
-        return Result.Err(cg.not_built("simd.vget"));
+        if self.rel { return self.vec_take(o); }
+        let m = self.vmem(o)?;
+        let x = self.alloc_x()?;
+        self.vload(x, m, size)?;
+        return Result.Ok(x);
     }
 
     // A vector operand in a register the op must not write.
     pub fn vread(&mut self, o: cg.Opnd, size: u32) -> Result<asm.Xmm, cg.Fault> {
-        return Result.Err(cg.not_built("simd.vread"));
+        if self.rel { return self.vec_read(o); }
+        return self.vget(o, size);
     }
 
     // `vread`, or the memory of the load left to this op.
     pub fn vsrc(&mut self, o: cg.Opnd, sh: Sh) -> Result<VSrc, cg.Fault> {
-        return Result.Err(cg.not_built("simd.vsrc"));
+        if o.kind == model.O_VALUE && (o.id as usize) < self.folded.len() {
+            let j = self.folded[o.id as usize];
+            if j != cg.NONE {
+                let a = self.args(j);
+                if a.n != 2 { return Result.Err(cg.bad("internal: folded vector load")); }
+                return Result.Ok(VSrc.M(self.vslice(self.arg(a, 0)?, self.arg(a, 1)?, sh.w)?));
+            }
+        }
+        return Result.Ok(VSrc.R(self.vread(o, sh.size)?));
     }
 
     // Defines the vector result v from register x, which the op allocated or took.
     pub fn vput(&mut self, v: u32, x: asm.Xmm, size: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vput"));
+        if self.rel { return self.vec_bind(v, x, size); }
+        let d = self.def_mem(v)?;
+        return self.vstore(d, x, size);
     }
 
     // Zeroes the bytes of x above a value of `size` bytes.
     pub fn vnorm(&mut self, x: asm.Xmm, size: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vnorm"));
+        if size >= 16 { return Result.Ok(()); }
+        if size == 8 { return self.vu(vex_ops.VUn.Movq, false, x, x); }
+        let up = (16 - size) as% u8;
+        self.vsh(vex_ops.VShiftI.Pslldq, false, x, up)?;
+        return self.vsh(vex_ops.VShiftI.Psrldq, false, x, up);
     }
 
     // ---- constants
 
     // d = `b`: 16 bytes (repeated in the upper half of a `ymm`) or 32.
     pub fn vconst(&mut self, d: asm.Xmm, wide: bool, b: &[u8]) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vconst"));
+        let mut v = vec.Vec::<u8>.new();
+        v.extend_from_slice(b);
+        if wide && v.len() == 16 { v.extend_from_slice(b); }
+        let size: usize = if wide then 32 else 16;
+        if v.len() != size { return Result.Err(cg.bad("internal: vector constant size")); }
+        let m = self.vpool_mem(v.as_slice());
+        return self.vload(d, m, size as% u32);
     }
 
     // d = `value` in every lane of `w` bytes.
     pub fn vsplat(&mut self, d: asm.Xmm, wide: bool, w: u32, value: u64) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vsplat"));
+        let mut lane_bytes = [0u8; 8];
+        for k in 0..8usize {
+            lane_bytes[k] = (value >> ((k * 8) as u64)) as% u8;
+        }
+        let mut b = [0u8; 16];
+        let wu = w as usize;
+        let cnt = 16usize / wu;
+        for j in 0..cnt {
+            for k in 0..wu {
+                b[j * wu + k] = lane_bytes[k];
+            }
+        }
+        return self.vconst(d, wide, &b);
     }
 
     // Copies lane 0 (`w` bytes) of x into every lane.
     pub fn vbroadcast(&mut self, w: u32, wide: bool, x: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vbroadcast"));
+        if self.fx.avx2 {
+            let op = by_w(w, [vex_ops.VUn.Pbroadcastb, vex_ops.VUn.Pbroadcastw, vex_ops.VUn.Pbroadcastd, vex_ops.VUn.Pbroadcastq]);
+            return self.vu_x(op, wide, x, x);
+        }
+        if w == 1 {
+            self.vzero(cg.xs0())?;
+            self.vb(vex_ops.VBin.Pshufb, false, x, cg.xs0())?;
+        } else if w == 2 {
+            self.vui(vex_ops.VUnI.Pshuflw, false, x, x, 0)?;
+            self.vb(vex_ops.VBin.Punpcklqdq, false, x, x)?;
+        } else if w == 4 {
+            self.vui(vex_ops.VUnI.Pshufd, false, x, x, 0)?;
+        } else {
+            self.vb(vex_ops.VBin.Punpcklqdq, false, x, x)?;
+        }
+        if wide { return self.vset_high(x, x); }
+        return Result.Ok(());
     }
 
     // d = s where the full-lane mask m is set, else d; t is clobbered.
     pub fn vblend(&mut self, wide: bool, d: asm.Xmm, s: asm.Xmm, m: asm.Xmm, t: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vblend"));
+        self.vmov(wide, t, s)?;
+        self.vb(vex_ops.VBin.Pxor, wide, t, d)?;
+        self.vb(vex_ops.VBin.Pand, wide, t, m)?;
+        return self.vb(vex_ops.VBin.Pxor, wide, d, t);
     }
 
     // d = d > s per lane of `w` bytes as a full-lane mask. Unsigned: clobbers `cg.xs1()`.
     pub fn vcmp_gt(&mut self, w: u32, signed: bool, wide: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vcmp_gt"));
+        let gt = by_w(w, PCMPGT);
+        if signed { return self.vb(gt, wide, d, s); }
+        self.vsplat(cg.xs1(), wide, w, 1u64 <<% ((8 * w - 1) as u64))?;
+        self.vb(vex_ops.VBin.Pxor, wide, d, cg.xs1())?;
+        self.vb(vex_ops.VBin.Pxor, wide, cg.xs1(), s)?;
+        return self.vb(gt, wide, d, cg.xs1());
     }
 
     // Makes each lane (`w` bytes) of the `size`-byte mask in x all ones if any of its bits is
     // set, else zero; zero bytes above `size` stay zero. Clobbers `cg.xs1()`, which x is not.
     pub fn vmask_norm(&mut self, x: asm.Xmm, size: u32, w: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.vmask_norm"));
+        let wide = size > 16;
+        if wide && !self.fx.avx2 {
+            // no 256-bit integer compare without AVX2: each half against pool constants (VEX
+            // memory operands, so no second scratch register)
+            let zeros = [0u8; 16];
+            let ones_b = [0xffu8; 16];
+            let zero = self.vpool_mem(&zeros);
+            let ones = self.vpool_mem(&ones_b);
+            self.vhigh(cg.xs1(), x)?;
+            let halves = [x, cg.xs1()];
+            for k in 0..2usize {
+                let h = halves[k];
+                self.vb_rm(by_w(w, PCMPEQ), false, h, VSrc.M(zero))?;
+                self.vb_rm(vex_ops.VBin.Pxor, false, h, VSrc.M(ones))?;
+            }
+            return self.vset_high(x, cg.xs1());
+        }
+        self.vzero(cg.xs1())?;
+        self.vb(by_w(w, PCMPEQ), wide, x, cg.xs1())?;
+        self.vones(wide, cg.xs1())?;
+        return self.vb(vex_ops.VBin.Pxor, wide, x, cg.xs1());
     }
 
     // `mask.all` (`all`) or `mask.none` of type rt.
     pub fn v_mask_const(&mut self, all: bool, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("simd.v_mask_const"));
+        let sh = self.vshape(rt)?;
+        let x = self.alloc_x()?;
+        if all {
+            self.vones(sh.wide(), x)?;
+        } else {
+            self.vzero(x)?;
+        }
+        return self.vput(rv, x, sh.size);
     }
 }
