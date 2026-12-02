@@ -1,0 +1,107 @@
+// A generic caller relays a fn value through a trait method whose impl declares a concrete `fn()`
+// parameter: denied effects (`alloc`, `io`, `trap`, `lock`, `block`, `unsafe`) and E1403 coercions
+// are caught, while a quiet fn value in the same program is accepted.
+import std.io;
+import std.sync;
+import std.vec;
+
+trait Apply<T: view> {
+    fn apply(x: T);
+}
+
+struct Invoker {}
+
+impl Apply<fn()> for Invoker {
+    fn apply(f: fn()) {
+        f();
+    }
+}
+
+impl Apply<u32> for Invoker {
+    fn apply(x: u32) {}
+}
+
+fn relay<T: view, A: Apply<T>>(x: T) {
+    A.apply(x);
+}
+
+fn nop() {}
+
+fn do_alloc() {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1u32);
+}
+
+fn do_io() {
+    io.print("io\n");
+}
+
+fn do_trap() {
+    let xs: [u32; 1] = [0u32];
+    let mut i: usize = 1;
+    let _x = xs[i];
+}
+
+static M: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);
+
+fn do_lock() {
+    let _g = M.lock();
+}
+
+fn do_block() {
+    scope {
+        spawn {}
+    }
+}
+
+fn do_unsafe() {
+    let x: u32 = 1u32;
+    let p = &x as *const u32;
+    let _y = unsafe("p points to x") *p;
+}
+
+fn deny_alloc() without(alloc) { //~ ERROR E1401
+    relay::<fn(), Invoker>(do_alloc);
+}
+
+fn deny_io() without(io) { //~ ERROR E1401
+    relay::<fn(), Invoker>(do_io);
+}
+
+fn deny_trap() without(trap) { //~ ERROR E1401
+    relay::<fn(), Invoker>(do_trap);
+}
+
+fn deny_lock() without(lock) { //~ ERROR E1401
+    relay::<fn(), Invoker>(do_lock);
+}
+
+fn deny_block() without(block) { //~ ERROR E1401
+    relay::<fn(), Invoker>(do_block);
+}
+
+fn deny_unsafe() without(unsafe) { //~ ERROR E1401
+    relay::<fn(), Invoker>(do_unsafe);
+}
+
+fn coerce_bad() {
+    let _f: fn() without(io) = fn() { //~ ERROR E1403
+        relay::<fn(), Invoker>(do_io);
+    };
+}
+
+fn valid_quiet() without(alloc, io, trap, lock, block, unsafe) {
+    relay::<fn(), Invoker>(nop);
+    relay::<u32, Invoker>(7u32);
+}
+
+fn main() {
+    valid_quiet();
+    deny_alloc();
+    deny_io();
+    deny_trap();
+    deny_lock();
+    deny_block();
+    deny_unsafe();
+    coerce_bad();
+}

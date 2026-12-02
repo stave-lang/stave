@@ -799,3 +799,66 @@ fn main() {{
     edge("main.S.sized<", "main.main.0");
     check_invariants(&tc.call_graph);
 }
+
+#[test]
+fn generic_caller_passes_fn_value_to_trait_method_and_specializes() {
+    let src = "trait Apply<T: view> {
+    fn apply(x: T) -> u32;
+}
+struct Invoker {}
+impl Apply<fn() -> u32> for Invoker {
+    fn apply(f: fn() -> u32) -> u32 { return f(); }
+}
+impl Apply<u32> for Invoker {
+    fn apply(x: u32) -> u32 { return x; }
+}
+fn relay<T: view, A: Apply<T>>(x: T) -> u32 {
+    return A.apply(x);
+}
+fn leaf() -> u32 { return 1u32; }
+fn loud() -> u32 { return 2u32; }
+fn main() {
+    let keep: fn() -> u32 = loud;
+    let a = relay::<fn() -> u32, Invoker>(leaf);
+    let b = relay::<u32, Invoker>(7u32);
+    let c = keep();
+}
+";
+    let (p, tc) = load(src, "x86_64-linux");
+    let d = tc.call_graph.dump(&p, &tc);
+    let p_dump = plain(&d);
+    has(&p_dump, "edge main.Invoker.apply -> main.leaf indirect");
+    lacks(&p_dump, "edge main.Invoker.apply -> main.loud");
+    lacks(&p_dump, "edge main.Invoker.apply -> table");
+    check_invariants(&tc.call_graph);
+}
+
+#[test]
+fn generic_caller_cycle_through_trait_method_is_reported() {
+    let errs = recursion_errors(
+        "trait Apply<T: view> {
+    fn apply(x: T);
+}
+struct Invoker {}
+impl Apply<fn()> for Invoker {
+    fn apply(f: fn()) { f(); }
+}
+fn relay<T: view, A: Apply<T>>(x: T) {
+    A.apply(x);
+}
+fn spin() {
+    relay::<fn(), Invoker>(spin);
+}
+fn reenter() {
+    relay::<fn(), Invoker>(fn() { reenter(); });
+}
+fn main() {
+    spin();
+    reenter();
+}
+",
+    );
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert!(errs.iter().any(|e| e.0 == "E1402"), "{errs:?}");
+    assert!(errs.iter().any(|e| e.0 == "E1409"), "{errs:?}");
+}

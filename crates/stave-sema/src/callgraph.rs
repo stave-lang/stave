@@ -1141,14 +1141,18 @@ fn extract<'b>(
     for &tok in &fstrings {
         push(tok, tok, What::Fstring);
     }
-    // a body with no fn-typed value and no call through one makes no flow: a generic-typed
-    // value there reaches a fn type only through a param or field declared generic, which is
-    // untracked (`Walk::expand`, `Walk::val`). A call through a fn value counts on its own: its
-    // callee may be no node of the body (the call result `mk()` in `mk()()`).
+    // a body with no fn-or-param value, no call through a fn value, and no tracked fn field step
+    // makes no flow: a generic-typed value in `FNISH` may pass a fn value to a trait or impl
+    // method whose param is declared concrete `fn(..)`, and a method step on a fn field may mutate
+    // it without any node of the body having a fn type. A call through a fn value counts on its
+    // own: its callee may be no node of the body (the call result `mk()` in `mk()()`).
     let value_calls = body.targets.iter().filter(|(_, t)| matches!(t, Target::FnValue { .. })).count();
     let flows = value_calls > 0
-        || body.node_types.iter().any(|&t| kinds.has(t, FN))
-        || body.locals.iter().any(|&(_, t)| kinds.has(t, FN | FN_REF));
+        || body.node_types.iter().any(|&t| kinds.has(t, FNISH))
+        || body.locals.iter().any(|&(_, t)| kinds.has(t, FNISH | FN_REF))
+        || body.targets.iter().any(
+            |(_, t)| matches!(t, Target::Field { decl, index, .. } if fn_field(sigs, kinds, *decl, *index)),
+        );
     if flows {
         flow_events(icx, body, sigs, &closures, &params, kinds, &mut push);
     }
@@ -1884,8 +1888,8 @@ impl<'a> Walk<'a> {
         self.consts.clear();
     }
 
-    /// A param declared with a generic type that this instance makes a fn type is untracked:
-    /// generic code passes such values unseen (bodies without a fn-typed value make no flow).
+    /// A param declared with a generic type that this instance makes a fn type is untracked when
+    /// not specialized (`self.consts`).
     fn generic_params(&mut self, i: u32, args: &[GArg], be: &BodyEvents<'_>) {
         let decl = match &self.nodes[i as usize].kind {
             NodeKind::Fn { inst, .. } => inst.decl,
