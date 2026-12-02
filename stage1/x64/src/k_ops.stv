@@ -2,18 +2,1040 @@
 // constant, bit counts, permutes, table lookups, compress / expand, gathers / scatters,
 // streaming stores, and 8-bit lanes shifted by a vector. Only the five features of the mode's
 // set are used; what no instruction sequence does well runs lane by lane on the home bytes.
+import asm;
 import cg;
+import evex;
+import inst;
+import k;
+import simd;
+import simd_mem;
+import be.divmagic;
+import ir.arith;
+import ir.generated.ir_text_terminals as tk;
+import ir.vtypes;
+import std.vec;
+
+// Per nibble value: its set bits, and its leading zeros within four bits.
+const POPCOUNT_LUT: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+const CLZ_LUT: [u8; 16] = [4, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+
+fn push_u32_le(out: &mut vec.Vec<u8>, v: u32) {
+    for b in 0u32..4 {
+        out.push((v >> (b * 8)) as% u8);
+    }
+}
+
+fn push_w_le(out: &mut vec.Vec<u8>, v: u32, lw: u32) {
+    let val = v as u64;
+    for b in 0..lw {
+        out.push((val >> ((b as u64) * 8)) as% u8);
+    }
+}
+
+fn ce_chunk_mem(m: asm.Mem, sc: asm.Scale, j: u32) -> Result<asm.Mem, cg.Fault> {
+    match m {
+        asm.Mem.Sib.{ base, index, disp } => {
+            if index.is_some() { return Result.Err(cg.bad("internal: vector home address")); }
+            match base {
+                Option.Some(b) => {
+                    if j == 0 { return Result.Ok(asm.Mem.base(b, disp)); }
+                    return Result.Ok(asm.Mem.index(b, cg.S0, sc, disp));
+                }
+                Option.None => { return Result.Err(cg.bad("internal: vector home address")); }
+            }
+        }
+        asm.Mem.Rip.{ target: _, disp: _ } => { return Result.Err(cg.bad("internal: vector home address")); }
+    }
+}
+
+fn kce_ev(expand: bool, vl: evex.EVL, mask_k: u8) -> evex.Ev {
+    let e = if expand then evex.Ev.new(evex.EOp.Pexpandd, vl, cg.xs0().num(), 0, k.rx(cg.xs1())) else evex.Ev.new(evex.EOp.Pcompressd, vl, cg.xs1().num(), 0, k.rx(cg.xs0()));
+    return e.mask(k.kr(mask_k), true);
+}
+
+fn ks_src(ks: &[u32], j: u32) -> u32 {
+    if (j as usize) < ks.len() { return ks[j as usize]; }
+    return 0;
+}
+
+fn build_perm_lanes(vb: u32, lw: u32, ks: &[u32], mode: u8) -> vec.Vec<u8> {
+    let cnt = vb / lw;
+    let mut out = vec.Vec::<u8>.with_capacity(vb as usize);
+    for idx in 0..cnt {
+        let v = if mode == 0 then ks_src(ks, idx) else if mode == 1 then ks_src(ks, 2 * idx) / 2 else ks_src(ks, 2 * idx + 1) / 2;
+        push_w_le(&mut out, v, lw);
+    }
+    return out;
+}
+
+fn build_pick_ctl(vb: u32, n: u32, odd: u32, ks: &[u32]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(vb as usize);
+    for j in 0..vb {
+        if j % 2 == odd && j < n {
+            out.push(((j & ~1u32) % 16 + ks_src(ks, j) % 2) as% u8);
+        } else {
+            out.push(0x80u8);
+        }
+    }
+    return out;
+}
 
 impl cg.Cg {
+    // ---- helpers ----
+
+    // A constant as long as the register of a `size`-byte value: `pattern` repeated.
+    fn kpool(&mut self, size: u32, pattern: &[u8]) -> asm.Mem {
+        let n = evex.EVL.of_size(size).bytes() as usize;
+        let plen = pattern.len();
+        if plen == 0 { return self.vpool_mem(pattern); }
+        let mut buf = vec.Vec::<u8>.with_capacity(n);
+        for idx in 0..n {
+            buf.push(pattern[idx % plen]);
+        }
+        return self.vpool_mem(buf.as_slice());
+    }
+
+    // `kpool` of `value` in every lane of `w` bytes.
+    fn ksplat_mem(&mut self, size: u32, w: u32, value: u64) -> asm.Mem {
+        let mut b = [0u8; 8];
+        for j in 0usize..8 {
+            b[j] = (value >> ((j * 8) as u64)) as% u8;
+        }
+        let wu = if w <= 8 then w as usize else 8usize;
+        return self.kpool(size, &b[0..wu]);
+    }
+
+    // `d = kpool`.
+    fn kload(&mut self, d: asm.Xmm, size: u32, pattern: &[u8]) -> Result<(), cg.Fault> {
+        let m = self.kpool(size, pattern);
+        return self.ku(evex.EOp.Movdqu64, size, d, evex.ERm.M(m));
+    }
+
+    // `k` = the low `n` bits set, for an instruction on `lanes` lanes.
+    fn kfirst(&mut self, kreg: u8, n: u32, lanes: u32) -> Result<(), cg.Fault> {
+        if n == lanes {
+            self.a.kbin(evex.KBin.Xnor, evex.KSize.of_lanes(n), k.kr(kreg), k.kr(kreg), k.kr(kreg));
+            return Result.Ok(());
+        }
+        cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, (1i64 << (n as i64)) - 1))?;
+        self.a.kmov_kg(evex.KSize.W, k.kr(kreg), cg.S0);
+        return Result.Ok(());
+    }
+
+    // `d = 0 - s`.
+    fn kneg(&mut self, size: u32, w: u32, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        self.vzero(cg.xs0())?;
+        return self.kb(simd.by_w(w, k.KPSUB), size, d, cg.xs0(), k.rx(s));
+    }
+
+    // Doubleword indices of `vpermt2d` that interleave lanes j of two tables: `odd` picks the
+    // odd doublewords (the high halves of the quadword products), else the even ones.
+    fn kinterleave_idx(&mut self, d: asm.Xmm, size: u32, odd: bool) -> Result<(), cg.Fault> {
+        let lanes = evex.EVL.of_size(size).bytes() / 4;
+        let mut idx = vec.Vec::<u8>.with_capacity((lanes as usize) * 4);
+        let add_odd = if odd then 1u32 else 0u32;
+        for j in 0..lanes {
+            let v = (j & ~1u32) + add_odd + (if (j & 1) == 1 then lanes else 0u32);
+            push_u32_le(&mut idx, v);
+        }
+        return self.kload(d, size, idx.as_slice());
+    }
+
+    // `d` = the high half of `x * m` per lane of `w` (2 or 4) bytes. Clobbers `cg.xs0()`,
+    // `cg.xs1()`.
+    fn kmulhi(&mut self, size: u32, w: u32, signed: bool, d: asm.Xmm, x: asm.Xmm, m: u64) -> Result<(), cg.Fault> {
+        let mm = self.ksplat_mem(size, w, m);
+        if w == 2 {
+            return self.kb(if signed then evex.EOp.Pmulhw else evex.EOp.Pmulhuw, size, d, x, evex.ERm.M(mm));
+        }
+        // the even lanes' and the odd lanes' 64-bit products, then their high doublewords
+        let mul = if signed then evex.EOp.Pmuldq else evex.EOp.Pmuludq;
+        self.kshv(evex.EShiftI.Psrlq, size, cg.xs1(), x, 32)?;
+        self.kb(mul, size, d, x, evex.ERm.M(mm))?;
+        self.kb(mul, size, cg.xs1(), cg.xs1(), evex.ERm.M(mm))?;
+        self.kinterleave_idx(cg.xs0(), size, true)?;
+        return self.ev(evex.Ev.new(evex.EOp.Permt2d, evex.EVL.of_size(size), d.num(), cg.xs0().num(), k.rx(cg.xs1())));
+    }
+
+    // ---- dispatch ----
+
     // The ops `k.kvec_emit` hands on: `a` the operands, `ty` and `res` the result type and
     // value (`cg.NONE`: none).
     pub fn kops_emit(&mut self, op: u16, a: cg.Args, ty: u32, res: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k_ops.kops_emit"));
+        if op == tk.IR_T_VEC_DOT_STORE_STREAM {
+            return self.k_store_stream(self.karg(op, a, 0)?, self.karg(op, a, 1)?, self.karg(op, a, 2)?);
+        }
+        if op == tk.IR_T_VEC_DOT_SCATTER {
+            return self.k_scatter(self.karg(op, a, 0)?, self.karg(op, a, 1)?, self.karg(op, a, 2)?);
+        }
+        let rv = self.kneed_res(op, res)?;
+        let rt = self.kneed_ty(op, ty)?;
+        if op == tk.IR_T_VEC_DOT_SCAN_ADD || op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP {
+            return self.k_scan(self.karg(op, a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_GATHER {
+            return self.k_gather(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_DIV_CONST {
+            return self.k_div_const(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_MUL_DOT_SAT {
+            return self.k_mul_sat(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_MUL_HI {
+            return self.k_mul_hi(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_CHECKED_MUL {
+            return self.k_checked_mul(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_CLZ {
+            return self.k_count(op, self.karg(op, a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_PERMUTE { return self.k_permute(a, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_LOOKUP {
+            return self.k_lookup(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND {
+            return self.k_compress(op == tk.IR_T_VEC_DOT_EXPAND, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        return Result.Err(k.kfail(op, ": not a K-mode op of this module"));
     }
 
-    // 8-bit lanes shifted by a vector of amounts. Amounts of 8 or more trap (`vec.shl`,
-    // `vec.shr`) or are masked (`vec.shl.wrap`).
+    // ---- scans ----
+
+    // Inclusive prefix sums. Int lanes wrap, so any order gives the same sums: every lane gains
+    // the lane 1, 2, 4, ... below it within its 128-bit block, then every block the totals of
+    // the blocks below it.
+    fn k_scan(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        if sh.float().is_some() { return self.v_scan(a, rt, rv); }
+        let sz = sh.size;
+        let add = simd.by_w(sh.w, k.KPADD);
+        let x = self.vget(a, sz)?;
+        let t = self.alloc_x()?;
+        let limit = if sz < 16 then sz else 16u32;
+        let mut step = sh.w;
+        while step < limit {
+            self.kshv(evex.EShiftI.Pslldq, sz, t, x, step as% u8)?;
+            self.kb(add, sz, x, x, k.rx(t))?;
+            step = step * 2;
+        }
+        if sz > 16 {
+            // t = the last lane of each block in every lane of the block
+            if sh.w == 8 {
+                self.kui(evex.EOp.Pshufd, sz, t, k.rx(x), 0xee)?;
+            } else if sh.w == 4 {
+                self.kui(evex.EOp.Pshufd, sz, t, k.rx(x), 0xff)?;
+            } else {
+                let mut ctl = [0u8; 16];
+                for i in 0u32..16 {
+                    ctl[i as usize] = (16 - sh.w + (i % sh.w)) as% u8;
+                }
+                let m = self.kpool(sz, &ctl);
+                self.kb(evex.EOp.Pshufb, sz, t, x, evex.ERm.M(m))?;
+            }
+            // t moved up by `b` blocks, zeros below
+            self.vzero(cg.xs0())?;
+            for b in 1..(sz / 16) {
+                self.kbi(evex.EOp.Alignq, sz, cg.xs1(), t, k.rx(cg.xs0()), (sz / 8 - 2 * b) as% u8)?;
+                self.kb(add, sz, x, x, k.rx(cg.xs1()))?;
+            }
+        }
+        return self.vput(rv, x, sz);
+    }
+
+    // ---- memory ----
+
+    // The alignment trap, then a non-temporal store; a vector under 16 bytes has none and is
+    // stored plainly.
+    fn k_store_stream(&mut self, s: cg.Opnd, i: cg.Opnd, v: cg.Opnd) -> Result<(), cg.Fault> {
+        let sh = self.voshape(v)?;
+        if sh.size < 16 { return self.v_store_stream(s, i, v); }
+        self.valigned(i, sh.n)?;
+        let m = self.vslice(s, i, sh.w)?;
+        let x = self.vread(v, sh.size)?;
+        let op = match sh.float() {
+            Option.Some(p) => k.fp(p, evex.EOp.MovntpsSt, evex.EOp.MovntpdSt),
+            Option.None => evex.EOp.MovntdqSt,
+        };
+        return self.ku(op, sh.size, x, evex.ERm.M(m));
+    }
+
+    fn kvsib(&mut self, op: evex.EVsib, size: u32, data: asm.Xmm, base: asm.Gpr, index: asm.Xmm, w: u32, mask_k: u8) -> Result<(), cg.Fault> {
+        let vl = evex.EVL.of_size(size);
+        if vl.code() != 0 {
+            self.ydirty = true;
+            self.yused = true;
+        }
+        return cg.ck(self.a.evex_vsib(op, vl, data, base, index, simd.scale_of(w), 0, k.kr(mask_k)));
+    }
+
+    // The index lanes (ish) of a gather or scatter of sh in xi, zero-extended to the width the
+    // instruction takes, then the trap `Bounds` unless every one is below len. Returns that
+    // width and, for sixteen 32-bit lanes through 64-bit indices, the register of the upper
+    // eight indices (`xi` keeps the lower eight).
+    fn kindex(&mut self, sh: simd.Sh, ish: simd.Sh, xi: asm.Xmm, len: simd_mem.VLen, mask_k: u8) -> Result<(u32, Option<asm.Xmm>), cg.Fault> {
+        // `vp*d` sign-extend 32-bit indices: they serve only where no index can reach 2^31
+        let mut short = ish.w < 4;
+        if !short && ish.w == 4 {
+            match len {
+                simd_mem.VLen.K(n) if n <= (1u64 << 31) => { short = true; }
+                _ => {}
+            }
+        }
+        let iw = if sh.w == 4 && short then 4u32 else 8u32;
+        let n = sh.n;
+        let mut hi: Option<asm.Xmm> = Option.None;
+        if n * iw > 64 {
+            let h = self.alloc_x()?;
+            self.ev(evex.Ev.new(evex.EOp.Extracti64x4, evex.EVL.L512, xi.num(), 0, k.rx(h)).imm(1))?;
+            self.ku(evex.EOp.Pmovzxdq, 64, h, k.rx(h))?;
+            self.ku(evex.EOp.Pmovzxdq, 64, xi, k.rx(xi))?;
+            hi = Option.Some(h);
+        } else if ish.w < iw {
+            let op = if ish.w == 1 && iw == 4 then evex.EOp.Pmovzxbd else if ish.w == 2 && iw == 4 then evex.EOp.Pmovzxwd else if ish.w == 1 then evex.EOp.Pmovzxbq else if ish.w == 2 then evex.EOp.Pmovzxwq else evex.EOp.Pmovzxdq;
+            self.ku(op, n * iw, xi, k.rx(xi))?;
+        }
+        // the length in every lane, saturated to the lane width
+        let nw = n * iw;
+        let isz = if nw < 64 then nw else 64u32;
+        match len {
+            simd_mem.VLen.K(l) => {
+                let lim = if iw == 4 && l > 0xffff_ffff then 0xffff_ffffu64 else l;
+                self.ksplat(cg.xs0(), isz, iw, lim)?;
+            }
+            simd_mem.VLen.R(g) => {
+                if iw == 4 {
+                    cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, 0xffff_ffff))?;
+                    self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, g, cg.S0);
+                    cg.ck(self.a.cmov(asm.Cond.B, asm.Size.Q, cg.S0, asm.Rm.R(g)))?;
+                    self.ku(evex.EOp.PbroadcastdR, isz, cg.xs0(), evex.ERm.R(cg.S0.num()))?;
+                } else {
+                    self.ku(evex.EOp.PbroadcastqR, isz, cg.xs0(), evex.ERm.R(g.num()))?;
+                }
+            }
+        }
+        // the zero lanes above a value of fewer than 16 bytes pass unless len is 0, where every
+        // index fails anyway
+        let cmp = if iw == 4 then evex.EOp.Pcmpud else evex.EOp.Pcmpuq;
+        self.kcmp(cmp, isz, mask_k, xi, cg.xs0(), Option.Some(k.K_NLT))?;
+        match hi {
+            Option.Some(h) => {
+                self.kcmp(cmp, isz, cg.KS0, h, cg.xs0(), Option.Some(k.K_NLT))?;
+                self.a.kbin(evex.KBin.Or, evex.KSize.B, k.kr(mask_k), k.kr(mask_k), k.kr(cg.KS0));
+            }
+            Option.None => {}
+        }
+        self.a.kortest(evex.KSize.Q, k.kr(mask_k), k.kr(mask_k));
+        self.jtrap(asm.Cond.Ne, cg.PK_BOUNDS)?;
+        return Result.Ok((iw, hi));
+    }
+
+    // `vpgather*` after the bounds check of every index; byte and word lanes have no gather.
+    fn k_gather(&mut self, s: cg.Opnd, idx: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        if sh.w < 4 { return self.v_gather(s, idx, rt, rv); }
+        let ish = self.voshape(idx)?;
+        let (base, len) = self.vbase(s)?;
+        let xi = self.vget(idx, ish.size)?;
+        let x = self.alloc_x()?;
+        let mask_k = self.alloc_k()?;
+        let (iw, hi) = self.kindex(sh, ish, xi, len, mask_k)?;
+        match hi {
+            Option.Some(h) => {
+                let x2 = self.alloc_x()?;
+                let ds = [x, x2];
+                let is = [xi, h];
+                for p in 0usize..2 {
+                    self.kfirst(mask_k, 8, 8)?;
+                    self.kvsib(evex.EVsib.Pgatherqd, 64, ds[p], base, is[p], 4, mask_k)?;
+                }
+                self.ev(evex.Ev.new(evex.EOp.Inserti64x4, evex.EVL.L512, x.num(), x.num(), k.rx(x2)).imm(1))?;
+                return self.vput(rv, x, sh.size);
+            }
+            Option.None => {}
+        }
+        let max_w = if sh.w > iw then sh.w else iw;
+        let vsz = sh.n * max_w;
+        self.kfirst(mask_k, sh.n, evex.EVL.of_size(vsz).bytes() / max_w)?;
+        let op = if sh.w == 4 && iw == 4 then evex.EVsib.Pgatherdd else if sh.w == 4 then evex.EVsib.Pgatherqd else evex.EVsib.Pgatherqq;
+        self.kvsib(op, vsz, x, base, xi, sh.w, mask_k)?;
+        return self.vput(rv, x, sh.size);
+    }
+
+    // `vpscatter*` after the bounds check of every index. The instruction writes lanes from the
+    // lowest up where indices repeat, so the highest lane wins; two halves go low then high.
+    fn k_scatter(&mut self, s: cg.Opnd, idx: cg.Opnd, v: cg.Opnd) -> Result<(), cg.Fault> {
+        let sh = self.voshape(v)?;
+        if sh.w < 4 { return self.v_scatter(s, idx, v); }
+        let ish = self.voshape(idx)?;
+        let x = self.vread(v, sh.size)?;
+        let (base, len) = self.vbase(s)?;
+        let xi = self.vget(idx, ish.size)?;
+        let mask_k = self.alloc_k()?;
+        let (iw, hi) = self.kindex(sh, ish, xi, len, mask_k)?;
+        match hi {
+            Option.Some(h) => {
+                let x2 = self.alloc_x()?;
+                self.ev(evex.Ev.new(evex.EOp.Extracti64x4, evex.EVL.L512, x.num(), 0, k.rx(x2)).imm(1))?;
+                let ds = [x, x2];
+                let is = [xi, h];
+                for p in 0usize..2 {
+                    self.kfirst(mask_k, 8, 8)?;
+                    self.kvsib(evex.EVsib.Pscatterqd, 64, ds[p], base, is[p], 4, mask_k)?;
+                }
+                return Result.Ok(());
+            }
+            Option.None => {}
+        }
+        let max_w = if sh.w > iw then sh.w else iw;
+        let vsz = sh.n * max_w;
+        self.kfirst(mask_k, sh.n, evex.EVL.of_size(vsz).bytes() / max_w)?;
+        let op = if sh.w == 4 && iw == 4 then evex.EVsib.Pscatterdd else if sh.w == 4 then evex.EVsib.Pscatterqd else evex.EVsib.Pscatterqq;
+        return self.kvsib(op, vsz, x, base, xi, sh.w, mask_k);
+    }
+
+    // ---- division ----
+
+    // `x = x / d` per lane of `w` (2 or 4) bytes by `plan`. Clobbers `cg.xs0()`, `cg.xs1()`.
+    fn kdiv_lanes(&mut self, size: u32, w: u32, plan: divmagic.DivPlan, x: asm.Xmm) -> Result<(), cg.Fault> {
+        let bits = (w * 8) as% u8;
+        let srl = if w == 2 then evex.EShiftI.Psrlw else evex.EShiftI.Psrld;
+        let sra = if w == 2 then evex.EShiftI.Psraw else evex.EShiftI.Psrad;
+        let add = simd.by_w(w, k.KPADD);
+        let sub = simd.by_w(w, k.KPSUB);
+        match plan {
+            divmagic.DivPlan.Ge(_) => { return Result.Err(cg.bad("internal: a 64-bit division plan on narrower lanes")); }
+            divmagic.DivPlan.Copy.{ neg } => {
+                if neg { self.kneg(size, w, x, x)?; }
+            }
+            divmagic.DivPlan.Shr(s) => { self.ksh(srl, size, x, s as% u8)?; }
+            divmagic.DivPlan.Mul.{ m, s } => {
+                self.kmulhi(size, w, false, x, x, m)?;
+                if s > 0 { self.ksh(srl, size, x, s as% u8)?; }
+            }
+            divmagic.DivPlan.MulAdd.{ m, s } => {
+                let t = self.alloc_x()?;
+                self.kmulhi(size, w, false, t, x, m)?;
+                self.kb(sub, size, x, x, k.rx(t))?;
+                self.ksh(srl, size, x, 1)?;
+                self.kb(add, size, x, x, k.rx(t))?;
+                if s > 0 { self.ksh(srl, size, x, s as% u8)?; }
+            }
+            divmagic.DivPlan.Pow.{ l, neg } => {
+                // a negative x gains d - 1, so the shift rounds toward zero
+                let t = self.alloc_x()?;
+                if l > 1 {
+                    self.kshv(sra, size, t, x, (l - 1) as% u8)?;
+                    self.ksh(srl, size, t, bits - (l as% u8))?;
+                } else {
+                    self.kshv(srl, size, t, x, bits - 1)?;
+                }
+                self.kb(add, size, x, x, k.rx(t))?;
+                self.ksh(sra, size, x, l as% u8)?;
+                if neg { self.kneg(size, w, x, x)?; }
+            }
+            divmagic.DivPlan.SMul.{ m, s, add: plus_x, neg } => {
+                let t = self.alloc_x()?;
+                self.kmulhi(size, w, true, t, x, m as% u64)?;
+                if plus_x { self.kb(add, size, t, t, k.rx(x))?; }
+                if s > 0 { self.ksh(sra, size, t, s as% u8)?; }
+                // a negative x gains 1: the quotient rounds toward zero
+                self.ksh(srl, size, x, bits - 1)?;
+                self.kb(add, size, x, x, k.rx(t))?;
+                if neg { self.kneg(size, w, x, x)?; }
+            }
+        }
+        return Result.Ok(());
+    }
+
+    // Truncating division by a constant: high products of word and doubleword lanes
+    // (`be.divmagic`); byte lanes as their even and odd bytes extended to words. A divisor of 0
+    // traps `DivByZero` at once, -1 traps `Overflow` where a lane is MIN. 64-bit lanes lane by
+    // lane in general registers (no 64-bit high-product instruction).
+    fn k_div_const(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let t = self.vint(sh)?;
+        let mut d: i64 = 0;
+        match self.int_const(b) {
+            Option.Some(v) => { d = t.wrap(v) as% i64; }
+            Option.None => { return Result.Err(cg.bad("div_const divisor must be a constant")); }
+        }
+        if d == 0 || sh.w == 8 { return self.v_div(tk.IR_T_VEC_DOT_DIV_CONST, a, b, rt, rv); }
+        let sz = sh.size;
+        let x = self.vget(a, sz)?;
+        if t.signed && d == -1 {
+            let mask_k = self.alloc_k()?;
+            self.ksplat(cg.xs0(), sz, sh.w, sh.sign())?;
+            self.kcmp(simd.by_w(sh.w, k.KPCMPEQ), sz, mask_k, x, cg.xs0(), Option.None)?;
+            self.a.kortest(evex.KSize.Q, k.kr(mask_k), k.kr(mask_k));
+            self.jtrap(asm.Cond.Ne, cg.PK_OVERFLOW)?;
+        }
+        if sh.w > 1 {
+            let n = sh.bits();
+            let plan = divmagic.div_plan(d, n, if t.signed then n - 1 else n, t.signed);
+            self.kdiv_lanes(sz, sh.w, plan, x)?;
+            return self.vput(rv, x, sz);
+        }
+        // the even bytes in x, the odd ones in o, as 16-bit lanes of 8-bit values
+        let o = self.alloc_x()?;
+        let lo = self.ksplat_mem(sz, 2, 0x00ff);
+        if t.signed {
+            self.kshv(evex.EShiftI.Psraw, sz, o, x, 8)?;
+            self.ksh(evex.EShiftI.Psllw, sz, x, 8)?;
+            self.ksh(evex.EShiftI.Psraw, sz, x, 8)?;
+        } else {
+            self.kshv(evex.EShiftI.Psrlw, sz, o, x, 8)?;
+            self.kb(evex.EOp.Pandq, sz, x, x, evex.ERm.M(lo))?;
+        }
+        let plan = divmagic.div_plan(d, 16, if t.signed then 7u32 else 8u32, t.signed);
+        self.kdiv_lanes(sz, 2, plan, x)?;
+        self.kdiv_lanes(sz, 2, plan, o)?;
+        self.ksh(evex.EShiftI.Psllw, sz, o, 8)?;
+        // per bit: the low byte of x's words, the high byte of o's
+        let lo2 = self.ksplat_mem(sz, 2, 0x00ff);
+        self.kbi(evex.EOp.Pternlogq, sz, x, o, evex.ERm.M(lo2), 0xe4)?;
+        return self.vput(rv, x, sz);
+    }
+
+    // ---- multiplies ----
+
+    // The exact products of the even bytes (e) and of the odd bytes (o) as words: the high halves
+    // of the products of the bytes moved to the high byte of their word.
+    fn kbyte_products(&mut self, sz: u32, signed: bool, xa: asm.Xmm, xb: asm.Xmm, e: asm.Xmm, o: asm.Xmm) -> Result<(), cg.Fault> {
+        let mulh = if signed then evex.EOp.Pmulhw else evex.EOp.Pmulhuw;
+        let hi = self.ksplat_mem(sz, 2, 0xff00);
+        self.kshv(evex.EShiftI.Psllw, sz, cg.xs0(), xa, 8)?;
+        self.kshv(evex.EShiftI.Psllw, sz, cg.xs1(), xb, 8)?;
+        self.kb(mulh, sz, e, cg.xs0(), k.rx(cg.xs1()))?;
+        self.kb(evex.EOp.Pandq, sz, cg.xs0(), xa, evex.ERm.M(hi))?;
+        self.kb(evex.EOp.Pandq, sz, cg.xs1(), xb, evex.ERm.M(hi))?;
+        return self.kb(mulh, sz, o, cg.xs0(), k.rx(cg.xs1()));
+    }
+
+    // The 64-bit products of the even (e) and of the odd (o) 32-bit lanes. Clobbers `cg.xs0()`,
+    // `cg.xs1()`.
+    fn kdword_products(&mut self, sz: u32, signed: bool, xa: asm.Xmm, xb: asm.Xmm, e: asm.Xmm, o: asm.Xmm) -> Result<(), cg.Fault> {
+        let mul = if signed then evex.EOp.Pmuldq else evex.EOp.Pmuludq;
+        self.kb(mul, sz, e, xa, k.rx(xb))?;
+        self.kshv(evex.EShiftI.Psrlq, sz, cg.xs0(), xa, 32)?;
+        self.kshv(evex.EShiftI.Psrlq, sz, cg.xs1(), xb, 32)?;
+        return self.kb(mul, sz, o, cg.xs0(), k.rx(cg.xs1()));
+    }
+
+    // High halves of the double-width products. 64-bit lanes from four 32-bit partial products:
+    // with a = ah 2^32 + al and t = ah bl + (al bl >> 32), the unsigned high half is ah bh + (t
+    // >> 32) + ((al bh + (t mod 2^32)) >> 32); no sum overflows. Signed lanes subtract b where a
+    // is negative and a where b is.
+    fn k_mul_hi(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let t = self.vint(sh)?;
+        let sz = sh.size;
+        let xa = self.vread(a, sz)?;
+        let xb = self.vread(b, sz)?;
+        let r = self.alloc_x()?;
+        if sh.w == 1 {
+            // the even products' high bytes to the low byte, the odd ones' in place
+            let o = self.alloc_x()?;
+            self.kbyte_products(sz, t.signed, xa, xb, r, o)?;
+            self.ksh(evex.EShiftI.Psrlw, sz, r, 8)?;
+            let lo = self.ksplat_mem(sz, 2, 0x00ff);
+            self.kbi(evex.EOp.Pternlogq, sz, r, o, evex.ERm.M(lo), 0xe4)?;
+        } else if sh.w == 2 {
+            self.kb(if t.signed then evex.EOp.Pmulhw else evex.EOp.Pmulhuw, sz, r, xa, k.rx(xb))?;
+        } else if sh.w == 4 {
+            self.kdword_products(sz, t.signed, xa, xb, r, cg.xs1())?;
+            self.kinterleave_idx(cg.xs0(), sz, true)?;
+            self.ev(evex.Ev.new(evex.EOp.Permt2d, evex.EVL.of_size(sz), r.num(), cg.xs0().num(), k.rx(cg.xs1())))?;
+        } else {
+            let tt = self.alloc_x()?;
+            let u = self.alloc_x()?;
+            self.kshv(evex.EShiftI.Psrlq, sz, cg.xs0(), xa, 32)?;
+            self.kshv(evex.EShiftI.Psrlq, sz, cg.xs1(), xb, 32)?;
+            self.kb(evex.EOp.Pmuludq, sz, r, cg.xs0(), k.rx(cg.xs1()))?;
+            self.kb(evex.EOp.Pmuludq, sz, tt, cg.xs0(), k.rx(xb))?;
+            self.kb(evex.EOp.Pmuludq, sz, u, xa, k.rx(cg.xs1()))?;
+            self.kb(evex.EOp.Pmuludq, sz, cg.xs0(), xa, k.rx(xb))?;
+            self.ksh(evex.EShiftI.Psrlq, sz, cg.xs0(), 32)?;
+            self.kb(evex.EOp.Paddq, sz, tt, tt, k.rx(cg.xs0()))?;
+            let lo = self.ksplat_mem(sz, 8, 0xffff_ffff);
+            self.kb(evex.EOp.Pandq, sz, cg.xs1(), tt, evex.ERm.M(lo))?;
+            self.kb(evex.EOp.Paddq, sz, u, u, k.rx(cg.xs1()))?;
+            self.ksh(evex.EShiftI.Psrlq, sz, tt, 32)?;
+            self.ksh(evex.EShiftI.Psrlq, sz, u, 32)?;
+            self.kb(evex.EOp.Paddq, sz, r, r, k.rx(tt))?;
+            self.kb(evex.EOp.Paddq, sz, r, r, k.rx(u))?;
+            if t.signed {
+                let xs = [xa, xb];
+                let ys = [xb, xa];
+                for j in 0usize..2 {
+                    self.kshv(evex.EShiftI.Psraq, sz, cg.xs0(), xs[j], 63)?;
+                    self.kb(evex.EOp.Pandq, sz, cg.xs0(), cg.xs0(), k.rx(ys[j]))?;
+                    self.kb(evex.EOp.Psubq, sz, r, r, k.rx(cg.xs0()))?;
+                }
+            }
+        }
+        return self.vput(rv, r, sz);
+    }
+
+    // Products clamped to the lane type's range.
+    fn k_mul_sat(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let t = self.vint(sh)?;
+        if sh.w == 8 { return self.v_mul_sat(a, b, rt, rv); }
+        let sz = sh.size;
+        let vl = evex.EVL.of_size(sz);
+        let xa = self.vread(a, sz)?;
+        let xb = self.vread(b, sz)?;
+        let r = self.alloc_x()?;
+        if sh.w == 1 {
+            // packed with saturation into each 128-bit block's low and high halves, then interleaved
+            let o = self.alloc_x()?;
+            self.kbyte_products(sz, t.signed, xa, xb, r, o)?;
+            if t.signed {
+                self.kb(evex.EOp.Packsswb, sz, r, r, k.rx(o))?;
+            } else {
+                // `vpackuswb` reads signed words
+                let max = self.ksplat_mem(sz, 2, 0xff);
+                self.kb(evex.EOp.Pminuw, sz, r, r, evex.ERm.M(max))?;
+                self.kb(evex.EOp.Pminuw, sz, o, o, evex.ERm.M(max))?;
+                self.kb(evex.EOp.Packuswb, sz, r, r, k.rx(o))?;
+            }
+            let mut ctl = [0u8; 16];
+            for i in 0usize..16 {
+                ctl[i] = (i / 2 + 8 * (i % 2)) as% u8;
+            }
+            let m = self.kpool(sz, &ctl);
+            self.kb(evex.EOp.Pshufb, sz, r, r, evex.ERm.M(m))?;
+        } else if sh.w == 2 && t.signed {
+            let hi = self.alloc_x()?;
+            let mask_k = self.alloc_k()?;
+            self.kb(evex.EOp.Pmullw, sz, r, xa, k.rx(xb))?;
+            self.kb(evex.EOp.Pmulhw, sz, hi, xa, k.rx(xb))?;
+            // overflow where the high half is not the low half's sign
+            self.kshv(evex.EShiftI.Psraw, sz, cg.xs0(), r, 15)?;
+            self.kcmp(evex.EOp.Pcmpw, sz, mask_k, hi, cg.xs0(), Option.Some(k.K_NE))?;
+            // MAX, or MIN = !MAX for a negative product
+            self.kshv(evex.EShiftI.Psraw, sz, cg.xs0(), hi, 15)?;
+            let max = self.ksplat_mem(sz, 2, 0x7fff);
+            self.kb(evex.EOp.Pxorq, sz, cg.xs0(), cg.xs0(), evex.ERm.M(max))?;
+            self.ev(evex.Ev.new(evex.EOp.Movdqu16, vl, r.num(), 0, k.rx(cg.xs0())).mask(k.kr(mask_k), false))?;
+        } else if sh.w == 2 {
+            let mask_k = self.alloc_k()?;
+            self.kb(evex.EOp.Pmullw, sz, r, xa, k.rx(xb))?;
+            self.kb(evex.EOp.Pmulhuw, sz, cg.xs1(), xa, k.rx(xb))?;
+            self.kcmp(evex.EOp.Ptestmw, sz, mask_k, cg.xs1(), cg.xs1(), Option.None)?;
+            self.ksplat(cg.xs0(), sz, 2, 0xffff)?;
+            self.ev(evex.Ev.new(evex.EOp.Movdqu16, vl, r.num(), 0, k.rx(cg.xs0())).mask(k.kr(mask_k), false))?;
+        } else {
+            // the 64-bit products clamped, then their low halves interleaved
+            let o = self.alloc_x()?;
+            self.kdword_products(sz, t.signed, xa, xb, r, o)?;
+            let ro = [r, o];
+            if t.signed {
+                let max = self.ksplat_mem(sz, 8, 0x7fff_ffff);
+                let min = self.ksplat_mem(sz, 8, ~0x7fff_ffffu64);
+                for j in 0usize..2 {
+                    self.kb(evex.EOp.Pminsq, sz, ro[j], ro[j], evex.ERm.M(max))?;
+                    self.kb(evex.EOp.Pmaxsq, sz, ro[j], ro[j], evex.ERm.M(min))?;
+                }
+            } else {
+                let max = self.ksplat_mem(sz, 8, 0xffff_ffff);
+                for j in 0usize..2 {
+                    self.kb(evex.EOp.Pminuq, sz, ro[j], ro[j], evex.ERm.M(max))?;
+                }
+            }
+            self.kinterleave_idx(cg.xs0(), sz, false)?;
+            self.ev(evex.Ev.new(evex.EOp.Permt2d, vl, r.num(), cg.xs0().num(), k.rx(o)))?;
+        }
+        return self.vput(rv, r, sz);
+    }
+
+    // `Some(a * b)` iff no lane overflows: the tag from the flags without a branch.
+    fn k_checked_mul(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let mut none: u32 = 0;
+        let mut some: u32 = 0;
+        let mut pty: u32 = 0;
+        match self.option_shape(rt) {
+            Result.Ok(o) => {
+                let (n, s, p) = o;
+                none = n;
+                some = s;
+                pty = p;
+            }
+            Result.Err(_) => { return Result.Err(cg.bad("checked vector op result must be an Option")); }
+        }
+        let sh = self.vshape(pty)?;
+        let t = self.vint(sh)?;
+        if sh.w == 8 { return self.v_checked(tk.IR_T_VEC_DOT_CHECKED_MUL, a, b, rt, rv); }
+        let sz = sh.size;
+        let xa = self.vread(a, sz)?;
+        let xb = self.vread(b, sz)?;
+        let r = self.alloc_x()?;
+        let h = self.alloc_x()?;
+        let mask_k = self.alloc_k()?;
+        let (d, off, _) = self.option_home(rt, some, rv)?;
+        // k = the lanes that overflow
+        if sh.w == 1 {
+            self.kbyte_products(sz, t.signed, xa, xb, r, h)?;
+            let hi = self.ksplat_mem(sz, 2, 0xff00);
+            if t.signed {
+                // a word product fits a byte iff adding 0x80 leaves the high byte zero
+                let bias = self.ksplat_mem(sz, 2, 0x80);
+                self.kb(evex.EOp.Paddw, sz, cg.xs0(), r, evex.ERm.M(bias))?;
+                self.kb(evex.EOp.Paddw, sz, cg.xs1(), h, evex.ERm.M(bias))?;
+                self.kb(evex.EOp.Porq, sz, cg.xs0(), cg.xs0(), k.rx(cg.xs1()))?;
+            } else {
+                self.kb(evex.EOp.Porq, sz, cg.xs0(), r, k.rx(h))?;
+            }
+            self.ev(evex.Ev.new(evex.EOp.Ptestmw, evex.EVL.of_size(sz), k.kr(mask_k).num(), cg.xs0().num(), evex.ERm.M(hi)))?;
+            // the wrapped products: the low byte of r's words, the high byte of h's
+            self.ksh(evex.EShiftI.Psllw, sz, h, 8)?;
+            let lo = self.ksplat_mem(sz, 2, 0x00ff);
+            self.kbi(evex.EOp.Pternlogq, sz, r, h, evex.ERm.M(lo), 0xe4)?;
+        } else if sh.w == 2 {
+            self.kb(evex.EOp.Pmullw, sz, r, xa, k.rx(xb))?;
+            if t.signed {
+                self.kb(evex.EOp.Pmulhw, sz, h, xa, k.rx(xb))?;
+                self.kshv(evex.EShiftI.Psraw, sz, cg.xs0(), r, 15)?;
+                self.kcmp(evex.EOp.Pcmpw, sz, mask_k, h, cg.xs0(), Option.Some(k.K_NE))?;
+            } else {
+                self.kb(evex.EOp.Pmulhuw, sz, h, xa, k.rx(xb))?;
+                self.kcmp(evex.EOp.Ptestmw, sz, mask_k, h, h, Option.None)?;
+            }
+        } else {
+            // the high halves of the 64-bit products against the low halves' signs
+            let o = self.alloc_x()?;
+            self.kb(evex.EOp.Pmulld, sz, r, xa, k.rx(xb))?;
+            self.kdword_products(sz, t.signed, xa, xb, h, o)?;
+            self.kinterleave_idx(cg.xs0(), sz, true)?;
+            self.ev(evex.Ev.new(evex.EOp.Permt2d, evex.EVL.of_size(sz), h.num(), cg.xs0().num(), k.rx(o)))?;
+            if t.signed {
+                self.kshv(evex.EShiftI.Psrad, sz, cg.xs0(), r, 31)?;
+                self.kcmp(evex.EOp.Pcmpd, sz, mask_k, h, cg.xs0(), Option.Some(k.K_NE))?;
+            } else {
+                self.kcmp(evex.EOp.Ptestmd, sz, mask_k, h, h, Option.None)?;
+            }
+        }
+        // ZF = no lane overflowed
+        self.a.kortest(evex.KSize.Q, k.kr(mask_k), k.kr(mask_k));
+        self.koption_tag_eq(d, none, some)?;
+        return self.vstore(cg.disp(d, off)?, r, sz);
+    }
+
+    // ---- bit counts ----
+
+    // Byte lanes count through a 16-entry table per nibble (`vpshufb` in each 128-bit block);
+    // wider lanes add their bytes' counts (`popcount`) or take `vplzcnt*` (`clz`).
+    fn k_count(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let sz = sh.size;
+        let x = self.vget(a, sz)?;
+        let clz = op == tk.IR_T_VEC_DOT_CLZ;
+        if clz && sh.w >= 4 {
+            self.ku(if sh.w == 4 then evex.EOp.Plzcntd else evex.EOp.Plzcntq, sz, x, k.rx(x))?;
+            return self.vput(rv, x, sz);
+        }
+        if clz && sh.w == 2 {
+            // per doubleword, with bit 15 set below the word counted, so a zero word counts 16:
+            // the low word moved up, and the doubleword itself for the high word
+            let t = self.alloc_x()?;
+            let b15 = self.ksplat_mem(sz, 4, 0x8000);
+            self.kshv(evex.EShiftI.Pslld, sz, t, x, 16)?;
+            self.kb(evex.EOp.Pord, sz, t, t, evex.ERm.M(b15))?;
+            self.ku(evex.EOp.Plzcntd, sz, t, k.rx(t))?;
+            self.kb(evex.EOp.Pord, sz, x, x, evex.ERm.M(b15))?;
+            self.ku(evex.EOp.Plzcntd, sz, x, k.rx(x))?;
+            self.ksh(evex.EShiftI.Pslld, sz, x, 16)?;
+            self.kb(evex.EOp.Pord, sz, x, x, k.rx(t))?;
+            return self.vput(rv, x, sz);
+        }
+        let lut = self.alloc_x()?;
+        let hi = self.alloc_x()?;
+        if clz { self.kload(lut, sz, &CLZ_LUT)?; } else { self.kload(lut, sz, &POPCOUNT_LUT)?; }
+        let nib = self.ksplat_mem(sz, 1, 0x0f);
+        self.kshv(evex.EShiftI.Psrlw, sz, hi, x, 4)?;
+        self.kb(evex.EOp.Pandq, sz, hi, hi, evex.ERm.M(nib))?;
+        self.kb(evex.EOp.Pandq, sz, x, x, evex.ERm.M(nib))?;
+        if clz {
+            // clz(high nibble), plus clz(low nibble) where the high nibble is zero
+            let mask_k = self.alloc_k()?;
+            self.vzero(cg.xs0())?;
+            self.kcmp(evex.EOp.Pcmpeqb, sz, mask_k, hi, cg.xs0(), Option.None)?;
+            self.kb(evex.EOp.Pshufb, sz, x, lut, k.rx(x))?;
+            self.kb(evex.EOp.Pshufb, sz, hi, lut, k.rx(hi))?;
+            self.ev(evex.Ev.new(evex.EOp.Paddb, evex.EVL.of_size(sz), hi.num(), hi.num(), k.rx(x)).mask(k.kr(mask_k), false))?;
+            return self.vput(rv, hi, sz);
+        }
+        self.kb(evex.EOp.Pshufb, sz, x, lut, k.rx(x))?;
+        self.kb(evex.EOp.Pshufb, sz, hi, lut, k.rx(hi))?;
+        self.kb(evex.EOp.Paddb, sz, x, x, k.rx(hi))?;
+        if sh.w == 2 || sh.w == 4 {
+            // the sums of adjacent bytes as words, of adjacent words as doublewords
+            let ones = self.ksplat_mem(sz, 1, 1);
+            self.kb(evex.EOp.Pmaddubsw, sz, x, x, evex.ERm.M(ones))?;
+            if sh.w == 4 {
+                let ones2 = self.ksplat_mem(sz, 2, 1);
+                self.kb(evex.EOp.Pmaddwd, sz, x, x, evex.ERm.M(ones2))?;
+            }
+        } else if sh.w == 8 {
+            self.vzero(cg.xs0())?;
+            self.kb(evex.EOp.Psadbw, sz, x, x, k.rx(cg.xs0()))?;
+        }
+        return self.vput(rv, x, sz);
+    }
+
+    // ---- permutes and lookups ----
+
+    // Lane j of the result = lane k_j of the operand (constant indices; the result may have
+    // another lane count). 16-, 32- and 64-bit lanes: one `vpermi2*` with the indices as a
+    // constant. Bytes: one `vpshufb` where every byte stays in its 128-bit block, else the word
+    // holding each result byte through `vpermi2w`, for even and odd result bytes, then the byte
+    // within it.
+    fn k_permute(&mut self, args: cg.Args, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let to = self.vshape(rt)?;
+        if args.n == 0 { return Result.Err(cg.bad("permute operand")); }
+        let a = self.arg(args, 0)?;
+        let fsh = self.voshape(a)?;
+        let mut ks = vec.Vec::<u32>.with_capacity(to.n as usize);
+        for idx in 1..args.n {
+            let ko = self.arg(args, idx)?;
+            match self.int_const(ko) {
+                Option.Some(c) => {
+                    if c.hi != 0 || c.lo >= (fsh.n as u64) { return Result.Err(cg.bad("permute index")); }
+                    ks.push(c.lo as% u32);
+                }
+                Option.None => { return Result.Err(cg.bad("permute index")); }
+            }
+        }
+        let ksa = ks.as_slice();
+        if ksa.len() != (to.n as usize) || fsh.w != to.w { return Result.Err(cg.bad("permute shape")); }
+        let w = to.w;
+        let sz = if to.size > fsh.size then to.size else fsh.size;
+        let vb = evex.EVL.of_size(sz).bytes();
+        let x = self.vread(a, fsh.size)?;
+        let r = self.alloc_x()?;
+        if w >= 2 {
+            let idx_b = build_perm_lanes(vb, w, ksa, 0);
+            self.kload(r, sz, idx_b.as_slice())?;
+            let op = simd.by_w(w, [evex.EOp.Permi2w, evex.EOp.Permi2w, evex.EOp.Permi2d, evex.EOp.Permi2q]);
+            self.kb(op, sz, r, x, k.rx(x))?;
+            return self.vput(rv, r, to.size);
+        }
+        let n = to.n;
+        let mut in_block = true;
+        for j in 0..n {
+            if ks_src(ksa, j) / 16 != j / 16 {
+                in_block = false;
+                break;
+            }
+        }
+        if in_block {
+            let mut ctl = vec.Vec::<u8>.with_capacity(vb as usize);
+            for j in 0..vb {
+                ctl.push(if j < n then (ks_src(ksa, j) % 16) as% u8 else 0x80u8);
+            }
+            let m = self.kpool(sz, ctl.as_slice());
+            self.kb(evex.EOp.Pshufb, sz, r, x, evex.ERm.M(m))?;
+            return self.vput(rv, r, to.size);
+        }
+        // word i of r = the word holding result byte 2i, of t the one holding byte 2i + 1
+        let even_w = build_perm_lanes(vb, 2, ksa, 1);
+        self.kload(r, sz, even_w.as_slice())?;
+        self.kb(evex.EOp.Permi2w, sz, r, x, k.rx(x))?;
+        let mut pairs = true;
+        for i in 0..(n / 2) {
+            let s0 = ks_src(ksa, 2 * i);
+            let s1 = ks_src(ksa, 2 * i + 1);
+            if s0 % 2 != 0 || s1 != s0 + 1 {
+                pairs = false;
+                break;
+            }
+        }
+        if pairs { return self.vput(rv, r, to.size); }
+        let t = self.alloc_x()?;
+        let odd_w = build_perm_lanes(vb, 2, ksa, 2);
+        self.kload(t, sz, odd_w.as_slice())?;
+        self.kb(evex.EOp.Permi2w, sz, t, x, k.rx(x))?;
+        let pe = build_pick_ctl(vb, n, 0, ksa);
+        let po = build_pick_ctl(vb, n, 1, ksa);
+        let me = self.kpool(sz, pe.as_slice());
+        let mo = self.kpool(sz, po.as_slice());
+        self.kb(evex.EOp.Pshufb, sz, r, r, evex.ERm.M(me))?;
+        self.kb(evex.EOp.Pshufb, sz, t, t, evex.ERm.M(mo))?;
+        self.kb(evex.EOp.Porq, sz, r, r, k.rx(t))?;
+        return self.vput(rv, r, to.size);
+    }
+
+    // Lane j = tbl[idx[j]], zero for an index outside the table (a negative one too). Index
+    // lanes as wide as the table's: an unsigned compare against the lane count and a zero-masked
+    // `vpermi2*`; bytes through `vpshufb` per 128-bit block of the table. Other index widths:
+    // lane by lane.
+    fn k_lookup(&mut self, tbl: cg.Opnd, idx: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let ish = self.voshape(idx)?;
+        if ish.w != sh.w { return self.v_lookup(tbl, idx, rt, rv); }
+        let sz = sh.size;
+        let vl = evex.EVL.of_size(sz);
+        let t = self.vread(tbl, sz)?;
+        let i = self.vget(idx, sz)?;
+        if sh.w >= 2 {
+            let mask_k = self.alloc_k()?;
+            self.ksplat(cg.xs0(), sz, sh.w, sh.n as u64)?;
+            self.kcmp(simd.by_w(sh.w, k.KPCMPU), sz, mask_k, i, cg.xs0(), Option.Some(k.K_LT))?;
+            let op = simd.by_w(sh.w, [evex.EOp.Permi2w, evex.EOp.Permi2w, evex.EOp.Permi2d, evex.EOp.Permi2q]);
+            self.ev(evex.Ev.new(op, vl, i.num(), t.num(), k.rx(t)).mask(k.kr(mask_k), true))?;
+            return self.vput(rv, i, sz);
+        }
+        // `vpshufb` gives zero for an index byte with its top bit set and else takes the low four
+        // bits: adding 0x80 - 16 * blocks with unsigned saturation sets the top bit of every index
+        // outside the table and leaves the other bits of the others. A table of fewer than 16
+        // lanes has zeros above it in its register.
+        let blocks = (sz + 15) / 16;
+        let bias = self.ksplat_mem(sz, 1, (0x80u32 - 16u32 * blocks) as u64);
+        self.kb(evex.EOp.Paddusb, sz, i, i, evex.ERm.M(bias))?;
+        let r = self.alloc_x()?;
+        if blocks == 1 {
+            self.kb(evex.EOp.Pshufb, sz, r, t, k.rx(i))?;
+            return self.vput(rv, r, sz);
+        }
+        // index bit 4 picks the odd block of a pair, bit 5 the upper pair
+        let k4 = self.alloc_k()?;
+        let k5 = self.alloc_k()?;
+        self.kshv(evex.EShiftI.Psllw, sz, cg.xs0(), i, 3)?;
+        self.kmask_from_vec(k4, cg.xs0(), sh.n, 1)?;
+        if blocks == 4 {
+            self.kshv(evex.EShiftI.Psllw, sz, cg.xs0(), i, 2)?;
+            self.kmask_from_vec(k5, cg.xs0(), sh.n, 1)?;
+        }
+        let s0 = self.alloc_x()?;
+        let s1 = self.alloc_x()?;
+        let ss = [s0, s1];
+        for pair in 0..(blocks / 2) {
+            for p in 0usize..2 {
+                let s = ss[p];
+                let b = 2 * pair + (p as% u32);
+                // block b of the table in every block
+                let imm = if blocks == 2 then (if b == 0 then 0x00u8 else 0x03u8) else ((b * 0x55) as% u8);
+                self.kbi(evex.EOp.Shufi64x2, sz, s, t, k.rx(t), imm)?;
+                self.kb(evex.EOp.Pshufb, sz, s, s, k.rx(i))?;
+            }
+            let d = if pair == 0 then r else s0;
+            self.ev(evex.Ev.new(evex.EOp.Pblendmb, vl, d.num(), s0.num(), k.rx(s1)).mask(k.kr(k4), false))?;
+        }
+        if blocks == 4 {
+            self.ev(evex.Ev.new(evex.EOp.Pblendmb, vl, r.num(), r.num(), k.rx(s0)).mask(k.kr(k5), false))?;
+        }
+        return self.vput(rv, r, sz);
+    }
+
+    // ---- compress / expand ----
+
+    // `compress`: the active lanes packed low; `expand`: the low lanes spread to the active
+    // positions; other lanes zero. 32- and 64-bit lanes: `vpcompress*` / `vpexpand*` in registers.
+    // Byte and word lanes as doublewords, 16 at a time: up to 16 lanes in registers; more through
+    // the home of the result, each chunk at the count of active lanes before it (a compressed
+    // chunk stored there ends at or before its own end, and the next one overwrites its zeros).
+    fn k_compress(&mut self, expand: bool, a: cg.Opnd, m: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let sz = sh.size;
+        let mask_k = self.read_k(m)?;
+        if sh.w >= 4 {
+            let x = self.vread(a, sz)?;
+            let r = self.alloc_x()?;
+            let vl = evex.EVL.of_size(sz);
+            let e = if expand then evex.Ev.new(if sh.w == 4 then evex.EOp.Pexpandd else evex.EOp.Pexpandq, vl, r.num(), 0, k.rx(x)) else evex.Ev.new(if sh.w == 4 then evex.EOp.Pcompressd else evex.EOp.Pcompressq, vl, x.num(), 0, k.rx(r));
+            self.ev(e.mask(k.kr(mask_k), true))?;
+            return self.vput(rv, r, sz);
+        }
+        let zx = if sh.w == 1 then evex.EOp.Pmovzxbd else evex.EOp.Pmovzxwd;
+        let tr = if sh.w == 1 then evex.EOp.Pmovdb else evex.EOp.Pmovdw;
+        if sh.n <= 16 {
+            let x = self.vread(a, sz)?;
+            let r = self.alloc_x()?;
+            let dsz = sh.n * 4;
+            self.ku(zx, dsz, cg.xs1(), k.rx(x))?;
+            self.ev(kce_ev(expand, evex.EVL.of_size(dsz), mask_k))?;
+            self.ev(evex.Ev.new(tr, evex.EVL.of_size(dsz), cg.xs0().num(), 0, k.rx(r)))?;
+            return self.vput(rv, r, sz);
+        }
+        let ma = self.vmem(a)?;
+        let bits = self.alloc_g()?;
+        let kc = self.alloc_k()?;
+        self.kbits(bits, mask_k, sh.n)?;
+        let d = self.def_mem(rv)?;
+        let sc = simd.scale_of(sh.w);
+        let _ = ce_chunk_mem(ma, sc, 0)?;
+        let _ = ce_chunk_mem(d, sc, 0)?;
+        if !expand { self.zero_mem(d, sz)?; }
+        for j in 0..(sh.n / 16) {
+            let mut kj = mask_k;
+            if j > 0 {
+                self.a.kshift(false, evex.KSize.of_lanes(sh.n), k.kr(kc), k.kr(mask_k), (16 * j) as% u8);
+                kj = kc;
+                // S0 = the active lanes below the chunk
+                self.a.mov_rr(asm.Size.Q, cg.S0, bits);
+                cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.Q, asm.Rm.R(cg.S0), (64 - 16 * j) as% u8))?;
+                cg.ck(self.a.popcnt(asm.Size.Q, cg.S0, asm.Rm.R(cg.S0)))?;
+            }
+            let src = if expand then ce_chunk_mem(ma, sc, j)? else simd.lane(ma, 16 * j, sh.w)?;
+            let dst = if expand then simd.lane(d, 16 * j, sh.w)? else ce_chunk_mem(d, sc, j)?;
+            self.ku(zx, 64, cg.xs1(), evex.ERm.M(src))?;
+            self.ev(kce_ev(expand, evex.EVL.L512, kj))?;
+            self.ev(evex.Ev.new(tr, evex.EVL.L512, cg.xs0().num(), 0, evex.ERm.M(dst)))?;
+        }
+        return Result.Ok(());
+    }
+
+    // ---- shifts ----
+
+    // 8-bit lanes shifted by a vector of amounts: the even and the odd bytes each shifted in
+    // their word (`vpsllvw` / `vpsrlvw` / `vpsravw`), then merged. Amounts of 8 or more trap
+    // (`vec.shl`, `vec.shr`) or are masked (`vec.shl.wrap`).
     pub fn k_shift_bytes(&mut self, op: u16, a: cg.Opnd, amt: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k_ops.k_shift_bytes"));
+        let sh = self.vshape(rt)?;
+        let t = self.vint(sh)?;
+        let sz = sh.size;
+        let right = op == tk.IR_T_VEC_DOT_SHR;
+        let s_rd = self.vread(amt, sz)?;
+        let x = self.vget(a, sz)?;
+        let e = self.alloc_x()?;
+        let o = self.alloc_x()?;
+        let c = self.alloc_x()?;
+        let mut s = s_rd;
+        if op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+            let seven = self.ksplat_mem(sz, 1, 7);
+            self.kb(evex.EOp.Pandq, sz, cg.xs1(), s_rd, evex.ERm.M(seven))?;
+            s = cg.xs1();
+        } else {
+            // the zero lanes above a value of fewer than 16 bytes are in range
+            let mask_k = self.alloc_k()?;
+            self.ksplat(cg.xs0(), sz, 1, 7)?;
+            self.kcmp(evex.EOp.Pcmpub, sz, mask_k, s_rd, cg.xs0(), Option.Some(k.K_NLE))?;
+            self.a.kortest(evex.KSize.Q, k.kr(mask_k), k.kr(mask_k));
+            self.jtrap(asm.Cond.Ne, cg.PK_OVERFLOW)?;
+        }
+        // c = the even bytes; cg.xs0() = their amounts, o = the odd bytes' amounts
+        self.ksplat(c, sz, 2, 0x00ff)?;
+        self.kb(evex.EOp.Pandq, sz, cg.xs0(), s, k.rx(c))?;
+        self.kshv(evex.EShiftI.Psrlw, sz, o, s, 8)?;
+        if !right {
+            self.kb(evex.EOp.Psllvw, sz, e, x, k.rx(cg.xs0()))?;
+            // x & !c: the odd bytes in place
+            self.kb(evex.EOp.Pandnq, sz, x, c, k.rx(x))?;
+            self.kb(evex.EOp.Psllvw, sz, x, x, k.rx(o))?;
+        } else if !t.signed {
+            self.kb(evex.EOp.Pandq, sz, e, x, k.rx(c))?;
+            self.kb(evex.EOp.Psrlvw, sz, e, e, k.rx(cg.xs0()))?;
+            self.kb(evex.EOp.Psrlvw, sz, x, x, k.rx(o))?;
+        } else {
+            self.kshv(evex.EShiftI.Psllw, sz, e, x, 8)?;
+            self.ksh(evex.EShiftI.Psraw, sz, e, 8)?;
+            self.kb(evex.EOp.Psravw, sz, e, e, k.rx(cg.xs0()))?;
+            self.kb(evex.EOp.Psravw, sz, x, x, k.rx(o))?;
+        }
+        // per bit: e's low bytes, x's high bytes
+        self.kbi(evex.EOp.Pternlogq, sz, x, e, k.rx(c), 0xd8)?;
+        return self.vput(rv, x, sz);
     }
 }

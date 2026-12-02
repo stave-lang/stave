@@ -2,18 +2,548 @@
 // (truncating, signed- and unsigned-saturating), the conversions between floats and 32- and
 // 64-bit ints of either signedness, and for `vec.cast.try` the lanes that do not convert as
 // compares into a mask register. `fbits` is shared with the casts outside the mode.
+import asm;
 import cg;
+import evex;
 import inst;
+import k;
+import simd;
 import ir.arith;
+import ir.generated.ir_text_terminals as tk;
+import ir.vtypes;
+import std.mem;
+import std.vec;
+
+// Predicates of `vcmpp*`: not equal or unordered; ordered and not equal; at least (false for
+// NaN); ordered.
+const K_NEQ_UQ: u8 = 0x04;
+const K_NEQ_OQ: u8 = 0x0c;
+const K_GE: u8 = 0x0d;
+const K_ORD: u8 = 0x07;
+
+// How a down-conversion treats a lane out of the narrow range.
+const DOWN_WRAP: usize = 0;
+const DOWN_SIGNED: usize = 1;
+const DOWN_UNSIGNED: usize = 2;
+
+const CAST_KIND_OPS: [u16; 5] = [tk.IR_T_VEC_DOT_CAST, tk.IR_T_VEC_DOT_CAST_DOT_WRAP, tk.IR_T_VEC_DOT_CAST_DOT_SAT, tk.IR_T_VEC_DOT_CAST_DOT_ROUND, tk.IR_T_VEC_DOT_CAST_DOT_TRY];
+const CAST_KINDS: [u8; 5] = [vtypes.C_EXACT, vtypes.C_WRAP, vtypes.C_SAT, vtypes.C_ROUND, vtypes.C_TRY];
+
+fn cast_kind_of(op: u16) -> Result<u8, cg.Fault> {
+    for idx in 0usize..5 {
+        if CAST_KIND_OPS[idx] == op { return Result.Ok(CAST_KINDS[idx]); }
+    }
+    return Result.Err(cg.bad("not a vec.cast op"));
+}
+
+fn down_op(fw: u32, tw: u32, d: usize) -> evex.EOp {
+    if fw == 2 { return [evex.EOp.Pmovwb, evex.EOp.Pmovswb, evex.EOp.Pmovuswb][d]; }
+    if fw == 4 && tw == 1 { return [evex.EOp.Pmovdb, evex.EOp.Pmovsdb, evex.EOp.Pmovusdb][d]; }
+    if fw == 4 { return [evex.EOp.Pmovdw, evex.EOp.Pmovsdw, evex.EOp.Pmovusdw][d]; }
+    if tw == 1 { return [evex.EOp.Pmovqb, evex.EOp.Pmovsqb, evex.EOp.Pmovusqb][d]; }
+    if tw == 2 { return [evex.EOp.Pmovqw, evex.EOp.Pmovsqw, evex.EOp.Pmovusqw][d]; }
+    return [evex.EOp.Pmovqd, evex.EOp.Pmovsqd, evex.EOp.Pmovusqd][d];
+}
+
+fn ext_op(fw: u32, tw: u32, signed: bool) -> evex.EOp {
+    if signed {
+        if fw == 1 && tw == 2 { return evex.EOp.Pmovsxbw; }
+        if fw == 1 && tw == 4 { return evex.EOp.Pmovsxbd; }
+        if fw == 1 { return evex.EOp.Pmovsxbq; }
+        if fw == 2 && tw == 4 { return evex.EOp.Pmovsxwd; }
+        if fw == 2 { return evex.EOp.Pmovsxwq; }
+        return evex.EOp.Pmovsxdq;
+    }
+    if fw == 1 && tw == 2 { return evex.EOp.Pmovzxbw; }
+    if fw == 1 && tw == 4 { return evex.EOp.Pmovzxbd; }
+    if fw == 1 { return evex.EOp.Pmovzxbq; }
+    if fw == 2 && tw == 4 { return evex.EOp.Pmovzxwd; }
+    if fw == 2 { return evex.EOp.Pmovzxwq; }
+    return evex.EOp.Pmovzxdq;
+}
+
+fn cvt_op(p: inst.Prec, w: u32, signed: bool) -> evex.EOp {
+    if k.fp_bytes(p) == 4 {
+        if w == 4 { return if signed then evex.EOp.Cvtdq2ps else evex.EOp.Cvtudq2ps; }
+        return if signed then evex.EOp.Cvtqq2ps else evex.EOp.Cvtuqq2ps;
+    }
+    if w == 4 { return if signed then evex.EOp.Cvtdq2pd else evex.EOp.Cvtudq2pd; }
+    return if signed then evex.EOp.Cvtqq2pd else evex.EOp.Cvtuqq2pd;
+}
+
+fn cvtt_op(p: inst.Prec, w: u32, signed: bool) -> evex.EOp {
+    if k.fp_bytes(p) == 4 {
+        if w == 4 { return if signed then evex.EOp.Cvttps2dq else evex.EOp.Cvttps2udq; }
+        return if signed then evex.EOp.Cvttps2qq else evex.EOp.Cvttps2uqq;
+    }
+    if w == 4 { return if signed then evex.EOp.Cvttpd2dq else evex.EOp.Cvttpd2udq; }
+    return if signed then evex.EOp.Cvttpd2qq else evex.EOp.Cvttpd2uqq;
+}
 
 // The bits of `v` in the float format `p` (rounded).
 pub fn fbits(p: inst.Prec, v: arith.I128) -> Result<u64, cg.Fault> {
-    return Result.Err(cg.not_built("k_cast.fbits"));
+    if v.hi == 0 && v.lo == 0 { return Result.Ok(0); }
+    let neg = vtypes.is_neg(v.hi);
+    let mut nhi = v.hi;
+    let mut nlo = v.lo;
+    if neg {
+        nlo = ~v.lo +% 1;
+        nhi = ~v.hi +% (if nlo == 0 then 1u64 else 0u64);
+    }
+    if nhi == 0 {
+        return Result.Ok(match p {
+            inst.Prec.F32 => ((mem.f32_bits(nlo as~ f32)) as u64) | (if neg then 0x8000_0000u64 else 0u64),
+            inst.Prec.F64 => mem.f64_bits(nlo as~ f64) | (if neg then 0x8000_0000_0000_0000u64 else 0u64),
+        });
+    }
+    // Magnitude >= 2^64: normalize into 64 leading bits plus sticky bit below bit 0.
+    let lz = nhi.clz() as u64;
+    let mut top = nhi;
+    let mut rest = nlo;
+    if lz > 0 {
+        top = (nhi << lz) | (nlo >> (64u64 - lz));
+        rest = nlo << lz;
+    }
+    let mut e = 127u64 - lz;
+    let m = top | (if rest != 0 then 1u64 else 0u64);
+    let f32 = k.fp_bytes(p) == 4;
+    let exp_bits = if f32 then 8u64 else 11u64;
+    let bias = if f32 then 127u64 else 1023u64;
+    let man_bits = if f32 then 23u64 else 52u64;
+    let shift = 63u64 - man_bits;
+    let keep = m >> shift;
+    let rem = m & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    let mut sig = if rem > half || (rem == half && (keep & 1) == 1) then keep + 1 else keep;
+    if (sig >> (man_bits + 1)) != 0 {
+        sig = sig >> 1;
+        e = e + 1;
+    }
+    let sign = if neg then 1u64 << (exp_bits + man_bits) else 0u64;
+    let emax = (1u64 << exp_bits) - 1;
+    if e + bias >= emax { return Result.Ok(sign | (emax << man_bits)); }
+    return Result.Ok(sign | ((e + bias) << man_bits) | (sig & ((1u64 << man_bits) - 1)));
+}
+
+fn push_lane_le(out: &mut vec.Vec<u8>, val: u64, w: u32) {
+    for b in 0..w {
+        out.push((val >> ((b as u64) * 8)) as% u8);
+    }
+}
+
+fn bad_float_to_int(kind: u8) -> cg.Fault {
+    if kind == vtypes.C_WRAP { return cg.bad("Wrap cast from float to int lanes"); }
+    if kind == vtypes.C_ROUND { return cg.bad("Round cast from float to int lanes"); }
+    return cg.bad("Exact cast from float to int lanes");
 }
 
 impl cg.Cg {
+    // d = the n lanes of fw bytes in s extended to tw bytes (signed: by sign).
+    fn kext(&mut self, n: u32, fw: u32, tw: u32, signed: bool, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return self.ku(ext_op(fw, tw, signed), n * tw, d, k.rx(s));
+    }
+
+    // d = the n lanes of fw bytes in s down-converted by op (zeros above).
+    fn kdown(&mut self, op: evex.EOp, n: u32, fw: u32, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
+        return self.ev(evex.Ev.new(op, evex.EVL.of_size(n * fw), s.num(), 0, k.rx(d)));
+    }
+
+    // d = the constant bytes (a whole register of `size` bytes' length).
+    fn kconst(&mut self, d: asm.Xmm, size: u32, bytes: &[u8]) -> Result<(), cg.Fault> {
+        let m = self.vpool_mem(bytes);
+        return self.ku(evex.EOp.Movdqu64, size, d, evex.ERm.M(m));
+    }
+
+    // d = the int lanes in x (shape `fsh`) as the floats of `to`, rounded to nearest even.
+    fn kint_to_float(&mut self, d: asm.Xmm, x: asm.Xmm, fsh: simd.Sh, to: simd.Sh, s: arith.IntTy) -> Result<(), cg.Fault> {
+        let p = self.vprec(to)?;
+        let mut src = x;
+        let mut w = fsh.w;
+        if fsh.w < 4 {
+            // 8- and 16-bit lanes are exact as 32-bit ones, and signed after either extension
+            self.kext(fsh.n, fsh.w, 4, s.signed, d, x)?;
+            src = d;
+            w = 4;
+        }
+        let signed = s.signed || fsh.w < 4;
+        let nw = fsh.n * w;
+        let sz = if nw > to.size then nw else to.size;
+        return self.ku(cvt_op(p, w, signed), sz, d, k.rx(src));
+    }
+
+    // d = the float lanes in x (shape `fsh`) in the float format of `to`.
+    fn kfloat_to_float(&mut self, d: asm.Xmm, x: asm.Xmm, fsh: simd.Sh, to: simd.Sh) -> Result<(), cg.Fault> {
+        let pf = self.vprec(fsh)?;
+        let pt = self.vprec(to)?;
+        let ff32 = k.fp_bytes(pf) == 4;
+        let tf32 = k.fp_bytes(pt) == 4;
+        if ff32 && !tf32 { return self.ku(evex.EOp.Cvtps2pd, to.size, d, k.rx(x)); }
+        if !ff32 && tf32 { return self.ku(evex.EOp.Cvtpd2ps, fsh.size, d, k.rx(x)); }
+        if d.num() == x.num() { return Result.Ok(()); }
+        return self.ku(evex.EOp.Movdqa64, to.size, d, k.rx(x));
+    }
+
     // The vector cast `op` (`vec.cast` .. `vec.cast.wrap`) of a to type rt in the AVX-512 mode.
     pub fn k_cast(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("k_cast.k_cast"));
+        let kind = cast_kind_of(op)?;
+        let fsh = self.voshape(a)?;
+        if kind == vtypes.C_TRY { return self.k_cast_try(a, fsh, rt, rv); }
+        let to = self.vshape(rt)?;
+        match fsh.int() {
+            Option.Some(s) => {
+                match to.int() {
+                    Option.Some(t) => { return self.k_cast_int(kind == vtypes.C_SAT, a, fsh, to, s, t, rv); }
+                    Option.None => {
+                        let _ = self.vprec(to)?;
+                        let x = self.vget(a, fsh.size)?;
+                        self.kint_to_float(x, x, fsh, to, s)?;
+                        return self.vput(rv, x, to.size);
+                    }
+                }
+            }
+            Option.None => {
+                match to.int() {
+                    Option.None => {
+                        let _ = self.vprec(fsh)?;
+                        let _ = self.vprec(to)?;
+                        let x = self.vget(a, fsh.size)?;
+                        self.kfloat_to_float(x, x, fsh, to)?;
+                        return self.vput(rv, x, to.size);
+                    }
+                    Option.Some(t) => {
+                        if kind == vtypes.C_SAT { return self.k_float_sat(a, fsh, to, t, rv); }
+                        return Result.Err(bad_float_to_int(kind));
+                    }
+                }
+            }
+        }
+    }
+
+    // Int lanes to int lanes: extended by the source's sign, or down-converted; a saturating
+    // cast clamps first where the down-conversion does not saturate to the target's range.
+    fn k_cast_int(&mut self, sat: bool, a: cg.Opnd, fsh: simd.Sh, to: simd.Sh, s: arith.IntTy, t: arith.IntTy, rv: u32) -> Result<(), cg.Fault> {
+        let x = self.vget(a, fsh.size)?;
+        let n = fsh.n;
+        let fw = fsh.w;
+        if sat && s.signed && !t.signed {
+            // negative lanes to 0
+            self.vzero(cg.xs0())?;
+            self.kb(simd.by_w(fw, k.KPMAXS), fsh.size, x, x, k.rx(cg.xs0()))?;
+        } else if sat && !s.signed && t.signed && t.bits <= s.bits {
+            self.ksplat(cg.xs0(), fsh.size, fw, t.max().lo)?;
+            self.kb(simd.by_w(fw, k.KPMINU), fsh.size, x, x, k.rx(cg.xs0()))?;
+        }
+        if to.w > fw {
+            self.kext(n, fw, to.w, s.signed, x, x)?;
+        } else if to.w < fw {
+            let d = if !sat then DOWN_WRAP else if s.signed && t.signed then DOWN_SIGNED else if !t.signed then DOWN_UNSIGNED else DOWN_WRAP;
+            self.kdown(down_op(fw, to.w, d), n, fw, x, x)?;
+        }
+        return self.vput(rv, x, to.size);
+    }
+
+    // Float lanes to int lanes, saturating: NaN gives 0, the lanes beyond the target's range
+    // its MIN or MAX, the others truncate.
+    fn k_float_sat(&mut self, a: cg.Opnd, fsh: simd.Sh, to: simd.Sh, t: arith.IntTy, rv: u32) -> Result<(), cg.Fault> {
+        let p = self.vprec(fsh)?;
+        let fs = fsh.size;
+        let ts = to.size;
+        let n = fsh.n;
+        let size = if fs > ts then fs else ts;
+        let cmp = k.fp(p, evex.EOp.Cmpps, evex.EOp.Cmppd);
+        if !t.signed && to.w >= 4 {
+            // `vmaxp` gives its second operand for a NaN: NaN and negative lanes are +0; the
+            // unsigned conversion gives MAX above the range
+            let x = self.vget(a, fs)?;
+            self.vzero(cg.xs0())?;
+            self.kb(k.fp(p, evex.EOp.Maxps, evex.EOp.Maxpd), fs, x, x, k.rx(cg.xs0()))?;
+            self.ku(cvtt_op(p, to.w, false), size, x, k.rx(x))?;
+            return self.vput(rv, x, ts);
+        }
+        if to.w >= 4 && !(k.fp_bytes(p) == 8 && to.w == 4) {
+            // MAX is not exact in the source format: the lanes from 2^(bits-1) up take it over the
+            // conversion's MIN, and NaN lanes are zeroed
+            let x = self.vread(a, fs)?;
+            let r = self.alloc_x()?;
+            let kmax = self.alloc_k()?;
+            let knum = self.alloc_k()?;
+            let mov = if to.w == 4 then evex.EOp.Movdqa32 else evex.EOp.Movdqa64;
+            let vl = evex.EVL.of_size(ts);
+            self.ku(cvtt_op(p, to.w, true), size, r, k.rx(x))?;
+            let hi = fbits(p, arith.I128.{ hi: 0, lo: 1u64 << ((t.bits - 1) as u64) })?;
+            self.ksplat(cg.xs0(), fs, fsh.w, hi)?;
+            self.kcmp(cmp, fs, kmax, x, cg.xs0(), Option.Some(K_GE))?;
+            self.ksplat(cg.xs1(), ts, to.w, t.max().lo)?;
+            self.ev(evex.Ev.new(mov, vl, r.num(), 0, k.rx(cg.xs1())).mask(k.kr(kmax), false))?;
+            self.kcmp(cmp, fs, knum, x, x, Option.Some(K_ORD))?;
+            self.ev(evex.Ev.new(mov, vl, r.num(), 0, k.rx(r)).mask(k.kr(knum), true))?;
+            return self.vput(rv, r, ts);
+        }
+        // the target's bounds are exact in the source format: clamp, convert, zero NaN lanes
+        let x = self.vget(a, fs)?;
+        let km = self.alloc_k()?;
+        self.kcmp(cmp, fs, km, x, x, Option.Some(K_ORD))?;
+        self.ksplat(cg.xs0(), fs, fsh.w, fbits(p, t.min())?)?;
+        self.kb(k.fp(p, evex.EOp.Maxps, evex.EOp.Maxpd), fs, x, x, k.rx(cg.xs0()))?;
+        self.ksplat(cg.xs0(), fs, fsh.w, fbits(p, t.max())?)?;
+        self.kb(k.fp(p, evex.EOp.Minps, evex.EOp.Minpd), fs, x, x, k.rx(cg.xs0()))?;
+        let cvt = k.fp(p, evex.EOp.Cvttps2dq, evex.EOp.Cvttpd2dq);
+        self.ev(evex.Ev.new(cvt, evex.EVL.of_size(fs), x.num(), 0, k.rx(x)).mask(k.kr(km), true))?;
+        if to.w < 4 {
+            self.kdown(down_op(4, to.w, DOWN_WRAP), n, 4, x, x)?;
+        }
+        return self.vput(rv, x, ts);
+    }
+
+    // `Some` of the converted lanes iff every lane converts exactly, as the scalar `as?`.
+    // The payload is computed in every case; a check sets ZF iff every lane converts.
+    fn k_cast_try(&mut self, a: cg.Opnd, fsh: simd.Sh, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let mut none: u32 = 0;
+        let mut some: u32 = 0;
+        let mut pty: u32 = 0;
+        match self.option_shape(rt) {
+            Result.Ok(o) => {
+                let (n, s, p) = o;
+                none = n;
+                some = s;
+                pty = p;
+            }
+            Result.Err(_) => { return Result.Err(cg.bad("vec.cast.try result must be an Option")); }
+        }
+        let to = self.vshape(pty)?;
+        let fs = fsh.size;
+        let ts = to.size;
+        let n = fsh.n;
+        let fw = fsh.w;
+        let tw = to.w;
+        let size = if fs > ts then fs else ts;
+        let ks = evex.KSize.of_lanes(n);
+        let x = self.vread(a, fs)?;
+        let r = self.alloc_x()?;
+        // a second mask of lanes that fail, for the checks of two compares
+        let mut two = false;
+        match fsh.int() {
+            Option.Some(s) => {
+                if !to.int().is_some() {
+                    let tp = self.vprec(to)?;
+                    two = !s.signed && fw >= 4 && !(fw == 4 && k.fp_bytes(tp) == 8);
+                }
+            }
+            Option.None => {
+                let fp = self.vprec(fsh)?;
+                match to.int() {
+                    Option.Some(t) => { two = !t.signed && tw >= 4 && !(tw == 4 && k.fp_bytes(fp) == 8); }
+                    Option.None => {}
+                }
+            }
+        }
+        let k2 = if two then self.alloc_k()? else cg.KS0;
+        let (d, off, _) = self.option_home(rt, some, rv)?;
+        let mut pl = r;
+        let mut checked = false;
+        match fsh.int() {
+            Option.Some(s) => {
+                match to.int() {
+                    Option.Some(t) => {
+                        if tw == fw {
+                            // the same lanes: they fit unless the sign changes and the top bit is set
+                            if s.signed != t.signed {
+                                self.kmask_from_vec(cg.KS0, x, n, fw)?;
+                                self.a.kortest(ks, k.kr(cg.KS0), k.kr(cg.KS0));
+                                checked = true;
+                            }
+                            pl = x;
+                        } else if tw > fw {
+                            // only a negative lane to an unsigned one does not fit
+                            let neg = s.signed && !t.signed;
+                            if neg {
+                                self.kmask_from_vec(cg.KS0, x, n, fw)?;
+                                self.a.kortest(ks, k.kr(cg.KS0), k.kr(cg.KS0));
+                                checked = true;
+                            }
+                            self.kext(n, fw, tw, s.signed, r, x)?;
+                        } else if s.signed && t.signed {
+                            // a lane fits iff the truncation extends back to it
+                            self.kdown(down_op(fw, tw, DOWN_WRAP), n, fw, r, x)?;
+                            self.kext(n, tw, fw, true, cg.xs0(), r)?;
+                            self.kcmp(simd.by_w(fw, k.KPCMP), fs, cg.KS0, cg.xs0(), x, Option.Some(k.K_NE))?;
+                            self.a.kortest(ks, k.kr(cg.KS0), k.kr(cg.KS0));
+                            checked = true;
+                        } else {
+                            // as unsigned, a lane fits iff it is at most the target's MAX (a
+                            // negative signed lane is above it)
+                            self.ksplat(cg.xs0(), fs, fw, t.max().lo)?;
+                            self.kcmp(simd.by_w(fw, k.KPCMPU), fs, cg.KS0, x, cg.xs0(), Option.Some(k.K_NLE))?;
+                            self.a.kortest(ks, k.kr(cg.KS0), k.kr(cg.KS0));
+                            self.kdown(down_op(fw, tw, DOWN_WRAP), n, fw, r, x)?;
+                            checked = true;
+                        }
+                    }
+                    Option.None => {
+                        let p = self.vprec(to)?;
+                        self.kint_to_float(r, x, fsh, to, s)?;
+                        if !(fw < 4 || (fw == 4 && k.fp_bytes(p) == 8)) {
+                            // exact iff the truncating conversion back gives the lane; that one
+                            // gives MAX for an unsigned lane rounded up to 2^bits, so MAX itself
+                            // fails apart
+                            self.ku(cvtt_op(p, fw, s.signed), size, cg.xs0(), k.rx(r))?;
+                            self.kcmp(simd.by_w(fw, k.KPCMP), fs, cg.KS0, cg.xs0(), x, Option.Some(k.K_NE))?;
+                            if two {
+                                self.ksplat(cg.xs1(), fs, fw, 0xffff_ffff_ffff_ffff)?;
+                                self.kcmp(simd.by_w(fw, k.KPCMPEQ), fs, k2, x, cg.xs1(), Option.None)?;
+                            }
+                            self.a.kortest(ks, k.kr(cg.KS0), k.kr(k2));
+                            checked = true;
+                        }
+                    }
+                }
+            }
+            Option.None => {
+                let pf = self.vprec(fsh)?;
+                match to.int() {
+                    Option.None => {
+                        let pt = self.vprec(to)?;
+                        let ff32 = k.fp_bytes(pf) == 4;
+                        let tf32 = k.fp_bytes(pt) == 4;
+                        if !ff32 && tf32 {
+                            // exact iff the rounded lane widens back to it; a NaN converts
+                            self.ku(evex.EOp.Cvtpd2ps, fs, r, k.rx(x))?;
+                            self.ku(evex.EOp.Cvtps2pd, fs, cg.xs0(), k.rx(r))?;
+                            self.kcmp(evex.EOp.Cmppd, fs, cg.KS0, cg.xs0(), x, Option.Some(K_NEQ_OQ))?;
+                            self.a.kortest(ks, k.kr(cg.KS0), k.kr(cg.KS0));
+                            checked = true;
+                        } else if ff32 && !tf32 {
+                            self.kfloat_to_float(r, x, fsh, to)?;
+                        } else {
+                            pl = x;
+                        }
+                    }
+                    Option.Some(t) => {
+                        let cmp = k.fp(pf, evex.EOp.Cmpps, evex.EOp.Cmppd);
+                        if tw >= 4 {
+                            // exact iff the conversion back gives the lane: NaN, a fraction, and a
+                            // lane out of range (converted to MIN, or MAX) do not. MAX converted
+                            // back rounds up to 2^bits but for f64 to u32: that lane fails apart.
+                            self.ku(cvtt_op(pf, tw, t.signed), size, r, k.rx(x))?;
+                            self.ku(cvt_op(pf, tw, t.signed), size, cg.xs0(), k.rx(r))?;
+                            self.kcmp(cmp, fs, cg.KS0, cg.xs0(), x, Option.Some(K_NEQ_UQ))?;
+                            if two {
+                                let lim = if t.bits == 64 then arith.I128.{ hi: 1, lo: 0 } else arith.I128.{ hi: 0, lo: 1u64 << (t.bits as u64) };
+                                self.ksplat(cg.xs1(), fs, fw, fbits(pf, lim)?)?;
+                                self.kcmp(cmp, fs, k2, x, cg.xs1(), Option.Some(K_GE))?;
+                            }
+                        } else {
+                            // clamped to the target's range (NaN to MIN), converted, and exact iff
+                            // the conversion back gives the lane
+                            self.ksplat(cg.xs0(), fs, fw, fbits(pf, t.min())?)?;
+                            self.kb(k.fp(pf, evex.EOp.Maxps, evex.EOp.Maxpd), fs, r, x, k.rx(cg.xs0()))?;
+                            self.ksplat(cg.xs0(), fs, fw, fbits(pf, t.max())?)?;
+                            self.kb(k.fp(pf, evex.EOp.Minps, evex.EOp.Minpd), fs, r, r, k.rx(cg.xs0()))?;
+                            self.ku(cvtt_op(pf, 4, true), fs, r, k.rx(r))?;
+                            self.ku(cvt_op(pf, 4, true), fs, cg.xs0(), k.rx(r))?;
+                            self.kcmp(cmp, fs, cg.KS0, cg.xs0(), x, Option.Some(K_NEQ_UQ))?;
+                            self.kdown(down_op(4, tw, DOWN_WRAP), n, 4, r, r)?;
+                        }
+                        self.a.kortest(ks, k.kr(cg.KS0), k.kr(k2));
+                        checked = true;
+                    }
+                }
+            }
+        }
+        if !checked {
+            self.store_imm(d, 4, some as i64)?;
+        } else {
+            self.koption_tag_eq(d, none, some)?;
+        }
+        return self.vstore(cg.disp(d, off)?, pl, ts);
+    }
+
+    // The low or high half of the lanes, each converted exactly to the double-width lane.
+    pub fn k_widen(&mut self, hi: bool, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let fsh = self.voshape(a)?;
+        let to = self.vshape(rt)?;
+        let x = self.vget(a, fsh.size)?;
+        let float = fsh.float().is_some();
+        if hi {
+            if fsh.size == 64 {
+                let op = if float then evex.EOp.Extractf64x4 else evex.EOp.Extracti64x4;
+                self.ev(evex.Ev.new(op, evex.EVL.L512, x.num(), 0, k.rx(x)).imm(1))?;
+            } else if fsh.size == 32 {
+                let op = if float then evex.EOp.Extractf32x4 else evex.EOp.Extracti32x4;
+                self.ev(evex.Ev.new(op, evex.EVL.L256, x.num(), 0, k.rx(x)).imm(1))?;
+            } else if fsh.size == 16 {
+                // the upper quadword; below 16 bytes the value has zeros above it
+                self.kui(evex.EOp.Pshufd, 16, x, k.rx(x), 0xee)?;
+            } else {
+                self.ksh(evex.EShiftI.Psrlq, 16, x, (fsh.size * 4) as% u8)?;
+            }
+        }
+        let mut op = evex.EOp.Cvtps2pd;
+        match fsh.int() {
+            Option.None => { let _ = self.vprec(fsh)?; }
+            Option.Some(t) => { op = ext_op(fsh.w, to.w, t.signed); }
+        }
+        self.ku(op, to.size, x, k.rx(x))?;
+        return self.vput(rv, x, to.size);
+    }
+
+    // The lanes of a then b, truncated or saturated to the half-width lane. 32- and 64-bit lanes
+    // truncate by a two-source permute of their low halves; signed 16- and 32-bit lanes saturate by
+    // a pack, whose 128-bit blocks a `vpermq` puts in order; the others are down-converted one
+    // operand at a time and joined.
+    pub fn k_narrow(&mut self, sat: bool, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let to = self.vshape(rt)?;
+        let fsh = self.voshape(a)?;
+        let s = self.vint(fsh)?;
+        let fs = fsh.size;
+        let fw = fsh.w;
+        let tw = to.w;
+        // the register length the operands are held at
+        let reg = evex.EVL.of_size(fs).bytes();
+        let xb = self.vread(b, fs)?;
+        let x = self.vget(a, fs)?;
+        if !sat && (fw == 4 || fw == 8) {
+            // lane j of the result: the low half of lane j of a, then of b (the second table),
+            // then a zero half above a's value
+            let per = reg / tw;
+            let mut idx = vec.Vec::<u8>.with_capacity(reg as usize);
+            for j in 0..per {
+                let v = if j < fsh.n then 2 * j else if j < 2 * fsh.n then per + 2 * (j - fsh.n) else fs / tw;
+                push_lane_le(&mut idx, v as u64, tw);
+            }
+            self.kconst(cg.xs0(), reg, idx.as_slice())?;
+            self.kb(if fw == 4 then evex.EOp.Permt2w else evex.EOp.Permt2d, fs, x, cg.xs0(), k.rx(xb))?;
+        } else if sat && s.signed && (fw == 2 || fw == 4) && fs >= 16 {
+            // each 128-bit block: 8 bytes of a's block, 8 of b's
+            self.kb(if fw == 2 then evex.EOp.Packsswb else evex.EOp.Packssdw, fs, x, x, k.rx(xb))?;
+            if fs > 16 {
+                let q = fs / 16;
+                let mut idx = vec.Vec::<u8>.with_capacity(fs as usize);
+                for j in 0..(2 * q) {
+                    let v = if j < q then 2 * j else 2 * (j - q) + 1;
+                    push_lane_le(&mut idx, v as u64, 8);
+                }
+                self.kconst(cg.xs0(), fs, idx.as_slice())?;
+                self.kb(evex.EOp.Permq, fs, x, cg.xs0(), k.rx(x))?;
+            }
+        } else {
+            let d = if !sat then DOWN_WRAP else if s.signed then DOWN_SIGNED else DOWN_UNSIGNED;
+            let op = down_op(fw, tw, d);
+            self.kdown(op, fsh.n, fw, x, x)?;
+            self.kdown(op, fsh.n, fw, cg.xs0(), xb)?;
+            // b's half right above a's
+            if fs == 64 {
+                self.ev(evex.Ev.new(evex.EOp.Inserti64x4, evex.EVL.L512, x.num(), x.num(), k.rx(cg.xs0())).imm(1))?;
+            } else if fs == 32 {
+                self.ev(evex.Ev.new(evex.EOp.Inserti32x4, evex.EVL.L256, x.num(), x.num(), k.rx(cg.xs0())).imm(1))?;
+            } else if fs == 16 {
+                self.kb(evex.EOp.Punpcklqdq, 16, x, x, k.rx(cg.xs0()))?;
+            } else if fs == 8 {
+                self.kb(evex.EOp.Punpckldq, 16, x, x, k.rx(cg.xs0()))?;
+            } else {
+                self.kb(evex.EOp.Punpcklwd, 16, x, x, k.rx(cg.xs0()))?;
+            }
+        }
+        return self.vput(rv, x, to.size);
     }
 }

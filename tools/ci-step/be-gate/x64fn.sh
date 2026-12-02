@@ -56,7 +56,7 @@
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
 # texts stage0 builds: the corpus (as the unit `obj` counts them), and the tracked set
 x64fn_floor_corpus=507
-x64fn_floor_set=16
+x64fn_floor_set=17
 x64fn_dir="$OUT/x64fn"
 rm -rf "$x64fn_dir"
 mkdir -p "$x64fn_dir/set"
