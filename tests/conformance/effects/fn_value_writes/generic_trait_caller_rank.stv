@@ -1,0 +1,30 @@
+// Lock-rank violation (E1405) through a generic trait-method caller.
+import std.sync;
+
+trait Apply<T: view> {
+    fn apply(x: T);
+}
+
+struct Invoker {}
+
+impl Apply<fn()> for Invoker {
+    fn apply(f: fn()) {
+        f();
+    }
+}
+
+fn relay<T: view, A: Apply<T>>(x: T) {
+    A.apply(x);
+}
+
+static LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);
+static HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);
+
+fn take_lo() {
+    let _g = LO.lock();
+}
+
+fn main() {
+    let _g = HI.lock();
+    relay::<fn(), Invoker>(take_lo); //~ ERROR E1405
+}

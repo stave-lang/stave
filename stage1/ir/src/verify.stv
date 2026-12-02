@@ -973,6 +973,17 @@ impl V {
         return self.fail(msg);
     }
 
+    // An unsigned-int index operand: a constant below 2^64, or a value of an unsigned int type.
+    fn unsigned_index(&mut self, m: &model.Module, o: usize, msg: &str) -> bool {
+        let (c, hi, _) = self.int_const(m, o);
+        if c && hi == 0 { return true; }
+        if !c {
+            let ic = self.opnd_cls(m, o);
+            if ic.k == vtypes.K_INT && !ic.signed { return true; }
+        }
+        return self.fail(msg);
+    }
+
     fn check_inst(&mut self, m: &model.Module, blk: usize, i: usize) -> bool {
         let op = m.ins_op.as_slice()[i];
         let ty = m.ins_ty.as_slice()[i];
@@ -1221,15 +1232,20 @@ impl V {
             let inner = vtypes.pointee(m, pt);
             if inner == NONE { return self.fail("addr.elem through a non-pointer"); }
             let it = m.types.tag_of(inner);
+            let raw = m.types.tag_of(pt) == types.TK_PTR;
             let mut et = NONE;
             if it == types.TK_ARRAY || it == types.TK_SLICE {
                 et = m.types.a_of(inner);
-            } else if m.types.tag_of(pt) == types.TK_PTR {
+            } else if raw {
                 et = inner;
             } else {
                 return self.fail_t(m, "addr.elem of ", pt);
             }
-            if !self.word_index(m, ol + 1, "element index must be an int (a constant in 64 bits)") { return false; }
+            if raw {
+                if !self.word_index(m, ol + 1, "element index must be an int (a constant in 64 bits)") { return false; }
+            } else if !self.unsigned_index(m, ol + 1, "element index of a reference must be an unsigned int (a constant below 2^64)") {
+                return false;
+            }
             if vtypes.pointee(m, ty) != et { return self.fail("addr.elem result must point to the element type"); }
             return true;
         }
@@ -1280,13 +1296,7 @@ impl V {
         if op == ir_text_terminals.IR_T_CHECK_DOT_BOUNDS {
             if !self.arity(n, 2) || !self.no_res(ty) { return false; }
             for k in 0..2usize {
-                let (c, hi, _) = self.int_const(m, ol + k);
-                if c {
-                    if hi != 0 { return self.fail("check.bounds operands must be unsigned ints (constants below 2^64)"); }
-                } else {
-                    let ic = self.opnd_cls(m, ol + k);
-                    if ic.k != vtypes.K_INT || ic.signed { return self.fail("check.bounds operands must be unsigned ints (constants below 2^64)"); }
-                }
+                if !self.unsigned_index(m, ol + k, "check.bounds operands must be unsigned ints (constants below 2^64)") { return false; }
             }
             return true;
         }

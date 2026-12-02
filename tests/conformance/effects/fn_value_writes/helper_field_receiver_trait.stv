@@ -1,0 +1,38 @@
+// A helper with no fn-typed expression or local calls a `&mut self` method on a fn field: the
+// field slot becomes untracked.
+import std.io;
+
+fn nop() {}
+
+fn noisy() {
+    io.print("noisy\n");
+}
+
+trait Set {
+    fn set(&mut self);
+}
+
+impl Set for fn() {
+    fn set(&mut self) {
+        *self = noisy;
+    }
+}
+
+view struct H {
+    f: fn(),
+}
+
+fn touch(h: &mut H) {
+    h.f.set();
+}
+
+fn quiet() without(io) { //~ ERROR E1401
+    let mut h = H.{ f: nop };
+    touch(&mut h);
+    let g = h.f;
+    g();
+}
+
+fn main() {
+    quiet();
+}

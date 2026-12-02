@@ -1611,6 +1611,78 @@ b0(%0: t7, %1: t0):
     load(&access("  check.bounds () %1 4\n", "%1"));
 }
 
+/// `addr.elem` through a reference rejects signed values and negative constants at every level;
+/// through a raw pointer to an array or `slice.ptr`, the audit rejects negative constants and
+/// signed values without a `0 <= idx` proof.
+#[test]
+fn an_elem_access_rejects_signed_reference_indices_and_negative_bounds() {
+    let ref_bad = [
+        "type t6 int s 64\nfn @0 main.get(t3, t6) -> t1 {\nb0(%0: t3, %1: t6):\n  %2 = addr.elem t5 %0 %1\n  %3 = load t1 %2\n  ret %3\n}\n",
+        "fn @0 main.get(t3) -> t1 {\nb0(%0: t3):\n  %1 = addr.elem t5 %0 -1\n  %2 = load t1 %1\n  ret %2\n}\n",
+    ];
+    for body in ref_bad {
+        for level in LEVELS {
+            let src = elem_ptr_module(level, body);
+            let line = line_of(&src, "addr.elem");
+            let es = rejects(
+                &src,
+                &format!(
+                    "t.ir:{line}: verify: element index of a reference must be an unsigned int (a constant below 2^64)"
+                ),
+            );
+            assert_eq!(es[0].kind, ErrorKind::Verify, "{level}");
+        }
+    }
+
+    // Raw pointer to `[u64; 200]`: `-1` and unproved `i8` fail the audit; `i8` with `i < 0 -> trap`
+    // loads everywhere.
+    let raw_neg = "type t6 array t1 200
+type t7 ref t6
+type t8 ptr const t6
+fn @0 main.get(t7) -> t1 {
+b0(%0: t7):
+  %1 = cast t8 %0
+  %2 = addr.elem t4 %1 -1
+  %3 = load t1 %2
+  ret %3
+}
+";
+    let raw_i8_unguarded = "type t6 array t1 200
+type t7 ref t6
+type t8 ptr const t6
+type t9 int s 8
+fn @0 main.get(t7, t9) -> t1 {
+b0(%0: t7, %1: t9):
+  %2 = cast t8 %0
+  %3 = addr.elem t4 %2 %1
+  %4 = load t1 %3
+  ret %4
+}
+";
+    let raw_i8_guarded = "type t6 array t1 200
+type t7 ref t6
+type t8 ptr const t6
+type t9 int s 8
+type t10 bool
+fn @0 main.get(t7, t9) -> t1 {
+b0(%0: t7, %1: t9):
+  %2 = lt t10 %1 0
+  cbr %2 b1() b2()
+b1():
+  panic.bounds ()
+  unreachable
+b2():
+  %3 = cast t8 %0
+  %4 = addr.elem t4 %3 %1
+  %5 = load t1 %4
+  ret %5
+}
+";
+    refused_where_audited(raw_neg, "addr.elem", ELEM_UNGUARDED);
+    refused_where_audited(raw_i8_unguarded, "addr.elem", ELEM_UNGUARDED);
+    loads_everywhere(raw_i8_guarded);
+}
+
 /// The line number (from 1) of the first line of `src` containing `needle`.
 fn line_of(src: &str, needle: &str) -> usize {
     src.lines().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle:?} in:\n{src}")) + 1

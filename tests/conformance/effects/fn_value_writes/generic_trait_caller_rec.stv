@@ -1,0 +1,30 @@
+// Non-`rec` recursion (E1402) and closure re-entrancy (E1409) through a generic trait-method
+// caller.
+trait Apply<T: view> {
+    fn apply(x: T);
+}
+
+struct Invoker {}
+
+impl Apply<fn()> for Invoker {
+    fn apply(f: fn()) {
+        f(); //~ ERROR E1402
+    }
+}
+
+fn relay<T: view, A: Apply<T>>(x: T) {
+    A.apply(x);
+}
+
+fn spin() {
+    relay::<fn(), Invoker>(spin);
+}
+
+fn reenter() {
+    relay::<fn(), Invoker>(fn() { reenter(); }); //~ ERROR E1409
+}
+
+fn main() {
+    spin();
+    reenter();
+}

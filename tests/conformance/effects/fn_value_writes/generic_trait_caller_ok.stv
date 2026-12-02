@@ -1,0 +1,50 @@
+// Valid generic callers passing quiet fn values to a trait method compile and run cleanly even
+// when noisy/allocating fns of the same fn type exist in the program.
+//~ STDOUT generic_trait_caller_ok.stdout
+import std.io;
+import std.vec;
+
+trait Apply<T: view> {
+    fn apply(x: T) -> u32;
+}
+
+struct Invoker {}
+
+impl Apply<fn() -> u32> for Invoker {
+    fn apply(f: fn() -> u32) -> u32 {
+        return f();
+    }
+}
+
+impl Apply<u32> for Invoker {
+    fn apply(x: u32) -> u32 {
+        return x +% 1u32;
+    }
+}
+
+fn relay<T: view, A: Apply<T>>(x: T) -> u32 {
+    return A.apply(x);
+}
+
+fn pure_one() -> u32 {
+    return 10u32;
+}
+
+fn loud_other() -> u32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(99u32);
+    io.print("loud\n");
+    return v.len() as% u32;
+}
+
+fn check_pure() -> u32 without(alloc, io, trap, lock, block, unsafe) {
+    let a = relay::<fn() -> u32, Invoker>(pure_one);
+    let b = relay::<u32, Invoker>(31u32);
+    return a +% b;
+}
+
+fn main() {
+    let _keep: fn() -> u32 = loud_other;
+    let r = check_pure();
+    io.print(f"{r}\n");
+}
