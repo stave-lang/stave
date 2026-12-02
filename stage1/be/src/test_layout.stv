@@ -195,8 +195,8 @@ fn chain(n: usize) -> vec.Vec<u8> {
     return o;
 }
 
-// Nesting at the depth limit is laid out; one level more, every holder too deep for the walk
-// from t0 is, and the innermost type is laid out.
+// Nesting at the depth limit is laid out; one level more, only the outer holder whose own
+// height exceeds the limit fails while shallow children remain laid out.
 test fn nesting_depth_limit() {
     let n: usize = 1000;
     let ld = read.read(chain(n).as_slice());
@@ -209,9 +209,39 @@ test fn nesting_depth_limit() {
     debug.assert(ld2.ok(), "the longer chain reads");
     let l2 = layout.Layouts.compute(&ld2.m);
     debug.assert(l2.err(0) == layout.E_TOO_DEEP, "t0 too deep");
-    debug.assert(l2.err(n as% u32) == layout.E_TOO_DEEP, "t1000 too deep");
-    debug.assert(l2.err((n + 1) as% u32) == layout.E_OK, "the int is laid out");
+    for k in 1..n + 2 {
+        debug.assert(l2.err(k as% u32) == layout.E_OK && l2.size(k as% u32) == 4, "shallow child laid out");
+    }
     debug.assert(mem.str_bytes(layout.error_msg(layout.E_TOO_DEEP)).eq(mem.str_bytes("type nesting too deep")), "the message");
+
+    // Bottom-up ADT chain: 0..=1000 laid out, 1001.. too deep.
+    let mut bu = vec.Vec::<u8>.new();
+    bytes.push_str(&mut bu, X64);
+    bytes.push_str(&mut bu, "\ndecl d0 struct a.S\ntype t0 int s 32\n");
+    let total: usize = 1005;
+    for k in 1..total + 1 {
+        bytes.push_str(&mut bu, "type t");
+        bytes.push_u64(&mut bu, k as u64);
+        bytes.push_str(&mut bu, " adt d0 ");
+        bytes.push_u64(&mut bu, k as u64);
+        bu.push(10);
+    }
+    for k in 1..total + 1 {
+        bytes.push_str(&mut bu, "shape t");
+        bytes.push_u64(&mut bu, k as u64);
+        bytes.push_str(&mut bu, " struct t");
+        bytes.push_u64(&mut bu, (k - 1) as u64);
+        bu.push(10);
+    }
+    let ld_bu = read.read(bu.as_slice());
+    debug.assert(ld_bu.ok(), "the bottom-up chain reads");
+    let l_bu = layout.Layouts.compute(&ld_bu.m);
+    for k in 0..n + 1 {
+        debug.assert(l_bu.err(k as% u32) == layout.E_OK && l_bu.size(k as% u32) == 4, "bottom-up within limit");
+    }
+    for k in n + 1..total + 1 {
+        debug.assert(l_bu.err(k as% u32) == layout.E_TOO_DEEP, "bottom-up past limit");
+    }
 }
 
 test fn type_out_of_range() {

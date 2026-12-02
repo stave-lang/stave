@@ -493,4 +493,39 @@ mod tests {
         assert_eq!(l.get_layout(TypeId(0)), Err(LayoutError::Infinite));
         assert_eq!(l.get_layout(TypeId(1)), Err(LayoutError::Infinite));
     }
+
+    /// `Infinite` takes precedence over `TooDeep` in both field orders and below depth `MAX_TYPE_DEPTH`.
+    #[test]
+    fn infinite_beats_too_deep_in_every_order() {
+        let mut types = TypeTable::new();
+        let c0 = types.intern(TypeKey::Tuple(vec![TypeId(1)]));
+        types.intern(TypeKey::Tuple(vec![c0]));
+        let n = MAX_TYPE_DEPTH as u32 + 1;
+        let deep = TypeId(2);
+        for k in 0..n {
+            types.intern(TypeKey::Tuple(vec![TypeId(2 + k + 1)]));
+        }
+        types.intern(TypeKey::Int { signed: true, bits: IntBits::B32 });
+        let pair_deep_cyc = types.intern(TypeKey::Tuple(vec![deep, c0]));
+        let pair_cyc_deep = types.intern(TypeKey::Tuple(vec![c0, deep]));
+        let l = Layouts::compute(&types);
+        assert_eq!(l.get_layout(c0), Err(LayoutError::Infinite));
+        assert_eq!(l.get_layout(deep), Err(LayoutError::TooDeep));
+        assert_eq!(l.get_layout(pair_deep_cyc), Err(LayoutError::Infinite));
+        assert_eq!(l.get_layout(pair_cyc_deep), Err(LayoutError::Infinite));
+
+        let mut below = TypeTable::new();
+        for k in 0..=MAX_TYPE_DEPTH as u32 {
+            below.intern(TypeKey::Tuple(vec![TypeId(k + 1)]));
+        }
+        let cyc_a = MAX_TYPE_DEPTH as u32 + 1;
+        let a_id = below.intern(TypeKey::Tuple(vec![TypeId(cyc_a + 1)]));
+        let b_id = below.intern(TypeKey::Tuple(vec![a_id, a_id]));
+        debug_assert_eq!(a_id, TypeId(cyc_a));
+        debug_assert_eq!(b_id, TypeId(cyc_a + 1));
+        let lb = Layouts::compute(&below);
+        assert_eq!(lb.get_layout(TypeId(0)), Err(LayoutError::Infinite));
+        assert_eq!(lb.get_layout(a_id), Err(LayoutError::Infinite));
+        assert_eq!(lb.get_layout(b_id), Err(LayoutError::Infinite));
+    }
 }

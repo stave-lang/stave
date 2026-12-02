@@ -642,7 +642,19 @@ impl V {
         self.blo = m.fn_blk_lo.as_slice()[f] as usize;
         let nb = m.fn_blk_n.as_slice()[f] as usize;
         let n0 = er.len();
-        // structure: b0 is no branch target; its params are the fn's params
+        // structure: value layouts, b0 is no branch target, and b0 params match the fn params
+        for b in self.blo..self.blo + nb {
+            let pv = m.blk_val_lo.as_slice()[b] as usize;
+            let pn2 = m.blk_param_n.as_slice()[b] as usize;
+            for j in 0..pn2 {
+                self.check_val_layout(m, m.val_ty.as_slice()[self.vlo + pv + j], ln_b[b], er);
+            }
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
+                let rt = m.ins_ty.as_slice()[i];
+                if rt != NONE { self.check_val_layout(m, rt, ln_i[i], er); }
+            }
+        }
         for b in self.blo..self.blo + nb {
             let tl = m.blk_tgt_lo.as_slice()[b] as usize;
             for g in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
@@ -659,18 +671,6 @@ impl V {
         }
         if !same { er.add_str(errs.K_VERIFY, ln_b[self.blo], 0, "b0 params do not match the fn params"); }
         if er.len() != n0 { return; }
-        for b in self.blo..self.blo + nb {
-            let pv = m.blk_val_lo.as_slice()[b] as usize;
-            let pn2 = m.blk_param_n.as_slice()[b] as usize;
-            for j in 0..pn2 {
-                self.check_val_layout(m, m.val_ty.as_slice()[self.vlo + pv + j], ln_b[b], er);
-            }
-            let il = m.blk_ins_lo.as_slice()[b] as usize;
-            for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
-                let rt = m.ins_ty.as_slice()[i];
-                if rt != NONE { self.check_val_layout(m, rt, ln_i[i], er); }
-            }
-        }
         self.dominance(m, nb, er, ln_t, ln_i);
         // typing
         for b in self.blo..self.blo + nb {
