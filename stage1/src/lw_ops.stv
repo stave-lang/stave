@@ -1,52 +1,680 @@
 // The operators of lowering (`lw`): ranges, `&&` and `||`, comparisons, binary operator
 // chains, casts, unary operators and borrows; built-in ones emit their instruction with its
-// trap site, user ones call the instance `lw_facts.resolve_row` names. Not written yet:
-// every fn here answers `stub`.
+// trap site, user ones call the instance `lw_facts.resolve_row` names.
+import consteval;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_core_st;
+import tc_facts;
+import tc_ops;
+import ir.generated.ir_text_terminals;
+import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+const K_CMP_OP: u8 = node_kinds.KIND_CMP_OP;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+
+// `(ir_op, traps)` for operator trait index `k` in `traits.OPS` (0..=18).
+fn trait_ir_op(k: u32) -> (u16, bool) {
+    let ops = [
+        ir_text_terminals.IR_T_KW_ADD,
+        ir_text_terminals.IR_T_ADD_DOT_WRAP,
+        ir_text_terminals.IR_T_ADD_DOT_SAT,
+        ir_text_terminals.IR_T_KW_SUB,
+        ir_text_terminals.IR_T_SUB_DOT_WRAP,
+        ir_text_terminals.IR_T_SUB_DOT_SAT,
+        ir_text_terminals.IR_T_KW_MUL,
+        ir_text_terminals.IR_T_MUL_DOT_WRAP,
+        ir_text_terminals.IR_T_MUL_DOT_SAT,
+        ir_text_terminals.IR_T_KW_DIV,
+        ir_text_terminals.IR_T_KW_REM,
+        ir_text_terminals.IR_T_KW_SHL,
+        ir_text_terminals.IR_T_SHL_DOT_WRAP,
+        ir_text_terminals.IR_T_KW_SHR,
+        ir_text_terminals.IR_T_KW_AND,
+        ir_text_terminals.IR_T_KW_OR,
+        ir_text_terminals.IR_T_KW_XOR,
+        ir_text_terminals.IR_T_KW_NEG,
+        ir_text_terminals.IR_T_KW_NOT,
+    ];
+    let traps = [true, false, false, true, false, false, true, false, false, true, true, true, false, true, false, false, false, true, false];
+    if k as usize >= 19 { return (0, false); }
+    return (ops[k as usize], traps[k as usize]);
+}
+
+pub fn cmp_ir_op(op: u8) -> u16 {
+    if op == terminals.T_EQ_EQ { return ir_text_terminals.IR_T_KW_EQ; }
+    if op == terminals.T_BANG_EQ { return ir_text_terminals.IR_T_KW_NE; }
+    if op == terminals.T_LT { return ir_text_terminals.IR_T_KW_LT; }
+    if op == terminals.T_LT_EQ { return ir_text_terminals.IR_T_KW_LE; }
+    if op == terminals.T_GT { return ir_text_terminals.IR_T_KW_GT; }
+    if op == terminals.T_GT_EQ { return ir_text_terminals.IR_T_KW_GE; }
+    return 0;
+}
+
 impl lw.Lower {
+    pub fn ops_frame(&mut self, x: &lw.In, top: usize, op: u8) {
+        if op == lw_core_st.FC_RANGE {
+            self.f_range(x, top);
+        } else if op == lw_core_st.FC_LOGIC {
+            self.f_logic(x, top);
+        } else if op == lw_core_st.FC_COMPARE {
+            self.f_compare(x, top);
+        } else if op == lw_core_st.FC_BINARY {
+            self.f_binary(x, top);
+        } else if op == lw_core_st.FC_CAST {
+            self.f_cast(x, top);
+        } else if op == lw_core_st.FC_UNARY {
+            self.f_unary(x, top);
+        } else if op == lw_core_st.FC_DEREF {
+            self.f_deref(x, top);
+        } else if op == lw_core_st.FC_ADDR {
+            self.f_addr(x, top);
+        } else {
+            self.unsupported(lw.U_FORM, "frame");
+        }
+    }
+
+    // ---------- range ----------
+
     // The range expression at row n. Leaves 1 value.
     pub fn enter_range(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_OPS, "enter_range");
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() < 2 {
+            self.internal(x.tree.tok.as_slice()[n as usize], "bad range");
+            self.never_value();
+            return;
+        }
+        self.frame(lw_core_st.FC_RANGE, n);
+        self.phase(self.frames() - 1, 1);
+        self.push_expr((self.base + ks[0] as usize) as% u32, NONE);
     }
+
+    fn f_range(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(n as usize);
+        if self.f_ph.as_slice()[top] == 1 {
+            let e = self.values() - 1;
+            let a = self.operand_of(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            self.push_op(a, NONE);
+            self.phase(top, 2);
+            self.push_expr((self.base + ks[1] as usize) as% u32, NONE);
+            return;
+        }
+        let a = self.ops.as_slice()[self.ops.len() - 1];
+        self.drop_ops(1);
+        let e = self.values() - 1;
+        let b = self.operand_of(x, e);
+        self.pop_value();
+        self.pop_frame();
+        if b == lw.NO {
+            self.never_value();
+            return;
+        }
+        let ty = self.nty(x, n);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        let v = self.opn(ir_text_terminals.IR_T_KW_MAKE, ty, &[a, b]);
+        self.value(v, ty);
+    }
+
+    // ---------- `&&` and `||` ----------
 
     // The `&&` or `||` chain at row n. Leaves 1 value.
     pub fn enter_logic(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_OPS, "enter_logic");
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() == 0 {
+            self.internal(x.tree.tok.as_slice()[n as usize], "empty");
+            self.never_value();
+            return;
+        }
+        let is_or = consteval.kind(x.tree, n as usize) == node_kinds.KIND_OR_EXPR;
+        let bt = self.t_bool();
+        let wo = self.s_core.words.len();
+        let m = ks.len() - 1;
+        for _ in 0..m {
+            let right = self.create_block();
+            let j = self.join(x, n, &[bt]);
+            self.s_core.words.push(right);
+            self.s_core.words.push(j);
+        }
+        // Operators evaluate inner-to-outer after blocks are created outermost-first.
+        let mut lo: usize = 0;
+        let mut hi: usize = m;
+        while lo + 1 < hi {
+            hi = hi - 1;
+            let a = wo + 2 * lo;
+            let b = wo + 2 * hi;
+            let r0 = self.s_core.words.as_slice()[a];
+            let j0 = self.s_core.words.as_slice()[a + 1];
+            let r1 = self.s_core.words.as_slice()[b];
+            let j1 = self.s_core.words.as_slice()[b + 1];
+            self.s_core.words.as_mut_slice()[a] = r1;
+            self.s_core.words.as_mut_slice()[a + 1] = j1;
+            self.s_core.words.as_mut_slice()[b] = r0;
+            self.s_core.words.as_mut_slice()[b + 1] = j0;
+            lo = lo + 1;
+        }
+        self.frame3(lw_core_st.FC_LOGIC, n, wo as% u32, 0, if is_or then 1u32 else 0u32);
+        self.push_expr((self.base + ks[0] as usize) as% u32, bt);
     }
+
+    fn f_logic(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(n as usize);
+        let wo = self.f_a.as_slice()[top] as usize;
+        let k = self.f_b.as_slice()[top] as usize;
+        let is_or = self.f_c.as_slice()[top] == 1;
+        let bt = self.t_bool();
+        let e = self.values() - 1;
+        let v = self.operand_of(x, e);
+        self.pop_value();
+        let mut acc = v;
+        if k == 0 {
+            if v == lw.NO {
+                self.s_core.words.truncate(wo);
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            if ks.len() == 1 {
+                self.s_core.words.truncate(wo);
+                self.pop_frame();
+                self.value(v, bt);
+                return;
+            }
+        } else {
+            let jp = self.s_core.words.as_slice()[wo + 2 * (k - 1) + 1];
+            if v != lw.NO { self.br_join(x, jp, &[v]); }
+            self.enter(x, jp);
+            acc = lw.opnd(model.O_VALUE, self.f.jv.as_slice()[self.f.j_pre_lo.as_slice()[jp as usize] as usize]);
+        }
+        if k + 1 < ks.len() {
+            let right = self.s_core.words.as_slice()[wo + 2 * k];
+            let j = self.s_core.words.as_slice()[wo + 2 * k + 1];
+            let short = self.int(if is_or then 1u64 else 0u64);
+            self.edge(x, j, &[short]);
+            let eargs = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+            let jb = self.f.j_blk.as_slice()[j as usize];
+            let none64 = vec.Vec::<u64>.new();
+            if is_or {
+                self.cbr(acc, jb, eargs.as_slice(), right, none64.as_slice());
+            } else {
+                self.cbr(acc, right, none64.as_slice(), jb, eargs.as_slice());
+            }
+            self.eargs = eargs;
+            self.switch_to(right);
+            self.f_b.as_mut_slice()[top] = (k + 1) as% u32;
+            self.push_expr((self.base + ks[k + 1] as usize) as% u32, bt);
+            return;
+        }
+        self.s_core.words.truncate(wo);
+        self.pop_frame();
+        self.value(acc, bt);
+    }
+
+    // ---------- comparisons ----------
 
     // The comparison at row n. Leaves 1 value.
     pub fn enter_compare(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_OPS, "enter_compare");
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() < 3 {
+            self.internal(x.tree.tok.as_slice()[n as usize], "bad comparison");
+            self.never_value();
+            return;
+        }
+        let opn = self.base + ks[1] as usize;
+        if consteval.kind(x.tree, opn) != K_CMP_OP {
+            self.internal(x.tree.tok.as_slice()[n as usize], "bad comparison");
+            self.never_value();
+            return;
+        }
+        let l = (self.base + ks[0] as usize) as% u32;
+        let r = (self.base + ks[2] as usize) as% u32;
+        let mark = self.f.holds.len() as% u32;
+        self.frame3(lw_core_st.FC_COMPARE, n, mark, 0, 0);
+        self.phase(self.frames() - 1, 1);
+        let rf = x.tree.tok.as_slice()[r as usize];
+        let rt = x.tree.tok_end.as_slice()[r as usize] - 1;
+        self.push_operand(l, NONE, rf, rt);
     }
+
+    fn f_compare(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(n as usize);
+        let l = (self.base + ks[0] as usize) as% u32;
+        let opn = self.base + ks[1] as usize;
+        let r = (self.base + ks[2] as usize) as% u32;
+        if self.f_ph.as_slice()[top] == 1 {
+            let e = self.values() - 1;
+            let a = self.operand_of(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            self.push_op(a, NONE);
+            self.phase(top, 2);
+            self.push_expr(r, NONE);
+            return;
+        }
+        let a = self.ops.as_slice()[self.ops.len() - 1];
+        self.drop_ops(1);
+        let e = self.values() - 1;
+        let b = self.operand_of(x, e);
+        self.pop_value();
+        let mark = self.f_a.as_slice()[top] as usize;
+        self.pop_frame();
+        if b == lw.NO {
+            self.never_value();
+            return;
+        }
+        self.release(x, mark);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        let tok = x.tree.tok.as_slice()[opn];
+        let o = cmp_ir_op(consteval.tk(x.t, tok));
+        if o == 0 {
+            self.internal(tok, "bad comparison");
+            self.never_value();
+            return;
+        }
+        let rt = self.nty(x, n);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        if self.tab.tag_of(rt) != types.TK_BOOL {
+            let ot = self.nty(x, l);
+            if !self.going() {
+                self.never_value();
+                return;
+            }
+            self.vec_compare(x, tok, o, a, b, ot, rt);
+            return;
+        }
+        let r = self.op2(o, rt, a, b);
+        self.value(r, rt);
+    }
+
+    // ---------- binary operator chains ----------
 
     // The binary operator chain at row n. Leaves 1 value.
     pub fn enter_binary(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_OPS, "enter_binary");
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() == 0 {
+            self.internal(x.tree.tok.as_slice()[n as usize], "empty");
+            self.never_value();
+            return;
+        }
+        self.frame(lw_core_st.FC_BINARY, n);
+        self.push_expr((self.base + ks[0] as usize) as% u32, NONE);
     }
+
+    fn f_binary(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(n as usize);
+        let k = self.f_a.as_slice()[top] as usize;
+        let c = (self.base + ks[k] as usize) as% u32;
+        let ty = self.nty(x, n);
+        if !self.going() {
+            self.pop_value();
+            if k > 0 { self.drop_ops(1); }
+            self.pop_frame();
+            self.never_value();
+            return;
+        }
+        let e = self.values() - 1;
+        let r = self.operand_of(x, e);
+        self.pop_value();
+        if r == lw.NO {
+            if k > 0 { self.drop_ops(1); }
+            self.pop_frame();
+            self.never_value();
+            return;
+        }
+        let mut acc = r;
+        if k > 0 {
+            let lhs = self.ops.as_slice()[self.ops.len() - 1];
+            self.drop_ops(1);
+            let ct = x.tree.tok.as_slice()[c as usize];
+            let optok = if ct > 0 then ct - 1 else 0;
+            let op = consteval.tk(x.t, optok);
+            acc = self.binop(x, optok, op, lhs, r, ty);
+            if acc == lw.NO || !self.going() {
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+        }
+        if k + 1 < ks.len() {
+            self.push_op(acc, ty);
+            self.f_a.as_mut_slice()[top] = (k + 1) as% u32;
+            self.push_expr((self.base + ks[k + 1] as usize) as% u32, NONE);
+            return;
+        }
+        self.pop_frame();
+        self.value(acc, ty);
+    }
+
+    // The built-in binary operator op (a token kind) on a and b of type t, at token tok: its
+    // result (`NO`: the path ended in a trap known at compile time).
+    pub fn binop(&mut self, x: &lw.In, tok: u32, op: u8, a: u64, b: u64, t: u32) -> u64 {
+        let r = x.fx.find(tok);
+        if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_OP {
+            let (rk, d) = self.resolve_row(x, r);
+            if !self.going() { return lw.NO; }
+            if rk == lw.RS_INST {
+                let cargs = mem.replace(&mut self.cargs, vec.Vec::<u32>.new());
+                self.call_inst(x, d, cargs.as_slice(), &[a, b], tok);
+                self.cargs = cargs;
+                if !self.going() { return lw.NO; }
+                let e = self.values() - 1;
+                let v = self.operand_of(x, e);
+                self.pop_value();
+                return v;
+            }
+            if rk == lw.RS_BUILTIN_OP {
+                let (ir_op, trap) = trait_ir_op(d);
+                if trap { return self.trapping(x, tok, ir_op, t, &[a, b]); }
+                return self.op2(ir_op, t, a, b);
+            }
+            self.internal(tok, "unresolved operator method");
+            return lw.NO;
+        }
+        let tk = tc_ops.binop_trait(op);
+        if tk == tc_facts.NONE as usize {
+            self.internal(tok, "unknown operator");
+            return lw.NO;
+        }
+        let (o, trap) = trait_ir_op(tk as% u32);
+        if self.is_simd(t) { return self.vec_binop(x, tok, o, a, b, t); }
+        let float = self.tab.tag_of(t) == types.TK_FLOAT;
+        if trap && !float { return self.trapping(x, tok, o, t, &[a, b]); }
+        return self.op2(o, t, a, b);
+    }
+
+    // ---------- casts ----------
 
     // The cast chain at row n. Leaves 1 value.
     pub fn enter_cast(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_OPS, "enter_cast");
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() == 0 {
+            self.internal(x.tree.tok.as_slice()[n as usize], "bad cast");
+            self.never_value();
+            return;
+        }
+        self.frame(lw_core_st.FC_CAST, n);
+        self.push_expr((self.base + ks[0] as usize) as% u32, NONE);
     }
 
-    // The unary expression at row n (an operator, a borrow, a dereference), with the
-    // wanted type. Leaves 1 value.
+    fn f_cast(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(n as usize);
+        self.pop_frame();
+        let e = self.values() - 1;
+        let mut src_ty = self.ty_of(x, e);
+        let mut acc = self.operand_of(x, e);
+        self.pop_value();
+        if acc == lw.NO {
+            self.never_value();
+            return;
+        }
+        let last = ks.len() - 1;
+        for k in 1..ks.len() {
+            let tn = (self.base + ks[k] as usize) as% u32;
+            let tt = x.tree.tok.as_slice()[tn as usize];
+            let optok = if tt > 0 then tt - 1 else 0;
+            let op = consteval.tk(x.t, optok);
+            let ir_op: u16 = if op == terminals.T_AS_PERCENT then ir_text_terminals.IR_T_CAST_DOT_WRAP else if op == terminals.T_AS_PIPE then ir_text_terminals.IR_T_CAST_DOT_SAT else if op == terminals.T_AS_TILDE then ir_text_terminals.IR_T_CAST_DOT_ROUND else if op == terminals.T_AS_QUESTION then ir_text_terminals.IR_T_CAST_DOT_TRY else ir_text_terminals.IR_T_KW_CAST;
+            let mut rt = NONE;
+            if k == last {
+                rt = self.nty(x, n);
+            } else {
+                let to = self.lower_type(x, tn);
+                if !self.going() {
+                    self.never_value();
+                    return;
+                }
+                if to != NONE { rt = if op == terminals.T_AS_QUESTION then self.cast_option(x, to) else to; }
+            }
+            if !self.going() {
+                self.never_value();
+                return;
+            }
+            if rt == NONE {
+                self.internal(tt, "cast type");
+                self.never_value();
+                return;
+            }
+            if op != terminals.T_AS_PERCENT && op != terminals.T_AS_PIPE && op != terminals.T_AS_TILDE && op != terminals.T_AS_QUESTION && src_ty == rt && self.is_simd(src_ty) { continue; }
+            if src_ty != NONE && self.tab.tag_of(src_ty) == types.TK_VECTOR {
+                acc = self.vec_cast(x, optok, op, acc, rt);
+                if acc == lw.NO {
+                    self.never_value();
+                    return;
+                }
+                src_ty = rt;
+                continue;
+            }
+            let (pi, _, _) = self.pointee(src_ty);
+            let fat_from = pi != NONE && (self.tab.tag_of(pi) == types.TK_SLICE || self.tab.tag_of(pi) == types.TK_STR);
+            acc = if fat_from then self.convert_ptr(acc, src_ty, rt) else self.op1(ir_op, rt, acc);
+            src_ty = rt;
+        }
+        self.value(acc, src_ty);
+    }
+
+    fn cast_option(&mut self, x: &lw.In, t: u32) -> u32 {
+        let o = x.kn.t_option;
+        if o == NONE {
+            self.internal(NONE, "Option type not found");
+            return NONE;
+        }
+        self.tab.begin();
+        self.tab.push_garg(types.GA_TYPE, t, 0);
+        return self.tab.intern(types.TK_ADT, o, 0);
+    }
+
+    // ---------- unary operators and borrows ----------
+
+    // The unary expression at row n (an operator, a borrow, a dereference), with the wanted
+    // type. Leaves 1 value.
     pub fn enter_unary(&mut self, x: &lw.In, n: u32, want: u32) {
-        self.stub(lw.U_OPS, "enter_unary");
+        let a = x.tree.tok.as_slice()[n as usize];
+        let t = consteval.tk(x.t, a);
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() == 0 {
+            self.internal(a, "bad unary");
+            self.never_value();
+            return;
+        }
+        let c = (self.base + ks[ks.len() - 1] as usize) as% u32;
+        if t == terminals.T_KW_UNSAFE {
+            self.push_expr(c, want);
+            return;
+        }
+        if t == terminals.T_MINUS {
+            let p = self.down_to_primary(x, c);
+            if p != NONE && x.tree.tok.as_slice()[p as usize] == a + 1 {
+                let lt = consteval.tk(x.t, a + 1);
+                if lt == terminals.T_INT_LIT || lt == terminals.T_FLOAT_LIT {
+                    let ty = self.nty(x, n);
+                    if !self.going() {
+                        self.never_value();
+                        return;
+                    }
+                    self.literal(x, a + 1, true, ty);
+                    return;
+                }
+            }
+            self.frame3(lw_core_st.FC_UNARY, n, 0, 0, 0);
+            self.push_expr(c, NONE);
+            return;
+        }
+        if t == terminals.T_BANG {
+            let bt = self.t_bool();
+            self.frame3(lw_core_st.FC_UNARY, n, 1, 0, 0);
+            self.push_expr(c, bt);
+            return;
+        }
+        if t == terminals.T_TILDE {
+            self.frame3(lw_core_st.FC_UNARY, n, 2, 0, 0);
+            self.push_expr(c, NONE);
+            return;
+        }
+        if t == terminals.T_STAR {
+            self.frame(lw_core_st.FC_DEREF, n);
+            self.push_expr(c, NONE);
+            return;
+        }
+        if t == terminals.T_AMP || t == terminals.T_AMP_AMP {
+            self.frame(lw_core_st.FC_ADDR, n);
+            self.push_expr(c, NONE);
+            return;
+        }
+        self.push_expr(c, want);
     }
 
-    // The built-in binary operator op (a token kind) on a and b of type t, at token tok:
-    // its result (`NO`: the path ended in a trap known at compile time).
-    pub fn binop(&mut self, x: &lw.In, tok: u32, op: u8, a: u64, b: u64, t: u32) -> u64 {
-        self.stub(lw.U_OPS, "binop");
-        return lw.NO;
+    fn down_to_primary(&self, x: &lw.In, n: u32) -> u32 {
+        let mut cur = n as usize;
+        for _ in 0..1_000_000usize {
+            if consteval.kind(x.tree, cur) != K_PRIMARY { return NONE; }
+            let a = x.tree.tok.as_slice()[cur];
+            if consteval.tk(x.t, a) != terminals.T_L_PAREN { return cur as% u32; }
+            let ks = x.tree.kids.row(cur);
+            let close = x.mate[a as usize];
+            if ks.len() == 1 && close != NONE && close > 0 && consteval.tk(x.t, close - 1) != terminals.T_COMMA {
+                cur = self.base + ks[0] as usize;
+                continue;
+            }
+            return NONE;
+        }
+        return NONE;
+    }
+
+    fn f_unary(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let mode = self.f_a.as_slice()[top];
+        self.pop_frame();
+        let e = self.values() - 1;
+        let v = self.operand_of(x, e);
+        self.pop_value();
+        if v == lw.NO {
+            self.never_value();
+            return;
+        }
+        if mode == 1 {
+            let bt = self.t_bool();
+            let r = self.op1(ir_text_terminals.IR_T_KW_NOT, bt, v);
+            self.value(r, bt);
+            return;
+        }
+        let tok = x.tree.tok.as_slice()[n as usize];
+        let ty = self.nty(x, n);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        let r = x.fx.find(tok);
+        if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_OP {
+            let (rk, d) = self.resolve_row(x, r);
+            if !self.going() {
+                self.never_value();
+                return;
+            }
+            if rk == lw.RS_INST {
+                let cargs = mem.replace(&mut self.cargs, vec.Vec::<u32>.new());
+                self.call_inst(x, d, cargs.as_slice(), &[v], tok);
+                self.cargs = cargs;
+                return;
+            }
+            if rk != lw.RS_BUILTIN_OP {
+                self.internal(tok, "unresolved operator method");
+                self.never_value();
+                return;
+            }
+        }
+        let ir_op = if mode == 0 then ir_text_terminals.IR_T_KW_NEG else ir_text_terminals.IR_T_KW_NOT;
+        self.builtin_unop(x, tok, ir_op, v, ty);
     }
 
     // The built-in unary instruction op on v of type t, at token tok. Pushes 1 value.
     pub fn builtin_unop(&mut self, x: &lw.In, tok: u32, op: u16, v: u64, t: u32) {
-        self.stub(lw.U_OPS, "builtin_unop");
+        if self.is_simd(t) {
+            self.vec_unop(x, tok, op, v, t);
+            return;
+        }
+        if op == ir_text_terminals.IR_T_KW_NEG && self.tab.tag_of(t) == types.TK_INT {
+            let r = self.trapping(x, tok, op, t, &[v]);
+            if r == lw.NO {
+                self.never_value();
+            } else {
+                self.value(r, t);
+            }
+            return;
+        }
+        let r = self.op1(op, t, v);
+        self.value(r, t);
+    }
+
+    fn f_deref(&mut self, x: &lw.In, top: usize) {
+        self.pop_frame();
+        let e = self.values() - 1;
+        let pt = self.ty_of(x, e);
+        let v = self.ref_operand(x, e);
+        self.pop_value();
+        if v == lw.NO {
+            self.never_value();
+            return;
+        }
+        self.deref(x, v, pt);
+    }
+
+    fn f_addr(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(n as usize);
+        let c = (self.base + ks[ks.len() - 1] as usize) as% u32;
+        self.pop_frame();
+        let rt = self.nty(x, n);
+        if !self.going() {
+            self.pop_value();
+            self.never_value();
+            return;
+        }
+        let e = self.values() - 1;
+        if !self.place_of(x, e) { return; }
+        if self.e_base.as_slice()[e] == lw.B_VAL {
+            let (first, last) = self.value_key(x, c);
+            self.own_temp(x, e, first, last);
+            if !self.going() {
+                self.pop_value();
+                self.never_value();
+                return;
+            }
+        }
+        let v = self.addr(x, e, rt);
+        self.pop_value();
+        if v == lw.NO {
+            self.never_value();
+            return;
+        }
+        self.value(v, rt);
     }
 }

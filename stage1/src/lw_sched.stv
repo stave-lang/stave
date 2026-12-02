@@ -4,56 +4,530 @@
 // `self.s_drop`). A drop the schedule lacks, or a due row nothing asked, is an internal
 // error. A key is a point (pk: a `lw_fn_st.PT_*`, ptok: its token or node) and an owner (ok:
 // a `lw.OW_*`, oa: its node, part index, or statement, first and last: the tokens of a
-// temporary's value). Not written yet: every fn here answers `stub`.
+// temporary's value).
+import consteval;
+import generated.node_kinds;
 import lw;
+import lw_fn_st;
+import mir;
+import tc_rows;
+import ir.types;
 
 const NONE: u32 = lw.NONE;
 
+const K_IF_EXPR: u8 = node_kinds.KIND_IF_EXPR;
+const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+
+// Whether row r of m has point (pk, ptok) and owner (ok, oa, first, last).
+fn row_is(m: &mir.Mir, r: usize, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) -> bool {
+    return m.d_point.as_slice()[r] == pk
+        && m.d_at.as_slice()[r] == ptok
+        && m.d_owner.as_slice()[r] == ok
+        && m.d_oa.as_slice()[r] == oa
+        && m.d_from.as_slice()[r] == first
+        && m.d_to.as_slice()[r] == last;
+}
+
+// The token where a drop is lowered for dead-arm screening: an exit's token, a pattern or
+// assignment node's first token, or at an end the local's binding or the temporary's
+// statement; NONE when in no deleted arm.
+fn dead_row_tok(x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32) -> u32 {
+    if pk == lw_fn_st.PT_RETURN || pk == lw_fn_st.PT_TRY || pk == lw_fn_st.PT_JUMP { return ptok; }
+    if pk == lw_fn_st.PT_BIND || pk == lw_fn_st.PT_ASSIGN {
+        return if (ptok as usize) < x.tree.tok.len() then x.tree.tok.as_slice()[ptok as usize] else NONE;
+    }
+    if ok == lw.OW_LOCAL || (ok == lw.OW_TEMP && oa != NONE) {
+        return if (oa as usize) < x.tree.tok.len() then x.tree.tok.as_slice()[oa as usize] else NONE;
+    }
+    return NONE;
+}
+
+// The token a scheduled drop belongs to in the ledger: an exit's token, a pattern or
+// assignment node's first token, a local's binding, or a temporary's last value token.
+fn ledger_row_tok(x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, last: u32) -> u32 {
+    if pk == lw_fn_st.PT_RETURN || pk == lw_fn_st.PT_TRY || pk == lw_fn_st.PT_JUMP { return ptok; }
+    if pk == lw_fn_st.PT_BIND || pk == lw_fn_st.PT_ASSIGN {
+        return if (ptok as usize) < x.tree.tok.len() then x.tree.tok.as_slice()[ptok as usize] else NONE;
+    }
+    if ok == lw.OW_LOCAL {
+        return if (oa as usize) < x.tree.tok.len() then x.tree.tok.as_slice()[oa as usize] else NONE;
+    }
+    if ok == lw.OW_TEMP { return last; }
+    return NONE;
+}
+
 impl lw.Lower {
+    // The schedule owner key of owner l (`ok, oa, first, last`).
+    pub fn owner_words(&self, l: u32) -> (u8, u32, u32, u32) {
+        let li = l as usize;
+        if self.l_temp.as_slice()[li] {
+            return (lw.OW_TEMP, self.t_stmt.as_slice()[li], self.t_from.as_slice()[li], self.t_to.as_slice()[li]);
+        }
+        return (lw.OW_LOCAL, self.l_node.as_slice()[li], NONE, NONE);
+    }
+
+    // The head (`mir.H_*`, decl or tuple arity) of type t in `self.tab`.
+    fn head_of(&self, t: u32) -> (u8, u32) {
+        if t == NONE || t == types.ERR || t == tc_rows.UNK { return (mir.H_ANY, 0); }
+        let tag = self.tab.tag_of(t);
+        if tag == types.TK_ADT { return (mir.H_ADT, self.tab.a_of(t)); }
+        if tag == types.TK_TUPLE { return (mir.H_TUPLE, self.tab.x(t).len() as% u32); }
+        if tag == types.TK_ARRAY { return (mir.H_ARRAY, 0); }
+        return (mir.H_ANY, 0);
+    }
+
+    // The token of the node currently being lowered, when the job lowers a checked body.
+    fn cur_err_tok(&self, x: &lw.In) -> u32 {
+        if self.has_body && self.f.cur != NONE && (self.f.cur as usize) < x.tree.tok.len() {
+            return x.tree.tok.as_slice()[self.f.cur as usize];
+        }
+        return NONE;
+    }
+
+    // The innermost closure (`k + 1`, else `0` for the fn itself) holding token tok after its
+    // opening token.
+    fn tok_owner(&self, tok: u32) -> u32 {
+        let mut best: u32 = 0;
+        for k in 0..self.s_drop.cl_lo.len() {
+            if self.s_drop.cl_lo.as_slice()[k] < tok && tok < self.s_drop.cl_hi.as_slice()[k] {
+                best = (k + 1) as% u32;
+            }
+        }
+        return best;
+    }
+
+    // Whether token tok lies inside a dead arm of its own enclosing body or closure.
+    fn is_dead_tok(&self, tok: u32) -> bool {
+        if tok == NONE || self.s_drop.dead_o.len() == 0 { return false; }
+        let own = self.tok_owner(tok);
+        for j in 0..self.s_drop.dead_o.len() {
+            if self.s_drop.dead_o.as_slice()[j] == own
+                && self.s_drop.dead_lo.as_slice()[j] <= tok
+                && tok < self.s_drop.dead_hi.as_slice()[j] {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The joined `mir.RUNS_*` answer across all reached rows of (pk, ptok, ok, oa, first, last)
+    // in `lo..hi`, or 0 when no path from the entry reaches it.
+    fn sched_runs(&self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) -> u8 {
+        let lo = self.s_drop.lo as usize;
+        let hi = self.s_drop.hi as usize;
+        let mut out: u8 = 0;
+        for r in lo..hi {
+            if !row_is(x.mr, r, pk, ptok, ok, oa, first, last) { continue; }
+            let rn = x.mr.d_runs.as_slice()[r];
+            if rn != mir.RUNS_ALWAYS && rn != mir.RUNS_NEVER && rn != mir.RUNS_FLAG { continue; }
+            if out == 0 {
+                out = rn;
+            } else if out != rn {
+                out = mir.RUNS_FLAG;
+            }
+        }
+        return out;
+    }
+
+    // Populates the MIR drop range `lo..hi`, the dead arms, and the kept/flag columns when
+    // not yet initialized for the job. Returns whether the job has a schedule.
+    fn ensure_sched(&mut self, x: &lw.In) -> bool {
+        if !self.s_drop.ready { self.init_sched(x); }
+        return self.s_drop.has_sched;
+    }
+
+    fn init_sched(&mut self, x: &lw.In) {
+        self.s_drop.ready = true;
+        self.s_drop.kept.clear();
+        self.s_drop.flag.clear();
+        self.s_drop.cl_lo.clear();
+        self.s_drop.cl_hi.clear();
+        self.s_drop.dead_o.clear();
+        self.s_drop.dead_lo.clear();
+        self.s_drop.dead_hi.clear();
+        let mb = self.mir_body;
+        if mb == NONE || (mb as usize) >= x.mr.bodies() || x.mr.state.as_slice()[mb as usize] != mir.S_OK {
+            self.s_drop.has_sched = false;
+            self.s_drop.lo = 0;
+            self.s_drop.hi = 0;
+            return;
+        }
+        self.s_drop.has_sched = true;
+        let b0 = mb as usize;
+        let mut b1 = b0 + 1;
+        while b1 < x.mr.bodies()
+            && x.mr.decl.as_slice()[b1] == self.decl
+            && x.mr.k.as_slice()[b1] != NONE
+            && x.mr.state.as_slice()[b1] == mir.S_OK {
+            b1 = b1 + 1;
+        }
+        let lo = x.mr.lo(b0, mir.P_DROP);
+        let hi = x.mr.hi(b1 - 1, mir.P_DROP);
+        self.s_drop.lo = lo as% u32;
+        self.s_drop.hi = hi as% u32;
+        let n = hi - lo;
+        for _i in 0..n {
+            self.s_drop.kept.push(false);
+            self.s_drop.flag.push(false);
+        }
+        if self.s_drop.asked.len() != n {
+            self.s_drop.asked.clear();
+            self.s_drop.consumed.clear();
+            for _i in 0..n {
+                self.s_drop.asked.push(false);
+                self.s_drop.consumed.push(false);
+            }
+        }
+        if self.decl != NONE && self.g < x.tree.kind.len() {
+            for r in self.cl_lo..self.cl_hi {
+                let node = x.cp.node.as_slice()[r as usize] as usize;
+                let lo_t = x.tree.tok.as_slice()[node];
+                let blk = consteval.child(x.tree, self.base, node, node_kinds.KIND_BLOCK);
+                let mut hi_t = x.tree.tok_end.as_slice()[node];
+                if blk != NONE {
+                    let bt = x.tree.tok.as_slice()[blk as usize] as usize;
+                    if bt < x.mate.len() { hi_t = x.mate[bt] + 1; }
+                }
+                let mut at = self.s_drop.cl_lo.len();
+                while at > 0 && self.s_drop.cl_lo.as_slice()[at - 1] > lo_t {
+                    at = at - 1;
+                }
+                self.s_drop.cl_lo.push(lo_t);
+                self.s_drop.cl_hi.push(hi_t);
+                let mut k = self.s_drop.cl_lo.len() - 1;
+                while k > at {
+                    let plo = self.s_drop.cl_lo.as_slice()[k - 1];
+                    let phi = self.s_drop.cl_hi.as_slice()[k - 1];
+                    self.s_drop.cl_lo.as_mut_slice()[k] = plo;
+                    self.s_drop.cl_hi.as_mut_slice()[k] = phi;
+                    k = k - 1;
+                }
+                self.s_drop.cl_lo.as_mut_slice()[at] = lo_t;
+                self.s_drop.cl_hi.as_mut_slice()[at] = hi_t;
+            }
+            let kind = x.tree.kind.as_slice();
+            for r in self.lo..self.g + 1 {
+                if kind[r] != K_IF_STMT && kind[r] != K_IF_EXPR { continue; }
+                let v = self.const_cond(x, r as% u32);
+                if !self.going() { return; }
+                if v == lw.CC_NOT { continue; }
+                let arm = if v == lw.CC_TRUE then 2usize else 1usize;
+                let ks = x.tree.kids.row(r);
+                if arm < ks.len() {
+                    let e = self.base + ks[arm] as usize;
+                    let own = self.tok_owner(x.tree.tok.as_slice()[r]);
+                    self.s_drop.dead_o.push(own);
+                    self.s_drop.dead_lo.push(x.tree.tok.as_slice()[e]);
+                    self.s_drop.dead_hi.push(x.tree.tok_end.as_slice()[e]);
+                }
+            }
+        }
+        for r in lo..hi {
+            let pk = x.mr.d_point.as_slice()[r];
+            let ptok = x.mr.d_at.as_slice()[r];
+            let ok = x.mr.d_owner.as_slice()[r];
+            let oa = x.mr.d_oa.as_slice()[r];
+            let first = x.mr.d_from.as_slice()[r];
+            let last = x.mr.d_to.as_slice()[r];
+            if self.sched_runs(x, pk, ptok, ok, oa, first, last) != mir.RUNS_FLAG { continue; }
+            let dtok = dead_row_tok(x, pk, ptok, ok, oa);
+            if self.is_dead_tok(dtok) { continue; }
+            self.s_drop.kept.as_mut_slice()[r - lo] = true;
+            if x.mr.d_hk.as_slice()[r] != mir.DO_NONE {
+                self.s_drop.flag.as_mut_slice()[r - lo] = true;
+            }
+        }
+    }
+
+    // Whether owner key (ok, oa, first, last) has a drop flag in this instance. Without a
+    // schedule, every owner of a body has one.
+    pub fn has_owner_flag(&mut self, x: &lw.In, ok: u8, oa: u32, first: u32, last: u32) -> bool {
+        if !self.ensure_sched(x) { return self.has_body; }
+        let lo = self.s_drop.lo as usize;
+        let hi = self.s_drop.hi as usize;
+        for r in lo..hi {
+            if !self.s_drop.flag.as_slice()[r - lo] { continue; }
+            if x.mr.d_hk.as_slice()[r] == ok
+                && x.mr.d_ha.as_slice()[r] == oa
+                && x.mr.d_hf.as_slice()[r] == first
+                && x.mr.d_ht.as_slice()[r] == last {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Decides once per job which tested drops of the schedule the instance keeps, and so
     // which owners have a flag.
     pub fn instance_flags(&mut self, x: &lw.In) {
-        self.stub(lw.U_SCHED, "instance_flags");
+        self.init_sched(x);
     }
 
     // A drop of a value of type t at this key is about to be emitted: the schedule must
     // have it, unconsumed.
     pub fn scheduled(&mut self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32, t: u32) {
-        self.stub(lw.U_SCHED, "scheduled");
+        self.f.ticket = true;
+        if self.f.run_on {
+            self.f.run.push(ok as u32);
+            self.f.run.push(oa);
+            self.f.run.push(first);
+            self.f.run.push(last);
+        }
+        if !self.ensure_sched(x) { return; }
+        let (h, hx) = self.head_of(t);
+        let lo = self.s_drop.lo as usize;
+        let hi = self.s_drop.hi as usize;
+        let mut fits = false;
+        let mut already = false;
+        for r in lo..hi {
+            if !row_is(x.mr, r, pk, ptok, ok, oa, first, last) { continue; }
+            let rh = x.mr.d_head.as_slice()[r];
+            let rhx = x.mr.d_hx.as_slice()[r];
+            if (rh == h && rhx == hx) || rh == mir.H_ANY || h == mir.H_ANY { fits = true; }
+            if self.s_drop.consumed.as_slice()[r - lo] { already = true; }
+        }
+        if !fits {
+            let tok = self.cur_err_tok(x);
+            self.internal(tok, "a drop the schedule does not have");
+            return;
+        }
+        if already {
+            let tok = self.cur_err_tok(x);
+            self.internal(tok, "a scheduled drop emitted twice");
+            return;
+        }
+        for r in lo..hi {
+            if row_is(x.mr, r, pk, ptok, ok, oa, first, last) {
+                self.s_drop.consumed.as_mut_slice()[r - lo] = true;
+            }
+        }
     }
 
     // The scheduled drop at this key is decided without being emitted (the owner holds
     // no value there, or its type has no drop glue in this instance).
     pub fn decided(&mut self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) {
-        self.stub(lw.U_SCHED, "decided");
+        if !self.ensure_sched(x) { return; }
+        let lo = self.s_drop.lo as usize;
+        let hi = self.s_drop.hi as usize;
+        for r in lo..hi {
+            if row_is(x.mr, r, pk, ptok, ok, oa, first, last) {
+                self.s_drop.asked.as_mut_slice()[r - lo] = true;
+            }
+        }
     }
 
     // Whether the drop of owner l at this key runs (`lw.RUNS_*`), and whether it is a
     // tested drop in an arm the instance deletes.
     pub fn runs(&mut self, x: &lw.In, l: u32, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) -> (u8, bool) {
-        self.stub(lw.U_SCHED, "runs");
-        return (lw.RUNS_NEVER, false);
+        if !self.ensure_sched(x) {
+            if self.st(l) == lw.GONE { return (lw.RUNS_NEVER, false); }
+            return (lw.RUNS_FLAG, false);
+        }
+        let rn = self.sched_runs(x, pk, ptok, ok, oa, first, last);
+        if rn == 0 { return (lw.RUNS_NEVER, false); }
+        if rn != lw.RUNS_FLAG { return (rn, false); }
+        let lo = self.s_drop.lo as usize;
+        let hi = self.s_drop.hi as usize;
+        let mut is_kept = false;
+        for r in lo..hi {
+            if row_is(x.mr, r, pk, ptok, ok, oa, first, last) && self.s_drop.kept.as_slice()[r - lo] {
+                is_kept = true;
+            }
+        }
+        return (lw.RUNS_FLAG, !is_kept);
     }
 
     // Whether owner l has a flag in this instance.
     pub fn flagged(&mut self, x: &lw.In, l: u32) -> bool {
-        self.stub(lw.U_SCHED, "flagged");
-        return false;
+        if (l as usize) >= self.owners() { return false; }
+        let (ok, oa, first, last) = self.owner_words(l);
+        return self.has_owner_flag(x, ok, oa, first, last);
     }
 
     // The owners of one end or exit are dropped from here on (their order is checked at
     // `end_run`).
     pub fn begin_run(&mut self, x: &lw.In) {
-        self.stub(lw.U_SCHED, "begin_run");
+        self.f.run_on = true;
+        self.f.run.clear();
     }
 
     // The drops since `begin_run` are in the schedule's order for the point.
     pub fn end_run(&mut self, x: &lw.In) {
-        self.stub(lw.U_SCHED, "end_run");
+        if !self.f.run_on { return; }
+        self.f.run_on = false;
+        let count = self.f.run.len() / 4;
+        if count <= 1 || !self.ensure_sched(x) {
+            self.f.run.clear();
+            return;
+        }
+        let pk = self.f.point_kind;
+        let ptok = self.f.point_tok;
+        let lo = self.s_drop.lo as usize;
+        let hi = self.s_drop.hi as usize;
+        let mut pos = lo;
+        let mut in_ord = true;
+        for k in 0..count {
+            let rok = self.f.run.as_slice()[4 * k] as% u8;
+            let roa = self.f.run.as_slice()[4 * k + 1];
+            let rfrom = self.f.run.as_slice()[4 * k + 2];
+            let rto = self.f.run.as_slice()[4 * k + 3];
+            let mut found = false;
+            while pos < hi {
+                let m = row_is(x.mr, pos, pk, ptok, rok, roa, rfrom, rto);
+                pos = pos + 1;
+                if m {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                in_ord = false;
+                break;
+            }
+        }
+        self.f.run.clear();
+        if !in_ord {
+            let tok = self.cur_err_tok(x);
+            self.internal(tok, "drops in an order the schedule does not have");
+        }
+    }
+
+    // Records value (first, last) of statement stmt in the ledger (`temp` true: a
+    // temporary; false: a value without drop glue in this instance).
+    pub fn made_value(&mut self, x: &lw.In, stmt: u32, first: u32, last: u32, temp: bool) {
+        for i in 0..self.s_drop.md_stmt.len() {
+            if self.s_drop.md_stmt.as_slice()[i] == stmt
+                && self.s_drop.md_from.as_slice()[i] == first
+                && self.s_drop.md_to.as_slice()[i] == last {
+                let was = self.s_drop.md_temp.as_slice()[i];
+                self.s_drop.md_temp.as_mut_slice()[i] = temp;
+                if was || temp {
+                    self.internal(NONE, "two values of one statement named alike");
+                }
+                return;
+            }
+        }
+        self.s_drop.md_stmt.push(stmt);
+        self.s_drop.md_from.push(first);
+        self.s_drop.md_to.push(last);
+        self.s_drop.md_temp.push(temp);
+    }
+
+    // Whether a due row of the schedule (inside `span_lo..=span_hi` when `has_span`, else
+    // anywhere in the body) was not decided by lowering.
+    fn has_left_out(&self, x: &lw.In, has_span: bool, span_lo: u32, span_hi: u32) -> bool {
+        let lo = self.s_drop.lo as usize;
+        let hi = self.s_drop.hi as usize;
+        for r in lo..hi {
+            if x.mr.d_flags.as_slice()[r] & mir.DF_DUE == 0 { continue; }
+            if self.s_drop.asked.as_slice()[r - lo] { continue; }
+            let pk = x.mr.d_point.as_slice()[r];
+            let ptok = x.mr.d_at.as_slice()[r];
+            let ok = x.mr.d_owner.as_slice()[r];
+            let oa = x.mr.d_oa.as_slice()[r];
+            let first = x.mr.d_from.as_slice()[r];
+            let last = x.mr.d_to.as_slice()[r];
+            if has_span {
+                let rtok = ledger_row_tok(x, pk, ptok, ok, oa, last);
+                if rtok == NONE || rtok < span_lo || rtok > span_hi { continue; }
+            }
+            let mut due = true;
+            if ok == lw.OW_TEMP {
+                for i in 0..self.s_drop.md_stmt.len() {
+                    if self.s_drop.md_stmt.as_slice()[i] == oa
+                        && self.s_drop.md_from.as_slice()[i] == first
+                        && self.s_drop.md_to.as_slice()[i] == last {
+                        due = self.s_drop.md_temp.as_slice()[i];
+                        break;
+                    }
+                }
+            } else if ok == lw.OW_LOCAL {
+                let l = self.local_at(oa);
+                if l != NONE { due = self.l_drop.as_slice()[l as usize]; }
+            }
+            if due { return true; }
+        }
+        return false;
+    }
+
+    // Opens statement stmt in the ledger: on a repeat lowering (such as an `ensures`
+    // clause lowered at multiple returns), checks that the previous copy decided all due
+    // rows in the statement's token span, then resets those rows for the new copy.
+    pub fn open_stmt_ledger(&mut self, x: &lw.In, stmt: u32) {
+        let su = stmt as usize;
+        let span_lo = x.tree.tok.as_slice()[su];
+        let te = x.tree.tok_end.as_slice()[su];
+        let span_hi = if te > span_lo then te - 1 else span_lo;
+        let mut seen = false;
+        for i in 0..self.s_drop.op_node.len() {
+            if self.s_drop.op_node.as_slice()[i] == stmt {
+                self.s_drop.op_tok.as_mut_slice()[i] = span_lo;
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            self.s_drop.op_node.push(stmt);
+            self.s_drop.op_tok.push(span_lo);
+            return;
+        }
+        if self.ensure_sched(x) {
+            if self.has_left_out(x, true, span_lo, span_hi) {
+                self.internal(NONE, "a scheduled drop the lowering left out");
+                return;
+            }
+            let lo = self.s_drop.lo as usize;
+            let hi = self.s_drop.hi as usize;
+            for r in lo..hi {
+                let rtok = ledger_row_tok(
+                    x,
+                    x.mr.d_point.as_slice()[r],
+                    x.mr.d_at.as_slice()[r],
+                    x.mr.d_owner.as_slice()[r],
+                    x.mr.d_oa.as_slice()[r],
+                    x.mr.d_to.as_slice()[r],
+                );
+                if rtok != NONE && span_lo <= rtok && rtok <= span_hi {
+                    self.s_drop.asked.as_mut_slice()[r - lo] = false;
+                    self.s_drop.consumed.as_mut_slice()[r - lo] = false;
+                }
+            }
+        }
+        let mut mw: usize = 0;
+        for i in 0..self.s_drop.md_stmt.len() {
+            let mto = self.s_drop.md_to.as_slice()[i];
+            if mto != NONE && span_lo <= mto && mto <= span_hi { continue; }
+            let ms = self.s_drop.md_stmt.as_slice()[i];
+            let mf = self.s_drop.md_from.as_slice()[i];
+            let mt = self.s_drop.md_temp.as_slice()[i];
+            self.s_drop.md_stmt.as_mut_slice()[mw] = ms;
+            self.s_drop.md_from.as_mut_slice()[mw] = mf;
+            self.s_drop.md_to.as_mut_slice()[mw] = mto;
+            self.s_drop.md_temp.as_mut_slice()[mw] = mt;
+            mw = mw + 1;
+        }
+        self.s_drop.md_stmt.truncate(mw);
+        self.s_drop.md_from.truncate(mw);
+        self.s_drop.md_to.truncate(mw);
+        self.s_drop.md_temp.truncate(mw);
+        let mut ow: usize = 0;
+        for i in 0..self.s_drop.op_node.len() {
+            let on = self.s_drop.op_node.as_slice()[i];
+            let ot = self.s_drop.op_tok.as_slice()[i];
+            if on != stmt && span_lo <= ot && ot <= span_hi { continue; }
+            self.s_drop.op_node.as_mut_slice()[ow] = on;
+            self.s_drop.op_tok.as_mut_slice()[ow] = ot;
+            ow = ow + 1;
+        }
+        self.s_drop.op_node.truncate(ow);
+        self.s_drop.op_tok.truncate(ow);
     }
 
     // At the end of the job: every due row of the schedule was decided.
     pub fn check_asked(&mut self, x: &lw.In) {
-        self.stub(lw.U_SCHED, "check_asked");
+        if !self.going() || !self.ensure_sched(x) { return; }
+        if self.has_left_out(x, false, 0, 0) {
+            self.internal(NONE, "a scheduled drop the lowering left out");
+        }
     }
 }

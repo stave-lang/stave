@@ -1,92 +1,1866 @@
-// The core forms of lowering (`lw`): expressions with their coercion (`F_EXPR`), blocks,
-// statements with their temporaries, `let`, assignments, `if`, `while`, `loop`, `break`,
-// `continue`, `return`, the value `if`, and the types written in a body. Each handler
-// follows the stage0 fn of its form step by step; what it calls of another file is that
-// file's frame or method. Not written yet: every fn here answers `stub`.
+// The core forms of lowering (`lw`): expressions with their coercion (`F_EXPR`), blocks
+// (`F_BLOCK`), statements with their temporaries (`F_STMT`), `let`, assignments, `if`,
+// `while`, `loop`, `break`, `continue`, `return`, the value `if`, and the types written in a
+// body.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_core_st;
+import lw_fn_st;
+import resolve;
+import sigs;
+import tc_facts;
+import tc_rows;
+import ir.features;
+import ir.generated.ir_text_terminals;
 import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+const ERR: u32 = types.ERR;
+
+const K_ARR_OR_IDX: u8 = node_kinds.KIND_ARR_OR_IDX;
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
+const K_GENERIC_ARGS: u8 = node_kinds.KIND_GENERIC_ARGS;
+const K_GENERIC_PARAM: u8 = node_kinds.KIND_GENERIC_PARAM;
+const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+const K_NEEDS: u8 = node_kinds.KIND_NEEDS;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_STMT: u8 = node_kinds.KIND_STMT;
+const K_TYPE: u8 = node_kinds.KIND_TYPE;
+const K_TYPE_BASE: u8 = node_kinds.KIND_TYPE_BASE;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+const K_WITHOUT: u8 = node_kinds.KIND_WITHOUT;
+
+// Explicit type-lowering op codes (shared only inside `lower_type`).
+const LT_TY: u8 = 0;
+const LT_WRAP: u8 = 1;
+const LT_ARRAY: u8 = 2;
+const LT_TUPLE: u8 = 3;
+const LT_FN: u8 = 4;
+const LT_ADT: u8 = 5;
+const LT_ALIAS: u8 = 6;
+const LT_GARG: u8 = 7;
+const LT_GARG_T: u8 = 8;
+const LT_GARG_ARR: u8 = 9;
+const LT_VECG: u8 = 10;
+
+// The binary operator token matching compound assignment token `op`, or 0.
+fn compound_bin(op: u8) -> u8 {
+    let cs = [
+        terminals.T_PLUS_EQ,
+        terminals.T_MINUS_EQ,
+        terminals.T_STAR_EQ,
+        terminals.T_SLASH_EQ,
+        terminals.T_PERCENT_EQ,
+        terminals.T_PLUS_PERCENT_EQ,
+        terminals.T_MINUS_PERCENT_EQ,
+        terminals.T_STAR_PERCENT_EQ,
+        terminals.T_PLUS_PIPE_EQ,
+        terminals.T_MINUS_PIPE_EQ,
+        terminals.T_STAR_PIPE_EQ,
+        terminals.T_AMP_EQ,
+        terminals.T_PIPE_EQ,
+        terminals.T_CARET_EQ,
+        terminals.T_LT_LT_EQ,
+        terminals.T_GT_GT_EQ,
+        terminals.T_LT_LT_PERCENT_EQ,
+    ];
+    let bs = [
+        terminals.T_PLUS,
+        terminals.T_MINUS,
+        terminals.T_STAR,
+        terminals.T_SLASH,
+        terminals.T_PERCENT,
+        terminals.T_PLUS_PERCENT,
+        terminals.T_MINUS_PERCENT,
+        terminals.T_STAR_PERCENT,
+        terminals.T_PLUS_PIPE,
+        terminals.T_MINUS_PIPE,
+        terminals.T_STAR_PIPE,
+        terminals.T_AMP,
+        terminals.T_PIPE,
+        terminals.T_CARET,
+        terminals.T_LT_LT,
+        terminals.T_GT_GT,
+        terminals.T_LT_LT_PERCENT,
+    ];
+    for i in 0..17usize {
+        if cs[i] == op { return bs[i]; }
+    }
+    return 0;
+}
+
+fn lt_pop(vals: &mut vec.Vec<u32>) -> u32 {
+    return match vals.pop() {
+        Option.Some(v) => v,
+        Option.None => ERR,
+    };
+}
+
+fn lt_push(ops: &mut vec.Vec<u8>, rows: &mut vec.Vec<u32>, fx: &mut vec.Vec<u32>, fy: &mut vec.Vec<u32>, op: u8, row: usize, xw: u32, yw: u32) {
+    ops.push(op);
+    rows.push(row as% u32);
+    fx.push(xw);
+    fy.push(yw);
+}
 
 impl lw.Lower {
-    // The frames of this file and of `lw_ops`, `lw_lit`: `F_EXPR` (the open check, the
-    // nesting limit, `enter_expr`, the coercion), `F_BLOCK`, `F_STMT` (`begin_temps`,
-    // `enter_stmt`, `end_temps`), and the ops 4 to 31.
+    // The frames of this file and of `lw_ops`, `lw_lit`: `F_EXPR`, `F_BLOCK`, `F_STMT`, and
+    // ops 4 to 21.
     pub fn core_frame(&mut self, x: &lw.In, m: &mut model.Module, top: usize, op: u8) {
-        self.stub(lw.U_CORE, "core_frame");
+        let _ = m;
+        if op == lw.F_EXPR {
+            self.f_expr(x, top);
+        } else if op == lw.F_BLOCK {
+            self.f_block(x, top);
+        } else if op == lw.F_STMT {
+            self.f_stmt(x, top);
+        } else if op == lw_core_st.FC_LET {
+            self.f_let(x, top);
+        } else if op == lw_core_st.FC_IF {
+            self.f_if(x, top);
+        } else if op == lw_core_st.FC_IF_EXPR {
+            self.f_if_expr(x, top);
+        } else if op == lw_core_st.FC_WHILE {
+            self.f_while(x, top);
+        } else if op == lw_core_st.FC_LOOP {
+            self.f_loop(x, top);
+        } else if op == lw_core_st.FC_RETURN {
+            self.f_return(x, top);
+        } else if op == lw_core_st.FC_EXPR_STMT {
+            self.f_expr_stmt(x, top);
+        } else if op >= lw_core_st.FC_OPS_START && op < lw_core_st.FC_LIT_START {
+            self.ops_frame(x, top, op);
+        } else if op >= lw_core_st.FC_LIT_START && op <= lw_core_st.FC_LIT_END {
+            self.lit_frame(x, top, op);
+        } else {
+            self.unsupported(lw.U_FORM, "frame");
+        }
     }
+
+    // ---------- expression wrapper & coercions ----------
+
+    fn f_expr(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let want = self.f_a.as_slice()[top];
+        if self.f_ph.as_slice()[top] == 0 {
+            if !self.open() {
+                self.never_value();
+                self.pop_frame();
+                return;
+            }
+            if self.depth + 1 > tc_rows.MAX_DEPTH {
+                self.internal(x.tree.tok.as_slice()[n as usize], "expression nesting too deep");
+                self.never_value();
+                self.pop_frame();
+                return;
+            }
+            self.depth = self.depth + 1;
+            self.f_b.as_mut_slice()[top] = self.f.cur;
+            self.f.cur = n;
+            self.phase(top, 1);
+            self.enter_expr(x, n, want);
+            return;
+        }
+        let outer = self.f_b.as_slice()[top];
+        self.pop_frame();
+        if self.going() {
+            let co = x.fx.co.as_slice()[n as usize];
+            if co != tc_facts.C_NONE { self.coerce(x, co, want); }
+        }
+        self.f.cur = outer;
+        self.depth = self.depth - 1;
+    }
+
+    fn coerce(&mut self, x: &lw.In, co: u8, want: u32) {
+        let e = self.values() - 1;
+        if self.e_kind.as_slice()[e] == lw.E_NEVER { return; }
+        let ck = co & tc_facts.C_KIND;
+        if ck == tc_facts.C_UNK {
+            self.unsupported(lw.U_FN_COERCION, "coercion");
+            return;
+        }
+        if ck == tc_facts.C_NEVER || ck == tc_facts.C_FN_ITEM { return; }
+        if ck == tc_facts.C_NONE && co & tc_facts.C_REBORROW != 0 {
+            // Reborrow of a `&mut` argument upgrades to a slice/unaligned slice coercion when
+            // the expected type shrinks `[T; N]` or `[T align A]` into `[T]`.
+            let t = self.ty_of(x, e);
+            let (vi, _, _) = self.pointee(t);
+            let (wi, _, _) = self.pointee(want);
+            if want != NONE && want != t && vi != NONE && wi != NONE {
+                if self.tab.tag_of(vi) == types.TK_ARRAY && self.tab.tag_of(wi) == types.TK_SLICE {
+                    self.coerce_array_slice(x, e, want);
+                } else if self.tab.tag_of(vi) == types.TK_SLICE && self.tab.b_of(vi) != 0 {
+                    self.coerce_unalign(x, e, want);
+                }
+            }
+            return;
+        }
+        if ck == tc_facts.C_MUT_SHARED {
+            let t = self.ty_of(x, e);
+            let v = self.ref_operand(x, e);
+            if v == lw.NO {
+                self.set_never(e);
+                return;
+            }
+            let (inner, _, raw) = self.pointee(t);
+            if inner == NONE {
+                self.set_value(e, v, t);
+                return;
+            }
+            let w = if want != NONE then want else if raw then self.t_ptr(false, inner) else self.t_ref(false, inner);
+            let r = self.convert_ptr(v, t, w);
+            self.set_value(e, r, w);
+            return;
+        }
+        if ck == tc_facts.C_ARRAY_SLICE {
+            self.coerce_array_slice(x, e, want);
+            return;
+        }
+        if ck == tc_facts.C_UNALIGN {
+            self.coerce_unalign(x, e, want);
+            return;
+        }
+        if ck == tc_facts.C_STRING_STR {
+            let t = self.ty_of(x, e);
+            let v = self.ref_operand(x, e);
+            if v == lw.NO {
+                self.set_never(e);
+                return;
+            }
+            let s = self.string_ty(x);
+            if !self.going() {
+                self.set_never(e);
+                return;
+            }
+            let want_ref = self.t_ref(false, s);
+            let ptr = self.convert_ptr(v, t, want_ref);
+            self.pop_value();
+            self.as_str(x, ptr);
+            return;
+        }
+        if ck == tc_facts.C_FMT_STR {
+            if !self.place_of(x, e) { return; }
+            let s = self.string_ty(x);
+            if !self.going() {
+                self.set_never(e);
+                return;
+            }
+            let base = self.e_base.as_slice()[e];
+            let pn = self.e_pn.as_slice()[e];
+            let root = self.e_root.as_slice()[e];
+            let mut ptr = lw.NO;
+            if base == lw.B_MEM && pn == 0 && root != NONE && self.l_temp.as_slice()[root as usize] {
+                let r = self.t_ref(false, s);
+                let mt = self.t_ref(true, s);
+                let src_p = self.e_bop.as_slice()[e];
+                ptr = self.convert_ptr(src_p, mt, r);
+            } else {
+                let v = self.read(x, e);
+                if v == lw.NO {
+                    self.set_never(e);
+                    return;
+                }
+                let (first, last) = self.value_key(x, self.f.cur);
+                let (m, mt, _) = self.slot_temp_at(x, v, s, first, last);
+                if !self.going() {
+                    self.set_never(e);
+                    return;
+                }
+                let r = self.t_ref(false, s);
+                ptr = self.convert_ptr(m, mt, r);
+            }
+            self.pop_value();
+            self.as_str(x, ptr);
+            return;
+        }
+        let tok = if self.f.cur != NONE && (self.f.cur as usize) < x.tree.tok.len() then x.tree.tok.as_slice()[self.f.cur as usize] else 0u32;
+        self.internal(tok, "unknown coercion kind");
+        self.set_never(e);
+    }
+
+    fn as_str(&mut self, x: &lw.In, p: u64) {
+        let m = x.kn.string_as_str;
+        if m == NONE {
+            self.internal(NONE, "std.string.String.as_str not found");
+            self.never_value();
+            return;
+        }
+        let none = vec.Vec::<u32>.new();
+        self.call_inst(x, m, none.as_slice(), &[p], self.cur_tok);
+    }
+
+    fn coerce_array_slice(&mut self, x: &lw.In, e: usize, want: u32) {
+        let t = self.ty_of(x, e);
+        let v = self.ref_operand(x, e);
+        if v == lw.NO {
+            self.set_never(e);
+            return;
+        }
+        let (inner, mutable, _) = self.pointee(t);
+        if inner == NONE || self.tab.tag_of(inner) != types.TK_ARRAY {
+            self.set_value(e, v, t);
+            return;
+        }
+        let elem = self.tab.a_of(inner);
+        let lx = self.tab.x(inner);
+        let len: u64 = if lx.len() == 3 && lx[0] == types.GA_VALUE then ((lx[1] as u64) << 32) | (lx[2] as u64) else 0u64;
+        let sl = self.tab.key(types.TK_SLICE, elem, 0);
+        let w = if want != NONE then want else self.t_ref(mutable, sl);
+        let ep = self.t_ref(mutable, elem);
+        let z = self.int(0);
+        let p = self.op2(ir_text_terminals.IR_T_ADDR_DOT_ELEM, ep, v, z);
+        let n = self.int(len);
+        let r = self.op2(ir_text_terminals.IR_T_SLICE_DOT_MAKE, w, p, n);
+        self.set_value(e, r, w);
+    }
+
+    fn coerce_unalign(&mut self, x: &lw.In, e: usize, want: u32) {
+        let t = self.ty_of(x, e);
+        let v = self.ref_operand(x, e);
+        if v == lw.NO {
+            self.set_never(e);
+            return;
+        }
+        let (inner, mutable, _) = self.pointee(t);
+        if inner == NONE || self.tab.tag_of(inner) != types.TK_SLICE {
+            self.set_value(e, v, t);
+            return;
+        }
+        let elem = self.tab.a_of(inner);
+        let sl = self.tab.key(types.TK_SLICE, elem, 0);
+        let w = if want != NONE then want else self.t_ref(mutable, sl);
+        let r = self.convert_ptr(v, t, w);
+        self.set_value(e, r, w);
+    }
+
+    // ---------- blocks and statements ----------
+
+    fn f_block(&mut self, x: &lw.In, top: usize) {
+        let b = self.f_n.as_slice()[top] as usize;
+        if self.f_a.as_slice()[top] == 0 {
+            self.f_a.as_mut_slice()[top] = 1;
+            self.push_scope(x);
+            if !self.going() { return; }
+        }
+        let ks = x.tree.kids.row(b);
+        let i = self.f_ph.as_slice()[top] as usize;
+        if i < ks.len() && self.open() {
+            self.phase(top, (i + 1) as% u32);
+            self.push_stmt((self.base + ks[i] as usize) as% u32);
+            return;
+        }
+        self.pop_frame();
+        self.pop_scope(x);
+    }
+
+    fn f_stmt(&mut self, x: &lw.In, top: usize) {
+        let s = self.f_n.as_slice()[top];
+        if self.f_ph.as_slice()[top] == 0 {
+            self.f_a.as_mut_slice()[top] = self.f.cur;
+            self.f.cur = s;
+            self.phase(top, 1);
+            self.begin_temps(x, s);
+            if !self.going() { return; }
+            self.enter_stmt(x, s);
+            return;
+        }
+        let outer = self.f_a.as_slice()[top];
+        self.pop_frame();
+        self.end_temps(x);
+        self.f.cur = outer;
+    }
+
+    // ---------- `let`, ownership, binding types ----------
 
     // The `let` statement at row s.
     pub fn enter_let(&mut self, x: &lw.In, s: u32) {
-        self.stub(lw.U_CORE, "enter_let");
+        let ks = x.tree.kids.row(s as usize);
+        if ks.len() == 0 { return; }
+        let pat = (self.base + ks[0] as usize) as% u32;
+        let mut init = NONE;
+        for j in 0..ks.len() {
+            let c = self.base + ks[j] as usize;
+            if consteval.is_expr_kind(consteval.kind(x.tree, c)) {
+                init = c as% u32;
+                break;
+            }
+        }
+        if init == NONE { return; }
+        let want = self.binding_ty(x, pat);
+        let l = self.local_at(pat);
+        if l != NONE && !self.l_drop.as_slice()[l as usize] && (l as usize) < self.f.slot.len() && self.f.slot.as_slice()[l as usize] != lw.NO {
+            self.f.fill_node = init;
+            self.f.fill_local = l;
+        }
+        self.frame3(lw_core_st.FC_LET, s, init, pat, 0);
+        self.phase(self.frames() - 1, 1);
+        self.push_expr(init, want);
     }
 
-    // The `if` statement at row s (a constant condition lowers one arm into the path and
-    // the other into blocks nothing reaches).
-    pub fn enter_if(&mut self, x: &lw.In, s: u32) {
-        self.stub(lw.U_CORE, "enter_if");
+    fn f_let(&mut self, x: &lw.In, top: usize) {
+        let init = self.f_a.as_slice()[top];
+        let pat = self.f_b.as_slice()[top];
+        self.f.fill_node = NONE;
+        self.f.fill_local = NONE;
+        self.pop_frame();
+        let e = self.values() - 1;
+        if self.e_kind.as_slice()[e] == lw.E_NEVER || !self.open() {
+            self.pop_value();
+            return;
+        }
+        if !self.place_of(x, e) {
+            self.pop_value();
+            return;
+        }
+        let (first, last) = self.value_key(x, init);
+        if consteval.tk(x.t, x.tree.tok.as_slice()[pat as usize]) == terminals.T_UNDERSCORE {
+            if self.e_base.as_slice()[e] == lw.B_VAL && self.e_pn.as_slice()[e] == 0 {
+                let v = self.e_bop.as_slice()[e];
+                let t = self.e_bty.as_slice()[e];
+                self.pop_value();
+                if self.needs_drop(x, t) {
+                    self.slot_temp(x, v, t, first, last);
+                    if self.going() { self.pop_value(); }
+                } else {
+                    self.no_temp(x, first, last);
+                }
+            } else {
+                self.pop_value();
+            }
+            return;
+        }
+        self.owned_for(x, pat, e, false, first, last);
+        if !self.going() { return; }
+        self.push_bind(pat);
     }
 
-    // The `while` statement at row s.
-    pub fn enter_while(&mut self, x: &lw.In, s: u32) {
-        self.stub(lw.U_CORE, "enter_while");
-    }
-
-    // The `loop` statement at row s.
-    pub fn enter_loop(&mut self, x: &lw.In, s: u32) {
-        self.stub(lw.U_CORE, "enter_loop");
-    }
-
-    // The `return` statement at row s.
-    pub fn enter_return(&mut self, x: &lw.In, s: u32) {
-        self.stub(lw.U_CORE, "enter_return");
-    }
-
-    // The `break` or `continue` statement at row s.
-    pub fn enter_jump(&mut self, x: &lw.In, s: u32, is_break: bool) {
-        self.stub(lw.U_CORE, "enter_jump");
-    }
-
-    // The expression or assignment statement at row s.
-    pub fn enter_expr_stmt(&mut self, x: &lw.In, s: u32) {
-        self.stub(lw.U_CORE, "enter_expr_stmt");
-    }
-
-    // The value `if` at row n. Its frame leaves 1 value.
-    pub fn enter_if_expr(&mut self, x: &lw.In, n: u32) {
-        self.stub(lw.U_CORE, "enter_if_expr");
-    }
-
-    // The branch prefix of a `continue` of open loop lp into `self.eargs`: none for a
-    // plain loop, the stepped counter (and the `more` flag of an inclusive range) for a
-    // count loop.
-    pub fn step_counter(&mut self, x: &lw.In, lp: usize) {
-        self.stub(lw.U_CORE, "step_counter");
-    }
-
-    // Place e, which pattern pat is matched against, becomes the place the pattern binds
-    // from: an rvalue with drop glue becomes a temporary (of the statement, or of the
-    // innermost scope when scoped), unless the pattern is one name. Run by whoever
-    // pushes `F_BIND`, before it; `F_BIND` makes no temporary.
+    // Place e, which pattern pat is matched against, becomes the place the pattern binds from:
+    // an rvalue with drop glue becomes a temporary (of the statement, or of the innermost
+    // scope when scoped), unless the pattern is one name.
     pub fn owned_for(&mut self, x: &lw.In, pat: u32, e: usize, scoped: bool, first: u32, last: u32) {
-        self.stub(lw.U_CORE, "owned_for");
+        if self.e_kind.as_slice()[e] != lw.E_PLACE || self.e_base.as_slice()[e] != lw.B_VAL || self.e_pn.as_slice()[e] != 0 || self.e_root.as_slice()[e] != NONE || self.binding_ty(x, pat) != NONE { return; }
+        let t = self.e_bty.as_slice()[e];
+        let v = self.e_bop.as_slice()[e];
+        if self.needs_drop(x, t) {
+            self.value_temp(x, v, t, scoped, first, last);
+            if !self.going() { return; }
+            self.replace_from_top(e);
+        } else {
+            self.no_temp(x, first, last);
+        }
     }
 
-    // Place e with an rvalue base of a type with drop glue becomes a statement
-    // temporary.
+    // Place e with an rvalue base of a type with drop glue becomes a statement temporary.
     pub fn own_temp(&mut self, x: &lw.In, e: usize, first: u32, last: u32) {
-        self.stub(lw.U_CORE, "own_temp");
+        if self.e_kind.as_slice()[e] != lw.E_PLACE || self.e_base.as_slice()[e] != lw.B_VAL || self.e_pn.as_slice()[e] != 0 || self.e_root.as_slice()[e] != NONE { return; }
+        let t = self.e_bty.as_slice()[e];
+        let v = self.e_bop.as_slice()[e];
+        if self.needs_drop(x, t) {
+            self.slot_temp(x, v, t, first, last);
+            if !self.going() { return; }
+            self.replace_from_top(e);
+        } else {
+            self.no_temp(x, first, last);
+        }
     }
 
-    // The type written at `Type` row n of the body, in this instance.
-    pub fn lower_type(&mut self, x: &lw.In, n: u32) -> u32 {
-        self.stub(lw.U_CORE, "lower_type");
-        return NONE;
+    fn replace_from_top(&mut self, e: usize) {
+        let src = self.values() - 1;
+        if src == e { return; }
+        let ek = self.e_kind.as_slice()[src];
+        let eo = self.e_op.as_slice()[src];
+        let et = self.e_ty.as_slice()[src];
+        let eb = self.e_base.as_slice()[src];
+        let ebo = self.e_bop.as_slice()[src];
+        let ebt = self.e_bty.as_slice()[src];
+        let er = self.e_root.as_slice()[src];
+        self.e_kind.as_mut_slice()[e] = ek;
+        self.e_op.as_mut_slice()[e] = eo;
+        self.e_ty.as_mut_slice()[e] = et;
+        self.e_base.as_mut_slice()[e] = eb;
+        self.e_bop.as_mut_slice()[e] = ebo;
+        self.e_bty.as_mut_slice()[e] = ebt;
+        self.e_root.as_mut_slice()[e] = er;
+        self.e_pn.as_mut_slice()[e] = 0;
+        self.pop_value();
     }
 
     // The type of the binding at pattern row pat, in this instance.
     pub fn binding_ty(&mut self, x: &lw.In, pat: u32) -> u32 {
-        self.stub(lw.U_CORE, "binding_ty");
-        return NONE;
+        let a = x.tree.tok.as_slice()[pat as usize];
+        let k = consteval.tk(x.t, a);
+        let single = k == terminals.T_KW_MUT || (k == terminals.T_IDENT && consteval.path_end(x.t, a) == a && consteval.tk(x.t, a + 1) != terminals.T_L_PAREN && consteval.tk(x.t, a + 1) != terminals.T_DOT_L_BRACE);
+        if !single { return NONE; }
+        let l = self.local_at(pat);
+        if l == NONE { return NONE; }
+        return self.l_ty.as_slice()[l as usize];
+    }
+
+    // ---------- `if` statements and expressions ----------
+
+    fn save_core_env(&mut self) {
+        let vo = self.s_core.env_vals.len() as% u32;
+        let so = self.s_core.env_st.len() as% u32;
+        let (vn, sn) = self.f.save_env(&mut self.s_core.env_vals, &mut self.s_core.env_st);
+        self.s_core.words.push(vo);
+        self.s_core.words.push(so);
+        self.s_core.words.push(vn as% u32);
+        self.s_core.words.push(sn as% u32);
+    }
+
+    fn restore_core_env(&mut self, at: usize) {
+        let vo = self.s_core.words.as_slice()[at] as usize;
+        let so = self.s_core.words.as_slice()[at + 1] as usize;
+        let vn = self.s_core.words.as_slice()[at + 2] as usize;
+        let sn = self.s_core.words.as_slice()[at + 3] as usize;
+        self.f.restore_env(&self.s_core.env_vals.as_slice()[vo..vo + vn], &self.s_core.env_st.as_slice()[so..so + sn]);
+        self.s_core.env_vals.truncate(vo);
+        self.s_core.env_st.truncate(so);
+    }
+
+    // The `if` statement at row s (`KIND_STMT`).
+    pub fn enter_if(&mut self, x: &lw.In, s: u32) {
+        let ks = x.tree.kids.row(s as usize);
+        if ks.len() == 0 { return; }
+        let n = (self.base + ks[0] as usize) as% u32;
+        self.frame(lw_core_st.FC_IF, n);
+    }
+
+    fn f_if(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() < 2 {
+            self.pop_frame();
+            return;
+        }
+        let c = (self.base + ks[0] as usize) as% u32;
+        let tb = (self.base + ks[1] as usize) as% u32;
+        let els = if ks.len() > 2 then (self.base + ks[2] as usize) as% u32 else NONE;
+        let ph = self.f_ph.as_slice()[top];
+        let none64 = vec.Vec::<u64>.new();
+        if ph == 0 {
+            let then_blk = self.create_block();
+            let eb = if els != NONE then self.create_block() else NONE;
+            let none32 = vec.Vec::<u32>.new();
+            let j = self.join(x, n, none32.as_slice());
+            let taken = self.const_cond(x, n);
+            if !self.going() {
+                self.pop_frame();
+                return;
+            }
+            let wo = self.s_core.words.len();
+            self.f_a.as_mut_slice()[top] = wo as% u32;
+            self.s_core.words.push(then_blk);
+            self.s_core.words.push(eb);
+            self.s_core.words.push(j);
+            self.s_core.words.push(taken as u32);
+            if taken == lw.CC_NOT {
+                self.phase(top, 1);
+                self.begin_temps(x, c);
+                if !self.going() { return; }
+                let bt = self.t_bool();
+                self.push_expr(c, bt);
+                return;
+            }
+            if els != NONE { self.save_core_env(); }
+            if taken == lw.CC_TRUE {
+                self.br(then_blk, none64.as_slice());
+                if eb == NONE {
+                    // The omitted `else` still enters the join from an unreachable block so
+                    // drops after the `if` follow the schedule.
+                    let dead_b = self.create_block();
+                    self.switch_to(dead_b);
+                    self.br_join(x, j, none64.as_slice());
+                }
+            } else if eb != NONE {
+                self.br(eb, none64.as_slice());
+            } else {
+                self.br_join(x, j, none64.as_slice());
+            }
+            self.switch_to(then_blk);
+            let dead: u32 = if taken == lw.CC_FALSE then 1u32 else 0u32;
+            self.f.deleted = self.f.deleted + dead;
+            self.f_b.as_mut_slice()[top] = dead;
+            self.phase(top, 2);
+            self.push_block(tb);
+            return;
+        }
+        let wo = self.f_a.as_slice()[top] as usize;
+        let then_blk = self.s_core.words.as_slice()[wo];
+        let eb = self.s_core.words.as_slice()[wo + 1];
+        let j = self.s_core.words.as_slice()[wo + 2];
+        let taken = self.s_core.words.as_slice()[wo + 3] as% u8;
+        if ph == 1 {
+            let e = self.values() - 1;
+            let cv = self.operand_of(x, e);
+            self.pop_value();
+            self.end_temps(x);
+            if !self.going() || cv == lw.NO {
+                self.s_core.words.truncate(wo);
+                self.pop_frame();
+                return;
+            }
+            if els != NONE { self.save_core_env(); }
+            if eb != NONE {
+                self.cbr(cv, then_blk, none64.as_slice(), eb, none64.as_slice());
+            } else {
+                self.edge(x, j, none64.as_slice());
+                let eargs = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+                let jb = self.f.j_blk.as_slice()[j as usize];
+                self.cbr(cv, then_blk, none64.as_slice(), jb, eargs.as_slice());
+                self.eargs = eargs;
+            }
+            self.switch_to(then_blk);
+            self.f_b.as_mut_slice()[top] = 0;
+            self.phase(top, 2);
+            self.push_block(tb);
+            return;
+        }
+        if ph == 2 {
+            let dead = self.f_b.as_slice()[top];
+            self.br_join(x, j, none64.as_slice());
+            self.f.deleted = self.f.deleted - dead;
+            if !self.going() { return; }
+            if eb != NONE {
+                self.restore_core_env(wo + 4);
+                self.s_core.words.truncate(wo + 4);
+                self.switch_to(eb);
+                let dead2: u32 = if taken == lw.CC_TRUE then 1u32 else 0u32;
+                self.f.deleted = self.f.deleted + dead2;
+                self.f_b.as_mut_slice()[top] = dead2;
+                self.phase(top, 3);
+                if consteval.kind(x.tree, els as usize) == K_IF_STMT {
+                    self.frame(lw_core_st.FC_IF, els);
+                } else {
+                    self.push_block(els);
+                }
+                return;
+            }
+            self.s_core.words.truncate(wo);
+            self.pop_frame();
+            let _ = self.enter_live(x, j);
+            return;
+        }
+        let dead = self.f_b.as_slice()[top];
+        self.br_join(x, j, none64.as_slice());
+        self.f.deleted = self.f.deleted - dead;
+        self.s_core.words.truncate(wo);
+        self.pop_frame();
+        let _ = self.enter_live(x, j);
+    }
+
+    // The value `if` at row n. Its frame leaves 1 value.
+    pub fn enter_if_expr(&mut self, x: &lw.In, n: u32) {
+        let _ = x;
+        self.frame(lw_core_st.FC_IF_EXPR, n);
+    }
+
+    fn f_if_expr(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() < 3 {
+            self.internal(x.tree.tok.as_slice()[n as usize], "bad if");
+            self.pop_frame();
+            self.never_value();
+            return;
+        }
+        let c = (self.base + ks[0] as usize) as% u32;
+        let a = (self.base + ks[1] as usize) as% u32;
+        let b = (self.base + ks[2] as usize) as% u32;
+        let ph = self.f_ph.as_slice()[top];
+        let none64 = vec.Vec::<u64>.new();
+        if ph == 0 {
+            let ty = self.nty(x, n);
+            if !self.going() {
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            let then_blk = self.create_block();
+            let els_blk = self.create_block();
+            let vt = if ty == NONE || self.is_never(ty) then self.t_unit() else ty;
+            let j = self.join(x, n, &[vt]);
+            let taken = self.const_cond(x, n);
+            if !self.going() {
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            let wo = self.s_core.words.len();
+            self.f_a.as_mut_slice()[top] = wo as% u32;
+            self.s_core.words.push(then_blk);
+            self.s_core.words.push(els_blk);
+            self.s_core.words.push(j);
+            self.s_core.words.push(vt);
+            self.s_core.words.push(taken as u32);
+            if taken == lw.CC_NOT {
+                self.phase(top, 1);
+                let bt = self.t_bool();
+                self.push_expr(c, bt);
+                return;
+            }
+            self.br(if taken == lw.CC_TRUE then then_blk else els_blk, none64.as_slice());
+            self.save_core_env();
+            self.switch_to(then_blk);
+            let dead: u32 = if taken == lw.CC_FALSE then 1u32 else 0u32;
+            self.f.deleted = self.f.deleted + dead;
+            self.f_b.as_mut_slice()[top] = dead;
+            self.phase(top, 2);
+            self.begin_temps(x, a);
+            if !self.going() { return; }
+            self.push_expr(a, vt);
+            return;
+        }
+        let wo = self.f_a.as_slice()[top] as usize;
+        let then_blk = self.s_core.words.as_slice()[wo];
+        let els_blk = self.s_core.words.as_slice()[wo + 1];
+        let j = self.s_core.words.as_slice()[wo + 2];
+        let vt = self.s_core.words.as_slice()[wo + 3];
+        let taken = self.s_core.words.as_slice()[wo + 4] as% u8;
+        if ph == 1 {
+            let e = self.values() - 1;
+            let cv = self.operand_of(x, e);
+            self.pop_value();
+            if cv == lw.NO {
+                self.s_core.words.truncate(wo);
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            self.cbr(cv, then_blk, none64.as_slice(), els_blk, none64.as_slice());
+            self.save_core_env();
+            self.switch_to(then_blk);
+            self.f_b.as_mut_slice()[top] = 0;
+            self.phase(top, 2);
+            self.begin_temps(x, a);
+            if !self.going() { return; }
+            self.push_expr(a, vt);
+            return;
+        }
+        if ph == 2 {
+            let e = self.values() - 1;
+            let v = self.operand_of(x, e);
+            self.pop_value();
+            self.f_c.as_mut_slice()[top] = (v >> 32) as% u32;
+            self.f_d.as_mut_slice()[top] = v as% u32;
+            self.phase(top, 4);
+            self.end_temps(x);
+            if !self.going() { return; }
+        }
+        if ph == 2 || ph == 4 {
+            let dead = self.f_b.as_slice()[top];
+            let v = ((self.f_c.as_slice()[top] as u64) << 32) | (self.f_d.as_slice()[top] as u64);
+            if v != lw.NO { self.br_join(x, j, &[v]); }
+            self.f.deleted = self.f.deleted - dead;
+            self.restore_core_env(wo + 5);
+            self.s_core.words.truncate(wo + 5);
+            self.switch_to(els_blk);
+            let dead2: u32 = if taken == lw.CC_TRUE then 1u32 else 0u32;
+            self.f.deleted = self.f.deleted + dead2;
+            self.f_b.as_mut_slice()[top] = dead2;
+            self.phase(top, 3);
+            self.begin_temps(x, b);
+            if !self.going() { return; }
+            self.push_expr(b, vt);
+            return;
+        }
+        let dead = self.f_b.as_slice()[top];
+        let e = self.values() - 1;
+        let v = self.operand_of(x, e);
+        self.pop_value();
+        self.end_temps(x);
+        if !self.going() { return; }
+        if v != lw.NO { self.br_join(x, j, &[v]); }
+        self.f.deleted = self.f.deleted - dead;
+        let reached = self.f.j_st_lo.as_slice()[j as usize] != NONE;
+        self.enter(x, j);
+        self.s_core.words.truncate(wo);
+        self.pop_frame();
+        if !reached {
+            self.unreachable();
+            self.never_value();
+            return;
+        }
+        let jv = lw.opnd(model.O_VALUE, self.f.jv.as_slice()[self.f.j_pre_lo.as_slice()[j as usize] as usize]);
+        self.value(jv, vt);
+    }
+
+    // ---------- `while`, `loop`, `break`, `continue` ----------
+
+    // The `while` statement at row s.
+    pub fn enter_while(&mut self, x: &lw.In, s: u32) {
+        let _ = x;
+        self.frame(lw_core_st.FC_WHILE, s);
+    }
+
+    fn f_while(&mut self, x: &lw.In, top: usize) {
+        let s = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(s as usize);
+        if ks.len() < 2 {
+            self.pop_frame();
+            return;
+        }
+        let c = (self.base + ks[0] as usize) as% u32;
+        let b = (self.base + ks[1] as usize) as% u32;
+        let ph = self.f_ph.as_slice()[top];
+        let none64 = vec.Vec::<u64>.new();
+        if ph == 0 {
+            let none32 = vec.Vec::<u32>.new();
+            let head = self.join(x, s, none32.as_slice());
+            let body = self.create_block();
+            let exit = self.join(x, s, none32.as_slice());
+            self.br_join(x, head, none64.as_slice());
+            self.enter(x, head);
+            self.f_a.as_mut_slice()[top] = head;
+            self.f_b.as_mut_slice()[top] = body;
+            self.f_c.as_mut_slice()[top] = exit;
+            self.phase(top, 1);
+            self.begin_temps(x, c);
+            if !self.going() { return; }
+            let bt = self.t_bool();
+            self.push_expr(c, bt);
+            return;
+        }
+        let head = self.f_a.as_slice()[top];
+        let body = self.f_b.as_slice()[top];
+        let exit = self.f_c.as_slice()[top];
+        if ph == 1 {
+            let e = self.values() - 1;
+            let cv = self.operand_of(x, e);
+            self.pop_value();
+            self.end_temps(x);
+            if !self.going() || cv == lw.NO {
+                self.pop_frame();
+                return;
+            }
+            self.edge(x, exit, none64.as_slice());
+            let eargs = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+            let eb = self.f.j_blk.as_slice()[exit as usize];
+            self.cbr(cv, body, none64.as_slice(), eb, eargs.as_slice());
+            self.eargs = eargs;
+            self.switch_to(body);
+            let _ = self.f.push_loop(head, exit, lw_fn_st.LP_PLAIN, lw.NO, NONE, lw.NO, 0);
+            self.phase(top, 2);
+            self.push_block(b);
+            return;
+        }
+        self.br_join(x, head, none64.as_slice());
+        self.f.pop_loop();
+        self.pop_frame();
+        let _ = self.enter_live(x, exit);
+    }
+
+    // The `loop` statement at row s.
+    pub fn enter_loop(&mut self, x: &lw.In, s: u32) {
+        let _ = x;
+        self.frame(lw_core_st.FC_LOOP, s);
+    }
+
+    fn f_loop(&mut self, x: &lw.In, top: usize) {
+        let s = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(s as usize);
+        if ks.len() == 0 {
+            self.pop_frame();
+            return;
+        }
+        let b = (self.base + ks[0] as usize) as% u32;
+        let none64 = vec.Vec::<u64>.new();
+        if self.f_ph.as_slice()[top] == 0 {
+            let none32 = vec.Vec::<u32>.new();
+            let body = self.join(x, s, none32.as_slice());
+            let exit = self.join(x, s, none32.as_slice());
+            self.br_join(x, body, none64.as_slice());
+            self.enter(x, body);
+            let _ = self.f.push_loop(body, exit, lw_fn_st.LP_PLAIN, lw.NO, NONE, lw.NO, 0);
+            self.f_a.as_mut_slice()[top] = body;
+            self.f_b.as_mut_slice()[top] = exit;
+            self.phase(top, 1);
+            self.push_block(b);
+            return;
+        }
+        let body = self.f_a.as_slice()[top];
+        let exit = self.f_b.as_slice()[top];
+        self.br_join(x, body, none64.as_slice());
+        self.f.pop_loop();
+        self.pop_frame();
+        let _ = self.enter_live(x, exit);
+    }
+
+    // The branch prefix of a `continue` of open loop lp into `self.eargs`.
+    pub fn step_counter(&mut self, x: &lw.In, lp: usize) {
+        let _ = x;
+        self.eargs.clear();
+        if self.f.lp_kind.as_slice()[lp] != lw_fn_st.LP_COUNT { return; }
+        let i = self.f.lp_i.as_slice()[lp];
+        let ty = self.f.lp_ty.as_slice()[lp];
+        let end = self.f.lp_end.as_slice()[lp];
+        let step = self.f.lp_step.as_slice()[lp];
+        let one = self.int(step as u64);
+        let next = self.op2(ir_text_terminals.IR_T_ADD_DOT_WRAP, ty, i, one);
+        self.eargs.push(next);
+        if end != lw.NO {
+            let bt = self.t_bool();
+            let more = self.op2(ir_text_terminals.IR_T_KW_NE, bt, i, end);
+            self.eargs.push(more);
+        }
+    }
+
+    // The `break` or `continue` statement at row s.
+    pub fn enter_jump(&mut self, x: &lw.In, s: u32, is_break: bool) {
+        let tok = x.tree.tok.as_slice()[s as usize];
+        if self.f.loops() == 0 {
+            self.internal(tok, "break outside a loop");
+            return;
+        }
+        let lp = self.f.loops() - 1;
+        let head = self.f.lp_head.as_slice()[lp];
+        let exit = self.f.lp_exit.as_slice()[lp];
+        let lp_scope = self.f.lp_scope.as_slice()[lp] as usize;
+        let lp_mt = self.f.lp_mt.as_slice()[lp] as usize;
+        let stmt_from = self.stmts_inside(x, lp_scope);
+        if !self.going() { return; }
+        self.exit_drops(x, lw_fn_st.PT_JUMP, tok, stmt_from, lp_scope, lp_mt);
+        if !self.going() { return; }
+        if is_break {
+            let none64 = vec.Vec::<u64>.new();
+            self.br_join(x, exit, none64.as_slice());
+        } else {
+            self.step_counter(x, lp);
+            let pre = mem.replace(&mut self.eargs, vec.Vec::<u64>.new());
+            self.br_join(x, head, pre.as_slice());
+            self.eargs = pre;
+        }
+        if self.open() { self.unreachable(); }
+    }
+
+    // ---------- `return` ----------
+
+    // The `return` statement at row s.
+    pub fn enter_return(&mut self, x: &lw.In, s: u32) {
+        let at = x.tree.tok.as_slice()[s as usize];
+        let ks = x.tree.kids.row(s as usize);
+        if ks.len() > 0 {
+            let e = (self.base + ks[0] as usize) as% u32;
+            self.frame(lw_core_st.FC_RETURN, s);
+            self.phase(self.frames() - 1, 1);
+            self.push_expr(e, self.f.ret);
+            return;
+        }
+        self.exit_drops(x, lw_fn_st.PT_RETURN, at, 0, 0, 0);
+        if !self.going() { return; }
+        if self.f.ensures_end != NONE {
+            self.frame3(lw_core_st.FC_RETURN, s, 0, 0, 0);
+            self.phase(self.frames() - 1, 2);
+            self.push_ensures(at, false);
+            return;
+        }
+        if self.open() { self.ret(lw.NO); }
+    }
+
+    fn f_return(&mut self, x: &lw.In, top: usize) {
+        let s = self.f_n.as_slice()[top];
+        let at = x.tree.tok.as_slice()[s as usize];
+        if self.f_ph.as_slice()[top] == 1 {
+            let rt = self.f.ret;
+            let e = self.values() - 1;
+            if self.e_kind.as_slice()[e] == lw.E_NEVER {
+                self.pop_value();
+                self.pop_frame();
+                return;
+            }
+            let mut v = lw.NO;
+            if self.ret_of(rt) != NONE {
+                v = self.operand_of(x, e);
+                self.pop_value();
+                if v == lw.NO {
+                    self.pop_frame();
+                    return;
+                }
+            } else {
+                self.pop_value();
+            }
+            self.exit_drops(x, lw_fn_st.PT_RETURN, at, 0, 0, 0);
+            if !self.going() { return; }
+            if self.f.ensures_end != NONE {
+                let has_val = v != lw.NO;
+                if has_val { self.value(v, rt); }
+                self.f_a.as_mut_slice()[top] = if has_val then 1u32 else 0u32;
+                self.phase(top, 2);
+                self.push_ensures(at, has_val);
+                return;
+            }
+            self.pop_frame();
+            if self.open() { self.ret(v); }
+            return;
+        }
+        let has_val = self.f_a.as_slice()[top] == 1;
+        let mut v = lw.NO;
+        if has_val {
+            let e = self.values() - 1;
+            v = self.e_op.as_slice()[e];
+            self.pop_value();
+        }
+        self.pop_frame();
+        if self.open() { self.ret(v); }
+    }
+
+    // ---------- expression & assignment statements ----------
+
+    // The expression or assignment statement at row s (`KIND_STMT`).
+    pub fn enter_expr_stmt(&mut self, x: &lw.In, s: u32) {
+        let es = if consteval.kind(x.tree, s as usize) == K_STMT && x.tree.kids.row(s as usize).len() > 0 then (self.base + x.tree.kids.row(s as usize)[0] as usize) as% u32 else s;
+        let ks = x.tree.kids.row(es as usize);
+        if ks.len() == 0 { return; }
+        let first = (self.base + ks[0] as usize) as% u32;
+        self.frame(lw_core_st.FC_EXPR_STMT, es);
+        let top = self.frames() - 1;
+        self.phase(top, if ks.len() >= 3 then 1u32 else 9u32);
+        self.push_expr(first, NONE);
+    }
+
+    fn f_expr_stmt(&mut self, x: &lw.In, top: usize) {
+        let es = self.f_n.as_slice()[top];
+        let ks = x.tree.kids.row(es as usize);
+        let ph = self.f_ph.as_slice()[top];
+        if ph == 9 {
+            let e_node = (self.base + ks[0] as usize) as% u32;
+            let ei = self.values() - 1;
+            let k = self.e_kind.as_slice()[ei];
+            if k == lw.E_V {
+                let v = self.e_op.as_slice()[ei];
+                let t = self.e_ty.as_slice()[ei];
+                self.pop_value();
+                self.pop_frame();
+                let (first, last) = self.value_key(x, e_node);
+                if self.needs_drop(x, t) {
+                    self.slot_temp(x, v, t, first, last);
+                    if self.going() { self.pop_value(); }
+                } else {
+                    self.no_temp(x, first, last);
+                }
+            } else {
+                self.pop_value();
+                self.pop_frame();
+            }
+            return;
+        }
+        let lhs = (self.base + ks[0] as usize) as% u32;
+        let op_n = self.base + ks[1] as usize;
+        let rhs = (self.base + ks[2] as usize) as% u32;
+        if ph == 1 {
+            let ei = self.values() - 1;
+            if !self.place_of(x, ei) {
+                self.pop_value();
+                self.pop_frame();
+                return;
+            }
+            let lt = self.e_ty.as_slice()[ei];
+            let opt = consteval.tk(x.t, x.tree.tok.as_slice()[op_n]);
+            let compound = opt != terminals.T_EQ;
+            if compound {
+                let old = self.peek(x, ei);
+                if old == lw.NO {
+                    self.pop_value();
+                    self.pop_frame();
+                    return;
+                }
+                self.push_op(old, lt);
+            }
+            self.f_a.as_mut_slice()[top] = if compound then 1u32 else 0u32;
+            self.phase(top, 2);
+            self.push_expr(rhs, lt);
+            return;
+        }
+        let compound = self.f_a.as_slice()[top] == 1;
+        let rv = self.operand_of(x, self.values() - 1);
+        self.pop_value();
+        if rv == lw.NO {
+            if compound { self.drop_ops(1); }
+            self.pop_value();
+            self.pop_frame();
+            return;
+        }
+        let lp = self.values() - 1;
+        if !compound {
+            self.assign(x, lp, rv, lhs);
+            self.pop_value();
+            self.pop_frame();
+            return;
+        }
+        let lt = self.e_ty.as_slice()[lp];
+        let old = self.ops.as_slice()[self.ops.len() - 1];
+        self.drop_ops(1);
+        let tok = x.tree.tok.as_slice()[op_n];
+        let bin = compound_bin(consteval.tk(x.t, tok));
+        let nv = self.binop(x, tok, bin, old, rv, lt);
+        if !self.going() {
+            self.pop_value();
+            self.pop_frame();
+            return;
+        }
+        if nv != lw.NO { self.assign(x, lp, nv, lhs); }
+        self.pop_value();
+        self.pop_frame();
+    }
+
+    // ---------- types written in a body ----------
+
+    // The type written at `Type` row n of the body, in this instance.
+    pub fn lower_type(&mut self, x: &lw.In, n: u32) -> u32 {
+        let sc = if self.decl != NONE then sigs.scope_of(&x.sg.cx, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
+        let mut ops = vec.Vec::<u8>.new();
+        let mut rows = vec.Vec::<u32>.new();
+        let mut fx = vec.Vec::<u32>.new();
+        let mut fy = vec.Vec::<u32>.new();
+        let mut vals = vec.Vec::<u32>.new();
+        let mut gas = vec.Vec::<u32>.new();
+        ops.push(LT_TY);
+        rows.push(n);
+        fx.push(0);
+        fy.push(0);
+        while ops.len() > 0 && self.going() {
+            let top = ops.len() - 1;
+            let op = ops.as_slice()[top];
+            let g = rows.as_slice()[top] as usize;
+            let xw = fx.as_slice()[top];
+            let yw = fy.as_slice()[top];
+            ops.truncate(top);
+            rows.truncate(top);
+            fx.truncate(top);
+            fy.truncate(top);
+            if op == LT_TY {
+                self.lt_visit(x, sc, g, xw == 1, yw, &mut ops, &mut rows, &mut fx, &mut fy, &mut vals);
+            } else if op == LT_GARG {
+                self.lt_visit_garg(x, sc, g, xw, yw, &mut ops, &mut rows, &mut fx, &mut fy, &mut gas);
+            } else {
+                self.lt_finish(x, sc, op, g, xw, yw, &mut vals, &mut gas);
+            }
+        }
+        if !self.going() { return NONE; }
+        let r = if vals.len() > 0 then vals.as_slice()[vals.len() - 1] else ERR;
+        if r == NONE || r == ERR { return NONE; }
+        return self.sub(x, r);
+    }
+
+    fn lt_visit(&mut self, x: &lw.In, sc: consteval.Scope, g: usize, rp: bool, chain: u32, ops: &mut vec.Vec<u8>, rows: &mut vec.Vec<u32>, fx: &mut vec.Vec<u32>, fy: &mut vec.Vec<u32>, vals: &mut vec.Vec<u32>) {
+        if chain >= types.MAX_HEIGHT || g < self.base || g >= x.tree.nodes() {
+            vals.push(ERR);
+            return;
+        }
+        let k = consteval.kind(x.tree, g);
+        let a = x.tree.tok.as_slice()[g];
+        let ta = consteval.tk(x.t, a);
+        let ks = x.tree.kids.row(g);
+        if k == K_TYPE {
+            if ta == terminals.T_L_BRACKET {
+                let e = consteval.child(x.tree, self.base, g, K_TYPE);
+                if e == NONE {
+                    vals.push(ERR);
+                    return;
+                }
+                lt_push(ops, rows, fx, fy, LT_ARRAY, g, 0, 0);
+                lt_push(ops, rows, fx, fy, LT_TY, e as usize, 0, 0);
+                return;
+            }
+            if ks.len() == 0 {
+                vals.push(ERR);
+                return;
+            }
+            lt_push(ops, rows, fx, fy, LT_TY, self.base + ks[0] as usize, if rp then 1u32 else 0u32, chain);
+            return;
+        }
+        if k != K_TYPE_BASE {
+            vals.push(ERR);
+            return;
+        }
+        if ta == terminals.T_AMP || ta == terminals.T_AMP_AMP {
+            if ks.len() == 0 {
+                vals.push(ERR);
+                return;
+            }
+            let c = self.base + ks[0] as usize;
+            if ta == terminals.T_AMP_AMP {
+                let cks = x.tree.kids.row(c);
+                if cks.len() > 0 {
+                    let inner = self.base + cks[0] as usize;
+                    if x.tree.tok.as_slice()[inner] == a {
+                        let iks = x.tree.kids.row(inner);
+                        if iks.len() == 0 {
+                            vals.push(ERR);
+                            return;
+                        }
+                        let m = consteval.tk(x.t, a + 1) == terminals.T_KW_MUT;
+                        lt_push(ops, rows, fx, fy, LT_WRAP, g, 1, 0);
+                        lt_push(ops, rows, fx, fy, LT_WRAP, g, 1, if m then 1u32 else 0u32);
+                        lt_push(ops, rows, fx, fy, LT_TY, self.base + iks[0] as usize, 0, chain + 2);
+                        return;
+                    }
+                }
+            }
+            let m = consteval.tk(x.t, a + 1) == terminals.T_KW_MUT;
+            lt_push(ops, rows, fx, fy, LT_WRAP, g, 1, if m then 1u32 else 0u32);
+            lt_push(ops, rows, fx, fy, LT_TY, c, 0, chain + 1);
+            return;
+        }
+        if ta == terminals.T_STAR {
+            if ks.len() == 0 {
+                vals.push(ERR);
+                return;
+            }
+            let m = consteval.tk(x.t, a + 1) == terminals.T_KW_MUT;
+            lt_push(ops, rows, fx, fy, LT_WRAP, g, 0, if m then 1u32 else 0u32);
+            lt_push(ops, rows, fx, fy, LT_TY, self.base + ks[0] as usize, 0, chain + 1);
+            return;
+        }
+        if ta == terminals.T_L_PAREN {
+            let mut ts = vec.Vec::<u32>.new();
+            for j in 0..ks.len() {
+                let c = self.base + ks[j] as usize;
+                if consteval.kind(x.tree, c) == K_TYPE { ts.push(c as% u32); }
+            }
+            let n = ts.len();
+            lt_push(ops, rows, fx, fy, LT_TUPLE, g, n as% u32, 0);
+            for j in 0..n {
+                lt_push(ops, rows, fx, fy, LT_TY, ts.as_slice()[n - 1 - j] as usize, 0, 0);
+            }
+            return;
+        }
+        if ta == terminals.T_KW_FN {
+            let close = x.mate[(a + 1) as usize];
+            let has_ret = close != NONE && consteval.tk(x.t, close + 1) == terminals.T_MINUS_GT;
+            let mut ts = vec.Vec::<u32>.new();
+            for j in 0..ks.len() {
+                let c = self.base + ks[j] as usize;
+                if consteval.kind(x.tree, c) == K_TYPE { ts.push(c as% u32); }
+            }
+            let mut n = ts.len();
+            let ret_node = if has_ret && n > 0 then ts.as_slice()[n - 1] else NONE;
+            if ret_node != NONE { n = n - 1; }
+            let flag: u32 = (if has_ret then 1u32 else 0u32) | (if ret_node != NONE then 2u32 else 0u32);
+            lt_push(ops, rows, fx, fy, LT_FN, g, n as% u32, flag);
+            if ret_node != NONE { lt_push(ops, rows, fx, fy, LT_TY, ret_node as usize, 1, 0); }
+            for j in 0..n {
+                lt_push(ops, rows, fx, fy, LT_TY, ts.as_slice()[n - 1 - j] as usize, 0, 0);
+            }
+            return;
+        }
+        if ta == terminals.T_KW_SELF_TYPE {
+            vals.push(if self.raw_self_ty == NONE then ERR else self.raw_self_ty);
+            return;
+        }
+        if ta != terminals.T_IDENT {
+            vals.push(ERR);
+            return;
+        }
+        let gargs = consteval.child(x.tree, self.base, g, K_GENERIC_ARGS);
+        let (rk, id) = self.lt_path_res(x, g);
+        if rk == 0 {
+            vals.push(ERR);
+            return;
+        }
+        if rk == 2 {
+            let gp = self.base + id as usize;
+            if consteval.kind(x.tree, gp) != K_GENERIC_PARAM {
+                vals.push(ERR);
+                return;
+            }
+            let (idx, is_const, _) = consteval.generic_index(&x.sg.cx, x.tree, x.t, x.ds, self.it, gp, sc);
+            if is_const || idx == NONE {
+                vals.push(ERR);
+                return;
+            }
+            vals.push(self.tab.key(types.TK_PARAM, idx, 0));
+            return;
+        }
+        if rk == 3 {
+            let si = id as usize;
+            let (pk, px, py) = sigs.prim_of(x.nm.tab.text(si));
+            if pk == 1 || pk == 2 || pk == 3 {
+                if pk == 1 && gargs != NONE && x.tree.kids.row(gargs as usize).len() != 0 {
+                    vals.push(ERR);
+                    return;
+                }
+                if pk == 1 {
+                    vals.push(sigs.scalar_ty(&mut self.tab, px));
+                } else if pk == 3 {
+                    vals.push(self.tab.key(types.TK_MASK, px, py));
+                } else {
+                    let l = sigs.scalar_ty(&mut self.tab, px);
+                    vals.push(self.tab.key(types.TK_VECTOR, l, py));
+                }
+                return;
+            }
+            if pk == 6 {
+                vals.push(if rp then self.tab.key(types.TK_NEVER, 0, 0) else ERR);
+                return;
+            }
+            if pk == 4 || pk == 5 {
+                let n = if gargs == NONE then 0usize else x.tree.kids.row(gargs as usize).len();
+                if n != 2 {
+                    vals.push(ERR);
+                    return;
+                }
+                let us = self.t_usize();
+                let gks = x.tree.kids.row(gargs as usize);
+                lt_push(ops, rows, fx, fy, LT_VECG, g, pk as u32, 0);
+                lt_push(ops, rows, fx, fy, LT_GARG, self.base + gks[1] as usize, us, 1);
+                lt_push(ops, rows, fx, fy, LT_GARG, self.base + gks[0] as usize, if pk == 4 then NONE else us, if pk == 4 then 0u32 else 1u32);
+                return;
+            }
+            vals.push(ERR);
+            return;
+        }
+        let dk = x.ds.kind.as_slice()[id as usize];
+        if dk != decls.DK_STRUCT && dk != decls.DK_ENUM && dk != decls.DK_TYPE_ALIAS {
+            vals.push(ERR);
+            return;
+        }
+        if dk == decls.DK_TYPE_ALIAS && !x.sg.cx.ready.as_slice()[id as usize] {
+            vals.push(ERR);
+            return;
+        }
+        let glo = x.sg.cx.gens.lo.as_slice()[id as usize] as usize;
+        let ghi = x.sg.cx.gens.lo.as_slice()[id as usize + 1] as usize;
+        let n = if gargs == NONE then 0usize else x.tree.kids.row(gargs as usize).len();
+        if n != ghi - glo {
+            vals.push(ERR);
+            return;
+        }
+        let rpbit: u32 = if rp then 0x8000_0000u32 else 0u32;
+        lt_push(ops, rows, fx, fy, if dk == decls.DK_TYPE_ALIAS then LT_ALIAS else LT_ADT, g, id, (n as% u32) | rpbit);
+        for j in 0..n {
+            let ga = self.base + x.tree.kids.row(gargs as usize)[n - 1 - j] as usize;
+            let gp = glo + n - 1 - j;
+            let c = x.sg.cx.gens.is_const.as_slice()[gp];
+            lt_push(ops, rows, fx, fy, LT_GARG, ga, if c then x.sg.cx.gens.cty.as_slice()[gp] else NONE, if c then 1u32 else 0u32);
+        }
+    }
+
+    fn lt_path_res(&self, x: &lw.In, g: usize) -> (u8, u32) {
+        let a = x.tree.tok.as_slice()[g];
+        let end = x.tree.tok_end.as_slice()[g];
+        let mut last = a;
+        let mut p = a + 1;
+        while p + 1 < end && consteval.tk(x.t, p) == terminals.T_DOT && consteval.tk(x.t, p + 1) == terminals.T_IDENT {
+            last = p + 1;
+            p = p + 2;
+        }
+        let rel = (g - self.base) as% u32;
+        let (lo, hi) = x.sg.cx.uses.range(self.it, rel);
+        if lo == hi {
+            let s = x.nm.tok_str.as_slice()[a as usize];
+            if s != NONE && x.ds.is_prim.as_slice()[s as usize] && !x.sg.cx.uses.unresolved(self.it, rel) { return (3, s); }
+            return (0, NONE);
+        }
+        if x.sg.cx.uses.unresolved(self.it, rel) { return (0, NONE); }
+        let r = hi - 1;
+        if x.sg.cx.uses.tag.as_slice()[r] == resolve.TAG_LOCAL { return (2, x.sg.cx.uses.target.as_slice()[r]); }
+        let d = x.sg.cx.uses.target.as_slice()[r];
+        if x.sg.cx.uses.off.as_slice()[r] != x.t.start.as_slice()[last as usize] && x.ds.kind.as_slice()[d as usize] == decls.DK_MODULE { return (0, NONE); }
+        return (1, d);
+    }
+
+    fn lt_visit_garg(&mut self, x: &lw.In, sc: consteval.Scope, ga: usize, want: u32, is_const: u32, ops: &mut vec.Vec<u8>, rows: &mut vec.Vec<u32>, fx: &mut vec.Vec<u32>, fy: &mut vec.Vec<u32>, gas: &mut vec.Vec<u32>) {
+        let ks = x.tree.kids.row(ga);
+        let c = if ks.len() > 0 then self.base + ks[0] as usize else NONE as usize;
+        if is_const == 1 {
+            if want == ERR {
+                gas.push(types.GA_ERROR);
+                gas.push(0);
+                gas.push(0);
+                return;
+            }
+            let cty = if want == NONE then self.t_usize() else want;
+            let a = x.tree.tok.as_slice()[ga];
+            if consteval.tk(x.t, a) == terminals.T_INT_LIT {
+                let (gk, gx, gy) = self.lt_const_lit(x, a, cty, false);
+                gas.push(gk);
+                gas.push(gx);
+                gas.push(gy);
+                return;
+            }
+            if c == NONE as usize {
+                gas.push(types.GA_ERROR);
+                gas.push(0);
+                gas.push(0);
+                return;
+            }
+            let (gk, gx, gy) = self.lt_const_u64(x, sc, c, cty);
+            gas.push(gk);
+            gas.push(gx);
+            gas.push(gy);
+            return;
+        }
+        if c != NONE as usize {
+            let ck = consteval.kind(x.tree, c);
+            if ck == K_TYPE_BASE {
+                lt_push(ops, rows, fx, fy, LT_GARG_T, ga, 0, 0);
+                lt_push(ops, rows, fx, fy, LT_TY, c, 0, 0);
+                return;
+            }
+            if ck == K_ARR_OR_IDX {
+                let e = consteval.child(x.tree, self.base, c, K_TYPE);
+                if e == NONE {
+                    gas.push(types.GA_TYPE);
+                    gas.push(ERR);
+                    gas.push(0);
+                    return;
+                }
+                lt_push(ops, rows, fx, fy, LT_GARG_ARR, c, x.tree.tok.as_slice()[ga], 0);
+                lt_push(ops, rows, fx, fy, LT_TY, e as usize, 0, 0);
+                return;
+            }
+        }
+        gas.push(types.GA_TYPE);
+        gas.push(ERR);
+        gas.push(0);
+    }
+
+    fn lt_finish(&mut self, x: &lw.In, sc: consteval.Scope, op: u8, g: usize, xw: u32, yw: u32, vals: &mut vec.Vec<u32>, gas: &mut vec.Vec<u32>) {
+        if op == LT_WRAP {
+            let inner = lt_pop(vals);
+            vals.push(if xw == 1 then self.tab.mk_ref(yw == 1, inner) else self.tab.mk_ptr(yw == 1, inner));
+            return;
+        }
+        if op == LT_ARRAY {
+            let elem = lt_pop(vals);
+            vals.push(self.lt_array_of(x, sc, g, elem, x.tree.tok.as_slice()[g], true));
+            return;
+        }
+        if op == LT_GARG_ARR {
+            let elem = lt_pop(vals);
+            let r = self.lt_array_of(x, sc, g, elem, xw, false);
+            gas.push(types.GA_TYPE);
+            gas.push(r);
+            gas.push(0);
+            return;
+        }
+        if op == LT_GARG_T {
+            let r = lt_pop(vals);
+            gas.push(types.GA_TYPE);
+            gas.push(r);
+            gas.push(0);
+            return;
+        }
+        if op == LT_TUPLE {
+            let n = xw as usize;
+            let lo = vals.len() - n;
+            let a = x.tree.tok.as_slice()[g];
+            let close = x.mate[a as usize];
+            if n == 1 && (close == NONE || close == 0 || consteval.tk(x.t, close - 1) != terminals.T_COMMA) { return; }
+            let mut err = false;
+            self.tab.begin();
+            for k in lo..vals.len() {
+                let v = vals.as_slice()[k];
+                if v == ERR { err = true; }
+                self.tab.push(v);
+            }
+            vals.truncate(lo);
+            vals.push(if err then ERR else self.tab.intern(types.TK_TUPLE, 0, 0));
+            return;
+        }
+        if op == LT_FN {
+            let np = xw as usize;
+            let has_ret = yw & 1 == 1;
+            let ret_node = yw & 2 == 2;
+            let mut ret = if ret_node then lt_pop(vals) else if has_ret then ERR else self.tab.unit();
+            let lo = vals.len() - np;
+            let mut err = ret == ERR;
+            self.tab.begin();
+            for k in lo..vals.len() {
+                let v = vals.as_slice()[k];
+                if v == ERR { err = true; }
+                self.tab.push(v);
+            }
+            vals.truncate(lo);
+            if err {
+                vals.push(ERR);
+                return;
+            }
+            let (feats, deny) = self.lt_fn_effects(x, g);
+            self.tab.push(ret);
+            self.tab.push((feats >> 32) as% u32);
+            self.tab.push(feats as% u32);
+            self.tab.push(deny as u32);
+            ret = self.tab.intern(types.TK_FN, np as% u32, 0);
+            vals.push(ret);
+            return;
+        }
+        if op == LT_ADT || op == LT_ALIAS {
+            let n = (yw & 0x7fff_ffff) as usize;
+            let at_ret = yw >> 31 == 1;
+            let lo = gas.len() - 3 * n;
+            let mut args = vec.Vec::<u32>.with_capacity(3 * n);
+            args.extend_from_slice(&gas.as_slice()[lo..gas.len()]);
+            gas.truncate(lo);
+            if op == LT_ADT {
+                let mut err = false;
+                self.tab.begin();
+                for k in 0..args.len() {
+                    let w = args.as_slice()[k];
+                    if k % 3 == 0 && (w == types.GA_ERROR || (w == types.GA_TYPE && args.as_slice()[k + 1] == ERR)) { err = true; }
+                    self.tab.push(w);
+                }
+                vals.push(if err then ERR else self.tab.intern(types.TK_ADT, xw, 0));
+                return;
+            }
+            let target = x.sg.cx.ty.as_slice()[xw as usize];
+            if target == NONE || target == ERR || self.tab.subst_height(target, args.as_slice()) > types.MAX_HEIGHT {
+                vals.push(ERR);
+                return;
+            }
+            let r = self.tab.subst(target, args.as_slice());
+            let never = r != ERR && self.tab.tag_of(r) == types.TK_NEVER;
+            vals.push(if never && !at_ret then ERR else r);
+            return;
+        }
+        if op == LT_VECG {
+            let lo = gas.len() - 6;
+            let g0 = gas.as_slice()[lo];
+            let x0 = gas.as_slice()[lo + 1];
+            let y0 = gas.as_slice()[lo + 2];
+            let g1 = gas.as_slice()[lo + 3];
+            let x1 = gas.as_slice()[lo + 4];
+            let y1 = gas.as_slice()[lo + 5];
+            gas.truncate(lo);
+            if g1 != types.GA_VALUE || x1 != 0 || (y1 != 2 && y1 != 4 && y1 != 8 && y1 != 16 && y1 != 32 && y1 != 64) {
+                vals.push(ERR);
+                return;
+            }
+            if xw == 4 {
+                if g0 != types.GA_TYPE || x0 == ERR {
+                    vals.push(ERR);
+                    return;
+                }
+                let lt = self.tab.tag_of(x0);
+                let ok = lt == types.TK_PARAM || lt == types.TK_SELF || lt == types.TK_FLOAT || (lt == types.TK_INT && self.tab.b_of(x0) != types.W_SIZE);
+                vals.push(if ok then self.tab.key(types.TK_VECTOR, x0, y1) else ERR);
+                return;
+            }
+            if g0 == types.GA_VALUE && x0 == 0 && (y0 == 8 || y0 == 16 || y0 == 32 || y0 == 64) {
+                vals.push(self.tab.key(types.TK_MASK, y0, y1));
+                return;
+            }
+            vals.push(ERR);
+        }
+    }
+
+    fn lt_fn_effects(&self, x: &lw.In, g: usize) -> (u64, u8) {
+        let mut feats: u64 = 0;
+        let nd = consteval.child(x.tree, self.base, g, K_NEEDS);
+        if nd != NONE {
+            let ks = x.tree.kids.row(nd as usize);
+            for j in 0..ks.len() {
+                let s = x.nm.tok_str.as_slice()[x.tree.tok.as_slice()[self.base + ks[j] as usize] as usize];
+                if s == NONE { continue; }
+                let b = x.nm.tab.text(s as usize);
+                let fi = features.index(b);
+                if fi != NONE {
+                    feats = feats | sigs.feature_closure(1u64 << fi as u64);
+                } else if b.eq(mem.str_bytes("v3")) {
+                    feats = feats | sigs.feature_closure(60u64);
+                } else if b.eq(mem.str_bytes("v4")) {
+                    feats = feats | sigs.feature_closure(2040u64);
+                }
+            }
+        }
+        let mut deny: u8 = 0;
+        let wd = consteval.child(x.tree, self.base, g, K_WITHOUT);
+        if wd != NONE {
+            let effs = ["alloc", "trap", "rec", "lock", "unsafe", "io", "block", "park"];
+            let ks = x.tree.kids.row(wd as usize);
+            for j in 0..ks.len() {
+                let tok = x.tree.tok.as_slice()[self.base + ks[j] as usize];
+                let tk = consteval.tk(x.t, tok);
+                let s = x.nm.tok_str.as_slice()[tok as usize];
+                let txt = if tk == terminals.T_KW_REC then mem.str_bytes("rec") else if tk == terminals.T_KW_UNSAFE then mem.str_bytes("unsafe") else if s == NONE then mem.str_bytes("") else x.nm.tab.text(s as usize);
+                for ei in 0..8usize {
+                    if txt.eq(mem.str_bytes(effs[ei])) {
+                        // `without block` denies `park` (bit 7) too.
+                        deny = deny | (1u32 << ei as% u32) as% u8;
+                        if ei == 6 { deny = deny | 128u8; }
+                    }
+                }
+            }
+            deny = deny & ~128u8;
+        }
+        return (feats, deny);
+    }
+
+    fn lt_array_of(&mut self, x: &lw.In, sc: consteval.Scope, g: usize, elem: u32, open: u32, need_lit: bool) -> u32 {
+        let ks = x.tree.kids.row(g);
+        let mut e = NONE;
+        for j in 0..ks.len() {
+            let c = self.base + ks[j] as usize;
+            if consteval.is_expr_kind(consteval.kind(x.tree, c)) {
+                e = c as% u32;
+                break;
+            }
+        }
+        if e != NONE {
+            let us = self.t_usize();
+            let (gk, ax, ay) = self.lt_const_u64(x, sc, e as usize, us);
+            if !self.going() || elem == ERR || gk == types.GA_ERROR { return ERR; }
+            self.tab.begin();
+            self.tab.push_garg(gk, ax, ay);
+            return self.tab.intern(types.TK_ARRAY, elem, 0);
+        }
+        let close = x.mate[open as usize];
+        let mut al: u32 = 0;
+        if close != NONE && close >= 2 && consteval.tk(x.t, close - 2) == terminals.T_KW_ALIGN && (!need_lit || consteval.tk(x.t, close - 1) == terminals.T_INT_LIT) {
+            let txt = consteval.tok_text(x.t, x.set, x.cut, self.it, close - 1, false);
+            let (_, _, suf) = consteval.parse_int(txt);
+            let (h, l) = consteval.parse_wide(txt);
+            if suf != 255 { al = sigs.align_kept(h, l); }
+        }
+        if elem == ERR { return ERR; }
+        return self.tab.key(types.TK_SLICE, elem, al);
+    }
+
+    // Evaluates a type-level integer constant expression or const parameter without reading `x.sg.cx.tab`.
+    fn lt_const_u64(&mut self, x: &lw.In, sc: consteval.Scope, g0: usize, cty: u32) -> (u32, u32, u32) {
+        let mut cur = g0;
+        loop {
+            let k = consteval.kind(x.tree, cur);
+            let ks = x.tree.kids.row(cur);
+            let tok = x.tree.tok.as_slice()[cur];
+            if k == K_PRIMARY && consteval.tk(x.t, tok) == terminals.T_L_PAREN && ks.len() == 1 {
+                let close = x.mate[tok as usize];
+                if close != NONE && close > 0 && consteval.tk(x.t, close - 1) != terminals.T_COMMA {
+                    cur = self.base + ks[0] as usize;
+                    continue;
+                }
+            }
+            if k == K_TYPE_BASE {
+                let end = x.tree.tok_end.as_slice()[cur];
+                let last = consteval.path_end(x.t, tok);
+                if last + 1 == end {
+                    let (ok, gk, gx, gy) = self.lt_const_path_use(x, sc, cur, last, cty);
+                    if ok { return (gk, gx, gy); }
+                }
+                return (types.GA_ERROR, 0, 0);
+            }
+            let end = x.tree.tok_end.as_slice()[cur];
+            if k == K_PRIMARY && consteval.tk(x.t, tok) == terminals.T_INT_LIT && end == tok + 1 {
+                return self.lt_const_lit(x, tok, cty, true);
+            }
+            if (k == K_PRIMARY && consteval.tk(x.t, tok) == terminals.T_IDENT && end == tok + 1) || (k == node_kinds.KIND_POSTFIX && ks.len() == 1) {
+                let target_n = if k == K_PRIMARY then cur else self.base + ks[0] as usize;
+                let htok = x.tree.tok.as_slice()[target_n];
+                if consteval.kind(x.tree, target_n) == K_PRIMARY && consteval.tk(x.t, htok) == terminals.T_IDENT && x.tree.kids.row(target_n).len() == 0 {
+                    let last = consteval.path_end(x.t, htok);
+                    if last + 1 == end {
+                        let (ok, gk, gx, gy) = self.lt_const_path_use(x, sc, target_n, last, cty);
+                        if ok { return (gk, gx, gy); }
+                    }
+                }
+            }
+            if self.lt_has_local(x, cur) {
+                self.unsupported(lw.U_CONST_VALUE, "const");
+                return (types.GA_ERROR, 0, 0);
+            }
+            return self.lt_eval_const(x, sc, cur, cty);
+        }
+    }
+
+    fn lt_const_lit(&mut self, x: &lw.In, tok: u32, cty: u32, check_suf: bool) -> (u32, u32, u32) {
+        let txt = consteval.tok_text(x.t, x.set, x.cut, self.it, tok, false);
+        let (_, _, suf) = consteval.parse_int(txt);
+        let (vh, v) = consteval.parse_wide(txt);
+        if suf == 255 || suf == 100 || vh != 0 || !self.lt_fits_u64(cty, v) { return (types.GA_ERROR, 0, 0); }
+        if check_suf && suf != 0 && consteval.suffix_ty(&mut self.tab, suf) != cty { return (types.GA_ERROR, 0, 0); }
+        return (types.GA_VALUE, (v >> 32) as% u32, v as% u32);
+    }
+
+    fn lt_const_path_use(&mut self, x: &lw.In, sc: consteval.Scope, node: usize, last: u32, cty: u32) -> (bool, u32, u32, u32) {
+        let u = x.sg.cx.uses.at_end(self.it, (node - self.base) as% u32, x.t.start.as_slice()[last as usize]);
+        if u == NONE { return (false, types.GA_ERROR, 0, 0); }
+        if x.sg.cx.uses.tag.as_slice()[u as usize] == resolve.TAG_LOCAL {
+            let gp = self.base + x.sg.cx.uses.target.as_slice()[u as usize] as usize;
+            let (idx, gc, _) = consteval.generic_index(&x.sg.cx, x.tree, x.t, x.ds, self.it, gp, sc);
+            if gc {
+                let (gk, gx, gy) = self.lt_const_param(x, sc, idx, cty);
+                return (true, gk, gx, gy);
+            }
+            if consteval.kind(x.tree, gp) != K_GENERIC_PARAM { self.unsupported(lw.U_CONST_VALUE, "const"); }
+            return (true, types.GA_ERROR, 0, 0);
+        }
+        if x.sg.cx.uses.tag.as_slice()[u as usize] == resolve.TAG_DECL {
+            let d = x.sg.cx.uses.target.as_slice()[u as usize];
+            if x.ds.kind.as_slice()[d as usize] == decls.DK_CONST {
+                let (gk, gx, gy) = self.lt_const_decl(x, d, cty);
+                return (true, gk, gx, gy);
+            }
+        }
+        return (false, types.GA_ERROR, 0, 0);
+    }
+
+    fn lt_const_param(&self, x: &lw.In, sc: consteval.Scope, idx: u32, cty: u32) -> (u32, u32, u32) {
+        let r = sc.row(idx);
+        if r == NONE || cty == NONE { return (types.GA_PARAM, idx, 0); }
+        if !x.sg.cx.gens.is_const.as_slice()[r as usize] { return (types.GA_PARAM, idx, 0); }
+        let ct = x.sg.cx.gens.cty.as_slice()[r as usize];
+        if ct == cty || ct == ERR || cty == ERR { return (types.GA_PARAM, idx, 0); }
+        return (types.GA_ERROR, 0, 0);
+    }
+
+    fn lt_has_local(&self, x: &lw.In, g: usize) -> bool {
+        let lo = g - x.tree.size.as_slice()[g] as usize;
+        for row in lo..g + 1 {
+            let (ulo, uhi) = x.sg.cx.uses.range(self.it, (row - self.base) as% u32);
+            for ui in ulo..uhi {
+                if x.sg.cx.uses.tag.as_slice()[ui] == resolve.TAG_LOCAL { return true; }
+            }
+        }
+        return false;
+    }
+
+    fn lt_sync_ev(&mut self, x: &lw.In) {
+        let src = &x.sg.cx;
+        let ev = &mut self.s_core.ev;
+        if self.s_core.ev_ready && ev.parent.len() == src.parent.len() && ev.ty.len() == src.ty.len() && ev.uses.key.len() == src.uses.key.len() && ev.consts.pmag.len() == src.consts.pmag.len() { return; }
+        self.s_core.ev_ready = true;
+        ev.uses.key.clear();
+        ev.uses.key.extend_from_slice(src.uses.key.as_slice());
+        ev.uses.off.clear();
+        ev.uses.off.extend_from_slice(src.uses.off.as_slice());
+        ev.uses.tag.clear();
+        ev.uses.tag.extend_from_slice(src.uses.tag.as_slice());
+        ev.uses.target.clear();
+        ev.uses.target.extend_from_slice(src.uses.target.as_slice());
+        ev.uses.unres.clear();
+        ev.uses.unres.extend_from_slice(src.uses.unres.as_slice());
+        ev.uses.lost.clear();
+        ev.uses.lost.extend_from_slice(src.uses.lost.as_slice());
+        ev.parent.clear();
+        ev.parent.extend_from_slice(src.parent.as_slice());
+        ev.gens.lo.clear();
+        ev.gens.lo.extend_from_slice(src.gens.lo.as_slice());
+        ev.gens.name.clear();
+        ev.gens.name.extend_from_slice(src.gens.name.as_slice());
+        ev.gens.node.clear();
+        ev.gens.node.extend_from_slice(src.gens.node.as_slice());
+        ev.gens.is_const.clear();
+        ev.gens.is_const.extend_from_slice(src.gens.is_const.as_slice());
+        ev.gens.cty.clear();
+        ev.gens.cty.extend_from_slice(src.gens.cty.as_slice());
+        ev.gens.is_view.clear();
+        ev.gens.is_view.extend_from_slice(src.gens.is_view.as_slice());
+        ev.consts.state.clear();
+        ev.consts.state.extend_from_slice(src.consts.state.as_slice());
+        ev.consts.ty.clear();
+        ev.consts.ty.extend_from_slice(src.consts.ty.as_slice());
+        ev.consts.neg.clear();
+        ev.consts.neg.extend_from_slice(src.consts.neg.as_slice());
+        ev.consts.mag.clear();
+        ev.consts.mag.extend_from_slice(src.consts.mag.as_slice());
+        ev.consts.alo.clear();
+        ev.consts.alo.extend_from_slice(src.consts.alo.as_slice());
+        ev.consts.an.clear();
+        ev.consts.an.extend_from_slice(src.consts.an.as_slice());
+        ev.consts.arep.clear();
+        ev.consts.arep.extend_from_slice(src.consts.arep.as_slice());
+        ev.consts.pneg.clear();
+        ev.consts.pneg.extend_from_slice(src.consts.pneg.as_slice());
+        ev.consts.pmag.clear();
+        ev.consts.pmag.extend_from_slice(src.consts.pmag.as_slice());
+        ev.consts.at_lo = NONE;
+        ev.consts.at_n = 0;
+        ev.consts.at_rep = false;
+        ev.ty.clear();
+        ev.ty.extend_from_slice(src.ty.as_slice());
+        ev.ready.clear();
+        ev.ready.extend_from_slice(src.ready.as_slice());
+        ev.lay.row.clear();
+        ev.lay.row.extend_from_slice(src.lay.row.as_slice());
+        ev.lay.st.clear();
+        ev.lay.st.extend_from_slice(src.lay.st.as_slice());
+        ev.lay.size.clear();
+        ev.lay.size.extend_from_slice(src.lay.size.as_slice());
+        ev.lay.aln.clear();
+        ev.lay.aln.extend_from_slice(src.lay.aln.as_slice());
+        ev.lay.it.clear();
+        ev.lay.it.extend_from_slice(src.lay.it.as_slice());
+        ev.lay.sc.clear();
+        ev.lay.sc.extend_from_slice(src.lay.sc.as_slice());
+        ev.lay.met.clear();
+        ev.lay.met.extend_from_slice(src.lay.met.as_slice());
+        ev.leaf_memo.clear();
+        ev.leaf_memo.extend_from_slice(src.leaf_memo.as_slice());
+        ev.sf_lo.clear();
+        ev.sf_lo.extend_from_slice(src.sf_lo.as_slice());
+        ev.sf_n.clear();
+        ev.sf_n.extend_from_slice(src.sf_n.as_slice());
+        ev.sf_pool.clear();
+        ev.sf_pool.extend_from_slice(src.sf_pool.as_slice());
+        ev.fpos.clear();
+        ev.fpos.extend_from_slice(src.fpos.as_slice());
+    }
+
+    fn lt_restore_ev(&mut self, lay0: usize, pm0: usize) {
+        let ev = &mut self.s_core.ev;
+        if ev.lay.len() > lay0 {
+            ev.lay.row.truncate(lay0);
+            ev.lay.st.truncate(lay0);
+            ev.lay.size.truncate(lay0);
+            ev.lay.aln.truncate(lay0);
+            ev.lay.it.truncate(lay0);
+            ev.lay.sc.truncate(lay0);
+            ev.lay.met.truncate(lay0);
+        }
+        if ev.consts.pmag.len() > pm0 {
+            ev.consts.pneg.truncate(pm0);
+            ev.consts.pmag.truncate(pm0);
+        }
+        ev.consts.at_lo = NONE;
+        ev.consts.at_n = 0;
+        ev.consts.at_rep = false;
+    }
+
+    fn lt_eval_const(&mut self, x: &lw.In, sc: consteval.Scope, cur: usize, cty: u32) -> (u32, u32, u32) {
+        if self.it == NONE { return (types.GA_ERROR, 0, 0); }
+        self.lt_sync_ev(x);
+        self.s_core.ev.skip = consteval.CV_NONE;
+        self.s_core.ev.hits = 0;
+        self.s_core.ev.rep.truncate(0);
+        let lay0 = self.s_core.ev.lay.len();
+        let pm0 = self.s_core.ev.consts.pmag.len();
+        mem.swap(&mut self.tab, &mut self.s_core.ev.tab);
+        let (gk, gx, gy) = consteval.eval_u64(&mut self.s_core.ev, x.tree, x.t, x.nm, x.set, x.cut, x.ds, self.it, cur, cty, sc, false);
+        mem.swap(&mut self.tab, &mut self.s_core.ev.tab);
+        self.lt_restore_ev(lay0, pm0);
+        if gk == types.GA_VALUE {
+            let v = ((gx as u64) << 32) | (gy as u64);
+            if !self.lt_fits_u64(cty, v) { return (types.GA_ERROR, 0, 0); }
+            return (gk, gx, gy);
+        }
+        if gk == types.GA_PARAM { return (gk, gx, gy); }
+        if self.s_core.ev.skip == consteval.CV_UNSUP || self.s_core.ev.hits > 0 { self.unsupported(lw.U_CONST_VALUE, "const"); }
+        return (types.GA_ERROR, 0, 0);
+    }
+
+    fn lt_const_decl(&mut self, x: &lw.In, d: u32, cty: u32) -> (u32, u32, u32) {
+        let (st, ty, neg, mag) = consteval.const_value(&x.sg.cx, d);
+        let (alo, _, _) = consteval.const_leaves(&x.sg.cx, d);
+        if st == consteval.CV_NONE || st == consteval.CV_UNSUP || st == consteval.CV_LAYOUT {
+            self.unsupported(lw.U_CONST_VALUE, "const");
+            return (types.GA_ERROR, 0, 0);
+        }
+        if st != consteval.CV_OK || alo != NONE || neg || (ty != NONE && (self.tab.tag_of(ty) != types.TK_INT || (cty != NONE && cty != ERR && ty != cty))) || !self.lt_fits_u64(cty, mag) { return (types.GA_ERROR, 0, 0); }
+        return (types.GA_VALUE, (mag >> 32) as% u32, mag as% u32);
+    }
+
+    fn lt_fits_u64(&self, cty: u32, v: u64) -> bool {
+        let bits = self.tab.int_bits(cty);
+        let signed = self.tab.is_signed(cty);
+        let hi: u64 = if bits == 0 || bits == 64 then (if signed then 0x7fff_ffff_ffff_ffffu64 else 0xffff_ffff_ffff_ffffu64) else if signed then (1u64 << (bits - 1) as u64) - 1 else (1u64 << bits as u64) - 1;
+        return v <= hi;
     }
 }

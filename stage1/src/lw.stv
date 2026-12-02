@@ -1301,6 +1301,9 @@ impl Lower {
         if d != NONE {
             let it = x.ds.item.as_slice()[d as usize];
             self.it = it;
+            if (it as usize) < x.cut.tok_lo.len() {
+                self.cur_tok = x.cut.tok_lo.as_slice()[it as usize];
+            }
             self.base = x.tree.item_node.as_slice()[it as usize] as usize;
             self.g = self.base + x.ds.node.as_slice()[d as usize] as usize;
             self.lo = self.g - x.tree.size.as_slice()[self.g] as usize;

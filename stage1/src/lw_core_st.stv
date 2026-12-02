@@ -1,20 +1,104 @@
-// The private state of the core forms (`lw_core`, `lw_ops`, `lw_lit`): statements, operators, literals. Only those files
-// read or write it; whoever writes them owns this file and adds what they need here (a
-// field with its value in `new` and in `reset`), never to `lw.Lower`.
+// Private cross-phase state and frame op codes for `lw_core`, `lw_ops`, and `lw_lit`.
+import consteval;
+import ir.types;
 import std.vec;
 
+// Core frame ops in range 1..31 (1..3 are `lw.F_EXPR`, `lw.F_BLOCK`, `lw.F_STMT`).
+pub const FC_LET: u8 = 4;
+pub const FC_IF: u8 = 5;
+pub const FC_IF_EXPR: u8 = 6;
+pub const FC_WHILE: u8 = 7;
+pub const FC_LOOP: u8 = 8;
+pub const FC_RETURN: u8 = 9;
+pub const FC_EXPR_STMT: u8 = 10;
+
+// Operator frame ops (`lw_ops`).
+pub const FC_LOGIC: u8 = 11;
+pub const FC_COMPARE: u8 = 12;
+pub const FC_BINARY: u8 = 13;
+pub const FC_CAST: u8 = 14;
+pub const FC_UNARY: u8 = 15;
+pub const FC_DEREF: u8 = 16;
+pub const FC_ADDR: u8 = 17;
+pub const FC_RANGE: u8 = 18;
+
+// Literal/aggregate frame ops (`lw_lit`).
+pub const FC_TUPLE: u8 = 19;
+pub const FC_ARRAY: u8 = 20;
+pub const FC_REPEAT: u8 = 21;
+
+pub const FC_OPS_START: u8 = FC_LOGIC;
+pub const FC_LIT_START: u8 = FC_TUPLE;
+pub const FC_LIT_END: u8 = FC_REPEAT;
+
 pub struct St {
-    // the words of the open frames that do not fit a frame's own, a stack
+    // Word stack for open core frames whose state exceeds frame words.
     pub words: vec.Vec<u32>,
+    // Environment snapshots saved across branches (`if` / `if_expr`).
+    pub env_vals: vec.Vec<u64>,
+    pub env_st: vec.Vec<u8>,
+    // Cached const-evaluation context populated from `x.sg.cx` for non-generic type constants.
+    pub ev: consteval.Cx,
+    pub ev_ready: bool,
+}
+
+fn empty_ev() -> consteval.Cx {
+    let uses = consteval.Uses.{
+        key: vec.Vec::<u64>.new(),
+        off: vec.Vec::<u32>.new(),
+        tag: vec.Vec::<u8>.new(),
+        target: vec.Vec::<u32>.new(),
+        unres: vec.Vec::<u64>.new(),
+        lost: vec.Vec::<u64>.new(),
+    };
+    let gens = consteval.Gens.{
+        lo: vec.Vec::<u32>.new(),
+        name: vec.Vec::<u32>.new(),
+        node: vec.Vec::<u32>.new(),
+        is_const: vec.Vec::<bool>.new(),
+        cty: vec.Vec::<u32>.new(),
+        is_view: vec.Vec::<bool>.new(),
+    };
+    return consteval.Cx.{
+        tab: types.Table.new(),
+        uses: uses,
+        parent: vec.Vec::<u32>.new(),
+        gens: gens,
+        consts: consteval.Consts.new(0),
+        ty: vec.Vec::<u32>.new(),
+        ready: vec.Vec::<bool>.new(),
+        skip: consteval.CV_NONE,
+        lay: consteval.Lay.new(),
+        sc: consteval.no_scope(),
+        hits: 0,
+        wait: vec.Vec::<bool>.new(),
+        rep: consteval.Reports.new(),
+        dfr: consteval.no_defer(),
+        typing_only: false,
+        stop: consteval.NONE,
+        leaf_memo: vec.Vec::<u64>.new(),
+        sf_lo: vec.Vec::<u32>.new(),
+        sf_n: vec.Vec::<u32>.new(),
+        sf_pool: vec.Vec::<u32>.new(),
+        fpos: vec.Vec::<u32>.new(),
+    };
 }
 
 pub fn new() -> St {
-    return St.{ words: vec.Vec::<u32>.new() };
+    return St.{
+        words: vec.Vec::<u32>.new(),
+        env_vals: vec.Vec::<u64>.new(),
+        env_st: vec.Vec::<u8>.new(),
+        ev: empty_ev(),
+        ev_ready: false,
+    };
 }
 
 impl St {
     // Back to empty, for the next job.
     pub fn reset(&mut self) {
         self.words.clear();
+        self.env_vals.clear();
+        self.env_st.clear();
     }
 }

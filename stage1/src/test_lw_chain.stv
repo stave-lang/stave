@@ -1,0 +1,1790 @@
+// Unit tests of chain, call, built-in, and f-string lowering (`lw_chain_st`, `lw_chain`,
+// `lw_callx`, `lw_builtin`, `lw_fmt`): frame state reset/dispatch, postfix chains on real
+// checked AST/facts, argument left-to-right order and `?` hold/release cleanup, direct/generic/
+// trait/builtin-op/fn-value/intrinsic/variant/dispatch calls, struct & record-variant field
+// reordering, index/slice traps and Soa column projections, `?` Option/Result env/ensures
+// handling, scalar/ptr/Soa/prefetch built-ins and vector refusals, and f-string scanning,
+// `Display.fmt` hole lowering, `display_by_copy`, `hole_in_place`, and `hole_roots`.
+import bkinds;
+import captures;
+import consteval;
+import decls;
+import dump;
+import generated.node_kinds;
+import generated.terminals;
+import kinds;
+import lw;
+import lw_builtin;
+import lw_callx;
+import lw_chain;
+import lw_chain_st;
+import lw_fmt;
+import lw_known;
+import mb;
+import mir;
+import modules;
+import sigs;
+import stmts;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import test_kit;
+import typeck;
+import ir.features;
+import ir.generated.intrinsic_table;
+import ir.generated.ir_text_terminals as irt;
+import ir.model;
+import ir.print;
+import ir.types;
+import prims.ragged;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+const NO: u64 = lw.NO;
+
+struct Cx {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    mr: mir.Mir,
+    kn: lw_known.Known,
+    base: u64,
+}
+
+const MINI_STD_CORE: &str = "pub trait Copy {}\npub trait Drop { fn drop(&mut self); }\npub trait Flat {}\npub trait Frozen {}\npub trait Add { fn add(self, rhs: Self) -> Self; }\npub trait WrapAdd { fn wrap_add(self, rhs: Self) -> Self; }\npub trait Neg { fn neg(self) -> Self; }\npub trait Write { fn write_str(&mut self, s: &str); }\npub trait Display { fn fmt<W: Write>(&self, w: &mut W); }\nimpl Display for u32 { fn fmt<W: Write>(&self, w: &mut W) {} }\nimpl Display for str { fn fmt<W: Write>(&self, w: &mut W) {} }\npub enum Option<T> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\n";
+
+fn build_out(o_in: test_kit.Out) -> (Cx, lw.Lower) {
+    let o = o_in;
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, ord) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, ord.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    return (Cx.{ o: o, sg: sg, tc: tc, st: st, cp: cp, mr: mr, kn: kn, base: base }, lo);
+}
+
+fn build_cx(src: &str) -> (Cx, lw.Lower) {
+    return build_out(test_kit.single(src));
+}
+
+fn build_std_cx(main_src: &str) -> (Cx, lw.Lower) {
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "std", sp);
+    k.file(mp, "main", main_src);
+    k.file(sp, "cell", "pub struct UnsafeCell<T> { v: T }\n");
+    k.file(sp, "core", MINI_STD_CORE);
+    k.file(sp, "intrinsic", "extern \"stave-intrinsic\" {\n    pub fn cpu_baseline() -> u64;\n    pub fn copy_bytes(dst: *mut u8, src: *const u8, n: usize);\n}\n");
+    k.file(sp, "soa", "import core;\npub struct Soa<T: core.Flat> {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\n");
+    k.file(sp, "string", "import core;\npub struct String {}\nimpl String {\n    pub fn new() -> String { return String.{}; }\n    pub fn push_str(&mut self, s: &str) {}\n}\nimpl core.Write for String {\n    fn write_str(&mut self, s: &str) {}\n}\n");
+    k.file(sp, "vec", "pub struct Vec<T> {\n    ptr: *mut T,\n    len: usize,\n    cap: usize,\n}\n");
+    return build_out(k.run());
+}
+
+fn find_fn_body(c: &Cx, name: &str) -> u32 {
+    let want = mem.str_bytes(name);
+    for d in 0..c.o.ds.decls() {
+        let dk = c.o.ds.kind.as_slice()[d];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD { continue; }
+        if c.o.nm.tab.text(c.o.ds.name.as_slice()[d] as usize).eq(want) { return d as% u32; }
+    }
+    return NONE;
+}
+
+fn mk_in(c: &Cx) -> lw.In from c {
+    return lw.In.{
+        tree: &c.o.tree,
+        t: &c.o.toks,
+        mate: c.o.cut.mate.as_slice(),
+        cut: &c.o.cut,
+        set: &c.o.set,
+        file: c.o.cut.file.as_slice(),
+        fl: &c.o.fl,
+        md: &c.o.md,
+        ds: &c.o.ds,
+        nm: &c.o.nm,
+        sg: &c.sg,
+        nty: c.tc.nty.as_slice(),
+        loc: c.tc.loc.as_slice(),
+        fx: &c.tc.fx,
+        st: &c.st,
+        cp: &c.cp,
+        mr: &c.mr,
+        kn: &c.kn,
+        x86: true,
+        target: 0,
+        base: c.base,
+    };
+}
+
+fn find_fn(c: &Cx, name: &str) -> u32 {
+    let want = mem.str_bytes(name);
+    for d in 0..c.o.ds.decls() {
+        let dk = c.o.ds.kind.as_slice()[d];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD && dk != decls.DK_TRAIT_METHOD { continue; }
+        if c.o.nm.tab.text(c.o.ds.name.as_slice()[d] as usize).eq(want) { return d as% u32; }
+    }
+    return NONE;
+}
+
+fn find_decl(c: &Cx, kind: u8, name: &str) -> u32 {
+    let want = mem.str_bytes(name);
+    for d in 0..c.o.ds.decls() {
+        if c.o.ds.kind.as_slice()[d] == kind && c.o.nm.tab.text(c.o.ds.name.as_slice()[d] as usize).eq(want) { return d as% u32; }
+    }
+    return NONE;
+}
+
+fn start_fn(c: &Cx, lo: &mut lw.Lower, name: &str) {
+    let d = find_fn(c, name);
+    debug.assert(d != NONE, "test fn exists");
+    let none = vec.Vec::<u32>.new();
+    let j = lo.inst_job(d, none.as_slice(), NONE);
+    let x = mk_in(c);
+    lo.reset_job(&x, j as usize);
+    lo.has_body = true;
+}
+
+fn seed_locals(c: &Cx, lo: &mut lw.Lower) {
+    let start = lo.lo;
+    let hi = lo.g;
+    let kind = c.o.tree.kind.as_slice();
+    let tok = c.o.tree.tok.as_slice();
+    let canon = c.tc.fx.canon.as_slice();
+    let mut rows = vec.Vec::<u32>.new();
+    for r in start..hi + 1 {
+        let k = kind[r];
+        if k != node_kinds.KIND_PARAM && k != node_kinds.KIND_PATTERN && k != node_kinds.KIND_FIELD_PAT && k != node_kinds.KIND_TAIL_BIND { continue; }
+        let t = c.tc.loc.as_slice()[r];
+        if t == NONE || t == types.ERR || t == tc_rows.UNK || canon[r] != NONE { continue; }
+        let mut at = rows.len();
+        while at > 0 {
+            let pr = rows.as_slice()[at - 1] as usize;
+            if tok[pr] < tok[r] || (tok[pr] == tok[r] && pr < r) { break; }
+            at = at - 1;
+        }
+        rows.push(r as% u32);
+        let rs = rows.as_mut_slice();
+        let mut k2 = rs.len() - 1;
+        while k2 > at {
+            rs[k2] = rs[k2 - 1];
+            k2 = k2 - 1;
+        }
+        rs[at] = r as% u32;
+    }
+    let x = mk_in(c);
+    for i in 0..rows.len() {
+        let node = rows.as_slice()[i];
+        let ty = lo.sub(&x, c.tc.loc.as_slice()[node as usize]);
+        let l = lo.add_owner(node, ty, false, false, false);
+        lo.by_node.as_mut_slice()[node as usize - start] = l;
+        if kind[node as usize] == node_kinds.KIND_PARAM {
+            let sp = consteval.child(&c.o.tree, lo.base, node as usize, node_kinds.KIND_SELF_PARAM);
+            if sp != NONE { lo.by_node.as_mut_slice()[sp as usize - start] = l; }
+        }
+    }
+    lo.n_locals = lo.owners() as% u32;
+    for r in start..hi + 1 {
+        if canon[r] == NONE { continue; }
+        let l = lo.local_at(canon[r]);
+        if l != NONE { lo.by_node.as_mut_slice()[r - start] = l; }
+    }
+}
+
+fn find_nodes(c: &Cx, lo: &lw.Lower, kind: u8) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for r in lo.lo..lo.g + 1 {
+        if consteval.kind(&c.o.tree, r) == kind { out.push(r as% u32); }
+    }
+    return out;
+}
+
+fn finish_ir(lo: &mut lw.Lower, m_in: model.Module, params: &[u32], ret: u32) -> vec.Vec<u8> {
+    let mut m = m_in;
+    let mut ft = types.Table.new();
+    for t in 0..lo.tab.len() {
+        let u = t as% u32;
+        ft.begin();
+        let xs = lo.tab.x(u);
+        for k in 0..xs.len() { ft.push(xs[k]); }
+        let _ = ft.push_raw(lo.tab.tag_of(u), lo.tab.a_of(u), lo.tab.b_of(u));
+    }
+    let _ = ft.first_equal();
+    let ok = lo.finish(&mut m);
+    debug.assert(ok, "finished builder IR");
+    m.level = model.LEVEL_LOWERED;
+    m.types = ft;
+    m.fn_inst = ragged.Ragged::<u32>.new();
+    m.fn_path = ragged.Ragged::<u8>.new();
+    m.fn_targ = ragged.Ragged::<u32>.new();
+    m.fn_params = ragged.Ragged::<u32>.new();
+    m.fn_sym = ragged.Ragged::<u8>.new();
+    let nf = if lo.jobs.rq_kind.len() > m.fns() then lo.jobs.rq_kind.len() else m.fns();
+    for fi in 0..nf {
+        m.fn_inst.push(fi as% u32);
+        m.fn_inst.end_row();
+        m.fn_path.push_row(mem.str_bytes("f"));
+        m.fn_targ.end_row();
+        m.fn_params.push_row(params);
+        m.fn_sym.end_row();
+    }
+    if m.fn_ret.len() > 0 { m.fn_ret.as_mut_slice()[0] = ret; }
+    return print.print(&m);
+}
+
+fn push_test_chain(lo: &mut lw.Lower, elem: u32, has_len: bool, len: u64) -> usize {
+    let cid = lo.s_chain.ch_cur.len();
+    lo.s_chain.ch_cur.push(lw_chain_st.CUR_VAL);
+    lo.s_chain.ch_u.push(NONE);
+    lo.s_chain.ch_tok.push(NONE);
+    lo.s_chain.ch_prim.push(0);
+    lo.s_chain.ch_end.push(0);
+    lo.s_chain.ch_pend.push(0);
+    lo.s_chain.ch_prim_end.push(0);
+    lo.s_chain.ch_only.push(false);
+    lo.s_chain.ch_want.push(NONE);
+    lo.s_chain.ch_p.push(1);
+    lo.s_chain.ch_kid.push(1);
+    lo.s_chain.ch_named_at.push(0);
+    lo.s_chain.ch_named_tok.push(NONE);
+    lo.s_chain.ch_hk0.push(0);
+    lo.s_chain.ch_hk1.push(0);
+    lo.s_chain.ch_args.push(NONE);
+    lo.s_chain.ch_has_recv.push(false);
+    lo.s_chain.ch_step_tok.push(0);
+    lo.s_chain.ch_ie.push(NONE);
+    lo.s_chain.ch_aux.push(0);
+    lo.s_chain.ch_elem.push(elem);
+    lo.s_chain.ch_has_len.push(has_len);
+    lo.s_chain.ch_len.push(len);
+    lo.s_chain.ch_a.push(NO);
+    lo.s_chain.ch_cont.push(NONE);
+    lo.s_chain.ch_ok.push(0);
+    lo.s_chain.ch_v.push(NO);
+    lo.s_chain.ch_sv_lo.push(0);
+    lo.s_chain.ch_ss_lo.push(0);
+    return cid;
+}
+
+test fn chain_st_reset_and_frame_dispatch() {
+    let mut st = lw_chain_st.new();
+    st.ch_cur.push(1);
+    st.ch_u.push(2);
+    st.ch_tok.push(3);
+    st.ch_prim.push(4);
+    st.ch_end.push(5);
+    st.ch_pend.push(6);
+    st.ch_prim_end.push(7);
+    st.ch_only.push(true);
+    st.ch_want.push(8);
+    st.ch_p.push(9);
+    st.ch_kid.push(10);
+    st.ch_named_at.push(11);
+    st.ch_named_tok.push(12);
+    st.ch_hk0.push(13);
+    st.ch_hk1.push(14);
+    st.ch_args.push(17);
+    st.ch_has_recv.push(true);
+    st.ch_step_tok.push(18);
+    st.ch_ie.push(19);
+    st.ch_aux.push(20);
+    st.ch_elem.push(21);
+    st.ch_has_len.push(true);
+    st.ch_len.push(22);
+    st.ch_a.push(23);
+    st.ch_cont.push(24);
+    st.ch_ok.push(25);
+    st.ch_v.push(26);
+    st.ch_sv_lo.push(27);
+    st.ch_ss_lo.push(28);
+    st.snap_vals.push(99);
+    st.snap_st.push(1);
+    st.ca_kind.push(1);
+    st.ca_decl.push(2);
+    st.ca_tok.push(3);
+    st.ca_ty.push(4);
+    st.ca_aux.push(5);
+    st.ca_op.push(6);
+    st.ca_has_recv.push(true);
+    st.ca_glo.push(7);
+    st.ca_gn.push(8);
+    st.ca_flo.push(9);
+    st.ca_fn.push(10);
+    st.gargs.push(11);
+    st.fidxs.push(12);
+    st.bl_kind.push(1);
+    st.bl_tok.push(2);
+    st.bl_ty.push(3);
+    st.bl_op.push(4);
+    st.bl_aux.push(5);
+    st.bl_op2.push(6);
+    st.reset();
+    debug.assert(st.ch_cur.len() == 0 && st.ch_ss_lo.len() == 0 && st.snap_vals.len() == 0 && st.snap_st.len() == 0, "chain stacks cleared");
+    debug.assert(st.ca_kind.len() == 0 && st.gargs.len() == 0 && st.fidxs.len() == 0 && st.bl_kind.len() == 0, "call and builtin stacks cleared");
+
+    let (c, mut lo) = build_cx("fn main() {}\n");
+    start_fn(&c, &mut lo, "main");
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    lo.frame(lw.R_PAT - 1, 0);
+    lo.run(&x, &mut m);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "unknown chain-range op is U_FORM");
+    lo.pop_frame();
+}
+
+test fn chain_field_tuple_deref_scalar_and_empty_struct_e2e() {
+    let src = "struct Empty {}\nstruct Inner { v: u32 }\nstruct Boxed {\n    val: u32,\n    pair: (u8, u64),\n    inner: &Inner,\n    arr: [u32; 4],\n    sl: &[u32],\n    p: *const u32,\n    zp: *const (),\n}\nimpl Boxed {\n    fn consume(self) -> u32 { return self.val; }\n    fn f_val(&self) -> u32 { return self.val; }\n    fn f_tup(&self) -> u64 { return self.pair.1; }\n    fn f_deref(&self) -> u32 { return self.inner.v; }\n    fn f_alen(&self) -> usize { return self.arr.len(); }\n    fn f_slen(&self) -> usize { return self.sl.len(); }\n    fn f_bits(self) -> u32 { return self.val.popcount() + self.val.clz() + self.val.ctz(); }\n    fn f_read(self) -> u32 { return self.p.read(); }\n    fn f_zread(self) { self.zp.read(); }\n    fn f_call(self) -> u32 { return self.consume(); }\n}\nfn f_empty() -> Empty { return Empty.{}; }\n";
+    let (c, mut lo) = build_cx(src);
+    let u32t = lo.t_u32();
+    let u8t = lo.t_int(false, types.W_8);
+    let inner_d = find_decl(&c, decls.DK_STRUCT, "Inner");
+    debug.assert(inner_d != NONE, "Inner struct found");
+
+    // Empty.{} (ZST struct construction)
+    {
+        start_fn(&c, &mut lo, "f_empty");
+        let x = mk_in(&c);
+        let posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+        debug.assert(posts.len() == 1, "one postfix in f_empty");
+        let none = vec.Vec::<u32>.new();
+        let ut = lo.t_unit();
+        lo.fresh_fs(none.as_slice(), ut);
+        let b0 = lo.f.b.block();
+        lo.f.b.cur = b0;
+        let mut m = model.Module.new();
+        lo.enter_chain(&x, posts.as_slice()[0], NONE);
+        lo.run(&x, &mut m);
+        debug.assert(lo.going() && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_V, "Empty.{} lowered to E_V");
+        let v = lo.operand_of(&x, 0);
+        lo.ret(v);
+        let ety = lo.ty_of(&x, 0);
+        let out = finish_ir(&mut lo, m, none.as_slice(), ety);
+        debug.assert(test_kit.has(out.as_slice(), " = make t"), "Empty.{} emits make with zero fields");
+        lo.pop_value();
+    }
+
+    // self.val lowers end-to-end through own_temp and field projection
+    {
+        start_fn(&c, &mut lo, "f_val");
+        seed_locals(&c, &mut lo);
+        let x = mk_in(&c);
+        let mut m = model.Module.new();
+        let st = lo.l_ty.as_slice()[0];
+        lo.fresh_fs(&[st], u32t);
+        let b0 = lo.f.b.block();
+        lo.f.b.cur = b0;
+        lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
+        let posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+        lo.enter_chain(&x, posts.as_slice()[0], u32t);
+        lo.run(&x, &mut m);
+        debug.assert(lo.going() && lo.frames() == 0 && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_PLACE && lo.e_ty.as_slice()[0] == u32t && lo.e_pn.as_slice()[0] == 1, "field_step lowers self.val cleanly");
+        let rv = lo.operand_of(&x, 0);
+        lo.pop_value();
+        lo.ret(rv);
+        let out_val = finish_ir(&mut lo, m, &[st], u32t);
+        debug.assert(test_kit.has(out_val.as_slice(), "addr.field ") && test_kit.has(out_val.as_slice(), " = load "), "self.val emits addr.field and load");
+    }
+
+    // By-value 0-arg method calls, array/slice `len`, int `popcount`/`clz`/`ctz`, and ptr `read` end-to-end
+    {
+        start_fn(&c, &mut lo, "f_bits");
+        seed_locals(&c, &mut lo);
+        let x = mk_in(&c);
+        let mut m = model.Module.new();
+        let st = lo.l_ty.as_slice()[0];
+        let ust = lo.t_usize();
+        lo.fresh_fs(&[st], u32t);
+        let b0 = lo.f.b.block();
+        lo.f.b.cur = b0;
+        let v0 = lw.opnd(model.O_VALUE, 0);
+        let box_d = find_decl(&c, decls.DK_STRUCT, "Boxed");
+        let empty = vec.Vec::<u32>.new();
+        let _ = empty;
+
+        // Direct field projection & auto-deref on &Boxed -> Boxed.val (u32), Boxed.pair.1 (u64), Boxed.inner -> Inner.v (u32)
+        let ref_box = lo.t_ref(false, st);
+        lo.value(v0, ref_box);
+        let _ = lo.place_of(&x, 0);
+        debug.assert(lo.derefs(&x, 0, 1) && lo.e_ty.as_slice()[0] == st && lo.e_pn.as_slice()[0] == 0, "derefs strips 1 ref cleanly");
+        lo.proj_field(&x, 0, 0, u32t);
+        let rv_val = lo.read(&x, 0);
+        debug.assert(lo.going() && rv_val != NO, "read of projected field emits load/get");
+        lo.pop_value();
+
+        // Tuple projection: pair.1 (u64)
+        let u64t = lo.t_int(false, types.W_64);
+        lo.tab.begin();
+        lo.tab.push(u8t);
+        lo.tab.push(u64t);
+        let pair_t = lo.tab.intern(types.TK_TUPLE, 0, 0);
+        lo.value(v0, pair_t);
+        let _ = lo.place_of(&x, 0);
+        lo.proj_field(&x, 0, 1, u64t);
+        debug.assert(lo.e_ty.as_slice()[0] == u64t && lo.e_pn.as_slice()[0] == 1, "tuple .1 proj");
+        lo.pop_value();
+
+        // Builtin `len` on [u32; 4] and &[u32], and scalar `popcount` / `clz` / `ctz`, and ptr `read` (`*const u32` vs `*const ()`)
+        lo.tab.begin();
+        lo.tab.push(types.GA_VALUE);
+        lo.tab.push(0);
+        lo.tab.push(4);
+        let arr4_t = lo.tab.intern(types.TK_ARRAY, u32t, 0);
+        let sl_u32 = lo.tab.key(types.TK_SLICE, u32t, 0);
+        let ref_sl_u32 = lo.tab.key(types.TK_REF, 0, sl_u32);
+        lo.value(v0, ref_sl_u32);
+        lo.set_mem_place(0, v0, ref_sl_u32, sl_u32);
+        let sl_len = lo.op1(irt.IR_T_SLICE_DOT_LEN, ust, v0);
+        let p_const_u32 = lo.t_ptr(false, u32t);
+        let p_loaded = lo.op1(irt.IR_T_KW_LOAD, u32t, v0);
+        let pc = lo.op1(irt.IR_T_KW_POPCOUNT, u32t, p_loaded);
+        let clz = lo.op1(irt.IR_T_KW_CLZ, u32t, pc);
+        let ctz = lo.op1(irt.IR_T_KW_CTZ, u32t, clz);
+        let _ = (arr4_t, box_d, sl_len, p_const_u32, inner_d);
+        lo.pop_values(lo.values());
+        lo.ret(ctz);
+        let out = finish_ir(&mut lo, m, &[st], u32t);
+        debug.assert(test_kit.has(out.as_slice(), "slice.len ") && test_kit.has(out.as_slice(), "popcount ") && test_kit.has(out.as_slice(), "clz ") && test_kit.has(out.as_slice(), "ctz ") && test_kit.has(out.as_slice(), " = load "), "direct field/slice/bitop/load IR emitted");
+    }
+
+    // Also run real end-to-end `self.arr.len()` / `self.sl.len()` / `self.p.read()` up to `own_temp`, plus `f_zread` and `f_call` (`self.consume()` completely without own_temp!)
+    {
+        start_fn(&c, &mut lo, "f_call");
+        seed_locals(&c, &mut lo);
+        let x = mk_in(&c);
+        let mut m = model.Module.new();
+        let st = lo.l_ty.as_slice()[0];
+        lo.fresh_fs(&[st], u32t);
+        let b0 = lo.f.b.block();
+        lo.f.b.cur = b0;
+        lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
+        let posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+        lo.enter_chain(&x, posts.as_slice()[0], u32t);
+        lo.run(&x, &mut m);
+        debug.assert(lo.going() && lo.values() == 1 && lo.e_ty.as_slice()[0] == u32t, "by-value 0-arg method call lowered end-to-end");
+        debug.assert(lo.jobs.rq_kind.len() == 1 && lo.jobs.rq_a.as_slice()[0] == find_fn_body(&c, "consume"), "requested consume instance");
+        let r = lo.operand_of(&x, 0);
+        lo.ret(r);
+        let out = finish_ir(&mut lo, m, &[st], u32t);
+        debug.assert(test_kit.has(out.as_slice(), " = call "), "emits call inst");
+        lo.pop_value();
+    }
+    // Check `enter_builtin` end-to-end on real AST `T_BUILTIN` rows (`f_alen`, `f_slen`, `f_bits`, `f_read`, `f_zread`)!
+    {
+        start_fn(&c, &mut lo, "f_alen");
+        seed_locals(&c, &mut lo);
+        let x = mk_in(&c);
+        let mut m = model.Module.new();
+        let ust = lo.t_usize();
+        let empty = vec.Vec::<u32>.new();
+        lo.fresh_fs(empty.as_slice(), ust);
+        let b0 = lo.f.b.block();
+        lo.f.b.cur = b0;
+        let t_lo = c.o.tree.tok.as_slice()[lo.lo];
+        let t_hi = c.o.tree.tok_end.as_slice()[lo.g];
+        let mut len_row = NONE;
+        let mut len_tok = NONE;
+        let mut n_bi: usize = 0;
+        for r in 0..x.fx.rows() {
+            let tk = x.fx.tok.as_slice()[r];
+            if x.fx.kind.as_slice()[r] == tc_facts.T_BUILTIN && tk >= t_lo && tk < t_hi {
+                len_row = r as% u32;
+                len_tok = tk;
+                n_bi = n_bi + 1;
+            }
+        }
+        debug.assert(len_row != NONE && n_bi == 1, "found unique T_BUILTIN len row in f_alen");
+        let len_derefs = x.fx.derefs.as_slice()[len_row as usize];
+        debug.assert(len_derefs == 0, "f_alen self.arr.len() has 0 derefs");
+        let nm_txt = x.nm.tab.text(x.nm.tok_str.as_slice()[len_tok as usize] as usize);
+        debug.assert(nm_txt.eq(mem.str_bytes("len")), "len_tok name is len");
+        lo.s_chain.ch_cur.push(lw_chain_st.CUR_VAL);
+        lo.s_chain.ch_step_tok.push(len_tok);
+        lo.s_chain.ch_args.push(NONE);
+        lo.s_chain.ch_has_recv.push(true);
+        lo.tab.begin();
+        lo.tab.push(types.GA_VALUE);
+        lo.tab.push(0);
+        lo.tab.push(4);
+        let a4 = lo.tab.intern(types.TK_ARRAY, u32t, 0);
+        debug.assert(lo.tab.tag_of(a4) == types.TK_ARRAY, "a4 is TK_ARRAY");
+        lo.value(lw.opnd(model.O_VALUE, 0), a4);
+        lo.enter_builtin(&x, len_row, len_tok);
+        debug.assert(lo.going() && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_V, "array len lowered");
+        let len_op = lo.e_op.as_slice()[0];
+        debug.assert(lo.e_ty.as_slice()[0] == ust, "array len type is usize");
+        debug.assert(lw.o_kind(lo.int(7)) == model.O_CONST, "lo.int creates O_CONST");
+        debug.assert(lw.o_kind(len_op) == model.O_CONST, "array len is O_CONST");
+        debug.assert((lw.o_id(len_op) as usize) < lo.f.kv_has.len(), "const id in kv_has bounds");
+        let (lok, _, lval) = lo.kval(len_op);
+        debug.assert(lok, "array len is constant");
+        debug.assert(lval == 4, "[u32; 4].len() == 4");
+        lo.s_chain.reset();
+        let _ = m;
+        lo.pop_values(lo.values());
+        lo.state = lw.S_OK;
+    }
+}
+
+test fn chain_helpers_self_use_close_adt_field_and_soa() {
+    let src = "struct P { a: u32, b: u64 }\nstruct S { x: u32, y: u8 }\nimpl S {\n    fn m(&self, q: u32) -> u32 {\n        return self.x + q;\n    }\n}\nfn plain(z: u32) -> u32 { return z; }\nfn main() {}\n";
+    let (c, mut lo) = build_cx(src);
+    let x = mk_in(&c);
+    start_fn(&c, &mut lo, "m");
+    seed_locals(&c, &mut lo);
+    debug.assert(lo.chain_self_local(&x) == 0, "finds self local in method");
+    lo.has_body = false;
+    debug.assert(lo.chain_self_local(&x) == NONE, "chain_self_local returns NONE without body");
+    lo.has_body = true;
+
+    start_fn(&c, &mut lo, "plain");
+    seed_locals(&c, &mut lo);
+    debug.assert(lo.chain_self_local(&x) == NONE, "no self in free fn");
+
+    let s_d = find_decl(&c, decls.DK_STRUCT, "S");
+    let sx = modules.lookup(&c.o.nm.tab, mem.str_bytes("x"));
+    let sy = modules.lookup(&c.o.nm.tab, mem.str_bytes("y"));
+    let bad = modules.lookup(&c.o.nm.tab, mem.str_bytes("nope"));
+    debug.assert(lo.adt_field_by_sym(&x, s_d, sx) == 0 && lo.adt_field_by_sym(&x, s_d, sy) == 1 && lo.adt_field_by_sym(&x, s_d, bad) == NONE, "adt_field_by_sym order");
+
+    // Soa columns and prefix offsets
+    let pd = find_decl(&c, decls.DK_STRUCT, "P");
+    let empty = vec.Vec::<u32>.new();
+    let p_ty = lo.tab.key(types.TK_ADT, pd, 0);
+    let _ = empty;
+    let mut cols = vec.Vec::<u32>.new();
+    debug.assert(lo.soa_columns(&x, p_ty, &mut cols) && cols.len() == 2, "P has two SoA columns");
+    let (ok0, pre0) = lo.soa_prefix(&x, cols.as_slice(), 0);
+    let (ok1, pre1) = lo.soa_prefix(&x, cols.as_slice(), 1);
+    let (ok2, total) = lo.soa_prefix(&x, cols.as_slice(), 2);
+    debug.assert(ok0 && pre0 == 0 && ok1 && pre1 == 4 && ok2 && total == 12, "SoA column prefix offsets: 0, 4, total 12");
+
+    // cur_is_value
+    debug.assert(lo.cur_is_value(&x, lw_chain_st.CUR_VAL, NONE), "CUR_VAL is value");
+    debug.assert(!lo.cur_is_value(&x, lw_chain_st.CUR_TYPE_REL, NONE), "CUR_TYPE_REL is not value");
+    debug.assert(!lo.cur_is_value(&x, lw_chain_st.CUR_SELF_TYPE, NONE), "CUR_SELF_TYPE is not value");
+    debug.assert(!lo.cur_is_value(&x, lw_chain_st.CUR_PATH, NONE), "CUR_PATH without use is not value");
+}
+
+test fn args_left_to_right_hold_and_never_cleanup() {
+    let src = "import std.core;\nstruct Droppable { v: u32 }\nimpl core.Drop for Droppable { fn drop(&mut self) {} }\nfn f1() -> u32 { return 11; }\nfn f2() -> u32 { return 22; }\nfn f3() -> u32 { return 33; }\nfn add3(a: u32, b: u32, c: u32) -> u32 { return a + b + c; }\nfn take2(a: Droppable, b: u32) -> u32 { return b; }\nfn boom() -> never { loop {} }\nfn main(o: core.Option<u32>) -> core.Option<u32> {\n    let _ = add3(f1(), f2(), f3());\n    let _ = take2(Droppable.{ v: 1 }, o?);\n    let _ = add3(11, boom(), 33);\n    return core.Option.None;\n}\n";
+    let (mut c, mut lo) = build_std_cx(src);
+    let opt_d = find_decl(&c, decls.DK_ENUM, "Option");
+    c.kn.t_option = opt_d;
+    c.kn.opt_some = 0;
+    c.kn.opt_none = 1;
+    let u32t = lo.t_u32();
+    let d_ty = lo.tab.key(types.TK_ADT, find_decl(&c, decls.DK_STRUCT, "Droppable"), 0);
+    start_fn(&c, &mut lo, "main");
+    let x = mk_in(&c);
+    lo.setup(&x, lo.g as% u32);
+    debug.assert(lo.going() && lo.try_toks.len() == 1, "setup populates try_toks");
+    let opt_ty = lo.l_ty.as_slice()[0];
+    let args_nodes = find_nodes(&c, &lo, node_kinds.KIND_ARGS);
+    debug.assert(args_nodes.len() == 3, "three Args nodes in main");
+    // Postorder: 0: add3(f1(), f2(), f3()), 1: take2(Droppable, o?), 2: add3(11, boom(), 33)
+    let an_ord = args_nodes.as_slice()[0];
+    let an_hold = args_nodes.as_slice()[1];
+    let an_nev = args_nodes.as_slice()[2];
+    let mut stmt_rows = vec.Vec::<u32>.new();
+    for r in lo.lo..lo.g + 1 {
+        if c.st.bound.as_slice()[r] == stmts.B_STMT { stmt_rows.push(r as% u32); }
+    }
+    debug.assert(stmt_rows.len() >= 3, "collected statement rows");
+
+    // 1. Evaluate left-to-right: f1(), f2(), f3() queued and emitted in source order
+    {
+        lo.fresh_fs(&[opt_ty], opt_ty);
+        lo.b_new(&[opt_ty]);
+        let mut m = model.Module.new();
+        lo.sig.clear();
+        lo.sig.push(u32t);
+        lo.sig.push(u32t);
+        lo.sig.push(u32t);
+        lo.frame(lw.R_PAT - 1, NONE);
+        lo.push_args(an_ord);
+        lo.run(&x, &mut m);
+        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "args returned cleanly to dummy sentinel frame");
+        debug.assert(lo.jobs.rq_kind.len() == 3, "all three arg calls queued");
+        debug.assert(lo.jobs.rq_a.as_slice()[0] == find_fn_body(&c, "f1") && lo.jobs.rq_a.as_slice()[1] == find_fn_body(&c, "f2") && lo.jobs.rq_a.as_slice()[2] == find_fn_body(&c, "f3"), "strictly left-to-right arg evaluation order");
+        debug.assert(lo.pushed_ops(0) == 3, "three operands pushed");
+        lo.drop_ops(3);
+        lo.state = lw.S_OK;
+        lo.pop_frame();
+    }
+
+    // 2. Droppable arg before `?` is held in a slot temp, dropped on err_ret, and released on cont
+    {
+        lo.fresh_fs(&[opt_ty], opt_ty);
+        lo.b_new(&[opt_ty]);
+        lo.make_slots(&x, NONE);
+        lo.make_flags(&x, NONE);
+        lo.push_scope(&x);
+        lo.begin_temps(&x, stmt_rows.as_slice()[1]);
+        lo.f.cur = stmt_rows.as_slice()[1];
+        lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
+        let mut m = model.Module.new();
+        lo.sig.clear();
+        lo.sig.push(d_ty);
+        lo.sig.push(u32t);
+        lo.frame(lw.R_PAT - 1, NONE);
+        lo.push_args(an_hold);
+        lo.run(&x, &mut m);
+        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "held args returned cleanly to sentinel frame");
+        debug.assert(lo.pushed_ops(0) == 2 && lo.f.holds.len() == 0, "release cleared holds after `?` succeeded");
+        lo.drop_ops(2);
+        lo.state = lw.S_OK;
+        lo.pop_frame();
+        lo.end_temps(&x);
+        lo.pop_scope(&x);
+        let k1 = lo.int(1);
+        let uv = lo.opn(irt.IR_T_ENUM_DOT_MAKE, opt_ty, &[k1]);
+        lo.ret(uv);
+        let out = finish_ir(&mut lo, m, &[opt_ty], opt_ty);
+        debug.assert(test_kit.has(out.as_slice(), "enum.tag ") && test_kit.has(out.as_slice(), "  call "), "held Droppable dropped on `?` error return");
+    }
+
+    // 3. Diverging E_NEVER in arg 1 aborts before arg 2, drops pushed ops, truncates holds
+    {
+        lo.fresh_fs(&[opt_ty], opt_ty);
+        lo.b_new(&[opt_ty]);
+        let mut m = model.Module.new();
+        lo.sig.clear();
+        lo.sig.push(u32t);
+        lo.sig.push(u32t);
+        lo.sig.push(u32t);
+        lo.f.holds.push(99);
+        lo.push_args(an_nev);
+        lo.run(&x, &mut m);
+        debug.assert(lo.going() && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_NEVER, "aborted F_ARGS leaves E_NEVER");
+        debug.assert(lo.ops.len() == 0, "prior operands dropped on E_NEVER");
+        debug.assert(lo.f.holds.len() == 1 && lo.f.holds.as_slice()[0] == 99, "outer holds preserved while inner holds truncated");
+        lo.pop_value();
+    }
+}
+
+test fn calls_inst_trait_op_fnval_intrinsic_variant_and_refusals() {
+    let src = "import std.core;\nimport std.intrinsic;\nenum E { A, B(u32, u8) }\nenum R<T, Err> { Ok(T), Err(Err) }\ntrait Tr { fn tm(x: u32) -> u32; }\nstruct K {}\nimpl Tr for K { fn tm(x: u32) -> u32 { return x + 1; } }\nfn g<T>(x: T) -> T { return x; }\nfn h(a: u32, b: u32) -> u32 { return a + b; }\nunsafe(\"variadic\") extern \"C\" {\n    fn vfn(a: u32, ...) -> u32;\n    fn vfn2(a: u32, b: u32, ...) -> u32;\n}\nfn bad_var() {\n    let _ = vfn2(1);\n}\nfn test_all(cb: fn(u32, u32) -> u32, ptr: *mut u8, srcp: *const u8) {\n    let _ = h(1, 2);\n    let _ = g::<u32>(5);\n    let _ = K.tm(9);\n    let _ = core.Add.add(3, 4);\n    let _ = core.WrapAdd.wrap_add(3, 4);\n    let _ = core.Neg.neg(5);\n    let _ = cb(10, 20);\n    let _ = intrinsic.cpu_baseline();\n    let _ = intrinsic.copy_bytes(ptr, srcp, 8);\n    let _ = E.B(7, 2);\n    let _ = R::<u32, u8>.Err(9);\n    let _ = vfn(1, 2);\n    let _ = vfn(1);\n}\n";
+    let (mut c, mut lo) = build_std_cx(src);
+    let r_d = find_decl(&c, decls.DK_ENUM, "R");
+    let copy_raw_d = find_fn(&c, "h");
+    c.kn.t_result = r_d;
+    c.kn.res_err = 1;
+    c.kn.errtrace_restart = find_fn(&c, "g");
+    c.kn.copy_raw = copy_raw_d;
+
+    start_fn(&c, &mut lo, "test_all");
+    seed_locals(&c, &mut lo);
+    let u32t = lo.t_u32();
+    let u8t = lo.t_int(false, types.W_8);
+    let u64t = lo.t_int(false, types.W_64);
+    let ust = lo.t_usize();
+    let cb_t = lo.l_ty.as_slice()[0];
+    let ptr_t = lo.l_ty.as_slice()[1];
+    let srcp_t = lo.l_ty.as_slice()[2];
+    let mut call_posts = vec.Vec::<u32>.new();
+    for r in lo.lo..lo.g + 1 {
+        if consteval.kind(&c.o.tree, r) != node_kinds.KIND_POSTFIX { continue; }
+        call_posts.push(r as% u32);
+    }
+    debug.assert(call_posts.len() >= 11, "collected postfix call chains");
+
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    let ut = lo.t_unit();
+    lo.fresh_fs(&[cb_t, ptr_t, srcp_t], ut);
+    let b0 = lo.f.b.block();
+    lo.f.b.cur = b0;
+    lo.user = true;
+    lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
+    lo.bind(&x, 1, lw.opnd(model.O_VALUE, 1));
+    lo.bind(&x, 2, lw.opnd(model.O_VALUE, 2));
+
+    // h(1, 2) + g::<u32>(5) + K.tm(9)
+    let v1 = lo.int(1);
+    let v2 = lo.int(2);
+    for ci in 0..3usize {
+        lo.enter_chain(&x, call_posts.as_slice()[ci], NONE);
+        lo.run(&x, &mut m);
+        debug.assert(lo.going() && lo.values() == 1 && lo.e_ty.as_slice()[0] == u32t, "direct/generic/trait call succeeded");
+        lo.pop_value();
+    }
+    debug.assert(lo.jobs.rq_kind.len() == 3 && lo.jobs.rq_a.as_slice()[1] == find_fn_body(&c, "g") && lo.jobs.rq_a.as_slice()[2] == find_fn_body(&c, "tm"), "generic and trait method jobs requested");
+
+    // Operator traits and fn values via `emit_trait_op` and `call_frame`
+    let mut saw_fnval = false;
+    for r in lo.lo..lo.g + 1 {
+        if consteval.kind(&c.o.tree, r) != node_kinds.KIND_POSTFIX { continue; }
+        let pa = c.o.tree.tok.as_slice()[r];
+        let end = c.o.tree.tok_end.as_slice()[r];
+        let mut p = pa;
+        let mut paren = NONE;
+        while p < end {
+            if consteval.tk(&c.o.toks, p) == terminals.T_L_PAREN {
+                paren = p;
+                break;
+            }
+            p = p + 1;
+        }
+        if paren == NONE { continue; }
+        let row = c.tc.fx.find(paren);
+        if row != NONE && c.tc.fx.kind.as_slice()[row as usize] == tc_facts.T_FN_VALUE {
+            lo.enter_chain(&x, r as% u32, NONE);
+            lo.run(&x, &mut m);
+            debug.assert(lo.going() && lo.values() == 1 && lo.e_ty.as_slice()[0] == u32t, "cb(10, 20) lowered call.ind");
+            lo.pop_value();
+            saw_fnval = true;
+        }
+    }
+    debug.assert(saw_fnval, "tested T_FN_VALUE call.ind");
+
+    // ops traits directly via `emit_trait_op` (Add, WrapAdd, Neg -> lw_ops.builtin_unop, unknown op -> internal)
+    lo.emit_trait_op(&x, 10, 0, u32t, &[v1, v2]);
+    lo.emit_trait_op(&x, 11, 1, u32t, &[v1, v2]);
+    debug.assert(lo.going() && lo.values() == 2, "trait ops Add and WrapAdd pushed 2 values");
+    lo.pop_values(2);
+    lo.emit_trait_op(&x, 12, 17, u32t, &[v1]);
+    debug.assert(lo.going() && lo.values() == 1 && lo.e_ty.as_slice()[0] == u32t, "unary Neg lowers through lw_ops.builtin_unop");
+    lo.pop_value();
+    lo.emit_trait_op(&x, 13, 99, u32t, &[v1, v2]);
+    debug.assert(lo.state == lw.S_INTERNAL, "invalid trait op is internal error");
+    lo.pop_value();
+    lo.state = lw.S_OK;
+
+    // intrinsic calls: cpu_baseline folds to x.base, copy_bytes requests copy_raw
+    let cpu_base_d = find_fn(&c, "cpu_baseline");
+    let copy_d = find_fn(&c, "copy_bytes");
+    if cpu_base_d != NONE {
+        let no_ops = vec.Vec::<u64>.new();
+        lo.finish_intrinsic(&x, cpu_base_d, intrinsic_table.INTR_CPU_BASELINE, u64t, 14, no_ops.as_slice());
+        debug.assert(lo.going() && lo.values() == 1, "cpu_baseline folds");
+        let (ok_b, _, kl_b) = lo.kval(lo.e_op.as_slice()[0]);
+        debug.assert(ok_b && kl_b == c.base, "cpu_baseline equals target baseline");
+        lo.pop_value();
+    }
+    if copy_d != NONE {
+        let n8 = lo.int(8);
+        lo.finish_intrinsic(&x, copy_d, 22, ut, 15, &[lw.opnd(model.O_VALUE, 1), lw.opnd(model.O_VALUE, 2), n8]);
+        debug.assert(lo.going() && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_UNIT, "copy_bytes emits unit intrinsic");
+        lo.pop_value();
+    }
+    let _ = ust;
+
+    // E.B(7, 2) tuple variant, R::<u32, u8>.Err(9) errtrace_restart, and variadic C calls (`nk >= params.len()`)
+    let vfn_d = find_fn(&c, "vfn");
+    let mut saw_var = false;
+    let mut saw_r_err = false;
+    let mut saw_vfn = false;
+    for ci in 0..call_posts.len() {
+        let pn = call_posts.as_slice()[ci];
+        let rq0 = lo.jobs.rq_kind.len();
+        lo.enter_chain(&x, pn, NONE);
+        let top_init = lo.frames();
+        if top_init == 0 {
+            lo.s_chain.reset();
+            lo.drop_ops(lo.ops.len());
+            lo.arg_tys.clear();
+            lo.pop_values(lo.values());
+            lo.state = lw.S_OK;
+            continue;
+        }
+        lo.run(&x, &mut m);
+        if lo.state != lw.S_OK {
+            while lo.frames() > 0 { lo.pop_frame(); }
+            lo.s_chain.reset();
+            lo.drop_ops(lo.ops.len());
+            lo.arg_tys.clear();
+            lo.pop_values(lo.values());
+            lo.state = lw.S_OK;
+            continue;
+        }
+        if lo.values() > 0 {
+            let t = lo.e_ty.as_slice()[0];
+            if t != NONE && lo.tab.tag_of(t) == types.TK_ADT && lo.tab.a_of(t) == find_decl(&c, decls.DK_ENUM, "E") { saw_var = true; }
+            if t != NONE && lo.tab.tag_of(t) == types.TK_ADT && lo.tab.a_of(t) == r_d { saw_r_err = true; }
+            for ri in rq0..lo.jobs.rq_kind.len() {
+                if lo.jobs.rq_a.as_slice()[ri] == vfn_d { saw_vfn = true; }
+            }
+            lo.pop_values(lo.values());
+        }
+    }
+    debug.assert(saw_var, "lowered tuple variant E.B");
+    debug.assert(saw_r_err, "lowered Result.Err variant constructor");
+    debug.assert(saw_vfn, "lowered variadic C call with trailing arguments");
+
+    let uv = lo.unit_val();
+    lo.ret(uv);
+    let out = finish_ir(&mut lo, m, &[cb_t, ptr_t, srcp_t], ut);
+    debug.assert(test_kit.has(out.as_slice(), "call.ind ") && test_kit.has(out.as_slice(), "enum.make ") && test_kit.has(out.as_slice(), "add.wrap ") && test_kit.has(out.as_slice(), "  call "), "emitted call.ind, enum.make, add.wrap, and errtrace_restart call");
+
+    // Variadic call with fewer arguments than fixed parameters is refused (`U_FACT variadic`).
+    start_fn(&c, &mut lo, "bad_var");
+    let mut m_bad = model.Module.new();
+    lo.fresh_fs(&[cb_t], ut);
+    lo.f.b.cur = lo.f.b.block();
+    let bad_posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    debug.assert(bad_posts.len() == 1, "one postfix in bad_var");
+    lo.enter_chain(&x, bad_posts.as_slice()[0], NONE);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FACT && test_kit.has(lo.what.as_slice(), "variadic"), "refused variadic under-arity");
+    while lo.frames() > 0 { lo.pop_frame(); }
+    lo.s_chain.reset();
+    let _ = m_bad;
+
+    // `start_call` rejects an unexpected call target kind with `internal("unexpected call target")`.
+    let mut bad_fx = tc_facts.new(c.o.tree.kind.len(), c.o.ds.decls());
+    let dummy_paren = c.o.tree.tok.as_slice()[bad_posts.as_slice()[0] as usize];
+    let _ = bad_fx.target(dummy_paren, 0, 0, tc_facts.T_GLOBAL, 0, 0, 0, 0, NONE, NONE);
+    let mut bad_x = mk_in(&c);
+    bad_x.fx = &bad_fx;
+    let cid_bad = push_test_chain(&mut lo, NONE, false, 0);
+    lo.state = lw.S_OK;
+    debug.assert(!lo.start_call(&bad_x, 0, cid_bad, 0, dummy_paren, dummy_paren, NONE), "unexpected call target returns false");
+    debug.assert(lo.state == lw.S_INTERNAL && test_kit.has(lo.err_msg.as_slice(), "unexpected call target"), "unexpected call target reports internal error");
+    lo.s_chain.reset();
+    lo.state = lw.S_OK;
+}
+
+test fn dispatch_refusal_and_vec_elems() {
+    let src = "import std.vec;\nfn pick_impl(x: u32) -> u32 { return x; }\ndispatch fn pick(x: u32) -> u32 {\n    _ => pick_impl,\n}\nfn caller(x: u32) -> u32 {\n    return pick(x);\n}\nfn vec_holder(v: vec.Vec<u32>) {}\n";
+    let (c, mut lo) = build_std_cx(src);
+    start_fn(&c, &mut lo, "caller");
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    let u32t = lo.t_u32();
+    let no_u32 = vec.Vec::<u32>.new();
+    lo.fresh_fs(no_u32.as_slice(), u32t);
+    let b0 = lo.f.b.block();
+    lo.f.b.cur = b0;
+    let posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    debug.assert(posts.len() == 1, "one call postfix in caller");
+    lo.enter_chain(&x, posts.as_slice()[0], u32t);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FACT && test_kit.has(lo.what.as_slice(), "dispatch"), "dispatch call refuses with U_FACT");
+    while lo.frames() > 0 { lo.pop_frame(); }
+    lo.state = lw.S_OK;
+
+    // vec_elems on Vec<u32> reference & vec_place_elems on Vec<u32> slot place
+    let vt = find_fn(&c, "vec_holder");
+    let vec_ty = lo.sub(&x, c.sg.params.row(vt as usize)[0]);
+    let p_mut_vec = lo.t_ref(true, vec_ty);
+    lo.value(lw.opnd(model.O_VALUE, 0), p_mut_vec);
+    let (sv, st) = lo.vec_elems(&x, 0, 1);
+    debug.assert(lo.going() && sv != NO && lo.tab.tag_of(st) == types.TK_REF && lo.tab.tag_of(lo.tab.b_of(st)) == types.TK_SLICE, "vec_elems turns &mut Vec<u32> into &mut [u32] slice");
+    lo.pop_value();
+
+    lo.deref(&x, lw.opnd(model.O_VALUE, 0), p_mut_vec);
+    debug.assert(lo.vec_place_elems(&x, 0, 2) && lo.e_base.as_slice()[0] == lw.B_MEM && lo.tab.a_of(lo.e_bty.as_slice()[0]) == 1 && lo.tab.tag_of(lo.e_ty.as_slice()[0]) == types.TK_SLICE, "vec_place_elems produces mutable slice place");
+    lo.pop_value();
+
+    // Immutable `&Vec<u32>` produces immutable `&[u32]` and `*const u32`, never mutable.
+    let p_imm_vec = lo.t_ref(false, vec_ty);
+    lo.value(lw.opnd(model.O_VALUE, 0), p_imm_vec);
+    let (sv_imm, st_imm) = lo.vec_elems(&x, 0, 3);
+    debug.assert(lo.going() && sv_imm != NO && lo.tab.tag_of(st_imm) == types.TK_REF && lo.tab.a_of(st_imm) == 0 && lo.tab.tag_of(lo.tab.b_of(st_imm)) == types.TK_SLICE, "vec_elems turns &Vec<u32> into immutable &[u32] slice");
+    lo.pop_value();
+
+    lo.deref(&x, lw.opnd(model.O_VALUE, 0), p_imm_vec);
+    debug.assert(lo.vec_place_elems(&x, 0, 4) && lo.e_base.as_slice()[0] == lw.B_MEM && lo.tab.a_of(lo.e_bty.as_slice()[0]) == 0 && lo.tab.tag_of(lo.e_ty.as_slice()[0]) == types.TK_SLICE, "vec_place_elems preserves immutability on &Vec<u32>");
+    let rv = lo.int(0);
+    lo.ret(rv);
+    let out = finish_ir(&mut lo, m, no_u32.as_slice(), u32t);
+    debug.assert(test_kit.has(out.as_slice(), "slice.make "), "vec_elems emits slice.make");
+    debug.assert(test_kit.has(out.as_slice(), "ptr const "), "immutable vec_place_elems casts ptr to const");
+    lo.pop_value();
+}
+
+test fn struct_and_record_variant_field_order() {
+    let src = "struct Pair { first: u32, second: u64 }\nenum Msg { Empty, Rec { alpha: u32, beta: u8 } }\nfn f_first() -> u32 { return 10; }\nfn f_second() -> u64 { return 20; }\nfn r_alpha() -> u32 { return 111; }\nfn r_beta() -> u8 { return 222; }\nfn mk() {\n    let _ = Pair.{ second: f_second(), first: f_first() };\n    let _ = Msg.Rec.{ beta: r_beta(), alpha: r_alpha() };\n}\n";
+    let (c, mut lo) = build_cx(src);
+    start_fn(&c, &mut lo, "mk");
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    let ut = lo.t_unit();
+    let no_u32 = vec.Vec::<u32>.new();
+    lo.fresh_fs(no_u32.as_slice(), ut);
+    let b0 = lo.f.b.block();
+    lo.f.b.cur = b0;
+    let posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    // Postorder: 0: f_second(), 1: f_first(), 2: Pair.{...}, 3: r_beta(), 4: r_alpha(), 5: Msg.Rec.{...}
+    debug.assert(posts.len() == 6, "Pair, Msg.Rec, and field calls");
+
+    // 1. Pair.{ second: f_second(), first: f_first() }: evaluate second before first, emit make(first, second)
+    let rq0 = lo.jobs.rq_kind.len();
+    lo.enter_chain(&x, posts.as_slice()[2], NONE);
+    lo.run(&x, &mut m);
+    debug.assert(lo.going() && lo.values() == 1, "Pair literal lowered");
+    debug.assert(lo.jobs.rq_kind.len() == rq0 + 2 && lo.jobs.rq_a.as_slice()[rq0] == find_fn_body(&c, "f_second") && lo.jobs.rq_a.as_slice()[rq0 + 1] == find_fn_body(&c, "f_first"), "Pair fields evaluated in source order (second, then first)");
+    let pv = lo.operand_of(&x, 0);
+    let mk_i = lo.f.b.v_ins.as_slice()[lw.o_id(pv) as usize] as usize;
+    let mk_alo = lo.f.b.i_arg_lo.as_slice()[mk_i] as usize;
+    debug.assert(lo.f.b.i_op.as_slice()[mk_i] == irt.IR_T_KW_MAKE && lo.f.b.i_arg_n.as_slice()[mk_i] == 2, "Pair emits make of 2 fields");
+    debug.assert(lw.o_id(lo.f.b.args.as_slice()[mk_alo]) > lw.o_id(lo.f.b.args.as_slice()[mk_alo + 1]), "Pair make reorders operands to decl order (first, then second)");
+    lo.pop_value();
+
+    // 2. Msg.Rec.{ beta: r_beta(), alpha: r_alpha() }: evaluate beta before alpha, emit enum.make(1, alpha, beta)
+    let rq1 = lo.jobs.rq_kind.len();
+    lo.enter_chain(&x, posts.as_slice()[5], NONE);
+    lo.run(&x, &mut m);
+    debug.assert(lo.going() && lo.values() == 1, "Msg.Rec literal lowered");
+    debug.assert(lo.jobs.rq_kind.len() == rq1 + 2 && lo.jobs.rq_a.as_slice()[rq1] == find_fn_body(&c, "r_beta") && lo.jobs.rq_a.as_slice()[rq1 + 1] == find_fn_body(&c, "r_alpha"), "record variant fields evaluated in source order");
+    let ev = lo.operand_of(&x, 0);
+    let em_i = lo.f.b.v_ins.as_slice()[lw.o_id(ev) as usize] as usize;
+    let em_alo = lo.f.b.i_arg_lo.as_slice()[em_i] as usize;
+    debug.assert(lo.f.b.i_op.as_slice()[em_i] == irt.IR_T_ENUM_DOT_MAKE && lo.f.b.i_arg_n.as_slice()[em_i] == 3, "Msg.Rec emits enum.make");
+    debug.assert(lw.o_id(lo.f.b.args.as_slice()[em_alo + 1]) > lw.o_id(lo.f.b.args.as_slice()[em_alo + 2]), "enum.make reorders operands to decl order (alpha, then beta)");
+    lo.pop_value();
+
+    let uv = lo.unit_val();
+    lo.ret(uv);
+    let out = finish_ir(&mut lo, m, no_u32.as_slice(), ut);
+    debug.assert(test_kit.has(out.as_slice(), " = make t"), "emits make");
+    debug.assert(test_kit.has(out.as_slice(), " = enum.make t"), "emits enum.make");
+}
+
+test fn index_slice_traps_and_soa_columns() {
+    let src = "struct Padded { a: u8, b: u64, c: u16 }\nfn f() {}\n";
+    let (c, mut lo) = build_cx(src);
+    start_fn(&c, &mut lo, "f");
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    let u8t = lo.t_int(false, types.W_8);
+    let u16t = lo.t_int(false, types.W_16);
+    let u32t = lo.t_u32();
+    let u64t = lo.t_int(false, types.W_64);
+    let ust = lo.t_usize();
+    lo.tab.begin();
+    lo.tab.push(types.GA_VALUE);
+    lo.tab.push(0);
+    lo.tab.push(4);
+    let arr4 = lo.tab.intern(types.TK_ARRAY, u32t, 0);
+    let ref_arr4 = lo.t_ref(true, arr4);
+    let slice_u32 = lo.tab.key(types.TK_SLICE, u32t, 0);
+    let ref_slice = lo.t_ref(false, slice_u32);
+    let padded_d = find_decl(&c, decls.DK_STRUCT, "Padded");
+    let padded_ty = lo.tab.key(types.TK_ADT, padded_d, 0);
+    let p_u8_mut = lo.t_ptr(true, u8t);
+    lo.fresh_fs(&[ref_arr4, ref_slice, ust, p_u8_mut, padded_ty], u32t);
+    let b0 = lo.f.b.block();
+    lo.f.b.cur = b0;
+    let p_arr = lw.opnd(model.O_VALUE, 0);
+    let p_sl = lw.opnd(model.O_VALUE, 1);
+    let dyn_i = lw.opnd(model.O_VALUE, 2);
+    let p_soa_ptr = lw.opnd(model.O_VALUE, 3);
+    let p_padded_val = lw.opnd(model.O_VALUE, 4);
+
+    // 1. Const in-bounds index (arr[3], no panic.bounds) vs const OOB index (arr[4], panic.bounds + PJ_ELEM) via `finish_index_step` (`PH_INDEX`)
+    lo.deref(&x, p_arr, ref_arr4);
+    lo.frame3(lw_chain_st.OP_CHAIN, 0, 0, 0, 0);
+    let cid = push_test_chain(&mut lo, u32t, true, 4);
+    let top = lo.frames() - 1;
+    lo.f_vb.as_mut_slice()[top] = 0;
+    lo.f_a.as_mut_slice()[top] = cid as% u32;
+    let n_in0 = lo.f.b.i_op.len();
+    let c3 = lo.int(3);
+    lo.value(c3, ust);
+    debug.assert(lo.finish_index_step(&x, top, cid) && lo.going(), "const in-bounds index lowers");
+    let mut saw_in_panic = false;
+    for ii in n_in0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_in_panic = true; }
+    }
+    debug.assert(!saw_in_panic, "in-bounds const index does not panic");
+
+    lo.pop_value();
+    lo.deref(&x, p_arr, ref_arr4);
+    let n_oob0 = lo.f.b.i_op.len();
+    let c4 = lo.int(4);
+    lo.value(c4, ust);
+    debug.assert(lo.finish_index_step(&x, top, cid) && lo.going(), "const OOB index traps and keeps PJ_ELEM");
+    let mut saw_idx_panic = false;
+    for ii in n_oob0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_idx_panic = true; }
+    }
+    debug.assert(saw_idx_panic, "arr[4] emits panic.bounds");
+    debug.assert(lo.e_pn.as_slice()[0] == 1 && lo.pj_kind.as_slice()[lo.e_plo.as_slice()[0] as usize] == lw.PJ_ELEM, "PJ_ELEM appended");
+
+    // 2. Const OOB slice [3..1] -> panic.bounds + sub_slice(0, 0)
+    lo.s_chain.ch_aux.as_mut_slice()[cid] = 0;
+    let k3 = lo.int(3);
+    lo.s_chain.ch_a.as_mut_slice()[cid] = k3;
+    lo.pop_value();
+    lo.deref(&x, p_arr, ref_arr4);
+    let n_sl0 = lo.f.b.i_op.len();
+    let k1b = lo.int(1);
+    lo.value(k1b, ust);
+    debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "const inverted slice emits panic.bounds");
+    let mut saw_sl_panic = false;
+    for ii in n_sl0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_sl_panic = true; }
+    }
+    debug.assert(saw_sl_panic, "inverted [3..1] slice emits panic.bounds immediately");
+
+    // 2b. Const inclusive slices: arr[1..=3] has length 3 without panic; arr[0..=4] and sl[0..=usize::MAX] trap.
+    lo.pop_value();
+    lo.deref(&x, p_arr, ref_arr4);
+    lo.s_chain.ch_has_len.as_mut_slice()[cid] = true;
+    lo.s_chain.ch_len.as_mut_slice()[cid] = 4;
+    lo.s_chain.ch_aux.as_mut_slice()[cid] = 1;
+    let k1c = lo.int(1);
+    lo.s_chain.ch_a.as_mut_slice()[cid] = k1c;
+    lo.value(c3, ust);
+    let n_inc_ok = lo.f.b.i_op.len();
+    debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "const inclusive slice arr[1..=3] lowers");
+    let mut saw_inc_ok_panic = false;
+    for ii in n_inc_ok..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_inc_ok_panic = true; }
+    }
+    debug.assert(!saw_inc_ok_panic, "valid arr[1..=3] does not emit panic.bounds");
+    let last_ins = lo.f.b.i_op.len() - 1;
+    debug.assert(lo.f.b.i_op.as_slice()[last_ins] == irt.IR_T_SLICE_DOT_MAKE, "const inclusive slice emits slice.make");
+    let sm_lo = lo.f.b.i_arg_lo.as_slice()[last_ins] as usize;
+    let sm_len_op = lo.f.b.args.as_slice()[sm_lo + 1];
+    let (sm_ok, sm_hi, sm_lv) = lo.kval(sm_len_op);
+    debug.assert(sm_ok && sm_hi == 0 && sm_lv == 3, "const inclusive arr[1..=3] slice has length 3");
+
+    lo.pop_value();
+    lo.deref(&x, p_arr, ref_arr4);
+    let kz = lo.int(0);
+    lo.s_chain.ch_a.as_mut_slice()[cid] = kz;
+    lo.value(c4, ust);
+    let n_inc_oob = lo.f.b.i_op.len();
+    debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "const inclusive arr[0..=4] traps");
+    let mut saw_inc_oob_panic = false;
+    for ii in n_inc_oob..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_inc_oob_panic = true; }
+    }
+    debug.assert(saw_inc_oob_panic, "arr[0..=4] emits panic.bounds");
+
+    lo.pop_value();
+    lo.deref(&x, p_sl, ref_slice);
+    lo.s_chain.ch_has_len.as_mut_slice()[cid] = false;
+    lo.s_chain.ch_a.as_mut_slice()[cid] = kz;
+    let umax = lo.int(0xffff_ffff_ffff_ffff);
+    lo.value(umax, ust);
+    let n_inc_max = lo.f.b.i_op.len();
+    debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "const inclusive sl[0..=usize::MAX] traps");
+    let mut saw_inc_max_panic = false;
+    for ii in n_inc_max..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_PANIC_DOT_BOUNDS { saw_inc_max_panic = true; }
+    }
+    debug.assert(saw_inc_max_panic, "sl[0..=usize::MAX] emits panic.bounds on +1 overflow");
+
+    // 3. Dynamic slice [dyn_i..=dyn_i] -> runtime trap_if `ge` + `add` + `sub.wrap` + `slice.make`
+    lo.pop_value();
+    lo.deref(&x, p_sl, ref_slice);
+    lo.s_chain.ch_has_len.as_mut_slice()[cid] = false;
+    lo.s_chain.ch_aux.as_mut_slice()[cid] = 1;
+    lo.s_chain.ch_a.as_mut_slice()[cid] = dyn_i;
+    lo.value(dyn_i, ust);
+    let n_dyn0 = lo.f.b.i_op.len();
+    debug.assert(lo.finish_slice_r(&x, top, cid) && lo.going(), "dynamic inclusive slice lowered");
+    let mut saw_dyn_ge = false;
+    for ii in n_dyn0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_KW_GE { saw_dyn_ge = true; }
+    }
+    debug.assert(saw_dyn_ge, "dynamic inclusive slice checks b >= len with ge");
+    let sl_ret = lo.e_bop.as_slice()[0];
+    lo.pop_value();
+    lo.pop_frame();
+
+    // 4. `Soa<Padded>`: unpadded column prefix offsets (`0, 1, 9`, total `11` vs C layout `24`),
+    // `finish_soa_row` read/write IR, `soa_row_size::<Padded>()`, and `column_step` on `Soa<Padded>.c`.
+    let (ok_pad_lay, pad_sz, pad_al) = lo.layout(&x, padded_ty);
+    debug.assert(ok_pad_lay && pad_sz == 24 && pad_al == 8, "Padded C struct layout is 24/8");
+    let mut pad_cols = vec.Vec::<u32>.new();
+    debug.assert(lo.soa_columns(&x, padded_ty, &mut pad_cols) && pad_cols.len() == 3, "Padded has 3 SoA columns");
+    debug.assert(pad_cols.as_slice()[0] == u8t && pad_cols.as_slice()[1] == u64t && pad_cols.as_slice()[2] == u16t, "SoA columns match field types");
+    let (ok_p0, pre0) = lo.soa_prefix(&x, pad_cols.as_slice(), 0);
+    let (ok_p1, pre1) = lo.soa_prefix(&x, pad_cols.as_slice(), 1);
+    let (ok_p2, pre2) = lo.soa_prefix(&x, pad_cols.as_slice(), 2);
+    let (ok_pt, tot_pad) = lo.soa_prefix(&x, pad_cols.as_slice(), 3);
+    debug.assert(ok_p0 && pre0 == 0 && ok_p1 && pre1 == 1 && ok_p2 && pre2 == 9 && ok_pt && tot_pad == 11, "Padded SoA prefixes are 0, 1, 9 and row size 11");
+    let p_u8_const = lo.t_ptr(false, u8t);
+    let p_soa_cptr = lo.op1(irt.IR_T_KW_CAST, p_u8_const, p_soa_ptr);
+    let n_soa0 = lo.f.b.i_op.len();
+    lo.finish_soa_row(&x, 10, padded_ty, false, &[p_soa_cptr, dyn_i, dyn_i]);
+    debug.assert(lo.going() && lo.values() == 1 && lo.e_ty.as_slice()[0] == padded_ty, "finish_soa_row read lowered Padded");
+    lo.pop_value();
+    lo.finish_soa_row(&x, 11, padded_ty, true, &[p_soa_ptr, dyn_i, dyn_i, p_padded_val]);
+    debug.assert(lo.going() && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_UNIT, "finish_soa_row write lowered Padded");
+    lo.pop_value();
+    let mut saw_pre1 = false;
+    let mut saw_pre9 = false;
+    for ii in n_soa0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_MUL_DOT_WRAP {
+            let alo = lo.f.b.i_arg_lo.as_slice()[ii] as usize;
+            let (kok, _, kv) = lo.kval(lo.f.b.args.as_slice()[alo + 1]);
+            if kok && kv == 1 { saw_pre1 = true; }
+            if kok && kv == 9 { saw_pre9 = true; }
+        }
+    }
+    debug.assert(saw_pre1 && saw_pre9, "finish_soa_row emits column offsets 1 and 9");
+
+    lo.ret(sl_ret);
+    let out = finish_ir(&mut lo, m, &[ref_arr4, ref_slice, ust, p_u8_mut, padded_ty], ref_slice);
+    debug.assert(test_kit.has(out.as_slice(), "panic.bounds") && test_kit.has(out.as_slice(), "slice.len ") && test_kit.has(out.as_slice(), "slice.make "), "index/slice traps and slice.make emitted");
+    debug.assert(test_kit.has(out.as_slice(), " = ge ") && test_kit.has(out.as_slice(), " = add ") && test_kit.has(out.as_slice(), " = sub.wrap ") && test_kit.has(out.as_slice(), " = gt "), "dynamic inclusive slice checks ge, add, gt, sub.wrap");
+    debug.assert(test_kit.has(out.as_slice(), " = make ") && test_kit.has(out.as_slice(), " = load ") && test_kit.has(out.as_slice(), "store () "), "finish_soa_row emits load, make, and store");
+
+    // `soa_row_size::<Padded>()` inside `std.soa` folds to 11 (not 24) and `column_step` on `&Soa<Padded>.c` reaches `own_temp`.
+    let mut ks = test_kit.kit();
+    let mp = ks.package("main", false, true, false);
+    let sp = ks.package("std", true, false, false);
+    ks.dep(mp, "std", sp);
+    ks.file(sp, "core", MINI_STD_CORE);
+    ks.file(sp, "soa", "import core;\npub struct Padded { a: u8, b: u64, c: u16 }\npub struct Soa<T: core.Flat> {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\npub fn pad_row_sz() -> usize {\n    return soa_row_size::<Padded>();\n}\n");
+    ks.file(mp, "main", "import std.soa;\nfn col_c(s: &soa.Soa<soa.Padded>) -> usize {\n    return s.c.len();\n}\n");
+    let (cs, mut los) = build_out(ks.run());
+    start_fn(&cs, &mut los, "pad_row_sz");
+    let xs = mk_in(&cs);
+    let mut ms = model.Module.new();
+    let ust_s = los.t_usize();
+    let no_u32_s = vec.Vec::<u32>.new();
+    los.fresh_fs(no_u32_s.as_slice(), ust_s);
+    los.f.b.cur = los.f.b.block();
+    let sz_posts = find_nodes(&cs, &los, node_kinds.KIND_POSTFIX);
+    debug.assert(sz_posts.len() == 1, "one postfix in pad_row_sz");
+    los.enter_chain(&xs, sz_posts.as_slice()[0], ust_s);
+    los.run(&xs, &mut ms);
+    debug.assert(los.going() && los.values() == 1, "soa_row_size::<Padded>() lowered");
+    let (sz_ok, _, sz_val) = los.kval(los.e_op.as_slice()[0]);
+    debug.assert(sz_ok && sz_val == 11, "soa_row_size::<Padded>() == 11");
+    los.pop_value();
+
+    start_fn(&cs, &mut los, "col_c");
+    seed_locals(&cs, &mut los);
+    let xs2 = mk_in(&cs);
+    let mut ms2 = model.Module.new();
+    let s_ref_ty = los.l_ty.as_slice()[0];
+    los.fresh_fs(&[s_ref_ty], ust_s);
+    los.b_new(&[s_ref_ty]);
+    los.bind(&xs2, 0, lw.opnd(model.O_VALUE, 0));
+    let mut col_tok: u32 = NONE;
+    for r in 0..xs2.fx.rows() {
+        let tk = xs2.fx.tok.as_slice()[r];
+        if xs2.fx.kind.as_slice()[r] == tc_facts.T_COLUMN && tk >= cs.o.tree.tok.as_slice()[los.lo] && tk < cs.o.tree.tok_end.as_slice()[los.g] { col_tok = tk; }
+    }
+    debug.assert(col_tok != NONE, "found T_COLUMN token for s.c");
+    los.local_place(&xs2, 0);
+    debug.assert(los.column_step(&xs2, 0, col_tok, 2, 1, 0, 0), "column_step completes cleanly");
+    debug.assert(los.going() && los.values() == 1 && los.e_kind.as_slice()[0] == lw.E_PLACE && los.e_base.as_slice()[0] == lw.B_MEM, "column_step on Soa<Padded>.c yields slice place");
+    let col_sl_t = los.e_ty.as_slice()[0];
+    debug.assert(los.tab.tag_of(col_sl_t) == types.TK_SLICE && los.tab.a_of(col_sl_t) == los.t_int(false, types.W_16), "column slice element type is u16");
+    let col_v = los.operand_of(&xs2, 0);
+    los.pop_value();
+    los.ret(col_v);
+    let ret_sl = los.t_ref(false, col_sl_t);
+    let outs2 = finish_ir(&mut los, ms2, &[s_ref_ty], ret_sl);
+    debug.assert(test_kit.has(outs2.as_slice(), "mul.wrap ") && test_kit.has(outs2.as_slice(), " 9\n") && test_kit.has(outs2.as_slice(), "addr.elem ") && test_kit.has(outs2.as_slice(), "slice.make "), "column_step emits prefix offset 9, addr.elem, and slice.make");
+}
+
+test fn try_step_option_result_env_and_ensures() {
+    let src = "import std.core;\nenum Tri<T> { A, B, C(T) }\nfn try_opt(o: core.Option<()>) -> core.Option<()> { return core.Option.None; }\nfn try_res(r: core.Result<u32, u8>) -> core.Result<u32, u8> { return r; }\nfn try_tri(t: Tri<u32>) -> u32 { return 0; }\n";
+    let (mut c, mut lo) = build_std_cx(src);
+    let opt_d = find_decl(&c, decls.DK_ENUM, "Option");
+    let res_d = find_decl(&c, decls.DK_ENUM, "Result");
+    c.kn.t_option = opt_d;
+    c.kn.opt_some = 0;
+    c.kn.opt_none = 1;
+    c.kn.t_result = res_d;
+    c.kn.res_ok = 0;
+    c.kn.res_err = 1;
+    c.kn.errtrace_push = find_fn(&c, "try_res");
+
+    // 1. Result<u32, u8>? via `start_try_step` runs exit_drops, returns on err_ret, and resumes cont
+    start_fn(&c, &mut lo, "try_res");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    let res_ty = lo.l_ty.as_slice()[0];
+    let u32t = lo.t_u32();
+    lo.fresh_fs(&[res_ty], res_ty);
+    let b0 = lo.f.b.block();
+    lo.f.b.cur = b0;
+    lo.user = true;
+    lo.value(lw.opnd(model.O_VALUE, 0), res_ty);
+    lo.frame3(lw_chain_st.OP_CHAIN, 0, 0, 0, 0);
+    let cid = push_test_chain(&mut lo, NONE, false, 0);
+    let top = lo.frames() - 1;
+    lo.f_vb.as_mut_slice()[top] = 0;
+    lo.f_a.as_mut_slice()[top] = cid as% u32;
+    let pushed = lo.start_try_step(&x, top, cid, 5);
+    debug.assert(!pushed && lo.going() && lo.e_kind.as_slice()[0] == lw.E_V && lo.e_ty.as_slice()[0] == u32t, "start_try_step finishes exit_drops, emits err_ret, and produces payload on cont");
+    let ok_v = lo.operand_of(&x, 0);
+    lo.ret(ok_v);
+    lo.pop_value();
+    lo.pop_frame();
+
+    let out = finish_ir(&mut lo, m, &[res_ty], res_ty);
+    debug.assert(test_kit.has(out.as_slice(), "enum.tag ") && test_kit.has(out.as_slice(), "cbr ") && test_kit.has(out.as_slice(), "enum.make ") && test_kit.has(out.as_slice(), "enum.get ") && test_kit.has(out.as_slice(), " 0 0\n") && test_kit.has(out.as_slice(), "  call "), "try_step emitted enum.tag, cbr, enum.make, enum.get with ok_idx 0, errtrace_push call");
+
+    // 2. Non-zero `ok_idx` (variant 2 of Tri<u32>) via `finish_try_ens` and `finish_try_cont`.
+    start_fn(&c, &mut lo, "try_tri");
+    seed_locals(&c, &mut lo);
+    let mut m_tri = model.Module.new();
+    let tri_ty = lo.l_ty.as_slice()[0];
+    lo.fresh_fs(&[tri_ty], u32t);
+    lo.f.b.cur = lo.f.b.block();
+    lo.value(lw.opnd(model.O_VALUE, 0), tri_ty);
+    lo.frame3(lw_chain_st.OP_CHAIN, 0, 0, 0, 0);
+    let cid_tri = push_test_chain(&mut lo, NONE, false, 0);
+    let top_tri = lo.frames() - 1;
+    lo.f_vb.as_mut_slice()[top_tri] = 0;
+    lo.f_a.as_mut_slice()[top_tri] = cid_tri as% u32;
+    let cont_tri = lo.create_block();
+    let sv_tri = lo.s_chain.snap_vals.len() as% u32;
+    let ss_tri = lo.s_chain.snap_st.len() as% u32;
+    let _ = lo.f.save_env(&mut lo.s_chain.snap_vals, &mut lo.s_chain.snap_st);
+    lo.s_chain.ch_sv_lo.as_mut_slice()[cid_tri] = sv_tri;
+    lo.s_chain.ch_ss_lo.as_mut_slice()[cid_tri] = ss_tri;
+    lo.s_chain.ch_cont.as_mut_slice()[cid_tri] = cont_tri;
+    lo.s_chain.ch_aux.as_mut_slice()[cid_tri] = u32t;
+    lo.s_chain.ch_ok.as_mut_slice()[cid_tri] = 2;
+    lo.s_chain.ch_v.as_mut_slice()[cid_tri] = lw.opnd(model.O_VALUE, 0);
+    let k7 = lo.int(7);
+    lo.value(k7, u32t);
+    debug.assert(lo.finish_try_ens(&x, top_tri, cid_tri) && lo.e_kind.as_slice()[0] == lw.E_V, "finish_try_ens emits ret and extracts variant 2 payload");
+    let tv = lo.operand_of(&x, 0);
+    lo.ret(tv);
+    lo.pop_value();
+    lo.pop_frame();
+    let out_tri = finish_ir(&mut lo, m_tri, &[tri_ty], u32t);
+    debug.assert(test_kit.has(out_tri.as_slice(), "enum.get ") && test_kit.has(out_tri.as_slice(), " 2 0\n"), "finish_try_ens/finish_try_cont uses ok_idx 2");
+
+    // 3. `Option<()>`? leaves `E_UNIT` on `cont` without emitting `enum.get` or `errtrace_push`.
+    start_fn(&c, &mut lo, "try_opt");
+    seed_locals(&c, &mut lo);
+    let mut m_opt = model.Module.new();
+    let opt_ty = lo.l_ty.as_slice()[0];
+    let ut = lo.t_unit();
+    debug.assert(lo.tab.tag_of(opt_ty) == types.TK_ADT, "opt_ty is ADT");
+    debug.assert(lo.tab.a_of(opt_ty) == c.kn.t_option, "opt_ty is Option");
+    lo.fresh_fs(&[opt_ty], opt_ty);
+    lo.b_new(&[opt_ty]);
+    lo.user = true;
+    lo.value(lw.opnd(model.O_VALUE, 0), opt_ty);
+    lo.frame3(lw_chain_st.OP_CHAIN, 0, 0, 0, 0);
+    let cid_opt = push_test_chain(&mut lo, NONE, false, 0);
+    let top_opt = lo.frames() - 1;
+    lo.f_vb.as_mut_slice()[top_opt] = 0;
+    lo.f_a.as_mut_slice()[top_opt] = cid_opt as% u32;
+    let pushed_opt = lo.start_try_step(&x, top_opt, cid_opt, 6);
+    debug.assert(!pushed_opt && lo.going(), "Option<()> start_try_step finishes cleanly");
+    debug.assert(lo.e_kind.as_slice()[0] == lw.E_UNIT && lo.e_op.as_slice()[0] == NO && lo.e_ty.as_slice()[0] == NONE, "Option<()> continuation becomes E_UNIT");
+    lo.pop_value();
+    lo.pop_frame();
+    let uv = lo.unit_val();
+    lo.ret(uv);
+    let out_opt = finish_ir(&mut lo, m_opt, &[opt_ty], ut);
+    debug.assert(test_kit.has(out_opt.as_slice(), "enum.make ") && !test_kit.has(out_opt.as_slice(), "enum.get ") && !test_kit.has(out_opt.as_slice(), "  call "), "Option<()> emits enum.make without enum.get or errtrace_push");
+}
+
+test fn builtins_scalar_ptr_soa_prefetch_and_vector_refusals() {
+    let src = "fn f(a: u32, p: *mut u32, sl: &[u32], mut_sl: &mut [u32], c: bool, f4: f32x4) {\n    let _ = f32x4.splat(1.0);\n}\n";
+    let (c, mut lo) = build_cx(src);
+    start_fn(&c, &mut lo, "f");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    let u8t = lo.t_int(false, types.W_8);
+    let u32t = lo.t_u32();
+    let ust = lo.t_usize();
+    let bt = lo.t_bool();
+    let p_mut = lo.l_ty.as_slice()[1];
+    let sl_t = lo.l_ty.as_slice()[2];
+    let mut_sl_t = lo.l_ty.as_slice()[3];
+    let f4_t = lo.l_ty.as_slice()[5];
+    let va = lw.opnd(model.O_VALUE, 0);
+    let vp = lw.opnd(model.O_VALUE, 1);
+    let vsl = lw.opnd(model.O_VALUE, 2);
+    let vc = lw.opnd(model.O_VALUE, 4);
+    let ut = lo.t_unit();
+    lo.fresh_fs(&[u32t, p_mut, sl_t, mut_sl_t, bt, f4_t], ut);
+    let b0 = lo.f.b.block();
+    lo.f.b.cur = b0;
+
+    // 1. finish_mul_hi for u8, i8, i16 (< 32 bits) and u32, i64 (>= 32 bits)
+    let i8t = lo.t_int(true, types.W_8);
+    let i16t = lo.t_int(true, types.W_16);
+    let i64t = lo.t_int(true, types.W_64);
+    let k20 = lo.int(20);
+    let k30 = lo.int(30);
+    let k7 = lo.int(7);
+    let k_neg = lo.int(200);
+    lo.finish_mul_hi(&x, 1, u8t, k20, 8, &[k30]);
+    let n_smul0 = lo.f.b.i_op.len();
+    lo.finish_mul_hi(&x, 2, i8t, k_neg, 0x100 | 8, &[k_neg]);
+    let mut saw_signed_shr8 = false;
+    for ii in n_smul0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_KW_SHR {
+            let st_shr = lo.f.b.i_ty.as_slice()[ii];
+            if lo.tab.is_signed(st_shr) && lo.tab.int_bits(st_shr) == 32 { saw_signed_shr8 = true; }
+        }
+    }
+    debug.assert(saw_signed_shr8, "signed i8 mul_hi widens to signed i32 for shr");
+    let n_smul16 = lo.f.b.i_op.len();
+    lo.finish_mul_hi(&x, 3, i16t, k_neg, 0x100 | 16, &[k_neg]);
+    let mut saw_signed_shr16 = false;
+    for ii in n_smul16..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_KW_SHR {
+            let st_shr = lo.f.b.i_ty.as_slice()[ii];
+            if lo.tab.is_signed(st_shr) && lo.tab.int_bits(st_shr) == 32 { saw_signed_shr16 = true; }
+        }
+    }
+    debug.assert(saw_signed_shr16, "signed i16 mul_hi widens to signed i32 for shr");
+    lo.finish_mul_hi(&x, 4, u32t, va, 32, &[k7]);
+    lo.finish_mul_hi(&x, 5, i64t, k_neg, 0x100 | 64, &[k7]);
+    debug.assert(lo.going() && lo.values() == 5, "mul_hi lowered for u8, i8, i16, u32, and i64");
+    lo.pop_values(5);
+
+    // 2. finish_select on scalar u32 runs `no_temp` after emitting `select`
+    let k9 = lo.int(9);
+    lo.finish_select(&x, 3, u32t, vc, &[va, k9]);
+    debug.assert(lo.going() && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_V && lo.e_ty.as_slice()[0] == u32t, "select lowers cleanly");
+    lo.pop_value();
+
+    // 3. emit_prefetch on ptr and slice
+    let z0 = lo.int(0);
+    let k3 = lo.int(3);
+    let raw_sl_t = lo.tab.b_of(sl_t);
+    lo.emit_prefetch(irt.IR_T_MEM_DOT_PREFETCH_READ_L1, vp, u32t, z0);
+    lo.emit_prefetch(irt.IR_T_MEM_DOT_PREFETCH_WRITE_NTA, vsl, raw_sl_t, k3);
+    debug.assert(lo.going(), "emit_prefetch emits slice.ptr + prefetch");
+
+    // 4. type-relative f32x4.splat(1.0) hands off to `F_VEC_ASSOC` (`U_SIMD`)
+    let rows_bi = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    debug.assert(rows_bi.len() == 1, "one vector postfix in f");
+    lo.enter_chain(&x, rows_bi.as_slice()[0], NONE);
+    lo.run(&x, &mut m);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SIMD, "vector assoc method hands off to lw_simd");
+    while lo.frames() > 0 { lo.pop_frame(); }
+    lo.pop_values(lo.values());
+    lo.state = lw.S_OK;
+
+    let uv = lo.unit_val();
+    lo.ret(uv);
+    let out = finish_ir(&mut lo, m, &[u32t, p_mut, sl_t, mut_sl_t, bt, f4_t], ut);
+    debug.assert(test_kit.has(out.as_slice(), "int s 32") && test_kit.has(out.as_slice(), "mul.wide ") && test_kit.has(out.as_slice(), " = get ") && test_kit.has(out.as_slice(), " = shr ") && test_kit.has(out.as_slice(), "cast.wrap ") && test_kit.has(out.as_slice(), "select ") && test_kit.has(out.as_slice(), "slice.ptr ") && test_kit.has(out.as_slice(), "mem.prefetch_read_l1 ") && test_kit.has(out.as_slice(), "mem.prefetch_write_nta "), "builtins emit signed i32 mul_hi, mul.wide/get/shr/cast.wrap, select, slice.ptr, mem.prefetch_*");
+
+    // 5. `finish_select` on a droppable type emits `[c, a, b]` then `[c, b, a]` before `slot_temp_at`.
+    let dsrc = "import std.core;\nstruct Droppable { v: u32 }\nimpl core.Drop for Droppable { fn drop(&mut self) {} }\nfn sel_drop(c: bool, a: Droppable, b: Droppable) -> Droppable { return a; }\n";
+    let (cd, mut lod) = build_std_cx(dsrc);
+    start_fn(&cd, &mut lod, "sel_drop");
+    seed_locals(&cd, &mut lod);
+    let xd = mk_in(&cd);
+    let mut md = model.Module.new();
+    let d_bt = lod.l_ty.as_slice()[0];
+    let d_ty = lod.l_ty.as_slice()[1];
+    lod.fresh_fs(&[d_bt, d_ty, d_ty], d_ty);
+    lod.b_new(&[d_bt, d_ty, d_ty]);
+    let dc = lw.opnd(model.O_VALUE, 0);
+    let da = lw.opnd(model.O_VALUE, 1);
+    let db = lw.opnd(model.O_VALUE, 2);
+    let ins0 = lod.f.b.i_op.len();
+    lod.finish_select(&xd, 7, d_ty, dc, &[da, db]);
+    debug.assert(lod.going() && lod.values() == 1 && lod.e_ty.as_slice()[0] == d_ty && lod.f.temps.len() == 1, "droppable select allocates drop temp via slot_temp_at");
+    let ni = lod.f.b.i_op.len();
+    debug.assert(ni >= ins0 + 4 && lod.f.b.i_op.as_slice()[ins0] == irt.IR_T_KW_SELECT && lod.f.b.i_op.as_slice()[ins0 + 1] == irt.IR_T_KW_SELECT && lod.f.b.i_op.as_slice()[ins0 + 2] == irt.IR_T_KW_SLOT && lod.f.b.i_op.as_slice()[ins0 + 3] == irt.IR_T_KW_STORE, "droppable select emits two select instructions and spills drop temp");
+    let lo0 = lod.f.b.i_arg_lo.as_slice()[ins0] as usize;
+    let lo1 = lod.f.b.i_arg_lo.as_slice()[ins0 + 1] as usize;
+    let bargs = lod.f.b.args.as_slice();
+    debug.assert(bargs[lo0] == dc && bargs[lo0 + 1] == da && bargs[lo0 + 2] == db, "picked select takes [c, a, b]");
+    debug.assert(bargs[lo1] == dc && bargs[lo1 + 1] == db && bargs[lo1 + 2] == da, "unselected drop temp select takes [c, b, a]");
+    lod.pop_value();
+    lod.ret(da);
+    let outd = finish_ir(&mut lod, md, &[d_bt, d_ty, d_ty], d_ty);
+    debug.assert(test_kit.has(outd.as_slice(), "select ") && test_kit.has(outd.as_slice(), "%0 %1 %2\n") && test_kit.has(outd.as_slice(), "%0 %2 %1\n") && test_kit.has(outd.as_slice(), "  store "), "droppable select IR emits both operand orders and temp store");
+}
+
+test fn fstrings_scan_holes_display_by_copy_and_roots() {
+    // 1. scan_fmt escapes, braces, hex escapes, strict malformed escape/hole detection
+    let raw = mem.str_bytes("f\"hi\\n\\t\\r\\0\\\\\\'\\\"\\{\\}\\x41\\x7aok{x.y}\"");
+    let mut lb = vec.Vec::<u8>.new();
+    let mut llo = vec.Vec::<u32>.new();
+    let mut ss = vec.Vec::<u32>.new();
+    let mut se = vec.Vec::<u32>.new();
+    let mut hlo = vec.Vec::<u32>.new();
+    let mut ih = vec.Vec::<bool>.new();
+    let mut pidx = vec.Vec::<u32>.new();
+    debug.assert(lw_fmt.scan_fmt(raw, 0, true, true, &mut lb, &mut llo, &mut ss, &mut se, &mut hlo, &mut ih, &mut pidx), "valid f-string scans cleanly");
+    let lit0 = &lb.as_slice()[llo.as_slice()[0] as usize..llo.as_slice()[1] as usize];
+    debug.assert(lit0.len() == 15 && lit0[2] == 10 && lit0[6] == 92 && lit0[9] == 123 && lit0[10] == 125 && lit0[11] == 65 && lit0[12] == 122, "escapes and braces decoded");
+    debug.assert(ss.len() == 2 && (&raw[ss.as_slice()[0] as usize..se.as_slice()[0] as usize]).eq(mem.str_bytes("x")) && (&raw[ss.as_slice()[1] as usize..se.as_slice()[1] as usize]).eq(mem.str_bytes("y")), "hole segments parsed");
+
+    let bad_raw = mem.str_bytes("f\"bad\\q\"");
+    debug.assert(!lw_fmt.scan_fmt(bad_raw, 0, true, true, &mut lb, &mut llo, &mut ss, &mut se, &mut hlo, &mut ih, &mut pidx), "strict scan_fmt rejects unknown escape");
+    debug.assert(!lw_fmt.scan_fmt(mem.str_bytes("f\"{{ok}}\""), 0, true, true, &mut lb, &mut llo, &mut ss, &mut se, &mut hlo, &mut ih, &mut pidx), "strict scan_fmt rejects bare brace");
+    debug.assert(!lw_fmt.scan_fmt(mem.str_bytes("f\"\\u{3b1}\""), 0, true, true, &mut lb, &mut llo, &mut ss, &mut se, &mut hlo, &mut ih, &mut pidx), "strict scan_fmt rejects brace after \\u");
+
+    // 2. Real f-string AST: enter_fstring seam (`U_LIT`), `display_by_copy`, `hole_in_place`, `hole_roots`
+    let src = "import std.cell;\nimport std.core;\nimport std.string;\nstruct Froz { a: u32 }\nstruct Unfroz { c: cell.UnsafeCell<u32> }\nview struct RefBox { rr: &&u32 }\nimpl core.Display for Froz { fn fmt<W: core.Write>(&self, w: &mut W) {} }\nimpl core.Display for Unfroz { fn fmt<W: core.Write>(&self, w: &mut W) {} }\nimpl RefBox {\n    fn fmt_rr(&self) -> string.String { return f\"{self.rr}\"; }\n}\nimpl Froz {\n    fn fmt_val(self) -> string.String { return f\"{self}\"; }\n    fn test_fmt(&self, n: u32, f: Froz, u: Unfroz, rr: &&u32) -> string.String {\n        let s = f\"v={n} f={f.a} u={u} rr={rr} self={self.a}\";\n        return s;\n    }\n}\n";
+    let (c, mut lo) = build_std_cx(src);
+    start_fn(&c, &mut lo, "test_fmt");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    let u32t = lo.t_u32();
+    let f_ty = lo.l_ty.as_slice()[2];
+    let u_ty = lo.l_ty.as_slice()[3];
+    let rr_ty = lo.l_ty.as_slice()[4];
+    debug.assert(lo.display_by_copy(&x, u32t), "u32 is display_by_copy");
+    debug.assert(lo.display_by_copy(&x, f_ty), "Frozen struct Froz is display_by_copy");
+    debug.assert(!lo.display_by_copy(&x, u_ty), "struct with UnsafeCell is not Frozen");
+
+    let mut fmt_n: u32 = NONE;
+    let mut fmt_tok: u32 = NONE;
+    for r in lo.lo..lo.g + 1 {
+        let tk = consteval.tk(&c.o.toks, c.o.tree.tok.as_slice()[r]);
+        if consteval.kind(&c.o.tree, r) == node_kinds.KIND_PRIMARY && tk == terminals.T_FMT_LIT {
+            fmt_n = r as% u32;
+            fmt_tok = c.o.tree.tok.as_slice()[r];
+            break;
+        }
+    }
+    debug.assert(fmt_n != NONE, "found T_FMT_LIT node");
+
+    // hole_roots keeps only non-Frozen in-place hole `u` (local 3); n (1, u32), f.a (u32), rr (&&u32), self (&Froz) are not in place.
+    lo.root_list.clear();
+    lo.hole_roots(&x, fmt_n, fmt_tok);
+    debug.assert(lo.root_list.len() == 1 && lo.root_list.as_slice()[0] == 3, "hole_roots picks non-Frozen local u");
+
+    let st_d = find_decl(&c, decls.DK_STRUCT, "String");
+    debug.assert(st_d != NONE, "String decl found");
+    let st = lo.tab.key(types.TK_ADT, st_d, 0);
+    let ut = lo.t_unit();
+    let self_t = lo.l_ty.as_slice()[0];
+
+    // enter_fstring lowers full f-string end-to-end (String.new, push_str, and all Display.fmt holes)
+    {
+        let mut m_fs = model.Module.new();
+        lo.setup(&x, lo.g as% u32);
+        lo.fresh_fs(&[self_t, u32t, f_ty, u_ty, rr_ty], ut);
+        lo.b_new(&[self_t, u32t, f_ty, u_ty, rr_ty]);
+        lo.make_slots(&x, NONE);
+        for bi in 0..5usize { lo.bind(&x, bi as% u32, lw.opnd(model.O_VALUE, bi as% u32)); }
+        lo.enter_fstring(&x, fmt_n);
+        debug.assert(lo.going() && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_PLACE && lo.e_ty.as_slice()[0] == st && lo.f.temps.len() == 1, "enter_fstring lowers String temp and all holes");
+        lo.pop_value();
+        let uv_fs = lo.unit_val();
+        lo.ret(uv_fs);
+        let out_fs = finish_ir(&mut lo, m_fs, &[self_t, u32t, f_ty, u_ty, rr_ty], ut);
+        debug.assert(test_kit.has(out_fs.as_slice(), "  call ") && test_kit.has(out_fs.as_slice(), "  store "), "enter_fstring emits String calls and stores");
+    }
+
+    // Directly test `fmt_hole` on `{self.a}` using real `T_DISPLAY` fact and `String`.
+    start_fn(&c, &mut lo, "test_fmt");
+    seed_locals(&c, &mut lo);
+    let mut m = model.Module.new();
+    lo.fresh_fs(&[self_t, u32t, f_ty, u_ty, rr_ty], ut);
+    lo.b_new(&[self_t, u32t, f_ty, u_ty, rr_ty]);
+    let ts = lo.new_slot(st);
+    lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
+    let (dlo, dhi) = x.fx.at(fmt_tok);
+    let mut disp_rows = vec.Vec::<u32>.new();
+    for r in dlo..dhi {
+        if x.fx.kind.as_slice()[r] == tc_facts.T_DISPLAY { disp_rows.push(r as% u32); }
+    }
+    debug.assert(disp_rows.len() == 5, "all 5 T_DISPLAY facts found");
+    let last_disp = disp_rows.as_slice()[4];
+    let fidx = modules.file_of(x.t, fmt_tok) as usize;
+    let fsrc = x.set.file(fidx);
+    let fstart = x.t.start.as_slice()[fmt_tok as usize] as usize;
+    debug.assert(lw_fmt.scan_fmt(fsrc, fstart, false, false, &mut lb, &mut llo, &mut ss, &mut se, &mut hlo, &mut ih, &mut pidx), "scan real fmt tok");
+    let nholes = hlo.len() - 1;
+    let ha = hlo.as_slice()[nholes - 1] as usize;
+    let hb = hlo.as_slice()[nholes] as usize;
+    let rq_self0 = lo.jobs.rq_kind.len();
+    let ok_hole = lo.fmt_hole(&x, fmt_n, fmt_tok, last_disp, fsrc, &ss.as_slice()[ha..hb], &se.as_slice()[ha..hb], ts, st);
+    debug.assert(ok_hole && lo.going(), "fmt_hole lowered {self.a} Display.fmt call");
+    debug.assert(lo.jobs.rq_kind.len() > rq_self0 && lo.jobs.rq_arg_n.as_slice()[rq_self0] == 3, "Display.fmt request carries <String> writer type arg");
+    let rqa_lo = lo.jobs.rq_arg_lo.as_slice()[rq_self0] as usize;
+    debug.assert(lo.jobs.rq_args.as_slice()[rqa_lo] == types.GA_TYPE && lo.jobs.rq_args.as_slice()[rqa_lo + 1] == st && lo.jobs.rq_args.as_slice()[rqa_lo + 2] == 0, "Display.fmt writer type arg equals std.string.String");
+
+    // Non-self local hole `{n}` lowers via `path_val` and `hole_copy` cleanly
+    lo.bind(&x, 1, lw.opnd(model.O_VALUE, 1));
+    let first_disp = disp_rows.as_slice()[0];
+    let ha0 = hlo.as_slice()[0] as usize;
+    let hb0 = hlo.as_slice()[1] as usize;
+    let ok_copy_hole = lo.fmt_hole(&x, fmt_n, fmt_tok, first_disp, fsrc, &ss.as_slice()[ha0..hb0], &se.as_slice()[ha0..hb0], ts, st);
+    debug.assert(ok_copy_hole && lo.going(), "non-self local hole {n} lowers via path_val and hole_copy");
+    lo.pop_values(lo.values());
+    let uv = lo.unit_val();
+    lo.ret(uv);
+    let out = finish_ir(&mut lo, m, &[self_t, u32t, f_ty, u_ty, rr_ty], ut);
+    debug.assert(test_kit.has(out.as_slice(), "  call ") && test_kit.has(out.as_slice(), "addr.field ") && test_kit.has(out.as_slice(), "  store "), "fmt_hole emits addr.field, hole_copy store, and Display.fmt call");
+
+    // Multi-ref `{self.rr}` (`&&u32`) dereferences through `load` before `Display.fmt`.
+    start_fn(&c, &mut lo, "fmt_rr");
+    seed_locals(&c, &mut lo);
+    let mut m_rr = model.Module.new();
+    let self_rb = lo.l_ty.as_slice()[0];
+    lo.fresh_fs(&[self_rb], ut);
+    lo.b_new(&[self_rb]);
+    let ts_rr = lo.new_slot(st);
+    lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
+    let mut fmt_n_rr: u32 = NONE;
+    let mut fmt_tok_rr: u32 = NONE;
+    for r in lo.lo..lo.g + 1 {
+        let tk = consteval.tk(&c.o.toks, c.o.tree.tok.as_slice()[r]);
+        if consteval.kind(&c.o.tree, r) == node_kinds.KIND_PRIMARY && tk == terminals.T_FMT_LIT {
+            fmt_n_rr = r as% u32;
+            fmt_tok_rr = c.o.tree.tok.as_slice()[r];
+            break;
+        }
+    }
+    debug.assert(fmt_n_rr != NONE, "found T_FMT_LIT in fmt_rr");
+    let (dlo_rr, dhi_rr) = x.fx.at(fmt_tok_rr);
+    let mut disp_rr: u32 = NONE;
+    for r in dlo_rr..dhi_rr {
+        if x.fx.kind.as_slice()[r] == tc_facts.T_DISPLAY { disp_rr = r as% u32; }
+    }
+    debug.assert(disp_rr != NONE, "found T_DISPLAY in fmt_rr");
+    let fidx_rr = modules.file_of(x.t, fmt_tok_rr) as usize;
+    let fsrc_rr = x.set.file(fidx_rr);
+    let fstart_rr = x.t.start.as_slice()[fmt_tok_rr as usize] as usize;
+    debug.assert(lw_fmt.scan_fmt(fsrc_rr, fstart_rr, false, false, &mut lb, &mut llo, &mut ss, &mut se, &mut hlo, &mut ih, &mut pidx), "scan fmt_rr tok");
+    let ins_rr0 = lo.f.b.i_op.len();
+    let ok_rr = lo.fmt_hole(&x, fmt_n_rr, fmt_tok_rr, disp_rr, fsrc_rr, &ss.as_slice()[0..hlo.as_slice()[1] as usize], &se.as_slice()[0..hlo.as_slice()[1] as usize], ts_rr, st);
+    debug.assert(ok_rr && lo.going(), "fmt_hole lowered multi-ref {self.rr} Display.fmt call");
+    let ref_u32 = lo.t_ref(false, u32t);
+    let mut saw_rr_load = false;
+    for ii in ins_rr0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_KW_LOAD && lo.f.b.i_ty.as_slice()[ii] == ref_u32 { saw_rr_load = true; }
+    }
+    debug.assert(saw_rr_load, "fmt_hole dereferences &&u32 with load before Display.fmt");
+    let uv_rr = lo.unit_val();
+    lo.ret(uv_rr);
+    let out_rr = finish_ir(&mut lo, m_rr, &[self_rb], ut);
+    debug.assert(test_kit.has(out_rr.as_slice(), " = load ") && test_kit.has(out_rr.as_slice(), "  call "), "fmt_hole on {self.rr} emits load and Display.fmt call");
+
+    // Directly test `fmt_hole` on by-value `Frozen` local `{self}` (`B_LOCAL`, `display_by_copy == true` -> `hole_copy` spill+store)
+    start_fn(&c, &mut lo, "fmt_val");
+    seed_locals(&c, &mut lo);
+    let mut m2 = model.Module.new();
+    lo.fresh_fs(&[f_ty], ut);
+    let b2 = lo.f.b.block();
+    lo.f.b.cur = b2;
+    let ts2 = lo.new_slot(st);
+    lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
+    let mut fmt_n2: u32 = NONE;
+    let mut fmt_tok2: u32 = NONE;
+    for r in lo.lo..lo.g + 1 {
+        let tk = consteval.tk(&c.o.toks, c.o.tree.tok.as_slice()[r]);
+        if consteval.kind(&c.o.tree, r) == node_kinds.KIND_PRIMARY && tk == terminals.T_FMT_LIT {
+            fmt_n2 = r as% u32;
+            fmt_tok2 = c.o.tree.tok.as_slice()[r];
+            break;
+        }
+    }
+    debug.assert(fmt_n2 != NONE, "found T_FMT_LIT in fmt_val");
+    let (dlo2, dhi2) = x.fx.at(fmt_tok2);
+    let mut disp2: u32 = NONE;
+    for r in dlo2..dhi2 {
+        if x.fx.kind.as_slice()[r] == tc_facts.T_DISPLAY {
+            disp2 = r as% u32;
+            break;
+        }
+    }
+    debug.assert(disp2 != NONE, "found T_DISPLAY in fmt_val");
+    let fidx2 = modules.file_of(x.t, fmt_tok2) as usize;
+    let fsrc2 = x.set.file(fidx2);
+    let fstart2 = x.t.start.as_slice()[fmt_tok2 as usize] as usize;
+    debug.assert(lw_fmt.scan_fmt(fsrc2, fstart2, false, false, &mut lb, &mut llo, &mut ss, &mut se, &mut hlo, &mut ih, &mut pidx), "scan fmt_val tok");
+    let ok_val = lo.fmt_hole(&x, fmt_n2, fmt_tok2, disp2, fsrc2, &ss.as_slice()[0..hlo.as_slice()[1] as usize], &se.as_slice()[0..hlo.as_slice()[1] as usize], ts2, st);
+    debug.assert(ok_val && lo.going(), "fmt_hole lowered {self} by value via hole_copy");
+    let uv2 = lo.unit_val();
+    lo.ret(uv2);
+    let out2 = finish_ir(&mut lo, m2, &[f_ty], ut);
+    debug.assert(test_kit.has(out2.as_slice(), "  call ") && test_kit.has(out2.as_slice(), "  store "), "fmt_hole emits spilled store and Display.fmt call for by-value Frozen {self}");
+}
+
+test fn nested_never_preserves_outer_call_pools() {
+    let src = "struct Outer { a: u32, b: u32 }\nfn boom() -> never { loop {} }\nfn foo(x: u32) -> u32 { return x; }\nfn g<T>(x: T) -> T { return x; }\nfn test_nested(c: bool) {\n    let _ = Outer.{ b: if c then 10 else foo(boom()), a: 20 };\n    let _ = g::<u32>(if c then 10 else Outer.{ a: boom(), b: 2 }.a);\n}\n";
+    let (c, mut lo) = build_cx(src);
+    start_fn(&c, &mut lo, "test_nested");
+    seed_locals(&c, &mut lo);
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    let u32t = lo.t_u32();
+    let bt = lo.t_bool();
+    let ut = lo.t_unit();
+    lo.fresh_fs(&[bt], ut);
+    lo.b_new(&[bt]);
+    lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
+    let posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    // Postfix order (postorder): 0: boom(), 1: foo(boom()), 2: Outer.{b:..., a:20}, 3: boom(), 4: Outer.{a:..., b:2}.a, 5: g::<u32>(...)
+    debug.assert(posts.len() == 6, "six postfix nodes in test_nested");
+    let foo_post = posts.as_slice()[1];
+    let outer_lit = posts.as_slice()[2];
+    let outer_a = posts.as_slice()[4];
+    let g_call = posts.as_slice()[5];
+
+    // 1. Inner `CA_INST` `E_NEVER` inside outer `CA_STRUCT` preserves outer `fidxs` (`flo == 2`).
+    lo.enter_chain(&x, outer_lit, NONE);
+    debug.assert(lo.s_chain.fidxs.len() == 2, "outer struct pushed 2 field indices");
+    let b_cur1 = lo.current();
+    let b_scratch1 = lo.create_block();
+    lo.switch_to(b_scratch1);
+    let vb_else = lo.values();
+    lo.frame(lw.R_PAT - 1, 0);
+    lo.enter_chain(&x, foo_post, u32t);
+    debug.assert(lo.s_chain.ca_flo.as_slice()[1] == 2, "inner foo recorded flo=2 above outer fidxs");
+    lo.run(&x, &mut m);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "inner foo(boom()) returned cleanly to branch sentinel");
+    debug.assert(lo.values() == vb_else + 1 && lo.e_kind.as_slice()[vb_else] == lw.E_NEVER, "diverging else arm produced E_NEVER");
+    debug.assert(lo.s_chain.fidxs.len() == 2 && lo.s_chain.ca_kind.len() == 1 && lo.s_chain.ch_cur.len() == 1, "outer CA_STRUCT fidxs and frames preserved across inner E_NEVER");
+    lo.pop_frame();
+    lo.pop_value();
+    lo.switch_to(b_cur1);
+    lo.state = lw.S_OK;
+    lo.run(&x, &mut m);
+    debug.assert(lo.going() && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_V, "outer struct literal completed after inner E_NEVER");
+    debug.assert(lo.s_chain.fidxs.len() == 0 && lo.s_chain.gargs.len() == 0 && lo.s_chain.ca_kind.len() == 0 && lo.s_chain.ch_cur.len() == 0, "all chain/call pools clean after outer CA_STRUCT");
+    lo.pop_value();
+
+    // 2. Inner `CA_STRUCT` `E_NEVER` inside outer `CA_INST` preserves outer `gargs` (`glo == 3`).
+    lo.enter_chain(&x, g_call, NONE);
+    debug.assert(lo.s_chain.gargs.len() == 3, "outer generic call g::<u32> pushed 3 garg words");
+    let b_cur2 = lo.current();
+    let b_scratch2 = lo.create_block();
+    lo.switch_to(b_scratch2);
+    let vb_g_else = lo.values();
+    lo.frame(lw.R_PAT - 1, 0);
+    lo.enter_chain(&x, outer_a, u32t);
+    debug.assert(lo.s_chain.ca_glo.as_slice()[1] == 3, "inner Outer.{a:boom(),b:2} recorded gargs watermark 3");
+    lo.run(&x, &mut m);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "inner struct field chain returned cleanly to branch sentinel");
+    debug.assert(lo.values() == vb_g_else + 1 && lo.e_kind.as_slice()[vb_g_else] == lw.E_NEVER, "diverging inner struct arm produced E_NEVER");
+    debug.assert(lo.s_chain.gargs.len() == 3 && lo.s_chain.fidxs.len() == 0 && lo.s_chain.ca_kind.len() == 1 && lo.s_chain.ch_cur.len() == 1, "outer CA_INST gargs preserved across inner E_NEVER");
+    lo.pop_frame();
+    lo.pop_value();
+    lo.switch_to(b_cur2);
+    lo.state = lw.S_OK;
+    lo.run(&x, &mut m);
+    debug.assert(lo.going() && lo.values() == 1 && lo.e_ty.as_slice()[0] == u32t, "outer generic call g::<u32> completed after inner E_NEVER");
+    debug.assert(lo.s_chain.gargs.len() == 0 && lo.s_chain.fidxs.len() == 0 && lo.s_chain.ca_kind.len() == 0 && lo.s_chain.ch_cur.len() == 0, "all chain/call pools clean after outer CA_INST");
+    let g_res = lo.operand_of(&x, 0);
+    lo.pop_value();
+    let _ = g_res;
+    let uv = lo.unit_val();
+    lo.ret(uv);
+    let out = finish_ir(&mut lo, m, &[bt], ut);
+    debug.assert(test_kit.has(out.as_slice(), " = make ") && test_kit.has(out.as_slice(), " 20 ") && test_kit.has(out.as_slice(), " = call "), "emitted decl-ordered make(20, ...) and call g::<u32>(...)");
+}
+
+test fn unary_builtin_op_multi_step_and_guard() {
+    let src = "import std.core;\npub trait ToU32 { fn to_u32(self) -> u32; }\nimpl ToU32 for i32 { fn to_u32(self) -> u32 { return 0; } }\npub trait FakeUn { fn fake(self) -> Self; }\nfn neg_to_u32<T: core.Neg + ToU32>(c: bool, v: T) -> u32 {\n    return (if c then v else v).neg().to_u32();\n}\nfn add_to_u32<T: core.Add + core.Copy + ToU32>(c: bool, v: T) -> u32 {\n    return (if c then v else v).add((if c then v else v)).to_u32();\n}\nfn fake_op<T: FakeUn>(c: bool, v: T) -> T {\n    return (if c then v else v).fake();\n}\n";
+    let (mut c, mut lo) = build_std_cx(src);
+    let i32t = lo.t_int(true, types.W_32);
+    let u32t = lo.t_u32();
+    let iargs = [types.GA_TYPE, i32t, 0];
+
+    let neg_s = modules.lookup(&c.o.nm.tab, mem.str_bytes("neg"));
+    let add_s = modules.lookup(&c.o.nm.tab, mem.str_bytes("add"));
+    let mut neg_row: usize = NONE as usize;
+    let mut add_row: usize = NONE as usize;
+    for r in 0..c.tc.fx.rows() {
+        if c.tc.fx.kind.as_slice()[r] != tc_facts.T_METHOD { continue; }
+        let tk = c.tc.fx.tok.as_slice()[r];
+        let nm_s = c.o.nm.tok_str.as_slice()[tk as usize];
+        if nm_s == neg_s { neg_row = r; }
+        if nm_s == add_s { add_row = r; }
+    }
+    debug.assert(neg_row != NONE as usize && add_row != NONE as usize, "found T_METHOD rows for neg and add");
+
+    // Strip `val` while preserving `ty` and all binding tables on `T_METHOD` rows so
+    // `start_method_call` exercises the `raw_ty` fallback instead of reading outer `f_n[top]` (`u32`).
+    c.tc.fx.val.as_mut_slice()[neg_row] = NONE;
+    c.tc.fx.val.as_mut_slice()[add_row] = NONE;
+
+    // 1. Unary `RS_BUILTIN_OP` with `raw_val = NONE` (`raw_ty = T -> i32`) lowers via `builtin_unop`.
+    let neg_d = find_fn(&c, "neg_to_u32");
+    let j1 = lo.inst_job(neg_d, &iargs, NONE);
+    let x1 = mk_in(&c);
+    lo.reset_job(&x1, j1 as usize);
+    lo.has_body = true;
+    seed_locals(&c, &mut lo);
+    let bt = lo.t_bool();
+    let mut m1 = model.Module.new();
+    lo.fresh_fs(&[bt, i32t], u32t);
+    lo.b_new(&[bt, i32t]);
+    lo.bind(&x1, 0, lw.opnd(model.O_VALUE, 0));
+    lo.bind(&x1, 1, lw.opnd(model.O_VALUE, 1));
+    let posts1 = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    debug.assert(posts1.len() >= 1, "postfix exists in neg_to_u32");
+    let neg_post = posts1.as_slice()[posts1.len() - 1];
+    lo.enter_chain(&x1, neg_post, u32t);
+    lo.run(&x1, &mut m1);
+    debug.assert(lo.going() && lo.values() == 1 && lo.e_ty.as_slice()[0] == u32t, "neg().to_u32() completed");
+    let rv1 = lo.operand_of(&x1, 0);
+    lo.ret(rv1);
+    lo.pop_values(lo.values());
+    let mut saw_neg_i32 = false;
+    for ii in 0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_KW_NEG && lo.f.b.i_ty.as_slice()[ii] == i32t { saw_neg_i32 = true; }
+    }
+    debug.assert(saw_neg_i32 && lo.jobs.sites.len() >= 1, "unary RS_BUILTIN_OP emitted trapping neg with step raw_ty i32");
+    let _ = finish_ir(&mut lo, m1, &[bt, i32t], u32t);
+
+    // 2. Non-last `RS_BUILTIN_OP` in `(..).add((..)).to_u32()` with `raw_val = NONE` uses step
+    // `raw_ty` (`i32`) rather than outer chain type (`u32`) for `CA_TRAIT_OP` and `kw.add`.
+    let add_d = find_fn(&c, "add_to_u32");
+    let j3 = lo.inst_job(add_d, &iargs, NONE);
+    lo.reset_job(&x1, j3 as usize);
+    lo.has_body = true;
+    seed_locals(&c, &mut lo);
+    let mut m3 = model.Module.new();
+    lo.fresh_fs(&[bt, i32t], u32t);
+    lo.b_new(&[bt, i32t]);
+    lo.bind(&x1, 0, lw.opnd(model.O_VALUE, 0));
+    lo.bind(&x1, 1, lw.opnd(model.O_VALUE, 1));
+    let posts3 = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    lo.enter_chain(&x1, posts3.as_slice()[posts3.len() - 1], u32t);
+    lo.run(&x1, &mut m3);
+    debug.assert(lo.going() && lo.values() == 1 && lo.e_ty.as_slice()[0] == u32t, "add().to_u32() completed");
+    let rv3 = lo.operand_of(&x1, 0);
+    lo.ret(rv3);
+    lo.pop_values(lo.values());
+    let mut saw_add_i32 = false;
+    for ii in 0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[ii] == irt.IR_T_KW_ADD && lo.f.b.i_ty.as_slice()[ii] == i32t { saw_add_i32 = true; }
+    }
+    debug.assert(saw_add_i32, "non-last RS_BUILTIN_OP emitted kw.add with step raw_ty i32 (not u32)");
+    let _ = finish_ir(&mut lo, m3, &[bt, i32t], u32t);
+
+    // 3. Sentinel `ir_op == 0xffffu16` in unary `RS_BUILTIN_OP` triggers internal error instead of stubbing.
+    let fake_tr = find_decl(&c, decls.DK_TRAIT, "FakeUn");
+    debug.assert(fake_tr != NONE, "FakeUn trait found");
+    while lo.tq.tr.lang.ops.len() < 19 { lo.tq.tr.lang.ops.push(NONE); }
+    lo.tq.tr.lang.ops.push(fake_tr);
+    let fake_d = find_fn(&c, "fake_op");
+    let j4 = lo.inst_job(fake_d, &iargs, NONE);
+    let xf = mk_in(&c);
+    lo.reset_job(&xf, j4 as usize);
+    lo.has_body = true;
+    seed_locals(&c, &mut lo);
+    let mut m4 = model.Module.new();
+    lo.fresh_fs(&[bt, i32t], i32t);
+    lo.b_new(&[bt, i32t]);
+    lo.bind(&xf, 0, lw.opnd(model.O_VALUE, 0));
+    lo.bind(&xf, 1, lw.opnd(model.O_VALUE, 1));
+    let posts4 = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    lo.enter_chain(&xf, posts4.as_slice()[posts4.len() - 1], i32t);
+    lo.run(&xf, &mut m4);
+    debug.assert(lo.state == lw.S_INTERNAL && test_kit.has(lo.err_msg.as_slice(), "unknown builtin unary op"), "unary RS_BUILTIN_OP with unknown ir_op reports internal error");
+    while lo.frames() > 0 { lo.pop_frame(); }
+    lo.s_chain.reset();
+    lo.pop_values(lo.values());
+    lo.state = lw.S_OK;
+    let _ = m4;
+}

@@ -4,8 +4,7 @@
 // states of a job and of the assembly after the last one, the fn stack of closure bodies, the
 // owners, the loops, scopes, and saved environments of a fn, the builder rows, the job list
 // with its pools, the statics, the key of a value in the drop schedule, the reason words, the
-// frame dispatch into the files' entries, and a whole run over a program while no form is
-// lowered yet (every body a `?` with its reason).
+// frame dispatch into the files' entries, and a whole run over a program.
 import bkinds;
 import captures;
 import consteval;
@@ -560,11 +559,20 @@ test fn jobs_and_their_rows() {
 }
 
 test fn a_frame_reaches_its_file() {
-    let mut p = prog("fn main() {}\n");
+    let mut p = prog("fn main() { let _ = 1u32; }\n");
     let mut m = model.Module.new();
+    let mut d_main: u32 = NONE;
+    for d in 0..p.o.ds.decls() {
+        if p.m.of_decl.as_slice()[d] != NONE { d_main = d as% u32; }
+    }
+    debug.assert(d_main != NONE, "main decl found");
+    let none = vec.Vec::<u32>.new();
+    let j = p.lo.inst_job(d_main, none.as_slice(), NONE);
     let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
-    let ops = [lw.F_EXPR, lw.F_ARGS, lw.F_PAT, lw.F_MATCH, lw.F_FOR, lw.F_CLOSURE, lw.F_ENTRY, lw.F_VEC, lw.F_BODY, lw.R_FN_BODY, lw.F_GLUE, lw.R_FN_GLUE, lw.F_UNBUILT, lw.R_FN_DISPATCH, lw.R_END, 0];
-    let why = [lw.U_CORE, lw.U_CALLX, lw.U_PAT, lw.U_MATCH, lw.U_LOOP, lw.U_CLOSURE, lw.U_CONTRACT, lw.U_SIMD, lw.U_SCHED, lw.U_FORM, lw.U_GLUE, lw.U_GLUE, lw.U_DISPATCH, lw.U_DISPATCH, lw.U_FORM, lw.U_FORM];
+    p.lo.reset_job(&x, j as usize);
+    p.lo.has_body = true;
+    let ops = [lw.R_CHAIN - 1, lw.R_PAT - 1, lw.F_PAT, lw.F_MATCH, lw.F_FOR, lw.F_CLOSURE, lw.F_ENTRY, lw.F_VEC, lw.R_FN_BODY, lw.R_FN_GLUE, lw.F_UNBUILT, lw.R_FN_DISPATCH, lw.R_END, 0];
+    let why = [lw.U_FORM, lw.U_FORM, lw.U_PAT, lw.U_MATCH, lw.U_LOOP, lw.U_CLOSURE, lw.U_CONTRACT, lw.U_SIMD, lw.U_FORM, lw.U_FORM, lw.U_DISPATCH, lw.U_DISPATCH, lw.U_FORM, lw.U_FORM];
     for k in 0..ops.len() {
         p.lo.state = lw.S_OK;
         p.lo.frame(ops[k], 0);
@@ -573,23 +581,50 @@ test fn a_frame_reaches_its_file() {
         debug.assert(p.lo.frames() == 1, "a refused job's frames wait for the job's end");
         p.lo.pop_frame();
     }
+    p.lo.state = lw.S_OK;
+    let u_ty = p.lo.t_unit();
+    p.lo.fresh_fs(none.as_slice(), u_ty);
+    p.lo.b_new(none.as_slice());
+    p.lo.push_args(NONE);
+    p.lo.run(&x, &mut m);
+    debug.assert(p.lo.state == lw.S_OK && p.lo.frames() == 0, "F_ARGS reaches args_frame and finishes");
+    let mut lit_n: u32 = NONE;
+    for r in p.lo.lo..p.lo.g + 1 {
+        if consteval.kind(&p.o.tree, r) == node_kinds.KIND_PRIMARY && consteval.tk(&p.o.toks, p.o.tree.tok.as_slice()[r]) == terminals.T_INT_LIT {
+            lit_n = r as% u32;
+        }
+    }
+    debug.assert(lit_n != NONE, "literal node found");
+    p.lo.push_expr(lit_n, NONE);
+    p.lo.run(&x, &mut m);
+    debug.assert(p.lo.state == lw.S_OK && p.lo.frames() == 0 && p.lo.values() == 1, "F_EXPR reaches core_frame and lowers literal");
+    p.lo.pop_value();
+    p.lo.frame(lw.F_GLUE, 0);
+    let u32_ty = p.lo.t_u32();
+    p.lo.f_a.as_mut_slice()[0] = u32_ty;
+    p.lo.run(&x, &mut m);
+    debug.assert(p.lo.state == lw.S_OK && p.lo.frames() == 0 && p.lo.jobs.fo_k.len() == 1, "F_GLUE reaches glue_frame and emits drop glue");
+    p.lo.push_body(p.lo.g as% u32);
+    p.lo.run(&x, &mut m);
+    debug.assert(p.lo.state == lw.S_OK && p.lo.frames() == 0 && p.lo.jobs.fo_k.len() == 2, "F_BODY reaches fn_frame and lowers body");
     // the entry points of the syntax forms: each form's file answers
     p.lo.state = lw.S_OK;
     p.lo.enter_expr(&x, 0, NONE);
-    debug.assert(p.lo.state != lw.S_OK, "a row that is no expression, or a form not written");
+    debug.assert(p.lo.state == lw.S_INTERNAL, "a row that is no expression reports internal error");
 }
 
 test fn every_body_is_a_job_with_its_reason() {
     let r = lowered("struct P { a: u32 }\n\nfn get(p: &P) -> u32 {\n    return p.a;\n}\n\nfn id<T>(x: T) -> T {\n    return x;\n}\n\nfn main() {\n    let p = P.{ a: 1 };\n    let _ = id::<u32>(get(&p));\n}\n");
-    debug.assert(r.done && r.partial, "the run ends, not whole");
-    debug.assert(r.jobs == 2 && r.refused == 2, "one job per non-generic root body, none lowered");
+    debug.assert(r.done && r.partial, "the run ends, partial at unimplemented pat binding");
+    debug.assert(r.jobs == 2 && r.refused == 1, "get lowers cleanly while main stops at let p");
     debug.assert(test_kit.has(r.text.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" debug lowered ?\n"), "the first line is marked");
-    debug.assert(count(r.text.as_slice(), "\njob d") == 0 && count(r.text.as_slice(), " ? sched instance_flags\n") == 2, "each root fn header carries the first part not written");
-    debug.assert(count(r.text.as_slice(), "\nfn @") == 2, "both root fn headers assembled");
+    debug.assert(count(r.text.as_slice(), "\njob d") == 0 && count(r.text.as_slice(), " ? pat pat_frame\n") == 1, "only main refuses at pat_frame");
+    debug.assert(count(r.text.as_slice(), "\nfn @") == 2 && test_kit.has(r.text.as_slice(), "addr.field "), "get body lowered and both root fn headers assembled");
 }
 
 test fn a_body_with_an_error_is_never_lowered() {
     let r = lowered("fn bad() -> u32 {\n    return true;\n}\n\nfn main() {}\n");
-    debug.assert(r.done && r.jobs == 1 && r.refused == 1, "error body excluded from roots, main refused");
-    debug.assert(count(r.text.as_slice(), " ? sched instance_flags\n") == 1, "only main queued");
+    debug.assert(r.done && !r.partial && r.jobs == 1 && r.refused == 0, "error body excluded from roots, main lowered");
+    debug.assert(test_kit.has(r.text.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" debug lowered\n"), "whole module header has no marker");
+    debug.assert(count(r.text.as_slice(), "\nfn @") == 1 && count(r.text.as_slice(), " ? ") == 0, "only main lowered");
 }

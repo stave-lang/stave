@@ -1,47 +1,794 @@
 // The primaries of lowering (`lw`): literals, parenthesized expressions, tuple and array
 // values (with the in-place fill of a repeat), `unsafe` expressions, the value of a name (a
-// local, a const, a static, a fn item), and the forms a primary hands on (a closure literal:
-// `F_CLOSURE`; an f-string: `lw_fmt`). Not written yet: every fn here answers `stub`.
+// local, a const, a static, a fn item, a unit variant), and forwarding closures and f-strings.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
 import lw;
+import lw_core_st;
+import resolve;
+import sigs;
+import tc_facts;
+import ir.generated.intrinsic_table;
+import ir.generated.ir_text_terminals;
+import ir.model;
+import ir.types;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+const REPEAT_MAKE_MAX: u64 = 16;
+
+// Const aggregate rebuild tasks (explicit non-recursive stack in `const_use`).
+const CU_BUILD: u8 = 0;
+const CU_MAKE: u8 = 1;
+
+// Decodes escaped string literal body `b` (quotes excluded) into `out` per grammar rule
+// `Escape`.
+fn decode_str_bytes(b: &[u8], out: &mut vec.Vec<u8>) -> bool {
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c != 92 {
+            out.push(c);
+            i = i + 1;
+            continue;
+        }
+        if i + 1 >= b.len() { return false; }
+        let e = b[i + 1];
+        let mut end = i + 2;
+        if e == 120 {
+            end = i + 4;
+        } else if e == 117 {
+            if end >= b.len() || b[end] != 123 { return false; }
+            while end < b.len() && b[end] != 125 {
+                end = end + 1;
+            }
+            if end >= b.len() { return false; }
+            end = end + 1;
+        }
+        if end > b.len() { return false; }
+        let (cnt, u) = consteval.unescape(&b[i..end]);
+        if cnt != 1 { return false; }
+        i = end;
+        if u <= 0x7f {
+            out.push(u as% u8);
+        } else if u <= 0x7ff {
+            out.push((0xc0 | (u >> 6)) as% u8);
+            out.push((0x80 | (u & 0x3f)) as% u8);
+        } else if u <= 0xffff {
+            out.push((0xe0 | (u >> 12)) as% u8);
+            out.push((0x80 | ((u >> 6) & 0x3f)) as% u8);
+            out.push((0x80 | (u & 0x3f)) as% u8);
+        } else {
+            out.push((0xf0 | (u >> 18)) as% u8);
+            out.push((0x80 | ((u >> 12) & 0x3f)) as% u8);
+            out.push((0x80 | ((u >> 6) & 0x3f)) as% u8);
+            out.push((0x80 | (u & 0x3f)) as% u8);
+        }
+    }
+    return true;
+}
 
 impl lw.Lower {
+    pub fn lit_frame(&mut self, x: &lw.In, top: usize, op: u8) {
+        if op == lw_core_st.FC_TUPLE || op == lw_core_st.FC_ARRAY {
+            self.f_elems(x, top, op == lw_core_st.FC_ARRAY);
+        } else if op == lw_core_st.FC_REPEAT {
+            self.f_repeat(x, top);
+        } else {
+            self.unsupported(lw.U_FORM, "frame");
+        }
+    }
+
     // The primary at row n that is no path head, with the wanted type. Leaves 1 value.
     pub fn enter_primary(&mut self, x: &lw.In, n: u32, want: u32) {
-        self.stub(lw.U_LIT, "enter_primary");
+        let a = x.tree.tok.as_slice()[n as usize];
+        let tk = consteval.tk(x.t, a);
+        let ks = x.tree.kids.row(n as usize);
+        if tk == terminals.T_INT_LIT || tk == terminals.T_FLOAT_LIT {
+            let ty = self.nty(x, n);
+            if !self.going() {
+                self.never_value();
+                return;
+            }
+            self.literal(x, a, false, ty);
+            return;
+        }
+        if tk == terminals.T_KW_TRUE || tk == terminals.T_KW_FALSE {
+            let bt = self.t_bool();
+            let v = self.int(if tk == terminals.T_KW_TRUE then 1u64 else 0u64);
+            self.value(v, bt);
+            return;
+        }
+        if tk == terminals.T_CHAR_LIT {
+            let q = consteval.quoted_text(x.t, x.set, x.cut, self.it, a);
+            if q.len() < 2 {
+                self.internal(a, "malformed char");
+                self.never_value();
+                return;
+            }
+            let (cnt, cp) = consteval.unescape(&q[1..q.len() - 1]);
+            if cnt != 1 {
+                self.internal(a, "malformed char");
+                self.never_value();
+                return;
+            }
+            let ct = self.tab.key(types.TK_CHAR, 0, 0);
+            let v = self.int(cp as u64);
+            self.value(v, ct);
+            return;
+        }
+        if tk == terminals.T_STR_LIT {
+            let q = consteval.quoted_text(x.t, x.set, x.cut, self.it, a);
+            if q.len() < 2 {
+                self.internal(a, "malformed string");
+                self.never_value();
+                return;
+            }
+            let mut bytes = vec.Vec::<u8>.with_capacity(q.len());
+            if !decode_str_bytes(&q[1..q.len() - 1], &mut bytes) {
+                self.internal(a, "malformed string");
+                self.never_value();
+                return;
+            }
+            let s = self.string(x, bytes.as_slice());
+            let st = self.tab.key(types.TK_STR, 0, 0);
+            let rt = self.t_ref(false, st);
+            self.value(lw.opnd(model.O_STR, s), rt);
+            return;
+        }
+        if tk == terminals.T_FMT_LIT {
+            self.enter_fstring(x, n);
+            return;
+        }
+        if tk == terminals.T_KW_SELF {
+            let (ulo, uhi) = x.sg.cx.uses.range(self.it, (n as usize - self.base) as% u32);
+            let mut l = if ulo < uhi then self.local_of(x, ulo as% u32) else NONE;
+            if l == NONE {
+                for cand in 0..self.n_locals as usize {
+                    let node = self.l_node.as_slice()[cand] as usize;
+                    if consteval.kind(x.tree, node) != node_kinds.KIND_PARAM { continue; }
+                    if consteval.child(x.tree, self.base, node, node_kinds.KIND_SELF_PARAM) != NONE {
+                        l = cand as% u32;
+                        break;
+                    }
+                }
+            }
+            if l == NONE {
+                self.internal(a, "unresolved self");
+                self.never_value();
+                return;
+            }
+            self.local_place(x, l);
+            return;
+        }
+        if tk == terminals.T_L_PAREN {
+            if ks.len() == 0 {
+                self.unit_value();
+                return;
+            }
+            let close = x.mate[a as usize];
+            if ks.len() == 1 && (close == NONE || close == 0 || consteval.tk(x.t, close - 1) != terminals.T_COMMA) {
+                self.push_expr((self.base + ks[0] as usize) as% u32, want);
+                return;
+            }
+            let mark = self.f.holds.len() as% u32;
+            self.frame3(lw_core_st.FC_TUPLE, n, 0, mark, 0);
+            self.push_elem_step(x, n, 0, false);
+            return;
+        }
+        if tk == terminals.T_L_BRACKET {
+            let ty = self.nty(x, n);
+            if !self.going() {
+                self.never_value();
+                return;
+            }
+            if ty == NONE || self.tab.tag_of(ty) != types.TK_ARRAY {
+                self.internal(a, "array type");
+                self.never_value();
+                return;
+            }
+            let rep = ks.len() == 2 && consteval.tk(x.t, x.tree.tok_end.as_slice()[self.base + ks[0] as usize]) == terminals.T_SEMI;
+            if rep {
+                let elem = self.tab.a_of(ty);
+                let into = if self.f.fill_node == n then self.f.fill_local else NONE;
+                self.f.fill_node = NONE;
+                self.f.fill_local = NONE;
+                self.frame3(lw_core_st.FC_REPEAT, n, into, 0, 0);
+                self.push_expr((self.base + ks[0] as usize) as% u32, elem);
+                return;
+            }
+            if ks.len() == 0 {
+                let none64 = vec.Vec::<u64>.new();
+                let v = self.opn(ir_text_terminals.IR_T_KW_MAKE, ty, none64.as_slice());
+                self.value(v, ty);
+                return;
+            }
+            let mark = self.f.holds.len() as% u32;
+            self.frame3(lw_core_st.FC_ARRAY, n, 0, mark, 0);
+            self.push_elem_step(x, n, 0, true);
+            return;
+        }
+        if tk == terminals.T_KW_FN {
+            let fn_ty = self.nty(x, n);
+            if !self.going() {
+                self.never_value();
+                return;
+            }
+            let mut found = NONE;
+            for r in self.cl_lo..self.cl_hi {
+                if x.cp.node.as_slice()[r as usize] == n {
+                    found = r - self.cl_lo;
+                    break;
+                }
+            }
+            if found == NONE {
+                self.internal(a, "closure body missing");
+                self.never_value();
+                return;
+            }
+            self.push_closure(n, found, fn_ty);
+            return;
+        }
+        let u = x.sg.cx.uses.at_end(self.it, (n as usize - self.base) as% u32, x.t.start.as_slice()[a as usize]);
+        if u != NONE {
+            self.path_val(x, u, a, n);
+            return;
+        }
+        self.internal(a, "unresolved name");
+        self.never_value();
+    }
+
+    fn push_elem_step(&mut self, x: &lw.In, n: u32, k: usize, is_array: bool) {
+        let ks = x.tree.kids.row(n as usize);
+        let c = (self.base + ks[k] as usize) as% u32;
+        let ty = self.nty(x, n);
+        if !self.going() { return; }
+        let mut w = NONE;
+        if is_array {
+            if ty != NONE && self.tab.tag_of(ty) == types.TK_ARRAY { w = self.tab.a_of(ty); }
+        } else if ty != NONE && self.tab.tag_of(ty) == types.TK_TUPLE {
+            let xs = self.tab.x(ty);
+            if k < xs.len() { w = xs[k]; }
+        }
+        if k + 1 < ks.len() {
+            let rf = x.tree.tok.as_slice()[self.base + ks[k + 1] as usize];
+            let rt = x.tree.tok_end.as_slice()[self.base + ks[ks.len() - 1] as usize] - 1;
+            self.push_operand(c, w, rf, rt);
+        } else {
+            self.push_expr(c, w);
+        }
+    }
+
+    fn f_elems(&mut self, x: &lw.In, top: usize, is_array: bool) {
+        let n = self.f_n.as_slice()[top];
+        let k = self.f_a.as_slice()[top] as usize;
+        let mark = self.f_b.as_slice()[top] as usize;
+        let ks = x.tree.kids.row(n as usize);
+        let e = self.values() - 1;
+        let v = self.operand_of(x, e);
+        self.pop_value();
+        if v == lw.NO {
+            self.drop_ops(k);
+            self.pop_frame();
+            self.never_value();
+            return;
+        }
+        self.push_op(v, NONE);
+        let nk = k + 1;
+        if nk < ks.len() {
+            self.f_a.as_mut_slice()[top] = nk as% u32;
+            self.push_elem_step(x, n, nk, is_array);
+            return;
+        }
+        self.release(x, mark);
+        if !self.going() {
+            self.drop_ops(ks.len());
+            self.pop_frame();
+            self.never_value();
+            return;
+        }
+        let mut vs = vec.Vec::<u64>.with_capacity(ks.len());
+        self.ops_out(ks.len(), &mut vs);
+        self.pop_frame();
+        let ty = self.nty(x, n);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        let v = self.opn(ir_text_terminals.IR_T_KW_MAKE, ty, vs.as_slice());
+        self.value(v, ty);
+    }
+
+    fn f_repeat(&mut self, x: &lw.In, top: usize) {
+        let n = self.f_n.as_slice()[top];
+        let into = self.f_a.as_slice()[top];
+        self.pop_frame();
+        let e = self.values() - 1;
+        let v = self.operand_of(x, e);
+        self.pop_value();
+        if v == lw.NO {
+            self.never_value();
+            return;
+        }
+        let ty = self.nty(x, n);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        let elem = self.tab.a_of(ty);
+        let lx = self.tab.x(ty);
+        if lx.len() != 3 || lx[0] != types.GA_VALUE {
+            self.internal(x.tree.tok.as_slice()[n as usize], "array length");
+            self.never_value();
+            return;
+        }
+        let len = ((lx[1] as u64) << 32) | (lx[2] as u64);
+        self.repeat_fill(x, v, elem, ty, len, if into == NONE then lw.NO else into as u64);
     }
 
     // The literal at token tok (negated: neg) as a value of type t. Pushes 1 value.
     pub fn literal(&mut self, x: &lw.In, tok: u32, neg: bool, t: u32) {
-        self.stub(lw.U_LIT, "literal");
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        if t == NONE || t == types.ERR {
+            self.internal(tok, "literal without a type");
+            self.never_value();
+            return;
+        }
+        let tag = self.tab.tag_of(t);
+        if consteval.tk(x.t, tok) == terminals.T_INT_LIT && tag != types.TK_FLOAT {
+            let txt = consteval.tok_text(x.t, x.set, x.cut, self.it, tok, false);
+            let (_, _, suf) = consteval.parse_int(txt);
+            if suf == 255 {
+                self.internal(tok, "malformed literal");
+                self.never_value();
+                return;
+            }
+            let (mut hi, mut lo) = consteval.parse_wide(txt);
+            if neg && (hi != 0 || lo != 0) {
+                lo = 0u64 -% lo;
+                hi = (~hi) +% (if lo == 0 then 1u64 else 0u64);
+            }
+            let v = self.int_wide(hi, lo);
+            self.value(v, t);
+            return;
+        }
+        if tag != types.TK_FLOAT {
+            self.internal(tok, "malformed literal");
+            self.never_value();
+            return;
+        }
+        let ff = self.tab.a_of(t);
+        if ff != 1 && ff != 2 {
+            self.refuse(tok, "f16/bf16 literals are not supported by the IR yet");
+            self.never_value();
+            return;
+        }
+        let txt = consteval.tok_text(x.t, x.set, x.cut, self.it, tok, true);
+        let (ok, mut bits) = consteval.float_read(txt, ff == 1);
+        if !ok {
+            self.internal(tok, "malformed literal");
+            self.never_value();
+            return;
+        }
+        if neg { bits = bits ^ (if ff == 1 then 0x8000_0000u64 else 0x8000_0000_0000_0000u64); }
+        let v = self.konst_f(if ff == 1 then model.C_F32 else model.C_F64, bits);
+        self.value(v, t);
     }
 
-    // A use of const d at token tok: its value made in place. Pushes 1 value.
-    pub fn const_use(&mut self, x: &lw.In, d: u32, tok: u32) {
-        self.stub(lw.U_LIT, "const_use");
+    // Fills the array of type t (len elements of type elem) behind pointer `into` with v.
+    pub fn repeat_fill(&mut self, x: &lw.In, v: u64, elem: u32, t: u32, len: u64, into: u64) {
+        if len <= REPEAT_MAKE_MAX {
+            let mut vs = vec.Vec::<u64>.with_capacity(len as usize);
+            for _ in 0..len as usize {
+                vs.push(v);
+            }
+            let r = self.opn(ir_text_terminals.IR_T_KW_MAKE, t, vs.as_slice());
+            self.value(r, t);
+            return;
+        }
+        let pt = self.t_ref(true, t);
+        let mut s = lw.NO;
+        if into != lw.NO && into < (NONE as u64) && (into as usize) < self.f.slot.len() { s = self.f.slot.as_slice()[into as usize]; }
+        if s == lw.NO { s = self.new_slot(t); }
+        let (ok, sz, _) = self.layout(x, elem);
+        if !ok || sz > 0 {
+            let us = self.t_usize();
+            let head = self.create_block();
+            let hv = self.add_param(head, us);
+            let body = self.create_block();
+            let exit = self.create_block();
+            let z = self.int(0);
+            self.br(head, &[z]);
+            self.switch_to(head);
+            let nn = self.int(len);
+            let bt = self.t_bool();
+            let c = self.op2(ir_text_terminals.IR_T_KW_LT, bt, hv, nn);
+            let none64 = vec.Vec::<u64>.new();
+            self.cbr(c, body, none64.as_slice(), exit, none64.as_slice());
+            self.switch_to(body);
+            let ep = self.t_ref(true, elem);
+            let a = self.op2(ir_text_terminals.IR_T_ADDR_DOT_ELEM, ep, s, hv);
+            let _ = self.inst(ir_text_terminals.IR_T_KW_STORE, NONE, NONE, &[a, v]);
+            let one = self.int(1);
+            let next = self.op2(ir_text_terminals.IR_T_ADD_DOT_WRAP, us, hv, one);
+            self.br(head, &[next]);
+            self.switch_to(exit);
+        }
+        self.place_value(lw.B_MEM, s, pt, NONE, t);
     }
 
-    // The value of the path whose use row is u (`x.sg.cx.uses`), ending at token tok,
-    // for chain node n. Pushes 1 value.
+    // ---------- paths, statics, consts ----------
+
+    // The value of the path whose use row is u (`x.sg.cx.uses`), ending at token tok, for
+    // chain node n. Pushes 1 value.
     pub fn path_val(&mut self, x: &lw.In, u: u32, tok: u32, n: u32) {
-        self.stub(lw.U_LIT, "path_val");
+        let l = self.local_of(x, u);
+        if l != NONE {
+            self.local_place(x, l);
+            return;
+        }
+        if u == NONE {
+            self.internal(tok, "not a value");
+            self.never_value();
+            return;
+        }
+        let tag = x.sg.cx.uses.tag.as_slice()[u as usize];
+        let target = x.sg.cx.uses.target.as_slice()[u as usize];
+        if tag == resolve.TAG_LOCAL {
+            let gp = (self.base + target as usize) as% u32;
+            if consteval.kind(x.tree, gp as usize) == node_kinds.KIND_ENSURES {
+                if self.result_local != NONE {
+                    self.local_place(x, self.result_local);
+                } else {
+                    self.stub(lw.U_CONTRACT, "result");
+                    self.never_value();
+                }
+                return;
+            }
+            if consteval.kind(x.tree, gp as usize) != node_kinds.KIND_GENERIC_PARAM {
+                self.internal(tok, "not a value");
+                self.never_value();
+                return;
+            }
+            let sc = if self.decl != NONE then sigs.scope_of(&x.sg.cx, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
+            let (idx, is_const, _) = consteval.generic_index(&x.sg.cx, x.tree, x.t, x.ds, self.it, gp as usize, sc);
+            if !is_const || idx == NONE {
+                self.internal(tok, "not a value");
+                self.never_value();
+                return;
+            }
+            let gr = sc.row(idx);
+            let raw_ct = if gr != NONE then x.sg.cx.gens.cty.as_slice()[gr as usize] else NONE;
+            let ct = if raw_ct != NONE && raw_ct != types.ERR then self.sub(x, raw_ct) else self.t_usize();
+            if !self.going() {
+                self.never_value();
+                return;
+            }
+            let ai = (idx as usize) * 3;
+            if ai + 2 < self.args.len() && self.args.as_slice()[ai] == types.GA_VALUE {
+                let v = ((self.args.as_slice()[ai + 1] as u64) << 32) | (self.args.as_slice()[ai + 2] as u64);
+                let iv = self.int(v);
+                self.value(iv, ct);
+            } else {
+                self.internal(tok, "unbound const generic");
+                self.never_value();
+            }
+            return;
+        }
+        if tag != resolve.TAG_DECL {
+            self.internal(tok, "not a value");
+            self.never_value();
+            return;
+        }
+        let dk = x.ds.kind.as_slice()[target as usize];
+        if dk == decls.DK_CONST {
+            self.const_use(x, target, tok);
+        } else if dk == decls.DK_STATIC {
+            self.static_place(x, target, tok);
+        } else if dk == decls.DK_FN || dk == decls.DK_METHOD {
+            let end = x.tree.tok_end.as_slice()[n as usize] - 1;
+            let mut r = x.fx.find(end);
+            if r == NONE { r = x.fx.find(tok); }
+            if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_FN {
+                self.internal(tok, "fn value without a target");
+                self.never_value();
+                return;
+            }
+            let fd = x.fx.decl.as_slice()[r as usize];
+            if !self.row_args(x, r, fd, false) {
+                self.never_value();
+                return;
+            }
+            let cargs = mem.replace(&mut self.cargs, vec.Vec::<u32>.new());
+            let ty = self.nty(x, n);
+            if !self.going() {
+                self.cargs = cargs;
+                self.never_value();
+                return;
+            }
+            let f = self.req_inst(x, fd, cargs.as_slice());
+            self.cargs = cargs;
+            self.value(lw.opnd(model.O_FUNC, f), ty);
+        } else if dk == decls.DK_VARIANT {
+            let end = x.tree.tok_end.as_slice()[n as usize] - 1;
+            let r = x.fx.find(end);
+            if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_VARIANT {
+                self.internal(tok, "a variant value without a target");
+                self.never_value();
+                return;
+            }
+            let idx = x.fx.idx.as_slice()[r as usize];
+            let ty = self.sub(x, x.fx.val.as_slice()[r as usize]);
+            if !self.going() {
+                self.never_value();
+                return;
+            }
+            if ty == NONE || self.tab.tag_of(ty) != types.TK_ADT {
+                self.internal(tok, "variant value type");
+                self.never_value();
+                return;
+            }
+            let iv = self.int(idx as u64);
+            let ov = self.opn(ir_text_terminals.IR_T_ENUM_DOT_MAKE, ty, &[iv]);
+            self.value(ov, ty);
+        } else {
+            self.internal(tok, "not a value");
+            self.never_value();
+        }
     }
 
     // Pushes the place of static d, used at token tok.
     pub fn static_place(&mut self, x: &lw.In, d: u32, tok: u32) {
-        self.stub(lw.U_LIT, "static_place");
+        let idx = self.static_of(d);
+        if idx == NONE {
+            let (st, _, _, _) = consteval.const_value(&x.sg.cx, d);
+            if st == consteval.CV_NONE || st == consteval.CV_UNSUP || st == consteval.CV_LAYOUT {
+                self.unsupported(lw.U_CONST_VALUE, "static");
+            } else if st == consteval.CV_FAIL {
+                self.unsupported(lw.U_NOT_CHECKED, "static");
+            } else {
+                self.internal(tok, "static without a value");
+            }
+            self.never_value();
+            return;
+        }
+        let raw_ty = x.sg.cx.ty.as_slice()[d as usize];
+        let ty = self.sub(x, raw_ty);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        let pt = self.t_ptr(true, ty);
+        let id = self.intrinsic(x, intrinsic_table.INTR_STATIC_ADDR);
+        let iv = self.int(idx as u64);
+        let p = self.inst(ir_text_terminals.IR_T_INTR, id, pt, &[iv]);
+        self.place_value(lw.B_MEM, p, pt, NONE, ty);
+    }
+
+    // A use of const d at token tok: its value made in place. Pushes 1 value.
+    pub fn const_use(&mut self, x: &lw.In, d: u32, tok: u32) {
+        let (st, raw_ty, neg, mag) = consteval.const_value(&x.sg.cx, d);
+        if st == consteval.CV_NONE || st == consteval.CV_UNSUP || st == consteval.CV_LAYOUT {
+            self.unsupported(lw.U_CONST_VALUE, "const");
+            self.never_value();
+            return;
+        }
+        if st == consteval.CV_FAIL {
+            self.unsupported(lw.U_NOT_CHECKED, "const");
+            self.never_value();
+            return;
+        }
+        if st != consteval.CV_OK {
+            self.internal(tok, "const without a value");
+            self.never_value();
+            return;
+        }
+        let ty = self.sub(x, raw_ty);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        if self.static_of(d) != NONE {
+            self.static_place(x, d, tok);
+            if !self.going() { return; }
+            let e = self.values() - 1;
+            let o = self.operand_of(x, e);
+            if o == lw.NO {
+                self.set_never(e);
+            } else {
+                self.set_value(e, o, ty);
+            }
+            return;
+        }
+        let (alo, an, arep) = consteval.const_leaves(&x.sg.cx, d);
+        if alo == NONE {
+            let (ok, o) = self.const_scalar_opnd(x, tok, ty, neg, mag, false);
+            if !ok {
+                self.never_value();
+                return;
+            }
+            self.value(o, ty);
+            return;
+        }
+        if self.is_unit(ty) && an == 0 {
+            self.unit_value();
+            return;
+        }
+        if arep {
+            if self.tab.tag_of(ty) != types.TK_ARRAY {
+                self.internal(tok, "const repeat of a type that is not an array");
+                self.never_value();
+                return;
+            }
+            let elem = self.tab.a_of(ty);
+            let lx = self.tab.x(ty);
+            if lx.len() != 3 || lx[0] != types.GA_VALUE {
+                self.internal(tok, "const repeat array length");
+                self.never_value();
+                return;
+            }
+            let len = ((lx[1] as u64) << 32) | (lx[2] as u64);
+            let (ok, elem_op) = self.const_build_agg(x, tok, elem, alo, an);
+            if !ok {
+                self.never_value();
+                return;
+            }
+            self.repeat_fill(x, elem_op, elem, ty, len, lw.NO);
+            return;
+        }
+        let (ok, o) = self.const_build_agg(x, tok, ty, alo, an);
+        if !ok {
+            self.never_value();
+            return;
+        }
+        self.value(o, ty);
+    }
+
+    fn const_scalar_opnd(&mut self, x: &lw.In, tok: u32, ty: u32, neg: bool, mag: u64, bits_done: bool) -> (bool, u64) {
+        let _ = x;
+        let tag = self.tab.tag_of(ty);
+        if tag == types.TK_FLOAT {
+            let ff = self.tab.a_of(ty);
+            if ff != 1 && ff != 2 {
+                self.refuse(tok, "f16/bf16 constants are not supported");
+                return (false, lw.NO);
+            }
+            let mut bits = mag;
+            if !bits_done && neg { bits = bits ^ (if ff == 1 then 0x8000_0000u64 else 0x8000_0000_0000_0000u64); }
+            return (true, self.konst_f(if ff == 1 then model.C_F32 else model.C_F64, bits));
+        }
+        if tag == types.TK_BOOL { return (true, self.int(if mag != 0 then 1u64 else 0u64)); }
+        if tag == types.TK_CHAR { return (true, self.int(mag)); }
+        if tag == types.TK_INT {
+            let lo = if neg && mag != 0 then 0u64 -% mag else mag;
+            let hi = if neg && mag != 0 then 0xffff_ffff_ffff_ffffu64 else 0u64;
+            return (true, self.int_wide(hi, lo));
+        }
+        self.unsupported(lw.U_CONST_VALUE, "const");
+        return (false, lw.NO);
+    }
+
+    fn const_build_agg(&mut self, x: &lw.In, tok: u32, root_ty: u32, alo: u32, an: u32) -> (bool, u64) {
+        let mut act = vec.Vec::<u8>.new();
+        let mut wty = vec.Vec::<u32>.new();
+        let mut wcnt = vec.Vec::<u32>.new();
+        let mut vals = vec.Vec::<u64>.new();
+        act.push(CU_BUILD);
+        wty.push(root_ty);
+        wcnt.push(0);
+        let mut pos = alo as usize;
+        let end = pos + an as usize;
+        let pneg = x.sg.cx.consts.pneg.as_slice();
+        let pmag = x.sg.cx.consts.pmag.as_slice();
+        while act.len() > 0 && self.going() {
+            let top = act.len() - 1;
+            let a = act.as_slice()[top];
+            let ty = wty.as_slice()[top];
+            let cnt = wcnt.as_slice()[top] as usize;
+            act.truncate(top);
+            wty.truncate(top);
+            wcnt.truncate(top);
+            if a == CU_MAKE {
+                let lo = vals.len() - cnt;
+                let made = self.opn(ir_text_terminals.IR_T_KW_MAKE, ty, &vals.as_slice()[lo..vals.len()]);
+                vals.truncate(lo);
+                vals.push(made);
+                continue;
+            }
+            let tag = self.tab.tag_of(ty);
+            if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR {
+                if pos >= end {
+                    self.internal(tok, "const aggregate leaf mismatch");
+                    return (false, lw.NO);
+                }
+                let (ok, o) = self.const_scalar_opnd(x, tok, ty, pneg[pos], pmag[pos], true);
+                if !ok { return (false, lw.NO); }
+                pos = pos + 1;
+                vals.push(o);
+                continue;
+            }
+            if self.is_unit(ty) {
+                vals.push(self.unit_val());
+                continue;
+            }
+            if tag == types.TK_TUPLE {
+                let n = self.tab.x(ty).len();
+                act.push(CU_MAKE);
+                wty.push(ty);
+                wcnt.push(n as% u32);
+                for j in 0..n {
+                    let ft = self.tab.x(ty)[n - 1 - j];
+                    act.push(CU_BUILD);
+                    wty.push(ft);
+                    wcnt.push(0);
+                }
+                continue;
+            }
+            if tag == types.TK_ARRAY {
+                let elem = self.tab.a_of(ty);
+                let lx = self.tab.x(ty);
+                if lx.len() != 3 || lx[0] != types.GA_VALUE {
+                    self.internal(tok, "const aggregate array length");
+                    return (false, lw.NO);
+                }
+                let n = (((lx[1] as u64) << 32) | (lx[2] as u64)) as usize;
+                act.push(CU_MAKE);
+                wty.push(ty);
+                wcnt.push(n as% u32);
+                for _ in 0..n {
+                    act.push(CU_BUILD);
+                    wty.push(elem);
+                    wcnt.push(0);
+                }
+                continue;
+            }
+            if tag == types.TK_ADT {
+                if !self.adt_fields(x, ty) {
+                    if self.going() { self.internal(tok, "const aggregate type"); }
+                    return (false, lw.NO);
+                }
+                if self.fields_lo.len() != 2 {
+                    self.unsupported(lw.U_CONST_VALUE, "const");
+                    return (false, lw.NO);
+                }
+                let flo = self.fields_lo.as_slice()[0] as usize;
+                let fhi = self.fields_lo.as_slice()[1] as usize;
+                let n = fhi - flo;
+                act.push(CU_MAKE);
+                wty.push(ty);
+                wcnt.push(n as% u32);
+                for j in 0..n {
+                    let ft = self.fields.as_slice()[fhi - 1 - j];
+                    act.push(CU_BUILD);
+                    wty.push(ft);
+                    wcnt.push(0);
+                }
+                continue;
+            }
+            self.unsupported(lw.U_CONST_VALUE, "const");
+            return (false, lw.NO);
+        }
+        if !self.going() || vals.len() != 1 || pos != end {
+            if self.going() { self.internal(tok, "const aggregate leaf mismatch"); }
+            return (false, lw.NO);
+        }
+        return (true, vals.as_slice()[0]);
     }
 
     // The type `std.string.String`.
     pub fn string_ty(&mut self, x: &lw.In) -> u32 {
-        self.stub(lw.U_LIT, "string_ty");
-        return NONE;
-    }
-
-    // Fills the array of type t (len elements of type elem) behind pointer `into` with
-    // v.
-    pub fn repeat_fill(&mut self, x: &lw.In, v: u64, elem: u32, t: u32, len: u64, into: u64) {
-        self.stub(lw.U_LIT, "repeat_fill");
+        let s = x.kn.t_string;
+        if s == NONE {
+            self.internal(NONE, "std.string.String not found");
+            return NONE;
+        }
+        self.tab.begin();
+        return self.tab.intern(types.TK_ADT, s, 0);
     }
 }

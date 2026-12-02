@@ -1,0 +1,1159 @@
+// Direct unit tests of owner lowering (`lw_sched`, `lw_temp`, `lw_drop`, `lw_glue`,
+// `lw_drop_st`): `instance_flags` and dead-arm screening (including generic `needs_drop::<T>()`
+// and closures inside/containing constant `if`s), `make_flags` and `b0` flag-slot ordering,
+// `set_flag`, statement and scoped temporaries (`new_temp`, `slot_temp`, `value_temp`,
+// `no_temp`, `hold`, `release`, `begin_temps`, `end_temps`, `trim_temps`, `try_between`,
+// `stmts_inside`), whole vs partial moves and match-guard move tracking (`mark_moved`,
+// `note_move`, `assign`), scope push/pop and interleaved early-exit drops (`exit_drops`,
+// `H_REST` array loops, `write_back`, `scope_join`), conditional drop-flag branches
+// (`drop_if_held`, `drop_owner`, `drop_place`, `drop_ptr`), drop glue (`glue_frame` for
+// scalars, `Drop` structs, nested structs, tuples, generic enums, arrays, and recursive ADTs),
+// ledger order/completeness checks (`scheduled`, `decided`, `end_run`, `check_asked`), and
+// safe/rejecting fallback arms.
+import bkinds;
+import captures;
+import consteval;
+import decls;
+import dump;
+import generated.node_kinds;
+import generated.terminals;
+import kinds;
+import lw;
+import lw_fn_st;
+import lw_job_st;
+import lw_known;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import tc_rows;
+import tc_traits;
+import test_kit;
+import typeck;
+import ir.canon;
+import ir.generated.ir_text_terminals as irt;
+import ir.model;
+import ir.print;
+import ir.types;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+const MINI_CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub enum Option<T> { None, Some(T) }\npub enum Result<T, E> { Ok(T), Err(E) }\n";
+
+const MINI_THREAD: &str = "pub unsafe(\"list is valid\") fn scope_join(list: &mut usize) {}\n";
+
+struct Env {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    mr: mir.Mir,
+    kn: lw_known.Known,
+    base: u64,
+}
+
+fn build_env(main_src: &str) -> (Env, lw.Lower) {
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let rp = k.package("runtime", true, false, true);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "std", sp);
+    k.dep(sp, "runtime", rp);
+    k.file(mp, "main", main_src);
+    k.file(rp, "thread", MINI_THREAD);
+    k.file(sp, "core", MINI_CORE);
+    k.file(sp, "string", "pub struct String {}\n");
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, ord) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, ord.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    return (Env.{ o: o, sg: sg, tc: tc, st: st, cp: cp, mr: mr, kn: kn, base: base }, lo);
+}
+
+fn mk_in(e: &Env) -> lw.In from e {
+    return lw.In.{
+        tree: &e.o.tree,
+        t: &e.o.toks,
+        mate: e.o.cut.mate.as_slice(),
+        cut: &e.o.cut,
+        set: &e.o.set,
+        file: e.o.cut.file.as_slice(),
+        fl: &e.o.fl,
+        md: &e.o.md,
+        ds: &e.o.ds,
+        nm: &e.o.nm,
+        sg: &e.sg,
+        nty: e.tc.nty.as_slice(),
+        loc: e.tc.loc.as_slice(),
+        fx: &e.tc.fx,
+        st: &e.st,
+        cp: &e.cp,
+        mr: &e.mr,
+        kn: &e.kn,
+        x86: true,
+        target: 0,
+        base: e.base,
+    };
+}
+
+fn decl_of(e: &Env, name: &str, kind: u8) -> u32 {
+    let want = mem.str_bytes(name);
+    for d in 0..e.o.ds.decls() {
+        if kind != 255 && e.o.ds.kind.as_slice()[d] != kind { continue; }
+        if e.o.nm.tab.text(e.o.ds.name.as_slice()[d] as usize).eq(want) { return d as% u32; }
+    }
+    return NONE;
+}
+
+fn adt_ty(tab: &mut types.Table, adt: u32, targs: &[u32]) -> u32 {
+    debug.assert(adt != NONE, "adt decl exists");
+    if targs.len() == 0 { return tab.key(types.TK_ADT, adt, 0); }
+    tab.begin();
+    for i in 0..targs.len() {
+        tab.push_garg(types.GA_TYPE, targs[i], 0);
+    }
+    return tab.intern(types.TK_ADT, adt, 0);
+}
+
+fn start_fn_job(e: &Env, lo: &mut lw.Lower, name: &str, args: &[u32]) {
+    let d = decl_of(e, name, decls.DK_FN);
+    debug.assert(d != NONE, "fn decl exists");
+    let j = lo.inst_job(d, args, NONE);
+    let x = mk_in(e);
+    lo.reset_job(&x, j as usize);
+    lo.has_body = true;
+}
+
+// Counts instructions in `lo.f.b` with opcode `op` placed in block `blk` (NONE: any block).
+fn count_inst(lo: &lw.Lower, op: u16, blk: u32) -> usize {
+    let mut n: usize = 0;
+    for i in 0..lo.f.b.i_op.len() {
+        let ib = lo.f.b.i_blk.as_slice()[i];
+        if ib == NONE { continue; }
+        if lo.f.b.i_op.as_slice()[i] == op && (blk == NONE || ib == blk) { n = n + 1; }
+    }
+    return n;
+}
+
+// The first byte offset where `needle` occurs in `hay`, or `hay.len()` when absent.
+fn find_pos(hay: &[u8], needle: &str) -> usize {
+    let n = mem.str_bytes(needle);
+    if n.len() > hay.len() { return hay.len(); }
+    for i in 0..hay.len() - n.len() + 1 {
+        if hay[i..i + n.len()].eq(n) { return i; }
+    }
+    return hay.len();
+}
+
+test fn instance_flags_dead_arms_and_closure_boundaries() {
+    let src = "struct G { id: u32 }\nimpl Drop for G { fn drop(&mut self) {} }\nfn take(g: G) {}\nfn cond_move<T>(c: bool, g: G) {\n    if needs_drop::<T>() {\n        if c { take(g); }\n    }\n}\nfn closure_in_dead(c: bool) {\n    if false {\n        let f = fn() {\n            let g = G.{ id: 1 };\n            if c { take(g); }\n        };\n        f();\n    }\n}\nfn dead_in_closure(c: bool, g: G) {\n    let f = fn() {\n        if false {\n            let inner = G.{ id: 2 };\n            if c { take(inner); }\n        }\n    };\n    if c { take(g); }\n    f();\n}\nfn main() {}\n";
+    let (e, mut lo) = build_env(src);
+    let empty = vec.Vec::<u32>.new();
+    let g_d = decl_of(&e, "G", decls.DK_STRUCT);
+    let g_ty = adt_ty(&mut lo.tab, g_d, empty.as_slice());
+    let u32_ty = lo.t_u32();
+    let x = mk_in(&e);
+
+    // 1. Generic cond_move<u32>: `if needs_drop::<u32>()` records its `then` arm as dead,
+    // while `g` (bound outside that `if`) keeps its end-of-fn drop outside the dead arm.
+    start_fn_job(&e, &mut lo, "cond_move", &[types.GA_TYPE, u32_ty, 0]);
+    lo.setup(&x, lo.g as% u32);
+    debug.assert(lo.going() && lo.s_drop.dead_o.len() == 1, "u32 instance records dead arm");
+
+    start_fn_job(&e, &mut lo, "cond_move", &[types.GA_TYPE, g_ty, 0]);
+    lo.setup(&x, lo.g as% u32);
+    debug.assert(lo.going() && lo.s_drop.dead_o.len() == 0, "G instance keeps needs_drop arm");
+
+    // 2. Local declared and conditionally moved INSIDE `if needs_drop::<T>()`:
+    let src2 = "struct G { id: u32 }\nimpl Drop for G { fn drop(&mut self) {} }\nfn take(g: G) {}\nfn inner_cond<T>(c: bool) {\n    if needs_drop::<T>() {\n        let g = G.{ id: 1 };\n        if c { take(g); }\n    }\n}\nfn main() {}\n";
+    let (e2, mut lo2) = build_env(src2);
+    let g2_d = decl_of(&e2, "G", decls.DK_STRUCT);
+    let g2_ty = adt_ty(&mut lo2.tab, g2_d, empty.as_slice());
+    let u32_ty2 = lo2.t_u32();
+    let x2 = mk_in(&e2);
+
+    // In `inner_cond<u32>`, `g` is inside the deleted `then` arm: its `RUNS_FLAG` drop is
+    // deleted, so `g` gets NO flag!
+    start_fn_job(&e2, &mut lo2, "inner_cond", &[types.GA_TYPE, u32_ty2, 0]);
+    lo2.setup(&x2, lo2.g as% u32);
+    debug.assert(lo2.going() && lo2.owners() == 2, "c and g owners");
+    debug.assert(!lo2.flagged(&x2, 1), "g in deleted needs_drop arm gets no flag");
+    let gn = lo2.l_node.as_slice()[1];
+    let (rn_del, is_del) = lo2.runs(&x2, 1, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, gn, NONE, NONE);
+    debug.assert(rn_del == lw.RUNS_FLAG && is_del, "tested drop in deleted arm marked deleted");
+
+    // In `inner_cond<G>`, `needs_drop::<G>()` is true: `g`'s tested drop is kept, so `g` IS flagged!
+    start_fn_job(&e2, &mut lo2, "inner_cond", &[types.GA_TYPE, g2_ty, 0]);
+    lo2.setup(&x2, lo2.g as% u32);
+    debug.assert(lo2.going() && lo2.flagged(&x2, 1), "g in live needs_drop arm gets a flag");
+    let (rn_kept, is_del2) = lo2.runs(&x2, 1, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, gn, NONE, NONE);
+    debug.assert(rn_kept == lw.RUNS_FLAG && !is_del2, "tested drop in live arm kept");
+
+    // 3. Closure inside outer `if false`: the closure's own body is NOT deleted by the outer arm,
+    // so `g` inside the closure still gets its flag!
+    start_fn_job(&e, &mut lo, "closure_in_dead", empty.as_slice());
+    lo.setup(&x, lo.g as% u32);
+    debug.assert(lo.going(), "closure_in_dead setup ok");
+    let mut cl_g: u32 = NONE;
+    for l in 0..lo.owners() {
+        if lo.l_drop.as_slice()[l] { cl_g = l as% u32; }
+    }
+    debug.assert(cl_g != NONE && lo.flagged(&x, cl_g), "closure local inside outer dead arm keeps its flag");
+
+    // 4. `dead_in_closure`: `inner` is bound inside `if false` inside the closure, so its dead
+    // arm is owned by the closure and suppresses `inner`'s flag while outer `g` stays flagged.
+    start_fn_job(&e, &mut lo, "dead_in_closure", empty.as_slice());
+    lo.setup(&x, lo.g as% u32);
+    debug.assert(lo.going() && lo.flagged(&x, 1), "outer g keeps flag alongside closure dead arm");
+    let mut inner_l: u32 = NONE;
+    for l in 2..lo.owners() {
+        if lo.l_drop.as_slice()[l] { inner_l = l as% u32; }
+    }
+    debug.assert(inner_l != NONE && !lo.flagged(&x, inner_l), "local in closure dead arm gets no flag");
+
+    // 5. Schedule-less fallback (`mir_body = NONE`):
+    lo.s_drop.reset();
+    lo.mir_body = NONE;
+    lo.has_body = true;
+    lo.set_st(1, lw.GONE);
+    debug.assert(lo.flagged(&x, 1), "without schedule, body owner is flagged");
+    let (r_gone, d_gone) = lo.runs(&x, 1, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 0, NONE, NONE);
+    debug.assert(r_gone == lw.RUNS_NEVER && !d_gone, "without schedule, GONE owner runs NEVER");
+    lo.set_st(1, lw.FULL);
+    let (r_full, d_full) = lo.runs(&x, 1, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 0, NONE, NONE);
+    debug.assert(r_full == lw.RUNS_FLAG && !d_full, "without schedule, FULL owner runs FLAG");
+}
+
+test fn make_flags_slot_order_temporaries_and_holds() {
+    let src = "struct G { id: u32 }\nimpl Drop for G { fn drop(&mut self) {} }\nfn take(g: G) {}\nfn mk() -> G { return G.{ id: 9 }; }\nfn fallible(x: u32) -> Option<u32> { return Option.Some(x); }\nfn f(c: bool, g1: G, g2: G) -> Option<u32> {\n    if c { take(g1); }\n    let cl = fn(cg: G) {\n        if c { take(cg); }\n    };\n    let r = fallible(1)?;\n    let _ = cl;\n    return Option.Some(r);\n}\nfn main() {}\n";
+    let (mut e, mut lo) = build_env(src);
+    let empty = vec.Vec::<u32>.new();
+    let g_d = decl_of(&e, "G", decls.DK_STRUCT);
+    let g_ty = adt_ty(&mut lo.tab, g_d, empty.as_slice());
+    let u32_ty = lo.t_u32();
+
+    start_fn_job(&e, &mut lo, "f", empty.as_slice());
+    let mut stmt_row: u32 = NONE;
+    let mut stmt_row2: u32 = NONE;
+    for r in lo.lo..lo.g + 1 {
+        if e.st.bound.as_slice()[r] == stmts.B_STMT {
+            if stmt_row == NONE {
+                stmt_row = r as% u32;
+            } else if stmt_row2 == NONE {
+                stmt_row2 = r as% u32;
+                break;
+            }
+        }
+    }
+    debug.assert(stmt_row != NONE && stmt_row2 != NONE, "found two statement rows");
+
+    {
+        let x = mk_in(&e);
+        lo.setup(&x, lo.g as% u32);
+        debug.assert(lo.going(), "setup succeeds");
+        // Check `try_between` on the `?` token collected by `setup`:
+        debug.assert(lo.try_toks.len() == 1, "one ? token in f");
+        let qt = lo.try_toks.as_slice()[0];
+        debug.assert(lo.try_between(&x, qt, qt), "exact ? token");
+        debug.assert(lo.try_between(&x, qt - 1, qt + 1), "range straddling ?");
+        debug.assert(!lo.try_between(&x, 0, qt - 1), "before ?");
+        debug.assert(!lo.try_between(&x, qt + 1, qt + 10), "after ?");
+        debug.assert(!lo.try_between(&x, qt + 2, qt - 1), "inverted range false");
+        debug.assert(!lo.try_between(&x, NONE, qt), "NONE bound false");
+
+        // Build fn slots + flags for outer fn (`owner == NONE`):
+        // Outer droppable locals: g1 (flagged: conditionally moved), g2 (unflagged: always dropped at end/try).
+        // Closure droppable local: cg (flagged, owned by cl_lo, NOT outer fn!).
+        lo.fresh_fs(empty.as_slice(), u32_ty);
+        lo.b_new(empty.as_slice());
+        lo.make_slots(&x, NONE);
+        let local_slots = lo.slot_count();
+        debug.assert(local_slots >= 2, "outer droppable locals get slots");
+        lo.make_flags(&x, NONE);
+        let after_local_flags = lo.slot_count();
+        debug.assert(after_local_flags == local_slots + 1, "only outer flagged local g1 gets a flag slot, not g2 or closure cg");
+        debug.assert(lo.f.flag_at == after_local_flags as% u32, "flag_at placed right after outer local flags");
+        debug.assert(lo.f.b.entry.len() == 1, "entry_store clears g1 flag to 0");
+
+        lo.push_scope(&x);
+        lo.begin_temps(&x, stmt_row);
+        lo.f.cur = stmt_row;
+        debug.assert(lo.stmts_inside(&x, 0) == 0 && lo.stmts_inside(&x, 1) == 1, "stmts_inside partition");
+
+        // Inject a synthetic flagged temporary row in MIR to test temporary flag insertion at `flag_at`:
+        let v_dummy = lo.int(77);
+        // Unflagged `value_temp` stays `B_VAL` without spilling to a slot:
+        let slots_before = lo.slot_count();
+        lo.value_temp(&x, v_dummy, g_ty, false, 900, 901);
+        debug.assert(lo.slot_count() == slots_before, "unflagged value_temp creates no slot");
+        let e_vt = lo.values() - 1;
+        debug.assert(lo.e_base.as_slice()[e_vt] == lw.B_VAL, "unflagged value_temp is B_VAL");
+        let l_vt = lo.e_root.as_slice()[e_vt];
+        lo.pop_value();
+
+        // Force `(OW_TEMP, stmt_row, 910, 911)` to be flagged by switching temporarily to no-schedule mode:
+        lo.s_drop.has_sched = false;
+        lo.value_temp(&x, v_dummy, g_ty, false, 910, 911);
+        let e_ft = lo.values() - 1;
+        debug.assert(lo.e_base.as_slice()[e_ft] == lw.B_MEM, "flagged value_temp spills to B_MEM");
+        let l_ft = lo.e_root.as_slice()[e_ft];
+        let flag_slot = lo.l_flag.as_slice()[l_ft as usize];
+        let val_slot = lo.t_ha.as_slice()[l_ft as usize];
+        debug.assert(flag_slot != lw.NO && val_slot != lw.NO && flag_slot != val_slot, "temp got both flag slot and value slot");
+        // Verify `flag_slot` sits at `after_local_flags` in `b0` BEFORE `val_slot`!
+        let flag_inst = lo.f.b.slots.as_slice()[after_local_flags] as usize;
+        let val_inst = lo.f.b.slots.as_slice()[after_local_flags + 1] as usize;
+        debug.assert(lw.opnd(model.O_VALUE, lo.f.b.i_res.as_slice()[flag_inst]) == flag_slot, "temp flag inserted at flag_at before value slot");
+        debug.assert(lw.opnd(model.O_VALUE, lo.f.b.i_res.as_slice()[val_inst]) == val_slot, "temp value slot follows temp flag");
+        lo.pop_value();
+
+        // In a deleted arm (`f.deleted > 0`), `value_temp` does NOT allocate a flag even when `has_owner_flag` is true:
+        lo.f.deleted = 1;
+        lo.value_temp(&x, v_dummy, g_ty, false, 920, 921);
+        let e_dt = lo.values() - 1;
+        let l_dt = lo.e_root.as_slice()[e_dt];
+        debug.assert(lo.e_base.as_slice()[e_dt] == lw.B_VAL && lo.l_flag.as_slice()[l_dt as usize] == lw.NO, "deleted-arm temp gets no flag");
+        lo.pop_value();
+        lo.f.deleted = 0;
+
+        // `hold` and `release`:
+        let mark = lo.f.holds.len();
+        lo.hold(&x, v_dummy, u32_ty, 930, 931);
+        debug.assert(lo.f.holds.len() == mark, "Copy hold records no_temp without pushing holds");
+        lo.hold(&x, v_dummy, g_ty, 932, 933);
+        debug.assert(lo.f.holds.len() == mark + 1, "droppable hold pushes temp owner");
+        let l_held = lo.f.holds.as_slice()[mark];
+        debug.assert(lo.st(l_held) == lw.FULL, "held temp starts FULL");
+        lo.release(&x, mark);
+        debug.assert(lo.f.holds.len() == mark && lo.st(l_held) == lw.GONE, "release marks held temp moved and truncates");
+
+        // Mark remaining synthetic temps moved so `end_temps` finishes cleanly and trims them all:
+        lo.mark_moved(&x, l_vt);
+        lo.mark_moved(&x, l_ft);
+        lo.mark_moved(&x, l_dt);
+        let owners_with_temps = lo.owners();
+        debug.assert(owners_with_temps > lo.f.own_temps as usize, "temps grew owner table");
+        lo.end_temps(&x);
+        debug.assert(lo.going() && lo.owners() == lo.f.own_temps as usize, "end_temps trims ended statement temps");
+
+        // `trim_temps` prunes reclaimed `EN_STMT` owner indices from `f.holds` when an inner
+        // operand list aborts without calling `release`:
+        lo.begin_temps(&x, stmt_row);
+        lo.f.cur = stmt_row;
+        let mark_outer = lo.f.holds.len();
+        lo.hold(&x, v_dummy, g_ty, 934, 935);
+        let l_outer = lo.f.holds.as_slice()[mark_outer];
+        lo.begin_temps(&x, stmt_row2);
+        lo.f.cur = stmt_row2;
+        lo.hold(&x, v_dummy, g_ty, 936, 937);
+        let l_inner = lo.f.holds.as_slice()[mark_outer + 1];
+        lo.end_temps(&x);
+        debug.assert(lo.going() && lo.owners() == l_inner as usize, "inner held temp reclaimed by trim_temps");
+        debug.assert(lo.f.holds.len() == mark_outer + 1 && lo.f.holds.as_slice()[mark_outer] == l_outer, "trim_temps prunes reclaimed owner from holds");
+        lo.release(&x, mark_outer);
+        lo.end_temps(&x);
+        debug.assert(lo.going() && lo.owners() == lo.f.own_temps as usize, "outer held temp released and trimmed");
+    }
+
+    // `end_temps` with >= 2 live scheduled statement temporaries drops them in LIFO order:
+    let b_lifo = e.mr.begin(0, NONE, NONE, 0);
+    let r_t2 = e.mr.drop_row(mir.DP_END, NONE, mir.DO_TEMP, stmt_row, 952, 953, mir.H_ADT, g_d) as usize + e.mr.lo(b_lifo, mir.P_DROP);
+    let r_t1 = e.mr.drop_row(mir.DP_END, NONE, mir.DO_TEMP, stmt_row, 950, 951, mir.H_ADT, g_d) as usize + e.mr.lo(b_lifo, mir.P_DROP);
+    e.mr.d_runs.as_mut_slice()[r_t2] = mir.RUNS_ALWAYS;
+    e.mr.d_flags.as_mut_slice()[r_t2] = mir.DF_DUE;
+    e.mr.d_runs.as_mut_slice()[r_t1] = mir.RUNS_ALWAYS;
+    e.mr.d_flags.as_mut_slice()[r_t1] = mir.DF_DUE;
+
+    let x2 = mk_in(&e);
+    lo.mir_body = b_lifo as% u32;
+    lo.s_drop.reset();
+    lo.instance_flags(&x2);
+    lo.begin_temps(&x2, stmt_row);
+    lo.f.cur = stmt_row;
+    let v_dummy2 = lo.int(78);
+    let (s1, _, _) = lo.slot_temp_at(&x2, v_dummy2, g_ty, 950, 951);
+    let (s2, _, _) = lo.slot_temp_at(&x2, v_dummy2, g_ty, 952, 953);
+    let inst0 = lo.f.b.i_op.len();
+    lo.end_temps(&x2);
+    debug.assert(lo.going(), "end_temps drops two live scheduled temps in LIFO order");
+    lo.check_asked(&x2);
+    debug.assert(lo.going(), "all scheduled temp rows asked and consumed");
+    let mut call_arg1: u64 = lw.NO;
+    let mut call_arg2: u64 = lw.NO;
+    for i in inst0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[i] == irt.IR_T_KW_CALL {
+            let alo = lo.f.b.i_arg_lo.as_slice()[i] as usize;
+            let ptr_arg = lo.f.b.args.as_slice()[alo + 1];
+            if call_arg1 == lw.NO { call_arg1 = ptr_arg; } else if call_arg2 == lw.NO { call_arg2 = ptr_arg; }
+        }
+    }
+    debug.assert(call_arg1 == s2 && call_arg2 == s1, "end_temps emits calls in LIFO order");
+}
+
+test fn partial_moves_guard_tracking_and_assign_overwrites() {
+    let src = "struct G { id: u32 }\nimpl Drop for G { fn drop(&mut self) {} }\nstruct Pair { a: G, n: u32 }\nfn f() {}\nfn main() {}\n";
+    let (e, mut lo) = build_env(src);
+    let empty = vec.Vec::<u32>.new();
+    let g_d = decl_of(&e, "G", decls.DK_STRUCT);
+    let p_d = decl_of(&e, "Pair", decls.DK_STRUCT);
+    let g_ty = adt_ty(&mut lo.tab, g_d, empty.as_slice());
+    let p_ty = adt_ty(&mut lo.tab, p_d, empty.as_slice());
+    let u32_ty = lo.t_u32();
+    let unit_ty = lo.t_unit();
+    let bool_ty = lo.t_bool();
+    let flag_ptr_ty = lo.t_ref(true, bool_ty);
+    lo.tab.begin();
+    lo.tab.push_garg(types.GA_VALUE, 0, 2);
+    let arr_ty = lo.tab.intern(types.TK_ARRAY, g_ty, 0);
+    let x = mk_in(&e);
+
+    start_fn_job(&e, &mut lo, "f", empty.as_slice());
+    lo.mir_body = NONE;
+    lo.s_drop.reset();
+    let l_pair = lo.add_owner(10, p_ty, true, true, false);
+    let l_arr = lo.add_owner(11, arr_ty, true, true, false);
+    lo.fresh_fs(empty.as_slice(), unit_ty);
+    lo.b_new(empty.as_slice());
+    let s_pair = lo.new_slot(p_ty);
+    let s_arr0 = lo.new_slot(arr_ty);
+    lo.f.slot.as_mut_slice()[l_pair as usize] = s_pair;
+    lo.f.slot.as_mut_slice()[l_arr as usize] = s_arr0;
+    let sc0 = lo.slot_count();
+    let fs_pair = lo.slot_at(flag_ptr_ty, sc0);
+    lo.l_flag.as_mut_slice()[l_pair as usize] = fs_pair;
+    lo.set_st(l_pair, lw.FULL);
+    lo.set_st(l_arr, lw.FULL);
+
+    // 1. Reading Copy field `p.n` does NOT move `l_pair` or fail:
+    lo.local_place(&x, l_pair);
+    lo.proj_field(&x, 0, 1, u32_ty);
+    lo.note_move(&x, 0);
+    debug.assert(lo.going() && lo.st(l_pair) == lw.FULL, "Copy field read keeps owner FULL");
+    lo.pop_value();
+
+    // 2. Moving droppable field `p.a` by value fails internal (`!whole`):
+    lo.local_place(&x, l_pair);
+    lo.proj_field(&x, 0, 0, g_ty);
+    lo.note_move(&x, 0);
+    debug.assert(lo.state == lw.S_INTERNAL, "moving droppable struct field fails internal");
+    lo.state = lw.S_OK;
+    lo.pop_value();
+
+    // 3. Moving array element `arr[0]` counts as whole and moves `l_arr`:
+    let idx0 = lo.int(0);
+    lo.local_place(&x, l_arr);
+    lo.proj_elem(&x, 0, idx0, g_ty, 1);
+    lo.note_move(&x, 0);
+    debug.assert(lo.going() && lo.st(l_arr) == lw.GONE, "array element move marks array owner GONE");
+    lo.pop_value();
+
+    // 4. Match-guard move tracking (`guard_on`):
+    lo.guard_on = true;
+    lo.guard_moved = false;
+    lo.guard_st.clear();
+    lo.guard_st.push(lw.FULL);
+    lo.guard_st.push(lw.GONE);
+    // Moving `l_arr` (which was GONE when guard started) does NOT set `guard_moved`:
+    lo.mark_moved(&x, l_arr);
+    debug.assert(!lo.guard_moved, "moving owner that was GONE before guard does not set guard_moved");
+    // Moving `l_pair` (which was FULL when guard started) DOES set `guard_moved` and stores 0 to its flag:
+    let stores_before_move = count_inst(&lo, irt.IR_T_KW_STORE, NONE);
+    lo.local_place(&x, l_pair);
+    lo.note_move(&x, 0);
+    lo.pop_value();
+    debug.assert(lo.guard_moved && lo.st(l_pair) == lw.GONE && count_inst(&lo, irt.IR_T_KW_STORE, NONE) == stores_before_move + 1, "moving guard-held flagged owner sets guard_moved and clears flag");
+    lo.guard_on = false;
+
+    // 5. `assign` to moved whole `l_pair` emits NO drop (since `st == GONE`), writes new value,
+    // and re-marks `l_pair` FULL + flag=1; then `assign` again on FULL `l_pair` emits flag-tested drop!
+    let dummy_p = lo.op1(irt.IR_T_KW_LOAD, p_ty, lo.f.slot.as_slice()[l_pair as usize]);
+    let calls_0 = count_inst(&lo, irt.IR_T_KW_CALL, NONE);
+    lo.local_place(&x, l_pair);
+    lo.assign(&x, 0, dummy_p, 20);
+    lo.pop_value();
+    debug.assert(lo.going() && lo.st(l_pair) == lw.FULL && count_inst(&lo, irt.IR_T_KW_CALL, NONE) == calls_0, "re-init of GONE local emits no old-value drop");
+
+    lo.local_place(&x, l_pair);
+    lo.assign(&x, 0, dummy_p, 21);
+    lo.pop_value();
+    debug.assert(lo.going() && count_inst(&lo, irt.IR_T_KW_CALL, NONE) == calls_0 + 1, "overwriting FULL local emits old-value drop");
+}
+
+test fn scopes_interleaved_exits_rest_loops_write_backs_and_scope_joins() {
+    let src = "struct G { id: u32 }\nimpl Drop for G { fn drop(&mut self) {} }\nfn f() {}\nfn main() {}\n";
+    let (mut e, mut lo) = build_env(src);
+    let empty = vec.Vec::<u32>.new();
+    let g_d = decl_of(&e, "G", decls.DK_STRUCT);
+    let g_ty = adt_ty(&mut lo.tab, g_d, empty.as_slice());
+    lo.tab.begin();
+    lo.tab.push_garg(types.GA_VALUE, 0, 4);
+    let arr4_g = lo.tab.intern(types.TK_ARRAY, g_ty, 0);
+    let u32_ty = lo.t_u32();
+    let us_ty = lo.t_usize();
+    let f32_ty = lo.tab.key(types.TK_FLOAT, 1, 0);
+    let v4_ty = lo.tab.key(types.TK_VECTOR, f32_ty, 4);
+
+    // Build a dedicated MIR body with exact scheduled drop order at PT_JUMP(77) and PT_END:
+    // Nesting:
+    //   scope 0: local node 101
+    //   stmt 0 (depth 1): temp (stmt 200, 1..2)
+    //   scope 1: local node 102, local node 103 + scope handle h0 + write-back wb0
+    //   stmt 1 (depth 2): temp (stmt 201, 3..4)
+    // Expected exit order for `PT_JUMP(77)` leaving scopes >= 1, stmts >= 1, mt = 1:
+    //   1. stmt 1 temp (201, 3..4)
+    //   2. scope 1 write-back + scope_join + local 103, then local 102
+    //   (outer stmt 0 temp and scope 0 local 101 stay untouched!)
+    let b_syn = e.mr.begin(0, NONE, NONE, 0);
+    let r0 = e.mr.drop_row(mir.DP_JUMP, 77, mir.DO_TEMP, 201, 3, 4, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r1 = e.mr.drop_row(mir.DP_JUMP, 77, mir.DO_LOCAL, 103, NONE, NONE, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r2 = e.mr.drop_row(mir.DP_JUMP, 77, mir.DO_LOCAL, 102, NONE, NONE, mir.H_ARRAY, 0) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r3 = e.mr.drop_row(mir.DP_END, NONE, mir.DO_LOCAL, 103, NONE, NONE, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r4 = e.mr.drop_row(mir.DP_END, NONE, mir.DO_LOCAL, 102, NONE, NONE, mir.H_ARRAY, 0) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let rows = [r0, r1, r2, r3, r4];
+    for k in 0..rows.len() {
+        let rk = rows[k];
+        e.mr.d_runs.as_mut_slice()[rk] = mir.RUNS_ALWAYS;
+        e.mr.d_flags.as_mut_slice()[rk] = mir.DF_DUE;
+    }
+
+    e.mr.d_head.as_mut_slice()[r0] = mir.H_ARRAY;
+    e.mr.d_hx.as_mut_slice()[r0] = 0;
+
+    let x = mk_in(&e);
+    start_fn_job(&e, &mut lo, "f", empty.as_slice());
+    lo.mir_body = b_syn as% u32;
+    lo.s_drop.reset();
+    lo.instance_flags(&x);
+
+    let l_outer = lo.add_owner(101, g_ty, true, true, false);
+    let l_rest = lo.add_owner(102, arr4_g, true, true, false);
+    let l_inner = lo.add_owner(103, g_ty, true, true, false);
+    lo.fresh_fs(empty.as_slice(), u32_ty);
+    lo.b_new(empty.as_slice());
+    let s_outer = lo.new_slot(g_ty);
+    let s_arr = lo.new_slot(arr4_g);
+    let s_taken = lo.new_slot(us_ty);
+    let s_inner = lo.new_slot(g_ty);
+    lo.f.slot.as_mut_slice()[l_outer as usize] = s_outer;
+    lo.f.slot.as_mut_slice()[l_rest as usize] = s_arr;
+    lo.f.slot.as_mut_slice()[l_inner as usize] = s_inner;
+
+    lo.push_scope(&x);
+    lo.f.scope_local(l_outer);
+    lo.set_st(l_outer, lw.FULL);
+
+    // Open stmt 0 manually at depth 1 with one outer temp:
+    let t_outer = lo.add_owner(NONE, g_ty, true, true, true);
+    let s_t_outer = lo.new_slot(g_ty);
+    lo.t_home.as_mut_slice()[t_outer as usize] = lw.H_SLOT;
+    lo.t_ha.as_mut_slice()[t_outer as usize] = s_t_outer;
+    lo.t_stmt.as_mut_slice()[t_outer as usize] = 200;
+    lo.t_from.as_mut_slice()[t_outer as usize] = 1;
+    lo.t_to.as_mut_slice()[t_outer as usize] = 2;
+    lo.set_st(t_outer, lw.FULL);
+    lo.f.stmts.push(0);
+    lo.f.open.push(200);
+    lo.f.stmt_depth.push(1);
+    lo.f.temps.push(t_outer);
+
+    // Scope 1 (depth 2): locals `l_rest` (102), `l_inner` (103), plus a `scope` handle:
+    lo.push_scope(&x);
+    lo.f.scope_local(l_rest);
+    lo.f.scope_local(l_inner);
+    lo.set_st(l_rest, lw.FULL);
+    lo.set_st(l_inner, lw.FULL);
+    let h_slot = lo.new_slot(us_ty);
+    lo.f.push_handle(h_slot);
+
+    // Open stmt 1 at depth 2 with `H_REST` temp `(201, 3..4)`:
+    let t_inner = lo.add_owner(NONE, arr4_g, true, true, true);
+    lo.t_home.as_mut_slice()[t_inner as usize] = lw.H_REST;
+    lo.t_ha.as_mut_slice()[t_inner as usize] = s_arr;
+    lo.t_hb.as_mut_slice()[t_inner as usize] = s_taken;
+    lo.t_stmt.as_mut_slice()[t_inner as usize] = 201;
+    lo.t_from.as_mut_slice()[t_inner as usize] = 3;
+    lo.t_to.as_mut_slice()[t_inner as usize] = 4;
+    lo.set_st(t_inner, lw.FULL);
+    lo.f.stmts.push(1);
+    lo.f.open.push(201);
+    lo.f.stmt_depth.push(2);
+    lo.f.temps.push(t_inner);
+
+    // Jump exit leaving stmts >= 1, scopes >= 1, mt = 1:
+    lo.exit_drops(&x, lw_fn_st.PT_JUMP, 77, 1, 1, 1);
+    debug.assert(lo.going(), "interleaved exit_drops matches schedule order");
+    debug.assert(lo.f.point_kind == lw_fn_st.PT_END && lo.f.point_tok == NONE, "point_kind restored after exit_drops");
+    debug.assert(lo.f.scopes() == 2 && lo.f.h_depth.len() == 1 && lo.f.temps.len() == 2, "exit_drops pops nothing");
+    debug.assert(lo.st(l_inner) == lw.FULL && lo.st(t_inner) == lw.FULL, "exit_drops preserves owner states for remaining paths");
+    // `drop_rest` created 3 blocks (head, body, exit) + `scope_join` emitted a call:
+    debug.assert(lo.f.b.blocks() == 4, "drop_rest emitted loop head, body, and exit blocks");
+    debug.assert(count_inst(&lo, irt.IR_T_ADDR_DOT_ELEM, NONE) == 1, "drop_rest emitted elem addr in loop");
+
+    // Close stmt 1 (move `t_inner` first so no PT_END drop needed for it), then `pop_scope` scope 1:
+    lo.mark_moved(&x, t_inner);
+    lo.end_temps(&x);
+    debug.assert(lo.going(), "stmt 1 ended");
+    lo.pop_scope(&x);
+    debug.assert(lo.going() && lo.f.scopes() == 1 && lo.f.h_depth.len() == 0, "pop_scope joins handle and pops scope 1");
+    debug.assert(lo.st(l_inner) == lw.GONE && lo.st(l_rest) == lw.GONE && lo.st(l_outer) == lw.FULL, "pop_scope clears inner locals only");
+    lo.check_asked(&x);
+    debug.assert(lo.going(), "all 5 due rows of b_syn were decided");
+
+    // Verify `write_back` dispatches to `vop` (which stubs with `U_SIMD` until SIMD lane lands):
+    let wb_slot = lo.new_slot(v4_ty);
+    lo.f.push_write_back(wb_slot, v4_ty, h_slot, h_slot, lw.NO, 1);
+    lo.write_back(&x, 0);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SIMD, "unmasked write_back loads vector and calls vop");
+    lo.state = lw.S_OK;
+    lo.f.wb_mask.as_mut_slice()[0] = h_slot;
+    lo.write_back(&x, 0);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_SIMD, "masked write_back calls vop");
+}
+
+// Lowers a single glue job for `t` into a fresh module and returns the canonical printed IR text.
+fn render_glue(e: &Env, lo: &mut lw.Lower, t: u32) -> vec.Vec<u8> {
+    let x = mk_in(e);
+    let mut m = model.Module.new();
+    m.target = 0;
+    m.mode = model.MODE_DEBUG;
+    m.level = model.LEVEL_LOWERED;
+    let j = lo.glue_job(t, NONE) as usize;
+    debug.assert(lo.lower_job(&x, &mut m, j), "glue job lowers without internal error");
+    debug.assert(lo.jobs.done.as_slice()[j] == lw_job_st.D_LOWERED, "glue job marked lowered");
+    lo.look_up(&x, j);
+    // Declare any requested callees/glues so `assemble` has all referenced jobs:
+    let mut q = j + 1;
+    while q < lo.jobs.len() {
+        let qk = lo.jobs.kind.as_slice()[q];
+        if qk == lw_job_st.J_GLUE {
+            debug.assert(lo.lower_job(&x, &mut m, q), "child glue lowers");
+            lo.look_up(&x, q);
+        } else {
+            lo.reset_job(&x, q);
+            let args = mem.replace(&mut lo.args, vec.Vec::<u32>.new());
+            let ret = lo.inst_sig(&x, lo.decl, args.as_slice());
+            lo.args = args;
+            let ps = mem.replace(&mut lo.sig, vec.Vec::<u32>.new());
+            let none_s = vec.Vec::<u32>.new();
+            let rt = lo.ret_of(ret);
+            let _ = lo.jobs.add_fn(NONE, ps.as_slice(), rt, NONE, none_s.as_slice(), NONE);
+            lo.sig = ps;
+            let _ = lo.end_job(q, lw_job_st.D_DECLARED);
+        }
+        q = q + 1;
+    }
+    lo.begin_assembly();
+    lo.assemble(&x, &mut m);
+    debug.assert(lo.end_assembly() && lo.run_why == 0, "glue module assembles cleanly");
+    canon.canon(&mut m);
+    return print.print(&m);
+}
+
+test fn drop_glue_structs_tuples_enums_arrays_and_recursive_adts() {
+    let src = "struct G { id: u32 }\nimpl Drop for G { fn drop(&mut self) {} }\nstruct Wrap { g: G, pad: u64 }\nstruct Both { a: G, n: u32, b: Wrap }\nimpl Drop for Both { fn drop(&mut self) {} }\nenum Choice<T> { Empty, One(G), Two { x: u32, y: T } }\nstruct Bag<T> { ptr: *mut T, len: usize }\nimpl<T> Drop for Bag<T> { fn drop(&mut self) {} }\nstruct Node { kids: Bag<Node>, val: u32 }\nfn main() {}\n";
+    let (e, mut lo) = build_env(src);
+    let empty = vec.Vec::<u32>.new();
+    let g_d = decl_of(&e, "G", decls.DK_STRUCT);
+    let w_d = decl_of(&e, "Wrap", decls.DK_STRUCT);
+    let b_d = decl_of(&e, "Both", decls.DK_STRUCT);
+    let c_d = decl_of(&e, "Choice", decls.DK_ENUM);
+    let n_d = decl_of(&e, "Node", decls.DK_STRUCT);
+    let u32_ty = lo.t_u32();
+    let g_ty = adt_ty(&mut lo.tab, g_d, empty.as_slice());
+    let w_ty = adt_ty(&mut lo.tab, w_d, empty.as_slice());
+    let b_ty = adt_ty(&mut lo.tab, b_d, empty.as_slice());
+    let c_u32 = adt_ty(&mut lo.tab, c_d, &[u32_ty]);
+    let c_g = adt_ty(&mut lo.tab, c_d, &[g_ty]);
+    let n_ty = adt_ty(&mut lo.tab, n_d, empty.as_slice());
+    lo.tab.begin();
+    lo.tab.push(u32_ty);
+    lo.tab.push(g_ty);
+    lo.tab.push(w_ty);
+    let tup_ty = lo.tab.intern(types.TK_TUPLE, 0, 0);
+    lo.tab.begin();
+    lo.tab.push_garg(types.GA_VALUE, 0, 3);
+    let arr_ty = lo.tab.intern(types.TK_ARRAY, g_ty, 0);
+
+    // 1. `Both`: calls `Both.drop` FIRST, then `addr.field 0` -> `G.drop` (direct!), skips field 1
+    // (`u32`), then `addr.field 2` -> `drop_glue<Wrap>` (glue job, since `Wrap` has no `Drop` impl)!
+    let ir_both = render_glue(&e, &mut lo, b_ty);
+    let both_s = ir_both.as_slice();
+    debug.assert(test_kit.has(both_s, ":\n  call () @") && test_kit.has(both_s, "addr.field") && test_kit.has(both_s, "main.Both.drop") && test_kit.has(both_s, "main.G.drop"), "Both glue calls own Drop first, then direct G.drop and Wrap glue");
+    let p_b2_all = find_pos(both_s, " %0 2\n");
+    debug.assert(p_b2_all < both_s.len(), "Both glue drops field 2");
+    let mut b_lo = p_b2_all;
+    while b_lo > 0 && !(both_s[b_lo - 1] == 10 && both_s[b_lo] == 102 && both_s[b_lo + 1] == 110 && both_s[b_lo + 2] == 32) {
+        b_lo = b_lo - 1;
+    }
+    let b_hi = p_b2_all + find_pos(&both_s[p_b2_all..both_s.len()], "}\n");
+    let both_fn = &both_s[b_lo..b_hi];
+    let p_both0 = find_pos(both_fn, " %0 0\n");
+    let p_both2 = find_pos(both_fn, " %0 2\n");
+    debug.assert(p_both0 < p_both2 && p_both2 < both_fn.len(), "Both glue drops field 0 before field 2");
+    debug.assert(!test_kit.has(both_fn, " %0 1\n"), "scalar field 1 skipped");
+
+    // 2. Tuple `(u32, G, Wrap)`: drops fields 1 and 2 in order, skips 0:
+    let (_, mut lo2) = build_env(src);
+    let u32_2 = lo2.t_u32();
+    let g_2 = adt_ty(&mut lo2.tab, g_d, empty.as_slice());
+    let w_2 = adt_ty(&mut lo2.tab, w_d, empty.as_slice());
+    lo2.tab.begin();
+    lo2.tab.push(u32_2);
+    lo2.tab.push(g_2);
+    lo2.tab.push(w_2);
+    let tup_2 = lo2.tab.intern(types.TK_TUPLE, 0, 0);
+    let ir_tup = render_glue(&e, &mut lo2, tup_2);
+    let tup_s = ir_tup.as_slice();
+    debug.assert(test_kit.has(tup_s, "addr.field") && test_kit.has(tup_s, "main.G.drop"), "tuple glue drops droppable elements");
+    let p_t1_all = find_pos(tup_s, " %0 1\n");
+    debug.assert(p_t1_all < tup_s.len(), "tuple glue drops field 1");
+    let mut t_lo = p_t1_all;
+    while t_lo > 0 && !(tup_s[t_lo - 1] == 10 && tup_s[t_lo] == 102 && tup_s[t_lo + 1] == 110 && tup_s[t_lo + 2] == 32) {
+        t_lo = t_lo - 1;
+    }
+    let t_hi = p_t1_all + find_pos(&tup_s[p_t1_all..tup_s.len()], "}\n");
+    let tup_fn = &tup_s[t_lo..t_hi];
+    let p_tup1 = find_pos(tup_fn, " %0 1\n");
+    let p_tup2 = find_pos(tup_fn, " %0 2\n");
+    debug.assert(p_tup1 < p_tup2 && p_tup2 < tup_fn.len(), "tuple glue drops fields 1 then 2");
+    debug.assert(!test_kit.has(tup_fn, " %0 0\n"), "tuple glue skips scalar field 0");
+    let _ = tup_ty;
+
+    // 3. Enum `Choice<u32>` vs `Choice<G>`:
+    // `Choice<u32>` has only 1 variant with droppable payload (`One(G)` = variant 1);
+    // `Choice<G>` has 2 variants with droppable payloads (`One(G)` = 1 and `Two{x, y: G}` = 2)!
+    let (_, mut lo3) = build_env(src);
+    let u32_3 = lo3.t_u32();
+    let c_u32_3 = adt_ty(&mut lo3.tab, c_d, &[u32_3]);
+    let ir_cu32 = render_glue(&e, &mut lo3, c_u32_3);
+    debug.assert(test_kit.has(ir_cu32.as_slice(), "enum.tag") && test_kit.has(ir_cu32.as_slice(), "switch ") && test_kit.has(ir_cu32.as_slice(), "addr.enum_field") && test_kit.has(ir_cu32.as_slice(), " %0 1 0\n"), "Choice<u32> switches on tag and drops variant 1 field 0");
+    debug.assert(!test_kit.has(ir_cu32.as_slice(), " 2:b"), "Choice<u32> omits scalar variant 2 from switch cases");
+
+    let (_, mut lo4) = build_env(src);
+    let g_4 = adt_ty(&mut lo4.tab, g_d, empty.as_slice());
+    let c_g_4 = adt_ty(&mut lo4.tab, c_d, &[g_4]);
+    let ir_cg = render_glue(&e, &mut lo4, c_g_4);
+    debug.assert(test_kit.has(ir_cg.as_slice(), " 1:b") && test_kit.has(ir_cg.as_slice(), " 2:b"), "Choice<G> switches on both variant 1 and variant 2");
+    debug.assert(test_kit.has(ir_cg.as_slice(), " %0 1 0\n") && test_kit.has(ir_cg.as_slice(), " %0 2 1\n"), "Choice<G> uses variant-local field indices for addr.enum_field");
+    let _ = (c_u32, c_g);
+
+    // 4. Array `[G; 3]`: loop from 0 to 3 with `<` (`lt`), `addr.elem`, and `add.wrap`:
+    let (_, mut lo5) = build_env(src);
+    let g_5 = adt_ty(&mut lo5.tab, g_d, empty.as_slice());
+    lo5.tab.begin();
+    lo5.tab.push_garg(types.GA_VALUE, 0, 3);
+    let arr_5 = lo5.tab.intern(types.TK_ARRAY, g_5, 0);
+    let ir_arr = render_glue(&e, &mut lo5, arr_5);
+    debug.assert(test_kit.has(ir_arr.as_slice(), " = lt ") && !test_kit.has(ir_arr.as_slice(), " = le ") && test_kit.has(ir_arr.as_slice(), "addr.elem") && test_kit.has(ir_arr.as_slice(), "add.wrap") && test_kit.has(ir_arr.as_slice(), "main.G.drop"), "array glue loops with < over elements");
+    let _ = arr_ty;
+
+    // 5. Recursive ADT `Node { kids: Bag<Node>, val: u32 }`: flat glue calls `Bag.drop<Node>` directly!
+    let (_, mut lo6) = build_env(src);
+    let n_6 = adt_ty(&mut lo6.tab, n_d, empty.as_slice());
+    let ir_node = render_glue(&e, &mut lo6, n_6);
+    debug.assert(test_kit.has(ir_node.as_slice(), "main.Bag.drop<") && lo6.jobs.len() == 2, "recursive Node glue is flat and requests Bag<Node>.drop");
+    let _ = n_ty;
+}
+
+test fn rejecting_arms_and_ledger_invariants() {
+    let src = "struct G { id: u32 }\nimpl Drop for G { fn drop(&mut self) {} }\nstruct H { id: u32 }\nimpl Drop for H { fn drop(&mut self) {} }\nfn f() {}\nfn main() {}\n";
+    let (mut e, mut lo) = build_env(src);
+    let empty = vec.Vec::<u32>.new();
+    let g_d = decl_of(&e, "G", decls.DK_STRUCT);
+    let h_d = decl_of(&e, "H", decls.DK_STRUCT);
+    let g_ty = adt_ty(&mut lo.tab, g_d, empty.as_slice());
+    let h_ty = adt_ty(&mut lo.tab, h_d, empty.as_slice());
+    let p_ty = lo.tab.key(types.TK_PARAM, 0, 0);
+    lo.tab.begin();
+    lo.tab.push_garg(types.GA_PARAM, 0, 0);
+    let arr_param = lo.tab.intern(types.TK_ARRAY, g_ty, 0);
+    lo.tab.begin();
+    lo.tab.push_garg(types.GA_VALUE, 0, 2);
+    let arr2_ty = lo.tab.intern(types.TK_ARRAY, g_ty, 0);
+    lo.tab.begin();
+    lo.tab.push(g_ty);
+    lo.tab.push(g_ty);
+    lo.tab.push(g_ty);
+    let tup3_ty = lo.tab.intern(types.TK_TUPLE, 0, 0);
+
+    // Build synthetic MIR schedule with ordered drops at PT_END (local 50, 51, 52, and tuple 53):
+    let b_syn = e.mr.begin(0, NONE, NONE, 0);
+    let r0 = e.mr.drop_row(mir.DP_END, NONE, mir.DO_LOCAL, 50, NONE, NONE, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r1 = e.mr.drop_row(mir.DP_END, NONE, mir.DO_LOCAL, 51, NONE, NONE, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r2 = e.mr.drop_row(mir.DP_END, NONE, mir.DO_LOCAL, 52, NONE, NONE, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r3 = e.mr.drop_row(mir.DP_END, NONE, mir.DO_LOCAL, 53, NONE, NONE, mir.H_TUPLE, 2) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    e.mr.d_runs.as_mut_slice()[r0] = mir.RUNS_ALWAYS;
+    e.mr.d_flags.as_mut_slice()[r0] = mir.DF_DUE;
+    e.mr.d_runs.as_mut_slice()[r1] = mir.RUNS_NEVER;
+    e.mr.d_flags.as_mut_slice()[r1] = mir.DF_DUE;
+    e.mr.d_runs.as_mut_slice()[r2] = mir.RUNS_FLAG;
+    e.mr.d_flags.as_mut_slice()[r2] = mir.DF_DUE;
+    e.mr.d_hk.as_mut_slice()[r2] = mir.DO_LOCAL;
+    e.mr.d_ha.as_mut_slice()[r2] = 52;
+    e.mr.d_runs.as_mut_slice()[r3] = mir.RUNS_ALWAYS;
+    e.mr.d_flags.as_mut_slice()[r3] = mir.DF_DUE;
+
+    let x = mk_in(&e);
+    let mut m = model.Module.new();
+    start_fn_job(&e, &mut lo, "f", empty.as_slice());
+
+    // 1. `glue_frame` rejecting arms:
+    lo.frame(lw.R_FN_GLUE, 0);
+    lo.run(&x, &mut m);
+    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FORM, "unknown glue frame op rejected");
+    lo.pop_frame();
+
+    let bad_tys = [NONE, types.ERR, 999999, p_ty, arr_param];
+    for i in 0..bad_tys.len() {
+        lo.state = lw.S_OK;
+        lo.push_glue(bad_tys[i]);
+        lo.run(&x, &mut m);
+        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FACT, "non-concrete glue type rejected with U_FACT");
+        lo.pop_frame();
+    }
+
+    // 2. `begin_temps` rejects a node that is not a statement:
+    lo.state = lw.S_OK;
+    lo.begin_temps(&x, 999999);
+    debug.assert(lo.state == lw.S_INTERNAL, "non-statement node rejected by begin_temps");
+    lo.state = lw.S_OK;
+
+    // 3. `made_value` rejects duplicate temp keys in one statement:
+    lo.made_value(&x, 10, 1, 2, true);
+    lo.made_value(&x, 10, 1, 2, true);
+    debug.assert(lo.state == lw.S_INTERNAL, "duplicate temp key in one statement rejected");
+    lo.state = lw.S_OK;
+
+    // 4. `drop_ptr` in body without asking `scheduled` rejects:
+    let unit_ty = lo.t_unit();
+    lo.fresh_fs(empty.as_slice(), unit_ty);
+    lo.b_new(empty.as_slice());
+    let slot_g = lo.new_slot(g_ty);
+    lo.drop_ptr(&x, slot_g, g_ty);
+    debug.assert(lo.state == lw.S_INTERNAL, "drop_ptr without ticket rejected");
+    lo.state = lw.S_OK;
+
+    // 5. Schedule ledger checks on `b_syn`:
+    lo.mir_body = b_syn as% u32;
+    lo.s_drop.reset();
+    lo.instance_flags(&x);
+    // Unscheduled drop rejected:
+    lo.scheduled(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 999, NONE, NONE, g_ty);
+    debug.assert(lo.state == lw.S_INTERNAL, "unscheduled drop rejected");
+    lo.state = lw.S_OK;
+    // Scheduled `(point, owner)` with mismatched `Head` (`H_ADT` decl, `H_ARRAY`, `H_TUPLE` arity) rejected:
+    lo.scheduled(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 50, NONE, NONE, h_ty);
+    debug.assert(lo.state == lw.S_INTERNAL, "scheduled H_ADT decl mismatch rejected");
+    lo.state = lw.S_OK;
+    lo.scheduled(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 50, NONE, NONE, arr2_ty);
+    debug.assert(lo.state == lw.S_INTERNAL, "scheduled H_ARRAY vs H_ADT mismatch rejected");
+    lo.state = lw.S_OK;
+    lo.scheduled(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 53, NONE, NONE, tup3_ty);
+    debug.assert(lo.state == lw.S_INTERNAL, "scheduled H_TUPLE arity mismatch rejected");
+    lo.state = lw.S_OK;
+    // Double emission of `r0` rejected:
+    lo.scheduled(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 50, NONE, NONE, g_ty);
+    debug.assert(lo.going(), "first emission of r0 accepted");
+    lo.scheduled(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 50, NONE, NONE, g_ty);
+    debug.assert(lo.state == lw.S_INTERNAL, "second emission of r0 rejected");
+    lo.state = lw.S_OK;
+
+    // Out-of-order run (`51` then `50` when schedule has `50` then `51`) rejected:
+    lo.s_drop.reset();
+    lo.instance_flags(&x);
+    lo.begin_run(&x);
+    lo.scheduled(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 51, NONE, NONE, g_ty);
+    lo.scheduled(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 50, NONE, NONE, g_ty);
+    lo.end_run(&x);
+    debug.assert(lo.state == lw.S_INTERNAL, "reversed drop order rejected by end_run");
+    lo.state = lw.S_OK;
+
+    // `check_asked` rejects when due rows were not decided:
+    lo.check_asked(&x);
+    debug.assert(lo.state == lw.S_INTERNAL, "undecided due rows rejected by check_asked");
+    lo.state = lw.S_OK;
+    lo.decided(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 50, NONE, NONE);
+    lo.decided(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 51, NONE, NONE);
+    lo.decided(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 52, NONE, NONE);
+    lo.decided(&x, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 53, NONE, NONE);
+    lo.check_asked(&x);
+    debug.assert(lo.going(), "all due rows decided passes check_asked");
+
+    // 6. `drop_if_held` rejecting arms:
+    let l51 = lo.add_owner(51, g_ty, true, true, false);
+    let l52 = lo.add_owner(52, g_ty, true, true, false);
+    lo.f.slot.as_mut_slice()[l51 as usize] = slot_g;
+    lo.f.slot.as_mut_slice()[l52 as usize] = slot_g;
+    // `l51` has `RUNS_NEVER`, but `st == FULL` -> internal error!
+    lo.set_st(l51, lw.FULL);
+    lo.local_place(&x, l51);
+    lo.drop_if_held(&x, l51, 0, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 51, NONE, NONE);
+    lo.pop_value();
+    debug.assert(lo.state == lw.S_INTERNAL, "RUNS_NEVER while FULL rejected");
+    lo.state = lw.S_OK;
+    // `l52` has `RUNS_FLAG`, `l_flag == NO`, `f.deleted == 0` -> internal error!
+    lo.local_place(&x, l52);
+    lo.drop_if_held(&x, l52, 0, lw_fn_st.PT_END, NONE, lw.OW_LOCAL, 52, NONE, NONE);
+    lo.pop_value();
+    debug.assert(lo.state == lw.S_INTERNAL, "RUNS_FLAG without flag outside deleted arm rejected");
+    lo.state = lw.S_OK;
+
+    // 7. `exit_drops` with invalid `mt` past `temps.len()` rejected:
+    lo.exit_drops(&x, lw_fn_st.PT_RETURN, 1, 0, 0, 99);
+    debug.assert(lo.state == lw.S_INTERNAL, "exit_drops with out-of-bounds mt rejected");
+}
+
+test fn repeat_stmt_ledger_reset_and_scoped_temporaries() {
+    let src = "struct G { id: u32 }\nimpl Drop for G { fn drop(&mut self) {} }\nfn f() {\n    let x: u32 = 1;\n    let _ = x;\n}\nfn main() {}\n";
+    let (mut e, mut lo) = build_env(src);
+    let empty = vec.Vec::<u32>.new();
+    let g_d = decl_of(&e, "G", decls.DK_STRUCT);
+    let g_ty = adt_ty(&mut lo.tab, g_d, empty.as_slice());
+
+    start_fn_job(&e, &mut lo, "f", empty.as_slice());
+    let mut stmt_row: u32 = NONE;
+    for r in lo.lo..lo.g + 1 {
+        if e.st.bound.as_slice()[r] == stmts.B_STMT {
+            stmt_row = r as% u32;
+            break;
+        }
+    }
+    debug.assert(stmt_row != NONE, "found statement row in f");
+    let st_lo = e.o.tree.tok.as_slice()[stmt_row as usize];
+    let st_hi = e.o.tree.tok_end.as_slice()[stmt_row as usize] - 1;
+
+    // Synthetic MIR body with a due temp row inside `stmt_row`'s token span:
+    let b_syn = e.mr.begin(0, NONE, NONE, 0);
+    let r0 = e.mr.drop_row(mir.DP_END, NONE, mir.DO_TEMP, stmt_row, st_lo, st_hi, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    e.mr.d_runs.as_mut_slice()[r0] = mir.RUNS_ALWAYS;
+    e.mr.d_flags.as_mut_slice()[r0] = mir.DF_DUE;
+
+    let unit_ty = lo.t_unit();
+    let x = mk_in(&e);
+    lo.mir_body = b_syn as% u32;
+    lo.s_drop.reset();
+    lo.instance_flags(&x);
+    lo.fresh_fs(empty.as_slice(), unit_ty);
+    lo.b_new(empty.as_slice());
+    lo.push_scope(&x);
+
+    // 1. First copy opens `stmt_row`, leaves `r0` undecided -> second `begin_temps(stmt_row)` fails!
+    lo.begin_temps(&x, stmt_row);
+    lo.end_temps(&x);
+    lo.begin_temps(&x, stmt_row);
+    debug.assert(lo.state == lw.S_INTERNAL, "re-opening statement with undecided due row fails");
+
+    // 2. Reset, open `stmt_row`, make + drop the temp in copy 1, then re-open `stmt_row` for copy 2:
+    lo.state = lw.S_OK;
+    lo.s_drop.reset();
+    lo.instance_flags(&x);
+    lo.f.stmts.clear();
+    lo.f.open.clear();
+    lo.f.stmt_depth.clear();
+    lo.begin_temps(&x, stmt_row);
+    lo.f.cur = stmt_row;
+    let v_dummy = lo.int(1);
+    lo.slot_temp(&x, v_dummy, g_ty, st_lo, st_hi);
+    lo.pop_value();
+    lo.end_temps(&x);
+    debug.assert(lo.going(), "copy 1 emitted and decided r0");
+
+    // Copy 2 re-opens `stmt_row`: resets `asked`, `consumed`, and `made` inside span so copy 2 can
+    // make and emit the same temporary key again!
+    lo.begin_temps(&x, stmt_row);
+    lo.f.cur = stmt_row;
+    lo.slot_temp(&x, v_dummy, g_ty, st_lo, st_hi);
+    lo.pop_value();
+    lo.end_temps(&x);
+    lo.check_asked(&x);
+    debug.assert(lo.going(), "copy 2 re-makes and re-emits r0 cleanly");
+
+    // 3. Scoped temporary (`scoped = true`): attached to innermost scope (`EN_SCOPE`), survives
+    // `end_temps`, and is dropped + trimmed when `pop_scope` closes that scope!
+    lo.s_drop.has_sched = false;
+    lo.push_scope(&x);
+    lo.begin_temps(&x, stmt_row);
+    lo.f.cur = stmt_row;
+    lo.value_temp(&x, v_dummy, g_ty, true, 500, 501);
+    let e_sc = lo.values() - 1;
+    let l_sc = lo.e_root.as_slice()[e_sc];
+    lo.pop_value();
+    debug.assert(lo.t_ends.as_slice()[l_sc as usize] == lw.EN_SCOPE, "scoped temp has EN_SCOPE");
+    lo.end_temps(&x);
+    debug.assert(lo.owners() > lo.f.own_temps as usize && lo.st(l_sc) == lw.FULL, "scoped temp survives end_temps");
+    lo.mark_moved(&x, l_sc);
+    lo.pop_scope(&x);
+    debug.assert(lo.going() && lo.owners() == lo.f.own_temps as usize, "pop_scope trims scoped temp");
+}
+
+test fn partial_field_drops_conditional_flag_branches_and_drop_enums() {
+    let src = "struct G { id: u32 }\nimpl Drop for G { fn drop(&mut self) {} }\nstruct Pair2 { a: G, b: G }\nenum DropEnum { A, B(G), C(G, u32) }\nimpl Drop for DropEnum { fn drop(&mut self) {} }\nfn take(g: G) {}\nfn partial_cond(c: bool, p: Pair2) {\n    let Pair2.{ a: a, b: _ } = p;\n    if c { take(a); }\n}\nfn main() {}\n";
+    let (mut e, mut lo) = build_env(src);
+    let empty = vec.Vec::<u32>.new();
+    let g_d = decl_of(&e, "G", decls.DK_STRUCT);
+    let p_d = decl_of(&e, "Pair2", decls.DK_STRUCT);
+    let de_d = decl_of(&e, "DropEnum", decls.DK_ENUM);
+    let g_ty = adt_ty(&mut lo.tab, g_d, empty.as_slice());
+    let p_ty = adt_ty(&mut lo.tab, p_d, empty.as_slice());
+    let unit_ty = lo.t_unit();
+    let bool_ty = lo.t_bool();
+    let flag_ptr_ty = lo.t_ref(true, bool_ty);
+
+    // 1. Real MIR destructuring partial drop (`DP_BIND` + `DO_PART` for `b: _`) + conditional
+    // local drop (`RUNS_FLAG` for `a`):
+    {
+        let x0 = mk_in(&e);
+        start_fn_job(&e, &mut lo, "partial_cond", empty.as_slice());
+        lo.setup(&x0, lo.g as% u32);
+        debug.assert(lo.going() && lo.mir_body != NONE && lo.owners() == 3, "c, p, and a locals");
+        debug.assert(!lo.flagged(&x0, 1) && lo.flagged(&x0, 2), "p unflagged, conditionally moved a flagged");
+        lo.fresh_fs(empty.as_slice(), unit_ty);
+        lo.b_new(empty.as_slice());
+        lo.make_slots(&x0, NONE);
+        lo.make_flags(&x0, NONE);
+        debug.assert(lo.l_flag.as_slice()[2] != lw.NO, "make_flags allocates flag slot for a");
+
+        // Find the real `DO_PART` row in `partial_cond`'s MIR drop table and drop `p.b`:
+        let b_pc = lo.mir_body as usize;
+        let mut part_idx: u32 = NONE;
+        let mut part_pk: u8 = 0;
+        let mut part_at: u32 = NONE;
+        for r in e.mr.lo(b_pc, mir.P_DROP)..e.mr.hi(b_pc, mir.P_DROP) {
+            if e.mr.d_owner.as_slice()[r] == mir.DO_PART {
+                part_idx = e.mr.d_oa.as_slice()[r];
+                part_pk = e.mr.d_point.as_slice()[r];
+                part_at = e.mr.d_at.as_slice()[r];
+                break;
+            }
+        }
+        debug.assert(part_idx != NONE, "MIR scheduled OW_PART row for ignored field p.b");
+        lo.local_place(&x0, 1);
+        lo.proj_field(&x0, 0, 1, g_ty);
+        lo.drop_if_held(&x0, 1, 0, part_pk, part_at, lw.OW_PART, part_idx, NONE, NONE);
+        lo.pop_value();
+        debug.assert(lo.going() && count_inst(&lo, irt.IR_T_ADDR_DOT_FIELD, NONE) == 1 && count_inst(&lo, irt.IR_T_KW_CALL, NONE) == 1, "OW_PART drops projected field p.b");
+    }
+
+    // 2. Conditional `OW_PART` (`RUNS_FLAG`, holder `DO_LOCAL(72)`), deleted-arm `RUNS_FLAG`
+    // screening, and `H_REST` non-array rejection:
+    let b_syn = e.mr.begin(0, NONE, NONE, 0);
+    let r_del = e.mr.drop_row(mir.DP_RETURN, 5, mir.DO_LOCAL, 70, NONE, NONE, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r_bad_rest = e.mr.drop_row(mir.DP_END, NONE, mir.DO_TEMP, 71, 1, 2, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r_cpart = e.mr.drop_row(mir.DP_BIND, 88, mir.DO_PART, 1, NONE, NONE, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    let r_fdrop = e.mr.drop_row(mir.DP_END, NONE, mir.DO_LOCAL, 73, NONE, NONE, mir.H_ADT, g_d) as usize + e.mr.lo(b_syn, mir.P_DROP);
+    e.mr.d_runs.as_mut_slice()[r_del] = mir.RUNS_FLAG;
+    e.mr.d_hk.as_mut_slice()[r_del] = mir.DO_LOCAL;
+    e.mr.d_ha.as_mut_slice()[r_del] = 70;
+    e.mr.d_runs.as_mut_slice()[r_bad_rest] = mir.RUNS_ALWAYS;
+    e.mr.d_runs.as_mut_slice()[r_cpart] = mir.RUNS_FLAG;
+    e.mr.d_hk.as_mut_slice()[r_cpart] = mir.DO_LOCAL;
+    e.mr.d_ha.as_mut_slice()[r_cpart] = 72;
+    e.mr.d_runs.as_mut_slice()[r_fdrop] = mir.RUNS_FLAG;
+    e.mr.d_hk.as_mut_slice()[r_fdrop] = mir.DO_LOCAL;
+    e.mr.d_ha.as_mut_slice()[r_fdrop] = 73;
+
+    let x = mk_in(&e);
+    start_fn_job(&e, &mut lo, "partial_cond", empty.as_slice());
+    lo.mir_body = b_syn as% u32;
+    lo.s_drop.reset();
+    lo.instance_flags(&x);
+    // Mark tokens 0..20 as a dead arm of owner 0 so `r_del` (`PT_RETURN(5)`) is screened out:
+    lo.s_drop.dead_o.push(0);
+    lo.s_drop.dead_lo.push(0);
+    lo.s_drop.dead_hi.push(20);
+    lo.s_drop.kept.as_mut_slice()[0] = false;
+
+    let l70 = lo.add_owner(70, g_ty, true, true, false);
+    let t_bad = lo.add_owner(NONE, g_ty, true, true, true);
+    let l72 = lo.add_owner(72, p_ty, true, true, false);
+    let l73 = lo.add_owner(73, g_ty, true, true, false);
+    debug.assert(lo.flagged(&x, l72), "holder local l72 of conditional OW_PART gets flagged");
+    debug.assert(lo.flagged(&x, l73), "local l73 of conditional drop_owner gets flagged");
+    lo.fresh_fs(empty.as_slice(), unit_ty);
+    lo.b_new(empty.as_slice());
+    let sg0 = lo.new_slot(g_ty);
+    let sp0 = lo.new_slot(p_ty);
+    let sc72 = lo.slot_count();
+    let fl72 = lo.slot_at(flag_ptr_ty, sc72);
+    let sc73 = lo.slot_count();
+    let fl73 = lo.slot_at(flag_ptr_ty, sc73);
+    lo.f.slot.as_mut_slice()[l70 as usize] = sg0;
+    lo.f.slot.as_mut_slice()[l72 as usize] = sp0;
+    lo.l_flag.as_mut_slice()[l72 as usize] = fl72;
+    lo.f.slot.as_mut_slice()[l73 as usize] = sg0;
+    lo.l_flag.as_mut_slice()[l73 as usize] = fl73;
+    lo.t_home.as_mut_slice()[t_bad as usize] = lw.H_REST;
+    lo.t_ha.as_mut_slice()[t_bad as usize] = sg0;
+    lo.t_hb.as_mut_slice()[t_bad as usize] = sg0;
+    lo.t_stmt.as_mut_slice()[t_bad as usize] = 71;
+    lo.t_from.as_mut_slice()[t_bad as usize] = 1;
+    lo.t_to.as_mut_slice()[t_bad as usize] = 2;
+    lo.set_st(l70, lw.FULL);
+    lo.set_st(t_bad, lw.FULL);
+    lo.set_st(l72, lw.FULL);
+    lo.set_st(l73, lw.FULL);
+
+    let blks0 = lo.f.b.blocks();
+    lo.local_place(&x, l72);
+    lo.proj_field(&x, 0, 1, g_ty);
+    lo.drop_if_held(&x, l72, 0, lw_fn_st.PT_BIND, 88, lw.OW_PART, 1, NONE, NONE);
+    lo.pop_value();
+    debug.assert(lo.going() && lo.f.b.blocks() == blks0 + 2, "conditional OW_PART drop_if_held emits yes + cont flag branch");
+
+    // `drop_owner` clears the owner's flag slot with `store 0` after dropping:
+    let inst_drop0 = lo.f.b.i_op.len();
+    lo.drop_owner(&x, l73);
+    debug.assert(lo.going(), "drop_owner succeeds for flagged local l73");
+    let mut cleared_flag = false;
+    for i in inst_drop0..lo.f.b.i_op.len() {
+        if lo.f.b.i_op.as_slice()[i] == irt.IR_T_KW_STORE {
+            let alo = lo.f.b.i_arg_lo.as_slice()[i] as usize;
+            let dst = lo.f.b.args.as_slice()[alo];
+            let val = lo.f.b.args.as_slice()[alo + 1];
+            if dst == fl73 && lw.o_kind(val) == model.O_CONST {
+                let cid = lw.o_id(val) as usize;
+                if lo.f.b.c_kind.as_slice()[cid] == model.C_INT && lo.f.b.c_lo.as_slice()[cid] == 0 && lo.f.b.c_hi.as_slice()[cid] == 0 {
+                    cleared_flag = true;
+                }
+            }
+        }
+    }
+    debug.assert(cleared_flag, "drop_owner emits trailing store 0 into owner flag slot");
+
+    lo.local_place(&x, l70);
+    lo.drop_if_held(&x, l70, 0, lw_fn_st.PT_RETURN, 5, lw.OW_LOCAL, 70, NONE, NONE);
+    lo.pop_value();
+    debug.assert(lo.state == lw.S_INTERNAL, "deleted tested drop lowered at f.deleted == 0 fails internal");
+
+    lo.state = lw.S_OK;
+    lo.f.deleted = 1;
+    lo.local_place(&x, l70);
+    lo.drop_if_held(&x, l70, 0, lw_fn_st.PT_RETURN, 5, lw.OW_LOCAL, 70, NONE, NONE);
+    lo.pop_value();
+    debug.assert(lo.going(), "deleted tested drop lowered inside deleted arm succeeds without flag");
+    lo.f.deleted = 0;
+
+    lo.drop_owner(&x, t_bad);
+    debug.assert(lo.state == lw.S_INTERNAL, "H_REST owner with non-array type fails internal");
+
+    // 3. Enum WITH its own `Drop` impl AND droppable variant payloads (`DropEnum`):
+    let (_, mut lo_de) = build_env(src);
+    let de_ty2 = adt_ty(&mut lo_de.tab, de_d, empty.as_slice());
+    let ir_de = render_glue(&e, &mut lo_de, de_ty2);
+    debug.assert(test_kit.has(ir_de.as_slice(), ":\n  call () @") && test_kit.has(ir_de.as_slice(), "main.DropEnum.drop") && test_kit.has(ir_de.as_slice(), "enum.tag") && test_kit.has(ir_de.as_slice(), " 1:b") && test_kit.has(ir_de.as_slice(), " 2:b"), "DropEnum glue calls DropEnum.drop first then switches on variants B and C");
+}

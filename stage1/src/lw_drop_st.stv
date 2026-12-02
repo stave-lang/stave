@@ -10,6 +10,8 @@
 import std.vec;
 
 pub struct St {
+    pub ready: bool,
+    pub has_sched: bool,
     pub lo: u32,
     pub hi: u32,
     // per row: a tested drop this instance keeps (not in an arm it deletes); its owner has a
@@ -29,10 +31,32 @@ pub struct St {
     // the statements lowered: node, first token
     pub op_node: vec.Vec<u32>,
     pub op_tok: vec.Vec<u32>,
+    // closure token spans [cl_lo..cl_hi) and dead-arm spans (owner, [dead_lo..dead_hi))
+    pub cl_lo: vec.Vec<u32>,
+    pub cl_hi: vec.Vec<u32>,
+    pub dead_o: vec.Vec<u32>,
+    pub dead_lo: vec.Vec<u32>,
+    pub dead_hi: vec.Vec<u32>,
+    // scratch lists for scope/statement/exit drops and drop glue
+    pub end_ts: vec.Vec<u32>,
+    pub exit_ts: vec.Vec<u32>,
+    pub sc_ls: vec.Vec<u32>,
+    pub exit_ls: vec.Vec<u32>,
+    pub wbs: vec.Vec<u32>,
+    pub hs: vec.Vec<u64>,
+    pub dargs: vec.Vec<u32>,
+    pub fts: vec.Vec<u32>,
+    pub g_args: vec.Vec<u32>,
+    pub g_fts: vec.Vec<u32>,
+    pub g_flos: vec.Vec<u32>,
+    pub g_vi: vec.Vec<u32>,
+    pub g_blk: vec.Vec<u32>,
 }
 
 pub fn new() -> St {
     return St.{
+        ready: false,
+        has_sched: false,
         lo: 0,
         hi: 0,
         kept: vec.Vec::<bool>.new(),
@@ -45,12 +69,32 @@ pub fn new() -> St {
         md_temp: vec.Vec::<bool>.new(),
         op_node: vec.Vec::<u32>.new(),
         op_tok: vec.Vec::<u32>.new(),
+        cl_lo: vec.Vec::<u32>.new(),
+        cl_hi: vec.Vec::<u32>.new(),
+        dead_o: vec.Vec::<u32>.new(),
+        dead_lo: vec.Vec::<u32>.new(),
+        dead_hi: vec.Vec::<u32>.new(),
+        end_ts: vec.Vec::<u32>.new(),
+        exit_ts: vec.Vec::<u32>.new(),
+        sc_ls: vec.Vec::<u32>.new(),
+        exit_ls: vec.Vec::<u32>.new(),
+        wbs: vec.Vec::<u32>.new(),
+        hs: vec.Vec::<u64>.new(),
+        dargs: vec.Vec::<u32>.new(),
+        fts: vec.Vec::<u32>.new(),
+        g_args: vec.Vec::<u32>.new(),
+        g_fts: vec.Vec::<u32>.new(),
+        g_flos: vec.Vec::<u32>.new(),
+        g_vi: vec.Vec::<u32>.new(),
+        g_blk: vec.Vec::<u32>.new(),
     };
 }
 
 impl St {
     // Back to empty, for the next job.
     pub fn reset(&mut self) {
+        self.ready = false;
+        self.has_sched = false;
         self.lo = 0;
         self.hi = 0;
         self.kept.clear();
@@ -63,5 +107,23 @@ impl St {
         self.md_temp.clear();
         self.op_node.clear();
         self.op_tok.clear();
+        self.cl_lo.clear();
+        self.cl_hi.clear();
+        self.dead_o.clear();
+        self.dead_lo.clear();
+        self.dead_hi.clear();
+        self.end_ts.clear();
+        self.exit_ts.clear();
+        self.sc_ls.clear();
+        self.exit_ls.clear();
+        self.wbs.clear();
+        self.hs.clear();
+        self.dargs.clear();
+        self.fts.clear();
+        self.g_args.clear();
+        self.g_fts.clear();
+        self.g_flos.clear();
+        self.g_vi.clear();
+        self.g_blk.clear();
     }
 }
