@@ -161,12 +161,16 @@ test fn a_fn_with_a_reserve_slot_probes_at_entry() {
     }
 }
 
-test fn release_code_generation_is_not_built() {
+test fn release_code_generation_compiles_with_inline_epilogue() {
     let ld = empty();
     let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
     match func.compile(&ld.m, &cx, 0) {
-        Result.Ok(c) => { debug.assert(false, "release is another unit's"); }
-        Result.Err(e) => { debug.assert(e.kind == cg.FK_NOT_BUILT && e.msg.as_slice().eq(mem.str_bytes("func.release")), "marked"); }
+        Result.Ok(c) => {
+            // push rbp; mov rbp, rsp; leave; ret (no jump to the epilogue)
+            debug.assert(is_code(c.code.code.as_slice(), "554889e5c9c3"), "inline epilogue without a jump");
+            debug.assert(c.stack.frame == 16 && !c.stack.traps, "empty release frame");
+        }
+        Result.Err(e) => { debug.assert(false, "release empty fn compiles"); }
     }
     match func.compile(&ld.m, &cx, 7) {
         Result.Ok(c) => { debug.assert(false, "no such fn"); }

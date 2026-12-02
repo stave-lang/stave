@@ -14,13 +14,20 @@ import cg;
 import inst;
 import lay;
 import regs;
+import be.blocks;
 import be.inplace;
+import be.regalloc;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
+import ir.vtypes;
 import obj.stub;
+import prims.col;
 import std.mem;
 import std.vec;
+
+// Register class for mask values in K mode, assigned in a pass of their own.
+const CLASS_PRED: u8 = 4;
 
 pub struct Compiled {
     pub code: asm.FuncCode,
@@ -105,10 +112,54 @@ fn over_aligned(c: Option<abi.VCls>, above: u32) -> bool {
     }
 }
 
+struct Owned {
+    reg: vec.Vec<Option<cg.R>>,
+    gown: u16,
+    xown: u16,
+    kown: u8,
+    first: vec.Vec<u32>,
+    last: vec.Vec<u32>,
+}
+
+fn has_cpuid(m: &model.Module, fi: usize) -> bool {
+    let blo = m.fn_blk_lo.as_slice()[fi] as usize;
+    let nb = m.fn_blk_n.as_slice()[fi] as usize;
+    for b in blo..blo + nb {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let ih = il + m.blk_ins_n.as_slice()[b] as usize;
+        for i in il..ih {
+            if m.ins_op.as_slice()[i] != tk.IR_T_INTR { continue; }
+            let id = m.ins_intr.as_slice()[i] as usize;
+            if id < m.intr.rows() && m.intr.row(id).eq(mem.str_bytes("cpuid")) { return true; }
+        }
+    }
+    return false;
+}
+
+fn is_out_of_regs(e: &cg.Fault) -> bool {
+    if e.kind != cg.FK_MALFORMED { return false; }
+    let s = e.msg.as_slice();
+    return s.eq(mem.str_bytes(regs.OUT_OF_G)) || s.eq(mem.str_bytes(regs.OUT_OF_X)) || s.eq(mem.str_bytes(regs.OUT_OF_K));
+}
+
+fn compile_checked(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
+    if (f as usize) >= m.fns() { return Result.Err(cg.bad("unknown function")); }
+    if !m.has_body(f as usize) { return Result.Err(cg.bad("function has no body")); }
+    if cx.release && !has_cpuid(m, f as usize) {
+        match compile_with(m, cx, f, true) {
+            Result.Ok(c) => { return Result.Ok(c); }
+            Result.Err(e) => {
+                if !is_out_of_regs(&e) { return Result.Err(e); }
+            }
+        }
+    }
+    return compile_with(m, cx, f, false);
+}
+
 // Compiles fn `f` of `m`, which has a body, with the symbols and classes of `cx`. A fault
 // carries `f`.
 pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
-    match compile_fn(m, cx, f) {
+    match compile_checked(m, cx, f) {
         Result.Ok(c) => { return Result.Ok(c); }
         Result.Err(e) => {
             let mut at = e;
@@ -118,14 +169,228 @@ pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fau
     }
 }
 
-fn compile_fn(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
-    if (f as usize) >= m.fns() { return Result.Err(cg.bad("unknown function")); }
-    if !m.has_body(f as usize) { return Result.Err(cg.bad("function has no body")); }
-    if cx.release { return Result.Err(cg.not_built("func.release")); }
+// Per value its register class and per instruction whether it clobbers the scratch registers.
+fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<bool>) {
+    let m = g.m;
+    let bd = blocks.body(m, g.f as usize);
+    let nv = bd.nv;
+    let mut class = col.filled(nv, regalloc.CLASS_NONE);
+    for v in 0..nv {
+        let t = m.val_ty.as_slice()[(g.val_lo as usize) + v] as usize;
+        if t >= cls.len() { continue; }
+        match cls[t] {
+            Option.Some(c) => {
+                class.as_mut_slice()[v] = match c {
+                    abi.VCls.G.{ bytes: _, signed: _ } => regalloc.CLASS_INT,
+                    abi.VCls.X(_) => regalloc.CLASS_FLOAT,
+                    abi.VCls.V.{ size: _ } => regalloc.CLASS_VEC,
+                    abi.VCls.K.{ n: _, w: _ } => CLASS_PRED,
+                    _ => regalloc.CLASS_NONE,
+                };
+            }
+            Option.None => {}
+        }
+    }
+    let mut clobbers = col.filled(bd.ni, false);
+    // Frame addresses (a `slot` and constant offsets into one) are rematerialized, not held.
+    let mut frame_addr = col.filled(nv, false);
+    for b in 0..bd.nb {
+        let (il, ih) = bd.insts(m, b);
+        for row in il..ih {
+            let idx = row - bd.ilo;
+            let iu = row as% u32;
+            let op = g.op(iu);
+            let res = g.ins_res(iu);
+            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR || (op == tk.IR_T_VEC_DOT_FMA && !g.fx.fma) {
+                if idx < clobbers.len() { clobbers.as_mut_slice()[idx] = true; }
+            } else if op == tk.IR_T_KW_SLOT {
+                if res != cg.NONE && (res as usize) < nv { frame_addr.as_mut_slice()[res as usize] = true; }
+            } else if op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_ADDR_DOT_ELEM {
+                let a = g.args(iu);
+                if a.n >= 1 {
+                    let p = g.opnd(a.lo);
+                    let base = p.kind == model.O_VALUE && (p.id as usize) < nv && frame_addr.as_slice()[p.id as usize];
+                    let fixed = op != tk.IR_T_ADDR_DOT_ELEM || (a.n >= 2 && g.int_const(g.opnd(a.lo + 1)).is_some());
+                    if base && fixed && res != cg.NONE && (res as usize) < nv {
+                        frame_addr.as_mut_slice()[res as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    for v in 0..nv {
+        if frame_addr.as_slice()[v] { class.as_mut_slice()[v] = regalloc.CLASS_NONE; }
+    }
+    return (class, clobbers);
+}
+
+fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers: &[bool]) -> Owned {
+    let saved = regs.CALLEE_SAVED.len() as% u8;
+    let pools = regalloc.Pools.{ int_saved: saved, int_scratch: regs.OWN_G_SCRATCH.len() as% u8, float_saved: 0, float_scratch: regs.OWN_X_COUNT, vec_saved: 0 };
+    let mut pred = false;
+    for k in 0..class.len() {
+        if class[k] == CLASS_PRED {
+            pred = true;
+            break;
+        }
+    }
+    let mut plain = vec.Vec::<u8>.new();
+    if pred {
+        plain.reserve(class.len());
+        for k in 0..class.len() {
+            plain.push(if class[k] == CLASS_PRED then regalloc.CLASS_NONE else class[k]);
+        }
+    }
+    let cls_pass1 = if pred then plain.as_slice() else class;
+    let asg = regalloc.assign(m, fi, order, cls_pass1, clobbers, pools);
+    let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _ } = asg;
+    let mut gown: u16 = 0;
+    let mut xown: u16 = 0;
+    let mut reg = vec.Vec::<Option<cg.R>>.with_capacity(asg_reg.len());
+    for v in 0..asg_reg.len() {
+        let r = asg_reg.as_slice()[v];
+        if r == regalloc.NO_REG {
+            reg.push(Option.None);
+        } else if cls_pass1[v] != regalloc.CLASS_INT {
+            let x = asm.Xmm.of_low(regs.OWN_X_FIRST + (r % regs.OWN_X_COUNT));
+            xown = xown | regs.xbit(x);
+            reg.push(Option.Some(cg.R.X(x)));
+        } else {
+            let g = if r < saved then regs.CALLEE_SAVED[r as usize] else regs.OWN_G_SCRATCH[((r - saved) as usize) % regs.OWN_G_SCRATCH.len()];
+            gown = gown | regs.bit(g);
+            reg.push(Option.Some(cg.R.G(g)));
+        }
+    }
+    let mut kown: u8 = 0;
+    if pred {
+        let mut masks = vec.Vec::<u8>.with_capacity(class.len());
+        for k in 0..class.len() {
+            masks.push(if class[k] == CLASS_PRED then regalloc.CLASS_INT else regalloc.CLASS_NONE);
+        }
+        let mpools = regalloc.Pools.{ int_saved: 0, int_scratch: regs.OWN_K_COUNT, float_saved: 0, float_scratch: 0, vec_saved: 0 };
+        let masg = regalloc.assign(m, fi, order, masks.as_slice(), clobbers, mpools);
+        for v in 0..masg.reg.len() {
+            let r = masg.reg.as_slice()[v];
+            if r == regalloc.NO_REG { continue; }
+            let kr = regs.OWN_K_FIRST + (r % regs.OWN_K_COUNT);
+            kown = kown | regs.kbit(kr);
+            reg.as_mut_slice()[v] = Option.Some(cg.R.K(kr));
+            if v < first.len() { first.as_mut_slice()[v] = masg.first.as_slice()[v]; }
+            if v < last.len() { last.as_mut_slice()[v] = masg.last.as_slice()[v]; }
+        }
+    }
+    return Owned.{ reg: reg, gown: gown, xown: xown, kown: kown, first: first, last: last };
+}
+
+// Per value: read in a block emitted before the block that defines it.
+fn early_uses(m: &model.Module, fi: usize, order: &[u32], def_block: &[u32]) -> vec.Vec<bool> {
+    let bd = blocks.body(m, fi);
+    let mut pos = col.filled(bd.nb, cg.NONE);
+    for k in 0..order.len() {
+        let bi = order[k] as usize;
+        if bi < bd.nb { pos.as_mut_slice()[bi] = k as% u32; }
+    }
+    let mut early = col.filled(bd.nv, false);
+    let mut uses = vec.Vec::<u32>.new();
+    for k in 0..order.len() {
+        let bi = order[k] as usize;
+        if bi >= bd.nb { continue; }
+        uses.clear();
+        blocks.block_uses(m, &bd, bi, &mut uses);
+        for j in 0..uses.len() {
+            let v = uses.as_slice()[j] as usize;
+            if v >= bd.nv || v >= def_block.len() { continue; }
+            let d = def_block[v] as usize;
+            if d < bd.nb && pos.as_slice()[d] != cg.NONE && pos.as_slice()[d] > (k as% u32) {
+                early.as_mut_slice()[v] = true;
+            }
+        }
+    }
+    return early;
+}
+
+fn use_counts(m: &model.Module, fi: usize) -> vec.Vec<u8> {
+    let bd = blocks.body(m, fi);
+    let mut n = col.filled(bd.nv, 0u8);
+    let mut seen = vec.Vec::<u32>.new();
+    for b in 0..bd.nb {
+        seen.clear();
+        blocks.block_uses(m, &bd, b, &mut seen);
+        for j in 0..seen.len() {
+            let v = seen.as_slice()[j] as usize;
+            if v < bd.nv {
+                let c = n.as_slice()[v] +| 1;
+                n.as_mut_slice()[v] = c;
+            }
+        }
+    }
+    return n;
+}
+
+fn is_hint_op(op: u16) -> bool {
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_NEG { return true; }
+    if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return true; }
+    if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP { return true; }
+    if op == tk.IR_T_VEC_DOT_SPLAT || op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_SQRT { return true; }
+    if op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_MASK_DOT_NOT { return true; }
+    if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV { return true; }
+    if op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 || op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM { return true; }
+    if op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP { return true; }
+    if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT { return true; }
+    if op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR || op == tk.IR_T_MASK_DOT_SELECT { return true; }
+    if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE { return true; }
+    if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED { return true; }
+    if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR { return true; }
+    return op == tk.IR_T_MASK_DOT_TO_BITS;
+}
+
+fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<Compiled, cg.Fault> {
     let mut g = cg.Cg.new(m, cx, f);
     let fi = f as usize;
     let nv = g.vreg.len();
     let cls = cx.cls_of(g.fx);
+    g.rel = release;
+    if release {
+        let (class, clobbers) = reg_classes(&g, cls);
+        let mut in_reg = col.filled(nv, false);
+        for v in 0..nv {
+            if class.as_slice()[v] != regalloc.CLASS_NONE { in_reg.as_mut_slice()[v] = true; }
+        }
+        // A rotated loop's test is emitted after the blocks that use its values: only values
+        // with a register for their whole life can be read there before their definition.
+        g.an.rpo = blocks.rotated_order(m, fi, in_reg.as_slice());
+        let o = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice());
+        let mut early = early_uses(m, fi, g.an.rpo.as_slice(), g.an.def_block.as_slice());
+        let mut ok = true;
+        for v in 0..nv {
+            if early.as_slice()[v] {
+                match o.reg[v] {
+                    Option.Some(_) => {}
+                    Option.None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut fin = o;
+        if !ok {
+            g.an.rpo = blocks.order(m, fi);
+            early = vec.Vec::<bool>.new();
+            fin = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice());
+        }
+        let Owned.{ reg: own_reg, gown: own_g, xown: own_x, kown: own_k, first: own_first, last: own_last } = fin;
+        g.own = own_reg;
+        g.gown = own_g;
+        g.xown = own_x;
+        g.kown = own_k;
+        g.first = own_first;
+        g.last = own_last;
+        g.early = early;
+        g.uses = use_counts(m, fi);
+        g.folded = col.filled(nv, cg.NONE);
+    }
     // a param of a block other than the entry is rewritten by every branch into the block
     let nb = m.fn_blk_n.as_slice()[fi] as usize;
     for b in 0..nb {
@@ -177,12 +442,18 @@ fn compile_fn(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Faul
     g.realign = realign;
     g.frame_align = if g.fx.v4 && align64 then 64u32 else 32u32;
     g.ywide = ywide;
-    // the entry frame address of a realigned frame
-    g.frame = if realign then 8u32 else 0u32;
+    g.ydirty = release && ywide;
+    g.yused = release && ywide;
+    g.used_callee = g.gown & regs.CALLEE_SAVED_SET;
+    g.gskip = if release then g.gown | regs.CALLEE_SAVED_SET else 0u16;
+    let saved_bytes = 8u32 * (g.used_callee.popcount() as u32);
+    // the entry frame address of a realigned frame, then (release) the save slots of the
+    // owned callee-saved registers
+    g.frame = saved_bytes + (if realign then 8u32 else 0u32);
     // Scalar float code next to `ymm` values must not depend on their upper halves: where the
     // baseline has `avx` it is legacy SSE (no 256-bit value is live between instructions), and
     // in a fn that adds `avx` to the baseline it is VEX like the rest of the fn's float code.
-    g.a.set_vex_scalars(g.fx.avx && ((cx.baseline >> (asm.F_AVX as u64)) & 1) == 0);
+    g.a.set_vex_scalars(g.fx.avx && (release || ((cx.baseline >> (asm.F_AVX as u64)) & 1) == 0));
     let mut in_place = inplace.in_place_loads(m, fi);
     for v in 0..nv {
         if in_place[v] == cg.NONE { continue; }
@@ -209,6 +480,92 @@ fn compile_fn(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Faul
 impl cg.Cg {
     // ---- blocks
 
+    // The compare instruction of block row b that its `cbr` can emit itself.
+    fn fusable(&self, b: usize) -> u32 {
+        let m = self.m;
+        if m.blk_tkind.as_slice()[b] != model.TM_CBR { return cg.NONE; }
+        let top = m.blk_topnd.as_slice()[b];
+        if top == cg.NONE { return cg.NONE; }
+        let cond = self.opnd(top);
+        if cond.kind != model.O_VALUE || (cond.id as usize) >= self.uses.len() || self.uses[cond.id as usize] != 1 {
+            return cg.NONE;
+        }
+        let il = m.blk_ins_lo.as_slice()[b];
+        let ih = il + m.blk_ins_n.as_slice()[b];
+        let mut j = cg.NONE;
+        for row in il..ih {
+            if m.ins_res.as_slice()[row as usize] == cond.id {
+                j = row;
+                break;
+            }
+        }
+        if j == cg.NONE { return cg.NONE; }
+        let op = self.op(j);
+        if op != tk.IR_T_KW_EQ && op != tk.IR_T_KW_NE && op != tk.IR_T_KW_LT && op != tk.IR_T_KW_LE && op != tk.IR_T_KW_GT && op != tk.IR_T_KW_GE {
+            return cg.NONE;
+        }
+        let a = self.args(j);
+        if a.n != 2 { return cg.NONE; }
+        let x = self.opnd(a.lo);
+        let y = self.opnd(a.lo + 1);
+        if self.is_fn_operand(x) || self.is_fn_operand(y) { return cg.NONE; }
+        let sk = match self.osk(x) {
+            Option.Some(s) => Option.Some(s),
+            Option.None => self.osk(y),
+        };
+        match sk {
+            Option.Some(s) => {
+                match s {
+                    cg.Sk.Float(f) => {
+                        if f == vtypes.F32 || f == vtypes.F64 { return j; }
+                        return cg.NONE;
+                    }
+                    _ => { return j; }
+                }
+            }
+            Option.None => { return cg.NONE; }
+        }
+    }
+
+    // The owned register of a param of the block's only successor, when instruction i's result
+    // is nothing but that param's next value.
+    fn edge_hint(&self, b: usize, i: u32) -> Option<cg.R> {
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 { return Option.None; }
+        let m = self.m;
+        if m.blk_tkind.as_slice()[b] != model.TM_BR { return Option.None; }
+        let t = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tb = m.tgt_blk.as_slice()[t];
+        if (tb as usize) >= self.labels.len() { return Option.None; }
+        let tb_row = (self.blk_lo + tb) as usize;
+        let p0 = m.blk_val_lo.as_slice()[tb_row];
+        let pn = m.blk_param_n.as_slice()[tb_row];
+        let ol = m.tgt_opnd_lo.as_slice()[t];
+        let on = m.tgt_opnd_n.as_slice()[t];
+        let mut j: u32 = cg.NONE;
+        for k in 0..on {
+            let o = self.opnd(ol + k);
+            if o.kind == model.O_VALUE && o.id == v {
+                j = k;
+                break;
+            }
+        }
+        if j == cg.NONE || j >= pn { return Option.None; }
+        let p = p0 + j;
+        let mut rp = cg.R.K(0);
+        match self.owned(p) {
+            Option.Some(r) => { rp = r; }
+            Option.None => { return Option.None; }
+        }
+        let pi = p as usize;
+        if pi >= self.first.len() || pi >= self.last.len() { return Option.None; }
+        if self.cur_at < self.first[pi] || self.cur_at > self.last[pi] { return Option.None; }
+        let lu = if pi < self.last_use.len() then self.last_use[pi] else cg.NONE;
+        if lu != cg.NONE && lu > self.pos { return Option.None; }
+        if is_hint_op(self.op(i)) { return Option.Some(rp); }
+        return Option.None;
+    }
+
     // The last use of every value in block bi: instruction positions, the terminator one past
     // the last instruction.
     fn prescan(&mut self, bi: u32) {
@@ -220,10 +577,12 @@ impl cg.Cg {
         let m = self.m;
         let b = (self.blk_lo + bi) as usize;
         let nv = self.last_use.len();
+        self.fused = if self.rel then self.fusable(b) else cg.NONE;
         let il = m.blk_ins_lo.as_slice()[b] as usize;
         let n = m.blk_ins_n.as_slice()[b];
         for k in 0..n {
             let i = il + k as usize;
+            let at = if (i as% u32) == self.fused then n else k;
             let ol = m.ins_opnd_lo.as_slice()[i] as usize;
             let on = m.ins_opnd_n.as_slice()[i] as usize;
             for o in ol..ol + on {
@@ -231,7 +590,7 @@ impl cg.Cg {
                 let v = m.opnd_id.as_slice()[o];
                 if (v as usize) >= nv { continue; }
                 let lu = self.last_use[v as usize];
-                if lu == cg.NONE || lu < k { self.last_use[v as usize] = k; }
+                if lu == cg.NONE || lu < at { self.last_use[v as usize] = at; }
                 self.touched.push(v);
             }
         }
@@ -335,10 +694,16 @@ impl cg.Cg {
             if (p as usize) >= self.vreg.len() { return Result.Err(cg.bad("param out of range")); }
             entry_base = self.entry_param(p, ca.args[k], entry_base)?;
         }
-        self.vclean()?;
+        if !self.rel { self.vclean()?; }
         self.glock = 0;
         self.xlock = 0;
         self.klock = 0;
+        if self.rel {
+            self.settle_params(p0, pn)?;
+            for v in 0..self.early.len() {
+                if self.early[v] { self.vreg[v] = self.own[v]; }
+            }
+        }
         let nr = self.an.rpo.len();
         for k in 0..nr {
             self.cur_at = k as% u32;
@@ -351,23 +716,50 @@ impl cg.Cg {
             if bi != 0 {
                 self.reset_regs();
                 self.prescan(bi);
-                self.ydirty = false;
+                // a release build knows nothing of the path that led here
+                self.ydirty = self.rel && self.ywide;
                 let q0 = m.blk_val_lo.as_slice()[b];
                 let qn = m.blk_param_n.as_slice()[b];
                 for j in 0..qn {
-                    // written by the branches into this block
-                    let h = self.home(q0 + j)?;
-                    self.in_home[(q0 + j) as usize] = true;
+                    let qp = q0 + j;
+                    match self.owned(qp) {
+                        Option.Some(r) => {
+                            // written by the branches into this block
+                            self.vreg[qp as usize] = Option.Some(r);
+                        }
+                        Option.None => {
+                            let h = self.home(qp)?;
+                            self.in_home[qp as usize] = true;
+                        }
+                    }
                 }
             }
             let il = m.blk_ins_lo.as_slice()[b];
             let n = m.blk_ins_n.as_slice()[b];
+            let ih = il + n;
             for pos in 0..n {
                 let i = il + pos;
                 self.pos = pos;
                 self.cur_inst = i;
                 self.line_for(i);
-                self.inst(i)?;
+                let res = self.ins_res(i);
+                if self.rel {
+                    let mut h: Option<cg.R> = Option.None;
+                    if res != cg.NONE { h = self.owned(res); }
+                    match h {
+                        Option.Some(_) => { self.hint = h; }
+                        Option.None => { self.hint = self.edge_hint(b, i); }
+                    }
+                }
+                if res != cg.NONE && (res as usize) < self.early.len() && self.early[res as usize] {
+                    // defined here as if never read before
+                    self.vreg[res as usize] = Option.None;
+                }
+                let mut folded = false;
+                if self.rel {
+                    if self.fold_addr(i, ih)? { folded = true; } else if self.fold_vload(i, ih)? { folded = true; }
+                }
+                if i != self.fused && !folded { self.inst(i)?; }
                 self.end_inst(i)?;
             }
             self.pos = n;
@@ -410,8 +802,14 @@ impl cg.Cg {
             abi.Loc.Vec(x) => {
                 match self.vcls(self.vty(p)?)? {
                     abi.VCls.V.{ size } => {
-                        let d = self.def_mem(p)?;
-                        self.vstore(d, x, size)?;
+                        if self.rel {
+                            // the caller leaves the bytes above the value unspecified
+                            self.vnorm(x, size)?;
+                            self.bind(p, cg.R.X(x))?;
+                        } else {
+                            let d = self.def_mem(p)?;
+                            self.vstore(d, x, size)?;
+                        }
                     }
                     abi.VCls.K.{ n, w } => {
                         let k = self.alloc_k()?;
@@ -488,7 +886,34 @@ impl cg.Cg {
 
     // Whether the branch to target row t has arguments to copy.
     fn has_copies(&self, t: usize) -> bool {
-        return self.m.tgt_opnd_n.as_slice()[t] > 0;
+        let tn = self.m.tgt_opnd_n.as_slice()[t];
+        if !self.rel { return tn > 0; }
+        // Release: an argument already where the param lives (its own register) moves nothing.
+        let m = self.m;
+        let tb = m.tgt_blk.as_slice()[t];
+        if (tb as usize) >= self.labels.len() { return true; }
+        let b = (self.blk_lo + tb) as usize;
+        let p0 = m.blk_val_lo.as_slice()[b];
+        let pn = m.blk_param_n.as_slice()[b];
+        if pn != tn { return true; }
+        let ol = m.tgt_opnd_lo.as_slice()[t];
+        for j in 0..pn {
+            let p = p0 + j;
+            let o = self.opnd(ol + j);
+            if o.kind == model.O_VALUE && o.id == p { continue; }
+            match self.owned(p) {
+                Option.Some(r) => {
+                    match self.psrc(o) {
+                        Result.Ok(src) => {
+                            if !cg.same_psrc(src, cg.PSrc.Loc(cg.ploc(r))) { return true; }
+                        }
+                        Result.Err(_) => { return true; }
+                    }
+                }
+                Option.None => { return true; }
+            }
+        }
+        return false;
     }
 
     // Writes the arguments of the branch to target row t into the target's param homes (a
@@ -503,6 +928,7 @@ impl cg.Cg {
         let pn = m.blk_param_n.as_slice()[b];
         let ol = m.tgt_opnd_lo.as_slice()[t];
         if pn != m.tgt_opnd_n.as_slice()[t] { return Result.Err(cg.bad("branch argument count differs from the target's params")); }
+        if self.rel { return self.edge_moves(p0, pn, ol); }
         // A source that is another param of the target is saved first.
         let mut saved = vec.Vec::<i32>.with_capacity(pn as usize);
         let mut is_saved = vec.Vec::<bool>.with_capacity(pn as usize);
@@ -541,6 +967,318 @@ impl cg.Cg {
             }
         }
         return Result.Ok(());
+    }
+
+    // Release form of edge: aggregates go home to home; scalars and vectors are one parallel
+    // move into the params' owned registers and homes. Uses scratch registers only.
+    fn edge_moves(&mut self, p0: u32, pn: u32, ol: u32) -> Result<(), cg.Fault> {
+        let mut saved = vec.Vec::<i32>.with_capacity(pn as usize);
+        let mut is_saved = vec.Vec::<bool>.with_capacity(pn as usize);
+        for j in 0..pn {
+            let o = self.opnd(ol + j);
+            let mut tmp: i32 = 0;
+            let mut sv = false;
+            if o.kind == model.O_VALUE && o.id >= p0 && o.id < p0 + pn && o.id != p0 + j {
+                match self.vcls(self.vty(o.id)?)? {
+                    abi.VCls.M.{ size, al: _ } => {
+                        tmp = self.alloc_frame((size + 7) / 8 * 8, 16)?;
+                        let src = self.msrc(o)?;
+                        self.copy_mem(asm.Mem.base(asm.RBP, tmp), src, size)?;
+                        sv = true;
+                    }
+                    _ => {}
+                }
+            }
+            saved.push(tmp);
+            is_saved.push(sv);
+        }
+        let mut moves = vec.Vec::<cg.PMove>.new();
+        for j in 0..pn {
+            let p = p0 + j;
+            let o = self.opnd(ol + j);
+            if o.kind == model.O_VALUE && o.id == p { continue; }
+            let c = self.vcls(self.vty(p)?)?;
+            match c {
+                abi.VCls.M.{ size, al: _ } => {
+                    let dst = self.hmem(p)?;
+                    let src = if is_saved[j as usize] then cg.MSrc.Mem(asm.Mem.base(asm.RBP, saved[j as usize])) else self.msrc(o)?;
+                    self.copy_mem(dst, src, size)?;
+                }
+                _ => {
+                    let dst = match self.owned(p) {
+                        Option.Some(r) => cg.ploc(r),
+                        Option.None => cg.PLoc.M(self.home(p)?),
+                    };
+                    moves.push(cg.PMove.{ dst: dst, src: self.psrc(o)?, kind: cg.mk_of(c) });
+                }
+            }
+        }
+        return self.par_moves(moves);
+    }
+
+    // Where a scalar or vector operand is right now (no cache change).
+    pub fn psrc(&self, o: cg.Opnd) -> Result<cg.PSrc, cg.Fault> {
+        if o.kind == model.O_VALUE {
+            let vi = o.id as usize;
+            if vi >= self.vreg.len() { return Result.Err(regs.no_location(o.id)); }
+            match self.vreg[vi] {
+                Option.Some(r) => { return Result.Ok(cg.PSrc.Loc(cg.ploc(r))); }
+                Option.None => {}
+            }
+            if !self.in_home[vi] { return Result.Err(regs.no_location(o.id)); }
+            if self.is_slot[vi] { return Result.Ok(cg.PSrc.Addr(self.home_off[vi])); }
+            return Result.Ok(cg.PSrc.Loc(cg.PLoc.M(self.home_off[vi])));
+        }
+        if o.kind == model.O_CONST {
+            match self.const_bits(o) {
+                Option.Some(x) => { return Result.Ok(cg.PSrc.Imm(x)); }
+                Option.None => { return Result.Err(cg.bad("constant")); }
+            }
+        }
+        if o.kind == model.O_FUNC { return Result.Ok(cg.PSrc.Sym(self.func_sym(o.id)?)); }
+        if o.kind == model.O_STR { return Result.Err(cg.bad("string literal where a scalar is expected")); }
+        return Result.Err(cg.bad("type operand used as a value"));
+    }
+
+    // Emits the moves as one parallel move: every source is read before its place is written.
+    // A cycle is broken by parking one source in `r10` / `xmm14` / `k0`. Flags are not preserved.
+    pub fn par_moves(&mut self, moves: vec.Vec<cg.PMove>) -> Result<(), cg.Fault> {
+        let mut ms = moves;
+        let mut keep: usize = 0;
+        for j in 0..ms.len() {
+            let m = ms[j];
+            if !cg.same_psrc(m.src, cg.PSrc.Loc(m.dst)) {
+                ms[keep] = m;
+                keep = keep + 1;
+            }
+        }
+        ms.truncate(keep);
+        while ms.len() > 0 {
+            let mut free_k: usize = ms.len();
+            for k in 0..ms.len() {
+                let d = ms[k].dst;
+                let mut used = false;
+                for j in 0..ms.len() {
+                    if j != k && cg.same_psrc(ms[j].src, cg.PSrc.Loc(d)) {
+                        used = true;
+                        break;
+                    }
+                }
+                if !used {
+                    free_k = k;
+                    break;
+                }
+            }
+            if free_k < ms.len() {
+                let m = ms.swap_remove(free_k);
+                self.emit_move(m.dst, m.src, m.kind)?;
+                continue;
+            }
+            // Only cycles are left: park one destination as what its reader moves.
+            let l = ms[0].dst;
+            let mut kind = ms[0].kind;
+            for j in 0..ms.len() {
+                if cg.same_psrc(ms[j].src, cg.PSrc.Loc(l)) {
+                    kind = ms[j].kind;
+                    break;
+                }
+            }
+            let tmp = match kind {
+                cg.MK.G => cg.PLoc.G(cg.S1),
+                cg.MK.Mask.{ n: _, w: _ } => cg.PLoc.K(cg.KS0),
+                _ => cg.PLoc.X(cg.xs1()),
+            };
+            self.emit_move(tmp, cg.PSrc.Loc(l), kind)?;
+            for j in 0..ms.len() {
+                if cg.same_psrc(ms[j].src, cg.PSrc.Loc(l)) { ms[j].src = cg.PSrc.Loc(tmp); }
+            }
+        }
+        return Result.Ok(());
+    }
+
+    fn emit_move(&mut self, dst: cg.PLoc, src: cg.PSrc, kind: cg.MK) -> Result<(), cg.Fault> {
+        match kind {
+            cg.MK.Mask.{ n, w } => {
+                match dst {
+                    cg.PLoc.K(d) => {
+                        match src {
+                            cg.PSrc.Loc(cg.PLoc.K(s)) => { return self.kmov_kk(d, s); }
+                            cg.PSrc.Loc(cg.PLoc.M(o)) => { return self.kmov_km(d, asm.Mem.base(asm.RBP, o)); }
+                            _ => {}
+                        }
+                    }
+                    cg.PLoc.M(o) => {
+                        match src {
+                            cg.PSrc.Loc(cg.PLoc.K(s)) => { return self.kmov_mk(asm.Mem.base(asm.RBP, o), s); }
+                            cg.PSrc.Loc(cg.PLoc.M(o2)) => {
+                                cg.ck(self.a.mov_rm(asm.Size.Q, cg.S0, asm.Mem.base(asm.RBP, o2)))?;
+                                return cg.ck(self.a.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, o), cg.S0));
+                            }
+                            _ => {}
+                        }
+                    }
+                    cg.PLoc.G(d) => {
+                        match src {
+                            cg.PSrc.Loc(cg.PLoc.K(s)) => { return self.kmov_gk(d, s, n); }
+                            cg.PSrc.Loc(cg.PLoc.M(o)) => { return self.sized_load(d, asm.Mem.base(asm.RBP, o), (n / 8) as% u8, false); }
+                            _ => {}
+                        }
+                    }
+                    cg.PLoc.X(d) => {
+                        match src {
+                            cg.PSrc.Loc(cg.PLoc.K(s)) => { return self.kmask_to_vec(d, s, n, w); }
+                            cg.PSrc.Loc(cg.PLoc.M(o)) => {
+                                self.kmov_km(cg.KS0, asm.Mem.base(asm.RBP, o))?;
+                                return self.kmask_to_vec(d, cg.KS0, n, w);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return Result.Err(cg.bad("internal: a mask move between these places"));
+            }
+            cg.MK.Vec(size) => {
+                match dst {
+                    cg.PLoc.X(d) => {
+                        match src {
+                            cg.PSrc.Loc(cg.PLoc.X(s)) => { return self.vmov_sized(size, d, s); }
+                            cg.PSrc.Loc(cg.PLoc.M(o)) => { return self.vload(d, asm.Mem.base(asm.RBP, o), size); }
+                            _ => {}
+                        }
+                    }
+                    cg.PLoc.M(o) => {
+                        match src {
+                            cg.PSrc.Loc(cg.PLoc.X(s)) => { return self.vstore(asm.Mem.base(asm.RBP, o), s, size); }
+                            cg.PSrc.Loc(cg.PLoc.M(o2)) => {
+                                self.vload(cg.xs0(), asm.Mem.base(asm.RBP, o2), size)?;
+                                return self.vstore(asm.Mem.base(asm.RBP, o), cg.xs0(), size);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                return Result.Err(cg.bad("internal: a vector moved to or from a general register"));
+            }
+            _ => {}
+        }
+        let p = match kind {
+            cg.MK.Float(q) => q,
+            _ => inst.Prec.F64,
+        };
+        match dst {
+            cg.PLoc.G(d) => {
+                match src {
+                    cg.PSrc.Loc(cg.PLoc.G(s)) => {
+                        self.a.mov_rr(asm.Size.Q, d, s);
+                        return Result.Ok(());
+                    }
+                    cg.PSrc.Loc(cg.PLoc.M(o)) => { return cg.ck(self.a.mov_rm(asm.Size.Q, d, asm.Mem.base(asm.RBP, o))); }
+                    cg.PSrc.Loc(cg.PLoc.X(s)) => { return cg.ck(self.a.mov_gx(asm.Size.Q, d, s)); }
+                    cg.PSrc.Imm(x) => {
+                        if x == 0 {
+                            self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, d, d);
+                            return Result.Ok(());
+                        }
+                        return cg.ck(self.a.mov_ri(asm.Size.Q, d, x));
+                    }
+                    cg.PSrc.Sym(s) => { return cg.ck(self.a.lea(asm.Size.Q, d, asm.Mem.rip_sym(s, 0))); }
+                    cg.PSrc.Addr(o) => { return cg.ck(self.a.lea(asm.Size.Q, d, asm.Mem.base(asm.RBP, o))); }
+                    cg.PSrc.Loc(cg.PLoc.K(_)) => { return Result.Err(cg.bad("internal: a mask register in a scalar move")); }
+                }
+            }
+            cg.PLoc.X(d) => {
+                match src {
+                    cg.PSrc.Loc(cg.PLoc.X(s)) => {
+                        self.a.movaps(d, s);
+                        return Result.Ok(());
+                    }
+                    cg.PSrc.Loc(cg.PLoc.M(o)) => { return cg.ck(self.a.movs(p, d, asm.XRm.M(asm.Mem.base(asm.RBP, o)))); }
+                    cg.PSrc.Loc(cg.PLoc.G(s)) => { return cg.ck(self.a.mov_xg(asm.Size.Q, d, s)); }
+                    cg.PSrc.Imm(x) => {
+                        if x == 0 { return cg.ck(self.a.logic_p(inst.PLogic.Xor, p, d, asm.XRm.X(d))); }
+                        cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, x))?;
+                        return cg.ck(self.a.mov_xg(asm.Size.Q, d, cg.S0));
+                    }
+                    cg.PSrc.Sym(_) => { return Result.Err(cg.bad("internal: an address moved into a vector register")); }
+                    cg.PSrc.Addr(_) => { return Result.Err(cg.bad("internal: an address moved into a vector register")); }
+                    cg.PSrc.Loc(cg.PLoc.K(_)) => { return Result.Err(cg.bad("internal: a mask register in a scalar move")); }
+                }
+            }
+            cg.PLoc.M(o) => {
+                let dm = asm.Mem.base(asm.RBP, o);
+                match src {
+                    cg.PSrc.Loc(cg.PLoc.G(s)) => { return cg.ck(self.a.mov_mr(asm.Size.Q, dm, s)); }
+                    cg.PSrc.Loc(cg.PLoc.X(s)) => { return cg.ck(self.a.movs_store(p, dm, s)); }
+                    cg.PSrc.Loc(cg.PLoc.M(o2)) => {
+                        cg.ck(self.a.mov_rm(asm.Size.Q, cg.S0, asm.Mem.base(asm.RBP, o2)))?;
+                        return cg.ck(self.a.mov_mr(asm.Size.Q, dm, cg.S0));
+                    }
+                    cg.PSrc.Imm(x) => { return self.store_imm(dm, 8, x); }
+                    cg.PSrc.Sym(s) => {
+                        cg.ck(self.a.lea(asm.Size.Q, cg.S0, asm.Mem.rip_sym(s, 0)))?;
+                        return cg.ck(self.a.mov_mr(asm.Size.Q, dm, cg.S0));
+                    }
+                    cg.PSrc.Addr(o2) => {
+                        cg.ck(self.a.lea(asm.Size.Q, cg.S0, asm.Mem.base(asm.RBP, o2)))?;
+                        return cg.ck(self.a.mov_mr(asm.Size.Q, dm, cg.S0));
+                    }
+                    cg.PSrc.Loc(cg.PLoc.K(_)) => { return Result.Err(cg.bad("internal: a mask register in a scalar move")); }
+                }
+            }
+            cg.PLoc.K(_) => { return Result.Err(cg.bad("internal: a mask register in a scalar move")); }
+        }
+    }
+
+    fn evict_if_unowned(&mut self, r: cg.R) -> Result<(), cg.Fault> {
+        let own = match r {
+            cg.R.G(g) => (self.gown & regs.bit(g)) != 0,
+            cg.R.X(x) => (self.xown & regs.xbit(x)) != 0,
+            cg.R.K(k) => (self.kown & regs.kbit(k)) != 0,
+        };
+        if !own { return Result.Ok(()); }
+        let o = self.occ(r);
+        if o != cg.OCC_FREE && o != cg.OCC_TEMP && !self.is_owned(o) { return self.evict(r); }
+        return Result.Ok(());
+    }
+
+    // Release: moves the entry params that own a register out of their ABI locations, and the
+    // other params out of registers owned by some value.
+    fn settle_params(&mut self, p0: u32, pn: usize) -> Result<(), cg.Fault> {
+        for n in 0..16u8 {
+            match asm.Gpr.new(n) {
+                Option.Some(g) => { self.evict_if_unowned(cg.R.G(g))?; }
+                Option.None => {}
+            }
+            self.evict_if_unowned(cg.R.X(asm.Xmm.of_low(n)))?;
+            if n < regs.NK { self.evict_if_unowned(cg.R.K(n))?; }
+        }
+        let mut moves = vec.Vec::<cg.PMove>.new();
+        for k in 0..pn {
+            let p = p0 + (k as% u32);
+            let mut rp = cg.R.K(0);
+            match self.owned(p) {
+                Option.Some(r) => { rp = r; }
+                Option.None => { continue; }
+            }
+            let pi = p as usize;
+            let mut src = cg.PLoc.M(0);
+            match self.vreg[pi] {
+                Option.Some(r) => {
+                    self.set_occ(r, cg.OCC_FREE);
+                    src = cg.ploc(r);
+                }
+                Option.None => {
+                    if !self.in_home[pi] { continue; }
+                    src = cg.PLoc.M(self.home_off[pi]);
+                }
+            }
+            let kind = cg.mk_of(self.vcls(self.vty(p)?)?);
+            moves.push(cg.PMove.{ dst: cg.ploc(rp), src: cg.PSrc.Loc(src), kind: kind });
+            self.vreg[pi] = Option.Some(rp);
+            self.in_home[pi] = false;
+        }
+        return self.par_moves(moves);
     }
 
     // Writes operand o, of class c, to a place in home form (8 bytes for a scalar) without
@@ -629,9 +1367,15 @@ impl cg.Cg {
                 }
                 Option.None => {}
             }
-            let c = self.read_g(cond)?;
-            self.a.test_rr(asm.Size.D, c, c);
-            let jc = cg.Jc.Flag(asm.Cond.Ne);
+            let mut jc = cg.Jc.Flag(asm.Cond.Ne);
+            if self.fused == cg.NONE {
+                let c = self.read_g(cond)?;
+                self.a.test_rr(asm.Size.D, c, c);
+            } else {
+                let a = self.args(self.fused);
+                if a.n != 2 { return Result.Err(cg.bad("internal: fused compare")); }
+                jc = self.compare_flags(self.op(self.fused), self.arg(a, 0)?, self.arg(a, 1)?)?;
+            }
             let tb = m.tgt_blk.as_slice()[tt];
             let eb = m.tgt_blk.as_slice()[els];
             let tlab = self.block_label(tb)?;
@@ -660,17 +1404,10 @@ impl cg.Cg {
         }
         if kind == model.TM_SWITCH { return self.switch(b, next); }
         if kind == model.TM_RET {
-            if top != cg.NONE {
-                let o = self.opnd(top);
-                match self.ret_abi {
-                    // a value without a class is refused before anything is emitted for it
-                    abi.RetLoc.Vec => {
-                        let c = self.ocls(o, m.fn_ret.as_slice()[self.f as usize])?;
-                    }
-                    _ => {}
-                }
-                self.ret_value(o)?;
-            }
+            self.emit_ret(top)?;
+            // Release: the first `ret` carries the epilogue, and so does every other one while
+            // the epilogue is as short as a jump to it.
+            if self.rel && (!self.epilogue_bound || self.used_callee.popcount() <= 1) { return self.emit_epilogue(); }
             let l = self.epilogue;
             return cg.ck(self.a.jmp(l));
         }
@@ -823,6 +1560,23 @@ impl cg.Cg {
 
     // ---- returns
 
+    fn emit_ret(&mut self, top: u32) -> Result<(), cg.Fault> {
+        if top == cg.NONE {
+            if self.rel { self.vclean()?; }
+            return Result.Ok(());
+        }
+        let o = self.opnd(top);
+        let mut ymm = false;
+        match self.ret_abi {
+            // a value without a class is refused before anything is emitted for it
+            abi.RetLoc.Vec => { ymm = self.ocls(o, self.m.fn_ret.as_slice()[self.f as usize])?.wide_at_boundary(); }
+            _ => {}
+        }
+        self.ret_value(o)?;
+        if self.rel && !ymm { self.vclean()?; }
+        return Result.Ok(());
+    }
+
     // The returned operand into the place the ABI gives the result.
     fn ret_value(&mut self, o: cg.Opnd) -> Result<(), cg.Fault> {
         let rt = self.m.fn_ret.as_slice()[self.f as usize];
@@ -852,6 +1606,7 @@ impl cg.Cg {
                 let x0 = asm.Xmm.of_low(0);
                 match self.ocls(o, rt)? {
                     abi.VCls.V.{ size } => {
+                        if self.rel { return self.vec_copy(o, x0); }
                         match self.msrc(o)? {
                             cg.MSrc.Mem(sm) => { self.vload(x0, sm, size)?; }
                             _ => { return Result.Err(cg.bad("vector result")); }
@@ -860,6 +1615,8 @@ impl cg.Cg {
                     abi.VCls.K.{ n, w } => {
                         self.copy_to_k(o, cg.KS0)?;
                         self.kmask_to_vec(x0, cg.KS0, n, w)?;
+                        if !self.rel { self.ydirty = false; }
+                        return Result.Ok(());
                     }
                     _ => { return Result.Err(cg.bad("internal: a non-vector result in a vector register")); }
                 }
@@ -887,24 +1644,27 @@ impl cg.Cg {
 
     // ---- prologue, epilogue
 
-    // The epilogue, the trap stubs, the constants, and the prologue in front of it all: the
-    // fn's code and what it takes of the stack. `fn_site`: the site of the fn's name token.
-    pub fn finish(&mut self, fn_site: u32) -> Result<Compiled, cg.Fault> {
-        let cx = self.cx;
-        // The callee-saved registers the cache happened to use are saved below the locals.
-        let mut saved = vec.Vec::<asm.Gpr>.new();
+    // Release: the epilogue here (the save slots are fixed and `leave` needs no frame size).
+    fn emit_epilogue(&mut self) -> Result<(), cg.Fault> {
+        if !self.epilogue_bound {
+            let ep = self.epilogue;
+            cg.ck(self.a.bind(ep))?;
+            self.epilogue_bound = true;
+        }
+        let first = if self.realign then 8u32 else 0u32;
+        let mut idx: u32 = 0;
         for k in 0..regs.CALLEE_SAVED.len() {
-            if (self.used_callee & regs.bit(regs.CALLEE_SAVED[k])) != 0 { saved.push(regs.CALLEE_SAVED[k]); }
+            let g = regs.CALLEE_SAVED[k];
+            if (self.used_callee & regs.bit(g)) == 0 { continue; }
+            let off = 0 - ((first + 8 * (idx + 1)) as% i32);
+            cg.ck(self.a.mov_rm(asm.Size.Q, g, asm.Mem.base(asm.RBP, off)))?;
+            idx = idx + 1;
         }
-        let locals = (self.frame + 15) / 16 * 16;
-        let total = (locals + 8 * (saved.len() as% u32) + 15) / 16 * 16;
-        let ep = self.epilogue;
-        cg.ck(self.a.bind(ep))?;
-        for k in 0..saved.len() {
-            let off = 0 - ((locals + 8 * (k as% u32 + 1)) as% i32);
-            cg.ck(self.a.mov_rm(asm.Size.Q, saved[k], asm.Mem.base(asm.RBP, off)))?;
-        }
-        // A realigned frame is left through the entry frame address.
+        return self.leave_ret();
+    }
+
+    // Drops the frame and returns. A realigned frame is left through the entry frame address.
+    fn leave_ret(&mut self) -> Result<(), cg.Fault> {
         if self.realign {
             cg.ck(self.a.mov_rm(asm.Size.Q, asm.RSP, asm.Mem.base(asm.RBP, -8)))?;
             self.a.pop(asm.RBP);
@@ -912,6 +1672,33 @@ impl cg.Cg {
             self.a.leave();
         }
         self.a.ret();
+        return Result.Ok(());
+    }
+
+    // The epilogue, the trap stubs, the constants, and the prologue in front of it all: the
+    // fn's code and what it takes of the stack. `fn_site`: the site of the fn's name token.
+    pub fn finish(&mut self, fn_site: u32) -> Result<Compiled, cg.Fault> {
+        let cx = self.cx;
+        // Debug: the registers the cache happened to use are saved below the locals. Release: the
+        // owned ones, at the top of the frame.
+        let mut saved = vec.Vec::<asm.Gpr>.new();
+        for k in 0..regs.CALLEE_SAVED.len() {
+            if (self.used_callee & regs.bit(regs.CALLEE_SAVED[k])) != 0 { saved.push(regs.CALLEE_SAVED[k]); }
+        }
+        let locals = (self.frame + 15) / 16 * 16;
+        let total = if self.rel then locals else (locals + 8 * (saved.len() as% u32) + 15) / 16 * 16;
+        let first_save = if self.rel then (if self.realign then 8u32 else 0u32) else locals;
+        let ep = self.epilogue;
+        if !self.rel {
+            cg.ck(self.a.bind(ep))?;
+            for k in 0..saved.len() {
+                let off = 0 - ((first_save + 8 * (k as% u32 + 1)) as% i32);
+                cg.ck(self.a.mov_rm(asm.Size.Q, saved[k], asm.Mem.base(asm.RBP, off)))?;
+            }
+            self.leave_ret()?;
+        } else if !self.epilogue_bound {
+            cg.ck(self.a.bind(ep))?;
+        }
         let ntraps = self.traps.len();
         for k in 0..ntraps {
             let t = self.traps[k];
@@ -974,7 +1761,7 @@ impl cg.Cg {
             cg.ck(p.alu_mi(inst.AluOp.Cmp, asm.Size.Q, asm.Mem.base(cg.S0, 0), 0))?;
         }
         for k in 0..saved.len() {
-            let off = 0 - ((locals + 8 * (k as% u32 + 1)) as% i32);
+            let off = 0 - ((first_save + 8 * (k as% u32 + 1)) as% i32);
             cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, off), saved[k]))?;
         }
         let pro = finished(p.finish())?;

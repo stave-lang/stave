@@ -1,8 +1,8 @@
 # Gate of the x86-64 fn code: the fn core and every op lowering that plugs into it, sourced by
-# stage1-be-gate.sh. For every corpus text T.txt of x86_64-linux in debug mode, and every text of
-# the tracked set tools/ci-step/be-gate/x64fn-texts/*.ir (hand-written fns that reach the core's
-# paths the corpus does not), it compares, fn by fn, the code stage0 generates with the code
-# stage1 generates:
+# stage1-be-gate.sh. For every corpus text T.txt of x86_64-linux in debug (`ir`) and release
+# (`opt`) mode, and every text of the tracked set tools/ci-step/be-gate/x64fn-texts/*.ir
+# (hand-written fns that reach the core's paths the corpus does not), it compares, fn by fn, the
+# code stage0 generates with the code stage1 generates:
 #   T.fns      stage0's per-fn text of the image `stave ir build T.txt` is about to link (the
 #              ignored stave-driver test `fns_dump`; a text stage0 does not build has none and
 #              is not compared)
@@ -55,14 +55,17 @@
 # (the N it reached) to its own ops file.
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
 # texts stage0 builds: the corpus (as the unit `obj` counts them), and the tracked set
-x64fn_floor_corpus=507
-x64fn_floor_set=17
+x64fn_floor_corpus=1015
+x64fn_floor_set=18
 x64fn_dir="$OUT/x64fn"
 rm -rf "$x64fn_dir"
 mkdir -p "$x64fn_dir/set"
 { echo '#'; be_landed; } > "$x64fn_dir/landed.txt"
 # IN, stage0's text, stage1's text per line
-corpus_texts x86_64-linux debug ir | sed 's/\(.*\)\.txt$/\1.txt \1.fns \1.s1.fns/' > "$x64fn_dir/texts.txt"
+{
+  corpus_texts x86_64-linux debug ir
+  corpus_texts x86_64-linux release opt
+} | sed 's/\(.*\)\.txt$/\1.txt \1.fns \1.s1.fns/' > "$x64fn_dir/texts.txt"
 x64fn_ncorpus=$(wc -l < "$x64fn_dir/texts.txt")
 for x64fn_f in "$ROOT"/tools/ci-step/be-gate/x64fn-texts/*.ir; do
   [ -f "$x64fn_f" ] || continue

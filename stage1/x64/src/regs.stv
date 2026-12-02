@@ -19,8 +19,24 @@ pub const CALLEE_SAVED: [asm.Gpr; 5] = [asm.RBX, asm.R12, asm.R13, asm.R14, asm.
 pub const CALLEE_SAVED_SET: u16 = 0xf008;
 // `xmm0`..`xmm13` hold values.
 pub const NXMM: u8 = 14;
-// `k1`..`k7` hold mask values.
+// Release: call-clobbered registers a value may own for its whole life (`rax`, `rcx`, `rdx` have fixed uses).
+pub const OWN_G_SCRATCH: [asm.Gpr; 2] = [asm.R9, asm.R8];
+pub const OWN_X_FIRST: u8 = 6;
+pub const OWN_X_COUNT: u8 = 8;
+// `k1`..`k7` hold mask values (K mode); `k0` cannot be a write mask and is scratch.
 pub const NK: u8 = 8;
+pub const OWN_K_FIRST: u8 = 4;
+pub const OWN_K_COUNT: u8 = 4;
+pub const OUT_OF_G: &str = "internal: out of general registers";
+pub const OUT_OF_X: &str = "internal: out of vector registers";
+pub const OUT_OF_K: &str = "internal: out of mask registers";
+
+const RF_G: u8 = 0;
+const RF_X: u8 = 1;
+const RF_K: u8 = 2;
+const ACT_EVICT: u8 = 0;
+const ACT_SAVE: u8 = 1;
+const ACT_DROP: u8 = 2;
 
 pub fn bit(g: asm.Gpr) -> u16 {
     return 1u16 <<% (g.num() as u16);
@@ -58,7 +74,7 @@ pub fn same_reg(a: cg.R, b: cg.R) -> bool {
 }
 
 // The fault of a value that is in no register and not in its home.
-fn no_location(v: u32) -> cg.Fault {
+pub fn no_location(v: u32) -> cg.Fault {
     let mut msg = vec.Vec::<u8>.new();
     bytes.push_str(&mut msg, "internal: %");
     bytes.push_u32(&mut msg, v);
@@ -241,8 +257,48 @@ impl cg.Cg {
         return 3 + d;
     }
 
+    // The register v owns, if any.
+    pub fn owned(&self, v: u32) -> Option<cg.R> {
+        if (v as usize) >= self.own.len() { return Option.None; }
+        return self.own[v as usize];
+    }
+
+    pub fn is_owned(&self, v: u32) -> bool {
+        match self.owned(v) {
+            Option.Some(_) => { return true; }
+            Option.None => { return false; }
+        }
+    }
+
+    // The hinted register as a temporary, when it is idle and of the wanted file.
+    fn take_hint(&mut self, want: u8) -> Option<cg.R> {
+        let mut h = cg.R.K(0);
+        match self.hint {
+            Option.Some(r) => { h = r; }
+            Option.None => { return Option.None; }
+        }
+        let file = match h {
+            cg.R.G(_) => RF_G,
+            cg.R.X(_) => RF_X,
+            cg.R.K(_) => RF_K,
+        };
+        if file != want || self.locked(h) || self.occ(h) != cg.OCC_FREE { return Option.None; }
+        self.set_occ(h, cg.OCC_TEMP);
+        self.lock(h);
+        return Option.Some(h);
+    }
+
     // A general register as a temporary, held until the instruction ends.
     pub fn alloc_g(&mut self) -> Result<asm.Gpr, cg.Fault> {
+        match self.take_hint(RF_G) {
+            Option.Some(r) => {
+                match r {
+                    cg.R.G(g) => { return Result.Ok(g); }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
         let mut best: u32 = cg.NONE;
         let mut pick = asm.RAX;
         for k in 0..ALLOC_G.len() {
@@ -256,7 +312,7 @@ impl cg.Cg {
             }
             if s == 0 { break; }
         }
-        if best == cg.NONE { return Result.Err(cg.bad("internal: out of general registers")); }
+        if best == cg.NONE { return Result.Err(cg.bad(OUT_OF_G)); }
         self.evict(cg.R.G(pick))?;
         self.set_occ(cg.R.G(pick), cg.OCC_TEMP);
         self.lock(cg.R.G(pick));
@@ -264,6 +320,15 @@ impl cg.Cg {
     }
 
     pub fn alloc_x(&mut self) -> Result<asm.Xmm, cg.Fault> {
+        match self.take_hint(RF_X) {
+            Option.Some(r) => {
+                match r {
+                    cg.R.X(x) => { return Result.Ok(x); }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
         let mut best: u32 = cg.NONE;
         let mut pick: u8 = 0;
         for n in 0..NXMM {
@@ -277,7 +342,7 @@ impl cg.Cg {
             }
             if s == 0 { break; }
         }
-        if best == cg.NONE { return Result.Err(cg.bad("internal: out of vector registers")); }
+        if best == cg.NONE { return Result.Err(cg.bad(OUT_OF_X)); }
         let x = asm.Xmm.of_low(pick);
         self.evict(cg.R.X(x))?;
         self.set_occ(cg.R.X(x), cg.OCC_TEMP);
@@ -287,6 +352,15 @@ impl cg.Cg {
 
     // A mask register `k1`..`k7` as a temporary.
     pub fn alloc_k(&mut self) -> Result<u8, cg.Fault> {
+        match self.take_hint(RF_K) {
+            Option.Some(r) => {
+                match r {
+                    cg.R.K(k) => { return Result.Ok(k); }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
         let mut best: u32 = cg.NONE;
         let mut pick: u8 = 0;
         for k in 1..NK {
@@ -299,11 +373,36 @@ impl cg.Cg {
             }
             if s == 0 { break; }
         }
-        if best == cg.NONE { return Result.Err(cg.bad("internal: out of mask registers")); }
+        if best == cg.NONE { return Result.Err(cg.bad(OUT_OF_K)); }
         self.evict(cg.R.K(pick))?;
         self.set_occ(cg.R.K(pick), cg.OCC_TEMP);
         self.lock(cg.R.K(pick));
         return Result.Ok(pick);
+    }
+
+    // Cache allocation for operands: never takes the result's hint.
+    fn alloc_g_cache(&mut self) -> Result<asm.Gpr, cg.Fault> {
+        let h = self.hint;
+        self.hint = Option.None;
+        let r = self.alloc_g();
+        self.hint = h;
+        return r;
+    }
+
+    fn alloc_x_cache(&mut self) -> Result<asm.Xmm, cg.Fault> {
+        let h = self.hint;
+        self.hint = Option.None;
+        let r = self.alloc_x();
+        self.hint = h;
+        return r;
+    }
+
+    fn alloc_k_cache(&mut self) -> Result<u8, cg.Fault> {
+        let h = self.hint;
+        self.hint = Option.None;
+        let r = self.alloc_k();
+        self.hint = h;
+        return r;
     }
 
     // Takes this very register as a temporary (its value is saved first).
@@ -330,7 +429,56 @@ impl cg.Cg {
         self.vreg[vi] = Option.Some(r);
         self.lock(r);
         self.in_home[vi] = false;
-        if self.an.escapes[vi] { self.store_home(v, r)?; }
+        if self.an.escapes[vi] && !self.is_owned(v) { self.store_home(v, r)?; }
+        return Result.Ok(());
+    }
+
+    // Moves the result v of the instruction just emitted into the register rv it owns and
+    // takes that register out of the cache.
+    fn settle(&mut self, v: u32, rv: cg.R) -> Result<(), cg.Fault> {
+        let vi = v as usize;
+        match self.vreg[vi] {
+            Option.Some(r) => {
+                if !same_reg(r, rv) {
+                    let u = self.occ(rv);
+                    if u != cg.OCC_FREE && u != cg.OCC_TEMP && u != v { self.evict(rv)?; }
+                    match rv {
+                        cg.R.G(d) => {
+                            match r {
+                                cg.R.G(s) => { self.a.mov_rr(asm.Size.Q, d, s); }
+                                _ => { return Result.Err(cg.bad("internal: result in a register of the wrong class")); }
+                            }
+                        }
+                        cg.R.X(d) => {
+                            match r {
+                                cg.R.X(s) => { self.xmove(v, d, s)?; }
+                                _ => { return Result.Err(cg.bad("internal: result in a register of the wrong class")); }
+                            }
+                        }
+                        cg.R.K(d) => {
+                            match r {
+                                cg.R.K(s) => { self.kmov_kk(d, s)?; }
+                                _ => { return Result.Err(cg.bad("internal: result in a register of the wrong class")); }
+                            }
+                        }
+                    }
+                    self.free_reg(r);
+                }
+            }
+            Option.None => {
+                if self.is_slot[vi] {
+                    self.own[vi] = Option.None;
+                    return Result.Ok(());
+                }
+                if !self.in_home[vi] { return Result.Ok(()); }
+                let u = self.occ(rv);
+                if u != cg.OCC_FREE && u != cg.OCC_TEMP { self.evict(rv)?; }
+                self.load_val(v, rv)?;
+                self.in_home[vi] = false;
+            }
+        }
+        self.set_occ(rv, cg.OCC_FREE);
+        self.vreg[vi] = Option.Some(rv);
         return Result.Ok(());
     }
 
@@ -338,18 +486,46 @@ impl cg.Cg {
         return self.bind(v, cg.R.G(g));
     }
 
-    // Saves every caller-saved register (a call follows).
-    pub fn spill_caller_saved(&mut self) -> Result<(), cg.Fault> {
+    fn caller_reg_step(&mut self, r: cg.R, act: u8) -> Result<(), cg.Fault> {
+        if act == ACT_EVICT { return self.evict(r); }
+        if act == ACT_DROP {
+            self.free_reg(r);
+            return Result.Ok(());
+        }
+        let o = self.occ(r);
+        if o == cg.OCC_FREE { return Result.Ok(()); }
+        if o == cg.OCC_TEMP { return Result.Err(cg.bad("internal: a temporary register across a call")); }
+        if !self.in_home[o as usize] && self.needed_after(o) { self.store_home(o, r)?; }
+        return Result.Ok(());
+    }
+
+    fn walk_caller_saved(&mut self, act: u8) -> Result<(), cg.Fault> {
         for k in 0..CALLER_SAVED.len() {
-            self.evict(cg.R.G(CALLER_SAVED[k]))?;
+            self.caller_reg_step(cg.R.G(CALLER_SAVED[k]), act)?;
         }
         for n in 0..NXMM {
-            self.evict(cg.R.X(asm.Xmm.of_low(n)))?;
+            self.caller_reg_step(cg.R.X(asm.Xmm.of_low(n)), act)?;
         }
         for k in 1..NK {
-            self.evict(cg.R.K(k))?;
+            self.caller_reg_step(cg.R.K(k), act)?;
         }
         return Result.Ok(());
+    }
+
+    // Saves every caller-saved register (a call follows).
+    pub fn spill_caller_saved(&mut self) -> Result<(), cg.Fault> {
+        return self.walk_caller_saved(ACT_EVICT);
+    }
+
+    // Release, before a call: stores the cached values that are read after the call without
+    // dropping their bindings.
+    pub fn save_for_call(&mut self) -> Result<(), cg.Fault> {
+        return self.walk_caller_saved(ACT_SAVE);
+    }
+
+    // Forgets what the call-clobbered registers held.
+    pub fn drop_caller_saved(&mut self) {
+        let _ = self.walk_caller_saved(ACT_DROP);
     }
 
     // Forgets every register: a block starts with an empty cache.
@@ -369,21 +545,28 @@ impl cg.Cg {
         self.klock = 0;
     }
 
-    // After instruction i: frees the registers of the values it used last and of a result
-    // nothing reads later, and every temporary; unlocks all.
+    // After instruction i: settles an owned result, frees the registers of the values it used
+    // last and of a result nothing reads later, and every temporary; unlocks all.
     pub fn end_inst(&mut self, i: u32) -> Result<(), cg.Fault> {
         let pos = self.pos;
+        self.hint = Option.None;
+        let v = self.ins_res(i);
+        if v != cg.NONE {
+            match self.owned(v) {
+                Option.Some(rv) => { self.settle(v, rv)?; }
+                Option.None => {}
+            }
+        }
         let a = self.args(i);
         for k in 0..a.n {
             let o = self.arg(a, k)?;
             if o.kind != model.O_VALUE || (o.id as usize) >= self.vreg.len() { continue; }
-            if self.last_use[o.id as usize] != pos { continue; }
+            if self.last_use[o.id as usize] != pos || self.is_owned(o.id) { continue; }
             match self.vreg[o.id as usize] {
                 Option.Some(r) => { self.free_reg(r); }
                 Option.None => {}
             }
         }
-        let v = self.ins_res(i);
         if v != cg.NONE && (v as usize) < self.vreg.len() && !self.needed_after(v) {
             match self.vreg[v as usize] {
                 Option.Some(r) => { self.free_reg(r); }
@@ -533,13 +716,13 @@ impl cg.Cg {
                 }
                 Option.None => {}
             }
-            let g = self.alloc_g()?;
+            let g = self.alloc_g_cache()?;
             self.load_val(o.id, cg.R.G(g))?;
             self.set_occ(cg.R.G(g), o.id);
             self.vreg[o.id as usize] = Option.Some(cg.R.G(g));
             return Result.Ok(g);
         }
-        let g = self.alloc_g()?;
+        let g = self.alloc_g_cache()?;
         self.copy_to_g(o, g)?;
         return Result.Ok(g);
     }
@@ -566,13 +749,13 @@ impl cg.Cg {
                 }
                 Option.None => {}
             }
-            let x = self.alloc_x()?;
+            let x = self.alloc_x_cache()?;
             self.load_val(o.id, cg.R.X(x))?;
             self.set_occ(cg.R.X(x), o.id);
             self.vreg[o.id as usize] = Option.Some(cg.R.X(x));
             return Result.Ok(x);
         }
-        let x = self.alloc_x()?;
+        let x = self.alloc_x_cache()?;
         self.copy_to_x(o, p, x)?;
         return Result.Ok(x);
     }
@@ -588,7 +771,7 @@ impl cg.Cg {
             }
             Option.None => {}
         }
-        let k = self.alloc_k()?;
+        let k = self.alloc_k_cache()?;
         self.load_val(v, cg.R.K(k))?;
         self.set_occ(cg.R.K(k), v);
         self.vreg[v as usize] = Option.Some(cg.R.K(k));
@@ -608,11 +791,21 @@ impl cg.Cg {
         return Result.Ok(x);
     }
 
-    // The value's register may be overwritten: this is its last use in the block and its home
-    // holds it or nothing outside the block reads it.
+    // The value's register may be overwritten: this is its last use in the block, its home holds
+    // it or nothing outside the block reads it, and it owns no register across blocks.
     fn takeable(&self, v: u32) -> bool {
         let vi = v as usize;
-        return self.last_use[vi] == self.pos && (self.in_home[vi] || !self.an.escapes[vi]);
+        return self.last_use[vi] == self.pos && (self.in_home[vi] || !self.an.escapes[vi]) && !self.is_owned(v);
+    }
+
+    fn single_arg(&self, o: cg.Opnd) -> bool {
+        let a = self.args(self.cur_inst);
+        let mut n: u32 = 0;
+        for k in 0..a.n {
+            let at = (a.lo + k) as usize;
+            if self.m.opnd_kind.as_slice()[at] == o.kind && self.m.opnd_id.as_slice()[at] == o.id { n = n + 1; }
+        }
+        return n == 1;
     }
 
     // A register holding o that the instruction may overwrite: o's own register when this is
@@ -660,15 +853,50 @@ impl cg.Cg {
     // Release code generation keeps vectors in registers: an operand in a register the op may
     // overwrite, one it only reads, and a result bound to the register that computed it.
     pub fn vec_take(&mut self, o: cg.Opnd) -> Result<asm.Xmm, cg.Fault> {
-        return Result.Err(cg.not_built("regs.vec_take"));
+        let v = self.vec_value(o)?;
+        let vi = v as usize;
+        match self.vreg_x(v) {
+            Option.Some(x) => {
+                if self.takeable(v) && !self.locked(cg.R.X(x)) && self.single_arg(o) {
+                    self.vreg[vi] = Option.None;
+                    self.set_occ(cg.R.X(x), cg.OCC_TEMP);
+                    self.lock(cg.R.X(x));
+                    return Result.Ok(x);
+                }
+            }
+            Option.None => {}
+        }
+        let x = self.alloc_x()?;
+        self.load_val(v, cg.R.X(x))?;
+        return Result.Ok(x);
     }
 
     pub fn vec_read(&mut self, o: cg.Opnd) -> Result<asm.Xmm, cg.Fault> {
-        return Result.Err(cg.not_built("regs.vec_read"));
+        let v = self.vec_value(o)?;
+        let vi = v as usize;
+        match self.vreg_x(v) {
+            Option.Some(x) => {
+                self.lock(cg.R.X(x));
+                return Result.Ok(x);
+            }
+            Option.None => {}
+        }
+        let x = self.alloc_x_cache()?;
+        self.load_val(v, cg.R.X(x))?;
+        self.set_occ(cg.R.X(x), v);
+        self.vreg[vi] = Option.Some(cg.R.X(x));
+        return Result.Ok(x);
     }
 
     pub fn vec_bind(&mut self, v: u32, x: asm.Xmm, size: u32) -> Result<(), cg.Fault> {
-        return Result.Err(cg.not_built("regs.vec_bind"));
+        let mut rx = x;
+        let temp = self.occ(cg.R.X(x)) == cg.OCC_TEMP && x.num() != cg.xs0().num() && x.num() != cg.xs1().num();
+        if !temp {
+            rx = self.alloc_x()?;
+            self.vmov_sized(size, rx, x)?;
+        }
+        self.vnorm(rx, size)?;
+        return self.bind(v, cg.R.X(rx));
     }
 
     // Copies a vector operand into dst (no cache change).
@@ -711,7 +939,7 @@ impl cg.Cg {
                         }
                         let m = self.hmem(o.id)?;
                         self.vstore(m, x, size)?;
-                        self.in_home[vi] = true;
+                        if !self.is_owned(o.id) { self.in_home[vi] = true; }
                     }
                     Option.None => { return Result.Err(no_home(o.id)); }
                 }

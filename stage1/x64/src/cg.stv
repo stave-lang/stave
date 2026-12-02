@@ -327,6 +327,109 @@ pub enum R {
 
 impl Copy for R {}
 
+// A place a parallel move reads or writes: a register or a frame home (`rbp` offset).
+pub enum PLoc {
+    G(asm.Gpr),
+    X(asm.Xmm),
+    K(u8),
+    M(i32),
+}
+
+impl Copy for PLoc {}
+
+pub enum PSrc {
+    Loc(PLoc),
+    Imm(i64),
+    Sym(u32),
+    // The frame address `rbp + off`.
+    Addr(i32),
+}
+
+impl Copy for PSrc {}
+
+// What a parallel move carries.
+pub enum MK {
+    // An integer-class value.
+    G,
+    Float(inst.Prec),
+    // A vector or mask of this many bytes.
+    Vec(u32),
+    // A mask register value of `n` lanes of `w` bytes.
+    Mask {
+        n: u32,
+        w: u32,
+    },
+}
+
+impl Copy for MK {}
+
+pub struct PMove {
+    pub dst: PLoc,
+    pub src: PSrc,
+    pub kind: MK,
+}
+
+impl Copy for PMove {}
+
+pub fn ploc(r: R) -> PLoc {
+    return match r {
+        R.G(g) => PLoc.G(g),
+        R.X(x) => PLoc.X(x),
+        R.K(k) => PLoc.K(k),
+    };
+}
+
+pub fn mk_of(c: abi.VCls) -> MK {
+    return match c {
+        abi.VCls.X(p) => MK.Float(p),
+        abi.VCls.V.{ size } => MK.Vec(size),
+        abi.VCls.K.{ n, w } => MK.Mask.{ n: n, w: w },
+        _ => MK.G,
+    };
+}
+
+pub fn same_ploc(a: PLoc, b: PLoc) -> bool {
+    return match a {
+        PLoc.G(ga) => match b {
+            PLoc.G(gb) => ga.num() == gb.num(),
+            _ => false,
+        },
+        PLoc.X(xa) => match b {
+            PLoc.X(xb) => xa.num() == xb.num(),
+            _ => false,
+        },
+        PLoc.K(ka) => match b {
+            PLoc.K(kb) => ka == kb,
+            _ => false,
+        },
+        PLoc.M(ma) => match b {
+            PLoc.M(mb) => ma == mb,
+            _ => false,
+        },
+    };
+}
+
+pub fn same_psrc(a: PSrc, b: PSrc) -> bool {
+    return match a {
+        PSrc.Loc(la) => match b {
+            PSrc.Loc(lb) => same_ploc(la, lb),
+            _ => false,
+        },
+        PSrc.Imm(ia) => match b {
+            PSrc.Imm(ib) => ia == ib,
+            _ => false,
+        },
+        PSrc.Sym(sa) => match b {
+            PSrc.Sym(sb) => sa == sb,
+            _ => false,
+        },
+        PSrc.Addr(aa) => match b {
+            PSrc.Addr(ab) => aa == ab,
+            _ => false,
+        },
+    };
+}
+
 // An integer operand: a register or a sign-extended 32-bit immediate.
 pub enum GI {
     R(asm.Gpr),

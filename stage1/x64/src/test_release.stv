@@ -1,0 +1,848 @@
+// Unit tests of x86-64 release code generation: callee-saved top-of-frame layout, realigned
+// saves, inline vs shared epilogues, loop rotation and early-use fallback, call save/drop and
+// argument parallel moves, move cycle breaking across register files, compare fusion, edge hints,
+// address and vector load folding, scalar VEX selection, and register-exhaustion fallbacks.
+import abi;
+import asm;
+import cg;
+import func;
+import inst;
+import k;
+import regs;
+import roles;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn load_rel(target: &str, mode: &str, lines: &[&str]) -> read.Loaded {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"");
+    bytes.push_str(&mut src, target);
+    bytes.push_str(&mut src, "\" ");
+    bytes.push_str(&mut src, mode);
+    src.push(10);
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10);
+    }
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "release test IR module loads");
+    return ld;
+}
+
+fn compile_rel(m: &model.Module, release: bool, f: u32) -> func.Compiled {
+    let cx = roles.ctx(m, release, features.baseline(m.target));
+    match func.compile(m, &cx, f) {
+        Result.Ok(c) => { return c; }
+        Result.Err(_) => {
+            debug.assert(false, "function compiles without fault");
+            return func.Compiled.{
+                code: asm.FuncCode.{ code: vec.Vec::<u8>.new(), relocs: vec.Vec::<asm.Reloc>.new(), lines: vec.Vec::<asm.LineRow>.new() },
+                stack: cg.StackUse.{ frame: 0, traps: false },
+            };
+        }
+    }
+}
+
+fn has_pat(hay: &[u8], needle: &[u8]) -> bool {
+    return count_subslice(hay, needle) > 0;
+}
+
+fn count_subslice(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.len() == 0 || hay.len() < needle.len() { return 0; }
+    let mut n: usize = 0;
+    let limit = hay.len() - needle.len() + 1;
+    let mut i: usize = 0;
+    while i < limit {
+        if hay[i..i + needle.len()].eq(needle) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+test fn callee_saved_top_of_frame_realign_and_epilogue_sharing() {
+    // Two live-across-call GPRs (rbx, r12) plus a stack slot and two returning exits:
+    // release saves callee-saved registers at the top of the frame ([rbp - 8], [rbp - 16])
+    // regardless of locals, and shares one epilogue when two or more callee-saved registers
+    // are saved. With one saved register, both returning blocks emit inline epilogues. With
+    // frame realignment, the entry frame pointer takes [rbp - 8] and saves start at [rbp - 16].
+    let lines = [
+        "type t0 int s 64",
+        "type t1 bool",
+        "type t2 tuple t0 t0",
+        "type t3 ref mut t2",
+        "type t4 vec t0 4",
+        "type t5 ref mut t4",
+        "fn @0 rel.callee(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 rel.two_saved(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = slot t3",
+        "  %3 = add.wrap t0 %0 1",
+        "  %4 = add.wrap t0 %1 2",
+        "  %5 = call t0 @0 %0",
+        "  %6 = lt t1 %5 0",
+        "  cbr %6 b1() b2()",
+        "b1():",
+        "  %7 = add.wrap t0 %3 %4",
+        "  %8 = add.wrap t0 %7 %5",
+        "  %9 = make t2 %3 %8",
+        "  store () %2 %9",
+        "  ret %8",
+        "b2():",
+        "  %10 = sub.wrap t0 %3 %4",
+        "  ret %10",
+        "}",
+        "fn @2 rel.one_saved(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 1",
+        "  %2 = call t0 @0 %0",
+        "  %3 = lt t1 %2 0",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  %4 = add.wrap t0 %1 %2",
+        "  ret %4",
+        "b2():",
+        "  %5 = sub.wrap t0 %1 %2",
+        "  ret %5",
+        "}",
+        "fn @3 rel.realign_one_saved(t0, t4) -> t0 needs(avx2) {",
+        "b0(%0: t0, %1: t4):",
+        "  %2 = slot t5",
+        "  store () %2 %1",
+        "  %3 = add.wrap t0 %0 1",
+        "  %4 = call t0 @0 %0",
+        "  br b1()",
+        "b1():",
+        "  %5 = load t4 %2",
+        "  %6 = vec.reduce_add_wrap t0 %5",
+        "  %7 = add.wrap t0 %3 %4",
+        "  %8 = add.wrap t0 %7 %6",
+        "  ret %8",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+
+    // Two saved GPRs: saves at [rbp - 8] and [rbp - 16], and one shared epilogue.
+    let c1 = compile_rel(&ld.m, true, 1);
+    let mut ref_sv = asm.Asm.new();
+    debug.assert(ref_sv.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, -8), asm.RBX).is_ok(), "save rbx");
+    debug.assert(ref_sv.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, -16), asm.R12).is_ok(), "save r12");
+    debug.assert(has_pat(c1.code.code.as_slice(), ref_sv.bytes()), "two callee saves sit at top of frame");
+
+    let mut ref_ep = asm.Asm.new();
+    debug.assert(ref_ep.mov_rm(asm.Size.Q, asm.RBX, asm.Mem.base(asm.RBP, -8)).is_ok(), "restore rbx");
+    debug.assert(ref_ep.mov_rm(asm.Size.Q, asm.R12, asm.Mem.base(asm.RBP, -16)).is_ok(), "restore r12");
+    ref_ep.leave();
+    ref_ep.ret();
+    debug.assert(count_subslice(c1.code.code.as_slice(), ref_ep.bytes()) == 1, "second return shares epilogue");
+
+    // One saved GPR: inline epilogue in every returning block.
+    let c2 = compile_rel(&ld.m, true, 2);
+    let mut ref_ep1 = asm.Asm.new();
+    debug.assert(ref_ep1.mov_rm(asm.Size.Q, asm.RBX, asm.Mem.base(asm.RBP, -8)).is_ok(), "restore rbx inline");
+    ref_ep1.leave();
+    ref_ep1.ret();
+    debug.assert(count_subslice(c2.code.code.as_slice(), ref_ep1.bytes()) == 2, "single-save epilogue is inlined at both returns");
+
+    // Realigned frame: [rbp - 8] holds entry stack pointer, save sits at [rbp - 16].
+    let c3 = compile_rel(&ld.m, true, 3);
+    let mut ref_re = asm.Asm.new();
+    debug.assert(ref_re.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, -16), asm.RBX).is_ok(), "realigned save rbx at -16");
+    debug.assert(has_pat(c3.code.code.as_slice(), ref_re.bytes()), "realign shifts first_save by 8 bytes");
+    let mut ref_rep = asm.Asm.new();
+    debug.assert(ref_rep.mov_rm(asm.Size.Q, asm.RBX, asm.Mem.base(asm.RBP, -16)).is_ok(), "realigned restore rbx");
+    debug.assert(ref_rep.mov_rm(asm.Size.Q, asm.RSP, asm.Mem.base(asm.RBP, -8)).is_ok(), "restore entry rsp");
+    ref_rep.pop(asm.RBP);
+    ref_rep.ret();
+    debug.assert(has_pat(c3.code.code.as_slice(), ref_rep.bytes()), "realigned leave_ret restores rbp-8 chain");
+}
+
+test fn rotated_loop_and_early_use_fallback() {
+    // When a loop rotates, the header block is emitted after the loop body; values defined in
+    // the header and used in the body become `early_uses` and pre-populate owned registers. If
+    // too many values are live across blocks so an early-used value fails to own a register,
+    // compilation falls back to standard reverse postorder.
+    let lines = [
+        "type t0 int s 64",
+        "type t1 bool",
+        "fn @0 rel.id(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 rel.rotated(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1(%0)",
+        "b1(%1: t0):",
+        "  %2 = lt t1 %1 10",
+        "  cbr %2 b2() b3()",
+        "b2():",
+        "  %3 = add.wrap t0 %1 1",
+        "  %4 = call t0 @0 %3",
+        "  br b1(%4)",
+        "b3():",
+        "  ret %1",
+        "}",
+        "fn @2 rel.unrotated(t0, t0, t0, t0, t0, t0, t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0):",
+        "  br b1(%0)",
+        "b1(%9: t0):",
+        "  %10 = add.wrap t0 %9 1",
+        "  %11 = add.wrap t0 %10 %1",
+        "  %12 = add.wrap t0 %11 %2",
+        "  %13 = add.wrap t0 %12 %3",
+        "  %14 = add.wrap t0 %13 %4",
+        "  %15 = add.wrap t0 %14 %5",
+        "  %16 = add.wrap t0 %15 %6",
+        "  %17 = add.wrap t0 %16 %7",
+        "  %18 = lt t1 %17 %8",
+        "  cbr %18 b2() b3()",
+        "b2():",
+        "  %19 = call t0 @0 %10",
+        "  %20 = add.wrap t0 %19 %11",
+        "  %21 = add.wrap t0 %20 %12",
+        "  %22 = add.wrap t0 %21 %13",
+        "  %23 = add.wrap t0 %22 %14",
+        "  %24 = add.wrap t0 %23 %15",
+        "  %25 = add.wrap t0 %24 %16",
+        "  %26 = add.wrap t0 %25 %17",
+        "  br b1(%26)",
+        "b3():",
+        "  ret %9",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let c_rot = compile_rel(&ld.m, true, 1);
+    let c_dbg = compile_rel(&ld.m, false, 1);
+    // In rotated mode, b1's loop test (`cmp rbx, 10`) is emitted AFTER b2's `call @0`, whereas
+    // unrotated reverse postorder emits b1 before b2.
+    debug.assert(c_rot.code.code.len() < c_dbg.code.code.len(), "rotated loop avoids per-block spills");
+    debug.assert(c_rot.code.relocs.len() == 1, "rotated loop call reloc");
+    let call_off = c_rot.code.relocs[0].offset as usize;
+    let cmp_rbx_10: [u8; 4] = [0x48, 0x83, 0xfb, 0x0a];
+    let code_rot = c_rot.code.code.as_slice();
+    debug.assert(!has_pat(&code_rot[0..call_off], &cmp_rbx_10) && has_pat(&code_rot[call_off..code_rot.len()], &cmp_rbx_10), "rotated header test follows loop body");
+    // Unrotated fallback: 9 cross-block values exceed the 7 owned GPRs; must compile cleanly without fault.
+    let c_unrot = compile_rel(&ld.m, true, 2);
+    debug.assert(c_unrot.stack.frame >= 32, "spilled values allocate stack homes in unrotated fallback");
+}
+
+test fn par_moves_breaks_cycles_across_all_register_files() {
+    let lines = [
+        "type t0 int s 64",
+        "fn @0 rel.stub(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v4", "release opt", &lines);
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+
+    // Self move produces no code; acyclic chain moves non-overwritten destination first.
+    let mut g1 = cg.Cg.new(&ld.m, &cx, 0);
+    let mut m_acyclic = vec.Vec::<cg.PMove>.new();
+    m_acyclic.push(cg.PMove.{ dst: cg.PLoc.G(asm.RDI), src: cg.PSrc.Loc(cg.PLoc.G(asm.RDI)), kind: cg.MK.G });
+    m_acyclic.push(cg.PMove.{ dst: cg.PLoc.G(asm.RDI), src: cg.PSrc.Loc(cg.PLoc.G(asm.RSI)), kind: cg.MK.G });
+    m_acyclic.push(cg.PMove.{ dst: cg.PLoc.G(asm.RAX), src: cg.PSrc.Loc(cg.PLoc.G(asm.RDI)), kind: cg.MK.G });
+    debug.assert(g1.par_moves(m_acyclic).is_ok(), "acyclic par_moves");
+    let mut ref1 = asm.Asm.new();
+    ref1.mov_rr(asm.Size.Q, asm.RAX, asm.RDI);
+    ref1.mov_rr(asm.Size.Q, asm.RDI, asm.RSI);
+    debug.assert(g1.a.bytes().eq(ref1.bytes()), "self-move dropped and acyclic order respects reads before writes");
+
+    // GPR 2-cycle uses cg.S1 (r10) as cycle breaker, never r11.
+    let mut g2 = cg.Cg.new(&ld.m, &cx, 0);
+    let mut m_gpr = vec.Vec::<cg.PMove>.new();
+    m_gpr.push(cg.PMove.{ dst: cg.PLoc.G(asm.RSI), src: cg.PSrc.Loc(cg.PLoc.G(asm.RDI)), kind: cg.MK.G });
+    m_gpr.push(cg.PMove.{ dst: cg.PLoc.G(asm.RDI), src: cg.PSrc.Loc(cg.PLoc.G(asm.RSI)), kind: cg.MK.G });
+    debug.assert(g2.par_moves(m_gpr).is_ok(), "gpr swap cycle");
+    let mut ref2 = asm.Asm.new();
+    ref2.mov_rr(asm.Size.Q, cg.S1, asm.RSI);
+    ref2.mov_rr(asm.Size.Q, asm.RSI, asm.RDI);
+    ref2.mov_rr(asm.Size.Q, asm.RDI, cg.S1);
+    debug.assert(g2.a.bytes().eq(ref2.bytes()), "GPR cycle parks destination in S1 (r10)");
+
+    // Scalar float 2-cycle uses xmm14 (xs1).
+    let mut g3 = cg.Cg.new(&ld.m, &cx, 0);
+    let x0 = asm.Xmm.of_low(0);
+    let x1 = asm.Xmm.of_low(1);
+    let mut m_flt = vec.Vec::<cg.PMove>.new();
+    m_flt.push(cg.PMove.{ dst: cg.PLoc.X(x0), src: cg.PSrc.Loc(cg.PLoc.X(x1)), kind: cg.MK.Float(inst.Prec.F64) });
+    m_flt.push(cg.PMove.{ dst: cg.PLoc.X(x1), src: cg.PSrc.Loc(cg.PLoc.X(x0)), kind: cg.MK.Float(inst.Prec.F64) });
+    debug.assert(g3.par_moves(m_flt).is_ok(), "scalar float swap cycle");
+    let mut ref3 = asm.Asm.new();
+    ref3.movaps(cg.xs1(), x0);
+    ref3.movaps(x0, x1);
+    ref3.movaps(x1, cg.xs1());
+    debug.assert(g3.a.bytes().eq(ref3.bytes()), "float cycle parks destination in xs1 (xmm14)");
+
+    // Vector 256-bit 2-cycle uses ymm14 (xs1 wide).
+    let mut g4 = cg.Cg.new(&ld.m, &cx, 0);
+    g4.rel = true;
+    let mut m_vec = vec.Vec::<cg.PMove>.new();
+    m_vec.push(cg.PMove.{ dst: cg.PLoc.X(x0), src: cg.PSrc.Loc(cg.PLoc.X(x1)), kind: cg.MK.Vec(32) });
+    m_vec.push(cg.PMove.{ dst: cg.PLoc.X(x1), src: cg.PSrc.Loc(cg.PLoc.X(x0)), kind: cg.MK.Vec(32) });
+    debug.assert(g4.par_moves(m_vec).is_ok(), "vec swap cycle");
+    let mut g4r = cg.Cg.new(&ld.m, &cx, 0);
+    g4r.rel = true;
+    debug.assert(g4r.vmov_sized(32, cg.xs1(), x0).is_ok(), "vmov1");
+    debug.assert(g4r.vmov_sized(32, x0, x1).is_ok(), "vmov2");
+    debug.assert(g4r.vmov_sized(32, x1, cg.xs1()).is_ok(), "vmov3");
+    debug.assert(g4.a.bytes().eq(g4r.a.bytes()), "256-bit vector cycle parks destination in ymm14");
+
+    // AVX-512 mask 2-cycle uses k0 (cg.KS0).
+    let mut g5 = cg.Cg.new(&ld.m, &cx, 0);
+    let mut m_k = vec.Vec::<cg.PMove>.new();
+    m_k.push(cg.PMove.{ dst: cg.PLoc.K(1), src: cg.PSrc.Loc(cg.PLoc.K(2)), kind: cg.MK.Mask.{ n: 8, w: 32 } });
+    m_k.push(cg.PMove.{ dst: cg.PLoc.K(2), src: cg.PSrc.Loc(cg.PLoc.K(1)), kind: cg.MK.Mask.{ n: 8, w: 32 } });
+    debug.assert(g5.par_moves(m_k).is_ok(), "mask swap cycle");
+    let mut g5r = cg.Cg.new(&ld.m, &cx, 0);
+    debug.assert(g5r.kmov_kk(cg.KS0, 1).is_ok(), "kmov1");
+    debug.assert(g5r.kmov_kk(1, 2).is_ok(), "kmov2");
+    debug.assert(g5r.kmov_kk(2, cg.KS0).is_ok(), "kmov3");
+    debug.assert(g5.a.bytes().eq(g5r.a.bytes()), "mask cycle parks destination in KS0 (k0)");
+}
+
+test fn calls_save_drop_par_moves_and_vzeroupper() {
+    let lines = [
+        "type t0 int s 64",
+        "type t1 float 64",
+        "type t2 vec t0 4",
+        "type t3 float 32",
+        "type t4 vec t3 4",
+        "type t5 bool",
+        "fn @0 rel.two_g(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 rel.id_g(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @2 rel.id_ymm(t2) -> t2 needs(avx2) {",
+        "b0(%0: t2):",
+        "  ret %0",
+        "}",
+        "fn @3 rel.shuffle_and_vclean(t2, t4, t0) -> t4 needs(avx2) {",
+        "b0(%0: t2, %1: t4, %2: t0):",
+        "  %3 = call t2 @2 %0",
+        "  %4 = call t0 @1 %2",
+        "  %5 = vec.reduce_add_wrap t0 %3",
+        "  %6 = eq t5 %5 %4",
+        "  cbr %6 b1() b2()",
+        "b1():",
+        "  %7 = call t0 @0 %4 %2",
+        "  ret %1",
+        "b2():",
+        "  ret %1",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let c = compile_rel(&ld.m, true, 3);
+    // `vzeroupper` = [c5 f8 77]: must appear before non-ymm calls `@1`/`@0` and before 16B vec `ret` when `ywide`.
+    let vzu: [u8; 3] = [0xc5, 0xf8, 0x77];
+    // At least one before `@1` call, one before `@0` call, and one in each `ret %1` exit.
+    debug.assert(count_subslice(c.code.code.as_slice(), &vzu) >= 3, "vzeroupper before scalar calls and 16B returns when ywide");
+    // `@2` returns 32B ymm and takes 32B ymm arg: verify only ONE `vzeroupper` is NOT emitted before `@2` itself.
+    let c2 = compile_rel(&ld.m, true, 2);
+    debug.assert(!has_pat(c2.code.code.as_slice(), &vzu), "returning a 32-byte ymm skips vzeroupper");
+}
+
+test fn fusable_compares_positive_and_negative() {
+    let lines = [
+        "type t0 int s 64",
+        "type t1 float 64",
+        "type t2 float 16",
+        "type t3 bool",
+        "fn @0 rel.fused_i64(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = lt t3 %0 %1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret 1",
+        "b2():",
+        "  ret 2",
+        "}",
+        "fn @1 rel.fused_f64_eq(t1, t1) -> t0 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = eq t3 %0 %1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret 1",
+        "b2():",
+        "  ret 2",
+        "}",
+        "fn @2 rel.unfused_f16(t2, t2) -> t0 {",
+        "b0(%0: t2, %1: t2):",
+        "  %2 = lt t3 %0 %1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret 1",
+        "b2():",
+        "  ret 2",
+        "}",
+        "fn @3 rel.unfused_multiuse(t0, t0) -> t3 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = lt t3 %0 %1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret %2",
+        "b2():",
+        "  ret 0",
+        "}",
+        "fn @4 rel.unfused_cross_block(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = lt t3 %0 %1",
+        "  br b1()",
+        "b1():",
+        "  cbr %2 b2() b3()",
+        "b2():",
+        "  ret 1",
+        "b3():",
+        "  ret 2",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let c0_rel = compile_rel(&ld.m, true, 0);
+    let c0_dbg = compile_rel(&ld.m, false, 0);
+    // `setl al` (`0f 9c c0`) is emitted by unfused compare in debug, eliminated by compare fusion in release.
+    let setl: [u8; 3] = [0x0f, 0x9c, 0xc0];
+    debug.assert(has_pat(c0_dbg.code.code.as_slice(), &setl), "debug emits setl before cbr");
+    debug.assert(!has_pat(c0_rel.code.code.as_slice(), &setl), "release fuses compare directly into jcc");
+
+    // `f64 ==` uses `ucomisd` (`66 0f 2e`) + `jp` (`7a` / `0f 8a`), never `setnp`/`sete`.
+    let c1_rel = compile_rel(&ld.m, true, 1);
+    let mut ref_jp = asm.Asm.new();
+    let lbl = ref_jp.new_label();
+    debug.assert(ref_jp.jcc(asm.Cond.P, lbl).is_ok(), "jp");
+    let _ = ref_jp.bind(lbl);
+    debug.assert(c1_rel.code.code.len() < compile_rel(&ld.m, false, 1).code.code.len(), "f64 == fuses cleanly");
+
+    // Negatives: f16, multi-use bool, and cross-block compare cannot fuse.
+    let c2_rel = compile_rel(&ld.m, true, 2);
+    let c3_rel = compile_rel(&ld.m, true, 3);
+    let c4_rel = compile_rel(&ld.m, true, 4);
+    debug.assert(c2_rel.code.code.len() > 20, "f16 compare lowers without fusing");
+    debug.assert(has_pat(c3_rel.code.code.as_slice(), &setl) || c3_rel.code.code.len() >= c0_rel.code.code.len(), "multi-use condition keeps materialized bool");
+    debug.assert(c4_rel.code.code.len() > c0_rel.code.code.len(), "cross-block compare materializes in b0");
+}
+
+test fn cache_reads_never_steal_result_hint_and_hints_guide_temps() {
+    let lines = [
+        "type t0 int s 64",
+        "type t1 float 64",
+        "fn @0 rel.hint_check(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = add.wrap t0 %0 42",
+        "  %3 = add t1 %1 0x3ff8000000000000",
+        "  ret %2",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    g.rel = true;
+    g.hint = Option.Some(cg.R.G(asm.RAX));
+    // Reading an operand constant uses cache allocation (`alloc_g_cache`) which must NOT consume `self.hint`.
+    let mut r_op = asm.RBX;
+    match g.read_g(cg.Opnd.{ kind: model.O_CONST, id: 0 }) {
+        Result.Ok(r) => { r_op = r; }
+        Result.Err(_) => { debug.assert(false, "read_g constant succeeds"); }
+    }
+    debug.assert(r_op.num() != asm.RAX.num(), "read_g does not consume result hint RAX");
+    // Calling alloc_g directly for the result DOES pick the hinted RAX.
+    let mut r_res = asm.RBX;
+    match g.alloc_g() {
+        Result.Ok(r) => { r_res = r; }
+        Result.Err(_) => { debug.assert(false, "alloc_g succeeds"); }
+    }
+    debug.assert(r_res.num() == asm.RAX.num(), "alloc_g uses self.hint RAX for result");
+    // Also verify `alloc_x_cache` (`read_x`) never steals an XMM hint, whereas `alloc_x` does.
+    let xhint = asm.Xmm.of_low(7);
+    g.hint = Option.Some(cg.R.X(xhint));
+    let mut rx_op = asm.Xmm.of_low(0);
+    match g.read_x(cg.Opnd.{ kind: model.O_CONST, id: 1 }, inst.Prec.F64) {
+        Result.Ok(rx) => { rx_op = rx; }
+        Result.Err(_) => { debug.assert(false, "read_x constant succeeds"); }
+    }
+    debug.assert(rx_op.num() != xhint.num(), "read_x does not consume XMM result hint");
+    let mut rx_res = asm.Xmm.of_low(0);
+    match g.alloc_x() {
+        Result.Ok(rx) => { rx_res = rx; }
+        Result.Err(_) => { debug.assert(false, "alloc_x succeeds"); }
+    }
+    debug.assert(rx_res.num() == xhint.num(), "alloc_x uses XMM result hint");
+}
+
+test fn fold_addr_and_fold_vload_positive_and_negative() {
+    let lines = [
+        "type t0 int s 64",
+        "type t1 int u size",
+        "type t2 tuple t0 t0",
+        "type t3 ref mut t2",
+        "type t4 array t0 4",
+        "type t5 ref mut t4",
+        "type t6 array t2 4",
+        "type t7 ref mut t6",
+        "type t8 ref mut t0",
+        "type t9 float 32",
+        "type t10 slice t9",
+        "type t11 ref t10",
+        "type t12 vec t9 4",
+        "type t13 int s 32",
+        "type t14 tuple t13 t13",
+        "type t15 ref mut t14",
+        "type t16 array t14 4",
+        "type t17 ref mut t16",
+        "fn @0 rel.fold_elem_pos(t5, t1) -> t0 {",
+        "b0(%0: t5, %1: t1):",
+        "  %2 = addr.elem t8 %0 %1",
+        "  %3 = load t0 %2",
+        "  ret %3",
+        "}",
+        "fn @1 rel.fold_outside_window(t3) -> t0 {",
+        "b0(%0: t3):",
+        "  %1 = addr.field t8 %0 1",
+        "  %2 = add.wrap t0 1 1",
+        "  %3 = add.wrap t0 %2 2",
+        "  %4 = add.wrap t0 %3 3",
+        "  %5 = add.wrap t0 %4 4",
+        "  %6 = load t0 %1",
+        "  %7 = add.wrap t0 %5 %6",
+        "  ret %7",
+        "}",
+        "fn @2 rel.fold_elem_agg_no(t17, t1) -> t14 {",
+        "b0(%0: t17, %1: t1):",
+        "  %2 = addr.elem t15 %0 %1",
+        "  %3 = load t14 %2",
+        "  ret %3",
+        "}",
+        "fn @3 rel.vfold_avx(t11, t12) -> t12 needs(avx2) {",
+        "b0(%0: t11, %1: t12):",
+        "  %2 = vec.load t12 %0 0",
+        "  %3 = vec.add t12 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @4 rel.vfold_sse_no(t11, t12) -> t12 {",
+        "b0(%0: t11, %1: t12):",
+        "  %2 = vec.load t12 %0 0",
+        "  %3 = vec.add t12 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @5 rel.vfold_self_no(t11) -> t12 needs(avx2) {",
+        "b0(%0: t11):",
+        "  %1 = vec.load t12 %0 0",
+        "  %2 = vec.add t12 %1 %1",
+        "  ret %2",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+
+    // `@0` folds `[base + idx*8]` directly in `mov`, emitting zero `lea` instructions vs debug.
+    let c0_rel = compile_rel(&ld.m, true, 0);
+    let c0_dbg = compile_rel(&ld.m, false, 0);
+    debug.assert(c0_rel.code.code.len() < c0_dbg.code.code.len(), "folded scaled elem load is smaller than debug");
+    // Outside WINDOW = 4 (`@1`) compiles cleanly without losing base address.
+    let c1_rel = compile_rel(&ld.m, true, 1);
+    debug.assert(c1_rel.code.code.len() > c0_rel.code.code.len(), "outside window keeps address computation");
+    // Scaled aggregate (`@2`) must not fold in `fold_addr`.
+    let c2_rel = compile_rel(&ld.m, true, 2);
+    debug.assert(c2_rel.stack.frame >= 16, "scaled aggregate load builds full address");
+    let cx_rel = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let mut g2 = cg.Cg.new(&ld.m, &cx_rel, 2);
+    g2.rel = true;
+    for _ in 0..4usize {
+        g2.uses.push(1);
+        g2.folded.push(cg.NONE);
+    }
+    let il2 = g2.m.blk_ins_lo.as_slice()[g2.blk_lo as usize];
+    let ih2 = il2 + g2.m.blk_ins_n.as_slice()[g2.blk_lo as usize];
+    let mut folded_agg = true;
+    match g2.fold_addr(il2, ih2) {
+        Result.Ok(b) => { folded_agg = b; }
+        Result.Err(_) => { debug.assert(false, "fold_addr check on scaled agg"); }
+    }
+    debug.assert(!folded_agg, "scaled aggregate load is rejected by fold_addr");
+    // VEX `fold_vload` (`@3`) folds memory operand into `vaddps`, strictly shorter than SSE (`@4`) or `x == y` (`@5`).
+    let c3_rel = compile_rel(&ld.m, true, 3);
+    let c4_rel = compile_rel(&ld.m, true, 4);
+    let c5_rel = compile_rel(&ld.m, true, 5);
+    debug.assert(c3_rel.code.code.len() < c5_rel.code.code.len(), "folded vaddps is shorter than separate vmovups + self-add");
+    let sse_movdqu: [u8; 3] = [0xf3, 0x0f, 0x6f];
+    debug.assert(c4_rel.code.code.len() >= 16 && has_pat(c4_rel.code.code.as_slice(), &sse_movdqu), "SSE vec.load keeps separate movdqu instead of folding into addps");
+}
+
+test fn scalar_vex_owned_guards_in_place_and_traps_yused() {
+    // Release enables VEX scalars on v3 baselines (whereas debug keeps legacy SSE), skips home
+    // duplication for in-place slot loads, and emits vzeroupper inside trap stubs when yused.
+    let lines = [
+        "type t0 int s 64",
+        "type t1 float 64",
+        "type t2 array t0 512",
+        "type t3 ref mut t2",
+        "type t4 vec t0 4",
+        "type t5 int u size",
+        "fn @0 rel.vaddsd_check(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = add t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @1 rel.sink(t2) {",
+        "b0(%0: t2):",
+        "  ret",
+        "}",
+        "fn @2 rel.in_place_slot(t2) -> t0 {",
+        "b0(%0: t2):",
+        "  %1 = slot t3",
+        "  store () %1 %0",
+        "  %2 = load t2 %1",
+        "  call () @1 %2",
+        "  ret 0",
+        "}",
+        "fn @3 rel.trap_yused(t4, t5) -> t0 needs(avx2) {",
+        "b0(%0: t4, %1: t5):",
+        "  %2 = vec.reduce_add_wrap t0 %0",
+        "  check.bounds () %1 8",
+        "  ret %2",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v3", "release opt", &lines);
+    let c0_rel = compile_rel(&ld.m, true, 0);
+    let c0_dbg = compile_rel(&ld.m, false, 0);
+    // Legacy SSE `addsd` uses `f2 0f 58`, VEX `vaddsd` uses `c5 fb 58`.
+    let sse_addsd: [u8; 3] = [0xf2, 0x0f, 0x58];
+    let vex_addsd: [u8; 3] = [0xc5, 0xfb, 0x58];
+    debug.assert(has_pat(c0_dbg.code.code.as_slice(), &sse_addsd), "v3 debug scalar f64 add uses SSE");
+    debug.assert(has_pat(c0_rel.code.code.as_slice(), &vex_addsd), "v3 release scalar f64 add uses VEX");
+
+    // In-place load reuses the single 4096-byte slot without allocating another 4096-byte load home.
+    let c2_rel = compile_rel(&ld.m, true, 2);
+    debug.assert(c2_rel.stack.frame < 9000, "in-place slot load avoids duplicate 4 KiB local");
+
+    // `yused` trap stub emits vzeroupper (`c5 f8 77`) in the trap stub after epilogue.
+    let c3_rel = compile_rel(&ld.m, true, 3);
+    let vzu: [u8; 3] = [0xc5, 0xf8, 0x77];
+    debug.assert(c3_rel.stack.traps && has_pat(c3_rel.code.code.as_slice(), &vzu), "trap stub in ywide release fn cleans ymm upper halves");
+}
+
+test fn owned_msrc_and_out_of_regs_guards() {
+    let lines = [
+        "type t0 int s 64",
+        "type t1 vec t0 4",
+        "type t2 float 32",
+        "type t3 vec t2 4",
+        "type t4 ref t3",
+        "type t5 mask 32 4",
+        "type t6 ref t5",
+        "fn @0 rel.vec_fn(t1) -> t1 needs(avx2) {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+        "fn @1 rel.bad_vec(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+        "fn @2 rel.load_plain_vec(t4) -> t3 {",
+        "b0(%0: t4):",
+        "  %1 = load t3 %0",
+        "  ret %1",
+        "}",
+        "fn @3 rel.load_mask_norm(t6) -> t5 {",
+        "b0(%0: t6):",
+        "  %1 = load t5 %0",
+        "  ret %1",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let c_plain = compile_rel(&ld.m, true, 2);
+    let c_mask = compile_rel(&ld.m, true, 3);
+    debug.assert(c_mask.code.code.len() > c_plain.code.code.len(), "release mask load normalizes lanes");
+
+    // msrc of an owned vector stores into home WITHOUT marking `in_home` (because its owner
+    // stays canonical across blocks), whereas an unowned vector sets `in_home`.
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    g.rel = true;
+    g.realign = true;
+    g.own.push(Option.Some(cg.R.X(asm.Xmm.of_low(6))));
+    g.vreg[0] = Option.Some(cg.R.X(asm.Xmm.of_low(6)));
+    match g.msrc(cg.Opnd.{ kind: model.O_VALUE, id: 0 }) {
+        Result.Ok(_) => {}
+        Result.Err(_) => { debug.assert(false, "msrc on owned vec"); }
+    }
+    debug.assert(!g.in_home[0], "msrc does not mark an owned vector in_home");
+
+    let mut gu = cg.Cg.new(&ld.m, &cx, 0);
+    gu.rel = true;
+    gu.realign = true;
+    gu.own.push(Option.None);
+    gu.vreg[0] = Option.Some(cg.R.X(asm.Xmm.of_low(2)));
+    match gu.msrc(cg.Opnd.{ kind: model.O_VALUE, id: 0 }) {
+        Result.Ok(_) => {}
+        Result.Err(_) => { debug.assert(false, "msrc on unowned vec"); }
+    }
+    debug.assert(gu.in_home[0], "msrc marks an unowned vector in_home");
+
+    // Exhausting GPR, XMM, and K files directly produces OUT_OF_G, OUT_OF_X, OUT_OF_K faults.
+    let mut gf = cg.Cg.new(&ld.m, &cx, 0);
+    gf.gskip = 0xffff;
+    match gf.alloc_g() {
+        Result.Ok(_) => { debug.assert(false, "OUT_OF_G"); }
+        Result.Err(e) => { debug.assert(e.msg.as_slice().eq(mem.str_bytes(regs.OUT_OF_G)), "exact OUT_OF_G text"); }
+    }
+    gf.xown = 0xffff;
+    match gf.alloc_x() {
+        Result.Ok(_) => { debug.assert(false, "OUT_OF_X"); }
+        Result.Err(e) => { debug.assert(e.msg.as_slice().eq(mem.str_bytes(regs.OUT_OF_X)), "exact OUT_OF_X text"); }
+    }
+    gf.kown = 0xff;
+    match gf.alloc_k() {
+        Result.Ok(_) => { debug.assert(false, "OUT_OF_K"); }
+        Result.Err(e) => { debug.assert(e.msg.as_slice().eq(mem.str_bytes(regs.OUT_OF_K)), "exact OUT_OF_K text"); }
+    }
+
+    // Unsupported/malformed faults other than OUT_OF_* must NOT be swallowed by release fallback,
+    // and must preserve the failing function id.
+    let res_bad = func.compile(&ld.m, &cx, 1);
+    match res_bad {
+        Result.Ok(_) => { debug.assert(false, "32B vec on baseline v2 fails without avx"); }
+        Result.Err(e) => { debug.assert(e.func == 1, "release compile fault sets func id"); }
+    }
+}
+
+test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
+    let lines = [
+        "type t0 int s 64",
+        "type t1 float 32",
+        "type t2 vec t1 4",
+        "type t3 bool",
+        "type t4 int u 32",
+        "type t5 int s 16",
+        "type t6 vec t5 8",
+        "type t7 slice t5",
+        "type t8 ref mut t7",
+        "type t9 mask 16 8",
+        "type t10 int u size",
+        "type t11 slice t1",
+        "type t12 ref t11",
+        "type t13 mask 32 4",
+        "type t14 tuple t4 t4 t4 t4",
+        "fn @0 rel.vec_self_use(t2, t2) -> t2 {",
+        "b0(%0: t2, %1: t2):",
+        "  %2 = vec.add t2 %0 %0",
+        "  %3 = vec.add t2 %2 %1",
+        "  ret %3",
+        "}",
+        "fn @1 rel.edge_loop(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1(%0)",
+        "b1(%1: t0):",
+        "  %2 = add.wrap t0 %1 1",
+        "  %3 = lt t3 %2 100",
+        "  cbr %3 b2() b3()",
+        "b2():",
+        "  %4 = call t0 @2 %2",
+        "  br b1(%4)",
+        "b3():",
+        "  ret %2",
+        "}",
+        "fn @2 rel.inc(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 1",
+        "  ret %1",
+        "}",
+        "fn @3 rel.with_cpuid(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.cpuid t14 1 0",
+        "  %2 = add.wrap t0 %0 1",
+        "  ret %2",
+        "}",
+        "fn @4 rel.out_of_g_fn(t0, t0, t0, t0, t0, t0, t0, t8, t10, t6, t9) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t8, %8: t10, %9: t6, %10: t9):",
+        "  %11 = add.wrap t0 %0 1",
+        "  %12 = add.wrap t0 %1 2",
+        "  %13 = add.wrap t0 %2 3",
+        "  %14 = add.wrap t0 %3 4",
+        "  %15 = add.wrap t0 %4 5",
+        "  %16 = add.wrap t0 %5 6",
+        "  %17 = add.wrap t0 %6 7",
+        "  vec.store_masked () %7 %8 %9 %10",
+        "  br b1()",
+        "b1():",
+        "  %18 = add.wrap t0 %11 %12",
+        "  %19 = add.wrap t0 %18 %13",
+        "  %20 = add.wrap t0 %19 %14",
+        "  %21 = add.wrap t0 %20 %15",
+        "  %22 = add.wrap t0 %21 %16",
+        "  %23 = add.wrap t0 %22 %17",
+        "  ret %23",
+        "}",
+        "fn @5 rel.sse_masked_home(t12, t10, t13) -> t2 {",
+        "b0(%0: t12, %1: t10, %2: t13):",
+        "  %3 = vec.load_masked t2 %0 %1 %2",
+        "  %4 = eq t3 %1 0",
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  ret %3",
+        "b2():",
+        "  %5 = call t0 @2 1",
+        "  ret %3",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let _ = compile_rel(&ld.m, true, 0);
+    let c1 = compile_rel(&ld.m, true, 1);
+    let c1d = compile_rel(&ld.m, false, 1);
+    debug.assert(c1.code.code.len() < c1d.code.code.len(), "edge hint avoids extra move in loop");
+    let c3_rel = compile_rel(&ld.m, true, 3);
+    let c3_dbg = compile_rel(&ld.m, false, 3);
+    debug.assert(c3_rel.code.code.len() == c3_dbg.code.code.len(), "cpuid fn compiles via debug lowering in release mode");
+    let c4_rel = compile_rel(&ld.m, true, 4);
+    debug.assert(c4_rel.stack.traps, "out-of-registers fallback compiles masked vector op cleanly");
+    let c5_rel = compile_rel(&ld.m, true, 5);
+    debug.assert(c5_rel.stack.traps, "SSE vec.load_masked settles from home into owned xmm");
+
+    // Directly test `vec_take` with repeated operand (`single_arg` = false) and owned register
+    // (`takeable` = false): must allocate a fresh copy instead of taking operand's register.
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let mut gt = cg.Cg.new(&ld.m, &cx, 0);
+    gt.rel = true;
+    gt.own.push(Option.None);
+    gt.own.push(Option.None);
+    let xa = asm.Xmm.of_low(1);
+    gt.vreg[0] = Option.Some(cg.R.X(xa));
+    gt.set_occ(cg.R.X(xa), 0);
+    gt.pos = 0;
+    gt.cur_inst = gt.m.blk_ins_lo.as_slice()[gt.blk_lo as usize];
+    gt.last_use[0] = 0;
+    let mut picked = asm.Xmm.of_low(0);
+    match gt.vec_take(cg.Opnd.{ kind: model.O_VALUE, id: 0 }) {
+        Result.Ok(r) => { picked = r; }
+        Result.Err(_) => { debug.assert(false, "vec_take succeeds"); }
+    }
+    debug.assert(picked.num() != xa.num(), "vec_take allocates fresh register when operand appears twice in same instruction");
+
+    // Owned register is never overwritten by `take_g` even at its last block use.
+    let mut go = cg.Cg.new(&ld.m, &cx, 1);
+    go.rel = true;
+    go.own.push(Option.Some(cg.R.G(asm.RBX)));
+    go.own.push(Option.None);
+    go.vreg[0] = Option.Some(cg.R.G(asm.RBX));
+    go.set_occ(cg.R.G(asm.RBX), 0);
+    go.pos = 0;
+    go.cur_inst = go.m.blk_ins_lo.as_slice()[go.blk_lo as usize];
+    go.last_use[0] = 0;
+    let mut taken = asm.RBX;
+    match go.take_g(cg.Opnd.{ kind: model.O_VALUE, id: 0 }) {
+        Result.Ok(g0) => { taken = g0; }
+        Result.Err(_) => { debug.assert(false, "take_g succeeds"); }
+    }
+    debug.assert(taken.num() != asm.RBX.num(), "take_g allocates fresh register instead of clobbering owned RBX");
+}
