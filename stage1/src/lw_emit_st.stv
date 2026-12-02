@@ -1,7 +1,18 @@
 // The private state of the emitter (`lw_build`, `lw_post`, `lw_fence`, `lw_asm`, `lw_static`). Only those files
 // read or write it; whoever writes them owns this file and adds what they need here (a
 // field with its value in `new` and in `reset`), never to `lw.Lower`.
+//
+// A body of the module taken out for a pass (`load`, `store`): the segment of one fn, its row
+// pointers made local (a block's instructions and targets, an instruction's and a target's
+// operands, a terminator's operand count from the segment's first row), its values, blocks, and
+// constants local as in the module. `store` writes it back over the segment, which must be the
+// last of every column it has rows in.
+import ir.model;
+import prims.col;
+import std.idx;
 import std.vec;
+
+const NONE: u32 = idx.NONE;
 
 pub struct St {
     // the row order of the body being finished
@@ -10,6 +21,45 @@ pub struct St {
     pub map: vec.Vec<u32>,
     // per row of the pass running: kept
     pub live: vec.Vec<bool>,
+    // the body taken out: per block its first param value and count, its instructions, its
+    // terminator (kind, operand row or NONE, targets)
+    pub bk_vlo: vec.Vec<u32>,
+    pub bk_pn: vec.Vec<u32>,
+    pub bk_ilo: vec.Vec<u32>,
+    pub bk_in: vec.Vec<u32>,
+    pub bk_tk: vec.Vec<u8>,
+    pub bk_top: vec.Vec<u32>,
+    pub bk_glo: vec.Vec<u32>,
+    pub bk_gn: vec.Vec<u32>,
+    // value types
+    pub vt: vec.Vec<u32>,
+    // instructions
+    pub i_op: vec.Vec<u16>,
+    pub i_intr: vec.Vec<u32>,
+    pub i_ty: vec.Vec<u32>,
+    pub i_res: vec.Vec<u32>,
+    pub i_olo: vec.Vec<u32>,
+    pub i_on: vec.Vec<u32>,
+    pub i_site: vec.Vec<u32>,
+    // operands
+    pub o_kind: vec.Vec<u8>,
+    pub o_id: vec.Vec<u32>,
+    // targets
+    pub g_blk: vec.Vec<u32>,
+    pub g_olo: vec.Vec<u32>,
+    pub g_on: vec.Vec<u32>,
+    pub g_case: vec.Vec<u32>,
+    // constants
+    pub c_kind: vec.Vec<u8>,
+    pub c_bits: vec.Vec<u64>,
+    // the assembly's map from a type of the lowering table to the module's (NONE: not in the
+    // module), for the statics written after the types
+    pub fin: vec.Vec<u32>,
+    // per file of the program: its line starts (rows `ln_lo[f] .. ln_lo[f + 1]` of `ln`, made
+    // when a site first needs them; `ln_lo[f]` NONE before)
+    pub ln_lo: vec.Vec<u32>,
+    pub ln_n: vec.Vec<u32>,
+    pub ln: vec.Vec<u32>,
 }
 
 pub fn new() -> St {
@@ -17,14 +67,233 @@ pub fn new() -> St {
         order: vec.Vec::<u32>.new(),
         map: vec.Vec::<u32>.new(),
         live: vec.Vec::<bool>.new(),
+        bk_vlo: vec.Vec::<u32>.new(),
+        bk_pn: vec.Vec::<u32>.new(),
+        bk_ilo: vec.Vec::<u32>.new(),
+        bk_in: vec.Vec::<u32>.new(),
+        bk_tk: vec.Vec::<u8>.new(),
+        bk_top: vec.Vec::<u32>.new(),
+        bk_glo: vec.Vec::<u32>.new(),
+        bk_gn: vec.Vec::<u32>.new(),
+        vt: vec.Vec::<u32>.new(),
+        i_op: vec.Vec::<u16>.new(),
+        i_intr: vec.Vec::<u32>.new(),
+        i_ty: vec.Vec::<u32>.new(),
+        i_res: vec.Vec::<u32>.new(),
+        i_olo: vec.Vec::<u32>.new(),
+        i_on: vec.Vec::<u32>.new(),
+        i_site: vec.Vec::<u32>.new(),
+        o_kind: vec.Vec::<u8>.new(),
+        o_id: vec.Vec::<u32>.new(),
+        g_blk: vec.Vec::<u32>.new(),
+        g_olo: vec.Vec::<u32>.new(),
+        g_on: vec.Vec::<u32>.new(),
+        g_case: vec.Vec::<u32>.new(),
+        c_kind: vec.Vec::<u8>.new(),
+        c_bits: vec.Vec::<u64>.new(),
+        fin: vec.Vec::<u32>.new(),
+        ln_lo: vec.Vec::<u32>.new(),
+        ln_n: vec.Vec::<u32>.new(),
+        ln: vec.Vec::<u32>.new(),
     };
 }
 
 impl St {
-    // Back to empty, for the next job.
+    // Back to empty, for the next job. The assembly's map and the line starts are the run's.
     pub fn reset(&mut self) {
         self.order.clear();
         self.map.clear();
         self.live.clear();
+        self.clear_body();
     }
+
+    // No body taken out.
+    pub fn clear_body(&mut self) {
+        self.bk_vlo.clear();
+        self.bk_pn.clear();
+        self.bk_ilo.clear();
+        self.bk_in.clear();
+        self.bk_tk.clear();
+        self.bk_top.clear();
+        self.bk_glo.clear();
+        self.bk_gn.clear();
+        self.vt.clear();
+        self.i_op.clear();
+        self.i_intr.clear();
+        self.i_ty.clear();
+        self.i_res.clear();
+        self.i_olo.clear();
+        self.i_on.clear();
+        self.i_site.clear();
+        self.o_kind.clear();
+        self.o_id.clear();
+        self.g_blk.clear();
+        self.g_olo.clear();
+        self.g_on.clear();
+        self.g_case.clear();
+        self.c_kind.clear();
+        self.c_bits.clear();
+    }
+
+    pub fn blocks(&self) -> usize {
+        return self.bk_tk.len();
+    }
+
+    // Takes the body of fn f of m out. False: f has no body, or its segment is not the last of
+    // the module's columns (a pass rewrites only the body finished last).
+    pub fn load(&mut self, m: &model.Module, f: usize) -> bool {
+        self.clear_body();
+        if f >= m.fns() || !m.has_body(f) { return false; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let nv = m.fn_val_n.as_slice()[f] as usize;
+        let clo = m.fn_const_lo.as_slice()[f] as usize;
+        let nc = m.fn_const_n.as_slice()[f] as usize;
+        if blo + nb != m.blk_tkind.len() || vlo + nv != m.val_ty.len() || clo + nc != m.const_kind.len() { return false; }
+        let (ilo, glo, olo) = segment_rows(m, blo, nb);
+        if ilo == NONE { return false; }
+        for b in blo..blo + nb {
+            self.bk_vlo.push(m.blk_val_lo.as_slice()[b]);
+            self.bk_pn.push(m.blk_param_n.as_slice()[b]);
+            self.bk_ilo.push(m.blk_ins_lo.as_slice()[b] - ilo);
+            self.bk_in.push(m.blk_ins_n.as_slice()[b]);
+            self.bk_tk.push(m.blk_tkind.as_slice()[b]);
+            let top = m.blk_topnd.as_slice()[b];
+            self.bk_top.push(if top == NONE then NONE else top - olo);
+            self.bk_glo.push(m.blk_tgt_lo.as_slice()[b] - glo);
+            self.bk_gn.push(m.blk_tgt_n.as_slice()[b]);
+        }
+        self.vt.extend_from_slice(&m.val_ty.as_slice()[vlo..vlo + nv]);
+        for i in ilo as usize..m.ins_op.len() {
+            let on = m.ins_opnd_n.as_slice()[i];
+            self.i_op.push(m.ins_op.as_slice()[i]);
+            self.i_intr.push(m.ins_intr.as_slice()[i]);
+            self.i_ty.push(m.ins_ty.as_slice()[i]);
+            self.i_res.push(m.ins_res.as_slice()[i]);
+            self.i_olo.push(if on == 0 then 0u32 else m.ins_opnd_lo.as_slice()[i] - olo);
+            self.i_on.push(on);
+            self.i_site.push(m.ins_site.as_slice()[i]);
+        }
+        self.o_kind.extend_from_slice(&m.opnd_kind.as_slice()[olo as usize..m.opnd_kind.len()]);
+        self.o_id.extend_from_slice(&m.opnd_id.as_slice()[olo as usize..m.opnd_id.len()]);
+        for g in glo as usize..m.tgt_blk.len() {
+            let on = m.tgt_opnd_n.as_slice()[g];
+            self.g_blk.push(m.tgt_blk.as_slice()[g]);
+            self.g_olo.push(if on == 0 then 0u32 else m.tgt_opnd_lo.as_slice()[g] - olo);
+            self.g_on.push(on);
+            self.g_case.push(m.tgt_case.as_slice()[g]);
+        }
+        self.c_kind.extend_from_slice(&m.const_kind.as_slice()[clo..clo + nc]);
+        self.c_bits.extend_from_slice(&m.const_bits.as_slice()[clo..clo + nc]);
+        return true;
+    }
+
+    // Writes the body back as fn f's segment (taken out by `load`, so its rows are the last).
+    pub fn store(&self, m: &mut model.Module, f: usize) {
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        let (ilo, glo, olo) = segment_rows(&*m, blo, nb);
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let clo = m.fn_const_lo.as_slice()[f] as usize;
+        m.blk_val_lo.truncate(blo);
+        m.blk_param_n.truncate(blo);
+        m.blk_ins_lo.truncate(blo);
+        m.blk_ins_n.truncate(blo);
+        m.blk_tkind.truncate(blo);
+        m.blk_topnd.truncate(blo);
+        m.blk_tgt_lo.truncate(blo);
+        m.blk_tgt_n.truncate(blo);
+        m.val_ty.truncate(vlo);
+        m.ins_op.truncate(ilo as usize);
+        m.ins_intr.truncate(ilo as usize);
+        m.ins_ty.truncate(ilo as usize);
+        m.ins_res.truncate(ilo as usize);
+        m.ins_opnd_lo.truncate(ilo as usize);
+        m.ins_opnd_n.truncate(ilo as usize);
+        m.ins_site.truncate(ilo as usize);
+        m.opnd_kind.truncate(olo as usize);
+        m.opnd_id.truncate(olo as usize);
+        m.tgt_blk.truncate(glo as usize);
+        m.tgt_opnd_lo.truncate(glo as usize);
+        m.tgt_opnd_n.truncate(glo as usize);
+        m.tgt_case.truncate(glo as usize);
+        m.const_kind.truncate(clo);
+        m.const_bits.truncate(clo);
+        for b in 0..self.blocks() {
+            m.blk_val_lo.push(self.bk_vlo.as_slice()[b]);
+            m.blk_param_n.push(self.bk_pn.as_slice()[b]);
+            m.blk_ins_lo.push(self.bk_ilo.as_slice()[b] + ilo);
+            m.blk_ins_n.push(self.bk_in.as_slice()[b]);
+            m.blk_tkind.push(self.bk_tk.as_slice()[b]);
+            let top = self.bk_top.as_slice()[b];
+            m.blk_topnd.push(if top == NONE then NONE else top + olo);
+            m.blk_tgt_lo.push(self.bk_glo.as_slice()[b] + glo);
+            m.blk_tgt_n.push(self.bk_gn.as_slice()[b]);
+        }
+        m.val_ty.extend_from_slice(self.vt.as_slice());
+        for i in 0..self.i_op.len() {
+            m.ins_op.push(self.i_op.as_slice()[i]);
+            m.ins_intr.push(self.i_intr.as_slice()[i]);
+            m.ins_ty.push(self.i_ty.as_slice()[i]);
+            m.ins_res.push(self.i_res.as_slice()[i]);
+            m.ins_opnd_lo.push(self.i_olo.as_slice()[i] + olo);
+            m.ins_opnd_n.push(self.i_on.as_slice()[i]);
+            m.ins_site.push(self.i_site.as_slice()[i]);
+        }
+        m.opnd_kind.extend_from_slice(self.o_kind.as_slice());
+        m.opnd_id.extend_from_slice(self.o_id.as_slice());
+        for g in 0..self.g_blk.len() {
+            m.tgt_blk.push(self.g_blk.as_slice()[g]);
+            m.tgt_opnd_lo.push(self.g_olo.as_slice()[g] + olo);
+            m.tgt_opnd_n.push(self.g_on.as_slice()[g]);
+            m.tgt_case.push(self.g_case.as_slice()[g]);
+        }
+        m.const_kind.extend_from_slice(self.c_kind.as_slice());
+        m.const_bits.extend_from_slice(self.c_bits.as_slice());
+        m.fn_blk_n.as_mut_slice()[f] = self.blocks() as% u32;
+        m.fn_val_n.as_mut_slice()[f] = self.vt.len() as% u32;
+        m.fn_const_n.as_mut_slice()[f] = self.c_kind.len() as% u32;
+    }
+
+    // The line starts of file f of source text src: rows of `ln`, made once.
+    pub fn lines(&mut self, f: usize, nfiles: usize, src: &[u8]) -> (usize, usize) {
+        if self.ln_lo.len() < nfiles {
+            self.ln_lo = col.filled(nfiles, NONE);
+            self.ln_n = col.filled(nfiles, 0u32);
+        }
+        if self.ln_lo.as_slice()[f] == NONE {
+            let lo = self.ln.len();
+            self.ln.push(0);
+            for k in 0..src.len() {
+                if src[k] == 10 { self.ln.push((k + 1) as% u32); }
+            }
+            self.ln_lo.as_mut_slice()[f] = lo as% u32;
+            self.ln_n.as_mut_slice()[f] = (self.ln.len() - lo) as% u32;
+        }
+        let lo = self.ln_lo.as_slice()[f] as usize;
+        return (lo, lo + self.ln_n.as_slice()[f] as usize);
+    }
+}
+
+// Where the instruction, target, and operand rows of the body whose blocks are blo..blo + nb
+// begin: the first block's instruction and target rows, and the least operand row an
+// instruction, a target, or a terminator of it names (the end of the operands when none). NONE
+// first when the body has no block.
+fn segment_rows(m: &model.Module, blo: usize, nb: usize) -> (u32, u32, u32) {
+    if nb == 0 { return (NONE, NONE, NONE); }
+    let ilo = m.blk_ins_lo.as_slice()[blo];
+    let glo = m.blk_tgt_lo.as_slice()[blo];
+    let mut olo = m.opnd_kind.len() as% u32;
+    for i in ilo as usize..m.ins_op.len() {
+        if m.ins_opnd_n.as_slice()[i] > 0 && m.ins_opnd_lo.as_slice()[i] < olo { olo = m.ins_opnd_lo.as_slice()[i]; }
+    }
+    for g in glo as usize..m.tgt_blk.len() {
+        if m.tgt_opnd_n.as_slice()[g] > 0 && m.tgt_opnd_lo.as_slice()[g] < olo { olo = m.tgt_opnd_lo.as_slice()[g]; }
+    }
+    for b in blo..blo + nb {
+        let t = m.blk_topnd.as_slice()[b];
+        if t != NONE && t < olo { olo = t; }
+    }
+    return (ilo, glo, olo);
 }

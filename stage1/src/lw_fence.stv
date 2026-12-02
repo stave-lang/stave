@@ -1,14 +1,309 @@
-// The stream fences of a lowered body (`lw`), stage0's `place_stream_fences`: a fence before
-// every exit and call that a streaming store can reach unfenced. Not written yet: every fn
-// here answers `stub`.
+// The stream fences of a lowered body (`lw`), stage0's `place_stream_fences` (contracts/simd-ops.md
+// "Memory hints"): on every path from a streaming store (`mem.store_stream`, `vec.store_stream`)
+// to a return or a call (`call`, `call.ind`, `intrinsic.*`), a `mem.fence_stream` follows the
+// last streaming store before that return or call.
+//
+// At a point between two instructions three facts decide, each over some path through the CFG:
+// P, a streaming store ran since the last fence; S, a streaming store can still run before the
+// next fence, call, or return; O, a call or return can come before the next fence. A point
+// needs a fence iff P, not S, and O. Fences go at the first points of each needing region: at a
+// block start when a predecessor reaches it with P and S (the edge out of a streaming loop),
+// else right where the needing region starts inside a block. The facts are then computed again
+// until no point needs one; after `ROUNDS` rounds a fence goes before every call and return
+// reached with P.
 import lw;
+import lw_emit_st;
 import ir.model;
+import ir.generated.ir_text_terminals as irt;
+import prims.col;
+import prims.sort;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+const ROUNDS: usize = 16;
 
 impl lw.Lower {
-    // Places the fences in the body of fn f of m.
+    // Places the fences in the body of fn f of m (after the post pass: every block is
+    // reached). f must be the fn `finish` appended last.
     pub fn place_fences(&mut self, m: &mut model.Module, f: usize) {
-        self.stub(lw.U_FENCE, "place_fences");
+        if !self.s_emit.load(&*m, f) {
+            self.internal(NONE, "the fence pass was given a fn that is not the body finished last");
+            return;
+        }
+        if fences(&mut self.s_emit) > 0 { self.s_emit.store(m, f); }
     }
+}
+
+fn is_stream_store(op: u16) -> bool {
+    return op == irt.IR_T_MEM_DOT_STORE_STREAM || op == irt.IR_T_VEC_DOT_STORE_STREAM;
+}
+
+// A call: code that may read the streamed data.
+fn observes(op: u16) -> bool {
+    return op == irt.IR_T_KW_CALL || op == irt.IR_T_CALL_DOT_IND || op == irt.IR_T_INTR;
+}
+
+// P after op, from P before it.
+fn p_fwd(op: u16, p: bool) -> bool {
+    if is_stream_store(op) { return true; }
+    if op == irt.IR_T_MEM_DOT_FENCE_STREAM { return false; }
+    return p;
+}
+
+// (S, O) before op, from (S, O) after it.
+fn back(op: u16, s: bool, o: bool) -> (bool, bool) {
+    if is_stream_store(op) { return (true, o); }
+    if op == irt.IR_T_MEM_DOT_FENCE_STREAM { return (false, false); }
+    if observes(op) { return (false, true); }
+    return (s, o);
+}
+
+// The facts of every block: its predecessors and successors (rows `lo[k] .. lo[k + 1]`), P at
+// entry and exit, S and O at exit.
+struct Facts {
+    pr_lo: vec.Vec<u32>,
+    pr: vec.Vec<u32>,
+    p_in: vec.Vec<bool>,
+    p_out: vec.Vec<bool>,
+    s_out: vec.Vec<bool>,
+    o_out: vec.Vec<bool>,
+}
+
+fn facts(b: &lw_emit_st.St) -> Facts {
+    let nb = b.blocks();
+    // successors in target order, predecessors in block order
+    let mut su_lo = col.filled(nb + 1, 0u32);
+    let mut su = vec.Vec::<u32>.new();
+    let mut pcnt = col.filled(nb + 1, 0u32);
+    for k in 0..nb {
+        su_lo.as_mut_slice()[k] = su.len() as% u32;
+        let gl = b.bk_glo.as_slice()[k] as usize;
+        for g in gl..gl + b.bk_gn.as_slice()[k] as usize {
+            let t = b.g_blk.as_slice()[g];
+            if (t as usize) < nb {
+                su.push(t);
+                let w = pcnt.as_slice()[t as usize + 1] + 1;
+                pcnt.as_mut_slice()[t as usize + 1] = w;
+            }
+        }
+    }
+    su_lo.as_mut_slice()[nb] = su.len() as% u32;
+    for k in 1..nb + 1 {
+        let w = pcnt.as_slice()[k] + pcnt.as_slice()[k - 1];
+        pcnt.as_mut_slice()[k] = w;
+    }
+    let mut pr = col.filled(su.len(), 0u32);
+    let mut fill = vec.Vec::<u32>.new();
+    fill.extend_from_slice(pcnt.as_slice());
+    for k in 0..nb {
+        for s in su_lo.as_slice()[k] as usize..su_lo.as_slice()[k + 1] as usize {
+            let t = su.as_slice()[s] as usize;
+            let at = fill.as_slice()[t];
+            pr.as_mut_slice()[at as usize] = k as% u32;
+            fill.as_mut_slice()[t] = at + 1;
+        }
+    }
+    // P, forward
+    let mut p_in = col.filled(nb, false);
+    let mut p_out = col.filled(nb, false);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for k in 0..nb {
+            let mut i = false;
+            for q in pcnt.as_slice()[k] as usize..pcnt.as_slice()[k + 1] as usize {
+                if p_out.as_slice()[pr.as_slice()[q] as usize] { i = true; }
+            }
+            let mut o = i;
+            let il = b.bk_ilo.as_slice()[k] as usize;
+            for j in il..il + b.bk_in.as_slice()[k] as usize {
+                o = p_fwd(b.i_op.as_slice()[j], o);
+            }
+            if i != p_in.as_slice()[k] || o != p_out.as_slice()[k] {
+                p_in.as_mut_slice()[k] = i;
+                p_out.as_mut_slice()[k] = o;
+                changed = true;
+            }
+        }
+    }
+    // S and O, backward
+    let mut s_in = col.filled(nb, false);
+    let mut s_out = col.filled(nb, false);
+    let mut o_in = col.filled(nb, false);
+    let mut o_out = col.filled(nb, false);
+    changed = true;
+    while changed {
+        changed = false;
+        let mut k = nb;
+        while k > 0 {
+            k = k - 1;
+            let mut so = false;
+            let mut oo = b.bk_tk.as_slice()[k] == model.TM_RET;
+            for s in su_lo.as_slice()[k] as usize..su_lo.as_slice()[k + 1] as usize {
+                let q = su.as_slice()[s] as usize;
+                if s_in.as_slice()[q] { so = true; }
+                if o_in.as_slice()[q] { oo = true; }
+            }
+            let mut si = so;
+            let mut oi = oo;
+            let il = b.bk_ilo.as_slice()[k] as usize;
+            let mut j = il + b.bk_in.as_slice()[k] as usize;
+            while j > il {
+                j = j - 1;
+                let (x, y) = back(b.i_op.as_slice()[j], si, oi);
+                si = x;
+                oi = y;
+            }
+            if so != s_out.as_slice()[k] || oo != o_out.as_slice()[k] || si != s_in.as_slice()[k] || oi != o_in.as_slice()[k] {
+                s_out.as_mut_slice()[k] = so;
+                o_out.as_mut_slice()[k] = oo;
+                s_in.as_mut_slice()[k] = si;
+                o_in.as_mut_slice()[k] = oi;
+                changed = true;
+            }
+        }
+    }
+    return Facts.{ pr_lo: pcnt, pr: pr, p_in: p_in, p_out: p_out, s_out: s_out, o_out: o_out };
+}
+
+// Whether each point of block k needs a fence: its entry 0, before instruction j at j, before
+// the terminator last.
+fn need_at(fa: &Facts, b: &lw_emit_st.St, k: usize) -> vec.Vec<bool> {
+    let il = b.bk_ilo.as_slice()[k] as usize;
+    let n = b.bk_in.as_slice()[k] as usize;
+    let mut p = col.filled(n + 1, false);
+    p.as_mut_slice()[0] = fa.p_in.as_slice()[k];
+    for j in 0..n {
+        let w = p_fwd(b.i_op.as_slice()[il + j], p.as_slice()[j]);
+        p.as_mut_slice()[j + 1] = w;
+    }
+    let mut need = col.filled(n + 1, false);
+    let mut s = fa.s_out.as_slice()[k];
+    let mut o = fa.o_out.as_slice()[k];
+    need.as_mut_slice()[n] = p.as_slice()[n] && !s && o;
+    let mut j = n;
+    while j > 0 {
+        j = j - 1;
+        let (x, y) = back(b.i_op.as_slice()[il + j], s, o);
+        s = x;
+        o = y;
+        need.as_mut_slice()[j] = p.as_slice()[j] && !s && o;
+    }
+    return need;
+}
+
+// The block starts reached from a predecessor that leaves with P and S: the exits of
+// streaming loops (and of branches that store on one side only). Points as block << 32 | j.
+fn loop_exits(fa: &Facts, b: &lw_emit_st.St, at: &mut vec.Vec<u64>) {
+    for k in 1..b.blocks() {
+        if !need_at(fa, b, k).as_slice()[0] { continue; }
+        let mut hit = false;
+        for q in fa.pr_lo.as_slice()[k] as usize..fa.pr_lo.as_slice()[k + 1] as usize {
+            let x = fa.pr.as_slice()[q] as usize;
+            if fa.p_out.as_slice()[x] && fa.s_out.as_slice()[x] { hit = true; }
+        }
+        if hit { at.push((k as u64) << 32); }
+    }
+}
+
+// The first point of each needing run inside a block.
+fn region_starts(fa: &Facts, b: &lw_emit_st.St, at: &mut vec.Vec<u64>) {
+    for k in 0..b.blocks() {
+        let w = need_at(fa, b, k);
+        for j in 0..w.len() - 1 {
+            if w.as_slice()[j + 1] && !w.as_slice()[j] { at.push(((k as u64) << 32) | (j + 1) as u64); }
+        }
+    }
+}
+
+// Every call and return reached with P.
+fn unfenced_observers(fa: &Facts, b: &lw_emit_st.St, at: &mut vec.Vec<u64>) {
+    for k in 0..b.blocks() {
+        let il = b.bk_ilo.as_slice()[k] as usize;
+        let n = b.bk_in.as_slice()[k] as usize;
+        let mut p = fa.p_in.as_slice()[k];
+        for j in 0..n {
+            let op = b.i_op.as_slice()[il + j];
+            if p && observes(op) {
+                at.push(((k as u64) << 32) | j as u64);
+                p = false;
+            }
+            p = p_fwd(op, p);
+        }
+        if p && b.bk_tk.as_slice()[k] == model.TM_RET { at.push(((k as u64) << 32) | n as u64); }
+    }
+}
+
+// Places the fences of body b (every block reached); how many it inserted.
+fn fences(b: &mut lw_emit_st.St) -> u32 {
+    let mut any = false;
+    for i in 0..b.i_op.len() {
+        if is_stream_store(b.i_op.as_slice()[i]) { any = true; }
+    }
+    if !any { return 0; }
+    let mut total: u32 = 0;
+    let mut at = vec.Vec::<u64>.new();
+    for _r in 0..ROUNDS {
+        let fa = facts(&*b);
+        at.clear();
+        loop_exits(&fa, &*b, &mut at);
+        if at.len() == 0 { region_starts(&fa, &*b, &mut at); }
+        if at.len() == 0 { return total; }
+        total = total + insert(b, at.as_slice());
+    }
+    let fa = facts(&*b);
+    at.clear();
+    unfenced_observers(&fa, &*b, &mut at);
+    return total + insert(b, at.as_slice());
+}
+
+// Inserts a fence at each point of at (block << 32 | j: before instruction j of the block, or
+// before its terminator); how many.
+fn insert(b: &mut lw_emit_st.St, at0: &[u64]) -> u32 {
+    if at0.len() == 0 { return 0; }
+    let perm = sort.sort_perm(at0);
+    let mut at = vec.Vec::<u64>.new();
+    for k in 0..perm.len() {
+        let x = at0[perm.as_slice()[k] as usize];
+        if at.len() == 0 || at.as_slice()[at.len() - 1] != x { at.push(x); }
+    }
+    let mut o = lw_emit_st.new();
+    let mut next: usize = 0;
+    for k in 0..b.blocks() {
+        let start = o.i_op.len() as% u32;
+        let il = b.bk_ilo.as_slice()[k] as usize;
+        let len = b.bk_in.as_slice()[k] as usize;
+        for j in 0..len + 1 {
+            while next < at.len() && at.as_slice()[next] == (((k as u64) << 32) | j as u64) {
+                next = next + 1;
+                o.i_op.push(irt.IR_T_MEM_DOT_FENCE_STREAM);
+                o.i_intr.push(NONE);
+                o.i_ty.push(NONE);
+                o.i_res.push(NONE);
+                o.i_olo.push(0);
+                o.i_on.push(0);
+                o.i_site.push(NONE);
+            }
+            if j == len { break; }
+            let i = il + j;
+            o.i_op.push(b.i_op.as_slice()[i]);
+            o.i_intr.push(b.i_intr.as_slice()[i]);
+            o.i_ty.push(b.i_ty.as_slice()[i]);
+            o.i_res.push(b.i_res.as_slice()[i]);
+            o.i_olo.push(b.i_olo.as_slice()[i]);
+            o.i_on.push(b.i_on.as_slice()[i]);
+            o.i_site.push(b.i_site.as_slice()[i]);
+        }
+        b.bk_ilo.as_mut_slice()[k] = start;
+        b.bk_in.as_mut_slice()[k] = o.i_op.len() as% u32 - start;
+    }
+    mem.swap(&mut b.i_op, &mut o.i_op);
+    mem.swap(&mut b.i_intr, &mut o.i_intr);
+    mem.swap(&mut b.i_ty, &mut o.i_ty);
+    mem.swap(&mut b.i_res, &mut o.i_res);
+    mem.swap(&mut b.i_olo, &mut o.i_olo);
+    mem.swap(&mut b.i_on, &mut o.i_on);
+    mem.swap(&mut b.i_site, &mut o.i_site);
+    return at.len() as% u32;
 }

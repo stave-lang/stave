@@ -503,7 +503,7 @@ test fn fifo_request_lookup_in_lower_all() {
     {
         let x = lw.In.{ tree: &e2.o.tree, t: &e2.o.toks, mate: e2.o.cut.mate.as_slice(), cut: &e2.o.cut, set: &e2.o.set, file: e2.o.cut.file.as_slice(), fl: &e2.o.fl, md: &e2.o.md, ds: &e2.o.ds, nm: &e2.o.nm, sg: &e2.sg, nty: e2.tc.nty.as_slice(), loc: e2.tc.loc.as_slice(), fx: &e2.tc.fx, st: &e2.st, cp: &e2.cp, mr: &e2.m, kn: &e2.kn, x86: e2.x86, target: e2.target, base: e2.base };
         debug.assert(e2.lo.lower_all(&x, &mut m2), "lower_all completes");
-        debug.assert(e2.lo.jobs.len() == 1 && e2.lo.run_why == lw.U_ASM, "one root job, run stops at asm stub not mono");
+        debug.assert(e2.lo.jobs.len() == 1 && e2.lo.run_why != lw.U_MONO, "one root job, run does not stop in mono");
     }
 }
 

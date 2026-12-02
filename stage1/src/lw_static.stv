@@ -1,17 +1,208 @@
 // The images of statics (`lw`), stage0's `write_val`: the bytes of a `static` (and of a
-// const of more than 64 cells) from its evaluated value, with the address words of the
-// strings and statics it names. A static whose value the evaluator does not give keeps its
-// row without an image. Not written yet: every fn here answers `stub`.
+// const of more than 64 cells) from its evaluated value. The value is the evaluator's
+// (`consteval.const_value`, `const_leaves`: a scalar, or the leaves of an aggregate in order:
+// array elements, tuple elements, struct fields by declaration); the layout is the layout
+// rule's (`layout`: sizes, alignments, field offsets). A value is written only where it has
+// the shape of its type: nothing is skipped or left zero in its place, and a zero-size part has
+// no leaves. An array the evaluator keeps as one repeated element is that element written
+// once, its bytes then copied.
+//
+// A static whose value the evaluator does not give keeps its row without an image and is
+// marked (`jobs.m_static`): the dump prints it `?`, never zeros. The evaluator holds no string
+// or variant values, so an image has no address words.
+//
+// The image is cut into 64-byte blocks at offsets 0, 64, ..; one `data` row per block with a
+// nonzero byte, from its first to its last nonzero byte.
+import consteval;
+import diag_kinds;
+import layout;
 import lw;
 import ir.model;
+import ir.types;
+import prims.col;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
 
 impl lw.Lower {
     // Writes the image of static d as the next static of m. False: no value (its row is
-    // written without data, and marked in `jobs.m_static`).
+    // written without data, and marked in `jobs.m_static`) or an error (no row written when its
+    // type is not in the module). Called by the assembly once the module's types are made
+    // (`s_emit.fin`).
     pub fn static_image(&mut self, x: &lw.In, m: &mut model.Module, d: u32) -> bool {
-        self.stub(lw.U_STATIC, "static_image");
-        return false;
+        let (st, cty, neg, mag) = consteval.const_value(&x.sg.cx, d);
+        let t = if cty != NONE && cty != types.ERR then cty else x.sg.cx.ty.as_slice()[d as usize];
+        let mt = if (t as usize) < self.s_emit.fin.len() then self.s_emit.fin.as_slice()[t as usize] else NONE;
+        if mt == NONE {
+            self.internal(NONE, "a static's type is not among the module's types");
+            return false;
+        }
+        let mut path = vec.Vec::<u8>.new();
+        diag_kinds.decl_path(&mut path, x.ds, x.md, x.nm, d);
+        m.st_ty.push(mt);
+        m.st_path.push_row(path.as_slice());
+        m.st_data_lo.push(m.data_off.len() as% u32);
+        m.st_ref_lo.push(m.ref_off.len() as% u32);
+        m.st_ref_n.push(0);
+        if st != consteval.CV_OK {
+            m.st_data_n.push(0);
+            self.jobs.m_static.push(lw.U_CONST_VALUE);
+            return false;
+        }
+        let (lo, n, rep) = consteval.const_leaves(&x.sg.cx, d);
+        let mut image = vec.Vec::<u8>.new();
+        let ok = self.image_of(x, t, lo, n, rep, neg, mag, &mut image);
+        let at = m.data_off.len();
+        if ok { data_rows(m, image.as_slice()); }
+        m.st_data_n.push((m.data_off.len() - at) as% u32);
+        self.jobs.m_static.push(0);
+        return ok;
+    }
+
+    // The bytes of a value of type t into image: the leaves lo..lo + n of the evaluator's pool
+    // (lo NONE: the scalar (neg, mag)), one repeated array element when rep. False: an internal
+    // error or a refusal, recorded.
+    fn image_of(&mut self, x: &lw.In, t: u32, lo: u32, n: u32, rep: bool, neg: bool, mag: u64, image: &mut vec.Vec<u8>) -> bool {
+        let mut roots = vec.Vec::<u32>.new();
+        roots.push(t);
+        let w = layout.closure(&mut self.tab, &self.tq.sh, &mut self.tq.pa, roots.as_slice());
+        let ly = layout.layouts(&self.tab, &self.tq.sh, &self.tq.pa, w.as_slice());
+        if ly.at(t, 0) != layout.LS_OK {
+            self.internal(NONE, "a static's type has no layout");
+            return false;
+        }
+        let size = ly.size.as_slice()[t as usize];
+        *image = col.filled(size as usize, 0u8);
+        if size == 0 { return true; }
+        let pool = &x.sg.cx.consts;
+        let mut leaf: usize = 0;
+        let mut root = t;
+        let mut copies: u64 = 1;
+        let mut stride: u64 = 0;
+        if rep {
+            if self.tab.tag_of(t) != types.TK_ARRAY {
+                self.internal(NONE, "a repeated const value whose type is no array");
+                return false;
+            }
+            root = self.tab.a_of(t);
+            let xs = self.tab.x(t);
+            copies = ((xs[1] as u64) << 32) | xs[2] as u64;
+            stride = ly.size.as_slice()[root as usize];
+        }
+        // the parts in leaf order: a stack whose top is the next part
+        let mut s_ty = vec.Vec::<u32>.new();
+        let mut s_off = vec.Vec::<u64>.new();
+        s_ty.push(root);
+        s_off.push(0);
+        let mut offs = vec.Vec::<u64>.new();
+        let mut counts = vec.Vec::<u32>.new();
+        let mut parts = vec.Vec::<u32>.new();
+        while s_ty.len() > 0 {
+            let top = s_ty.len() - 1;
+            let u = s_ty.as_slice()[top];
+            let off = s_off.as_slice()[top];
+            s_ty.truncate(top);
+            s_off.truncate(top);
+            if ly.size.as_slice()[u as usize] == 0 { continue; }
+            let tag = self.tab.tag_of(u);
+            parts.clear();
+            offs.clear();
+            if tag == types.TK_INT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_FLOAT {
+                if (lo == NONE && leaf > 0) || (lo != NONE && (leaf >= n as usize || lo as usize + leaf >= pool.pneg.len() || lo as usize + leaf >= pool.pmag.len())) {
+                    self.internal(NONE, "a const value that does not have the shape of its type");
+                    return false;
+                }
+                if tag == types.TK_FLOAT && (self.tab.a_of(u) == 0 || self.tab.a_of(u) == 3) {
+                    self.refuse(NONE, "f16/bf16 constants are not supported");
+                    return false;
+                }
+                let (vn, vm) = if lo == NONE then (neg, mag) else (pool.pneg.as_slice()[lo as usize + leaf], pool.pmag.as_slice()[lo as usize + leaf]);
+                leaf = leaf + 1;
+                let bits = if vn then (~vm) +% 1 else vm;
+                let sz = ly.size.as_slice()[u as usize];
+                let img = image.as_mut_slice();
+                if off + sz > img.len() as u64 {
+                    self.internal(NONE, "a scalar that does not fit a static's image");
+                    return false;
+                }
+                for k in 0..sz {
+                    img[(off + k) as usize] = (bits >> (8 * k)) as% u8;
+                }
+                continue;
+            }
+            if tag == types.TK_ARRAY {
+                let e = self.tab.a_of(u);
+                let xs = self.tab.x(u);
+                let len = ((xs[1] as u64) << 32) | xs[2] as u64;
+                let es = ly.size.as_slice()[e as usize];
+                let mut k = len;
+                while k > 0 {
+                    k = k - 1;
+                    s_ty.push(e);
+                    s_off.push(off + k * es);
+                }
+                continue;
+            }
+            if tag == types.TK_TUPLE {
+                parts.extend_from_slice(self.tab.x(u));
+            } else if tag == types.TK_ADT && self.tq.sh.kind_of(self.tab.a_of(u)) == layout.SK_STRUCT {
+                parts.extend_from_slice(self.tq.pa.fields(u));
+            } else {
+                self.internal(NONE, "a const value that does not have the shape of its type");
+                return false;
+            }
+            layout.offsets(&self.tab, &self.tq.sh, &self.tq.pa, &ly, u, &mut offs, &mut counts);
+            let mut k = parts.len();
+            while k > 0 {
+                k = k - 1;
+                s_ty.push(parts.as_slice()[k]);
+                s_off.push(off + offs.as_slice()[k]);
+            }
+        }
+        let want = if lo == NONE then 1usize else n as usize;
+        if leaf != want {
+            self.internal(NONE, "a const value that does not have the shape of its type");
+            return false;
+        }
+        if rep && copies > 1 && stride > 0 {
+            let img = image.as_mut_slice();
+            let s = stride as usize;
+            let mut nonzero = false;
+            for k in 0..s {
+                if img[k] != 0 {
+                    nonzero = true;
+                    break;
+                }
+            }
+            if nonzero {
+                for c in 1..copies as usize {
+                    for k in 0..s {
+                        img[c * s + k] = img[k];
+                    }
+                }
+            }
+        }
+        return true;
+    }
+}
+
+// The `data` rows of a static's image (the static's own data rows begin at the next row).
+fn data_rows(m: &mut model.Module, b: &[u8]) {
+    let mut at: usize = 0;
+    while at < b.len() {
+        let end = if b.len() - at < 64 then b.len() else at + 64;
+        let mut first = end;
+        let mut last = at;
+        for k in at..end {
+            if b[k] != 0 {
+                if first == end { first = k; }
+                last = k;
+            }
+        }
+        if first < end {
+            m.data_off.push(first as% u32);
+            m.data_bytes.push_row(&b[first..last + 1]);
+        }
+        at = end;
     }
 }

@@ -3,16 +3,1234 @@
 // ids; the strings (sorted by hash and bytes, each once), the sites per fn, the intrinsic
 // names; per fn its header and the ids of its body rewritten; the decls, statics, `main`,
 // and `cell`. A job that was not lowered gets its header alone. It fills `jobs.m_job`,
-// `jobs.m_fo`, and `jobs.m_static`, which the `lir` dump reads. Not written yet: every fn
-// here answers `stub`.
+// `jobs.m_fo`, and `jobs.m_static`, which the `lir` dump reads.
+//
+// Types. A type of `self.tab` becomes a module key: `Range<T>` the tuple `(T, T)`; a fn type's
+// `never` return, `never`, `Self`, and the error type the unit tuple; a fn type's deny bits
+// dropped; a const argument that is no value 0. The printed set P is closed over key
+// components from the types of every fn with a body (its type arguments, params, return,
+// values, instruction results; a job not lowered counts as one with a body, by its header, as
+// stage0 lowers it); the set S adds `bool`, `usize`, `u8`, the statics' types, the bodiless
+// fns' signatures, and the fields of every ADT of the sets, until no ADT is without its shape.
+// P is ranked by the canonical key order, then S: a type's module id is its rank.
+//
+// Instances: the fn jobs by (decl, generic arguments: types by module id, before consts), then
+// the drop glues by type; a stable sort, so arguments without an id keep the job order. Per
+// job its fn, then its closures by index: `@<rank>`, `@<rank>.<k>`.
+//
+// Nothing is written into the module until every answer of another part (a path, features,
+// a header, an ADT's fields) is in: a part not written leaves the module unassembled.
+import decls;
+import diag_kinds;
 import lw;
+import lw_job_st;
+import modules;
+import paths;
+import sigs;
+import text;
 import ir.model;
+import ir.types;
+import ir.generated.intrinsic_table;
+import ir.generated.ir_text_terminals as irt;
+import prims.col;
+import prims.perm;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import prims.xxhash;
+import std.mem;
+import std.vec;
 
 const NONE: u32 = lw.NONE;
+
+// Generic argument kinds of a job's arguments.
+const A_TYPE: u8 = 0;
+const A_CONST: u8 = 1;
+
+// The scratch of one assembly.
+struct Asm {
+    // the module keys being made, the key of `()`, per type of `self.tab` its key (NONE: not
+    // made), per key the first type of `self.tab` that made it, a work stack, scratch words
+    tt: types.Table,
+    unit: u32,
+    memo: vec.Vec<u32>,
+    sema: vec.Vec<u32>,
+    stk: vec.Vec<u32>,
+    ws: vec.Vec<u32>,
+    kids: vec.Vec<u32>,
+    // per job: its generic arguments (`A_*`, a key or a value), rows `ta_lo[j]..ta_lo[j + 1]`
+    ta_lo: vec.Vec<u32>,
+    ta_k: vec.Vec<u8>,
+    ta_v: vec.Vec<u64>,
+    // per job: its path, its features; for a job not lowered its header (params, return)
+    path: ragged.Ragged<u8>,
+    feat: vec.Vec<u64>,
+    hp: ragged.Ragged<u32>,
+    hr: vec.Vec<u32>,
+    // per key: in P, in P or S, its shape (row of `sh_*`, NONE)
+    in_p: vec.Vec<bool>,
+    in_all: vec.Vec<bool>,
+    sh_of: vec.Vec<u32>,
+    sh_key: vec.Vec<u32>,
+    sh_kind: vec.Vec<u8>,
+    sh_vars: ragged.Ragged<u32>,
+    var_fields: ragged.Ragged<u32>,
+    // P then S in rank order; per key its module id (its rank there; NONE: in neither set)
+    order: vec.Vec<u32>,
+    fin: vec.Vec<u32>,
+}
+
+fn asm_new() -> Asm {
+    let mut tt = types.Table.new();
+    let unit = tt.unit();
+    return Asm.{
+        tt: tt,
+        unit: unit,
+        memo: vec.Vec::<u32>.new(),
+        sema: vec.Vec::<u32>.new(),
+        stk: vec.Vec::<u32>.new(),
+        ws: vec.Vec::<u32>.new(),
+        kids: vec.Vec::<u32>.new(),
+        ta_lo: vec.Vec::<u32>.new(),
+        ta_k: vec.Vec::<u8>.new(),
+        ta_v: vec.Vec::<u64>.new(),
+        path: ragged.Ragged::<u8>.new(),
+        feat: vec.Vec::<u64>.new(),
+        hp: ragged.Ragged::<u32>.new(),
+        hr: vec.Vec::<u32>.new(),
+        in_p: vec.Vec::<bool>.new(),
+        in_all: vec.Vec::<bool>.new(),
+        sh_of: vec.Vec::<u32>.new(),
+        sh_key: vec.Vec::<u32>.new(),
+        sh_kind: vec.Vec::<u8>.new(),
+        sh_vars: ragged.Ragged::<u32>.new(),
+        var_fields: ragged.Ragged::<u32>.new(),
+        order: vec.Vec::<u32>.new(),
+        fin: vec.Vec::<u32>.new(),
+    };
+}
+
+impl Asm {
+    fn grow(&mut self, n: usize) {
+        while self.memo.len() < n {
+            self.memo.push(NONE);
+        }
+    }
+
+    fn grow_keys(&mut self) {
+        let n = self.tt.len();
+        while self.sema.len() < n {
+            self.sema.push(NONE);
+        }
+        while self.in_p.len() < n {
+            self.in_p.push(false);
+            self.in_all.push(false);
+            self.sh_of.push(NONE);
+        }
+    }
+
+    // The module key of component c (made before): the unit tuple for the error type.
+    fn mapped(&self, c: u32, unit: u32) -> u32 {
+        if c == types.ERR || c == NONE || c as usize >= self.memo.len() { return unit; }
+        return self.memo.as_slice()[c as usize];
+    }
+
+    // The components of type u of tab that a module key of it is made from.
+    fn parts(&mut self, tab: &types.Table, u: u32) {
+        self.kids.clear();
+        let tag = tab.tag_of(u);
+        let xs = tab.x(u);
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            self.kids.push(tab.b_of(u));
+        } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_VECTOR || tag == types.TK_RANGE {
+            self.kids.push(tab.a_of(u));
+        } else if tag == types.TK_TUPLE {
+            self.kids.extend_from_slice(xs);
+        } else if tag == types.TK_ADT {
+            let mut k: usize = 0;
+            while k + 2 < xs.len() {
+                if xs[k] == types.GA_TYPE { self.kids.push(xs[k + 1]); }
+                k = k + 3;
+            }
+        } else if tag == types.TK_FN {
+            let np = tab.a_of(u) as usize;
+            self.kids.extend_from_slice(&xs[0..np + 1]);
+        }
+    }
+
+    // The module key of type t of tab (NONE: no type), made with every component first.
+    fn tr(&mut self, tab: &types.Table, t: u32) -> u32 {
+        if t == NONE { return NONE; }
+        if t == types.ERR { return self.unit; }
+        self.grow(tab.len());
+        if self.memo.as_slice()[t as usize] != NONE { return self.memo.as_slice()[t as usize]; }
+        self.stk.clear();
+        self.stk.push(t);
+        while self.stk.len() > 0 {
+            let u = self.stk.as_slice()[self.stk.len() - 1];
+            if self.memo.as_slice()[u as usize] != NONE {
+                self.stk.truncate(self.stk.len() - 1);
+                continue;
+            }
+            self.parts(tab, u);
+            let n0 = self.stk.len();
+            for k in 0..self.kids.len() {
+                let c = self.kids.as_slice()[k];
+                if c != types.ERR && c != NONE && (c as usize) < self.memo.len() && self.memo.as_slice()[c as usize] == NONE { self.stk.push(c); }
+            }
+            if self.stk.len() > n0 { continue; }
+            let r = self.key_of(tab, u);
+            self.memo.as_mut_slice()[u as usize] = r;
+            self.grow_keys();
+            if tab.tag_of(u) == types.TK_ADT && (r as usize) < self.sema.len() && self.sema.as_slice()[r as usize] == NONE { self.sema.as_mut_slice()[r as usize] = u; }
+            self.stk.truncate(self.stk.len() - 1);
+        }
+        return self.memo.as_slice()[t as usize];
+    }
+
+    // The module key of u, whose components have their keys.
+    fn key_of(&mut self, tab: &types.Table, u: u32) -> u32 {
+        let unit = self.unit;
+        let tag = tab.tag_of(u);
+        let a = tab.a_of(u);
+        let b = tab.b_of(u);
+        self.ws.clear();
+        self.ws.extend_from_slice(tab.x(u));
+        if tag == types.TK_NEVER || tag == types.TK_SELF || tag as usize > types.TK_SELF as usize { return unit; }
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            let c = self.mapped(b, unit);
+            return self.tt.key(tag, a, c);
+        }
+        if tag == types.TK_ARRAY {
+            let c = self.mapped(a, unit);
+            self.tt.begin();
+            if self.ws.len() >= 3 && self.ws.as_slice()[0] == types.GA_VALUE {
+                self.tt.push_garg(types.GA_VALUE, self.ws.as_slice()[1], self.ws.as_slice()[2]);
+            } else {
+                self.tt.push_garg(types.GA_VALUE, 0, 0);
+            }
+            return self.tt.intern(types.TK_ARRAY, c, 0);
+        }
+        if tag == types.TK_SLICE || tag == types.TK_VECTOR {
+            let c = self.mapped(a, unit);
+            self.tt.begin();
+            for k in 0..self.ws.len() {
+                self.tt.push(self.ws.as_slice()[k]);
+            }
+            return self.tt.intern(tag, c, b);
+        }
+        if tag == types.TK_RANGE {
+            let c = self.mapped(a, unit);
+            self.tt.begin();
+            self.tt.push(c);
+            self.tt.push(c);
+            return self.tt.intern(types.TK_TUPLE, 0, 0);
+        }
+        if tag == types.TK_TUPLE {
+            for k in 0..self.ws.len() {
+                let c = self.mapped(self.ws.as_slice()[k], unit);
+                self.ws.as_mut_slice()[k] = c;
+            }
+            self.tt.begin();
+            for k in 0..self.ws.len() {
+                self.tt.push(self.ws.as_slice()[k]);
+            }
+            return self.tt.intern(types.TK_TUPLE, 0, 0);
+        }
+        if tag == types.TK_ADT {
+            let mut k: usize = 0;
+            while k + 2 < self.ws.len() {
+                let g = self.ws.as_slice()[k];
+                if g == types.GA_TYPE {
+                    let c = self.mapped(self.ws.as_slice()[k + 1], unit);
+                    self.ws.as_mut_slice()[k + 1] = c;
+                } else if g != types.GA_VALUE {
+                    self.ws.as_mut_slice()[k] = types.GA_VALUE;
+                    self.ws.as_mut_slice()[k + 1] = 0;
+                    self.ws.as_mut_slice()[k + 2] = 0;
+                }
+                k = k + 3;
+            }
+            self.tt.begin();
+            for k2 in 0..self.ws.len() {
+                self.tt.push(self.ws.as_slice()[k2]);
+            }
+            return self.tt.intern(types.TK_ADT, a, b);
+        }
+        if tag == types.TK_FN {
+            let np = a as usize;
+            for k in 0..np {
+                let c = self.mapped(self.ws.as_slice()[k], unit);
+                self.ws.as_mut_slice()[k] = c;
+            }
+            let r = self.ws.as_slice()[np];
+            let rr = if tab.tag_of(r) == types.TK_NEVER then unit else self.mapped(r, unit);
+            self.ws.as_mut_slice()[np] = rr;
+            self.ws.as_mut_slice()[np + 3] = 0;
+            self.tt.begin();
+            for k in 0..self.ws.len() {
+                self.tt.push(self.ws.as_slice()[k]);
+            }
+            return self.tt.intern(types.TK_FN, a, 0);
+        }
+        // int, float, bool, char, str, mask, params: no component
+        self.tt.begin();
+        for k in 0..self.ws.len() {
+            self.tt.push(self.ws.as_slice()[k]);
+        }
+        return self.tt.intern(tag, a, b);
+    }
+
+    // Marks in `in_p` (p) or `in_all` every key the seeds reach over key components; empties
+    // the seeds.
+    fn close(&mut self, seeds: &mut vec.Vec<u32>, p: bool) {
+        while seeds.len() > 0 {
+            let t = seeds.as_slice()[seeds.len() - 1];
+            seeds.truncate(seeds.len() - 1);
+            if t == NONE || t == types.ERR { continue; }
+            self.grow_keys();
+            let set = if p then self.in_p.as_mut_slice() else self.in_all.as_mut_slice();
+            if set[t as usize] { continue; }
+            set[t as usize] = true;
+            self.tt.kids(t, &mut self.kids);
+            seeds.extend_from_slice(self.kids.as_slice());
+        }
+    }
+
+    // The module id of key t (NONE: none).
+    fn fin_of(&self, t: u32) -> u32 {
+        return if (t as usize) < self.fin.len() then self.fin.as_slice()[t as usize] else NONE;
+    }
+
+    // The module id of type t of `self.tab` (made before).
+    fn final_ty(&self, t: u32) -> u32 {
+        if t == types.ERR { return self.fin_of(self.unit); }
+        if t == NONE || (t as usize) >= self.memo.len() { return NONE; }
+        return self.fin_of(self.memo.as_slice()[t as usize]);
+    }
+
+    // Compares the generic arguments of jobs x and y: types by module id (NONE last among
+    // types, equal to each other), before consts; then the shorter first.
+    fn cmp_args(&self, x: usize, y: usize) -> i32 {
+        let xl = self.ta_lo.as_slice()[x] as usize;
+        let xn = self.ta_lo.as_slice()[x + 1] as usize - xl;
+        let yl = self.ta_lo.as_slice()[y] as usize;
+        let yn = self.ta_lo.as_slice()[y + 1] as usize - yl;
+        let n = if xn < yn then xn else yn;
+        for k in 0..n {
+            let kx = self.ta_k.as_slice()[xl + k];
+            let ky = self.ta_k.as_slice()[yl + k];
+            if kx != ky { return if kx == A_TYPE then -1 else 1; }
+            let mut vx = self.ta_v.as_slice()[xl + k];
+            let mut vy = self.ta_v.as_slice()[yl + k];
+            if kx == A_TYPE {
+                vx = self.fin_of(vx as% u32) as u64;
+                vy = self.fin_of(vy as% u32) as u64;
+            }
+            if vx != vy { return if vx < vy then -1 else 1; }
+        }
+        if xn != yn { return if xn < yn then -1 else 1; }
+        return 0;
+    }
+}
 
 impl lw.Lower {
     // Assembles the module from the jobs' output.
     pub fn assemble(&mut self, x: &lw.In, m: &mut model.Module) {
-        self.run_unsupported(lw.U_ASM, "assemble");
+        let nj = self.jobs.len();
+        if self.jobs.fo_lo.len() != nj {
+            self.internal(NONE, "the module is assembled before every job ran");
+            return;
+        }
+        let mut a = asm_new();
+        // the answers of other parts first: paths, features, the headers of the jobs not lowered
+        for j in 0..nj {
+            self.job_answers(x, &mut a, j);
+            if !self.going() { return; }
+        }
+        a.ta_lo.push(a.ta_k.len() as% u32);
+        self.types(x, &*m, &mut a);
+        if !self.going() { return; }
+        let order = inst_order(&a, &self.jobs);
+        // fn ids: per job in order its fn, then its closures by index
+        let mut first = col.filled(nj, NONE);
+        let mut nf: u32 = 0;
+        for r in 0..order.len() {
+            let j = order.as_slice()[r] as usize;
+            let (lo, hi) = lw_job_st.rows_of(self.jobs.fo_lo.as_slice(), j, self.jobs.fo_k.len());
+            let done = self.jobs.done.as_slice()[j];
+            if done == lw_job_st.D_PENDING || (done != lw_job_st.D_REFUSED && lo == hi) {
+                self.internal(NONE, "a lowering job without its fn");
+                return;
+            }
+            first.as_mut_slice()[j] = nf;
+            nf = nf + (if done == lw_job_st.D_REFUSED then 1u32 else (hi - lo) as% u32);
+        }
+        let str_map = string_table(m, &self.jobs);
+        let intr_map = intrinsic_rows(m, &self.jobs);
+        let names = file_names(x);
+        // the fns, in columns of their own until they replace the raw fns
+        let mut o = model.Module.new();
+        self.jobs.m_job.clear();
+        self.jobs.m_fo.clear();
+        let mut closures = vec.Vec::<u32>.new();
+        let mut cks = vec.Vec::<u32>.new();
+        let mut fs = vec.Vec::<u32>.new();
+        for r in 0..order.len() {
+            let j = order.as_slice()[r] as usize;
+            if self.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED {
+                self.header_fn(x, m, &mut o, &a, j, r, &names);
+                continue;
+            }
+            let (lo, hi) = lw_job_st.rows_of(self.jobs.fo_lo.as_slice(), j, self.jobs.fo_k.len());
+            closures.clear();
+            cks.clear();
+            let mut own = NONE;
+            for f in lo..hi {
+                let k = self.jobs.fo_k.as_slice()[f];
+                if k == NONE {
+                    own = f as% u32;
+                } else {
+                    closures.push(f as% u32);
+                    cks.push(k);
+                }
+            }
+            if own == NONE {
+                self.internal(NONE, "a lowering job without its fn");
+                return;
+            }
+            let cperm = sort.sort_perm(cks.as_slice());
+            let ks = perm.gather(cks.as_slice(), cperm.as_slice());
+            if self.unlowered_closure(j, ks.as_slice()) { return; }
+            fs.clear();
+            fs.push(own);
+            for c in 0..cperm.len() {
+                fs.push(closures.as_slice()[cperm.as_slice()[c] as usize]);
+            }
+            for k in 0..fs.len() {
+                self.body_fn(x, m, &mut o, &a, j, r, fs.as_slice()[k] as usize, &names, first.as_slice(), ks.as_slice(), str_map.as_slice(), intr_map.as_slice());
+            }
+        }
+        take_fns(m, &mut o);
+        self.module_types(m, &a);
+        // the decls the types name, and `cell`
+        let mut named = vec.Vec::<u32>.new();
+        for t in 0..m.types.len() {
+            if m.types.tag_of(t as% u32) == types.TK_ADT { named.push(m.types.a_of(t as% u32)); }
+        }
+        if x.kn.t_cell != NONE {
+            m.cell = x.kn.t_cell;
+            named.push(x.kn.t_cell);
+        }
+        self.decl_rows(x, m, named.as_slice());
+        if !self.going() { return; }
+        // the statics in index order
+        self.jobs.m_static.clear();
+        for s in 0..self.st_decl.len() {
+            let d = self.st_decl.as_slice()[s];
+            let _ = self.static_image(x, m, d);
+            if !self.going() { return; }
+        }
+        m.main = main_fn(x, &*m);
     }
+
+    // Job j's path, features, and generic arguments (their keys made), and, when it was not
+    // lowered, its header (params, return) as stage0 lowers it.
+    fn job_answers(&mut self, x: &lw.In, a: &mut Asm, j: usize) {
+        let mut path = vec.Vec::<u8>.new();
+        let d = self.jobs.decl.as_slice()[j];
+        let glue = self.jobs.kind.as_slice()[j] == lw_job_st.J_GLUE;
+        if glue {
+            path.extend_from_slice(mem.str_bytes("drop_glue"));
+        } else {
+            self.fn_path(x, &mut path, d);
+        }
+        a.path.push_row(path.as_slice());
+        a.feat.push(self.features(x, j));
+        a.ta_lo.push(a.ta_k.len() as% u32);
+        let mut args = vec.Vec::<u32>.new();
+        if glue {
+            let t = a.tr(&self.tab, self.jobs.ty.as_slice()[j]);
+            a.ta_k.push(A_TYPE);
+            a.ta_v.push(t as u64);
+        } else {
+            args.extend_from_slice(self.keys.args_of(j as% u32));
+            let ws = args.as_slice();
+            let mut k: usize = 0;
+            while k + 2 < ws.len() {
+                if ws[k] == types.GA_TYPE {
+                    let t = a.tr(&self.tab, ws[k + 1]);
+                    a.ta_k.push(A_TYPE);
+                    a.ta_v.push(t as u64);
+                } else {
+                    a.ta_k.push(A_CONST);
+                    a.ta_v.push(if ws[k] == types.GA_VALUE then ((ws[k + 1] as u64) << 32) | ws[k + 2] as u64 else 0u64);
+                }
+                k = k + 3;
+            }
+        }
+        let mut ps = vec.Vec::<u32>.new();
+        let mut ret = NONE;
+        if self.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED {
+            if glue {
+                ps.push(self.t_ref(true, self.jobs.ty.as_slice()[j]));
+            } else {
+                let r = self.inst_sig(x, d, args.as_slice());
+                ps.extend_from_slice(self.sig.as_slice());
+                ret = self.ret_of(r);
+            }
+        }
+        a.hp.push_row(ps.as_slice());
+        a.hr.push(ret);
+    }
+
+    // The module's types: the keys of P and S, the shapes of their ADTs, their ranks
+    // (`a.order`, `a.fin`), and the map from `self.tab` (`s_emit.fin`).
+    fn types(&mut self, x: &lw.In, m: &model.Module, a: &mut Asm) {
+        let nj = self.jobs.len();
+        let mut used = vec.Vec::<u32>.new();
+        let mut extra = vec.Vec::<u32>.new();
+        let mut seen = col.filled(self.tab.len(), false);
+        let mut hs = vec.Vec::<u32>.new();
+        for j in 0..nj {
+            let done = self.jobs.done.as_slice()[j];
+            let (lo, hi) = lw_job_st.rows_of(self.jobs.fo_lo.as_slice(), j, self.jobs.fo_k.len());
+            let mut body = done == lw_job_st.D_REFUSED;
+            for f in lo..hi {
+                if self.jobs.fo_body.as_slice()[f] != NONE { body = true; }
+            }
+            if body {
+                for k in a.ta_lo.as_slice()[j] as usize..a.ta_lo.as_slice()[j + 1] as usize {
+                    if a.ta_k.as_slice()[k] == A_TYPE { used.push(a.ta_v.as_slice()[k] as% u32); }
+                }
+            }
+            if done == lw_job_st.D_REFUSED {
+                hs.clear();
+                hs.extend_from_slice(a.hp.row(j));
+                for k in 0..hs.len() {
+                    let t = a.tr(&self.tab, hs.as_slice()[k]);
+                    used.push(t);
+                }
+                let r = a.hr.as_slice()[j];
+                if r != NONE {
+                    let t = a.tr(&self.tab, r);
+                    used.push(t);
+                }
+                continue;
+            }
+            for f in lo..hi {
+                let rf = self.jobs.fo_body.as_slice()[f];
+                let pl = self.jobs.fo_par_lo.as_slice()[f] as usize;
+                let r = self.jobs.fo_ret.as_slice()[f];
+                for k in pl..pl + self.jobs.fo_par_n.as_slice()[f] as usize {
+                    let t = a.tr(&self.tab, self.jobs.fo_params.as_slice()[k]);
+                    if rf == NONE { extra.push(t); } else { used.push(t); }
+                }
+                if r != NONE {
+                    let t = a.tr(&self.tab, r);
+                    if rf == NONE { extra.push(t); } else { used.push(t); }
+                }
+                if rf == NONE { continue; }
+                // the types of the body's values and results, each once
+                let ff = rf as usize;
+                let vlo = m.fn_val_lo.as_slice()[ff] as usize;
+                for v in vlo..vlo + m.fn_val_n.as_slice()[ff] as usize {
+                    let t = m.val_ty.as_slice()[v];
+                    if first_use(seen.as_mut_slice(), t) {
+                        let k = a.tr(&self.tab, t);
+                        used.push(k);
+                    }
+                }
+                let blo = m.fn_blk_lo.as_slice()[ff] as usize;
+                for b in blo..blo + m.fn_blk_n.as_slice()[ff] as usize {
+                    let il = m.blk_ins_lo.as_slice()[b] as usize;
+                    for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
+                        let t = m.ins_ty.as_slice()[i];
+                        if t != NONE && first_use(seen.as_mut_slice(), t) {
+                            let k = a.tr(&self.tab, t);
+                            used.push(k);
+                        }
+                        let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                        for q in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
+                            if m.opnd_kind.as_slice()[q] == model.O_TYPE {
+                                let ot = m.opnd_id.as_slice()[q];
+                                if ot != NONE && first_use(seen.as_mut_slice(), ot) {
+                                    let k = a.tr(&self.tab, ot);
+                                    used.push(k);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        a.close(&mut used, true);
+        a.grow_keys();
+        for k in 0..a.in_p.len() {
+            let p = a.in_p.as_slice()[k];
+            a.in_all.as_mut_slice()[k] = p;
+        }
+        // S: `bool`, `usize`, `u8`, the statics' types, the bodiless signatures, the fields
+        let tb = self.t_bool();
+        let tu = self.t_usize();
+        let t8 = self.t_int(false, types.W_8);
+        let kb = a.tr(&self.tab, tb);
+        let ku = a.tr(&self.tab, tu);
+        let k8 = a.tr(&self.tab, t8);
+        extra.push(kb);
+        extra.push(ku);
+        extra.push(k8);
+        for s in 0..self.st_decl.len() {
+            let t = static_ty(x, self.st_decl.as_slice()[s]);
+            if t != NONE {
+                let k = a.tr(&self.tab, t);
+                extra.push(k);
+            }
+        }
+        let mut adts = vec.Vec::<u32>.new();
+        let mut fs = vec.Vec::<u32>.new();
+        let mut flo = vec.Vec::<u32>.new();
+        let mut vars = vec.Vec::<u32>.new();
+        loop {
+            a.close(&mut extra, false);
+            adts.clear();
+            for t in 0..a.tt.len() {
+                if a.in_all.as_slice()[t] && a.sh_of.as_slice()[t] == NONE && a.tt.tag_of(t as% u32) == types.TK_ADT { adts.push(t as% u32); }
+            }
+            if adts.len() == 0 { break; }
+            for q in 0..adts.len() {
+                let i = adts.as_slice()[q];
+                let d = a.tt.a_of(i);
+                let dk = self.adt_decl_kind(x, d);
+                if !self.going() { return; }
+                let s = a.sema.as_slice()[i as usize];
+                let ok = self.adt_fields(x, s);
+                if !self.going() { return; }
+                fs.clear();
+                flo.clear();
+                if ok {
+                    fs.extend_from_slice(self.fields.as_slice());
+                    flo.extend_from_slice(self.fields_lo.as_slice());
+                }
+                let nv = if flo.len() > 0 then flo.len() - 1 else 0usize;
+                let keep = if dk == decls.DK_ENUM then nv else (if nv > 0 then 1usize else 0usize);
+                vars.clear();
+                for v in 0..keep {
+                    let row = a.var_fields.rows() as% u32;
+                    for k in flo.as_slice()[v] as usize..flo.as_slice()[v + 1] as usize {
+                        let t = a.tr(&self.tab, fs.as_slice()[k]);
+                        a.var_fields.push(t);
+                        extra.push(t);
+                    }
+                    a.var_fields.end_row();
+                    vars.push(row);
+                }
+                if dk != decls.DK_ENUM && keep == 0 {
+                    vars.push(a.var_fields.rows() as% u32);
+                    a.var_fields.end_row();
+                }
+                a.grow_keys();
+                a.sh_of.as_mut_slice()[i as usize] = a.sh_key.len() as% u32;
+                a.sh_key.push(i);
+                a.sh_kind.push(if dk == decls.DK_ENUM then model.KIND_ENUM else model.KIND_STRUCT);
+                a.sh_vars.push_row(vars.as_slice());
+            }
+        }
+        // ranks: P, then S, each in the canonical key order
+        a.grow_keys();
+        let mut roots = vec.Vec::<u32>.new();
+        for t in 0..a.tt.len() {
+            if a.in_all.as_slice()[t] { roots.push(t as% u32); }
+        }
+        let (_, ranked) = a.tt.rank(roots.as_slice());
+        a.order.clear();
+        for k in 0..ranked.len() {
+            let t = ranked.as_slice()[k];
+            if a.in_p.as_slice()[t as usize] { a.order.push(t); }
+        }
+        for k in 0..ranked.len() {
+            let t = ranked.as_slice()[k];
+            if !a.in_p.as_slice()[t as usize] { a.order.push(t); }
+        }
+        a.fin = col.filled(a.tt.len(), NONE);
+        for k in 0..a.order.len() {
+            let t = a.order.as_slice()[k];
+            a.fin.as_mut_slice()[t as usize] = k as% u32;
+        }
+        self.s_emit.fin = col.filled(self.tab.len(), NONE);
+        for t in 0..a.memo.len() {
+            let k = a.memo.as_slice()[t];
+            if k != NONE && t < self.s_emit.fin.len() { self.s_emit.fin.as_mut_slice()[t] = a.fin_of(k); }
+        }
+    }
+
+    // The module's type table, its keys in rank order, and the shapes.
+    fn module_types(&mut self, m: &mut model.Module, a: &Asm) {
+        let mut ft = types.Table.new();
+        let mut xs = vec.Vec::<u32>.new();
+        for k in 0..a.order.len() {
+            let t = a.order.as_slice()[k];
+            let tag = a.tt.tag_of(t);
+            let mut ta = a.tt.a_of(t);
+            let mut tb = a.tt.b_of(t);
+            xs.clear();
+            xs.extend_from_slice(a.tt.x(t));
+            if tag == types.TK_REF || tag == types.TK_PTR {
+                tb = a.fin_of(tb);
+            } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_VECTOR || tag == types.TK_RANGE {
+                ta = a.fin_of(ta);
+            }
+            let comps = if tag == types.TK_TUPLE then xs.len() else if tag == types.TK_FN then a.tt.a_of(t) as usize + 1 else 0usize;
+            ft.begin();
+            for q in 0..xs.len() {
+                let w = xs.as_slice()[q];
+                let adt_type = tag == types.TK_ADT && q % 3 == 1 && xs.as_slice()[q - 1] == types.GA_TYPE;
+                ft.push(if q < comps || adt_type then a.fin_of(w) else w);
+            }
+            let _ = ft.push_raw(tag, ta, tb);
+        }
+        ft.height = perm.gather(a.tt.height.as_slice(), a.order.as_slice());
+        let _ = ft.first_equal();
+        m.types = ft;
+        for k in 0..a.order.len() {
+            let s = a.sh_of.as_slice()[a.order.as_slice()[k] as usize];
+            if s == NONE { continue; }
+            m.shape_ty.push(k as% u32);
+            m.shape_kind.push(a.sh_kind.as_slice()[s as usize]);
+            let vs = a.sh_vars.row(s as usize);
+            for v in 0..vs.len() {
+                m.shape_vars.push(m.var_fields.rows() as% u32);
+                let fs = a.var_fields.row(vs[v] as usize);
+                for q in 0..fs.len() {
+                    m.var_fields.push(a.fin_of(fs[q]));
+                }
+                m.var_fields.end_row();
+            }
+            m.shape_vars.end_row();
+        }
+    }
+
+    // Whether job j asks for a value of a closure whose body was not lowered (ks: the indexes
+    // of those lowered, ascending): an internal error, recorded.
+    fn unlowered_closure(&mut self, j: usize, ks: &[u32]) -> bool {
+        let (lo, hi) = lw_job_st.rows_of(self.jobs.rq_lo.as_slice(), j, self.jobs.rq_kind.len());
+        for q in lo..hi {
+            if self.jobs.rq_kind.as_slice()[q] != lw_job_st.R_CLOSURE { continue; }
+            if !search.contains(ks, self.jobs.rq_a.as_slice()[q]) {
+                self.internal(NONE, "a value of a closure whose body was not lowered");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The header of job j, not lowered, as fn `@rank`.
+    fn header_fn(&mut self, x: &lw.In, m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, rank: usize, names: &ragged.Ragged<u8>) {
+        let mut ps = vec.Vec::<u32>.new();
+        let hp = a.hp.row(j);
+        for k in 0..hp.len() {
+            ps.push(a.final_ty(hp[k]));
+        }
+        let ret = a.final_ty(a.hr.as_slice()[j]);
+        let none = vec.Vec::<u32>.new();
+        let mut smap = vec.Vec::<u32>.new();
+        let tok = self.jobs.name_tok.as_slice()[j];
+        let site = self.site_rows(x, m, j, a.path.row(j), names, none.as_slice(), true, tok, &mut smap);
+        let mut sym = vec.Vec::<u8>.new();
+        let (flags, kn) = self.own_flags(x, j, &mut sym);
+        o.fn_inst.push(rank as% u32);
+        o.fn_inst.end_row();
+        fn_row(m, o, a, j, true, ps.as_slice(), ret, sym.as_slice(), flags, kn, site, NONE);
+        self.jobs.m_job.push(j as% u32);
+        self.jobs.m_fo.push(NONE);
+    }
+
+    // Fn row f of job j (its own fn or a closure body) as fn `@rank` / `@rank.k`, its body's
+    // ids rewritten.
+    fn body_fn(&mut self, x: &lw.In, m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, rank: usize, f: usize, names: &ragged.Ragged<u8>, first: &[u32], ks: &[u32], str_map: &[u32], intr_map: &[u32]) {
+        let k = self.jobs.fo_k.as_slice()[f];
+        let own = k == NONE;
+        let mut ps = vec.Vec::<u32>.new();
+        let pl = self.jobs.fo_par_lo.as_slice()[f] as usize;
+        for q in pl..pl + self.jobs.fo_par_n.as_slice()[f] as usize {
+            ps.push(a.final_ty(self.jobs.fo_params.as_slice()[q]));
+        }
+        let ret = a.final_ty(self.jobs.fo_ret.as_slice()[f]);
+        let rf = self.jobs.fo_body.as_slice()[f];
+        // the sites: the instructions' and the user-site constants', then the name's
+        let mut local = vec.Vec::<u32>.new();
+        let sc_lo = self.jobs.fo_sc_lo.as_slice()[f] as usize;
+        let sc_n = self.jobs.fo_sc_n.as_slice()[f] as usize;
+        if rf != NONE {
+            let ff = rf as usize;
+            let blo = m.fn_blk_lo.as_slice()[ff] as usize;
+            for b in blo..blo + m.fn_blk_n.as_slice()[ff] as usize {
+                let il = m.blk_ins_lo.as_slice()[b] as usize;
+                for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
+                    let s = m.ins_site.as_slice()[i];
+                    if s != NONE { local.push(s); }
+                }
+            }
+            let clo = m.fn_const_lo.as_slice()[ff] as usize;
+            for q in sc_lo..sc_lo + sc_n {
+                let c = clo + self.jobs.fo_sites.as_slice()[q] as usize;
+                if c < m.const_kind.len() && m.const_kind.as_slice()[c] == model.C_INT {
+                    let w = m.const_bits.as_slice()[c] as usize;
+                    local.push(m.wide.lo.as_slice()[w] as% u32);
+                }
+            }
+        }
+        let tok = if own then self.jobs.name_tok.as_slice()[j] else self.jobs.fo_tok.as_slice()[f];
+        let mut smap = vec.Vec::<u32>.new();
+        let site = self.site_rows(x, m, j, a.path.row(j), names, local.as_slice(), own, tok, &mut smap);
+        if rf != NONE { self.remap_body(m, a, j, f, smap.as_slice(), first, ks, str_map, intr_map); }
+        let mut sym = vec.Vec::<u8>.new();
+        let mut flags: u8 = 0;
+        let mut kn = NONE;
+        if own {
+            let (fl, kr) = self.own_flags(x, j, &mut sym);
+            flags = fl;
+            kn = kr;
+        }
+        o.fn_inst.push(rank as% u32);
+        if !own { o.fn_inst.push(k); }
+        o.fn_inst.end_row();
+        fn_row(m, o, a, j, own, ps.as_slice(), ret, sym.as_slice(), flags, kn, site, rf);
+        self.jobs.m_job.push(j as% u32);
+        self.jobs.m_fo.push(f as% u32);
+    }
+
+    // The flags of job j's own fn, its symbol into sym, its row of the known items (NONE):
+    // an `extern "C"` import or export, variadic, known (an alt-stack report), not built by the
+    // target.
+    fn own_flags(&mut self, x: &lw.In, j: usize, sym: &mut vec.Vec<u8>) -> (u8, u32) {
+        let mut flags: u8 = 0;
+        if self.jobs.unbuilt.as_slice()[j] { flags = flags | model.F_UNBUILT; }
+        if self.jobs.kind.as_slice()[j] != lw_job_st.J_INST { return (flags, NONE); }
+        let d = self.jobs.decl.as_slice()[j] as usize;
+        let df = x.ds.flags.as_slice()[d];
+        let sf = x.sg.sflags.as_slice()[d];
+        if df & (decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT) != 0 && sf & sigs.SF_ABI_C != 0 {
+            flags = flags | model.F_SYMBOL;
+            sym.extend_from_slice(x.nm.tab.text(x.ds.name.as_slice()[d] as usize));
+        }
+        if sf & sigs.SF_VARIADIC != 0 { flags = flags | model.F_VARIADIC; }
+        let kn = x.kn.row_of(d as% u32);
+        if kn != NONE {
+            flags = flags | model.F_KNOWN;
+            if x.kn.kt.report.as_slice()[kn as usize] { flags = flags | model.F_ALTSTACK; }
+        }
+        return (flags, kn);
+    }
+
+    // The site rows of a fn of job j with path `path`: the job's sites `local` (indexes, with
+    // repeats) and the name token tok (NONE: for an own inst fn, the decl's name offset; else
+    // none), by (file, offset), each once. smap gets the row of each job site; the name's row is
+    // returned (NONE: no name).
+    fn site_rows(&mut self, x: &lw.In, m: &mut model.Module, j: usize, path: &[u8], names: &ragged.Ragged<u8>, local: &[u32], own: bool, tok: u32, smap: &mut vec.Vec<u32>) -> u32 {
+        let (slo, shi) = lw_job_st.rows_of(self.jobs.site_lo.as_slice(), j, self.jobs.sites.len());
+        let ns = shi - slo;
+        *smap = col.filled(ns, NONE);
+        let mut seen_s = col.filled(ns, false);
+        let mut keys = vec.Vec::<u64>.new();
+        let mut ss = vec.Vec::<u32>.new();
+        for k in 0..local.len() {
+            let s = local[k];
+            if (s as usize) >= ns || seen_s.as_slice()[s as usize] { continue; }
+            seen_s.as_mut_slice()[s as usize] = true;
+            keys.push(tok_key(x, self.jobs.sites.as_slice()[slo + s as usize]));
+            ss.push(s);
+        }
+        let mut name_key: u64 = 0;
+        let mut has_name = false;
+        if tok != NONE {
+            name_key = tok_key(x, tok);
+            has_name = true;
+        } else if own && self.jobs.kind.as_slice()[j] == lw_job_st.J_INST {
+            let d = self.jobs.decl.as_slice()[j];
+            if d != NONE {
+                let it = x.ds.item.as_slice()[d as usize];
+                if it != NONE {
+                    let file = x.file[it as usize];
+                    name_key = ((file as u64) << 32) | x.ds.off.as_slice()[d as usize] as u64;
+                    has_name = true;
+                }
+            }
+        }
+        if has_name {
+            let mut there = false;
+            for k in 0..keys.len() {
+                if keys.as_slice()[k] == name_key { there = true; }
+            }
+            if !there {
+                keys.push(name_key);
+                ss.push(NONE);
+            }
+        }
+        let order = sort.sort_perm(keys.as_slice());
+        let mut name_site = NONE;
+        let nfiles = x.set.files();
+        for k in 0..order.len() {
+            let q = order.as_slice()[k] as usize;
+            let s = ss.as_slice()[q];
+            let key = keys.as_slice()[q];
+            let file = (key >> 32) as usize;
+            let off = key as% u32;
+            let row = m.site_line.len() as% u32;
+            let (lo, hi) = self.s_emit.lines(file, nfiles, x.set.file(file));
+            let starts = &self.s_emit.ln.as_slice()[lo..hi];
+            let li = search.upper_bound(starts, off);
+            let line = if li == 0 then 1usize else li;
+            let col = off - starts[line - 1] + 1;
+            m.site_file.push_row(names.row(file));
+            m.site_line.push(line as% u32);
+            m.site_col.push(col);
+            m.site_fn.push_row(path);
+            if s != NONE { smap.as_mut_slice()[s as usize] = row; }
+            if has_name && key == name_key { name_site = row; }
+        }
+        return name_site;
+    }
+
+    // Rewrites the ids of fn row f's body (job j): types to the module's, the user-site
+    // constants and instruction sites to site rows (smap), fns to fn ids, strings and
+    // intrinsic names to the module's rows.
+    fn remap_body(&mut self, m: &mut model.Module, a: &Asm, j: usize, f: usize, smap: &[u32], first: &[u32], ks: &[u32], str_map: &[u32], intr_map: &[u32]) {
+        let ff = self.jobs.fo_body.as_slice()[f] as usize;
+        let clo = m.fn_const_lo.as_slice()[ff] as usize;
+        let sc_lo = self.jobs.fo_sc_lo.as_slice()[f] as usize;
+        for q in sc_lo..sc_lo + self.jobs.fo_sc_n.as_slice()[f] as usize {
+            let c = clo + self.jobs.fo_sites.as_slice()[q] as usize;
+            if c >= m.const_kind.len() || m.const_kind.as_slice()[c] != model.C_INT { continue; }
+            let w = m.const_bits.as_slice()[c] as usize;
+            let old = m.wide.lo.as_slice()[w];
+            let new = if old < smap.len() as u64 then smap[old as usize] else NONE;
+            let row = m.wide.intern(0, new as u64);
+            m.const_bits.as_mut_slice()[c] = row as u64;
+        }
+        let vlo = m.fn_val_lo.as_slice()[ff] as usize;
+        for v in vlo..vlo + m.fn_val_n.as_slice()[ff] as usize {
+            let t = a.final_ty(m.val_ty.as_slice()[v]);
+            m.val_ty.as_mut_slice()[v] = t;
+        }
+        let (ilo, _) = lw_job_st.rows_of(self.jobs.intr_lo.as_slice(), j, self.jobs.intrs.len());
+        let blo = m.fn_blk_lo.as_slice()[ff] as usize;
+        for b in blo..blo + m.fn_blk_n.as_slice()[ff] as usize {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
+                let t = m.ins_ty.as_slice()[i];
+                if t != NONE {
+                    let ft = a.final_ty(t);
+                    m.ins_ty.as_mut_slice()[i] = ft;
+                }
+                if m.ins_op.as_slice()[i] == irt.IR_T_INTR {
+                    let k = m.ins_intr.as_slice()[i];
+                    let r = if k == NONE || ilo + k as usize >= intr_map.len() then NONE else intr_map[ilo + k as usize];
+                    m.ins_intr.as_mut_slice()[i] = r;
+                }
+                let s = m.ins_site.as_slice()[i];
+                if s != NONE {
+                    let r = if (s as usize) < smap.len() then smap[s as usize] else NONE;
+                    m.ins_site.as_mut_slice()[i] = r;
+                }
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                for q in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
+                    self.remap_opnd(m, a, j, q, first, ks, str_map);
+                }
+            }
+            let top = m.blk_topnd.as_slice()[b];
+            if top != NONE { self.remap_opnd(m, a, j, top as usize, first, ks, str_map); }
+            let gl = m.blk_tgt_lo.as_slice()[b] as usize;
+            for g in gl..gl + m.blk_tgt_n.as_slice()[b] as usize {
+                let ol = m.tgt_opnd_lo.as_slice()[g] as usize;
+                for q in ol..ol + m.tgt_opnd_n.as_slice()[g] as usize {
+                    self.remap_opnd(m, a, j, q, first, ks, str_map);
+                }
+            }
+        }
+    }
+
+    // Operand row q of a body of job j with its type, fn, or string rewritten.
+    fn remap_opnd(&mut self, m: &mut model.Module, a: &Asm, j: usize, q: usize, first: &[u32], ks: &[u32], str_map: &[u32]) {
+        let k = m.opnd_kind.as_slice()[q];
+        let id = m.opnd_id.as_slice()[q];
+        let mut new = id;
+        if k == model.O_TYPE {
+            new = a.final_ty(id);
+        } else if k == model.O_STR {
+            let (slo, shi) = lw_job_st.rows_of(self.jobs.str_lo.as_slice(), j, self.jobs.st_lo.len());
+            new = if slo + (id as usize) < shi then str_map[slo + id as usize] else NONE;
+        } else if k == model.O_FUNC {
+            new = NONE;
+            let (rlo, rhi) = lw_job_st.rows_of(self.jobs.rq_lo.as_slice(), j, self.jobs.rq_kind.len());
+            let r = rlo + id as usize;
+            if r < rhi {
+                let rk = self.jobs.rq_kind.as_slice()[r];
+                if rk == lw_job_st.R_CLOSURE {
+                    new = first[j] + 1 + search.lower_bound(ks, self.jobs.rq_a.as_slice()[r]) as% u32;
+                } else {
+                    let jj = self.jobs.rq_job.as_slice()[r];
+                    if jj != NONE && (jj as usize) < first.len() { new = first[jj as usize]; }
+                }
+            }
+        }
+        m.opnd_id.as_mut_slice()[q] = new;
+    }
+
+    // The decl kind of ADT or `UnsafeCell` decl d; sets `S_INTERNAL` otherwise.
+    fn adt_decl_kind(&mut self, x: &lw.In, d: u32) -> u8 {
+        if (d as usize) < x.ds.kind.len() {
+            let dk = x.ds.kind.as_slice()[d as usize];
+            if dk == decls.DK_STRUCT || dk == decls.DK_ENUM || d == x.kn.t_cell { return dk; }
+        }
+        self.internal(NONE, "a type's declaration has no ADT signature");
+        return decls.DK_ERROR;
+    }
+
+    // The decl rows of the decls ds (with repeats), ascending, each once.
+    fn decl_rows(&mut self, x: &lw.In, m: &mut model.Module, ds: &[u32]) {
+        let order = sort.sort_perm(ds);
+        let mut path = vec.Vec::<u8>.new();
+        let mut last = NONE;
+        for k in 0..order.len() {
+            let d = ds[order.as_slice()[k] as usize];
+            if d == last { continue; }
+            last = d;
+            let dk = self.adt_decl_kind(x, d);
+            if !self.going() { return; }
+            path.clear();
+            diag_kinds.decl_path(&mut path, x.ds, x.md, x.nm, d);
+            m.decl_id.push(d);
+            m.decl_kind.push(if dk == decls.DK_ENUM then model.KIND_ENUM else model.KIND_STRUCT);
+            m.decl_path.push_row(path.as_slice());
+        }
+    }
+}
+
+// Appends the fn row (after its `fn_inst` row) of job j to o: its own fn (with the job's
+// generic arguments) or a closure body; rf the raw fn with its body (NONE: none).
+fn fn_row(m: &mut model.Module, o: &mut model.Module, a: &Asm, j: usize, own: bool, ps: &[u32], ret: u32, sym: &[u8], flags: u8, kn: u32, site: u32, rf: u32) {
+    o.fn_path.push_row(a.path.row(j));
+    if own {
+        for q in a.ta_lo.as_slice()[j] as usize..a.ta_lo.as_slice()[j + 1] as usize {
+            let v = a.ta_v.as_slice()[q];
+            if a.ta_k.as_slice()[q] == A_TYPE {
+                o.fn_targ.push(model.GARG_TYPE);
+                o.fn_targ.push(a.fin_of(v as% u32));
+            } else {
+                o.fn_targ.push(model.GARG_CONST);
+                o.fn_targ.push(m.wide.intern(0, v));
+            }
+        }
+    }
+    o.fn_targ.end_row();
+    o.fn_params.push_row(ps);
+    o.fn_ret.push(ret);
+    o.fn_feat.push(a.feat.as_slice()[j]);
+    o.fn_sym.push_row(sym);
+    o.fn_known.push(kn);
+    o.fn_site.push(site);
+    o.fn_claim_lo.push(m.claim_kind.len() as% u32);
+    o.fn_claim_n.push(0);
+    if rf == NONE {
+        o.fn_flags.push(flags);
+        o.fn_blk_lo.push(m.blk_tkind.len() as% u32);
+        o.fn_blk_n.push(0);
+        o.fn_val_lo.push(m.val_ty.len() as% u32);
+        o.fn_val_n.push(0);
+        o.fn_const_lo.push(m.const_kind.len() as% u32);
+        o.fn_const_n.push(0);
+        return;
+    }
+    let ff = rf as usize;
+    o.fn_flags.push(flags | model.F_BODY);
+    o.fn_blk_lo.push(m.fn_blk_lo.as_slice()[ff]);
+    o.fn_blk_n.push(m.fn_blk_n.as_slice()[ff]);
+    o.fn_val_lo.push(m.fn_val_lo.as_slice()[ff]);
+    o.fn_val_n.push(m.fn_val_n.as_slice()[ff]);
+    o.fn_const_lo.push(m.fn_const_lo.as_slice()[ff]);
+    o.fn_const_n.push(m.fn_const_n.as_slice()[ff]);
+}
+
+// The fn columns of o become m's (the raw fns are gone; their segments stay where they are).
+fn take_fns(m: &mut model.Module, o: &mut model.Module) {
+    mem.swap(&mut m.fn_inst, &mut o.fn_inst);
+    mem.swap(&mut m.fn_path, &mut o.fn_path);
+    mem.swap(&mut m.fn_targ, &mut o.fn_targ);
+    mem.swap(&mut m.fn_params, &mut o.fn_params);
+    mem.swap(&mut m.fn_ret, &mut o.fn_ret);
+    mem.swap(&mut m.fn_feat, &mut o.fn_feat);
+    mem.swap(&mut m.fn_sym, &mut o.fn_sym);
+    mem.swap(&mut m.fn_flags, &mut o.fn_flags);
+    mem.swap(&mut m.fn_known, &mut o.fn_known);
+    mem.swap(&mut m.fn_site, &mut o.fn_site);
+    mem.swap(&mut m.fn_blk_lo, &mut o.fn_blk_lo);
+    mem.swap(&mut m.fn_blk_n, &mut o.fn_blk_n);
+    mem.swap(&mut m.fn_val_lo, &mut o.fn_val_lo);
+    mem.swap(&mut m.fn_val_n, &mut o.fn_val_n);
+    mem.swap(&mut m.fn_const_lo, &mut o.fn_const_lo);
+    mem.swap(&mut m.fn_const_n, &mut o.fn_const_n);
+    mem.swap(&mut m.fn_claim_lo, &mut o.fn_claim_lo);
+    mem.swap(&mut m.fn_claim_n, &mut o.fn_claim_n);
+}
+
+// Whether type t is met the first time (always for one outside `seen`).
+fn first_use(seen: &mut [bool], t: u32) -> bool {
+    if (t as usize) >= seen.len() { return true; }
+    if seen[t as usize] { return false; }
+    seen[t as usize] = true;
+    return true;
+}
+
+// The declared type of static (or const) d.
+fn static_ty(x: &lw.In, d: u32) -> u32 {
+    let ty = x.sg.cx.consts.ty.as_slice()[d as usize];
+    return if ty != NONE && ty != types.ERR then ty else x.sg.cx.ty.as_slice()[d as usize];
+}
+
+// The jobs in instance order: the fn jobs by (decl, generic arguments), then the drop glues
+// by type; equal keys keep the job order.
+fn inst_order(a: &Asm, jobs: &lw_job_st.Jobs) -> vec.Vec<u32> {
+    let mut fns = vec.Vec::<u32>.new();
+    let mut glue = vec.Vec::<u32>.new();
+    for j in 0..jobs.len() {
+        if jobs.kind.as_slice()[j] == lw_job_st.J_GLUE { glue.push(j as% u32); } else { fns.push(j as% u32); }
+    }
+    let fo = text.sorted(fns.len(), fn(p: u32, q: u32) -> bool {
+        let x = fns.as_slice()[p as usize] as usize;
+        let y = fns.as_slice()[q as usize] as usize;
+        let dx = jobs.decl.as_slice()[x];
+        let dy = jobs.decl.as_slice()[y];
+        if dx != dy { return dx < dy; }
+        return a.cmp_args(x, y) < 0;
+    });
+    let go = text.sorted(glue.len(), fn(p: u32, q: u32) -> bool {
+        return a.cmp_args(glue.as_slice()[p as usize] as usize, glue.as_slice()[q as usize] as usize) < 0;
+    });
+    let mut out = vec.Vec::<u32>.new();
+    for k in 0..fo.len() {
+        out.push(fns.as_slice()[fo.as_slice()[k] as usize]);
+    }
+    for k in 0..go.len() {
+        out.push(glue.as_slice()[go.as_slice()[k] as usize]);
+    }
+    return out;
+}
+
+// The module's strings: every string of the jobs, sorted by (xxHash32, bytes), each once. Per
+// row of the jobs' string pool its row in the module.
+fn string_table(m: &mut model.Module, jobs: &lw_job_st.Jobs) -> vec.Vec<u32> {
+    let n = jobs.st_lo.len();
+    let mut h = vec.Vec::<u32>.with_capacity(n);
+    for k in 0..n {
+        h.push(xxhash.hash32(jobs.str_of(k), 0));
+    }
+    let order = text.sorted(n, fn(p: u32, q: u32) -> bool {
+        let hp = h.as_slice()[p as usize];
+        let hq = h.as_slice()[q as usize];
+        if hp != hq { return hp < hq; }
+        return text.cmp(jobs.str_of(p as usize), jobs.str_of(q as usize)) < 0;
+    });
+    let mut map = col.filled(n, NONE);
+    for k in 0..order.len() {
+        let s = order.as_slice()[k] as usize;
+        let b = jobs.str_of(s);
+        let r = m.strs.rows();
+        if r == 0 || !m.strs.row(r - 1).eq(b) { m.strs.push_row(b); }
+        map.as_mut_slice()[s] = (m.strs.rows() - 1) as% u32;
+    }
+    return map;
+}
+
+// The module's intrinsic names: those the jobs use, each once, sorted by bytes (the rows of
+// the intrinsic table are). Per row of the jobs' intrinsic pool its row in the module.
+fn intrinsic_rows(m: &mut model.Module, jobs: &lw_job_st.Jobs) -> vec.Vec<u32> {
+    let n = jobs.intrs.len();
+    let order = sort.sort_perm(jobs.intrs.as_slice());
+    let mut map = col.filled(n, NONE);
+    let mut last = NONE;
+    for k in 0..order.len() {
+        let q = order.as_slice()[k] as usize;
+        let r = jobs.intrs.as_slice()[q];
+        if r as usize >= intrinsic_table.INTR_N { continue; }
+        if r != last {
+            let lo = intrinsic_table.INTR_NAME_OFF[r as usize] as usize;
+            let hi = intrinsic_table.INTR_NAME_OFF[r as usize + 1] as usize;
+            m.intr.push_row(&intrinsic_table.INTR_NAME[lo..hi]);
+            last = r;
+        }
+        map.as_mut_slice()[q] = (m.intr.rows() - 1) as% u32;
+    }
+    return map;
+}
+
+// The name of each file in the site table: `<package>/<path in package>` for a built-in
+// package's file, so a binary does not depend on where the library is installed; else its
+// path as diagnostics show it (from the root package's directory).
+fn file_names(x: &lw.In) -> ragged.Ragged<u8> {
+    let fl = x.fl;
+    let n = fl.abs_path.len();
+    let mut root = vec.Vec::<u8>.new();
+    for f in 0..n {
+        let p = fl.file_pkg.as_slice()[f] as usize;
+        if !fl.pkg_root.as_slice()[p] { continue; }
+        let abs = fl.abs_path.get_ref(f).as_bytes();
+        let rel = fl.rel_path.get_ref(f).as_bytes();
+        if abs.len() >= rel.len() && text.ends_with(abs, rel) {
+            let mut e = abs.len() - rel.len();
+            if e > 1 && abs[e - 1] == 47 { e = e - 1; }
+            root.extend_from_slice(&abs[0..e]);
+        }
+        break;
+    }
+    let rs = text.string_of(root.as_slice());
+    let mut out = ragged.Ragged::<u8>.new();
+    for f in 0..n {
+        let p = fl.file_pkg.as_slice()[f] as usize;
+        if fl.pkg_builtin.as_slice()[p] {
+            let pn = fl.pkg_name.get_ref(p).as_bytes();
+            for k in 0..pn.len() {
+                out.push(pn[k]);
+            }
+            out.push(47);
+            let rel = fl.rel_path.get_ref(f).as_bytes();
+            for k in 0..rel.len() {
+                out.push(rel[k]);
+            }
+            out.end_row();
+        } else {
+            let d = paths.display(rs.as_str(), fl.abs_path.get_ref(f).as_str());
+            out.push_row(d.as_bytes());
+        }
+    }
+    return out;
+}
+
+// The place of token tok: its file above, its offset below.
+fn tok_key(x: &lw.In, tok: u32) -> u64 {
+    let ft = x.t.file_tok.as_slice();
+    let f = search.upper_bound(ft, tok) - 1;
+    return ((f as u64) << 32) | x.t.start.as_slice()[tok as usize] as u64;
+}
+
+// The fn `main` of the program: the first fn whose path is that of the root module's `fn
+// main` (NONE: none).
+fn main_fn(x: &lw.In, m: &model.Module) -> u32 {
+    let sym = modules.lookup(&x.nm.tab, mem.str_bytes("main"));
+    if sym == NONE { return NONE; }
+    let mut path = vec.Vec::<u8>.new();
+    for p in 0..x.fl.pkg_root.len() {
+        if !x.fl.pkg_root.as_slice()[p] || p >= x.md.pkg_root_mod.len() { continue; }
+        let md = x.md.pkg_root_mod.as_slice()[p];
+        if md == NONE { continue; }
+        let d = x.ds.module_item(md, sym);
+        if d == NONE || x.ds.kind.as_slice()[d as usize] != decls.DK_FN { return NONE; }
+        diag_kinds.decl_path(&mut path, x.ds, x.md, x.nm, d);
+        break;
+    }
+    if path.len() == 0 { return NONE; }
+    for f in 0..m.fns() {
+        if m.fn_path.row(f).eq(path.as_slice()) { return f as% u32; }
+    }
+    return NONE;
 }

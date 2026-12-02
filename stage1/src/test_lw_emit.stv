@@ -1,0 +1,1059 @@
+// Unit tests of the lowering emitter (`lw_build`, `lw_post`, `lw_fence`, `lw_static`, `lw_asm`):
+// every builder operation and misuse arm, the post pass (unreachable blocks, dead and transitive
+// join params, entry params kept), stream fence placement (straight-line, loops, calls, explicit
+// fences), static images (scalars, floats, chars, structs with padding and zero-sized fields,
+// arrays, repeats, 64-byte chunking, unevaluated statics), and module assembly.
+import bkinds;
+import captures;
+import consteval;
+import decls;
+import dump;
+import dump_lir;
+import kinds;
+import lw;
+import lw_asm;
+import lw_build;
+import lw_fence;
+import lw_job_st;
+import lw_known;
+import lw_post;
+import lw_static;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import tc_rows;
+import tc_traits;
+import test_kit;
+import text;
+import typeck;
+import ir.canon;
+import ir.model;
+import ir.print;
+import ir.types;
+import ir.generated.ir_text_terminals as irt;
+import prims.col;
+import prims.ragged;
+import prims.xxhash;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+const NO: u64 = lw.NO;
+
+struct Prog {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    m: mir.Mir,
+    kn: lw_known.Known,
+    lo: lw.Lower,
+    base: u64,
+}
+
+fn prog(src: &str) -> Prog {
+    let o = test_kit.single(src);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let m = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    return Prog.{ o: o, sg: sg, tc: tc, st: st, cp: cp, m: m, kn: kn, lo: lo, base: base };
+}
+
+fn bare() -> lw.Lower {
+    let o = test_kit.single("fn main() {}\n");
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let tq = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let bk = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    return lo;
+}
+
+// Gives the raw fn f of m a minimal header and type table so `ir.print` prints its body.
+fn finish_header(lo: &lw.Lower, m: &mut model.Module, f: usize, name: &str, params: &[u32], ret: u32) {
+    m.level = model.LEVEL_LOWERED;
+    // copy `lo.tab` keys into `m.types` (tests use scalar and pointer types without rewrites)
+    let mut ft = types.Table.new();
+    for t in 0..lo.tab.len() {
+        let u = t as% u32;
+        ft.begin();
+        let xs = lo.tab.x(u);
+        for k in 0..xs.len() {
+            ft.push(xs[k]);
+        }
+        let _ = ft.push_raw(lo.tab.tag_of(u), lo.tab.a_of(u), lo.tab.b_of(u));
+    }
+    let _ = ft.first_equal();
+    m.types = ft;
+    // fill headers for every fn row of m (tests print the one fn or the last)
+    m.fn_inst = ragged.Ragged::<u32>.new();
+    m.fn_path = ragged.Ragged::<u8>.new();
+    m.fn_targ = ragged.Ragged::<u32>.new();
+    m.fn_params = ragged.Ragged::<u32>.new();
+    m.fn_sym = ragged.Ragged::<u8>.new();
+    for k in 0..m.fns() {
+        m.fn_inst.push(k as% u32);
+        m.fn_inst.end_row();
+        m.fn_path.push_row(if k == f then mem.str_bytes(name) else mem.str_bytes("other"));
+        m.fn_targ.end_row();
+        if k == f { m.fn_params.push_row(params); } else { m.fn_params.end_row(); }
+        m.fn_ret.as_mut_slice()[k] = if k == f then ret else NONE;
+        m.fn_sym.end_row();
+    }
+}
+
+// The printed body of fn `name` from `{\n` through `}\n` (empty when absent).
+fn body_of(txt: &[u8], head: &str) -> vec.Vec<u8> {
+    let h = mem.str_bytes(head);
+    let mut i: usize = 0;
+    while i + h.len() <= txt.len() {
+        if txt[i..i + h.len()].eq(h) {
+            let mut s = i;
+            while s < txt.len() && txt[s] != 10 { s = s + 1; }
+            if s < txt.len() { s = s + 1; }
+            let mut e = s;
+            while e + 1 < txt.len() {
+                if txt[e] == 125 && txt[e + 1] == 10 {
+                    let mut out = vec.Vec::<u8>.new();
+                    out.extend_from_slice(&txt[s..e + 2]);
+                    return out;
+                }
+                e = e + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return vec.Vec::<u8>.new();
+}
+
+fn has_sub(hay: &[u8], needle: &str) -> bool {
+    let n = mem.str_bytes(needle);
+    if n.len() == 0 { return true; }
+    let mut i: usize = 0;
+    while i + n.len() <= hay.len() {
+        if hay[i..i + n.len()].eq(n) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------- lw_build ----------
+
+test fn build_add_matches_stage0() {
+    let mut lo = bare();
+    let ti32 = lo.t_int(true, types.W_32);
+    let ps = [ti32, ti32];
+    lo.b_new(&ps);
+    let a = lw.opnd(model.O_VALUE, 0);
+    let b = lw.opnd(model.O_VALUE, 1);
+    let args = [a, b];
+    let r = lo.inst(irt.IR_T_ADD_DOT_WRAP, NONE, ti32, &args);
+    lo.ret(r);
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "finish succeeds");
+    finish_header(&lo, &mut m, 0, "main.add", &ps, ti32);
+    canon.canon(&mut m);
+    let txt = print.print(&m);
+    let body = body_of(txt.as_slice(), "fn @0 main.add(");
+    let want = "b0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 %1\n  ret %2\n}\n";
+    debug.assert(body.as_slice().eq(mem.str_bytes(want)), "add body matches stage0");
+}
+
+test fn build_pick_and_switch_match_stage0() {
+    // pick: cbr + join block param
+    let mut lo = bare();
+    let tb = lo.t_bool();
+    let ti32 = lo.t_int(true, types.W_32);
+    let ps = [tb, ti32, ti32];
+    lo.b_new(&ps);
+    let b1 = lo.create_block();
+    let b2 = lo.create_block();
+    let jp = lo.add_param(b2, ti32);
+    let none = vec.Vec::<u64>.new();
+    let a1 = [lw.opnd(model.O_VALUE, 1)];
+    lo.cbr(lw.opnd(model.O_VALUE, 0), b1, none.as_slice(), b2, &a1);
+    debug.assert(lo.is_terminated(0) && !lo.is_terminated(b1), "b0 terminated, b1 open");
+    lo.switch_to(b1);
+    debug.assert(lo.current() == b1, "current block is b1");
+    let a2 = [lw.opnd(model.O_VALUE, 2)];
+    lo.br(b2, &a2);
+    lo.switch_to(b2);
+    lo.ret(jp);
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "pick finish succeeds");
+    finish_header(&lo, &mut m, 0, "main.pick", &ps, ti32);
+    canon.canon(&mut m);
+    let txt = print.print(&m);
+    let body = body_of(txt.as_slice(), "fn @0 main.pick(");
+    let want = "b0(%0: t1, %1: t0, %2: t0):\n  cbr %0 b1() b2(%1)\nb1():\n  br b2(%2)\nb2(%3: t0):\n  ret %3\n}\n";
+    debug.assert(body.as_slice().eq(mem.str_bytes(want)), "pick body matches stage0");
+
+    // sw: switch with negative case -1, case 2, default
+    let mut lo2 = bare();
+    let ti = lo2.t_int(true, types.W_32);
+    let ps2 = [ti];
+    lo2.b_new(&ps2);
+    let c1 = lo2.create_block();
+    let c2 = lo2.create_block();
+    let cd = lo2.create_block();
+    lo2.case_add(0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, c1);
+    lo2.case_add(0, 2, c2);
+    lo2.switch(lw.opnd(model.O_VALUE, 0), cd);
+    lo2.switch_to(c1);
+    let k10 = lo2.konst_int(0, 10);
+    lo2.ret(k10);
+    lo2.switch_to(c2);
+    let k20 = lo2.konst_int(0, 20);
+    lo2.ret(k20);
+    lo2.switch_to(cd);
+    let k30 = lo2.konst_int(0, 30);
+    lo2.ret(k30);
+    let mut m2 = model.Module.new();
+    debug.assert(lo2.finish(&mut m2), "switch finish succeeds");
+    finish_header(&lo2, &mut m2, 0, "main.sw", &ps2, ti);
+    canon.canon(&mut m2);
+    let txt2 = print.print(&m2);
+    let body2 = body_of(txt2.as_slice(), "fn @0 main.sw(");
+    let want2 = "b0(%0: t0):\n  switch %0 -1:b1() 2:b2() _:b3()\nb1():\n  ret 10\nb2():\n  ret 20\nb3():\n  ret 30\n}\n";
+    debug.assert(body2.as_slice().eq(mem.str_bytes(want2)), "switch body matches stage0");
+}
+
+test fn build_slots_entry_stores_ops_floats_sites() {
+    let mut lo = bare();
+    let ti32 = lo.t_int(true, types.W_32);
+    let tf32 = lo.tab.key(types.TK_FLOAT, 1, 0);
+    let tf64 = lo.tab.key(types.TK_FLOAT, 2, 0);
+    let p_i32 = lo.t_ref(true, ti32);
+    let p_f32 = lo.t_ref(true, tf32);
+    let p_f64 = lo.t_ref(true, tf64);
+    let ps = [ti32];
+    lo.b_new(&ps);
+    let b1 = lo.create_block();
+    // emit a regular inst in b0 BEFORE slots and entry stores
+    let k1 = lo.konst_int(0, 1);
+    lo.push_op(lw.opnd(model.O_VALUE, 0), ti32);
+    lo.push_op(k1, ti32);
+    lo.set_site(0);
+    let sum = lo.inst_ops(irt.IR_T_KW_ADD, NONE, ti32, 2);
+    lo.set_site(NONE);
+    let none = vec.Vec::<u64>.new();
+    lo.br(b1, none.as_slice());
+    // now b0 is terminated and cur is b1; slots and entry stores still go to front of b0
+    lo.switch_to(b1);
+    let s_end = lo.slot_at(p_i32, 100);
+    let s_first = lo.slot_at(p_f32, 0);
+    let s_mid = lo.slot_at(p_f64, 1);
+    debug.assert(lo.slot_count() == 3, "three slots counted");
+    let kf32 = lo.konst_f(model.C_F32, 0x3fc0_0000);
+    let kf64 = lo.konst_f(model.C_F64, 0x400a_0000_0000_0000);
+    lo.entry_store(s_first, kf32);
+    lo.entry_store(s_mid, kf64);
+    let st_args = [s_end, sum];
+    let _ = lo.inst(irt.IR_T_KW_STORE, NONE, NONE, &st_args);
+    let ld_args = [s_end];
+    let res = lo.inst(irt.IR_T_KW_LOAD, NONE, ti32, &ld_args);
+    lo.ret(res);
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "slots and entry_store finish succeeds");
+    // verify b0 order: slot s_first (p_f32), slot s_mid (p_f64), slot s_end (p_i32),
+    // entry_store s_first, entry_store s_mid, add (with site 0)
+    let il0 = m.blk_ins_lo.as_slice()[0] as usize;
+    debug.assert(m.blk_ins_n.as_slice()[0] == 6, "b0 has 3 slots + 2 entry stores + 1 add");
+    debug.assert(m.ins_op.as_slice()[il0] == irt.IR_T_KW_SLOT && m.ins_ty.as_slice()[il0] == p_f32, "slot 0 inserted at front");
+    debug.assert(m.ins_op.as_slice()[il0 + 1] == irt.IR_T_KW_SLOT && m.ins_ty.as_slice()[il0 + 1] == p_f64, "slot 1 inserted in middle");
+    debug.assert(m.ins_op.as_slice()[il0 + 2] == irt.IR_T_KW_SLOT && m.ins_ty.as_slice()[il0 + 2] == p_i32, "slot 2 at end of slots");
+    debug.assert(m.ins_op.as_slice()[il0 + 3] == irt.IR_T_KW_STORE, "entry store 0 after slots");
+    debug.assert(m.ins_op.as_slice()[il0 + 4] == irt.IR_T_KW_STORE, "entry store 1 second");
+    debug.assert(m.ins_op.as_slice()[il0 + 5] == irt.IR_T_KW_ADD && m.ins_site.as_slice()[il0 + 5] == 0, "regular inst after entry stores, keeps site");
+    // verify float constants preserved
+    let clo = m.fn_const_lo.as_slice()[0] as usize;
+    debug.assert(m.const_kind.as_slice()[clo + 1] == model.C_F32 && m.const_bits.as_slice()[clo + 1] == 0x3fc0_0000, "f32 const");
+    debug.assert(m.const_kind.as_slice()[clo + 2] == model.C_F64 && m.const_bits.as_slice()[clo + 2] == 0x400a_0000_0000_0000, "f64 const");
+}
+
+test fn build_seal_unreached_and_misuse_arms() {
+    // 1. unreached open block is sealed with unreachable
+    let mut lo = bare();
+    let none = vec.Vec::<u32>.new();
+    lo.b_new(none.as_slice());
+    let dead = lo.create_block();
+    lo.ret(NO);
+    debug.assert(!lo.is_terminated(dead), "dead block starts open");
+    lo.seal_unreached();
+    debug.assert(lo.is_terminated(dead), "unreached block sealed");
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "finish succeeds after sealing unreached");
+    debug.assert(m.blk_tkind.as_slice()[1] == model.TM_UNREACHABLE, "sealed as unreachable");
+
+    // 2. reachable open block stays open after seal_unreached and fails finish
+    let mut lo2 = bare();
+    lo2.b_new(none.as_slice());
+    let live = lo2.create_block();
+    let no_args = vec.Vec::<u64>.new();
+    lo2.br(live, no_args.as_slice());
+    lo2.seal_unreached();
+    debug.assert(!lo2.is_terminated(live), "reachable open block stays open");
+    let mut m2 = model.Module.new();
+    debug.assert(!lo2.finish(&mut m2) && lo2.state == lw.S_INTERNAL, "reachable open block fails finish");
+
+    // 3. finish before b_new (nb == 0)
+    let mut lo3 = bare();
+    let mut m3 = model.Module.new();
+    debug.assert(!lo3.finish(&mut m3) && lo3.state == lw.S_INTERNAL, "empty builder fails finish");
+
+    // 4. emitting into terminated block
+    let mut lo4 = bare();
+    let ti = lo4.t_int(true, types.W_32);
+    lo4.b_new(none.as_slice());
+    lo4.ret(NO);
+    let _ = lo4.inst(irt.IR_T_KW_ADD, NONE, ti, no_args.as_slice());
+    let mut m4 = model.Module.new();
+    debug.assert(!lo4.finish(&mut m4) && lo4.state == lw.S_INTERNAL, "inst into terminated block fails");
+
+    // 5. second terminator into terminated block
+    let mut lo5 = bare();
+    lo5.b_new(none.as_slice());
+    lo5.unreachable();
+    lo5.ret(NO);
+    let mut m5 = model.Module.new();
+    debug.assert(!lo5.finish(&mut m5) && lo5.state == lw.S_INTERNAL, "second terminator fails");
+
+    // 6. unknown block in add_param, switch_to, and br target
+    let mut lo6 = bare();
+    let ti6 = lo6.t_int(true, types.W_32);
+    lo6.b_new(none.as_slice());
+    let _ = lo6.add_param(99, ti6);
+    lo6.ret(NO);
+    let mut m6 = model.Module.new();
+    debug.assert(!lo6.finish(&mut m6) && lo6.state == lw.S_INTERNAL, "add_param on unknown block fails");
+
+    let mut lo7 = bare();
+    lo7.b_new(none.as_slice());
+    lo7.switch_to(42);
+    debug.assert(lo7.current() == NONE, "bad switch_to clears current");
+    lo7.ret(NO);
+    let mut m7 = model.Module.new();
+    debug.assert(!lo7.finish(&mut m7) && lo7.state == lw.S_INTERNAL, "switch_to unknown block fails");
+
+    let mut lo8 = bare();
+    lo8.b_new(none.as_slice());
+    lo8.br(77, no_args.as_slice());
+    let mut m8 = model.Module.new();
+    debug.assert(!lo8.finish(&mut m8) && lo8.state == lw.S_INTERNAL, "br to unknown block fails");
+}
+
+test fn build_misuse_no_block_cbr_switch_and_early_slots() {
+    let none = vec.Vec::<u32>.new();
+    let no_args = vec.Vec::<u64>.new();
+
+    // inst and ret with cur == NONE
+    let mut lo = bare();
+    let ti = lo.t_int(true, types.W_32);
+    lo.b_new(none.as_slice());
+    lo.f.b.cur = NONE;
+    let _ = lo.inst(irt.IR_T_KW_ADD, NONE, ti, no_args.as_slice());
+    let mut m = model.Module.new();
+    debug.assert(!lo.finish(&mut m) && lo.state == lw.S_INTERNAL && has_sub(lo.err_msg.as_slice(), "no current block"), "inst without current block fails");
+
+    let mut lo_r = bare();
+    lo_r.b_new(none.as_slice());
+    lo_r.f.b.cur = NONE;
+    lo_r.ret(NO);
+    let mut m_r = model.Module.new();
+    debug.assert(!lo_r.finish(&mut m_r) && lo_r.state == lw.S_INTERNAL && has_sub(lo_r.err_msg.as_slice(), "no current block"), "ret without current block fails");
+
+    // cbr unknown then / else targets
+    let mut lo_c1 = bare();
+    lo_c1.b_new(none.as_slice());
+    let b1 = lo_c1.create_block();
+    lo_c1.cbr(lw.opnd(model.O_CONST, 0), 99, no_args.as_slice(), b1, no_args.as_slice());
+    lo_c1.switch_to(b1);
+    lo_c1.ret(NO);
+    let mut m_c1 = model.Module.new();
+    debug.assert(!lo_c1.finish(&mut m_c1) && lo_c1.state == lw.S_INTERNAL && has_sub(lo_c1.err_msg.as_slice(), "did not make"), "cbr unknown then block");
+
+    let mut lo_c2 = bare();
+    lo_c2.b_new(none.as_slice());
+    let b2 = lo_c2.create_block();
+    lo_c2.cbr(lw.opnd(model.O_CONST, 0), b2, no_args.as_slice(), 99, no_args.as_slice());
+    lo_c2.switch_to(b2);
+    lo_c2.ret(NO);
+    let mut m_c2 = model.Module.new();
+    debug.assert(!lo_c2.finish(&mut m_c2) && lo_c2.state == lw.S_INTERNAL && has_sub(lo_c2.err_msg.as_slice(), "did not make"), "cbr unknown else block");
+
+    // switch with unknown case or unknown default clears pending switch buffers
+    let mut lo_s = bare();
+    lo_s.b_new(none.as_slice());
+    let cd = lo_s.create_block();
+    lo_s.case_add(0, 1, 88);
+    lo_s.switch(NO, cd);
+    debug.assert(lo_s.f.b.sw_blk.len() == 0 && lo_s.f.b.sw_hi.len() == 0 && lo_s.f.b.sw_lo.len() == 0, "switch unknown case clears sw buffers");
+    lo_s.switch_to(cd);
+    lo_s.ret(NO);
+    let mut m_s = model.Module.new();
+    debug.assert(!lo_s.finish(&mut m_s) && lo_s.state == lw.S_INTERNAL, "switch unknown case fails finish");
+
+    let mut lo_sd = bare();
+    lo_sd.b_new(none.as_slice());
+    let c1 = lo_sd.create_block();
+    lo_sd.case_add(0, 1, c1);
+    lo_sd.switch(NO, 99);
+    debug.assert(lo_sd.f.b.sw_blk.len() == 0, "switch unknown default clears sw buffers");
+    lo_sd.switch_to(c1);
+    lo_sd.ret(NO);
+    let mut m_sd = model.Module.new();
+    debug.assert(!lo_sd.finish(&mut m_sd) && lo_sd.state == lw.S_INTERNAL, "switch unknown default fails finish");
+
+    // slot_at and entry_store before b_new do not panic
+    let mut lo_e = bare();
+    let tb_e = lo_e.t_bool();
+    let pt = lo_e.t_ref(true, tb_e);
+    let sv = lo_e.slot_at(pt, 0);
+    lo_e.entry_store(sv, NO);
+    debug.assert(lo_e.slot_count() == 0, "slot_at before b_new leaves slot_count 0");
+    let mut m_e = model.Module.new();
+    debug.assert(!lo_e.finish(&mut m_e) && lo_e.state == lw.S_INTERNAL, "finish fails without entry block");
+}
+
+// ---------- lw_post ----------
+
+test fn post_deletes_unreachable_and_dead_join_params() {
+    let mut lo = bare();
+    let tb = lo.t_bool();
+    let ti = lo.t_int(true, types.W_32);
+    // b0 has an unused param (%1) that must ALWAYS be kept
+    let ps = [tb, ti, ti];
+    lo.b_new(&ps);
+    let b_dead = lo.create_block();
+    let b_then = lo.create_block();
+    let b_join = lo.create_block();
+    let jp_dead = lo.add_param(b_join, ti);
+    let jp_live = lo.add_param(b_join, ti);
+    let _ = jp_dead;
+    let k7 = lo.konst_int(0, 7);
+    let k8 = lo.konst_int(0, 8);
+    let k9 = lo.konst_int(0, 9);
+    let no_args = vec.Vec::<u64>.new();
+    let eargs = [k7, lw.opnd(model.O_VALUE, 2)];
+    lo.cbr(lw.opnd(model.O_VALUE, 0), b_then, no_args.as_slice(), b_join, &eargs);
+    // unreachable block b_dead uses k9
+    lo.switch_to(b_dead);
+    lo.ret(k9);
+    // b_then passes (k8, k8) to b_join
+    lo.switch_to(b_then);
+    let targs = [k8, k8];
+    lo.br(b_join, &targs);
+    // b_join returns only jp_live (jp_dead is unused)
+    lo.switch_to(b_join);
+    lo.ret(jp_live);
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "finish succeeds");
+    lo.finalize(&mut m, 0);
+    debug.assert(lo.going(), "finalize succeeds");
+    // b_dead deleted -> 3 blocks (b0, b1=b_then, b2=b_join), b0 keeps all 3 params, b2 keeps 1 param
+    debug.assert(m.fn_blk_n.as_slice()[0] == 3, "unreachable block deleted");
+    debug.assert(m.blk_param_n.as_slice()[0] == 3, "b0 unused param kept");
+    debug.assert(m.blk_param_n.as_slice()[2] == 1, "dead join param removed");
+    // constants pool kept intact before assembly
+    debug.assert(m.fn_const_n.as_slice()[0] == 3, "constant pool entries preserved for site_consts");
+    finish_header(&lo, &mut m, 0, "main.pruned", &ps, ti);
+    canon.canon(&mut m);
+    let txt = print.print(&m);
+    let body = body_of(txt.as_slice(), "fn @0 main.pruned(");
+    let want = "b0(%0: t1, %1: t0, %2: t0):\n  cbr %0 b1() b2(%2)\nb1():\n  br b2(8)\nb2(%3: t0):\n  ret %3\n}\n";
+    debug.assert(body.as_slice().eq(mem.str_bytes(want)), "pruned body matches stage0");
+}
+
+test fn post_transitive_and_loop_param_liveness() {
+    let mut lo = bare();
+    let tb = lo.t_bool();
+    let ti = lo.t_int(true, types.W_32);
+    let ps = [tb, ti];
+    lo.b_new(&ps);
+    let b1 = lo.create_block();
+    let b2 = lo.create_block();
+    // b1 has (%live, %self_dead): %live flows to b2 and back-edge; %self_dead only flows to itself
+    let p_live = lo.add_param(b1, ti);
+    let p_dead = lo.add_param(b1, ti);
+    let q_live = lo.add_param(b2, ti);
+    let k0 = lo.konst_int(0, 0);
+    let init = [lw.opnd(model.O_VALUE, 1), k0];
+    lo.br(b1, &init);
+    lo.switch_to(b1);
+    let k1 = lo.konst_int(0, 1);
+    let add_a = [p_live, k1];
+    let next = lo.inst(irt.IR_T_ADD_DOT_WRAP, NONE, ti, &add_a);
+    let back = [next, p_dead];
+    let exit = [p_live];
+    lo.cbr(lw.opnd(model.O_VALUE, 0), b1, &back, b2, &exit);
+    lo.switch_to(b2);
+    lo.ret(q_live);
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "finish succeeds");
+    lo.finalize(&mut m, 0);
+    debug.assert(lo.going(), "finalize succeeds");
+    debug.assert(m.blk_param_n.as_slice()[1] == 1, "self-only loop param dropped, live param kept");
+    debug.assert(m.blk_param_n.as_slice()[2] == 1, "exit param kept");
+    finish_header(&lo, &mut m, 0, "main.lp", &ps, ti);
+    canon.canon(&mut m);
+    let txt = print.print(&m);
+    let body = body_of(txt.as_slice(), "fn @0 main.lp(");
+    let want = "b0(%0: t1, %1: t0):\n  br b1(%1)\nb1(%2: t0):\n  %3 = add.wrap t0 %2 1\n  cbr %0 b1(%3) b2(%2)\nb2(%4: t0):\n  ret %4\n}\n";
+    debug.assert(body.as_slice().eq(mem.str_bytes(want)), "loop transitive liveness matches");
+}
+
+test fn post_and_fence_reject_non_last_body() {
+    let mut lo = bare();
+    let none = vec.Vec::<u32>.new();
+    let mut m = model.Module.new();
+    lo.b_new(none.as_slice());
+    lo.ret(NO);
+    debug.assert(lo.finish(&mut m), "first body");
+    lo.b_new(none.as_slice());
+    lo.ret(NO);
+    debug.assert(lo.finish(&mut m), "second body");
+    // fn 0 is no longer the last segment
+    lo.finalize(&mut m, 0);
+    debug.assert(lo.state == lw.S_INTERNAL, "finalize rejects non-last fn");
+    let mut lo2 = bare();
+    lo2.place_fences(&mut m, 0);
+    debug.assert(lo2.state == lw.S_INTERNAL, "place_fences rejects non-last fn");
+}
+
+test fn post_keeps_cbr_cond_param_and_drops_cycles() {
+    let mut lo = bare();
+    let ti = lo.t_int(true, types.W_32);
+    let tb = lo.t_bool();
+    let ps = [tb];
+    let no_args = vec.Vec::<u64>.new();
+    lo.b_new(&ps);
+    let b_c1 = lo.create_block();
+    let b_c2 = lo.create_block();
+    let b_l1 = lo.create_block();
+    let b_l2 = lo.create_block();
+    let b_exit = lo.create_block();
+    let b_cond = lo.create_block();
+    let p_c1 = lo.add_param(b_c1, ti);
+    let p_c2 = lo.add_param(b_c2, ti);
+    let p_l1 = lo.add_param(b_l1, ti);
+    let p_l2 = lo.add_param(b_l2, ti);
+    let p_cnd = lo.add_param(b_cond, tb);
+    let k0 = lo.konst_int(0, 0);
+    let l1_init = [k0];
+    lo.br(b_l1, &l1_init);
+    lo.switch_to(b_c1);
+    let pc1 = [p_c1];
+    lo.br(b_c2, &pc1);
+    lo.switch_to(b_c2);
+    let pc2 = [p_c2];
+    lo.br(b_c1, &pc2);
+    lo.switch_to(b_l1);
+    let pl1 = [p_l1];
+    lo.br(b_l2, &pl1);
+    lo.switch_to(b_l2);
+    let pl2 = [p_l2];
+    let b_cnd_args = [lw.opnd(model.O_VALUE, 0)];
+    lo.cbr(lw.opnd(model.O_VALUE, 0), b_l1, &pl2, b_cond, &b_cnd_args);
+    lo.switch_to(b_cond);
+    lo.cbr(p_cnd, b_exit, no_args.as_slice(), b_exit, no_args.as_slice());
+    lo.switch_to(b_exit);
+    lo.ret(NO);
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "finish");
+    lo.finalize(&mut m, 0);
+    debug.assert(lo.going() && m.fn_blk_n.as_slice()[0] == 5, "unreachable cycle deleted");
+    debug.assert(m.blk_param_n.as_slice()[1] == 0 && m.blk_param_n.as_slice()[2] == 0, "cyclic dead join params removed");
+    debug.assert(m.blk_param_n.as_slice()[4] == 1, "join param used only as cbr condition kept");
+    let top4 = m.blk_topnd.as_slice()[4] as usize;
+    debug.assert(m.opnd_kind.as_slice()[top4] == model.O_VALUE && m.opnd_id.as_slice()[top4] == m.blk_val_lo.as_slice()[4], "kept cbr condition param renumbered");
+
+    // empty body: 0 params, 0 insts, 0 consts
+    let mut lo2 = bare();
+    let no_ps = vec.Vec::<u32>.new();
+    lo2.b_new(no_ps.as_slice());
+    lo2.ret(NO);
+    let mut m2 = model.Module.new();
+    debug.assert(lo2.finish(&mut m2), "empty finish");
+    lo2.finalize(&mut m2, 0);
+    debug.assert(lo2.going() && m2.fn_blk_n.as_slice()[0] == 1 && m2.blk_ins_n.as_slice()[0] == 0, "empty body finalize ok");
+}
+
+// ---------- lw_fence ----------
+
+test fn fence_matches_stage0_store_stream_golden() {
+    // 1. explicit: store_stream + explicit fence_stream -> no duplicate fence
+    let mut lo = bare();
+    let tu64 = lo.t_int(false, types.W_64);
+    let pu64 = lo.t_ptr(true, tu64);
+    let ps = [pu64, tu64];
+    lo.b_new(&ps);
+    let sa = [lw.opnd(model.O_VALUE, 0), lw.opnd(model.O_VALUE, 1)];
+    let _ = lo.inst(irt.IR_T_MEM_DOT_STORE_STREAM, NONE, NONE, &sa);
+    let no_args = vec.Vec::<u64>.new();
+    let _ = lo.inst(irt.IR_T_MEM_DOT_FENCE_STREAM, NONE, NONE, no_args.as_slice());
+    lo.ret(NO);
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "explicit finish");
+    lo.finalize(&mut m, 0);
+    lo.place_fences(&mut m, 0);
+    finish_header(&lo, &mut m, 0, "main.explicit", &ps, NONE);
+    canon.canon(&mut m);
+    let txt = print.print(&m);
+    let body = body_of(txt.as_slice(), "fn @0 main.explicit(");
+    let want = "b0(%0: t1, %1: t0):\n  mem.store_stream () %0 %1\n  mem.fence_stream ()\n  ret\n}\n";
+    debug.assert(body.as_slice().eq(mem.str_bytes(want)), "explicit fence not duplicated");
+
+    // 2. two streaming stores -> one fence right before ret
+    let mut lo2 = bare();
+    let tu2 = lo2.t_int(false, types.W_64);
+    let pu2 = lo2.t_ptr(true, tu2);
+    let ps2 = [pu2, tu2];
+    lo2.b_new(&ps2);
+    let sa2 = [lw.opnd(model.O_VALUE, 0), lw.opnd(model.O_VALUE, 1)];
+    let _ = lo2.inst(irt.IR_T_MEM_DOT_STORE_STREAM, NONE, NONE, &sa2);
+    let _ = lo2.inst(irt.IR_T_MEM_DOT_STORE_STREAM, NONE, NONE, &sa2);
+    lo2.ret(NO);
+    let mut m2 = model.Module.new();
+    debug.assert(lo2.finish(&mut m2), "two finish");
+    lo2.place_fences(&mut m2, 0);
+    finish_header(&lo2, &mut m2, 0, "main.two", &ps2, NONE);
+    canon.canon(&mut m2);
+    let txt2 = print.print(&m2);
+    let body2 = body_of(txt2.as_slice(), "fn @0 main.two(");
+    let want2 = "b0(%0: t1, %1: t0):\n  mem.store_stream () %0 %1\n  mem.store_stream () %0 %1\n  mem.fence_stream ()\n  ret\n}\n";
+    debug.assert(body2.as_slice().eq(mem.str_bytes(want2)), "two stores get one fence");
+
+    // 3. streaming loop with exit block, call branch, and early return (mirrors stage0's main.fill)
+    let mut lo3 = bare();
+    let tb3 = lo3.t_bool();
+    let tu3 = lo3.t_int(false, types.W_64);
+    let pu3 = lo3.t_ptr(true, tu3);
+    let ps3 = [pu3, tu3, tb3];
+    lo3.b_new(&ps3);
+    let b1 = lo3.create_block();
+    let b2 = lo3.create_block();
+    let b3 = lo3.create_block();
+    let b4 = lo3.create_block();
+    let b5 = lo3.create_block();
+    let b6 = lo3.create_block();
+    let b7 = lo3.create_block();
+    lo3.br(b1, no_args.as_slice());
+    lo3.switch_to(b1);
+    lo3.cbr(lw.opnd(model.O_VALUE, 2), b2, no_args.as_slice(), b3, no_args.as_slice());
+    lo3.switch_to(b2);
+    let sa3 = [lw.opnd(model.O_VALUE, 0), lw.opnd(model.O_VALUE, 1)];
+    let _ = lo3.inst(irt.IR_T_VEC_DOT_STORE_STREAM, NONE, NONE, &sa3);
+    lo3.cbr(lw.opnd(model.O_VALUE, 2), b4, no_args.as_slice(), b5, no_args.as_slice());
+    lo3.switch_to(b3);
+    lo3.ret(NO);
+    lo3.switch_to(b4);
+    let ca = [lw.opnd(model.O_FUNC, 0)];
+    let _ = lo3.inst(irt.IR_T_KW_CALL, NONE, NONE, &ca);
+    lo3.br(b5, no_args.as_slice());
+    lo3.switch_to(b5);
+    lo3.cbr(lw.opnd(model.O_VALUE, 2), b6, no_args.as_slice(), b7, no_args.as_slice());
+    lo3.switch_to(b6);
+    lo3.ret(NO);
+    lo3.switch_to(b7);
+    lo3.br(b1, no_args.as_slice());
+    let mut m3 = model.Module.new();
+    debug.assert(lo3.finish(&mut m3), "loop finish");
+    lo3.place_fences(&mut m3, 0);
+    // b2 (loop body) and b7 (back-edge) get NO fence; b3 (exit), b4 (before call), b6 (early ret) get 1 each
+    debug.assert(m3.blk_ins_n.as_slice()[2] == 1, "no fence inside streaming loop body b2");
+    debug.assert(m3.blk_ins_n.as_slice()[3] == 1 && m3.ins_op.as_slice()[m3.blk_ins_lo.as_slice()[3] as usize] == irt.IR_T_MEM_DOT_FENCE_STREAM, "fence at loop exit b3");
+    debug.assert(m3.blk_ins_n.as_slice()[4] == 2 && m3.ins_op.as_slice()[m3.blk_ins_lo.as_slice()[4] as usize] == irt.IR_T_MEM_DOT_FENCE_STREAM, "fence before call in b4");
+    debug.assert(m3.blk_ins_n.as_slice()[6] == 1 && m3.ins_op.as_slice()[m3.blk_ins_lo.as_slice()[6] as usize] == irt.IR_T_MEM_DOT_FENCE_STREAM, "fence at early return b6");
+    debug.assert(m3.blk_ins_n.as_slice()[7] == 0, "no fence on back-edge b7");
+}
+
+test fn fence_observes_call_ind_and_intrinsic_and_skips_plain() {
+    // plain body without stream store: 0 fences
+    let mut lo = bare();
+    let none = vec.Vec::<u32>.new();
+    lo.b_new(none.as_slice());
+    lo.ret(NO);
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "plain finish");
+    lo.place_fences(&mut m, 0);
+    debug.assert(m.blk_ins_n.as_slice()[0] == 0, "no fence when no streaming store");
+
+    // store_stream followed by call.ind and store_stream followed by intrinsic
+    let mut lo2 = bare();
+    let tu = lo2.t_int(false, types.W_64);
+    let pu = lo2.t_ptr(true, tu);
+    let ps = [pu, tu];
+    lo2.b_new(&ps);
+    let sa = [lw.opnd(model.O_VALUE, 0), lw.opnd(model.O_VALUE, 1)];
+    let _ = lo2.inst(irt.IR_T_MEM_DOT_STORE_STREAM, NONE, NONE, &sa);
+    let ci = [lw.opnd(model.O_VALUE, 0)];
+    let _ = lo2.inst(irt.IR_T_CALL_DOT_IND, NONE, NONE, &ci);
+    let _ = lo2.inst(irt.IR_T_MEM_DOT_STORE_STREAM, NONE, NONE, &sa);
+    let no_args = vec.Vec::<u64>.new();
+    let _ = lo2.inst(irt.IR_T_INTR, 0, NONE, no_args.as_slice());
+    lo2.ret(NO);
+    let mut m2 = model.Module.new();
+    debug.assert(lo2.finish(&mut m2), "observers finish");
+    lo2.place_fences(&mut m2, 0);
+    // expected: store_stream, fence, call.ind, store_stream, fence, intrinsic
+    debug.assert(m2.blk_ins_n.as_slice()[0] == 6, "two fences placed before call.ind and intrinsic");
+    debug.assert(m2.ins_op.as_slice()[1] == irt.IR_T_MEM_DOT_FENCE_STREAM, "fence before call.ind");
+    debug.assert(m2.ins_op.as_slice()[4] == irt.IR_T_MEM_DOT_FENCE_STREAM, "fence before intrinsic");
+}
+
+test fn fence_nested_loops_and_backedge_store() {
+    let mut lo = bare();
+    let tb = lo.t_bool();
+    let tu = lo.t_int(false, types.W_64);
+    let pu = lo.t_ptr(true, tu);
+    let ps = [pu, tu, tb];
+    let no_args = vec.Vec::<u64>.new();
+    lo.b_new(&ps);
+    let b1 = lo.create_block();
+    let b2 = lo.create_block();
+    let b3 = lo.create_block();
+    let b4 = lo.create_block();
+    let b5 = lo.create_block();
+    lo.br(b1, no_args.as_slice());
+    lo.switch_to(b1);
+    lo.cbr(lw.opnd(model.O_VALUE, 2), b2, no_args.as_slice(), b5, no_args.as_slice());
+    lo.switch_to(b2);
+    lo.cbr(lw.opnd(model.O_VALUE, 2), b3, no_args.as_slice(), b4, no_args.as_slice());
+    lo.switch_to(b3);
+    let sa = [lw.opnd(model.O_VALUE, 0), lw.opnd(model.O_VALUE, 1)];
+    let _ = lo.inst(irt.IR_T_MEM_DOT_STORE_STREAM, NONE, NONE, &sa);
+    lo.br(b2, no_args.as_slice());
+    lo.switch_to(b4);
+    lo.br(b1, no_args.as_slice());
+    lo.switch_to(b5);
+    lo.ret(NO);
+    let mut m = model.Module.new();
+    debug.assert(lo.finish(&mut m), "nested loop finish");
+    lo.finalize(&mut m, 0);
+    lo.place_fences(&mut m, 0);
+    debug.assert(lo.going(), "place_fences ok");
+    debug.assert(m.blk_ins_n.as_slice()[3] == 1, "no fence in inner store block");
+    debug.assert(m.blk_ins_n.as_slice()[4] == 0, "no fence on inner exit when outer loop may store");
+    debug.assert(m.blk_ins_n.as_slice()[5] == 1 && m.ins_op.as_slice()[m.blk_ins_lo.as_slice()[5] as usize] == irt.IR_T_MEM_DOT_FENCE_STREAM, "fence at outer exit");
+
+    // back-edge store block: b0 stores, c1 cbr -> c2 (ret) or c3 (store_stream -> c1)
+    let mut lo2 = bare();
+    lo2.b_new(&ps);
+    let c1 = lo2.create_block();
+    let c2 = lo2.create_block();
+    let c3 = lo2.create_block();
+    let sa2 = [lw.opnd(model.O_VALUE, 0), lw.opnd(model.O_VALUE, 1)];
+    let _ = lo2.inst(irt.IR_T_MEM_DOT_STORE_STREAM, NONE, NONE, &sa2);
+    lo2.br(c1, no_args.as_slice());
+    lo2.switch_to(c1);
+    lo2.cbr(lw.opnd(model.O_VALUE, 2), c2, no_args.as_slice(), c3, no_args.as_slice());
+    lo2.switch_to(c2);
+    lo2.ret(NO);
+    lo2.switch_to(c3);
+    let _ = lo2.inst(irt.IR_T_MEM_DOT_STORE_STREAM, NONE, NONE, &sa2);
+    lo2.br(c1, no_args.as_slice());
+    let mut m2 = model.Module.new();
+    debug.assert(lo2.finish(&mut m2), "backedge finish");
+    lo2.place_fences(&mut m2, 0);
+    debug.assert(m2.blk_ins_n.as_slice()[0] == 1, "no fence in entry store");
+    debug.assert(m2.blk_ins_n.as_slice()[2] == 1 && m2.ins_op.as_slice()[m2.blk_ins_lo.as_slice()[2] as usize] == irt.IR_T_MEM_DOT_FENCE_STREAM, "fence at ret exit");
+    debug.assert(m2.blk_ins_n.as_slice()[3] == 1, "no fence in back-edge store block");
+}
+
+// ---------- lw_static ----------
+
+test fn static_images_match_stage0() {
+    let src = "struct Pair { a: u8, b: u32 }\nstruct Empty {}\nstruct WithZst { z: [u8; 0], x: u16, e: Empty, y: u8 }\nstatic S_I8: i8 = -7;\nstatic S_U64: u64 = 0x0102030405060708;\nstatic S_I64_MIN: i64 = -9223372036854775807 - 1;\nstatic S_BOOL: bool = true;\nstatic S_CHAR: char = '\\u{1F600}';\nstatic S_F32: f32 = -1.5;\nstatic S_F64: f64 = 3.25;\nstatic S_PAIR: Pair = Pair.{ a: 0xAA, b: 0x11223344 };\nstatic S_ZST: WithZst = WithZst.{ z: [], x: 0x1234, e: Empty.{}, y: 0x56 };\nstatic S_EMPTY: Empty = Empty.{};\nstatic S_ARR: [u16; 3] = [1, 2, 3];\nstatic S_REP: [u8; 70] = [0xAB; 70];\nstatic S_ZERO: [u8; 128] = [0; 128];\nstatic S_CHUNK: [u8; 140] = [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];\nfn main() {}\n";
+    let mut p = prog(src);
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    // map every type of `p.lo.tab` to itself for this unit test of `static_image`
+    p.lo.s_emit.fin = col.filled(p.lo.tab.len(), NONE);
+    for t in 0..p.lo.tab.len() {
+        p.lo.s_emit.fin.as_mut_slice()[t] = t as% u32;
+    }
+    let mut m = model.Module.new();
+    m.level = model.LEVEL_LOWERED;
+    for d in 0..p.o.ds.decls() {
+        if p.o.ds.kind.as_slice()[d] == decls.DK_STATIC {
+            let ok = p.lo.static_image(&x, &mut m, d as% u32);
+            debug.assert(ok && p.lo.going(), "each static has an exact image");
+        }
+    }
+    let txt = print.print(&m);
+    let b = txt.as_slice();
+    // expected hex bytes taken directly from stage0 --dump=lir on the same program
+    debug.assert(has_sub(b, "main.S_CHAR\ndata ") && has_sub(b, " 1 xf601\n"), "S_CHAR");
+    debug.assert(has_sub(b, "main.S_I8\ndata ") && has_sub(b, " 0 xf9\n"), "S_I8");
+    debug.assert(has_sub(b, "main.S_ARR\ndata ") && has_sub(b, " 0 x0100020003\n"), "S_ARR");
+    debug.assert(has_sub(b, "main.S_U64\ndata ") && has_sub(b, " 0 x0807060504030201\n"), "S_U64");
+    debug.assert(has_sub(b, "main.S_I64_MIN\ndata ") && has_sub(b, " 7 x80\n"), "S_I64_MIN");
+    debug.assert(has_sub(b, "main.S_BOOL\ndata ") && has_sub(b, " 0 x01\n"), "S_BOOL");
+    debug.assert(has_sub(b, "main.S_PAIR\ndata ") && has_sub(b, " 0 xaa00000044332211\n"), "S_PAIR with padding");
+    debug.assert(has_sub(b, "main.S_F32\ndata ") && has_sub(b, " 2 xc0bf\n"), "S_F32");
+    debug.assert(has_sub(b, "main.S_F64\ndata ") && has_sub(b, " 6 x0a40\n"), "S_F64");
+    debug.assert(has_sub(b, "main.S_ZST\ndata ") && has_sub(b, " 0 x341256\n"), "S_ZST with zero-sized fields");
+    debug.assert(has_sub(b, " 64 xabababababab\n"), "S_REP second 64-byte chunk");
+    debug.assert(has_sub(b, " 2 x01\n") && has_sub(b, " 139 x02\n"), "S_CHUNK strips zeros and skips all-zero block");
+    // S_ZERO and S_EMPTY produce no data rows
+    debug.assert(m.data_off.len() == 14, "exact count of nonzero data rows");
+}
+
+test fn static_unsup_and_missing_type_rejected() {
+    let src = "static MSG: &str = \"hi\";\nstatic OK: u32 = 42;\nfn main() {}\n";
+    let mut p = prog(src);
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    p.lo.s_emit.fin = col.filled(p.lo.tab.len(), NONE);
+    for t in 0..p.lo.tab.len() {
+        p.lo.s_emit.fin.as_mut_slice()[t] = t as% u32;
+    }
+    let mut m = model.Module.new();
+    m.level = model.LEVEL_LOWERED;
+    let mut d_msg = NONE;
+    let mut d_ok = NONE;
+    for d in 0..p.o.ds.decls() {
+        if p.o.ds.kind.as_slice()[d] == decls.DK_STATIC {
+            let n = p.o.nm.tab.text(p.o.ds.name.as_slice()[d] as usize);
+            if text.eq_str(n, "MSG") { d_msg = d as% u32; }
+            if text.eq_str(n, "OK") { d_ok = d as% u32; }
+        }
+    }
+    debug.assert(d_msg != NONE && d_ok != NONE, "both statics found");
+    // MSG (&str) is CV_UNSUP: returns false, marks m_static, prints with `?`, never zeros
+    let r_msg = p.lo.static_image(&x, &mut m, d_msg);
+    debug.assert(!r_msg && p.lo.going(), "unsup static returns false without internal error");
+    debug.assert(m.st_data_n.as_slice()[0] == 0 && p.lo.jobs.m_static.as_slice()[0] == lw.U_CONST_VALUE, "marked const-value, no data");
+    let r_ok = p.lo.static_image(&x, &mut m, d_ok);
+    debug.assert(r_ok && p.lo.going() && p.lo.jobs.m_static.as_slice()[1] == 0, "int static succeeds");
+    debug.assert(dump_lir.partial(&p.lo), "module with unsup static is partial");
+    let txt = dump_lir.lir_txt(&m, &p.lo);
+    debug.assert(has_sub(txt.as_slice(), "main.MSG ?\n"), "unsup static printed with ?");
+    debug.assert(has_sub(txt.as_slice(), "main.OK\ndata 1 0 x2a\n"), "ok static has exact data");
+
+    // missing type in fin -> internal error, returns false without partial row or data
+    let st_n0 = m.st_ty.len();
+    let d_n0 = m.data_off.len();
+    let ms_n0 = p.lo.jobs.m_static.len();
+    p.lo.s_emit.fin.clear();
+    let r_bad = p.lo.static_image(&x, &mut m, d_ok);
+    debug.assert(!r_bad && p.lo.state == lw.S_INTERNAL, "unmapped static type returns false with internal error");
+    debug.assert(m.st_ty.len() == st_n0 && m.st_data_n.len() == st_n0 && m.data_off.len() == d_n0 && p.lo.jobs.m_static.len() == ms_n0, "unmapped static type writes no row or data");
+}
+
+fn fill_fin_identity(lo: &mut lw.Lower) {
+    lo.s_emit.fin = col.filled(lo.tab.len(), NONE);
+    for t in 0..lo.tab.len() {
+        lo.s_emit.fin.as_mut_slice()[t] = t as% u32;
+    }
+}
+
+fn find_static(o: &test_kit.Out, name: &str) -> u32 {
+    for d in 0..o.ds.decls() {
+        if o.ds.kind.as_slice()[d] == decls.DK_STATIC && text.eq_str(o.nm.tab.text(o.ds.name.as_slice()[d] as usize), name) { return d as% u32; }
+    }
+    return NONE;
+}
+
+test fn static_shape_mismatch_and_edge_cases() {
+    let src = "struct Empty {}\nstruct Align4Zst { z: [u32; 0], a: u8 }\nstruct OutOrd { b: u32, a: u8 }\nstatic S_NREP: [[u8; 3]; 5] = [[0xAB; 3]; 5];\nstatic S_AZST: [Align4Zst; 4] = [Align4Zst.{ z: [], a: 0x22 }; 4];\nstatic S_ZREP: [u8; 0] = [5u8; 0];\nstatic S_OORD: OutOrd = OutOrd.{ a: 0x77, b: 0x11223344 };\nstatic S_NF32: f32 = -0.0;\nstatic S_NF64: f64 = -0.0;\nstatic S_64E: [u8; 64] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1];\nstatic S_65B: [u8; 65] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2];\nstatic S_F16: f16 = 1.0;\nfn main() {}\n";
+    let mut p = prog(src);
+    fill_fin_identity(&mut p.lo);
+    let mut m = model.Module.new();
+    m.level = model.LEVEL_LOWERED;
+    let d_f16 = find_static(&p.o, "S_F16");
+    debug.assert(d_f16 != NONE, "S_F16 found");
+    {
+        let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+        for d in 0..p.o.ds.decls() {
+            if p.o.ds.kind.as_slice()[d] == decls.DK_STATIC && d as% u32 != d_f16 {
+                debug.assert(p.lo.static_image(&x, &mut m, d as% u32) && p.lo.going(), "edge static ok");
+            }
+        }
+    }
+    let txt = print.print(&m);
+    let b = txt.as_slice();
+    debug.assert(has_sub(b, "main.S_NREP\n") && has_sub(b, " 0 xababababababababababababababab\n"), "nested repeat [[0xAB;3];5]");
+    debug.assert(has_sub(b, "main.S_AZST\n") && has_sub(b, " 0 x22000000220000002200000022\n"), "Align4Zst stride 4 with ZST array");
+    debug.assert(has_sub(b, "main.S_OORD\n") && has_sub(b, " 0 x4433221177\n"), "OutOrd layout");
+    debug.assert(has_sub(b, "main.S_NF32\n") && has_sub(b, " 3 x80\n"), "-0.0 f32");
+    debug.assert(has_sub(b, "main.S_NF64\n") && has_sub(b, " 7 x80\n"), "-0.0 f64");
+    debug.assert(has_sub(b, "main.S_64E\n") && has_sub(b, " 63 x01\n"), "exact 64B chunk end");
+    debug.assert(has_sub(b, "main.S_65B\n") && has_sub(b, " 64 x02\n"), "65th byte in second chunk");
+
+    // f16 scalar leaf refuses cleanly
+    let tf16 = p.lo.tab.key(types.TK_FLOAT, 0, 0);
+    if (tf16 as usize) < p.lo.s_emit.fin.len() { p.lo.s_emit.fin.as_mut_slice()[tf16 as usize] = tf16; }
+    p.sg.cx.consts.state.as_mut_slice()[d_f16 as usize] = consteval.CV_OK;
+    p.sg.cx.consts.ty.as_mut_slice()[d_f16 as usize] = tf16;
+    p.sg.cx.consts.alo.as_mut_slice()[d_f16 as usize] = NONE;
+    let x2 = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let r_f16 = p.lo.static_image(&x2, &mut m, d_f16);
+    debug.assert(!r_f16 && p.lo.state == lw.S_REFUSED && has_sub(p.lo.err_msg.as_slice(), "f16/bf16"), "f16 leaf triggers S_REFUSED");
+
+    // shape mismatch: leaf >= n without pool truncation, lo == NONE with multi-leaf struct, and pool truncation at end
+    let p_src = "struct Pair { a: u32, b: u32 }\nstatic P1: Pair = Pair.{ a: 1, b: 2 };\nstatic P2: Pair = Pair.{ a: 3, b: 4 };\nstatic P3: Pair = Pair.{ a: 5, b: 6 };\nfn main() {}\n";
+    let mut pm = prog(p_src);
+    fill_fin_identity(&mut pm.lo);
+    let d1 = find_static(&pm.o, "P1");
+    let d2 = find_static(&pm.o, "P2");
+    let d3 = find_static(&pm.o, "P3");
+    let alo3 = pm.sg.cx.consts.alo.as_slice()[d3 as usize];
+    debug.assert(d1 != NONE && d2 != NONE && d3 != NONE && alo3 != NONE, "pair statics found");
+    // P1: leaf >= n while pool is still longer
+    pm.sg.cx.consts.an.as_mut_slice()[d1 as usize] = 1;
+    // P2: lo == NONE with 2-leaf struct (leaf > 0)
+    pm.sg.cx.consts.alo.as_mut_slice()[d2 as usize] = NONE;
+    // P3: last aggregate in pool, an = 1 and pool truncated to alo3 + 1
+    pm.sg.cx.consts.an.as_mut_slice()[d3 as usize] = 1;
+    pm.sg.cx.consts.pneg.truncate(alo3 as usize + 1);
+    pm.sg.cx.consts.pmag.truncate(alo3 as usize + 1);
+    let xm = lw.In.{ tree: &pm.o.tree, t: &pm.o.toks, mate: pm.o.cut.mate.as_slice(), cut: &pm.o.cut, set: &pm.o.set, file: pm.o.cut.file.as_slice(), fl: &pm.o.fl, md: &pm.o.md, ds: &pm.o.ds, nm: &pm.o.nm, sg: &pm.sg, nty: pm.tc.nty.as_slice(), loc: pm.tc.loc.as_slice(), fx: &pm.tc.fx, st: &pm.st, cp: &pm.cp, mr: &pm.m, kn: &pm.kn, x86: true, target: 0, base: pm.base };
+    let mut mm = model.Module.new();
+    mm.level = model.LEVEL_LOWERED;
+    pm.lo.state = lw.S_OK;
+    debug.assert(!pm.lo.static_image(&xm, &mut mm, d1) && pm.lo.state == lw.S_INTERNAL, "leaf >= n returns false with S_INTERNAL");
+    pm.lo.state = lw.S_OK;
+    debug.assert(!pm.lo.static_image(&xm, &mut mm, d2) && pm.lo.state == lw.S_INTERNAL, "lo == NONE on multi-leaf returns false with S_INTERNAL");
+    pm.lo.state = lw.S_OK;
+    debug.assert(!pm.lo.static_image(&xm, &mut mm, d3) && pm.lo.state == lw.S_INTERNAL, "truncated pool fails closed without Bounds panic");
+}
+
+// ---------- lw_asm ----------
+
+test fn asm_assembles_types_and_statics_without_jobs() {
+    let src = "static A: u32 = 0x1234;\nstatic B: [u8; 4] = [1, 2, 3, 4];\nstatic C: &str = \"x\";\n";
+    let mut p = prog(src);
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    for d in 0..p.o.ds.decls() {
+        if p.o.ds.kind.as_slice()[d] == decls.DK_STATIC { let _ = p.lo.add_static(d as% u32); }
+    }
+    let mut m = model.Module.new();
+    m.level = model.LEVEL_LOWERED;
+    p.lo.begin_assembly();
+    p.lo.assemble(&x, &mut m);
+    debug.assert(p.lo.end_assembly(), "assembly succeeds");
+    debug.assert(m.st_ty.len() == 3, "three statics assembled");
+    // bool, u8, u32, usize, [u8; 4], str, &str all present in canonical order
+    debug.assert(m.types.len() >= 7, "S types closed and ranked");
+    let txt = dump_lir.lir_txt(&m, &p.lo);
+    let b = txt.as_slice();
+    debug.assert(has_sub(b, "main.A\ndata ") && has_sub(b, " 0 x3412\n"), "assembled static A");
+    debug.assert(has_sub(b, "main.B\ndata ") && has_sub(b, " 0 x01020304\n"), "assembled static B");
+    debug.assert(has_sub(b, "main.C ?\n"), "assembled unsup static C marked ?");
+}
+
+test fn asm_rejects_unrun_jobs_and_assembles_refused_header() {
+    let mut p = prog("fn main() {}\n");
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let none = vec.Vec::<u32>.new();
+    let mut d_main = NONE;
+    for d in 0..p.o.ds.decls() {
+        if p.o.ds.kind.as_slice()[d] == decls.DK_FN { d_main = d as% u32; }
+    }
+    let j = p.lo.inst_job(d_main, none.as_slice(), NONE);
+    // job added but never begun (`fo_lo.len() != jobs.len()`) -> internal error
+    let mut m = model.Module.new();
+    p.lo.begin_assembly();
+    p.lo.assemble(&x, &mut m);
+    debug.assert(!p.lo.end_assembly() && p.lo.state == lw.S_INTERNAL, "unrun job fails assembly");
+
+    // job begun and refused: assemble emits its header and marks the module partial
+    p.lo.reset_job(&x, j as usize);
+    p.lo.stub(lw.U_FN, "fn_frame");
+    debug.assert(p.lo.end_job(j as usize, lw_job_st.D_LOWERED), "job ends refused");
+    p.lo.begin_assembly();
+    p.lo.assemble(&x, &mut m);
+    debug.assert(p.lo.end_assembly() && p.lo.run_why == 0 && p.lo.jobs.m_job.len() == 1, "refused job header assembled");
+}
+
+fn push_raw_str(jobs: &mut lw_job_st.Jobs, s: &str) {
+    let b = mem.str_bytes(s);
+    jobs.st_lo.push(jobs.st_bytes.len() as% u32);
+    jobs.st_n.push(b.len() as% u32);
+    jobs.st_bytes.extend_from_slice(b);
+}
+
+test fn asm_lowers_range_never_strings_intrinsics_and_stops_after_decl_rows() {
+    // 1. Range<T> -> (T, T), fn(T) -> never -> fn(T) -> (), string_table, intrinsic_rows
+    let mut p = prog("static R: u32 = 1;\nstatic F: u32 = 2;\nfn main() {}\n");
+    let d_r = find_static(&p.o, "R");
+    let d_f = find_static(&p.o, "F");
+    debug.assert(d_r != NONE && d_f != NONE, "both statics found");
+    let tu32 = p.lo.t_int(false, types.W_32);
+    let trange = p.lo.tab.key(types.TK_RANGE, tu32, 0);
+    let tnever = p.lo.tab.key(types.TK_NEVER, 0, 0);
+    p.lo.tab.begin();
+    p.lo.tab.push(tu32);
+    p.lo.tab.push(tnever);
+    p.lo.tab.push(0);
+    p.lo.tab.push(0);
+    p.lo.tab.push(0);
+    let tfn_never = p.lo.tab.intern(types.TK_FN, 1, 0);
+    p.sg.cx.consts.ty.as_mut_slice()[d_r as usize] = trange;
+    p.sg.cx.consts.state.as_mut_slice()[d_r as usize] = consteval.CV_UNSUP;
+    p.sg.cx.consts.ty.as_mut_slice()[d_f as usize] = tfn_never;
+    p.sg.cx.consts.state.as_mut_slice()[d_f as usize] = consteval.CV_UNSUP;
+    let _ = p.lo.add_static(d_r);
+    let _ = p.lo.add_static(d_f);
+    push_raw_str(&mut p.lo.jobs, "zeta");
+    push_raw_str(&mut p.lo.jobs, "alpha");
+    push_raw_str(&mut p.lo.jobs, "zeta");
+    p.lo.jobs.intrs.push(35);
+    p.lo.jobs.intrs.push(0);
+    p.lo.jobs.intrs.push(35);
+    let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let mut m = model.Module.new();
+    m.level = model.LEVEL_LOWERED;
+    p.lo.begin_assembly();
+    p.lo.assemble(&x, &mut m);
+    debug.assert(p.lo.end_assembly(), "range and never assembly succeeds");
+    // Range<u32> must become 2-element tuple (u32, u32), not 1-element tuple
+    let mut saw_pair = false;
+    let mut saw_fn_unit = false;
+    for t in 0..m.types.len() {
+        let u = t as% u32;
+        if m.types.tag_of(u) == types.TK_TUPLE && m.types.x(u).len() == 2 {
+            let xs = m.types.x(u);
+            if xs[0] == xs[1] && m.types.tag_of(xs[0]) == types.TK_INT { saw_pair = true; }
+        }
+        if m.types.tag_of(u) == types.TK_FN && m.types.a_of(u) == 1 {
+            let rt = m.types.x(u)[1];
+            if m.types.tag_of(rt) == types.TK_TUPLE && m.types.x(rt).len() == 0 { saw_fn_unit = true; }
+        }
+    }
+    debug.assert(saw_pair, "TK_RANGE lowers to 2-element tuple");
+    debug.assert(saw_fn_unit, "fn -> never lowers to fn -> ()");
+    debug.assert(m.strs.rows() == 2, "strings deduplicated");
+    let ha = xxhash.hash32(mem.str_bytes("alpha"), 0);
+    let hz = xxhash.hash32(mem.str_bytes("zeta"), 0);
+    let first_s = if ha < hz then "alpha" else "zeta";
+    debug.assert(m.strs.row(0).eq(mem.str_bytes(first_s)), "strings sorted by xxh32");
+    debug.assert(m.intr.rows() == 2 && m.intr.row(0).eq(mem.str_bytes("atomic_add_u32")) && m.intr.row(1).eq(mem.str_bytes("syscall2")), "intrinsics deduplicated and sorted by bytes");
+
+    // 2. decl_rows failure stops assemble before static_image and main_fn
+    let mut p2 = prog("static S: u32 = 42;\nfn main() {}\n");
+    let d_s = find_static(&p2.o, "S");
+    debug.assert(d_s != NONE, "S found");
+    let _ = p2.lo.add_static(d_s);
+    p2.kn.t_cell = 99999;
+    let x2 = lw.In.{ tree: &p2.o.tree, t: &p2.o.toks, mate: p2.o.cut.mate.as_slice(), cut: &p2.o.cut, set: &p2.o.set, file: p2.o.cut.file.as_slice(), fl: &p2.o.fl, md: &p2.o.md, ds: &p2.o.ds, nm: &p2.o.nm, sg: &p2.sg, nty: p2.tc.nty.as_slice(), loc: p2.tc.loc.as_slice(), fx: &p2.tc.fx, st: &p2.st, cp: &p2.cp, mr: &p2.m, kn: &p2.kn, x86: true, target: 0, base: p2.base };
+    let mut m2 = model.Module.new();
+    m2.level = model.LEVEL_LOWERED;
+    p2.lo.begin_assembly();
+    p2.lo.assemble(&x2, &mut m2);
+    debug.assert(!p2.lo.end_assembly() && p2.lo.state == lw.S_INTERNAL, "decl_rows error sets S_INTERNAL");
+    debug.assert(m2.st_ty.len() == 0 && m2.main == NONE, "assemble stops immediately after decl_rows failure");
+}
