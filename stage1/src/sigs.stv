@@ -689,9 +689,10 @@ fn close_of(cut: &items.Items, tok: u32) -> u32 {
     return if m == NONE then tok else m;
 }
 
-// The value of the int literal at token tok, saturating at `u128::MAX`: (well formed, high
-// word, low word).
-fn int_lit(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, tok: u32) -> (bool, u64, u64) {
+// The value of the int literal at token tok, saturating at `u128::MAX`: (suffix tag, high word,
+// low word), where tag is 0 (none), 1..=10 (int), 11..=14 (float: 11 + format), or 255
+// (malformed).
+fn int_lit(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, tok: u32) -> (u8, u64, u64) {
     let f = cut.file.as_slice()[it as usize] as usize;
     let src = set.file(f);
     let s = t.start.as_slice()[tok as usize] as usize;
@@ -702,9 +703,14 @@ fn int_lit(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, t
         if !ok { break; }
         e = e + 1;
     }
-    let (_, _, suf) = consteval.parse_int(&src[s..e]);
-    let (h, l) = consteval.parse_wide(&src[s..e]);
-    return (suf != 255, h, l);
+    let slice = &src[s..e];
+    let (_, _, suf) = consteval.parse_int(slice);
+    let mut tag = suf;
+    if suf == 100 {
+        tag = 11u8 + consteval.float_suffix(consteval.float_lit_suffix(slice)) as% u8;
+    }
+    let (h, l) = consteval.parse_wide(slice);
+    return (tag, h, l);
 }
 
 // The largest A of `[T align A]` and `align_to::<A>`.
@@ -1044,17 +1050,30 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
         }
         let cty = if want == NONE then cx.tab.usize_t() else want;
         if tk(t, a) == terminals.T_INT_LIT {
-            let (ok, vh, v) = int_lit(t, set, cut, it, a);
-            if !ok {
+            let (suf, vh, v) = int_lit(t, set, cut, it, a);
+            if suf == 255 {
+                cx.rep.add(consteval.EV_MALFORMED, it, a, a, NONE, NONE);
                 lw.garg(types.GA_ERROR, 0, 0);
                 return;
+            }
+            if suf != 0 {
+                let ft = if suf <= 10 then consteval.suffix_ty(&mut cx.tab, suf) else cx.tab.key(types.TK_FLOAT, (suf - 11) as u32, 0);
+                if ft != cty {
+                    cx.rep.add(consteval.EV_MISMATCH, it, a, a, cty, ft);
+                    lw.garg(types.GA_ERROR, 0, 0);
+                    return;
+                }
             }
             let bits = cx.tab.int_bits(cty);
             let hi: u64 = if bits == 0 || bits == 64 then (if cx.tab.is_signed(cty) then 0x7fff_ffff_ffff_ffffu64 else 0xffff_ffff_ffff_ffffu64) else if cx.tab.is_signed(cty) then (1u64 << (bits - 1) as u64) - 1 else (1u64 << bits as u64) - 1;
             if vh != 0 || v > hi {
-                lw.ev_it.push(it);
-                lw.ev_tok.push(a);
-                lw.ev_ty.push(cty);
+                if lw.counting {
+                    lw.ev_it.push(it);
+                    lw.ev_tok.push(a);
+                    lw.ev_ty.push(cty);
+                } else {
+                    cx.rep.add(consteval.EV_RANGE, it, a, a, cty, NONE);
+                }
                 lw.garg(types.GA_ERROR, 0, 0);
                 return;
             }
@@ -1142,11 +1161,16 @@ fn array_of(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
         cx.tab.push_garg(k, x, y);
         return cx.tab.intern(types.TK_ARRAY, elem, 0);
     }
+    let _ = need_lit;
     let close = close_of(cut, open);
     let mut al: u32 = 0;
-    if close >= 2 && tk(t, close - 2) == terminals.T_KW_ALIGN && (!need_lit || tk(t, close - 1) == terminals.T_INT_LIT) {
-        let (ok, h, l) = int_lit(t, set, cut, it, close - 1);
-        if ok { al = slice_align(cx, it, close - 1, close - 1, h, l); }
+    if close >= 2 && tk(t, close - 2) == terminals.T_KW_ALIGN && tk(t, close - 1) == terminals.T_INT_LIT {
+        let (suf, h, l) = int_lit(t, set, cut, it, close - 1);
+        if suf != 0 {
+            cx.rep.add(consteval.EV_MALFORMED, it, close - 1, close - 1, NONE, NONE);
+        } else {
+            al = slice_align(cx, it, close - 1, close - 1, h, l);
+        }
     }
     if elem == ERR { return ERR; }
     return cx.tab.key(types.TK_SLICE, elem, al);
@@ -1913,7 +1937,7 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
             let od = ds.item_decl.as_slice()[it as usize];
             if od != NONE && ds.kind.as_slice()[od as usize] == decls.DK_STATIC { sg.cx.rep.truncate(n_rep); }
             if sg.cx.hits > h0 { continue; }
-            if ty != ERR && !has_params(&sg.cx.tab, ty) {
+            if !consteval.has_error(&sg.cx.tab, ty) && !has_params(&sg.cx.tab, ty) {
                 let mut pa = layout.Parts.new();
                 let roots = [ty];
                 let w = layout.closure(&mut sg.cx.tab, &sh, &mut pa, &roots);
@@ -1937,27 +1961,7 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
 
 // Whether type ty names a generic param (type or const) or `Self`.
 pub fn has_params(tab: &types.Table, ty: u32) -> bool {
-    let mut stack = vec.Vec::<u32>.new();
-    let mut kids = vec.Vec::<u32>.new();
-    stack.push(ty);
-    while stack.len() > 0 {
-        let x = stack.as_slice()[stack.len() - 1];
-        stack.truncate(stack.len() - 1);
-        let tag = tab.tag_of(x);
-        if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF { return true; }
-        let xs = tab.x(x);
-        if tag == types.TK_ARRAY && xs[0] == types.GA_PARAM { return true; }
-        if tag == types.TK_ADT {
-            let mut k: usize = 0;
-            while k + 2 < xs.len() {
-                if xs[k] == types.GA_PARAM { return true; }
-                k = k + 3;
-            }
-        }
-        tab.kids(x, &mut kids);
-        stack.extend_from_slice(kids.as_slice());
-    }
-    return false;
+    return consteval.walk_has(tab, ty, false);
 }
 
 // The type of generic argument row ga lowered as a type argument (the error type for a const).
@@ -2515,7 +2519,7 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
     }
     let ty = sg.cx.ty.as_slice()[du];
     if !has_value(k) { return true; }
-    if e == NONE || ty == ERR {
+    if e == NONE || consteval.has_error(&sg.cx.tab, ty) {
         sg.cx.consts.state.as_mut_slice()[du] = consteval.CV_FAIL;
         return true;
     }

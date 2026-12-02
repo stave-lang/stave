@@ -1,0 +1,36 @@
+//~ CHECK-ONLY
+// Malformed or suffixed slice alignments and malformed const generic argument literals emit
+// E0203 `malformed`; mismatched const generic argument literal suffixes emit E0201 `no-cast`.
+// An ADT holding `ConstArg::Error` is an error type so later uses do not cascade into E0201.
+struct Tag<const N: u8> { pub v: u8 }
+
+struct Pair<const N: usize> { pub v: u8 }
+
+fn ok(s: &[u8 align 16], t: Tag<5u8>, p: Pair<4usize>) -> u8 {
+    let a: [u8; 4usize] = [0u8; 4usize];
+    return t.v + p.v + a[0] + s[0];
+}
+
+fn bad_align(
+    a: &[u8 align 16abc],   //~ ERROR E0203
+    b: &[u8 align 16u8],    //~ ERROR E0203
+    c: &[u8 align 16f32],   //~ ERROR E0203
+    d: &[u8 align 16usize], //~ ERROR E0203
+) {}
+
+fn bad_arg_no_cascade(x: Tag<5abc>) -> Tag<5abc> { //~ ERROR E0203
+    //~^ ERROR E0203
+    let y: Tag<5abc> = x; //~ ERROR E0203
+    return y;
+}
+
+fn bad_arg_suffix(
+    a: Tag<5u16>,  //~ ERROR E0201
+    b: Tag<5f32>,  //~ ERROR E0201
+    c: Pair<4u32>, //~ ERROR E0201
+    d: Pair<4f64>, //~ ERROR E0201
+) {}
+
+fn main() -> i32 {
+    return 0;
+}

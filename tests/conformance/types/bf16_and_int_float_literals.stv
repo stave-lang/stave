@@ -1,0 +1,34 @@
+//~ CHECK-ONLY
+// `bf16` finite threshold uses IEEE-754 RNE cutoff (~3.39615e38), `f16` uses 65504.0, and
+// float-suffixed integer literals are parsed as floats and range-checked in both bodies and
+// const evaluation.
+const OK_F16: f16 = 65504.0;
+const OK_F16_I: f16 = 65504f16;
+const OK_BF16_MAX: bf16 = 3.3895313892515355e38;
+const OK_BF16: bf16 = 3.39e38;
+const OK_BF16_I: bf16 = 1000bf16;
+
+const BAD_F16: f16 = 65505.0;                                          //~ ERROR E0203
+const BAD_F16_I: f16 = 100000f16;                                      //~ ERROR E0203
+const BAD_BF16: bf16 = 3.4e38;                                         //~ ERROR E0203
+const BAD_BF16_I: bf16 = 1000000000000000000000000000000000000000bf16; //~ ERROR E0203
+const BAD_F32_I: f32 = 1000000000000000000000000000000000000000f32;    //~ ERROR E0203
+
+fn bodies() {
+    let a: bf16 = 3.3895313892515355e38;
+    let b: bf16 = 3.39e38;
+    let c: bf16 = -3.39e38;
+    let d: f16 = 65504.0;
+    let e: f16 = 65504f16;
+
+    let b1: bf16 = 3.4e38;                                 //~ ERROR E0203
+    let b2: bf16 = -3.4e38;                                //~ ERROR E0203
+    let b3 = 1000000000000000000000000000000000000000bf16; //~ ERROR E0203
+    let f1: f16 = 65505.0;                                 //~ ERROR E0203
+    let f2 = 100000f16;                                    //~ ERROR E0203
+    let f3 = 1000000000000000000000000000000000000000f32;  //~ ERROR E0203
+}
+
+fn main() -> i32 {
+    return 0;
+}

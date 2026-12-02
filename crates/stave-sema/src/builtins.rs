@@ -416,7 +416,7 @@ fn mask_method<I: Interner + ?Sized>(
         }
         "to_vec" => match gargs {
             [GArg::Type(l)]
-                if matches!(cx.kind(*l), TypeKind::Int { .. })
+                if matches!(cx.kind(*l), TypeKind::Int { bits, .. } if *bits != types::IntBits::Size)
                     && types::lane_bits(cx.kind(*l)) == width as u32 =>
             {
                 let v = cx.intern(TypeKind::Vector { lane: *l, n });
@@ -624,4 +624,34 @@ pub fn builtin_assoc_name(name: &str) -> &'static str {
     const NAMES: &[&str] =
         &["splat", "load", "load_aligned", "load_masked", "gather", "join", "first_n", "all", "none"];
     NAMES.iter().copied().find(|&n| n == name).unwrap_or("?")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::TypeTable;
+
+    #[test]
+    fn mask_to_vec_excludes_size_ints() {
+        let mut tab = TypeTable::new();
+        let m = BuiltinMethod { name: "to_vec", by_ref: false, is_unsafe: false };
+        let m64x2 = tab.intern(TypeKind::Mask { width: 64, n: Lanes(2) });
+        let m32x4 = tab.intern(TypeKind::Mask { width: 32, n: Lanes(4) });
+        let v_u64x2 = tab.intern(TypeKind::Vector { lane: ids::U64, n: Lanes(2) });
+        let v_i64x2 = tab.intern(TypeKind::Vector { lane: ids::I64, n: Lanes(2) });
+        let v_u32x4 = tab.intern(TypeKind::Vector { lane: ids::U32, n: Lanes(4) });
+
+        let call = |tab: &mut TypeTable, recv, lane| {
+            builtin_method_sig(tab, DeclId::NONE, &m, recv, &[GArg::Type(lane)])
+                .map(|(args, ret)| (args.len(), ret))
+        };
+        assert_eq!(call(&mut tab, m64x2, ids::U64), Some((0, v_u64x2)));
+        assert_eq!(call(&mut tab, m64x2, ids::I64), Some((0, v_i64x2)));
+        assert_eq!(call(&mut tab, m64x2, ids::USIZE), None);
+        assert_eq!(call(&mut tab, m64x2, ids::ISIZE), None);
+
+        assert_eq!(call(&mut tab, m32x4, ids::U32), Some((0, v_u32x4)));
+        assert_eq!(call(&mut tab, m32x4, ids::USIZE), None);
+        assert_eq!(call(&mut tab, m32x4, ids::ISIZE), None);
+    }
 }

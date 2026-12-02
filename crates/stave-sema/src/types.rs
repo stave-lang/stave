@@ -341,16 +341,22 @@ pub struct Stored {
     pub error: bool,
 }
 
-/// Whether key `k` holds the error type, given whether each component does.
-fn key_error(k: &TypeKind, e: impl Fn(TypeId) -> bool) -> bool {
+fn kind_is_error(k: &TypeKind) -> bool {
     match k {
         TypeKind::Error | TypeKind::Array { len: ConstArg::Error, .. } => true,
-        _ => {
-            let mut kids = Vec::new();
-            k.children(&mut kids);
-            kids.into_iter().any(e)
-        }
+        TypeKind::Adt { args, .. } => args.iter().any(|a| matches!(a, GArg::Const(ConstArg::Error))),
+        _ => false,
     }
+}
+
+/// Whether key `k` holds the error type, given whether each component does.
+fn key_error(k: &TypeKind, e: impl Fn(TypeId) -> bool) -> bool {
+    if kind_is_error(k) {
+        return true;
+    }
+    let mut kids = Vec::new();
+    k.children(&mut kids);
+    kids.into_iter().any(e)
 }
 
 /// Whether key `k` holds a type or const parameter or `Self`, given whether each component does.
@@ -463,9 +469,7 @@ pub trait Interner {
         ) {
             return false;
         }
-        any_component(self, t, |k| {
-            matches!(k, TypeKind::Error | TypeKind::Array { len: ConstArg::Error, .. })
-        })
+        any_component(self, t, kind_is_error)
     }
 
     /// Whether `t` mentions a generic parameter (type or const) or `SelfTy`.
@@ -1731,5 +1735,33 @@ mod tests {
         assert!(t.has_error(with_error));
         let s = display(&t, &N, closed);
         assert!(s.len() <= DISPLAY_MAX + 1024 && s.contains(".."), "{}", s.len());
+    }
+
+    #[test]
+    fn error_in_adt_const_arg() {
+        let mut t = TypeTable::new();
+        let bad = t.mk_adt(DeclId(7), vec![GArg::Const(ConstArg::Error)]);
+        let ok = t.mk_adt(DeclId(7), vec![GArg::Const(ConstArg::Value(3))]);
+        let param = t.mk_adt(DeclId(7), vec![GArg::Const(ConstArg::Param(0))]);
+        assert_ne!(bad, ids::ERROR);
+        assert!(t.has_error(bad));
+        assert!(!t.has_error(ok) && !t.has_error(param));
+        let ref_bad = t.mk_ref(false, bad);
+        let tup_bad = t.mk_tuple(vec![ids::U8, bad]);
+        let arr_bad = t.intern(TypeKind::Array { elem: bad, len: ConstArg::Value(2) });
+        let fn_bad = t.intern(TypeKind::Fn { params: Box::new([bad]), ret: ids::UNIT, features: 0, deny: 0 });
+        assert!(t.has_error(ref_bad));
+        assert!(t.has_error(tup_bad));
+        assert!(t.has_error(arr_bad));
+        assert!(t.has_error(fn_bad));
+        let remap = t.canonicalize();
+        let bad_c = remap[bad.idx()];
+        let ok_c = remap[ok.idx()];
+        assert!(t.has_error(bad_c) && !t.has_error(ok_c));
+        let mut o = Overlay::new(&t);
+        let o_bad = o.mk_adt(DeclId(7), vec![GArg::Const(ConstArg::Error)]);
+        let o_ref = o.mk_ref(true, bad_c);
+        assert!(o.has_error(o_bad));
+        assert!(o.has_error(o_ref));
     }
 }

@@ -1042,15 +1042,12 @@ impl<'a> Ck<'a> {
     /// Cast table: the result type of `from <op> to`, `None` if not allowed (E0204).
     pub(crate) fn cast_result(&mut self, op: u8, from: TypeId, to: TypeId) -> Option<TypeId> {
         let plain = op == Term::KwAs as u8;
-        let wrap = op == Term::AsPercent as u8;
-        let sat = op == Term::AsPipe as u8;
-        let round = op == Term::AsTilde as u8;
         let checked = op == Term::AsQuestion as u8;
         let fk = self.tys.kind(from).clone();
         let tk = self.tys.kind(to).clone();
         // A cast to the identical type is a bit copy of a scalar, vector, mask, reference, or raw
-        // pointer. Structs, enums, tuples, arrays, and fn values have no cast to themselves
-        // (E0204): moving one is a plain move.
+        // pointer for plain `as`; non-plain identity casts fall through to the cast table so only
+        // operators valid on those types are accepted.
         let identity = from == to
             && matches!(
                 fk,
@@ -1077,9 +1074,6 @@ impl<'a> Ck<'a> {
             }
             return Some(if checked { self.option_of(to) } else { to });
         }
-        if identity {
-            return Some(if checked { self.option_of(to) } else { to });
-        }
         // references to raw pointers: plain `as` only
         if let TypeKind::Ref { mutable, inner } = fk {
             if let TypeKind::Ptr { mutable: pm, inner: pi } = tk
@@ -1094,7 +1088,6 @@ impl<'a> Ck<'a> {
         if !self.scalar_cast_ok(op, from, to) {
             return None;
         }
-        let _ = (wrap, sat, round);
         Some(if checked { self.option_of(to) } else { to })
     }
 
@@ -1264,7 +1257,23 @@ impl<'a> Ck<'a> {
                     }
                     Ty::T(t)
                 }
-                crate::literals::Suffix::Float(t) => Ty::T(t),
+                crate::literals::Suffix::Float(t) => {
+                    if let Some(v) = crate::literals::parse_int_f64(text)
+                        && !crate::literals::float_fits(v, t)
+                    {
+                        let lit = icx.node_text(n).to_string();
+                        let tn = self.show(t);
+                        let d = mk(
+                            "E0203",
+                            Some("float"),
+                            &[("literal", &lit), ("type", &tn)],
+                            icx.node_span(n),
+                            &[],
+                        );
+                        self.report(d);
+                    }
+                    Ty::T(t)
+                }
                 crate::literals::Suffix::None => {
                     let g = self.new_lit(n, mag, neg, false);
                     if let Some(h) = hint
@@ -4717,4 +4726,90 @@ pub(crate) fn scalar_cast_ok(op: u8, fk: &TypeKind, tk: &TypeKind) -> bool {
         return false;
     }
     false
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::{Config, Fs, Program, Typeck};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    pub(crate) fn load_mem(src: &str) -> (Program, Typeck) {
+        let mut m = BTreeMap::new();
+        m.insert(PathBuf::from("/m/stave.toml"), b"name = \"m\"\nkind = \"bin\"\n".to_vec());
+        m.insert(PathBuf::from("/m/src/main.stv"), src.as_bytes().to_vec());
+        m.insert(
+            PathBuf::from("/std/core.stv"),
+            b"pub enum Option<T> { None, Some(T) }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Drop { fn drop(&mut self); }\n".to_vec(),
+        );
+        let mut c = Config::new("/m").with_std("/std");
+        c.fs = Fs::Mem(m);
+        c.target = stave_target::Triple::parse("x86_64-linux").ok();
+        let p = Program::load(&c);
+        let tc = crate::check(&p);
+        (p, tc)
+    }
+
+    pub(crate) fn diag_cases(p: &Program, tc: &Typeck) -> Vec<(&'static str, &'static str)> {
+        tc.all_diagnostics(p).into_iter().map(|d| (d.code(), d.case())).collect()
+    }
+
+    #[test]
+    fn nonplain_identity_casts_and_int_float_literals() {
+        let u32_k = &TypeKind::Int { signed: false, bits: IntBits::B32 };
+        let f32_k = &TypeKind::Float(types::FloatBits::F32);
+        let ptr_k = &TypeKind::Ptr { mutable: false, inner: ids::U8 };
+        for (k, ok_ops, bad_ops) in [
+            (u32_k, &[Term::KwAs, Term::AsPercent, Term::AsPipe, Term::AsQuestion][..], &[Term::AsTilde][..]),
+            (f32_k, &[Term::KwAs, Term::AsTilde, Term::AsQuestion][..], &[Term::AsPercent, Term::AsPipe][..]),
+            (&TypeKind::Bool, &[][..], &[Term::AsPercent, Term::AsPipe, Term::AsTilde, Term::AsQuestion][..]),
+            (&TypeKind::Char, &[][..], &[Term::AsPercent, Term::AsPipe, Term::AsTilde, Term::AsQuestion][..]),
+            (ptr_k, &[][..], &[Term::AsPercent, Term::AsPipe, Term::AsTilde, Term::AsQuestion][..]),
+        ] {
+            for &op in ok_ops {
+                if op != Term::KwAs {
+                    assert!(scalar_cast_ok(op as u8, k, k));
+                }
+            }
+            for &op in bad_ops {
+                assert!(!scalar_cast_ok(op as u8, k, k));
+            }
+        }
+
+        let (p, tc) = load_mem(
+            "fn ok(x: u32, f: f32, r: &u32, s: &[u8], m: mask32x4, v: f32x4) {\n\
+                 let a: u32 = x as% u32;\n\
+                 let b: u32 = x as| u32;\n\
+                 let c: Option<u32> = x as? u32;\n\
+                 let d: f32 = f as~ f32;\n\
+                 let e: Option<f32> = f as? f32;\n\
+                 let g: Option<f32x4> = v as? f32x4;\n\
+                 let h: &u32 = r as &u32;\n\
+                 let k: &[u8] = s as &[u8];\n\
+                 let n: mask32x4 = m as mask32x4;\n\
+                 let bf_ok: bf16 = 3.39e38;\n\
+                 let f16_ok: f16 = 65504f16;\n\
+             }\n\
+             fn bad(r: &u32, s: &[u8], p: *const u8, b: bool, f: f32, ch: char, m: mask32x4) {\n\
+                 let _c1 = r as? &u32;\n\
+                 let _c2 = s as? &[u8];\n\
+                 let _c3 = p as% *const u8;\n\
+                 let _c4 = b as% bool;\n\
+                 let _c5 = f as% f32;\n\
+                 let _c6 = ch as? char;\n\
+                 let _c7 = m as% mask32x4;\n\
+                 let _f1 = 100000f16;\n\
+                 let _f2 = 1000000000000000000000000000000000000000f32;\n\
+                 let _f3: bf16 = 3.4e38;\n\
+             }\n\
+             fn main() {}\n",
+        );
+        let cases = diag_cases(&p, &tc);
+        let e204 = cases.iter().filter(|&&(c, _)| c == "E0204").count();
+        let e203_f = cases.iter().filter(|&&c| c == ("E0203", "float")).count();
+        assert_eq!(e204, 7, "{cases:?}");
+        assert_eq!(e203_f, 3, "{cases:?}");
+        assert_eq!(cases.len(), 10, "{cases:?}");
+    }
 }

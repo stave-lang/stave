@@ -121,6 +121,16 @@ pub fn parse_float(text: &str) -> Option<(f64, Suffix)> {
     Some((v, suffix))
 }
 
+/// Parses a float-suffixed `IntLit` token as `f64` (rounding decimal digits once to `f64`,
+/// avoiding `u128` saturation).
+pub fn parse_int_f64(text: &str) -> Option<f64> {
+    let (clean, suf) = split_float(text)?;
+    match suf {
+        Suffix::Float(_) => clean.parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
 /// The bits in format `f` of a float literal (a `FloatLit`, or an `IntLit` with a float
 /// suffix), without its sign: the value of a literal of type `f` wherever it is written, in a
 /// const-expr or a fn body. f32 and f64 round the decimal once, to `f` itself; f16 and bf16
@@ -214,7 +224,9 @@ pub fn int_fits(mag: u128, neg: bool, t: TypeId) -> bool {
 pub fn float_fits(v: f64, t: TypeId) -> bool {
     match t {
         ids::F32 => (v as f32).is_finite(),
-        ids::F16 | ids::BF16 => v.is_finite() && v.abs() <= 65504.0,
+        ids::F16 => v.is_finite() && v.abs() <= 65504.0,
+        // Exact IEEE-754 RNE cutoff for bf16: (2 - 2^-8) * 2^127 = 511 * 2^119 rounds to +inf.
+        ids::BF16 => v.is_finite() && v.abs() < f64::from_bits(0x47ef_f000_0000_0000),
         _ => v.is_finite(),
     }
 }
@@ -347,6 +359,37 @@ mod tests {
         assert_eq!(parse_char("'ab'"), None);
         assert_eq!(parse_char("'é'"), Some(0xe9));
         assert_eq!(parse_str("\"a\\\"b\\n\""), Some(b"a\"b\n".to_vec()));
+    }
+
+    #[test]
+    fn bf16_threshold_and_int_float_parse() {
+        let bf16_max = f64::from_bits(0x47ef_e000_0000_0000);
+        let below_cutoff = f64::from_bits(0x47ef_efff_ffff_ffff);
+        let at_cutoff = f64::from_bits(0x47ef_f000_0000_0000);
+        let above_11 = f64::from_bits(0x47ef_fe00_0000_0000);
+        for v in [65504.0, 65505.0, bf16_max, below_cutoff, -below_cutoff, 3.39e38] {
+            assert!(float_fits(v, ids::BF16), "{v:e} must fit bf16");
+            assert!((stave_ir::arith::f64_to_small(v, 8, 7) & 0x7fff) < 0x7f80);
+        }
+        for v in [at_cutoff, -at_cutoff, above_11, 3.4e38, -3.4e38, f64::INFINITY, f64::NAN] {
+            assert!(!float_fits(v, ids::BF16), "{v:e} must not fit bf16");
+            assert!((stave_ir::arith::f64_to_small(v, 8, 7) & 0x7fff) >= 0x7f80);
+        }
+        assert!(float_fits(65504.0, ids::F16));
+        assert!(!float_fits(65505.0, ids::F16));
+
+        assert_eq!(parse_int_f64("100000f16"), Some(100000.0));
+        assert!(!float_fits(parse_int_f64("100000f16").unwrap(), ids::F16));
+        assert_eq!(parse_int_f64("1_000bf16"), Some(1000.0));
+        assert!(float_fits(parse_int_f64("1_000bf16").unwrap(), ids::BF16));
+        let forty_f32 = format!("1{}f32", "0".repeat(40));
+        assert!(!float_fits(parse_int_f64(&forty_f32).unwrap(), ids::F32));
+        let near_f32 = "340282356779733661637539395458142568447f32";
+        assert!(!float_fits(parse_int_f64(near_f32).unwrap(), ids::F32));
+        let huge_f64 = format!("1{}f64", "0".repeat(310));
+        let v = parse_int_f64(&huge_f64).unwrap();
+        assert!(v.is_infinite() && !float_fits(v, ids::F64));
+        assert_eq!(parse_int_f64("5u8"), None);
     }
 
     #[test]

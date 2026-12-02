@@ -1,0 +1,121 @@
+// Tests of `consteval`: saturating addition sign at i64/isize MIN, saturating multiplication
+// zero sign, IEEE-754 bf16/f16 finite limits and float-suffixed int literals, non-plain
+// identity cast rules, and ADT ConstArg.Error detection.
+import consteval;
+import diag;
+import diag_sigs;
+import files;
+import generated.terminals;
+import sigs;
+import test_kit;
+import ir.types;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn eval_src(src: &str) -> (test_kit.Out, sigs.Sigs, diag.Diags, vec.Vec<u8>) {
+    let o = test_kit.single(src);
+    let fl = files.FileList.empty();
+    let sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    debug.assert(!d.bad.get(), "valid diagnostic rows");
+    let mut msg = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut msg);
+        msg.push(10);
+    }
+    return (o, sg, d, msg);
+}
+
+test fn saturating_add_and_mul_zero_edges() {
+    let src = "const ADD_I64: i64 = -9223372036854775808i64 +| -9223372036854775808i64;\nconst ADD_ISIZE: isize = -9223372036854775808isize +| -9223372036854775808isize;\nconst MUL_ZERO_L: i32 = (-5i32) *| 0i32;\nconst MUL_ZERO_R: i32 = 0i32 *| (-5i32);\nconst MUL_NEG_SAT: i64 = (-(1i64 << 32)) *| (1i64 << 32);\nconst MUL_POS: i32 = (-5i32) *| (-5i32);\nconst ZERO_LT: bool = ((-5i32) *| 0i32) < 0i32;\nconst BAD_LEN: [u8; -9223372036854775808i64 +| -9223372036854775808i64] = [0u8; 1];\nfn main() -> i32 { return 0; }\n";
+    let (o, sg, _, msg) = eval_src(src);
+    let m = o.module("main");
+    let c = &sg.cx.consts;
+    let i64_min_mag: u64 = 0x8000_0000_0000_0000;
+
+    let d_add = o.item(m, "ADD_I64") as usize;
+    debug.assert(c.state.as_slice()[d_add] == consteval.CV_OK && c.neg.as_slice()[d_add] && c.mag.as_slice()[d_add] == i64_min_mag, "i64 MIN +| i64 MIN saturates to MIN");
+
+    let d_asz = o.item(m, "ADD_ISIZE") as usize;
+    debug.assert(c.state.as_slice()[d_asz] == consteval.CV_OK && c.neg.as_slice()[d_asz] && c.mag.as_slice()[d_asz] == i64_min_mag, "isize MIN +| isize MIN saturates to MIN");
+
+    let d_mzl = o.item(m, "MUL_ZERO_L") as usize;
+    debug.assert(c.state.as_slice()[d_mzl] == consteval.CV_OK && !c.neg.as_slice()[d_mzl] && c.mag.as_slice()[d_mzl] == 0, "(-5i32) *| 0i32 is non-negative zero");
+
+    let d_mzr = o.item(m, "MUL_ZERO_R") as usize;
+    debug.assert(c.state.as_slice()[d_mzr] == consteval.CV_OK && !c.neg.as_slice()[d_mzr] && c.mag.as_slice()[d_mzr] == 0, "0i32 *| (-5i32) is non-negative zero");
+
+    let d_msat = o.item(m, "MUL_NEG_SAT") as usize;
+    debug.assert(c.state.as_slice()[d_msat] == consteval.CV_OK && c.neg.as_slice()[d_msat] && c.mag.as_slice()[d_msat] == i64_min_mag, "negative overflow saturates to MIN");
+
+    let d_mpos = o.item(m, "MUL_POS") as usize;
+    debug.assert(c.state.as_slice()[d_mpos] == consteval.CV_OK && !c.neg.as_slice()[d_mpos] && c.mag.as_slice()[d_mpos] == 25, "negative times negative stays positive");
+
+    let d_zlt = o.item(m, "ZERO_LT") as usize;
+    debug.assert(c.state.as_slice()[d_zlt] == consteval.CV_OK && !c.neg.as_slice()[d_zlt] && c.mag.as_slice()[d_zlt] == 0, "zero is not < 0");
+
+    debug.assert(test_kit.has(msg.as_slice(), "mismatched types"), "BAD_LEN i64 length mismatch without turning positive");
+}
+
+test fn float_bounds_and_int_float_consteval() {
+    debug.assert(consteval.float_fits(mem.str_bytes("3.3895313892515355e38"), 3), "bf16 max fits");
+    debug.assert(consteval.float_fits(mem.str_bytes("3.39e38"), 3), "below RNE cutoff fits bf16");
+    debug.assert(!consteval.float_fits(mem.str_bytes("3.4e38"), 3), "above cutoff overflows bf16");
+    debug.assert(consteval.int_float_fits(mem.str_bytes("1000bf16"), 3), "1000bf16 fits");
+    debug.assert(!consteval.int_float_fits(mem.str_bytes("100000f16"), 0), "100000f16 overflows f16");
+    debug.assert(!consteval.int_float_fits(mem.str_bytes("1000000000000000000000000000000000000000bf16"), 3), "10^39bf16 overflows bf16");
+    debug.assert(!consteval.int_float_fits(mem.str_bytes("1000000000000000000000000000000000000000f32"), 1), "10^39f32 overflows f32");
+
+    let ok_src = "const A: f16 = 65504.0;\nconst B: bf16 = 3.39e38;\nconst C: f16 = 65504f16;\nconst D: bf16 = 1000bf16;\nfn main() -> i32 { return 0; }\n";
+    let (_, _, d_ok, _) = eval_src(ok_src);
+    debug.assert(d_ok.len() == 0, "valid f16/bf16 consts produce no diagnostics");
+
+    let bad_src = "const F1: f16 = 65505.0;\nconst F2: f16 = 100000f16;\nconst B1: bf16 = 3.4e38;\nconst B2: bf16 = 1000000000000000000000000000000000000000bf16;\nconst F3: f32 = 1000000000000000000000000000000000000000f32;\nfn main() -> i32 { return 0; }\n";
+    let (_, _, d_bad, _) = eval_src(bad_src);
+    debug.assert(d_bad.len() == 5, "all five out-of-range float consts fail");
+    for i in 0..d_bad.len() {
+        debug.assert(d_bad.code.as_slice()[i] == 203, "E0203 float range error");
+    }
+}
+
+test fn nonplain_identity_casts_and_error_adt() {
+    let mut tab = types.Table.new();
+    let u32_ = tab.int(false, types.W_32);
+    let f32_ = tab.key(types.TK_FLOAT, 1, 0);
+    let b = tab.key(types.TK_BOOL, 0, 0);
+    let ch = tab.key(types.TK_CHAR, 0, 0);
+    let r = tab.mk_ref(false, u32_);
+    let p = tab.mk_ptr(false, u32_);
+    let m = tab.key(types.TK_MASK, 32, 4);
+
+    debug.assert(consteval.cast_ok(&tab, terminals.T_KW_AS, r, r), "plain identity ref allowed");
+    debug.assert(!consteval.cast_ok(&tab, terminals.T_AS_QUESTION, r, r), "r as? &u32 rejected");
+    debug.assert(!consteval.cast_ok(&tab, terminals.T_AS_PERCENT, r, r), "r as% &u32 rejected");
+    debug.assert(!consteval.cast_ok(&tab, terminals.T_AS_PERCENT, b, b), "b as% bool rejected");
+    debug.assert(!consteval.cast_ok(&tab, terminals.T_AS_QUESTION, ch, ch), "ch as? char rejected");
+    debug.assert(!consteval.cast_ok(&tab, terminals.T_AS_PERCENT, p, p), "p as% *const u32 rejected");
+    debug.assert(!consteval.cast_ok(&tab, terminals.T_AS_PERCENT, m, m), "m as% mask32x4 rejected");
+    debug.assert(!consteval.cast_ok(&tab, terminals.T_AS_PERCENT, f32_, f32_), "f as% f32 rejected");
+    debug.assert(consteval.cast_ok(&tab, terminals.T_AS_TILDE, f32_, f32_), "f as~ f32 allowed");
+    debug.assert(consteval.cast_ok(&tab, terminals.T_AS_PERCENT, u32_, u32_), "x as% u32 allowed");
+
+    tab.begin();
+    tab.push_garg(types.GA_ERROR, 0, 0);
+    let bad_adt = tab.intern(types.TK_ADT, 7, 0);
+    let ref_adt = tab.mk_ref(false, bad_adt);
+    debug.assert(consteval.has_error(&tab, bad_adt), "Adt with GA_ERROR is an error type");
+    debug.assert(consteval.has_error(&tab, ref_adt), "Ref to Adt with GA_ERROR is an error type");
+    tab.begin();
+    tab.push_garg(types.GA_VALUE, 0, 3);
+    let ok_adt = tab.intern(types.TK_ADT, 7, 0);
+    debug.assert(!consteval.has_error(&tab, ok_adt), "valid Adt is not an error type");
+
+    let (_, _, d_cast, _) = eval_src("const OK: u32 = 5u32 as% u32;\nconst C1: bool = true as% bool;\nconst C2: char = 'a' as| char;\nconst C3: f32 = 1.0f32 as% f32;\nconst C4: u32 = 1u32 as~ u32;\nfn main() -> i32 { return 0; }\n");
+    debug.assert(d_cast.len() == 4, "all four invalid const non-plain identity casts rejected");
+    for i in 0..d_cast.len() {
+        debug.assert(d_cast.code.as_slice()[i] == 204, "E0204 cast error");
+    }
+}
