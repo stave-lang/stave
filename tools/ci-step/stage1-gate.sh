@@ -96,7 +96,7 @@
 # files are removed once it passes, unless STAVE_GATE_KEEP=1.
 #
 # A program stage0's lowering refuses (a valid program it does not lower: it exits with its
-# refusal status, 2 or above, and leaves the `lir.txt` it had opened empty) is compared too:
+# refusal status, 2 or above, without writing `lir.txt`) is compared too:
 # stage1 must refuse it, with the same exit status and no `lir.txt`; a stage1 that refuses a
 # program stage0 lowers fails by its exit status. While stage1's lowering is partial it cannot
 # tell such a program. The roots where it does not are named in
@@ -461,8 +461,6 @@ if [ "${1:-}" = "--one" ]; then
   s1=0
   dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags
   # lowering is compared for the default target only
-  # (last in the list: stage0 writes the dumps in the list's order and stops at a program its
-  # lowering refuses, leaving an empty `lir.txt`)
   lir=0
   if [ "$#" = 0 ]; then
     lir=1
@@ -475,14 +473,14 @@ if [ "${1:-}" = "--one" ]; then
   listed=0
   case " $LIR_OPEN " in *" $rel "*) listed=1 ;; esac
   : > "$d/lir.reasons"
-  "$S0" build "$root" "$@" -o "$d/exe" --dump=$dumps --dump-dir "$d/0" >/dev/null 2>&1 || s0=$?
+  "$S0" build "$root" "$@" -o "$d/exe" --dump=$dumps --dump-dir "$d/0" >"$d/stage0.err" 2>&1 || s0=$?
   "$S1" build "$root" "$@" --dump=$dumps --dump-dir "$d/1" >"$d/stage1.err" 2>&1 || s1=$?
   over=0
   if grep -q '"code":"E0902".*"message":"type instance limit ' "$d/0/diags.txt" 2>/dev/null; then over=1; fi
-  # stage0's lowering refused the program: its refusal status, and the `lir.txt` it had opened
-  # left empty
+  # stage0's lowering refused the program: its refusal status, no `lir.txt`, and `lower`/`mono`
+  # named as the unimplemented stage
   refused=0
-  if [ "$lir" = 1 ] && [ "$s0" -ge 2 ] && [ -f "$d/0/lir.txt" ] && [ ! -s "$d/0/lir.txt" ]; then refused=1; fi
+  if [ "$lir" = 1 ] && [ "$s0" -ge 2 ] && [ ! -f "$d/0/lir.txt" ] && grep -qE '^stave: `(lower|mono)` is not implemented yet for this program:' "$d/stage0.err"; then refused=1; fi
   if [ "$s1" -gt 1 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/diags.txt" ]; then

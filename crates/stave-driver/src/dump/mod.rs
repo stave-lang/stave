@@ -188,6 +188,29 @@ fn over_budget(stage: DumpStage, out: &Output) -> bool {
     }
 }
 
+/// Whether `stage` has its inputs in `out` (before `File::create` is called).
+fn stage_available(stage: DumpStage, out: &Output) -> bool {
+    if over_budget(stage, out) {
+        return false;
+    }
+    match stage {
+        DumpStage::Tokens
+        | DumpStage::Items
+        | DumpStage::Ast
+        | DumpStage::Strings
+        | DumpStage::Names
+        | DumpStage::Diags
+        | DumpStage::Stats => true,
+        DumpStage::Sigs | DumpStage::Kinds | DumpStage::Types => out.typeck.is_some(),
+        DumpStage::Mir => out.borrowck.as_ref().and_then(|bc| bc.mir.as_ref()).is_some(),
+        DumpStage::Flow => out.borrowck.as_ref().and_then(|bc| bc.flow.as_ref()).is_some(),
+        DumpStage::Borrow => out.borrowck.is_some(),
+        DumpStage::Lir => !out.has_errors() && out.module.is_some() && out.lowered.is_some(),
+        DumpStage::Ir => !out.has_errors() && out.module.is_some(),
+        DumpStage::Opt => !out.has_errors() && out.module.is_some() && out.release,
+    }
+}
+
 /// Renders one dump into a byte vector.
 pub fn render_to_vec(stage: DumpStage, out: &Output) -> Result<Vec<u8>, DumpError> {
     let mut v = Vec::new();
@@ -201,31 +224,49 @@ pub fn emit_text(out: &Output) -> Result<String, DumpError> {
     ir::text(Level::Checked, out, true)
 }
 
-/// Writes `DIR/STAGE.txt` for every stage (the directory is created). `lir.txt`, `ir.txt`, and
-/// `opt.txt` are not written (an old one is removed) when the build has error diagnostics, nor
-/// `kinds.txt`, `types.txt`, and `mir.txt` past the type budget, nor `sigs.txt` when it passed in
-/// the signatures (stage-gates.md).
+/// Writes `DIR/STAGE.txt` for every available stage (the directory is created). `lir.txt`,
+/// `ir.txt`, and `opt.txt` are not written (an old one is removed) when the build has error
+/// diagnostics, nor `kinds.txt`, `types.txt`, and `mir.txt` past the type budget, nor `sigs.txt`
+/// when it passed in the signatures (stage-gates.md). Unavailable stages are not created (any old
+/// file is removed), remaining available stages are still written, and the first unavailable stage
+/// is reported as [`DumpError::NotRun`].
 pub fn write_dumps(out: &Output, stages: &[DumpStage], dir: &Path) -> Result<(), DumpError> {
     std::fs::create_dir_all(dir).map_err(|e| DumpError::Io(dir.to_path_buf(), e))?;
+    let mut not_run: Option<DumpStage> = None;
     for &s in stages {
         let path = dir.join(s.file_name());
-        if (matches!(s, DumpStage::Lir | DumpStage::Ir | DumpStage::Opt) && out.has_errors())
-            || over_budget(s, out)
-        {
+        let suppressed = (matches!(s, DumpStage::Lir | DumpStage::Ir | DumpStage::Opt) && out.has_errors())
+            || over_budget(s, out);
+        if suppressed || !stage_available(s, out) {
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(DumpError::Io(path, e)),
-                _ => continue,
+                _ => {}
             }
+            if !suppressed {
+                not_run.get_or_insert(s);
+            }
+            continue;
         }
         let f = std::fs::File::create(&path).map_err(|e| DumpError::Io(path.clone(), e))?;
         let mut w = io::BufWriter::with_capacity(1 << 20, f);
-        render(s, out, &mut w).map_err(|e| match e {
-            DumpError::Io(_, e) => DumpError::Io(path.clone(), e),
-            other => other,
-        })?;
-        w.flush().map_err(|e| DumpError::Io(path.clone(), e))?;
+        if let Err(e) = render(s, out, &mut w) {
+            drop(w);
+            let _ = std::fs::remove_file(&path);
+            match e {
+                DumpError::NotRun(st) => {
+                    not_run.get_or_insert(st);
+                    continue;
+                }
+                DumpError::Io(_, e) => return Err(DumpError::Io(path, e)),
+                other => return Err(other),
+            }
+        }
+        w.flush().map_err(|e| DumpError::Io(path, e))?;
     }
-    Ok(())
+    match not_run {
+        Some(s) => Err(DumpError::NotRun(s)),
+        None => Ok(()),
+    }
 }
 
 /// Files rendered per parallel batch (bounds memory on large corpora).
@@ -299,5 +340,40 @@ mod tests {
                 "borrow", "lir", "ir", "opt", "diags", "stats"
             ]
         );
+    }
+
+    #[test]
+    fn write_dumps_skips_not_run_files_and_writes_available_stages() {
+        let repo = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let lib = crate::shipped::Library::in_dir(repo);
+        let opts = crate::pipeline::Options::new(crate::pipeline::Goal::Parse).threads(Some(1));
+        let out = crate::pipeline::run(&repo.join("tests/conformance/dumps/valid_small/input"), &lib, &opts)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("stave_dump_not_run_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A stale file at a NotRun stage is removed and never replaced with a 0-byte file.
+        std::fs::write(dir.join("sigs.txt"), b"stale").unwrap();
+        let err = write_dumps(
+            &out,
+            &[
+                DumpStage::Tokens,
+                DumpStage::Sigs,
+                DumpStage::Mir,
+                DumpStage::Ir,
+                DumpStage::Diags,
+                DumpStage::Stats,
+            ],
+            &dir,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DumpError::NotRun(DumpStage::Sigs)), "{err}");
+        assert!(dir.join("tokens.txt").metadata().unwrap().len() > 0);
+        assert!(dir.join("diags.txt").is_file());
+        assert!(dir.join("stats.txt").metadata().unwrap().len() > 0);
+        assert!(!dir.join("sigs.txt").exists());
+        assert!(!dir.join("mir.txt").exists());
+        assert!(!dir.join("ir.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

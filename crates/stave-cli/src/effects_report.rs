@@ -22,8 +22,10 @@ use stave_driver::pipeline::{self, Goal, Options};
 use stave_sema::callgraph::NodeKind;
 use stave_sema::effects::Effects;
 
-use crate::args::Args;
-use crate::{EXIT_OK, EXIT_USAGE, EXIT_USER, internal_error, library, pkg_path, threads_from_env};
+use crate::args::{Args, DiagFormat};
+use crate::{
+    EXIT_OK, EXIT_USAGE, EXIT_USER, emit_diagnostics, internal_error, library, pkg_path, threads_from_env,
+};
 
 pub(crate) fn run(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let path = pkg_path(a);
@@ -51,17 +53,32 @@ pub(crate) fn run(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return EXIT_USAGE;
         }
     };
+    handle_output(a, &output, out, err)
+}
+
+pub(crate) fn handle_output(
+    a: &Args,
+    output: &pipeline::Output,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let format = if a.json { DiagFormat::Json } else { DiagFormat::Human };
+    if let Some(f @ Failure::Internal { .. }) = &output.failure {
+        if output.has_errors()
+            && let Err(code) = emit_diagnostics(output, format, err)
+        {
+            return code;
+        }
+        return internal_error(&f.to_string(), err);
+    }
     if let Some(f) = &output.failure
         && !output.has_errors()
     {
-        if matches!(f, Failure::Internal { .. }) {
-            return internal_error(&f.to_string(), err);
-        }
         let _ = writeln!(err, "stave: {f}");
         return EXIT_USAGE;
     }
     let report = match (&output.typeck, &output.effects) {
-        (Some(tc), Some(sets)) => match render(&output, tc, sets, a.json) {
+        (Some(tc), Some(sets)) => match render(output, tc, sets, a.json) {
             Ok(t) => Some(t),
             Err(e) => return internal_error(&e.to_string(), err),
         },
@@ -71,17 +88,9 @@ pub(crate) fn run(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = out.write_all(r.as_bytes());
     }
     if output.has_errors() {
-        let text = if a.json {
-            stave_diag::emit_json(&output.diagnostics, output.files())
-        } else {
-            stave_diag::emit_human(&output.diagnostics, output.files())
-        };
-        return match text {
-            Ok(t) => {
-                let _ = err.write_all(t.as_bytes());
-                EXIT_USER
-            }
-            Err(e) => internal_error(&e.to_string(), err),
+        return match emit_diagnostics(output, format, err) {
+            Ok(()) => EXIT_USER,
+            Err(code) => code,
         };
     }
     if report.is_none() {

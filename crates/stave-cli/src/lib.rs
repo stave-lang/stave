@@ -357,50 +357,42 @@ fn compile_steps(
     }
     prof::mark("emit-diagnostics");
 
-    if let Some(dir) = &a.dump_dir {
-        let stages: Vec<DumpStage> = a.dump.iter().filter_map(|s| DumpStage::parse(s)).collect();
-        match pool.install(|| dump::write_dumps(&output, &stages, dir)) {
-            Ok(()) => {}
-            Err(DumpError::Locate(e)) => return internal_error(&e.to_string(), err),
-            Err(DumpError::Internal(e)) => return internal_error(&e, err),
-            Err(DumpError::NotRun(DumpStage::Lir | DumpStage::Ir | DumpStage::Opt))
-                if output.failure.is_some() => {}
-            Err(e) => {
-                let _ = writeln!(err, "stave: {e}");
-                return EXIT_USAGE;
-            }
-        }
-    }
-
-    let mut program: Option<Executable> = None;
     let no_lib =
         (goal == Goal::Build).then_some("building a library (`kind = \"lib\"`) is not implemented yet");
-    let code = if let Some(code) = stopped(&output, no_lib, err) {
-        code
-    } else if let Some(img) = &output.image {
-        let done = if a.cmd == Cmd::Run {
-            // The program is named like the file `build` would write, and refused the same way.
-            default_out_name(&output, &path).and_then(|name| {
-                let x = Executable::new(&name, img.bytes())
-                    .map_err(|e| format!("cannot load the program: {e}"))?;
-                program = Some(x);
-                Ok(())
-            })
-        } else {
-            artifact_path(a, &output, &path)
-                .and_then(|p| img.write_file(&p).map_err(|e| format!("cannot write {}: {e}", p.display())))
-        };
-        match done {
-            Ok(()) => EXIT_OK,
-            Err(e) => {
-                let _ = writeln!(err, "stave: {e}");
-                EXIT_USAGE
+    let mut program: Option<Executable> = None;
+    let code = match write_dumps_and_stop(a, &output, no_lib, err, |stages, dir| {
+        pool.install(|| dump::write_dumps(&output, stages, dir))
+    }) {
+        Err(code) => return code,
+        Ok(Some(code)) => code,
+        Ok(None) => {
+            if let Some(img) = &output.image {
+                let done = if a.cmd == Cmd::Run {
+                    // The program is named like the file `build` would write, and refused the same way.
+                    default_out_name(&output, &path).and_then(|name| {
+                        let x = Executable::new(&name, img.bytes())
+                            .map_err(|e| format!("cannot load the program: {e}"))?;
+                        program = Some(x);
+                        Ok(())
+                    })
+                } else {
+                    artifact_path(a, &output, &path).and_then(|p| {
+                        img.write_file(&p).map_err(|e| format!("cannot write {}: {e}", p.display()))
+                    })
+                };
+                match done {
+                    Ok(()) => EXIT_OK,
+                    Err(e) => {
+                        let _ = writeln!(err, "stave: {e}");
+                        EXIT_USAGE
+                    }
+                }
+            } else if a.cmd == Cmd::Ir {
+                emit_ir(a, &output, stdout, err)
+            } else {
+                EXIT_OK
             }
         }
-    } else if a.cmd == Cmd::Ir {
-        emit_ir(a, &output, stdout, err)
-    } else {
-        EXIT_OK
     };
     prof::mark("write");
     let total_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -453,11 +445,45 @@ fn emit_diagnostics(output: &Output, format: DiagFormat, err: &mut dyn Write) ->
     }
 }
 
+/// Writes requested `--dump` stages, then checks [`stopped`] precedence before reporting any
+/// `NotRun` stage. `Err(code)` means dump I/O or rendering aborted before summary output;
+/// `Ok(Some(code))` means the pipeline or a `NotRun` stage stopped the run.
+fn write_dumps_and_stop(
+    a: &Args,
+    output: &Output,
+    no_lib: Option<&str>,
+    err: &mut dyn Write,
+    write: impl FnOnce(&[DumpStage], &Path) -> Result<(), DumpError>,
+) -> Result<Option<i32>, i32> {
+    let mut dump_not_run = None;
+    if let Some(dir) = &a.dump_dir {
+        let stages: Vec<DumpStage> = a.dump.iter().filter_map(|s| DumpStage::parse(s)).collect();
+        match write(&stages, dir) {
+            Ok(()) => {}
+            Err(DumpError::Locate(e)) => return Err(internal_error(&e.to_string(), err)),
+            Err(DumpError::Internal(e)) => return Err(internal_error(&e, err)),
+            Err(DumpError::NotRun(s)) => dump_not_run = Some(DumpError::NotRun(s)),
+            Err(e) => {
+                let _ = writeln!(err, "stave: {e}");
+                return Err(EXIT_USAGE);
+            }
+        }
+    }
+    if let Some(code) = stopped(output, no_lib, err) {
+        return Ok(Some(code));
+    }
+    if let Some(e) = dump_not_run {
+        let _ = writeln!(err, "stave: {e}");
+        return Ok(Some(EXIT_USAGE));
+    }
+    Ok(None)
+}
+
 /// The exit status of a run that ends with the pipeline: on a compiler bug (it wins over error
 /// diagnostics: a dropped one may be the only real error), on error diagnostics, on a library
 /// root when `no_lib` says why one is refused, and on any other failure. A reason that is no
 /// diagnostic goes to `err`. `None`: the output can be used.
-fn stopped(output: &Output, no_lib: Option<&str>, err: &mut dyn Write) -> Option<i32> {
+pub(crate) fn stopped(output: &Output, no_lib: Option<&str>, err: &mut dyn Write) -> Option<i32> {
     if let Some(f @ Failure::Internal { .. }) = &output.failure {
         return Some(internal_error(&f.to_string(), err));
     }
@@ -471,6 +497,18 @@ fn stopped(output: &Output, no_lib: Option<&str>, err: &mut dyn Write) -> Option
     };
     let _ = writeln!(err, "stave: {why}");
     Some(EXIT_USAGE)
+}
+
+/// Emits error diagnostics (in `--json` or human form) and applies [`stopped`] precedence so
+/// `Failure::Internal` always wins over `output.has_errors()`.
+pub(crate) fn stop_on_failure_or_errors(output: &Output, json: bool, err: &mut dyn Write) -> Option<i32> {
+    if output.has_errors() {
+        let format = if json { DiagFormat::Json } else { DiagFormat::Human };
+        if let Err(code) = emit_diagnostics(output, format, err) {
+            return Some(code);
+        }
+    }
+    stopped(output, None, err)
 }
 
 /// `stave ir emit`: the IR text of the lowered program, in the emit form, to `-o FILE` or stdout.
@@ -554,6 +592,53 @@ pub fn render_timings(timings: &[StageTiming], total_ms: f64, format: DiagFormat
     s
 }
 
+fn exit_rank(code: i32) -> u8 {
+    match code {
+        EXIT_ICE => 3,
+        EXIT_USER => 2,
+        EXIT_USAGE => 1,
+        _ => 0,
+    }
+}
+
+fn combine_exit(current: i32, next: i32) -> i32 {
+    if exit_rank(next) > exit_rank(current) { next } else { current }
+}
+
+fn harness_failure(f: Failure, err: &mut dyn Write) -> i32 {
+    match f {
+        Failure::Internal { .. } => internal_error(&format!("test fns: {f}"), err),
+        Failure::Unsupported { .. } | Failure::NoMain | Failure::Target(_) | Failure::NoHostTarget => {
+            let _ = writeln!(err, "stave: test fns: {f}");
+            EXIT_USAGE
+        }
+    }
+}
+
+fn handle_harness(
+    res: Result<harness::TestFnReport, HarnessError>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    match res {
+        Ok(r) => {
+            let _ = out.write_all(r.render().as_bytes());
+            if r.failed() == 0 { EXIT_OK } else { EXIT_USER }
+        }
+        // The conformance run reported the diagnostics already.
+        Err(HarnessError::Diagnostics) => EXIT_USER,
+        Err(HarnessError::Failure(f)) => harness_failure(f, err),
+        Err(HarnessError::Io(e)) => {
+            let _ = writeln!(err, "stave: test fns: {e}");
+            EXIT_USER
+        }
+        Err(HarnessError::Selection(e)) => {
+            let _ = writeln!(err, "stave: {e}");
+            EXIT_USAGE
+        }
+    }
+}
+
 /// `stave test [DIR]`: the conformance runner over DIR (default `.`) with the stage0 compiler.
 fn test(
     a: &Args,
@@ -562,11 +647,31 @@ fn test(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let root = pkg_path(a);
     let lib = match library(err) {
         Ok(l) => l,
         Err(code) => return code,
     };
+    test_with(a, threads, selection, lib, out, err, |root, lib, opts, sel| {
+        let pool = pipeline::thread_pool(threads).map_err(|e| e.to_string())?;
+        Ok(harness::run(&pool, root, lib, opts, sel))
+    })
+}
+
+fn test_with(
+    a: &Args,
+    threads: Option<usize>,
+    selection: &Selection,
+    lib: Library,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    run_harness: impl FnOnce(
+        &Path,
+        &Library,
+        &Options,
+        harness::Selection<'_>,
+    ) -> Result<Result<harness::TestFnReport, HarnessError>, String>,
+) -> i32 {
+    let root = pkg_path(a);
     let start = Instant::now();
     let mut compiler = match stage0::Stage0::new(threads, lib.clone()) {
         Ok(c) => c,
@@ -597,17 +702,9 @@ fn test(
         }
     };
     let _ = out.write_all(report.render().as_bytes());
-    let mut ok = report.is_success();
-    let mut usage = false;
+    let mut code = if report.is_success() { EXIT_OK } else { EXIT_USER };
     // A package: its `test fn`s too.
     if root.join("stave.toml").is_file() {
-        let pool = match pipeline::thread_pool(threads) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = writeln!(err, "stave: {e}");
-                return EXIT_USAGE;
-            }
-        };
         let mut opts = Options::new(Goal::Check).threads(threads);
         opts.target = Some(a.target.triple);
         opts.release = a.release;
@@ -618,41 +715,24 @@ fn test(
             input: a.input,
             timeout,
         };
-        match harness::run(&pool, &root, &lib, &opts, sel) {
-            Ok(r) => {
-                let _ = out.write_all(r.render().as_bytes());
-                ok &= r.failed() == 0;
-            }
-            // The conformance run reported the diagnostics already.
-            Err(HarnessError::Diagnostics) => ok = false,
-            Err(HarnessError::Failure(f)) => {
-                let _ = writeln!(err, "stave: test fns: {f}");
-                ok = false;
-            }
-            Err(HarnessError::Io(e)) => {
-                let _ = writeln!(err, "stave: test fns: {e}");
-                ok = false;
-            }
-            Err(HarnessError::Selection(e)) => {
+        let res = match run_harness(&root, &lib, &opts, sel) {
+            Ok(r) => r,
+            Err(e) => {
                 let _ = writeln!(err, "stave: {e}");
-                usage = true;
+                return EXIT_USAGE;
             }
-        }
+        };
+        let next = handle_harness(res, out, err);
+        code = combine_exit(code, next);
     } else if let Some(i) = a.input {
         let _ =
             writeln!(err, "stave: --input {i}: {} is not a package, so it has no test fn", display(&root));
-        usage = true;
+        code = combine_exit(code, EXIT_USAGE);
     }
     note_fallback(&mut false, err);
     let ms = start.elapsed().as_millis() as u64;
     let _ = writeln!(err, "{}", select::summary_line(selection, ms));
-    if usage {
-        EXIT_USAGE
-    } else if ok {
-        EXIT_OK
-    } else {
-        EXIT_USER
-    }
+    code
 }
 
 fn display(p: &Path) -> String {
@@ -835,5 +915,293 @@ mod tests {
         assert_eq!(guarded(|| panic!("boom")), EXIT_ICE);
         assert_eq!(guarded(|| 0), EXIT_OK);
         assert_eq!(guarded(|| 1), EXIT_USER);
+    }
+
+    fn parse_args(argv: &[&str]) -> Args {
+        let v: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+        match args::parse(&v).unwrap() {
+            Parsed::Args(a) => *a,
+            _ => unreachable!(),
+        }
+    }
+
+    fn repo() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn run_pipeline_on(rel: &str, goal: Goal) -> Output {
+        let lib = Library::in_dir(&repo());
+        let opts = Options::new(goal).threads(Some(1));
+        pipeline::run(&repo().join(rel), &lib, &opts).unwrap()
+    }
+
+    #[test]
+    fn secondary_subcommands_ice_beats_diagnostics() {
+        let mut output = run_pipeline_on("tests/conformance/effects/unknown_effect.stv", Goal::Check);
+        assert!(output.has_errors());
+        assert!(output.typeck.is_some());
+        output.failure = Some(pipeline::Stage::Typeck)
+            .map(|stage| Failure::Internal { stage, message: "synthetic ice".to_string() });
+
+        for (name, call) in [
+            (
+                "effects",
+                effects_report::handle_output as fn(&Args, &Output, &mut dyn Write, &mut dyn Write) -> i32,
+            ),
+            ("loops", loops_report::handle_output),
+            ("unsafe-report", unsafe_report::handle_output),
+        ] {
+            for flag in [&[][..], &["--json"][..]] {
+                let mut argv = vec![name];
+                argv.extend_from_slice(flag);
+                let a = parse_args(&argv);
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let code = call(&a, &output, &mut out, &mut err);
+                let err_s = String::from_utf8(err).unwrap();
+                assert_eq!(code, EXIT_ICE, "{name} {flag:?}: {err_s}");
+                assert!(out.is_empty(), "{name} {flag:?} wrote stdout on ICE");
+                assert!(err_s.contains("internal compiler error: typeck failed: synthetic ice"), "{err_s}");
+            }
+        }
+
+        for flag in [&[][..], &["--json"][..]] {
+            let mut argv = vec!["dup"];
+            argv.extend_from_slice(flag);
+            let a = parse_args(&argv);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = dup::handle_output(&a, &output, None, &mut out, &mut err);
+            let err_s = String::from_utf8(err).unwrap();
+            assert_eq!(code, EXIT_ICE, "dup {flag:?}: {err_s}");
+            assert!(out.is_empty());
+            assert!(err_s.contains("internal compiler error: typeck failed: synthetic ice"), "{err_s}");
+        }
+    }
+
+    #[test]
+    fn unsafe_report_handles_unsupported_without_panicking() {
+        let mut output = run_pipeline_on("tests/conformance/dumps/valid_small/input", Goal::Parse);
+        output.diagnostics.clear();
+        output.failure = Some(Failure::Unsupported {
+            stage: pipeline::Stage::Typeck,
+            message: "unimplemented syntax at src/main.stv:1:1".to_string(),
+        });
+        assert!(output.typeck.is_none());
+
+        let a = parse_args(&["unsafe-report"]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = unsafe_report::handle_output(&a, &output, &mut out, &mut err);
+        let err_s = String::from_utf8(err).unwrap();
+        assert_eq!(code, EXIT_USAGE, "{err_s}");
+        assert!(out.is_empty());
+        assert!(err_s.contains("not implemented yet"), "{err_s}");
+        assert!(!err_s.contains("internal compiler error"), "{err_s}");
+    }
+
+    #[test]
+    fn fix_aborts_before_writing_on_internal_error() {
+        let dir = std::env::temp_dir().join(format!("stave_fix_ice_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("main.stv");
+        let initial = "struct Marker;\n\nfn main() -> i32 {\n    return 0;\n}\n";
+        std::fs::write(&file, initial).unwrap();
+
+        let lib = Library::in_dir(&repo());
+        let base_opts = Options::new(Goal::Check).threads(Some(1));
+        let path_s = file.display().to_string();
+
+        // Round 0 finds an exact fix (E0026), round 1 hits Failure::Internal + errors: must not write.
+        let a = parse_args(&["fix", &path_s]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut round = 0usize;
+        let code = fix::run_with(
+            &a,
+            &mut out,
+            &mut err,
+            |opts| {
+                round += 1;
+                let mut o = pipeline::run(&file, &lib, opts).unwrap();
+                if round >= 2 {
+                    o.failure = Some(Failure::Internal {
+                        stage: pipeline::Stage::Borrowck,
+                        message: "round 1 ice".to_string(),
+                    });
+                }
+                o
+            },
+            base_opts.clone(),
+        );
+        let err_s = String::from_utf8(err).unwrap();
+        assert_eq!(code, EXIT_ICE, "{err_s}");
+        assert!(out.is_empty());
+        assert!(err_s.contains("internal compiler error: borrowck failed: round 1 ice"), "{err_s}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), initial);
+
+        // Round 0 hits Failure::Internal alongside the exact fix: must abort before applying or writing.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = fix::run_with(
+            &a,
+            &mut out,
+            &mut err,
+            |opts| {
+                let mut o = pipeline::run(&file, &lib, opts).unwrap();
+                assert!(o.has_errors());
+                o.failure = Some(Failure::Internal {
+                    stage: pipeline::Stage::Typeck,
+                    message: "round 0 ice".to_string(),
+                });
+                o
+            },
+            base_opts,
+        );
+        let err_s = String::from_utf8(err).unwrap();
+        assert_eq!(code, EXIT_ICE, "{err_s}");
+        assert!(out.is_empty());
+        assert!(err_s.contains("internal compiler error: typeck failed: round 0 ice"), "{err_s}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), initial);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_dumps_and_stop_precedence() {
+        let pool = pipeline::thread_pool(Some(1)).unwrap();
+        let tmp = std::env::temp_dir().join(format!("stave_dump_stop_prec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 1. Failure::Internal beats NotRun(Sigs) and has_errors() -> EXIT_ICE (3).
+        let mut out_ice = run_pipeline_on("tests/conformance/dumps/unbalanced/input", Goal::Parse);
+        assert!(out_ice.has_errors() && out_ice.typeck.is_none());
+        out_ice.failure = Some(Failure::Internal {
+            stage: pipeline::Stage::Typeck,
+            message: "ice with not_run".to_string(),
+        });
+        let d1 = tmp.join("ice");
+        let a1 = parse_args(&["check", "--dump=tokens,sigs,diags", "--dump-dir", &d1.display().to_string()]);
+        let mut err = Vec::new();
+        let res = write_dumps_and_stop(&a1, &out_ice, None, &mut err, |stages, dir| {
+            pool.install(|| dump::write_dumps(&out_ice, stages, dir))
+        });
+        let err_s = String::from_utf8(err).unwrap();
+        assert_eq!(res, Ok(Some(EXIT_ICE)), "{err_s}");
+        assert!(err_s.contains("internal compiler error: typeck failed: ice with not_run"), "{err_s}");
+        assert!(d1.join("tokens.txt").metadata().unwrap().len() > 0);
+        assert!(d1.join("diags.txt").is_file());
+        assert!(!d1.join("sigs.txt").exists());
+
+        // 2. has_errors() beats NotRun(Sigs) -> EXIT_USER (1), without reporting NotRun.
+        let mut out_err = run_pipeline_on("tests/conformance/dumps/unbalanced/input", Goal::Parse);
+        assert!(out_err.has_errors() && out_err.typeck.is_none());
+        out_err.failure = None;
+        let d2 = tmp.join("err");
+        let a2 = parse_args(&["check", "--dump=tokens,sigs,diags", "--dump-dir", &d2.display().to_string()]);
+        let mut err = Vec::new();
+        let res = write_dumps_and_stop(&a2, &out_err, None, &mut err, |stages, dir| {
+            pool.install(|| dump::write_dumps(&out_err, stages, dir))
+        });
+        let err_s = String::from_utf8(err).unwrap();
+        assert_eq!(res, Ok(Some(EXIT_USER)), "{err_s}");
+        assert!(err_s.is_empty(), "{err_s}");
+        assert!(d2.join("tokens.txt").is_file());
+        assert!(d2.join("diags.txt").is_file());
+        assert!(!d2.join("sigs.txt").exists());
+
+        // 3. Failure::Unsupported beats NotRun(Sigs) -> EXIT_USAGE (2) with the Unsupported reason.
+        let mut out_unsup = run_pipeline_on("tests/conformance/dumps/valid_small/input", Goal::Parse);
+        out_unsup.diagnostics.clear();
+        out_unsup.failure = Some(Failure::Unsupported {
+            stage: pipeline::Stage::Typeck,
+            message: "unsupported at main.stv:1:1".to_string(),
+        });
+        let d3 = tmp.join("unsup");
+        let a3 = parse_args(&["check", "--dump=tokens,sigs,diags", "--dump-dir", &d3.display().to_string()]);
+        let mut err = Vec::new();
+        let res = write_dumps_and_stop(&a3, &out_unsup, None, &mut err, |stages, dir| {
+            pool.install(|| dump::write_dumps(&out_unsup, stages, dir))
+        });
+        let err_s = String::from_utf8(err).unwrap();
+        assert_eq!(res, Ok(Some(EXIT_USAGE)), "{err_s}");
+        assert!(err_s.contains("not implemented yet"), "{err_s}");
+        assert!(!err_s.contains("the run stopped before its stage"), "{err_s}");
+        assert!(d3.join("tokens.txt").is_file());
+        assert!(d3.join("diags.txt").is_file());
+        assert!(!d3.join("sigs.txt").exists());
+
+        // 4. No pipeline failure or error: NotRun(Ir) is reported without leaving 0-byte ir.txt.
+        let out_check = run_pipeline_on("tests/conformance/dumps/valid_small/input", Goal::Check);
+        assert!(out_check.failure.is_none() && !out_check.has_errors() && out_check.module.is_none());
+        let d4 = tmp.join("not_run");
+        let a4 = parse_args(&["check", "--dump=tokens,ir", "--dump-dir", &d4.display().to_string()]);
+        let mut err = Vec::new();
+        let res = write_dumps_and_stop(&a4, &out_check, None, &mut err, |stages, dir| {
+            pool.install(|| dump::write_dumps(&out_check, stages, dir))
+        });
+        let err_s = String::from_utf8(err).unwrap();
+        assert_eq!(res, Ok(Some(EXIT_USAGE)), "{err_s}");
+        assert!(err_s.contains("dump `ir`: the run stopped before its stage"), "{err_s}");
+        assert!(d4.join("tokens.txt").is_file());
+        assert!(!d4.join("ir.txt").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_exit_precedence_with_harness_failures() {
+        let tmp = std::env::temp_dir().join(format!("stave_test_prec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let pass_pkg = tmp.join("pass");
+        std::fs::create_dir_all(pass_pkg.join("src")).unwrap();
+        std::fs::write(pass_pkg.join("stave.toml"), "name = \"pass\"\nkind = \"bin\"\n").unwrap();
+        std::fs::write(pass_pkg.join("src/main.stv"), "fn main() -> i32 {\n    return 0;\n}\n").unwrap();
+
+        let fail_pkg = tmp.join("fail");
+        std::fs::create_dir_all(fail_pkg.join("src")).unwrap();
+        std::fs::write(fail_pkg.join("stave.toml"), "name = \"fail\"\nkind = \"bin\"\n").unwrap();
+        std::fs::write(fail_pkg.join("src/main.stv"), "//~ EXIT 1\nfn main() -> i32 {\n    return 0;\n}\n")
+            .unwrap();
+
+        let lib = Library::in_dir(&repo());
+        let sel = Selection::Stage0Forced;
+
+        let run_case = |pkg: &Path, err_to_return: Failure| {
+            let a = parse_args(&["test", &pkg.display().to_string()]);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = test_with(&a, Some(1), &sel, lib.clone(), &mut out, &mut err, |_, _, _, _| {
+                Ok(Err(HarnessError::Failure(err_to_return)))
+            });
+            (code, String::from_utf8(err).unwrap())
+        };
+
+        // Failure::Internal exits 3 regardless of whether conformance passed or failed.
+        let (code, err_s) = run_case(
+            &pass_pkg,
+            Failure::Internal { stage: pipeline::Stage::Lower, message: "synthetic ice".to_string() },
+        );
+        assert_eq!(code, EXIT_ICE, "{err_s}");
+        assert!(err_s.contains("internal compiler error: test fns: lower failed: synthetic ice"), "{err_s}");
+
+        let (code, err_s) = run_case(
+            &fail_pkg,
+            Failure::Internal { stage: pipeline::Stage::Typeck, message: "synthetic ice".to_string() },
+        );
+        assert_eq!(code, EXIT_ICE, "{err_s}");
+        assert!(err_s.contains("internal compiler error: test fns: typeck failed: synthetic ice"), "{err_s}");
+
+        // Non-Internal failures exit 2 when conformance passes, and lose to conformance failure (1).
+        for f in [
+            Failure::Unsupported { stage: pipeline::Stage::Codegen, message: "extern".to_string() },
+            Failure::NoMain,
+            Failure::Target(Triple::GpuSm86),
+            Failure::NoHostTarget,
+        ] {
+            let (code, err_s) = run_case(&pass_pkg, f.clone());
+            assert_eq!(code, EXIT_USAGE, "{f:?}: {err_s}");
+            assert!(err_s.contains("stave: test fns:"), "{err_s}");
+
+            let (code, err_s) = run_case(&fail_pkg, f.clone());
+            assert_eq!(code, EXIT_USER, "{f:?}: {err_s}");
+            assert!(err_s.contains("stave: test fns:"), "{err_s}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
