@@ -42,11 +42,7 @@ fn evex_rejects_ud_mask_and_zeroing_forms() {
         EOp::Pmovd2m,
         EOp::Pmovq2m,
     ] {
-        let rm = if matches!(op, EOp::MovntpsSt | EOp::MovntpdSt | EOp::MovntdqSt) {
-            m
-        } else {
-            ERm::R(2)
-        };
+        let rm = if matches!(op, EOp::MovntpsSt | EOp::MovntpdSt | EOp::MovntdqSt) { m } else { ERm::R(2) };
         assert!(a.evex(Ev::new(op, EVL::L256, 1, 0, rm).mask(k1, false)).is_err(), "{op:?}");
         assert!(a.evex(Ev::new(op, EVL::L256, 1, 0, rm).mask(k1, true)).is_err(), "{op:?}");
         assert!(a.evex(Ev::new(op, EVL::L256, 1, 0, rm).mask(k0, true)).is_err(), "{op:?}");
@@ -56,14 +52,9 @@ fn evex_rejects_ud_mask_and_zeroing_forms() {
     for op in [EOp::Cmpps, EOp::Cmppd, EOp::Pcmpeqd, EOp::Pcmpgtq, EOp::Pcmpb, EOp::Ptestmd] {
         assert!(a.evex(Ev::new(op, EVL::L256, 1, 2, ERm::R(3)).mask(k1, true).imm(0)).is_err());
     }
-    for op in [
-        EOp::Movdqu8St,
-        EOp::Movdqu16St,
-        EOp::Movdqu32St,
-        EOp::Movdqu64St,
-        EOp::Movdqa32St,
-        EOp::Movdqa64St,
-    ] {
+    for op in
+        [EOp::Movdqu8St, EOp::Movdqu16St, EOp::Movdqu32St, EOp::Movdqu64St, EOp::Movdqa32St, EOp::Movdqa64St]
+    {
         assert!(a.evex(Ev::new(op, EVL::L256, 1, 0, m).mask(k1, true)).is_err());
     }
 

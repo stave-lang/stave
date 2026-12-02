@@ -475,8 +475,8 @@ fn inputs(p: &Prog, ty: TypeId) -> Vec<In> {
     if ty == t.f16 {
         [
             0x0000u16, 0x8000, 0x3c00, 0xbc00, 0x3800, 0xb800, 0x3e00, 0x4100, 0xc100, 0x4300, 0x319a,
-            0x5640, 0x7bff, 0xfbff, 0x0001, 0x8001, 0x03ff, 0x0400, 0x7c00, 0xfc00, 0x7e00, 0xfe00,
-            0x7d00, 0xfd55, 0x3555, 0x3c01,
+            0x5640, 0x7bff, 0xfbff, 0x0001, 0x8001, 0x03ff, 0x0400, 0x7c00, 0xfc00, 0x7e00, 0xfe00, 0x7d00,
+            0xfd55, 0x3555, 0x3c01,
         ]
         .into_iter()
         .map(In::F16)
@@ -484,8 +484,8 @@ fn inputs(p: &Prog, ty: TypeId) -> Vec<In> {
     } else if ty == t.bf16 {
         [
             0x0000u16, 0x8000, 0x3f80, 0xbf80, 0x3f00, 0xbf00, 0x3fc0, 0x4020, 0xc020, 0x4060, 0x3dcc,
-            0x437f, 0x4780, 0x4f00, 0x5f00, 0x5f01, 0xdf00, 0x7f7f, 0xff7f, 0x0001, 0x8001, 0x007f,
-            0x0080, 0x7f80, 0xff80, 0x7fc0, 0xffc0, 0x7f81, 0xff99, 0x4049,
+            0x437f, 0x4780, 0x4f00, 0x5f00, 0x5f01, 0xdf00, 0x7f7f, 0xff7f, 0x0001, 0x8001, 0x007f, 0x0080,
+            0x7f80, 0xff80, 0x7fc0, 0xffc0, 0x7f81, 0xff99, 0x4049,
         ]
         .into_iter()
         .map(In::BF16)
@@ -717,13 +717,22 @@ fn half_scalars_abi_and_precision() {
     let t = p.t;
     let f16_ref = p.m.types.ref_(true, t.f16);
     let bf16_ref = p.m.types.ref_(true, t.bf16);
+    let f32_ref = p.m.types.ref_(true, t.f32);
     let u16_ptr = p.m.types.ptr(false, t.u16);
+    let u32_ptr = p.m.types.ptr(false, t.u32);
     let out_raw = |p: &Prog, b: &mut FuncBuilder, v: stave_ir::Value, pr: TypeId| {
         let s = b.slot(pr);
         b.store(s, v);
         let q = b.cast(CastKind::Exact, u16_ptr, s);
         let raw = b.load(t.u16, q);
         p.out(b, raw, t.u16);
+    };
+    let out_raw32 = |p: &Prog, b: &mut FuncBuilder, v: stave_ir::Value| {
+        let s = b.slot(f32_ref);
+        b.store(s, v);
+        let q = b.cast(CastKind::Exact, u32_ptr, s);
+        let raw = b.load(t.u32, q);
+        p.out(b, raw, t.u32);
     };
     let tup = p.m.types.tuple(vec![t.u8, t.f16, t.bf16, t.u32]);
     let arr = p.m.types.array(t.bf16, 4);
@@ -821,6 +830,23 @@ fn half_scalars_abi_and_precision() {
         }
         b.ret(Some(acc.into()));
     });
+    let mut clo_params = params.clone();
+    clo_params.push(t.usize);
+    let abi_clo = p.func("app.habi_clo", &clo_params, Some(t.f64), |b, _| {
+        let args: Vec<Operand> = (0..params.len()).map(|k| b.param(k).unwrap().into()).collect();
+        let r = b.call(abi_fn, Some(t.f64), &args).unwrap();
+        b.ret(Some(r.into()));
+    });
+    let bf_to_f32 = p.func("app.bf_to_f32", &[t.bf16], Some(t.f32), |b, _| {
+        let x = b.param(0).unwrap();
+        let r = b.cast(CastKind::Exact, t.f32, x);
+        b.ret(Some(r.into()));
+    });
+    let bf_to_f16 = p.func("app.bf_to_f16", &[t.bf16], Some(t.f16), |b, _| {
+        let x = b.param(0).unwrap();
+        let r = b.cast(CastKind::Round, t.f16, x);
+        b.ret(Some(r.into()));
+    });
     let rot_fn = p.func("app.hrot", &[t.f16, t.f16, t.bf16, t.bf16, t.usize], Some(t.bf16), |b, _| {
         let (a0, a1, b0, b1, n) = (
             b.param(0).unwrap(),
@@ -897,6 +923,14 @@ fn half_scalars_abi_and_precision() {
             let r = b.call(u64_probe, Some(t.bf16), &[arg]).unwrap();
             out_raw(p, b, r, bf16_ref);
         }
+        // Dynamic bf16 -> f32 / f16 NaN quietening and canonicalization (raw bits)
+        for &bits in &[0x0000u16, 0x8000, 0x0001, 0x3f80, 0x7f80, 0xff80, 0x7fc0, 0x7fc1, 0x7f81, 0xff99] {
+            let arg = b.konst(stave_ir::Const::BF16(bits));
+            let f32v = b.call(bf_to_f32, Some(t.f32), &[arg]).unwrap();
+            out_raw32(p, b, f32v);
+            let f16v = b.call(bf_to_f16, Some(t.f16), &[arg]).unwrap();
+            out_raw(p, b, f16v, f16_ref);
+        }
         // Aggregates + memory (tuple, array, enum) carrying raw half floats incl. sNaNs
         let f16_snan = b.konst(stave_ir::Const::F16(0x7d55));
         let bf16_snan = b.konst(stave_ir::Const::BF16(0xff99));
@@ -921,7 +955,7 @@ fn half_scalars_abi_and_precision() {
         out_raw(p, b, eg1, bf16_ref);
         // Calls with 15 args (direct + indirect CallInd) and block-param rotation
         let zero = b.int(0);
-        let fnv = b.fn_make(fnty, abi_fn, zero);
+        let fnv = b.fn_make(fnty, abi_clo, zero);
         let mut args = vec![
             b.konst(stave_ir::Const::F16(0x3c00)),
             b.konst(stave_ir::Const::F16(0x4000)),

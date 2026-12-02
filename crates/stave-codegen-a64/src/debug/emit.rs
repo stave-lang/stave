@@ -1654,9 +1654,12 @@ impl<'a, 'm> Gen<'a, 'm> {
                     _ => Err(bad(format!("%{} ({k:?}) as a scalar", v.0))),
                 }
             }
-            Operand::Const(_) => {
-                Ok(PSrc::Imm(self.int_bits(o).or(self.half_bits(o)).or(self.float_bits(o)).ok_or_else(|| bad("constant"))?))
-            }
+            Operand::Const(_) => Ok(PSrc::Imm(
+                self.int_bits(o)
+                    .or(self.half_bits(o))
+                    .or(self.float_bits(o))
+                    .ok_or_else(|| bad("constant"))?,
+            )),
             Operand::Func(f) => Ok(PSrc::Func(f)),
             _ => Err(bad("string or type operand as a scalar")),
         }

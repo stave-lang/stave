@@ -453,7 +453,9 @@ fn rejects_x86_intrinsics_and_unsupported_types() {
         p.set_main(|_, _| {});
         build_image(&p.m, &BuildConfig::new(None)).unwrap();
 
-        let ops: &[(&str, fn(&mut stave_ir::FuncBuilder, stave_ir::TypeId, stave_ir::TypeId, stave_ir::TypeId))] = &[
+        type BuildHalfOp =
+            fn(&mut stave_ir::FuncBuilder, stave_ir::TypeId, stave_ir::TypeId, stave_ir::TypeId);
+        let ops: &[(&str, BuildHalfOp)] = &[
             ("vec_add", |b, h, vh, _| {
                 let (x, y) = (b.param(0).unwrap(), b.param(1).unwrap());
                 let r = b.op(Op::Vec(stave_ir::simd::VecOp::Add), vh, &[x.into(), y.into()]);
@@ -513,7 +515,8 @@ fn rejects_x86_intrinsics_and_unsupported_types() {
             let g = if name == "vec_reduce_add_ordered" {
                 p.func(&format!("app.{name}"), &params, Some(ret), |b, _| {
                     let (x, init) = (b.param(0).unwrap(), b.param(1).unwrap());
-                    let r = b.op(Op::Vec(stave_ir::simd::VecOp::ReduceAddOrdered), h, &[x.into(), init.into()]);
+                    let r =
+                        b.op(Op::Vec(stave_ir::simd::VecOp::ReduceAddOrdered), h, &[x.into(), init.into()]);
                     b.ret(Some(r.into()));
                 })
             } else {

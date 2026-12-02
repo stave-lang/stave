@@ -451,7 +451,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                     let start = if op == WidenHi { half } else { 0 };
                     for k in 0..half {
                         self.a.umov(Lane::H, S15, a, start + k)?;
-                        self.a.shift_imm(Shift::Lsl, W, S15, S15, 16)?;
+                        self.bf16_bits_to_f32(S15, S15)?;
                         self.a.ins_gpr(Lane::S, rd, k, S15)?;
                     }
                     return self.set_v(v, rd);
@@ -1155,8 +1155,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.lane_get(g, a, from.lane, k, from.signed())?;
                 Payload::G(g)
             };
-            let dst =
-                if ts.is_fp() { Payload::F(self.tmp_f()?, ts.fp()) } else { Payload::G(self.tmp_g()?) };
+            let dst = if ts.is_fp() { Payload::F(self.tmp_f()?, ts.fp()) } else { Payload::G(self.tmp_g()?) };
             let ok = self.cast_core(kind, fs, ts, src, dst)?;
             match dst {
                 Payload::G(g) => self.a.ins_gpr(to.lane, rd, k, g)?,

@@ -362,7 +362,7 @@ fn shape_ops() {
                             f,
                             Some(wv),
                             vargs(vt, a),
-                            O::V(wt, Canon::Any),
+                            O::V(wt, Canon::Quiet),
                         );
                     }
                 }
@@ -871,7 +871,7 @@ fn casts() {
                     if !cast_allowed(kind, from.cast_ty(), to.cast_ty()) {
                         continue;
                     }
-                    let canon = if from == to { Canon::Exact } else { Canon::Any };
+                    let canon = if from == to { Canon::Exact } else { Canon::Quiet };
                     for n in [2u32, 4, 8, 16] {
                         let (fv, tv) = (VT { l: from, n }, VT { l: to, n });
                         if !fv.fits() || !tv.fits() {

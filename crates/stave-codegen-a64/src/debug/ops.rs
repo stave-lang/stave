@@ -821,10 +821,23 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
-    /// Widens the 16-bit float in bits `0..16` of `ra` to `f32` in `rd` (clobbers `x15`).
+    /// Converts `bf16` bits in the low 16 bits of `ra` to `f32` bits in `rd`, canonicalizing any
+    /// NaN to a quiet NaN with the same sign (`0x7fc0_0000 | sign`) (clobbers `x15-x17`).
+    pub(super) fn bf16_bits_to_f32(&mut self, ra: Reg, rd: Reg) -> R<()> {
+        self.a.shift_imm(Shift::Lsl, W, S15, ra, 16)?;
+        self.a.logic_imm(Logic::And, W, S16, S15, 0x7fff_ffff)?;
+        self.a.mov_imm(W, S17, 0x7f80_0000)?;
+        self.a.cmp(W, S16, S17)?;
+        self.a.logic_imm(Logic::And, W, S16, S15, 0x8000_0000)?;
+        self.a.logic_imm(Logic::Orr, W, S16, S16, 0x7fc0_0000)?;
+        self.a.csel(W, rd, S16, S15, Cond::Hi)?;
+        Ok(())
+    }
+
+    /// Widens the 16-bit float in bits `0..16` of `ra` to `f32` in `rd` (clobbers `x15-x17`).
     pub(super) fn half_to_f32(&mut self, ra: Reg, rd: VReg, bf16: bool) -> R<()> {
         if bf16 {
-            self.a.shift_imm(Shift::Lsl, W, S15, ra, 16)?;
+            self.bf16_bits_to_f32(ra, S15)?;
             self.a.fmov_from_gpr(Fp::S, rd, S15)?;
         } else {
             self.a.fmov_from_gpr(Fp::S, rd, ra)?;
@@ -1438,8 +1451,9 @@ impl<'a, 'm> Gen<'a, 'm> {
         let back = self.tmp_f()?;
         let back_g = self.tmp_g()?;
         // Reject infinities before converting back, since fcvtzs/fcvtzu saturate them into int bounds.
-        self.a.logic_imm(Logic::And, X, ok, rd, 0x7c00)?;
-        self.a.cmp_imm(X, ok, 0x7c00)?;
+        self.a.logic_imm(Logic::And, W, ok, rd, 0x7c00)?;
+        self.a.mov_imm(W, S15, 0x7c00)?;
+        self.a.cmp(W, ok, S15)?;
         self.a.cset(W, ok, Cond::Ne)?;
         self.a.fcvt_from_f16(Fp::D, back, t);
         if signed {
