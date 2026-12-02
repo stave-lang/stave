@@ -1650,7 +1650,8 @@ impl<'a> FnCx<'a> {
                 self.f.b.store(taken, z);
                 let l =
                     self.new_temp(at, Home::Rest(s, taken), true, crate::drops::value_key(&self.icx, iter));
-                let arr = Place { base: Base::Mem(s, st), proj: Vec::new(), ty: at, root: Some(l) };
+                let arr =
+                    Place { base: Base::Mem(s, st), proj: Vec::new(), ty: at, root: Some(l), shared: false };
                 self.counted_loop(f, pat, body, us, z, n, false, Some(Seq::Owned(arr, taken, iter)));
                 self.pop_scope();
             }
@@ -1700,7 +1701,7 @@ impl<'a> FnCx<'a> {
         self.f.loops.push(LoopCx { head, exit, scope, kind: kind.clone(), marks });
         self.push_scope();
         let item = match seq {
-            None => Some(Place { base: Base::Val(i, ty), proj: Vec::new(), ty, root: None }),
+            None => Some(Place { base: Base::Val(i, ty), proj: Vec::new(), ty, root: None, shared: false }),
             Some(Seq::Ref(v, pt)) => {
                 let (inner, m, _) = self.pointee(pt).unwrap_or((TypeId::NONE, false, false));
                 let elem = match self.kind(inner) {
@@ -1711,7 +1712,7 @@ impl<'a> FnCx<'a> {
                 let a = self.op2(Op::ElemAddr, et, v, i);
                 // the binding borrows its element through the sequence's reference
                 let a = self.borrowed(a, et);
-                Some(Place { base: Base::Val(a, et), proj: Vec::new(), ty: et, root: None })
+                Some(Place { base: Base::Val(a, et), proj: Vec::new(), ty: et, root: None, shared: false })
             }
             Some(Seq::Val(mut p, iter)) => {
                 let elem = match self.kind(p.ty) {
@@ -1737,7 +1738,13 @@ impl<'a> FnCx<'a> {
                 p.proj.push(Proj::Elem(i, elem, tok));
                 p.ty = elem;
                 self.take(&p).map(|x| {
-                    let item = Place { base: Base::Val(x, elem), proj: Vec::new(), ty: elem, root: None };
+                    let item = Place {
+                        base: Base::Val(x, elem),
+                        proj: Vec::new(),
+                        ty: elem,
+                        root: None,
+                        shared: false,
+                    };
                     self.owned_for(pat, item, true, Made::tok(self.icx.a(f)))
                 })
             }
@@ -1915,7 +1922,8 @@ impl<'a> FnCx<'a> {
                     let _ = self.pat(vb, item, Mode::Move, None, false);
                 }
                 if let Some(&mb) = binds.get(1) {
-                    let mp = Place { base: Base::Val(m, mt), proj: Vec::new(), ty: mt, root: None };
+                    let mp =
+                        Place { base: Base::Val(m, mt), proj: Vec::new(), ty: mt, root: None, shared: false };
                     let _ = self.pat(mb, mp, Mode::Move, None, false);
                 }
                 if let Some(b) = tbody {
@@ -1937,7 +1945,13 @@ impl<'a> FnCx<'a> {
                 let a = self.op2(Op::ElemAddr, ep, s, j);
                 let xv = Operand::Value(self.f.b.load(Self::ir(lane), a));
                 if let Some(&xb) = binds.first() {
-                    let xp = Place { base: Base::Val(xv, lane), proj: Vec::new(), ty: lane, root: None };
+                    let xp = Place {
+                        base: Base::Val(xv, lane),
+                        proj: Vec::new(),
+                        ty: lane,
+                        root: None,
+                        shared: false,
+                    };
                     let _ = self.pat(xb, xp, Mode::Move, None, false);
                 }
                 if let Some(b) = tbody {
@@ -1980,7 +1994,7 @@ impl<'a> FnCx<'a> {
         tok: u32,
     ) -> Place {
         if !by_ref {
-            return Place { base: Base::Val(x, vt), proj: Vec::new(), ty: vt, root: None };
+            return Place { base: Base::Val(x, vt), proj: Vec::new(), ty: vt, root: None, shared: false };
         }
         let slot = self.new_slot(vt);
         // each chunk is a new temporary, and the binding a borrow of it
@@ -1989,12 +2003,18 @@ impl<'a> FnCx<'a> {
         if !matches!(self.kind(bind_t), TypeKind::Ref { mutable: true, .. }) {
             let st = self.t_ref(true, vt);
             let p = self.convert_ptr(slot, st, bind_t);
-            return Place { base: Base::Val(p, bind_t), proj: Vec::new(), ty: bind_t, root: None };
+            return Place {
+                base: Base::Val(p, bind_t),
+                proj: Vec::new(),
+                ty: bind_t,
+                root: None,
+                shared: false,
+            };
         }
         let d = self.f.scopes.len();
         self.f.write_backs.push((d, WriteBack { slot, vt, s, i, mask, tok }));
         let r = self.borrowed(slot, bind_t);
-        Place { base: Base::Val(r, bind_t), proj: Vec::new(), ty: bind_t, root: None }
+        Place { base: Base::Val(r, bind_t), proj: Vec::new(), ty: bind_t, root: None, shared: false }
     }
 
     fn slice_ref_ty(&mut self, mutable: bool, elem: Ty) -> Ty {
@@ -2033,7 +2053,13 @@ impl<'a> FnCx<'a> {
                     self.pop_scope();
                     return;
                 };
-                Place { base: Base::Mem(v, it.ty), proj: Vec::new(), ty: inner, root: None }
+                Place {
+                    base: Base::Mem(v, it.ty),
+                    proj: Vec::new(),
+                    ty: inner,
+                    root: None,
+                    shared: it.shared,
+                }
             }
             _ => {
                 let t = it.ty;
@@ -2054,7 +2080,7 @@ impl<'a> FnCx<'a> {
                 if root.is_none() {
                     bare = Some((s, st));
                 }
-                Place { base: Base::Mem(s, st), proj: Vec::new(), ty: t, root }
+                Place { base: Base::Mem(s, st), proj: Vec::new(), ty: t, root, shared: false }
             }
         };
         self.iter_loop_over(f, pat, body, it);
@@ -2108,7 +2134,7 @@ impl<'a> FnCx<'a> {
         };
         let (s, z) = (self.int(self.g.opt_some as i128), self.int(0));
         let x = self.opn(Op::EnumGet, xt, &[rv, s, z]);
-        let item = Place { base: Base::Val(x, xt), proj: Vec::new(), ty: xt, root: None };
+        let item = Place { base: Base::Val(x, xt), proj: Vec::new(), ty: xt, root: None, shared: false };
         let item = self.owned_for(pat, item, true, Made::tok(self.icx.a(f)));
         self.bind_pat(pat, item);
         self.block(body);
@@ -2179,7 +2205,8 @@ impl<'a> FnCx<'a> {
                 TypeKind::Ref { mutable, .. } => {
                     let v = self.peek(&p)?;
                     let t = p.ty;
-                    p = self.deref(v, t);
+                    let s = p.shared;
+                    p = self.deref_from(v, t, s);
                     mode = match mode {
                         Mode::Move => Mode::Ref(mutable),
                         Mode::Ref(m) => Mode::Ref(m && mutable),

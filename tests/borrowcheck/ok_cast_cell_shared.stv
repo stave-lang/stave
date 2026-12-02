@@ -1,0 +1,42 @@
+//~ BORROWCHECK ok
+// Casting a `&mut Cell<T>` reached through `&` to `*const Cell<T>` reads the field as `&` (with
+// interior-mutable `Cell` permissions) rather than creating a `Mut` child tag under `&`.
+import std.cell;
+
+view struct SC {
+    pub m: &mut cell.Cell<u32>,
+}
+
+view struct S2 {
+    pub m: &mut &mut cell.Cell<u32>,
+}
+
+fn check_double_deref(r: &S2) -> u32 {
+    let p = (*r.m) as *const cell.Cell<u32>;
+    (*r.m).set(45u32);
+    return unsafe("p points to live Cell via live r") (*p).get();
+}
+
+fn check_ref_ref(r: &&mut cell.Cell<u32>) -> u32 {
+    let p = (*r) as *const cell.Cell<u32>;
+    (*r).set(55u32);
+    return unsafe("p points to live Cell via live r") (*p).get();
+}
+
+fn main() -> i32 {
+    let mut c = cell.Cell::<u32>.new(10u32);
+    let s = SC.{ m: &mut c };
+    let r = &s;
+    let p = r.m as *const cell.Cell<u32>;
+    r.m.set(30u32);
+    let k = unsafe("p points to live c via live r") (*p).get();
+
+    let mut mc = &mut c;
+    let s2 = S2.{ m: &mut mc };
+    let a = check_double_deref(&s2);
+    let b = check_ref_ref(&mc);
+    if k == 30u32 && a == 45u32 && b == 55u32 {
+        return 0;
+    }
+    return 1;
+}

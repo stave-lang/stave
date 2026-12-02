@@ -309,7 +309,15 @@ impl mb.Builder {
             self.pop_value();
             return;
         }
-        if consteval.tk(x.t, x.tree.tok.as_slice()[pat]) == terminals.T_UNDERSCORE {
+        let mut up = pat;
+        loop {
+            let ua = x.tree.tok.as_slice()[up];
+            if consteval.tk(x.t, ua) != terminals.T_L_PAREN { break; }
+            let uks = x.tree.kids.row(up);
+            if uks.len() != 1 || consteval.tk(x.t, x.mate[ua as usize] - 1) == terminals.T_COMMA { break; }
+            up = self.base + uks[0] as usize;
+        }
+        if consteval.tk(x.t, x.tree.tok.as_slice()[up]) == terminals.T_UNDERSCORE {
             if tag == mb.V_PLACE {
                 let i = self.v_tag.len() - 1;
                 self.read_resolved(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], false, init);

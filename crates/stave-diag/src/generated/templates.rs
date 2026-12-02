@@ -3423,7 +3423,7 @@ pub(super) static ENTRIES: &[Entry] = &[
         code: "E0503",
         severity: Severity::Error,
         area: "borrow",
-        rule: "assignment to an immutable binding or through `&` (case `shared-ref` also: `&mut` of a place behind `&`, a `&mut` chunk binding over a `&` source); a cast to `*mut T` of a `&mut` place behind `&` (case `shared-ref-cast`); assignment to, `&mut` of, or a `&mut self` call on a `static` or a part of one, whatever expression names it (parentheses, `unsafe(..) e`) (case `static`); case `temporary`: an assignment (`=` or a compound `op=`) whose target is not a place rooted in a local, a `static`, or a dereference: a part of a call result, literal, `const`, value `if` / `match`, or other temporary, which the statement drops (a `&mut` of a temporary is a borrow, not a target)",
+        rule: "assignment to an immutable binding or through `&` (case `shared-ref` also: `&mut` of a place behind `&`, a `&mut` chunk binding over a `&` source); a cast chain with a `*mut T` step on a `&mut` place behind `&` (case `shared-ref-cast`); assignment to, `&mut` of, or a `&mut self` call on a `static` or a part of one, whatever expression names it (parentheses, `unsafe(..) e`) (case `static`); case `temporary`: an assignment (`=` or a compound `op=`) whose target is not a place rooted in a local, a `static`, or a dereference: a part of a call result, literal, `const`, value `if` / `match`, or other temporary, which the statement drops (a `&mut` of a temporary is a borrow, not a target)",
         retired: false,
         located: true,
         holes: &[

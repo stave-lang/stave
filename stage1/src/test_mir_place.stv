@@ -56,6 +56,17 @@ const X_READ_ONLY_INDEX: &str = "t0 int u 32\nt1 int u size\nt2 ref t5\nt3 ref m
 const X_TRY_MID: &str = "t0 int u 32\nt1 adt @O t0\nt2 adt @O t3\nt3 adt @P\nlocal l0 param0 5 t2 - - - -\nlocal l1 temp 15 t2 18 stmt 1514:1515 -\nlocal l2 temp 15 t3 18 stmt 1514:1515 -\nlocal l3 temp 17 t1 18 stmt 1510:1518 -\nblock b0 branch b1 b2\n  15 assign l1 init use copy l0 15\nblock b1 return\n  15 assign l2 init use copy l1 15\n  17 assign l3 init agg[copy l2.f0:t0 15]\n  17 return copy l3 17\nblock b2 return\n  15 return copy l1 15\n";
 const X_CONST_FIELD: &str = "t0 int u 32\nt1 adt @P\nlocal l0 temp 4 t1 5 stmt 1296:1296 -\nblock b0 return\n  4 assign l0 init use const 4\n  4 return copy l0.f0:t0 4\n";
 
+const EXTRA_SRC: &str = "import std.vec;\n\ntype PtrConst = *const u32;\n\nstruct P { pub a: u32, pub b: u32 }\n\nimpl Copy for P {}\n\nview struct V { pub m: &mut u32 }\n\nenum E { A(u32) }\n\nfn id_mut(m: &mut u32) -> &mut u32 from m { return m; }\n\nfn cast_shared_behind(r: &V) -> *const u32 { return r.m as *const u32; }\n\nfn cast_mut_writable(m: &mut u32) -> *const u32 { return m as *const u32; }\n\nfn cast_alias_const(m: &mut u32) -> usize { return m as PtrConst as usize; }\n\nfn cast_fresh_temp(x: &mut u32) -> *const u32 { return id_mut(x) as *const u32; }\n\nfn discard_deref_wild(r: &mut u32) { let _ = *r; }\n\nfn discard_paren_wild(r: &mut u32) { let (_) = r; }\n\nfn discard_match_one(r: &E) {\n    match *r {\n        E.A(_) => {}\n    }\n}\n\nfn discard_match_ref(r: &mut u32) {\n    match r {\n        _ => {}\n    }\n}\n\nfn discard_vec_wild(v: vec.Vec<P>) { let P.{ a: _, b: _ } = v[0]; }\n";
+const X_CAST_SHARED_BEHIND: &str = "t0 int u 32\nt1 ref t4\nt2 ref mut t0\nt3 ptr const t0\nt4 adt @V\nlocal l0 param0 4 t1 - - - -\nlocal l1 temp 17 t3 18 stmt - -\nblock b0 return\n  17 assign l1 init pure[copy l0.*.f0:t2 12]\n  17 return copy l1 17\n";
+const X_CAST_MUT_WRITABLE: &str = "t0 int u 32\nt1 ref mut t0\nt2 ptr const t0\nlocal l0 param0 4 t1 - - - -\nlocal l1 temp - t1 17 stmt - -\nlocal l2 temp 16 t2 17 stmt - -\nloan L0 16 l0.*m:t0 - mut,cast\nblock b0 return\n  16 assign l1 init ref-mut l0.*m:t0 L0\n  16 assign l2 init pure[copy l1 11]\n  16 return copy l2 16\n";
+const X_CAST_ALIAS_CONST: &str = "t0 int u 32\nt1 int u size\nt2 ref mut t0\nlocal l0 param0 4 t2 - - - -\nlocal l1 temp - t2 15 stmt - -\nlocal l2 temp 14 t1 15 stmt - -\nloan L0 14 l0.*m:t0 - mut,cast\nblock b0 return\n  14 assign l1 init ref-mut l0.*m:t0 L0\n  14 assign l2 init pure[copy l1 9]\n  14 return copy l2 14\n";
+const X_CAST_FRESH_TEMP: &str = "t0 int u 32\nt1 ref mut t0\nt2 ptr const t0\nlocal l0 param0 4 t1 - - - -\nlocal l1 temp - t1 20 stmt - -\nlocal l2 temp 14 t1 20 stmt 150:153 -\nlocal l3 temp 19 t2 20 stmt - -\nloan L0 12 l0.*m:t0 - mut\nblock b0 return\n  12 assign l1 init ref-mut l0.*m:t0 L0\n  14 assign l2 init call[move l1 12] tok 151 flows [0] stores[]\n  19 assign l3 init pure[move l2 14]\n  19 return copy l3 19\n";
+const X_DISCARD_DEREF_WILD: &str = "t0 int u 32\nt1 ref mut t0\nlocal l0 param0 4 t1 - - - -\nblock b0 return\n  8 read copy l0 8\n  11 return const 11\n";
+const X_DISCARD_PAREN_WILD: &str = "t0 int u 32\nt1 ref mut t0\nlocal l0 param0 4 t1 - - - -\nblock b0 return\n  11 return const 11\n";
+const X_DISCARD_MATCH_ONE: &str = "t0 ref t1\nt1 adt @E\nlocal l0 param0 4 t0 - - - -\nblock b0 branch b1\nblock b1 goto b2\n  9 read copy l0.*:t1 9\nblock b2 return\n  15 return const 15\n";
+const X_DISCARD_MATCH_REF: &str = "t0 int u 32\nt1 ref mut t0\nlocal l0 param0 4 t1 - - - -\nblock b0 branch b1\n  6 read copy l0 6\nblock b1 goto b2\nblock b2 return\n  13 return const 13\n";
+const X_DISCARD_VEC_WILD: &str = "t0 adt @W t1\nt1 adt @P\nlocal l0 param0 5 t0 - - - -\nblock b0 return\n  14 read copy l0 14\n  5 drop l0\n  17 return const 17\ndrop end local 5 @W always\n";
+
 struct Run {
     o: test_kit.Out,
     sg: sigs.Sigs,
@@ -65,11 +76,15 @@ struct Run {
 
 // The program through the checker, the kinds, and the builder, with its `mir` dump.
 fn run() -> Run {
+    return run_with(SRC);
+}
+
+fn run_with(src: &str) -> Run {
     let mut k = test_kit.kit();
     let p = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(p, "std", s);
-    k.file(p, "main", SRC);
+    k.file(p, "main", src);
     k.file(s, "core", CORE);
     k.file(s, "vec", VEC);
     let o = k.run();
@@ -144,7 +159,7 @@ fn built(r: &Run, name: &str, want: &str) -> bool {
             continue;
         }
         let c = b[i + 1];
-        let adt = if c == 68 then "D" else if c == 80 then "P" else if c == 81 then "Q" else if c == 86 then "V" else if c == 79 then "Option" else if c == 82 then "Result" else "Vec";
+        let adt = if c == 68 then "D" else if c == 69 then "E" else if c == 80 then "P" else if c == 81 then "Q" else if c == 86 then "V" else if c == 79 then "Option" else if c == 82 then "Result" else "Vec";
         w.push(100);
         text.push_u32(&mut w, named(r, adt));
         i = i + 2;
@@ -281,4 +296,17 @@ test fn printed_lines() {
     text.push_u32(&mut w, named(&r, "D"));
     w.extend_from_slice(mem.str_bytes("\nlocal l0 param0 - t0 - - - -\nlocal l1 temp - t0 - - - -\nlocal l2 bind - t1 - - - -\nloan L0 - l0.*:t1 L1 reserved\nloan L1 - l2.v1:0:t1 - capture\nloan L2 - l0.*:t1 - mut\nblock b0 unreachable\n  - activate l1 L0 L2\n  - assign l1 init call[copy l0.*.c2:t1 -] tok - flows all stores[]\n"));
     debug.assert(text.eq(got.as_slice(), w.as_slice()), "columns, variant fields, loans by first mention");
+}
+
+test fn cast_chains_and_discarded_places() {
+    let r = run_with(EXTRA_SRC);
+    debug.assert(built(&r, "cast_shared_behind", X_CAST_SHARED_BEHIND), "`r.m as *const u32` behind `&` reads without a cast loan");
+    debug.assert(built(&r, "cast_mut_writable", X_CAST_MUT_WRITABLE), "writable `m as *const u32` emits `mut,cast`");
+    debug.assert(built(&r, "cast_alias_const", X_CAST_ALIAS_CONST), "type alias `m as PtrConst` emits `mut,cast`");
+    debug.assert(built(&r, "cast_fresh_temp", X_CAST_FRESH_TEMP), "fresh temp `id_mut(x) as *const u32` moves without `mut,cast`");
+    debug.assert(built(&r, "discard_deref_wild", X_DISCARD_DEREF_WILD), "`let _ = *r;` reads `r`");
+    debug.assert(built(&r, "discard_paren_wild", X_DISCARD_PAREN_WILD), "`let (_) = r;` does not dereference `r`");
+    debug.assert(built(&r, "discard_match_one", X_DISCARD_MATCH_ONE), "`match *r { E.A(_) => {} }` reads `r`");
+    debug.assert(built(&r, "discard_match_ref", X_DISCARD_MATCH_REF), "`match r { _ => {} }` reads `r` (`peel_refs = true`)");
+    debug.assert(built(&r, "discard_vec_wild", X_DISCARD_VEC_WILD), "`Vec<P>` wildcard destructuring builds without pre-existing `&[P]`");
 }

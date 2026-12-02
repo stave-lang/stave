@@ -1914,12 +1914,26 @@ impl<'a, 'b> Builder<'a, 'b> {
         if matches!(v, V::Never) || !self.open() {
             return;
         }
-        if icx.is(icx.a(pat), Term::Underscore) {
+        let mut inner = pat;
+        loop {
+            let a = icx.a(inner);
+            if !icx.is(a, Term::LParen) {
+                break;
+            }
+            let close = icx.close(a);
+            let sub = icx.kids_vec(inner);
+            if sub.len() == 1 && !icx.is(close - 1, Term::Comma) {
+                inner = sub[0];
+            } else {
+                break;
+            }
+        }
+        if icx.is(icx.a(inner), Term::Underscore) {
             if let V::P(p) = &v {
                 let span = self.span(init);
                 self.read_resolved(p, false, span, init);
             }
-            return; // `let _ = e;` moves nothing; a temporary is dropped at the end of the statement
+            return; // `let _ = e;` (and `let (_) = e;`) moves nothing; a temporary is dropped at the end of the statement
         }
         let Some(p) = self.place_of(v, init) else { return };
         let before = self.cur.map_or(0, |b| self.body.blocks[b as usize].stmts.len());

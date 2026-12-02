@@ -633,16 +633,24 @@ and fn ABI are unchanged, and it has no effect (`without`).
 
 ## §3 A `&mut` place cast to a raw pointer
 
-- `p as *mut T` with `p` a `&mut` place reads `p` and makes the pointer as the reborrow
-  `&mut *p` would (borrow-model M6, M11): it needs what that reborrow needs, so behind a `&`
-  (`r.m as *mut T` with `r: &S`, `*r as *mut T` with `r: &&mut T`) it is E0503
-  `shared-ref-cast`, as `&mut *r.m as *mut T` is E0503 `shared-ref`. Reason: a `&mut` reached
-  through a `&` is read-only (M7), and a `*mut` made from it may not write.
-- `p as *const T` reads the place: it is allowed behind a `&`.
-- A cast chain in one expression is judged by its final type: `r.m as *const T as *mut T` is
-  the `*mut` cast (E0503 behind a `&`). A `*const T` stored first and cast later is accepted
-  by the checker; a write through the pointer made from it is reported by borrow tracking (the
-  pointer carries the `&` tag of the read, M7).
+- Any cast chain on a `&mut` place `p` whose first step targets a raw pointer (`p as *mut T`,
+  `p as *const T`, `p as *const T as usize`, `p as *mut T as *const T`) reads `p` rather than
+  moving it, unless `p` is a fresh temporary value (`id_mut(&mut x) as *const T`, which moves
+  the temporary) or `p` is reached through a `&` without a `*mut` step.
+- On a writable `&mut` place `p`, the cast reborrows `&mut *p` as the pointer's origin
+  (borrow-model M6, M11): `p` stays usable once the pointer is no longer used through a live
+  `&` borrow, and any live `&` into `*p` conflicts (E0501).
+- Behind a `&` (`r.m` with `r: &S`, `*r` with `r: &&mut T`), any `*mut` step anywhere in the
+  cast chain (`r.m as *mut T`, `r.m as *const T as *mut T`, `r.m as *mut T as *const T`,
+  `r.m as *mut T as usize`) is E0503 `shared-ref-cast`, as `&mut *r.m` is E0503 `shared-ref`.
+  Reason: a `&mut` reached through a `&` is read-only (M7), and a `*mut` made from it may not
+  write.
+- Behind a `&`, a cast chain on `p` whose first step targets `*const T` and that has no
+  `*mut` step anywhere in the chain reads `p`: the pointer carries the `&` tag of the read
+  (M7). A `*const T` stored first and cast to `*mut T` later is accepted by the checker; a
+  write through the pointer made from it is reported by borrow tracking (M7).
+- A cast chain whose first step does not target a raw pointer (`p as &mut T as *const T`)
+  evaluates `p` by value (moving `p`, or E0504 behind `&`).
 
 ## §3 A `&mut` given where a reference of another form is wanted
 
