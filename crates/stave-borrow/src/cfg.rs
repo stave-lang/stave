@@ -253,6 +253,8 @@ pub enum StmtKind {
         active: LoanId,
     },
     Read(Operand),
+    /// Reads the prefixes evaluated to find an otherwise unconsumed place (`resolving = true`).
+    ReadPrefix(Operand),
     Drop(Place),
     StorageDead(LocalId),
     Return(Operand),
@@ -809,7 +811,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             };
             match &kind {
                 StmtKind::Assign { rv, .. } => crate::loans::for_each_op(rv, &mut note),
-                StmtKind::Read(o) | StmtKind::Return(o) => note(o),
+                StmtKind::Read(o) | StmtKind::ReadPrefix(o) | StmtKind::Return(o) => note(o),
                 _ => {}
             }
             if !moved.is_empty() {
@@ -1175,6 +1177,19 @@ impl<'a, 'b> Builder<'a, 'b> {
         for h in holds {
             let r = self.op_of_place(h, span, u32::MAX, false);
             self.push(StmtKind::Read(r), span, u32::MAX);
+        }
+    }
+
+    /// Reads the prefixes evaluated to reach `p` (peeling reference layers when a pattern or
+    /// `match` does) so discarded or unconsumed place expressions still check the words they load.
+    fn read_resolved(&mut self, p: &Place, peel_refs: bool, span: Span, n: u32) {
+        if !self.open() {
+            return;
+        }
+        let target = if peel_refs { self.peel(p.clone(), Mode::Move).0 } else { p.clone() };
+        for q in self.resolved_prefixes(&target) {
+            let op = self.op_of_place(q, span, n, false);
+            self.push(StmtKind::ReadPrefix(op), span, n);
         }
     }
 
@@ -1900,10 +1915,19 @@ impl<'a, 'b> Builder<'a, 'b> {
             return;
         }
         if icx.is(icx.a(pat), Term::Underscore) {
+            if let V::P(p) = &v {
+                let span = self.span(init);
+                self.read_resolved(p, false, span, init);
+            }
             return; // `let _ = e;` moves nothing; a temporary is dropped at the end of the statement
         }
         let Some(p) = self.place_of(v, init) else { return };
-        self.destructure(pat, p, Mode::Move, init);
+        let before = self.cur.map_or(0, |b| self.body.blocks[b as usize].stmts.len());
+        self.destructure(pat, p.clone(), Mode::Move, init);
+        if self.cur.is_some_and(|b| self.body.blocks[b as usize].stmts.len() == before) {
+            let span = self.span(init);
+            self.read_resolved(&p, true, span, init);
+        }
     }
 
     fn expr_stmt(&mut self, es: u32) {
@@ -2000,7 +2024,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             return;
         }
         let Some(&e) = kids.first() else { return };
-        let _ = self.expr(e);
+        if let V::P(p) = self.expr(e) {
+            let span = self.span(e);
+            self.read_resolved(&p, false, span, e);
+        }
     }
 
     /// Whether the target `v` of an assignment (`=` or a compound `op=`) is a place rooted in a
@@ -2526,6 +2553,15 @@ impl<'a, 'b> Builder<'a, 'b> {
         let arms = &kids[1..];
         let sv = self.expr(scrut);
         let Some(sp) = self.place_of(sv, scrut) else { return V::Never };
+        let touches = arms.iter().any(|&arm| {
+            let ak = icx.kids_vec(arm);
+            ak.len() >= 3
+                || ak.first().is_some_and(|&ap| icx.kids_vec(ap).into_iter().any(|p| self.pat_touches(p)))
+        });
+        if !touches {
+            let sspan = self.span(scrut);
+            self.read_resolved(&sp, true, sspan, scrut);
+        }
         let rty = if is_expr { self.nty(n) } else { TypeId::NONE };
         let result = if is_expr {
             let t = self.temp(rty, n);
@@ -2650,6 +2686,57 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.goto(meet);
         }
         self.switch_to(meet);
+    }
+
+    /// Whether matching pattern `p` reads or binds anything in MIR (guards, literals, variants,
+    /// constants, or named bindings).
+    fn pat_touches(&mut self, p: u32) -> bool {
+        let mut stack = vec![p];
+        let icx = self.icx;
+        while let Some(q) = stack.pop() {
+            let a = icx.a(q);
+            if icx.is(a, Term::Underscore) {
+                continue;
+            }
+            if icx.is(a, Term::KwMut) {
+                return true;
+            }
+            let kids = icx.kids_vec(q);
+            if kids.first().is_some_and(|&l0| icx.kind(l0) == Some(NodeKind::Literal)) {
+                return true;
+            }
+            if icx.is(a, Term::LParen) {
+                stack.extend(kids);
+                continue;
+            }
+            if !icx.is(a, Term::Ident) {
+                return true;
+            }
+            let e = icx.chain_end(a);
+            let has_paren = icx.is(e + 1, Term::LParen);
+            let has_rec = icx.is(e + 1, Term::DotLBrace);
+            if e == a && !has_paren && !has_rec {
+                return true;
+            }
+            let Some(Res::Decl(d)) = icx.uses(q).last().map(|u| u.res) else { return true };
+            if self.tys.prog.decl(d).map(|x| x.kind) != Some(DeclKind::Struct) {
+                return true;
+            }
+            if has_rec {
+                for fp in kids {
+                    if icx.kind(fp) != Some(NodeKind::FieldPat) {
+                        continue;
+                    }
+                    match icx.child(fp, NodeKind::Pattern) {
+                        Some(sub_p) => stack.push(sub_p),
+                        None => return true,
+                    }
+                }
+            } else if has_paren {
+                stack.extend(kids);
+            }
+        }
+        false
     }
 
     /// Binds a whole pattern `p` against place `src`. A pattern that binds a non-Copy part of
@@ -3369,29 +3456,45 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let Some(&first) = kids.first() else { return V::Const };
                 let v = self.expr(first);
                 let ty = self.nty(n);
-                // a `&mut T` place cast to `*mut` is `&mut *place` (a fresh `&mut` temporary is
-                // judged where it was made): behind a `&` it is E0503, as the reborrow is
+                let Some(&first_tn) = kids.get(1) else {
+                    let Some(op) = self.operand(v, first) else { return V::Never };
+                    return self.put_temp(Rvalue::Pure(vec![op]), ty, n);
+                };
+                let first_ty = self.nty(first_tn);
+                if first_ty.is_none() {
+                    return self.no_value("a cast step without a type");
+                }
+                let any_mut = kids[1..]
+                    .iter()
+                    .any(|&k| matches!(self.tys.kind(self.nty(k)), TypeKind::Ptr { mutable: true, .. }));
+                // A non-temporary `&mut T` place whose first cast step targets a raw pointer is a
+                // reborrow (`&mut *place` unless it reaches `&` with no `*mut` step, where it reads).
                 if let V::P(p) = &v
-                    && matches!(self.tys.kind(ty), TypeKind::Ptr { mutable: true, .. })
+                    && matches!(self.tys.kind(first_ty), TypeKind::Ptr { .. })
                     && let Some((inner, DerefKind::Mut)) = self.tys.deref(p.ty)
                     && !(p.proj.is_empty() && self.body.locals.get(p.local as usize).is_some_and(|l| l.temp))
                 {
-                    let span = self.span(n);
-                    let (r, _) =
-                        self.borrow(p.clone().with(Proj::Deref(DerefKind::Mut), inner), true, false, span, n);
-                    if let Some(l) = self.body.loans.last_mut() {
-                        l.cast = true;
+                    let target = p.clone().with(Proj::Deref(DerefKind::Mut), inner);
+                    let shared_behind = matches!(
+                        crate::check::mutability(&self.body, &target),
+                        Err((crate::check::Fixed::Shared, _))
+                    );
+                    if any_mut || !shared_behind {
+                        let span = self.span(n);
+                        let (r, _) = self.borrow(target, true, false, span, n);
+                        if let Some(l) = self.body.loans.last_mut() {
+                            l.cast = true;
+                        }
+                        let Some(op) = self.read(r, first) else { return V::Never };
+                        return self.put_temp(Rvalue::Pure(vec![op]), ty, n);
                     }
-                    let Some(op) = self.read(r, first) else { return V::Never };
+                    let Some(op) = self.read(v, first) else { return V::Never };
                     return self.put_temp(Rvalue::Pure(vec![op]), ty, n);
                 }
-                // a cast whose result can hold borrows or is not Copy is a use of the operand:
-                // the result borrows what the operand borrows, and the operand moves
+                let Some(op) = self.operand(v, first) else { return V::Never };
                 if self.tys.ref_like(ty) || !self.tys.is_copy(ty) {
-                    let Some(op) = self.operand(v, first) else { return V::Never };
                     return self.put_temp(Rvalue::Use(op), ty, n);
                 }
-                let Some(op) = self.read(v, first) else { return V::Never };
                 self.put_temp(Rvalue::Pure(vec![op]), ty, n)
             }
             NodeKind::Unary => self.unary(n),
@@ -4523,7 +4626,7 @@ fn decide_drops(body: &mut Body, drops: &[DropStmt]) {
         };
         match k {
             StmtKind::Assign { rv, .. } => crate::loans::for_each_op(rv, |o| moved(o, st)),
-            StmtKind::Read(o) | StmtKind::Return(o) => moved(o, st),
+            StmtKind::Read(o) | StmtKind::ReadPrefix(o) | StmtKind::Return(o) => moved(o, st),
             StmtKind::Drop(p) if p.proj.is_empty() => st.uninit(idx(p.local)),
             StmtKind::StorageDead(l) => st.uninit(idx(*l)),
             _ => {}

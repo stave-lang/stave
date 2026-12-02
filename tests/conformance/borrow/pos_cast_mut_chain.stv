@@ -1,0 +1,48 @@
+//~ EXIT 0
+// A `&mut` place reached behind `&` casts cleanly to `*const`; a writable `&mut` place cast to
+// `*const` or `*mut` (even followed by `as usize` or `*const`) reborrows without moving.
+view struct S {
+    pub m: &mut u32,
+}
+
+fn read_behind_shared(r: &S) -> u32 {
+    let p = r.m as *const u32;
+    let a = r.m as *const u32 as usize;
+    let mut k = 0u32;
+    if a != 0usize {
+        k = unsafe("p reads from live shared reference r") *p;
+    }
+    return k;
+}
+
+fn reborrow_const_then_write(m: &mut u32) -> u32 {
+    let p = m as *const u32;
+    let a = m as *const u32 as usize;
+    *m = *m + 1u32;
+    if p as usize == a && a != 0usize {
+        return *m;
+    }
+    return 0u32;
+}
+
+fn reborrow_mut_chain_then_write(s: &mut S) -> u32 {
+    let p = s.m as *mut u32 as *const u32;
+    *s.m = *s.m + 2u32;
+    if p as usize != 0usize {
+        return *s.m;
+    }
+    return 0u32;
+}
+
+fn main() -> i32 {
+    let mut x = 10u32;
+    let mut s = S.{ m: &mut x };
+    let r = &s;
+    let a = read_behind_shared(r);
+    let b = reborrow_const_then_write(s.m);
+    let c = reborrow_mut_chain_then_write(&mut s);
+    if a == 10u32 && b == 11u32 && c == 13u32 && x == 13u32 {
+        return 0;
+    }
+    return 1;
+}

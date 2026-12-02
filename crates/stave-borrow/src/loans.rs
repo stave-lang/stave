@@ -1483,7 +1483,7 @@ impl<'b> Flow<'b> {
                 let p = Place::local(*l, TypeId::NONE);
                 self.reinit(st, &p);
             }
-            StmtKind::Return(o) | StmtKind::Read(o) => self.moved_out(st, o),
+            StmtKind::Return(o) | StmtKind::Read(o) | StmtKind::ReadPrefix(o) => self.moved_out(st, o),
             StmtKind::Drop(_) => {}
         }
         changed
@@ -1535,7 +1535,9 @@ fn stmt_moves(s: &Stmt, mut f: impl FnMut(LocalId)) {
                 f(o.place.local)
             }
         }),
-        StmtKind::Read(o) | StmtKind::Return(o) if o.kind == OpKind::Move => f(o.place.local),
+        StmtKind::Read(o) | StmtKind::ReadPrefix(o) | StmtKind::Return(o) if o.kind == OpKind::Move => {
+            f(o.place.local)
+        }
         _ => {}
     }
 }
@@ -1562,7 +1564,7 @@ fn moved_tests(body: &Body, s: &Stmt, f: &mut dyn FnMut(LocalId)) {
                 f(l.place.local);
             }
         }
-        StmtKind::Read(o) | StmtKind::Return(o) => {
+        StmtKind::Read(o) | StmtKind::ReadPrefix(o) | StmtKind::Return(o) => {
             if o.kind != OpKind::Const {
                 f(o.place.local)
             }
@@ -1594,7 +1596,7 @@ fn for_each_place(k: &StmtKind, mut f: impl FnMut(&Place)) {
                 }
             });
         }
-        StmtKind::Read(o) | StmtKind::Return(o) => {
+        StmtKind::Read(o) | StmtKind::ReadPrefix(o) | StmtKind::Return(o) => {
             if o.kind != OpKind::Const {
                 f(&o.place)
             }

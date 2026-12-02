@@ -1,0 +1,188 @@
+//~ CHECK-ONLY
+// Discarded place expressions (`let _ = p;`, `p;`, wildcard `match`, wildcard destructuring)
+// still read the pointer or Vec/Soa header prefixes evaluated along `p`.
+import std.soa;
+import std.vec;
+
+struct P {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Copy for P {}
+
+struct U {
+    pub u: (),
+    pub y: u32,
+}
+
+impl Copy for U {}
+
+struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+impl Copy for Pair {}
+
+fn mk() -> vec.Vec<u32> {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1u32);
+    return v;
+}
+
+fn mk_unit() -> vec.Vec<()> {
+    let mut v = vec.Vec::<()>.new();
+    v.push(());
+    return v;
+}
+
+fn mk_pairs() -> vec.Vec<Pair> {
+    let mut v = vec.Vec::<Pair>.new();
+    v.push(Pair.{ a: 1u32, b: 2u32 });
+    return v;
+}
+
+fn mk_soa() -> soa.Soa<P> {
+    let mut ps = soa.Soa::<P>.new();
+    ps.push(P.{ x: 1.0, y: 2.0 });
+    return ps;
+}
+
+fn mk_soa_unit() -> soa.Soa<U> {
+    let mut ps = soa.Soa::<U>.new();
+    ps.push(U.{ u: (), y: 1u32 });
+    return ps;
+}
+
+fn moved_vec_let_wild() {
+    let v = mk();
+    let v2 = v;
+    let _ = v[0]; //~ ERROR E0502
+}
+
+fn moved_vec_subslice_wild() {
+    let v = mk();
+    let v2 = v;
+    let _ = v[0..1]; //~ ERROR E0502
+}
+
+fn moved_vec_stmt() {
+    let v = mk_unit();
+    let v2 = v;
+    v[0]; //~ ERROR E0502
+}
+
+fn moved_vec_match_wild() {
+    let v = mk();
+    let v2 = v;
+    match v[0] { //~ ERROR E0502
+        _ => {}
+    }
+}
+
+fn moved_vec_destructure_wild() {
+    let v = mk_pairs();
+    let v2 = v;
+    let Pair.{ a: _, b: _ } = v[0]; //~ ERROR E0502
+}
+
+fn moved_ref_let_wild(a: &mut u32) {
+    let r: &mut u32 = a;
+    let r2 = r;
+    let _ = *r; //~ ERROR E0502
+}
+
+fn moved_ref_stmt(a: &mut ()) {
+    let r: &mut () = a;
+    let r2 = r;
+    *r; //~ ERROR E0502
+}
+
+fn moved_ref_match_wild(a: &mut u32) {
+    let r: &mut u32 = a;
+    let r2 = r;
+    match *r { //~ ERROR E0502
+        _ => {}
+    }
+}
+
+fn moved_ref_match_self(a: &mut u32) {
+    let r: &mut u32 = a;
+    let r2 = r;
+    match r { //~ ERROR E0502
+        _ => {}
+    }
+}
+
+fn moved_ref_tuple_wild(a: &mut (u32, u32)) {
+    let r: &mut (u32, u32) = a;
+    let r2 = r;
+    let (_, _) = *r; //~ ERROR E0502
+}
+
+fn moved_soa_wild() {
+    let ps = mk_soa();
+    let ps2 = ps;
+    let _ = ps.x; //~ ERROR E0502
+}
+
+fn moved_soa_stmt() {
+    let ps = mk_soa_unit();
+    let ps2 = ps;
+    ps.u[0]; //~ ERROR E0502
+}
+
+fn frozen_vec_let_wild() {
+    let mut v = mk();
+    let m = &mut v;
+    m.push(1u32);
+    let _ = v[0]; //~ ERROR E0501
+    m.push(2u32);
+}
+
+fn frozen_vec_stmt() {
+    let mut v = mk_unit();
+    let m = &mut v;
+    m.push(());
+    v[0]; //~ ERROR E0501
+    m.push(());
+}
+
+fn frozen_vec_subslice_wild() {
+    let mut v = mk();
+    let m = &mut v;
+    m.push(1u32);
+    let _ = v[0..1]; //~ ERROR E0501
+    m.push(2u32);
+}
+
+fn frozen_vec_match_wild() {
+    let mut v = mk();
+    let m = &mut v;
+    m.push(1u32);
+    match v[0] { //~ ERROR E0501
+        _ => {}
+    }
+    m.push(2u32);
+}
+
+fn frozen_soa_wild() {
+    let mut ps = mk_soa();
+    let m = &mut ps;
+    m.push(P.{ x: 1.0, y: 2.0 });
+    let _ = ps.x; //~ ERROR E0501
+    m.push(P.{ x: 3.0, y: 4.0 });
+}
+
+fn frozen_ref_wild(x: &mut u32, y: &mut u32) {
+    let mut r: &mut u32 = x;
+    let m = &mut r;
+    let _ = *r; //~ ERROR E0501
+    *m = y;
+    **m = 9u32;
+}
+
+fn main() -> i32 {
+    return 0;
+}

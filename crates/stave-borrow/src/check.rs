@@ -197,7 +197,7 @@ pub fn stmt_uses(s: &Stmt, mut f: impl FnMut(LocalId, Span)) {
             }
         }
         StmtKind::Activate { local, .. } => f(*local, s.span),
-        StmtKind::Read(o) | StmtKind::Return(o) => {
+        StmtKind::Read(o) | StmtKind::ReadPrefix(o) | StmtKind::Return(o) => {
             if o.kind != OpKind::Const {
                 f(o.place.local, o.span)
             }
@@ -215,7 +215,7 @@ pub(crate) fn stmt_moves(s: &Stmt, mut f: impl FnMut(&Operand)) {
                 f(o)
             }
         }),
-        StmtKind::Read(o) | StmtKind::Return(o) if o.kind == OpKind::Move => f(o),
+        StmtKind::Read(o) | StmtKind::ReadPrefix(o) | StmtKind::Return(o) if o.kind == OpKind::Move => f(o),
         _ => {}
     }
 }
@@ -1048,6 +1048,11 @@ impl Cx<'_, '_> {
                 self.access(st, at, Access::Activate, &p, s.span, s.node, &[*reserved, *active]);
             }
             StmtKind::Read(o) => self.operand(st, at, o),
+            StmtKind::ReadPrefix(o) => {
+                if o.kind != OpKind::Const {
+                    self.access_in(st, at, Access::Read, &o.place, o.span, o.node, &[], true);
+                }
+            }
             StmtKind::Drop(p) => {
                 let kind = if body.deep_drop(p.ty) { Access::DeepDrop } else { Access::Drop };
                 self.access(st, at, kind, p, s.span, s.node, &[]);

@@ -309,6 +309,60 @@ impl mb.Builder {
         self.ps.holds.truncate(lo);
     }
 
+    // Whether `local` + `(plo, pn)` reaches its value through `&` or is a guard binding.
+    pub fn shared_behind(&self, m: &mir.Mir, local: u32, plo: u32, pn: u32) -> bool {
+        let row = m.lo(self.body, mir.P_LOCAL) + local as usize;
+        let j0 = m.lo(self.body, mir.P_PROJ) + plo as usize;
+        let mut raw = false;
+        for k in 0..pn as usize {
+            if m.j_kind.as_slice()[j0 + k] == mir.PJ_DEREF_RAW { raw = true; }
+        }
+        if m.l_flags.as_slice()[row] & mir.LF_GUARD != 0 && !raw { return true; }
+        let mut k = pn as usize;
+        while k > 0 {
+            k = k - 1;
+            let jk = m.j_kind.as_slice()[j0 + k];
+            if jk == mir.PJ_DEREF_RAW { return false; }
+            if jk == mir.PJ_DEREF { return true; }
+        }
+        return false;
+    }
+
+    // Reads each prefix evaluated to find a place (optionally peeling references as `match` and
+    // destructuring patterns do), emitted for discarded or unconsumed place expressions.
+    pub fn read_resolved(&mut self, x: &mb.In, m: &mut mir.Mir, local: u32, plo: u32, pn: u32, peel_refs: bool, n: usize) {
+        if !self.open() || (self.is_temp(m, local) && !self.mut_static(m, local)) { return; }
+        let mut rplo = plo;
+        let mut rpn = pn;
+        let mut rty = self.local_ty(m, local);
+        if pn > 0 {
+            let at = plo as usize + pn as usize - 1;
+            rty = if at < self.ps.jty.len() then self.ps.jty.as_slice()[at] else NONE;
+        }
+        if peel_refs {
+            let tab = &x.sg.cx.tab;
+            let mut steps: u32 = 0;
+            while steps < 1000 {
+                steps = steps + 1;
+                if !mb_core.is_ty(rty) || tab.tag_of(rty) != types.TK_REF || tab.a_of(rty) > 1 { break; }
+                let jk = if tab.a_of(rty) == 1 then mir.PJ_DEREF_MUT else mir.PJ_DEREF;
+                rty = tab.b_of(rty);
+                rplo = self.extend(m, rplo, rpn, jk, 0, 0, rty);
+                rpn = rpn + 1;
+            }
+        }
+        let j0 = m.lo(self.body, mir.P_PROJ) + rplo as usize;
+        for k in 0..rpn as usize {
+            let jk = m.j_kind.as_slice()[j0 + k];
+            if jk == mir.PJ_FIELD || jk == mir.PJ_ENUM_FIELD || jk == mir.PJ_INDEX { continue; }
+            let at = rplo as usize + k;
+            let mut qt = self.local_ty(m, local);
+            if k > 0 { qt = if at - 1 < self.ps.jty.len() then self.ps.jty.as_slice()[at - 1] else NONE; }
+            self.op_of_place(x, m, local, rplo, k as% u32, qt, n as% u32, false);
+            self.use_stmt(m, mir.K_READ, n as% u32);
+        }
+    }
+
     // ---------- `*e`, `&e`, coercions ----------
 
     // `*e` at unary row n.

@@ -31,6 +31,7 @@ const K_ARGS: u8 = node_kinds.KIND_ARGS;
 const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
 const K_CMP_OP: u8 = node_kinds.KIND_CMP_OP;
 const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
+const K_GENERIC_ARG: u8 = node_kinds.KIND_GENERIC_ARG;
 const K_GENERIC_ARGS: u8 = node_kinds.KIND_GENERIC_ARGS;
 const K_GENERIC_PARAM: u8 = node_kinds.KIND_GENERIC_PARAM;
 const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
@@ -38,6 +39,8 @@ const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
 const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
 const K_SELF_PARAM: u8 = node_kinds.KIND_SELF_PARAM;
 const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
+const K_TYPE: u8 = node_kinds.KIND_TYPE;
+const K_TYPE_BASE: u8 = node_kinds.KIND_TYPE_BASE;
 
 // What an operand list makes (`F_OPNDS`): a tuple or array value of the node's type, a variant
 // or struct value of its target row's type, a direct call; `OM_LIST`: nothing, the operands wait
@@ -58,6 +61,100 @@ fn opnds_end(x: &mb.In, n: usize, list: usize, mode: u32, row: u32) -> u32 {
 // Whether t is a type of the table.
 pub fn is_ty(t: u32) -> bool {
     return t != NONE && t != UNK && t != ERR;
+}
+
+// Whether cast step node `tn` denotes a raw pointer and whether `*mut`: `(ok, is_ptr, is_mut)`.
+fn cast_step_ptr(x: &mb.In, base: usize, it: u32, tn: usize) -> (bool, bool, bool) {
+    let tab = &x.sg.cx.tab;
+    let mut cur = tn;
+    let mut steps: u32 = 0;
+    while steps < 64 {
+        steps = steps + 1;
+        let k = consteval.kind(x.tree, cur);
+        let a = x.tree.tok.as_slice()[cur];
+        let ta = consteval.tk(x.t, a);
+        if k == K_TYPE || k == K_GENERIC_ARG {
+            if ta == terminals.T_L_BRACKET { return (true, false, false); }
+            let ks = x.tree.kids.row(cur);
+            if ks.len() == 0 { return (false, false, false); }
+            cur = base + ks[0] as usize;
+            continue;
+        }
+        if k != K_TYPE_BASE { return (false, false, false); }
+        if ta == terminals.T_STAR {
+            return (true, true, consteval.tk(x.t, a + 1) == terminals.T_KW_MUT);
+        }
+        if ta == terminals.T_L_PAREN {
+            let ks = x.tree.kids.row(cur);
+            if ks.len() == 1 && consteval.tk(x.t, x.mate[a as usize] - 1) != terminals.T_COMMA {
+                cur = base + ks[0] as usize;
+                continue;
+            }
+            return (true, false, false);
+        }
+        if ta == terminals.T_AMP || ta == terminals.T_AMP_AMP || ta == terminals.T_KW_FN || ta == terminals.T_KW_SELF_TYPE {
+            return (true, false, false);
+        }
+        if ta == terminals.T_IDENT {
+            let rel = (cur - base) as% u32;
+            if x.sg.cx.uses.unresolved(it, rel) { return (false, false, false); }
+            let r = x.sg.cx.uses.last(it, rel);
+            if r == NONE || x.sg.cx.uses.tag.as_slice()[r as usize] != resolve.TAG_DECL {
+                return (true, false, false);
+            }
+            let d = x.sg.cx.uses.target.as_slice()[r as usize];
+            if x.ds.kind.as_slice()[d as usize] != decls.DK_TYPE_ALIAS { return (true, false, false); }
+            let aty = x.sg.cx.ty.as_slice()[d as usize];
+            if !is_ty(aty) { return (false, false, false); }
+            let tag = tab.tag_of(aty);
+            if tag == types.TK_PTR { return (true, true, tab.a_of(aty) == 1); }
+            if tag == types.TK_PARAM {
+                let gargs = consteval.child(x.tree, base, cur, K_GENERIC_ARGS);
+                if gargs == NONE { return (false, false, false); }
+                let gks = x.tree.kids.row(gargs as usize);
+                let pi = tab.a_of(aty) as usize;
+                if pi >= gks.len() { return (false, false, false); }
+                cur = base + gks[pi] as usize;
+                continue;
+            }
+            return (true, false, false);
+        }
+        return (false, false, false);
+    }
+    return (false, false, false);
+}
+
+// Cast chain target summary at row `n`: `(ok, first_step_is_ptr, any_step_is_mut_ptr)`.
+fn cast_chain_info(x: &mb.In, base: usize, it: u32, n: usize, ty: u32) -> (bool, bool, bool) {
+    let ks = x.tree.kids.row(n);
+    if ks.len() < 2 { return (true, false, false); }
+    let tab = &x.sg.cx.tab;
+    let mut first_ptr = false;
+    let mut any_mut = false;
+    for j in 1..ks.len() {
+        let tn = base + ks[j] as usize;
+        let optok = x.tree.tok.as_slice()[tn] - 1;
+        let op = consteval.tk(x.t, optok);
+        let mut ok = true;
+        let mut ip = false;
+        let mut im = false;
+        if op != terminals.T_AS_QUESTION {
+            if j + 1 == ks.len() {
+                ok = is_ty(ty);
+                ip = ok && tab.tag_of(ty) == types.TK_PTR;
+                im = ip && tab.a_of(ty) == 1;
+            } else {
+                let (sok, sip, sim) = cast_step_ptr(x, base, it, tn);
+                ok = sok;
+                ip = sip;
+                im = sim;
+            }
+        }
+        if !ok { return (false, false, false); }
+        if j == 1 { first_ptr = ip; }
+        if im { any_mut = true; }
+    }
+    return (true, first_ptr, any_mut);
 }
 
 impl mb.Builder {
@@ -208,7 +305,15 @@ impl mb.Builder {
         let pat = self.base + ks[0] as usize;
         self.pop_frame();
         let tag = self.v_tag.as_slice()[self.v_tag.len() - 1];
-        if tag == mb.V_NEVER || !self.open() || consteval.tk(x.t, x.tree.tok.as_slice()[pat]) == terminals.T_UNDERSCORE {
+        if tag == mb.V_NEVER || !self.open() {
+            self.pop_value();
+            return;
+        }
+        if consteval.tk(x.t, x.tree.tok.as_slice()[pat]) == terminals.T_UNDERSCORE {
+            if tag == mb.V_PLACE {
+                let i = self.v_tag.len() - 1;
+                self.read_resolved(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], false, init);
+            }
             self.pop_value();
             return;
         }
@@ -222,7 +327,11 @@ impl mb.Builder {
         let a = x.tree.tok.as_slice()[pat];
         let ak = consteval.tk(x.t, a);
         if ak != terminals.T_KW_MUT && (ak != terminals.T_IDENT || x.tree.tok_end.as_slice()[pat] != a + 1) {
+            let s0 = self.stm.len();
             self.bind_pattern(x, m, pat, local, plo, pn, ty, init);
+            if self.stm.len() == s0 {
+                self.read_resolved(x, m, local, plo, pn, true, init);
+            }
             return;
         }
         if self.depth + 1 > tc_rows.MAX_DEPTH {
@@ -262,7 +371,12 @@ impl mb.Builder {
             return;
         }
         if ph == 9 {
+            let e = self.base + ks[0] as usize;
             self.pop_frame();
+            let i = self.v_tag.len() - 1;
+            if self.v_tag.as_slice()[i] == mb.V_PLACE {
+                self.read_resolved(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], false, e);
+            }
             self.pop_value();
             return;
         }
@@ -727,17 +841,33 @@ impl mb.Builder {
         let ty = x.nty[n];
         let tab = &x.sg.cx.tab;
         let i = self.v_tag.len() - 1;
-        if self.v_tag.as_slice()[i] == mb.V_PLACE && is_ty(ty) && tab.tag_of(ty) == types.TK_PTR && tab.a_of(ty) == 1 {
-            // a `&mut T` place cast to `*mut` is a reborrow of it
+        let (ok, first_ptr, any_mut) = cast_chain_info(x, self.base, self.it, n, ty);
+        if !ok {
+            self.unknown(mir.Q_TYPE);
+            self.value(mb.V_NEVER, 0, 0, 0, NONE);
+            return;
+        }
+        if self.v_tag.as_slice()[i] == mb.V_PLACE && first_ptr {
+            // a non-temporary `&mut T` place whose first cast step targets a raw pointer is a
+            // reborrow unless it reaches `&` with no `*mut` step
             let pt = self.v_ty.as_slice()[i];
             let fresh = self.v_pn.as_slice()[i] == 0 && self.is_temp(m, self.v_local.as_slice()[i]);
             if is_ty(pt) && tab.tag_of(pt) == types.TK_REF && tab.a_of(pt) == 1 && !fresh {
-                self.cast_ptr(x, m, n);
+                let shared = self.shared_behind(m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i]);
+                if any_mut || !shared {
+                    self.cast_ptr(x, m, n);
+                    return;
+                }
+                if !self.operand(x, m, first, false) {
+                    self.value(mb.V_NEVER, 0, 0, 0, NONE);
+                    return;
+                }
+                let _ = self.put_temp(x, m, mir.RV_PURE, 1, ty, n);
                 return;
             }
         }
         let by_value = self.ref_like(x, ty) || !self.is_copy(x, ty);
-        if !self.operand(x, m, first, by_value) {
+        if !self.operand(x, m, first, true) {
             self.value(mb.V_NEVER, 0, 0, 0, NONE);
             return;
         }
