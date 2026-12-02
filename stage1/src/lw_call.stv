@@ -15,6 +15,7 @@ import decls;
 import inst;
 import lw;
 import lw_job_st;
+import tc_facts;
 import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals;
 import ir.model;
@@ -125,17 +126,22 @@ impl lw.Lower {
 
     // Whether a call of decl d can run a `requires` check, which reports at the user
     // site: d checks one, or d is a `dispatch` fn (an arm of it may).
-    fn reaches_requires(&mut self, x: &lw.In, d: u32) -> bool {
+    fn reaches_requires(&self, x: &lw.In, d: u32) -> bool {
         if !self.any_requires { return false; }
         let di = d as usize;
-        if x.ds.flags.as_slice()[di] & decls.F_DISPATCH != 0 { return true; }
-        let g = x.tree.item_node.as_slice()[x.ds.item.as_slice()[di] as usize] + x.ds.node.as_slice()[di];
+        if di >= x.ds.decls() { return false; }
+        let df = x.ds.flags.as_slice()[di];
+        if df & decls.F_DISPATCH != 0 { return true; }
+        if df & decls.F_TEST != 0 { return false; }
+        let k = x.ds.kind.as_slice()[di];
+        if k != decls.DK_FN && k != decls.DK_METHOD { return false; }
+        if x.fx.body.as_slice()[di] & tc_facts.B_CHECKED == 0 { return false; }
+        let it = x.ds.item.as_slice()[di];
+        let nd = x.ds.node.as_slice()[di];
+        if it == NONE || nd == NONE { return false; }
+        let g = x.tree.item_node.as_slice()[it as usize] + nd;
         let c = x.st.contract(g);
-        if c == NONE || x.st.req.row_len(c as usize) == 0 { return false; }
-        // whether a clause the callee writes is checked when it runs, or proved and
-        // removed, is a fact of the clause checks, which this stage does not have yet
-        self.unsupported(lw.U_FACT, "requires");
-        return false;
+        return c != NONE && x.st.req.row_len(c as usize) > 0;
     }
 
     // Emits a direct call of instance (decl, args) with opnds, at token tok (a user fn
@@ -154,10 +160,6 @@ impl lw.Lower {
         }
         let builtin = lw.inst_in(x, &self.bk).pkg_kind(decl) == inst.PK_BUILTIN;
         let checks = self.user && self.reaches_requires(x, decl);
-        if !self.going() {
-            self.never_value();
-            return;
-        }
         if self.user && (builtin || checks) {
             self.user_site(x, tok);
         } else {

@@ -371,8 +371,6 @@ test fn direct_simd_const_permute_and_trace_fallback() {
     let mut md = new_module(0);
     let d_dk = find_fn_decl(&ed, "div_k");
     let j_dk = lod.inst_job(d_dk, &[types.GA_VALUE, 1u32, 7u32], NONE) as usize;
-    lod.s_mono.screened = true;
-    lod.s_mono.simd_generic = false;
     let xd = make_in(&ed, true, 0);
     debug.assert(lod.lower_job(&xd, &mut md, j_dk) && lod.jobs.done.as_slice()[j_dk] == lw_job_st.D_LOWERED, "const-generic div_const lowers");
     let (ok_dk, part_dk, sdk_ir) = assemble_ir(&mut lod, &xd, &mut md);
@@ -426,4 +424,100 @@ test fn direct_simd_const_permute_and_trace_fallback() {
     let (ok_tr, part_tr, st_ir) = assemble_ir(&mut lot, &xt, &mut mt);
     debug.assert(ok_tr && !part_tr, "contract checks assemble without trace_save sig");
     debug.assert(test_kit.has(st_ir.as_slice(), "runtime.panic.requires_failed") && test_kit.has(st_ir.as_slice(), "runtime.panic.ensures_failed") && !test_kit.has(st_ir.as_slice(), "runtime.errtrace.save"), "trace_save with unresolvable sig skips trace save and still emits contract checks");
+}
+
+fn find_fn_range(hay: &[u8], name_prefix: &str) -> (usize, usize) {
+    let want = mem.str_bytes(name_prefix);
+    let mut i: usize = 0;
+    while i + 4 < hay.len() {
+        if (i == 0 || hay[i - 1] == 10) && hay[i] == 102 && hay[i + 1] == 110 && hay[i + 2] == 32 && hay[i + 3] == 64 {
+            let mut j = i + 4;
+            while j < hay.len() && hay[j] != 32 && hay[j] != 10 { j = j + 1; }
+            if j < hay.len() && hay[j] == 32 {
+                let p = j + 1;
+                if p + want.len() <= hay.len() && hay[p..p + want.len()].eq(want) {
+                    let mut end = p;
+                    while end < hay.len() {
+                        if hay[end] == 10 && (end == i || hay[end - 1] == 125) {
+                            return (i, end + 1);
+                        }
+                        if end + 3 <= hay.len() && hay[end] == 10 && hay[end + 1] == 125 && hay[end + 2] == 10 {
+                            return (i, end + 3);
+                        }
+                        end = end + 1;
+                    }
+                    return (i, hay.len());
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return (0, 0);
+}
+
+fn has_in_fn(hay: &[u8], name_prefix: &str, needle: &str) -> bool {
+    let (a, b) = find_fn_range(hay, name_prefix);
+    if a == b { return false; }
+    return test_kit.has(&hay[a..b], needle);
+}
+
+fn has_call_in(hay: &[u8], caller_prefix: &str, callee_prefix: &str) -> bool {
+    let (ca, cb) = find_fn_range(hay, caller_prefix);
+    let (ta, tb) = find_fn_range(hay, callee_prefix);
+    if ca == cb || ta == tb { return false; }
+    let mut j = ta + 4;
+    while j < tb && hay[j] != 32 { j = j + 1; }
+    if j <= ta + 4 { return false; }
+    let mut pat = vec.Vec::<u8>.new();
+    pat.push(32);
+    pat.push(64);
+    pat.extend_from_slice(&hay[ta + 4..j]);
+    let mut pat_sp = vec.Vec::<u8>.new();
+    pat_sp.extend_from_slice(pat.as_slice());
+    pat_sp.push(32);
+    let mut pat_nl = vec.Vec::<u8>.new();
+    pat_nl.extend_from_slice(pat.as_slice());
+    pat_nl.push(10);
+    let body = &hay[ca..cb];
+    let p1 = pat_sp.as_slice();
+    let p2 = pat_nl.as_slice();
+    let mut i: usize = 0;
+    while i + p1.len() <= body.len() {
+        if body[i..i + p1.len()].eq(p1) || body[i..i + p2.len()].eq(p2) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+test fn direct_dispatch_and_reaches_requires_parity() {
+    let disp_src = "fn fast_v4(x: u32) -> u32 needs(v4) { return x + 4; }\nfn fast(x: u32) -> u32 needs(avx2) { return x + 1; }\nfn slow(x: u32) -> u32 { return x + 2; }\ndispatch fn choose(x: u32) -> u32 {\n    v4 => fast_v4,\n    avx2 => fast,\n    _ => slow,\n}\ndispatch fn pick2(x: u32) -> u32 {\n    avx2 => fast,\n    _ => slow,\n}\nfn arm_only(x: u32) -> u32 needs(neon) { return x; }\ndispatch fn cross_arch(x: u32) -> u32 needs(neon) {\n    _ => arm_only,\n}\nfn call_plain(x: u32) -> u32 { return choose(x); }\nfn call_avx2(x: u32) -> u32 needs(avx2) { return choose(x); }\nfn call_v4(x: u32) -> u32 needs(v4) { return choose(x); }\nfn call_gen<T>(v: T, x: u32) -> u32 { return pick2(x); }\nfn use_cross(x: u32) -> u32 { return cross_arch(x); }\nfn main() -> i32 { return call_gen::<f32x8>(f32x8.splat(1.0), 3u32) as% i32; }\n";
+
+    // Baseline and avx2 callers call the `choose` wrapper because `v4` is the first live arm.
+    let (okp, partp, whyp, irp) = lower_ir(disp_src, true, 0, &["main"]);
+    let sp = irp.as_slice();
+    debug.assert(okp && !partp && whyp == 0, "disp_src lowers cleanly");
+    debug.assert(has_call_in(sp, "main.call_plain(", "main.choose(") && !has_call_in(sp, "main.call_plain(", "main.fast_v4("), "baseline caller calls choose wrapper");
+    debug.assert(has_call_in(sp, "main.call_avx2(", "main.choose(") && !has_call_in(sp, "main.call_avx2(", "main.fast("), "avx2 caller still calls choose wrapper when first arm is v4");
+
+    // `needs(v4)` caller statically bypasses wrapper and calls `fast_v4` directly.
+    debug.assert(!has_call_in(sp, "main.call_v4(", "main.choose(") && has_call_in(sp, "main.call_v4(", "main.fast_v4("), "v4 caller statically calls fast_v4 without wrapper");
+
+    // Generic caller inheriting `avx2` from `f32x8` statically resolves `pick2` to `fast`.
+    debug.assert(has_in_fn(sp, "main.call_gen<", "needs(avx2)") && has_call_in(sp, "main.call_gen<", "main.fast(") && !has_call_in(sp, "main.call_gen<", "main.pick2("), "generic caller inheriting avx2 resolves pick2 statically to fast");
+
+    // Cross-arch dispatch with no live arm falls back to calling dispatch wrapper (unbuilt trap), not U_DISPATCH.
+    debug.assert(has_call_in(sp, "main.use_cross(", "main.cross_arch(") && has_in_fn(sp, "main.cross_arch(", "unreachable"), "cross-arch dispatch calls unbuilt trap wrapper");
+
+    // `reaches_requires` emits `set_user_site` for callees with `requires` or unresolved dispatch wrappers,
+    // and omits it for non-requires targets, statically resolved non-requires dispatch arms, `test fn`s, and `ensures`-only callees.
+    let req_src = "fn guarded(a: u32) -> u32 requires(a > 0) { return a; }\nfn fast_clean(a: u32) -> u32 needs(avx2) { return a + 1; }\nfn plain_clean(a: u32) -> u32 { return a; }\nfn ens_only(a: u32) -> u32 ensures(result >= a) { return a; }\ntest fn test_guarded(a: u32) requires(a > 0) {}\ndispatch fn pick_req(a: u32) -> u32 {\n    avx2 => fast_clean,\n    _ => guarded,\n}\nfn call_guarded(a: u32) -> u32 { return guarded(a); }\nfn call_plain_clean(a: u32) -> u32 { return plain_clean(a); }\nfn call_ens_only(a: u32) -> u32 { return ens_only(a); }\nfn call_test(a: u32) { test_guarded(a); }\nfn call_disp_wrapper(a: u32) -> u32 { return pick_req(a); }\nfn call_disp_static(a: u32) -> u32 needs(avx2) { return pick_req(a); }\nfn main() -> i32 { return 0; }\n";
+    let (okr, partr, whyr, irr) = lower_ir(req_src, true, 0, &["test_guarded"]);
+    let sr = irr.as_slice();
+    debug.assert(okr && !partr && whyr == 0, "req_src lowers cleanly");
+    debug.assert(has_call_in(sr, "main.call_guarded(", "runtime.panic.set_user_site("), "requires callee triggers set_user_site");
+    debug.assert(!has_call_in(sr, "main.call_plain_clean(", "runtime.panic.set_user_site("), "non-requires callee omits set_user_site");
+    debug.assert(!has_call_in(sr, "main.call_ens_only(", "runtime.panic.set_user_site("), "ensures-only callee omits set_user_site");
+    debug.assert(!has_call_in(sr, "main.call_test(", "runtime.panic.set_user_site("), "test fn requires callee omits set_user_site");
+    debug.assert(has_call_in(sr, "main.call_disp_wrapper(", "main.pick_req(") && has_call_in(sr, "main.call_disp_wrapper(", "runtime.panic.set_user_site("), "dispatch wrapper call emits set_user_site");
+    debug.assert(has_call_in(sr, "main.call_disp_static(", "main.fast_clean(") && !has_call_in(sr, "main.call_disp_static(", "main.pick_req(") && !has_call_in(sr, "main.call_disp_static(", "runtime.panic.set_user_site("), "static dispatch to non-requires arm omits set_user_site");
 }
