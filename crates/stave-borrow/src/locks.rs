@@ -137,7 +137,7 @@ pub fn scan(
         }
     }
     let mut entry: Vec<Option<Bits>> = vec![None; body.blocks.len()];
-    let mut init = Bits::new(n);
+    let mut init = Bits::new(n + ncand);
     for (i, l) in body.locals.iter().enumerate() {
         if l.param.is_some() && idx[i] != u32::MAX {
             init.insert(idx[i] as usize);
@@ -147,6 +147,18 @@ pub fn scan(
         entry[0] = Some(init);
     }
     let step = |k: &StmtKind, st: &mut Bits| {
+        // A returned lock-holding local leaves its local slot (`Drop` in `exit_path` does not run
+        // on it), while its lock stays held in the return slot (`n + i`) across the exit's joins
+        // and other drops.
+        if let StmtKind::Return(o) = k
+            && o.kind != OpKind::Const
+            && o.place.proj.is_empty()
+            && let Some(&i) = idx.get(o.place.local as usize)
+            && (i as usize) < ncand
+            && st.contains(i as usize)
+        {
+            st.insert(n + i as usize);
+        }
         ended(k, |l| {
             if let Some(&i) = idx.get(l as usize)
                 && i != u32::MAX
@@ -182,14 +194,14 @@ pub fn scan(
             break;
         }
     }
-    let holding = |st: &Bits| st.iter().any(|i| i < ncand);
+    let holding = |st: &Bits| st.iter().any(|i| i < ncand || i >= n);
     let live = |st: &Bits, l: LocalId| match idx.get(l as usize) {
         Some(&i) if i != u32::MAX => st.contains(i as usize),
         _ => true,
     };
     let held = |st: &Bits| -> Vec<Held> {
-        st.iter()
-            .filter(|&i| i < ncand)
+        (0..ncand)
+            .filter(|&i| st.contains(i) || st.contains(n + i))
             .map(|i| Held { parts: parts[i].clone(), span: body.locals[local_of[i] as usize].span })
             .collect()
     };
@@ -208,7 +220,7 @@ pub fn scan(
         }
     };
     let mut dropped: Vec<stave_sema::TypeId> = Vec::new();
-    let mut any = Bits::new(n);
+    let mut any = Bits::new(n + ncand);
     for &b in rpo {
         let Some(mut st) = entry[b as usize].clone() else { continue };
         let stmts = &body.blocks[b as usize].stmts;

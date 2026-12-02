@@ -1,0 +1,99 @@
+//~ CHECK-ONLY
+// Returning a `MutexGuard` (`return guard;`, `return m.lock();`, `Result.Err(guard)?`, with or
+// without `ensures`) keeps the lock held across the exit path's drops (E1405) and `scope` thread
+// joins (E1406), while the returned value itself is moved to the caller rather than dropped.
+import std.sync;
+
+static LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);
+static HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);
+
+struct FlushLo {
+    n: u32,
+}
+
+impl Drop for FlushLo {
+    fn drop(&mut self) {
+        let _g = LO.lock();
+    }
+}
+
+struct FlushHi {
+    n: u32,
+}
+
+impl Drop for FlushHi {
+    fn drop(&mut self) {
+        let _g = HI.lock();
+    }
+}
+
+view struct Bundle {
+    g: sync.MutexGuard<u32, 2>,
+    f: FlushHi,
+}
+
+fn lock_it(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m {
+    return m.lock();
+}
+
+fn make_bundle(m: &sync.Mutex<u32, 2>) -> Bundle from m {
+    let b = Bundle.{ g: m.lock(), f: FlushHi.{ n: 1u32 } };
+    return b;
+}
+
+fn ret_lo_drop_hi(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m {
+    let _f = FlushHi.{ n: 1u32 };
+    return m.lock();
+}
+
+fn ret_lo_join_hi(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m {
+    scope {
+        spawn {
+            let _g = HI.lock();
+        }
+        return m.lock();
+    }
+}
+
+fn ret_local_drop(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m {
+    let _f = FlushLo.{ n: 1u32 };
+    let g = m.lock();
+    return g; //~ ERROR E1405
+}
+
+fn ret_temp_drop(m: &sync.Mutex<u32, 2>) -> sync.MutexGuard<u32, 2> from m {
+    let _f = FlushLo.{ n: 1u32 };
+    return m.lock(); //~ ERROR E1405
+}
+
+fn ret_try_drop(m: &sync.Mutex<u32, 1>) -> Result<u32, sync.MutexGuard<u32, 1>> from m {
+    let _f = FlushLo.{ n: 1u32 };
+    let _x = Result::<u32, sync.MutexGuard<u32, 1>>.Err(m.lock())?; //~ ERROR E1405
+    loop {}
+}
+
+fn ret_ensures_drop(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m ensures(true) {
+    let _f = FlushLo.{ n: 1u32 };
+    return m.lock(); //~ ERROR E1405
+}
+
+fn ret_scope_join(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m {
+    scope {
+        spawn {
+            let _g = LO.lock();
+        }
+        return m.lock(); //~ ERROR E1406
+    }
+}
+
+fn ret_try_scope_join(m: &sync.Mutex<u32, 2>) -> Result<u32, sync.MutexGuard<u32, 2>> from m {
+    scope {
+        spawn {
+            let _g = LO.lock();
+        }
+        let _x = Result::<u32, sync.MutexGuard<u32, 2>>.Err(m.lock())?; //~ ERROR E1406
+        loop {}
+    }
+}
+
+fn main() {}
