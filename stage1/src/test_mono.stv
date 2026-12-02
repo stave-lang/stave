@@ -343,7 +343,7 @@ test fn features_declared_and_simd_screen() {
 }
 
 test fn build_kind_arches_and_vector_widths() {
-    let src = "fn plain(x: u32) -> u32 { return x; }\nfn x86_fn(x: u32) -> u32 needs(avx2) { return x; }\nfn x86_wide(v: f32x8) -> f32x8 needs(avx2) { return v; }\nfn a64_scalar(x: u32) -> u32 needs(neon) { return x; }\nfn a64_v128(v: f32x4) -> f32x4 needs(neon) { return v; }\nfn a64_v256(v: f32x8) -> f32x8 needs(neon) { return v; }\nfn a64_p256(v: f32x8) -> u32 needs(neon) { return 0; }\nfn a64_v512(v: f32x16) -> f32x16 needs(neon) { return v; }\nfn gpu_fn(x: u32) -> u32 needs(cuda) { return x; }\nunsafe(\"import\") extern \"C\" { fn c_imp(x: u32) -> u32; }\nfn main() {}\n";
+    let src = "fn plain(x: u32) -> u32 { return x; }\nfn x86_fn(x: u32) -> u32 needs(avx2) { return x; }\nfn x86_wide(v: f32x8) -> f32x8 needs(avx2) { return v; }\nfn x86_r256() -> f32x8 needs(avx2) { return f32x8.splat(0.0); }\nfn a64_scalar(x: u32) -> u32 needs(neon) { return x; }\nfn a64_v128(v: f32x4) -> f32x4 needs(neon) { return v; }\nfn a64_v256(v: f32x8) -> f32x8 needs(neon) { return v; }\nfn a64_p256(v: f32x8) -> u32 needs(neon) { return 0; }\nfn a64_r256() -> f32x8 needs(neon) { return f32x8.splat(0.0); }\nfn a64_v512(v: f32x16) -> f32x16 needs(neon) { return v; }\nfn a64_r512() -> f32x16 needs(neon) { return f32x16.splat(0.0); }\nfn gpu_fn(x: u32) -> u32 needs(cuda) { return x; }\nunsafe(\"import\") extern \"C\" { fn c_imp(x: u32) -> u32; }\nfn main() {}\n";
     // x86-64-v2 (baseline 128-bit)
     let mut e2 = build_env(test_kit.single(src), true, "x86_64-linux-v2");
     let d_plain = find_fn(&mut e2, "main.plain");
@@ -352,6 +352,7 @@ test fn build_kind_arches_and_vector_widths() {
     let d_a64_128 = find_fn(&mut e2, "main.a64_v128");
     let d_a64_256 = find_fn(&mut e2, "main.a64_v256");
     let d_a64_p256 = find_fn(&mut e2, "main.a64_p256");
+    let d_a64_r256 = find_fn(&mut e2, "main.a64_r256");
     let d_gpu = find_fn(&mut e2, "main.gpu_fn");
     let d_imp = find_fn(&mut e2, "main.c_imp");
     debug.assert(d_imp != NONE, "found extern import");
@@ -364,28 +365,35 @@ test fn build_kind_arches_and_vector_widths() {
         debug.assert(e2.lo.build_kind(&x, d_a64_128) == mono.UNBUILT_TRAP, "128-bit vector is passable on x86-v2");
         debug.assert(e2.lo.build_kind(&x, d_a64_256) == mono.UNBUILT_DECLARED, "256-bit vector is not passable on x86-v2");
         debug.assert(e2.lo.build_kind(&x, d_a64_p256) == mono.UNBUILT_DECLARED, "param-only 256-bit vector is not passable on x86-v2");
+        debug.assert(e2.lo.build_kind(&x, d_a64_r256) == mono.UNBUILT_DECLARED, "return-only 256-bit vector is not passable on x86-v2");
         debug.assert(e2.lo.build_kind(&x, d_imp) == mono.BUILT, "extern import is built");
         debug.assert(e2.lo.going(), "build_kind never refuses");
     }
     // x86-64-v3 (baseline 256-bit): 256-bit passable, 512-bit not passable
     let mut e3 = build_env(test_kit.single(src), true, "x86_64-linux-v3");
     let d3_256 = find_fn(&mut e3, "main.a64_v256");
+    let d3_r256 = find_fn(&mut e3, "main.a64_r256");
     let d3_512 = find_fn(&mut e3, "main.a64_v512");
+    let d3_r512 = find_fn(&mut e3, "main.a64_r512");
     {
         let x = lw.In.{ tree: &e3.o.tree, t: &e3.o.toks, mate: e3.o.cut.mate.as_slice(), cut: &e3.o.cut, set: &e3.o.set, file: e3.o.cut.file.as_slice(), fl: &e3.o.fl, md: &e3.o.md, ds: &e3.o.ds, nm: &e3.o.nm, sg: &e3.sg, nty: e3.tc.nty.as_slice(), loc: e3.tc.loc.as_slice(), fx: &e3.tc.fx, st: &e3.st, cp: &e3.cp, mr: &e3.m, kn: &e3.kn, x86: e3.x86, target: e3.target, base: e3.base };
         debug.assert(e3.lo.build_kind(&x, d3_256) == mono.UNBUILT_TRAP, "256-bit vector is passable on x86-v3");
+        debug.assert(e3.lo.build_kind(&x, d3_r256) == mono.UNBUILT_TRAP, "return-only 256-bit vector is passable on x86-v3");
         debug.assert(e3.lo.build_kind(&x, d3_512) == mono.UNBUILT_DECLARED, "512-bit vector is not passable on x86-v3");
+        debug.assert(e3.lo.build_kind(&x, d3_r512) == mono.UNBUILT_DECLARED, "return-only 512-bit vector is not passable on x86-v3");
     }
     // aarch64-linux (baseline 128-bit): neon built, avx2 unbuilt
     let mut ea = build_env(test_kit.single(src), false, "aarch64-linux");
     let da_a64 = find_fn(&mut ea, "main.a64_scalar");
     let da_x86 = find_fn(&mut ea, "main.x86_fn");
     let da_x86_wide = find_fn(&mut ea, "main.x86_wide");
+    let da_x86_r256 = find_fn(&mut ea, "main.x86_r256");
     {
         let x = lw.In.{ tree: &ea.o.tree, t: &ea.o.toks, mate: ea.o.cut.mate.as_slice(), cut: &ea.o.cut, set: &ea.o.set, file: ea.o.cut.file.as_slice(), fl: &ea.o.fl, md: &ea.o.md, ds: &ea.o.ds, nm: &ea.o.nm, sg: &ea.sg, nty: ea.tc.nty.as_slice(), loc: ea.tc.loc.as_slice(), fx: &ea.tc.fx, st: &ea.st, cp: &ea.cp, mr: &ea.m, kn: &ea.kn, x86: ea.x86, target: ea.target, base: ea.base };
         debug.assert(ea.lo.build_kind(&x, da_a64) == mono.BUILT, "neon is built on aarch64");
         debug.assert(ea.lo.build_kind(&x, da_x86) == mono.UNBUILT_TRAP, "avx2 scalar is unbuilt trap on aarch64");
         debug.assert(ea.lo.build_kind(&x, da_x86_wide) == mono.UNBUILT_DECLARED, "avx2 256-bit vector is unbuilt declared on aarch64");
+        debug.assert(ea.lo.build_kind(&x, da_x86_r256) == mono.UNBUILT_DECLARED, "avx2 return-only 256-bit vector is unbuilt declared on aarch64");
     }
 }
 
@@ -577,4 +585,60 @@ test fn job_order_sorts_by_final_rank_not_interning_id() {
     debug.assert(ord.as_slice()[4] == j_g_2 && ord.as_slice()[5] == j_g_10, "const args ordered by value");
     debug.assert(ord.as_slice()[6] == j_h, "later decl after earlier decls");
     debug.assert(ord.as_slice()[7] == j_glue_high && ord.as_slice()[8] == j_glue_low, "glues last by final rank");
+}
+
+test fn job_order_const_arg_high_word() {
+    let mut e = single_env("fn g<const N: usize>() {}\nfn main() {}\n");
+    let d_g = find_fn(&mut e, "main.g");
+    debug.assert(d_g != NONE, "found g");
+    let rank = col.filled(e.lo.tab.len(), NONE);
+    let c_low = [types.GA_VALUE, 0u32, 100u32];
+    let c_hi1_lo5 = [types.GA_VALUE, 1u32, 5u32];
+    let c_hi1_lo_hi = [types.GA_VALUE, 1u32, 0x8000_0000u32];
+    let c_mid = [types.GA_VALUE, 0x7fff_ffffu32, 0xffff_ffffu32];
+    let c_msb = [types.GA_VALUE, 0x8000_0000u32, 0u32];
+    let c_max = [types.GA_VALUE, 0xffff_ffffu32, 0xffff_ffffu32];
+    let j_max = e.lo.inst_job(d_g, &c_max, NONE);
+    let j_hi1_lo5 = e.lo.inst_job(d_g, &c_hi1_lo5, NONE);
+    let j_msb = e.lo.inst_job(d_g, &c_msb, NONE);
+    let j_low = e.lo.inst_job(d_g, &c_low, NONE);
+    let j_hi1_lo_hi = e.lo.inst_job(d_g, &c_hi1_lo_hi, NONE);
+    let j_mid = e.lo.inst_job(d_g, &c_mid, NONE);
+    let ord = e.lo.job_order(rank.as_slice());
+    let want = [j_low, j_hi1_lo5, j_hi1_lo_hi, j_mid, j_msb, j_max];
+    debug.assert(ord.len() == want.len(), "every job accounted for");
+    for i in 0..want.len() {
+        debug.assert(ord.as_slice()[i] == want[i], "const generic jobs ordered by unsigned (hi, lo)");
+    }
+}
+
+test fn features_screen_dag_doubling_linear_time() {
+    let src = "type T0 = u8;\ntype T1 = (T0, T0);\ntype T2 = (T1, T1);\ntype T3 = (T2, T2);\ntype T4 = (T3, T3);\ntype T5 = (T4, T4);\ntype T6 = (T5, T5);\ntype T7 = (T6, T6);\ntype T8 = (T7, T7);\ntype T9 = (T8, T8);\ntype T10 = (T9, T9);\ntype T11 = (T10, T10);\ntype T12 = (T11, T11);\ntype T13 = (T12, T12);\ntype T14 = (T13, T13);\ntype T15 = (T14, T14);\ntype T16 = (T15, T15);\ntype T17 = (T16, T16);\ntype T18 = (T17, T17);\ntype T19 = (T18, T18);\ntype T20 = (T19, T19);\ntype T21 = (T20, T20);\ntype T22 = (T21, T21);\ntype T23 = (T22, T22);\ntype T24 = (T23, T23);\ntype T25 = (T24, T24);\ntype T26 = (T25, T25);\ntype T27 = (T26, T26);\ntype T28 = (T27, T27);\ntype T29 = (T28, T28);\ntype T30 = (T29, T29);\nstruct DagScalar { a: T30, b: T30 }\nstruct VecBox { v: f32x4 }\nstruct DagWithVec { a: T30, b: VecBox }\nfn id<T>(x: T) -> T { return x; }\nfn main() {}\n";
+    let mut e = single_env(src);
+    let d_id = find_fn(&mut e, "main.id");
+    let mut d_scalar = NONE;
+    let mut d_vec = NONE;
+    for d in 0..e.o.ds.decls() {
+        if e.o.ds.kind.as_slice()[d] != decls.DK_STRUCT { continue; }
+        let nm = e.o.nm.tab.text(e.o.ds.name.as_slice()[d] as usize);
+        if nm.eq(mem.str_bytes("DagScalar")) { d_scalar = d as% u32; }
+        if nm.eq(mem.str_bytes("DagWithVec")) { d_vec = d as% u32; }
+    }
+    debug.assert(d_id != NONE && d_scalar != NONE && d_vec != NONE, "found id and DAG structs");
+    e.lo.tab.begin();
+    let t_scalar = e.lo.tab.intern(types.TK_ADT, d_scalar, 0);
+    e.lo.tab.begin();
+    let t_vec = e.lo.tab.intern(types.TK_ADT, d_vec, 0);
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        let a_scalar = [types.GA_TYPE, t_scalar, 0u32];
+        let j_scalar = e.lo.inst_job(d_id, &a_scalar, NONE);
+        let f_scalar = e.lo.features(&x, j_scalar as usize);
+        debug.assert(e.lo.going() && f_scalar == 0, "DAG doubling scalar struct passes feature screen");
+        let a_vec = [types.GA_TYPE, t_vec, 0u32];
+        let j_vec = e.lo.inst_job(d_id, &a_vec, NONE);
+        e.lo.state = lw.S_OK;
+        let _ = e.lo.features(&x, j_vec as usize);
+        debug.assert(e.lo.state == lw.S_PARTIAL && e.lo.why == lw.U_INST_FEATURES, "DAG doubling struct with vector field is refused as inst-features");
+    }
 }

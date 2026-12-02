@@ -512,6 +512,8 @@ impl lw.Lower {
         let mut tys = vec.Vec::<u32>.new();
         let mut stack = vec.Vec::<u32>.new();
         let mut kids = vec.Vec::<u32>.new();
+        let mut seen = umap.Map.new();
+        let mut last_owner = NONE;
         for e in 0..n {
             let k = x.ds.kind.as_slice()[e];
             let mut owner = x.ds.parent.as_slice()[e];
@@ -524,17 +526,25 @@ impl lw.Lower {
                 continue;
             }
             if owner != NONE && x.ds.kind.as_slice()[owner as usize] == decls.DK_VARIANT { owner = x.ds.parent.as_slice()[owner as usize]; }
-            if owner == NONE { continue; }
+            if owner == NONE || self.s_mono.adt_simd.as_slice()[owner as usize] { continue; }
+            // Keep traversal linear over shared tuple/ADT DAGs for each owner; once an owner
+            // holds a vector or mask directly, further field edges from it cannot change `adt_simd`.
+            if owner != last_owner {
+                seen.reset();
+                last_owner = owner;
+            }
             stack.clear();
             stack.extend_from_slice(tys.as_slice());
             while stack.len() > 0 {
                 let u = stack.as_slice()[stack.len() - 1];
                 stack.truncate(stack.len() - 1);
                 if u == NONE || u == ERR || u == tc_rows.UNK || u as usize >= self.tab.len() { continue; }
+                if seen.get(u as u64) != NONE { continue; }
+                let _ = seen.insert(u as u64, 1);
                 let tag = self.tab.tag_of(u);
                 if tag == types.TK_VECTOR || tag == types.TK_MASK {
                     self.s_mono.adt_simd.as_mut_slice()[owner as usize] = true;
-                    continue;
+                    break;
                 }
                 if tag == types.TK_ADT {
                     e_from.push(owner);
