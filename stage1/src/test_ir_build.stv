@@ -69,6 +69,12 @@ test fn cli_parses_flags_and_rejects_bad_usage() {
     out = Option.None;
     debug.assert(ir_build.parse_args(ah.as_slice(), 3, &mut file, &mut out).unwrap(), "--help asks for usage");
 
+    let adash = opt_args(&["foo.ir", "--"]);
+    file = string.String.new();
+    out = Option.None;
+    let hdash = ir_build.parse_args(adash.as_slice(), 3, &mut file, &mut out).unwrap();
+    debug.assert(!hdash && text.eq_str(file.as_bytes(), "foo.ir") && out.is_none(), "bare trailing `--`");
+
     let mut bad_utf8 = vec.Vec::<Option<string.String>>.new();
     bad_utf8.push(Option.Some(string.String.from_str("f.ir")));
     bad_utf8.push(Option.None);
@@ -90,7 +96,10 @@ test fn cli_parses_flags_and_rejects_bad_usage() {
     check_bad_cli(&["--release=1", "f.ir"], "--release takes no value");
     check_bad_cli(&["--target", "x86_64-linux", "f.ir"], "no --target");
     check_bad_cli(&["--dump", "ir", "f.ir"], "does not take --dump");
+    check_bad_cli(&["--"], "needs a FILE");
+    check_bad_cli(&["--", "f.ir"], "needs a FILE");
     check_bad_cli(&["f.ir", "--", "arg"], "not `stage1 ir build`");
+    check_bad_cli(&["f.ir", "--", "--help"], "not `stage1 ir build`");
 }
 
 test fn default_out_matches_rust_file_stem_and_validates_name() {
@@ -232,6 +241,75 @@ test fn builds_debug_release_opt_and_stack_ir_to_valid_elf() {
     if c3 != 0 || e3.len() != 0 { let _ = io.write_all(2, e3.as_slice()); }
     debug.assert(c3 == 0 && e3.len() == 0, "stack-annotated IR builds");
     check_elf_x64(b3.as_slice());
+
+    // Bodiless fn `@0` shifts subsequent FuncIds ahead of image symbol ids; spawned `@3` must map
+    // to symbol 2 just as `@2` does without `@0`.
+    let (c4, b4, e4) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @2",
+        "node 0",
+        "node 1",
+        "node 2",
+        "node 3",
+        "edge 1 2 call",
+        "edge 2 3 spawn",
+        "nodes @0 0",
+        "nodes @1 1",
+        "nodes @2 2",
+        "nodes @3 3",
+        "fn @0 app.ext()",
+        "fn @1 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @2",
+        "  unreachable",
+        "}",
+        "fn @2 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @3 main.worker() {",
+        "b0():",
+        "  ret",
+        "}",
+    ], ir_cmd.base_pass);
+    if c4 != 0 || e4.len() != 0 { let _ = io.write_all(2, e4.as_slice()); }
+    debug.assert(c4 == 0 && e4.len() == 0, "bodiless fn before spawned fn builds");
+    check_elf_x64(b4.as_slice());
+
+    let (c5, b5, e5) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "node 0",
+        "node 1",
+        "node 2",
+        "edge 0 1 call",
+        "edge 1 2 spawn",
+        "nodes @0 0",
+        "nodes @1 1",
+        "nodes @2 2",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @2 main.worker() {",
+        "b0():",
+        "  ret",
+        "}",
+    ], ir_cmd.base_pass);
+    if c5 != 0 || e5.len() != 0 { let _ = io.write_all(2, e5.as_slice()); }
+    debug.assert(c5 == 0 && e5.len() == 0, "baseline spawned fn builds");
+    debug.assert(b4.as_slice().eq(b5.as_slice()), "spawn stack table entry maps FuncId to SymbolId");
 }
 
 test fn refuses_errors_with_contract_exit_codes() {

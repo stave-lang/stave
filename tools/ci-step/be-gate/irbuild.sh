@@ -162,6 +162,24 @@ if [ "$(stat -c '%a' "$ib_p/um755")" != "755" ]; then
   fail=1
 fi
 
+cat > "$ib_p/wmode.stv" <<EOF
+import std.io;
+import std.mem;
+
+fn main() -> i32 {
+    if io.write_file_mode("$ib_p/wm755", mem.str_bytes("a"), 493).is_err() { return 1; }
+    if io.write_file_mode("$ib_p/wm640", mem.str_bytes("b"), 416).is_err() { return 2; }
+    return 0;
+}
+EOF
+"$S0" ir emit "$ib_p/wmode.stv" -o "$ib_p/wmode.ir"
+"$STAGE1" ir build "$ib_p/wmode.ir" -o "$ib_p/wmode"
+(umask 077 && "$ib_p/wmode")
+if [ "$(stat -c '%a' "$ib_p/wm755")" != "755" ] || [ "$(stat -c '%a' "$ib_p/wm640")" != "640" ]; then
+  echo "stage1-be-gate: irbuild: write_file_mode under umask 077 gave $(stat -c '%a' "$ib_p/wm755")/$(stat -c '%a' "$ib_p/wm640"), expected 755/640"
+  fail=1
+fi
+
 printf 'keep' > "$ib_p/sym_target"
 ln -s "$ib_p/sym_target" "$ib_p/sym_out"
 "$STAGE1" ir build "$ib_p/hello.ir" -o "$ib_p/sym_out"

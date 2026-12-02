@@ -183,6 +183,15 @@ fn main() -> i32 {
     say("wmode dir", io.write_file_mode(sub.as_str(), mem.str_bytes("x"), 493));
     say("wmode missing", io.write_file_mode(missing.as_str(), mem.str_bytes("x"), 493));
     say("wmode nul", io.write_file_mode("x\0y", mem.str_bytes("x"), 493));
+    say("wmode devnull", io.write_file_mode("/dev/null", mem.str_bytes("x"), 420));
+    let ro = f"{d}/a/b/ro.txt";
+    let _ = io.remove_file(ro.as_str());
+    say("ro init", io.write_file(ro.as_str(), mem.str_bytes("rw\n")));
+    say("ro chmod", io.write_file_mode(ro.as_str(), mem.str_bytes("ro\n"), 256));
+    say("ro write", io.write_file(ro.as_str(), mem.str_bytes("fail\n")));
+    say("ro atom", io.write_file_atomic(ro.as_str(), mem.str_bytes("atom\n"), 420));
+    say("ro rewrite", io.write_file(ro.as_str(), mem.str_bytes("ok\n")));
+    say("rm ro", io.remove_file(ro.as_str()));
     say("rename", io.rename(moved.as_str(), atom.as_str()));
     say("rename missing", io.rename(moved.as_str(), atom.as_str()));
     say("rename nul", io.rename(atom.as_str(), "x\0y"));

@@ -56,6 +56,7 @@ pub fn parse_args(rest: &[Option<string.String>], base_idx: usize, file: &mut st
         }
     }
     let mut file_set = false;
+    let mut has_after_dash = false;
     let mut k: usize = 0;
     while k < rest.len() {
         let a = match &rest[k] {
@@ -66,7 +67,8 @@ pub fn parse_args(rest: &[Option<string.String>], base_idx: usize, file: &mut st
         let ab = a.as_bytes();
         if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") { return Result.Ok(true); }
         if text.eq_str(ab, "--") {
-            return Result.Err(string.String.from_str("`--` is only accepted by `stage1 ir run`, not `stage1 ir build`"));
+            has_after_dash = k < rest.len();
+            break;
         }
         if ab.len() == 0 || ab[0] != 45 || ab.len() == 1 {
             if file_set { return Result.Err(f"unexpected argument `{a}`"); }
@@ -115,6 +117,9 @@ pub fn parse_args(rest: &[Option<string.String>], base_idx: usize, file: &mut st
         return Result.Err(f"`stage1 ir build` does not take {flag}");
     }
     if !file_set { return Result.Err(string.String.from_str("`stage1 ir build` needs a FILE")); }
+    if has_after_dash {
+        return Result.Err(string.String.from_str("`--` is only accepted by `stage1 ir run`, not `stage1 ir build`"));
+    }
     return Result.Ok(false);
 }
 
@@ -319,7 +324,7 @@ pub fn run(base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) ->
             }
         }
         Result.Err(m) => {
-            io.eprint(f"stage1: {m}\n");
+            io.eprint(f"stage1: {m}\nrun `stave --help` for usage\n");
             return EXIT_USAGE;
         }
     }
