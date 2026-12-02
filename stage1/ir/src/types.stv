@@ -84,8 +84,9 @@ pub struct Table {
     pub extra: ragged.Ragged<u32>,
     pub height: vec.Vec<u32>,
     // per type: whether it holds a type or const parameter or `Self` (a substitution leaves a
-    // type without one as it is)
+    // type without one as it is), and whether it is or holds an erroneous type or `GA_ERROR` arg
     pflag: vec.Vec<bool>,
+    eflag: vec.Vec<bool>,
     pub refused: u32,
     usize_id: u32,
     // while `cnt_on`: the types substitutions create (the results at the composite components
@@ -114,6 +115,7 @@ impl Table {
             extra: ragged.Ragged::<u32>.new(),
             height: vec.Vec::<u32>.new(),
             pflag: vec.Vec::<bool>.new(),
+            eflag: vec.Vec::<bool>.new(),
             refused: 0,
             usize_id: NONE,
             cnt_on: false,
@@ -242,6 +244,7 @@ impl Table {
             return ERR;
         }
         let p = comp_params(self.pflag.as_slice(), tag, a, b, pend);
+        let e = comp_err(self.eflag.as_slice(), tag, a, b, pend);
         let id = self.tag.len() as% u32;
         self.tag.push(tag);
         self.a.push(a);
@@ -249,6 +252,7 @@ impl Table {
         self.extra.push_row(pend);
         self.height.push(h + 1);
         self.pflag.push(p);
+        self.eflag.push(e);
         self.hashes.push(hash);
         self.slots.as_mut_slice()[at] = id;
         if self.tag.len() * 2 > self.slots.len() { self.grow(); }
@@ -268,6 +272,7 @@ impl Table {
         self.height.push(0);
         // components may come later: taken as holding a parameter (substitution descends)
         self.pflag.push(true);
+        self.eflag.push(false);
         self.hashes.push(Table.hash_of(tag, a, b, pend));
         return id;
     }
@@ -349,9 +354,15 @@ impl Table {
         return self.usize_id;
     }
 
-    // Whether t is or holds the error type: only `ERR` itself (keys never hold it).
+    // Whether `ty` is `NONE`, out of bounds, `ERR`, or holds an erroneous component or `GA_ERROR`.
+    pub fn has_err(&self, ty: u32) -> bool {
+        if ty == ERR || ty == NONE || (ty as usize) >= self.eflag.len() { return true; }
+        return self.eflag.as_slice()[ty as usize];
+    }
+
+    // Whether t is or holds the error type.
     pub fn is_err(&self, t: u32) -> bool {
-        return t == ERR || t == NONE;
+        return self.has_err(t);
     }
 
     // The bits of int type t (0 if t is no int).
@@ -385,7 +396,8 @@ impl Table {
 
     // Whether t holds a type or const parameter or `Self`.
     pub fn holds_param(&self, t: u32) -> bool {
-        return t != ERR && self.pflag.as_slice()[t as usize];
+        if t == ERR || t == NONE || (t as usize) >= self.pflag.len() { return false; }
+        return self.pflag.as_slice()[t as usize];
     }
 
     // Starts the count of created types again from none.
@@ -865,6 +877,37 @@ fn comp_params(pflag: &[bool], tag: u8, a: u32, b: u32, xs: &[u32]) -> bool {
                 let c = xs[k + 1];
                 if c != ERR && c != NONE && pflag[c as usize] { return true; }
             }
+            k = k + 3;
+        }
+    }
+    return false;
+}
+
+fn slot_has_err(eflag: &[bool], x: u32) -> bool {
+    return x == ERR || x == NONE || (x as usize) >= eflag.len() || eflag[x as usize];
+}
+
+// Whether key (tag, a, b, xs) holds an error type or `GA_ERROR` argument by its direct
+// components (already in the table).
+fn comp_err(eflag: &[bool], tag: u8, a: u32, b: u32, xs: &[u32]) -> bool {
+    if tag == TK_REF || tag == TK_PTR { return slot_has_err(eflag, b); }
+    if tag == TK_ARRAY {
+        if xs.len() > 0 && xs[0] == GA_ERROR { return true; }
+        return slot_has_err(eflag, a);
+    }
+    if tag == TK_SLICE || tag == TK_VECTOR || tag == TK_RANGE { return slot_has_err(eflag, a); }
+    if tag == TK_TUPLE || tag == TK_FN {
+        let n = if tag == TK_FN then a as usize + 1 else xs.len();
+        for k in 0..n {
+            if slot_has_err(eflag, xs[k]) { return true; }
+        }
+        return false;
+    }
+    if tag == TK_ADT {
+        let mut k: usize = 0;
+        while k + 2 < xs.len() {
+            if xs[k] == GA_ERROR { return true; }
+            if xs[k] == GA_TYPE && slot_has_err(eflag, xs[k + 1]) { return true; }
             k = k + 3;
         }
     }

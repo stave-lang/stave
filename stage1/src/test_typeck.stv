@@ -108,3 +108,26 @@ test fn slice_align_const_args_and_float_literals() {
         debug.assert(d_flt.code.as_slice()[i] == 203, "E0203 expected");
     }
 }
+
+test fn error_adt_cascades_braced_arg_and_fat_ptr_casts() {
+    let (d_err_adt, _) = check_diags("struct S<const N: usize> { x: [u8; 2], o: Option<u8> }\nimpl<const N: usize> S<N> { fn m(&self) -> u8 { return 0; } }\nfn f(a: S<5abc>) -> u8 {\n    let _x = a.x;\n    let _xi = a.x[0];\n    let _m = a.missing;\n    let _n = a.no_method();\n    let _v = a.m();\n    match a.o {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn main() {}\n");
+    debug.assert(d_err_adt.len() == 1 && d_err_adt.code.as_slice()[0] == 203, "error ADT arg reports once without cascading E0208");
+
+    let (d_stag, _) = check_diags("struct STag<const N: i8> { v: u8 }\nfn f(a: STag<{-5abc}>) {}\nfn main() {}\n");
+    debug.assert(d_stag.len() == 1 && d_stag.code.as_slice()[0] == 201, "braced bad arg on non-unsigned const param suppresses duplicate E0203");
+
+    let (d_bi, _) = check_diags("fn f(v: f32x4, m: mask32x4, s: &[u8]) {\n    let _a = v.bitcast::<u32x2>();\n    let _b = m.rewiden::<12>();\n    let _c = s.align_to::<u32>();\n}\nfn main() {}\n");
+    debug.assert(d_bi.len() == 3, "invalid shaped builtin turbofish emits E0208");
+    for i in 0..d_bi.len() {
+        debug.assert(d_bi.code.as_slice()[i] == 208, "E0208 expected on shaped builtin turbofish");
+    }
+
+    let (d_fat_ok, _) = check_diags("fn ok(p: *const [u8], mp: *mut [u8], ps: *const str, mps: *mut str) {\n    let _a: *mut [u8] = p as *mut [u8];\n    let _b: *const [u8] = mp as *const [u8];\n    let _c: *mut str = ps as *mut str;\n    let _d: *const str = mps as *const str;\n}\nfn main() {}\n");
+    debug.assert(d_fat_ok.len() == 0, "fat raw pointer mutability casts allowed");
+
+    let (d_fat_bad, _) = check_diags("fn bad(p: *const [u8], ps: *const str) {\n    let _a = p as *const u8;\n    let _b = ps as *const u8;\n    let _c = 0usize as *const [u8];\n    let _d = p as usize;\n    let _e = p as% usize;\n    let _f = p as? *const [u8];\n    let _g = p as% *const [u8];\n}\nfn main() {}\n");
+    debug.assert(d_fat_bad.len() == 7, "all invalid fat raw pointer casts rejected with E0204");
+    for i in 0..d_fat_bad.len() {
+        debug.assert(d_fat_bad.code.as_slice()[i] == 204, "E0204 expected");
+    }
+}

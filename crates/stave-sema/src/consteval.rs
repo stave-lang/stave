@@ -980,7 +980,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         if !scalar(&fk) || !scalar(&tk) {
             return false;
         }
-        (op == Term::KwAs as u8 && from == to) || crate::expr::scalar_cast_ok(op, &fk, &tk)
+        (op == Term::KwAs as u8 && from == to) || crate::expr::scalar_cast_ok(self.env, op, &fk, &tk)
     }
 
     /// A literal at token `tok` (node `n`), `neg`: a folded unary minus.
@@ -2117,27 +2117,51 @@ mod tests {
              const BAD_CHAR_CAST: Option<char> = 'a' as? char;\n\
              const BAD_FLOAT_CAST: f32 = 1.0f32 as% f32;\n\
              const BAD_INT_TILDE: u32 = 1u32 as~ u32;\n\
+             fn sig_float_and_cast_len(\n\
+                 _f1: [u8; 65505.0f16 as| usize],\n\
+                 _f2: [u8; 100000f16 as| usize],\n\
+                 _b1: [u8; 3.4e38bf16 as| usize],\n\
+                 _b2: [u8; 1000000000000000000000000000000000000000bf16 as| usize],\n\
+                 _f3: [u8; 1000000000000000000000000000000000000000f32 as| usize],\n\
+                 _c1: [u8; (true as% bool) as usize],\n\
+                 _c2: [u8; ('a' as| char) as usize],\n\
+                 _c3: [u8; (1.0f32 as% f32) as usize],\n\
+                 _c4: [u8; 1u32 as~ u32],\n\
+             ) {}\n\
              fn main() {}\n",
         );
         let cases = crate::expr::tests::diag_cases(&p, &tc);
         let e203_f = cases.iter().filter(|&&c| c == ("E0203", "float")).count();
         let e204 = cases.iter().filter(|&&(c, _)| c == "E0204").count();
-        assert_eq!(e203_f, 5, "{cases:?}");
-        assert_eq!(e204, 4, "{cases:?}");
-        assert_eq!(cases.len(), 9, "{cases:?}");
+        assert_eq!(e203_f, 10, "{cases:?}");
+        assert_eq!(e204, 8, "{cases:?}");
+        assert_eq!(cases.len(), 18, "{cases:?}");
 
-        let val_of = |name: &str| {
+        let const_sig = |name: &str| {
             let d = (0..p.decls.len() as u32)
                 .map(crate::DeclId)
                 .find(|&d| p.decl(d).is_some_and(|x| p.strings.get(x.name) == name))
                 .unwrap();
             match tc.sigs.get(d) {
-                crate::sigs::DeclSig::Const(c) => c.value.clone().unwrap(),
+                crate::sigs::DeclSig::Const(c) => c.value.clone(),
                 other => panic!("expected const for {name}, got {other:?}"),
             }
         };
-        assert_eq!(val_of("MIN_SUM"), Val::Int(i64::MIN as i128));
-        assert_eq!(val_of("MIN_ISIZE"), Val::Int(i64::MIN as i128));
-        assert_eq!(val_of("NEG_ZERO_PROD"), Val::Int(0));
+        assert_eq!(const_sig("MIN_SUM"), Some(Val::Int(i64::MIN as i128)));
+        assert_eq!(const_sig("MIN_ISIZE"), Some(Val::Int(i64::MIN as i128)));
+        assert_eq!(const_sig("NEG_ZERO_PROD"), Some(Val::Int(0)));
+        for bad in [
+            "BAD_F16",
+            "BAD_F16_INT",
+            "BAD_BF16",
+            "BAD_BF16_INT",
+            "BAD_F32_BIG",
+            "BAD_BOOL_CAST",
+            "BAD_CHAR_CAST",
+            "BAD_FLOAT_CAST",
+            "BAD_INT_TILDE",
+        ] {
+            assert!(const_sig(bad).is_none(), "{bad} must not evaluate to a const value");
+        }
     }
 }

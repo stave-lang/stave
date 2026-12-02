@@ -31,6 +31,7 @@ import tc_facts;
 import tc_traits;
 import tc_useful;
 import ir.types;
+import ir.umap;
 import prims.search;
 import prims.sort;
 import std.idx;
@@ -174,6 +175,10 @@ pub struct Typeck {
     pub mt_new: vec.Vec<u32>,
     pub mt_h: vec.Vec<u32>,
     pub mt_k: vec.Vec<u32>,
+    // per-type visited mark for deduplicating type-DAG walks in `tc_chain`
+    pub dag_mark: vec.Vec<u32>,
+    pub dag_epoch: u32,
+    pub mt_seen: umap.Map,
     // the built-in methods and type-relative built-ins
     pub bt: tc_builtins.Builtins,
     // the divisors of the body's `div_const` calls (argument row, its lane type), evaluated when

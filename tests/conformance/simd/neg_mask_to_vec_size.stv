@@ -1,4 +1,5 @@
 //~ CHECK-ONLY
+//~ TARGET x86_64-linux
 // `mask.to_vec` rejects pointer-sized integer lane types (`usize`, `isize`) cleanly (E0208) and
 // accepts fixed-width signed and unsigned integer lanes matching the mask width.
 fn ok(m: mask64x2, n: mask32x4) {
@@ -8,12 +9,15 @@ fn ok(m: mask64x2, n: mask32x4) {
     let d: i32x4 = n.to_vec::<i32>();
 }
 
-fn bad(m: mask64x2, n: mask64x4, k: mask32x4) {
+fn bad(m: mask64x2, k: mask32x4) {
     let e1 = m.to_vec::<usize>(); //~ ERROR E0208
     let e2 = m.to_vec::<isize>(); //~ ERROR E0208
-    let e3 = n.to_vec::<usize>(); //~ ERROR E0208
     let e4 = k.to_vec::<usize>(); //~ ERROR E0208
     let e5 = k.to_vec::<isize>(); //~ ERROR E0208
+}
+
+fn bad_avx2(n: mask64x4) needs(avx2) {
+    let e3 = n.to_vec::<usize>(); //~ ERROR E0208
 }
 
 fn main() -> i32 {

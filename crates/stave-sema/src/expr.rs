@@ -1085,6 +1085,14 @@ impl<'a> Ck<'a> {
             }
             return None;
         }
+        // raw pointers with equal pointee (including fat `*const`/`*mut` slices and `str`):
+        // plain `as` only
+        if let (TypeKind::Ptr { inner: fi, .. }, TypeKind::Ptr { inner: ti, .. }) = (&fk, &tk)
+            && plain
+            && fi == ti
+        {
+            return Some(to);
+        }
         if !self.scalar_cast_ok(op, from, to) {
             return None;
         }
@@ -1092,7 +1100,7 @@ impl<'a> Ck<'a> {
     }
 
     fn scalar_cast_ok(&mut self, op: u8, from: TypeId, to: TypeId) -> bool {
-        scalar_cast_ok(op, self.tys.kind(from), self.tys.kind(to))
+        scalar_cast_ok(&self.tys, op, self.tys.kind(from), self.tys.kind(to))
     }
 
     fn range_expr(&mut self, n: u32, hint: Option<TypeId>) -> Ty {
@@ -4644,8 +4652,8 @@ impl<I: Interner> ParamPlaceholder for I {
 }
 
 /// Whether operator `op` of the `as` family casts a value of kind `fk` to kind `tk` (scalars,
-/// vector lanes, raw pointers): the one rule of the checker and of const evaluation.
-pub(crate) fn scalar_cast_ok(op: u8, fk: &TypeKind, tk: &TypeKind) -> bool {
+/// vector lanes, thin raw pointers): the one rule of the checker and of const evaluation.
+pub(crate) fn scalar_cast_ok(cx: &(impl Interner + ?Sized), op: u8, fk: &TypeKind, tk: &TypeKind) -> bool {
     let is64 = |k: &TypeKind| matches!(k, TypeKind::Int { bits: IntBits::B64 | IntBits::Size, .. });
     let sig_bits = |k: &TypeKind| -> u32 {
         match k {
@@ -4662,7 +4670,12 @@ pub(crate) fn scalar_cast_ok(op: u8, fk: &TypeKind, tk: &TypeKind) -> bool {
             _ => None,
         }
     };
-    let is_ptr = |k: &TypeKind| matches!(k, TypeKind::Ptr { .. });
+    // Fat pointers (`*const [T]`, `*const str`) are two-word values and never enter thin-pointer
+    // scalar conversions.
+    let is_thin_ptr = |k: &TypeKind| match k {
+        TypeKind::Ptr { inner, .. } => !matches!(cx.kind(*inner), TypeKind::Slice { .. } | TypeKind::Str),
+        _ => false,
+    };
     let fint = int_mag(fk);
     let tint = int_mag(tk);
     let ffloat = matches!(*fk, TypeKind::Float(_));
@@ -4698,17 +4711,17 @@ pub(crate) fn scalar_cast_ok(op: u8, fk: &TypeKind, tk: &TypeKind) -> bool {
                 ) | (TypeKind::Float(types::FloatBits::F32), TypeKind::Float(types::FloatBits::F64))
             );
         }
-        if is_ptr(fk) && is_ptr(tk) {
+        if is_thin_ptr(fk) && is_thin_ptr(tk) {
             return true;
         }
-        if (is_ptr(fk) && is64(tk)) || (is64(fk) && is_ptr(tk)) {
+        if (is_thin_ptr(fk) && is64(tk)) || (is64(fk) && is_thin_ptr(tk)) {
             return true;
         }
         return false;
     }
     if op == Term::AsPercent as u8 {
         return tint.is_some()
-            && (fint.is_some() || matches!(*fk, TypeKind::Bool | TypeKind::Char) || is_ptr(fk));
+            && (fint.is_some() || matches!(*fk, TypeKind::Bool | TypeKind::Char) || is_thin_ptr(fk));
     }
     if op == Term::AsPipe as u8 {
         return tint.is_some() && (fint.is_some() || ffloat || matches!(*fk, TypeKind::Char));
@@ -4757,9 +4770,14 @@ pub(crate) mod tests {
 
     #[test]
     fn nonplain_identity_casts_and_int_float_literals() {
+        let mut tt = types::TypeTable::new();
         let u32_k = &TypeKind::Int { signed: false, bits: IntBits::B32 };
         let f32_k = &TypeKind::Float(types::FloatBits::F32);
         let ptr_k = &TypeKind::Ptr { mutable: false, inner: ids::U8 };
+        let slice_t = tt.intern(TypeKind::Slice { elem: ids::U8, align: 0 });
+        let fat_ptr_k = &TypeKind::Ptr { mutable: false, inner: slice_t };
+        let str_ptr_k = &TypeKind::Ptr { mutable: false, inner: ids::STR };
+        let usize_k = &TypeKind::Int { signed: false, bits: IntBits::Size };
         for (k, ok_ops, bad_ops) in [
             (u32_k, &[Term::KwAs, Term::AsPercent, Term::AsPipe, Term::AsQuestion][..], &[Term::AsTilde][..]),
             (f32_k, &[Term::KwAs, Term::AsTilde, Term::AsQuestion][..], &[Term::AsPercent, Term::AsPipe][..]),
@@ -4769,13 +4787,18 @@ pub(crate) mod tests {
         ] {
             for &op in ok_ops {
                 if op != Term::KwAs {
-                    assert!(scalar_cast_ok(op as u8, k, k));
+                    assert!(scalar_cast_ok(&tt, op as u8, k, k));
                 }
             }
             for &op in bad_ops {
-                assert!(!scalar_cast_ok(op as u8, k, k));
+                assert!(!scalar_cast_ok(&tt, op as u8, k, k));
             }
         }
+        assert!(!scalar_cast_ok(&tt, Term::KwAs as u8, fat_ptr_k, ptr_k));
+        assert!(!scalar_cast_ok(&tt, Term::KwAs as u8, str_ptr_k, ptr_k));
+        assert!(!scalar_cast_ok(&tt, Term::KwAs as u8, usize_k, fat_ptr_k));
+        assert!(!scalar_cast_ok(&tt, Term::KwAs as u8, fat_ptr_k, usize_k));
+        assert!(!scalar_cast_ok(&tt, Term::AsPercent as u8, fat_ptr_k, usize_k));
 
         let (p, tc) = load_mem(
             "fn ok(x: u32, f: f32, r: &u32, s: &[u8], m: mask32x4, v: f32x4) {\n\

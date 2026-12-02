@@ -2035,6 +2035,75 @@ b0(%0: t4):
     for level in LEVELS {
         load(&module(level, "type t12 int u 64\n", align_to_u64));
     }
+
+    // Raw fat pointer mutability upgrade (`*const [T] -> *mut [T]`): exact cast to `*mut` elem
+    // whose sole use is `slice.make` with `slice.len` and matching alignment passes, while `ref`
+    // sources, raised alignment, and escaping `*mut` casts remain refused.
+    let raw_upgrade_extra =
+        "type t12 ptr const t2\ntype t13 ptr mut t2\ntype t14 ptr mut t1\ntype t15 ptr mut t3\n";
+    let raw_upgrade_ok = "fn @0 main.raw_mut(t12) -> t13 {
+b0(%0: t12):
+  %1 = slice.ptr t6 %0
+  %2 = cast t14 %1
+  %3 = slice.len t0 %0
+  %4 = slice.make t13 %2 %3
+  ret %4
+}
+";
+    for level in LEVELS {
+        load(&module(level, raw_upgrade_extra, raw_upgrade_ok));
+    }
+    let raw_upgrade_bad_cases = [
+        raw_upgrade_ok.replace("main.raw_mut(t12)", "main.raw_mut(t4)"),
+        raw_upgrade_ok.replace("-> t13", "-> t15").replace("slice.make t13", "slice.make t15"),
+        "fn @0 main.raw_escape(t12, t0) -> t1 {
+b0(%0: t12, %1: t0):
+  %2 = slice.ptr t6 %0
+  %3 = cast t14 %2
+  %4 = slice.len t0 %0
+  %5 = slice.make t13 %3 %4
+  %6 = addr.elem t10 %3 %1
+  %7 = load t1 %6
+  ret %7
+}
+"
+        .to_string(),
+    ];
+    for bad_body in &raw_upgrade_bad_cases {
+        for level in AUDITED {
+            let src = module(level, raw_upgrade_extra, bad_body);
+            let line = line_of(&src, "slice.ptr");
+            rejects(&src, &format!("t.ir:{line}: verify: {ELEM_PTR_MISUSE}"));
+        }
+    }
+
+    // String operands (`s0` = `&str`) rebuild `*const str` cleanly, while `*mut str` fails audit.
+    let str_extra = "type t12 str\ntype t13 ptr const t12\ntype t14 ptr mut t12\ntype t15 int u 8\ntype t16 ref t15\ntype t17 ptr mut t15\nstr s0 \"hi\"\n";
+    let str_ok = "fn @0 main.s() -> t13 {
+b0():
+  %0 = slice.ptr t16 s0
+  %1 = slice.len t0 s0
+  %2 = slice.make t13 %0 %1
+  ret %2
+}
+";
+    let str_bad = "fn @0 main.s() -> t14 {
+b0():
+  %0 = slice.ptr t16 s0
+  %1 = cast t17 %0
+  %2 = slice.len t0 s0
+  %3 = slice.make t14 %1 %2
+  ret %3
+}
+";
+    for level in LEVELS {
+        load(&module(level, str_extra, str_ok));
+    }
+    for level in AUDITED {
+        let src = module(level, str_extra, str_bad);
+        let line = line_of(&src, "slice.ptr");
+        rejects(&src, &format!("t.ir:{line}: verify: {ELEM_PTR_MISUSE}"));
+    }
 }
 
 #[test]

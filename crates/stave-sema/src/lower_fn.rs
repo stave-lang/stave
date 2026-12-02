@@ -851,27 +851,25 @@ impl<'a> FnCx<'a> {
         if from == want {
             return v;
         }
-        let Some((inner, _, _)) = self.pointee(want) else { return v };
+        let Some((inner, want_mut, want_raw)) = self.pointee(want) else { return v };
         // the element pointer is as mutable as the source: a `&mut` keeps a mutable rebuild valid
         let mutable = self.pointee(from).is_some_and(|(_, m, _)| m);
-        match self.kind(inner) {
-            TypeKind::Slice { elem, .. } => {
-                let us = self.t_usize();
-                let ep = self.t_ref(mutable, elem);
-                let p = self.op1(Op::SlicePtr, ep, v);
-                let n = self.op1(Op::SliceLen, us, v);
-                self.op2(Op::SliceMake, want, p, n)
-            }
-            TypeKind::Str => {
-                let us = self.t_usize();
-                let u8t = self.t_int(false, crate::types::IntBits::B8);
-                let ep = self.t_ref(mutable, u8t);
-                let p = self.op1(Op::SlicePtr, ep, v);
-                let n = self.op1(Op::SliceLen, us, v);
-                self.op2(Op::SliceMake, want, p, n)
-            }
-            _ => self.op1(Op::Cast(CastKind::Exact), want, v),
-        }
+        let elem = match self.kind(inner) {
+            TypeKind::Slice { elem, .. } => elem,
+            TypeKind::Str => self.t_int(false, crate::types::IntBits::B8),
+            _ => return self.op1(Op::Cast(CastKind::Exact), want, v),
+        };
+        let us = self.t_usize();
+        let ep = self.t_ref(mutable, elem);
+        let p = self.op1(Op::SlicePtr, ep, v);
+        let p = if want_mut && !mutable && want_raw {
+            let rp = self.t_ptr(true, elem);
+            self.op1(Op::Cast(CastKind::Exact), rp, p)
+        } else {
+            p
+        };
+        let n = self.op1(Op::SliceLen, us, v);
+        self.op2(Op::SliceMake, want, p, n)
     }
 
     // ---------- locals ----------

@@ -170,3 +170,79 @@ test fn subst_equals_the_type_built_with_the_arguments() {
     }
     debug.assert(big > 20, "many types past the memo's short list");
 }
+
+test fn has_err_and_holds_param_cache_dag_types() {
+    let mut tab = types.Table.new();
+    let u8_ = tab.int(false, types.W_8);
+    let p0 = tab.key(types.TK_PARAM, 0, 0);
+    let cp0 = tab.key(types.TK_CONSTPARAM, 0, 0);
+    let self_t = tab.key(types.TK_SELF, 0, 0);
+
+    debug.assert(tab.has_err(types.ERR) && tab.has_err(types.NONE) && tab.has_err(99999), "ERR, NONE, and OOB count as error");
+    debug.assert(!tab.holds_param(types.ERR) && !tab.holds_param(types.NONE) && !tab.holds_param(99999), "ERR, NONE, and OOB do not hold params");
+    debug.assert(!tab.has_err(u8_) && !tab.holds_param(u8_), "primitive is neither err nor param");
+    debug.assert(!tab.has_err(p0) && tab.holds_param(p0), "type param holds param");
+    debug.assert(!tab.has_err(cp0) && tab.holds_param(cp0), "const param holds param");
+    debug.assert(!tab.has_err(self_t) && tab.holds_param(self_t), "Self counts in holds_param");
+
+    tab.begin();
+    tab.push_garg(types.GA_ERROR, 0, 0);
+    let bad_adt = tab.intern(types.TK_ADT, 4, 0);
+    tab.begin();
+    tab.push_garg(types.GA_TYPE, bad_adt, 0);
+    let wrap_bad = tab.intern(types.TK_ADT, 5, 0);
+    tab.begin();
+    tab.push_garg(types.GA_PARAM, 0, 0);
+    let param_adt = tab.intern(types.TK_ADT, 4, 0);
+    tab.begin();
+    tab.push_garg(types.GA_ERROR, 0, 0);
+    let bad_arr = tab.intern(types.TK_ARRAY, u8_, 0);
+    let bad_ptr = tab.mk_ptr(true, bad_adt);
+    let bad_sl = tab.key(types.TK_SLICE, bad_adt, 0);
+    let bad_rng = tab.key(types.TK_RANGE, bad_adt, 0);
+    tab.begin();
+    tab.push(u8_);
+    tab.push(bad_adt);
+    tab.push(0);
+    tab.push(0);
+    tab.push(0);
+    let bad_fn = tab.intern(types.TK_FN, 1, 0);
+    debug.assert(tab.has_err(bad_adt) && tab.has_err(wrap_bad) && tab.has_err(bad_arr) && tab.has_err(bad_ptr) && tab.has_err(bad_sl) && tab.has_err(bad_rng) && tab.has_err(bad_fn), "GA_ERROR and nested errors propagate");
+    debug.assert(!tab.has_err(param_adt) && tab.holds_param(param_adt), "GA_PARAM is param, not err");
+
+    // 40-level doubling fn/tuple DAGs resolve in O(1)
+    let mut fc = u8_;
+    let mut fp = p0;
+    let mut tc = u8_;
+    let mut te = bad_adt;
+    for _ in 0..40usize {
+        tab.begin();
+        tab.push(fc);
+        tab.push(fc);
+        tab.push(fc);
+        tab.push(0);
+        tab.push(0);
+        tab.push(0);
+        fc = tab.intern(types.TK_FN, 2, 0);
+        tab.begin();
+        tab.push(fp);
+        tab.push(fp);
+        tab.push(fp);
+        tab.push(0);
+        tab.push(0);
+        tab.push(0);
+        fp = tab.intern(types.TK_FN, 2, 0);
+        tab.begin();
+        tab.push(tc);
+        tab.push(tc);
+        tc = tab.intern(types.TK_TUPLE, 0, 0);
+        tab.begin();
+        tab.push(te);
+        tab.push(te);
+        te = tab.intern(types.TK_TUPLE, 0, 0);
+    }
+    debug.assert(!tab.has_err(fc) && !tab.holds_param(fc), "40-level concrete fn DAG");
+    debug.assert(!tab.has_err(fp) && tab.holds_param(fp), "40-level param fn DAG");
+    debug.assert(!tab.has_err(tc) && !tab.holds_param(tc), "40-level concrete tuple DAG");
+    debug.assert(tab.has_err(te) && !tab.holds_param(te), "40-level error tuple DAG");
+}

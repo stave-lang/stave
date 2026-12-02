@@ -1342,6 +1342,14 @@ fn is_64(tab: &types.Table, ty: u32) -> bool {
     return tab.tag_of(ty) == types.TK_INT && tab.b_of(ty) >= types.W_64;
 }
 
+fn is_thin_ptr(tab: &types.Table, t: u32) -> bool {
+    if t == NONE || t == types.ERR || (t as usize) >= tab.len() { return false; }
+    if tab.tag_of(t) != types.TK_PTR { return false; }
+    let inner = tab.b_of(t);
+    let it = tab.tag_of(inner);
+    return it != types.TK_SLICE && it != types.TK_STR;
+}
+
 // stage0's cast table for `as`, `as%`, `as|`, `as~`, `as?`: whether `src op dst` is allowed; the
 // result type is `dst` (`Option<dst>` for `as?`).
 pub fn cast_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
@@ -1358,6 +1366,7 @@ pub fn cast_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
         if tk2 == types.TK_PTR && plain && tab.b_of(dst) == tab.b_of(src) && (tab.a_of(src) == 1 || tab.a_of(dst) == 0) { return true; }
         return false;
     }
+    if fk == types.TK_PTR && tk2 == types.TK_PTR && plain && tab.b_of(dst) == tab.b_of(src) { return true; }
     return scalar_ok(tab, op, src, dst);
 }
 
@@ -1368,6 +1377,8 @@ fn scalar_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
     let tint = tk2 == types.TK_INT;
     let ffloat = fk == types.TK_FLOAT;
     let tfloat = tk2 == types.TK_FLOAT;
+    let fptr = is_thin_ptr(tab, src);
+    let tptr = is_thin_ptr(tab, dst);
     if op == terminals.T_KW_AS {
         if fint && tint {
             let fs = tab.a_of(src) == 1;
@@ -1394,10 +1405,10 @@ fn scalar_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
             let g = tab.a_of(dst);
             return ((f == 0 || f == 3) && (g == 1 || g == 2)) || (f == 1 && g == 2);
         }
-        if fk == types.TK_PTR && tk2 == types.TK_PTR { return true; }
-        return (fk == types.TK_PTR && is_64(tab, dst)) || (is_64(tab, src) && tk2 == types.TK_PTR);
+        if fptr && tptr { return true; }
+        return (fptr && is_64(tab, dst)) || (is_64(tab, src) && tptr);
     }
-    if op == terminals.T_AS_PERCENT { return tint && (fint || fk == types.TK_BOOL || fk == types.TK_CHAR || fk == types.TK_PTR); }
+    if op == terminals.T_AS_PERCENT { return tint && (fint || fk == types.TK_BOOL || fk == types.TK_CHAR || fptr); }
     if op == terminals.T_AS_PIPE { return tint && (fint || ffloat || fk == types.TK_CHAR); }
     if op == terminals.T_AS_TILDE { return tfloat && (fint || ffloat); }
     if op == terminals.T_AS_QUESTION {
@@ -1610,45 +1621,15 @@ fn scalar_ty(tab: &types.Table, t: u32) -> bool {
     return tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR;
 }
 
-// Whether type `ty` mentions a generic param / `Self` (`!check_err`) or the error type /
-// `GA_ERROR` (`check_err`).
-pub fn walk_has(tab: &types.Table, ty: u32, check_err: bool) -> bool {
-    let mut stack = vec.Vec::<u32>.new();
-    let mut kids = vec.Vec::<u32>.new();
-    stack.push(ty);
-    while stack.len() > 0 {
-        let x = stack.as_slice()[stack.len() - 1];
-        stack.truncate(stack.len() - 1);
-        if x == types.ERR {
-            if check_err { return true; }
-            continue;
-        }
-        if (x as usize) >= tab.len() { continue; }
-        let tag = tab.tag_of(x);
-        if !check_err && (tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF) { return true; }
-        let want_ga = if check_err then types.GA_ERROR else types.GA_PARAM;
-        if tag == types.TK_ARRAY && tab.x(x)[0] == want_ga { return true; }
-        if tag == types.TK_ADT {
-            let xs = tab.x(x);
-            let mut k: usize = 0;
-            while k + 2 < xs.len() {
-                if xs[k] == want_ga { return true; }
-                k = k + 3;
-            }
-        }
-        tab.kids(x, &mut kids);
-        stack.extend_from_slice(kids.as_slice());
-    }
-    return false;
-}
-
 // Whether type `ty` mentions the error type or an erroneous const argument anywhere.
 pub fn has_error(tab: &types.Table, ty: u32) -> bool {
-    return walk_has(tab, ty, true);
+    if ty == types.ERR { return true; }
+    if ty == NONE || (ty as usize) >= tab.len() { return false; }
+    return tab.has_err(ty);
 }
 
 fn is_err(tab: &types.Table, ty: u32) -> bool {
-    return ty == types.ERR || has_error(tab, ty);
+    return has_error(tab, ty);
 }
 
 // The length of array type t, if it is a value (else NONE as u64).
@@ -2512,7 +2493,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     ev.fail(CV_FAIL);
                     return NO_TY;
                 }
-                if op == terminals.T_AS_QUESTION || !scalar_elem(&cx.tab, src) || !scalar_elem(&cx.tab, to) {
+                if op == terminals.T_AS_QUESTION {
                     ev.fail(CV_UNSUP);
                     return NO_TY;
                 }
@@ -2997,6 +2978,7 @@ fn cast_class(tab: &types.Table, t: u32) -> iarith.CastTy {
 // natively (to an int it saturates, NaN 0; to a float it rounds to nearest even); ints, `bool`s,
 // and `char`s convert as the IR does (`cast_bits`, `arith.int_cast`). False: no rule here.
 fn cast_val(tab: &types.Table, op: u8, src: u32, to: u32, neg: bool, mag: u64) -> (bool, bool, u64) {
+    if !scalar_elem(tab, src) || !scalar_elem(tab, to) { return (false, false, 0); }
     if src == to { return (true, neg, mag); }
     let ff = tab.tag_of(src) == types.TK_FLOAT;
     let tf = tab.tag_of(to) == types.TK_FLOAT;

@@ -76,6 +76,7 @@ import tc_silent;
 import tc_traits;
 import tc_useful;
 import ir.types;
+import ir.umap;
 import prims.col;
 import prims.sort;
 import std.mem;
@@ -288,6 +289,7 @@ impl tc_rows.Typeck {
             let p = parent[r];
             let inner = p != NONE && kind(tree, p as usize) == K_UNARY && folded(t, tree, p as usize, terminals.T_INT_LIT);
             if !neg && (inner || !(k == K_PRIMARY && tk(t, a) == terminals.T_INT_LIT)) { continue; }
+            if self.nty.as_slice()[r] == NONE { continue; }
             let b = consteval.tok_text(t, set, cut, self.it, if neg then a + 1 else a, false);
             let (mag, big, suf) = consteval.parse_int(b);
             if suf == 255 {
@@ -1706,7 +1708,7 @@ impl tc_rows.Typeck {
     // not; next: the loop's `next` was found (a target row at the `for`).
     fn for_fact(&mut self, tab: &types.Table, t: &lex.Tokens, tree: &ast.Ast, r: usize, it: u32, src: u32, chunk: bool, next: bool) {
         let b = self.acc.as_slice()[r];
-        if it == NONE || src == UNK || src == NONE || src == ERR || b == UNK { return; }
+        if it == NONE || src == UNK || src == NONE || src == ERR || consteval.has_error(tab, src) || b == UNK { return; }
         // an array source is a value no place can be: an array literal, a chain ending in a call
         let n = it as usize;
         let k = kind(tree, n);
@@ -1725,7 +1727,7 @@ impl tc_rows.Typeck {
     // Option<X>`, the method a call `src.next()` finds (its target at the loop's token tok).
     fn element(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, src: u32, tok: u32) -> u32 {
         if src == UNK { return UNK; }
-        if src == NONE { return self.err(); }
+        if src == NONE || src == ERR || consteval.has_error(&sg.cx.tab, src) { return self.err(); }
         let tab = &mut sg.cx.tab;
         let tag = tab.tag_of(src);
         if tag == types.TK_RANGE {
@@ -2000,6 +2002,9 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         mt_new: vec.Vec::<u32>.new(),
         mt_h: vec.Vec::<u32>.new(),
         mt_k: vec.Vec::<u32>.new(),
+        dag_mark: vec.Vec::<u32>.new(),
+        dag_epoch: 0,
+        mt_seen: umap.Map.new(),
         bt: tc_builtins.table(&nm.tab, opt),
         dc_row: vec.Vec::<u32>.new(),
         dc_ty: vec.Vec::<u32>.new(),

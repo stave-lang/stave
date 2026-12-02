@@ -1601,7 +1601,7 @@ fn drive(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, 
                 let sc = if owner == NONE then consteval.no_scope() else sigs.scope_of(&sg.cx, ds, owner, NONE);
                 lw.set_counting(false, NONE);
                 let ty = sigs.lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, b, a as usize, sc);
-                if !kinds.real(ty) || has_params(&sg.cx.tab, ty) {
+                if !kinds.real(ty) || sg.cx.tab.holds_param(ty) {
                     e.fail(s);
                 } else {
                     lay(e, &sg.cx.tab, &sh, ty, s, 0);
@@ -1739,28 +1739,4 @@ fn restore(cx: &mut consteval.Cx, n_rep: usize, n_lay: usize, hits: u32, skip: u
     cx.lay.met.truncate(n_lay);
     cx.hits = hits;
     cx.skip = skip;
-}
-
-// Whether type ty names a generic param, `Self`, or a const param.
-fn has_params(tab: &types.Table, ty: u32) -> bool {
-    let mut stack = vec.Vec::<u32>.new();
-    let mut kids = vec.Vec::<u32>.new();
-    stack.push(ty);
-    while stack.len() > 0 {
-        let x = stack.as_slice()[stack.len() - 1];
-        stack.truncate(stack.len() - 1);
-        let tag = tab.tag_of(x);
-        if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF { return true; }
-        if tag == types.TK_ARRAY || tag == types.TK_ADT {
-            let xs = tab.x(x);
-            let mut k: usize = 0;
-            while k + 2 < xs.len() {
-                if xs[k] == types.GA_PARAM { return true; }
-                k = k + 3;
-            }
-        }
-        tab.kids(x, &mut kids);
-        stack.extend_from_slice(kids.as_slice());
-    }
-    return false;
 }

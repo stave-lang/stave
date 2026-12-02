@@ -165,7 +165,7 @@ impl tc_rows.Typeck {
                     return;
                 }
                 let found = self.tuple_placeholder(&mut sg.cx.tab, ks.len());
-                self.mismatch_pat(n, found, ty);
+                self.mismatch_pat(&sg.cx.tab, n, found, ty);
             }
             self.kids_against_err(tree, n, m, lvl);
             self.rejected(slot);
@@ -262,7 +262,7 @@ impl tc_rows.Typeck {
         }
         if sg.cx.tab.tag_of(pt) != types.TK_ADT || sg.cx.tab.a_of(pt) != adt {
             let found = self.adt_generic(sg, adt);
-            self.mismatch_pat(n, found, ty);
+            self.mismatch_pat(&sg.cx.tab, n, found, ty);
             self.sub_err(tree, n, slot, lvl);
             return;
         }
@@ -392,14 +392,14 @@ impl tc_rows.Typeck {
     // the value's (E0201), and its value is the constructor.
     fn const_pattern(&mut self, sg: &mut sigs.Sigs, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, n: usize, d: u32, ty: u32, m: u8, slot: u32) {
         let ct = sg.cx.ty.as_slice()[d as usize];
-        if ct != ERR && !scalar_eq(&sg.cx.tab, ct) {
+        if ct != ERR && !consteval.has_error(&sg.cx.tab, ct) && !scalar_eq(&sg.cx.tab, ct) {
             self.no_eq_pattern(&sg.cx.tab, n, ct);
             self.rejected(slot);
             return;
         }
         let (pt, _) = peel(&sg.cx.tab, ty, m);
         if pt != ct && ct != ERR && pt != ERR {
-            self.mismatch_pat(n, ct, ty);
+            self.mismatch_pat(&sg.cx.tab, n, ct, ty);
             self.rejected(slot);
             return;
         }
@@ -564,8 +564,8 @@ impl tc_rows.Typeck {
 
     // E0201 case `no-cast` at pattern n: a value of type want, a pattern of type found (none for
     // a want that holds the error type).
-    fn mismatch_pat(&mut self, n: usize, found: u32, want: u32) {
-        if want == ERR { return; }
+    fn mismatch_pat(&mut self, tab: &types.Table, n: usize, found: u32, want: u32) {
+        if want == ERR || consteval.has_error(tab, want) { return; }
         self.report(201, tc_rows.C_NO_CAST, n as% u32, want, found, NONE);
     }
 
@@ -692,7 +692,7 @@ impl tc_rows.Typeck {
     // A `let` or `for` pattern row n (lowered p) against type ty covers every value (E0300 case
     // `let` at it; `limit-split` past the search limit).
     fn irrefutable(&mut self, tab: &mut types.Table, n: usize, p: u32, ty: u32) {
-        if p == NONE || ty == ERR || self.pat_err { return; }
+        if p == NONE || ty == ERR || consteval.has_error(tab, ty) || self.pat_err { return; }
         let tag = tab.tag_of(ty);
         if self.pats.kind.as_slice()[p as usize] == tc_useful.P_WILD && tag != types.TK_ADT && tag != types.TK_TUPLE { return; }
         self.srch.begin();
@@ -736,7 +736,7 @@ impl tc_rows.Typeck {
                 self.of_ty.extend_from_slice(self.ob_ty.as_slice());
                 self.of_mode.extend_from_slice(self.ob_mode.as_slice());
             } else {
-                self.same_bindings(nm, t, tree, first, p);
+                self.same_bindings(&sg.cx.tab, nm, t, tree, first, p);
             }
         }
     }
@@ -744,7 +744,7 @@ impl tc_rows.Typeck {
     // E0302 for every name alternative alt does not bind the way the first alternative first
     // does: a name only one binds (the k-th binding of a name pairs with the first's k-th), one
     // bound with another type (neither the error type) or mode, `mut` in one only. Once per name.
-    fn same_bindings(&mut self, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, first: usize, alt: usize) {
+    fn same_bindings(&mut self, tab: &types.Table, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, first: usize, alt: usize) {
         let mut fb = Binds.{ node: vec.Vec::<u32>.new(), tok: vec.Vec::<u32>.new(), mutable: vec.Vec::<bool>.new(), key: vec.Vec::<u64>.new() };
         let mut ab = Binds.{ node: vec.Vec::<u32>.new(), tok: vec.Vec::<u32>.new(), mutable: vec.Vec::<bool>.new(), key: vec.Vec::<u64>.new() };
         bindings_of(nm, t, tree, first, &mut fb);
@@ -769,7 +769,7 @@ impl tc_rows.Typeck {
             if x != NONE && y != NONE {
                 let bt = self.ob_ty.as_slice()[x as usize];
                 let ft = self.of_ty.as_slice()[y as usize];
-                differs = self.ob_mode.as_slice()[x as usize] != self.of_mode.as_slice()[y as usize] || (bt != ft && bt != ERR && ft != ERR);
+                differs = self.ob_mode.as_slice()[x as usize] != self.of_mode.as_slice()[y as usize] || (bt != ft && bt != ERR && ft != ERR && !consteval.has_error(tab, bt) && !consteval.has_error(tab, ft));
             }
             if differs || ab.mutable.as_slice()[i] != fb.mutable.as_slice()[f] { bad.push(ab.tok.as_slice()[i]); }
         }
@@ -799,8 +799,9 @@ impl tc_rows.Typeck {
         self.ms_row.truncate(top);
         self.ms_pool.truncate(top);
         let st = self.acc.as_slice()[r];
-        let mut decided = st != UNK && st != NONE && st != ERR;
-        let mut err = st == ERR;
+        let err0 = st == ERR || consteval.has_error(tab, st);
+        let mut decided = st != UNK && st != NONE && !err0;
+        let mut err = err0;
         for i in lo..self.mr_pat.len() {
             if self.mr_pat.as_slice()[i] == NONE || self.mr_fl.as_slice()[i] & R_ERR != 0 { decided = false; }
             if self.mr_fl.as_slice()[i] & R_ERR != 0 { err = true; }

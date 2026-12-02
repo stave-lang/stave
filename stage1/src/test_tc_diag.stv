@@ -703,7 +703,8 @@ test fn not_a_type() {
     debug.assert(test_kit.has(ms, "`4` is not a type\n"), "a literal for a type param");
     debug.assert(test_kit.has(ms, "`{ N + 1` is not a type\n"), "a const-expr, spelled on one line up to its last child");
     debug.assert(test_kit.has(ms, "`h` is not a type\n"), "a fn");
-    debug.assert(d.len() == 6, "one each, also a `let` type and a turbofish of the body");
+    debug.assert(test_kit.has(ms, "no method or field `align_to` on type `&[u8]`\n"), "rejected shaped builtin turbofish also reports E0208");
+    debug.assert(d.len() == 7, "six E0101 (including `let` type and turbofish) plus one E0208 on `align_to`");
 }
 
 test fn lowering_reports_once() {
