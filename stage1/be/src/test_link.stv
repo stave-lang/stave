@@ -1,0 +1,106 @@
+// Tests of the image-level link rules: reserved names, the text order, fn and static symbols,
+// file path splits, the texts of references to fns without a body, and grouping by equal bytes.
+import link;
+import ir.bytes;
+import ir.read;
+import prims.ragged;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+fn loaded(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" debug checked");
+    o.push(10);
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(mem.str_bytes("test.ir"));
+        let _ = io.write_all(2, msg.as_slice());
+    }
+    debug.assert(ld.ok(), "the text reads");
+    return ld;
+}
+
+fn is(b: &[u8], want: &str) -> bool {
+    return mem.str_bytes(want).eq(b);
+}
+
+test fn reserved_names() {
+    debug.assert(link.is_reserved(mem.str_bytes("__stave")), "the prefix itself");
+    debug.assert(link.is_reserved(mem.str_bytes("__stave_main")), "a stub name");
+    debug.assert(link.is_reserved(mem.str_bytes("_start")), "the entry");
+    debug.assert(!link.is_reserved(mem.str_bytes("_start2")), "not the entry");
+    debug.assert(!link.is_reserved(mem.str_bytes("__stav")), "shorter than the prefix");
+    debug.assert(!link.is_reserved(mem.str_bytes("")), "empty");
+    debug.assert(!link.is_reserved(mem.str_bytes("a.__stave")), "the prefix inside");
+}
+
+test fn file_splits() {
+    debug.assert(link.split_file(mem.str_bytes("a.stv")) == 0, "no slash: the directory `.`");
+    debug.assert(link.split_file(mem.str_bytes("d/e/a.stv")) == 4, "after the last slash");
+    debug.assert(link.split_file(mem.str_bytes("/a")) == 1, "the root: an empty directory");
+    debug.assert(link.split_file(mem.str_bytes("d/")) == 2, "an empty name");
+    debug.assert(link.split_file(mem.str_bytes("")) == 0, "empty");
+}
+
+test fn equal_rows_group_at_their_first() {
+    let mut r = ragged.Ragged::<u8>.new();
+    let words = ["b", "a", "b", "", "a", "", "ab", "b"];
+    let mut ids = vec.Vec::<u32>.new();
+    for i in 0..words.len() {
+        r.push_row(mem.str_bytes(words[i]));
+        ids.push((words.len() - 1 - i) as% u32);
+    }
+    let first = link.first_equal(&r, ids.as_slice());
+    // ids visit the rows backwards: "b" "ab" "" "a" "" "b" "a" "b"
+    let want = [0u32, 1, 2, 3, 2, 0, 3, 0];
+    for k in 0..want.len() {
+        debug.assert(first.as_slice()[k] == want[k], "each position names the first equal one");
+    }
+}
+
+test fn text_order_symbols_and_statics() {
+    let ld = loaded(&["type t0 int s 32", "static 0 t0 a.s", "static 1 t0 \"\"", "static 2 t0 __stave_q", "static 3 t0 a.s", "fn @0 a.f() {", "b0():", "  ret", "}", "fn @1 a.f() {", "b0():", "  ret", "}", "fn @1.0 a.g() symbol \"g_c\" {", "b0():", "  ret", "}", "fn @2 a.h()", "fn @3 _start() {", "b0():", "  ret", "}", "fn @4 a.f() needs(neon) unbuilt"]);
+    let m = &ld.m;
+    let order = link.text_order(m);
+    debug.assert(order.len() == 4, "the fns with a body");
+    let want = [0u32, 1, 2, 4];
+    for k in 0..4usize {
+        debug.assert(order.as_slice()[k] == want[k], "by instance, then id");
+    }
+    let names = link.func_symbols(m, order.as_slice());
+    debug.assert(names.rows() == 6, "a row per fn");
+    debug.assert(is(names.row(0), "a.f@0") && is(names.row(1), "a.f@1"), "a shared path takes the instance");
+    debug.assert(is(names.row(2), "g_c"), "an extern symbol");
+    debug.assert(is(names.row(3), "") && is(names.row(5), ""), "no body: no symbol, and not counted");
+    debug.assert(is(names.row(4), "_start@3"), "a reserved path takes the instance");
+    let mut s = vec.Vec::<u8>.new();
+    link.static_symbol(m, 0, false, &mut s);
+    debug.assert(is(s.as_slice(), "a.s"), "a free path");
+    s.clear();
+    link.static_symbol(m, 3, true, &mut s);
+    debug.assert(is(s.as_slice(), "__stave_static.3"), "a taken path");
+    s.clear();
+    link.static_symbol(m, 1, false, &mut s);
+    debug.assert(is(s.as_slice(), "__stave_static.1"), "an empty path");
+    s.clear();
+    link.static_symbol(m, 2, false, &mut s);
+    debug.assert(is(s.as_slice(), "__stave_static.2"), "a reserved path");
+    s.clear();
+    link.static_symbol(m, 9, false, &mut s);
+    debug.assert(is(s.as_slice(), "__stave_static.9"), "no such static");
+    s.clear();
+    link.bodiless_reference(m, 3, &mut s);
+    debug.assert(is(s.as_slice(), "reference to fn `a.h` without a body"), "a declared fn");
+    s.clear();
+    link.bodiless_reference(m, 5, &mut s);
+    debug.assert(is(s.as_slice(), "reference to fn `a.f`, which this target does not build: it needs(neon), features of another arch"), "an unbuilt fn");
+    s.clear();
+    link.bodiless_reference(m, 77, &mut s);
+    debug.assert(is(s.as_slice(), "reference to fn #77 without a body"), "no such fn");
+}

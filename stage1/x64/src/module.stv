@@ -6,10 +6,25 @@
 //
 // A fn whose compilation ends in `cg.FK_NOT_BUILT` stays declared and undefined, and is listed
 // in `Emitted.pending` with the entry that is not built; any other fault fails `emit`.
+//
+// The symbols are declared in one fixed sequence, which is the order of the image: the fns in
+// text order, the strings, the trap fallback and its table, `__stave_main`, `__stave_signal`,
+// `__stave_thread_start`, the site files, fn paths, and table, the PC, stack, and reserve
+// tables, the statics, the soft-FMA routines, the compress tables, and `_start` last.
 import cg;
+import compress;
+import func;
+import softfma;
+import stubs;
+import be.link;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.known;
 import ir.model;
 import obj.image;
+import obj.stub;
 import prims.ragged;
+import std.mem;
 import std.vec;
 
 // What `emit` defined.
@@ -32,15 +47,298 @@ pub struct Emitted {
     pub pending_entry: ragged.Ragged<u8>,
 }
 
+// The first fn with a body that is the known item at `path`, or `cg.NONE`.
+fn known_body(m: &model.Module, kt: &known.Table, path: &str) -> u32 {
+    let k = kt.find(mem.str_bytes(path));
+    if k == cg.NONE { return cg.NONE; }
+    for f in 0..m.fns() {
+        if m.fn_known.as_slice()[f] == k && m.has_body(f) { return f as% u32; }
+    }
+    return cg.NONE;
+}
+
+// The symbol of the fn with a body that is the known item at `path`, or `cg.NONE`.
+fn known_sym(m: &model.Module, kt: &known.Table, path: &str, func_sym: &[u32]) -> u32 {
+    let f = known_body(m, kt, path);
+    return if f == cg.NONE then cg.NONE else func_sym[f as usize];
+}
+
+// The first operand of fn f naming a fn without a symbol, or `cg.NONE`.
+fn bodiless_operand(m: &model.Module, f: usize, func_sym: &[u32]) -> u32 {
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    for b in blo..blo + (m.fn_blk_n.as_slice()[f] as usize) {
+        let ilo = m.blk_ins_lo.as_slice()[b] as usize;
+        for i in ilo..ilo + (m.blk_ins_n.as_slice()[b] as usize) {
+            let olo = m.ins_opnd_lo.as_slice()[i] as usize;
+            let g = bodiless_in(m, olo, olo + (m.ins_opnd_n.as_slice()[i] as usize), func_sym);
+            if g != cg.NONE { return g; }
+        }
+        let t = m.blk_topnd.as_slice()[b];
+        if t != cg.NONE {
+            let g = bodiless_in(m, t as usize, (t as usize) + 1, func_sym);
+            if g != cg.NONE { return g; }
+        }
+        let tlo = m.blk_tgt_lo.as_slice()[b] as usize;
+        for k in tlo..tlo + (m.blk_tgt_n.as_slice()[b] as usize) {
+            let olo = m.tgt_opnd_lo.as_slice()[k] as usize;
+            let g = bodiless_in(m, olo, olo + (m.tgt_opnd_n.as_slice()[k] as usize), func_sym);
+            if g != cg.NONE { return g; }
+        }
+    }
+    return cg.NONE;
+}
+
+fn bodiless_in(m: &model.Module, lo: usize, hi: usize, func_sym: &[u32]) -> u32 {
+    for o in lo..hi {
+        if m.opnd_kind.as_slice()[o] != model.O_FUNC { continue; }
+        let g = m.opnd_id.as_slice()[o];
+        if (g as usize) >= func_sym.len() || func_sym[g as usize] == cg.NONE { return g; }
+    }
+    return cg.NONE;
+}
+
+// Whether fn f has an instruction with op `op` (or `op2`).
+fn has_op(m: &model.Module, f: usize, op: u16, op2: u16) -> bool {
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    for b in blo..blo + (m.fn_blk_n.as_slice()[f] as usize) {
+        let ilo = m.blk_ins_lo.as_slice()[b] as usize;
+        for i in ilo..ilo + (m.blk_ins_n.as_slice()[b] as usize) {
+            let o = m.ins_op.as_slice()[i];
+            if o == op || o == op2 { return true; }
+        }
+    }
+    return false;
+}
+
+// Per site row of `m`: the index of its file in first-use order of the site file paths. The
+// files are the rows `j` where `file_of[j]` is new.
+pub fn site_files(m: &model.Module) -> vec.Vec<u32> {
+    let n = m.site_line.len();
+    let mut ids = vec.Vec::<u32>.with_capacity(n);
+    for r in 0..n {
+        ids.push(r as% u32);
+    }
+    let first = link.first_equal(&m.site_file, ids.as_slice());
+    let mut file_of = vec.Vec::<u32>.with_capacity(n);
+    let mut next: u32 = 0;
+    for r in 0..n {
+        let j = first.as_slice()[r] as usize;
+        if j == r {
+            file_of.push(next);
+            next = next + 1;
+        } else {
+            file_of.push(file_of.as_slice()[j]);
+        }
+    }
+    return file_of;
+}
+
 // Declares and defines everything of `m` in `img`, an x86-64 image: `release` selects release
 // code generation, `baseline` is the feature set every fn may use, `reserve_slots` per FuncId
-// the reserve-table slot the fn's entry probes (`cg.NONE`, and every fn past the end: none).
+// the reserve-table slot the fn's entry probes (`cg.NONE`, and every fn past the end: none). A
+// fault of a fn carries the fn.
 pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
-    return Result.Err(cg.not_built("module.emit"));
+    if img.machine != image.M_X86_64 { return Result.Err(cg.unsup("image machine is not x86-64")); }
+    let nf = m.fns();
+    // fns with bodies, in text order
+    let order = link.text_order(m);
+    let names = link.func_symbols(m, order.as_slice());
+    let mut func_sym = vec.Vec::<u32>.with_capacity(nf);
+    for f in 0..nf {
+        func_sym.push(cg.NONE);
+    }
+    for k in 0..order.len() {
+        let f = order.as_slice()[k] as usize;
+        let name = names.row(f);
+        if img.lookup(name) != image.NONE {
+            let mut msg = vec.Vec::<u8>.new();
+            msg.extend_from_slice(mem.str_bytes("symbol `"));
+            msg.extend_from_slice(name);
+            msg.extend_from_slice(mem.str_bytes("` defined twice"));
+            return Result.Err(cg.fault_bytes(cg.FK_OBJ, msg));
+        }
+        func_sym.as_mut_slice()[f] = img.declare(name);
+    }
+    // calls and fn values naming a fn without a body cannot be linked statically
+    for k in 0..order.len() {
+        let f = order.as_slice()[k];
+        let g = bodiless_operand(m, f as usize, func_sym.as_slice());
+        if g != cg.NONE {
+            let mut msg = vec.Vec::<u8>.new();
+            link.bodiless_reference(m, g, &mut msg);
+            return Result.Err(cg.Fault.{ kind: cg.FK_UNSUPPORTED, msg: msg, func: f });
+        }
+    }
+    let mut cx = cg.Ctx.new(m, release, baseline);
+    let mut name = vec.Vec::<u8>.new();
+    for i in 0..m.strs.rows() {
+        name.clear();
+        name.extend_from_slice(mem.str_bytes("__stave_str."));
+        bytes.push_u64(&mut name, i as u64);
+        let s = stubs.rodata(img, name.as_slice(), m.strs.row(i), 1)?;
+        cx.str_sym.push(s);
+    }
+    let kt = known.Table.new();
+    let trap = known_sym(m, &kt, "runtime.panic.trap", func_sym.as_slice());
+    cx.trap_sym = if trap != cg.NONE then trap else stubs.panic_fallback(img)?;
+    let main = m.main;
+    if main != cg.NONE && (main as usize) < nf && m.has_body(main as usize) {
+        cx.main_sym = stubs.stave_main(m, img, main, func_sym.as_slice()[main as usize])?;
+    }
+    let signal = known_sym(m, &kt, "runtime.panic.on_signal", func_sym.as_slice());
+    if signal != cg.NONE { cx.signal_sym = stubs.tail_stub(img, stubs.SIGNAL, signal, true)?; }
+    let thread = known_sym(m, &kt, "runtime.thread.entry", func_sym.as_slice());
+    if thread != cg.NONE { cx.thread_sym = stubs.tail_stub(img, stubs.THREAD, thread, false)?; }
+    // the site table: files in first-use order, each split into line-table directory and name
+    let file_of = site_files(m);
+    let mut file_ids = vec.Vec::<u32>.new();
+    for r in 0..file_of.len() {
+        if (file_of.as_slice()[r] as usize) != file_ids.len() { continue; }
+        let p = m.site_file.row(r);
+        let k = link.split_file(p);
+        let dir = if k == 0 then mem.str_bytes(".") else &p[0..k - 1];
+        file_ids.push(img.add_file(dir, &p[k..p.len()]));
+    }
+    cx.site_table_sym = stubs.site_table(m, file_of.as_slice(), img)?;
+    cx.pc_table_sym = img.declare(mem.str_bytes(stubs.PC_TABLE));
+    cx.stack_table_sym = img.declare(mem.str_bytes(stub.STACK_TABLE));
+    cx.reserve_sym = img.declare(mem.str_bytes(stub.RESERVE_TABLE));
+    let mut reserve_count: usize = 0;
+    for f in 0..reserve_slots.len() {
+        let s = reserve_slots[f];
+        if s != cg.NONE && (s as usize) + 1 > reserve_count { reserve_count = (s as usize) + 1; }
+    }
+    cx.reserve_slots.extend_from_slice(reserve_slots);
+    for r in 0..file_of.len() {
+        cx.line_file.push(file_ids.as_slice()[file_of.as_slice()[r] as usize]);
+        cx.line_line.push(m.site_line.as_slice()[r]);
+        cx.line_col.push(m.site_col.as_slice()[r]);
+    }
+    cx.fn_sites.extend_from_slice(m.fn_site.as_slice());
+    let st = stubs.statics(m, &cx.layouts, cx.str_sym.as_slice(), img)?;
+    cx.static_sym = st;
+    let mut soft_fma = false;
+    for k in 0..order.len() {
+        let f = order.as_slice()[k];
+        if !cx.feats(m, f).fma && has_op(m, f as usize, tk.IR_T_VEC_DOT_FMA, tk.IR_T_VEC_DOT_FMA) { soft_fma = true; }
+    }
+    if soft_fma {
+        let (s32, s64) = softfma.define(img)?;
+        cx.fma32_sym = s32;
+        cx.fma64_sym = s64;
+    }
+    cx.ctab = tables(m, baseline, img)?;
+    cx.func_sym.extend_from_slice(func_sym.as_slice());
+    // each fn's code, in text order; the first fault fails the module
+    let mut stack = vec.Vec::<cg.StackUse>.with_capacity(nf);
+    for f in 0..nf {
+        stack.push(cg.StackUse.{ frame: 0, traps: false });
+    }
+    let mut pending = vec.Vec::<u32>.new();
+    let mut pending_entry = ragged.Ragged::<u8>.new();
+    for k in 0..order.len() {
+        let f = order.as_slice()[k];
+        match func.compile(m, &cx, f) {
+            Result.Ok(c) => {
+                stack.as_mut_slice()[f as usize] = c.stack;
+                stubs.define_code(img, func_sym.as_slice()[f as usize], &c.code)?;
+            }
+            Result.Err(e) => {
+                if e.kind != cg.FK_NOT_BUILT {
+                    return Result.Err(e);
+                }
+                // the definition the code would get fails whatever the code is
+                let s = func_sym.as_slice()[f as usize];
+                if img.kind(s as usize) != image.S_UNDEF { stubs.defined(img, image.DEF_TWICE, s)?; }
+                pending.push(f);
+                pending_entry.push_row(e.msg.as_slice());
+            }
+        }
+    }
+    let entry = known_sym(m, &kt, "runtime.start.entry", func_sym.as_slice());
+    if entry != cg.NONE {
+        // a pending fn named `_start` holds its symbol: stage0 defined the fn's code above
+        let st = img.lookup(mem.str_bytes(stub.START));
+        if st != image.NONE && pending_sym(func_sym.as_slice(), pending.as_slice(), st) { stubs.defined(img, image.DEF_TWICE, st)?; }
+        let r = stub.add_start(img, entry);
+        let s = if r == image.DEF_UNKNOWN then entry else img.lookup(mem.str_bytes(stub.START));
+        stubs.defined(img, r, s)?;
+    }
+    let mut row_sym = vec.Vec::<u32>.new();
+    let mut row_site = vec.Vec::<u32>.new();
+    for k in 0..order.len() {
+        let f = order.as_slice()[k] as usize;
+        let s = func_sym.as_slice()[f];
+        if s == cg.NONE { continue; }
+        row_sym.push(s);
+        row_site.push(if f < m.fn_site.len() then m.fn_site.as_slice()[f] else cg.NONE);
+    }
+    return Result.Ok(Emitted.{
+        func_syms: func_sym,
+        pc_table: cx.pc_table_sym,
+        pc_row_sym: row_sym,
+        pc_row_site: row_site,
+        stack: stack,
+        stack_table: cx.stack_table_sym,
+        reserve_table: cx.reserve_sym,
+        reserve_count: reserve_count,
+        pending: pending,
+        pending_entry: pending_entry,
+    });
+}
+
+// The `compress` / `expand` tables (`compress.define`). While that entry is not built, a module
+// with no `vec.compress` or `vec.expand` op gets its answer, no table; any other module is not
+// built.
+fn tables(m: &model.Module, baseline: u64, img: &mut image.Image) -> Result<[u32; cg.NTAB], cg.Fault> {
+    match compress.define(m, baseline, img) {
+        Result.Ok(t) => { return Result.Ok(t); }
+        Result.Err(e) => {
+            if e.kind != cg.FK_NOT_BUILT { return Result.Err(e); }
+            for f in 0..m.fns() {
+                if m.has_body(f) && has_op(m, f, tk.IR_T_VEC_DOT_COMPRESS, tk.IR_T_VEC_DOT_EXPAND) { return Result.Err(e); }
+            }
+            return Result.Ok([cg.NONE; cg.NTAB]);
+        }
+    }
+}
+
+// Whether symbol s is the symbol of a pending fn (one of `pending`, by `func_syms`).
+fn pending_sym(func_syms: &[u32], pending: &[u32], s: u32) -> bool {
+    for k in 0..pending.len() {
+        if func_syms[pending[k] as usize] == s { return true; }
+    }
+    return false;
+}
+
+impl Emitted {
+    // Whether symbol s is held by a fn left without code: undefined in the image, while stage0
+    // has the fn's code there.
+    pub fn holds_pending(&self, s: u32) -> bool {
+        return pending_sym(self.func_syms.as_slice(), self.pending.as_slice(), s);
+    }
 }
 
 // Defines the PC table, and the empty stack table and the zero reserve table unless the caller
-// defined them: the image's last state before the link.
+// defined them: the image's last state before the link. A pending fn counts as defined, as its
+// code would be: its symbol as the PC table is defined twice, as the stack or reserve table it
+// is kept (the fn's code is the table).
 pub fn finish(img: &mut image.Image, e: &Emitted) -> Result<(), cg.Fault> {
-    return Result.Err(cg.not_built("module.finish"));
+    if e.holds_pending(e.pc_table) { return stubs.defined(img, image.DEF_TWICE, e.pc_table); }
+    stubs.pc_table(img, e.pc_table, e.pc_row_sym.as_slice(), e.pc_row_site.as_slice())?;
+    if img.kind(e.stack_table as usize) == image.S_UNDEF && !e.holds_pending(e.stack_table) {
+        let none = [0u32; 0];
+        let zero = [0u64; 0];
+        let r = stub.define_stack_table(img, e.stack_table, 0, 0, &none, &zero);
+        stubs.defined(img, r, e.stack_table)?;
+    }
+    if img.kind(e.reserve_table as usize) == image.S_UNDEF && !e.holds_pending(e.reserve_table) {
+        let mut slots = vec.Vec::<u64>.with_capacity(e.reserve_count);
+        for k in 0..e.reserve_count {
+            slots.push(0);
+        }
+        let r = stub.define_reserve_table(img, e.reserve_table, slots.as_slice());
+        stubs.defined(img, r, e.reserve_table)?;
+    }
+    return Result.Ok(());
 }

@@ -1,10 +1,294 @@
-# Gate of the x86-64 module level (symbols, strings, statics, stubs, tables), sourced by
-# stage1-be-gate.sh. For every corpus text T.txt of x86_64-linux that stage0 builds:
-#   T.objin      stage0's link input text (be-gate/lib.sh `be_objin`)
-#   T.s1.objin   `betool emit T.txt`
-# Every record of T.s1.objin outside the fn bodies must equal stage0's: the options, the `file`
-# lines, the symbols in their order with their names, every `undef`, `rodata`, `data`, and `bss`
-# record, the `func` records of the compiler-emitted stubs, and the entry. The `func` record of
-# a fn of the module is either equal to stage0's or the one line `unsupported NAME ENTRY` with
-# stage0's NAME (the fn code itself is the gate `x64fn`'s). Nothing to compare yet.
-echo "stage1-be-gate: x64mod: 0 compared"
+# Gate of the x86-64 module level (stage1/x64/src/module.stv, stubs.stv, softfma.stv,
+# stage1/be/src/link.stv), sourced by stage1-be-gate.sh. Inputs: every corpus text T.txt of
+# x86_64-linux, debug (`ir`) and release (`opt`), and the fixed texts of
+# tools/ci-step/be-gate/x64mod-texts (what the corpus lacks: the trap fallback, a unit-tuple and
+# refused `main`s, soft FMA and its absence, static, string, and site-file shapes, two spellings
+# of one site file, instance-qualified symbols, the first of two known fns, symbol collisions,
+# references to fns without a body), `accept/*.ir` built by both and `refuse/*.ir` refused by
+# both. For each
+# input T:
+#   T.objin       stage0's link input text (be-gate/lib.sh `be_objin`; the fixed texts through
+#                 the same ignored test `objin_dump`);
+#   T.s1.objin    `betool emit T`, its exit status in T.s1.exit, its stderr in T.s1.err;
+#   T.xm0.exit    for a T stage0 wrote no link input for: the exit of `stave ir build T`, its
+#                 stderr in T.xm0.err.
+#
+# Masking rule (the one difference allowed between the two texts): where T.s1.objin has the line
+# `unsupported NAME ENTRY` (a fn whose body the function core does not build yet), the record of
+# stage0's fn NAME (its `func NAME LEN` line and the `hex`, `reloc`, and `row` lines under it) and
+# that line both become `masked NAME`. So the fn's name and its place among the symbols are
+# compared, its length and code are not. Every other record is compared whole, line for line, at
+# the same position: the options, the `file` lines, every `undef`, `rodata`, `data`, and `bss`
+# record with its bytes and relocations, the `func` records of the compiler's stubs
+# (`__stave_main`, `__stave_signal`, `__stave_thread_start`, `__stave_panic_fallback`,
+# `__stave_fma32`, `__stave_fma64`, `_start`), a module fn's `func` record once its body is built,
+# and the entry.
+#
+# Outcomes of a text: `equal` (stage0 built it, every record equal); `refused by both` (stage0's
+# `ir build` exit 1, 2, or 3 and betool's exit 1, with the same message after `stave: ` /
+# `betool: `); `fn body` (stage0 refused it for a fault in fn #N's body, and betool marks bodies
+# `unsupported`; counted apart); `not built` (betool exit 2: a module-level entry not built yet,
+# counted apart with its reason). Anything else is a difference: a record that differs, a refusal
+# on one side only or for another reason, a crash. A fixed `accept` text must be equal, a fixed
+# `refuse` text refused by both.
+#
+# Prints `x64mod: N compared, M equal`, the records compared and equal by kind, each difference.
+# Fails on a difference, when stage0's dump did not run, below the floors (texts equal per mode,
+# fixed texts, texts refused by both, and records compared per kind), and above the ceiling of
+# texts not built: a refusal that turned into `not built` lowers the first, a text that newly
+# answers `not built` raises the second.
+. "$ROOT/tools/ci-step/be-gate/lib.sh"
+xm_min_debug=496
+xm_min_release=506
+xm_min_fixed_accept=14
+xm_min_fixed_refuse=20
+xm_min_both=133
+xm_max_notbuilt=13
+# KIND:FLOOR, the records compared of each kind over all inputs; KIND+KIND: the sum (a module fn
+# is `fn-masked` while its body is pending and `fn` once built, so their sum is the fn count;
+# `fn` alone, the bodies built, only grows as lowerings land)
+xm_min_kinds="option:12192 file:16134 fn+fn-masked:152991 fn:7751 str:32590 stub.main:1016 stub.signal:1004
+  stub.thread:72 stub.fallback:13 stub.fma32:4 stub.fma64:4 stub.start:1016 panic-names:13 site-file:16136
+  fnpath:144902 site-table:1016 pc-table:1016 stack-table:1014 reserve-table:1014 bss:2080 data:1267 entry:1016
+  end:1016"
+xm_dir="$OUT/x64mod"
+xm_fixed="$xm_dir/fixed"
+mkdir -p "$xm_dir"
+rm -rf "$xm_fixed"
+mkdir -p "$xm_fixed/accept" "$xm_fixed/refuse"
+cp "$ROOT"/tools/ci-step/be-gate/x64mod-texts/accept/*.ir "$xm_fixed/accept/"
+cp "$ROOT"/tools/ci-step/be-gate/x64mod-texts/refuse/*.ir "$xm_fixed/refuse/"
+
+xm_s0=$(date +%s)
+be_objin x86_64-linux debug ir
+be_objin x86_64-linux release opt
+{
+  corpus_texts x86_64-linux debug ir | sed 's/^/debug /'
+  corpus_texts x86_64-linux release opt | sed 's/^/release /'
+  find "$xm_fixed/accept" -name '*.ir' | sort | sed 's/^/accept /'
+  find "$xm_fixed/refuse" -name '*.ir' | sort | sed 's/^/refuse /'
+} > "$xm_dir/inputs.txt"
+grep -e '^accept ' -e '^refuse ' "$xm_dir/inputs.txt" | cut -d' ' -f2 | sed 's/\(.*\)\.ir$/\1.ir \1.objin/' > "$xm_dir/fixed-list.txt"
+if ! STAVE_OBJIN_LIST="$xm_dir/fixed-list.txt" cargo test -q --locked -p stave-driver --lib objin_dump -- --ignored \
+  > "$xm_dir/dump.log" 2>&1; then
+  tail -n 20 "$xm_dir/dump.log"
+  echo "stage1-be-gate: x64mod: the stage0 dump of the fixed texts did not run"
+  fail=1
+fi
+
+# cmp.awk, with S1 and S0 set: the records of both texts, masked, read in lockstep and compared
+# by position, a line at a time. Prints `R KIND EQ` per record (KIND of stage0's record, EQ 1 or
+# 0) and one `D` line for the first difference.
+cat > "$xm_dir/cmp.awk" <<'EOF'
+function qname(s,   i, c, out) {
+  i = index(s, "\"")
+  if (i == 0) return ""
+  out = "\""
+  for (i = i + 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    out = out c
+    if (c == "\\") { i++; out = out substr(s, i, 1); continue }
+    if (c == "\"") break
+  }
+  return out
+}
+function kind(h,   w, n) {
+  split(h, w, " ")
+  if (w[1] == "masked") return "fn-masked"
+  if (w[1] == "file" || w[1] == "entry" || w[1] == "end" || w[1] == "undef" || w[1] == "data" || w[1] == "bss") return w[1]
+  n = qname(h)
+  if (w[1] == "func") return (n in STUB) ? "stub." STUB[n] : "fn"
+  if (w[1] == "rodata") {
+    if (n ~ /^"__stave_str\./) return "str"
+    if (n ~ /^"__stave_file\./) return "site-file"
+    if (n ~ /^"__stave_fnpath\./) return "fnpath"
+    if (n == "\"__stave_site_table\"") return "site-table"
+    if (n == "\"__stave_pc_table\"") return "pc-table"
+    if (n == "\"__stave_stack_table\"") return "stack-table"
+    if (n == "\"__stave_reserve_table\"") return "reserve-table"
+    if (n == "\"__stave_panic_names\"") return "panic-names"
+    return "rodata"
+  }
+  return "option"
+}
+function cont(l) { return l != EOFM && l ~ /^(hex|reloc|row) / }
+function rd_a(   l) {
+  if ((getline l < S1) <= 0) return EOFM
+  if (l ~ /^unsupported /) return "masked " qname(l)
+  return l
+}
+function rd_b(   l) {
+  while ((getline l < S0) > 0) {
+    if (skipb && cont(l)) continue
+    skipb = 0
+    if (l ~ /^func / && (qname(l) in PEND)) { skipb = 1; return "masked " qname(l) }
+    return l
+  }
+  return EOFM
+}
+function differ(x, y) {
+  if (eq) { eq = 0; dj = j; da = x; db = y }
+}
+BEGIN {
+  EOFM = "\001"
+  split("__stave_main __stave_signal __stave_thread_start __stave_panic_fallback __stave_fma32 __stave_fma64 _start", s, " ")
+  split("main signal thread fallback fma32 fma64 start", t, " ")
+  for (i in s) STUB["\"" s[i] "\""] = t[i]
+  while ((getline l < S1) > 0) if (l ~ /^unsupported /) PEND[qname(l)] = 1
+  close(S1)
+  a = rd_a(); b = rd_b(); i = 0; shown = 0
+  while (a != EOFM || b != EOFM) {
+    i++
+    k = kind(b != EOFM ? b : a)
+    eq = 1; j = 1
+    if (a != b) differ(a, b)
+    a = (a == EOFM) ? EOFM : rd_a()
+    b = (b == EOFM) ? EOFM : rd_b()
+    while (cont(a) || cont(b)) {
+      j++
+      if (cont(a) && cont(b)) { if (a != b) differ(a, b); a = rd_a(); b = rd_b() }
+      else if (cont(a)) { differ(a, "(no line)"); a = rd_a() }
+      else { differ("(no line)", b); b = rd_b() }
+    }
+    print "R " k " " eq
+    if (!eq && !shown) {
+      shown = 1
+      print "D record " i " (" k "), line " dj " of it: stage0 `" substr(db, 1, 160) "` betool `" substr(da, 1, 160) "`"
+    }
+  }
+}
+EOF
+
+xm_s1=$(date +%s)
+# per input: betool's text; stage0's refusal where it wrote no link input; else the comparison
+cut -d' ' -f2 "$xm_dir/inputs.txt" | XM_S0="$S0" XM_CMP="$xm_dir/cmp.awk" xargs -P "$(nproc)" -n 1 sh -c '
+  b="${1%.*}"
+  rm -f "$b.s1.objin" "$b.s1.err" "$b.s1.exit" "$b.xm0.exit" "$b.xm0.err" "$b.xm.cmp"
+  s=0
+  timeout 300 "$0" emit "$1" > "$b.s1.objin" 2> "$b.s1.err" || s=$?
+  echo "$s" > "$b.s1.exit"
+  if [ ! -f "$b.objin" ]; then
+    s=0
+    timeout 300 "$XM_S0" ir build "$1" -o "$b.xm0.elf" > /dev/null 2> "$b.xm0.err" || s=$?
+    echo "$s" > "$b.xm0.exit"
+    rm -f "$b.xm0.elf"
+  elif [ "$s" = 0 ]; then
+    timeout 300 awk -v S1="$b.s1.objin" -v S0="$b.objin" -f "$XM_CMP" > "$b.xm.cmp" || echo "D the comparison did not finish" >> "$b.xm.cmp"
+  fi' "$BETOOL"
+xm_s2=$(date +%s)
+
+: > "$xm_dir/records.txt"
+: > "$xm_dir/notbuilt.txt"
+xm_n_debug=0
+xm_n_release=0
+xm_eq=0
+xm_both=0
+xm_body=0
+xm_nb=0
+xm_fa=0
+xm_fr=0
+xm_msg() {
+  head -n 1 "$1" 2>/dev/null | sed -e 's/^stave: //' -e 's/^betool: //'
+}
+while read -r xm_set xm_f; do
+  xm_b="${xm_f%.*}"
+  xm_x=$(cat "$xm_b.s1.exit" 2>/dev/null || echo none)
+  xm_r=differs
+  xm_why=""
+  if [ -f "$xm_b.objin" ]; then
+    case "$xm_x" in
+      0)
+        grep '^R ' "$xm_b.xm.cmp" >> "$xm_dir/records.txt" 2>/dev/null || true
+        if [ ! -f "$xm_b.xm.cmp" ]; then
+          xm_why="no comparison"
+        elif grep -q -e '^D ' -e '^R [^ ]* 0$' "$xm_b.xm.cmp"; then
+          xm_why=$(grep '^D ' "$xm_b.xm.cmp" | head -n 1 | cut -c3-)
+        elif grep -q '^R ' "$xm_b.xm.cmp"; then
+          xm_r=equal
+        else
+          xm_why="no record compared"
+        fi
+        ;;
+      2) xm_r=notbuilt ;;
+      *) xm_why="stage0 built it, betool exit $xm_x: $(xm_msg "$xm_b.s1.err")" ;;
+    esac
+  else
+    xm_x0=$(cat "$xm_b.xm0.exit" 2>/dev/null || echo none)
+    xm_m0=$(xm_msg "$xm_b.xm0.err")
+    case "$xm_x0:$xm_x" in
+      [123]:1)
+        if [ "$xm_m0" = "$(xm_msg "$xm_b.s1.err")" ]; then
+          xm_r=both
+        else
+          xm_why="refused for another reason: stage0 \`$xm_m0\` betool \`$(xm_msg "$xm_b.s1.err")\`"
+        fi
+        ;;
+      [23]:0)
+        if printf '%s\n' "$xm_m0" | grep -q ' in fn #' && ! printf '%s\n' "$xm_m0" | grep -q 'reference to fn' &&
+          grep -q '^unsupported ' "$xm_b.s1.objin"; then
+          xm_r=body
+        else
+          xm_why="stage0 exit $xm_x0 \`$xm_m0\`, betool built it"
+        fi
+        ;;
+      [123]:2) xm_r=notbuilt ;;
+      0:*) xm_why="stage0 \`ir build\` built it but the dump wrote nothing" ;;
+      *) xm_why="stage0 exit $xm_x0 \`$xm_m0\`, betool exit $xm_x \`$(xm_msg "$xm_b.s1.err")\`" ;;
+    esac
+  fi
+  case "$xm_set:$xm_r" in
+    debug:equal) xm_n_debug=$((xm_n_debug + 1)) ;;
+    release:equal) xm_n_release=$((xm_n_release + 1)) ;;
+    accept:equal) xm_fa=$((xm_fa + 1)) ;;
+    refuse:both) xm_fr=$((xm_fr + 1)) ;;
+    debug:* | release:* | *:differs) ;;
+    *)
+      xm_why="a fixed \`$xm_set\` text is \`$xm_r\`"
+      xm_r=differs
+      ;;
+  esac
+  case "$xm_r" in
+    equal) xm_eq=$((xm_eq + 1)) ;;
+    both) xm_both=$((xm_both + 1)) ;;
+    body) xm_body=$((xm_body + 1)) ;;
+    notbuilt)
+      xm_nb=$((xm_nb + 1))
+      xm_msg "$xm_b.s1.err" >> "$xm_dir/notbuilt.txt"
+      ;;
+    differs)
+      echo "stage1-be-gate: x64mod: $xm_f: $xm_why"
+      fail=1
+      ;;
+  esac
+done < "$xm_dir/inputs.txt"
+xm_s3=$(date +%s)
+xm_n=$(grep -c . "$xm_dir/inputs.txt")
+echo "stage1-be-gate: x64mod: $xm_n compared, $xm_eq equal (debug $xm_n_debug, release $xm_n_release, fixed $xm_fa); refused by both $xm_both (fixed $xm_fr); refused by stage0 in a fn body betool marks $xm_body; not built $xm_nb; $((xm_s1 - xm_s0)) s stage0 dump, $((xm_s2 - xm_s1)) s betool, $((xm_s3 - xm_s2)) s summary"
+awk '{ n[$2]++; e[$2] += $3 } END { for (k in n) print k, n[k], e[k] }' "$xm_dir/records.txt" | sort > "$xm_dir/kinds.txt"
+echo "stage1-be-gate: x64mod: records (kind compared equal): $(tr '\n' ';' < "$xm_dir/kinds.txt" | sed 's/;$//; s/;/; /g')"
+if [ -s "$xm_dir/notbuilt.txt" ]; then
+  echo "stage1-be-gate: x64mod: not built: $(sort "$xm_dir/notbuilt.txt" | uniq -c | sed 's/^ *//' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"
+fi
+if [ "$xm_nb" -gt "$xm_max_notbuilt" ]; then
+  echo "stage1-be-gate: x64mod: not built: $xm_nb texts, the ceiling is $xm_max_notbuilt"
+  fail=1
+fi
+for xm_p in "debug:$xm_n_debug:$xm_min_debug" "release:$xm_n_release:$xm_min_release" "fixed accept:$xm_fa:$xm_min_fixed_accept" "fixed refuse:$xm_fr:$xm_min_fixed_refuse" "refused by both:$xm_both:$xm_min_both"; do
+  xm_w="${xm_p%%:*}"
+  xm_v="${xm_p#*:}"
+  if [ "${xm_v%%:*}" -lt "${xm_v#*:}" ]; then
+    echo "stage1-be-gate: x64mod: $xm_w: ${xm_v%%:*} texts, the floor is ${xm_v#*:}"
+    fail=1
+  fi
+done
+for xm_k in $xm_min_kinds; do
+  xm_c=$(awk -v k="${xm_k%%:*}" 'BEGIN { n = split(k, ks, "+"); for (i = 1; i <= n; i++) w[ks[i]] = 1 } $1 in w { s += $2 } END { print s + 0 }' "$xm_dir/kinds.txt")
+  if [ "${xm_c:-0}" -lt "${xm_k#*:}" ]; then
+    echo "stage1-be-gate: x64mod: ${xm_c:-0} \`${xm_k%%:*}\` records compared, the floor is ${xm_k#*:}"
+    fail=1
+  fi
+done
+if [ "$xm_eq" = 0 ]; then
+  echo "stage1-be-gate: x64mod: 0 compared equal"
+  fail=1
+fi

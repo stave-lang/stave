@@ -1,0 +1,101 @@
+stave.ir 4 "x86_64-linux-v2" debug checked
+decl d0 struct app.E
+type t0 int u size
+type t1 ptr const t0
+type t2 int s 32
+type t3 int u 64
+type t4 array t3 2
+type t5 int u 8
+type t6 array t5 3
+type t7 tuple
+type t8 float 32
+type t9 vec t8 4
+type t10 adt d0
+type t11 str
+type t12 ref t11
+type t13 int u 32
+shape t10 struct
+str s0 "a"
+str s1 "a"
+str s2 ""
+str s3 "q\"\\\n\x01z"
+site 0 "x.stv" 1 1 main.main
+site 1 "./y.stv" 2 2 main.main
+site 2 "/abs.stv" 3 3 ""
+site 3 "dir/sub/z.stv" 4 4 app.b
+site 4 "x.stv" 5 5 app.b
+site 5 "y.stv" 6 6 dup.f
+site 6 "dir/sub/z.stv" 7 7 ""
+site 7 "/" 8 8 dup.f
+static 0 t2 app.A
+static 1 t4 ""
+data 1 0 x0102
+ref 1 8 static 5 4
+static 2 t3 __stave_x
+ref 2 0 s3 3
+static 3 t2 app.A
+data 3 0 x07
+static 4 t3 main.main
+static 5 t9 app.V
+static 6 t10 app.Empty
+static 7 t12 app.S
+data 7 8 x06
+ref 7 0 s3 0
+static 8 t6 app.Three
+static 9 t4 app.Late
+ref 9 0 static 9 0
+static 10 t9 app.W
+data 10 6 x803f
+main @6
+fn @0 runtime.start.entry(t1) known site 0 {
+b0(%0: t1):
+  %1 = call t2 @6 !0
+  unreachable
+}
+fn @1 runtime.panic.trap(t13, t13) known {
+b0(%0: t13, %1: t13):
+  unreachable
+}
+fn @2 runtime.panic.on_signal(t0, t0, t0) known site 2 {
+b0(%0: t0, %1: t0, %2: t0):
+  ret
+}
+fn @3 runtime.thread.entry(t0) -> t0 known site 3 {
+b0(%0: t0):
+  ret %0
+}
+fn @4 app.b() site 4 {
+b0():
+  ret
+}
+fn @5 dup.f() site 5 {
+b0():
+  ret
+}
+fn @6 main.main() -> t2 site 0 {
+b0():
+  call () @4 !1
+  call () @5 !1
+  call () @7 !1
+  ret 7
+}
+fn @7 dup.f() {
+b0():
+  ret
+}
+fn @8 __stave_q() {
+b0():
+  ret
+}
+fn @9 _start() {
+b0():
+  ret
+}
+fn @10 app.exported() symbol "exported_c" {
+b0():
+  ret
+}
+fn @11 app.unused(t2) -> t2 {
+b0(%0: t2):
+  ret %0
+}
