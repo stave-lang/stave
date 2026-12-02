@@ -189,9 +189,12 @@ test fn float_arith_fma_and_minmax() {
     debug.assert(fma_relocs == 4, "softfma emits 4 fma32 calls for f32x4");
 
     let c2 = build_fn(&ld.m, 2);
-    let pat_a8: [u8; 1] = [0xa8u8];
     debug.assert(c2.code.relocs.len() == 0, "hw fma emits no softfma reloc");
-    check_code_seq(c2.code.code.as_slice(), &pat_a8, true, "hw fma emits vfmadd213pd");
+    // vfmadd213pd ymm2, ymm0, ymm1 (x = bx * x + cx): VEX.vvvv=~0 (0xfd), ModRM=0xd1.
+    let fma_pd: [u8; 5] = [0xc4u8, 0xe2u8, 0xfdu8, 0xa8u8, 0xd1u8];
+    let fma_pd_swapped: [u8; 5] = [0xc4u8, 0xe2u8, 0xf5u8, 0xa8u8, 0xd0u8];
+    check_code_seq(c2.code.code.as_slice(), &fma_pd, true, "hw fma emits vfmadd213pd with bx in vvvv and cx in rm");
+    check_code_seq(c2.code.code.as_slice(), &fma_pd_swapped, false, "hw fma does not swap bx and cx");
 }
 
 test fn int_arith_checked_div_shift_compare_reduce_scan() {
@@ -317,4 +320,137 @@ test fn malformed_and_error_arms() {
         Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED && e.msg.as_slice().eq(mem.str_bytes("internal: no compress table in the image")), "missing compress table rejected"); }
         Result.Ok(_) => { debug.assert(false, "missing compress table rejected"); }
     }
+}
+
+test fn targeted_lowering_encodings() {
+    let lines = [
+        "decl d0 enum t.OptI32_4",
+        "type t0 int u 8",
+        "type t1 int u 16",
+        "type t2 int s 32",
+        "type t3 int s 64",
+        "type t4 float 32",
+        "type t5 vec t0 8",
+        "type t6 vec t0 16",
+        "type t7 vec t0 32",
+        "type t8 vec t1 4",
+        "type t9 vec t1 16",
+        "type t10 vec t2 4",
+        "type t11 vec t3 2",
+        "type t12 vec t4 4",
+        "type t13 vec t4 8",
+        "type t14 mask 8 8",
+        "type t15 mask 8 32",
+        "type t16 mask 16 16",
+        "type t17 adt d0",
+        "shape t17 enum | | t10",
+        "main @0",
+        "fn @0 t.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.u8x8_compress(t5, t14) -> t5 {",
+        "b0(%0: t5, %1: t14):",
+        "  %2 = vec.compress t5 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 t.u8x32_compress(t7, t15) -> t7 needs(avx2) {",
+        "b0(%0: t7, %1: t15):",
+        "  %2 = vec.compress t7 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @3 t.u16x16_compress(t9, t16) -> t9 needs(avx2) {",
+        "b0(%0: t9, %1: t16):",
+        "  %2 = vec.compress t9 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @4 t.copysign_sse(t12, t12) -> t12 {",
+        "b0(%0: t12, %1: t12):",
+        "  %2 = vec.copysign t12 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @5 t.u8x16_mulhi(t6, t6) -> t6 {",
+        "b0(%0: t6, %1: t6):",
+        "  %2 = vec.mul_hi t6 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @6 t.u16x4_mul_sat(t8, t8) -> t8 {",
+        "b0(%0: t8, %1: t8):",
+        "  %2 = vec.mul.sat t8 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @7 t.i32x4_checked_add(t10, t10) -> t17 {",
+        "b0(%0: t10, %1: t10):",
+        "  %2 = vec.checked_add t17 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @8 t.i64x2_div_neg7(t11) -> t11 {",
+        "b0(%0: t11):",
+        "  %1 = vec.div_const t11 %0 -7",
+        "  ret %1",
+        "}",
+        "fn @9 t.i64x2_ashr(t11, t3) -> t11 {",
+        "b0(%0: t11, %1: t3):",
+        "  %2 = vec.shr t11 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @10 t.fma_hw_256_ps(t13, t13, t13) -> t13 needs(avx2, fma) {",
+        "b0(%0: t13, %1: t13, %2: t13):",
+        "  %3 = vec.fma t13 %0 %1 %2",
+        "  ret %3",
+        "}",
+    ];
+    let ld = load_module(true, &lines);
+
+    // u8x<=8 compress clears the high 64 bits after pshufb (movq xmm2, xmm2).
+    let c1 = build_fn(&ld.m, 1);
+    let pat_u8x8_clear: [u8; 10] = [0x66u8, 0x41u8, 0x0fu8, 0x38u8, 0x00u8, 0xd7u8, 0xf3u8, 0x0fu8, 0x7eu8, 0xd2u8];
+    check_code_seq(c1.code.code.as_slice(), &pat_u8x8_clear, true, "u8x8 compress clears upper quadword with movq");
+
+    // 256-bit 8/16-bit compress shifts the high-half mask right by nh (16 for u8x32, 8 for u16x16).
+    let c2 = build_fn(&ld.m, 2);
+    let pat_u8x32_hb: [u8; 11] = [0x89u8, 0xf7u8, 0xc1u8, 0xefu8, 0x10u8, 0x81u8, 0xe6u8, 0xffu8, 0xffu8, 0x00u8, 0x00u8];
+    check_code_seq(c2.code.code.as_slice(), &pat_u8x32_hb, true, "u8x32 compress shifts high-half mask by 16");
+    let c3 = build_fn(&ld.m, 3);
+    let pat_u16x16_hb: [u8; 11] = [0x89u8, 0xf7u8, 0xc1u8, 0xefu8, 0x08u8, 0x81u8, 0xe6u8, 0xffu8, 0x00u8, 0x00u8, 0x00u8];
+    check_code_seq(c3.code.code.as_slice(), &pat_u16x16_hb, true, "u16x16 compress shifts high-half mask by 8");
+
+    // copysign clears the sign bit of a using pandn (0xdf), not pand (0xdb).
+    let c4 = build_fn(&ld.m, 4);
+    let pat_copysign: [u8; 10] = [0x66u8, 0x44u8, 0x0fu8, 0xdfu8, 0xf8u8, 0x66u8, 0x44u8, 0x0fu8, 0xebu8, 0xf9u8];
+    check_code_seq(c4.code.code.as_slice(), &pat_copysign, true, "copysign masks magnitude with pandn before por");
+
+    // 8-bit mul_hi shifts even lanes left by 8 (psllw xmm2, 8).
+    let c5 = build_fn(&ld.m, 5);
+    let pat_mulhi_shl8: [u8; 5] = [0x66u8, 0x0fu8, 0x71u8, 0xf2u8, 0x08u8];
+    check_code_seq(c5.code.code.as_slice(), &pat_mulhi_shl8, true, "u8x16 mul_hi shifts even bytes left by 8");
+
+    // Lane-wise saturating multiply clamps values narrower than 64 bits to the type's upper bound.
+    let c6 = build_fn(&ld.m, 6);
+    let pat_u16_clamp_hi: [u8; 7] = [0x4cu8, 0x39u8, 0xd8u8, 0x49u8, 0x0fu8, 0x47u8, 0xc3u8];
+    check_code_seq(c6.code.code.as_slice(), &pat_u16_clamp_hi, true, "u16x4 mul.sat clamps against high bound");
+
+    // Signed checked_add tests the sign bit (0x8000_0000 per lane) rather than all-ones.
+    let c7 = build_fn(&ld.m, 7);
+    let sign_i32x4: [u8; 16] = [0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x80u8];
+    let ones_16: [u8; 16] = [0xffu8; 16];
+    check_code_seq(c7.code.code.as_slice(), &sign_i32x4, true, "signed checked_add splats lane sign bits");
+    check_code_seq(c7.code.code.as_slice(), &ones_16, false, "signed checked_add does not splat all-ones");
+
+    // Signed 64-bit div_const by negative divisor subtracts (sar rax, 63; sub rax, rdx).
+    let c8 = build_fn(&ld.m, 8);
+    let pat_div64_neg: [u8; 7] = [0x48u8, 0xc1u8, 0xf8u8, 0x3fu8, 0x48u8, 0x29u8, 0xd0u8];
+    check_code_seq(c8.code.code.as_slice(), &pat_div64_neg, true, "i64x2 div_const -7 subtracts from sign mask");
+
+    // 64-bit arithmetic right shift computes 0 > a (pcmpgtq xs0, a) with xs0 as dst.
+    let c9 = build_fn(&ld.m, 9);
+    let pat_ashr64: [u8; 11] = [0x66u8, 0x45u8, 0x0fu8, 0xefu8, 0xffu8, 0x66u8, 0x44u8, 0x0fu8, 0x38u8, 0x37u8, 0xf8u8];
+    check_code_seq(c9.code.code.as_slice(), &pat_ashr64, true, "i64x2 arithmetic shr tests 0 > a in pcmpgtq");
+
+    // f32x8 hw fma preserves (bx, cx) in (VEX.vvvv, ModRM.rm).
+    let c10 = build_fn(&ld.m, 10);
+    let fma_ps: [u8; 5] = [0xc4u8, 0xe2u8, 0x7du8, 0xa8u8, 0xd1u8];
+    let fma_ps_swapped: [u8; 5] = [0xc4u8, 0xe2u8, 0x75u8, 0xa8u8, 0xd0u8];
+    check_code_seq(c10.code.code.as_slice(), &fma_ps, true, "hw fma emits vfmadd213ps with bx in vvvv and cx in rm");
+    check_code_seq(c10.code.code.as_slice(), &fma_ps_swapped, false, "hw fma f32x8 does not swap bx and cx");
 }

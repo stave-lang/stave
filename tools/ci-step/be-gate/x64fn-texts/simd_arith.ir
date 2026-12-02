@@ -51,7 +51,7 @@ type t44 adt d3
 type t45 tuple t28 t28 t30 t30 t27 t8 t9
 type t46 tuple t11 t14 t16 t17 t19 t21 t23 t25 t41 t42 t43 t0 t1 t5 t6 t7
 type t47 tuple t29 t31 t24 t31 t8 t9 t31 t24
-type t48 tuple t15 t18 t20 t22 t24 t26 t44 t15 t18 t20 t24 t16 t22 t12 t20 t21
+type t48 tuple t15 t18 t20 t22 t24 t26 t44 t15 t18 t20 t24 t16 t22 t12 t20 t21 t29 t31
 type t49 tuple t13 t14 t17 t19 t23 t13 t14 t17 t19 t23 t30 t21 t25 t12 t27
 type t50 tuple t28 t19 t37
 type t51 tuple t13 t14 t17 t16 t11 t19 t21 t23 t41 t42 t14 t17
@@ -229,36 +229,40 @@ b0(%0: t29, %1: t31, %2: t24, %3: t40, %4: t8, %5: t9):
 }
 fn @4 arith.avx2_fma_and_shapes(t15, t18, t20, t22, t24, t26, t29, t31, t34, t36, t38, t40, t8, t9) -> t48 needs(avx2, fma) site 1 {
 b0(%0: t15, %1: t18, %2: t20, %3: t22, %4: t24, %5: t26, %6: t29, %7: t31, %8: t34, %9: t36, %10: t38, %11: t40, %12: t8, %13: t9):
-  %14 = vec.fma t29 %6 %6 %6
-  %15 = vec.fma t31 %7 %7 %7
-  %16 = vec.add.sat t20 %2 %2
-  %17 = vec.sub.sat t22 %3 %3
-  %18 = vec.mul_hi t22 %17 %3
-  %19 = vec.mul.wrap t15 %0 %0
-  %20 = vec.popcount t20 %16
-  %21 = vec.clz t24 %4
-  %22 = vec.shr t24 %21 %4 !1
-  %23 = vec.shl t22 %18 %3 !1
-  %24 = vec.shr t22 %23 %3 !1
-  %25 = vec.shl.wrap t26 %5 %5
-  %26 = vec.scan_add_wrap t15 %19
-  %27 = vec.scan_add_wrap t20 %20
-  %28 = vec.checked_mul t44 %4 %22
-  %29 = vec.compress t15 %26 %8
-  %30 = vec.expand t15 %29 %8
-  %31 = vec.compress t18 %1 %9
-  %32 = vec.expand t18 %31 %9
-  %33 = vec.compress t20 %27 %10
-  %34 = vec.expand t20 %33 %10
-  %35 = vec.compress t24 %22 %11
-  %36 = vec.expand t24 %35 %11
-  %37 = vec.cast.sat t16 %16
-  %38 = vec.narrow_sat t22 %5 %5
-  %39 = vec.cast.sat t12 %4
-  %40 = vec.narrow_sat t20 %4 %4
-  %41 = vec.cast.sat t21 %5
-  %42 = make t48 %30 %32 %34 %24 %36 %25 %28 %19 %1 %27 %22 %37 %38 %39 %40 %41
-  ret %42
+  %14 = vec.splat t29 %12
+  %15 = vec.add t29 %6 %14
+  %16 = vec.fma t29 %6 %14 %15
+  %17 = vec.splat t31 %13
+  %18 = vec.add t31 %7 %17
+  %19 = vec.fma t31 %7 %17 %18
+  %20 = vec.add.sat t20 %2 %2
+  %21 = vec.sub.sat t22 %3 %3
+  %22 = vec.mul_hi t22 %21 %3
+  %23 = vec.mul.wrap t15 %0 %0
+  %24 = vec.popcount t20 %20
+  %25 = vec.clz t24 %4
+  %26 = vec.shr t24 %25 %4 !1
+  %27 = vec.shl t22 %22 %3 !1
+  %28 = vec.shr t22 %27 %3 !1
+  %29 = vec.shl.wrap t26 %5 %5
+  %30 = vec.scan_add_wrap t15 %23
+  %31 = vec.scan_add_wrap t20 %24
+  %32 = vec.checked_mul t44 %4 %26
+  %33 = vec.compress t15 %30 %8
+  %34 = vec.expand t15 %33 %8
+  %35 = vec.compress t18 %1 %9
+  %36 = vec.expand t18 %35 %9
+  %37 = vec.compress t20 %31 %10
+  %38 = vec.expand t20 %37 %10
+  %39 = vec.compress t24 %26 %11
+  %40 = vec.expand t24 %39 %11
+  %41 = vec.cast.sat t16 %20
+  %42 = vec.narrow_sat t22 %5 %5
+  %43 = vec.cast.sat t12 %4
+  %44 = vec.narrow_sat t20 %4 %4
+  %45 = vec.cast.sat t21 %5
+  %46 = make t48 %34 %36 %38 %28 %40 %29 %32 %23 %1 %31 %26 %41 %42 %43 %44 %45 %16 %19
+  ret %46
 }
 fn @5 arith.div_plans_and_compress_sse(t13, t14, t17, t19, t23, t25, t30, t32, t33, t35, t37, t39, t12, t27) -> t49 site 1 {
 b0(%0: t13, %1: t14, %2: t17, %3: t19, %4: t23, %5: t25, %6: t30, %7: t32, %8: t33, %9: t35, %10: t37, %11: t39, %12: t12, %13: t27):
