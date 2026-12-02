@@ -26,20 +26,24 @@ const NONE: u32 = lw.NONE;
 
 impl lw.Lower {
     // Writes the image of static d as the next static of m. False: no value (its row is
-    // written without data, and marked in `jobs.m_static`). Called by the assembly once the
-    // module's types are made (`s_emit.fin`).
+    // written without data, and marked in `jobs.m_static`) or an error (no row written when its
+    // type is not in the module). Called by the assembly once the module's types are made
+    // (`s_emit.fin`).
     pub fn static_image(&mut self, x: &lw.In, m: &mut model.Module, d: u32) -> bool {
-        let mut path = vec.Vec::<u8>.new();
-        diag_kinds.decl_path(&mut path, x.ds, x.md, x.nm, d);
         let (st, cty, neg, mag) = consteval.const_value(&x.sg.cx, d);
         let t = if cty != NONE && cty != types.ERR then cty else x.sg.cx.ty.as_slice()[d as usize];
         let mt = if (t as usize) < self.s_emit.fin.len() then self.s_emit.fin.as_slice()[t as usize] else NONE;
+        if mt == NONE {
+            self.internal(NONE, "a static's type is not among the module's types");
+            return false;
+        }
+        let mut path = vec.Vec::<u8>.new();
+        diag_kinds.decl_path(&mut path, x.ds, x.md, x.nm, d);
         m.st_ty.push(mt);
         m.st_path.push_row(path.as_slice());
         m.st_data_lo.push(m.data_off.len() as% u32);
         m.st_ref_lo.push(m.ref_off.len() as% u32);
         m.st_ref_n.push(0);
-        if mt == NONE { self.internal(NONE, "a static's type is not among the module's types"); }
         if st != consteval.CV_OK {
             m.st_data_n.push(0);
             self.jobs.m_static.push(lw.U_CONST_VALUE);
@@ -104,15 +108,15 @@ impl lw.Lower {
             parts.clear();
             offs.clear();
             if tag == types.TK_INT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_FLOAT {
+                if (lo == NONE && leaf > 0) || (lo != NONE && (leaf >= n as usize || lo as usize + leaf >= pool.pneg.len() || lo as usize + leaf >= pool.pmag.len())) {
+                    self.internal(NONE, "a const value that does not have the shape of its type");
+                    return false;
+                }
                 if tag == types.TK_FLOAT && (self.tab.a_of(u) == 0 || self.tab.a_of(u) == 3) {
                     self.refuse(NONE, "f16/bf16 constants are not supported");
                     return false;
                 }
                 let (vn, vm) = if lo == NONE then (neg, mag) else (pool.pneg.as_slice()[lo as usize + leaf], pool.pmag.as_slice()[lo as usize + leaf]);
-                if (lo == NONE && leaf > 0) || (lo != NONE && leaf >= n as usize) {
-                    self.internal(NONE, "a const value that does not have the shape of its type");
-                    return false;
-                }
                 leaf = leaf + 1;
                 let bits = if vn then (~vm) +% 1 else vm;
                 let sz = ly.size.as_slice()[u as usize];

@@ -49,9 +49,10 @@ const A_CONST: u8 = 1;
 
 // The scratch of one assembly.
 struct Asm {
-    // the module keys being made, per type of `self.tab` its key (NONE: not made), per key the
-    // first type of `self.tab` that made it, a work stack, scratch words
+    // the module keys being made, the key of `()`, per type of `self.tab` its key (NONE: not
+    // made), per key the first type of `self.tab` that made it, a work stack, scratch words
     tt: types.Table,
+    unit: u32,
     memo: vec.Vec<u32>,
     sema: vec.Vec<u32>,
     stk: vec.Vec<u32>,
@@ -80,8 +81,11 @@ struct Asm {
 }
 
 fn asm_new() -> Asm {
+    let mut tt = types.Table.new();
+    let unit = tt.unit();
     return Asm.{
-        tt: types.Table.new(),
+        tt: tt,
+        unit: unit,
         memo: vec.Vec::<u32>.new(),
         sema: vec.Vec::<u32>.new(),
         stk: vec.Vec::<u32>.new(),
@@ -157,7 +161,7 @@ impl Asm {
     // The module key of type t of tab (NONE: no type), made with every component first.
     fn tr(&mut self, tab: &types.Table, t: u32) -> u32 {
         if t == NONE { return NONE; }
-        if t == types.ERR { return self.tt.unit(); }
+        if t == types.ERR { return self.unit; }
         self.grow(tab.len());
         if self.memo.as_slice()[t as usize] != NONE { return self.memo.as_slice()[t as usize]; }
         self.stk.clear();
@@ -186,7 +190,7 @@ impl Asm {
 
     // The module key of u, whose components have their keys.
     fn key_of(&mut self, tab: &types.Table, u: u32) -> u32 {
-        let unit = self.tt.unit();
+        let unit = self.unit;
         let tag = tab.tag_of(u);
         let a = tab.a_of(u);
         let b = tab.b_of(u);
@@ -300,6 +304,7 @@ impl Asm {
 
     // The module id of type t of `self.tab` (made before).
     fn final_ty(&self, t: u32) -> u32 {
+        if t == types.ERR { return self.fin_of(self.unit); }
         if t == NONE || (t as usize) >= self.memo.len() { return NONE; }
         return self.fin_of(self.memo.as_slice()[t as usize]);
     }
@@ -418,6 +423,7 @@ impl lw.Lower {
             named.push(x.kn.t_cell);
         }
         self.decl_rows(x, m, named.as_slice());
+        if !self.going() { return; }
         // the statics in index order
         self.jobs.m_static.clear();
         for s in 0..self.st_decl.len() {
@@ -595,11 +601,8 @@ impl lw.Lower {
             for q in 0..adts.len() {
                 let i = adts.as_slice()[q];
                 let d = a.tt.a_of(i);
-                let dk = x.ds.kind.as_slice()[d as usize];
-                if dk != decls.DK_STRUCT && dk != decls.DK_ENUM && d != x.kn.t_cell {
-                    self.internal(NONE, "a type's declaration has no ADT signature");
-                    return;
-                }
+                let dk = self.adt_decl_kind(x, d);
+                if !self.going() { return; }
                 let s = a.sema.as_slice()[i as usize];
                 let ok = self.adt_fields(x, s);
                 if !self.going() { return; }
@@ -974,6 +977,16 @@ impl lw.Lower {
         m.opnd_id.as_mut_slice()[q] = new;
     }
 
+    // The decl kind of ADT or `UnsafeCell` decl d; sets `S_INTERNAL` otherwise.
+    fn adt_decl_kind(&mut self, x: &lw.In, d: u32) -> u8 {
+        if (d as usize) < x.ds.kind.len() {
+            let dk = x.ds.kind.as_slice()[d as usize];
+            if dk == decls.DK_STRUCT || dk == decls.DK_ENUM || d == x.kn.t_cell { return dk; }
+        }
+        self.internal(NONE, "a type's declaration has no ADT signature");
+        return decls.DK_ERROR;
+    }
+
     // The decl rows of the decls ds (with repeats), ascending, each once.
     fn decl_rows(&mut self, x: &lw.In, m: &mut model.Module, ds: &[u32]) {
         let order = sort.sort_perm(ds);
@@ -983,11 +996,8 @@ impl lw.Lower {
             let d = ds[order.as_slice()[k] as usize];
             if d == last { continue; }
             last = d;
-            let dk = x.ds.kind.as_slice()[d as usize];
-            if dk != decls.DK_STRUCT && dk != decls.DK_ENUM && d != x.kn.t_cell {
-                self.internal(NONE, "a type's declaration has no ADT signature");
-                return;
-            }
+            let dk = self.adt_decl_kind(x, d);
+            if !self.going() { return; }
             path.clear();
             diag_kinds.decl_path(&mut path, x.ds, x.md, x.nm, d);
             m.decl_id.push(d);
