@@ -48,6 +48,7 @@ pub const SYS_CLONE: usize = 34;
 // `exit` (one thread) is issued only by the thread_clone intrinsic's child path.
 pub const SYS_EXIT: usize = 35;
 pub const SYS_READLINKAT: usize = 36;
+pub const SYS_FCHMOD: usize = 37;
 
 // ---- Linux ABI constants (identical on x86-64 and AArch64) ----
 pub const EPERM: isize = 1;
@@ -70,6 +71,7 @@ pub const O_RDONLY: u32 = 0;
 pub const O_WRONLY: u32 = 1;
 pub const O_RDWR: u32 = 2;
 pub const O_CREAT: u32 = 64;
+pub const O_EXCL: u32 = 128;
 pub const O_TRUNC: u32 = 512;
 pub const O_CLOEXEC: u32 = 524288;
 // opens the path itself (fstat only, no read or write); follows symlinks, never blocks on a FIFO
@@ -242,6 +244,10 @@ fn readlinkat(dirfd: i32, path: *const u8, buf: *mut u8, len: usize) -> isize {
 pub unsafe("old and new point to NUL-terminated byte strings")
 fn renameat2(olddir: i32, old: *const u8, newdir: i32, new: *const u8, flags: u32) -> isize {
     return unsafe("renameat2 reads the NUL-terminated strings at old and new (this fn's obligation) and no other memory") sys.sc5(SYS_RENAMEAT2, fd_arg(olddir), ptr_arg(old), fd_arg(newdir), ptr_arg(new), flags as usize);
+}
+
+pub fn fchmod(fd: i32, mode: u32) -> isize {
+    return unsafe("fchmod takes no memory") sys.sc2(SYS_FCHMOD, fd_arg(fd), mode as usize);
 }
 
 // ---- memory ----

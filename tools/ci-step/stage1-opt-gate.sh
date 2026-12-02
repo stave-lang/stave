@@ -3,16 +3,17 @@
 # "Behaviour"): builds stage0 (the debug build `test` leaves, or STAVE_GATE_PROFILE=release) and
 # stage1 with it, then:
 #
-# Self build: `stave ir emit --release` of the stage1 package, `stage1 ir opt`, `stave ir build`
-# make `stage1-fast`. A link of that chain stage0 refuses stops the gate with the command and its
-# message.
+# Self build: `stave ir emit --release` of the stage1 package, `stage1 ir opt`, `stage1 ir build`
+# make `stage1-fast` (verified byte-for-byte equal to `stave ir build`). A link of that chain
+# stopped stops the gate with the command and its message.
 #
 # Fixed point: `stage1-fast ir opt` on the same emitted text prints the bytes the normal stage1
-# prints.
+# prints, and `stage1-fast ir build` rebuilds the same bytes.
 #
 # Behaviour: every program of tests/conformance with an expected stdout (`//~ STDOUT FILE` of a
 # single-file program that is no part of a package, `expected.stdout` of a package), built through
-# `ir emit --release`, `stage1 ir opt --verify-phases`, `stave ir build`, prints that stdout and
+# `ir emit --release`, `stage1 ir opt --verify-phases`, `stage1 ir build` on x86-64 (`stave ir
+# build` on AArch64, and on x86-64 checked byte-for-byte against `stave ir build`), prints that
 # exits and writes stderr (a trap: its kind and site) as the plain `stave build --release` binary
 # does (run in the program's directory, stdin empty), once per `TARGET` (`aarch64-linux` under
 # qemu-aarch64; a program of tests/conformance/run without one: the host and `aarch64-linux`).
@@ -56,7 +57,14 @@ if [ "${1:-}" = "--one" ]; then
   # shellcheck disable=SC2086
   lim "$LIMIT" "$S0" ir emit --release $tflag "$src" -o "$d/in.ir" > /dev/null 2> "$d/emit.err" || { echo "FAIL $name: emit refused ($(head -c 200 "$d/emit.err" | tr '\n' ' '))"; exit 0; }
   lim "$LIMIT" "$S1" ir opt --verify-phases "$d/in.ir" > "$d/out.ir" 2> "$d/opt.err" || { echo "FAIL $name: stage1 ir opt exit $? ($(head -c 300 "$d/opt.err" | tr '\n' ' '))"; exit 0; }
-  lim "$LIMIT" "$S0" ir build "$d/out.ir" -o "$d/bin" > /dev/null 2> "$d/build.err" || { echo "FAIL $name: ir build refused ($(head -c 300 "$d/build.err" | tr '\n' ' '))"; exit 0; }
+  if [ "$target" != aarch64-linux ] && [ "$(uname -m)" = x86_64 ]; then
+    lim "$LIMIT" "$S1" ir build "$d/out.ir" -o "$d/bin" > /dev/null 2> "$d/build.err" || { echo "FAIL $name: stage1 ir build exit $? ($(head -c 300 "$d/build.err" | tr '\n' ' '))"; exit 0; }
+    lim "$LIMIT" "$S0" ir build "$d/out.ir" -o "$d/bin.s0" > /dev/null 2> "$d/build0.err" || { echo "FAIL $name: stage0 ir build refused ($(head -c 300 "$d/build0.err" | tr '\n' ' '))"; exit 0; }
+    cmp -s "$d/bin" "$d/bin.s0" || { echo "FAIL $name: stage1 ir build ELF differs from stage0"; exit 0; }
+    rm -f "$d/bin.s0"
+  else
+    lim "$LIMIT" "$S0" ir build "$d/out.ir" -o "$d/bin" > /dev/null 2> "$d/build.err" || { echo "FAIL $name: ir build refused ($(head -c 300 "$d/build.err" | tr '\n' ' '))"; exit 0; }
+  fi
   # shellcheck disable=SC2086
   lim "$LIMIT" "$S0" build --release $tflag "$src" -o "$d/plain" > /dev/null 2> "$d/plain.err" || { echo "FAIL $name: plain release build refused ($(head -c 200 "$d/plain.err" | tr '\n' ' '))"; exit 0; }
   inl=$("$S1" ir opt --dump=inline "$d/in.ir" | grep -c ' inline$' || true)
@@ -95,9 +103,15 @@ lim 1800 "$S0" ir emit --release "$ROOT/stage1" -o "$OUT/stage1.ir" > /dev/null 
 t1=$(date +%s%N)
 lim 1800 "$S1" ir opt "$OUT/stage1.ir" > "$OUT/stage1.opt.ir" 2> "$OUT/opt.err" || { echo "stage1-opt-gate: stage1 ir opt failed on the stage1 text (exit $?): $(head -c 400 "$OUT/opt.err")"; exit 1; }
 t2=$(date +%s%N)
-lim 1800 "$S0" ir build "$OUT/stage1.opt.ir" -o "$FAST" > /dev/null 2> "$OUT/fast.err" || { echo "stage1-opt-gate: stave ir build refused the optimized stage1 text: $(head -c 400 "$OUT/fast.err")"; exit 1; }
+lim 1800 "$S1" ir build "$OUT/stage1.opt.ir" -o "$FAST" > /dev/null 2> "$OUT/fast.err" || { echo "stage1-opt-gate: stage1 ir build refused the optimized stage1 text: $(head -c 400 "$OUT/fast.err")"; exit 1; }
 t3=$(date +%s%N)
-echo "stage1-opt-gate: stage1-fast built: emit $(ms "$t0" "$t1") ms, stage1 ir opt $(ms "$t1" "$t2") ms, ir build $(ms "$t2" "$t3") ms; text $(ins "$OUT/stage1.ir") -> $(ins "$OUT/stage1.opt.ir") instructions"
+lim 1800 "$S0" ir build "$OUT/stage1.opt.ir" -o "$OUT/stage1-fast.s0" > /dev/null 2> "$OUT/fast0.err" || { echo "stage1-opt-gate: stave ir build refused the optimized stage1 text: $(head -c 400 "$OUT/fast0.err")"; exit 1; }
+if cmp -s "$FAST" "$OUT/stage1-fast.s0"; then
+  echo "stage1-opt-gate: stage1-fast built: emit $(ms "$t0" "$t1") ms, stage1 ir opt $(ms "$t1" "$t2") ms, stage1 ir build $(ms "$t2" "$t3") ms (matches stage0 $(wc -c < "$FAST") bytes); text $(ins "$OUT/stage1.ir") -> $(ins "$OUT/stage1.opt.ir") instructions"
+else
+  echo "stage1-opt-gate: stage1-fast ELF DIFF: stage1 ir build and stave ir build produced different binaries ($(cmp "$FAST" "$OUT/stage1-fast.s0" 2>&1 | head -1))"
+  fail=1
+fi
 
 # Fixed point.
 lim 1800 "$FAST" ir opt "$OUT/stage1.ir" > "$OUT/stage1.opt.fast.ir" 2> "$OUT/fast-opt.err" || { echo "stage1-opt-gate: stage1-fast ir opt failed (exit $?): $(head -c 400 "$OUT/fast-opt.err")"; exit 1; }
@@ -105,6 +119,11 @@ if cmp -s "$OUT/stage1.opt.ir" "$OUT/stage1.opt.fast.ir"; then
   echo "stage1-opt-gate: fixed point: stage1-fast prints the $(wc -c < "$OUT/stage1.opt.ir") bytes the normal stage1 prints"
 else
   echo "stage1-opt-gate: FIXED POINT DIFF: stage1-fast and the normal stage1 print different text (first: $(cmp "$OUT/stage1.opt.ir" "$OUT/stage1.opt.fast.ir" 2>&1 | head -1))"
+  fail=1
+fi
+lim 1800 "$FAST" ir build "$OUT/stage1.opt.ir" -o "$OUT/stage1-fast.2" > /dev/null 2> "$OUT/fast-build.err" || { echo "stage1-opt-gate: stage1-fast ir build failed (exit $?): $(head -c 400 "$OUT/fast-build.err")"; exit 1; }
+if ! cmp -s "$FAST" "$OUT/stage1-fast.2"; then
+  echo "stage1-opt-gate: stage1-fast ir build DIFF ($(cmp "$FAST" "$OUT/stage1-fast.2" 2>&1 | head -1))"
   fail=1
 fi
 

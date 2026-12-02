@@ -1,0 +1,369 @@
+// `stage1 ir build FILE [-o OUT]` (contracts/cli-stage1.md): compiles checked or optimized
+// x86-64 IR text into a static ELF64 executable written atomically with mode 0755.
+//
+// Pipeline: loads IR text (no proven-check removal: level `lowered` is refused), verifies `main`
+// before checking target/level, refuses non-x86-64 targets (exit 2), runs the base release
+// passes (`base`) when `release checked`, runs `be.stack` if a stack section is present, emits
+// via `x64.module`, links via `obj.elf.link`, and writes `OUT` (default `./<file stem>`).
+//
+// Exit codes: 0 built, 1 IR fault or missing `main`, 2 usage / I/O / unsupported target/level/op,
+// 3 internal compiler error (`base` verifier fault, unbuilt lowering, codegen/link failure).
+import fmt_cmd;
+import paths;
+import text;
+import be.stack;
+import ir.bytes;
+import ir.canon;
+import ir.features;
+import ir.load;
+import ir.model;
+import obj.elf;
+import obj.image;
+import obj.stub;
+import prims.ragged;
+import std.env;
+import std.io;
+import std.string;
+import std.vec;
+import x64.cg;
+import x64.module;
+import x64.stubs;
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_USER: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_BUG: i32 = 3;
+
+pub fn read_into(file: &string.String, src: &mut vec.Vec<u8>) -> bool {
+    match io.read_file(file.as_str()) {
+        Result.Ok(b) => { *src = b; }
+        Result.Err(e) => {
+            let m = fmt_cmd.os_message(e);
+            io.eprint(f"stage1: cannot read {file}: {m}\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+// Parses arguments after `stage1 ir build`: `FILE` and optional `-o OUT` (returns `Ok(true)` for
+// `-h` / `--help`).
+pub fn parse_args(rest: &[Option<string.String>], base_idx: usize, file: &mut string.String, out: &mut Option<string.String>) -> Result<bool, string.String> {
+    for k in 0..rest.len() {
+        if rest[k].is_none() {
+            let idx = base_idx + k;
+            return Result.Err(f"argument {idx} is not valid UTF-8");
+        }
+    }
+    let mut file_set = false;
+    let mut has_after_dash = false;
+    let mut k: usize = 0;
+    while k < rest.len() {
+        let a = match &rest[k] {
+            Option.Some(s) => text.string_of(s.as_bytes()),
+            Option.None => string.String.new(),
+        };
+        k = k + 1;
+        let ab = a.as_bytes();
+        if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") { return Result.Ok(true); }
+        if text.eq_str(ab, "--") {
+            has_after_dash = k < rest.len();
+            break;
+        }
+        if ab.len() == 0 || ab[0] != 45 || ab.len() == 1 {
+            if file_set { return Result.Err(f"unexpected argument `{a}`"); }
+            *file = a;
+            file_set = true;
+            continue;
+        }
+        let mut flag = text.string_of(ab);
+        let mut inline: Option<string.String> = Option.None;
+        // Split `--flag=value`; short flags (`-o`) do not split `=`.
+        if ab.len() >= 2 && ab[0] == 45 && ab[1] == 45 {
+            match ab.find_byte(61) {
+                Option.Some(pos) => {
+                    flag = text.string_of(&ab[0..pos]);
+                    inline = Option.Some(text.string_of(&ab[pos + 1..ab.len()]));
+                }
+                Option.None => {}
+            }
+        }
+        let fb = flag.as_bytes();
+        if !fmt_cmd.known_flag(fb) { return Result.Err(f"unknown flag `{flag}`"); }
+        if text.eq_str(fb, "-o") {
+            if out.is_some() { return Result.Err(string.String.from_str("-o given twice")); }
+            let mut val = string.String.new();
+            match inline {
+                Option.Some(v) => { val = v; }
+                Option.None => {
+                    if k >= rest.len() { return Result.Err(string.String.from_str("-o needs a value")); }
+                    match &rest[k] {
+                        Option.Some(s) => { val = text.string_of(s.as_bytes()); }
+                        Option.None => {}
+                    }
+                    k = k + 1;
+                }
+            }
+            if val.len() == 0 { return Result.Err(string.String.from_str("-o needs a non-empty value")); }
+            *out = Option.Some(val);
+            continue;
+        }
+        if text.eq_str(fb, "--release") || text.eq_str(fb, "--target") {
+            if text.eq_str(fb, "--release") && inline.is_some() {
+                return Result.Err(string.String.from_str("--release takes no value"));
+            }
+            return Result.Err(f"`stage1 ir build` takes the target and mode from the file: no {flag}");
+        }
+        return Result.Err(f"`stage1 ir build` does not take {flag}");
+    }
+    if !file_set { return Result.Err(string.String.from_str("`stage1 ir build` needs a FILE")); }
+    if has_after_dash {
+        return Result.Err(string.String.from_str("`--` is only accepted by `stage1 ir run`, not `stage1 ir build`"));
+    }
+    return Result.Ok(false);
+}
+
+fn valid_output_name(b: &[u8]) -> bool {
+    if b.len() == 0 || (b.len() == 1 && b[0] == 46) || (b.len() == 2 && b[0] == 46 && b[1] == 46) { return false; }
+    if b[0] == 45 { return false; }
+    for i in 0..b.len() {
+        if b[i] == 47 || b[i] == 92 || b[i] == 0 { return false; }
+    }
+    return true;
+}
+
+// Default output path `./<file stem>` matching `stave ir build`, refused unless the stem is one
+// plain path component not starting with `-`.
+pub fn default_out(file: &str) -> Result<string.String, string.String> {
+    let mut name = string.String.new();
+    match paths.file_name(file) {
+        Option.Some(n) => { name = n; }
+        Option.None => { return Result.Ok(string.String.from_str("a.out")); }
+    }
+    let nb = name.as_bytes();
+    let mut dot = nb.len();
+    let mut k = nb.len();
+    while k > 0 {
+        k = k - 1;
+        if nb[k] == 46 {
+            dot = k;
+            break;
+        }
+    }
+    let stem = if dot > 0 && dot < nb.len() then &nb[0..dot] else nb;
+    if !valid_output_name(stem) {
+        let s = text.string_of(stem);
+        return Result.Err(f"file stem `{s}` cannot be the output file name");
+    }
+    return Result.Ok(text.string_of(stem));
+}
+
+fn push_fault_line(f: &cg.Fault, stage: &str, err: &mut vec.Vec<u8>) {
+    if f.kind == cg.FK_UNSUPPORTED {
+        bytes.push_str(err, "stage1: `");
+        bytes.push_str(err, stage);
+        bytes.push_str(err, "` is not implemented yet for this program: ");
+    } else {
+        bytes.push_str(err, "stage1: internal compiler error: ");
+        bytes.push_str(err, stage);
+        bytes.push_str(err, " failed: ");
+    }
+    cg.push_fault(err, f, cg.NONE);
+    err.push(10);
+}
+
+// Compiles a loaded IR module `m` (`base_pass` runs the base release passes on `release checked`
+// text), writing errors into `err` and returning the linked static ELF64 image bytes.
+pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) -> i32, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    if m.main == model.NONE {
+        let s = f"{file}:1: error: the file has no `main` line: nothing to build\n";
+        err.extend_from_slice(s.as_bytes());
+        return Result.Err(EXIT_USER);
+    }
+    if m.target > 2 {
+        bytes.push_str(err, "stage1: target `");
+        bytes.push_target(err, m.target);
+        bytes.push_str(err, "` is not supported by stage1\n");
+        return Result.Err(EXIT_USAGE);
+    }
+    if m.level == model.LEVEL_LOWERED {
+        bytes.push_str(err, "stage1: ir build: level `lowered` (the removal of proven checks) is not built\n");
+        return Result.Err(EXIT_USAGE);
+    }
+    if m.mode == model.MODE_RELEASE && m.level == model.LEVEL_CHECKED {
+        let rc = base_pass(file, m, err);
+        if rc != 0 { return Result.Err(rc); }
+    } else {
+        canon.canon(m);
+    }
+    let rm = &*m;
+    let release = rm.mode == model.MODE_RELEASE;
+    let mut graph: Option<stack.Graph> = Option.None;
+    let mut reserve_slots = vec.Vec::<u32>.new();
+    if rm.has_stack {
+        let g = stack.graph(rm);
+        reserve_slots.extend_from_slice(g.slots.as_slice());
+        graph = Option.Some(g);
+    }
+    let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
+    let mut img = image.Image.new(image.M_X86_64, opts);
+    let mut emitted = module.Emitted.{
+        func_syms: vec.Vec::<u32>.new(),
+        pc_table: cg.NONE,
+        pc_row_sym: vec.Vec::<u32>.new(),
+        pc_row_site: vec.Vec::<u32>.new(),
+        stack: vec.Vec::<cg.StackUse>.new(),
+        stack_table: cg.NONE,
+        reserve_table: cg.NONE,
+        reserve_count: 0,
+        pending: vec.Vec::<u32>.new(),
+        pending_entry: ragged.Ragged::<u8>.new(),
+    };
+    match module.emit(rm, release, features.baseline(rm.target), reserve_slots.as_slice(), &mut img) {
+        Result.Ok(x) => { emitted = x; }
+        Result.Err(f) => {
+            push_fault_line(&f, "codegen", err);
+            let code = if f.kind == cg.FK_UNSUPPORTED then EXIT_USAGE else EXIT_BUG;
+            return Result.Err(code);
+        }
+    }
+    if emitted.pending.len() > 0 {
+        bytes.push_str(err, "stage1: internal compiler error: x86-64 backend: not built in fn #");
+        bytes.push_u32(err, emitted.pending.as_slice()[0]);
+        bytes.push_str(err, ": ");
+        err.extend_from_slice(emitted.pending_entry.row(0));
+        err.push(10);
+        return Result.Err(EXIT_BUG);
+    }
+    match &graph {
+        Option.Some(g) => {
+            let nf = rm.fns();
+            let mut frame = vec.Vec::<u32>.with_capacity(nf);
+            let mut traps = vec.Vec::<bool>.with_capacity(nf);
+            let mut sym = vec.Vec::<bool>.with_capacity(nf);
+            let ss = emitted.stack.as_slice();
+            let fs = emitted.func_syms.as_slice();
+            for f in 0..nf {
+                frame.push(ss[f].frame);
+                traps.push(ss[f].traps);
+                sym.push(fs[f] != cg.NONE);
+            }
+            let rep = stack.compute(g, rm, frame.as_slice(), traps.as_slice(), rm.main);
+            let mut rf = vec.Vec::<u32>.new();
+            let mut rn = vec.Vec::<u64>.new();
+            let (def, main_b) = rep.table(sym.as_slice(), &mut rf, &mut rn);
+            // `rep.table` returns FuncIds; `define_stack_table` expects their image symbol ids.
+            let rfs = rf.as_mut_slice();
+            for k in 0..rfs.len() {
+                rfs[k] = fs[rfs[k] as usize];
+            }
+            let r1 = stub.define_stack_table(&mut img, emitted.stack_table, def, main_b, rf.as_slice(), rn.as_slice());
+            match stubs.defined(&img, r1, emitted.stack_table) {
+                Result.Ok(_) => {}
+                Result.Err(f) => {
+                    push_fault_line(&f, "link", err);
+                    return Result.Err(EXIT_BUG);
+                }
+            }
+            let mut rwords = vec.Vec::<u64>.new();
+            rep.reserve_table(&mut rwords);
+            let r2 = stub.define_reserve_table(&mut img, emitted.reserve_table, rwords.as_slice());
+            match stubs.defined(&img, r2, emitted.reserve_table) {
+                Result.Ok(_) => {}
+                Result.Err(f) => {
+                    push_fault_line(&f, "link", err);
+                    return Result.Err(EXIT_BUG);
+                }
+            }
+        }
+        Option.None => {}
+    }
+    match module.finish(&mut img, &emitted) {
+        Result.Ok(_) => {}
+        Result.Err(f) => {
+            push_fault_line(&f, "link", err);
+            let code = if f.kind == cg.FK_UNSUPPORTED then EXIT_USAGE else EXIT_BUG;
+            return Result.Err(code);
+        }
+    }
+    match elf.link(&img) {
+        Result.Ok(b) => { return Result.Ok(b); }
+        Result.Err(msg) => {
+            bytes.push_str(err, "stage1: internal compiler error: link failed: ");
+            err.extend_from_slice(msg.as_slice());
+            err.push(10);
+            return Result.Err(EXIT_BUG);
+        }
+    }
+}
+
+// Loads `src` and compiles it to an executable ELF64 image.
+pub fn compile_bytes(file: &string.String, src: &[u8], base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) -> i32, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    let mut ld = load.load(src);
+    if !ld.ok() {
+        let msg = ld.errs.render(file.as_bytes());
+        err.extend_from_slice(msg.as_slice());
+        return Result.Err(EXIT_USER);
+    }
+    return compile_loaded(file, &mut ld.m, base_pass, err);
+}
+
+pub fn run(base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) -> i32) -> i32 {
+    let n = env.count();
+    let mut rest = vec.Vec::<Option<string.String>>.new();
+    for i in 3..n {
+        rest.push(env.arg(i));
+    }
+    let mut file = string.String.new();
+    let mut out: Option<string.String> = Option.None;
+    match parse_args(rest.as_slice(), 3, &mut file, &mut out) {
+        Result.Ok(help) => {
+            if help {
+                io.print("usage: stage1 ir build FILE [-o OUT]\n");
+                return EXIT_OK;
+            }
+        }
+        Result.Err(m) => {
+            io.eprint(f"stage1: {m}\nrun `stave --help` for usage\n");
+            return EXIT_USAGE;
+        }
+    }
+    let mut src = vec.Vec::<u8>.new();
+    if !read_into(&file, &mut src) { return EXIT_USAGE; }
+    let mut ld = load.load(src.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(file.as_bytes());
+        let _ = io.write_all(2, msg.as_slice());
+        return EXIT_USER;
+    }
+    let mut out_path = string.String.new();
+    match out {
+        Option.Some(p) => { out_path = p; }
+        Option.None => {
+            match default_out(file.as_str()) {
+                Result.Ok(p) => { out_path = p; }
+                Result.Err(m) => {
+                    io.eprint(f"stage1: {m}\n");
+                    return EXIT_USAGE;
+                }
+            }
+        }
+    }
+    let mut err = vec.Vec::<u8>.new();
+    match compile_loaded(&file, &mut ld.m, base_pass, &mut err) {
+        Result.Ok(elf_bytes) => {
+            match io.write_file_atomic(out_path.as_str(), elf_bytes.as_slice(), 493) {
+                Result.Ok(_) => { return EXIT_OK; }
+                Result.Err(e) => {
+                    let msg = fmt_cmd.os_message(e);
+                    io.eprint(f"stage1: cannot write {out_path}: {msg}\n");
+                    return EXIT_USAGE;
+                }
+            }
+        }
+        Result.Err(code) => {
+            let _ = io.write_all(2, err.as_slice());
+            return code;
+        }
+    }
+}

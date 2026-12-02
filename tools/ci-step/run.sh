@@ -124,7 +124,7 @@ case "$step" in
   check-gates-rest)
            "$0" stage1-rules; "$0" interp-gate; "$0" stage1-gate; "$0" stage1-fmt-gate; "$0" stage1-test; "$0" gen-check; "$0" lang-budget; "$0" dup-gate ;;
   check-gates)
-           "$0" check-gates-rest; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-be-gate obj plan layout x64fn x64mod stack x64enc x64vex x64evex ;;
+           "$0" check-gates-rest; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-be-gate obj plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex ;;
   check)   "$0" check-test; "$0" check-gates ;;
   unsafe-diff) sh tools/ci-step/unsafe-diff.sh ;;
   # Scores a directory of answers (`--answers DIR`, `DIR/<task>/answer.stv`) against
