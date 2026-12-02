@@ -79,7 +79,6 @@ const READ_ONLY_TOKENS: &[Term] = &[
     Term::FloatLit,
     Term::CharLit,
     Term::StrLit,
-    Term::FmtLit,
     Term::KwTrue,
     Term::KwFalse,
     Term::Dot,
@@ -1179,11 +1178,12 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
     }
 
-    /// Whether evaluating expression `n` may change a place, decided on its tokens: literals,
-    /// names, paths, field and index steps, `&`, casts, and operators only read (an operator's
-    /// operands are Copy values, E0422, so a user operator gets copies); any other token (a
-    /// call's `(`, `mut`, `fn`, a block, `?`, a keyword) may. Where it cannot, a place evaluated
-    /// before `n` needs no hold across it: nothing in `n` can meet one.
+    /// Whether evaluating expression `n` may change a place, decided on its tokens and resolved
+    /// targets: scalar and string literals, names, paths, field and index steps, `&`, casts, and
+    /// built-in operators only read; any other token (an f-string, a call's `(`, `mut`, `fn`, a
+    /// block, `?`, a keyword) or a user-defined operator (`Target::Op`, whose Copy operand may
+    /// hold a fn value) may. Where it cannot, a place evaluated before `n` needs no hold across
+    /// it: nothing in `n` can meet one.
     fn may_write(&self, n: u32) -> bool {
         let icx = self.icx;
         let (a, z) = (icx.a(n), icx.end_tok(n));
@@ -1191,6 +1191,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             || (a..=z).any(|t| {
                 let k = icx.tk(t);
                 !READ_ONLY_TOKENS.iter().any(|&r| r as u8 == k)
+                    || matches!(self.tb.target(t), Some(Target::Op { .. }))
             })
     }
 

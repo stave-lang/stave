@@ -80,9 +80,10 @@ const PH_LIT: u32 = 6;
 const PH_BUILTIN: u32 = 7;
 const PH_TRY: u32 = 8;
 
-// Whether evaluating expression row n may change a place, decided on its tokens: literals,
-// names, paths, field and index steps, `&`, casts, and operators only read; any other token (a
-// call's `(`, `mut`, `fn`, a block, `?`, a keyword) may.
+// Whether evaluating expression row n may change a place, decided on its tokens and resolved
+// targets: scalar and string literals, names, paths, field and index steps, `&`, casts, and
+// built-in operators only read; any other token (an f-string, a call's `(`, `mut`, `fn`, a
+// block, `?`, a keyword) or a user operator (`T_OP`) may.
 fn may_write(b: &mb.Builder, x: &mb.In, n: usize) -> bool {
     let a = x.tree.tok.as_slice()[n];
     let e = x.tree.tok_end.as_slice()[n];
@@ -90,6 +91,10 @@ fn may_write(b: &mb.Builder, x: &mb.In, n: usize) -> bool {
     for t in a..e {
         let k = consteval.tk(x.t, t);
         if !b.ps.reads.as_slice()[k as usize] { return true; }
+        let (lo, hi) = x.fx.at(t);
+        for r in lo..hi {
+            if x.fx.kind.as_slice()[r] == tc_facts.T_OP { return true; }
+        }
     }
     return false;
 }

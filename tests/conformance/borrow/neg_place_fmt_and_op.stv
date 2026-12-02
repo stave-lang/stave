@@ -1,0 +1,61 @@
+//~ CHECK-ONLY
+// Evaluating an f-string (`Display.fmt`) or a user-defined operator (`Target::Op`) may call a fn
+// value held in a Copy/view operand and mutate a previously resolved place: `hold_resolved` keeps
+// the LHS or indexed base borrowed across it (E0501).
+import std.string;
+import std.vec;
+
+view struct Evil {
+    f: fn(),
+}
+
+impl Copy for Evil {}
+
+impl Display for Evil {
+    fn fmt<W: Write>(&self, w: &mut W) {
+        let f = self.f;
+        f();
+        w.write_str("x");
+    }
+}
+
+fn nop() {}
+
+impl Add for Evil {
+    fn add(self, rhs: Self) -> Self {
+        let f = self.f;
+        f();
+        return Evil.{ f: nop };
+    }
+}
+
+impl Neg for Evil {
+    fn neg(self) -> Self {
+        let f = self.f;
+        f();
+        return Evil.{ f: nop };
+    }
+}
+
+fn fstring_mutates_vec() {
+    let mut v = vec.Vec::<string.String>.new();
+    v.push(string.String.new());
+    let e = Evil.{ f: fn() { v.clear(); } };
+    v[0] = f"{e}"; //~ ERROR E0501
+}
+
+fn binary_op_mutates_vec() {
+    let mut v = vec.Vec::<Evil>.new();
+    v.push(Evil.{ f: fn() {} });
+    let e = Evil.{ f: fn() { v.clear(); } };
+    v[0] = e + e; //~ ERROR E0501
+}
+
+fn unary_op_mutates_vec() {
+    let mut v = vec.Vec::<Evil>.new();
+    v.push(Evil.{ f: fn() {} });
+    let e = Evil.{ f: fn() { v.clear(); } };
+    v[0] = -e; //~ ERROR E0501
+}
+
+fn main() {}
