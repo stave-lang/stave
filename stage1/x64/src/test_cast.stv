@@ -1,0 +1,763 @@
+// Unit tests of scalar casts (`cast.stv`) and intrinsics (`intrin.stv`): widening, wrapping,
+// saturating, rounding, checked `cast.try` (int, char, float, Option shapes), constant float
+// and half conversions, system / C calls, atomics, `cpuid` / `xgetbv`, `thread_clone`, address
+// intrinsics, `call_on_stack`, and malformed / unsupported error arms.
+import asm;
+import cg;
+import func;
+import roles;
+import ir.bytes;
+import ir.features;
+import ir.generated.ir_text_terminals as tk;
+import ir.load;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn open_ir(verify: bool, lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" debug checked\n");
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = if verify then load.load(o.as_slice()) else read.read(o.as_slice());
+    debug.assert(ld.ok(), "test IR loads");
+    return ld;
+}
+
+fn has_bytes(code: &[u8], pat: &[u8]) -> bool {
+    if pat.len() == 0 || code.len() < pat.len() { return false; }
+    for i in 0..(code.len() - pat.len() + 1) {
+        if code[i..i + pat.len()].eq(pat) { return true; }
+    }
+    return false;
+}
+
+fn compile_ok(ld: &read.Loaded, f: u32, release: bool) -> func.Compiled {
+    let cx = roles.ctx(&ld.m, release, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &cx, f) {
+        Result.Ok(c) => { return c; }
+        Result.Err(e) => {
+            debug.assert(false, "fn compiles");
+            return func.Compiled.{ code: asm.FuncCode.{ code: vec.Vec::<u8>.new(), relocs: vec.Vec::<asm.Reloc>.new(), lines: vec.Vec::<asm.LineRow>.new() }, stack: cg.StackUse.{ frame: 0, traps: false } };
+        }
+    }
+}
+
+fn compile_err(ld: &read.Loaded, f: u32, kind: u8, want: &str) -> bool {
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &cx, f) {
+        Result.Ok(_) => { return false; }
+        Result.Err(e) => {
+            if e.kind != kind { return false; }
+            return mem.str_bytes(want).len() == 0 || has_bytes(e.msg.as_slice(), mem.str_bytes(want));
+        }
+    }
+}
+
+test fn scalar_casts_sat_round_and_try() {
+    let lines = [
+        "decl d0 enum t.OptU8",
+        "decl d1 enum t.OptRevI64",
+        "decl d2 enum t.OptF32",
+        "decl d3 enum t.OptChar",
+        "type t0 int s 8",
+        "type t1 int u 8",
+        "type t2 int s 32",
+        "type t3 int s 64",
+        "type t4 int u 64",
+        "type t5 float 32",
+        "type t6 float 64",
+        "type t7 char",
+        "type t8 adt d0",
+        "type t9 adt d1",
+        "type t10 adt d2",
+        "type t11 adt d3",
+        "type t12 bool",
+        "shape t8 enum | | t1",
+        "shape t9 enum | t3 |",
+        "shape t10 enum | t5 |",
+        "shape t11 enum | | t7",
+        "main @0",
+        "fn @0 t.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.sat_u64_to_i8(t4) -> t0 {",
+        "b0(%0: t4):",
+        "  %1 = cast.sat t0 %0",
+        "  ret %1",
+        "}",
+        "fn @2 t.round_u64_to_f64(t4) -> t6 {",
+        "b0(%0: t4):",
+        "  %1 = cast.round t6 %0",
+        "  ret %1",
+        "}",
+        "fn @3 t.sat_f64_to_u64(t6) -> t4 {",
+        "b0(%0: t6):",
+        "  %1 = cast.sat t4 %0",
+        "  ret %1",
+        "}",
+        "fn @4 t.try_u64_to_i64(t4) -> t9 {",
+        "b0(%0: t4):",
+        "  %1 = cast.try t9 %0",
+        "  ret %1",
+        "}",
+        "fn @5 t.try_i64_to_f32(t3) -> t10 {",
+        "b0(%0: t3):",
+        "  %1 = cast.try t10 %0",
+        "  ret %1",
+        "}",
+        "fn @6 t.try_u32_to_char(t2, t12) -> t11 {",
+        "b0(%0: t2, %1: t12):",
+        "  %2 = cast.try t11 %0",
+        "  ret %2",
+        "}",
+        "fn @7 t.try_f64_to_u8(t6) -> t8 {",
+        "b0(%0: t6):",
+        "  %1 = cast.try t8 %0",
+        "  ret %1",
+        "}",
+        "fn @8 t.round_i64_to_f64(t3) -> t6 {",
+        "b0(%0: t3):",
+        "  %1 = cast.round t6 %0",
+        "  ret %1",
+        "}",
+    ];
+    let ld = open_ir(true, &lines);
+    let c1 = compile_ok(&ld, 1, false);
+    debug.assert(!c1.stack.traps, "cast.sat never traps");
+    // cmova r64, S0 (r11) encodes REX.W|B (0x49) 0F 47
+    let cmova: [u8; 3] = [0x49, 0x0f, 0x47];
+    debug.assert(has_bytes(c1.code.code.as_slice(), &cmova), "unsigned sat clamp uses cmova");
+
+    let c2 = compile_ok(&ld, 2, false);
+    // cvtsi2sd (0xF2 0x48 0x0F 0x2A), sticky bit `or S0 (r11), S1 (r10)` (0x4D 0x09 0xD3), and addsd (0xF2 0x0F 0x58)
+    let cvtsi2sd: [u8; 4] = [0xf2, 0x48, 0x0f, 0x2a];
+    let or_s0_s1: [u8; 3] = [0x4d, 0x09, 0xd3];
+    let addsd_self: [u8; 3] = [0xf2, 0x0f, 0x58];
+    debug.assert(has_bytes(c2.code.code.as_slice(), &cvtsi2sd) && has_bytes(c2.code.code.as_slice(), &or_s0_s1) && has_bytes(c2.code.code.as_slice(), &addsd_self), "u64->f64 uses halving path with sticky bit");
+
+    let c3 = compile_ok(&ld, 3, false);
+    // F64_2P64 bits 0x43f0000000000000 in LE: 00 00 00 00 00 00 F0 43
+    let f64_2p64: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x43];
+    // cvttsd2si r64, xmm14 (cg.xs0()) carries REX.W|B (0x49)
+    let cvttsd2si: [u8; 4] = [0xf2, 0x49, 0x0f, 0x2c];
+    // -1.0 check uses `jbe` (0x0f 0x86), never `jb` (0x0f 0x82)
+    let jbe_pat: [u8; 2] = [0x0f, 0x86];
+    let jb_pat: [u8; 2] = [0x0f, 0x82];
+    debug.assert(has_bytes(c3.code.code.as_slice(), &f64_2p64) && has_bytes(c3.code.code.as_slice(), &cvttsd2si) && has_bytes(c3.code.code.as_slice(), &jbe_pat) && !has_bytes(c3.code.code.as_slice(), &jb_pat), "f64->u64 sat checks 2^64 boundary and -1.0 via jbe");
+
+    let c4 = compile_ok(&ld, 4, false);
+    // `range_jump` compares against i64::MAX and uses unsigned `ja` (0x0F 0x87), never signed `jg` (0x0F 0x8F)
+    let i64_max_le: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
+    let ja_pat: [u8; 2] = [0x0f, 0x87];
+    let jg_pat: [u8; 2] = [0x0f, 0x8f];
+    debug.assert(has_bytes(c4.code.code.as_slice(), &i64_max_le) && has_bytes(c4.code.code.as_slice(), &ja_pat) && !has_bytes(c4.code.code.as_slice(), &jg_pat), "u64->i64 try uses unsigned ja against i64::MAX");
+
+    let c5 = compile_ok(&ld, 5, false);
+    // `bsr S1 (r10), S0 (r11)` encodes REX 0x4D 0F BD; `bsf t2, S0 (r11)` encodes REX 0x49 0F BC; precision check uses `jae` (0x0f 0x83), never `ja` (0x0f 0x87)
+    let bsr_rex: [u8; 3] = [0x4d, 0x0f, 0xbd];
+    let bsf_rex: [u8; 3] = [0x49, 0x0f, 0xbc];
+    let jae_pat: [u8; 2] = [0x0f, 0x83];
+    debug.assert(has_bytes(c5.code.code.as_slice(), &bsr_rex) && has_bytes(c5.code.code.as_slice(), &bsf_rex) && has_bytes(c5.code.code.as_slice(), &jae_pat) && !has_bytes(c5.code.code.as_slice(), &ja_pat), "int->f32 try checks bsr - bsf < 24 via jae");
+
+    let c6 = compile_ok(&ld, 6, false);
+    // `0x10ffff` upper limit in LE: ff ff 10 00; surrogate lea `[r - 0xd800]` disp32 LE: 00 28 ff ff
+    let max_char: [u8; 4] = [0xff, 0xff, 0x10, 0x00];
+    let surr_disp: [u8; 4] = [0x00, 0x28, 0xff, 0xff];
+    debug.assert(has_bytes(c6.code.code.as_slice(), &max_char) && has_bytes(c6.code.code.as_slice(), &surr_disp), "int->char try checks 0x10ffff and -0xd800 surrogate range");
+
+    let c7 = compile_ok(&ld, 7, false);
+    let f64_m2p63: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xc3];
+    let jne_pat: [u8; 2] = [0x0f, 0x85];
+    debug.assert(has_bytes(c7.code.code.as_slice(), &f64_m2p63) && has_bytes(c7.code.code.as_slice(), &jne_pat), "float->int try checks -2^63 boundary and exactness via jne");
+
+    let c8 = compile_ok(&ld, 8, false);
+    debug.assert(has_bytes(c8.code.code.as_slice(), &cvtsi2sd) && !has_bytes(c8.code.code.as_slice(), &or_s0_s1) && !has_bytes(c8.code.code.as_slice(), &addsd_self), "i64->f64 uses direct signed cvtsi2sd without u64 halving");
+}
+
+test fn const_casts_half_nan_and_exactness() {
+    let lines = [
+        "decl d0 enum t.OptF16",
+        "decl d1 enum t.OptBF16",
+        "decl d2 enum t.OptU64",
+        "decl d3 enum t.OptChar",
+        "type t0 float 16",
+        "type t1 float b16",
+        "type t2 float 64",
+        "type t3 int u 64",
+        "type t4 int s 32",
+        "type t5 char",
+        "type t6 adt d0",
+        "type t7 adt d1",
+        "type t8 adt d2",
+        "type t9 adt d3",
+        "type t10 int u 8",
+        "type t11 float 32",
+        "shape t6 enum | | t0",
+        "shape t7 enum | | t1",
+        "shape t8 enum | | t3",
+        "shape t9 enum | | t5",
+        "main @0",
+        "fn @0 t.main() -> t4 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.f16_round_inf() -> t0 {",
+        "b0():",
+        "  %0 = cast.round t0 69632",
+        "  ret %0",
+        "}",
+        "fn @2 t.f16_try_exact() -> t6 {",
+        "b0():",
+        "  %0 = cast.try t6 2048",
+        "  ret %0",
+        "}",
+        "fn @3 t.bf16_try_inexact() -> t7 {",
+        "b0():",
+        "  %0 = cast.try t7 257",
+        "  ret %0",
+        "}",
+        "fn @4 t.f16_subnormal_f64() -> t2 {",
+        "b0():",
+        "  %0 = cast t2 0x0001",
+        "  ret %0",
+        "}",
+        "fn @5 t.f64_high_u64() -> t8 {",
+        "b0():",
+        "  %0 = cast.try t8 0x43ef000000000000",
+        "  ret %0",
+        "}",
+        "fn @6 t.surrogate_char() -> t9 {",
+        "b0():",
+        "  %0 = cast.try t9 55296",
+        "  ret %0",
+        "}",
+        "fn @7 t.neg_const_sat() -> t10 {",
+        "b0():",
+        "  %0 = cast.sat t10 -5",
+        "  ret %0",
+        "}",
+        "fn @8 t.neg_const_f32() -> t11 {",
+        "b0():",
+        "  %0 = cast.round t11 -1",
+        "  ret %0",
+        "}",
+        "fn @9 t.f16_qnan() -> t0 {",
+        "b0():",
+        "  %0 = cast.round t0 0x7ff0000000000001",
+        "  ret %0",
+        "}",
+        "fn @10 t.bf16_qnan() -> t1 {",
+        "b0():",
+        "  %0 = cast.round t1 0x7fc00000",
+        "  ret %0",
+        "}",
+        "fn @11 t.f16_tie_even() -> t0 {",
+        "b0():",
+        "  %0 = cast.round t0 2051",
+        "  ret %0",
+        "}",
+        "fn @12 t.f16_from_f64_single() -> t0 {",
+        "b0():",
+        "  %0 = cast.round t0 0x3ff0040000000001",
+        "  ret %0",
+        "}",
+    ];
+    let ld = open_ir(true, &lines);
+    let c1 = compile_ok(&ld, 1, false);
+    // 65520 rounds to +inf in f16: 0x7c00 encoded as mov r32, imm32 (imm bytes: 00 7c 00 00)
+    let f16_inf: [u8; 4] = [0x00, 0x7c, 0x00, 0x00];
+    debug.assert(has_bytes(c1.code.code.as_slice(), &f16_inf), "65520 rounds to f16 +inf (0x7c00)");
+
+    let c2 = compile_ok(&ld, 2, false);
+    // 2048 = 1.0 * 2^11 in f16: exp = 11+15 = 26 -> 26<<10 = 0x6800 (00 68)
+    let f16_2048: [u8; 2] = [0x00, 0x68];
+    debug.assert(has_bytes(c2.code.code.as_slice(), &f16_2048), "2048 converts exactly to f16 Some(0x6800)");
+
+    let c3 = compile_ok(&ld, 3, false);
+    // 257 needs 9 mantissa bits, exceeds bf16 8 bits -> Option.None (tag 0, zero payload)
+    let f16_none_bf16: [u8; 2] = [0x80, 0x43];
+    debug.assert(!has_bytes(c3.code.code.as_slice(), &f16_none_bf16), "257 inexact for bf16 emits None without Some payload");
+
+    let c4 = compile_ok(&ld, 4, false);
+    // smallest f16 subnormal is 2^-24 = f64 bits 0x3e70000000000000 -> LE 00 00 00 00 00 00 70 3e
+    let f64_2pm24: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x3e];
+    debug.assert(has_bytes(c4.code.code.as_slice(), &f64_2pm24), "f16 0x0001 widens to 2^-24 f64");
+
+    let c5 = compile_ok(&ld, 5, false);
+    // 0x43ef000000000000 = 0x8000_0000_0000_0000 + ... = 0xf800_0000_0000_0000 -> LE 00 00 00 00 00 00 00 f8
+    let u64_hi: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8];
+    debug.assert(has_bytes(c5.code.code.as_slice(), &u64_hi), "f64 in [2^63, 2^64) yields Some(u64)");
+
+    let c6 = compile_ok(&ld, 6, false);
+    // surrogate 0xd800 -> LE 00 d8 00 00 must not be stored as Some payload
+    let surr_le: [u8; 4] = [0x00, 0xd8, 0x00, 0x00];
+    debug.assert(!has_bytes(c6.code.code.as_slice(), &surr_le), "surrogate scalar constant yields None");
+
+    let c7 = compile_ok(&ld, 7, false);
+    // -5 saturates to 0u8, never 255u8 (ff 00 00 00)
+    let u8_max_le: [u8; 4] = [0xff, 0x00, 0x00, 0x00];
+    debug.assert(!has_bytes(c7.code.code.as_slice(), &u8_max_le), "negative int const sat clamps to 0, not u8::MAX");
+
+    let c8 = compile_ok(&ld, 8, false);
+    // -1 as~ f32 is 0xbf80_0000 -> LE 00 00 80 bf
+    let f32_neg1: [u8; 4] = [0x00, 0x00, 0x80, 0xbf];
+    debug.assert(has_bytes(c8.code.code.as_slice(), &f32_neg1), "negative int const rounds to -1.0f32");
+
+    let c9 = compile_ok(&ld, 9, false);
+    // f64 sNaN rounds to quiet f16 NaN 0x7e00 (00 7e 00 00), never sNaN 0x7c00/0x7c01
+    let f16_qnan: [u8; 4] = [0x00, 0x7e, 0x00, 0x00];
+    let f16_snan1: [u8; 4] = [0x01, 0x7c, 0x00, 0x00];
+    debug.assert(has_bytes(c9.code.code.as_slice(), &f16_qnan) && !has_bytes(c9.code.code.as_slice(), &f16_inf) && !has_bytes(c9.code.code.as_slice(), &f16_snan1), "f64 NaN sets f16 quiet bit (0x7e00)");
+
+    let c10 = compile_ok(&ld, 10, false);
+    // f32 qNaN rounds to quiet bf16 NaN 0x7fc0 (c0 7f 00 00), never 0x7f80/0x7f81
+    let bf16_qnan: [u8; 4] = [0xc0, 0x7f, 0x00, 0x00];
+    let bf16_inf: [u8; 4] = [0x80, 0x7f, 0x00, 0x00];
+    let bf16_snan1: [u8; 4] = [0x81, 0x7f, 0x00, 0x00];
+    debug.assert(has_bytes(c10.code.code.as_slice(), &bf16_qnan) && !has_bytes(c10.code.code.as_slice(), &bf16_inf) && !has_bytes(c10.code.code.as_slice(), &bf16_snan1), "f32 NaN sets bf16 quiet bit (0x7fc0)");
+
+    let c11 = compile_ok(&ld, 11, false);
+    // 2051 ties to even 2052 in f16: 0x6802 (02 68 00 00)
+    let f16_2052: [u8; 4] = [0x02, 0x68, 0x00, 0x00];
+    debug.assert(has_bytes(c11.code.code.as_slice(), &f16_2052), "2051 rounds tie-to-even to f16 0x6802");
+
+    let c12 = compile_ok(&ld, 12, false);
+    // 0x3ff0040000000001 -> f16 0x3c01 (01 3c 00 00)
+    let f16_3c01: [u8; 4] = [0x01, 0x3c, 0x00, 0x00];
+    debug.assert(has_bytes(c12.code.code.as_slice(), &f16_3c01), "0x3ff0040000000001 rounds directly to f16 0x3c01");
+}
+
+test fn intrinsics_bytes_relocs_and_release_stack() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 int u 32",
+        "type t2 int u 64",
+        "type t3 int u size",
+        "type t4 int s size",
+        "type t5 int u 8",
+        "type t6 ptr const t5",
+        "type t7 ptr mut t5",
+        "type t8 tuple t1 t1 t1 t1",
+        "static 0 t5 t.S0",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 runtime.thread.entry(t3) -> t3 known {",
+        "b0(%0: t3):",
+        "  ret %0",
+        "}",
+        "fn @2 std.slice.copy_raw(t7, t6, t3) known {",
+        "b0(%0: t7, %1: t6, %2: t3):",
+        "  ret",
+        "}",
+        "fn @3 runtime.panic.on_signal(t3, t3, t3) known {",
+        "b0(%0: t3, %1: t3, %2: t3):",
+        "  ret",
+        "}",
+        "fn @4 t.sys_and_ccall(t3) -> t4 {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.syscall6 t4 %0 1 2 3 4 5 6",
+        "  %2 = intrinsic.ccall7 t3 %0 1 2 3 4 5 6 7",
+        "  %3 = cast.wrap t4 %2",
+        "  %4 = add.wrap t4 %1 %3",
+        "  ret %4",
+        "}",
+        "fn @5 t.atomics_and_cpu(t3, t7, t6) -> t2 {",
+        "b0(%0: t3, %1: t7, %2: t6):",
+        "  %3 = intrinsic.atomic_load_u32 t1 %0",
+        "  %4 = intrinsic.atomic_xchg_u64 t2 %0 1",
+        "  %5 = intrinsic.atomic_add_u32 t1 %0 2",
+        "  %6 = intrinsic.atomic_cas_u64 t2 %0 3 4",
+        "  %7 = intrinsic.xgetbv t2 0",
+        "  %8 = intrinsic.thread_block t3",
+        "  %9 = intrinsic.cpuid t8 1 0",
+        "  intrinsic.cpu_init ()",
+        "  intrinsic.copy_bytes () %1 %2 8",
+        "  %10 = cast.wrap t2 %3",
+        "  %11 = cast.wrap t2 %5",
+        "  %12 = cast.wrap t2 %8",
+        "  %13 = add.wrap t2 %4 %6",
+        "  %14 = add.wrap t2 %13 %7",
+        "  %15 = add.wrap t2 %14 %12",
+        "  %16 = add.wrap t2 %15 %10",
+        "  %17 = add.wrap t2 %16 %11",
+        "  ret %17",
+        "}",
+        "fn @6 t.call_on_stk(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.call_on_stack t3 %0 1 2",
+        "  ret %1",
+        "}",
+        "fn @7 t.clone_and_addrs(t3) -> t4 {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.thread_clone t4 %0 1 2 3 4 5 9",
+        "  %2 = intrinsic.thread_start_addr t3",
+        "  %3 = intrinsic.main_addr t3",
+        "  %4 = intrinsic.signal_handler_addr t3",
+        "  %5 = intrinsic.site_table t3",
+        "  %6 = intrinsic.pc_table t3",
+        "  %7 = intrinsic.stack_table t3",
+        "  %8 = intrinsic.static_addr t6 0",
+        "  %9 = cast t3 %8",
+        "  %10 = add.wrap t3 %2 %3",
+        "  %11 = add.wrap t3 %10 %4",
+        "  %12 = add.wrap t3 %11 %5",
+        "  %13 = add.wrap t3 %12 %6",
+        "  %14 = add.wrap t3 %13 %7",
+        "  %15 = add.wrap t3 %14 %9",
+        "  %16 = cast.wrap t4 %15",
+        "  %17 = add.wrap t4 %1 %16",
+        "  ret %17",
+        "}",
+        "fn @8 t.aload64(t3) -> t2 {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.atomic_load_u64 t2 %0",
+        "  ret %1",
+        "}",
+        "fn @9 t.syscall_rcx_live(t3) -> t4 {",
+        "b0(%0: t3):",
+        "  %1 = add.wrap t3 %0 1",
+        "  %2 = add.wrap t3 %0 2",
+        "  %3 = add.wrap t3 %0 3",
+        "  %4 = add.wrap t3 %0 4",
+        "  %5 = add.wrap t3 %0 5",
+        "  %6 = add.wrap t3 %0 6",
+        "  %7 = intrinsic.syscall0 t4 %0",
+        "  %8 = add.wrap t3 %1 %2",
+        "  %9 = add.wrap t3 %8 %3",
+        "  %10 = add.wrap t3 %9 %4",
+        "  %11 = add.wrap t3 %10 %5",
+        "  %12 = add.wrap t3 %11 %6",
+        "  %13 = cast.wrap t4 %12",
+        "  %14 = add.wrap t4 %7 %13",
+        "  ret %14",
+        "}",
+        "fn @10 t.call_on_stk_spill(t3, t3) -> t3 {",
+        "b0(%0: t3, %1: t3):",
+        "  %2 = add.wrap t3 %0 %1",
+        "  %3 = add.wrap t3 %2 7",
+        "  %4 = intrinsic.call_on_stack t3 %0 1 2",
+        "  %5 = add.wrap t3 %4 %3",
+        "  ret %5",
+        "}",
+    ];
+    let ld = open_ir(true, &lines);
+    let c4 = compile_ok(&ld, 4, false);
+    let syscall_pat: [u8; 2] = [0x0f, 0x05];
+    // syscall6 passes arg4 (4) in r10d: 41 ba 04 00 00 00; ccall clears eax: 31 c0
+    let r10_arg4: [u8; 6] = [0x41, 0xba, 0x04, 0x00, 0x00, 0x00];
+    let xor_eax: [u8; 2] = [0x31, 0xc0];
+    debug.assert(has_bytes(c4.code.code.as_slice(), &syscall_pat) && has_bytes(c4.code.code.as_slice(), &r10_arg4) && has_bytes(c4.code.code.as_slice(), &xor_eax), "syscall and ccall emit expected sequences and register order");
+
+    let c5 = compile_ok(&ld, 5, false);
+    let lock_xadd32: [u8; 4] = [0xf0, 0x0f, 0xc1, 0x01];
+    let lock_cmpxchg64: [u8; 5] = [0xf0, 0x48, 0x0f, 0xb1, 0x11];
+    // cpuid(1, 0): xor ecx, ecx; mov eax, 1; cpuid
+    let cpuid_seq: [u8; 9] = [0x31, 0xc9, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0xa2];
+    // xgetbv zero-extends eax into rax and shifts rdx left by 32: 48 c1 e2 20 89 c0 48 09 d0
+    let xgetbv_seq: [u8; 12] = [0x0f, 0x01, 0xd0, 0x48, 0xc1, 0xe2, 0x20, 0x89, 0xc0, 0x48, 0x09, 0xd0];
+    let fs0_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    debug.assert(has_bytes(c5.code.code.as_slice(), &lock_xadd32) && has_bytes(c5.code.code.as_slice(), &lock_cmpxchg64), "atomics emit LOCK sequences");
+    debug.assert(has_bytes(c5.code.code.as_slice(), &cpuid_seq) && has_bytes(c5.code.code.as_slice(), &xgetbv_seq) && has_bytes(c5.code.code.as_slice(), &fs0_pat), "cpuid, xgetbv, thread_block emit expected sequences");
+    // cpu_init skipped when runtime.cpu.init is absent, copy_bytes calls fn @2
+    debug.assert(c5.code.relocs.len() == 1, "only copy_bytes reloc when cpu.init absent");
+
+    let c6 = compile_ok(&ld, 6, false);
+    // call_on_stack enters with `push rbx; mov rbx, rsp; mov rsp, rax` and exits with `mov rsp, rbx; pop rbx`.
+    let stk_enter: [u8; 7] = [0x53, 0x48, 0x89, 0xe3, 0x48, 0x89, 0xc4];
+    let stk_exit: [u8; 4] = [0x48, 0x89, 0xdc, 0x5b];
+    debug.assert(has_bytes(c6.code.code.as_slice(), &stk_enter) && has_bytes(c6.code.code.as_slice(), &stk_exit), "call_on_stack switches RSP around RBX save");
+    debug.assert(c6.stack.frame == 40, "call_on_stack adds 8 below-frame push on top of 32-byte fn frame");
+
+    let cpu_lines = [
+        "type t0 int s 32",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  intrinsic.cpu_init ()",
+        "  ret 0",
+        "}",
+        "fn @1 runtime.cpu.init() known {",
+        "b0():",
+        "  ret",
+        "}",
+    ];
+    let cpu_ld = open_ir(true, &cpu_lines);
+    let cpu_c = compile_ok(&cpu_ld, 0, false);
+    debug.assert(cpu_c.code.relocs.len() == 1, "cpu_init emits direct call reloc when runtime.cpu.init exists");
+
+    let no_res_lines = [
+        "type t0 int u size",
+        "fn @0 t.no_res(t0) {",
+        "b0(%0: t0):",
+        "  intrinsic.syscall2 () %0 10 20",
+        "  intrinsic.ccall7 () %0 1 2 3 4 5 6 7",
+        "  intrinsic.atomic_add_u64 () %0 1",
+        "  ret",
+        "}",
+    ];
+    let no_res_ld = open_ir(false, &no_res_lines);
+    let no_res_c = compile_ok(&no_res_ld, 0, false);
+    debug.assert(has_bytes(no_res_c.code.code.as_slice(), &syscall_pat) && has_bytes(no_res_c.code.code.as_slice(), &xor_eax) && no_res_c.code.relocs.len() == 0, "effect-only syscall/ccall/atomic lower without result bindings");
+
+    let c7 = compile_ok(&ld, 7, false);
+    // thread_clone: exit syscall 60 (b8 3c 00 00 00) + syscall (0f 05) + ud2 (0f 0b)
+    let child_exit: [u8; 9] = [0xb8, 60, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b];
+    debug.assert(has_bytes(c7.code.code.as_slice(), &child_exit), "thread_clone ends child with exit(60) + ud2");
+    debug.assert(c7.code.relocs.len() == 8, "thread_clone + 7 address intrinsics emit 8 relocs");
+
+    let c8 = compile_ok(&ld, 8, false);
+    // atomic_load_u64 emits REX.W (0x48) 8B 01 (`mov rax, [rcx]`)
+    let load64_pat: [u8; 3] = [0x48, 0x8b, 0x01];
+    debug.assert(has_bytes(c8.code.code.as_slice(), &load64_pat), "atomic_load_u64 emits 0x48 REX.W prefix");
+
+    let c9 = compile_ok(&ld, 9, false);
+    // When RCX holds %6 live across syscall0, reserve_syscall_gprs spills RCX (`48 89 4d <disp8>`)
+    let spill_rcx_prefix: [u8; 3] = [0x48, 0x89, 0x4d];
+    debug.assert(has_bytes(c9.code.code.as_slice(), &spill_rcx_prefix), "syscall evicts live RCX before syscall");
+
+    let c10 = compile_ok(&ld, 10, false);
+    // Dirty caller-saved %3 in R8 is spilled (`4c 89 45 <disp8>`) before `push rbx; mov rbx, rsp`
+    let spill_r8_prefix: [u8; 3] = [0x4c, 0x89, 0x45];
+    debug.assert(has_bytes(c10.code.code.as_slice(), &spill_r8_prefix), "call_on_stack spills dirty caller-saved register");
+
+    // Verify dirty-YMM release delegation in thread_clone (`vzeroupper`) and call_on_stack (`vclean`)
+    let rel_lines = [
+        "type t0 int u size",
+        "type t1 int s size",
+        "fn @0 runtime.thread.entry(t0) -> t0 known {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 t.tc() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.thread_clone t1 56 1 2 3 4 5 9",
+        "  ret %0",
+        "}",
+        "fn @2 t.cos() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.call_on_stack t0 1 2 3",
+        "  ret %0",
+        "}",
+    ];
+    let rel_ld = open_ir(false, &rel_lines);
+    let cx = roles.ctx(&rel_ld.m, false, features.baseline(rel_ld.m.target));
+    let mut g_tc = cg.Cg.new(&rel_ld.m, &cx, 1);
+    g_tc.rel = true;
+    g_tc.ydirty = true;
+    let tc_ins = rel_ld.m.blk_ins_lo.as_slice()[rel_ld.m.fn_blk_lo.as_slice()[1] as usize];
+    match g_tc.intrinsic(tc_ins) {
+        Result.Ok(_) => { debug.assert(false, "dirty-YMM thread_clone delegates to simd.vzeroupper"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_NOT_BUILT, "delegates to vzeroupper stub"); }
+    }
+    let mut g_cos = cg.Cg.new(&rel_ld.m, &cx, 2);
+    g_cos.rel = true;
+    g_cos.ydirty = true;
+    let cos_ins = rel_ld.m.blk_ins_lo.as_slice()[rel_ld.m.fn_blk_lo.as_slice()[2] as usize];
+    match g_cos.intrinsic(cos_ins) {
+        Result.Ok(_) => { debug.assert(false, "dirty-YMM call_on_stack delegates to simd.vclean"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_NOT_BUILT, "delegates to vclean stub"); }
+    }
+}
+
+test fn cast_and_intrinsic_error_arms() {
+    // 1. Verified texts with unsupported target casts or intrinsics
+    let lines = [
+        "type t0 int s 32",
+        "type t1 float 16",
+        "type t2 bool",
+        "type t3 int u size",
+        "type t4 ptr mut t0",
+        "type t5 ptr const t0",
+        "type t6 int u 8",
+        "type t7 float b16",
+        "type t8 char",
+        "static 0 t5 t.S0",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.f16_rt_target(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = cast t1 %0",
+        "  ret %1",
+        "}",
+        "fn @2 t.bool_to_bool(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = cast t2 %0",
+        "  ret %1",
+        "}",
+        "fn @3 t.set_tb(t3) {",
+        "b0(%0: t3):",
+        "  intrinsic.set_thread_block () %0",
+        "  ret",
+        "}",
+        "fn @4 t.ptx_intr() {",
+        "b0():",
+        "  intrinsic.fence_sc_gpu ()",
+        "  ret",
+        "}",
+        "fn @5 t.no_thread_entry(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.thread_start_addr t3",
+        "  ret %1",
+        "}",
+        "fn @6 t.no_signal() -> t3 {",
+        "b0():",
+        "  %0 = intrinsic.signal_handler_addr t3",
+        "  ret %0",
+        "}",
+        "fn @7 t.no_copy_raw(t4, t5, t3) {",
+        "b0(%0: t4, %1: t5, %2: t3):",
+        "  intrinsic.copy_bytes () %0 %1 %2",
+        "  ret",
+        "}",
+        "fn @8 t.cpu_base() -> t3 {",
+        "b0():",
+        "  %0 = intrinsic.cpu_baseline t3",
+        "  ret %0",
+        "}",
+        "fn @9 t.bf16_to_bool(t7) -> t2 {",
+        "b0(%0: t7):",
+        "  %1 = cast t2 %0",
+        "  ret %1",
+        "}",
+        "fn @10 t.i32_to_bool(t0) -> t2 {",
+        "b0(%0: t0):",
+        "  %1 = cast t2 %0",
+        "  ret %1",
+        "}",
+        "fn @11 t.char_to_bool(t8) -> t2 {",
+        "b0(%0: t8):",
+        "  %1 = cast t2 %0",
+        "  ret %1",
+        "}",
+        "fn @12 t.ptr_to_bool(t5) -> t2 {",
+        "b0(%0: t5):",
+        "  %1 = cast t2 %0",
+        "  ret %1",
+        "}",
+    ];
+    let ld = open_ir(false, &lines);
+    debug.assert(compile_err(&ld, 1, cg.FK_UNSUPPORTED, "needs software rounding"), "runtime f16 target unsupported");
+    debug.assert(compile_err(&ld, 2, cg.FK_UNSUPPORTED, "cast Bool -> Bool"), "bool -> bool cast unsupported");
+    debug.assert(compile_err(&ld, 3, cg.FK_UNSUPPORTED, "set_thread_block on x86-64"), "a64 intrinsic unsupported");
+    debug.assert(compile_err(&ld, 4, cg.FK_UNSUPPORTED, "(PTX intrinsic) on x86-64"), "ptx intrinsic unsupported");
+    debug.assert(compile_err(&ld, 7, cg.FK_MALFORMED, "without `std.slice.copy_raw`"), "missing copy_raw malformed");
+    debug.assert(compile_err(&ld, 8, cg.FK_UNSUPPORTED, "cpu_baseline on x86-64"), "cpu_baseline unsupported");
+    debug.assert(compile_err(&ld, 9, cg.FK_UNSUPPORTED, "cast Float(B16) -> Bool"), "bf16 -> bool format parity");
+    debug.assert(compile_err(&ld, 10, cg.FK_UNSUPPORTED, "cast Int(IntTy { bits: 32, signed: true }) -> Bool"), "i32 -> bool format parity");
+    debug.assert(compile_err(&ld, 11, cg.FK_UNSUPPORTED, "cast Char -> Bool"), "char -> bool format parity");
+    debug.assert(compile_err(&ld, 12, cg.FK_UNSUPPORTED, "cast Ptr -> Bool"), "ptr -> bool format parity");
+    // Missing role symbols require an image-free Ctx (`cg.Ctx.new`), not `roles.ctx` (which assigns dummy ids).
+    let no_sym_cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &no_sym_cx, 5) {
+        Result.Ok(_) => { debug.assert(false, "missing thread_sym fails"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED && has_bytes(e.msg.as_slice(), mem.str_bytes("no `runtime.thread.entry`")), "missing thread entry unsupported"); }
+    }
+    match func.compile(&ld.m, &no_sym_cx, 6) {
+        Result.Ok(_) => { debug.assert(false, "missing signal_sym fails"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED && has_bytes(e.msg.as_slice(), mem.str_bytes("no `runtime.panic.on_signal`")), "missing signal handler unsupported"); }
+    }
+
+    // 2. Direct API malformed / unsupported checks on raw unverified IR
+    let raw_lines = [
+        "decl d0 enum t.BadOpt",
+        "type t0 int s 32",
+        "type t1 fntype t0 -> t0",
+        "type t2 tuple t0 t0",
+        "type t3 adt d0",
+        "type t4 int u size",
+        "shape t3 enum | t0",
+        "fn @0 t.bad(t0, t1, t2) -> t0 {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  ret %0",
+        "}",
+    ];
+    let raw = open_ir(false, &raw_lines);
+    let cx = roles.ctx(&raw.m, false, features.baseline(raw.m.target));
+    let mut g = cg.Cg.new(&raw.m, &cx, 0);
+    let o0 = cg.Opnd.{ kind: model.O_VALUE, id: 0 };
+    let o_fn = cg.Opnd.{ kind: model.O_VALUE, id: 1 };
+    let o_tup = cg.Opnd.{ kind: model.O_VALUE, id: 2 };
+    match g.cast(tk.IR_T_KW_ADD, o0, 0, 0) {
+        Result.Ok(_) => { debug.assert(false, "non-cast op rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "not a cast op"); }
+    }
+    match g.cast(tk.IR_T_KW_CAST, o_fn, 0, 0) {
+        Result.Ok(_) => { debug.assert(false, "fn value cast rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "fn value rejected"); }
+    }
+    match g.cast(tk.IR_T_KW_CAST, o0, 1, 0) {
+        Result.Ok(_) => { debug.assert(false, "cast to fn type rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "fn target rejected"); }
+    }
+    match g.cast(tk.IR_T_KW_CAST, o0, 2, 0) {
+        Result.Ok(_) => { debug.assert(false, "cast to tuple rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "non-scalar target rejected"); }
+    }
+    match g.cast(tk.IR_T_KW_CAST, o_tup, 0, 0) {
+        Result.Ok(_) => { debug.assert(false, "cast of tuple rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "non-scalar operand rejected"); }
+    }
+    match g.cast(tk.IR_T_CAST_DOT_TRY, o0, 3, 0) {
+        Result.Ok(_) => { debug.assert(false, "non-Option cast.try rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "non-Option enum rejected"); }
+    }
+
+    // 3. Unverified intrinsic malformed cases: bad arity, non-const static_addr, OOB static_addr, unknown intrinsic
+    let bad_intr_lines = [
+        "type t0 int u size",
+        "type t1 tuple t0 t0",
+        "fn @0 t.b1(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.syscall0 t0 %0 %0",
+        "  ret %1",
+        "}",
+        "fn @1 t.b2(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.static_addr t0 %0",
+        "  ret %1",
+        "}",
+        "fn @2 t.b3() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.static_addr t0 0",
+        "  ret %0",
+        "}",
+        "fn @3 t.b4() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.cpuid t1 1 0",
+        "  ret %0",
+        "}",
+        "fn @4 t.b5() {",
+        "b0():",
+        "  intrinsic.bogus_name ()",
+        "  ret",
+        "}",
+        "fn @5 t.b6() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.main_addr t0",
+        "  ret %0",
+        "}",
+    ];
+    let bad_i = open_ir(false, &bad_intr_lines);
+    debug.assert(compile_err(&bad_i, 0, cg.FK_MALFORMED, "2 operands"), "wrong arity syscall0");
+    debug.assert(compile_err(&bad_i, 1, cg.FK_UNSUPPORTED, "non-constant index"), "non-constant static_addr");
+    debug.assert(compile_err(&bad_i, 2, cg.FK_MALFORMED, "index out of range"), "OOB static_addr");
+    debug.assert(compile_err(&bad_i, 3, cg.FK_MALFORMED, "4-tuple"), "cpuid non-4-tuple");
+    debug.assert(compile_err(&bad_i, 4, cg.FK_MALFORMED, "unknown intrinsic"), "unknown intrinsic");
+    let bad_no_sym = cg.Ctx.new(&bad_i.m, false, features.baseline(bad_i.m.target));
+    match func.compile(&bad_i.m, &bad_no_sym, 5) {
+        Result.Ok(_) => { debug.assert(false, "missing main_sym fails"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED && has_bytes(e.msg.as_slice(), mem.str_bytes("no `main`")), "main_addr without main"); }
+    }
+}
