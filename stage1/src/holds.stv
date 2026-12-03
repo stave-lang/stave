@@ -48,6 +48,7 @@ import ast;
 import decls;
 import diag;
 import diag_kinds;
+import diag_sigs;
 import consteval;
 import diag_tc;
 import dump;
@@ -1045,6 +1046,7 @@ const A_DSC_IN: u8 = 12;
 const A_DSC_OUT: u8 = 13;
 const A_CUR: u8 = 14;
 const A_CURPOP: u8 = 15;
+const A_LAY_END: u8 = 16;
 
 struct Ens {
     op: vec.Vec<u8>,
@@ -1512,7 +1514,12 @@ pub fn typing_errors(tc: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast) -> v
 // put back as it is.
 pub fn alias_cycles(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, typing: &[u64]) {
     let mut e = new_ens(sg, ds, typing);
-    drive(&mut e, d, sg, ds, md, nm, lx, set, t, cut, tree);
+    drive(&mut e, d, sg, ds, md, nm, lx, set, t, cut, tree, false);
+}
+
+pub fn alias_and_layout(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, typing: &[u64]) {
+    let mut e = new_ens(sg, ds, typing);
+    drive(&mut e, d, sg, ds, md, nm, lx, set, t, cut, tree, true);
 }
 
 // The declaration that took the signatures' alias substitutions past the type budget, counted
@@ -1526,7 +1533,7 @@ pub fn over_at(sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &
     e.recount = true;
     sg.cx.tab.count_reset();
     let mut d = diag.Diags.new();
-    drive(&mut e, &mut d, sg, ds, md, nm, lx, set, t, cut, tree);
+    drive(&mut e, &mut d, sg, ds, md, nm, lx, set, t, cut, tree, false);
     for k in 0..e.sv_d.len() {
         sg.cx.ty.as_mut_slice()[e.sv_d.as_slice()[k] as usize] = e.sv_ty.as_slice()[k];
     }
@@ -1540,7 +1547,7 @@ fn new_ens(sg: &sigs.Sigs, ds: &decls.Decls, typing: &[u64]) -> Ens {
     let mut at = vec.Vec::<u64>.new();
     for r in 0..sg.cx.rep.len() {
         let c = sg.cx.rep.code.as_slice()[r];
-        if c == consteval.EV_RANGE || c == consteval.EV_FLOAT || c == consteval.EV_NO_OP || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX { continue; }
+        if c == consteval.EV_RANGE || c == consteval.EV_FLOAT || c == consteval.EV_NO_OP || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX || c == consteval.EV_DATA_SIZE || c == consteval.EV_NO_LAYOUT { continue; }
         at.push(search.pair(sg.cx.rep.item.as_slice()[r], sg.cx.rep.lo.as_slice()[r]));
     }
     at.extend_from_slice(typing);
@@ -1552,7 +1559,7 @@ fn new_ens(sg: &sigs.Sigs, ds: &decls.Decls, typing: &[u64]) -> Ens {
 }
 
 // Runs the signature walk over every decl in decl order (module docs).
-fn drive(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+fn drive(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, emit_lay: bool) {
     let n = ds.decls();
     let (keys, ids) = layout.members(ds);
     let nopend = col.filled(n, false);
@@ -1604,7 +1611,25 @@ fn drive(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, 
                 if !kinds.real(ty) || sg.cx.tab.holds_param(ty) {
                     e.fail(s);
                 } else {
+                    if emit_lay && !e.recount && !consteval.has_error(&sg.cx.tab, ty) {
+                        let ga = sg.cx.parent.as_slice()[a as usize];
+                        let head = if ga == NONE then NONE else sg.cx.parent.as_slice()[ga as usize];
+                        let call = if head == NONE then NONE else sg.cx.parent.as_slice()[head as usize];
+                        if call != NONE { e.push(A_LAY_END, call, ty, s); }
+                    }
                     lay(e, &sg.cx.tab, &sh, ty, s, 0);
+                }
+            } else if op == A_LAY_END {
+                let over = consteval.type_layout(&mut sg.cx, ds, b, 0).0 != layout.LS_OK;
+                if e.failed.as_slice()[c as usize] || over {
+                    e.fail(c);
+                    let sc0 = [0u32, 0u32, 0u32, 0u32];
+                    e.path.clear();
+                    diag_sigs.display(&mut e.path, sg, ds, nm, &sc0, b);
+                    let (f, st, sz) = diag_tc.node_span(tree, lx, set, t, a);
+                    d.begin(911, "");
+                    d.arg("type", e.path.as_slice());
+                    d.end(f, st, sz);
                 }
             } else if op == A_LAY {
                 lay(e, &sg.cx.tab, &sh, a, b, c);

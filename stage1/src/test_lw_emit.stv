@@ -941,6 +941,7 @@ test fn static_variants_and_repeated_string_refs() {
         debug.assert(m.ref_off.len() == 3, "three static string DataRefs emitted");
         let txt = dump_lir.lir_txt(&m, &p.lo);
         debug.assert(!has_sub(txt.as_slice(), " ?") && has_sub(txt.as_slice(), "main.BIG_TBL\n") && has_sub(txt.as_slice(), "main.S_ENUMS\n"), "assembled LIR includes S_ENUMS and BIG_TBL with no ?");
+        debug.assert(has_sub(txt.as_slice(), " 12 x010000003412000000000000020000000300000007\n"), "S_ENUMS writes exact variant discriminants and payload bytes");
     }
 
     // Also verify repeated `DataRef` duplication in `WI_REP_FIN` (`[&str; 3]` at offsets 0, 16, 32)
@@ -979,6 +980,30 @@ test fn static_variants_and_repeated_string_refs() {
     let mut mdag = model.Module.new();
     mdag.level = model.LEVEL_LOWERED;
     debug.assert(p.lo.static_image(&xd, &mut mdag, d_s1) && p.lo.going() && mdag.st_data_n.as_slice()[0] == 1024, "WI_DAG_FIN emits 1024 64B blocks from 16-level shared DAG");
+
+    // Verify `WI_DAG_FIN` shifts `DataRef` offsets `(off - m_off)` when replaying a shared aggregate containing `&str`
+    let tu64 = p.lo.t_int(false, types.W_64);
+    p.lo.tab.begin();
+    p.lo.tab.push_garg(types.GA_VALUE, 0, 1);
+    let arr1_str = p.lo.tab.intern(types.TK_ARRAY, ref_str, 0);
+    p.lo.tab.begin();
+    p.lo.tab.push(tu64);
+    p.lo.tab.push(arr1_str);
+    p.lo.tab.push(arr1_str);
+    let tup_str_dag = p.lo.tab.intern(types.TK_TUPLE, 0, 0);
+    fill_fin_identity(&mut p.lo);
+    let u64_v = p.sg.cx.consts.push_int(false, 9);
+    let arr1_kids = [sv];
+    let shared_arr1 = p.sg.cx.consts.push_agg(&arr1_kids);
+    let tup_kids = [u64_v, shared_arr1, shared_arr1];
+    let tup_v = p.sg.cx.consts.push_agg(&tup_kids);
+    p.sg.cx.consts.ty.as_mut_slice()[d_s1 as usize] = tup_str_dag;
+    p.sg.cx.consts.val.as_mut_slice()[d_s1 as usize] = tup_v;
+    let xds = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let mut mds = model.Module.new();
+    mds.level = model.LEVEL_LOWERED;
+    debug.assert(p.lo.static_image(&xds, &mut mds, d_s1) && p.lo.going(), "shared &str aggregate DAG static_image succeeds");
+    debug.assert(mds.st_ref_n.as_slice()[0] == 2 && mds.ref_off.as_slice()[0] == 8 && mds.ref_off.as_slice()[1] == 24, "WI_DAG_FIN shifts DataRef from offset 8 to 24");
 }
 
 // ---------- lw_asm ----------
@@ -1139,4 +1164,20 @@ test fn asm_lowers_range_never_strings_intrinsics_and_stops_after_decl_rows() {
     p2.lo.assemble(&x2, &mut m2);
     debug.assert(!p2.lo.end_assembly() && p2.lo.state == lw.S_INTERNAL, "decl_rows error sets S_INTERNAL");
     debug.assert(m2.st_ty.len() == 0 && m2.main == NONE, "assemble stops immediately after decl_rows failure");
+
+    // 3. string_table collects static strings together with job strings before sorting by (xxh32, bytes)
+    let mut p3 = prog("static S_EMPTY: &str = \"\";\nfn main() {}\n");
+    let d_se = find_static(&p3.o, "S_EMPTY");
+    debug.assert(d_se != NONE, "S_EMPTY found");
+    let _ = p3.lo.add_static(d_se);
+    push_raw_str(&mut p3.lo.jobs, "hello");
+    let x3 = lw.In.{ tree: &p3.o.tree, t: &p3.o.toks, mate: p3.o.cut.mate.as_slice(), cut: &p3.o.cut, set: &p3.o.set, file: p3.o.cut.file.as_slice(), fl: &p3.o.fl, md: &p3.o.md, ds: &p3.o.ds, nm: &p3.o.nm, sg: &p3.sg, nty: p3.tc.nty.as_slice(), loc: p3.tc.loc.as_slice(), fx: &p3.tc.fx, st: &p3.st, cp: &p3.cp, mr: &p3.m, kn: &p3.kn, x86: true, target: 0, base: p3.base };
+    let mut m3 = model.Module.new();
+    m3.level = model.LEVEL_LOWERED;
+    p3.lo.begin_assembly();
+    p3.lo.assemble(&x3, &mut m3);
+    debug.assert(p3.lo.end_assembly(), "mixed fn + static string assembly succeeds");
+    let he = xxhash.hash32(mem.str_bytes(""), 0);
+    let hh = xxhash.hash32(mem.str_bytes("hello"), 0);
+    debug.assert(he < hh && m3.strs.rows() == 2 && m3.strs.row(0).eq(mem.str_bytes("")) && m3.strs.row(1).eq(mem.str_bytes("hello")) && m3.ref_to.as_slice()[0] == 0, "static string sorted ahead of job string by xxh32");
 }

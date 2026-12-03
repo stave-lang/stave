@@ -235,7 +235,7 @@ test fn float_literal_checks() {
 }
 
 test fn static_values() {
-    let src = "struct T2 { x: u32 }\nstruct P { a: u8, b: u16 }\nconst C: u32 = 5;\nconst OVER: u8 = 255 + 1;\nstatic S1: u32 = 7;\nstatic S2: u32 = C * 2;\nstatic S3: u32 = S1;\nstatic OV: u8 = 255 + 1;\nstatic OPT: Option<u32> = Option.None;\nstatic SZ: usize = size_of::<T2>();\nstatic AG: P = P.{ a: 1, b: 2 };\nstatic REP: [u32; 3] = [C; 3];\nfn main() -> i32 { return 0; }\n";
+    let src = "struct T2 { x: u32 }\nstruct P { a: u8, b: u16 }\nconst C: u32 = 5;\nconst OVER: u8 = 255 + 1;\nconst A: [u8; 2] = [1, 2];\nstatic S1: u32 = 7;\nstatic S2: u32 = C * 2;\nstatic S3: u32 = S1;\nstatic OV: u8 = 255 + 1;\nstatic BAD: u8 = A[3];\nstatic OPT: Option<u32> = Option.None;\nstatic SZ: usize = size_of::<T2>();\nstatic AG: P = P.{ a: 1, b: 2 };\nstatic REP: [u32; 3] = [C; 3];\nfn main() -> i32 { return 0; }\n";
     let (o, sg) = build(src);
     debug.assert(value_is(&o, &sg, "S1", false, 7) && value_is(&o, &sg, "S2", false, 10), "a static's value, also of a const");
     debug.assert(fails(&o, &sg, "S3"), "a static is no const operand");
@@ -250,8 +250,8 @@ test fn static_values() {
     let rep_v = consteval.const_val_id(&sg.cx, o.item(o.module("main"), "REP"));
     let (rep_el, rep_n) = sg.cx.consts.rep_parts(rep_v);
     debug.assert(rep_v != NONE && sg.cx.consts.kind_of(rep_v) == consteval.VK_REP && rep_n == 3 && sg.cx.consts.scalar_of(rep_el).1 == 5, "a repeat keeps one element");
-    // the const's overflow is reported, the static's is not
-    debug.assert(sg.cx.rep.len() == 1 && sg.cx.rep.code.as_slice()[0] == consteval.EV_RANGE, "a static's evaluation reports nothing");
+    // const and static overflows and out-of-bounds indices are reported
+    debug.assert(sg.cx.rep.len() == 3 && sg.cx.rep.code.as_slice()[0] == consteval.EV_RANGE && sg.cx.rep.code.as_slice()[1] == consteval.EV_RANGE && sg.cx.rep.code.as_slice()[2] == consteval.EV_INDEX, "const and static E0203 reported");
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);

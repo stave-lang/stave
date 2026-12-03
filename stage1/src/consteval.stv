@@ -211,12 +211,29 @@ pub struct Consts {
     pub neg: vec.Vec<bool>,
     pub mag: vec.Vec<u64>,
     pub val: vec.Vec<u32>,
+    pub dfr: vec.Vec<Defer>,
     pub v_kind: vec.Vec<u8>,
     pub v_a: vec.Vec<u32>,
     pub v_b: vec.Vec<u64>,
+    pub v_bytes: vec.Vec<u64>,
     pub v_kids: vec.Vec<u32>,
     pub v_str: vec.Vec<u8>,
     pub last_val: u32,
+}
+
+fn sat_data_add(a: u64, b: u64) -> u64 {
+    let lim = SAT_DATA_BYTES;
+    let x = if a > lim then lim else a;
+    let y = if b > lim then lim else b;
+    return if x + y > lim then lim else x + y;
+}
+
+fn sat_data_mul(a: u64, n: u64) -> u64 {
+    if a == 0 || n == 0 { return 0; }
+    let lim = SAT_DATA_BYTES;
+    if a >= lim || n >= lim { return lim; }
+    let p = a * n;
+    return if p > lim then lim else p;
 }
 
 impl Consts {
@@ -227,61 +244,79 @@ impl Consts {
             neg: col.filled(n, false),
             mag: col.filled(n, 0u64),
             val: col.filled(n, NONE),
+            dfr: col.filled(n, no_defer()),
             v_kind: vec.Vec::<u8>.new(),
             v_a: vec.Vec::<u32>.new(),
             v_b: vec.Vec::<u64>.new(),
+            v_bytes: vec.Vec::<u64>.new(),
             v_kids: vec.Vec::<u32>.new(),
             v_str: vec.Vec::<u8>.new(),
             last_val: NONE,
         };
     }
 
-    pub fn push_raw(&mut self, k: u8, a: u32, b: u64) -> u32 {
+    pub fn push_raw(&mut self, k: u8, a: u32, b: u64, bytes: u64) -> u32 {
         let id = self.v_kind.len() as% u32;
         self.v_kind.push(k);
         self.v_a.push(a);
         self.v_b.push(b);
+        self.v_bytes.push(if bytes > SAT_DATA_BYTES then SAT_DATA_BYTES else bytes);
         return id;
     }
 
     pub fn push_int(&mut self, neg: bool, mag: u64) -> u32 {
-        return self.push_raw(VK_INT, if neg && mag != 0 then 1u32 else 0u32, mag);
+        return self.push_raw(VK_INT, if neg && mag != 0 then 1u32 else 0u32, mag, 1);
     }
 
     pub fn push_float(&mut self, fmt: u32, bits: u64) -> u32 {
-        return self.push_raw(VK_FLOAT, fmt, bits);
+        let sz: u64 = if fmt == 1 then 4 else if fmt == 2 then 8 else 2;
+        return self.push_raw(VK_FLOAT, fmt, bits, sz);
     }
 
     pub fn push_bool(&mut self, v: bool) -> u32 {
         let b: u32 = if v then 1u32 else 0u32;
-        return self.push_raw(VK_BOOL, b, b as u64);
+        return self.push_raw(VK_BOOL, b, b as u64, 1);
     }
 
     pub fn push_char(&mut self, cp: u32) -> u32 {
-        return self.push_raw(VK_CHAR, cp, cp as u64);
+        return self.push_raw(VK_CHAR, cp, cp as u64, 4);
     }
 
     pub fn push_str(&mut self, bytes: &[u8]) -> u32 {
         let lo = self.v_str.len() as% u32;
         self.v_str.extend_from_slice(bytes);
-        return self.push_raw(VK_STR, lo, bytes.len() as u64);
+        return self.push_raw(VK_STR, lo, bytes.len() as u64, 16);
     }
 
     pub fn push_agg(&mut self, kids: &[u32]) -> u32 {
+        let mut sum: u64 = 0;
+        for i in 0..kids.len() {
+            sum = sat_data_add(sum, self.byte_size(kids[i]));
+        }
         let lo = self.v_kids.len() as% u32;
         self.v_kids.extend_from_slice(kids);
-        return self.push_raw(VK_AGG, lo, kids.len() as u64);
+        return self.push_raw(VK_AGG, lo, kids.len() as u64, sum);
     }
 
     pub fn push_rep(&mut self, elem: u32, len: u64) -> u32 {
-        return self.push_raw(VK_REP, elem, len);
+        let sz = sat_data_mul(self.byte_size(elem), len);
+        return self.push_raw(VK_REP, elem, len, sz);
     }
 
     pub fn push_variant(&mut self, idx: u32, kids: &[u32]) -> u32 {
+        let mut sum: u64 = 4;
+        for i in 0..kids.len() {
+            sum = sat_data_add(sum, self.byte_size(kids[i]));
+        }
         let lo = self.v_kids.len() as% u32;
         self.v_kids.extend_from_slice(kids);
         let packed = ((lo as u64) << 32) | (kids.len() as u64);
-        return self.push_raw(VK_VARIANT, idx, packed);
+        return self.push_raw(VK_VARIANT, idx, packed, sum);
+    }
+
+    pub fn byte_size(&self, v: u32) -> u64 {
+        if v == NONE || (v as usize) >= self.v_bytes.len() { return 0; }
+        return self.v_bytes.as_slice()[v as usize];
     }
 
     pub fn kind_of(&self, v: u32) -> u8 {
@@ -335,6 +370,7 @@ impl Consts {
             self.v_kind.truncate(vk0);
             self.v_a.truncate(vk0);
             self.v_b.truncate(vk0);
+            self.v_bytes.truncate(vk0);
         }
         if self.v_kids.len() > kids0 { self.v_kids.truncate(kids0); }
         if self.v_str.len() > str0 { self.v_str.truncate(str0); }
@@ -407,6 +443,7 @@ impl Consts {
         let mut nk = vec.Vec::<u8>.with_capacity(order.len());
         let mut na = vec.Vec::<u32>.with_capacity(order.len());
         let mut nb = vec.Vec::<u64>.with_capacity(order.len());
+        let mut nbytes = vec.Vec::<u64>.with_capacity(order.len());
         let mut nkids = vec.Vec::<u32>.new();
         let mut nstr = vec.Vec::<u8>.new();
         for idx in 0..order.len() {
@@ -415,6 +452,7 @@ impl Consts {
             let oa = self.v_a.as_slice()[old];
             let ob = self.v_b.as_slice()[old];
             nk.push(k);
+            nbytes.push(self.v_bytes.as_slice()[old]);
             if k == VK_STR {
                 let nlo = (str0 + nstr.len()) as% u32;
                 let slen = ob as usize;
@@ -450,6 +488,7 @@ impl Consts {
         self.v_kind.extend_from_slice(nk.as_slice());
         self.v_a.extend_from_slice(na.as_slice());
         self.v_b.extend_from_slice(nb.as_slice());
+        self.v_bytes.extend_from_slice(nbytes.as_slice());
         self.v_kids.extend_from_slice(nkids.as_slice());
         self.v_str.extend_from_slice(nstr.as_slice());
         return remap.as_slice()[root as usize - vk0];
@@ -463,11 +502,12 @@ pub struct Reports {
     pub hi: vec.Vec<u32>,
     pub ty: vec.Vec<u32>,
     pub x: vec.Vec<u32>,
+    pub y: vec.Vec<u32>,
 }
 
 impl Reports {
     pub fn new() -> Reports {
-        return Reports.{ code: vec.Vec::<u8>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), x: vec.Vec::<u32>.new() };
+        return Reports.{ code: vec.Vec::<u8>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), x: vec.Vec::<u32>.new(), y: vec.Vec::<u32>.new() };
     }
 
     pub fn len(&self) -> usize {
@@ -475,16 +515,21 @@ impl Reports {
     }
 
     pub fn add(&mut self, code: u8, it: u32, lo: u32, hi: u32, ty: u32, x: u32) {
+        self.add_wide(code, it, lo, hi, ty, x, 0);
+    }
+
+    pub fn add_wide(&mut self, code: u8, it: u32, lo: u32, hi: u32, ty: u32, x: u32, y: u32) {
         self.code.push(code);
         self.item.push(it);
         self.lo.push(lo);
         self.hi.push(hi);
         self.ty.push(ty);
         self.x.push(x);
+        self.y.push(y);
     }
 
     pub fn copy_row(&mut self, src: &Reports, k: usize) {
-        self.add(src.code.as_slice()[k], src.item.as_slice()[k], src.lo.as_slice()[k], src.hi.as_slice()[k], src.ty.as_slice()[k], src.x.as_slice()[k]);
+        self.add_wide(src.code.as_slice()[k], src.item.as_slice()[k], src.lo.as_slice()[k], src.hi.as_slice()[k], src.ty.as_slice()[k], src.x.as_slice()[k], src.y.as_slice()[k]);
     }
 
     pub fn truncate(&mut self, n: usize) {
@@ -494,6 +539,7 @@ impl Reports {
         self.hi.truncate(n);
         self.ty.truncate(n);
         self.x.truncate(n);
+        self.y.truncate(n);
     }
 }
 
@@ -509,6 +555,9 @@ pub const EV_NOT_TYPE: u8 = 9;
 pub const EV_FLOAT: u8 = 10;
 pub const EV_NO_OP: u8 = 11;
 pub const EV_MALFORMED: u8 = 12;
+pub const EV_DATA_SIZE: u8 = 13;
+pub const EV_NO_LAYOUT: u8 = 14;
+pub const EV_SHIFT: u8 = 15;
 
 pub fn from_lowering(c: u8) -> bool {
     return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED;
@@ -523,15 +572,17 @@ pub struct Defer {
     pub hi: u32,
     pub ty: u32,
     pub x: u32,
+    pub y: u32,
 }
 
 impl Copy for Defer {}
 
 pub fn no_defer() -> Defer {
-    return Defer.{ code: 0, it: NONE, lo: NONE, hi: NONE, ty: NONE, x: NONE };
+    return Defer.{ code: 0, it: NONE, lo: NONE, hi: NONE, ty: NONE, x: NONE, y: 0 };
 }
 
 pub const MAX_DATA_BYTES: u64 = 1u64 << 26;
+pub const SAT_DATA_BYTES: u64 = MAX_DATA_BYTES + 1;
 const MAX_DEPTH: usize = 2000;
 
 const A_OK: u8 = 0;
@@ -612,6 +663,7 @@ pub struct Cx {
     pub rep: Reports,
     pub dfr: Defer,
     pub typing_only: bool,
+    pub sigs_done: bool,
     pub stop: u32,
     // Struct declaration fields (`fields_of`).
     pub sf_lo: vec.Vec<u32>,
@@ -1162,6 +1214,7 @@ struct Ev {
     // Pending child typing sub-tasks of `Postfix` frames (`sub_want` NONE: `force`).
     sub_node: vec.Vec<u32>,
     sub_want: vec.Vec<u32>,
+    sub_size_ty: vec.Vec<u32>,
     // Bound const-ctor parameters (`Param` node in `it` -> `(ty, ValId)`).
     p_node: vec.Vec<u32>,
     p_ty: vec.Vec<u32>,
@@ -1266,6 +1319,7 @@ fn new_ev(it: u32, base: usize, lo: usize, g: usize, a: u32, depth0: usize) -> E
         s_flds: vec.Vec::<u32>.new(),
         sub_node: vec.Vec::<u32>.new(),
         sub_want: vec.Vec::<u32>.new(),
+        sub_size_ty: vec.Vec::<u32>.new(),
         p_node: vec.Vec::<u32>.new(),
         p_ty: vec.Vec::<u32>.new(),
         p_val: vec.Vec::<u32>.new(),
@@ -1310,6 +1364,7 @@ fn reset_ev(ev: &mut Ev, rep0: usize, dfr0: Defer) {
     ev.s_flds.clear();
     ev.sub_node.clear();
     ev.sub_want.clear();
+    ev.sub_size_ty.clear();
     ev.ctor_row = 0;
     ev.ctor_step = 0;
     ev.ctor_cur = NONE;
@@ -1359,7 +1414,7 @@ impl Ev {
     fn defer(&mut self, cx: &mut Cx, tree: &ast.Ast, code: u8, n: usize, ty: u32, x: u32) {
         if cx.dfr.code == 0 {
             let a = tree.tok.as_slice()[n];
-            cx.dfr = Defer.{ code: code, it: self.it, lo: a, hi: tree.tok_end.as_slice()[n] - 1, ty: ty, x: x };
+            cx.dfr = Defer.{ code: code, it: self.it, lo: a, hi: tree.tok_end.as_slice()[n] - 1, ty: ty, x: x, y: 0 };
         }
         self.fail(CV_FAIL);
     }
@@ -1591,7 +1646,7 @@ fn lay_record(ss: &[u64], als: &[u64], start: u64) -> (bool, u64, u64) {
 }
 
 // Concrete byte size and alignment of type `t` (`layout.LS_*`), memoized on `Cx`.
-rec fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u64, u64) {
+pub rec fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u64, u64) {
     if t == NONE || t == types.ERR || depth >= layout.MAX_DEPTH { return (layout.LS_UNK, 0, 0); }
     while cx.lay_st.len() <= t as usize {
         cx.lay_st.push(layout.LS_UNK);
@@ -1766,11 +1821,20 @@ rec fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
     return res;
 }
 
-fn check_size(cx: &mut Cx, ds: &decls.Decls, ev: &mut Ev, t: u32) -> bool {
+fn check_size(cx: &mut Cx, tree: &ast.Ast, ds: &decls.Decls, ev: &mut Ev, n: usize, t: u32) -> bool {
     if cx.typing_only || has_params_or_err(&cx.tab, t) { return true; }
     let (st, sz, _) = type_layout(cx, ds, t, 0);
     if st == layout.LS_OK && sz <= MAX_DATA_BYTES { return true; }
-    ev.fail(if st == layout.LS_PEND then CV_LAYOUT else CV_FAIL);
+    if st == layout.LS_PEND {
+        ev.fail(CV_LAYOUT);
+        return false;
+    }
+    let bytes = if st == layout.LS_OK then sz else 0xffff_ffff_ffff_ffffu64;
+    if cx.dfr.code == 0 && cx.rep.len() == ev.rep0 {
+        let a = tree.tok.as_slice()[n];
+        cx.dfr = Defer.{ code: EV_DATA_SIZE, it: ev.it, lo: a, hi: tree.tok_end.as_slice()[n] - 1, ty: t, x: (bytes >> 32) as% u32, y: bytes as% u32 };
+    }
+    ev.fail(CV_FAIL);
     return false;
 }
 
@@ -1896,23 +1960,30 @@ fn ce_lower(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
     let mut vals = vec.Vec::<u32>.new();
     let mut gas = vec.Vec::<u32>.new();
     if is_garg {
-        let glo = cx.gens.lo.as_slice()[adt_d as usize] as usize;
-        let ghi = cx.gens.lo.as_slice()[adt_d as usize + 1] as usize;
-        let n = if g0 == NONE as usize then 0usize else tree.kids.row(g0).len();
-        if n != ghi - glo {
-            cx.dfr = save_dfr;
-            cx.stop = save_stop;
-            cx.sc = save_sc;
-            return types.ERR;
-        }
-        for j in 0..n {
-            let a = base + tree.kids.row(g0)[n - 1 - j] as usize;
-            let gp = glo + n - 1 - j;
-            let c = cx.gens.is_const.as_slice()[gp];
+        if adt_d == NONE {
             op.push(CT_GARG);
-            row.push(a as% u32);
-            fx.push(if c then cx.gens.cty.as_slice()[gp] else NONE);
-            fy.push(if c then 1u32 else 0u32);
+            row.push(g0 as% u32);
+            fx.push(NONE);
+            fy.push(0);
+        } else {
+            let glo = cx.gens.lo.as_slice()[adt_d as usize] as usize;
+            let ghi = cx.gens.lo.as_slice()[adt_d as usize + 1] as usize;
+            let n = if g0 == NONE as usize then 0usize else tree.kids.row(g0).len();
+            if n != ghi - glo {
+                cx.dfr = save_dfr;
+                cx.stop = save_stop;
+                cx.sc = save_sc;
+                return types.ERR;
+            }
+            for j in 0..n {
+                let a = base + tree.kids.row(g0)[n - 1 - j] as usize;
+                let gp = glo + n - 1 - j;
+                let c = cx.gens.is_const.as_slice()[gp];
+                op.push(CT_GARG);
+                row.push(a as% u32);
+                fx.push(if c then cx.gens.cty.as_slice()[gp] else NONE);
+                fy.push(if c then 1u32 else 0u32);
+            }
         }
     } else {
         op.push(CT_TY);
@@ -2751,6 +2822,7 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
         let arg_row = ev.base + args[k] as usize;
         ev.sub_node.push(arg_row as% u32);
         ev.sub_want.push(ft);
+        ev.sub_size_ty.push(NONE);
         ev.s_kids.push((arg_row - ev.lo) as% u32);
         ev.s_flds.push(0);
     }
@@ -2825,6 +2897,7 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
         seen.as_mut_slice()[fi as usize] = true;
         ev.sub_node.push(e as% u32);
         ev.sub_want.push(ft);
+        ev.sub_size_ty.push(NONE);
         ev.s_kids.push((e - ev.lo) as% u32);
         ev.s_flds.push(fi);
     }
@@ -2875,6 +2948,7 @@ fn plan_ctor(cx: &mut Cx, ev: &mut Ev, m: u32, args: &[u32], want: u32) -> u32 {
         let arg_row = ev.base + args[k] as usize;
         ev.sub_node.push(arg_row as% u32);
         ev.sub_want.push(pw);
+        ev.sub_size_ty.push(NONE);
         ev.s_kids.push((arg_row - ev.lo) as% u32);
         ev.s_flds.push(0);
     }
@@ -3021,15 +3095,29 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
                 let d = cx.uses.target.as_slice()[path_u as usize];
                 path_u = NONE;
                 if ds.kind.as_slice()[d as usize] == decls.DK_VARIANT {
+                    let s0 = ev.sub_node.len();
                     let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, targs, true);
-                    if vt == NONE || !check_size(cx, ds, ev, vt) { return (NONE, 0, 0); }
+                    if vt == NONE { return (NONE, 0, 0); }
+                    if ev.sub_node.len() > s0 {
+                        let last_s = ev.sub_node.len() - 1;
+                        ev.sub_size_ty.as_mut_slice()[last_s] = vt;
+                    } else if !check_size(cx, tree, ds, ev, g, vt) {
+                        return (NONE, 0, 0);
+                    }
                     cur = vt;
                     p = close + 1;
                     continue;
                 }
                 if cx.is_const_ctor(d) {
+                    let s0 = ev.sub_node.len();
                     let ct = plan_ctor(cx, ev, d, args.as_slice(), want);
-                    if ct == NONE || !check_size(cx, ds, ev, ct) { return (NONE, 0, 0); }
+                    if ct == NONE { return (NONE, 0, 0); }
+                    if ev.sub_node.len() > s0 {
+                        let last_s = ev.sub_node.len() - 1;
+                        ev.sub_size_ty.as_mut_slice()[last_s] = ct;
+                    } else if !check_size(cx, tree, ds, ev, g, ct) {
+                        return (NONE, 0, 0);
+                    }
                     cur = ct;
                     p = close + 1;
                     continue;
@@ -3052,8 +3140,15 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             }
             let d = cx.uses.target.as_slice()[path_u as usize];
             path_u = NONE;
+            let s0 = ev.sub_node.len();
             let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, want, targs);
-            if st == NONE || !check_size(cx, ds, ev, st) { return (NONE, 0, 0); }
+            if st == NONE { return (NONE, 0, 0); }
+            if ev.sub_node.len() > s0 {
+                let last_s = ev.sub_node.len() - 1;
+                ev.sub_size_ty.as_mut_slice()[last_s] = st;
+            } else if !check_size(cx, tree, ds, ev, g, st) {
+                return (NONE, 0, 0);
+            }
             cur = st;
             p = close + 1;
             continue;
@@ -3085,6 +3180,7 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             let us = cx.tab.usize_t();
             ev.sub_node.push(ie as% u32);
             ev.sub_want.push(us);
+            ev.sub_size_ty.push(NONE);
             ev.push_step(SK_INDEX, (ie - ev.lo) as% u32, cur, 0);
             cur = cx.tab.a_of(cur);
             p = close + 1;
@@ -3096,7 +3192,6 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     if cur == NONE {
         cur = plan_head_path(cx, tree, t, nm, set, cut, ds, ce, ev, path_u, want, targs);
         if cur == NONE { return (NONE, 0, 0); }
-        if !check_size(cx, ds, ev, cur) { return (NONE, 0, 0); }
     }
     let step_cnt = ev.s_kind.len() - step_lo;
     ev.form.as_mut_slice()[g - ev.lo] = F_STEPS;
@@ -3380,7 +3475,7 @@ fn ctor_body(tree: &ast.Ast, t: &lex.Tokens, ds: &decls.Decls, m: u32, pn: usize
 fn note(cx: &mut Cx, tree: &ast.Ast, it: u32, code: u8, n: usize, ty: u32, x: u32) {
     if cx.dfr.code != 0 { return; }
     let a = tree.tok.as_slice()[n];
-    cx.dfr = Defer.{ code: code, it: it, lo: a, hi: tree.tok_end.as_slice()[n] - 1, ty: ty, x: x };
+    cx.dfr = Defer.{ code: code, it: it, lo: a, hi: tree.tok_end.as_slice()[n] - 1, ty: ty, x: x, y: 0 };
 }
 
 fn lone_literal(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, g: usize, want: u32) -> (u8, u32, bool, u64) {
@@ -3520,6 +3615,36 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                         }
                         let r = cx.lay.find(cur as% u32);
                         if r == NONE {
+                            if cx.sigs_done {
+                                let arg = base + tree.kids.row(ga as usize)[0] as usize;
+                                let sc = cx.sc;
+                                let mut out_g = vec.Vec::<u32>.new();
+                                let _ = ce_lower(cx, tree, t, nm, set, cut, ds, ce, it, sc, arg, true, NONE, &mut out_g);
+                                if ce.pend {
+                                    ev.fail(CV_CE_EXPR);
+                                    continue;
+                                }
+                                let q_ty = if out_g.len() >= 3 && out_g.as_slice()[0] == types.GA_TYPE then out_g.as_slice()[1] else types.ERR;
+                                if is_err(&cx.tab, q_ty) || cx.tab.holds_param(q_ty) {
+                                    ev.fail(CV_FAIL);
+                                    continue;
+                                }
+                                let (lst, lsz, lal) = type_layout(cx, ds, q_ty, 0);
+                                if lst != layout.LS_OK {
+                                    cx.rep.add(EV_NO_LAYOUT, it, tree.tok.as_slice()[cur], tree.tok_end.as_slice()[cur] - 1, q_ty, NONE);
+                                    ev.fail(CV_FAIL);
+                                    continue;
+                                }
+                                let is_size = nm.tab.text(name_of(nm, ha) as usize).eq(std_bytes("size_of"));
+                                let sz_val = if is_size then lsz else lal;
+                                let x = cur - ev.lo;
+                                ev.lit.as_mut_slice()[x] = L_KNOWN;
+                                ev.vid.as_mut_slice()[x] = cx.consts.push_int(false, sz_val);
+                                ret = cx.tab.usize_t() as u64;
+                                ev.nty.as_mut_slice()[x] = ret;
+                                entering = false;
+                                continue;
+                            }
                             cx.lay.add(cur as% u32, it, cx.sc);
                             ev.fail(CV_LAYOUT);
                             continue;
@@ -3635,7 +3760,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                             ev.defer(cx, tree, EV_INFER, cur, NONE, NONE);
                             continue;
                         }
-                        if !check_size(cx, ds, ev, hint) { continue; }
+                        if !check_size(cx, tree, ds, ev, cur, hint) { continue; }
                         let x = cur - ev.lo;
                         ev.lit.as_mut_slice()[x] = L_KNOWN;
                         if !cx.typing_only {
@@ -3726,6 +3851,8 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
             } else if ev.force(cx, tree, ret) == NONE {
                 return NO_TY;
             }
+            let sty = ev.sub_size_ty.as_slice()[idx as usize];
+            if sty != NONE && !check_size(cx, tree, ds, ev, fnode, sty) { return NO_TY; }
             if idx + 1 < shi {
                 fr.k.as_mut_slice()[f] = (kk + 1) as% u32;
                 cur = ev.sub_node.as_slice()[idx as usize + 1] as usize;
@@ -3760,7 +3887,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     cx.tab.push(r as% u32);
                 }
                 let tt = cx.tab.intern(types.TK_TUPLE, 0, 0);
-                if !check_size(cx, ds, ev, tt) { return NO_TY; }
+                if !check_size(cx, tree, ds, ev, fnode, tt) { return NO_TY; }
                 ret = tt as u64;
                 ev.nty.as_mut_slice()[fnode - ev.lo] = ret;
                 ev.form.as_mut_slice()[fnode - ev.lo] = F_TUPLE;
@@ -3846,26 +3973,49 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                 if !settle(cx, tree, t, set, cut, ev, clo, c, (mark & 0xffff_ffff) as usize) { return NO_TY; }
                 let mut len: u64 = 0;
                 if !cx.typing_only {
-                    let ow = ev.own.as_slice()[c - ev.lo];
-                    let r = value(cx, tree, t, set, cut, ds, ev, clo, c, ow);
-                    if r != CV_OK {
-                        ev.fail(r);
-                        return NO_TY;
+                    let mut cached = false;
+                    for k in 0..ce.it.len() {
+                        if ce.it.as_slice()[k] == ev.it && ce.row.as_slice()[k] == c as% u32 {
+                            cached = true;
+                            if ce.gk.as_slice()[k] != types.GA_VALUE {
+                                ev.fail(CV_FAIL);
+                                return NO_TY;
+                            }
+                            len = ((ce.gx.as_slice()[k] as u64) << 32) | (ce.gy.as_slice()[k] as u64);
+                            break;
+                        }
+                    }
+                    if !cached {
+                        let ow = ev.own.as_slice()[c - ev.lo];
+                        let r = value(cx, tree, t, set, cut, ds, ev, clo, c, ow);
+                        if r == CV_CTOR {
+                            ce.pend = true;
+                            ce.req_it = ev.it;
+                            ce.req_row = c as% u32;
+                            ce.req_ty = us;
+                            ce.req_sc = cx.sc;
+                            ev.fail(CV_CE_EXPR);
+                            return NO_TY;
+                        }
+                        if r != CV_OK {
+                            ev.fail(r);
+                            return NO_TY;
+                        }
+                        let (neg, mag) = cx.consts.scalar_of(ev.vid.as_slice()[c - ev.lo]);
+                        if neg {
+                            ev.fail(CV_FAIL);
+                            return NO_TY;
+                        }
+                        len = mag;
                     }
                     for x in clo..c + 1 {
-                        ev.done.as_mut_slice()[x - ev.lo] = true;
+                        ev.own.as_mut_slice()[x - ev.lo] = fnode as% u32;
                     }
-                    let (neg, mag) = cx.consts.scalar_of(ev.vid.as_slice()[c - ev.lo]);
-                    if neg {
-                        ev.fail(CV_FAIL);
-                        return NO_TY;
-                    }
-                    len = mag;
                 }
                 cx.tab.begin();
                 cx.tab.push_garg(types.GA_VALUE, (len >> 32) as% u32, len as% u32);
                 let at = cx.tab.intern(types.TK_ARRAY, elem, 0);
-                if !check_size(cx, ds, ev, at) { return NO_TY; }
+                if !check_size(cx, tree, ds, ev, fnode, at) { return NO_TY; }
                 ret = at as u64;
                 ev.nty.as_mut_slice()[fnode - ev.lo] = ret;
             } else {
@@ -3899,7 +4049,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     cx.tab.begin();
                     cx.tab.push_garg(types.GA_VALUE, (len >> 32) as% u32, len as% u32);
                     let at = cx.tab.intern(types.TK_ARRAY, elem, 0);
-                    if !check_size(cx, ds, ev, at) { return NO_TY; }
+                    if !check_size(cx, tree, ds, ev, fnode, at) { return NO_TY; }
                     ret = at as u64;
                     ev.nty.as_mut_slice()[fnode - ev.lo] = ret;
                 }
@@ -3924,7 +4074,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     return NO_TY;
                 }
                 if !castable(&cx.tab, op, src, to) {
-                    if cx.dfr.code == 0 { cx.dfr = Defer.{ code: EV_LOSSY, it: ev.it, lo: optok, hi: tree.tok_end.as_slice()[c] - 1, ty: src, x: to }; }
+                    if cx.dfr.code == 0 { cx.dfr = Defer.{ code: EV_LOSSY, it: ev.it, lo: optok, hi: tree.tok_end.as_slice()[c] - 1, ty: src, x: to, y: 0 }; }
                     ev.fail(CV_FAIL);
                     return NO_TY;
                 }
@@ -4094,7 +4244,7 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
         if bad != NONE {
             // stage0's E0206 at the operator (a user type's operator is a call, E0904; the error
             // type's was reported where it was made)
-            if cx.dfr.code == 0 && !is_err(&cx.tab, bt) && cx.tab.tag_of(bt) != types.TK_ADT { cx.dfr = Defer.{ code: EV_NO_OP, it: ev.it, lo: bad, hi: bad, ty: bt, x: NONE }; }
+            if cx.dfr.code == 0 && !is_err(&cx.tab, bt) && cx.tab.tag_of(bt) != types.TK_ADT { cx.dfr = Defer.{ code: EV_NO_OP, it: ev.it, lo: bad, hi: bad, ty: bt, x: NONE, y: 0 }; }
             ev.fail(CV_FAIL);
             return false;
         }
@@ -4111,226 +4261,240 @@ rec fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet
         if row < skip { continue; }
         let x = row - ev.lo;
         let ty = ev.nty.as_slice()[x];
-        if ty == NO_TY || ev.done.as_slice()[x] || ev.own.as_slice()[x] != owner { continue; }
-        let l = ev.lit.as_slice()[x];
-        let k = kind(tree, row);
-        let ks = tree.kids.row(row);
-        let tt = ty as% u32;
-        let fm = ev.form.as_slice()[x];
-        if l == L_INT {
-            ev.vid.as_mut_slice()[x] = cx.consts.push_int(ev.lneg.as_slice()[x], ev.lmag.as_slice()[x]);
-        } else if l == L_FLOAT {
-            let ff = cx.tab.a_of(tt);
-            let (read, b) = float_lit_bits(tok_text(t, set, cut, ev.it, ev.lmag.as_slice()[x] as% u32, true), ff);
-            if !read { return CV_FAIL; }
-            let bits = if ev.lneg.as_slice()[x] then b ^ sign_bit(ff) else b;
-            ev.vid.as_mut_slice()[x] = cx.consts.push_float(ff, bits);
-        } else if l == L_BAD {
-            return CV_FAIL;
-        } else if l == L_KNOWN {} else if k == K_PRIMARY && tk(t, tree.tok.as_slice()[row]) == terminals.T_L_BRACKET {
-            let rep = ks.len() == 2 && tk(t, tree.tok_end.as_slice()[base + ks[0] as usize]) == terminals.T_SEMI;
-            if rep {
-                let c0 = base + ks[0] as usize - ev.lo;
-                let elem_v = ev.vid.as_slice()[c0];
-                let len = arr_len(&cx.tab, tt);
-                ev.vid.as_mut_slice()[x] = cx.consts.push_rep(elem_v, len);
-            } else {
+        if ty == NO_TY || ev.own.as_slice()[x] != owner { continue; }
+        if !ev.done.as_slice()[x] {
+            let l = ev.lit.as_slice()[x];
+            let k = kind(tree, row);
+            let ks = tree.kids.row(row);
+            let tt = ty as% u32;
+            let fm = ev.form.as_slice()[x];
+            if l == L_INT {
+                ev.vid.as_mut_slice()[x] = cx.consts.push_int(ev.lneg.as_slice()[x], ev.lmag.as_slice()[x]);
+            } else if l == L_FLOAT {
+                let ff = cx.tab.a_of(tt);
+                let (read, b) = float_lit_bits(tok_text(t, set, cut, ev.it, ev.lmag.as_slice()[x] as% u32, true), ff);
+                if !read { return CV_FAIL; }
+                let bits = if ev.lneg.as_slice()[x] then b ^ sign_bit(ff) else b;
+                ev.vid.as_mut_slice()[x] = cx.consts.push_float(ff, bits);
+            } else if l == L_BAD {
+                return CV_FAIL;
+            } else if l == L_KNOWN {} else if k == K_PRIMARY && tk(t, tree.tok.as_slice()[row]) == terminals.T_L_BRACKET {
+                let rep = ks.len() == 2 && tk(t, tree.tok_end.as_slice()[base + ks[0] as usize]) == terminals.T_SEMI;
+                if rep {
+                    let c0 = base + ks[0] as usize - ev.lo;
+                    let elem_v = ev.vid.as_slice()[c0];
+                    let len = arr_len(&cx.tab, tt);
+                    ev.vid.as_mut_slice()[x] = cx.consts.push_rep(elem_v, len);
+                } else {
+                    let mut kids = vec.Vec::<u32>.with_capacity(ks.len());
+                    for j in 0..ks.len() {
+                        kids.push(ev.vid.as_slice()[base + ks[j] as usize - ev.lo]);
+                    }
+                    ev.vid.as_mut_slice()[x] = cx.consts.push_agg(kids.as_slice());
+                }
+            } else if fm == F_TUPLE {
                 let mut kids = vec.Vec::<u32>.with_capacity(ks.len());
                 for j in 0..ks.len() {
                     kids.push(ev.vid.as_slice()[base + ks[j] as usize - ev.lo]);
                 }
                 ev.vid.as_mut_slice()[x] = cx.consts.push_agg(kids.as_slice());
-            }
-        } else if fm == F_TUPLE {
-            let mut kids = vec.Vec::<u32>.with_capacity(ks.len());
-            for j in 0..ks.len() {
-                kids.push(ev.vid.as_slice()[base + ks[j] as usize - ev.lo]);
-            }
-            ev.vid.as_mut_slice()[x] = cx.consts.push_agg(kids.as_slice());
-        } else if fm == F_STEPS {
-            let a = ev.aux.as_slice()[x];
-            let st_lo = (a >> 32) as usize;
-            let st_cnt = (a & 0xffff_ffff) as usize;
-            let mut s0 = st_lo;
-            let mut cur_v = NONE;
-            if ev.ctor_cur != NONE && ev.ctor_row == row {
-                cur_v = ev.ctor_cur;
-                s0 = ev.ctor_step + 1;
-                ev.ctor_cur = NONE;
-            }
-            for s in s0..st_lo + st_cnt {
-                let sk = ev.s_kind.as_slice()[s];
-                let sa = ev.s_a.as_slice()[s];
-                let sb = ev.s_b.as_slice()[s];
-                let sc = ev.s_c.as_slice()[s];
-                if sk == SK_KNOWN {
-                    cur_v = sa;
-                } else if sk == SK_NODE {
-                    cur_v = ev.vid.as_slice()[sa as usize];
-                } else if sk == SK_PART {
-                    if cx.consts.kind_of(cur_v) != VK_AGG { return CV_FAIL; }
-                    let kids = cx.consts.agg_kids(cur_v);
-                    if (sa as usize) >= kids.len() { return CV_FAIL; }
-                    cur_v = kids[sa as usize];
-                } else if sk == SK_INDEX {
-                    let ie = sa as usize + ev.lo;
-                    let r = value(cx, tree, t, set, cut, ds, ev, ie - tree.size.as_slice()[ie] as usize, ie, row as% u32);
-                    if r != CV_OK { return r; }
-                    let (ineg, imag) = cx.consts.scalar_of(ev.vid.as_slice()[sa as usize]);
-                    let vk = cx.consts.kind_of(cur_v);
-                    if vk == VK_AGG {
+            } else if fm == F_STEPS {
+                let a = ev.aux.as_slice()[x];
+                let st_lo = (a >> 32) as usize;
+                let st_cnt = (a & 0xffff_ffff) as usize;
+                let mut s0 = st_lo;
+                let mut cur_v = NONE;
+                if ev.ctor_cur != NONE && ev.ctor_row == row {
+                    cur_v = ev.ctor_cur;
+                    ev.s_kind.as_mut_slice()[ev.ctor_step] = SK_KNOWN;
+                    ev.s_a.as_mut_slice()[ev.ctor_step] = cur_v;
+                    s0 = ev.ctor_step + 1;
+                    ev.ctor_cur = NONE;
+                }
+                for s in s0..st_lo + st_cnt {
+                    let sk = ev.s_kind.as_slice()[s];
+                    let sa = ev.s_a.as_slice()[s];
+                    let sb = ev.s_b.as_slice()[s];
+                    let sc = ev.s_c.as_slice()[s];
+                    if sk == SK_KNOWN {
+                        cur_v = sa;
+                    } else if sk == SK_NODE {
+                        cur_v = ev.vid.as_slice()[sa as usize];
+                    } else if sk == SK_PART {
+                        if cx.consts.kind_of(cur_v) != VK_AGG { return CV_FAIL; }
                         let kids = cx.consts.agg_kids(cur_v);
-                        let n = kids.len() as u64;
-                        if ineg || imag >= n {
-                            cx.rep.add(EV_INDEX, ev.it, tree.tok.as_slice()[ie], tree.tok_end.as_slice()[ie] - 1, sb, n as% u32);
+                        if (sa as usize) >= kids.len() { return CV_FAIL; }
+                        cur_v = kids[sa as usize];
+                    } else if sk == SK_INDEX {
+                        let ie = sa as usize + ev.lo;
+                        let r = value(cx, tree, t, set, cut, ds, ev, ie - tree.size.as_slice()[ie] as usize, ie, row as% u32);
+                        if r != CV_OK { return r; }
+                        let (ineg, imag) = cx.consts.scalar_of(ev.vid.as_slice()[sa as usize]);
+                        let vk = cx.consts.kind_of(cur_v);
+                        if vk == VK_AGG {
+                            let kids = cx.consts.agg_kids(cur_v);
+                            let n = kids.len() as u64;
+                            if ineg || imag >= n {
+                                cx.rep.add(EV_INDEX, ev.it, tree.tok.as_slice()[ie], tree.tok_end.as_slice()[ie] - 1, sb, n as% u32);
+                                return CV_FAIL;
+                            }
+                            cur_v = kids[imag as usize];
+                        } else if vk == VK_REP {
+                            let (elem_v, len) = cx.consts.rep_parts(cur_v);
+                            if ineg || imag >= len {
+                                cx.rep.add(EV_INDEX, ev.it, tree.tok.as_slice()[ie], tree.tok_end.as_slice()[ie] - 1, sb, len as% u32);
+                                return CV_FAIL;
+                            }
+                            cur_v = elem_v;
+                        } else {
                             return CV_FAIL;
                         }
-                        cur_v = kids[imag as usize];
-                    } else if vk == VK_REP {
-                        let (elem_v, len) = cx.consts.rep_parts(cur_v);
-                        if ineg || imag >= len {
-                            cx.rep.add(EV_INDEX, ev.it, tree.tok.as_slice()[ie], tree.tok_end.as_slice()[ie] - 1, sb, len as% u32);
-                            return CV_FAIL;
+                    } else if sk == SK_VARIANT {
+                        let mut kids = vec.Vec::<u32>.with_capacity(sc as usize);
+                        for q in 0..sc as usize {
+                            let kc = ev.s_kids.as_slice()[sb as usize + q] as usize;
+                            kids.push(ev.vid.as_slice()[kc]);
                         }
-                        cur_v = elem_v;
-                    } else {
+                        cur_v = cx.consts.push_variant(sa, kids.as_slice());
+                    } else if sk == SK_STRUCT {
+                        let is_enum = (sa & 0x8000_0000) != 0;
+                        let vi = sa & 0x7fff_ffff;
+                        let fn_ = (sc >> 16) as usize;
+                        let given = (sc & 0xffff) as usize;
+                        let mut kids = col.filled(fn_, NONE);
+                        for q in 0..given {
+                            let kc = ev.s_kids.as_slice()[sb as usize + q] as usize;
+                            let fi = ev.s_flds.as_slice()[sb as usize + q] as usize;
+                            kids.as_mut_slice()[fi] = ev.vid.as_slice()[kc];
+                        }
+                        cur_v = if is_enum then cx.consts.push_variant(vi, kids.as_slice()) else cx.consts.push_agg(kids.as_slice());
+                    } else if sk == SK_CTOR {
+                        ev.ctor_row = row;
+                        ev.ctor_step = s;
+                        return CV_CTOR;
+                    }
+                }
+                ev.vid.as_mut_slice()[x] = cur_v;
+            } else if k == K_IF {
+                let c = base + ks[0] as usize - ev.lo;
+                let (_, cm) = cx.consts.scalar_of(ev.vid.as_slice()[c]);
+                let arm = if cm == 1 then ks[1] else ks[2];
+                let arm_v = ev.vid.as_slice()[base + arm as usize - ev.lo];
+                ev.vid.as_mut_slice()[x] = arm_v;
+            } else if (k == K_AND || k == K_OR) && ks.len() > 1 {
+                let is_or = k == K_OR;
+                let mut v = !is_or;
+                for j in 0..ks.len() {
+                    let (_, jm) = cx.consts.scalar_of(ev.vid.as_slice()[base + ks[j] as usize - ev.lo]);
+                    if (jm == 1) == is_or {
+                        v = is_or;
+                        break;
+                    }
+                }
+                ev.vid.as_mut_slice()[x] = cx.consts.push_bool(v);
+            } else if k == K_CMP && ks.len() > 1 {
+                let a = base + ks[0] as usize - ev.lo;
+                let b = base + ks[2] as usize - ev.lo;
+                let op = tk(t, tree.tok.as_slice()[base + ks[1] as usize]);
+                let ot = ev.aux.as_slice()[x] as% u32;
+                let (an, am) = cx.consts.scalar_of(ev.vid.as_slice()[a]);
+                let (bn, bm) = cx.consts.scalar_of(ev.vid.as_slice()[b]);
+                let mut v = false;
+                if cx.tab.tag_of(ot) == types.TK_FLOAT {
+                    let ff = cx.tab.a_of(ot);
+                    let p = float_of(ff, am);
+                    let q = float_of(ff, bm);
+                    v = if op == terminals.T_EQ_EQ then p == q else if op == terminals.T_BANG_EQ then p != q else if op == terminals.T_LT then p < q else if op == terminals.T_LT_EQ then p <= q else if op == terminals.T_GT then p > q else p >= q;
+                } else {
+                    let c = cmp_vals(an, am, bn, bm);
+                    v = if op == terminals.T_EQ_EQ then c == 0 else if op == terminals.T_BANG_EQ then c != 0 else if op == terminals.T_LT then c < 0 else if op == terminals.T_LT_EQ then c <= 0 else if op == terminals.T_GT then c > 0 else c >= 0;
+                }
+                ev.vid.as_mut_slice()[x] = cx.consts.push_bool(v);
+            } else if k == K_PRIMARY || ((is_chain(k) || k == K_CAST || k == K_AND || k == K_OR || k == K_CMP || k == K_RANGE) && ks.len() == 1) {
+                if ks.len() > 0 {
+                    let cv = ev.vid.as_slice()[base + ks[0] as usize - ev.lo];
+                    ev.vid.as_mut_slice()[x] = cv;
+                }
+            } else if k == K_UNARY {
+                let c = base + ks[0] as usize - ev.lo;
+                let (cn, cm) = cx.consts.scalar_of(ev.vid.as_slice()[c]);
+                let op = tk(t, tree.tok.as_slice()[row]);
+                if op == terminals.T_BANG {
+                    ev.vid.as_mut_slice()[x] = cx.consts.push_bool(cm == 0);
+                } else if op == terminals.T_MINUS && cx.tab.tag_of(tt) == types.TK_FLOAT {
+                    let ff = cx.tab.a_of(tt);
+                    ev.vid.as_mut_slice()[x] = cx.consts.push_float(ff, cm ^ sign_bit(ff));
+                } else if op == terminals.T_MINUS {
+                    let (_, lo, _) = range_of(&cx.tab, tt);
+                    if cn && cm == lo {
+                        cx.rep.add(EV_RANGE, ev.it, tree.tok.as_slice()[row], tree.tok_end.as_slice()[row] - 1, tt, NONE);
                         return CV_FAIL;
                     }
-                } else if sk == SK_VARIANT {
-                    let mut kids = vec.Vec::<u32>.with_capacity(sc as usize);
-                    for q in 0..sc as usize {
-                        let kc = ev.s_kids.as_slice()[sb as usize + q] as usize;
-                        kids.push(ev.vid.as_slice()[kc]);
+                    ev.vid.as_mut_slice()[x] = cx.consts.push_int(!cn && cm != 0, cm);
+                } else {
+                    let (rn, rm) = wrap(~word(cn, cm), cx.tab.is_signed(tt), cx.tab.int_bits(tt));
+                    ev.vid.as_mut_slice()[x] = cx.consts.push_int(rn, rm);
+                }
+            } else if k == K_CAST {
+                let c = base + ks[0] as usize - ev.lo;
+                let mut cur_v = ev.vid.as_slice()[c];
+                let mut src = ev.nty.as_slice()[c] as% u32;
+                for j in 1..ks.len() {
+                    let tn = base + ks[j] as usize;
+                    let to = ev.cast_to.as_slice()[tn - ev.lo];
+                    let op = tk(t, tree.tok.as_slice()[tn] - 1);
+                    let (ok, nv) = eval_cast(cx, op, src, to, cur_v);
+                    if !ok { return CV_FAIL; }
+                    cur_v = nv;
+                    src = if op == terminals.T_AS_QUESTION then cx.option_of(to) else to;
+                }
+                ev.vid.as_mut_slice()[x] = cur_v;
+            } else if is_chain(k) {
+                let c0 = base + ks[0] as usize;
+                let (an0, am0) = cx.consts.scalar_of(ev.vid.as_slice()[c0 - ev.lo]);
+                let mut an = an0;
+                let mut am = am0;
+                let bit = cx.tab.tag_of(tt) == types.TK_BOOL;
+                let flt = cx.tab.tag_of(tt) == types.TK_FLOAT;
+                for j in 1..ks.len() {
+                    let cr = base + ks[j] as usize;
+                    let (bn, bm) = cx.consts.scalar_of(ev.vid.as_slice()[cr - ev.lo]);
+                    let op = tk(t, tree.tok.as_slice()[cr] - 1);
+                    let (st, rn, rm) = if flt then (A_OK, false, float_arith(cx.tab.a_of(tt), op, am, bm)) else if bit then (A_OK, false, bool_op(op, am, bm)) else arith(&cx.tab, tt, op, an, am, bn, bm);
+                    if st == A_OVER {
+                        cx.rep.add(EV_RANGE, ev.it, tree.tok.as_slice()[c0], tree.tok_end.as_slice()[cr] - 1, tt, NONE);
+                        return CV_FAIL;
                     }
-                    cur_v = cx.consts.push_variant(sa, kids.as_slice());
-                } else if sk == SK_STRUCT {
-                    let is_enum = (sa & 0x8000_0000) != 0;
-                    let vi = sa & 0x7fff_ffff;
-                    let fn_ = (sc >> 16) as usize;
-                    let given = (sc & 0xffff) as usize;
-                    let mut kids = col.filled(fn_, NONE);
-                    for q in 0..given {
-                        let kc = ev.s_kids.as_slice()[sb as usize + q] as usize;
-                        let fi = ev.s_flds.as_slice()[sb as usize + q] as usize;
-                        kids.as_mut_slice()[fi] = ev.vid.as_slice()[kc];
+                    if st == A_SHIFT {
+                        if cx.dfr.code == 0 {
+                            cx.dfr = Defer.{ code: EV_SHIFT, it: ev.it, lo: tree.tok.as_slice()[c0], hi: tree.tok_end.as_slice()[cr] - 1, ty: tt, x: NONE, y: 0 };
+                        }
+                        return CV_FAIL;
                     }
-                    cur_v = if is_enum then cx.consts.push_variant(vi, kids.as_slice()) else cx.consts.push_agg(kids.as_slice());
-                } else if sk == SK_CTOR {
-                    ev.ctor_row = row;
-                    ev.ctor_step = s;
-                    return CV_CTOR;
+                    if st != A_OK { return CV_FAIL; }
+                    an = rn;
+                    am = rm;
                 }
+                ev.vid.as_mut_slice()[x] = if flt then cx.consts.push_float(cx.tab.a_of(tt), am) else if bit then cx.consts.push_bool(am != 0) else cx.consts.push_int(an, am);
             }
-            ev.vid.as_mut_slice()[x] = cur_v;
-        } else if k == K_IF {
-            let c = base + ks[0] as usize - ev.lo;
-            let (_, cm) = cx.consts.scalar_of(ev.vid.as_slice()[c]);
-            let arm = if cm == 1 then ks[1] else ks[2];
-            let arm_v = ev.vid.as_slice()[base + arm as usize - ev.lo];
-            ev.vid.as_mut_slice()[x] = arm_v;
-        } else if (k == K_AND || k == K_OR) && ks.len() > 1 {
-            let is_or = k == K_OR;
-            let mut v = !is_or;
-            for j in 0..ks.len() {
-                let (_, jm) = cx.consts.scalar_of(ev.vid.as_slice()[base + ks[j] as usize - ev.lo]);
-                if (jm == 1) == is_or {
-                    v = is_or;
-                    break;
-                }
-            }
-            ev.vid.as_mut_slice()[x] = cx.consts.push_bool(v);
-        } else if k == K_CMP && ks.len() > 1 {
-            let a = base + ks[0] as usize - ev.lo;
-            let b = base + ks[2] as usize - ev.lo;
-            let op = tk(t, tree.tok.as_slice()[base + ks[1] as usize]);
-            let ot = ev.aux.as_slice()[x] as% u32;
-            let (an, am) = cx.consts.scalar_of(ev.vid.as_slice()[a]);
-            let (bn, bm) = cx.consts.scalar_of(ev.vid.as_slice()[b]);
-            let mut v = false;
-            if cx.tab.tag_of(ot) == types.TK_FLOAT {
-                let ff = cx.tab.a_of(ot);
-                let p = float_of(ff, am);
-                let q = float_of(ff, bm);
-                v = if op == terminals.T_EQ_EQ then p == q else if op == terminals.T_BANG_EQ then p != q else if op == terminals.T_LT then p < q else if op == terminals.T_LT_EQ then p <= q else if op == terminals.T_GT then p > q else p >= q;
-            } else {
-                let c = cmp_vals(an, am, bn, bm);
-                v = if op == terminals.T_EQ_EQ then c == 0 else if op == terminals.T_BANG_EQ then c != 0 else if op == terminals.T_LT then c < 0 else if op == terminals.T_LT_EQ then c <= 0 else if op == terminals.T_GT then c > 0 else c >= 0;
-            }
-            ev.vid.as_mut_slice()[x] = cx.consts.push_bool(v);
-        } else if k == K_PRIMARY || ((is_chain(k) || k == K_CAST || k == K_AND || k == K_OR || k == K_CMP || k == K_RANGE) && ks.len() == 1) {
-            if ks.len() > 0 {
-                let cv = ev.vid.as_slice()[base + ks[0] as usize - ev.lo];
-                ev.vid.as_mut_slice()[x] = cv;
-            }
-        } else if k == K_UNARY {
-            let c = base + ks[0] as usize - ev.lo;
-            let (cn, cm) = cx.consts.scalar_of(ev.vid.as_slice()[c]);
-            let op = tk(t, tree.tok.as_slice()[row]);
-            if op == terminals.T_BANG {
-                ev.vid.as_mut_slice()[x] = cx.consts.push_bool(cm == 0);
-            } else if op == terminals.T_MINUS && cx.tab.tag_of(tt) == types.TK_FLOAT {
-                let ff = cx.tab.a_of(tt);
-                ev.vid.as_mut_slice()[x] = cx.consts.push_float(ff, cm ^ sign_bit(ff));
-            } else if op == terminals.T_MINUS {
-                let (_, lo, _) = range_of(&cx.tab, tt);
-                if cn && cm == lo {
-                    cx.rep.add(EV_RANGE, ev.it, tree.tok.as_slice()[row], tree.tok_end.as_slice()[row] - 1, tt, NONE);
-                    return CV_FAIL;
-                }
-                ev.vid.as_mut_slice()[x] = cx.consts.push_int(!cn && cm != 0, cm);
-            } else {
-                let (rn, rm) = wrap(~word(cn, cm), cx.tab.is_signed(tt), cx.tab.int_bits(tt));
-                ev.vid.as_mut_slice()[x] = cx.consts.push_int(rn, rm);
-            }
-        } else if k == K_CAST {
-            let c = base + ks[0] as usize - ev.lo;
-            let mut cur_v = ev.vid.as_slice()[c];
-            let mut src = ev.nty.as_slice()[c] as% u32;
-            for j in 1..ks.len() {
-                let tn = base + ks[j] as usize;
-                let to = ev.cast_to.as_slice()[tn - ev.lo];
-                let op = tk(t, tree.tok.as_slice()[tn] - 1);
-                let (ok, nv) = eval_cast(cx, op, src, to, cur_v);
-                if !ok { return CV_FAIL; }
-                cur_v = nv;
-                src = if op == terminals.T_AS_QUESTION then cx.option_of(to) else to;
-            }
-            ev.vid.as_mut_slice()[x] = cur_v;
-        } else if is_chain(k) {
-            let c0 = base + ks[0] as usize;
-            let (an0, am0) = cx.consts.scalar_of(ev.vid.as_slice()[c0 - ev.lo]);
-            let mut an = an0;
-            let mut am = am0;
-            let bit = cx.tab.tag_of(tt) == types.TK_BOOL;
-            let flt = cx.tab.tag_of(tt) == types.TK_FLOAT;
-            for j in 1..ks.len() {
-                let cr = base + ks[j] as usize;
-                let (bn, bm) = cx.consts.scalar_of(ev.vid.as_slice()[cr - ev.lo]);
-                let op = tk(t, tree.tok.as_slice()[cr] - 1);
-                let (st, rn, rm) = if flt then (A_OK, false, float_arith(cx.tab.a_of(tt), op, am, bm)) else if bit then (A_OK, false, bool_op(op, am, bm)) else arith(&cx.tab, tt, op, an, am, bn, bm);
-                if st == A_OVER {
-                    cx.rep.add(EV_RANGE, ev.it, tree.tok.as_slice()[c0], tree.tok_end.as_slice()[cr] - 1, tt, NONE);
-                    return CV_FAIL;
-                }
-                if st != A_OK { return CV_FAIL; }
-                an = rn;
-                am = rm;
-            }
-            ev.vid.as_mut_slice()[x] = if flt then cx.consts.push_float(cx.tab.a_of(tt), am) else if bit then cx.consts.push_bool(am != 0) else cx.consts.push_int(an, am);
+            if cx.consts.byte_size(ev.vid.as_slice()[x]) > MAX_DATA_BYTES { return CV_FAIL; }
+            ev.done.as_mut_slice()[x] = true;
         }
-        if owner == NONE { ev.done.as_mut_slice()[x] = true; }
+        // Re-apply short-circuit skips even for already-evaluated nodes so `CV_CTOR` resumption
+        // skips dead branches identically to the initial pass.
         let p = cx.parent.as_slice()[row];
         if p == NONE || p as usize > last { continue; }
         let pk = kind(tree, p as usize);
         let pks = tree.kids.row(p as usize);
         if pk == K_IF && pks.len() == 3 {
             let (_, vm) = cx.consts.scalar_of(ev.vid.as_slice()[x]);
-            if row == base + pks[0] as usize && vm == 0 { skip = base + pks[1] as usize + 1; }
-            if row == base + pks[1] as usize { skip = base + pks[2] as usize + 1; }
+            let next_skip = if row == base + pks[0] as usize && vm == 0 then base + pks[1] as usize + 1 else if row == base + pks[1] as usize then base + pks[2] as usize + 1 else 0;
+            if next_skip > skip { skip = next_skip; }
         }
         if (pk == K_AND || pk == K_OR) && pks.len() > 1 {
             let (_, vm) = cx.consts.scalar_of(ev.vid.as_slice()[x]);
-            if (vm == 1) == (pk == K_OR) { skip = base + pks[pks.len() - 1] as usize + 1; }
+            let next_skip = if (vm == 1) == (pk == K_OR) then base + pks[pks.len() - 1] as usize + 1 else 0;
+            if next_skip > skip { skip = next_skip; }
         }
     }
     return CV_OK;
@@ -4718,9 +4882,9 @@ pub fn eval_u64(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
         if neg { return (types.GA_ERROR, 0, 0); }
         return (types.GA_VALUE, (mag >> 32) as% u32, mag as% u32);
     }
-    if st == CV_FAIL && !typed && cx.dfr.code != 0 {
+    if st == CV_FAIL && !typed && cx.dfr.code != 0 && cx.dfr.code != EV_SHIFT {
         let d = cx.dfr;
-        cx.rep.add(d.code, d.it, d.lo, d.hi, d.ty, d.x);
+        cx.rep.add_wide(d.code, d.it, d.lo, d.hi, d.ty, d.x, d.y);
     }
     if st == CV_UNSUP { cx.note_skip(st); }
     if st == CV_LAYOUT { cx.hits = cx.hits + 1; }

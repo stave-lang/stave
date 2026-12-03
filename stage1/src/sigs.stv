@@ -1911,12 +1911,8 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
         let mut aln: u64 = 0;
         if ga != NONE && tree.kids.row(ga as usize).len() == 1 {
             let h0 = sg.cx.hits;
-            let n_rep = sg.cx.rep.len();
             let arg = base + tree.kids.row(ga as usize)[0] as usize;
             let ty = lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, arg, sc);
-            // a static's value is evaluated silently, its requests too
-            let od = ds.item_decl.as_slice()[it as usize];
-            if od != NONE && ds.kind.as_slice()[od as usize] == decls.DK_STATIC { sg.cx.rep.truncate(n_rep); }
             if sg.cx.hits > h0 { continue; }
             if !consteval.has_error(&sg.cx.tab, ty) && !has_params(&sg.cx.tab, ty) {
                 let mut pa = layout.Parts.new();
@@ -2000,6 +1996,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         rep: consteval.Reports.new(),
         dfr: consteval.no_defer(),
         typing_only: false,
+        sigs_done: false,
         stop: NONE,
         sf_lo: vec.Vec::<u32>.new(),
         sf_n: vec.Vec::<u32>.new(),
@@ -2787,15 +2784,15 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
     sg.cx.sc = consteval.no_scope();
     let n_rep = sg.cx.rep.len();
     let (st, _, neg, mag, vid) = consteval.eval_keep(&mut sg.cx, tree, t, nm, set, cut, ds, it, e as usize, ty);
-    if k == decls.DK_STATIC {
-        sg.cx.rep.truncate(n_rep);
-    } else if st == consteval.CV_LAYOUT {
+    if st == consteval.CV_LAYOUT {
         sg.cx.hits = sg.cx.hits + 1;
     }
+    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && sg.cx.dfr.code == consteval.EV_DATA_SIZE then sg.cx.dfr else consteval.no_defer();
     let c = &mut sg.cx.consts;
     c.state.as_mut_slice()[du] = st;
     c.neg.as_mut_slice()[du] = neg;
     c.mag.as_mut_slice()[du] = mag;
     c.val.as_mut_slice()[du] = vid;
+    c.dfr.as_mut_slice()[du] = dfr;
     return true;
 }

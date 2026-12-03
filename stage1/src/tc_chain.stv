@@ -269,14 +269,15 @@ impl tc_rows.Typeck {
             }
         }
         if ty != NONE && ty != ERR && !consteval.has_error(&sg.cx.tab, ty) && self.bt.is_type_query(s) && !sigs.has_params(&sg.cx.tab, ty) && !self.tq.has_layout(&mut sg.cx.tab, ty) {
-            // no layout: stage0's E0911 (not reported here), the call `()` is of the error type;
-            // with arguments the arity error comes first (the fn type's call reports it)
+            // no layout: E0911 at the call `()`; with arguments the arity error comes first (the fn
+            // type's call reports it)
             let q = tree.tok_end.as_slice()[ga as usize];
             if tk(t, q) != terminals.T_L_PAREN {
                 self.set_chain(r, S_ERR, UNK);
                 return;
             }
             if tk(t, q + 1) == terminals.T_R_PAREN {
+                self.report(911, 0u8, r as% u32, ty, NONE, NONE);
                 self.set_chain(r, S_VAL, ERR);
                 return;
             }

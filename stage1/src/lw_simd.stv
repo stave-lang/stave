@@ -6,7 +6,6 @@ import generated.node_kinds;
 import generated.terminals;
 import lw;
 import lw_closure_st;
-import resolve;
 import sigs;
 import ir.generated.ir_text_terminals as irt;
 import ir.model;
@@ -571,29 +570,6 @@ impl lw.Lower {
             return (false, lw.NO);
         }
         let arg = self.base + x.tree.kids.row(args_node as usize)[0] as usize;
-        if x.tree.kind.as_slice()[arg] == node_kinds.KIND_PRIMARY && consteval.tk(x.t, x.tree.tok.as_slice()[arg]) == terminals.T_IDENT && x.tree.tok_end.as_slice()[arg] == x.tree.tok.as_slice()[arg] + 1 {
-            let (ulo, uhi) = x.sg.cx.uses.range(self.it, (arg - self.base) as% u32);
-            if ulo < uhi && x.sg.cx.uses.tag.as_slice()[ulo] == resolve.TAG_LOCAL {
-                let gp = self.base + x.sg.cx.uses.target.as_slice()[ulo] as usize;
-                if x.tree.kind.as_slice()[gp] == node_kinds.KIND_GENERIC_PARAM && consteval.tk(x.t, x.tree.tok.as_slice()[gp]) == terminals.T_KW_CONST {
-                    let sc = if self.decl != NONE then sigs.scope_of(&x.sg.cx, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
-                    let (idx, _, _) = consteval.generic_index(&x.sg.cx, x.tree, x.t, x.ds, self.it, gp, sc);
-                    if idx != NONE && (3 * idx as usize + 2) < self.args.len() {
-                        let lo = 3 * idx as usize;
-                        if self.args.as_slice()[lo] == types.GA_VALUE {
-                            let v = ((self.args.as_slice()[lo + 1] as u64) << 32) | (self.args.as_slice()[lo + 2] as u64);
-                            if v == 0 {
-                                self.unsupported(lw.U_NOT_CHECKED, "div_const");
-                                return (false, lw.NO);
-                            }
-                            return (true, self.int_wide(0, v));
-                        }
-                    }
-                    self.unsupported(lw.U_NOT_CHECKED, "div_const");
-                    return (false, lw.NO);
-                }
-            }
-        }
         self.lt_sync_ev(x);
         let sc = if self.decl != NONE then sigs.scope_of(&self.s_core.ev, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
         let lay0 = self.s_core.ev.lay.len();

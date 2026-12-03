@@ -181,10 +181,11 @@ pub struct Typeck {
     pub mt_seen: umap.Map,
     // the built-in methods and type-relative built-ins
     pub bt: tc_builtins.Builtins,
-    // the divisors of the body's `div_const` calls (argument row, its lane type), evaluated when
-    // the body's check ends
+    // the divisors of the body's `div_const` calls (argument row, its lane type, its vector type),
+    // evaluated when the body's check ends
     pub dc_row: vec.Vec<u32>,
     pub dc_ty: vec.Vec<u32>,
+    pub dc_vec: vec.Vec<u32>,
     // the trait questions, asked in rounds (`tc_traits`)
     pub tq: tc_traits.Tq,
     // `std.core.Option`, `std.core.Result` (NONE: none in this program)
@@ -350,6 +351,8 @@ pub const C_EXPR: u8 = 1;
 // E0207 (a = the return type) at a body's `}`; case `never` there, at a `return`.
 pub const C_NEVER_END: u8 = 1;
 pub const C_NEVER_RETURN: u8 = 2;
+// E0607 case `zero` (a = the vector type): `div_const` by 0.
+pub const C_ZERO: u8 = 1;
 // An E0201 whose fix is decided at the body's end (`tc_diag.fixes`).
 pub const C_PENDING: u8 = 255;
 
@@ -926,6 +929,7 @@ impl Typeck {
             if tc_builtins.is_div_const(callee) {
                 self.dc_row.push(a as% u32);
                 self.dc_ty.push(want);
+                self.dc_vec.push(c);
             }
         }
         if nb == 2 && self.bt.arg_kind(tab, callee, c, 0) == tc_builtins.A_SEL { return self.unify(tab, x, y, self.base as% u32 + tree.kids.row(args as usize)[1]); }

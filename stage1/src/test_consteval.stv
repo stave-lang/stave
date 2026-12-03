@@ -270,13 +270,14 @@ test fn strings_units_variants_and_generic_projections() {
 }
 
 test fn small_floats_and_checked_casts() {
-    let src = "const H1: f16 = 1.5;\nconst H2: f16 = H1 + 2.25;\nconst HN: f16 = -H1;\nconst B1: bf16 = 1.5;\nconst B2: bf16 = B1 * 2.0;\nconst CMP_H: bool = H2 == 3.75f16;\nconst RT_H: f32 = H2 as f32;\nconst RT_B: f64 = B2 as f64;\nconst TRY_OK_U64: Option<u64> = 9223372036854775808.0f64 as? u64;\nconst TRY_BAD_U64: Option<u64> = 18446744073709551616.0f64 as? u64;\nconst TRY_BAD_I64: Option<i64> = 9223372036854775808.0f64 as? i64;\nconst TRY_OK_I64: Option<i64> = -9223372036854775808.0f64 as? i64;\nconst TRY_FRAC: Option<i32> = 1.5f64 as? i32;\nconst TRY_NZERO: Option<u32> = -0.0f64 as? u32;\nconst TRY_CH_OK: Option<char> = 0x1f600u32 as? char;\nconst TRY_CH_SUR: Option<char> = 0xd800u32 as? char;\nconst TRY_IF_OK: Option<f32> = 16777216u32 as? f32;\nconst TRY_IF_BAD: Option<f32> = 16777217u32 as? f32;\nconst TRY_ID: Option<i16> = -7i16 as? i16;\nfn main() -> i32 { return 0; }\n";
+    let src = "const H1: f16 = 1.5;\nconst H2: f16 = H1 + 2.25;\nconst HN: f16 = -H1;\nconst HT_EVEN: f16 = 2049u32 as~ f16;\nconst HT_UP: f16 = 2051u32 as~ f16;\nconst B1: bf16 = 1.5;\nconst B2: bf16 = B1 * 2.0;\nconst CMP_H: bool = H2 == 3.75f16;\nconst RT_H: f32 = H2 as f32;\nconst RT_B: f64 = B2 as f64;\nconst TRY_OK_U64: Option<u64> = 9223372036854775808.0f64 as? u64;\nconst TRY_BAD_U64: Option<u64> = 18446744073709551616.0f64 as? u64;\nconst TRY_BAD_I64: Option<i64> = 9223372036854775808.0f64 as? i64;\nconst TRY_OK_I64: Option<i64> = -9223372036854775808.0f64 as? i64;\nconst TRY_FRAC: Option<i32> = 1.5f64 as? i32;\nconst TRY_NZERO: Option<u32> = -0.0f64 as? u32;\nconst TRY_CH_OK: Option<char> = 0x1f600u32 as? char;\nconst TRY_CH_MAX: Option<char> = 0x10_ffffu32 as? char;\nconst TRY_CH_HI: Option<char> = 0x11_0000u32 as? char;\nconst TRY_CH_SUR: Option<char> = 0xd800u32 as? char;\nconst TRY_IF_OK: Option<f32> = 16777216u32 as? f32;\nconst TRY_IF_BAD: Option<f32> = 16777217u32 as? f32;\nconst TRY_ID: Option<i16> = -7i16 as? i16;\nfn main() -> i32 { return 0; }\n";
     let (o, sg) = build_single(src);
     let pool = &sg.cx.consts;
     let some_i = sg.cx.opt_some;
     let none_i = sg.cx.opt_none;
 
     debug.assert(int_is(&o, &sg, "H1", false, 0x3e00) && int_is(&o, &sg, "H2", false, 0x4380) && int_is(&o, &sg, "HN", false, 0xbe00), "f16 literal, arithmetic, unary minus");
+    debug.assert(int_is(&o, &sg, "HT_EVEN", false, 0x6800) && int_is(&o, &sg, "HT_UP", false, 0x6802), "round_to_format ties-to-even");
     debug.assert(int_is(&o, &sg, "B1", false, 0x3fc0) && int_is(&o, &sg, "B2", false, 0x4040), "bf16 literal and mul");
     debug.assert(int_is(&o, &sg, "CMP_H", false, 1), "f16 comparison");
     debug.assert(int_is(&o, &sg, "RT_H", false, 0x4070_0000) && int_is(&o, &sg, "RT_B", false, 0x4008_0000_0000_0000), "f16/bf16 widening casts");
@@ -299,6 +300,9 @@ test fn small_floats_and_checked_casts() {
     debug.assert(pool.variant_parts(v_nz).0 == some_i && pool.scalar_of(pool.variant_parts(v_nz).1[0]).1 == 0, "-0.0 as? u32 -> Some(0)");
 
     debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_CH_OK"))).0 == some_i, "valid scalar value as? char -> Some");
+    let v_ch_max = consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_CH_MAX"));
+    debug.assert(pool.variant_parts(v_ch_max).0 == some_i && pool.scalar_of(pool.variant_parts(v_ch_max).1[0]).1 == 0x10_ffff, "0x10_ffff as? char -> Some(0x10ffff)");
+    debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_CH_HI"))).0 == none_i, "0x11_0000 as? char -> None");
     debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_CH_SUR"))).0 == none_i, "surrogate 0xd800 as? char -> None");
     debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_IF_OK"))).0 == some_i, "2^24 exact in f32 -> Some");
     debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_IF_BAD"))).0 == none_i, "2^24 + 1 inexact in f32 -> None");
@@ -349,4 +353,62 @@ test fn const_ctors_dag_sharing_and_max_data_bytes() {
     // Verify MAX_DATA_BYTES (64 MiB = 67_108_864): 67_108_864 succeeds, 67_108_865 fails
     let d_big = o.item(o.module("main"), "TOO_BIG");
     debug.assert(pool.state.as_slice()[d_big as usize] == consteval.CV_FAIL, "array > MAX_DATA_BYTES rejected");
+}
+
+test fn short_circuit_ctor_resumption_and_dag_diagnostics() {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(s, "core", "pub enum Option<T> { None, Some(T) }\npub trait Copy {}\npub trait Send {}\npub trait Sync {}\n");
+    k.file(s, "cell", "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n}\n");
+    k.file(s, "atomic", "import std.cell;\nimport std.core;\npub struct U32 { v: cell.UnsafeCell<u32> }\nimpl core.Sync for U32 {}\nimpl U32 { pub fn new(v: u32) -> U32 { return U32.{ v: cell.UnsafeCell::<u32>.new(v) }; } }\npub struct Bool { v: U32 }\nimpl core.Sync for Bool {}\nimpl Bool { pub fn new(v: bool) -> Bool { return Bool.{ v: U32.new(if v then 1 else 0) }; } }\n");
+    k.file(s, "sync", "import std.cell;\nimport std.core;\npub struct Mutex<T, const R: u32> { word: cell.UnsafeCell<u32>, v: cell.UnsafeCell<T> }\nimpl<T: core.Send, const R: u32> core.Sync for Mutex<T, R> {}\nimpl<T, const R: u32> Mutex<T, R> {\n    pub fn new(v: T) -> Mutex<T, R> { return Mutex::<T, R>.{ word: cell.UnsafeCell::<u32>.new(0), v: cell.UnsafeCell::<T>.new(v) }; }\n}\n");
+    k.file(m, "main", "import std.atomic;\nimport std.sync;\nstruct Pair { a: u32, b: u16 }\nstatic IF_F: atomic.U32 = if false then atomic.U32.new(1 / 0) else atomic.U32.new(7);\nstatic IF_T: atomic.U32 = if true then atomic.U32.new(9) else atomic.U32.new(1 / 0);\nstatic SC_TUP: (bool, bool, atomic.U32) = (false && (1i32 / 0 == 0), true || (1i32 / 0 == 0), atomic.U32.new(8));\nstatic MTX_SC: sync.Mutex<u32, 1> = sync.Mutex.new(if false then 1 / 0 else 55);\nstatic IDX_CT: u32 = (atomic.U32.new(11), [10u32, 22u32][if false then 1 / 0 else 1]).1;\nstatic REP_CT: [atomic.U32; 1] = [atomic.U32.new(3); 1];\nfn use_div(v: i32x4) -> i32x4 { return v.div_const(size_of::<Pair>() as% i32); }\nfn main() -> i32 { return 0; }\n");
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    debug.assert(d.len() == 0, "dead short-circuit arms with const ctors emit 0 diagnostics");
+
+    let pool = &sg.cx.consts;
+    let mm = o.module("main");
+    let vif_f = pool.val.as_slice()[o.item(mm, "IF_F") as usize];
+    debug.assert(pool.scalar_of(pool.agg_kids(pool.agg_kids(vif_f)[0])[0]).1 == 7, "if false takes live else ctor arm (7)");
+    let vif_t = pool.val.as_slice()[o.item(mm, "IF_T") as usize];
+    debug.assert(pool.scalar_of(pool.agg_kids(pool.agg_kids(vif_t)[0])[0]).1 == 9, "if true takes live then ctor arm (9)");
+    let vsc = pool.val.as_slice()[o.item(mm, "SC_TUP") as usize];
+    debug.assert(pool.scalar_of(pool.agg_kids(vsc)[0]).1 == 0 && pool.scalar_of(pool.agg_kids(vsc)[1]).1 == 1 && pool.scalar_of(pool.agg_kids(pool.agg_kids(pool.agg_kids(vsc)[2])[0])[0]).1 == 8, "&& and || skip dead arms across CV_CTOR resume");
+    let vmtx = pool.val.as_slice()[o.item(mm, "MTX_SC") as usize];
+    debug.assert(pool.scalar_of(pool.agg_kids(pool.agg_kids(vmtx)[1])[0]).1 == 55, "Mutex.new preserves inner short-circuit value");
+    debug.assert(int_is(&o, &sg, "IDX_CT", false, 22), "array indexing with short-circuit after const ctor selects element 1");
+    let vrep = pool.val.as_slice()[o.item(mm, "REP_CT") as usize];
+    debug.assert(pool.kind_of(vrep) == consteval.VK_REP && pool.rep_parts(vrep).1 == 1, "repeat array over const ctor succeeds");
+
+    // O(1) memoized logical byte_size saturates at SAT_DATA_BYTES on 30-level doubling DAG
+    let mut cpool = consteval.Consts.new(0);
+    let mut dv = cpool.push_int(false, 1);
+    for _lvl in 0..30usize {
+        let pair = [dv, dv];
+        dv = cpool.push_agg(&pair);
+    }
+    debug.assert(cpool.byte_size(dv) == consteval.SAT_DATA_BYTES, "30-level doubling DAG byte_size saturates in O(1)");
+
+    // Oversized const/static E0904 (size), div_const E0607, and unsized size_of E0911
+    let (_, _, d_err) = check_diags("const BIG_ARR: [u8; 67108865] = [0u8; 67108865];\nconst NO_LAY: usize = size_of::<[u8]>();\nfn bad_simd(v: i32x4, x: i32) -> i32x4 {\n    let a = v.div_const(0);\n    let b = a.div_const(x);\n    let c = b / v;\n    let _ = size_of::<str>();\n    return c;\n}\nfn main() -> i32 { return 0; }\n");
+    let mut n904: usize = 0;
+    let mut n911: usize = 0;
+    let mut n607: usize = 0;
+    for i in 0..d_err.len() {
+        let c = d_err.code.as_slice()[i];
+        if c == 904 { n904 = n904 + 1; }
+        if c == 911 { n911 = n911 + 1; }
+        if c == 607 { n607 = n607 + 1; }
+    }
+    debug.assert(n904 == 1 && n911 == 2 && n607 == 3, "oversized E0904, unsized size_of E0911, and div_const/slash E0607 reported");
 }
