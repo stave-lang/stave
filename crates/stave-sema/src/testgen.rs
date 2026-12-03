@@ -62,7 +62,7 @@ pub enum Gen {
         path: String,
         fields: Vec<(String, Gen)>,
     },
-    /// `&[T]` with a length in `lo..=hi` (`hi` = `i128::MAX` until a clause bounds it).
+    /// `&[T]` with a length in `lo..=hi` (`0..=i128::MAX` until a `requires` clause bounds it).
     Slice(Box<Gen>, i128, i128),
 }
 
@@ -147,7 +147,7 @@ pub fn int_edges(lo: i128, hi: i128) -> Vec<i128> {
     if lo > hi {
         return Vec::new();
     }
-    let mut c = vec![lo, lo + 1, hi - 1, hi, 0, 1, -1];
+    let mut c = vec![lo, lo.saturating_add(1), hi.saturating_sub(1), hi, 0, 1, -1];
     for k in 1..=64 {
         let p = 1i128 << k;
         c.extend([p - 1, p, p + 1, -p - 1, -p, -p + 1]);
@@ -267,8 +267,10 @@ impl Gen {
     pub fn scalars(&self) -> u64 {
         match self {
             Gen::Array(e, n) => n.saturating_mul(e.scalars().max(1)),
-            Gen::Tuple(gs) => gs.iter().fold(0u64, |a, g| a.saturating_add(g.scalars())),
-            Gen::Struct { fields, .. } => fields.iter().fold(0u64, |a, (_, g)| a.saturating_add(g.scalars())),
+            Gen::Tuple(gs) => gs.iter().fold(0u64, |a, g| a.saturating_add(g.scalars().max(1))),
+            Gen::Struct { fields, .. } => {
+                fields.iter().fold(0u64, |a, (_, g)| a.saturating_add(g.scalars().max(1)))
+            }
             Gen::Slice(e, lo, hi) => {
                 if *hi < *lo || *hi < 0 {
                     0
@@ -502,8 +504,16 @@ impl Ck<'_> {
                 ok = false;
                 continue;
             }
-            // the size first, on the type (memoised): a generator holds one node per scalar
-            if crate::consteval::cells(self, t).is_some_and(|c| c > MAX_SCALARS) {
+            // the size first, on the type (memoised): a generator holds one node per scalar, and
+            // for `&[T]` its element type can be nested arbitrarily deep
+            let size_t = match self.tys.kind(t) {
+                TypeKind::Ref { mutable: false, inner } => match self.tys.kind(*inner) {
+                    TypeKind::Slice { elem, align: 0 } => *elem,
+                    _ => t,
+                },
+                _ => t,
+            };
+            if crate::consteval::cells(self, size_t).is_some_and(|c| c > MAX_SCALARS) {
                 let tn = self.show(t);
                 self.report(mk("E0214", Some("size"), &[("type", &tn)], at, &[]));
                 ok = false;
@@ -544,16 +554,15 @@ impl Ck<'_> {
             self.conjuncts(e, &mut conj);
         }
         let mut filters = 0u32;
+        let mut bounded = vec![false; params.len()];
         for e in conj {
-            if !self.range_conjunct(e, &nodes, &mut params) {
+            if !self.range_conjunct(e, &nodes, &mut params, &mut bounded) {
                 filters += 1;
             }
         }
         for (i, p) in params.iter().enumerate() {
             let at = sig.param_spans.get(i).copied().unwrap_or_else(|| icx.tok_span(icx.a(nodes[i])));
-            if let Gen::Slice(_, _, hi) = p.values
-                && hi == i128::MAX
-            {
+            if matches!(p.values, Gen::Slice(..)) && !bounded[i] {
                 self.report(mk("E0214", Some("unbounded"), &[("name", &p.name)], at, &[]));
                 ok = false;
             } else if p.values.scalars() > MAX_SCALARS {
@@ -689,7 +698,7 @@ impl Ck<'_> {
 
     /// Narrows a parameter's range by conjunct `e` if it is a range comparison; `false`: a
     /// filter.
-    fn range_conjunct(&mut self, e: u32, nodes: &[u32], params: &mut [Param]) -> bool {
+    fn range_conjunct(&mut self, e: u32, nodes: &[u32], params: &mut [Param], bounded: &mut [bool]) -> bool {
         let icx = self.icx;
         if icx.kind(e) != Some(NodeKind::CmpExpr) {
             return false;
@@ -716,16 +725,22 @@ impl Ck<'_> {
             (true, o) if o == ge => le,
             (_, o) => o,
         };
-        let (lo, hi) = if op == lt {
-            (i128::MIN, k - 1)
+        let (lo, hi, upper) = if op == lt {
+            match k.checked_sub(1) {
+                Some(h) => (i128::MIN, h, true),
+                None => (1, 0, true),
+            }
         } else if op == le {
-            (i128::MIN, k)
+            (i128::MIN, k, true)
         } else if op == gt {
-            (k + 1, i128::MAX)
+            match k.checked_add(1) {
+                Some(l) => (l, i128::MAX, false),
+                None => (1, 0, false),
+            }
         } else if op == ge {
-            (k, i128::MAX)
+            (k, i128::MAX, false)
         } else if op == Term::EqEq as u8 {
-            (k, k)
+            (k, k, true)
         } else {
             return false;
         };
@@ -744,6 +759,9 @@ impl Ck<'_> {
             Gen::Slice(_, a, b) if s.len => {
                 *a = (*a).max(lo);
                 *b = (*b).min(hi);
+                if upper {
+                    bounded[s.param] = true;
+                }
             }
             _ => return false,
         }
@@ -825,7 +843,10 @@ impl Ck<'_> {
         let a = icx.a(n);
         match icx.kind(n)? {
             NodeKind::Primary if icx.is(a, Term::IntLit) && icx.end_tok(n) == a => {
-                let (v, _) = crate::literals::parse_int(icx.tok_str(a))?;
+                let (v, suf) = crate::literals::parse_int(icx.tok_str(a))?;
+                if matches!(suf, crate::literals::Suffix::Float(_)) {
+                    return None;
+                }
                 i128::try_from(v).ok()
             }
             NodeKind::Unary if icx.is(a, Term::Minus) => {
@@ -1011,10 +1032,23 @@ mod tests {
 
         assert_eq!(Gen::Array(Box::new(unit.clone()), MAX_SCALARS).scalars(), MAX_SCALARS);
         assert_eq!(Gen::Array(Box::new(unit.clone()), 5000).scalars(), 5000);
-        assert_eq!(Gen::Array(Box::new(empty_arr), 5000).scalars(), 5000);
+        assert_eq!(Gen::Array(Box::new(empty_arr.clone()), 5000).scalars(), 5000);
         assert_eq!(Gen::Slice(Box::new(unit.clone()), 0, MAX_SCALARS as i128).scalars(), MAX_SCALARS);
-        assert_eq!(Gen::Slice(Box::new(unit), 0, 5000).scalars(), 5000);
+        assert_eq!(Gen::Slice(Box::new(unit.clone()), 0, 5000).scalars(), 5000);
         assert_eq!(Gen::Slice(Box::new(empty_struct), 0, 1_000_000_000).scalars(), 1_000_000_000);
+
+        let pair_unit = Gen::Tuple(vec![unit.clone(), unit.clone()]);
+        assert_eq!(pair_unit.scalars(), 2);
+        assert_eq!(Gen::Slice(Box::new(pair_unit), 0, 3000).scalars(), 6000);
+
+        let pair_empty = Gen::Tuple(vec![empty_arr.clone(), empty_arr]);
+        assert_eq!(pair_empty.scalars(), 2);
+        assert_eq!(Gen::Array(Box::new(pair_empty), 3000).scalars(), 6000);
+
+        let zst_struct =
+            Gen::Struct { path: "S".into(), fields: vec![("a".into(), unit.clone()), ("b".into(), unit)] };
+        assert_eq!(zst_struct.scalars(), 2);
+        assert_eq!(Gen::Slice(Box::new(zst_struct), 0, 3000).scalars(), 6000);
     }
 
     #[test]
@@ -1022,7 +1056,9 @@ mod tests {
         let u = Box::new(int("u32", 0, 10));
         assert_eq!(Gen::Slice(u.clone(), 0, -1).scalars(), 0);
         assert_eq!(Gen::Slice(u.clone(), 5, 3).scalars(), 0);
+        assert_eq!(Gen::Slice(u.clone(), 10, 5).scalars(), 0);
         assert_eq!(Gen::Slice(u.clone(), 5000, 4999).scalars(), 0);
+        assert_eq!(Gen::Slice(u.clone(), 5000, 5000).scalars(), 5000);
 
         let d_neg =
             Domain { params: vec![Param { name: "xs".into(), values: Gen::Slice(u, 0, -1) }], filters: 0 };

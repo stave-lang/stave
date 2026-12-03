@@ -1522,6 +1522,7 @@ fn test_fn_zst_and_empty_slice_bounds() {
               test fn unit_ok(x: ()) {}\n\
               test fn slice_unit_ok(xs: &[()]) requires(xs.len() <= 4096) {}\n\
               test fn slice_contradictory(xs: &[u32]) requires(xs.len() < 0) {}\n\
+              test fn slice_contradictory_bounds(xs: &[u32]) requires(xs.len() >= 10 && xs.len() <= 5) {}\n\
               test fn int_contradictory(x: i32) requires(x >= 5 && x <= -1) {}\n\
               fn main() {}\n";
     let (p, tc) = mem(ok);
@@ -1532,9 +1533,45 @@ fn test_fn_zst_and_empty_slice_bounds() {
                test fn zst_slice_too_long(xs: &[()]) requires(xs.len() <= 5000) {}\n\
                test fn zst_struct_slice_too_long(xs: &[E]) requires(xs.len() <= 1_000_000_000) {}\n\
                test fn zst_array_too_large(a: [[u8; 0]; 5000]) {}\n\
+               test fn slice_pair_unit(xs: &[((), ())]) requires(xs.len() <= 3000) {}\n\
+               test fn arr_pair_empty(a: [([u8; 0], [u8; 0]); 3000]) {}\n\
+               test fn exact_slice_limit(xs: &[u32]) requires(xs.len() == 5000) {}\n\
                fn main() {}\n";
     let (p, tc) = mem(bad);
     let d = describe(&p, &tc);
-    assert_eq!(d.len(), 3, "{d:?}");
-    assert!(d.iter().all(|s| s.starts_with("E0214 ")), "{d:?}");
+    assert_eq!(d.len(), 6, "{d:?}");
+    assert!(d.iter().all(|s| s.starts_with("E0214 ") && s.contains("too large to generate")), "{d:?}");
+}
+
+#[test]
+fn test_fn_deep_zst_slice_and_extreme_bounds() {
+    let mut deep = String::from("struct S0 { a: (), b: () }\n");
+    for i in 1..=21 {
+        deep.push_str(&format!("struct S{i} {{ a: S{}, b: S{} }}\n", i - 1, i - 1));
+    }
+    deep.push_str("test fn deep_slice(xs: &[S21]) requires(xs.len() <= 1) {}\nfn main() {}\n");
+    let (p, tc) = mem(&deep);
+    let d = describe(&p, &tc);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].starts_with("E0214 ") && d[0].contains("too large to generate"), "{d:?}");
+
+    let crash_src =
+        "test fn crash(x: i64) requires(x > 170141183460469231731687303715884105727) {}\nfn main() {}\n";
+    let (p, tc) = mem(crash_src);
+    let d = describe(&p, &tc);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].starts_with("E0203 "), "{d:?}");
+
+    let bogus_src = "test fn bogus_unbounded(xs: &[u8]) requires(xs.len() <= 170141183460469231731687303715884105727) {}\n\
+         fn main() {}\n";
+    let (p, tc) = mem(bogus_src);
+    let d = describe(&p, &tc);
+    assert!(d.iter().any(|s| s.starts_with("E0203 ")), "{d:?}");
+    assert!(!d.iter().any(|s| s.contains("has no length bound")), "{d:?}");
+
+    let float_src = "test fn float_suffix_bound(xs: &[u8]) requires(xs.len() <= 5f32) {}\nfn main() {}\n";
+    let (p, tc) = mem(float_src);
+    let d = describe(&p, &tc);
+    assert!(d.iter().any(|s| s.starts_with("E0201 ")), "{d:?}");
+    assert!(d.iter().any(|s| s.starts_with("E0214 ") && s.contains("has no length bound")), "{d:?}");
 }
