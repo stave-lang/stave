@@ -1,0 +1,675 @@
+// Contract summaries of a function read off its own body by folding alone: `pre` / `entry` /
+// `safe` rows for `requires` checks, `post` / `post_at` rows for `ensures` checks across
+// reachable returns, and module-wide `Claims` / `Summaries` caches.
+import arith;
+import bfacts_fold;
+import cfg;
+import generated.ir_text_terminals as ops;
+import model;
+import prims.col;
+import prims.perm;
+import prims.sort;
+import std.idx;
+import std.vec;
+import witness;
+
+const NONE: u32 = idx.NONE;
+
+pub struct Summaries {
+    pub claims: witness.Claims,
+    pub ent_lo: vec.Vec<u32>,
+    pub ent_n: vec.Vec<u32>,
+    pub ent_inst: vec.Vec<u32>,
+}
+
+struct Held {
+    block: u32,
+    goal: bfacts_fold.Goal,
+    a_node: u32,
+    a_khi: u64,
+    a_klo: u64,
+    b_node: u32,
+    b_khi: u64,
+    b_klo: u64,
+}
+
+impl Copy for Held {}
+
+struct PostRow {
+    ak: u8,
+    ai: u32,
+    bk: u8,
+    bi: u32,
+    whi: u64,
+    wlo: u64,
+}
+
+impl Copy for PostRow {}
+
+struct PostAtRec {
+    row: u32,
+    blk: u32,
+    elo: u32,
+    en: u32,
+}
+
+impl Copy for PostAtRec {}
+
+pub fn claims_new(nf: usize) -> witness.Claims {
+    return witness.Claims.{
+        has_sum: col.filled(nf, false),
+        pre_lo: col.filled(nf, 0u32),
+        pre_n: col.filled(nf, 0u32),
+        pre_ak: vec.Vec::<u8>.new(),
+        pre_ai: vec.Vec::<u32>.new(),
+        pre_bk: vec.Vec::<u8>.new(),
+        pre_bi: vec.Vec::<u32>.new(),
+        pre_whi: vec.Vec::<u64>.new(),
+        pre_wlo: vec.Vec::<u64>.new(),
+        pre_entry: vec.Vec::<u32>.new(),
+        post_lo: col.filled(nf, 0u32),
+        post_n: col.filled(nf, 0u32),
+        post_ak: vec.Vec::<u8>.new(),
+        post_ai: vec.Vec::<u32>.new(),
+        post_bk: vec.Vec::<u8>.new(),
+        post_bi: vec.Vec::<u32>.new(),
+        post_whi: vec.Vec::<u64>.new(),
+        post_wlo: vec.Vec::<u64>.new(),
+    };
+}
+
+pub fn states_witness(w: &witness.FnWitness) -> bool {
+    return w.pre_ak.len() > 0 || w.ent_inst.len() > 0 || w.sf_inst.len() > 0 || w.post_ak.len() > 0;
+}
+
+fn param_term(m: &model.Module, bm: &bfacts_fold.BodyMap, node: u32) -> (bool, u8, u32) {
+    if bm.nb == 0 { return (false, 0, 0); }
+    let (nk, id, _) = bfacts_fold.node_of(node);
+    if nk == witness.ND_ZERO { return (true, witness.TM_ZERO, 0); }
+    if nk == witness.ND_FIELD { return (false, 0, 0); }
+    let pv = m.blk_val_lo.as_slice()[bm.blo];
+    let pn = m.blk_param_n.as_slice()[bm.blo];
+    if id < pv || id >= pv + pn { return (false, 0, 0); }
+    let idx = id - pv;
+    return (true, if nk == witness.ND_VAL then witness.TM_PARAM else witness.TM_LENPARAM, idx);
+}
+
+fn own_node(m: &model.Module, bm: &bfacts_fold.BodyMap, tk: u8, ti: u32) -> (bool, u8, u32, u32) {
+    if tk == witness.TM_ZERO { return (true, witness.ND_ZERO, 0, 0); }
+    if bm.nb == 0 || ti >= m.blk_param_n.as_slice()[bm.blo] { return (false, 0, 0, 0); }
+    let p = m.blk_val_lo.as_slice()[bm.blo] + ti;
+    if tk == witness.TM_PARAM { return (true, witness.ND_VAL, p, 0); }
+    if tk == witness.TM_LENPARAM { return (true, witness.ND_LEN, p, 0); }
+    return (false, 0, 0, 0);
+}
+
+fn range_of(m: &model.Module, bm: &bfacts_fold.BodyMap, node: u32) -> (bool, u32, arith.I128, arith.I128) {
+    let (nk, v, _) = bfacts_fold.node_of(node);
+    if nk != witness.ND_VAL { return (false, 0, arith.I128_ZERO, arith.I128_ZERO); }
+    let (ok, sgn, bits) = bfacts_fold.int_ty(m, bm, v);
+    if !ok { return (false, 0, arith.I128_ZERO, arith.I128_ZERO); }
+    let (lo, hi) = arith.i128_int_range(bits, sgn);
+    return (true, v, lo, hi);
+}
+
+fn param_range(m: &model.Module, bm: &bfacts_fold.BodyMap, i: u32) -> (bool, u32, arith.I128, arith.I128) {
+    if bm.nb == 0 || i >= m.blk_param_n.as_slice()[bm.blo] { return (false, 0, arith.I128_ZERO, arith.I128_ZERO); }
+    let p = m.blk_val_lo.as_slice()[bm.blo] + i;
+    return range_of(m, bm, bfacts_fold.val_node(p));
+}
+
+fn passed_at_returns(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, c: bfacts_fold.ContractCheck) -> bool {
+    let b = bm.blo + c.branch as usize;
+    if m.blk_tkind.as_slice()[b] != model.TM_CBR || m.blk_tgt_n.as_slice()[b] < 2 { return false; }
+    let t = m.tgt_blk.as_slice()[m.blk_tgt_lo.as_slice()[b] as usize] as usize;
+    let (ok_e, _, pol) = g.edge_cond(m, bm.blo, t);
+    if !ok_e || !pol { return false; }
+    let mut has_ret = false;
+    for u in 0..bm.nb {
+        if g.reach.as_slice()[u] && m.blk_tkind.as_slice()[bm.blo + u] == model.TM_RET {
+            has_ret = true;
+            if !g.dominates(t, u) { return false; }
+        }
+    }
+    return has_ret;
+}
+
+fn push_pre(w: &mut witness.FnWitness, ak: u8, ai: u32, bk: u8, bi: u32, weight: arith.I128, entry: u32, half: u8) {
+    w.pre_ak.push(ak);
+    w.pre_ai.push(ai);
+    w.pre_bk.push(bk);
+    w.pre_bi.push(bi);
+    w.pre_whi.push(weight.hi);
+    w.pre_wlo.push(weight.lo);
+    w.pre_entry.push(entry);
+    w.pre_half.push(half);
+}
+
+fn clear_entry_summary(w: &mut witness.FnWitness, e_start: usize, pre_start: usize, ent_start: usize, sf_start: usize) {
+    bfacts_fold.truncate_edges(w, e_start);
+    w.pre_ak.truncate(pre_start);
+    w.pre_ai.truncate(pre_start);
+    w.pre_bk.truncate(pre_start);
+    w.pre_bi.truncate(pre_start);
+    w.pre_whi.truncate(pre_start);
+    w.pre_wlo.truncate(pre_start);
+    w.pre_entry.truncate(pre_start);
+    w.pre_half.truncate(pre_start);
+    w.ent_inst.truncate(ent_start);
+    w.ent_site.truncate(ent_start);
+    w.ent_elo.truncate(ent_start);
+    w.ent_en.truncate(ent_start);
+    w.ent_alo.truncate(ent_start);
+    w.ent_an.truncate(ent_start);
+    w.sf_inst.truncate(sf_start);
+    w.sf_lolo.truncate(sf_start);
+    w.sf_lon.truncate(sf_start);
+    w.sf_hilo.truncate(sf_start);
+    w.sf_hin.truncate(sf_start);
+}
+
+fn entry_rows(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, contracts: &[bfacts_fold.ContractCheck], w: &mut witness.FnWitness) -> bool {
+    let first = w.e_fk.len();
+    let ent_start = w.ent_inst.len();
+    for ci in 0..contracts.len() {
+        let c = contracts[ci];
+        if c.clause != bfacts_fold.CL_REQ { continue; }
+        let goals = bfacts_fold.goals_of(m, bm, c.cond);
+        if goals.n == 0 { return false; }
+        let passed = passed_at_returns(m, bm, g, c);
+        let mut proofs_lo = [0u32; 2];
+        let mut proofs_n = [0u32; 2];
+        for half in 0..goals.n as usize {
+            let goal = if half == 0 then goals.g0 else goals.g1;
+            let mark = w.e_fk.len();
+            let (ok_a, ta) = bfacts_fold.fold(m, bm, goal.lo, true, w);
+            let (ok_b, tb) = bfacts_fold.fold_no_emit(m, bm, goal.hi);
+            if !ok_a || !ok_b { return false; }
+            let (ok_w1, w1) = arith.i128_checked_sub(bfacts_fold.term_k(tb), bfacts_fold.term_k(ta));
+            let (ok_w2, w_val) = if ok_w1 && goal.is_lt then arith.i128_checked_sub(w1, arith.I128_ONE) else (ok_w1, w1);
+            if !ok_w2 { return false; }
+            let (ok_pa, pa_k, pa_i) = param_term(m, bm, ta.node);
+            let (ok_pb, pb_k, pb_i) = param_term(m, bm, tb.node);
+            if !ok_pa || !ok_pb { return false; }
+            let clause = w.pre_ak.len() as% u32;
+            let entry = if passed then (w.ent_inst.len() as% u32) else witness.NO_BLOCK;
+            push_pre(w, pa_k, pa_i, pb_k, pb_i, w_val, entry, half as% u8);
+            let (fka, faa, fba) = bfacts_fold.node_of(ta.node);
+            let (fkb, fab, fbb) = bfacts_fold.node_of(tb.node);
+            bfacts_fold.push_edge(w, fka, faa, fba, fkb, fab, fbb, w_val, witness.SRC_REQUIRES, clause, 0, 1);
+            bfacts_fold.up(m, bm, goal.hi, w);
+            proofs_lo[half] = mark as% u32;
+            proofs_n[half] = (w.e_fk.len() - mark) as% u32;
+        }
+        w.ent_inst.push(c.call);
+        w.ent_site.push(m.ins_site.as_slice()[bm.inst_row.as_slice()[c.call as usize] as usize]);
+        w.ent_elo.push(proofs_lo[0]);
+        w.ent_en.push(proofs_n[0]);
+        w.ent_alo.push(proofs_lo[1]);
+        w.ent_an.push(proofs_n[1]);
+    }
+    if w.ent_inst.len() > ent_start { safe_rows(m, bm, first, w); }
+    return true;
+}
+
+pub fn safe_rows(m: &model.Module, bm: &bfacts_fold.BodyMap, first: usize, w: &mut witness.FnWitness) {
+    let mut insts = vec.Vec::<u32>.new();
+    for i in first..w.e_fk.len() {
+        if w.e_sk.as_slice()[i] == witness.SRC_ARITH { insts.push(w.e_sa.as_slice()[i]); }
+    }
+    if insts.len() == 0 { return; }
+    let ord = sort.sort_perm(insts.as_slice());
+    let sorted = perm.gather(insts.as_slice(), ord.as_slice());
+    let mut prev = NONE;
+    for i in 0..sorted.len() {
+        let d = sorted.as_slice()[i];
+        if d == prev { continue; }
+        prev = d;
+        safe_row(m, bm, d, w);
+    }
+}
+
+fn bound_above(m: &model.Module, bm: &bfacts_fold.BodyMap, node: u32, me_k: u8, me_i: u32, bound: arith.I128, w: &mut witness.FnWitness) {
+    if node == bfacts_fold.ZERO { return; }
+    let (ok_r, v, _, max_v) = range_of(m, bm, node);
+    if ok_r && arith.i128_le(max_v, bound) {
+        bfacts_fold.push_edge(w, witness.ND_VAL, v, 0, witness.ND_ZERO, 0, 0, max_v, witness.SRC_RANGE, v, 0, 1);
+        return;
+    }
+    let (fk, fa, fb) = bfacts_fold.node_of(node);
+    let n_pre = w.pre_ak.len();
+    for clause in 0..n_pre {
+        if w.pre_ak.as_slice()[clause] != me_k || w.pre_ai.as_slice()[clause] != me_i { continue; }
+        let bk = w.pre_bk.as_slice()[clause];
+        let bi = w.pre_bi.as_slice()[clause];
+        let rw = arith.I128.{ hi: w.pre_whi.as_slice()[clause], lo: w.pre_wlo.as_slice()[clause] };
+        let (ok_to, tk, ta, tb) = own_node(m, bm, bk, bi);
+        if !ok_to { continue; }
+        if bk == witness.TM_ZERO && arith.i128_le(rw, bound) {
+            bfacts_fold.push_edge(w, fk, fa, fb, tk, ta, tb, rw, witness.SRC_REQUIRES, clause as% u32, 0, 1);
+            return;
+        }
+        if bk == witness.TM_PARAM {
+            let (ok_pr, q, _, q_max) = param_range(m, bm, bi);
+            let (ok_sum, sum_w) = if ok_pr then arith.i128_checked_add(rw, q_max) else (false, arith.I128_ZERO);
+            if ok_sum && arith.i128_le(sum_w, bound) {
+                bfacts_fold.push_edge(w, fk, fa, fb, tk, ta, tb, rw, witness.SRC_REQUIRES, clause as% u32, 0, 1);
+                bfacts_fold.push_edge(w, witness.ND_VAL, q, 0, witness.ND_ZERO, 0, 0, q_max, witness.SRC_RANGE, q, 0, 1);
+                return;
+            }
+        }
+    }
+    let clause = w.pre_ak.len() as% u32;
+    push_pre(w, me_k, me_i, witness.TM_ZERO, 0, bound, witness.NO_BLOCK, 0);
+    bfacts_fold.push_edge(w, fk, fa, fb, witness.ND_ZERO, 0, 0, bound, witness.SRC_REQUIRES, clause, 0, 1);
+}
+
+fn bound_below(m: &model.Module, bm: &bfacts_fold.BodyMap, node: u32, me_k: u8, me_i: u32, bound: arith.I128, w: &mut witness.FnWitness) {
+    if node == bfacts_fold.ZERO { return; }
+    let (ok_r, v, min_v, _) = range_of(m, bm, node);
+    let (ok_neg, nmin) = if ok_r then arith.i128_checked_neg(min_v) else (false, arith.I128_ZERO);
+    if ok_neg && arith.i128_le(nmin, bound) {
+        bfacts_fold.push_edge(w, witness.ND_ZERO, 0, 0, witness.ND_VAL, v, 0, nmin, witness.SRC_RANGE, v, 0, 1);
+        return;
+    }
+    let (tk, ta, tb) = bfacts_fold.node_of(node);
+    let n_pre = w.pre_ak.len();
+    for clause in 0..n_pre {
+        if w.pre_bk.as_slice()[clause] != me_k || w.pre_bi.as_slice()[clause] != me_i { continue; }
+        let ak = w.pre_ak.as_slice()[clause];
+        let ai = w.pre_ai.as_slice()[clause];
+        let rw = arith.I128.{ hi: w.pre_whi.as_slice()[clause], lo: w.pre_wlo.as_slice()[clause] };
+        let (ok_fr, fk, fa, fb) = own_node(m, bm, ak, ai);
+        if !ok_fr { continue; }
+        if ak == witness.TM_ZERO && arith.i128_le(rw, bound) {
+            bfacts_fold.push_edge(w, fk, fa, fb, tk, ta, tb, rw, witness.SRC_REQUIRES, clause as% u32, 0, 1);
+            return;
+        }
+        if ak == witness.TM_PARAM {
+            let (ok_pr, q, q_min, _) = param_range(m, bm, ai);
+            let (ok_nq, nq_min) = if ok_pr then arith.i128_checked_neg(q_min) else (false, arith.I128_ZERO);
+            let (ok_sub, sub_w) = if ok_nq then arith.i128_checked_sub(rw, q_min) else (false, arith.I128_ZERO);
+            if ok_sub && arith.i128_le(sub_w, bound) {
+                bfacts_fold.push_edge(w, witness.ND_ZERO, 0, 0, witness.ND_VAL, q, 0, nq_min, witness.SRC_RANGE, q, 0, 1);
+                bfacts_fold.push_edge(w, fk, fa, fb, tk, ta, tb, rw, witness.SRC_REQUIRES, clause as% u32, 0, 1);
+                return;
+            }
+        }
+    }
+    let clause = w.pre_ak.len() as% u32;
+    push_pre(w, witness.TM_ZERO, 0, me_k, me_i, bound, witness.NO_BLOCK, 0);
+    bfacts_fold.push_edge(w, witness.ND_ZERO, 0, 0, tk, ta, tb, bound, witness.SRC_REQUIRES, clause, 0, 1);
+}
+
+fn safe_row(m: &model.Module, bm: &bfacts_fold.BodyMap, d: u32, w: &mut witness.FnWitness) {
+    let row = bm.inst_row.as_slice()[d as usize] as usize;
+    let v = m.ins_res.as_slice()[row];
+    if v == NONE { return; }
+    let (ok_r, _, lo, hi) = range_of(m, bm, bfacts_fold.val_node(v));
+    if !ok_r { return; }
+    let op = m.ins_op.as_slice()[row];
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let on = m.ins_opnd_n.as_slice()[row] as usize;
+    if on != 2 { return; }
+    let ox = bfacts_fold.opnd_at(m, ol);
+    let oy = bfacts_fold.opnd_at(m, ol + 1);
+    let (ok_cx, cx) = bfacts_fold.small_const(m, bm, ox);
+    let (ok_cy, cy) = bfacts_fold.small_const(m, bm, oy);
+    let fx = ok_cx && arith.i128_le(lo, cx) && arith.i128_le(cx, hi);
+    let fy = ok_cy && arith.i128_le(lo, cy) && arith.i128_le(cy, hi);
+    let mut x = ox;
+    let mut c = arith.I128_ZERO;
+    if op == ops.IR_T_KW_ADD {
+        if fy {
+            c = cy;
+        } else if fx {
+            x = oy;
+            c = cx;
+        } else {
+            return;
+        }
+    } else if op == ops.IR_T_KW_SUB && fy {
+        let (ok_n, nc) = arith.i128_checked_neg(cy);
+        if !ok_n { return; }
+        c = nc;
+    } else {
+        return;
+    }
+    let (ok_t, tx) = bfacts_fold.fold_no_emit(m, bm, x);
+    if !ok_t { return; }
+    let (ok_m, me_k, me_i) = param_term(m, bm, tx.node);
+    if !ok_m { return; }
+    let tk = bfacts_fold.term_k(tx);
+    let (ok_a1, a1) = arith.i128_checked_sub(hi, tk);
+    let (ok_ab, above) = if ok_a1 then arith.i128_checked_sub(a1, c) else (false, arith.I128_ZERO);
+    let (ok_b1, b1) = arith.i128_checked_add(tk, c);
+    let (ok_bl, below) = if ok_b1 then arith.i128_checked_sub(b1, lo) else (false, arith.I128_ZERO);
+    if !ok_ab || !ok_bl { return; }
+    if tx.node == bfacts_fold.ZERO && (arith.i128_is_neg(above) || arith.i128_is_neg(below)) { return; }
+    let mark = w.e_fk.len();
+    bfacts_fold.down(m, bm, x, w);
+    bound_above(m, bm, tx.node, me_k, me_i, above, w);
+    let mid = w.e_fk.len();
+    bound_below(m, bm, tx.node, me_k, me_i, below, w);
+    bfacts_fold.up(m, bm, x, w);
+    let end = w.e_fk.len();
+    w.sf_inst.push(d);
+    w.sf_hilo.push(mark as% u32);
+    w.sf_hin.push((mid - mark) as% u32);
+    w.sf_lolo.push(mid as% u32);
+    w.sf_lon.push((end - mid) as% u32);
+}
+
+fn ret_value(m: &model.Module, bm: &bfacts_fold.BodyMap, r: usize) -> u32 {
+    let b = bm.blo + r;
+    if m.blk_tkind.as_slice()[b] != model.TM_RET { return NONE; }
+    let top = m.blk_topnd.as_slice()[b];
+    if top == NONE || m.opnd_kind.as_slice()[top as usize] != model.O_VALUE { return NONE; }
+    return m.opnd_id.as_slice()[top as usize];
+}
+
+fn held_at(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, contracts: &[bfacts_fold.ContractCheck], r: usize, w: &mut witness.FnWitness, out: &mut vec.Vec<Held>) {
+    let stop = ret_value(m, bm, r);
+    for ci in 0..contracts.len() {
+        let c = contracts[ci];
+        if c.clause != bfacts_fold.CL_ENS { continue; }
+        let pb = bm.blo + c.branch as usize;
+        if m.blk_tkind.as_slice()[pb] != model.TM_CBR || m.blk_tgt_n.as_slice()[pb] < 1 { continue; }
+        let t = m.tgt_blk.as_slice()[m.blk_tgt_lo.as_slice()[pb] as usize] as usize;
+        let (ok_e, _, pol) = g.edge_cond(m, bm.blo, t);
+        if !ok_e || !pol || !g.dominates(t, r) { continue; }
+        let goals = bfacts_fold.goals_of(m, bm, c.cond);
+        for half in 0..goals.n as usize {
+            let goal = if half == 0 then goals.g0 else goals.g1;
+            let (ok_a, ta) = bfacts_fold.side_term_to(m, bm, bfacts_fold.side_val(goal.lo), stop, w);
+            let (ok_b, tb) = bfacts_fold.side_term_to(m, bm, bfacts_fold.side_val(goal.hi), stop, w);
+            if ok_a && ok_b {
+                out.push(Held.{ block: t as% u32, goal: goal, a_node: ta.node, a_khi: ta.khi, a_klo: ta.klo, b_node: tb.node, b_khi: tb.khi, b_klo: tb.klo });
+            }
+        }
+    }
+}
+
+fn held_w(h: Held) -> (bool, arith.I128) {
+    let a = arith.I128.{ hi: h.a_khi, lo: h.a_klo };
+    let b = arith.I128.{ hi: h.b_khi, lo: h.b_klo };
+    let (ok, d) = arith.i128_checked_sub(b, a);
+    if !ok { return (false, arith.I128_ZERO); }
+    if !h.goal.is_lt { return (true, d); }
+    return arith.i128_checked_sub(d, arith.I128_ONE);
+}
+
+fn post_term(m: &model.Module, bm: &bfacts_fold.BodyMap, result: u32, node: u32) -> (bool, u8, u32) {
+    if result != NONE && node == bfacts_fold.val_node(result) { return (true, witness.TM_RESULT, 0); }
+    if result != NONE && node == bfacts_fold.len_node(result) { return (true, witness.TM_LENRESULT, 0); }
+    return param_term(m, bm, node);
+}
+
+fn same_post_row(a: PostRow, b: PostRow) -> bool {
+    return a.ak == b.ak && a.ai == b.ai && a.bk == b.bk && a.bi == b.bi && a.whi == b.whi && a.wlo == b.wlo;
+}
+
+fn post_at_side(m: &model.Module, bm: &bfacts_fold.BodyMap, ret: u32, tk: u8, ti: u32) -> (bool, u32, arith.I128) {
+    if tk == witness.TM_ZERO { return (true, bfacts_fold.ZERO, arith.I128_ZERO); }
+    if tk == witness.TM_PARAM {
+        if bm.nb == 0 || ti >= m.blk_param_n.as_slice()[bm.blo] { return (false, 0, arith.I128_ZERO); }
+        return (true, bfacts_fold.val_node(m.blk_val_lo.as_slice()[bm.blo] + ti), arith.I128_ZERO);
+    }
+    if tk == witness.TM_LENPARAM {
+        if bm.nb == 0 || ti >= m.blk_param_n.as_slice()[bm.blo] { return (false, 0, arith.I128_ZERO); }
+        return (true, bfacts_fold.len_node(m.blk_val_lo.as_slice()[bm.blo] + ti), arith.I128_ZERO);
+    }
+    if ret == NONE { return (false, 0, arith.I128_ZERO); }
+    let ro = bfacts_fold.opnd_at(m, ret as usize);
+    if tk == witness.TM_RESULT {
+        if ro.kind == model.O_VALUE { return (true, bfacts_fold.val_node(ro.id), arith.I128_ZERO); }
+        let (ok_c, c) = bfacts_fold.small_const(m, bm, ro);
+        return if ok_c then (true, bfacts_fold.ZERO, c) else (false, 0, arith.I128_ZERO);
+    }
+    if tk == witness.TM_LENRESULT && ro.kind == model.O_VALUE {
+        return (true, bfacts_fold.len_node(ro.id), arith.I128_ZERO);
+    }
+    return (false, 0, arith.I128_ZERO);
+}
+
+fn post_at(m: &model.Module, bm: &bfacts_fold.BodyMap, row: PostRow, r: usize, held: &[Held], w: &mut witness.FnWitness) -> bool {
+    let b = bm.blo + r;
+    if m.blk_tkind.as_slice()[b] != model.TM_RET { return false; }
+    let ret = m.blk_topnd.as_slice()[b];
+    let (ok_a, a_node, a_k) = post_at_side(m, bm, ret, row.ak, row.ai);
+    let (ok_b, b_node, b_k) = post_at_side(m, bm, ret, row.bk, row.bi);
+    if !ok_a || !ok_b { return false; }
+    let rw = arith.I128.{ hi: row.whi, lo: row.wlo };
+    let (ok_w1, w1) = arith.i128_checked_add(rw, b_k);
+    let (ok_w2, w_val) = if ok_w1 then arith.i128_checked_sub(w1, a_k) else (false, arith.I128_ZERO);
+    if !ok_w2 { return false; }
+    if a_node == b_node { return !arith.i128_is_neg(w_val); }
+    let mut found = NONE;
+    for hi in 0..held.len() {
+        let h = held[hi];
+        if h.a_node != a_node || h.b_node != b_node { continue; }
+        let (ok_hw, hw) = held_w(h);
+        if ok_hw && arith.i128_le(hw, w_val) {
+            found = hi as% u32;
+            break;
+        }
+    }
+    if found == NONE { return false; }
+    let h = held[found as usize];
+    let stop = ret_value(m, bm, r);
+    let (ok_wl, fkl, fal, fbl, klo) = bfacts_fold.written(m, bm, h.goal.lo);
+    let (ok_wh, fkh, fah, fbh, khi) = bfacts_fold.written(m, bm, h.goal.hi);
+    if !ok_wl || !ok_wh { return false; }
+    let (ok_ew1, ew1) = arith.i128_checked_sub(khi, klo);
+    let (ok_ew2, ew) = if ok_ew1 && h.goal.is_lt then arith.i128_checked_sub(ew1, arith.I128_ONE) else (ok_ew1, ew1);
+    if !ok_ew2 { return false; }
+    bfacts_fold.side_up(m, bm, bfacts_fold.side_val(h.goal.lo), stop, w);
+    bfacts_fold.push_edge(w, fkl, fal, fbl, fkh, fah, fbh, ew, witness.SRC_BRANCH, h.block, 0, 1);
+    bfacts_fold.side_down(m, bm, bfacts_fold.side_val(h.goal.hi), stop, w);
+    return true;
+}
+
+pub fn post_rows(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, contracts: &[bfacts_fold.ContractCheck], w: &mut witness.FnWitness) {
+    let mut rets = vec.Vec::<u32>.new();
+    for u in 0..bm.nb {
+        if g.reach.as_slice()[u] && m.blk_tkind.as_slice()[bm.blo + u] == model.TM_RET { rets.push(u as% u32); }
+    }
+    if rets.len() == 0 || rets.len() > witness.SUMMARY_RETURNS { return; }
+    let mut held_lo = vec.Vec::<u32>.with_capacity(rets.len());
+    let mut held_n = vec.Vec::<u32>.with_capacity(rets.len());
+    let mut held_buf = vec.Vec::<Held>.new();
+    let mut base: usize = 0;
+    let mut found_own = false;
+    for j in 0..rets.len() {
+        let r = rets.as_slice()[j] as usize;
+        let lo = held_buf.len() as% u32;
+        held_at(m, bm, g, contracts, r, w, &mut held_buf);
+        held_lo.push(lo);
+        held_n.push((held_buf.len() as% u32) - lo);
+        if !found_own {
+            let rv = ret_value(m, bm, r);
+            if rv != NONE && !param_term(m, bm, bfacts_fold.val_node(rv)).0 {
+                base = j;
+                found_own = true;
+            }
+        }
+    }
+    let result = ret_value(m, bm, rets.as_slice()[base] as usize);
+    let mut rows = vec.Vec::<PostRow>.new();
+    let blo_h = held_lo.as_slice()[base] as usize;
+    let bn_h = held_n.as_slice()[base] as usize;
+    for hi in blo_h..blo_h + bn_h {
+        let h = held_buf.as_slice()[hi];
+        let (ok_a, ak, ai) = post_term(m, bm, result, h.a_node);
+        let (ok_b, bk, bi) = post_term(m, bm, result, h.b_node);
+        let (ok_w, wv) = held_w(h);
+        if !ok_a || !ok_b || !ok_w || (ak == bk && ai == bi) { continue; }
+        let row = PostRow.{ ak: ak, ai: ai, bk: bk, bi: bi, whi: wv.hi, wlo: wv.lo };
+        let mut seen = false;
+        for ri in 0..rows.len() {
+            if same_post_row(rows.as_slice()[ri], row) {
+                seen = true;
+                break;
+            }
+        }
+        if !seen { rows.push(row); }
+    }
+    let mut proofs = vec.Vec::<PostAtRec>.new();
+    for ri in 0..rows.len() {
+        let row = rows.as_slice()[ri];
+        let mark = w.e_fk.len();
+        let k = w.post_ak.len() as% u32;
+        proofs.clear();
+        let mut all = true;
+        for j in 0..rets.len() {
+            let r = rets.as_slice()[j] as usize;
+            let at = w.e_fk.len();
+            let hl = held_lo.as_slice()[j] as usize;
+            let hn = held_n.as_slice()[j] as usize;
+            if !post_at(m, bm, row, r, &held_buf.as_slice()[hl..hl + hn], w) {
+                all = false;
+                break;
+            }
+            proofs.push(PostAtRec.{ row: k, blk: r as% u32, elo: at as% u32, en: (w.e_fk.len() - at) as% u32 });
+        }
+        if all {
+            w.post_ak.push(row.ak);
+            w.post_ai.push(row.ai);
+            w.post_bk.push(row.bk);
+            w.post_bi.push(row.bi);
+            w.post_whi.push(row.whi);
+            w.post_wlo.push(row.wlo);
+            for pi in 0..proofs.len() {
+                let pa = proofs.as_slice()[pi];
+                w.pa_row.push(pa.row);
+                w.pa_blk.push(pa.blk);
+                w.pa_elo.push(pa.elo);
+                w.pa_en.push(pa.en);
+            }
+        } else {
+            bfacts_fold.truncate_edges(w, mark);
+        }
+    }
+}
+
+pub fn summarize_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, kr: u32, ke: u32, w: &mut witness.FnWitness) {
+    let contracts = bfacts_fold.contract_checks(m, bm, g, kr, ke);
+    let e_start = w.e_fk.len();
+    let pre_start = w.pre_ak.len();
+    let ent_start = w.ent_inst.len();
+    let sf_start = w.sf_inst.len();
+    if !entry_rows(m, bm, g, contracts.as_slice(), w) {
+        clear_entry_summary(w, e_start, pre_start, ent_start, sf_start);
+    }
+    post_rows(m, bm, g, contracts.as_slice(), w);
+}
+
+pub fn summarize(m: &model.Module, f: usize, g: &cfg.Cfg, kr: u32, ke: u32, w: &mut witness.FnWitness) {
+    let bm = bfacts_fold.body_map(m, f);
+    summarize_with_bm(m, &bm, g, kr, ke, w);
+}
+
+fn store_witness_claims(f: usize, w: &witness.FnWitness, cl: &mut witness.Claims) {
+    if !states_witness(w) { return; }
+    cl.has_sum.as_mut_slice()[f] = true;
+    cl.pre_lo.as_mut_slice()[f] = cl.pre_ak.len() as% u32;
+    cl.pre_n.as_mut_slice()[f] = w.pre_ak.len() as% u32;
+    cl.pre_ak.extend_from_slice(w.pre_ak.as_slice());
+    cl.pre_ai.extend_from_slice(w.pre_ai.as_slice());
+    cl.pre_bk.extend_from_slice(w.pre_bk.as_slice());
+    cl.pre_bi.extend_from_slice(w.pre_bi.as_slice());
+    cl.pre_whi.extend_from_slice(w.pre_whi.as_slice());
+    cl.pre_wlo.extend_from_slice(w.pre_wlo.as_slice());
+    cl.pre_entry.extend_from_slice(w.pre_entry.as_slice());
+    cl.post_lo.as_mut_slice()[f] = cl.post_ak.len() as% u32;
+    cl.post_n.as_mut_slice()[f] = w.post_ak.len() as% u32;
+    cl.post_ak.extend_from_slice(w.post_ak.as_slice());
+    cl.post_ai.extend_from_slice(w.post_ai.as_slice());
+    cl.post_bk.extend_from_slice(w.post_bk.as_slice());
+    cl.post_bi.extend_from_slice(w.post_bi.as_slice());
+    cl.post_whi.extend_from_slice(w.post_whi.as_slice());
+    cl.post_wlo.extend_from_slice(w.post_wlo.as_slice());
+}
+
+pub fn claim_func(m: &model.Module, f: usize, kr: u32, ke: u32, cl: &mut witness.Claims) {
+    if f >= cl.has_sum.len() || cl.has_sum.as_slice()[f] { return; }
+    if !bfacts_fold.has_contract(m, f, kr, ke) { return; }
+    let g = cfg.of(m, f);
+    let bm = bfacts_fold.body_map(m, f);
+    let mut w = bfacts_fold.new_witness(f as% u32, &g);
+    summarize_with_bm(m, &bm, &g, kr, ke, &mut w);
+    store_witness_claims(f, &w, cl);
+}
+
+pub fn claims_all(m: &model.Module, kr: u32, ke: u32) -> witness.Claims {
+    let nf = m.fns();
+    let mut cl = claims_new(nf);
+    for f in 0..nf {
+        claim_func(m, f, kr, ke, &mut cl);
+    }
+    return cl;
+}
+
+pub fn claims_from_module(m: &model.Module, kr: u32, ke: u32) -> witness.Claims {
+    if m.level == model.LEVEL_LOWERED { return claims_all(m, kr, ke); }
+    let nf = m.fns();
+    let mut cl = claims_new(nf);
+    if m.fn_claim_n.len() < nf { return cl; }
+    for f in 0..nf {
+        let lo = m.fn_claim_lo.as_slice()[f] as usize;
+        let n = m.fn_claim_n.as_slice()[f] as usize;
+        if n == 0 { continue; }
+        cl.has_sum.as_mut_slice()[f] = true;
+        cl.pre_lo.as_mut_slice()[f] = cl.pre_ak.len() as% u32;
+        cl.post_lo.as_mut_slice()[f] = cl.post_ak.len() as% u32;
+        let mut pn: u32 = 0;
+        let mut qn: u32 = 0;
+        for j in lo..lo + n {
+            let ck = m.claim_kind.as_slice()[j];
+            let wi = m.claim_w.as_slice()[j] as usize;
+            let whi = m.wide.hi.as_slice()[wi];
+            let wlo = m.wide.lo.as_slice()[wi];
+            if ck == model.CL_PRE || ck == model.CL_PRE_CHECKED {
+                cl.pre_ak.push(m.claim_a.as_slice()[j]);
+                cl.pre_ai.push(m.claim_ai.as_slice()[j]);
+                cl.pre_bk.push(m.claim_b.as_slice()[j]);
+                cl.pre_bi.push(m.claim_bi.as_slice()[j]);
+                cl.pre_whi.push(whi);
+                cl.pre_wlo.push(wlo);
+                cl.pre_entry.push(if ck == model.CL_PRE_CHECKED then 0u32 else witness.NO_BLOCK);
+                pn = pn + 1;
+            } else {
+                cl.post_ak.push(m.claim_a.as_slice()[j]);
+                cl.post_ai.push(m.claim_ai.as_slice()[j]);
+                cl.post_bk.push(m.claim_b.as_slice()[j]);
+                cl.post_bi.push(m.claim_bi.as_slice()[j]);
+                cl.post_whi.push(whi);
+                cl.post_wlo.push(wlo);
+                qn = qn + 1;
+            }
+        }
+        cl.pre_n.as_mut_slice()[f] = pn;
+        cl.post_n.as_mut_slice()[f] = qn;
+    }
+    return cl;
+}
+
+pub fn summarize_module(m: &model.Module, kr: u32, ke: u32) -> Summaries {
+    let nf = m.fns();
+    let mut cl = claims_new(nf);
+    let mut ent_lo = col.filled(nf, 0u32);
+    let mut ent_n = col.filled(nf, 0u32);
+    let mut ent_inst = vec.Vec::<u32>.new();
+    for f in 0..nf {
+        if !bfacts_fold.has_contract(m, f, kr, ke) { continue; }
+        let g = cfg.of(m, f);
+        let bm = bfacts_fold.body_map(m, f);
+        let mut w = bfacts_fold.new_witness(f as% u32, &g);
+        summarize_with_bm(m, &bm, &g, kr, ke, &mut w);
+        store_witness_claims(f, &w, &mut cl);
+        ent_lo.as_mut_slice()[f] = ent_inst.len() as% u32;
+        ent_n.as_mut_slice()[f] = w.ent_inst.len() as% u32;
+        ent_inst.extend_from_slice(w.ent_inst.as_slice());
+    }
+    return Summaries.{ claims: cl, ent_lo: ent_lo, ent_n: ent_n, ent_inst: ent_inst };
+}
