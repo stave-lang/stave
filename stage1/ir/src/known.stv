@@ -2,9 +2,32 @@
 // table stage0's `Known` comes from): a fn marked `known` is the item whose path is its path.
 import generated.known_items;
 import std.idx;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
+
+pub struct PanicIds {
+    pub req_fail: u32,
+    pub ens_fail: u32,
+}
+
+impl Copy for PanicIds {}
+
+pub fn panic_ids(kt: &Table) -> PanicIds {
+    return PanicIds.{
+        req_fail: kt.find(mem.str_bytes("runtime.panic.requires_failed")),
+        ens_fail: kt.find(mem.str_bytes("runtime.panic.ensures_failed")),
+    };
+}
+
+pub fn is_requires_failed(p: PanicIds, kn: u32) -> bool {
+    return kn != NONE && kn == p.req_fail;
+}
+
+pub fn is_contract_failed(p: PanicIds, kn: u32) -> bool {
+    return kn != NONE && (kn == p.req_fail || kn == p.ens_fail);
+}
 
 pub struct Table {
     path_off: vec.Vec<u32>,

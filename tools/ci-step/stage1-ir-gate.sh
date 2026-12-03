@@ -14,9 +14,8 @@
 #
 # Mutants: STAVE_IR_MUTANTS (default 4000) mutants of the round trip's texts of at most 64 KiB,
 # written with stage0's verdicts by the ignored stave-ir test `ir_text_mutants` (the reader fuzz
-# test's mutator); `stage1 ir check` on each must agree: accepted (stage0: accepted, or refused
-# only by the bounds audit, a step stage1 does not have), refused in lines or structure (an
-# `error:` line), or refused by the verifier (a `verify:` line).
+# test's mutator); `stage1 ir check` on each must agree: accepted, refused in lines or structure
+# (an `error:` line), or refused by the verifier or the bounds audit (a `verify:` line).
 #
 # Optimizer goldens, each run under the case's `limits` (one `--limit` per line), on `input.ir`
 # and on its `stage1 ir fmt` text, both byte-equal to the expected file: `--dump=inline` against
@@ -296,6 +295,42 @@ bytes=$(awk '$1 == "SAME" { s += $5 } END { print s + 0 }' "$OUT/result.txt")
 echo "stage1-ir-gate: round trip $same / $total texts equal ($bytes bytes) from $runs roots (shard $SHARD), $((end - start)) s; $empty empty files stage0 wrote (no text); $ices stage0 runs ended in a compiler bug"
 if grep -v '^SAME\|^EMPTY' "$OUT/result.txt"; then fail=1; fi
 
+# Lowered -> checked (`stage1 ir elide`): on every non-empty `lir.txt` of the round trip that has
+# stage0's `ir.txt` dump beside it, `stage1 ir elide` exits 0 and equals `ir.txt` byte for byte.
+find "$OUT/w" -name 'lir.txt' -size +0 | sort > "$OUT/elide-inputs.txt"
+elide_t0=$(date +%s)
+xargs -P "$(nproc)" -I '{}' sh -c '
+  d="$(dirname "$2")"
+  ir="$d/ir.txt"
+  [ -s "$ir" ] || exit 0
+  tm=$(basename "$d")
+  t="${tm%-*}"
+  m="${tm##*-}"
+  if "$1" ir elide "$2" > "$d/s1.checked" 2> "$d/s1.checked.err"; then
+    if cmp -s "$ir" "$d/s1.checked"; then
+      echo "SAME $t $m $(wc -c < "$ir") $2"
+    else
+      echo "DIFF $t $m $2 (first: $(cmp "$ir" "$d/s1.checked" 2>&1 | head -1))"
+    fi
+  else
+    echo "FAIL $t $m $2 ($(head -c 300 "$d/s1.checked.err" | tr "\n" " "))"
+  fi
+  rm -f "$d/s1.checked"' sh "$S1" '{}' < "$OUT/elide-inputs.txt" > "$OUT/elide.txt"
+elide_t1=$(date +%s)
+for t in x86_64-linux aarch64-linux; do
+  for m in debug release; do
+    n=$(awk -v t="$t" -v m="$m" '$2 == t && $3 == m' "$OUT/elide.txt" | wc -l)
+    [ "$n" -gt 0 ] || continue
+    s=$(awk -v t="$t" -v m="$m" '$1 == "SAME" && $2 == t && $3 == m' "$OUT/elide.txt" | wc -l)
+    echo "stage1-ir-gate: lowered -> checked $t $m: $s / $n texts equal stage0's ir dump"
+  done
+done
+etotal=$(wc -l < "$OUT/elide.txt")
+esame=$(grep -c '^SAME' "$OUT/elide.txt" || true)
+ebytes=$(awk '$1 == "SAME" { s += $4 } END { print s + 0 }' "$OUT/elide.txt")
+echo "stage1-ir-gate: lowered -> checked $esame / $etotal texts equal ($ebytes bytes), $((elide_t1 - elide_t0)) s"
+if grep -v '^SAME' "$OUT/elide.txt"; then fail=1; fi
+
 # Base passes (opt-passes.md section 9 "Base"): `stage1 ir opt --passes=base` on every `release`
 # `ir` text of the round trip that has stage0's `opt` dump beside it equals that dump byte for
 # byte; on every tests/opt case with a `passes` file it equals the case's `output.ir`.
@@ -393,7 +428,7 @@ seq 0 $((MUTANTS - 1)) | xargs -P "$(nproc)" -I K sh -c '
   elif grep -q ": error: " "$2/K.err"; then v=error
   else v="crash"; fi
   echo "K $v"' sh "$S1" "$MDIR" | sort > "$MDIR/stage1.txt"
-awk '{ v = $2; if (v == "audit") v = "accept"; if (v == "syntax" || v == "structure") v = "error"; print $1, v }' \
+awk '{ v = $2; if (v == "audit") v = "verify"; if (v == "syntax" || v == "structure") v = "error"; print $1, v }' \
   "$MDIR/verdicts.txt" | sort > "$MDIR/stage0.txt"
 agree=$(join "$MDIR/stage0.txt" "$MDIR/stage1.txt" | awk '$2 == $3' | wc -l)
 acc0=$(awk '$2 == "accept"' "$MDIR/stage0.txt" | wc -l)

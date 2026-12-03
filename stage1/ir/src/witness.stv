@@ -1,0 +1,205 @@
+// Check-removal witness data tables and constants: pure POD structures shared between the
+// prover and the isolated witness checker / check-removal modules.
+//
+// Zero procedures live in this module so neither side can share code through it.
+import prims.ragged;
+import std.vec;
+
+// Largest constant / offset magnitude allowed in witnesses: 2^64 = (1, 0) in i128 words.
+pub const MAX_CONST_HI: u64 = 1;
+pub const MAX_CONST_LO: u64 = 0;
+
+// Maximum chain of `not` instructions between a condition and its compare.
+pub const NOT_DEPTH: u32 = 8;
+
+// Maximum block count of a callee examined as asserting a parameter.
+pub const ASSERT_BLOCKS: usize = 16;
+
+// Unreachable / absent block index marker in `dom` and `Pre.entry`.
+pub const NO_BLOCK: u32 = 0xffff_ffff;
+
+// Largest multiplier allowed on a witness edge.
+pub const MAX_MUL: u32 = 65536;
+
+// Maximum reachable return blocks of a body whose summary carries post rows.
+pub const SUMMARY_RETURNS: usize = 16;
+
+// Edge budget per shortest-walk search in the bounds prover.
+pub const BOUNDS_STEP_LIMIT: u32 = 64;
+
+// Integer nodes a witness edge relates.
+pub const ND_ZERO: u8 = 0;
+pub const ND_VAL: u8 = 1;
+pub const ND_LEN: u8 = 2;
+pub const ND_FIELD: u8 = 3;
+
+// Summary row term tags (matching `model.RT_*`).
+pub const TM_ZERO: u8 = 0;
+pub const TM_PARAM: u8 = 1;
+pub const TM_LENPARAM: u8 = 2;
+pub const TM_RESULT: u8 = 3;
+pub const TM_LENRESULT: u8 = 4;
+
+// Edge provenance sources.
+pub const SRC_BRANCH: u8 = 0;
+pub const SRC_ASSERT: u8 = 1;
+pub const SRC_CHECK: u8 = 2;
+pub const SRC_ARITH: u8 = 3;
+pub const SRC_SLICE_LEN: u8 = 4;
+pub const SRC_SLICE_MAKE: u8 = 5;
+pub const SRC_SUB_SAT: u8 = 6;
+pub const SRC_RANGE: u8 = 7;
+pub const SRC_BITS: u8 = 8;
+pub const SRC_CAST: u8 = 9;
+pub const SRC_FIELD_LOAD: u8 = 10;
+pub const SRC_GETTER: u8 = 11;
+pub const SRC_REQUIRES: u8 = 12;
+pub const SRC_ENSURES: u8 = 13;
+pub const SRC_ARG: u8 = 14;
+
+// Witness rejection reasons (matching Stage0 Reject variant order).
+pub const RJ_CFG: u8 = 0;
+pub const RJ_NOT_A_CHECK: u8 = 1;
+pub const RJ_OPERAND: u8 = 2;
+pub const RJ_GOAL: u8 = 3;
+pub const RJ_SOURCE: u8 = 4;
+pub const RJ_EDGE: u8 = 5;
+pub const RJ_REGION: u8 = 6;
+pub const RJ_CHAIN: u8 = 7;
+pub const RJ_WEAK: u8 = 8;
+pub const RJ_OVERFLOW: u8 = 9;
+pub const RJ_SUMMARY: u8 = 10;
+pub const RJ_CALL: u8 = 11;
+pub const RJ_REPEATED: u8 = 12;
+
+// Flat columns for one body's check-removal witness, summary, and call decisions.
+// Instruction indices are body-local in block order; spans (`*lo`, `*n`) index `e_*` or `cg_*`.
+pub struct FnWitness {
+    pub func: u32,
+    pub dom: vec.Vec<u32>,
+    pub rm_inst: vec.Vec<u32>,
+    pub rm_site: vec.Vec<u32>,
+    pub rm_elo: vec.Vec<u32>,
+    pub rm_en: vec.Vec<u32>,
+    pub rm_alo: vec.Vec<u32>,
+    pub rm_an: vec.Vec<u32>,
+    pub rf_inst: vec.Vec<u32>,
+    pub rf_site: vec.Vec<u32>,
+    pub rf_elo: vec.Vec<u32>,
+    pub rf_en: vec.Vec<u32>,
+    pub rf_half: vec.Vec<u8>,
+    pub e_fk: vec.Vec<u8>,
+    pub e_fa: vec.Vec<u32>,
+    pub e_fb: vec.Vec<u32>,
+    pub e_tk: vec.Vec<u8>,
+    pub e_ta: vec.Vec<u32>,
+    pub e_tb: vec.Vec<u32>,
+    pub e_whi: vec.Vec<u64>,
+    pub e_wlo: vec.Vec<u64>,
+    pub e_sk: vec.Vec<u8>,
+    pub e_sa: vec.Vec<u32>,
+    pub e_sb: vec.Vec<u32>,
+    pub e_mul: vec.Vec<u32>,
+    pub pre_ak: vec.Vec<u8>,
+    pub pre_ai: vec.Vec<u32>,
+    pub pre_bk: vec.Vec<u8>,
+    pub pre_bi: vec.Vec<u32>,
+    pub pre_whi: vec.Vec<u64>,
+    pub pre_wlo: vec.Vec<u64>,
+    pub pre_entry: vec.Vec<u32>,
+    pub pre_half: vec.Vec<u8>,
+    pub ent_inst: vec.Vec<u32>,
+    pub ent_site: vec.Vec<u32>,
+    pub ent_elo: vec.Vec<u32>,
+    pub ent_en: vec.Vec<u32>,
+    pub ent_alo: vec.Vec<u32>,
+    pub ent_an: vec.Vec<u32>,
+    pub sf_inst: vec.Vec<u32>,
+    pub sf_lolo: vec.Vec<u32>,
+    pub sf_lon: vec.Vec<u32>,
+    pub sf_hilo: vec.Vec<u32>,
+    pub sf_hin: vec.Vec<u32>,
+    pub post_ak: vec.Vec<u8>,
+    pub post_ai: vec.Vec<u32>,
+    pub post_bk: vec.Vec<u8>,
+    pub post_bi: vec.Vec<u32>,
+    pub post_whi: vec.Vec<u64>,
+    pub post_wlo: vec.Vec<u64>,
+    pub pa_row: vec.Vec<u32>,
+    pub pa_blk: vec.Vec<u32>,
+    pub pa_elo: vec.Vec<u32>,
+    pub pa_en: vec.Vec<u32>,
+    pub cp_inst: vec.Vec<u32>,
+    pub cp_site: vec.Vec<u32>,
+    pub cp_rlo: vec.Vec<u32>,
+    pub cp_rn: vec.Vec<u32>,
+    pub cg_lo: vec.Vec<u32>,
+    pub cg_n: vec.Vec<u32>,
+    pub cr_inst: vec.Vec<u32>,
+    pub cr_site: vec.Vec<u32>,
+    pub cr_row: vec.Vec<u32>,
+    pub cr_elo: vec.Vec<u32>,
+    pub cr_en: vec.Vec<u32>,
+}
+
+// Accepted witness result emitted by `wcheck` and consumed by `wremove`; `set` seals provenance
+// across a single validation run.
+pub struct Checked {
+    pub func: u32,
+    pub insts: vec.Vec<u32>,
+    pub jumps: vec.Vec<u32>,
+    pub refuted: vec.Vec<u32>,
+    pub entry: vec.Vec<u32>,
+    pub safe: vec.Vec<u32>,
+    pub calls: vec.Vec<u32>,
+    pub call_refuted: vec.Vec<u32>,
+    pub has_sum: bool,
+    pub pre_ak: vec.Vec<u8>,
+    pub pre_ai: vec.Vec<u32>,
+    pub pre_bk: vec.Vec<u8>,
+    pub pre_bi: vec.Vec<u32>,
+    pub pre_whi: vec.Vec<u64>,
+    pub pre_wlo: vec.Vec<u64>,
+    pub pre_entry: vec.Vec<u32>,
+    pub post_ak: vec.Vec<u8>,
+    pub post_ai: vec.Vec<u32>,
+    pub post_bk: vec.Vec<u8>,
+    pub post_bi: vec.Vec<u32>,
+    pub post_whi: vec.Vec<u64>,
+    pub post_wlo: vec.Vec<u64>,
+    pub set: u64,
+}
+
+// Summary of check deletion, unchecked-entry cloning, and post-removal quiet instructions.
+pub struct Removal {
+    pub refused: u32,
+    pub unchecked_from: vec.Vec<u32>,
+    pub unchecked_to: vec.Vec<u32>,
+    pub proved_caller: vec.Vec<u32>,
+    pub proved_callee: vec.Vec<u32>,
+    pub entry_fn: vec.Vec<u32>,
+    pub entry_quiet: ragged.Ragged<u32>,
+    pub edited: vec.Vec<bool>,
+}
+
+// Module-wide flat summary cache read during bounds proof search and audit.
+pub struct Claims {
+    pub has_sum: vec.Vec<bool>,
+    pub pre_lo: vec.Vec<u32>,
+    pub pre_n: vec.Vec<u32>,
+    pub pre_ak: vec.Vec<u8>,
+    pub pre_ai: vec.Vec<u32>,
+    pub pre_bk: vec.Vec<u8>,
+    pub pre_bi: vec.Vec<u32>,
+    pub pre_whi: vec.Vec<u64>,
+    pub pre_wlo: vec.Vec<u64>,
+    pub pre_entry: vec.Vec<u32>,
+    pub post_lo: vec.Vec<u32>,
+    pub post_n: vec.Vec<u32>,
+    pub post_ak: vec.Vec<u8>,
+    pub post_ai: vec.Vec<u32>,
+    pub post_bk: vec.Vec<u8>,
+    pub post_bi: vec.Vec<u32>,
+    pub post_whi: vec.Vec<u64>,
+    pub post_wlo: vec.Vec<u64>,
+}

@@ -1,11 +1,60 @@
-// Loading IR text (contracts/checked-ir.md "Loading"), the steps this library has: lines and
-// structure (`read`), then verification (`verify`), each only when the one before had no fault.
-// Not here: the removal of proven checks at level `lowered` (step 4) and the bounds audit (step 5).
+// Loading IR text (contracts/checked-ir.md "Loading"), steps 1–3 and 5: lines and structure
+// (`read`), verification (`verify`), and below level `opt` the bounds audit (`baudit`), each only
+// when the step before had no fault. Step 4 (`bfindings.remove_proven_checks`) runs on canonical
+// `lowered` modules in the driver commands.
+import baudit;
+import bsummary;
+import errs;
+import known;
+import model;
 import read;
 import verify;
 
-pub fn load(src: &[u8]) -> read.Loaded {
+fn inst_line(ld: &read.Loaded, f: usize, loc0: usize) -> u32 {
+    if f < ld.m.fns() && ld.m.has_body(f) {
+        let blo = ld.m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = ld.m.fn_blk_n.as_slice()[f] as usize;
+        let mut loc = loc0;
+        for b in blo..blo + nb {
+            let n = ld.m.blk_ins_n.as_slice()[b] as usize;
+            if loc < n {
+                let row = ld.m.blk_ins_lo.as_slice()[b] as usize + loc;
+                if row < ld.ins_line.len() && ld.ins_line.as_slice()[row] != 0 {
+                    return ld.ins_line.as_slice()[row];
+                }
+                break;
+            }
+            loc = loc - n;
+        }
+    }
+    if f < ld.fn_line.len() && ld.fn_line.as_slice()[f] != 0 {
+        return ld.fn_line.as_slice()[f];
+    }
+    return ld.hdr_line;
+}
+
+pub fn audit_loaded(ld: &mut read.Loaded) {
+    if !ld.ok() || ld.m.level == model.LEVEL_OPT { return; }
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let cl = bsummary.claims_from_module(&ld.m, pids.req_fail, pids.ens_fail);
+    let (_, bad) = baudit.audit_module(&ld.m, &cl);
+    for i in 0..bad.inst.len() {
+        if ld.errs.full() { break; }
+        let f = bad.func.as_slice()[i] as usize;
+        let line = inst_line(&*ld, f, bad.inst.as_slice()[i] as usize);
+        ld.errs.add_str(errs.K_VERIFY, line, 0, baudit.unguarded_msg(bad.kind.as_slice()[i]));
+    }
+}
+
+pub fn load_no_audit(src: &[u8]) -> read.Loaded {
     let mut ld = read.read(src);
     if ld.ok() { verify.verify(&mut ld); }
+    return ld;
+}
+
+pub fn load(src: &[u8]) -> read.Loaded {
+    let mut ld = load_no_audit(src);
+    audit_loaded(&mut ld);
     return ld;
 }

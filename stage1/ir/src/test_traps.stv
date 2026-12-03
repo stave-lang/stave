@@ -13,7 +13,7 @@ fn parse_ir(lines: &[&str], label: &str) -> read.Loaded {
         v.extend_from_slice(mem.str_bytes(lines[i]));
         v.push(10);
     }
-    let ld = load.load(v.as_slice());
+    let ld = load.load_no_audit(v.as_slice());
     debug.assert(ld.ok(), label);
     return ld;
 }

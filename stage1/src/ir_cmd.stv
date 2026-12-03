@@ -1,7 +1,10 @@
-// `stage1 ir check|fmt FILE`: loads IR text (contracts/checked-ir.md "Loading": lines, structure,
-// verification) and, for `fmt`, prints the canonical module's text on stdout. A fault prints
-// `FILE:LINE:COL: error: MSG` or `FILE:LINE: verify: MSG` on stderr (at most 100) and exits 1;
-// an unreadable FILE or a bad command line exits 2.
+// `stage1 ir check|fmt|elide FILE`: loads IR text through steps 1–5 (contracts/checked-ir.md
+// "Loading": lines, structure, verification, bounds audit below level `opt`, canonical numbering,
+// and at level `lowered` proven-check removal via isolated witness validation, non-generic refuted
+// contract/call diagnostics, and post-removal verification + audit). `fmt` prints the canonical
+// module at `FILE`'s input level (`lowered` stays `lowered`); `elide` requires level `lowered`
+// (exit 2 otherwise) and prints the resulting canonical `checked` module (`claim` lines and
+// `@<inst>.u` entries).
 //
 // `stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
 // [--verify-phases] [--limit NAME=N]... FILE` (contracts/cli-stage1.md): on a `release checked`
@@ -10,7 +13,7 @@
 // round, or the canonical module after X, after C*, or after B. With `--passes=base` the rounds
 // are left out (rule P3). The stage1 verifier checks the module printed and, with
 // `--verify-phases`, the canonical module after every phase of every round (a fault: exit 3).
-// `stage1 ir VERB` (contracts/cli-stage1.md): `check|fmt FILE`, `opt ... FILE`, and
+// `stage1 ir VERB` (contracts/cli-stage1.md): `check|fmt|elide FILE`, `opt ... FILE`, and
 // `build FILE [-o OUT]`.
 import ir_build;
 import ir.canon;
@@ -43,31 +46,35 @@ pub fn run() -> i32 {
     if n > 2 && text.eq_str(a[2].as_bytes(), "opt") { return opt_run(a); }
     if n > 2 && text.eq_str(a[2].as_bytes(), "build") { return ir_build.run(base_pass); }
     if n != 4 {
-        io.eprint("stage1: usage: stage1 ir check|fmt FILE, stage1 ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE, stage1 ir build FILE [-o OUT]\n");
+        io.eprint("stage1: usage: stage1 ir check|fmt|elide FILE, stage1 ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE, stage1 ir build FILE [-o OUT]\n");
         return 2;
     }
     let verb = a[2].as_bytes();
     let fmt = text.eq_str(verb, "fmt");
-    if !fmt && !text.eq_str(verb, "check") {
+    let elide = text.eq_str(verb, "elide");
+    if !fmt && !elide && !text.eq_str(verb, "check") {
         let v = &a[2];
-        io.eprint(f"stage1: unknown ir verb `{v}` (stage1 runs ir check, ir fmt, ir opt, and ir build)\n");
+        io.eprint(f"stage1: unknown ir verb `{v}` (stage1 runs ir check, ir fmt, ir elide, ir opt, and ir build)\n");
         return 2;
     }
     let file = &a[3];
     let mut src = vec.Vec::<u8>.new();
     if !ir_build.read_into(file, &mut src) { return 2; }
-    let mut ld = load.load(src.as_slice());
-    if !ld.ok() {
-        let out = ld.errs.render(file.as_bytes());
-        let _ = io.write_all(2, out.as_slice());
-        return 1;
+    let out_mode = if fmt then ir_build.OUT_FMT else if elide then ir_build.OUT_ELIDE else ir_build.OUT_NONE;
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    match ir_build.load_checked(file, src.as_slice(), out_mode, &mut out, &mut err) {
+        Result.Ok(_) => {
+            if out_mode != ir_build.OUT_NONE {
+                let _ = io.write_all(1, out.as_slice());
+            }
+            return 0;
+        }
+        Result.Err(code) => {
+            let _ = io.write_all(2, err.as_slice());
+            return code;
+        }
     }
-    if fmt {
-        canon.canon(&mut ld.m);
-        let out = print.print(&ld.m);
-        let _ = io.write_all(1, out.as_slice());
-    }
-    return 0;
 }
 
 // Runs only the base passes (`--passes=base`) on a loaded `release checked` module and checks

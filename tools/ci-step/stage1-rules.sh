@@ -42,6 +42,15 @@ origin="(copy +)?$name"
 rule 'parameter `from` clause' "(^|[^A-Za-z0-9_])from +$origin( *\+ *$origin)* *[,)]"
 rule 'stored borrow (a `Vec` of references)' '(^|[^A-Za-z0-9_])Vec(::)?<[^>;{]*&'
 rule "the signatures' type table named by lowering" '^stage1/src/(lw(_[a-z_]+)?|mono|inst|dump_lir)\.stv:[0-9]+:.*(^|[^A-Za-z0-9_])cx\.tab([^A-Za-z0-9_]|$)'
+rule 'witness.stv must stay data-only (0 fn definitions)' '^stage1/ir/src/witness\.stv:[0-9]+:.*(^|[^A-Za-z0-9_])fn([^A-Za-z0-9_]|$)'
+rule 'witness checker and remover must stay isolated from passes/prover/arith/cfg' '^stage1/ir/src/(wcheck|wremove)\.stv:[0-9]+:.*((^|[^A-Za-z0-9_])(bfacts|bsummary|baudit|bprove|bfindings|traps|verify|arith|vtypes|canon|cfg)([^A-Za-z0-9_]|$)|\.width *\()'
+
+if grep -E '^stage1/ir/src/(wcheck|wremove)\.stv:[0-9]+: *(pub +)?import +' "$OUT/code.txt" |
+  grep -Ev '^stage1/ir/src/(wcheck|wremove)\.stv:[0-9]+: *(pub +)?import +(model|types|known|witness|generated\.ir_text_terminals|prims\.(col|ragged)|std\.[A-Za-z0-9_]+)( +as +[A-Za-z0-9_]+)?; *$' > "$OUT/hits.txt"; then
+  echo "stage1-rules: wcheck.stv / wremove.stv import outside allowed core IR data modules:"
+  cat "$OUT/hits.txt"
+  fail=1
+fi
 
 # The recursion stage1 still has, as `FILE COUNT` in file order. A new `rec fn` fails, and so
 # does a count that dropped, so the list only shrinks.

@@ -2,15 +2,18 @@
 # `stage1`, then compares `stage1 ir build` against `stave ir build` (exit status 0/1/2/3 and
 # byte-for-byte ELF64 equality via `cmp -s`) across:
 # - every corpus `x86_64-linux` text (`debug ir`, `release opt`);
-# - `release checked` texts, `debug checked` emit-form texts (stack section), `release checked`
+# - `debug lowered` and `release lowered` texts (`lir` -> `checked` proven-check removal + ELF64),
+#   `release checked` texts, `debug checked` emit-form texts (stack section), `release checked`
 #   emit-form texts (base passes + stack section), and `release opt` emit-form texts (stack
-#   section) for a slice of roots plus `stage1` and `stage1/betool`;
+#   section) for a slice of roots, `bounds`/`contract`/`effects` conformance roots, plus `stage1`
+#   and `stage1/betool`;
 # - the fixed `accept/*.ir` and `refuse/*.ir` texts of `tools/ci-step/be-gate/x64mod-texts`.
-# Also checks refusal (exit 2) for AArch64 / GPU / level `lowered`, `./<stem>` default outputs
-# and bad stems, mode `0o755` under `umask 077`, symlink replacement, and atomic overwrite of an
-# actively running binary with zero temporary leftovers.
+# Also checks refusal (exit 2) for AArch64 / GPU, exit 1 for refuted `lowered` contracts,
+# `./<stem>` default outputs and bad stems, mode `0o755` under `umask 077`, symlink replacement,
+# and atomic overwrite of an actively running binary with zero temporary leftovers.
 ib_min_debug=507
 ib_min_release=508
+ib_min_lowered=40
 ib_min_accept=14
 ib_min_refuse=20
 ib_min_stack=10
@@ -28,17 +31,22 @@ STAGE1="$OUT/stage1"
 ib_t0=$(date +%s)
 {
   head -n 15 "$OUT/roots.txt"
+  awk '$2 ~ /\/conformance\/effects\// || $2 ~ /\/conformance\/run\/(bounds_|contract_)/' "$OUT/roots.txt"
   printf 'betool %s/stage1/betool\n' "$ROOT"
   printf 'stage1 %s/stage1\n' "$ROOT"
-} > "$ib_dir/extra-roots.txt"
+} | awk '!seen[$2]++' > "$ib_dir/extra-roots.txt"
 
 IB_S0="$S0" IB_S1="$STAGE1" IB_EDIR="$ib_dir/extras" xargs -P "$(nproc)" -L 1 sh -c '
   id="$1"; root="$2"
   d="$IB_EDIR/$id"
-  mkdir -p "$d" "$d/chk"
-  timeout 120 "$IB_S0" check --release --dump=ir --dump-dir "$d/chk" "$root" > /dev/null 2>&1 && mv "$d/chk/ir.txt" "$d/rel.checked.ir" || rm -f "$d/rel.checked.ir"
+  mkdir -p "$d" "$d/dlir" "$d/chk"
+  timeout 120 "$IB_S0" check --dump=lir --dump-dir "$d/dlir" "$root" > /dev/null 2>&1 && mv "$d/dlir/lir.txt" "$d/debug.lir" || rm -f "$d/debug.lir"
+  rm -rf "$d/dlir"
+  [ -s "$d/debug.lir" ] || rm -f "$d/debug.lir"
+  timeout 120 "$IB_S0" check --release --dump=lir,ir --dump-dir "$d/chk" "$root" > /dev/null 2>&1 || true
+  [ -s "$d/chk/lir.txt" ] && mv "$d/chk/lir.txt" "$d/rel.lir" || rm -f "$d/rel.lir"
+  [ -s "$d/chk/ir.txt" ] && mv "$d/chk/ir.txt" "$d/rel.checked.ir" || rm -f "$d/rel.checked.ir"
   rm -rf "$d/chk"
-  [ -s "$d/rel.checked.ir" ] || rm -f "$d/rel.checked.ir"
   timeout 120 "$IB_S0" ir emit "$root" -o "$d/emit.debug.ir" > /dev/null 2>&1 || rm -f "$d/emit.debug.ir"
   [ -s "$d/emit.debug.ir" ] || rm -f "$d/emit.debug.ir"
   timeout 120 "$IB_S0" ir emit --release "$root" -o "$d/emit.rel.ir" > /dev/null 2>&1 || rm -f "$d/emit.rel.ir"
@@ -53,8 +61,9 @@ IB_S0="$S0" IB_S1="$STAGE1" IB_EDIR="$ib_dir/extras" xargs -P "$(nproc)" -L 1 sh
 {
   corpus_texts x86_64-linux debug ir | sed 's/^/debug /'
   corpus_texts x86_64-linux release opt | sed 's/^/release /'
+  find "$ib_dir/extras" -name 'debug.lir' -o -name 'rel.lir' | sort | sed 's/^/lowered /'
   find "$ib_dir/extras" -name 'rel.checked.ir' | sort | sed 's/^/rchecked /'
-  find "$ib_dir/extras" -name 'emit.debug.ir' -o -name 'emit.rel.ir' -o -name 'emit.opt.ir' | sort | sed 's/^/stack /'
+  find "$ib_dir/extras" \( -name 'emit.debug.ir' -o -name 'emit.rel.ir' -o -name 'emit.opt.ir' \) | sort | sed 's/^/stack /'
   find "$ROOT/tools/ci-step/be-gate/x64mod-texts/accept" -name '*.ir' | sort | sed 's/^/accept /'
   find "$ROOT/tools/ci-step/be-gate/x64mod-texts/refuse" -name '*.ir' | sort | sed 's/^/refuse /'
 } | awk '{ print NR, $0 }' > "$ib_dir/inputs.txt"
@@ -96,11 +105,12 @@ ib_total=$(grep -c . "$ib_dir/results.txt" || true)
 ib_eq=$(grep -c -E '^OK [^ ]+ 0$' "$ib_dir/results.txt" || true)
 ib_dbg=$(grep -c '^OK debug 0$' "$ib_dir/results.txt" || true)
 ib_rel=$(grep -c '^OK release 0$' "$ib_dir/results.txt" || true)
+ib_low=$(grep -c '^OK lowered 0$' "$ib_dir/results.txt" || true)
 ib_rchk=$(grep -c '^OK rchecked 0$' "$ib_dir/results.txt" || true)
 ib_stk=$(grep -c '^OK stack 0$' "$ib_dir/results.txt" || true)
 ib_acc=$(grep -c '^OK accept 0$' "$ib_dir/results.txt" || true)
 ib_ref=$(grep -c -E '^OK refuse [123]$' "$ib_dir/results.txt" || true)
-ib_othref=$(grep -c -E '^OK (debug|release|rchecked|stack) [123]$' "$ib_dir/results.txt" || true)
+ib_othref=$(grep -c -E '^OK (debug|release|lowered|rchecked|stack) [123]$' "$ib_dir/results.txt" || true)
 
 # CLI, target, level, default-output, umask 077, symlink replacement, and running-binary overwrite probes.
 ib_p="$ib_dir/probes"
@@ -123,6 +133,36 @@ EOF
 sed 's/"x86_64-linux-v2"/"aarch64-linux"/' "$ib_p/hello.ir" > "$ib_p/a64.ir"
 sed 's/"x86_64-linux-v2"/"gpu-sm86"/' "$ib_p/hello.ir" > "$ib_p/gpu.ir"
 sed 's/debug checked/release lowered/' "$ib_p/hello.ir" > "$ib_p/lowered.ir"
+sed 's/"x86_64-linux-v2"/"aarch64-linux"/' "$ib_p/lowered.ir" > "$ib_p/a64_lowered.ir"
+cat > "$ib_p/lowered_refuted.ir" <<'EOF'
+stave.ir 4 "x86_64-linux-v2" debug lowered
+type t0 int u size
+type t1 ptr const t0
+type t2 int s 32
+type t3 bool
+site 0 "src/main.stv" 3 5 main.main
+main @2
+fn @0 runtime.panic.requires_failed() known {
+b0():
+  panic.contract ()
+  unreachable
+}
+fn @1 runtime.start.entry(t1) known {
+b0(%0: t1):
+  %1 = call t2 @2
+  unreachable
+}
+fn @2 main.main() -> t2 {
+b0():
+  %0 = lt t3 5 3
+  cbr %0 b1() b2()
+b1():
+  ret 0
+b2():
+  call () @0 !0
+  unreachable
+}
+EOF
 cp "$ib_p/hello.ir" "$ib_p/def/sub/hello.ir"
 cp "$ib_p/hello.ir" "$ib_p/def/..ir"
 cp "$ib_p/hello.ir" "$ib_p/def/-bad.ir"
@@ -138,8 +178,55 @@ ib_expect_exit() {
 }
 
 ib_expect_exit 2 "aarch64 target" "$STAGE1" ir build "$ib_p/a64.ir" -o "$ib_p/a64.elf"
+ib_expect_exit 2 "aarch64 lowered target" "$STAGE1" ir build "$ib_p/a64_lowered.ir" -o "$ib_p/a64l.elf"
 ib_expect_exit 2 "gpu target" "$STAGE1" ir build "$ib_p/gpu.ir" -o "$ib_p/gpu.elf"
-ib_expect_exit 2 "level lowered" "$STAGE1" ir build "$ib_p/lowered.ir" -o "$ib_p/low.elf"
+ib_expect_exit 0 "level lowered stage0" "$S0" ir build "$ib_p/lowered.ir" -o "$ib_p/low.s0"
+ib_expect_exit 0 "level lowered stage1" "$STAGE1" ir build "$ib_p/lowered.ir" -o "$ib_p/low.elf"
+if [ ! -f "$ib_p/low.elf" ] || ! cmp -s "$ib_p/low.s0" "$ib_p/low.elf"; then
+  echo "stage1-be-gate: irbuild: lowered ELF missing or differs from stage0"
+  fail=1
+fi
+ib_expect_exit 1 "refuted lowered contract stage0" "$S0" ir build "$ib_p/lowered_refuted.ir" -o "$ib_p/ref.s0"
+ib_expect_exit 1 "refuted lowered contract stage1" "$STAGE1" ir build "$ib_p/lowered_refuted.ir" -o "$ib_p/ref.s1"
+cat > "$ib_p/lowered_call_refuted.ir" <<'EOF'
+stave.ir 4 "x86_64-linux-v2" debug lowered
+type t0 int u size
+type t1 ptr const t0
+type t2 int s 32
+type t3 int u 32
+type t4 bool
+site 0 "src/main.stv" 2 5 main.need_pos
+site 1 "src/main.stv" 6 12 main.main
+main @3
+fn @0 runtime.panic.requires_failed() known {
+b0():
+  panic.contract ()
+  unreachable
+}
+fn @1 runtime.start.entry(t1) known {
+b0(%0: t1):
+  %1 = call t2 @3
+  unreachable
+}
+fn @2 main.need_pos(t3) -> t3 {
+b0(%0: t3):
+  %1 = gt t4 %0 0
+  cbr %1 b1() b2()
+b1():
+  ret %0
+b2():
+  call () @0 !0
+  unreachable
+}
+fn @3 main.main() -> t2 {
+b0():
+  %0 = call t3 @2 0 !1
+  %1 = cast.wrap t2 %0
+  ret %1
+}
+EOF
+ib_expect_exit 1 "refuted lowered call stage0" "$S0" ir build "$ib_p/lowered_call_refuted.ir" -o "$ib_p/cref.s0"
+ib_expect_exit 1 "refuted lowered call stage1" "$STAGE1" ir build "$ib_p/lowered_call_refuted.ir" -o "$ib_p/cref.s1"
 ib_expect_exit 2 "bad stem ..ir" sh -c "cd '$ib_p/def' && '$STAGE1' ir build ..ir"
 ib_expect_exit 2 "bad stem -bad.ir" sh -c "cd '$ib_p/def' && '$STAGE1' ir build -bad.ir"
 ib_expect_exit 2 "unknown flag -o=foo" "$STAGE1" ir build "$ib_p/hello.ir" -o=foo
@@ -232,7 +319,7 @@ if [ "$ib_bg_exit" != 11 ] || [ "$ib_new_exit" != 22 ] || [ "$ib_leftovers" != 0
   fail=1
 fi
 
-for ib_chk in "debug:$ib_dbg:$ib_min_debug" "release:$ib_rel:$ib_min_release" "stack:$ib_stk:$ib_min_stack" "accept:$ib_acc:$ib_min_accept" "refuse:$ib_ref:$ib_min_refuse"; do
+for ib_chk in "debug:$ib_dbg:$ib_min_debug" "release:$ib_rel:$ib_min_release" "lowered:$ib_low:$ib_min_lowered" "stack:$ib_stk:$ib_min_stack" "accept:$ib_acc:$ib_min_accept" "refuse:$ib_ref:$ib_min_refuse"; do
   ib_name="${ib_chk%%:*}"
   ib_rest="${ib_chk#*:}"
   if [ "${ib_rest%%:*}" -lt "${ib_rest#*:}" ]; then
@@ -245,4 +332,4 @@ if [ "$ib_eq" = 0 ]; then
   fail=1
 fi
 
-echo "stage1-be-gate: irbuild: $ib_total compared, $ib_eq equal (debug $ib_dbg, release $ib_rel, release-checked $ib_rchk, stack $ib_stk, fixed $ib_acc); refused $ib_ref fixed + $ib_othref corpus; $((ib_t1 - ib_t0)) s prep, $((ib_t2 - ib_t1)) s compare"
+echo "stage1-be-gate: irbuild: $ib_total compared, $ib_eq equal (debug $ib_dbg, release $ib_rel, lowered $ib_low, release-checked $ib_rchk, stack $ib_stk, fixed $ib_acc); refused $ib_ref fixed + $ib_othref corpus; $((ib_t1 - ib_t0)) s prep, $((ib_t2 - ib_t1)) s compare"

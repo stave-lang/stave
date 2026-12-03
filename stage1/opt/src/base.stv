@@ -7,12 +7,12 @@
 //   table, and write only that body. The `ptr const T` and `ptr mut T` types B2 reads are interned
 //   before any body, both per slice type of the table, in type order, so no body writes the table
 //   (a type B2 adds comes after every input type).
-// - The control flow (cfg.stv) is computed once per body: B moves no terminator.
+// - The control flow (`ir.cfg`) is computed once per body: B moves no terminator.
 // - Each pass reads the body the one before wrote (edits.stv): values by their ids in B's input,
 //   new values after them; instructions in print order.
-import cfg;
 import edits;
 import facts;
+import ir.cfg;
 import ir.generated.ir_text_terminals as term;
 import ir.generated.opt_table;
 import ir.grammar;

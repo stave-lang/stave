@@ -1,0 +1,1058 @@
+// Unit tests for cfg, arith I128 helpers, canon.order_funcs / Edits / restore, witness table
+// isolation, wcheck rejection across all RJ_* codes, and wremove unchecked-entry / quiet-inst
+// rules.
+import arith;
+import bytes;
+import canon;
+import cfg;
+import generated.ir_text_terminals as ops;
+import load;
+import model;
+import print;
+import read;
+import std.debug;
+import std.idx;
+import std.io;
+import std.mem;
+import std.vec;
+import types;
+import vtypes;
+import wcheck;
+import witness;
+import wremove;
+
+const NONE: u32 = idx.NONE;
+
+fn txt(lines: &[&str]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.with_capacity(lines.len() * 16);
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    return o;
+}
+
+fn loaded_ok(lines: &[&str]) -> read.Loaded {
+    let ld = load.load(txt(lines).as_slice());
+    debug.assert(ld.ok(), "test IR module loads");
+    return ld;
+}
+
+fn loaded_mod(lines: &[&str]) -> model.Module {
+    let ld = loaded_ok(lines);
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn read_src(from_root: &str, from_pkg: &str) -> vec.Vec<u8> {
+    match io.read_file(from_root) {
+        Result.Ok(b) => { return b; }
+        Result.Err(_) => {}
+    }
+    match io.read_file(from_pkg) {
+        Result.Ok(b2) => { return b2; }
+        Result.Err(_) => {
+            debug.assert(false, "source file is readable");
+            return vec.Vec::<u8>.new();
+        }
+    }
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 { return true; }
+    if hay.len() < needle.len() { return false; }
+    for i in 0..hay.len() - needle.len() + 1 {
+        if hay[i..i + needle.len()].eq(needle) { return true; }
+    }
+    return false;
+}
+
+// Strips `//` comments and string literal contents line-by-line (matching stage1-rules.sh).
+fn strip_comments_and_strings(src: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(src.len());
+    let mut i: usize = 0;
+    while i < src.len() {
+        let c = src[i];
+        if c == 34 {
+            out.push(34);
+            i = i + 1;
+            while i < src.len() && src[i] != 34 && src[i] != 10 {
+                if src[i] == 92 && i + 1 < src.len() && src[i + 1] != 10 { i = i + 1; }
+                i = i + 1;
+            }
+            if i < src.len() && src[i] == 34 {
+                out.push(34);
+                i = i + 1;
+            }
+            continue;
+        }
+        if c == 47 && i + 1 < src.len() && src[i + 1] == 47 {
+            while i < src.len() && src[i] != 10 { i = i + 1; }
+            continue;
+        }
+        out.push(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn is_ident_char(c: u8) -> bool {
+    return bytes.is_word_byte(c) && c != 46;
+}
+
+fn has_word(line: &[u8], w: &[u8]) -> bool {
+    if line.len() < w.len() { return false; }
+    for i in 0..line.len() - w.len() + 1 {
+        if !line[i..i + w.len()].eq(w) { continue; }
+        let left_ok = i == 0 || !is_ident_char(line[i - 1]);
+        let right_ok = i + w.len() == line.len() || !is_ident_char(line[i + w.len()]);
+        if left_ok && right_ok { return true; }
+    }
+    return false;
+}
+
+fn has_prefix(b: &[u8], p: &[u8]) -> bool {
+    return b.len() >= p.len() && b[0..p.len()].eq(p);
+}
+
+fn check_allowed_imports(code: &[u8], banned: &[&str]) {
+    let mut i: usize = 0;
+    while i < code.len() {
+        let start = i;
+        while i < code.len() && code[i] != 10 { i = i + 1; }
+        let mut s = start;
+        while s < i && code[s] == 32 { s = s + 1; }
+        let line = &code[s..i];
+        if has_prefix(line, mem.str_bytes("import ")) || has_prefix(line, mem.str_bytes("pub import ")) {
+            let mut mlo = if line[0] == 112 then 11usize else 7usize;
+            while mlo < line.len() && line[mlo] == 32 { mlo = mlo + 1; }
+            let mut mhi = mlo;
+            while mhi < line.len() && line[mhi] != 32 && line[mhi] != 59 { mhi = mhi + 1; }
+            let md = &line[mlo..mhi];
+            let ok = md.eq(mem.str_bytes("model")) || md.eq(mem.str_bytes("types")) || md.eq(mem.str_bytes("known")) || md.eq(mem.str_bytes("witness")) || md.eq(mem.str_bytes("generated.ir_text_terminals")) || md.eq(mem.str_bytes("prims.col")) || md.eq(mem.str_bytes("prims.ragged")) || has_prefix(md, mem.str_bytes("std."));
+            debug.assert(ok, "checker import must stay inside core IR data allowlist");
+        }
+        for k in 0..banned.len() {
+            let bw = mem.str_bytes(banned[k]);
+            debug.assert(if bw[0] == 46 then !contains_bytes(line, bw) else !has_word(line, bw), "checker must stay isolated from pass code");
+        }
+        i = i + 1;
+    }
+}
+test fn the_checker_shares_no_code_with_the_pass() {
+    let data = strip_comments_and_strings(read_src("stage1/ir/src/witness.stv", "src/witness.stv").as_slice());
+    debug.assert(!has_word(data.as_slice(), mem.str_bytes("fn")), "witness.stv has zero fn definitions");
+    let banned = ["bfacts", "bsummary", "baudit", "bprove", "bfindings", "traps", "verify", "arith", "vtypes", "canon", "cfg", ".width("];
+    check_allowed_imports(strip_comments_and_strings(read_src("stage1/ir/src/wcheck.stv", "src/wcheck.stv").as_slice()).as_slice(), &banned);
+    check_allowed_imports(strip_comments_and_strings(read_src("stage1/ir/src/wremove.stv", "src/wremove.stv").as_slice()).as_slice(), &banned);
+}
+
+test fn int_widths_match_vtypes() {
+    let mut m = model.Module.new();
+    let bits = [types.W_8, types.W_16, types.W_32, types.W_64, types.W_SIZE];
+    let mut tys = vec.Vec::<u32>.new();
+    let mut sgns = vec.Vec::<bool>.new();
+    let mut bts = vec.Vec::<u32>.new();
+    for k in 0..bits.len() {
+        for s in 0..2usize {
+            let signed = s == 1;
+            let t = m.types.int(signed, bits[k]);
+            tys.push(t);
+            sgns.push(signed);
+            bts.push(bits[k]);
+        }
+    }
+    let sh = vtypes.shape_rows(&m);
+    let lay = vtypes.Layouts.compute(&m, sh.as_slice());
+    for i in 0..tys.len() {
+        let t = tys.as_slice()[i];
+        let signed = sgns.as_slice()[i];
+        let w = wcheck.int_width(bts.as_slice()[i]);
+        debug.assert(lay.err.as_slice()[t as usize] == vtypes.L_OK && lay.size.as_slice()[t as usize] == (w / 8) as u64, "layout size matches int_width");
+        let (wlo, whi) = wcheck.int_range(signed, w);
+        let (alo, ahi) = arith.i128_int_range(w as% u8, signed);
+        debug.assert(wlo.hi == alo.hi && wlo.lo == alo.lo && whi.hi == ahi.hi && whi.lo == ahi.lo, "range matches arith");
+    }
+}
+
+fn make_unreach_b1(m: &mut model.Module, f: usize, b: usize) {
+    let blk = (m.fn_blk_lo.as_slice()[f] as usize) + b;
+    m.blk_tkind.as_mut_slice()[blk] = model.TM_BR;
+    m.blk_topnd.as_mut_slice()[blk] = NONE;
+    m.blk_tgt_n.as_mut_slice()[blk] = 1;
+}
+
+test fn cfg_dominates_and_edge_cond() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 a.f(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 10",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  br b3(%0)",
+        "b2():",
+        "  br b3(0)",
+        "b3(%2: t0):",
+        "  %3 = eq t1 %2 0",
+        "  cbr %3 b4() b4()",
+        "b4():",
+        "  cbr %3 b5() b6()",
+        "b5():",
+        "  ret %2",
+        "b6():",
+        "  ret 9",
+        "}",
+    ];
+    let mut ld = loaded_ok(&lines);
+    make_unreach_b1(&mut ld.m, 0, 4);
+    let g = cfg.of(&ld.m, 0);
+    let blo = ld.m.fn_blk_lo.as_slice()[0] as usize;
+    debug.assert(g.dominates(0, 1) && g.dominates(0, 3) && g.dominates(3, 4) && g.dominates(4, 5), "entry and pre-join dominate");
+    debug.assert(!g.dominates(1, 3) && !g.dominates(2, 3) && !g.dominates(0, 6), "branch sides do not dominate join; unreachable dominated by nothing");
+    let (ok1, _, pol1) = g.edge_cond(&ld.m, blo, 1);
+    let (ok2, _, pol2) = g.edge_cond(&ld.m, blo, 2);
+    let (ok3, _, _) = g.edge_cond(&ld.m, blo, 3);
+    let (ok4, _, _) = g.edge_cond(&ld.m, blo, 4);
+    debug.assert(ok1 && pol1 && ok2 && !pol2, "distinct cbr arms give edge_cond with polarity");
+    debug.assert(!ok3 && !ok4, "join block and same-target cbr yield no edge_cond");
+}
+
+test fn arith_i128_checked_edge_cases() {
+    let zero = arith.I128_ZERO;
+    let one = arith.I128_ONE;
+    let min = arith.I128_MIN;
+    let max = arith.I128_MAX;
+    let neg1 = arith.i128_from_i64(-1);
+    let p64 = arith.I128.{ hi: 1, lo: 0 };
+    let n64 = arith.I128.{ hi: 0xffff_ffff_ffff_ffff, lo: 0 };
+    debug.assert(arith.i128_in_max_const(p64) && arith.i128_in_max_const(n64), "+/-2^64 within MAX_CONST");
+    debug.assert(!arith.i128_in_max_const(arith.I128.{ hi: 1, lo: 1 }), "2^64+1 outside MAX_CONST");
+    debug.assert(!arith.i128_in_max_const(arith.I128.{ hi: 0xffff_ffff_ffff_fffe, lo: 0xffff_ffff_ffff_ffff }), "-2^64-1 outside MAX_CONST");
+
+    let (ok_nmin, _) = arith.i128_checked_neg(min);
+    let (ok_sub1, r_sub1) = arith.i128_checked_sub(neg1, min);
+    let (ok_sub2, _) = arith.i128_checked_sub(zero, min);
+    let (ok_add, _) = arith.i128_checked_add(max, one);
+    let (ok_mul1, r_mul1) = arith.i128_checked_mul(min, one);
+    let (ok_mul2, _) = arith.i128_checked_mul(min, neg1);
+    debug.assert(!ok_nmin && ok_sub1 && arith.i128_eq(r_sub1, max) && !ok_sub2 && !ok_add, "checked add/sub/neg boundaries");
+    debug.assert(ok_mul1 && arith.i128_eq(r_mul1, min) && !ok_mul2, "checked mul I128_MIN boundary");
+}
+
+fn build_edited_fn_nodes_mod(lines: &[&str]) -> model.Module {
+    let mut ld = loaded_ok(lines);
+    make_unreach_b1(&mut ld.m, 1, 0);
+    let mut t32 = vec.Vec::<u32>.new();
+    t32.extend_from_slice(ld.m.fn_inst.row(0));
+    t32.push(model.UNCHECKED_ENTRY);
+    ld.m.fn_inst.push_row(t32.as_slice());
+    let mut t8 = vec.Vec::<u8>.new();
+    t8.extend_from_slice(ld.m.fn_path.row(0));
+    ld.m.fn_path.push_row(t8.as_slice());
+    t32.clear();
+    t32.extend_from_slice(ld.m.fn_targ.row(0));
+    ld.m.fn_targ.push_row(t32.as_slice());
+    t32.clear();
+    t32.extend_from_slice(ld.m.fn_params.row(0));
+    ld.m.fn_params.push_row(t32.as_slice());
+    ld.m.fn_ret.push(ld.m.fn_ret.as_slice()[0]);
+    ld.m.fn_feat.push(ld.m.fn_feat.as_slice()[0]);
+    ld.m.fn_sym.end_row();
+    ld.m.fn_flags.push(ld.m.fn_flags.as_slice()[0]);
+    ld.m.fn_known.push(ld.m.fn_known.as_slice()[0]);
+    ld.m.fn_site.push(ld.m.fn_site.as_slice()[0]);
+    ld.m.fn_claim_lo.push(0);
+    ld.m.fn_claim_n.push(0);
+    t32.clear();
+    t32.extend_from_slice(ld.m.fn_nodes.row(0));
+    ld.m.fn_nodes.push_row(t32.as_slice());
+    ld.m.fn_blk_lo.push(ld.m.blk_tkind.len() as% u32);
+    ld.m.fn_blk_n.push(1);
+    ld.m.fn_val_lo.push(ld.m.val_ty.len() as% u32);
+    ld.m.fn_val_n.push(1);
+    ld.m.fn_const_lo.push(ld.m.const_kind.len() as% u32);
+    ld.m.fn_const_n.push(0);
+    ld.m.val_ty.push(ld.m.val_ty.as_slice()[0]);
+    ld.m.blk_val_lo.push(0);
+    ld.m.blk_param_n.push(1);
+    ld.m.blk_ins_lo.push(ld.m.ins_op.len() as% u32);
+    ld.m.blk_ins_n.push(0);
+    ld.m.blk_tkind.push(model.TM_RET);
+    let top = ld.m.opnd_kind.len() as% u32;
+    ld.m.opnd_kind.push(model.O_VALUE);
+    ld.m.opnd_id.push(0);
+    ld.m.blk_topnd.push(top);
+    ld.m.blk_tgt_lo.push(ld.m.tgt_blk.len() as% u32);
+    ld.m.blk_tgt_n.push(0);
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+test fn canon_restore_matches_canon_and_fn_nodes_on_edits() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 32",
+        "type t1 int u 64",
+        "type t2 int u size",
+        "type t3 bool",
+        "main @1",
+        "node 0",
+        "node 1",
+        "edge 1 0 call",
+        "nodes @0 0",
+        "nodes @1 1",
+        "nodes @2 1",
+        "fn @0 app.g(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 app.f(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = lt t3 %0 3",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  %2 = intrinsic.thread_start_addr t2",
+        "  %3 = call t0 @0 %0",
+        "  ret %3",
+        "b2():",
+        "  %4 = intrinsic.xgetbv t1 %0",
+        "  %5 = call t0 @0 %0",
+        "  ret %5",
+        "}",
+        "fn @2 app.h(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = call t0 @1 %0",
+        "  ret %1",
+        "}",
+    ];
+    let pre = loaded_ok(&lines);
+    let mut edit_mask = vec.Vec::<bool>.new();
+    edit_mask.push(false);
+    edit_mask.push(true);
+    edit_mask.push(false);
+    let edits = canon.edits_new(&pre.m, edit_mask);
+
+    let mut want_m = build_edited_fn_nodes_mod(&lines);
+    let mut m_copy = build_edited_fn_nodes_mod(&lines);
+    let want_remap = canon.canon_remap(&mut want_m);
+    let got_remap = canon.restore(&mut m_copy, &edits);
+    debug.assert(want_remap.as_slice().eq(&[0u32, 2, 3, 1]) && got_remap.as_slice().eq(want_remap.as_slice()), "remap matches canon and orders @0.u before @1");
+    let wt = print.print(&want_m);
+    let gt = print.print(&m_copy);
+    debug.assert(gt.as_slice().eq(wt.as_slice()), "restore equals full canon output");
+    debug.assert(m_copy.main == 2 && m_copy.fn_nodes.row(1).eq(&[0u32]) && m_copy.fn_nodes.row(2).eq(&[1u32]) && m_copy.fn_nodes.row(3).eq(&[1u32]), "main and fn_nodes permuted cleanly");
+    debug.assert(m_copy.intr.rows() == 1 && m_copy.types.len() == 3, "dead intrinsic and type removed");
+    canon.canon(&mut m_copy);
+    debug.assert(print.print(&m_copy).as_slice().eq(wt.as_slice()), "canon is idempotent with @g.u");
+}
+
+fn empty_witness(f: u32, nb: usize) -> witness.FnWitness {
+    let mut dom = vec.Vec::<u32>.with_capacity(nb);
+    for _ in 0..nb { dom.push(0); }
+    return witness.FnWitness.{
+        func: f, dom: dom, rm_inst: vec.Vec::<u32>.new(), rm_site: vec.Vec::<u32>.new(), rm_elo: vec.Vec::<u32>.new(), rm_en: vec.Vec::<u32>.new(), rm_alo: vec.Vec::<u32>.new(), rm_an: vec.Vec::<u32>.new(),
+        rf_inst: vec.Vec::<u32>.new(), rf_site: vec.Vec::<u32>.new(), rf_elo: vec.Vec::<u32>.new(), rf_en: vec.Vec::<u32>.new(), rf_half: vec.Vec::<u8>.new(),
+        e_fk: vec.Vec::<u8>.new(), e_fa: vec.Vec::<u32>.new(), e_fb: vec.Vec::<u32>.new(), e_tk: vec.Vec::<u8>.new(), e_ta: vec.Vec::<u32>.new(), e_tb: vec.Vec::<u32>.new(),
+        e_whi: vec.Vec::<u64>.new(), e_wlo: vec.Vec::<u64>.new(), e_sk: vec.Vec::<u8>.new(), e_sa: vec.Vec::<u32>.new(), e_sb: vec.Vec::<u32>.new(), e_mul: vec.Vec::<u32>.new(),
+        pre_ak: vec.Vec::<u8>.new(), pre_ai: vec.Vec::<u32>.new(), pre_bk: vec.Vec::<u8>.new(), pre_bi: vec.Vec::<u32>.new(), pre_whi: vec.Vec::<u64>.new(), pre_wlo: vec.Vec::<u64>.new(), pre_entry: vec.Vec::<u32>.new(), pre_half: vec.Vec::<u8>.new(),
+        ent_inst: vec.Vec::<u32>.new(), ent_site: vec.Vec::<u32>.new(), ent_elo: vec.Vec::<u32>.new(), ent_en: vec.Vec::<u32>.new(), ent_alo: vec.Vec::<u32>.new(), ent_an: vec.Vec::<u32>.new(),
+        sf_inst: vec.Vec::<u32>.new(), sf_lolo: vec.Vec::<u32>.new(), sf_lon: vec.Vec::<u32>.new(), sf_hilo: vec.Vec::<u32>.new(), sf_hin: vec.Vec::<u32>.new(),
+        post_ak: vec.Vec::<u8>.new(), post_ai: vec.Vec::<u32>.new(), post_bk: vec.Vec::<u8>.new(), post_bi: vec.Vec::<u32>.new(), post_whi: vec.Vec::<u64>.new(), post_wlo: vec.Vec::<u64>.new(),
+        pa_row: vec.Vec::<u32>.new(), pa_blk: vec.Vec::<u32>.new(), pa_elo: vec.Vec::<u32>.new(), pa_en: vec.Vec::<u32>.new(),
+        cp_inst: vec.Vec::<u32>.new(), cp_site: vec.Vec::<u32>.new(), cp_rlo: vec.Vec::<u32>.new(), cp_rn: vec.Vec::<u32>.new(), cg_lo: vec.Vec::<u32>.new(), cg_n: vec.Vec::<u32>.new(),
+        cr_inst: vec.Vec::<u32>.new(), cr_site: vec.Vec::<u32>.new(), cr_row: vec.Vec::<u32>.new(), cr_elo: vec.Vec::<u32>.new(), cr_en: vec.Vec::<u32>.new(),
+    };
+}
+
+fn push_edge(w: &mut witness.FnWitness, fk: u8, fa: u32, fb: u32, tk: u8, ta: u32, tb: u32, whi: u64, wlo: u64, sk: u8, sa: u32, sb: u32, mul: u32) {
+    w.e_fk.push(fk);
+    w.e_fa.push(fa);
+    w.e_fb.push(fb);
+    w.e_tk.push(tk);
+    w.e_ta.push(ta);
+    w.e_tb.push(tb);
+    w.e_whi.push(whi);
+    w.e_wlo.push(wlo);
+    w.e_sk.push(sk);
+    w.e_sa.push(sa);
+    w.e_sb.push(sb);
+    w.e_mul.push(mul);
+}
+
+fn push_rm(w: &mut witness.FnWitness, inst: u32, elo: u32, en: u32, alo: u32, an: u32) {
+    w.rm_inst.push(inst);
+    w.rm_site.push(NONE);
+    w.rm_elo.push(elo);
+    w.rm_en.push(en);
+    w.rm_alo.push(alo);
+    w.rm_an.push(an);
+}
+
+fn push_pre(w: &mut witness.FnWitness, ak: u8, ai: u32, bk: u8, bi: u32, whi: u64, wlo: u64, entry: u32, half: u8) {
+    w.pre_ak.push(ak);
+    w.pre_ai.push(ai);
+    w.pre_bk.push(bk);
+    w.pre_bi.push(bi);
+    w.pre_whi.push(whi);
+    w.pre_wlo.push(wlo);
+    w.pre_entry.push(entry);
+    w.pre_half.push(half);
+}
+
+fn push_ent(w: &mut witness.FnWitness, inst: u32, elo: u32, en: u32, alo: u32, an: u32) {
+    w.ent_inst.push(inst);
+    w.ent_site.push(NONE);
+    w.ent_elo.push(elo);
+    w.ent_en.push(en);
+    w.ent_alo.push(alo);
+    w.ent_an.push(an);
+}
+
+fn push_rf(w: &mut witness.FnWitness, inst: u32, elo: u32, en: u32, half: u8) {
+    w.rf_inst.push(inst);
+    w.rf_site.push(NONE);
+    w.rf_elo.push(elo);
+    w.rf_en.push(en);
+    w.rf_half.push(half);
+}
+fn err_why(m: &model.Module, w: &witness.FnWitness) -> u8 {
+    match wcheck.check_func(m, w) {
+        Result.Ok(_) => {
+            debug.assert(false, "expected rejection");
+            return 255u8;
+        }
+        Result.Err(r) => {
+            debug.assert(wcheck.format_rejected(m, &r, 0).len() > 0, "formatted reject non-empty");
+            return r.why.as_slice()[0];
+        }
+    }
+}
+fn mod_err_why(m: &model.Module, ws: &[witness.FnWitness]) -> u8 {
+    match wcheck.check_module(m, ws) {
+        Result.Ok(_) => {
+            debug.assert(false, "expected module rejection");
+            return 255u8;
+        }
+        Result.Err(r) => { return r.why.as_slice()[0]; }
+    }
+}
+
+test fn reject_cfg_not_a_check_goal_region_chain_weak_overflow() {
+    // 1. RJ_CFG (bad dom, cycle in dom, wrong fn id) & unreachable block dom ignored
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u size",
+        "type t1 bool",
+        "type t2 int u 32",
+        "type t3 slice t2",
+        "type t4 ref t3",
+        "fn @0 app.f(t4, t0, t0) -> t0 {",
+        "b0(%0: t4, %1: t0, %2: t0):",
+        "  %3 = slice.len t0 %0",
+        "  %4 = lt t1 %1 %3",
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  cbr %4 b3() b6()",
+        "b2():",
+        "  br b3()",
+        "b3():",
+        "  check.bounds () %1 %3",
+        "  %5 = lt t1 %1 %2",
+        "  cbr %5 b4() b5()",
+        "b4():",
+        "  ret %1",
+        "b5():",
+        "  ret 0",
+        "b6():",
+        "  check.bounds () %1 %3",
+        "  ret 0",
+        "}",
+    ];
+    let mut ld = loaded_ok(&lines);
+    make_unreach_b1(&mut ld.m, 0, 1);
+    let m = &ld.m;
+    // b0: 2 insts (0:slice.len=%3, 1:lt=%4), b1: 0, b2: 0, b3: 2 insts (2:check.bounds, 3:lt), b4:0, b5:0, b6: 1 inst (4:check.bounds)
+    // Good dom: 0->0, 1->0, 2->0, 3->0, 4->3, 5->3, 6->0
+    let mut good = empty_witness(0, 7);
+    good.dom.as_mut_slice()[4] = 3;
+    good.dom.as_mut_slice()[5] = 3;
+    // Unreachable dom[6] = 99 still accepted!
+    good.dom.as_mut_slice()[6] = 99;
+    debug.assert(wcheck.check_func(m, &good).is_ok(), "valid empty witness with unreachable dom ignored");
+    // RJ_CFG: dom[3] = 1 fails edge 2 -> 3
+    let mut w_cfg = empty_witness(0, 7);
+    w_cfg.dom.as_mut_slice()[3] = 1;
+    w_cfg.dom.as_mut_slice()[4] = 3;
+    w_cfg.dom.as_mut_slice()[5] = 3;
+    debug.assert(err_why(m, &w_cfg) == witness.RJ_CFG, "bad dom edge dominance");
+    // RJ_CFG: cycle in dom (1->2, 2->1)
+    let mut w_cyc = empty_witness(0, 7);
+    w_cyc.dom.as_mut_slice()[1] = 2;
+    w_cyc.dom.as_mut_slice()[2] = 1;
+    w_cyc.dom.as_mut_slice()[4] = 3;
+    w_cyc.dom.as_mut_slice()[5] = 3;
+    debug.assert(err_why(m, &w_cyc) == witness.RJ_CFG, "dom cycle");
+    // RJ_CFG: fn out of range
+    let w_badf = empty_witness(9, 1);
+    debug.assert(err_why(m, &w_badf) == witness.RJ_CFG, "fn out of range");
+    // 2. RJ_NOT_A_CHECK: inst not a check / unreachable check b6 (inst 4)
+    let mut w_nc = empty_witness(0, 7);
+    w_nc.dom.as_mut_slice()[4] = 3;
+    w_nc.dom.as_mut_slice()[5] = 3;
+    push_rm(&mut w_nc, 0, 0, 0, 0, 0);
+    debug.assert(err_why(m, &w_nc) == witness.RJ_NOT_A_CHECK, "non-check inst");
+    let mut w_unr = empty_witness(0, 7);
+    w_unr.dom.as_mut_slice()[4] = 3;
+    w_unr.dom.as_mut_slice()[5] = 3;
+    push_rm(&mut w_unr, 4, 0, 0, 0, 0);
+    debug.assert(err_why(m, &w_unr) == witness.RJ_NOT_A_CHECK, "unreachable check");
+    // 3. RJ_REGION: Branch b1 (does not dominate join b3!)
+    let mut w_reg = empty_witness(0, 7);
+    w_reg.dom.as_mut_slice()[4] = 3;
+    w_reg.dom.as_mut_slice()[5] = 3;
+    push_edge(&mut w_reg, witness.ND_VAL, 1, 0, witness.ND_VAL, 3, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, witness.SRC_BRANCH, 1, 0, 1);
+    push_rm(&mut w_reg, 2, 0, 1, 0, 0);
+    debug.assert(err_why(m, &w_reg) == witness.RJ_REGION, "non-dominating branch");
+    // 4. RJ_GOAL: non-empty `also` for single-goal check.bounds (g0 holds with 0 edges)
+    let goal_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "fn @0 app.g() {",
+        "b0():",
+        "  check.bounds () 0 1",
+        "  ret",
+        "}",
+    ];
+    let ld_g = loaded_ok(&goal_lines);
+    let mut w_gl = empty_witness(0, 1);
+    push_rm(&mut w_gl, 0, 0, 0, 0, 1);
+    debug.assert(err_why(&ld_g.m, &w_gl) == witness.RJ_GOAL, "unexpected also span");
+    // 5. RJ_CHAIN: wrong node chain on check
+    let mut w_ch = empty_witness(0, 7);
+    w_ch.dom.as_mut_slice()[4] = 3;
+    w_ch.dom.as_mut_slice()[5] = 3;
+    push_rm(&mut w_ch, 2, 0, 0, 0, 0);
+    debug.assert(err_why(m, &w_ch) == witness.RJ_CHAIN, "empty chain for non-trivial goal");
+    // 6. RJ_EDGE (mul == MAX_MUL + 1) & RJ_OVERFLOW (i128 overflow) & RJ_WEAK & RJ_SOURCE
+    let mut w_mul = empty_witness(0, 7);
+    w_mul.dom.as_mut_slice()[4] = 3;
+    w_mul.dom.as_mut_slice()[5] = 3;
+    push_edge(&mut w_mul, witness.ND_VAL, 1, 0, witness.ND_VAL, 3, 0, 0, 0, witness.SRC_BRANCH, 1, 0, witness.MAX_MUL + 1);
+    push_rm(&mut w_mul, 2, 0, 1, 0, 0);
+    debug.assert(err_why(m, &w_mul) == witness.RJ_EDGE, "MAX_MUL + 1 rejected");
+    let mut w_ovf = empty_witness(0, 7);
+    w_ovf.dom.as_mut_slice()[4] = 3;
+    w_ovf.dom.as_mut_slice()[5] = 3;
+    push_edge(&mut w_ovf, witness.ND_VAL, 1, 0, witness.ND_VAL, 3, 0, 0x7fff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, witness.SRC_BRANCH, 1, 0, 2);
+    push_rm(&mut w_ovf, 2, 0, 1, 0, 0);
+    debug.assert(err_why(m, &w_ovf) == witness.RJ_OVERFLOW, "i128 weight*mul overflow");
+    let mut w_src = empty_witness(0, 7);
+    w_src.dom.as_mut_slice()[4] = 3;
+    w_src.dom.as_mut_slice()[5] = 3;
+    push_edge(&mut w_src, witness.ND_VAL, 1, 0, witness.ND_VAL, 3, 0, 0, 0, witness.SRC_BRANCH, 0, 0, 1);
+    push_rm(&mut w_src, 2, 0, 1, 0, 0);
+    debug.assert(err_why(m, &w_src) == witness.RJ_SOURCE, "entry block 0 cannot be branch source");
+    // RJ_WEAK via <= branch proving < check
+    let weak_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 app.g(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = le t1 %0 %1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  check.bounds () %0 %1",
+        "  ret %0",
+        "b2():",
+        "  ret 0",
+        "}",
+    ];
+    let ld_w = loaded_ok(&weak_lines);
+    let mut w_wk = empty_witness(0, 3);
+    push_edge(&mut w_wk, witness.ND_VAL, 0, 0, witness.ND_VAL, 1, 0, 0, 0, witness.SRC_BRANCH, 1, 0, 1);
+    push_rm(&mut w_wk, 1, 0, 1, 0, 0);
+    debug.assert(err_why(&ld_w.m, &w_wk) == witness.RJ_WEAK, "x <= n too weak for check.bounds x n");
+}
+
+test fn contracts_constant_bool_diverging_and_repeated() {
+    // 1. Constant requires(false) / requires(true), RJ_REPEATED, and diverging exact/refuted checks
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 app.cfalse(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  cbr 0 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @2 app.div(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 50",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  br b1()",
+        "b2():",
+        "  %2 = gt t1 %0 100",
+        "  cbr %2 b3() b4()",
+        "b3():",
+        "  br b1()",
+        "b4():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @3 app.caller() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @2 0",
+        "  ret %0",
+        "}",
+        "fn @4 app.op_bad(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 10",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  call () @0",
+        "  unreachable",
+        "b2():",
+        "  %2 = ne t1 %0 0",
+        "  cbr %2 b3() b4()",
+        "b3():",
+        "  ret %0",
+        "b4():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+    ];
+    let ld = loaded_ok(&lines);
+    let m = &ld.m;
+
+    // Constant requires(false): removal fails RJ_WEAK, refutation with empty chain succeeds!
+    let mut w_rf_ok = empty_witness(1, 3);
+    push_rf(&mut w_rf_ok, 0, 0, 0, 0);
+    debug.assert(wcheck.check_func(m, &w_rf_ok).is_ok(), "requires(false) refutable with empty chain");
+    let mut w_cf_rm = empty_witness(1, 3);
+    push_rm(&mut w_cf_rm, 0, 0, 0, 0, 0);
+    debug.assert(err_why(m, &w_cf_rm) == witness.RJ_WEAK, "requires(false) cannot be removed");
+    // RJ_GOAL: ne condition in @4 inst 3 (call @0 in b4)
+    let mut w_ne = empty_witness(4, 5);
+    push_rm(&mut w_ne, 3, 0, 0, 0, 0);
+    debug.assert(err_why(m, &w_ne) == witness.RJ_GOAL, "ne check states no goal");
+    // Diverging @2 claiming pre_entry = 0 must be refused (RJ_SUMMARY)
+    let mut w_div_bad = empty_witness(2, 5);
+    w_div_bad.dom.as_mut_slice()[3] = 2;
+    w_div_bad.dom.as_mut_slice()[4] = 2;
+    push_pre(&mut w_div_bad, witness.TM_ZERO, 0, witness.TM_PARAM, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ff9b, 0, 0); // -101
+    push_ent(&mut w_div_bad, 2, 0, 1, 0, 0);
+    push_edge(&mut w_div_bad, witness.ND_ZERO, 0, 0, witness.ND_VAL, 0, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ff9b, witness.SRC_REQUIRES, 0, 0, 1);
+    debug.assert(err_why(m, &w_div_bad) == witness.RJ_SUMMARY, "diverging fn cannot certify pre_entry != NO_BLOCK");
+    // Diverging @2 with pre_entry = NO_BLOCK is valid summary, and caller call_refuted against NO_BLOCK fails RJ_CALL!
+    w_div_bad.pre_entry.as_mut_slice()[0] = witness.NO_BLOCK;
+    debug.assert(wcheck.check_func(m, &w_div_bad).is_ok(), "diverging fn with pre_entry = NO_BLOCK accepted");
+    let mut w_call_bad = empty_witness(3, 1);
+    w_call_bad.cr_inst.push(0);
+    w_call_bad.cr_site.push(NONE);
+    w_call_bad.cr_row.push(0);
+    w_call_bad.cr_elo.push(0);
+    w_call_bad.cr_en.push(0);
+    let mut ws = vec.Vec::<witness.FnWitness>.new();
+    ws.push(w_div_bad);
+    ws.push(w_call_bad);
+    debug.assert(mod_err_why(m, ws.as_slice()) == witness.RJ_CALL, "call_refuted against NO_BLOCK pre rejected");
+    // RJ_REPEATED: duplicate fn witness in check_module
+    let mut dup_ws = vec.Vec::<witness.FnWitness>.new();
+    dup_ws.push(empty_witness(3, 1));
+    dup_ws.push(empty_witness(3, 1));
+    debug.assert(mod_err_why(m, dup_ws.as_slice()) == witness.RJ_REPEATED, "duplicate fn witness rejected");
+    // RJ_OPERAND: read.read u8 `and` with 300 > 255
+    let op_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 8",
+        "fn @0 app.u(t0) {",
+        "b0(%0: t0):",
+        "  %1 = and t0 %0 300",
+        "  check.bounds () %1 301",
+        "  ret",
+        "}",
+    ];
+    let ld_op = read.read(txt(&op_lines).as_slice());
+    let mut w_op = empty_witness(0, 1);
+    push_edge(&mut w_op, witness.ND_VAL, 1, 0, witness.ND_ZERO, 0, 0, 0, 300, witness.SRC_BITS, 0, 0, 1);
+    push_rm(&mut w_op, 1, 0, 1, 0, 0);
+    debug.assert(err_why(&ld_op.m, &w_op) == witness.RJ_OPERAND, "constant outside op type rejected");
+}
+
+test fn wremove_entry_rule_itself_vs_clone_and_fn_nodes() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release lowered",
+        "type t0 int u 32",
+        "type t1 bool",
+        "node 0",
+        "node 1",
+        "edge 1 0 call",
+        "nodes @1 0",
+        "nodes @2 1",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 app.lim<t0>(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 1",
+        "  %2 = gt t1 %1 5",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret %1",
+        "b2():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @2 app.caller() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @1 10",
+        "  ret %0",
+        "}",
+    ];
+    // insts in @1: 0=add(%0,1), 1=gt(%1,5), 2=call(@0)
+    let mut w1 = empty_witness(1, 3);
+    push_pre(&mut w1, witness.TM_ZERO, 0, witness.TM_PARAM, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_fffb, 0, 0);
+    push_pre(&mut w1, witness.TM_PARAM, 0, witness.TM_ZERO, 0, 0, 0xffff_fffe, witness.NO_BLOCK, 0);
+    push_ent(&mut w1, 2, 0, 2, 0, 0);
+    push_edge(&mut w1, witness.ND_ZERO, 0, 0, witness.ND_VAL, 0, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_fffb, witness.SRC_REQUIRES, 0, 0, 1); // edge 0
+    push_edge(&mut w1, witness.ND_VAL, 0, 0, witness.ND_VAL, 1, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, witness.SRC_ARITH, 0, 0, 1);     // edge 1
+    w1.sf_inst.push(0);
+    w1.sf_hilo.push(2);
+    w1.sf_hin.push(1);
+    w1.sf_lolo.push(3);
+    w1.sf_lon.push(1);
+    push_edge(&mut w1, witness.ND_VAL, 0, 0, witness.ND_ZERO, 0, 0, 0, 0xffff_fffe, witness.SRC_REQUIRES, 1, 0, 1); // edge 2
+    push_edge(&mut w1, witness.ND_ZERO, 0, 0, witness.ND_VAL, 0, 0, 0, 0, witness.SRC_RANGE, 0, 0, 1);              // edge 3
+    let mut w2 = empty_witness(2, 1);
+    w2.cp_inst.push(0);
+    w2.cp_site.push(NONE);
+    w2.cp_rlo.push(0);
+    w2.cp_rn.push(2);
+    w2.cg_lo.push(0);
+    w2.cg_n.push(0);
+    w2.cg_lo.push(0);
+    w2.cg_n.push(0);
+    // Case A: whole = false -> creates @1.u clone, keeps @1's c.entry failure call + puts safe+entry in quiet
+    let mut ld_a = loaded_ok(&lines);
+    let mut ws = vec.Vec::<witness.FnWitness>.new();
+    ws.push(w1);
+    ws.push(w2);
+    let r_chk = wcheck.check_module(&ld_a.m, ws.as_slice());
+    debug.assert(r_chk.is_ok(), "valid module witnesses accepted");
+    let checked = r_chk.unwrap();
+    let ed_a = canon.edits_new(&ld_a.m, vec.Vec::<bool>.new());
+    let rem_a = wremove.remove(&mut ld_a.m, checked.as_slice());
+    debug.assert(rem_a.refused == NONE && rem_a.unchecked_from.as_slice().eq(&[1u32]) && rem_a.unchecked_to.as_slice().eq(&[3u32]), "whole=false creates clone @1.u");
+    debug.assert(rem_a.proved_caller.as_slice().eq(&[2u32]) && rem_a.proved_callee.as_slice().eq(&[1u32]), "proved call edge recorded");
+    debug.assert(rem_a.entry_fn.as_slice().eq(&[1u32]) && rem_a.entry_quiet.row(0).eq(&[0u32, 2]), "non-itself keeps both safe (0) and entry call (2) quiet");
+    debug.assert(ld_a.m.fn_nodes.row(3).eq(&[0u32]), "fn_nodes cloned to @1.u");
+    let b2_orig = ld_a.m.fn_blk_lo.as_slice()[1] as usize + 2;
+    let b2_clone = ld_a.m.fn_blk_lo.as_slice()[3] as usize + 2;
+    debug.assert(ld_a.m.blk_ins_n.as_slice()[b2_orig] == 1 && ld_a.m.blk_ins_n.as_slice()[b2_clone] == 0, "c.entry call kept in @1, removed in @1.u");
+    ld_a.m.level = model.LEVEL_CHECKED;
+    let _ = canon.restore(&mut ld_a.m, &ed_a);
+    let re_a = load.load(print.print(&ld_a.m).as_slice());
+    debug.assert(re_a.ok(), "removed whole=false module prints and reloads clean");
+    // Case B: whole = true -> generic @1 becomes itself (itself=true), deletes c.entry call in place, quiet holds safe (0) only
+    let mut ld_b = loaded_ok(&lines);
+    let rem_b = wremove.remove_whole(&mut ld_b.m, checked.as_slice());
+    debug.assert(rem_b.refused == NONE && rem_b.unchecked_from.as_slice().eq(&[1u32]) && rem_b.unchecked_to.as_slice().eq(&[1u32]), "whole=true uses @1 itself");
+    debug.assert(ld_b.m.fns() == 3, "no clone added when itself=true");
+    debug.assert(rem_b.entry_fn.as_slice().eq(&[1u32]) && rem_b.entry_quiet.row(0).eq(&[0u32]), "itself quiet holds safe (0) only");
+    let b2_self = ld_b.m.fn_blk_lo.as_slice()[1] as usize + 2;
+    debug.assert(ld_b.m.blk_ins_n.as_slice()[b2_self] == 0, "c.entry call removed in place when itself=true");
+}
+
+test fn source_variants_post_and_wremove_drop_blocks() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "decl d0 struct std.cell.UnsafeCell",
+        "decl d1 struct app.S",
+        "type t0 int u 64",
+        "type t1 int u 8",
+        "type t2 bool",
+        "type t3 slice t1",
+        "type t4 ref t3",
+        "type t5 adt d1",
+        "type t6 ref t5",
+        "type t7 ref t0",
+        "type t8 adt d0",
+        "type t9 ref t8",
+        "shape t5 struct t0",
+        "shape t8 struct t0",
+        "cell d0",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 app.getter(t6) -> t0 {",
+        "b0(%0: t6):",
+        "  %1 = addr.field t7 %0 0",
+        "  %2 = load t0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 app.cell_read(t9, t0) -> t0 {",
+        "b0(%0: t9, %1: t0):",
+        "  %2 = addr.field t7 %0 0",
+        "  %3 = load t0 %2",
+        "  check.bounds () %1 %3",
+        "  ret %1",
+        "}",
+        "fn @3 app.ok_eq_post(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 2",
+        "  %2 = eq t2 %1 7",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  %3 = lt t2 %0 10",
+        "  cbr %3 b3() b4()",
+        "b2():",
+        "  ret 0",
+        "b3():",
+        "  ret %0",
+        "b4():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @4 app.subsat_rm(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = sub.sat t0 %1 3",
+        "  %3 = lt t2 %0 %2",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  %4 = lt t2 %0 %1",
+        "  cbr %4 b3() b4()",
+        "b2():",
+        "  ret",
+        "b3():",
+        "  ret",
+        "b4():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+    ];
+    let ld = loaded_ok(&lines);
+    let m = &ld.m;
+    // UnsafeCell FieldLoad must be rejected (RJ_SOURCE).
+    let mut w_cell = empty_witness(2, 1);
+    push_edge(&mut w_cell, witness.ND_VAL, 1, 0, witness.ND_ZERO, 0, 0, 0, 5, witness.SRC_FIELD_LOAD, 1, 0, 1);
+    push_rm(&mut w_cell, 2, 0, 1, 0, 0);
+    debug.assert(err_why(m, &w_cell) == witness.RJ_SOURCE, "UnsafeCell field is not invariant");
+    // In @3: eq on %1=add(%0,2)==7 gives 2 goals; inside b1 Branch(1) proves %0 < 10.
+    let mut w3 = empty_witness(3, 5);
+    w3.dom.as_mut_slice()[3] = 1;
+    w3.dom.as_mut_slice()[4] = 1;
+    push_edge(&mut w3, witness.ND_VAL, 0, 0, witness.ND_VAL, 1, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_fffe, witness.SRC_ARITH, 0, 0, 1);
+    push_edge(&mut w3, witness.ND_VAL, 1, 0, witness.ND_ZERO, 0, 0, 0, 7, witness.SRC_BRANCH, 1, 0, 1);
+    push_rm(&mut w3, 3, 0, 2, 0, 0);
+    let r_c3 = wcheck.check_func(m, &w3);
+    debug.assert(r_c3.is_ok(), "valid contract removal witness passes");
+    let c3 = r_c3.unwrap();
+    // SubSat + Check in @4: b1 has Branch(1): %0 + 3 < %1 => %0 <= %1 - 4 <= %1 - 1!
+    let mut w4 = empty_witness(4, 5);
+    w4.dom.as_mut_slice()[3] = 1;
+    w4.dom.as_mut_slice()[4] = 1;
+    push_edge(&mut w4, witness.ND_VAL, 0, 0, witness.ND_VAL, 1, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_fffc, witness.SRC_BRANCH, 1, 0, 1); // -4
+    push_rm(&mut w4, 3, 0, 1, 0, 0);
+    debug.assert(wcheck.check_func(m, &w4).is_ok(), "SubSat tight branch edge accepted");
+    let c4a = wcheck.check_func(m, &w4).unwrap();
+    let c4b = wcheck.check_func(m, &w4).unwrap();
+    let mut mixed = vec.Vec::<witness.Checked>.new();
+    mixed.push(c3);
+    mixed.push(c4a);
+    let mut m_mismatched = loaded_mod(&lines);
+    let rem_bad = wremove.remove(&mut m_mismatched, mixed.as_slice());
+    debug.assert(rem_bad.refused == 4, "wremove refuses mismatched Checked.set");
+    let mut m_ok = loaded_mod(&lines);
+    let mut single = vec.Vec::<witness.Checked>.new();
+    single.push(c4b);
+    let rem_ok = wremove.remove(&mut m_ok, single.as_slice());
+    debug.assert(rem_ok.refused == NONE && m_ok.fn_blk_n.as_slice()[4] == 4, "b4 dropped by drop_blocks after contract check removal");
+    let b1_4 = m_ok.fn_blk_lo.as_slice()[4] as usize + 1;
+    debug.assert(m_ok.blk_tkind.as_slice()[b1_4] == model.TM_BR && m_ok.blk_ins_n.as_slice()[b1_4] == 1, "cbr replaced by br and empty b4 gone");
+}
+
+fn build_w3() -> witness.FnWitness {
+    let mut w3 = empty_witness(3, 3);
+    w3.dom.as_mut_slice()[1] = 0;
+    w3.dom.as_mut_slice()[2] = 0;
+    push_pre(&mut w3, witness.TM_PARAM, 0, witness.TM_ZERO, 0, 0, 4, 0, 0);
+    push_ent(&mut w3, 2, 0, 1, 0, 0);
+    push_edge(&mut w3, witness.ND_VAL, 0, 0, witness.ND_ZERO, 0, 0, 0, 4, witness.SRC_REQUIRES, 0, 0, 1);
+    return w3;
+}
+
+test fn source_assert_getter_slice_cast_post_ensures_arg_and_const_bool() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "decl d0 struct std.cell.UnsafeCell",
+        "decl d1 struct app.S",
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 int u 8",
+        "type t3 bool",
+        "type t4 slice t2",
+        "type t5 ref t4",
+        "type t6 adt d1",
+        "type t7 ref t6",
+        "type t8 ref t0",
+        "type t9 int s 64",
+        "type t10 ptr const t2",
+        "shape t6 struct t0",
+        "cell d0",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 app.assert_ok(t3, t3) {",
+        "b0(%0: t3, %1: t3):",
+        "  cbr %0 b1() b2()",
+        "b1():",
+        "  %2 = not t3 %1",
+        "  cbr %2 b3() b2()",
+        "b2():",
+        "  unreachable",
+        "b3():",
+        "  ret",
+        "}",
+        "fn @2 app.getter(t7) -> t0 {",
+        "b0(%0: t7):",
+        "  %1 = addr.field t8 %0 0",
+        "  %2 = load t0 %1",
+        "  ret %2",
+        "}",
+        "fn @3 app.bounded_inc(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = lt t3 %0 5",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  %2 = add t0 %0 1",
+        "  ret %2",
+        "b2():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @4 app.ctrue(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  cbr 1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @5 app.sources(t7, t1, t0, t10) -> t0 {",
+        "b0(%0: t7, %1: t1, %2: t0, %3: t10):",
+        "  %4 = call t0 @2 %0",
+        "  %5 = cast t0 %1",
+        "  %6 = slice.make t5 %3 %4",
+        "  %7 = lt t3 %2 %4",
+        "  %8 = eq t3 %2 %5",
+        "  call () @1 %7 %8",
+        "  %9 = call t0 @3 %5",
+        "  check.bounds () %2 %4",
+        "  %10 = cast.wrap t9 %1",
+        "  %11 = slice.len t0 %6",
+        "  check.bounds () %5 %11",
+        "  %12 = cast.sat t1 %9",
+        "  check.bounds () %9 10",
+        "  ret %9",
+        "}",
+    ];
+    let ld = loaded_ok(&lines);
+    let m = &ld.m;
+
+    // @3 summary: pre %0 <= 4 (entry=0); post res <= 5 via Requires(0) + Arith(1: %2 = %0 + 1)
+    let mut w3 = build_w3();
+    w3.post_ak.push(witness.TM_RESULT);
+    w3.post_ai.push(0);
+    w3.post_bk.push(witness.TM_ZERO);
+    w3.post_bi.push(0);
+    w3.post_whi.push(0);
+    w3.post_wlo.push(5);
+    w3.pa_row.push(0);
+    w3.pa_blk.push(1);
+    w3.pa_elo.push(1);
+    w3.pa_en.push(2);
+    push_edge(&mut w3, witness.ND_VAL, 2, 0, witness.ND_VAL, 0, 0, 0, 1, witness.SRC_ARITH, 1, 0, 1);   // edge 1
+    push_edge(&mut w3, witness.ND_VAL, 0, 0, witness.ND_ZERO, 0, 0, 0, 4, witness.SRC_BRANCH, 1, 0, 1); // edge 2
+    // SRC_REQUIRES used outside entry (in rm_inst) must be rejected with RJ_SOURCE
+    let mut w3_req_rm = build_w3();
+    push_rm(&mut w3_req_rm, 2, 0, 1, 0, 0);
+    debug.assert(err_why(m, &w3_req_rm) == witness.RJ_SOURCE, "SRC_REQUIRES outside entry rejected");
+    // @4 constant requires(true): removal succeeds with empty chain
+    let mut w4 = empty_witness(4, 3);
+    push_rm(&mut w4, 0, 0, 0, 0, 0);
+    debug.assert(wcheck.check_func(m, &w4).is_ok(), "requires(true) removable with empty chain");
+    // @5 check 7 (%2 < %4) exercises Assert(5,0) + Getter(0); check 12 (%9 < 10) exercises Ensures(6,0) + Cast + SliceMake/Len
+    let mut w5 = empty_witness(5, 1);
+    push_rm(&mut w5, 7, 0, 3, 0, 0);
+    push_rm(&mut w5, 12, 3, 9, 0, 0);
+    push_edge(&mut w5, witness.ND_VAL, 2, 0, witness.ND_VAL, 4, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, witness.SRC_ASSERT, 5, 0, 1);
+    push_edge(&mut w5, witness.ND_VAL, 4, 0, witness.ND_FIELD, 0, 0, 0, 0, witness.SRC_GETTER, 0, 0, 1);
+    push_edge(&mut w5, witness.ND_FIELD, 0, 0, witness.ND_VAL, 4, 0, 0, 0, witness.SRC_GETTER, 0, 0, 1);
+    push_edge(&mut w5, witness.ND_VAL, 9, 0, witness.ND_ZERO, 0, 0, 0, 5, witness.SRC_ENSURES, 6, 0, 1);
+    push_edge(&mut w5, witness.ND_VAL, 5, 0, witness.ND_VAL, 1, 0, 0, 0, witness.SRC_CAST, 1, 0, 1);
+    push_edge(&mut w5, witness.ND_VAL, 1, 0, witness.ND_VAL, 10, 0, 0, 0, witness.SRC_CAST, 8, 0, 1);
+    push_edge(&mut w5, witness.ND_VAL, 10, 0, witness.ND_VAL, 1, 0, 0, 0, witness.SRC_CAST, 8, 0, 1);
+    push_edge(&mut w5, witness.ND_VAL, 1, 0, witness.ND_VAL, 5, 0, 0, 0, witness.SRC_CAST, 1, 0, 1);
+    push_edge(&mut w5, witness.ND_VAL, 4, 0, witness.ND_LEN, 6, 0, 0, 0, witness.SRC_SLICE_MAKE, 2, 0, 1);
+    push_edge(&mut w5, witness.ND_LEN, 6, 0, witness.ND_VAL, 11, 0, 0, 0, witness.SRC_SLICE_LEN, 9, 0, 1);
+    push_edge(&mut w5, witness.ND_VAL, 11, 0, witness.ND_LEN, 6, 0, 0, 0, witness.SRC_SLICE_LEN, 9, 0, 1);
+    push_edge(&mut w5, witness.ND_LEN, 6, 0, witness.ND_VAL, 4, 0, 0, 0, witness.SRC_SLICE_MAKE, 2, 0, 1);
+
+    let mut ws = vec.Vec::<witness.FnWitness>.new();
+    ws.push(w3);
+    ws.push(w4);
+    ws.push(w5);
+    let r_mod = wcheck.check_module(m, ws.as_slice());
+    debug.assert(r_mod.is_ok(), "Assert, Getter, Cast, SliceMake, SliceLen, Ensures, post all pass");
+    // Check SRC_ARG + SRC_CAST narrowing rejection + e_mul == 0 (RJ_EDGE) + MAX_CONST + 1 (RJ_OPERAND)
+    let mut w5_mul0 = empty_witness(5, 1);
+    push_rm(&mut w5_mul0, 7, 0, 1, 0, 0);
+    push_edge(&mut w5_mul0, witness.ND_VAL, 2, 0, witness.ND_VAL, 4, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, witness.SRC_ASSERT, 5, 0, 0);
+    debug.assert(err_why(m, &w5_mul0) == witness.RJ_EDGE, "e_mul == 0 rejected");
+    let mut w5_cast_bad = empty_witness(5, 1);
+    push_rm(&mut w5_cast_bad, 12, 0, 1, 0, 0);
+    push_edge(&mut w5_cast_bad, witness.ND_VAL, 12, 0, witness.ND_VAL, 9, 0, 0, 0, witness.SRC_CAST, 11, 0, 1);
+    debug.assert(err_why(m, &w5_cast_bad) == witness.RJ_SOURCE, "narrowing cast.sat u64->u32 rejected");
+    let mut w5_arg = empty_witness(5, 1);
+    push_rm(&mut w5_arg, 10, 0, 1, 0, 0);
+    push_edge(&mut w5_arg, witness.ND_VAL, 5, 0, witness.ND_ZERO, 0, 0, 0, 4, witness.SRC_ARG, 6, 0, 1);
+    let mut ws_arg = vec.Vec::<witness.FnWitness>.new();
+    ws_arg.push(build_w3());
+    ws_arg.push(w5_arg);
+    debug.assert(mod_err_why(m, ws_arg.as_slice()) == witness.RJ_CHAIN, "valid SRC_ARG accepted (chain mismatch only because %11 unknown)");
+    // MAX_CONST = 2^64 + 1 in check.bounds literal -> RJ_OPERAND
+    let kmax_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "fn @0 app.k(t0) {",
+        "b0(%0: t0):",
+        "  check.bounds () %0 18446744073709551617",
+        "  ret",
+        "}",
+    ];
+    let ld_km = read.read(txt(&kmax_lines).as_slice());
+    let mut w_km = empty_witness(0, 1);
+    push_rm(&mut w_km, 0, 0, 0, 0, 0);
+    debug.assert(err_why(&ld_km.m, &w_km) == witness.RJ_OPERAND, "constant > 2^64 rejected");
+}

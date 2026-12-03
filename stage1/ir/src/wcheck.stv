@@ -1,0 +1,1050 @@
+// Isolated verifier of check-removal witnesses: checks CFG/dominance certificates, edge weights
+// and sources, summary consistency, and call proving/refuting rules using only core IR tables.
+import generated.ir_text_terminals as ops;
+import known;
+import model;
+import prims.col;
+import std.atomic;
+import std.idx;
+import std.mem;
+import std.vec;
+import types;
+import witness;
+
+const NONE: u32 = idx.NONE;
+const END: u32 = 0xffff_ffff;
+const WONES: u64 = 0xffff_ffff_ffff_ffff;
+const WTOP: u64 = 0x8000_0000_0000_0000;
+
+static NEXT_SET: atomic.U64 = atomic.U64.new(1);
+fn next_set() -> u64 { return NEXT_SET.fetch_add(1); }
+
+pub struct W128 { pub hi: u64, pub lo: u64 }
+impl Copy for W128 {}
+const WZERO: W128 = W128.{ hi: 0, lo: 0 };
+const WONE: W128 = W128.{ hi: 0, lo: 1 };
+const WNEG1: W128 = W128.{ hi: WONES, lo: WONES };
+
+fn w_neg_bit(a: W128) -> bool { return (a.hi >> 63) == 1; }
+fn w_add_raw(a: W128, b: W128) -> W128 {
+    let lo = a.lo +% b.lo;
+    return W128.{ hi: a.hi +% b.hi +% (if lo < a.lo then 1u64 else 0u64), lo: lo };
+}
+fn w_neg_raw(a: W128) -> W128 { return w_add_raw(W128.{ hi: ~a.hi, lo: ~a.lo }, WONE); }
+fn w_sub_raw(a: W128, b: W128) -> W128 { return w_add_raw(a, w_neg_raw(b)); }
+fn w_row(hi: &[u64], lo: &[u64], i: usize) -> W128 { return W128.{ hi: hi[i], lo: lo[i] }; }
+fn w_lt(a: W128, b: W128) -> bool { return if a.hi != b.hi then (a.hi as% i64) < (b.hi as% i64) else a.lo < b.lo; }
+fn w_add_sub(a: W128, b: W128, sub: bool, why: u8) -> Result<W128, u8> {
+    let s = if sub then w_sub_raw(a, b) else w_add_raw(a, b);
+    return if (w_neg_bit(a) != w_neg_bit(b)) == sub && w_neg_bit(s) != w_neg_bit(a) then Result.Err(why) else Result.Ok(s);
+}
+fn w_mul_u32(a: W128, mul: u32, why: u8) -> Result<W128, u8> {
+    if mul == 0 || (a.hi == 0 && a.lo == 0) { return Result.Ok(WZERO); }
+    let neg = w_neg_bit(a);
+    let ua = if neg then w_neg_raw(a) else a;
+    let (lh, lo) = ua.lo.mul_wide(mul as u64);
+    let (hh, hl) = ua.hi.mul_wide(mul as u64);
+    let hi = hl +% lh;
+    if hh != 0 || hi < hl || !(if neg then hi < WTOP || (hi == WTOP && lo == 0) else hi < WTOP) { return Result.Err(why); }
+    let res = W128.{ hi: hi, lo: lo };
+    return Result.Ok(if neg then w_neg_raw(res) else res);
+}
+
+pub fn int_width(bits: u32) -> u32 {
+    if bits == types.W_8 { return 8; }
+    if bits == types.W_16 { return 16; }
+    if bits == types.W_32 { return 32; }
+    return 64;
+}
+pub fn int_range(signed: bool, bits: u32) -> (W128, W128) {
+    if !signed { return (WZERO, W128.{ hi: 0, lo: if bits >= 64 then WONES else (1u64 << (bits as u64)) - 1 }); }
+    let m = 1u64 << ((bits - 1) as u64);
+    return (w_neg_raw(W128.{ hi: 0, lo: m }), W128.{ hi: 0, lo: m - 1 });
+}
+fn w_fits(signed: bool, bits: u32, c: W128) -> bool {
+    let (lo, hi) = int_range(signed, bits);
+    return !w_lt(c, lo) && !w_lt(hi, c);
+}
+
+pub struct Rejected { pub func: vec.Vec<u32>, pub inst: vec.Vec<u32>, pub edge: vec.Vec<u32>, pub why: vec.Vec<u8> }
+fn one_rejected(func: u32, inst: u32, edge: u32, why: u8) -> Rejected { return Rejected.{ func: col.filled(1, func), inst: col.filled(1, inst), edge: col.filled(1, edge), why: col.filled(1, why) }; }
+pub fn reject_text(why: u8) -> &str {
+    if why == witness.RJ_CFG { return "the dominance table does not fit the function"; }
+    if why == witness.RJ_NOT_A_CHECK { return "not a reachable check.bounds or contract check"; }
+    if why == witness.RJ_OPERAND { return "an operand is not an int of the op's type"; }
+    if why == witness.RJ_GOAL { return "the check's condition has no such goal"; }
+    if why == witness.RJ_SOURCE { return "the source is not what the edge names"; }
+    if why == witness.RJ_EDGE { return "the source does not state this inequality"; }
+    if why == witness.RJ_REGION { return "the source does not dominate the check"; }
+    if why == witness.RJ_CHAIN { return "the edges do not add up to the goal's two sides"; }
+    if why == witness.RJ_WEAK { return "the weights do not prove the goal"; }
+    if why == witness.RJ_OVERFLOW { return "the weights overflow"; }
+    if why == witness.RJ_SUMMARY { return "the summary does not fit the function"; }
+    if why == witness.RJ_CALL { return "not a call of a function with an unchecked entry"; }
+    if why == witness.RJ_REPEATED { return "not one witness per function"; }
+    return "invalid witness";
+}
+fn append_u32(buf: &mut vec.Vec<u8>, v0: u32) {
+    let mut v = v0;
+    let mut tmp = [0u8; 12];
+    let mut i: usize = 12;
+    loop {
+        i = i - 1;
+        tmp[i] = 48 + ((v % 10) as% u8);
+        v = v / 10;
+        if v == 0 { break; }
+    }
+    buf.extend_from_slice(&tmp[i..12]);
+}
+pub fn format_rejected(m: &model.Module, r: &Rejected, idx: usize) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let f = r.func.as_slice()[idx] as usize;
+    if f < m.fns() {
+        out.push(64);
+        let parts = m.fn_inst.row(f);
+        for k in 0..parts.len() {
+            if k > 0 { out.push(46); }
+            if k > 0 && parts[k] == model.UNCHECKED_ENTRY { out.push(117); } else { append_u32(&mut out, parts[k]); }
+        }
+        out.push(32);
+        out.extend_from_slice(m.fn_path.row(f));
+    }
+    let qi = r.inst.as_slice()[idx];
+    let qe = r.edge.as_slice()[idx];
+    if qi != NONE { out.extend_from_slice(mem.str_bytes(": inst ")); }
+    if qi != NONE { append_u32(&mut out, qi); }
+    if qe != NONE { out.extend_from_slice(mem.str_bytes(": edge ")); }
+    if qe != NONE { append_u32(&mut out, qe); }
+    out.extend_from_slice(mem.str_bytes(": "));
+    out.extend_from_slice(mem.str_bytes(reject_text(r.why.as_slice()[idx])));
+    return out;
+}
+struct Node { k: u8, a: u32, b: u32 }
+impl Copy for Node {}
+const NZERO: Node = Node.{ k: witness.ND_ZERO, a: 0, b: 0 };
+fn node_val(v: u32) -> Node { return Node.{ k: witness.ND_VAL, a: v, b: 0 }; }
+fn node_len(v: u32) -> Node { return Node.{ k: witness.ND_LEN, a: v, b: 0 }; }
+fn node_eq(x: Node, y: Node) -> bool { return x.k == y.k && x.a == y.a && x.b == y.b; }
+
+struct Goal { a: Node, b: Node, w: W128 }
+impl Copy for Goal {}
+struct Goals { n: usize, g0: Goal, g1: Goal }
+impl Copy for Goals {}
+struct ValOff { n: Node, k: W128 }
+impl Copy for ValOff {}
+struct Term { n: Node, c: W128 }
+impl Copy for Term {}
+
+struct Stated { n: usize, f: [Node; 4], t: [Node; 4], w: [W128; 4] }
+const STATED0: Stated = Stated.{ n: 0, f: [NZERO; 4], t: [NZERO; 4], w: [WZERO; 4] };
+impl Stated {
+    fn push(&mut self, frm: Node, to: Node, w: W128) {
+        if self.n >= 4 { return; }
+        let i = self.n;
+        self.f[i] = frm;
+        self.t[i] = to;
+        self.w[i] = w;
+        self.n = i + 1;
+    }
+    fn has(&self, f: Node, t: Node, w: W128) -> bool {
+        for i in 0..self.n { if node_eq(self.f[i], f) && node_eq(self.t[i], t) && self.w[i].hi == w.hi && self.w[i].lo == w.lo { return true; } }
+        return false;
+    }
+}
+
+fn clone_slice<T: Copy>(s: &[T]) -> vec.Vec<T> {
+    let mut v = vec.Vec::<T>.new();
+    if s.len() > 0 { v.extend_from_slice(s); }
+    return v;
+}
+// Even/odd pairing: r ^ 1 negates 0:LT<->1:GE, 2:LE<->3:GT, 4:EQ<->5:NE.
+fn term_tgt_end(m: &model.Module, b: usize) -> (usize, usize) {
+    let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+    let tn = m.blk_tgt_n.as_slice()[b] as usize;
+    let k = m.blk_tkind.as_slice()[b];
+    return (tl, tl + (if k == model.TM_BR then (if tn >= 1 then 1usize else 0usize) else if k == model.TM_CBR then (if tn >= 2 then 2usize else tn) else if k == model.TM_SWITCH then tn else 0usize));
+}
+fn int_of_ty(m: &model.Module, t: u32) -> (bool, bool, u32) {
+    return if (t as usize) >= m.types.len() || m.types.tag_of(t) != types.TK_INT then (false, false, 0) else (true, m.types.a_of(t) == 1, int_width(m.types.b_of(t)));
+}
+fn le_goal(a: ValOff, b: ValOff, sub1: W128) -> Result<Goal, u8> { return Result.Ok(Goal.{ a: a.n, b: b.n, w: w_add_sub(w_add_sub(b.k, a.k, true, witness.RJ_OPERAND)?, sub1, true, witness.RJ_OPERAND)? }); }
+fn eq_lens(n: usize, xs: &[usize]) -> bool {
+    for i in 0..xs.len() { if xs[i] != n { return false; } }
+    return true;
+}
+fn witness_tables_ok(w: &witness.FnWitness) -> bool {
+    return eq_lens(w.rm_inst.len(), &[w.rm_site.len(), w.rm_elo.len(), w.rm_en.len(), w.rm_alo.len(), w.rm_an.len()]) && eq_lens(w.rf_inst.len(), &[w.rf_site.len(), w.rf_elo.len(), w.rf_en.len(), w.rf_half.len()])
+        && eq_lens(w.e_fk.len(), &[w.e_fa.len(), w.e_fb.len(), w.e_tk.len(), w.e_ta.len(), w.e_tb.len(), w.e_whi.len(), w.e_wlo.len(), w.e_sk.len(), w.e_sa.len(), w.e_sb.len(), w.e_mul.len()])
+        && eq_lens(w.pre_ak.len(), &[w.pre_ai.len(), w.pre_bk.len(), w.pre_bi.len(), w.pre_whi.len(), w.pre_wlo.len(), w.pre_entry.len(), w.pre_half.len()])
+        && eq_lens(w.ent_inst.len(), &[w.ent_site.len(), w.ent_elo.len(), w.ent_en.len(), w.ent_alo.len(), w.ent_an.len()]) && eq_lens(w.sf_inst.len(), &[w.sf_lolo.len(), w.sf_lon.len(), w.sf_hilo.len(), w.sf_hin.len()])
+        && eq_lens(w.post_ak.len(), &[w.post_ai.len(), w.post_bk.len(), w.post_bi.len(), w.post_whi.len(), w.post_wlo.len()]) && eq_lens(w.pa_row.len(), &[w.pa_blk.len(), w.pa_elo.len(), w.pa_en.len()])
+        && eq_lens(w.cp_inst.len(), &[w.cp_site.len(), w.cp_rlo.len(), w.cp_rn.len()]) && w.cg_lo.len() == w.cg_n.len() && eq_lens(w.cr_inst.len(), &[w.cr_site.len(), w.cr_row.len(), w.cr_elo.len(), w.cr_en.len()]);
+}
+
+struct Cx {
+    f: usize, blo: usize, nb: usize, vlo: usize, nv: usize, clo: usize, nc: usize, ni: usize, inst_row: vec.Vec<u32>, block_of: vec.Vec<u32>,
+    blk_ilo: vec.Vec<u32>, def_inst: vec.Vec<u32>, def_blk: vec.Vec<u32>, reach: vec.Vec<bool>, in_count: vec.Vec<u32>, in_from: vec.Vec<u32>,
+    in_then: vec.Vec<bool>, pre: vec.Vec<u32>, post: vec.Vec<u32>, pids: known.PanicIds, ret_ok: bool, ret_signed: bool, ret_bits: u32,
+    assert_fn: vec.Vec<u32>, assert_mask: vec.Vec<u64>, assume: bool, err_inst: u32, err_edge: u32,
+}
+
+fn new_cx(m: &model.Module, w: &witness.FnWitness) -> Result<Cx, Rejected> {
+    let f = w.func as usize;
+    let nb = if f < m.fns() && m.has_body(f) then m.fn_blk_n.as_slice()[f] as usize else 0usize;
+    if nb == 0 || w.dom.len() != nb { return Result.Err(one_rejected(w.func, NONE, NONE, witness.RJ_CFG)); }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nv = m.fn_val_n.as_slice()[f] as usize;
+    let mut inst_row = vec.Vec::<u32>.new();
+    let mut block_of = vec.Vec::<u32>.new();
+    let mut blk_ilo = col.filled(nb, 0u32);
+    let mut def_inst = col.filled(nv, NONE);
+    let mut def_blk = col.filled(nv, NONE);
+    for bi in 0..nb {
+        let b = blo + bi;
+        let pv = m.blk_val_lo.as_slice()[b] as usize;
+        for j in 0..m.blk_param_n.as_slice()[b] as usize {
+            let v = pv + j;
+            if v < nv && def_blk.as_slice()[v] == NONE { def_blk.as_mut_slice()[v] = bi as% u32; }
+        }
+        blk_ilo.as_mut_slice()[bi] = inst_row.len() as% u32;
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        for off in 0..m.blk_ins_n.as_slice()[b] as usize {
+            let row = il + off;
+            let res = m.ins_res.as_slice()[row];
+            if res != NONE && (res as usize) < nv && def_inst.as_slice()[res as usize] == NONE && def_blk.as_slice()[res as usize] == NONE { def_inst.as_mut_slice()[res as usize] = inst_row.len() as% u32; }
+            inst_row.push(row as% u32);
+            block_of.push(bi as% u32);
+        }
+    }
+    let mut reach = col.filled(nb, false);
+    let mut in_count = col.filled(nb, 0u32);
+    let mut in_from = col.filled(nb, witness.NO_BLOCK);
+    let mut in_then = col.filled(nb, false);
+    let mut work = col.filled(1, 0u32);
+    reach.as_mut_slice()[0] = true;
+    let mut reach_count: usize = 1;
+    while work.len() > 0 {
+        let u = work.as_slice()[work.len() - 1] as usize;
+        work.truncate(work.len() - 1);
+        let b = blo + u;
+        let (tl, th) = term_tgt_end(m, b);
+        for t in tl..th {
+            let v = m.tgt_blk.as_slice()[t] as usize;
+            if v >= nb { return Result.Err(one_rejected(w.func, NONE, NONE, witness.RJ_CFG)); }
+            let ic = in_count.as_slice()[v] + 1;
+            in_count.as_mut_slice()[v] = ic;
+            in_from.as_mut_slice()[v] = u as% u32;
+            in_then.as_mut_slice()[v] = m.blk_tkind.as_slice()[b] == model.TM_CBR && t == tl;
+            if !reach.as_slice()[v] {
+                reach.as_mut_slice()[v] = true;
+                reach_count = reach_count + 1;
+                work.push(v as% u32);
+            }
+        }
+    }
+    let dom = w.dom.as_slice();
+    if dom[0] != 0 { return Result.Err(one_rejected(w.func, NONE, NONE, witness.RJ_CFG)); }
+    let mut head = col.filled(nb, NONE);
+    let mut next = col.filled(nb, NONE);
+    for v in 1..nb {
+        if !reach.as_slice()[v] { continue; }
+        let p = dom[v] as usize;
+        if p >= nb || p == v || !reach.as_slice()[p] { return Result.Err(one_rejected(w.func, NONE, NONE, witness.RJ_CFG)); }
+        next.as_mut_slice()[v] = head.as_slice()[p];
+        head.as_mut_slice()[p] = v as% u32;
+    }
+    let mut pre = col.filled(nb, 0u32);
+    let mut post = col.filled(nb, 0u32);
+    let mut dfs = col.filled(1, head.as_slice()[0] as u64);
+    let mut clock: u32 = 1;
+    let mut numbered: usize = 1;
+    while dfs.len() > 0 {
+        let top = dfs.len() - 1;
+        let cur = dfs.as_slice()[top];
+        let c = (cur & 0xffff_ffff) as% u32;
+        if c != NONE {
+            dfs.as_mut_slice()[top] = (cur & ~0xffff_ffffu64) | (next.as_slice()[c as usize] as u64);
+            pre.as_mut_slice()[c as usize] = clock;
+            dfs.push(((c as u64) << 32) | (head.as_slice()[c as usize] as u64));
+            numbered = numbered + 1;
+        } else {
+            post.as_mut_slice()[(cur >> 32) as usize] = clock;
+            dfs.truncate(top);
+        }
+        clock = clock + 1;
+    }
+    if numbered != reach_count { return Result.Err(one_rejected(w.func, NONE, NONE, witness.RJ_CFG)); }
+    for u in 0..nb {
+        if !reach.as_slice()[u] { continue; }
+        let (tl, th) = term_tgt_end(m, blo + u);
+        for t in tl..th {
+            let p = dom[m.tgt_blk.as_slice()[t] as usize] as usize;
+            if p >= nb || !reach.as_slice()[p] || pre.as_slice()[p] > pre.as_slice()[u] || post.as_slice()[u] > post.as_slice()[p] { return Result.Err(one_rejected(w.func, NONE, NONE, witness.RJ_CFG)); }
+        }
+    }
+    let kt = known.Table.new();
+    let rty = m.fn_ret.as_slice()[f];
+    let (rok, rsgn, rbits) = if rty != NONE then int_of_ty(m, rty) else (false, false, 0u32);
+    return Result.Ok(Cx.{
+        f: f, blo: blo, nb: nb, vlo: m.fn_val_lo.as_slice()[f] as usize, nv: nv, clo: m.fn_const_lo.as_slice()[f] as usize, nc: m.fn_const_n.as_slice()[f] as usize, ni: inst_row.len(),
+        inst_row: inst_row, block_of: block_of, blk_ilo: blk_ilo, def_inst: def_inst, def_blk: def_blk, reach: reach, in_count: in_count, in_from: in_from, in_then: in_then, pre: pre, post: post,
+        pids: known.panic_ids(&kt), ret_ok: rok, ret_signed: rsgn, ret_bits: rbits, assert_fn: vec.Vec::<u32>.new(), assert_mask: vec.Vec::<u64>.new(), assume: false, err_inst: NONE, err_edge: NONE,
+    });
+}
+
+impl Cx {
+    fn encloses(&self, a: usize, b: usize) -> bool {
+        if a >= self.nb || b >= self.nb { return false; }
+        let r = self.reach.as_slice();
+        return r[a] && r[b] && self.pre.as_slice()[a] <= self.pre.as_slice()[b] && self.post.as_slice()[b] <= self.post.as_slice()[a];
+    }
+    fn before(&self, q: u32, blk: u32, inst: u32) -> bool {
+        if (q as usize) >= self.ni { return false; }
+        let bi = self.block_of.as_slice()[q as usize];
+        return bi != NONE && (if bi == blk then q < inst && self.encloses(bi as usize, bi as usize) else self.encloses(bi as usize, blk as usize));
+    }
+    fn fail_edge<T>(&mut self, r: Result<T, u8>, e: u32) -> Result<T, u8> {
+        if r.is_err() { self.err_edge = e; }
+        return r;
+    }
+    fn fail_inst<T>(&mut self, q: u32, r: Result<T, u8>) -> Result<T, u8> {
+        if r.is_err() { self.err_inst = q; }
+        return r;
+    }
+    fn rej_in<T>(&self, func: u32, inst: u32, r: Result<T, u8>) -> Result<T, Rejected> {
+        match r {
+            Result.Ok(v) => { return Result.Ok(v); }
+            Result.Err(why) => { return Result.Err(one_rejected(func, if self.err_inst != NONE then self.err_inst else inst, self.err_edge, why)); }
+        }
+    }
+    fn op_of(&self, m: &model.Module, q: u32) -> (bool, u16) { return if (q as usize) >= self.ni then (false, 0u16) else (true, m.ins_op.as_slice()[self.inst_row.as_slice()[q as usize] as usize]); }
+    fn args_span(&self, m: &model.Module, q: u32) -> (usize, usize) {
+        let row = self.inst_row.as_slice()[q as usize] as usize;
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        return (ol, ol + m.ins_opnd_n.as_slice()[row] as usize);
+    }
+    fn opnd_val(&self, m: &model.Module, op: usize) -> (bool, u32) { return if m.opnd_kind.as_slice()[op] == model.O_VALUE then (true, m.opnd_id.as_slice()[op]) else (false, 0u32); }
+    fn int_ty_of(&self, m: &model.Module, v: u32) -> (bool, bool, u32) { return if (v as usize) >= self.nv then (false, false, 0u32) else int_of_ty(m, m.val_ty.as_slice()[self.vlo + v as usize]); }
+    fn top_of(&self, m: &model.Module, v: u32) -> (bool, W128) {
+        let (ok, sgn, bits) = self.int_ty_of(m, v);
+        if !ok || sgn { return (false, WZERO); }
+        let (_, hi) = int_range(false, bits);
+        return (true, hi);
+    }
+    fn konst(&self, m: &model.Module, clo: usize, nc: usize, opnd: usize) -> (bool, W128) {
+        if m.opnd_kind.as_slice()[opnd] != model.O_CONST { return (false, WZERO); }
+        let cid = m.opnd_id.as_slice()[opnd] as usize;
+        if cid >= nc || m.const_kind.as_slice()[clo + cid] != model.C_INT { return (false, WZERO); }
+        let wi = m.const_bits.as_slice()[clo + cid] as usize;
+        if wi >= m.wide.hi.len() { return (false, WZERO); }
+        let w = w_row(m.wide.hi.as_slice(), m.wide.lo.as_slice(), wi);
+        return if w.hi == 0 || w.hi == WONES || (w.hi == 1 && w.lo == 0) then (true, w) else (false, WZERO);
+    }
+    fn arith_k(&self, m: &model.Module, opnd: usize, sgn: bool, bits: u32) -> (bool, W128) {
+        let (ok, c) = self.konst(m, self.clo, self.nc, opnd);
+        return if ok && w_fits(sgn, bits, c) then (true, c) else (false, WZERO);
+    }
+    fn vo(&self, m: &model.Module, opnd: usize, chk_t: bool, sgn: bool, bits: u32) -> Result<ValOff, u8> {
+        let (is_v, id) = self.opnd_val(m, opnd);
+        if is_v {
+            let (ok, vs, vb) = self.int_ty_of(m, id);
+            if ok && (if chk_t then vs == sgn && vb == bits else !vs) { return Result.Ok(ValOff.{ n: node_val(id), k: WZERO }); }
+            return Result.Err(witness.RJ_OPERAND);
+        }
+        let (ok, c) = self.konst(m, self.clo, self.nc, opnd);
+        if ok && (if chk_t then w_fits(sgn, bits, c) else !w_neg_bit(c)) { return Result.Ok(ValOff.{ n: NZERO, k: c }); }
+        return Result.Err(witness.RJ_OPERAND);
+    }
+    fn u_op(&self, m: &model.Module, opnd: usize) -> Result<ValOff, u8> { return self.vo(m, opnd, false, false, 0); }
+    fn t_op(&self, m: &model.Module, opnd: usize, sgn: bool, bits: u32) -> Result<ValOff, u8> { return self.vo(m, opnd, true, sgn, bits); }
+    fn typed_op(&self, m: &model.Module, opnd: usize, top: W128) -> Result<ValOff, u8> {
+        let vo = self.u_op(m, opnd)?;
+        return if vo.n.k == witness.ND_ZERO && w_lt(top, vo.k) then Result.Err(witness.RJ_OPERAND) else Result.Ok(vo);
+    }
+    fn opnd_info(&self, m: &model.Module, op: usize) -> (u8, bool, u32, W128) {
+        let (is_v, id) = self.opnd_val(m, op);
+        if is_v {
+            let (ok, s, b) = self.int_ty_of(m, id);
+            return if ok then (2u8, s, b, WZERO) else (0u8, false, 0u32, WZERO);
+        }
+        let (ok, c) = self.konst(m, self.clo, self.nc, op);
+        return if ok then (1u8, false, 0u32, c) else (0u8, false, 0u32, WZERO);
+    }
+    fn pair(&self, m: &model.Module, x: usize, y: usize) -> Result<(ValOff, ValOff, bool), u8> {
+        let (kx, xs, xb, cx) = self.opnd_info(m, x);
+        let (ky, ys, yb, cy) = self.opnd_info(m, y);
+        if kx == 0 || ky == 0 || (kx == 2 && ky == 2 && (xs != ys || xb != yb)) { return Result.Err(witness.RJ_OPERAND); }
+        if kx == 1 && ky == 1 { return Result.Ok((ValOff.{ n: NZERO, k: cx }, ValOff.{ n: NZERO, k: cy }, false)); }
+        let ts = if kx == 2 then xs else ys;
+        let tb = if kx == 2 then xb else yb;
+        if (kx == 1 && !w_fits(ts, tb, cx)) || (ky == 1 && !w_fits(ts, tb, cy)) { return Result.Err(witness.RJ_OPERAND); }
+        let px = if kx == 2 then ValOff.{ n: node_val(m.opnd_id.as_slice()[x]), k: WZERO } else ValOff.{ n: NZERO, k: cx };
+        let py = if ky == 2 then ValOff.{ n: node_val(m.opnd_id.as_slice()[y]), k: WZERO } else ValOff.{ n: NZERO, k: cy };
+        return Result.Ok((px, py, !ts));
+    }
+    fn push_subsat(&self, m: &model.Module, px: ValOff, py: ValOff, sop: usize, is_rhs: bool, stated: &mut Stated) {
+        let (is_v, h) = self.opnd_val(m, sop);
+        if !is_v || (h as usize) >= self.nv { return; }
+        let d = self.def_inst.as_slice()[h as usize];
+        let (has, op) = if d != NONE then self.op_of(m, d) else (false, 0u16);
+        if !has || op != ops.IR_T_SUB_DOT_SAT { return; }
+        let (ol, oh) = self.args_span(m, d);
+        let (utop, _) = self.top_of(m, h);
+        let (ok, c) = if oh - ol == 2 then self.konst(m, self.clo, self.nc, ol + 1) else (false, WZERO);
+        if oh - ol != 2 || !utop || !ok || w_neg_bit(c) { return; }
+        let r = self.u_op(m, ol);
+        if r.is_ok() {
+            let nn = r.unwrap();
+            if is_rhs { stated.push(px.n, nn.n, w_add_raw(w_sub_raw(w_sub_raw(nn.k, c), px.k), WNEG1)); } else { stated.push(nn.n, py.n, w_sub_raw(w_add_raw(py.k, c), nn.k)); }
+        }
+    }
+    fn shared_param(&self, m: &model.Module, p: u32) -> u32 {
+        if m.cell == NONE { return NONE; }
+        let pv = m.blk_val_lo.as_slice()[self.blo];
+        if p < pv || p >= pv + m.blk_param_n.as_slice()[self.blo] { return NONE; }
+        let t = m.val_ty.as_slice()[self.vlo + p as usize];
+        if (t as usize) >= m.types.len() || m.types.tag_of(t) != types.TK_REF || m.types.a_of(t) != 0 { return NONE; }
+        let inner = m.types.b_of(t);
+        if (inner as usize) >= m.types.len() || (m.types.tag_of(inner) == types.TK_ADT && m.types.a_of(inner) == m.cell) { return NONE; }
+        return t;
+    }
+    fn getter(&self, m: &model.Module, g: usize, pt: u32) -> (bool, u32) {
+        if g >= m.fns() || !m.has_body(g) || m.fn_blk_n.as_slice()[g] != 1 { return (false, 0); }
+        let gps = m.fn_params.row(g);
+        let gb = m.fn_blk_lo.as_slice()[g] as usize;
+        let top = m.blk_topnd.as_slice()[gb];
+        let il = m.blk_ins_lo.as_slice()[gb] as usize;
+        if gps.len() != 1 || gps[0] != pt || m.blk_param_n.as_slice()[gb] != 1 || m.blk_ins_n.as_slice()[gb] != 2 || m.blk_tkind.as_slice()[gb] != model.TM_RET || top == NONE || m.ins_op.as_slice()[il] != ops.IR_T_ADDR_DOT_FIELD || m.ins_op.as_slice()[il + 1] != ops.IR_T_KW_LOAD { return (false, 0); }
+        let r0 = m.ins_res.as_slice()[il];
+        let r1 = m.ins_res.as_slice()[il + 1];
+        let ol0 = m.ins_opnd_lo.as_slice()[il] as usize;
+        let ol1 = m.ins_opnd_lo.as_slice()[il + 1] as usize;
+        let (v0_ok, v0) = self.opnd_val(m, ol0);
+        let (v1_ok, v1) = self.opnd_val(m, ol1);
+        let (vt_ok, vt) = self.opnd_val(m, top as usize);
+        if r0 == NONE || r1 == NONE || m.ins_opnd_n.as_slice()[il] != 2 || m.ins_opnd_n.as_slice()[il + 1] != 1 || !v0_ok || v0 != m.blk_val_lo.as_slice()[gb] || !v1_ok || v1 != r0 || !vt_ok || vt != r1 { return (false, 0); }
+        let (ok_k, k) = self.konst(m, m.fn_const_lo.as_slice()[g] as usize, m.fn_const_n.as_slice()[g] as usize, ol0 + 1);
+        return if ok_k && k.hi == 0 && k.lo <= 0xffff_ffff then (true, k.lo as% u32) else (false, 0u32);
+    }
+    fn defined_span(&self, m: &model.Module, q: u32, blk: u32, inst: u32) -> Result<(u32, u16, usize, usize), u8> {
+        if (q as usize) >= self.ni { return Result.Err(witness.RJ_SOURCE); }
+        let row = self.inst_row.as_slice()[q as usize] as usize;
+        let v = m.ins_res.as_slice()[row];
+        if v == NONE { return Result.Err(witness.RJ_SOURCE); }
+        if !self.before(q, blk, inst) { return Result.Err(witness.RJ_REGION); }
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        return Result.Ok((v, m.ins_op.as_slice()[row], ol, ol + m.ins_opnd_n.as_slice()[row] as usize));
+    }
+    fn contract(&self, m: &model.Module, q: u32) -> (bool, u32, u32) {
+        let (has, op) = self.op_of(m, q);
+        let (ol, oh) = if has && op == ops.IR_T_KW_CALL then self.args_span(m, q) else (0usize, 0usize);
+        let targ = if oh > ol && m.opnd_kind.as_slice()[ol] == model.O_FUNC then m.opnd_id.as_slice()[ol] as usize else m.fns();
+        let row = if targ < m.fns() then self.inst_row.as_slice()[q as usize] as usize else 0usize;
+        if targ >= m.fns() || !known.is_contract_failed(self.pids, m.fn_known.as_slice()[targ]) || m.ins_res.as_slice()[row] != NONE || m.ins_ty.as_slice()[row] != NONE { return (false, NONE, NONE); }
+        let fb = self.block_of.as_slice()[q as usize] as usize;
+        let b = self.blo + fb;
+        if fb == 0 || fb >= self.nb || self.blk_ilo.as_slice()[fb] != q || m.blk_ins_n.as_slice()[b] != 1 || m.blk_tkind.as_slice()[b] != model.TM_UNREACHABLE || !self.reach.as_slice()[fb] || self.in_count.as_slice()[fb] != 1 || self.in_then.as_slice()[fb] { return (false, NONE, NONE); }
+        let p = self.in_from.as_slice()[fb];
+        let pb = if p != witness.NO_BLOCK then self.blo + p as usize else 0usize;
+        let tl = if p != witness.NO_BLOCK then m.blk_tgt_lo.as_slice()[pb] as usize else 0usize;
+        let cond = if p != witness.NO_BLOCK then m.blk_topnd.as_slice()[pb] else NONE;
+        if p == witness.NO_BLOCK || m.blk_tkind.as_slice()[pb] != model.TM_CBR || m.blk_tgt_n.as_slice()[pb] < 2 || m.tgt_blk.as_slice()[tl + 1] as usize != fb || m.tgt_blk.as_slice()[tl] as usize == fb || cond == NONE { return (false, NONE, NONE); }
+        return (true, p, cond);
+    }
+    fn strip_nots(&self, m: &model.Module, cond: usize, flip_in: bool) -> (bool, usize, bool) {
+        let mut o = cond;
+        let mut flip = flip_in;
+        for _ in 0..witness.NOT_DEPTH + 1 {
+            let (is_v, v) = self.opnd_val(m, o);
+            if !is_v { return (true, o, flip); }
+            let d = if (v as usize) < self.nv then self.def_inst.as_slice()[v as usize] else NONE;
+            let (has, op) = if d != NONE then self.op_of(m, d) else (false, 0u16);
+            if !has { return (false, o, flip); }
+            if op != ops.IR_T_KW_NOT { return (true, o, flip); }
+            let (ol, oh) = self.args_span(m, d);
+            if oh - ol != 1 { return (false, o, flip); }
+            o = ol;
+            flip = !flip;
+        }
+        return (false, o, flip);
+    }
+    fn bool_const(&self, m: &model.Module, cond: usize) -> (bool, bool) {
+        let (ok_s, o, flip) = self.strip_nots(m, cond, false);
+        if !ok_s || m.opnd_kind.as_slice()[o] != model.O_CONST { return (false, false); }
+        let (ok, c) = self.konst(m, self.clo, self.nc, o);
+        return if ok && c.hi == 0 && c.lo <= 1 then (true, (c.lo != 0) != flip) else (false, false);
+    }
+    fn compare(&self, m: &model.Module, cond: usize, holds_in: bool) -> Result<(u8, usize, usize), u8> {
+        let (ok_s, o, holds) = self.strip_nots(m, cond, holds_in);
+        let (is_v, v) = if ok_s then self.opnd_val(m, o) else (false, 0u32);
+        if !is_v { return Result.Err(witness.RJ_SOURCE); }
+        let d = self.def_inst.as_slice()[v as usize];
+        let (_, op) = self.op_of(m, d);
+        let (ol, oh) = self.args_span(m, d);
+        if oh - ol != 2 { return Result.Err(witness.RJ_SOURCE); }
+        let rel: u8 = if op == ops.IR_T_KW_LT then 0u8 else if op == ops.IR_T_KW_GE then 1u8 else if op == ops.IR_T_KW_LE then 2u8 else if op == ops.IR_T_KW_GT then 3u8 else if op == ops.IR_T_KW_EQ then 4u8 else if op == ops.IR_T_KW_NE then 5u8 else 255u8;
+        if rel == 255 { return Result.Err(witness.RJ_SOURCE); }
+        return Result.Ok((if holds then rel else rel ^ 1, ol, ol + 1));
+    }
+    fn read_check(&self, m: &model.Module, q: u32) -> Result<(u32, u32, Goals, u32), u8> {
+        let bk = if (q as usize) < self.ni then self.block_of.as_slice()[q as usize] else NONE;
+        if bk == NONE || !self.encloses(bk as usize, bk as usize) { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let op = m.ins_op.as_slice()[self.inst_row.as_slice()[q as usize] as usize];
+        if op == ops.IR_T_CHECK_DOT_BOUNDS {
+            let (ol, oh) = self.args_span(m, q);
+            if oh - ol != 2 { return Result.Err(witness.RJ_NOT_A_CHECK); }
+            let g = le_goal(self.u_op(m, ol)?, self.u_op(m, ol + 1)?, WONE)?;
+            return Result.Ok((bk, q, Goals.{ n: 1, g0: g, g1: g }, NONE));
+        }
+        let (ok_c, p, cond) = if op == ops.IR_T_KW_CALL then self.contract(m, q) else (false, 0u32, 0u32);
+        if !ok_c { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let (is_bc, bval) = self.bool_const(m, cond as usize);
+        if is_bc {
+            let g = Goal.{ a: NZERO, b: NZERO, w: if bval then WZERO else WNEG1 };
+            return Result.Ok((p, END, Goals.{ n: 1, g0: g, g1: g }, p));
+        }
+        let (rel, ox, oy) = self.compare(m, cond as usize, true)?;
+        let (x, y, _) = self.pair(m, ox, oy)?;
+        if rel == 4 { return Result.Ok((p, END, Goals.{ n: 2, g0: le_goal(x, y, WZERO)?, g1: le_goal(y, x, WZERO)? }, p)); }
+        if rel == 5 { return Result.Err(witness.RJ_GOAL); }
+        let g = le_goal(if (rel & 1) == 0 then x else y, if (rel & 1) == 0 then y else x, if rel == 0 || rel == 3 then WONE else WZERO)?;
+        return Result.Ok((p, END, Goals.{ n: 1, g0: g, g1: g }, p));
+    }
+    fn cmp_stated(&self, m: &model.Module, x: usize, y: usize, lt: bool, stated: &mut Stated) -> Result<(), u8> {
+        let (px, py, ut) = self.pair(m, x, y)?;
+        stated.push(px.n, py.n, if lt then w_add_raw(w_sub_raw(py.k, px.k), WNEG1) else w_sub_raw(py.k, px.k));
+        if ut { self.push_subsat(m, px, py, if lt then y else x, lt, stated); }
+        return Result.Ok(());
+    }
+    fn cond(&self, m: &model.Module, cond: usize, holds: bool, stated: &mut Stated) -> Result<(), u8> {
+        let (rel, x, y) = self.compare(m, cond, holds)?;
+        if rel < 4 { return self.cmp_stated(m, if (rel & 1) == 0 then x else y, if (rel & 1) == 0 then y else x, rel == 0 || rel == 3, stated); }
+        if rel == 4 {
+            self.cmp_stated(m, x, y, false, stated)?;
+            return self.cmp_stated(m, y, x, false, stated);
+        }
+        return Result.Ok(());
+    }
+    fn push_eq_k(&self, a: Node, o: ValOff, c: W128, sub: bool, stated: &mut Stated) {
+        let kc = if sub then w_sub_raw(o.k, c) else w_add_raw(o.k, c);
+        stated.push(a, o.n, kc);
+        stated.push(o.n, a, w_neg_raw(kc));
+    }
+    fn push_pair_eq(&self, a: Node, b: Node, stated: &mut Stated) { self.push_eq_k(a, ValOff.{ n: b, k: WZERO }, WZERO, false, stated); }
+    fn direct_call(&self, m: &model.Module, q: u32) -> (bool, usize, usize, usize, u32) {
+        let (has, op) = self.op_of(m, q);
+        let (ol, oh) = if has && op == ops.IR_T_KW_CALL then self.args_span(m, q) else (0usize, 0usize);
+        if oh <= ol || m.opnd_kind.as_slice()[ol] != model.O_FUNC { return (false, 0, 0, 0, NONE); }
+        return (true, m.opnd_id.as_slice()[ol] as usize, ol, oh, m.ins_res.as_slice()[self.inst_row.as_slice()[q as usize] as usize]);
+    }
+    fn sum_idx(&self, ws: &[witness.FnWitness], sum_of: &[u32], targ: usize) -> usize { return if ws.len() == 0 then (if targ == self.f then 0usize else NONE as usize) else if targ < sum_of.len() then sum_of[targ] as usize else NONE as usize; }
+    fn asserts(&mut self, m: &model.Module, targ: usize) -> u64 {
+        for i in 0..self.assert_fn.len() { if self.assert_fn.as_slice()[i] as usize == targ { return self.assert_mask.as_slice()[i]; } }
+        let mask = asserting_params(m, targ);
+        self.assert_fn.push(targ as% u32);
+        self.assert_mask.push(mask);
+        return mask;
+    }
+    fn ret_blocks(&self, m: &model.Module) -> vec.Vec<u32> {
+        let mut rets = vec.Vec::<u32>.new();
+        for u in 0..self.nb { if self.reach.as_slice()[u] && m.blk_tkind.as_slice()[self.blo + u] == model.TM_RET { rets.push(u as% u32); } }
+        return rets;
+    }
+    fn field_node(&self, m: &model.Module, v: u32, p: u32, fidx: u32, stated: &mut Stated) -> Result<(), u8> {
+        if !self.int_ty_of(m, v).0 { return Result.Err(witness.RJ_OPERAND); }
+        self.push_pair_eq(node_val(v), Node.{ k: witness.ND_FIELD, a: p, b: fidx }, stated);
+        return Result.Ok(());
+    }
+    fn edge(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], ei: usize, blk: u32, inst: u32) -> Result<(), u8> {
+        let sk = w.e_sk.as_slice()[ei];
+        let sa = w.e_sa.as_slice()[ei];
+        let sb = w.e_sb.as_slice()[ei];
+        if sk > witness.SRC_ARG { return Result.Err(witness.RJ_SOURCE); }
+        let mut stated = STATED0;
+        if sk == witness.SRC_BRANCH {
+            let t = sa as usize;
+            let u = if t > 0 && t < self.nb && self.reach.as_slice()[t] && self.in_count.as_slice()[t] == 1 then self.in_from.as_slice()[t] else witness.NO_BLOCK;
+            if u == witness.NO_BLOCK || m.blk_tkind.as_slice()[self.blo + u as usize] != model.TM_CBR || m.blk_topnd.as_slice()[self.blo + u as usize] == NONE { return Result.Err(witness.RJ_SOURCE); }
+            if !self.encloses(t, blk as usize) { return Result.Err(witness.RJ_REGION); }
+            self.cond(m, m.blk_topnd.as_slice()[self.blo + u as usize] as usize, self.in_then.as_slice()[t], &mut stated)?;
+        } else if sk == witness.SRC_ASSERT {
+            let (ok_c, targ, ol, oh, _) = self.direct_call(m, sa);
+            if !ok_c || (ol + 1 + sb as usize) >= oh { return Result.Err(witness.RJ_SOURCE); }
+            if !self.before(sa, blk, inst) { return Result.Err(witness.RJ_REGION); }
+            if sb >= 64 || (self.asserts(m, targ) & (1u64 << (sb as u64))) == 0 { return Result.Err(witness.RJ_SOURCE); }
+            self.cond(m, ol + 1 + sb as usize, true, &mut stated)?;
+        } else if sk == witness.SRC_CHECK {
+            let (has, op) = self.op_of(m, sa);
+            let (ol, oh) = if has && op == ops.IR_T_CHECK_DOT_BOUNDS then self.args_span(m, sa) else (0usize, 0usize);
+            if oh - ol != 2 { return Result.Err(witness.RJ_SOURCE); }
+            if !self.before(sa, blk, inst) { return Result.Err(witness.RJ_REGION); }
+            let px = self.u_op(m, ol)?;
+            let g = le_goal(px, self.u_op(m, ol + 1)?, WONE)?;
+            stated.push(g.a, g.b, g.w);
+            let pr = self.pair(m, ol, ol + 1);
+            if pr.is_ok() && pr.unwrap().2 { self.push_subsat(m, px, px, ol + 1, true, &mut stated); }
+        } else if sk == witness.SRC_RANGE {
+            let (ok_t, sgn, bits) = self.int_ty_of(m, sa);
+            if !ok_t { return Result.Err(witness.RJ_OPERAND); }
+            let di = self.def_inst.as_slice()[sa as usize];
+            let db = self.def_blk.as_slice()[sa as usize];
+            if !(if di != NONE then self.before(di, blk, inst) else db != NONE && self.encloses(db as usize, blk as usize)) { return Result.Err(witness.RJ_REGION); }
+            let (lo, hi) = int_range(sgn, bits);
+            stated.push(NZERO, node_val(sa), w_neg_raw(lo));
+            stated.push(node_val(sa), NZERO, hi);
+        } else if sk == witness.SRC_REQUIRES {
+            if !self.assume || (sa as usize) >= w.pre_ak.len() { return Result.Err(witness.RJ_SOURCE); }
+            let g = self.pre_goal(m, w, false, 0, 0, 0, sa as usize)?;
+            stated.push(g.a, g.b, g.w);
+        } else if sk == witness.SRC_ENSURES || sk == witness.SRC_ARG {
+            let (ok_c, targ, ol, oh, res) = self.direct_call(m, sa);
+            if !ok_c { return Result.Err(witness.RJ_SOURCE); }
+            if !self.before(sa, blk, inst) { return Result.Err(witness.RJ_REGION); }
+            let sidx = self.sum_idx(ws, sum_of, targ);
+            if sidx == NONE as usize { return Result.Err(witness.RJ_SOURCE); }
+            let s = if ws.len() == 0 then w else &ws[sidx];
+            let k = sb as usize;
+            let mut g = Goal.{ a: NZERO, b: NZERO, w: WZERO };
+            if sk == witness.SRC_ARG {
+                if k >= s.pre_ak.len() || s.pre_entry.as_slice()[k] == witness.NO_BLOCK { return Result.Err(witness.RJ_SOURCE); }
+                g = self.pre_goal(m, s, true, targ, ol, oh, k)?;
+            } else {
+                if k >= s.post_ak.len() { return Result.Err(witness.RJ_SOURCE); }
+                g = self.sum_goal(m, true, targ, ol, oh, res, s.post_ak.as_slice()[k], s.post_ai.as_slice()[k], s.post_bk.as_slice()[k], s.post_bi.as_slice()[k], w_row(s.post_whi.as_slice(), s.post_wlo.as_slice(), k))?;
+            }
+            stated.push(g.a, g.b, g.w);
+        } else {
+            let (v, op, ol, oh) = self.defined_span(m, sa, blk, inst)?;
+            if sk == witness.SRC_ARITH {
+                let (ok_t, sgn, bits) = self.int_ty_of(m, v);
+                if !ok_t { return Result.Err(witness.RJ_OPERAND); }
+                if oh - ol != 2 { return Result.Err(witness.RJ_SOURCE); }
+                let (fy, cy) = self.arith_k(m, ol + 1, sgn, bits);
+                if fy && (op == ops.IR_T_KW_ADD || op == ops.IR_T_KW_SUB) { self.push_eq_k(node_val(v), self.t_op(m, ol, sgn, bits)?, cy, op == ops.IR_T_KW_SUB, &mut stated); }
+                let (fx, cx) = if op == ops.IR_T_KW_ADD then self.arith_k(m, ol, sgn, bits) else (false, WZERO);
+                if fx { self.push_eq_k(node_val(v), self.t_op(m, ol + 1, sgn, bits)?, cx, false, &mut stated); }
+                if stated.n == 0 { return Result.Err(witness.RJ_SOURCE); }
+            } else if sk == witness.SRC_SLICE_LEN {
+                let (is_s, s) = if oh - ol == 1 then self.opnd_val(m, ol) else (false, 0);
+                if op != ops.IR_T_SLICE_DOT_LEN || !is_s { return Result.Err(witness.RJ_SOURCE); }
+                if !self.top_of(m, v).0 { return Result.Err(witness.RJ_OPERAND); }
+                self.push_pair_eq(node_val(v), node_len(s), &mut stated);
+            } else if sk == witness.SRC_SLICE_MAKE {
+                if op != ops.IR_T_SLICE_DOT_MAKE || oh - ol != 2 { return Result.Err(witness.RJ_SOURCE); }
+                self.push_eq_k(node_len(v), self.u_op(m, ol + 1)?, WZERO, false, &mut stated);
+            } else if sk == witness.SRC_SUB_SAT {
+                let (ok_c, c) = if oh - ol == 2 then self.konst(m, self.clo, self.nc, ol + 1) else (false, WZERO);
+                if op != ops.IR_T_SUB_DOT_SAT || oh - ol != 2 || !ok_c || w_neg_bit(c) { return Result.Err(witness.RJ_SOURCE); }
+                if !self.top_of(m, v).0 { return Result.Err(witness.RJ_OPERAND); }
+                let pn = self.u_op(m, ol)?;
+                stated.push(pn.n, node_val(v), w_sub_raw(c, pn.k));
+            } else if sk == witness.SRC_BITS {
+                let (utop, top) = self.top_of(m, v);
+                if !utop { return Result.Err(witness.RJ_OPERAND); }
+                if oh - ol != 2 || (op != ops.IR_T_KW_AND && op != ops.IR_T_KW_REM && op != ops.IR_T_KW_SHR) { return Result.Err(witness.RJ_SOURCE); }
+                let px = self.typed_op(m, ol, top)?;
+                stated.push(node_val(v), px.n, px.k);
+                if op != ops.IR_T_KW_SHR {
+                    let py = self.typed_op(m, ol + 1, top)?;
+                    if op == ops.IR_T_KW_REM && py.n.k == witness.ND_ZERO && w_lt(py.k, WONE) { return Result.Err(witness.RJ_SOURCE); }
+                    stated.push(node_val(v), py.n, if op == ops.IR_T_KW_AND then py.k else w_add_raw(py.k, WNEG1));
+                }
+            } else if sk == witness.SRC_CAST {
+                let (is_x, x) = if oh - ol == 1 && (op == ops.IR_T_KW_CAST || op == ops.IR_T_CAST_DOT_WRAP || op == ops.IR_T_CAST_DOT_SAT) then self.opnd_val(m, ol) else (false, 0);
+                if !is_x { return Result.Err(witness.RJ_SOURCE); }
+                let (okv, sv, wv) = self.int_ty_of(m, v);
+                let (okx, sx, wx) = self.int_ty_of(m, x);
+                if !okv || !okx { return Result.Err(witness.RJ_OPERAND); }
+                if !((sv == sx && wv >= wx) || (!sx && sv && wv > wx)) { return Result.Err(witness.RJ_SOURCE); }
+                self.push_pair_eq(node_val(v), node_val(x), &mut stated);
+            } else if sk == witness.SRC_FIELD_LOAD {
+                let (is_a, a) = if op == ops.IR_T_KW_LOAD && oh - ol == 1 then self.opnd_val(m, ol) else (false, 0);
+                let fa = if is_a && (a as usize) < self.nv then self.def_inst.as_slice()[a as usize] else NONE;
+                let (_, fop) = if fa != NONE then self.op_of(m, fa) else (false, 0u16);
+                let (fol, foh) = if fa != NONE then self.args_span(m, fa) else (0usize, 0usize);
+                let (is_p, p) = if fop == ops.IR_T_ADDR_DOT_FIELD && foh - fol == 2 then self.opnd_val(m, fol) else (false, 0);
+                let (ok_k, fk) = if is_p && self.shared_param(m, p) != NONE then self.konst(m, self.clo, self.nc, fol + 1) else (false, WZERO);
+                if !ok_k || fk.hi != 0 || fk.lo > 0xffff_ffff { return Result.Err(witness.RJ_SOURCE); }
+                self.field_node(m, v, p, fk.lo as% u32, &mut stated)?;
+            } else {
+                let (is_p, p) = if op == ops.IR_T_KW_CALL && oh - ol == 2 && m.opnd_kind.as_slice()[ol] == model.O_FUNC then self.opnd_val(m, ol + 1) else (false, 0);
+                let pt = if is_p then self.shared_param(m, p) else NONE;
+                let (ok_g, fidx) = if pt != NONE then self.getter(m, m.opnd_id.as_slice()[ol] as usize, pt) else (false, 0);
+                if !ok_g { return Result.Err(witness.RJ_SOURCE); }
+                self.field_node(m, v, p, fidx, &mut stated)?;
+            }
+        }
+        return if stated.has(Node.{ k: w.e_fk.as_slice()[ei], a: w.e_fa.as_slice()[ei], b: w.e_fb.as_slice()[ei] }, Node.{ k: w.e_tk.as_slice()[ei], a: w.e_ta.as_slice()[ei], b: w.e_tb.as_slice()[ei] }, w_row(w.e_whi.as_slice(), w.e_wlo.as_slice(), ei)) then Result.Ok(()) else Result.Err(witness.RJ_EDGE);
+    }
+    fn proves(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], g: Goal, elo: u32, en: u32, blk: u32, inst: u32, first: u32) -> Result<(), u8> {
+        let lo = elo as usize;
+        let n = en as usize;
+        if lo + n > w.e_fk.len() { return Result.Err(witness.RJ_CHAIN); }
+        let mut terms = vec.Vec::<Term>.with_capacity(2 * n + 2);
+        let mut sum = WZERO;
+        for k in 0..n {
+            let ei = lo + k;
+            let eidx = first +| (k as% u32);
+            let mul = w.e_mul.as_slice()[ei];
+            if mul == 0 || mul > witness.MAX_MUL {
+                self.err_edge = eidx;
+                return Result.Err(witness.RJ_EDGE);
+            }
+            let mr = w_mul_u32(w_row(w.e_whi.as_slice(), w.e_wlo.as_slice(), ei), mul, witness.RJ_OVERFLOW);
+            let mw = self.fail_edge(mr, eidx)?;
+            sum = self.fail_edge(w_add_sub(sum, mw, false, witness.RJ_OVERFLOW), eidx)?;
+            let er = self.edge(m, w, ws, sum_of, ei, blk, inst);
+            self.fail_edge(er, eidx)?;
+            let mc = W128.{ hi: 0, lo: mul as u64 };
+            terms.push(Term.{ n: Node.{ k: w.e_fk.as_slice()[ei], a: w.e_fa.as_slice()[ei], b: w.e_fb.as_slice()[ei] }, c: mc });
+            terms.push(Term.{ n: Node.{ k: w.e_tk.as_slice()[ei], a: w.e_ta.as_slice()[ei], b: w.e_tb.as_slice()[ei] }, c: w_neg_raw(mc) });
+        }
+        terms.push(Term.{ n: g.a, c: WNEG1 });
+        terms.push(Term.{ n: g.b, c: WONE });
+        sort_terms(&mut terms);
+        let ts = terms.as_slice();
+        let mut i: usize = 0;
+        while i < ts.len() {
+            let node = ts[i].n;
+            let mut coef = WZERO;
+            while i < ts.len() && node_eq(ts[i].n, node) {
+                coef = w_add_raw(coef, ts[i].c);
+                i = i + 1;
+            }
+            if node.k != witness.ND_ZERO && (coef.hi != 0 || coef.lo != 0) { return Result.Err(witness.RJ_CHAIN); }
+        }
+        return if w_lt(g.w, sum) then Result.Err(witness.RJ_WEAK) else Result.Ok(());
+    }
+    fn proves_not(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], g: Goal, elo: u32, en: u32, blk: u32, inst: u32, why: u8) -> Result<(), u8> {
+        if g.w.hi == WTOP && g.w.lo == 0 { return Result.Err(why); }
+        let wneg = w_add_sub(w_neg_raw(g.w), WONE, true, why)?;
+        return self.proves(m, w, ws, sum_of, Goal.{ a: g.b, b: g.a, w: wneg }, elo, en, blk, inst, 0);
+    }
+    fn check_row(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], q: u32, elo: u32, en: u32, alo: u32, an: u32, prev: u32) -> Result<u32, u8> {
+        if prev != NONE && prev >= q { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let (blk, inst, goals, jump) = self.read_check(m, q)?;
+        self.proves(m, w, ws, sum_of, goals.g0, elo, en, blk, inst, 0)?;
+        if goals.n == 2 { self.proves(m, w, ws, sum_of, goals.g1, alo, an, blk, inst, en)?; } else if an != 0 { return Result.Err(witness.RJ_GOAL); }
+        return Result.Ok(jump);
+    }
+    fn check_refuted(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], k: usize, prev: u32) -> Result<(), u8> {
+        let q = w.rf_inst.as_slice()[k];
+        if prev != NONE && prev >= q { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        for j in 0..w.rm_inst.len() { if w.rm_inst.as_slice()[j] == q { return Result.Err(witness.RJ_NOT_A_CHECK); } }
+        let (blk, inst, goals, jump) = self.read_check(m, q)?;
+        let half = w.rf_half.as_slice()[k] as usize;
+        if jump == NONE { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        if half >= goals.n { return Result.Err(witness.RJ_GOAL); }
+        return self.proves_not(m, w, ws, sum_of, if half == 0 then goals.g0 else goals.g1, w.rf_elo.as_slice()[k], w.rf_en.as_slice()[k], blk, inst, witness.RJ_OPERAND);
+    }
+
+    fn sum_term(&self, m: &model.Module, is_call: bool, targ: usize, ol: usize, oh: usize, res: u32, tk: u8, ti: u32) -> Result<ValOff, u8> {
+        let err = if is_call then witness.RJ_CALL else witness.RJ_SUMMARY;
+        if tk == witness.TM_ZERO { return Result.Ok(ValOff.{ n: NZERO, k: WZERO }); }
+        if tk == witness.TM_PARAM && !is_call {
+            let pv = m.blk_val_lo.as_slice()[self.blo];
+            if ti >= m.blk_param_n.as_slice()[self.blo] || !self.int_ty_of(m, pv + ti).0 { return Result.Err(err); }
+            return Result.Ok(ValOff.{ n: node_val(pv + ti), k: WZERO });
+        }
+        if tk == witness.TM_PARAM {
+            let cblo = if m.fn_blk_n.as_slice()[targ] > 0 then m.fn_blk_lo.as_slice()[targ] as usize else 0usize;
+            let cpv = if m.fn_blk_n.as_slice()[targ] > 0 then m.blk_val_lo.as_slice()[cblo] else 0u32;
+            if m.fn_blk_n.as_slice()[targ] == 0 || ti >= m.blk_param_n.as_slice()[cblo] || (cpv + ti) as usize >= m.fn_val_n.as_slice()[targ] as usize || ol + 1 + ti as usize >= oh { return Result.Err(err); }
+            let (ok, sgn, bits) = int_of_ty(m, m.val_ty.as_slice()[m.fn_val_lo.as_slice()[targ] as usize + (cpv + ti) as usize]);
+            return if ok then self.t_op(m, ol + 1 + ti as usize, sgn, bits) else Result.Err(err);
+        }
+        if tk == witness.TM_LENPARAM && !is_call { return if ti < m.blk_param_n.as_slice()[self.blo] then Result.Ok(ValOff.{ n: node_len(m.blk_val_lo.as_slice()[self.blo] + ti), k: WZERO }) else Result.Err(err); }
+        if tk == witness.TM_LENPARAM {
+            if ol + 1 + ti as usize >= oh { return Result.Err(err); }
+            let (is_v, v) = self.opnd_val(m, ol + 1 + ti as usize);
+            return if is_v then Result.Ok(ValOff.{ n: node_len(v), k: WZERO }) else Result.Err(witness.RJ_OPERAND);
+        }
+        if res == NONE || (tk != witness.TM_RESULT && tk != witness.TM_LENRESULT) { return Result.Err(if is_call && res == NONE then witness.RJ_SOURCE else err); }
+        if tk == witness.TM_RESULT && !is_call { return if self.ret_ok then self.t_op(m, res as usize, self.ret_signed, self.ret_bits) else Result.Err(err); }
+        if tk == witness.TM_RESULT { return if self.int_ty_of(m, res).0 then Result.Ok(ValOff.{ n: node_val(res), k: WZERO }) else Result.Err(witness.RJ_OPERAND); }
+        let (is_v, rv) = if is_call then (true, res) else self.opnd_val(m, res as usize);
+        return if is_v then Result.Ok(ValOff.{ n: node_len(rv), k: WZERO }) else Result.Err(err);
+    }
+    fn sum_goal(&self, m: &model.Module, is_call: bool, targ: usize, ol: usize, oh: usize, res: u32, ak: u8, ai: u32, bk: u8, bi: u32, w: W128) -> Result<Goal, u8> {
+        if is_call && (targ >= m.fns() || !m.has_body(targ)) { return Result.Err(witness.RJ_CALL); }
+        let a = self.sum_term(m, is_call, targ, ol, oh, res, ak, ai)?;
+        let b = self.sum_term(m, is_call, targ, ol, oh, res, bk, bi)?;
+        return Result.Ok(Goal.{ a: a.n, b: b.n, w: w_add_sub(w_add_sub(w, b.k, false, witness.RJ_OVERFLOW)?, a.k, true, witness.RJ_OVERFLOW)? });
+    }
+    fn pre_goal(&self, m: &model.Module, s: &witness.FnWitness, is_call: bool, targ: usize, ol: usize, oh: usize, k: usize) -> Result<Goal, u8> { return self.sum_goal(m, is_call, targ, ol, oh, NONE, s.pre_ak.as_slice()[k], s.pre_ai.as_slice()[k], s.pre_bk.as_slice()[k], s.pre_bi.as_slice()[k], w_row(s.pre_whi.as_slice(), s.pre_wlo.as_slice(), k)); }
+    fn exact_entry(&self, m: &model.Module, w: &witness.FnWitness, clause: u32, ek: u32, half_in: u8) -> Result<(), u8> {
+        if (ek as usize) >= w.ent_inst.len() { return Result.Err(witness.RJ_SUMMARY); }
+        let q = w.ent_inst.as_slice()[ek as usize];
+        let (_, _, goals, _) = self.read_check(m, q)?;
+        let (ok_c, branch, _) = self.contract(m, q);
+        let ok = if ok_c then m.tgt_blk.as_slice()[m.blk_tgt_lo.as_slice()[self.blo + branch as usize] as usize] as usize else 0usize;
+        let rets = self.ret_blocks(m);
+        if ok == 0 || ok >= self.nb || self.in_count.as_slice()[ok] != 1 || rets.len() == 0 { return Result.Err(witness.RJ_SUMMARY); }
+        for u in 0..rets.len() { if !self.encloses(ok, rets.as_slice()[u] as usize) { return Result.Err(witness.RJ_SUMMARY); } }
+        let half = half_in as usize;
+        if half >= goals.n { return Result.Err(witness.RJ_GOAL); }
+        let lo = (if half == 0 then w.ent_elo.as_slice()[ek as usize] else w.ent_alo.as_slice()[ek as usize]) as usize;
+        let n = (if half == 0 then w.ent_en.as_slice()[ek as usize] else w.ent_an.as_slice()[ek as usize]) as usize;
+        if lo + n > w.e_fk.len() { return Result.Err(witness.RJ_CHAIN); }
+        let mut sum = WZERO;
+        let mut cited: u32 = 0;
+        for ei in lo..lo + n {
+            let sk = w.e_sk.as_slice()[ei];
+            if sk == witness.SRC_REQUIRES && w.e_sa.as_slice()[ei] == clause { cited = cited + 1; } else if sk != witness.SRC_ARITH && sk != witness.SRC_SLICE_LEN && sk != witness.SRC_SLICE_MAKE && sk != witness.SRC_CAST { return Result.Err(witness.RJ_SUMMARY); }
+            if w.e_mul.as_slice()[ei] != 1 { return Result.Err(witness.RJ_SUMMARY); }
+            sum = w_add_sub(sum, w_row(w.e_whi.as_slice(), w.e_wlo.as_slice(), ei), false, witness.RJ_OVERFLOW)?;
+        }
+        let gw = if half == 0 then goals.g0.w else goals.g1.w;
+        return if cited == 1 && sum.hi == gw.hi && sum.lo == gw.lo then Result.Ok(()) else Result.Err(witness.RJ_SUMMARY);
+    }
+    fn safe_row(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], k: usize, prev: u32) -> Result<(), u8> {
+        let q = w.sf_inst.as_slice()[k];
+        let bk = if (q as usize) < self.ni then self.block_of.as_slice()[q as usize] else NONE;
+        if (prev != NONE && prev >= q) || bk == NONE || !self.encloses(bk as usize, bk as usize) { return Result.Err(witness.RJ_NOT_A_CHECK); }
+        let v = m.ins_res.as_slice()[self.inst_row.as_slice()[q as usize] as usize];
+        let (ok_t, sgn, bits) = if v != NONE then self.int_ty_of(m, v) else (false, false, 0u32);
+        if v == NONE { return Result.Err(witness.RJ_SOURCE); }
+        if !ok_t { return Result.Err(witness.RJ_OPERAND); }
+        let (_, op) = self.op_of(m, q);
+        let (ol, oh) = self.args_span(m, q);
+        let (fy, cy) = if oh - ol == 2 then self.arith_k(m, ol + 1, sgn, bits) else (false, WZERO);
+        let (fx, cx) = if oh - ol == 2 then self.arith_k(m, ol, sgn, bits) else (false, WZERO);
+        let use_x = op == ops.IR_T_KW_ADD && fx && !fy;
+        if oh - ol != 2 || (op != ops.IR_T_KW_ADD && op != ops.IR_T_KW_SUB) || (!fy && !use_x) { return Result.Err(witness.RJ_SOURCE); }
+        let vo = self.t_op(m, if use_x then ol + 1 else ol, sgn, bits)?;
+        let (lo, hi) = int_range(sgn, bits);
+        let kc = w_add_raw(vo.k, if op == ops.IR_T_KW_SUB then w_neg_raw(cy) else if use_x then cx else cy);
+        self.proves(m, w, ws, sum_of, Goal.{ a: vo.n, b: NZERO, w: w_sub_raw(hi, kc) }, w.sf_hilo.as_slice()[k], w.sf_hin.as_slice()[k], bk, q, 0)?;
+        return self.proves(m, w, ws, sum_of, Goal.{ a: NZERO, b: vo.n, w: w_sub_raw(kc, lo) }, w.sf_lolo.as_slice()[k], w.sf_lon.as_slice()[k], bk, q, w.sf_hin.as_slice()[k]);
+    }
+    fn summary(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32]) -> Result<(), u8> {
+        for k in 0..w.pre_ak.len() { let _ = self.pre_goal(m, w, false, 0, 0, 0, k)?; }
+        if w.ent_inst.len() == 0 && !(w.pre_ak.len() == 0 && w.sf_inst.len() == 0) { return Result.Err(witness.RJ_SUMMARY); }
+        if w.ent_inst.len() > 0 {
+            let mut cur: usize = 0;
+            for q in 0..self.ni {
+                let (ok_c, targ, _, _, res) = self.direct_call(m, q as% u32);
+                let row = self.inst_row.as_slice()[q] as usize;
+                let bk = self.block_of.as_slice()[q] as usize;
+                if !ok_c || res != NONE || m.ins_ty.as_slice()[row] != NONE || targ >= m.fns() || !known.is_requires_failed(self.pids, m.fn_known.as_slice()[targ]) || !self.encloses(bk, bk) { continue; }
+                if cur >= w.ent_inst.len() || w.ent_inst.as_slice()[cur] != q as% u32 {
+                    self.err_inst = q as% u32;
+                    return Result.Err(witness.RJ_SUMMARY);
+                }
+                cur = cur + 1;
+            }
+            if cur != w.ent_inst.len() { return Result.Err(witness.RJ_SUMMARY); }
+        }
+        self.assume = true;
+        let er = self.check_entry(m, w, ws, sum_of);
+        self.assume = false;
+        er?;
+        let np = w.post_ak.len();
+        if np == 0 { return if w.pa_row.len() == 0 then Result.Ok(()) else Result.Err(witness.RJ_SUMMARY); }
+        let rets = self.ret_blocks(m);
+        if rets.len() == 0 || rets.len() > witness.SUMMARY_RETURNS || w.pa_row.len() != np * rets.len() { return Result.Err(witness.RJ_SUMMARY); }
+        let mut pi: usize = 0;
+        for k in 0..np {
+            let rw = w_row(w.post_whi.as_slice(), w.post_wlo.as_slice(), k);
+            for j in 0..rets.len() {
+                let r = rets.as_slice()[j];
+                if w.pa_row.as_slice()[pi] != k as% u32 || w.pa_blk.as_slice()[pi] != r { return Result.Err(witness.RJ_SUMMARY); }
+                let goal = self.sum_goal(m, false, 0, 0, 0, m.blk_topnd.as_slice()[self.blo + r as usize], w.post_ak.as_slice()[k], w.post_ai.as_slice()[k], w.post_bk.as_slice()[k], w.post_bi.as_slice()[k], rw)?;
+                self.proves(m, w, ws, sum_of, goal, w.pa_elo.as_slice()[pi], w.pa_en.as_slice()[pi], r, END, 0)?;
+                pi = pi + 1;
+            }
+        }
+        return Result.Ok(());
+    }
+    fn check_entry(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32]) -> Result<(), u8> {
+        let mut prev = NONE;
+        for k in 0..w.ent_inst.len() {
+            let q = w.ent_inst.as_slice()[k];
+            let r = self.check_row(m, w, ws, sum_of, q, w.ent_elo.as_slice()[k], w.ent_en.as_slice()[k], w.ent_alo.as_slice()[k], w.ent_an.as_slice()[k], prev);
+            let _ = self.fail_inst(q, r)?;
+            prev = q;
+        }
+        for k in 0..w.pre_ak.len() { if w.pre_entry.as_slice()[k] != witness.NO_BLOCK { self.exact_entry(m, w, k as% u32, w.pre_entry.as_slice()[k], w.pre_half.as_slice()[k])?; } }
+        let mut prev_s = NONE;
+        for k in 0..w.sf_inst.len() {
+            let r = self.safe_row(m, w, ws, sum_of, k, prev_s);
+            let q = w.sf_inst.as_slice()[k];
+            self.fail_inst(q, r)?;
+            prev_s = q;
+        }
+        return Result.Ok(());
+    }
+    fn entered(&self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], q: u32, prev: u32) -> Result<(usize, usize, usize, u32, usize), u8> {
+        if prev != NONE && prev >= q { return Result.Err(witness.RJ_CALL); }
+        let (ok_c, targ, ol, oh, _) = self.direct_call(m, q);
+        let bk = if ok_c && (q as usize) < self.ni then self.block_of.as_slice()[q as usize] else NONE;
+        if bk == NONE || !self.encloses(bk as usize, bk as usize) { return Result.Err(witness.RJ_CALL); }
+        let sidx = self.sum_idx(ws, sum_of, targ);
+        let ent_len = if sidx == NONE as usize then 0usize else if ws.len() == 0 then w.ent_inst.len() else ws[sidx].ent_inst.len();
+        return if ent_len == 0 then Result.Err(witness.RJ_CALL) else Result.Ok((targ, ol, oh, bk, sidx));
+    }
+    fn check_call_proved(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], k: usize, prev: u32) -> Result<(), u8> {
+        let q = w.cp_inst.as_slice()[k];
+        let (targ, ol, oh, bk, sidx) = self.entered(m, w, ws, sum_of, q, prev)?;
+        let s = if ws.len() == 0 then w else &ws[sidx];
+        let rlo = w.cp_rlo.as_slice()[k] as usize;
+        let rn = w.cp_rn.as_slice()[k] as usize;
+        if rn != s.pre_ak.len() || rlo + rn > w.cg_lo.len() { return Result.Err(witness.RJ_CALL); }
+        let mut first: u32 = 0;
+        for p in 0..rn {
+            let gn = w.cg_n.as_slice()[rlo + p];
+            let pg = self.pre_goal(m, s, true, targ, ol, oh, p)?;
+            self.proves(m, w, ws, sum_of, pg, w.cg_lo.as_slice()[rlo + p], gn, bk, q, first)?;
+            first = first +| gn;
+        }
+        return Result.Ok(());
+    }
+    fn check_call_refuted(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], k: usize, prev: u32) -> Result<(), u8> {
+        let q = w.cr_inst.as_slice()[k];
+        for j in 0..w.cp_inst.len() { if w.cp_inst.as_slice()[j] == q { return Result.Err(witness.RJ_CALL); } }
+        let (targ, ol, oh, bk, sidx) = self.entered(m, w, ws, sum_of, q, prev)?;
+        let s = if ws.len() == 0 then w else &ws[sidx];
+        let row = w.cr_row.as_slice()[k] as usize;
+        if row >= s.pre_ak.len() || s.pre_entry.as_slice()[row] == witness.NO_BLOCK { return Result.Err(witness.RJ_CALL); }
+        let pg = self.pre_goal(m, s, true, targ, ol, oh, row)?;
+        return self.proves_not(m, w, ws, sum_of, pg, w.cr_elo.as_slice()[k], w.cr_en.as_slice()[k], bk, q, witness.RJ_OVERFLOW);
+    }
+    fn check_list(&mut self, m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], qs: &[u32], kind: u8) -> Result<(), Rejected> {
+        let mut prev = NONE;
+        for k in 0..qs.len() {
+            let r = if kind == 0 then self.check_refuted(m, w, ws, sum_of, k, prev) else if kind == 1 then self.check_call_proved(m, w, ws, sum_of, k, prev) else self.check_call_refuted(m, w, ws, sum_of, k, prev);
+            self.rej_in(w.func, qs[k], r)?;
+            prev = qs[k];
+        }
+        return Result.Ok(());
+    }
+}
+fn sort_terms(a: &mut vec.Vec<Term>) {
+    let ts = a.as_mut_slice();
+    let n = ts.len();
+    let mut gap: usize = 1;
+    while gap < n / 3 { gap = gap * 3 + 1; }
+    while gap >= 1 {
+        for i in gap..n {
+            let cur = ts[i];
+            let mut j = i;
+            while j >= gap {
+                let p = ts[j - gap];
+                if if p.n.k != cur.n.k then p.n.k < cur.n.k else if p.n.a != cur.n.a then p.n.a < cur.n.a else p.n.b <= cur.n.b { break; }
+                ts[j] = p;
+                j = j - gap;
+            }
+            ts[j] = cur;
+        }
+        gap = gap / 3;
+    }
+}
+
+fn asserting_params(m: &model.Module, targ: usize) -> u64 {
+    let nb = if targ < m.fns() && m.has_body(targ) then m.fn_blk_n.as_slice()[targ] as usize else 0usize;
+    if nb == 0 || nb > witness.ASSERT_BLOCKS { return 0; }
+    let blo = m.fn_blk_lo.as_slice()[targ] as usize;
+    let nv = m.fn_val_n.as_slice()[targ] as usize;
+    let pv0 = m.blk_val_lo.as_slice()[blo];
+    let limit = if m.blk_param_n.as_slice()[blo] > 64 then 64u32 else m.blk_param_n.as_slice()[blo];
+    let mut not_bit = col.filled(nv, 0u64);
+    for bi in 0..nb {
+        let il = m.blk_ins_lo.as_slice()[blo + bi] as usize;
+        for row in il..il + m.blk_ins_n.as_slice()[blo + bi] as usize {
+            let r = m.ins_res.as_slice()[row];
+            let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+            if m.ins_op.as_slice()[row] == ops.IR_T_KW_NOT && m.ins_opnd_n.as_slice()[row] == 1 && r != NONE && (r as usize) < nv && m.opnd_kind.as_slice()[ol] == model.O_VALUE && m.opnd_id.as_slice()[ol] >= pv0 && m.opnd_id.as_slice()[ol] < pv0 + limit {
+                not_bit.as_mut_slice()[r as usize] = 1u64 << ((m.opnd_id.as_slice()[ol] - pv0) as u64);
+            }
+        }
+    }
+    let mut known_m = col.filled(nb, WONES);
+    known_m.as_mut_slice()[0] = 0;
+    let mut reach = col.filled(nb, false);
+    reach.as_mut_slice()[0] = true;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for u in 0..nb {
+            if !reach.as_slice()[u] { continue; }
+            let bu = blo + u;
+            let tl0 = m.blk_tgt_lo.as_slice()[bu] as usize;
+            let cond = m.blk_topnd.as_slice()[bu];
+            let is_vc = m.blk_tkind.as_slice()[bu] == model.TM_CBR && m.blk_tgt_n.as_slice()[bu] >= 2 && cond != NONE && m.tgt_blk.as_slice()[tl0] != m.tgt_blk.as_slice()[tl0 + 1] && m.opnd_kind.as_slice()[cond as usize] == model.O_VALUE;
+            let cv = if is_vc then m.opnd_id.as_slice()[cond as usize] else NONE;
+            let (tl, th) = term_tgt_end(m, bu);
+            for t in tl..th {
+                let v = m.tgt_blk.as_slice()[t] as usize;
+                if v >= nb { continue; }
+                let tested = if !is_vc then 0u64 else if t == tl then (if cv >= pv0 && cv < pv0 + limit then 1u64 << ((cv - pv0) as u64) else 0u64) else if (cv as usize) < nv then not_bit.as_slice()[cv as usize] else 0u64;
+                let nw = if v == 0 then 0u64 else known_m.as_slice()[v] & (known_m.as_slice()[u] | tested);
+                if nw == known_m.as_slice()[v] && reach.as_slice()[v] { continue; }
+                known_m.as_mut_slice()[v] = nw;
+                reach.as_mut_slice()[v] = true;
+                changed = true;
+            }
+        }
+    }
+    let mut mask = WONES;
+    let mut returns = false;
+    for u in 0..nb {
+        if reach.as_slice()[u] && m.blk_tkind.as_slice()[blo + u] == model.TM_RET {
+            returns = true;
+            mask = mask & known_m.as_slice()[u];
+        }
+    }
+    return if returns then mask else 0;
+}
+
+fn check_in(m: &model.Module, w: &witness.FnWitness, ws: &[witness.FnWitness], sum_of: &[u32], set: u64) -> Result<witness.Checked, Rejected> {
+    if !witness_tables_ok(w) { return Result.Err(one_rejected(w.func, NONE, NONE, witness.RJ_SUMMARY)); }
+    let mut cx = new_cx(m, w)?;
+    let mut jumps = vec.Vec::<u32>.new();
+    let mut prev = NONE;
+    for k in 0..w.rm_inst.len() {
+        let q = w.rm_inst.as_slice()[k];
+        let cr = cx.check_row(m, w, ws, sum_of, q, w.rm_elo.as_slice()[k], w.rm_en.as_slice()[k], w.rm_alo.as_slice()[k], w.rm_an.as_slice()[k], prev);
+        let jump = cx.rej_in(w.func, q, cr)?;
+        if jump != NONE { jumps.push(jump); }
+        prev = q;
+    }
+    cx.check_list(m, w, ws, sum_of, w.rf_inst.as_slice(), 0)?;
+    let sr = cx.summary(m, w, ws, sum_of);
+    cx.rej_in(w.func, NONE, sr)?;
+    cx.check_list(m, w, ws, sum_of, w.cp_inst.as_slice(), 1)?;
+    cx.check_list(m, w, ws, sum_of, w.cr_inst.as_slice(), 2)?;
+    let hs = w.pre_ak.len() > 0 || w.ent_inst.len() > 0 || w.sf_inst.len() > 0 || w.post_ak.len() > 0;
+    return Result.Ok(witness.Checked.{
+        func: w.func, insts: clone_slice(w.rm_inst.as_slice()), jumps: jumps, refuted: clone_slice(w.rf_inst.as_slice()), entry: clone_slice(w.ent_inst.as_slice()), safe: clone_slice(w.sf_inst.as_slice()), calls: clone_slice(w.cp_inst.as_slice()), call_refuted: clone_slice(w.cr_inst.as_slice()),
+        has_sum: hs, pre_ak: clone_slice(w.pre_ak.as_slice()), pre_ai: clone_slice(w.pre_ai.as_slice()), pre_bk: clone_slice(w.pre_bk.as_slice()), pre_bi: clone_slice(w.pre_bi.as_slice()), pre_whi: clone_slice(w.pre_whi.as_slice()), pre_wlo: clone_slice(w.pre_wlo.as_slice()),
+        pre_entry: clone_slice(w.pre_entry.as_slice()), post_ak: clone_slice(w.post_ak.as_slice()), post_ai: clone_slice(w.post_ai.as_slice()), post_bk: clone_slice(w.post_bk.as_slice()), post_bi: clone_slice(w.post_bi.as_slice()), post_whi: clone_slice(w.post_whi.as_slice()), post_wlo: clone_slice(w.post_wlo.as_slice()), set: set,
+    });
+}
+pub fn check_func(m: &model.Module, w: &witness.FnWitness) -> Result<witness.Checked, Rejected> {
+    let ews: [witness.FnWitness; 0] = [];
+    let eso: [u32; 0] = [];
+    return check_in(m, w, &ews, &eso, next_set());
+}
+pub fn check_module(m: &model.Module, ws: &[witness.FnWitness]) -> Result<vec.Vec<witness.Checked>, Rejected> {
+    let mut sum_of = col.filled(m.fns(), NONE);
+    for k in 0..ws.len() {
+        let f = ws[k].func;
+        if (f as usize) < sum_of.len() && sum_of.as_slice()[f as usize] != NONE { return Result.Err(one_rejected(f, NONE, NONE, witness.RJ_REPEATED)); }
+        if (f as usize) < sum_of.len() { sum_of.as_mut_slice()[f as usize] = k as% u32; } else { for j in 0..k { if ws[j].func == f { return Result.Err(one_rejected(f, NONE, NONE, witness.RJ_REPEATED)); } } }
+    }
+    let set = next_set();
+    let mut ok = vec.Vec::<witness.Checked>.with_capacity(ws.len());
+    let mut bad = Rejected.{ func: vec.Vec::<u32>.new(), inst: vec.Vec::<u32>.new(), edge: vec.Vec::<u32>.new(), why: vec.Vec::<u8>.new() };
+    for k in 0..ws.len() {
+        match check_in(m, &ws[k], ws, sum_of.as_slice(), set) {
+            Result.Ok(c) => { ok.push(c); }
+            Result.Err(r) => {
+                bad.func.extend_from_slice(r.func.as_slice());
+                bad.inst.extend_from_slice(r.inst.as_slice());
+                bad.edge.extend_from_slice(r.edge.as_slice());
+                bad.why.extend_from_slice(r.why.as_slice());
+            }
+        }
+    }
+    return if bad.func.len() == 0 then Result.Ok(ok) else Result.Err(bad);
+}

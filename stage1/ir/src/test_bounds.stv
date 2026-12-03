@@ -1,0 +1,852 @@
+// Tests for baudit and bprove: loop/const/twin proofs, SliceBase/SliceStart, Get/Set,
+// Operand::Str, CastKind::Exact->SliceMake, align_to, ElemPtr misuse (incl. LoadAligned/Gather),
+// signed non_negative, vector checked_add overflow, 16/17-block assert limit, contracts/cycles,
+// call proving/refuting, dead_end suppression, and end-to-end prove->wcheck->wremove->restore->baudit.
+import baudit;
+import bfacts_fold;
+import bprove;
+import bsummary;
+import bytes;
+import canon;
+import generated.ir_text_terminals as ops;
+import known;
+import load;
+import model;
+import print;
+import read;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+import wcheck;
+import witness;
+import wremove;
+
+const NONE: u32 = idx.NONE;
+const IR_HDR: &str = "stave.ir 4 \"x86_64-linux-v2\" release lowered\n";
+
+fn parse_ir(lines: &[&str]) -> model.Module {
+    return load_ir(IR_HDR, lines, true);
+}
+
+fn load_ir(prefix: &str, lines: &[&str], verify_ir: bool) -> model.Module {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, prefix);
+    for line in lines {
+        bytes.push_str(&mut b, *line);
+        b.push(10);
+    }
+    let ld = if verify_ir then load.load_no_audit(b.as_slice()) else read.read(b.as_slice());
+    debug.assert(ld.ok(), "test IR must load");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn claims_of(m: &model.Module) -> witness.Claims {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    return bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
+}
+
+fn assert_audit_ok(m: &model.Module) -> baudit.Accesses {
+    let cl = claims_of(m);
+    let (acc, bad) = baudit.audit_module(m, &cl);
+    debug.assert(bad.inst.len() == 0, "expected clean audit");
+    return acc;
+}
+
+fn assert_audit_bad(m: &model.Module, count: usize, kind: u8) -> baudit.Unguardeds {
+    let cl = claims_of(m);
+    let (_, bad) = baudit.audit_module(m, &cl);
+    debug.assert(bad.inst.len() == count, "expected unguarded access count");
+    for i in 0..bad.kind.len() {
+        debug.assert(bad.kind.as_slice()[i] == kind, "expected unguarded kind");
+    }
+    return bad;
+}
+
+fn count_op(m: &model.Module, f: usize, op: u16) -> usize {
+    let mut c: usize = 0;
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    for b in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        for r in il..il + m.blk_ins_n.as_slice()[b] as usize {
+            if m.ins_op.as_slice()[r] == op { c = c + 1; }
+        }
+    }
+    return c;
+}
+
+fn elide_and_verify(m: &mut model.Module, whole: bool) -> (vec.Vec<bprove.Proved>, witness.Removal, baudit.Accesses) {
+    canon.canon(m);
+    let cl = claims_of(m);
+    let mut proved = bprove.prove_module(m, &cl);
+    let mut ws = vec.Vec::<witness.FnWitness>.with_capacity(proved.len());
+    for i in 0..proved.len() {
+        let mut slot = bfacts_fold.empty_witness_raw(0);
+        mem.swap(&mut proved.as_mut_slice()[i].w, &mut slot);
+        ws.push(slot);
+    }
+    let chk = wcheck.check_module(m, ws.as_slice());
+    debug.assert(chk.is_ok(), "witnesses must pass wcheck");
+    let checked = chk.unwrap();
+    for i in 0..proved.len() {
+        mem.swap(&mut proved.as_mut_slice()[i].w, &mut ws.as_mut_slice()[i]);
+    }
+    let rem = if whole then wremove.remove_whole(m, checked.as_slice()) else wremove.remove(m, checked.as_slice());
+    debug.assert(rem.refused == NONE, "wremove must accept checked witnesses");
+    let mut ed = vec.Vec::<bool>.with_capacity(rem.edited.len());
+    ed.extend_from_slice(rem.edited.as_slice());
+    let edits = canon.edits_new(m, ed);
+    let _ = canon.restore(m, &edits);
+    m.level = model.LEVEL_CHECKED;
+    let printed = print.print(m);
+    let ld2 = load.load(printed.as_slice());
+    debug.assert(ld2.ok(), "post-removal IR must verify");
+    let acc = assert_audit_ok(m);
+    return (proved, rem, acc);
+}
+
+fn build_assert_callee(chain_n: usize, extra_fns: &str) -> model.Module {
+    let mut s = vec.Vec::<u8>.new();
+    bytes.push_str(&mut s, IR_HDR);
+    bytes.push_str(&mut s, "type t0 int u size\ntype t1 bool\nfn @0 runtime.panic.requires_failed() known {\nb0():\n  panic.contract ()\n  unreachable\n}\nfn @1 app.chk(t1) {\nb0(%0: t1):\n  br b1()\n");
+    for k in 1..chain_n {
+        bytes.push_str(&mut s, "b");
+        bytes.push_u64(&mut s, k as u64);
+        bytes.push_str(&mut s, "():\n  br b");
+        bytes.push_u64(&mut s, (k + 1) as u64);
+        bytes.push_str(&mut s, "()\n");
+    }
+    bytes.push_str(&mut s, "b");
+    bytes.push_u64(&mut s, chain_n as u64);
+    bytes.push_str(&mut s, "():\n  %1 = not t1 %0\n  cbr %1 b");
+    bytes.push_u64(&mut s, (chain_n + 1) as u64);
+    bytes.push_str(&mut s, "() b");
+    bytes.push_u64(&mut s, (chain_n + 2) as u64);
+    bytes.push_str(&mut s, "()\nb");
+    bytes.push_u64(&mut s, (chain_n + 1) as u64);
+    bytes.push_str(&mut s, "():\n  panic.assert ()\n  unreachable\nb");
+    bytes.push_u64(&mut s, (chain_n + 2) as u64);
+    bytes.push_str(&mut s, "():\n  ret\n}\n");
+    bytes.push_str(&mut s, extra_fns);
+    let ld = load.load(s.as_slice());
+    debug.assert(ld.ok(), "assert callee module must verify");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn sum_ir_mod(cond: &str) -> model.Module {
+    return parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 array t1 4",
+        "type t3 ref mut t2",
+        "type t4 ref mut t1",
+        "type t5 bool",
+        "fn @0 app.sum(t0) -> t1 {",
+        "b0(%0: t0):",
+        "  %1 = slot t3",
+        "  %2 = make t2 1 2 3 4",
+        "  store () %1 %2",
+        "  br b1(0, 0)",
+        "b1(%3: t0, %4: t1):",
+        cond,
+        "  cbr %5 b2() b3(%4)",
+        "b2():",
+        "  check.bounds () %3 4",
+        "  %6 = addr.elem t4 %1 %3",
+        "  %7 = load t1 %6",
+        "  %8 = add.wrap t1 %4 %7",
+        "  %9 = add.wrap t0 %3 1",
+        "  br b1(%9, %8)",
+        "b3(%10: t1):",
+        "  check.bounds () 2 4",
+        "  %11 = addr.elem t4 %1 2",
+        "  check.bounds () 2 4",
+        "  %12 = load t1 %11",
+        "  %13 = add.wrap t1 %10 %12",
+        "  ret %13",
+        "}",
+    ]);
+}
+
+test fn loop_const_and_twin_elision() {
+    let mut m = sum_ir_mod("  %5 = lt t5 %3 4");
+    let acc0 = assert_audit_ok(&m);
+    debug.assert(acc0.inst.len() == 2 && count_op(&m, 0, ops.IR_T_CHECK_DOT_BOUNDS) == 3, "initial audit and 3 checks");
+    let (proved, _, acc1) = elide_and_verify(&mut m, true);
+    debug.assert(count_op(&m, 0, ops.IR_T_CHECK_DOT_BOUNDS) == 0, "all 3 checks elided");
+    debug.assert(proved.len() == 1 && proved.as_slice()[0].pkind.as_slice()[0] == bprove.PK_LOOP_BOUND, "loop bound proof");
+    debug.assert(proved.as_slice()[0].pkind.as_slice()[1] == bprove.PK_CONST && proved.as_slice()[0].pa.as_slice()[1] == 2, "const proof");
+    debug.assert(acc1.pkind.as_slice()[0] == baudit.PK_LOOP_BOUND && acc1.pkind.as_slice()[1] == baudit.PK_CONST, "post-elide proofs");
+
+    let mut m_kept = sum_ir_mod("  %5 = lt t5 %3 %0");
+    let _ = elide_and_verify(&mut m_kept, true);
+    debug.assert(count_op(&m_kept, 0, ops.IR_T_CHECK_DOT_BOUNDS) == 1, "unproven loop check kept");
+
+    let mut m_twins = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 slice t1",
+        "type t3 ref t2",
+        "type t4 int u 8",
+        "fn @0 app.twins(t1, t3, t4, t0) -> t0 {",
+        "b0(%0: t1, %1: t3, %2: t4, %3: t0):",
+        "  %4 = slice.len t0 %1",
+        "  check.bounds () %0 %4",
+        "  %5 = slice.len t0 %1",
+        "  check.bounds () %0 %5",
+        "  check.bounds () 300 %2",
+        "  check.bounds () 300 %2",
+        "  check.bounds () %2 %0",
+        "  check.bounds () %2 %0",
+        "  check.bounds () %3 5",
+        "  check.bounds () %3 8",
+        "  %6 = sub.sat t0 %4 1",
+        "  check.bounds () %3 %6",
+        "  check.bounds () %3 %4",
+        "  ret %5",
+        "}",
+    ]);
+    let (pt, _, _) = elide_and_verify(&mut m_twins, true);
+    debug.assert(count_op(&m_twins, 0, ops.IR_T_CHECK_DOT_BOUNDS) == 6, "3 twins + 1 sub.sat check removed, 6 left");
+    debug.assert(pt.as_slice()[0].pkind.as_slice()[0] == bprove.PK_DOMINATED, "u32 twin");
+    debug.assert(pt.as_slice()[0].pkind.as_slice()[1] == bprove.PK_DOMINATED, "const 300 twin");
+    debug.assert(pt.as_slice()[0].pkind.as_slice()[2] == bprove.PK_DOMINATED, "u8 vs u32 twin");
+    debug.assert(pt.as_slice()[0].pkind.as_slice()[3] == bprove.PK_OFFSET, "sub.sat proves x < n");
+
+    let m_mix = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 array t1 4",
+        "type t3 ref t2",
+        "type t4 ref t1",
+        "fn @0 app.mix(t3, t0) -> t1 {",
+        "b0(%0: t3, %1: t0):",
+        "  check.bounds () 1 4",
+        "  %2 = addr.elem t4 %0 %1",
+        "  %3 = load t1 %2",
+        "  ret %3",
+        "}",
+    ]);
+    let (ap, abad) = bprove.analyze_module(&m_mix);
+    debug.assert(ap.len() == 1 && abad.inst.len() == 1 && abad.kind.as_slice()[0] == baudit.AK_ELEM, "analyze_module returns both");
+    let clm = claims_of(&m_mix);
+    let mut abad2 = baudit.unguardeds_new();
+    let (ok_af, _) = bprove.analyze_func(&m_mix, 0, &clm, &mut abad2);
+    debug.assert(ok_af && abad2.inst.len() == 1, "analyze_func parity");
+}
+
+test fn slice_base_start_get_set_and_unguarded_display() {
+    for tested in [true, false] {
+        let mid = if tested then "  %4 = gt t5 %1 %2\n  cbr %4 b3() b4()\nb3():\n  panic.bounds ()\n  unreachable\nb4():" else "  br b4()\nb4():";
+        let m = parse_ir(&[
+            "type t0 int u size",
+            "type t1 int u 32",
+            "type t2 array t1 4",
+            "type t3 ref t2",
+            "type t4 ref t1",
+            "type t5 bool",
+            "type t6 slice t1",
+            "type t7 ref t6",
+            "fn @0 app.s(t3, t0, t0) -> t7 {",
+            "b0(%0: t3, %1: t0, %2: t0):",
+            "  %3 = gt t5 %2 4",
+            "  cbr %3 b1() b2()",
+            "b1():",
+            "  panic.bounds ()",
+            "  unreachable",
+            "b2():",
+            mid,
+            "  %5 = sub.wrap t0 %2 %1",
+            "  %6 = addr.elem t4 %0 %1",
+            "  %7 = slice.make t7 %6 %5",
+            "  ret %7",
+            "}",
+        ]);
+        if tested {
+            let acc_s = assert_audit_ok(&m);
+            debug.assert(acc_s.pkind.as_slice()[0] == baudit.PK_SLICE_START, "SliceStart proven");
+        } else {
+            let bad = assert_audit_bad(&m, 1, baudit.AK_ELEM);
+            let msg = baudit.format_unguarded(&m, &bad, 0);
+            let ms = msg.as_slice();
+            let pre = mem.str_bytes("@0 app.s: inst ");
+            let suf = mem.str_bytes(": Elem access without a bounds check or proof");
+            debug.assert(ms.len() > pre.len() + suf.len(), "message has prefix and suffix");
+            debug.assert(ms[0..pre.len()].eq(pre), "format starts with @0 app.s");
+            debug.assert(ms[ms.len() - suf.len()..ms.len()].eq(suf), "exact Elem display");
+        }
+    }
+
+    let m_misc = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 array t1 0",
+        "type t3 ref t2",
+        "type t4 ref t1",
+        "type t5 slice t1",
+        "type t6 ref t5",
+        "type t7 bool",
+        "type t8 array t1 4",
+        "fn @0 app.base(t3) -> t6 {",
+        "b0(%0: t3):",
+        "  %1 = addr.elem t4 %0 0",
+        "  %2 = slice.make t6 %1 0",
+        "  ret %2",
+        "}",
+        "fn @1 app.huge(t6) -> t6 {",
+        "b0(%0: t6):",
+        "  %1 = slice.len t0 %0",
+        "  %2 = gt t7 4611686018427387905 %1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  panic.bounds ()",
+        "  unreachable",
+        "b2():",
+        "  %3 = addr.elem t4 %0 4611686018427387904",
+        "  %4 = slice.make t6 %3 1",
+        "  ret %4",
+        "}",
+        "fn @2 app.agg(t0) -> t1 {",
+        "b0(%0: t0):",
+        "  %1 = make t8 1 2 3 4",
+        "  %2 = set t8 %1 %0 9",
+        "  %3 = get t1 %2 3",
+        "  ret %3",
+        "}",
+    ]);
+    let acc_m = assert_audit_ok(&m_misc);
+    debug.assert(acc_m.pkind.as_slice()[0] == baudit.PK_SLICE_BASE, "empty array SliceBase");
+    debug.assert(acc_m.pkind.as_slice()[1] == baudit.PK_OFFSET && acc_m.pb.as_slice()[1] == 4611686018427387904, "huge 2^62 SliceStart");
+    debug.assert(acc_m.guard_kind.as_slice()[2] == baudit.GK_SELF && acc_m.pkind.as_slice()[3] == baudit.PK_CONST, "Get/Set guards");
+
+    let m_bad_get = load_ir(
+        "stave.ir 4 \"x86_64-linux-v2\" release opt\n",
+        &[
+            "type t0 int u 32",
+            "type t1 array t0 4",
+            "fn @0 app.g() -> t0 {",
+            "b0():",
+            "  %0 = make t1 1 2 3 4",
+            "  %1 = get t0 %0 4",
+            "  ret %1",
+            "}",
+        ],
+        true,
+    );
+    let _ = assert_audit_bad(&m_bad_get, 1, baudit.AK_GET);
+}
+
+test fn elem_ptr_str_exact_cast_align_to_and_misuse() {
+    let ep_ok = parse_ir(&[
+        "decl d0 enum std.core.Option",
+        "type t0 int u size",
+        "type t1 int u 64",
+        "type t2 slice t1",
+        "type t3 ref t2",
+        "type t4 ptr const t1",
+        "type t5 str",
+        "type t6 ptr const t5",
+        "type t7 int u 8",
+        "type t8 ref t7",
+        "type t9 slice t1 align 16",
+        "type t10 ref t9",
+        "type t11 ref t1",
+        "type t12 bool",
+        "type t13 adt d0 t10",
+        "type t14 ptr const t2",
+        "type t15 ptr mut t2",
+        "type t16 ptr mut t1",
+        "shape t13 enum | | t10",
+        "str s0 \"hi\"",
+        "fn @0 app.str_ok() -> t6 {",
+        "b0():",
+        "  %0 = slice.ptr t8 s0",
+        "  %1 = slice.len t0 s0",
+        "  %2 = slice.make t6 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @1 app.raw_mut(t14) -> t15 {",
+        "b0(%0: t14):",
+        "  %1 = slice.ptr t11 %0",
+        "  %2 = cast t16 %1",
+        "  %3 = slice.len t0 %0",
+        "  %4 = slice.make t15 %2 %3",
+        "  ret %4",
+        "}",
+        "fn @2 app.align_to(t3) -> t13 {",
+        "b0(%0: t3):",
+        "  %1 = slice.ptr t11 %0",
+        "  %2 = cast t0 %1",
+        "  %3 = rem t0 %2 16",
+        "  %4 = eq t12 %3 0",
+        "  %5 = slice.ptr t11 %0",
+        "  %6 = slice.len t0 %0",
+        "  %7 = slice.make t10 %5 %6",
+        "  %8 = enum.make t13 1 %7",
+        "  %9 = enum.make t13 0",
+        "  %10 = select t13 %4 %8 %9",
+        "  ret %10",
+        "}",
+        "fn @3 app.prefetch_cast(t3, t0) -> t0 {",
+        "b0(%0: t3, %1: t0):",
+        "  %2 = slice.ptr t4 %0",
+        "  mem.prefetch_read_l1 () %2 %1",
+        "  %3 = cast t0 %2",
+        "  ret %3",
+        "}",
+    ]);
+    let _ = assert_audit_ok(&ep_ok);
+
+    let m_raw = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 64",
+        "type t2 ptr const t1",
+        "type t3 ref t1",
+        "type t4 int u 8",
+        "type t5 ptr mut t4",
+        "type t6 ref t5",
+        "fn @0 app.mem(t6, t0) -> t1 {",
+        "b0(%0: t6, %1: t0):",
+        "  %2 = load t5 %0",
+        "  %3 = cast t2 %2",
+        "  %4 = addr.elem t3 %3 %1",
+        "  %5 = load t1 %4",
+        "  ret %5",
+        "}",
+    ]);
+    let cl_r = claims_of(&m_raw);
+    debug.assert(baudit.audit_module(&m_raw, &cl_r).0.inst.len() == 0, "unsafe_root raw load skipped by audit");
+
+    // VecOp::LoadAligned & VecOp::Gather on slice.ptr rejected by baudit even on raw parsed IR.
+    let m_ep_vec_la = load_ir(
+        IR_HDR,
+        &[
+            "type t0 int u size",
+            "type t1 int u 64",
+            "type t2 slice t1 align 16",
+            "type t3 ref t2",
+            "type t4 ptr const t1",
+            "type t5 vec t1 4",
+            "fn @0 app.la(t3, t0) -> t5 {",
+            "b0(%0: t3, %1: t0):",
+            "  %2 = slice.len t0 %0",
+            "  %3 = sub.sat t0 %2 3",
+            "  check.bounds () %1 %3",
+            "  %4 = slice.ptr t4 %0",
+            "  %5 = vec.load_aligned t5 %4 %1",
+            "  ret %5",
+            "}",
+        ],
+        false,
+    );
+    let _ = assert_audit_bad(&m_ep_vec_la, 1, baudit.AK_ELEM_PTR);
+
+    let m_ep_vec_gt = load_ir(
+        IR_HDR,
+        &[
+            "type t0 int u size",
+            "type t1 int u 64",
+            "type t2 slice t1",
+            "type t3 ref t2",
+            "type t4 ptr const t1",
+            "type t5 vec t1 4",
+            "fn @0 app.gt(t3, t5) -> t5 {",
+            "b0(%0: t3, %1: t5):",
+            "  %2 = slice.ptr t4 %0",
+            "  %3 = vec.gather t5 %2 %1",
+            "  ret %3",
+            "}",
+        ],
+        false,
+    );
+    let _ = assert_audit_bad(&m_ep_vec_gt, 1, baudit.AK_ELEM_PTR);
+
+    let m_raw_param = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 64",
+        "type t2 ptr const t1",
+        "type t3 ref t1",
+        "fn @0 app.rawp(t2, t0) -> t1 {",
+        "b0(%0: t2, %1: t0):",
+        "  %2 = addr.elem t3 %0 %1",
+        "  %3 = load t1 %2",
+        "  ret %3",
+        "}",
+    ]);
+    let _ = assert_audit_bad(&m_raw_param, 1, baudit.AK_ELEM);
+
+    let head = "decl d0 enum std.core.Option\ntype t0 int u size\ntype t1 int u 64\ntype t2 slice t1\ntype t3 ref t2\ntype t4 ptr const t1\ntype t5 ref t1\ntype t6 str\ntype t7 ptr mut t6\ntype t8 int u 8\ntype t9 ref t8\ntype t10 ptr mut t8\ntype t11 slice t1 align 16\ntype t12 ref t11\ntype t13 bool\ntype t14 adt d0 t12\ntype t15 ptr mut t2\ntype t16 ptr mut t1\ntype t17 ptr mut t11\ntype t18 tuple t1 t1\ntype t19 slice t18\ntype t20 ref t19\ntype t21 ptr const t18\nshape t14 enum | | t12\nstr s0 \"hi\"\n";
+    let bad_bodies = [
+        "fn @0 app.blk(t3, t0) -> t1 {\nb0(%0: t3, %1: t0):\n  %2 = slice.ptr t4 %0\n  br b1(%2)\nb1(%3: t4):\n  %4 = addr.elem t5 %3 %1\n  %5 = load t1 %4\n  ret %5\n}\n",
+        "fn @0 app.esc(t3, t0) -> t1 {\nb0(%0: t3, %1: t0):\n  %2 = slice.ptr t5 %0\n  %3 = cast t16 %2\n  %4 = slice.len t0 %0\n  %5 = slice.make t15 %3 %4\n  %6 = addr.elem t5 %3 %1\n  %7 = load t1 %6\n  ret %7\n}\n",
+        "fn @0 app.up(t3) -> t15 {\nb0(%0: t3):\n  %1 = slice.ptr t5 %0\n  %2 = cast t16 %1\n  %3 = slice.len t0 %0\n  %4 = slice.make t15 %2 %3\n  ret %4\n}\n",
+        "fn @0 app.raw_al(t4, t3) -> t17 {\nb0(%0: t4, %1: t3):\n  %2 = slice.ptr t5 %1\n  %3 = cast t16 %2\n  %4 = slice.len t0 %1\n  %5 = slice.make t17 %3 %4\n  ret %5\n}\n",
+        "fn @0 app.s() -> t7 {\nb0():\n  %0 = slice.ptr t9 s0\n  %1 = cast t10 %0\n  %2 = slice.len t0 s0\n  %3 = slice.make t7 %1 %2\n  ret %3\n}\n",
+        "fn @0 app.swap(t3) -> t14 {\nb0(%0: t3):\n  %1 = slice.ptr t5 %0\n  %2 = cast t0 %1\n  %3 = rem t0 %2 16\n  %4 = eq t13 %3 0\n  %5 = slice.ptr t5 %0\n  %6 = slice.len t0 %0\n  %7 = slice.make t12 %5 %6\n  %8 = enum.make t14 1 %7\n  %9 = enum.make t14 0\n  %10 = select t14 %4 %9 %8\n  ret %10\n}\n",
+        "fn @0 app.wrap(t3) -> t14 {\nb0(%0: t3):\n  %1 = slice.ptr t5 %0\n  %2 = cast.wrap t0 %1\n  %3 = rem t0 %2 16\n  %4 = eq t13 %3 0\n  %5 = slice.ptr t5 %0\n  %6 = slice.len t0 %0\n  %7 = slice.make t12 %5 %6\n  %8 = enum.make t14 1 %7\n  %9 = enum.make t14 0\n  %10 = select t14 %4 %8 %9\n  ret %10\n}\n",
+        "fn @0 app.fld(t20) -> t1 {\nb0(%0: t20):\n  %1 = slice.ptr t21 %0\n  %2 = addr.field t5 %1 1\n  %3 = load t1 %2\n  ret %3\n}\n",
+    ];
+    let want_ep = "ElemPtr access: a slice.ptr result must point to the slice's element type and be used only by an element access of that slice, a prefetch, slice.make with the slice's slice.len and type, or a cast to an int";
+    debug.assert(mem.str_bytes(baudit.unguarded_msg(baudit.AK_ELEM_PTR)).eq(mem.str_bytes(want_ep)), "exact ElemPtr text");
+    for i in 0..bad_bodies.len() {
+        let mut ph = vec.Vec::<u8>.new();
+        bytes.push_str(&mut ph, IR_HDR);
+        bytes.push_str(&mut ph, head);
+        bytes.push_str(&mut ph, bad_bodies[i]);
+        let ld_b = load.load_no_audit(ph.as_slice());
+        debug.assert(ld_b.ok(), "bad body verifies");
+        let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld_b;
+        let cl_b = claims_of(&m);
+        let (_, bad_b) = baudit.audit_module(&m, &cl_b);
+        let want_cnt: usize = if i < 2 then 2usize else 1usize;
+        debug.assert(bad_b.inst.len() == want_cnt && bad_b.kind.as_slice()[0] == baudit.AK_ELEM_PTR, "ElemPtr misuse detected");
+        if i < 2 {
+            debug.assert(bad_b.kind.as_slice()[1] == baudit.AK_ELEM, "escaped derived ptr is unguarded Elem");
+        }
+    }
+
+    let m_raw_al = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 64",
+        "type t2 slice t1",
+        "type t3 ptr const t2",
+        "type t4 ref t1",
+        "type t5 ptr mut t1",
+        "type t6 slice t1 align 16",
+        "type t7 ptr mut t6",
+        "fn @0 app.raw_al(t3) -> t7 {",
+        "b0(%0: t3):",
+        "  %1 = slice.ptr t4 %0",
+        "  %2 = cast t5 %1",
+        "  %3 = slice.len t0 %0",
+        "  %4 = slice.make t7 %2 %3",
+        "  ret %4",
+        "}",
+    ]);
+    let _ = assert_audit_bad(&m_raw_al, 1, baudit.AK_ELEM_PTR);
+}
+
+test fn signed_non_negative_and_assert_block_limit() {
+    let m_neg = parse_ir(&[
+        "type t0 int u 32",
+        "type t1 array t0 200",
+        "type t2 ref t1",
+        "type t3 ptr const t1",
+        "type t4 ptr const t0",
+        "fn @0 app.neg(t2) -> t0 {",
+        "b0(%0: t2):",
+        "  %1 = cast t3 %0",
+        "  %2 = addr.elem t4 %1 -1",
+        "  %3 = load t0 %2",
+        "  ret %3",
+        "}",
+    ]);
+    let _ = assert_audit_bad(&m_neg, 1, baudit.AK_ELEM);
+
+    let m_i8_bad = parse_ir(&[
+        "type t0 int u 32",
+        "type t1 array t0 200",
+        "type t2 ref t1",
+        "type t3 ptr const t1",
+        "type t4 ptr const t0",
+        "type t5 int s 8",
+        "fn @0 app.i8(t2, t5) -> t0 {",
+        "b0(%0: t2, %1: t5):",
+        "  %2 = cast t3 %0",
+        "  %3 = addr.elem t4 %2 %1",
+        "  %4 = load t0 %3",
+        "  ret %4",
+        "}",
+    ]);
+    let _ = assert_audit_bad(&m_i8_bad, 1, baudit.AK_ELEM);
+
+    let m_i8_ok = parse_ir(&[
+        "type t0 int u 32",
+        "type t1 array t0 200",
+        "type t2 ref t1",
+        "type t3 ptr const t1",
+        "type t4 ptr const t0",
+        "type t5 int s 8",
+        "type t6 bool",
+        "fn @0 app.i8(t2, t5) -> t0 {",
+        "b0(%0: t2, %1: t5):",
+        "  %2 = lt t6 %1 0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  panic.bounds ()",
+        "  unreachable",
+        "b2():",
+        "  %3 = cast t3 %0",
+        "  %4 = addr.elem t4 %3 %1",
+        "  %5 = load t0 %4",
+        "  ret %5",
+        "}",
+    ]);
+    let _ = assert_audit_ok(&m_i8_ok);
+
+    for sl_start in [false, true] {
+        let m_i64 = parse_ir(&[
+            "type t0 int u 32",
+            "type t1 slice t0",
+            "type t2 ref t1",
+            "type t3 ptr const t0",
+            "type t4 int s 64",
+            "type t5 bool",
+            if sl_start then "fn @0 app.neg_s(t2, t4) -> t2 {" else "fn @0 app.neg_s(t2, t4) -> t0 {",
+            "b0(%0: t2, %1: t4):",
+            "  %2 = ge t5 %1 0",
+            "  cbr %2 b1() b2()",
+            "b1():",
+            "  panic.bounds ()",
+            "  unreachable",
+            "b2():",
+            "  %3 = slice.ptr t3 %0",
+            "  %4 = addr.elem t3 %3 %1",
+            if sl_start then "  %5 = slice.make t2 %4 0\n  ret %5" else "  %5 = load t0 %4\n  ret %5",
+            "}",
+        ]);
+        let _ = assert_audit_bad(&m_i64, 1, baudit.AK_ELEM);
+    }
+
+    let extra = "fn @2 app.f(t0, t0) {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 %1\n  call () @1 %2\n  check.bounds () %0 %1\n  ret\n}\nfn @3 app.dead() {\nb0():\n  call () @1 0\n  cbr 0 b1() b2()\nb2():\n  call () @0\n  unreachable\nb1():\n  ret\n}\n";
+    for chain_n in [13usize, 14usize] {
+        let mut m = build_assert_callee(chain_n, extra);
+        let cl = claims_of(&m);
+        let p_dead = bprove.prove_func(&m, 3, &cl);
+        if chain_n == 13 {
+            debug.assert(!p_dead.0 || p_dead.1.w.rf_inst.len() == 0, "16-block assert(0) suppresses refutation");
+        } else {
+            debug.assert(p_dead.0 && p_dead.1.w.rf_inst.len() == 1, "17-block allows refutation");
+        }
+        let _ = elide_and_verify(&mut m, true);
+        let want: usize = if chain_n == 13 then 0 else 1;
+        debug.assert(count_op(&m, 2, ops.IR_T_CHECK_DOT_BOUNDS) == want, "16-block vs 17-block assert limit");
+    }
+}
+
+test fn vector_bounds_overflow_and_while_offsets() {
+    for (lim, ok) in [(18446744073709551612u64, true), (18446744073709551613u64, false)] {
+        let mut s = vec.Vec::<u8>.new();
+        bytes.push_str(&mut s, IR_HDR);
+        bytes.push_str(&mut s, "type t0 int u size\ntype t1 int u 8\ntype t2 array t1 18446744073709551615\ntype t3 ref t2\ntype t4 vec t1 4\nfn @0 app.vmax(t3, t0) -> t4 {\nb0(%0: t3, %1: t0):\n  check.bounds () %1 ");
+        bytes.push_u64(&mut s, lim);
+        bytes.push_str(&mut s, "\n  %2 = vec.load t4 %0 %1\n  ret %2\n}\n");
+        let ld_v = load.load_no_audit(s.as_slice());
+        debug.assert(ld_v.ok(), "vmax IR must verify");
+        let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld_v;
+        if ok {
+            let acc = assert_audit_ok(&m);
+            debug.assert(acc.guard_kind.as_slice()[0] == baudit.GK_CHECK, "u64::MAX - 3 guards vec.load");
+        } else {
+            let _ = assert_audit_bad(&m, 1, baudit.AK_VECTOR);
+        }
+    }
+
+    let m_vc_bad = parse_ir(&[
+        "type t0 int u 8",
+        "type t1 array t0 18446744073709551615",
+        "type t2 ref t1",
+        "type t3 vec t0 4",
+        "fn @0 app.vc(t2) -> t3 {",
+        "b0(%0: t2):",
+        "  %1 = vec.load t3 %0 18446744073709551613",
+        "  ret %1",
+        "}",
+    ]);
+    let _ = assert_audit_bad(&m_vc_bad, 1, baudit.AK_VECTOR);
+
+    let mut m_vecs = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 slice t1",
+        "type t3 ref t2",
+        "type t4 vec t1 4",
+        "type t5 mask 32 4",
+        "type t6 bool",
+        "fn @0 app.self(t3, t4, t0, t5) -> t4 {",
+        "b0(%0: t3, %1: t4, %2: t0, %3: t5):",
+        "  %4 = vec.gather t4 %0 %1",
+        "  %5 = vec.load_masked t4 %0 %2 %3",
+        "  %6 = vec.add.wrap t4 %4 %5",
+        "  ret %6",
+        "}",
+        "fn @1 app.chunk(t3) -> t4 {",
+        "b0(%0: t3):",
+        "  %1 = slice.len t0 %0",
+        "  %2 = sub.sat t0 %1 3",
+        "  %3 = vec.splat t4 0",
+        "  br b1(0, %3)",
+        "b1(%4: t0, %5: t4):",
+        "  %6 = lt t6 %4 %2",
+        "  cbr %6 b2() b3()",
+        "b2():",
+        "  check.bounds () %4 %2",
+        "  %7 = vec.load t4 %0 %4",
+        "  %8 = vec.add.wrap t4 %5 %7",
+        "  %9 = add.wrap t0 %4 4",
+        "  br b1(%9, %8)",
+        "b3():",
+        "  ret %5",
+        "}",
+    ]);
+    let acc_v = assert_audit_ok(&m_vecs);
+    debug.assert(acc_v.guard_kind.as_slice()[0] == baudit.GK_SELF && acc_v.guard_kind.as_slice()[1] == baudit.GK_SELF, "gather & masked SelfChecked");
+    debug.assert(acc_v.guard_kind.as_slice()[2] == baudit.GK_CHECK, "chunk vec.load guarded by check");
+    let (pv, _, acc_v2) = elide_and_verify(&mut m_vecs, true);
+    debug.assert(pv.len() == 1 && count_op(&m_vecs, 1, ops.IR_T_CHECK_DOT_BOUNDS) == 0, "chunk check proved");
+    debug.assert(acc_v2.pkind.as_slice()[2] == baudit.PK_CHUNK_LOOP, "post-elide ChunkLoop");
+
+    let m_la_bad = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 slice t1 align 16",
+        "type t3 ref t2",
+        "type t4 vec t1 4",
+        "fn @0 app.la(t3, t0) -> t4 {",
+        "b0(%0: t3, %1: t0):",
+        "  %2 = vec.load_aligned t4 %0 %1",
+        "  ret %2",
+        "}",
+    ]);
+    let _ = assert_audit_bad(&m_la_bad, 1, baudit.AK_VECTOR);
+
+    let mut m_while = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 slice t1",
+        "type t3 ref t2",
+        "type t4 vec t1 4",
+        "type t5 bool",
+        "type t6 int u 8",
+        "fn @0 app.w(t3, t3, t0) -> t4 {",
+        "b0(%0: t3, %1: t3, %2: t0):",
+        "  %3 = slice.len t0 %0",
+        "  %4 = slice.len t0 %1",
+        "  %5 = eq t5 %3 %4",
+        "  cbr %5 b1() b6()",
+        "b6():",
+        "  panic.assert ()",
+        "  unreachable",
+        "b1():",
+        "  %6 = vec.splat t4 0",
+        "  %12 = sub.sat t0 %4 3",
+        "  br b2(0, %6)",
+        "b2(%7: t0, %8: t4):",
+        "  %9 = add t0 %7 8",
+        "  %10 = le t5 %9 %3",
+        "  cbr %10 b3() b4()",
+        "b3():",
+        "  %11 = add t0 %7 4",
+        "  check.bounds () %11 %12",
+        "  %13 = vec.load t4 %1 %11",
+        "  %14 = vec.add.wrap t4 %8 %13",
+        "  br b2(%11, %14)",
+        "b4():",
+        "  %15 = ge t5 %3 256",
+        "  cbr %15 b5() b7()",
+        "b5():",
+        "  %16 = cast.wrap t6 %2",
+        "  %17 = cast t0 %16",
+        "  check.bounds () %17 %3",
+        "  %18 = add.wrap t0 %2 4",
+        "  %19 = le t5 %18 %3",
+        "  cbr %19 b8() b7()",
+        "b8():",
+        "  check.bounds () %2 %12",
+        "  ret %8",
+        "b7():",
+        "  ret %8",
+        "}",
+    ]);
+    let (pw, _, _) = elide_and_verify(&mut m_while, true);
+    debug.assert(count_op(&m_while, 0, ops.IR_T_CHECK_DOT_BOUNDS) == 1, "wrapping look-alike kept");
+    debug.assert(pw.as_slice()[0].pkind.as_slice()[0] == bprove.PK_LEN_EQ && pw.as_slice()[0].pkind.as_slice()[1] == bprove.PK_OFFSET, "LenEq + u8 range");
+}
+
+test fn contracts_cycles_calls_and_wide_offsets() {
+    let mut m_con = parse_ir(&[
+        "type t0 int u 32\ntype t1 bool\ntype t2 int s 32",
+        "fn @0 runtime.panic.requires_failed() known {\nb0():\n  panic.contract ()\n  unreachable\n}",
+        "fn @1 app.f(t0) -> t0 {\nb0(%0: t0):\n  cbr 1 b1() b2()\nb2():\n  call () @0\n  unreachable\nb1():\n  %1 = lt t1 %0 10\n  cbr %1 b3() b4()\nb4():\n  call () @0\n  unreachable\nb3():\n  %2 = lt t1 %0 20\n  cbr %2 b5() b6()\nb6():\n  call () @0\n  unreachable\nb5():\n  %3 = gt t1 %0 30\n  cbr %3 b7() b8()\nb8():\n  call () @0\n  unreachable\nb7():\n  %4 = gt t1 %0 1000\n  cbr %4 b9() b10()\nb10():\n  call () @0\n  unreachable\nb9():\n  ret %0\n}",
+        "fn @2 app.bad() {\nb0():\n  cbr 0 b1() b2()\nb2():\n  call () @0\n  unreachable\nb1():\n  ret\n}",
+        "fn @3 app.eq_s(t0, t2) -> t0 {\nb0(%0: t0, %1: t2):\n  %2 = eq t1 %0 5\n  cbr %2 b1() b2()\nb2():\n  call () @0\n  unreachable\nb1():\n  %3 = ne t1 %0 3\n  cbr %3 b3() b4()\nb4():\n  call () @0\n  unreachable\nb3():\n  %4 = le t1 %0 5\n  cbr %4 b5() b6()\nb6():\n  call () @0\n  unreachable\nb5():\n  %5 = lt t1 %1 -5\n  cbr %5 b7() b8()\nb8():\n  call () @0\n  unreachable\nb7():\n  %6 = gt t1 %1 -3\n  cbr %6 b9() b10()\nb10():\n  call () @0\n  unreachable\nb9():\n  ret %0\n}",
+        "fn @4 app.cyc991(t0) -> t0 {\nb0(%0: t0):\n  %1 = lt t1 %0 10\n  cbr %1 b1() b2()\nb2():\n  call () @0\n  unreachable\nb1():\n  %2 = ge t1 %0 10\n  cbr %2 b3() b4()\nb3():\n  %3 = gt t1 %0 1000\n  cbr %3 b5() b6()\nb6():\n  call () @0\n  unreachable\nb5():\n  ret %0\nb4():\n  ret %0\n}",
+    ]);
+    let cl_con = claims_of(&m_con);
+    let p_con = bprove.prove_module(&m_con, &cl_con);
+    debug.assert(p_con.len() == 4, "4 contract fns produce proved/refuted");
+    let p1 = &p_con.as_slice()[0];
+    debug.assert(p1.w.func == 1 && p1.w.rm_inst.len() == 3 && p1.w.rf_inst.len() == 1, "3 proved, 1 refuted");
+    let mut found_mul_45 = false;
+    for ei in 0..p1.w.e_mul.len() {
+        if p1.w.e_mul.as_slice()[ei] == 45 { found_mul_45 = true; }
+    }
+    debug.assert(found_mul_45, "cycle contradiction multiplier == 45");
+    let p2 = &p_con.as_slice()[1];
+    debug.assert(p2.w.func == 2 && p2.w.rf_inst.len() == 1 && p2.w.rf_en.as_slice()[0] == 0, "requires(false) refuted with 0 refutation edges");
+    let p3 = &p_con.as_slice()[2];
+    debug.assert(p3.w.rm_inst.len() == 1 && p3.w.rf_inst.len() == 1, "eq<=5 proved, ne ignored, s32 gt -3 refuted");
+    let p4 = &p_con.as_slice()[3];
+    let mut found_mul_991 = false;
+    for ei in 0..p4.w.e_mul.len() {
+        if p4.w.e_mul.as_slice()[ei] == 991 { found_mul_991 = true; }
+    }
+    debug.assert(found_mul_991, "cycle contradiction multiplier == 991");
+    let _ = elide_and_verify(&mut m_con, true);
+
+    let mut m_calls = parse_ir(&[
+        "type t0 int u 32\ntype t1 bool",
+        "fn @0 runtime.panic.requires_failed() known {\nb0():\n  panic.contract ()\n  unreachable\n}",
+        "fn @1 runtime.panic.ensures_failed(t0) known {\nb0(%0: t0):\n  panic.contract ()\n  unreachable\n}",
+        "fn @2 app.pos(t0) -> t0 {\nb0(%0: t0):\n  %1 = gt t1 %0 0\n  cbr %1 b1() b2()\nb2():\n  call () @0\n  unreachable\nb1():\n  %2 = le t1 %0 10\n  cbr %2 b3() b4()\nb4():\n  call () @0\n  unreachable\nb3():\n  %3 = add t0 %0 1\n  %4 = le t1 %3 11\n  cbr %4 b5() b6()\nb6():\n  call () @1 0\n  unreachable\nb5():\n  ret %3\n}",
+        "fn @3 app.caller(t0) -> t0 {\nb0(%0: t0):\n  %1 = call t0 @2 5\n  check.bounds () %1 12\n  %2 = call t0 @2 %0\n  ret %2\n}",
+        "fn @4 app.bad_call() -> t0 {\nb0():\n  %0 = call t0 @2 0\n  ret %0\n}",
+        "fn @5 app.div(t0) {\nb0(%0: t0):\n  %1 = gt t1 %0 0\n  cbr %1 b1() b2()\nb2():\n  call () @0\n  unreachable\nb1():\n  unreachable\n}",
+        "fn @6 app.call_div() {\nb0():\n  call () @5 0\n  ret\n}",
+    ]);
+    let cl_calls = claims_of(&m_calls);
+    let (_, pr_bad_call) = bprove.prove_func(&m_calls, 4, &cl_calls);
+    debug.assert(pr_bad_call.w.cr_inst.len() == 1 && pr_bad_call.w.cp_inst.len() == 0, "call with 0 refuted");
+    let (_, pr_div) = bprove.prove_func(&m_calls, 6, &cl_calls);
+    debug.assert(pr_div.w.cr_inst.len() == 0, "diverging callee skips call refutation");
+    let (_, rem_c, _) = elide_and_verify(&mut m_calls, false);
+    debug.assert(rem_c.unchecked_from.len() == 1, "call proved -> @2.u clone");
+    debug.assert(count_op(&m_calls, 4, ops.IR_T_CHECK_DOT_BOUNDS) == 0, "ensures elides caller bounds check");
+    debug.assert(m_calls.fn_claim_n.len() == m_calls.fns(), "claims preserved post-removal");
+
+    let mut m_wide = parse_ir(&[
+        "type t0 int u size",
+        "type t1 bool",
+        "type t2 slice t0",
+        "type t3 ref t2",
+        "type t4 ref t0",
+        "fn @0 app.wide(t3, t0) -> t0 {",
+        "b0(%0: t3, %1: t0):",
+        "  %2 = slice.len t0 %0",
+        "  %3 = add t0 %1 18446744073709551615",
+        "  %4 = add t0 %3 1",
+        "  %5 = lt t1 %4 %2",
+        "  cbr %5 b1() b2()",
+        "b2():",
+        "  panic.bounds ()",
+        "  unreachable",
+        "b1():",
+        "  %6 = add t0 %1 18446744073709551615",
+        "  %7 = add t0 %6 1",
+        "  check.bounds () %7 %2",
+        "  %8 = addr.elem t4 %0 %7",
+        "  %9 = load t0 %8",
+        "  ret %9",
+        "}",
+    ]);
+    canon.canon(&mut m_wide);
+    let cl_w = claims_of(&m_wide);
+    let pw_res = bprove.prove_func(&m_wide, 0, &cl_w);
+    debug.assert(pw_res.0 && pw_res.1.pkind.as_slice()[0] == bprove.PK_OFFSET, "wide 2^64 proof");
+    debug.assert(pw_res.1.phas_base.as_slice()[0] && pw_res.1.pbase.as_slice()[0] == 1 && pw_res.1.pa.as_slice()[0] == 1 && pw_res.1.pb.as_slice()[0] == 0, "full i128 (hi=1, lo=0) in Proved");
+    let (_, _, acc_w) = elide_and_verify(&mut m_wide, true);
+    debug.assert(acc_w.pkind.as_slice()[0] == baudit.PK_OFFSET && acc_w.pa.as_slice()[0] == 1 && acc_w.pb.as_slice()[0] == 0, "full i128 (hi=1, lo=0) in Accesses");
+}
