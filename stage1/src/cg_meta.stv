@@ -122,7 +122,7 @@ fn classify_expr(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, 
             }
             return (cg_meta_st.VK_TOP, NONE);
         }
-        if ix.tk(a) == terminals.T_IDENT && ix.tree.tok_end.as_slice()[c] == a + 1 {
+        if (ix.tk(a) == terminals.T_IDENT || ix.tk(a) == terminals.T_KW_SELF) && ix.tree.tok_end.as_slice()[c] == a + 1 {
             let b = find_local_bind(ix, it, base, c);
             if b == NONE { return (cg_meta_st.VK_TOP, NONE); }
             for ci in 0..s.consts_b.len() {
@@ -429,7 +429,7 @@ fn seed_consts(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, lo
             if ks.len() >= 2 { re = (base + ks[ks.len() - 1] as usize) as% u32; }
         } else if k == node_kinds.KIND_EXPR_STMT && ks.len() >= 3 && ix.tk(ix.tree.tok.as_slice()[base + ks[1] as usize]) == terminals.T_EQ && cg_meta_st.fnish_ty(s, ix, tab, nty[base + ks[2] as usize]) {
             let c = unwrap_core(ix, base, base + ks[0] as usize);
-            if ix.tree.kind.as_slice()[c] == node_kinds.KIND_PRIMARY && ix.tk(ix.tree.tok.as_slice()[c]) == terminals.T_IDENT && ix.tree.tok_end.as_slice()[c] == ix.tree.tok.as_slice()[c] + 1 {
+            if ix.tree.kind.as_slice()[c] == node_kinds.KIND_PRIMARY && (ix.tk(ix.tree.tok.as_slice()[c]) == terminals.T_IDENT || ix.tk(ix.tree.tok.as_slice()[c]) == terminals.T_KW_SELF) && ix.tree.tok_end.as_slice()[c] == ix.tree.tok.as_slice()[c] + 1 {
                 lb = find_local_bind(ix, it, base, c);
                 re = (base + ks[2] as usize) as% u32;
             }
@@ -935,9 +935,9 @@ fn expand_fn(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, loc: 
     finish_fn_body(s, ix, md, tab, tq, bk, loc, d, n, it, base, lo, top, cl_lo.as_slice(), cl_hi.as_slice(), cl_node.as_slice(), cl_up.as_slice(), d_own.as_slice(), d_lo.as_slice(), d_hi.as_slice(), pos.as_slice(), ft_s.as_slice(), fr_s.as_slice(), fc_s.as_slice(), s_sorted.as_slice());
 }
 
-fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &mut bkinds.BKinds, bk_ro: &bkinds.BKinds, tab: &mut types.Table, tq: &mut tc_traits.Tq, lang_drop: u32, drop_name: u32) -> cg_meta_st.RankGraph {
+fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &mut bkinds.BKinds, bk_ro: &bkinds.BKinds, tab: &mut types.Table, tq: &mut tc_traits.Tq, lang_drop: u32, drop_name: u32, x86: bool) -> cg_meta_st.RankGraph {
     let ix = inst.In.make(sg, ds, md, fl, tree, t, &tc.fx, bk_ro, nm, cut, lang_drop, drop_name);
-    let mut s = cg_meta_st.new_state(ds, fl, md, nm, &tc.fx, tab.len());
+    let mut s = cg_meta_st.new_state(ds, fl, md, nm, &tc.fx, tab.len(), x86);
     for d in 0..ds.decls() {
         let dk = ds.kind.as_slice()[d];
         if (dk != decls.DK_FN && dk != decls.DK_METHOD) || !s.body_ok.as_slice()[d] { continue; }
@@ -961,12 +961,12 @@ fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.
 
 // Builds the rank-oriented whole-program call graph, extending `sg.cx.tab`, `tc.tq`, and `bk`
 // with concrete instantiated types.
-pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds) -> cg_meta_st.RankGraph {
+pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> cg_meta_st.RankGraph {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     let mut tq = mem.replace(&mut tc.tq, tc_traits.new(sg, ds, fl, md, nm));
     let bk_ro = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
     let (lang_drop, drop_name) = inst.drop_words(ds, tc);
-    let rg = build_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, &bk_ro, &mut tab, &mut tq, lang_drop, drop_name);
+    let rg = build_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, &bk_ro, &mut tab, &mut tq, lang_drop, drop_name, x86);
     mem.swap(&mut sg.cx.tab, &mut tab);
     mem.swap(&mut tc.tq, &mut tq);
     return rg;
