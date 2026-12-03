@@ -1,0 +1,614 @@
+// Unit tests for IR stack section emitter (`lw_stack`).
+import bkinds;
+import callgraph;
+import captures;
+import cg_ext;
+import dump;
+import generated.terminals;
+import inst;
+import kinds;
+import lw;
+import lw_known;
+import lw_stack;
+import lw_sub;
+import manifest_check;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import tc_rows;
+import tc_traits;
+import test_cg_scc;
+import test_kit;
+import typeck;
+import be.stack;
+import ir.bfindings;
+import ir.canon;
+import ir.load;
+import ir.model;
+import ir.print;
+import ir.witness;
+import prims.col;
+import prims.ragged;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = callgraph.NONE;
+
+const CORE_STD: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+
+struct StackEnv {
+    o: test_kit.Out,
+    cg: callgraph.Graph,
+    ce: cg_ext.CgExt,
+    kn: lw_known.Known,
+    m: model.Module,
+}
+
+fn build_with_std(main_src: &str, extra_std: &str, has_run: bool, run_stack: u64) -> StackEnv {
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "std", sp);
+    k.file(mp, "main", main_src);
+    k.file(sp, "core", CORE_STD);
+    if extra_std.len() > 0 { k.file(sp, "extra", extra_std); }
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cg = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let ce = cg_ext.build_ext(&cg, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    let mut m = model.Module.new();
+    let ok = lw.lower(&mut lo, &mut m, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &mr, &kn, true, 0, base);
+    lo.adopt(&mut sg.cx.tab);
+    debug.assert(ok, "full lowering succeeds");
+    canon.canon(&mut m);
+    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &kn, has_run, run_stack);
+    return StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m };
+}
+
+fn find_fn_node(e: &StackEnv, name: &str) -> u32 {
+    let sym = e.o.sym(name);
+    for u in 0..e.cg.nodes() {
+        if e.cg.kind.as_slice()[u] != callgraph.NK_FN { continue; }
+        let d = e.cg.decl.as_slice()[u] as usize;
+        if e.o.ds.name.as_slice()[d] == sym { return u as% u32; }
+    }
+    return NONE;
+}
+
+fn find_ir_fn(m: &model.Module, path: &str) -> u32 {
+    let want = mem.str_bytes(path);
+    for f in 0..m.fns() {
+        if m.fn_path.row(f).eq(want) { return f as% u32; }
+    }
+    return NONE;
+}
+
+fn find_ir_fn_suffix(m: &model.Module, suffix: &str) -> u32 {
+    let want = mem.str_bytes(suffix);
+    for f in 0..m.fns() {
+        let p = m.fn_path.row(f);
+        if p.len() >= want.len() && p[p.len() - want.len()..p.len()].eq(want) {
+            return f as% u32;
+        }
+    }
+    return NONE;
+}
+
+fn find_edge(m: &model.Module, src: u32, to: u32) -> (bool, u8) {
+    for i in 0..m.edge_from.len() {
+        if m.edge_from.as_slice()[i] == src && m.edge_to.as_slice()[i] == to {
+            return (true, m.edge_kind.as_slice()[i]);
+        }
+    }
+    return (false, 0u8);
+}
+
+fn has_line(text_bytes: &[u8], needle: &str) -> bool {
+    let want = mem.str_bytes(needle);
+    let mut lo: usize = 0;
+    for i in 0..text_bytes.len() {
+        if text_bytes[i] != 10 { continue; }
+        if text_bytes[lo..i].eq(want) { return true; }
+        lo = i + 1;
+    }
+    if lo < text_bytes.len() && text_bytes[lo..text_bytes.len()].eq(want) { return true; }
+    return false;
+}
+
+test fn edges_member_drop_indirect_dead_arms_and_rec_roundtrip() {
+    let lines = [
+        "struct Res { x: u32 }",
+        "impl Drop for Res {",
+        "    fn drop(&mut self) {}",
+        "}",
+        "fn target_a(x: u32) -> u32 { return x +% 1; }",
+        "fn target_b(x: u32) -> u32 { return x +% 2; }",
+        "fn dead_callee() -> u32 { return 99; }",
+        "fn dead_gen_callee() -> u32 { return 77; }",
+        "fn pick_fn(c: bool) -> (fn(u32) -> u32) {",
+        "    if c { return target_a; }",
+        "    return target_b;",
+        "}",
+        "fn run_indirect(c: bool) -> u32 {",
+        "    let f = pick_fn(c);",
+        "    return f(1);",
+        "}",
+        "fn gen_branch<T>(v: T) -> u32 {",
+        "    let _ = v;",
+        "    if needs_drop::<T>() { return 1; } else { return dead_gen_callee(); }",
+        "}",
+        "rec fn count_down(n: u32) -> u32 {",
+        "    if n == 0 { return 0; }",
+        "    return count_down(n -% 1);",
+        "}",
+        "fn main() {",
+        "    let r = Res.{ x: 5 };",
+        "    let a = run_indirect(true);",
+        "    let b = count_down(a);",
+        "    let c = gen_branch::<Res>(r);",
+        "    let _ = b +% c;",
+        "    if false {",
+        "        let _ = dead_callee();",
+        "    }",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let env = build_with_std(src.as_str(), "", false, 0);
+
+    debug.assert(env.m.has_stack && !env.m.has_runstack && !env.m.truncated, "stack flags match non-truncated build without runstack");
+
+    let n_main = find_fn_node(&env, "main");
+    let n_ind = find_fn_node(&env, "run_indirect");
+    let n_pick = find_fn_node(&env, "pick_fn");
+    let n_ta = find_fn_node(&env, "target_a");
+    let n_tb = find_fn_node(&env, "target_b");
+    let n_dead = find_fn_node(&env, "dead_callee");
+    let n_dgen = find_fn_node(&env, "dead_gen_callee");
+    let n_rec = find_fn_node(&env, "count_down");
+    let n_drop = find_fn_node(&env, "drop");
+    debug.assert(n_main != NONE && n_ind != NONE && n_pick != NONE && n_ta != NONE && n_tb != NONE && n_dead != NONE && n_dgen != NONE && n_rec != NONE && n_drop != NONE, "all fn nodes found");
+
+    // `rec fn` sets `node_rec`, others stay false.
+    debug.assert(env.m.node_rec.as_slice()[n_rec as usize], "rec fn node marked rec");
+    debug.assert(!env.m.node_rec.as_slice()[n_main as usize] && !env.m.node_rec.as_slice()[n_ta as usize], "non-rec fns not marked rec");
+
+    // Direct calls (`main -> run_indirect`, `run_indirect -> pick_fn`) and self-recursion (`count_down -> count_down`) are EDGE_CALL.
+    let (has_mi, k_mi) = find_edge(&env.m, n_main, n_ind);
+    let (has_ip, k_ip) = find_edge(&env.m, n_ind, n_pick);
+    let (has_rr, k_rr) = find_edge(&env.m, n_rec, n_rec);
+    debug.assert(has_mi && k_mi == model.EDGE_CALL, "direct call main -> run_indirect mapped to EDGE_CALL");
+    debug.assert(has_ip && k_ip == model.EDGE_CALL, "direct call run_indirect -> pick_fn mapped to EDGE_CALL");
+    debug.assert(has_rr && k_rr == model.EDGE_CALL, "recursive call mapped to EDGE_CALL");
+
+    // Indirect call through fn-type table (`run_indirect -> table` is EDGE_INDIRECT; `table -> target_a/b` is EK_MEMBER -> EDGE_CALL).
+    let mut n_tbl = NONE;
+    for u in 0..env.cg.nodes() {
+        if env.cg.kind.as_slice()[u] == callgraph.NK_TABLE { n_tbl = u as% u32; }
+    }
+    debug.assert(n_tbl != NONE && !env.m.node_rec.as_slice()[n_tbl as usize], "table node present and non-rec");
+    let (has_ind, k_ind) = find_edge(&env.m, n_ind, n_tbl);
+    let (has_ma, k_ma) = find_edge(&env.m, n_tbl, n_ta);
+    let (has_mb, k_mb) = find_edge(&env.m, n_tbl, n_tb);
+    debug.assert(has_ind && k_ind == model.EDGE_INDIRECT, "indirect table call mapped to EDGE_INDIRECT");
+    debug.assert(has_ma && k_ma == model.EDGE_CALL, "EK_MEMBER table -> target_a mapped to EDGE_CALL");
+    debug.assert(has_mb && k_mb == model.EDGE_CALL, "EK_MEMBER table -> target_b mapped to EDGE_CALL");
+
+    // Drop glue (`EK_DROP`): `owner -> glue(Res)` and `glue(Res) -> Res.drop` map to EDGE_CALL.
+    let mut n_glue = NONE;
+    for u in 0..env.cg.nodes() {
+        if env.cg.kind.as_slice()[u] == callgraph.NK_GLUE { n_glue = u as% u32; }
+    }
+    debug.assert(n_glue != NONE && !env.m.node_rec.as_slice()[n_glue as usize], "drop glue node present and non-rec");
+    let (has_gd, k_gd) = find_edge(&env.m, n_glue, n_drop);
+    debug.assert(has_gd && k_gd == model.EDGE_CALL, "EK_DROP glue -> Drop.drop mapped to EDGE_CALL");
+    let mut saw_to_glue = false;
+    for i in 0..env.m.edge_from.len() {
+        if env.m.edge_to.as_slice()[i] == n_glue {
+            saw_to_glue = true;
+            debug.assert(env.m.edge_kind.as_slice()[i] == model.EDGE_CALL, "EK_DROP owner -> glue mapped to EDGE_CALL");
+        }
+    }
+    debug.assert(saw_to_glue, "at least one owner -> glue drop edge kept");
+
+    // Dead constant-`if` arm calls are excluded in both non-generic (`main`) and generic (`gen_branch<Res>`).
+    let (has_dead, _) = find_edge(&env.m, n_main, n_dead);
+    debug.assert(!has_dead, "dead if false arm call excluded from edges");
+    for i in 0..env.m.edge_to.len() {
+        debug.assert(env.m.edge_to.as_slice()[i] != n_dgen, "dead generic if needs_drop arm call excluded");
+    }
+
+    // Strict ascending `(from, to)` edge invariant.
+    for i in 1..env.m.edge_from.len() {
+        let pf = env.m.edge_from.as_slice()[i - 1];
+        let pt = env.m.edge_to.as_slice()[i - 1];
+        let cf = env.m.edge_from.as_slice()[i];
+        let ct = env.m.edge_to.as_slice()[i];
+        debug.assert(pf < cf || (pf == cf && pt < ct), "edges strictly ascending by (from, to)");
+    }
+
+    // `ir.print` + `ir.load` (`read` + `verify`) round-trip preserves the stack section.
+    let ir_bytes = print.print(&env.m);
+    let ld = load.load(ir_bytes.as_slice());
+    debug.assert(ld.ok(), "printed module with stack section passes ir.load (read + verify)");
+    debug.assert(ld.m.has_stack && !ld.m.has_runstack && !ld.m.truncated, "round-trip preserves stack header flags");
+    debug.assert(ld.m.node_rec.as_slice().eq(env.m.node_rec.as_slice()), "round-trip preserves node_rec");
+    debug.assert(ld.m.edge_from.as_slice().eq(env.m.edge_from.as_slice()), "round-trip preserves edge_from");
+    debug.assert(ld.m.edge_to.as_slice().eq(env.m.edge_to.as_slice()), "round-trip preserves edge_to");
+    debug.assert(ld.m.edge_kind.as_slice().eq(env.m.edge_kind.as_slice()), "round-trip preserves edge_kind");
+
+    // `be.stack.graph` and `be.stack.compute` run cleanly on the emitted module.
+    let bg = stack.graph(&ld.m);
+    let nf = ld.m.fns();
+    let frame = col.filled(nf, 32u32);
+    let traps = col.filled(nf, false);
+    let rep = stack.compute(&bg, &ld.m, frame.as_slice(), traps.as_slice(), ld.m.main);
+    debug.assert(rep.main.why == stack.W_REC, "be.stack detects recursion from node_rec and edges");
+    debug.assert(rep.main_has_acyclic && rep.main_acyclic > 0, "be.stack computes acyclic bound");
+}
+
+test fn spawn_edge_runstack_altstack_and_unchecked_clones() {
+    let std_lines = [
+        "pub fn entry(p: usize) -> usize { return p; }",
+    ];
+    let main_lines = [
+        "fn worker() {}",
+        "fn main() {",
+        "    let cl = fn() { worker(); };",
+        "    cl();",
+        "}",
+    ];
+    let main_src = test_cg_scc.join_lines(&main_lines);
+    let mut env = build_with_std(main_src.as_str(), test_cg_scc.join_lines(&std_lines).as_str(), true, 65536u64);
+
+    let mut issues = manifest_check.Issues.new();
+    let _ = manifest_check.read(mem.str_bytes("name = \"app\"\n[run]\nstack = \"64KiB\"\n"), 0, &mut issues);
+    debug.assert(issues.len() == 0 && env.m.has_runstack && env.m.runstack == 65536u64, "runstack matches [run] stack size");
+    let printed = print.print(&env.m);
+    debug.assert(has_line(printed.as_slice(), "runstack 65536"), "printed IR contains runstack 65536");
+
+    // Synthesize an `EK_SPAWN` edge + `runtime.panic.abort` altstack fn + `@0.u` unchecked entry clone.
+    let mut g = callgraph.Graph.{
+        decl: vec.Vec::<u32>.new(),
+        tok: vec.Vec::<u32>.new(),
+        kind: vec.Vec::<u8>.new(),
+        up: vec.Vec::<u32>.new(),
+        gty: vec.Vec::<u32>.new(),
+        open: col.filled(3, false),
+        narrow: col.filled(3, false),
+        root: col.filled(3, false),
+        entry: col.filled(3, false),
+        exit: col.filled(3, false),
+        lo: vec.Vec::<u32>.new(),
+        to: vec.Vec::<u32>.new(),
+        site: vec.Vec::<u32>.new(),
+        of_decl: vec.Vec::<u32>.new(),
+        keys: inst.Keys.new(0),
+        ord: col.filled(3, false),
+        lib: col.filled(3, false),
+        whole: false,
+        why: callgraph.W_DEEP,
+    };
+    for i in 0..3usize {
+        g.decl.push(NONE);
+        g.tok.push(0u32);
+        g.kind.push(if i == 1 then callgraph.NK_CLOSURE else callgraph.NK_FN);
+        g.up.push(if i == 1 then 0u32 else NONE);
+        g.gty.push(NONE);
+    }
+    g.lo.push(0);
+    g.lo.push(2);
+    g.lo.push(2);
+    g.lo.push(2);
+    g.to.push(1);
+    g.to.push(2);
+    g.site.push(0);
+    g.site.push(1);
+
+    let mut raw = cg_ext.RawEdges.new();
+    raw.push(0, 2, cg_ext.EK_DISPATCH, 42, 0, true);
+    let tk_spawn = [terminals.T_KW_SPAWN];
+    let mut ce = cg_ext.empty_for(&g);
+    cg_ext.finish_edges(&g, &raw, &tk_spawn, &mut ce);
+
+    let mut m = model.Module.new();
+    m.target = 0;
+    m.mode = model.MODE_DEBUG;
+    m.level = model.LEVEL_CHECKED;
+    let unit_t = m.types.unit();
+    let kt_abort = env.kn.kt.find(mem.str_bytes("runtime.panic.abort"));
+    debug.assert(kt_abort != NONE && env.kn.kt.report.as_slice()[kt_abort as usize], "runtime.panic.abort is a report fn");
+
+    for fi in 0..3usize {
+        m.fn_inst.push(if fi == 2 then 0u32 else fi as% u32);
+        if fi == 2 { m.fn_inst.push(model.UNCHECKED_ENTRY); }
+        m.fn_inst.end_row();
+        m.fn_path.push_row(mem.str_bytes(if fi == 1 then "runtime.panic.abort" else "main.main"));
+        m.fn_targ.end_row();
+        m.fn_params.end_row();
+        m.fn_ret.push(model.NONE);
+        m.fn_feat.push(0u64);
+        m.fn_sym.end_row();
+        m.fn_flags.push(if fi == 1 then model.F_KNOWN else 0u8);
+        m.fn_known.push(if fi == 1 then kt_abort else NONE);
+        m.fn_site.push(NONE);
+        m.fn_blk_lo.push(0);
+        m.fn_blk_n.push(0);
+        m.fn_val_lo.push(0);
+        m.fn_val_n.push(0);
+        m.fn_const_lo.push(0);
+        m.fn_const_n.push(0);
+        m.fn_claim_lo.push(0);
+        m.fn_claim_n.push(0);
+    }
+
+    let mut base_nodes = ragged.Ragged::<u32>.new();
+    let r0 = [99u32, 0u32, 0u32];
+    let r1 = [2u32];
+    base_nodes.push_row(&r0);
+    base_nodes.push_row(&r1);
+
+    let ext = lw_stack.extend_unchecked(&m, &base_nodes);
+    debug.assert(ext.rows() == 3 && ext.row(2).len() == 3, "extend_unchecked copies base row to @0.u clone");
+
+    lw_stack.attach_stack(&mut m, &g, &ce, &env.o.ds, &env.kn, &base_nodes, true, 0u64);
+
+    debug.assert(m.has_stack && m.has_runstack && m.runstack == 0u64, "runstack 0 preserved as has_runstack = true");
+    debug.assert(m.truncated, "W_DEEP maps to m.truncated = true");
+    let (has_sp, k_sp) = find_edge(&m, 0, 1);
+    let (has_dp, k_dp) = find_edge(&m, 0, 2);
+    debug.assert(has_sp && k_sp == model.EDGE_SPAWN, "EK_SPAWN mapped to EDGE_SPAWN");
+    debug.assert(has_dp && k_dp == model.EDGE_CALL, "EK_DISPATCH mapped to EDGE_CALL");
+    debug.assert(m.fn_nodes.rows() == 3, "fn_nodes covers all 3 fns");
+    debug.assert(m.fn_nodes.row(0).len() == 1 && m.fn_nodes.row(0)[0] == 0u32, "fn_nodes filters >= nn and deduplicates");
+    debug.assert(m.fn_nodes.row(2).len() == 1 && m.fn_nodes.row(2)[0] == 0u32, "unchecked clone inherits normalized fn_nodes");
+    debug.assert((m.fn_flags.as_slice()[1] & model.F_ALTSTACK) != 0, "attach_stack sets F_ALTSTACK on report known fn");
+    debug.assert((m.fn_flags.as_slice()[0] & model.F_ALTSTACK) == 0, "non-report fn has no F_ALTSTACK");
+
+    let out_ir = print.print(&m);
+    debug.assert(has_line(out_ir.as_slice(), "truncated"), "printed IR has truncated line");
+    debug.assert(has_line(out_ir.as_slice(), "runstack 0"), "printed IR has runstack 0 line");
+    debug.assert(has_line(out_ir.as_slice(), "edge 0 1 spawn"), "printed IR has spawn edge line");
+    debug.assert(has_line(out_ir.as_slice(), "nodes @0.u 0"), "printed IR has @0.u nodes line");
+    debug.assert(has_line(out_ir.as_slice(), "fn @1 runtime.panic.abort() known altstack"), "printed IR has altstack flag");
+    let _ = unit_t;
+}
+
+test fn dispatch_nested_closure_dead_arms_and_be_stack_bounds() {
+    let lines = [
+        "fn fast_arm() -> u32 needs(avx2) { return 10; }",
+        "fn base_arm() -> u32 { return 20; }",
+        "dispatch fn pick_impl() -> u32 {",
+        "    avx2 => fast_arm,",
+        "    _ => base_arm,",
+        "}",
+        "fn leaf() -> u32 { return 7; }",
+        "fn mid() -> u32 { return leaf() +% pick_impl(); }",
+        "fn dead_outer_fn() -> u32 { return 55; }",
+        "fn main() {",
+        "    let _ = mid();",
+        "    if false {",
+        "        let cl = fn() -> u32 { return leaf(); };",
+        "        let _ = dead_outer_fn() +% cl();",
+        "    }",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let env = build_with_std(src.as_str(), "", true, 16384u64);
+
+    let f_main = find_ir_fn(&env.m, "main.main");
+    let f_mid = find_ir_fn(&env.m, "main.mid");
+    let f_leaf = find_ir_fn(&env.m, "main.leaf");
+    let f_base = find_ir_fn(&env.m, "main.base_arm");
+    let f_fast = find_ir_fn(&env.m, "main.fast_arm");
+    debug.assert(f_main != NONE && f_mid != NONE && f_leaf != NONE && f_base != NONE && f_fast != NONE, "all IR fns found");
+
+    let n_main = find_fn_node(&env, "main");
+    let n_mid = find_fn_node(&env, "mid");
+    let n_leaf = find_fn_node(&env, "leaf");
+    let n_base = find_fn_node(&env, "base_arm");
+    let n_fast = find_fn_node(&env, "fast_arm");
+    let n_dead_outer = find_fn_node(&env, "dead_outer_fn");
+    debug.assert(env.m.fn_nodes.row(f_main as usize).len() == 1 && env.m.fn_nodes.row(f_main as usize)[0] == n_main, "fn_nodes maps main");
+    debug.assert(env.m.fn_nodes.row(f_mid as usize).len() == 1 && env.m.fn_nodes.row(f_mid as usize)[0] == n_mid, "fn_nodes maps mid");
+    debug.assert(env.m.fn_nodes.row(f_leaf as usize).len() == 1 && env.m.fn_nodes.row(f_leaf as usize)[0] == n_leaf, "fn_nodes maps leaf");
+
+    // `main -> mid` and `mid -> leaf` map to `EDGE_CALL`; lowered `dispatch` plan covers `fast_arm` and `base_arm` in `be.stack`.
+    let (has_mm, k_mm) = find_edge(&env.m, n_main, n_mid);
+    let (has_ml, k_ml) = find_edge(&env.m, n_mid, n_leaf);
+    debug.assert(has_mm && k_mm == model.EDGE_CALL, "main -> mid mapped to EDGE_CALL");
+    debug.assert(has_ml && k_ml == model.EDGE_CALL, "mid -> leaf mapped to EDGE_CALL");
+    let _ = n_base;
+    let _ = n_fast;
+
+    // Dead outer arm excludes `main -> dead_outer_fn` and `main -> cl`, while `cl -> leaf` remains.
+    let (has_do, _) = find_edge(&env.m, n_main, n_dead_outer);
+    debug.assert(!has_do, "dead outer arm call excluded");
+    let mut n_cl = NONE;
+    for u in 0..env.cg.nodes() {
+        if env.cg.kind.as_slice()[u] == callgraph.NK_CLOSURE && env.cg.up.as_slice()[u] == n_main {
+            n_cl = u as% u32;
+        }
+    }
+    debug.assert(n_cl != NONE, "closure node inside dead arm exists in callgraph");
+    let (has_mc, _) = find_edge(&env.m, n_main, n_cl);
+    let (has_cl, k_cl) = find_edge(&env.m, n_cl, n_leaf);
+    debug.assert(!has_mc, "dead outer arm call to closure excluded");
+    debug.assert(has_cl && k_cl == model.EDGE_CALL, "closure's own live call retained");
+
+    // `lw_sub.permute_fn_nodes` composes cleanly with `lw_stack.attach_stack`.
+    let mut perm = vec.Vec::<u32>.with_capacity(env.m.fns());
+    for f in 0..env.m.fns() {
+        perm.push((env.m.fns() - 1 - f) as% u32);
+    }
+    let reordered = lw_sub.permute_fn_nodes(&env.m.fn_nodes, perm.as_slice(), env.m.fns() + 1);
+    debug.assert(reordered.rows() == env.m.fns() + 1 && reordered.row(env.m.fns()).len() == 0, "permuted fn_nodes preserves row count and pads new slot");
+    debug.assert(reordered.row(perm.as_slice()[f_main as usize] as usize)[0] == n_main, "permuted row follows main");
+
+    // `be.stack.compute` computes exact bounded depth: main(16) + mid(32) + max(leaf(48), base(24), fast(16)) + MAIN_STUB(16) = 112.
+    let bg = stack.graph(&env.m);
+    let mut frame = col.filled(env.m.fns(), 0u32);
+    frame.as_mut_slice()[f_main as usize] = 16u32;
+    frame.as_mut_slice()[f_mid as usize] = 32u32;
+    frame.as_mut_slice()[f_leaf as usize] = 48u32;
+    frame.as_mut_slice()[f_base as usize] = 24u32;
+    frame.as_mut_slice()[f_fast as usize] = 16u32;
+    let traps = col.filled(env.m.fns(), false);
+    let rep = stack.compute(&bg, &env.m, frame.as_slice(), traps.as_slice(), env.m.main);
+    debug.assert(rep.main.why == stack.W_OK && rep.main.bytes == 112u64, "be.stack computes exact call-chain depth 112");
+    debug.assert(rep.bytes(rep.main, rep.main_has_acyclic, rep.main_acyclic) == 112u64 + stack.MARGIN, "be.stack table bytes add MARGIN");
+}
+
+test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks() {
+    let rt_panic = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
+    let m1_src = "pub fn c_guard(b: u32) -> u32 requires(b > 0) { return b; }\n";
+    let m2_src = "import main.m1;\npub fn b_caller() -> u32 { return m1.c_guard(4); }\npub fn a_tail(x: u32) -> u32 { return x +% 1; }\n";
+    let main_lines = [
+        "import main.m2;",
+        "fn main() {",
+        "    let _ = m2.b_caller() +% m2.a_tail(2);",
+        "}",
+    ];
+    let main_src = test_cg_scc.join_lines(&main_lines);
+
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let rp = k.package("runtime", true, false, true);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "runtime", rp);
+    k.dep(mp, "std", sp);
+    k.dep(sp, "runtime", rp);
+    k.file(mp, "main", main_src.as_str());
+    k.file(mp, "m1", m1_src);
+    k.file(mp, "m2", m2_src);
+    k.file(rp, "panic", rt_panic);
+    k.file(sp, "core", CORE_STD);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cg = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let ce = cg_ext.build_ext(&cg, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+
+    let mut m_a = model.Module.new();
+    let ok_a = lw.lower(&mut lo, &mut m_a, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &mr, &kn, true, 0, base);
+    lo.adopt(&mut sg.cx.tab);
+    debug.assert(ok_a, "lowering package with requires succeeds");
+    let env_cg = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: model.Module.new() };
+    let n_guard = find_fn_node(&env_cg, "c_guard");
+    let n_caller = find_fn_node(&env_cg, "b_caller");
+    let n_after = find_fn_node(&env_cg, "a_tail");
+    debug.assert(n_guard != NONE && n_caller != NONE && n_after != NONE, "all user fn nodes exist");
+    debug.assert(n_guard != n_caller && n_caller != n_after && n_guard != n_after, "user fn nodes are distinct");
+
+    // Path (a): `collect_fn_nodes -> permute_fn_nodes -> remove_proven_checks -> extend_and_permute_nodes -> attach_stack`.
+    let raw_nodes = lw_stack.collect_fn_nodes(&lo, &m_a, &env_cg.cg);
+    let remap_a = canon.canon_remap(&mut m_a);
+    let pre_nodes = lw_stack.permute_fn_nodes(&raw_nodes, remap_a.as_slice());
+    let mut ld_b = load.load(print.print(&m_a).as_slice());
+    debug.assert(ld_b.ok(), "pre-removal canonical IR snapshot loads cleanly");
+
+    let pre_fns = m_a.fns();
+    let fg_pre = find_ir_fn_suffix(&m_a, ".c_guard") as usize;
+    let fc_pre = find_ir_fn_suffix(&m_a, ".b_caller") as usize;
+    let fa_pre = find_ir_fn_suffix(&m_a, ".a_tail") as usize;
+    debug.assert(fg_pre != (NONE as usize) && fc_pre != (NONE as usize) && fa_pre != (NONE as usize), "pre-removal user fns exist");
+
+    let cr_a = bfindings.remove_proven_checks(&mut m_a, true).unwrap();
+    let fg_post = find_ir_fn_suffix(&m_a, ".c_guard") as usize;
+    let fg_u = fg_post + 1;
+    let fc_post = find_ir_fn_suffix(&m_a, ".b_caller") as usize;
+    let fa_post = find_ir_fn_suffix(&m_a, ".a_tail") as usize;
+    let guard_id = m_a.fn_inst.row(fg_post)[0];
+    debug.assert(m_a.fns() == pre_fns + 1, "whole check removal adds @g.u clone");
+    debug.assert(m_a.fn_path.row(fg_u).eq(m_a.fn_path.row(fg_post)) && m_a.fn_inst.row(fg_u).eq(&[guard_id, model.UNCHECKED_ENTRY]), "inline @g.u clone sits immediately after c_guard");
+    let dbg3 = f"pre={pre_fns} fg={fg_pre}->{fg_post} fc={fc_pre}->{fc_post} fa={fa_pre}->{fa_post}";
+    debug.assert(fc_post == fc_pre + 1 && fa_post == fa_pre + 1, dbg3.as_str());
+    debug.assert(cr_a.remap.as_slice()[fg_pre] as usize == fg_post, "remap tracks c_guard");
+    debug.assert(cr_a.remap.as_slice()[fc_pre] as usize == fc_post, "remap tracks b_caller");
+    debug.assert(cr_a.remap.as_slice()[fa_pre] as usize == fa_post, "remap tracks a_tail");
+
+    let post_nodes = lw_stack.extend_and_permute_nodes(&pre_nodes, &cr_a.removal, cr_a.remap.as_slice());
+    debug.assert(post_nodes.rows() == m_a.fns(), "extend_and_permute_nodes matches post-removal fn count");
+    debug.assert(post_nodes.row(fg_post).eq(&[n_guard]) && post_nodes.row(fg_u).eq(&[n_guard]), "extend_and_permute_nodes maps c_guard and inline @g.u");
+    debug.assert(post_nodes.row(fc_post).eq(&[n_caller]) && post_nodes.row(fa_post).eq(&[n_after]), "extend_and_permute_nodes keeps b_caller and a_tail unshifted");
+
+    lw_stack.attach_stack(&mut m_a, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.kn, &post_nodes, false, 0);
+    debug.assert(m_a.fn_nodes.row(fg_post).eq(&[n_guard]) && m_a.fn_nodes.row(fg_u).eq(&[n_guard]), "path (a) attach_stack maps c_guard and @g.u");
+    debug.assert(m_a.fn_nodes.row(fc_post).eq(&[n_caller]) && m_a.fn_nodes.row(fa_post).eq(&[n_after]), "path (a) attach_stack maps b_caller and a_tail");
+    let ld_a = load.load(print.print(&m_a).as_slice());
+    debug.assert(ld_a.ok(), "path (a) module with @g.u and stack section passes ir.load");
+
+    // Path (b): `extend_unchecked(&pre_nodes)`, `attach_from_lower`, and `attach_stack(&pre_nodes)` on post-removal module.
+    ld_b.m.fn_nodes = ragged.Ragged::<u32>.new();
+    let _ = bfindings.remove_proven_checks(&mut ld_b.m, true).unwrap();
+    debug.assert(ld_b.m.fn_nodes.rows() == 0 && ld_b.m.fn_inst.row(fg_u).eq(&[guard_id, model.UNCHECKED_ENTRY]), "post-removal module starts with empty fn_nodes and inline @g.u");
+
+    let ext_b = lw_stack.extend_unchecked(&ld_b.m, &pre_nodes);
+    debug.assert(ext_b.row(fg_post).eq(&[n_guard]) && ext_b.row(fg_u).eq(&[n_guard]), "extend_unchecked maps c_guard and inline @g.u");
+    debug.assert(ext_b.row(fc_post).eq(&[n_caller]) && ext_b.row(fa_post).eq(&[n_after]), "extend_unchecked keeps b_caller and a_tail unshifted");
+
+    lw_stack.attach_from_lower(&mut ld_b.m, &lo, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.kn, false, 0);
+    debug.assert(ld_b.m.fn_nodes.row(fg_post).eq(&[n_guard]) && ld_b.m.fn_nodes.row(fg_u).eq(&[n_guard]), "attach_from_lower maps c_guard and inline @g.u");
+    debug.assert(ld_b.m.fn_nodes.row(fc_post).eq(&[n_caller]) && ld_b.m.fn_nodes.row(fa_post).eq(&[n_after]), "attach_from_lower keeps b_caller and a_tail unshifted");
+
+    ld_b.m.fn_nodes = ragged.Ragged::<u32>.new();
+    lw_stack.attach_stack(&mut ld_b.m, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.kn, &pre_nodes, false, 0);
+    debug.assert(ld_b.m.fn_nodes.row(fg_post).eq(&[n_guard]) && ld_b.m.fn_nodes.row(fg_u).eq(&[n_guard]), "attach_stack(&pre_nodes) maps c_guard and inline @g.u");
+    debug.assert(ld_b.m.fn_nodes.row(fc_post).eq(&[n_caller]) && ld_b.m.fn_nodes.row(fa_post).eq(&[n_after]), "attach_stack(&pre_nodes) keeps b_caller and a_tail unshifted");
+    let ld_b_re = load.load(print.print(&ld_b.m).as_slice());
+    debug.assert(ld_b_re.ok(), "path (b) module with @g.u and stack section passes ir.load");
+
+    // Non-identity permutation check for `permute_fn_nodes` and `extend_and_permute_nodes`.
+    let mut syn_nodes = ragged.Ragged::<u32>.new();
+    let sr0 = [10u32];
+    let sr1 = [20u32];
+    let sr2 = [30u32];
+    syn_nodes.push_row(&sr0);
+    syn_nodes.push_row(&sr1);
+    syn_nodes.push_row(&sr2);
+    let perm_syn = lw_stack.permute_fn_nodes(&syn_nodes, &[2u32, 0, 1]);
+    debug.assert(perm_syn.row(0).eq(&[20u32]) && perm_syn.row(1).eq(&[30u32]) && perm_syn.row(2).eq(&[10u32]), "permute_fn_nodes handles non-identity remap");
+    let mut syn_rem = witness.Removal.{
+        refused: NONE,
+        unchecked_from: vec.Vec::<u32>.new(),
+        unchecked_to: vec.Vec::<u32>.new(),
+        proved_caller: vec.Vec::<u32>.new(),
+        proved_callee: vec.Vec::<u32>.new(),
+        entry_fn: vec.Vec::<u32>.new(),
+        entry_quiet: ragged.Ragged::<u32>.new(),
+        edited: col.filled(3, false),
+    };
+    syn_rem.unchecked_from.push(0u32);
+    syn_rem.unchecked_to.push(3u32);
+    let ext_perm = lw_stack.extend_and_permute_nodes(&syn_nodes, &syn_rem, &[0u32, 2, 3, 1]);
+    debug.assert(ext_perm.row(0).eq(&[10u32]) && ext_perm.row(1).eq(&[10u32]) && ext_perm.row(2).eq(&[20u32]) && ext_perm.row(3).eq(&[30u32]), "extend_and_permute_nodes clones and permutes non-identity remap");
+}

@@ -1,0 +1,422 @@
+// IR stack section emitter for `stage1 build` (mirrors `crates/stave-driver/src/stack.rs::input`
+// and `nodes_of_func` mapping from `crates/stave-sema/src/lower.rs`).
+//
+// Populates `model.Module`: `has_stack`, `has_runstack` / `runstack`, `truncated`, `node_rec`,
+// sorted and deduplicated `edge_from` / `edge_to` / `edge_kind` (mapping `EK_CALL`, `EK_DISPATCH`,
+// `EK_MEMBER`, and `EK_DROP` to `EDGE_CALL`, `EK_INDIRECT` to `EDGE_INDIRECT`, and `EK_SPAWN` to
+// `EDGE_SPAWN`, filtering out edges that only appear in dead constant-`if` arms), `fn_nodes`, and
+// `F_ALTSTACK` on `fn_flags` for panic-reporting runtime functions.
+import callgraph;
+import cg_ext;
+import decls;
+import lw;
+import lw_job_st;
+import lw_known;
+import lw_sub;
+import ir.model;
+import ir.umap;
+import ir.witness;
+import prims.col;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+struct NodeIndex {
+    fn_lo: vec.Vec<u32>,
+    fn_list: vec.Vec<u32>,
+    cl_lo: vec.Vec<u32>,
+    cl_list: vec.Vec<u32>,
+}
+
+// Indexes `NK_FN` nodes by decl and `NK_CLOSURE` nodes by parent node (sorted by token).
+fn index_cg_nodes(cg: &callgraph.Graph, nd: usize) -> NodeIndex {
+    let nn = cg.nodes();
+    let mut fn_lo = col.filled(nd + 1, 0u32);
+    let mut cl_lo = col.filled(nn + 1, 0u32);
+    for u in 0..nn {
+        let k = cg.kind.as_slice()[u];
+        if k == callgraph.NK_FN {
+            let d = cg.decl.as_slice()[u] as usize;
+            if d < nd {
+                let c = fn_lo.as_slice()[d + 1] + 1;
+                fn_lo.as_mut_slice()[d + 1] = c;
+            }
+        } else if k == callgraph.NK_CLOSURE {
+            let p = cg.up.as_slice()[u] as usize;
+            if p < nn {
+                let c = cl_lo.as_slice()[p + 1] + 1;
+                cl_lo.as_mut_slice()[p + 1] = c;
+            }
+        }
+    }
+    let mut acc: u32 = 0;
+    for d in 0..nd + 1 {
+        acc = acc + fn_lo.as_slice()[d];
+        fn_lo.as_mut_slice()[d] = acc;
+    }
+    acc = 0;
+    for p in 0..nn + 1 {
+        acc = acc + cl_lo.as_slice()[p];
+        cl_lo.as_mut_slice()[p] = acc;
+    }
+    let mut fn_fill = col.filled(nd, 0u32);
+    let mut fn_list = col.filled(fn_lo.as_slice()[nd] as usize, 0u32);
+    let mut cl_fill = col.filled(nn, 0u32);
+    let mut cl_raw = col.filled(cl_lo.as_slice()[nn] as usize, 0u32);
+    for u in 0..nn {
+        let k = cg.kind.as_slice()[u];
+        if k == callgraph.NK_FN {
+            let d = cg.decl.as_slice()[u] as usize;
+            if d < nd {
+                let at = fn_lo.as_slice()[d] + fn_fill.as_slice()[d];
+                fn_list.as_mut_slice()[at as usize] = u as% u32;
+                let c = fn_fill.as_slice()[d] + 1;
+                fn_fill.as_mut_slice()[d] = c;
+            }
+        } else if k == callgraph.NK_CLOSURE {
+            let p = cg.up.as_slice()[u] as usize;
+            if p < nn {
+                let at = cl_lo.as_slice()[p] + cl_fill.as_slice()[p];
+                cl_raw.as_mut_slice()[at as usize] = u as% u32;
+                let c = cl_fill.as_slice()[p] + 1;
+                cl_fill.as_mut_slice()[p] = c;
+            }
+        }
+    }
+    // Order each parent's closures by `(tok, node_id)` for ordinal fallback lookup.
+    let mut cl_list = vec.Vec::<u32>.with_capacity(cl_raw.len());
+    let mut keys = vec.Vec::<u64>.new();
+    for p in 0..nn {
+        let a = cl_lo.as_slice()[p] as usize;
+        let b = cl_lo.as_slice()[p + 1] as usize;
+        if b - a <= 1 {
+            for i in a..b { cl_list.push(cl_raw.as_slice()[i]); }
+            continue;
+        }
+        keys.clear();
+        for i in a..b {
+            let u = cl_raw.as_slice()[i];
+            keys.push(search.pair(cg.tok.as_slice()[u as usize], u));
+        }
+        let perm = sort.sort_perm(keys.as_slice());
+        for j in 0..perm.len() {
+            cl_list.push(cl_raw.as_slice()[a + perm.as_slice()[j] as usize]);
+        }
+    }
+    return NodeIndex.{ fn_lo: fn_lo, fn_list: fn_list, cl_lo: cl_lo, cl_list: cl_list };
+}
+
+// Sorts `row` ascending and deduplicates in place, keeping only node ids `< limit`.
+fn normalize_nodes(row: &mut vec.Vec<u32>, limit: usize) {
+    let mut w: usize = 0;
+    for i in 0..row.len() {
+        let x = row.as_slice()[i];
+        if (x as usize) < limit {
+            row.as_mut_slice()[w] = x;
+            w = w + 1;
+        }
+    }
+    row.truncate(w);
+    if w <= 1 { return; }
+    for i in 1..w {
+        let key = row.as_slice()[i];
+        let mut j = i;
+        while j > 0 && row.as_slice()[j - 1] > key {
+            let prev = row.as_slice()[j - 1];
+            row.as_mut_slice()[j] = prev;
+            j = j - 1;
+        }
+        row.as_mut_slice()[j] = key;
+    }
+    let mut u: usize = 1;
+    for i in 1..w {
+        let x = row.as_slice()[i];
+        if x != row.as_slice()[u - 1] {
+            row.as_mut_slice()[u] = x;
+            u = u + 1;
+        }
+    }
+    row.truncate(u);
+}
+
+// Length of `inst` after stripping any trailing `UNCHECKED_ENTRY` clone tags.
+fn base_inst_len(inst: &[u32]) -> usize {
+    let mut n = inst.len();
+    while n >= 2 && inst[n - 1] == model.UNCHECKED_ENTRY {
+        n = n - 1;
+    }
+    return n;
+}
+
+fn is_unchecked_inst(inst: &[u32]) -> bool {
+    return inst.len() >= 2 && inst[inst.len() - 1] == model.UNCHECKED_ENTRY;
+}
+
+// Finds an fn `< limit` whose instance id matches `prefix`.
+fn find_prefix_fn(m: &model.Module, limit: usize, prefix: &[u32]) -> u32 {
+    for g in 0..limit {
+        if m.fn_inst.row(g).eq(prefix) { return g as% u32; }
+    }
+    return NONE;
+}
+
+// Maps each lowered IR fn `0..m.fns()` to its call-graph node(s) in `cg`.
+// Matches via `m.fn_inst` so `@g.u` unchecked clones retain their base fn's node(s) even after
+// canonical renumbering inserts them inline ahead of subsequent functions.
+pub fn collect_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragged.Ragged<u32> {
+    let mut nd: usize = 0;
+    for u in 0..cg.nodes() {
+        if cg.kind.as_slice()[u] == callgraph.NK_FN {
+            let d = cg.decl.as_slice()[u];
+            if d != NONE && (d as usize) + 1 > nd { nd = (d as usize) + 1; }
+        }
+    }
+    let ix = index_cg_nodes(cg, nd);
+    let mapped = lo.jobs.m_job.len();
+    let mut inst_to_asm = umap.Map.new();
+    let mut rank: u32 = 0;
+    let mut first_job = true;
+    for a in 0..mapped {
+        let fo = lo.jobs.m_fo.as_slice()[a];
+        let fk = if fo == NONE then NONE else lo.jobs.fo_k.as_slice()[fo as usize];
+        if fk == NONE {
+            if first_job { first_job = false; } else { rank = rank + 1; }
+        }
+        let _ = inst_to_asm.insert(search.pair(rank, fk), a as% u32);
+    }
+
+    let mut out = ragged.Ragged::<u32>.new();
+    let mut row = vec.Vec::<u32>.new();
+    let mut parents = vec.Vec::<u32>.new();
+    for f in 0..m.fns() {
+        row.clear();
+        let mut asm_idx = NONE;
+        if f < m.fn_inst.rows() {
+            let inst = m.fn_inst.row(f);
+            let bl = base_inst_len(inst);
+            if bl == 1 {
+                asm_idx = inst_to_asm.get(search.pair(inst[0], NONE));
+            } else if bl == 2 {
+                asm_idx = inst_to_asm.get(search.pair(inst[0], inst[1]));
+            }
+        } else if f < mapped {
+            asm_idx = f as% u32;
+        }
+        if asm_idx != NONE && (asm_idx as usize) < mapped {
+            let ai = asm_idx as usize;
+            let j = lo.jobs.m_job.as_slice()[ai] as usize;
+            let fo = lo.jobs.m_fo.as_slice()[ai];
+            if lo.jobs.kind.as_slice()[j] == lw_job_st.J_INST {
+                let d = lo.jobs.decl.as_slice()[j] as usize;
+                let ja = lo.keys.args_of(j as% u32);
+                parents.clear();
+                if d < nd {
+                    let a = ix.fn_lo.as_slice()[d] as usize;
+                    let b = ix.fn_lo.as_slice()[d + 1] as usize;
+                    for p in a..b {
+                        let u = ix.fn_list.as_slice()[p];
+                        if cg.args(u).eq(ja) { parents.push(u); }
+                    }
+                }
+                let fk = if fo == NONE then NONE else lo.jobs.fo_k.as_slice()[fo as usize];
+                if fk == NONE || fk == model.UNCHECKED_ENTRY {
+                    row.extend_from_slice(parents.as_slice());
+                } else {
+                    let ftok = lo.jobs.fo_tok.as_slice()[fo as usize];
+                    for pi in 0..parents.len() {
+                        let pn = parents.as_slice()[pi] as usize;
+                        let ca = ix.cl_lo.as_slice()[pn] as usize;
+                        let cb = ix.cl_lo.as_slice()[pn + 1] as usize;
+                        if ftok != NONE {
+                            for ci in ca..cb {
+                                let cn = ix.cl_list.as_slice()[ci];
+                                if cg.tok.as_slice()[cn as usize] == ftok { row.push(cn); }
+                            }
+                        } else if ca + (fk as usize) < cb {
+                            row.push(ix.cl_list.as_slice()[ca + (fk as usize)]);
+                        }
+                    }
+                }
+            }
+        }
+        normalize_nodes(&mut row, cg.nodes());
+        out.push_row(row.as_slice());
+    }
+    return out;
+}
+
+// Reorders `fn_nodes` rows according to `remap` (`old_func -> new_func`).
+pub fn permute_fn_nodes(fn_nodes: &ragged.Ragged<u32>, remap: &[u32]) -> ragged.Ragged<u32> {
+    return lw_sub.permute_fn_nodes(fn_nodes, remap, remap.len());
+}
+
+// Extends `fn_nodes` with `removal`'s appended unchecked entry clones, then reorders by `remap`.
+pub fn extend_and_permute_nodes(fn_nodes: &ragged.Ragged<u32>, removal: &witness.Removal, remap: &[u32]) -> ragged.Ragged<u32> {
+    let mut out = ragged.Ragged::<u32>.new();
+    for f in 0..fn_nodes.rows() {
+        out.push_row(fn_nodes.row(f));
+    }
+    let nu = if removal.unchecked_from.len() < removal.unchecked_to.len() then removal.unchecked_from.len() else removal.unchecked_to.len();
+    let mut row = vec.Vec::<u32>.new();
+    for i in 0..nu {
+        let f = removal.unchecked_from.as_slice()[i];
+        let entry = removal.unchecked_to.as_slice()[i];
+        if entry != f && (entry as usize) == out.rows() {
+            row.clear();
+            if (f as usize) < out.rows() { row.extend_from_slice(out.row(f as usize)); }
+            out.push_row(row.as_slice());
+        }
+    }
+    return permute_fn_nodes(&out, remap);
+}
+
+// Extends `fn_nodes` to `m.fns()` so `@g.u` clones inherit their base fn's nodes whether appended
+// at the end or placed inline after canonical renumbering.
+pub fn extend_unchecked(m: &model.Module, fn_nodes: &ragged.Ragged<u32>) -> ragged.Ragged<u32> {
+    let nf = m.fns();
+    let nr = fn_nodes.rows();
+    let mut row_of = col.filled(nf, NONE);
+    if nr >= nf {
+        for f in 0..nf {
+            row_of.as_mut_slice()[f] = f as% u32;
+        }
+    } else {
+        let mut cursor: usize = 0;
+        for f in 0..nf {
+            let un = f < m.fn_inst.rows() && is_unchecked_inst(m.fn_inst.row(f));
+            if !un && cursor < nr {
+                row_of.as_mut_slice()[f] = cursor as% u32;
+                cursor = cursor + 1;
+            }
+        }
+        for f in 0..nf {
+            if f >= m.fn_inst.rows() { continue; }
+            let inst = m.fn_inst.row(f);
+            let bl = base_inst_len(inst);
+            if bl < inst.len() {
+                let g = find_prefix_fn(m, nf, &inst[0..bl]);
+                if g != NONE {
+                    let r = row_of.as_slice()[g as usize];
+                    row_of.as_mut_slice()[f] = r;
+                }
+            }
+        }
+    }
+    let mut out = ragged.Ragged::<u32>.new();
+    for f in 0..nf {
+        let r = row_of.as_slice()[f];
+        if r != NONE {
+            out.push_row(fn_nodes.row(r as usize));
+        } else {
+            out.end_row();
+        }
+    }
+    return out;
+}
+
+// Maps `cg_ext.EK_*` to IR `model.EDGE_*` (both `EK_MEMBER` and `EK_DROP` become `EDGE_CALL`).
+fn map_edge_kind(ek: u8) -> u8 {
+    if ek == cg_ext.EK_SPAWN { return model.EDGE_SPAWN; }
+    if ek == cg_ext.EK_INDIRECT { return model.EDGE_INDIRECT; }
+    return model.EDGE_CALL;
+}
+
+// Attaches the IR stack section (`stack` lines and `F_ALTSTACK` fn flags) to `m`.
+pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, kn: &lw_known.Known, fn_nodes: &ragged.Ragged<u32>, has_run: bool, run_stack: u64) {
+    let nn = cg.nodes();
+    m.has_stack = true;
+    m.has_runstack = has_run;
+    m.runstack = if has_run then run_stack else 0u64;
+    m.truncated = !cg.whole && cg.why == callgraph.W_DEEP;
+
+    m.node_rec.clear();
+    for u in 0..nn {
+        let mut is_rec = false;
+        if cg.kind.as_slice()[u] == callgraph.NK_FN {
+            let d = cg.decl.as_slice()[u];
+            if d != NONE && (d as usize) < ds.decls() {
+                is_rec = (ds.flags.as_slice()[d as usize] & decls.F_REC) != 0;
+            }
+        }
+        m.node_rec.push(is_rec);
+    }
+
+    let mut live = umap.Map.new();
+    for i in 0..ce.calls.len() {
+        let c = ce.calls.as_slice()[i];
+        let _ = live.insert(search.pair(c.0, c.2), 1u32);
+    }
+
+    let mut pairs = vec.Vec::<u64>.new();
+    let mut kinds = vec.Vec::<u8>.new();
+    for u in 0..nn {
+        let un = u as% u32;
+        let has_const = ce.taken_of(cg, un).len() > 0;
+        let a = cg.lo.as_slice()[u] as usize;
+        let b = cg.lo.as_slice()[u + 1] as usize;
+        for ei in a..b {
+            let v = cg.to.as_slice()[ei];
+            if (v as usize) >= nn { continue; }
+            let ek = if ei < ce.e_kind.len() then ce.e_kind.as_slice()[ei] else cg_ext.EK_CALL;
+            // Non-generic `callgraph` keeps edges inside dead constant-`if` arms; `ce.calls` omits them.
+            if has_const && (ek == cg_ext.EK_CALL || ek == cg_ext.EK_DISPATCH || ek == cg_ext.EK_INDIRECT) {
+                if live.get(search.pair(un, v)) == NONE { continue; }
+            }
+            pairs.push(search.pair(un, v));
+            kinds.push(map_edge_kind(ek));
+        }
+    }
+
+    m.edge_from.clear();
+    m.edge_to.clear();
+    m.edge_kind.clear();
+    let perm = sort.sort_perm(pairs.as_slice());
+    let mut last: u64 = 0xffff_ffff_ffff_ffff;
+    for k in 0..perm.len() {
+        let idx_e = perm.as_slice()[k] as usize;
+        let p = pairs.as_slice()[idx_e];
+        if k > 0 && p == last { continue; }
+        last = p;
+        m.edge_from.push((p >> 32) as% u32);
+        m.edge_to.push((p & 0xffff_ffff) as% u32);
+        m.edge_kind.push(kinds.as_slice()[idx_e]);
+    }
+
+    let ext = extend_unchecked(&*m, fn_nodes);
+    let nf = m.fns();
+    let mut out_nodes = ragged.Ragged::<u32>.new();
+    let mut row = vec.Vec::<u32>.new();
+    for f in 0..nf {
+        row.clear();
+        row.extend_from_slice(ext.row(f));
+        normalize_nodes(&mut row, nn);
+        out_nodes.push_row(row.as_slice());
+    }
+    m.fn_nodes = out_nodes;
+
+    for f in 0..nf {
+        let mut kid = m.fn_known.as_slice()[f];
+        if kid == NONE && (m.fn_flags.as_slice()[f] & model.F_KNOWN) != 0 {
+            kid = kn.kt.find(m.fn_path.row(f));
+            if kid != NONE { m.fn_known.as_mut_slice()[f] = kid; }
+        }
+        let inst = m.fn_inst.row(f);
+        let is_closure = inst.len() > 1 && inst[1] != model.UNCHECKED_ENTRY;
+        let fl = m.fn_flags.as_slice()[f];
+        if !is_closure && kid != NONE && (kid as usize) < kn.kt.len() && kn.kt.report.as_slice()[kid as usize] {
+            m.fn_flags.as_mut_slice()[f] = fl | model.F_ALTSTACK;
+        } else {
+            m.fn_flags.as_mut_slice()[f] = fl & ~model.F_ALTSTACK;
+        }
+    }
+}
+
+// Collects `fn_nodes` from `lo` and attaches the stack section to `m`.
+pub fn attach_from_lower(m: &mut model.Module, lo: &lw.Lower, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, kn: &lw_known.Known, has_run: bool, run_stack: u64) {
+    let fn_nodes = collect_fn_nodes(lo, m, cg);
+    attach_stack(m, cg, ce, ds, kn, &fn_nodes, has_run, run_stack);
+}
