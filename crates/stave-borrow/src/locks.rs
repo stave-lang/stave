@@ -60,7 +60,7 @@ fn ended(k: &StmtKind, mut f: impl FnMut(LocalId)) {
                 f(l);
             }
         }),
-        StmtKind::Read(o) | StmtKind::Return(o) => {
+        StmtKind::Read(o) | StmtKind::ReadPrefix(o) | StmtKind::Return(o) => {
             if let Some(l) = whole(o) {
                 f(l);
             }

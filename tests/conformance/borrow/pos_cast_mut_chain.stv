@@ -1,0 +1,92 @@
+//~ EXIT 0
+// A `&mut` place reached behind `&` casts cleanly to `*const`; a writable `&mut` place cast to
+// `*const` or `*mut` (even followed by `as usize` or `*const` or through type aliases) reborrows
+// without moving, while a fresh-temp `&mut` moves without creating a reborrow.
+import std.arena;
+import std.cell;
+
+type PtrConst = *const u32;
+type Id<T> = T;
+
+view struct S {
+    pub m: &mut u32,
+}
+
+view struct SC {
+    pub m: &mut cell.Cell<u32>,
+}
+
+fn id_mut(m: &mut u32) -> &mut u32 from m {
+    return m;
+}
+
+fn read_behind_shared(r: &S) -> u32 {
+    let p = r.m as *const u32;
+    let q = r.m as PtrConst;
+    let w = r.m as Id<*const u32>;
+    let a = r.m as *const u32 as usize;
+    let b = r.m as PtrConst as usize;
+    let mut k = 0u32;
+    if a != 0usize && b == a && p as usize == q as usize && q as usize == w as usize {
+        k = unsafe("p reads from live shared reference r") *p;
+    }
+    return k;
+}
+
+fn reborrow_const_then_write(m: &mut u32) -> u32 {
+    let p = m as *const u32;
+    let q = m as PtrConst;
+    let a = m as *const u32 as usize;
+    let b = m as PtrConst as usize;
+    *m = *m + 1u32;
+    if p as usize == a && q as usize == a && b == a && a != 0usize {
+        return *m;
+    }
+    return 0u32;
+}
+
+fn reborrow_mut_chain_then_write(s: &mut S) -> u32 {
+    let p = s.m as *mut u32 as *const u32;
+    *s.m = *s.m + 2u32;
+    if p as usize != 0usize {
+        return *s.m;
+    }
+    return 0u32;
+}
+
+fn cast_fresh_temp(m: &mut u32) -> u32 {
+    let p = id_mut(m) as *const u32;
+    let a = arena.Arena.new(64usize);
+    match 0u32 {
+        _ if (a.alloc(1u32) as *const u32) as usize != 0usize && p as usize != 0usize => {
+            return 1u32;
+        }
+        _ => {
+            return 0u32;
+        }
+    }
+}
+
+fn probe_cast_cell_shared() -> u32 {
+    let mut c = cell.Cell::<u32>.new(10u32);
+    let s = SC.{ m: &mut c };
+    let r = &s;
+    let p = r.m as *const cell.Cell<u32>;
+    r.m.set(30u32);
+    return unsafe("p points to live c via live r") (*p).get();
+}
+
+fn main() -> i32 {
+    let mut x = 10u32;
+    let mut s = S.{ m: &mut x };
+    let r = &s;
+    let a = read_behind_shared(r);
+    let b = reborrow_const_then_write(s.m);
+    let c = reborrow_mut_chain_then_write(&mut s);
+    let d = cast_fresh_temp(s.m);
+    let e = probe_cast_cell_shared();
+    if a == 10u32 && b == 11u32 && c == 13u32 && x == 13u32 && d == 1u32 && e == 30u32 {
+        return 0;
+    }
+    return 1;
+}

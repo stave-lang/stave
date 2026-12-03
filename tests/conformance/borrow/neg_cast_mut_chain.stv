@@ -1,0 +1,54 @@
+//~ CHECK-ONLY
+// A cast of a `&mut T` place inspects the first cast target for reborrow vs move, and flags
+// any `*mut` target in the chain when reached behind `&` (E0503 case `shared-ref-cast`).
+type PtrMut = *mut u32;
+type PtrConst = *const u32;
+
+view struct S {
+    m: &mut u32,
+}
+
+fn mut_then_const(r: &&mut u32) -> *const u32 {
+    return *r as *mut u32 as *const u32; //~ ERROR E0503
+}
+
+fn mut_then_usize(r: &&mut u32) -> usize {
+    return *r as *mut u32 as usize; //~ ERROR E0503
+}
+
+fn const_then_mut(r: &S) -> *mut u32 {
+    return r.m as *const u32 as *mut u32; //~ ERROR E0503
+}
+
+fn alias_mut_then_const(r: &S) -> *const u32 {
+    return r.m as PtrMut as *const u32; //~ ERROR E0503
+}
+
+fn alias_const_then_mut(r: &S) -> PtrMut {
+    return r.m as PtrConst as PtrMut; //~ ERROR E0503
+}
+
+fn mut_reborrow_kills_shared(m: &mut u32) -> u32 {
+    let s = &*m;
+    let _p = m as *const u32; //~ ERROR E0501
+    return *s;
+}
+
+fn mut_reborrow_chain_kills_shared(m: &mut u32) -> u32 {
+    let s = &*m;
+    let _p = m as *const u32 as usize; //~ ERROR E0501
+    return *s;
+}
+
+fn non_ptr_first_moves(m: &mut u32) {
+    let _p = m as &mut u32 as *const u32;
+    *m = 2u32; //~ ERROR E0502
+}
+
+fn non_ptr_first_deref_move_err(r: &&mut u32) -> *const u32 {
+    return *r as &mut u32 as *const u32; //~ ERROR E0504
+}
+
+fn main() -> i32 {
+    return 0;
+}

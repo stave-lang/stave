@@ -1016,6 +1016,7 @@ impl<'a> Ck<'a> {
                     {
                         self.gate_cast(optok, name, acc, to);
                     }
+                    self.set(tn, Ty::T(r));
                     acc = r;
                 }
                 None => {

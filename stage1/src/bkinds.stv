@@ -22,10 +22,10 @@
 //
 // Types: per body the checker checked (its last check), every node and binding type, the
 // decl's own type (a fn's return), and the types its facts name beside them (the type wanted
-// at each coercion site, a target row's type and value); `&L` and `&mut L` for every level L a
-// root reaches through references (auto-ref receivers); and every type those reach through
-// components and ADT fields (made on the way). The table grows here, so a later pass only looks
-// types up (`find`).
+// at each coercion site, a target row's type and value, and `[T]` for a `Vec<T>` index or
+// sequence step); `&L` and `&mut L` for every level L a root reaches through references
+// (auto-ref receivers); and every type those reach through components and ADT fields (made on
+// the way). The table grows here, so a later pass only looks types up (`find`).
 //
 // Passes: the closure as (environment, T) pairs with its component edges; the Copy goals and
 // the `Drop` impl-applies queries, solved once with the checker's goals; `drop`, `ref`, `fn`,
@@ -41,6 +41,7 @@ import decls;
 import layout;
 import modules;
 import sigs;
+import tc_facts;
 import tc_rows;
 import tc_traits;
 import traits;
@@ -164,6 +165,26 @@ fn in_table(tab: &types.Table, t: u32) -> bool {
     return t != types.ERR && (t as usize) < tab.len();
 }
 
+// Interns `[elem]` in `tab` and seeds it in environment `e`, when `elem` is a valid type.
+fn add_slice(tab: &mut types.Table, e: u32, elem: u32, root_e: &mut vec.Vec<u32>, root_t: &mut vec.Vec<u32>) {
+    if e == NONE || !in_table(tab, elem) { return; }
+    let sl = tab.key(types.TK_SLICE, elem, 0);
+    if !in_table(tab, sl) { return; }
+    root_e.push(e);
+    root_t.push(sl);
+}
+
+// Element type of a `Vec<T>` source behind zero or more references, or `types.ERR`.
+fn vec_seq_elem(tab: &types.Table, ty: u32) -> u32 {
+    let mut t = ty;
+    while in_table(tab, t) && tab.tag_of(t) == types.TK_REF {
+        t = tab.b_of(t);
+    }
+    if !in_table(tab, t) || tab.tag_of(t) != types.TK_ADT { return types.ERR; }
+    let xs = tab.x(t);
+    return if xs.len() >= 3 && xs[0] == types.GA_TYPE then xs[1] else types.ERR;
+}
+
 // The kinds of every checked body's types (`tc` after `typeck.build`). The type table grows
 // (fields, auto-ref types) and the checker's solver takes more goals.
 pub fn build(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast) -> BKinds {
@@ -182,13 +203,25 @@ pub fn build(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: 
         let e = tc.tq.tr.env_of(sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi);
         env.as_mut_slice()[d] = e;
         let it = ds.item.as_slice()[d] as usize;
-        let g = tree.item_node.as_slice()[it] as usize + ds.node.as_slice()[d] as usize;
+        let base = tree.item_node.as_slice()[it] as usize;
+        let g = base + ds.node.as_slice()[d] as usize;
         let lo = g - tree.size.as_slice()[g] as usize;
         for r in lo..g + 1 {
             root_e.push(e);
             root_t.push(tc.nty.as_slice()[r]);
             root_e.push(e);
             root_t.push(tc.loc.as_slice()[r]);
+            let fk = tc.fx.fk.as_slice()[r] & tc_facts.FK_KIND;
+            if fk == tc_facts.FK_VEC_SEQ || fk == tc_facts.FK_VEC_SEQ_MUT {
+                let ks = tree.kids.row(r);
+                for j in 1..ks.len() {
+                    let c = base + ks[j] as usize;
+                    if !consteval.is_expr_kind(consteval.kind(tree, c)) { continue; }
+                    let elem = vec_seq_elem(&sg.cx.tab, tc.nty.as_slice()[c]);
+                    add_slice(&mut sg.cx.tab, e, elem, &mut root_e, &mut root_t);
+                    break;
+                }
+            }
         }
         root_e.push(e);
         root_t.push(sg.cx.ty.as_slice()[d]);
@@ -211,6 +244,11 @@ pub fn build(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: 
         if e == NONE { continue; }
         root_e.push(e);
         root_t.push(ft.as_slice()[k]);
+    }
+    for r in 0..tc.fx.rows() {
+        if tc.fx.kind.as_slice()[r] != tc_facts.T_VEC_INDEX { continue; }
+        let e = env.as_slice()[tc.fx.d.as_slice()[r] as usize];
+        add_slice(&mut sg.cx.tab, e, tc.fx.val.as_slice()[r], &mut root_e, &mut root_t);
     }
     let mut bk = build_roots(tc, sg, ds, md, root_e.as_slice(), root_t.as_slice());
     bk.env = env;

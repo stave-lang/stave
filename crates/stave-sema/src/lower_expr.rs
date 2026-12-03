@@ -223,11 +223,13 @@ impl<'a> FnCx<'a> {
     pub fn place_of(&mut self, e: E) -> Option<Place> {
         match e {
             E::P(p) => Some(p),
-            E::V(o, t) => Some(Place { base: Base::Val(o, t), proj: Vec::new(), ty: t, root: None }),
+            E::V(o, t) => {
+                Some(Place { base: Base::Val(o, t), proj: Vec::new(), ty: t, root: None, shared: false })
+            }
             E::Unit => {
                 let u = self.unit_val();
                 let t = self.t_unit();
-                Some(Place { base: Base::Val(u, t), proj: Vec::new(), ty: t, root: None })
+                Some(Place { base: Base::Val(u, t), proj: Vec::new(), ty: t, root: None, shared: false })
             }
             E::Never => None,
         }
@@ -551,8 +553,9 @@ impl<'a> FnCx<'a> {
         if t == Term::Star as u8 {
             let e = self.expr(c, None);
             let pt = self.e_ty(&e);
+            let was_shared = matches!(&e, E::P(p) if p.shared);
             let Some(v) = self.ref_operand(e) else { return E::Never };
-            return E::P(self.deref(v, pt));
+            return E::P(self.deref_from(v, pt, was_shared));
         }
         if t == Term::Amp as u8 || t == Term::AmpAmp as u8 {
             let rt = self.nty(n);
@@ -668,8 +671,9 @@ impl<'a> FnCx<'a> {
         let e = self.expr(first, None);
         let mut from = self.e_ty(&e);
         let last = kids.len().saturating_sub(1);
-        // A `&mut T` place cast to a raw pointer is read, not moved: the pointer carries a
-        // reborrow of the reference (M11), and the reference stays usable.
+        // A writable `&mut T` place cast to a raw pointer is read, not moved: the pointer carries
+        // a reborrow of the reference (M11), and the reference stays usable. Behind `&` it is a
+        // shared read that keeps the `&` tag (M7) without creating a `Mut` child tag (M4).
         let to_raw = |s: &mut Self| {
             let Some(&tn) = kids.get(1) else { return false };
             let rt = if last == 1 { s.nty(n) } else { s.lower_type(tn) };
@@ -681,7 +685,11 @@ impl<'a> FnCx<'a> {
                     && matches!(self.kind(from), TypeKind::Ref { mutable: true, .. })
                     && to_raw(self) =>
             {
-                self.peek(&p).map(|v| self.borrowed(v, from))
+                if p.shared {
+                    self.peek(&p)
+                } else {
+                    self.peek(&p).map(|v| self.borrowed(v, from))
+                }
             }
             e => self.operand_of(e),
         };
@@ -995,7 +1003,7 @@ impl<'a> FnCx<'a> {
             self.f.b.br(head, &[next]);
             self.f.b.switch_to(exit);
         }
-        E::P(Place { base: Base::Mem(s, pt), proj: Vec::new(), ty, root: None })
+        E::P(Place { base: Base::Mem(s, pt), proj: Vec::new(), ty, root: None, shared: false })
     }
 
     // ---------- paths ----------
@@ -1066,7 +1074,7 @@ impl<'a> FnCx<'a> {
         let id = self.intrinsic(stave_ir::intrinsics::STATIC_ADDR);
         let i = self.int(idx as i128);
         let p = Operand::Value(self.f.b.op(stave_ir::Op::Intrinsic(id), FnCx::ir(pt), &[i]));
-        E::P(Place { base: Base::Mem(p, pt), proj: Vec::new(), ty, root: None })
+        E::P(Place { base: Base::Mem(p, pt), proj: Vec::new(), ty, root: None, shared: false })
     }
 
     /// The value of const `d`. One with more than [`crate::lower::CONST_INLINE_CELLS`] value
@@ -1295,7 +1303,8 @@ impl<'a> FnCx<'a> {
         for _ in 0..k {
             let v = self.peek(&p)?;
             let t = p.ty;
-            p = self.deref(v, t);
+            let s = p.shared;
+            p = self.deref_from(v, t, s);
         }
         Some(p)
     }
@@ -1413,7 +1422,13 @@ impl<'a> FnCx<'a> {
         let st = self.tys.intern(TypeKind::Slice { elem: ft, align: 0 });
         let srt = self.t_ref(mutable, st);
         let s = self.op2(Op::SliceMake, srt, ep, n);
-        E::P(Place { base: Base::Mem(s, srt), proj: Vec::new(), ty: st, root: None })
+        E::P(Place {
+            base: Base::Mem(s, srt),
+            proj: Vec::new(),
+            ty: st,
+            root: None,
+            shared: p.shared || !mutable,
+        })
     }
 
     /// `soa_read` / `soa_write` / `soa_row_size` of `std.soa` on row type `row`: row `i` is
@@ -1520,7 +1535,13 @@ impl<'a> FnCx<'a> {
         let st = self.tys.intern(TypeKind::Slice { elem, align: 0 });
         let srt = self.t_ref(mutable, st);
         let s = self.op2(Op::SliceMake, srt, ep, vals[1]);
-        Some(Place { base: Base::Mem(s, srt), proj: Vec::new(), ty: st, root: None })
+        Some(Place {
+            base: Base::Mem(s, srt),
+            proj: Vec::new(),
+            ty: st,
+            root: None,
+            shared: p.shared || !mutable,
+        })
     }
 
     /// The elements of the `std.vec.Vec<T>` behind reference place `p` (a `&Vec<T>` or
@@ -1528,7 +1549,7 @@ impl<'a> FnCx<'a> {
     /// iterates. The reference, then the Vec's `ptr` and `len`, are read here, once.
     pub(crate) fn vec_ref_elems(&mut self, p: &Place, tok: u32) -> Option<(Operand, Ty)> {
         let v = self.peek(p)?;
-        let vp = self.deref(v, p.ty);
+        let vp = self.deref_from(v, p.ty, p.shared);
         let q = self.vec_elems(vp, tok)?;
         match q.base {
             Base::Mem(s, st) => Some((s, st)),
@@ -1616,7 +1637,7 @@ impl<'a> FnCx<'a> {
             self.after_trap();
             let Some((bp, bt)) = self.addr_t(&p, None) else { return E::Never };
             let z = self.int(0);
-            return self.sub_slice(bp, bt, elem, z, z);
+            return self.sub_slice(bp, bt, elem, z, z, p.shared);
         }
         let Some((bp, bt)) = self.addr_t(&p, None) else { return E::Never };
         let n = match kn {
@@ -1654,18 +1675,24 @@ impl<'a> FnCx<'a> {
             },
             (None, _) => self.op2(Op::SubWrap, us, end, a),
         };
-        self.sub_slice(bp, bt, elem, a, n)
+        self.sub_slice(bp, bt, elem, a, n, p.shared)
     }
 
     /// The slice place of the `n` elements from `a` on behind pointer `bp` (type `bt`).
-    fn sub_slice(&mut self, bp: Operand, bt: Ty, elem: Ty, a: Operand, n: Operand) -> E {
+    fn sub_slice(&mut self, bp: Operand, bt: Ty, elem: Ty, a: Operand, n: Operand, shared: bool) -> E {
         let mutable = self.pointee(bt).is_some_and(|x| x.1);
         let st = self.tys.intern(TypeKind::Slice { elem, align: 0 });
         let ept = self.ptr_like(bt, elem);
         let ep = self.op2(Op::ElemAddr, ept, bp, a);
         let srt = self.t_ref(mutable, st);
         let s = self.op2(Op::SliceMake, srt, ep, n);
-        E::P(Place { base: Base::Mem(s, srt), proj: Vec::new(), ty: st, root: None })
+        E::P(Place {
+            base: Base::Mem(s, srt),
+            proj: Vec::new(),
+            ty: st,
+            root: None,
+            shared: shared || !mutable,
+        })
     }
 
     /// Branches to `panic.bounds` (site `tok`) when `op x y` (an unsigned compare) holds.
@@ -2337,7 +2364,7 @@ impl<'a> FnCx<'a> {
         // the string is a temporary of the statement until it is moved out
         let mt = self.t_ref(true, st);
         let l = self.new_temp(st, Home::Slot(ts), false, crate::drops::value_key(&icx, n));
-        E::P(Place { base: Base::Mem(ts, mt), proj: Vec::new(), ty: st, root: Some(l) })
+        E::P(Place { base: Base::Mem(ts, mt), proj: Vec::new(), ty: st, root: Some(l), shared: false })
     }
 
     fn fmt_hole(&mut self, n: u32, tok: u32, segs: &[(u32, String)], ts: Operand, st: Ty) -> bool {
@@ -2394,7 +2421,8 @@ impl<'a> FnCx<'a> {
             while let TypeKind::Ref { .. } = self.kind(p.ty) {
                 let Some(v) = self.peek(&p) else { return false };
                 let t = p.ty;
-                p = self.deref(v, t);
+                let s = p.shared;
+                p = self.deref_from(v, t, s);
             }
             let Some((fi, ft)) = self.hole_field(p.ty, name) else {
                 self.fail_at(Some(tok), "f-string field");

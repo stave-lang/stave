@@ -174,6 +174,8 @@ pub(crate) struct Place {
     pub ty: Ty,
     /// The local the place is rooted at without a dereference (moves).
     pub root: Option<usize>,
+    /// Reached through a `&` reference (or a match guard's binding) with no intervening raw dereference.
+    pub shared: bool,
 }
 
 /// A local of the job's body.
@@ -885,21 +887,22 @@ impl<'a> FnCx<'a> {
 
     pub fn local_place(&mut self, l: usize) -> Place {
         let ty = self.locals[l].ty;
+        let shared = self.guard.is_some() && self.f.scopes.last().is_some_and(|s| s.contains(&l));
         if let Some(t) = self.locals[l].temp {
             return match t.home {
                 Home::Slot(p) | Home::Rest(p, _) => {
                     let pt = self.t_ref(true, ty);
-                    Place { base: Base::Mem(p, pt), proj: Vec::new(), ty, root: Some(l) }
+                    Place { base: Base::Mem(p, pt), proj: Vec::new(), ty, root: Some(l), shared }
                 }
-                Home::Val(v) => Place { base: Base::Val(v, ty), proj: Vec::new(), ty, root: Some(l) },
+                Home::Val(v) => Place { base: Base::Val(v, ty), proj: Vec::new(), ty, root: Some(l), shared },
             };
         }
         match self.f.slot.get(l).copied().flatten() {
             Some(p) => {
                 let pt = self.slot_ptr_ty(l);
-                Place { base: Base::Mem(p, pt), proj: Vec::new(), ty, root: Some(l) }
+                Place { base: Base::Mem(p, pt), proj: Vec::new(), ty, root: Some(l), shared }
             }
-            None => Place { base: Base::Local(l), proj: Vec::new(), ty, root: Some(l) },
+            None => Place { base: Base::Local(l), proj: Vec::new(), ty, root: Some(l), shared },
         }
     }
 
@@ -1103,7 +1106,7 @@ impl<'a> FnCx<'a> {
     /// [`FnCx::new_temp`].
     pub fn slot_temp(&mut self, v: Operand, t: Ty, made: Made) -> Place {
         let (s, st, l) = self.slot_temp_at(v, t, made);
-        Place { base: Base::Mem(s, st), proj: Vec::new(), ty: t, root: Some(l) }
+        Place { base: Base::Mem(s, st), proj: Vec::new(), ty: t, root: Some(l), shared: false }
     }
 
     /// [`FnCx::slot_temp`] as the slot, its pointer type, and the owner.
@@ -1120,10 +1123,10 @@ impl<'a> FnCx<'a> {
         if self.temp_flag(Owner::Temp(stmt, made)) {
             let (s, st) = self.spill(v, t);
             let l = self.new_temp(t, Home::Slot(s), scoped, made);
-            return Place { base: Base::Mem(s, st), proj: Vec::new(), ty: t, root: Some(l) };
+            return Place { base: Base::Mem(s, st), proj: Vec::new(), ty: t, root: Some(l), shared: false };
         }
         let l = self.new_temp(t, Home::Val(v), scoped, made);
-        Place { base: Base::Val(v, t), proj: Vec::new(), ty: t, root: Some(l) }
+        Place { base: Base::Val(v, t), proj: Vec::new(), ty: t, root: Some(l), shared: false }
     }
 
     /// A value the drop schedule may name as a temporary (`made`, of the innermost open
@@ -1343,10 +1346,14 @@ impl<'a> FnCx<'a> {
 
     // ---------- places ----------
 
-    /// `*v` for a pointer value of type `pt`.
-    pub fn deref(&mut self, v: Operand, pt: Ty) -> Place {
-        let inner = self.pointee(pt).map_or(TypeId::NONE, |x| x.0);
-        Place { base: Base::Mem(v, pt), proj: Vec::new(), ty: inner, root: None }
+    /// `*v` for a pointer value of type `pt`, preserving whether the place came through a `&`.
+    pub fn deref_from(&mut self, v: Operand, pt: Ty, was_shared: bool) -> Place {
+        let (inner, shared) = match self.pointee(pt) {
+            Some((inner, _, true)) => (inner, false),
+            Some((inner, mutable, false)) => (inner, was_shared || !mutable),
+            None => (TypeId::NONE, false),
+        };
+        Place { base: Base::Mem(v, pt), proj: Vec::new(), ty: inner, root: None, shared }
     }
 
     /// Copies an rvalue into a fresh slot, which owns nothing.
@@ -1881,7 +1888,7 @@ impl<'a> FnCx<'a> {
             // the value is dropped in memory
             Place { base: Base::Val(v, t), .. } => {
                 let (s, st) = self.spill(v, t);
-                Place { base: Base::Mem(s, st), proj: Vec::new(), ty: t, root: Some(l) }
+                Place { base: Base::Mem(s, st), proj: Vec::new(), ty: t, root: Some(l), shared: false }
             }
             p => p,
         };

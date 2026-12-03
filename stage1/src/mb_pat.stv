@@ -34,6 +34,7 @@
 // `Frozen`, which no row answers.
 import bkinds;
 import consteval;
+import decls;
 import generated.node_kinds;
 import generated.terminals;
 import mb;
@@ -41,6 +42,7 @@ import mb_core;
 import mb_place;
 import mir;
 import pat_shape;
+import resolve;
 import tc_facts;
 import tc_rows;
 import ir.types;
@@ -320,7 +322,7 @@ impl mb.Builder {
             let a = x.tree.tok.as_slice()[q];
             let ak = consteval.tk(x.t, a);
             if ak == terminals.T_UNDERSCORE { continue; }
-            let (name, pe) = self.name_or_path(x, q);
+            let (name, pe) = pat_shape.name_or_path(x.tree, x.t, q);
             if name {
                 if self.bind_name(x, m, q, pl, md, top, flags) { took = true; }
                 continue;
@@ -574,6 +576,10 @@ impl mb.Builder {
                 if value { self.value(mb.V_NEVER, 0, 0, 0, NONE); }
                 return;
             }
+            if !self.arms_touch(x, ks) {
+                let sp = self.scrutinee();
+                self.read_resolved(x, m, sp.local, sp.plo, sp.pn, true, scrut);
+            }
             let t = if value then self.temp(x, m, x.nty[n], n as% u32, n as% u32) else NONE;
             let join = self.new_block();
             let lo = self.k_wide.len();
@@ -722,6 +728,62 @@ impl mb.Builder {
             self.f_ph.as_mut_slice()[top] = w | PH_BLOCK_ARM;
             self.frame(mb.F_BLOCK, body);
         }
+    }
+
+    // Whether any arm of a `match` reads or binds the scrutinee (has a guard, literal/variant/
+    // const test, or named binding).
+    fn arms_touch(&self, x: &mb.In, ks: &[u32]) -> bool {
+        for k in 1..ks.len() {
+            let arm = self.base + ks[k] as usize;
+            let ak = x.tree.kids.row(arm);
+            if ak.len() >= 3 { return true; }
+            if ak.len() > 0 {
+                let ap = self.base + ak[0] as usize;
+                let alts = x.tree.kids.row(ap);
+                for j in 0..alts.len() {
+                    if self.pat_touches(x, self.base + alts[j] as usize) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    fn pat_touches(&self, x: &mb.In, p: usize) -> bool {
+        let mut st = vec.Vec::<u32>.new();
+        st.push(p as% u32);
+        while st.len() > 0 {
+            let q = st.as_slice()[st.len() - 1] as usize;
+            st.truncate(st.len() - 1);
+            let a = x.tree.tok.as_slice()[q];
+            let ak = consteval.tk(x.t, a);
+            if ak == terminals.T_UNDERSCORE { continue; }
+            let (name, pe) = pat_shape.name_or_path(x.tree, x.t, q);
+            if name { return true; }
+            let ks = x.tree.kids.row(q);
+            if ks.len() > 0 && consteval.kind(x.tree, self.base + ks[0] as usize) == K_LITERAL { return true; }
+            if ak == terminals.T_L_PAREN {
+                for j in 0..ks.len() { st.push((self.base + ks[j] as usize) as% u32); }
+                continue;
+            }
+            if pe == NONE { return true; }
+            let u = x.sg.cx.uses.last(self.it, (q - self.base) as% u32);
+            if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { return true; }
+            let d = x.sg.cx.uses.target.as_slice()[u as usize];
+            if x.ds.kind.as_slice()[d as usize] != decls.DK_STRUCT { return true; }
+            let nx = consteval.tk(x.t, pe + 1);
+            if nx == terminals.T_DOT_L_BRACE {
+                for j in 0..ks.len() {
+                    let c = self.base + ks[j] as usize;
+                    if consteval.kind(x.tree, c) != K_FIELD_PAT { continue; }
+                    let sp = consteval.child(x.tree, self.base, c, K_PATTERN);
+                    if sp == NONE { return true; }
+                    st.push(sp);
+                }
+            } else if nx == terminals.T_L_PAREN {
+                for j in 0..ks.len() { st.push((self.base + ks[j] as usize) as% u32); }
+            }
+        }
+        return false;
     }
 
     // Binds the alternatives of `ArmPattern` row ap against sp. An or-pattern is a branch to

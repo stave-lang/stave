@@ -169,7 +169,7 @@ impl Num {
                 self.loan(body, *reserved);
                 self.loan(body, *active);
             }
-            StmtKind::Read(o) | StmtKind::Return(o) => self.op(o),
+            StmtKind::Read(o) | StmtKind::ReadPrefix(o) | StmtKind::Return(o) => self.op(o),
             StmtKind::Drop(p) => self.place(p),
             StmtKind::StorageDead(l) => self.local(*l),
         }
@@ -994,7 +994,7 @@ fn stmt(out: &mut String, num: &Num, k: &StmtKind) {
                 num.local[*local as usize], num.loan[*reserved as usize], num.loan[*active as usize]
             );
         }
-        StmtKind::Read(o) => {
+        StmtKind::Read(o) | StmtKind::ReadPrefix(o) => {
             out.push_str(" read ");
             operand(out, num, o);
         }
