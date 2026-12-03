@@ -169,6 +169,8 @@ pub struct Builder {
     pub p_node: vec.Vec<u32>,
     pub p_sa: vec.Vec<u32>,
     pub p_sb: vec.Vec<u32>,
+    pub p_off: vec.Vec<u32>,
+    pub p_len: vec.Vec<u32>,
     // blocks: the open one (NONE: the path is closed), terminators, successors
     pub cur: u32,
     pub k_term: vec.Vec<u8>,
@@ -242,6 +244,8 @@ pub fn builder() -> Builder {
         p_node: vec.Vec::<u32>.new(),
         p_sa: vec.Vec::<u32>.new(),
         p_sb: vec.Vec::<u32>.new(),
+        p_off: vec.Vec::<u32>.new(),
+        p_len: vec.Vec::<u32>.new(),
         cur: NONE,
         k_term: vec.Vec::<u8>.new(),
         k_s0: vec.Vec::<u32>.new(),
@@ -358,6 +362,8 @@ impl Builder {
         self.p_node.push(node);
         self.p_sa.push(NONE);
         self.p_sb.push(NONE);
+        self.p_off.push(NONE);
+        self.p_len.push(0);
     }
 
     // The last waiting operand's span is tokens a..=b, not its node's.
@@ -366,6 +372,13 @@ impl Builder {
         self.p_sa.as_mut_slice()[i] = a;
         self.p_sb.as_mut_slice()[i] = b;
         self.update_pending_finding_span(a, b);
+    }
+
+    // Records a byte offset and length inside a token on the last waiting operand (f-string hole).
+    pub fn pending_byte_span(&mut self, off: u32, len: u32) {
+        let i = self.p_mode.len() - 1;
+        self.p_off.as_mut_slice()[i] = off;
+        self.p_len.as_mut_slice()[i] = len;
     }
 
     // Statement row s's span is tokens a..=b, not its node's (s NONE: no statement).
@@ -387,6 +400,8 @@ impl Builder {
         self.p_node.truncate(n);
         self.p_sa.truncate(n);
         self.p_sb.truncate(n);
+        self.p_off.truncate(n);
+        self.p_len.truncate(n);
     }
 
     // ---------- kinds ----------
@@ -463,6 +478,8 @@ impl Builder {
             let r = m.lo(self.body, mir.P_OPND) + o as usize;
             m.o_sa.as_mut_slice()[r] = self.p_sa.as_slice()[i];
             m.o_sb.as_mut_slice()[r] = self.p_sb.as_slice()[i];
+            m.o_off.as_mut_slice()[r] = self.p_off.as_slice()[i];
+            m.o_len.as_mut_slice()[r] = self.p_len.as_slice()[i];
             if i == first { id = o; }
         }
         self.drop_pending(k);
@@ -505,6 +522,9 @@ impl Builder {
         let s = self.stm.add(kind, node, self.cur);
         self.stm.opd_lo.as_mut_slice()[s] = o;
         self.stm.opd_n.as_mut_slice()[s] = 1;
+        let r = m.lo(self.body, mir.P_OPND) + o as usize;
+        self.stm.off.as_mut_slice()[s] = m.o_off.as_slice()[r];
+        self.stm.len.as_mut_slice()[s] = m.o_len.as_slice()[r];
     }
 
     // A drop (`K_DROP`) of the place, or the storage end (`K_DEAD`) of the local, at `node`.
@@ -613,9 +633,15 @@ impl Builder {
         let node = self.p_node.as_slice()[i];
         let sa = self.p_sa.as_slice()[i];
         let sb = self.p_sb.as_slice()[i];
+        let off = self.p_off.as_slice()[i];
+        let len = self.p_len.as_slice()[i];
         let t = self.temp(x, m, ty, node, node);
         let s = self.assign(m, node, t, 0, 0, ty, true, mir.RV_USE, 1);
         self.stmt_span(s, sa, sb);
+        if s != NONE {
+            self.stm.off.as_mut_slice()[s as usize] = off;
+            self.stm.len.as_mut_slice()[s as usize] = len;
+        }
         if moved && s != NONE {
             let o = m.lo(self.body, mir.P_OPND) + self.stm.opd_lo.as_slice()[s as usize] as usize;
             m.o_whole.as_mut_slice()[o] = wend;
@@ -623,6 +649,7 @@ impl Builder {
         if moved && self.needs_drop(x, ty) { self.temps.push(t); }
         self.op_of_place(x, m, t, 0, 0, ty, node, moved);
         self.pending_span(sa, sb);
+        self.pending_byte_span(off, len);
     }
 
     // The last token of row n.

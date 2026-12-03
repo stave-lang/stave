@@ -234,11 +234,14 @@ pub struct Stm {
     // the token range of the statement's span when that is not its node's (NONE: the node's)
     pub sa: vec.Vec<u32>,
     pub sb: vec.Vec<u32>,
+    // byte offset and length inside a single token (f-string hole: NONE/0 otherwise)
+    pub off: vec.Vec<u32>,
+    pub len: vec.Vec<u32>,
 }
 
 impl Stm {
     pub fn new() -> Stm {
-        return Stm.{ kind: vec.Vec::<u8>.new(), flags: vec.Vec::<u8>.new(), node: vec.Vec::<u32>.new(), blk: vec.Vec::<u32>.new(), local: vec.Vec::<u32>.new(), plo: vec.Vec::<u32>.new(), pn: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), rv: vec.Vec::<u8>.new(), opd_lo: vec.Vec::<u32>.new(), opd_n: vec.Vec::<u32>.new(), loan: vec.Vec::<u32>.new(), x: vec.Vec::<u32>.new(), aux: vec.Vec::<u32>.new(), w_lo: vec.Vec::<u32>.new(), nf: vec.Vec::<u32>.new(), ns: vec.Vec::<u32>.new(), drow: vec.Vec::<u32>.new(), sa: vec.Vec::<u32>.new(), sb: vec.Vec::<u32>.new() };
+        return Stm.{ kind: vec.Vec::<u8>.new(), flags: vec.Vec::<u8>.new(), node: vec.Vec::<u32>.new(), blk: vec.Vec::<u32>.new(), local: vec.Vec::<u32>.new(), plo: vec.Vec::<u32>.new(), pn: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), rv: vec.Vec::<u8>.new(), opd_lo: vec.Vec::<u32>.new(), opd_n: vec.Vec::<u32>.new(), loan: vec.Vec::<u32>.new(), x: vec.Vec::<u32>.new(), aux: vec.Vec::<u32>.new(), w_lo: vec.Vec::<u32>.new(), nf: vec.Vec::<u32>.new(), ns: vec.Vec::<u32>.new(), drow: vec.Vec::<u32>.new(), sa: vec.Vec::<u32>.new(), sb: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(), len: vec.Vec::<u32>.new() };
     }
 
     pub fn len(&self) -> usize {
@@ -266,6 +269,8 @@ impl Stm {
         self.drow.truncate(n);
         self.sa.truncate(n);
         self.sb.truncate(n);
+        self.off.truncate(n);
+        self.len.truncate(n);
     }
 
     // A statement of kind k at node `node` in block blk, every other column empty. Its row.
@@ -290,6 +295,8 @@ impl Stm {
         self.drow.push(NONE);
         self.sa.push(NONE);
         self.sb.push(NONE);
+        self.off.push(NONE);
+        self.len.push(0);
         return self.kind.len() - 1;
     }
 
@@ -315,6 +322,8 @@ impl Stm {
         self.drow.push(s.drow.as_slice()[i]);
         self.sa.push(s.sa.as_slice()[i]);
         self.sb.push(s.sb.as_slice()[i]);
+        self.off.push(s.off.as_slice()[i]);
+        self.len.push(s.len.as_slice()[i]);
     }
 }
 
@@ -362,6 +371,8 @@ pub struct Mir {
     pub o_node: vec.Vec<u32>,
     pub o_sa: vec.Vec<u32>,
     pub o_sb: vec.Vec<u32>,
+    pub o_off: vec.Vec<u32>,
+    pub o_len: vec.Vec<u32>,
     pub o_whole: vec.Vec<u32>,
     // loans
     pub n_local: vec.Vec<u32>,
@@ -443,6 +454,8 @@ pub fn new(nd: usize) -> Mir {
         o_node: vec.Vec::<u32>.new(),
         o_sa: vec.Vec::<u32>.new(),
         o_sb: vec.Vec::<u32>.new(),
+        o_off: vec.Vec::<u32>.new(),
+        o_len: vec.Vec::<u32>.new(),
         o_whole: vec.Vec::<u32>.new(),
         n_local: vec.Vec::<u32>.new(),
         n_plo: vec.Vec::<u32>.new(),
@@ -581,6 +594,8 @@ impl Mir {
         self.o_node.truncate(o);
         self.o_sa.truncate(o);
         self.o_sb.truncate(o);
+        self.o_off.truncate(o);
+        self.o_len.truncate(o);
         self.o_whole.truncate(o);
         let l = self.lo(b, P_LOAN);
         self.n_local.truncate(l);
@@ -652,6 +667,8 @@ impl Mir {
         self.o_node.push(node);
         self.o_sa.push(NONE);
         self.o_sb.push(NONE);
+        self.o_off.push(NONE);
+        self.o_len.push(0);
         self.o_whole.push(NONE);
         return id;
     }
