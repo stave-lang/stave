@@ -288,7 +288,7 @@ pub fn match_table_for(g: &callgraph.Graph, ts: &TableSigs, tab: &types.Table, c
 pub fn dispatch_arm_nodes(g: &callgraph.Graph, ix: &inst.In, d: u32, out: &mut vec.Vec<u32>) {
     out.clear();
     let mut decls_out = vec.Vec::<u32>.new();
-    cg_whole.dispatch_arm_decls(ix.ds, ix.tree, &ix.sg.cx.uses, d, &mut decls_out);
+    cg_whole.dispatch_arm_decls(ix.sg, ix.ds, ix.tree, ix.nm, d, g.x86, &mut decls_out);
     let empty = vec.Vec::<u32>.new();
     for i in 0..decls_out.len() {
         let tn = lookup_fn_node(g, decls_out.as_slice()[i], empty.as_slice());

@@ -583,7 +583,7 @@ fn node_ir(
         if u >= nn || covered.as_slice()[u] { continue; }
         let uk = cg.kind.as_slice()[u];
         if uk == callgraph.NK_GLUE || uk == callgraph.NK_TABLE { continue; }
-        if uk == callgraph.NK_FN && !fn_node_has_body(cg, ds, tree, sg, tc, u as% u32, x86) { continue; }
+        if uk == callgraph.NK_FN && !lw_sub.node_has_body(cg, sg, ds, tree, tc, u as% u32, x86) { continue; }
         if uk == callgraph.NK_CLOSURE {
             let p = cg.up.as_slice()[u] as usize;
             if p < nn && covered.as_slice()[p] { continue; }
@@ -604,21 +604,6 @@ fn node_ir(
         proved: proved,
         cdiags: cdiags,
     };
-}
-
-fn fn_node_has_body(cg: &callgraph.Graph, ds: &decls.Decls, tree: &ast.Ast, sg: &sigs.Sigs, tc: &tc_rows.Typeck, n: u32, x86: bool) -> bool {
-    let d = cg.decl.as_slice()[n as usize] as usize;
-    if d >= ds.decls() { return false; }
-    let dk = ds.kind.as_slice()[d];
-    if dk != decls.DK_FN && dk != decls.DK_METHOD { return false; }
-    if (sg.sflags.as_slice()[d] & sigs.SF_ABI_INTRINSIC) != 0 { return false; }
-    if (ds.flags.as_slice()[d] & decls.F_DISPATCH) != 0 { return false; }
-    let it = ds.item.as_slice()[d];
-    if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { return false; }
-    let bfl = tc.fx.body.as_slice()[d];
-    if (bfl & tc_facts.B_CHECKED) == 0 || (bfl & tc_facts.B_ERROR) != 0 { return false; }
-    let req = sg.feats.as_slice()[d];
-    return x86 || (req & (1u64 << 21)) == 0;
 }
 
 fn append_diag_name(out: &mut vec.Vec<u8>, cg: &callgraph.Graph, m: &model.Module, fn_nodes: &ragged.Ragged<u32>, f: usize, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned) {

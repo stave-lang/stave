@@ -28,7 +28,6 @@ import text;
 import ir.types;
 import ir.umap;
 import prims.col;
-import prims.ragged;
 import prims.search;
 import prims.sort;
 import std.idx;
@@ -458,6 +457,7 @@ fn collect_body_ops(
         cl_lo.clear();
         cl_hi.clear();
         cl_spawn.clear();
+        let mut cl_keys = vec.Vec::<u64>.new();
         for r in lo..top {
             let k = tree.kind.as_slice()[r];
             let a = tree.tok.as_slice()[r];
@@ -465,27 +465,32 @@ fn collect_body_ops(
             let is_fn = k == node_kinds.KIND_PRIMARY && tk == terminals.T_KW_FN;
             let is_sp = k == node_kinds.KIND_STMT && tk == terminals.T_KW_SPAWN;
             if !is_fn && !is_sp { continue; }
-            let cb = consteval.child(tree, base, r, node_kinds.KIND_BLOCK);
-            let hi = if cb != NONE then cut.mate.as_slice()[tree.tok.as_slice()[cb as usize] as usize] else tree.tok_end.as_slice()[r];
-            cl_lo.push(a);
+            let hi = tree.tok_end.as_slice()[r];
+            cl_keys.push(search.pair(a, 0xffff_ffff - hi));
             cl_hi.push(hi);
             cl_spawn.push(is_sp);
         }
 
+        let perm = sort.sort_perm(cl_keys.as_slice());
         r_lo.clear();
         r_hi.clear();
         r_node.clear();
         r_up.clear();
-        for ci in 0..cl_lo.len() {
-            let a = cl_lo.as_slice()[ci];
-            let mut up = if ci == 0 then NONE else (ci - 1) as% u32;
+        for j in 0..perm.len() {
+            let i = perm.as_slice()[j] as usize;
+            let a = (cl_keys.as_slice()[i] >> 32) as% u32;
+            let mut up = if j == 0 then NONE else (j - 1) as% u32;
             while up != NONE && r_hi.as_slice()[up as usize] <= a {
                 up = r_up.as_slice()[up as usize];
             }
             r_lo.push(a);
-            r_hi.push(cl_hi.as_slice()[ci]);
-            r_node.push((ci + 1) as% u32);
+            r_hi.push(cl_hi.as_slice()[i]);
+            r_node.push((j + 1) as% u32);
             r_up.push(up);
+            if cl_spawn.as_slice()[i] {
+                let parent = if up == NONE then 0u32 else r_node.as_slice()[up as usize];
+                push_body_op(&mut bo, parent, a, E_SPAWN, OP_SPAWN, a);
+            }
         }
 
         let user = !decl_is_builtin(ds, fl, md, d as% u32);
@@ -498,13 +503,6 @@ fn collect_body_ops(
                 let own = cg_flow.owner_at(r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), 0, tok);
                 push_body_op(&mut bo, own, tok, E_BLOCK, OP_JOIN, tok);
             }
-        }
-        for ci in 0..cl_lo.len() {
-            if !cl_spawn.as_slice()[ci] { continue; }
-            let clo_tok = cl_lo.as_slice()[ci];
-            let parent_tok = if clo_tok > 0 then clo_tok - 1 else 0;
-            let own = cg_flow.owner_at(r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), 0, parent_tok);
-            push_body_op(&mut bo, own, clo_tok, E_SPAWN, OP_SPAWN, clo_tok);
         }
         for k in 0..intr_tok.len() {
             let itok = intr_tok.as_slice()[k];
@@ -607,23 +605,20 @@ pub fn used_nodes(cg: &callgraph.Graph) -> vec.Vec<bool> {
     }
 
     let mut group_of = col.filled(nn, NONE);
-    let mut groups = ragged.Ragged::<u32>.new();
     let mut canon_map = col.filled(nn, NONE);
+    let mut ng: usize = 0;
     for i in 0..nn {
         if cg.kind.as_slice()[i] != callgraph.NK_FN { continue; }
         let c = cg_flow.lookup_fn_node(cg, cg.decl.as_slice()[i], cg.args(i as% u32));
         let key_node = if c != NONE && (c as usize) < nn then c as usize else i;
         let mut g = canon_map.as_slice()[key_node];
         if g == NONE {
-            g = groups.rows() as% u32;
+            g = ng as% u32;
             canon_map.as_mut_slice()[key_node] = g;
-            groups.push(i as% u32);
-            groups.end_row();
+            ng = ng + 1;
         }
         group_of.as_mut_slice()[i] = g;
     }
-    // Rebuild groups preserving multiple nodes per key_node cleanly if present.
-    let ng = groups.rows();
     let mut glo = col.filled(ng + 1, 0u32);
     for i in 0..nn {
         let g = group_of.as_slice()[i];
@@ -672,7 +667,7 @@ pub fn used_nodes(cg: &callgraph.Graph) -> vec.Vec<bool> {
             }
         }
         if !called && !any_used && a < b {
-            stack.push(gnodes.as_slice()[a]);
+            stack.push(group_entry(cg, gnodes.as_slice(), a, b));
         }
     }
     visit_used(cg, cl_lo.as_slice(), cl_nodes.as_slice(), &mut stack, &mut used);
@@ -688,11 +683,19 @@ pub fn used_nodes(cg: &callgraph.Graph) -> vec.Vec<bool> {
             }
         }
         if !any_used && a < b {
-            stack.push(gnodes.as_slice()[a]);
+            stack.push(group_entry(cg, gnodes.as_slice(), a, b));
             visit_used(cg, cl_lo.as_slice(), cl_nodes.as_slice(), &mut stack, &mut used);
         }
     }
     return used;
+}
+
+fn group_entry(cg: &callgraph.Graph, gnodes: &[u32], a: usize, b: usize) -> u32 {
+    for k in a..b {
+        let m = gnodes[k];
+        if (m as usize) < cg.plain.len() && cg.plain.as_slice()[m as usize] { return m; }
+    }
+    return gnodes[a];
 }
 
 fn visit_used(cg: &callgraph.Graph, cl_lo: &[u32], cl_nodes: &[u32], stack: &mut vec.Vec<u32>, used: &mut vec.Vec<bool>) {

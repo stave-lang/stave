@@ -458,7 +458,7 @@ fn main() -> i32 {
             let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
             let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
             // the call graph reads the kinds of the bodies' types (drop glue)
-            let cg = callgraph.build(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+            let cg = callgraph.build_all(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
             recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);
             let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
             let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
@@ -471,17 +471,8 @@ fn main() -> i32 {
             let target_row = bytes.target_row(target.name.as_bytes());
             let base = sigs.baseline(target.name.as_bytes());
             if !d.has_errors(so_far.as_slice()) && !effects_ir.any_body_error(c) {
-                let mut cg_fx_opt: Option<callgraph.Graph> = Option.None;
-                match &bk_opt {
-                    Option.Some(b) => { cg_fx_opt = Option.Some(callgraph.build_all(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, b, sizes.as_slice(), aligns.as_slice(), x86)); }
-                    Option.None => {}
-                }
-                let cg_fx = match cg_fx_opt {
-                    Option.Some(g) => g,
-                    Option.None => cg,
-                };
                 let kn0 = lw_known.build(&fl, &md, &ds, &nm, c);
-                let (st_fx, msg_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg_fx, &mut sg, &ds, &fl, &md, &nm, &set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
+                let (st_fx, msg_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, &fl, &md, &nm, &set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
                 kn_opt = Option.Some(kn0);
                 if st_fx == effects_ir.ST_INTERNAL {
                     lir_state = lw.S_INTERNAL;

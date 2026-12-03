@@ -361,13 +361,32 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
     let rv = rivals(g);
     let lv = levels(g, &cx);
     for c in 0..count {
-        if msg.stat.as_slice()[c] != M_KNOWN || !leads(g, &cx, &msg, &rv, lv.as_slice(), c) { continue; }
+        if msg.stat.as_slice()[c] != M_KNOWN { continue; }
+        if !leads(g, &cx, &msg, &rv, lv.as_slice(), c) { continue; }
         let _ = cycle_diag(d, g, &cx, c, &nms, &mut buf, &mut sc);
     }
+    if g.truncated { return; }
+    // E1411 is per non-generic `rec fn` declaration: none if any instance node recurses or is undecided.
+    let nd = ds.decls();
+    let mut decl_cyc = col.filled(nd, false);
+    let mut decl_unk = col.filled(nd, false);
+    for i in 0..n {
+        let d_i = g.decl.as_slice()[i];
+        if d_i == NONE || g.kind.as_slice()[i] != callgraph.NK_FN { continue; }
+        let c_i = cx.comp.as_slice()[i] as usize;
+        if cx.cyclic(g, c_i) {
+            decl_cyc.as_mut_slice()[d_i as usize] = true;
+        } else if !cx.decided(c_i) {
+            decl_unk.as_mut_slice()[d_i as usize] = true;
+        }
+    }
+    let mut emitted_rec = col.filled(nd, false);
     for i in 0..n {
         let v = i as% u32;
-        if !g.root.as_slice()[i] || !is_rec(g, ds, v) || cx.cyclic(g, cx.comp.as_slice()[i] as usize) || !cx.decided(cx.comp.as_slice()[i] as usize) { continue; }
+        if !g.sure_fn.as_slice()[i] || !is_rec(g, ds, v) { continue; }
         let dd = g.decl.as_slice()[i];
+        if decl_cyc.as_slice()[dd as usize] || decl_unk.as_slice()[dd as usize] || emitted_rec.as_slice()[dd as usize] { continue; }
+        emitted_rec.as_mut_slice()[dd as usize] = true;
         buf.clear();
         if !fn_path(&mut buf, sg, ds, md, nm, dd) { continue; }
         let (f, s, z) = decls.span(ds, md, lx, set, t, dd);
