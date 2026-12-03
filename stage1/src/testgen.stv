@@ -1,0 +1,845 @@
+// Parameterized `test fn` domains, `E0214` checks, and deterministic `SplitMix64` input
+// generation (`contracts/cli.md` "Test fn inputs").
+import ast;
+import consteval;
+import decls;
+import diag;
+import diag_sigs;
+import diag_tc;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import items;
+import lex;
+import modules;
+import resolve;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import text;
+import ir.bytes;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.ragged;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+const SIGN: u64 = 0x8000_0000_0000_0000;
+pub const MAX_SCALARS: u64 = 4096;
+pub const SAMPLES: usize = 256;
+pub const SEED: u64 = 0;
+pub const CHAR_EDGES: [u32; 10] = [0, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x1_0000, 0x10_ffff];
+pub const F32_EDGES: [u32; 11] = [0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000, 0x0000_0001, 0x0080_0000, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000];
+pub const F64_EDGES: [u64; 11] = [0x0000_0000_0000_0000, 0x8000_0000_0000_0000, 0x3ff0_0000_0000_0000, 0xbff0_0000_0000_0000, 0x0000_0000_0000_0001, 0x0010_0000_0000_0000, 0x7fef_ffff_ffff_ffff, 0xffef_ffff_ffff_ffff, 0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x7ff8_0000_0000_0000];
+pub const GK_INT: u8 = 0;
+pub const GK_BOOL: u8 = 1;
+pub const GK_CHAR: u8 = 2;
+pub const GK_F32: u8 = 3;
+pub const GK_F64: u8 = 4;
+pub const GK_ARRAY: u8 = 5;
+pub const GK_TUPLE: u8 = 6;
+pub const GK_STRUCT: u8 = 7;
+pub const GK_SLICE: u8 = 8;
+pub const VK_INT: u8 = 0;
+pub const VK_BOOL: u8 = 1;
+pub const VK_CHAR: u8 = 2;
+pub const VK_F32: u8 = 3;
+pub const VK_F64: u8 = 4;
+pub const VK_LIST: u8 = 5;
+const NG_OK: u8 = 0;
+const NG_TYPE: u8 = 1;
+const NG_FIELD: u8 = 2;
+const NG_PRIV_STRUCT: u8 = 3;
+const NG_PRIV_FIELD: u8 = 4;
+
+pub struct I128 { pub hi: u64, pub lo: u64 }
+impl Copy for I128 {}
+pub const I128_MIN: I128 = I128.{ hi: SIGN, lo: 0 };
+pub const I128_MAX: I128 = I128.{ hi: 0x7fff_ffff_ffff_ffff, lo: 0xffff_ffff_ffff_ffff };
+pub fn i128_i64(x: i64) -> I128 { return I128.{ hi: if x < 0 then 0xffff_ffff_ffff_ffff else 0, lo: x as% u64 }; }
+pub fn i128_u64(x: u64) -> I128 { return I128.{ hi: 0, lo: x }; }
+pub fn i128_le(a: I128, b: I128) -> bool { return if (a.hi ^ SIGN) != (b.hi ^ SIGN) then (a.hi ^ SIGN) < (b.hi ^ SIGN) else a.lo <= b.lo; }
+pub fn i128_sign_mag(neg: bool, mag: u64) -> I128 { return if !neg || mag == 0 then I128.{ hi: 0, lo: mag } else I128.{ hi: if (~mag) +% 1 == 0 then 0 else 0xffff_ffff_ffff_ffff, lo: (~mag) +% 1 }; }
+fn i128_step(a: I128, op: u8) -> (bool, I128) {
+    if op == 0 && a.hi == I128_MAX.hi && a.lo == I128_MAX.lo { return (false, I128_MAX); }
+    if op == 0 { return (true, I128.{ hi: a.hi +% (if a.lo +% 1 == 0 then 1u64 else 0u64), lo: a.lo +% 1 }); }
+    if a.hi == I128_MIN.hi && a.lo == 0 { return (false, I128_MIN); }
+    if op == 1 { return (true, I128.{ hi: a.hi -% (if a.lo == 0 then 1u64 else 0u64), lo: a.lo -% 1 }); }
+    let lo = (~a.lo) +% 1;
+    return (true, I128.{ hi: (~a.hi) +% (if lo == 0 then 1u64 else 0u64), lo: lo });
+}
+pub struct SplitMix64 { pub state: u64 }
+impl SplitMix64 {
+    pub fn new(seed: u64) -> SplitMix64 { return SplitMix64.{ state: seed }; }
+    pub fn next(&mut self) -> u64 {
+        self.state = self.state +% 0x9e37_79b9_7f4a_7c15;
+        let mut z = (self.state ^ (self.state >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
+        return z ^ (z >> 31);
+    }
+}
+fn push_edge(uniq: &mut vec.Vec<I128>, lo: I128, hi: I128, v: I128) {
+    if !i128_le(lo, v) || !i128_le(v, hi) { return; }
+    for j in 0..uniq.len() {
+        if uniq.as_slice()[j].hi == v.hi && uniq.as_slice()[j].lo == v.lo { return; }
+    }
+    uniq.push(v);
+    let mut c = uniq.len() - 1;
+    while c > 0 && !i128_le(uniq.as_slice()[c - 1], uniq.as_slice()[c]) {
+        let (prev, cur) = (uniq.as_slice()[c - 1], uniq.as_slice()[c]);
+        uniq.as_mut_slice()[c - 1] = cur;
+        uniq.as_mut_slice()[c] = prev;
+        c = c - 1;
+    }
+}
+pub fn int_edges(lo: I128, hi: I128) -> vec.Vec<I128> {
+    let mut u = vec.Vec::<I128>.new();
+    if !i128_le(lo, hi) { return u; }
+    let init = [lo, i128_step(lo, 0).1, i128_step(hi, 1).1, hi, i128_u64(0), i128_u64(1), i128_i64(-1)];
+    for i in 0..7usize { push_edge(&mut u, lo, hi, init[i]); }
+    for k in 1..65u32 {
+        let p = if k < 64 then I128.{ hi: 0, lo: 1u64 << (k as u64) } else I128.{ hi: 1, lo: 0 };
+        let np = i128_step(p, 2).1;
+        let cs = [i128_step(p, 1).1, p, i128_step(p, 0).1, i128_step(np, 1).1, np, i128_step(np, 0).1];
+        for j in 0..6usize { push_edge(&mut u, lo, hi, cs[j]); }
+    }
+    return u;
+}
+fn sample_int(lo: I128, hi: I128, r: &mut SplitMix64) -> I128 {
+    let (d_lo, d_hi) = (hi.lo -% lo.lo, ((hi.hi ^ SIGN) -% (lo.hi ^ SIGN)) -% (if hi.lo < lo.lo then 1u64 else 0u64));
+    let (s_lo, draw) = (d_lo +% 1, r.next());
+    let s_hi = d_hi +% (if s_lo == 0 then 1u64 else 0u64);
+    let rem = if (d_hi == 0xffff_ffff_ffff_ffff && d_lo == 0xffff_ffff_ffff_ffff) || s_hi != 0 then draw else draw % s_lo;
+    return I128.{ hi: lo.hi +% (if lo.lo +% rem < lo.lo then 1u64 else 0u64), lo: lo.lo +% rem };
+}
+pub fn int_name_str(code: u32) -> &str { return match code { 0 => "i8", 1 => "i16", 2 => "i32", 3 => "i64", 4 => "isize", 5 => "u8", 6 => "u16", 7 => "u32", 8 => "u64", _ => "usize" }; }
+
+// Flat domain representation: every child `Gen` precedes its parent `Gen` in `0..g_kind.len()`.
+pub struct Domain { pub g_kind: vec.Vec<u8>, pub g_aux: vec.Vec<u32>, pub g_lo: vec.Vec<I128>, pub g_hi: vec.Vec<I128>, pub g_kids: ragged.Ragged<u32>, pub g_paths: ragged.Ragged<u8>, pub g_fnames: ragged.Ragged<u8>, pub g_fbase: vec.Vec<u32>, pub p_names: ragged.Ragged<u8>, pub p_gens: vec.Vec<u32>, pub filters: u32 }
+
+fn metric_node(dom: &Domain, i: usize, per: &mut [usize], pos: &mut [usize], emp: &mut [bool], sc: &mut [u64]) {
+    let (k, lo, hi, aux) = (dom.g_kind.as_slice()[i], dom.g_lo.as_slice()[i], dom.g_hi.as_slice()[i], dom.g_aux.as_slice()[i] as usize);
+    if k <= GK_F64 {
+        let l = if k == GK_INT then int_edges(lo, hi).len() else 1usize;
+        per[i] = if k == GK_INT then (if l > 1 then l else 1) else match k { 1 => 2usize, 2 => CHAR_EDGES.len(), 3 => F32_EDGES.len(), _ => F64_EDGES.len() };
+        emp[i] = k == GK_INT && !i128_le(lo, hi);
+        return;
+    }
+    if k == GK_ARRAY {
+        per[i] = if lo.lo == 0 then 1 else per[aux];
+        emp[i] = lo.lo > 0 && emp[aux];
+        sc[i] = lo.lo *| (if sc[aux] > 1 then sc[aux] else 1);
+        return;
+    }
+    if k == GK_TUPLE || k == GK_STRUCT {
+        let ks = dom.g_kids.row(i);
+        let (mut mp, mut sp, mut sum, mut em) = (1usize, 0usize, 0u64, false);
+        for j in 0..ks.len() {
+            let c = ks[j] as usize;
+            if per[c] > mp { mp = per[c]; }
+            sp = sp + pos[c];
+            if emp[c] { em = true; }
+            sum = sum +| (if sc[c] > 1 then sc[c] else 1);
+        }
+        per[i] = mp;
+        if k == GK_STRUCT { pos[i] = sp; }
+        emp[i] = em;
+        sc[i] = sum;
+        return;
+    }
+    let l = int_edges(lo, hi).len();
+    per[i] = if l > per[aux] then l else per[aux];
+    emp[i] = !i128_le(lo, hi) || (!i128_le(lo, i128_u64(0)) && emp[aux]);
+    let h = if hi.hi == 0 then hi.lo else 0xffff_ffff_ffff_ffff;
+    sc[i] = if !i128_le(lo, hi) || (hi.hi >> 63) == 1 then 0u64 else h *| (if sc[aux] > 1 then sc[aux] else 1);
+}
+
+impl Domain {
+    pub fn new() -> Domain { return Domain.{ g_kind: vec.Vec::<u8>.new(), g_aux: vec.Vec::<u32>.new(), g_lo: vec.Vec::<I128>.new(), g_hi: vec.Vec::<I128>.new(), g_kids: ragged.Ragged::<u32>.new(), g_paths: ragged.Ragged::<u8>.new(), g_fnames: ragged.Ragged::<u8>.new(), g_fbase: vec.Vec::<u32>.new(), p_names: ragged.Ragged::<u8>.new(), p_gens: vec.Vec::<u32>.new(), filters: 0 }; }
+    pub fn add_gen(&mut self, k: u8, aux: u32, lo: I128, hi: I128, kids: &[u32]) -> u32 {
+        self.g_kind.push(k);
+        self.g_aux.push(aux);
+        self.g_lo.push(lo);
+        self.g_hi.push(hi);
+        self.g_fbase.push(NONE);
+        self.g_kids.push_row(kids);
+        return (self.g_kind.len() - 1) as% u32;
+    }
+    pub fn add_struct(&mut self, path: &[u8], fnames: &ragged.Ragged<u8>, gs: &[u32]) -> u32 {
+        let (pr, fb) = (self.g_paths.rows() as% u32, self.g_fnames.rows() as% u32);
+        self.g_paths.push_row(path);
+        for i in 0..gs.len() { self.g_fnames.push_row(fnames.row(i)); }
+        let id = self.add_gen(GK_STRUCT, pr, i128_u64(0), i128_u64(0), gs);
+        self.g_fbase.as_mut_slice()[id as usize] = fb;
+        return id;
+    }
+    pub fn add_param(&mut self, name: &[u8], g: u32) {
+        self.p_names.push_row(name);
+        self.p_gens.push(g);
+    }
+    pub fn params_len(&self) -> usize { return self.p_gens.len(); }
+    pub fn metrics(&self) -> (vec.Vec<usize>, vec.Vec<usize>, vec.Vec<bool>, vec.Vec<u64>) {
+        let n = self.g_kind.len();
+        let (mut per, mut pos, mut emp, mut sc) = (col.filled(n, 1usize), col.filled(n, 1usize), col.filled(n, false), col.filled(n, 1u64));
+        for i in 0..n { metric_node(self, i, per.as_mut_slice(), pos.as_mut_slice(), emp.as_mut_slice(), sc.as_mut_slice()); }
+        return (per, pos, emp, sc);
+    }
+}
+pub struct Inputs { pub v_kind: vec.Vec<u8>, pub v_hi: vec.Vec<u64>, pub v_lo: vec.Vec<u64>, pub v_kids: ragged.Ragged<u32>, pub rows: ragged.Ragged<u32> }
+impl Inputs {
+    pub fn new() -> Inputs { return Inputs.{ v_kind: vec.Vec::<u8>.new(), v_hi: vec.Vec::<u64>.new(), v_lo: vec.Vec::<u64>.new(), v_kids: ragged.Ragged::<u32>.new(), rows: ragged.Ragged::<u32>.new() }; }
+    pub fn len(&self) -> usize { return self.rows.rows(); }
+    pub fn input(&self, idx: usize) -> &[u32] from self { return self.rows.row(idx); }
+    pub fn kids(&self, v: usize) -> &[u32] from self { return self.v_kids.row(v); }
+    pub fn push_raw(&mut self, k: u8, hi: u64, lo: u64, kids: &[u32]) -> u32 {
+        self.v_kind.push(k);
+        self.v_hi.push(hi);
+        self.v_lo.push(lo);
+        self.v_kids.push_row(kids);
+        return (self.v_kind.len() - 1) as% u32;
+    }
+    pub fn push_scalar(&mut self, k: u8, hi: u64, lo: u64) -> u32 { return self.push_raw(k, hi, lo, &[0u32][0..0]); }
+    pub fn push_list(&mut self, kids: &[u32]) -> u32 { return self.push_raw(VK_LIST, 0, kids.len() as u64, kids); }
+}
+
+struct Step { act: u8, g: u32, k: usize }
+impl Copy for Step {}
+
+fn eval_scalar(dom: &Domain, g: usize, gk: u8, k: usize, samp: bool, rng: &mut SplitMix64) -> (u8, u64, u64) {
+    if gk == GK_INT {
+        let es = if samp then vec.Vec::<I128>.new() else int_edges(dom.g_lo.as_slice()[g], dom.g_hi.as_slice()[g]);
+        let v = if samp then sample_int(dom.g_lo.as_slice()[g], dom.g_hi.as_slice()[g], rng) else es.as_slice()[k % es.len()];
+        return (VK_INT, v.hi, v.lo);
+    }
+    if gk == GK_BOOL { return (VK_BOOL, 0, if (if samp then (rng.next() & 1) == 1 else k % 2 == 1) then 1u64 else 0u64); }
+    if gk == GK_CHAR {
+        let x = if samp then (rng.next() % 0x10_f800) as% u32 else 0u32;
+        let c = if samp then (if x >= 0xd800 then x + 0x800 else x) else CHAR_EDGES[k % CHAR_EDGES.len()];
+        return (VK_CHAR, 0, c as u64);
+    }
+    if gk == GK_F32 { return (VK_F32, 0, (if samp then rng.next() as% u32 else F32_EDGES[k % F32_EDGES.len()]) as u64); }
+    return (VK_F64, 0, if samp then rng.next() else F64_EDGES[k % F64_EDGES.len()]);
+}
+
+fn eval_step(dom: &Domain, per: &[usize], inp: &mut Inputs, stk: &mut vec.Vec<Step>, vals: &mut vec.Vec<u32>, pos: &mut usize, anti: bool, rng: &mut SplitMix64, s: Step) {
+    let g = s.g as usize;
+    if s.act == 0 {
+        let start = vals.len() - s.k;
+        let lid = inp.push_list(&vals.as_slice()[start..vals.len()]);
+        vals.truncate(start);
+        return vals.push(lid);
+    }
+    let gk = dom.g_kind.as_slice()[g];
+    if s.act == 2 && gk == GK_STRUCT {
+        let ks = dom.g_kids.row(g);
+        stk.push(Step.{ act: 0, g: 0, k: ks.len() });
+        for j in 0..ks.len() { stk.push(Step.{ act: 2, g: ks[ks.len() - 1 - j], k: s.k }); }
+        return;
+    }
+    if s.act == 2 {
+        let pr = per[g];
+        stk.push(Step.{ act: 1, g: s.g, k: if anti && (*pos) % 2 == 1 then pr - 1 - (s.k % pr) else s.k });
+        *pos = *pos + 1;
+        return;
+    }
+    if gk <= GK_F64 {
+        let (vk, vhi, vlo) = eval_scalar(dom, g, gk, s.k, s.act == 3, rng);
+        return vals.push(inp.push_scalar(vk, vhi, vlo));
+    }
+    if gk == GK_ARRAY || gk == GK_SLICE {
+        let ls = if gk == GK_SLICE && s.act != 3 then int_edges(dom.g_lo.as_slice()[g], dom.g_hi.as_slice()[g]) else vec.Vec::<I128>.new();
+        let cnt = if gk == GK_ARRAY then dom.g_lo.as_slice()[g].lo as usize else if s.act == 3 then sample_int(dom.g_lo.as_slice()[g], dom.g_hi.as_slice()[g], rng).lo as usize else ls.as_slice()[s.k % ls.len()].lo as usize;
+        stk.push(Step.{ act: 0, g: 0, k: cnt });
+        let elem = dom.g_aux.as_slice()[g];
+        for j in 0..cnt { stk.push(Step.{ act: s.act, g: elem, k: s.k + (cnt - 1 - j) }); }
+        return;
+    }
+    let ks = dom.g_kids.row(g);
+    stk.push(Step.{ act: 0, g: 0, k: ks.len() });
+    for j in 0..ks.len() { stk.push(Step.{ act: s.act, g: ks[ks.len() - 1 - j], k: s.k }); }
+}
+
+fn push_tuple_key(inp: &Inputs, row: &[u32], out: &mut vec.Vec<u8>) {
+    out.clear();
+    let mut stk = vec.Vec::<u32>.new();
+    for r in 0..row.len() { stk.push(row[row.len() - 1 - r]); }
+    while stk.len() > 0 {
+        let v = stk.as_slice()[stk.len() - 1] as usize;
+        stk.truncate(stk.len() - 1);
+        let vk = inp.v_kind.as_slice()[v];
+        out.push(vk);
+        if vk == VK_LIST {
+            let ks = inp.kids(v);
+            bytes.push_u64(out, ks.len() as u64);
+            out.push(58);
+            for j in 0..ks.len() { stk.push(ks[ks.len() - 1 - j]); }
+        }
+        if vk != VK_LIST {
+            let (hi, lo, nb) = (inp.v_hi.as_slice()[v], inp.v_lo.as_slice()[v], if vk == VK_INT then 16usize else 8usize);
+            for b in 0..nb { out.push(((if b < 8 then lo else hi) >> ((8 * (b % 8)) as u64)) as% u8); }
+        }
+    }
+}
+
+pub fn generate_inputs(dom: &Domain) -> Inputs {
+    let (mut inp, pn) = (Inputs.new(), dom.p_gens.len());
+    if pn == 0 { return inp; }
+    let (per, pos, emp, _) = dom.metrics();
+    let (mut n, mut total_pos) = (1usize, 0usize);
+    for i in 0..pn {
+        let g = dom.p_gens.as_slice()[i] as usize;
+        if emp.as_slice()[g] { return inp; }
+        if per.as_slice()[g] > n { n = per.as_slice()[g]; }
+        total_pos = total_pos + pos.as_slice()[g];
+    }
+    let (mut all_rows, mut cands, mut stk, mut vals, mut key_buf, mut rng) = (ragged.Ragged::<u32>.new(), intern.Cands.new(), vec.Vec::<Step>.new(), vec.Vec::<u32>.new(), vec.Vec::<u8>.new(), SplitMix64.new(SEED));
+    let edge_total = (if total_pos > 1 then 2usize else 1usize) * n;
+    for step in 0..(edge_total + SAMPLES) {
+        let (samp, mut epos) = (step >= edge_total, 0usize);
+        vals.clear();
+        for p in 0..pn { stk.push(Step.{ act: if samp then 3u8 else 2u8, g: dom.p_gens.as_slice()[pn - 1 - p], k: if samp then 0 else step % n }); }
+        while stk.len() > 0 {
+            let s = stk.as_slice()[stk.len() - 1];
+            stk.truncate(stk.len() - 1);
+            eval_step(dom, per.as_slice(), &mut inp, &mut stk, &mut vals, &mut epos, !samp && step >= n, &mut rng, s);
+        }
+        push_tuple_key(&inp, vals.as_slice(), &mut key_buf);
+        cands.push(key_buf.as_slice());
+        all_rows.push_row(vals.as_slice());
+    }
+    let tab = intern.rank(&cands);
+    let mut seen = col.filled(tab.len(), false);
+    for k in 0..all_rows.rows() {
+        let id = tab.cand_str.as_slice()[k] as usize;
+        if !seen.as_slice()[id] { inp.rows.push_row(all_rows.row(k)); }
+        seen.as_mut_slice()[id] = true;
+    }
+    return inp;
+}
+
+struct LFrame { op: u8, a: u32, b: u32 }
+impl Copy for LFrame {}
+fn subst_ty(tab: &mut types.Table, args: &mut vec.Vec<u32>, t: u32, raw_ft: u32) -> u32 {
+    args.clear();
+    args.extend_from_slice(tab.x(t));
+    return tab.subst(raw_ft, args.as_slice());
+}
+fn push_mod_adt(out: &mut vec.Vec<u8>, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, me: u32, d: u32) {
+    let s = ds.name.as_slice()[d as usize];
+    if s == NONE { return out.push(95); }
+    let xm = ds.module.as_slice()[d as usize];
+    if xm != me && xm != NONE {
+        let mut bound = NONE;
+        for i in 0..md.imp_mod.len() {
+            if md.imp_mod.as_slice()[i] == me && md.imp_target.as_slice()[i] == xm && bound == NONE { bound = md.imp_bound.as_slice()[i]; }
+        }
+        out.extend_from_slice(if bound != NONE then nm.tab.text(bound as usize) else md.text(xm as usize));
+        out.push(46);
+    }
+    out.extend_from_slice(nm.tab.text(s as usize));
+}
+fn display_step(out: &mut vec.Vec<u8>, stk: &mut vec.Vec<LFrame>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, sc: &[u32], me: u32, turbo: bool, f: LFrame) {
+    let tab = &sg.cx.tab;
+    if f.op == 1 { return bytes.push_str(out, match f.a { 0 => "]", 1 => "; ", 2 => ")", 3 => ",", 4 => ", ", _ => ">" }); }
+    if f.op == 2 { return text.push_u64(out, ((tab.x(f.a)[f.b as usize + 1] as u64) << 32) | (tab.x(f.a)[f.b as usize + 2] as u64)); }
+    if f.op == 3 {
+        bytes.push_str(out, " align ");
+        return text.push_u32(out, f.a);
+    }
+    if f.b > 64 || out.len() > 4096 { return bytes.push_str(out, ".."); }
+    if f.a == ERR || f.a == NONE { return out.push(95); }
+    let (tag, a, b, xs, d1) = (tab.tag_of(f.a), tab.a_of(f.a), tab.b_of(f.a), tab.x(f.a), f.b + 1);
+    if tag == types.TK_REF || tag == types.TK_PTR {
+        bytes.push_str(out, if tag == types.TK_REF then (if a == 1 then "&mut " else "&") else (if a == 1 then "*mut " else "*const "));
+        return stk.push(LFrame.{ op: 0, a: b, b: d1 });
+    }
+    if (tag == types.TK_ARRAY && xs[0] == types.GA_VALUE) || tag == types.TK_SLICE || tag == types.TK_RANGE {
+        bytes.push_str(out, if tag == types.TK_RANGE then (if b == 1 then "RangeInclusive<" else "Range<") else "[");
+        stk.push(LFrame.{ op: 1, a: if tag == types.TK_RANGE then 5u32 else 0u32, b: 0 });
+        if tag == types.TK_ARRAY { stk.push(LFrame.{ op: 2, a: f.a, b: 0 }); }
+        if tag == types.TK_ARRAY { stk.push(LFrame.{ op: 1, a: 1, b: 0 }); }
+        if tag == types.TK_SLICE && b != 0 { stk.push(LFrame.{ op: 3, a: b, b: 0 }); }
+        return stk.push(LFrame.{ op: 0, a: a, b: d1 });
+    }
+    if tag == types.TK_TUPLE {
+        out.push(40);
+        stk.push(LFrame.{ op: 1, a: 2, b: 0 });
+        if xs.len() == 1 { stk.push(LFrame.{ op: 1, a: 3, b: 0 }); }
+        for r in 0..xs.len() {
+            let j = xs.len() - 1 - r;
+            stk.push(LFrame.{ op: 0, a: xs[j], b: d1 });
+            if j > 0 { stk.push(LFrame.{ op: 1, a: 4, b: 0 }); }
+        }
+        return;
+    }
+    if tag == types.TK_ADT {
+        push_mod_adt(out, ds, md, nm, me, a);
+        let n = xs.len() / 3;
+        if n > 0 { bytes.push_str(out, if turbo && f.b == 0 then "::<" else "<"); }
+        if n > 0 { stk.push(LFrame.{ op: 1, a: 5, b: 0 }); }
+        for r in 0..n {
+            let q = n - 1 - r;
+            if xs[3 * q] == types.GA_TYPE { stk.push(LFrame.{ op: 0, a: xs[3 * q + 1], b: d1 }); }
+            if xs[3 * q] == types.GA_VALUE { stk.push(LFrame.{ op: 2, a: f.a, b: (3 * q) as% u32 }); }
+            if xs[3 * q] != types.GA_TYPE && xs[3 * q] != types.GA_VALUE { out.push(95); }
+            if q > 0 { stk.push(LFrame.{ op: 1, a: 4, b: 0 }); }
+        }
+        return;
+    }
+    diag_sigs.display(out, sg, ds, nm, sc, f.a);
+}
+fn display_in_mod(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, sc: &[u32], me: u32, t0: u32, turbo: bool) {
+    let mut stk = vec.Vec::<LFrame>.new();
+    stk.push(LFrame.{ op: 0, a: t0, b: 0 });
+    while stk.len() > 0 {
+        let f = stk.as_slice()[stk.len() - 1];
+        stk.truncate(stk.len() - 1);
+        display_step(out, &mut stk, sg, ds, md, nm, sc, me, turbo, f);
+    }
+}
+
+fn cells_step(sg: &mut sigs.Sigs, memo: &mut umap.Map, busy: &mut umap.Map, stk: &mut vec.Vec<LFrame>, vals: &mut vec.Vec<u64>, args: &mut vec.Vec<u32>, f: LFrame) -> bool {
+    let cap = MAX_SCALARS + 1;
+    if f.op == 1 {
+        let (last, xs) = (vals.len() - 1, sg.cx.tab.x(f.a));
+        let v = vals.as_slice()[last] *| (((xs[1] as u64) << 32) | (xs[2] as u64));
+        let vc = if v > cap then cap else v;
+        vals.as_mut_slice()[last] = vc;
+        let _ = memo.insert(f.a as u64, (vc as% u32) + 1);
+        return true;
+    }
+    if f.op == 2 || f.op == 3 {
+        let start = vals.len() - (f.b as usize);
+        let mut acc: u64 = if f.op == 3 then 1u64 else 0u64;
+        for j in start..vals.len() {
+            let x = vals.as_slice()[j];
+            acc = if f.op == 2 then acc +| x else if x > acc then x else acc;
+        }
+        let vc = if acc == 0 then 1u64 else if acc > cap then cap else acc;
+        vals.truncate(start);
+        vals.push(vc);
+        if f.a != NONE { let _ = memo.insert(f.a as u64, (vc as% u32) + 1); }
+        return true;
+    }
+    if f.a == ERR || f.a == NONE { return false; }
+    let m = memo.get(f.a as u64);
+    if m != NONE { vals.push((m - 1) as u64); }
+    if m != NONE { return true; }
+    let tag = sg.cx.tab.tag_of(f.a);
+    if busy.get(f.a as u64) != NONE || f.b >= 1000 || tag == types.TK_PARAM || tag == types.TK_CONSTPARAM { return false; }
+    if tag == types.TK_ARRAY {
+        if sg.cx.tab.x(f.a)[0] != types.GA_VALUE { return false; }
+        let _ = busy.insert(f.a as u64, 1);
+        stk.push(LFrame.{ op: 1, a: f.a, b: 0 });
+        stk.push(LFrame.{ op: 0, a: sg.cx.tab.a_of(f.a), b: f.b + 1 });
+        return true;
+    }
+    if tag == types.TK_TUPLE {
+        let xs = sg.cx.tab.x(f.a);
+        let _ = busy.insert(f.a as u64, 1);
+        stk.push(LFrame.{ op: 2, a: f.a, b: xs.len() as% u32 });
+        for j in 0..xs.len() { stk.push(LFrame.{ op: 0, a: xs[j], b: f.b + 1 }); }
+        return true;
+    }
+    if tag == types.TK_ADT {
+        let def = sg.cx.tab.a_of(f.a) as usize;
+        let vlo = sg.cx.adt_vlo.as_slice()[def];
+        if vlo == NONE { return false; }
+        let vn = sg.cx.adt_vn.as_slice()[def];
+        let _ = busy.insert(f.a as u64, 1);
+        stk.push(LFrame.{ op: 3, a: f.a, b: vn });
+        for v in 0..vn as usize {
+            let (flo, fn_cnt) = (sg.cx.var_flo.as_slice()[vlo as usize + v] as usize, sg.cx.var_fn.as_slice()[vlo as usize + v]);
+            stk.push(LFrame.{ op: 2, a: NONE, b: fn_cnt });
+            for j in 0..fn_cnt as usize {
+                let ft = subst_ty(&mut sg.cx.tab, args, f.a, sg.cx.fld_ty.as_slice()[flo + j]);
+                if ft == ERR { return false; }
+                stk.push(LFrame.{ op: 0, a: ft, b: f.b + 1 });
+            }
+        }
+        return true;
+    }
+    let _ = memo.insert(f.a as u64, 2);
+    vals.push(1);
+    return true;
+}
+
+fn exceeds_max_cells(sg: &mut sigs.Sigs, root: u32) -> bool {
+    let (mut memo, mut busy, mut stk, mut vals, mut args) = (umap.Map.new(), umap.Map.new(), vec.Vec::<LFrame>.new(), vec.Vec::<u64>.new(), vec.Vec::<u32>.new());
+    stk.push(LFrame.{ op: 0, a: root, b: 0 });
+    while stk.len() > 0 {
+        let f = stk.as_slice()[stk.len() - 1];
+        stk.truncate(stk.len() - 1);
+        if !cells_step(sg, &mut memo, &mut busy, &mut stk, &mut vals, &mut args, f) { return false; }
+    }
+    return vals.as_slice()[0] > MAX_SCALARS;
+}
+struct PFrame { op: u8, t: u32, dp: u32, idx: u32, base: usize }
+impl Copy for PFrame {}
+fn set_ng(ek: &mut u8, en: &mut vec.Vec<u8>, ea: &mut vec.Vec<u8>, k: u8, n: &[u8], a: &[u8]) {
+    *ek = k;
+    en.clear();
+    en.extend_from_slice(n);
+    ea.clear();
+    ea.extend_from_slice(a);
+}
+fn pgen_step(dom: &mut Domain, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, sc: &[u32], me: u32, stk: &mut vec.Vec<PFrame>, gens: &mut vec.Vec<u32>, args: &mut vec.Vec<u32>, ek: &mut u8, en: &mut vec.Vec<u8>, ea: &mut vec.Vec<u8>, f: PFrame) {
+    if *ek != NG_OK {
+        if f.op != 4 { return; }
+        let def = sg.cx.tab.a_of(f.t) as usize;
+        if md.mod_pkg.as_slice()[ds.module.as_slice()[def] as usize] != md.mod_pkg.as_slice()[me as usize] { return set_ng(ek, en, ea, NG_TYPE, &[0u8][0..0], &[0u8][0..0]); }
+        let fnm = nm.tab.text(ds.name.as_slice()[sg.cx.sf_pool.as_slice()[sg.cx.sf_lo.as_slice()[def] as usize + f.idx as usize - 1] as usize] as usize);
+        if *ek == NG_TYPE {
+            let ft = subst_ty(&mut sg.cx.tab, args, f.t, sg.cx.fld_ty.as_slice()[sg.cx.var_flo.as_slice()[sg.cx.adt_vlo.as_slice()[def] as usize] as usize + f.idx as usize - 1]);
+            let mut ft_txt = vec.Vec::<u8>.new();
+            display_in_mod(&mut ft_txt, sg, ds, md, nm, sc, me, ft, false);
+            return set_ng(ek, en, ea, NG_FIELD, fnm, ft_txt.as_slice());
+        }
+        if *ek == NG_FIELD || *ek == NG_PRIV_FIELD {
+            let mut m = vec.Vec::<u8>.with_capacity(fnm.len() + 1 + en.len());
+            m.extend_from_slice(fnm);
+            m.push(46);
+            m.extend_from_slice(en.as_slice());
+            *en = m;
+        }
+        return;
+    }
+    if f.op == 1 || f.op == 2 {
+        let (last, xs) = (gens.len() - 1, sg.cx.tab.x(f.t));
+        let eg = gens.as_slice()[last];
+        gens.as_mut_slice()[last] = if f.op == 1 then dom.add_gen(GK_ARRAY, eg, i128_u64(((xs[1] as u64) << 32) | (xs[2] as u64)), i128_u64(0), &[0u32][0..0]) else dom.add_gen(GK_SLICE, eg, i128_u64(0), I128_MAX, &[0u32][0..0]);
+        return;
+    }
+    if f.op == 3 {
+        let tg = dom.add_gen(GK_TUPLE, 0, i128_u64(0), i128_u64(0), &gens.as_slice()[f.base..gens.len()]);
+        gens.truncate(f.base);
+        return gens.push(tg);
+    }
+    if f.op == 4 {
+        let def = sg.cx.tab.a_of(f.t) as usize;
+        let (dm, vlo) = (ds.module.as_slice()[def], sg.cx.adt_vlo.as_slice()[def] as usize);
+        let (foreign, fn_cnt) = (md.mod_pkg.as_slice()[dm as usize] != md.mod_pkg.as_slice()[me as usize], sg.cx.var_fn.as_slice()[vlo] as usize);
+        if (f.idx as usize) < fn_cnt {
+            let fd = sg.cx.sf_pool.as_slice()[sg.cx.sf_lo.as_slice()[def] as usize + f.idx as usize];
+            let fm = ds.module.as_slice()[fd as usize];
+            if (ds.flags.as_slice()[fd as usize] & decls.F_PUB) == 0 && fm != me { return set_ng(ek, en, ea, if foreign then NG_TYPE else NG_PRIV_FIELD, nm.tab.text(ds.name.as_slice()[fd as usize] as usize), md.text(fm as usize)); }
+            let ft = subst_ty(&mut sg.cx.tab, args, f.t, sg.cx.fld_ty.as_slice()[sg.cx.var_flo.as_slice()[vlo] as usize + f.idx as usize]);
+            stk.push(PFrame.{ op: 4, t: f.t, dp: f.dp, idx: f.idx + 1, base: f.base });
+            return stk.push(PFrame.{ op: 0, t: ft, dp: f.dp + 1, idx: 0, base: 0 });
+        }
+        let mut path = vec.Vec::<u8>.new();
+        display_in_mod(&mut path, sg, ds, md, nm, sc, me, f.t, true);
+        let (mut fnames, sf_lo) = (ragged.Ragged::<u8>.new(), sg.cx.sf_lo.as_slice()[def] as usize);
+        for j in 0..fn_cnt { fnames.push_row(nm.tab.text(ds.name.as_slice()[sg.cx.sf_pool.as_slice()[sf_lo + j] as usize] as usize)); }
+        let sg_id = dom.add_struct(path.as_slice(), &fnames, &gens.as_slice()[f.base..gens.len()]);
+        gens.truncate(f.base);
+        return gens.push(sg_id);
+    }
+    if f.dp > 64 || f.t == ERR || f.t == NONE { return set_ng(ek, en, ea, NG_TYPE, &[0u8][0..0], &[0u8][0..0]); }
+    let (tag, a, b) = (sg.cx.tab.tag_of(f.t), sg.cx.tab.a_of(f.t), sg.cx.tab.b_of(f.t));
+    if tag == types.TK_INT {
+        let (signed, w, bits) = (sg.cx.tab.is_signed(f.t), sg.cx.tab.b_of(f.t), sg.cx.tab.int_bits(f.t));
+        let code = (if signed then 0u32 else 5u32) + (match w { 0 => 0u32, 1 => 1u32, 2 => 2u32, 3 => 3u32, _ => 4u32 });
+        let (lo, hi) = if signed then (i128_sign_mag(true, 1u64 << ((bits - 1) as u64)), i128_u64((1u64 << ((bits - 1) as u64)) - 1)) else (i128_u64(0), i128_u64(if bits == 64 then 0xffff_ffff_ffff_ffff else (1u64 << (bits as u64)) - 1));
+        return gens.push(dom.add_gen(GK_INT, code, lo, hi, &[0u32][0..0]));
+    }
+    if tag == types.TK_BOOL || tag == types.TK_CHAR || (tag == types.TK_FLOAT && (a == 1 || a == 2)) {
+        let gk = if tag == types.TK_BOOL then GK_BOOL else if tag == types.TK_CHAR then GK_CHAR else if a == 1 then GK_F32 else GK_F64;
+        return gens.push(dom.add_gen(gk, 0, i128_u64(0), i128_u64(0), &[0u32][0..0]));
+    }
+    if (tag == types.TK_ARRAY && sg.cx.tab.x(f.t)[0] == types.GA_VALUE) || (tag == types.TK_REF && a == 0 && f.idx == 1 && sg.cx.tab.tag_of(b) == types.TK_SLICE && sg.cx.tab.b_of(b) == 0 && sg.cx.tab.x(b).len() == 0) {
+        stk.push(PFrame.{ op: if tag == types.TK_ARRAY then 1u8 else 2u8, t: f.t, dp: f.dp, idx: 0, base: 0 });
+        return stk.push(PFrame.{ op: 0, t: if tag == types.TK_ARRAY then a else sg.cx.tab.a_of(b), dp: f.dp + 1, idx: 0, base: 0 });
+    }
+    if tag == types.TK_TUPLE {
+        let xs = sg.cx.tab.x(f.t);
+        stk.push(PFrame.{ op: 3, t: f.t, dp: f.dp, idx: 0, base: gens.len() });
+        for j in 0..xs.len() { stk.push(PFrame.{ op: 0, t: xs[xs.len() - 1 - j], dp: f.dp + 1, idx: 0, base: 0 }); }
+        return;
+    }
+    if tag == types.TK_ADT {
+        let def = a as usize;
+        let dm = ds.module.as_slice()[def];
+        if ds.kind.as_slice()[def] != decls.DK_STRUCT || (ds.flags.as_slice()[def] & decls.F_VIEW) != 0 || sg.cx.adt_vlo.as_slice()[def] == NONE || sg.cx.adt_vn.as_slice()[def] == 0 { return set_ng(ek, en, ea, NG_TYPE, &[0u8][0..0], &[0u8][0..0]); }
+        if (ds.flags.as_slice()[def] & decls.F_PUB) == 0 && dm != me {
+            let foreign = md.mod_pkg.as_slice()[dm as usize] != md.mod_pkg.as_slice()[me as usize];
+            return set_ng(ek, en, ea, if foreign then NG_TYPE else NG_PRIV_STRUCT, nm.tab.text(ds.name.as_slice()[def] as usize), md.text(dm as usize));
+        }
+        return stk.push(PFrame.{ op: 4, t: f.t, dp: f.dp, idx: 0, base: gens.len() });
+    }
+    set_ng(ek, en, ea, NG_TYPE, &[0u8][0..0], &[0u8][0..0]);
+}
+fn param_gen(dom: &mut Domain, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, sc: &[u32], me: u32, root_t: u32) -> (u32, u8, vec.Vec<u8>, vec.Vec<u8>) {
+    let (mut stk, mut gens, mut args) = (vec.Vec::<PFrame>.new(), vec.Vec::<u32>.new(), vec.Vec::<u32>.new());
+    let (mut ek, mut en, mut ea) = (NG_OK, vec.Vec::<u8>.new(), vec.Vec::<u8>.new());
+    stk.push(PFrame.{ op: 0, t: root_t, dp: 0, idx: 1, base: 0 });
+    while stk.len() > 0 {
+        let f = stk.as_slice()[stk.len() - 1];
+        stk.truncate(stk.len() - 1);
+        pgen_step(dom, sg, ds, md, nm, sc, me, &mut stk, &mut gens, &mut args, &mut ek, &mut en, &mut ea, f);
+    }
+    return (if ek != NG_OK then NONE else gens.as_slice()[0], ek, en, ea);
+}
+fn paren_inner(tree: &ast.Ast, t: &lex.Tokens, base: usize, n: usize) -> u32 {
+    let a = tree.tok.as_slice()[n];
+    if consteval.kind(tree, n) != node_kinds.KIND_PRIMARY || consteval.tk(t, a) != terminals.T_L_PAREN || tree.kids.row(n).len() != 1 { return NONE; }
+    let (c, end) = (base + tree.kids.row(n)[0] as usize, tree.tok_end.as_slice()[n]);
+    return if consteval.is_expr_kind(consteval.kind(tree, c)) && end > a && consteval.tk(t, end - 1) == terminals.T_R_PAREN && tree.tok_end.as_slice()[c] + 1 == end then c as% u32 else NONE;
+}
+fn peel_expr(tree: &ast.Ast, t: &lex.Tokens, base: usize, n0: usize) -> usize {
+    let mut n = n0;
+    while paren_inner(tree, t, base, n) != NONE { n = paren_inner(tree, t, base, n) as usize; }
+    return n;
+}
+fn ident_dot_chain(t: &lex.Tokens, a: u32, end: u32) -> bool {
+    if end < a { return false; }
+    for tok in a..end + 1 {
+        if consteval.tk(t, tok) != (if (tok - a) % 2 == 0 then terminals.T_IDENT else terminals.T_DOT) { return false; }
+    }
+    return true;
+}
+
+fn param_at(sg: &sigs.Sigs, tree: &ast.Ast, t: &lex.Tokens, it: u32, base: usize, n: usize, p_rows: &[u32]) -> u32 {
+    let head = if consteval.kind(tree, n) == node_kinds.KIND_POSTFIX && tree.kids.row(n).len() > 0 then base + tree.kids.row(n)[0] as usize else n;
+    let (lo, hi) = sg.cx.uses.range(it, (head - base) as% u32);
+    let off = t.start.as_slice()[tree.tok.as_slice()[n] as usize];
+    for u in lo..hi {
+        if sg.cx.uses.off.as_slice()[u] == off && sg.cx.uses.tag.as_slice()[u] == resolve.TAG_LOCAL {
+            let b = base + sg.cx.uses.target.as_slice()[u] as usize;
+            for k in 0..p_rows.len() {
+                if p_rows[k] as usize == b { return k as% u32; }
+            }
+            return NONE;
+        }
+        if sg.cx.uses.off.as_slice()[u] == off { return NONE; }
+    }
+    return NONE;
+}
+
+fn subject(dom: &Domain, tc: &tc_rows.Typeck, sg: &sigs.Sigs, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, n0: usize, p_rows: &[u32]) -> (u32, u32, bool) {
+    let n = peel_expr(tree, t, base, n0);
+    let (a, te, nk) = (tree.tok.as_slice()[n], tree.tok_end.as_slice()[n], consteval.kind(tree, n));
+    if te <= a { return (NONE, NONE, false); }
+    let end = te - 1;
+    if nk == node_kinds.KIND_PRIMARY && consteval.tk(t, a) == terminals.T_IDENT && end == a {
+        let p = param_at(sg, tree, t, it, base, n, p_rows);
+        return if p != NONE && dom.g_kind.as_slice()[dom.p_gens.as_slice()[p as usize] as usize] == GK_INT then (p, dom.p_gens.as_slice()[p as usize], false) else (NONE, NONE, false);
+    }
+    if (nk == node_kinds.KIND_PRIMARY || nk == node_kinds.KIND_POSTFIX) && end > a && ident_dot_chain(t, a, end) {
+        let p = param_at(sg, tree, t, it, base, n, p_rows);
+        if p == NONE { return (NONE, NONE, false); }
+        let (mut g, mut tok) = (dom.p_gens.as_slice()[p as usize], a + 2);
+        while tok <= end {
+            if dom.g_kind.as_slice()[g as usize] != GK_STRUCT { return (NONE, NONE, false); }
+            let (want, ks, fb) = (consteval.tok_text(t, set, cut, it, tok, false), dom.g_kids.row(g as usize), dom.g_fbase.as_slice()[g as usize] as usize);
+            let mut found = NONE;
+            for j in 0..ks.len() {
+                if dom.g_fnames.row(fb + j).eq(want) && found == NONE { found = ks[j]; }
+            }
+            if found == NONE { return (NONE, NONE, false); }
+            g = found;
+            tok = tok + 2;
+        }
+        return if dom.g_kind.as_slice()[g as usize] == GK_INT then (p, g, false) else (NONE, NONE, false);
+    }
+    if nk == node_kinds.KIND_POSTFIX && end == a + 4 && consteval.tk(t, a) == terminals.T_IDENT && consteval.tk(t, a + 1) == terminals.T_DOT && consteval.tk(t, a + 2) == terminals.T_IDENT && consteval.tk(t, a + 3) == terminals.T_L_PAREN && consteval.tk(t, a + 4) == terminals.T_R_PAREN && text.eq_str(consteval.tok_text(t, set, cut, it, a + 2, false), "len") {
+        let mut builtin = false;
+        for q in 0..2u32 {
+            let (flo, fhi) = tc.fx.at(a + 2 + q);
+            for r in flo..fhi {
+                if tc.fx.kind.as_slice()[r] == tc_facts.T_BUILTIN { builtin = true; }
+            }
+        }
+        let p = if builtin then param_at(sg, tree, t, it, base, n, p_rows) else NONE;
+        if p != NONE && dom.g_kind.as_slice()[dom.p_gens.as_slice()[p as usize] as usize] == GK_SLICE { return (p, dom.p_gens.as_slice()[p as usize], true); }
+    }
+    return (NONE, NONE, false);
+}
+
+fn const_atom(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, n: usize) -> (bool, I128) {
+    let (a, te, nk) = (tree.tok.as_slice()[n], tree.tok_end.as_slice()[n], consteval.kind(tree, n));
+    if te <= a { return (false, i128_u64(0)); }
+    let end = te - 1;
+    if nk == node_kinds.KIND_PRIMARY && consteval.tk(t, a) == terminals.T_INT_LIT && end == a {
+        let raw = consteval.tok_text(t, set, cut, it, a, false);
+        let (_, _, suf) = consteval.parse_int(raw);
+        let (wh, wl) = if suf != 0xff && suf != 100 then consteval.parse_wide(raw) else (SIGN, 0);
+        return (wh < SIGN, I128.{ hi: wh, lo: wl });
+    }
+    if (nk == node_kinds.KIND_PRIMARY || nk == node_kinds.KIND_POSTFIX) && ident_dot_chain(t, a, end) {
+        let (flo, fhi) = tc.fx.at(end);
+        for r in flo..fhi {
+            if tc.fx.kind.as_slice()[r] == tc_facts.T_GLOBAL {
+                let cd = tc.fx.decl.as_slice()[r];
+                let vid = if ds.kind.as_slice()[cd as usize] == decls.DK_CONST && sg.cx.consts.state.as_slice()[cd as usize] == consteval.CV_OK then sg.cx.consts.val.as_slice()[cd as usize] else NONE;
+                if vid != NONE && sg.cx.consts.kind_of(vid) == consteval.VK_INT {
+                    let (cneg, cmag) = sg.cx.consts.scalar_of(vid);
+                    return (true, i128_sign_mag(cneg, cmag));
+                }
+                return (false, i128_u64(0));
+            }
+        }
+    }
+    return (false, i128_u64(0));
+}
+
+fn constant(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, n0: usize) -> (bool, I128) {
+    let (mut n, mut neg_cnt) = (peel_expr(tree, t, base, n0), 0u32);
+    while consteval.kind(tree, n) == node_kinds.KIND_UNARY && consteval.tk(t, tree.tok.as_slice()[n]) == terminals.T_MINUS && tree.kids.row(n).len() == 1 {
+        neg_cnt = neg_cnt + 1;
+        n = peel_expr(tree, t, base, base + tree.kids.row(n)[0] as usize);
+    }
+    let (mut has, mut cur) = const_atom(tc, sg, ds, set, t, cut, tree, it, n);
+    for _ in 0..neg_cnt {
+        let (ok, nv) = i128_step(cur, 2);
+        has = has && ok;
+        cur = nv;
+    }
+    return (has, cur);
+}
+fn cmp_bounds(op: u8, k: I128) -> (bool, bool, I128, I128) {
+    let ((ok_m, km), (ok_p, kp)) = (i128_step(k, 1), i128_step(k, 0));
+    if op == terminals.T_LT { return (true, true, if ok_m then I128_MIN else i128_u64(1), if ok_m then km else i128_u64(0)); }
+    if op == terminals.T_LT_EQ { return (true, true, I128_MIN, k); }
+    if op == terminals.T_GT { return (true, false, if ok_p then kp else i128_u64(1), if ok_p then I128_MAX else i128_u64(0)); }
+    if op == terminals.T_GT_EQ { return (true, false, k, I128_MAX); }
+    return (op == terminals.T_EQ_EQ, op == terminals.T_EQ_EQ, k, k);
+}
+fn range_conjunct(dom: &mut Domain, bounded: &mut [bool], tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, e: usize, p_rows: &[u32]) -> bool {
+    if consteval.kind(tree, e) != node_kinds.KIND_CMP_EXPR || tree.kids.row(e).len() < 3 { return false; }
+    let ks = tree.kids.row(e);
+    let (l, r) = (base + ks[0] as usize, base + ks[2] as usize);
+    let mut op = consteval.tk(t, tree.tok.as_slice()[base + ks[1] as usize]);
+    let (s0, g0, len0) = subject(dom, tc, sg, set, t, cut, tree, it, base, l, p_rows);
+    let (ok_r, kr) = if s0 != NONE then constant(tc, sg, ds, set, t, cut, tree, it, base, r) else (false, i128_u64(0));
+    let (s1, g1, len1) = if ok_r then (NONE, NONE, false) else subject(dom, tc, sg, set, t, cut, tree, it, base, r, p_rows);
+    let (ok_l, kl) = if !ok_r && s1 != NONE then constant(tc, sg, ds, set, t, cut, tree, it, base, l) else (false, i128_u64(0));
+    if !ok_r && !ok_l { return false; }
+    let (sp, target_g, is_len, k) = if ok_r then (s0, g0, len0, kr) else (s1, g1, len1, kl);
+    if !ok_r { op = if op == terminals.T_LT then terminals.T_GT else if op == terminals.T_LT_EQ then terminals.T_GT_EQ else if op == terminals.T_GT then terminals.T_LT else if op == terminals.T_GT_EQ then terminals.T_LT_EQ else op; }
+    let (valid, upper, lo, hi) = cmp_bounds(op, k);
+    let gi = target_g as usize;
+    let gk = dom.g_kind.as_slice()[gi];
+    if !valid || ((gk != GK_INT || is_len) && (gk != GK_SLICE || !is_len)) { return false; }
+    let (olo, ohi) = (dom.g_lo.as_slice()[gi], dom.g_hi.as_slice()[gi]);
+    dom.g_lo.as_mut_slice()[gi] = if i128_le(lo, olo) then olo else lo;
+    dom.g_hi.as_mut_slice()[gi] = if i128_le(ohi, hi) then ohi else hi;
+    if gk == GK_SLICE && upper { bounded[sp as usize] = true; }
+    return true;
+}
+fn test_param_span(tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, base: usize, p: usize) -> (u32, u32, u32) {
+    let (sp, tn) = (consteval.child(tree, base, p, node_kinds.KIND_SELF_PARAM), consteval.child(tree, base, p, node_kinds.KIND_TYPE));
+    return diag_tc.node_span(tree, lx, set, t, if sp != NONE then sp else if tn != NONE then tn else p as% u32);
+}
+fn emit_size_diag(diags: &mut diag.Diags, buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], pt: u32, pf: u32, ps_off: u32, pz: u32) -> (bool, bool) {
+    buf.clear();
+    diag_sigs.display(buf, sg, ds, nm, sc, pt);
+    diags.begin(214, "size");
+    diags.arg("type", buf.as_slice());
+    diags.end(pf, ps_off, pz);
+    return (false, true);
+}
+
+fn check_param(diags: &mut diag.Diags, dom: &mut Domain, buf: &mut vec.Vec<u8>, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, sc: &[u32], me: u32, it: u32, base: usize, p: usize, pt: u32) -> (bool, bool) {
+    if pt == ERR || sg.cx.tab.has_err(pt) { return (false, false); }
+    let (pf, ps_off, pz) = test_param_span(tree, lx, set, t, base, p);
+    let inner = if sg.cx.tab.tag_of(pt) == types.TK_REF && sg.cx.tab.a_of(pt) == 0 then sg.cx.tab.b_of(pt) else ERR;
+    let size_t = if inner != ERR && sg.cx.tab.tag_of(inner) == types.TK_SLICE && sg.cx.tab.b_of(inner) == 0 && sg.cx.tab.x(inner).len() == 0 then sg.cx.tab.a_of(inner) else pt;
+    if exceeds_max_cells(sg, size_t) { return emit_size_diag(diags, buf, sg, ds, nm, sc, pt, pf, ps_off, pz); }
+    let (gid, ek, en, ea) = param_gen(dom, sg, ds, md, nm, sc, me, pt);
+    if ek == NG_OK {
+        dom.add_param(consteval.tok_text(t, set, cut, it, tree.tok.as_slice()[p], false), gid);
+        return (true, false);
+    }
+    buf.clear();
+    diag_sigs.display(buf, sg, ds, nm, sc, pt);
+    diags.begin(214, if ek == NG_TYPE then "" else if ek == NG_FIELD then "field" else "private");
+    diags.arg("type", buf.as_slice());
+    if ek != NG_TYPE { diags.arg("name", en.as_slice()); }
+    if ek != NG_TYPE { diags.arg(if ek == NG_FIELD then "inner" else "module", ea.as_slice()); }
+    diags.end(pf, ps_off, pz);
+    return (false, true);
+}
+
+pub fn check_test_decl(diags: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32) -> Option<Domain> {
+    if (ds.flags.as_slice()[d as usize] & decls.F_TEST) == 0 || (tc.fx.body.as_slice()[d as usize] & tc_facts.B_CHECKED) == 0 { return Option.None; }
+    let (it, nd) = (ds.item.as_slice()[d as usize], ds.node.as_slice()[d as usize]);
+    if it == NONE || nd == NONE || !tree.ok(it as usize) { return Option.None; }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let g = base + nd as usize;
+    let pn = consteval.child(tree, base, g, node_kinds.KIND_PARAMS);
+    if pn == NONE { return Option.None; }
+    let (mut p_rows, pks) = (vec.Vec::<u32>.new(), tree.kids.row(pn as usize));
+    for j in 0..pks.len() {
+        let c = base + pks[j] as usize;
+        if consteval.kind(tree, c) == node_kinds.KIND_PARAM { p_rows.push(c as% u32); }
+    }
+    if p_rows.len() == 0 { return Option.None; }
+    let sc_obj = sigs.scope_of(&sg.cx, ds, d, NONE);
+    let (sc, ret, mut ok, mut reported) = ([sc_obj.par_lo, sc_obj.par_hi, sc_obj.own_lo, sc_obj.own_hi], sg.cx.ty.as_slice()[d as usize], true, false);
+    if ret != sg.cx.tab.unit() && ret != ERR && !sg.cx.tab.has_err(ret) {
+        let rc = consteval.child(tree, base, g, node_kinds.KIND_RET_CLAUSE);
+        let rn = if rc != NONE then consteval.child(tree, base, rc as usize, node_kinds.KIND_TYPE) else NONE;
+        let (rf, rs, rz) = if rn != NONE then diag_tc.node_span(tree, lx, set, t, rn) else modules.tok_span(lx, set, t, tree.tok.as_slice()[g]);
+        diags.begin(214, "ret");
+        diags.end(rf, rs, rz);
+        ok = false;
+        reported = true;
+    }
+    let (me, mut dom, mut buf) = (ds.module.as_slice()[d as usize], Domain.new(), vec.Vec::<u8>.new());
+    for i in 0..p_rows.len() {
+        let sig_ps = sg.params.row(d as usize);
+        let pt = if i < sig_ps.len() then sig_ps[i] else ERR;
+        let (pok, prep) = check_param(diags, &mut dom, &mut buf, sg, ds, md, nm, lx, set, t, cut, tree, &sc, me, it, base, p_rows.as_slice()[i] as usize, pt);
+        if !pok { ok = false; }
+        if prep { reported = true; }
+    }
+    if !ok {
+        let bf = tc.fx.body.as_slice()[d as usize];
+        if reported { tc.fx.body.as_mut_slice()[d as usize] = bf | tc_facts.B_ERROR; }
+        return Option.None;
+    }
+    let (mut conj, mut stk, fks) = (vec.Vec::<u32>.new(), vec.Vec::<u32>.new(), tree.kids.row(g));
+    for j in 0..fks.len() {
+        let cl = base + fks[j] as usize;
+        if consteval.kind(tree, cl) == node_kinds.KIND_REQUIRES && tree.kids.row(cl).len() > 0 { stk.push((base + tree.kids.row(cl)[0] as usize) as% u32); }
+        while stk.len() > 0 {
+            let e = stk.as_slice()[stk.len() - 1] as usize;
+            stk.truncate(stk.len() - 1);
+            let (ks, pi) = (tree.kids.row(e), paren_inner(tree, t, base, e));
+            if consteval.kind(tree, e) == node_kinds.KIND_AND_EXPR {
+                for q in 0..ks.len() { stk.push((base + ks[ks.len() - 1 - q] as usize) as% u32); }
+            }
+            if consteval.kind(tree, e) != node_kinds.KIND_AND_EXPR && pi != NONE { stk.push(pi); }
+            if consteval.kind(tree, e) != node_kinds.KIND_AND_EXPR && pi == NONE { conj.push(e as% u32); }
+        }
+    }
+    let mut bounded = col.filled(dom.params_len(), false);
+    for j in 0..conj.len() {
+        if !range_conjunct(&mut dom, bounded.as_mut_slice(), tc, sg, ds, set, t, cut, tree, it, base, conj.as_slice()[j] as usize, p_rows.as_slice()) { dom.filters = dom.filters + 1; }
+    }
+    let (_, _, _, sc_vals) = dom.metrics();
+    for i in 0..dom.params_len() {
+        let pg = dom.p_gens.as_slice()[i];
+        let (pf, ps_off, pz) = test_param_span(tree, lx, set, t, base, p_rows.as_slice()[i] as usize);
+        let unb = dom.g_kind.as_slice()[pg as usize] == GK_SLICE && !bounded.as_slice()[i];
+        if unb {
+            diags.begin(214, "unbounded");
+            diags.arg("name", dom.p_names.row(i));
+            diags.end(pf, ps_off, pz);
+        }
+        if !unb && sc_vals.as_slice()[pg as usize] > MAX_SCALARS { let _ = emit_size_diag(diags, &mut buf, sg, ds, nm, &sc, sg.params.row(d as usize)[i], pf, ps_off, pz); }
+        if unb || sc_vals.as_slice()[pg as usize] > MAX_SCALARS { ok = false; }
+        if unb || sc_vals.as_slice()[pg as usize] > MAX_SCALARS { reported = true; }
+    }
+    let bf = tc.fx.body.as_slice()[d as usize];
+    if !ok && reported { tc.fx.body.as_mut_slice()[d as usize] = bf | tc_facts.B_ERROR; }
+    return if ok then Option.Some(dom) else Option.None;
+}
+pub fn check_tests(diags: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+    for d in 0..ds.kind.len() { let _ = check_test_decl(diags, tc, sg, ds, md, nm, lx, set, t, cut, tree, d as% u32); }
+}
