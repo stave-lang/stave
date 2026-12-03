@@ -1597,16 +1597,38 @@ fn alias_expansion_bounds_and_missing_turbofish() {
         type S<T> = soa.Soa<T>;\n\
         struct Owns { pub v: vec.Vec<u8> }\n\
         struct Boxed<T: Copy> { pub v: T }\n\
+        type BoxA<T> = Boxed<T>;\n\
+        type Id<T> = T;\n\
+        type DropIt<X> = u32;\n\
+        struct Pair<A: Copy, B> { pub a: A, pub b: B }\n\
+        impl<A: Copy, B> Pair<A, B> { fn make() -> u32 { return 2; } }\n\
+        type NestPair<T> = Pair<u32, Pair<T, u32>>;\n\
+        trait Tr<T> {}\n\
+        view struct Wrap<T: view> { pub v: T }\n\
+        impl<X: view> Wrap<X> {\n\
+            fn go<T: Tr<sync.Mutex<X, 0>>>() {}\n\
+        }\n\
         enum E<T: Sync> { Unit, Val(T) }\n\
         fn sig_view(x: &M<&u32>) {}\n\
         fn sig_soa_scalar(x: &S<u32>) {}\n\
         fn sig_soa_nonflat(x: &S<Owns>) {}\n\
         fn sig_adt_bound(x: Boxed<Owns>) {}\n\
         fn sig_adt_gen<U>(x: Boxed<U>) {}\n\
+        fn sig_alias_gen<U>(x: BoxA<U>) {}\n\
+        fn sig_discarded_alias(x: DropIt<M<&u32>>) {}\n\
+        fn sig_discarded_adt_alias(x: DropIt<BoxA<Owns>>) {}\n\
+        fn bad_view_in_bound<U: view, T: Tr<sync.Mutex<U, 0>>>() {}\n\
         fn expr_missing_turbofish() {\n\
             let _a = M;\n\
             let _b = M.{};\n\
             let _c = M();\n\
+        }\n\
+        fn expr_nest_pair() {\n\
+            let _n = NestPair::<Owns>.make();\n\
+        }\n\
+        fn expr_discarded() {\n\
+            let _x: DropIt<Boxed<Id<Owns>>> = 0u32;\n\
+            let _y = 0u32 as DropIt<BoxA<Owns>>;\n\
         }\n\
         fn expr_unit_variant() {\n\
             let _u = E::<cell.Cell<u32>>.Unit;\n\
@@ -1628,7 +1650,10 @@ fn alias_expansion_bounds_and_missing_turbofish() {
         .collect();
     assert_eq!(
         codes,
-        vec!["E0414", "E0910", "E1407", "E0901", "E0901", "E0201", "E0201", "E0201", "E0901"],
+        vec![
+            "E0414", "E0414", "E0910", "E1407", "E0901", "E0901", "E0901", "E0414", "E0901", "E0414",
+            "E0201", "E0201", "E0201", "E0901", "E0901", "E0901", "E0901",
+        ],
         "{:?}",
         describe(&p, &tc)
     );
@@ -1698,15 +1723,20 @@ fn inherent_impl_via_type_alias_reports_duplicate_method() {
         struct S { pub x: u32 }\n\
         type A = S;\n\
         type Id<T> = T;\n\
+        type Outer<T> = Id<T>;\n\
         type B = Id<S>;\n\
+        type U = u32;\n\
         impl A { fn one(&self) -> u32 { return self.x; } }\n\
-        impl S { fn one(&self) -> u32 { return self.x; } fn two(&self) -> u32 { return self.x; } }\n\
+        impl S { fn one(&self) -> u32 { return self.x; } fn two(&self) -> u32 { return self.x; } fn three(&self) -> u32 { return self.x; } }\n\
         impl B { fn two(&self) -> u32 { return self.x; } }\n\
+        impl Outer<S> { fn three(&self) -> u32 { return self.x; } }\n\
+        impl U { fn dup_p(&self) -> u32 { return *self; } }\n\
+        impl u32 { fn dup_p(&self) -> u32 { return *self; } }\n\
         fn main() -> i32 { return 0; }\n";
     let (p, tc) = mem(src);
     let diags = tc.all_diagnostics(&p);
     let e0105: Vec<_> = diags.iter().filter(|d| d.code() == "E0105").collect();
-    assert_eq!(e0105.len(), 2, "{:?}", describe(&p, &tc));
+    assert_eq!(e0105.len(), 4, "{:?}", describe(&p, &tc));
 }
 
 #[test]

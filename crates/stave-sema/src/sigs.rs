@@ -495,6 +495,10 @@ pub(crate) trait LowerHost: Interner {
     fn subst_alias(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
         self.subst(target, args, None)
     }
+    /// Bounded substitution for a discarded alias application (outside the declaration budget).
+    fn subst_discarded(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
+        self.subst(target, args, None)
+    }
     /// [`crate::types::subst_height`] of alias target `target` with `args`.
     fn alias_height(&mut self, target: TypeId, args: &[GArg]) -> u32 {
         crate::types::subst_height(&*self, target, args)
@@ -755,15 +759,17 @@ fn lower_base<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32, ret_pos: bool) -
                     let Some(args) = lower_gargs_used(h, env, gargs_node, &shape, n, &used) else {
                         return h.error_ty();
                     };
-                    if DISCARDED.with(|c| c.get()) > 0 && h.has_params(target) {
-                        return h.error_ty();
-                    }
+                    let discarded = DISCARDED.with(|c| c.get()) > 0 && h.has_params(target);
                     // Checked before substituting, which stops at the limit.
                     if h.alias_height(target, &args) > crate::typedepth::MAX_TYPE_DEPTH {
                         too_deep(h, &icx, n);
                         return h.error_ty();
                     }
-                    let t = h.subst_alias(target, &args);
+                    let t = if discarded {
+                        h.subst_discarded(target, &args)
+                    } else {
+                        h.subst_alias(target, &args)
+                    };
                     if !ret_pos && t == h.fixed_ty(ids::NEVER) {
                         e0209(h, &icx, n);
                         return h.error_ty();
@@ -791,17 +797,18 @@ fn too_deep<H: LowerHost>(h: &mut H, icx: &ItemCx<'_>, n: u32) {
 
 /// An ADT or alias application lowered in a signature, checked once all impls and ADTs are built.
 pub(crate) enum SigTypeUse {
-    Adt { span: Span, def: DeclId, args: Vec<GArg>, owner: DeclId, in_bound: bool },
-    Alias { span: Span, target: TypeId, args: Vec<GArg>, owner: DeclId, in_bound: bool },
+    Adt { span: Span, def: DeclId, args: Vec<GArg>, owner: DeclId },
+    Alias { span: Span, target: TypeId, args: Vec<GArg>, owner: DeclId },
 }
 
-/// Walks `target` (before substitution) and invokes `f(tys, def, substituted_args, param_mask)`
-/// for each distinct `TypeKind::Adt` inside `target` whose arguments hold an alias parameter.
+/// Walks `target` (before substitution) and invokes
+/// `f(tys, def, substituted_args, param_mask, is_root)` for each distinct `TypeKind::Adt` inside
+/// `target` whose arguments hold an alias parameter (`is_root` holds for `target` itself).
 pub(crate) fn visit_alias_adts<I: Interner + ?Sized>(
     tys: &mut I,
     target: TypeId,
     args: &[GArg],
-    mut f: impl FnMut(&mut I, DeclId, Vec<GArg>, Vec<bool>),
+    mut f: impl FnMut(&mut I, DeclId, Vec<GArg>, Vec<bool>, bool),
 ) {
     if !tys.has_params(target) {
         return;
@@ -829,7 +836,7 @@ pub(crate) fn visit_alias_adts<I: Interner + ?Sized>(
                 }
             }
             if mask.iter().any(|&b| b) {
-                f(tys, def, sub_args, mask);
+                f(tys, def, sub_args, mask, x == target);
             }
         }
         kids.clear();
@@ -1405,6 +1412,14 @@ impl<'p> LowerHost for SigBuilder<'p> {
         t
     }
 
+    fn subst_discarded(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
+        if self.created.over && self.count_decl.is_some() {
+            return ids::ERROR;
+        }
+        let mut tmp = Created::new(crate::typedepth::MAX_TYPE_DEPTH as usize * 4);
+        crate::types::subst_counted(self, target, args, &mut tmp)
+    }
+
     fn report(&mut self, d: Option<Diagnostic>) {
         self.diags.extend(d);
     }
@@ -1440,23 +1455,11 @@ impl<'p> LowerHost for SigBuilder<'p> {
 
     fn adt_site(&mut self, span: Span, def: DeclId, args: &[GArg]) {
         let _ = self.adt_generics(def);
-        self.type_uses.push(SigTypeUse::Adt {
-            span,
-            def,
-            args: args.to_vec(),
-            owner: self.owner_decl,
-            in_bound: self.bound_scope.is_some(),
-        });
+        self.type_uses.push(SigTypeUse::Adt { span, def, args: args.to_vec(), owner: self.owner_decl });
     }
 
     fn alias_site(&mut self, span: Span, target: TypeId, args: &[GArg]) {
-        self.type_uses.push(SigTypeUse::Alias {
-            span,
-            target,
-            args: args.to_vec(),
-            owner: self.owner_decl,
-            in_bound: self.bound_scope.is_some(),
-        });
+        self.type_uses.push(SigTypeUse::Alias { span, target, args: args.to_vec(), owner: self.owner_decl });
     }
 }
 

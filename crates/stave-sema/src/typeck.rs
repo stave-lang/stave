@@ -3246,6 +3246,11 @@ impl sigs::LowerHost for Ck<'_> {
         self.generics.get(idx as usize).filter(|g| g.is_const).map(|g| g.const_ty)
     }
 
+    fn subst_discarded(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
+        let mut tmp = crate::types::Created::new(crate::typedepth::MAX_TYPE_DEPTH as usize * 4);
+        crate::types::subst_counted(self, target, args, &mut tmp)
+    }
+
     fn vector_width(&mut self, span: Span, ty: &str, bits: u32) {
         self.gate_width_of(span, ty, bits);
     }
@@ -3261,7 +3266,7 @@ impl sigs::LowerHost for Ck<'_> {
 
     fn alias_site(&mut self, span: Span, target: TypeId, args: &[GArg]) {
         let mut sites = Vec::new();
-        sigs::visit_alias_adts(&mut self.tys, target, args, |_, def, sub_args, mask| {
+        sigs::visit_alias_adts(&mut self.tys, target, args, |_, def, sub_args, mask, _| {
             sites.push((def, sub_args, mask));
         });
         let genv = self.generics;
@@ -3344,16 +3349,15 @@ fn check_sig_type_uses(
     let mut out = Vec::new();
     for u in uses {
         match u {
-            sigs::SigTypeUse::Adt { span, def, args, owner, in_bound } => {
+            sigs::SigTypeUse::Adt { span, def, args, owner } => {
                 let gens = sigs_table.generics(*def);
                 let bound_env = owner.get().map_or(&[][..], |o| sigs_table.generics(o));
-                let view_env = if *in_bound { &[] } else { bound_env };
                 let skip_param_bounds =
                     owner.get().and_then(|o| prog.decl(o)).is_some_and(|x| x.kind == DeclKind::TypeAlias);
                 out.extend(crate::expr::check_generic_bounds(
                     &w,
                     tys,
-                    view_env,
+                    bound_env,
                     bound_env,
                     *span,
                     *def,
@@ -3364,13 +3368,12 @@ fn check_sig_type_uses(
                     skip_param_bounds,
                 ));
             }
-            sigs::SigTypeUse::Alias { span, target, args, owner, in_bound } => {
+            sigs::SigTypeUse::Alias { span, target, args, owner } => {
                 let bound_env = owner.get().map_or(&[][..], |o| sigs_table.generics(o));
-                let view_env = if *in_bound { &[] } else { bound_env };
                 let skip_param_bounds =
                     owner.get().and_then(|o| prog.decl(o)).is_some_and(|x| x.kind == DeclKind::TypeAlias);
                 let mut sites = Vec::new();
-                sigs::visit_alias_adts(tys, *target, args, |_, def, sub_args, mask| {
+                sigs::visit_alias_adts(tys, *target, args, |_, def, sub_args, mask, _| {
                     sites.push((def, sub_args, mask));
                 });
                 for (def, sub_args, mask) in sites {
@@ -3378,7 +3381,7 @@ fn check_sig_type_uses(
                     out.extend(crate::expr::check_generic_bounds(
                         &w,
                         tys,
-                        view_env,
+                        bound_env,
                         bound_env,
                         *span,
                         def,

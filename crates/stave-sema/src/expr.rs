@@ -1893,9 +1893,8 @@ impl<'a> Ck<'a> {
                                             &mut self.tys,
                                             target,
                                             &args,
-                                            |tys, def, sub_args, mask| {
-                                                if !matches!(tys.kind(target), TypeKind::Adt { def: td, .. } if *td == def)
-                                                {
+                                            |_, def, sub_args, mask, is_root| {
+                                                if !is_root {
                                                     sites.push((def, sub_args, mask));
                                                 }
                                             },

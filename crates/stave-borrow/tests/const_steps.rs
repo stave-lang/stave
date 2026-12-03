@@ -23,6 +23,8 @@ const KW: W = W.{ inner: P.{ a: 2 }, ps: [P.{ a: 3 }, P.{ a: 4 }] };
 const KO: Option<u32> = Option.Some(5);
 
 fn inc(x: u32) -> u32 { return x + 1; }
+trait Twice { fn twice(&self, x: u32) -> u32; }
+impl Twice for fn(u32) -> u32 { fn twice(&self, x: u32) -> u32 { let f = *self; return f(f(x)); } }
 
 fn method() -> u32 { let d = KP.mk_d(); return d.id; }
 fn field() -> u32 { let d = KW.inner.mk_d(); return d.id; }
@@ -30,6 +32,7 @@ fn index() -> u32 { let d = KW.ps[1].mk_d(); return d.id; }
 fn query() -> u32 { return size_of::<u64>().pk(); }
 fn try_step() -> Option<u32> { let x = KO?; return Option.Some(x); }
 fn fn_value() -> u32 { return (inc)(1); }
+fn fn_item_method() -> u32 { return inc.twice(1); }
 
 fn main() -> i32 { return 0; }
 ";
@@ -91,6 +94,7 @@ fn a_constant_a_step_takes_has_its_own_type_and_key() {
         ("query", "int u size", "int u 32"),
         ("try_step", "adt", "int u 32"),
         ("fn_value", "fntype", "int u 32"),
+        ("fn_item_method", "fntype", "int u 32"),
     ];
     for (name, recv, made) in cases {
         let text = &mir[&root_fn(&p, name)];

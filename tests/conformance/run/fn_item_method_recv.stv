@@ -1,0 +1,54 @@
+//~ STDOUT fn_item_method_recv.stdout
+//~ EXIT 0
+// Trait methods on function types accept bare, parenthesized, generic, and type-associated
+// function items as receivers.
+import std.io;
+
+trait Twice {
+    fn by_ref(&self, x: u32) -> u32;
+    fn by_mut(&mut self, x: u32) -> u32;
+    fn by_val(self, x: u32) -> u32;
+}
+
+impl Twice for fn(u32) -> u32 {
+    fn by_ref(&self, x: u32) -> u32 {
+        let f = *self;
+        return f(f(x));
+    }
+
+    fn by_mut(&mut self, x: u32) -> u32 {
+        let f = *self;
+        return f(f(x)) + 1;
+    }
+
+    fn by_val(self, x: u32) -> u32 {
+        return self (self (x)) + 2;
+    }
+}
+
+fn inc(x: u32) -> u32 {
+    return x + 1;
+}
+
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+struct Math {}
+
+impl Math {
+    fn triple(x: u32) -> u32 {
+        return x * 3;
+    }
+}
+
+fn main() -> i32 {
+    let a = inc.by_ref(5);
+    let b = inc.by_mut(5);
+    let c = inc.by_val(5);
+    let d = (inc).by_ref(5);
+    let e = id::<u32>.by_ref(9);
+    let f = Math.triple.by_ref(2);
+    io.print(f"{a} {b} {c} {d} {e} {f}\n");
+    return 0;
+}

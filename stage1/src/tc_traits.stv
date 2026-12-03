@@ -119,12 +119,43 @@ impl Tq {
     // Whether type t implements trait tr (without arguments) in environment e.
     pub fn holds(&mut self, sg: &sigs.Sigs, e: u32, t: u32, tr: u32) -> u8 {
         let none = vec.Vec::<u32>.new();
-        let g = self.tr.goal_env(&sg.cx.tab, e, t, tr, none.as_slice());
+        return self.holds_args(sg, e, t, tr, none.as_slice());
+    }
+
+    // Whether type t implements trait tr with `args` (3 words each) in environment e.
+    pub fn holds_args(&mut self, sg: &sigs.Sigs, e: u32, t: u32, tr: u32, args: &[u32]) -> u8 {
+        let g = self.tr.goal_env(&sg.cx.tab, e, t, tr, args);
         if !self.tr.decided(g) {
             self.pending = true;
             return A_WAIT;
         }
         return if self.tr.is(g) then A_YES else A_NO;
+    }
+
+    // Whether type v implements bound row bx (`sg`) with `sub_args` substituted for params
+    // (`sf` substituted for `Self` when not NONE) in environment e.
+    pub fn bound_holds(&mut self, sg: &mut sigs.Sigs, e: u32, v: u32, bx: usize, sub_args: &[u32], sf: u32) -> u8 {
+        let tr = sg.b_trait.as_slice()[bx];
+        let ba = sg.b_args.row(bx);
+        if ba.len() == 0 { return self.holds(sg, e, v, tr); }
+        let mut raw = vec.Vec::<u32>.new();
+        raw.extend_from_slice(ba);
+        let mut bargs = vec.Vec::<u32>.new();
+        traits.subst_args(&mut sg.cx.tab, raw.as_slice(), sub_args, &mut bargs);
+        let mut k: usize = 0;
+        while k + 2 < bargs.len() {
+            if bargs.as_slice()[k] == types.GA_TYPE {
+                let mut gx = bargs.as_slice()[k + 1];
+                if sf != NONE && sf != ERR && sg.cx.tab.tag_of(sf) != types.TK_SELF { gx = subst_self(&mut sg.cx.tab, gx, sf); }
+                if gx == NONE || gx == ERR || consteval.has_error(&sg.cx.tab, gx) { return A_NO; }
+                if sg.cx.tab.holds_param(gx) && has_self(&sg.cx.tab, gx) { return A_NO; }
+                bargs.as_mut_slice()[k + 1] = gx;
+            } else if bargs.as_slice()[k] == types.GA_ERROR {
+                return A_NO;
+            }
+            k = k + 3;
+        }
+        return self.holds_args(sg, e, v, tr, bargs.as_slice());
     }
 
     // Whether type t (no generic params) has a layout, stage0's `layout_of`.
@@ -235,6 +266,22 @@ pub fn subst_self(tab: &mut types.Table, ty: u32, s: u32) -> u32 {
         done.truncate(n - 1);
     }
     return memo(mk.as_slice(), mv.as_slice(), ty);
+}
+
+fn has_self(tab: &types.Table, ty: u32) -> bool {
+    let mut stack = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    stack.push(ty);
+    while stack.len() > 0 {
+        let n = stack.len() - 1;
+        let u = stack.as_slice()[n];
+        stack.truncate(n);
+        if u == ERR || u == NONE || !tab.holds_param(u) { continue; }
+        if tab.tag_of(u) == types.TK_SELF { return true; }
+        tab.kids(u, &mut kids);
+        stack.extend_from_slice(kids.as_slice());
+    }
+    return false;
 }
 
 fn memo(mk: &[u32], mv: &[u32], u: u32) -> u32 {

@@ -461,7 +461,11 @@ impl lw.Lower {
                 return;
             }
             let cargs = mem.replace(&mut self.cargs, vec.Vec::<u32>.new());
-            let ty = self.nty(x, n);
+            let mut ty = self.nty(x, n);
+            if ty == NONE && self.going() {
+                let ft = x.fx.val.as_slice()[r as usize];
+                if self.is_type(ft) { ty = self.sub(x, ft); }
+            }
             if !self.going() {
                 self.cargs = cargs;
                 self.never_value();

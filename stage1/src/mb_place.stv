@@ -1014,12 +1014,18 @@ impl mb.Builder {
     fn const_ty(&self, x: &mb.In, n: usize, c: usize, p: u32) -> u32 {
         let u = self.cw(c, C_U);
         let mut ty = NONE;
-        if u != NONE && x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_LOCAL && x.ds.kind.as_slice()[x.sg.cx.uses.target.as_slice()[u as usize] as usize] == decls.DK_CONST {
-            let r = x.fx.find(p - 1);
-            if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_GLOBAL { ty = x.fx.val.as_slice()[r as usize]; }
-        } else {
-            let prim = self.base + x.tree.kids.row(n)[0] as usize;
-            if p == x.tree.tok_end.as_slice()[prim] { ty = x.nty[prim]; }
+        let prim = self.base + x.tree.kids.row(n)[0] as usize;
+        if u != NONE && x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_LOCAL {
+            let dk = x.ds.kind.as_slice()[x.sg.cx.uses.target.as_slice()[u as usize] as usize];
+            if dk == decls.DK_CONST {
+                let r = x.fx.find(p - 1);
+                if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_GLOBAL { ty = x.fx.val.as_slice()[r as usize]; }
+            } else if dk == decls.DK_FN || dk == decls.DK_METHOD {
+                let r = x.fx.find(x.tree.tok_end.as_slice()[prim] - 1);
+                if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_FN { ty = x.fx.val.as_slice()[r as usize]; }
+            }
+        } else if p == x.tree.tok_end.as_slice()[prim] {
+            ty = x.nty[prim];
         }
         return if mb_core.is_ty(ty) then ty else NONE;
     }

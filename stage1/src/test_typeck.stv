@@ -133,11 +133,14 @@ test fn error_adt_cascades_braced_arg_and_fat_ptr_casts() {
 }
 
 test fn alias_turbofish_pattern_ranges_and_const_subpatterns() {
-    let (d_alias, _) = check_diags("type M<T> = (T, T);\ntype U = u32;\nfn f() {\n    let _a = M;\n    let _b = U::<u8>;\n}\nfn main() {}\n");
-    debug.assert(d_alias.len() == 2, "missing and unexpected alias turbofish produce E0201");
+    let (d_alias, _) = check_diags("type M<T> = (T, T);\ntype U = u32;\nfn f() {\n    let _a = M;\n    let _b = U::<u8>;\n    let _c = U;\n}\nfn main() {}\n");
+    debug.assert(d_alias.len() == 3, "missing, unexpected turbofish, and 0-arg alias value produce E0201");
     for i in 0..d_alias.len() {
         debug.assert(d_alias.code.as_slice()[i] == 201, "E0201 expected");
     }
+
+    let (d_bad_alias, _) = check_diags("type Bad = Missing;\nfn f() {\n    let _d = Bad;\n}\nfn main() {}\n");
+    debug.assert(d_bad_alias.len() == 1 && d_bad_alias.code.as_slice()[0] == 201, "errored 0-arg alias value still emits E0201");
 
     let (d_pat, _) = check_diags("const K: u8 = 3;\nfn f(x: u8, y: f64, b: bool) -> u32 {\n    let r1 = match x {\n        1u64 => 1u32,\n        0..='a' => 2u32,\n        K(z) => 4u32,\n        0..=255 => 5u32,\n    };\n    let r_empty = match x {\n        5..5 => 1u32,\n        0..=255 => 2u32,\n    };\n    let r2 = match y {\n        1.0..=2.0 => 1u32,\n        _ => 0u32,\n    };\n    let r3 = match b {\n        false..=true => 1u32,\n        _ => 0u32,\n    };\n    return r1 + r_empty + r2 + r3;\n}\nfn main() {}\n");
     debug.assert(d_pat.len() == 6, "suffix, end kind, empty range, const subpattern, and float/bool range");
