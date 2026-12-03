@@ -95,12 +95,7 @@ fn push_inst(buf: &mut vec.Vec<u8>, parts: &[u32]) {
 
 // Instance id order: part by part, a prefix first.
 pub fn cmp_inst(a: &[u32], b: &[u32]) -> i32 {
-    let n = if a.len() < b.len() then a.len() else b.len();
-    for i in 0..n {
-        if a[i] != b[i] { return if a[i] < b[i] then -1 else 1; }
-    }
-    if a.len() == b.len() { return 0; }
-    return if a.len() < b.len() then -1 else 1;
+    return bytes.cmp_inst(a, b);
 }
 
 // Reads IR text src: the module and no faults, or the faults of the first failing step.

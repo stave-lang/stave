@@ -26,6 +26,11 @@ pub struct I128 {
 
 impl Copy for I128 {}
 
+pub const I128_ZERO: I128 = I128.{ hi: 0, lo: 0 };
+pub const I128_ONE: I128 = I128.{ hi: 0, lo: 1 };
+pub const I128_MIN: I128 = I128.{ hi: TOP, lo: 0 };
+pub const I128_MAX: I128 = I128.{ hi: 0x7fff_ffff_ffff_ffff, lo: ONES };
+
 fn neg_of(a: I128) -> bool {
     return (a.hi >> 63) == 1;
 }
@@ -47,6 +52,104 @@ fn less(a: I128, b: I128) -> bool {
 
 fn same(a: I128, b: I128) -> bool {
     return a.hi == b.hi && a.lo == b.lo;
+}
+
+pub fn i128_from_u64(v: u64) -> I128 {
+    return I128.{ hi: 0, lo: v };
+}
+
+pub fn i128_from_i64(v: i64) -> I128 {
+    return I128.{ hi: if v < 0 then ONES else 0, lo: v as% u64 };
+}
+
+pub fn i128_to_u64(a: I128) -> (bool, u64) {
+    return (a.hi == 0, a.lo);
+}
+
+pub fn i128_to_u32(a: I128) -> (bool, u32) {
+    return (a.hi == 0 && a.lo <= 0xffff_ffff, a.lo as% u32);
+}
+
+pub fn i128_is_neg(a: I128) -> bool {
+    return neg_of(a);
+}
+
+pub fn i128_eq(a: I128, b: I128) -> bool {
+    return same(a, b);
+}
+
+pub fn i128_lt(a: I128, b: I128) -> bool {
+    return less(a, b);
+}
+
+pub fn i128_le(a: I128, b: I128) -> bool {
+    return less(a, b) || same(a, b);
+}
+
+pub fn i128_cmp(a: I128, b: I128) -> i32 {
+    return if less(a, b) then -1 else if same(a, b) then 0 else 1;
+}
+
+// Whether |a| <= 2^64.
+pub fn i128_in_max_const(a: I128) -> bool {
+    return a.hi == 0 || a.hi == ONES || (a.hi == 1 && a.lo == 0);
+}
+
+pub fn i128_checked_neg(a: I128) -> (bool, I128) {
+    if a.hi == TOP && a.lo == 0 { return (false, I128_ZERO); }
+    return (true, negate(a));
+}
+
+pub fn i128_checked_add(a: I128, b: I128) -> (bool, I128) {
+    let s = add_wide(a, b);
+    let na = neg_of(a);
+    if na == neg_of(b) && neg_of(s) != na { return (false, I128_ZERO); }
+    return (true, s);
+}
+
+pub fn i128_checked_sub(a: I128, b: I128) -> (bool, I128) {
+    let s = add_wide(a, negate(b));
+    let na = neg_of(a);
+    if na != neg_of(b) && neg_of(s) != na { return (false, I128_ZERO); }
+    return (true, s);
+}
+
+// Exact signed 128-bit product, or (false, 0) on overflow outside i128.
+pub fn i128_checked_mul(a: I128, b: I128) -> (bool, I128) {
+    if (a.hi == 0 && a.lo == 0) || (b.hi == 0 && b.lo == 0) { return (true, I128_ZERO); }
+    let neg = neg_of(a) != neg_of(b);
+    let ua = if neg_of(a) then negate(a) else a;
+    let ub = if neg_of(b) then negate(b) else b;
+    if ua.hi != 0 && ub.hi != 0 { return (false, I128_ZERO); }
+    let (p0h, lo) = ua.lo.mul_wide(ub.lo);
+    let mut hi = p0h;
+    if ua.hi != 0 {
+        let (c, t) = ua.hi.mul_wide(ub.lo);
+        if c != 0 { return (false, I128_ZERO); }
+        let s = hi +% t;
+        if s < hi { return (false, I128_ZERO); }
+        hi = s;
+    }
+    if ub.hi != 0 {
+        let (c, t) = ub.hi.mul_wide(ua.lo);
+        if c != 0 { return (false, I128_ZERO); }
+        let s = hi +% t;
+        if s < hi { return (false, I128_ZERO); }
+        hi = s;
+    }
+    let ok = if neg then hi < TOP || (hi == TOP && lo == 0) else hi < TOP;
+    if !ok { return (false, I128_ZERO); }
+    let m = I128.{ hi: hi, lo: lo };
+    return (true, if neg then negate(m) else m);
+}
+
+pub fn i128_checked_mul_u32(a: I128, b: u32) -> (bool, I128) {
+    return i128_checked_mul(a, i128_from_u64(b as u64));
+}
+
+pub fn i128_int_range(bits: u8, signed: bool) -> (I128, I128) {
+    let t = IntTy.new(bits, signed);
+    return (t.min(), t.max());
 }
 
 // a * b, or None when it lies outside the i128 range. The factors are values of int types, in

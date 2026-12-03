@@ -1,21 +1,10 @@
-// The control flow of one body, computed once: the base passes add, move, and delete
-// instructions only, so it holds for every pass of `B` (contracts/opt-passes.md B4, B7).
+// The control flow of one body: reachability, CSR edges, unique-predecessor branch edges, DFS
+// postorder / RPO / back edges, Cooper-Harvey-Kennedy immediate dominators, dominator-tree DFS
+// intervals (tin / tout), and loop nesting depths.
 //
 // Blocks are local to the fn: block k is the model's block row `fn_blk_lo + k`.
-//
-// - `succ`: per reachable block, the targets of its terminator in order (`then`, `else`; the
-//   cases, then the default), one entry per edge; an unreachable block has none, and a target
-//   outside the body is no edge. `pred`: per block, the reachable blocks with an edge into it,
-//   ascending, one entry per edge.
-// - The depth-first search from b0 visits successors in `succ` order. `post` is its postorder,
-//   `rpo` the reverse; an edge into a block still on the search's stack is a back edge.
-// - `idom`: the immediate dominator of every reachable block (b0: itself; unreachable: NONE);
-//   `kid`: the dominator tree's children of each block, ascending.
-// - `depth` (B7): per back edge l -> h, h and every block that reaches l over `pred` without
-//   passing h count one, at most 255. On a reducible body these are the natural loops of the
-//   edges whose head dominates their tail.
-import ir.canon;
-import ir.model;
+import canon;
+import model;
 import prims.col;
 import prims.scan;
 import std.idx;
@@ -30,6 +19,8 @@ pub struct Cfg {
     pub succ: vec.Vec<u32>,
     pub pred_off: vec.Vec<u32>,
     pub pred: vec.Vec<u32>,
+    pub single_from: vec.Vec<u32>,
+    pub single_then: vec.Vec<bool>,
     pub post: vec.Vec<u32>,
     pub rpo: vec.Vec<u32>,
     pub back_from: vec.Vec<u32>,
@@ -37,7 +28,45 @@ pub struct Cfg {
     pub idom: vec.Vec<u32>,
     pub kid_off: vec.Vec<u32>,
     pub kid: vec.Vec<u32>,
+    pub tin: vec.Vec<u32>,
+    pub tout: vec.Vec<u32>,
     pub depth: vec.Vec<u8>,
+}
+
+// Depth-first search from b0 over CSR adjacency `(off, succ)`, successors in row order: appends
+// postorder to `post`, and edges whose target is currently active on the DFS stack to `back_from`
+// / `back_to`.
+pub fn dfs_post(off: &[u32], succ: &[u32], nb: usize, post: &mut vec.Vec<u32>, back_from: &mut vec.Vec<u32>, back_to: &mut vec.Vec<u32>) {
+    if nb == 0 { return; }
+    let mut state = col.filled(nb, 0u8);
+    let mut sv = vec.Vec::<u32>.new();
+    let mut se = vec.Vec::<u32>.new();
+    state.as_mut_slice()[0] = 1;
+    sv.push(0);
+    se.push(off[0]);
+    while sv.len() > 0 {
+        let top = sv.len() - 1;
+        let x = sv.as_slice()[top] as usize;
+        let e = se.as_slice()[top];
+        if e < off[x + 1] {
+            se.as_mut_slice()[top] = e + 1;
+            let y = succ[e as usize];
+            let st = state.as_slice()[y as usize];
+            if st == 0 {
+                state.as_mut_slice()[y as usize] = 1;
+                sv.push(y);
+                se.push(off[y as usize]);
+            } else if st == 1 {
+                back_from.push(x as% u32);
+                back_to.push(y);
+            }
+            continue;
+        }
+        state.as_mut_slice()[x] = 2;
+        post.push(x as% u32);
+        sv.truncate(top);
+        se.truncate(top);
+    }
 }
 
 // The control flow of fn f's body.
@@ -51,6 +80,8 @@ pub fn of(m: &model.Module, f: usize) -> Cfg {
         succ: vec.Vec::<u32>.new(),
         pred_off: vec.Vec::<u32>.new(),
         pred: vec.Vec::<u32>.new(),
+        single_from: col.filled(nb, NONE),
+        single_then: col.filled(nb, false),
         post: vec.Vec::<u32>.with_capacity(nb),
         rpo: vec.Vec::<u32>.with_capacity(nb),
         back_from: vec.Vec::<u32>.new(),
@@ -58,12 +89,16 @@ pub fn of(m: &model.Module, f: usize) -> Cfg {
         idom: col.filled(nb, NONE),
         kid_off: vec.Vec::<u32>.new(),
         kid: vec.Vec::<u32>.new(),
+        tin: col.filled(nb, 0u32),
+        tout: col.filled(nb, 0u32),
         depth: col.filled(nb, 0u8),
     };
     g.edges(m, lo);
+    g.single_edges(m, lo);
     g.search();
     g.dominators();
     g.tree();
+    g.intervals();
     g.loop_depth();
     return g;
 }
@@ -79,6 +114,34 @@ impl Cfg {
 
     pub fn kids(&self, b: usize) -> &[u32] from self {
         return &self.kid.as_slice()[self.kid_off.as_slice()[b] as usize..self.kid_off.as_slice()[b + 1] as usize];
+    }
+
+    pub fn dominates(&self, a: usize, b: usize) -> bool {
+        if a >= self.nb || b >= self.nb { return false; }
+        let r = self.reach.as_slice();
+        if !r[a] || !r[b] { return false; }
+        let ti = self.tin.as_slice();
+        let to = self.tout.as_slice();
+        return ti[a] <= ti[b] && to[b] <= to[a];
+    }
+
+    // Returns (ok, cond_opnd_row, pol) if reachable non-entry block t enters solely via one edge
+    // of a `cbr` whose `then` and `else` targets differ.
+    pub fn edge_cond(&self, m: &model.Module, blo: usize, t: usize) -> (bool, u32, bool) {
+        if t == 0 || t >= self.nb { return (false, NONE, false); }
+        let u = self.single_from.as_slice()[t];
+        if u == NONE { return (false, NONE, false); }
+        let b = blo + u as usize;
+        if m.blk_tkind.as_slice()[b] != model.TM_CBR || m.blk_tgt_n.as_slice()[b] < 2 {
+            return (false, NONE, false);
+        }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        if m.tgt_blk.as_slice()[tl] == m.tgt_blk.as_slice()[tl + 1] {
+            return (false, NONE, false);
+        }
+        let top = m.blk_topnd.as_slice()[b];
+        if top == NONE { return (false, NONE, false); }
+        return (true, top, self.single_then.as_slice()[t]);
     }
 
     fn edges(&mut self, m: &model.Module, lo: usize) {
@@ -111,39 +174,26 @@ impl Cfg {
         }
     }
 
-    // The search: per block 0 unseen, 1 on the stack, 2 done.
-    fn search(&mut self) {
-        let nb = self.nb;
-        if nb == 0 { return; }
-        let mut state = col.filled(nb, 0u8);
-        let mut sv = vec.Vec::<u32>.new();
-        let mut se = vec.Vec::<u32>.new();
-        state.as_mut_slice()[0] = 1;
-        sv.push(0);
-        se.push(self.succ_off.as_slice()[0]);
-        while sv.len() > 0 {
-            let top = sv.len() - 1;
-            let x = sv.as_slice()[top] as usize;
-            let e = se.as_slice()[top];
-            if e < self.succ_off.as_slice()[x + 1] {
-                se.as_mut_slice()[top] = e + 1;
-                let y = self.succ.as_slice()[e as usize];
-                let st = state.as_slice()[y as usize];
-                if st == 0 {
-                    state.as_mut_slice()[y as usize] = 1;
-                    sv.push(y);
-                    se.push(self.succ_off.as_slice()[y as usize]);
-                } else if st == 1 {
-                    self.back_from.push(x as% u32);
-                    self.back_to.push(y);
+    fn single_edges(&mut self, m: &model.Module, lo: usize) {
+        for t in 1..self.nb {
+            let ps = self.preds(t);
+            if ps.len() != 1 { continue; }
+            let u = ps[0];
+            self.single_from.as_mut_slice()[t] = u;
+            let b = lo + u as usize;
+            if m.blk_tkind.as_slice()[b] == model.TM_CBR && m.blk_tgt_n.as_slice()[b] >= 2 {
+                let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+                let th = m.tgt_blk.as_slice()[tl] as usize;
+                let el = m.tgt_blk.as_slice()[tl + 1] as usize;
+                if th != el && th == t {
+                    self.single_then.as_mut_slice()[t] = true;
                 }
-                continue;
             }
-            state.as_mut_slice()[x] = 2;
-            self.post.push(x as% u32);
-            sv.truncate(top);
-            se.truncate(top);
         }
+    }
+
+    fn search(&mut self) {
+        dfs_post(self.succ_off.as_slice(), self.succ.as_slice(), self.nb, &mut self.post, &mut self.back_from, &mut self.back_to);
         let mut k = self.post.len();
         while k > 0 {
             k = k - 1;
@@ -152,8 +202,6 @@ impl Cfg {
         }
     }
 
-    // The iterative dominator algorithm over `rpo`, intersecting by postorder number. Its fixpoint
-    // is the immediate dominator, whatever the visiting order.
     fn dominators(&mut self) {
         let nb = self.nb;
         if nb == 0 { return; }
@@ -215,6 +263,36 @@ impl Cfg {
             let a = at.as_slice()[p as usize];
             self.kid.as_mut_slice()[a as usize] = b as% u32;
             at.as_mut_slice()[p as usize] = a + 1;
+        }
+    }
+
+    fn intervals(&mut self) {
+        let nb = self.nb;
+        if nb == 0 { return; }
+        let mut sv = vec.Vec::<u32>.with_capacity(nb);
+        let mut si = vec.Vec::<u32>.with_capacity(nb);
+        let mut clock: u32 = 1;
+        self.tin.as_mut_slice()[0] = clock;
+        clock = clock + 1;
+        sv.push(0);
+        si.push(self.kid_off.as_slice()[0]);
+        while sv.len() > 0 {
+            let top = sv.len() - 1;
+            let u = sv.as_slice()[top] as usize;
+            let e = si.as_slice()[top];
+            if e < self.kid_off.as_slice()[u + 1] {
+                si.as_mut_slice()[top] = e + 1;
+                let c = self.kid.as_slice()[e as usize];
+                self.tin.as_mut_slice()[c as usize] = clock;
+                clock = clock + 1;
+                sv.push(c);
+                si.push(self.kid_off.as_slice()[c as usize]);
+            } else {
+                self.tout.as_mut_slice()[u] = clock;
+                clock = clock + 1;
+                sv.truncate(top);
+                si.truncate(top);
+            }
         }
     }
 

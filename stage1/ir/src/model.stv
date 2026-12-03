@@ -21,6 +21,7 @@ import types;
 import prims.col;
 import prims.ragged;
 import std.idx;
+import std.mem;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -361,5 +362,43 @@ impl Module {
 
     pub fn has_body(&self, f: usize) -> bool {
         return self.fn_flags.as_slice()[f] & F_BODY != 0;
+    }
+
+    pub fn is_generic(&self, f: usize) -> bool {
+        return self.fn_targ.row_len(f) > 0;
+    }
+
+    // Moves the body columns of o into self.
+    pub fn take_bodies(&mut self, o: &mut Module) {
+        mem.swap(&mut self.fn_blk_lo, &mut o.fn_blk_lo);
+        mem.swap(&mut self.fn_blk_n, &mut o.fn_blk_n);
+        mem.swap(&mut self.fn_val_lo, &mut o.fn_val_lo);
+        mem.swap(&mut self.fn_val_n, &mut o.fn_val_n);
+        mem.swap(&mut self.fn_const_lo, &mut o.fn_const_lo);
+        mem.swap(&mut self.fn_const_n, &mut o.fn_const_n);
+        mem.swap(&mut self.blk_val_lo, &mut o.blk_val_lo);
+        mem.swap(&mut self.blk_param_n, &mut o.blk_param_n);
+        mem.swap(&mut self.blk_ins_lo, &mut o.blk_ins_lo);
+        mem.swap(&mut self.blk_ins_n, &mut o.blk_ins_n);
+        mem.swap(&mut self.blk_tkind, &mut o.blk_tkind);
+        mem.swap(&mut self.blk_topnd, &mut o.blk_topnd);
+        mem.swap(&mut self.blk_tgt_lo, &mut o.blk_tgt_lo);
+        mem.swap(&mut self.blk_tgt_n, &mut o.blk_tgt_n);
+        mem.swap(&mut self.val_ty, &mut o.val_ty);
+        mem.swap(&mut self.ins_op, &mut o.ins_op);
+        mem.swap(&mut self.ins_intr, &mut o.ins_intr);
+        mem.swap(&mut self.ins_ty, &mut o.ins_ty);
+        mem.swap(&mut self.ins_res, &mut o.ins_res);
+        mem.swap(&mut self.ins_opnd_lo, &mut o.ins_opnd_lo);
+        mem.swap(&mut self.ins_opnd_n, &mut o.ins_opnd_n);
+        mem.swap(&mut self.ins_site, &mut o.ins_site);
+        mem.swap(&mut self.opnd_kind, &mut o.opnd_kind);
+        mem.swap(&mut self.opnd_id, &mut o.opnd_id);
+        mem.swap(&mut self.tgt_blk, &mut o.tgt_blk);
+        mem.swap(&mut self.tgt_opnd_lo, &mut o.tgt_opnd_lo);
+        mem.swap(&mut self.tgt_opnd_n, &mut o.tgt_opnd_n);
+        mem.swap(&mut self.tgt_case, &mut o.tgt_case);
+        mem.swap(&mut self.const_kind, &mut o.const_kind);
+        mem.swap(&mut self.const_bits, &mut o.const_bits);
     }
 }

@@ -23,13 +23,14 @@
 // Everything is local to fn f: block k is the model's block row `fn_blk_lo + k`, values are the
 // fn's value ids, and instruction k is the k-th of the body counted from block 0's first row (the
 // rows of a body's blocks follow each other: `Body.contiguous`).
-import ir.canon;
+import ir.cfg;
 import ir.generated.ir_text_terminals;
 import ir.model;
 import prims.col;
 import prims.ragged;
 import prims.sort;
 import std.idx;
+import std.mem;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -120,12 +121,8 @@ pub fn block_uses(m: &model.Module, bd: &Body, k: usize, out: &mut vec.Vec<u32>)
 }
 
 pub struct Edges {
-    pub nb: usize,
     pub reach: vec.Vec<bool>,
-    pub succ_off: vec.Vec<u32>,
-    pub succ: vec.Vec<u32>,
-    pub pred_off: vec.Vec<u32>,
-    pub pred: vec.Vec<u32>,
+    c: cfg.Cfg,
 }
 
 // The natural loops: header k is `hdr[k]`, its blocks are row k of `blocks` (the header first).
@@ -135,140 +132,43 @@ pub struct Loops {
 }
 
 pub fn edges(m: &model.Module, f: usize) -> Edges {
-    let bd = body(m, f);
-    let nb = bd.nb;
-    let reach = canon.reached(m, bd.blo, nb);
-    let mut succ_off = vec.Vec::<u32>.with_capacity(nb + 1);
-    let mut succ = vec.Vec::<u32>.new();
-    let mut at = col.filled(nb + 1, 0u32);
-    for b in 0..nb {
-        succ_off.push(col.ids(succ.len()));
-        if !reach.as_slice()[b] { continue; }
-        let (tl, th) = bd.targets(m, b);
-        for t in tl..th {
-            let y = m.tgt_blk.as_slice()[t] as usize;
-            if y >= nb { continue; }
-            succ.push(y as% u32);
-            let n = at.as_slice()[y + 1] + 1;
-            at.as_mut_slice()[y + 1] = n;
-        }
-    }
-    succ_off.push(col.ids(succ.len()));
-    for b in 0..nb {
-        let n = at.as_slice()[b + 1] + at.as_slice()[b];
-        at.as_mut_slice()[b + 1] = n;
-    }
-    let mut pred_off = vec.Vec::<u32>.with_capacity(nb + 1);
-    pred_off.extend_from_slice(at.as_slice());
-    let mut pred = col.filled(succ.len(), 0u32);
-    for b in 0..nb {
-        for e in succ_off.as_slice()[b] as usize..succ_off.as_slice()[b + 1] as usize {
-            let y = succ.as_slice()[e] as usize;
-            let a = at.as_slice()[y] as usize;
-            pred.as_mut_slice()[a] = b as% u32;
-            at.as_mut_slice()[y] = a as% u32 + 1;
-        }
-    }
-    return Edges.{ nb: nb, reach: reach, succ_off: succ_off, succ: succ, pred_off: pred_off, pred: pred };
-}
-
-// The depth-first search from b0 over the successor rows `off`/`succ`, successors in row order:
-// its postorder into `post`; each edge into a block still on the search's stack into
-// `back_from` / `back_to`, in the order the search meets them.
-fn search(off: &[u32], succ: &[u32], nb: usize, post: &mut vec.Vec<u32>, back_from: &mut vec.Vec<u32>, back_to: &mut vec.Vec<u32>) {
-    if nb == 0 { return; }
-    // per block: 0 unseen, 1 on the stack, 2 done
-    let mut state = col.filled(nb, 0u8);
-    let mut sv = vec.Vec::<u32>.new();
-    let mut se = vec.Vec::<u32>.new();
-    state.as_mut_slice()[0] = 1;
-    sv.push(0);
-    se.push(off[0]);
-    while sv.len() > 0 {
-        let top = sv.len() - 1;
-        let x = sv.as_slice()[top] as usize;
-        let e = se.as_slice()[top];
-        if e < off[x + 1] {
-            se.as_mut_slice()[top] = e + 1;
-            let y = succ[e as usize];
-            let st = state.as_slice()[y as usize];
-            if st == 0 {
-                state.as_mut_slice()[y as usize] = 1;
-                sv.push(y);
-                se.push(off[y as usize]);
-            } else if st == 1 {
-                back_from.push(x as% u32);
-                back_to.push(y);
-            }
-            continue;
-        }
-        state.as_mut_slice()[x] = 2;
-        post.push(x as% u32);
-        sv.truncate(top);
-        se.truncate(top);
-    }
+    let mut c = cfg.of(m, f);
+    let mut reach = vec.Vec::<bool>.new();
+    mem.swap(&mut reach, &mut c.reach);
+    return Edges.{ reach: reach, c: c };
 }
 
 impl Edges {
     pub fn succs(&self, b: usize) -> &[u32] from self {
-        return &self.succ.as_slice()[self.succ_off.as_slice()[b] as usize..self.succ_off.as_slice()[b + 1] as usize];
+        return self.c.succs(b);
     }
 
     pub fn preds(&self, b: usize) -> &[u32] from self {
-        return &self.pred.as_slice()[self.pred_off.as_slice()[b] as usize..self.pred_off.as_slice()[b + 1] as usize];
-    }
-
-    fn back_edges(&self) -> (vec.Vec<u32>, vec.Vec<u32>) {
-        let mut post = vec.Vec::<u32>.new();
-        let mut latch = vec.Vec::<u32>.new();
-        let mut to = vec.Vec::<u32>.new();
-        search(self.succ_off.as_slice(), self.succ.as_slice(), self.nb, &mut post, &mut latch, &mut to);
-        return (latch, to);
+        return self.c.preds(b);
     }
 
     pub fn loop_depths(&self) -> vec.Vec<u8> {
-        let nb = self.nb;
-        let mut depth = col.filled(nb, 0u8);
-        let (latch, to) = self.back_edges();
-        let mut mark = col.filled(nb, NONE);
-        let mut work = vec.Vec::<u32>.new();
-        for li in 0..latch.len() {
-            let l = li as% u32;
-            let h = to.as_slice()[li] as usize;
-            mark.as_mut_slice()[h] = l;
-            let n = depth.as_slice()[h] +| 1;
-            depth.as_mut_slice()[h] = n;
-            work.clear();
-            work.push(latch.as_slice()[li]);
-            while work.len() > 0 {
-                let top = work.len() - 1;
-                let x = work.as_slice()[top] as usize;
-                work.truncate(top);
-                if mark.as_slice()[x] == l { continue; }
-                mark.as_mut_slice()[x] = l;
-                let n = depth.as_slice()[x] +| 1;
-                depth.as_mut_slice()[x] = n;
-                work.extend_from_slice(self.preds(x));
-            }
-        }
-        return depth;
+        let mut d = vec.Vec::<u8>.with_capacity(self.c.depth.len());
+        d.extend_from_slice(self.c.depth.as_slice());
+        return d;
     }
 
     pub fn natural_loops(&self) -> Loops {
-        let nb = self.nb;
+        let nb = self.c.nb;
         let mut out = Loops.{ hdr: vec.Vec::<u32>.new(), blocks: ragged.Ragged::<u32>.new() };
-        let (latch, to) = self.back_edges();
+        let latch = self.c.back_from.as_slice();
+        let to = self.c.back_to.as_slice();
         // by (header, latch); equal pairs are one loop twice, so their order does not matter
         let mut keys = vec.Vec::<u64>.with_capacity(latch.len());
         for k in 0..latch.len() {
-            keys.push(((to.as_slice()[k] as u64) << 32) | latch.as_slice()[k] as u64);
+            keys.push(((to[k] as u64) << 32) | latch[k] as u64);
         }
         let perm = sort.sort_perm(keys.as_slice());
         let mut mark = col.filled(nb, NONE);
         let mut work = vec.Vec::<u32>.new();
         for j in 0..perm.len() {
             let k = perm.as_slice()[j] as usize;
-            let header = to.as_slice()[k];
+            let header = to[k];
             let n = out.hdr.len();
             if n == 0 || out.hdr.as_slice()[n - 1] != header {
                 if n > 0 { out.blocks.end_row(); }
@@ -277,7 +177,7 @@ impl Edges {
                 out.blocks.push(header);
             }
             work.clear();
-            work.push(latch.as_slice()[k]);
+            work.push(latch[k]);
             while work.len() > 0 {
                 let top = work.len() - 1;
                 let x = work.as_slice()[top] as usize;
@@ -296,16 +196,16 @@ impl Edges {
 // The emission order of a release build: every reachable block, the entry first, a definition
 // before the blocks it dominates.
 pub fn order(m: &model.Module, f: usize) -> vec.Vec<u32> {
-    let g = edges(m, f);
+    let g = cfg.of(m, f);
     let nb = g.nb;
     if nb == 0 { return vec.Vec::<u32>.new(); }
-    let depth = g.loop_depths();
+    let depth = g.depth.as_slice();
     // each block's successors by depth, equal depths in edge order: one stable sort of all edges
     // by (source block, depth of the target)
     let mut keys = vec.Vec::<u64>.with_capacity(g.succ.len());
     for b in 0..nb {
         for e in g.succ_off.as_slice()[b] as usize..g.succ_off.as_slice()[b + 1] as usize {
-            keys.push(((b as u64) << 8) | depth.as_slice()[g.succ.as_slice()[e] as usize] as u64);
+            keys.push(((b as u64) << 8) | depth[g.succ.as_slice()[e] as usize] as u64);
         }
     }
     let perm = sort.sort_perm(keys.as_slice());
@@ -316,7 +216,7 @@ pub fn order(m: &model.Module, f: usize) -> vec.Vec<u32> {
     let mut post = vec.Vec::<u32>.with_capacity(nb);
     let mut latch = vec.Vec::<u32>.new();
     let mut to = vec.Vec::<u32>.new();
-    search(g.succ_off.as_slice(), sorted.as_slice(), nb, &mut post, &mut latch, &mut to);
+    cfg.dfs_post(g.succ_off.as_slice(), sorted.as_slice(), nb, &mut post, &mut latch, &mut to);
     let mut rpo = vec.Vec::<u32>.with_capacity(post.len());
     let mut k = post.len();
     while k > 0 {
