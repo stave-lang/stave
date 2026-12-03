@@ -21,7 +21,7 @@ pub const NCLASS: usize = 23;
 
 // Thread registry (runtime.thread): MAX_THREADS live entries of REG_WORDS words each:
 // [lo, hi) address range of a stack mapping (its guard region at the bottom: [lo, guard_hi)),
-// guard_hi, thread id. lo == 0: a free entry.
+// guard_hi, generation (odd while live, even while free). lo == 0: a free entry.
 pub const MAX_THREADS: usize = 1024;
 pub const REG_WORDS: usize = 4;
 pub const REG_LEN: usize = 4096; // MAX_THREADS * REG_WORDS
@@ -101,9 +101,8 @@ pub struct State {
 //   afterwards, so reads take no lock;
 // - allocator fields (`free`, `arena_*`, `small_mapped`, `large_mapped`): read and written only
 //   with `alloc_lock` held;
-// - registry (`reg`): written only with `reg_lock` held; words 0..2 of an entry are stored by
-//   atomic swaps and read lock-free by the signal handler with atomic loads, word 3 is read and
-//   written only under the lock;
+// - registry (`reg`): written only with `reg_lock` held; all four words of an entry are stored by
+//   atomic swaps and read lock-free by the signal handler with atomic loads;
 // - `alloc_lock`, `reg_lock`, `next_thread`, `ncpu`, `panicking`: accessed only through
 //   runtime.atomic;
 // - `main_block`: read and written only by the main thread.

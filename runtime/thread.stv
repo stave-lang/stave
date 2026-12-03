@@ -99,7 +99,7 @@ fn start(f: fn()) -> usize {
     let st = state.get();
     let idp = unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).next_thread as *mut u64;
     let id = unsafe("idp is the thread counter of the state block") atomic.fetch_add_u64(idp, 1) + 1;
-    let e = register(base, base + len, base + guard, id);
+    let e = register(base, base + len, base + guard);
     // until the thread stores its own, a report names the creating thread's user site: the
     // user call that started the thread
     let site = panic.user_site();
@@ -357,7 +357,11 @@ fn dec_at(b: &[u8], at: usize) -> (u64, usize) {
 // The file at the NUL-terminated path z, read into buf..buf+cap: its byte count, 0 when it cannot
 // be opened or read. A longer file is cut at cap.
 unsafe("z is a NUL-terminated path; buf..buf+cap is writable") fn read_small(z: *const u8, buf: *mut u8, cap: usize) -> usize {
-    let fd = unsafe("z is NUL-terminated (this fn's obligation)") os.openat(os.AT_FDCWD, z, os.O_RDONLY | os.O_CLOEXEC, 0);
+    let mut fd: isize = 0;
+    loop {
+        fd = unsafe("z is NUL-terminated (this fn's obligation)") os.openat(os.AT_FDCWD, z, os.O_RDONLY | os.O_CLOEXEC, 0);
+        if fd != -os.EINTR { break; }
+    }
     if fd < 0 { return 0; }
     let f = fd as% i32;
     let mut n: usize = 0;
@@ -380,24 +384,25 @@ fn reg_lock() -> *mut u32 {
     return unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).reg_lock as *mut u32;
 }
 
-// Enters [lo, hi) (guard [lo, guard_hi)) with thread id `id`; returns the entry or MAX_THREADS
-// when the registry is full (the thread then runs, but its overflows are plain faults).
-fn register(lo: usize, hi: usize, guard_hi: usize, id: u64) -> usize {
-    let st = state.get();
+// Enters [lo, hi) (guard [lo, guard_hi)); returns the entry or MAX_THREADS when the registry is
+// full (the thread then runs, but its overflows are plain faults).
+fn register(lo: usize, hi: usize, guard_hi: usize) -> usize {
     let w = reg_lock();
     let mut found = state.MAX_THREADS;
     unsafe("w is the registry lock word in the state block") { atomic.lock(w); }
     for e in 0..state.MAX_THREADS {
         let k = e * state.REG_WORDS;
-        let used = unsafe("the registry lock is held") (*st).reg[k];
+        let used = unsafe("the registry lock is held; k < REG_LEN: an 8-byte aligned word of the registry") atomic.load_u64(reg_word_ptr(k) as *const u64);
         if used == 0 {
-            // The signal handler reads lo, hi, and guard_hi without the lock (runtime.panic
-            // find_entry), so they are stored atomically, lo last: readers skip lo == 0.
+            // The signal handler reads all four words without the lock (runtime.panic in_guard):
+            // word 3 is an odd/even generation counter, made odd only after lo, hi, and guard_hi
+            // are stored, and made even before unregister clears them.
             unsafe("the registry lock is held; k + 3 < REG_LEN: 8-byte aligned words of the registry") {
+                let g = atomic.load_u64(reg_word_ptr(k + 3) as *const u64);
                 let _ = atomic.swap_u64(reg_word_ptr(k + 1), hi as u64);
                 let _ = atomic.swap_u64(reg_word_ptr(k + 2), guard_hi as u64);
-                (*st).reg[k + 3] = id as usize;
                 let _ = atomic.swap_u64(reg_word_ptr(k), lo as u64);
+                let _ = atomic.swap_u64(reg_word_ptr(k + 3), g +% 1);
             }
             found = e;
             break;
@@ -409,11 +414,17 @@ fn register(lo: usize, hi: usize, guard_hi: usize, id: u64) -> usize {
 
 fn unregister(e: usize) {
     if e >= state.MAX_THREADS { return; }
-    let st = state.get();
     let w = reg_lock();
     unsafe("w is the registry lock word in the state block") { atomic.lock(w); }
-    unsafe("the registry lock is held; e < MAX_THREADS: an 8-byte aligned word of the registry") {
-        let _ = atomic.swap_u64(reg_word_ptr(e * state.REG_WORDS), 0);
+    let k = e * state.REG_WORDS;
+    unsafe("the registry lock is held; k + 3 < REG_LEN: 8-byte aligned words of the registry") {
+        let g = atomic.load_u64(reg_word_ptr(k + 3) as *const u64);
+        if (g & 1) != 0 {
+            let _ = atomic.swap_u64(reg_word_ptr(k + 3), g +% 1);
+        }
+        let _ = atomic.swap_u64(reg_word_ptr(k), 0);
+        let _ = atomic.swap_u64(reg_word_ptr(k + 1), 0);
+        let _ = atomic.swap_u64(reg_word_ptr(k + 2), 0);
     }
     unsafe("this thread holds the registry lock") { atomic.unlock(w); }
 }

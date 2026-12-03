@@ -98,19 +98,6 @@ unsafe("i < REG_LEN") fn reg_word(i: usize) -> usize {
     return unsafe("i < REG_LEN (caller): an 8-byte aligned word of the registry, stored atomically by runtime.thread") atomic.load_u64((base +% i *% 8) as *const u64) as usize;
 }
 
-// The registry entry whose [lo, hi) holds address a; MAX_THREADS if none. Reads without the
-// registry lock, by atomic loads: an entry is complete before it is published (lo is stored
-// last) and is removed only after its thread has exited.
-fn find_entry(a: usize) -> usize {
-    for e in 0..state.MAX_THREADS {
-        let k = e *% state.REG_WORDS;
-        let lo = unsafe("e < MAX_THREADS, so k + 1 < REG_LEN") reg_word(k);
-        let hi = unsafe("e < MAX_THREADS, so k + 1 < REG_LEN") reg_word(k +% 1);
-        if lo != 0 && a >= lo && a < hi { return e; }
-    }
-    return state.MAX_THREADS;
-}
-
 // ---- report line buffer ----
 struct Line {
     b: [u8; LINE_CAP],
@@ -457,18 +444,27 @@ fn set_altstack(base: usize, size: usize) -> bool {
 }
 
 // Whether addr is in a guard region: main's (state), or the bottom [lo, guard_hi) of a
-// registered thread stack.
+// registered thread stack. Reads without the registry lock by atomic loads: a slot's generation
+// (word 3) is odd only while [lo, hi) and guard_hi belong to one live mapping, so matching odd
+// generations before and after the range loads witness a consistent live entry.
 fn in_guard(addr: usize) -> bool {
     let st = state.get();
-    let lo = unsafe("st is runtime.state.STATE; main's guard is written before main runs") (*st).guard_lo;
-    let hi = unsafe("st is runtime.state.STATE; main's guard is written before main runs") (*st).guard_hi;
-    if lo != 0 && addr >= lo && addr < hi { return true; }
-    let e = find_entry(addr);
-    if e == state.MAX_THREADS { return false; }
-    let k = e *% state.REG_WORDS;
-    let glo = unsafe("e < MAX_THREADS, so k < REG_LEN") reg_word(k);
-    let ghi = unsafe("e < MAX_THREADS, so k + 2 < REG_LEN") reg_word(k +% 2);
-    return addr >= glo && addr < ghi;
+    let mlo = unsafe("st is runtime.state.STATE; main's guard is written before main runs") (*st).guard_lo;
+    let mhi = unsafe("st is runtime.state.STATE; main's guard is written before main runs") (*st).guard_hi;
+    if mlo != 0 && addr >= mlo && addr < mhi { return true; }
+    for e in 0..state.MAX_THREADS {
+        let k = e *% state.REG_WORDS;
+        let g1 = unsafe("e < MAX_THREADS, so k + 3 < REG_LEN") reg_word(k +% 3);
+        if (g1 & 1) == 0 { continue; }
+        let lo = unsafe("e < MAX_THREADS, so k < REG_LEN") reg_word(k);
+        let hi = unsafe("e < MAX_THREADS, so k + 1 < REG_LEN") reg_word(k +% 1);
+        let ghi = unsafe("e < MAX_THREADS, so k + 2 < REG_LEN") reg_word(k +% 2);
+        let g2 = unsafe("e < MAX_THREADS, so k + 3 < REG_LEN") reg_word(k +% 3);
+        if g1 == g2 && lo != 0 && ghi <= hi && addr >= lo && addr < ghi {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn round_up(x: usize, page: usize) -> usize {

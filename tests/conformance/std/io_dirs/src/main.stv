@@ -4,6 +4,7 @@
 // list / remove round trip under a /tmp directory named after the program path, unset
 // environment variables, and read_link on the process's own /proc links (std has no way to make a
 // symlink): a link read back, paths that are no link, and the error kind of each failure.
+import std.debug;
 import std.env;
 import std.io;
 import std.mem;
@@ -149,6 +150,115 @@ fn read_links() {
     show_link("nul", "/proc/self/root\0");
 }
 
+fn trace_leaf(x: u32) -> Result<u32, u32> {
+    if x > 0 { return Result.Err(x); }
+    return Result.Ok(0);
+}
+
+fn trace_via(x: u32) -> Result<u32, u32> {
+    let v = trace_leaf(x)?;
+    return Result.Ok(v);
+}
+
+fn check_proc_and_env() {
+    let mut raw = vec.Vec::<u8>.new();
+    let mut env_ok = false;
+    match io.read_file("/proc/self/environ") {
+        Result.Ok(v) => {
+            raw = v;
+            let bs = raw.as_slice();
+            let mut i: usize = 0;
+            while i < bs.len() {
+                let start = i;
+                while i < bs.len() && bs[i] != 0 { i = i + 1; }
+                let entry = &bs[start..i];
+                i = i + 1;
+                let mut eq = entry.len();
+                let mut k: usize = 0;
+                while k < entry.len() {
+                    if entry[k] == 61 {
+                        eq = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if eq == 0 || eq >= entry.len() { continue; }
+                let key_bytes = &entry[0..eq];
+                let val_bytes = &entry[(eq + 1)..entry.len()];
+                if !string.valid_utf8(key_bytes) || !string.valid_utf8(val_bytes) { continue; }
+                let mut kv = vec.Vec::<u8>.new();
+                kv.extend_from_slice(key_bytes);
+                let key = string.String.from_utf8(kv).unwrap();
+                if !env_ok {
+                    let matched = match env.var(key.as_str()) {
+                        Option.Some(got) => got.as_bytes().eq(val_bytes),
+                        Option.None => false,
+                    };
+                    let mut vv = vec.Vec::<u8>.new();
+                    vv.extend_from_slice(val_bytes);
+                    let val = string.String.from_utf8(vv).unwrap();
+                    let k_str = key.as_str();
+                    let v_str = val.as_str();
+                    let q1 = f"{k_str}=";
+                    let q2 = f"{k_str}={v_str}";
+                    let q3 = f"={k_str}";
+                    env_ok = matched && env.var(q1.as_str()).is_none() && env.var(q2.as_str()).is_none() && env.var(q3.as_str()).is_none();
+                }
+                let mut eq2 = val_bytes.len();
+                let mut m: usize = 0;
+                while m < val_bytes.len() {
+                    if val_bytes[m] == 61 {
+                        eq2 = m;
+                        break;
+                    }
+                    m = m + 1;
+                }
+                if eq2 < val_bytes.len() && string.valid_utf8(&val_bytes[0..eq2]) {
+                    let mut pv = vec.Vec::<u8>.new();
+                    pv.extend_from_slice(key_bytes);
+                    pv.push(61);
+                    pv.extend_from_slice(&val_bytes[0..eq2]);
+                    let probe = string.String.from_utf8(pv).unwrap();
+                    if env.var(probe.as_str()).is_some() { env_ok = false; }
+                }
+            }
+        }
+        Result.Err(_) => {}
+    }
+
+    let seed = trace_via(7u32);
+    let _ = seed.is_err();
+    let base = debug.err_trace();
+    let orig_line = base.origin().unwrap().line();
+    let via_line = base.via(0).line();
+
+    let mut saw_cwd = false;
+    let mut saw_root = false;
+    let mut saw_exe = false;
+    match io.read_dir("/proc/self") {
+        Result.Ok(es) => {
+            for i in 0..es.len() {
+                let e = es.get_ref(i);
+                let n = e.name.as_slice();
+                if n.eq(mem.str_bytes("cwd")) { saw_cwd = e.kind.is_dir(); }
+                if n.eq(mem.str_bytes("root")) { saw_root = e.kind.is_dir(); }
+                if n.eq(mem.str_bytes("exe")) { saw_exe = e.kind.is_file(); }
+            }
+        }
+        Result.Err(_) => {}
+    }
+    let _ = io.read_dir("/proc/self/map_files");
+    let _ = io.read_link("/proc/self/stat");
+    let after = debug.err_trace();
+    let trace_kept = after.origin().is_some()
+        && after.origin().unwrap().line() == orig_line
+        && after.len() == 1
+        && after.via(0).line() == via_line;
+    let proc_links = saw_cwd && saw_root && saw_exe;
+    let reject = env.var("").is_none() && env.var("=").is_none() && env.var("A=B").is_none();
+    io.print(f"env_ok {env_ok} reject {reject} proc_links {proc_links} trace_kept {trace_kept}\n");
+}
+
 fn main() -> i32 {
     show_kind("src");
     show_kind("src/main.stv");
@@ -232,5 +342,6 @@ fn main() -> i32 {
     let nul = env.var("PATH\0").is_none();
     io.print(f"unset {unset} nul {nul}\n");
     read_links();
+    check_proc_and_env();
     return 0;
 }
