@@ -1,0 +1,644 @@
+// Contract findings (`E0215`..`E0218`), conjunct trap scanning, and whole-module check removal
+// (`elide`, `remove_proven_checks`).
+//
+// Findings are extracted on the pre-removal module immediately before `wremove` + `canon.restore`
+// so `FuncId`s, sites, and instruction indices match the module the prover analyzed.
+import baudit;
+import bfacts_fold;
+import bprove;
+import bsummary;
+import bytes;
+import canon;
+import cfg;
+import generated.ir_text_terminals as ops;
+import known;
+import model;
+import prims.col;
+import prims.ragged;
+import std.idx;
+import std.mem;
+import std.vec;
+import traps;
+import wcheck;
+import witness;
+import wremove;
+
+const NONE: u32 = idx.NONE;
+const MAX_LISTED: usize = 8;
+
+pub const DIAG_NONE: u16 = 0;
+pub const DIAG_E0215: u16 = 215;
+pub const DIAG_E0216: u16 = 216;
+pub const DIAG_E0217: u16 = 217;
+
+pub struct Findings {
+    pub func: vec.Vec<u32>,
+    pub clause: vec.Vec<u8>,
+    pub refuted: vec.Vec<bool>,
+    pub site: vec.Vec<u32>,
+    pub ret_site: vec.Vec<u32>,
+    pub traps: vec.Vec<bool>,
+    pub fact_sites: ragged.Ragged<u32>,
+}
+
+pub struct CallFindings {
+    pub func: vec.Vec<u32>,
+    pub callee: vec.Vec<u32>,
+    pub site: vec.Vec<u32>,
+    pub clause_site: vec.Vec<u32>,
+    pub fact_sites: ragged.Ragged<u32>,
+}
+
+pub struct Elided {
+    pub func: vec.Vec<u32>,
+    pub inst: vec.Vec<u32>,
+    pub pkind: vec.Vec<u8>,
+    pub pa: vec.Vec<u64>,
+    pub pb: vec.Vec<u64>,
+    pub phas_base: vec.Vec<bool>,
+    pub pbase: vec.Vec<u32>,
+}
+
+pub struct CheckRemoval {
+    pub proved: vec.Vec<bprove.Proved>,
+    pub found: Findings,
+    pub calls: CallFindings,
+    pub removal: witness.Removal,
+    pub remap: vec.Vec<u32>,
+}
+
+pub fn findings_new() -> Findings {
+    return Findings.{
+        func: vec.Vec::<u32>.new(),
+        clause: vec.Vec::<u8>.new(),
+        refuted: vec.Vec::<bool>.new(),
+        site: vec.Vec::<u32>.new(),
+        ret_site: vec.Vec::<u32>.new(),
+        traps: vec.Vec::<bool>.new(),
+        fact_sites: ragged.Ragged::<u32>.new(),
+    };
+}
+
+pub fn call_findings_new() -> CallFindings {
+    return CallFindings.{
+        func: vec.Vec::<u32>.new(),
+        callee: vec.Vec::<u32>.new(),
+        site: vec.Vec::<u32>.new(),
+        clause_site: vec.Vec::<u32>.new(),
+        fact_sites: ragged.Ragged::<u32>.new(),
+    };
+}
+
+pub fn elided_new() -> Elided {
+    return Elided.{
+        func: vec.Vec::<u32>.new(),
+        inst: vec.Vec::<u32>.new(),
+        pkind: vec.Vec::<u8>.new(),
+        pa: vec.Vec::<u64>.new(),
+        pb: vec.Vec::<u64>.new(),
+        phas_base: vec.Vec::<bool>.new(),
+        pbase: vec.Vec::<u32>.new(),
+    };
+}
+
+pub fn elided_proof(e: &Elided, row: usize) -> baudit.Proof {
+    return baudit.Proof.{
+        kind: e.pkind.as_slice()[row],
+        a: e.pa.as_slice()[row],
+        b: e.pb.as_slice()[row],
+        has_base: e.phas_base.as_slice()[row],
+        base: e.pbase.as_slice()[row],
+    };
+}
+
+fn inst_site(m: &model.Module, bm: &bfacts_fold.BodyMap, inst: u32) -> u32 {
+    if (inst as usize) >= bm.ni { return NONE; }
+    let row = bm.inst_row.as_slice()[inst as usize] as usize;
+    return m.ins_site.as_slice()[row];
+}
+
+fn is_fail_block(m: &model.Module, bm: &bfacts_fold.BodyMap, t: usize, kr: u32, ke: u32) -> bool {
+    if t >= bm.nb { return false; }
+    let b = bm.blo + t;
+    if m.blk_ins_n.as_slice()[b] != 1 { return false; }
+    let row = m.blk_ins_lo.as_slice()[b] as usize;
+    return m.ins_op.as_slice()[row] == ops.IR_T_KW_CALL && bfacts_fold.fail_clause(m, row, kr, ke) != bfacts_fold.CL_NONE;
+}
+
+// Failure call of the contract check whose true-branch target is `block` when `sk == SRC_BRANCH`.
+fn contract_branch(m: &model.Module, bm: &bfacts_fold.BodyMap, sk: u8, sa: u32, kr: u32, ke: u32) -> u32 {
+    if sk != witness.SRC_BRANCH { return NONE; }
+    for bi in 0..bm.nb {
+        let b = bm.blo + bi;
+        if m.blk_tkind.as_slice()[b] != model.TM_CBR || m.blk_tgt_n.as_slice()[b] < 2 { continue; }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        if m.tgt_blk.as_slice()[tl] != sa { continue; }
+        let fb = m.tgt_blk.as_slice()[tl + 1] as usize;
+        if is_fail_block(m, bm, fb, kr, ke) {
+            return bm.blk_ilo.as_slice()[fb];
+        }
+    }
+    return NONE;
+}
+
+// Body-local instruction a witness edge source reads at (`NONE` for block params or `SRC_REQUIRES`).
+pub fn source_inst(m: &model.Module, bm: &bfacts_fold.BodyMap, sk: u8, sa: u32) -> u32 {
+    if sk == witness.SRC_BRANCH {
+        for bi in 0..bm.nb {
+            let b = bm.blo + bi;
+            if m.blk_tkind.as_slice()[b] != model.TM_CBR || m.blk_tgt_n.as_slice()[b] < 2 { continue; }
+            let top = m.blk_topnd.as_slice()[b];
+            if top == NONE || m.opnd_kind.as_slice()[top as usize] != model.O_VALUE { continue; }
+            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+            if m.tgt_blk.as_slice()[tl] != sa && m.tgt_blk.as_slice()[tl + 1] != sa { continue; }
+            let v = m.opnd_id.as_slice()[top as usize] as usize;
+            let di = if v < bm.nv then bm.def_inst.as_slice()[v] else NONE;
+            if di != NONE { return di; }
+        }
+        return NONE;
+    }
+    if sk == witness.SRC_RANGE {
+        let v = sa as usize;
+        return if v < bm.nv then bm.def_inst.as_slice()[v] else NONE;
+    }
+    if sk == witness.SRC_REQUIRES { return NONE; }
+    if sk == witness.SRC_ASSERT
+        || sk == witness.SRC_CHECK
+        || sk == witness.SRC_ARITH
+        || sk == witness.SRC_SLICE_LEN
+        || sk == witness.SRC_SLICE_MAKE
+        || sk == witness.SRC_SUB_SAT
+        || sk == witness.SRC_BITS
+        || sk == witness.SRC_CAST
+        || sk == witness.SRC_FIELD_LOAD
+        || sk == witness.SRC_GETTER
+        || sk == witness.SRC_ENSURES
+        || sk == witness.SRC_ARG {
+        return sa;
+    }
+    return NONE;
+}
+
+fn push_span_sites(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    w: &witness.FnWitness,
+    elo: u32,
+    en: u32,
+    kr: u32,
+    ke: u32,
+    facts: &mut vec.Vec<u32>,
+) {
+    let lo = elo as usize;
+    let hi = lo + en as usize;
+    if hi > w.e_sk.len() { return; }
+    let fn_site = m.fn_site.as_slice()[bm.f];
+    for ei in lo..hi {
+        let sk = w.e_sk.as_slice()[ei];
+        let sa = w.e_sa.as_slice()[ei];
+        let cb = contract_branch(m, bm, sk, sa, kr, ke);
+        let mut s = fn_site;
+        if cb != NONE {
+            s = inst_site(m, bm, cb);
+        } else {
+            let si = source_inst(m, bm, sk, sa);
+            if si != NONE { s = inst_site(m, bm, si); }
+        }
+        if s != NONE {
+            let mut seen_s = false;
+            for fi in 0..facts.len() {
+                if facts.as_slice()[fi] == s {
+                    seen_s = true;
+                    break;
+                }
+            }
+            if !seen_s { facts.push(s); }
+        }
+    }
+}
+
+// Whether evaluating the conjunct whose failure call is `call` can trap or execute a call,
+// scanning blocks from the nearest dominating earlier contract check's true target (or `b0`) up to
+// the branching block `p`.
+pub fn conjunct_traps(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    g: &cfg.Cfg,
+    call: u32,
+    kr: u32,
+    ke: u32,
+) -> bool {
+    if (call as usize) >= bm.ni { return true; }
+    let fb = bm.block_of.as_slice()[call as usize] as usize;
+    if fb >= bm.nb { return true; }
+    let mut p = NONE as usize;
+    for bi in 0..bm.nb {
+        let b = bm.blo + bi;
+        if m.blk_tkind.as_slice()[b] == model.TM_CBR && m.blk_tgt_n.as_slice()[b] >= 2 {
+            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+            if m.tgt_blk.as_slice()[tl + 1] as usize == fb {
+                p = bi;
+                break;
+            }
+        }
+    }
+    if p >= bm.nb { return true; }
+    let mut start: usize = 0;
+    let mut t = p;
+    while t < bm.nb {
+        let mut entered = false;
+        for bi in 0..bm.nb {
+            let b = bm.blo + bi;
+            if m.blk_tkind.as_slice()[b] == model.TM_CBR && m.blk_tgt_n.as_slice()[b] >= 2 {
+                let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+                if m.tgt_blk.as_slice()[tl] as usize == t && is_fail_block(m, bm, m.tgt_blk.as_slice()[tl + 1] as usize, kr, ke) {
+                    entered = true;
+                    break;
+                }
+            }
+        }
+        if entered {
+            start = t;
+            break;
+        }
+        let d = if t < g.idom.len() then g.idom.as_slice()[t] else NONE;
+        if d == NONE || d as usize == t { break; }
+        t = d as usize;
+    }
+    let mut seen = col.filled(bm.nb, false);
+    let mut work = vec.Vec::<usize>.new();
+    seen.as_mut_slice()[start] = true;
+    work.push(start);
+    while work.len() > 0 {
+        let cur = work.as_slice()[work.len() - 1];
+        work.truncate(work.len() - 1);
+        let b = bm.blo + cur;
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let inn = m.blk_ins_n.as_slice()[b] as usize;
+        for row in il..il + inn {
+            if m.ins_op.as_slice()[row] == ops.IR_T_KW_CALL || traps.trap_of(m, bm.blo, bm.clo, row, kr, ke).0 {
+                return true;
+            }
+        }
+        if cur == p { continue; }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        for ti in tl..tl + tn {
+            let s = m.tgt_blk.as_slice()[ti] as usize;
+            if s < bm.nb && !seen.as_slice()[s] && !is_fail_block(m, bm, s, kr, ke) {
+                seen.as_mut_slice()[s] = true;
+                work.push(s);
+            }
+        }
+    }
+    return false;
+}
+
+fn ensures_ret_site(m: &model.Module, bm: &bfacts_fold.BodyMap, inst: u32, clause: u8) -> u32 {
+    if clause != bprove.CL_ENS || (inst as usize) >= bm.ni { return NONE; }
+    let row = bm.inst_row.as_slice()[inst as usize] as usize;
+    if m.ins_opnd_n.as_slice()[row] < 2 { return NONE; }
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let (ok, c) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1));
+    if ok && c.hi == 0 && c.lo <= (NONE as u64) { return c.lo as% u32; }
+    return NONE;
+}
+
+fn push_finding(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    g: &cfg.Cfg,
+    w: &witness.FnWitness,
+    inst: u32,
+    clause: u8,
+    refuted: bool,
+    elo: u32,
+    en: u32,
+    alo: u32,
+    an: u32,
+    kr: u32,
+    ke: u32,
+    facts: &mut vec.Vec<u32>,
+    out: &mut Findings,
+) {
+    facts.clear();
+    push_span_sites(m, bm, w, elo, en, kr, ke, facts);
+    if !refuted && an > 0 {
+        push_span_sites(m, bm, w, alo, an, kr, ke, facts);
+    }
+    out.func.push(w.func);
+    out.clause.push(clause);
+    out.refuted.push(refuted);
+    out.site.push(inst_site(m, bm, inst));
+    out.ret_site.push(ensures_ret_site(m, bm, inst, clause));
+    out.traps.push(conjunct_traps(m, bm, g, inst, kr, ke));
+    out.fact_sites.push_row(facts.as_slice());
+}
+
+pub fn findings_in(m: &model.Module, p: &bprove.Proved, kr: u32, ke: u32, out: &mut Findings) {
+    let f = p.w.func as usize;
+    if f >= m.fns() || !m.has_body(f) { return; }
+    let mut has_any = p.w.rf_inst.len() > 0;
+    if !has_any {
+        for k in 0..p.pkind.len() {
+            if p.pkind.as_slice()[k] == bprove.PK_CLAUSE {
+                has_any = true;
+                break;
+            }
+        }
+    }
+    if !has_any { return; }
+    let bm = bfacts_fold.body_map(m, f);
+    let g = cfg.of(m, f);
+    let mut facts = vec.Vec::<u32>.new();
+    for k in 0..p.w.rm_inst.len() {
+        if p.pkind.as_slice()[k] != bprove.PK_CLAUSE { continue; }
+        push_finding(
+            m,
+            &bm,
+            &g,
+            &p.w,
+            p.w.rm_inst.as_slice()[k],
+            p.pa.as_slice()[k] as% u8,
+            false,
+            p.w.rm_elo.as_slice()[k],
+            p.w.rm_en.as_slice()[k],
+            p.w.rm_alo.as_slice()[k],
+            p.w.rm_an.as_slice()[k],
+            kr,
+            ke,
+            &mut facts,
+            out,
+        );
+    }
+    for k in 0..p.w.rf_inst.len() {
+        push_finding(
+            m,
+            &bm,
+            &g,
+            &p.w,
+            p.w.rf_inst.as_slice()[k],
+            p.ref_clause.as_slice()[k],
+            true,
+            p.w.rf_elo.as_slice()[k],
+            p.w.rf_en.as_slice()[k],
+            0,
+            0,
+            kr,
+            ke,
+            &mut facts,
+            out,
+        );
+    }
+}
+
+pub fn findings(m: &model.Module, p: &bprove.Proved, out: &mut Findings) {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    findings_in(m, p, pids.req_fail, pids.ens_fail, out);
+}
+
+fn callee_clause_site(m: &model.Module, cl: &witness.Claims, callee: usize, row: usize, kr: u32, ke: u32) -> u32 {
+    if callee >= m.fns() || !m.has_body(callee) { return NONE; }
+    if callee < cl.has_sum.len() && !cl.has_sum.as_slice()[callee] { return NONE; }
+    if !bfacts_fold.has_contract(m, callee, kr, ke) { return NONE; }
+    let cg = cfg.of(m, callee);
+    let cbm = bfacts_fold.body_map(m, callee);
+    let mut cw = bfacts_fold.new_witness(callee as% u32, &cg);
+    bsummary.summarize_with_bm(m, &cbm, &cg, kr, ke, &mut cw);
+    if !bsummary.states_witness(&cw) || row >= cw.pre_entry.len() { return NONE; }
+    let entry = cw.pre_entry.as_slice()[row] as usize;
+    if entry >= cw.ent_inst.len() { return NONE; }
+    let q = cw.ent_inst.as_slice()[entry];
+    return inst_site(m, &cbm, q);
+}
+
+pub fn call_findings_in(
+    m: &model.Module,
+    p: &bprove.Proved,
+    cl: &witness.Claims,
+    kr: u32,
+    ke: u32,
+    out: &mut CallFindings,
+) {
+    let f = p.w.func as usize;
+    if f >= m.fns() || !m.has_body(f) || p.w.cr_inst.len() == 0 { return; }
+    let bm = bfacts_fold.body_map(m, f);
+    let mut facts = vec.Vec::<u32>.new();
+    for k in 0..p.w.cr_inst.len() {
+        let q = p.w.cr_inst.as_slice()[k] as usize;
+        if q >= bm.ni { continue; }
+        let row = bm.inst_row.as_slice()[q] as usize;
+        if m.ins_opnd_n.as_slice()[row] < 1 { continue; }
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        if m.opnd_kind.as_slice()[ol] != model.O_FUNC { continue; }
+        let callee = m.opnd_id.as_slice()[ol];
+        let csite = callee_clause_site(m, cl, callee as usize, p.w.cr_row.as_slice()[k] as usize, kr, ke);
+        facts.clear();
+        push_span_sites(m, &bm, &p.w, p.w.cr_elo.as_slice()[k], p.w.cr_en.as_slice()[k], kr, ke, &mut facts);
+        out.func.push(p.w.func);
+        out.callee.push(callee);
+        out.site.push(p.w.cr_site.as_slice()[k]);
+        out.clause_site.push(csite);
+        out.fact_sites.push_row(facts.as_slice());
+    }
+}
+
+pub fn call_findings(m: &model.Module, p: &bprove.Proved, cl: &witness.Claims, out: &mut CallFindings) {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    call_findings_in(m, p, cl, pids.req_fail, pids.ens_fail, out);
+}
+
+// Diagnostic code (`DIAG_E0215`, `DIAG_E0216`, `DIAG_E0217`, or `DIAG_NONE`) for `found` row `idx`.
+pub fn finding_code(m: &model.Module, found: &Findings, idx: usize) -> u16 {
+    let f = found.func.as_slice()[idx] as usize;
+    if f >= m.fns() || m.is_generic(f) { return DIAG_NONE; }
+    let cl = found.clause.as_slice()[idx];
+    let rf = found.refuted.as_slice()[idx];
+    if cl == bprove.CL_REQ && rf { return DIAG_E0215; }
+    if cl == bprove.CL_REQ && !rf && !found.traps.as_slice()[idx] { return DIAG_E0216; }
+    if cl == bprove.CL_ENS && rf { return DIAG_E0217; }
+    return DIAG_NONE;
+}
+
+// Per-fn flag of non-generic functions having a refuted `requires` (`E0215`).
+pub fn uncallable(m: &model.Module, found: &Findings) -> vec.Vec<bool> {
+    let mut out = col.filled(m.fns(), false);
+    for i in 0..found.func.len() {
+        let f = found.func.as_slice()[i] as usize;
+        if found.refuted.as_slice()[i] && found.clause.as_slice()[i] == bprove.CL_REQ && f < out.len() && !m.is_generic(f) {
+            out.as_mut_slice()[f] = true;
+        }
+    }
+    return out;
+}
+
+// Whether refuted call row `idx` of `calls` is reported (`E0218`): suppressed in generic fns,
+// closures / `spawn` bodies whose root enclosing fn is generic, and calls to `uncallable` fns.
+pub fn call_reported(m: &model.Module, uncallable_fns: &[bool], calls: &CallFindings, idx: usize) -> bool {
+    let f = calls.func.as_slice()[idx] as usize;
+    let callee = calls.callee.as_slice()[idx] as usize;
+    if f >= m.fns() || m.is_generic(f) { return false; }
+    if callee < uncallable_fns.len() && uncallable_fns[callee] { return false; }
+    let inst = m.fn_inst.row(f);
+    if inst.len() > 0 {
+        let root = inst[0];
+        for g in 0..m.fns() {
+            let gi = m.fn_inst.row(g);
+            if gi.len() == 1 && gi[0] == root && m.is_generic(g) { return false; }
+        }
+    }
+    return true;
+}
+
+pub fn format_audit_err(m: &model.Module, bad: &baudit.Unguardeds) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    bytes.push_str(&mut out, "bounds audit: ");
+    let n = bad.inst.len();
+    let lim = if n > MAX_LISTED then MAX_LISTED else n;
+    for i in 0..lim {
+        if i > 0 { bytes.push_str(&mut out, "; "); }
+        let one = baudit.format_unguarded(m, bad, i);
+        out.extend_from_slice(one.as_slice());
+    }
+    if n > MAX_LISTED {
+        bytes.push_str(&mut out, "; ... and ");
+        bytes.push_u64(&mut out, (n - MAX_LISTED) as u64);
+        bytes.push_str(&mut out, " more");
+    }
+    return out;
+}
+
+fn format_witness_err(m: &model.Module, refused: &wcheck.Rejected) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    bytes.push_str(&mut out, "bounds witness: ");
+    let n = refused.func.len();
+    let lim = if n > MAX_LISTED then MAX_LISTED else n;
+    for i in 0..lim {
+        if i > 0 { bytes.push_str(&mut out, "; "); }
+        let one = wcheck.format_rejected(m, refused, i);
+        out.extend_from_slice(one.as_slice());
+    }
+    if n > MAX_LISTED {
+        bytes.push_str(&mut out, "; ... and ");
+        bytes.push_u64(&mut out, (n - MAX_LISTED) as u64);
+        bytes.push_str(&mut out, " more");
+    }
+    return out;
+}
+
+fn check_witnesses(m: &model.Module, proved: &mut [bprove.Proved]) -> Result<vec.Vec<witness.Checked>, vec.Vec<u8>> {
+    let mut ws = vec.Vec::<witness.FnWitness>.with_capacity(proved.len());
+    for i in 0..proved.len() {
+        let mut slot = bfacts_fold.empty_witness_raw(0);
+        mem.swap(&mut proved[i].w, &mut slot);
+        ws.push(slot);
+    }
+    let res = wcheck.check_module(m, ws.as_slice());
+    for i in 0..proved.len() {
+        mem.swap(&mut proved[i].w, &mut ws.as_mut_slice()[i]);
+    }
+    return match res {
+        Result.Ok(chk) => Result.Ok(chk),
+        Result.Err(refused) => Result.Err(format_witness_err(m, &refused)),
+    };
+}
+
+pub fn remove_proven_checks(m: &mut model.Module, whole: bool) -> Result<CheckRemoval, vec.Vec<u8>> {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let prev_lv = m.level;
+    m.level = model.LEVEL_LOWERED;
+    let (proved0, bad) = bprove.analyze_module(&*m);
+    let mut proved = proved0;
+    if bad.inst.len() > 0 {
+        m.level = prev_lv;
+        return Result.Err(format_audit_err(&*m, &bad));
+    }
+    let mut checked = vec.Vec::<witness.Checked>.new();
+    match check_witnesses(&*m, proved.as_mut_slice()) {
+        Result.Ok(chk) => { checked = chk; }
+        Result.Err(msg) => {
+            m.level = prev_lv;
+            return Result.Err(msg);
+        }
+    }
+    let mut edits: Option<canon.Edits> = Option.None;
+    if whole {
+        let mut edited = col.filled(m.fns(), false);
+        for k in 0..checked.len() {
+            let c = &checked.as_slice()[k];
+            if (c.insts.len() > 0 || c.calls.len() > 0 || c.entry.len() > 0) && (c.func as usize) < edited.len() {
+                edited.as_mut_slice()[c.func as usize] = true;
+            }
+        }
+        edits = Option.Some(canon.edits_new(&*m, edited));
+    }
+    let mut has_cr = false;
+    for k in 0..proved.len() {
+        if proved.as_slice()[k].w.cr_inst.len() > 0 {
+            has_cr = true;
+            break;
+        }
+    }
+    let cl = if has_cr then bsummary.claims_all(&*m, pids.req_fail, pids.ens_fail) else bsummary.claims_new(0);
+    let mut found = findings_new();
+    let mut calls = call_findings_new();
+    for k in 0..proved.len() {
+        findings_in(&*m, &proved.as_slice()[k], pids.req_fail, pids.ens_fail, &mut found);
+        call_findings_in(&*m, &proved.as_slice()[k], &cl, pids.req_fail, pids.ens_fail, &mut calls);
+    }
+    let removal = if whole then wremove.remove_whole(m, checked.as_slice()) else wremove.remove(m, checked.as_slice());
+    if removal.refused != NONE {
+        m.level = prev_lv;
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "bounds witness: fn #");
+        bytes.push_u32(&mut msg, removal.refused);
+        bytes.push_str(&mut msg, ": not one accepted set of rows");
+        return Result.Err(msg);
+    }
+    let mut remap = vec.Vec::<u32>.new();
+    match &edits {
+        Option.Some(ed) => { remap = canon.restore(m, ed); }
+        Option.None => { remap = col.iota(m.fns()); }
+    }
+    m.level = model.LEVEL_CHECKED;
+    return Result.Ok(CheckRemoval.{
+        proved: proved,
+        found: found,
+        calls: calls,
+        removal: removal,
+        remap: remap,
+    });
+}
+
+pub fn elide(m: &mut model.Module, whole: bool) -> Result<Elided, vec.Vec<u8>> {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let cl = bsummary.claims_all(&*m, pids.req_fail, pids.ens_fail);
+    let mut proved = bprove.prove_module(&*m, &cl);
+    let checked = check_witnesses(&*m, proved.as_mut_slice())?;
+    let mut out = elided_new();
+    for i in 0..proved.len() {
+        let p = &proved.as_slice()[i];
+        for k in 0..p.w.rm_inst.len() {
+            out.func.push(p.w.func);
+            out.inst.push(p.w.rm_inst.as_slice()[k]);
+            out.pkind.push(p.pkind.as_slice()[k]);
+            out.pa.push(p.pa.as_slice()[k]);
+            out.pb.push(p.pb.as_slice()[k]);
+            out.phas_base.push(p.phas_base.as_slice()[k]);
+            out.pbase.push(p.pbase.as_slice()[k]);
+        }
+    }
+    let removal = if whole then wremove.remove_whole(m, checked.as_slice()) else wremove.remove(m, checked.as_slice());
+    if removal.refused != NONE {
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "bounds witness: fn #");
+        bytes.push_u32(&mut msg, removal.refused);
+        bytes.push_str(&mut msg, ": not one accepted set of rows");
+        return Result.Err(msg);
+    }
+    return Result.Ok(out);
+}

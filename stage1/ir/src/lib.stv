@@ -13,13 +13,20 @@
 //   stage      step 1: each line into staged rows
 //   read       step 2 and the module build; `read.read` runs steps 1 and 2
 //   verify     step 3: the verifier of untrusted modules (`vtypes`: what it knows of types)
-//   load       steps 1 to 3
+//   load       steps 1–3 and step 5 (the bounds audit below level `opt`)
 //   print      the printer
 //   canon      the canonical form: functions, intrinsic names, blocks, values, pools, and types
 //   cfg        the control flow of a body: reachability, edges, dominators, intervals, loop depth
 //   witness    data-only witness tables and reject codes for check removal
 //   wcheck     isolated verifier of check-removal witnesses
 //   wremove    check deletion and unchecked-entry retargeting
+//   bfacts_fold operand folding, term nodes, field/getter invariants, and contract goal inspection
+//   bfacts     difference-constraint graph, shortest walks, and contradiction search
+//   bsummary   body-fold contract summaries and `Claims` tables
+//   baudit     element-access and `slice.ptr` bounds audit
+//   bprove     bounds-check and contract prover/refuter
+//   bfindings  contract/call findings (`E0215`..`E0218`), `conjunct_traps`, and `remove_proven_checks`
+//   traps      trapping instruction scanner and quiet-set queries
 //   known      the compiler-known items (`generated.known_items`)
 //   generated.opt_table  the release optimizer's limits, weights, and op rows (opt.toml)
 //   errs       the faults of an input and their rendering

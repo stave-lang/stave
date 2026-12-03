@@ -1,0 +1,624 @@
+// Unit tests for `bfindings` and `load` step-5 audit: `E0215`, `E0216` (`conjunct_traps` true vs
+// false), `E0217` (`ret_site`), `E0218` (`CallFindings` + `uncallable` + generic / closure root
+// suppression), `elide`, `remove_proven_checks(whole=true vs false)` + `itself` + `fn_nodes`, and
+// `load.load` step-5 audit diagnostics + 100-error cap.
+import arith;
+import baudit;
+import bfindings;
+import bprove;
+import bytes;
+import canon;
+import errs;
+import generated.ir_text_terminals as ops;
+import load;
+import model;
+import print;
+import read;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+fn load_ir_mode(hdr: &str, lines: &[&str], audited: bool) -> read.Loaded {
+    let mut out = vec.Vec::<u8>.new();
+    bytes.push_str(&mut out, hdr);
+    out.push(10);
+    for i in 0..lines.len() {
+        bytes.push_str(&mut out, lines[i]);
+        out.push(10);
+    }
+    return if audited then load.load(out.as_slice()) else load.load_no_audit(out.as_slice());
+}
+
+fn load_canon(hdr: &str, lines: &[&str]) -> model.Module {
+    let ld = load_ir_mode(hdr, lines, true);
+    debug.assert(ld.ok(), "test IR must load cleanly");
+    let read.Loaded.{ m: m0, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    let mut m = m0;
+    canon.canon(&mut m);
+    return m;
+}
+
+fn count_calls_of(m: &model.Module, caller: usize, callee: u32) -> usize {
+    let mut n: usize = 0;
+    let blo = m.fn_blk_lo.as_slice()[caller] as usize;
+    let nb = m.fn_blk_n.as_slice()[caller] as usize;
+    for b in blo..blo + nb {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let inn = m.blk_ins_n.as_slice()[b] as usize;
+        for r in il..il + inn {
+            if m.ins_op.as_slice()[r] == ops.IR_T_KW_CALL && m.ins_opnd_n.as_slice()[r] >= 1 {
+                let ol = m.ins_opnd_lo.as_slice()[r] as usize;
+                if m.opnd_kind.as_slice()[ol] == model.O_FUNC && m.opnd_id.as_slice()[ol] == callee {
+                    n = n + 1;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+test fn contract_findings_e0215_e0216_traps_and_fact_sites() {
+    let mut m = load_canon(
+        "stave.ir 4 \"x86_64-linux-v2\" release lowered",
+        &[
+            "type t0 int u 32",
+            "type t1 bool",
+            "site 0 \"src/a.stv\" 1 1 app.refuted",
+            "site 1 \"src/a.stv\" 2 1 app.refuted",
+            "site 2 \"src/a.stv\" 5 1 app.clean",
+            "site 3 \"src/a.stv\" 6 1 app.clean",
+            "site 4 \"src/a.stv\" 7 1 app.clean",
+            "site 5 \"src/a.stv\" 10 1 app.traps",
+            "site 6 \"src/a.stv\" 11 1 app.traps",
+            "site 7 \"src/a.stv\" 12 1 app.traps",
+            "site 8 \"src/a.stv\" 15 1 app.calls",
+            "site 9 \"src/a.stv\" 16 1 app.calls",
+            "site 10 \"src/a.stv\" 17 1 app.calls",
+            "site 11 \"src/a.stv\" 20 1 app.gen_bad",
+            "site 12 \"src/a.stv\" 21 1 app.gen_bad",
+            "fn @0 runtime.panic.requires_failed() known {",
+            "b0():",
+            "  panic.contract ()",
+            "  unreachable",
+            "}",
+            "fn @1 app.nop() {",
+            "b0():",
+            "  ret",
+            "}",
+            "fn @2 app.refuted(t0) -> t0 site 0 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 0",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  ret %0",
+            "b2():",
+            "  call () @0 !1",
+            "  unreachable",
+            "}",
+            "fn @3 app.clean(t0) -> t0 site 2 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 10",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  %2 = lt t1 %0 20",
+            "  cbr %2 b3() b4()",
+            "b2():",
+            "  call () @0 !3",
+            "  unreachable",
+            "b3():",
+            "  ret %0",
+            "b4():",
+            "  call () @0 !4",
+            "  unreachable",
+            "}",
+            "fn @4 app.traps(t0) -> t0 site 5 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 10",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  %2 = add t0 %0 1",
+            "  %3 = lt t1 %2 20",
+            "  cbr %3 b3() b4()",
+            "b2():",
+            "  call () @0 !6",
+            "  unreachable",
+            "b3():",
+            "  ret %0",
+            "b4():",
+            "  call () @0 !7",
+            "  unreachable",
+            "}",
+            "fn @5 app.calls(t0) -> t0 site 8 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 10",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  call () @1",
+            "  %2 = lt t1 %0 20",
+            "  cbr %2 b3() b4()",
+            "b2():",
+            "  call () @0 !9",
+            "  unreachable",
+            "b3():",
+            "  ret %0",
+            "b4():",
+            "  call () @0 !10",
+            "  unreachable",
+            "}",
+            "fn @6 app.gen_bad<t0>(t0) -> t0 site 11 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 0",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  ret %0",
+            "b2():",
+            "  call () @0 !12",
+            "  unreachable",
+            "}",
+        ],
+    );
+    let pre = load_canon(
+        "stave.ir 4 \"x86_64-linux-v2\" release lowered",
+        &[
+            "type t0 int u 32",
+            "type t1 bool",
+            "site 0 \"src/a.stv\" 1 1 app.refuted",
+            "site 1 \"src/a.stv\" 2 1 app.refuted",
+            "site 2 \"src/a.stv\" 5 1 app.clean",
+            "site 3 \"src/a.stv\" 6 1 app.clean",
+            "site 4 \"src/a.stv\" 7 1 app.clean",
+            "site 5 \"src/a.stv\" 10 1 app.traps",
+            "site 6 \"src/a.stv\" 11 1 app.traps",
+            "site 7 \"src/a.stv\" 12 1 app.traps",
+            "site 8 \"src/a.stv\" 15 1 app.calls",
+            "site 9 \"src/a.stv\" 16 1 app.calls",
+            "site 10 \"src/a.stv\" 17 1 app.calls",
+            "site 11 \"src/a.stv\" 20 1 app.gen_bad",
+            "site 12 \"src/a.stv\" 21 1 app.gen_bad",
+            "fn @0 runtime.panic.requires_failed() known {",
+            "b0():",
+            "  panic.contract ()",
+            "  unreachable",
+            "}",
+            "fn @1 app.nop() {",
+            "b0():",
+            "  ret",
+            "}",
+            "fn @2 app.refuted(t0) -> t0 site 0 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 0",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  ret %0",
+            "b2():",
+            "  call () @0 !1",
+            "  unreachable",
+            "}",
+            "fn @3 app.clean(t0) -> t0 site 2 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 10",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  %2 = lt t1 %0 20",
+            "  cbr %2 b3() b4()",
+            "b2():",
+            "  call () @0 !3",
+            "  unreachable",
+            "b3():",
+            "  ret %0",
+            "b4():",
+            "  call () @0 !4",
+            "  unreachable",
+            "}",
+            "fn @4 app.traps(t0) -> t0 site 5 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 10",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  %2 = add t0 %0 1",
+            "  %3 = lt t1 %2 20",
+            "  cbr %3 b3() b4()",
+            "b2():",
+            "  call () @0 !6",
+            "  unreachable",
+            "b3():",
+            "  ret %0",
+            "b4():",
+            "  call () @0 !7",
+            "  unreachable",
+            "}",
+            "fn @5 app.calls(t0) -> t0 site 8 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 10",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  call () @1",
+            "  %2 = lt t1 %0 20",
+            "  cbr %2 b3() b4()",
+            "b2():",
+            "  call () @0 !9",
+            "  unreachable",
+            "b3():",
+            "  ret %0",
+            "b4():",
+            "  call () @0 !10",
+            "  unreachable",
+            "}",
+            "fn @6 app.gen_bad<t0>(t0) -> t0 site 11 {",
+            "b0(%0: t0):",
+            "  %1 = lt t1 %0 0",
+            "  cbr %1 b1() b2()",
+            "b1():",
+            "  ret %0",
+            "b2():",
+            "  call () @0 !12",
+            "  unreachable",
+            "}",
+        ],
+    );
+    let r = bfindings.remove_proven_checks(&mut m, true).unwrap();
+    debug.assert(r.found.func.len() == 5, "five contract findings across @2..@6");
+
+    // @2: refuted requires -> E0215, fact site falls back to fn_site 0
+    debug.assert(r.found.func.as_slice()[0] == 2 && r.found.refuted.as_slice()[0], "@2 refuted");
+    debug.assert(r.found.site.as_slice()[0] == 1 && r.found.ret_site.as_slice()[0] == NONE, "@2 site 1");
+    debug.assert(r.found.fact_sites.row(0).eq(&[0u32]), "@2 range fact cites fn site 0");
+    debug.assert(bfindings.finding_code(&pre, &r.found, 0) == bfindings.DIAG_E0215, "@2 is E0215");
+
+    // @3: redundant non-trapping requires -> E0216, fact site cites earlier contract check !3
+    debug.assert(r.found.func.as_slice()[1] == 3 && !r.found.refuted.as_slice()[1] && !r.found.traps.as_slice()[1], "@3 clean proved");
+    debug.assert(r.found.site.as_slice()[1] == 4, "@3 site 4");
+    debug.assert(r.found.fact_sites.row(1).eq(&[3u32]), "@3 cites earlier requires check !3");
+    debug.assert(bfindings.finding_code(&pre, &r.found, 1) == bfindings.DIAG_E0216, "@3 is E0216");
+
+    // @4: redundant requires with trapping `add` -> traps=true, E0216 suppressed
+    debug.assert(r.found.func.as_slice()[2] == 4 && !r.found.refuted.as_slice()[2] && r.found.traps.as_slice()[2], "@4 traps=true");
+    debug.assert(bfindings.finding_code(&pre, &r.found, 2) == bfindings.DIAG_NONE, "@4 suppresses E0216");
+
+    // @5: redundant requires with a `call` in conjunct -> traps=true, E0216 suppressed
+    debug.assert(r.found.func.as_slice()[3] == 5 && !r.found.refuted.as_slice()[3] && r.found.traps.as_slice()[3], "@5 call traps=true");
+    debug.assert(bfindings.finding_code(&pre, &r.found, 3) == bfindings.DIAG_NONE, "@5 suppresses E0216");
+
+    // @6: generic refuted requires -> suppressed in user diagnostics
+    debug.assert(r.found.func.as_slice()[4] == 6 && r.found.refuted.as_slice()[4], "@6 recorded in Findings");
+    debug.assert(bfindings.finding_code(&pre, &r.found, 4) == bfindings.DIAG_NONE, "@6 suppressed because generic");
+}
+
+test fn ensures_findings_e0217_ret_site_and_proved_ensures() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 bool",
+        "site 0 \"src/e.stv\" 1 1 app.bad_ens",
+        "site 1 \"src/e.stv\" 2 1 app.bad_ens",
+        "site 2 \"src/e.stv\" 3 1 app.bad_ens",
+        "site 3 \"src/e.stv\" 6 1 app.ok_ens",
+        "site 4 \"src/e.stv\" 7 1 app.ok_ens",
+        "fn @0 runtime.panic.ensures_failed(t0) known {",
+        "b0(%0: t0):",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 app.bad_ens() -> t0 site 0 {",
+        "b0():",
+        "  %0 = gt t1 3 10",
+        "  cbr %0 b1() b2()",
+        "b1():",
+        "  ret 3",
+        "b2():",
+        "  call () @0 2 !1",
+        "  unreachable",
+        "}",
+        "fn @2 app.ok_ens(t0) -> t0 site 3 {",
+        "b0(%0: t0):",
+        "  %1 = ge t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0 3 !4",
+        "  unreachable",
+        "}",
+    ];
+    let pre = load_canon("stave.ir 4 \"x86_64-linux-v2\" release lowered", &lines);
+    let mut m = load_canon("stave.ir 4 \"x86_64-linux-v2\" release lowered", &lines);
+    let r = bfindings.remove_proven_checks(&mut m, true).unwrap();
+    debug.assert(r.found.func.len() == 2, "two ensures findings");
+
+    debug.assert(r.found.func.as_slice()[0] == 1 && r.found.clause.as_slice()[0] == bprove.CL_ENS && r.found.refuted.as_slice()[0], "@1 refuted ensures");
+    debug.assert(r.found.site.as_slice()[0] == 1 && r.found.ret_site.as_slice()[0] == 2, "@1 extracts ret_site=2 from 1st arg of ensures_failed");
+    debug.assert(bfindings.finding_code(&pre, &r.found, 0) == bfindings.DIAG_E0217, "@1 is E0217");
+
+    debug.assert(r.found.func.as_slice()[1] == 2 && r.found.clause.as_slice()[1] == bprove.CL_ENS && !r.found.refuted.as_slice()[1], "@2 proved ensures");
+    debug.assert(bfindings.finding_code(&pre, &r.found, 1) == bfindings.DIAG_NONE, "proved ensures emits no diagnostic");
+}
+
+test fn call_findings_e0218_uncallable_and_generic_closure_suppression() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 bool",
+        "site 0 \"src/c.stv\" 1 1 app.need_pos",
+        "site 1 \"src/c.stv\" 2 1 app.need_pos",
+        "site 2 \"src/c.stv\" 5 1 app.impossible",
+        "site 3 \"src/c.stv\" 6 1 app.impossible",
+        "site 4 \"src/c.stv\" 10 1 app.caller",
+        "site 5 \"src/c.stv\" 11 1 app.caller",
+        "site 6 \"src/c.stv\" 12 1 app.caller",
+        "site 7 \"src/c.stv\" 15 1 app.caller_clos",
+        "site 8 \"src/c.stv\" 18 1 app.gen_root",
+        "site 9 \"src/c.stv\" 21 1 app.gen_clos",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 app.need_pos(t0) -> t0 site 0 {",
+        "b0(%0: t0):",
+        "  %1 = gt t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0 !1",
+        "  unreachable",
+        "}",
+        "fn @2 app.impossible(t0) -> t0 site 2 {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0 !3",
+        "  unreachable",
+        "}",
+        "fn @3 app.caller() -> t0 site 4 {",
+        "b0():",
+        "  %0 = call t0 @1 0 !5",
+        "  %1 = call t0 @2 0 !6",
+        "  ret %0",
+        "}",
+        "fn @3.0 app.caller_clos() -> t0 site 7 {",
+        "b0():",
+        "  %0 = call t0 @1 0 !7",
+        "  ret %0",
+        "}",
+        "fn @4 app.gen_root<t0>() -> t0 site 8 {",
+        "b0():",
+        "  %0 = call t0 @1 0 !8",
+        "  ret %0",
+        "}",
+        "fn @4.0 app.gen_clos() -> t0 site 9 {",
+        "b0():",
+        "  %0 = call t0 @1 0 !9",
+        "  ret %0",
+        "}",
+    ];
+    let pre = load_canon("stave.ir 4 \"x86_64-linux-v2\" release lowered", &lines);
+    let mut m = load_canon("stave.ir 4 \"x86_64-linux-v2\" release lowered", &lines);
+    let r = bfindings.remove_proven_checks(&mut m, true).unwrap();
+    let unc = bfindings.uncallable(&pre, &r.found);
+    debug.assert(!unc.as_slice()[1] && unc.as_slice()[2], "only @2 is uncallable");
+    debug.assert(r.calls.func.len() == 5, "five refuted calls recorded");
+
+    // 0: @3 -> @1 (reported, clause_site == 1)
+    debug.assert(r.calls.func.as_slice()[0] == 3 && r.calls.callee.as_slice()[0] == 1, "call 0 @3 -> @1");
+    debug.assert(r.calls.site.as_slice()[0] == 5 && r.calls.clause_site.as_slice()[0] == 1, "call 0 sites");
+    debug.assert(bfindings.call_reported(&pre, unc.as_slice(), &r.calls, 0), "call 0 reported");
+
+    // 1: @3 -> @2 (suppressed because @2 is uncallable)
+    debug.assert(r.calls.func.as_slice()[1] == 3 && r.calls.callee.as_slice()[1] == 2, "call 1 @3 -> @2");
+    debug.assert(!bfindings.call_reported(&pre, unc.as_slice(), &r.calls, 1), "call 1 suppressed by uncallable");
+
+    // 2: @3.0 -> @1 (reported: closure inside non-generic @3)
+    debug.assert(r.calls.func.as_slice()[2] == 4 && r.calls.callee.as_slice()[2] == 1, "call 2 @3.0 -> @1");
+    debug.assert(bfindings.call_reported(&pre, unc.as_slice(), &r.calls, 2), "closure of non-generic fn reported");
+
+    // 3: @4 -> @1 (suppressed: generic fn)
+    debug.assert(r.calls.func.as_slice()[3] == 5 && !bfindings.call_reported(&pre, unc.as_slice(), &r.calls, 3), "generic caller suppressed");
+
+    // 4: @4.0 -> @1 (suppressed: closure whose root @4 is generic)
+    debug.assert(r.calls.func.as_slice()[4] == 6 && !bfindings.call_reported(&pre, unc.as_slice(), &r.calls, 4), "closure inside generic root suppressed");
+}
+
+test fn remove_proven_checks_whole_vs_partial_itself_and_fn_nodes() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 bool",
+        "main @4",
+        "node 0",
+        "node 1",
+        "node 2",
+        "node 3",
+        "edge 3 0 call",
+        "edge 3 1 call",
+        "edge 3 2 call",
+        "nodes @1 0",
+        "nodes @2 1",
+        "nodes @3 2",
+        "nodes @4 3",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 app.gen_in_place<t0>(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 10",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @2 app.gen_sym<t0>(t0) -> t0 symbol \"ext_gen_sym\" {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 10",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @3 app.mono(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 10",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @4 app.main() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @1 3",
+        "  %1 = call t0 @2 4",
+        "  %2 = call t0 @3 5",
+        "  %3 = add.wrap t0 %0 %1",
+        "  %4 = add.wrap t0 %3 %2",
+        "  ret %4",
+        "}",
+    ];
+    let mut m_whole = load_canon("stave.ir 4 \"x86_64-linux-v2\" release lowered", &lines);
+    let rw = bfindings.remove_proven_checks(&mut m_whole, true).unwrap();
+    // With `whole = true`:
+    // - `@1` (generic, no symbol, all refs proved) becomes unchecked in place (`1 -> 1`)
+    // - `@2` (generic WITH `symbol`) clones `@2.u`
+    // - `@3` (non-generic) clones `@3.u`
+    // Canonical fn order: `@0` (0), `@1` (1), `@2` (2), `@2.u` (3), `@3` (4), `@3.u` (5), `@4` (6).
+    debug.assert(m_whole.level == model.LEVEL_CHECKED, "whole removal sets level=checked");
+    debug.assert(m_whole.fns() == 7, "two @.u clones added, @1 updated in place");
+    debug.assert(rw.remap.as_slice().eq(&[0u32, 1, 2, 4, 6, 3, 5]), "remap places @2.u at 3 and @3.u at 5");
+    debug.assert(m_whole.main == 6, "main remapped to @4 at index 6");
+    debug.assert(count_calls_of(&m_whole, 1, 0) == 0, "@1 entry check deleted in place");
+    debug.assert(count_calls_of(&m_whole, 2, 0) == 1 && count_calls_of(&m_whole, 3, 0) == 0, "@2 keeps check, @2.u drops check");
+    debug.assert(count_calls_of(&m_whole, 4, 0) == 1 && count_calls_of(&m_whole, 5, 0) == 0, "@3 keeps check, @3.u drops check");
+    debug.assert(count_calls_of(&m_whole, 6, 1) == 1 && count_calls_of(&m_whole, 6, 3) == 1 && count_calls_of(&m_whole, 6, 5) == 1, "@4 calls @1, @2.u, @3.u");
+    debug.assert(m_whole.fn_nodes.row(1).eq(&[0u32]), "fn_nodes[@1] == [0]");
+    debug.assert(m_whole.fn_nodes.row(2).eq(&[1u32]) && m_whole.fn_nodes.row(3).eq(&[1u32]), "fn_nodes[@2] and [@2.u] == [1]");
+    debug.assert(m_whole.fn_nodes.row(4).eq(&[2u32]) && m_whole.fn_nodes.row(5).eq(&[2u32]), "fn_nodes[@3] and [@3.u] == [2]");
+    debug.assert(m_whole.fn_nodes.row(6).eq(&[3u32]), "fn_nodes[@4] == [3] without double-permutation");
+
+    let printed = print.print(&m_whole);
+    let reload = load.load(printed.as_slice());
+    debug.assert(reload.ok(), "checked output with claims and @.u reloads and passes step-5 audit");
+
+    // With `whole = false`: `@1` must NOT delete its entry check in place; `@1.u`, `@2.u`, `@3.u` appended at end.
+    let mut m_part = load_canon("stave.ir 4 \"x86_64-linux-v2\" release lowered", &lines);
+    let rp = bfindings.remove_proven_checks(&mut m_part, false).unwrap();
+    debug.assert(m_part.fns() == 8, "partial removal clones @1.u, @2.u, @3.u");
+    debug.assert(canon.is_identity(rp.remap.as_slice()), "partial removal leaves remap as identity");
+    debug.assert(count_calls_of(&m_part, 1, 0) == 1 && count_calls_of(&m_part, 5, 0) == 0, "@1 keeps entry check when whole=false");
+    debug.assert(m_part.fn_nodes.row(5).eq(&[0u32]) && m_part.fn_nodes.row(6).eq(&[1u32]) && m_part.fn_nodes.row(7).eq(&[2u32]), "fn_nodes extended for appended clones");
+}
+
+test fn elide_records_proofs_and_audit_fails_closed() {
+    let mut m = load_canon(
+        "stave.ir 4 \"x86_64-linux-v2\" release lowered",
+        &[
+            "type t0 int u size",
+            "type t1 int u 32",
+            "type t2 slice t1",
+            "type t3 ref t2",
+            "type t4 ptr const t1",
+            "type t5 ref t1",
+            "type t6 bool",
+            "fn @0 app.two(t3, t0) -> t1 {",
+            "b0(%0: t3, %1: t0):",
+            "  %2 = slice.len t0 %0",
+            "  %3 = lt t6 %1 %2",
+            "  cbr %3 b1() b2()",
+            "b1():",
+            "  %4 = gt t6 %1 0",
+            "  cbr %4 b3() b2()",
+            "b2():",
+            "  ret 0",
+            "b3():",
+            "  %5 = sub t0 %1 1",
+            "  check.bounds () %5 %2",
+            "  %6 = slice.ptr t4 %0",
+            "  %7 = addr.elem t4 %6 %5",
+            "  %8 = load t1 %7",
+            "  ret %8",
+            "}",
+        ],
+    );
+    let el = bfindings.elide(&mut m, true).unwrap();
+    debug.assert(el.inst.len() == 1 && el.func.as_slice()[0] == 0, "one check elided");
+    let pr = bfindings.elided_proof(&el, 0);
+    let (_, neg1) = arith.i128_checked_neg(arith.I128_ONE);
+    debug.assert(pr.kind == bprove.PK_OFFSET && pr.has_base && pr.base == 1 && pr.a == neg1.hi && pr.b == neg1.lo, "negative I128 offset preserved in Elided");
+
+    // Unguarded module loaded via `load_no_audit` fails closed in `remove_proven_checks`.
+    let ld_bad = load_ir_mode(
+        "stave.ir 4 \"x86_64-linux-v2\" release lowered",
+        &[
+            "type t0 int u size",
+            "type t1 int u 32",
+            "type t2 array t1 4",
+            "type t3 ref t2",
+            "type t4 ref t1",
+            "fn @0 app.bad(t3, t0) -> t1 {",
+            "b0(%0: t3, %1: t0):",
+            "  %2 = addr.elem t4 %0 %1",
+            "  %3 = load t1 %2",
+            "  ret %3",
+            "}",
+        ],
+        false,
+    );
+    debug.assert(ld_bad.ok(), "load_no_audit skips step 5");
+    let read.Loaded.{ m: m0, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld_bad;
+    let mut m_bad = m0;
+    match bfindings.remove_proven_checks(&mut m_bad, true) {
+        Result.Ok(_) => { debug.assert(false, "unguarded access must fail remove_proven_checks"); }
+        Result.Err(msg) => { debug.assert(msg.as_slice().eq(mem.str_bytes("bounds audit: @0 app.bad: inst 0: Elem access without a bounds check or proof")), "audit error message"); }
+    }
+}
+
+test fn load_step5_audit_rejects_below_opt_and_caps_at_100() {
+    let body = [
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 array t1 4",
+        "type t3 ref t2",
+        "type t4 ref t1",
+        "fn @0 app.bad(t3, t0) -> t1 {",
+        "b0(%0: t3, %1: t0):",
+        "  %2 = addr.elem t4 %0 %1",
+        "  %3 = load t1 %2",
+        "  ret %3",
+        "}",
+    ];
+    let ld_low = load_ir_mode("stave.ir 4 \"x86_64-linux-v2\" debug lowered", &body, true);
+    debug.assert(!ld_low.ok() && ld_low.errs.len() == 1 && ld_low.errs.kind.as_slice()[0] == errs.K_VERIFY, "lowered fails step-5 audit");
+    let rendered = ld_low.errs.render(mem.str_bytes("bad.ir"));
+    debug.assert(rendered.as_slice().eq(mem.str_bytes("bad.ir:9: verify: Elem access without a bounds check or proof\n")), "exact line and verify message");
+
+    let ld_chk = load_ir_mode("stave.ir 4 \"x86_64-linux-v2\" release checked", &body, true);
+    debug.assert(!ld_chk.ok() && ld_chk.errs.len() == 1, "checked fails step-5 audit");
+
+    let ld_opt = load_ir_mode("stave.ir 4 \"x86_64-linux-v2\" release opt", &body, true);
+    debug.assert(ld_opt.ok(), "level opt skips step-5 audit");
+
+    // 105 unguarded accesses -> capped at `errs.MAX` (100).
+    let mut many = vec.Vec::<u8>.new();
+    bytes.push_str(&mut many, "stave.ir 4 \"x86_64-linux-v2\" debug checked\ntype t0 int u size\ntype t1 int u 32\ntype t2 array t1 4\ntype t3 ref t2\ntype t4 ref t1\nfn @0 app.many(t3, t0) -> t1 {\nb0(%0: t3, %1: t0):\n");
+    for k in 0..105u32 {
+        bytes.push_str(&mut many, "  %");
+        bytes.push_u32(&mut many, 2 + k * 2);
+        bytes.push_str(&mut many, " = addr.elem t4 %0 %1\n  %");
+        bytes.push_u32(&mut many, 3 + k * 2);
+        bytes.push_str(&mut many, " = load t1 %");
+        bytes.push_u32(&mut many, 2 + k * 2);
+        many.push(10);
+    }
+    bytes.push_str(&mut many, "  ret %3\n}\n");
+    let ld_many = load.load(many.as_slice());
+    debug.assert(!ld_many.ok() && ld_many.errs.len() == 100, "step-5 audit capped at 100 errors");
+}

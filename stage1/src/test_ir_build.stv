@@ -345,7 +345,7 @@ test fn refuses_errors_with_contract_exit_codes() {
     ], ir_cmd.base_pass);
     debug.assert(ca64 == 2 && contains_str(ea64.as_slice(), "aarch64-linux"), "aarch64 target exits 2");
 
-    let (clow, _, elow) = compile_with(&[
+    let (clow, blow, elow) = compile_with(&[
         "stave.ir 4 \"x86_64-linux-v2\" release lowered",
         "type t0 int u size",
         "type t1 ptr const t0",
@@ -361,7 +361,39 @@ test fn refuses_errors_with_contract_exit_codes() {
         "  ret 0",
         "}",
     ], ir_cmd.base_pass);
-    debug.assert(clow == 2 && contains_str(elow.as_slice(), "lowered"), "lowered exits 2");
+    debug.assert(clow == 0 && elow.len() == 0, "release lowered builds through check removal");
+    check_elf_x64(blow.as_slice());
+
+    let (cref, _, eref) = compile_with(&[
+        "stave.ir 4 \"x86_64-linux-v2\" debug lowered",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "type t3 bool",
+        "site 0 \"src/main.stv\" 4 5 main.main",
+        "main @2",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @2",
+        "  unreachable",
+        "}",
+        "fn @2 main.main() -> t2 {",
+        "b0():",
+        "  %0 = lt t3 5 3",
+        "  cbr %0 b1() b2()",
+        "b1():",
+        "  ret 0",
+        "b2():",
+        "  call () @0 !0",
+        "  unreachable",
+        "}",
+    ], ir_cmd.base_pass);
+    debug.assert(cref == 1 && contains_str(eref.as_slice(), "t.ir:25: verify: a contract check that fails whenever it is reached"), "refuted lowered contract exits 1");
 
     let (cuns, _, _) = compile_with(&[
         "stave.ir 4 \"x86_64-linux-v2\" debug checked",
@@ -423,4 +455,136 @@ test fn refuses_errors_with_contract_exit_codes() {
         "}",
     ], fail_base);
     debug.assert(cver == 3 && contains_str(ever.as_slice(), "internal error: base"), "base verifier failure exits 3");
+}
+
+fn run_load_checked(lines: &[&str], out_mode: u8) -> (i32, vec.Vec<u8>, vec.Vec<u8>) {
+    let mut src = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        src.extend_from_slice(mem.str_bytes(lines[i]));
+        src.push(10);
+    }
+    let file = string.String.from_str("p.ir");
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    return match ir_build.load_checked(&file, src.as_slice(), out_mode, &mut out, &mut err) {
+        Result.Ok(_) => (0, out, err),
+        Result.Err(code) => (code, out, err),
+    };
+}
+
+test fn load_checked_fmt_elide_and_refuted_contract_lines() {
+    let valid_low = [
+        "stave.ir 4 \"x86_64-linux-v2\" release lowered",
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 app.pos(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = gt t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0",
+        "  unreachable",
+        "}",
+        "fn @2 app.go() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @1 7",
+        "  ret %0",
+        "}",
+    ];
+    let (cf, out_f, err_f) = run_load_checked(&valid_low, ir_build.OUT_FMT);
+    debug.assert(cf == 0 && err_f.len() == 0, "fmt lowered exits 0");
+    debug.assert(contains_str(out_f.as_slice(), "release lowered\n") && !contains_str(out_f.as_slice(), "@1.u"), "fmt preserves lowered level");
+
+    let (ce, out_e, err_e) = run_load_checked(&valid_low, ir_build.OUT_ELIDE);
+    debug.assert(ce == 0 && err_e.len() == 0, "elide lowered exits 0");
+    debug.assert(contains_str(out_e.as_slice(), "release checked\n") && contains_str(out_e.as_slice(), "claim ") && contains_str(out_e.as_slice(), "fn @1.u "), "elide emits checked claims and @1.u");
+
+    let (ce_bad, _, err_ebad) = run_load_checked(&[
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int s 32",
+        "fn @0 app.f() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ], ir_build.OUT_ELIDE);
+    debug.assert(ce_bad == 2 && contains_str(err_ebad.as_slice(), "not at level `lowered`"), "elide rejects non-lowered input with exit 2");
+
+    let (cr, _, err_r) = run_load_checked(&[
+        "stave.ir 4 \"x86_64-linux-v2\" debug lowered",
+        "type t0 int u 32",
+        "type t1 bool",
+        "site 0 \"src/p.stv\" 1 1 app.need_pos",
+        "site 1 \"src/p.stv\" 2 1 app.impossible",
+        "site 2 \"src/p.stv\" 3 1 app.bad_ens",
+        "site 3 \"src/p.stv\" 4 1 app.caller",
+        "site 4 \"src/p.stv\" 5 1 app.caller",
+        "site 5 \"src/p.stv\" 6 1 app.gen_clos",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 runtime.panic.ensures_failed(t0) known {",
+        "b0(%0: t0):",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @2 app.need_pos(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = gt t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0 !0",
+        "  unreachable",
+        "}",
+        "fn @3 app.impossible(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  call () @0 !1",
+        "  unreachable",
+        "}",
+        "fn @4 app.bad_ens() -> t0 {",
+        "b0():",
+        "  %0 = gt t1 1 5",
+        "  cbr %0 b1() b2()",
+        "b1():",
+        "  ret 1",
+        "b2():",
+        "  call () @1 0 !2",
+        "  unreachable",
+        "}",
+        "fn @5 app.caller() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @2 0 !3",
+        "  %1 = call t0 @3 0 !4",
+        "  ret %0",
+        "}",
+        "fn @6 app.gen_root<t0>() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @6.0 app.gen_clos() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @2 0 !5",
+        "  ret %0",
+        "}",
+    ], ir_build.OUT_NONE);
+    debug.assert(cr == 1, "refuted E0215/E0217/E0218 exits 1");
+    debug.assert(contains_str(err_r.as_slice(), "p.ir:37: verify: a contract check that fails whenever it is reached\n"), "E0215 line reported");
+    debug.assert(contains_str(err_r.as_slice(), "p.ir:47: verify: a contract check that fails whenever it is reached\n"), "E0217 line reported");
+    debug.assert(contains_str(err_r.as_slice(), "p.ir:52: verify: the call fails a `requires` of `app.need_pos` whenever it is reached\n"), "E0218 line reported");
+    debug.assert(!contains_str(err_r.as_slice(), "app.impossible") && !contains_str(err_r.as_slice(), "p.ir:62:"), "uncallable and generic-closure calls suppressed");
 }

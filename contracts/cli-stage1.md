@@ -7,14 +7,22 @@
 | `stave daemon status\|stop\|evict [PKG_DIR]` | Show or stop the resident stage1 daemon, or drop its sessions for one package root ([resident-protocol.md](resident-protocol.md)). Run `stave daemon stop` before GPU benchmarks: an idle daemon still holds device memory |
 | `--timings` | Adds `compiler: gpu (stage1, <device>)` or `compiler: cpu (stage0)`, and per stage `ms`, `items`, `rounds`, `fallbacks`. Fallbacks are the number of times a stage left its parallel path for a slower one, always on the device (dense lexer rerun, chunk-local error re-parse, forward-backward SCC, warp worklist, match-task split) |
 
-**`stage1 ir check|fmt FILE`** (the stage1 binary's IR text verbs, run directly; `stave ir` stays
-stage0's): load FILE as `stave ir` does (checked-ir.md "Loading" steps 1-3: lines, structure,
-verification; not the removal of proven checks or the bounds audit) with stage1's IR library
-(`stage1/ir`), and for `fmt` print the module's text on stdout. Faults print as for `stave ir`
-(`FILE:LINE:COL: error: MSG`, `FILE:LINE: verify: MSG`, at most 100) and exit 1; an unreadable
-FILE or a bad command line exits 2. The stage1 IR gate (`tools/ci-step/run.sh stage1-ir-gate`)
-holds `fmt` to stage0's printed text byte for byte and both verbs to stage0's verdict on mutated
-text; a stage0 run behind those texts that ends in an internal compiler error or a crash fails it.
+**`stage1 ir check|fmt|elide FILE`** (the stage1 binary's IR text verbs, run directly; `stave ir`
+stays stage0's): load FILE as `stave ir` does ([checked-ir.md](checked-ir.md) "Loading" steps 1–5:
+lines, structure, verification, bounds audit below level `opt`, canonical numbering, and at level
+`lowered` the removal of proven checks via isolated witness validation, non-generic refuted
+`E0215`/`E0217`/`E0218` contract/call errors, and post-removal verification + audit) with stage1's
+IR library (`stage1/ir`). `fmt` prints the canonical module's text at FILE's original level
+(`lowered` stays `lowered`) on stdout. `elide` requires a `lowered` FILE (refusing non-`lowered`
+input with exit 2) and prints the resulting canonical `checked` IR text on stdout (`claim` lines
+and `@<inst>.u` entries included). Input faults print as for `stave ir`
+(`FILE:LINE:COL: error: MSG`, `FILE:LINE: verify: MSG`, at most 100 in steps 1–3 and step 5) and
+exit 1; an unreadable FILE, a bad command line, or a non-`lowered` FILE given to `ir elide` exits
+2; a refused witness or post-removal verifier/audit failure is an internal compiler error and exits
+3. The stage1 IR gate (`tools/ci-step/run.sh stage1-ir-gate`) holds `fmt` to stage0's printed text
+byte for byte, `elide` on every dumped `lir.txt` to stage0's `ir.txt` byte for byte, and `check` to
+stage0's verdict (including the bounds audit) on mutated text; a stage0 run behind those texts that
+ends in an internal compiler error or a crash fails it.
 
 **`stage1 fmt [PKG_DIR | FILE...] [--check]`** (the stage1 binary's source formatter, run
 directly; `stave fmt` stays stage0's): [cli.md](cli.md) `stave fmt`, byte for byte. The same
@@ -38,7 +46,7 @@ writing, to stage0's stdout, stderr, exit status, and written bytes over every `
 
 **`stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
 [--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer, run directly; `stave ir opt` stays
-stage0's base passes): loads FILE with stage1's IR library (checked-ir.md "Loading" steps 1-3);
+stage0's base passes): loads FILE with stage1's IR library (checked-ir.md "Loading" steps 1–3 and step 5, the bounds audit below level `opt`);
 the header must say `release` and level `checked` (exit 1 otherwise). FILE's module is made
 canonical (checked-ir.md "Canonical module") before the first round. It runs the release passes
 of [opt-passes.md](opt-passes.md), `full` (the default: rule P1) or `base` (rule P3), and prints
@@ -66,20 +74,24 @@ of `inline clean base`; `@<inst>: ` names the fn the fault is in, and is absent 
 every fn), nothing on stdout, exit 3.
 
 **`stage1 ir build FILE [-o OUT]`** (the stage1 binary's IR build verb, run directly): loads FILE
-with stage1's IR library (`checked-ir.md` "Loading" steps 1–3; level `lowered` is refused with exit
-2 because proven-check removal is not built in stage1), checks that FILE names `main` (checked
-before target and level, exit 1 if missing), refuses non-x86-64 targets (exit 2), runs the base
-release passes (`base`: `opt.base`, `canon`, and the stage1 verifier; exit 3 on verifier fault)
-when the header says `release checked`, builds `be.stack` bounds when a stack section is present,
-lowers via `x64.module`, links a static x86-64 ELF64 executable (`obj.elf.link`), and writes it
-atomically with mode `0755` (via `io.write_file_atomic`, ignoring the process umask) to `OUT`,
-default `./<file stem>` (refused unless one plain path component not starting with `-`). Exit codes:
-0 built and written; 1 IR text / verification fault or missing `main`; 2 bad command line,
-unreadable FILE, unwritable or invalid `OUT`, unsupported target, level `lowered`, or unlowerable
-program construct; 3 internal compiler error (`base` verifier fault, missing lowering, backend/link
+with stage1's IR library (`checked-ir.md` "Loading" steps 1–5: at level `lowered`, canonicalizes,
+removes proven checks with `whole = true` promoting the module to level `checked`, reports
+non-generic refuted `E0215`/`E0217`/`E0218` contract/call checks with exit 1, and runs post-removal
+verification + audit with exit 3 on failure), checks that FILE names `main` (checked before target,
+exit 1 if missing), refuses non-x86-64 targets (exit 2), runs the base release passes (`base`:
+`opt.base`, `canon`, and the stage1 verifier; exit 3 on verifier fault) when the module is
+`release checked` (either loaded as `release checked` or promoted from `release lowered`), builds
+`be.stack` bounds when a stack section is present (with `fn_nodes` extended for `@<inst>.u` entries
+and permuted into canonical order), lowers via `x64.module`, links a static x86-64 ELF64 executable
+(`obj.elf.link`), and writes it atomically with mode `0755` (via `io.write_file_atomic`, ignoring
+the process umask) to `OUT`, default `./<file stem>` (refused unless one plain path component not
+starting with `-`). Exit codes: 0 built and written; 1 IR text / verification / bounds-audit /
+refuted-contract fault or missing `main`; 2 bad command line, unreadable FILE, unwritable or
+invalid `OUT`, unsupported target, or unlowerable program construct; 3 internal compiler error
+(refused witness, post-removal or `base` verifier/audit fault, missing lowering, backend/link
 failure). The gate `tools/ci-step/run.sh stage1-be-gate irbuild` holds `stage1 ir build` to `stave
-ir build`'s exit status and ELF bytes byte for byte, and `tools/ci-step/run.sh stage1-opt-gate`
-builds `stage1-fast` with it.
+ir build`'s exit status and ELF bytes byte for byte across `lowered`, `checked`, and `opt` inputs,
+and `tools/ci-step/run.sh stage1-opt-gate` builds `stage1-fast` with it.
 
 **Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
 run in stage0, whatever `--compiler` says. They compile no program and print no summary line.

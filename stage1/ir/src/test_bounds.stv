@@ -36,7 +36,7 @@ fn load_ir(prefix: &str, lines: &[&str], verify_ir: bool) -> model.Module {
         bytes.push_str(&mut b, *line);
         b.push(10);
     }
-    let ld = if verify_ir then load.load(b.as_slice()) else read.read(b.as_slice());
+    let ld = if verify_ir then load.load_no_audit(b.as_slice()) else read.read(b.as_slice());
     debug.assert(ld.ok(), "test IR must load");
     let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
     return m;
@@ -496,7 +496,7 @@ test fn elem_ptr_str_exact_cast_align_to_and_misuse() {
         bytes.push_str(&mut ph, IR_HDR);
         bytes.push_str(&mut ph, head);
         bytes.push_str(&mut ph, bad_bodies[i]);
-        let ld_b = load.load(ph.as_slice());
+        let ld_b = load.load_no_audit(ph.as_slice());
         debug.assert(ld_b.ok(), "bad body verifies");
         let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld_b;
         let cl_b = claims_of(&m);
@@ -634,7 +634,7 @@ test fn vector_bounds_overflow_and_while_offsets() {
         bytes.push_str(&mut s, "type t0 int u size\ntype t1 int u 8\ntype t2 array t1 18446744073709551615\ntype t3 ref t2\ntype t4 vec t1 4\nfn @0 app.vmax(t3, t0) -> t4 {\nb0(%0: t3, %1: t0):\n  check.bounds () %1 ");
         bytes.push_u64(&mut s, lim);
         bytes.push_str(&mut s, "\n  %2 = vec.load t4 %0 %1\n  ret %2\n}\n");
-        let ld_v = load.load(s.as_slice());
+        let ld_v = load.load_no_audit(s.as_slice());
         debug.assert(ld_v.ok(), "vmax IR must verify");
         let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld_v;
         if ok {
