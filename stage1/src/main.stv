@@ -60,6 +60,7 @@ import stmts;
 import text;
 import tc_rows;
 import tc_traits;
+import testgen;
 import typeck;
 import ir.bytes;
 import ir.canon;
@@ -363,6 +364,7 @@ fn main() -> i32 {
         let mut c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
         c.fx.name_errors(&rows, &ds, &toks, &tree);
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
+        testgen.check_tests(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         tc = Option.Some(c);
     }

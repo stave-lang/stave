@@ -1,0 +1,595 @@
+// `test fn` IR caller emission, zero-parameter `main` wiring, static deduplication, input
+// literal rendering, and `INPUT_MARKER` / `SKIP_MARKER` output parsing (`harness.rs`).
+import decls;
+import diag_kinds;
+import files;
+import intern;
+import modules;
+import testgen;
+import text;
+import be.layout;
+import ir.bytes;
+import ir.canon;
+import ir.generated.ir_text_terminals as irt;
+import ir.model;
+import ir.read;
+import ir.types;
+import prims.col;
+import prims.ragged;
+import prims.xxhash;
+import std.fmt;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_USER: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_BUG: i32 = 3;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
+pub const TAIL_LINES: usize = 20;
+pub const TAIL_BYTES: usize = 4096;
+pub const INPUT_MARKER: &str = "\x01stave-test input\n";
+pub const SKIP_MARKER: &str = "\x01stave-test skip\n";
+pub const OUT_PASSED: u8 = 0;
+pub const OUT_FAILED_EXIT: u8 = 1;
+pub const OUT_FAILED_TIMEOUT: u8 = 2;
+pub const OUT_NOT_RUN: u8 = 3;
+pub const OUT_INCOMPLETE: u8 = 4;
+
+// Compiler bugs beat error diagnostics, which beat unsupported/usage failures (`3 > 1 > 2`).
+pub fn exit_precedence(has_errors: bool, failure_exit: i32) -> i32 {
+    if failure_exit == EXIT_BUG { return EXIT_BUG; }
+    if has_errors { return EXIT_USER; }
+    return if failure_exit != EXIT_OK then failure_exit else EXIT_OK;
+}
+pub fn count_marker(hay: &[u8], pat: &[u8]) -> usize {
+    if pat.len() == 0 { return 0; }
+    let (mut n, mut i) = (0usize, 0usize);
+    while i + pat.len() <= hay.len() {
+        let hit = hay[i..i + pat.len()].eq(pat);
+        if hit { n = n + 1; }
+        i = i + (if hit then pat.len() else 1usize);
+    }
+    return n;
+}
+pub fn without_markers(stdout: &[u8]) -> vec.Vec<u8> {
+    let (im, sm) = (mem.str_bytes(INPUT_MARKER), mem.str_bytes(SKIP_MARKER));
+    let (mut kept, mut i) = (vec.Vec::<u8>.with_capacity(stdout.len()), 0usize);
+    while i < stdout.len() {
+        let step = if i + im.len() <= stdout.len() && stdout[i..i + im.len()].eq(im) then im.len() else if i + sm.len() <= stdout.len() && stdout[i..i + sm.len()].eq(sm) then sm.len() else 0usize;
+        if step == 0 { kept.push(stdout[i]); }
+        i = i + (if step == 0 then 1usize else step);
+    }
+    return kept;
+}
+pub fn tail_text(src: &[u8]) -> string.String {
+    let mut start = if src.len() > TAIL_BYTES then src.len() - TAIL_BYTES else 0usize;
+    while start > 0 && start < src.len() && src[start] >= 0x80 && src[start] <= 0xbf { start = start + 1; }
+    let end = &src[start..src.len()];
+    let body_len = if end.len() > 0 && end[end.len() - 1] == 10 then end.len() - 1 else end.len();
+    let (mut seen, mut line_start, mut k) = (0usize, 0usize, body_len);
+    while k > 0 && seen < TAIL_LINES {
+        k = k - 1;
+        if end[k] == 10 { seen = seen + 1; }
+        if end[k] == 10 && seen == TAIL_LINES { line_start = k + 1; }
+    }
+    return text.string_of(&end[line_start..end.len()]);
+}
+fn push_rust_debug_float(out: &mut vec.Vec<u8>, b: &[u8]) {
+    let neg = b.len() > 0 && b[0] == 45;
+    let body = if neg then &b[1..b.len()] else b;
+    if body.len() >= 7 && body[0..6].eq(mem.str_bytes("0.0000")) && body[6] >= 49 && body[6] <= 57 {
+        if neg { out.push(45); }
+        out.push(body[6]);
+        if body.len() > 7 { out.push(46); }
+        if body.len() > 7 { out.extend_from_slice(&body[7..body.len()]); }
+        return bytes.push_str(out, "e-5");
+    }
+    let mut exp16 = body.len() == 19 && body[17] == 46 && body[18] == 48;
+    for i in 0..(if exp16 then 17usize else 0usize) {
+        if body[i] < 48 || body[i] > 57 { exp16 = false; }
+    }
+    if exp16 {
+        if neg { out.push(45); }
+        out.push(body[0]);
+        let mut end: usize = 17;
+        while end > 1 && body[end - 1] == 48 { end = end - 1; }
+        if end > 1 { out.push(46); }
+        if end > 1 { out.extend_from_slice(&body[1..end]); }
+        return bytes.push_str(out, "e16");
+    }
+    out.extend_from_slice(b);
+}
+
+fn push_scalar_lit(dom: &testgen.Domain, inp: &testgen.Inputs, ga: usize, vb: usize, out: &mut vec.Vec<u8>) -> bool {
+    let (gk, vk) = (dom.g_kind.as_slice()[ga], inp.v_kind.as_slice()[vb]);
+    if gk == testgen.GK_INT && vk == testgen.VK_INT {
+        bytes.push_i128(out, inp.v_hi.as_slice()[vb], inp.v_lo.as_slice()[vb]);
+        bytes.push_str(out, testgen.int_name_str(dom.g_aux.as_slice()[ga]));
+        return true;
+    }
+    if gk == testgen.GK_BOOL && vk == testgen.VK_BOOL {
+        bytes.push_str(out, if inp.v_lo.as_slice()[vb] != 0 then "true" else "false");
+        return true;
+    }
+    if gk == testgen.GK_CHAR && vk == testgen.VK_CHAR {
+        let c = inp.v_lo.as_slice()[vb] as% u32;
+        let esc = match c { 0x27 => "'\\''", 0x5c => "'\\\\'", 0x0a => "'\\n'", 0x09 => "'\\t'", 0x0d => "'\\r'", 0 => "'\\0'", _ => "" };
+        if mem.str_bytes(esc).len() > 0 { bytes.push_str(out, esc); }
+        if mem.str_bytes(esc).len() == 0 && c >= 0x20 && c <= 0x7e { out.extend_from_slice(&[39u8, c as% u8, 39u8]); }
+        if mem.str_bytes(esc).len() == 0 && (c < 0x20 || c > 0x7e) {
+            bytes.push_str(out, "'\\u{");
+            let nibs = if c > 0xfffff then 6usize else if c > 0xffff then 5usize else if c > 0xfff then 4usize else if c > 0xff then 3usize else if c > 0xf then 2usize else 1usize;
+            bytes.push_hex(out, c as u64, nibs);
+            bytes.push_str(out, "}'");
+        }
+        return true;
+    }
+    if (gk == testgen.GK_F32 && vk == testgen.VK_F32) || (gk == testgen.GK_F64 && vk == testgen.VK_F64) {
+        let (bits, f32_k) = (inp.v_lo.as_slice()[vb], gk == testgen.GK_F32);
+        let finite = if f32_k then ((bits as% u32) & 0x7f80_0000) != 0x7f80_0000 else (bits & 0x7ff0_0000_0000_0000) != 0x7ff0_0000_0000_0000;
+        if finite {
+            let ft = if f32_k then fmt.f32_text(mem.f32_from_bits(bits as% u32)) else fmt.f64_text(mem.f64_from_bits(bits));
+            push_rust_debug_float(out, mem.str_bytes(ft.as_str()));
+            bytes.push_str(out, if f32_k then "f32" else "f64");
+        }
+        if !finite {
+            bytes.push_str(out, if f32_k then "mem.f32_from_bits(0x" else "mem.f64_from_bits(0x");
+            bytes.push_hex(out, bits, if f32_k then 8usize else 16usize);
+            out.push(41);
+        }
+        return true;
+    }
+    return false;
+}
+struct LFrame { op: u8, a: u32, b: u32 }
+impl Copy for LFrame {}
+fn lit_step(dom: &testgen.Domain, inp: &testgen.Inputs, stk: &mut vec.Vec<LFrame>, out: &mut vec.Vec<u8>, f: LFrame) {
+    if f.op == 1 { return bytes.push_str(out, match f.a { 0 => "]", 1 => ")", 2 => ",)", 3 => ", ", _ => " }" }); }
+    if f.op == 2 {
+        out.extend_from_slice(dom.g_fnames.row(f.a as usize));
+        return bytes.push_str(out, ": ");
+    }
+    if push_scalar_lit(dom, inp, f.a as usize, f.b as usize, out) { return; }
+    let (gk, vk) = (dom.g_kind.as_slice()[f.a as usize], inp.v_kind.as_slice()[f.b as usize]);
+    if (gk == testgen.GK_ARRAY || gk == testgen.GK_SLICE || gk == testgen.GK_TUPLE) && vk == testgen.VK_LIST {
+        bytes.push_str(out, if gk == testgen.GK_SLICE then "&[" else if gk == testgen.GK_ARRAY then "[" else "(");
+        let (vs, gs, elem) = (inp.kids(f.b as usize), dom.g_kids.row(f.a as usize), dom.g_aux.as_slice()[f.a as usize]);
+        stk.push(LFrame.{ op: 1, a: if gk != testgen.GK_TUPLE then 0u32 else if gs.len() == 1 then 2u32 else 1u32, b: 0 });
+        for r in 0..vs.len() {
+            let j = vs.len() - 1 - r;
+            stk.push(LFrame.{ op: 0, a: if gk == testgen.GK_TUPLE then gs[j] else elem, b: vs[j] });
+            if j > 0 { stk.push(LFrame.{ op: 1, a: 3, b: 0 }); }
+        }
+        return;
+    }
+    if gk == testgen.GK_STRUCT && vk == testgen.VK_LIST {
+        out.extend_from_slice(dom.g_paths.row(dom.g_aux.as_slice()[f.a as usize] as usize));
+        let (gs, vs, fb) = (dom.g_kids.row(f.a as usize), inp.kids(f.b as usize), dom.g_fbase.as_slice()[f.a as usize]);
+        bytes.push_str(out, if gs.len() == 0 then ".{ }" else ".{ ");
+        if gs.len() > 0 { stk.push(LFrame.{ op: 1, a: 4, b: 0 }); }
+        for r in 0..gs.len() {
+            let j = gs.len() - 1 - r;
+            stk.push(LFrame.{ op: 0, a: gs[j], b: vs[j] });
+            stk.push(LFrame.{ op: 2, a: fb + j as% u32, b: 0 });
+            if j > 0 { stk.push(LFrame.{ op: 1, a: 3, b: 0 }); }
+        }
+        return;
+    }
+    out.push(63);
+}
+
+pub fn push_literal(dom: &testgen.Domain, inp: &testgen.Inputs, g0: u32, v0: u32, out: &mut vec.Vec<u8>) {
+    let mut stk = vec.Vec::<LFrame>.new();
+    stk.push(LFrame.{ op: 0, a: g0, b: v0 });
+    while stk.len() > 0 {
+        let f = stk.as_slice()[stk.len() - 1];
+        stk.truncate(stk.len() - 1);
+        lit_step(dom, inp, &mut stk, out, f);
+    }
+}
+pub fn literal(dom: &testgen.Domain, inp: &testgen.Inputs, g: u32, v: u32) -> string.String {
+    let mut out = vec.Vec::<u8>.new();
+    push_literal(dom, inp, g, v, &mut out);
+    return text.string_of(out.as_slice());
+}
+pub fn show_input(dom: &testgen.Domain, inp: &testgen.Inputs, vs: &[u32]) -> string.String {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..dom.p_gens.len() {
+        if i > 0 { bytes.push_str(&mut out, ", "); }
+        out.extend_from_slice(dom.p_names.row(i));
+        bytes.push_str(&mut out, " = ");
+        push_literal(dom, inp, dom.p_gens.as_slice()[i], vs[i], &mut out);
+    }
+    return text.string_of(out.as_slice());
+}
+pub fn shell_word(s: &[u8], out: &mut vec.Vec<u8>) {
+    let mut safe = s.len() > 0;
+    for i in 0..s.len() {
+        let b = s[i];
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 47 || b == 61 || b == 43 || b == 58 || b == 44 || b == 45) { safe = false; }
+    }
+    if safe { return out.extend_from_slice(s); }
+    out.push(39);
+    for i in 0..s.len() {
+        if s[i] == 39 { bytes.push_str(out, "'\\''"); }
+        if s[i] != 39 { out.push(s[i]); }
+    }
+    out.push(39);
+}
+pub fn replay_cmd(root: &[u8], name: &[u8], input_idx: usize, release: bool, target: &[u8], runner: Option<&str>, timeout_secs: Option<u64>) -> string.String {
+    let mut out = vec.Vec::<u8>.new();
+    bytes.push_str(&mut out, "stave test ");
+    shell_word(root, &mut out);
+    bytes.push_str(&mut out, " --filter ");
+    shell_word(name, &mut out);
+    bytes.push_str(&mut out, f" --exact --input {input_idx}".as_str());
+    if release { bytes.push_str(&mut out, " --release"); }
+    bytes.push_str(&mut out, " --target ");
+    out.extend_from_slice(target);
+    let r_str = match runner { Option.Some(r) => r, Option.None => "" };
+    if mem.str_bytes(r_str).len() > 0 { bytes.push_str(&mut out, " --runner "); }
+    if mem.str_bytes(r_str).len() > 0 { shell_word(mem.str_bytes(r_str), &mut out); }
+    if match timeout_secs { Option.Some(s) => s != DEFAULT_TIMEOUT_SECS, Option.None => true } {
+        let secs = match timeout_secs { Option.Some(s) => s, Option.None => 0 };
+        bytes.push_str(&mut out, f" --timeout {secs}".as_str());
+    }
+    return text.string_of(out.as_slice());
+}
+
+pub fn root_test_fns(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, m: &model.Module, out_paths: &mut ragged.Ragged<u8>, out_fns: &mut vec.Vec<u32>, out_decls: &mut vec.Vec<u32>) {
+    *out_paths = ragged.Ragged::<u8>.new();
+    out_fns.clear();
+    out_decls.clear();
+    let mut pbuf = vec.Vec::<u8>.new();
+    for d in 0..ds.kind.len() {
+        let dm = ds.module.as_slice()[d];
+        if ds.kind.as_slice()[d] != decls.DK_FN || (ds.flags.as_slice()[d] & decls.F_TEST) == 0 || dm == NONE { continue; }
+        let pkg = md.mod_pkg.as_slice()[dm as usize] as usize;
+        if pkg >= fl.pkg_root.len() || !fl.pkg_root.as_slice()[pkg] { continue; }
+        pbuf.clear();
+        diag_kinds.decl_path(&mut pbuf, ds, md, nm, d as% u32);
+        let mut hit = NONE;
+        for f in 0..m.fns() {
+            if hit == NONE && m.has_body(f) && m.fn_path.row(f).eq(pbuf.as_slice()) { hit = f as% u32; }
+        }
+        if hit != NONE {
+            out_paths.push_row(pbuf.as_slice());
+            out_fns.push(hit);
+            out_decls.push(d as% u32);
+        }
+    }
+}
+
+struct ReportRow { kind: u8, code_or_secs: i64, has_inputs: bool, total: usize, started: usize, skipped: usize, has_failing: bool, fail_idx: usize }
+impl Copy for ReportRow {}
+pub struct TestFnReport { rows: vec.Vec<ReportRow>, texts: ragged.Ragged<u8> }
+
+fn push_prefixed_lines(out: &mut vec.Vec<u8>, txt: &[u8], prefix: &str) {
+    let mut at: usize = 0;
+    while at < txt.len() {
+        let mut nl = at;
+        while nl < txt.len() && txt[nl] != 10 { nl = nl + 1; }
+        bytes.push_str(out, prefix);
+        out.extend_from_slice(&txt[at..(if nl > at && txt[nl - 1] == 13 then nl - 1 else nl)]);
+        out.push(10);
+        at = nl + 1;
+    }
+}
+
+impl TestFnReport {
+    pub fn new() -> TestFnReport { return TestFnReport.{ rows: vec.Vec::<ReportRow>.new(), texts: ragged.Ragged::<u8>.new() }; }
+
+    pub fn push_simple(&mut self, name: &[u8], kind: u8, code_or_secs: i64, stdout: &[u8], stderr: &[u8], why: &[u8]) {
+        self.push_with_inputs(name, kind, code_or_secs, stdout, stderr, why, 0, 0, 0, false, 0, &[0u8][0..0], &[0u8][0..0]);
+        let last = self.rows.len() - 1;
+        self.rows.as_mut_slice()[last].has_inputs = false;
+    }
+
+    pub fn push_with_inputs(&mut self, name: &[u8], kind: u8, code_or_secs: i64, stdout: &[u8], stderr: &[u8], why: &[u8], total: usize, started: usize, skipped: usize, has_failing: bool, fail_idx: usize, fail_shown: &[u8], replay: &[u8]) {
+        self.rows.push(ReportRow.{ kind: kind, code_or_secs: code_or_secs, has_inputs: true, total: total, started: started, skipped: skipped, has_failing: has_failing, fail_idx: fail_idx });
+        self.texts.push_row(name);
+        self.texts.push_row(stdout);
+        self.texts.push_row(stderr);
+        self.texts.push_row(why);
+        self.texts.push_row(fail_shown);
+        self.texts.push_row(replay);
+    }
+
+    pub fn render(&self) -> string.String {
+        let (mut s, mut n_pass, mut n_fail, mut n_skip) = (vec.Vec::<u8>.new(), 0u64, 0u64, 0u64);
+        for i in 0..self.rows.len() {
+            let (r, nm) = (self.rows.as_slice()[i], text.string_of(self.texts.row(6 * i)));
+            if r.kind == OUT_PASSED { n_pass = n_pass + 1; }
+            if r.kind == OUT_NOT_RUN { n_skip = n_skip + 1; }
+            if r.kind != OUT_PASSED && r.kind != OUT_NOT_RUN { n_fail = n_fail + 1; }
+            if r.kind == OUT_PASSED {
+                let run = r.started - r.skipped;
+                let unit = if run == 1 then "input run" else "inputs run";
+                let msg = if r.has_inputs then f"ok        test {nm}: {run} {unit}, {r.skipped} skipped\n" else f"ok        test {nm}\n";
+                bytes.push_str(&mut s, msg.as_str());
+                if r.has_inputs && run * 10 < r.total { bytes.push_str(&mut s, f"    note: `requires` skipped {r.skipped} of {r.total} inputs; only comparisons of a parameter, its int fields, or `p.len()` with a constant narrow the inputs\n".as_str()); }
+            }
+            if r.kind == OUT_NOT_RUN { bytes.push_str(&mut s, f"not run   test {nm}: E1001: target not runnable on this host\n".as_str()); }
+            if r.kind == OUT_INCOMPLETE {
+                let why = text.string_of(self.texts.row(6 * i + 3));
+                bytes.push_str(&mut s, f"FAILED    test {nm}: {why}\n".as_str());
+                push_prefixed_lines(&mut s, self.texts.row(6 * i + 1), "    stdout: ");
+            }
+            if r.kind == OUT_FAILED_EXIT || r.kind == OUT_FAILED_TIMEOUT {
+                let head = if r.kind == OUT_FAILED_EXIT then f"FAILED    test {nm} (exit {r.code_or_secs})" else f"TIMEOUT   test {nm} after {r.code_or_secs} s";
+                bytes.push_str(&mut s, head.as_str());
+                if r.has_inputs && r.has_failing { bytes.push_str(&mut s, f" at input {r.fail_idx} ({r.started} of {r.total} started)".as_str()); }
+                s.push(10);
+                push_prefixed_lines(&mut s, self.texts.row(6 * i + 1), "    stdout: ");
+                push_prefixed_lines(&mut s, self.texts.row(6 * i + 2), "    ");
+                let (shown, rep) = (text.string_of(self.texts.row(6 * i + 4)), text.string_of(self.texts.row(6 * i + 5)));
+                if r.has_inputs && r.has_failing { bytes.push_str(&mut s, f"    input {r.fail_idx}: {shown}\n".as_str()); }
+                if r.has_inputs && rep.len() > 0 { bytes.push_str(&mut s, f"    replay: {rep}\n".as_str()); }
+            }
+        }
+        bytes.push_str(&mut s, f"test fns: {n_pass} passed, {n_fail} failed, {n_skip} not run\n".as_str());
+        return text.string_of(s.as_slice());
+    }
+}
+
+// Zero-parameter `test fn`: sets `m.main = test_fn` directly with no `__stave_main` wrapper.
+pub fn set_zero_param_main(m: &mut model.Module, test_fn: u32) -> Result<(), string.String> {
+    if (test_fn as usize) >= m.fns() { return Result.Err(string.String.from_str("no test fn")); }
+    if m.fn_ret.as_slice()[test_fn as usize] != model.NONE || m.fn_params.row(test_fn as usize).len() != 0 {
+        let p = text.string_of(m.fn_path.row(test_fn as usize));
+        return Result.Err(f"`{p}`: not a zero-parameter `test fn`");
+    }
+    m.main = test_fn;
+    return Result.Ok(());
+}
+
+struct EncFrame { t: u32, v: u32, off: usize }
+impl Copy for EncFrame {}
+fn enc_step(lay: &layout.Layouts, m: &model.Module, inp: &testgen.Inputs, stk: &mut vec.Vec<EncFrame>, out: &mut [u8], f: EncFrame) -> &str {
+    let err = lay.err(f.t);
+    if err != layout.E_OK { return layout.error_msg(err); }
+    let (sh, v, vk) = (lay.shape(f.t), f.v as usize, inp.v_kind.as_slice()[f.v as usize]);
+    if sh == layout.SH_SCALAR {
+        if vk == testgen.VK_LIST { return "a list for a scalar"; }
+        let (bits, sz) = (inp.v_lo.as_slice()[v], lay.size(f.t) as usize);
+        if f.off > out.len() || sz > out.len() - f.off { return "value outside its static"; }
+        for b in 0..sz { out[f.off + b] = (bits >> ((8 * b) as u64)) as% u8; }
+        return "";
+    }
+    if sh == layout.SH_FIELDS && vk == testgen.VK_LIST {
+        match (lay.field_offs(f.t), lay.field_tys(f.t)) {
+            (Option.Some(offs), Option.Some(ftys)) => {
+                let vs = inp.kids(v);
+                if ftys.len() != vs.len() { return "mismatched field count"; }
+                for j in 0..vs.len() { stk.push(EncFrame.{ t: ftys[j], v: vs[j], off: f.off + offs[j] as usize }); }
+                return "";
+            }
+            _ => { return "no field layout"; }
+        }
+    }
+    if sh == layout.SH_ARRAY && vk == testgen.VK_LIST {
+        match lay.array(m, f.t) {
+            Option.Some((elem, stride, len)) => {
+                let vs = inp.kids(v);
+                if len as usize != vs.len() { return "mismatched array length"; }
+                for j in 0..vs.len() { stk.push(EncFrame.{ t: elem, v: vs[j], off: f.off + j * (stride as usize) }); }
+                return "";
+            }
+            Option.None => { return "no array layout"; }
+        }
+    }
+    return "unsupported value shape for test static";
+}
+
+fn encode_value(lay: &layout.Layouts, m: &model.Module, root_t: u32, inp: &testgen.Inputs, root_v: u32, out: &mut [u8], root_off: usize) -> &str {
+    let mut stk = vec.Vec::<EncFrame>.new();
+    stk.push(EncFrame.{ t: root_t, v: root_v, off: root_off });
+    while stk.len() > 0 {
+        let f = stk.as_slice()[stk.len() - 1];
+        stk.truncate(stk.len() - 1);
+        let e = enc_step(lay, m, inp, &mut stk, out, f);
+        if mem.str_bytes(e).len() > 0 { return e; }
+    }
+    return "";
+}
+struct Ins { op: u16, intr: u32, ty: u32, res: u32, olo: u32, on: u32 }
+impl Copy for Ins {}
+struct BodyBuf { v_ty: vec.Vec<u32>, c_kind: vec.Vec<u8>, c_bits: vec.Vec<u64>, ins: vec.Vec<Ins>, o_kind: vec.Vec<u8>, o_id: vec.Vec<u32> }
+impl BodyBuf {
+    fn add_const(&mut self, kind: u8, bits: u64) -> u32 {
+        self.c_kind.push(kind);
+        self.c_bits.push(bits);
+        return (self.c_kind.len() - 1) as% u32;
+    }
+    fn add_int(&mut self, m: &mut model.Module, hi: u64, lo: u64) -> u32 { return self.add_const(model.C_INT, m.wide.intern(hi, lo) as u64); }
+    fn emit_val(&mut self, op: u16, intr: u32, ty: u32, oks: &[u8], oids: &[u32]) -> u32 {
+        let (vid, olo) = (self.v_ty.len() as% u32, self.o_kind.len() as% u32);
+        self.v_ty.push(ty);
+        self.o_kind.extend_from_slice(oks);
+        self.o_id.extend_from_slice(oids);
+        self.ins.push(Ins.{ op: op, intr: intr, ty: ty, res: vid, olo: olo, on: oks.len() as% u32 });
+        return vid;
+    }
+    fn emit_call(&mut self, callee: u32, oks: &[u8], oids: &[u32]) {
+        let olo = self.o_kind.len() as% u32;
+        self.o_kind.push(model.O_FUNC);
+        self.o_id.push(callee);
+        self.o_kind.extend_from_slice(oks);
+        self.o_id.extend_from_slice(oids);
+        self.ins.push(Ins.{ op: irt.IR_T_KW_CALL, intr: NONE, ty: NONE, res: NONE, olo: olo, on: (oks.len() + 1) as% u32 });
+    }
+}
+fn emit_static_ptr(m: &mut model.Module, bb: &mut BodyBuf, sa_intr: u32, tag: u32, d_tys: &mut vec.Vec<u32>, d_bytes: &mut ragged.Ragged<u8>, d_idx: &mut vec.Vec<u32>, slots: &mut vec.Vec<u32>, hashes: &mut vec.Vec<u32>, st_ty: u32, raw: &[u8]) -> u32 {
+    let (h, mask) = (xxhash.hash32(raw, st_ty), slots.len() - 1);
+    let mut at = (h as usize) & mask;
+    let mut st_id = NONE;
+    while slots.as_slice()[at] != NONE && st_id == NONE {
+        let si = slots.as_slice()[at] as usize;
+        if hashes.as_slice()[si] == h && d_tys.as_slice()[si] == st_ty && d_bytes.row(si).eq(raw) { st_id = d_idx.as_slice()[si]; }
+        if st_id == NONE { at = (at + 1) & mask; }
+    }
+    if st_id == NONE {
+        st_id = m.st_ty.len() as% u32;
+        m.st_ty.push(st_ty);
+        m.st_path.push_row(f"__stave_test_inputs.{tag}.{st_id}".as_bytes());
+        let dlo = m.data_off.len();
+        m.st_data_lo.push(dlo as% u32);
+        let mut pos: usize = 0;
+        while pos < raw.len() {
+            let end = if raw.len() - pos < 64 then raw.len() else pos + 64;
+            let (mut first, mut last) = (end, pos);
+            for k in pos..end {
+                if raw[k] != 0 && first == end { first = k; }
+                if raw[k] != 0 { last = k; }
+            }
+            if first < end { m.data_off.push(first as% u32); }
+            if first < end { m.data_bytes.push_row(&raw[first..last + 1]); }
+            pos = end;
+        }
+        m.st_data_n.push((m.data_off.len() - dlo) as% u32);
+        m.st_ref_lo.push(m.ref_off.len() as% u32);
+        m.st_ref_n.push(0);
+        slots.as_mut_slice()[at] = d_tys.len() as% u32;
+        d_tys.push(st_ty);
+        d_bytes.push_row(raw);
+        d_idx.push(st_id);
+        hashes.push(h);
+        if d_tys.len() * 2 > slots.len() {
+            let cap = slots.len() * 2;
+            *slots = col.filled(cap, NONE);
+            for k in 0..hashes.len() {
+                let mut p = (hashes.as_slice()[k] as usize) & (cap - 1);
+                while slots.as_slice()[p] != NONE { p = (p + 1) & (cap - 1); }
+                slots.as_mut_slice()[p] = k as% u32;
+            }
+        }
+    }
+    let ptr_ty = m.types.mk_ptr(true, st_ty);
+    let idx_c = bb.add_int(m, 0, st_id as u64);
+    return bb.emit_val(irt.IR_T_INTR, sa_intr, ptr_ty, &[model.O_CONST], &[idx_c]);
+}
+
+pub fn emit_test_caller(m: &mut model.Module, test_fn: u32, dom: &testgen.Domain, inp: &testgen.Inputs, picked: &[usize], tag: u32) -> Result<u32, string.String> {
+    if (test_fn as usize) >= m.fns() { return Result.Err(string.String.from_str("no test fn")); }
+    let mut params = vec.Vec::<u32>.new();
+    params.extend_from_slice(m.fn_params.row(test_fn as usize));
+    if m.fn_ret.as_slice()[test_fn as usize] != NONE || params.len() != dom.params_len() {
+        let p = text.string_of(m.fn_path.row(test_fn as usize));
+        return Result.Err(f"`{p}`: not a `test fn` with the domain's parameters");
+    }
+    let inst = [0xffff_ffffu32, tag];
+    for f in 0..m.fns() {
+        let next = if f + 1 < m.fns() then m.fn_inst.row(f + 1) else &inst[0..2];
+        if read.cmp_inst(m.fn_inst.row(f), next) >= 0 { return Result.Err(string.String.from_str("the test input caller is not the last function in instance order")); }
+    }
+    let (lay, mut sa_intr) = (layout.Layouts.compute(&*m), NONE);
+    for r in 0..m.intr.rows() {
+        if m.intr.row(r).eq(mem.str_bytes("static_addr")) { sa_intr = r as% u32; }
+    }
+    if sa_intr == NONE { sa_intr = m.intr.rows() as% u32; }
+    if sa_intr == m.intr.rows() as% u32 { m.intr.push_row(mem.str_bytes("static_addr")); }
+    let mut bb = BodyBuf.{ v_ty: vec.Vec::<u32>.new(), c_kind: vec.Vec::<u8>.new(), c_bits: vec.Vec::<u64>.new(), ins: vec.Vec::<Ins>.new(), o_kind: vec.Vec::<u8>.new(), o_id: vec.Vec::<u32>.new() };
+    let (mut d_tys, mut d_bytes, mut d_idx, mut slots, mut hashes) = (vec.Vec::<u32>.new(), ragged.Ragged::<u8>.new(), vec.Vec::<u32>.new(), col.filled(64, NONE), vec.Vec::<u32>.new());
+    let (mut arg_ks, mut arg_ids) = (vec.Vec::<u8>.new(), vec.Vec::<u32>.new());
+    for row_i in 0..picked.len() {
+        let vs = inp.input(picked[row_i]);
+        if vs.len() != params.len() { return Result.Err(string.String.from_str("mismatched input tuple arity")); }
+        arg_ks.clear();
+        arg_ids.clear();
+        for pi in 0..params.len() {
+            let (g, pt, vid) = (dom.p_gens.as_slice()[pi] as usize, params.as_slice()[pi], vs[pi]);
+            let (gk, vk) = (dom.g_kind.as_slice()[g], inp.v_kind.as_slice()[vid as usize]);
+            if (gk == testgen.GK_INT && vk == testgen.VK_INT) || (gk == testgen.GK_BOOL && vk == testgen.VK_BOOL) || (gk == testgen.GK_CHAR && vk == testgen.VK_CHAR) {
+                arg_ks.push(model.O_CONST);
+                arg_ids.push(bb.add_int(m, if gk == testgen.GK_INT then inp.v_hi.as_slice()[vid as usize] else 0u64, inp.v_lo.as_slice()[vid as usize]));
+            } else if (gk == testgen.GK_F32 && vk == testgen.VK_F32) || (gk == testgen.GK_F64 && vk == testgen.VK_F64) {
+                arg_ks.push(model.O_CONST);
+                arg_ids.push(bb.add_const(if gk == testgen.GK_F32 then model.C_F32 else model.C_F64, inp.v_lo.as_slice()[vid as usize]));
+            } else if gk == testgen.GK_ARRAY || gk == testgen.GK_TUPLE || gk == testgen.GK_STRUCT {
+                let sz = match lay.size_of(pt) { Option.Some(s) => (s as usize) + 1, Option.None => 0usize };
+                if sz == 0 { return Result.Err(string.String.from_str("no layout")); }
+                let mut raw = col.filled(sz - 1, 0u8);
+                let ee = encode_value(&lay, &*m, pt, inp, vid, raw.as_mut_slice(), 0);
+                if mem.str_bytes(ee).len() > 0 { return Result.Err(string.String.from_str(ee)); }
+                let p_val = emit_static_ptr(m, &mut bb, sa_intr, tag, &mut d_tys, &mut d_bytes, &mut d_idx, &mut slots, &mut hashes, pt, raw.as_slice());
+                arg_ks.push(model.O_VALUE);
+                arg_ids.push(bb.emit_val(irt.IR_T_KW_LOAD, NONE, pt, &[model.O_VALUE], &[p_val]));
+            } else if gk == testgen.GK_SLICE && vk == testgen.VK_LIST {
+                if m.types.tag_of(pt) != types.TK_REF || m.types.tag_of(m.types.b_of(pt)) != types.TK_SLICE { return Result.Err(string.String.from_str("slice parameter type")); }
+                let elem = m.types.a_of(m.types.b_of(pt));
+                let es = match lay.size_of(elem) { Option.Some(s) => (s as usize) + 1, Option.None => 0usize };
+                if es == 0 { return Result.Err(string.String.from_str("no layout")); }
+                let elems = inp.kids(vid as usize);
+                let mut raw = col.filled((es - 1) * elems.len(), 0u8);
+                for j in 0..elems.len() {
+                    let ee = encode_value(&lay, &*m, elem, inp, elems[j], raw.as_mut_slice(), j * (es - 1));
+                    if mem.str_bytes(ee).len() > 0 { return Result.Err(string.String.from_str(ee)); }
+                }
+                let n_el = elems.len() as u64;
+                m.types.begin();
+                m.types.push_garg(types.GA_VALUE, (n_el >> 32) as% u32, n_el as% u32);
+                let arr_ty = m.types.intern(types.TK_ARRAY, elem, 0);
+                let p_val = emit_static_ptr(m, &mut bb, sa_intr, tag, &mut d_tys, &mut d_bytes, &mut d_idx, &mut slots, &mut hashes, arr_ty, raw.as_slice());
+                let (elem_ref_ty, z_c, len_c) = (m.types.mk_ref(false, elem), bb.add_int(m, 0, 0), bb.add_int(m, 0, n_el));
+                let e0 = bb.emit_val(irt.IR_T_ADDR_DOT_ELEM, NONE, elem_ref_ty, &[model.O_VALUE, model.O_CONST], &[p_val, z_c]);
+                arg_ks.push(model.O_VALUE);
+                arg_ids.push(bb.emit_val(irt.IR_T_SLICE_DOT_MAKE, NONE, pt, &[model.O_VALUE, model.O_CONST], &[e0, len_c]));
+            } else {
+                return Result.Err(string.String.from_str("mismatched value for domain generator"));
+            }
+        }
+        bb.emit_call(test_fn, arg_ks.as_slice(), arg_ids.as_slice());
+    }
+    let (caller, o_base) = (m.fns() as% u32, m.opnd_kind.len() as% u32);
+    if m.fn_nodes.rows() == caller as usize { m.fn_nodes.push_row(&[0u32][0..0]); }
+    m.fn_inst.push_row(&inst[0..2]);
+    m.fn_path.push_row(f"__stave_test_inputs.{tag}".as_bytes());
+    m.fn_targ.push_row(&[0u32][0..0]);
+    m.fn_params.push_row(&[0u32][0..0]);
+    m.fn_ret.push(NONE);
+    m.fn_feat.push(0);
+    m.fn_sym.push_row(&[0u8][0..0]);
+    m.fn_flags.push(model.F_BODY);
+    m.fn_known.push(NONE);
+    m.fn_site.push(NONE);
+    m.fn_blk_lo.push(m.blk_tkind.len() as% u32);
+    m.fn_blk_n.push(1);
+    m.fn_val_lo.push(m.val_ty.len() as% u32);
+    m.fn_val_n.push(bb.v_ty.len() as% u32);
+    m.fn_const_lo.push(m.const_kind.len() as% u32);
+    m.fn_const_n.push(bb.c_kind.len() as% u32);
+    m.fn_claim_lo.push(m.claim_kind.len() as% u32);
+    m.fn_claim_n.push(0);
+    m.blk_val_lo.push(0);
+    m.blk_param_n.push(0);
+    m.blk_ins_lo.push(m.ins_op.len() as% u32);
+    m.blk_ins_n.push(bb.ins.len() as% u32);
+    m.blk_tkind.push(model.TM_RET);
+    m.blk_topnd.push(NONE);
+    m.blk_tgt_lo.push(m.tgt_blk.len() as% u32);
+    m.blk_tgt_n.push(0);
+    m.val_ty.extend_from_slice(bb.v_ty.as_slice());
+    m.const_kind.extend_from_slice(bb.c_kind.as_slice());
+    m.const_bits.extend_from_slice(bb.c_bits.as_slice());
+    for i in 0..bb.ins.len() {
+        let x = bb.ins.as_slice()[i];
+        m.ins_op.push(x.op);
+        m.ins_intr.push(x.intr);
+        m.ins_ty.push(x.ty);
+        m.ins_res.push(x.res);
+        m.ins_opnd_lo.push(o_base + x.olo);
+        m.ins_opnd_n.push(x.on);
+        m.ins_site.push(NONE);
+    }
+    m.opnd_kind.extend_from_slice(bb.o_kind.as_slice());
+    m.opnd_id.extend_from_slice(bb.o_id.as_slice());
+    canon.canon(m);
+    if m.fns() != (caller + 1) as usize || read.cmp_inst(m.fn_inst.row(caller as usize), &inst[0..2]) != 0 {
+        return Result.Err(string.String.from_str("the test input caller is not the last function in instance order"));
+    }
+    return Result.Ok(caller);
+}
