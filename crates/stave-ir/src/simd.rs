@@ -488,9 +488,9 @@ pub fn quiet(f: FloatBits, a: u64) -> u64 {
     if is_nan(f, a) { a | quiet_bit(f) } else { a }
 }
 
-/// Rounds an exact-or-f64 result to format `f`. Only used where the f64 result is either exact or
-/// a correctly rounded `+ - * / sqrt` of narrower operands (double rounding through f64 is
-/// innocuous for binary16, bfloat16 and binary32 there).
+/// Rounds an exact-or-f64 result to format `f`. Only used where the f64 result is either exact,
+/// round-to-odd, or a correctly rounded `+ - * / sqrt` of narrower operands (double rounding
+/// through f64 is innocuous for binary16, bfloat16 and binary32 there).
 fn from_f64(f: FloatBits, x: f64) -> u64 {
     match f {
         FloatBits::F64 => x.to_bits(),
@@ -588,14 +588,33 @@ pub fn float_binary(op: VecOp, f: FloatBits, a: u64, b: u64) -> Option<u64> {
     })
 }
 
-/// `a * b + c` with one rounding. `None` for binary16 / bfloat16 lanes (not modelled).
+/// `a * b + c` with one rounding.
 pub fn float_fma(f: FloatBits, a: u64, b: u64, c: u64) -> Option<u64> {
     let r = match f {
         FloatBits::F32 => f32::from_bits(a as u32)
             .mul_add(f32::from_bits(b as u32), f32::from_bits(c as u32))
             .to_bits() as u64,
         FloatBits::F64 => f64::from_bits(a).mul_add(f64::from_bits(b), f64::from_bits(c)).to_bits(),
-        _ => return None,
+        FloatBits::F16 | FloatBits::B16 => {
+            let (x, y, z) = (arith::to_f64(f, a), arith::to_f64(f, b), arith::to_f64(f, c));
+            let prod = x * y;
+            let s = if !prod.is_finite() || !z.is_finite() || prod == 0.0 || z == 0.0 {
+                x.mul_add(y, z)
+            } else {
+                // Exact normal product (<= 22 bits, exponent in [-266, 255]); round-to-odd in f64
+                // avoids double rounding when |prod| and |z| differ by more than 53 bits.
+                let s = prod + z;
+                let v = s - prod;
+                let err = (prod - (s - v)) + (z - v);
+                if s != 0.0 && err != 0.0 && (s.to_bits() & 1) == 0 {
+                    let bits = if (s > 0.0) == (err > 0.0) { s.to_bits() + 1 } else { s.to_bits() - 1 };
+                    f64::from_bits(bits)
+                } else {
+                    s
+                }
+            };
+            from_f64(f, s)
+        }
     };
     Some(quiet(f, r))
 }

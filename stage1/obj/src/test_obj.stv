@@ -305,6 +305,31 @@ test fn a_data_alignment_above_the_page_moves_only_the_address() {
     }
 }
 
+// Large `.rodata` + small `.text` (`text_end - text_addr <= MAX_SIZE`, `has_rw == false`) where
+// `text_off + (text_end - text_addr) > MAX_SIZE` fails with `image too large`.
+test fn text_offset_plus_size_exceeding_max_size_is_rejected() {
+    for pass in 0..2usize {
+        let m = if pass == 0 then image.M_X86_64 else image.M_AARCH64;
+        let mut opts = image.Options.release(m);
+        opts.jump_table = true;
+        opts.text_reserve = 0x40_0000;
+        let mut img = image.Image.new(m, opts);
+        let r0 = img.declare(mem.str_bytes("r0"));
+        let r1 = img.declare(mem.str_bytes("r1"));
+        let f = img.declare(mem.str_bytes("f"));
+        let four = [1u8, 2, 3, 4];
+        let code = [0u8; 4];
+        debug.assert(img.define_rodata(r0, &four, 0x8000_0000) == image.DEF_OK, "r0");
+        debug.assert(img.define_rodata(r1, &four, 0x8000_0000) == image.DEF_OK, "r1");
+        debug.assert(img.define_func(f, &code) == image.DEF_OK, "f");
+        debug.assert(img.set_entry(f), "entry");
+        match elf.link(&img) {
+            Result.Ok(_) => { debug.assert(false, "text_off + text.size > MAX_SIZE must fail"); }
+            Result.Err(e) => { debug.assert(e.as_slice().eq(mem.str_bytes("image too large")), "too large"); }
+        }
+    }
+}
+
 // With no `file` line, a row may name file 0 (the line table's entry is `cu_name`).
 test fn a_row_names_file_0_when_there_is_no_file() {
     let src = text(13, "");

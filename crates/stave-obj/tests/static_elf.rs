@@ -891,3 +891,21 @@ fn over_page_data_and_bss_alignment_and_max_size() {
         assert_eq!(b.link().unwrap_err(), ObjError::TooLarge);
     }
 }
+
+#[test]
+fn text_offset_plus_size_exceeding_max_size_is_rejected() {
+    for m in MACHINES {
+        // Two 2 GiB-aligned `.rodata` objects place `text_off` at `0xffc0_0010` (`<= MAX_SIZE`),
+        // while `.text` itself is only `~4 MiB` (`text_end - text_addr <= MAX_SIZE`) with no RW
+        // segment (`has_rw == false`), so only `text_off + (text_end - text_addr) > MAX_SIZE` catches it.
+        let mut b = ImageBuilder::new(
+            m,
+            Options { jump_table: true, text_reserve: 0x40_0000, ..Options::release(m) },
+        );
+        b.rodata("r0", DataObj::new(vec![1; 4], 1 << 31)).unwrap();
+        b.rodata("r1", DataObj::new(vec![1; 4], 1 << 31)).unwrap();
+        let f = b.func("f", FuncCode { code: vec![0; 4], ..FuncCode::default() }).unwrap();
+        b.set_entry(f).unwrap();
+        assert_eq!(b.link().err(), Some(ObjError::TooLarge), "{m:?}");
+    }
+}

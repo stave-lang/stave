@@ -633,7 +633,13 @@ test fn variadic_int_consts_and_vec_fma_lanes() {
     let fma_f64 = [hdr, "type t0 float 64", "type t1 vec t0 2", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = vec.fma t1 %0 %0 %0", "  ret %1", "}"];
     debug.assert(load.load(text(&fma_f64).as_slice()).ok(), "vec.fma f64x2");
     let fma_f16 = [hdr, "type t0 float 16", "type t1 vec t0 8", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = vec.fma t1 %0 %0 %0", "  ret %1", "}"];
-    debug.assert(first_has(&load.load(text(&fma_f16).as_slice()), "fma vector op on"), "vec.fma f16x8 rejected");
+    debug.assert(load.load(text(&fma_f16).as_slice()).ok(), "vec.fma f16x8");
     let fma_bf16 = [hdr, "type t0 float b16", "type t1 vec t0 8", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = vec.fma t1 %0 %0 %0", "  ret %1", "}"];
-    debug.assert(first_has(&load.load(text(&fma_bf16).as_slice()), "fma vector op on"), "vec.fma bf16x8 rejected");
+    debug.assert(load.load(text(&fma_bf16).as_slice()).ok(), "vec.fma bf16x8");
+    let fma_int = [hdr, "type t0 int s 32", "type t1 vec t0 4", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = vec.fma t1 %0 %0 %0", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&fma_int).as_slice()), "float vector op on"), "vec.fma i32x4 rejected");
+    let fma_mask = [hdr, "type t0 mask 16 8", "fn @0 a.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = vec.fma t0 %0 %0 %0", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&fma_mask).as_slice()), "not a fixed-size vector"), "vec.fma mask rejected");
+    let fma_scalar = [hdr, "type t0 float 16", "fn @0 a.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = vec.fma t0 %0 %0 %0", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&fma_scalar).as_slice()), "not a fixed-size vector"), "vec.fma scalar rejected");
 }

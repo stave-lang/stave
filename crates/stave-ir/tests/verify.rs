@@ -1233,11 +1233,9 @@ fn contract_failed_items_must_return_unit() {
 }
 
 #[test]
-fn vec_fma_requires_f32_or_f64_lanes() {
+fn vec_fma_accepts_float_lanes_and_rejects_non_floats() {
     use stave_ir::{FloatBits, Lanes, VecOp};
-    for (bits, ok) in
-        [(FloatBits::F16, false), (FloatBits::B16, false), (FloatBits::F32, true), (FloatBits::F64, true)]
-    {
+    for bits in [FloatBits::F16, FloatBits::B16, FloatBits::F32, FloatBits::F64] {
         let mut m = Module::new();
         let lane = m.types.intern(TypeKey::Float(bits));
         let v = m.types.intern(TypeKey::Vec { lane, n: Lanes(4) });
@@ -1246,10 +1244,34 @@ fn vec_fma_requires_f32_or_f64_lanes() {
             let r = b.op(Op::Vec(VecOp::Fma), v, &[x.into(), x.into(), x.into()]);
             b.ret(Some(r.into()));
         });
-        if ok {
-            assert!(errs(&m).is_empty(), "{bits:?}: {:#?}", errs(&m));
-        } else {
-            has(&m, "fma vector op on");
-        }
+        assert!(errs(&m).is_empty(), "{bits:?}: {:#?}", errs(&m));
     }
+
+    let mut bad_int = Module::new();
+    let i32t = bad_int.types.i32();
+    let vi = bad_int.types.intern(TypeKey::Vec { lane: i32t, n: Lanes(4) });
+    define(&mut bad_int, &[0], "t.f", &[vi], Some(vi), |b, _| {
+        let x = b.param(0).unwrap();
+        let r = b.op(Op::Vec(VecOp::Fma), vi, &[x.into(), x.into(), x.into()]);
+        b.ret(Some(r.into()));
+    });
+    has(&bad_int, "float vector op on");
+
+    let mut bad_mask = Module::new();
+    let mk = bad_mask.types.intern(TypeKey::Mask { width: 16, n: Lanes(8) });
+    define(&mut bad_mask, &[0], "t.f", &[mk], Some(mk), |b, _| {
+        let x = b.param(0).unwrap();
+        let r = b.op(Op::Vec(VecOp::Fma), mk, &[x.into(), x.into(), x.into()]);
+        b.ret(Some(r.into()));
+    });
+    has(&bad_mask, "is not a fixed-size vector");
+
+    let mut bad_scalar = Module::new();
+    let f32t = bad_scalar.types.f32();
+    define(&mut bad_scalar, &[0], "t.f", &[f32t], Some(f32t), |b, _| {
+        let x = b.param(0).unwrap();
+        let r = b.op(Op::Vec(VecOp::Fma), f32t, &[x.into(), x.into(), x.into()]);
+        b.ret(Some(r.into()));
+    });
+    has(&bad_scalar, "is not a fixed-size vector");
 }
