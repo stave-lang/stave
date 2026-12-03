@@ -75,6 +75,8 @@ pub struct Findings {
     pub kind: vec.Vec<u8>,
     pub sa: vec.Vec<u32>,
     pub sb: vec.Vec<u32>,
+    pub off: vec.Vec<u32>,
+    pub len: vec.Vec<u32>,
     pub node: vec.Vec<u32>,
     pub local: vec.Vec<u32>,
     pub plo: vec.Vec<u32>,
@@ -97,7 +99,7 @@ pub struct Findings {
 impl Findings {
     pub fn new() -> Findings {
         return Findings.{
-            kind: vec.Vec::<u8>.new(), sa: vec.Vec::<u32>.new(), sb: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(),
+            kind: vec.Vec::<u8>.new(), sa: vec.Vec::<u32>.new(), sb: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(), len: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(),
             local: vec.Vec::<u32>.new(), plo: vec.Vec::<u32>.new(), pn: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(),
             blk: vec.Vec::<u32>.new(), stm: vec.Vec::<u32>.new(), aux: vec.Vec::<u32>.new(),
             from_sa: vec.Vec::<u32>.new(), from_sb: vec.Vec::<u32>.new(), diag_row: vec.Vec::<u32>.new(),
@@ -114,6 +116,8 @@ impl Findings {
         self.kind.push(k);
         self.sa.push(sa);
         self.sb.push(sb);
+        self.off.push(NONE);
+        self.len.push(0);
         self.node.push(node);
         self.local.push(loc);
         self.plo.push(plo);
@@ -168,6 +172,12 @@ impl Findings {
         self.finish_ranges(self.conflict_loans.len(), alo);
     }
 
+    pub fn set_last_byte_span(&mut self, off: u32, len: u32) {
+        let i = self.off.len() - 1;
+        self.off.as_mut_slice()[i] = off;
+        self.len.as_mut_slice()[i] = len;
+    }
+
     pub fn push_diag(&mut self, k: u8, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, row: u32) {
         self.push_raw(k, sa, sb, node, loc, plo, pn, ty, 0, 0, 0, NONE, NONE, row);
         self.finish_ranges(self.conflict_loans.len(), self.clause_adds.len());
@@ -188,6 +198,7 @@ impl Findings {
             src.blk.as_slice()[r], src.stm.as_slice()[r], src.aux.as_slice()[r],
             src.from_sa.as_slice()[r], src.from_sb.as_slice()[r], src.diag_row.as_slice()[r],
         );
+        self.set_last_byte_span(src.off.as_slice()[r], src.len.as_slice()[r]);
         self.finish_ranges(llo, alo);
     }
 }
@@ -391,6 +402,11 @@ pub fn op_offsets(m: &mir.Mir, b: usize, t_start: &[u32], tree_tok: &[u32], has_
     let o1 = m.hi(b, mir.P_OPND);
     let mut out = vec.Vec::<u32>.with_capacity(o1 - o0);
     for o in o0..o1 {
+        let off = m.o_off.as_slice()[o];
+        if has_pos && off != NONE {
+            out.push(off);
+            continue;
+        }
         let sa = m.o_sa.as_slice()[o];
         let nd = m.o_node.as_slice()[o];
         if !has_pos {

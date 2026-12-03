@@ -411,7 +411,7 @@ impl Cx {
         }
     }
 
-    fn access_in(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mir_loans.FlowState, blk: u32, stm_i: u32, kind: u8, loc: u32, plo: u32, pn: u32, ty: u32, sa: u32, sb: u32, node: u32, ex1: u32, ex2: u32, resolving: bool) {
+    fn access_in(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mir_loans.FlowState, blk: u32, stm_i: u32, kind: u8, loc: u32, plo: u32, pn: u32, ty: u32, sa: u32, sb: u32, off: u32, len: u32, node: u32, ex1: u32, ex2: u32, resolving: bool) {
         if self.stale { self.search(m, ek, fl, st); }
         let mut loans = vec.Vec::<u32>.new();
         for pass in 0..2usize {
@@ -454,6 +454,7 @@ impl Cx {
             verdict = VER_E0501;
             reported = mir_check_sub.pick_loan(m, self.b, self.loan_off.as_slice(), kept.as_slice());
             self.findings.push_conflict(sa, sb, node, loc, plo, pn, ty, blk, stm_i, kind, kept.as_slice());
+            if off != NONE { self.findings.set_last_byte_span(off, len); }
             self.f_blk.push(blk);
         }
         if !mir_check_sub.acc_ends(kind) && (st.moved.as_slice()[loc as usize] || mir_check_sub.contains_u32(self.moved_now.as_slice(), loc)) && !(kind == ACC_WRITE && pn == 0) {
@@ -461,6 +462,7 @@ impl Cx {
             if site != NONE {
                 if verdict == VER_OK { verdict = VER_E0502; }
                 self.findings.push_moved(sa, sb, node, loc, plo, pn, ty, site);
+                if off != NONE { self.findings.set_last_byte_span(off, len); }
                 self.f_blk.push(blk);
             }
         }
@@ -474,7 +476,7 @@ impl Cx {
         let md = m.o_mode.as_slice()[op];
         if md == mir.O_CONST { return; }
         let kind = if md == mir.O_COPY then ACC_READ else ACC_MOVE;
-        self.access_in(m, ek, fl, st, blk, stm_i, kind, m.o_local.as_slice()[op], m.o_plo.as_slice()[op], m.o_pn.as_slice()[op], m.o_ty.as_slice()[op], m.o_sa.as_slice()[op], m.o_sb.as_slice()[op], m.o_node.as_slice()[op], NONE, NONE, false);
+        self.access_in(m, ek, fl, st, blk, stm_i, kind, m.o_local.as_slice()[op], m.o_plo.as_slice()[op], m.o_pn.as_slice()[op], m.o_ty.as_slice()[op], m.o_sa.as_slice()[op], m.o_sb.as_slice()[op], m.o_off.as_slice()[op], m.o_len.as_slice()[op], m.o_node.as_slice()[op], NONE, NONE, false);
     }
 
     fn stmt(&mut self, m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mut mir_loans.FlowState, blk: u32, idx: usize, s_abs: usize, d_lo: u32, d_hi: u32, dies_sl: &[u32], born_loc: u32) {
@@ -494,7 +496,7 @@ impl Cx {
                 let qpn = m.n_pn.as_slice()[lr];
                 let qty = m.n_ty.as_slice()[lr];
                 let ak = if lf & mir.NF_RESERVED != 0 then ACC_RESERVE else if rv == mir.RV_REF_MUT then ACC_MUT_BORROW else ACC_SHARED_BORROW;
-                self.access_in(m, ek, fl, st, blk, stm_i, ak, qloc, qplo, qpn, qty, ssa, ssb, snd, NONE, NONE, lf & mir.NF_RESOLVED != 0);
+                self.access_in(m, ek, fl, st, blk, stm_i, ak, qloc, qplo, qpn, qty, ssa, ssb, NONE, 0, snd, NONE, NONE, lf & mir.NF_RESOLVED != 0);
                 if rv == mir.RV_REF_MUT && lf & mir.NF_CAPTURE == 0 {
                     let why = mir_ext.mutability(m, self.b, qloc, qplo, qpn);
                     if why != mir_ext.FIX_OK {
@@ -532,9 +534,9 @@ impl Cx {
                 let dpn = m.stm.pn.as_slice()[s_abs];
                 let dty = m.stm.ty.as_slice()[s_abs];
                 if mir_check_sub.proj_has_deref(m, self.j0, dplo, dpn) && mir_check_sub.is_deep_drop(m, self.b, dty) {
-                    self.access_in(m, ek, fl, st, blk, stm_i, ACC_DEEP_DROP, dloc, dplo, dpn, dty, ssa, ssb, snd, NONE, NONE, false);
+                    self.access_in(m, ek, fl, st, blk, stm_i, ACC_DEEP_DROP, dloc, dplo, dpn, dty, ssa, ssb, NONE, 0, snd, NONE, NONE, false);
                 }
-                self.access_in(m, ek, fl, st, blk, stm_i, ACC_WRITE, dloc, dplo, dpn, dty, ssa, ssb, snd, NONE, NONE, false);
+                self.access_in(m, ek, fl, st, blk, stm_i, ACC_WRITE, dloc, dplo, dpn, dty, ssa, ssb, NONE, 0, snd, NONE, NONE, false);
                 let why = mir_ext.mutability(m, self.b, dloc, dplo, dpn);
                 if why != mir_ext.FIX_OK {
                     self.findings.push_immutable(ssa, ssb, snd, dloc, dplo, dpn, dty, dloc, why, false);
@@ -551,12 +553,12 @@ impl Cx {
             let res = m.stm.loan.as_slice()[s_abs];
             let act = m.stm.x.as_slice()[s_abs];
             let lr = self.n0 + res as usize;
-            self.access_in(m, ek, fl, st, blk, stm_i, ACC_ACTIVATE, m.n_local.as_slice()[lr], m.n_plo.as_slice()[lr], m.n_pn.as_slice()[lr], m.n_ty.as_slice()[lr], ssa, ssb, snd, res, act, false);
+            self.access_in(m, ek, fl, st, blk, stm_i, ACC_ACTIVATE, m.n_local.as_slice()[lr], m.n_plo.as_slice()[lr], m.n_pn.as_slice()[lr], m.n_ty.as_slice()[lr], ssa, ssb, NONE, 0, snd, res, act, false);
         } else if k == mir.K_READ {
             let op = self.o0 + m.stm.opd_lo.as_slice()[s_abs] as usize;
             if m.stm.flags.as_slice()[s_abs] & mir.SF_PREFIX != 0 {
                 if m.o_mode.as_slice()[op] != mir.O_CONST {
-                    self.access_in(m, ek, fl, st, blk, stm_i, ACC_READ, m.o_local.as_slice()[op], m.o_plo.as_slice()[op], m.o_pn.as_slice()[op], m.o_ty.as_slice()[op], m.o_sa.as_slice()[op], m.o_sb.as_slice()[op], m.o_node.as_slice()[op], NONE, NONE, true);
+                    self.access_in(m, ek, fl, st, blk, stm_i, ACC_READ, m.o_local.as_slice()[op], m.o_plo.as_slice()[op], m.o_pn.as_slice()[op], m.o_ty.as_slice()[op], m.o_sa.as_slice()[op], m.o_sb.as_slice()[op], m.o_off.as_slice()[op], m.o_len.as_slice()[op], m.o_node.as_slice()[op], NONE, NONE, true);
                 }
             } else {
                 self.operand(m, ek, fl, st, blk, stm_i, op);
@@ -564,10 +566,10 @@ impl Cx {
         } else if k == mir.K_DROP {
             let dty = m.stm.ty.as_slice()[s_abs];
             let kind = if mir_check_sub.is_deep_drop(m, self.b, dty) then ACC_DEEP_DROP else ACC_DROP;
-            self.access_in(m, ek, fl, st, blk, stm_i, kind, m.stm.local.as_slice()[s_abs], m.stm.plo.as_slice()[s_abs], m.stm.pn.as_slice()[s_abs], dty, ssa, ssb, snd, NONE, NONE, false);
+            self.access_in(m, ek, fl, st, blk, stm_i, kind, m.stm.local.as_slice()[s_abs], m.stm.plo.as_slice()[s_abs], m.stm.pn.as_slice()[s_abs], dty, ssa, ssb, NONE, 0, snd, NONE, NONE, false);
         } else if k == mir.K_DEAD {
             let loc = m.stm.local.as_slice()[s_abs];
-            self.access_in(m, ek, fl, st, blk, stm_i, ACC_STORAGE_DEAD, loc, 0, 0, m.l_ty.as_slice()[self.l0 + loc as usize], ssa, ssb, snd, NONE, NONE, false);
+            self.access_in(m, ek, fl, st, blk, stm_i, ACC_STORAGE_DEAD, loc, 0, 0, m.l_ty.as_slice()[self.l0 + loc as usize], ssa, ssb, NONE, 0, snd, NONE, NONE, false);
         } else if k == mir.K_RETURN {
             let op = self.o0 + m.stm.opd_lo.as_slice()[s_abs] as usize;
             self.operand(m, ek, fl, st, blk, stm_i, op);

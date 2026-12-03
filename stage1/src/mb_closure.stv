@@ -128,11 +128,13 @@ impl mb.Builder {
         let b = m.bodies() - 1;
         let mut okey = vec.Vec::<u32>.new();
         for o in m.lo(b, mir.P_OPND)..m.hi(b, mir.P_OPND) {
-            okey.push(span_key(x, m.o_node.as_slice()[o], m.o_sa.as_slice()[o]));
+            let off = m.o_off.as_slice()[o];
+            okey.push(if off != NONE then off else span_key(x, m.o_node.as_slice()[o], m.o_sa.as_slice()[o]));
         }
         let mut skey = vec.Vec::<u32>.new();
         for s in m.lo(b, mir.P_STMT)..m.hi(b, mir.P_STMT) {
-            skey.push(span_key(x, m.stm.node.as_slice()[s], m.stm.sa.as_slice()[s]));
+            let off = m.stm.off.as_slice()[s];
+            skey.push(if off != NONE then off else span_key(x, m.stm.node.as_slice()[s], m.stm.sa.as_slice()[s]));
         }
         if mir_init.decide(m, b, okey.as_slice(), skey.as_slice()) { return true; }
         self.unknown(mir.Q_INIT);

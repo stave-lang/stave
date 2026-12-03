@@ -315,9 +315,9 @@ impl mb.Builder {
                 return false;
             }
             if segs == 1 {
-                self.read_hole(x, m, n, l);
+                self.read_hole(x, m, n, l, off, (head_end - start) as% u32);
             } else {
-                self.read_hole_path(x, m, n, l, text, head_end + 1, k);
+                self.read_hole_path(x, m, n, l, text, head_end + 1, k, off, (head_end - start) as% u32);
             }
             return true;
         }
@@ -364,19 +364,21 @@ impl mb.Builder {
             self.unknown(mir.Q_FSTRING);
             return false;
         }
+        let hlen = (head_end - start) as% u32;
         if segs == 1 {
-            self.read_hole(x, m, n, l);
+            self.read_hole(x, m, n, l, off, hlen);
         } else {
-            self.read_hole_path(x, m, n, l, text, q + 1, k);
+            self.read_hole_path(x, m, n, l, text, q + 1, k, off, hlen);
         }
         return true;
     }
 
     // A read of local l at row n, as it is (a copy, whatever its type). Its span is the hole's
-    // name inside the f-string's token, which no token range gives: the token with no end.
-    fn read_hole(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, l: u32) {
+    // name inside the f-string's token (`off`, `len`), with `o_sb = NONE` kept for token-range callers.
+    fn read_hole(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, l: u32, off: u32, len: u32) {
         self.pending(mir.O_COPY, l, 0, 0, self.local_ty(m, l), n as% u32);
         self.pending_span(x.tree.tok.as_slice()[n], NONE);
+        self.pending_byte_span(off, len);
         self.use_stmt(m, mir.K_READ, n as% u32);
     }
 

@@ -20,6 +20,7 @@ import mir_loans;
 import mir_set;
 import sigs;
 import stmts;
+import tc_facts;
 import tc_rows;
 import test_kit;
 import text;
@@ -33,6 +34,8 @@ import std.vec;
 const NONE: u32 = mir_check.NONE;
 
 const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\n";
+const CORE_FMT: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub trait Display {\n    fn fmt(&self);\n}\nimpl Display for i32 {\n    fn fmt(&self) {}\n}\n";
+const STD_STRING: &str = "pub struct String {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\nimpl Drop for String {\n    fn drop(&mut self) {}\n}\n";
 
 struct Prog {
     o: test_kit.Out,
@@ -43,13 +46,14 @@ struct Prog {
     diag: mir_ext.MirDiag,
 }
 
-fn compile(src: &str) -> Prog {
+fn compile_tc_with(src: &str, core_src: &str, str_src: &str) -> (Prog, tc_rows.Typeck) {
     let mut k = test_kit.kit();
     let pm = k.package("main", false, true, false);
     let ps = k.package("std", true, false, false);
     k.dep(pm, "std", ps);
     k.file(pm, "main", src);
-    k.file(ps, "core", CORE);
+    k.file(ps, "core", core_src);
+    if str_src.len() > 0 { k.file(ps, "string", str_src); }
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
@@ -60,7 +64,12 @@ fn compile(src: &str) -> Prog {
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
     let (m, diag) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
     let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
-    return Prog.{ o: o, sg: sg, bk: bk, ek: ek, m: m, diag: diag };
+    return (Prog.{ o: o, sg: sg, bk: bk, ek: ek, m: m, diag: diag }, tc);
+}
+
+fn compile(src: &str) -> Prog {
+    let (p, _) = compile_tc_with(src, CORE, "");
+    return p;
 }
 
 fn body_of(p: &Prog, name: &str) -> usize {
@@ -155,6 +164,8 @@ fn add_op(m: &mut mir.Mir, mode: u8, loc: u32, plo: u32, pn: u32, ty: u32, node:
     m.o_node.push(node);
     m.o_sa.push(NONE);
     m.o_sb.push(NONE);
+    m.o_off.push(NONE);
+    m.o_len.push(0);
     m.o_whole.push(NONE);
     return id;
 }
@@ -379,4 +390,101 @@ test fn mir_check_flow_and_borrow_formatting() {
     debug.assert(test_kit.has(fl_bytes.as_slice(), " ok\n"), "expected ok state");
     debug.assert(test_kit.has(br_bytes.as_slice(), " write E0501 L"), "expected E0501 line in borrow.txt");
     debug.assert(test_kit.has(br_bytes.as_slice(), " ok -"), "expected ok - line in borrow.txt");
+}
+
+test fn mir_check_drop_pat_with_moved_sibling() {
+    let src = "import std.string;\nstruct DropPart { pub a: string.String, pub b: string.String }\nimpl Drop for DropPart {\n    fn drop(&mut self) {}\n}\nstruct Outer { pub s: DropPart, pub y: string.String, pub x: string.String }\nfn pat_drop_only(o: Outer) {\n    let Outer.{ s: DropPart.{ a, b: _ }, y: _, x } = o;\n}\n";
+    let (p, _) = compile_tc_with(src, CORE, STD_STRING);
+    let b = body_of(&p, "pat_drop_only");
+    let bm_lo = p.diag.lo(b, mir_ext.DP_BAD_MOVE);
+    let bm_hi = p.diag.hi(b, mir_ext.DP_BAD_MOVE);
+    debug.assert(bm_hi == bm_lo + 1 && p.diag.bm_why.as_slice()[bm_lo] == mir_ext.BM_DROP, "expected BM_DROP finding on partial move out of Drop struct");
+    let mut part_drops: usize = 0;
+    let s0 = p.m.lo(b, mir.P_STMT);
+    let s1 = p.m.hi(b, mir.P_STMT);
+    let j0 = p.m.lo(b, mir.P_PROJ);
+    for s in s0..s1 {
+        if p.m.stm.kind.as_slice()[s] == mir.K_DROP && p.m.stm.drow.as_slice()[s] != NONE {
+            let dr = p.m.lo(b, mir.P_DROP) + p.m.stm.drow.as_slice()[s] as usize;
+            if p.m.d_point.as_slice()[dr] == mir.DP_BIND && p.m.d_owner.as_slice()[dr] == mir.DO_PART {
+                debug.assert(p.m.d_oa.as_slice()[dr] == 0, "sibling ignored field is part 0");
+                debug.assert(p.m.stm.pn.as_slice()[s] == 1 && p.m.j_a.as_slice()[j0 + p.m.stm.plo.as_slice()[s] as usize] == 1, "sibling ignored drop targets Outer field 1 (`y`)");
+                part_drops = part_drops + 1;
+            }
+        }
+    }
+    debug.assert(part_drops == 1, "expected sibling ignored field drop to be emitted");
+    let out = check_compiled(&p, b, true, true);
+    debug.assert(out.accesses.node.len() > 0, "expected borrow accesses on destructuring body");
+}
+
+test fn mir_check_coerced_multi_arm_fn_values() {
+    let src = "fn top_if(c: bool) -> fn() -> u64 {\n    let x: u64 = 1;\n    let y: u64 = 2;\n    return if c then fn() -> u64 { return x; } else fn() -> u64 { return y; };\n}\nfn top_match(c: bool) -> fn() -> u64 {\n    let x: u64 = 1;\n    let y: u64 = 2;\n    return match c { true => fn() -> u64 { return x; }, false => (fn() -> u64 { return y; }) };\n}\nfn top_eff(c: bool) -> (fn() -> u64 without(alloc)) {\n    let x: u64 = 1;\n    let y: u64 = 2;\n    return if c then fn() -> u64 { return x; } else fn() -> u64 { return y; };\n}\n";
+    let (p, tc) = compile_tc_with(src, CORE, "");
+    for i in 0..tc.fx.co.len() {
+        debug.assert((tc.fx.co.as_slice()[i] & tc_facts.C_KIND) != tc_facts.C_UNK, "multi-arm fn coercions must never stamp C_UNK");
+    }
+    let names = ["top_if", "top_match", "top_eff"];
+    for ni in 0..names.len() {
+        let d = p.o.item(p.o.module("main"), names[ni]);
+        let mut built_for_d: usize = 0;
+        for b in 0..p.m.bodies() {
+            if p.m.decl.as_slice()[b] == d {
+                debug.assert(p.m.state.as_slice()[b] == mir.S_OK, "expected body and nested closures to build S_OK");
+                built_for_d = built_for_d + 1;
+            }
+        }
+        debug.assert(built_for_d == 3, "expected outer body plus 2 closure bodies");
+    }
+    let c_if = check_compiled(&p, body_of(&p, "top_if"), false, false);
+    debug.assert(count_kind(&c_if.findings, mir_check.FK_ESCAPE) >= 1, "expected E0512 closure env escape finding from coerced `if`");
+    let c_ma = check_compiled(&p, body_of(&p, "top_match"), false, false);
+    debug.assert(count_kind(&c_ma.findings, mir_check.FK_ESCAPE) >= 1, "expected E0512 closure env escape finding from coerced `match`");
+    let c_ef = check_compiled(&p, body_of(&p, "top_eff"), false, false);
+    debug.assert(count_kind(&c_ef.findings, mir_check.FK_ESCAPE) >= 1, "expected E0512 closure env escape finding from effect-coerced `if`");
+}
+
+test fn mir_check_fstring_hole_byte_spans() {
+    let src = "import std.string;\nstruct Boxed { pub v: i32 }\nfn hole_conflict() -> string.String {\n    let mut first: i32 = 1;\n    let mut second = Boxed.{ v: 2 };\n    let m1 = &mut first;\n    let m2 = &mut second.v;\n    let s = f\"{first} {second.v}\";\n    *m1 = 3;\n    *m2 = 4;\n    return s;\n}\nfn hole_moved(alpha: string.String, beta: string.String) -> string.String {\n    let _a = alpha;\n    let _b = beta;\n    return f\"{alpha} {beta}\";\n}\n";
+    let (p, _) = compile_tc_with(src, CORE_FMT, STD_STRING);
+    let b_cf = body_of(&p, "hole_conflict");
+    let out_cf = check_compiled(&p, b_cf, false, false);
+    debug.assert(count_kind(&out_cf.findings, mir_check.FK_CONFLICT) == 2, "expected 2 E0501 conflicts on f-string holes");
+    let f_off = p.o.at(0, "first}", 0);
+    let s_off = p.o.at(0, "second.v}", 0);
+    let mut saw_first = false;
+    let mut saw_second = false;
+    for i in 0..out_cf.findings.len() {
+        if out_cf.findings.kind.as_slice()[i] != mir_check.FK_CONFLICT { continue; }
+        let off = out_cf.findings.off.as_slice()[i];
+        let len = out_cf.findings.len.as_slice()[i];
+        if off == f_off && len == 5 { saw_first = true; }
+        if off == s_off && len == 6 { saw_second = true; }
+    }
+    debug.assert(saw_first && saw_second, "expected individual hole byte offsets and head lengths on FK_CONFLICT findings");
+
+    let b_mv = body_of(&p, "hole_moved");
+    let a_off = p.o.at(0, "alpha}", 0);
+    let b_off = p.o.at(0, "beta}", 0);
+    let out_mv = check_compiled(&p, b_mv, false, false);
+    debug.assert(count_kind(&out_mv.findings, mir_check.FK_MOVED) == 2, "expected 2 FK_MOVED findings on moved f-string holes");
+    let mut saw_alpha = false;
+    let mut saw_beta = false;
+    for i in 0..out_mv.findings.len() {
+        if out_mv.findings.kind.as_slice()[i] != mir_check.FK_MOVED { continue; }
+        let off = out_mv.findings.off.as_slice()[i];
+        let len = out_mv.findings.len.as_slice()[i];
+        if off == a_off && len == 5 { saw_alpha = true; }
+        if off == b_off && len == 4 { saw_beta = true; }
+    }
+    debug.assert(saw_alpha && saw_beta, "expected individual hole byte offsets and head lengths on FK_MOVED findings");
+
+    let offs = mir_check_sub.op_offsets(&p.m, b_mv, p.o.toks.start.as_slice(), p.o.tree.tok.as_slice(), true);
+    let mut found_a = false;
+    let mut found_b = false;
+    for i in 0..offs.len() {
+        if offs.as_slice()[i] == a_off { found_a = true; }
+        if offs.as_slice()[i] == b_off { found_b = true; }
+    }
+    debug.assert(found_a && found_b && a_off != b_off, "op_offsets must distinguish multiple holes inside one f-string token");
 }

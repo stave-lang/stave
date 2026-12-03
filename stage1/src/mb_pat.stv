@@ -38,6 +38,7 @@ import mb;
 import mb_core;
 import mb_place;
 import mir;
+import mir_ext;
 import pat_shape;
 import resolve;
 import tc_facts;
@@ -495,10 +496,11 @@ impl mb.Builder {
             return;
         }
         if st == pat_shape.PS_DROP_IMPL {
-            self.unknown(mir.Q_FINDING);
-            return;
-        }
-        if st != pat_shape.PS_OK {
+            if self.diag.hi(self.body, mir_ext.DP_BAD_MOVE) == self.diag.lo(self.body, mir_ext.DP_BAD_MOVE) {
+                self.unknown(mir.Q_FINDING);
+                return;
+            }
+        } else if st != pat_shape.PS_OK {
             self.unknown(mir.Q_PATTERN);
             return;
         }

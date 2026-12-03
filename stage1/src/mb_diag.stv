@@ -518,8 +518,8 @@ impl mb.Builder {
     }
 
     // Walks field segments `text[pos..k]` of an f-string hole rooted in `l`, applying up to 64
-    // non-raw auto-derefs before each struct field step, and emits a `K_READ` `O_COPY`.
-    pub fn read_hole_path(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, l: u32, txt: &[u8], pos: usize, k: usize) {
+    // non-raw auto-derefs before each struct field step, and emits a `K_READ` `O_COPY` with byte span (`off`, `len`).
+    pub fn read_hole_path(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, l: u32, txt: &[u8], pos: usize, k: usize, off: u32, len: u32) {
         let mut plo: u32 = 0;
         let mut pn: u32 = 0;
         let mut pty = self.local_ty(m, l);
@@ -566,6 +566,7 @@ impl mb.Builder {
         }
         self.pending(mir.O_COPY, l, plo, pn, pty, n as% u32);
         self.pending_span(x.tree.tok.as_slice()[n], NONE);
+        self.pending_byte_span(off, len);
         self.use_stmt(m, mir.K_READ, n as% u32);
     }
 
