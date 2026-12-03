@@ -858,24 +858,56 @@ test fn calls_inst_trait_op_fnval_intrinsic_variant_and_refusals() {
 }
 
 test fn dispatch_refusal_and_vec_elems() {
-    let src = "import std.vec;\nfn pick_impl(x: u32) -> u32 { return x; }\ndispatch fn pick(x: u32) -> u32 {\n    _ => pick_impl,\n}\nfn caller(x: u32) -> u32 {\n    return pick(x);\n}\nfn vec_holder(v: vec.Vec<u32>) {}\n";
+    let src = "import std.vec;\nfn pick_impl(x: u32) -> u32 { return x; }\ndispatch fn pick(x: u32) -> u32 {\n    _ => pick_impl,\n}\nfn fast_arm(x: u32) -> u32 needs(avx2) { return x + 1; }\ndispatch fn pick_fast(x: u32) -> u32 {\n    avx2 => fast_arm,\n    _ => pick_impl,\n}\nfn caller(x: u32) -> u32 {\n    return pick(x);\n}\nfn caller_wait(x: u32) -> u32 {\n    return pick_fast(x);\n}\nfn vec_holder(v: vec.Vec<u32>) {}\n";
     let (c, mut lo) = build_std_cx(src);
     start_fn(&c, &mut lo, "caller");
+    seed_locals(&c, &mut lo);
     let x = mk_in(&c);
     let mut m = model.Module.new();
     let u32t = lo.t_u32();
     let no_u32 = vec.Vec::<u32>.new();
-    lo.fresh_fs(no_u32.as_slice(), u32t);
+    lo.fresh_fs(&[u32t], u32t);
     let b0 = lo.f.b.block();
     lo.f.b.cur = b0;
+    lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
     let posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
     debug.assert(posts.len() == 1, "one call postfix in caller");
     lo.enter_chain(&x, posts.as_slice()[0], u32t);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_FACT && test_kit.has(lo.what.as_slice(), "dispatch"), "dispatch call refuses with U_FACT");
-    while lo.frames() > 0 { lo.pop_frame(); }
-    lo.state = lw.S_OK;
+    lo.run(&x, &mut m);
+    debug.assert(lo.going() && lo.values() == 1, "wildcard dispatch call resolves statically without U_FACT");
+    let rv_c = lo.operand_of(&x, 0);
+    lo.ret(rv_c);
+    let out_c = finish_ir(&mut lo, m, &[u32t], u32t);
+    let pick_impl_d = find_fn(&c, "pick_impl");
+    let pick_fast_d = find_fn(&c, "pick_fast");
+    debug.assert(lo.jobs.rq_kind.len() == 1 && lo.jobs.rq_a.as_slice()[0] == pick_impl_d, "caller lowers direct call to pick_impl");
+    let _ = out_c;
+
+    // Baseline caller of avx2-gated dispatch emits a call to the dispatch wrapper itself.
+    start_fn(&c, &mut lo, "caller_wait");
+    seed_locals(&c, &mut lo);
+    let mut m_w = model.Module.new();
+    lo.fresh_fs(&[u32t], u32t);
+    let bw0 = lo.f.b.block();
+    lo.f.b.cur = bw0;
+    lo.bind(&x, 0, lw.opnd(model.O_VALUE, 0));
+    let posts_w = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    debug.assert(posts_w.len() == 1, "one call postfix in caller_wait");
+    lo.enter_chain(&x, posts_w.as_slice()[0], u32t);
+    lo.run(&x, &mut m_w);
+    debug.assert(lo.going() && lo.values() == 1, "wrapper dispatch call lowers cleanly");
+    let rv_w = lo.operand_of(&x, 0);
+    lo.ret(rv_w);
+    let out_w = finish_ir(&mut lo, m_w, &[u32t], u32t);
+    debug.assert(lo.jobs.rq_kind.len() == 2 && lo.jobs.rq_a.as_slice()[1] == pick_fast_d, "caller_wait calls pick_fast wrapper");
+    let _ = out_w;
+    let _ = no_u32;
 
     // vec_elems on Vec<u32> reference & vec_place_elems on Vec<u32> slot place
+    start_fn(&c, &mut lo, "caller");
+    m = model.Module.new();
+    lo.fresh_fs(no_u32.as_slice(), u32t);
+    lo.f.b.cur = lo.f.b.block();
     let vt = find_fn(&c, "vec_holder");
     let vec_ty = lo.sub(&x, c.sg.params.row(vt as usize)[0]);
     let p_mut_vec = lo.t_ref(true, vec_ty);

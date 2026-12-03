@@ -470,11 +470,7 @@ impl lw.Lower {
         }
         if kind == tc_facts.T_FN {
             let decl = x.fx.decl.as_slice()[ri];
-            if x.ds.flags.as_slice()[decl as usize] & decls.F_DISPATCH != 0 {
-                self.unsupported(lw.U_FACT, "dispatch");
-                return false;
-            }
-            if x.sg.sflags.as_slice()[decl as usize] & sigs.SF_ABI_INTRINSIC != 0 {
+            if x.ds.flags.as_slice()[decl as usize] & decls.F_DISPATCH == 0 && x.sg.sflags.as_slice()[decl as usize] & sigs.SF_ABI_INTRINSIC != 0 {
                 let name = x.nm.tab.text(x.ds.name.as_slice()[decl as usize] as usize);
                 let intr_id = find_intrinsic(name);
                 if intr_id == NONE {
@@ -493,8 +489,10 @@ impl lw.Lower {
                 let glo = self.s_chain.gargs.len();
                 return self.launch_args_call(x, top, cid, CA_INTR, decl, ctok, ret, intr_id, lw.NO, false, glo, 0, args_node);
             }
-            let (rk, callee) = self.resolve_row(x, r);
+            let (rk, raw_callee) = self.resolve_row(x, r);
             if !self.going() || rk != lw.RS_INST { return false; }
+            let callee = if x.ds.flags.as_slice()[raw_callee as usize] & decls.F_DISPATCH != 0 then self.direct_dispatch(x, raw_callee) else raw_callee;
+            if callee != raw_callee { self.cargs.clear(); }
             if x.sg.sflags.as_slice()[callee as usize] & sigs.SF_VARIADIC != 0 {
                 let nk = if args_node == NONE then 0usize else x.tree.kids.row(args_node as usize).len();
                 if nk < x.sg.params.row(callee as usize).len() {

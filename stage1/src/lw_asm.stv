@@ -446,7 +446,12 @@ impl lw.Lower {
             self.fn_path(x, &mut path, d);
         }
         a.path.push_row(path.as_slice());
-        a.feat.push(self.features(x, j));
+        if self.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED {
+            let (f, _) = self.features_of(x, j);
+            a.feat.push(f);
+        } else {
+            a.feat.push(self.features(x, j));
+        }
         a.ta_lo.push(a.ta_k.len() as% u32);
         let mut args = vec.Vec::<u32>.new();
         if glue {

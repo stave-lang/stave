@@ -977,6 +977,39 @@ test fn asm_rejects_unrun_jobs_and_assembles_refused_header() {
     p.lo.begin_assembly();
     p.lo.assemble(&x, &mut m);
     debug.assert(p.lo.end_assembly() && p.lo.run_why == 0 && p.lo.jobs.m_job.len() == 1, "refused job header assembled");
+
+    // generic job refused for undecided features still assembles its header alongside lowered jobs
+    // without setting run_why and aborting module assembly
+    let mut p2 = prog("fn bad_gen<T>(x: T) -> T { return x; }\nfn ok_fn() -> u32 { return 7; }\nfn main() {}\n");
+    let x2 = lw.In.{ tree: &p2.o.tree, t: &p2.o.toks, mate: p2.o.cut.mate.as_slice(), cut: &p2.o.cut, set: &p2.o.set, file: p2.o.cut.file.as_slice(), fl: &p2.o.fl, md: &p2.o.md, ds: &p2.o.ds, nm: &p2.o.nm, sg: &p2.sg, nty: p2.tc.nty.as_slice(), loc: p2.tc.loc.as_slice(), fx: &p2.tc.fx, st: &p2.st, cp: &p2.cp, mr: &p2.m, kn: &p2.kn, x86: true, target: 0, base: p2.base };
+    let mut d_bad = NONE;
+    let mut d_ok = NONE;
+    for d in 0..p2.o.ds.decls() {
+        if p2.o.ds.kind.as_slice()[d] == decls.DK_FN {
+            let nm = p2.o.nm.tab.text(p2.o.ds.name.as_slice()[d] as usize);
+            if text.eq_str(nm, "bad_gen") { d_bad = d as% u32; }
+            if text.eq_str(nm, "ok_fn") { d_ok = d as% u32; }
+        }
+    }
+    debug.assert(d_bad != NONE && d_ok != NONE, "found bad_gen and ok_fn");
+    let t_u32 = p2.lo.t_int(false, types.W_32);
+    let mut m2 = model.Module.new();
+    m2.level = model.LEVEL_LOWERED;
+    let j_ok = p2.lo.inst_job(d_ok, none.as_slice(), NONE) as usize;
+    let j_bad = p2.lo.inst_job(d_bad, &[types.GA_TYPE, t_u32, 0u32], NONE) as usize;
+    debug.assert(p2.lo.lower_job(&x2, &mut m2, j_ok) && p2.lo.jobs.done.as_slice()[j_ok] == lw_job_st.D_LOWERED, "ok_fn lowered");
+    // force bad_gen<u32> into undecided features before lower_job
+    let (_, _) = p2.lo.features_of(&x2, j_bad);
+    let fb = p2.lo.s_mono.fg_keys.find(p2.lo.s_mono.fg_decl.as_slice(), d_bad, &[types.GA_TYPE, t_u32, 0u32]);
+    debug.assert(fb != NONE, "bad_gen feat node created");
+    p2.lo.s_mono.fg_unk.as_mut_slice()[fb as usize] = true;
+    debug.assert(p2.lo.lower_job(&x2, &mut m2, j_bad) && p2.lo.jobs.done.as_slice()[j_bad] == lw_job_st.D_REFUSED && p2.lo.jobs.why.as_slice()[j_bad] == lw.U_FACT, "bad_gen refused for features");
+    p2.lo.begin_assembly();
+    p2.lo.assemble(&x2, &mut m2);
+    debug.assert(p2.lo.end_assembly() && p2.lo.run_why == 0 && p2.lo.jobs.m_job.len() == 2, "module assembly preserves lowered jobs alongside feature-refused job");
+    let txt2 = dump_lir.lir_txt(&m2, &p2.lo);
+    let b2 = txt2.as_slice();
+    debug.assert(has_sub(b2, "main.ok_fn() -> t") && has_sub(b2, "ret 7\n") && has_sub(b2, " ? fact features\n") && !has_sub(b2, "\nrun ?"), "partial lir keeps ok_fn body and marks bad_gen header");
 }
 
 fn push_raw_str(jobs: &mut lw_job_st.Jobs, s: &str) {

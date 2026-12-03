@@ -2,29 +2,63 @@
 // read or write it; whoever writes them owns this file and adds what they need here (a
 // field with its value in `new` and in `reset`), never to `lw.Lower`. It is the run's: no
 // job resets it.
+import inst;
 import ir.umap;
 import std.vec;
 
 pub struct St {
     // the glue job of each type (key: the type)
     pub glue: umap.Map,
-    // the screen for features an instance may inherit, made once per run (`screened`): per
-    // decl of a struct or enum, whether a field or payload type may hold a vector or a mask; a
-    // generic fn of the program has a type that may hold one; per type asked, 1 when it may
-    // hold one (a key without a value: not asked)
-    pub screened: bool,
-    pub adt_simd: vec.Vec<bool>,
-    pub simd_generic: bool,
-    pub simd_memo: umap.Map,
+    // `held_wide` memo per TypeId: hw_ok (0 unseen, 1 ok, 2 unk), hw_bits (max vector/mask bits)
+    pub hw_ok: vec.Vec<u8>,
+    pub hw_bits: vec.Vec<u32>,
+    // `body_values` cache per fn decl (types mentioning a generic param held by value)
+    pub bv_done: vec.Vec<bool>,
+    pub bv_unk: vec.Vec<bool>,
+    pub bv_lo: vec.Vec<u32>,
+    pub bv_n: vec.Vec<u32>,
+    pub bv_pool: vec.Vec<u32>,
+    // demand-driven feature inheritance graph (generic instances and drop glues)
+    pub fg_init: bool,
+    pub fg_keys: inst.Keys,
+    pub fg_glue: umap.Map,
+    pub fg_decl: vec.Vec<u32>,
+    pub fg_ty: vec.Vec<u32>,
+    pub fg_parent: vec.Vec<u32>,
+    pub fg_declared: vec.Vec<u64>,
+    pub fg_own: vec.Vec<u64>,
+    pub fg_feats: vec.Vec<u64>,
+    pub fg_unk: vec.Vec<bool>,
+    pub fg_exp: vec.Vec<bool>,
+    pub fg_elo: vec.Vec<u32>,
+    pub fg_en: vec.Vec<u32>,
+    pub fg_epool: vec.Vec<u32>,
 }
 
 pub fn new() -> St {
     return St.{
         glue: umap.Map.new(),
-        screened: false,
-        adt_simd: vec.Vec::<bool>.new(),
-        simd_generic: false,
-        simd_memo: umap.Map.new(),
+        hw_ok: vec.Vec::<u8>.new(),
+        hw_bits: vec.Vec::<u32>.new(),
+        bv_done: vec.Vec::<bool>.new(),
+        bv_unk: vec.Vec::<bool>.new(),
+        bv_lo: vec.Vec::<u32>.new(),
+        bv_n: vec.Vec::<u32>.new(),
+        bv_pool: vec.Vec::<u32>.new(),
+        fg_init: false,
+        fg_keys: inst.Keys.new(0),
+        fg_glue: umap.Map.new(),
+        fg_decl: vec.Vec::<u32>.new(),
+        fg_ty: vec.Vec::<u32>.new(),
+        fg_parent: vec.Vec::<u32>.new(),
+        fg_declared: vec.Vec::<u64>.new(),
+        fg_own: vec.Vec::<u64>.new(),
+        fg_feats: vec.Vec::<u64>.new(),
+        fg_unk: vec.Vec::<bool>.new(),
+        fg_exp: vec.Vec::<bool>.new(),
+        fg_elo: vec.Vec::<u32>.new(),
+        fg_en: vec.Vec::<u32>.new(),
+        fg_epool: vec.Vec::<u32>.new(),
     };
 }
 
@@ -32,9 +66,26 @@ impl St {
     // Back to empty.
     pub fn reset(&mut self) {
         self.glue.reset();
-        self.screened = false;
-        self.adt_simd.clear();
-        self.simd_generic = false;
-        self.simd_memo.reset();
+        self.hw_ok.clear();
+        self.hw_bits.clear();
+        self.bv_done.clear();
+        self.bv_unk.clear();
+        self.bv_lo.clear();
+        self.bv_n.clear();
+        self.bv_pool.clear();
+        self.fg_init = false;
+        self.fg_keys = inst.Keys.new(0);
+        self.fg_glue.reset();
+        self.fg_decl.clear();
+        self.fg_ty.clear();
+        self.fg_parent.clear();
+        self.fg_declared.clear();
+        self.fg_own.clear();
+        self.fg_feats.clear();
+        self.fg_unk.clear();
+        self.fg_exp.clear();
+        self.fg_elo.clear();
+        self.fg_en.clear();
+        self.fg_epool.clear();
     }
 }
