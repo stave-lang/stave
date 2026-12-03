@@ -10,8 +10,9 @@
 # Fixed point: `stage1-fast ir opt` on the same emitted text prints the bytes the normal stage1
 # prints, and `stage1-fast ir build` rebuilds the same bytes.
 #
-# Behaviour: every program of tests/conformance with an expected stdout (`//~ STDOUT FILE` of a
-# single-file program that is no part of a package, `expected.stdout` of a package), built through
+# Behaviour: every program of tests/conformance with run expectations (`//~ STDOUT FILE`, `//~
+# EXIT N`, or `//~ STDERR-CONTAINS "..."` of a single-file program that is no part of a package,
+# `expected.stdout`, `expected.exit`, or root-module run annotations of a package), built through
 # `ir emit --release`, `stage1 ir opt --verify-phases`, `stage1 ir build` on x86-64 (`stave ir
 # build` on AArch64, and on x86-64 checked byte-for-byte against `stave ir build`), prints that
 # exits and writes stderr (a trap: its kind and site) as the plain `stave build --release` binary
@@ -44,6 +45,69 @@ export STAVE_STD_DIR="$ROOT"
 lim() { s="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
 # ins FILE: the body lines that are no terminator.
 ins() { grep '^  ' "$1" | grep -cvE '^  (br|cbr|switch|ret|unreachable)( |$)' || true; }
+# check_expect ANN EXP_EXIT BIN_ERR PLAIN_ERR BS PS: verifies expected exit and STDERR-CONTAINS.
+check_expect() {
+  perl -e '
+    use strict;
+    use warnings;
+    my ($ann, $exp_exit, $bin_err, $plain_err, $bs, $ps) = @ARGV;
+    open my $fh, "<:raw", $ann or die "cannot read $ann: $!\n";
+    my @pats;
+    while (my $line = <$fh>) {
+      $line =~ s/\r?\n$//;
+      my ($body, $st) = (undef, 0);
+      for (my $i = 0; $i < length($line); $i++) {
+        my $c = substr($line, $i, 1);
+        if ($st == 0) {
+          if (substr($line, $i, 2) eq "//") { $body = substr($line, $i + 2); last; }
+          $st = 1 if $c eq q(");
+          $st = 2 if $c eq q(\x27);
+        } elsif ($st == 1) {
+          if ($c eq "\\") { $i++; } elsif ($c eq q(")) { $st = 0; }
+        } else {
+          if ($c eq "\\") { $i++; } elsif ($c eq q(\x27)) { $st = 0; }
+        }
+      }
+      next unless defined $body && $body =~ s/^~ //;
+      $body =~ s/\s+$//;
+      if ($body =~ /^EXIT\s+([0-9]+)$/) {
+        $exp_exit = $1 + 0;
+      } elsif ($body =~ /^STDERR-CONTAINS\s+"((?:\\.|[^"\\])*)"$/) {
+        my $raw = $1;
+        my $pat = "";
+        while ($raw =~ /\G(?:([^\\]+)|\\([\\"nt]))/gc) {
+          if (defined $1) { $pat .= $1; }
+          elsif ($2 eq "n") { $pat .= "\n"; }
+          elsif ($2 eq "t") { $pat .= "\t"; }
+          else { $pat .= $2; }
+        }
+        push @pats, $pat;
+      }
+    }
+    close $fh;
+    if ($bs != $exp_exit) {
+      print "exit $bs, expected $exp_exit; plain build ", ($ps == $exp_exit ? "equal" : "exits $ps too"), "\n";
+      exit 1;
+    }
+    my $read_raw = sub {
+      open my $f, "<:raw", $_[0] or die "cannot read $_[0]: $!\n";
+      local $/;
+      my $d = <$f>;
+      close $f;
+      defined $d ? $d : "";
+    };
+    my $berr = $read_raw->($bin_err);
+    my $perr = $read_raw->($plain_err);
+    for my $p (@pats) {
+      if (index($berr, $p) < 0) {
+        my $disp = $p;
+        $disp =~ s/\\/\\\\/g; $disp =~ s/"/\\"/g; $disp =~ s/\n/\\n/g; $disp =~ s/\t/\\t/g;
+        print "stderr does not contain \"$disp\"; plain build ", (index($perr, $p) >= 0 ? "contains it" : "misses it too"), "\n";
+        exit 1;
+      }
+    }
+  ' "$@"
+}
 
 if [ "${1:-}" = "--one" ]; then
   n="$2"; kind="$3"; src="$4"; target="$5"; want="$6"
@@ -67,18 +131,35 @@ if [ "${1:-}" = "--one" ]; then
   fi
   # shellcheck disable=SC2086
   lim "$LIMIT" "$S0" build --release $tflag "$src" -o "$d/plain" > /dev/null 2> "$d/plain.err" || { echo "FAIL $name: plain release build refused ($(head -c 200 "$d/plain.err" | tr '\n' ' '))"; exit 0; }
-  inl=$("$S1" ir opt --dump=inline "$d/in.ir" | grep -c ' inline$' || true)
+  lim "$LIMIT" "$S1" ir opt --dump=inline "$d/in.ir" > "$d/inline.txt" 2> "$d/inline.err" || { echo "FAIL $name: stage1 ir opt --dump=inline exit $? ($(head -c 300 "$d/inline.err" | tr '\n' ' '))"; exit 0; }
+  inl=$(grep -c ' inline$' "$d/inline.txt" || true)
   ps=0; bs=0
   cwd="$src"
-  [ "$kind" = pkg ] || cwd=$(dirname "$src")
+  ann="$src"
+  exp_exit=0
+  if [ "$kind" = pkg ]; then
+    cwd="$src"
+    ann="$src/src/main.stv"
+    [ -f "$ann" ] || ann="$src/main.stv"
+    [ -f "$ann" ] || ann="$src/src/lib.stv"
+    if [ -f "$src/expected.exit" ]; then
+      exp_exit=$(tr -d ' \t\r\n' < "$src/expected.exit")
+    fi
+  else
+    cwd=$(dirname "$src")
+  fi
   run=""
   [ "$target" = aarch64-linux ] && run=qemu-aarch64
   # shellcheck disable=SC2086
   (cd "$cwd" && lim "$LIMIT" $run "$d/plain" > "$d/plain.out" 2> "$d/plain.errout" < /dev/null) || ps=$?
   # shellcheck disable=SC2086
   (cd "$cwd" && lim "$LIMIT" $run "$d/bin" > "$d/bin.out" 2> "$d/bin.errout" < /dev/null) || bs=$?
-  if ! cmp -s "$want" "$d/bin.out"; then
+  if [ "$want" != "-" ] && ! cmp -s "$want" "$d/bin.out"; then
     echo "FAIL $name: stdout differs from $(basename "$want") (first: $(cmp "$want" "$d/bin.out" 2>&1 | head -1)); plain build $(if cmp -s "$want" "$d/plain.out"; then echo equal; else echo differs too; fi)"
+  elif [ "$want" = "-" ] && ! cmp -s "$d/plain.out" "$d/bin.out"; then
+    echo "FAIL $name: stdout differs from the plain release build's (first: $(cmp "$d/plain.out" "$d/bin.out" 2>&1 | head -1))"
+  elif ! msg=$(check_expect "$ann" "$exp_exit" "$d/bin.errout" "$d/plain.errout" "$bs" "$ps"); then
+    printf '%s\n' "FAIL $name: $msg"
   elif [ "$ps" != "$bs" ]; then
     echo "FAIL $name: exit $bs, plain release build $ps"
   elif ! cmp -s "$d/plain.errout" "$d/bin.errout"; then
@@ -136,7 +217,7 @@ find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | sort > "$OUT/pkgs.txt"
 todo() {
   a="$3"
   case "$2" in "$CONF"/_selftest/*) echo "runner self-test" >> "$OUT/skips.txt"; return ;; esac
-  if grep -q '^//~ \(CHECK-ONLY\|RESOURCE-LIMIT\)' "$a"; then echo "check-only or resource-limit" >> "$OUT/skips.txt"; return; fi
+  if grep -q '^//~ \(CHECK-ONLY\|PARSE-ONLY\|RESOURCE-LIMIT\)' "$a"; then echo "check-only, parse-only, or resource-limit" >> "$OUT/skips.txt"; return; fi
   if grep '^//~ ARGS' "$a" | grep -qv '^//~ ARGS --release$'; then echo "other build flags" >> "$OUT/skips.txt"; return; fi
   tgs=$(sed -n 's|^//~ TARGET ||p' "$a")
   # a program of the run suite without a TARGET runs on the host and on AArch64, as stage0's
@@ -159,22 +240,33 @@ find "$CONF" -name '*.stv' | sort | while read -r f; do
   # a file of a package is that package's, not a program of its own
   if awk -v f="$f" '{ if (index(f, $0 "/") == 1) found = 1 } END { exit !found }' "$OUT/pkgs.txt"; then continue; fi
   w=$(sed -n 's|^//~ STDOUT ||p' "$f" | head -1)
-  [ -n "$w" ] || continue
-  todo file "$f" "$f" "$(dirname "$f")/$w"
+  if [ -n "$w" ]; then
+    todo file "$f" "$f" "$(dirname "$f")/$w"
+  elif grep -q '^//~ \(EXIT\|STDERR-CONTAINS\) ' "$f"; then
+    todo file "$f" "$f" "-"
+  fi
 done
 while read -r p; do
-  [ -f "$p/expected.stdout" ] || continue
   m="$p/src/main.stv"
   [ -f "$m" ] || m="$p/main.stv"
   [ -f "$m" ] || m="$p/src/lib.stv"
-  [ -f "$m" ] || { echo "no root module" >> "$OUT/skips.txt"; continue; }
-  todo pkg "$p" "$m" "$p/expected.stdout"
+  w=""
+  if [ -f "$p/expected.stdout" ]; then
+    w="$p/expected.stdout"
+  elif [ -f "$m" ]; then
+    w=$(sed -n 's|^//~ STDOUT ||p' "$m" | head -1)
+    [ -z "$w" ] || w="$(dirname "$m")/$w"
+  fi
+  if [ -n "$w" ] || [ -f "$p/expected.exit" ] || { [ -f "$m" ] && grep -q '^//~ \(EXIT\|STDERR-CONTAINS\) ' "$m"; }; then
+    [ -f "$m" ] || { echo "no root module" >> "$OUT/skips.txt"; continue; }
+    todo pkg "$p" "$m" "${w:--}"
+  fi
 done < "$OUT/pkgs.txt"
 awk '{ print NR, $0 }' "$OUT/list.txt" > "$OUT/list.n"
 total=$(wc -l < "$OUT/list.n")
 xargs -P "$JOBS" -L 1 sh "$0" --one < "$OUT/list.n" > "$OUT/result.txt"
 ok=$(grep -c '^OK ' "$OUT/result.txt" || true)
-echo "stage1-opt-gate: behaviour $ok / $total program runs print their expected stdout, exit, and write stderr as the plain release build"
+echo "stage1-opt-gate: behaviour $ok / $total program runs match their expected stdout, exit, and stderr as the plain release build"
 if [ -s "$OUT/skips.txt" ]; then
   echo "stage1-opt-gate: not run: $(sort "$OUT/skips.txt" | uniq -c | awk '{ c = $1; $1 = ""; sub(/^ /, ""); printf "%s%s (%d)", sep, $0, c; sep = "; " }')"
 fi

@@ -615,6 +615,26 @@ fn ir_emit_of_a_program_without_main_is_e0108() {
     assert!(out.is_empty() && err.contains("E0108"), "{err}");
 }
 
+#[test]
+fn ir_emit_refuses_lib_package() {
+    let d = tmp("ir_emit_lib");
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("stave.toml"), "name = \"mylib\"\nkind = \"lib\"\n").unwrap();
+    std::fs::write(d.join("src/lib.stv"), "pub fn add(a: i32, b: i32) -> i32 {\n    return a +% b;\n}\n")
+        .unwrap();
+    let (c, out, err) = stave_in(&d, &["check", "."]);
+    assert_eq!(c, 0, "check: {err}");
+    assert!(out.is_empty(), "check stdout: {out}");
+    for extra in [&[][..], &["--release"][..]] {
+        let mut args = vec!["ir", "emit", "."];
+        args.extend_from_slice(extra);
+        let (c, out, err) = stave_in(&d, &args);
+        assert_eq!(c, 2, "{args:?}: {err}");
+        assert!(out.is_empty(), "{args:?}: {out}");
+        assert!(err.contains("building a library (`kind = \"lib\"`) is not implemented yet"), "{err}");
+    }
+}
+
 /// `stave ir check|fmt|build|run` on the emit form: it loads, reprints unchanged, builds the
 /// image `stave build` makes (the stack section gives the same stack table), and runs as the
 /// built program does. A file that cannot be read is exit 2, a bad line exit 1 at its line.

@@ -50,8 +50,8 @@ impl CompileCommand {
 pub enum ProbeFailure {
     /// Step 1.
     TargetNotSupported(Triple),
-    /// Step 1a.
-    CLinking,
+    /// Step 1a: span of the first C-link input in `stave.toml` or `extern "C"` block.
+    CLinking(stave_diag::Span),
     /// Step 2.
     ImageMissing,
     /// Step 3.
@@ -69,7 +69,7 @@ impl ProbeFailure {
     pub fn reason(&self) -> String {
         match self {
             ProbeFailure::TargetNotSupported(t) => format!("target {t} not supported by stage1"),
-            ProbeFailure::CLinking => "C linking not supported by stage1".to_string(),
+            ProbeFailure::CLinking(_) => "C linking not supported by stage1".to_string(),
             ProbeFailure::ImageMissing => "stage1 image missing".to_string(),
             ProbeFailure::NoDriver => "no NVIDIA driver".to_string(),
             ProbeFailure::NoDevice => "no device".to_string(),
@@ -82,7 +82,7 @@ impl ProbeFailure {
 
     /// Steps 1 and 1a are not "no usable GPU": their reason stands alone in the summary line.
     fn stands_alone(&self) -> bool {
-        matches!(self, ProbeFailure::TargetNotSupported(_) | ProbeFailure::CLinking)
+        matches!(self, ProbeFailure::TargetNotSupported(_) | ProbeFailure::CLinking(_))
     }
 }
 
@@ -91,8 +91,9 @@ impl ProbeFailure {
 pub struct ProbeInput<'a> {
     pub command: CompileCommand,
     pub target: Triple,
-    /// The package declares C-link inputs (probe step 1a).
-    pub links_c: bool,
+    /// Span of the package's first C-link input in `stave.toml` or first `extern "C"` import
+    /// block (probe step 1a).
+    pub links_c: Option<stave_diag::Span>,
     /// The running `stave` binary.
     pub exe: Option<&'a Path>,
     /// This binary's build id (16 hex digits, resident-protocol.md); `None` until the build
@@ -118,8 +119,10 @@ pub fn probe(input: &ProbeInput<'_>) -> Result<Stage1, ProbeFailure> {
     if input.command.generates_code() && input.target.arch() == Arch::Aarch64 {
         return Err(ProbeFailure::TargetNotSupported(input.target));
     }
-    if input.links_c {
-        return Err(ProbeFailure::CLinking);
+    if input.command.generates_code()
+        && let Some(span) = input.links_c
+    {
+        return Err(ProbeFailure::CLinking(span));
     }
     let image = match (input.exe, input.build_id) {
         (Some(exe), Some(id)) => stage1_image_path(exe, id),
@@ -150,19 +153,22 @@ pub struct SelectError {
     /// The registry shape (`None`: the base shape).
     pub case: Option<&'static str>,
     pub holes: Vec<(&'static str, String)>,
+    pub primary: Option<stave_diag::Span>,
 }
 
 impl SelectError {
-    fn from_failure(f: &ProbeFailure) -> SelectError {
-        let (code, case, holes) = match f {
-            ProbeFailure::TargetNotSupported(t) => ("E1303", None, vec![("target", t.name().to_string())]),
-            ProbeFailure::CLinking => ("E1304", None, Vec::new()),
-            ProbeFailure::ComputeCapability { major, minor } => {
-                ("E1302", Some("cc"), vec![("major", major.to_string()), ("minor", minor.to_string())])
+    pub fn from_failure(f: &ProbeFailure) -> SelectError {
+        let (code, case, holes, primary) = match f {
+            ProbeFailure::TargetNotSupported(t) => {
+                ("E1303", None, vec![("target", t.name().to_string())], None)
             }
-            other => ("E1302", None, vec![("reason", other.reason())]),
+            ProbeFailure::CLinking(span) => ("E1304", None, Vec::new(), Some(*span)),
+            ProbeFailure::ComputeCapability { major, minor } => {
+                ("E1302", Some("cc"), vec![("major", major.to_string()), ("minor", minor.to_string())], None)
+            }
+            other => ("E1302", None, vec![("reason", other.reason())], None),
         };
-        SelectError { code, case, holes }
+        SelectError { code, case, holes, primary }
     }
 
     fn hole_refs(&self) -> Vec<(&str, &str)> {
@@ -174,13 +180,10 @@ impl SelectError {
         stave_diag::render(self.code, self.case, &self.hole_refs())
     }
 
-    /// The diagnostic. `primary`: E1304 is located (the first C-link input in `stave.toml`);
-    /// E1302 and E1303 have no location (`None`).
-    pub fn diagnostic(
-        &self,
-        primary: Option<stave_diag::Span>,
-    ) -> Result<stave_diag::Diagnostic, stave_diag::DiagError> {
-        stave_diag::Diagnostic::new(self.code, self.case, &self.hole_refs(), primary, &[])
+    /// The diagnostic. E1304 is located (the first C-link input in `stave.toml` or first
+    /// `extern "C"` import block); E1302 and E1303 have no location (`None`).
+    pub fn diagnostic(&self) -> Result<stave_diag::Diagnostic, stave_diag::DiagError> {
+        stave_diag::Diagnostic::new(self.code, self.case, &self.hole_refs(), self.primary, &[])
     }
 }
 
@@ -232,7 +235,7 @@ mod tests {
         ProbeInput {
             command,
             target: Triple::parse(target).unwrap(),
-            links_c: false,
+            links_c: None,
             exe: Some(Path::new("/opt/stave/bin/stave")),
             build_id: None,
         }
@@ -247,17 +250,27 @@ mod tests {
 
     #[test]
     fn probe_order() {
-        // Step 1 before 1a before 2; step 1 only for code-generating commands.
+        // Steps 1 and 1a apply only to code-generating commands (`check` skips both).
+        let c_span = stave_diag::Span::new(stave_diag::FileId(0), 0, 5);
         let mut i = input(CompileCommand::Build, "aarch64-linux");
-        i.links_c = true;
+        i.links_c = Some(c_span);
         let s = select(CompilerChoice::Auto, &i).unwrap();
         assert_eq!(summary_line(&s, 0), "compiled on CPU (target aarch64-linux not supported by stage1)");
         assert_eq!(select(CompilerChoice::Gpu, &i).unwrap_err().code, "E1303");
-        i.command = CompileCommand::Check;
-        assert_eq!(select(CompilerChoice::Gpu, &i).unwrap_err().code, "E1304");
+
+        i.target = Triple::parse("x86_64-linux").unwrap();
+        let err = select(CompilerChoice::Gpu, &i).unwrap_err();
+        assert_eq!((err.code, err.primary), ("E1304", Some(c_span)));
         let s = select(CompilerChoice::Auto, &i).unwrap();
         assert_eq!(summary_line(&s, 0), "compiled on CPU (C linking not supported by stage1)");
-        i.links_c = false;
+
+        i.command = CompileCommand::Check;
+        assert_eq!(select(CompilerChoice::Gpu, &i).unwrap_err().code, "E1302");
+        let s = select(CompilerChoice::Auto, &i).unwrap();
+        assert_eq!(summary_line(&s, 0), "compiled on CPU (no usable GPU: stage1 image missing)");
+
+        i.command = CompileCommand::Build;
+        i.links_c = None;
         assert_eq!(select(CompilerChoice::Gpu, &i).unwrap_err().code, "E1302");
     }
 
@@ -270,17 +283,18 @@ mod tests {
             e.to_string()
                 .starts_with("error[E1302]: `--compiler gpu`: no usable GPU (stage1 image missing)\n  fix: ")
         );
-        let d = e.diagnostic(None).unwrap();
+        let d = e.diagnostic().unwrap();
         assert_eq!((d.code(), d.primary()), ("E1302", None));
         let cc = SelectError::from_failure(&ProbeFailure::ComputeCapability { major: 7, minor: 5 });
         assert_eq!(
             cc.render().unwrap().message,
             "`--compiler gpu`: no usable GPU (compute capability 7.5 < 8.6)"
         );
-        // Every probe failure renders from the registry.
+        let c_span = stave_diag::Span::new(stave_diag::FileId(0), 1, 4);
+        // Every probe failure renders from the registry and produces a valid diagnostic.
         for f in [
             ProbeFailure::TargetNotSupported(Triple::parse("aarch64-linux+sve").unwrap()),
-            ProbeFailure::CLinking,
+            ProbeFailure::CLinking(c_span),
             ProbeFailure::ImageMissing,
             ProbeFailure::NoDriver,
             ProbeFailure::NoDevice,
@@ -289,8 +303,8 @@ mod tests {
             let e = SelectError::from_failure(&f);
             let r = e.render().unwrap_or_else(|err| panic!("{f:?}: {err}"));
             assert!(r.fix.is_some(), "{f:?}");
-            let located = e.code == "E1304";
-            assert_eq!(e.diagnostic(None).is_ok(), !located, "{f:?}");
+            let d = e.diagnostic().unwrap_or_else(|err| panic!("{f:?}: {err}"));
+            assert_eq!(d.primary().is_some(), e.code == "E1304", "{f:?}");
         }
     }
 

@@ -86,6 +86,16 @@ if [ "$stk_bad" != 0 ]; then
   grep '^ICE\|^OPT' "$stk_dir/result.txt" | head -n 20
   fail=1
 fi
+mkdir -p "$stk_w/fixed-nomain/x86_64-linux-debug" "$stk_w/fixed-nomain/x86_64-linux-release" \
+  "$stk_w/fixed-nostack/x86_64-linux-debug" "$stk_w/fixed-nostack/x86_64-linux-release"
+printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" debug checked' 'node 0' 'nodes @0 0' 'fn @0 app.f() {' 'b0():' '  ret' '}' \
+  > "$stk_w/fixed-nomain/x86_64-linux-debug/ir.txt"
+printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" release opt' 'node 0' 'nodes @0 0' 'fn @0 app.f() {' 'b0():' '  ret' '}' \
+  > "$stk_w/fixed-nomain/x86_64-linux-release/opt.txt"
+printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" debug checked' 'main @0' 'fn @0 main.main() {' 'b0():' '  ret' '}' \
+  > "$stk_w/fixed-nostack/x86_64-linux-debug/ir.txt"
+printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" release opt' 'main @0' 'fn @0 main.main() {' 'b0():' '  ret' '}' \
+  > "$stk_w/fixed-nostack/x86_64-linux-release/opt.txt"
 # stk_texts TARGET MODE: the texts of one target and mode, sorted
 stk_texts() {
   if [ "$2" = debug ]; then stk_f=ir.txt; else stk_f=opt.txt; fi

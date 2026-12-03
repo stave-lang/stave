@@ -137,12 +137,12 @@ fn dispatch(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             target: a.target.triple,
             // The manifest has no C-link keys (an unknown key is E1002): no package declares
             // C-link inputs.
-            links_c: false,
+            links_c: None,
             exe: exe.as_deref(),
             build_id: BUILD_ID,
         };
         return match select::select(a.compiler, &input) {
-            Err(e) => emit_select_error(&e, a.diagnostics, err),
+            Err(e) => emit_select_error(&e, &stave_diag::SourceFiles::default(), a.diagnostics, err),
             // No stage1 image exists yet, so the probe never selects stage1.
             Ok(Selection::Stage1(_)) => not_implemented("--compiler gpu (stage1)", "needs stage1", err),
             Ok(selection) => match threads_from_env(std::env::var("STAVE_THREADS").ok().as_deref()) {
@@ -203,12 +203,16 @@ fn library(err: &mut dyn Write) -> Result<Library, i32> {
     })
 }
 
-/// One location-less diagnostic in the `--diagnostics` format; exit 1.
-fn emit_unlocated(d: &stave_diag::Diagnostic, format: DiagFormat, err: &mut dyn Write) -> i32 {
-    let files = stave_diag::SourceFiles::default();
+/// One diagnostic in the `--diagnostics` format; exit 1.
+fn emit_diag(
+    d: &stave_diag::Diagnostic,
+    files: &stave_diag::SourceFiles,
+    format: DiagFormat,
+    err: &mut dyn Write,
+) -> i32 {
     let text = match format {
-        DiagFormat::Human => stave_diag::emit_human(std::slice::from_ref(d), &files),
-        DiagFormat::Json => stave_diag::emit_json(std::slice::from_ref(d), &files),
+        DiagFormat::Human => stave_diag::emit_human(std::slice::from_ref(d), files),
+        DiagFormat::Json => stave_diag::emit_json(std::slice::from_ref(d), files),
     };
     match text {
         Ok(t) => {
@@ -217,6 +221,11 @@ fn emit_unlocated(d: &stave_diag::Diagnostic, format: DiagFormat, err: &mut dyn 
         }
         Err(e) => internal_error(&e.to_string(), err),
     }
+}
+
+/// One location-less diagnostic in the `--diagnostics` format; exit 1.
+fn emit_unlocated(d: &stave_diag::Diagnostic, format: DiagFormat, err: &mut dyn Write) -> i32 {
+    emit_diag(d, &stave_diag::SourceFiles::default(), format, err)
 }
 
 /// E1001 (no location) in the `--diagnostics` format: `target` cannot run on this host.
@@ -357,8 +366,8 @@ fn compile_steps(
     }
     prof::mark("emit-diagnostics");
 
-    let no_lib =
-        (goal == Goal::Build).then_some("building a library (`kind = \"lib\"`) is not implemented yet");
+    let no_lib = (goal == Goal::Build || a.cmd == Cmd::Ir)
+        .then_some("building a library (`kind = \"lib\"`) is not implemented yet");
     let mut program: Option<Executable> = None;
     let code = match write_dumps_and_stop(a, &output, no_lib, err, |stages, dir| {
         pool.install(|| dump::write_dumps(&output, stages, dir))
@@ -747,11 +756,15 @@ fn internal_error(msg: &str, err: &mut dyn Write) -> i32 {
     EXIT_ICE
 }
 
-/// E1302/E1303/E1304 in the `--diagnostics` format; exit 1. E1304 is located at a C-link input
-/// of `stave.toml`, which no manifest declares, so it never reaches this point.
-fn emit_select_error(e: &SelectError, format: DiagFormat, err: &mut dyn Write) -> i32 {
-    match e.diagnostic(None) {
-        Ok(d) => emit_unlocated(&d, format, err),
+/// E1302/E1303/E1304 in the `--diagnostics` format; exit 1.
+fn emit_select_error(
+    e: &SelectError,
+    files: &stave_diag::SourceFiles,
+    format: DiagFormat,
+    err: &mut dyn Write,
+) -> i32 {
+    match e.diagnostic() {
+        Ok(d) => emit_diag(&d, files, format, err),
         Err(x) => internal_error(&format!("{}: {x}", e.code), err),
     }
 }
@@ -852,6 +865,36 @@ mod tests {
         assert_eq!(stave("build --compiler auto").0, EXIT_USAGE);
         // Commands that always run in stage0 ignore --compiler gpu.
         assert_eq!(stave("explain E0201 --compiler gpu").0, EXIT_OK);
+    }
+
+    #[test]
+    fn emit_select_error_formats_e1304_with_primary_span() {
+        let mut files = stave_diag::SourceFiles::new();
+        let fid = files.add("app", "stave.toml", b"name = \"app\"\nc_libs = [\"foo\"]\n").unwrap();
+        let span = stave_diag::Span::new(fid, 13, 16);
+        let input = ProbeInput {
+            command: select::CompileCommand::Build,
+            target: Triple::parse("x86_64-linux").unwrap(),
+            links_c: Some(span),
+            exe: None,
+            build_id: None,
+        };
+        let sel_err = select::select(select::CompilerChoice::Gpu, &input).unwrap_err();
+        assert_eq!(sel_err.code, "E1304");
+
+        let mut human_err = Vec::new();
+        let code = emit_select_error(&sel_err, &files, DiagFormat::Human, &mut human_err);
+        let human = String::from_utf8(human_err).unwrap();
+        assert_eq!(code, EXIT_USER, "{human}");
+        assert!(human.starts_with("stave.toml:2:1: error[E1304]: "), "{human}");
+        assert!(human.contains("the package links C objects here"), "{human}");
+
+        let mut json_err = Vec::new();
+        let code = emit_select_error(&sel_err, &files, DiagFormat::Json, &mut json_err);
+        let json = String::from_utf8(json_err).unwrap();
+        assert_eq!(code, EXIT_USER, "{json}");
+        assert!(json.contains("\"code\":\"E1304\""), "{json}");
+        assert!(json.contains("\"primary\":{\"file\":\"stave.toml\",\"line\":2,\"col\":1"), "{json}");
     }
 
     #[test]

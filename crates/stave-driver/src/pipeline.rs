@@ -134,12 +134,12 @@ impl Stage {
     /// | read | E1002 (manifests), E1003 (unreadable source) |
     /// | lex | E0001 E0002 E0003 E0015 E0017 E0018 E0024 E0029 |
     /// | items | E0016 |
-    /// | parse | E0004 E0011–E0014 E0019–E0023 E0025–E0028 |
+    /// | parse | E0004 E0011–E0014 E0019–E0023 E0025–E0028 E0030 |
     /// | resolve | E0101–E0107 |
-    /// | typeck | E0005 (bracket depth from the item cut, cases `expr` and `type` from typeck), E0006 (the hole's text from the lexer, a path no hole may name from typeck),E02xx E03xx (case `limit` included) E04xx E06xx, E0700–E0709 and E0718 (the lowering-class gates E0700 E0701 included), E08xx (E0807 case `thread` included), E09xx (E0902: the instantiation depth check runs with typeck), E1404 (deny clause names); the signature's `from` clauses E0514 E0515 E0520 E0521 |
+    /// | typeck | E0005 (bracket depth from the item cut, cases `expr` and `type` from typeck), E0006 (the hole's text from the lexer, a path no hole may name from typeck), E02xx (except E0211 and E0215–E0218) E03xx (case `limit` included) E04xx (except retired E0411) E06xx, E0700–E0709 and E0718 (the lowering-class gates E0700 E0701 included), E08xx (E0807 case `thread` included), E09xx (E0902: the instantiation depth check runs with typeck), E1402 E1404 E1407–E1411 (deny clause names, recursion, Flat/Frozen); the signature's `from` clauses E0514 E0515 E0520 E0521 |
     /// | borrowck | E05xx except E0514 E0515 E0520 E0521 (accesses, loans, returned origins) |
-    /// | lower | E0108 (no `fn main`, builds and [`Options::needs_main`] only, reported before lowering); E1401 E1403 (the effect pass), E1405 E1406 (the rank pass), after borrowck on programs without errors, in checks and builds |
-    /// | (none) | retired codes: E0511, E0710–E0717 |
+    /// | lower | E0108 (no `fn main`, builds and [`Options::needs_main`] only, reported before lowering); E0211 (cases `impure-call` and `static`), E0215–E0218 (contract checks in the effect pass), E1401 E1403 (the effect pass), E1405 E1406 (the rank pass), after borrowck on programs without errors, in checks and builds |
+    /// | (none) | retired codes: E0411, E0511, E0710–E0717 |
     pub fn of_code(code: &str) -> Option<Stage> {
         match code {
             "E0001" | "E0002" | "E0003" | "E0015" | "E0017" | "E0018" | "E0024" | "E0029" => {
@@ -160,11 +160,18 @@ impl Stage {
             // a build without `main` (stave build/run/test only; reported before lowering)
             "E0108" => return Some(Stage::Lower),
             // the effect and rank passes run after borrowck on programs without errors, before
-            // lowering
-            "E1401" | "E1403" | "E1405" | "E1406" => return Some(Stage::Lower),
-            "E1404" => return Some(Stage::Typeck),
+            // lowering (`E0211` cases `impure-call`/`static` and `E0215`–`E0218` run in the effect
+            // pass)
+            "E0211" | "E0215" | "E0216" | "E0217" | "E0218" | "E1401" | "E1403" | "E1405" | "E1406" => {
+                return Some(Stage::Lower);
+            }
+            "E1402" | "E1404" | "E1407" | "E1408" | "E1409" | "E1410" | "E1411" => {
+                return Some(Stage::Typeck);
+            }
             // `from` clauses: checked with the signature (stave-sema origins), never from a body.
             "E0514" | "E0515" | "E0520" | "E0521" => return Some(Stage::Typeck),
+            // retired: std containers that may hold views take `T: view`
+            "E0411" => return None,
             // retired: a missing `from` declares the empty origin set
             "E0511" => return None,
             // retired: there are no sizeless vectors
@@ -975,17 +982,21 @@ mod tests {
         assert_eq!(of("E0101"), Some(Stage::Resolve));
         assert_eq!(of("E0107"), Some(Stage::Resolve));
         assert_eq!(of("E0108"), Some(Stage::Lower));
-        assert_eq!(of("E1401"), Some(Stage::Lower));
-        assert_eq!(of("E1403"), Some(Stage::Lower));
-        assert_eq!(of("E1404"), Some(Stage::Typeck));
+        for c in ["E0211", "E0215", "E0216", "E0217", "E0218", "E1401", "E1403", "E1405", "E1406"] {
+            assert_eq!(of(c), Some(Stage::Lower), "{c}");
+        }
+        for c in ["E1402", "E1404", "E1407", "E1408", "E1409", "E1410", "E1411"] {
+            assert_eq!(of(c), Some(Stage::Typeck), "{c}");
+        }
         assert_eq!(of("E0201"), Some(Stage::Typeck));
         assert_eq!(of("E0909"), Some(Stage::Typeck));
         assert_eq!(of("E0803"), Some(Stage::Typeck));
         assert_eq!(of("E0501"), Some(Stage::Borrowck));
         assert_eq!(of("E0510"), Some(Stage::Borrowck));
         assert_eq!(of("E0513"), Some(Stage::Borrowck));
-        assert_eq!(of("E0511"), None, "retired");
-        assert_eq!(of("E0714"), None, "retired");
+        for e in stave_diag::entries().iter().filter(|e| e.retired) {
+            assert_eq!(of(e.code), None, "retired {}", e.code);
+        }
         assert_eq!(of("E0807"), Some(Stage::Typeck));
         for c in ["E0514", "E0515", "E0520", "E0521"] {
             assert_eq!(of(c), Some(Stage::Typeck), "{c}");
@@ -995,7 +1006,7 @@ mod tests {
         assert_eq!(of("E0902"), Some(Stage::Typeck));
         assert_eq!(of("E0005"), Some(Stage::Typeck));
         assert_eq!(of("E0300"), Some(Stage::Typeck));
-        for c in ["E1001", "E1205", "E1302", "E9999", "X0201", "E201", "E02x1"] {
+        for c in ["E1001", "E1205", "E1301", "E1302", "E1303", "E1304", "E9999", "X0201", "E201", "E02x1"] {
             assert_eq!(of(c), None, "{c}");
         }
         assert!(Stage::Borrowck.reports_all_codes() && !Stage::Lower.reports_all_codes());
