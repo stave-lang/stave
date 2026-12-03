@@ -1,7 +1,7 @@
 #!/bin/sh
 # stage1 `fmt` equivalence gate: builds stage0 (the debug build `test` leaves, or
 # STAVE_GATE_PROFILE=release) and stage1 with it, copies every `.stv` file below std, runtime,
-# stage1/src, tests, and bench into two trees, and runs on them, with the same directory
+# stage1, tests, and bench into two trees, and runs on them, with the same directory
 # arguments, `stave fmt` (tree 0) and `stage1 fmt` (tree 1):
 #   1. `fmt --check`: stdout (the files that would change, in order), stderr (the diagnostics of
 #      the files refused), and the exit status must be equal;
@@ -18,7 +18,7 @@ OUT="$ROOT/target/stage1-fmt-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 S1="$OUT/stage1"
-DIRS="std runtime stage1/src tests bench"
+DIRS="std runtime stage1 tests bench"
 export STAVE_STD_DIR="$ROOT"
 
 if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi

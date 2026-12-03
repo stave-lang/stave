@@ -975,6 +975,9 @@ impl<'a> FnCx<'a> {
                 let s = self.new_slot(ty);
                 // each evaluation is a new temporary
                 self.event(stave_ir::EventKind::Begin, s, pt);
+                if self.g.borrows && !self.f.stmts.is_empty() {
+                    self.f.stmt_slots.push((s, pt));
+                }
                 s
             }
         };

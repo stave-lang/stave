@@ -1515,3 +1515,26 @@ fn memoized_node_ends_are_the_end_tokens() {
     }
     assert!(nodes > 10_000, "{nodes} nodes");
 }
+
+#[test]
+fn test_fn_zst_and_empty_slice_bounds() {
+    let ok = "struct E {}\n\
+              test fn unit_ok(x: ()) {}\n\
+              test fn slice_unit_ok(xs: &[()]) requires(xs.len() <= 4096) {}\n\
+              test fn slice_contradictory(xs: &[u32]) requires(xs.len() < 0) {}\n\
+              test fn int_contradictory(x: i32) requires(x >= 5 && x <= -1) {}\n\
+              fn main() {}\n";
+    let (p, tc) = mem(ok);
+    let d = describe(&p, &tc);
+    assert!(d.is_empty(), "{}", d.join("\n"));
+
+    let bad = "struct E {}\n\
+               test fn zst_slice_too_long(xs: &[()]) requires(xs.len() <= 5000) {}\n\
+               test fn zst_struct_slice_too_long(xs: &[E]) requires(xs.len() <= 1_000_000_000) {}\n\
+               test fn zst_array_too_large(a: [[u8; 0]; 5000]) {}\n\
+               fn main() {}\n";
+    let (p, tc) = mem(bad);
+    let d = describe(&p, &tc);
+    assert_eq!(d.len(), 3, "{d:?}");
+    assert!(d.iter().all(|s| s.starts_with("E0214 ")), "{d:?}");
+}

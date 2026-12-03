@@ -266,10 +266,16 @@ impl Gen {
     /// The scalars of the largest value.
     pub fn scalars(&self) -> u64 {
         match self {
-            Gen::Array(e, n) => n.saturating_mul(e.scalars()),
+            Gen::Array(e, n) => n.saturating_mul(e.scalars().max(1)),
             Gen::Tuple(gs) => gs.iter().fold(0u64, |a, g| a.saturating_add(g.scalars())),
             Gen::Struct { fields, .. } => fields.iter().fold(0u64, |a, (_, g)| a.saturating_add(g.scalars())),
-            Gen::Slice(e, _, hi) => u64::try_from(*hi).unwrap_or(u64::MAX).saturating_mul(e.scalars()),
+            Gen::Slice(e, lo, hi) => {
+                if *hi < *lo || *hi < 0 {
+                    0
+                } else {
+                    u64::try_from(*hi).unwrap_or(u64::MAX).saturating_mul(e.scalars().max(1))
+                }
+            }
             _ => 1,
         }
     }
@@ -992,5 +998,40 @@ mod tests {
         // An array of structs is one position: its struct elements are not split.
         let arr = Gen::Array(Box::new(Gen::Struct { path: "S".into(), fields: Vec::new() }), 2);
         assert_eq!(arr.positions(), 1);
+    }
+
+    #[test]
+    fn zst_scalars_count_elements() {
+        let unit = Gen::Tuple(Vec::new());
+        let empty_struct = Gen::Struct { path: "E".into(), fields: Vec::new() };
+        let empty_arr = Gen::Array(Box::new(int("u8", 0, 255)), 0);
+        assert_eq!(unit.scalars(), 0);
+        assert_eq!(empty_struct.scalars(), 0);
+        assert_eq!(empty_arr.scalars(), 0);
+
+        assert_eq!(Gen::Array(Box::new(unit.clone()), MAX_SCALARS).scalars(), MAX_SCALARS);
+        assert_eq!(Gen::Array(Box::new(unit.clone()), 5000).scalars(), 5000);
+        assert_eq!(Gen::Array(Box::new(empty_arr), 5000).scalars(), 5000);
+        assert_eq!(Gen::Slice(Box::new(unit.clone()), 0, MAX_SCALARS as i128).scalars(), MAX_SCALARS);
+        assert_eq!(Gen::Slice(Box::new(unit), 0, 5000).scalars(), 5000);
+        assert_eq!(Gen::Slice(Box::new(empty_struct), 0, 1_000_000_000).scalars(), 1_000_000_000);
+    }
+
+    #[test]
+    fn empty_and_negative_ranges_have_zero_slice_scalars() {
+        let u = Box::new(int("u32", 0, 10));
+        assert_eq!(Gen::Slice(u.clone(), 0, -1).scalars(), 0);
+        assert_eq!(Gen::Slice(u.clone(), 5, 3).scalars(), 0);
+        assert_eq!(Gen::Slice(u.clone(), 5000, 4999).scalars(), 0);
+
+        let d_neg =
+            Domain { params: vec![Param { name: "xs".into(), values: Gen::Slice(u, 0, -1) }], filters: 0 };
+        assert!(d_neg.is_empty());
+        assert!(inputs(&d_neg).is_empty());
+
+        let d_int =
+            Domain { params: vec![Param { name: "x".into(), values: int("i32", 5, -1) }], filters: 0 };
+        assert!(d_int.is_empty());
+        assert!(inputs(&d_int).is_empty());
     }
 }
