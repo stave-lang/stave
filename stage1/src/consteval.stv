@@ -510,6 +510,22 @@ pub fn child(tree: &ast.Ast, base: usize, g: usize, k: u8) -> u32 {
     return NONE;
 }
 
+// Pattern row p peeled through single-element parenthesized patterns `(q)` (not 1-tuples `(q,)`).
+pub fn peel_parens(tree: &ast.Ast, t: &lex.Tokens, mate: &[u32], base: usize, p: usize) -> usize {
+    let mut q = p;
+    for _i in 0..1_000_000usize {
+        let a = tree.tok.as_slice()[q];
+        let ks = tree.kids.row(q);
+        let close = mate[a as usize];
+        if tk(t, a) == terminals.T_L_PAREN && close != NONE && close > 0 && ks.len() == 1 && tk(t, close - 1) != terminals.T_COMMA {
+            q = base + ks[0] as usize;
+            continue;
+        }
+        return q;
+    }
+    return q;
+}
+
 pub fn is_expr_kind(k: u8) -> bool {
     return k == node_kinds.KIND_IF_EXPR || k == K_MATCH || k == K_RANGE || k == node_kinds.KIND_OR_EXPR || k == node_kinds.KIND_AND_EXPR || k == node_kinds.KIND_CMP_EXPR || k == K_BIT_OR || k == K_BIT_XOR || k == K_BIT_AND || k == K_SHIFT || k == K_ADD || k == K_MUL || k == K_CAST || k == K_UNARY || k == K_POSTFIX || k == K_PRIMARY;
 }

@@ -267,16 +267,7 @@ pub fn pat_step(out: &mut StepOut, tree: &ast.Ast, t: &lex.Tokens, mate: &[u32],
     out.status = PS_OK;
     out.variant = 0;
     out.is_variant = false;
-    let mut q = p;
-    loop {
-        let a0 = tree.tok.as_slice()[q];
-        let ks0 = tree.kids.row(q);
-        if consteval.tk(t, a0) == terminals.T_L_PAREN && ks0.len() == 1 && consteval.tk(t, mate[a0 as usize] - 1) != terminals.T_COMMA {
-            q = base + ks0[0] as usize;
-            continue;
-        }
-        break;
-    }
+    let q = consteval.peel_parens(tree, t, mate, base, p);
     out.node = q as% u32;
     out.ty = ty;
     out.mode = mode;

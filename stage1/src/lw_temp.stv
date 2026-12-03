@@ -177,6 +177,31 @@ impl lw.Lower {
         self.place_value(lw.B_VAL, v, t, l, t);
     }
 
+    // If value stack entry e is the whole place of a statement temporary of the current
+    // open statement, returns its owner index (else NONE).
+    pub fn stmt_temp_owner(&self, e: usize) -> u32 {
+        if self.e_kind.as_slice()[e] != lw.E_PLACE || self.e_pn.as_slice()[e] != 0 { return NONE; }
+        let l = self.e_root.as_slice()[e];
+        if l == NONE || (l as usize) >= self.owners() { return NONE; }
+        let li = l as usize;
+        if !self.l_temp.as_slice()[li] || self.t_ends.as_slice()[li] != lw.EN_STMT { return NONE; }
+        return if self.t_stmt.as_slice()[li] == self.cur_open_stmt() then l else NONE;
+    }
+
+    // Whether the innermost open statement already materialized a temporary under (first, last).
+    pub fn has_stmt_temp(&self, first: u32, last: u32) -> bool {
+        let stmt = self.cur_open_stmt();
+        let ns = self.f.stmts.len();
+        let start = if ns > 0 then self.f.stmts.as_slice()[ns - 1] as usize else 0usize;
+        for i in start..self.f.temps.len() {
+            let l = self.f.temps.as_slice()[i] as usize;
+            if l < self.owners() && self.l_temp.as_slice()[l] && self.t_stmt.as_slice()[l] == stmt && self.t_from.as_slice()[l] == first && self.t_to.as_slice()[l] == last {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // The value the schedule may name as a temporary gets none: its type has no drop
     // glue in this instance.
     pub fn no_temp(&mut self, x: &lw.In, first: u32, last: u32) {

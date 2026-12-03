@@ -195,9 +195,9 @@ impl lw.Lower {
             let (wi, _, _) = self.pointee(want);
             if want != NONE && want != t && vi != NONE && wi != NONE {
                 if self.tab.tag_of(vi) == types.TK_ARRAY && self.tab.tag_of(wi) == types.TK_SLICE {
-                    self.coerce_array_slice(x, e, want);
+                    self.coerce_array_slice(x, e, co, want);
                 } else if self.tab.tag_of(vi) == types.TK_SLICE && self.tab.b_of(vi) != 0 {
-                    self.coerce_unalign(x, e, want);
+                    self.coerce_unalign(x, e, co, want);
                 }
             }
             return;
@@ -220,11 +220,11 @@ impl lw.Lower {
             return;
         }
         if ck == tc_facts.C_ARRAY_SLICE {
-            self.coerce_array_slice(x, e, want);
+            self.coerce_array_slice(x, e, co, want);
             return;
         }
         if ck == tc_facts.C_UNALIGN {
-            self.coerce_unalign(x, e, want);
+            self.coerce_unalign(x, e, co, want);
             return;
         }
         if ck == tc_facts.C_STRING_STR {
@@ -296,7 +296,7 @@ impl lw.Lower {
         self.call_inst(x, m, none.as_slice(), &[p], self.cur_tok);
     }
 
-    fn coerce_array_slice(&mut self, x: &lw.In, e: usize, want: u32) {
+    fn coerce_array_slice(&mut self, x: &lw.In, e: usize, co: u8, want: u32) {
         let t = self.ty_of(x, e);
         let v = self.ref_operand(x, e);
         if v == lw.NO {
@@ -312,7 +312,7 @@ impl lw.Lower {
         let lx = self.tab.x(inner);
         let len: u64 = if lx.len() == 3 && lx[0] == types.GA_VALUE then ((lx[1] as u64) << 32) | (lx[2] as u64) else 0u64;
         let sl = self.tab.key(types.TK_SLICE, elem, 0);
-        let w = if want != NONE then want else self.t_ref(mutable, sl);
+        let w = if want != NONE then want else self.t_ref(mutable && tc_facts.taken(co) != tc_facts.TAKE_SHARED, sl);
         let ep = self.t_ref(mutable, elem);
         let z = self.int(0);
         let p = self.op2(ir_text_terminals.IR_T_ADDR_DOT_ELEM, ep, v, z);
@@ -321,7 +321,7 @@ impl lw.Lower {
         self.set_value(e, r, w);
     }
 
-    fn coerce_unalign(&mut self, x: &lw.In, e: usize, want: u32) {
+    fn coerce_unalign(&mut self, x: &lw.In, e: usize, co: u8, want: u32) {
         let t = self.ty_of(x, e);
         let v = self.ref_operand(x, e);
         if v == lw.NO {
@@ -335,7 +335,7 @@ impl lw.Lower {
         }
         let elem = self.tab.a_of(inner);
         let sl = self.tab.key(types.TK_SLICE, elem, 0);
-        let w = if want != NONE then want else self.t_ref(mutable, sl);
+        let w = if want != NONE then want else self.t_ref(mutable && tc_facts.taken(co) != tc_facts.TAKE_SHARED, sl);
         let r = self.convert_ptr(v, t, w);
         self.set_value(e, r, w);
     }
@@ -384,16 +384,23 @@ impl lw.Lower {
         let ks = x.tree.kids.row(s as usize);
         if ks.len() == 0 { return; }
         let pat = (self.base + ks[0] as usize) as% u32;
+        let mut ty_node = NONE;
         let mut init = NONE;
         for j in 0..ks.len() {
             let c = self.base + ks[j] as usize;
-            if consteval.is_expr_kind(consteval.kind(x.tree, c)) {
+            let ck = consteval.kind(x.tree, c);
+            if ck == K_TYPE {
+                ty_node = c as% u32;
+            } else if init == NONE && consteval.is_expr_kind(ck) {
                 init = c as% u32;
-                break;
             }
         }
         if init == NONE { return; }
-        let want = self.binding_ty(x, pat);
+        let mut want = self.binding_ty(x, pat);
+        if want == NONE && ty_node != NONE {
+            want = self.lower_type(x, ty_node);
+            if !self.going() { return; }
+        }
         let l = self.local_at(pat);
         if l != NONE && !self.l_drop.as_slice()[l as usize] && (l as usize) < self.f.slot.len() && self.f.slot.as_slice()[l as usize] != lw.NO {
             self.f.fill_node = init;
@@ -428,7 +435,7 @@ impl lw.Lower {
                 if self.needs_drop(x, t) {
                     self.slot_temp(x, v, t, first, last);
                     if self.going() { self.pop_value(); }
-                } else {
+                } else if !self.has_stmt_temp(first, last) {
                     self.no_temp(x, first, last);
                 }
             } else {
@@ -452,7 +459,7 @@ impl lw.Lower {
             self.value_temp(x, v, t, scoped, first, last);
             if !self.going() { return; }
             self.replace_from_top(e);
-        } else {
+        } else if !self.has_stmt_temp(first, last) {
             self.no_temp(x, first, last);
         }
     }
@@ -492,13 +499,14 @@ impl lw.Lower {
         self.pop_value();
     }
 
-    // The type of the binding at pattern row pat, in this instance.
+    // The type of the binding at pattern row pat (through parentheses), in this instance.
     pub fn binding_ty(&mut self, x: &lw.In, pat: u32) -> u32 {
-        let a = x.tree.tok.as_slice()[pat as usize];
+        let p = consteval.peel_parens(x.tree, x.t, x.mate, self.base, pat as usize) as% u32;
+        let a = x.tree.tok.as_slice()[p as usize];
         let k = consteval.tk(x.t, a);
         let single = k == terminals.T_KW_MUT || (k == terminals.T_IDENT && consteval.path_end(x.t, a) == a && consteval.tk(x.t, a + 1) != terminals.T_L_PAREN && consteval.tk(x.t, a + 1) != terminals.T_DOT_L_BRACE);
         if !single { return NONE; }
-        let l = self.local_at(pat);
+        let l = self.local_at(p);
         if l == NONE { return NONE; }
         return self.l_ty.as_slice()[l as usize];
     }
@@ -1042,7 +1050,7 @@ impl lw.Lower {
                 if self.needs_drop(x, t) {
                     self.slot_temp(x, v, t, first, last);
                     if self.going() { self.pop_value(); }
-                } else {
+                } else if !self.has_stmt_temp(first, last) {
                     self.no_temp(x, first, last);
                 }
             } else {

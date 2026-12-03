@@ -2692,8 +2692,10 @@ mod tests {
     use crate::drops::{Head, Made, Owner, Point, Row, Runs, Schedule, Schedules, value_key};
     use crate::ids::DeclId;
     use crate::itemcx::{Brackets, ItemCx};
+    use crate::lower_fn::FnCx;
+    use crate::mono::InstKey;
     use crate::temps::StmtEnds;
-    use crate::{Config, Fs, Mode, Program, Typeck};
+    use crate::{Coercion, Config, Fs, Mode, Program, Taken, TypeKind, Typeck};
 
     fn load_checked(src: &str) -> (Program, Typeck) {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -3123,5 +3125,104 @@ fn main() -> i32 {
         let (_, _, mut m) = lower_prog(src, Mode::Debug, false, None);
         let (code, _, stderr) = run_entry(&mut m, "main.main");
         assert_eq!(code, 0, "stderr: {stderr}");
+    }
+
+    #[test]
+    fn slice_coerce_target_without_want_demotes_shared_mut_ref() {
+        let src = r#"
+fn coerce_shared(a: &mut [u32; 4], al: &mut [u32 align 16]) -> usize {
+    let s1: &[u32] = a;
+    let s2: &[u32] = al;
+    return s1.len() + s2.len();
+}
+
+fn main() -> i32 {
+    return 0;
+}
+"#;
+        let (p, tc) = load_checked(src);
+        let decl = decl_by_path(&p, "main.coerce_shared");
+        let tb = tc.body(decl).expect("body");
+        let brackets: Vec<Brackets> = p
+            .items
+            .iter()
+            .map(|it| match p.file(it.file) {
+                Some(f) => {
+                    let info = &f.parsed.items[it.index as usize];
+                    Brackets::new(&f.parsed.tokens, info.start, info.end)
+                }
+                None => Brackets::new(&[], 0, 0),
+            })
+            .collect();
+        let lang = crate::mono::LangFns::find(&p);
+        let statics = FxHashMap::default();
+        let builtin_pkg: Vec<bool> =
+            p.packages.iter().map(|pk| pk.kind == crate::package::PackageKind::Builtin).collect();
+        let inherited = FxHashMap::default();
+        let taken = FxHashMap::default();
+        let g = crate::lower_fn::G {
+            prog: &p,
+            tc: &tc,
+            sigs: &tc.sigs,
+            table: &tc.types,
+            brackets: &brackets,
+            lang: &lang,
+            statics: &statics,
+            builtin_pkg: &builtin_pkg,
+            opt_none: 0,
+            opt_some: 1,
+            res_ok: 0,
+            res_err: 1,
+            any_requires: false,
+            borrows: true,
+            inherited: &inherited,
+            taken: &taken,
+            drops: None,
+        };
+        let icx = ItemCx::new(&p, tb.item, &brackets[tb.item.idx()]).expect("icx");
+        let mut cx = FnCx::new(&g, icx, "main.coerce_shared".into());
+        cx.has_body = true;
+        cx.tb = Some(tb);
+        cx.user = true;
+        cx.setup(p.decl(decl).unwrap().node);
+        let (ps, ret) = cx.inst_sig(&InstKey { decl, args: Vec::new() }).expect("sig");
+        cx.fresh_env(&ps, ret);
+        cx.make_slots(None);
+        cx.make_flags(None);
+        cx.push_scope();
+        cx.bind_params(icx.child(p.decl(decl).unwrap().node, NodeKind::Params));
+
+        let u32_ty = crate::types::ids::U32;
+        let shared_from_mut = cx.slice_coerce_target(None, u32_ty, true, Taken::Shared);
+        assert!(
+            matches!(cx.kind(shared_from_mut), TypeKind::Ref { mutable: false, .. }),
+            "Taken::Shared with want=None must produce shared &[T], got {:?}",
+            cx.kind(shared_from_mut)
+        );
+        let kept_mut = cx.slice_coerce_target(None, u32_ty, true, Taken::Mut);
+        assert!(
+            matches!(cx.kind(kept_mut), TypeKind::Ref { mutable: true, .. }),
+            "Taken::Mut with want=None must keep &mut [T], got {:?}",
+            cx.kind(kept_mut)
+        );
+
+        let coerced_nodes: Vec<u32> = tb
+            .coercions
+            .iter()
+            .filter_map(|&(n, ref c)| {
+                matches!(c, Coercion::ArrayToSlice(Taken::Shared) | Coercion::Unalign(Taken::Shared))
+                    .then_some(n)
+            })
+            .collect();
+        assert_eq!(coerced_nodes.len(), 2, "expected both ArrayToSlice and Unalign shared coercions");
+        for n in coerced_nodes {
+            let e = cx.expr(n, None);
+            let et = cx.e_ty(&e);
+            assert!(
+                matches!(cx.kind(et), TypeKind::Ref { mutable: false, .. }),
+                "expr({n}, None) must coerce to shared &[u32], got {:?}",
+                cx.kind(et)
+            );
+        }
     }
 }
