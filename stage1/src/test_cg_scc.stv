@@ -1,0 +1,441 @@
+// Unit tests for callgraph effect metadata (`cg_ext`) and SCC condensation (`cg_scc`).
+import bkinds;
+import callgraph;
+import cg_ext;
+import cg_scc;
+import decls;
+import dump;
+import generated.terminals;
+import inst;
+import kinds;
+import sigs;
+import tc_rows;
+import test_kit;
+import typeck;
+import prims.col;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = callgraph.NONE;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+
+struct Built {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    bk: bkinds.BKinds,
+    g: callgraph.Graph,
+    ce: cg_ext.CgExt,
+    sd: cg_scc.SccDag,
+}
+
+fn build_prog(main_src: &str, extra_std: &str) -> Built {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    if extra_std.len() > 0 {
+        k.file(s, "extra", extra_std);
+    }
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let ce = cg_ext.build_ext(&g, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
+    let sd = cg_scc.condense(&g);
+    return Built.{ o: o, sg: sg, tc: tc, bk: bk, g: g, ce: ce, sd: sd };
+}
+
+fn fn_node_by_name(b: &Built, name: &str) -> u32 {
+    let s = b.o.sym(name);
+    for n in 0..b.g.nodes() {
+        if b.g.kind.as_slice()[n] != callgraph.NK_FN { continue; }
+        let d = b.g.decl.as_slice()[n] as usize;
+        if b.o.ds.name.as_slice()[d] == s { return n as% u32; }
+    }
+    return NONE;
+}
+
+fn static_decl_by_name(b: &Built, name: &str) -> u32 {
+    let s = b.o.sym(name);
+    for d in 0..b.o.ds.decls() {
+        if b.o.ds.kind.as_slice()[d] == decls.DK_STATIC && b.o.ds.name.as_slice()[d] == s {
+            return d as% u32;
+        }
+    }
+    return NONE;
+}
+
+pub fn join_lines(lines: &[&str]) -> string.String {
+    let mut s = string.String.new();
+    for i in 0..lines.len() {
+        s.push_str(lines[i]);
+        s.push_str("\n");
+    }
+    return s;
+}
+
+fn edge_idx(g: &callgraph.Graph, src: u32, to: u32) -> usize {
+    let a = g.lo.as_slice()[src as usize] as usize;
+    let b = g.lo.as_slice()[src as usize + 1] as usize;
+    for ei in a..b {
+        if g.to.as_slice()[ei] == to { return ei; }
+    }
+    return g.to.len();
+}
+
+test fn indirect_table_deny_intersects_across_sites_and_tracks_members() {
+    let lines = [
+        "fn target_a() -> u32 { return 1; }",
+        "fn target_b() -> u32 { return 2; }",
+        "fn pick_a(c: bool) -> (fn() -> u32 without(alloc, trap)) {",
+        "    if c { return target_a; }",
+        "    return target_b;",
+        "}",
+        "fn pick_b(c: bool) -> (fn() -> u32 without(alloc, io)) {",
+        "    if c { return target_a; }",
+        "    return target_b;",
+        "}",
+        "fn caller(c: bool) -> u32 {",
+        "    let fa = pick_a(c);",
+        "    let fb = pick_b(c);",
+        "    return fa() +% fb();",
+        "}",
+    ];
+    let src = join_lines(&lines);
+    let b = build_prog(src.as_str(), "");
+    let caller = fn_node_by_name(&b, "caller");
+    let ta = fn_node_by_name(&b, "target_a");
+    let tb = fn_node_by_name(&b, "target_b");
+    debug.assert(caller != NONE && ta != NONE && tb != NONE, "fn nodes exist");
+
+    // Find the dispatch table node `caller -> tn`.
+    let mut tn = NONE;
+    for n in 0..b.g.nodes() {
+        if b.g.kind.as_slice()[n] == callgraph.NK_TABLE { tn = n as% u32; }
+    }
+    debug.assert(tn != NONE, "dispatch table node created");
+
+    let e_ct = edge_idx(&b.g, caller, tn);
+    debug.assert(e_ct < b.g.to.len(), "caller -> table edge exists");
+    debug.assert(b.ce.e_kind.as_slice()[e_ct] == cg_ext.EK_INDIRECT, "caller -> table is EK_INDIRECT");
+    debug.assert(!b.ce.e_calls.as_slice()[e_ct], "indirect edge has e_calls == false");
+    // `alloc` is bit 0 (1), `trap` is bit 1 (2), `io` is bit 5 (32): (1|2) & (1|32) == 1.
+    debug.assert(b.ce.e_deny.as_slice()[e_ct] == 1u8, "e_deny intersects across indirect sites to table");
+
+    let e_ma = edge_idx(&b.g, tn, ta);
+    let e_mb = edge_idx(&b.g, tn, tb);
+    debug.assert(e_ma < b.g.to.len() && e_mb < b.g.to.len(), "table -> member edges exist");
+    debug.assert(b.ce.e_kind.as_slice()[e_ma] == cg_ext.EK_MEMBER, "table -> member is EK_MEMBER");
+    debug.assert(!b.ce.e_calls.as_slice()[e_ma], "member edge has e_calls == false");
+
+    // Both indirect call tokens from `caller` to `tn` appear in `calls`.
+    let mut ind_calls: usize = 0;
+    for i in 0..b.ce.calls.len() {
+        let t = b.ce.calls.as_slice()[i];
+        if t.0 == caller && t.2 == tn { ind_calls = ind_calls + 1; }
+    }
+    debug.assert(ind_calls == 2, "both indirect call sites recorded in calls");
+
+    // `pick_a` and `pick_b` made `target_a` and `target_b` into fn values.
+    debug.assert(b.ce.made.len() == 4, "four (maker, target) fn-item coercions recorded");
+}
+
+test fn direct_and_mixed_edges_set_e_calls_and_clear_deny() {
+    let lines = [
+        "fn leaf() -> u32 { return 7; }",
+        "fn pure_direct() -> u32 {",
+        "    return leaf() +% leaf();",
+        "}",
+        "fn mixed() -> u32 {",
+        "    let f: fn() -> u32 without(alloc) = leaf;",
+        "    return f() +% leaf();",
+        "}",
+    ];
+    let src = join_lines(&lines);
+    let b = build_prog(src.as_str(), "");
+    let leaf = fn_node_by_name(&b, "leaf");
+    let pure_d = fn_node_by_name(&b, "pure_direct");
+    let mixed = fn_node_by_name(&b, "mixed");
+
+    let ep = edge_idx(&b.g, pure_d, leaf);
+    debug.assert(ep < b.g.to.len(), "pure_direct -> leaf exists");
+    debug.assert(b.ce.e_kind.as_slice()[ep] == cg_ext.EK_CALL, "direct kind");
+    debug.assert(b.ce.e_calls.as_slice()[ep], "two direct calls keep e_calls == true");
+    debug.assert(b.ce.e_deny.as_slice()[ep] == 0, "direct call has e_deny == 0");
+
+    let em = edge_idx(&b.g, mixed, leaf);
+    debug.assert(em < b.g.to.len(), "mixed -> leaf exists");
+    debug.assert(b.ce.e_kind.as_slice()[em] == cg_ext.EK_INDIRECT, "first site is indirect");
+    debug.assert(!b.ce.e_calls.as_slice()[em], "mixed direct + indirect sets e_calls == false");
+    debug.assert(b.ce.e_deny.as_slice()[em] == 0, "direct call clears e_deny to 0");
+}
+
+test fn taken_skips_dead_arm_statics_and_records_live_arm_statics() {
+    let lines = [
+        "static LIVE_S: u32 = 10;",
+        "static DEAD_S: u32 = 20;",
+        "static CLOS_S: u32 = 30;",
+        "struct Guard { x: u32 }",
+        "impl Drop for Guard {",
+        "    fn drop(&mut self) {}",
+        "}",
+        "fn check_non_gen() -> u32 {",
+        "    if false {",
+        "        return DEAD_S;",
+        "    } else {",
+        "        let cl = fn() -> u32 { return CLOS_S; };",
+        "        return LIVE_S +% cl();",
+        "    }",
+        "}",
+        "fn check_gen<T>(v: T) -> u32 {",
+        "    let _ = v;",
+        "    if needs_drop::<T>() {",
+        "        return LIVE_S;",
+        "    } else {",
+        "        return DEAD_S;",
+        "    }",
+        "}",
+        "pub fn entry() -> u32 {",
+        "    let g = Guard.{ x: 1 };",
+        "    return check_non_gen() +% check_gen::<u32>(5u32) +% check_gen::<Guard>(g);",
+        "}",
+    ];
+    let src = join_lines(&lines);
+    let b = build_prog(src.as_str(), "");
+    let live_s = static_decl_by_name(&b, "LIVE_S");
+    let dead_s = static_decl_by_name(&b, "DEAD_S");
+    let clos_s = static_decl_by_name(&b, "CLOS_S");
+    debug.assert(live_s != NONE && dead_s != NONE && clos_s != NONE, "statics found");
+
+    let ng = fn_node_by_name(&b, "check_non_gen");
+    let ng_taken = b.ce.taken.row(ng as usize);
+    debug.assert(ng_taken.len() == 1 && !ng_taken[0], "if false takes else arm");
+    let ng_stats = b.ce.used_statics.row(ng as usize);
+    let mut has_live = false;
+    let mut has_dead = false;
+    let mut has_clos = false;
+    for i in 0..ng_stats.len() {
+        if ng_stats[i] == live_s { has_live = true; }
+        if ng_stats[i] == dead_s { has_dead = true; }
+        if ng_stats[i] == clos_s { has_clos = true; }
+    }
+    debug.assert(has_live && has_clos && !has_dead, "dead arm static omitted, live + closure statics kept");
+
+    // Check generic instances of `check_gen`: u32 has needs_drop == false, Guard has needs_drop == true.
+    let gen_sym = b.o.sym("check_gen");
+    let mut saw_true = false;
+    let mut saw_false = false;
+    for u in 0..b.g.nodes() {
+        if b.g.kind.as_slice()[u] != callgraph.NK_FN { continue; }
+        let d = b.g.decl.as_slice()[u] as usize;
+        if b.o.ds.name.as_slice()[d] != gen_sym || b.g.args(u as% u32).len() == 0 { continue; }
+        let tk = b.ce.taken.row(u);
+        let st = b.ce.used_statics.row(u);
+        debug.assert(tk.len() == 1 && st.len() == 1, "one const-if and one live static per instance");
+        if tk[0] {
+            saw_true = true;
+            debug.assert(st[0] == live_s, "Guard instance uses LIVE_S only");
+        } else {
+            saw_false = true;
+            debug.assert(st[0] == dead_s, "u32 instance uses else-arm static only");
+        }
+    }
+    debug.assert(saw_true && saw_false, "both generic instances evaluated");
+}
+
+test fn drop_edges_and_scc_drop_distinguish_builtin_from_user_drop_cycles() {
+    let std_lines = [
+        "pub struct Boxed<T> {",
+        "    p: *mut T,",
+        "}",
+        "impl<T> Drop for Boxed<T> {",
+        "    fn drop(&mut self) {",
+        "        unsafe(\"test stand-in\") {",
+        "            let _ = self.p.read();",
+        "        }",
+        "    }",
+        "}",
+    ];
+    let src_lines = [
+        "import std.extra;",
+        "struct AutoNode {",
+        "    next: extra.Boxed<AutoNode>,",
+        "}",
+        "struct UserNode {",
+        "    x: u32,",
+        "}",
+        "impl Drop for UserNode {",
+        "    \x72ec fn drop(&mut self) {",
+        "        if self.x > 0 {",
+        "            let _ = UserNode.{ x: self.x -% 1 };",
+        "        }",
+        "    }",
+        "}",
+        "pub fn make_both(a: AutoNode, u: UserNode) {",
+        "    let _ = a;",
+        "    let _ = u;",
+        "}",
+    ];
+    let extra_std = join_lines(&std_lines);
+    let src = join_lines(&src_lines);
+    let b = build_prog(src.as_str(), extra_std.as_str());
+    let mb = fn_node_by_name(&b, "make_both");
+    debug.assert(mb != NONE, "make_both exists");
+
+    // Outgoing edges from `make_both` to drop glues must be `EK_DROP`.
+    let e0 = b.g.lo.as_slice()[mb as usize] as usize;
+    let e1 = b.g.lo.as_slice()[mb as usize + 1] as usize;
+    let mut glue_edges: usize = 0;
+    for ei in e0..e1 {
+        let to = b.g.to.as_slice()[ei] as usize;
+        if b.g.kind.as_slice()[to] == callgraph.NK_GLUE {
+            glue_edges = glue_edges + 1;
+            debug.assert(b.ce.e_kind.as_slice()[ei] == cg_ext.EK_DROP, "owner -> glue is EK_DROP");
+            debug.assert(!b.ce.e_calls.as_slice()[ei], "drop edge has e_calls == false");
+        }
+    }
+    debug.assert(glue_edges >= 2, "both AutoNode and UserNode drop glues reached");
+
+    let mut drop_cycles: usize = 0;
+    let mut user_cycles: usize = 0;
+    for s in 0..b.sd.scc_count() {
+        if !b.sd.is_cycle.as_slice()[s] { continue; }
+        if b.sd.scc_drop.as_slice()[s] {
+            drop_cycles = drop_cycles + 1;
+        } else {
+            user_cycles = user_cycles + 1;
+        }
+    }
+    debug.assert(drop_cycles == 1, "AutoNode + std Boxed forms a built-in drop cycle");
+    debug.assert(user_cycles == 1, "UserNode Drop impl is a user cycle, not scc_drop");
+}
+
+fn synthetic_graph(n: usize, kinds: &[u8], libs: &[bool], src_nodes: &[u32], to: &[u32]) -> callgraph.Graph {
+    let mut lo = vec.Vec::<u32>.with_capacity(n + 1);
+    for _ in 0..n + 1 { lo.push(0); }
+    for i in 0..src_nodes.len() {
+        let u = src_nodes[i] as usize;
+        let c = lo.as_slice()[u + 1] + 1;
+        lo.as_mut_slice()[u + 1] = c;
+    }
+    let mut acc: u32 = 0;
+    for i in 0..n + 1 {
+        acc = acc + lo.as_slice()[i];
+        lo.as_mut_slice()[i] = acc;
+    }
+    let mut decl = vec.Vec::<u32>.new();
+    let mut tok = vec.Vec::<u32>.new();
+    let mut kind = vec.Vec::<u8>.new();
+    let mut up = vec.Vec::<u32>.new();
+    let mut gty = vec.Vec::<u32>.new();
+    let mut lib = vec.Vec::<bool>.new();
+    let mut keys = inst.Keys.new(0);
+    for i in 0..n {
+        decl.push(0);
+        tok.push(0);
+        kind.push(kinds[i]);
+        up.push(NONE);
+        gty.push(NONE);
+        lib.push(libs[i]);
+        keys.add_node();
+    }
+    let mut gto = vec.Vec::<u32>.new();
+    let mut gsite = vec.Vec::<u32>.new();
+    for i in 0..to.len() {
+        gto.push(to[i]);
+        gsite.push(i as% u32);
+    }
+    return callgraph.Graph.{
+        decl: decl,
+        tok: tok,
+        kind: kind,
+        up: up,
+        gty: gty,
+        open: col.filled(n, false),
+        narrow: col.filled(n, false),
+        root: col.filled(n, false),
+        entry: col.filled(n, false),
+        exit: col.filled(n, false),
+        lo: lo,
+        to: gto,
+        site: gsite,
+        of_decl: vec.Vec::<u32>.new(),
+        keys: keys,
+        ord: col.filled(n, false),
+        lib: lib,
+        whole: true,
+        why: callgraph.W_NONE,
+    };
+}
+
+test fn scc_kahn_longest_path_levels_self_loops_and_dispatch_spawn_edges() {
+    // Graph:
+    //   0 -> 1, 0 -> 2 (asymmetric diamond: 0 -> 1 -> 3 -> 4, and 0 -> 2 -> 4)
+    //   3 <-> 5 (2-node cycle)
+    //   4 -> 4 (1-node self-loop cycle at sink!)
+    //   2 (singleton, NO self-loop -> is_cycle == false)
+    // Expected levels:
+    //   SCC(4): sink, level 0, is_cycle = true (self-loop!)
+    //   SCC(2): calls 4 -> level 1, is_cycle = false
+    //   SCC(3, 5): calls 4 -> level 1, is_cycle = true
+    //   SCC(1): calls {3,5} -> level 2, is_cycle = false
+    //   SCC(0): calls 1 (level 2) and 2 (level 1) -> longest path level = 3 (NOT min+1 = 2!)
+    let kinds = [callgraph.NK_FN, callgraph.NK_FN, callgraph.NK_FN, callgraph.NK_FN, callgraph.NK_CLOSURE, callgraph.NK_FN];
+    let libs = [false, false, false, true, false, true];
+    let src_nodes = [0u32, 0, 1, 2, 3, 3, 4, 5];
+    let to = [1u32, 2, 3, 4, 4, 5, 4, 3];
+    let mut g = synthetic_graph(6, &kinds, &libs, &src_nodes, &to);
+    g.tok.as_mut_slice()[4] = 0;
+
+    let sd = cg_scc.condense(&g);
+    debug.assert(sd.scc_count() == 5, "five SCCs");
+    debug.assert(sd.level_count() == 4, "four levels 0..=3");
+
+    let s0 = sd.scc_of.as_slice()[0] as usize;
+    let s1 = sd.scc_of.as_slice()[1] as usize;
+    let s2 = sd.scc_of.as_slice()[2] as usize;
+    let s3 = sd.scc_of.as_slice()[3] as usize;
+    let s4 = sd.scc_of.as_slice()[4] as usize;
+    let s5 = sd.scc_of.as_slice()[5] as usize;
+    debug.assert(s3 == s5, "3 and 5 share one SCC");
+
+    debug.assert(sd.scc_level.as_slice()[s4] == 0, "sink self-loop SCC is at level 0");
+    debug.assert(sd.scc_level.as_slice()[s2] == 1 && sd.scc_level.as_slice()[s3] == 1, "level 1 SCCs");
+    debug.assert(sd.scc_level.as_slice()[s1] == 2, "level 2 SCC");
+    debug.assert(sd.scc_level.as_slice()[s0] == 3, "longest-path level 3 on asymmetric diamond");
+
+    debug.assert(sd.is_cycle.as_slice()[s4], "self-loop singleton has is_cycle == true");
+    debug.assert(!sd.is_cycle.as_slice()[s2] && !sd.is_cycle.as_slice()[s1] && !sd.is_cycle.as_slice()[s0], "non-self-loop singletons have is_cycle == false");
+    debug.assert(sd.is_cycle.as_slice()[s3], "2-node SCC has is_cycle == true");
+    debug.assert(!sd.scc_drop.as_slice()[s3], "built-in fn cycle without glue is NOT scc_drop");
+
+    // Verify topological property on condensed DAG: every edge points to a strictly lower level.
+    for s in 0..sd.scc_count() {
+        let su = sd.succ(s as% u32);
+        for k in 0..su.len() {
+            let t = su[k] as usize;
+            debug.assert(sd.scc_level.as_slice()[s] > sd.scc_level.as_slice()[t], "caller level > callee level");
+        }
+    }
+
+    // Verify `finish_edges` classifies `EK_SPAWN` and `EK_DISPATCH`.
+    let mut raw = cg_ext.RawEdges.new();
+    raw.push(0, 1, cg_ext.EK_DISPATCH, 42, 0, true);
+    let tk_spawn = [terminals.T_KW_SPAWN];
+    let mut ce = cg_ext.empty_for(&g);
+    cg_ext.finish_edges(&g, &raw, &tk_spawn, &mut ce);
+    let e01 = edge_idx(&g, 0, 1);
+    let e24 = edge_idx(&g, 2, 4);
+    debug.assert(ce.e_kind.as_slice()[e01] == cg_ext.EK_DISPATCH && ce.e_dispatch.as_slice()[e01] == 42, "dispatch edge kind and decl");
+    debug.assert(ce.e_kind.as_slice()[e24] == cg_ext.EK_SPAWN, "spawn closure edge kind");
+}

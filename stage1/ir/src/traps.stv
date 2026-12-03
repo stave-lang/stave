@@ -1,0 +1,250 @@
+// Trapping instructions of a function body: the first instruction that may trap at run time,
+// whether the body has a `panic.out_of_memory`, and the body-local indices of kept `requires`
+// failure calls.
+import generated.ir_text_terminals as irt;
+import known;
+import model;
+import types;
+import vtypes;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub const PK_BOUNDS: u8 = 0;
+pub const PK_OVERFLOW: u8 = 1;
+pub const PK_DIV_BY_ZERO: u8 = 2;
+pub const PK_ASSERT: u8 = 3;
+pub const PK_OUT_OF_MEMORY: u8 = 4;
+pub const PK_STACK_OVERFLOW: u8 = 5;
+pub const PK_UNWRAP: u8 = 6;
+pub const PK_UNSUPPORTED_CPU: u8 = 7;
+pub const PK_DEADLOCK: u8 = 8;
+pub const PK_CONTRACT: u8 = 9;
+
+// The trap summary of a function body. `Panic(StackOverflow)` is excluded: stack checks come
+// from call cycles, not from instructions inside the body. `Panic(OutOfMemory)` sets both
+// `has_trap` (when no earlier instruction trapped) and `has_oom`.
+pub struct Traps {
+    pub has_trap: bool,
+    pub trap_site: u32,
+    pub trap_kind: u8,
+    pub has_oom: bool,
+    pub oom_site: u32,
+}
+
+impl Copy for Traps {}
+
+pub fn empty() -> Traps {
+    return Traps.{
+        has_trap: false,
+        trap_site: NONE,
+        trap_kind: 0,
+        has_oom: false,
+        oom_site: NONE,
+    };
+}
+
+// The known-item indices `(requires_failed, ensures_failed)`.
+pub fn contract_known() -> (u32, u32) {
+    let kt = known.Table.new();
+    let kr = kt.find(mem.str_bytes("runtime.panic.requires_failed"));
+    let ke = kt.find(mem.str_bytes("runtime.panic.ensures_failed"));
+    return (kr, ke);
+}
+
+fn is_known_call(m: &model.Module, i: usize, want: u32) -> bool {
+    if want == NONE || m.ins_opnd_n.as_slice()[i] == 0 { return false; }
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    if m.opnd_kind.as_slice()[ol] != model.O_FUNC { return false; }
+    let g = m.opnd_id.as_slice()[ol] as usize;
+    if g >= m.fns() || (m.fn_flags.as_slice()[g] & model.F_KNOWN) == 0 { return false; }
+    return m.fn_known.as_slice()[g] == want;
+}
+
+fn int_const(m: &model.Module, clo: usize, o: usize) -> (bool, u64, u64) {
+    if m.opnd_kind.as_slice()[o] != model.O_CONST { return (false, 0, 0); }
+    let c = clo + m.opnd_id.as_slice()[o] as usize;
+    if c >= m.const_kind.len() || m.const_kind.as_slice()[c] != model.C_INT { return (false, 0, 0); }
+    let w = m.const_bits.as_slice()[c] as usize;
+    return (true, m.wide.hi.as_slice()[w], m.wide.lo.as_slice()[w]);
+}
+
+// Resolves `fn_val_lo` for the function owning global instruction `i`, falling back to `hint`
+// when `i` is outside every function body's block segments.
+fn owner_vlo(m: &model.Module, hint: usize, i: usize) -> usize {
+    for f in 0..m.fns() {
+        if (m.fn_flags.as_slice()[f] & model.F_BODY) == 0 { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        for b in blo..blo + nb {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            let n = m.blk_ins_n.as_slice()[b] as usize;
+            if i >= il && i < il + n { return m.fn_val_lo.as_slice()[f] as usize; }
+        }
+    }
+    return hint;
+}
+
+fn trap_at(m: &model.Module, vlo: usize, has_vlo: bool, hint: usize, clo: usize, i: usize, kr: u32, ke: u32) -> (bool, u8) {
+    if i >= m.ins_op.len() { return (false, 0); }
+    let op = m.ins_op.as_slice()[i];
+    if op == irt.IR_T_PANIC_DOT_STACK_OVERFLOW { return (false, 0); }
+    if op == irt.IR_T_PANIC_DOT_BOUNDS { return (true, PK_BOUNDS); }
+    if op == irt.IR_T_PANIC_DOT_OVERFLOW { return (true, PK_OVERFLOW); }
+    if op == irt.IR_T_PANIC_DOT_DIV_BY_ZERO { return (true, PK_DIV_BY_ZERO); }
+    if op == irt.IR_T_PANIC_DOT_ASSERT { return (true, PK_ASSERT); }
+    if op == irt.IR_T_PANIC_DOT_OUT_OF_MEMORY { return (true, PK_OUT_OF_MEMORY); }
+    if op == irt.IR_T_PANIC_DOT_UNWRAP { return (true, PK_UNWRAP); }
+    if op == irt.IR_T_PANIC_DOT_UNSUPPORTED_CPU { return (true, PK_UNSUPPORTED_CPU); }
+    if op == irt.IR_T_PANIC_DOT_DEADLOCK { return (true, PK_DEADLOCK); }
+    if op == irt.IR_T_PANIC_DOT_CONTRACT { return (true, PK_CONTRACT); }
+    if op == irt.IR_T_CHECK_DOT_BOUNDS { return (true, PK_BOUNDS); }
+    let ty = m.ins_ty.as_slice()[i];
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    let on = m.ins_opnd_n.as_slice()[i] as usize;
+    if op == irt.IR_T_KW_ADD || op == irt.IR_T_KW_SUB || op == irt.IR_T_KW_MUL || op == irt.IR_T_KW_NEG {
+        if ty != NONE && vtypes.in_range(m, ty) && m.types.tag_of(ty) == types.TK_INT {
+            return (true, PK_OVERFLOW);
+        }
+        return (false, 0);
+    }
+    if op == irt.IR_T_KW_DIV || op == irt.IR_T_KW_REM {
+        if ty == NONE || !vtypes.in_range(m, ty) || m.types.tag_of(ty) != types.TK_INT { return (false, 0); }
+        let signed = m.types.a_of(ty) == 1;
+        if on >= 2 {
+            let (is_c, hi, lo) = int_const(m, clo, ol + 1);
+            let zero = hi == 0 && lo == 0;
+            let neg1 = hi == 0xffff_ffff_ffff_ffff && lo == 0xffff_ffff_ffff_ffff;
+            if is_c && !zero && (!signed || !neg1) { return (false, 0); }
+        }
+        return (true, PK_DIV_BY_ZERO);
+    }
+    if op == irt.IR_T_KW_SHL || op == irt.IR_T_KW_SHR {
+        if ty == NONE || !vtypes.in_range(m, ty) || m.types.tag_of(ty) != types.TK_INT { return (false, 0); }
+        let bits = vtypes.classify(m, ty).bits as u64;
+        if on >= 2 {
+            let (is_c, hi, lo) = int_const(m, clo, ol + 1);
+            if is_c && hi == 0 && lo < bits { return (false, 0); }
+        }
+        return (true, PK_OVERFLOW);
+    }
+    if op == irt.IR_T_KW_GET || op == irt.IR_T_KW_SET {
+        if on < 2 || m.opnd_kind.as_slice()[ol] != model.O_VALUE { return (true, PK_BOUNDS); }
+        let vbase = if has_vlo then vlo else owner_vlo(m, hint, i);
+        let vi = vbase + m.opnd_id.as_slice()[ol] as usize;
+        if vi >= m.val_ty.len() { return (true, PK_BOUNDS); }
+        let at = m.val_ty.as_slice()[vi];
+        if !vtypes.in_range(m, at) { return (true, PK_BOUNDS); }
+        let tag = m.types.tag_of(at);
+        if tag == types.TK_TUPLE || tag == types.TK_ADT { return (false, 0); }
+        if tag == types.TK_ARRAY {
+            let (is_c, hi, lo) = int_const(m, clo, ol + 1);
+            if is_c && hi == 0 && lo < vtypes.array_len(m, at) { return (false, 0); }
+        }
+        return (true, PK_BOUNDS);
+    }
+    if op == irt.IR_T_VEC_DOT_SHL || op == irt.IR_T_VEC_DOT_SHR { return (true, PK_OVERFLOW); }
+    if op == irt.IR_T_VEC_DOT_DIV_LANES || op == irt.IR_T_VEC_DOT_DIV_CONST { return (true, PK_DIV_BY_ZERO); }
+    if op == irt.IR_T_VEC_DOT_LOAD_ALIGNED || op == irt.IR_T_VEC_DOT_STORE_ALIGNED || op == irt.IR_T_VEC_DOT_STORE_STREAM || op == irt.IR_T_VEC_DOT_LOAD_MASKED || op == irt.IR_T_VEC_DOT_STORE_MASKED || op == irt.IR_T_VEC_DOT_GATHER || op == irt.IR_T_VEC_DOT_SCATTER {
+        return (true, PK_BOUNDS);
+    }
+    if op == irt.IR_T_KW_CALL {
+        if is_known_call(m, i, kr) || is_known_call(m, i, ke) { return (true, PK_CONTRACT); }
+    }
+    return (false, 0);
+}
+
+// Whether global instruction row `i` may trap at run time, and the panic kind it raises.
+pub fn trap_of(m: &model.Module, blo: usize, clo: usize, i: usize, kr: u32, ke: u32) -> (bool, u8) {
+    return trap_at(m, 0, false, blo, clo, i, kr, ke);
+}
+
+// The body-local instruction indices of kept `requires` checks in function `f` (sorted ascending).
+pub fn requires_checks(m: &model.Module, f: usize, kr: u32) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    if kr == NONE || f >= m.fns() || (m.fn_flags.as_slice()[f] & model.F_BODY) == 0 { return out; }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    let mut idx: u32 = 0;
+    for b in blo..blo + nb {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let n = m.blk_ins_n.as_slice()[b] as usize;
+        for g in il..il + n {
+            if m.ins_op.as_slice()[g] == irt.IR_T_KW_CALL && is_known_call(m, g, kr) {
+                out.push(idx);
+            }
+            idx = idx + 1;
+        }
+    }
+    return out;
+}
+
+// The site of the first body-local instruction in `insts` that may trap, or `(false, NONE)`.
+pub fn first_trap(m: &model.Module, f: usize, insts: &[u32], kr: u32, ke: u32) -> (bool, u32) {
+    if insts.len() == 0 || f >= m.fns() || (m.fn_flags.as_slice()[f] & model.F_BODY) == 0 {
+        return (false, NONE);
+    }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    let vlo = m.fn_val_lo.as_slice()[f] as usize;
+    let clo = m.fn_const_lo.as_slice()[f] as usize;
+    let mut gmap = vec.Vec::<usize>.new();
+    for b in blo..blo + nb {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let n = m.blk_ins_n.as_slice()[b] as usize;
+        for g in il..il + n {
+            gmap.push(g);
+        }
+    }
+    for k in 0..insts.len() {
+        let loc = insts[k] as usize;
+        if loc >= gmap.len() { continue; }
+        let g = gmap.as_slice()[loc];
+        let (traps, _) = trap_at(m, vlo, true, blo, clo, g, kr, ke);
+        if traps { return (true, m.ins_site.as_slice()[g]); }
+    }
+    return (false, NONE);
+}
+
+// Scans function `f` for traps, skipping body-local instruction indices in `quiet` (sorted).
+pub fn scan_without(m: &model.Module, f: usize, quiet: &[u32], kr: u32, ke: u32) -> Traps {
+    let mut out = empty();
+    if f >= m.fns() || (m.fn_flags.as_slice()[f] & model.F_BODY) == 0 { return out; }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    let vlo = m.fn_val_lo.as_slice()[f] as usize;
+    let clo = m.fn_const_lo.as_slice()[f] as usize;
+    let mut idx: u32 = 0;
+    for b in blo..blo + nb {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let n = m.blk_ins_n.as_slice()[b] as usize;
+        for g in il..il + n {
+            if !search.contains(quiet, idx) {
+                let (traps, kind) = trap_at(m, vlo, true, blo, clo, g, kr, ke);
+                if traps {
+                    let site = m.ins_site.as_slice()[g];
+                    if !out.has_trap {
+                        out.has_trap = true;
+                        out.trap_site = site;
+                        out.trap_kind = kind;
+                    }
+                    if !out.has_oom && m.ins_op.as_slice()[g] == irt.IR_T_PANIC_DOT_OUT_OF_MEMORY {
+                        out.has_oom = true;
+                        out.oom_site = site;
+                    }
+                    if out.has_oom { return out; }
+                }
+            }
+            idx = idx + 1;
+        }
+    }
+    return out;
+}
+
+pub fn scan(m: &model.Module, f: usize, kr: u32, ke: u32) -> Traps {
+    let none = vec.Vec::<u32>.new();
+    return scan_without(m, f, none.as_slice(), kr, ke);
+}

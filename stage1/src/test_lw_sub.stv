@@ -1,0 +1,207 @@
+// Unit tests for selective callgraph-node lowering (`lw_sub`).
+import bkinds;
+import callgraph;
+import captures;
+import dump;
+import kinds;
+import lw;
+import lw_known;
+import lw_sub;
+import mb;
+import mir;
+import sigs;
+import stmts;
+import tc_rows;
+import tc_traits;
+import test_cg_scc;
+import test_kit;
+import typeck;
+import ir.model;
+import ir.traps;
+import prims.ragged;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = lw_sub.NONE;
+
+struct SubHarness {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+    st: stmts.Stmts,
+    cp: captures.Captures,
+    mr: mir.Mir,
+    kn: lw_known.Known,
+    cg: callgraph.Graph,
+    lo: lw.Lower,
+    base: u64,
+}
+
+fn harness(src: &str) -> SubHarness {
+    let o = test_kit.single(src);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cg = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let ntypes = sg.cx.tab.len();
+    let lo = lw.new(tq, bk, &o.ds, ntypes);
+    return SubHarness.{ o: o, sg: sg, tc: tc, st: st, cp: cp, mr: mr, kn: kn, cg: cg, lo: lo, base: base };
+}
+
+fn find_fn_by_name(h: &SubHarness, name: &str) -> u32 {
+    let sym = h.o.sym(name);
+    for u in 0..h.cg.nodes() {
+        if h.cg.kind.as_slice()[u] != callgraph.NK_FN { continue; }
+        let d = h.cg.decl.as_slice()[u] as usize;
+        if h.o.ds.name.as_slice()[d] == sym { return u as% u32; }
+    }
+    return NONE;
+}
+
+test fn selective_lowering_lowers_only_requested_subgraph_and_maps_closures_and_sites() {
+    let lines = [
+        "fn helper(x: u32) -> u32 {",
+        "    return x + 1;",
+        "}",
+        "fn wanted(x: u32) -> u32 {",
+        "    let live = fn(y: u32) -> u32 { return helper(y); };",
+        "    return live(x);",
+        "    let dead = fn(z: u32) -> u32 { return z; };",
+        "    let _ = dead;",
+        "}",
+        "fn untouched(x: u32) -> u32 {",
+        "    return x * 3;",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let mut h = harness(src.as_str());
+    let w = find_fn_by_name(&h, "wanted");
+    let he = find_fn_by_name(&h, "helper");
+    let un = find_fn_by_name(&h, "untouched");
+    debug.assert(w != NONE && he != NONE && un != NONE, "all fn nodes present in callgraph");
+
+    let mut req = vec.Vec::<u32>.new();
+    req.push(w);
+    let mut closures = vec.Vec::<u32>.new();
+    for u in 0..h.cg.nodes() {
+        if h.cg.kind.as_slice()[u] == callgraph.NK_CLOSURE && h.cg.up.as_slice()[u] == w {
+            req.push(u as% u32);
+            closures.push(u as% u32);
+        }
+    }
+    debug.assert(closures.len() == 2, "live and dead closures in wanted");
+
+    h.lo.adopt(&mut h.sg.cx.tab);
+    let mut m = model.Module.new();
+    let res = lw_sub.lower_nodes(&mut h.lo, &mut m, &h.cg, req.as_slice(), &h.sg, &h.o.ds, &h.o.fl, &h.o.md, &h.o.nm, &h.o.set, &h.o.toks, &h.o.cut, &h.o.tree, &h.tc, &h.st, &h.cp, &h.mr, &h.kn, true, 0, h.base);
+    h.lo.adopt(&mut h.sg.cx.tab);
+
+    debug.assert(res.status == lw_sub.SUB_OK, "selective lowering succeeded");
+    debug.assert(m.fns() >= 3 && res.fn_nodes.rows() == m.fns(), "fn_nodes has one row per lowered fn");
+
+    let mut mapped_w = false;
+    let mut mapped_he = false;
+    let mut mapped_live = false;
+    let mut mapped_un = false;
+    let mut non_empty: usize = 0;
+    for f in 0..res.fn_nodes.rows() {
+        debug.assert(!m.fn_path.row(f).eq(mem.str_bytes("main.untouched")), "untouched fn omitted from module");
+        let ns = res.fn_nodes.row(f);
+        if ns.len() == 0 { continue; }
+        non_empty = non_empty + 1;
+        debug.assert(ns.len() == 1, "each user fn maps to its callgraph node");
+        if ns[0] == w { mapped_w = true; }
+        if ns[0] == he { mapped_he = true; }
+        if ns[0] == closures.as_slice()[0] { mapped_live = true; }
+        if ns[0] == un { mapped_un = true; }
+    }
+    debug.assert(non_empty == 3 && mapped_w && mapped_he && mapped_live && !mapped_un, "exact subgraph node mapping");
+    debug.assert(res.unreached.len() == 1 && res.unreached.as_slice()[0] == closures.as_slice()[1], "dead-arm closure reported in unreached");
+
+    // Verify IR trap scan composes directly on the selectively lowered module, and site offsets resolve.
+    let (kr, ke) = traps.contract_known();
+    let mut saw_overflow = false;
+    for f in 0..m.fns() {
+        let t = traps.scan(&m, f, kr, ke);
+        if t.has_trap && t.trap_kind == traps.PK_OVERFLOW {
+            saw_overflow = true;
+            let s = t.trap_site as usize;
+            debug.assert(s < res.site_fid.len() && res.site_fid.as_slice()[s] != NONE && res.site_off.as_slice()[s] > 0, "trap site resolves to file and byte offset");
+        }
+    }
+    debug.assert(saw_overflow, "helper checked add trap scanned in lowered subgraph");
+}
+
+test fn selective_lowering_isolates_single_generic_instance_and_reports_unsupported() {
+    let lines = [
+        "fn id_plus<T: Copy>(x: T) -> T {",
+        "    return x;",
+        "}",
+        "pub fn use_both() -> u64 {",
+        "    let a = id_plus::<u32>(3u32);",
+        "    let b = id_plus::<u64>(4u64);",
+        "    return (a as u64) +% b;",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let mut h = harness(src.as_str());
+    let id_sym = h.o.sym("id_plus");
+    let mut inst_nodes = vec.Vec::<u32>.new();
+    for u in 0..h.cg.nodes() {
+        if h.cg.kind.as_slice()[u] != callgraph.NK_FN { continue; }
+        let d = h.cg.decl.as_slice()[u] as usize;
+        if h.o.ds.name.as_slice()[d] == id_sym && h.cg.args(u as% u32).len() > 0 {
+            inst_nodes.push(u as% u32);
+        }
+    }
+    debug.assert(inst_nodes.len() == 2, "two generic instances in callgraph");
+
+    let one = [inst_nodes.as_slice()[0]];
+    h.lo.adopt(&mut h.sg.cx.tab);
+    let mut m = model.Module.new();
+    let res = lw_sub.lower_nodes(&mut h.lo, &mut m, &h.cg, &one, &h.sg, &h.o.ds, &h.o.fl, &h.o.md, &h.o.nm, &h.o.set, &h.o.toks, &h.o.cut, &h.o.tree, &h.tc, &h.st, &h.cp, &h.mr, &h.kn, true, 0, h.base);
+    h.lo.adopt(&mut h.sg.cx.tab);
+
+    debug.assert(res.status == lw_sub.SUB_OK && m.fns() == 1, "only the requested generic instance lowered");
+    debug.assert(res.fn_nodes.row(0).len() == 1 && res.fn_nodes.row(0)[0] == inst_nodes.as_slice()[0], "fn_nodes points to the requested generic instance");
+
+    // Verify `permute_fn_nodes` remaps reordered fns and pads extra unchecked clone slots.
+    let mut orig = ragged.Ragged::<u32>.new();
+    let r0 = [10u32];
+    let r1 = [20u32, 21u32];
+    orig.push_row(&r0);
+    orig.push_row(&r1);
+    let perm_map = [1u32, 0u32];
+    let remapped = lw_sub.permute_fn_nodes(&orig, &perm_map, 3);
+    debug.assert(remapped.rows() == 3 && remapped.row(0)[0] == 20 && remapped.row(1)[0] == 10 && remapped.row(2).len() == 0, "permute_fn_nodes reorders and pads");
+
+    // Verify partial/refused job surfaces `SUB_UNSUPPORTED` instead of `SUB_OK`.
+    let bad_lines = [
+        "fn has_req(x: u32) -> u32 requires(x > 0) {",
+        "    return x;",
+        "}",
+    ];
+    let bad_src = test_cg_scc.join_lines(&bad_lines);
+    let mut hb = harness(bad_src.as_str());
+    if hb.st.known.len() > 0 {
+        hb.st.known.as_mut_slice()[0] = false;
+    }
+    let bn = find_fn_by_name(&hb, "has_req");
+    let req_bad = [bn];
+    hb.lo.adopt(&mut hb.sg.cx.tab);
+    let mut mbad = model.Module.new();
+    let rbad = lw_sub.lower_nodes(&mut hb.lo, &mut mbad, &hb.cg, &req_bad, &hb.sg, &hb.o.ds, &hb.o.fl, &hb.o.md, &hb.o.nm, &hb.o.set, &hb.o.toks, &hb.o.cut, &hb.o.tree, &hb.tc, &hb.st, &hb.cp, &hb.mr, &hb.kn, true, 0, hb.base);
+    hb.lo.adopt(&mut hb.sg.cx.tab);
+    debug.assert(rbad.status == lw_sub.SUB_UNSUPPORTED && rbad.why == lw.U_CONTRACT, "refused job surfaces SUB_UNSUPPORTED");
+}

@@ -1,0 +1,367 @@
+// Unit tests for IR trap scanning (`traps`).
+import load;
+import model;
+import read;
+import traps;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn parse_ir(lines: &[&str], label: &str) -> read.Loaded {
+    let mut v = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        v.extend_from_slice(mem.str_bytes(lines[i]));
+        v.push(10);
+    }
+    let ld = load.load(v.as_slice());
+    debug.assert(ld.ok(), label);
+    return ld;
+}
+
+test fn stack_overflow_is_quiet_and_out_of_memory_sets_both_trap_and_oom() {
+    let (kr, ke) = traps.contract_known();
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "site 0 \"src/a.stv\" 1 1 a.so",
+        "site 1 \"src/a.stv\" 2 1 a.oom",
+        "site 2 \"src/a.stv\" 3 1 a.both",
+        "site 3 \"src/a.stv\" 4 1 a.both",
+        "fn @0 a.so() {",
+        "b0():",
+        "  panic.stack_overflow () !0",
+        "  ret",
+        "}",
+        "fn @1 a.oom() {",
+        "b0():",
+        "  panic.stack_overflow () !0",
+        "  panic.out_of_memory () !1",
+        "  panic.assert () !2",
+        "  ret",
+        "}",
+        "fn @2 a.both() {",
+        "b0():",
+        "  panic.bounds () !2",
+        "  panic.out_of_memory () !3",
+        "  ret",
+        "}",
+    ];
+    let ld = parse_ir(&lines, "panic kinds");
+    let m = &ld.m;
+    let s0 = traps.scan(m, 0, kr, ke);
+    debug.assert(!s0.has_trap && !s0.has_oom, "stack_overflow alone does not trap");
+
+    let s1 = traps.scan(m, 1, kr, ke);
+    debug.assert(s1.has_trap && s1.trap_site == 1 && s1.trap_kind == traps.PK_OUT_OF_MEMORY, "oom is a trap");
+    debug.assert(s1.has_oom && s1.oom_site == 1, "oom records oom_site");
+
+    let s2 = traps.scan(m, 2, kr, ke);
+    debug.assert(s2.has_trap && s2.trap_site == 2 && s2.trap_kind == traps.PK_BOUNDS, "earlier trap wins trap_site");
+    debug.assert(s2.has_oom && s2.oom_site == 3, "later oom still records oom_site");
+}
+
+test fn checked_int_arithmetic_and_wrapping_or_float_ops() {
+    let (kr, ke) = traps.contract_known();
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int s 32",
+        "type t1 int u 64",
+        "type t2 float 64",
+        "type t3 tuple t1 t1",
+        "site 0 \"src/a.stv\" 1 1 a.safe",
+        "site 1 \"src/a.stv\" 2 1 a.add",
+        "site 2 \"src/a.stv\" 3 1 a.neg",
+        "fn @0 a.safe(t0, t1, t2) -> t2 {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  %3 = add.wrap t0 %0 1 !0",
+        "  %4 = sub.sat t0 %3 1 !0",
+        "  %5 = mul.wrap t1 %1 3 !0",
+        "  %6 = mul.wide t3 %1 5 !0",
+        "  %7 = add t2 %2 %2 !0",
+        "  %8 = sub t2 %7 %2 !0",
+        "  %9 = mul t2 %8 %2 !0",
+        "  %10 = div t2 %9 %2 !0",
+        "  %11 = rem t2 %10 %2 !0",
+        "  %12 = neg t2 %11 !0",
+        "  ret %12",
+        "}",
+        "fn @1 a.add(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 1 !1",
+        "  ret %1",
+        "}",
+        "fn @2 a.neg(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = neg t0 %0 !2",
+        "  ret %1",
+        "}",
+    ];
+    let ld = parse_ir(&lines, "arith ops");
+    let m = &ld.m;
+    debug.assert(!traps.scan(m, 0, kr, ke).has_trap, "wrap, sat, wide, and float ops never trap");
+    let t1 = traps.scan(m, 1, kr, ke);
+    debug.assert(t1.has_trap && t1.trap_site == 1 && t1.trap_kind == traps.PK_OVERFLOW, "int add traps");
+    let t2 = traps.scan(m, 2, kr, ke);
+    debug.assert(t2.has_trap && t2.trap_site == 2 && t2.trap_kind == traps.PK_OVERFLOW, "int neg traps");
+}
+
+test fn div_rem_and_shift_constant_rules() {
+    let (kr, ke) = traps.contract_known();
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int s 32",
+        "type t1 int u 64",
+        "type t2 int u size",
+        "site 0 \"src/a.stv\" 1 1 a.ok",
+        "site 1 \"src/a.stv\" 2 1 a.sdiv_neg1",
+        "site 2 \"src/a.stv\" 3 1 a.udiv_zero",
+        "site 3 \"src/a.stv\" 4 1 a.dyn_div",
+        "site 4 \"src/a.stv\" 5 1 a.bad_shl",
+        "site 5 \"src/a.stv\" 6 1 a.bad_usize_shr",
+        "fn @0 a.ok(t0, t1, t2) -> t2 {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  %3 = div t0 %0 2 !0",
+        "  %4 = div t0 %3 -2 !0",
+        "  %5 = rem t0 %4 7 !0",
+        "  %6 = div t1 %1 18446744073709551615 !0",
+        "  %7 = shl t0 %5 31 !0",
+        "  %8 = shr t2 %2 63 !0",
+        "  %9 = shl.wrap t0 %7 %0 !0",
+        "  ret %8",
+        "}",
+        "fn @1 a.sdiv_neg1(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = div t0 %0 -1 !1",
+        "  ret %1",
+        "}",
+        "fn @2 a.udiv_zero(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = rem t1 %0 0 !2",
+        "  ret %1",
+        "}",
+        "fn @3 a.dyn_div(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = div t1 %0 %1 !3",
+        "  ret %2",
+        "}",
+        "fn @4 a.bad_shl(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = shl t0 %0 32 !4",
+        "  ret %1",
+        "}",
+        "fn @5 a.bad_usize_shr(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = shr t2 %0 64 !5",
+        "  ret %1",
+        "}",
+    ];
+    let ld = parse_ir(&lines, "div rem shift");
+    let m = &ld.m;
+    debug.assert(!traps.scan(m, 0, kr, ke).has_trap, "safe const divisors and shifts do not trap");
+
+    let d1 = traps.scan(m, 1, kr, ke);
+    debug.assert(d1.has_trap && d1.trap_site == 1 && d1.trap_kind == traps.PK_DIV_BY_ZERO, "signed div by -1 traps");
+
+    let d2 = traps.scan(m, 2, kr, ke);
+    debug.assert(d2.has_trap && d2.trap_site == 2 && d2.trap_kind == traps.PK_DIV_BY_ZERO, "rem by 0 traps");
+
+    let d3 = traps.scan(m, 3, kr, ke);
+    debug.assert(d3.has_trap && d3.trap_site == 3 && d3.trap_kind == traps.PK_DIV_BY_ZERO, "dynamic div traps");
+
+    let s4 = traps.scan(m, 4, kr, ke);
+    debug.assert(s4.has_trap && s4.trap_site == 4 && s4.trap_kind == traps.PK_OVERFLOW, "shl by width traps");
+
+    let s5 = traps.scan(m, 5, kr, ke);
+    debug.assert(s5.has_trap && s5.trap_site == 5 && s5.trap_kind == traps.PK_OVERFLOW, "usize shr by 64 traps");
+}
+
+test fn aggregate_get_set_and_bounds_check_rules() {
+    let (kr, ke) = traps.contract_known();
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release opt",
+        "decl d0 struct a.Pair",
+        "type t0 int u size",
+        "type t1 int s 32",
+        "type t2 array t1 4",
+        "type t3 tuple t1 t0",
+        "type t4 adt d0",
+        "shape t4 struct t1 t1",
+        "site 0 \"src/a.stv\" 1 1 a.ok",
+        "site 1 \"src/a.stv\" 2 1 a.dyn_get",
+        "site 2 \"src/a.stv\" 3 1 a.oob_set",
+        "site 3 \"src/a.stv\" 4 1 a.chk",
+        "fn @0 a.ok(t2, t3, t4) -> t1 {",
+        "b0(%0: t2, %1: t3, %2: t4):",
+        "  %3 = get t1 %0 3 !0",
+        "  %4 = set t2 %0 0 %3 !0",
+        "  %5 = get t1 %1 0 !0",
+        "  %6 = get t1 %2 1 !0",
+        "  ret %6",
+        "}",
+        "fn @1 a.dyn_get(t2, t0) -> t1 {",
+        "b0(%0: t2, %1: t0):",
+        "  %2 = get t1 %0 %1 !1",
+        "  ret %2",
+        "}",
+        "fn @2 a.oob_set(t2, t1) -> t2 {",
+        "b0(%0: t2, %1: t1):",
+        "  %2 = set t2 %0 4 %1 !2",
+        "  ret %2",
+        "}",
+        "fn @3 a.chk(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  check.bounds () %0 %1 !3",
+        "  ret",
+        "}",
+    ];
+    let ld = parse_ir(&lines, "get set bounds");
+    let m = &ld.m;
+    debug.assert(!traps.scan(m, 0, kr, ke).has_trap, "in-bounds array, tuple, and struct accesses are quiet");
+
+    let g1 = traps.scan(m, 1, kr, ke);
+    debug.assert(g1.has_trap && g1.trap_site == 1 && g1.trap_kind == traps.PK_BOUNDS, "dynamic array get traps");
+
+    let blo1 = m.fn_blk_lo.as_slice()[1] as usize;
+    let vlo1 = m.fn_val_lo.as_slice()[1] as usize;
+    let clo1 = m.fn_const_lo.as_slice()[1] as usize;
+    let ins1 = m.blk_ins_lo.as_slice()[blo1] as usize;
+    let (tb, kb) = traps.trap_of(m, blo1, clo1, ins1, kr, ke);
+    let (tv, kv) = traps.trap_of(m, vlo1, clo1, ins1, kr, ke);
+    debug.assert(tb && kb == traps.PK_BOUNDS && tv && kv == traps.PK_BOUNDS, "trap_of works with blo or vlo");
+
+    let blo0 = m.fn_blk_lo.as_slice()[0] as usize;
+    let clo0 = m.fn_const_lo.as_slice()[0] as usize;
+    let ins0 = m.blk_ins_lo.as_slice()[blo0] as usize;
+    let (t0, _) = traps.trap_of(m, blo0, clo0, ins0, kr, ke);
+    debug.assert(!t0, "trap_of sees non-trapping const array get on multi-fn module");
+
+    let g2 = traps.scan(m, 2, kr, ke);
+    debug.assert(g2.has_trap && g2.trap_site == 2 && g2.trap_kind == traps.PK_BOUNDS, "const oob array set traps");
+
+    let g3 = traps.scan(m, 3, kr, ke);
+    debug.assert(g3.has_trap && g3.trap_site == 3 && g3.trap_kind == traps.PK_BOUNDS, "check.bounds traps");
+}
+
+test fn simd_trap_and_nontrap_ops() {
+    let (kr, ke) = traps.contract_known();
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int s 32",
+        "type t1 int u 32",
+        "type t2 int u size",
+        "type t3 vec t0 4",
+        "type t4 vec t1 4",
+        "type t5 mask 32 4",
+        "type t6 slice t0",
+        "type t7 slice t0 align 16",
+        "type t8 ref t6",
+        "type t9 ref t7",
+        "type t10 ref mut t7",
+        "site 0 \"src/a.stv\" 1 1 a.vok",
+        "site 1 \"src/a.stv\" 2 1 a.vshl",
+        "site 2 \"src/a.stv\" 3 1 a.vdiv",
+        "site 3 \"src/a.stv\" 4 1 a.valign",
+        "site 4 \"src/a.stv\" 5 1 a.vmask",
+        "site 5 \"src/a.stv\" 6 1 a.vgat",
+        "site 6 \"src/a.stv\" 7 1 a.vstream",
+        "fn @0 a.vok(t3, t8, t2) -> t3 {",
+        "b0(%0: t3, %1: t8, %2: t2):",
+        "  %3 = vec.add.wrap t3 %0 %0 !0",
+        "  %4 = vec.shl.wrap t3 %3 2 !0",
+        "  %5 = vec.load t3 %1 %2 !0",
+        "  ret %5",
+        "}",
+        "fn @1 a.vshl(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = vec.shl t3 %0 1 !1",
+        "  ret %1",
+        "}",
+        "fn @2 a.vdiv(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = vec.div_const t3 %0 3 !2",
+        "  ret %1",
+        "}",
+        "fn @3 a.valign(t9, t2) -> t3 {",
+        "b0(%0: t9, %1: t2):",
+        "  %2 = vec.load_aligned t3 %0 %1 !3",
+        "  ret %2",
+        "}",
+        "fn @4 a.vmask(t8, t2, t5) -> t3 {",
+        "b0(%0: t8, %1: t2, %2: t5):",
+        "  %3 = vec.load_masked t3 %0 %1 %2 !4",
+        "  ret %3",
+        "}",
+        "fn @5 a.vgat(t8, t4) -> t3 {",
+        "b0(%0: t8, %1: t4):",
+        "  %2 = vec.gather t3 %0 %1 !5",
+        "  ret %2",
+        "}",
+        "fn @6 a.vstream(t10, t2, t3) {",
+        "b0(%0: t10, %1: t2, %2: t3):",
+        "  vec.store_stream () %0 %1 %2 !6",
+        "  ret",
+        "}",
+    ];
+    let ld = parse_ir(&lines, "simd ops");
+    let m = &ld.m;
+    debug.assert(!traps.scan(m, 0, kr, ke).has_trap, "vec.load and vec.shl.wrap are quiet");
+    debug.assert(traps.scan(m, 1, kr, ke).trap_kind == traps.PK_OVERFLOW, "vec.shl traps overflow");
+    debug.assert(traps.scan(m, 2, kr, ke).trap_kind == traps.PK_DIV_BY_ZERO, "vec.div_const traps div_by_zero");
+    debug.assert(traps.scan(m, 3, kr, ke).trap_kind == traps.PK_BOUNDS, "vec.load_aligned traps bounds");
+    debug.assert(traps.scan(m, 4, kr, ke).trap_kind == traps.PK_BOUNDS, "vec.load_masked traps bounds");
+    debug.assert(traps.scan(m, 5, kr, ke).trap_kind == traps.PK_BOUNDS, "vec.gather traps bounds");
+    debug.assert(traps.scan(m, 6, kr, ke).trap_kind == traps.PK_BOUNDS, "vec.store_stream traps bounds");
+}
+
+test fn contract_calls_quiet_filter_and_first_trap() {
+    let (kr, ke) = traps.contract_known();
+    debug.assert(kr != model.NONE && ke != model.NONE, "known contract hooks found");
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 32",
+        "type t1 bool",
+        "site 0 \"src/a.stv\" 1 1 a.f",
+        "site 1 \"src/a.stv\" 2 1 a.f",
+        "site 2 \"src/a.stv\" 3 1 a.f",
+        "site 3 \"src/a.stv\" 4 1 a.f",
+        "fn @0 runtime.panic.requires_failed(t0) known altstack",
+        "fn @1 runtime.panic.ensures_failed(t0, t0) known altstack",
+        "fn @2 a.helper(t0) -> t0",
+        "fn @3 a.f(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = call t0 @2 %0 !0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  call () @0 10 !1",
+        "  unreachable",
+        "b2():",
+        "  %3 = add t0 %2 1 !2",
+        "  cbr %1 b3() b4()",
+        "b3():",
+        "  call () @1 20 21 !3",
+        "  unreachable",
+        "b4():",
+        "  ret %3",
+        "}",
+    ];
+    let ld = parse_ir(&lines, "contract calls");
+    let m = &ld.m;
+    let reqs = traps.requires_checks(m, 3, kr);
+    debug.assert(reqs.len() == 1 && reqs.as_slice()[0] == 1, "requires_checks finds body-local index 1");
+
+    let all = traps.scan(m, 3, kr, ke);
+    debug.assert(all.has_trap && all.trap_site == 1 && all.trap_kind == traps.PK_CONTRACT, "unquiet requires traps first");
+
+    let after_req = traps.scan_without(m, 3, reqs.as_slice(), kr, ke);
+    debug.assert(after_req.has_trap && after_req.trap_site == 2 && after_req.trap_kind == traps.PK_OVERFLOW, "quieting requires exposes body add");
+
+    let quiet2 = [1u32, 2u32];
+    let only_ens = traps.scan_without(m, 3, &quiet2, kr, ke);
+    debug.assert(only_ens.has_trap && only_ens.trap_site == 3 && only_ens.trap_kind == traps.PK_CONTRACT, "ensures_failed traps as contract");
+
+    let quiet3 = [1u32, 2u32, 3u32];
+    debug.assert(!traps.scan_without(m, 3, &quiet3, kr, ke).has_trap, "ordinary call @2 does not trap");
+
+    let probe = [0u32, 3u32, 1u32];
+    let (found, fsite) = traps.first_trap(m, 3, &probe, kr, ke);
+    debug.assert(found && fsite == 3, "first_trap respects caller slice order");
+}
