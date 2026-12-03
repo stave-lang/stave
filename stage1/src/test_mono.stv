@@ -26,6 +26,7 @@ import ir.types;
 import prims.col;
 import std.debug;
 import std.mem;
+import std.string;
 import std.vec;
 
 const NONE: u32 = lw.NONE;
@@ -345,6 +346,18 @@ test fn features_declared_and_simd_screen() {
         let jv512 = e2.lo.inst_job(d_id2, &[types.GA_TYPE, t_v512, 0u32], NONE);
         let fv512 = e2.lo.features(&x, jv512 as usize);
         debug.assert(e2.lo.going() && fv512 == 0x7ef && (fv512 & 0x10) == 0, "512-bit vector struct inherits V4_OWN closure without bmi2");
+
+        let m128 = e2.lo.tab.key(types.TK_MASK, 32, 4);
+        let m256 = e2.lo.tab.key(types.TK_MASK, 32, 8);
+        let m512 = e2.lo.tab.key(types.TK_MASK, 64, 8);
+        let jm128 = e2.lo.inst_job(d_id2, &[types.GA_TYPE, m128, 0u32], NONE);
+        debug.assert(e2.lo.going() && e2.lo.features(&x, jm128 as usize) == 0, "128-bit mask inherits 0 on baseline");
+        let jm256 = e2.lo.inst_job(d_id2, &[types.GA_TYPE, m256, 0u32], NONE);
+        debug.assert(e2.lo.going() && e2.lo.features(&x, jm256 as usize) == 0x7, "256-bit mask inherits avx2 closure (0x7)");
+        let jgm256 = e2.lo.glue_job(m256, NONE);
+        debug.assert(e2.lo.going() && e2.lo.features(&x, jgm256 as usize) == 0x7, "256-bit mask glue gets avx2 closure (0x7)");
+        let jm512 = e2.lo.inst_job(d_id2, &[types.GA_TYPE, m512, 0u32], NONE);
+        debug.assert(e2.lo.going() && e2.lo.features(&x, jm512 as usize) == 0x7ef, "512-bit mask inherits V4_OWN closure");
 
         let jptr = e2.lo.inst_job(d_ptr, &[types.GA_TYPE, t_w256, 0u32], NONE);
         let fptr = e2.lo.features(&x, jptr as usize);
@@ -795,5 +808,103 @@ test fn features_inheritance_transitive_drop_constcond_and_cycles() {
         let ja = ea.lo.inst_job(d_outer_a, &[types.GA_TYPE, f32x8_a, 0u32], NONE);
         let fa = ea.lo.features(&xa, ja as usize);
         debug.assert(ea.lo.going() && fa == 0, "aarch64 baseline returns 0 for wide vector generic");
+    }
+}
+
+test fn features_postfix_place_declared_barrier_trait_and_deep_chain() {
+    let src = "fn inner<T>(x: T) -> T { return x; }\nstruct Pair<T> { a: T, b: u32 }\nfn paren_places<T>(x: &Pair<T>, dst: &mut Pair<T>) -> u32 {\n    let p = (&(((*x)).a));\n    (((*dst)).b) = 42;\n    let _ = p;\n    return (*dst).b;\n}\nfn take_avx2<T>(x: T) needs(avx2) {}\nfn wrap_decl<T>() -> (fn(T) needs(avx2)) { return take_avx2::<T>; }\ntrait StaticTr {\n    fn static_do<U>(p: *const U) -> u32;\n    fn recv_do<U>(&self, p: *const U) -> u32;\n}\nstruct ImplT<T> { p: *const T }\nimpl<T> StaticTr for ImplT<T> {\n    fn static_do<U>(p: *const U) -> u32 {\n        let _ = inner::<U>(unsafe(\"ok\") *p);\n        return 0;\n    }\n    fn recv_do<U>(&self, p: *const U) -> u32 {\n        let _ = inner::<U>(unsafe(\"ok\") *p);\n        return 0;\n    }\n}\nfn use_static_tr<X: StaticTr, U>(q: *const U) -> u32 {\n    return X.static_do::<U>(q);\n}\nfn use_recv_tr<X: StaticTr, U>(x: &X, q: *const U) -> u32 {\n    return x.recv_do::<U>(q);\n}\nfn main() {}\n";
+    let mut e = single_env(src);
+    let f32_t = e.lo.tab.key(types.TK_FLOAT, 1, 0);
+    let f32x8_t = e.lo.tab.key(types.TK_VECTOR, f32_t, 8);
+    let f32x16_t = e.lo.tab.key(types.TK_VECTOR, f32_t, 16);
+    let t_u32 = e.lo.t_u32();
+    let mut d_impl = NONE;
+    for d in 0..e.o.ds.decls() {
+        if e.o.ds.kind.as_slice()[d] == decls.DK_STRUCT && e.o.nm.tab.text(e.o.ds.name.as_slice()[d] as usize).eq(mem.str_bytes("ImplT")) {
+            d_impl = d as% u32;
+        }
+    }
+    debug.assert(d_impl != NONE, "found ImplT");
+    e.lo.tab.begin();
+    e.lo.tab.push_garg(types.GA_TYPE, t_u32, 0);
+    let t_impl_u32 = e.lo.tab.intern(types.TK_ADT, d_impl, 0);
+
+    let d_pp = find_fn(&mut e, "main.paren_places");
+    let d_wd = find_fn(&mut e, "main.wrap_decl");
+    let d_st = find_fn(&mut e, "main.use_static_tr");
+    let d_rt = find_fn(&mut e, "main.use_recv_tr");
+    debug.assert(d_pp != NONE && d_wd != NONE && d_st != NONE && d_rt != NONE, "found postfix/barrier/trait decls");
+    {
+        let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
+        let a256 = [types.GA_TYPE, f32x8_t, 0u32];
+        let a512 = [types.GA_TYPE, f32x16_t, 0u32];
+        let a_tr = [types.GA_TYPE, t_impl_u32, 0u32, types.GA_TYPE, f32x8_t, 0u32];
+
+        // Parenthesized deref under postfix field access is a place, not a by-value read.
+        let j_pp = e.lo.inst_job(d_pp, &a256, NONE);
+        debug.assert(e.lo.going() && e.lo.features(&x, j_pp as usize) == 0, "postfix field projections on *Pair<f32x8> inherit 0");
+
+        // Fn-item value whose own signature declares needs(avx2) does not leak avx2 to its maker,
+        // while features wider than its declared needs still propagate.
+        let j_wd256 = e.lo.inst_job(d_wd, &a256, NONE);
+        debug.assert(e.lo.going() && e.lo.features(&x, j_wd256 as usize) == 0, "declared needs(avx2) on fn-item value blocks avx2 propagation");
+        let j_wd512 = e.lo.inst_job(d_wd, &a512, NONE);
+        debug.assert(e.lo.going() && e.lo.features(&x, j_wd512 as usize) == 0x7ef, "512-bit vector need beyond declared avx2 propagates");
+
+        // Type-qualified and receiver trait method calls expand through T_TRAIT and DK_TRAIT_METHOD.
+        let j_st = e.lo.inst_job(d_st, &a_tr, NONE);
+        debug.assert(e.lo.going() && e.lo.features(&x, j_st as usize) == 0x7, "T_TRAIT call propagates impl method avx2");
+        let j_rt = e.lo.inst_job(d_rt, &a_tr, NONE);
+        debug.assert(e.lo.going() && e.lo.features(&x, j_rt as usize) == 0x7, "DK_TRAIT_METHOD receiver call propagates impl method avx2");
+    }
+
+    // Distinct-declaration chain past 256 hops resolves cleanly in any query order without cache
+    // poisoning, while unbounded per-declaration polymorphic recursion stops at LOWER_INST_DEPTH.
+    let mut chain = string.String.new();
+    chain.push_str("fn leaf<T>(x: T) -> T { return x; }\n");
+    chain.push_str("fn f269<T>(x: T) -> T { return leaf::<T>(x); }\n");
+    let mut idx: u32 = 269;
+    while idx > 0 {
+        let cur = idx - 1;
+        chain.push_str(f"fn f{cur}<T>(x: T) -> T \{ return f{idx}::<T>(x); \}\n");
+        idx = cur;
+    }
+    chain.push_str("rec fn inf<T>(x: T) -> u32 { return inf::<(T, T)>((x, x)); }\n");
+    chain.push_str("fn main() {}\n");
+
+    let mut ea = single_env(chain.as_str());
+    let fa32 = ea.lo.tab.key(types.TK_FLOAT, 1, 0);
+    let fa128 = ea.lo.tab.key(types.TK_VECTOR, fa32, 4);
+    let fa256 = ea.lo.tab.key(types.TK_VECTOR, fa32, 8);
+    let ta_u32 = ea.lo.t_u32();
+    let da_f0 = find_fn(&mut ea, "main.f0");
+    let da_f257 = find_fn(&mut ea, "main.f257");
+    let da_inf = find_fn(&mut ea, "main.inf");
+    debug.assert(da_f0 != NONE && da_f257 != NONE && da_inf != NONE, "found deep chain decls");
+    {
+        let xa = lw.In.{ tree: &ea.o.tree, t: &ea.o.toks, mate: ea.o.cut.mate.as_slice(), cut: &ea.o.cut, set: &ea.o.set, file: ea.o.cut.file.as_slice(), fl: &ea.o.fl, md: &ea.o.md, ds: &ea.o.ds, nm: &ea.o.nm, sg: &ea.sg, nty: ea.tc.nty.as_slice(), loc: ea.tc.loc.as_slice(), fx: &ea.tc.fx, st: &ea.st, cp: &ea.cp, mr: &ea.m, kn: &ea.kn, x86: ea.x86, target: ea.target, base: ea.base };
+        let j_f0_256 = ea.lo.inst_job(da_f0, &[types.GA_TYPE, fa256, 0u32], NONE);
+        debug.assert(ea.lo.going() && ea.lo.features(&xa, j_f0_256 as usize) == 0x7, "270-hop generic chain f0<f32x8> inherits avx2");
+        let j_f257_256 = ea.lo.inst_job(da_f257, &[types.GA_TYPE, fa256, 0u32], NONE);
+        debug.assert(ea.lo.going() && ea.lo.features(&xa, j_f257_256 as usize) == 0x7, "f257<f32x8> is not poisoned after f0<f32x8>");
+        let j_f0_128 = ea.lo.inst_job(da_f0, &[types.GA_TYPE, fa128, 0u32], NONE);
+        debug.assert(ea.lo.going() && ea.lo.features(&xa, j_f0_128 as usize) == 0, "270-hop generic chain f0<f32x4> inherits 0");
+        let j_inf = ea.lo.inst_job(da_inf, &[types.GA_TYPE, ta_u32, 0u32], NONE);
+        let (_, ok_inf) = ea.lo.features_of(&xa, j_inf as usize);
+        debug.assert(!ok_inf && ea.lo.going(), "unbounded per-decl chain stops cleanly at LOWER_INST_DEPTH");
+        debug.assert(ea.lo.features(&xa, j_f257_256 as usize) == 0x7 && ea.lo.going(), "unrelated cached node unaffected after per-decl cutoff");
+    }
+
+    let mut eb = single_env(chain.as_str());
+    let fb32 = eb.lo.tab.key(types.TK_FLOAT, 1, 0);
+    let fb256 = eb.lo.tab.key(types.TK_VECTOR, fb32, 8);
+    let db_f0 = find_fn(&mut eb, "main.f0");
+    let db_f257 = find_fn(&mut eb, "main.f257");
+    {
+        let xb = lw.In.{ tree: &eb.o.tree, t: &eb.o.toks, mate: eb.o.cut.mate.as_slice(), cut: &eb.o.cut, set: &eb.o.set, file: eb.o.cut.file.as_slice(), fl: &eb.o.fl, md: &eb.o.md, ds: &eb.o.ds, nm: &eb.o.nm, sg: &eb.sg, nty: eb.tc.nty.as_slice(), loc: eb.tc.loc.as_slice(), fx: &eb.tc.fx, st: &eb.st, cp: &eb.cp, mr: &eb.m, kn: &eb.kn, x86: eb.x86, target: eb.target, base: eb.base };
+        let j_mid = eb.lo.inst_job(db_f257, &[types.GA_TYPE, fb256, 0u32], NONE);
+        debug.assert(eb.lo.going() && eb.lo.features(&xb, j_mid as usize) == 0x7, "mid-chain f257<f32x8> queried first inherits avx2");
+        let j_top = eb.lo.inst_job(db_f0, &[types.GA_TYPE, fb256, 0u32], NONE);
+        debug.assert(eb.lo.going() && eb.lo.features(&xb, j_top as usize) == 0x7, "f0<f32x8> inherits avx2 across pre-cached f257<f32x8>");
     }
 }

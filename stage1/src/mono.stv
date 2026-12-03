@@ -57,6 +57,8 @@ const V4_OWN: u64 = 0x7c0;
 // Most instances of one generic on a request chain: stage0's limit, four times the checker's
 // instantiation depth (E0902), only keeps lowering finite.
 const LOWER_INST_DEPTH: u32 = 256;
+// Most nodes in the demand-driven feature inheritance graph.
+const FG_NODE_BUDGET: usize = 2097152;
 
 // A const of more cells than this is a static of the module (an image), not a value inlined at
 // each use; cells are counted up to one above it.
@@ -568,14 +570,14 @@ impl lw.Lower {
         saved_args.extend_from_slice(self.ix.current());
         let mut job_args = vec.Vec::<u32>.new();
         job_args.extend_from_slice(self.keys.args_of(job as% u32));
-        let root = self.ensure_inst_feat_node(x, d, job_args.as_slice());
-        if !self.s_mono.fg_exp.as_slice()[root as usize] { self.resolve_feat_graph(x, root); }
+        let root = self.ensure_root_feat_node(x, d, job_args.as_slice());
+        if root != NONE && !self.s_mono.fg_exp.as_slice()[root as usize] { self.resolve_feat_graph(x, root); }
         if saved_args.len() > 0 {
             self.ix.enter(saved_args.as_slice());
         } else {
             self.ix.leave();
         }
-        if self.s_mono.fg_unk.as_slice()[root as usize] { return (declared, false); }
+        if root == NONE || self.s_mono.fg_unk.as_slice()[root as usize] { return (declared, false); }
         let more = self.s_mono.fg_feats.as_slice()[root as usize] & ~declared & ~x.base;
         if more == 0 { return (declared, true); }
         return (features.closure(declared | more), true);
@@ -588,11 +590,12 @@ impl lw.Lower {
         }
     }
 
-    fn add_feat_node(&mut self, decl: u32, ty: u32, declared: u64) -> u32 {
+    fn add_feat_node(&mut self, decl: u32, ty: u32, declared: u64, parent: u32) -> u32 {
         let v = self.s_mono.fg_decl.len() as% u32;
         self.s_mono.fg_keys.add_node();
         self.s_mono.fg_decl.push(decl);
         self.s_mono.fg_ty.push(ty);
+        self.s_mono.fg_parent.push(parent);
         self.s_mono.fg_declared.push(declared);
         self.s_mono.fg_own.push(0);
         self.s_mono.fg_feats.push(0);
@@ -603,49 +606,77 @@ impl lw.Lower {
         return v;
     }
 
-    fn ensure_inst_feat_node(&mut self, x: &lw.In, d: u32, args: &[u32]) -> u32 {
+    fn fg_same_decl_depth(&self, parent: u32, decl: u32) -> u32 {
+        let mut n: u32 = 0;
+        let mut i = parent;
+        while i != NONE {
+            if self.s_mono.fg_decl.as_slice()[i as usize] == decl { n = n + 1; }
+            i = self.s_mono.fg_parent.as_slice()[i as usize];
+        }
+        return n;
+    }
+
+    fn ensure_root_feat_node(&mut self, x: &lw.In, d: u32, args: &[u32]) -> u32 {
         self.init_fg(x);
         let v = self.s_mono.fg_keys.find(self.s_mono.fg_decl.as_slice(), d, args);
         if v != NONE { return v; }
+        if self.s_mono.fg_decl.len() >= FG_NODE_BUDGET { return NONE; }
         let declared = if (d as usize) < x.ds.decls() then x.sg.feats.as_slice()[d as usize] else 0u64;
-        let nv = self.add_feat_node(d, NONE, declared);
+        let nv = self.add_feat_node(d, NONE, declared, NONE);
         self.s_mono.fg_keys.insert(nv, d, args);
         return nv;
     }
 
-    fn ensure_glue_feat_node(&mut self, x: &lw.In, t: u32) -> u32 {
+    fn req_inst_feat_node(&mut self, x: &lw.In, parent: u32, d: u32, args: &[u32], unk: &mut bool, deps: &mut vec.Vec<u32>) {
+        self.init_fg(x);
+        let v = self.s_mono.fg_keys.find(self.s_mono.fg_decl.as_slice(), d, args);
+        if v != NONE {
+            push_unique_u32(deps, v);
+            return;
+        }
+        if self.s_mono.fg_decl.len() >= FG_NODE_BUDGET || (args.len() > 0 && self.fg_same_decl_depth(parent, d) >= LOWER_INST_DEPTH) {
+            *unk = true;
+            return;
+        }
+        let declared = if (d as usize) < x.ds.decls() then x.sg.feats.as_slice()[d as usize] else 0u64;
+        let nv = self.add_feat_node(d, NONE, declared, parent);
+        self.s_mono.fg_keys.insert(nv, d, args);
+        push_unique_u32(deps, nv);
+    }
+
+    fn req_glue_feat_node(&mut self, x: &lw.In, parent: u32, t: u32, unk: &mut bool, deps: &mut vec.Vec<u32>) {
         self.init_fg(x);
         let v = self.s_mono.fg_glue.get(t as u64);
-        if v != NONE { return v; }
-        let nv = self.add_feat_node(NONE, t, 0);
+        if v != NONE {
+            push_unique_u32(deps, v);
+            return;
+        }
+        if self.s_mono.fg_decl.len() >= FG_NODE_BUDGET {
+            *unk = true;
+            return;
+        }
+        let nv = self.add_feat_node(NONE, t, 0, parent);
         let _ = self.s_mono.fg_glue.insert(t as u64, nv);
-        return nv;
+        push_unique_u32(deps, nv);
     }
 
     fn resolve_feat_graph(&mut self, x: &lw.In, root: u32) {
         let mut visit = vec.Vec::<u32>.new();
-        let mut depths = vec.Vec::<u32>.new();
         let mut in_q = umap.Map.new();
         let mut new_nodes = vec.Vec::<u32>.new();
         let mut deps = vec.Vec::<u32>.new();
         visit.push(root);
-        depths.push(0);
         let _ = in_q.insert(root as u64, 1);
         let mut head: usize = 0;
         while head < visit.len() {
             let v = visit.as_slice()[head];
-            let dep = depths.as_slice()[head];
             head = head + 1;
             let vu = v as usize;
             if self.s_mono.fg_exp.as_slice()[vu] { continue; }
             self.s_mono.fg_exp.as_mut_slice()[vu] = true;
             new_nodes.push(v);
             deps.clear();
-            if dep > LOWER_INST_DEPTH {
-                self.s_mono.fg_unk.as_mut_slice()[vu] = true;
-            } else {
-                self.expand_feat_node(x, v, &mut deps);
-            }
+            self.expand_feat_node(x, v, &mut deps);
             let elo = self.s_mono.fg_epool.len() as% u32;
             self.s_mono.fg_elo.as_mut_slice()[vu] = elo;
             self.s_mono.fg_en.as_mut_slice()[vu] = deps.len() as% u32;
@@ -655,14 +686,15 @@ impl lw.Lower {
                 if !self.s_mono.fg_exp.as_slice()[w as usize] && in_q.get(w as u64) == NONE {
                     let _ = in_q.insert(w as u64, 1);
                     visit.push(w);
-                    depths.push(dep + 1);
                 }
             }
         }
         let mut changed = true;
         while changed {
             changed = false;
-            for idx in 0..new_nodes.len() {
+            let mut idx = new_nodes.len();
+            while idx > 0 {
+                idx = idx - 1;
                 let v = new_nodes.as_slice()[idx] as usize;
                 let mut f = self.s_mono.fg_feats.as_slice()[v];
                 let mut u = self.s_mono.fg_unk.as_slice()[v];
@@ -930,7 +962,7 @@ impl lw.Lower {
         return (!unk, lo_p as usize, n_p as usize);
     }
 
-    fn add_drop_dep(&mut self, x: &lw.In, t0: u32, seen_drop: &mut umap.Map, unk: &mut bool, deps: &mut vec.Vec<u32>) {
+    fn add_drop_dep(&mut self, x: &lw.In, parent: u32, t0: u32, seen_drop: &mut umap.Map, unk: &mut bool, deps: &mut vec.Vec<u32>) {
         if t0 == tc_rows.UNK {
             *unk = true;
             return;
@@ -958,8 +990,20 @@ impl lw.Lower {
         if kb & bkinds.B_KNOWN == 0 {
             *unk = true;
         } else if kb & bkinds.B_DROP != 0 {
-            let g = self.ensure_glue_feat_node(x, dt);
-            push_unique_u32(deps, g);
+            self.req_glue_feat_node(x, parent, dt, unk, deps);
+        }
+    }
+
+    fn add_trait_feat_dep(&mut self, x: &lw.In, parent: u32, r: usize, c: u32, tg_args: &mut vec.Vec<u32>, unk: &mut bool, deps: &mut vec.Vec<u32>) {
+        let (found, m) = inst.trait_method_in(&lw.inst_in(x, &self.bk), &mut self.tab, &mut self.ix, self.tq.tr.lang.ops.as_slice(), r, c, true);
+        if found == inst.TM_FOUND {
+            if self.ix.cargs.len() > 0 && is_checked_fn(x, m) {
+                tg_args.clear();
+                tg_args.extend_from_slice(self.ix.cargs.as_slice());
+                self.req_inst_feat_node(x, parent, m, tg_args.as_slice(), unk, deps);
+            }
+        } else if found != inst.TM_OP && found != inst.TM_SCALAR {
+            *unk = true;
         }
     }
 
@@ -991,8 +1035,7 @@ impl lw.Lower {
                     if !known {
                         unk = true;
                     } else if m != NONE && margs.len() > 0 && is_checked_fn(x, m) {
-                        let gn = self.ensure_inst_feat_node(x, m, margs.as_slice());
-                        push_unique_u32(deps, gn);
+                        self.req_inst_feat_node(x, v, m, margs.as_slice(), &mut unk, deps);
                     }
                 }
                 let mut flos = vec.Vec::<u32>.new();
@@ -1008,8 +1051,7 @@ impl lw.Lower {
                 if pb & bkinds.B_KNOWN == 0 {
                     unk = true;
                 } else if pb & bkinds.B_DROP != 0 {
-                    let pg = self.ensure_glue_feat_node(x, p);
-                    push_unique_u32(deps, pg);
+                    self.req_glue_feat_node(x, v, p, &mut unk, deps);
                 }
             }
             if unk { self.s_mono.fg_unk.as_mut_slice()[vu] = true; }
@@ -1130,24 +1172,14 @@ impl lw.Lower {
             if dead { continue; }
             if fk == tc_facts.T_UNK {
                 unk = true;
-            } else if fk == tc_facts.T_FN || fk == tc_facts.T_METHOD || fk == tc_facts.T_NEXT || fk == tc_facts.T_OP {
+            } else if fk == tc_facts.T_FN || fk == tc_facts.T_METHOD || fk == tc_facts.T_NEXT || fk == tc_facts.T_OP || fk == tc_facts.T_TRAIT {
                 let mut c = if fk == tc_facts.T_OP then x.fx.meth.as_slice()[r] else x.fx.decl.as_slice()[r];
                 if c == NONE || (c as usize) >= x.ds.decls() {
                     unk = true;
                 } else if fk == tc_facts.T_FN && x.ds.flags.as_slice()[c as usize] & decls.F_DISPATCH != 0 {
                     c = NONE;
-                } else if x.ds.kind.as_slice()[c as usize] == decls.DK_TRAIT_METHOD {
-                    let (found, m) = inst.trait_method_in(&lw.inst_in(x, &self.bk), &mut self.tab, &mut self.ix, self.tq.tr.lang.ops.as_slice(), r, c, true);
-                    if found == inst.TM_FOUND {
-                        if self.ix.cargs.len() > 0 && is_checked_fn(x, m) {
-                            tg_args.clear();
-                            tg_args.extend_from_slice(self.ix.cargs.as_slice());
-                            let dn = self.ensure_inst_feat_node(x, m, tg_args.as_slice());
-                            push_unique_u32(deps, dn);
-                        }
-                    } else if found != inst.TM_OP && found != inst.TM_SCALAR {
-                        unk = true;
-                    }
+                } else if fk == tc_facts.T_TRAIT || x.ds.kind.as_slice()[c as usize] == decls.DK_TRAIT_METHOD {
+                    self.add_trait_feat_dep(x, v, r, c, &mut tg_args, &mut unk, deps);
                 } else if is_checked_fn(x, c) {
                     let (par, own_g) = lw.inst_in(x, &self.bk).gens(c);
                     if par + own_g > 0 {
@@ -1157,23 +1189,9 @@ impl lw.Lower {
                         } else {
                             tg_args.clear();
                             tg_args.extend_from_slice(self.ix.cargs.as_slice());
-                            let dn = self.ensure_inst_feat_node(x, c, tg_args.as_slice());
-                            push_unique_u32(deps, dn);
+                            self.req_inst_feat_node(x, v, c, tg_args.as_slice(), &mut unk, deps);
                         }
                     }
-                }
-            } else if fk == tc_facts.T_TRAIT {
-                let c = x.fx.decl.as_slice()[r];
-                let (found, m) = inst.trait_method_in(&lw.inst_in(x, &self.bk), &mut self.tab, &mut self.ix, self.tq.tr.lang.ops.as_slice(), r, c, true);
-                if found == inst.TM_FOUND {
-                    if self.ix.cargs.len() > 0 && is_checked_fn(x, m) {
-                        tg_args.clear();
-                        tg_args.extend_from_slice(self.ix.cargs.as_slice());
-                        let dn = self.ensure_inst_feat_node(x, m, tg_args.as_slice());
-                        push_unique_u32(deps, dn);
-                    }
-                } else if found != inst.TM_OP && found != inst.TM_SCALAR {
-                    unk = true;
                 }
             } else if fk == tc_facts.T_DISPLAY {
                 let c = x.fx.decl.as_slice()[r];
@@ -1194,8 +1212,7 @@ impl lw.Lower {
                         }
                     }
                     if tg_args.len() > 0 && is_checked_fn(x, m) {
-                        let dn = self.ensure_inst_feat_node(x, m, tg_args.as_slice());
-                        push_unique_u32(deps, dn);
+                        self.req_inst_feat_node(x, v, m, tg_args.as_slice(), &mut unk, deps);
                     }
                 } else if found != inst.TM_SCALAR && found != inst.TM_OP {
                     unk = true;
@@ -1209,7 +1226,7 @@ impl lw.Lower {
                 if val_t == NONE || val_t == tc_rows.UNK {
                     unk = true;
                 } else if val_t != ERR {
-                    self.add_drop_dep(x, val_t, &mut drop_seen, &mut unk, deps);
+                    self.add_drop_dep(x, v, val_t, &mut drop_seen, &mut unk, deps);
                 }
             }
         }
@@ -1218,7 +1235,7 @@ impl lw.Lower {
             if !is_local_bind(x, r) { continue; }
             let lt = tok[r];
             if is_dead_tok(dead_o.as_slice(), dead_lo.as_slice(), dead_hi.as_slice(), feat_owner(r_lo.as_slice(), r_hi.as_slice(), r_up.as_slice(), lt), lt) { continue; }
-            self.add_drop_dep(x, x.loc[r], &mut drop_seen, &mut unk, deps);
+            self.add_drop_dep(x, v, x.loc[r], &mut drop_seen, &mut unk, deps);
         }
 
         if unk { self.s_mono.fg_unk.as_mut_slice()[vu] = true; }
