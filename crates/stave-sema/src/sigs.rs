@@ -633,15 +633,26 @@ fn lower_array<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32) -> TypeId {
     h.intern(TypeKind::Slice { elem, align })
 }
 
+fn malformed_literal<H: LowerHost + ?Sized>(h: &mut H, text: &str, span: Span) {
+    h.report(mk("E0203", Some("malformed"), &[("literal", text)], span, &[]));
+}
+
 /// The alignment of the slice type `[T]` / `[T align A]` that closes at token `close`: 0 without
-/// one, else A. An A that is no power of two or above [`types::MAX_SLICE_ALIGN`] is E0606 at its
-/// literal ([`types::slice_align_error`]); the type then keeps A capped at that maximum (the
-/// build stops there).
+/// one, else A. A malformed or suffixed literal is E0203 case `malformed`; an A that is no power
+/// of two or above [`types::MAX_SLICE_ALIGN`] is E0606 at its literal ([`types::slice_align_error`]);
+/// the type then keeps A capped at that maximum (the build stops there).
 fn slice_align<H: LowerHost>(h: &mut H, icx: &ItemCx<'_>, close: u32) -> u32 {
     if close < 2 || !icx.is(close - 2, Term::KwAlign) || !icx.is(close - 1, Term::IntLit) {
         return 0;
     }
-    let Some((v, _)) = crate::literals::parse_int_text(icx.tok_str(close - 1)) else { return 0 };
+    let text = icx.tok_str(close - 1);
+    let v = match crate::literals::parse_int_text(text) {
+        Some((v, crate::literals::Suffix::None)) => v,
+        _ => {
+            malformed_literal(h, text, icx.tok_span(close - 1));
+            return 0;
+        }
+    };
     if let Some(case) = types::slice_align_error(v) {
         let a = v.to_string();
         h.report(mk("E0606", Some(case), &[("align", &a)], icx.tok_span(close - 1), &[]));
@@ -1009,14 +1020,35 @@ pub(crate) fn lower_garg<H: LowerHost>(
         }
         let cty = if declared.is_none() { h.fixed_ty(ids::USIZE) } else { declared };
         if icx.is(a, Term::IntLit) {
-            let Some((v, _)) = crate::literals::parse_int_text(icx.tok_str(a)) else {
+            let text = icx.tok_str(a);
+            let Some((v, suf)) = crate::literals::parse_int_text(text) else {
+                malformed_literal(h, text, icx.tok_span(a));
                 return GArg::Const(ConstArg::Error);
             };
+            let suf_ty = match suf {
+                crate::literals::Suffix::None => None,
+                crate::literals::Suffix::Int(t) | crate::literals::Suffix::Float(t) => Some(h.fixed_ty(t)),
+            };
+            if let Some(ft) = suf_ty
+                && ft != cty
+            {
+                let names = NameCx { prog: h.prog(), generics: &[] };
+                let (e, f) = (types::display(&*h, &names, cty), types::display(&*h, &names, ft));
+                let d = mk(
+                    "E0201",
+                    Some("no-cast"),
+                    &[("expected", &e), ("found", &f), ("operand", text)],
+                    icx.tok_span(a),
+                    &[],
+                );
+                h.report(d);
+                return GArg::Const(ConstArg::Error);
+            }
             let (lo, hi) = crate::literals::int_range_kind(h.kind(cty)).unwrap_or((0, u64::MAX as i128));
             if v > hi as u128 {
                 let tn = types::display(&*h, &NameCx { prog: h.prog(), generics: &[] }, cty);
                 let (lo, hi) = (lo.to_string(), hi.to_string());
-                let holes = [("literal", icx.tok_str(a)), ("type", tn.as_str()), ("min", &lo), ("max", &hi)];
+                let holes = [("literal", text), ("type", tn.as_str()), ("min", &lo), ("max", &hi)];
                 h.report(mk("E0203", None, &holes, icx.tok_span(a), &[]));
                 return GArg::Const(ConstArg::Error);
             }
@@ -2319,5 +2351,41 @@ impl<'p> SigBuilder<'p> {
     /// Layout `(size, align)` of a concrete type ([`crate::traits::type_bytes`]).
     pub fn layout(&mut self, t: TypeId) -> Result<(u64, u64), crate::traits::NoLayout> {
         crate::traits::type_bytes(self, t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn slice_align_and_const_arg_literal_diags() {
+        let (p, tc) = crate::expr::tests::load_mem(
+            "struct Tag<const N: u8> { v: u8 }\n\
+             struct Pair<const N: usize> { v: u8 }\n\
+             fn ok(s: &[u8 align 16], t: Tag<5u8>, q: Pair<4usize>) -> u8 { return t.v + q.v; }\n\
+             fn bad_align_1(s: &[u8 align 16abc]) {}\n\
+             fn bad_align_2(s: &[u8 align 16u8]) {}\n\
+             fn bad_align_3(s: &[u8 align 16f32]) {}\n\
+             fn bad_arg_malformed(x: Tag<5abc>) -> Tag<5abc> {\n\
+                 let y: Tag<5abc> = x;\n\
+                 return y;\n\
+             }\n\
+             fn bad_arg_u16(x: Tag<5u16>) {}\n\
+             fn bad_arg_f32(x: Tag<5f32>) {}\n\
+             fn main() {}\n",
+        );
+        let cases = crate::expr::tests::diag_cases(&p, &tc);
+        assert_eq!(
+            cases,
+            vec![
+                ("E0203", "malformed"),
+                ("E0203", "malformed"),
+                ("E0203", "malformed"),
+                ("E0203", "malformed"),
+                ("E0203", "malformed"),
+                ("E0203", "malformed"),
+                ("E0201", "no-cast"),
+                ("E0201", "no-cast"),
+            ]
+        );
     }
 }

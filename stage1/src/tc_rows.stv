@@ -31,6 +31,7 @@ import tc_facts;
 import tc_traits;
 import tc_useful;
 import ir.types;
+import ir.umap;
 import prims.search;
 import prims.sort;
 import std.idx;
@@ -174,6 +175,10 @@ pub struct Typeck {
     pub mt_new: vec.Vec<u32>,
     pub mt_h: vec.Vec<u32>,
     pub mt_k: vec.Vec<u32>,
+    // per-type visited mark for deduplicating type-DAG walks in `tc_chain`
+    pub dag_mark: vec.Vec<u32>,
+    pub dag_epoch: u32,
+    pub mt_seen: umap.Map,
     // the built-in methods and type-relative built-ins
     pub bt: tc_builtins.Builtins,
     // the divisors of the body's `div_const` calls (argument row, its lane type), evaluated when
@@ -718,9 +723,10 @@ impl Typeck {
         if want != NONE { self.fx.cw.as_mut_slice()[e] = want; }
         if v == UNK { return; }
         if is_lit(v) {
-            if !self.fix(tab, v, want) { self.mismatch(e, v, want, why); }
+            if !self.fix(tab, v, want) && !consteval.has_error(tab, want) { self.mismatch(e, v, want, why); }
             return;
         }
+        if consteval.has_error(tab, v) { return; }
         let fns = tab.tag_of(v) == types.TK_FN && tab.tag_of(want) == types.TK_FN;
         if fns {
             self.fq_node.push(e as% u32);
@@ -742,6 +748,7 @@ impl Typeck {
             if !fns { self.fx.set_co(e, tc_facts.coercion(tab, v, want, self.string)); }
             return;
         }
+        if consteval.has_error(tab, want) { return; }
         let fstr = want == self.t_ref_str && self.string != NONE && tab.tag_of(v) == types.TK_ADT && tab.a_of(v) == self.string;
         if fns || fstr {
             // fn types: decided from the node's arms and how its value was made; `String` to
@@ -809,6 +816,7 @@ impl Typeck {
         if !ll && !rl {
             if lt == rt || rt == self.t_never { return lt; }
             if lt == self.t_never { return rt; }
+            if consteval.has_error(tab, lt) || consteval.has_error(tab, rt) { return ERR; }
             if lt == NONE || rt == NONE { return UNK; }
             if tab.tag_of(lt) == types.TK_VECTOR || tab.tag_of(rt) == types.TK_VECTOR { return ERR; }
             self.mismatch(rn as usize, rt, lt, NONE);
@@ -833,6 +841,7 @@ impl Typeck {
             return ERR;
         }
         if !self.fix(tab, g, ty) {
+            if consteval.has_error(tab, ty) { return ERR; }
             if !ll {
                 self.mismatch(rn as usize, rt, lt, NONE);
                 return ERR;

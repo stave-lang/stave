@@ -1,0 +1,29 @@
+//~ STDOUT fat_raw_ptr_casts.stdout
+//~ EXIT 0
+// Plain `as` casts between `*const [T]` / `*mut [T]` and `*const str` / `*mut str` rebuild the
+// fat pointer cleanly and preserve element access and length across IR verification.
+import std.io;
+
+fn main() -> i32 {
+    let mut xs: [u8; 4] = [10, 20, 30, 40];
+    let mp0: *mut [u8] = &mut xs[0..4] as *mut [u8];
+    let cp: *const [u8] = mp0 as *const [u8];
+    let mp1: *mut [u8] = cp as *mut [u8];
+    unsafe("mp1 came from live mutable slice xs[0..4] and is the sole active writer") {
+        (*mp1)[1] = 77;
+    }
+    let cp2: *const [u8] = mp1 as *const [u8];
+    let r: &[u8] = unsafe("xs stays live and cp2 is valid for reads") &*cp2;
+
+    let msg: &str = "hello";
+    let ms: *mut str = (msg as *const str) as *mut str;
+    let cs: *const str = ms as *const str;
+    let rs: &str = unsafe("msg is static str data") &*cs;
+    let rlen = r.len();
+    let r0 = r[0];
+    let r1 = r[1];
+    let r3 = r[3];
+    let rslen = rs.len();
+    io.print(f"{rlen} {r0} {r1} {r3} {rslen} {rs}\n");
+    return 0;
+}

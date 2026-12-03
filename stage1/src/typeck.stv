@@ -76,6 +76,7 @@ import tc_silent;
 import tc_traits;
 import tc_useful;
 import ir.types;
+import ir.umap;
 import prims.col;
 import prims.sort;
 import std.mem;
@@ -244,7 +245,7 @@ impl tc_rows.Typeck {
 
     // After the rounds: the facts of each body's last check (`tc_facts.finish`) and its flags (an
     // error: a type error row of the last check, a node or a pattern binding of the error type).
-    fn facts_end(&mut self, ds: &decls.Decls, tree: &ast.Ast) {
+    fn facts_end(&mut self, tab: &types.Table, ds: &decls.Decls, tree: &ast.Ast) {
         self.fx.finish(self.last_pass.as_slice());
         for i in 0..self.dg.len() {
             let d = self.dg.d.as_slice()[i];
@@ -269,8 +270,9 @@ impl tc_rows.Typeck {
                 let v = self.nty.as_slice()[r];
                 // a param of the error type is the signature's error, not the body's
                 let k = kind(tree, r);
-                let bound = k != K_PARAM && k != K_SELF_PARAM && self.loc.as_slice()[r] == ERR;
-                if v == ERR || bound { fl = fl | tc_facts.B_ERROR; }
+                let lv = self.loc.as_slice()[r];
+                let bound = k != K_PARAM && k != K_SELF_PARAM && (lv == ERR || consteval.has_error(tab, lv));
+                if v == ERR || consteval.has_error(tab, v) || bound { fl = fl | tc_facts.B_ERROR; }
                 if v == UNK { fl = fl | tc_facts.B_UNKNOWN; }
             }
             self.fx.body.as_mut_slice()[d] = fl;
@@ -287,6 +289,7 @@ impl tc_rows.Typeck {
             let p = parent[r];
             let inner = p != NONE && kind(tree, p as usize) == K_UNARY && folded(t, tree, p as usize, terminals.T_INT_LIT);
             if !neg && (inner || !(k == K_PRIMARY && tk(t, a) == terminals.T_INT_LIT)) { continue; }
+            if self.nty.as_slice()[r] == NONE { continue; }
             let b = consteval.tok_text(t, set, cut, self.it, if neg then a + 1 else a, false);
             let (mag, big, suf) = consteval.parse_int(b);
             if suf == 255 {
@@ -299,21 +302,23 @@ impl tc_rows.Typeck {
         }
     }
 
-    // E0203 case `float` for each float literal of rows lo..=hi (a number token, or `-` folded
-    // into one) whose float type cannot hold its value (`float_fits`).
+    // E0203 case `float` for each float literal (or float-suffixed int literal) of rows lo..=hi
+    // (a number token, or `-` folded into one) whose float type cannot hold its value.
     fn float_ranges(&mut self, tab: &types.Table, parent: &[u32], set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, lo: usize, hi: usize) {
         for r in lo..hi + 1 {
             let k = kind(tree, r);
             let a = first_tok(tree, r);
-            let neg = k == K_UNARY && folded(t, tree, r, terminals.T_FLOAT_LIT);
+            let neg = k == K_UNARY && (folded(t, tree, r, terminals.T_FLOAT_LIT) || folded(t, tree, r, terminals.T_INT_LIT));
             let p = parent[r];
-            let inner = p != NONE && kind(tree, p as usize) == K_UNARY && folded(t, tree, p as usize, terminals.T_FLOAT_LIT);
+            let inner = p != NONE && kind(tree, p as usize) == K_UNARY && (folded(t, tree, p as usize, terminals.T_FLOAT_LIT) || folded(t, tree, p as usize, terminals.T_INT_LIT));
             let tok = if neg then a + 1 else a;
-            if inner || !(neg || k == K_PRIMARY) || tk(t, tok) != terminals.T_FLOAT_LIT { continue; }
+            let tkt = tk(t, tok);
+            if inner || !(neg || k == K_PRIMARY) || (tkt != terminals.T_FLOAT_LIT && tkt != terminals.T_INT_LIT) { continue; }
             let x = self.resolve_at(r);
             if x == NONE || x == UNK || is_lit(x) || tab.tag_of(x) != types.TK_FLOAT { continue; }
             let b = consteval.tok_text(t, set, cut, self.it, tok, true);
-            if !consteval.float_fits(b, tab.a_of(x)) { self.report(203, tc_rows.C_FLOAT_RANGE, r as% u32, x, NONE, NONE); }
+            let fits = if tkt == terminals.T_INT_LIT then consteval.int_float_fits(b, tab.a_of(x)) else consteval.float_fits(b, tab.a_of(x));
+            if !fits { self.report(203, tc_rows.C_FLOAT_RANGE, r as% u32, x, NONE, NONE); }
         }
     }
 
@@ -1202,7 +1207,7 @@ impl tc_rows.Typeck {
             }
             if suf >= 1 && suf <= 10 { return consteval.suffix_ty(tab, suf); }
             if suf == 100 {
-                let fs = if b.len() >= 4 && consteval.float_suffix(&b[b.len() - 4..b.len()]) == 3 then 3u32 else consteval.float_suffix(&b[b.len() - 3..b.len()]);
+                let fs = consteval.float_suffix(consteval.float_lit_suffix(b));
                 return tab.key(types.TK_FLOAT, fs, 0);
             }
             if h == UNK { return UNK; }
@@ -1287,6 +1292,7 @@ impl tc_rows.Typeck {
                 return self.e0206(tab, a, ct);
             }
             if tag == types.TK_INT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.e0206(tab, a, ct); }
+            if consteval.has_error(tab, ct) { return ERR; }
             return self.user_op(sg, tc_ops.OP_NEG, ct, a);
         }
         if tag == types.TK_INT || tag == types.TK_MASK { return ct; }
@@ -1295,6 +1301,7 @@ impl tc_rows.Typeck {
             return self.e0206(tab, a, ct);
         }
         if tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.e0206(tab, a, ct); }
+        if consteval.has_error(tab, ct) { return ERR; }
         return self.user_op(sg, tc_ops.OP_NOT, ct, a);
     }
 
@@ -1332,6 +1339,7 @@ impl tc_rows.Typeck {
             }
             return u;
         }
+        if consteval.has_error(tab, u) { return ERR; }
         if tc_ops.user_ty(tab, u) { return self.user_op(sg, tc_ops.binop_trait(op), u, optok); }
         return self.op_on(tab, op, u, optok);
     }
@@ -1339,7 +1347,7 @@ impl tc_rows.Typeck {
     // `a op= b` with a of type lt, b checked against it (stage0 `compound_assign`): the binary
     // operator's rule on two operands of type lt; the operator token optok.
     fn compound(&mut self, sg: &mut sigs.Sigs, op: u8, lt: u32, optok: u32) {
-        if lt == UNK || lt == NONE { return; }
+        if lt == UNK || lt == NONE || consteval.has_error(&sg.cx.tab, lt) { return; }
         let bin = compound_op(op);
         if tc_ops.user_ty(&sg.cx.tab, lt) {
             let _ = self.user_op(sg, tc_ops.binop_trait(bin), lt, optok);
@@ -1480,7 +1488,7 @@ impl tc_rows.Typeck {
         let bt = self.resolve_e(b);
         // an arm of the error type: the value is of it unless the other arm is `never` (no
         // context type takes the error type)
-        if at == ERR || bt == ERR {
+        if at == ERR || bt == ERR || consteval.has_error(&sg.cx.tab, at) || consteval.has_error(&sg.cx.tab, bt) {
             if at == self.t_never || bt == self.t_never { return ERR; }
             return self.unify(&sg.cx.tab, at, bt, bn as% u32);
         }
@@ -1551,7 +1559,7 @@ impl tc_rows.Typeck {
         let u = self.unify(tab, lt, rt, rr as% u32);
         if u == UNK { return UNK; }
         // operands of the error type, or none in common: `bool`, as stage0's `compare`
-        if is_lit(u) || u == ERR { return self.t_bool; }
+        if is_lit(u) || u == ERR || consteval.has_error(tab, u) { return self.t_bool; }
         let eq_only = op == terminals.T_EQ_EQ || op == terminals.T_BANG_EQ;
         let tag = tab.tag_of(u);
         if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.t_bool; }
@@ -1596,7 +1604,7 @@ impl tc_rows.Typeck {
             if op != terminals.T_KW_AS && op != terminals.T_AS_PERCENT && op != terminals.T_AS_PIPE && op != terminals.T_AS_TILDE && op != terminals.T_AS_QUESTION { return UNK; }
             // stage0's `cast_chain`: a cast of or to the error type is the type cast to (the
             // error type for an error type written)
-            if acc == ERR || to == ERR {
+            if acc == ERR || to == ERR || consteval.has_error(&sg.cx.tab, acc) {
                 acc = if to == ERR then ERR else if op == terminals.T_AS_QUESTION then self.option_of(&mut sg.cx.tab, to) else to;
                 continue;
             }
@@ -1700,7 +1708,7 @@ impl tc_rows.Typeck {
     // not; next: the loop's `next` was found (a target row at the `for`).
     fn for_fact(&mut self, tab: &types.Table, t: &lex.Tokens, tree: &ast.Ast, r: usize, it: u32, src: u32, chunk: bool, next: bool) {
         let b = self.acc.as_slice()[r];
-        if it == NONE || src == UNK || src == NONE || src == ERR || b == UNK { return; }
+        if it == NONE || src == UNK || src == NONE || src == ERR || consteval.has_error(tab, src) || b == UNK { return; }
         // an array source is a value no place can be: an array literal, a chain ending in a call
         let n = it as usize;
         let k = kind(tree, n);
@@ -1719,7 +1727,7 @@ impl tc_rows.Typeck {
     // Option<X>`, the method a call `src.next()` finds (its target at the loop's token tok).
     fn element(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, src: u32, tok: u32) -> u32 {
         if src == UNK { return UNK; }
-        if src == NONE { return self.err(); }
+        if src == NONE || src == ERR || consteval.has_error(&sg.cx.tab, src) { return self.err(); }
         let tab = &mut sg.cx.tab;
         let tag = tab.tag_of(src);
         if tag == types.TK_RANGE {
@@ -1994,6 +2002,9 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         mt_new: vec.Vec::<u32>.new(),
         mt_h: vec.Vec::<u32>.new(),
         mt_k: vec.Vec::<u32>.new(),
+        dag_mark: vec.Vec::<u32>.new(),
+        dag_epoch: 0,
+        mt_seen: umap.Map.new(),
         bt: tc_builtins.table(&nm.tab, opt),
         dc_row: vec.Vec::<u32>.new(),
         dc_ty: vec.Vec::<u32>.new(),
@@ -2058,7 +2069,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         tc.tq.last = tc.tq.round + 1 >= tc_traits.MAX_ROUNDS;
         todo = next;
     }
-    tc.facts_end(ds, tree);
+    tc.facts_end(&sg.cx.tab, ds, tree);
     return tc;
 }
 

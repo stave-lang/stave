@@ -331,7 +331,7 @@ pub const EV_MALFORMED: u8 = 12;
 // Whether a `Reports` row of code c comes from lowering a written type (E0606, E0101
 // `not-type`): such a row is met each time that type is lowered, and is one diagnostic per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE;
+    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED;
 }
 pub const LIT_INT: u32 = 0xffff_fff0;
 pub const LIT_FLOAT: u32 = 0xffff_fff1;
@@ -745,21 +745,25 @@ pub fn float_suffix(b: &[u8]) -> u32 {
     return NONE;
 }
 
+// Whether magnitude bits `mag` fit float format fk (0 `f16`, 1 `f32`, 2 `f64`, 3 `bf16`).
+fn float_mag_fits(mag: u64, fk: u32) -> bool {
+    if fk == 1 { return mag < 0x47ef_ffff_f000_0000; }
+    if fk == 2 { return mag < 0x7ff0_0000_0000_0000; }
+    // exact IEEE-754 RNE cutoff for bf16: (2 - 2^-8) * 2^127 = 511 * 2^119 rounds to +inf
+    if fk == 3 { return mag < 0x47ef_f000_0000_0000; }
+    return mag <= 0x40ef_fc00_0000_0000;
+}
+
 // Whether float literal text b (its number part and suffix) is finite in the float type of kind
-// fk (0 `f16`, 1 `f32`, 2 `f64`, 3 `bf16`), as stage0's `float_fits`: the number part without
-// `_` read correctly rounded as an `f32` with an `f32` suffix, else as an `f64`; an `f32` holds
-// a value whose magnitude is below 2^128 - 2^103 (rounding past it gives the infinity), `f16` and
-// `bf16` one up to 65504, `f64` any finite one. A number part no float reads fits.
+// fk (0 `f16`, 1 `f32`, 2 `f64`, 3 `bf16`), as stage0's `float_fits`. A number part no float reads
+// fits.
 pub fn float_fits(b: &[u8], fk: u32) -> bool {
     let suf = float_lit_suffix(b);
     let f32_suffix = suf.len() > 0 && float_suffix(suf) == 1;
     let (read, bits) = float_read(b, f32_suffix);
     if !read { return true; }
     if f32_suffix { return bits & 0x7fff_ffff < 0x7f80_0000; }
-    let mag = bits & 0x7fff_ffff_ffff_ffff;
-    if fk == 1 { return mag < 0x47ef_ffff_f000_0000; }
-    if fk == 2 { return mag < 0x7ff0_0000_0000_0000; }
-    return mag <= 0x40ef_fc00_0000_0000;
+    return float_mag_fits(bits & 0x7fff_ffff_ffff_ffff, fk);
 }
 
 // The number part of float literal text b (its suffix cut, `_` dropped) read correctly rounded
@@ -787,13 +791,12 @@ pub fn float_read(b: &[u8], single: bool) -> (bool, u64) {
     }
 }
 
-// Whether int literal text b with a float suffix is finite in float format fk (1 `f32`, 2
-// `f64`), as stage0 checks it: the integer rounded to an `f64`, that rounded to an `f32` for `f32`
-// (an `f64` holds every int literal). A number part no float reads fits.
-fn int_float_fits(b: &[u8], fk: u32) -> bool {
+// Whether int literal text b with a float suffix is finite in float format fk (0..=3): the
+// integer rounded to an `f64`, tested against `float_mag_fits`. A number part no float reads fits.
+pub fn int_float_fits(b: &[u8], fk: u32) -> bool {
     let (read, bits) = float_read(b, false);
-    if !read || fk != 1 { return true; }
-    return bits & 0x7fff_ffff_ffff_ffff < 0x47ef_ffff_f000_0000;
+    if !read { return true; }
+    return float_mag_fits(bits & 0x7fff_ffff_ffff_ffff, fk);
 }
 
 // A float literal's suffix (after the number part: digits, `.` digits, an exponent).
@@ -881,7 +884,8 @@ fn wrap(w: u64, signed: bool, bits: u32) -> (bool, u64) {
 fn add_exact(an: bool, am: u64, bn: bool, bm: u64) -> (bool, u64, bool) {
     if an == bn {
         let s = am +% bm;
-        return (an && s != 0, s, s < am);
+        let over = s < am;
+        return (an && (over || s != 0), s, over);
     }
     if am >= bm { return (an && am != bm, am - bm, false); }
     return (bn, bm - am, false);
@@ -1015,7 +1019,7 @@ impl Ev {
         let r = self.resolve(t);
         if r & LIT == 0 {
             if r as% u32 == want { return true; }
-            if cx.tab.is_err(r as% u32) || cx.tab.is_err(want) {
+            if is_err(&cx.tab, r as% u32) || is_err(&cx.tab, want) {
                 self.fail(CV_FAIL);
                 return false;
             }
@@ -1024,7 +1028,7 @@ impl Ev {
         }
         let g = (r & 0xffff_ffff) as% u32;
         if self.fix(&cx.tab, g, want) { return true; }
-        if cx.tab.is_err(want) {
+        if is_err(&cx.tab, want) {
             self.fail(CV_FAIL);
             return false;
         }
@@ -1040,7 +1044,7 @@ impl Ev {
         let y = self.resolve(b);
         if x & LIT == 0 && y & LIT == 0 {
             if x == y { return x; }
-            if cx.tab.is_err(x as% u32) || cx.tab.is_err(y as% u32) {
+            if is_err(&cx.tab, x as% u32) || is_err(&cx.tab, y as% u32) {
                 self.fail(CV_FAIL);
             } else {
                 self.defer(cx, tree, EV_MISMATCH, rn, x as% u32, y as% u32);
@@ -1062,7 +1066,7 @@ impl Ev {
         }
         let (g, t) = if x & LIT != 0 then ((x & 0xffff_ffff) as% u32, y as% u32) else ((y & 0xffff_ffff) as% u32, x as% u32);
         if self.fix(&cx.tab, g, t) { return t as u64; }
-        if cx.tab.is_err(t) {
+        if is_err(&cx.tab, t) {
             self.fail(CV_FAIL);
         } else {
             let lk = self.lit_kind(g);
@@ -1338,6 +1342,14 @@ fn is_64(tab: &types.Table, ty: u32) -> bool {
     return tab.tag_of(ty) == types.TK_INT && tab.b_of(ty) >= types.W_64;
 }
 
+fn is_thin_ptr(tab: &types.Table, t: u32) -> bool {
+    if t == NONE || t == types.ERR || (t as usize) >= tab.len() { return false; }
+    if tab.tag_of(t) != types.TK_PTR { return false; }
+    let inner = tab.b_of(t);
+    let it = tab.tag_of(inner);
+    return it != types.TK_SLICE && it != types.TK_STR;
+}
+
 // stage0's cast table for `as`, `as%`, `as|`, `as~`, `as?`: whether `src op dst` is allowed; the
 // result type is `dst` (`Option<dst>` for `as?`).
 pub fn cast_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
@@ -1345,7 +1357,7 @@ pub fn cast_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
     let tk2 = tab.tag_of(dst);
     let plain = op == terminals.T_KW_AS;
     let identity = src == dst && (fk == types.TK_INT || fk == types.TK_FLOAT || fk == types.TK_BOOL || fk == types.TK_CHAR || fk == types.TK_VECTOR || fk == types.TK_MASK || fk == types.TK_REF || fk == types.TK_PTR);
-    if identity { return true; }
+    if plain && identity { return true; }
     if fk == types.TK_VECTOR && tk2 == types.TK_VECTOR {
         if tab.b_of(src) != tab.b_of(dst) { return false; }
         return scalar_ok(tab, op, tab.a_of(src), tab.a_of(dst));
@@ -1354,6 +1366,7 @@ pub fn cast_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
         if tk2 == types.TK_PTR && plain && tab.b_of(dst) == tab.b_of(src) && (tab.a_of(src) == 1 || tab.a_of(dst) == 0) { return true; }
         return false;
     }
+    if fk == types.TK_PTR && tk2 == types.TK_PTR && plain && tab.b_of(dst) == tab.b_of(src) { return true; }
     return scalar_ok(tab, op, src, dst);
 }
 
@@ -1364,6 +1377,8 @@ fn scalar_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
     let tint = tk2 == types.TK_INT;
     let ffloat = fk == types.TK_FLOAT;
     let tfloat = tk2 == types.TK_FLOAT;
+    let fptr = is_thin_ptr(tab, src);
+    let tptr = is_thin_ptr(tab, dst);
     if op == terminals.T_KW_AS {
         if fint && tint {
             let fs = tab.a_of(src) == 1;
@@ -1390,10 +1405,10 @@ fn scalar_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
             let g = tab.a_of(dst);
             return ((f == 0 || f == 3) && (g == 1 || g == 2)) || (f == 1 && g == 2);
         }
-        if fk == types.TK_PTR && tk2 == types.TK_PTR { return true; }
-        return (fk == types.TK_PTR && is_64(tab, dst)) || (is_64(tab, src) && tk2 == types.TK_PTR);
+        if fptr && tptr { return true; }
+        return (fptr && is_64(tab, dst)) || (is_64(tab, src) && tptr);
     }
-    if op == terminals.T_AS_PERCENT { return tint && (fint || fk == types.TK_BOOL || fk == types.TK_CHAR || fk == types.TK_PTR); }
+    if op == terminals.T_AS_PERCENT { return tint && (fint || fk == types.TK_BOOL || fk == types.TK_CHAR || fptr); }
     if op == terminals.T_AS_PIPE { return tint && (fint || ffloat || fk == types.TK_CHAR); }
     if op == terminals.T_AS_TILDE { return tfloat && (fint || ffloat); }
     if op == terminals.T_AS_QUESTION {
@@ -1563,9 +1578,9 @@ fn lone_literal(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.Source
     }
     if suf == 100 { return (CV_NONE, types.ERR, false, 0); }
     let ty = if suf != 0 then suffix_ty(&mut cx.tab, suf) else want;
-    if ty == NONE || cx.tab.is_err(ty) { return (CV_FAIL, types.ERR, false, 0); }
+    if ty == NONE || is_err(&cx.tab, ty) { return (CV_FAIL, types.ERR, false, 0); }
     if want != NONE && (ty != want || cx.tab.tag_of(ty) != types.TK_INT) {
-        if !cx.tab.is_err(want) { note(cx, tree, it, EV_MISMATCH, g, want, if suf != 0 then ty else LIT_INT); }
+        if !is_err(&cx.tab, want) { note(cx, tree, it, EV_MISMATCH, g, want, if suf != 0 then ty else LIT_INT); }
         return (CV_FAIL, types.ERR, false, 0);
     }
     if big || !in_range(&cx.tab, ty, false, mag) {
@@ -1604,6 +1619,17 @@ fn scalar_ty(tab: &types.Table, t: u32) -> bool {
     if t == NONE || t == types.ERR { return false; }
     let tag = tab.tag_of(t);
     return tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR;
+}
+
+// Whether type `ty` mentions the error type or an erroneous const argument anywhere.
+pub fn has_error(tab: &types.Table, ty: u32) -> bool {
+    if ty == types.ERR { return true; }
+    if ty == NONE || (ty as usize) >= tab.len() { return false; }
+    return tab.has_err(ty);
+}
+
+fn is_err(tab: &types.Table, ty: u32) -> bool {
+    return has_error(tab, ty);
 }
 
 // The length of array type t, if it is a value (else NONE as u64).
@@ -2458,7 +2484,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     ev.fail(CV_UNSUP);
                     return NO_TY;
                 }
-                if cx.tab.is_err(src) {
+                if is_err(&cx.tab, src) {
                     ev.fail(CV_FAIL);
                     return NO_TY;
                 }
@@ -2467,7 +2493,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     ev.fail(CV_FAIL);
                     return NO_TY;
                 }
-                if op == terminals.T_AS_QUESTION || !scalar_elem(&cx.tab, src) || !scalar_elem(&cx.tab, to) {
+                if op == terminals.T_AS_QUESTION {
                     ev.fail(CV_UNSUP);
                     return NO_TY;
                 }
@@ -2594,14 +2620,13 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
             return false;
         }
         if ev.lit.as_slice()[x] == L_FLOAT {
-            // an `f32` or `f64` literal is finite in its type (stage0 checks no other format here)
             let fm = cx.tab.a_of(rt as% u32);
             let tok = ev.lmag.as_slice()[x] as% u32;
             let txt = tok_text(t, set, cut, ev.it, tok, true);
             // an int literal with a float suffix (`5f32`) is checked as stage0 does: its value
-            // rounded to an `f64`, that rounded to the type (its value is read in the type once)
+            // rounded to an `f64`, then tested in the type
             let fits = if tk(t, tok) == terminals.T_INT_LIT then int_float_fits(txt, fm) else float_fits(txt, fm);
-            if (fm == 1 || fm == 2) && !fits {
+            if !fits {
                 ev.defer(cx, tree, EV_FLOAT, row, rt as% u32, NONE);
                 return false;
             }
@@ -2641,7 +2666,7 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
         if bad != NONE {
             // stage0's E0206 at the operator (a user type's operator is a call, E0904; the error
             // type's was reported where it was made)
-            if cx.dfr.code == 0 && !cx.tab.is_err(bt) && cx.tab.tag_of(bt) != types.TK_ADT { cx.dfr = Defer.{ code: EV_NO_OP, it: ev.it, lo: bad, hi: bad, ty: bt, x: NONE }; }
+            if cx.dfr.code == 0 && !is_err(&cx.tab, bt) && cx.tab.tag_of(bt) != types.TK_ADT { cx.dfr = Defer.{ code: EV_NO_OP, it: ev.it, lo: bad, hi: bad, ty: bt, x: NONE }; }
             ev.fail(CV_FAIL);
             return false;
         }
@@ -2953,6 +2978,7 @@ fn cast_class(tab: &types.Table, t: u32) -> iarith.CastTy {
 // natively (to an int it saturates, NaN 0; to a float it rounds to nearest even); ints, `bool`s,
 // and `char`s convert as the IR does (`cast_bits`, `arith.int_cast`). False: no rule here.
 fn cast_val(tab: &types.Table, op: u8, src: u32, to: u32, neg: bool, mag: u64) -> (bool, bool, u64) {
+    if !scalar_elem(tab, src) || !scalar_elem(tab, to) { return (false, false, 0); }
     if src == to { return (true, neg, mag); }
     let ff = tab.tag_of(src) == types.TK_FLOAT;
     let tf = tab.tag_of(to) == types.TK_FLOAT;
@@ -2979,6 +3005,7 @@ fn cast_val(tab: &types.Table, op: u8, src: u32, to: u32, neg: bool, mag: u64) -
 
 // (neg, mag) saturated into type t; `exact_over`: the exact value overflowed 64 bits.
 fn clamp(tab: &types.Table, t: u32, neg: bool, mag: u64, exact_over: bool) -> (bool, u64) {
+    if !exact_over && mag == 0 { return (false, 0); }
     let (_, lo, hi) = range_of(tab, t);
     if neg {
         if !tab.is_signed(t) { return (false, 0); }
@@ -3006,9 +3033,9 @@ fn arith(tab: &types.Table, t: u32, op: u8, an: bool, am: u64, bn: bool, bm: u64
     if op == terminals.T_STAR || op == terminals.T_STAR_PIPE {
         let over = am.mul_hi(bm) != 0;
         let rm = am *% bm;
-        let rn = (an != bn) && rm != 0;
+        let rn = (an != bn) && (over || rm != 0);
         if op == terminals.T_STAR_PIPE {
-            let (cn, cm) = clamp(tab, t, an != bn, rm, over);
+            let (cn, cm) = clamp(tab, t, rn, rm, over);
             return (A_OK, cn, cm);
         }
         if over || !in_range(tab, t, rn, rm) { return (A_OVER, false, 0); }

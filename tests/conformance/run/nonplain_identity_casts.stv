@@ -1,0 +1,34 @@
+//~ STDOUT nonplain_identity_casts.stdout
+//~ EXIT 0
+// Valid non-plain identity casts on scalars preserve values at compile time and run time.
+import std.io;
+
+const CW: u32 = 42u32 as% u32;
+const CS: i32 = (-7i32) as| i32;
+const CR: f32 = 3.5f32 as~ f32;
+
+fn id_u32(x: u32) -> u32 {
+    return x;
+}
+
+fn id_i32(x: i32) -> i32 {
+    return x;
+}
+
+fn id_f32(x: f32) -> f32 {
+    return x;
+}
+
+fn main() -> i32 {
+    let u = id_u32(42);
+    let i = id_i32(-7);
+    let f = id_f32(3.5);
+    let rw = u as% u32;
+    let rs = i as| i32;
+    let rq = (u as? u32).unwrap_or(0);
+    let rr = f as~ f32;
+    let rfq = (f as? f32).unwrap_or(0.0);
+    io.print(f"{CW} {CS} {CR}\n");
+    io.print(f"{rw} {rs} {rq} {rr} {rfq}\n");
+    return 0;
+}

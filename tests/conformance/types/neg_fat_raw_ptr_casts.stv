@@ -1,0 +1,34 @@
+//~ CHECK-ONLY
+// Fat raw pointers (`*const [T]`, `*mut [T]`, `*const str`, `*mut str`) are two-word values
+// and cannot cast to/from thin raw pointers or integers, or use non-plain `as` operators
+// (E0204); plain `as` mutability conversions with equal pointees are allowed.
+fn ok(s: &[u8], m: &mut [u8], st: &str) {
+    let p = s as *const [u8];
+    let q = m as *mut [u8];
+    let sp = st as *const str;
+    let _p_same: *const [u8] = p as *const [u8];
+    let _p_mut: *mut [u8] = p as *mut [u8];
+    let _q_const: *const [u8] = q as *const [u8];
+    let _sp_mut: *mut str = sp as *mut str;
+    let _sp_const: *const str = _sp_mut as *const str;
+}
+
+fn bad(p: *const [u8], mp: *mut [u8], ps: *const str, ap: *const [u8 align 16]) {
+    let _t1 = p as *const u8; //~ ERROR E0204
+    let _t2 = mp as *mut u8; //~ ERROR E0204
+    let _t3 = ps as *const u8; //~ ERROR E0204
+    let _t4 = 0usize as *const [u8]; //~ ERROR E0204
+    let _t5 = 0usize as *mut [u8]; //~ ERROR E0204
+    let _t6 = 0usize as *const str; //~ ERROR E0204
+    let _t7 = p as usize; //~ ERROR E0204
+    let _t8 = ps as usize; //~ ERROR E0204
+    let _t9 = p as% usize; //~ ERROR E0204
+    let _t10 = p as% *const [u8]; //~ ERROR E0204
+    let _t11 = p as? *const [u8]; //~ ERROR E0204
+    let _t12 = ap as *const [u8]; //~ ERROR E0204
+    let _t13 = p as *const [u8 align 16]; //~ ERROR E0204
+}
+
+fn main() -> i32 {
+    return 0;
+}

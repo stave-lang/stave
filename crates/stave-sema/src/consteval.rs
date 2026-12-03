@@ -672,9 +672,14 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
     fn range_check(&mut self, n: u32, l: Lit, t: TypeId) -> Option<()> {
         let icx = self.te.icx;
         if l.float {
-            if self.env.is_float(t) {
-                let f32_ = matches!(self.env.kind(t), TypeKind::Float(FloatBits::F32));
-                if !l.fval.is_finite() || f32_ && !(l.fval as f32).is_finite() {
+            if let TypeKind::Float(fb) = *self.env.kind(t) {
+                let wt = match fb {
+                    FloatBits::F16 => ids::F16,
+                    FloatBits::B16 => ids::BF16,
+                    FloatBits::F32 => ids::F32,
+                    FloatBits::F64 => ids::F64,
+                };
+                if !literals::float_fits(l.fval, wt) {
                     let (text, tn) = (icx.node_text(n).to_string(), self.show(t));
                     let d = mk(
                         "E0203",
@@ -965,8 +970,8 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         }
     }
 
-    /// Whether the evaluator casts a value of `from` to `to` with operator `op`: the
-    /// checker's rule (`expr::scalar_cast_ok`) on scalar types.
+    /// Whether the evaluator casts a value of `from` to `to` with operator `op`: plain identity,
+    /// or the checker's scalar cast rule (`expr::scalar_cast_ok`).
     fn castable(&mut self, op: u8, from: TypeId, to: TypeId) -> bool {
         let (fk, tk) = (self.env.kind(from).clone(), self.env.kind(to).clone());
         let scalar = |k: &TypeKind| {
@@ -975,7 +980,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         if !scalar(&fk) || !scalar(&tk) {
             return false;
         }
-        from == to || crate::expr::scalar_cast_ok(op, &fk, &tk)
+        (op == Term::KwAs as u8 && from == to) || crate::expr::scalar_cast_ok(self.env, op, &fk, &tk)
     }
 
     /// A literal at token `tok` (node `n`), `neg`: a folded unary minus.
@@ -989,7 +994,12 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         };
         let (lit, suffix) = if icx.is(tok, Term::IntLit) {
             let Some((mag, suf)) = literals::parse_int(text) else { return malformed(self) };
-            (Lit { mag, fval: mag as f64, neg, float: false, tok }, suf)
+            let fval = if matches!(suf, Suffix::Float(_)) {
+                literals::parse_int_f64(text).unwrap_or(mag as f64)
+            } else {
+                mag as f64
+            };
+            (Lit { mag, fval, neg, float: false, tok }, suf)
         } else {
             let Some((v, suf)) = literals::parse_float(text) else { return malformed(self) };
             (Lit { mag: 0, fval: v, neg, float: true, tok }, suf)
@@ -2086,5 +2096,72 @@ mod tests {
         assert_eq!(wrap_int(128, true, 8), -128);
         assert_eq!(wrap_int(-1, false, 8), 255);
         assert_eq!(wrap_int(-1, true, 64), -1);
+    }
+
+    #[test]
+    fn float_ranges_and_const_edge_ops() {
+        let (p, tc) = crate::expr::tests::load_mem(
+            "const OK_F16: f16 = 65504.0;\n\
+             const OK_BF16: bf16 = 3.39e38;\n\
+             const OK_WRAP: u32 = 5u32 as% u32;\n\
+             const OK_SAT: u32 = 5u32 as| u32;\n\
+             const MIN_SUM: i64 = -9223372036854775808i64 +| -9223372036854775808i64;\n\
+             const MIN_ISIZE: isize = -9223372036854775808isize +| -9223372036854775808isize;\n\
+             const NEG_ZERO_PROD: i32 = (-5i32) *| 0i32;\n\
+             const BAD_F16: f16 = 65505.0;\n\
+             const BAD_F16_INT: f16 = 100000f16;\n\
+             const BAD_BF16: bf16 = 3.4e38;\n\
+             const BAD_BF16_INT: bf16 = 1000000000000000000000000000000000000000bf16;\n\
+             const BAD_F32_BIG: f32 = 1000000000000000000000000000000000000000f32;\n\
+             const BAD_BOOL_CAST: bool = true as% bool;\n\
+             const BAD_CHAR_CAST: Option<char> = 'a' as? char;\n\
+             const BAD_FLOAT_CAST: f32 = 1.0f32 as% f32;\n\
+             const BAD_INT_TILDE: u32 = 1u32 as~ u32;\n\
+             fn sig_float_and_cast_len(\n\
+                 _f1: [u8; 65505.0f16 as| usize],\n\
+                 _f2: [u8; 100000f16 as| usize],\n\
+                 _b1: [u8; 3.4e38bf16 as| usize],\n\
+                 _b2: [u8; 1000000000000000000000000000000000000000bf16 as| usize],\n\
+                 _f3: [u8; 1000000000000000000000000000000000000000f32 as| usize],\n\
+                 _c1: [u8; (true as% bool) as usize],\n\
+                 _c2: [u8; ('a' as| char) as usize],\n\
+                 _c3: [u8; (1.0f32 as% f32) as usize],\n\
+                 _c4: [u8; 1u32 as~ u32],\n\
+             ) {}\n\
+             fn main() {}\n",
+        );
+        let cases = crate::expr::tests::diag_cases(&p, &tc);
+        let e203_f = cases.iter().filter(|&&c| c == ("E0203", "float")).count();
+        let e204 = cases.iter().filter(|&&(c, _)| c == "E0204").count();
+        assert_eq!(e203_f, 10, "{cases:?}");
+        assert_eq!(e204, 8, "{cases:?}");
+        assert_eq!(cases.len(), 18, "{cases:?}");
+
+        let const_sig = |name: &str| {
+            let d = (0..p.decls.len() as u32)
+                .map(crate::DeclId)
+                .find(|&d| p.decl(d).is_some_and(|x| p.strings.get(x.name) == name))
+                .unwrap();
+            match tc.sigs.get(d) {
+                crate::sigs::DeclSig::Const(c) => c.value.clone(),
+                other => panic!("expected const for {name}, got {other:?}"),
+            }
+        };
+        assert_eq!(const_sig("MIN_SUM"), Some(Val::Int(i64::MIN as i128)));
+        assert_eq!(const_sig("MIN_ISIZE"), Some(Val::Int(i64::MIN as i128)));
+        assert_eq!(const_sig("NEG_ZERO_PROD"), Some(Val::Int(0)));
+        for bad in [
+            "BAD_F16",
+            "BAD_F16_INT",
+            "BAD_BF16",
+            "BAD_BF16_INT",
+            "BAD_F32_BIG",
+            "BAD_BOOL_CAST",
+            "BAD_CHAR_CAST",
+            "BAD_FLOAT_CAST",
+            "BAD_INT_TILDE",
+        ] {
+            assert!(const_sig(bad).is_none(), "{bad} must not evaluate to a const value");
+        }
     }
 }

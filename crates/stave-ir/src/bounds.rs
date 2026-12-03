@@ -110,7 +110,9 @@ mod summary;
 
 use std::sync::Arc;
 
-use crate::ir::{Block, Body, Func, FuncId, Module, Op, Operand, Site, Span, Term, Value, ValueDef};
+use crate::ir::{
+    Block, Body, CastKind, Func, FuncId, Module, Op, Operand, Site, Span, Term, Value, ValueDef,
+};
 use crate::simd::VecOp;
 use crate::types::{IntBits, TypeId, TypeKey, TypeTable};
 use crate::verify::Dominators;
@@ -958,6 +960,20 @@ impl<'a> Cx<'a> {
         matches!(self.key(elem), Some(TypeKey::Array { .. } | TypeKey::Slice { .. }))
     }
 
+    /// `(raw, mutable, pointee_key)` of a slice/`str` pointer operand (`Operand::Str` is `&str`).
+    fn slice_ptr_parts(&self, o: Operand) -> Option<(bool, bool, &TypeKey)> {
+        static STR_KEY: TypeKey = TypeKey::Str;
+        if matches!(o, Operand::Str(_)) {
+            return Some((false, false, &STR_KEY));
+        }
+        let t = self.ty(o)?;
+        match self.key(t)? {
+            TypeKey::Ref { mutable, inner } => Some((false, *mutable, self.key(*inner)?)),
+            TypeKey::RawPtr { mutable, inner } => Some((true, *mutable, self.key(*inner)?)),
+            _ => None,
+        }
+    }
+
     /// The slice `s` whose element pointer `p` is: `p = slice.ptr s`, typed as a pointer to the
     /// element type of `s`.
     fn elem_ptr_of(&self, p: Operand) -> Option<Operand> {
@@ -971,13 +987,11 @@ impl<'a> Cx<'a> {
             TypeKey::Ref { inner, .. } | TypeKey::RawPtr { inner, .. } => *inner,
             _ => return None,
         };
-        let slice = match self.key(self.ty(s)?)? {
-            TypeKey::Ref { inner, .. } | TypeKey::RawPtr { inner, .. } => *inner,
-            _ => return None,
-        };
-        let elem_ok = match self.key(slice)? {
-            TypeKey::Slice { elem, .. } => *elem == pointee,
-            TypeKey::Str => self.key(pointee) == Some(&TypeKey::Int { signed: false, bits: IntBits::B8 }),
+        let elem_ok = match self.slice_ptr_parts(s)? {
+            (_, _, TypeKey::Slice { elem, .. }) => *elem == pointee,
+            (_, _, TypeKey::Str) => {
+                self.key(pointee) == Some(&TypeKey::Int { signed: false, bits: IntBits::B8 })
+            }
             _ => false,
         };
         elem_ok.then_some(s)
@@ -985,16 +999,50 @@ impl<'a> Cx<'a> {
 
     /// Whether operand `pos` of instruction `user` is a use of the element pointer of slice `s`
     /// that the audit accepts: the pointer operand of an element access (`addr.elem`, `vec.load`,
-    /// `vec.store`, each audited as an access of `s`), of a prefetch, of a cast to an int, or of
-    /// `slice.make` with `slice.len s` that keeps the slice's type as [`Cx::rebuild_type_ok`]
-    /// says. Every other use is refused.
+    /// `vec.store`, each audited as an access of `s`), of a prefetch, of a cast to an int or (via
+    /// exact cast to `*mut` element whose sole use is `slice.make`) a mutability cast between raw
+    /// slice/str pointers, or of `slice.make` with `slice.len s` that keeps the slice's type as
+    /// [`Cx::rebuild_type_ok`] says. Every other use is refused.
     fn elem_ptr_use(&self, user: u32, pos: usize, s: Operand) -> bool {
         let Some(&op) = self.b.insts.op.get(user as usize) else { return false };
         match (op, pos) {
             (Op::ElemAddr | Op::Vec(VecOp::Load | VecOp::Store) | Op::Prefetch(_), 0) => true,
-            (Op::Cast(_), 0) => {
+            (Op::Cast(kind), 0) => {
                 let t = self.b.insts.ty.get(user as usize).copied().flatten();
-                matches!(t.and_then(|t| self.key(t)), Some(TypeKey::Int { .. }))
+                match t.and_then(|t| self.key(t)) {
+                    Some(TypeKey::Int { .. }) => true,
+                    Some(TypeKey::RawPtr { mutable: true, inner: cast_elem }) if kind == CastKind::Exact => {
+                        let same_elem = self
+                            .b
+                            .args(user)
+                            .first()
+                            .and_then(|&p| self.ty(p))
+                            .and_then(|pt| self.key(pt))
+                            .is_some_and(|k| {
+                                matches!(
+                                    k,
+                                    TypeKey::Ref { inner, .. } | TypeKey::RawPtr { inner, .. }
+                                        if inner == cast_elem
+                                )
+                            });
+                        same_elem
+                            && self
+                                .b
+                                .insts
+                                .result
+                                .get(user as usize)
+                                .copied()
+                                .flatten()
+                                .and_then(|r| self.sole_use(r))
+                                .is_some_and(|(m, mpos)| {
+                                    mpos == 0
+                                        && self.b.insts.op.get(m as usize) == Some(&Op::SliceMake)
+                                        && self.b.args(m).get(1).is_some_and(|&n| self.is_len_of(n, s, None))
+                                        && self.rebuild_type_ok(m, s)
+                                })
+                    }
+                    _ => false,
+                }
             }
             (Op::SliceMake, 0) => {
                 self.b.args(user).get(1).is_some_and(|&n| self.is_len_of(n, s, None))
@@ -1006,19 +1054,21 @@ impl<'a> Cx<'a> {
 
     /// Whether `slice.make` instruction `m`, rebuilding slice `s` from its element pointer and
     /// length, keeps the type of `s` up to what lowering changes: the same element type (`str`
-    /// stays `str`), mutability kept or dropped, alignment kept or dropped, or raised only in the
-    /// form of `align_to` ([`Cx::align_to_form`]).
+    /// stays `str`), mutability kept or dropped (or raised between raw pointers at unchanged
+    /// alignment), alignment kept or dropped, or raised only in the form of `align_to`
+    /// ([`Cx::align_to_form`]).
     fn rebuild_type_ok(&self, m: u32, s: Operand) -> bool {
-        let parts = |t: TypeId| match self.key(t)? {
-            TypeKey::Ref { mutable, inner } | TypeKey::RawPtr { mutable, inner } => {
-                Some((*mutable, self.key(*inner)?))
-            }
+        let from = self.slice_ptr_parts(s);
+        let to = self.b.insts.ty.get(m as usize).copied().flatten().and_then(|t| match self.key(t)? {
+            TypeKey::Ref { mutable, inner } => Some((false, *mutable, self.key(*inner)?)),
+            TypeKey::RawPtr { mutable, inner } => Some((true, *mutable, self.key(*inner)?)),
             _ => None,
+        });
+        let (Some((from_raw, from_mut, from)), Some((to_raw, to_mut, to))) = (from, to) else {
+            return false;
         };
-        let from = self.ty(s).and_then(parts);
-        let to = self.b.insts.ty.get(m as usize).copied().flatten().and_then(parts);
-        let (Some((from_mut, from)), Some((to_mut, to))) = (from, to) else { return false };
-        if to_mut && !from_mut {
+        let raw_upgrade = to_mut && !from_mut;
+        if raw_upgrade && !(from_raw && to_raw) {
             return false;
         }
         match (from, to) {
@@ -1026,6 +1076,7 @@ impl<'a> Cx<'a> {
             (TypeKey::Slice { elem: a, align: x }, TypeKey::Slice { elem: b, align: y }) => {
                 a == b
                     && match y {
+                        _ if raw_upgrade => x == y,
                         None => true,
                         Some(y) => x == &Some(*y) || self.align_to_form(m, s, *y),
                     }

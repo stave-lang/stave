@@ -1,0 +1,33 @@
+//~ STDOUT const_sat_edges.stdout
+//~ EXIT 0
+// Const saturating addition at `i64`/`isize` minimum stays negative (`MIN`), and const saturating
+// multiplication by zero produces non-negative zero.
+import std.io;
+
+const ADD_I64: i64 = -9223372036854775808i64 +| -9223372036854775808i64;
+const ADD_ISIZE: isize = -9223372036854775808isize +| -9223372036854775808isize;
+const MUL_Z1: i32 = (-5i32) *| 0i32;
+const MUL_Z2: i32 = 0i32 *| (-5i32);
+const MUL_Z_I64: i64 = (-9223372036854775808i64) *| 0i64;
+const MUL_SAT_NEG: i64 = (-(1i64 << 32)) *| (1i64 << 32);
+const MUL_POS: i32 = (-5i32) *| (-5i32);
+const Z_LT: bool = ((-5i32) *| 0i32) < 0i32;
+
+fn id_i64(x: i64) -> i64 {
+    return x;
+}
+
+fn id_i32(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> i32 {
+    let arr: [u8; if ((-5i32) *| 0i32) == 0 && (-9223372036854775808i64 +| -9223372036854775808i64) < 0 then 3 else 1] = [10, 20, 30];
+    let n = arr.len();
+    let r_add = id_i64(-9223372036854775808) +| id_i64(-9223372036854775808);
+    let r_mz = id_i32(-5) *| id_i32(0);
+    let r_sat = id_i64(-(1i64 << 32)) *| id_i64(1i64 << 32);
+    io.print(f"{ADD_I64} {ADD_ISIZE} {MUL_Z1} {MUL_Z2} {MUL_Z_I64} {MUL_SAT_NEG} {MUL_POS} {Z_LT} {n}\n");
+    io.print(f"{r_add} {r_mz} {r_sat}\n");
+    return 0;
+}

@@ -1,0 +1,47 @@
+//~ CHECK-ONLY
+// Non-plain cast operators (`as%`, `as|`, `as~`, `as?`) to the identical type only succeed
+// when that operator is valid for those scalar or lane types.
+fn ok(x: u32, f: f32, r: &u32, s: &[u8], m: mask32x4, v: f32x4, iv: i32x4) {
+    let a: u32 = x as% u32;
+    let b: u32 = x as| u32;
+    let c: Option<u32> = x as? u32;
+    let d: f32 = f as~ f32;
+    let e: Option<f32> = f as? f32;
+    let g: i32x4 = iv as% i32x4;
+    let h: f32x4 = v as~ f32x4;
+    let i: Option<f32x4> = v as? f32x4;
+    let k: &u32 = r as &u32;
+    let l: &[u8] = s as &[u8];
+    let n: mask32x4 = m as mask32x4;
+}
+
+const C_OK1: u32 = 5u32 as% u32;
+const C_OK2: u32 = 5u32 as| u32;
+const C_OK3: f32 = 1.5f32 as~ f32;
+
+const C_BOOL: bool = true as% bool;        //~ ERROR E0204
+const C_CHAR: Option<char> = 'a' as? char; //~ ERROR E0204
+const C_FLT: f32 = 1.0f32 as% f32;         //~ ERROR E0204
+const C_INT: u32 = 1u32 as~ u32;           //~ ERROR E0204
+
+fn bad(r: &u32, s: &[u8], p: *const u8, b: bool, ch: char, f: f32, u: u32, m: mask32x4, v: f32x4, iv: i32x4) {
+    let e1 = r as? &u32;      //~ ERROR E0204
+    let e2 = r as% &u32;      //~ ERROR E0204
+    let e3 = s as? &[u8];     //~ ERROR E0204
+    let e4 = p as% *const u8; //~ ERROR E0204
+    let e5 = b as% bool;      //~ ERROR E0204
+    let e6 = b as? bool;      //~ ERROR E0204
+    let e7 = ch as? char;     //~ ERROR E0204
+    let e8 = ch as| char;     //~ ERROR E0204
+    let e9 = f as% f32;       //~ ERROR E0204
+    let e10 = f as| f32;      //~ ERROR E0204
+    let e11 = u as~ u32;      //~ ERROR E0204
+    let e12 = m as% mask32x4; //~ ERROR E0204
+    let e13 = m as? mask32x4; //~ ERROR E0204
+    let e14 = v as% f32x4;    //~ ERROR E0204
+    let e15 = iv as~ i32x4;   //~ ERROR E0204
+}
+
+fn main() -> i32 {
+    return 0;
+}

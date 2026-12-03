@@ -472,7 +472,7 @@ impl lw.Lower {
     // Pointer v of type src as type dst (a cast when the IR types differ).
     pub fn convert_ptr(&mut self, v: u64, src: u32, dst: u32) -> u64 {
         if src == dst { return v; }
-        let (inner, _, _) = self.pointee(dst);
+        let (inner, want_mut, want_raw) = self.pointee(dst);
         if inner == NONE { return v; }
         let tag = self.tab.tag_of(inner);
         if tag != types.TK_SLICE && tag != types.TK_STR { return self.op1(ir_text_terminals.IR_T_KW_CAST, dst, v); }
@@ -481,7 +481,11 @@ impl lw.Lower {
         let elem = if tag == types.TK_SLICE then self.tab.a_of(inner) else self.t_int(false, types.W_8);
         let us = self.t_usize();
         let ep = self.t_ref(mutable, elem);
-        let p = self.op1(ir_text_terminals.IR_T_SLICE_DOT_PTR, ep, v);
+        let mut p = self.op1(ir_text_terminals.IR_T_SLICE_DOT_PTR, ep, v);
+        if want_mut && !mutable && want_raw {
+            let rp = self.t_ptr(true, elem);
+            p = self.op1(ir_text_terminals.IR_T_KW_CAST, rp, p);
+        }
         let n = self.op1(ir_text_terminals.IR_T_SLICE_DOT_LEN, us, v);
         return self.op2(ir_text_terminals.IR_T_SLICE_DOT_MAKE, dst, p, n);
     }

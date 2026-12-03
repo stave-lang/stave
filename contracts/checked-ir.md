@@ -342,11 +342,13 @@ step stops before the next.
    `p = slice.ptr s` of a slice is an access of `s` (refused when the elements of `s` are arrays
    or slices); one through any other reference or raw pointer to an array or slice is checked
    against that type's length. A `slice.ptr` result points to the slice's element type, and its
-   every use is such an access of its slice, a prefetch, a cast to an int, or `slice.make` of it
+   every use is such an access of its slice, a prefetch, a cast to an int, `slice.make` of it
    with `slice.len s` whose type is that of `s` with mutability or alignment dropped (raised
-   alignment only as the `Some` of `align_to`'s `select`); any other is refused as an unguarded
-   access. An `addr.elem` on a raw pointer to one element that is, through pointer-to-pointer
-   casts, the result of a `load` or a call is pointer arithmetic, the `unsafe` code's own
+   alignment only as the `Some` of `align_to`'s `select`), or an exact `cast` to a `*mut` element
+   pointer whose sole use is `slice.make` rebuilding a `*mut` slice/str raw pointer from a raw
+   slice/str pointer with `slice.len s` and matching alignment; any other is refused as an
+   unguarded access. An `addr.elem` on a raw pointer to one element that is, through
+   pointer-to-pointer casts, the result of a `load` or a call is pointer arithmetic, the `unsafe`
    obligation, and no access; any other access through a pointer to one element is refused. At
    level `opt` no audit runs: the release passes inline calls and substitute arguments for
    params, and the audit takes facts from calls and params.
@@ -479,8 +481,10 @@ data). The verifier checks, after an instruction's typing:
 - No instruction makes a mutable pointer from a shared one: an instruction whose result is a
   mutable pointer has no shared pointer operand (else `mutable pointer from a shared pointer
   operand`). So `addr.field`, `addr.enum_field`, `addr.elem`, `slice.ptr`, and `slice.make` keep
-  or drop the mutability of their pointer operand. Exempt are the instructions whose pointer
-  operands are not where the result points, and the casts `unsafe` code writes:
+  or drop the mutability of their pointer operand (except `slice.make` rebuilding a `*mut` raw
+  slice/str pointer from an exact `*mut` cast of `slice.ptr` of a raw slice/str pointer). Exempt are
+  the instructions whose pointer operands are not where the result points, and the casts `unsafe`
+  code writes:
   - `call`, `call.ind`, `intrinsic.<name>`: the operands are arguments, the result has the
     callee's or the signature's type (a callee's body is verified on its own);
   - `load`: the result is a stored pointer, whose type the `store` that wrote it was checked

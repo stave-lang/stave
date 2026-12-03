@@ -1,0 +1,133 @@
+// Tests of `typeck`, `sigs`, and `tc_builtins` parity for non-plain identity casts, malformed
+// and mismatched-suffix slice alignments and const generic args, Adt error propagation,
+// `mask.to_vec` size exclusion, and `bf16`/float-suffixed int literal checks.
+import diag;
+import diag_sigs;
+import diag_tc;
+import dump;
+import intern;
+import kinds;
+import sigs;
+import tc_builtins;
+import test_kit;
+import typeck;
+import ir.types;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn check_diags(src: &str) -> (diag.Diags, vec.Vec<u8>) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    k.file(s, "core", "pub enum Option<T> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n");
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    debug.assert(!d.bad.get(), "valid diagnostic rows");
+    let mut msg = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut msg);
+        msg.push(10);
+    }
+    return (d, msg);
+}
+
+test fn mask_to_vec_rejects_pointer_sized_ints() {
+    let mut c = intern.Cands.new();
+    c.push(mem.str_bytes("to_vec"));
+    let st = intern.rank(&c);
+    let mut sid: u32 = tc_builtins.NONE;
+    for s in 0..st.len() {
+        if st.text(s).eq(mem.str_bytes("to_vec")) { sid = s as% u32; }
+    }
+    let bt = tc_builtins.table(&st, 7);
+    let mut tab = types.Table.new();
+    let m64x2 = tab.key(types.TK_MASK, 64, 2);
+    let u64_ = tab.int(false, types.W_64);
+    let i64_ = tab.int(true, types.W_64);
+    let us = tab.usize_t();
+    let is_ = tab.int(true, types.W_SIZE);
+    let b = bt.method(&tab, m64x2, sid);
+
+    let r_u64 = bt.targs_ret(&mut tab, b, m64x2, &[types.GA_TYPE, u64_, 0]);
+    let r_i64 = bt.targs_ret(&mut tab, b, m64x2, &[types.GA_TYPE, i64_, 0]);
+    let r_us = bt.targs_ret(&mut tab, b, m64x2, &[types.GA_TYPE, us, 0]);
+    let r_is = bt.targs_ret(&mut tab, b, m64x2, &[types.GA_TYPE, is_, 0]);
+    debug.assert(r_u64 == tab.key(types.TK_VECTOR, u64_, 2) && r_i64 == tab.key(types.TK_VECTOR, i64_, 2), "u64/i64 accepted");
+    debug.assert(r_us == tc_builtins.NONE && r_is == tc_builtins.NONE, "usize/isize rejected");
+
+    let (d_ok, _) = check_diags("fn ok(m: mask64x2, n: mask32x4) {\n    let a = m.to_vec::<u64>();\n    let b = m.to_vec::<i64>();\n    let c = n.to_vec::<u32>();\n}\nfn main() {}\n");
+    debug.assert(d_ok.len() == 0, "valid mask to_vec");
+
+    let (d_bad, _) = check_diags("fn bad(m: mask64x2, n: mask32x4) {\n    let a = m.to_vec::<usize>();\n    let b = m.to_vec::<isize>();\n    let c = n.to_vec::<usize>();\n}\nfn main() {}\n");
+    debug.assert(d_bad.len() == 3, "usize/isize to_vec fail with E0208");
+    for i in 0..d_bad.len() {
+        debug.assert(d_bad.code.as_slice()[i] == 208, "E0208 expected");
+    }
+}
+
+test fn body_nonplain_identity_casts() {
+    let (d_ok, _) = check_diags("fn ok(x: u32, f: f32, r: &u32, s: &[u8], m: mask32x4, v: f32x4, i: i32x4) {\n    let a: u32 = x as% u32;\n    let b: u32 = x as| u32;\n    let c: Option<u32> = x as? u32;\n    let d: f32 = f as~ f32;\n    let e: Option<f32> = f as? f32;\n    let g: Option<f32x4> = v as? f32x4;\n    let h: i32x4 = i as% i32x4;\n    let k: &u32 = r as &u32;\n    let l: &[u8] = s as &[u8];\n    let n: mask32x4 = m as mask32x4;\n}\nfn main() {}\n");
+    debug.assert(d_ok.len() == 0, "valid identity casts accepted");
+
+    let (d_bad, _) = check_diags("fn bad(r: &u32, s: &[u8], p: *const u8, b: bool, f: f32, ch: char, m: mask32x4, v: f32x4) {\n    let c1 = r as? &u32;\n    let c2 = s as? &[u8];\n    let c3 = p as% *const u8;\n    let c4 = b as% bool;\n    let c5 = f as% f32;\n    let c6 = ch as? char;\n    let c7 = m as% mask32x4;\n    let c8 = v as% f32x4;\n}\nfn main() {}\n");
+    debug.assert(d_bad.len() == 8, "all invalid non-plain identity casts fail");
+    for i in 0..d_bad.len() {
+        debug.assert(d_bad.code.as_slice()[i] == 204, "E0204 expected");
+    }
+}
+
+test fn slice_align_const_args_and_float_literals() {
+    let (d_ok, _) = check_diags("struct Tag<const N: u8> { v: u8 }\nstruct Pair<const N: usize> { v: u8 }\nfn ok(s: &[u8 align 16], t: Tag<5u8>, q: Pair<4usize>) -> u8 {\n    let a: bf16 = 3.39e38;\n    let b: f16 = 65504f16;\n    return t.v + q.v;\n}\nfn main() {}\n");
+    debug.assert(d_ok.len() == 0, "valid slice align, const args, and float bounds");
+
+    let (d_mal, _) = check_diags("struct Tag<const N: u8> { v: u8 }\nfn bad_align(a: &[u8 align 16abc], b: &[u8 align 16u8], c: &[u8 align 16f32]) {}\nfn no_cascade(x: Tag<5abc>) -> Tag<5abc> {\n    let y: Tag<5abc> = x;\n    return y;\n}\nfn main() {}\n");
+    debug.assert(d_mal.len() == 6, "3 bad align + 3 bad Tag literals without E0201 cascade");
+    for i in 0..d_mal.len() {
+        debug.assert(d_mal.code.as_slice()[i] == 203, "E0203 expected");
+    }
+
+    let (d_suf, _) = check_diags("struct Tag<const N: u8> { v: u8 }\nfn bad(a: Tag<5u16>, b: Tag<5f32>) {}\nfn main() {}\n");
+    debug.assert(d_suf.len() == 2, "mismatched const arg literal suffixes produce E0201");
+    for i in 0..d_suf.len() {
+        debug.assert(d_suf.code.as_slice()[i] == 201, "E0201 expected");
+    }
+
+    let (d_flt, _) = check_diags("fn bad() {\n    let a = 100000f16;\n    let b = 1000000000000000000000000000000000000000bf16;\n    let c = 1000000000000000000000000000000000000000f32;\n    let d: bf16 = 3.4e38;\n}\nfn main() {}\n");
+    debug.assert(d_flt.len() == 4, "all out-of-range float literals produce E0203");
+    for i in 0..d_flt.len() {
+        debug.assert(d_flt.code.as_slice()[i] == 203, "E0203 expected");
+    }
+}
+
+test fn error_adt_cascades_braced_arg_and_fat_ptr_casts() {
+    let (d_err_adt, _) = check_diags("struct S<const N: usize> { x: [u8; 2], o: Option<u8> }\nimpl<const N: usize> S<N> { fn m(&self) -> u8 { return 0; } }\nfn f(a: S<5abc>) -> u8 {\n    let _x = a.x;\n    let _xi = a.x[0];\n    let _m = a.missing;\n    let _n = a.no_method();\n    let _v = a.m();\n    match a.o {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn main() {}\n");
+    debug.assert(d_err_adt.len() == 1 && d_err_adt.code.as_slice()[0] == 203, "error ADT arg reports once without cascading E0208");
+
+    let (d_stag, _) = check_diags("struct STag<const N: i8> { v: u8 }\nfn f(a: STag<{-5abc}>) {}\nfn main() {}\n");
+    debug.assert(d_stag.len() == 1 && d_stag.code.as_slice()[0] == 201, "braced bad arg on non-unsigned const param suppresses duplicate E0203");
+
+    let (d_bi, _) = check_diags("fn f(v: f32x4, m: mask32x4, s: &[u8]) {\n    let _a = v.bitcast::<u32x2>();\n    let _b = m.rewiden::<12>();\n    let _c = s.align_to::<u32>();\n}\nfn main() {}\n");
+    debug.assert(d_bi.len() == 3, "invalid shaped builtin turbofish emits E0208");
+    for i in 0..d_bi.len() {
+        debug.assert(d_bi.code.as_slice()[i] == 208, "E0208 expected on shaped builtin turbofish");
+    }
+
+    let (d_fat_ok, _) = check_diags("fn ok(p: *const [u8], mp: *mut [u8], ps: *const str, mps: *mut str) {\n    let _a: *mut [u8] = p as *mut [u8];\n    let _b: *const [u8] = mp as *const [u8];\n    let _c: *mut str = ps as *mut str;\n    let _d: *const str = mps as *const str;\n}\nfn main() {}\n");
+    debug.assert(d_fat_ok.len() == 0, "fat raw pointer mutability casts allowed");
+
+    let (d_fat_bad, _) = check_diags("fn bad(p: *const [u8], ps: *const str) {\n    let _a = p as *const u8;\n    let _b = ps as *const u8;\n    let _c = 0usize as *const [u8];\n    let _d = p as usize;\n    let _e = p as% usize;\n    let _f = p as? *const [u8];\n    let _g = p as% *const [u8];\n}\nfn main() {}\n");
+    debug.assert(d_fat_bad.len() == 7, "all invalid fat raw pointer casts rejected with E0204");
+    for i in 0..d_fat_bad.len() {
+        debug.assert(d_fat_bad.code.as_slice()[i] == 204, "E0204 expected");
+    }
+}

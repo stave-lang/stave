@@ -493,7 +493,7 @@ impl Builtins {
         if k == K_BITCAST || k == K_TO_VEC {
             if gk != types.GA_TYPE { return NONE; }
             if k == K_BITCAST { return if tab.tag_of(gx) == types.TK_VECTOR && vec_bytes(tab, gx) == vec_bytes(tab, c) then gx else NONE; }
-            if tab.tag_of(gx) != types.TK_INT || tab.int_bits(gx) != tab.a_of(c) { return NONE; }
+            if tab.tag_of(gx) != types.TK_INT || tab.b_of(gx) == types.W_SIZE || tab.int_bits(gx) != tab.a_of(c) { return NONE; }
             return tab.key(types.TK_VECTOR, gx, tab.b_of(c));
         }
         if gk != types.GA_VALUE { return NONE; }
