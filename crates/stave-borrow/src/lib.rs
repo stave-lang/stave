@@ -268,7 +268,7 @@ fn check_body(prog: &Program, tc: &Typeck, tb: &TypedBody, br: &Brackets, opts: 
         let list: Vec<(u32, bool)> = sig.origins.iter().map(|o| (o.param, o.copy)).collect();
         match from {
             Some(s) => cfg::RetCheck::From(list, s, clause.is_some()),
-            None => cfg::RetCheck::None,
+            None => return One::broken("a ref-like return without a span"),
         }
     } else {
         cfg::RetCheck::None

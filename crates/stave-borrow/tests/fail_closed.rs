@@ -6,6 +6,8 @@
 use std::path::Path;
 
 use stave_borrow::Options;
+use stave_sema::sigs::{DeclSig, ParamOrigin};
+use stave_sema::types::ids;
 use stave_sema::{BindingRef, Config, DeclId, DeclKind, Program, Res, Target, Typeck, TypedBody};
 
 /// `through_const` reads a field through a binding of a pattern over a field of a const;
@@ -16,6 +18,12 @@ const SRC: &str = "import std.fmt;
 struct Inner { x: u32 }
 struct Limits { inner: Inner }
 struct Settings { limits: Limits }
+view struct Box { r: &u32 }
+
+impl Box {
+    fn get(&self) -> &u32 from self { return self.r; }
+    fn put(&mut self from v, v: &u32) { self.r = v; }
+}
 
 const NAME: &str = \"stave\";
 const SETTINGS: Settings = Settings.{ limits: Limits.{ inner: Inner.{ x: 4 } } };
@@ -23,6 +31,25 @@ const SETTINGS: Settings = Settings.{ limits: Limits.{ inner: Inner.{ x: 4 } } }
 fn field(p: &Inner) -> u32 { return p.x; }
 
 fn element(xs: &[u32]) -> u32 { return xs[0]; }
+
+fn ret_ref() -> &str { return \"ok\"; }
+
+fn call_id(x: u32) -> u32 { return x; }
+
+fn direct_caller(x: u32) -> u32 { return call_id(x); }
+
+fn method_caller(b: &Box) -> u32 { return *b.get(); }
+
+fn fn_val_caller(f: fn(u32) -> u32, x: u32) -> u32 { return f(x); }
+
+fn store_fn(b: &mut Box from v, v: &u32) { b.r = v; }
+
+fn store_caller(b: &mut Box from v, v: &u32) { store_fn(b, v); }
+
+fn try_opt(o: Option<u32>) -> Option<u32> {
+    let v = o?;
+    return Option.Some(v);
+}
 
 fn constants() -> usize { return \"abc\".len() + NAME.len(); }
 
@@ -78,6 +105,20 @@ fn load() -> (Program, Typeck) {
     let d = tc.all_diagnostics(&p);
     assert!(d.is_empty(), "{}", stave_diag::emit_human(&d, &p.source_map).unwrap_or_default());
     (p, tc)
+}
+
+/// The root package's method `name`.
+fn root_method(p: &Program, name: &str) -> DeclId {
+    (0..p.decls.len() as u32)
+        .map(DeclId)
+        .find(|&d| {
+            p.decl(d).is_some_and(|x| {
+                x.kind == DeclKind::Method
+                    && p.strings.get(x.name) == name
+                    && p.module(x.module).is_some_and(|m| p.packages[m.package.idx()].is_root)
+            })
+        })
+        .expect(name)
 }
 
 /// The root package's fn `name`.
@@ -214,4 +255,135 @@ fn no_fixpoint_within_the_round_bound_is_internal() {
     assert!(bc.internal.iter().all(|x| x.0 != d), "{:?}", bc.internal);
     let bc = stave_borrow::check(&p, &tc, Options::default());
     assert!(bc.internal.is_empty(), "{:?}", bc.internal);
+}
+
+#[test]
+fn missing_or_unexpected_call_targets_signatures_and_ret_span_fail_closed() {
+    let (p, mut tc) = load();
+    let d_field = root_fn(&p, "field");
+    let d_ret_ref = root_fn(&p, "ret_ref");
+    let d_call_id = root_fn(&p, "call_id");
+    let d_direct = root_fn(&p, "direct_caller");
+    let d_get = root_method(&p, "get");
+    let d_method = root_fn(&p, "method_caller");
+    let d_fn_val = root_fn(&p, "fn_val_caller");
+    let d_store_fn = root_fn(&p, "store_fn");
+    let d_store_caller = root_fn(&p, "store_caller");
+    let d_try = root_fn(&p, "try_opt");
+
+    // Missing Target::Fn on `call_id(x)`
+    {
+        let i = tc.bodies.iter().position(|b| b.decl == d_direct).unwrap();
+        let saved = tc.bodies[i].targets.clone();
+        tc.bodies[i].targets.retain(|(_, t)| !matches!(t, Target::Fn { .. }));
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert_eq!(bc.internal, [(d_direct, "a call without a target")]);
+        tc.bodies[i].targets = saved;
+    }
+
+    // Unexpected Target on `call_id(x)`
+    {
+        let i = tc.bodies.iter().position(|b| b.decl == d_direct).unwrap();
+        let saved = tc.bodies[i].targets.clone();
+        for (_, t) in &mut tc.bodies[i].targets {
+            if matches!(t, Target::Fn { .. }) {
+                *t = Target::Global { decl: d_field };
+            }
+        }
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert_eq!(bc.internal, [(d_direct, "a call with an unexpected target")]);
+        tc.bodies[i].targets = saved;
+    }
+
+    // Missing fn_sig in `direct_call`
+    {
+        let saved = tc.sigs.decls[d_call_id.idx()].clone();
+        tc.sigs.decls[d_call_id.idx()] = DeclSig::None;
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert!(bc.internal.contains(&(d_direct, "a call to a fn without a signature")), "{:?}", bc.internal);
+        tc.sigs.decls[d_call_id.idx()] = saved;
+    }
+
+    // Out-of-range param index in `sig_stores`
+    {
+        let saved = tc.sigs.decls[d_store_fn.idx()].clone();
+        if let DeclSig::Fn(sig) = &mut tc.sigs.decls[d_store_fn.idx()] {
+            sig.param_origins.push(ParamOrigin { target: 99, source: 0, copy: false });
+        }
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert_eq!(bc.internal, [(d_store_caller, "a call store whose parameter index is out of range")]);
+        tc.sigs.decls[d_store_fn.idx()] = saved;
+    }
+
+    // Missing Target::Method on `b.get()`
+    {
+        let i = tc.bodies.iter().position(|b| b.decl == d_method).unwrap();
+        let saved = tc.bodies[i].targets.clone();
+        tc.bodies[i].targets.retain(|(_, t)| !matches!(t, Target::Method { .. }));
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert_eq!(bc.internal, [(d_method, "a method call without a target")]);
+        tc.bodies[i].targets = saved;
+    }
+
+    // Unexpected Target on `b.get()`
+    {
+        let i = tc.bodies.iter().position(|b| b.decl == d_method).unwrap();
+        let saved = tc.bodies[i].targets.clone();
+        for (_, t) in &mut tc.bodies[i].targets {
+            if matches!(t, Target::Method { .. }) {
+                *t = Target::Field { decl: d_field, index: 0, derefs: 0 };
+            }
+        }
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert_eq!(bc.internal, [(d_method, "a method call with an unexpected target")]);
+        tc.bodies[i].targets = saved;
+    }
+
+    // Missing method signature in `method_call`
+    {
+        let saved = tc.sigs.decls[d_get.idx()].clone();
+        tc.sigs.decls[d_get.idx()] = DeclSig::None;
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert!(bc.internal.contains(&(d_method, "a method call without a signature")), "{:?}", bc.internal);
+        tc.sigs.decls[d_get.idx()] = saved;
+    }
+
+    // Non-fn local type at `Target::FnValue`
+    {
+        let saved = tc.sigs.decls[d_fn_val.idx()].clone();
+        if let DeclSig::Fn(sig) = &mut tc.sigs.decls[d_fn_val.idx()] {
+            sig.params[0] = ids::U32;
+        }
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert!(
+            bc.internal.contains(&(d_fn_val, "a call through a value of non-fn type")),
+            "{:?}",
+            bc.internal
+        );
+        tc.sigs.decls[d_fn_val.idx()] = saved;
+    }
+
+    // Ref-like return missing both `from` clause and `ret_span` (`RetCheck`)
+    {
+        let saved = tc.sigs.decls[d_ret_ref.idx()].clone();
+        if let DeclSig::Fn(sig) = &mut tc.sigs.decls[d_ret_ref.idx()] {
+            sig.ret_span = None;
+        }
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert_eq!(bc.internal, [(d_ret_ref, "a ref-like return without a span")]);
+        tc.sigs.decls[d_ret_ref.idx()] = saved;
+    }
+
+    // Unknown `?` ADT type
+    {
+        let saved_opt = tc.sigs.lang.option;
+        tc.sigs.lang.option = DeclId::NONE;
+        let bc = stave_borrow::check(&p, &tc, Options::default());
+        assert!(
+            bc.internal.contains(&(d_try, "`?` over a type that is neither `Option` nor `Result`")),
+            "{:?}",
+            bc.internal
+        );
+        tc.sigs.lang.option = saved_opt;
+    }
 }

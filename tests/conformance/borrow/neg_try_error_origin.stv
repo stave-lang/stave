@@ -1,0 +1,59 @@
+//~ CHECK-ONLY
+// When `Result<T, E>` has a ref-like error type `E`, `?` must preserve `E`'s origins on the early
+// return path and reject escaping locals (E0512) and uncovered parameter origins (E0510).
+static STAT: u32 = 1;
+
+view struct Hold {
+    r: &u32,
+}
+
+fn err_ref_local() -> Result<u32, &u32> {
+    let local: u32 = 1u32;
+    let r: Result<u32, &u32> = Result.Err(&local);
+    let _ = r?; //~ ERROR E0512
+    return Result.Ok(0u32);
+}
+
+fn err_view_local() -> Result<u32, Hold> {
+    let local: u32 = 2u32;
+    let r: Result<u32, Hold> = Result.Err(Hold.{ r: &local });
+    let _ = r?; //~ ERROR E0512
+    return Result.Ok(0u32);
+}
+
+fn err_ref_param_no_from(p: &u32) -> Result<u32, &u32> {
+    let r: Result<u32, &u32> = Result.Err(p);
+    let _ = r?; //~ ERROR E0510
+    return Result.Ok(0u32);
+}
+
+fn err_view_param_no_from(p: &u32) -> Result<u32, Hold> {
+    let r: Result<u32, Hold> = Result.Err(Hold.{ r: p });
+    let _ = r?; //~ ERROR E0510
+    return Result.Ok(0u32);
+}
+
+fn err_generic_view_no_from<E: view>(r: Result<u32, E>) -> Result<u32, E> {
+    let _ = r?; //~ ERROR E0510
+    return Result.Ok(0u32);
+}
+
+fn err_ref_ensures() -> Result<u32, &u32> ensures(true) {
+    let local: u32 = 3u32;
+    let r: Result<u32, &u32> = Result.Err(&local);
+    let _ = r?; //~ ERROR E0512
+    return Result.Ok(0u32);
+}
+
+fn err_closure_local() -> fn() -> Result<u32, &u32> {
+    return fn() -> Result<u32, &u32> {
+        let local: u32 = 4u32;
+        let r: Result<u32, &u32> = Result.Err(&local);
+        let _ = r?; //~ ERROR E0512
+        return Result.Ok(0u32);
+    };
+}
+
+fn main() -> i32 {
+    return 0;
+}
