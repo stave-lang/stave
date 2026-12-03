@@ -172,6 +172,10 @@ impl Cg<'_, '_> {
                 let r = self.take_g(a)?;
                 self.bind_g(v, r)
             }
+            (Sk::Bool, Sk::Bool) if kind == CastKind::Exact => {
+                let r = self.take_g(a)?;
+                self.bind_g(v, r)
+            }
             _ => Err(unsup(format!("cast {from:?} -> {to:?}"))),
         }
     }
@@ -309,6 +313,10 @@ impl Cg<'_, '_> {
     }
 
     fn float_to_float(&mut self, ff: FloatBits, tf: FloatBits, a: Operand, v: Value) -> Res<()> {
+        if ff == tf && matches!(ff, FloatBits::F16 | FloatBits::B16) {
+            let r = self.take_g(a)?;
+            return self.bind_g(v, r);
+        }
         let tp = prec(tf)?;
         match ff {
             FloatBits::F16 | FloatBits::B16 => {
@@ -358,6 +366,11 @@ impl Cg<'_, '_> {
                 let (d, off, _) = self.option_home(rt, some, v)?;
                 self.float_try_int(r, t, lnone, lsome)?;
                 (Payload::G(r, gbytes(pcls)), d, off)
+            }
+            (Sk::Float(ff), Sk::Float(tf)) if ff == tf && matches!(ff, FloatBits::F16 | FloatBits::B16) => {
+                let r = self.read_g(a)?;
+                let (d, off, _) = self.option_home(rt, some, v)?;
+                (Payload::G(r, 2), d, off)
             }
             (Sk::Float(ff), Sk::Float(tf)) => {
                 let tp = prec(tf)?;

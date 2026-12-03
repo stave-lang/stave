@@ -106,7 +106,7 @@ use std::fmt;
 use rustc_hash::FxHashMap;
 use stave_ir::layout::Layouts;
 use stave_ir::text::Level;
-use stave_ir::{Func, FuncId, Known, Module, Operand, Site, VerifyError};
+use stave_ir::{Body, Func, FuncId, Known, Module, Operand, Site, Term, VerifyError};
 use stave_obj::{
     FileId, FuncCode, ImageBuilder, Machine, ObjError, ObjectImage, SourceFile, StackUse, SymbolId,
 };
@@ -388,6 +388,56 @@ fn find_main(m: &Module, o: &Options) -> Option<FuncId> {
     o.main.filter(|&f| m.func(f).is_some_and(|x| x.body.is_some()))
 }
 
+fn bodiless_operand(body: &Body, func_sym: &[Option<SymbolId>]) -> Option<FuncId> {
+    let bad = |o: Operand| match o {
+        Operand::Func(g) if func_sym.get(g.index()).copied().flatten().is_none() => Some(g),
+        _ => None,
+    };
+    for bd in &body.blocks {
+        for i in bd.insts.indices() {
+            for &o in body.args(i) {
+                if let Some(g) = bad(o) {
+                    return Some(g);
+                }
+            }
+        }
+        match bd.term {
+            Term::Cbr { cond: o, .. } | Term::Switch { scrut: o, .. } | Term::Ret(Some(o)) => {
+                if let Some(g) = bad(o) {
+                    return Some(g);
+                }
+            }
+            _ => {}
+        }
+        match bd.term {
+            Term::Br(t) => {
+                if let Some(g) = body.target_args(&t).iter().copied().find_map(bad) {
+                    return Some(g);
+                }
+            }
+            Term::Cbr { then, els, .. } => {
+                for t in [then, els] {
+                    if let Some(g) = body.target_args(&t).iter().copied().find_map(bad) {
+                        return Some(g);
+                    }
+                }
+            }
+            Term::Switch { cases, default, .. } => {
+                for c in body.switch_cases(cases) {
+                    if let Some(g) = body.target_args(&c.target).iter().copied().find_map(bad) {
+                        return Some(g);
+                    }
+                }
+                if let Some(g) = body.target_args(&default).iter().copied().find_map(bad) {
+                    return Some(g);
+                }
+            }
+            _ => {}
+        }
+    }
+    body.operands.iter().copied().find_map(bad)
+}
+
 /// Declares and defines everything of `m` in `b`: functions, strings, stubs, and the site table.
 /// The PC table is declared but defined by [`link`] (it needs final function addresses).
 pub fn emit_module(m: &Module, o: &Options, b: &mut ImageBuilder) -> Result<Emitted, Error> {
@@ -410,17 +460,13 @@ pub fn emit_module(m: &Module, o: &Options, b: &mut ImageBuilder) -> Result<Emit
     }
     // Calls / fn values naming a function without a body cannot be linked statically.
     for f in &order {
-        if let Some(body) = &m.funcs[f.index()].body {
-            for o in &body.operands {
-                if let Operand::Func(g) = o
-                    && func_sym.get(g.index()).copied().flatten().is_none()
-                {
-                    return Err(Error::Unsupported {
-                        func: Some(*f),
-                        what: stave_ir::link::bodiless_reference(m, *g),
-                    });
-                }
-            }
+        if let Some(body) = &m.funcs[f.index()].body
+            && let Some(g) = bodiless_operand(body, &func_sym)
+        {
+            return Err(Error::Unsupported {
+                func: Some(*f),
+                what: stave_ir::link::bodiless_reference(m, g),
+            });
         }
     }
     let mut str_sym = Vec::with_capacity(m.strings.len());

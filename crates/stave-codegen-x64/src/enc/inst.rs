@@ -734,8 +734,9 @@ impl Asm {
             _ => false,
         };
         let vvvv = if two_operand { 0 } else { reg };
+        self.vex(Vex { pp, map: Map::M0F, w, l: VLen::X128, opc, reg, vvvv, rm, trailing: 0 })?;
         self.note(Feature::Avx);
-        self.vex(Vex { pp, map: Map::M0F, w, l: VLen::X128, opc, reg, vvvv, rm, trailing: 0 })
+        Ok(())
     }
 
     /// `addsd/subsd/mulsd/divsd/minsd/maxsd/sqrtsd dst, src` (or the `ss` forms).

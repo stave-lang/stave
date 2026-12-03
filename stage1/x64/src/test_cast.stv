@@ -591,14 +591,14 @@ test fn cast_and_intrinsic_error_arms() {
         "b0():",
         "  ret 0",
         "}",
-        "fn @1 t.f16_rt_target(t1) -> t1 {",
-        "b0(%0: t1):",
-        "  %1 = cast t1 %0",
+        "fn @1 t.f16_rt_target(t3) -> t1 {",
+        "b0(%0: t3):",
+        "  %1 = cast.round t1 %0",
         "  ret %1",
         "}",
-        "fn @2 t.bool_to_bool(t2) -> t2 {",
+        "fn @2 t.bool_wrap_bool(t2) -> t2 {",
         "b0(%0: t2):",
-        "  %1 = cast t2 %0",
+        "  %1 = cast.wrap t2 %0",
         "  ret %1",
         "}",
         "fn @3 t.set_tb(t3) {",
@@ -654,7 +654,7 @@ test fn cast_and_intrinsic_error_arms() {
     ];
     let ld = open_ir(false, &lines);
     debug.assert(compile_err(&ld, 1, cg.FK_UNSUPPORTED, "needs software rounding"), "runtime f16 target unsupported");
-    debug.assert(compile_err(&ld, 2, cg.FK_UNSUPPORTED, "cast Bool -> Bool"), "bool -> bool cast unsupported");
+    debug.assert(compile_err(&ld, 2, cg.FK_UNSUPPORTED, "cast Bool -> Bool"), "bool -> bool wrap cast unsupported");
     debug.assert(compile_err(&ld, 3, cg.FK_UNSUPPORTED, "set_thread_block on x86-64"), "a64 intrinsic unsupported");
     debug.assert(compile_err(&ld, 4, cg.FK_UNSUPPORTED, "(PTX intrinsic) on x86-64"), "ptx intrinsic unsupported");
     debug.assert(compile_err(&ld, 7, cg.FK_MALFORMED, "without `std.slice.copy_raw`"), "missing copy_raw malformed");
@@ -765,4 +765,88 @@ test fn cast_and_intrinsic_error_arms() {
         Result.Ok(_) => { debug.assert(false, "missing main_sym fails"); }
         Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED && has_bytes(e.msg.as_slice(), mem.str_bytes("no `main`")), "main_addr without main"); }
     }
+}
+
+test fn identity_casts_and_release_kmask_vclean() {
+    let lines = [
+        "decl d0 enum t.OptF16",
+        "decl d1 enum t.OptBF16",
+        "type t0 int s 32",
+        "type t1 bool",
+        "type t2 float 16",
+        "type t3 float b16",
+        "type t4 adt d0",
+        "type t5 adt d1",
+        "type t6 mask 32 16",
+        "type t7 ptr mut t6",
+        "type t8 ptr const t6",
+        "shape t4 enum | | t2",
+        "shape t5 enum | | t3",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.bool_id(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = cast t1 %0",
+        "  ret %1",
+        "}",
+        "fn @2 t.f16_id(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = cast t2 %0",
+        "  %2 = cast.round t2 %1",
+        "  ret %2",
+        "}",
+        "fn @3 t.bf16_id(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = cast t3 %0",
+        "  %2 = cast.round t3 %1",
+        "  ret %2",
+        "}",
+        "fn @4 t.f16_try_id(t2) -> t4 {",
+        "b0(%0: t2):",
+        "  %1 = cast.try t4 %0",
+        "  ret %1",
+        "}",
+        "fn @5 t.bf16_try_id(t3) -> t5 {",
+        "b0(%0: t3):",
+        "  %1 = cast.try t5 %0",
+        "  ret %1",
+        "}",
+        "fn @6 t.f16_snan_const() -> t2 {",
+        "b0():",
+        "  %0 = cast t2 0x7c01",
+        "  ret %0",
+        "}",
+        "fn @7 t.bf16_snan_const() -> t3 {",
+        "b0():",
+        "  %0 = cast.round t3 bf16 0x7f81",
+        "  ret %0",
+        "}",
+        "fn @8 t.kmask_load_store(t7, t8) needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t7, %1: t8):",
+        "  %2 = load t6 %1",
+        "  store () %0 %2",
+        "  ret",
+        "}",
+    ];
+    let ld = open_ir(true, &lines);
+    for f in 1u32..8 {
+        let c_dbg = compile_ok(&ld, f, false);
+        let c_rel = compile_ok(&ld, f, true);
+        debug.assert(c_dbg.code.code.len() > 0 && c_rel.code.code.len() > 0, "identity cast compiles in debug and release");
+    }
+    let c6 = compile_ok(&ld, 6, false);
+    let snan_f16: [u8; 4] = [0x01, 0x7c, 0x00, 0x00];
+    let qnan_f16: [u8; 4] = [0x01, 0x7e, 0x00, 0x00];
+    debug.assert(has_bytes(c6.code.code.as_slice(), &snan_f16) && !has_bytes(c6.code.code.as_slice(), &qnan_f16), "f16 sNaN identity cast preserves signaling bits");
+    let c7 = compile_ok(&ld, 7, false);
+    let snan_bf16: [u8; 4] = [0x81, 0x7f, 0x00, 0x00];
+    let qnan_bf16: [u8; 4] = [0xc1, 0x7f, 0x00, 0x00];
+    debug.assert(has_bytes(c7.code.code.as_slice(), &snan_bf16) && !has_bytes(c7.code.code.as_slice(), &qnan_bf16), "bf16 sNaN identity cast preserves signaling bits");
+
+    let c8_rel = compile_ok(&ld, 8, true);
+    let vz: [u8; 3] = [0xc5, 0xf8, 0x77];
+    debug.assert(has_bytes(c8_rel.code.code.as_slice(), &vz), "release v4 512-bit mask load/store without wide vectors cleans upper halves via vzeroupper");
 }

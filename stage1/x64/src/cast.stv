@@ -480,7 +480,15 @@ impl cg.Cg {
                 let r = self.take_g(a)?;
                 return self.bind_g(v, r);
             }
-            _ => { return Result.Err(unsup_pair("cast ", fk, to)); }
+            cg.Sk.Bool => {
+                match fk {
+                    cg.Sk.Bool if kind == vtypes.C_EXACT => {
+                        let r = self.take_g(a)?;
+                        return self.bind_g(v, r);
+                    }
+                    _ => { return Result.Err(unsup_pair("cast ", fk, to)); }
+                }
+            }
         }
     }
 
@@ -610,6 +618,10 @@ impl cg.Cg {
     }
 
     fn float_to_float(&mut self, ff: u32, tf: u32, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if ff == tf && (ff == vtypes.F16 || ff == vtypes.BF16) {
+            let r = self.take_g(a)?;
+            return self.bind_g(v, r);
+        }
         let tp = prec(tf)?;
         if ff == vtypes.F16 || ff == vtypes.BF16 {
             let g = self.read_g(a)?;
@@ -666,45 +678,53 @@ impl cg.Cg {
                         handled = true;
                     }
                     cg.Sk.Float(tf) => {
-                        let tp = prec(tf)?;
-                        let tp_f32 = match tp {
-                            inst.Prec.F32 => true,
-                            inst.Prec.F64 => false,
-                        };
-                        if ff == vtypes.F64 && tp_f32 {
-                            let ax = self.read_x(a, inst.Prec.F64)?;
-                            let x = self.alloc_x()?;
+                        if ff == tf && (ff == vtypes.F16 || ff == vtypes.BF16) {
+                            let r = self.read_g(a)?;
                             let (hd, hoff, _) = self.option_home(rt, some, v)?;
                             d = hd;
                             off = hoff;
-                            cg.ck(self.a.cvts2s(inst.Prec.F64, x, asm.XRm.X(ax)))?;
-                            cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.X(x)))?;
-                            cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(ax)))?;
-                            cg.ck(self.a.jcc(asm.Cond.Ne, lnone))?;
-                            pl = TryPayload.X(x, tp);
+                            pl = TryPayload.G(r, 2);
                         } else {
-                            let x = self.alloc_x()?;
-                            if ff == vtypes.F16 || ff == vtypes.BF16 {
-                                let g = self.read_g(a)?;
-                                self.half_to_f32(g, ff == vtypes.BF16, x)?;
-                                if !tp_f32 { cg.ck(self.a.cvts2s(inst.Prec.F32, x, asm.XRm.X(x)))?; }
+                            let tp = prec(tf)?;
+                            let tp_f32 = match tp {
+                                inst.Prec.F32 => true,
+                                inst.Prec.F64 => false,
+                            };
+                            if ff == vtypes.F64 && tp_f32 {
+                                let ax = self.read_x(a, inst.Prec.F64)?;
+                                let x = self.alloc_x()?;
+                                let (hd, hoff, _) = self.option_home(rt, some, v)?;
+                                d = hd;
+                                off = hoff;
+                                cg.ck(self.a.cvts2s(inst.Prec.F64, x, asm.XRm.X(ax)))?;
+                                cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.X(x)))?;
+                                cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(ax)))?;
+                                cg.ck(self.a.jcc(asm.Cond.Ne, lnone))?;
+                                pl = TryPayload.X(x, tp);
                             } else {
-                                let fp = prec(ff)?;
-                                let ax = self.read_x(a, fp)?;
-                                let fp_f32 = match fp {
-                                    inst.Prec.F32 => true,
-                                    inst.Prec.F64 => false,
-                                };
-                                if fp_f32 == tp_f32 {
-                                    self.a.movaps(x, ax);
+                                let x = self.alloc_x()?;
+                                if ff == vtypes.F16 || ff == vtypes.BF16 {
+                                    let g = self.read_g(a)?;
+                                    self.half_to_f32(g, ff == vtypes.BF16, x)?;
+                                    if !tp_f32 { cg.ck(self.a.cvts2s(inst.Prec.F32, x, asm.XRm.X(x)))?; }
                                 } else {
-                                    cg.ck(self.a.cvts2s(fp, x, asm.XRm.X(ax)))?;
+                                    let fp = prec(ff)?;
+                                    let ax = self.read_x(a, fp)?;
+                                    let fp_f32 = match fp {
+                                        inst.Prec.F32 => true,
+                                        inst.Prec.F64 => false,
+                                    };
+                                    if fp_f32 == tp_f32 {
+                                        self.a.movaps(x, ax);
+                                    } else {
+                                        cg.ck(self.a.cvts2s(fp, x, asm.XRm.X(ax)))?;
+                                    }
                                 }
+                                let (hd, hoff, _) = self.option_home(rt, some, v)?;
+                                d = hd;
+                                off = hoff;
+                                pl = TryPayload.X(x, tp);
                             }
-                            let (hd, hoff, _) = self.option_home(rt, some, v)?;
-                            d = hd;
-                            off = hoff;
-                            pl = TryPayload.X(x, tp);
                         }
                         handled = true;
                     }

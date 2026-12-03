@@ -203,3 +203,33 @@ test fn site_file_paths() {
     debug.assert(path_is("/", ""), "the root alone");
     debug.assert(path_is("d/./a", "d/./a"), "a `.` inside");
 }
+
+test fn ret_of_bodiless_fn_is_unsupported() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int s 32",
+        "type t1 ptr const t0",
+        "main @0",
+        "fn @0 main.main() -> t1 {",
+        "b0():",
+        "  ret @1",
+        "}",
+        "fn @1 app.ext() -> t0 symbol \"ext\"",
+    ];
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    let none = [0u32; 0];
+    match module.emit(&ld.m, false, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(_) => { debug.assert(false, "ret @bodiless rejected"); }
+        Result.Err(e) => {
+            debug.assert(e.kind == cg.FK_UNSUPPORTED && e.func == 0, "unsupported in fn #0");
+            debug.assert(fault_is(&e, "x86-64 backend: unsupported in fn #0: reference to fn `app.ext` without a body (extern imports need a C linker)"), "exact bodiless diagnostic");
+        }
+    }
+}

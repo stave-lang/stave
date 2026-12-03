@@ -929,15 +929,17 @@ impl asm.Asm {
     // `kmov dst, [m]`: the low bits of the width from memory, zeros above.
     pub fn kmov_km(&mut self, s: KSize, dst: KReg, m: asm.Mem) -> Result<(), asm.EncError> {
         let (pp, w) = s.kk();
+        self.kvex(pp, asm.Map.M0F, w, false, 0x90, dst.n, 0, asm.RmEnc.Mem(m), Option.None)?;
         self.note(s.feature());
-        return self.kvex(pp, asm.Map.M0F, w, false, 0x90, dst.n, 0, asm.RmEnc.Mem(m), Option.None);
+        return Result.Ok(());
     }
 
     // `kmov [m], src`.
     pub fn kmov_mk(&mut self, s: KSize, m: asm.Mem, src: KReg) -> Result<(), asm.EncError> {
         let (pp, w) = s.kk();
+        self.kvex(pp, asm.Map.M0F, w, false, 0x91, src.n, 0, asm.RmEnc.Mem(m), Option.None)?;
         self.note(s.feature());
-        return self.kvex(pp, asm.Map.M0F, w, false, 0x91, src.n, 0, asm.RmEnc.Mem(m), Option.None);
+        return Result.Ok(());
     }
 
     // `kmov dst, src` from a general register (its low 32 bits unless `Q`).

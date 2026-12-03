@@ -549,8 +549,9 @@ impl asm.Asm {
         if !self.vex_scalars() {
             return self.enc(asm.Enc.{ pfx: pp.legacy(), w: w, rex8: false, opc: asm.opc2(0x0f, opc), reg: r, rm: rm, trailing: 0 });
         }
+        self.vex(asm.Vex.{ pp: pp, map: asm.Map.M0F, w: w, l256: false, opc: opc, reg: r, vvvv: if dst_src then r else 0u8, rm: rm, trailing: 0 })?;
         self.note(asm.F_AVX);
-        return self.vex(asm.Vex.{ pp: pp, map: asm.Map.M0F, w: w, l256: false, opc: opc, reg: r, vvvv: if dst_src then r else 0u8, rm: rm, trailing: 0 });
+        return Result.Ok(());
     }
 
     // `addsd` / `subsd` / `mulsd` / `divsd` / `minsd` / `maxsd` / `sqrtsd dst, src` (or the `ss` forms).

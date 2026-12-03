@@ -490,6 +490,6 @@ pub fn convert(kind: CastKind, from: CastTy, to: CastTy, v: u64) -> Option<u64> 
                 Some(r)
             }
         }
-        CastTy::Bool => None,
+        CastTy::Bool => (from == CastTy::Bool).then_some(val as u64),
     }
 }

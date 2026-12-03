@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use stave_ir::intrinsics::Kind as IKind;
 use stave_ir::layout::Layouts;
-use stave_ir::{FuncId, Known, Module, Op, Operand, TypeId};
+use stave_ir::types::{IntBits, TypeKey};
+use stave_ir::{Body, FuncId, Known, Module, Op, Operand, Term, TypeId};
 use stave_obj::{
     DataObj, FileId, FuncCode, ImageBuilder, Machine, ObjectImage, Options, Reloc, RelocKind, StackUse,
     SymbolId,
@@ -13,7 +14,7 @@ use stave_obj::{
 
 use super::analysis::Analysis;
 use super::emit::Gen;
-use super::ty::{Sc, Ty, classify};
+use super::ty::{Ty, classify};
 use super::{Error, ErrorKind, R, bad, unsupported};
 use crate::enc::{AddSub, Addr, Asm, Cond, Ext, Fp, FpBin, Logic, Reg, Shift, VReg, Width};
 
@@ -186,6 +187,56 @@ fn intern<'s>(s: &'s str, blob: &mut Vec<u8>, map: &mut HashMap<&'s str, u32>) -
     })
 }
 
+fn bodiless_operand(m: &Module, body: &Body) -> Option<FuncId> {
+    let bad = |o: Operand| match o {
+        Operand::Func(g) if m.func(g).is_none_or(|x| x.body.is_none()) => Some(g),
+        _ => None,
+    };
+    for bd in &body.blocks {
+        for i in bd.insts.indices() {
+            for &o in body.args(i) {
+                if let Some(g) = bad(o) {
+                    return Some(g);
+                }
+            }
+        }
+        match bd.term {
+            Term::Cbr { cond: o, .. } | Term::Switch { scrut: o, .. } | Term::Ret(Some(o)) => {
+                if let Some(g) = bad(o) {
+                    return Some(g);
+                }
+            }
+            _ => {}
+        }
+        match bd.term {
+            Term::Br(t) => {
+                if let Some(g) = body.target_args(&t).iter().copied().find_map(bad) {
+                    return Some(g);
+                }
+            }
+            Term::Cbr { then, els, .. } => {
+                for t in [then, els] {
+                    if let Some(g) = body.target_args(&t).iter().copied().find_map(bad) {
+                        return Some(g);
+                    }
+                }
+            }
+            Term::Switch { cases, default, .. } => {
+                for c in body.switch_cases(cases) {
+                    if let Some(g) = body.target_args(&c.target).iter().copied().find_map(bad) {
+                        return Some(g);
+                    }
+                }
+                if let Some(g) = body.target_args(&default).iter().copied().find_map(bad) {
+                    return Some(g);
+                }
+            }
+            _ => {}
+        }
+    }
+    body.operands.iter().copied().find_map(bad)
+}
+
 /// Declares every symbol of the module in `b` (functions in `stave_ir::link::text_order`, which
 /// is the text order; names by `stave_ir::link::func_symbols`), and defines everything except the
 /// function bodies: string literals, statics, the site and PC tables, the stubs (`_start`,
@@ -197,15 +248,11 @@ pub fn prepare(b: &mut ImageBuilder, m: &Module, main: Option<FuncId>) -> Result
     // Calls / fn values naming a function without a body cannot be linked statically.
     for &f in &order {
         let Some(body) = &m.funcs[f.index()].body else { continue };
-        for o in &body.operands {
-            if let Operand::Func(g) = o
-                && m.func(*g).is_none_or(|x| x.body.is_none())
-            {
-                return Err(Error {
-                    func: Some(f),
-                    kind: ErrorKind::Unsupported(stave_ir::link::bodiless_reference(m, *g)),
-                });
-            }
+        if let Some(g) = bodiless_operand(m, body) {
+            return Err(Error {
+                func: Some(f),
+                kind: ErrorKind::Unsupported(stave_ir::link::bodiless_reference(m, g)),
+            });
         }
     }
     let names = stave_ir::link::func_symbols(m, &order);
@@ -318,11 +365,10 @@ pub fn prepare(b: &mut ImageBuilder, m: &Module, main: Option<FuncId>) -> Result
         Some(mf) => {
             let msym = sym_of(Some(mf)).ok_or_else(|| bad("main has no body"))?;
             let mfn = m.func(mf).ok_or_else(|| bad("unknown main"))?;
-            let ret = mfn.ret.map(|t| classify(&m.types, &layouts, t));
             if !mfn.params.is_empty() {
                 return Err(unsupported("main with parameters"));
             }
-            let code = main_stub(msym, ret)?;
+            let code = main_stub(m, msym, mfn.ret)?;
             Some(b.func(SYM_MAIN, code)?)
         }
         None => None,
@@ -369,7 +415,7 @@ pub fn prepare(b: &mut ImageBuilder, m: &Module, main: Option<FuncId>) -> Result
 }
 
 /// `__stave_main(arg) -> usize`: calls `main`, returns its status (`i32` sign-extended; 0 for unit).
-fn main_stub(main: SymbolId, ret: Option<Ty>) -> R<FuncCode> {
+fn main_stub(m: &Module, main: SymbolId, ret: Option<TypeId>) -> R<FuncCode> {
     let mut a = Asm::new();
     let (fp, lr, sp) = (Reg::FP, Reg::LR, Reg::SP);
     a.stp(Width::X, fp, lr, Addr::Pre(sp, -16))?;
@@ -377,12 +423,14 @@ fn main_stub(main: SymbolId, ret: Option<Ty>) -> R<FuncCode> {
     a.bl_sym(main);
     match ret {
         None => a.mov_imm(Width::X, Reg::xn(0), 0)?,
-        Some(Ty::Mem { size: 0, .. }) => a.mov_imm(Width::X, Reg::xn(0), 0)?,
-        Some(Ty::Sc(Sc::Int { bits: 32, signed: true })) => {
-            a.sxt(Width::X, Reg::xn(0), Reg::xn(0), Ext::W)?
-        }
-        Some(Ty::Sc(s)) if s.float_bits().is_none() => {}
-        _ => return Err(unsupported("main must return an integer or unit")),
+        Some(t) => match m.types.key(t) {
+            Some(TypeKey::Tuple(ts)) if ts.is_empty() => a.mov_imm(Width::X, Reg::xn(0), 0)?,
+            Some(TypeKey::Int { signed: true, bits: IntBits::B32 }) => {
+                a.sxt(Width::X, Reg::xn(0), Reg::xn(0), Ext::W)?
+            }
+            Some(TypeKey::Int { .. }) => {}
+            _ => return Err(unsupported("main must return an integer or unit")),
+        },
     }
     a.ldp(Width::X, fp, lr, Addr::Post(sp, 16))?;
     a.ret();

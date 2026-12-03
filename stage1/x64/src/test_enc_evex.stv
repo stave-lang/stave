@@ -64,7 +64,8 @@ fn sample(t: &mut vec.Vec<u8>) {
     sample_line(t, "kbin xnor b k7 k0 k6 => c5fd46fe f:26f");
     sample_line(t, "kmov_km w k2 m:r12:-:1:-129 => c4c1789094247fffffff f:6f");
     sample_line(t, "labels 2 ; bind L0 ; kmov_mk d rl:0:0 k5 ; nops 2 ; bind L1 => c4e1f9912df7ffffff9090 f:ef");
-    sample_line(t, "labels 1 ; try kmov_km q k1 m:rax:rsp:1:0 => - f:ef");
+    sample_line(t, "labels 1 ; try kmov_km q k1 m:rax:rsp:1:0 => -");
+    sample_line(t, "labels 1 ; try kmov_mk b m:rax:rsp:1:0 k6 => -");
     sample_line(t, "labels 1 ; try evex Pabsb 128 1 2 m:rax:rsp:8:64 k1 m 9 ; evex Pabsb 128 1 2 3 k0 m - => 62f26d081ccb f:1ef");
     sample_line(t, "evex Paddd 512 1 2 3 k0 m - ; evex Paddb 256 1 2 3 k0 m - ; kmov_kk b k1 k2 => 62f16d48fecb62f16d28fccbc5f990ca f:3ef");
 }
@@ -335,7 +336,5 @@ test fn rejected_forms_write_nothing() {
     if a.evex_vsib(evex.EVsib.Pgatherdd, evex.EVL.L512, x, asm.RAX, asm.Xmm.of_low(3), asm.Scale.S4, 0, k0).is_err() { by_reg = by_reg + 1; }
     if a.evex_vsib(evex.EVsib.Pgatherqq, evex.EVL.L512, x, asm.RAX, x, asm.Scale.S4, 0, evex.KReg.of_low(1)).is_err() { by_reg = by_reg + 1; }
     debug.assert(by_index == 4 && by_label == 4 && by_reg == 14, "every form rejects");
-    debug.assert(a.offset() == 0 && a.relocs().len() == 0, "a rejected instruction writes nothing");
-    // the mask-register moves record their feature before the operand check, the EVEX forms only after it
-    debug.assert(a.features() == feats && feats == features.closure((1u64 << evex.F_AVX512BW as u64) | (1u64 << evex.F_AVX512DQ as u64)), "features of rejected forms");
+    debug.assert(a.offset() == 0 && a.relocs().len() == 0 && a.features() == 0 && feats == 0, "a rejected instruction writes nothing and records no feature");
 }

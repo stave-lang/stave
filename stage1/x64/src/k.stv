@@ -206,7 +206,7 @@ impl cg.Cg {
     pub fn kmask_store(&mut self, dst: asm.Mem, k: u8, n: u32, w: u32) -> Result<(), cg.Fault> {
         self.kmask_to_vec(cg.xs0(), k, n, w)?;
         self.vstore(dst, cg.xs0(), n * w)?;
-        if !self.rel { self.vclean()?; }
+        if !(self.rel && self.ywide) { self.vclean()?; }
         return Result.Ok(());
     }
 
@@ -215,7 +215,7 @@ impl cg.Cg {
     pub fn kmask_load(&mut self, k: u8, src: asm.Mem, n: u32, w: u32) -> Result<(), cg.Fault> {
         self.vload(cg.xs0(), src, n * w)?;
         self.kcmp(simd.by_w(w, KPTESTM), n * w, k, cg.xs0(), cg.xs0(), Option.None)?;
-        if !self.rel { self.vclean()?; }
+        if !(self.rel && self.ywide) { self.vclean()?; }
         return Result.Ok(());
     }
 

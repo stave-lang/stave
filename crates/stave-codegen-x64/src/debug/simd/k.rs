@@ -135,7 +135,7 @@ impl Cg<'_, '_> {
     pub(crate) fn kmask_store(&mut self, dst: Mem, k: KReg, n: u32, w: u32) -> Res<()> {
         self.kmask_to_vec(XS0, k, n, w)?;
         self.vstore(dst, XS0, n * w)?;
-        if !self.rel {
+        if !(self.rel && self.ywide) {
             self.vclean();
         }
         Ok(())
@@ -146,7 +146,7 @@ impl Cg<'_, '_> {
     pub(crate) fn kmask_load(&mut self, k: KReg, src: Mem, n: u32, w: u32) -> Res<()> {
         self.vload(XS0, src, n * w)?;
         self.kcmp(by_w(w, KPTESTM), n * w, k, XS0, XS0, None)?;
-        if !self.rel {
+        if !(self.rel && self.ywide) {
             self.vclean();
         }
         Ok(())
