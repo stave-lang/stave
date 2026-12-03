@@ -446,3 +446,9 @@ test fn a_join_is_dominated_by_the_branch() {
     let g = cfg.of(&ld.m, 0);
     debug.assert(g.idom.as_slice().eq(&[0u32, 0, 0, 0]) && g.kids(0).eq(&[1u32, 2, 3]), "b3 joins b1 and b2: b0 dominates it");
 }
+
+test fn c2_folds_bool_identity_casts_and_preserves_half_snans() {
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int s 32", "type t1 float 16", "type t2 float b16", "type t3 bool", "fn @0 m.f() -> t0 {", "b0():", "  %0 = eq t3 1 1", "  %1 = cast t3 %0", "  %2 = cast t3 0", "  %3 = select t0 %1 10 99", "  %4 = select t0 %2 99 20", "  %5 = add t0 %3 %4", "  ret %5", "}", "fn @1 m.snan_f16() -> t1 {", "b0():", "  %0 = cast t1 0x7c01", "  ret %0", "}", "fn @2 m.snan_bf16() -> t2 {", "b0():", "  %0 = cast t2 bf16 0x7f81", "  ret %0", "}"];
+    let want = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int s 32", "type t1 float 16", "type t2 float b16", "fn @0 m.f() -> t0 {", "b0():", "  ret 30", "}", "fn @1 m.snan_f16() -> t1 {", "b0():", "  %0 = cast t1 0x7c01", "  ret %0", "}", "fn @2 m.snan_bf16() -> t2 {", "b0():", "  %0 = cast t2 bf16 0x7f81", "  ret %0", "}"];
+    debug.assert(cleans_to(&lines, &want, 1), "C2 folds bool identity casts on 0/1 constants while preserving f16/bf16 sNaN casts");
+}

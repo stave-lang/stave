@@ -39,18 +39,44 @@ fn release_kmask_load_and_store_emit_vzeroupper_when_not_ywide() {
     let pm_mut = m.types.ptr(true, m512);
     let pm_const = m.types.ptr(false, m512);
 
+    // Branch to an exit block before returning: successor entry resets `ydirty = rel && ywide`
+    // (`false`), so `ret` cannot emit a compensating `vzeroupper` if `kmask_store` or `kmask_load`
+    // forgets to clean.
     let f_narrow = m.declare(InstanceId(vec![1]), "app.copy_mask512", vec![pm_mut, pm_const], None);
     let mut b = FuncBuilder::new(&[pm_mut, pm_const]);
+    let exit = b.create_block();
     let (dst, src) = (b.param(0).unwrap(), b.param(1).unwrap());
     let loaded = b.load(m512, src);
     b.store(dst, loaded);
+    b.br(exit, &[]);
+    b.switch_to(exit);
     b.ret(None);
     assert!(m.define(f_narrow, b.finish().unwrap()));
+
+    let f_load_only = m.declare(InstanceId(vec![2]), "app.load_mask512", vec![pm_const], Some(m512));
+    let mut bl = FuncBuilder::new(&[pm_const]);
+    let (exit_l, exit_lp) = bl.create_block_with(&[m512]);
+    let src_l = bl.param(0).unwrap();
+    let loaded_l = bl.load(m512, src_l);
+    bl.br(exit_l, &[loaded_l.into()]);
+    bl.switch_to(exit_l);
+    bl.ret(Some(exit_lp[0].into()));
+    assert!(m.define(f_load_only, bl.finish().unwrap()));
+
+    let f_store_only = m.declare(InstanceId(vec![3]), "app.store_mask512", vec![pm_mut, m512], None);
+    let mut bs = FuncBuilder::new(&[pm_mut, m512]);
+    let exit_s = bs.create_block();
+    let (dst_s, mask_in) = (bs.param(0).unwrap(), bs.param(1).unwrap());
+    bs.store(dst_s, mask_in);
+    bs.br(exit_s, &[]);
+    bs.switch_to(exit_s);
+    bs.ret(None);
+    assert!(m.define(f_store_only, bs.finish().unwrap()));
 
     let i32_ty = m.types.int(true, IntBits::B32);
     let v256 = m.types.intern(TypeKey::Vec { lane: i32_ty, n: Lanes(8) });
     let f_ywide =
-        m.declare(InstanceId(vec![2]), "app.copy_mask512_ywide", vec![pm_mut, pm_const, v256], Some(v256));
+        m.declare(InstanceId(vec![4]), "app.copy_mask512_ywide", vec![pm_mut, pm_const, v256], Some(v256));
     let mut b2 = FuncBuilder::new(&[pm_mut, pm_const, v256]);
     let (dst2, src2, vec_in) = (b2.param(0).unwrap(), b2.param(1).unwrap(), b2.param(2).unwrap());
     let loaded2 = b2.load(m512, src2);
@@ -62,22 +88,24 @@ fn release_kmask_load_and_store_emit_vzeroupper_when_not_ywide() {
     let mut img = ImageBuilder::new(Machine::X86_64, opts.image.clone());
     let emitted = emit_module(&m, &opts, &mut img).expect("emit_module");
     let narrow_sym = emitted.func_syms[f_narrow.index()].unwrap();
+    let load_sym = emitted.func_syms[f_load_only.index()].unwrap();
+    let store_sym = emitted.func_syms[f_store_only.index()].unwrap();
     let ywide_sym = emitted.func_syms[f_ywide.index()].unwrap();
     img.set_entry(narrow_sym).unwrap();
     let obj = link(img, &emitted).expect("link");
     let vzu = [0xc5u8, 0xf8, 0x77];
+    let count_vzu = |sym| obj.func_code(sym).unwrap().code.windows(3).filter(|w| *w == vzu).count();
 
-    let narrow_bytes = &obj.func_code(narrow_sym).expect("narrow code").code;
-    let vzu_count = narrow_bytes.windows(3).filter(|w| *w == vzu).count();
-    assert!(
-        vzu_count >= 2,
-        "expected vzeroupper after both 512-bit kmask_load and kmask_store when !ywide, got {vzu_count}"
-    );
-
-    let ywide_bytes = &obj.func_code(ywide_sym).expect("ywide code").code;
-    let ywide_vzu = ywide_bytes.windows(3).filter(|w| *w == vzu).count();
     assert_eq!(
-        ywide_vzu, 0,
+        count_vzu(narrow_sym),
+        2,
+        "expected vzeroupper after both 512-bit kmask_load and kmask_store when !ywide"
+    );
+    assert_eq!(count_vzu(load_sym), 1, "expected vzeroupper after 512-bit kmask_load when !ywide");
+    assert_eq!(count_vzu(store_sym), 1, "expected vzeroupper after 512-bit kmask_store when !ywide");
+    assert_eq!(
+        count_vzu(ywide_sym),
+        0,
         "ywide release function returning a wide vector leaves upper halves dirty instead of per-op vzeroupper"
     );
 }
@@ -88,7 +116,14 @@ fn arith_convert_and_x64_identity_casts_preserve_snan_and_bool() {
     assert_eq!(arith::convert(CastKind::Exact, CastTy::Bool, CastTy::Bool, 1), Some(1));
     assert_eq!(arith::cast(CastKind::Exact, CastTy::Bool, CastTy::Bool, 1), Ok(Some(1)));
     assert_eq!(arith::cast(CastKind::Wrap, CastTy::Bool, CastTy::Bool, 1), Err(()));
-    assert_eq!(arith::convert(CastKind::Exact, CastTy::Int(IntTy::new(32, true)), CastTy::Bool, 0), None);
+    assert_eq!(arith::cast(CastKind::Exact, CastTy::Int(IntTy::new(32, true)), CastTy::Bool, 0), Err(()));
+    assert_eq!(arith::convert(CastKind::Try, CastTy::Int(IntTy::new(64, false)), CastTy::Bool, 0), Some(0));
+    assert_eq!(arith::convert(CastKind::Try, CastTy::Int(IntTy::new(64, false)), CastTy::Bool, 1), Some(1));
+    assert_eq!(arith::convert(CastKind::Try, CastTy::Int(IntTy::new(64, false)), CastTy::Bool, 2), None);
+    assert_eq!(
+        arith::convert(CastKind::Try, CastTy::Int(IntTy::new(64, true)), CastTy::Bool, (-1i64) as u64),
+        None
+    );
 
     let ir = r#"stave.ir 4 "x86_64-linux-v2" debug checked
 decl d0 enum t.OptF16

@@ -1275,3 +1275,54 @@ fn vec_fma_accepts_float_lanes_and_rejects_non_floats() {
     });
     has(&bad_scalar, "is not a fixed-size vector");
 }
+
+#[test]
+fn bool_identity_casts_and_constants() {
+    use stave_ir::CastKind;
+    let mut m = Module::new();
+    let bt = m.types.bool();
+    let f = define(&mut m, &[0], "t.id_bool", &[bt], Some(bt), |b, _| {
+        let x = b.param(0).unwrap();
+        let y = b.cast(CastKind::Exact, bt, x);
+        let c0 = b.int(0);
+        let c1 = b.int(1);
+        let z0 = b.cast(CastKind::Exact, bt, c0);
+        let z1 = b.cast(CastKind::Exact, bt, c1);
+        let s = b.select(bt, y, z1, z0);
+        b.ret(Some(s.into()));
+    });
+    assert!(errs(&m).is_empty(), "{:#?}", errs(&m));
+    assert_eq!(ret_val(run(&m, f, vec![stave_ir::Val::S(1)])), stave_ir::Val::S(1));
+    assert_eq!(ret_val(run(&m, f, vec![stave_ir::Val::S(0)])), stave_ir::Val::S(0));
+
+    for bad_const in [2i128, -1] {
+        let mut bad = Module::new();
+        let bty = bad.types.bool();
+        define(&mut bad, &[0], "t.bad_c", &[], Some(bty), |b, _| {
+            let c = b.int(bad_const);
+            let r = b.cast(CastKind::Exact, bty, c);
+            b.ret(Some(r.into()));
+        });
+        has(&bad, "cannot be cast to");
+    }
+
+    for kind in [CastKind::Wrap, CastKind::Sat, CastKind::Round] {
+        let mut bad = Module::new();
+        let bty = bad.types.bool();
+        define(&mut bad, &[0], "t.bad_k", &[], Some(bty), |b, _| {
+            let c = b.int(1);
+            let r = b.cast(kind, bty, c);
+            b.ret(Some(r.into()));
+        });
+        has(&bad, "cannot be cast to");
+    }
+
+    let mut bad_val = Module::new();
+    let (bty, i32t) = (bad_val.types.bool(), bad_val.types.i32());
+    define(&mut bad_val, &[0], "t.bad_v", &[i32t], Some(bty), |b, _| {
+        let x = b.param(0).unwrap();
+        let r = b.cast(CastKind::Exact, bty, x);
+        b.ret(Some(r.into()));
+    });
+    has(&bad_val, "cast from Int");
+}

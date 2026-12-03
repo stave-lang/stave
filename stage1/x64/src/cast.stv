@@ -238,7 +238,7 @@ fn convert_const(kind: u8, from_float: bool, ff: u32, from_int: arith.IntTy, to:
             }
             return Option.Some(r);
         }
-        cg.Sk.Bool => { return Option.None; }
+        cg.Sk.Bool => { return if val.hi == 0 && val.lo <= 1 then Option.Some(val.lo) else Option.None; }
     }
 }
 

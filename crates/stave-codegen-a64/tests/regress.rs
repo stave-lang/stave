@@ -679,6 +679,8 @@ fn main_stub_accepts_only_unit_and_integers() {
     let char_ty = m.types.char();
     let ptr_ty = m.types.ptr(false, u8_ty);
     let zst_arr = m.types.array(u8_ty, 0);
+    let i32_tuple = m.types.tuple(vec![i32_ty]);
+    let unit_one_tuple = m.types.tuple(vec![unit_ty]);
     m.record_decl(stave_ir::DeclId(500), stave_ir::types::AdtKind::Struct, "app.Empty");
     let zst_struct = m.types.adt(stave_ir::DeclId(500), vec![], stave_ir::AdtShape::structure(vec![]));
 
@@ -704,7 +706,9 @@ fn main_stub_accepts_only_unit_and_integers() {
         assert!(prepare(&mut img, &m, Some(f)).is_ok(), "expected {ok_ret:?} to be accepted");
     }
 
-    for (idx, bad_ret) in [bool_ty, char_ty, ptr_ty, zst_arr, zst_struct].into_iter().enumerate() {
+    for (idx, bad_ret) in
+        [bool_ty, char_ty, ptr_ty, zst_arr, zst_struct, i32_tuple, unit_one_tuple].into_iter().enumerate()
+    {
         let f = m.declare(
             stave_ir::InstanceId(vec![200 + idx as u32]),
             format!("app.bad{idx}"),

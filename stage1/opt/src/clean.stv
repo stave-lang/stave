@@ -234,10 +234,11 @@ fn value_of(t: arith.IntTy, r: Result<u64, u8>) -> Option<arith.I128> {
     };
 }
 
-// C2 `cast cast.wrap cast.sat` of int constant a to type ty: `cast` to an int type or `char`, the
-// others to an int type. A constant has no type of its own. The verifier lets `cast` take one
-// exactly when the target type holds it (`const_converts`), so `cast` reads it in the target type;
-// `cast.wrap` and `cast.sat` read it as the verifier does, a 64-bit int signed iff it is negative.
+// C2 `cast cast.wrap cast.sat` of int constant a to type ty: `cast` to an int type, `bool`, or
+// `char`, the others to an int type. A constant has no type of its own. The verifier lets `cast`
+// take one exactly when the target type holds it (`const_converts`), so `cast` reads it in the
+// target type; `cast.wrap` and `cast.sat` read it as the verifier does, a 64-bit int signed iff it
+// is negative.
 fn cast_value(m: &model.Module, op: u16, ty: u32, a: arith.I128) -> Option<arith.I128> {
     let ck = vtypes.cast_kind(op);
     let c = vtypes.classify(m, ty);
@@ -255,8 +256,8 @@ fn cast_value(m: &model.Module, op: u16, ty: u32, a: arith.I128) -> Option<arith
         }
         return Option.None;
     }
-    if c.k == vtypes.K_CHAR && ck == vtypes.C_EXACT && vtypes.const_converts(a.hi, a.lo, c) {
-        let dst = arith.CastTy.of_class(arith.CT_CHAR);
+    if (c.k == vtypes.K_BOOL || c.k == vtypes.K_CHAR) && ck == vtypes.C_EXACT && vtypes.const_converts(a.hi, a.lo, c) {
+        let dst = arith.CastTy.of_class(if c.k == vtypes.K_BOOL then arith.CT_BOOL else arith.CT_CHAR);
         return value_of(dst.ty, arith.int_cast(op, dst, dst, a.lo));
     }
     return Option.None;

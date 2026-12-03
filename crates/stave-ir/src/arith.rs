@@ -439,7 +439,7 @@ pub fn cast(kind: CastKind, from: CastTy, to: CastTy, v: u64) -> Result<Option<u
 }
 
 /// [`cast`] without the legality check (any int-like source converts by its value). `None` for
-/// a failed `Try` or a meaningless pair (e.g. to `bool`).
+/// a failed `Try` or an out-of-range / unconvertible target.
 pub fn convert(kind: CastKind, from: CastTy, to: CastTy, v: u64) -> Option<u64> {
     if let CastTy::Float(ff) = from {
         if to == from {
@@ -490,6 +490,6 @@ pub fn convert(kind: CastKind, from: CastTy, to: CastTy, v: u64) -> Option<u64> 
                 Some(r)
             }
         }
-        CastTy::Bool => (from == CastTy::Bool).then_some(val as u64),
+        CastTy::Bool => (val == 0 || val == 1).then_some(val as u64),
     }
 }

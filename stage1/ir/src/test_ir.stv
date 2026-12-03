@@ -642,4 +642,15 @@ test fn variadic_int_consts_and_vec_fma_lanes() {
     debug.assert(first_has(&load.load(text(&fma_mask).as_slice()), "not a fixed-size vector"), "vec.fma mask rejected");
     let fma_scalar = [hdr, "type t0 float 16", "fn @0 a.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = vec.fma t0 %0 %0 %0", "  ret %1", "}"];
     debug.assert(first_has(&load.load(text(&fma_scalar).as_slice()), "not a fixed-size vector"), "vec.fma scalar rejected");
+
+    let bool_cast_ok = [hdr, "type t0 bool", "fn @0 a.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = cast t0 %0", "  %2 = cast t0 0", "  %3 = cast t0 1", "  %4 = select t0 %1 %3 %2", "  ret %4", "}"];
+    debug.assert(load.load(text(&bool_cast_ok).as_slice()).ok(), "bool value and 0/1 constant exact casts pass");
+    let bool_cast_two = [hdr, "type t0 bool", "fn @0 a.f() -> t0 {", "b0():", "  %0 = cast t0 2", "  ret %0", "}"];
+    debug.assert(first_has(&load.load(text(&bool_cast_two).as_slice()), "constant cannot be cast to"), "constant 2 -> bool rejected");
+    let bool_cast_neg = [hdr, "type t0 bool", "fn @0 a.f() -> t0 {", "b0():", "  %0 = cast t0 -1", "  ret %0", "}"];
+    debug.assert(first_has(&load.load(text(&bool_cast_neg).as_slice()), "constant cannot be cast to"), "constant -1 -> bool rejected");
+    let bool_cast_wrap = [hdr, "type t0 bool", "fn @0 a.f() -> t0 {", "b0():", "  %0 = cast.wrap t0 1", "  ret %0", "}"];
+    debug.assert(first_has(&load.load(text(&bool_cast_wrap).as_slice()), "constant cannot be cast to"), "cast.wrap -> bool rejected");
+    let bool_cast_int = [hdr, "type t0 int s 32", "type t1 bool", "fn @0 a.f(t0) -> t1 {", "b0(%0: t0):", "  %1 = cast t1 %0", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&bool_cast_int).as_slice()), "cast not allowed to"), "int value -> bool rejected");
 }
