@@ -20,6 +20,7 @@
 // 1 an error diagnostic, 2 usage (or a valid program lowering refuses), 3 internal error (a
 // diagnostic the registry cannot build, a fault of lowering).
 import bkinds;
+import bkinds_ext;
 import callgraph;
 import captures;
 import consteval;
@@ -35,6 +36,8 @@ import diag_out;
 import diag_syn;
 import diag_tc;
 import dump;
+import dump_borrow;
+import dump_flow;
 import dump_lir;
 import dump_mir;
 import files;
@@ -49,7 +52,9 @@ import lw;
 import lw_known;
 import mb;
 import mir;
+import mir_check;
 import mir_ext;
+import mir_loans;
 import modules;
 import parse;
 import paths;
@@ -98,6 +103,8 @@ struct Cli {
     want_kinds: bool,
     want_types: bool,
     want_mir: bool,
+    want_flow: bool,
+    want_borrow: bool,
     want_lir: bool,
     want_diags: bool,
 }
@@ -190,6 +197,10 @@ fn parse_args(cli: &mut Cli) -> Result<(), string.String> {
                 cli.want_types = true;
             } else if text.eq_str(st.as_bytes(), "mir") {
                 cli.want_mir = true;
+            } else if text.eq_str(st.as_bytes(), "flow") {
+                cli.want_flow = true;
+            } else if text.eq_str(st.as_bytes(), "borrow") {
+                cli.want_borrow = true;
             } else if text.eq_str(st.as_bytes(), "lir") {
                 cli.want_lir = true;
             } else if text.eq_str(st.as_bytes(), "diags") {
@@ -289,7 +300,7 @@ fn root_dir(root: &str) -> string.String {
 fn main() -> i32 {
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "ir") { return ir_cmd.run(); }
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "fmt") { return fmt_cmd.run(); }
-    let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_lir: false, want_diags: false };
+    let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_flow: false, want_borrow: false, want_lir: false, want_diags: false };
     match parse_args(&mut cli) {
         Result.Ok(_) => {}
         Result.Err(m) => { return usage(m.as_str()); }
@@ -444,6 +455,8 @@ fn main() -> i32 {
     // its init dataflow (E0502). The kinds of the bodies' types grow the type table, so it is
     // built after every dump that numbers types.
     let mut mir_out: Option<vec.Vec<u8>> = Option.None;
+    let mut flow_out: Option<vec.Vec<u8>> = Option.None;
+    let mut borrow_out: Option<vec.Vec<u8>> = Option.None;
     // The lowered module's text, when asked for and the program has no error diagnostic; else
     // the state lowering ended in (`lw.S_*`) with its message.
     let mut lir_out: Option<vec.Vec<u8>> = Option.None;
@@ -463,6 +476,21 @@ fn main() -> i32 {
             let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
             undecided = diag_moved.moved_diags(&mut d, &src);
             if cli.want_mir { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
+            if cli.want_flow || cli.want_borrow {
+                let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
+                let nbodies = m.bodies();
+                let mut ck = vec.Vec::<mir_check.CheckOut>.with_capacity(nbodies);
+                for b in 0..nbodies {
+                    if m.state.as_slice()[b] == mir.S_OK {
+                        let mut fl = mir_loans.solve_body(&m, &dg, &ek, b, mir_loans.MAX_ROUNDS);
+                        ck.push(mir_check.check_body_at(&m, &dg, &ek, &mut fl, &toks, &tree, cli.want_borrow, cli.want_flow));
+                    } else {
+                        ck.push(mir_check.empty_check(false, false));
+                    }
+                }
+                if cli.want_flow { flow_out = Option.Some(dump_flow.flow_txt_diag(&m, &dg, ck.as_slice(), &ds, &toks)); }
+                if cli.want_borrow { borrow_out = Option.Some(dump_borrow.borrow_txt_diag(&m, &dg, ck.as_slice(), &ds, &tree, &toks)); }
+            }
             let so_far = d.order(ft.rank.as_slice());
             if cli.want_lir && !d.has_errors(so_far.as_slice()) {
                 for b in 0..m.bodies() {
@@ -497,7 +525,12 @@ fn main() -> i32 {
                 }
             }
         }
-        Option.None => {}
+        Option.None => {
+            if over {
+                if cli.want_flow { flow_out = Option.Some(vec.Vec::<u8>.new()); }
+                if cli.want_borrow { borrow_out = Option.Some(vec.Vec::<u8>.new()); }
+            }
+        }
     }
     let rows = d.order(ft.rank.as_slice());
     let shown = diag_out.render(&d, rows.as_slice(), &ft, &set, cli.json);
@@ -517,6 +550,20 @@ fn main() -> i32 {
         match &mir_out {
             Option.Some(out) => {
                 let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
+                if code != EXIT_OK { return code; }
+            }
+            Option.None => {}
+        }
+        match &flow_out {
+            Option.Some(out) => {
+                let code = write_dump(cli.dump_dir.as_str(), "flow.txt", out.as_slice());
+                if code != EXIT_OK { return code; }
+            }
+            Option.None => {}
+        }
+        match &borrow_out {
+            Option.Some(out) => {
+                let code = write_dump(cli.dump_dir.as_str(), "borrow.txt", out.as_slice());
                 if code != EXIT_OK { return code; }
             }
             Option.None => {}

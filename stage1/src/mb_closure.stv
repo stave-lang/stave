@@ -314,7 +314,13 @@ impl mb.Builder {
             if self.diag.guard_binds.as_slice()[gbi] == bg as% u32 { is_guard = true; }
         }
         let fl = (if mutable then mir.LF_MUT else 0u16) | (if mode == captures.M_MUT then mir.LF_CAPTURE_MUT else 0u16) | (if is_guard then mir.LF_GUARD else 0u16);
+        let l0 = m.lo(self.body, mir.P_LOCAL);
+        let mut np: u32 = 0;
+        for k in l0..m.hi(self.body, mir.P_LOCAL) {
+            if m.l_param.as_slice()[k] != NONE { np = np + 1; }
+        }
         let l = self.named_local(m, ty, mir.R_CAPTURE, bg as% u32, fl);
+        m.l_param.as_mut_slice()[l0 + l as usize] = np;
         self.by_node.as_mut_slice()[bg - self.lo] = l;
         if mode == captures.M_REF { self.cl.shared.push(l); }
         return l;
