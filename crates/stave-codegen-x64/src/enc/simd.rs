@@ -429,8 +429,9 @@ impl Asm {
     pub fn vex_bin<R: VecReg>(&mut self, op: VBin, dst: R, a: R, b: impl Into<VRm>) -> Result<(), EncError> {
         let d = op.desc();
         let rm = vrm(d, R::LEN, b.into())?;
+        self.vex_d(d, R::LEN, dst.num(), a.num(), rm, None)?;
         self.note(op.feature(wide::<R>()));
-        self.vex_d(d, R::LEN, dst.num(), a.num(), rm, None)
+        Ok(())
     }
 
     /// `vop dst, src`: one-source form (moves, `vsqrtps`, conversions, broadcasts, extensions).
@@ -439,8 +440,10 @@ impl Asm {
     pub fn vex_un<R: VecReg>(&mut self, op: VUn, dst: R, src: impl Into<VRm>) -> Result<(), EncError> {
         let d = op.desc();
         let rm = vrm(d, R::LEN, src.into())?;
-        self.note(op.feature(wide::<R>(), matches!(rm, RmEnc::Mem(_))));
-        self.vex_d(d, R::LEN, dst.num(), 0, rm, None)
+        let feat = op.feature(wide::<R>(), matches!(rm, RmEnc::Mem(_)));
+        self.vex_d(d, R::LEN, dst.num(), 0, rm, None)?;
+        self.note(feat);
+        Ok(())
     }
 
     /// `vop dst, a, b, imm8`. Compares take a predicate below 32.
@@ -455,8 +458,9 @@ impl Asm {
         let d = op.desc();
         check_imm(d, imm, 32)?;
         let rm = vrm(d, R::LEN, b.into())?;
+        self.vex_d(d, R::LEN, dst.num(), a.num(), rm, Some(imm))?;
         self.note(op.feature(wide::<R>()));
-        self.vex_d(d, R::LEN, dst.num(), a.num(), rm, Some(imm))
+        Ok(())
     }
 
     /// `vop dst, src, imm8` (`vpshufd`, `vroundps`, `vpermq`, `vpermilps`, ...).
@@ -469,16 +473,18 @@ impl Asm {
     ) -> Result<(), EncError> {
         let d = op.desc();
         let rm = vrm(d, R::LEN, src.into())?;
+        self.vex_d(d, R::LEN, dst.num(), 0, rm, Some(imm))?;
         self.note(op.feature(wide::<R>()));
-        self.vex_d(d, R::LEN, dst.num(), 0, rm, Some(imm))
+        Ok(())
     }
 
     /// `vop [m], src`: stores and non-temporal stores.
     pub fn vex_store<R: VecReg>(&mut self, op: VStore, m: Mem, src: R) -> Result<(), EncError> {
         let d = op.desc();
         check_len(d, R::LEN)?;
+        self.vex_d(d, R::LEN, src.num(), 0, RmEnc::Mem(m), None)?;
         self.note(Feature::Avx);
-        self.vex_d(d, R::LEN, src.num(), 0, RmEnc::Mem(m), None)
+        Ok(())
     }
 
     /// `vcvtpd2dq/vcvttpd2dq/vcvtpd2ps dst, src` with a 128- or 256-bit source (`len`; a register
@@ -486,8 +492,9 @@ impl Asm {
     pub fn vex_cvt_n(&mut self, op: VCvtN, dst: Xmm, src: impl Into<VRm>, len: VLen) -> Result<(), EncError> {
         let d = op.desc();
         let rm = vrm(d, len, src.into())?;
+        self.vex_d(d, len, dst.0, 0, rm, None)?;
         self.note(Feature::Avx);
-        self.vex_d(d, len, dst.0, 0, rm, None)
+        Ok(())
     }
 
     /// `vmovmskps/vmovmskpd/vpmovmskb dst32, src`.
@@ -515,7 +522,6 @@ impl Asm {
             VRm::R(r) if r.len() == R::LEN => RmEnc::Reg(r.num()),
             VRm::R(_) => return Err(EncError::Invalid("register width does not match the instruction")),
         };
-        self.note(op.feature(wide::<R>()));
         self.vex(Vex {
             pp: Pp::P66,
             map: Map::M3A,
@@ -528,13 +534,13 @@ impl Asm {
             trailing: 1,
         })?;
         self.buf.push(mask.num() << 4);
+        self.note(op.feature(wide::<R>()));
         Ok(())
     }
 
     /// `vpsllw/.../vpsrldq dst, src, imm8` (the source is a register: the group has no memory form).
     pub fn vex_shift_i<R: VecReg>(&mut self, op: VShiftI, dst: R, src: R, imm: u8) -> Result<(), EncError> {
         let (opc, digit) = op.group();
-        self.note(op.feature(wide::<R>()));
         self.vex(Vex {
             pp: Pp::P66,
             map: Map::M0F,
@@ -547,13 +553,13 @@ impl Asm {
             trailing: 1,
         })?;
         self.buf.push(imm);
+        self.note(op.feature(wide::<R>()));
         Ok(())
     }
 
     /// `vmovd/vmovq xmm, r/m32|r/m64`.
     pub fn vex_movd_x(&mut self, s: Size, dst: Xmm, src: impl Into<Rm>) -> Result<(), EncError> {
         Self::check_dq(s)?;
-        self.note(Feature::Avx);
         self.vex(Vex {
             pp: Pp::P66,
             map: Map::M0F,
@@ -564,13 +570,14 @@ impl Asm {
             vvvv: 0,
             rm: src.into().into(),
             trailing: 0,
-        })
+        })?;
+        self.note(Feature::Avx);
+        Ok(())
     }
 
     /// `vmovd/vmovq r/m32|r/m64, xmm`.
     pub fn vex_movd_r(&mut self, s: Size, dst: impl Into<Rm>, src: Xmm) -> Result<(), EncError> {
         Self::check_dq(s)?;
-        self.note(Feature::Avx);
         self.vex(Vex {
             pp: Pp::P66,
             map: Map::M0F,
@@ -581,7 +588,9 @@ impl Asm {
             vvvv: 0,
             rm: dst.into().into(),
             trailing: 0,
-        })
+        })?;
+        self.note(Feature::Avx);
+        Ok(())
     }
 
     /// `vextractf128/vextracti128 dst, src, imm8` (`src` a `ymm`) and `vcvtps2ph dst, src, imm8`
@@ -595,8 +604,9 @@ impl Asm {
     ) -> Result<(), EncError> {
         let d = op.desc();
         check_len(d, R::LEN)?;
+        self.vex_d(d, R::LEN, src.num(), 0, dst.into().into(), Some(imm))?;
         self.note(op.feature());
-        self.vex_d(d, R::LEN, src.num(), 0, dst.into().into(), Some(imm))
+        Ok(())
     }
 
     /// `vmaskmovps/vmaskmovpd/vpmaskmovd/vpmaskmovq [m], mask, src`.
@@ -607,14 +617,14 @@ impl Asm {
         mask: R,
         src: R,
     ) -> Result<(), EncError> {
+        self.vex_d(op.desc(), R::LEN, src.num(), mask.num(), RmEnc::Mem(m), None)?;
         self.note(op.feature());
-        self.vex_d(op.desc(), R::LEN, src.num(), mask.num(), RmEnc::Mem(m), None)
+        Ok(())
     }
 
     /// `vpextrb/vpextrw/vpextrd/vpextrq/vextractps dst, src, imm8`.
     pub fn vex_pextr(&mut self, op: PExtr, dst: impl Into<Rm>, src: Xmm, imm: u8) -> Result<(), EncError> {
         let (opc, w) = op.code();
-        self.note(Feature::Avx);
         self.vex(Vex {
             pp: Pp::P66,
             map: Map::M3A,
@@ -627,6 +637,7 @@ impl Asm {
             trailing: 1,
         })?;
         self.buf.push(imm);
+        self.note(Feature::Avx);
         Ok(())
     }
 
@@ -640,7 +651,6 @@ impl Asm {
         imm: u8,
     ) -> Result<(), EncError> {
         let (map, opc, w) = op.code();
-        self.note(Feature::Avx);
         self.vex(Vex {
             pp: Pp::P66,
             map,
@@ -653,6 +663,7 @@ impl Asm {
             trailing: 1,
         })?;
         self.buf.push(imm);
+        self.note(Feature::Avx);
         Ok(())
     }
 
@@ -699,8 +710,9 @@ impl Asm {
         };
         let d = op.desc();
         let rm = RmEnc::Vsib { base, index: index.num(), scale, disp };
+        self.vex_d(d, l, dst.num(), mask.num(), rm, None)?;
         self.note(Feature::Avx2);
-        self.vex_d(d, l, dst.num(), mask.num(), rm, None)
+        Ok(())
     }
 
     /// `vzeroupper`: clears the upper halves of all `ymm` registers.
@@ -721,7 +733,6 @@ impl Asm {
         if s < Size::D {
             return Err(EncError::Invalid("BMI2 instructions need a 32- or 64-bit operand"));
         }
-        self.note(Feature::Bmi2);
         self.vex(Vex {
             pp,
             map: Map::M38,
@@ -732,7 +743,9 @@ impl Asm {
             vvvv: vvvv.0,
             rm: rm.into(),
             trailing: 0,
-        })
+        })?;
+        self.note(Feature::Bmi2);
+        Ok(())
     }
 
     /// `pext dst, src, mask`: gathers the `src` bits selected by `mask` into the low bits.

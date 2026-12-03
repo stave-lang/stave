@@ -219,13 +219,16 @@ impl Analysis {
                         && let Some(vd) = body.values.get(v.index())
                         && matches!(vd.def, ValueDef::Param { block, index } if block == t.block && index as usize != pi)
                     {
-                        need += align_up64(u64::from(cg.tys[vd.ty.index()].size().max(8)), 8);
+                        need += align_up64(u64::from(cg.ty(vd.ty).size().max(8)), 8);
                     }
                 }
                 scratch_need = scratch_need.max(need);
                 let ext = self.ext(i, tr);
                 for &p in body.params(t.block) {
                     let p = p.index();
+                    if p >= nv {
+                        return Err(bad("block parameter out of range"));
+                    }
                     self.start[p] = self.start[p].min(i);
                     self.end[p] = self.end[p].max(ext);
                 }
@@ -497,7 +500,10 @@ impl Analysis {
         for &b in &self.rpo {
             for k in 0..succ_count(body, b as usize) {
                 if let Some(t) = succ(body, b as usize, k) {
-                    self.pred_start[t.block.index() + 1] += 1;
+                    let s = t.block.index();
+                    if s < nb {
+                        self.pred_start[s + 1] += 1;
+                    }
                 }
             }
         }
@@ -514,6 +520,9 @@ impl Analysis {
             for k in 0..succ_count(body, b as usize) {
                 if let Some(t) = succ(body, b as usize, k) {
                     let s = t.block.index();
+                    if s >= nb {
+                        continue;
+                    }
                     let at = &mut self.work[s];
                     self.preds[*at as usize] = b;
                     *at += 1;
@@ -561,6 +570,13 @@ impl Analysis {
                     continue;
                 }
                 let xr = self.rpo_of[x] as usize;
+                if xr < hr || !self.ancestor(h, x) {
+                    self.block_loop.fill(NONE);
+                    self.loop_hdr.clear();
+                    self.loop_end.clear();
+                    self.loop_parent.clear();
+                    return true;
+                }
                 let inner = self.block_loop[xr];
                 let from = if inner == NONE {
                     self.block_loop[xr] = l;
@@ -574,9 +590,18 @@ impl Analysis {
                     if top == l {
                         continue;
                     }
+                    let hdr_rpo = self.loop_hdr[top as usize] as usize;
+                    let hdr = self.rpo[hdr_rpo] as usize;
+                    if hdr_rpo < hr || !self.ancestor(h, hdr) {
+                        self.block_loop.fill(NONE);
+                        self.loop_hdr.clear();
+                        self.loop_end.clear();
+                        self.loop_parent.clear();
+                        return true;
+                    }
                     self.loop_parent[top as usize] = l;
                     end = end.max(self.loop_end[top as usize]);
-                    self.rpo[self.loop_hdr[top as usize] as usize] as usize
+                    hdr
                 };
                 let (s, e) = (self.pred_start[from] as usize, self.pred_start[from + 1] as usize);
                 for k in s..e {
@@ -605,10 +630,14 @@ impl Analysis {
                 }
             }
             for k in bd.insts.indices() {
+                if k as usize >= body.insts.op.len() {
+                    return Err(bad("instruction span out of range"));
+                }
                 if let Some(Some(r)) = body.insts.result.get(k as usize) {
-                    if let Some(d) = self.def_rpo.get_mut(r.index()) {
-                        *d = i as u32;
+                    if r.index() >= nv {
+                        return Err(bad("instruction result out of range"));
                     }
+                    self.def_rpo[r.index()] = i as u32;
                     if body.insts.op[k as usize] == Op::Slot {
                         self.kind[r.index()] = Vk::Slot;
                     }
@@ -616,11 +645,17 @@ impl Analysis {
             }
         }
         for v in 0..nv {
-            if self.def_rpo[v] == NONE || self.kind[v] == Vk::Slot {
+            if self.def_rpo[v] == NONE {
                 continue;
             }
             let t = body.values[v].ty;
-            self.kind[v] = match cg.tys.get(t.index()).copied().unwrap_or(Ty::Bad("type id out of range")) {
+            if t.index() >= cg.tys.len() {
+                return Err(bad(format!("%{v}: type id out of range")));
+            }
+            if self.kind[v] == Vk::Slot {
+                continue;
+            }
+            self.kind[v] = match cg.tys[t.index()] {
                 Ty::Sc(s) if s.is_fp() => Vk::Fpr(s),
                 Ty::Sc(s) => Vk::Gpr(s),
                 t @ (Ty::Fat | Ty::Vec(_) | Ty::Mem { .. }) => Vk::Mem(t),

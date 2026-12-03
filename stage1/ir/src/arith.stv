@@ -304,7 +304,7 @@ impl CastTy {
 
 // The cast of `v` (bits of type `src`) to `dst`, allowed by the verifier's rule (`vtypes.cast_allowed`):
 // E_OP for a cast that is not allowed, for a float, for `cast.round` and `cast.try`, and for a value
-// that is no `char`.
+// that is no `char` or `bool`.
 pub fn int_cast(op: u16, src: CastTy, dst: CastTy, v: u64) -> Result<u64, u8> {
     let ck = vtypes.cast_kind(op);
     if ck != vtypes.C_EXACT && ck != vtypes.C_WRAP && ck != vtypes.C_SAT { return Result.Err(E_OP); }
@@ -315,6 +315,7 @@ pub fn int_cast(op: u16, src: CastTy, dst: CastTy, v: u64) -> Result<u64, u8> {
         return Result.Ok(if ck == vtypes.C_SAT then dst.ty.clamp(val) else dst.ty.wrap(val));
     }
     if dst.class == CT_PTR { return Result.Ok(val.lo); }
+    if dst.class == CT_BOOL && val.hi == 0 && val.lo <= 1 { return Result.Ok(val.lo); }
     if dst.class == CT_CHAR && vtypes.is_char(val.hi, val.lo) { return Result.Ok(val.lo); }
     return Result.Err(E_OP);
 }

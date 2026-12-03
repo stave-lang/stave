@@ -1775,24 +1775,27 @@ impl<'a, 'm> Gen<'a, 'm> {
     }
 
     fn bounds(&mut self, i: Operand, n: Operand, site: Site) -> R<()> {
-        let l = self.trap(PanicKind::Bounds, site)?;
-        match (self.b.int_const(i), self.b.int_const(n)) {
+        match (self.int_bits(i), self.int_bits(n)) {
             (Some(a), Some(c)) => {
                 if a >= c {
+                    let l = self.trap(PanicKind::Bounds, site)?;
                     self.a.b(l)?;
                 }
             }
-            (None, Some(k)) if (0..4096).contains(&k) => {
+            (None, Some(k)) if k < 4096 => {
+                let l = self.trap(PanicKind::Bounds, site)?;
                 let ri = self.use_g(i)?;
-                self.a.cmp_imm(X, ri, k as u64)?;
+                self.a.cmp_imm(X, ri, k)?;
                 self.a.b_cond(Cond::Hs, l)?;
             }
-            (Some(k), None) if (0..4096).contains(&k) => {
+            (Some(k), None) if k < 4096 => {
+                let l = self.trap(PanicKind::Bounds, site)?;
                 let rn = self.use_g(n)?;
-                self.a.cmp_imm(X, rn, k as u64)?;
+                self.a.cmp_imm(X, rn, k)?;
                 self.a.b_cond(Cond::Ls, l)?;
             }
             _ => {
+                let l = self.trap(PanicKind::Bounds, site)?;
                 let ri = self.use_g(i)?;
                 let rn = self.use_g(n)?;
                 self.a.cmp(X, ri, rn)?;

@@ -907,27 +907,39 @@ impl<'a, 'm> Gen<'a, 'm> {
     /// `div_lanes`, and `div_const` on 64-bit lanes or by 0: lane by lane with the scalar
     /// checks, so the lowest trapping lane decides the trap.
     fn div(&mut self, op: VecOp, i: u32, a: Operand, c: Operand, site: Site) -> R<()> {
-        if op == VecOp::DivConst {
+        let const_div = if op == VecOp::DivConst {
             let vt = self.vt(a)?;
             let k = self.b.int_const(c).ok_or_else(|| bad("vec.div_const divisor"))?;
             let d = IntTy::new(vt.lane.bits() as u8, vt.signed()).wrap(k) as i64;
             if d != 0 && vt.lane != Lane::D {
                 return self.div_const(i, a, d, site);
             }
-        }
+            Some(d)
+        } else {
+            None
+        };
         let v = self.res(i)?;
         let (a, vt) = self.use_v(a)?;
-        let divisors = if op == VecOp::DivConst { None } else { Some(self.use_v(c)?.0) };
+        let divisors = if const_div.is_some() { None } else { Some(self.use_v(c)?.0) };
         let rd = self.tmp_f()?;
-        let (ra, rc) = (self.tmp_g()?, self.tmp_g()?);
         let signed = vt.signed();
-        let zero = self.trap(PanicKind::DivByZero, site)?;
-        let over = if signed { Some(self.trap(PanicKind::Overflow, site)?) } else { None };
-        if divisors.is_none() {
-            let k = self.int_bits(c).ok_or_else(|| bad("vec.div_const divisor"))?;
-            self.a.mov_imm(X, rc, k)?;
+        if const_div == Some(0) {
+            let zero = self.trap(PanicKind::DivByZero, site)?;
+            self.a.b(zero)?;
+            self.a.vmov(B16, rd, a)?;
+            return self.set_v(v, rd);
         }
-        if signed {
+        let (ra, rc) = (self.tmp_g()?, self.tmp_g()?);
+        let zero = if const_div.is_none() { Some(self.trap(PanicKind::DivByZero, site)?) } else { None };
+        let over = if signed && const_div.is_none_or(|d| d == -1) {
+            Some(self.trap(PanicKind::Overflow, site)?)
+        } else {
+            None
+        };
+        if let Some(d) = const_div {
+            self.a.mov_imm(X, rc, d as u64)?;
+        }
+        if over.is_some() {
             let min = (-1i64) << (vt.lane.bits() - 1);
             self.a.mov_imm(X, S15, min as u64)?;
         }
@@ -936,11 +948,19 @@ impl<'a, 'm> Gen<'a, 'm> {
             if let Some(d) = divisors {
                 self.lane_get(rc, d, vt.lane, k, signed)?;
             }
-            self.a.cbz(X, rc, zero)?;
+            if let Some(zero) = zero {
+                self.a.cbz(X, rc, zero)?;
+            }
             if let Some(over) = over {
-                self.a.cmn_imm(X, rc, 1)?;
-                self.a.ccmp(X, ra, S15, 0, Cond::Eq)?;
+                if const_div.is_none() {
+                    self.a.cmn_imm(X, rc, 1)?;
+                    self.a.ccmp(X, ra, S15, 0, Cond::Eq)?;
+                } else {
+                    self.a.cmp(X, ra, S15)?;
+                }
                 self.a.b_cond(Cond::Eq, over)?;
+            }
+            if signed {
                 self.a.sdiv(X, ra, ra, rc)?;
             } else {
                 self.a.udiv(X, ra, ra, rc)?;
@@ -957,6 +977,27 @@ impl<'a, 'm> Gen<'a, 'm> {
         let arr = vt.arr();
         let bits = u64::from(vt.lane.bits());
         let (a, _) = self.use_v(a)?;
+        if let Some(k) = self.b.int_const(amount) {
+            let bits_i = i128::from(bits);
+            let k = if op == VecOp::ShlWrap { k & (bits_i - 1) } else { k };
+            let rd = self.dst_vec(v)?;
+            if !(0..bits_i).contains(&k) {
+                let l = self.trap(PanicKind::Overflow, site)?;
+                self.a.b(l)?;
+                self.a.vmov(B16, rd, a)?;
+                return self.set_v(v, rd);
+            }
+            let k = k as u32;
+            if k == 0 {
+                self.a.vmov(B16, rd, a)?;
+            } else if op == VecOp::Shr {
+                let sh = if vt.signed() { VShift::Sshr } else { VShift::Ushr };
+                self.a.vshift(sh, arr, rd, a, k)?;
+            } else {
+                self.a.vshift(VShift::Shl, arr, rd, a, k)?;
+            }
+            return self.set_v(v, rd);
+        }
         let (count, rd) = (self.tmp_f()?, self.tmp_f()?);
         // `ushl`/`sshl` shift left by the count in each lane, right by a negative one
         let per_lane = matches!(amount, Operand::Value(x) if self.b.value_ty(x) == t);

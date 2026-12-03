@@ -338,8 +338,7 @@ fn casts() {
                     for kind in
                         [CastKind::Exact, CastKind::Wrap, CastKind::Sat, CastKind::Round, CastKind::Try]
                     {
-                        // (bool → bool has no defined conversion in the interpreter)
-                        if !arith::cast_allowed(kind, fc, tc) || tc == CastTy::Bool {
+                        if !arith::cast_allowed(kind, fc, tc) {
                             continue;
                         }
                         for src in [x.into(), c] {

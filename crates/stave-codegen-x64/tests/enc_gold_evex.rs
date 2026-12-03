@@ -579,7 +579,7 @@ fn seq_cases(c: &mut Cases) {
         c.add(format!("labels 1 ; try {bad} ; evex_shift_i Psrlw 256 1 2 3 k0 m"));
         c.add(format!("labels 1 ; try {bad}"));
     }
-    // the mask-register moves record their feature before the memory operand is checked
+    // rejected mask-register moves record no feature
     for s in ["b", "w", "d", "q"] {
         for m in ["m:rax:rsp:1:0", "rl:9:0"] {
             c.add(format!("labels 1 ; try kmov_km {s} k1 {m}"));

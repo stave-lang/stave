@@ -281,7 +281,7 @@ type, `bool`, or `char`; `bits` is R's width, 64 for `int s|u size` on every cur
   are `bits`).
 - `eq ne lt le gt ge`: the comparison of the two mathematical values; the result is 1 or 0. Two
   int constants compare as integers: no position gives them a type, and none is needed.
-- `cast` with R an int type or `char`: `x`. `cast.wrap`, `cast.sat` with R an int type: `x`
+- `cast` with R an int type, `bool`, or `char`: `x`. `cast.wrap`, `cast.sat` with R an int type: `x`
   reduced modulo 2^bits into R's range; `x` clamped to R's range. Other casts (and these with
   another R) do not fold. The int constant `x` of a cast is its mathematical value (no position
   gives it a type); the verifier admits one only in -2^63 ..= 2^64 - 1, and for `cast` only one

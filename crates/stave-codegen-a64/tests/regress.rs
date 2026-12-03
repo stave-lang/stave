@@ -317,23 +317,38 @@ fn reference_to_bodiless_fn_is_unsupported() {
         (None, false, "reference to fn `app.puts` without a body"),
     ];
     for (symbol, unbuilt, want) in cases {
-        let mut p = Prog::new();
-        let t = p.t;
-        let ext = p.declare("app.puts", &[t.u64], Some(t.u64));
-        let f = &mut p.m.funcs[ext.index()];
-        f.symbol = symbol.map(String::from);
-        f.unbuilt = unbuilt;
-        if unbuilt {
-            f.features = avx2;
+        for ret_form in [false, true] {
+            let mut p = Prog::new();
+            let t = p.t;
+            let ext = p.declare("app.puts", &[t.u64], Some(t.u64));
+            let f = &mut p.m.funcs[ext.index()];
+            f.symbol = symbol.map(String::from);
+            f.unbuilt = unbuilt;
+            if unbuilt {
+                f.features = avx2;
+            }
+            if ret_form {
+                let ptr = p.m.types.ptr(false, t.u8);
+                let g = p.func("app.ret_ext", &[], Some(ptr), |b, _| {
+                    b.ret(Some(Operand::Func(ext)));
+                });
+                p.set_main(|b, _| {
+                    b.call(g, Some(ptr), &[]);
+                });
+                let e = build_image(&p.m, &BuildConfig::new(Some(p.main))).unwrap_err();
+                assert!(matches!(&e.kind, ErrorKind::Unsupported(s) if s == want), "{e}");
+                assert_eq!(e.func, Some(g));
+            } else {
+                p.set_main(|b, _| {
+                    let x = b.int(1);
+                    b.call(ext, Some(t.u64), &[x]);
+                });
+                let e = build_image(&p.m, &BuildConfig::new(Some(p.main))).unwrap_err();
+                assert!(matches!(&e.kind, ErrorKind::Unsupported(s) if s == want), "{e}");
+                assert_eq!(e.func, Some(p.main));
+                assert!(e.to_string().starts_with("aarch64 backend: unsupported in fn #"), "{e}");
+            }
         }
-        p.set_main(|b, _| {
-            let x = b.int(1);
-            b.call(ext, Some(t.u64), &[x]);
-        });
-        let e = build_image(&p.m, &BuildConfig::new(Some(p.main))).unwrap_err();
-        assert!(matches!(&e.kind, ErrorKind::Unsupported(s) if s == want), "{e}");
-        assert_eq!(e.func, Some(p.main));
-        assert!(e.to_string().starts_with("aarch64 backend: unsupported in fn #"), "{e}");
     }
 }
 
@@ -409,4 +424,305 @@ fn whole_slot_load_is_read_in_place() {
     let (_, made_use) = cg.compile_stack(made, &mut FuncScratch::default()).unwrap();
     // two slots and the `make`: 3 x 4 KiB; a home per load would add 8 KiB
     assert!(made_use.frame < 13 * 1024, "{}", made_use.frame);
+}
+
+#[test]
+fn malformed_ir_bounds_guards_return_bad_ir() {
+    // 1. Out-of-bounds successor Block(99) in loops() / run().
+    {
+        let mut p = Prog::new();
+        p.set_main(|_, _| {});
+        let f = p.func("app.bad_succ", &[], None, |b, _| {
+            b.ret(None);
+        });
+        p.m.funcs[f.index()].body.as_mut().unwrap().blocks[0].term =
+            stave_ir::Term::Br(stave_ir::ir::Target {
+                block: stave_ir::Block(99),
+                args: stave_ir::ir::Span { start: 0, len: 0 },
+            });
+        let mut img = ImageBuilder::new(Machine::Aarch64, Options::debug(Machine::Aarch64));
+        let syms = prepare(&mut img, &p.m, None).unwrap();
+        let cg = Codegen::new(&p.m, &syms);
+        let err = cg.compile(f, &mut FuncScratch::default()).unwrap_err();
+        assert!(matches!(&err.kind, ErrorKind::BadIr(s) if s.contains("unknown block")), "{err}");
+    }
+
+    // 2. Out-of-range TypeId(999) on a cycled block parameter / value in analysis.
+    {
+        let mut p = Prog::new();
+        p.set_main(|_, _| {});
+        let t = p.t;
+        let f = p.func("app.bad_ty", &[t.u64, t.u64], Some(t.u64), |b, _| {
+            let (x, y) = (b.param(0).unwrap(), b.param(1).unwrap());
+            let loop_blk = b.create_block();
+            let (px, py) = (b.add_param(loop_blk, t.u64), b.add_param(loop_blk, t.u64));
+            b.br(loop_blk, &[x.into(), y.into()]);
+            b.switch_to(loop_blk);
+            let z = b.int(0);
+            let c = b.cmp(Op::Eq, t.bool, px, z);
+            let done = b.create_block();
+            b.cbr(c, done, &[], loop_blk, &[py.into(), px.into()]);
+            b.switch_to(done);
+            b.ret(Some(py.into()));
+        });
+        p.m.funcs[f.index()].body.as_mut().unwrap().values[2].ty = stave_ir::TypeId(999);
+        let mut img = ImageBuilder::new(Machine::Aarch64, Options::debug(Machine::Aarch64));
+        let syms = prepare(&mut img, &p.m, None).unwrap();
+        let cg = Codegen::new(&p.m, &syms);
+        let err = cg.compile(f, &mut FuncScratch::default()).unwrap_err();
+        assert!(matches!(&err.kind, ErrorKind::BadIr(s) if s.contains("type id out of range")), "{err}");
+    }
+
+    // 3. Out-of-range block parameter Value(999).
+    {
+        let mut p = Prog::new();
+        p.set_main(|_, _| {});
+        let t = p.t;
+        let f = p.func("app.bad_param", &[t.u64], Some(t.u64), |b, _| {
+            let x = b.param(0).unwrap();
+            let next = b.create_block();
+            let px = b.add_param(next, t.u64);
+            b.br(next, &[x.into()]);
+            b.switch_to(next);
+            b.ret(Some(px.into()));
+        });
+        p.m.funcs[f.index()].body.as_mut().unwrap().block_params[1] = stave_ir::Value(999);
+        let mut img = ImageBuilder::new(Machine::Aarch64, Options::debug(Machine::Aarch64));
+        let syms = prepare(&mut img, &p.m, None).unwrap();
+        let cg = Codegen::new(&p.m, &syms);
+        let err = cg.compile(f, &mut FuncScratch::default()).unwrap_err();
+        assert!(matches!(&err.kind, ErrorKind::BadIr(_)), "{err}");
+    }
+}
+
+#[test]
+fn irreducible_multi_entry_loops_preserve_live_values() {
+    let mut p = Prog::new();
+    let t = p.t;
+
+    // 4-block irreducible loop where b1 is a DFS ancestor of BOTH b2 and b3 AND rpo_of[b3] > rpo_of[b1],
+    // while b0 -> b3 bypasses b1:
+    //   b0: cbr(enter_b1, b1, b3)
+    //   b1: if n == 0 -> done, else cbr(step_b3, b2, b3)
+    //   b3: br b2
+    //   b2: br b1
+    // Values defined in b0 and read only in `done` or on one branch must keep their whole-fn interval
+    // and never share home slots with temporaries defined inside b1/b2/b3.
+    let arr = p.m.types.array(t.u64, 64);
+    let f = p.func("app.irred", &[t.bool, t.u64], Some(t.u64), move |b, _| {
+        let (enter_b1, n0) = (b.param(0).unwrap(), b.param(1).unwrap());
+        let (k100, k200) = (b.int(100), b.int(200));
+        let live_a = b.binary(Op::AddWrap, t.u64, n0, k100);
+        let live_b = b.binary(Op::AddWrap, t.u64, n0, k200);
+
+        let (b1, b2, b3, done) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+        let (b1_n, b1_acc) = (b.add_param(b1, t.u64), b.add_param(b1, t.u64));
+        let (b2_n, b2_acc) = (b.add_param(b2, t.u64), b.add_param(b2, t.u64));
+        let (b3_n, b3_acc) = (b.add_param(b3, t.u64), b.add_param(b3, t.u64));
+        let z = b.int(0);
+        b.cbr(enter_b1, b1, &[n0.into(), z], b3, &[n0.into(), z]);
+
+        b.switch_to(b1);
+        let z0 = b.int(0);
+        let is_zero = b.cmp(Op::Eq, t.bool, b1_n, z0);
+        let body = b.create_block();
+        b.cbr(is_zero, done, &[b1_acc.into()], body, &[]);
+
+        b.switch_to(body);
+        let zs1: Vec<Operand> = (0..64).map(|_| b.int(1)).collect();
+        let agg1 = b.op(Op::Make, arr, &zs1);
+        let i0 = b.int(0);
+        let elem1 = b.binary(Op::Get, t.u64, agg1, i0);
+        let low = b.binary(Op::And, t.u64, b1_n, elem1);
+        let z1 = b.int(0);
+        let even = b.cmp(Op::Eq, t.bool, low, z1);
+        let t1 = b.binary(Op::AddWrap, t.u64, b1_acc, b1_n);
+        b.cbr(even, b2, &[b1_n.into(), t1.into()], b3, &[b1_n.into(), t1.into()]);
+
+        b.switch_to(b3);
+        let zs3: Vec<Operand> = (0..64).map(|_| b.int(7)).collect();
+        let agg3 = b.op(Op::Make, arr, &zs3);
+        let j0 = b.int(0);
+        let seven = b.binary(Op::Get, t.u64, agg3, j0);
+        let t3 = b.binary(Op::AddWrap, t.u64, b3_acc, seven);
+        let scratch = b.binary(Op::MulWrap, t.u64, t3, seven);
+        let back = b.binary(Op::Xor, t.u64, t3, scratch);
+        let fix = b.binary(Op::Xor, t.u64, back, scratch);
+        b.br(b2, &[b3_n.into(), fix.into()]);
+
+        b.switch_to(b2);
+        let z2 = b.int(0);
+        let end2 = b.cmp(Op::Eq, t.bool, b2_n, z2);
+        let dec_blk = b.create_block();
+        b.cbr(end2, done, &[b2_acc.into()], dec_blk, &[]);
+
+        b.switch_to(dec_blk);
+        let one2 = b.int(1);
+        let n_next = b.binary(Op::SubWrap, t.u64, b2_n, one2);
+        let three = b.int(3);
+        let a_next = b.binary(Op::AddWrap, t.u64, b2_acc, three);
+        b.br(b1, &[n_next.into(), a_next.into()]);
+
+        b.switch_to(done);
+        let fin = b.add_param(done, t.u64);
+        let s1 = b.binary(Op::AddWrap, t.u64, fin, live_a);
+        let s2 = b.binary(Op::AddWrap, t.u64, s1, live_b);
+        b.ret(Some(s2.into()));
+    });
+
+    p.set_main(|b, p| {
+        for enter in [0i128, 1] {
+            for n in [0i128, 1, 2, 5] {
+                let (ce, cn) = (b.int(enter), b.int(n));
+                let r = b.call(f, Some(t.u64), &[ce, cn]).unwrap();
+                p.out(b, r, t.u64);
+            }
+        }
+    });
+    check(&p, "irreducible_multi_entry");
+    let mut img = ImageBuilder::new(Machine::Aarch64, Options::debug(Machine::Aarch64));
+    let syms = prepare(&mut img, &p.m, None).unwrap();
+    let cg = Codegen::new(&p.m, &syms);
+    let (_, irred_use) = cg.compile_stack(f, &mut FuncScratch::default()).unwrap();
+    assert!(
+        irred_use.frame >= 1024,
+        "irreducible multi-entry loop must disable linear-scan home sharing across non-dominated blocks, got {}",
+        irred_use.frame
+    );
+}
+
+#[test]
+fn spurious_traps_not_emitted_for_safe_ops() {
+    let mut p = Prog::new();
+    let t = p.t;
+    let i64x2 = p.m.types.intern(stave_ir::TypeKey::Vec { lane: t.i64, n: stave_ir::Lanes(2) });
+    let u64x2 = p.m.types.intern(stave_ir::TypeKey::Vec { lane: t.u64, n: stave_ir::Lanes(2) });
+    let i32x4 = p.m.types.intern(stave_ir::TypeKey::Vec { lane: t.i32, n: stave_ir::Lanes(4) });
+
+    let safe_fn = p.func("app.safe_ops", &[i64x2, u64x2, i32x4], Some(t.i64), |b, _| {
+        let (vi, vu, vs) = (b.param(0).unwrap(), b.param(1).unwrap(), b.param(2).unwrap());
+        let (c2, c5) = (b.int(2), b.int(5));
+        b.inst(Op::BoundsCheck, None, &[c2, c5]);
+
+        let (c3, cm3, c0, c40) = (b.int(3), b.int(-3), b.int(0), b.int(40));
+        let d1 = b.op(Op::Vec(stave_ir::simd::VecOp::DivConst), i64x2, &[vi.into(), c3]);
+        let d2 = b.op(Op::Vec(stave_ir::simd::VecOp::DivConst), i64x2, &[d1.into(), cm3]);
+        let du = b.op(Op::Vec(stave_ir::simd::VecOp::DivConst), u64x2, &[vu.into(), c5]);
+        let s1 = b.op(Op::Vec(stave_ir::simd::VecOp::Shl), i32x4, &[vs.into(), c2]);
+        let s2 = b.op(Op::Vec(stave_ir::simd::VecOp::Shr), i32x4, &[s1.into(), c3]);
+        let s3 = b.op(Op::Vec(stave_ir::simd::VecOp::Shr), i32x4, &[s2.into(), c0]);
+        let s4 = b.op(Op::Vec(stave_ir::simd::VecOp::ShlWrap), i32x4, &[s3.into(), c40]);
+
+        let r_i64 = b.op(Op::Vec(stave_ir::simd::VecOp::ReduceAddWrap), t.i64, &[d2.into()]);
+        let r_u64 = b.op(Op::Vec(stave_ir::simd::VecOp::ReduceAddWrap), t.u64, &[du.into()]);
+        let r_i32 = b.op(Op::Vec(stave_ir::simd::VecOp::ReduceAddWrap), t.i32, &[s4.into()]);
+        let ru_i = b.cast(CastKind::Wrap, t.i64, r_u64);
+        let r32_i = b.cast(CastKind::Exact, t.i64, r_i32);
+        let sum1 = b.binary(Op::AddWrap, t.i64, r_i64, ru_i);
+        let sum2 = b.binary(Op::AddWrap, t.i64, sum1, r32_i);
+        b.ret(Some(sum2.into()));
+    });
+
+    p.set_main(|b, p| {
+        let (a1, a2, a3) = (b.int(-90), b.int(100), b.int(-12));
+        let vi = b.op(Op::Vec(stave_ir::simd::VecOp::Splat), i64x2, &[a1]);
+        let vu = b.op(Op::Vec(stave_ir::simd::VecOp::Splat), u64x2, &[a2]);
+        let vs = b.op(Op::Vec(stave_ir::simd::VecOp::Splat), i32x4, &[a3]);
+        let r = b.call(safe_fn, Some(t.i64), &[vi.into(), vu.into(), vs.into()]).unwrap();
+        p.out(b, r, t.i64);
+    });
+
+    for release in [false, true] {
+        let mut img = ImageBuilder::new(Machine::Aarch64, Options::debug(Machine::Aarch64));
+        let syms = prepare(&mut img, &p.m, None).unwrap();
+        let cg = Codegen::new(&p.m, &syms).release(release);
+        let (code, su) = cg.compile_stack(safe_fn, &mut FuncScratch::default()).unwrap();
+        assert!(!su.traps, "safe ops must not set StackUse.traps (release={release})");
+        assert!(code.relocs.is_empty(), "safe ops must not emit trap relocs (release={release})");
+    }
+    check(&p, "safe_ops_no_traps");
+
+    // DivConst(-1) on i64x2 MUST still set StackUse.traps and trap Overflow on i64::MIN!
+    let mut p_trap = Prog::new();
+    let tt = p_trap.t;
+    let i64x2_t = p_trap.m.types.intern(stave_ir::TypeKey::Vec { lane: tt.i64, n: stave_ir::Lanes(2) });
+    let div_neg1 = p_trap.func("app.div_neg1", &[i64x2_t], Some(i64x2_t), |b, _| {
+        let v = b.param(0).unwrap();
+        let neg1 = b.int(-1);
+        let q = b.op(Op::Vec(stave_ir::simd::VecOp::DivConst), i64x2_t, &[v.into(), neg1]);
+        b.ret(Some(q.into()));
+    });
+    p_trap.set_main(|b, p| {
+        let min = b.int(i128::from(i64::MIN));
+        let v = b.op(Op::Vec(stave_ir::simd::VecOp::Splat), i64x2_t, &[min]);
+        let q = b.call(div_neg1, Some(i64x2_t), &[v.into()]).unwrap();
+        let r = b.op(Op::Vec(stave_ir::simd::VecOp::ReduceAddWrap), tt.i64, &[q.into()]);
+        p.out(b, r, tt.i64);
+    });
+    let mut img2 = ImageBuilder::new(Machine::Aarch64, Options::debug(Machine::Aarch64));
+    let syms2 = prepare(&mut img2, &p_trap.m, None).unwrap();
+    let cg2 = Codegen::new(&p_trap.m, &syms2);
+    let (_, su2) = cg2.compile_stack(div_neg1, &mut FuncScratch::default()).unwrap();
+    assert!(su2.traps, "i64x2.div_const(-1) can overflow and must set StackUse.traps");
+    let r = check(&p_trap, "div_neg1_overflow");
+    assert_eq!(r.code, 101);
+}
+
+#[test]
+fn main_stub_accepts_only_unit_and_integers() {
+    let mut m = stave_ir::Module::new();
+    let u8_ty = m.types.u8();
+    let i32_ty = m.types.i32();
+    let i64_ty = m.types.i64();
+    let unit_ty = m.types.unit();
+    let bool_ty = m.types.bool();
+    let char_ty = m.types.char();
+    let ptr_ty = m.types.ptr(false, u8_ty);
+    let zst_arr = m.types.array(u8_ty, 0);
+    let i32_tuple = m.types.tuple(vec![i32_ty]);
+    let unit_one_tuple = m.types.tuple(vec![unit_ty]);
+    m.record_decl(stave_ir::DeclId(500), stave_ir::types::AdtKind::Struct, "app.Empty");
+    let zst_struct = m.types.adt(stave_ir::DeclId(500), vec![], stave_ir::AdtShape::structure(vec![]));
+
+    for (idx, ok_ret) in
+        [None, Some(unit_ty), Some(i32_ty), Some(u8_ty), Some(i64_ty)].into_iter().enumerate()
+    {
+        let f =
+            m.declare(stave_ir::InstanceId(vec![100 + idx as u32]), format!("app.ok{idx}"), vec![], ok_ret);
+        let mut b = stave_ir::FuncBuilder::new(&[]);
+        match ok_ret {
+            None => b.ret(None),
+            Some(t) if t == unit_ty => {
+                let u = b.op(Op::Make, unit_ty, &[]);
+                b.ret(Some(u.into()));
+            }
+            Some(_) => {
+                let z = b.int(0);
+                b.ret(Some(z));
+            }
+        }
+        assert!(m.define(f, b.finish().unwrap()));
+        let mut img = ImageBuilder::new(Machine::Aarch64, Options::debug(Machine::Aarch64));
+        assert!(prepare(&mut img, &m, Some(f)).is_ok(), "expected {ok_ret:?} to be accepted");
+    }
+
+    for (idx, bad_ret) in
+        [bool_ty, char_ty, ptr_ty, zst_arr, zst_struct, i32_tuple, unit_one_tuple].into_iter().enumerate()
+    {
+        let f = m.declare(
+            stave_ir::InstanceId(vec![200 + idx as u32]),
+            format!("app.bad{idx}"),
+            vec![],
+            Some(bad_ret),
+        );
+        let mut b = stave_ir::FuncBuilder::new(&[]);
+        b.unreachable();
+        assert!(m.define(f, b.finish().unwrap()));
+        let mut img = ImageBuilder::new(Machine::Aarch64, Options::debug(Machine::Aarch64));
+        let err = prepare(&mut img, &m, Some(f)).unwrap_err();
+        assert!(
+            matches!(&err.kind, ErrorKind::Unsupported(s) if s.contains("main must return an integer or unit")),
+            "expected Unsupported for {bad_ret:?}, got {err}"
+        );
+    }
 }

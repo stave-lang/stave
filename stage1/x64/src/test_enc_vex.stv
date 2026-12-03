@@ -5,6 +5,7 @@
 // steps of `VexSteps`. `golden` reads the file STAVE_X64VEX_GOLD names, else the cases of `sample`;
 // with STAVE_X64VEX_OUT it writes the report there.
 import asm;
+import inst;
 import ir.bytes;
 import ir.features;
 import std.debug;
@@ -397,7 +398,7 @@ test fn rejected_forms_write_nothing() {
     by_operand = by_operand + rejected(a.vex_gather(vex_ops.VGather.Gatherdps, g1, Option.Some(asm.RAX), g1, asm.Scale.S4, 0, g2));
     by_operand = by_operand + rejected(a.vex_gather(vex_ops.VGather.Gatherdps, g1, Option.Some(asm.RAX), g2, asm.Scale.S4, 0, vex.VReg.X(asm.Xmm.of_low(3))));
     debug.assert(by_index == 31 && by_label == 31 && by_operand == 15, "every form rejects");
-    debug.assert(a.offset() == 0 && a.relocs().len() == 0, "a rejected instruction writes nothing");
+    debug.assert(a.offset() == 0 && a.relocs().len() == 0 && a.features() == 0, "a rejected instruction writes nothing and records no feature");
 }
 
 // The predicate names are the immediates `cmpps` / `cmppd` encode.
@@ -408,17 +409,38 @@ test fn compare_predicates_are_their_immediates() {
     }
 }
 
-// A VEX form whose operands fail the table checks records no feature; one whose memory operand
-// fails later (an `rsp` index) has recorded its feature already.
-test fn rejected_vex_forms_record_features() {
-    let bad = vex.VRm.M(asm.Mem.index(asm.RAX, asm.RSP, asm.Scale.S1, 8));
+// Rejected VEX, BMI2, and VEX-scalar forms leave both the buffer and `Asm.used` untouched.
+test fn rejected_vex_forms_record_no_features() {
+    let bad_mem = asm.Mem.index(asm.RAX, asm.RSP, asm.Scale.S1, 8);
+    let bad = vex.VRm.M(bad_mem);
     let mut a = asm.Asm.new();
-    let r = a.vex_bin(vex_ops.VBin.Fmadd132ss, vex.Ymm.of_low(1), vex.Ymm.of_low(2), bad);
-    debug.assert(r.is_err() && a.features() == 0, "a table check rejects before the feature");
-    let mut b = asm.Asm.new();
     let x1 = asm.Xmm.of_low(1);
-    let r2 = b.vex_bin(vex_ops.VBin.Fmadd231pd, x1, x1, bad);
-    debug.assert(r2.is_err() && b.features() == 0xb && b.offset() == 0, "the memory operand rejects after the feature");
+    let y1 = vex.Ymm.of_low(1);
+    debug.assert(a.vex_bin(vex_ops.VBin.Fmadd132ss, y1, vex.Ymm.of_low(2), bad).is_err(), "table check");
+    debug.assert(a.vex_bin(vex_ops.VBin.Fmadd231pd, x1, x1, bad).is_err(), "vex_bin bad mem");
+    debug.assert(a.vex_un(vex_ops.VUn.Sqrtps, y1, bad).is_err(), "vex_un bad mem");
+    debug.assert(a.vex_bin_i(vex_ops.VBinI.Blendps, y1, y1, bad, 1).is_err(), "vex_bin_i bad mem");
+    debug.assert(a.vex_un_i(vex_ops.VUnI.Pshufd, y1, bad, 1).is_err(), "vex_un_i bad mem");
+    debug.assert(a.vex_store(vex_ops.VStore.Movups, bad_mem, y1).is_err(), "vex_store bad mem");
+    debug.assert(a.vex_cvt_n(vex_ops.VCvtN.Cvtpd2ps, x1, bad, vex.VLen.X256).is_err(), "vex_cvt_n bad mem");
+    debug.assert(a.vex_blendv(vex_ops.VBlendV.Pblendvb, y1, y1, bad, y1).is_err(), "vex_blendv bad mem");
+    debug.assert(a.vex_movd_x(asm.Size.Q, x1, asm.Rm.M(bad_mem)).is_err(), "vex_movd_x bad mem");
+    debug.assert(a.vex_movd_r(asm.Size.Q, asm.Rm.M(bad_mem), x1).is_err(), "vex_movd_r bad mem");
+    debug.assert(a.vex_extract(vex_ops.VExtract.Cvtps2ph, asm.XRm.M(bad_mem), y1, 0).is_err(), "vex_extract bad mem");
+    debug.assert(a.vex_maskstore(vex_ops.VMaskStore.Maskmovps, bad_mem, y1, y1).is_err(), "vex_maskstore bad mem");
+    debug.assert(a.vex_pextr(vex_ops.PExtr.Pextrq, asm.Rm.M(bad_mem), x1, 0).is_err(), "vex_pextr bad mem");
+    debug.assert(a.vex_pinsr(vex_ops.PInsr.Pinsrq, x1, x1, asm.Rm.M(bad_mem), 0).is_err(), "vex_pinsr bad mem");
+    debug.assert(a.vex_gather(vex_ops.VGather.Gatherdps, vex.VReg.Y(y1), Option.Some(asm.RAX), vex.VReg.Y(y1), asm.Scale.S4, 0, vex.VReg.Y(vex.Ymm.of_low(2))).is_err(), "vex_gather overlap");
+    debug.assert(a.vex_gather(vex_ops.VGather.Gatherdps, vex.VReg.Y(y1), Option.Some(asm.RAX), vex.VReg.X(asm.Xmm.of_low(2)), asm.Scale.S4, 0, vex.VReg.Y(vex.Ymm.of_low(3))).is_err(), "vex_gather width");
+    debug.assert(a.pext(asm.Size.Q, asm.RAX, asm.RCX, asm.Rm.M(bad_mem)).is_err(), "pext bad mem");
+    debug.assert(a.pdep(asm.Size.D, asm.RAX, asm.RCX, asm.Rm.M(bad_mem)).is_err(), "pdep bad mem");
+    debug.assert(a.bzhi(asm.Size.Q, asm.RAX, asm.Rm.M(bad_mem), asm.RCX).is_err(), "bzhi bad mem");
+    a.set_vex_scalars(true);
+    debug.assert(a.sse(inst.SseOp.Add, inst.Prec.F64, x1, asm.XRm.M(bad_mem)).is_err(), "vexs sse bad mem");
+    debug.assert(a.movs(inst.Prec.F32, x1, asm.XRm.M(bad_mem)).is_err(), "vexs movs bad mem");
+    debug.assert(a.movs_store(inst.Prec.F64, bad_mem, x1).is_err(), "vexs movs_store bad mem");
+    debug.assert(a.cvtsi2s(inst.Prec.F64, x1, asm.Size.Q, asm.Rm.M(bad_mem)).is_err(), "vexs cvtsi2s bad mem");
+    debug.assert(a.features() == 0 && a.offset() == 0, "no feature or byte recorded on rejected VEX/BMI2/VEX-scalar forms");
 }
 
 test fn feature_bits_match_the_feature_table() {

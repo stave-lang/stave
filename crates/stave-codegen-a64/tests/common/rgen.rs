@@ -331,7 +331,7 @@ impl G<'_> {
                 let kinds = [CastKind::Exact, CastKind::Wrap, CastKind::Sat, CastKind::Round, CastKind::Try];
                 let kd = kinds[self.r.below(kinds.len())];
                 let (fc, tc) = (cast_class(k), cast_class(kind(self.p, to)));
-                if !scalar(kind(self.p, to)) || !arith::cast_allowed(kd, fc, tc) || to == tt.bool {
+                if !scalar(kind(self.p, to)) || !arith::cast_allowed(kd, fc, tc) {
                     return;
                 }
                 let x: Operand = match self.pool.iter().filter(|x| x.1 == t).map(|x| x.0).next() {

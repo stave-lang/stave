@@ -300,8 +300,9 @@ impl asm.Asm {
         let d = op.desc();
         let l = dst.vreg().len();
         let rm = vrm(d, l, b)?;
+        self.vex_d(d, l, dst.vreg().num(), a.vreg().num(), rm, Option.None)?;
         self.note(op.feature(l.l256()));
-        return self.vex_d(d, l, dst.vreg().num(), a.vreg().num(), rm, Option.None);
+        return Result.Ok(());
     }
 
     // `vop dst, src`: the one-source form (moves, `vsqrtps`, conversions, broadcasts, extensions).
@@ -316,8 +317,9 @@ impl asm.Asm {
             asm.RmEnc.Reg(_) => false,
             asm.RmEnc.Vsib.{ base: _, index: _, scale: _, disp: _ } => false,
         };
+        self.vex_d(d, l, dst.vreg().num(), 0, rm, Option.None)?;
         self.note(op.feature(l.l256(), mem));
-        return self.vex_d(d, l, dst.vreg().num(), 0, rm, Option.None);
+        return Result.Ok(());
     }
 
     // `vop dst, a, b, imm8`. Compares take a predicate below 32.
@@ -326,8 +328,9 @@ impl asm.Asm {
         let l = dst.vreg().len();
         check_imm(d, imm, 32)?;
         let rm = vrm(d, l, b)?;
+        self.vex_d(d, l, dst.vreg().num(), a.vreg().num(), rm, Option.Some(imm))?;
         self.note(op.feature(l.l256()));
-        return self.vex_d(d, l, dst.vreg().num(), a.vreg().num(), rm, Option.Some(imm));
+        return Result.Ok(());
     }
 
     // `vop dst, src, imm8` (`vpshufd`, `vroundps`, `vpermq`, `vpermilps`, ...).
@@ -335,8 +338,9 @@ impl asm.Asm {
         let d = op.desc();
         let l = dst.vreg().len();
         let rm = vrm(d, l, src)?;
+        self.vex_d(d, l, dst.vreg().num(), 0, rm, Option.Some(imm))?;
         self.note(op.feature(l.l256()));
-        return self.vex_d(d, l, dst.vreg().num(), 0, rm, Option.Some(imm));
+        return Result.Ok(());
     }
 
     // `vop [m], src`: stores and non-temporal stores.
@@ -344,8 +348,9 @@ impl asm.Asm {
         let d = op.desc();
         let l = src.vreg().len();
         check_len(d, l)?;
+        self.vex_d(d, l, src.vreg().num(), 0, asm.RmEnc.Mem(m), Option.None)?;
         self.note(asm.F_AVX);
-        return self.vex_d(d, l, src.vreg().num(), 0, asm.RmEnc.Mem(m), Option.None);
+        return Result.Ok(());
     }
 
     // `vcvtpd2dq` / `vcvttpd2dq` / `vcvtpd2ps dst, src` with a 128- or 256-bit source (`len`; a
@@ -353,8 +358,9 @@ impl asm.Asm {
     pub fn vex_cvt_n(&mut self, op: vex_ops.VCvtN, dst: asm.Xmm, src: VRm, len: VLen) -> Result<(), asm.EncError> {
         let d = op.desc();
         let rm = vrm(d, len, src)?;
+        self.vex_d(d, len, dst.num(), 0, rm, Option.None)?;
         self.note(asm.F_AVX);
-        return self.vex_d(d, len, dst.num(), 0, rm, Option.None);
+        return Result.Ok(());
     }
 
     // `vmovmskps` / `vmovmskpd` / `vpmovmskb dst32, src`.
@@ -378,9 +384,9 @@ impl asm.Asm {
             VRm.R(r) if r.len().l256() == l.l256() => { rm = asm.RmEnc.Reg(r.num()); }
             VRm.R(_) => { return Result.Err(asm.EncError.Invalid("register width does not match the instruction")); }
         }
-        self.note(op.feature(l.l256()));
         self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F3A, w: false, l256: l.l256(), opc: opc, reg: dst.vreg().num(), vvvv: a.vreg().num(), rm: rm, trailing: 1 })?;
         self.put(mask.vreg().num() << 4);
+        self.note(op.feature(l.l256()));
         return Result.Ok(());
     }
 
@@ -389,24 +395,26 @@ impl asm.Asm {
     pub fn vex_shift_i<R: VecReg + Copy>(&mut self, op: vex_ops.VShiftI, dst: R, src: R, imm: u8) -> Result<(), asm.EncError> {
         let l = dst.vreg().len();
         let (opc, digit) = op.group();
-        self.note(op.feature(l.l256()));
         self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F, w: false, l256: l.l256(), opc: opc, reg: digit, vvvv: dst.vreg().num(), rm: asm.RmEnc.Reg(src.vreg().num()), trailing: 1 })?;
         self.put(imm);
+        self.note(op.feature(l.l256()));
         return Result.Ok(());
     }
 
     // `vmovd` / `vmovq xmm, r/m32 | r/m64`.
     pub fn vex_movd_x(&mut self, s: asm.Size, dst: asm.Xmm, src: asm.Rm) -> Result<(), asm.EncError> {
         check_dq(s)?;
+        self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F, w: s.bits() == 64, l256: false, opc: 0x6e, reg: dst.num(), vvvv: 0, rm: asm.rm_enc(src), trailing: 0 })?;
         self.note(asm.F_AVX);
-        return self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F, w: s.bits() == 64, l256: false, opc: 0x6e, reg: dst.num(), vvvv: 0, rm: asm.rm_enc(src), trailing: 0 });
+        return Result.Ok(());
     }
 
     // `vmovd` / `vmovq r/m32 | r/m64, xmm`.
     pub fn vex_movd_r(&mut self, s: asm.Size, dst: asm.Rm, src: asm.Xmm) -> Result<(), asm.EncError> {
         check_dq(s)?;
+        self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F, w: s.bits() == 64, l256: false, opc: 0x7e, reg: src.num(), vvvv: 0, rm: asm.rm_enc(dst), trailing: 0 })?;
         self.note(asm.F_AVX);
-        return self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F, w: s.bits() == 64, l256: false, opc: 0x7e, reg: src.num(), vvvv: 0, rm: asm.rm_enc(dst), trailing: 0 });
+        return Result.Ok(());
     }
 
     // `vextractf128` / `vextracti128 dst, src, imm8` (`src` a `ymm`) and `vcvtps2ph dst, src, imm8`
@@ -415,31 +423,33 @@ impl asm.Asm {
         let d = op.desc();
         let l = src.vreg().len();
         check_len(d, l)?;
+        self.vex_d(d, l, src.vreg().num(), 0, asm.xrm_enc(dst), Option.Some(imm))?;
         self.note(op.feature());
-        return self.vex_d(d, l, src.vreg().num(), 0, asm.xrm_enc(dst), Option.Some(imm));
+        return Result.Ok(());
     }
 
     // `vmaskmovps` / `vmaskmovpd` / `vpmaskmovd` / `vpmaskmovq [m], mask, src`.
     pub fn vex_maskstore<R: VecReg + Copy>(&mut self, op: vex_ops.VMaskStore, m: asm.Mem, mask: R, src: R) -> Result<(), asm.EncError> {
+        self.vex_d(op.desc(), src.vreg().len(), src.vreg().num(), mask.vreg().num(), asm.RmEnc.Mem(m), Option.None)?;
         self.note(op.feature());
-        return self.vex_d(op.desc(), src.vreg().len(), src.vreg().num(), mask.vreg().num(), asm.RmEnc.Mem(m), Option.None);
+        return Result.Ok(());
     }
 
     // `vpextrb` / `vpextrw` / `vpextrd` / `vpextrq` / `vextractps dst, src, imm8`.
     pub fn vex_pextr(&mut self, op: vex_ops.PExtr, dst: asm.Rm, src: asm.Xmm, imm: u8) -> Result<(), asm.EncError> {
         let (opc, w) = op.code();
-        self.note(asm.F_AVX);
         self.vex(asm.Vex.{ pp: asm.Pp.P66, map: asm.Map.M0F3A, w: w, l256: false, opc: opc, reg: src.num(), vvvv: 0, rm: asm.rm_enc(dst), trailing: 1 })?;
         self.put(imm);
+        self.note(asm.F_AVX);
         return Result.Ok(());
     }
 
     // `vpinsrb` / `vpinsrw` / `vpinsrd` / `vpinsrq dst, a, src, imm8`.
     pub fn vex_pinsr(&mut self, op: vex_ops.PInsr, dst: asm.Xmm, a: asm.Xmm, src: asm.Rm, imm: u8) -> Result<(), asm.EncError> {
         let (map, opc, w) = op.code();
-        self.note(asm.F_AVX);
         self.vex(asm.Vex.{ pp: asm.Pp.P66, map: map, w: w, l256: false, opc: opc, reg: dst.num(), vvvv: a.num(), rm: asm.rm_enc(src), trailing: 1 })?;
         self.put(imm);
+        self.note(asm.F_AVX);
         return Result.Ok(());
     }
 
@@ -467,8 +477,9 @@ impl asm.Asm {
         }
         let len = if l then VLen.X256 else VLen.X128;
         let rm = asm.RmEnc.Vsib.{ base: base, index: index.num(), scale: scale, disp: disp };
+        self.vex_d(op.desc(), len, dst.num(), mask.num(), rm, Option.None)?;
         self.note(vex_ops.F_AVX2);
-        return self.vex_d(op.desc(), len, dst.num(), mask.num(), rm, Option.None);
+        return Result.Ok(());
     }
 
     // `vzeroupper`: clears the upper halves of all `ymm` registers.
@@ -491,8 +502,9 @@ impl asm.Asm {
 
     fn vex_gpr(&mut self, pp: asm.Pp, s: asm.Size, reg: asm.Gpr, vvvv: asm.Gpr, rm: asm.Rm) -> Result<(), asm.EncError> {
         if s.bits() < 32 { return Result.Err(asm.EncError.Invalid("BMI2 instructions need a 32- or 64-bit operand")); }
+        self.vex(asm.Vex.{ pp: pp, map: asm.Map.M0F38, w: s.bits() == 64, l256: false, opc: 0xf5, reg: reg.num(), vvvv: vvvv.num(), rm: asm.rm_enc(rm), trailing: 0 })?;
         self.note(vex_ops.F_BMI2);
-        return self.vex(asm.Vex.{ pp: pp, map: asm.Map.M0F38, w: s.bits() == 64, l256: false, opc: 0xf5, reg: reg.num(), vvvv: vvvv.num(), rm: asm.rm_enc(rm), trailing: 0 });
+        return Result.Ok(());
     }
 
     // `pext dst, src, mask`: gathers the `src` bits selected by `mask` into the low bits.

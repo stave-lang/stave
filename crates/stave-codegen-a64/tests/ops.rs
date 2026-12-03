@@ -628,11 +628,6 @@ fn casts() {
                 if !arith::cast_allowed(kind, cast_ty(&p, from), cast_ty(&p, to)) {
                     continue;
                 }
-                // The interpreter has no `bool as bool` (arith::convert yields None for a bool
-                // target); the backend compiles it as a move.
-                if to == p.t.bool {
-                    continue;
-                }
                 let opt = if kind == CastKind::Try {
                     p.m.record_decl(
                         stave_ir::DeclId(10_000 + n),

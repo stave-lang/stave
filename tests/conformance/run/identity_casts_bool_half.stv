@@ -1,0 +1,95 @@
+//~ STDOUT identity_casts_bool_half.stdout
+//~ EXIT 0
+// Scalar identity casts (`bool as bool`, `f16 as/as~/as? f16`, `bf16 as/as~/as? bf16`) copy bits
+// verbatim across const-eval, inlined constants, and runtime values, preserving signaling NaNs.
+import std.io;
+
+const CB_T: bool = true as bool;
+const CB_F: bool = false as bool;
+
+fn f16_from_bits(x: u16) -> f16 {
+    return unsafe("f16 and u16 have the same size and every u16 is valid") *(&x as *const u16 as *const f16);
+}
+
+fn f16_bits(x: f16) -> u16 {
+    return unsafe("f16 and u16 have the same size and every u16 is valid") *(&x as *const f16 as *const u16);
+}
+
+fn bf16_from_bits(x: u16) -> bf16 {
+    return unsafe("bf16 and u16 have the same size and every u16 is valid") *(&x as *const u16 as *const bf16);
+}
+
+fn bf16_bits(x: bf16) -> u16 {
+    return unsafe("bf16 and u16 have the same size and every u16 is valid") *(&x as *const bf16 as *const u16);
+}
+
+fn id_bool(x: bool) -> bool {
+    return x as bool;
+}
+
+fn id_f16(x: f16) -> (f16, f16, Option<f16>) {
+    return (x as f16, x as~ f16, x as? f16);
+}
+
+fn id_bf16(x: bf16) -> (bf16, bf16, Option<bf16>) {
+    return (x as bf16, x as~ bf16, x as? bf16);
+}
+
+fn main() -> i32 {
+    let k: u32 = 1;
+    let b0 = true as bool;
+    let b1 = false as bool;
+    let b2 = id_bool(true);
+    let b3 = id_bool(false);
+    let b4 = id_bool(k == 1);
+    let b5 = id_bool(k == 2);
+    let b6 = CB_T;
+    let b7 = CB_F;
+    io.print(f"bool: {b0} {b1} {b2} {b3} {b4} {b5} {b6} {b7}\n");
+
+    let hc = f16_bits((1.5f32 as~ f16) as f16);
+    let (hf0, hf1, hf2o) = id_f16(1.5f32 as~ f16);
+    let hf0b = f16_bits(hf0);
+    let hf1b = f16_bits(hf1);
+    let hf2b = f16_bits(hf2o.unwrap());
+    io.print(f"f16 finite: {hc} {hf0b} {hf1b} {hf2b}\n");
+
+    let hs1 = f16_from_bits(0x7c01u16);
+    let hs2 = f16_from_bits(0xfd55u16);
+    let hd0 = f16_bits(hs1 as f16);
+    let hd1 = f16_bits(hs1 as~ f16);
+    let hd2 = f16_bits((hs1 as? f16).unwrap());
+    let (hi0, hi1, hi2o) = id_f16(hs1);
+    let (hj0, hj1, hj2o) = id_f16(hs2);
+    let hi0b = f16_bits(hi0);
+    let hi1b = f16_bits(hi1);
+    let hi2b = f16_bits(hi2o.unwrap());
+    let hj0b = f16_bits(hj0);
+    let hj1b = f16_bits(hj1);
+    let hj2b = f16_bits(hj2o.unwrap());
+    io.print(f"f16 snan: {hd0} {hd1} {hd2} {hi0b} {hi1b} {hi2b} {hj0b} {hj1b} {hj2b}\n");
+
+    let bc = bf16_bits((-2.25f32 as~ bf16) as bf16);
+    let (bf0, bf1, bf2o) = id_bf16(-2.25f32 as~ bf16);
+    let bf0b = bf16_bits(bf0);
+    let bf1b = bf16_bits(bf1);
+    let bf2b = bf16_bits(bf2o.unwrap());
+    io.print(f"bf16 finite: {bc} {bf0b} {bf1b} {bf2b}\n");
+
+    let bs1 = bf16_from_bits(0x7f81u16);
+    let bs2 = bf16_from_bits(0xffaau16);
+    let bd0 = bf16_bits(bs1 as bf16);
+    let bd1 = bf16_bits(bs1 as~ bf16);
+    let bd2 = bf16_bits((bs1 as? bf16).unwrap());
+    let (bi0, bi1, bi2o) = id_bf16(bs1);
+    let (bj0, bj1, bj2o) = id_bf16(bs2);
+    let bi0b = bf16_bits(bi0);
+    let bi1b = bf16_bits(bi1);
+    let bi2b = bf16_bits(bi2o.unwrap());
+    let bj0b = bf16_bits(bj0);
+    let bj1b = bf16_bits(bj1);
+    let bj2b = bf16_bits(bj2o.unwrap());
+    io.print(f"bf16 snan: {bd0} {bd1} {bd2} {bi0b} {bi1b} {bi2b} {bj0b} {bj1b} {bj2b}\n");
+
+    return 0;
+}

@@ -335,6 +335,7 @@ pub fn cast_allowed(kind: u8, src: Cls, to: Cls) -> bool {
 pub fn const_converts(hi: u64, lo: u64, to: Cls) -> bool {
     if to.k == K_INT { return fits(to.signed, to.bits, hi, lo); }
     if to.k == K_PTR { return true; }
+    if to.k == K_BOOL { return hi == 0 && lo <= 1; }
     if to.k == K_CHAR { return is_char(hi, lo); }
     if to.k == K_FLOAT {
         let mag = if is_neg(hi) then 0u64 -% lo else lo;
