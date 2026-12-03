@@ -17,6 +17,7 @@ import sigs;
 import tc_facts;
 import tc_rows;
 import tc_traits;
+import ir.features;
 import ir.known;
 import ir.types;
 import ir.umap;
@@ -50,6 +51,8 @@ pub const VK_NODES: u8 = cg_flow.VK_NODES;
 pub const PK_USER: u8 = inst.PK_USER;
 pub const PK_BUILTIN: u8 = inst.PK_BUILTIN;
 pub const EMPTY_U32: [u32; 0] = [];
+const X86_FEATS: u64 = 0x1ffff;
+const A64_FEATS: u64 = 0x7e_0000;
 
 pub struct LockItems {
     pub mutex: u32,
@@ -118,6 +121,7 @@ pub struct State {
     pub smap: umap.Map,
     pub snext: vec.Vec<u32>,
     pub icnt: umap.Map,
+    pub icnt_vals: vec.Vec<u32>,
     pub src_node: vec.Vec<u32>,
     pub cl_idx: vec.Vec<u32>,
     pub taken_rows: vec.Vec<vec.Vec<bool>>,
@@ -145,6 +149,7 @@ pub struct State {
     pub consts_b: vec.Vec<u32>,
     pub consts_ns: vec.Vec<vec.Vec<u32>>,
     pub body_ok: vec.Vec<bool>,
+    pub x86: bool,
 }
 
 pub struct RankGraph {
@@ -187,7 +192,7 @@ fn find_spec_in(ag: &callgraph.Graph, ss: &ragged.Ragged<u32>, smap: &umap.Map, 
     return NONE;
 }
 
-pub fn new_state(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, fx: &tc_facts.Facts, ntypes: usize) -> State {
+pub fn new_state(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, fx: &tc_facts.Facts, ntypes: usize, x86: bool) -> State {
     let nd = ds.decls();
     let nr = fx.rows();
     let mut rlo = col.filled(nd + 1, 0u32);
@@ -233,7 +238,7 @@ pub fn new_state(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm
     }
     return State.{
         ag: empty_graph(nd), ss: ragged.Ragged::<u32>.new(), smap: umap.Map.new(), snext: vec.Vec::<u32>.new(),
-        icnt: umap.Map.new(), src_node: vec.Vec::<u32>.new(), cl_idx: vec.Vec::<u32>.new(),
+        icnt: umap.Map.new(), icnt_vals: vec.Vec::<u32>.new(), src_node: vec.Vec::<u32>.new(), cl_idx: vec.Vec::<u32>.new(),
         taken_rows: vec.Vec::<vec.Vec<bool>>.new(), node_pbinds: vec.Vec::<vec.Vec<u32>>.new(),
         glue_of: umap.Map.new(), gsite: umap.Map.new(), arms: umap.Map.new(), arm_nodes: ragged.Ragged::<u32>.new(),
         tables: vec.Vec::<u32>.new(), tmap: umap.Map.new(), poisoned: vec.Vec::<bool>.new(),
@@ -241,7 +246,7 @@ pub fn new_state(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm
         e_kind: vec.Vec::<u8>.new(), e_site: vec.Vec::<u32>.new(), covers: vec.Vec::<(u32, u32, u8)>.new(),
         calls: vec.Vec::<(u32, u32, u32)>.new(), flow: cg_flow.FlowState.new(ds), sites: vec.Vec::<ValueSite>.new(),
         st: inst.St.new(ntypes, ds), rlo: rlo, rows: sorted_rows, locks: find_locks(fl, md, ds, nm),
-        consts_b: vec.Vec::<u32>.new(), consts_ns: vec.Vec::<vec.Vec<u32>>.new(), body_ok: body_ok,
+        consts_b: vec.Vec::<u32>.new(), consts_ns: vec.Vec::<vec.Vec<u32>>.new(), body_ok: body_ok, x86: x86,
     };
 }
 
@@ -303,8 +308,8 @@ pub fn get_node(s: &mut State, ix: &inst.In, decl: u32, cargs: &[u32], sp_arg: &
     if sp.len() > 0 {
         let ex = find_spec_in(&s.ag, &s.ss, &s.smap, s.snext.as_slice(), decl, cargs, sp);
         if ex != NONE { return ex; }
-        let cnt = s.icnt.get(ik);
-        if cnt != NONE && cnt >= SPEC_LIMIT { sp = empty_u32.as_slice(); }
+        let ci = s.icnt.get(ik);
+        if ci != NONE && s.icnt_vals.as_slice()[ci as usize] >= SPEC_LIMIT { sp = empty_u32.as_slice(); }
     }
     let ex2 = find_spec_in(&s.ag, &s.ss, &s.smap, s.snext.as_slice(), decl, cargs, sp);
     if ex2 != NONE { return ex2; }
@@ -328,8 +333,10 @@ pub fn get_node(s: &mut State, ix: &inst.In, decl: u32, cargs: &[u32], sp_arg: &
         s.snext.as_mut_slice()[first as usize] = id;
     }
     if sp.len() > 0 {
-        let prev = s.icnt.get(ik);
-        let _ = s.icnt.insert(ik, if prev == NONE then 1u32 else prev + 1);
+        let ci = s.icnt.insert(ik, s.icnt_vals.len() as% u32);
+        if (ci as usize) == s.icnt_vals.len() { s.icnt_vals.push(0); }
+        let cnt = s.icnt_vals.as_slice()[ci as usize] + 1;
+        s.icnt_vals.as_mut_slice()[ci as usize] = cnt;
     }
     if cargs.len() == 0 && sp.len() == 0 && s.ag.of_decl.as_slice()[decl as usize] == NONE {
         s.ag.of_decl.as_mut_slice()[decl as usize] = id;
@@ -421,17 +428,42 @@ pub fn fn_targets(s: &mut State, ix: &inst.In, decl: u32, cargs: &[u32], sp_arg:
         let nd = ix.ds.node.as_slice()[decl as usize];
         if it != NONE && nd != NONE && ix.tree.ok(it as usize) {
             let base = ix.tree.item_node.as_slice()[it as usize] as usize;
+            let own = ix.sg.feats.as_slice()[decl as usize];
             let ks = ix.tree.kids.row(base + nd as usize);
             for j in 0..ks.len() {
                 let c = base + ks[j] as usize;
-                let mut nm_node = if ix.tree.kind.as_slice()[c] == node_kinds.KIND_NAME then c else NONE as usize;
-                if ix.tree.kind.as_slice()[c] == node_kinds.KIND_DISP_ARM {
+                let ck = ix.tree.kind.as_slice()[c];
+                let mut nm_node = NONE as usize;
+                let mut fs: u64 = 0;
+                if ck == node_kinds.KIND_NAME {
+                    nm_node = c;
+                } else if ck == node_kinds.KIND_DISP_ARM {
                     let cks = ix.tree.kids.row(c);
                     for q in 0..cks.len() {
-                        if ix.tree.kind.as_slice()[base + cks[q] as usize] == node_kinds.KIND_NAME { nm_node = base + cks[q] as usize; }
+                        let y = base + cks[q] as usize;
+                        let yk = ix.tree.kind.as_slice()[y];
+                        if yk == node_kinds.KIND_FEATURE {
+                            let tok = ix.tree.tok.as_slice()[y] as usize;
+                            let sid = if tok < ix.nm.tok_str.len() then ix.nm.tok_str.as_slice()[tok] else NONE;
+                            if sid != NONE {
+                                let b = ix.nm.tab.text(sid as usize);
+                                let fi = features.index(b);
+                                if fi != NONE {
+                                    fs = fs | features.closure(1u64 << fi as u64);
+                                } else if b.eq(mem.str_bytes("v3")) {
+                                    fs = fs | features.closure(60u64);
+                                } else if b.eq(mem.str_bytes("v4")) {
+                                    fs = fs | features.closure(2040u64);
+                                }
+                            }
+                        } else if yk == node_kinds.KIND_NAME {
+                            nm_node = y;
+                        }
                     }
                 }
-                if nm_node == NONE as usize { continue; }
+                let want = own | fs;
+                let arch_ok = if s.x86 then (want & A64_FEATS) == 0 else (want & X86_FEATS) == 0;
+                if nm_node == NONE as usize || !arch_ok { continue; }
                 let u = ix.sg.cx.uses.last(it, (nm_node - base) as% u32);
                 if u != NONE && ix.sg.cx.uses.tag.as_slice()[u as usize] == resolve.TAG_DECL {
                     let _ = cg_flow.push_unique_u32(&mut arm_decls, ix.sg.cx.uses.target.as_slice()[u as usize]);

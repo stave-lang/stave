@@ -64,6 +64,7 @@ fn unused_drops(g: &cg_meta_st.RankGraph, lp: &mir_locks.LockProg, tab: &mut typ
     let mut edge_ei = vec.Vec::<usize>.new();
     let mut edge_to = vec.Vec::<u32>.new();
     let mut used = vec.Vec::<u32>.new();
+    let mut used_s = vec.Vec::<u32>.new();
     let mut dts = vec.Vec::<u32>.new();
     for v in 0..g.ag.nodes() {
         let p = cg_flow.fn_of_node(&g.ag, v as% u32);
@@ -117,11 +118,17 @@ fn unused_drops(g: &cg_meta_st.RankGraph, lp: &mir_locks.LockProg, tab: &mut typ
                 all_mapped = false;
                 break;
             }
-            if !search.contains(used.as_slice(), gn) { used.push(gn); }
+            used.push(gn);
         }
         if !all_mapped { continue; }
+        used_s.clear();
+        let up = sort.sort_perm(used.as_slice());
+        for ui in 0..up.len() {
+            let val = used.as_slice()[up.as_slice()[ui] as usize];
+            if used_s.len() == 0 || used_s.as_slice()[used_s.len() - 1] != val { used_s.push(val); }
+        }
         for k in 0..edge_ei.len() {
-            if !search.contains(used.as_slice(), edge_to.as_slice()[k]) {
+            if !search.contains(used_s.as_slice(), edge_to.as_slice()[k]) {
                 skip.as_mut_slice()[edge_ei.as_slice()[k]] = true;
             }
         }
@@ -372,14 +379,7 @@ fn own_conflict(re: &RankEnv, g: &cg_meta_st.RankGraph, low: &[u64], tab: &mut t
                 let (dlow, dnode) = drop_low(re, g, low, tab, tq, bk, st, fs.as_slice()[i]);
                 if dlow <= lk.rank { return (true, dnode, lk); }
             }
-        }
-        let mut vi = lo.len() - 1;
-        while vi > 0 {
-            vi = vi - 1;
-            let a = lo.as_slice()[vi] as usize;
-            let mut j = lo.as_slice()[vi + 1] as usize;
-            while j > a {
-                j = j - 1;
+            for j in a..b {
                 work.push(fs.as_slice()[j]);
             }
         }
@@ -577,7 +577,10 @@ pub fn check_with(d: &mut diag.Diags, lp: &mir_locks.LockProg, g: &cg_meta_st.Ra
             let bi = bl_i as usize;
             let s0 = lp.bl_site_lo.as_slice()[bi] as usize;
             let s1 = lp.bl_site_hi.as_slice()[bi] as usize;
-            for si in s0..s1 {
+            // Reverse so the last AT_CALL for a token wins, matching Stage0 collect.
+            let mut si = s1;
+            while si > s0 {
+                si = si - 1;
                 if lp.s_kind.as_slice()[si] == mir_locks.AT_CALL {
                     let _ = site_map.insert(lp.s_val.as_slice()[si] as u64, si as% u32);
                 }
@@ -715,10 +718,10 @@ pub fn check_with(d: &mut diag.Diags, lp: &mir_locks.LockProg, g: &cg_meta_st.Ra
 }
 
 // Runs whole-program lock-rank checking over built MIR (`m`, `dg`) and borrow-checker `bk`/`ek`.
-pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, ek: &bkinds_ext.ExtKinds, m: &mir.Mir, dg: &mir_ext.MirDiag) {
+pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, ek: &bkinds_ext.ExtKinds, m: &mir.Mir, dg: &mir_ext.MirDiag, x86: bool) {
     let kt = known_guard(fl, md, ds, nm);
     let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, kt);
-    let g = cg_meta.build(sg, ds, fl, md, nm, t, cut, tree, tc, bk);
+    let g = cg_meta.build(sg, ds, fl, md, nm, t, cut, tree, tc, bk, x86);
     check_with(d, &lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk);
 }
 

@@ -89,20 +89,25 @@ pub fn solve_flow(s: &mut cg_meta_st.State, ix: &inst.In, loc: &[u32], tab: &mut
         members.as_mut_slice()[ti] = sorted;
     }
     let mut cover_map = umap.Map.new();
+    let mut cover_vals = vec.Vec::<u8>.new();
     for i in 0..s.covers.len() {
         let cv = s.covers.as_slice()[i];
         let k = search.pair(cv.0, cv.1);
-        let was = cover_map.get(k);
-        let mn = if was == NONE || cv.2 < (was as% u8) then cv.2 else was as% u8;
-        let _ = cover_map.insert(k, mn as u32);
+        let ci = cover_map.insert(k, cover_vals.len() as% u32);
+        if (ci as usize) == cover_vals.len() {
+            cover_vals.push(cv.2);
+        } else if cv.2 < cover_vals.as_slice()[ci as usize] {
+            cover_vals.as_mut_slice()[ci as usize] = cv.2;
+        }
     }
     let mut done_undel = umap.Map.new();
     for i in 0..s.e_from.len() {
         let ek = s.e_kind.as_slice()[i];
         let to = s.e_to.as_slice()[i];
         if ek == cg_ext.EK_INDIRECT || ek == cg_ext.EK_MEMBER || (to & TABLE_BIT) != 0 { continue; }
-        let cv = cover_map.get(search.pair(s.e_from.as_slice()[i], to));
-        let _ = mark_undelivered(s, ix, loc, tab, to, if cv == NONE then cg_meta_st.COVER_NONE else cv as% u8, &mut done_undel);
+        let ci = cover_map.get(search.pair(s.e_from.as_slice()[i], to));
+        let cv = if ci == NONE then cg_meta_st.COVER_NONE else cover_vals.as_slice()[ci as usize];
+        let _ = mark_undelivered(s, ix, loc, tab, to, cv, &mut done_undel);
     }
     for si in 0..s.sites.len() {
         let tb = s.sites.as_slice()[si].table;

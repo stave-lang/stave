@@ -62,7 +62,7 @@ struct Run {
     json: vec.Vec<u8>,
 }
 
-fn compile_and_check(src: &str) -> Run {
+fn compile_and_check_target(src: &str, x86: bool) -> Run {
     let mut k = test_kit.kit();
     let mp = k.package("main", false, true, false);
     let rp = k.package("runtime", true, false, true);
@@ -87,16 +87,17 @@ fn compile_and_check(src: &str) -> Run {
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
-    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let base = sigs.baseline(mem.str_bytes(if x86 then "x86_64-linux" else "aarch64-linux"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
-    let (m, dg) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let (m, dg) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, x86, &o.set);
     let mut pre = diag.Diags.new();
     diag_sigs.sigs_diags(&mut pre, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     diag_tc.typeck_diags(&mut pre, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
-    ranks.check(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, &ek, &m, &dg);
+    ranks.check(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, &ek, &m, &dg, x86);
     let ft = diag_out.file_table(&o.fl, "");
     if pre.len() > 0 {
         let prows = pre.order(ft.rank.as_slice());
@@ -112,6 +113,10 @@ fn compile_and_check(src: &str) -> Run {
     return Run.{ o: o, d: d, rows: rows, human: human, json: json };
 }
 
+fn compile_and_check(src: &str) -> Run {
+    return compile_and_check_target(src, true);
+}
+
 impl Run {
     fn count(&self, code: u16) -> usize {
         let mut c: usize = 0;
@@ -124,6 +129,10 @@ impl Run {
 
     fn total(&self) -> usize {
         return self.rows.len();
+    }
+
+    fn eq_json(&self, want: &str) -> bool {
+        return self.json.as_slice().eq(mem.str_bytes(want));
     }
 
     fn has_json(&self, sub: &str) -> bool {
@@ -252,7 +261,7 @@ fn check_disk(prefix: &str, rel: &str) -> (usize, vec.Vec<u8>, vec.Vec<u8>) {
     let (m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, &tc, &st, &cp, &bk, true, &set);
     let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &ds, &nm);
     let mut d = diag.Diags.new();
-    ranks.check(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, &mut tc, &mut bk, &ek, &m, &dg);
+    ranks.check(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, &mut tc, &mut bk, &ek, &m, &dg, true);
     debug.assert(!d.bad.get(), f"registry valid on {rel}");
     let root = paths.parent(path.as_str());
     let ft = diag_out.file_table(&fl, root.as_str());
@@ -327,4 +336,37 @@ test fn conformance_rank_corpus() {
         }
     }
     debug.assert(mismatches == 0, "all 47 conformance rank tests match expected E1405/E1406 diagnostic counts");
+}
+
+test fn dispatch_arch_unused_drops_spec_limit_cover_and_own_order() {
+    let p14c = "import std.sync;\nstatic M4: sync.Mutex<u32, 4> = sync.Mutex::<u32, 4>.new(1);\nfn arm_plain_locks(x: u32) -> u32 { let g = M4.lock(); return x + *g.get(); }\nfn arm_base(x: u32) -> u32 { return x + 2; }\ndispatch fn half(x: u32) -> u32 { sve => arm_plain_locks, _ => arm_base, }\nfn main() -> u32 { let g = M4.lock(); return half(10) + *g.get(); }\n";
+    let r14c_x86 = compile_and_check_target(p14c, true);
+    debug.assert(r14c_x86.total() == 0 && r14c_x86.eq_json(""), "cross-arch plain dispatch arm emits 0 diagnostics on x86_64");
+    let r14c_a64 = compile_and_check_target(p14c, false);
+    debug.assert(r14c_a64.count(1405) == 1 && r14c_a64.total() == 1, "sve plain dispatch arm emits E1405 on aarch64");
+
+    let p14_avx2 = "import std.sync;\nstatic M4: sync.Mutex<u32, 4> = sync.Mutex::<u32, 4>.new(1);\nfn arm_plain_locks(x: u32) -> u32 needs(avx2) { let g = M4.lock(); return x + *g.get(); }\nfn arm_base(x: u32) -> u32 { return x + 2; }\ndispatch fn half(x: u32) -> u32 { avx2 => arm_plain_locks, _ => arm_base, }\nfn main() -> u32 { let g = M4.lock(); return half(10) + *g.get(); }\n";
+    let r14_avx2 = compile_and_check_target(p14_avx2, true);
+    let exp14 = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 4>` (rank 4) while it holds `MutexGuard<u32, 4>` (rank 4): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":6,\"col\":46,\"len\":8,\"offset\":334},\"related\":[{\"span\":{\"file\":\"main\",\"line\":6,\"col\":46,\"len\":8,\"offset\":334},\"label\":\"acquires rank 4 here\"},{\"span\":{\"file\":\"main\",\"line\":6,\"col\":24,\"len\":1,\"offset\":312},\"label\":\"`MutexGuard<u32, 4>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":3,\"col\":60,\"len\":4,\"offset\":137},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 4>` a rank above 4, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r14_avx2.eq_json(exp14), "x86 avx2 dispatch arm matches Stage0 JSON exactly");
+
+    let p16b = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstruct EvilA { pub x: u32 }\nstruct BenignB { pub x: u32 }\nstruct BenignC { pub x: u32 }\nimpl Drop for EvilA { fn drop(&mut self) { let _g = LO.lock(); } }\nimpl Drop for BenignB { fn drop(&mut self) {} }\nimpl Drop for BenignC { fn drop(&mut self) {} }\nfn step1_c() { let _c = BenignC.{ x: 1 }; }\nfn step2_b() { let _b = BenignB.{ x: 1 }; }\nfn step3_abc() { let _a = EvilA.{ x: 1 }; let _b = BenignB.{ x: 2 }; let _c = BenignC.{ x: 3 }; }\nfn main() { step1_c(); step2_b(); let g = HI.lock(); step3_abc(); }\n";
+    let r16b = compile_and_check(p16b);
+    let exp16b = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":13,\"col\":54,\"len\":11,\"offset\":629},\"related\":[{\"span\":{\"file\":\"main\",\"line\":13,\"col\":54,\"len\":11,\"offset\":629},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":13,\"col\":39,\"len\":1,\"offset\":614},\"label\":\"`MutexGuard<u32, 2>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":56,\"len\":4,\"offset\":282},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":22,\"len\":2,\"offset\":499},\"label\":\"drop on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r16b.eq_json(exp16b), "p16b unused_drops matches Stage0 JSON exactly");
+
+    let p18 = "import std.sync;\nstatic M1: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nfn apply(f: fn()) { f(); }\nfn n01() {} fn n02() {} fn n03() {} fn n04() {} fn n05() {} fn n06() {}\nfn n07() {} fn n08() {} fn n09() {} fn n10() {} fn n11() {} fn n12() {}\nfn n13() {} fn n14() {} fn n15() {} fn n16() {} fn n17() {} fn n18() {}\nfn take_lo() { let _g = M1.lock(); }\nfn main() {\n    apply(n01); apply(n02); apply(n03); apply(n04); apply(n05); apply(n06);\n    apply(n07); apply(n08); apply(n09); apply(n10); apply(n11); apply(n12);\n    apply(n13); apply(n14); apply(n15); apply(n16); apply(n17);\n    let _g = M1.lock();\n    apply(take_lo);\n    apply(n18);\n}\n";
+    let r18 = compile_and_check(p18);
+    let exp18 = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 1>` (rank 1): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":13,\"col\":5,\"len\":14,\"offset\":614},\"related\":[{\"span\":{\"file\":\"main\",\"line\":13,\"col\":5,\"len\":14,\"offset\":614},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":9,\"len\":2,\"offset\":594},\"label\":\"`MutexGuard<u32, 1>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":3,\"col\":21,\"len\":1,\"offset\":98},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":28,\"len\":4,\"offset\":348},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 1, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 1>` (rank 1): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":14,\"col\":5,\"len\":10,\"offset\":634},\"related\":[{\"span\":{\"file\":\"main\",\"line\":14,\"col\":5,\"len\":10,\"offset\":634},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":9,\"len\":2,\"offset\":594},\"label\":\"`MutexGuard<u32, 1>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":3,\"col\":21,\"len\":1,\"offset\":98},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":28,\"len\":4,\"offset\":348},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 1, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r18.eq_json(exp18), "p18 SPEC_LIMIT matches Stage0 JSON exactly");
+
+    let p19 = "import std.sync;\nstatic M10: sync.Mutex<u32, 10> = sync.Mutex::<u32, 10>.new(0);\nstatic M5: sync.Mutex<u32, 5> = sync.Mutex::<u32, 5>.new(0);\nstruct Flush10 { pub n: u32 }\nimpl Drop for Flush10 { fn drop(&mut self) { let _g = M10.lock(); } }\nstruct Flush5 { pub n: u32 }\nimpl Drop for Flush5 { fn drop(&mut self) { let _g = M5.lock(); } }\nview struct SubA { pub f: Flush10, pub g: sync.MutexGuard<u32, 10> }\nview struct SubB { pub f: Flush5, pub g: sync.MutexGuard<u32, 5> }\nview struct Both { pub a: SubA, pub b: SubB }\nfn main() {\n    let _x = Both.{ a: SubA.{ f: Flush10.{ n: 1 }, g: M10.lock() }, b: SubB.{ f: Flush5.{ n: 2 }, g: M5.lock() } };\n}\n";
+    let r19 = compile_and_check(p19);
+    let exp19 = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 5>` (rank 5) while it holds `MutexGuard<u32, 10>` (rank 10): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":12,\"col\":102,\"len\":9,\"offset\":634},\"related\":[{\"span\":{\"file\":\"main\",\"line\":12,\"col\":102,\"len\":9,\"offset\":634},\"label\":\"acquires rank 5 here\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":24,\"len\":43,\"offset\":556},\"label\":\"`MutexGuard<u32, 10>` held from here\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 5>` a rank above 10, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` drops a value whose drop acquires `Mutex<u32, 5>` (rank 5) while the value itself still holds `MutexGuard<u32, 5>` (rank 5)\",\"case\":\"own\",\"primary\":{\"file\":\"main\",\"line\":13,\"col\":1,\"len\":1,\"offset\":649},\"related\":[{\"span\":{\"file\":\"main\",\"line\":13,\"col\":1,\"len\":1,\"offset\":649},\"label\":\"dropped here\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":9,\"len\":2,\"offset\":541},\"label\":\"the value holding `MutexGuard<u32, 5>`\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":57,\"len\":4,\"offset\":327},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"let the guard be dropped first: put it before the part whose drop takes the lock (a type's `drop` runs first, then its fields in declaration order), or give `Mutex<u32, 5>` a rank above 5\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r19.eq_json(exp19), "p19 own_conflict matches Stage0 JSON exactly");
+
+    let p17 = "import std.sync;\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nfn nop() {}\nfn take_lo() { let _g = LO.lock(); }\nfn call_it(g: fn()) { g(); }\nview struct Holder { pub f: fn() }\ntrait Runner { fn run(self); }\nimpl Runner for fn() { fn run(self) { call_it(self); } }\nfn main() {\n    let _p: fn() = take_lo;\n    let h = Holder.{ f: nop };\n    Runner.run(h.f);\n    let f2: fn() = nop;\n    let _g = HI.lock();\n    f2.run();\n}\n";
+    let r17 = compile_and_check(p17);
+    let exp17 = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":16,\"col\":5,\"len\":8,\"offset\":484},\"related\":[{\"span\":{\"file\":\"main\",\"line\":16,\"col\":5,\"len\":8,\"offset\":484},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":15,\"col\":9,\"len\":2,\"offset\":464},\"label\":\"`MutexGuard<u32, 2>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":9,\"col\":39,\"len\":7,\"offset\":321},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":6,\"col\":23,\"len\":1,\"offset\":210},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":5,\"col\":28,\"len\":4,\"offset\":178},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r17.eq_json(exp17), "p17 cover_map overwrite + T_KW_SELF matches Stage0 JSON exactly");
 }

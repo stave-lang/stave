@@ -160,6 +160,7 @@ pub fn build_dead_sites(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, 
 
 pub struct Seen {
     map: umap.Map,
+    heads: vec.Vec<u32>,
     next: vec.Vec<u32>,
     file: vec.Vec<u32>,
     off: vec.Vec<u32>,
@@ -170,7 +171,7 @@ pub struct Seen {
 impl Seen {
     pub fn new() -> Seen {
         return Seen.{
-            map: umap.Map.new(), next: vec.Vec::<u32>.new(),
+            map: umap.Map.new(), heads: vec.Vec::<u32>.new(), next: vec.Vec::<u32>.new(),
             file: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(),
             r1: vec.Vec::<u64>.new(), r2: vec.Vec::<u64>.new(),
         };
@@ -180,7 +181,9 @@ impl Seen {
         let mut h: u64 = ((f as u64) *% 0x9e3779b97f4a7c15) ^ (o as u64);
         h = (h ^ a) *% 0x100000001b3;
         h = (h ^ b) *% 0x517cc1b727220a95;
-        let mut i = self.map.get(h);
+        let bkt = self.map.insert(h, self.heads.len() as% u32);
+        if (bkt as usize) == self.heads.len() { self.heads.push(NONE); }
+        let mut i = self.heads.as_slice()[bkt as usize];
         while i != NONE {
             let ui = i as usize;
             if self.file.as_slice()[ui] == f && self.off.as_slice()[ui] == o && self.r1.as_slice()[ui] == a && self.r2.as_slice()[ui] == b { return false; }
@@ -191,9 +194,8 @@ impl Seen {
         self.off.push(o);
         self.r1.push(a);
         self.r2.push(b);
-        let head = self.map.get(h);
-        self.next.push(head);
-        let _ = self.map.insert(h, id);
+        self.next.push(self.heads.as_slice()[bkt as usize]);
+        self.heads.as_mut_slice()[bkt as usize] = id;
         return true;
     }
 }
@@ -283,7 +285,7 @@ pub fn node_decl_span(g: &cg_meta_st.RankGraph, ds: &decls.Decls, md: &modules.M
     let k = g.ag.kind.as_slice()[n as usize];
     if k == callgraph.NK_FN { return decls.span(ds, md, lx, set, t, g.ag.decl.as_slice()[n as usize]); }
     let tok = g.ag.tok.as_slice()[n as usize];
-    if tok != NONE { return modules.tok_span(lx, set, t, tok); }
+    if tok != NONE && (tok as usize) < t.kind.len() { return modules.tok_span(lx, set, t, tok); }
     let f = cg_flow.fn_of_node(&g.ag, n);
     return if f != NONE then decls.span(ds, md, lx, set, t, g.ag.decl.as_slice()[f as usize]) else (NONE, 0, 0);
 }
@@ -309,7 +311,7 @@ pub fn user_site(g: &cg_meta_st.RankGraph, ds: &decls.Decls, md: &modules.Module
                 let cf = cg_flow.fn_of_node(&g.ag, c);
                 let at_node = if cf != NONE then cf else c;
                 let etok = g.ag.site.as_slice()[ei];
-                let esp = if etok != NONE then modules.tok_span(lx, set, t, etok) else node_decl_span(g, ds, md, lx, set, t, at_node);
+                let esp = if etok != NONE && (etok as usize) < t.kind.len() then modules.tok_span(lx, set, t, etok) else node_decl_span(g, ds, md, lx, set, t, at_node);
                 return (at_node, esp, true);
             }
             sc.q.push(c);
@@ -407,7 +409,7 @@ pub fn emit_report(d: &mut diag.Diags, g: &cg_meta_st.RankGraph, lp: &mir_locks.
         if !has_non_builtin_decl(g, caller) { continue; }
         let ei = edges[j] as usize;
         let etok = g.ag.site.as_slice()[ei];
-        let esp = if etok != NONE then modules.tok_span(lx, set, t, etok) else node_decl_span(g, ds, md, lx, set, t, caller);
+        let esp = if etok != NONE && (etok as usize) < t.kind.len() then modules.tok_span(lx, set, t, etok) else node_decl_span(g, ds, md, lx, set, t, caller);
         let role = if g.e_kind.as_slice()[ei] == cg_ext.EK_DROP then "drop" else "call";
         d.role(role, esp.0, esp.1, esp.2);
     }
