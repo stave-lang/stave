@@ -9,6 +9,7 @@ import cg_ext;
 import decls;
 import dump_lir;
 import files;
+import inst;
 import intern;
 import items;
 import lex;
@@ -128,20 +129,13 @@ fn node_has_body(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &
 }
 
 fn build_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragged.Ragged<u32> {
-    // Index glue nodes by `gty` and closures by `(parent_fn_node, tok)` and ordinal `k`.
+    // Index closures by `(parent_fn_node, tok)` and ordinal `k`; drop-glue IR functions map to `[]`.
     let nn = cg.nodes();
-    let mut glue_map = umap.Map.new();
     let mut cl_tok_map = umap.Map.new();
     let mut cl_pairs = vec.Vec::<u64>.new();
     let mut cl_ids = vec.Vec::<u32>.new();
     for u in 0..nn {
-        let uk = cg.kind.as_slice()[u];
-        if uk == callgraph.NK_GLUE {
-            let gty = cg.gty.as_slice()[u];
-            if gty != NONE {
-                let _ = glue_map.insert(gty as u64, u as% u32);
-            }
-        } else if uk == callgraph.NK_CLOSURE {
+        if cg.kind.as_slice()[u] == callgraph.NK_CLOSURE {
             let p = cg.up.as_slice()[u];
             let tk = cg.tok.as_slice()[u];
             if p != NONE {
@@ -176,11 +170,7 @@ fn build_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragg
         if f < lo.jobs.m_job.len() {
             let j = lo.jobs.m_job.as_slice()[f] as usize;
             let fo = lo.jobs.m_fo.as_slice()[f];
-            if lo.jobs.kind.as_slice()[j] == lw_job_st.J_GLUE {
-                let gty = lo.jobs.ty.as_slice()[j];
-                let gn = glue_map.get(gty as u64);
-                if gn != NONE { row.push(gn); }
-            } else {
+            if lo.jobs.kind.as_slice()[j] != lw_job_st.J_GLUE {
                 let d = lo.jobs.decl.as_slice()[j];
                 let fn_u = cg_ext.find_fn_node(cg, d, lo.keys.args_of(j as% u32));
                 if fn_u != NONE {
@@ -289,9 +279,35 @@ pub fn permute_fn_nodes(fn_nodes: &ragged.Ragged<u32>, old_to_new: &[u32], new_f
     return out;
 }
 
+// Clears per-run lowering queues, instance keys, static tables, and refusal flags on `lo` while
+// keeping its interned type table, trait solver, and kind caches intact across runs.
+pub fn reset_run(lo: &mut lw.Lower, ds: &decls.Decls) {
+    while lo.frames() > 0 {
+        lo.pop_frame();
+    }
+    lo.pop_values(lo.values());
+    lo.drop_ops(lo.ops.len());
+    lo.cut_owners(0);
+    lo.fstack.clear();
+    lo.ix.leave();
+    lo.keys = inst.Keys.new(ds.decls());
+    lo.jobs = lw_job_st.new();
+    lo.run_why = 0;
+    lo.run_what.clear();
+    lo.any_requires = false;
+    lo.st_decl.clear();
+    lo.st_of = col.filled(ds.decls(), NONE);
+    lo.s_mono.reset();
+    lo.s_emit.reset();
+    lo.s_emit.fin.clear();
+    lo.begin_assembly();
+}
+
 // Selectively lowers the subgraph rooted at `nodes` in `cg` into `module`. The caller must swap
 // the program's type table into `lo` via `lo.adopt` before calling and swap it back afterwards.
 pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.Graph, nodes: &[u32], sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, mr: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64) -> SubLower {
+    reset_run(lo, ds);
+    *module = model.Module.new();
     let x = lw.In.{
         tree: tree,
         t: t,

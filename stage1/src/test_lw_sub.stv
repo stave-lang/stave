@@ -5,6 +5,7 @@ import captures;
 import dump;
 import kinds;
 import lw;
+import lw_job_st;
 import lw_known;
 import lw_sub;
 import mb;
@@ -191,6 +192,9 @@ test fn selective_lowering_isolates_single_generic_instance_and_reports_unsuppor
         "fn has_req(x: u32) -> u32 requires(x > 0) {",
         "    return x;",
         "}",
+        "fn ok_peer(x: u32) -> u32 {",
+        "    return x +% 1;",
+        "}",
     ];
     let bad_src = test_cg_scc.join_lines(&bad_lines);
     let mut hb = harness(bad_src.as_str());
@@ -198,10 +202,101 @@ test fn selective_lowering_isolates_single_generic_instance_and_reports_unsuppor
         hb.st.known.as_mut_slice()[0] = false;
     }
     let bn = find_fn_by_name(&hb, "has_req");
+    let pn = find_fn_by_name(&hb, "ok_peer");
     let req_bad = [bn];
+    let req_peer = [pn];
     hb.lo.adopt(&mut hb.sg.cx.tab);
     let mut mbad = model.Module.new();
     let rbad = lw_sub.lower_nodes(&mut hb.lo, &mut mbad, &hb.cg, &req_bad, &hb.sg, &hb.o.ds, &hb.o.fl, &hb.o.md, &hb.o.nm, &hb.o.set, &hb.o.toks, &hb.o.cut, &hb.o.tree, &hb.tc, &hb.st, &hb.cp, &hb.mr, &hb.kn, true, 0, hb.base);
-    hb.lo.adopt(&mut hb.sg.cx.tab);
     debug.assert(rbad.status == lw_sub.SUB_UNSUPPORTED && rbad.why == lw.U_CONTRACT, "refused job surfaces SUB_UNSUPPORTED");
+
+    // Re-entrant retry on the same `hb.lo` after `SUB_UNSUPPORTED` must succeed cleanly.
+    let rpeer = lw_sub.lower_nodes(&mut hb.lo, &mut mbad, &hb.cg, &req_peer, &hb.sg, &hb.o.ds, &hb.o.fl, &hb.o.md, &hb.o.nm, &hb.o.set, &hb.o.toks, &hb.o.cut, &hb.o.tree, &hb.tc, &hb.st, &hb.cp, &hb.mr, &hb.kn, true, 0, hb.base);
+    hb.lo.adopt(&mut hb.sg.cx.tab);
+    debug.assert(rpeer.status == lw_sub.SUB_OK && mbad.fns() == 1, "re-entrant retry after SUB_UNSUPPORTED lowers single peer cleanly");
+    debug.assert(rpeer.fn_nodes.rows() == 1 && rpeer.fn_nodes.row(0).len() == 1 && rpeer.fn_nodes.row(0)[0] == pn, "re-entrant retry maps peer node");
+
+    // Second call on `h.lo` for the other generic instance `inst_nodes[1]` must emit only `inst_nodes[1]`.
+    let two = [inst_nodes.as_slice()[1]];
+    h.lo.adopt(&mut h.sg.cx.tab);
+    let mut m2 = model.Module.new();
+    let res2 = lw_sub.lower_nodes(&mut h.lo, &mut m2, &h.cg, &two, &h.sg, &h.o.ds, &h.o.fl, &h.o.md, &h.o.nm, &h.o.set, &h.o.toks, &h.o.cut, &h.o.tree, &h.tc, &h.st, &h.cp, &h.mr, &h.kn, true, 0, h.base);
+    h.lo.adopt(&mut h.sg.cx.tab);
+    debug.assert(res2.status == lw_sub.SUB_OK && m2.fns() == 1, "second lower_nodes call on same Lower emits only second instance");
+    debug.assert(res2.fn_nodes.row(0).len() == 1 && res2.fn_nodes.row(0)[0] == inst_nodes.as_slice()[1], "second call fn_nodes points to second generic instance");
+}
+
+test fn drop_glue_functions_have_empty_fn_nodes_rows() {
+    let main_lines = [
+        "struct Inner { x: u32 }",
+        "impl Drop for Inner {",
+        "    fn drop(&mut self) {}",
+        "}",
+        "struct Outer { i: Inner }",
+        "pub fn drop_outer(o: Outer) {",
+        "    let _ = o;",
+        "}",
+    ];
+    let std_lines = [
+        "pub trait Copy {}",
+        "pub trait Drop {",
+        "    fn drop(&mut self);",
+        "}",
+    ];
+    let main_src = test_cg_scc.join_lines(&main_lines);
+    let std_src = test_cg_scc.join_lines(&std_lines);
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "std", sp);
+    k.file(mp, "main", main_src.as_str());
+    k.file(sp, "core", std_src.as_str());
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cg = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+
+    let do_sym = o.sym("drop_outer");
+    let mut do_node = NONE;
+    for u in 0..cg.nodes() {
+        if cg.kind.as_slice()[u] == callgraph.NK_FN && o.ds.name.as_slice()[cg.decl.as_slice()[u] as usize] == do_sym {
+            do_node = u as% u32;
+        }
+    }
+    debug.assert(do_node != NONE, "drop_outer node exists");
+
+    let req = [do_node];
+    lo.adopt(&mut sg.cx.tab);
+    let mut m = model.Module.new();
+    let res = lw_sub.lower_nodes(&mut lo, &mut m, &cg, &req, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &mr, &kn, true, 0, base);
+    lo.adopt(&mut sg.cx.tab);
+
+    debug.assert(res.status == lw_sub.SUB_OK, "drop_outer subgraph lowered cleanly");
+    debug.assert(m.fns() == 3 && res.fn_nodes.rows() == 3, "drop_outer + Inner.drop + Outer drop glue lowered");
+    let mut glue_fns: usize = 0;
+    let mut fn_rows: usize = 0;
+    for f in 0..res.fn_nodes.rows() {
+        let j = lo.jobs.m_job.as_slice()[f] as usize;
+        let ns = res.fn_nodes.row(f);
+        if lo.jobs.kind.as_slice()[j] == lw_job_st.J_GLUE {
+            glue_fns = glue_fns + 1;
+            debug.assert(ns.len() == 0, "J_GLUE IR function has empty fn_nodes row");
+        } else {
+            fn_rows = fn_rows + 1;
+            debug.assert(ns.len() == 1 && cg.kind.as_slice()[ns[0] as usize] == callgraph.NK_FN, "non-glue fn maps to NK_FN");
+        }
+    }
+    debug.assert(glue_fns == 1 && fn_rows == 2, "J_GLUE and J_INST counts match");
 }

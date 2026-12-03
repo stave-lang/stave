@@ -180,6 +180,219 @@ test fn direct_and_mixed_edges_set_e_calls_and_clear_deny() {
     debug.assert(b.ce.e_deny.as_slice()[em] == 0, "direct call clears e_deny to 0");
 }
 
+test fn let_mut_struct_fields_and_poisoned_locals_track_indirect_edges() {
+    let lines = [
+        "view struct Holder {",
+        "    f: fn() -> u32,",
+        "}",
+        "fn leaf() -> u32 { return 7; }",
+        "fn other() -> u32 { return 9; }",
+        "fn mixed_mut() -> u32 {",
+        "    let a = leaf();",
+        "    let mut f: fn() -> u32 without(alloc) = leaf;",
+        "    return a +% f();",
+        "}",
+        "fn two_mut_deny() -> u32 {",
+        "    let mut f1: fn() -> u32 without(alloc, trap) = leaf;",
+        "    let mut f2: fn() -> u32 without(alloc, io) = leaf;",
+        "    return f1() +% f2();",
+        "}",
+        "fn mixed_field(h: &Holder) -> u32 {",
+        "    let a = leaf();",
+        "    return a +% (h.f)();",
+        "}",
+        "fn poisoned_local() -> u32 {",
+        "    let mut f: fn() -> u32 without(alloc) = leaf;",
+        "    let p = &mut f;",
+        "    *p = other;",
+        "    return f();",
+        "}",
+        "pub fn main() -> u32 {",
+        "    let h = Holder.{ f: leaf };",
+        "    return mixed_mut() +% two_mut_deny() +% mixed_field(&h) +% poisoned_local();",
+        "}",
+    ];
+    let src = join_lines(&lines);
+    let b = build_prog(src.as_str(), "");
+    let leaf = fn_node_by_name(&b, "leaf");
+    let mm = fn_node_by_name(&b, "mixed_mut");
+    let tmd = fn_node_by_name(&b, "two_mut_deny");
+    let mf = fn_node_by_name(&b, "mixed_field");
+    let pl = fn_node_by_name(&b, "poisoned_local");
+
+    let e_mm = edge_idx(&b.g, mm, leaf);
+    debug.assert(e_mm < b.g.to.len(), "mixed_mut -> leaf exists");
+    debug.assert(!b.ce.e_calls.as_slice()[e_mm], "direct + let mut indirect sets e_calls == false");
+    let mut mm_calls: usize = 0;
+    for i in 0..b.ce.calls.len() {
+        let c = b.ce.calls.as_slice()[i];
+        if c.0 == mm && c.2 == leaf { mm_calls = mm_calls + 1; }
+    }
+    debug.assert(mm_calls == 2, "both direct and let mut indirect calls recorded");
+
+    let e_tmd = edge_idx(&b.g, tmd, leaf);
+    debug.assert(e_tmd < b.g.to.len(), "two_mut_deny -> leaf exists");
+    debug.assert(b.ce.e_kind.as_slice()[e_tmd] == cg_ext.EK_INDIRECT, "two_mut_deny edge is indirect");
+    debug.assert(!b.ce.e_calls.as_slice()[e_tmd], "two_mut_deny e_calls == false");
+    debug.assert(b.ce.e_deny.as_slice()[e_tmd] == 1u8, "two_mut_deny intersects deny to alloc (1)");
+
+    let e_mf = edge_idx(&b.g, mf, leaf);
+    debug.assert(e_mf < b.g.to.len(), "mixed_field -> leaf exists");
+    debug.assert(!b.ce.e_calls.as_slice()[e_mf], "direct + view struct field call sets e_calls == false");
+    let mut mf_calls: usize = 0;
+    for i in 0..b.ce.calls.len() {
+        let c = b.ce.calls.as_slice()[i];
+        if c.0 == mf && c.2 == leaf { mf_calls = mf_calls + 1; }
+    }
+    debug.assert(mf_calls == 2, "both direct and field indirect calls recorded");
+
+    let mut tn = NONE;
+    for u in 0..b.g.nodes() {
+        if b.g.kind.as_slice()[u] == callgraph.NK_TABLE {
+            let e = edge_idx(&b.g, pl, u as% u32);
+            if e < b.g.to.len() { tn = u as% u32; }
+        }
+    }
+    debug.assert(tn != NONE, "poisoned local routes to dispatch table");
+    let e_pl = edge_idx(&b.g, pl, tn);
+    debug.assert(b.ce.e_kind.as_slice()[e_pl] == cg_ext.EK_INDIRECT && b.ce.e_deny.as_slice()[e_pl] == 1u8, "poisoned local keeps indirect deny");
+}
+
+test fn coercions_distinguish_valued_made_value_arms_and_generic_instances() {
+    let lines = [
+        "fn pos(x: u32) -> u32 without(trap) requires(x > 0) {",
+        "    return x;",
+        "}",
+        "fn keep<T: Copy>(t: T, n: u32) -> T without(trap) requires(n > 0) {",
+        "    return t;",
+        "}",
+        "fn noisy() {}",
+        "fn quiet() {}",
+        "fn apply_gen(f: fn(u32, u32) -> u32 without(trap, io), x: u32) -> u32 {",
+        "    return f(x, 1);",
+        "}",
+        "fn held_vals(c: bool, k: u32) -> u32 {",
+        "    let f = pos;",
+        "    let g: fn(u32) -> u32 = pos;",
+        "    let w: fn(u32) -> u32 without(trap, io) = pos;",
+        "    let arm_if: fn() without(io) = if c then noisy else quiet;",
+        "    let arm_m: fn() without(alloc) = match k {",
+        "        0u32 => quiet,",
+        "        _ => (if c then fn() {} else noisy),",
+        "    };",
+        "    arm_if();",
+        "    arm_m();",
+        "    let inst_seed = keep::<u32>(7u32, 2);",
+        "    return f(1) +% g(2) +% w(3) +% inst_seed +% apply_gen(keep::<u32>, 5);",
+        "}",
+    ];
+    let src = join_lines(&lines);
+    let b = build_prog(src.as_str(), "");
+    let pos = fn_node_by_name(&b, "pos");
+    let noisy = fn_node_by_name(&b, "noisy");
+    let held = fn_node_by_name(&b, "held_vals");
+
+    let keep_sym = b.o.sym("keep");
+    let mut keep_u32 = NONE;
+    for u in 0..b.g.nodes() {
+        if b.g.kind.as_slice()[u] == callgraph.NK_FN && b.o.ds.name.as_slice()[b.g.decl.as_slice()[u] as usize] == keep_sym && b.g.args(u as% u32).len() > 0 {
+            keep_u32 = u as% u32;
+        }
+    }
+    debug.assert(pos != NONE && noisy != NONE && keep_u32 != NONE, "pos, noisy, keep::<u32> nodes exist");
+
+    let mut pos_val_only: usize = 0;
+    let mut pos_val_wide: usize = 0;
+    let mut pos_made_io: usize = 0;
+    let mut noisy_made_io = false;
+    let mut noisy_made_alloc = false;
+    let mut cl_made_alloc = false;
+    let mut keep_made_io = false;
+    let mut keep_val_wide = false;
+    let mut keep_span_multi = false;
+
+    for i in 0..b.ce.co_owner.len() {
+        if b.ce.co_owner.as_slice()[i] != held { continue; }
+        let tgt = b.ce.co_target.as_slice()[i];
+        let d = b.ce.co_deny.as_slice()[i];
+        let val = b.ce.co_valued.as_slice()[i];
+        let t0 = b.ce.co_tok.as_slice()[i];
+        let t1 = b.ce.co_tok_end.as_slice()[i];
+        debug.assert(t1 > t0, "non-empty coercion token span");
+        if tgt == pos && val && d == 2u8 { pos_val_only = pos_val_only + 1; }
+        if tgt == pos && val && d == 34u8 { pos_val_wide = pos_val_wide + 1; }
+        if tgt == pos && !val && d == 32u8 { pos_made_io = pos_made_io + 1; }
+        if tgt == noisy && !val && d == 32u8 { noisy_made_io = true; }
+        if tgt == noisy && !val && d == 1u8 { noisy_made_alloc = true; }
+        if tgt != NONE && b.g.kind.as_slice()[tgt as usize] == callgraph.NK_CLOSURE && !val && d == 1u8 { cl_made_alloc = true; }
+        if tgt == keep_u32 && !val && d == 32u8 {
+            keep_made_io = true;
+            if t1 > t0 + 1 { keep_span_multi = true; }
+        }
+        if tgt == keep_u32 && val && d == 34u8 { keep_val_wide = true; }
+    }
+    debug.assert(pos_val_only == 1, "uncoerced `let f = pos` records Why::Value(trap) and `let g: fn(u32)->u32 = pos` clears it");
+    debug.assert(pos_made_io == 1 && pos_val_wide == 1, "coerced `w` separates Why::Made(extra=io) from Why::Value(trap|io)");
+    debug.assert(noisy_made_io && noisy_made_alloc && cl_made_alloc, "if/match/paren value_arms record fn items and closure arm");
+    debug.assert(keep_made_io && keep_val_wide && keep_span_multi, "generic fn item `keep::<u32>` resolves instance node and full token span");
+
+    let mut keep_in_made = false;
+    for i in 0..b.ce.made.len() {
+        let m = b.ce.made.as_slice()[i];
+        if m.0 == held && m.1 == keep_u32 { keep_in_made = true; }
+    }
+    debug.assert(keep_in_made, "ce.made records generic fn-item instance `keep::<u32>`");
+}
+
+test fn closure_inside_dead_const_if_arm_retains_its_own_calls_and_statics() {
+    let lines = [
+        "static DEAD_S: u32 = 11;",
+        "static CLOS_S: u32 = 22;",
+        "fn bar() -> u32 { return 3; }",
+        "pub fn outer() -> u32 {",
+        "    if false {",
+        "        let cl = fn() -> u32 { return CLOS_S +% bar(); };",
+        "        return DEAD_S +% cl();",
+        "    }",
+        "    return 0;",
+        "}",
+    ];
+    let src = join_lines(&lines);
+    let b = build_prog(src.as_str(), "");
+    let dead_s = static_decl_by_name(&b, "DEAD_S");
+    let clos_s = static_decl_by_name(&b, "CLOS_S");
+    let bar = fn_node_by_name(&b, "bar");
+    let outer = fn_node_by_name(&b, "outer");
+    let mut cl = NONE;
+    for u in 0..b.g.nodes() {
+        if b.g.kind.as_slice()[u] == callgraph.NK_CLOSURE && b.g.up.as_slice()[u] == outer {
+            cl = u as% u32;
+        }
+    }
+    debug.assert(cl != NONE && bar != NONE, "closure and bar nodes exist");
+
+    let mut cl_calls_bar = false;
+    let mut outer_calls_bar = false;
+    for i in 0..b.ce.calls.len() {
+        let c = b.ce.calls.as_slice()[i];
+        if c.0 == cl && c.2 == bar { cl_calls_bar = true; }
+        if c.0 == outer && c.2 == bar { outer_calls_bar = true; }
+    }
+    debug.assert(cl_calls_bar && !outer_calls_bar, "closure inside dead outer arm keeps live call to bar");
+
+    let cl_stats = b.ce.used_statics.row(cl as usize);
+    let mut cl_has_clos_s = false;
+    for i in 0..cl_stats.len() {
+        if cl_stats[i] == clos_s { cl_has_clos_s = true; }
+    }
+    let outer_stats = b.ce.used_statics.row(outer as usize);
+    let mut outer_has_dead_s = false;
+    for i in 0..outer_stats.len() {
+        if outer_stats[i] == dead_s { outer_has_dead_s = true; }
+    }
+    debug.assert(cl_has_clos_s && !outer_has_dead_s, "closure static kept while outer dead-arm static dropped");
+}
+
 test fn taken_skips_dead_arm_statics_and_records_live_arm_statics() {
     let lines = [
         "static LIVE_S: u32 = 10;",
