@@ -1,0 +1,344 @@
+// Unit tests for effects analysis (`effects`, `effects_ir`, `diag_effects`): boundary cuts,
+// `FD_WAITS`, recursion `REC|TRAP`, proved `@g.u` entry-trap elision, `whole = false`,
+// `Why::Value` vs `Why::Made` `E1403`, generic `E1401`, `E0211` (`impure-call`, `static`),
+// and `E0215`..`E0218` with warning severity and `uncallable` suppression.
+import bkinds;
+import callgraph;
+import captures;
+import diag;
+import diag_effects;
+import diag_names;
+import diag_out;
+import diag_sigs;
+import diag_tc;
+import dump;
+import effects;
+import effects_ir;
+import kinds;
+import lw;
+import lw_known;
+import mb;
+import sigs;
+import stmts;
+import tc_rows;
+import test_cg_scc;
+import test_kit;
+import text;
+import typeck;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+const STD_CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Frozen {}\n";
+const STD_CELL: &str = "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n}\n";
+const RT_ALLOC: &str = "import runtime.atomic;\nimport runtime.os;\npub fn alloc(n: usize) -> usize {\n    atomic.lock();\n    let _ = os.write();\n    return n;\n}\n";
+const RT_ATOMIC: &str = "import runtime.os;\npub fn lock() {}\nrec fn try_helper(n: usize) -> bool { if n > 10 { let _ = os.read(); } if n == 0 { return true; } return try_lock(); }\npub rec fn try_lock() -> bool { return try_helper(0); }\n";
+const RT_OS: &str = "pub fn read() -> i32 { return 0; }\npub fn write() -> i32 { return 0; }\n";
+const RT_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
+const RT_THREAD: &str = "pub fn start() {}\npub fn join() {}\n";
+
+struct FxRun {
+    o: test_kit.Out,
+    d: diag.Diags,
+    st: u8,
+    has_err: bool,
+    rendered: vec.Vec<u8>,
+}
+
+fn run_fx(main_src: &str) -> FxRun {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let r = k.package("runtime", true, false, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "runtime", r);
+    k.dep(m, "std", s);
+    k.dep(r, "std", s);
+    k.file(m, "main", main_src);
+    k.file(r, "alloc", RT_ALLOC);
+    k.file(r, "atomic", RT_ATOMIC);
+    k.file(r, "os", RT_OS);
+    k.file(r, "panic", RT_PANIC);
+    k.file(r, "thread", RT_THREAD);
+    k.file(s, "cell", STD_CELL);
+    k.file(s, "core", STD_CORE);
+
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cg = callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+
+    let mut d = diag.Diags.new();
+    let mut pre = diag.Diags.new();
+    diag_names.names(&mut pre, &o.rows, &o.md, &o.ds, &o.nm, &o.set);
+    diag_sigs.sigs_diags(&mut pre, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    diag_tc.typeck_diags(&mut pre, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let pft = diag_out.file_table(&o.fl, "");
+    let prows = pre.order(pft.rank.as_slice());
+    if pre.has_errors(prows.as_slice()) {
+        let ptxt = diag_out.render(&pre, prows.as_slice(), &pft, &o.set, false);
+        let ps = text.string_of(ptxt.as_slice());
+        debug.assert(false, f"test harness setup error: {ps}".as_str());
+    }
+    let mut lo_opt: Option<lw.Lower> = Option.None;
+    let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
+    let (status, emsg) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, true, 0, base);
+
+    let ft = diag_out.file_table(&o.fl, "");
+    let rows = d.order(ft.rank.as_slice());
+    let has_err = d.has_errors(rows.as_slice());
+    let rendered = diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
+    if status != effects_ir.ST_OK {
+        let es = text.string_of(emsg.as_slice());
+        debug.assert(false, f"run_pass status={status}: {es}".as_str());
+    }
+    return FxRun.{ o: o, d: d, st: status, has_err: has_err, rendered: rendered };
+}
+
+fn count_code(d: &diag.Diags, code: u16) -> usize {
+    let mut n: usize = 0;
+    for i in 0..d.code.len() {
+        if d.code.as_slice()[i] == code { n = n + 1; }
+    }
+    return n;
+}
+
+test fn boundary_cut_and_fd_waits() {
+    let lines = [
+        "import runtime.alloc;",
+        "import runtime.atomic;",
+        "import runtime.os;",
+        "fn use_alloc() -> usize without(lock, io, block) {",
+        "    return alloc.alloc(8);",
+        "}",
+        "fn check_try() -> bool { return atomic.try_lock(); }",
+        "fn pure_contract() requires(check_try()) {}",
+        "fn use_read() -> i32 without(block) {",
+        "    return os.read();",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let r = run_fx(src.as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(count_code(&r.d, 1401) == 1, "only use_read reports E1401; alloc cuts off lock/io/block");
+    debug.assert(count_code(&r.d, 211) == 0, "try_lock boundary cuts off cycle block effect in contract");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`main.use_read` denies `block`"), "FD_WAITS reports block");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "may wait on a file descriptor"), "FD_WAITS reports OpKind.FdWait");
+    debug.assert(!test_kit.has(r.rendered.as_slice(), "`lock`"), "boundary runtime.alloc.alloc cuts off inner lock/io/block");
+}
+
+test fn recursion_sets_rec_and_trap() {
+    let lines = [
+        "rec fn loop_me(n: u32) -> u32 without(rec, trap) {",
+        "    if n == 0 { return 0; }",
+        "    return loop_me(n - 1);",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let r = run_fx(src.as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(count_code(&r.d, 1401) == 2, "recursive fn denies both rec and trap");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "denies `rec`"), "reports rec");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "denies `trap`"), "reports trap");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "is recursive"), "uses OpKind.Cycle");
+}
+
+test fn proved_entry_trap_elision_and_whole_false() {
+    let lines = [
+        "fn guarded(x: i32) requires(x > 0) {}",
+        "fn good_caller() without(trap) {",
+        "    guarded(5);",
+        "}",
+        "fn bad_caller(n: i32) without(trap) {",
+        "    guarded(n);",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let r = run_fx(src.as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(count_code(&r.d, 1401) == 1, "good_caller proved entry trap elided; only bad_caller fails");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "has a `requires` clause that the call does not prove"), "bad_caller ends at requires entry op");
+    debug.assert(!test_kit.has(r.rendered.as_slice(), "good_caller"), "good_caller does not emit E1401");
+
+    // When all direct callers prove a generic `guarded<T>`, `whole = false` keeps its entry trap for fn values.
+    let val_lines = [
+        "fn guarded<T>(x: i32) requires(x > 0) {}",
+        "fn good_only() without(trap) {",
+        "    guarded::<u32>(5);",
+        "}",
+        "fn take(f: fn(i32) without(trap)) {",
+        "    f(-1);",
+        "}",
+        "fn main() -> i32 {",
+        "    good_only();",
+        "    take(guarded::<u32>);",
+        "    return 0;",
+        "}",
+    ];
+    let vsrc = test_cg_scc.join_lines(&val_lines);
+    let vr = run_fx(vsrc.as_str());
+    debug.assert(vr.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(count_code(&vr.d, 1401) == 0, "good_only has entry trap elided");
+    debug.assert(count_code(&vr.d, 1403) == 1, "fn-value coercion still sees entry trap under whole=false");
+    debug.assert(test_kit.has(vr.rendered.as_slice(), "has a `requires` clause that the call does not prove"), "Why::Value uses requires entry op");
+}
+
+test fn why_value_vs_why_made_coercion_e1403() {
+    let lines = [
+        "fn pre_denied(x: i32) without(trap) requires(x > 0) {}",
+        "fn take_pre(f: fn(i32) without(trap)) {",
+        "    f(-1);",
+        "}",
+        "fn trapping() -> i32 {",
+        "    let a = [1i32, 2];",
+        "    return a[3];",
+        "}",
+        "fn take_void(f: fn() -> i32 without(trap)) -> i32 {",
+        "    return f();",
+        "}",
+        "fn main() -> i32 {",
+        "    take_pre(pre_denied);",
+        "    return take_void(trapping);",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let r = run_fx(src.as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(count_code(&r.d, 1403) == 2, "both Why::Value and Why::Made emit E1403");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`main.pre_denied` cannot be used as a fn value that denies `trap`"), "Why::Value emits E1403 made for entry check");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`main.trapping` cannot be used as a fn value that denies `trap`"), "Why::Made emits E1403 made for body trap");
+}
+
+test fn generic_e1401_shifts_primary_to_call_with_deny_role() {
+    let lines = [
+        "fn g<T>(x: u32) -> u32 without(trap) {",
+        "    return x + 1u32;",
+        "}",
+        "fn caller() -> u32 {",
+        "    return g::<u8>(1u32);",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let r = run_fx(src.as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(count_code(&r.d, 1401) == 1, "generic instantiation reports E1401");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`trap` denied here"), "generic E1401 shifts primary to call and adds deny role");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "g<u8>"), "generic instance name includes type argument");
+}
+
+test fn contract_e0211_impure_call_and_static() {
+    let lines = [
+        "import runtime.os;",
+        "import std.cell;",
+        "static S_CELL: cell.UnsafeCell<i32> = cell.UnsafeCell.new(0);",
+        "fn check_io() -> bool {",
+        "    let _ = os.read();",
+        "    return true;",
+        "}",
+        "fn peek_static() -> bool {",
+        "    let _ = &S_CELL;",
+        "    return true;",
+        "}",
+        "fn bad_io() requires(check_io()) {}",
+        "fn bad_static() requires(peek_static()) {}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let r = run_fx(src.as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(count_code(&r.d, 211) == 2, "impure-call and static each emit E0211");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`main.check_io` cannot be called in a contract: it has `block`"), "E0211 impure-call formatted cleanly");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "which uses `main.S_CELL` of type `UnsafeCell<i32>`, not `Frozen`"), "E0211 static formatted cleanly");
+}
+
+test fn contract_findings_and_uncallable_suppression() {
+    let warn_lines = [
+        "fn redundant(x: u32) requires(x >= 0) {}",
+    ];
+    let wr = run_fx(test_cg_scc.join_lines(&warn_lines).as_str());
+    debug.assert(wr.st == effects_ir.ST_OK, "effects pass succeeds on E0216");
+    debug.assert(count_code(&wr.d, 216) == 1 && !wr.has_err, "E0216 is a warning, not an error");
+
+    let err_lines = [
+        "fn impossible(x: u32) requires(x > 5 && x < 2) {}",
+        "fn call_impossible() { impossible(3); }",
+        "fn need_pos(x: i32) requires(x > 0) {}",
+        "fn call_bad() { need_pos(0); }",
+        "fn bad_ens(x: i32) -> i32 ensures(result > 0) {",
+        "    if x > 0 { return x; }",
+        "    return 0;",
+        "}",
+    ];
+    let er = run_fx(test_cg_scc.join_lines(&err_lines).as_str());
+    debug.assert(er.st == effects_ir.ST_OK && er.has_err, "contract errors set has_err");
+    debug.assert(count_code(&er.d, 215) == 1, "E0215 reported for impossible requires");
+    debug.assert(count_code(&er.d, 217) == 1, "E0217 reported for failing return");
+    debug.assert(count_code(&er.d, 218) == 1, "E0218 reported for call_bad but suppressed on call_impossible (uncallable)");
+    debug.assert(test_kit.has(er.rendered.as_slice(), "this call of `main.need_pos` always fails a `requires`"), "E0218 names need_pos");
+    debug.assert(!test_kit.has(er.rendered.as_slice(), "this call of `main.impossible`"), "E0218 suppressed for uncallable impossible");
+}
+
+test fn whole_program_spec_const_cond_and_cast_preservation() {
+    let lines = [
+        "import runtime.os;",
+        "fn quiet() -> u32 { return 1; }",
+        "fn noisy() -> u32 { let _ = os.read(); return 2; }",
+        "trait Invoke<T> { fn call_it(&self, f: fn() -> T) -> T; }",
+        "struct CallIt {}",
+        "impl Invoke<u32> for CallIt {",
+        "    fn call_it(&self, f: fn() -> u32) -> u32 { return f(); }",
+        "}",
+        "fn run_generic<I: Invoke<u32>>(x: &I, f: fn() -> u32) -> u32 { return x.call_it(f); }",
+        "fn dead_arm_ok() -> u32 without(block) {",
+        "    if false { return noisy(); }",
+        "    return 0;",
+        "}",
+        "fn ok_with_cast_and_spec() -> u32 without(block) {",
+        "    let x: u32 = 7;",
+        "    let p: *const u32 = &x as *const u32;",
+        "    let _ = p;",
+        "    let c = CallIt.{};",
+        "    let f: fn() -> u32 = quiet;",
+        "    return f() + run_generic::<CallIt>(&c, quiet);",
+        "}",
+        "fn bad_spec() -> u32 without(block) {",
+        "    let c = CallIt.{};",
+        "    return run_generic::<CallIt>(&c, noisy);",
+        "}",
+    ];
+    let r = run_fx(test_cg_scc.join_lines(&lines).as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds on spec/const/cast cases");
+    debug.assert(count_code(&r.d, 1401) == 1, "only bad_spec emits E1401; dead_arm_ok and ok_with_cast_and_spec are clean");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`main.bad_spec` denies `block`"), "bad_spec reports block");
+    debug.assert(!test_kit.has(r.rendered.as_slice(), "ok_with_cast_and_spec"), "harmless shared ptr cast does not poison fn()");
+    debug.assert(!test_kit.has(r.rendered.as_slice(), "dead_arm_ok"), "non-generic constant if(false) arm is elided");
+}
+
+test fn whole_program_const_generic_impl_and_dispatch() {
+    let lines = [
+        "import runtime.atomic;",
+        "import runtime.os;",
+        "struct LockBox<T, const R: u32> { val: T }",
+        "impl<T, const R: u32> LockBox<T, R> {",
+        "    fn take(&self) -> u32 { atomic.lock(); return 1; }",
+        "}",
+        "fn lock_fail(m: &LockBox<u32, 1>) -> u32 without(lock) { return m.take(); }",
+        "fn arm_clean() -> u32 { return 1; }",
+        "fn arm_io() -> u32 { let _ = os.read(); return 2; }",
+        "dispatch fn pick() -> u32 { avx2 => arm_io, _ => arm_clean, }",
+        "fn call_dispatch() -> u32 without(block) { return pick(); }",
+    ];
+    let r = run_fx(test_cg_scc.join_lines(&lines).as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds on const-generic impl & dispatch");
+    debug.assert(count_code(&r.d, 1401) == 2, "lock_fail and call_dispatch each emit E1401");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`main.lock_fail` denies `lock`"), "Mutex/LockBox const-generic impl resolved");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`main.call_dispatch` denies `block`"), "dispatch fn arm effect propagated");
+}

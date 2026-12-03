@@ -126,6 +126,17 @@ impl Keys {
         return NONE;
     }
 
+    // All nodes made for decl c with arguments w (3 words each).
+    pub fn find_all(&self, decl: &[u32], c: u32, w: &[u32], out: &mut vec.Vec<u32>) {
+        debug.assert(decl.len() == self.n.len(), "Keys.find_all: the decl column has one entry per node");
+        out.clear();
+        let mut v = self.map.get(key_hash(c, w));
+        while v != NONE {
+            if decl[v as usize] == c && self.args_of(v).eq(w) { out.push(v); }
+            v = self.next.as_slice()[v as usize];
+        }
+    }
+
     // The instances of decl c made so far.
     pub fn count_of(&self, c: u32) -> u32 {
         return self.count.as_slice()[c as usize];
@@ -669,7 +680,7 @@ pub fn row_at(x: &In, tok: u32, k: u8) -> u32 {
 // param the row does not bind from the receiver type (an impl's params all occur in its self
 // type). False when one is not known.
 pub fn callee_args(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, recv: bool) -> bool {
-    return callee_args_at(x, tab, st, r, c, recv, false);
+    return callee_args_at(x, tab, st, r, c, recv, true);
 }
 
 // `callee_args` for a reader that makes types: the types the row's bindings and its receiver
@@ -914,6 +925,39 @@ pub fn trait_method(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, tr
     if tr == NONE || par > 0 || self_t == NONE || self_t == UNK || self_t == ERR { return (TM_OPEN, NONE); }
     let none = vec.Vec::<u32>.new();
     return method_of(x, tab, st, r, c, tr, par, own, own, self_t, none.as_slice());
+}
+
+// Like `trait_method`, also resolving impls of traits with parent generic parameters (`par > 0`).
+pub fn trait_method_with_args(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, tr: u32, par: u32, own: u32, self_t: u32) -> (u8, u32) {
+    if tr == NONE || self_t == NONE || self_t == UNK || self_t == ERR { return (TM_OPEN, NONE); }
+    let mut targs = vec.Vec::<u32>.new();
+    for i in 0..par as usize {
+        let (bk, a, b) = x.fx.binding(r, i);
+        let s = if bk == types.GA_TYPE then x.sub(tab, st, a) else a;
+        let mut ws = [bk, s, b];
+        if (bk == types.GA_TYPE && (s == NONE || s == UNK || s == ERR)) || bk == types.GA_ERROR || !x.sub_const(st, &mut ws, 0) { return (TM_OPEN, NONE); }
+        targs.extend_from_slice(&ws);
+    }
+    return method_of(x, tab, st, r, c, tr, par, own, own, self_t, targs.as_slice());
+}
+
+// Resolves `Display.fmt<writer_ty>` for `self_t` without creating new types in `tab`.
+pub fn trait_method_display(x: &In, tab: &types.Table, st: &mut St, c: u32, tr: u32, self_t: u32, writer_ty: u32) -> (u8, u32) {
+    if tr == NONE || c == NONE || c as usize >= x.ds.decls() || self_t == NONE || self_t == UNK || self_t == ERR || writer_ty == NONE { return (TM_OPEN, NONE); }
+    let mut out = vec.Vec::<u32>.new();
+    let none = vec.Vec::<u32>.new();
+    let imp = impl_of(x, tab, &mut st.tb, tr, none.as_slice(), self_t, &mut out);
+    if imp == NONE && scalar_ty(tab, self_t) { return (TM_SCALAR, NONE); }
+    let m = if imp == NONE || imp == TWO then NONE else st.tb.imeth.get(search.pair(imp, x.ds.name.as_slice()[c as usize]));
+    if m == NONE { return (TM_OPEN, NONE); }
+    st.cargs.clear();
+    st.cargs.extend_from_slice(out.as_slice());
+    st.cargs.push(types.GA_TYPE);
+    st.cargs.push(writer_ty);
+    st.cargs.push(0);
+    let (mpar, mown) = x.gens(m);
+    if mown != 1 || 3 * (mpar + 1) as usize != st.cargs.len() { return (TM_OPEN, NONE); }
+    return (TM_FOUND, m);
 }
 
 // The method of the impl of trait tr with arguments targs for type self_t that a call of trait
