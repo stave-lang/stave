@@ -165,6 +165,7 @@ fn build_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragg
 
     let mut out = ragged.Ragged::<u32>.new();
     let mut row = vec.Vec::<u32>.new();
+    let mut fn_us = vec.Vec::<u32>.new();
     for f in 0..m.fns() {
         row.clear();
         if f < lo.jobs.m_job.len() {
@@ -172,13 +173,28 @@ fn build_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragg
             let fo = lo.jobs.m_fo.as_slice()[f];
             if lo.jobs.kind.as_slice()[j] != lw_job_st.J_GLUE {
                 let d = lo.jobs.decl.as_slice()[j];
-                let fn_u = cg_ext.find_fn_node(cg, d, lo.keys.args_of(j as% u32));
-                if fn_u != NONE {
-                    let fk = if fo == NONE then NONE else lo.jobs.fo_k.as_slice()[fo as usize];
+                let jargs = lo.keys.args_of(j as% u32);
+                cg.keys.find_all(cg.decl.as_slice(), d, jargs, &mut fn_us);
+                if jargs.len() == 0 && (d as usize) < cg.of_decl.len() {
+                    let plain = cg.of_decl.as_slice()[d as usize];
+                    if plain != NONE {
+                        let mut has = false;
+                        for ui in 0..fn_us.len() {
+                            if fn_us.as_slice()[ui] == plain {
+                                has = true;
+                                break;
+                            }
+                        }
+                        if !has { fn_us.push(plain); }
+                    }
+                }
+                let fk = if fo == NONE then NONE else lo.jobs.fo_k.as_slice()[fo as usize];
+                let ftok = if fo == NONE then NONE else lo.jobs.fo_tok.as_slice()[fo as usize];
+                for ui in 0..fn_us.len() {
+                    let fn_u = fn_us.as_slice()[ui];
                     if fk == NONE || fk == model.UNCHECKED_ENTRY {
                         row.push(fn_u);
                     } else {
-                        let ftok = lo.jobs.fo_tok.as_slice()[fo as usize];
                         let mut cn = if ftok == NONE then NONE else cl_tok_map.get(search.pair(fn_u, ftok));
                         if cn == NONE {
                             let pos = search.lower_bound(cl_ord_keys.as_slice(), search.pair(fn_u, fk));

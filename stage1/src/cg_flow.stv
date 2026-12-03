@@ -2,6 +2,7 @@
 // generic/dispatch target lookup for `cg_ext`.
 import ast;
 import callgraph;
+import cg_whole;
 import consteval;
 import decls;
 import generated.node_kinds;
@@ -61,7 +62,7 @@ pub struct FlowState {
     pub ie_deny: vec.Vec<u8>,
     pub ie_live: vec.Vec<bool>,
     pub ie_tok: vec.Vec<u32>,
-    pub has_ptr_cast: bool,
+    pub poison_tys: vec.Vec<u32>,
 }
 
 impl FlowState {
@@ -94,7 +95,7 @@ impl FlowState {
             ie_deny: vec.Vec::<u8>.new(),
             ie_live: vec.Vec::<bool>.new(),
             ie_tok: vec.Vec::<u32>.new(),
-            has_ptr_cast: false,
+            poison_tys: vec.Vec::<u32>.new(),
         };
     }
 
@@ -189,6 +190,23 @@ pub fn lookup_fn_node(g: &callgraph.Graph, c: u32, cargs: &[u32]) -> u32 {
     return g.keys.find(g.decl.as_slice(), c, cargs);
 }
 
+// Finds target node `(c, cargs)` along `caller`'s outgoing edges first (preserving specialized
+// targets), falling back to `lookup_fn_node`.
+pub fn lookup_edge_or_fn_node(g: &callgraph.Graph, caller: u32, c: u32, cargs: &[u32]) -> u32 {
+    if c == NONE || (c as usize) >= g.of_decl.len() { return NONE; }
+    if caller != NONE && (caller as usize) < g.nodes() {
+        let lo = g.lo.as_slice()[caller as usize] as usize;
+        let hi = g.lo.as_slice()[caller as usize + 1] as usize;
+        for ei in lo..hi {
+            let to = g.to.as_slice()[ei];
+            if (to as usize) < g.nodes() && g.kind.as_slice()[to as usize] == callgraph.NK_FN && g.decl.as_slice()[to as usize] == c && g.args(to).eq(cargs) {
+                return to;
+            }
+        }
+    }
+    return lookup_fn_node(g, c, cargs);
+}
+
 pub fn push_unique_u32(v: &mut vec.Vec<u32>, d: u32) -> bool {
     for i in 0..v.len() {
         if v.as_slice()[i] == d { return false; }
@@ -269,34 +287,12 @@ pub fn match_table_for(g: &callgraph.Graph, ts: &TableSigs, tab: &types.Table, c
 
 pub fn dispatch_arm_nodes(g: &callgraph.Graph, ix: &inst.In, d: u32, out: &mut vec.Vec<u32>) {
     out.clear();
-    if d == NONE || (d as usize) >= ix.ds.decls() || (ix.ds.flags.as_slice()[d as usize] & decls.F_DISPATCH) == 0 { return; }
-    let it = ix.ds.item.as_slice()[d as usize];
-    let nd = ix.ds.node.as_slice()[d as usize];
-    if it == NONE || nd == NONE || !ix.tree.ok(it as usize) { return; }
-    let d_base = ix.tree.item_node.as_slice()[it as usize] as usize;
-    let d_g = d_base + nd as usize;
-    let gks = ix.tree.kids.row(d_g);
+    let mut decls_out = vec.Vec::<u32>.new();
+    cg_whole.dispatch_arm_decls(ix.ds, ix.tree, &ix.sg.cx.uses, d, &mut decls_out);
     let empty = vec.Vec::<u32>.new();
-    for j in 0..gks.len() {
-        let c = d_base + gks[j] as usize;
-        let ck = ix.tree.kind.as_slice()[c];
-        let mut nm_node = NONE as usize;
-        if ck == node_kinds.KIND_NAME {
-            nm_node = c;
-        } else if ck == node_kinds.KIND_DISP_ARM {
-            let cks = ix.tree.kids.row(c);
-            for q in 0..cks.len() {
-                let y = d_base + cks[q] as usize;
-                if ix.tree.kind.as_slice()[y] == node_kinds.KIND_NAME { nm_node = y; }
-            }
-        }
-        if nm_node == NONE as usize { continue; }
-        let u = ix.sg.cx.uses.last(it, (nm_node - d_base) as% u32);
-        if u != NONE && ix.sg.cx.uses.tag.as_slice()[u as usize] == resolve.TAG_DECL {
-            let td = ix.sg.cx.uses.target.as_slice()[u as usize];
-            let tn = lookup_fn_node(g, td, empty.as_slice());
-            if tn != NONE { let _ = push_unique_u32(out, tn); }
-        }
+    for i in 0..decls_out.len() {
+        let tn = lookup_fn_node(g, decls_out.as_slice()[i], empty.as_slice());
+        if tn != NONE { let _ = push_unique_u32(out, tn); }
     }
 }
 
@@ -312,8 +308,8 @@ pub fn resolve_fn_targets(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St, f
         let tr = ix.ds.parent.as_slice()[c as usize];
         let (par, own) = ix.gens(c);
         let self_t = ix.sub(&ix.sg.cx.tab, st, ix.fx.ty.as_slice()[fr]);
-        if tr == NONE || par > 0 || self_t == NONE || self_t == UNK || self_t == ERR { return; }
-        let (found, m) = inst.trait_method(ix, &ix.sg.cx.tab, st, fr, c, tr, par, own, self_t);
+        if tr == NONE || self_t == NONE || self_t == UNK || self_t == ERR { return; }
+        let (found, m) = if par > 0 then inst.trait_method_with_args(ix, &ix.sg.cx.tab, st, fr, c, tr, par, own, self_t) else inst.trait_method(ix, &ix.sg.cx.tab, st, fr, c, tr, par, own, self_t);
         if found == inst.TM_FOUND {
             let tn = lookup_fn_node(g, m, st.cargs.as_slice());
             if tn != NONE { out.push(tn); }
@@ -331,6 +327,10 @@ pub fn resolve_fn_targets(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St, f
 }
 
 pub fn resolve_direct_row(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St, r: usize) -> (u8, u32, u32) {
+    return resolve_direct_row_from(g, ix, st, NONE, r);
+}
+
+pub fn resolve_direct_row_from(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St, o: u32, r: usize) -> (u8, u32, u32) {
     let tab = &ix.sg.cx.tab;
     let rk = ix.fx.kind.as_slice()[r];
     let tok = ix.fx.tok.as_slice()[r];
@@ -354,9 +354,9 @@ pub fn resolve_direct_row(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St, r
         let tr = ix.ds.parent.as_slice()[c as usize];
         let (par, own) = ix.gens(c);
         let self_t = ix.sub(tab, st, ix.fx.ty.as_slice()[r]);
-        if tr == NONE || par > 0 || self_t == NONE || self_t == UNK || self_t == ERR { return (EK_CALL, NONE, NONE); }
-        let (found, m) = inst.trait_method(ix, tab, st, r, c, tr, par, own, self_t);
-        return if found != inst.TM_FOUND then (EK_CALL, NONE, NONE) else (EK_CALL, NONE, lookup_fn_node(g, m, st.cargs.as_slice()));
+        if tr == NONE || self_t == NONE || self_t == UNK || self_t == ERR { return (EK_CALL, NONE, NONE); }
+        let (found, m) = if par > 0 then inst.trait_method_with_args(ix, tab, st, r, c, tr, par, own, self_t) else inst.trait_method(ix, tab, st, r, c, tr, par, own, self_t);
+        return if found != inst.TM_FOUND then (EK_CALL, NONE, NONE) else (EK_CALL, NONE, lookup_edge_or_fn_node(g, o, m, st.cargs.as_slice()));
     }
     let (par, own) = ix.gens(c);
     if par + own > 0 {
@@ -364,7 +364,17 @@ pub fn resolve_direct_row(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St, r
     } else {
         st.cargs.clear();
     }
-    return (EK_CALL, NONE, lookup_fn_node(g, c, st.cargs.as_slice()));
+    return (EK_CALL, NONE, lookup_edge_or_fn_node(g, o, c, st.cargs.as_slice()));
+}
+
+pub fn resolve_display_row(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St, o: u32, r: usize, string_ty: u32) -> u32 {
+    let tab = &ix.sg.cx.tab;
+    let c = ix.fx.decl.as_slice()[r];
+    if c == NONE || (c as usize) >= ix.ds.decls() || string_ty == NONE { return NONE; }
+    let tr = ix.ds.parent.as_slice()[c as usize];
+    let self_t = ix.sub(tab, st, ix.fx.ty.as_slice()[r]);
+    let (found, m) = inst.trait_method_display(ix, tab, st, c, tr, self_t, string_ty);
+    return if found != inst.TM_FOUND then NONE else lookup_edge_or_fn_node(g, o, m, st.cargs.as_slice());
 }
 
 fn peel_wrappers(tree: &ast.Ast, base: usize, r0: usize) -> usize {
@@ -553,26 +563,8 @@ fn is_simple_let_pat(ix: &inst.In, pat: usize) -> bool {
 pub fn fn_param_rows(ix: &inst.In, g: &callgraph.Graph, fn_n: u32, out: &mut vec.Vec<u32>, has_self: &mut bool) {
     out.clear();
     *has_self = false;
-    let d = g.decl.as_slice()[fn_n as usize] as usize;
-    if d >= ix.ds.decls() { return; }
-    let it = ix.ds.item.as_slice()[d];
-    let nd = ix.ds.node.as_slice()[d];
-    if it == NONE || nd == NONE || !ix.tree.ok(it as usize) { return; }
-    let base = ix.tree.item_node.as_slice()[it as usize] as usize;
-    let top = base + nd as usize;
-    let ps = consteval.child(ix.tree, base, top, node_kinds.KIND_PARAMS);
-    if ps == NONE { return; }
-    let ks = ix.tree.kids.row(ps as usize);
-    for j in 0..ks.len() {
-        let pr = base + ks[j] as usize;
-        let pk = ix.tree.kind.as_slice()[pr];
-        if pk == node_kinds.KIND_SELF_PARAM {
-            *has_self = true;
-            out.push(pr as% u32);
-        } else if pk == node_kinds.KIND_PARAM {
-            out.push(pr as% u32);
-        }
-    }
+    let d = g.decl.as_slice()[fn_n as usize];
+    cg_whole.fn_param_binds(ix.ds, ix.tree, d, out, has_self);
 }
 
 pub fn scan_body_flow(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut inst.St, flow: &mut FlowState, c_map: &umap.Map, r_lo: &[u32], r_hi: &[u32], r_node: &[u32], r_up: &[u32], d_owner: &[u32], d_lo: &[u32], d_hi: &[u32], n: u32, d: usize, it: u32, base: usize, lo: usize, top: usize, pos: &mut [u8], ft_out: &mut vec.Vec<u32>, fr_out: &mut vec.Vec<u32>, fc_out: &mut vec.Vec<bool>) {
@@ -654,8 +646,10 @@ pub fn scan_body_flow(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st
             }
         } else if k == node_kinds.KIND_CAST && ix.pkg_kind(d as% u32) == inst.PK_USER {
             let ct = ix.sub(tab, st, tc.nty.as_slice()[r]);
-            if ct != NONE && ct != UNK && ct != ERR && (ct as usize) < tab.len() && tab.tag_of(ct) == types.TK_PTR {
-                flow.has_ptr_cast = true;
+            let ft = if ks.len() > 0 then ix.sub(tab, st, tc.nty.as_slice()[base + ks[0] as usize]) else NONE;
+            cg_whole.cast_poison_fn_types(tab, &tc.tq.pa, ft, ct, &mut nodes_buf);
+            for qi in 0..nodes_buf.len() {
+                let _ = push_unique_u32(&mut flow.poison_tys, nodes_buf.as_slice()[qi]);
             }
         } else if k == node_kinds.KIND_POSTFIX && ks.len() > 0 {
             let prim = base + ks[0] as usize;
@@ -721,7 +715,7 @@ pub fn scan_body_flow(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st
                         is_method_recv = dr != NONE;
                     }
                     if dr != NONE {
-                        let (ek, _, to) = resolve_direct_row(g, ix, st, dr as usize);
+                        let (ek, _, to) = resolve_direct_row_from(g, ix, st, lp_own, dr as usize);
                         st.enter(g.args(n));
                         if ek == EK_CALL && to != NONE && g.kind.as_slice()[to as usize] == callgraph.NK_FN {
                             fn_param_rows(ix, g, to, &mut c_params, &mut c_self);
@@ -858,8 +852,23 @@ pub fn finish_flow_sites(g: &callgraph.Graph, tab: &types.Table, ts: &TableSigs,
         let dead = flow.vs_dead.as_slice()[si];
         let vk = flow.vs_kind.as_slice()[si];
         let val = flow.vs_val.as_slice()[si] as usize;
+        let mut poisoned = false;
+        if flow.poison_tys.len() > 0 && is_fn_ty(tab, ft) {
+            let np = tab.a_of(ft) as usize;
+            let fxs = tab.x(ft);
+            if fxs.len() > np {
+                let want = &fxs[0..np + 1];
+                for pi in 0..flow.poison_tys.len() {
+                    let pt = flow.poison_tys.as_slice()[pi];
+                    if is_fn_ty(tab, pt) && (tab.a_of(pt) as usize) == np && tab.x(pt).len() > np && tab.x(pt)[0..np + 1].eq(want) {
+                        poisoned = true;
+                        break;
+                    }
+                }
+            }
+        }
         let mut matched = false;
-        if !flow.has_ptr_cast {
+        if !poisoned {
             if vk == VK_NODES {
                 nodes_tmp.clear();
                 nodes_tmp.extend_from_slice(flow.vs_nodes.row(val));
