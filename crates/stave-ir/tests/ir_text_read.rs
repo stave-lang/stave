@@ -2054,7 +2054,7 @@ b0(%0: t12):
         load(&module(level, raw_upgrade_extra, raw_upgrade_ok));
     }
     let raw_upgrade_bad_cases = [
-        raw_upgrade_ok.replace("main.raw_mut(t12)", "main.raw_mut(t4)"),
+        raw_upgrade_ok.replace("t12", "t4"),
         raw_upgrade_ok.replace("-> t13", "-> t15").replace("slice.make t13", "slice.make t15"),
         "fn @0 main.raw_escape(t12, t0) -> t1 {
 b0(%0: t12, %1: t0):
@@ -2078,8 +2078,9 @@ b0(%0: t12, %1: t0):
     }
 
     // String operands (`s0` = `&str`) rebuild `*const str` cleanly, while `*mut str` fails audit.
-    let str_extra = "type t12 str\ntype t13 ptr const t12\ntype t14 ptr mut t12\ntype t15 int u 8\ntype t16 ref t15\ntype t17 ptr mut t15\nstr s0 \"hi\"\n";
-    let str_ok = "fn @0 main.s() -> t13 {
+    let str_extra = "type t12 str\ntype t13 ptr const t12\ntype t14 ptr mut t12\ntype t15 int u 8\ntype t16 ref t15\ntype t17 ptr mut t15\n";
+    let str_ok = "str s0 \"hi\"
+fn @0 main.s() -> t13 {
 b0():
   %0 = slice.ptr t16 s0
   %1 = slice.len t0 s0
@@ -2087,7 +2088,8 @@ b0():
   ret %2
 }
 ";
-    let str_bad = "fn @0 main.s() -> t14 {
+    let str_bad = "str s0 \"hi\"
+fn @0 main.s() -> t14 {
 b0():
   %0 = slice.ptr t16 s0
   %1 = cast t17 %0
