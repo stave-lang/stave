@@ -1,0 +1,195 @@
+// Unit and Stage0-parity tests for `diag_borrow` and `diag_borrow_sub`: all E0501-E0505,
+// E0510, E0512, E0513 cases, `later_use` Dijkstra search, `pick_loan` ties, `Drop`+`Write`
+// suppression, `resolving` dedup, `place_text`/`local_name` formatting, and `unsolved` handling.
+import bkinds;
+import bkinds_ext;
+import captures;
+import diag;
+import diag_borrow;
+import diag_borrow_sub;
+import diag_out;
+import dump;
+import kinds;
+import mb;
+import mir;
+import mir_check;
+import mir_ext;
+import mir_loans;
+import sigs;
+import stmts;
+import test_kit;
+import text;
+import typeck;
+import prims.col;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\n";
+const CELL: &str = "pub struct UnsafeCell<T> {\n    pub v: T,\n}\n";
+const MEM_MOD: &str = "pub struct PrivBox<T> {\n    pub d: T,\n    hidden: u32,\n}\npub fn replace<T: view>(dst: &mut T, src: T) -> T { return src; }\n";
+const VEC_MOD: &str = "import std.core;\npub struct Vec<T: view> { ptr: *mut T, len: usize, cap: usize }\nimpl<T: view> Vec<T> {\n    pub fn new() -> Vec<T> { return Vec::<T>.{ ptr: 0usize as *mut T, len: 0, cap: 0 }; }\n    pub fn len(&self) -> usize { return self.len; }\n    pub fn push(&mut self, v: T) {}\n    pub fn get_ref(&self, i: usize) -> &T from self { return &(*self.ptr); }\n}\nimpl<T: view> Drop for Vec<T> {\n    fn drop(&mut self) {}\n}\n";
+const SOA_MOD: &str = "import std.core;\npub struct Soa<T> { len: usize, cap: usize }\nimpl<T> Soa<T> {\n    pub fn new() -> Soa<T> { return Soa::<T>.{ len: 0, cap: 0 }; }\n    pub fn push(&mut self, v: T) {}\n}\n";
+const THREAD_MOD: &str = "import std.core;\npub struct Thread<T> { h: usize }\npub struct Scope { s: usize }\nimpl Scope {\n    pub fn spawn<T>(&self, f: fn() -> T) -> Thread<T> { return Thread::<T>.{ h: 0 }; }\n}\n";
+
+fn run_json_mode(src: &str, with_extras: bool, check_clause: bool) -> vec.Vec<u8> {
+    let mut k = test_kit.kit();
+    let pm = k.package("main", false, true, false);
+    let ps = k.package("std", true, false, false);
+    k.dep(pm, "std", ps);
+    k.file(pm, "main", src);
+    k.file(ps, "core", CORE);
+    if with_extras {
+        k.file(ps, "cell", CELL);
+        k.file(ps, "mem", MEM_MOD);
+        k.file(ps, "vec", VEC_MOD);
+        k.file(ps, "soa", SOA_MOD);
+        k.file(ps, "thread", THREAD_MOD);
+    }
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let (mut m, dg) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    if check_clause {
+        for li in 0..m.l_end.len() {
+            if m.l_end.as_slice()[li] == stmts.B_STMT {
+                m.l_end.as_mut_slice()[li] = stmts.B_CHECK;
+            }
+        }
+    }
+    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
+    let bsrc = diag_borrow_sub.Src.{ m: &m, md: &dg, ek: &ek, ds: &o.ds, nm: &o.nm, tab: &sg.cx.tab, mem_k: tc.tq.mem_k.as_slice(), mem_d: tc.tq.mem_d.as_slice(), tree: &o.tree, t: &o.toks, mate: o.cut.mate.as_slice(), lx: &o.lx, set: &o.set };
+    let mut d = diag.Diags.new();
+    let nb = m.bodies();
+    let mut cks = vec.Vec::<mir_check.CheckOut>.with_capacity(nb);
+    for b in 0..nb {
+        debug.assert(m.state.as_slice()[b] == mir.S_OK, "expected all test bodies to build MIR cleanly");
+        let mut fl = mir_loans.solve_body(&m, &dg, &ek, b, mir_loans.MAX_ROUNDS);
+        cks.push(mir_check.check_body_at(&m, &dg, &ek, &mut fl, &o.toks, &o.tree, false, false));
+    }
+    let un = diag_borrow.borrow_diags(&mut d, &bsrc, &sg, cks.as_slice());
+    debug.assert(!un, "expected all test bodies to solve");
+    debug.assert(!d.bad.get(), "every borrow diagnostic must build from its template");
+    let mut ft = diag_out.FileTable.sources();
+    ft.rank = col.iota(o.set.files());
+    ft.nsrc = o.set.files();
+    for f in 0..ft.nsrc { ft.path.push(o.fl.module.get_ref(f).as_bytes()); }
+    let rows = d.order(ft.rank.as_slice());
+    return diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
+}
+
+fn run_json(src: &str, with_extras: bool) -> vec.Vec<u8> {
+    return run_json_mode(src, with_extras, false);
+}
+
+fn has_twice(hay: &[u8], needle: &str) -> bool {
+    let p = mem.str_bytes(needle);
+    if p.len() == 0 || p.len() > hay.len() { return false; }
+    for i in 0..hay.len() - p.len() + 1 {
+        if hay[i..i + p.len()].eq(p) {
+            return test_kit.has(&hay[i + p.len()..hay.len()], needle);
+        }
+    }
+    return false;
+}
+
+test fn e0501_cases_later_use_pick_loan_and_suppression() {
+    let src = "import std.soa;\nstruct P { pub x: u32 }\nimpl Copy for P {}\nstruct D { pub id: u32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nview struct G { pub r: &u32 }\nimpl Drop for G {\n    fn drop(&mut self) {}\n}\nfn mkd(n: u32) -> D { return D.{ id: n }; }\nfn mkg() -> G { let z: u32 = 0; return G.{ r: &z }; }\nfn ref_d(d: &D) -> &D from d { return d; }\nfn pass_mut(r: &mut u32) -> &mut u32 from r { return r; }\nfn grow(ps: &mut soa.Soa<P>) -> u32 { ps.push(P.{ x: 1 }); return 2; }\nfn straight_and_loop(c: bool) {\n    let mut x: u32 = 1;\n    let r = &x;\n    x = 2;\n    let _a = *r;\n    let mut y: u32 = 1;\n    let p = &y;\n    for i in 0u32..3 {\n        if c { y = i; }\n    }\n    let _b = *p;\n    let mut z: u32 = 1;\n    let mut q = &z;\n    for i in 0u32..3 {\n        let _k = *q;\n        z = i;\n    }\n}\nstruct Lend { v: u32, n: u32 }\nimpl Lend {\n    fn next(&mut self) -> Option<G> from self {\n        if self.n == 0 { return Option.None; }\n        self.n -= 1;\n        self.v += 1;\n        return Option.Some(G.{ r: &self.v });\n    }\n}\nfn temp_kinds(c: bool) -> u32 {\n    let r1 = &(mkd(1).id);\n    let r2 = if c then ref_d(&mkd(2)) else ref_d(&mkd(3));\n    let r3 = match c { true => ref_d(&mkd(4)), false => ref_d(&mkd(5)) };\n    let _x = *r1;\n    let _y = r2.id + r3.id;\n    let z0: u32 = 0;\n    let mut keep = G.{ r: &z0 };\n    for g in Lend.{ v: 0, n: 2 } { keep = g; }\n    let r4 = &((mkd(1)));\n    let r_m = &mut (mkd(8)).id;\n    let _q = *keep.r + r4.id + *r_m;\n    return 0;\n}\nfn temp_contract(v: &mut u32) -> u32 ensures(*old(pass_mut(&mut (*v + 1))) == 0) {\n    return 0;\n}\nfn exit_cases() {\n    let mut g = mkg();\n    { let k: u32 = 5; g.r = &k; return; }\n}\nfn exit_temp_local() {\n    match &mut mkg() {\n        v => {\n            let k: u32 = 5;\n            v.r = &k;\n            return;\n        }\n    }\n}\nfn exit_temp_holder() {\n    match &mut mkg() {\n        v => {\n            match mkd(1) {\n                D.{ id } => { v.r = &id; return; }\n            }\n        }\n    }\n}\nfn exit_local_binding() {\n    let mut g = mkg();\n    for i in 0u32..2 {\n        g.r = &i;\n        return;\n    }\n}\nfn place_case(ps: &mut soa.Soa<P>) {\n    ps.x[0] = grow(&mut *ps);\n    let rc = &ps.x[0];\n    ps.x[0] = 3;\n    let _k = *rc;\n}\nfn pick_and_suppress() {\n    let mut x: u32 = 1;\n    let r_shared = &x;\n    let r_mut = &mut x;\n    x = 2;\n    let _u = *r_shared + *r_mut;\n    let mut pa = mkg();\n    let z: u32 = 1;\n    let r_a = &pa.r;\n    pa = G.{ r: &z };\n    let _v = *r_a;\n}\nfn tie_same_off(c: bool) {\n    let mut a: u32 = 1;\n    let mut b: u32 = 2;\n    let f = if c then fn() -> u32 { a = 2; return b; } else fn() -> u32 { return a + b; };\n    a = 9;\n    let _k = f();\n}\nfn spin() -> never { loop {} }\nfn thread_case() {\n    let mut x: u32 = 1;\n    scope {\n        spawn { let _r = x + 1; }\n        x = 2;\n        spin();\n    }\n}\nfn resv_dedup(n: u32) -> u32 {\n    let mut p = P.{ x: n };\n    let mut r = &mut p;\n    let m = &mut r;\n    r.x = mkd(1).id;\n    let _v = m.x;\n    return r.x;\n}\nfn main() -> i32 { return 0; }\n";
+    let j = run_json(src, true);
+    debug.assert(test_kit.has(j.as_slice(), "borrow used later here"), "expected straight-line later use label");
+    debug.assert(test_kit.has(j.as_slice(), "borrow used here, in the next iteration"), "expected loop next-iteration label");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"temporary\""), "expected E0501 temporary");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"temporary-branch\""), "expected E0501 temporary-branch");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"temporary-arm\""), "expected E0501 temporary-arm");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"temporary-old\""), "expected E0501 temporary-old");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"temporary-loop\""), "expected E0501 temporary-loop");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"exit-local\""), "expected E0501 exit-local");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"exit-temp\""), "expected E0501 exit-temp");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"exit-temp-binding\""), "expected E0501 exit-temp-binding");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"exit-local-binding\""), "expected E0501 exit-local-binding");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"place\""), "expected E0501 place");
+    debug.assert(test_kit.has(j.as_slice(), "cannot borrow mutably `*ps`") && test_kit.has(j.as_slice(), "`*ps.x[_]`"), "expected E0501 place and SoA column place text");
+    debug.assert(!has_twice(j.as_slice(), "\"case\":\"place\""), "expected single E0501 place report");
+    debug.assert(!has_twice(j.as_slice(), "borrow of `r` created here"), "expected resolving loan to be suppressed when non-resolving access names it");
+    debug.assert(test_kit.has(j.as_slice(), "let mut t = mkd(8);") && test_kit.has(j.as_slice(), "&mut t.id"), "expected `let mut t` and `&mut t.id` temp borrow rewrite");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"thread\""), "expected E0501 thread");
+    debug.assert(!test_kit.has(j.as_slice(), "`a` is used after"), "unexpected E0502");
+    debug.assert(test_kit.has(j.as_slice(), "borrow of `pa.r` created here") && test_kit.has(j.as_slice(), "cannot assign to `pa`") && !test_kit.has(j.as_slice(), "cannot drop `pa"), "expected paired drop+write on `pa` to suppress duplicate drop");
+    debug.assert(test_kit.has(j.as_slice(), "`&` borrow of `x` created here"), "expected earlier loan chosen over later");
+    debug.assert(test_kit.has(j.as_slice(), "`&mut` borrow of `a` created here"), "expected mutable loan tie-break over shared");
+
+    let jc = run_json_mode("struct D { pub id: u32 }\nimpl Drop for D { fn drop(&mut self) {} }\nfn mkd() -> D { return D.{ id: 1 }; }\nfn main() -> i32 {\n    let r = &(mkd().id);\n    let _k = *r;\n    return 0;\n}\n", false, true);
+    debug.assert(test_kit.has(jc.as_slice(), "\"case\":\"temporary-clause\""), "expected E0501 temporary-clause");
+}
+
+test fn e0502_e0503_e0504_cases() {
+    let src = "import std.mem;\nimport std.vec;\nstruct D { pub id: u32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nstruct S { pub d: D, pub n: u32 }\nstruct DD { pub d: D, pub k: u32 }\nimpl Drop for DD {\n    fn drop(&mut self) {}\n}\nenum E { A(vec.Vec<u32>), B }\nstruct H { pub e: E, pub t: (D, u32) }\nview struct G { pub r: &mut u32, pub n: u32 }\nstatic ST: D = D.{ id: 1 };\nstatic SN: S = S.{ d: D.{ id: 1 }, n: 2 };\nfn mkd() -> D { return D.{ id: 1 }; }\nfn mks() -> S { return S.{ d: mkd(), n: 2 }; }\nfn mkdd() -> DD { return DD.{ d: mkd(), k: 3 }; }\nfn take(d: D) -> u32 { return d.id; }\nfn take2(a: S, b: u32) -> u32 { return b; }\nfn f_e0502(d: D, s: S) -> u32 {\n    let _a = take(d);\n    let _b = take(d);\n    return take2(s, s.n);\n}\nfn f_e0503(r: &S, rm: & &mut u32) -> u32 {\n    let x: u32 = 1;\n    x = 2;\n    let y = &mut (*r).n;\n    let _p = *rm as *mut u32;\n    mks().n = 3;\n    SN.n = 4;\n    return *y;\n}\nfn f_e0504(r: &mut D, s: S, p: (D, u32), v: vec.Vec<D>, pb: mem.PrivBox<D>, h: H) -> usize {\n    let _a = *r;\n    let f = fn() -> u32 { let _z = s; return 1; };\n    let _b = f();\n    let _pr = pb.d;\n    let _st = ST;\n    let dd = mkdd();\n    let _e = dd.d;\n    let _tp = p.0;\n    let mut s2 = mks();\n    let _part = s2.d;\n    let _ve = v[0];\n    match h.e {\n        E.A(av) => { return av.len(); }\n        E.B => { return 0; }\n    }\n}\nfn f_e0504_reborrow(g: G) -> u32 {\n    let r = g.r;\n    *r = 1;\n    return g.n;\n}\nfn main() -> i32 { return 0; }\n";
+    let j = run_json(src, true);
+    debug.assert(test_kit.has(j.as_slice(), "use of moved value `d`"), "expected E0502 base");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"operand\""), "expected E0502 operand");
+    debug.assert(test_kit.has(j.as_slice(), "`s.n` is used after an earlier operand"), "expected E0502 operand place text");
+    debug.assert(test_kit.has(j.as_slice(), "cannot assign to `x`: the binding is not `mut`"), "expected E0503 base");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"shared-ref\""), "expected E0503 shared-ref");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"shared-ref-cast\""), "expected E0503 shared-ref-cast");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"temporary\""), "expected E0503 temporary");
+    debug.assert(test_kit.has(j.as_slice(), "cannot assign to `mks().n`: it is a part of a temporary value"), "expected E0503 temp collapsed text");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"static\""), "expected E0503/E0504 static");
+    debug.assert(test_kit.has(j.as_slice(), "cannot assign to or mutably borrow `SN`"), "expected E0503 static local name");
+    debug.assert(test_kit.has(j.as_slice(), "cannot move `*r` out of a borrow or an index"), "expected E0504 base behind deref");
+    debug.assert(test_kit.has(j.as_slice(), "cannot move `v[_]` out of a borrow or an index"), "expected E0504 index text");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"capture\""), "expected E0504 capture");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"drop\""), "expected E0504 drop");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"part\""), "expected E0504 part");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"part-reborrow\""), "expected E0504 part-reborrow");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"part-replace\""), "expected E0504 part-replace");
+    debug.assert(test_kit.has(j.as_slice(), "`p.0`"), "expected tuple field `.0` text");
+}
+
+test fn e0505_e0510_e0512_e0513_and_long_temp_and_unsolved() {
+    let src = "import std.cell;\nstruct W { pub c: cell.UnsafeCell<u32>, pub k: u32 }\nstruct S { pub a: u32 }\nview struct V { pub r: &u32 }\nview struct Cur { pub buf: &mut [u32] }\nview struct FnBox { pub f: fn() -> u32 }\nfn bump(r: &mut u32) -> bool { *r += 1; return true; }\nfn move_it(s: S) -> bool { return s.a > 0; }\nfn guard_all<T>(w: W, uc: cell.UnsafeCell<u32>, s: S, opt: Option<u32>, gv: T) -> Option<u32> {\n    let mut x: u32 = 1;\n    match w { wb if wb.k > 0 => {} _ => {} }\n    match uc { u if u.v > 0 => {} _ => {} }\n    match 1u32 { _ if move_it(s) => {} _ => {} }\n    match 1u32 { _ if bump(&mut x) => {} _ => {} }\n    match 1u32 { _ if (fn() -> bool { x = 2; return true; })() => {} _ => {} }\n    match opt { _ if opt? > 0 => {} _ => {} }\n    let _ = gv;\n    return Option.None;\n}\nfn ret_base(a: &u32, b: &u32) -> &u32 from a { return b; }\nfn ret_copy(c: &Cur) -> &[u32] from copy c { return &*c.buf; }\nfn ret_none(a: &u32) -> &u32 { return a; }\nfn esc_local() -> &u32 { let x: u32 = 1; return &x; }\nfn esc_caps() -> fn() -> &u32 {\n    let mut y: u32 = 1;\n    let g = fn() -> &u32 { return &y; };\n    let _h = fn() -> &u32 { y += 1; return &y; };\n    return g;\n}\nfn esc_env() -> fn() -> u32 {\n    let y: u32 = 1;\n    let outer = fn() -> fn() -> u32 {\n        let g = fn() -> u32 { return y; };\n        return g;\n    };\n    return outer();\n}\nfn vw_param(cond: bool, v: &mut V, a: &u32, c: & &u32) { v.r = if cond then a else *c; }\nview struct VP { pub a: &mut &u32, pub b: & &u32 }\nfn vw_sev(w: VP) { *w.a = *w.b; }\nfn vw_cap(x: &u32) {\n    let mut v = V.{ r: x };\n    let f = fn() { let z: u32 = 3; v.r = &z; };\n    f();\n}\nfn long_temp_trunc() {\n    let mut r = &S.{ a: 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 };\n    let _x = *r;\n}\nfn main() -> i32 { return 0; }\n";
+    let j = run_json(src, true);
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"binding\""), "expected E0505 binding");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"binding-self\""), "expected E0505 binding-self");
+    debug.assert(test_kit.has(j.as_slice(), "`UnsafeCell` (interior mutability)"), "expected UnsafeCell reason");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"move\""), "expected E0505 move");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"mut-borrow\""), "expected E0505 mut-borrow");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"assign\""), "expected E0505 assign");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"try\""), "expected E0505 try");
+    debug.assert(test_kit.has(j.as_slice(), "returned value borrows from `b`"), "expected E0510 base");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"copy\""), "expected E0510 copy");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"no-from\""), "expected E0510 no-from");
+    debug.assert(test_kit.has(j.as_slice(), "returned value borrows local `x`"), "expected E0512 base");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"mut-capture\""), "expected E0512 mut-capture");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"env\""), "expected E0512 env");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"param\""), "expected E0513 param");
+    debug.assert(test_kit.has(j.as_slice(), "keeps a borrow of `a + copy c`"), "expected E0513 param clause");
+    debug.assert(test_kit.has(j.as_slice(), "\"case\":\"several\""), "expected E0513 several");
+    debug.assert(test_kit.has(j.as_slice(), "cannot write into `v.r`"), "expected E0513 base");
+    debug.assert(test_kit.has(j.as_slice(), "..."), "expected >60 byte temporary name truncation");
+
+    // Verify `borrow_diags` returns true when any `CheckOut.trace.unsolved` is set.
+    let mut k = test_kit.kit();
+    let pm = k.package("main", false, true, false);
+    k.file(pm, "main", "fn main() -> i32 { return 0; }\n");
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut m = mir.new(1);
+    let _ = m.begin(0, mir.NONE, mir.NONE, 1);
+    let dg = mir_ext.new();
+    let ek = bkinds_ext.ExtKinds.{
+        bk: bkinds.BKinds.{ env: col.filled(1, 0u32), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() },
+        b_ext: vec.Vec::<u16>.new(), wit_row: vec.Vec::<u32>.new(), wit_why: vec.Vec::<u8>.new(), wit_part: vec.Vec::<u32>.new(),
+        wit_off: col.filled(1, 0u32), wit_bytes: vec.Vec::<u8>.new(), lp_lo: col.filled(1, 0u32), lp_kind: vec.Vec::<u8>.new(), lp_data: vec.Vec::<u64>.new(), lp_ty: vec.Vec::<u32>.new(),
+    };
+    let ek64 = vec.Vec::<u64>.new();
+    let ek32 = vec.Vec::<u32>.new();
+    let bsrc = diag_borrow_sub.Src.{ m: &m, md: &dg, ek: &ek, ds: &o.ds, nm: &o.nm, tab: &sg.cx.tab, mem_k: ek64.as_slice(), mem_d: ek32.as_slice(), tree: &o.tree, t: &o.toks, mate: o.cut.mate.as_slice(), lx: &o.lx, set: &o.set };
+    let mut d = diag.Diags.new();
+    let cks = [mir_check.empty_check(false, true)];
+    debug.assert(diag_borrow.borrow_diags(&mut d, &bsrc, &sg, &cks), "expected unsolved trace to return true");
+}

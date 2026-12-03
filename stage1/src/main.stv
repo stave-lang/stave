@@ -3,22 +3,21 @@
 // it keeps on the GPU.
 //
 // Command line (a subset of stage0's): `stage1 build|check [PATH]
-// [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,lir,diags --dump-dir DIR] [--diagnostics human|json]
+// [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,lir,diags --dump-dir DIR] [--diagnostics human|json]
 // [--target T] [-o OUT]`, `stage1 fmt [PATH...] [--check]` (`fmt_cmd`), `stage1 ir check|fmt FILE`, and
 // `stage1 ir opt --dump=inline [--limit NAME=N]... FILE` (`ir_cmd`). PATH (default `.`) is a
 // `.stv` file or a package directory; the build
 // covers it, its path dependencies, and the shipped `std` and `runtime` from the library
 // directory (`$STAVE_STD_DIR`, else next to the binary as for stage0). It writes the requested dumps as `DIR/STAGE.txt` (contracts/stage-gates.md), byte for
 // byte stage0's for the stages stage1 has, and prints its diagnostics to stderr in stage0's text
-// (or JSON lines); with the `diags` dump it also writes `DIR/diags.undecided`, the fns whose
-// E0502 reports it does not decide (`diag_moved`). `-o` is accepted and unused: no code is
+// (or JSON lines). `-o` is accepted and unused: no code is
 // generated yet. A `sigs` or `kinds`
 // dump whose signatures need a const form stage1 does not evaluate yet is not written; one line
 // on stderr says so. The `lir` dump lowers the program (only it does; `lw`): not written when
 // the program has an error diagnostic, and while lowering is partial the fns it does not lower
 // are marked `?` in it (`dump_lir`). Exit codes: 0 done,
 // 1 an error diagnostic, 2 usage (or a valid program lowering refuses), 3 internal error (a
-// diagnostic the registry cannot build, a fault of lowering).
+// diagnostic the registry cannot build, a borrowck dataflow failure, a fault of lowering).
 import bkinds;
 import bkinds_ext;
 import callgraph;
@@ -26,9 +25,10 @@ import captures;
 import consteval;
 import decls;
 import diag;
+import diag_borrow;
+import diag_borrow_sub;
 import diag_lex;
 import diag_manifest;
-import diag_moved;
 import diag_names;
 import diag_kinds;
 import diag_sigs;
@@ -451,18 +451,16 @@ fn main() -> i32 {
             }
         }
     }
-    // The MIR, when the body checker ran (as stage0's borrow checker runs), and the reports of
-    // its init dataflow (E0502). The kinds of the bodies' types grow the type table, so it is
-    // built after every dump that numbers types.
+    // The MIR, borrow checking, and the lowered module's text (`lw`: when asked for and the
+    // program has no error diagnostic). The kinds of the bodies' types grow the type table, so
+    // it is built after every dump that numbers types.
     let mut mir_out: Option<vec.Vec<u8>> = Option.None;
     let mut flow_out: Option<vec.Vec<u8>> = Option.None;
     let mut borrow_out: Option<vec.Vec<u8>> = Option.None;
-    // The lowered module's text, when asked for and the program has no error diagnostic; else
-    // the state lowering ended in (`lw.S_*`) with its message.
     let mut lir_out: Option<vec.Vec<u8>> = Option.None;
     let mut lir_state = lw.S_OK;
     let mut lir_msg = vec.Vec::<u8>.new();
-    let mut undecided = vec.Vec::<(u32, u32, u32)>.new();
+    let mut borrow_unsolved = false;
     match &mut tc {
         Option.Some(c) => {
             let x86 = target.alias.as_bytes()[0] == 120;
@@ -473,26 +471,71 @@ fn main() -> i32 {
             let cg = callgraph.build(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
             recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);
             let (mut m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
-            let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
-            undecided = diag_moved.moved_diags(&mut d, &src);
             if cli.want_mir { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
-            if cli.want_flow || cli.want_borrow {
-                let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
-                let nbodies = m.bodies();
-                let mut ck = vec.Vec::<mir_check.CheckOut>.with_capacity(nbodies);
-                for b in 0..nbodies {
-                    if m.state.as_slice()[b] == mir.S_OK {
-                        let mut fl = mir_loans.solve_body(&m, &dg, &ek, b, mir_loans.MAX_ROUNDS);
-                        ck.push(mir_check.check_body_at(&m, &dg, &ek, &mut fl, &toks, &tree, cli.want_borrow, cli.want_flow));
-                    } else {
+            let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
+            let want_dumps = cli.want_flow || cli.want_borrow;
+            let nbodies = m.bodies();
+            let mut ck = if want_dumps then vec.Vec::<mir_check.CheckOut>.with_capacity(nbodies) else vec.Vec::<mir_check.CheckOut>.new();
+            let bsrc = diag_borrow_sub.Src.{ m: &m, md: &dg, ek: &ek, ds: &ds, nm: &nm, tab: &sg.cx.tab, mem_k: c.tq.mem_k.as_slice(), mem_d: c.tq.mem_d.as_slice(), tree: &tree, t: &toks, mate: cut.mate.as_slice(), lx: &lx, set: &set };
+            let mut b_i: usize = 0;
+            while b_i < nbodies {
+                let top = b_i;
+                let mut end = b_i + 1;
+                while end < nbodies && m.k.as_slice()[end] != mir.NONE {
+                    end = end + 1;
+                }
+                b_i = end;
+                if end == top + 1 {
+                    if m.state.as_slice()[top] == mir.S_OK {
+                        let mut fl_b = mir_loans.solve_body(&m, &dg, &ek, top, mir_loans.MAX_ROUNDS);
+                        let ck_b = mir_check.check_body_at(&m, &dg, &ek, &mut fl_b, &toks, &tree, cli.want_borrow, cli.want_flow);
+                        if fl_b.unsolved {
+                            borrow_unsolved = true;
+                        } else {
+                            diag_borrow.borrow_body(&mut d, &bsrc, &sg, top, &mut fl_b, &ck_b);
+                        }
+                        if want_dumps { ck.push(ck_b); }
+                    } else if want_dumps {
                         ck.push(mir_check.empty_check(false, false));
                     }
+                } else {
+                    let mut fn_fls = vec.Vec::<mir_loans.Flow>.with_capacity(end - top);
+                    let mut fn_cks = vec.Vec::<mir_check.CheckOut>.with_capacity(end - top);
+                    let mut fn_bad = false;
+                    for x in top..end {
+                        if m.state.as_slice()[x] == mir.S_OK {
+                            let mut fl_x = mir_loans.solve_body(&m, &dg, &ek, x, mir_loans.MAX_ROUNDS);
+                            let ck_x = mir_check.check_body_at(&m, &dg, &ek, &mut fl_x, &toks, &tree, cli.want_borrow, cli.want_flow);
+                            if fl_x.unsolved { fn_bad = true; }
+                            fn_fls.push(fl_x);
+                            fn_cks.push(ck_x);
+                        } else {
+                            fn_fls.push(mir_loans.solve_body(&m, &dg, &ek, x, 0));
+                            fn_cks.push(mir_check.empty_check(false, false));
+                        }
+                    }
+                    if fn_bad {
+                        borrow_unsolved = true;
+                    } else {
+                        for idx in 0..(end - top) {
+                            let x = top + idx;
+                            if m.state.as_slice()[x] == mir.S_OK {
+                                diag_borrow.borrow_body(&mut d, &bsrc, &sg, x, &mut fn_fls.as_mut_slice()[idx], &fn_cks.as_slice()[idx]);
+                            }
+                        }
+                    }
+                    if want_dumps {
+                        for idx in 0..(end - top) {
+                            ck.push(mem.replace(&mut fn_cks.as_mut_slice()[idx], mir_check.empty_check(false, false)));
+                        }
+                    }
                 }
-                if cli.want_flow { flow_out = Option.Some(dump_flow.flow_txt_diag(&m, &dg, ck.as_slice(), &ds, &toks)); }
-                if cli.want_borrow { borrow_out = Option.Some(dump_borrow.borrow_txt_diag(&m, &dg, ck.as_slice(), &ds, &tree, &toks)); }
             }
+            // Next: lock ranks check.
+            if cli.want_flow { flow_out = Option.Some(dump_flow.flow_txt_diag(&m, &dg, ck.as_slice(), &ds, &toks)); }
+            if cli.want_borrow { borrow_out = Option.Some(dump_borrow.borrow_txt_diag(&m, &dg, ck.as_slice(), &ds, &tree, &toks)); }
             let so_far = d.order(ft.rank.as_slice());
-            if cli.want_lir && !d.has_errors(so_far.as_slice()) {
+            if cli.want_lir && !borrow_unsolved && !d.has_errors(so_far.as_slice()) {
                 for b in 0..m.bodies() {
                     if dg.has_finding(b) {
                         let mut p = b;
@@ -572,10 +615,11 @@ fn main() -> i32 {
             let out = dump.diags(&d, rows.as_slice(), &ft, &set);
             let code = write_dump(cli.dump_dir.as_str(), "diags.txt", out.as_slice());
             if code != EXIT_OK { return code; }
-            let und = diag_out.undecided_txt(&ft, undecided.as_slice());
-            let code2 = write_dump(cli.dump_dir.as_str(), "diags.undecided", und.as_slice());
-            if code2 != EXIT_OK { return code2; }
         }
+    }
+    if borrow_unsolved {
+        io.eprint("stage1: internal compiler error: borrowck: the origin sets reach no fixpoint within the round bound\n");
+        return EXIT_BUG;
     }
     // a program lowering refuses, or a fault of lowering: every other dump is written, no
     // `lir.txt`

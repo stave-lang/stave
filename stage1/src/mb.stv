@@ -392,6 +392,7 @@ impl Builder {
     // Forgets the last k waiting operands.
     pub fn drop_pending(&mut self, k: usize) {
         let n = self.p_mode.len() - k;
+        self.diag.clear_pending(n);
         self.p_mode.truncate(n);
         self.p_local.truncate(n);
         self.p_plo.truncate(n);
@@ -523,6 +524,12 @@ impl Builder {
         self.stm.opd_lo.as_mut_slice()[s] = o;
         self.stm.opd_n.as_mut_slice()[s] = 1;
         let r = m.lo(self.body, mir.P_OPND) + o as usize;
+        let osa = m.o_sa.as_slice()[r];
+        let osb = m.o_sb.as_slice()[r];
+        if osa != NONE && osb != NONE {
+            self.stm.sa.as_mut_slice()[s] = osa;
+            self.stm.sb.as_mut_slice()[s] = osb;
+        }
         self.stm.off.as_mut_slice()[s] = m.o_off.as_slice()[r];
         self.stm.len.as_mut_slice()[s] = m.o_len.as_slice()[r];
     }
@@ -557,6 +564,7 @@ impl Builder {
     // A local that is no temporary: a param, a binding. Its id.
     pub fn named_local(&mut self, m: &mut mir.Mir, ty: u32, role: u8, node: u32, flags: u16) -> u32 {
         self.lent.push(false);
+        self.diag.push_local_span(NONE, NONE);
         return m.local(ty, role, node, flags);
     }
 
@@ -565,6 +573,7 @@ impl Builder {
     pub fn temp(&mut self, x: &In, m: &mut mir.Mir, ty: u32, at: u32, node: u32) -> u32 {
         let open = if self.os_node.len() == 0 then NONE else self.os_node.as_slice()[self.os_node.len() - 1];
         let l = m.local(ty, mir.R_TEMP, node, 0);
+        self.diag.push_local_span(NONE, NONE);
         let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
         m.l_stmt.as_mut_slice()[row] = open;
         if at != NONE {
@@ -587,6 +596,8 @@ impl Builder {
         let mutable = consteval.tk(x.t, x.tree.tok.as_slice()[bb]) == terminals.T_KW_MUT;
         let fl = (if mutable then mir.LF_MUT else 0u16) | (if matched then mir.LF_MATCHED else 0u16);
         let l = self.named_local(m, ty, mir.R_BIND, bb as% u32, fl);
+        let (sa, sb) = self.bind_tok(x, bb);
+        self.diag.set_local_span(self.body, l, sa, sb);
         self.by_node.as_mut_slice()[bb - self.lo] = l;
         self.sc_local.push(l);
         return l;
@@ -636,6 +647,7 @@ impl Builder {
         let off = self.p_off.as_slice()[i];
         let len = self.p_len.as_slice()[i];
         let t = self.temp(x, m, ty, node, node);
+        if sa != NONE { self.diag.set_local_span(self.body, t, sa, sb); }
         let s = self.assign(m, node, t, 0, 0, ty, true, mir.RV_USE, 1);
         self.stmt_span(s, sa, sb);
         if s != NONE {
@@ -654,7 +666,7 @@ impl Builder {
 
     // The last token of row n.
     pub fn last_tok(&self, x: &In, n: usize) -> u32 {
-        return x.tree.tok_end.as_slice()[n] - 1;
+        return stmts.end_tok(x.tree, x.t, x.mate, n as% u32);
     }
 
     // A fresh temporary of type ty at row n takes `rv(the last k waiting operands)`; its value
@@ -709,16 +721,7 @@ impl Builder {
 
     // Ends the innermost scope: its locals in reverse, each dropped and its storage ended.
     pub fn pop_scope(&mut self, x: &In, m: &mut mir.Mir) {
-        let s = self.sc_lo.len() - 1;
-        let lo = self.sc_lo.as_slice()[s] as usize;
-        let mut i = self.sc_local.len();
-        while i > lo {
-            i = i - 1;
-            let l = self.sc_local.as_slice()[i];
-            self.end_local(x, m, l, true, mir.DP_END, NONE);
-        }
-        self.sc_local.truncate(lo);
-        self.sc_lo.truncate(s);
+        self.pop_scope_span(x, m, NONE, NONE);
     }
 
     // The head of the drop of a value of type ty: (`H_*`, its decl or element count).
@@ -788,12 +791,7 @@ impl Builder {
     // The drop of local l at point (point, at) when its type has drop glue, and, `dead`, its
     // storage end.
     pub fn end_local(&mut self, x: &In, m: &mut mir.Mir, l: u32, dead: bool, point: u8, at: u32) {
-        if dead { self.chunk_write_back(m, l); }
-        let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
-        let ty = m.l_ty.as_slice()[row];
-        let node = m.l_node.as_slice()[row];
-        if ty != NONE && self.needs_drop(x, ty) { self.drop_at(x, m, l, 0, 0, ty, point, at, mir.DO_LOCAL, node, node); }
-        if dead { self.place_stmt(mir.K_DEAD, node, l, 0, 0, NONE); }
+        self.end_local_span(x, m, l, dead, point, at, NONE, NONE);
     }
 
     // Opens statement row s: the temporaries made from here on end with it. Its index among
@@ -808,7 +806,7 @@ impl Builder {
         return i;
     }
 
-    fn close_stmts(&mut self, i: usize) {
+    pub fn close_stmts(&mut self, i: usize) {
         self.os_node.truncate(i);
         self.os_drops.truncate(i);
         self.os_made.truncate(i);
@@ -823,7 +821,7 @@ impl Builder {
         if d0 > self.temps.len() { d0 = self.temps.len(); }
         if m0 > self.made.len() { m0 = self.made.len(); }
         self.close_stmts(i as usize);
-        self.end_temps(x, m, d0, self.temps.len(), m0, self.made.len(), true, mir.DP_END, NONE);
+        self.end_temps_span(x, m, d0, self.temps.len(), m0, self.made.len(), true, mir.DP_END, NONE, NONE, NONE);
         self.temps.truncate(d0);
         self.made.truncate(m0);
     }
@@ -837,84 +835,9 @@ impl Builder {
         if m0 < self.made.len() { self.made.truncate(m0); }
     }
 
-    // The temporaries `temps[d0..d1]` dropped at (point, at), the last first, and, `dead`, the
-    // storage ends of those of `made[m0..m1]` that were lent and are not among them.
-    fn end_temps(&mut self, x: &In, m: &mut mir.Mir, d0: usize, d1: usize, m0: usize, m1: usize, dead: bool, point: u8, at: u32) {
-        if d0 > d1 || m0 > m1 || d1 > self.temps.len() || m1 > self.made.len() {
-            self.unknown(mir.Q_SELF_CHECK);
-            return;
-        }
-        let mut i = d1;
-        while i > d0 {
-            i = i - 1;
-            let t = self.temps.as_slice()[i];
-            self.end_local(x, m, t, dead, point, at);
-        }
-        if !dead { return; }
-        let mut j = m1;
-        while j > m0 {
-            j = j - 1;
-            let t = self.made.as_slice()[j];
-            if !self.lent.as_slice()[t as usize] { continue; }
-            let mut dropped = false;
-            for q in d0..d1 {
-                if self.temps.as_slice()[q] == t { dropped = true; }
-            }
-            if dropped { continue; }
-            let node = m.l_node.as_slice()[m.lo(self.body, mir.P_LOCAL) + t as usize];
-            self.place_stmt(mir.K_DEAD, node, t, 0, 0, NONE);
-        }
-    }
-
-    // The drops on an exit path at (point, at), without forgetting what is left: the open
-    // statements from index `first` and the scopes from depth `scopes`, innermost first, each
-    // scope after the statements opened inside it; then the temporaries from (drops, made) no
-    // statement left holds. A jump (`frame` false) ends all of it; a frame exit ends what lies
-    // inside the statements it leaves.
+    // The drops on an exit path at (point, at).
     pub fn exit_path(&mut self, x: &In, m: &mut mir.Mir, scopes: usize, first: usize, drops: usize, made: usize, frame: bool, point: u8, at: u32) {
-        if point != mir.DP_END && at != NONE { self.diag.push_exit(at, at, NONE); }
-        let mut i = self.os_node.len();
-        let f = if first < i then first else i;
-        let mut s = self.sc_lo.len();
-        while s > scopes {
-            s = s - 1;
-            while i > f && self.os_depth.as_slice()[i - 1] as usize > s {
-                i = i - 1;
-                self.exit_stmt(x, m, i, point, at);
-            }
-            self.exit_scope(x, m, s, !frame || i > f, point, at);
-        }
-        while i > f {
-            i = i - 1;
-            self.exit_stmt(x, m, i, point, at);
-        }
-        let d1 = if f < self.os_node.len() then self.os_drops.as_slice()[f] as usize else self.temps.len();
-        let m1 = if f < self.os_node.len() then self.os_made.as_slice()[f] as usize else self.made.len();
-        self.end_temps(x, m, drops, d1, made, m1, !frame, point, at);
-    }
-
-    // Open statement i is left by an exit: its own temporaries end.
-    fn exit_stmt(&mut self, x: &In, m: &mut mir.Mir, i: usize, point: u8, at: u32) {
-        self.record_stmt_word(x, self.os_node.as_slice()[i]);
-        let d0 = self.os_drops.as_slice()[i] as usize;
-        let m0 = self.os_made.as_slice()[i] as usize;
-        let last = i + 1 == self.os_node.len();
-        let d1 = if last then self.temps.len() else self.os_drops.as_slice()[i + 1] as usize;
-        let m1 = if last then self.made.len() else self.os_made.as_slice()[i + 1] as usize;
-        self.end_temps(x, m, d0, d1, m0, m1, true, point, at);
-    }
-
-    // The locals of scope s are dropped by an exit, in reverse; `dead`: their storage ends.
-    fn exit_scope(&mut self, x: &In, m: &mut mir.Mir, s: usize, dead: bool, point: u8, at: u32) {
-        self.exit_joins(m, s);
-        let lo = self.sc_lo.as_slice()[s] as usize;
-        let hi = if s + 1 < self.sc_lo.len() then self.sc_lo.as_slice()[s + 1] as usize else self.sc_local.len();
-        let mut i = hi;
-        while i > lo {
-            i = i - 1;
-            let l = self.sc_local.as_slice()[i];
-            self.end_local(x, m, l, dead, point, at);
-        }
+        self.exit_path_span(x, m, scopes, first, drops, made, frame, point, at, NONE, NONE);
     }
 
     // ---------- the walk ----------

@@ -1,25 +1,26 @@
 #!/bin/sh
-# stage1 `tokens`, `items`, `ast`, `strings`, `names`, `sigs`, `kinds`, `types`, `mir`, `lir`, and
-# `diags` equivalence gate (contracts/stage-gates.md): builds stage0 (the debug build `test`
-# leaves, or STAVE_GATE_PROFILE=release), builds stage1 with it, then runs both once per root of
-# the corpus with `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags,lir`
+# stage1 `tokens`, `items`, `ast`, `strings`, `names`, `sigs`, `kinds`, `types`, `mir`, `flow`, `borrow`,
+# `lir`, and `diags` equivalence gate (contracts/stage-gates.md): builds stage0 (the debug build
+# `test` leaves, or STAVE_GATE_PROFILE=release), builds stage1 with it, then runs both once per
+# root of the corpus with
+# `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,lir`
 # (`lir` only in the runs for the default target) and
-# compares the `tokens.txt`, `items.txt`, `ast.txt`, `strings.txt`, `names.txt`, `sigs.txt`, and
-# `kinds.txt` of the two byte for byte, `types.txt` by key, `mir.txt` by section, and `lir.txt` by
-# fn (below), and
-# stage1's `diags.txt` with stage0's
+# `tokens.txt`, `items.txt`, `ast.txt`, `strings.txt`, `names.txt`, `sigs.txt`, and `kinds.txt`
+# of the two byte for byte, `types.txt` by key, `mir.txt`, `flow.txt`, and `borrow.txt`
+# (comparing non-`error`/non-`?` bodies), `lir.txt` by fn (below), and stage1's `diags.txt` with
+# stage0's
 # restricted to the codes of the stages stage1 has (S1_CODES: read, lex, item cut, parse, modules,
 # decls, resolve, manifests, signatures, impl checks, types that hold themselves by value (E0423),
+<<<<<<< HEAD
 # and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0214 E0413 E0707, its pattern checks E0300
 # E0301 E0302, its nesting limit E0005 `expr`, the init dataflow's E0502) and the shapes of other
+=======
+# and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0214 E0413, its pattern checks E0300
+# E0301 E0302, its nesting limit E0005 `expr`, borrow checking's E0501-E0505 E0510 E0512 E0513) and the shapes of other
+>>>>>>> 5dc84800 (Implement stage1 borrow diagnostics, flow/borrow dumps, and E0501-E0513 gate promotion)
 # codes it has (S1_SHAPES). Every dump covers the whole program, so each root also compares std,
 # runtime, and the arch package.
 #
-# E0502: stage1 writes beside `diags.txt` the spans of the fns whose E0502 reports it does not
-# decide (`diags.undecided`: a fn it does not build yet, one with reports whose error state its
-# checker does not know, or one with a report whose span or place text it does not give);
-# stage0's E0502 lines inside them are not compared, every other E0502 line of either compiler
-# is. A ratchet, moved only down: at most E0502_UNDECIDED_MAX such lines over the corpus.
 #
 # Stage0 raises some of those codes in other stages too (a trait expected: E0101; a field
 # given twice in a struct literal: E0105; a private field or column: E0106; a view argument for a
@@ -146,9 +147,11 @@ export STAVE_STD_DIR="$ROOT"
 # form is a later stage's.
 TYPES_EXACT_MIN=1075
 TYPES_UNKNOWN_PPM=4
-MIR_EXACT_MIN=0
-MIR_UNKNOWN_PPM=400
+MIR_EXACT_MIN=1145
+MIR_UNKNOWN_PPM=60
 MIR_RUNS_UNKNOWN_PPM=0
+FLOW_EXACT_MIN=1170
+BORROW_EXACT_MIN=1195
 LIR_UNMATCHED_PPM=12000
 LIR_EQUAL_MIN=80245
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
@@ -156,11 +159,10 @@ LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
-E0502_UNDECIDED_MAX=9
 REC_MATCH_MIN=36
 MEMBER_MATCH_MIN=83
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
-S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0214|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0502|E0514|E0515|E0520|E0521|E0607|E0707|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
+S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0214|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0607|E0707|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1404|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type; it reports neither there.
 # Shapes of codes outside S1_CODES that stage1 has (E0208's pattern that leaves fields out; its
@@ -331,6 +333,259 @@ mir_keyed() {
     }' || return 1
 }
 
+# flow_keyed DIR: compares DIR/0/flow.txt and DIR/1/flow.txt (byte-equal when every body is
+# built, else per-section excluding bodies where stage0 mir is `error` or stage1 mir is `?`);
+# writes DIR/flow.count (`SECS EXACT`) and, on a difference, DIR/flow.diff.
+flow_keyed() {
+  rm -f "$1/flow.diff" "$1/flow.count"
+  if cmp -s "$1/0/flow.txt" "$1/1/flow.txt"; then
+    awk -v cnt="$1/flow.count" '$1 == "flow" { s++ } END { print s + 0, 1 > cnt }' "$1/0/flow.txt"
+    return 0
+  fi
+  awk -v m0="$1/0/mir.txt" -v m1="$1/1/mir.txt" -v f1="$1/1/flow.txt" -v cnt="$1/flow.count" -v diff="$1/flow.diff" '
+    function fail(m) { if (bad == "") bad = m }
+    function top(k,    t) { t = k; sub(/\..*$/, "", t); return t }
+    function skip(k,    t) { t = top(k); return (k in err0) || (t in err0) || (k in unk1) || (t in unk1) }
+    function close_sec() {
+      if (mode == "cmp" && i != n1[key]) fail("flow section " key ": stage0 " i " lines, stage1 " n1[key])
+      mode = "skip"
+    }
+    BEGIN {
+      while ((getline l < m0) > 0) {
+        split(l, w, " ")
+        if (w[1] == "body" && w[5] == "error") err0[w[2]] = 1
+      }
+      close(m0)
+      while ((getline l < m1) > 0) {
+        split(l, w, " ")
+        if (w[1] == "body" && w[5] == "?") unk1[w[2]] = 1
+      }
+      close(m1)
+      cur = ""
+      while ((getline l < f1) > 0) {
+        split(l, w, " ")
+        if (w[1] == "flow") {
+          cur = w[2]
+          if (cur in h1) fail("stage1 has two flow sections " cur)
+          h1[cur] = l
+          st1[cur] = w[3]
+          n1[cur] = 0
+          keys[++nk] = cur
+        } else if (cur == "") {
+          fail("stage1 flow line before any header: " l)
+        } else {
+          n1[cur]++
+          ln1[cur, n1[cur]] = l
+        }
+      }
+      close(f1)
+      mode = "skip"
+    }
+    bad != "" { next }
+    $1 == "flow" {
+      close_sec()
+      key = $2
+      i = 0
+      if (key in seen0) { fail("stage0 has two flow sections " key); next }
+      seen0[key] = 1
+      sec++
+      if (skip(key)) next
+      if (!(key in h1)) { fail("only stage0 has flow " $0); next }
+      if ($3 == "internal") {
+        if (st1[key] != "internal") fail("flow stage0 " $0 ", stage1 " h1[key])
+      } else if (h1[key] != $0) {
+        fail("flow stage0 " $0 ", stage1 " h1[key])
+      }
+      mode = "cmp"
+      next
+    }
+    mode == "cmp" {
+      i++
+      if (i > n1[key]) { fail("flow section " key " line " i ": stage0 " $0 ", stage1 none"); next }
+      if (ln1[key, i] != $0) fail("flow section " key " line " i ": stage0 " $0 ", stage1 " ln1[key, i])
+    }
+    END {
+      if (bad == "") close_sec()
+      for (j = 1; j <= nk && bad == ""; j++) {
+        k = keys[j]
+        if (!(k in seen0) && !skip(k)) fail("only stage1 has flow " h1[k])
+      }
+      print sec + 0, 0 > cnt
+      if (bad != "") { print bad > diff; exit 1 }
+    }' "$1/0/flow.txt" || return 1
+}
+
+# borrow_keyed DIR: compares DIR/0/borrow.txt and DIR/1/borrow.txt (byte-equal when every body
+# is built, else excluding AST subtrees of bodies where stage0 mir is `error` or stage1 mir is
+# `?`); writes DIR/borrow.count (`LINES EXACT`) and, on a difference, DIR/borrow.diff.
+borrow_keyed() {
+  rm -f "$1/borrow.diff" "$1/borrow.count"
+  if cmp -s "$1/0/borrow.txt" "$1/1/borrow.txt"; then
+    echo "$(wc -l < "$1/0/borrow.txt") 1" > "$1/borrow.count"
+    return 0
+  fi
+  awk -v m0="$1/0/mir.txt" -v m1="$1/1/mir.txt" -v ast="$1/0/ast.txt" -v b1="$1/1/borrow.txt" -v cnt="$1/borrow.count" -v diff="$1/borrow.diff" '
+    function is_skipped(it, nd,    j) {
+      for (j = 1; j <= rcnt[it]; j++) {
+        if (nd >= rlo[it, j] && nd <= rhi[it, j]) return 1
+      }
+      return 0
+    }
+    BEGIN {
+      nskip = 0
+      while ((getline l < m0) > 0) {
+        split(l, w, " ")
+        if (w[1] == "body" && w[5] == "error") { skip[w[3], w[4]] = 1; nskip++ }
+      }
+      close(m0)
+      while ((getline l < m1) > 0) {
+        split(l, w, " ")
+        if (w[1] == "body" && w[5] == "?") { skip[w[3], w[4]] = 1; nskip++ }
+      }
+      close(m1)
+      if (nskip > 0) {
+        while ((getline l < ast) > 0) {
+          split(l, w, " ")
+          if ((w[1], w[2]) in skip) {
+            c = ++rcnt[w[1]]
+            rlo[w[1], c] = w[2] - w[5]
+            rhi[w[1], c] = w[2] + 0
+          }
+        }
+        close(ast)
+      }
+      n1 = 0
+      while ((getline l < b1) > 0) {
+        split(l, w, " ")
+        if (!is_skipped(w[1], w[2] + 0)) l1[++n1] = l
+      }
+      close(b1)
+    }
+    {
+      if (!is_skipped($1, $2 + 0)) l0[++n0] = $0
+    }
+    END {
+      if (nskip == 0) {
+        bad = "differs with no error/? bodies"
+      } else {
+        m = n0 < n1 ? n0 : n1
+        for (i = 1; i <= m; i++) {
+          if (l0[i] != l1[i]) { bad = "line " i ": stage0 " l0[i] ", stage1 " l1[i]; break }
+        }
+        if (bad == "" && n0 != n1) bad = "stage0 " n0 " lines, stage1 " n1 " lines"
+      }
+      print n0 + 0, 0 > cnt
+      if (bad != "") { print bad > diff; exit 1 }
+    }' "$1/0/borrow.txt" || return 1
+}
+
+# filter_err_diags DIR: drops borrow diagnostics (`E0501`-`E0513`) in DIR/0/diags.in and
+# DIR/1/diags.txt whose primary offset lies inside a body that stage0's mir marked `error`
+# (stage0 skipped borrowck on that body, and may have emitted `typeck`'s E0503 there).
+filter_err_diags() {
+  awk -v m0="$1/0/mir.txt" -v it0="$1/0/items.txt" -v ast0="$1/0/ast.txt" -v tok0="$1/0/tokens.txt" -v d0="$1/0/diags.txt" -v in0="$1/0/diags.in" -v d1="$1/1/diags.txt" -v o0="$1/0/diags.in.f" -v o1="$1/1/diags.f" '
+    function get_file(l,    p, r, q) {
+      p = index(l, "\"primary\":{\"file\":\"")
+      if (p == 0) return ""
+      r = substr(l, p + 19)
+      q = index(r, "\",\"line\":")
+      return q > 0 ? substr(r, 1, q - 1) : ""
+    }
+    function get_off(l,    p) {
+      p = index(l, "\"offset\":")
+      return p > 0 ? substr(l, p + 9) + 0 : -1
+    }
+    BEGIN {
+      while ((getline l < m0) > 0) {
+        split(l, w, " ")
+        if (w[1] == "body" && w[2] !~ /\./) {
+          it = w[3]; nd = w[4]
+          nb[it]++; bn[it, nb[it]] = nd
+          is_err[it, nd] = (w[5] == "error")
+          if (w[5] == "error") err_it[it] = 1
+        }
+      }
+      close(m0)
+      while ((getline l < it0) > 0) {
+        split(l, w, " ")
+        if (w[1] in err_it) {
+          it_file[w[1]] = w[2]
+          it_lo[w[1]] = w[3] + 0
+          it_hi[w[1]] = w[4] + 0
+          need_f[w[2]] = 1
+        }
+      }
+      close(it0)
+      while ((getline l < ast0) > 0) {
+        split(l, w, " ")
+        if ((w[1], w[2]) in is_err) {
+          f = it_file[w[1]]
+          btok[w[1], w[2]] = w[4] + 0
+          need_tok[f, w[4] + 0] = 1
+        }
+      }
+      close(ast0)
+      while ((getline l < tok0) > 0) {
+        split(l, w, " ")
+        f = w[1]
+        if (f in need_f) {
+          idx = ftc[f] + 0
+          ftc[f] = idx + 1
+          if ((f, idx) in need_tok) toff[f, idx] = w[2] + 0
+        }
+      }
+      close(tok0)
+      while ((getline l < d0) > 0) {
+        if (index(l, "\"severity\":\"error\"") > 0) {
+          fn = get_file(l); off = get_off(l)
+          if (fn != "" && off >= 0) {
+            for (it in err_it) {
+              if (off >= it_lo[it] && off < it_hi[it]) fname[it_file[it]] = fn
+            }
+          }
+        }
+      }
+      close(d0)
+      nr = 0
+      for (it in err_it) {
+        f = it_file[it]; fn = fname[f]
+        if (fn == "") continue
+        for (j = 1; j <= nb[it]; j++) {
+          nd = bn[it, j]
+          if (!is_err[it, nd]) continue
+          lo = toff[f, btok[it, nd]]
+          hi = it_hi[it]
+          for (k = 1; k <= nb[it]; k++) {
+            nd2 = bn[it, k]
+            o2 = toff[f, btok[it, nd2]]
+            if (o2 > lo && o2 < hi) hi = o2
+          }
+          nr++
+          rfn[nr] = fn; rlo[nr] = lo; rhi[nr] = hi
+        }
+      }
+      for (pass = 1; pass <= 2; pass++) {
+        src = (pass == 1 ? in0 : d1)
+        dst = (pass == 1 ? o0 : o1)
+        printf "" > dst
+        while ((getline l < src) > 0) {
+          skip = 0
+          if (l ~ /^\{"kind":"diagnostic","code":"E05(0[12345]|1[023])"/) {
+            fn = get_file(l); off = get_off(l)
+            for (j = 1; j <= nr; j++) {
+              if (rfn[j] == fn && off >= rlo[j] && off < rhi[j]) { skip = 1; break }
+            }
+          }
+          if (!skip) print l > dst
+        }
+        close(src)
+        close(dst)
+      }
+    }' < /dev/null
+  mv "$1/0/diags.in.f" "$1/0/diags.in"
+  mv "$1/1/diags.f" "$1/1/diags.txt"
+}
+
 # lir_keyed DIR: compares DIR/0/lir.txt and DIR/1/lir.txt (above); writes DIR/lir.count (`FNS
 # MATCHED UNKNOWN EXACT REFUSED REFUSED_TOO`: stage0's fns, those stage1 has with an equal body,
 # stage1's `?` fns and jobs, the root is byte-equal, and two counts of `lir_refused`, 0 here),
@@ -401,31 +656,6 @@ lir_refused() {
   return 1
 }
 
-# undecided IN UND COUNT: the lines of IN but stage0's E0502 lines whose primary span starts
-# inside a span of stage1's UND (`START END "FILE"`); writes COUNT (`COMPARED EXCUSED`: the E0502
-# lines kept and dropped).
-undecided() {
-  awk -v und="$2" -v cnt="$3" '
-    BEGIN {
-      while ((getline l < und) > 0) {
-        split(l, w, " ")
-        n++
-        lo[n] = w[1] + 0
-        hi[n] = w[2] + 0
-        f[n] = substr(l, length(w[1]) + length(w[2]) + 3)
-      }
-    }
-    /^\{"kind":"diagnostic","code":"E0502",/ {
-      r = substr($0, index($0, "\"primary\":{\"file\":") + 18)
-      file = substr(r, 1, index(r, "\",\"line\":"))
-      off = substr(r, index(r, "\"offset\":") + 9) + 0
-      for (i = 1; i <= n; i++) if (f[i] == file && lo[i] <= off && off < hi[i]) { exc++; next }
-      kept++
-    }
-    { print }
-    END { print kept + 0, exc + 0 > cnt }' "$1"
-}
-
 # body_dumps K: DIR/K has the dumps of the walks over types (`kinds`, `types`, `mir`) exactly when
 # the root is not past the type budget (E0902 `types`: the run stops after the signatures), and
 # `sigs` when it is under the budget. Past it, `sigs` is written when the budget passed in the
@@ -450,19 +680,19 @@ if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   mkdir -p "$d"
   for k in 0 1; do
-    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/lir.txt" "$d/$k/diags.txt" "$d/$k/diags.undecided"
+    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/flow.txt" "$d/$k/borrow.txt" "$d/$k/lir.txt" "$d/$k/diags.txt"
   done
   if [ -n "${4:-}" ]; then set -- "$2" "$3" --target "$4"; else set -- "$2" "$3"; fi
   root="$2"
   shift 2
   s0=0
   s1=0
-  dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags
+  dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags
   # lowering is compared for the default target only
   lir=0
   if [ "$#" = 0 ]; then
     lir=1
-    dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,diags,lir
+    dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,lir
   fi
   echo "0 0 0 0 0 0" > "$d/lir.count"
   rm -f "$d/lir.open"
@@ -485,9 +715,9 @@ if [ "${1:-}" = "--one" ]; then
     echo "FAIL stage0 exit $s0: $root $* ($(head -c 200 "$d/stage0.err"))"
   elif [ "$s1" -gt 1 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
-  elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/diags.txt" ]; then
+  elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/flow.txt" ] || [ ! -f "$d/0/borrow.txt" ] || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
-  elif [ ! -f "$d/1/strings.txt" ] || [ ! -f "$d/1/names.txt" ] || [ ! -f "$d/1/diags.txt" ] || [ ! -f "$d/1/diags.undecided" ]; then
+  elif [ ! -f "$d/1/strings.txt" ] || [ ! -f "$d/1/names.txt" ] || [ ! -f "$d/1/flow.txt" ] || [ ! -f "$d/1/borrow.txt" ] || [ ! -f "$d/1/diags.txt" ]; then
     echo "FAIL no stage1 dump: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif ! cmp -s "$d/0/tokens.txt" "$d/1/tokens.txt"; then
     echo "DIFF tokens $root $* (first: $(cmp "$d/0/tokens.txt" "$d/1/tokens.txt" 2>&1 | head -1))"
@@ -515,6 +745,10 @@ if [ "${1:-}" = "--one" ]; then
     echo "FAIL no stage1 mir: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
   elif [ "$over" = 0 ] && ! mir_keyed "$d"; then
     echo "DIFF mir $root $* (first: $(head -c 300 "$d/mir.diff"))"
+  elif ! flow_keyed "$d"; then
+    echo "DIFF flow $root $* (first: $(head -c 300 "$d/flow.diff"))"
+  elif ! borrow_keyed "$d"; then
+    echo "DIFF borrow $root $* (first: $(head -c 300 "$d/borrow.diff"))"
   elif [ "$refused" = 1 ] && ! lir_refused "$d" "$s0" "$s1" "$listed"; then
     echo "DIFF lir $root $* (first: $(head -c 300 "$d/lir.diff"))"
   elif [ "$lir" = 1 ] && [ "$refused" = 0 ] && ! grep -q '"severity":"error"' "$d/0/diags.txt" && [ ! -s "$d/0/lir.txt" ]; then
@@ -542,8 +776,13 @@ if [ "${1:-}" = "--one" ]; then
       grep -nxFf "$d/1/diags.plain" "$d/0/diags.txt" || true
       grep -nxFf "$d/1/diags.lit" "$d/0/diags.txt" || true
       grep -nxFf "$d/1/diags.rec" "$d/0/diags.txt" || true
-    } | sort -t: -k1,1n | cut -d: -f2- > "$d/0/diags.all"
-    undecided "$d/0/diags.all" "$d/1/diags.undecided" "$d/e0502.count" > "$d/0/diags.in"
+    } | sort -t: -k1,1n | cut -d: -f2- > "$d/0/diags.in"
+    errs=$(grep -c '"severity":"error"' "$d/1/diags.txt" || true)
+    ours=$(wc -l < "$d/1/diags.txt")
+    all=$(wc -l < "$d/0/diags.txt")
+    if [ "$over" = 0 ] && grep -q ' error$' "$d/0/mir.txt" && { grep -qE '"code":"E05(0[12345]|1[023])"' "$d/0/diags.in" || grep -qE '"code":"E05(0[12345]|1[023])"' "$d/1/diags.txt"; }; then
+      filter_err_diags "$d"
+    fi
     priv='^{"kind":"diagnostic","code":"E0106"'
     grep -v "$priv" "$d/0/diags.in" > "$d/0/diags.rest" || true
     grep -v "$priv" "$d/1/diags.txt" > "$d/1/diags.rest" || true
@@ -555,12 +794,9 @@ if [ "${1:-}" = "--one" ]; then
     if [ -s "$d/1/diags.plain" ]; then mem_ours=$(grep -cxFf "$d/1/diags.plain" "$d/0/diags.txt" || true); fi
     { grep -E "$member" "$d/0/diags.txt" || true; } | grep -v '"message":"a pattern of `' > "$d/0/diags.member" || true
     mem_all=$(wc -l < "$d/0/diags.member")
-    errs=$(grep -c '"severity":"error"' "$d/1/diags.txt" || true)
     grep "$priv" "$d/0/diags.in" > "$d/0/diags.priv" || true
     grep "$priv" "$d/1/diags.txt" > "$d/1/diags.priv" || true
     extra=$(grep -cvxFf "$d/0/diags.priv" "$d/1/diags.priv" || true)
-    ours=$(wc -l < "$d/1/diags.txt")
-    all=$(wc -l < "$d/0/diags.txt")
     if [ "$rec_extra" -gt 0 ]; then
       echo "DIFF diags recursion of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.rec" | head -1 | head -c 300))"
     elif ! cmp -s "$d/0/diags.rest" "$d/1/diags.rest"; then
@@ -572,8 +808,8 @@ if [ "${1:-}" = "--one" ]; then
     elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
     else
-      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $(cat "$d/e0502.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count")"
-      [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/lir.txt" "$d/1/lir.txt"
+      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count")"
+      [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/flow.txt" "$d/1/flow.txt" "$d/0/borrow.txt" "$d/1/borrow.txt" "$d/0/lir.txt" "$d/1/lir.txt"
     fi
   fi
   exit 0
@@ -661,24 +897,26 @@ munk=$(awk '$1 == "SAME" { s += $14 } END { print s + 0 }' "$OUT/result.txt")
 mdrops=$(awk '$1 == "SAME" { s += $15 } END { print s + 0 }' "$OUT/result.txt")
 mrunk=$(awk '$1 == "SAME" { s += $16 } END { print s + 0 }' "$OUT/result.txt")
 mexact=$(awk '$1 == "SAME" { s += $17 } END { print s + 0 }' "$OUT/result.txt")
-ekept=$(awk '$1 == "SAME" { s += $18 } END { print s + 0 }' "$OUT/result.txt")
-eexc=$(awk '$1 == "SAME" { s += $19 } END { print s + 0 }' "$OUT/result.txt")
-rmatch=$(awk '$1 == "SAME" { s += $20 } END { print s + 0 }' "$OUT/result.txt")
-rall=$(awk '$1 == "SAME" { s += $21 } END { print s + 0 }' "$OUT/result.txt")
-gmatch=$(awk '$1 == "SAME" { s += $22 } END { print s + 0 }' "$OUT/result.txt")
-gall=$(awk '$1 == "SAME" { s += $23 } END { print s + 0 }' "$OUT/result.txt")
-lfns=$(awk '$1 == "SAME" { s += $24 } END { print s + 0 }' "$OUT/result.txt")
-lsame=$(awk '$1 == "SAME" { s += $25 } END { print s + 0 }' "$OUT/result.txt")
-lunk=$(awk '$1 == "SAME" { s += $26 } END { print s + 0 }' "$OUT/result.txt")
-lexact=$(awk '$1 == "SAME" { s += $27 } END { print s + 0 }' "$OUT/result.txt")
-lroots=$(awk '$1 == "SAME" && $24 > 0 { s++ } END { print s + 0 }' "$OUT/result.txt")
-lref=$(awk '$1 == "SAME" { s += $28 } END { print s + 0 }' "$OUT/result.txt")
-lreftoo=$(awk '$1 == "SAME" { s += $29 } END { print s + 0 }' "$OUT/result.txt")
+rmatch=$(awk '$1 == "SAME" { s += $18 } END { print s + 0 }' "$OUT/result.txt")
+rall=$(awk '$1 == "SAME" { s += $19 } END { print s + 0 }' "$OUT/result.txt")
+gmatch=$(awk '$1 == "SAME" { s += $20 } END { print s + 0 }' "$OUT/result.txt")
+gall=$(awk '$1 == "SAME" { s += $21 } END { print s + 0 }' "$OUT/result.txt")
+lfns=$(awk '$1 == "SAME" { s += $22 } END { print s + 0 }' "$OUT/result.txt")
+lsame=$(awk '$1 == "SAME" { s += $23 } END { print s + 0 }' "$OUT/result.txt")
+lunk=$(awk '$1 == "SAME" { s += $24 } END { print s + 0 }' "$OUT/result.txt")
+lexact=$(awk '$1 == "SAME" { s += $25 } END { print s + 0 }' "$OUT/result.txt")
+lroots=$(awk '$1 == "SAME" && $22 > 0 { s++ } END { print s + 0 }' "$OUT/result.txt")
+lref=$(awk '$1 == "SAME" { s += $26 } END { print s + 0 }' "$OUT/result.txt")
+lreftoo=$(awk '$1 == "SAME" { s += $27 } END { print s + 0 }' "$OUT/result.txt")
+fsecs=$(awk '$1 == "SAME" { s += $28 } END { print s + 0 }' "$OUT/result.txt")
+fexact=$(awk '$1 == "SAME" { s += $29 } END { print s + 0 }' "$OUT/result.txt")
+blines=$(awk '$1 == "SAME" { s += $30 } END { print s + 0 }' "$OUT/result.txt")
+bexact=$(awk '$1 == "SAME" { s += $31 } END { print s + 0 }' "$OUT/result.txt")
 # the `?` records of stage1's `lir` by reason and word, and by reason alone
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, recursion $rmatch of $rall lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines, E0502 $ekept lines compared and $eexc undecided), $((end - start)) s"
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
@@ -704,9 +942,10 @@ for r in $LIR_OPEN; do
     fail=1
   fi
 done
-if [ "$eexc" -gt "$E0502_UNDECIDED_MAX" ]; then echo "stage1-gate: E0502: $eexc lines undecided, more than $E0502_UNDECIDED_MAX"; fail=1; fi
 if [ "$rmatch" -lt "$REC_MATCH_MIN" ]; then echo "stage1-gate: recursion: $rmatch of stage0's lines, fewer than $REC_MATCH_MIN"; fail=1; fi
 if [ "$gmatch" -lt "$MEMBER_MATCH_MIN" ]; then echo "stage1-gate: member: $gmatch of stage0's lines, fewer than $MEMBER_MATCH_MIN"; fail=1; fi
+if [ "$fexact" -lt "$FLOW_EXACT_MIN" ]; then echo "stage1-gate: flow: $fexact roots exact, fewer than $FLOW_EXACT_MIN"; fail=1; fi
+if [ "$bexact" -lt "$BORROW_EXACT_MIN" ]; then echo "stage1-gate: borrow: $bexact roots exact, fewer than $BORROW_EXACT_MIN"; fail=1; fi
 if [ "$fail" = 1 ]; then
   echo "stage1-gate: FAILED" >&2
   exit 1

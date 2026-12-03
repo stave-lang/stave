@@ -358,14 +358,25 @@ pub fn is_temp_role(role: u8) -> bool {
     return role == mir.R_TEMP || role == mir.R_STATIC || role == mir.R_JOIN;
 }
 
-pub fn contains_u32(xs: &[u32], x: u32) -> bool {
+pub fn index_of(xs: &[u32], x: u32) -> u32 {
     for i in 0..xs.len() {
-        if xs[i] == x { return true; }
+        if xs[i] == x { return i as% u32; }
     }
-    return false;
+    return NONE;
 }
 
 pub fn loan_offsets(m: &mir.Mir, b: usize, t_start: &[u32], tree_tok: &[u32], tree_end: &[u32], has_pos: bool) -> vec.Vec<u32> {
+    let empty = vec.Vec::<u32>.new();
+    return loan_offsets_with(m, b, t_start, tree_tok, tree_end, has_pos, empty.as_slice(), 0, false);
+}
+
+pub fn loan_offsets_diag(m: &mir.Mir, md: &mir_ext.MirDiag, b: usize, t_start: &[u32], tree_tok: &[u32], tree_end: &[u32], has_pos: bool) -> vec.Vec<u32> {
+    let has_md = b < md.bodies();
+    let ln_lo = if has_md then md.lo(b, mir_ext.DP_LOAN_SPAN) else 0usize;
+    return loan_offsets_with(m, b, t_start, tree_tok, tree_end, has_pos, md.ln_sa.as_slice(), ln_lo, has_md);
+}
+
+fn loan_offsets_with(m: &mir.Mir, b: usize, t_start: &[u32], tree_tok: &[u32], tree_end: &[u32], has_pos: bool, ln_sa: &[u32], ln_lo: usize, has_md: bool) -> vec.Vec<u32> {
     let n0 = m.lo(b, mir.P_LOAN);
     let n1 = m.hi(b, mir.P_LOAN);
     let l0 = m.lo(b, mir.P_LOCAL);
@@ -379,6 +390,14 @@ pub fn loan_offsets(m: &mir.Mir, b: usize, t_start: &[u32], tree_tok: &[u32], tr
         }
     }
     for l in n0..n1 {
+        let li = l - n0;
+        if has_pos && has_md && ln_lo + li < ln_sa.len() {
+            let ltok = ln_sa[ln_lo + li];
+            if ltok != NONE && (ltok as usize) < t_start.len() {
+                out.push(t_start[ltok as usize]);
+                continue;
+            }
+        }
         let loc = m.n_local.as_slice()[l] as usize;
         if m.l_role.as_slice()[l0 + loc] == mir.R_ENV {
             out.push(end_off);

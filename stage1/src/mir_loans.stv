@@ -11,6 +11,7 @@ import mir_set;
 import ir.types;
 import prims.col;
 import std.idx;
+import std.mem;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -744,18 +745,40 @@ impl Flow {
         st.marked.truncate(km);
     }
 
-    fn save(&mut self, blk: usize, st: &FlowState) -> bool {
-        self.kept_o.clear();
-        self.kept_mv.clear();
+    fn collect_into(&self, blk: usize, st: &FlowState, out_o: &mut vec.Vec<u64>, out_mv: &mut vec.Vec<u32>) {
+        out_o.clear();
+        out_mv.clear();
         for i in 0..st.held.len() {
             let t = st.held.as_slice()[i];
             let id = st.o.as_slice()[t as usize];
-            if id != 0 && self.live_tracked(&self.live.ins, blk as% u32, t) { self.kept_o.push(((t as u64) << 32) | (id as u64)); }
+            if id != 0 && self.live_tracked(&self.live.ins, blk as% u32, t) { out_o.push(((t as u64) << 32) | (id as u64)); }
         }
         for i in 0..st.marked.len() {
             let l = st.marked.as_slice()[i];
-            if st.moved.as_slice()[l as usize] && self.live_moved(&self.mlive.ins, blk as% u32, l) { self.kept_mv.push(l); }
+            if st.moved.as_slice()[l as usize] && self.live_moved(&self.mlive.ins, blk as% u32, l) { out_mv.push(l); }
         }
+    }
+
+    pub fn keep(&self, blk: usize, st: &FlowState, out: &mut Saved) {
+        self.collect_into(blk, st, &mut out.o, &mut out.moved);
+    }
+
+    pub fn restore(&self, e: &Saved, st: &mut FlowState) {
+        st.clear();
+        for i in 0..e.o.len() { st.write((e.o.as_slice()[i] >> 32) as% u32, e.o.as_slice()[i] as% u32); }
+        for i in 0..e.moved.len() { st.set_moved(e.moved.as_slice()[i], true); }
+    }
+
+    pub fn carried_at(&self, blk: usize) -> bool {
+        return blk < self.carried.len() && self.carried.as_slice()[blk];
+    }
+
+    fn save(&mut self, blk: usize, st: &FlowState) -> bool {
+        let mut ko = mem.replace(&mut self.kept_o, vec.Vec::<u64>.new());
+        let mut kmv = mem.replace(&mut self.kept_mv, vec.Vec::<u32>.new());
+        self.collect_into(blk, st, &mut ko, &mut kmv);
+        self.kept_o = ko;
+        self.kept_mv = kmv;
         let e = &mut self.entry.as_mut_slice()[blk];
         if !self.entry_set.as_slice()[blk] {
             self.entry_set.as_mut_slice()[blk] = true;
@@ -798,10 +821,7 @@ impl Flow {
     }
     pub fn load(&self, blk: usize, st: &mut FlowState) -> bool {
         if !self.entry_set.as_slice()[blk] { return false; }
-        st.clear();
-        let e = &self.entry.as_slice()[blk];
-        for i in 0..e.o.len() { st.write((e.o.as_slice()[i] >> 32) as% u32, e.o.as_slice()[i] as% u32); }
-        for i in 0..e.moved.len() { st.set_moved(e.moved.as_slice()[i], true); }
+        self.restore(&self.entry.as_slice()[blk], st);
         return true;
     }
     pub fn enter(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, blk: usize, st: &mut FlowState) -> bool {
