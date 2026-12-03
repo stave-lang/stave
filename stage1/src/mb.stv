@@ -32,6 +32,7 @@ import mb_closure_st;
 import mb_for_st;
 import mb_place_st;
 import mir;
+import mir_ext;
 import sigs;
 import source;
 import stmts;
@@ -207,6 +208,7 @@ pub struct Builder {
     pub fs: mb_for_st.ForSt,
     // the scratch of `mb_closure`: reset by its `build_fn`, per fn and per body
     pub cl: mb_closure_st.ClosureSt,
+    pub diag: mir_ext.MirDiag,
 }
 
 pub fn builder() -> Builder {
@@ -268,6 +270,7 @@ pub fn builder() -> Builder {
         ps: mb_place_st.new(),
         fs: mb_for_st.new(),
         cl: mb_closure_st.new(),
+        diag: mir_ext.new(),
     };
 }
 
@@ -362,6 +365,7 @@ impl Builder {
         let i = self.p_mode.len() - 1;
         self.p_sa.as_mut_slice()[i] = a;
         self.p_sb.as_mut_slice()[i] = b;
+        self.update_pending_finding_span(a, b);
     }
 
     // Statement row s's span is tokens a..=b, not its node's (s NONE: no statement).
@@ -369,6 +373,7 @@ impl Builder {
         if s == NONE { return; }
         self.stm.sa.as_mut_slice()[s as usize] = a;
         self.stm.sb.as_mut_slice()[s as usize] = b;
+        self.update_stmt_finding_span(s, a, b);
     }
 
     // Forgets the last k waiting operands.
@@ -571,10 +576,7 @@ impl Builder {
 
     // The place as an operand at `node`: a move when it is consumed and its type is not Copy.
     pub fn op_of_place(&mut self, x: &In, m: &mir.Mir, local: u32, plo: u32, pn: u32, ty: u32, node: u32, consume: bool) {
-        let by_value = consume && !self.is_copy(x, ty);
-        // a part of a value never moves on its own: the finding and its copy are `mb_place`'s
-        if by_value && (pn != 0 || self.local_role(m, local) == mir.R_STATIC || self.local_role(m, local) == mir.R_CAPTURE) { self.unknown(mir.Q_FINDING); }
-        self.pending(if by_value then mir.O_MOVE else mir.O_COPY, local, plo, pn, ty, node);
+        self.op_of_place_diag(x, m, local, plo, pn, ty, node, consume);
     }
 
     // The value on top of the value stack, taken off it, as a waiting operand at row n: by
@@ -843,6 +845,7 @@ impl Builder {
     // statement left holds. A jump (`frame` false) ends all of it; a frame exit ends what lies
     // inside the statements it leaves.
     pub fn exit_path(&mut self, x: &In, m: &mut mir.Mir, scopes: usize, first: usize, drops: usize, made: usize, frame: bool, point: u8, at: u32) {
+        if point != mir.DP_END && at != NONE { self.diag.push_exit(at, at, NONE); }
         let mut i = self.os_node.len();
         let f = if first < i then first else i;
         let mut s = self.sc_lo.len();
@@ -865,6 +868,7 @@ impl Builder {
 
     // Open statement i is left by an exit: its own temporaries end.
     fn exit_stmt(&mut self, x: &In, m: &mut mir.Mir, i: usize, point: u8, at: u32) {
+        self.record_stmt_word(x, self.os_node.as_slice()[i]);
         let d0 = self.os_drops.as_slice()[i] as usize;
         let m0 = self.os_made.as_slice()[i] as usize;
         let last = i + 1 == self.os_node.len();
@@ -1019,6 +1023,7 @@ impl Builder {
         self.depth = 0;
         self.ps.reset();
         self.fs.reset();
+        self.diag.reset_scratch();
         self.cur = self.new_block();
     }
 
@@ -1080,6 +1085,12 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tok
 
 // `build` with the source bytes of the program (set).
 pub fn build_src(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool, set: &source.SourceSet) -> mir.Mir {
+    let (m, _) = build_diag(sg, ds, nm, t, cut, tree, tc, st, cp, bk, x86, set);
+    return m;
+}
+
+// `build_src` plus collected borrow-diagnostic columns (`MirDiag`).
+pub fn build_diag(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool, set: &source.SourceSet) -> (mir.Mir, mir_ext.MirDiag) {
     let mut bad = vec.Vec::<u32>.new();
     for r in 0..sg.rows.len() {
         let c = sg.rows.code.as_slice()[r];
@@ -1120,25 +1131,31 @@ pub fn build_src(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex
         let base = tree.item_node.as_slice()[it as usize] as usize;
         let g = base + ds.node.as_slice()[d] as usize;
         let _ = m.begin(d as% u32, NONE, NONE, g as% u32);
+        b.diag.begin(d as% u32, NONE);
         let fl = tc.fx.body.as_slice()[d];
         if fl & tc_facts.B_CHECKED == 0 {
             m.refuse(mir.S_UNKNOWN, mir.Q_NOT_CHECKED);
+            b.diag.refuse();
             continue;
         }
         if fl & tc_facts.B_ERROR != 0 {
             m.refuse(mir.S_ERROR, 0);
+            b.diag.refuse();
             continue;
         }
         if fl & tc_facts.B_UNKNOWN != 0 {
             m.refuse(mir.S_UNKNOWN, mir.Q_TYPE);
+            b.diag.refuse();
             continue;
         }
         if bk.env.as_slice()[d] == NONE {
             m.refuse(mir.S_UNKNOWN, mir.Q_KIND);
+            b.diag.refuse();
             continue;
         }
         b.reset(&x, &m, d as% u32, it, base, g);
         b.build_fn(&x, &mut m, g);
     }
-    return m;
+    let dg = mem.replace(&mut b.diag, mir_ext.new());
+    return (m, dg);
 }

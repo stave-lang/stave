@@ -94,6 +94,7 @@ impl mb.Builder {
             // change what it says of the fn
             if self.state == mir.S_UNSUPPORTED && self.cl.next_reached() != NONE { self.unknown(mir.Q_CLOSURE); }
             m.refuse(self.state, self.why);
+            self.diag.refuse();
             return;
         }
         let mut ok = self.finish_body(x, m);
@@ -104,6 +105,7 @@ impl mb.Builder {
             } else if self.state == mir.S_UNSUPPORTED {
                 self.cl.unsupported = true;
                 m.refuse(self.state, self.why);
+                self.diag.refuse();
             } else {
                 break;
             }
@@ -114,7 +116,9 @@ impl mb.Builder {
             self.why = mir.U_NESTED;
         }
         m.keep(top + 1);
+        self.diag.keep(top + 1);
         m.refuse(self.state, self.why);
+        self.diag.refuse();
     }
 
     // Lays the built body out and takes the init dataflow's answers for its drops and moved
@@ -145,11 +149,17 @@ impl mb.Builder {
         let node = x.cp.node.as_slice()[row] as usize;
         let depth = self.cl.depth.as_slice()[k as usize];
         let around = self.cl.around.as_slice()[k as usize];
+        let in_g = self.cl.in_guard.as_slice()[k as usize];
+        let gblo = self.cl.gb_lo.as_slice()[k as usize] as usize;
+        let gbhi = self.cl.gb_hi.as_slice()[k as usize] as usize;
         let self_row = self.self_row;
         let _ = m.begin(self.d, k, around, node as% u32);
+        self.diag.begin(self.d, k);
         self.reset(x, m, self.d, self.it, self.base, self.g);
         self.depth = depth;
         self.self_row = self_row;
+        self.diag.in_guard = in_g;
+        self.diag.guard_binds.extend_from_slice(&self.cl.gb_data.as_slice()[gblo..gbhi]);
         self.begin_body(x, m, row as% u32, (node - x.tree.size.as_slice()[node] as usize) as% u32, node as% u32);
         self.frame(F_NESTED, node);
         return true;
@@ -192,6 +202,7 @@ impl mb.Builder {
         let n = self.f_n.as_slice()[top] as usize;
         if self.f_ph.as_slice()[top] == 0 {
             self.f_ph.as_mut_slice()[top] = 1;
+            self.init_body_diag(x, n, true, x.cp.kind.as_slice()[self.cl.row as usize] == captures.CK_LITERAL);
             self.push_scope();
             let mut blk = NONE;
             if x.cp.kind.as_slice()[self.cl.row as usize] == captures.CK_LITERAL {
@@ -298,7 +309,11 @@ impl mb.Builder {
             return NONE;
         }
         let mutable = consteval.kind(x.tree, bg) == K_PATTERN && consteval.tk(x.t, x.tree.tok.as_slice()[bg]) == terminals.T_KW_MUT;
-        let fl = (if mutable then mir.LF_MUT else 0u16) | (if mode == captures.M_MUT then mir.LF_CAPTURE_MUT else 0u16);
+        let mut is_guard = false;
+        for gbi in 0..self.diag.guard_binds.len() {
+            if self.diag.guard_binds.as_slice()[gbi] == bg as% u32 { is_guard = true; }
+        }
+        let fl = (if mutable then mir.LF_MUT else 0u16) | (if mode == captures.M_MUT then mir.LF_CAPTURE_MUT else 0u16) | (if is_guard then mir.LF_GUARD else 0u16);
         let l = self.named_local(m, ty, mir.R_CAPTURE, bg as% u32, fl);
         self.by_node.as_mut_slice()[bg - self.lo] = l;
         if mode == captures.M_REF { self.cl.shared.push(l); }
@@ -315,6 +330,10 @@ impl mb.Builder {
         self.cl.reached.as_mut_slice()[k] = true;
         self.cl.depth.as_mut_slice()[k] = self.depth;
         self.cl.around.as_mut_slice()[k] = self.body as% u32;
+        self.cl.in_guard.as_mut_slice()[k] = self.diag.in_guard;
+        self.cl.gb_lo.as_mut_slice()[k] = self.cl.gb_data.len() as% u32;
+        self.cl.gb_data.extend_from_slice(self.diag.guard_binds.as_slice());
+        self.cl.gb_hi.as_mut_slice()[k] = self.cl.gb_data.len() as% u32;
     }
 
     // One capture loan per captured local of the closure body of row `row`, made at row n, in
@@ -331,6 +350,7 @@ impl mb.Builder {
                 return k;
             }
             self.value(mb.V_PLACE, l, 0, 0, self.local_ty(m, l));
+            let ge0 = self.diag.ge_sa.len();
             let before = m.n_local.len();
             let _ = self.borrow(x, m, n, cap.mode == captures.M_MUT, false);
             if m.n_local.len() > before {
@@ -339,6 +359,7 @@ impl mb.Builder {
             }
             if self.state == mir.S_UNKNOWN { return k; }
             if self.operand(x, m, n, true) { k = k + 1; }
+            self.diag.ge_truncate(ge0);
         }
         return k;
     }
@@ -350,13 +371,6 @@ impl mb.Builder {
         if row == NONE || !x.cp.known.as_slice()[row as usize] || consteval.child(x.tree, self.base, n, K_BLOCK) == NONE {
             self.unknown(mir.Q_CLOSURE);
             return;
-        }
-        // a closure written in a guard is held to what a guard may do: its body is not built
-        for i in 0..self.os_node.len() {
-            if x.st.bound.as_slice()[self.os_node.as_slice()[i] as usize] == stmts.B_GUARD {
-                self.unknown(mir.Q_CLOSURE);
-                return;
-            }
         }
         self.reach(row);
         let mut k = self.capture_ops(x, m, row, n);
@@ -467,6 +481,7 @@ impl mb.Builder {
             let j = self.temp(x, m, NONE, s as% u32, s as% u32);
             let jr = m.lo(self.body, mir.P_LOCAL) + j as usize;
             m.l_role.as_mut_slice()[jr] = mir.R_JOIN;
+            self.diag.push_join(j, x.tree.tok.as_slice()[s], self.last_tok(x, s), s as% u32);
             let _ = self.assign(m, NONE, j, 0, 0, NONE, true, mir.RV_AGG, 0);
             self.cl.joins.push(self.sc_lo.len() as% u32);
             self.cl.joins.push(j);

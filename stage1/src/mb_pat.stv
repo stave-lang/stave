@@ -27,11 +27,8 @@
 // Decided elsewhere and read here: a binding's mode and the first alternative's binding it
 // stands for (`tc_facts`), its type (`loc`), Copy and drop glue (`bkinds`), the fields of an ADT
 // instance (`layout.Parts`). A walk whose own mode or type disagrees with the stored one refuses
-// the body. Refused too (`Q_FINDING`): what stage0 reports as a finding: a part moved out of a
-// value with a `Drop` impl or from behind a reference, and in a guard a by-value use of a
-// non-Copy value, a `&mut` borrow that is no reborrow of a temporary, a `?`. A guarded arm that
-// binds a non-Copy value by value is refused (`Q_KIND`): it is a finding unless the type is
-// `Frozen`, which no row answers.
+// the body. Diagnostic findings (part moves out of `Drop` values or behind references, guard
+// non-`Frozen` bindings, guard mutations/moves/`?`) record into `self.diag` via `mb_diag`.
 import bkinds;
 import consteval;
 import decls;
@@ -46,7 +43,6 @@ import resolve;
 import tc_facts;
 import tc_rows;
 import ir.types;
-import prims.search;
 import std.vec;
 
 const NONE: u32 = mb.NONE;
@@ -428,10 +424,10 @@ impl mb.Builder {
             // once the pattern is bound
             if !self.is_copy(x, lt) {
                 if self.part_stays(x, m, src, flags) {
-                    self.unknown(mir.Q_FINDING);
-                    return false;
+                    let _ = self.check_move_out(x, m, src.local, src.plo, src.pn, src.ty, b as% u32, x.tree.tok.as_slice()[b], self.last_tok(x, b), true);
+                } else {
+                    took = true;
                 }
-                took = true;
             }
             self.pending(mir.O_COPY, src.local, src.plo, src.pn, src.ty, b as% u32);
         } else {
@@ -458,6 +454,7 @@ impl mb.Builder {
         if first == b || g == NONE {
             g = self.named_local(m, ty, mir.R_BIND, first as% u32, mir.LF_GUARD);
             self.by_node.as_mut_slice()[first - self.lo] = g;
+            self.diag.guard_binds.push(first as% u32);
         }
         let bm = x.fx.bm.as_slice()[b];
         if bm == tc_facts.BM_MOVE {
@@ -465,10 +462,8 @@ impl mb.Builder {
                 self.unknown(mir.Q_SELF_CHECK);
                 return;
             }
-            // by value, a non-Copy type: a finding unless the type is `Frozen`
             if first == b && !self.is_copy(x, ty) {
-                self.unknown(mir.Q_KIND);
-                return;
+                self.guard_bind_frozen(x, g, ty, b);
             }
             self.op_of_place(x, m, src.local, src.plo, src.pn, src.ty, b as% u32, false);
             let _ = self.assign(m, b as% u32, g, 0, 0, ty, true, mir.RV_USE, 1);
@@ -606,6 +601,7 @@ impl mb.Builder {
         if ph == PH_GUARD {
             let g = self.base + ak[1] as usize;
             let _ = self.read_here(x, m, g);
+            self.pop_guard_scrut();
             if !self.end_own_stmt(x, m, g) { return; }
             let hs = self.f_c.as_slice()[top];
             if hs == NONE {
@@ -614,7 +610,6 @@ impl mb.Builder {
             }
             self.op_of_place(x, m, self.stm.local.as_slice()[hs as usize], 0, 0, self.stm.ty.as_slice()[hs as usize], NONE, false);
             self.use_stmt(m, mir.K_READ, NONE);
-            self.guard_findings(x, m, hs as usize, g);
             // the guard's view of the names ends with it: the arm binds them again
             let first = ap - x.tree.size.as_slice()[ap] as usize;
             for r in first..ap + 1 {
@@ -701,6 +696,7 @@ impl mb.Builder {
         let h = self.temp(x, m, rt, scrut as% u32, NONE);
         let hs = self.borrow_into(m, NONE, h, rt, sp, false, scrut as% u32);
         self.f_c.as_mut_slice()[top] = hs;
+        self.push_guard_scrut(sp.local, sp.plo, sp.pn, sp.ty);
         self.bind_alts(x, m, self.base + ak[0] as usize, sp, PM_PEEK, scrut, 0);
         let _ = self.open_stmt(x, g);
         let w1 = self.f_ph.as_slice()[top];
@@ -813,32 +809,5 @@ impl mb.Builder {
             self.goto(meet);
         }
         self.switch_to(meet);
-    }
-
-    // What stage0 reports of the guard at row g, built from the statement after row hs of
-    // `stm` on: a by-value use of a non-Copy value that is no temporary `&mut` passed on, a
-    // `&mut` borrow that is no reborrow of a temporary, a `?`. Such a body is refused. (A guard
-    // holds no assignment: blocks are no values.)
-    fn guard_findings(&mut self, x: &mb.In, m: &mir.Mir, hs: usize, g: usize) {
-        let tab = &x.sg.cx.tab;
-        let o0 = m.lo(self.body, mir.P_OPND);
-        let after = o0 + self.stm.opd_lo.as_slice()[hs] as usize + 1;
-        for o in after..m.o_mode.len() {
-            if m.o_mode.as_slice()[o] != mir.O_MOVE { continue; }
-            let ty = m.o_ty.as_slice()[o];
-            if m.o_pn.as_slice()[o] != 0 || !self.is_temp(m, m.o_local.as_slice()[o]) || !mb_core.is_ty(ty) || tab.tag_of(ty) != types.TK_REF { self.unknown(mir.Q_FINDING); }
-        }
-        for s in hs + 1..self.stm.len() {
-            if self.stm.kind.as_slice()[s] != mir.K_ASSIGN || self.stm.rv.as_slice()[s] != mir.RV_REF_MUT { continue; }
-            let o = o0 + self.stm.opd_lo.as_slice()[s] as usize;
-            let k = if m.o_pn.as_slice()[o] == 1 then self.proj_kind(m, m.o_plo.as_slice()[o], 0) else mir.PJ_FIELD;
-            if !self.is_temp(m, m.o_local.as_slice()[o]) || (k != mir.PJ_DEREF && k != mir.PJ_DEREF_MUT && k != mir.PJ_DEREF_RAW) { self.unknown(mir.Q_FINDING); }
-        }
-        let hi = x.tree.tok_end.as_slice()[g];
-        let mut r = search.lower_bound(x.fx.tok.as_slice(), x.tree.tok.as_slice()[g]);
-        while r < x.fx.tok.len() && x.fx.tok.as_slice()[r] < hi {
-            if x.fx.kind.as_slice()[r] == tc_facts.T_TRY { self.unknown(mir.Q_FINDING); }
-            r = r + 1;
-        }
     }
 }
