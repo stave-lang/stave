@@ -1,0 +1,267 @@
+// Strongly connected component condensation and Kahn longest-path level ordering for
+// `callgraph.Graph`: sinks sit at level 0 and every cross-SCC edge points strictly downward
+// (`scc_level[caller] > scc_level[callee]`), so iterating `l = 0..level_count()` visits callees
+// before callers.
+import callgraph;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub struct SccDag {
+    // per graph node `0..g.nodes()`: canonical SCC id in `0..scc_count()`
+    pub scc_of: vec.Vec<u32>,
+    // CSR of nodes per SCC (`0..=scc_count()`), ascending node ids within each SCC
+    pub scc_start: vec.Vec<u32>,
+    pub scc_nodes: vec.Vec<u32>,
+    // per SCC `0..scc_count()`: longest-path level from sinks, cycle flag, drop-cycle flag
+    pub scc_level: vec.Vec<u32>,
+    pub is_cycle: vec.Vec<bool>,
+    pub scc_drop: vec.Vec<bool>,
+    // CSR of SCC ids per level: level `l` holds SCCs `level_start[l]..level_start[l + 1]`
+    pub level_start: vec.Vec<u32>,
+    // Condensed DAG out-edges (`a -> b` has `scc_level[a] > scc_level[b]`), sorted & deduplicated
+    pub dag_lo: vec.Vec<u32>,
+    pub dag_to: vec.Vec<u32>,
+}
+
+impl SccDag {
+    pub fn scc_count(&self) -> usize {
+        return self.scc_level.len();
+    }
+
+    pub fn scc(&self, s: u32) -> &[u32] from self {
+        let a = self.scc_start.as_slice()[s as usize] as usize;
+        let b = self.scc_start.as_slice()[s as usize + 1] as usize;
+        return &self.scc_nodes.as_slice()[a..b];
+    }
+
+    pub fn level_count(&self) -> usize {
+        if self.level_start.len() == 0 { return 0; }
+        return self.level_start.len() - 1;
+    }
+
+    pub fn level_range(&self, l: usize) -> (u32, u32) {
+        return (self.level_start.as_slice()[l], self.level_start.as_slice()[l + 1]);
+    }
+
+    pub fn succ(&self, s: u32) -> &[u32] from self {
+        let a = self.dag_lo.as_slice()[s as usize] as usize;
+        let b = self.dag_lo.as_slice()[s as usize + 1] as usize;
+        return &self.dag_to.as_slice()[a..b];
+    }
+}
+
+fn has_self_loop(g: &callgraph.Graph, u: u32) -> bool {
+    let a = g.lo.as_slice()[u as usize] as usize;
+    let b = g.lo.as_slice()[u as usize + 1] as usize;
+    return search.contains(&g.to.as_slice()[a..b], u);
+}
+
+fn pack_unique_csr(n: usize, pairs: &[u64]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let perm = sort.sort_perm(pairs);
+    let mut lo = col.filled(n + 1, 0u32);
+    let mut to = vec.Vec::<u32>.new();
+    let mut last: u64 = 0xffff_ffff_ffff_ffff;
+    for k in 0..perm.len() {
+        let p = pairs[perm.as_slice()[k] as usize];
+        if k > 0 && p == last { continue; }
+        last = p;
+        let a = (p >> 32) as usize;
+        let b = (p & 0xffff_ffff) as% u32;
+        let c = lo.as_slice()[a + 1] + 1;
+        lo.as_mut_slice()[a + 1] = c;
+        to.push(b);
+    }
+    let mut acc: u32 = 0;
+    for i in 0..n + 1 {
+        acc = acc + lo.as_slice()[i];
+        lo.as_mut_slice()[i] = acc;
+    }
+    return (lo, to);
+}
+
+pub fn condense(g: &callgraph.Graph) -> SccDag {
+    let n = g.nodes();
+    if n == 0 {
+        let mut z = vec.Vec::<u32>.new();
+        z.push(0);
+        let mut zb = vec.Vec::<u32>.new();
+        zb.push(0);
+        let mut zd = vec.Vec::<u32>.new();
+        zd.push(0);
+        return SccDag.{
+            scc_of: vec.Vec::<u32>.new(),
+            scc_start: z,
+            scc_nodes: vec.Vec::<u32>.new(),
+            scc_level: vec.Vec::<u32>.new(),
+            is_cycle: vec.Vec::<bool>.new(),
+            scc_drop: vec.Vec::<bool>.new(),
+            level_start: zb,
+            dag_lo: zd,
+            dag_to: vec.Vec::<u32>.new(),
+        };
+    }
+
+    let (raw_comp, count_u32) = callgraph.sccs(n, g.lo.as_slice(), g.to.as_slice());
+    let count = count_u32 as usize;
+
+    // Trim intra-SCC and self-loop edges (`a == b`) before Kahn peeling on the condensed DAG.
+    let mut raw_pairs = vec.Vec::<u64>.new();
+    for u in 0..n {
+        let a = raw_comp.as_slice()[u];
+        let e0 = g.lo.as_slice()[u] as usize;
+        let e1 = g.lo.as_slice()[u + 1] as usize;
+        for ei in e0..e1 {
+            let b = raw_comp.as_slice()[g.to.as_slice()[ei] as usize];
+            if a != b {
+                raw_pairs.push(search.pair(a, b));
+            }
+        }
+    }
+    let (raw_lo, raw_to) = pack_unique_csr(count, raw_pairs.as_slice());
+    let (pred_lo, pred_from) = callgraph.transpose(count, raw_lo.as_slice(), raw_to.as_slice());
+
+    let mut outdeg = col.filled(count, 0u32);
+    let mut queue = vec.Vec::<u32>.new();
+    for s in 0..count {
+        let deg = raw_lo.as_slice()[s + 1] - raw_lo.as_slice()[s];
+        outdeg.as_mut_slice()[s] = deg;
+        if deg == 0 {
+            queue.push(s as% u32);
+        }
+    }
+
+    let mut raw_level = col.filled(count, 0u32);
+    let mut head: usize = 0;
+    while head < queue.len() {
+        let s = queue.as_slice()[head] as usize;
+        head = head + 1;
+        let next_lv = raw_level.as_slice()[s] + 1;
+        let p0 = pred_lo.as_slice()[s] as usize;
+        let p1 = pred_lo.as_slice()[s + 1] as usize;
+        for pi in p0..p1 {
+            let p = pred_from.as_slice()[pi] as usize;
+            if next_lv > raw_level.as_slice()[p] {
+                raw_level.as_mut_slice()[p] = next_lv;
+            }
+            let rem = outdeg.as_slice()[p] - 1;
+            outdeg.as_mut_slice()[p] = rem;
+            if rem == 0 {
+                queue.push(p as% u32);
+            }
+        }
+    }
+
+    // Canonical SCC order: ascending `(level, min_node)`.
+    let mut min_node = col.filled(count, NONE);
+    for u in 0..n {
+        let s = raw_comp.as_slice()[u] as usize;
+        if min_node.as_slice()[s] == NONE {
+            min_node.as_mut_slice()[s] = u as% u32;
+        }
+    }
+    let mut order_keys = vec.Vec::<u64>.with_capacity(count);
+    for s in 0..count {
+        order_keys.push(search.pair(raw_level.as_slice()[s], min_node.as_slice()[s]));
+    }
+    let order = sort.sort_perm(order_keys.as_slice());
+    let mut renum = col.filled(count, 0u32);
+    let mut scc_level = vec.Vec::<u32>.with_capacity(count);
+    for ns in 0..count {
+        let old_s = order.as_slice()[ns] as usize;
+        renum.as_mut_slice()[old_s] = ns as% u32;
+        scc_level.push(raw_level.as_slice()[old_s]);
+    }
+
+    let mut scc_of = col.filled(n, 0u32);
+    let mut scc_start = col.filled(count + 1, 0u32);
+    for u in 0..n {
+        let ns = renum.as_slice()[raw_comp.as_slice()[u] as usize];
+        scc_of.as_mut_slice()[u] = ns;
+        let c = scc_start.as_slice()[ns as usize + 1] + 1;
+        scc_start.as_mut_slice()[ns as usize + 1] = c;
+    }
+    let mut acc: u32 = 0;
+    for s in 0..count + 1 {
+        acc = acc + scc_start.as_slice()[s];
+        scc_start.as_mut_slice()[s] = acc;
+    }
+    let mut fill = col.filled(count, 0u32);
+    let mut scc_nodes = col.filled(n, 0u32);
+    for u in 0..n {
+        let ns = scc_of.as_slice()[u] as usize;
+        let at = scc_start.as_slice()[ns] + fill.as_slice()[ns];
+        scc_nodes.as_mut_slice()[at as usize] = u as% u32;
+        let c = fill.as_slice()[ns] + 1;
+        fill.as_mut_slice()[ns] = c;
+    }
+
+    let max_lv = scc_level.as_slice()[count - 1] as usize;
+    let mut level_start = col.filled(max_lv + 2, 0u32);
+    for ns in 0..count {
+        let lv = scc_level.as_slice()[ns] as usize;
+        let c = level_start.as_slice()[lv + 1] + 1;
+        level_start.as_mut_slice()[lv + 1] = c;
+    }
+    let mut lacc: u32 = 0;
+    for lv in 0..max_lv + 2 {
+        lacc = lacc + level_start.as_slice()[lv];
+        level_start.as_mut_slice()[lv] = lacc;
+    }
+
+    let mut canon_pairs = vec.Vec::<u64>.new();
+    for old_a in 0..count {
+        let na = renum.as_slice()[old_a];
+        let e0 = raw_lo.as_slice()[old_a] as usize;
+        let e1 = raw_lo.as_slice()[old_a + 1] as usize;
+        for ei in e0..e1 {
+            let nb = renum.as_slice()[raw_to.as_slice()[ei] as usize];
+            canon_pairs.push(search.pair(na, nb));
+        }
+    }
+    let (dag_lo, dag_to) = pack_unique_csr(count, canon_pairs.as_slice());
+
+    // A drop cycle is a cycle containing at least one glue node whose every member is a glue node
+    // or a built-in package's fn/method instance (`g.lib`).
+    let mut is_cycle = vec.Vec::<bool>.with_capacity(count);
+    let mut scc_drop = vec.Vec::<bool>.with_capacity(count);
+    for ns in 0..count {
+        let a = scc_start.as_slice()[ns] as usize;
+        let b = scc_start.as_slice()[ns + 1] as usize;
+        let len = b - a;
+        let cyc = if len > 1 then true else has_self_loop(g, scc_nodes.as_slice()[a]);
+        is_cycle.push(cyc);
+        if !cyc {
+            scc_drop.push(false);
+            continue;
+        }
+        let mut has_glue = false;
+        let mut all_builtin_or_glue = true;
+        for k in a..b {
+            let v = scc_nodes.as_slice()[k] as usize;
+            let vk = g.kind.as_slice()[v];
+            if vk == callgraph.NK_GLUE {
+                has_glue = true;
+            } else if vk != callgraph.NK_FN || !g.lib.as_slice()[v] {
+                all_builtin_or_glue = false;
+            }
+        }
+        scc_drop.push(has_glue && all_builtin_or_glue);
+    }
+
+    return SccDag.{
+        scc_of: scc_of,
+        scc_start: scc_start,
+        scc_nodes: scc_nodes,
+        scc_level: scc_level,
+        is_cycle: is_cycle,
+        scc_drop: scc_drop,
+        level_start: level_start,
+        dag_lo: dag_lo,
+        dag_to: dag_to,
+    };
+}

@@ -1,0 +1,616 @@
+// Effect-oriented metadata on top of `callgraph.Graph`: edge kinds, indirect deny-mask
+// intersections, pure-direct-call flags, sorted `(caller, tok, callee)` call triples,
+// per-instance constant-`if` decisions, fn-value coercions, and live-arm static uses.
+import ast;
+import bkinds;
+import callgraph;
+import cg_flow;
+import decls;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import intern;
+import items;
+import lex;
+import modules;
+import sigs;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+pub const EK_CALL: u8 = cg_flow.EK_CALL;
+pub const EK_DISPATCH: u8 = cg_flow.EK_DISPATCH;
+pub const EK_INDIRECT: u8 = cg_flow.EK_INDIRECT;
+pub const EK_MEMBER: u8 = 3;
+pub const EK_SPAWN: u8 = 4;
+pub const EK_DROP: u8 = 5;
+
+pub struct CgExt {
+    pub e_kind: vec.Vec<u8>,
+    pub e_dispatch: vec.Vec<u32>,
+    pub e_deny: vec.Vec<u8>,
+    pub e_calls: vec.Vec<bool>,
+    pub calls: vec.Vec<(u32, u32, u32)>,
+    pub taken: ragged.Ragged<bool>,
+    pub made: vec.Vec<(u32, u32, u32)>,
+    pub used_statics: ragged.Ragged<u32>,
+    pub co_owner: vec.Vec<u32>,
+    pub co_target: vec.Vec<u32>,
+    pub co_deny: vec.Vec<u8>,
+    pub co_tok: vec.Vec<u32>,
+    pub co_tok_end: vec.Vec<u32>,
+    pub co_valued: vec.Vec<bool>,
+}
+
+pub struct RawEdges {
+    pub src: vec.Vec<u32>,
+    pub to: vec.Vec<u32>,
+    pub kind: vec.Vec<u8>,
+    pub disp: vec.Vec<u32>,
+    pub deny: vec.Vec<u8>,
+    pub live: vec.Vec<bool>,
+    pub tok: vec.Vec<u32>,
+}
+
+impl RawEdges {
+    pub fn new() -> RawEdges {
+        return RawEdges.{
+            src: vec.Vec::<u32>.new(),
+            to: vec.Vec::<u32>.new(),
+            kind: vec.Vec::<u8>.new(),
+            disp: vec.Vec::<u32>.new(),
+            deny: vec.Vec::<u8>.new(),
+            live: vec.Vec::<bool>.new(),
+            tok: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn push(&mut self, src: u32, to: u32, kind: u8, disp: u32, deny: u8, live: bool) {
+        let ord = self.tok.len() as% u32;
+        self.push_at(src, to, kind, disp, deny, live, ord);
+    }
+
+    pub fn push_at(&mut self, src: u32, to: u32, kind: u8, disp: u32, deny: u8, live: bool, tok: u32) {
+        self.src.push(src);
+        self.to.push(to);
+        self.kind.push(kind);
+        self.disp.push(disp);
+        self.deny.push(deny);
+        self.live.push(live);
+        self.tok.push(tok);
+    }
+}
+
+impl CgExt {
+    pub fn taken_of(&self, g: &callgraph.Graph, n: u32) -> &[bool] from self {
+        let f = fn_of(g, n);
+        return if f == NONE || (f as usize) >= self.taken.rows() then &self.taken.data()[0..0] else self.taken.row(f as usize);
+    }
+}
+
+pub fn fn_of(g: &callgraph.Graph, n: u32) -> u32 {
+    return cg_flow.fn_of_node(g, n);
+}
+
+pub fn fn_deny(tab: &types.Table, ty: u32) -> u8 {
+    return cg_flow.fn_ty_deny(tab, ty);
+}
+
+pub fn find_fn_node(g: &callgraph.Graph, c: u32, cargs: &[u32]) -> u32 {
+    return cg_flow.lookup_fn_node(g, c, cargs);
+}
+
+pub fn empty_for(g: &callgraph.Graph) -> CgExt {
+    let ne = g.to.len();
+    let nn = g.nodes();
+    let mut taken = ragged.Ragged::<bool>.new();
+    let mut used = ragged.Ragged::<u32>.new();
+    let eb = vec.Vec::<bool>.new();
+    let eu = vec.Vec::<u32>.new();
+    for _ in 0..nn {
+        taken.push_row(eb.as_slice());
+        used.push_row(eu.as_slice());
+    }
+    return CgExt.{
+        e_kind: col.filled(ne, EK_CALL),
+        e_dispatch: col.filled(ne, NONE),
+        e_deny: col.filled(ne, 0u8),
+        e_calls: col.filled(ne, false),
+        calls: vec.Vec::<(u32, u32, u32)>.new(),
+        taken: taken,
+        made: vec.Vec::<(u32, u32, u32)>.new(),
+        used_statics: used,
+        co_owner: vec.Vec::<u32>.new(),
+        co_target: vec.Vec::<u32>.new(),
+        co_deny: vec.Vec::<u8>.new(),
+        co_tok: vec.Vec::<u32>.new(),
+        co_tok_end: vec.Vec::<u32>.new(),
+        co_valued: vec.Vec::<bool>.new(),
+    };
+}
+
+fn push_coercion(ce: &mut CgExt, owner: u32, target: u32, deny: u8, tok: u32, tok_end: u32, valued: bool) {
+    if deny == 0 { return; }
+    for i in 0..ce.co_owner.len() {
+        if ce.co_owner.as_slice()[i] == owner && ce.co_target.as_slice()[i] == target && ce.co_tok.as_slice()[i] == tok && ce.co_tok_end.as_slice()[i] == tok_end && ce.co_valued.as_slice()[i] == valued {
+            let merged = ce.co_deny.as_slice()[i] | deny;
+            ce.co_deny.as_mut_slice()[i] = merged;
+            return;
+        }
+    }
+    ce.co_owner.push(owner);
+    ce.co_target.push(target);
+    ce.co_deny.push(deny);
+    ce.co_tok.push(tok);
+    ce.co_tok_end.push(tok_end);
+    ce.co_valued.push(valued);
+}
+
+struct Acc {
+    raw: RawEdges,
+    calls: vec.Vec<(u32, u32, u32)>,
+    made: vec.Vec<(u32, u32, u32)>,
+    taken: vec.Vec<bool>,
+    fn_stats: vec.Vec<u32>,
+    cl_nodes: vec.Vec<u32>,
+    cl_stats: ragged.Ragged<u32>,
+}
+
+fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut inst.St, flow: &mut cg_flow.FlowState, rlo: &[u32], rows: &[u32], n: u32, acc: &mut Acc, ce: &mut CgExt) {
+    let d = g.decl.as_slice()[n as usize] as usize;
+    if d >= ix.ds.decls() { return; }
+    let it = ix.ds.item.as_slice()[d];
+    let nd = ix.ds.node.as_slice()[d];
+    let bfl = ix.fx.body.as_slice()[d];
+    if it == NONE || nd == NONE || !ix.tree.ok(it as usize) || (bfl & tc_facts.B_CHECKED) == 0 || (bfl & tc_facts.B_ERROR) != 0 { return; }
+
+    let tree = ix.tree;
+    let tab = &ix.sg.cx.tab;
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let top = base + nd as usize;
+    let lo = top - tree.size.as_slice()[top] as usize;
+
+    let mut c_map = umap.Map.new();
+    for u in 0..g.nodes() {
+        if g.kind.as_slice()[u] == callgraph.NK_CLOSURE && g.up.as_slice()[u] == n {
+            let _ = c_map.insert(g.tok.as_slice()[u] as u64, u as% u32);
+        }
+    }
+    let mut keys = vec.Vec::<u64>.new();
+    let mut his = vec.Vec::<u32>.new();
+    for r in lo..top {
+        let k = tree.kind.as_slice()[r];
+        let a = tree.tok.as_slice()[r];
+        let is_cl = (k == node_kinds.KIND_PRIMARY && ix.tk(a) == terminals.T_KW_FN) || (k == node_kinds.KIND_STMT && ix.tk(a) == terminals.T_KW_SPAWN);
+        if is_cl && c_map.get(a as u64) != NONE {
+            keys.push(search.pair(a, 0xffff_ffff - tree.tok_end.as_slice()[r]));
+            his.push(tree.tok_end.as_slice()[r]);
+        }
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut r_lo = vec.Vec::<u32>.new();
+    let mut r_hi = vec.Vec::<u32>.new();
+    let mut r_node = vec.Vec::<u32>.new();
+    let mut r_up = vec.Vec::<u32>.new();
+    for j in 0..perm.len() {
+        let i = perm.as_slice()[j] as usize;
+        let a = (keys.as_slice()[i] >> 32) as% u32;
+        let mut up = if j == 0 then NONE else (j - 1) as% u32;
+        while up != NONE && r_hi.as_slice()[up as usize] <= a { up = r_up.as_slice()[up as usize]; }
+        r_lo.push(a);
+        r_hi.push(his.as_slice()[i]);
+        r_node.push(c_map.get(a as u64));
+        r_up.push(up);
+    }
+
+    st.enter(g.args(n));
+    let mut d_owner = vec.Vec::<u32>.new();
+    let mut d_lo = vec.Vec::<u32>.new();
+    let mut d_hi = vec.Vec::<u32>.new();
+    let mut const_unknown = false;
+    for r in lo..top {
+        let k = tree.kind.as_slice()[r];
+        let ks = tree.kids.row(r);
+        if (k != node_kinds.KIND_IF_STMT && k != node_kinds.KIND_IF_EXPR) || ks.len() < 2 { continue; }
+        let (form, neg, qr) = inst.cond_form(ix, base, base + ks[0] as usize);
+        if form == inst.CF_NONE { continue; }
+        let v = inst.cond_value(ix, tab, st, form, neg, qr);
+        if v == 2 {
+            const_unknown = true;
+            continue;
+        }
+        acc.taken.push(v == 1);
+        let dead_arm = if v == 1 then 2usize else 1usize;
+        if dead_arm < ks.len() {
+            let arm_r = base + ks[dead_arm] as usize;
+            let o = cg_flow.owner_at(r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), n, tree.tok.as_slice()[r]);
+            d_owner.push(o);
+            d_lo.push(tree.tok.as_slice()[arm_r]);
+            d_hi.push(tree.tok_end.as_slice()[arm_r]);
+        }
+    }
+    if const_unknown {
+        acc.taken.clear();
+        d_owner.clear();
+        d_lo.clear();
+        d_hi.clear();
+    }
+
+    let mut own_params = vec.Vec::<u32>.new();
+    let mut own_self = false;
+    cg_flow.fn_param_rows(ix, g, n, &mut own_params, &mut own_self);
+    if g.entry.as_slice()[n as usize] {
+        for j in 0..own_params.len() {
+            let pr = own_params.as_slice()[j] as usize;
+            if cg_flow.is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[pr])) {
+                let ps = flow.local_slot(n, pr as% u32);
+                flow.s_top.as_mut_slice()[ps as usize] = true;
+            }
+        }
+    }
+
+    let mut v_map = umap.Map.new();
+    let mut v_node = vec.Vec::<u32>.new();
+    let mut v_owner = vec.Vec::<u32>.new();
+    let mut v_fr = vec.Vec::<u32>.new();
+    let mut v_deny = vec.Vec::<u8>.new();
+    for r in lo..top {
+        let z_end = tree.tok_end.as_slice()[r];
+        if (ix.fx.co.as_slice()[r] & tc_facts.C_KIND) != tc_facts.C_FN_ITEM || z_end == 0 { continue; }
+        let end_tok = z_end - 1;
+        if v_map.get(end_tok as u64) != NONE { continue; }
+        let fr = inst.row_at(ix, end_tok, tc_facts.T_FN);
+        if fr == NONE || ix.tk(end_tok) == terminals.T_L_PAREN { continue; }
+        let tok = tree.tok.as_slice()[r];
+        let o = cg_flow.owner_at(r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), n, tok);
+        if cg_flow.is_dead_at(d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), o, tok) { continue; }
+        let cd = ix.fx.decl.as_slice()[fr as usize];
+        let sdeny = if cd != NONE && (cd as usize) < ix.sg.deny.len() then ix.sg.deny.as_slice()[cd as usize] else 0u8;
+        let vi = v_node.len() as% u32;
+        let _ = v_map.insert(end_tok as u64, vi);
+        v_node.push(r as% u32);
+        v_owner.push(o);
+        v_fr.push(fr);
+        v_deny.push(sdeny);
+    }
+
+    let mut arms = vec.Vec::<u32>.new();
+    let mut tgt_nodes = vec.Vec::<u32>.new();
+    for r in lo..top {
+        let want_raw = ix.fx.cw.as_slice()[r];
+        if want_raw == NONE { continue; }
+        let r_tok = tree.tok.as_slice()[r];
+        let r_own = cg_flow.owner_at(r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), n, r_tok);
+        if cg_flow.is_dead_at(d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), r_own, r_tok) { continue; }
+        let want_ty = ix.sub(tab, st, want_raw);
+        if !cg_flow.is_fn_ty(tab, want_ty) { continue; }
+        let wdeny = fn_deny(tab, want_ty);
+        cg_flow.collect_value_arms(ix, base, r, &mut arms);
+        for ai in 0..arms.len() {
+            let arm = arms.as_slice()[ai] as usize;
+            let a_tok = tree.tok.as_slice()[arm];
+            let a_end = tree.tok_end.as_slice()[arm];
+            let a_own = cg_flow.owner_at(r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), n, a_tok);
+            if cg_flow.is_dead_at(d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), a_own, a_tok) { continue; }
+            let mut cur = arm;
+            while cur != NONE as usize {
+                let ck = tree.kind.as_slice()[cur];
+                let ca = tree.tok.as_slice()[cur];
+                if ck == node_kinds.KIND_PRIMARY && ix.tk(ca) == terminals.T_KW_FN {
+                    let cl = c_map.get(ca as u64);
+                    let have = fn_deny(tab, ix.sub(tab, st, tc.nty.as_slice()[arm]));
+                    let extra = wdeny & ~have;
+                    if extra != 0 && cl != NONE {
+                        push_coercion(ce, a_own, cl, extra, a_tok, a_end, false);
+                    }
+                    break;
+                }
+                let cz = tree.tok_end.as_slice()[cur];
+                if cz > 0 && (ix.fx.co.as_slice()[cur] & tc_facts.C_KIND) == tc_facts.C_FN_ITEM {
+                    let vi = v_map.get((cz - 1) as u64);
+                    if vi != NONE {
+                        v_deny.as_mut_slice()[vi as usize] = wdeny;
+                        let fr = v_fr.as_slice()[vi as usize] as usize;
+                        let cd = ix.fx.decl.as_slice()[fr];
+                        let have = if cd != NONE && (cd as usize) < ix.sg.deny.len() then ix.sg.deny.as_slice()[cd as usize] & 127 else 0u8;
+                        let extra = wdeny & ~have;
+                        if extra != 0 {
+                            cg_flow.resolve_fn_targets(g, ix, st, fr, &mut tgt_nodes);
+                            for ti in 0..tgt_nodes.len() {
+                                push_coercion(ce, a_own, tgt_nodes.as_slice()[ti], extra, a_tok, a_end, false);
+                            }
+                        }
+                        break;
+                    }
+                }
+                let cks = tree.kids.row(cur);
+                if (ck != node_kinds.KIND_UNARY && ck != node_kinds.KIND_POSTFIX) || cks.len() != 1 { break; }
+                let kid = base + cks[0] as usize;
+                if tree.tok.as_slice()[kid] != ca { break; }
+                cur = kid;
+            }
+        }
+    }
+
+    for vi in 0..v_node.len() {
+        let vd = v_deny.as_slice()[vi];
+        if vd == 0 { continue; }
+        let vn = v_node.as_slice()[vi] as usize;
+        let vo = v_owner.as_slice()[vi];
+        let fr = v_fr.as_slice()[vi] as usize;
+        cg_flow.resolve_fn_targets(g, ix, st, fr, &mut tgt_nodes);
+        for ti in 0..tgt_nodes.len() {
+            push_coercion(ce, vo, tgt_nodes.as_slice()[ti], vd, tree.tok.as_slice()[vn], tree.tok_end.as_slice()[vn], true);
+        }
+    }
+
+    let mut pos = col.filled(top + 1 - lo, 0u8);
+    let mut ft_s = vec.Vec::<u32>.new();
+    let mut fr_s = vec.Vec::<u32>.new();
+    let mut fc_s = vec.Vec::<bool>.new();
+    cg_flow.scan_body_flow(g, ix, tc, st, flow, &c_map, r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), n, d, it, base, lo, top, pos.as_mut_slice(), &mut ft_s, &mut fr_s, &mut fc_s);
+
+    let mut cl_vecs = vec.Vec::<vec.Vec<u32>>.new();
+    for j in 0..r_node.len() {
+        acc.cl_nodes.push(r_node.as_slice()[j]);
+        cl_vecs.push(vec.Vec::<u32>.new());
+    }
+
+    for j in rlo[d] as usize..rlo[d + 1] as usize {
+        let r = rows[j] as usize;
+        let tok = ix.fx.tok.as_slice()[r];
+        let o = cg_flow.owner_at(r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), n, tok);
+        let dead = cg_flow.is_dead_at(d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), o, tok);
+        let rk = ix.fx.kind.as_slice()[r];
+        if rk == tc_facts.T_FIELD {
+            if !dead {
+                let (fvk, fslot) = cg_flow.classify_field(ix, flow, ix.fx.decl.as_slice()[r], ix.fx.idx.as_slice()[r]);
+                if fvk == cg_flow.VK_SLOT {
+                    let i = search.lower_bound(ft_s.as_slice(), tok);
+                    let mut harmless = false;
+                    if i < ft_s.len() && ft_s.as_slice()[i] == tok {
+                        let pr = fr_s.as_slice()[i] as usize;
+                        harmless = fc_s.as_slice()[i] || (tok + 1 == tree.tok_end.as_slice()[pr] && pos.as_slice()[pr - lo] != 0);
+                    }
+                    if !harmless { flow.s_top.as_mut_slice()[fslot as usize] = true; }
+                }
+            }
+            continue;
+        }
+        if rk == tc_facts.T_GLOBAL {
+            let sd = ix.fx.decl.as_slice()[r];
+            if !dead && sd != NONE && (sd as usize) < ix.ds.decls() && ix.ds.kind.as_slice()[sd as usize] == decls.DK_STATIC {
+                let _ = cg_flow.push_unique_u32(&mut acc.fn_stats, sd);
+                for ci in 0..r_node.len() {
+                    if r_node.as_slice()[ci] == o { let _ = cg_flow.push_unique_u32(&mut cl_vecs.as_mut_slice()[ci], sd); }
+                }
+            }
+            continue;
+        }
+        if rk == tc_facts.T_FN && ix.tk(tok) != terminals.T_L_PAREN {
+            if !dead {
+                cg_flow.resolve_fn_targets(g, ix, st, r, &mut tgt_nodes);
+                for ti in 0..tgt_nodes.len() {
+                    acc.made.push((o, tgt_nodes.as_slice()[ti], tok));
+                }
+            }
+            continue;
+        }
+        if rk == tc_facts.T_FN_VALUE {
+            continue;
+        }
+        let (ek, disp, to) = cg_flow.resolve_direct_row(g, ix, st, r);
+        st.enter(g.args(n));
+        if ek == EK_DISPATCH && disp != NONE {
+            cg_flow.dispatch_arm_nodes(g, ix, disp, &mut tgt_nodes);
+            for ti in 0..tgt_nodes.len() {
+                let arm_to = tgt_nodes.as_slice()[ti];
+                let (ok, _) = cg_flow.edge_slot(g, o, arm_to);
+                if ok { acc.raw.push_at(o, arm_to, EK_DISPATCH, disp, 0u8, !dead, tok); }
+                if !dead { acc.calls.push((o, tok, arm_to)); }
+            }
+        } else if to != NONE {
+            let (ok, _) = cg_flow.edge_slot(g, o, to);
+            if ok { acc.raw.push_at(o, to, ek, disp, 0u8, !dead, tok); }
+            if !dead { acc.calls.push((o, tok, to)); }
+        }
+    }
+    for ci in 0..cl_vecs.len() { acc.cl_stats.push_row(cl_vecs.as_slice()[ci].as_slice()); }
+    st.leave();
+}
+
+fn sort_raw_by_tok(raw: &RawEdges) -> RawEdges {
+    let n = raw.src.len();
+    if n < 2 {
+        let mut cp = RawEdges.new();
+        for i in 0..n {
+            cp.push_at(raw.src.as_slice()[i], raw.to.as_slice()[i], raw.kind.as_slice()[i], raw.disp.as_slice()[i], raw.deny.as_slice()[i], raw.live.as_slice()[i], raw.tok.as_slice()[i]);
+        }
+        return cp;
+    }
+    let perm = sort.sort_perm(raw.tok.as_slice());
+    let mut out = RawEdges.new();
+    for k in 0..n {
+        let i = perm.as_slice()[k] as usize;
+        out.push_at(raw.src.as_slice()[i], raw.to.as_slice()[i], raw.kind.as_slice()[i], raw.disp.as_slice()[i], raw.deny.as_slice()[i], raw.live.as_slice()[i], raw.tok.as_slice()[i]);
+    }
+    return out;
+}
+
+fn merge_raw_pass(g: &callgraph.Graph, raw: &RawEdges, want_live: bool, skip: &[bool], seen: &mut [bool], ce: &mut CgExt) {
+    for i in 0..raw.src.len() {
+        if raw.live.as_slice()[i] != want_live { continue; }
+        let (ok, ei) = cg_flow.edge_slot(g, raw.src.as_slice()[i], raw.to.as_slice()[i]);
+        if !ok || (skip.len() > 0 && skip[ei]) { continue; }
+        let rk = raw.kind.as_slice()[i];
+        let rd = if rk == EK_INDIRECT then raw.deny.as_slice()[i] else 0u8;
+        let is_call = rk == EK_CALL;
+        if !seen[ei] {
+            seen[ei] = true;
+            ce.e_kind.as_mut_slice()[ei] = rk;
+            ce.e_dispatch.as_mut_slice()[ei] = raw.disp.as_slice()[i];
+            ce.e_deny.as_mut_slice()[ei] = rd;
+            ce.e_calls.as_mut_slice()[ei] = is_call;
+        } else {
+            let nd = ce.e_deny.as_slice()[ei] & rd;
+            let nc = ce.e_calls.as_slice()[ei] && is_call;
+            ce.e_deny.as_mut_slice()[ei] = nd;
+            ce.e_calls.as_mut_slice()[ei] = nc;
+        }
+    }
+}
+
+pub fn finish_edges(g: &callgraph.Graph, raw: &RawEdges, ix_tk: &[u8], ce: &mut CgExt) {
+    let ne = g.to.len();
+    ce.e_kind = col.filled(ne, EK_CALL);
+    ce.e_dispatch = col.filled(ne, NONE);
+    ce.e_deny = col.filled(ne, 0u8);
+    ce.e_calls = col.filled(ne, false);
+    let mut seen_live = col.filled(ne, false);
+    let mut seen_dead = col.filled(ne, false);
+
+    for u in 0..g.nodes() {
+        let uk = g.kind.as_slice()[u];
+        for ei in g.lo.as_slice()[u] as usize..g.lo.as_slice()[u + 1] as usize {
+            let v = g.to.as_slice()[ei] as usize;
+            let vk = g.kind.as_slice()[v];
+            let vt = g.tok.as_slice()[v] as usize;
+            if uk == callgraph.NK_TABLE {
+                ce.e_kind.as_mut_slice()[ei] = EK_MEMBER;
+                seen_live.as_mut_slice()[ei] = true;
+            } else if uk == callgraph.NK_GLUE || vk == callgraph.NK_GLUE {
+                ce.e_kind.as_mut_slice()[ei] = EK_DROP;
+                seen_live.as_mut_slice()[ei] = true;
+            } else if vk == callgraph.NK_CLOSURE && vt < ix_tk.len() && ix_tk[vt] == terminals.T_KW_SPAWN {
+                ce.e_kind.as_mut_slice()[ei] = EK_SPAWN;
+                seen_live.as_mut_slice()[ei] = true;
+            }
+        }
+    }
+    let no_skip = vec.Vec::<bool>.new();
+    merge_raw_pass(g, raw, true, no_skip.as_slice(), seen_live.as_mut_slice(), ce);
+    merge_raw_pass(g, raw, false, seen_live.as_slice(), seen_dead.as_mut_slice(), ce);
+    for ei in 0..ne {
+        if !seen_live.as_slice()[ei] && !seen_dead.as_slice()[ei] {
+            ce.e_kind.as_mut_slice()[ei] = EK_INDIRECT;
+        }
+    }
+}
+
+fn sort_triples(raw: &vec.Vec<(u32, u32, u32)>, calls_mode: bool) -> vec.Vec<(u32, u32, u32)> {
+    let n = raw.len();
+    if n == 0 { return vec.Vec::<(u32, u32, u32)>.new(); }
+    let mut k1 = vec.Vec::<u64>.with_capacity(n);
+    for i in 0..n {
+        let t = raw.as_slice()[i];
+        k1.push(if calls_mode then search.pair(t.1, t.2) else t.2 as u64);
+    }
+    let p1 = sort.sort_perm(k1.as_slice());
+    let mut mid = vec.Vec::<(u32, u32, u32)>.with_capacity(n);
+    let mut k2 = vec.Vec::<u64>.with_capacity(n);
+    for i in 0..n {
+        let t = raw.as_slice()[p1.as_slice()[i] as usize];
+        mid.push(t);
+        k2.push(if calls_mode then t.0 as u64 else search.pair(t.0, t.1));
+    }
+    let p2 = sort.sort_perm(k2.as_slice());
+    let mut out = vec.Vec::<(u32, u32, u32)>.with_capacity(n);
+    for i in 0..n {
+        let t = mid.as_slice()[p2.as_slice()[i] as usize];
+        if out.len() > 0 {
+            let prev = out.as_slice()[out.len() - 1];
+            let dup = if calls_mode then (prev.0 == t.0 && prev.1 == t.1 && prev.2 == t.2) else (prev.0 == t.0 && prev.1 == t.1);
+            if dup { continue; }
+        }
+        out.push(t);
+    }
+    return out;
+}
+
+pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds) -> CgExt {
+    let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
+    let mut st = inst.St.new(sg.cx.tab.len(), ds);
+    let ts = cg_flow.build_table_sigs(g, &ix, &mut st);
+    let mut flow = cg_flow.FlowState.new(ds);
+
+    let nd = ds.decls();
+    let mut rlo = col.filled(nd + 1, 0u32);
+    for i in 0..tc.fx.d.len() {
+        let d = tc.fx.d.as_slice()[i] as usize;
+        if d < nd {
+            let c = rlo.as_slice()[d + 1] + 1;
+            rlo.as_mut_slice()[d + 1] = c;
+        }
+    }
+    for d in 0..nd {
+        let c = rlo.as_slice()[d + 1] + rlo.as_slice()[d];
+        rlo.as_mut_slice()[d + 1] = c;
+    }
+    let mut fill = col.filled(nd, 0u32);
+    let mut rows = col.filled(tc.fx.d.len(), 0u32);
+    for i in 0..tc.fx.d.len() {
+        let d = tc.fx.d.as_slice()[i] as usize;
+        if d < nd {
+            let at = rlo.as_slice()[d] + fill.as_slice()[d];
+            rows.as_mut_slice()[at as usize] = i as% u32;
+            let c = fill.as_slice()[d] + 1;
+            fill.as_mut_slice()[d] = c;
+        }
+    }
+
+    let nn = g.nodes();
+    let mut ce = empty_for(g);
+    let mut acc = Acc.{
+        raw: RawEdges.new(),
+        calls: vec.Vec::<(u32, u32, u32)>.new(),
+        made: vec.Vec::<(u32, u32, u32)>.new(),
+        taken: vec.Vec::<bool>.new(),
+        fn_stats: vec.Vec::<u32>.new(),
+        cl_nodes: vec.Vec::<u32>.new(),
+        cl_stats: ragged.Ragged::<u32>.new(),
+    };
+    let mut taken_rows = ragged.Ragged::<bool>.new();
+    let mut stat_vecs = vec.Vec::<vec.Vec<u32>>.with_capacity(nn);
+    for _ in 0..nn { stat_vecs.push(vec.Vec::<u32>.new()); }
+
+    for u in 0..nn {
+        acc.taken.clear();
+        if g.kind.as_slice()[u] == callgraph.NK_FN {
+            acc.fn_stats.clear();
+            acc.cl_nodes.clear();
+            acc.cl_stats = ragged.Ragged::<u32>.new();
+            scan_fn_body(g, &ix, tc, &mut st, &mut flow, rlo.as_slice(), rows.as_slice(), u as% u32, &mut acc, &mut ce);
+            stat_vecs.as_mut_slice()[u].extend_from_slice(acc.fn_stats.as_slice());
+            for ci in 0..acc.cl_nodes.len() {
+                let cn = acc.cl_nodes.as_slice()[ci] as usize;
+                if cn < nn { stat_vecs.as_mut_slice()[cn].extend_from_slice(acc.cl_stats.row(ci)); }
+            }
+        }
+        taken_rows.push_row(acc.taken.as_slice());
+    }
+
+    cg_flow.finish_flow_sites(g, &sg.cx.tab, &ts, &mut flow, &mut acc.calls);
+    for i in 0..flow.ie_src.len() {
+        acc.raw.push_at(flow.ie_src.as_slice()[i], flow.ie_to.as_slice()[i], EK_INDIRECT, NONE, flow.ie_deny.as_slice()[i], flow.ie_live.as_slice()[i], flow.ie_tok.as_slice()[i]);
+    }
+    let sorted_raw = sort_raw_by_tok(&acc.raw);
+
+    let mut used = ragged.Ragged::<u32>.new();
+    for u in 0..nn { used.push_row(stat_vecs.as_slice()[u].as_slice()); }
+    ce.taken = taken_rows;
+    ce.used_statics = used;
+    ce.calls = sort_triples(&acc.calls, true);
+    ce.made = sort_triples(&acc.made, false);
+    finish_edges(g, &sorted_raw, t.kind.as_slice(), &mut ce);
+    return ce;
+}
