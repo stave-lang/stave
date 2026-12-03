@@ -1009,9 +1009,15 @@ fn assemble(
                 extra.push(tr.tr(table, c.ty, 0));
             }
         }
-        for o in &outs {
+        for (ji, o) in outs.iter().enumerate() {
             for f in &o.funcs {
                 if f.body.is_none() {
+                    if let Some(targs) = job_targs.get(ji) {
+                        extra.extend(targs.iter().filter_map(|a| match a {
+                            GenericArg::Type(t) => Some(*t),
+                            GenericArg::Const(_) => None,
+                        }));
+                    }
                     for &p in &f.params {
                         extra.push(tr.tr(table, p, 0));
                     }

@@ -4122,6 +4122,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                         _ => TypeId::NONE,
                     })
                 }
+                Some(DeclKind::Fn | DeclKind::Method) => {
+                    let at = self.icx.primary_end(prim);
+                    Some(self.tb.fn_item_ty(at).unwrap_or(TypeId::NONE))
+                }
                 _ => None,
             },
             _ => None,

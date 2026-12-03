@@ -1,0 +1,57 @@
+//~ CHECK-ONLY
+import std.cell;
+import std.soa;
+import std.sync;
+
+type M<T> = sync.Mutex<T, 0>;
+type S<T> = soa.Soa<T>;
+
+struct D {
+    pub id: u32,
+}
+
+struct Boxed<T: Copy> {
+    pub v: T,
+}
+
+enum E<T: Sync> {
+    Unit,
+    Val(T),
+}
+
+struct P {
+    pub x: u32,
+}
+
+type AliasP = P;
+
+impl AliasP {
+    fn clash(&self) -> u32 {
+        return self.x;
+    }
+}
+
+impl P {
+    fn clash(&self) -> u32 { //~ ERROR E0105
+        return self.x;
+    }
+}
+
+fn bad_mutex(m: &M<&u32>) {} //~ ERROR E0414
+
+fn bad_soa(s: &S<u32>) {} //~ ERROR E0910
+
+fn bad_boxed_sig(b: Boxed<D>) {} //~ ERROR E0901
+
+fn bad_boxed_gen<U>(b: Boxed<U>) {} //~ ERROR E0901
+
+fn ok_boxed_gen<U: Copy>(b: Boxed<U>) -> U {
+    return b.v;
+}
+
+fn main() -> i32 {
+    let _a = M; //~ ERROR E0201
+    let _b = E::<cell.Cell<u32>>.Unit; //~ ERROR E0901
+    let _c = AliasP::<u32>; //~ ERROR E0201
+    return 0;
+}

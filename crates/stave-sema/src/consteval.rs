@@ -166,14 +166,16 @@ enum Step {
     Variant(u32, Vec<u32>),
     /// A struct literal (variant `idx` of an enum if `is_enum`) with `(field index, node)`.
     Struct { idx: u32, is_enum: bool, n: usize, fields: Vec<(usize, u32)> },
-    /// A call of the constructor decl with argument nodes.
-    Ctor(DeclId, Vec<u32>),
+    /// A call of the constructor decl with argument nodes and its constructed return type.
+    Ctor(DeclId, Vec<u32>, TypeId),
 }
 
 struct Ev<'e, 'a, E: CEnv> {
     env: &'e mut E,
     te: &'e TyEnv<'a>,
     depth: u32,
+    /// True when no body checker also checks the expression ([`eval_u64`]).
+    type_pos: bool,
     /// Inside a constructor body: its parameters (`Param` node, value).
     params: Vec<(u32, (TypeId, Val))>,
     /// Diagnostics reported, plus failures explained by an error reported elsewhere.
@@ -267,7 +269,7 @@ pub(crate) fn eval_item_const<E: CEnv>(env: &mut E, te: &TyEnv<'_>, e: u32, ty: 
 /// Evaluates an array length / const generic argument to a `u64` (or a const generic param).
 /// No other checker types these expressions, so a deferred diagnostic is reported here.
 pub(crate) fn eval_u64<E: CEnv>(env: &mut E, te: &TyEnv<'_>, n: u32, ty: TypeId) -> ConstArg {
-    let (c, d) = eval_u64_deferred(env, te, n, ty);
+    let (c, d) = eval_u64_in(env, te, n, ty, true);
     if d.is_some() {
         env.report(d);
     }
@@ -282,6 +284,16 @@ pub(crate) fn eval_u64_deferred<E: CEnv>(
     n: u32,
     ty: TypeId,
 ) -> (ConstArg, Option<Diagnostic>) {
+    eval_u64_in(env, te, n, ty, false)
+}
+
+fn eval_u64_in<E: CEnv>(
+    env: &mut E,
+    te: &TyEnv<'_>,
+    n: u32,
+    ty: TypeId,
+    type_pos: bool,
+) -> (ConstArg, Option<Diagnostic>) {
     // A bare const generic parameter.
     if let Some(p) = const_param_path(te, n) {
         if ty.is_none() {
@@ -290,6 +302,7 @@ pub(crate) fn eval_u64_deferred<E: CEnv>(
         return (crate::sigs::const_param_arg(env, &te.icx, n, p, ty), None);
     }
     let mut ev = Ev::new(env, te);
+    ev.type_pos = type_pos;
     let want = if ty.is_none() { None } else { Some(ty) };
     let r = ev.eval(n, want);
     ev.flush_internal();
@@ -383,6 +396,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
             env,
             te,
             depth: 0,
+            type_pos: false,
             params: Vec::new(),
             nrep: 0,
             stuck: None,
@@ -1345,6 +1359,9 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                 let vd = adt.variants.first()?;
                 let name = icx.sym(seg);
                 let i = vd.fields.iter().position(|f| f.name == name)?;
+                if !self.check_field_vis(vd.fields[i].decl, name, icx.tok_span(seg)) {
+                    return None;
+                }
                 let ft = self.env.subst(vd.fields[i].ty, &args, None);
                 steps.push(Step::Part(i));
                 cur = Some(ft);
@@ -1391,7 +1408,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                     && self.env.lang().const_ctors.contains(&d)
                 {
                     path = None;
-                    let ct = self.decide_ctor(d, &args, want, &mut steps)?;
+                    let ct = self.decide_ctor(d, &args, want, targs.take(), &mut steps)?;
                     if !self.size_ok(n, ct) {
                         return None;
                     }
@@ -1449,21 +1466,30 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         m: DeclId,
         args: &[u32],
         want: Option<TypeId>,
+        targs: Option<u32>,
         steps: &mut Vec<Step>,
     ) -> Option<TypeId> {
         let (ptys, ret) = self.env.fn_types(m)?;
         if ptys.len() != args.len() {
             return None;
         }
-        // The type arguments come from the expected type: the return type is the constructed
-        // ADT over the constructor's own generic params.
-        let gargs: Option<Vec<GArg>> =
-            match (want.map(|w| self.env.kind(w).clone()), self.env.kind(ret).clone()) {
-                (Some(TypeKind::Adt { def, args }), TypeKind::Adt { def: rd, .. }) if def == rd => {
-                    Some(args.to_vec())
-                }
-                _ => None,
-            };
+        // The type arguments come from the expected type, an explicit turbofish on the ADT, or
+        // argument inference: the return type is the constructed ADT over the constructor's own
+        // generic params.
+        let adt_info = match self.env.kind(ret).clone() {
+            TypeKind::Adt { def, args: rargs } => Some((def, rargs.len())),
+            _ => None,
+        };
+        let mut gargs: Option<Vec<GArg>> = match (want.map(|w| self.env.kind(w).clone()), adt_info) {
+            (Some(TypeKind::Adt { def, args }), Some((rd, _))) if def == rd => Some(args.to_vec()),
+            _ => None,
+        };
+        if gargs.is_none()
+            && let (Some(g), Some((rd, ng))) = (targs, adt_info)
+        {
+            gargs = self.adt_args_from(rd, None, ng, Some(g));
+        }
+        let mut inferred: Vec<Option<GArg>> = vec![None; adt_info.map_or(0, |(_, ng)| ng)];
         for (&a, &pt) in args.iter().zip(&ptys) {
             let pw = match &gargs {
                 Some(g) => Some(self.env.subst(pt, g, None)),
@@ -1471,18 +1497,44 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                 None => None,
             };
             let at = self.decide(a, pw)?;
-            match pw {
+            let ft = match pw {
                 Some(w) => self.coerce(a, at, w)?,
                 None => self.force(at)?,
             };
+            if gargs.is_none()
+                && let TypeKind::Param(k) = *self.env.kind(pt)
+                && let Some(slot) = inferred.get_mut(k as usize)
+            {
+                *slot = Some(GArg::Type(ft));
+            }
         }
-        let ty = match want {
-            Some(w) if gargs.is_some() => w,
+        if gargs.is_none() && !inferred.is_empty() && inferred.iter().all(Option::is_some) {
+            gargs = Some(inferred.into_iter().flatten().collect());
+        }
+        let ty = match (want, &gargs) {
+            (Some(w), Some(_)) if matches!(self.env.kind(w), TypeKind::Adt { def, .. } if adt_info.is_some_and(|(rd, _)| *def == rd)) => {
+                w
+            }
+            (_, Some(g)) => self.env.subst(ret, g, None),
             _ if !self.env.has_params(ret) => ret,
             _ => return None,
         };
-        steps.push(Step::Ctor(m, args.to_vec()));
+        steps.push(Step::Ctor(m, args.to_vec(), ty));
         Some(ty)
+    }
+
+    fn check_field_vis(&mut self, field_decl: DeclId, name: crate::ids::Sym, at: stave_diag::Span) -> bool {
+        let prog = self.te.icx.prog;
+        let Some(fd) = prog.hidden_field(field_decl, self.te.icx.res_module()) else { return true };
+        if self.type_pos {
+            let module = prog.module(fd.module).map_or(String::new(), |m| m.path_text.clone());
+            let nm = prog.strings.get(name).to_string();
+            let d = mk("E0106", None, &[("name", &nm), ("module", &module)], at, &[("decl", fd.name_span)]);
+            self.report(d);
+        } else {
+            self.nrep += 1;
+        }
+        false
     }
 
     fn decide_struct(
@@ -1511,16 +1563,42 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         }
         let gargs = self.adt_args_from(adt_decl, want, adt.generics.len(), targs)?;
         let mut fields = Vec::new();
+        let mut seen: Vec<(usize, u32)> = Vec::new();
+        let mut faulty = false;
         for e in icx.kids_vec(sl) {
             let name_tok = icx.a(e).checked_sub(2)?;
             let name = icx.sym(name_tok);
             let fi = vd.fields.iter().position(|f| f.name == name)?;
             let ft = self.env.subst(vd.fields[fi].ty, &gargs, None);
+            if let Some(&(_, first_tok)) = seen.iter().find(|&&(k, _)| k == fi) {
+                if self.type_pos {
+                    let prog = icx.prog;
+                    let nm = prog.strings.get(name).to_string();
+                    let scope = prog.decl_path(vd.decl);
+                    let d = mk(
+                        "E0105",
+                        Some("literal-field"),
+                        &[("name", &nm), ("scope", &scope)],
+                        icx.tok_span(name_tok),
+                        &[("first", icx.tok_span(first_tok))],
+                    );
+                    self.report(d);
+                } else {
+                    self.nrep += 1;
+                }
+                let _ = self.decide(e, Some(ft));
+                faulty = true;
+                continue;
+            }
+            seen.push((fi, name_tok));
+            if !self.check_field_vis(vd.fields[fi].decl, name, icx.tok_span(name_tok)) {
+                faulty = true;
+            }
             let et = self.decide(e, Some(ft))?;
             self.coerce(e, et, ft)?;
             fields.push((fi, e));
         }
-        if (0..vd.fields.len()).any(|i| !fields.iter().any(|f| f.0 == i)) {
+        if faulty || (0..vd.fields.len()).any(|i| !fields.iter().any(|f| f.0 == i)) {
             return None;
         }
         steps.push(Step::Struct { idx: vi as u32, is_enum: adt.is_enum, n: vd.fields.len(), fields });
@@ -1773,7 +1851,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                     let vals: Vec<Val> = vals.into_iter().collect::<Option<_>>()?;
                     if is_enum { Val::Variant(idx, vals.into()) } else { Val::Agg(vals.into()) }
                 }
-                Step::Ctor(m, args) => self.ctor_call(n, m, &args, ty)?,
+                Step::Ctor(m, args, ct) => self.ctor_call(n, m, &args, ct)?,
             });
         }
         Some((ty, cur?))

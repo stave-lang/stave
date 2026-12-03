@@ -1037,7 +1037,13 @@ impl<'a> FnCx<'a> {
                     match tgt {
                         Some(Target::Fn { decl, args }) => {
                             let args: Vec<GArg> = args.iter().map(|a| self.sub_garg(*a)).collect();
-                            let ty = self.nty(node);
+                            let ty = match self.nty(node) {
+                                t if !t.is_none() => t,
+                                _ => self
+                                    .tb
+                                    .and_then(|b| b.fn_item_ty(end).or_else(|| b.fn_item_ty(tok)))
+                                    .map_or(TypeId::NONE, |t| self.sub(t)),
+                            };
                             let f = self.req(Req::Inst(InstKey { decl, args }));
                             E::V(Operand::Func(f), ty)
                         }

@@ -1578,7 +1578,7 @@ pub fn build(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx: &
         }
     }
     let p = perm.gather(p0.as_slice(), sort.sort_perm(keys.as_slice()).as_slice());
-    return Names.{
+    let names = Names.{
         item: perm.gather(out.item.as_slice(), p.as_slice()),
         node: perm.gather(out.node.as_slice(), p.as_slice()),
         off: perm.gather(out.off.as_slice(), p.as_slice()),
@@ -1587,4 +1587,200 @@ pub fn build(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, lx: &
         unres: perm.gather(out.unres.as_slice(), sort.sort_perm(out.unres.as_slice()).as_slice()),
         lost: perm.gather(out.lost.as_slice(), sort.sort_perm(out.lost.as_slice()).as_slice()),
     };
+    alias_inherent_dups(&names, ds, md, nm, lx, set, t, tree, rows);
+    return names;
+}
+
+fn alias_type_child(tree: &ast.Ast, base: usize, g: usize) -> u32 {
+    let ks = tree.kids.row(g);
+    for j in 0..ks.len() {
+        let c = base + ks[j] as usize;
+        if tree.kind.as_slice()[c] == node_kinds.KIND_TYPE { return (c - base) as% u32; }
+    }
+    return NONE;
+}
+
+// Resolves a `Type` node `(it, ty_rel)` through `type` aliases (including parameter forwarding)
+// to an ADT decl id, or `NONE`.
+fn resolve_alias_adt(names: &Names, nkeys: &[u64], ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, it0: u32, ty0: u32) -> u32 {
+    let mut it = it0;
+    let mut ty_rel = ty0;
+    let mut steps: usize = 0;
+    let limit = ds.decls() + 1;
+    while steps < limit && it != NONE && ty_rel != NONE {
+        steps = steps + 1;
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let tn = base + ty_rel as usize;
+        let mut tb = NONE;
+        let tks = tree.kids.row(tn);
+        for j in 0..tks.len() {
+            let c = base + tks[j] as usize;
+            if tree.kind.as_slice()[c] == node_kinds.KIND_TYPE_BASE {
+                tb = c as% u32;
+                break;
+            }
+        }
+        if tb == NONE { return NONE; }
+        let tok = tree.tok.as_slice()[tb as usize];
+        if t.kind.as_slice()[tok as usize] as% u8 != terminals.T_IDENT { return NONE; }
+        let rel = (tb as usize - base) as% u32;
+        let k = search.pair(it, rel);
+        let lo = search.lower_bound(nkeys, k);
+        let hi = search.upper_bound(nkeys, k);
+        if lo >= hi { return NONE; }
+        let u = hi - 1;
+        if names.tag.as_slice()[u] != TAG_DECL { return NONE; }
+        let d = names.target.as_slice()[u];
+        if d == NONE || d as usize >= ds.decls() { return NONE; }
+        let dk = ds.kind.as_slice()[d as usize];
+        if dk == decls.DK_STRUCT || dk == decls.DK_ENUM { return d; }
+        if dk != decls.DK_TYPE_ALIAS { return NONE; }
+        let ait = ds.item.as_slice()[d as usize];
+        let abase = tree.item_node.as_slice()[ait as usize] as usize;
+        let ag = abase + ds.node.as_slice()[d as usize] as usize;
+        let next_ty = alias_type_child(tree, abase, ag);
+        if next_ty == NONE { return NONE; }
+        // Check if the alias body is a bare generic parameter `T` forwarded from `tb`'s `<...>`.
+        let ntn = abase + next_ty as usize;
+        let ntks = tree.kids.row(ntn);
+        let mut forwarded = false;
+        if ntks.len() == 1 && tree.kind.as_slice()[abase + ntks[0] as usize] == node_kinds.KIND_TYPE_BASE {
+            let ntb = abase + ntks[0] as usize;
+            let nk = search.pair(ait, (ntb - abase) as% u32);
+            let nlo = search.lower_bound(nkeys, nk);
+            let nhi = search.upper_bound(nkeys, nk);
+            if nlo < nhi && names.tag.as_slice()[nhi - 1] == TAG_LOCAL {
+                let param_rel = names.target.as_slice()[nhi - 1] as usize;
+                let mut gens = NONE;
+                for j in 0..tree.kids.row(ag).len() {
+                    let c = abase + tree.kids.row(ag)[j] as usize;
+                    if tree.kind.as_slice()[c] == node_kinds.KIND_GENERICS { gens = c as% u32; }
+                }
+                let mut gargs = NONE;
+                for j in 0..tree.kids.row(tb as usize).len() {
+                    let c = base + tree.kids.row(tb as usize)[j] as usize;
+                    if tree.kind.as_slice()[c] == node_kinds.KIND_GENERIC_ARGS { gargs = c as% u32; }
+                }
+                if gens != NONE && gargs != NONE {
+                    let gks = tree.kids.row(gens as usize);
+                    let aks = tree.kids.row(gargs as usize);
+                    let mut pidx: usize = 0;
+                    for j in 0..gks.len() {
+                        if tree.kind.as_slice()[abase + gks[j] as usize] != node_kinds.KIND_GENERIC_PARAM { continue; }
+                        if gks[j] as usize == param_rel && pidx < aks.len() {
+                            let ga = base + aks[pidx] as usize;
+                            let arg_ty = alias_type_child(tree, base, ga);
+                            if arg_ty != NONE {
+                                ty_rel = arg_ty;
+                                forwarded = true;
+                            }
+                            break;
+                        }
+                        pidx = pidx + 1;
+                    }
+                }
+            }
+        }
+        if !forwarded {
+            it = ait;
+            ty_rel = next_ty;
+        }
+    }
+    return NONE;
+}
+
+// E0105 for duplicate inherent methods across impls when at least one impl names its self type
+// through a `type` alias (`decls.impls` already reported same-impl and direct-head duplicates).
+fn alias_inherent_dups(names: &Names, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, rows: &mut resdiag.Rows) {
+    let _ = nm;
+    let nu = names.item.len();
+    let mut nkeys = col.filled(nu, 0u64);
+    for k in 0..nu {
+        nkeys.as_mut_slice()[k] = search.pair(names.item.as_slice()[k], names.node.as_slice()[k]);
+    }
+    let mut impl_keys = vec.Vec::<u64>.new();
+    let mut impl_decls = vec.Vec::<u32>.new();
+    let mut impl_heads = vec.Vec::<u32>.new();
+    let mut impl_direct = vec.Vec::<bool>.new();
+    let mut any_alias = false;
+    for d in 0..ds.decls() {
+        if ds.kind.as_slice()[d] != decls.DK_IMPL || ds.impl_trait_ty.as_slice()[d] != NONE { continue; }
+        let dh = ds.impl_head.as_slice()[d];
+        let h = if dh != NONE then dh else resolve_alias_adt(names, nkeys.as_slice(), ds, t, tree, ds.item.as_slice()[d], ds.impl_self_ty.as_slice()[d]);
+        if h == NONE { continue; }
+        if dh == NONE { any_alias = true; }
+        impl_keys.push(search.pair(h, ds.item.as_slice()[d]));
+        impl_decls.push(d as% u32);
+        impl_heads.push(h);
+        impl_direct.push(dh != NONE);
+    }
+    if !any_alias { return; }
+    let mut mkeys = vec.Vec::<u64>.new();
+    let mut mdecls = vec.Vec::<u32>.new();
+    for d in 0..ds.decls() {
+        if ds.kind.as_slice()[d] != decls.DK_METHOD { continue; }
+        mkeys.push(search.pair(ds.parent.as_slice()[d], ds.index.as_slice()[d]));
+        mdecls.push(d as% u32);
+    }
+    let mp = sort.sort_perm(mkeys.as_slice());
+    let smk = perm.gather(mkeys.as_slice(), mp.as_slice());
+    let smd = perm.gather(mdecls.as_slice(), mp.as_slice());
+    let ip = sort.sort_perm(impl_keys.as_slice());
+    let mut i: usize = 0;
+    while i < ip.len() {
+        let h = impl_heads.as_slice()[ip.as_slice()[i] as usize];
+        let mut j = i + 1;
+        while j < ip.len() && impl_heads.as_slice()[ip.as_slice()[j] as usize] == h {
+            j = j + 1;
+        }
+        let mut seen_sym = vec.Vec::<u32>.new();
+        let mut seen_decl = vec.Vec::<u32>.new();
+        let mut seen_dir = vec.Vec::<u32>.new();
+        for r in i..j {
+            let idx = ip.as_slice()[r] as usize;
+            let imp = impl_decls.as_slice()[idx];
+            let direct = impl_direct.as_slice()[idx];
+            let mlo = search.lower_bound(smk.as_slice(), search.pair(imp, 0));
+            let mut mk = mlo;
+            let mut own_syms = vec.Vec::<u32>.new();
+            while mk < smk.len() && (smk.as_slice()[mk] >> 32) as% u32 == imp {
+                let m = smd.as_slice()[mk];
+                let sym = ds.name.as_slice()[m as usize];
+                let mut dup_own = false;
+                for q in 0..own_syms.len() {
+                    if own_syms.as_slice()[q] == sym { dup_own = true; }
+                }
+                own_syms.push(sym);
+                if !dup_own {
+                    let mut had_dir = false;
+                    if direct {
+                        for q in 0..seen_dir.len() {
+                            if seen_dir.as_slice()[q] == sym { had_dir = true; }
+                        }
+                    }
+                    let mut first_m = NONE;
+                    for q in 0..seen_sym.len() {
+                        if seen_sym.as_slice()[q] == sym {
+                            first_m = seen_decl.as_slice()[q];
+                            break;
+                        }
+                    }
+                    if first_m != NONE {
+                        if !had_dir {
+                            let (pf, po, pl) = decls.span(ds, md, lx, set, t, m);
+                            let (ff, fo, fln) = decls.span(ds, md, lx, set, t, first_m);
+                            rows.related(ff, fo, fln);
+                            rows.add(resdiag.E0105, pf, po, pl, sym, resdiag.SCOPE_DECL, h);
+                        }
+                    } else {
+                        seen_sym.push(sym);
+                        seen_decl.push(m);
+                    }
+                    if direct && !had_dir { seen_dir.push(sym); }
+                }
+                mk = mk + 1;
+            }
+        }
+        i = j;
+    }
 }

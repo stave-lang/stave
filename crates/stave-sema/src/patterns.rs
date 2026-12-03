@@ -325,6 +325,9 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
             Pat::Ctor(ctor, Vec::new())
         }
         DeclKind::Const => {
+            if has_paren || has_rec {
+                return arity_pat(ck, p, 0, kids.len(), &kids);
+            }
             let Some(c) = ck.sigs.konst(d) else { return Pat::Err };
             let ct = c.ty;
             if ct != ids::ERROR && !ck.tys.has_error(ct) && !crate::expr::scalar_eq(ck.tys.kind(ct)) {
@@ -449,40 +452,67 @@ fn mismatch_pat(ck: &mut Ck<'_>, p: u32, found: TypeId, want: TypeId) {
     ck.report(d);
 }
 
-/// Value of a `Literal` node: (kind, int value) where kind: 0 int, 1 float, 2 str, 3 char, 4 bool.
-fn lit_value(ck: &mut Ck<'_>, l: u32) -> Option<(u8, i128, u128, bool)> {
+struct PatLit {
+    kind: u8,
+    ival: i128,
+    mag: u128,
+    fval: f64,
+    neg: bool,
+    suf_ty: Option<TypeId>,
+}
+
+/// Value of a `Literal` node (`kind`: 0 int, 1 float, 2 str, 3 char, 4 bool).
+fn lit_value(ck: &mut Ck<'_>, l: u32) -> Option<PatLit> {
+    use crate::literals::Suffix;
     let icx = ck.icx;
     let a = icx.a(l);
     let (neg, t) = if icx.is(a, Term::Minus) { (true, a + 1) } else { (false, a) };
     let text = icx.tok_str(t);
     let k = icx.tk(t);
     if k == Term::IntLit as u8 {
-        let (mag, _) = crate::literals::parse_int(text)?;
+        let (mag, suf) = crate::literals::parse_int(text)?;
+        if let Suffix::Float(st) = suf {
+            let fval = crate::literals::parse_int_f64(text)?;
+            return Some(PatLit { kind: 1, ival: 0, mag: 0, fval, neg, suf_ty: Some(st) });
+        }
+        let suf_ty = match suf {
+            Suffix::Int(st) => Some(st),
+            _ => None,
+        };
         let v = if mag > i128::MAX as u128 { i128::MAX } else { mag as i128 };
-        return Some((0, if neg { -v } else { v }, mag, neg));
+        return Some(PatLit { kind: 0, ival: if neg { -v } else { v }, mag, fval: 0.0, neg, suf_ty });
     }
     if k == Term::FloatLit as u8 {
-        return Some((1, 0, 0, neg));
+        let (fval, suf) = crate::literals::parse_float(text)?;
+        let suf_ty = match suf {
+            Suffix::Float(st) => Some(st),
+            _ => None,
+        };
+        return Some(PatLit { kind: 1, ival: 0, mag: 0, fval, neg, suf_ty });
+    }
+    if neg {
+        return None;
     }
     if k == Term::StrLit as u8 {
-        return Some((2, 0, 0, false));
+        crate::literals::parse_str(text)?;
+        return Some(PatLit { kind: 2, ival: 0, mag: 0, fval: 0.0, neg: false, suf_ty: None });
     }
     if k == Term::CharLit as u8 {
-        return Some((3, crate::literals::parse_char(text)? as i128, 0, false));
+        let ch = crate::literals::parse_char(text)? as i128;
+        return Some(PatLit { kind: 3, ival: ch, mag: 0, fval: 0.0, neg: false, suf_ty: None });
     }
     if k == Term::KwTrue as u8 {
-        return Some((4, 1, 0, false));
+        return Some(PatLit { kind: 4, ival: 1, mag: 0, fval: 0.0, neg: false, suf_ty: None });
     }
     if k == Term::KwFalse as u8 {
-        return Some((4, 0, 0, false));
+        return Some(PatLit { kind: 4, ival: 0, mag: 0, fval: 0.0, neg: false, suf_ty: None });
     }
     None
 }
 
 fn literal_pattern(ck: &mut Ck<'_>, p: u32, kids: &[u32], t: TypeId, mode: Mode) -> Pat {
     let icx = ck.icx;
-    let (pt, _) = if icx.is(icx.a(kids[0]), Term::StrLit) { (t, mode) } else { peel(ck, t, mode) };
-    let mut vals = Vec::new();
+    let mut vals = Vec::with_capacity(kids.len());
     for &l in kids {
         let Some(v) = lit_value(ck, l) else {
             let text = icx.node_text(l).to_string();
@@ -492,62 +522,74 @@ fn literal_pattern(ck: &mut Ck<'_>, p: u32, kids: &[u32], t: TypeId, mode: Mode)
         };
         vals.push((l, v));
     }
+    let (pt, _) = if vals[0].1.kind == 2 { (t, mode) } else { peel(ck, t, mode) };
     if pt == ids::ERROR {
         return Pat::Err;
     }
-    let (l0, (kind, v0, _, _)) = vals[0];
-    let ok = match kind {
-        0 => ck.tys.int(pt).is_some(),
-        1 => ck.tys.is_float(pt),
-        2 => pt == ids::REF_STR || pt == ids::STR,
-        3 => pt == ids::CHAR,
-        _ => pt == ids::BOOL,
-    };
-    if !ok {
-        let found = match kind {
-            0 => Ty::Lit(ck.new_lit(l0, 0, false, false)),
-            1 => Ty::Lit(ck.new_lit(l0, 0, false, true)),
-            2 => Ty::T(ids::REF_STR),
-            3 => Ty::T(ids::CHAR),
-            _ => Ty::T(ids::BOOL),
-        };
-        ck.mismatch(l0, found, pt, None);
-        if let Ty::Lit(g) = found {
-            let _ = ck.fix(g, ids::ERROR);
+    for &(l, ref v) in &vals {
+        if let Some(st) = v.suf_ty {
+            if st != pt {
+                mismatch_pat(ck, l, st, pt);
+                return Pat::Err;
+            }
+            continue;
         }
-        return Pat::Err;
+        let ok = match v.kind {
+            0 => ck.tys.int(pt).is_some(),
+            1 => ck.tys.is_float(pt),
+            2 => pt == ids::REF_STR || pt == ids::STR,
+            3 => pt == ids::CHAR,
+            _ => pt == ids::BOOL,
+        };
+        if !ok {
+            let found = match v.kind {
+                0 => Ty::Lit(ck.new_lit(l, 0, false, false)),
+                1 => Ty::Lit(ck.new_lit(l, 0, false, true)),
+                2 => Ty::T(ids::REF_STR),
+                3 => Ty::T(ids::CHAR),
+                _ => Ty::T(ids::BOOL),
+            };
+            ck.mismatch(l, found, pt, None);
+            if let Ty::Lit(g) = found {
+                let _ = ck.fix(g, ids::ERROR);
+            }
+            return Pat::Err;
+        }
     }
     if !crate::expr::scalar_eq(ck.tys.kind(pt)) {
         no_eq_pattern(ck, p, pt);
         return Pat::Err;
     }
-    // ranges of int literals: range-check each end
-    if kind == 0 {
-        for &(l, (_, _, mag, neg)) in &vals {
-            if !crate::literals::int_fits(mag, neg, pt) {
-                let g = ck.new_lit(l, mag, neg, false);
-                let _ = ck.fix(g, pt);
-            }
+    if vals.len() == 2 && !matches!(ck.tys.kind(pt), TypeKind::Int { .. } | TypeKind::Char) {
+        ck.e0206(icx.end_tok(vals[0].0) + 1, pt);
+        return Pat::Err;
+    }
+    for &(l, ref v) in &vals {
+        if v.kind == 0 && !crate::literals::int_fits(v.mag, v.neg, pt) {
+            let g = ck.new_lit(l, v.mag, v.neg, false);
+            let _ = ck.fix(g, pt);
+        } else if v.kind == 1 && !crate::literals::float_fits(v.fval, pt) {
+            let lit = icx.node_text(l).to_string();
+            let tn = ck.show(pt);
+            let d = mk("E0203", Some("float"), &[("literal", &lit), ("type", &tn)], icx.node_span(l), &[]);
+            ck.report(d);
         }
     }
     let inclusive = vals.len() == 2 && icx.is(icx.end_tok(vals[0].0) + 1, Term::DotDotEq);
+    let kind = vals[0].1.kind;
+    let v0 = vals[0].1.ival;
     match kind {
         0 | 3 => {
-            let lo = v0;
-            let hi = match vals.get(1) {
-                Some(&(_, (_, v1, _, _))) => {
-                    if inclusive {
-                        v1
-                    } else {
-                        v1 - 1
-                    }
+            if let Some((_, r)) = vals.get(1) {
+                let v1 = r.ival;
+                let empty = if inclusive { v1 < v0 } else { v1 <= v0 };
+                if empty {
+                    return Pat::Ctor(Ctor::Range(1, 0), Vec::new());
                 }
-                None => v0,
-            };
-            if hi < lo {
-                return Pat::Ctor(Ctor::Opaque(u64::MAX), Vec::new());
+                let hi = if inclusive { v1 } else { v1 - 1 };
+                return Pat::Ctor(Ctor::Range(v0, hi), Vec::new());
             }
-            Pat::Ctor(Ctor::Range(lo, hi), Vec::new())
+            Pat::Ctor(Ctor::Range(v0, v0), Vec::new())
         }
         4 => Pat::Ctor(Ctor::Bool(v0 == 1), Vec::new()),
         _ => Pat::Ctor(Ctor::Opaque(hash_text(icx.node_text(p))), Vec::new()),

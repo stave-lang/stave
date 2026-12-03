@@ -262,6 +262,7 @@ impl tc_rows.Typeck {
                 return;
             }
             ty = out.as_slice()[1];
+            self.silent_adt_ty(sg, ds, ty);
             // a type question on the error type is answered (stage0: the error was reported)
             if ty == NONE || (ty == ERR && !self.bt.is_type_query(s)) {
                 self.set_chain(r, S_ERR, UNK);
@@ -366,12 +367,25 @@ impl tc_rows.Typeck {
             self.blo.as_mut_slice()[r] = ty;
             return;
         }
+        if dk == decls.DK_TYPE_ALIAS {
+            let ty = self.alias_type(sg, ds, nm, set, t, cut, tree, target, ga, tok);
+            if ty == UNK { return; }
+            if ty == ERR {
+                self.set_chain(r, S_VAL, ERR);
+                return;
+            }
+            self.set_chain(r, S_TYPE, ty);
+            return;
+        }
         if dk == decls.DK_VARIANT {
             // a variant as the head, or after its enum (its written arguments kept)
             // generic arguments written on the variant are not read
-            if head || prev == S_ADT {
+            let adt = ds.parent.as_slice()[target as usize];
+            let from_ty = prev == S_TYPE && pv != NONE && pv != UNK && pv != ERR && sg.cx.tab.tag_of(pv) == types.TK_ADT && sg.cx.tab.a_of(pv) == adt;
+            if head || prev == S_ADT || from_ty {
                 self.set_chain(r, S_VAR, target);
                 if prev == S_ADT { self.blo.as_mut_slice()[r] = pt; }
+                if from_ty { self.blo.as_mut_slice()[r] = pv; }
             }
             return;
         }
@@ -517,6 +531,53 @@ impl tc_rows.Typeck {
             tab.push_garg(out.as_slice()[3 * i], out.as_slice()[3 * i + 1], out.as_slice()[3 * i + 2]);
         }
         return tab.intern(types.TK_ADT, d, 0);
+    }
+
+    // The expanded type of alias d with the generic arguments written at `GenericArgs` row ga
+    // (NONE: none; tok: the segment token for missing-turbofish E0201, NONE in an f-string hole);
+    // ERR when a `type-args` or argument error applies, UNK when d or an argument is not ready.
+    fn alias_type(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, ga: u32, tok: u32) -> u32 {
+        if !sg.cx.ready.as_slice()[d as usize] { return UNK; }
+        let target_ty = sg.cx.ty.as_slice()[d as usize];
+        let n = own_count(sg, d);
+        if n == 0 {
+            if ga != NONE {
+                let _ = self.targs_fit(tree, ga, 0);
+                return ERR;
+            }
+            return if target_ty == ERR || target_ty == NONE then UNK else target_ty;
+        }
+        if ga == NONE {
+            if tok != NONE {
+                self.report_span(201, tc_rows.C_TYPE_ARGS, tok, tok, NONE, n as% u32, 0, NONE);
+            }
+            return ERR;
+        }
+        if !self.targs_fit(tree, ga, n) { return ERR; }
+        let mut out = vec.Vec::<u32>.new();
+        if !sigs.lower_gargs(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, ga, d, self.sc, &mut out) { return UNK; }
+        for i in 0..n {
+            let (k, x) = (out.as_slice()[3 * i], out.as_slice()[3 * i + 1]);
+            if k == types.GA_ERROR || k == types.GA_TYPE && x == ERR { return ERR; }
+        }
+        if sg.cx.tab.subst_height(target_ty, out.as_slice()) > types.MAX_HEIGHT {
+            self.stage0_only();
+            return ERR;
+        }
+        let ty = sg.cx.tab.subst(target_ty, out.as_slice());
+        self.silent_adt_ty(sg, ds, ty);
+        return ty;
+    }
+
+    // A bare type alias primary r (`!head`, generic arguments at ga, NONE: none): reports
+    // missing or wrong-count turbofish (`E0201` `type-args`), or `E0201` `not-value` when the
+    // alias names a type.
+    pub fn alias_value(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, d: u32, ga: u32) -> u32 {
+        let ty = self.alias_type(sg, ds, nm, set, t, cut, tree, d, ga, first_tok(tree, r));
+        if ty == UNK { return UNK; }
+        if ty == ERR { return self.err(); }
+        self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
+        return ERR;
     }
 
     // The value of chain r at its end: a unit variant and a generic fn item take their types
