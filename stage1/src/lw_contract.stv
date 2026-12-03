@@ -168,9 +168,14 @@ impl lw.Lower {
                 self.pop_frame();
                 return;
             }
+            let ps = consteval.child(x.tree, self.base, n as usize, node_kinds.KIND_PARAMS);
+            let inputs = is_test && ps != NONE && x.tree.kids.row(ps as usize).len() > 0;
             let req = x.st.req.row(c as usize);
             let olds = x.st.olds.row(c as usize);
-            let has_req = !is_test && req.len() > 0;
+            let has_req = !inputs && req.len() > 0;
+            if is_test && has_req {
+                self.user_site(x, x.tree.tok.as_slice()[n as usize]);
+            }
             let mut calls = if has_req then self.any_runs_code(x, req) else false;
             if !calls && self.going() {
                 for i in 0..olds.len() {

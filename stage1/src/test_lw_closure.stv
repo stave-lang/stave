@@ -229,6 +229,10 @@ test fn contracts_requires_old_ensures_try_and_test_filter() {
     let st = irt.as_slice();
     debug.assert(okt && !partt && whyt == 0, "parameterized test fn lowers");
     debug.assert(test_kit.has(st, "runtime.panic.test_input") && test_kit.has(st, "runtime.panic.test_skip") && !test_kit.has(st, "runtime.panic.requires_failed"), "parameterized test fn emits test_skip filter without requires_failed");
+    let (okt0, partt0, whyt0, irt0) = lower_ir("test fn no_param_test() requires(1u32 < 2u32) {}\nfn main() -> i32 { return 0; }\n", true, 0, &["no_param_test"]);
+    let st0 = irt0.as_slice();
+    debug.assert(okt0 && !partt0 && whyt0 == 0, "parameterless test fn lowers");
+    debug.assert(test_kit.has(st0, "runtime.panic.set_user_site") && test_kit.has(st0, "runtime.panic.requires_failed") && !test_kit.has(st0, "runtime.panic.test_input"), "parameterless test fn seeds user_site and checks requires_failed");
 
     let old_site_src = "fn helper(n: u32) -> u32 { return n + 2; }\nfn old_impure(a: u32) -> u32 requires(a > 0) ensures(result >= old(helper(a))) { return a + 2; }\nfn main() -> i32 { return 0; }\n";
     let (oko, parto, whyo, iro) = lower_ir(old_site_src, true, 0, &["old_impure"]);

@@ -1,0 +1,94 @@
+//~ STDOUT fstring_rvalue_temp.stdout
+//~ EXIT 0
+// Exercises statement-scoped temporaries across `FmtToStr` wildcard/paren `let` bindings,
+// f-strings before `?` in calls/methods/aggregates, rvalue array `.len()`, and shared slice
+// coercions from `&mut` in parenthesized and wildcard `let`s.
+import std.atomic;
+import std.io;
+import std.string;
+
+static DROPS: atomic.U64 = atomic.U64.new(0);
+
+struct Guard {
+    n: usize,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1);
+    }
+}
+
+struct Holder {
+    s: string.String,
+    n: usize,
+}
+
+trait TakeTwo {
+    fn take_two(self, other: string.String, extra: usize) -> usize;
+}
+
+impl TakeTwo for string.String {
+    fn take_two(self, other: string.String, extra: usize) -> usize {
+        return self.as_str().len() + other.as_str().len() + extra;
+    }
+}
+
+fn may(ok: bool, v: usize) -> Result<usize, usize> {
+    if !ok {
+        return Result.Err(7);
+    }
+    return Result.Ok(v);
+}
+
+fn may_str(ok: bool) -> Result<string.String, usize> {
+    if !ok {
+        return Result.Err(9);
+    }
+    return Result.Ok(f"ok");
+}
+
+fn take_str(s: &str, n: usize) -> usize {
+    return s.len() + n;
+}
+
+fn fstring_try(ok: bool, k: usize) -> Result<usize, usize> {
+    let a = take_str(f"ab{k}", may(ok, 1)?);
+    let b = take_str((f"cd{k}"), may(ok, 2)?);
+    let m = f"r{k}".take_two(f"a{k}", may(ok, 3)?);
+    let tup = (f"t{k}", may(ok, 4)?);
+    let arr = [f"x{k}", may_str(ok)?];
+    let h = Holder.{ s: f"h{k}", n: may(ok, 5)? };
+    return Result.Ok(a + b + m + tup.0.as_str().len() + tup.1 + arr[0].as_str().len() + h.s.as_str().len() + h.n);
+}
+
+fn array_rvalue_len() -> usize {
+    return [Guard.{ n: 10 }, Guard.{ n: 20 }].len();
+}
+
+fn slice_lets(a: &mut [u32; 4]) -> u32 {
+    let _: &[u32] = a;
+    let (_): &[u32] = a;
+    let (s): &[u32] = a;
+    let r = &a[1];
+    return s[0] + *r + (s.len() as% u32);
+}
+
+fn main() -> i32 {
+    let k: usize = 5;
+    let _: &str = f"hello {k}";
+    let _: &str = (f"world {k}");
+    let (_): &str = f"again {k}";
+    let (_): &str = (f"paren {k}");
+    let ok_v = fstring_try(true, 3).unwrap();
+    let err_ok = match fstring_try(false, 3) {
+        Result.Ok(_) => 0usize,
+        Result.Err(e) => e,
+    };
+    let n = array_rvalue_len();
+    let d = DROPS.load() as% usize;
+    let mut xs: [u32; 4] = [10, 20, 30, 40];
+    let sl = slice_lets(&mut xs) as usize;
+    io.print(f"{ok_v} {err_ok} {n} {d} {sl}\n");
+    return 0;
+}

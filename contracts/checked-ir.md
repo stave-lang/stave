@@ -656,7 +656,7 @@ the **Slots** rule still holds.
   last of the locals' slots, none for a unit return) and each `ensures` clause is checked the
   same way, `fail` calling `runtime.panic.ensures_failed (site, s)` with the site of the `return`
   token (the `?`, the body's `}`). No `panic.<kind>` op: the report holds the clause text. A
-  `requires` clause of a `test fn` is not checked. The removal pass below treats each such check like a bounds check:
+  `requires` clause of a `test fn` with params is not checked here (it filters inputs). The removal pass below treats each such check like a bounds check:
   a proven one goes (`cbr` becomes `br ok`, the call and its block go); one that fails whenever
   reached is a compile error (E0215, E0217) and stays.
 - **Contracts across calls** (stave-ir `witness`, "Summaries"): a fn states rows `a <= b + w`

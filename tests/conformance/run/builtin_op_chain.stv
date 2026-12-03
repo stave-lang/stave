@@ -23,8 +23,14 @@ fn pick<T>(c: bool, a: T, b: T) -> T {
     return c.select(a, b);
 }
 
+fn pick_copy<T: Copy>(c: bool, a: T, b: T) -> T {
+    return c.select(a, b);
+}
+
 fn main() -> i32 {
+    true.select((), ());
     pick::<()>(true, (), ());
+    pick_copy::<()>(false, (), ());
     let v = add_then_tag::<i32>(10, 20, 30);
     io.print(f"{v}\n");
     return 0;

@@ -22,6 +22,10 @@ fn signed(x: i32) -> i32 requires(x < -5) requires(x + 10 > 5) { //~ ERROR E0215
     return x;
 }
 
+fn const_false() requires(false) {} //~ ERROR E0215
+
+test fn test_const_false() requires(!true) {} //~ ERROR E0215
+
 fn generic<T: Copy>(t: T, b: u8) -> T requires(b > 255) {
     return t;
 }

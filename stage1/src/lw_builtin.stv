@@ -172,6 +172,7 @@ impl lw.Lower {
             return;
         }
         if self.is_unit(rt) {
+            self.no_temp(x, tok, tok);
             self.unit_value();
             return;
         }
@@ -272,6 +273,10 @@ impl lw.Lower {
     // The built-in of target row r (kind `T_BUILTIN` or `T_BIFN`), at token tok, in the
     // chain being lowered.
     pub fn enter_builtin(&mut self, x: &lw.In, r: u32, tok: u32) {
+        self.enter_builtin_at(x, r, tok, 0, 0);
+    }
+
+    pub fn enter_builtin_at(&mut self, x: &lw.In, r: u32, tok: u32, rk0: u32, rk1: u32) {
         let ri = r as usize;
         if ri >= x.fx.rows() {
             self.internal(tok, "builtin without a target");
@@ -362,9 +367,9 @@ impl lw.Lower {
             return;
         }
         let e = self.values() - 1;
-        if !self.place_of(x, e) { return; }
+        let adj = x.fx.adj.as_slice()[ri];
         let derefs = x.fx.derefs.as_slice()[ri] as u32;
-        if !self.derefs(x, e, derefs) { return; }
+        if !self.receiver_place(x, e, adj, derefs, rk0, rk1) { return; }
         let pty = self.e_ty.as_slice()[e];
         if self.is_simd(pty) {
             self.push_vec(tok, rt, args_node);

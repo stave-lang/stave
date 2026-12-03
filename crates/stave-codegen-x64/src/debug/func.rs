@@ -3729,22 +3729,50 @@ b1(%11: t1, %12: t1):
   %19 = mask.xor t1 %18 %8
   ret %19
 }
-fn @3 kmask.ten_reg_mixed(t2, t2, t2, t2, t2, t2, t1, t1, t1, t1) -> t2 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
-b0(%0: t2, %1: t2, %2: t2, %3: t2, %4: t2, %5: t2, %6: t1, %7: t1, %8: t1, %9: t1):
-  %10 = mask.xor t2 %0 %1
-  %11 = mask.xor t2 %10 %2
-  %12 = mask.xor t2 %11 %3
-  %13 = mask.xor t2 %12 %4
-  %14 = mask.xor t2 %13 %5
-  %15 = mask.xor t1 %6 %7
-  %16 = mask.xor t1 %15 %8
-  %17 = mask.xor t1 %16 %9
-  %18 = mask.rewiden t2 %17
-  %19 = mask.xor t2 %14 %18
-  ret %19
+fn @3 kmask.ten_reg_mixed(t0, t2, t2, t2, t2, t2, t1, t1, t1, t1) -> t2 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t0, %1: t2, %2: t2, %3: t2, %4: t2, %5: t2, %6: t1, %7: t1, %8: t1, %9: t1):
+  cbr %0 b1(%1) b1(%2)
+b1(%10: t2):
+  %11 = mask.xor t2 %10 %3
+  %12 = mask.xor t2 %11 %4
+  %13 = mask.xor t2 %12 %5
+  %14 = mask.xor t1 %6 %7
+  %15 = mask.xor t1 %14 %8
+  %16 = mask.xor t1 %15 %9
+  %17 = mask.rewiden t2 %16
+  %18 = mask.xor t2 %13 %17
+  ret %18
+}
+fn @4 kmask.sixteen_vec_eight_stack(t0, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {
+b0(%0: t0, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1, %8: t1, %9: t1, %10: t1, %11: t1, %12: t1, %13: t1, %14: t1, %15: t1, %16: t1):
+  cbr %0 b1(%1, %9) b1(%2, %16)
+b1(%17: t1, %18: t1):
+  %19 = mask.xor t1 %17 %18
+  %20 = mask.xor t1 %19 %3
+  %21 = mask.xor t1 %20 %4
+  %22 = mask.xor t1 %21 %5
+  %23 = mask.xor t1 %22 %6
+  %24 = mask.xor t1 %23 %7
+  %25 = mask.xor t1 %24 %8
+  %26 = mask.xor t1 %25 %10
+  %27 = mask.xor t1 %26 %11
+  %28 = mask.xor t1 %27 %12
+  %29 = mask.xor t1 %28 %13
+  %30 = mask.xor t1 %29 %14
+  %31 = mask.xor t1 %30 %15
+  ret %31
 }
 ";
         compile_ir_modes(ir);
+        let loaded_ok = stave_ir::text::read(ir.as_bytes()).expect("IR parses");
+        let m_ok = &loaded_ok.module;
+        let base_ok = loaded_ok.header.target.baseline();
+        for i in 0..m_ok.funcs.len() {
+            let fid = FuncId(i as u32);
+            let (c_dbg, _) = compile(&test_ctx(m_ok, base_ok, false), fid).expect("debug compiles");
+            let (c_rel, _) = compile(&test_ctx(m_ok, base_ok, true), fid).expect("release compiles");
+            assert_ne!(c_rel.code, c_dbg.code, "fid={i} fell back from release to debug");
+        }
 
         // Exceeding 7 simultaneously live masks inside one `make` instruction still fails cleanly.
         let bad_ir = "\

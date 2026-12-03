@@ -1579,13 +1579,17 @@ impl<'a> Cx<'a> {
         None
     }
 
-    /// The goals of the bool `cond` being true: the compare it tests under its `not`s, as one
-    /// inequality, or two for an `==`; `None` for `!=` and for anything that is not a compare.
+    /// The goals of the bool `cond` being true: a bool constant or the compare it tests under its
+    /// `not`s, as one inequality, or two for an `==`; `None` for `!=` and for anything else.
     fn goals_of(&self, cond: Operand) -> Option<Vec<Goal>> {
         // the compare under the `not`s, as it reads when the condition is true
         let (mut o, mut holds) = (cond, true);
         let (op, x, y) = 'cmp: {
             for _ in 0..=NOT_DEPTH {
+                if let Some(c) = self.b.int_const(o).filter(|c| (0..=1).contains(c)) {
+                    let strict = (c != 0) != holds;
+                    return Some(vec![Goal { lo: o, hi: o, strict }]);
+                }
                 let Operand::Value(v) = o else { return None };
                 let d = self.def(v)?;
                 match (self.b.insts.op[d as usize], self.b.args(d)) {
