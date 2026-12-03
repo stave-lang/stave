@@ -481,7 +481,9 @@ if [ "${1:-}" = "--one" ]; then
   # named as the unimplemented stage
   refused=0
   if [ "$lir" = 1 ] && [ "$s0" -ge 2 ] && [ ! -f "$d/0/lir.txt" ] && grep -qE '^stave: `(lower|mono)` is not implemented yet for this program:' "$d/stage0.err"; then refused=1; fi
-  if [ "$s1" -gt 1 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
+  if [ "$s0" -gt 2 ]; then
+    echo "FAIL stage0 exit $s0: $root $* ($(head -c 200 "$d/stage0.err"))"
+  elif [ "$s1" -gt 1 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"

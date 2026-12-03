@@ -10,8 +10,9 @@
 # Fixed point: `stage1-fast ir opt` on the same emitted text prints the bytes the normal stage1
 # prints, and `stage1-fast ir build` rebuilds the same bytes.
 #
-# Behaviour: every program of tests/conformance with an expected stdout (`//~ STDOUT FILE` of a
-# single-file program that is no part of a package, `expected.stdout` of a package), built through
+# Behaviour: every program of tests/conformance with run expectations (`//~ STDOUT FILE`, `//~
+# EXIT N`, or `//~ STDERR-CONTAINS "..."` of a single-file program that is no part of a package,
+# `expected.stdout`, `expected.exit`, or root-module run annotations of a package), built through
 # `ir emit --release`, `stage1 ir opt --verify-phases`, `stage1 ir build` on x86-64 (`stave ir
 # build` on AArch64, and on x86-64 checked byte-for-byte against `stave ir build`), prints that
 # exits and writes stderr (a trap: its kind and site) as the plain `stave build --release` binary
@@ -77,8 +78,10 @@ if [ "${1:-}" = "--one" ]; then
   (cd "$cwd" && lim "$LIMIT" $run "$d/plain" > "$d/plain.out" 2> "$d/plain.errout" < /dev/null) || ps=$?
   # shellcheck disable=SC2086
   (cd "$cwd" && lim "$LIMIT" $run "$d/bin" > "$d/bin.out" 2> "$d/bin.errout" < /dev/null) || bs=$?
-  if ! cmp -s "$want" "$d/bin.out"; then
+  if [ "$want" != "-" ] && ! cmp -s "$want" "$d/bin.out"; then
     echo "FAIL $name: stdout differs from $(basename "$want") (first: $(cmp "$want" "$d/bin.out" 2>&1 | head -1)); plain build $(if cmp -s "$want" "$d/plain.out"; then echo equal; else echo differs too; fi)"
+  elif [ "$want" = "-" ] && ! cmp -s "$d/plain.out" "$d/bin.out"; then
+    echo "FAIL $name: stdout differs from the plain release build's (first: $(cmp "$d/plain.out" "$d/bin.out" 2>&1 | head -1))"
   elif [ "$ps" != "$bs" ]; then
     echo "FAIL $name: exit $bs, plain release build $ps"
   elif ! cmp -s "$d/plain.errout" "$d/bin.errout"; then
@@ -136,7 +139,7 @@ find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | sort > "$OUT/pkgs.txt"
 todo() {
   a="$3"
   case "$2" in "$CONF"/_selftest/*) echo "runner self-test" >> "$OUT/skips.txt"; return ;; esac
-  if grep -q '^//~ \(CHECK-ONLY\|RESOURCE-LIMIT\)' "$a"; then echo "check-only or resource-limit" >> "$OUT/skips.txt"; return; fi
+  if grep -q '^//~ \(CHECK-ONLY\|PARSE-ONLY\|RESOURCE-LIMIT\)' "$a"; then echo "check-only, parse-only, or resource-limit" >> "$OUT/skips.txt"; return; fi
   if grep '^//~ ARGS' "$a" | grep -qv '^//~ ARGS --release$'; then echo "other build flags" >> "$OUT/skips.txt"; return; fi
   tgs=$(sed -n 's|^//~ TARGET ||p' "$a")
   # a program of the run suite without a TARGET runs on the host and on AArch64, as stage0's
@@ -159,22 +162,33 @@ find "$CONF" -name '*.stv' | sort | while read -r f; do
   # a file of a package is that package's, not a program of its own
   if awk -v f="$f" '{ if (index(f, $0 "/") == 1) found = 1 } END { exit !found }' "$OUT/pkgs.txt"; then continue; fi
   w=$(sed -n 's|^//~ STDOUT ||p' "$f" | head -1)
-  [ -n "$w" ] || continue
-  todo file "$f" "$f" "$(dirname "$f")/$w"
+  if [ -n "$w" ]; then
+    todo file "$f" "$f" "$(dirname "$f")/$w"
+  elif grep -q '^//~ \(EXIT\|STDERR-CONTAINS\) ' "$f"; then
+    todo file "$f" "$f" "-"
+  fi
 done
 while read -r p; do
-  [ -f "$p/expected.stdout" ] || continue
   m="$p/src/main.stv"
   [ -f "$m" ] || m="$p/main.stv"
   [ -f "$m" ] || m="$p/src/lib.stv"
-  [ -f "$m" ] || { echo "no root module" >> "$OUT/skips.txt"; continue; }
-  todo pkg "$p" "$m" "$p/expected.stdout"
+  w=""
+  if [ -f "$p/expected.stdout" ]; then
+    w="$p/expected.stdout"
+  elif [ -f "$m" ]; then
+    w=$(sed -n 's|^//~ STDOUT ||p' "$m" | head -1)
+    [ -z "$w" ] || w="$(dirname "$m")/$w"
+  fi
+  if [ -n "$w" ] || [ -f "$p/expected.exit" ] || { [ -f "$m" ] && grep -q '^//~ \(EXIT\|STDERR-CONTAINS\) ' "$m"; }; then
+    [ -f "$m" ] || { echo "no root module" >> "$OUT/skips.txt"; continue; }
+    todo pkg "$p" "$m" "${w:--}"
+  fi
 done < "$OUT/pkgs.txt"
 awk '{ print NR, $0 }' "$OUT/list.txt" > "$OUT/list.n"
 total=$(wc -l < "$OUT/list.n")
 xargs -P "$JOBS" -L 1 sh "$0" --one < "$OUT/list.n" > "$OUT/result.txt"
 ok=$(grep -c '^OK ' "$OUT/result.txt" || true)
-echo "stage1-opt-gate: behaviour $ok / $total program runs print their expected stdout, exit, and write stderr as the plain release build"
+echo "stage1-opt-gate: behaviour $ok / $total program runs match their expected stdout, exit, and stderr as the plain release build"
 if [ -s "$OUT/skips.txt" ]; then
   echo "stage1-opt-gate: not run: $(sort "$OUT/skips.txt" | uniq -c | awk '{ c = $1; $1 = ""; sub(/^ /, ""); printf "%s%s (%d)", sep, $0, c; sep = "; " }')"
 fi
