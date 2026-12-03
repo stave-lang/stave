@@ -1,0 +1,888 @@
+// Bounds-check and slice.ptr element-pointer audit (`audit_func`, `audit_module`).
+// Every reachable element access (`Elem`, `Get`, `Set`, `Vector`, `ElemPtr`) is classified with
+// its guard or recorded as unguarded; element pointers from `slice.ptr` must target the slice's
+// element type and only reach approved accesses, prefetches, valid `slice.make`, or int casts.
+import arith;
+import bfacts;
+import bfacts_fold;
+import bytes;
+import cfg;
+import generated.ir_text_terminals as ops;
+import model;
+import prims.col;
+import print;
+import std.idx;
+import std.vec;
+import types;
+import vtypes;
+import witness;
+
+const NONE: u32 = idx.NONE;
+
+pub const AK_ELEM: u8 = 0;
+pub const AK_GET: u8 = 1;
+pub const AK_SET: u8 = 2;
+pub const AK_VECTOR: u8 = 3;
+pub const AK_ELEM_PTR: u8 = 4;
+
+pub const GK_CHECK: u8 = 0;
+pub const GK_SELF: u8 = 1;
+pub const GK_USES: u8 = 2;
+pub const GK_PROOF: u8 = 3;
+
+pub const PK_CONST: u8 = 0;
+pub const PK_SLICE_BASE: u8 = 1;
+pub const PK_SLICE_START: u8 = 2;
+pub const PK_LOOP_BOUND: u8 = 3;
+pub const PK_DOMINATED: u8 = 4;
+pub const PK_CHUNK_LOOP: u8 = 5;
+pub const PK_LEN_EQ: u8 = 6;
+pub const PK_OFFSET: u8 = 7;
+pub const PK_CLAUSE: u8 = 8;
+
+const EB_OBJECT: u8 = 0;
+const EB_RAW: u8 = 1;
+const EB_UNKNOWN: u8 = 2;
+
+const UR_UNKNOWN: u8 = 0;
+const UR_WALKING: u8 = 1;
+const UR_YES: u8 = 2;
+const UR_NO: u8 = 3;
+
+const USE_NONE: u8 = 0;
+const USE_ONE: u8 = 1;
+const USE_MANY: u8 = 2;
+
+pub struct Proof {
+    pub kind: u8,
+    pub a: u64,
+    pub b: u64,
+    pub has_base: bool,
+    pub base: u32,
+}
+
+impl Copy for Proof {}
+
+pub const PROOF_ZERO: Proof = Proof.{ kind: 0, a: 0, b: 0, has_base: false, base: NONE };
+
+pub struct Accesses {
+    pub func: vec.Vec<u32>,
+    pub inst: vec.Vec<u32>,
+    pub kind: vec.Vec<u8>,
+    pub guard_kind: vec.Vec<u8>,
+    pub guard_val: vec.Vec<u32>,
+    pub pkind: vec.Vec<u8>,
+    pub pa: vec.Vec<u64>,
+    pub pb: vec.Vec<u64>,
+    pub phas_base: vec.Vec<bool>,
+    pub pbase: vec.Vec<u32>,
+}
+
+pub fn accesses_new() -> Accesses {
+    return Accesses.{
+        func: vec.Vec::<u32>.new(),
+        inst: vec.Vec::<u32>.new(),
+        kind: vec.Vec::<u8>.new(),
+        guard_kind: vec.Vec::<u8>.new(),
+        guard_val: vec.Vec::<u32>.new(),
+        pkind: vec.Vec::<u8>.new(),
+        pa: vec.Vec::<u64>.new(),
+        pb: vec.Vec::<u64>.new(),
+        phas_base: vec.Vec::<bool>.new(),
+        pbase: vec.Vec::<u32>.new(),
+    };
+}
+
+pub fn access_proof(a: &Accesses, row: usize) -> Proof {
+    return Proof.{
+        kind: a.pkind.as_slice()[row],
+        a: a.pa.as_slice()[row],
+        b: a.pb.as_slice()[row],
+        has_base: a.phas_base.as_slice()[row],
+        base: a.pbase.as_slice()[row],
+    };
+}
+
+pub struct Unguardeds {
+    pub func: vec.Vec<u32>,
+    pub inst: vec.Vec<u32>,
+    pub kind: vec.Vec<u8>,
+}
+
+pub fn unguardeds_new() -> Unguardeds {
+    return Unguardeds.{
+        func: vec.Vec::<u32>.new(),
+        inst: vec.Vec::<u32>.new(),
+        kind: vec.Vec::<u8>.new(),
+    };
+}
+
+pub fn unguarded_msg(kind: u8) -> &str {
+    if kind == AK_ELEM_PTR {
+        return "ElemPtr access: a slice.ptr result must point to the slice's element type and be used only by an element access of that slice, a prefetch, slice.make with the slice's slice.len and type, or a cast to an int";
+    }
+    if kind == AK_ELEM { return "Elem access without a bounds check or proof"; }
+    if kind == AK_GET { return "Get access without a bounds check or proof"; }
+    if kind == AK_SET { return "Set access without a bounds check or proof"; }
+    return "Vector access without a bounds check or proof";
+}
+
+pub fn format_unguarded(m: &model.Module, u: &Unguardeds, idx: usize) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let f = u.func.as_slice()[idx] as usize;
+    if f < m.fns() {
+        out.push(64);
+        print.push_inst(&mut out, m.fn_inst.row(f));
+        out.push(32);
+        out.extend_from_slice(m.fn_path.row(f));
+    }
+    bytes.push_str(&mut out, ": inst ");
+    bytes.push_u32(&mut out, u.inst.as_slice()[idx]);
+    bytes.push_str(&mut out, ": ");
+    bytes.push_str(&mut out, unguarded_msg(u.kind.as_slice()[idx]));
+    return out;
+}
+
+pub fn proof_from_bfacts(pr: bfacts.Proof) -> Proof {
+    if pr.kind == bfacts.PR_LEN_EQ {
+        return Proof.{ kind: PK_LEN_EQ, a: pr.cmp as u64, b: 0, has_base: false, base: NONE };
+    }
+    return Proof.{ kind: PK_OFFSET, a: pr.khi, b: pr.klo, has_base: pr.has_base, base: pr.base };
+}
+
+pub fn konst(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> (bool, u64) {
+    let (ok, c) = bfacts_fold.int_const(m, bm, o);
+    if !ok { return (false, 0); }
+    return arith.i128_to_u64(c);
+}
+
+pub fn unsigned_op(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> bool {
+    if o.kind != model.O_VALUE { return false; }
+    let (ok, sgn, _) = bfacts_fold.int_ty(m, bm, o.id);
+    return ok && !sgn;
+}
+
+pub fn def_inst_of(bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> u32 {
+    if o.kind != model.O_VALUE || (o.id as usize) >= bm.nv { return NONE; }
+    return bm.def_inst.as_slice()[o.id as usize];
+}
+
+pub fn collect_checks(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for qi in 0..bm.ni {
+        let row = bm.inst_row.as_slice()[qi] as usize;
+        if m.ins_op.as_slice()[row] == ops.IR_T_CHECK_DOT_BOUNDS {
+            let bk = bm.block_of.as_slice()[qi] as usize;
+            if bk < g.nb && g.reach.as_slice()[bk] { out.push(qi as% u32); }
+        }
+    }
+    return out;
+}
+
+fn is_vec_mem_op(op: u16) -> bool {
+    return op == ops.IR_T_VEC_DOT_LOAD
+        || op == ops.IR_T_VEC_DOT_STORE
+        || op == ops.IR_T_VEC_DOT_LOAD_ALIGNED
+        || op == ops.IR_T_VEC_DOT_STORE_ALIGNED
+        || op == ops.IR_T_VEC_DOT_STORE_STREAM
+        || op == ops.IR_T_VEC_DOT_LOAD_MASKED
+        || op == ops.IR_T_VEC_DOT_STORE_MASKED
+        || op == ops.IR_T_VEC_DOT_GATHER
+        || op == ops.IR_T_VEC_DOT_SCATTER;
+}
+
+fn is_vec_store_op(op: u16) -> bool {
+    return op == ops.IR_T_VEC_DOT_STORE
+        || op == ops.IR_T_VEC_DOT_STORE_ALIGNED
+        || op == ops.IR_T_VEC_DOT_STORE_STREAM
+        || op == ops.IR_T_VEC_DOT_STORE_MASKED
+        || op == ops.IR_T_VEC_DOT_SCATTER;
+}
+
+fn is_vec_self_checked(op: u16) -> bool {
+    return op == ops.IR_T_VEC_DOT_LOAD_MASKED
+        || op == ops.IR_T_VEC_DOT_STORE_MASKED
+        || op == ops.IR_T_VEC_DOT_GATHER
+        || op == ops.IR_T_VEC_DOT_SCATTER;
+}
+
+fn is_prefetch_op(op: u16) -> bool {
+    return op >= ops.IR_T_MEM_DOT_PREFETCH_READ_L1 && op <= ops.IR_T_MEM_DOT_PREFETCH_WRITE_NTA;
+}
+
+pub fn has_access(m: &model.Module, f: usize) -> bool {
+    if f >= m.fns() || !m.has_body(f) { return false; }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    for b in blo..blo + nb {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        for row in il..il + m.blk_ins_n.as_slice()[b] as usize {
+            let op = m.ins_op.as_slice()[row];
+            if op == ops.IR_T_ADDR_DOT_ELEM || op == ops.IR_T_KW_GET || op == ops.IR_T_KW_SET || op == ops.IR_T_SLICE_DOT_PTR || is_vec_mem_op(op) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct PtrParts {
+    ok: bool,
+    raw: bool,
+    is_mut: bool,
+    is_str: bool,
+    elem: u32,
+    has_al: bool,
+    al: u32,
+}
+
+impl Copy for PtrParts {}
+
+const NO_PARTS: PtrParts = PtrParts.{ ok: false, raw: false, is_mut: false, is_str: false, elem: NONE, has_al: false, al: 0 };
+
+fn slice_ptr_parts_ty(m: &model.Module, t: u32) -> PtrParts {
+    if !vtypes.in_range(m, t) { return NO_PARTS; }
+    let tag = m.types.tag_of(t);
+    if tag != types.TK_REF && tag != types.TK_PTR { return NO_PARTS; }
+    let raw = tag == types.TK_PTR;
+    let is_mut = m.types.a_of(t) == 1;
+    let inner = m.types.b_of(t);
+    if !vtypes.in_range(m, inner) { return NO_PARTS; }
+    let it = m.types.tag_of(inner);
+    if it == types.TK_STR {
+        return PtrParts.{ ok: true, raw: raw, is_mut: is_mut, is_str: true, elem: NONE, has_al: false, al: 0 };
+    }
+    if it == types.TK_SLICE {
+        let al = m.types.b_of(inner);
+        let has_al = al != 0 || m.types.x(inner).len() > 0;
+        return PtrParts.{ ok: true, raw: raw, is_mut: is_mut, is_str: false, elem: m.types.a_of(inner), has_al: has_al, al: al };
+    }
+    return NO_PARTS;
+}
+
+fn slice_ptr_parts(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> PtrParts {
+    if o.kind == model.O_STR {
+        return PtrParts.{ ok: true, raw: false, is_mut: false, is_str: true, elem: NONE, has_al: false, al: 0 };
+    }
+    if o.kind != model.O_VALUE || (o.id as usize) >= bm.nv { return NO_PARTS; }
+    return slice_ptr_parts_ty(m, m.val_ty.as_slice()[bm.vlo + o.id as usize]);
+}
+
+fn elem_ptr_of(m: &model.Module, bm: &bfacts_fold.BodyMap, p: bfacts_fold.Opnd) -> (bool, bfacts_fold.Opnd) {
+    let z = bfacts_fold.Opnd.{ kind: 0, id: 0 };
+    let d = def_inst_of(bm, p);
+    if d == NONE { return (false, z); }
+    let row = bm.inst_row.as_slice()[d as usize] as usize;
+    if m.ins_op.as_slice()[row] != ops.IR_T_SLICE_DOT_PTR || m.ins_opnd_n.as_slice()[row] < 1 {
+        return (false, z);
+    }
+    let s = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[row] as usize);
+    let ty = m.ins_ty.as_slice()[row];
+    if ty == NONE { return (false, z); }
+    let pointee = vtypes.pointee(m, ty);
+    if pointee == NONE || !vtypes.in_range(m, pointee) { return (false, z); }
+    let parts = slice_ptr_parts(m, bm, s);
+    if !parts.ok { return (false, z); }
+    let elem_ok = if parts.is_str then vtypes.is_key(m, pointee, types.TK_INT, 0, types.W_8) else parts.elem == pointee;
+    return (elem_ok, s);
+}
+
+fn has_aggregate_elems(m: &model.Module, bm: &bfacts_fold.BodyMap, s: bfacts_fold.Opnd) -> bool {
+    let parts = slice_ptr_parts(m, bm, s);
+    if !parts.ok || parts.is_str || !vtypes.in_range(m, parts.elem) { return false; }
+    let et = m.types.tag_of(parts.elem);
+    return et == types.TK_ARRAY || et == types.TK_SLICE;
+}
+
+fn len_of_ptr(m: &model.Module, bm: &bfacts_fold.BodyMap, p: bfacts_fold.Opnd) -> (bool, bool, u64) {
+    if p.kind != model.O_VALUE || (p.id as usize) >= bm.nv { return (false, false, 0); }
+    let pt = m.val_ty.as_slice()[bm.vlo + p.id as usize];
+    let (ok, _, _, _, _) = vtypes.mem_operand(m, pt);
+    if !ok { return (false, false, 0); }
+    let inner = m.types.b_of(pt);
+    if m.types.tag_of(inner) == types.TK_ARRAY {
+        return (true, true, vtypes.array_len(m, inner));
+    }
+    return (true, false, 0);
+}
+
+struct Uses {
+    ready: bool,
+    state: vec.Vec<u8>,
+    inst: vec.Vec<u32>,
+    pos: vec.Vec<u32>,
+}
+
+fn record_use(u: &mut Uses, o: bfacts_fold.Opnd, has_inst: bool, inst: u32, pos: u32) {
+    if o.kind != model.O_VALUE || (o.id as usize) >= u.state.len() { return; }
+    let idx = o.id as usize;
+    let st = u.state.as_slice()[idx];
+    if st == USE_NONE && has_inst {
+        u.state.as_mut_slice()[idx] = USE_ONE;
+        u.inst.as_mut_slice()[idx] = inst;
+        u.pos.as_mut_slice()[idx] = pos;
+    } else {
+        u.state.as_mut_slice()[idx] = USE_MANY;
+    }
+}
+
+fn ensure_uses(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses) {
+    if u.ready { return; }
+    u.ready = true;
+    u.state = col.filled(bm.nv, USE_NONE);
+    u.inst = col.filled(bm.nv, NONE);
+    u.pos = col.filled(bm.nv, 0u32);
+    for k in 0..bm.ni {
+        let row = bm.inst_row.as_slice()[k] as usize;
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        for pos in 0..m.ins_opnd_n.as_slice()[row] as usize {
+            record_use(u, bfacts_fold.opnd_at(m, ol + pos), true, k as% u32, pos as% u32);
+        }
+    }
+    for bi in 0..bm.nb {
+        let b = bm.blo + bi;
+        let tk = m.blk_tkind.as_slice()[b];
+        let top = m.blk_topnd.as_slice()[b];
+        if (tk == model.TM_CBR || tk == model.TM_SWITCH || tk == model.TM_RET) && top != NONE {
+            record_use(u, bfacts_fold.opnd_at(m, top as usize), false, NONE, 0);
+        }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        let n_tgt = if tk == model.TM_BR then (if tn >= 1 then 1usize else 0usize) else if tk == model.TM_CBR then (if tn >= 2 then 2usize else tn) else if tk == model.TM_SWITCH then tn else 0usize;
+        for t in tl..tl + n_tgt {
+            let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            for x in tol..tol + m.tgt_opnd_n.as_slice()[t] as usize {
+                record_use(u, bfacts_fold.opnd_at(m, x), false, NONE, 0);
+            }
+        }
+    }
+}
+
+fn sole_use(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses, v: u32) -> (bool, u32, usize) {
+    ensure_uses(m, bm, u);
+    if (v as usize) >= u.state.len() || u.state.as_slice()[v as usize] != USE_ONE {
+        return (false, NONE, 0);
+    }
+    return (true, u.inst.as_slice()[v as usize], u.pos.as_slice()[v as usize] as usize);
+}
+
+fn sole_use_of_inst(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses, inst: u32) -> (bool, u32, usize) {
+    if (inst as usize) >= bm.ni { return (false, NONE, 0); }
+    let r = m.ins_res.as_slice()[bm.inst_row.as_slice()[inst as usize] as usize];
+    if r == NONE { return (false, NONE, 0); }
+    return sole_use(m, bm, u, r);
+}
+
+fn is_len_of(m: &model.Module, bm: &bfacts_fold.BodyMap, n: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64) -> bool {
+    if has_len {
+        let (ok, k) = konst(m, bm, n);
+        return ok && k <= arr_len;
+    }
+    let d = def_inst_of(bm, n);
+    if d == NONE { return false; }
+    let row = bm.inst_row.as_slice()[d as usize] as usize;
+    if m.ins_op.as_slice()[row] != ops.IR_T_SLICE_DOT_LEN || m.ins_opnd_n.as_slice()[row] < 1 {
+        return false;
+    }
+    let a0 = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[row] as usize);
+    return a0.kind == p.kind && a0.id == p.id;
+}
+
+fn checked_add_u64(a: u64, b: u64) -> (bool, u64) {
+    let s = a +% b;
+    return (s >= a, s);
+}
+
+fn is_vec_lim(m: &model.Module, bm: &bfacts_fold.BodyMap, lim: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, lanes: u64) -> bool {
+    if lanes == 0 { return false; }
+    if has_len {
+        let (ok_k, k) = konst(m, bm, lim);
+        if ok_k {
+            let (ok_e, end) = checked_add_u64(k, lanes - 1);
+            return ok_e && end <= arr_len;
+        }
+    }
+    let d = def_inst_of(bm, lim);
+    if d == NONE { return false; }
+    let row = bm.inst_row.as_slice()[d as usize] as usize;
+    if m.ins_op.as_slice()[row] != ops.IR_T_SUB_DOT_SAT || m.ins_opnd_n.as_slice()[row] != 2 {
+        return false;
+    }
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let (ok_c, c) = konst(m, bm, bfacts_fold.opnd_at(m, ol + 1));
+    return ok_c && c == lanes - 1 && is_len_of(m, bm, bfacts_fold.opnd_at(m, ol), p, has_len, arr_len);
+}
+
+fn is_u64_unsigned(m: &model.Module, bm: &bfacts_fold.BodyMap, inst: u32) -> bool {
+    let t = m.ins_ty.as_slice()[bm.inst_row.as_slice()[inst as usize] as usize];
+    if t == NONE || !vtypes.in_range(m, t) || m.types.tag_of(t) != types.TK_INT { return false; }
+    let b = m.types.b_of(t);
+    return m.types.a_of(t) == 0 && (b == types.W_64 || b == types.W_SIZE);
+}
+
+fn inst_arg(m: &model.Module, bm: &bfacts_fold.BodyMap, inst: u32, pos: usize) -> (bool, bfacts_fold.Opnd) {
+    let row = bm.inst_row.as_slice()[inst as usize] as usize;
+    if pos >= m.ins_opnd_n.as_slice()[row] as usize {
+        return (false, bfacts_fold.Opnd.{ kind: 0, id: 0 });
+    }
+    return (true, bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[row] as usize + pos));
+}
+
+fn align_to_form(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses, m_inst: u32, s: bfacts_fold.Opnd, al: u32) -> bool {
+    if al == 0 || (al & (al - 1)) != 0 || al > vtypes.MAX_SLICE_ALIGN { return false; }
+    let (ok_e, e, _) = sole_use_of_inst(m, bm, u, m_inst);
+    if !ok_e || m.ins_op.as_slice()[bm.inst_row.as_slice()[e as usize] as usize] != ops.IR_T_ENUM_DOT_MAKE {
+        return false;
+    }
+    let (ok_sel, sel, sel_pos) = sole_use_of_inst(m, bm, u, e);
+    if !ok_sel || sel_pos != 1 || m.ins_op.as_slice()[bm.inst_row.as_slice()[sel as usize] as usize] != ops.IR_T_KW_SELECT {
+        return false;
+    }
+    let (ok_c, c_op) = inst_arg(m, bm, sel, 0);
+    let eq = if ok_c then def_inst_of(bm, c_op) else NONE;
+    if eq == NONE || m.ins_op.as_slice()[bm.inst_row.as_slice()[eq as usize] as usize] != ops.IR_T_KW_EQ { return false; }
+    let (ok_eq1, eq1) = inst_arg(m, bm, eq, 1);
+    let (ok_z, z_val) = if ok_eq1 then konst(m, bm, eq1) else (false, 0u64);
+    if !ok_z || z_val != 0 { return false; }
+
+    let (ok_eq0, eq0) = inst_arg(m, bm, eq, 0);
+    let rem = if ok_eq0 then def_inst_of(bm, eq0) else NONE;
+    if rem == NONE || m.ins_op.as_slice()[bm.inst_row.as_slice()[rem as usize] as usize] != ops.IR_T_KW_REM || !is_u64_unsigned(m, bm, rem) {
+        return false;
+    }
+    let (ok_r1, r1) = inst_arg(m, bm, rem, 1);
+    let (ok_a, a_val) = if ok_r1 then konst(m, bm, r1) else (false, 0u64);
+    if !ok_a || a_val != (al as u64) { return false; }
+
+    let (ok_r0, r0) = inst_arg(m, bm, rem, 0);
+    let addr = if ok_r0 then def_inst_of(bm, r0) else NONE;
+    if addr == NONE || m.ins_op.as_slice()[bm.inst_row.as_slice()[addr as usize] as usize] != ops.IR_T_KW_CAST || !is_u64_unsigned(m, bm, addr) {
+        return false;
+    }
+    let (ok_a0, a0) = inst_arg(m, bm, addr, 0);
+    if !ok_a0 { return false; }
+    let (ok_ep, s_ep) = elem_ptr_of(m, bm, a0);
+    return ok_ep && s_ep.kind == s.kind && s_ep.id == s.id;
+}
+
+fn rebuild_type_ok(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses, m_inst: u32, s: bfacts_fold.Opnd) -> bool {
+    let src = slice_ptr_parts(m, bm, s);
+    let dst_ty = m.ins_ty.as_slice()[bm.inst_row.as_slice()[m_inst as usize] as usize];
+    let dst = if dst_ty != NONE then slice_ptr_parts_ty(m, dst_ty) else NO_PARTS;
+    if !src.ok || !dst.ok { return false; }
+    let raw_upgrade = dst.is_mut && !src.is_mut;
+    if raw_upgrade && !(src.raw && dst.raw) { return false; }
+    if src.is_str && dst.is_str { return true; }
+    if src.is_str || dst.is_str { return false; }
+    if src.elem != dst.elem { return false; }
+    if raw_upgrade {
+        return src.has_al == dst.has_al && (!src.has_al || src.al == dst.al);
+    }
+    if !dst.has_al { return true; }
+    if src.has_al && src.al == dst.al { return true; }
+    return align_to_form(m, bm, u, m_inst, s, dst.al);
+}
+
+fn elem_ptr_use(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses, user: u32, pos: usize, s: bfacts_fold.Opnd) -> bool {
+    if pos != 0 { return false; }
+    let row = bm.inst_row.as_slice()[user as usize] as usize;
+    let op = m.ins_op.as_slice()[row];
+    if op == ops.IR_T_ADDR_DOT_ELEM || op == ops.IR_T_VEC_DOT_LOAD || op == ops.IR_T_VEC_DOT_STORE || is_prefetch_op(op) {
+        return true;
+    }
+    let on = m.ins_opnd_n.as_slice()[row] as usize;
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let ck = vtypes.cast_kind(op);
+    if ck != 255 {
+        let t = m.ins_ty.as_slice()[row];
+        if t == NONE || !vtypes.in_range(m, t) { return false; }
+        let tag = m.types.tag_of(t);
+        if tag == types.TK_INT { return true; }
+        if tag == types.TK_PTR && m.types.a_of(t) == 1 && ck == vtypes.C_EXACT && on >= 1 {
+            let cast_elem = m.types.b_of(t);
+            let arg0 = bfacts_fold.opnd_at(m, ol);
+            if arg0.kind != model.O_VALUE || (arg0.id as usize) >= bm.nv { return false; }
+            let pt = m.val_ty.as_slice()[bm.vlo + arg0.id as usize];
+            if !vtypes.in_range(m, pt) { return false; }
+            let ptag = m.types.tag_of(pt);
+            if (ptag != types.TK_REF && ptag != types.TK_PTR) || m.types.b_of(pt) != cast_elem { return false; }
+            let (ok_su, m_inst, mpos) = sole_use_of_inst(m, bm, u, user);
+            if !ok_su || mpos != 0 { return false; }
+            let mrow = bm.inst_row.as_slice()[m_inst as usize] as usize;
+            if m.ins_op.as_slice()[mrow] != ops.IR_T_SLICE_DOT_MAKE || m.ins_opnd_n.as_slice()[mrow] < 2 { return false; }
+            let len_op = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[mrow] as usize + 1);
+            return is_len_of(m, bm, len_op, s, false, 0) && rebuild_type_ok(m, bm, u, m_inst, s);
+        }
+        return false;
+    }
+    if op == ops.IR_T_SLICE_DOT_MAKE && on >= 2 {
+        return is_len_of(m, bm, bfacts_fold.opnd_at(m, ol + 1), s, false, 0) && rebuild_type_ok(m, bm, u, user, s);
+    }
+    return false;
+}
+
+fn compute_elem_ptr_misuse(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses) -> vec.Vec<bool> {
+    let mut bad = col.filled(bm.ni, false);
+    for k in 0..bm.ni {
+        let row = bm.inst_row.as_slice()[k] as usize;
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        for pos in 0..m.ins_opnd_n.as_slice()[row] as usize {
+            let d = def_inst_of(bm, bfacts_fold.opnd_at(m, ol + pos));
+            if d == NONE { continue; }
+            let drow = bm.inst_row.as_slice()[d as usize] as usize;
+            if m.ins_op.as_slice()[drow] != ops.IR_T_SLICE_DOT_PTR { continue; }
+            let ok = m.ins_opnd_n.as_slice()[drow] >= 1 && elem_ptr_use(m, bm, u, k as% u32, pos, bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[drow] as usize));
+            if !ok { bad.as_mut_slice()[d as usize] = true; }
+        }
+    }
+    for bi in 0..bm.nb {
+        let b = bm.blo + bi;
+        let tk = m.blk_tkind.as_slice()[b];
+        let top = m.blk_topnd.as_slice()[b];
+        if (tk == model.TM_CBR || tk == model.TM_SWITCH || tk == model.TM_RET) && top != NONE {
+            let d = def_inst_of(bm, bfacts_fold.opnd_at(m, top as usize));
+            if d != NONE && m.ins_op.as_slice()[bm.inst_row.as_slice()[d as usize] as usize] == ops.IR_T_SLICE_DOT_PTR {
+                bad.as_mut_slice()[d as usize] = true;
+            }
+        }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        let n_tgt = if tk == model.TM_BR then (if tn >= 1 then 1usize else 0usize) else if tk == model.TM_CBR then (if tn >= 2 then 2usize else tn) else if tk == model.TM_SWITCH then tn else 0usize;
+        for t in tl..tl + n_tgt {
+            let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            for x in tol..tol + m.tgt_opnd_n.as_slice()[t] as usize {
+                let d = def_inst_of(bm, bfacts_fold.opnd_at(m, x));
+                if d != NONE && m.ins_op.as_slice()[bm.inst_row.as_slice()[d as usize] as usize] == ops.IR_T_SLICE_DOT_PTR {
+                    bad.as_mut_slice()[d as usize] = true;
+                }
+            }
+        }
+    }
+    return bad;
+}
+
+fn unsafe_root(m: &model.Module, bm: &bfacts_fold.BodyMap, memo: &mut vec.Vec<u8>, p: bfacts_fold.Opnd) -> bool {
+    if p.kind != model.O_VALUE || (p.id as usize) >= bm.nv { return false; }
+    if memo.len() == 0 { *memo = col.filled(bm.nv, UR_UNKNOWN); }
+    let mut v = p.id;
+    let mut chain = vec.Vec::<u32>.new();
+    let mut answer = false;
+    loop {
+        let st = memo.as_slice()[v as usize];
+        if st == UR_YES {
+            answer = true;
+            break;
+        }
+        if st != UR_UNKNOWN { break; }
+        memo.as_mut_slice()[v as usize] = UR_WALKING;
+        chain.push(v);
+        let d = bm.def_inst.as_slice()[v as usize];
+        if d == NONE { break; }
+        let row = bm.inst_row.as_slice()[d as usize] as usize;
+        let op = m.ins_op.as_slice()[row];
+        if op == ops.IR_T_KW_LOAD || op == ops.IR_T_KW_CALL || op == ops.IR_T_CALL_DOT_IND {
+            answer = true;
+            break;
+        }
+        if vtypes.cast_kind(op) == 255 || m.ins_opnd_n.as_slice()[row] < 1 { break; }
+        let a = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[row] as usize);
+        if a.kind != model.O_VALUE || (a.id as usize) >= bm.nv { break; }
+        let at = m.val_ty.as_slice()[bm.vlo + a.id as usize];
+        let tag = m.types.tag_of(at);
+        if tag != types.TK_REF && tag != types.TK_PTR { break; }
+        v = a.id;
+    }
+    let mark = if answer then UR_YES else UR_NO;
+    for k in 0..chain.len() {
+        memo.as_mut_slice()[chain.as_slice()[k] as usize] = mark;
+    }
+    return answer;
+}
+
+fn elem_base(m: &model.Module, bm: &bfacts_fold.BodyMap, memo: &mut vec.Vec<u8>, p: bfacts_fold.Opnd) -> (u8, bfacts_fold.Opnd, bool, u64) {
+    let z = bfacts_fold.Opnd.{ kind: 0, id: 0 };
+    let dp = def_inst_of(bm, p);
+    if dp != NONE && m.ins_op.as_slice()[bm.inst_row.as_slice()[dp as usize] as usize] == ops.IR_T_SLICE_DOT_PTR {
+        let (ok_ep, s) = elem_ptr_of(m, bm, p);
+        if ok_ep && !has_aggregate_elems(m, bm, s) { return (EB_OBJECT, s, false, 0); }
+        return (EB_UNKNOWN, z, false, 0);
+    }
+    let (ok_l, has_l, arr_l) = len_of_ptr(m, bm, p);
+    if ok_l { return (EB_OBJECT, p, has_l, arr_l); }
+    if p.kind == model.O_VALUE && (p.id as usize) < bm.nv && vtypes.elem_ptr_operand(m, m.val_ty.as_slice()[bm.vlo + p.id as usize]).0 && unsafe_root(m, bm, memo, p) {
+        return (EB_RAW, z, false, 0);
+    }
+    return (EB_UNKNOWN, z, false, 0);
+}
+
+fn only_slice_base(m: &model.Module, bm: &bfacts_fold.BodyMap, i: u32) -> bool {
+    let r_id = m.ins_res.as_slice()[bm.inst_row.as_slice()[i as usize] as usize];
+    if r_id == NONE { return false; }
+    let mut used = false;
+    for k in 0..bm.ni {
+        let row = bm.inst_row.as_slice()[k] as usize;
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        let op = m.ins_op.as_slice()[row];
+        for pos in 0..m.ins_opnd_n.as_slice()[row] as usize {
+            if m.opnd_kind.as_slice()[ol + pos] == model.O_VALUE && m.opnd_id.as_slice()[ol + pos] == r_id {
+                if op != ops.IR_T_SLICE_DOT_MAKE || pos != 0 { return false; }
+                used = true;
+            }
+        }
+    }
+    for bi in 0..bm.nb {
+        let b = bm.blo + bi;
+        let tk = m.blk_tkind.as_slice()[b];
+        let top = m.blk_topnd.as_slice()[b];
+        if (tk == model.TM_CBR || tk == model.TM_SWITCH || tk == model.TM_RET) && top != NONE {
+            if m.opnd_kind.as_slice()[top as usize] == model.O_VALUE && m.opnd_id.as_slice()[top as usize] == r_id { return false; }
+        }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        let n_tgt = if tk == model.TM_BR then (if tn >= 1 then 1usize else 0usize) else if tk == model.TM_CBR then (if tn >= 2 then 2usize else tn) else if tk == model.TM_SWITCH then tn else 0usize;
+        for t in tl..tl + n_tgt {
+            let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            for x in tol..tol + m.tgt_opnd_n.as_slice()[t] as usize {
+                if m.opnd_kind.as_slice()[x] == model.O_VALUE && m.opnd_id.as_slice()[x] == r_id { return false; }
+            }
+        }
+    }
+    return used;
+}
+
+pub fn inst_dominates(bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, a: u32, b: u32) -> bool {
+    let ba = bm.block_of.as_slice()[a as usize];
+    let bb = bm.block_of.as_slice()[b as usize];
+    return if ba == bb then a < b else g.dominates(ba as usize, bb as usize);
+}
+
+fn target_ok(m: &model.Module, bm: &bfacts_fold.BodyMap, n: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> bool {
+    return if is_vec then is_vec_lim(m, bm, n, p, has_len, arr_len, lanes) else is_len_of(m, bm, n, p, has_len, arr_len);
+}
+
+fn dominating_check(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, checks: &[u32], i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
+    for k in 0..checks.len() {
+        let c = checks[k];
+        let row = bm.inst_row.as_slice()[c as usize] as usize;
+        if m.ins_opnd_n.as_slice()[row] < 2 { continue; }
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        let a0 = bfacts_fold.opnd_at(m, ol);
+        if a0.kind != idx.kind || a0.id != idx.id { continue; }
+        let a1 = bfacts_fold.opnd_at(m, ol + 1);
+        if target_ok(m, bm, a1, p, has_len, arr_len, is_vec, lanes) && inst_dominates(bm, g, c, i) {
+            return c;
+        }
+    }
+    return NONE;
+}
+
+fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
+    if !unsigned_op(m, bm, idx) { return NONE; }
+    let mut t = bm.block_of.as_slice()[i as usize] as usize;
+    while t < g.nb {
+        let (ok_e, top, pol) = g.edge_cond(m, bm.blo, t);
+        if ok_e && pol {
+            let d = g.single_from.as_slice()[t];
+            let ci = def_inst_of(bm, bfacts_fold.opnd_at(m, top as usize));
+            if ci != NONE {
+                let row = bm.inst_row.as_slice()[ci as usize] as usize;
+                if m.ins_op.as_slice()[row] == ops.IR_T_KW_LT && m.ins_opnd_n.as_slice()[row] >= 2 {
+                    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+                    let a0 = bfacts_fold.opnd_at(m, ol);
+                    let a1 = bfacts_fold.opnd_at(m, ol + 1);
+                    if a0.kind == idx.kind && a0.id == idx.id && target_ok(m, bm, a1, p, has_len, arr_len, is_vec, lanes) {
+                        return d;
+                    }
+                }
+            }
+        }
+        let parent = g.idom.as_slice()[t];
+        if parent == NONE || parent as usize == t { break; }
+        t = parent as usize;
+    }
+    return NONE;
+}
+
+fn non_negative(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, t: bfacts_fold.Term) -> bool {
+    if unsigned_op(m, bm, idx) || konst(m, bm, idx).0 { return true; }
+    return bfacts.prove_le(bm, fg, g, i, bfacts_fold.term_const(0), t).kind != bfacts.PR_NONE;
+}
+
+fn vec_lanes(m: &model.Module, bm: &bfacts_fold.BodyMap, i: u32, op: u16) -> u64 {
+    let row = bm.inst_row.as_slice()[i as usize] as usize;
+    let mut vt = NONE;
+    if is_vec_store_op(op) {
+        if m.ins_opnd_n.as_slice()[row] < 3 { return 0; }
+        let a2 = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[row] as usize + 2);
+        if a2.kind != model.O_VALUE || (a2.id as usize) >= bm.nv { return 0; }
+        vt = m.val_ty.as_slice()[bm.vlo + a2.id as usize];
+    } else {
+        vt = m.ins_ty.as_slice()[row];
+    }
+    if vt == NONE { return 0; }
+    let (ok, _, _, n) = vtypes.vec_shape(m, vt);
+    return if ok then n as u64 else 0u64;
+}
+
+fn access_kind(m: &model.Module, bm: &bfacts_fold.BodyMap, memo: &mut vec.Vec<u8>, i: u32) -> (bool, u8) {
+    let row = bm.inst_row.as_slice()[i as usize] as usize;
+    let op = m.ins_op.as_slice()[row];
+    let on = m.ins_opnd_n.as_slice()[row] as usize;
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    if op == ops.IR_T_ADDR_DOT_ELEM {
+        if on < 1 { return (false, 0); }
+        return (elem_base(m, bm, memo, bfacts_fold.opnd_at(m, ol)).0 != EB_RAW, AK_ELEM);
+    }
+    if op == ops.IR_T_SLICE_DOT_PTR { return (true, AK_ELEM_PTR); }
+    if op == ops.IR_T_KW_GET || op == ops.IR_T_KW_SET {
+        if on < 1 { return (false, 0); }
+        let a0 = bfacts_fold.opnd_at(m, ol);
+        if a0.kind != model.O_VALUE || (a0.id as usize) >= bm.nv { return (false, 0); }
+        let at = m.val_ty.as_slice()[bm.vlo + a0.id as usize];
+        if !vtypes.in_range(m, at) || m.types.tag_of(at) != types.TK_ARRAY { return (false, 0); }
+        return (true, if op == ops.IR_T_KW_GET then AK_GET else AK_SET);
+    }
+    if is_vec_mem_op(op) { return (true, AK_VECTOR); }
+    return (false, 0);
+}
+
+fn guard_of(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    g: &cfg.Cfg,
+    fg: &bfacts.FuncGraph,
+    checks: &[u32],
+    uses: &mut Uses,
+    memo: &mut vec.Vec<u8>,
+    misuse: &mut vec.Vec<bool>,
+    i: u32,
+    kind: u8,
+) -> (bool, u8, u32, Proof) {
+    let row = bm.inst_row.as_slice()[i as usize] as usize;
+    let op = m.ins_op.as_slice()[row];
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let on = m.ins_opnd_n.as_slice()[row] as usize;
+    if kind == AK_ELEM_PTR {
+        let r = m.ins_res.as_slice()[row];
+        if r == NONE || !elem_ptr_of(m, bm, bfacts_fold.opnd_val(r)).0 { return (false, 0, NONE, PROOF_ZERO); }
+        if misuse.len() == 0 { *misuse = compute_elem_ptr_misuse(m, bm, uses); }
+        return if !misuse.as_slice()[i as usize] then (true, GK_USES, NONE, PROOF_ZERO) else (false, 0, NONE, PROOF_ZERO);
+    }
+    if on < 2 { return (false, 0, NONE, PROOF_ZERO); }
+    let a0 = bfacts_fold.opnd_at(m, ol);
+    let idx = bfacts_fold.opnd_at(m, ol + 1);
+    if kind == AK_GET || kind == AK_SET {
+        if a0.kind != model.O_VALUE || (a0.id as usize) >= bm.nv { return (false, 0, NONE, PROOF_ZERO); }
+        let at = m.val_ty.as_slice()[bm.vlo + a0.id as usize];
+        if !vtypes.in_range(m, at) || m.types.tag_of(at) != types.TK_ARRAY { return (false, 0, NONE, PROOF_ZERO); }
+        let len = vtypes.array_len(m, at);
+        let (ok_k, k) = konst(m, bm, idx);
+        if ok_k {
+            return if k < len then (true, GK_PROOF, NONE, Proof.{ kind: PK_CONST, a: k, b: len, has_base: false, base: NONE }) else (false, 0, NONE, PROOF_ZERO);
+        }
+        return (true, GK_SELF, NONE, PROOF_ZERO);
+    }
+    if kind == AK_VECTOR && is_vec_self_checked(op) {
+        return (true, GK_SELF, NONE, PROOF_ZERO);
+    }
+    let (eb, p, has_len, arr_len) = elem_base(m, bm, memo, a0);
+    if eb != EB_OBJECT { return (false, 0, NONE, PROOF_ZERO); }
+    let is_vec = kind == AK_VECTOR;
+    let lanes = if is_vec then vec_lanes(m, bm, i, op) else 0u64;
+    if is_vec && lanes == 0 { return (false, 0, NONE, PROOF_ZERO); }
+    if has_len {
+        let (ok_k, k) = konst(m, bm, idx);
+        if ok_k {
+            if is_vec {
+                let (ok_e, end) = checked_add_u64(k, lanes);
+                if ok_e && end <= arr_len {
+                    return (true, GK_PROOF, NONE, Proof.{ kind: PK_CONST, a: k, b: arr_len, has_base: false, base: NONE });
+                }
+            } else if k < arr_len {
+                return (true, GK_PROOF, NONE, Proof.{ kind: PK_CONST, a: k, b: arr_len, has_base: false, base: NONE });
+            }
+        }
+    }
+    let c = dominating_check(m, bm, g, checks, i, idx, p, has_len, arr_len, is_vec, lanes);
+    if c != NONE { return (true, GK_CHECK, c, PROOF_ZERO); }
+    if !is_vec {
+        let (ok_z, kz) = konst(m, bm, idx);
+        if ok_z && kz == 0 && only_slice_base(m, bm, i) {
+            return (true, GK_PROOF, NONE, Proof.{ kind: PK_SLICE_BASE, a: 0, b: 0, has_base: false, base: NONE });
+        }
+    }
+    let br = loop_bound(m, bm, g, i, idx, p, has_len, arr_len, is_vec, lanes);
+    if br != NONE {
+        let pk = if is_vec then PK_CHUNK_LOOP else PK_LOOP_BOUND;
+        return (true, GK_PROOF, NONE, Proof.{ kind: pk, a: if is_vec then 0u64 else br as u64, b: 0, has_base: false, base: NONE });
+    }
+    let (ok_n, n_term) = if has_len then (true, bfacts_fold.term_const(arr_len)) else bfacts_fold.slice_len_term(m, bm, p);
+    if !ok_n { return (false, 0, NONE, PROOF_ZERO); }
+    let (ok_t, t) = bfacts_fold.fold_no_emit(m, bm, idx);
+    if !ok_t || !non_negative(m, bm, fg, g, i, idx, t) { return (false, 0, NONE, PROOF_ZERO); }
+    let mut query_t = t;
+    if is_vec {
+        let (ok_l, last) = bfacts_fold.term_plus(t, arith.i128_from_u64(lanes - 1));
+        if !ok_l { return (false, 0, NONE, PROOF_ZERO); }
+        query_t = last;
+    }
+    let mut dummy = vec.Vec::<u32>.new();
+    let pr = bfacts.prove_lt(bm, fg, g, i, query_t, n_term, false, &mut dummy);
+    if pr.kind != bfacts.PR_NONE { return (true, GK_PROOF, NONE, proof_from_bfacts(pr)); }
+    if !is_vec && only_slice_base(m, bm, i) && bfacts.prove_le(bm, fg, g, i, t, n_term).kind != bfacts.PR_NONE {
+        return (true, GK_PROOF, NONE, Proof.{ kind: PK_SLICE_START, a: 0, b: 0, has_base: false, base: NONE });
+    }
+    return (false, 0, NONE, PROOF_ZERO);
+}
+
+pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
+    if !has_access(m, bm.f) { return; }
+    let checks = collect_checks(m, bm, g);
+    let mut uses = Uses.{ ready: false, state: vec.Vec::<u8>.new(), inst: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new() };
+    let mut memo = vec.Vec::<u8>.new();
+    let mut misuse = vec.Vec::<bool>.new();
+    for qi in 0..bm.ni {
+        let i = qi as% u32;
+        let (is_acc, kind) = access_kind(m, bm, &mut memo, i);
+        if !is_acc { continue; }
+        let bk = bm.block_of.as_slice()[qi] as usize;
+        if bk >= g.nb || !g.reach.as_slice()[bk] { continue; }
+        let (guarded, gk, gval, pr) = guard_of(m, bm, g, fg, checks.as_slice(), &mut uses, &mut memo, &mut misuse, i, kind);
+        if guarded {
+            out_ok.func.push(bm.f as% u32);
+            out_ok.inst.push(i);
+            out_ok.kind.push(kind);
+            out_ok.guard_kind.push(gk);
+            out_ok.guard_val.push(gval);
+            out_ok.pkind.push(pr.kind);
+            out_ok.pa.push(pr.a);
+            out_ok.pb.push(pr.b);
+            out_ok.phas_base.push(pr.has_base);
+            out_ok.pbase.push(pr.base);
+        } else {
+            out_bad.func.push(bm.f as% u32);
+            out_bad.inst.push(i);
+            out_bad.kind.push(kind);
+        }
+    }
+}
+
+pub fn audit_func(m: &model.Module, f: usize, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
+    if f >= m.fns() || !m.has_body(f) || !has_access(m, f) { return; }
+    let bm = bfacts_fold.body_map(m, f);
+    audit_func_with_bm(m, &bm, g, fg, out_ok, out_bad);
+}
+
+pub fn audit_module(m: &model.Module, cl: &witness.Claims) -> (Accesses, Unguardeds) {
+    let mut ok = accesses_new();
+    let mut bad = unguardeds_new();
+    let mut ca = bfacts.cache_new();
+    for f in 0..m.fns() {
+        if !m.has_body(f) || !has_access(m, f) { continue; }
+        let g = cfg.of(m, f);
+        let bm = bfacts_fold.body_map(m, f);
+        let fg = bfacts.build(m, &bm, &g, cl, &mut ca);
+        audit_func_with_bm(m, &bm, &g, &fg, &mut ok, &mut bad);
+    }
+    return (ok, bad);
+}

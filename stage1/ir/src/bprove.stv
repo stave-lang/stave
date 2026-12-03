@@ -1,0 +1,926 @@
+// Bounds-check and contract prover/refuter (`prove_func`, `prove_module`, `analyze_func`,
+// `analyze_module`): eliminates redundant `check.bounds` and contract checks via twin
+// dominance, loop bounds, and difference-constraint chains, summarizes/decides calls, and emits
+// witnesses accepted by `wcheck` and `wremove`.
+import arith;
+import baudit;
+import bfacts;
+import bfacts_fold;
+import bsummary;
+import cfg;
+import generated.ir_text_terminals as ops;
+import known;
+import model;
+import prims.col;
+import prims.perm;
+import prims.sort;
+import std.idx;
+import std.vec;
+import witness;
+
+const NONE: u32 = idx.NONE;
+const U64_MAX: u64 = 0xffff_ffff_ffff_ffff;
+
+pub const PK_CONST: u8 = baudit.PK_CONST;
+pub const PK_SLICE_BASE: u8 = baudit.PK_SLICE_BASE;
+pub const PK_SLICE_START: u8 = baudit.PK_SLICE_START;
+pub const PK_LOOP_BOUND: u8 = baudit.PK_LOOP_BOUND;
+pub const PK_DOMINATED: u8 = baudit.PK_DOMINATED;
+pub const PK_CHUNK_LOOP: u8 = baudit.PK_CHUNK_LOOP;
+pub const PK_LEN_EQ: u8 = baudit.PK_LEN_EQ;
+pub const PK_OFFSET: u8 = baudit.PK_OFFSET;
+pub const PK_CLAUSE: u8 = baudit.PK_CLAUSE;
+
+pub const CL_REQ: u8 = bfacts_fold.CL_REQ;
+pub const CL_ENS: u8 = bfacts_fold.CL_ENS;
+
+const VP_NONE: u8 = 0;
+const VP_PROVED: u8 = 1;
+const VP_REFUTED: u8 = 2;
+
+pub struct Proved {
+    pub w: witness.FnWitness,
+    pub pkind: vec.Vec<u8>,
+    pub pa: vec.Vec<u64>,
+    pub pb: vec.Vec<u64>,
+    pub phas_base: vec.Vec<bool>,
+    pub pbase: vec.Vec<u32>,
+    pub ref_clause: vec.Vec<u8>,
+}
+
+struct HeadItem {
+    idx_key: u64,
+    lkey: u64,
+    kind: u8,
+    at: u32,
+    branch: u32,
+    bound: u64,
+}
+
+impl Copy for HeadItem {}
+
+struct HeadStack {
+    head: u32,
+    branch: u32,
+    bound: u64,
+    best_head: u32,
+    best_branch: u32,
+    best_bound: u64,
+}
+
+impl Copy for HeadStack {}
+
+pub fn empty_proved(f: u32) -> Proved {
+    return Proved.{
+        w: bfacts_fold.empty_witness_raw(f),
+        pkind: vec.Vec::<u8>.new(),
+        pa: vec.Vec::<u64>.new(),
+        pb: vec.Vec::<u64>.new(),
+        phas_base: vec.Vec::<bool>.new(),
+        pbase: vec.Vec::<u32>.new(),
+        ref_clause: vec.Vec::<u8>.new(),
+    };
+}
+
+pub fn proved_proof(p: &Proved, row: usize) -> baudit.Proof {
+    return baudit.Proof.{
+        kind: p.pkind.as_slice()[row],
+        a: p.pa.as_slice()[row],
+        b: p.pb.as_slice()[row],
+        has_base: p.phas_base.as_slice()[row],
+        base: p.pbase.as_slice()[row],
+    };
+}
+
+fn push_proved_row(p: &mut Proved, inst: u32, site: u32, elo: u32, en: u32, alo: u32, an: u32, pr: baudit.Proof) {
+    p.w.rm_inst.push(inst);
+    p.w.rm_site.push(site);
+    p.w.rm_elo.push(elo);
+    p.w.rm_en.push(en);
+    p.w.rm_alo.push(alo);
+    p.w.rm_an.push(an);
+    p.pkind.push(pr.kind);
+    p.pa.push(pr.a);
+    p.pb.push(pr.b);
+    p.phas_base.push(pr.has_base);
+    p.pbase.push(pr.base);
+}
+
+fn len_read(m: &model.Module, bm: &bfacts_fold.BodyMap, v: u32) -> (bool, u32, u32) {
+    let d = if (v as usize) < bm.nv then bm.def_inst.as_slice()[v as usize] else NONE;
+    if d == NONE { return (false, 0, 0); }
+    let row = bm.inst_row.as_slice()[d as usize] as usize;
+    if m.ins_op.as_slice()[row] != ops.IR_T_SLICE_DOT_LEN || m.ins_opnd_n.as_slice()[row] != 1 {
+        return (false, 0, 0);
+    }
+    let a = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[row] as usize);
+    if a.kind != model.O_VALUE { return (false, 0, 0); }
+    return (true, d, a.id);
+}
+
+fn same_key(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> u64 {
+    if o.kind == model.O_VALUE {
+        let (ok, _, s) = len_read(m, bm, o.id);
+        if ok { return (5u64 << 32) | (s as u64); }
+        return o.id as u64;
+    }
+    return ((o.kind as u64) << 32) | (o.id as u64);
+}
+
+fn refine_perm(ord: &mut vec.Vec<u32>, keys: &[u64]) {
+    let cur = perm.gather(keys, ord.as_slice());
+    let step = sort.sort_perm(cur.as_slice());
+    *ord = perm.gather(ord.as_slice(), step.as_slice());
+}
+
+fn bridge(m: &model.Module, bm: &bfacts_fold.BodyMap, a: bfacts_fold.Opnd, b: bfacts_fold.Opnd, w: &mut witness.FnWitness) -> bool {
+    if a.kind == b.kind && a.id == b.id { return true; }
+    if a.kind != model.O_VALUE || b.kind != model.O_VALUE { return false; }
+    let (ok_a, da, sa) = len_read(m, bm, a.id);
+    let (ok_b, db, sb) = len_read(m, bm, b.id);
+    if !ok_a || !ok_b || sa != sb { return false; }
+    bfacts_fold.push_edge(w, witness.ND_VAL, a.id, 0, witness.ND_LEN, sa, 0, arith.I128_ZERO, witness.SRC_SLICE_LEN, da, 0, 1);
+    bfacts_fold.push_edge(w, witness.ND_LEN, sa, 0, witness.ND_VAL, b.id, 0, arith.I128_ZERO, witness.SRC_SLICE_LEN, db, 0, 1);
+    return true;
+}
+
+fn less_edge(m: &model.Module, bm: &bfacts_fold.BodyMap, c_idx: bfacts_fold.Opnd, c_n: bfacts_fold.Opnd, x: bfacts_fold.Opnd, y: bfacts_fold.Opnd, sk: u8, sa: u32, w: &mut witness.FnWitness) -> bool {
+    if !bridge(m, bm, c_idx, x, w) { return false; }
+    let (ok_wx, fkx, fax, fbx, kx) = bfacts_fold.written(m, bm, x);
+    let (ok_wy, fky, fay, fby, ky) = bfacts_fold.written(m, bm, y);
+    if !ok_wx || !ok_wy { return false; }
+    let (ok_w1, w1) = arith.i128_checked_sub(ky, kx);
+    let (ok_w2, w_val) = if ok_w1 then arith.i128_checked_sub(w1, arith.I128_ONE) else (false, arith.I128_ZERO);
+    if !ok_w2 { return false; }
+    bfacts_fold.push_edge(w, fkx, fax, fbx, fky, fay, fby, w_val, sk, sa, 0, 1);
+    if !baudit.konst(m, bm, y).0 || !baudit.konst(m, bm, c_n).0 {
+        if !bridge(m, bm, y, c_n, w) { return false; }
+    }
+    return true;
+}
+
+fn twins(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, checks: &[u32]) -> vec.Vec<u32> {
+    let mut out = col.filled(checks.len(), NONE);
+    let mut r_idx = vec.Vec::<u64>.new();
+    let mut r_len = vec.Vec::<u64>.new();
+    let mut r_ord = vec.Vec::<u32>.new();
+    let mut r_inst = vec.Vec::<u32>.new();
+    let mut r_k = vec.Vec::<u32>.new();
+    for k in 0..checks.len() {
+        let i = checks[k];
+        let row = bm.inst_row.as_slice()[i as usize] as usize;
+        if m.ins_opnd_n.as_slice()[row] != 2 { continue; }
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        let idx = bfacts_fold.opnd_at(m, ol);
+        let n = bfacts_fold.opnd_at(m, ol + 1);
+        if !(baudit.unsigned_op(m, bm, idx) || baudit.konst(m, bm, idx).0) { continue; }
+        if !(baudit.unsigned_op(m, bm, n) || baudit.konst(m, bm, n).0) { continue; }
+        r_idx.push(same_key(m, bm, idx));
+        r_len.push(same_key(m, bm, n));
+        r_ord.push(g.tin.as_slice()[bm.block_of.as_slice()[i as usize] as usize]);
+        r_inst.push(i);
+        r_k.push(k as% u32);
+    }
+    if r_k.len() < 2 { return out; }
+    // `checks` arrives ascending in instruction index, so stable composition keeps `(ord, i)` order.
+    let mut ord = sort.sort_perm(r_ord.as_slice());
+    refine_perm(&mut ord, r_len.as_slice());
+    refine_perm(&mut ord, r_idx.as_slice());
+    let mut above = vec.Vec::<u32>.new();
+    let mut has_grp = false;
+    let mut grp_i: u64 = 0;
+    let mut grp_n: u64 = 0;
+    for p in 0..ord.len() {
+        let s = ord.as_slice()[p] as usize;
+        let ik = r_idx.as_slice()[s];
+        let nk = r_len.as_slice()[s];
+        if !has_grp || ik != grp_i || nk != grp_n {
+            has_grp = true;
+            grp_i = ik;
+            grp_n = nk;
+            above.clear();
+        }
+        let i = r_inst.as_slice()[s];
+        while above.len() > 0 && !baudit.inst_dominates(bm, g, above.as_slice()[above.len() - 1], i) {
+            above.truncate(above.len() - 1);
+        }
+        if above.len() > 0 {
+            out.as_mut_slice()[r_k.as_slice()[s] as usize] = above.as_slice()[above.len() - 1];
+        }
+        above.push(i);
+    }
+    return out;
+}
+
+fn len_class_key(m: &model.Module, bm: &bfacts_fold.BodyMap, n: bfacts_fold.Opnd) -> u64 {
+    return if baudit.konst(m, bm, n).0 then U64_MAX else same_key(m, bm, n);
+}
+
+fn loop_heads(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, checks: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut found_br = col.filled(checks.len(), NONE);
+    let mut found_hd = col.filled(checks.len(), NONE);
+    let mut items = vec.Vec::<HeadItem>.new();
+    let mut k_idx = vec.Vec::<u64>.new();
+    let mut k_len = vec.Vec::<u64>.new();
+    let mut k_ord = vec.Vec::<u64>.new();
+    for t in 1..g.nb {
+        let (ok_e, top, pol) = g.edge_cond(m, bm.blo, t);
+        if !ok_e || !pol { continue; }
+        let ci = baudit.def_inst_of(bm, bfacts_fold.opnd_at(m, top as usize));
+        if ci == NONE { continue; }
+        let row = bm.inst_row.as_slice()[ci as usize] as usize;
+        if m.ins_op.as_slice()[row] != ops.IR_T_KW_LT || m.ins_opnd_n.as_slice()[row] != 2 { continue; }
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        let idx = bfacts_fold.opnd_at(m, ol);
+        let n = bfacts_fold.opnd_at(m, ol + 1);
+        if !baudit.unsigned_op(m, bm, idx) { continue; }
+        let (_, bound) = baudit.konst(m, bm, n);
+        let ik = same_key(m, bm, idx);
+        let lk = len_class_key(m, bm, n);
+        k_idx.push(ik);
+        k_len.push(lk);
+        k_ord.push((g.tin.as_slice()[t] as u64) << 1);
+        items.push(HeadItem.{ idx_key: ik, lkey: lk, kind: 0, at: t as% u32, branch: g.single_from.as_slice()[t], bound: bound });
+    }
+    if items.len() == 0 { return (found_br, found_hd); }
+    for k in 0..checks.len() {
+        let i = checks[k];
+        let row = bm.inst_row.as_slice()[i as usize] as usize;
+        if m.ins_opnd_n.as_slice()[row] != 2 { continue; }
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        let idx = bfacts_fold.opnd_at(m, ol);
+        let n = bfacts_fold.opnd_at(m, ol + 1);
+        let (_, bound) = baudit.konst(m, bm, n);
+        let ik = same_key(m, bm, idx);
+        let lk = len_class_key(m, bm, n);
+        let blk = bm.block_of.as_slice()[i as usize] as usize;
+        k_idx.push(ik);
+        k_len.push(lk);
+        k_ord.push(((g.tin.as_slice()[blk] as u64) << 1) | 1u64);
+        items.push(HeadItem.{ idx_key: ik, lkey: lk, kind: 1, at: k as% u32, branch: 0, bound: bound });
+    }
+    let mut ord = sort.sort_perm(k_ord.as_slice());
+    refine_perm(&mut ord, k_len.as_slice());
+    refine_perm(&mut ord, k_idx.as_slice());
+    let mut above = vec.Vec::<HeadStack>.new();
+    let mut has_grp = false;
+    let mut grp_i: u64 = 0;
+    let mut grp_n: u64 = 0;
+    for p in 0..ord.len() {
+        let it = items.as_slice()[ord.as_slice()[p] as usize];
+        if !has_grp || it.idx_key != grp_i || it.lkey != grp_n {
+            has_grp = true;
+            grp_i = it.idx_key;
+            grp_n = it.lkey;
+            above.clear();
+        }
+        let blk = if it.kind == 0 then it.at else bm.block_of.as_slice()[checks[it.at as usize] as usize];
+        while above.len() > 0 && !g.dominates(above.as_slice()[above.len() - 1].head as usize, blk as usize) {
+            above.truncate(above.len() - 1);
+        }
+        if it.kind == 0 {
+            let mut best_h = it.at;
+            let mut best_b = it.branch;
+            let mut best_k = it.bound;
+            if above.len() > 0 {
+                let top = above.as_slice()[above.len() - 1];
+                if top.best_bound <= it.bound {
+                    best_h = top.best_head;
+                    best_b = top.best_branch;
+                    best_k = top.best_bound;
+                }
+            }
+            above.push(HeadStack.{ head: it.at, branch: it.branch, bound: it.bound, best_head: best_h, best_branch: best_b, best_bound: best_k });
+        } else if above.len() > 0 {
+            let top = above.as_slice()[above.len() - 1];
+            if it.lkey != U64_MAX {
+                found_br.as_mut_slice()[it.at as usize] = top.branch;
+                found_hd.as_mut_slice()[it.at as usize] = top.head;
+            } else if top.best_bound <= it.bound {
+                found_br.as_mut_slice()[it.at as usize] = top.best_branch;
+                found_hd.as_mut_slice()[it.at as usize] = top.best_head;
+            }
+        }
+    }
+    return (found_br, found_hd);
+}
+
+fn check_proof(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    fg: &bfacts.FuncGraph,
+    g: &cfg.Cfg,
+    i: u32,
+    twin: u32,
+    head_br: u32,
+    head_blk: u32,
+    w: &mut witness.FnWitness,
+) -> (bool, baudit.Proof) {
+    let row = bm.inst_row.as_slice()[i as usize] as usize;
+    if m.ins_opnd_n.as_slice()[row] < 2 { return (false, baudit.PROOF_ZERO); }
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let idx = bfacts_fold.opnd_at(m, ol);
+    let n = bfacts_fold.opnd_at(m, ol + 1);
+    let (ok_k, k) = baudit.konst(m, bm, idx);
+    let (ok_l, l) = baudit.konst(m, bm, n);
+    if ok_k && ok_l && k < l {
+        return (true, baudit.Proof.{ kind: PK_CONST, a: k, b: l, has_base: false, base: NONE });
+    }
+    let start = w.e_fk.len();
+    if twin != NONE {
+        let trow = bm.inst_row.as_slice()[twin as usize] as usize;
+        if m.ins_opnd_n.as_slice()[trow] == 2 {
+            let tol = m.ins_opnd_lo.as_slice()[trow] as usize;
+            if less_edge(m, bm, idx, n, bfacts_fold.opnd_at(m, tol), bfacts_fold.opnd_at(m, tol + 1), witness.SRC_CHECK, twin, w) {
+                return (true, baudit.Proof.{ kind: PK_DOMINATED, a: twin as u64, b: 0, has_base: false, base: NONE });
+            }
+            bfacts_fold.truncate_edges(w, start);
+        }
+    }
+    if head_br != NONE {
+        let top = m.blk_topnd.as_slice()[bm.blo + head_br as usize];
+        let ci = if top != NONE then baudit.def_inst_of(bm, bfacts_fold.opnd_at(m, top as usize)) else NONE;
+        if ci != NONE {
+            let crow = bm.inst_row.as_slice()[ci as usize] as usize;
+            if m.ins_opnd_n.as_slice()[crow] == 2 {
+                let col_idx = m.ins_opnd_lo.as_slice()[crow] as usize;
+                if less_edge(m, bm, idx, n, bfacts_fold.opnd_at(m, col_idx), bfacts_fold.opnd_at(m, col_idx + 1), witness.SRC_BRANCH, head_blk, w) {
+                    return (true, baudit.Proof.{ kind: PK_LOOP_BOUND, a: head_br as u64, b: 0, has_base: false, base: NONE });
+                }
+                bfacts_fold.truncate_edges(w, start);
+            }
+        }
+    }
+    let (ok_t, t) = bfacts_fold.fold_no_emit(m, bm, idx);
+    if !ok_t { return (false, baudit.PROOF_ZERO); }
+    let mut path = vec.Vec::<u32>.new();
+    let (ok_tn, tn) = bfacts_fold.fold_no_emit(m, bm, n);
+    if ok_tn {
+        let pr = bfacts.prove_lt(bm, fg, g, i, t, tn, true, &mut path);
+        if pr.kind != bfacts.PR_NONE && bfacts.chain(m, bm, fg, idx, path.as_slice(), n, w) {
+            return (true, baudit.proof_from_bfacts(pr));
+        }
+        bfacts_fold.truncate_edges(w, start);
+    }
+    let (ok_sb, len_op, c) = bfacts_fold.sat_bound(m, bm, n);
+    if !ok_sb { return (false, baudit.PROOF_ZERO); }
+    let (ok_tc, tc) = bfacts_fold.term_plus(t, c);
+    let (ok_tl, tlen) = bfacts_fold.fold_no_emit(m, bm, len_op);
+    if !ok_tc || !ok_tl { return (false, baudit.PROOF_ZERO); }
+    path.clear();
+    let pr2 = bfacts.prove_lt(bm, fg, g, i, tc, tlen, true, &mut path);
+    if pr2.kind == bfacts.PR_NONE || !bfacts.chain(m, bm, fg, idx, path.as_slice(), len_op, w) {
+        bfacts_fold.truncate_edges(w, start);
+        return (false, baudit.PROOF_ZERO);
+    }
+    let (ok_w, fk, fa, fb, k_wr) = bfacts_fold.written(m, bm, len_op);
+    let (ok_ew, ew) = arith.i128_checked_sub(c, k_wr);
+    let d_lim = baudit.def_inst_of(bm, n);
+    if !ok_w || !ok_ew || d_lim == NONE {
+        bfacts_fold.truncate_edges(w, start);
+        return (false, baudit.PROOF_ZERO);
+    }
+    bfacts_fold.push_edge(w, fk, fa, fb, witness.ND_VAL, n.id, 0, ew, witness.SRC_SUB_SAT, d_lim, 0, 1);
+    return (true, baudit.proof_from_bfacts(pr2));
+}
+
+fn range_goal(m: &model.Module, bm: &bfacts_fold.BodyMap, goal: bfacts_fold.Goal, w: &mut witness.FnWitness) -> bool {
+    let strict_v = if goal.is_lt then arith.I128_ONE else arith.I128_ZERO;
+    let (ok_lo, c_lo) = bfacts_fold.small_const(m, bm, goal.lo);
+    if ok_lo && goal.hi.kind == model.O_VALUE {
+        let (ok_t, sgn, bits) = bfacts_fold.int_ty(m, bm, goal.hi.id);
+        if !ok_t { return false; }
+        let (min_v, _) = arith.i128_int_range(bits, sgn);
+        let (ok_req, req) = arith.i128_checked_add(c_lo, strict_v);
+        if ok_req && arith.i128_le(req, min_v) {
+            let (_, neg_min) = arith.i128_checked_neg(min_v);
+            bfacts_fold.push_edge(w, witness.ND_ZERO, 0, 0, witness.ND_VAL, goal.hi.id, 0, neg_min, witness.SRC_RANGE, goal.hi.id, 0, 1);
+            return true;
+        }
+        return false;
+    }
+    let (ok_hi, c_hi) = bfacts_fold.small_const(m, bm, goal.hi);
+    if ok_hi && goal.lo.kind == model.O_VALUE {
+        let (ok_t, sgn, bits) = bfacts_fold.int_ty(m, bm, goal.lo.id);
+        if !ok_t { return false; }
+        let (_, max_v) = arith.i128_int_range(bits, sgn);
+        let (ok_need, need) = arith.i128_checked_add(max_v, strict_v);
+        if ok_need && arith.i128_le(need, c_hi) {
+            bfacts_fold.push_edge(w, witness.ND_VAL, goal.lo.id, 0, witness.ND_ZERO, 0, 0, max_v, witness.SRC_RANGE, goal.lo.id, 0, 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn goal_chain(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, blk: u32, goal: bfacts_fold.Goal, w: &mut witness.FnWitness) -> bool {
+    if range_goal(m, bm, goal, w) { return true; }
+    let (ok_lo, t_lo) = bfacts_fold.fold_no_emit(m, bm, goal.lo);
+    let (ok_hi, t_hi) = bfacts_fold.fold_no_emit(m, bm, goal.hi);
+    if !ok_lo || !ok_hi { return false; }
+    let (ok_hb, hi_b) = if goal.is_lt then (true, t_hi) else bfacts_fold.term_plus(t_hi, arith.I128_ONE);
+    if !ok_hb { return false; }
+    let mut path = vec.Vec::<u32>.new();
+    let pr = bfacts.prove_at(fg, g, blk, NONE, t_lo, hi_b, true, &mut path);
+    if pr.kind == bfacts.PR_NONE { return false; }
+    let mark = w.e_fk.len();
+    if !bfacts.chain(m, bm, fg, goal.lo, path.as_slice(), goal.hi, w) {
+        bfacts_fold.truncate_edges(w, mark);
+        return false;
+    }
+    return true;
+}
+
+fn sum_edge_weights(w: &witness.FnWitness, lo: usize, hi: usize) -> (bool, arith.I128) {
+    let mut acc = arith.I128_ZERO;
+    for i in lo..hi {
+        let ew = arith.I128.{ hi: w.e_whi.as_slice()[i], lo: w.e_wlo.as_slice()[i] };
+        let (ok, nx) = arith.i128_checked_add(acc, ew);
+        if !ok { return (false, arith.I128_ZERO); }
+        acc = nx;
+    }
+    return (true, acc);
+}
+
+fn shift_col<T: Copy>(v: &mut vec.Vec<T>, after: usize, drop_n: usize) {
+    let n = v.len();
+    for i in after..n {
+        let x = v.as_slice()[i];
+        v.as_mut_slice()[i - drop_n] = x;
+    }
+}
+
+fn drain_edges(w: &mut witness.FnWitness, ring: usize, after: usize) {
+    let n = w.e_fk.len();
+    let drop_n = after - ring;
+    shift_col(&mut w.e_fk, after, drop_n);
+    shift_col(&mut w.e_fa, after, drop_n);
+    shift_col(&mut w.e_fb, after, drop_n);
+    shift_col(&mut w.e_tk, after, drop_n);
+    shift_col(&mut w.e_ta, after, drop_n);
+    shift_col(&mut w.e_tb, after, drop_n);
+    shift_col(&mut w.e_whi, after, drop_n);
+    shift_col(&mut w.e_wlo, after, drop_n);
+    shift_col(&mut w.e_sk, after, drop_n);
+    shift_col(&mut w.e_sa, after, drop_n);
+    shift_col(&mut w.e_sb, after, drop_n);
+    shift_col(&mut w.e_mul, after, drop_n);
+    bfacts_fold.truncate_edges(w, n - drop_n);
+}
+
+fn ceil_mul(short: arith.I128, neg_around: arith.I128) -> (bool, u32) {
+    let (ok_max, prod_max) = arith.i128_checked_mul_u32(neg_around, witness.MAX_MUL);
+    if ok_max && arith.i128_lt(prod_max, short) { return (false, 0); }
+    let mut lo: u32 = 1;
+    let mut hi: u32 = witness.MAX_MUL;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (ok_m, prod) = arith.i128_checked_mul_u32(neg_around, mid);
+        if !ok_m || arith.i128_le(short, prod) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return (true, lo);
+}
+
+fn goal_by_cycle(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    fg: &bfacts.FuncGraph,
+    g: &cfg.Cfg,
+    blk: u32,
+    goal: bfacts_fold.Goal,
+    cy_node: u32,
+    cy_facts: &[u32],
+    w: &mut witness.FnWitness,
+) -> bool {
+    let (ok_lo, t_lo) = bfacts_fold.fold_no_emit(m, bm, goal.lo);
+    let (ok_hi, t_hi) = bfacts_fold.fold_no_emit(m, bm, goal.hi);
+    if !ok_lo || !ok_hi { return false; }
+    let mut to_cy = vec.Vec::<u32>.new();
+    if !bfacts.walk(fg, g, blk, t_lo, cy_node, &mut to_cy) { return false; }
+    let mut fr_cy = vec.Vec::<u32>.new();
+    let cy_term = bfacts_fold.Term.{ node: cy_node, khi: 0, klo: 0, root: NONE };
+    if !bfacts.walk(fg, g, blk, cy_term, t_hi.node, &mut fr_cy) { return false; }
+    let start = w.e_fk.len();
+    bfacts_fold.down(m, bm, goal.lo, w);
+    for i in 0..to_cy.len() {
+        if !bfacts.fact_edges(m, bm, fg, to_cy.as_slice()[i], w) {
+            bfacts_fold.truncate_edges(w, start);
+            return false;
+        }
+    }
+    let ring = w.e_fk.len();
+    for i in 0..cy_facts.len() {
+        if !bfacts.fact_edges(m, bm, fg, cy_facts[i], w) {
+            bfacts_fold.truncate_edges(w, start);
+            return false;
+        }
+    }
+    let after = w.e_fk.len();
+    for i in 0..fr_cy.len() {
+        if !bfacts.fact_edges(m, bm, fg, fr_cy.as_slice()[i], w) {
+            bfacts_fold.truncate_edges(w, start);
+            return false;
+        }
+    }
+    bfacts_fold.up(m, bm, goal.hi, w);
+    let (ok_s1, s1) = sum_edge_weights(w, start, ring);
+    let (ok_sa, around) = sum_edge_weights(w, ring, after);
+    let (ok_s2, s2) = sum_edge_weights(w, after, w.e_fk.len());
+    let (ok_sp, path) = if ok_s1 && ok_s2 then arith.i128_checked_add(s1, s2) else (false, arith.I128_ZERO);
+    let (ok_wl, _, _, _, klo) = bfacts_fold.written(m, bm, goal.lo);
+    let (ok_wh, _, _, _, khi) = bfacts_fold.written(m, bm, goal.hi);
+    if !ok_sp || !ok_sa || !ok_wl || !ok_wh {
+        bfacts_fold.truncate_edges(w, start);
+        return false;
+    }
+    let (ok_d1, d1) = arith.i128_checked_sub(khi, klo);
+    let (ok_wn, want) = if ok_d1 && goal.is_lt then arith.i128_checked_sub(d1, arith.I128_ONE) else (ok_d1, d1);
+    let (ok_sh, short) = if ok_wn then arith.i128_checked_sub(path, want) else (false, arith.I128_ZERO);
+    if !ok_sh {
+        bfacts_fold.truncate_edges(w, start);
+        return false;
+    }
+    if arith.i128_le(short, arith.I128_ZERO) {
+        drain_edges(w, ring, after);
+        return true;
+    }
+    if !arith.i128_is_neg(around) {
+        bfacts_fold.truncate_edges(w, start);
+        return false;
+    }
+    let (ok_neg, neg_around) = arith.i128_checked_neg(around);
+    let (ok_tm, times) = if ok_neg then ceil_mul(short, neg_around) else (false, 0u32);
+    if !ok_tm {
+        bfacts_fold.truncate_edges(w, start);
+        return false;
+    }
+    for e in ring..after {
+        w.e_mul.as_mut_slice()[e] = times;
+    }
+    return true;
+}
+
+fn constant_cond(m: &model.Module, bm: &bfacts_fold.BodyMap, cond: bfacts_fold.Opnd) -> (bool, bool) {
+    let mut o = cond;
+    let mut flip = false;
+    for _ in 0..witness.NOT_DEPTH + 1 {
+        let (ok_c, c) = bfacts_fold.int_const(m, bm, o);
+        if ok_c { return (true, (!arith.i128_eq(c, arith.I128_ZERO)) != flip); }
+        let d = baudit.def_inst_of(bm, o);
+        if d == NONE { return (false, false); }
+        let row = bm.inst_row.as_slice()[d as usize] as usize;
+        let op = m.ins_op.as_slice()[row];
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        let on = m.ins_opnd_n.as_slice()[row] as usize;
+        if op == ops.IR_T_KW_NOT && on == 1 {
+            o = bfacts_fold.opnd_at(m, ol);
+            flip = !flip;
+            continue;
+        }
+        if on != 2 { return (false, false); }
+        let (ok_x, x) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol));
+        let (ok_y, y) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1));
+        if !ok_x || !ok_y { return (false, false); }
+        if op == ops.IR_T_KW_LT { return (true, arith.i128_lt(x, y) != flip); }
+        if op == ops.IR_T_KW_LE { return (true, arith.i128_le(x, y) != flip); }
+        if op == ops.IR_T_KW_GT { return (true, arith.i128_lt(y, x) != flip); }
+        if op == ops.IR_T_KW_GE { return (true, arith.i128_le(y, x) != flip); }
+        if op == ops.IR_T_KW_EQ { return (true, arith.i128_eq(x, y) != flip); }
+        if op == ops.IR_T_KW_NE { return (true, (!arith.i128_eq(x, y)) != flip); }
+        return (false, false);
+    }
+    return (false, false);
+}
+
+fn never_returns(m: &model.Module, bm: &bfacts_fold.BodyMap, ca: &mut bfacts.Cache, i: u32) -> bool {
+    let row = bm.inst_row.as_slice()[i as usize] as usize;
+    let on = m.ins_opnd_n.as_slice()[row] as usize;
+    if on < 1 { return false; }
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    if m.opnd_kind.as_slice()[ol] != model.O_FUNC { return false; }
+    let f = m.opnd_id.as_slice()[ol] as usize;
+    if f >= m.fns() || !m.has_body(f) { return false; }
+    let fblo = m.fn_blk_lo.as_slice()[f] as usize;
+    let fnb = m.fn_blk_n.as_slice()[f] as usize;
+    let mut has_ret = false;
+    for b in fblo..fblo + fnb {
+        if m.blk_tkind.as_slice()[b] == model.TM_RET {
+            has_ret = true;
+            break;
+        }
+    }
+    if !has_ret { return true; }
+    let mask = bfacts.asserted(m, ca, f);
+    let lim = if on - 1 > 64 then 64usize else on - 1;
+    for k in 0..lim {
+        if (mask & (1u64 << (k as u64))) != 0 {
+            let (ok_c, c) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1 + k));
+            if ok_c && arith.i128_eq(c, arith.I128_ZERO) { return true; }
+        }
+    }
+    return false;
+}
+
+fn dead_end(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, ca: &mut bfacts.Cache, block: u32, before: u32) -> bool {
+    let mut t = block as usize;
+    while t < g.nb {
+        let (ok_e, top, pol) = g.edge_cond(m, bm.blo, t);
+        if ok_e {
+            let (is_c, v) = constant_cond(m, bm, bfacts_fold.opnd_at(m, top as usize));
+            if is_c && v != pol { return true; }
+        }
+        let here = (t as% u32) == block;
+        let b = bm.blo + t;
+        let ilo = bm.blk_ilo.as_slice()[t];
+        let blo_r = m.blk_ins_lo.as_slice()[b] as usize;
+        for off in 0..m.blk_ins_n.as_slice()[b] as usize {
+            let inst = ilo + (off as% u32);
+            if (!here || inst < before) && m.ins_op.as_slice()[blo_r + off] == ops.IR_T_KW_CALL && never_returns(m, bm, ca, inst) {
+                return true;
+            }
+        }
+        let parent = g.idom.as_slice()[t];
+        if parent == NONE || parent as usize == t { break; }
+        t = parent as usize;
+    }
+    return false;
+}
+
+fn contract_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, ca: &mut bfacts.Cache, c: bfacts_fold.ContractCheck, w: &mut witness.FnWitness) -> (u8, u32, u8) {
+    let goals = bfacts_fold.goals_of(m, bm, c.cond);
+    if goals.n == 0 { return (VP_NONE, NONE, 0); }
+    let start = w.e_fk.len();
+    let mut second = NONE;
+    let mut direct_ok = true;
+    for k in 0..goals.n as usize {
+        if k == 1 { second = w.e_fk.len() as% u32; }
+        let goal = if k == 0 then goals.g0 else goals.g1;
+        if !goal_chain(m, bm, fg, g, c.branch, goal, w) {
+            direct_ok = false;
+            break;
+        }
+    }
+    if direct_ok { return (VP_PROVED, second, 0); }
+    bfacts_fold.truncate_edges(w, start);
+    let empty_seeds: [u32; 0] = [];
+    let mut cy_nodes = vec.Vec::<u32>.new();
+    let mut cy_facts = vec.Vec::<u32>.new();
+    if bfacts.contradiction(fg, g, c.branch, NONE, &empty_seeds, &mut cy_nodes, &mut cy_facts) {
+        let cy_n = cy_nodes.as_slice()[0];
+        let mut cy_second = NONE;
+        let mut cy_ok = true;
+        for k in 0..goals.n as usize {
+            if k == 1 { cy_second = w.e_fk.len() as% u32; }
+            let goal = if k == 0 then goals.g0 else goals.g1;
+            let mark = w.e_fk.len();
+            if goal_chain(m, bm, fg, g, c.branch, goal, w) { continue; }
+            bfacts_fold.truncate_edges(w, mark);
+            if !goal_by_cycle(m, bm, fg, g, c.branch, goal, cy_n, cy_facts.as_slice(), w) {
+                cy_ok = false;
+                break;
+            }
+        }
+        if cy_ok { return (VP_PROVED, cy_second, 0); }
+        bfacts_fold.truncate_edges(w, start);
+        return (VP_NONE, NONE, 0);
+    }
+    if dead_end(m, bm, g, ca, c.branch, NONE) { return (VP_NONE, NONE, 0); }
+    for half in 0..goals.n as usize {
+        let goal = if half == 0 then goals.g0 else goals.g1;
+        let neg = bfacts_fold.Goal.{ lo: goal.hi, hi: goal.lo, is_lt: !goal.is_lt };
+        if goal_chain(m, bm, fg, g, c.branch, neg, w) {
+            return (VP_REFUTED, NONE, half as% u8);
+        }
+        bfacts_fold.truncate_edges(w, start);
+    }
+    return (VP_NONE, NONE, 0);
+}
+
+fn decide_calls(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, cl: &witness.Claims, ca: &mut bfacts.Cache, w: &mut witness.FnWitness) {
+    let empty_seeds: [u32; 0] = [];
+    let mut cy_nodes = vec.Vec::<u32>.new();
+    let mut cy_facts = vec.Vec::<u32>.new();
+    for qi in 0..bm.ni {
+        let q = qi as% u32;
+        let row = bm.inst_row.as_slice()[qi] as usize;
+        if m.ins_op.as_slice()[row] != ops.IR_T_KW_CALL { continue; }
+        let bk = bm.block_of.as_slice()[qi];
+        if (bk as usize) >= g.nb || !g.reach.as_slice()[bk as usize] { continue; }
+        if m.ins_opnd_n.as_slice()[row] < 1 { continue; }
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        if m.opnd_kind.as_slice()[ol] != model.O_FUNC { continue; }
+        let cf = m.opnd_id.as_slice()[ol] as usize;
+        if cf >= cl.has_sum.len() || !cl.has_sum.as_slice()[cf] || cl.pre_n.as_slice()[cf] == 0 { continue; }
+        let rlo = cl.pre_lo.as_slice()[cf] as usize;
+        let rn = cl.pre_n.as_slice()[cf] as usize;
+        let site = m.ins_site.as_slice()[row];
+        let start = w.e_fk.len();
+        let first = w.cg_lo.len();
+        let mut all_proved = true;
+        for k in 0..rn {
+            let pr = rlo + k;
+            let from_e = w.e_fk.len();
+            let (ok_cs, sa, sb) = bfacts.call_sides(m, row, cl.pre_ak.as_slice()[pr], cl.pre_ai.as_slice()[pr], cl.pre_bk.as_slice()[pr], cl.pre_bi.as_slice()[pr]);
+            let rw = arith.I128.{ hi: cl.pre_whi.as_slice()[pr], lo: cl.pre_wlo.as_slice()[pr] };
+            let ok_g = ok_cs && bfacts.side_goal(m, bm, fg, g, bk, q, sa, sb, rw, w);
+            w.cg_lo.push(from_e as% u32);
+            w.cg_n.push((w.e_fk.len() - from_e) as% u32);
+            if !ok_g {
+                all_proved = false;
+                break;
+            }
+        }
+        if all_proved {
+            w.cp_inst.push(q);
+            w.cp_site.push(site);
+            w.cp_rlo.push(first as% u32);
+            w.cp_rn.push(rn as% u32);
+            continue;
+        }
+        bfacts_fold.truncate_edges(w, start);
+        w.cg_lo.truncate(first);
+        w.cg_n.truncate(first);
+        cy_nodes.clear();
+        cy_facts.clear();
+        if bfacts.contradiction(fg, g, bk, q, &empty_seeds, &mut cy_nodes, &mut cy_facts) || dead_end(m, bm, g, ca, bk, q) {
+            continue;
+        }
+        for k in 0..rn {
+            let pr = rlo + k;
+            if cl.pre_entry.as_slice()[pr] == witness.NO_BLOCK { continue; }
+            let (ok_cs, sa, sb) = bfacts.call_sides(m, row, cl.pre_ak.as_slice()[pr], cl.pre_ai.as_slice()[pr], cl.pre_bk.as_slice()[pr], cl.pre_bi.as_slice()[pr]);
+            let rw = arith.I128.{ hi: cl.pre_whi.as_slice()[pr], lo: cl.pre_wlo.as_slice()[pr] };
+            let (ok_n1, nw) = arith.i128_checked_neg(rw);
+            let (ok_n2, w_neg) = if ok_n1 then arith.i128_checked_sub(nw, arith.I128_ONE) else (false, arith.I128_ZERO);
+            if ok_cs && ok_n2 && bfacts.side_goal(m, bm, fg, g, bk, q, sb, sa, w_neg, w) {
+                w.cr_inst.push(q);
+                w.cr_site.push(site);
+                w.cr_row.push(k as% u32);
+                w.cr_elo.push(start as% u32);
+                w.cr_en.push((w.e_fk.len() - start) as% u32);
+                break;
+            }
+            bfacts_fold.truncate_edges(w, start);
+        }
+    }
+}
+
+fn sort_proved_rows(p: &mut Proved) {
+    if p.w.rm_inst.len() < 2 { return; }
+    let ord = sort.sort_perm(p.w.rm_inst.as_slice());
+    p.w.rm_inst = perm.gather(p.w.rm_inst.as_slice(), ord.as_slice());
+    p.w.rm_site = perm.gather(p.w.rm_site.as_slice(), ord.as_slice());
+    p.w.rm_elo = perm.gather(p.w.rm_elo.as_slice(), ord.as_slice());
+    p.w.rm_en = perm.gather(p.w.rm_en.as_slice(), ord.as_slice());
+    p.w.rm_alo = perm.gather(p.w.rm_alo.as_slice(), ord.as_slice());
+    p.w.rm_an = perm.gather(p.w.rm_an.as_slice(), ord.as_slice());
+    p.pkind = perm.gather(p.pkind.as_slice(), ord.as_slice());
+    p.pa = perm.gather(p.pa.as_slice(), ord.as_slice());
+    p.pb = perm.gather(p.pb.as_slice(), ord.as_slice());
+    p.phas_base = perm.gather(p.phas_base.as_slice(), ord.as_slice());
+    p.pbase = perm.gather(p.pbase.as_slice(), ord.as_slice());
+}
+
+fn prove_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, cl: &witness.Claims, kr: u32, ke: u32, ca: &mut bfacts.Cache) -> (bool, Proved) {
+    let mut p = empty_proved(bm.f as% u32);
+    p.w.dom.extend_from_slice(g.idom.as_slice());
+    let checks = baudit.collect_checks(m, bm, g);
+    if checks.len() > 0 {
+        let tw = twins(m, bm, g, checks.as_slice());
+        let (h_br, h_hd) = loop_heads(m, bm, g, checks.as_slice());
+        for k in 0..checks.len() {
+            let i = checks.as_slice()[k];
+            let start = p.w.e_fk.len();
+            let (ok_p, pr) = check_proof(m, bm, fg, g, i, tw.as_slice()[k], h_br.as_slice()[k], h_hd.as_slice()[k], &mut p.w);
+            if ok_p {
+                let row = bm.inst_row.as_slice()[i as usize] as usize;
+                let en = (p.w.e_fk.len() - start) as% u32;
+                push_proved_row(&mut p, i, m.ins_site.as_slice()[row], start as% u32, en, 0, 0, pr);
+            } else {
+                bfacts_fold.truncate_edges(&mut p.w, start);
+            }
+        }
+    }
+    let contracts = bfacts_fold.contract_checks(m, bm, g, kr, ke);
+    for k in 0..contracts.len() {
+        let c = contracts.as_slice()[k];
+        let start = p.w.e_fk.len();
+        let site = m.ins_site.as_slice()[bm.inst_row.as_slice()[c.call as usize] as usize];
+        let (v, also, half) = contract_proof(m, bm, fg, g, ca, c, &mut p.w);
+        if v == VP_PROVED {
+            let elo = start as% u32;
+            let (en, alo, an) = if also != NONE then ((also - elo), also, (p.w.e_fk.len() as% u32) - also) else ((p.w.e_fk.len() - start) as% u32, 0u32, 0u32);
+            push_proved_row(&mut p, c.call, site, elo, en, alo, an, baudit.Proof.{ kind: PK_CLAUSE, a: c.clause as u64, b: 0, has_base: false, base: NONE });
+        } else if v == VP_REFUTED {
+            p.w.rf_inst.push(c.call);
+            p.w.rf_site.push(site);
+            p.w.rf_elo.push(start as% u32);
+            p.w.rf_en.push((p.w.e_fk.len() - start) as% u32);
+            p.w.rf_half.push(half);
+            p.ref_clause.push(c.clause);
+        } else {
+            bfacts_fold.truncate_edges(&mut p.w, start);
+        }
+    }
+    if contracts.len() > 0 {
+        bsummary.summarize_with_bm(m, bm, g, kr, ke, &mut p.w);
+    }
+    decide_calls(m, bm, fg, g, cl, ca, &mut p.w);
+    if p.w.rm_inst.len() == 0 && p.w.rf_inst.len() == 0 && !bsummary.states_witness(&p.w) && p.w.cp_inst.len() == 0 && p.w.cr_inst.len() == 0 {
+        return (false, empty_proved(bm.f as% u32));
+    }
+    sort_proved_rows(&mut p);
+    return (true, p);
+}
+
+pub fn has_check(m: &model.Module, f: usize, cl: &witness.Claims, kr: u32, ke: u32) -> bool {
+    if f >= m.fns() || !m.has_body(f) { return false; }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    for b in blo..blo + nb {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        for row in il..il + m.blk_ins_n.as_slice()[b] as usize {
+            let op = m.ins_op.as_slice()[row];
+            if op == ops.IR_T_CHECK_DOT_BOUNDS { return true; }
+            if op != ops.IR_T_KW_CALL { continue; }
+            if bfacts_fold.fail_clause(m, row, kr, ke) != bfacts_fold.CL_NONE { return true; }
+            if m.ins_opnd_n.as_slice()[row] < 1 { continue; }
+            let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+            if m.opnd_kind.as_slice()[ol] != model.O_FUNC { continue; }
+            let cf = m.opnd_id.as_slice()[ol] as usize;
+            if cf < cl.has_sum.len() && cl.has_sum.as_slice()[cf] { return true; }
+        }
+    }
+    return false;
+}
+
+fn run_func(
+    m: &model.Module,
+    f: usize,
+    cl: &witness.Claims,
+    kr: u32,
+    ke: u32,
+    ca: &mut bfacts.Cache,
+    want_audit: bool,
+    out_bad: &mut baudit.Unguardeds,
+) -> (bool, Proved) {
+    if f >= m.fns() || !m.has_body(f) { return (false, empty_proved(f as% u32)); }
+    let checks = has_check(m, f, cl, kr, ke);
+    let accesses = want_audit && baudit.has_access(m, f);
+    if !checks && !accesses { return (false, empty_proved(f as% u32)); }
+    let g = cfg.of(m, f);
+    let bm = bfacts_fold.body_map(m, f);
+    let fg = bfacts.build(m, &bm, &g, cl, ca);
+    if accesses {
+        let mut dummy_ok = baudit.accesses_new();
+        baudit.audit_func_with_bm(m, &bm, &g, &fg, &mut dummy_ok, out_bad);
+    }
+    if !checks { return (false, empty_proved(f as% u32)); }
+    return prove_with_bm(m, &bm, &g, &fg, cl, kr, ke, ca);
+}
+
+pub fn prove_func(m: &model.Module, f: usize, cl: &witness.Claims) -> (bool, Proved) {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let mut ca = bfacts.cache_new();
+    let mut dummy_bad = baudit.unguardeds_new();
+    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, false, &mut dummy_bad);
+}
+
+pub fn prove_module(m: &model.Module, cl: &witness.Claims) -> vec.Vec<Proved> {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let mut ca = bfacts.cache_new();
+    let mut dummy_bad = baudit.unguardeds_new();
+    let mut out = vec.Vec::<Proved>.new();
+    for f in 0..m.fns() {
+        let (ok, p) = run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, false, &mut dummy_bad);
+        if ok { out.push(p); }
+    }
+    return out;
+}
+
+pub fn analyze_func(m: &model.Module, f: usize, cl: &witness.Claims, bad: &mut baudit.Unguardeds) -> (bool, Proved) {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let mut ca = bfacts.cache_new();
+    return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, true, bad);
+}
+
+pub fn analyze_module(m: &model.Module) -> (vec.Vec<Proved>, baudit.Unguardeds) {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
+    let mut ca = bfacts.cache_new();
+    let mut out = vec.Vec::<Proved>.new();
+    let mut bad = baudit.unguardeds_new();
+    for f in 0..m.fns() {
+        let (ok, p) = run_func(m, f, &cl, pids.req_fail, pids.ens_fail, &mut ca, true, &mut bad);
+        if ok { out.push(p); }
+    }
+    return (out, bad);
+}
