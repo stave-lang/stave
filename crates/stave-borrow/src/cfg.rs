@@ -2010,7 +2010,11 @@ impl<'a, 'b> Builder<'a, 'b> {
                     let user = self.tb.target(icx.a(op)).cloned();
                     match user {
                         Some(Target::Op { .. }) => Rvalue::call(vec![o, r], Flows::None, icx.a(op)),
-                        _ => Rvalue::Pure(vec![o, r]),
+                        None => Rvalue::Pure(vec![o, r]),
+                        Some(_) => {
+                            self.disagree("an operator with an unexpected target");
+                            Rvalue::Pure(vec![o, r])
+                        }
                     }
                 }
                 None => Rvalue::Use(r),
@@ -2311,7 +2315,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 if let Some(i) = self.temps.iter().rposition(|&t| t == rp.local) {
                     self.temps.remove(i);
                 }
-                let some = self.some_index();
+                let Some(some) = self.adt_variant_index(self.tys.sigs.lang.option, "Some") else {
+                    self.disagree("`Option` without a `Some` variant");
+                    return;
+                };
                 Some(rp.with(Proj::EnumField(some, 0), *item_ty))
             }
         };
@@ -2536,11 +2543,14 @@ impl<'a, 'b> Builder<'a, 'b> {
         self.tys.ov.intern(TypeKind::Adt { def: o, args: vec![GArg::Type(t)].into_boxed_slice() })
     }
 
-    fn some_index(&self) -> u32 {
-        let sigs = self.tys.sigs;
-        sigs.adt(sigs.lang.option)
-            .and_then(|a| a.variants.iter().position(|v| self.tys.prog.strings.get(v.name) == "Some"))
-            .unwrap_or(1) as u32
+    fn adt_variant_index(&self, adt: stave_sema::DeclId, name: &str) -> Option<u32> {
+        self.tys
+            .sigs
+            .adt(adt)?
+            .variants
+            .iter()
+            .position(|v| self.tys.prog.strings.get(v.name) == name)
+            .map(|i| i as u32)
     }
 
     /// The flows and item type of the `next` the type checker resolved for `for` loop `f` (never
@@ -3562,7 +3572,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             let Some(r) = self.read(v, c) else { return V::Never };
             let rv = match self.tb.target(optok) {
                 Some(Target::Op { .. }) => Rvalue::call(vec![acc, r], Flows::None, optok),
-                _ => Rvalue::Pure(vec![acc, r]),
+                None => Rvalue::Pure(vec![acc, r]),
+                Some(_) => {
+                    self.disagree("an operator with an unexpected target");
+                    Rvalue::Pure(vec![acc, r])
+                }
             };
             let V::P(p) = self.put_temp(rv, ty, n) else { return V::Never };
             let sp = self.span(n);
@@ -3666,7 +3680,11 @@ impl<'a, 'b> Builder<'a, 'b> {
         let ty = self.nty(n);
         let rv = match self.tb.target(a) {
             Some(Target::Op { .. }) => Rvalue::call(vec![op], Flows::None, a),
-            _ => Rvalue::Pure(vec![op]),
+            None => Rvalue::Pure(vec![op]),
+            Some(_) => {
+                self.disagree("an operator with an unexpected target");
+                Rvalue::Pure(vec![op])
+            }
         };
         self.put_temp(rv, ty, n)
     }
@@ -4232,6 +4250,32 @@ impl<'a, 'b> Builder<'a, 'b> {
         V::P(p.with(Proj::Index, t))
     }
 
+    fn try_err_info(&mut self, bt: TypeId) -> Option<Option<(u32, TypeId)>> {
+        let sigs = self.tys.sigs;
+        match self.tys.kind(bt) {
+            TypeKind::Adt { def, .. } if def == sigs.lang.option => Some(None),
+            TypeKind::Adt { def, args } if def == sigs.lang.result => {
+                let Some(GArg::Type(et)) = args.get(1).copied() else {
+                    self.disagree("a `?` result without an error type");
+                    return None;
+                };
+                if et.is_none() || self.tys.is_unknown(et) {
+                    self.disagree("a `?` result without an error type");
+                    return None;
+                }
+                let Some(err_idx) = self.adt_variant_index(def, "Err") else {
+                    self.disagree("`Result` without an `Err` variant");
+                    return None;
+                };
+                Some(Some((err_idx, et)))
+            }
+            _ => {
+                self.disagree("`?` over a type that is neither `Option` nor `Result`");
+                None
+            }
+        }
+    }
+
     fn try_step(&mut self, n: u32, base: V, tok: u32, last: bool) -> V {
         let Some(bp) = self.place_of(base, n) else { return V::Never };
         let bt = bp.ty;
@@ -4241,11 +4285,51 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
         let op = self.op_of_place(bp, span, n, true);
         let V::P(hold) = self.put_temp(Rvalue::Use(op), bt, n) else { return V::Never };
+        // `?` splits `hold` into its success payload (`cont`) or early return (`err`), so `hold`
+        // never keeps ownership past `?`.
+        if self.temps.last() == Some(&hold.local) {
+            self.temps.pop();
+        }
+        let Some(err_spec) = self.try_err_info(bt) else { return V::Never };
+        let err_ref = err_spec.is_some_and(|(_, et)| self.tys.ref_like(et));
+        let bt_ref = self.tys.ref_like(bt);
         let (err, cont) = (self.new_block(), self.new_block());
         self.terminate(Terminator::Branch(vec![cont, err]));
         self.switch_to(err);
-        let rop = self.op_of_place(hold.clone(), span, n, true);
-        self.leave(rop, span, Point::Try(tok));
+        if !err_ref {
+            if bt_ref {
+                self.push(StmtKind::StorageDead(hold.local), span, u32::MAX);
+            }
+            let rop = Operand {
+                kind: OpKind::Const,
+                place: Place::local(0, TypeId::NONE),
+                span,
+                node: n,
+                site: u32::MAX,
+            };
+            self.leave(rop, span, Point::Try(tok));
+        } else if let Some((err_idx, et)) = err_spec {
+            let err_place = hold.clone().with(Proj::EnumField(err_idx, 0), et);
+            let err_op = Operand { kind: OpKind::Copy, place: err_place, span, node: n, site: u32::MAX };
+            if self.result.is_none() {
+                let rop = self.env_free(err_op);
+                let (rspan, rnode) = (rop.span, rop.node);
+                self.push(StmtKind::Return(rop), rspan, rnode);
+                self.push(StmtKind::StorageDead(hold.local), span, u32::MAX);
+                self.exit_path(0, TempMark { drops: 0, made: 0, open: 0 }, false, span, Point::Try(tok));
+                self.terminate(Terminator::Return);
+            } else {
+                let ev = self.new_local(et, false, span, String::new(), None);
+                self.push(
+                    StmtKind::Assign { dest: Place::local(ev, et), rv: Rvalue::Use(err_op), init: true },
+                    span,
+                    u32::MAX,
+                );
+                self.push(StmtKind::StorageDead(hold.local), span, u32::MAX);
+                let rop = self.op_of_place(Place::local(ev, et), span, n, true);
+                self.leave(rop, span, Point::Try(tok));
+            }
+        }
         self.switch_to(cont);
         let pt = if last { self.nty(n) } else { self.tys.payload(bt) };
         let op = self.op_of_place(hold, span, n, true);
@@ -4270,7 +4354,10 @@ impl<'a, 'b> Builder<'a, 'b> {
         let mut out = Vec::new();
         for o in &sig.param_origins {
             let (target, source) = (o.target, o.source);
-            let (Some(t), Some(s)) = (ops.get(target as usize), ops.get(source as usize)) else { continue };
+            let (Some(t), Some(s)) = (ops.get(target as usize), ops.get(source as usize)) else {
+                self.disagree("a call store whose parameter index is out of range");
+                return Vec::new();
+            };
             if t.kind == OpKind::Const || s.kind == OpKind::Const {
                 continue;
             }
@@ -4319,6 +4406,9 @@ impl<'a, 'b> Builder<'a, 'b> {
                 let fv = self.step_recv(cur, n, rk, (prim, first, paren));
                 let Some(fp) = self.place_of(fv, n) else { return V::Never };
                 let ft = fp.ty;
+                let TypeKind::Fn { params, ret: fr, .. } = self.tys.kind(ft) else {
+                    return self.no_value("a call through a value of non-fn type");
+                };
                 let fop = self.op_of_place(fp, span, n, false);
                 // the fn value is evaluated before the arguments
                 let fop = if args.is_empty() {
@@ -4331,29 +4421,21 @@ impl<'a, 'b> Builder<'a, 'b> {
                     }
                     h
                 };
-                let ret = if last {
-                    node_ty
-                } else {
-                    match self.tys.kind(ft) {
-                        TypeKind::Fn { ret, .. } => ret,
-                        _ => TypeId::NONE,
-                    }
-                };
+                let ret = if last { node_ty } else { fr };
                 let Some(mut ops) = self.args(args, span) else { return V::Never };
                 ops.insert(0, fop);
                 // The result takes the origins of every ref/view argument, and of the fn
                 // value itself (operand 0): a closure may return a borrow of what it captured
-                let flows = match self.tys.kind(ft) {
-                    TypeKind::Fn { params, ret: fr, .. } if self.tys.ref_like(ret) => {
-                        let t = &*self.tys;
-                        let mut v = match fn_value_flows(t.prog, &t.ov, &params, fr, t.env, 1) {
-                            Flows::Named(v) => v,
-                            _ => Vec::new(),
-                        };
-                        v.insert(0, (0, false));
-                        Flows::Named(v)
-                    }
-                    _ => Flows::None,
+                let flows = if self.tys.ref_like(ret) {
+                    let t = &*self.tys;
+                    let mut v = match fn_value_flows(t.prog, &t.ov, &params, fr, t.env, 1) {
+                        Flows::Named(v) => v,
+                        Flows::AllArgs | Flows::None => Vec::new(),
+                    };
+                    v.insert(0, (0, false));
+                    Flows::Named(v)
+                } else {
+                    Flows::None
                 };
                 self.call_result(Rvalue::call(ops, flows, paren), ret, n, span)
             }
@@ -4377,20 +4459,48 @@ impl<'a, 'b> Builder<'a, 'b> {
                     V::Never
                 }
             },
-            _ => {
+            Some(Target::FenceStream) => {
                 let Some(ops) = self.args(args, span) else { return V::Never };
-                // a type-relative built-in (`f32x4.splat(x)`) has its target at its name token
-                let ty = if last {
-                    node_ty
-                } else {
-                    match self.tb.callee(paren).and_then(|name| self.tb.target(name)) {
-                        Some(Target::Builtin { ret, .. }) => *ret,
-                        _ => TypeId::NONE,
-                    }
-                };
-                let flows = self.flows_if(ty, || Flows::AllArgs);
-                self.call_result(Rvalue::call(ops, flows, paren), ty, n, span)
+                let ret = if last { node_ty } else { self.tys.ov.fixed_ty(stave_sema::types::ids::UNIT) };
+                self.call_result(Rvalue::call(ops, Flows::None, paren), ret, n, span)
             }
+            Some(Target::SoaRow { op, ty }) => {
+                use stave_sema::prim::Builtin;
+                let row_ret = match op {
+                    Builtin::SoaRead => ty,
+                    Builtin::SoaWrite => self.tys.ov.fixed_ty(stave_sema::types::ids::UNIT),
+                    Builtin::SoaRowSize => self.tys.ov.fixed_ty(stave_sema::types::ids::USIZE),
+                    _ => return self.no_value("a call with an unexpected Soa built-in"),
+                };
+                let Some(ops) = self.args(args, span) else { return V::Never };
+                let ret = if last { node_ty } else { row_ret };
+                let flows = self.flows_if(ret, || Flows::AllArgs);
+                self.call_result(Rvalue::call(ops, flows, paren), ret, n, span)
+            }
+            None => match self.tb.callee(paren).and_then(|name| self.tb.target(name)).cloned() {
+                // a type-relative built-in (`f32x4.splat(x)`) has its target at its name token
+                Some(Target::Builtin { ret, .. }) => {
+                    let Some(ops) = self.args(args, span) else { return V::Never };
+                    let ty = if last { node_ty } else { ret };
+                    let flows = self.flows_if(ty, || Flows::AllArgs);
+                    self.call_result(Rvalue::call(ops, flows, paren), ty, n, span)
+                }
+                _ => self.no_value("a call without a target"),
+            },
+            Some(
+                Target::Method { .. }
+                | Target::Builtin { .. }
+                | Target::Op { .. }
+                | Target::Struct { .. }
+                | Target::Field { .. }
+                | Target::TupleField { .. }
+                | Target::Column { .. }
+                | Target::Global { .. }
+                | Target::Index { .. }
+                | Target::Slice { .. }
+                | Target::VecIndex { .. }
+                | Target::VecSlice { .. },
+            ) => self.no_value("a call with an unexpected target"),
         }
     }
 
@@ -4409,8 +4519,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         let node_ty = if last { self.nty(n) } else { TypeId::NONE };
         let Some(ops) = self.args(args, span) else { return V::Never };
         let Some(sig) = sigs.fn_sig(decl) else {
-            let flows = self.flows_if(node_ty, || Flows::AllArgs);
-            return self.call_result(Rvalue::call(ops, flows, tok), node_ty, n, span);
+            return self.no_value("a call to a fn without a signature");
         };
         let ret = if last { node_ty } else { self.tys.subst(sig.ret, ga, self_ty) };
         let flows = self.sig_flows(ret, sig);
@@ -4493,16 +4602,35 @@ impl<'a, 'b> Builder<'a, 'b> {
         let (adj, sig, ret) = match &tgt {
             Some(Target::Method { method, args: ga, adjust }) => {
                 let w = World { prog: self.tys.prog, sigs: self.tys.sigs };
-                match w.method_sig(method) {
-                    Some((sig, _, self_ty)) => {
-                        let ret = if last { node_ty } else { self.tys.subst(sig.ret, ga, self_ty) };
-                        (*adjust, Some(sig), ret)
-                    }
-                    None => (*adjust, None, node_ty),
-                }
+                let Some((sig, _, self_ty)) = w.method_sig(method) else {
+                    return self.no_value("a method call without a signature");
+                };
+                let ret = if last { node_ty } else { self.tys.subst(sig.ret, ga, self_ty) };
+                (*adjust, Some(sig), ret)
             }
             Some(Target::Builtin { adjust, ret, .. }) => (*adjust, None, if last { node_ty } else { *ret }),
-            _ => (Adjust::default(), None, node_ty),
+            None => return self.no_value("a method call without a target"),
+            Some(
+                Target::Fn { .. }
+                | Target::TraitMethod { .. }
+                | Target::Op { .. }
+                | Target::Variant { .. }
+                | Target::Struct { .. }
+                | Target::Field { .. }
+                | Target::TupleField { .. }
+                | Target::Column { .. }
+                | Target::SoaRow { .. }
+                | Target::Global { .. }
+                | Target::TypeQuery { .. }
+                | Target::FenceStream
+                | Target::Intrinsic { .. }
+                | Target::FnValue { .. }
+                | Target::Index { .. }
+                | Target::Slice { .. }
+                | Target::VecIndex { .. }
+                | Target::VecSlice { .. }
+                | Target::Old,
+            ) => return self.no_value("a method call with an unexpected target"),
         };
         let Some((rop, act)) = self.receiver(recv, adj, n, rspan) else { return V::Never };
         let rop = if args.is_empty() {

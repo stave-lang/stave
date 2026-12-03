@@ -23,12 +23,14 @@ import consteval;
 import decls;
 import generated.node_kinds;
 import generated.terminals;
+import intern;
 import mb;
 import mb_core;
 import mir;
 import resolve;
 import tc_facts;
 import ir.types;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = mb.NONE;
@@ -111,6 +113,30 @@ pub fn slice_ty(x: &mb.In, elem: u32) -> u32 {
     if !mb_core.is_ty(elem) { return NONE; }
     let none = vec.Vec::<u32>.new();
     return x.sg.cx.tab.find(types.TK_SLICE, elem, 0, none.as_slice());
+}
+
+// `(ok, err_variant_index_or_NONE, err_type_or_NONE)` for `Option<T>` / `Result<T, E>`.
+fn try_err_info(x: &mb.In, bt: u32) -> (bool, u32, u32) {
+    let tab = &x.sg.cx.tab;
+    if !mb_core.is_ty(bt) || tab.tag_of(bt) != types.TK_ADT { return (false, NONE, NONE); }
+    let def = tab.a_of(bt);
+    if x.ds.kind.as_slice()[def as usize] != decls.DK_ENUM { return (false, NONE, NONE); }
+    let xs = tab.x(bt);
+    let err_sym = intern.find_str(&x.nm.tab, mem.str_bytes("Err"));
+    let err_v = if err_sym == NONE then NONE else x.ds.step_member(def, err_sym);
+    if err_v != NONE {
+        let ok_sym = intern.find_str(&x.nm.tab, mem.str_bytes("Ok"));
+        if ok_sym == NONE || x.ds.step_member(def, ok_sym) == NONE { return (false, NONE, NONE); }
+        if xs.len() != 6 || xs[0] != types.GA_TYPE || xs[3] != types.GA_TYPE { return (false, NONE, NONE); }
+        let et = xs[4];
+        if !mb_core.is_ty(et) { return (false, NONE, NONE); }
+        return (true, x.ds.index.as_slice()[err_v as usize], et);
+    }
+    let none_sym = intern.find_str(&x.nm.tab, mem.str_bytes("None"));
+    if none_sym == NONE || x.q_some == NONE { return (false, NONE, NONE); }
+    if x.ds.step_member(def, none_sym) == NONE || x.ds.step_member(def, x.q_some) == NONE { return (false, NONE, NONE); }
+    if xs.len() != 3 || xs[0] != types.GA_TYPE { return (false, NONE, NONE); }
+    return (true, NONE, NONE);
 }
 
 impl mb.Builder {
@@ -1081,8 +1107,9 @@ impl mb.Builder {
         return true;
     }
 
-    // `?` on the chain's value: the value moves into a temporary; the error path returns it;
-    // the other goes on with its payload.
+    // `?` on the chain's value: the value moves into a temporary; the error path returns a
+    // constant when its error type carries no origin (`Option.None`, non-view `Result.Err`), or a
+    // copy of the `Err` payload when it does; the other goes on with its payload.
     fn try_step(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, c: usize) -> bool {
         let p = self.cw(c, C_P);
         let row = x.fx.find(p);
@@ -1104,14 +1131,52 @@ impl mb.Builder {
         }
         let hold = self.v_local.as_slice()[j];
         self.pop_value();
+        // `?` splits `hold` into its success payload (`cont`) or early return (`err`), so `hold`
+        // never keeps ownership past `?`.
+        if self.temps.len() > 0 && self.temps.as_slice()[self.temps.len() - 1] == hold {
+            self.temps.truncate(self.temps.len() - 1);
+        }
+        let (ok, err_idx, et) = try_err_info(x, bt);
+        if !ok {
+            self.unknown(mir.Q_TRY);
+            return false;
+        }
+        let err_ref = et != NONE && self.ref_like(x, et);
+        let bt_ref = self.ref_like(x, bt);
+        if self.state == mir.S_UNKNOWN { return false; }
         let err = self.new_block();
         let cont = self.new_block();
         self.terminate(mir.T_BRANCH, cont, err);
         self.switch_to(err);
-        self.op_of_place(x, m, hold, 0, 0, bt, n as% u32, true);
-        self.pending_span(p, p);
         let top = self.f_op.len() - 1;
-        self.leave(x, m, mir.DP_TRY, p);
+        if !err_ref {
+            if bt_ref { self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE); }
+            self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
+            self.pending_span(p, p);
+            self.leave(x, m, mir.DP_TRY, p);
+        } else {
+            let plo = self.extend(m, 0, 0, mir.PJ_ENUM_FIELD, err_idx, 0, et);
+            let kc = x.st.contract(self.g as% u32);
+            let r = if kc == NONE then NONE else x.st.result.as_slice()[kc as usize];
+            let res = if r == NONE then NONE else self.by_node.as_slice()[r as usize - self.lo];
+            self.pending(mir.O_COPY, hold, plo, 1, et, n as% u32);
+            self.pending_span(p, p);
+            if res == NONE {
+                self.env_free(x, m);
+                let node = self.p_node.as_slice()[self.p_node.len() - 1];
+                self.use_stmt(m, mir.K_RETURN, node);
+                self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
+                self.exit_path(x, m, 0, 0, 0, 0, true, mir.DP_TRY, p);
+                self.terminate(mir.T_RETURN, NONE, NONE);
+            } else {
+                let ev = self.named_local(m, et, mir.R_ANON, NONE, 0);
+                let _ = self.assign(m, NONE, ev, 0, 0, et, true, mir.RV_USE, 1);
+                self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
+                self.op_of_place(x, m, ev, 0, 0, et, n as% u32, true);
+                self.pending_span(p, p);
+                self.leave(x, m, mir.DP_TRY, p);
+            }
+        }
         self.set_cw(c, C_T, cont);
         self.set_cw(c, C_RES, hold);
         self.set_cw(c, C_ACT, bt);

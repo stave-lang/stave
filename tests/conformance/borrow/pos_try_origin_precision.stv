@@ -1,0 +1,80 @@
+// `?` early returns on `Option<T>` and `Result<T, E>` only transfer origins from `Option.None`
+// (none) or `Result.Err(E)`, never from the `T` payload (`Some`/`Ok`) when `T` borrows a local
+// variable or view.
+static STAT: u32 = 9;
+
+view struct Hold {
+    r: &u32,
+}
+
+fn opt_local_payload(p: &u32, take_none: bool) -> Option<&u32> from p {
+    let local: u32 = 1u32;
+    let o: Option<&u32> = if take_none then Option.None else Option.Some(&local);
+    let _ = o?;
+    return Option.Some(p);
+}
+
+fn opt_view_payload(p: &u32, take_none: bool) -> Option<&u32> from p {
+    let local: u32 = 2u32;
+    let o: Option<Hold> = if take_none then Option.None else Option.Some(Hold.{ r: &local });
+    let _ = o?;
+    return Option.Some(p);
+}
+
+fn res_local_ok_payload(p: &u32, err_out: bool) -> Result<&u32, u32> from p {
+    let local: u32 = 3u32;
+    let r: Result<&u32, u32> = if err_out then Result.Err(7u32) else Result.Ok(&local);
+    let _ = r?;
+    return Result.Ok(p);
+}
+
+fn res_mut_ok_payload(p: &mut u32, err_out: bool) -> Result<&mut u32, u32> from p {
+    let mut local: u32 = 4u32;
+    let r: Result<&mut u32, u32> = if err_out then Result.Err(8u32) else Result.Ok(&mut local);
+    let _ = r?;
+    return Result.Ok(p);
+}
+
+fn res_view_ok_payload(p: &u32, err_out: bool) -> Result<Hold, u32> from p {
+    let local: u32 = 5u32;
+    let r: Result<Hold, u32> = if err_out then Result.Err(11u32) else Result.Ok(Hold.{ r: &local });
+    let _ = r?;
+    return Result.Ok(Hold.{ r: p });
+}
+
+fn res_ok_payload_ensures(p: &u32, err_out: bool) -> Result<&u32, u32> from p ensures(true) {
+    let local: u32 = 6u32;
+    let r: Result<&u32, u32> = if err_out then Result.Err(12u32) else Result.Ok(&local);
+    let _ = r?;
+    return Result.Ok(p);
+}
+
+fn res_generic_ok_view<T: view>(r: Result<T, u32>) -> Result<&u32, u32> {
+    let _ = r?;
+    return Result.Ok(&STAT);
+}
+
+fn closure_ok_payload(err_out: bool) -> Result<&u32, u32> {
+    let f = fn(b: bool) -> Result<&u32, u32> {
+        let local: u32 = 13u32;
+        let r: Result<&u32, u32> = if b then Result.Err(14u32) else Result.Ok(&local);
+        let _ = r?;
+        return Result.Ok(&STAT);
+    };
+    return f(err_out);
+}
+
+fn main() -> i32 {
+    let x: u32 = 10u32;
+    let mut m: u32 = 20u32;
+    if opt_local_payload(&x, true).is_some() { return 1; }
+    if opt_view_payload(&x, false).is_none() { return 2; }
+    if res_local_ok_payload(&x, true).is_ok() { return 3; }
+    if res_mut_ok_payload(&mut m, true).is_ok() { return 4; }
+    if res_view_ok_payload(&x, true).is_ok() { return 5; }
+    if res_ok_payload_ensures(&x, true).is_ok() { return 6; }
+    let g_ok: Result<&u32, u32> = Result.Err(15u32);
+    if res_generic_ok_view::<&u32>(g_ok).is_ok() { return 7; }
+    if closure_ok_payload(true).is_ok() { return 8; }
+    return 0;
+}

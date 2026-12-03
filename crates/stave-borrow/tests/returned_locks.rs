@@ -211,6 +211,99 @@ fn main() {
 }
 
 #[test]
+fn try_precision_does_not_leak_payload_lock_parts() {
+    let codes = rank_codes(
+        "try_precision",
+        "import std.sync;
+
+static LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);
+static MID: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);
+
+struct FlushLo { n: u32 }
+
+impl Drop for FlushLo {
+    fn drop(&mut self) {
+        let _g = LO.lock();
+    }
+}
+
+struct FlushMid { n: u32 }
+
+impl Drop for FlushMid {
+    fn drop(&mut self) {
+        let _g = MID.lock();
+    }
+}
+
+fn opt_guard(opt: Option<sync.MutexGuard<u32, 2>>) -> Option<u32> {
+    let _f = FlushLo.{ n: 1u32 };
+    let _g = opt?;
+    return Option.Some(1u32);
+}
+
+fn res_ok_guard(res: Result<sync.MutexGuard<u32, 2>, u32>) -> Result<u32, u32> {
+    let _f = FlushLo.{ n: 1u32 };
+    let _g = res?;
+    return Result.Ok(1u32);
+}
+
+fn res_both_guards_ordered(
+    res: Result<sync.MutexGuard<u32, 3>, sync.MutexGuard<u32, 1>>,
+) -> Result<u32, sync.MutexGuard<u32, 1>> from res {
+    let _f = FlushMid.{ n: 1u32 };
+    let _g = res?;
+    return Result.Ok(1u32);
+}
+
+fn res_ok_guard_ensures(res: Result<sync.MutexGuard<u32, 2>, u32>) -> Result<u32, u32> ensures(true) {
+    let _f = FlushLo.{ n: 1u32 };
+    let _g = res?;
+    return Result.Ok(1u32);
+}
+
+fn main() {}
+",
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+}
+
+#[test]
+fn try_err_guard_rejects_inverted_drop_and_ensures() {
+    let codes = rank_codes(
+        "try_err_rejects",
+        "import std.sync;
+
+static MID: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);
+
+struct FlushMid { n: u32 }
+
+impl Drop for FlushMid {
+    fn drop(&mut self) {
+        let _g = MID.lock();
+    }
+}
+
+fn res_err_higher(
+    res: Result<sync.MutexGuard<u32, 1>, sync.MutexGuard<u32, 3>>,
+) -> Result<u32, sync.MutexGuard<u32, 3>> from res {
+    let _f = FlushMid.{ n: 1u32 };
+    let _g = res?;
+    return Result.Ok(1u32);
+}
+
+fn res_err_ensures(m: &sync.Mutex<u32, 3>) -> Result<u32, sync.MutexGuard<u32, 3>> from m ensures(true) {
+    let _f = FlushMid.{ n: 1u32 };
+    let _g = Result::<u32, sync.MutexGuard<u32, 3>>.Err(m.lock())?;
+    loop {}
+}
+
+fn main() {}
+",
+    );
+    assert_eq!(codes, vec!["E1405", "E1405"]);
+}
+
+#[test]
 fn wrapped_and_reassigned_returned_guards_still_report() {
     let (codes, human) = rank_report(
         "wrapped_rejects",
