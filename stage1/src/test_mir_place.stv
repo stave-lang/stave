@@ -15,6 +15,7 @@ import dump_mir;
 import kinds;
 import mb;
 import mir;
+import mir_ext;
 import sigs;
 import stmts;
 import test_kit;
@@ -72,6 +73,7 @@ struct Run {
     o: test_kit.Out,
     sg: sigs.Sigs,
     m: mir.Mir,
+    diag: mir_ext.MirDiag,
     txt: vec.Vec<u8>,
 }
 
@@ -96,9 +98,9 @@ fn run_with(src: &str) -> Run {
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
-    let m = mb.build(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true);
+    let (m, diag) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
     let txt = dump_mir.mir_txt(&m, &sg, &o.ds, &o.cut, &o.toks, &o.tree);
-    return Run.{ o: o, sg: sg, m: m, txt: txt };
+    return Run.{ o: o, sg: sg, m: m, diag: diag, txt: txt };
 }
 
 // The decl named `name` in the first module that has it.
@@ -223,11 +225,25 @@ test fn receivers_indexes_payloads() {
     debug.assert(built(&r, "const_field", X_CONST_FIELD), "a field of a constant: a temporary of the constant's type");
 }
 
+fn built_diag_bm(r: &Run, name: &str, why: u8) -> bool {
+    let b = r.m.of_decl.as_slice()[named(r, name) as usize] as usize;
+    if r.m.state.as_slice()[b] != mir.S_OK { return false; }
+    let lo = r.diag.lo(b, mir_ext.DP_BAD_MOVE);
+    let hi = r.diag.hi(b, mir_ext.DP_BAD_MOVE);
+    return hi > lo && r.diag.bm_why.as_slice()[lo] == why;
+}
+
+fn built_ok(r: &Run, name: &str) -> bool {
+    let b = r.m.of_decl.as_slice()[named(r, name) as usize] as usize;
+    return r.m.state.as_slice()[b] == mir.S_OK && text.starts_with(text_of(r, name).as_slice(), mem.str_bytes("ok\n"));
+}
+
 test fn refused_places() {
     let r = run();
-    debug.assert(refused(&r, "r_move_part", mir.Q_FINDING), "a part of a non-Copy value by value");
-    debug.assert(refused(&r, "r_select_drop", mir.Q_BUILTIN_FN), "`select` of a type with drop glue");
-    debug.assert(refused(&r, "r_temp_write", mir.Q_FINDING), "an assignment into a temporary");
+    debug.assert(built_diag_bm(&r, "r_move_part", mir_ext.BM_PART), "a part of a non-Copy value by value");
+    debug.assert(built_ok(&r, "r_select_drop"), "`select` of a type with drop glue");
+    let bw = r.m.of_decl.as_slice()[named(&r, "r_temp_write") as usize] as usize;
+    debug.assert(r.m.state.as_slice()[bw] == mir.S_OK && r.diag.hi(bw, mir_ext.DP_TEMP_WRITE) > r.diag.lo(bw, mir_ext.DP_TEMP_WRITE), "an assignment into a temporary");
 }
 
 // The lines no source of this file reaches, on a hand-made body of `mark_d`: a soa column and

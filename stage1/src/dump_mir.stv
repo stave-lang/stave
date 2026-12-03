@@ -20,6 +20,7 @@ import dump;
 import items;
 import lex;
 import mir;
+import mir_ext;
 import sigs;
 import tc_rows;
 import text;
@@ -768,10 +769,90 @@ fn put_drops(buf: &mut vec.Vec<u8>, nu: &Num, m: &mir.Mir, b: usize) {
     }
 }
 
+fn tok_pos(t: &lex.Tokens, tok: u32) -> (u32, u32) {
+    if tok == NONE { return (0, 0); }
+    return ((search.upper_bound(t.file_tok.as_slice(), tok) - 1) as% u32, t.start.as_slice()[tok as usize]);
+}
+
+// Renders a `MirDiag` finding `(fk: 0 move, 1 guard, 2 temp-write; row r)` into `buf`.
+fn put_find(buf: &mut vec.Vec<u8>, nu: &Num, m: &mir.Mir, dg: &mir_ext.MirDiag, t: &lex.Tokens, fk: u8, r: usize, f: u32, off: u32) {
+    let heads = ["find move ", "find guard ", "find temp-write "];
+    bytes.push_str(buf, heads[fk as usize]);
+    bytes.push_u32(buf, f);
+    buf.push(32);
+    bytes.push_u32(buf, off);
+    if fk == 0 {
+        buf.push(32);
+        nu.put_place(buf, m, dg.bm_local.as_slice()[r], dg.bm_plo.as_slice()[r], dg.bm_pn.as_slice()[r], dg.bm_ty.as_slice()[r]);
+        let w = dg.bm_why.as_slice()[r];
+        if w == mir_ext.BM_BEHIND {
+            bytes.push_str(buf, " behind");
+        } else if w == mir_ext.BM_STATIC {
+            bytes.push_str(buf, " static");
+        } else if w == mir_ext.BM_CAPTURE {
+            let (cf, co) = tok_pos(t, dg.bm_cap_sa.as_slice()[r]);
+            bytes.push_str(buf, " capture ");
+            bytes.push_u32(buf, cf);
+            buf.push(32);
+            bytes.push_u32(buf, co);
+        } else {
+            bytes.push_str(buf, if w == mir_ext.BM_DROP then " drop " else " part ");
+            nu.put_place(buf, m, dg.bm_local.as_slice()[r], dg.bm_plo.as_slice()[r], dg.bm_own_pn.as_slice()[r], dg.bm_own_ty.as_slice()[r]);
+            if w != mir_ext.BM_DROP { bytes.push_str(buf, [" reborrow", " pattern", " replace"][dg.bm_fix.as_slice()[r] as usize]); }
+        }
+    } else if fk == 1 {
+        let gk = dg.ge_kind.as_slice()[r];
+        bytes.push_str(buf, [" move ", " assign ", " mut-borrow ", " try", " bind "][gk as usize]);
+        if gk != mir_ext.GE_TRY { nu.put_place(buf, m, dg.ge_local.as_slice()[r], dg.ge_plo.as_slice()[r], dg.ge_pn.as_slice()[r], dg.ge_ty.as_slice()[r]); }
+    }
+}
+
+fn collect_finds(nu: &Num, m: &mir.Mir, dg: &mir_ext.MirDiag, t: &lex.Tokens, b: usize, fk: u8, pool: usize, toks: &[u32], f_kind: &mut vec.Vec<u8>, f_file: &mut vec.Vec<u32>, f_off: &mut vec.Vec<u32>, f_row: &mut vec.Vec<u32>, pre_lo: &mut vec.Vec<u32>, pre_buf: &mut vec.Vec<u8>) {
+    for r in dg.lo(b, pool)..dg.hi(b, pool) {
+        let (f, o) = tok_pos(t, toks[r]);
+        pre_lo.push(pre_buf.len() as% u32);
+        put_find(pre_buf, nu, m, dg, t, fk, r, f, o);
+        f_kind.push(fk);
+        f_file.push(f);
+        f_off.push(o);
+        f_row.push(r as% u32);
+    }
+}
+
+fn find_order(nu: &mut Num, m: &mir.Mir, dg: &mir_ext.MirDiag, t: &lex.Tokens, b: usize) -> (vec.Vec<u8>, vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u32>) {
+    let (mut f_kind, mut f_file, mut f_off, mut f_row, mut pre_lo, mut pre_buf) = (vec.Vec::<u8>.new(), vec.Vec::<u32>.new(), vec.Vec::<u32>.new(), vec.Vec::<u32>.new(), vec.Vec::<u32>.new(), vec.Vec::<u8>.new());
+    if b < dg.bodies() {
+        collect_finds(nu, m, dg, t, b, 0, mir_ext.DP_BAD_MOVE, dg.bm_sa.as_slice(), &mut f_kind, &mut f_file, &mut f_off, &mut f_row, &mut pre_lo, &mut pre_buf);
+        collect_finds(nu, m, dg, t, b, 1, mir_ext.DP_GUARD_EFF, dg.ge_sa.as_slice(), &mut f_kind, &mut f_file, &mut f_off, &mut f_row, &mut pre_lo, &mut pre_buf);
+        collect_finds(nu, m, dg, t, b, 2, mir_ext.DP_TEMP_WRITE, dg.tw_sa.as_slice(), &mut f_kind, &mut f_file, &mut f_off, &mut f_row, &mut pre_lo, &mut pre_buf);
+    }
+    pre_lo.push(pre_buf.len() as% u32);
+    let order = text.sorted(f_row.len(), fn(p: u32, q: u32) -> bool {
+        let (a, b_) = (p as usize, q as usize);
+        if f_kind.as_slice()[a] != f_kind.as_slice()[b_] { return f_kind.as_slice()[a] < f_kind.as_slice()[b_]; }
+        if f_file.as_slice()[a] != f_file.as_slice()[b_] { return f_file.as_slice()[a] < f_file.as_slice()[b_]; }
+        if f_off.as_slice()[a] != f_off.as_slice()[b_] { return f_off.as_slice()[a] < f_off.as_slice()[b_]; }
+        return text.cmp(&pre_buf.as_slice()[pre_lo.as_slice()[a] as usize..pre_lo.as_slice()[a + 1] as usize], &pre_buf.as_slice()[pre_lo.as_slice()[b_] as usize..pre_lo.as_slice()[b_ + 1] as usize]) < 0;
+    });
+    for j in 0..order.len() {
+        let i = order.as_slice()[j] as usize;
+        let (fk, r) = (f_kind.as_slice()[i], f_row.as_slice()[i] as usize);
+        if fk == 0 {
+            nu.name_place(m, dg.bm_local.as_slice()[r], dg.bm_pn.as_slice()[r], dg.bm_ty.as_slice()[r]);
+            let w = dg.bm_why.as_slice()[r];
+            if w == mir_ext.BM_DROP || w == mir_ext.BM_PART { nu.name_place(m, dg.bm_local.as_slice()[r], dg.bm_own_pn.as_slice()[r], dg.bm_own_ty.as_slice()[r]); }
+        } else if fk == 1 && dg.ge_kind.as_slice()[r] != mir_ext.GE_TRY {
+            nu.name_place(m, dg.ge_local.as_slice()[r], dg.ge_pn.as_slice()[r], dg.ge_ty.as_slice()[r]);
+        }
+    }
+    return (f_kind, f_file, f_off, f_row, order);
+}
+
 // The lines of built body b after its header.
-fn section(buf: &mut vec.Vec<u8>, nu: &mut Num, m: &mir.Mir, tab: &types.Table, b: usize) {
+fn section(buf: &mut vec.Vec<u8>, nu: &mut Num, m: &mir.Mir, dg: &mir_ext.MirDiag, t: &lex.Tokens, tab: &types.Table, b: usize) {
     nu.number_blocks(m);
     nu.number_rows(m);
+    let (fk, ff, fo, fr, find_ord) = find_order(nu, m, dg, t, b);
     nu.number_types(m, tab, b);
     let nt = nu.tys.len() as% u32;
     for j in 0..nu.tys.len() {
@@ -857,6 +938,11 @@ fn section(buf: &mut vec.Vec<u8>, nu: &mut Num, m: &mir.Mir, tab: &types.Table, 
         bytes.push_str(buf, "]\n");
     }
     put_drops(buf, nu, m, b);
+    for j in 0..find_ord.len() {
+        let i = find_ord.as_slice()[j] as usize;
+        put_find(buf, nu, m, dg, t, fk.as_slice()[i], fr.as_slice()[i] as usize, ff.as_slice()[i], fo.as_slice()[i]);
+        buf.push(10);
+    }
     // the deep types by their line, one off the table (`-`) after every line
     inside.clear();
     for i in m.lo(b, mir.P_DEEP)..m.hi(b, mir.P_DEEP) {
@@ -946,6 +1032,11 @@ pub fn place_txt(m: &mir.Mir, tab: &types.Table, b: usize, local: u32, plo: u32,
 }
 
 pub fn mir_txt(m: &mir.Mir, sg: &sigs.Sigs, ds: &decls.Decls, cut: &items.Items, t: &lex.Tokens, tree: &ast.Ast) -> vec.Vec<u8> {
+    let empty = mir_ext.new();
+    return mir_txt_diag(m, &empty, sg, ds, cut, t, tree);
+}
+
+pub fn mir_txt_diag(m: &mir.Mir, dg: &mir_ext.MirDiag, sg: &sigs.Sigs, ds: &decls.Decls, cut: &items.Items, t: &lex.Tokens, tree: &ast.Ast) -> vec.Vec<u8> {
     let tab = &sg.cx.tab;
     let mut nu = numbers(tab);
     let mut buf = vec.Vec::<u8>.new();
@@ -967,7 +1058,7 @@ pub fn mir_txt(m: &mir.Mir, sg: &sigs.Sigs, ds: &decls.Decls, cut: &items.Items,
         if state == mir.S_OK {
             bytes.push_str(&mut buf, " ok\n");
             nu.begin(m, b, base, t.file_tok.as_slice()[cut.file.as_slice()[it] as usize]);
-            section(&mut buf, &mut nu, m, tab, b);
+            section(&mut buf, &mut nu, m, dg, t, tab, b);
         } else if state == mir.S_ERROR {
             bytes.push_str(&mut buf, " error\n");
         } else if state == mir.S_UNKNOWN {

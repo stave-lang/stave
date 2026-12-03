@@ -1,0 +1,571 @@
+// Borrow-diagnostic collection and MIR builder extensions: records E0503/E0504/E0505
+// findings, signature origin constraints, join locals, exit spans, and exit statement words
+// into `mir_ext.MirDiag`, and implements f-string field holes, `bool.select` drop copies,
+// user-defined operators, and `Frozen` guard-binding checks without refusing buildable bodies.
+import ast;
+import bkinds;
+import bkinds_ext;
+import captures;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import layout;
+import mb;
+import mb_core;
+import mb_pat;
+import mb_place;
+import mir;
+import mir_ext;
+import sigs;
+import tc_facts;
+import ir.types;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+import text;
+
+const NONE: u32 = idx.NONE;
+
+fn push_prefix_idx(out: &mut vec.Vec<u8>, prefix: &[u8], i: u32) {
+    out.extend_from_slice(prefix);
+    text.push_u32(out, i);
+}
+
+fn elem_of_ty(tab: &types.Table, t: u32) -> u32 {
+    if !mb_core.is_ty(t) { return NONE; }
+    let tag = tab.tag_of(t);
+    if tag == types.TK_ARRAY || tag == types.TK_SLICE { return tab.a_of(t); }
+    return NONE;
+}
+
+impl mb.Builder {
+    // Initializes `ret_kind` and `declared` (`from` clauses) on `self.diag` for the open body.
+    pub fn init_body_diag(&mut self, x: &mb.In, g: usize, is_nested: bool, is_closure: bool) {
+        let b = self.body;
+        if is_nested {
+            let rk = if is_closure then mir_ext.RET_LOCALS_ONLY else mir_ext.RET_NONE;
+            self.diag.ret_kind.as_mut_slice()[b] = rk;
+            return;
+        }
+        let d = self.d as usize;
+        let rf = x.sg.rfrom.row(d);
+        let ret_ty = if d < x.sg.cx.ty.len() then x.sg.cx.ty.as_slice()[d] else NONE;
+        let bad_from = search.contains(x.bad_from, x.ds.item.as_slice()[d]) && rf.len() > 0;
+        if mb_core.is_ty(ret_ty) && !bad_from && self.ref_like(x, ret_ty) {
+            let rc = consteval.child(x.tree, self.base, g, node_kinds.KIND_RET_CLAUSE);
+            let mut sa = NONE;
+            let mut sb = NONE;
+            let mut has_clause = false;
+            if rc != NONE {
+                let fc = consteval.child(x.tree, self.base, rc as usize, node_kinds.KIND_FROM);
+                if fc != NONE {
+                    has_clause = true;
+                    sa = x.tree.tok.as_slice()[fc as usize];
+                    sb = self.last_tok(x, fc as usize);
+                } else {
+                    let tn = consteval.child(x.tree, self.base, rc as usize, node_kinds.KIND_TYPE);
+                    if tn != NONE {
+                        sa = x.tree.tok.as_slice()[tn as usize];
+                        sb = self.last_tok(x, tn as usize);
+                    }
+                }
+            }
+            self.diag.ret_kind.as_mut_slice()[b] = mir_ext.RET_FROM;
+            self.diag.ret_sa.as_mut_slice()[b] = sa;
+            self.diag.ret_sb.as_mut_slice()[b] = sb;
+            self.diag.ret_has_clause.as_mut_slice()[b] = has_clause;
+            for j in 0..rf.len() {
+                self.diag.rf_param.push((rf[j] & 0xffff_ffff) as% u32);
+                self.diag.rf_copy.push((rf[j] >> 32) != 0);
+            }
+        }
+        let pf = x.sg.pfrom.row(d);
+        for j in 0..pf.len() {
+            self.diag.dc_target.push((pf[j] >> 33) as% u32);
+            self.diag.dc_source.push(((pf[j] >> 1) & 0xffff_ffff) as% u32);
+            self.diag.dc_copy.push((pf[j] & 1) != 0);
+        }
+    }
+
+    // Records the statement word (`the match`/`for`/`let`/statement) for an open statement left by an exit.
+    pub fn record_stmt_word(&mut self, x: &mb.In, s: u32) {
+        let a = consteval.tk(x.t, x.tree.tok.as_slice()[s as usize]);
+        let mut w = mir_ext.SW_STMT;
+        if a == terminals.T_KW_MATCH {
+            w = mir_ext.SW_MATCH;
+        } else if a == terminals.T_KW_FOR {
+            w = mir_ext.SW_FOR;
+        } else if a == terminals.T_KW_LET {
+            w = mir_ext.SW_LET;
+        }
+        self.diag.push_stmt_word(s, w);
+    }
+
+    // Pushes a `GuardEffect` row and returns its index in `diag.ge_*`.
+    fn push_guard_eff(&mut self, sa: u32, sb: u32, node: u32, kind: u8, local: u32, plo: u32, pn: u32, ty: u32, why: u8, part: u32, path: &[u8]) -> u32 {
+        let idx = self.diag.ge_sa.len() as% u32;
+        self.diag.ge_sa.push(sa);
+        self.diag.ge_sb.push(sb);
+        self.diag.ge_node.push(node);
+        self.diag.ge_kind.push(kind);
+        self.diag.ge_local.push(local);
+        self.diag.ge_plo.push(plo);
+        self.diag.ge_pn.push(pn);
+        self.diag.ge_ty.push(ty);
+        self.diag.ge_wit_why.push(why);
+        self.diag.ge_wit_part.push(part);
+        self.diag.ge_wit_lo.push(self.diag.wit_bytes.len() as% u32);
+        self.diag.wit_bytes.extend_from_slice(path);
+        self.diag.ge_wit_hi.push(self.diag.wit_bytes.len() as% u32);
+        return idx;
+    }
+
+    // Checks whether `local.(plo, pn)` is already covered by E0503/E0501 in a match guard.
+    fn guard_reported(&self, x: &mb.In, m: &mir.Mir, local: u32, plo: u32, pn: u32) -> bool {
+        let lrow = m.lo(self.body, mir.P_LOCAL) + local as usize;
+        if m.l_flags.as_slice()[lrow] & mir.LF_GUARD != 0 { return true; }
+        if mir_ext.mutability(m, self.body, local, plo, pn) == mir_ext.FIX_STATIC { return true; }
+        let j0 = m.lo(self.body, mir.P_PROJ) + plo as usize;
+        if self.is_temp(m, local) && pn == 1 && m.j_kind.as_slice()[j0] <= mir.PJ_DEREF_RAW { return true; }
+        let gs = self.diag.guard_scruts.as_slice();
+        let mut k: usize = 0;
+        while k + 3 < gs.len() {
+            if mir_ext.places_conflict(m, self.body, local, plo, pn, gs[k], gs[k + 1], gs[k + 2], mir_ext.ACC_MUT_BORROW) { return true; }
+            k = k + 4;
+        }
+        return false;
+    }
+
+    pub fn push_guard_scrut(&mut self, local: u32, plo: u32, pn: u32, ty: u32) {
+        self.diag.in_guard = self.diag.in_guard + 1;
+        self.diag.gb_marks.push(self.diag.guard_binds.len() as% u32);
+        self.diag.guard_scruts.push(local);
+        self.diag.guard_scruts.push(plo);
+        self.diag.guard_scruts.push(pn);
+        self.diag.guard_scruts.push(ty);
+    }
+
+    pub fn pop_guard_scrut(&mut self) {
+        let n = self.diag.guard_scruts.len();
+        if n >= 4 { self.diag.guard_scruts.truncate(n - 4); }
+        let m = self.diag.gb_marks.len();
+        if m > 0 {
+            self.diag.guard_binds.truncate(self.diag.gb_marks.as_slice()[m - 1] as usize);
+            self.diag.gb_marks.truncate(m - 1);
+        }
+        if self.diag.in_guard > 0 { self.diag.in_guard = self.diag.in_guard - 1; }
+    }
+
+    // Checks a guard's by-value non-Copy binding against `Frozen` and records `GE_BIND` if not `Frozen`.
+    pub fn guard_bind_frozen(&mut self, x: &mb.In, g_local: u32, ty: u32, b: usize) {
+        let (ok, why, part, path) = bkinds_ext.check_frozen_at(x.tq, x.sg, x.ds, x.nm, self.env, ty);
+        if ok { return; }
+        let sa = x.tree.tok.as_slice()[b];
+        let sb = self.last_tok(x, b);
+        let _ = self.push_guard_eff(sa, sb, b as% u32, mir_ext.GE_BIND, g_local, 0, 0, ty, why, part, path.as_slice());
+    }
+
+    // Records `GE_MUT_BORROW` in a guard and static `&mut` borrows for statement s.
+    pub fn note_borrow_diag(&mut self, x: &mb.In, m: &mir.Mir, s: u32, local: u32, plo: u32, pn: u32, ty: u32, mutable: bool, node: usize, is_static: bool) {
+        let sa = x.tree.tok.as_slice()[node];
+        let sb = self.last_tok(x, node);
+        if is_static && mutable {
+            self.diag.sb_sa.push(sa);
+            self.diag.sb_sb.push(sb);
+            self.diag.sb_node.push(node as% u32);
+            self.diag.sb_local.push(local);
+            self.diag.sb_plo.push(plo);
+            self.diag.sb_pn.push(pn);
+            self.diag.sb_ty.push(ty);
+        }
+        if mutable && self.diag.in_guard > 0 && !self.guard_reported(x, m, local, plo, pn) {
+            let empty = vec.Vec::<u8>.new();
+            let idx = self.push_guard_eff(sa, sb, node as% u32, mir_ext.GE_MUT_BORROW, local, plo, pn, ty, 0, NONE, empty.as_slice());
+            self.diag.last_ge_stm = s;
+            self.diag.last_ge_row = idx;
+        }
+    }
+
+    pub fn note_try_guard(&mut self, tok: u32, node: usize) {
+        if self.diag.in_guard == 0 { return; }
+        let empty = vec.Vec::<u8>.new();
+        let _ = self.push_guard_eff(tok, tok, node as% u32, mir_ext.GE_TRY, NONE, 0, 0, NONE, 0, NONE, empty.as_slice());
+    }
+
+    // Records `temp_writes` (`!assign_root`) and `GE_ASSIGN` in guards at an assignment LHS.
+    pub fn note_assign_lhs(&mut self, x: &mb.In, m: &mir.Mir, lhs: usize, tag: u8, local: u32, plo: u32, pn: u32, ty: u32) {
+        let sa = x.tree.tok.as_slice()[lhs];
+        let sb = self.last_tok(x, lhs);
+        if tag == mb.V_PLACE && self.diag.in_guard > 0 && !self.guard_reported(x, m, local, plo, pn) {
+            let empty = vec.Vec::<u8>.new();
+            let _ = self.push_guard_eff(sa, sb, lhs as% u32, mir_ext.GE_ASSIGN, local, plo, pn, ty, 0, NONE, empty.as_slice());
+        }
+        let temp_bad = if tag == mb.V_CONST then true else if tag == mb.V_PLACE then !self.has_deref(m, plo, pn) && self.is_temp(m, local) && self.local_role(m, local) != mir.R_STATIC else false;
+        if temp_bad {
+            self.diag.tw_sa.push(sa);
+            self.diag.tw_sb.push(sb);
+            self.diag.tw_node.push(lhs as% u32);
+        }
+    }
+
+    fn is_owned_elem(&self, m: &mir.Mir, local: u32, plo: u32, pn: u32) -> bool {
+        if self.diag.owned_elem == NONE || self.diag.owned_elem != local || pn == 0 { return false; }
+        let j0 = m.lo(self.body, mir.P_PROJ) + plo as usize;
+        if m.j_kind.as_slice()[j0] != mir.PJ_INDEX { return false; }
+        return !self.has_deref(m, plo, pn);
+    }
+
+    // Builds an iterative destructuring pattern fix (`PartFix::Pattern`) for `E0504` part moves.
+    fn build_part_pattern(&mut self, x: &mb.In, m: &mir.Mir, root_ty: u32, plo: u32, from_idx: usize, pn: usize, out: &mut vec.Vec<u8>) -> bool {
+        let tab = &x.sg.cx.tab;
+        let self_mod = x.ds.module.as_slice()[self.d as usize];
+        let j0 = m.lo(self.body, mir.P_PROJ) + plo as usize;
+        let jk = m.j_kind.as_slice();
+        let ja = m.j_a.as_slice();
+        let mut close_off = vec.Vec::<u32>.new();
+        let mut close_buf = vec.Vec::<u8>.new();
+        let mut prefix = vec.Vec::<u8>.new();
+        prefix.push(101);
+        let mut cur = root_ty;
+        let mut step = from_idx;
+        let mut depth: u32 = 0;
+        loop {
+            if depth > 64 || !mb_core.is_ty(cur) { return false; }
+            let tag = tab.tag_of(cur);
+            if tag == types.TK_TUPLE {
+                let ts = tab.x(cur);
+                out.push(40);
+                let mut descended = false;
+                for i in 0..ts.len() {
+                    if i > 0 { out.extend_from_slice(mem.str_bytes(", ")); }
+                    if step + 1 < pn && jk[j0 + step] == mir.PJ_FIELD && ja[j0 + step] == i as% u32 {
+                        let start = close_buf.len() as% u32;
+                        for j in i + 1..ts.len() {
+                            close_buf.extend_from_slice(mem.str_bytes(", "));
+                            push_prefix_idx(&mut close_buf, prefix.as_slice(), j as% u32);
+                        }
+                        if ts.len() == 1 { close_buf.push(44); }
+                        close_buf.push(41);
+                        close_off.push(start);
+                        close_off.push(close_buf.len() as% u32);
+                        let mut next_pre = vec.Vec::<u8>.new();
+                        push_prefix_idx(&mut next_pre, prefix.as_slice(), i as% u32);
+                        next_pre.push(95);
+                        prefix = next_pre;
+                        cur = ts[i];
+                        step = step + 1;
+                        depth = depth + 1;
+                        descended = true;
+                        break;
+                    }
+                    push_prefix_idx(out, prefix.as_slice(), i as% u32);
+                }
+                if !descended {
+                    if ts.len() == 1 { out.push(44); }
+                    out.push(41);
+                    break;
+                }
+            } else if tag == types.TK_ADT {
+                let def = tab.a_of(cur);
+                if x.ds.kind.as_slice()[def as usize] != decls.DK_STRUCT { return false; }
+                if !x.tq.pa.made(cur) { return false; }
+                let fs = x.tq.pa.fields(cur);
+                let (flo, fhi) = layout.run_of(x.tq.mem_k.as_slice(), def);
+                if flo + fs.len() > fhi { return false; }
+                for i in 0..fs.len() {
+                    let fd = x.tq.mem_d.as_slice()[flo + i] as usize;
+                    if x.ds.flags.as_slice()[fd] & decls.F_PUB == 0 && x.ds.module.as_slice()[fd] != self_mod { return false; }
+                }
+                let tn = x.nm.tab.text(x.ds.name.as_slice()[def as usize] as usize);
+                out.extend_from_slice(tn);
+                if fs.len() == 0 {
+                    out.extend_from_slice(mem.str_bytes(".{}"));
+                    break;
+                }
+                out.extend_from_slice(mem.str_bytes(".{ "));
+                let mut descended = false;
+                for i in 0..fs.len() {
+                    if i > 0 { out.extend_from_slice(mem.str_bytes(", ")); }
+                    let fd = x.tq.mem_d.as_slice()[flo + i] as usize;
+                    let fnm = x.nm.tab.text(x.ds.name.as_slice()[fd] as usize);
+                    if step + 1 < pn && jk[j0 + step] == mir.PJ_FIELD && ja[j0 + step] == i as% u32 {
+                        out.extend_from_slice(fnm);
+                        out.extend_from_slice(mem.str_bytes(": "));
+                        let start = close_buf.len() as% u32;
+                        for j in i + 1..fs.len() {
+                            close_buf.extend_from_slice(mem.str_bytes(", "));
+                            let jf = x.tq.mem_d.as_slice()[flo + j] as usize;
+                            close_buf.extend_from_slice(x.nm.tab.text(x.ds.name.as_slice()[jf] as usize));
+                        }
+                        close_buf.extend_from_slice(mem.str_bytes(" }"));
+                        close_off.push(start);
+                        close_off.push(close_buf.len() as% u32);
+                        let mut next_pre = vec.Vec::<u8>.new();
+                        next_pre.extend_from_slice(fnm);
+                        next_pre.push(95);
+                        prefix = next_pre;
+                        cur = fs[i];
+                        step = step + 1;
+                        depth = depth + 1;
+                        descended = true;
+                        break;
+                    }
+                    out.extend_from_slice(fnm);
+                }
+                if !descended {
+                    out.extend_from_slice(mem.str_bytes(" }"));
+                    break;
+                }
+            } else {
+                return false;
+            }
+        }
+        let mut ci = close_off.len();
+        while ci >= 2 {
+            let a = close_off.as_slice()[ci - 2] as usize;
+            let b = close_off.as_slice()[ci - 1] as usize;
+            out.extend_from_slice(&close_buf.as_slice()[a..b]);
+            ci = ci - 2;
+        }
+        return true;
+    }
+
+    // Classifies a rejected non-Copy by-value access (`E0504`) and records it in `self.diag`.
+    // Returns `(bad, owned_elem)`.
+    pub fn check_move_out(&mut self, x: &mb.In, m: &mir.Mir, local: u32, plo: u32, pn: u32, ty: u32, node: u32, sa: u32, sb: u32, part: bool) -> (bool, bool) {
+        let owned_elem = self.is_owned_elem(m, local, plo, pn);
+        let from_idx = if owned_elem then 1usize else 0usize;
+        let row = m.lo(self.body, mir.P_LOCAL) + local as usize;
+        let role = m.l_role.as_slice()[row];
+        let fl = m.l_flags.as_slice()[row];
+        let j0 = m.lo(self.body, mir.P_PROJ) + plo as usize;
+        let jk = m.j_kind.as_slice();
+        let mut behind = false;
+        for i in from_idx..pn as usize {
+            let k = jk[j0 + i];
+            if k != mir.PJ_FIELD && k != mir.PJ_ENUM_FIELD {
+                behind = true;
+                break;
+            }
+        }
+        let mut why = NONE;
+        let mut cap_sa = NONE;
+        let mut cap_sb = NONE;
+        let mut own_pn: u32 = 0;
+        let mut own_ty = NONE;
+        let mut fix = mir_ext.PF_REPLACE;
+        let mut pat = vec.Vec::<u8>.new();
+        if fl & mir.LF_STATIC_ROOT != 0 {
+            why = mir_ext.BM_STATIC as u32;
+        } else if role == mir.R_CAPTURE && !behind {
+            why = mir_ext.BM_CAPTURE as u32;
+            let cn = m.node.as_slice()[self.body];
+            if cn != NONE {
+                let tok = x.tree.tok.as_slice()[cn as usize];
+                cap_sa = tok;
+                cap_sb = tok;
+            }
+        } else if behind || (fl & mir.LF_GUARD != 0) {
+            why = mir_ext.BM_BEHIND as u32;
+        } else {
+            let mut cur_t = m.l_ty.as_slice()[row];
+            if from_idx > 0 { cur_t = elem_of_ty(&x.sg.cx.tab, cur_t); }
+            let mut drop_pn = NONE;
+            let mut drop_ty = NONE;
+            for i in from_idx..pn as usize {
+                if mb_core.is_ty(cur_t) && self.bits(x, cur_t) & bkinds.B_DROP_IMPL != 0 {
+                    drop_pn = i as% u32;
+                    drop_ty = cur_t;
+                }
+                let k = jk[j0 + i];
+                if k != mir.PJ_FIELD && k != mir.PJ_ENUM_FIELD {
+                    drop_pn = NONE;
+                    break;
+                }
+                cur_t = m.j_ty.as_slice()[j0 + i];
+            }
+            if drop_pn != NONE {
+                why = mir_ext.BM_DROP as u32;
+                own_pn = drop_pn;
+                own_ty = drop_ty;
+            } else if !part && pn as usize > from_idx {
+                why = mir_ext.BM_PART as u32;
+                own_pn = from_idx as% u32;
+                let (dk, _) = bkinds_ext.deref_info(&x.sg.cx.tab, ty);
+                if dk == bkinds_ext.DK_MUT {
+                    fix = mir_ext.PF_REBORROW;
+                } else {
+                    let mut rt = m.l_ty.as_slice()[row];
+                    if from_idx > 0 { rt = elem_of_ty(&x.sg.cx.tab, rt); }
+                    if self.build_part_pattern(x, m, rt, plo, from_idx, pn as usize, &mut pat) {
+                        fix = mir_ext.PF_PATTERN;
+                    } else {
+                        pat.clear();
+                    }
+                }
+            }
+        }
+        if why == NONE { return (false, owned_elem); }
+        let idx = self.diag.bm_local.len() as% u32;
+        self.diag.bm_local.push(local);
+        self.diag.bm_plo.push(plo);
+        self.diag.bm_pn.push(pn);
+        self.diag.bm_ty.push(ty);
+        self.diag.bm_sa.push(sa);
+        self.diag.bm_sb.push(sb);
+        self.diag.bm_node.push(node);
+        self.diag.bm_why.push(why as% u8);
+        self.diag.bm_cap_sa.push(cap_sa);
+        self.diag.bm_cap_sb.push(cap_sb);
+        self.diag.bm_own_pn.push(own_pn);
+        self.diag.bm_own_ty.push(own_ty);
+        self.diag.bm_fix.push(fix);
+        self.diag.bm_pat_lo.push(self.diag.pat_bytes.len() as% u32);
+        self.diag.pat_bytes.extend_from_slice(pat.as_slice());
+        self.diag.bm_pat_hi.push(self.diag.pat_bytes.len() as% u32);
+        self.diag.last_bm_op = idx;
+        return (true, owned_elem);
+    }
+
+    // Operand conversion replacing `Q_FINDING` on non-Copy parts/statics/captures/guards.
+    pub fn op_of_place_diag(&mut self, x: &mb.In, m: &mir.Mir, local: u32, plo: u32, pn: u32, ty: u32, node: u32, consume: bool) {
+        self.diag.last_bm_op = NONE;
+        self.diag.last_ge_op = NONE;
+        let by_value = consume && !self.is_copy(x, ty);
+        let sa = if node != NONE then x.tree.tok.as_slice()[node as usize] else NONE;
+        let sb = if node != NONE then self.last_tok(x, node as usize) else NONE;
+        let mut movable = false;
+        if by_value {
+            let (bad, owned_elem) = self.check_move_out(x, m, local, plo, pn, ty, node, sa, sb, false);
+            let fresh_ref = pn == 0 && self.is_temp(m, local) && bkinds_ext.deref_info(&x.sg.cx.tab, ty).0 != bkinds_ext.DK_NONE;
+            if !bad && self.diag.in_guard > 0 && !fresh_ref {
+                let empty = vec.Vec::<u8>.new();
+                self.diag.last_ge_op = self.push_guard_eff(sa, sb, node, mir_ext.GE_MOVE, local, plo, pn, ty, 0, NONE, empty.as_slice());
+            }
+            movable = !bad && !owned_elem;
+        }
+        self.pending(if movable then mir.O_MOVE else mir.O_COPY, local, plo, pn, ty, node);
+    }
+
+    // Updates span of immediately preceding operand finding when `pending_span` runs.
+    pub fn update_pending_finding_span(&mut self, a: u32, b: u32) {
+        let bm = self.diag.last_bm_op;
+        if bm != NONE && (bm as usize) < self.diag.bm_sa.len() {
+            self.diag.bm_sa.as_mut_slice()[bm as usize] = a;
+            self.diag.bm_sb.as_mut_slice()[bm as usize] = b;
+            self.diag.last_bm_op = NONE;
+        }
+        let ge = self.diag.last_ge_op;
+        if ge != NONE && (ge as usize) < self.diag.ge_sa.len() {
+            self.diag.ge_sa.as_mut_slice()[ge as usize] = a;
+            self.diag.ge_sb.as_mut_slice()[ge as usize] = b;
+            self.diag.last_ge_op = NONE;
+        }
+    }
+
+    pub fn update_stmt_finding_span(&mut self, s: u32, a: u32, b: u32) {
+        if s != NONE && s == self.diag.last_ge_stm {
+            let r = self.diag.last_ge_row;
+            if r != NONE && (r as usize) < self.diag.ge_sa.len() {
+                self.diag.ge_sa.as_mut_slice()[r as usize] = a;
+                self.diag.ge_sb.as_mut_slice()[r as usize] = b;
+            }
+            self.diag.last_ge_stm = NONE;
+            self.diag.last_ge_row = NONE;
+        }
+    }
+
+    // Resolves whether operator token `tok` lowers as a user `Target::Op` call (`RV_CALL`).
+    pub fn op_rv(&mut self, x: &mb.In, tok: u32) -> (bool, u8, u32) {
+        let (lo, hi) = x.fx.at(tok);
+        if lo == hi { return (true, mir.RV_PURE, NONE); }
+        if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_OP { return (true, mir.RV_CALL, lo as% u32); }
+        self.unknown(mir.Q_TARGET);
+        return (false, mir.RV_PURE, NONE);
+    }
+
+    // Handles `bool.select(a, b)` when return type needs drop glue: preserves a unpicked-clone
+    // temporary inserted before the call result on `self.temps`.
+    pub fn select_drop_copy(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, row: usize, ret: u32) {
+        if x.fx.kind.as_slice()[row] != tc_facts.T_BUILTIN { return; }
+        let seg = x.fx.tok.as_slice()[row];
+        let s = x.nm.tok_str.as_slice()[seg as usize];
+        if s == NONE || !text.eq_str(x.nm.tab.text(s as usize), "select") { return; }
+        if !self.open() || !mb_core.is_ty(ret) || !self.needs_drop(x, ret) { return; }
+        let i = self.v_tag.len() - 1;
+        if self.v_tag.as_slice()[i] != mb.V_PLACE { return; }
+        let rp = self.v_local.as_slice()[i];
+        let u = self.temp(x, m, ret, n as% u32, n as% u32);
+        let urow = m.lo(self.body, mir.P_LOCAL) + u as usize;
+        m.l_mfrom.as_mut_slice()[urow] = seg;
+        m.l_mto.as_mut_slice()[urow] = seg;
+        self.pending(mir.O_COPY, rp, 0, 0, ret, n as% u32);
+        let _ = self.assign(m, n as% u32, u, 0, 0, ret, true, mir.RV_USE, 1);
+        let mut at = self.temps.len();
+        while at > 0 && self.temps.as_slice()[at - 1] != rp { at = at - 1; }
+        let pos = if at > 0 then at - 1 else self.temps.len();
+        self.temps.push(u);
+        let mut j = self.temps.len() - 1;
+        while j > pos {
+            let v = self.temps.as_slice()[j - 1];
+            self.temps.as_mut_slice()[j] = v;
+            j = j - 1;
+        }
+        self.temps.as_mut_slice()[pos] = u;
+    }
+
+    // Walks field segments `text[pos..k]` of an f-string hole rooted in `l`, applying up to 64
+    // non-raw auto-derefs before each struct field step, and emits a `K_READ` `O_COPY`.
+    pub fn read_hole_path(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, l: u32, txt: &[u8], pos: usize, k: usize) {
+        let mut plo: u32 = 0;
+        let mut pn: u32 = 0;
+        let mut pty = self.local_ty(m, l);
+        let tab = &x.sg.cx.tab;
+        let mut cur = pos;
+        while cur <= k {
+            let mut end = cur;
+            while end < k && txt[end] != 46 { end = end + 1; }
+            let seg = &txt[cur..end];
+            if seg.len() > 0 {
+                for _step in 0u32..64 {
+                    let (dk, inner) = bkinds_ext.deref_info(tab, pty);
+                    if dk != bkinds_ext.DK_SHARED && dk != bkinds_ext.DK_MUT { break; }
+                    let jk = if dk == bkinds_ext.DK_MUT then mir.PJ_DEREF_MUT else mir.PJ_DEREF;
+                    plo = self.extend(m, plo, pn, jk, 0, 0, inner);
+                    pn = pn + 1;
+                    pty = inner;
+                }
+                if !mb_core.is_ty(pty) || tab.tag_of(pty) != types.TK_ADT { break; }
+                let def = tab.a_of(pty);
+                if x.ds.kind.as_slice()[def as usize] != decls.DK_STRUCT { break; }
+                let sym = intern.find_str(&x.nm.tab, seg);
+                if sym == NONE { break; }
+                let mk = search.lower_bound(x.ds.mem_key.as_slice(), search.pair(def, sym));
+                if mk == x.ds.mem_key.len() || x.ds.mem_key.as_slice()[mk] != search.pair(def, sym) { break; }
+                let fd = x.ds.mem_decl.as_slice()[mk];
+                if x.ds.kind.as_slice()[fd as usize] != decls.DK_FIELD { break; }
+                let fi = x.ds.index.as_slice()[fd as usize];
+                let mut ft = NONE;
+                if x.tq.pa.made(pty) {
+                    let fs = x.tq.pa.fields(pty);
+                    if (fi as usize) < fs.len() { ft = fs[fi as usize]; }
+                } else if tab.x(pty).len() == 0 {
+                    let v = x.tq.sh.v_lo.as_slice()[def as usize] as usize;
+                    let fs = x.tq.sh.fields.row(v);
+                    if (fi as usize) < fs.len() { ft = fs[fi as usize]; }
+                }
+                if !mb_core.is_ty(ft) { break; }
+                plo = self.extend(m, plo, pn, mir.PJ_FIELD, fi, 0, ft);
+                pn = pn + 1;
+                pty = ft;
+            }
+            cur = end + 1;
+        }
+        self.pending(mir.O_COPY, l, plo, pn, pty, n as% u32);
+        self.pending_span(x.tree.tok.as_slice()[n], NONE);
+        self.use_stmt(m, mir.K_READ, n as% u32);
+    }
+}

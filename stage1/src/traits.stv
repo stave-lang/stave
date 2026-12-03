@@ -1301,10 +1301,20 @@ impl Traits {
         return v;
     }
 
-    // Whether param p implements tr with targs in the current environment: a bound names them
-    // (Copy: the trait alone), or tr is Frozen and a bound is Flat.
+    // Whether param p implements tr with targs in the current environment (`env_holds_in`).
     fn env_holds(&self, p: u32, tr: u32, targs: &[u32]) -> bool {
-        let e = self.cur_env;
+        return self.env_holds_in(self.cur_env, p, tr, targs);
+    }
+
+    // Whether param p holds `Frozen` (directly or via `Flat`) in environment e.
+    pub fn env_frozen(&self, e: u32, p: u32) -> bool {
+        let empty = vec.Vec::<u32>.new();
+        return self.env_holds_in(e, p, self.lang.frozen, empty.as_slice());
+    }
+
+    // Whether param p implements tr with targs in environment e (a bound names them, or tr is
+    // Frozen and a bound is Flat).
+    fn env_holds_in(&self, e: u32, p: u32, tr: u32, targs: &[u32]) -> bool {
         if e == 0 || tr == NONE { return false; }
         let (lo, hi, _) = self.env_param(e, p);
         let w = self.envs.rows.row((e - 1) as usize);

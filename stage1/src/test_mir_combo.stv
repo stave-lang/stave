@@ -7,6 +7,7 @@
 // takes, in a temporary of its own type; and the bodies refused: a guard's `&mut` borrows
 // (finding), a move out from behind a reference (finding).
 import mir;
+import mir_ext;
 import test_mir_build;
 import text;
 import std.debug;
@@ -107,7 +108,7 @@ test fn constants_taken_by_steps() {
 
 test fn refused_over_places() {
     let r = test_mir_build.run_src(SRC);
-    debug.assert(test_mir_build.refused(&r, "r_guard_mut_method", mir.Q_FINDING), "a guard that calls a `&mut self` method");
-    debug.assert(test_mir_build.refused(&r, "r_guard_reborrow", mir.Q_FINDING), "a guard that reborrows a `&mut` param");
-    debug.assert(test_mir_build.refused(&r, "r_move_behind_ref", mir.Q_FINDING), "a name that moves a part from behind a reference");
+    debug.assert(test_mir_build.has_ge(&r, "r_guard_mut_method", mir_ext.GE_MUT_BORROW), "a guard that calls a `&mut self` method");
+    debug.assert(test_mir_build.has_ge(&r, "r_guard_reborrow", mir_ext.GE_MUT_BORROW), "a guard that reborrows a `&mut` param");
+    debug.assert(test_mir_build.has_bm(&r, "r_move_behind_ref", mir_ext.BM_BEHIND), "a name that moves a part from behind a reference");
 }

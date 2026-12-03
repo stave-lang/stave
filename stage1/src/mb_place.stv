@@ -278,9 +278,14 @@ impl mb.Builder {
             self.value(mb.V_NEVER, 0, 0, 0, NONE);
             return (NONE, NONE);
         }
-        if self.fixed_static(m, local, plo, pn, mutable) { return self.const_ref(x, m, n, rty); }
+        if self.fixed_static(m, local, plo, pn, mutable) {
+            let (r, a) = self.const_ref(x, m, n, rty);
+            self.note_borrow_diag(x, m, NONE, local, plo, pn, ty, mutable, n, true);
+            return (r, a);
+        }
         let t = self.temp(x, m, rty, n as% u32, NONE);
-        let (res, _) = self.lend_into(m, n as% u32, n as% u32, t, rty, local, plo, pn, ty, mutable, if two then mir.NF_RESERVED else if mutable then mir.NF_MUT else 0u8);
+        let (res, s) = self.lend_into(m, n as% u32, n as% u32, t, rty, local, plo, pn, ty, mutable, if two then mir.NF_RESERVED else if mutable then mir.NF_MUT else 0u8);
+        self.note_borrow_diag(x, m, s, local, plo, pn, ty, mutable, n, false);
         let act = if two then self.new_loan(m, local, plo, pn, ty, n as% u32, mir.NF_MUT) else NONE;
         self.value(mb.V_PLACE, t, 0, 0, rty);
         return (res, act);
@@ -517,11 +522,6 @@ impl mb.Builder {
         let plo = self.v_plo.as_slice()[i];
         let pn = self.v_pn.as_slice()[i];
         let ty = self.v_ty.as_slice()[i];
-        // a part of a value no binding holds: the write would be lost (a finding)
-        if !self.has_deref(m, plo, pn) && self.is_temp(m, local) && self.local_role(m, local) != mir.R_STATIC {
-            self.unknown(mir.Q_FINDING);
-            return;
-        }
         self.pop_frame();
         self.frame(F_ASSIGN, es);
         let top = self.f_op.len() - 1;
@@ -562,11 +562,15 @@ impl mb.Builder {
         let behind = self.has_deref(m, plo, pn);
         // the old value's drop is a statement of its own: the right side is taken before it
         if glue && !behind { self.hold(x, m, self.last_tok(x, es)); }
+        let optok = x.tree.tok.as_slice()[op];
         let mut rv = mir.RV_USE;
         let mut k: usize = 1;
+        let mut op_row = NONE;
         if compound {
-            if self.user_op(x, x.tree.tok.as_slice()[op]) { return; }
-            rv = mir.RV_PURE;
+            let (ok, rvk, row) = self.op_rv(x, optok);
+            if !ok { return; }
+            rv = rvk;
+            op_row = row;
             k = 2;
         }
         let mut stands = NONE;
@@ -581,7 +585,13 @@ impl mb.Builder {
             }
         }
         let s = self.assign(m, lhs as% u32, local, plo, pn, ty, false, rv, k);
-        if s != NONE { self.stm.drow.as_mut_slice()[s as usize] = stands; }
+        if s != NONE {
+            self.stm.drow.as_mut_slice()[s as usize] = stands;
+            if rv == mir.RV_CALL {
+                self.stm.x.as_mut_slice()[s as usize] = optok;
+                self.stm.aux.as_mut_slice()[s as usize] = op_row;
+            }
+        }
         self.release(m, holds);
     }
 
@@ -667,13 +677,9 @@ impl mb.Builder {
             self.unknown(mir.Q_PATH);
             return false;
         }
-        // a unit variant's value before a step: its type is no fact of that token
-        if x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_LOCAL && x.ds.kind.as_slice()[x.sg.cx.uses.target.as_slice()[u as usize] as usize] == decls.DK_VARIANT {
-            self.unknown(mir.Q_CHAIN);
-            return false;
-        }
         let l0 = self.local_count(m);
-        self.path_value(x, m, n, u, NONE);
+        let prim = self.base + x.tree.kids.row(n)[0] as usize;
+        self.path_value(x, m, n, u, x.tree.tok_end.as_slice()[prim] - 1);
         if self.state == mir.S_UNKNOWN { return false; }
         // a local the path made (a static's storage) holds the chain so far (k0, k1)
         let i = self.v_tag.len() - 1;
@@ -1031,22 +1037,31 @@ impl mb.Builder {
         let u = self.cw(c, C_U);
         let mut ty = NONE;
         let prim = self.base + x.tree.kids.row(n)[0] as usize;
+        let mut handled = false;
         if u != NONE && x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_LOCAL {
             let dk = x.ds.kind.as_slice()[x.sg.cx.uses.target.as_slice()[u as usize] as usize];
             if dk == decls.DK_CONST {
+                handled = true;
                 let r = x.fx.find(p - 1);
                 if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_GLOBAL { ty = x.fx.val.as_slice()[r as usize]; }
+            } else if dk == decls.DK_VARIANT {
+                handled = true;
+                let r = x.fx.find(x.tree.tok_end.as_slice()[prim] - 1);
+                if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_VARIANT { ty = x.fx.val.as_slice()[r as usize]; }
             } else if dk == decls.DK_FN || dk == decls.DK_METHOD {
+                handled = true;
                 let r = x.fx.find(x.tree.tok_end.as_slice()[prim] - 1);
                 if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_FN { ty = x.fx.val.as_slice()[r as usize]; }
             }
         } else {
             let name = self.cw(c, C_NAME);
             if name != NONE && x.fx.kind.as_slice()[name as usize] == tc_facts.T_FN {
+                handled = true;
                 ty = x.fx.val.as_slice()[name as usize];
-            } else if p == x.tree.tok_end.as_slice()[prim] {
-                ty = x.nty[prim];
             }
+        }
+        if !handled {
+            if p == x.tree.tok_end.as_slice()[prim] { ty = x.nty[prim]; }
         }
         return if mb_core.is_ty(ty) then ty else NONE;
     }
@@ -1144,6 +1159,7 @@ impl mb.Builder {
             self.unknown(mir.Q_TRY);
             return false;
         }
+        self.note_try_guard(p, n);
         if !self.step_place(x, m, n, c, p) { return false; }
         let i = self.v_tag.len() - 1;
         let bt = self.v_ty.as_slice()[i];
@@ -1333,14 +1349,9 @@ impl mb.Builder {
             self.call_finish(x, m, n, row, count + 1, ret, NONE);
             self.drop_env(x, ret);
         } else {
-            // `bool.select` of a type with drop glue keeps the operand it does not pick in a
-            // temporary of its own: not built
-            if count == 2 && mb_core.is_ty(ret) && self.needs_drop(x, ret) {
-                self.unknown(mir.Q_BUILTIN_FN);
-                return false;
-            }
             let all = mb_core.is_ty(ret) && self.ref_like(x, ret);
             self.plain_call(x, m, n, count + 1, ret, x.fx.tok.as_slice()[row], row as% u32, if all then mir.SF_ALL else 0u8);
+            if count == 2 { self.select_drop_copy(x, m, n, row, ret); }
         }
         self.set_cw(c, C_VAL, 1);
         self.set_cw(c, C_P, close + 1);

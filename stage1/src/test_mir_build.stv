@@ -13,6 +13,7 @@ import dump_mir;
 import kinds;
 import mb;
 import mir;
+import mir_ext;
 import sigs;
 import stmts;
 import test_kit;
@@ -43,6 +44,7 @@ const X_R_PATTERN: &str = "t0 int u 32\nt1 tuple t0 t0\nlocal l0 param0 6 t1 - -
 pub struct Run {
     pub o: test_kit.Out,
     pub m: mir.Mir,
+    pub diag: mir_ext.MirDiag,
     pub txt: vec.Vec<u8>,
 }
 
@@ -67,9 +69,9 @@ pub fn run_src(src: &str) -> Run {
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
-    let m = mb.build(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true);
+    let (m, diag) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
     let txt = dump_mir.mir_txt(&m, &sg, &o.ds, &o.cut, &o.toks, &o.tree);
-    return Run.{ o: o, m: m, txt: txt };
+    return Run.{ o: o, m: m, diag: diag, txt: txt };
 }
 
 pub fn decl(r: &Run, name: &str) -> u32 {
@@ -142,6 +144,28 @@ pub fn refused(r: &Run, name: &str, q: u8) -> bool {
     let b = r.m.of_decl.as_slice()[decl(r, name) as usize] as usize;
     let (lines, state) = section(r, name);
     return r.m.state.as_slice()[b] == mir.S_UNKNOWN && r.m.why.as_slice()[b] == q && r.m.lo(b, mir.P_LOCAL) == r.m.hi(b, mir.P_LOCAL) && r.m.lo(b, mir.P_STMT) == r.m.hi(b, mir.P_STMT) && lines.len() == 0 && text.eq_str(state.as_slice(), "?");
+}
+
+pub fn built_ok(r: &Run, name: &str) -> bool {
+    let b = r.m.of_decl.as_slice()[decl(r, name) as usize] as usize;
+    let (_, state) = section(r, name);
+    return r.m.state.as_slice()[b] == mir.S_OK && text.eq_str(state.as_slice(), "ok");
+}
+
+pub fn has_bm(r: &Run, name: &str, why: u8) -> bool {
+    let b = r.m.of_decl.as_slice()[decl(r, name) as usize] as usize;
+    if r.m.state.as_slice()[b] != mir.S_OK { return false; }
+    let lo = r.diag.lo(b, mir_ext.DP_BAD_MOVE);
+    let hi = r.diag.hi(b, mir_ext.DP_BAD_MOVE);
+    return hi > lo && r.diag.bm_why.as_slice()[lo] == why;
+}
+
+pub fn has_ge(r: &Run, name: &str, kind: u8) -> bool {
+    let b = r.m.of_decl.as_slice()[decl(r, name) as usize] as usize;
+    if r.m.state.as_slice()[b] != mir.S_OK { return false; }
+    let lo = r.diag.lo(b, mir_ext.DP_GUARD_EFF);
+    let hi = r.diag.hi(b, mir_ext.DP_GUARD_EFF);
+    return hi > lo && r.diag.ge_kind.as_slice()[lo] == kind;
 }
 
 test fn operators_and_control_flow() {

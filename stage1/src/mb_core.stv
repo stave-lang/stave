@@ -206,6 +206,7 @@ impl mb.Builder {
         let g = self.f_n.as_slice()[top] as usize;
         if self.f_ph.as_slice()[top] == 0 {
             self.f_ph.as_mut_slice()[top] = 1;
+            self.init_body_diag(x, g, false, false);
             self.push_scope();
             let ps = consteval.child(x.tree, self.base, g, K_PARAMS);
             if ps != NONE {
@@ -346,15 +347,6 @@ impl mb.Builder {
         let _ = self.assign(m, inner as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
     }
 
-    // Whether the operator at token tok is a user one (its target row), which is not built: the
-    // body is refused.
-    pub fn user_op(&mut self, x: &mb.In, tok: u32) -> bool {
-        let (lo, hi) = x.fx.at(tok);
-        if lo == hi { return false; }
-        self.unknown(if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_OP then mir.Q_USER_OP else mir.Q_TARGET);
-        return true;
-    }
-
     // An expression statement: `place = e`, `place op= e`, or an expression alone. The place is
     // evaluated first; `op=` reads it there; the value the write replaces is dropped after the
     // right side, before the write.
@@ -384,6 +376,17 @@ impl mb.Builder {
         let lhs = self.base + ks[0] as usize;
         let op = self.base + ks[1] as usize;
         let rhs = self.base + ks[2] as usize;
+        if ph == 3 {
+            self.pop_frame();
+            if self.operand(x, m, rhs, true) {
+                if self.p_mode.as_slice()[self.p_mode.len() - 1] == mir.O_CONST {
+                    self.drop_pending(1);
+                } else {
+                    self.use_stmt(m, mir.K_READ, rhs as% u32);
+                }
+            }
+            return;
+        }
         if ph == 1 {
             let i = self.v_tag.len() - 1;
             let tag = self.v_tag.as_slice()[i];
@@ -393,10 +396,14 @@ impl mb.Builder {
                 return;
             }
             let local = self.v_local.as_slice()[i];
+            let plo = self.v_plo.as_slice()[i];
             let pn = self.v_pn.as_slice()[i];
-            // a target no binding holds is a finding; a part of a place is `mb_place`'s
-            if tag == mb.V_CONST || (pn == 0 && self.local_role(m, local) == mir.R_TEMP) {
-                self.unknown(mir.Q_FINDING);
+            let l_ty = self.v_ty.as_slice()[i];
+            self.note_assign_lhs(x, m, lhs, tag, local, plo, pn, l_ty);
+            if tag == mb.V_CONST {
+                self.pop_value();
+                self.f_ph.as_mut_slice()[top] = 3;
+                self.frame(mb.F_EXPR, rhs);
                 return;
             }
             if pn != 0 || self.local_role(m, local) == mir.R_STATIC {
@@ -405,8 +412,7 @@ impl mb.Builder {
             }
             let compound = consteval.tk(x.t, x.tree.tok.as_slice()[op]) != terminals.T_EQ;
             if compound {
-                let ty = self.v_ty.as_slice()[i];
-                self.op_of_place(x, m, local, 0, 0, ty, lhs as% u32, false);
+                self.op_of_place(x, m, local, 0, 0, l_ty, lhs as% u32, false);
                 self.hold(x, m, self.last_tok(x, lhs));
             }
             self.f_ph.as_mut_slice()[top] = 2;
@@ -427,15 +433,23 @@ impl mb.Builder {
         self.pop_value();
         let glue = ty != NONE && self.needs_drop(x, ty);
         if glue { self.hold(x, m, self.last_tok(x, es)); }
+        let optok = x.tree.tok.as_slice()[op];
         let mut rv = mir.RV_USE;
         let mut k: usize = 1;
+        let mut op_row = NONE;
         if compound {
-            if self.user_op(x, x.tree.tok.as_slice()[op]) { return; }
-            rv = mir.RV_PURE;
+            let (ok, rvk, row) = self.op_rv(x, optok);
+            if !ok { return; }
+            rv = rvk;
+            op_row = row;
             k = 2;
         }
         if glue { self.drop_at(x, m, local, 0, 0, ty, mir.DP_ASSIGN, lhs as% u32, mir.DO_OLD, NONE, lhs as% u32); }
-        let _ = self.assign(m, lhs as% u32, local, 0, 0, ty, false, rv, k);
+        let s = self.assign(m, lhs as% u32, local, 0, 0, ty, false, rv, k);
+        if s != NONE && rv == mir.RV_CALL {
+            self.stm.x.as_mut_slice()[s as usize] = optok;
+            self.stm.aux.as_mut_slice()[s as usize] = op_row;
+        }
     }
 
     // `if c { .. } else ..`: the condition a statement of its own, read where it is evaluated.
@@ -777,8 +791,14 @@ impl mb.Builder {
             return;
         }
         if j > 0 {
-            if self.user_op(x, x.tree.tok.as_slice()[c] - 1) { return; }
-            let _ = self.put_temp(x, m, mir.RV_PURE, 2, ty, n);
+            let optok = x.tree.tok.as_slice()[c] - 1;
+            let (ok, rv, op_row) = self.op_rv(x, optok);
+            if !ok { return; }
+            let s = self.put_temp(x, m, rv, 2, ty, n);
+            if s != NONE && rv == mir.RV_CALL {
+                self.stm.x.as_mut_slice()[s as usize] = optok;
+                self.stm.aux.as_mut_slice()[s as usize] = op_row;
+            }
             let i = self.v_tag.len() - 1;
             if self.v_tag.as_slice()[i] != mb.V_PLACE {
                 self.pop_frame();
@@ -907,8 +927,14 @@ impl mb.Builder {
             self.value(mb.V_NEVER, 0, 0, 0, NONE);
             return;
         }
-        if self.user_op(x, x.tree.tok.as_slice()[n]) { return; }
-        let _ = self.put_temp(x, m, mir.RV_PURE, 1, x.nty[n], n);
+        let optok = x.tree.tok.as_slice()[n];
+        let (ok, rv, op_row) = self.op_rv(x, optok);
+        if !ok { return; }
+        let s = self.put_temp(x, m, rv, 1, x.nty[n], n);
+        if s != NONE && rv == mir.RV_CALL {
+            self.stm.x.as_mut_slice()[s as usize] = optok;
+            self.stm.aux.as_mut_slice()[s as usize] = op_row;
+        }
     }
 
     // The form of primary row n that is no path head: a literal, `self`, parentheses, a tuple,

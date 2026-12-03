@@ -462,7 +462,10 @@ impl mb.Builder {
             // an element of the owned array: the binding takes it; one the pattern does not
             // move is this iteration's value, dropped where the body ends or is left
             self.put_place(top, W_EL);
+            let prev_oe = self.diag.owned_elem;
+            self.diag.owned_elem = self.fw(top, W_EL);
             self.bind_top(x, m, pat, iter, true, false);
+            self.diag.owned_elem = prev_oe;
             let et = self.fw(top, W_EL + 3);
             if self.open() && self.needs_drop(x, et) && !self.pattern_moves(x, pat) { let _ = self.own_item(x, m, top, et, n, false); }
         } else {

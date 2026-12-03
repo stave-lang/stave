@@ -48,6 +48,8 @@ import lex;
 import lw;
 import lw_known;
 import mb;
+import mir;
+import mir_ext;
 import modules;
 import parse;
 import paths;
@@ -457,12 +459,25 @@ fn main() -> i32 {
             // the call graph reads the kinds of the bodies' types (drop glue)
             let cg = callgraph.build(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
             recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);
-            let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
+            let (mut m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
             let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
             undecided = diag_moved.moved_diags(&mut d, &src);
-            if cli.want_mir { mir_out = Option.Some(dump_mir.mir_txt(&m, &sg, &ds, &cut, &toks, &tree)); }
+            if cli.want_mir { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
             let so_far = d.order(ft.rank.as_slice());
             if cli.want_lir && !d.has_errors(so_far.as_slice()) {
+                for b in 0..m.bodies() {
+                    if dg.has_finding(b) {
+                        let mut p = b;
+                        while p < m.bodies() {
+                            if m.state.as_slice()[p] == mir.S_OK {
+                                m.state.as_mut_slice()[p] = mir.S_UNKNOWN;
+                                m.why.as_mut_slice()[p] = mir.Q_FINDING;
+                            }
+                            if m.k.as_slice()[p] == mir.NONE { break; }
+                            p = m.parent.as_slice()[p] as usize;
+                        }
+                    }
+                }
                 // lowering owns the type table and the solver while it runs: both go back after
                 let kn = lw_known.build(&fl, &md, &ds, &nm, c);
                 let spare = tc_traits.new(&sg, &ds, &fl, &md, &nm);
