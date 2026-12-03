@@ -344,12 +344,17 @@ fn push_mod_adt(out: &mut vec.Vec<u8>, ds: &decls.Decls, md: &modules.Modules, n
 }
 fn display_step(out: &mut vec.Vec<u8>, stk: &mut vec.Vec<LFrame>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, sc: &[u32], me: u32, turbo: bool, f: LFrame) {
     let tab = &sg.cx.tab;
-    if f.op == 1 { return bytes.push_str(out, match f.a { 0 => "]", 1 => "; ", 2 => ")", 3 => ",", 4 => ", ", _ => ">" }); }
-    if f.op == 2 { return text.push_u64(out, ((tab.x(f.a)[f.b as usize + 1] as u64) << 32) | (tab.x(f.a)[f.b as usize + 2] as u64)); }
+    if f.op == 1 { return bytes.push_str(out, match f.a { 0 => "]", 1 => "; ", 2 => ")", 3 => ",", 4 => ", ", 5 => ">", 6 => "(", 7 => " -> ", _ => "_" }); }
+    if f.op == 2 {
+        let xs = tab.x(f.a);
+        let at = f.b as usize;
+        return diag_sigs.push_const(out, sg, nm, sc, xs[at], xs[at + 1], xs[at + 2]);
+    }
     if f.op == 3 {
         bytes.push_str(out, " align ");
         return text.push_u32(out, f.a);
     }
+    if f.op == 4 { return diag_sigs.fn_clauses(out, tab, f.a); }
     if f.b > 64 || out.len() > 4096 { return bytes.push_str(out, ".."); }
     if f.a == ERR || f.a == NONE { return out.push(95); }
     let (tag, a, b, xs, d1) = (tab.tag_of(f.a), tab.a_of(f.a), tab.b_of(f.a), tab.x(f.a), f.b + 1);
@@ -357,7 +362,7 @@ fn display_step(out: &mut vec.Vec<u8>, stk: &mut vec.Vec<LFrame>, sg: &sigs.Sigs
         bytes.push_str(out, if tag == types.TK_REF then (if a == 1 then "&mut " else "&") else (if a == 1 then "*mut " else "*const "));
         return stk.push(LFrame.{ op: 0, a: b, b: d1 });
     }
-    if (tag == types.TK_ARRAY && xs[0] == types.GA_VALUE) || tag == types.TK_SLICE || tag == types.TK_RANGE {
+    if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
         bytes.push_str(out, if tag == types.TK_RANGE then (if b == 1 then "RangeInclusive<" else "Range<") else "[");
         stk.push(LFrame.{ op: 1, a: if tag == types.TK_RANGE then 5u32 else 0u32, b: 0 });
         if tag == types.TK_ARRAY { stk.push(LFrame.{ op: 2, a: f.a, b: 0 }); }
@@ -384,8 +389,28 @@ fn display_step(out: &mut vec.Vec<u8>, stk: &mut vec.Vec<LFrame>, sg: &sigs.Sigs
         for r in 0..n {
             let q = n - 1 - r;
             if xs[3 * q] == types.GA_TYPE { stk.push(LFrame.{ op: 0, a: xs[3 * q + 1], b: d1 }); }
-            if xs[3 * q] == types.GA_VALUE { stk.push(LFrame.{ op: 2, a: f.a, b: (3 * q) as% u32 }); }
-            if xs[3 * q] != types.GA_TYPE && xs[3 * q] != types.GA_VALUE { out.push(95); }
+            if xs[3 * q] != types.GA_TYPE && (!turbo || xs[3 * q] == types.GA_VALUE) { stk.push(LFrame.{ op: 2, a: f.a, b: (3 * q) as% u32 }); }
+            if xs[3 * q] != types.GA_TYPE && turbo && xs[3 * q] != types.GA_VALUE { stk.push(LFrame.{ op: 1, a: 8, b: 0 }); }
+            if q > 0 { stk.push(LFrame.{ op: 1, a: 4, b: 0 }); }
+        }
+        return;
+    }
+    if tag == types.TK_FN {
+        bytes.push_str(out, "fn(");
+        let (np, ret) = (a as usize, xs[a as usize]);
+        let feats = ((xs[np + 1] as u64) << 32) | (xs[np + 2] as u64);
+        if xs[np + 3] != 0 || feats != 0 { stk.push(LFrame.{ op: 4, a: f.a, b: 0 }); }
+        if !(tab.tag_of(ret) == types.TK_TUPLE && tab.x(ret).len() == 0) {
+            let paren = diag_sigs.ends_in_clause(tab, ret);
+            if paren { stk.push(LFrame.{ op: 1, a: 2, b: 0 }); }
+            stk.push(LFrame.{ op: 0, a: ret, b: d1 });
+            if paren { stk.push(LFrame.{ op: 1, a: 6, b: 0 }); }
+            stk.push(LFrame.{ op: 1, a: 7, b: 0 });
+        }
+        stk.push(LFrame.{ op: 1, a: 2, b: 0 });
+        for r in 0..np {
+            let q = np - 1 - r;
+            stk.push(LFrame.{ op: 0, a: xs[q], b: d1 });
             if q > 0 { stk.push(LFrame.{ op: 1, a: 4, b: 0 }); }
         }
         return;

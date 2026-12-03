@@ -44,13 +44,12 @@ fn check_src(main_src: &str) -> (diag.Diags, vec.Vec<testgen.Domain>) {
     return check_two(main_src, "");
 }
 
-fn check_two(main_src: &str, geo_src: &str) -> (diag.Diags, vec.Vec<testgen.Domain>) {
+fn check_mods(names: &[&str], srcs: &[&str]) -> (diag.Diags, vec.Vec<testgen.Domain>) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
-    if mem.str_bytes(geo_src).len() > 0 { k.file(m, "geo", geo_src); }
-    k.file(m, "main", main_src);
+    for i in 0..names.len() { k.file(m, names[i], srcs[i]); }
     k.file(s, "core", CORE);
     k.file(s, "soa", SOA);
     k.file(s, "string", STR_MOD);
@@ -74,6 +73,11 @@ fn check_two(main_src: &str, geo_src: &str) -> (diag.Diags, vec.Vec<testgen.Doma
     }
     diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     return (d, doms);
+}
+
+fn check_two(main_src: &str, geo_src: &str) -> (diag.Diags, vec.Vec<testgen.Domain>) {
+    if mem.str_bytes(geo_src).len() > 0 { return check_mods(&["geo", "main"], &[geo_src, main_src]); }
+    return check_mods(&["main"], &[main_src]);
 }
 
 fn add_int(d: &mut testgen.Domain, code: u32, lo: testgen.I128, hi: testgen.I128) -> u32 {
@@ -512,4 +516,34 @@ test fn conformance_field_ranges_and_filters_domain_parity() {
             debug.assert(text.eq_str(first2.as_bytes(), "q = Pair::<u16>.{ a: 0u16, b: 0u16 }, c = geo.Cell.{ row: 0u32, col: 0u32 }"), "generic + imported struct literal path");
         }
     }
+}
+
+fn count_e0214(d: &diag.Diags) -> usize {
+    let mut n: usize = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 214 { n = n + 1; }
+    }
+    return n;
+}
+
+test fn e0214_field_fn_and_const_array_module_qualification() {
+    let a_src = "pub struct A { pub x: i32 }\n";
+    let b_src = "pub struct B { pub x: i32 }\n";
+    let c_src = "pub struct C { pub x: i32 }\n";
+    let inner_src = "pub struct Open { pub x: i32 }\n";
+    let geo_src = "import a;\nimport b;\nimport c;\nimport inner;\npub struct HasFn { pub f: fn(inner.Open) }\npub struct HasComplexFn<const N: usize> { pub f: fn(a.A, &mut b.B) -> [c.C; N] without(alloc) }\npub struct HasArr<const N: usize> { pub f: [c.C; N] }\npub struct HasRetFn { pub f: fn(inner.Open) -> (fn(a.A) without(io)) needs(avx2) }\n";
+    let main_src = "import a;\nimport b;\nimport c;\nimport geo;\nimport inner;\ntest fn t_has_fn(h: geo.HasFn) {}\ntest fn t_complex_fn<const N: usize>(h: geo.HasComplexFn<N>) {}\ntest fn t_const_arr<const N: usize>(h: geo.HasArr<N>) {}\ntest fn t_ret_fn(h: geo.HasRetFn) {}\nfn main() {}\n";
+    let (d, doms) = check_mods(&["a", "b", "c", "geo", "inner", "main"], &[a_src, b_src, c_src, geo_src, inner_src, main_src]);
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(doms.len() == 0 && count_e0214(&d) == 4, "all 4 E0214 field errors reported");
+    debug.assert(test_kit.has(ms, "the test runner cannot generate values of type `HasFn`: it cannot generate field `f` of type `fn(inner.Open)`\n"), "fn param ADT qualified via ModuleNames");
+    debug.assert(test_kit.has(ms, "the test runner cannot generate values of type `HasComplexFn<N>`: it cannot generate field `f` of type `fn(a.A, &mut b.B) -> [c.C; N] without(alloc)`\n"), "fn params, &mut, array return with const param, and without clause qualified");
+    debug.assert(test_kit.has(ms, "the test runner cannot generate values of type `HasArr<N>`: it cannot generate field `f` of type `[c.C; N]`\n"), "non-GA_VALUE array element ADT qualified");
+    debug.assert(test_kit.has(ms, "the test runner cannot generate values of type `HasRetFn`: it cannot generate field `f` of type `fn(inner.Open) -> (fn(a.A) without(io)) needs(avx2)`\n"), "returned fn with clauses parenthesized and qualified");
+
+    let main_alias = "import a as aa;\nimport geo;\ntest fn t_alias(h: geo.HasComplexFn<4>) {}\nfn main() {}\n";
+    let (da, _) = check_mods(&["a", "b", "c", "geo", "inner", "main"], &[a_src, b_src, c_src, geo_src, inner_src, main_alias]);
+    let ma = messages(&da);
+    debug.assert(count_e0214(&da) == 1 && test_kit.has(ma.as_slice(), "the test runner cannot generate values of type `HasComplexFn<4>`: it cannot generate field `f` of type `fn(aa.A, &mut b.B) -> [c.C; 4] without(alloc)`\n"), "aliased and unimported module paths inside fn type");
 }
