@@ -531,12 +531,15 @@ if [ "${1:-}" = "--one" ]; then
       sigs="$(wc -l < "$d/0/sigs.txt") $(wc -l < "$d/0/kinds.txt")"
     fi
     member='^\{"kind":"diagnostic","code":"E0(208|908)","severity":"error","message":"'
+    lit_dup='^\{"kind":"diagnostic","code":"E0105","severity":"error","message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"'
     { grep -E "$member" "$d/1/diags.txt" || true; } | grep -v '"message":"a pattern of `' > "$d/1/diags.plain" || true
+    grep -E "$lit_dup" "$d/1/diags.txt" > "$d/1/diags.lit" || true
     grep -E "$S1_SOME" "$d/1/diags.txt" > "$d/1/diags.rec" || true
     # stage0's lines of stage1's codes and shapes, and its member lookup and recursion lines
     # stage1 also has, in stage0's order and count
     { grep -nE "^\{\"kind\":\"diagnostic\",(\"code\":\"(($S1_CODES)\"|E0005\",\"severity\":\"error\",\"message\":\"(brackets|expression))|$S1_SHAPES)" "$d/0/diags.txt" | grep -vE "$LATER" || true
       grep -nxFf "$d/1/diags.plain" "$d/0/diags.txt" || true
+      grep -nxFf "$d/1/diags.lit" "$d/0/diags.txt" || true
       grep -nxFf "$d/1/diags.rec" "$d/0/diags.txt" || true
     } | sort -t: -k1,1n | cut -d: -f2- > "$d/0/diags.all"
     undecided "$d/0/diags.all" "$d/1/diags.undecided" "$d/e0502.count" > "$d/0/diags.in"

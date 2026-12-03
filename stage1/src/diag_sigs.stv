@@ -6,10 +6,12 @@ import ast;
 import consteval;
 import decls;
 import diag;
+import diag_names;
 import generated.terminals;
 import intern;
 import items;
 import lex;
+import modules;
 import sigs;
 import source;
 import text;
@@ -375,7 +377,7 @@ fn lit_or_type(buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
 
 // Each row const evaluation reported (`consteval.Reports`) as a diagnostic; an operand is its
 // span's text as written.
-pub fn eval_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items) {
+pub fn eval_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items) {
     let r = &sg.cx.rep;
     let sc = [0u32, 0u32, 0u32, 0u32];
     let mut buf = vec.Vec::<u8>.new();
@@ -480,6 +482,20 @@ pub fn eval_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
             diag.push_collapsed(&mut buf, src);
             if buf.len() == 0 { buf.push(95); }
             d.arg("name", buf.as_slice());
+        } else if code == consteval.EV_DUP_FIELD {
+            d.begin(105, "literal-field");
+            let sym = r.y.as_slice()[k];
+            d.arg("name", if sym != NONE then nm.tab.text(sym as usize) else src);
+            d.arg("scope", diag_names.decl_scope(ds, md, nm, ty).as_slice());
+            let fs = t.start.as_slice()[x as usize];
+            let fe = tok_end(lx, set, t, f, x);
+            d.role("first", f as% u32, fs, fe - fs);
+        } else if code == consteval.EV_PRIVATE {
+            d.begin(106, "");
+            d.arg("name", if x != NONE then nm.tab.text(x as usize) else src);
+            d.arg("module", diag_names.module_text(md, ds.module.as_slice()[ty as usize]).as_slice());
+            let (df, dsp, dz) = decls.span(ds, md, lx, set, t, ty);
+            d.role("decl", df, dsp, dz);
         } else {
             debug.assert(false, "a const evaluation report with no diagnostic");
         }

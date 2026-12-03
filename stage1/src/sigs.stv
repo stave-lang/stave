@@ -2219,6 +2219,8 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     let nct = ctor_decl.len();
     let gens = consteval.Gens.{ lo: vec.Vec::<u32>.new(), name: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), is_const: vec.Vec::<bool>.new(), cty: vec.Vec::<u32>.new(), is_view: vec.Vec::<bool>.new() };
     let consts = consteval.Consts.new(n);
+    let mut file_mod = vec.Vec::<u32>.with_capacity(md.file_mod.len());
+    file_mod.extend_from_slice(md.file_mod.as_slice());
     let cx = consteval.Cx.{
         tab: types.Table.new(),
         uses: consteval.Uses.new(res),
@@ -2235,6 +2237,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         rep: consteval.Reports.new(),
         dfr: consteval.no_defer(),
         typing_only: false,
+        type_pos: false,
         sigs_done: false,
         stop: NONE,
         sf_lo: vec.Vec::<u32>.new(),
@@ -2247,8 +2250,10 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         var_shape: vec.Vec::<u8>.new(),
         var_flo: vec.Vec::<u32>.new(),
         var_fn: vec.Vec::<u32>.new(),
+        fld_decl: vec.Vec::<u32>.new(),
         fld_name: vec.Vec::<u32>.new(),
         fld_ty: vec.Vec::<u32>.new(),
+        file_mod: file_mod,
         t_option: t_opt,
         opt_none: opt_none,
         opt_some: opt_some,
@@ -2356,7 +2361,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         for j in 0..pend.len() {
             let d = pend.as_slice()[j];
             if done.as_slice()[d as usize] { continue; }
-            let ready = if sg.cx.is_const_ctor(d) then ctor_deps_done(&sg.cx, tree, ds, done.as_slice(), d) else deps_done(&sg.cx, ds, done.as_slice(), ds.item.as_slice()[d as usize]);
+            let ready = if sg.cx.is_const_ctor(d) then ctor_deps_done(&sg.cx, tree, ds, done.as_slice(), d) else deps_done(&sg.cx, ds, done.as_slice(), ds.item.as_slice()[d as usize]) && type_expr_deps_done(&sg.cx, tree, ds, done.as_slice(), d);
             if ready { round.push(d); }
         }
         if round.len() == 0 { break; }
@@ -2742,6 +2747,36 @@ pub fn enum_variant_pos(ds: &decls.Decls, nm: &intern.Interned, e: u32, name: &s
     return ds.index.as_slice()[ds.mem_decl.as_slice()[j] as usize];
 }
 
+fn type_expr_deps_done(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done: &[bool], d: u32) -> bool {
+    let it = ds.item.as_slice()[d as usize];
+    let dn = ds.node.as_slice()[d as usize];
+    if it == NONE || dn == NONE { return true; }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let hi = base + dn as usize;
+    let lo = hi - tree.size.as_slice()[hi] as usize;
+    let dk = ds.kind.as_slice()[d as usize];
+    let val_e = if has_value(dk) then expr_child(tree, base, hi) else NONE;
+    let val_lo = if val_e != NONE then val_e as usize - tree.size.as_slice()[val_e as usize] as usize else 0;
+    let mut r = hi;
+    while r >= lo {
+        if val_e != NONE && r == val_e as usize {
+            if val_lo == 0 || val_lo <= lo { break; }
+            r = val_lo - 1;
+            continue;
+        }
+        if consteval.is_expr_kind(kind(tree, r)) {
+            let rlo = r - tree.size.as_slice()[r] as usize;
+            if !range_deps_done(cx, ds, done, it, (rlo - base) as% u32, (r - base) as% u32, true) { return false; }
+            if rlo == 0 || rlo <= lo { break; }
+            r = rlo - 1;
+            continue;
+        }
+        if r == 0 || r == lo { break; }
+        r = r - 1;
+    }
+    return true;
+}
+
 fn ctor_deps_done(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done: &[bool], d: u32) -> bool {
     let it = ds.item.as_slice()[d as usize];
     let dn = ds.node.as_slice()[d as usize];
@@ -2836,6 +2871,7 @@ fn adt_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, s
                 if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[f] = true; }
                 if sg.cx.wait.as_slice()[f] { sg.cx.wait.as_mut_slice()[d as usize] = true; }
             }
+            sg.cx.fld_decl.push(f as% u32);
             sg.cx.fld_name.push(ds.name.as_slice()[f]);
             sg.cx.fld_ty.push(sg.cx.ty.as_slice()[f]);
         }
@@ -2872,6 +2908,7 @@ fn adt_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, s
                     if kind(tree, c) != K_TYPE { continue; }
                     let ty = lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, c, false, sc);
                     tup_pool.push(ty);
+                    sg.cx.fld_decl.push(NONE);
                     sg.cx.fld_name.push(NONE);
                     sg.cx.fld_ty.push(ty);
                     fn_cnt = fn_cnt + 1;
@@ -2902,6 +2939,7 @@ fn adt_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, s
                     if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[f] = true; }
                     if sg.cx.wait.as_slice()[f] { sg.cx.wait.as_mut_slice()[d as usize] = true; }
                 }
+                sg.cx.fld_decl.push(f as% u32);
                 sg.cx.fld_name.push(ds.name.as_slice()[f]);
                 sg.cx.fld_ty.push(sg.cx.ty.as_slice()[f]);
                 fn_cnt = fn_cnt + 1;

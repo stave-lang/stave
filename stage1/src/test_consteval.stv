@@ -46,7 +46,7 @@ fn eval_src(src: &str) -> (test_kit.Out, sigs.Sigs, diag.Diags, vec.Vec<u8>) {
     let sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let mut d = diag.Diags.new();
     diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
-    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     debug.assert(!d.bad.get(), "valid diagnostic rows");
     let mut msg = vec.Vec::<u8>.new();
     for i in 0..d.len() {
@@ -71,7 +71,7 @@ fn check_diags(src: &str) -> (test_kit.Out, sigs.Sigs, diag.Diags) {
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     debug.assert(!d.bad.get(), "valid diagnostic rows");
     return (o, sg, d);
 }
@@ -373,7 +373,7 @@ test fn short_circuit_ctor_resumption_and_dag_diagnostics() {
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     debug.assert(d.len() == 0, "dead short-circuit arms with const ctors emit 0 diagnostics");
 
     let pool = &sg.cx.consts;
@@ -411,4 +411,56 @@ test fn short_circuit_ctor_resumption_and_dag_diagnostics() {
         if c == 607 { n607 = n607 + 1; }
     }
     debug.assert(n904 == 1 && n911 == 2 && n607 == 3, "oversized E0904, unsized size_of E0911, and div_const/slash E0607 reported");
+}
+
+test fn type_pos_field_vis_duplicate_fields_and_ctor_projection() {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(s, "core", "pub enum Option<T> { None, Some(T) }\npub trait Copy {}\n");
+    k.file(s, "cell", "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n}\npub const CHECK_CTOR_INFER: [u8; UnsafeCell.new(5usize).value] = [0u8; 5];\npub const CHECK_CTOR_TURBO: [u8; UnsafeCell::<usize>.new(7).value] = [0u8; 7];\n");
+    k.file(m, "dep", "pub struct Priv { pub pub_f: usize, priv_f: usize }\npub const P: Priv = Priv.{ pub_f: 2, priv_f: 3 };\n");
+    k.file(m, "main", "import dep;\nimport std.cell;\nstruct Pub { pub a: usize, pub b: usize }\nenum E { V(usize) }\nimpl E { fn val(self) -> usize { return 4; } }\nfn ok_pub_lit(x: [u8; Pub.{ a: 4, b: 3 }.a]) {}\nfn bad_priv_proj(x: [u8; dep.P.priv_f]) {}\nfn bad_priv_lit(x: [u8; dep.Priv.{ pub_f: 1, priv_f: 2 }.pub_f]) {}\nfn bad_priv_both(x: [u8; dep.Priv.{ pub_f: 1, priv_f: 3 }.priv_f]) {}\nfn bad_dup_lit(x: [u8; Pub.{ a: 1, a: 2, b: 3 }.a]) {}\nfn bad_ctor_priv(x: [u8; cell.UnsafeCell.new(4usize).value]) {}\nfn bad_enum_call(x: [u8; E.V(4).val()]) {}\nfn main() -> i32 { return 0; }\n");
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    debug.assert(!d.bad.get(), "valid diagnostic rows");
+
+    let cm = o.module("std.cell");
+    let d_inf = o.item(cm, "CHECK_CTOR_INFER") as usize;
+    let d_trb = o.item(cm, "CHECK_CTOR_TURBO") as usize;
+    debug.assert(sg.cx.consts.state.as_slice()[d_inf] == consteval.CV_OK && sg.cx.tab.x(sg.cx.ty.as_slice()[d_inf])[2] == 5, "UnsafeCell.new(5usize).value evaluates to 5");
+    debug.assert(sg.cx.consts.state.as_slice()[d_trb] == consteval.CV_OK && sg.cx.tab.x(sg.cx.ty.as_slice()[d_trb])[2] == 7, "UnsafeCell::<usize>.new(7).value evaluates to 7");
+
+    let mm = o.module("main");
+    let p_ok = sg.params.row(o.item(mm, "ok_pub_lit") as usize)[0];
+    debug.assert(p_ok != types.ERR && sg.cx.tab.x(p_ok)[2] == 4, "public struct literal projection evaluates to [u8; 4]");
+    debug.assert(sg.params.row(o.item(mm, "bad_priv_proj") as usize)[0] == types.ERR, "private projection sets param to ERR");
+    debug.assert(sg.params.row(o.item(mm, "bad_priv_lit") as usize)[0] == types.ERR, "private literal field sets param to ERR");
+    debug.assert(sg.params.row(o.item(mm, "bad_priv_both") as usize)[0] == types.ERR, "private literal + trailing projection sets param to ERR");
+    debug.assert(sg.params.row(o.item(mm, "bad_dup_lit") as usize)[0] == types.ERR, "duplicate literal field sets param to ERR");
+    debug.assert(sg.params.row(o.item(mm, "bad_ctor_priv") as usize)[0] == types.ERR, "private ctor projection sets param to ERR");
+    debug.assert(sg.params.row(o.item(mm, "bad_enum_call") as usize)[0] == types.ERR, "non-const enum method call sets param to ERR");
+
+    let mut n105: usize = 0;
+    let mut n106: usize = 0;
+    let mut msg = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        let c = d.code.as_slice()[i];
+        if c == 105 { n105 = n105 + 1; }
+        if c == 106 { n106 = n106 + 1; }
+        d.message(i, &mut msg);
+        msg.push(10);
+    }
+    debug.assert(d.len() == 5 && n105 == 1 && n106 == 4, "exact 1 E0105 and 4 E0106 diagnostics");
+    debug.assert(test_kit.has(msg.as_slice(), "field `a` of `main.Pub` is given twice in one struct literal\n"), "E0105 literal-field message");
+    debug.assert(test_kit.has(msg.as_slice(), "`priv_f` is private to module `dep`\n"), "E0106 dep module message");
+    debug.assert(test_kit.has(msg.as_slice(), "`value` is private to module `std.cell`\n"), "E0106 std.cell module message");
 }
