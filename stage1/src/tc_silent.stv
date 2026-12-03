@@ -79,7 +79,7 @@ impl tc_rows.Typeck {
 
     // After the check of body d (decl node g, rows lo..=g, item rows from base): its forms where
     // stage0 may report a code this stage does not.
-    pub fn silent_scan(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) {
+    pub fn silent_scan(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) {
         // the token ranges of `unsafe` blocks and expressions
         let mut ua = vec.Vec::<u32>.new();
         let mut ub = vec.Vec::<u32>.new();
@@ -211,8 +211,7 @@ impl tc_rows.Typeck {
     }
 
     // The steps of the check: a callee stage0 refuses or gates at a call or as a value.
-    fn silent_steps(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, ua: &[u32], ub: &[u32]) -> bool {
-        let tab = &sg.cx.tab;
+    fn silent_steps(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, ua: &[u32], ub: &[u32]) -> bool {
         let mut hit = false;
         for r in self.fx_lo..self.fx.rows() {
             let k = self.fx.kind.as_slice()[r];
@@ -223,7 +222,7 @@ impl tc_rows.Typeck {
             }
             if k == tc_facts.T_BUILTIN {
                 let rt = self.fx.ty.as_slice()[r];
-                if rt != NONE && rt != UNK && rt != ERR && tab.tag_of(rt) == types.TK_PTR && !inside(ua, ub, tok) { return true; }
+                if rt != NONE && rt != UNK && rt != ERR && sg.cx.tab.tag_of(rt) == types.TK_PTR && !inside(ua, ub, tok) { return true; }
                 continue;
             }
             if self.private_step(ds, r) { return true; }
@@ -233,6 +232,7 @@ impl tc_rows.Typeck {
                 continue;
             }
             if k == tc_facts.T_FN_VALUE {
+                let tab = &sg.cx.tab;
                 let ft = self.fx.ty.as_slice()[r];
                 if ft == NONE || ft == UNK || ft == ERR || tab.tag_of(ft) != types.TK_FN { continue; }
                 let n = tab.a_of(ft) as usize;
@@ -290,8 +290,8 @@ impl tc_rows.Typeck {
     // step (E0901 `unsatisfied`, E1407, E1410, E0910) or a view to a param without `view`
     // (E0412, E0414): a binding a bound of which does not hold in the body's environment (a
     // question not answered yet: the body is checked again; in the last round it stays marked),
-    // a bound with trait arguments, or a type that may be a view for a param without `view`.
-    fn silent_bounds(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, r: usize) -> bool {
+    // or a type that may be a view for a param without `view`.
+    fn silent_bounds(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, r: usize) -> bool {
         let k = self.fx.kind.as_slice()[r];
         let b = self.fx.blo.as_slice()[r];
         if b == NONE { return false; }
@@ -305,23 +305,42 @@ impl tc_rows.Typeck {
             if p != NONE { owners.push(p); }
         }
         if ck != decls.DK_VARIANT && k != tc_facts.T_OP { owners.push(c); }
-        let gl = sg.cx.gens.lo.as_slice();
+        let mut total_p: usize = 0;
+        for j in 0..owners.len() {
+            let o = owners.as_slice()[j] as usize;
+            total_p = total_p + (sg.cx.gens.lo.as_slice()[o + 1] - sg.cx.gens.lo.as_slice()[o]) as usize;
+        }
+        if b as usize + total_p > self.binds.len() { return true; }
+        let mut sub_args = vec.Vec::<u32>.new();
+        self.args.clear();
+        for k2 in 0..total_p {
+            let bv = self.binds.as_slice()[b as usize + k2];
+            if bv == NONE || bv == ERR || bv == UNK {
+                self.args.push(types.GA_ERROR);
+                self.args.push(0);
+                self.args.push(0);
+            } else {
+                self.push_bind(bv);
+            }
+        }
+        sub_args.extend_from_slice(self.args.as_slice());
+        let sf = if ck == decls.DK_TRAIT_METHOD && (b as usize + total_p < self.binds.len()) then self.binds.as_slice()[b as usize + total_p] else NONE;
         let mut i = b as usize;
         let mut wait = false;
         for j in 0..owners.len() {
             let o = owners.as_slice()[j] as usize;
-            for gp in gl[o] as usize..gl[o + 1] as usize {
-                if i >= self.binds.len() { return true; }
+            let glo = sg.cx.gens.lo.as_slice()[o] as usize;
+            let ghi = sg.cx.gens.lo.as_slice()[o + 1] as usize;
+            for gp in glo..ghi {
                 let v = self.binds.as_slice()[i];
                 i = i + 1;
                 if v == NONE || v == ERR || v == UNK || v & 0xc000_0000 == 0x4000_0000 { continue; }
                 if !sg.cx.gens.is_view.as_slice()[gp] && self.may_view(sg, ds, v) { return true; }
-                let bs = sg.gp_bounds.row(gp);
-                for q in 0..bs.len() {
-                    let x = bs[q] as usize;
-                    if sg.b_args.row(x).len() > 0 { return true; }
-                    let env = self.tq.env_of(sg, self.sc);
-                    let h = self.tq.holds(sg, env, v, sg.b_trait.as_slice()[x]);
+                let env = self.tq.env_of(sg, self.sc);
+                let nbs = sg.gp_bounds.row(gp).len();
+                for q in 0..nbs {
+                    let x = sg.gp_bounds.row(gp)[q] as usize;
+                    let h = self.tq.bound_holds(sg, env, v, x, sub_args.as_slice(), sf);
                     if h == tc_traits.A_NO { return true; }
                     if h == tc_traits.A_WAIT { wait = true; }
                 }

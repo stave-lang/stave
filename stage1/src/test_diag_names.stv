@@ -65,3 +65,11 @@ test fn private_and_extern() {
     debug.assert(test_kit.has(m.as_slice(), "`extern \"C\"` import block needs `unsafe(\"..\")`\n"), "E0811 obligation");
     debug.assert(test_kit.has(m.as_slice(), "unknown ABI `\"Rust\"`\n"), "E0811 with the ABI as written");
 }
+
+test fn alias_impl_duplicate_diagnostics() {
+    let m = messages(&test_kit.single("struct P { x: u32 }\ntype AliasP = P;\ntype U = u32;\ntype Id<T> = T;\nimpl AliasP { fn clash(&self) -> u32 { return self.x; } }\nimpl P { fn clash(&self) -> u32 { return self.x; } }\nimpl U { fn dup_p(&self) -> u32 { return *self; } }\nimpl u32 { fn dup_p(&self) -> u32 { return *self; } }\nimpl Id<P> { fn dup_g(&self) -> u32 { return self.x; } }\nimpl P { fn dup_g(&self) -> u32 { return self.x; } }\nfn main() {}\n"));
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "duplicate declaration of `clash` in `main.P`\n"), "struct alias clash emits E0105");
+    debug.assert(test_kit.has(ms, "duplicate declaration of `dup_p` in `u32`\n"), "primitive alias clash emits E0105");
+    debug.assert(test_kit.has(ms, "duplicate declaration of `dup_g` in `main.P`\n"), "generic forwarding alias clash emits E0105");
+}

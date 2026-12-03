@@ -346,7 +346,8 @@ impl lw.Lower {
                         continue;
                     }
                     let ch_u = self.s_chain.ch_u.as_slice()[cid];
-                    if !self.cur_is_value(x, cur, ch_u) && !self.is_unresolved_head(x, prim) {
+                    let type_fn = (cur == CUR_TYPE_REL || cur == CUR_SELF_TYPE) && self.type_rel_fn_row(x, prim_end) != NONE;
+                    if !self.cur_is_value(x, cur, ch_u) && !type_fn && !self.is_unresolved_head(x, prim) {
                         self.s_chain.ch_cur.as_mut_slice()[cid] = CUR_TYPE_REL;
                         self.s_chain.ch_p.as_mut_slice()[cid] = q;
                         self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
@@ -507,8 +508,25 @@ impl lw.Lower {
             self.s_chain.ch_cur.as_mut_slice()[cid] = CUR_VAL;
             return self.e_kind.as_slice()[vb] != lw.E_NEVER;
         }
+        if cur == CUR_TYPE_REL || cur == CUR_SELF_TYPE {
+            let end_tok = x.tree.tok_end.as_slice()[node as usize] - 1;
+            let fr = self.type_rel_fn_row(x, end_tok);
+            if fr != NONE {
+                let v0 = self.values();
+                self.fn_item_fact(x, fr, x.tree.tok.as_slice()[node as usize], node);
+                if !self.going() || self.values() <= v0 { return false; }
+                self.s_chain.ch_cur.as_mut_slice()[cid] = CUR_VAL;
+                return self.e_kind.as_slice()[vb] != lw.E_NEVER;
+            }
+        }
         self.internal(x.tree.tok.as_slice()[node as usize], "type-relative path is not a value");
         return false;
+    }
+
+    fn type_rel_fn_row(&self, x: &lw.In, tok: u32) -> u32 {
+        let r = x.fx.find(tok);
+        if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_FN { return r; }
+        return NONE;
     }
 
     pub fn cur_is_value(&self, x: &lw.In, cur: u8, u: u32) -> bool {

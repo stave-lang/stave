@@ -196,11 +196,24 @@ pub struct ConstDef {
     pub types: Vec<(u32, TypeId)>,
 }
 
+/// An ADT or `type` alias application deferred by an enclosing `type` alias until use sites:
+/// an application inside a discarded argument (`type Weird<T> = Drop<Boxed<T>>;`), or an inner
+/// `type` alias with its own bounds (`type Outer<T> = Bounded<T>;`). `mask` marks positions
+/// carrying a parameter of the enclosing alias (arguments already concrete were checked on the
+/// alias declaration itself).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AliasSite {
+    pub decl: DeclId,
+    pub args: Vec<GArg>,
+    pub mask: Vec<bool>,
+}
+
 /// A type alias.
 #[derive(Clone, Debug)]
 pub struct AliasDef {
     pub generics: Vec<GenericParam>,
     pub target: TypeId,
+    pub deferred: Vec<AliasSite>,
 }
 
 /// The signature part of a decl.
@@ -488,16 +501,15 @@ pub(crate) trait LowerHost: Interner {
     /// A written type whose path the resolver left unresolved (already reported there) lowers to
     /// the error type; a host that checks a body marks the body as having an error.
     fn unresolved_type(&mut self) {}
-    /// The generic params in scope (a `T: view` param counts as a view in type arguments,
-    /// view rules); none by default.
-    fn view_env(&self) -> &[GenericParam] {
-        &[]
-    }
     /// The declared type of const generic param `idx` (flat index) in scope; `None` for a host
     /// that reports nothing (a const arg is then not type-checked).
     fn const_param_ty(&self, idx: u32) -> Option<TypeId>;
     /// Alias target `target` with the alias's arguments `args`.
     fn subst_alias(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
+        self.subst(target, args, None)
+    }
+    /// Bounded substitution for a discarded alias application (outside the declaration budget).
+    fn subst_discarded(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
         self.subst(target, args, None)
     }
     /// [`crate::types::subst_height`] of alias target `target` with `args`.
@@ -510,6 +522,10 @@ pub(crate) trait LowerHost: Interner {
     /// crate::gates). Only where E0702 does not gate written vectors (inside `needs(...)`), so a
     /// too wide vector gets one of the two codes.
     fn sig_width(&mut self, _span: Span, _t: TypeId, _features: u64) {}
+    /// An ADT `d` applied to `args` at `span` (bound, view, and `Soa` row checks).
+    fn adt_site(&mut self, _span: Span, _d: DeclId, _args: &[GArg]) {}
+    /// A type alias `alias` whose `target` was applied to `args` at `span`.
+    fn alias_site(&mut self, _span: Span, _alias: DeclId, _target: TypeId, _args: &[GArg]) {}
 }
 
 thread_local! {
@@ -740,8 +756,7 @@ fn lower_base<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32, ret_pos: bool) -
                     let args = lower_gargs(h, env, gargs_node, &shape, n);
                     match args {
                         Some(args) => {
-                            view_args(h, &icx, n, d, &args);
-                            soa_row(h, &icx, n, d, &args);
+                            h.adt_site(icx.node_span(n), d, &args);
                             h.mk_adt(d, args)
                         }
                         None => h.error_ty(),
@@ -757,19 +772,22 @@ fn lower_base<H: LowerHost>(h: &mut H, env: &TyEnv<'_>, n: u32, ret_pos: bool) -
                     let Some(args) = lower_gargs_used(h, env, gargs_node, &shape, n, &used) else {
                         return h.error_ty();
                     };
-                    if DISCARDED.with(|c| c.get()) > 0 && h.has_params(target) {
-                        return h.error_ty();
-                    }
+                    let discarded = DISCARDED.with(|c| c.get()) > 0 && h.has_params(target);
                     // Checked before substituting, which stops at the limit.
                     if h.alias_height(target, &args) > crate::typedepth::MAX_TYPE_DEPTH {
                         too_deep(h, &icx, n);
                         return h.error_ty();
                     }
-                    let t = h.subst_alias(target, &args);
+                    let t = if discarded {
+                        h.subst_discarded(target, &args)
+                    } else {
+                        h.subst_alias(target, &args)
+                    };
                     if !ret_pos && t == h.fixed_ty(ids::NEVER) {
                         e0209(h, &icx, n);
                         return h.error_ty();
                     }
+                    h.alias_site(icx.node_span(n), d, target, &args);
                     t
                 }
                 _ => {
@@ -790,51 +808,70 @@ fn too_deep<H: LowerHost>(h: &mut H, icx: &ItemCx<'_>, n: u32) {
     h.report(mk("E0005", Some("type"), &[], icx.node_span(n), &[]));
 }
 
-/// E0414 (case `container` for the std package's ADTs): a view type argument for a generic param
-/// without the `view` bound ([`crate::kinds::view_arg`]).
-fn view_args<H: LowerHost>(h: &mut H, icx: &ItemCx<'_>, n: u32, d: DeclId, args: &[GArg]) {
-    let gens = h.adt_generics(d);
-    let mut out = Vec::new();
-    {
-        let prog = h.prog();
-        let env = h.view_env();
-        let names = NameCx { prog, generics: env };
-        for (g, a) in gens.iter().zip(args) {
-            let GArg::Type(t) = a else { continue };
-            if g.view || h.has_error(*t) || !crate::kinds::is_view_in(prog, h, *t, env) {
-                continue;
-            }
-            let tn = types::display(h, &names, *t);
-            out.extend(crate::kinds::view_arg(prog, d, g, &tn, icx.node_span(n)));
-        }
-    }
-    for d in out {
-        h.report(Some(d));
+/// An ADT or alias application lowered in a signature, checked once all impls and ADTs are built.
+pub(crate) enum SigTypeUse {
+    Adt { span: Span, def: DeclId, args: Vec<GArg>, owner: DeclId, in_alias_target: bool },
+    Alias { span: Span, alias: DeclId, args: Vec<GArg>, owner: DeclId, in_alias_target: bool },
+}
+
+/// Whether `ga` holds a type or const generic parameter.
+pub(crate) fn arg_has_params<I: Interner + ?Sized>(tys: &I, ga: GArg) -> bool {
+    match ga {
+        GArg::Type(t) => tys.has_params(t),
+        GArg::Const(ConstArg::Param(_)) => true,
+        _ => false,
     }
 }
 
-/// E0910: a written `std.soa.Soa<T>` whose row type T is neither a struct nor a generic param.
-fn soa_row<H: LowerHost>(h: &mut H, icx: &ItemCx<'_>, n: u32, d: DeclId, args: &[GArg]) {
-    let Some(GArg::Type(t)) = args.first().copied() else { return };
-    let diag = {
-        let prog = h.prog();
-        let is_soa = prog.known.is(d, Known::Soa);
-        if !is_soa || h.has_error(t) {
-            return;
+/// Substitutes generic `args` (and optional `self_ty`) into a single [`GArg`].
+pub(crate) fn subst_ga<I: Interner + ?Sized>(
+    tys: &mut I,
+    ga: GArg,
+    args: &[GArg],
+    self_ty: Option<TypeId>,
+) -> GArg {
+    match ga {
+        GArg::Type(t) => GArg::Type(tys.subst(t, args, self_ty)),
+        c => crate::mono::subst_garg(tys, c, args),
+    }
+}
+
+/// Walks `target` (before substitution) and invokes
+/// `f(tys, def, substituted_args, param_mask, is_root)` for each distinct `TypeKind::Adt` inside
+/// `target` whose arguments hold an alias parameter (`is_root` holds for `target` itself).
+pub(crate) fn visit_alias_adts<I: Interner + ?Sized>(
+    tys: &mut I,
+    target: TypeId,
+    args: &[GArg],
+    mut f: impl FnMut(&mut I, DeclId, Vec<GArg>, Vec<bool>, bool),
+) {
+    if !tys.has_params(target) {
+        return;
+    }
+    let mut stack = vec![target];
+    let mut kids = Vec::new();
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(x) = stack.pop() {
+        if !tys.has_params(x) || !seen.insert(x) {
+            continue;
         }
-        let ok = match h.kind(t) {
-            TypeKind::Adt { def, .. } => prog.decl(*def).is_some_and(|x| x.kind == DeclKind::Struct),
-            TypeKind::Param(_) => true,
-            _ => false,
-        };
-        if ok {
-            return;
+        if let TypeKind::Adt { def, args: aargs } = tys.kind(x).clone() {
+            let mut mask = Vec::with_capacity(aargs.len());
+            let mut sub_args = Vec::with_capacity(aargs.len());
+            for &ga in aargs.iter() {
+                mask.push(arg_has_params(tys, ga));
+                sub_args.push(subst_ga(tys, ga, args, None));
+            }
+            if mask.iter().any(|&b| b) {
+                f(tys, def, sub_args, mask, x == target);
+            }
         }
-        let names = NameCx { prog, generics: h.view_env() };
-        let tn = types::display(h, &names, t);
-        mk("E0910", None, &[("type", &tn)], icx.node_span(n), &[])
-    };
-    h.report(diag);
+        kids.clear();
+        tys.kind(x).children(&mut kids);
+        for &k in kids.iter().rev() {
+            stack.push(k);
+        }
+    }
 }
 
 fn e0209<H: LowerHost>(h: &mut H, icx: &ItemCx<'_>, n: u32) {
@@ -1262,7 +1299,7 @@ pub(crate) struct SigBuilder<'p> {
     alias_cycles: Vec<DeclId>,
     /// Internal errors of const evaluation.
     pub internal: Vec<String>,
-    /// The generics of the decl being built ([`LowerHost::view_env`]).
+    /// The generics of the decl being built ([`LowerHost::const_param_ty`]).
     cur_generics: Vec<GenericParam>,
     /// While the bounds of a generics list are lowered: the params in scope there (their const
     /// types for [`LowerHost::const_param_ty`]; the view env stays empty).
@@ -1288,6 +1325,14 @@ pub(crate) struct SigBuilder<'p> {
     alias_profiles: FxHashMap<TypeId, crate::types::HeightProfile>,
     /// The counted alias substitutions made, by target and arguments, and their result.
     applied: FxHashMap<(TypeId, Box<[GArg]>), TypeId>,
+    /// The declaration whose signature or generics list is currently being built.
+    owner_decl: DeclId,
+    /// True only while lowering the target type of a `type` alias declaration.
+    in_alias_target: bool,
+    /// Deferred ADT/alias sites collected for the current `type` alias target.
+    alias_deferred: Vec<AliasSite>,
+    /// ADT and alias applications lowered during signature building.
+    type_uses: Vec<SigTypeUse>,
 }
 
 impl Interner for SigBuilder<'_> {
@@ -1398,12 +1443,16 @@ impl<'p> LowerHost for SigBuilder<'p> {
         t
     }
 
-    fn report(&mut self, d: Option<Diagnostic>) {
-        self.diags.extend(d);
+    fn subst_discarded(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
+        if self.created.over && self.count_decl.is_some() {
+            return ids::ERROR;
+        }
+        let mut tmp = Created::new(crate::typedepth::MAX_TYPE_DEPTH as usize * 4);
+        crate::types::subst_counted(self, target, args, &mut tmp)
     }
 
-    fn view_env(&self) -> &[GenericParam] {
-        &self.cur_generics
+    fn report(&mut self, d: Option<Diagnostic>) {
+        self.diags.extend(d);
     }
 
     fn const_param_ty(&self, idx: u32) -> Option<TypeId> {
@@ -1434,6 +1483,75 @@ impl<'p> LowerHost for SigBuilder<'p> {
         let d = crate::gates::sig_too_wide(self.prog.target, features, &name, bits, span);
         self.diags.extend(d);
     }
+
+    fn adt_site(&mut self, span: Span, def: DeclId, args: &[GArg]) {
+        let _ = self.adt_generics(def);
+        if self.in_alias_target && DISCARDED.with(|c| c.get()) > 0 {
+            let mask: Vec<bool> = args.iter().map(|&ga| arg_has_params(&self.tys, ga)).collect();
+            if mask.iter().any(|&b| b) {
+                self.push_alias_deferred(AliasSite { decl: def, args: args.to_vec(), mask });
+            }
+        }
+        self.type_uses.push(SigTypeUse::Adt {
+            span,
+            def,
+            args: args.to_vec(),
+            owner: self.owner_decl,
+            in_alias_target: self.in_alias_target,
+        });
+    }
+
+    fn alias_site(&mut self, span: Span, alias: DeclId, target: TypeId, args: &[GArg]) {
+        if self.in_alias_target && args.iter().any(|&ga| arg_has_params(&self.tys, ga)) {
+            let (has_bounds, sub_def) = match self.sigs.get(alias.idx()) {
+                Some(DeclSig::Alias(al)) => (
+                    al.generics.iter().map(|g| !g.bounds.is_empty()).collect::<Vec<bool>>(),
+                    al.deferred.clone(),
+                ),
+                _ => (Vec::new(), Vec::new()),
+            };
+            let args_mask: Vec<bool> = args.iter().map(|&ga| arg_has_params(&self.tys, ga)).collect();
+            if args_mask.iter().zip(has_bounds).any(|(&m, hb)| m && hb) {
+                self.push_alias_deferred(AliasSite { decl: alias, args: args.to_vec(), mask: args_mask });
+            }
+            for s in sub_def {
+                let mut sub_args = Vec::with_capacity(s.args.len());
+                let mut mask = Vec::with_capacity(s.args.len());
+                for (k, &ga) in s.args.iter().enumerate() {
+                    let sg = subst_ga(&mut self.tys, ga, args, None);
+                    let m = s.mask.get(k).copied().unwrap_or(false) && arg_has_params(&self.tys, sg);
+                    sub_args.push(sg);
+                    mask.push(m);
+                }
+                if mask.iter().any(|&b| b) {
+                    self.push_alias_deferred(AliasSite { decl: s.decl, args: sub_args, mask });
+                }
+            }
+            if DISCARDED.with(|c| c.get()) > 0 && self.tys.has_params(target) {
+                let mut sites = Vec::new();
+                visit_alias_adts(&mut self.tys, target, args, |tys, def, sub_args, mask, _| {
+                    let mask: Vec<bool> = mask
+                        .into_iter()
+                        .zip(&sub_args)
+                        .map(|(m, &ga)| m && arg_has_params(tys, ga))
+                        .collect();
+                    if mask.iter().any(|&b| b) {
+                        sites.push(AliasSite { decl: def, args: sub_args, mask });
+                    }
+                });
+                for site in sites {
+                    self.push_alias_deferred(site);
+                }
+            }
+        }
+        self.type_uses.push(SigTypeUse::Alias {
+            span,
+            alias,
+            args: args.to_vec(),
+            owner: self.owner_decl,
+            in_alias_target: self.in_alias_target,
+        });
+    }
 }
 
 impl<'p> SigBuilder<'p> {
@@ -1463,9 +1581,19 @@ impl<'p> SigBuilder<'p> {
             params_used: FxHashMap::default(),
             alias_profiles: FxHashMap::default(),
             applied: FxHashMap::default(),
+            owner_decl: DeclId::NONE,
+            in_alias_target: false,
+            alias_deferred: Vec::new(),
+            type_uses: Vec::new(),
         };
         b.find_lang_items();
         b
+    }
+
+    fn push_alias_deferred(&mut self, site: AliasSite) {
+        if !self.alias_deferred.contains(&site) {
+            self.alias_deferred.push(site);
+        }
     }
 
     fn find_lang_items(&mut self) {
@@ -1526,6 +1654,10 @@ impl<'p> SigBuilder<'p> {
     /// past the budget (if one did).
     pub fn take_created(&mut self) -> (Created, Option<DeclId>) {
         (std::mem::replace(&mut self.created, Created::new(0)), self.over_at)
+    }
+
+    pub(crate) fn take_type_uses(&mut self) -> Vec<SigTypeUse> {
+        std::mem::take(&mut self.type_uses)
     }
 
     pub fn finish(self) -> (TypeTable, Sigs, Vec<Diagnostic>) {
@@ -1602,11 +1734,13 @@ impl<'p> SigBuilder<'p> {
         {
             // bounds are lowered with no view env (their params are not this scope's)
             let saved = std::mem::take(&mut self.cur_generics);
+            let saved_owner = std::mem::replace(&mut self.owner_decl, d);
             let count = self.count_decl.replace(d);
             let discarded = DISCARDED.with(|c| c.replace(0));
             let own = self.lower_generics(&icx, g, n_parent, self_ty, impl_self, &out);
             DISCARDED.with(|c| c.set(discarded));
             self.count_decl = count;
+            self.owner_decl = saved_owner;
             self.cur_generics = saved;
             out.extend(own);
         }
@@ -1678,10 +1812,11 @@ impl<'p> SigBuilder<'p> {
         let env = match impl_self {
             Some(node) if node != u32::MAX => {
                 // the impl's signature lowers it again and reports what it finds
-                let (mark, wide) = (self.diags.len(), self.wide.len());
+                let (mark, wide, uses) = (self.diags.len(), self.wide.len(), self.type_uses.len());
                 let t = lower_type(self, &env, node, false);
                 self.diags.truncate(mark);
                 self.wide.truncate(wide);
+                self.type_uses.truncate(uses);
                 TyEnv { self_ty: Some(t), ..env }
             }
             _ => env,
@@ -1779,6 +1914,9 @@ impl<'p> SigBuilder<'p> {
             _ => Vec::new(),
         };
         let saved = std::mem::replace(&mut self.cur_generics, env);
+        let saved_owner = std::mem::replace(&mut self.owner_decl, d);
+        let saved_alias_target = std::mem::replace(&mut self.in_alias_target, false);
+        let saved_alias_deferred = std::mem::take(&mut self.alias_deferred);
         let saved_scope = self.bound_scope.take();
         let saved_count = self.count_decl.replace(d);
         // another declaration's signature is never discarded with the argument that needed it
@@ -1798,6 +1936,9 @@ impl<'p> SigBuilder<'p> {
             self.diags.extend(mk("E0005", Some("type"), &[], decl.name_span, &[]));
         }
         self.cur_generics = saved;
+        self.owner_decl = saved_owner;
+        self.in_alias_target = saved_alias_target;
+        self.alias_deferred = saved_alias_deferred;
         self.bound_scope = saved_scope;
         self.count_decl = saved_count;
         DISCARDED.with(|c| c.set(saved_discarded));
@@ -2238,12 +2379,15 @@ impl<'p> SigBuilder<'p> {
         let env = TyEnv { icx, n_parent: 0, self_ty: None };
         // `type A = never;` is allowed (the alias is checked where it is used).
         self.alias_stack.push(d);
+        let saved_target = std::mem::replace(&mut self.in_alias_target, true);
         let target = match icx.child(decl.node, NodeKind::Type) {
             Some(t) => lower_type(self, &env, t, true),
             None => ids::ERROR,
         };
+        self.in_alias_target = saved_target;
         self.alias_stack.pop();
-        DeclSig::Alias(AliasDef { generics, target })
+        let deferred = std::mem::take(&mut self.alias_deferred);
+        DeclSig::Alias(AliasDef { generics, target, deferred })
     }
 
     fn build_const(&mut self, d: DeclId) -> DeclSig {

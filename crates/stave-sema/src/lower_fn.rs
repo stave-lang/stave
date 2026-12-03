@@ -2330,6 +2330,7 @@ fn empty_body() -> &'static TypedBody {
         denied: Vec::new(),
         valued: Vec::new(),
         fn_items: Vec::new(),
+        fn_item_tys: Vec::new(),
         has_error: true,
         emulated: Vec::new(),
         contracts: None,

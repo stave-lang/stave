@@ -73,7 +73,7 @@ fn run_with(main_src: &str, core_src: &str) -> (diag.Diags, tc_rows.Typeck, vec.
     diag_kinds.const_drops(&mut d, &kd, order.as_slice(), &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     let ty = dump.types_txt(&tc, &sg.cx.tab, &o.tree);
     return (d, tc, ty);
 }
@@ -398,9 +398,12 @@ test fn calls_around_errors_are_typed() {
 }
 
 test fn a_step_the_resolver_does_not_record_is_unknown() {
+    let (d_u, _, ty_u) = run("trait GTr {\n    fn gmk<U>(x: U) -> u32;\n}\nfn f() {\n    let a: u32 = GTr.gmk::<u32>(1);\n}\nfn main() {}\n");
+    debug.assert(d_u.len() == 0, "an undecided trait method turbofish emits no diagnostic");
+    debug.assert(test_kit.has(ty_u.as_slice(), " ?\n"), "the undecided call stays unknown");
     let (d, _, ty) = run("trait Tr {\n    fn mk() -> u32;\n}\nstruct S<T> { x: T }\nimpl Tr for S<u8> {\n    fn mk() -> u32 { return 80; }\n}\nimpl Tr for S<u16> {\n    fn mk() -> u32 { return 160; }\n}\nfn f() {\n    let a = S::<u8>.mk();\n    let b: u8 = S::<u16>.mk();\n}\nfn main() {}\n");
-    debug.assert(d.len() == 0, "a method two impls supply for different instances is no error");
-    debug.assert(test_kit.has(ty.as_slice(), " ?\n"), "the step is deferred, not the error type: the call stays unknown");
+    debug.assert(d.len() == 1 && occurrences(messages(&d).as_slice(), "expected `u8`, found `u32`\n") == 1, "type-relative lookup resolves impl instance and catches return mismatch");
+    debug.assert(decided(ty.as_slice()), "type-relative impl lookup is decided");
 }
 
 test fn types_after_errors_are_the_declared_ones() {
@@ -543,8 +546,8 @@ test fn impl_of_no_trait_is_inherent() {
     debug.assert(n == 0, "no member lookup report: the inherent method is found");
     let m = messages(&d);
     debug.assert(occurrences(m.as_slice(), "is not a value\n") == 1, "a pattern step naming the inherent method is no pattern");
-    // the calls on a value are typed; the call through the type is not modeled yet (`?`)
-    debug.assert(occurrences(ty.as_slice(), " ?\n") == 1, "the calls on values are decided");
+    // every call, on a value or through a type, is decided
+    debug.assert(occurrences(ty.as_slice(), " ?\n") == 0, "the calls on values and through types are decided");
 }
 
 // The number of times needle occurs in hay.

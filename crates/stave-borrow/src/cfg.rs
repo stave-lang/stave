@@ -4051,7 +4051,7 @@ impl<'a, 'b> Builder<'a, 'b> {
         match cur {
             Cur::Val(v) => v,
             Cur::Path(r, tok) => self.path_val(r, tok, n, pend),
-            Cur::TypeRel => self.type_rel_value(),
+            Cur::TypeRel => self.type_rel_val(pend),
         }
     }
 
@@ -4083,14 +4083,24 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 v
             }
-            Cur::TypeRel => self.type_rel_value(),
+            Cur::TypeRel => {
+                let at = self.icx.chain_head(n).map_or(u32::MAX, |prim| self.icx.primary_end(prim));
+                self.type_rel_val(at)
+            }
         }
     }
 
+    fn type_rel_val(&mut self, at: u32) -> V {
+        if matches!(self.tb.target(at), Some(Target::Fn { .. })) {
+            return V::Const;
+        }
+        self.type_rel_value()
+    }
+
     /// The value of a chain head the resolver recorded no use for, or of a type-relative path
-    /// that no step called. Neither is a value in a body without a type error (a type-relative
-    /// fn is only called, through the call's target), so it is never taken for a constant: a
-    /// name without a resolution would hide what it reads and moves.
+    /// that no step called and that holds no resolved fn-item target. Neither is a value in a
+    /// body without a type error, so it is never taken for a constant: a name without a
+    /// resolution would hide what it reads and moves.
     fn type_rel_value(&mut self) -> V {
         self.no_value("a name with no resolution, or a type-relative path, as a value")
     }
@@ -4104,16 +4114,17 @@ impl<'a, 'b> Builder<'a, 'b> {
     /// gives the receiver), never by the step's value. A step makes no constant a later step
     /// takes (a type query's value is a temporary there), so any other constant is internal.
     fn step_recv(&mut self, cur: Cur, n: u32, rk: Made, (prim, first, p): (u32, bool, u32)) -> V {
-        let path = match cur {
-            Cur::Path(r, _) => Some(r),
-            _ => None,
+        let path = match &cur {
+            Cur::Path(r, _) => Some(Some(*r)),
+            Cur::TypeRel => Some(None),
+            Cur::Val(_) => None,
         };
         let v = self.cur_value(cur, n, rk);
         if !matches!(v, V::Const) {
             return v;
         }
         let declared = match path {
-            Some(Res::Decl(d)) => match self.tys.prog.decl(d).map(|x| x.kind) {
+            Some(Some(Res::Decl(d))) => match self.tys.prog.decl(d).map(|x| x.kind) {
                 Some(DeclKind::Const) => Some(self.tys.sigs.konst(d).map_or(TypeId::NONE, |c| c.ty)),
                 Some(DeclKind::Variant) => {
                     let at = self.icx.primary_end(prim);
@@ -4122,8 +4133,17 @@ impl<'a, 'b> Builder<'a, 'b> {
                         _ => TypeId::NONE,
                     })
                 }
+                Some(DeclKind::Fn | DeclKind::Method) => {
+                    let at = self.icx.primary_end(prim);
+                    Some(self.tb.fn_item_ty(at).unwrap_or(TypeId::NONE))
+                }
                 _ => None,
             },
+            Some(None) => {
+                let at = self.icx.primary_end(prim);
+                matches!(self.tb.target(at), Some(Target::Fn { .. }))
+                    .then(|| self.tb.fn_item_ty(at).unwrap_or(TypeId::NONE))
+            }
             _ => None,
         };
         let ty = match declared {

@@ -381,7 +381,14 @@ impl Table {
     pub fn subst(&mut self, ty: u32, args: &[u32]) -> u32 {
         if args.len() == 0 || ty == ERR || !self.pflag.as_slice()[ty as usize] { return ty; }
         let mut memo = new_memo();
-        return self.subst_memo(ty, args, &mut memo);
+        return self.subst_memo(ty, args, &mut memo, NONE);
+    }
+
+    // `subst`, returning `ERR` once more than `cap` non-trivial component internings run.
+    pub fn subst_capped(&mut self, ty: u32, args: &[u32], cap: u32) -> u32 {
+        if args.len() == 0 || ty == ERR || !self.pflag.as_slice()[ty as usize] { return ty; }
+        let mut memo = new_memo();
+        return self.subst_memo(ty, args, &mut memo, cap);
     }
 
     // `subst`, and into `out` the result of every component of ty that holds a parameter (its
@@ -389,7 +396,7 @@ impl Table {
     pub fn subst_into(&mut self, ty: u32, args: &[u32], out: &mut vec.Vec<u32>) -> u32 {
         if args.len() == 0 || ty == ERR || !self.pflag.as_slice()[ty as usize] { return ty; }
         let mut memo = new_memo();
-        let r = self.subst_memo(ty, args, &mut memo);
+        let r = self.subst_memo(ty, args, &mut memo, NONE);
         out.extend_from_slice(memo.vs.as_slice());
         return r;
     }
@@ -425,8 +432,9 @@ impl Table {
         return self.cnt_over;
     }
 
-    fn subst_memo(&mut self, ty: u32, args: &[u32], memo: &mut Memo) -> u32 {
+    fn subst_memo(&mut self, ty: u32, args: &[u32], memo: &mut Memo, cap: u32) -> u32 {
         if self.cnt_on && self.cnt_over { return ERR; }
+        let mut made: u32 = 0;
         // memo over the type's components that hold a parameter, by postorder with an explicit
         // stack; one without is its own result
         let mut stack = vec.Vec::<u32>.new();
@@ -534,6 +542,10 @@ impl Table {
                 }
                 r = self.intern(tag, na, nb);
                 if r != ERR && self.created(r) { return ERR; }
+                if cap != NONE {
+                    made = made + 1;
+                    if made > cap { return ERR; }
+                }
             }
             memo.put(u, r);
             stack.truncate(n - 1);

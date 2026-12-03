@@ -47,6 +47,16 @@ pub(crate) enum St {
         args: Option<Vec<GArg>>,
     },
     TypeVal(TypeId),
+    /// A parameterized `type` alias instantiation whose root is an ADT, carrying that root ADT's
+    /// deferred bound/`: view`/`Soa` check until the next step reveals whether a specific `impl`
+    /// already covers it or a blanket/missing/trait lookup requires checking the root ADT here.
+    AliasRoot {
+        ty: TypeId,
+        span: Span,
+        def: DeclId,
+        sub_args: Vec<GArg>,
+        mask: Vec<bool>,
+    },
     Variant {
         decl: DeclId,
         adt: DeclId,
@@ -255,7 +265,7 @@ impl<'a> Ck<'a> {
 
     /// E0206 for operator token `tok` on type `t`; on a reference (case `ref-operand`) the fix
     /// says to apply the operator to the value behind it.
-    fn e0206(&mut self, tok: u32, t: TypeId) {
+    pub(crate) fn e0206(&mut self, tok: u32, t: TypeId) {
         let op = self.icx.tok_str(tok).to_string();
         let tn = self.show(t);
         let case = matches!(self.tys.kind(t), TypeKind::Ref { .. }).then_some("ref-operand");
@@ -1604,14 +1614,23 @@ impl<'a> Ck<'a> {
                 }
             } else {
                 let Some(u) = icx.use_at_offset(n, off0) else { continue };
-                let mut st = self.path_state(u.res, None, u.token, None);
+                let mut alias = matches!(
+                    u.res,
+                    Res::Decl(d) if self.prog.decl(d).is_some_and(|x| x.kind == DeclKind::TypeAlias)
+                );
+                let mut st = if alias { St::NoVal } else { self.path_state(u.res, None, u.token, None) };
                 let mut k = 1;
                 // module/type steps resolved by the resolver
-                while k < h.segs.len() {
+                while k < h.segs.len() && !alias {
                     let (off, _) = h.segs[k];
                     match icx.use_at_offset(n, off) {
                         Some(u2) if !matches!(st, St::Val(_)) => {
-                            st = self.step_path(st, u2.res, None, u2.token);
+                            alias = matches!(
+                                u2.res,
+                                Res::Decl(d)
+                                    if self.prog.decl(d).is_some_and(|x| x.kind == DeclKind::TypeAlias)
+                            );
+                            st = if alias { St::NoVal } else { self.step_path(st, u2.res, None, u2.token) };
                             k += 1;
                         }
                         _ => break,
@@ -1798,7 +1817,7 @@ impl<'a> Ck<'a> {
                         let adt = decl.parent;
                         let args = match prev {
                             Some(St::Adt { def, args }) if *def == adt => args.clone(),
-                            Some(St::TypeVal(t)) => match self.tys.kind(*t) {
+                            Some(St::TypeVal(t) | St::AliasRoot { ty: t, .. }) => match self.tys.kind(*t) {
                                 TypeKind::Adt { def, args } if *def == adt => Some(args.to_vec()),
                                 _ => None,
                             },
@@ -1813,7 +1832,9 @@ impl<'a> Ck<'a> {
                                 let t = self.tys.mk_adt(*def, args.clone());
                                 self.impl_args_for(impl_decl, t)
                             }
-                            Some(St::TypeVal(t)) => self.impl_args_for(impl_decl, *t),
+                            Some(St::TypeVal(t) | St::AliasRoot { ty: t, .. }) => {
+                                self.impl_args_for(impl_decl, *t)
+                            }
                             _ => None,
                         };
                         let ga = targs.and_then(|g| {
@@ -1851,10 +1872,56 @@ impl<'a> Ck<'a> {
                             let sh: Vec<Option<TypeId>> =
                                 al.generics.iter().map(|g| g.is_const.then_some(g.const_ty)).collect();
                             if sh.is_empty() {
-                                St::TypeVal(target)
+                                if let Some(g) = targs {
+                                    let _ = self.turbofish(g, &[], g);
+                                    St::Err
+                                } else {
+                                    St::TypeVal(target)
+                                }
                             } else {
-                                match targs.and_then(|g| self.turbofish(g, &sh, g)) {
-                                    Some(args) => St::TypeVal(self.tys.subst(target, &args, None)),
+                                let Some(g) = targs else {
+                                    let count = sh.len().to_string();
+                                    let d = mk(
+                                        "E0201",
+                                        Some("type-args"),
+                                        &[("operand", icx.tok_str(tok)), ("count", &count), ("given", "0")],
+                                        icx.tok_span(tok),
+                                        &[],
+                                    );
+                                    self.report(d);
+                                    return St::Err;
+                                };
+                                match self.turbofish(g, &sh, g) {
+                                    Some(args) => {
+                                        if types::subst_height(&self.tys, target, &args)
+                                            > crate::typedepth::MAX_TYPE_DEPTH
+                                        {
+                                            let d = mk("E0005", Some("type"), &[], icx.tok_span(tok), &[]);
+                                            self.report(d);
+                                            return St::Err;
+                                        }
+                                        let genv = self.generics;
+                                        let (ds, root_site) = crate::typeck::check_alias_site(
+                                            &self.w,
+                                            &mut self.tys,
+                                            genv,
+                                            genv,
+                                            icx.tok_span(tok),
+                                            d,
+                                            &args,
+                                            false,
+                                            true,
+                                        );
+                                        for diag in ds {
+                                            self.report(Some(diag));
+                                        }
+                                        let ty = self.tys.subst(target, &args, None);
+                                        if let Some((def, sub_args, mask)) = root_site {
+                                            St::AliasRoot { ty, span: icx.tok_span(tok), def, sub_args, mask }
+                                        } else {
+                                            St::TypeVal(ty)
+                                        }
+                                    }
                                     None => St::Err,
                                 }
                             }
@@ -1908,6 +1975,8 @@ impl<'a> Ck<'a> {
                 let tok = self.icx.end_tok(n);
                 match args {
                     Some(a) => {
+                        let gens = self.sigs.adt(adt).map_or_else(Vec::new, |x| x.generics.clone());
+                        self.check_bounds(self.icx.tok_span(tok), adt, &gens, &a, None);
                         let t = self.tys.mk_adt(adt, a);
                         self.target(tok, Target::Variant { decl, index, ty: t });
                         self.owned(tok, t);
@@ -1921,7 +1990,9 @@ impl<'a> Ck<'a> {
                 }
             }
             St::Fn { decl, targs } => self.fn_item_value(n, decl, targs, hint),
-            St::NoVal | St::Adt { .. } | St::TypeVal(_) | St::Trait { .. } => self.not_value(n),
+            St::NoVal | St::Adt { .. } | St::TypeVal(_) | St::AliasRoot { .. } | St::Trait { .. } => {
+                self.not_value(n)
+            }
             St::Assoc { method, impl_args, targs } => {
                 let Some(sig) = self.sigs.fn_sig(method) else { return Ty::ERR };
                 let mut args: Vec<GArg> = impl_args.unwrap_or_default();
@@ -1993,6 +2064,7 @@ impl<'a> Ck<'a> {
         self.site(tok, self.icx.node_span(n), decl, &args);
         self.coerce_note(n, Coercion::FnItem);
         self.fn_items.push(n);
+        self.fn_item_tys.push((tok, t));
         self.valued.push((tok, sig.deny, n));
         if let Some(&r) = crate::fnvalue::refusals(self.prog, self.sigs, decl, sig).first() {
             let path = crate::lower::fn_path(self.prog, self.sigs, decl);
@@ -2067,7 +2139,10 @@ impl<'a> Ck<'a> {
                 }
                 // a member of a value (a step after a type the resolver left unresolved: already
                 // diagnosed, or a method of a dropped impl)
-                if matches!(st, St::Adt { .. } | St::TypeVal(_) | St::NoVal | St::Trait { .. }) {
+                if matches!(
+                    st,
+                    St::Adt { .. } | St::TypeVal(_) | St::AliasRoot { .. } | St::NoVal | St::Trait { .. }
+                ) {
                     st = St::Err;
                 }
                 let recv = self.value_of(st, prim, None);
@@ -2195,11 +2270,12 @@ impl<'a> Ck<'a> {
 
     pub(crate) fn type_rel(&mut self, st: St, seg: u32, targs: Option<u32>) -> St {
         let icx = self.icx;
-        let base = match st {
-            St::TypeVal(t) => t,
-            St::Adt { def, args: Some(a) } => self.tys.mk_adt(def, a),
+        let (base, root_site) = match st {
+            St::TypeVal(t) => (t, None),
+            St::AliasRoot { ty, span, def, sub_args, mask } => (ty, Some((span, def, sub_args, mask))),
+            St::Adt { def, args: Some(a) } => (self.tys.mk_adt(def, a), None),
             St::Adt { def, args: None } if self.sigs.generics(def).is_empty() => {
-                self.tys.mk_adt(def, Vec::new())
+                (self.tys.mk_adt(def, Vec::new()), None)
             }
             St::Err => return St::Err,
             _ => return St::Err,
@@ -2229,7 +2305,53 @@ impl<'a> Ck<'a> {
         let genv = self.genv();
         // trait `Self` in a trait body: methods of the trait itself
         let from = self.package();
-        match self.w.lookup_method(&mut self.tys, base, name, genv, from) {
+        let res = self.w.lookup_method(&mut self.tys, base, name, genv, from);
+        if let Some((rspan, def, sub_args, mask)) = root_site {
+            let covered_by_impl = matches!(
+                &res,
+                Lookup::Found { m: MethodRef::Impl { impl_decl, .. }, level: 0, .. }
+                if self.sigs.impl_def(*impl_decl).is_some_and(|imp| {
+                    if imp.head != Some(crate::TypeHead::Adt(def)) {
+                        return false;
+                    }
+                    if def != self.sigs.lang.soa
+                        || self.prog.decl(*impl_decl).map(|d| d.module)
+                            == self.prog.decl(def).map(|d| d.module)
+                    {
+                        return true;
+                    }
+                    matches!(
+                        sub_args.first().copied(),
+                        Some(GArg::Type(t))
+                            if matches!(
+                                self.tys.kind(t),
+                                TypeKind::Adt { def: sd, .. }
+                                    if self.sigs.adt(*sd).is_some_and(|ad| !ad.is_enum)
+                            ) || matches!(self.tys.kind(t), TypeKind::Param(_))
+                    )
+                })
+            );
+            if !covered_by_impl {
+                let gens = self.sigs.generics(def);
+                let ds = check_generic_bounds(
+                    &self.w,
+                    &mut self.tys,
+                    genv,
+                    genv,
+                    rspan,
+                    def,
+                    gens,
+                    &sub_args,
+                    None,
+                    Some(&mask),
+                    false,
+                );
+                for diag in ds {
+                    self.report(Some(diag));
+                }
+            }
+        }
+        match res {
             Lookup::Found { m: MethodRef::Impl { method, impl_args, .. }, level: 0, .. } => {
                 let ga = targs.and_then(|g| {
                     let sig = self.sigs.fn_sig(method);
@@ -2540,26 +2662,6 @@ impl<'a> Ck<'a> {
         let d = mk("E0208", Some("column"), &[("name", nm), ("type", &tn)], at, &[]);
         self.report(d);
         ids::ERROR
-    }
-
-    /// E0910: `row`, the type argument of a `std.soa.Soa` (or of a generic of module `std.soa`
-    /// whose first param is the row type), is not a struct. A generic param passes: its instances
-    /// are not checked. Returns whether it reported.
-    pub fn soa_row_check(&mut self, at: Span, row: TypeId) -> bool {
-        if row == ids::ERROR || self.tys.has_error(row) {
-            return false;
-        }
-        let ok = match self.tys.kind(row) {
-            TypeKind::Adt { def, .. } => self.sigs.adt(*def).is_some_and(|a| !a.is_enum),
-            TypeKind::Param(_) => true,
-            _ => false,
-        };
-        if !ok {
-            let tn = self.show(row);
-            let d = mk("E0910", None, &[("type", &tn)], at, &[]);
-            self.report(d);
-        }
-        !ok
     }
 
     /// `Some(inclusive)` when index expression `e` is a range written in the brackets.
@@ -2876,9 +2978,9 @@ impl<'a> Ck<'a> {
         }
     }
 
-    /// Bound (E0901 `unsatisfied`, E1407 for `Flat`) and view (E0412/E0414,
-    /// [`crate::kinds::view_arg`]) checks of a call's generic args.
-    fn check_bounds(
+    /// Bound (E0901 `unsatisfied`, E1407 for `Flat`, E1410 for `Frozen`), `Soa` row (E0910), and
+    /// view (E0412/E0414, [`crate::kinds::view_arg`]) checks of generic args.
+    pub(crate) fn check_bounds(
         &mut self,
         at: Span,
         generic: DeclId,
@@ -2886,117 +2988,23 @@ impl<'a> Ck<'a> {
         args: &[GArg],
         self_ty: Option<TypeId>,
     ) {
-        let genv = self.genv();
-        // the generics of `std.soa` take the row type first (E0910 before the `Flat` bound)
-        let soa_mod = self.prog.decl(self.sigs.lang.soa).map(|d| d.module);
-        let in_soa = soa_mod.is_some() && self.prog.decl(generic).map(|d| d.module) == soa_mod;
-        for (i, g) in gens.iter().enumerate() {
-            let Some(GArg::Type(a)) = args.get(i).copied() else { continue };
-            if a == ids::ERROR || self.tys.has_error(a) {
-                continue;
-            }
-            // A view is never Flat: under a `Flat` bound, E1407 (naming the reference) replaces
-            // the view diagnostics, whose fix (`T: view`) would not help.
-            let flat = self.sigs.lang.flat;
-            let flat_bound = flat.is_some() && g.bounds.iter().any(|b| b.trait_decl == flat);
-            if i == 0 && in_soa && flat_bound && self.soa_row_check(at, a) {
-                continue;
-            }
-            if !g.view && !flat_bound && self.w.is_view(&self.tys, a, genv) {
-                let tn = self.show(a);
-                let d = crate::kinds::view_arg(self.prog, generic, g, &tn, at);
-                self.report(d);
-                continue;
-            }
-            for b in &g.bounds {
-                let bargs: Vec<GArg> = b
-                    .args
-                    .iter()
-                    .map(|x| match x {
-                        GArg::Type(t) => GArg::Type(self.tys.subst(*t, args, self_ty)),
-                        c => crate::mono::subst_garg(&mut self.tys, *c, args),
-                    })
-                    .collect();
-                let tr = TraitRef { trait_decl: b.trait_decl, args: bargs };
-                if b.trait_decl == self.sigs.lang.flat && b.trait_decl.is_some() {
-                    if let Some(wit) = self.w.flat_witness(&mut self.tys, a, genv) {
-                        self.e1407(at, a, &wit, g.name_span);
-                    }
-                    continue;
-                }
-                if b.trait_decl == self.sigs.lang.frozen && b.trait_decl.is_some() {
-                    let d = crate::traits::Derived::Frozen;
-                    if let Some(wit) = self.w.derived_witness(&mut self.tys, a, genv, d) {
-                        self.e1410(at, a, &wit, g.name_span);
-                    }
-                    continue;
-                }
-                if !self.w.implements(&mut self.tys, a, &tr, genv) {
-                    let tn = self.show(a);
-                    let trn = self
-                        .prog
-                        .decl(b.trait_decl)
-                        .map_or("_".to_string(), |d| self.prog.strings.get(d.name).to_string());
-                    let d = mk(
-                        "E0901",
-                        Some("unsatisfied"),
-                        &[("name", &tn), ("param", &trn)],
-                        at,
-                        &[("param", g.name_span)],
-                    );
-                    self.report(d);
-                }
-            }
+        let genv = self.generics;
+        let ds = check_generic_bounds(
+            &self.w,
+            &mut self.tys,
+            genv,
+            genv,
+            at,
+            generic,
+            gens,
+            args,
+            self_ty,
+            None,
+            false,
+        );
+        for d in ds {
+            self.report(Some(d));
         }
-    }
-
-    /// E1407: `ty` (given for a `Flat`-bound param declared at `param`) is not Flat; `wit` names
-    /// its first non-flat component.
-    fn e1407(&mut self, at: Span, ty: TypeId, wit: &crate::traits::FlatWitness, param: Span) {
-        use crate::traits::NotFlat;
-        let tn = self.show(ty);
-        let d = match wit.why {
-            NotFlat::Unknown => return,
-            NotFlat::Depth => {
-                let limit = crate::traits::QUERY_DEPTH.to_string();
-                mk("E1407", Some("depth"), &[("type", &tn), ("limit", &limit)], at, &[("param", param)])
-            }
-            why if wit.path.is_empty() => {
-                mk("E1407", Some("self"), &[("type", &tn), ("reason", why.text())], at, &[("param", param)])
-            }
-            why => {
-                let pn = self.show(wit.part);
-                let holes =
-                    [("type", tn.as_str()), ("path", &wit.path), ("part", &pn), ("reason", why.text())];
-                mk("E1407", None, &holes, at, &[("param", param)])
-            }
-        };
-        self.report(d);
-    }
-
-    /// E1410: `ty` (given for a `Frozen`-bound param declared at `param`) is not Frozen; `wit`
-    /// names its first component that is not.
-    fn e1410(&mut self, at: Span, ty: TypeId, wit: &crate::traits::FlatWitness, param: Span) {
-        use crate::traits::{Derived, NotFlat};
-        let tn = self.show(ty);
-        let d = match wit.why {
-            NotFlat::Unknown => return,
-            NotFlat::Depth => {
-                let limit = crate::traits::QUERY_DEPTH.to_string();
-                mk("E1410", Some("depth"), &[("type", &tn), ("limit", &limit)], at, &[("param", param)])
-            }
-            why if wit.path.is_empty() => {
-                let r = why.text_for(Derived::Frozen);
-                mk("E1410", Some("self"), &[("type", &tn), ("reason", r)], at, &[("param", param)])
-            }
-            why => {
-                let pn = self.show(wit.part);
-                let r = why.text_for(Derived::Frozen);
-                let holes = [("type", tn.as_str()), ("path", &wit.path), ("part", &pn), ("reason", r)];
-                mk("E1410", None, &holes, at, &[("param", param)])
-            }
-        };
-        self.report(d);
     }
 
     fn call_text_span(&self, n: u32, paren: u32) -> Span {
@@ -4075,7 +4083,7 @@ impl<'a> Ck<'a> {
         let (adt, vidx, preset): (DeclId, Option<u32>, Option<Vec<GArg>>) = match st {
             St::Adt { def, args } => (def, None, args),
             St::Variant { adt, index, args, .. } => (adt, Some(index), args),
-            St::TypeVal(t) => match self.tys.kind(t).clone() {
+            St::TypeVal(t) | St::AliasRoot { ty: t, .. } => match self.tys.kind(t).clone() {
                 TypeKind::Adt { def, args } => (def, None, Some(args.to_vec())),
                 _ => {
                     self.not_value(n);
@@ -4740,6 +4748,168 @@ pub(crate) fn scalar_cast_ok(cx: &(impl Interner + ?Sized), op: u8, fk: &TypeKin
         return false;
     }
     false
+}
+
+/// Bound (`E0901`, `E1407` for `Flat`, `E1410` for `Frozen`), `Soa` row (`E0910`), and view
+/// (`E0412`/`E0414`, [`crate::kinds::view_arg`]) checks of generic arguments `args` at `at`.
+/// `view_env` supplies the `view` params in scope; `bound_env` supplies the trait bounds and
+/// parameter names in scope. `arg_mask`, when present, restricts checks to positions `i` with
+/// `arg_mask[i]`; `skip_param_bounds` defers trait bounds on arguments holding type parameters
+/// (inside a `type` alias definition, whose use sites check the expanded arguments).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_generic_bounds<I: crate::types::Interner + ?Sized>(
+    w: &crate::traits::World<'_>,
+    tys: &mut I,
+    view_env: &[GenericParam],
+    bound_env: &[GenericParam],
+    at: Span,
+    generic: DeclId,
+    gens: &[GenericParam],
+    args: &[GArg],
+    self_ty: Option<TypeId>,
+    arg_mask: Option<&[bool]>,
+    skip_param_bounds: bool,
+) -> Vec<stave_diag::Diagnostic> {
+    use crate::sigs::NameCx;
+    use crate::traits::{Derived, NotFlat};
+    let mut out = Vec::new();
+    let prog = w.prog;
+    let sigs = w.sigs;
+    let show = |tys: &I, t: TypeId| types::display(tys, &NameCx { prog, generics: bound_env }, t);
+    // the generics of `std.soa` take the row type first (E0910 before the `Flat` bound)
+    let soa_mod = prog.decl(sigs.lang.soa).map(|d| d.module);
+    let in_soa = soa_mod.is_some() && prog.decl(generic).map(|d| d.module) == soa_mod;
+    for (i, g) in gens.iter().enumerate() {
+        if arg_mask.is_some_and(|m| !m.get(i).copied().unwrap_or(false)) {
+            continue;
+        }
+        let Some(GArg::Type(a)) = args.get(i).copied() else { continue };
+        if a == ids::ERROR || tys.has_error(a) {
+            continue;
+        }
+        // A view is never Flat: under a `Flat` bound, E1407 (naming the reference) replaces
+        // the view diagnostics, whose fix (`T: view`) would not help.
+        let flat = sigs.lang.flat;
+        let flat_bound = flat.is_some() && g.bounds.iter().any(|b| b.trait_decl == flat);
+        if i == 0 && in_soa && flat_bound {
+            let ok = match tys.kind(a) {
+                TypeKind::Adt { def, .. } => sigs.adt(*def).is_some_and(|ad| !ad.is_enum),
+                TypeKind::Param(_) => true,
+                _ => false,
+            };
+            if !ok {
+                let tn = show(tys, a);
+                out.extend(mk("E0910", None, &[("type", &tn)], at, &[]));
+                continue;
+            }
+        }
+        if !g.view && !flat_bound && w.is_view(tys, a, view_env) {
+            let tn = show(tys, a);
+            out.extend(crate::kinds::view_arg(prog, generic, g, &tn, at));
+            continue;
+        }
+        if skip_param_bounds && tys.has_params(a) {
+            continue;
+        }
+        for b in &g.bounds {
+            let bargs: Vec<GArg> = b
+                .args
+                .iter()
+                .map(|x| match x {
+                    GArg::Type(t) => GArg::Type(tys.subst(*t, args, self_ty)),
+                    c => crate::mono::subst_garg(tys, *c, args),
+                })
+                .collect();
+            let tr = TraitRef { trait_decl: b.trait_decl, args: bargs };
+            if b.trait_decl == sigs.lang.flat && b.trait_decl.is_some() {
+                if let Some(wit) = w.flat_witness(tys, a, bound_env) {
+                    let tn = show(tys, a);
+                    let d = match wit.why {
+                        NotFlat::Unknown => None,
+                        NotFlat::Depth => {
+                            let limit = crate::traits::QUERY_DEPTH.to_string();
+                            mk(
+                                "E1407",
+                                Some("depth"),
+                                &[("type", &tn), ("limit", &limit)],
+                                at,
+                                &[("param", g.name_span)],
+                            )
+                        }
+                        why if wit.path.is_empty() => mk(
+                            "E1407",
+                            Some("self"),
+                            &[("type", &tn), ("reason", why.text())],
+                            at,
+                            &[("param", g.name_span)],
+                        ),
+                        why => {
+                            let pn = show(tys, wit.part);
+                            let holes = [
+                                ("type", tn.as_str()),
+                                ("path", &wit.path),
+                                ("part", &pn),
+                                ("reason", why.text()),
+                            ];
+                            mk("E1407", None, &holes, at, &[("param", g.name_span)])
+                        }
+                    };
+                    out.extend(d);
+                }
+                continue;
+            }
+            if b.trait_decl == sigs.lang.frozen && b.trait_decl.is_some() {
+                if let Some(wit) = w.derived_witness(tys, a, bound_env, Derived::Frozen) {
+                    let tn = show(tys, a);
+                    let d = match wit.why {
+                        NotFlat::Unknown => None,
+                        NotFlat::Depth => {
+                            let limit = crate::traits::QUERY_DEPTH.to_string();
+                            mk(
+                                "E1410",
+                                Some("depth"),
+                                &[("type", &tn), ("limit", &limit)],
+                                at,
+                                &[("param", g.name_span)],
+                            )
+                        }
+                        why if wit.path.is_empty() => {
+                            let r = why.text_for(Derived::Frozen);
+                            mk(
+                                "E1410",
+                                Some("self"),
+                                &[("type", &tn), ("reason", r)],
+                                at,
+                                &[("param", g.name_span)],
+                            )
+                        }
+                        why => {
+                            let pn = show(tys, wit.part);
+                            let r = why.text_for(Derived::Frozen);
+                            let holes =
+                                [("type", tn.as_str()), ("path", &wit.path), ("part", &pn), ("reason", r)];
+                            mk("E1410", None, &holes, at, &[("param", g.name_span)])
+                        }
+                    };
+                    out.extend(d);
+                }
+                continue;
+            }
+            if !w.implements(tys, a, &tr, bound_env) {
+                let tn = show(tys, a);
+                let trn =
+                    prog.decl(b.trait_decl).map_or("_".to_string(), |d| prog.strings.get(d.name).to_string());
+                out.extend(mk(
+                    "E0901",
+                    Some("unsatisfied"),
+                    &[("name", &tn), ("param", &trn)],
+                    at,
+                    &[("param", g.name_span)],
+                ));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

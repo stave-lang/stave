@@ -558,9 +558,11 @@ pub const EV_MALFORMED: u8 = 12;
 pub const EV_DATA_SIZE: u8 = 13;
 pub const EV_NO_LAYOUT: u8 = 14;
 pub const EV_SHIFT: u8 = 15;
+pub const EV_DUP_FIELD: u8 = 16;
+pub const EV_PRIVATE: u8 = 17;
 
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED;
+    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE;
 }
 pub const LIT_INT: u32 = 0xffff_fff0;
 pub const LIT_FLOAT: u32 = 0xffff_fff1;
@@ -663,6 +665,7 @@ pub struct Cx {
     pub rep: Reports,
     pub dfr: Defer,
     pub typing_only: bool,
+    pub type_pos: bool,
     pub sigs_done: bool,
     pub stop: u32,
     // Struct declaration fields (`fields_of`).
@@ -678,8 +681,10 @@ pub struct Cx {
     pub var_shape: vec.Vec<u8>,
     pub var_flo: vec.Vec<u32>,
     pub var_fn: vec.Vec<u32>,
+    pub fld_decl: vec.Vec<u32>,
     pub fld_name: vec.Vec<u32>,
     pub fld_ty: vec.Vec<u32>,
+    pub file_mod: vec.Vec<u32>,
     // Compiler-known `Option` and const constructors (`UnsafeCell.new`, `atomic.*.new`,
     // `sync.{Mutex,Once}.new`).
     pub t_option: u32,
@@ -1209,12 +1214,20 @@ struct Ev {
     s_a: vec.Vec<u32>,
     s_b: vec.Vec<u32>,
     s_c: vec.Vec<u32>,
+    s_cty: vec.Vec<u32>,
     s_kids: vec.Vec<u32>,
     s_flds: vec.Vec<u32>,
     // Pending child typing sub-tasks of `Postfix` frames (`sub_want` NONE: `force`).
     sub_node: vec.Vec<u32>,
     sub_want: vec.Vec<u32>,
     sub_size_ty: vec.Vec<u32>,
+    sub_mode: vec.Vec<u8>,
+    post_faulty: bool,
+    ctor_inf_m: u32,
+    ctor_inf_klo: u32,
+    ctor_inf_p: u32,
+    ctor_inf_kid: u32,
+    ctor_inf_step_lo: u32,
     // Bound const-ctor parameters (`Param` node in `it` -> `(ty, ValId)`).
     p_node: vec.Vec<u32>,
     p_ty: vec.Vec<u32>,
@@ -1230,6 +1243,8 @@ struct Ev {
     saved_want: u32,
     saved_sc: Scope,
     saved_typing: bool,
+    saved_tp: bool,
+    nrep: bool,
     out: u8,
     at: u32,
     stop: u32,
@@ -1279,6 +1294,10 @@ const F_TUPLE: u8 = 2;
 const ACC_TUPLE: u64 = 0xfffe_0000_0000_0002;
 const ACC_POST_HEAD: u64 = 0xfffe_0000_0000_0004;
 const ACC_POST_SUBS: u64 = 0xfffe_0000_0000_0005;
+const ACC_POST_CTOR: u64 = 0xfffe_0000_0000_0006;
+
+const SM_NORMAL: u8 = 0;
+const SM_DECIDE_ONLY: u8 = 1;
 
 const NO_TY: u64 = 0xffff_ffff_ffff_ffff;
 const LIT: u64 = 0x1_0000_0000;
@@ -1315,11 +1334,19 @@ fn new_ev(it: u32, base: usize, lo: usize, g: usize, a: u32, depth0: usize) -> E
         s_a: vec.Vec::<u32>.new(),
         s_b: vec.Vec::<u32>.new(),
         s_c: vec.Vec::<u32>.new(),
+        s_cty: vec.Vec::<u32>.new(),
         s_kids: vec.Vec::<u32>.new(),
         s_flds: vec.Vec::<u32>.new(),
         sub_node: vec.Vec::<u32>.new(),
         sub_want: vec.Vec::<u32>.new(),
         sub_size_ty: vec.Vec::<u32>.new(),
+        sub_mode: vec.Vec::<u8>.new(),
+        post_faulty: false,
+        ctor_inf_m: NONE,
+        ctor_inf_klo: 0,
+        ctor_inf_p: 0,
+        ctor_inf_kid: 0,
+        ctor_inf_step_lo: 0,
         p_node: vec.Vec::<u32>.new(),
         p_ty: vec.Vec::<u32>.new(),
         p_val: vec.Vec::<u32>.new(),
@@ -1333,6 +1360,8 @@ fn new_ev(it: u32, base: usize, lo: usize, g: usize, a: u32, depth0: usize) -> E
         saved_want: NONE,
         saved_sc: no_scope(),
         saved_typing: false,
+        saved_tp: false,
+        nrep: false,
         out: CV_OK,
         at: a,
         stop: NONE,
@@ -1360,16 +1389,25 @@ fn reset_ev(ev: &mut Ev, rep0: usize, dfr0: Defer) {
     ev.s_a.clear();
     ev.s_b.clear();
     ev.s_c.clear();
+    ev.s_cty.clear();
     ev.s_kids.clear();
     ev.s_flds.clear();
     ev.sub_node.clear();
     ev.sub_want.clear();
     ev.sub_size_ty.clear();
+    ev.sub_mode.clear();
+    ev.post_faulty = false;
+    ev.ctor_inf_m = NONE;
+    ev.ctor_inf_klo = 0;
+    ev.ctor_inf_p = 0;
+    ev.ctor_inf_kid = 0;
+    ev.ctor_inf_step_lo = 0;
     ev.ctor_row = 0;
     ev.ctor_step = 0;
     ev.ctor_cur = NONE;
     ev.rep0 = rep0;
     ev.dfr0 = dfr0;
+    ev.nrep = false;
     ev.out = CV_OK;
     ev.at = ev.at0;
     ev.stop = NONE;
@@ -1504,6 +1542,22 @@ impl Ev {
         self.s_a.push(a);
         self.s_b.push(b);
         self.s_c.push(c);
+        self.s_cty.push(NONE);
+    }
+
+    fn push_ctor_step(&mut self, m: u32, klo: u32, pn: u32, cty: u32) {
+        self.s_kind.push(SK_CTOR);
+        self.s_a.push(m);
+        self.s_b.push(klo);
+        self.s_c.push(pn);
+        self.s_cty.push(cty);
+    }
+
+    fn push_sub(&mut self, node: u32, want: u32, mode: u8) {
+        self.sub_node.push(node);
+        self.sub_want.push(want);
+        self.sub_size_ty.push(NONE);
+        self.sub_mode.push(mode);
     }
 
     fn find_param(&self, local_node: u32) -> u32 {
@@ -1535,11 +1589,11 @@ impl Frames {
         self.fin_ty.push(NONE);
     }
 
-    fn push_subs(&mut self, node: usize, hint: u32, slo: u32, shi: u32, fty: u32) {
+    fn push_subs(&mut self, node: usize, hint: u32, acc: u64, slo: u32, shi: u32, fty: u32) {
         self.node.push(node as% u32);
         self.hint.push(hint);
         self.k.push(1);
-        self.acc.push(ACC_POST_SUBS);
+        self.acc.push(acc);
         self.s_lo.push(slo);
         self.s_hi.push(shi);
         self.fin_ty.push(fty);
@@ -2820,14 +2874,27 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
         }
         let ft = cx.tab.subst(raw, gargs.as_slice());
         let arg_row = ev.base + args[k] as usize;
-        ev.sub_node.push(arg_row as% u32);
-        ev.sub_want.push(ft);
-        ev.sub_size_ty.push(NONE);
+        ev.push_sub(arg_row as% u32, ft, SM_NORMAL);
         ev.s_kids.push((arg_row - ev.lo) as% u32);
         ev.s_flds.push(0);
     }
     ev.push_step(SK_VARIANT, vi, klo, fn_ as% u32);
     return mk_adt(&mut cx.tab, adt_d, gargs.as_slice());
+}
+
+fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev, fld_decl: u32, s: u32, at_tok: u32) -> bool {
+    if fld_decl == NONE { return true; }
+    if ds.flags.as_slice()[fld_decl as usize] & decls.F_PUB != 0 { return true; }
+    let par = ds.parent.as_slice()[fld_decl as usize];
+    if par == NONE || ds.kind.as_slice()[par as usize] != decls.DK_STRUCT { return true; }
+    let f = cut.file.as_slice()[ev.it as usize] as usize;
+    let cur_mod = if f < cx.file_mod.len() then cx.file_mod.as_slice()[f] else NONE;
+    if ds.module.as_slice()[fld_decl as usize] == cur_mod { return true; }
+    if cx.type_pos && !cx.typing_only {
+        cx.rep.add(EV_PRIVATE, ev.it, at_tok, at_tok, fld_decl, s);
+    }
+    ev.nrep = true;
+    return false;
 }
 
 fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, d: u32, sl: usize, want: u32, targs: u32) -> u32 {
@@ -2866,9 +2933,12 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
         ev.fail(if ce.pend then CV_CE_EXPR else CV_FAIL);
         return NONE;
     }
+    let s0 = ev.sub_node.len();
     let es = tree.kids.row(sl);
-    let mut seen = col.filled(fn_, false);
+    let mut seen_tok = col.filled(fn_, NONE);
+    let mut faulty = false;
     let klo = ev.s_kids.len() as% u32;
+    let mut kept_cnt: u32 = 0;
     for j in 0..es.len() {
         let e = ev.base + es[j] as usize;
         let e_tok = tree.tok.as_slice()[e];
@@ -2876,7 +2946,8 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
             ev.fail(CV_FAIL);
             return NONE;
         }
-        let s = name_of(nm, e_tok - 2);
+        let name_tok = e_tok - 2;
+        let s = name_of(nm, name_tok);
         let mut fi = NONE;
         for f in 0..fn_ {
             if cx.fld_name.as_slice()[flo + f] == s && s != NONE {
@@ -2894,26 +2965,46 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
             return NONE;
         }
         let ft = cx.tab.subst(raw, gargs.as_slice());
-        seen.as_mut_slice()[fi as usize] = true;
-        ev.sub_node.push(e as% u32);
-        ev.sub_want.push(ft);
-        ev.sub_size_ty.push(NONE);
+        let first_tok = seen_tok.as_slice()[fi as usize];
+        if first_tok != NONE {
+            if cx.type_pos && !cx.typing_only {
+                cx.rep.add_wide(EV_DUP_FIELD, ev.it, name_tok, name_tok, d, first_tok, s);
+            }
+            ev.nrep = true;
+            ev.push_sub(e as% u32, ft, SM_DECIDE_ONLY);
+            faulty = true;
+            continue;
+        }
+        seen_tok.as_mut_slice()[fi as usize] = name_tok;
+        let fdecl = cx.fld_decl.as_slice()[flo + fi as usize];
+        if !check_field_vis(cx, cut, ds, ev, fdecl, s, name_tok) {
+            faulty = true;
+        }
+        ev.push_sub(e as% u32, ft, SM_NORMAL);
         ev.s_kids.push((e - ev.lo) as% u32);
         ev.s_flds.push(fi);
+        kept_cnt = kept_cnt + 1;
     }
     for f in 0..fn_ {
-        if !seen.as_slice()[f] {
-            ev.fail(CV_FAIL);
-            return NONE;
+        if seen_tok.as_slice()[f] == NONE {
+            faulty = true;
         }
     }
+    if faulty {
+        if ev.sub_node.len() > s0 {
+            ev.post_faulty = true;
+        } else {
+            ev.fail(CV_FAIL);
+        }
+        return NONE;
+    }
     let packed_vi = if is_enum then 0x8000_0000u32 | vi else vi;
-    let packed_cnt = ((fn_ as% u32) << 16) | (es.len() as% u32);
+    let packed_cnt = ((fn_ as% u32) << 16) | kept_cnt;
     ev.push_step(SK_STRUCT, packed_vi, klo, packed_cnt);
     return mk_adt(&mut cx.tab, adt_d, gargs.as_slice());
 }
 
-fn plan_ctor(cx: &mut Cx, ev: &mut Ev, m: u32, args: &[u32], want: u32) -> u32 {
+fn plan_ctor(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, m: u32, args: &[u32], want: u32, targs: u32, resume_p: u32, resume_kid: usize, step_lo: usize) -> u32 {
     let ci = cx.find_ctor(m);
     if ci == NONE {
         ev.fail(CV_FAIL);
@@ -2926,11 +3017,24 @@ fn plan_ctor(cx: &mut Cx, ev: &mut Ev, m: u32, args: &[u32], want: u32) -> u32 {
         ev.fail(CV_FAIL);
         return NONE;
     }
+    let mut adt_d = NONE;
+    if ret != types.ERR && cx.tab.tag_of(ret) == types.TK_ADT {
+        adt_d = cx.tab.a_of(ret);
+    }
     let mut has_gargs = false;
     let mut gargs = vec.Vec::<u32>.new();
-    if want != NONE && want != types.ERR && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.tag_of(ret) == types.TK_ADT && cx.tab.a_of(want) == cx.tab.a_of(ret) {
+    if want != NONE && want != types.ERR && adt_d != NONE && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.a_of(want) == adt_d {
         has_gargs = true;
         gargs.extend_from_slice(cx.tab.x(want));
+    }
+    if !has_gargs && targs != NONE && adt_d != NONE {
+        let sc = cx.sc;
+        if adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, NONE, targs, &mut gargs) {
+            has_gargs = true;
+        } else if ce.pend {
+            ev.fail(CV_CE_EXPR);
+            return NONE;
+        }
     }
     let klo = ev.s_kids.len() as% u32;
     for k in 0..pn {
@@ -2946,19 +3050,98 @@ fn plan_ctor(cx: &mut Cx, ev: &mut Ev, m: u32, args: &[u32], want: u32) -> u32 {
             pw = pt;
         }
         let arg_row = ev.base + args[k] as usize;
-        ev.sub_node.push(arg_row as% u32);
-        ev.sub_want.push(pw);
-        ev.sub_size_ty.push(NONE);
+        ev.push_sub(arg_row as% u32, pw, SM_NORMAL);
         ev.s_kids.push((arg_row - ev.lo) as% u32);
         ev.s_flds.push(0);
     }
-    let cty = if want != NONE && has_gargs then want else if !has_params_or_err(&cx.tab, ret) then ret else NONE;
+    if !has_gargs && has_params_or_err(&cx.tab, ret) {
+        if pn == 0 || adt_d == NONE {
+            ev.fail(CV_FAIL);
+            return NONE;
+        }
+        ev.ctor_inf_m = m;
+        ev.ctor_inf_klo = klo;
+        ev.ctor_inf_p = resume_p;
+        ev.ctor_inf_kid = resume_kid as% u32;
+        ev.ctor_inf_step_lo = step_lo as% u32;
+        return NONE;
+    }
+    let mut cty = NONE;
+    if want != NONE && has_gargs && adt_d != NONE && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.a_of(want) == adt_d {
+        cty = want;
+    } else if has_gargs {
+        if ret == types.ERR || cx.tab.subst_height(ret, gargs.as_slice()) > types.MAX_HEIGHT {
+            ev.fail(CV_FAIL);
+            return NONE;
+        }
+        cty = cx.tab.subst(ret, gargs.as_slice());
+    } else if !has_params_or_err(&cx.tab, ret) {
+        cty = ret;
+    }
     if cty == NONE {
         ev.fail(CV_FAIL);
         return NONE;
     }
-    ev.push_step(SK_CTOR, m, klo, pn as% u32);
+    ev.push_ctor_step(m, klo, pn as% u32, cty);
     return cty;
+}
+
+fn finish_ctor_infer(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, g: usize, want: u32) -> (u32, u32, u32) {
+    let m = ev.ctor_inf_m;
+    let klo = ev.ctor_inf_klo as usize;
+    let resume_p = ev.ctor_inf_p;
+    let resume_kid = ev.ctor_inf_kid as usize;
+    let step_lo = ev.ctor_inf_step_lo as usize;
+    ev.ctor_inf_m = NONE;
+    let ci = cx.find_ctor(m);
+    if ci == NONE {
+        ev.fail(CV_FAIL);
+        return (NONE, 0, 0);
+    }
+    let ret = cx.ctor_ret.as_slice()[ci as usize];
+    let plo = cx.ctor_plo.as_slice()[ci as usize] as usize;
+    let pn = cx.ctor_pn.as_slice()[ci as usize] as usize;
+    if ret == NONE || ret == types.ERR || cx.tab.tag_of(ret) != types.TK_ADT {
+        ev.fail(CV_FAIL);
+        return (NONE, 0, 0);
+    }
+    let ng = cx.tab.x(ret).len() / 3;
+    if ng == 0 {
+        ev.fail(CV_FAIL);
+        return (NONE, 0, 0);
+    }
+    let mut inferred = col.filled(ng, NONE);
+    for q in 0..pn {
+        let pt = cx.ctor_ptys.as_slice()[plo + q];
+        if cx.tab.tag_of(pt) == types.TK_PARAM {
+            let pi = cx.tab.a_of(pt) as usize;
+            if pi < ng {
+                let kc = ev.s_kids.as_slice()[klo + q] as usize;
+                let ft = ev.resolve(ev.nty.as_slice()[kc]) as% u32;
+                inferred.as_mut_slice()[pi] = ft;
+            }
+        }
+    }
+    let mut gargs = vec.Vec::<u32>.with_capacity(3 * ng);
+    for i in 0..ng {
+        let it_ty = inferred.as_slice()[i];
+        if it_ty == NONE || has_params_or_err(&cx.tab, it_ty) {
+            ev.fail(CV_FAIL);
+            return (NONE, 0, 0);
+        }
+        gargs.push(types.GA_TYPE);
+        gargs.push(it_ty);
+        gargs.push(0);
+    }
+    if cx.tab.subst_height(ret, gargs.as_slice()) > types.MAX_HEIGHT {
+        ev.fail(CV_FAIL);
+        return (NONE, 0, 0);
+    }
+    let cty = cx.tab.subst(ret, gargs.as_slice());
+    if !check_size(cx, tree, ds, ev, g, cty) { return (NONE, 0, 0); }
+    ev.push_ctor_step(m, klo as% u32, pn as% u32, cty);
+    let sub_lo = ev.sub_node.len() as% u32;
+    return plan_postfix_steps(cx, tree, t, nm, set, cut, ds, ce, ev, g, want, cty, NONE, NONE, resume_p, resume_kid, step_lo, sub_lo);
 }
 
 // Plans all steps and child typing sub-tasks of `K_POSTFIX` (or bare `K_PRIMARY` ident) row `g`.
@@ -2970,10 +3153,8 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     let ks = tree.kids.row(g);
     let prim = if is_post then base + ks[0] as usize else g;
     let pa = tree.tok.as_slice()[prim];
-    let end = tree.tok_end.as_slice()[g];
     let step_lo = ev.s_kind.len();
     let sub_lo = ev.sub_node.len() as% u32;
-    let mut cur = head_ty;
     let mut path_u = NONE;
     let mut targs = NONE;
     if head_ty != NONE {
@@ -2986,8 +3167,22 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
         path_u = use_at(cx, it, (prim - base) as% u32, t.start.as_slice()[pa as usize]);
         targs = child(tree, base, prim, K_GENERIC_ARGS);
     }
-    let mut p = tree.tok_end.as_slice()[prim];
-    let mut kid: usize = 1;
+    let p0 = tree.tok_end.as_slice()[prim];
+    return plan_postfix_steps(cx, tree, t, nm, set, cut, ds, ce, ev, g, want, head_ty, path_u, targs, p0, 1, step_lo, sub_lo);
+}
+
+fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, g: usize, want: u32, cur0: u32, path_u0: u32, targs0: u32, p0: u32, kid0: usize, step_lo: usize, sub_lo: u32) -> (u32, u32, u32) {
+    let base = ev.base;
+    let it = ev.it;
+    let is_post = kind(tree, g) == K_POSTFIX;
+    let ks = tree.kids.row(g);
+    let prim = if is_post then base + ks[0] as usize else g;
+    let end = tree.tok_end.as_slice()[g];
+    let mut cur = cur0;
+    let mut path_u = path_u0;
+    let mut targs = targs0;
+    let mut p = p0;
+    let mut kid = kid0;
     while p < end {
         let tok_k = tk(t, p);
         if tok_k == terminals.T_DOT && p + 1 < end && tk(t, p + 1) == terminals.T_IDENT {
@@ -3015,6 +3210,7 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             if cur == NONE {
                 cur = plan_head_path(cx, tree, t, nm, set, cut, ds, ce, ev, path_u, NONE, targs);
                 path_u = NONE;
+                targs = NONE;
                 if cur == NONE { return (NONE, 0, 0); }
             }
             if p + 2 < end && (tk(t, p + 2) == terminals.T_L_PAREN || tk(t, p + 2) == terminals.T_COLON_COLON) {
@@ -3049,6 +3245,12 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
                 ev.fail(CV_FAIL);
                 return (NONE, 0, 0);
             }
+            let fdecl = cx.fld_decl.as_slice()[flo + fi as usize];
+            if !check_field_vis(cx, cut, ds, ev, fdecl, s, seg) {
+                ev.at = seg;
+                ev.fail(CV_FAIL);
+                return (NONE, 0, 0);
+            }
             let mut gargs = vec.Vec::<u32>.new();
             gargs.extend_from_slice(cx.tab.x(inner));
             let raw = cx.fld_ty.as_slice()[flo + fi as usize];
@@ -3065,6 +3267,7 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             if cur == NONE {
                 cur = plan_head_path(cx, tree, t, nm, set, cut, ds, ce, ev, path_u, NONE, targs);
                 path_u = NONE;
+                targs = NONE;
                 if cur == NONE { return (NONE, 0, 0); }
             }
             let (s, e2) = lit_text(t, set, cut, it, p + 1);
@@ -3094,9 +3297,11 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             if cur == NONE && path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_DECL {
                 let d = cx.uses.target.as_slice()[path_u as usize];
                 path_u = NONE;
+                let call_targs = targs;
+                targs = NONE;
                 if ds.kind.as_slice()[d as usize] == decls.DK_VARIANT {
                     let s0 = ev.sub_node.len();
-                    let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, targs, true);
+                    let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, call_targs, true);
                     if vt == NONE { return (NONE, 0, 0); }
                     if ev.sub_node.len() > s0 {
                         let last_s = ev.sub_node.len() - 1;
@@ -3110,8 +3315,13 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
                 }
                 if cx.is_const_ctor(d) {
                     let s0 = ev.sub_node.len();
-                    let ct = plan_ctor(cx, ev, d, args.as_slice(), want);
-                    if ct == NONE { return (NONE, 0, 0); }
+                    let ct = plan_ctor(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, call_targs, close + 1, kid, step_lo);
+                    if ct == NONE {
+                        if ev.ctor_inf_m != NONE {
+                            return (NONE, sub_lo, ev.sub_node.len() as% u32);
+                        }
+                        return (NONE, 0, 0);
+                    }
                     if ev.sub_node.len() > s0 {
                         let last_s = ev.sub_node.len() - 1;
                         ev.sub_size_ty.as_mut_slice()[last_s] = ct;
@@ -3140,9 +3350,17 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             }
             let d = cx.uses.target.as_slice()[path_u as usize];
             path_u = NONE;
+            let lit_targs = targs;
+            targs = NONE;
             let s0 = ev.sub_node.len();
-            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, want, targs);
-            if st == NONE { return (NONE, 0, 0); }
+            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, want, lit_targs);
+            if st == NONE {
+                if ev.post_faulty {
+                    ev.post_faulty = false;
+                    return (NONE, sub_lo, ev.sub_node.len() as% u32);
+                }
+                return (NONE, 0, 0);
+            }
             if ev.sub_node.len() > s0 {
                 let last_s = ev.sub_node.len() - 1;
                 ev.sub_size_ty.as_mut_slice()[last_s] = st;
@@ -3168,6 +3386,7 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             if cur == NONE {
                 cur = plan_head_path(cx, tree, t, nm, set, cut, ds, ce, ev, path_u, NONE, targs);
                 path_u = NONE;
+                targs = NONE;
                 if cur == NONE { return (NONE, 0, 0); }
             }
             if cx.tab.tag_of(cur) != types.TK_ARRAY {
@@ -3178,9 +3397,7 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
                 ev.own.as_mut_slice()[y - ev.lo] = g as% u32;
             }
             let us = cx.tab.usize_t();
-            ev.sub_node.push(ie as% u32);
-            ev.sub_want.push(us);
-            ev.sub_size_ty.push(NONE);
+            ev.push_sub(ie as% u32, us, SM_NORMAL);
             ev.push_step(SK_INDEX, (ie - ev.lo) as% u32, cur, 0);
             cur = cx.tab.a_of(cur);
             p = close + 1;
@@ -3246,10 +3463,12 @@ fn eval_in(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, se
         }
     }
     let typing0 = cx.typing_only;
+    let tp0 = cx.type_pos;
     let sc0 = cx.sc;
     let mut ce = CeCache.new();
     let r = eval_loop(cx, tree, t, nm, set, cut, ds, &mut ce, it0, g0, want0);
     cx.typing_only = typing0;
+    cx.type_pos = tp0;
     cx.sc = sc0;
     return r;
 }
@@ -3282,6 +3501,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                 ev.saved_want = want;
                 ev.saved_sc = cx.sc;
                 ev.saved_typing = cx.typing_only;
+                ev.saved_tp = cx.type_pos;
                 stack.push(ev);
                 let req_base = tree.item_node.as_slice()[req_it as usize] as usize;
                 let req_lo = req_row - tree.size.as_slice()[req_row] as usize;
@@ -3293,6 +3513,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                 want = req_ty;
                 cx.sc = req_sc;
                 cx.typing_only = false;
+                cx.type_pos = false;
                 need_decide = true;
                 continue;
             }
@@ -3326,6 +3547,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                             want = pe.saved_want;
                             cx.sc = pe.saved_sc;
                             cx.typing_only = pe.saved_typing;
+                            cx.type_pos = pe.saved_tp;
                             ev = pe;
                         }
                         Option.None => { return (CV_FAIL, types.ERR, false, 0); }
@@ -3333,7 +3555,10 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                     need_decide = true;
                     continue;
                 }
-                if stack.len() == 0 { cx.stop = ev.stop; }
+                if stack.len() == 0 {
+                    cx.stop = ev.stop;
+                    if ev.nrep { cx.dfr = no_defer(); }
+                }
                 return (fail_st, types.ERR, false, 0);
             }
         }
@@ -3341,10 +3566,8 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
         let ev_hi = ev.hi;
         let r = value(cx, tree, t, set, cut, ds, &mut ev, ev_lo, ev_hi, NONE);
         if r == CV_CTOR {
-            let crow = ev.ctor_row;
-            let cx_idx = crow - ev.lo;
-            let cty = ev.nty.as_slice()[cx_idx] as% u32;
             let step_idx = ev.ctor_step;
+            let cty = ev.s_cty.as_slice()[step_idx];
             let m = ev.s_a.as_slice()[step_idx];
             let klo = ev.s_b.as_slice()[step_idx] as usize;
             let pn = ev.s_c.as_slice()[step_idx] as usize;
@@ -3372,10 +3595,12 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
             ev.saved_want = want;
             ev.saved_sc = cx.sc;
             ev.saved_typing = cx.typing_only;
+            ev.saved_tp = cx.type_pos;
             stack.push(ev);
             ev = child_ev;
             want = cty;
             cx.sc = no_scope();
+            cx.type_pos = false;
             need_decide = true;
             continue;
         }
@@ -3394,6 +3619,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                         want = pe.saved_want;
                         cx.sc = pe.saved_sc;
                         cx.typing_only = pe.saved_typing;
+                        cx.type_pos = pe.saved_tp;
                         ev = pe;
                     }
                     Option.None => { return (CV_FAIL, types.ERR, false, 0); }
@@ -3416,6 +3642,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                     want = pe.saved_want;
                     cx.sc = pe.saved_sc;
                     cx.typing_only = pe.saved_typing;
+                    cx.type_pos = pe.saved_tp;
                     ev = pe;
                 }
                 Option.None => { return (CV_FAIL, types.ERR, false, 0); }
@@ -3429,6 +3656,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                     want = pe.saved_want;
                     cx.sc = pe.saved_sc;
                     cx.typing_only = pe.saved_typing;
+                    cx.type_pos = pe.saved_tp;
                     ev = pe;
                     ev.ctor_cur = r_vid;
                 }
@@ -3520,7 +3748,24 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
     let mut ret: u64 = NO_TY;
     let mut entering = true;
     loop {
-        if ev.out != CV_OK { return NO_TY; }
+        if ev.out != CV_OK {
+            if ev.out == CV_FAIL {
+                while fr.node.len() > 0 {
+                    let tf = fr.node.len() - 1;
+                    if fr.acc.as_slice()[tf] == ACC_POST_SUBS {
+                        let sidx = fr.s_lo.as_slice()[tf] + fr.k.as_slice()[tf] - 1;
+                        if ev.sub_mode.as_slice()[sidx as usize] == SM_DECIDE_ONLY {
+                            ev.out = CV_OK;
+                            ret = NO_TY;
+                            entering = false;
+                            break;
+                        }
+                    }
+                    fr.pop(tf);
+                }
+            }
+            if ev.out != CV_OK { return NO_TY; }
+        }
         if entering {
             let k = kind(tree, cur);
             let ks = tree.kids.row(cur);
@@ -3674,12 +3919,17 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     let (fty, slo, shi) = plan_postfix(cx, tree, t, nm, set, cut, ds, ce, ev, cur, hint, NONE);
                     if ev.out != CV_OK { continue; }
                     if slo == shi {
+                        if fty == NONE {
+                            ev.fail(CV_FAIL);
+                            continue;
+                        }
                         ret = fty as u64;
                         ev.nty.as_mut_slice()[cur - ev.lo] = ret;
                         entering = false;
                         continue;
                     }
-                    fr.push_subs(cur, hint, slo, shi, fty);
+                    let facc_k = if ev.ctor_inf_m != NONE then ACC_POST_CTOR else ACC_POST_SUBS;
+                    fr.push_subs(cur, hint, facc_k, slo, shi, fty);
                     cur = ev.sub_node.as_slice()[slo as usize] as usize;
                     hint = ev.sub_want.as_slice()[slo as usize];
                     continue;
@@ -3781,12 +4031,17 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     let (fty, slo, shi) = plan_postfix(cx, tree, t, nm, set, cut, ds, ce, ev, cur, hint, NONE);
                     if ev.out != CV_OK { continue; }
                     if slo == shi {
+                        if fty == NONE {
+                            ev.fail(CV_FAIL);
+                            continue;
+                        }
                         ret = fty as u64;
                         ev.nty.as_mut_slice()[cur - ev.lo] = ret;
                         entering = false;
                         continue;
                     }
-                    fr.push_subs(cur, hint, slo, shi, fty);
+                    let facc_k = if ev.ctor_inf_m != NONE then ACC_POST_CTOR else ACC_POST_SUBS;
+                    fr.push_subs(cur, hint, facc_k, slo, shi, fty);
                     cur = ev.sub_node.as_slice()[slo as usize] as usize;
                     hint = ev.sub_want.as_slice()[slo as usize];
                     continue;
@@ -3828,13 +4083,57 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
             if ev.out != CV_OK { return NO_TY; }
             fr.pop(f);
             if slo == shi {
+                if fty == NONE {
+                    ev.fail(CV_FAIL);
+                    return NO_TY;
+                }
                 ret = fty as u64;
                 ev.nty.as_mut_slice()[fnode - ev.lo] = ret;
                 continue;
             }
-            fr.push_subs(fnode, fh, slo, shi, fty);
+            fr.push_subs(fnode, fh, ACC_POST_SUBS, slo, shi, fty);
             cur = ev.sub_node.as_slice()[slo as usize] as usize;
             hint = ev.sub_want.as_slice()[slo as usize];
+            entering = true;
+            continue;
+        }
+        if facc == ACC_POST_CTOR {
+            let slo = fr.s_lo.as_slice()[f];
+            let shi = fr.s_hi.as_slice()[f];
+            let idx = slo + kk as% u32 - 1;
+            let snode = ev.sub_node.as_slice()[idx as usize] as usize;
+            let swant = ev.sub_want.as_slice()[idx as usize];
+            ev.at = tree.tok_end.as_slice()[snode] - 1;
+            if swant != NONE {
+                if !ev.coerce(cx, tree, snode, ret, swant) { return NO_TY; }
+                ev.nty.as_mut_slice()[snode - ev.lo] = swant as u64;
+            } else {
+                let ft = ev.force(cx, tree, ret);
+                if ft == NONE { return NO_TY; }
+                ev.nty.as_mut_slice()[snode - ev.lo] = ft as u64;
+            }
+            if idx + 1 < shi {
+                fr.k.as_mut_slice()[f] = (kk + 1) as% u32;
+                cur = ev.sub_node.as_slice()[idx as usize + 1] as usize;
+                hint = ev.sub_want.as_slice()[idx as usize + 1];
+                entering = true;
+                continue;
+            }
+            fr.pop(f);
+            let (fty2, slo2, shi2) = finish_ctor_infer(cx, tree, t, nm, set, cut, ds, ce, ev, fnode, fh);
+            if ev.out != CV_OK { return NO_TY; }
+            if slo2 == shi2 {
+                if fty2 == NONE {
+                    ev.fail(CV_FAIL);
+                    return NO_TY;
+                }
+                ret = fty2 as u64;
+                ev.nty.as_mut_slice()[fnode - ev.lo] = ret;
+                continue;
+            }
+            fr.push_subs(fnode, fh, ACC_POST_SUBS, slo2, shi2, fty2);
+            cur = ev.sub_node.as_slice()[slo2 as usize] as usize;
+            hint = ev.sub_want.as_slice()[slo2 as usize];
             entering = true;
             continue;
         }
@@ -3845,14 +4144,17 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
             let idx = slo + kk as% u32 - 1;
             let snode = ev.sub_node.as_slice()[idx as usize] as usize;
             let swant = ev.sub_want.as_slice()[idx as usize];
+            let smode = ev.sub_mode.as_slice()[idx as usize];
             ev.at = tree.tok_end.as_slice()[snode] - 1;
-            if swant != NONE {
-                if !ev.coerce(cx, tree, snode, ret, swant) { return NO_TY; }
-            } else if ev.force(cx, tree, ret) == NONE {
-                return NO_TY;
+            if smode != SM_DECIDE_ONLY {
+                if swant != NONE {
+                    if !ev.coerce(cx, tree, snode, ret, swant) { return NO_TY; }
+                } else if ev.force(cx, tree, ret) == NONE {
+                    return NO_TY;
+                }
+                let sty = ev.sub_size_ty.as_slice()[idx as usize];
+                if sty != NONE && !check_size(cx, tree, ds, ev, fnode, sty) { return NO_TY; }
             }
-            let sty = ev.sub_size_ty.as_slice()[idx as usize];
-            if sty != NONE && !check_size(cx, tree, ds, ev, fnode, sty) { return NO_TY; }
             if idx + 1 < shi {
                 fr.k.as_mut_slice()[f] = (kk + 1) as% u32;
                 cur = ev.sub_node.as_slice()[idx as usize + 1] as usize;
@@ -3860,9 +4162,13 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                 entering = true;
                 continue;
             }
+            fr.pop(f);
+            if fty == NONE {
+                ev.fail(CV_FAIL);
+                return NO_TY;
+            }
             ret = fty as u64;
             ev.nty.as_mut_slice()[fnode - ev.lo] = ret;
-            fr.pop(f);
             continue;
         }
         ev.at = if kk > 0 && kk <= fks.len() then tree.tok_end.as_slice()[base + fks[kk - 1] as usize] - 1 else ftok;
@@ -4876,13 +5182,17 @@ pub fn eval_u64(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             }
         }
     }
+    let save_tp = cx.type_pos;
+    cx.type_pos = !typed;
     cx.sc = sc;
+    let rep0 = cx.rep.len();
     let (st, _, neg, mag) = eval(cx, tree, t, nm, set, cut, ds, it, g, want);
+    cx.type_pos = save_tp;
     if st == CV_OK {
         if neg { return (types.GA_ERROR, 0, 0); }
         return (types.GA_VALUE, (mag >> 32) as% u32, mag as% u32);
     }
-    if st == CV_FAIL && !typed && cx.dfr.code != 0 && cx.dfr.code != EV_SHIFT {
+    if st == CV_FAIL && !typed && cx.rep.len() == rep0 && cx.dfr.code != 0 && cx.dfr.code != EV_SHIFT {
         let d = cx.dfr;
         cx.rep.add_wide(d.code, d.it, d.lo, d.hi, d.ty, d.x, d.y);
     }

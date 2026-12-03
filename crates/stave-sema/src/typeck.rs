@@ -258,6 +258,8 @@ pub struct TypedBody {
     /// the call graph's fn-value flow and the thread fns' argument checks read it. A node is never one of these because a part of it is (the last arm of a value
     /// `if`, say).
     pub fn_items: Vec<u32>,
+    /// The substituted fn type of each fn item made a value, keyed by its target token, sorted.
+    pub fn_item_tys: Vec<(u32, TypeId)>,
     pub has_error: bool,
     /// Class U ops inside `emulate { }`, in source order ([`crate::gates`]).
     pub emulated: Vec<crate::gates::Emulated>,
@@ -292,6 +294,10 @@ impl TypedBody {
 
     pub fn local(&self, b: BindingRef) -> Option<TypeId> {
         self.locals.binary_search_by_key(&b.node, |x| x.0).ok().map(|i| self.locals[i].1)
+    }
+
+    pub fn fn_item_ty(&self, tok: u32) -> Option<TypeId> {
+        self.fn_item_tys.binary_search_by_key(&tok, |x| x.0).ok().map(|i| self.fn_item_tys[i].1)
     }
 
     /// The target recorded at token `tok`.
@@ -522,6 +528,7 @@ fn check_in_pool(prog: &Program) -> Typeck {
     sb.build_all();
     let mut internal = std::mem::take(&mut sb.internal);
     let (created, over_at) = sb.take_created();
+    let type_uses = sb.take_type_uses();
     let over_in_signatures = over_at.is_some();
     let (mut tys, sigs_table, mut diags) = sb.finish();
     diags.extend(crate::dispatch::arm_names(prog, &brackets));
@@ -538,6 +545,8 @@ fn check_in_pool(prog: &Program) -> Typeck {
         diags.extend(decl_diags);
     }
     if !over_budget {
+        diags.extend(check_alias_inherent_dups(prog, &sigs_table));
+        diags.extend(check_sig_type_uses(prog, &sigs_table, &mut tys, &type_uses));
         diags.extend(crate::traits::check_impls(prog, &sigs_table, &mut tys, &brackets));
         diags.extend(crate::builtins::check_intrinsics(prog, &sigs_table, &tys, &brackets));
         diags.extend(crate::ffi::check(prog, &sigs_table, &tys));
@@ -1092,6 +1101,7 @@ fn empty_body(j: Job) -> TypedBody {
         denied: Vec::new(),
         valued: Vec::new(),
         fn_items: Vec::new(),
+        fn_item_tys: Vec::new(),
         has_error: true,
         emulated: Vec::new(),
         contracts: None,
@@ -1164,6 +1174,9 @@ fn remap_body(b: &mut TypedBody, f: &dyn Fn(TypeId) -> TypeId) {
         }
     }
     for (_, t) in &mut b.tries {
+        *t = f(*t);
+    }
+    for (_, t) in &mut b.fn_item_tys {
         *t = f(*t);
     }
     for s in &mut b.sites {
@@ -1357,6 +1370,7 @@ pub(crate) struct Ck<'a> {
     pub valued: Vec<(u32, u8, u32)>,
     /// [`TypedBody::fn_items`], unsorted.
     pub fn_items: Vec<u32>,
+    pub fn_item_tys: Vec<(u32, TypeId)>,
     pub depth: u32,
     /// E0005 case `expr` was reported for this body.
     pub depth_reported: bool,
@@ -1444,6 +1458,7 @@ fn check_body(w: World<'_>, global: &TypeTable, icx: ItemCx<'_>, j: Job) -> Body
         denied: Vec::new(),
         valued: Vec::new(),
         fn_items: Vec::new(),
+        fn_item_tys: Vec::new(),
         depth: 0,
         depth_reported: false,
         owners: Vec::new(),
@@ -2529,6 +2544,12 @@ impl<'a> Ck<'a> {
                 f.dedup();
                 f
             },
+            fn_item_tys: {
+                let mut f = std::mem::take(&mut self.fn_item_tys);
+                f.sort_by_key(|x| x.0);
+                f.dedup_by_key(|x| x.0);
+                f
+            },
             has_error,
             emulated: std::mem::take(&mut self.gates.emulated),
             contracts: self.contracts.take(),
@@ -3221,12 +3242,13 @@ impl sigs::LowerHost for Ck<'_> {
         self.has_error = true;
     }
 
-    fn view_env(&self) -> &[GenericParam] {
-        self.generics
-    }
-
     fn const_param_ty(&self, idx: u32) -> Option<TypeId> {
         self.generics.get(idx as usize).filter(|g| g.is_const).map(|g| g.const_ty)
+    }
+
+    fn subst_discarded(&mut self, target: TypeId, args: &[GArg]) -> TypeId {
+        let mut tmp = crate::types::Created::new(crate::typedepth::MAX_TYPE_DEPTH as usize * 4);
+        crate::types::subst_counted(self, target, args, &mut tmp)
     }
 
     fn vector_width(&mut self, span: Span, ty: &str, bits: u32) {
@@ -3236,6 +3258,212 @@ impl sigs::LowerHost for Ck<'_> {
     fn sig_width(&mut self, span: Span, t: TypeId, features: u64) {
         self.sig_width_at(span, t, features);
     }
+
+    fn adt_site(&mut self, span: Span, d: DeclId, args: &[GArg]) {
+        let gens = self.sigs.generics(d).to_vec();
+        self.check_bounds(span, d, &gens, args, None);
+    }
+
+    fn alias_site(&mut self, span: Span, alias: DeclId, _target: TypeId, args: &[GArg]) {
+        let genv = self.generics;
+        let (ds, _) = check_alias_site(&self.w, &mut self.tys, genv, genv, span, alias, args, false, false);
+        for d in ds {
+            Ck::report(self, Some(d));
+        }
+    }
+}
+
+fn check_alias_inherent_dups(prog: &Program, sigs_table: &Sigs) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    for (&head, impl_decls) in &sigs_table.impls_by_head {
+        let scope = match head {
+            crate::TypeHead::Adt(d) => prog.decl_path(d),
+            crate::TypeHead::Prim(p) => p.text(),
+        };
+        let mut seen_all: Vec<(crate::ids::Sym, Span)> = Vec::new();
+        let mut seen_direct: Vec<crate::ids::Sym> = Vec::new();
+        for &imp_decl in impl_decls {
+            let Some(info) = prog.impl_info(imp_decl) else { continue };
+            if info.trait_decl.is_some() || info.trait_ty != u32::MAX {
+                continue;
+            }
+            let is_direct = info.head == Some(head);
+            for (pos, &m) in info.methods.iter().enumerate() {
+                let Some(md) = prog.decl(m) else { continue };
+                let name = md.name;
+                // Same-impl duplicates were already reported by `resolve::method_duplicates`.
+                let dup_in_same_impl =
+                    info.methods[..pos].iter().any(|&prev| prog.decl(prev).is_some_and(|d| d.name == name));
+                if dup_in_same_impl {
+                    continue;
+                }
+                let had_earlier_direct = is_direct && seen_direct.contains(&name);
+                if let Some(&(_, first_span)) = seen_all.iter().find(|&&(s, _)| s == name) {
+                    if !had_earlier_direct {
+                        out.extend(mk(
+                            "E0105",
+                            None,
+                            &[("name", prog.strings.get(name)), ("scope", &scope)],
+                            md.name_span,
+                            &[("first", first_span)],
+                        ));
+                    }
+                } else {
+                    seen_all.push((name, md.name_span));
+                }
+                if is_direct && !seen_direct.contains(&name) {
+                    seen_direct.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Checks one instantiation of `type` alias `alias` with `args` at `at`: its own generic
+/// parameter bounds and non-`view` rules first (substituting `ERROR` for failing parameters before
+/// inspecting expanded sites to avoid duplicate diagnostics), then ADTs inside its expanded target
+/// (`defer_root` returns the root ADT site instead of checking it immediately), and finally its
+/// deferred ADT/alias sites.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn check_alias_site<I: crate::types::Interner + ?Sized>(
+    w: &crate::traits::World<'_>,
+    tys: &mut I,
+    view_env: &[GenericParam],
+    bound_env: &[GenericParam],
+    at: Span,
+    alias: DeclId,
+    args: &[GArg],
+    skip_param_bounds: bool,
+    defer_root: bool,
+) -> (Vec<Diagnostic>, Option<(DeclId, Vec<GArg>, Vec<bool>)>) {
+    let sigs::DeclSig::Alias(al) = w.sigs.get(alias) else {
+        return (Vec::new(), None);
+    };
+    let mut out = Vec::new();
+    let mut eff_args = args.to_vec();
+    let mut any_failed = false;
+    if !al.generics.is_empty() {
+        let mut single = vec![false; al.generics.len()];
+        for i in 0..al.generics.len() {
+            single[i] = true;
+            let before = out.len();
+            out.extend(crate::expr::check_generic_bounds(
+                w,
+                tys,
+                view_env,
+                bound_env,
+                at,
+                alias,
+                &al.generics,
+                args,
+                None,
+                Some(&single),
+                skip_param_bounds,
+            ));
+            single[i] = false;
+            if out.len() > before {
+                any_failed = true;
+                if let Some(a) = eff_args.get_mut(i) {
+                    *a = match *a {
+                        GArg::Type(_) => GArg::Type(ids::ERROR),
+                        GArg::Const(_) => GArg::Const(crate::types::ConstArg::Error),
+                    };
+                }
+            }
+        }
+    }
+    let site_args = if any_failed { &eff_args[..] } else { args };
+    let mut sites = Vec::new();
+    let mut root_site = None;
+    sigs::visit_alias_adts(tys, al.target, site_args, |_, def, sub_args, mask, is_root| {
+        if defer_root && is_root {
+            root_site = Some((def, sub_args, mask));
+        } else {
+            sites.push((def, sub_args, mask));
+        }
+    });
+    for (def, sub_args, mask) in sites {
+        let gens = w.sigs.generics(def);
+        out.extend(crate::expr::check_generic_bounds(
+            w,
+            tys,
+            view_env,
+            bound_env,
+            at,
+            def,
+            gens,
+            &sub_args,
+            None,
+            Some(&mask),
+            skip_param_bounds,
+        ));
+    }
+    for s in &al.deferred {
+        let sub_args: Vec<GArg> = s.args.iter().map(|&ga| sigs::subst_ga(tys, ga, site_args, None)).collect();
+        let gens = w.sigs.generics(s.decl);
+        out.extend(crate::expr::check_generic_bounds(
+            w,
+            tys,
+            view_env,
+            bound_env,
+            at,
+            s.decl,
+            gens,
+            &sub_args,
+            None,
+            Some(&s.mask),
+            skip_param_bounds,
+        ));
+    }
+    (out, root_site)
+}
+
+fn check_sig_type_uses(
+    prog: &Program,
+    sigs_table: &Sigs,
+    tys: &mut TypeTable,
+    uses: &[sigs::SigTypeUse],
+) -> Vec<Diagnostic> {
+    let w = World { prog, sigs: sigs_table };
+    let mut out = Vec::new();
+    for u in uses {
+        match u {
+            sigs::SigTypeUse::Adt { span, def, args, owner, in_alias_target } => {
+                let gens = sigs_table.generics(*def);
+                let bound_env = owner.get().map_or(&[][..], |o| sigs_table.generics(o));
+                out.extend(crate::expr::check_generic_bounds(
+                    &w,
+                    tys,
+                    bound_env,
+                    bound_env,
+                    *span,
+                    *def,
+                    gens,
+                    args,
+                    None,
+                    None,
+                    *in_alias_target,
+                ));
+            }
+            sigs::SigTypeUse::Alias { span, alias, args, owner, in_alias_target } => {
+                let bound_env = owner.get().map_or(&[][..], |o| sigs_table.generics(o));
+                let (ds, _) = check_alias_site(
+                    &w,
+                    tys,
+                    bound_env,
+                    bound_env,
+                    *span,
+                    *alias,
+                    args,
+                    *in_alias_target,
+                    false,
+                );
+                out.extend(ds);
+            }
+        }
+    }
+    out
 }
 
 impl crate::consteval::CEnv for Ck<'_> {

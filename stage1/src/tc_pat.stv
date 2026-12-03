@@ -143,7 +143,7 @@ impl tc_rows.Typeck {
         }
         let ks = tree.kids.row(n);
         if ks.len() > 0 && tree.kind.as_slice()[self.base + ks[0] as usize] == K_LITERAL {
-            self.lit_pattern(&sg.cx.tab, set, t, cut, tree, n, ty, m, slot);
+            self.lit_pattern(&mut sg.cx.tab, set, t, cut, tree, n, ty, m, slot);
             return;
         }
         if ft == terminals.T_L_PAREN {
@@ -200,6 +200,10 @@ impl tc_rows.Typeck {
             return;
         }
         if dk == decls.DK_CONST {
+            if paren || braces {
+                self.arity_pat(tree, n, 0, ks.len(), slot, lvl);
+                return;
+            }
             self.const_pattern(sg, set, t, cut, tree, n, d, ty, m, slot);
             return;
         }
@@ -438,13 +442,16 @@ impl tc_rows.Typeck {
     // mode m (a string literal tests the value itself, the others the value behind its
     // references): E0203 at a malformed literal, E0201 at the first one if its kind is not the
     // type's, E0206 if the type has no `==`, E0203 at an int literal out of the type's range.
-    fn lit_pattern(&mut self, tab: &types.Table, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, n: usize, ty: u32, m: u8, slot: u32) {
+    fn lit_pattern(&mut self, tab: &mut types.Table, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, n: usize, ty: u32, m: u8, slot: u32) {
         let ks = tree.kids.row(n);
         let nl = if ks.len() >= 2 then 2usize else 1usize;
         let mut kind = [0u8; 2];
         let mut neg = [false; 2];
         let mut big = [false; 2];
+        let mut int_f = [false; 2];
         let mut mag = [0u64; 2];
+        let mut ltok = [0u32; 2];
+        let mut suf_ty = [NONE; 2];
         let mut vh = [0u64; 2];
         let mut vl = [0u64; 2];
         for j in 0..nl {
@@ -454,33 +461,61 @@ impl tc_rows.Typeck {
             let tok = if ng then a + 1 else a;
             let lt = consteval.tk(t, tok);
             neg[j] = ng;
+            ltok[j] = tok;
             let mut ok = true;
             if lt == terminals.T_INT_LIT {
                 let b = consteval.tok_text(t, set, cut, self.it, tok, false);
                 let (mg, bg, suf) = consteval.parse_int(b);
                 ok = suf != 255;
-                let (mh, ml) = if bg then consteval.parse_wide(b) else (0u64, mg);
-                let (ch, cl) = if mh > I128_MAX_HI then (I128_MAX_HI, tc_useful.ONES) else (mh, ml);
-                let (h, l2) = tc_useful.signed(ng, ch, cl);
-                kind[j] = L_INT;
-                mag[j] = mg;
-                big[j] = bg;
-                vh[j] = h;
-                vl[j] = l2;
+                if suf == 100 {
+                    let fs = consteval.float_suffix(consteval.float_lit_suffix(b));
+                    ok = fs != NONE;
+                    if ok {
+                        let (read, _) = consteval.float_read(b, false);
+                        ok = read;
+                        kind[j] = L_FLOAT;
+                        int_f[j] = true;
+                        suf_ty[j] = tab.key(types.TK_FLOAT, fs, 0);
+                        vh[j] = tc_useful.SIGN;
+                    }
+                } else {
+                    if suf >= 1 && suf <= 10 { suf_ty[j] = consteval.suffix_ty(tab, suf); }
+                    let (mh, ml) = if bg then consteval.parse_wide(b) else (0u64, mg);
+                    let (ch, cl) = if mh > I128_MAX_HI then (I128_MAX_HI, tc_useful.ONES) else (mh, ml);
+                    let (h, l2) = tc_useful.signed(ng, ch, cl);
+                    kind[j] = L_INT;
+                    mag[j] = mg;
+                    big[j] = bg;
+                    vh[j] = h;
+                    vl[j] = l2;
+                }
             } else if lt == terminals.T_FLOAT_LIT {
+                let b = consteval.tok_text(t, set, cut, self.it, tok, true);
+                let sx = consteval.float_lit_suffix(b);
+                let fs = if sx.len() == 0 then NONE else consteval.float_suffix(sx);
+                ok = sx.len() == 0 || fs != NONE;
+                if ok {
+                    let (read, _) = consteval.float_read(b, fs == 1);
+                    ok = read;
+                    if fs != NONE { suf_ty[j] = tab.key(types.TK_FLOAT, fs, 0); }
+                }
                 kind[j] = L_FLOAT;
                 vh[j] = tc_useful.SIGN;
             } else if lt == terminals.T_STR_LIT {
+                let q = consteval.quoted_text(t, set, cut, self.it, tok);
+                let (nc, _) = if q.len() >= 2 then consteval.unescape(&q[1..q.len() - 1]) else (NONE, 0u32);
+                ok = !ng && nc != NONE;
                 kind[j] = L_STR;
                 vh[j] = tc_useful.SIGN;
             } else if lt == terminals.T_CHAR_LIT {
                 let b = consteval.quoted_text(t, set, cut, self.it, tok);
                 let (cnt, cp) = if b.len() >= 2 then consteval.unescape(&b[1..b.len() - 1]) else (NONE, 0u32);
-                ok = cnt == 1;
+                ok = !ng && cnt == 1;
                 kind[j] = L_CHAR;
                 vh[j] = tc_useful.SIGN;
                 vl[j] = cp as u64;
             } else if lt == terminals.T_KW_TRUE || lt == terminals.T_KW_FALSE {
+                ok = !ng;
                 kind[j] = L_BOOL;
                 vh[j] = tc_useful.SIGN;
                 vl[j] = if lt == terminals.T_KW_TRUE then 1u64 else 0u64;
@@ -500,41 +535,69 @@ impl tc_rows.Typeck {
             return;
         }
         let tag = tab.tag_of(pt);
-        let k0 = kind[0];
-        let mut found = NONE;
-        if k0 == L_INT {
-            if tag != types.TK_INT { found = tc_rows.LIT_INT; }
-        } else if k0 == L_FLOAT {
-            if tag != types.TK_FLOAT { found = tc_rows.LIT_FLOAT; }
-        } else if k0 == L_STR {
-            let str = tag == types.TK_STR || (tag == types.TK_REF && tab.a_of(pt) == 0 && tab.tag_of(tab.b_of(pt)) == types.TK_STR);
-            if !str { found = self.t_ref_str; }
-        } else if k0 == L_CHAR {
-            if tag != types.TK_CHAR { found = self.t_char; }
-        } else if tag != types.TK_BOOL {
-            found = self.t_bool;
-        }
-        if found != NONE {
-            self.report(201, tc_rows.C_PENDING, l0 as% u32, pt, found, NONE);
-            self.rejected(slot);
-            return;
+        for j in 0..nl {
+            let lj = self.base + ks[j] as usize;
+            let st = suf_ty[j];
+            if st != NONE {
+                if st != pt {
+                    self.mismatch_pat(tab, lj, st, pt);
+                    self.rejected(slot);
+                    return;
+                }
+                continue;
+            }
+            let kj = kind[j];
+            let mut found = NONE;
+            if kj == L_INT {
+                if tag != types.TK_INT { found = tc_rows.LIT_INT; }
+            } else if kj == L_FLOAT {
+                if tag != types.TK_FLOAT { found = tc_rows.LIT_FLOAT; }
+            } else if kj == L_STR {
+                let str = tag == types.TK_STR || (tag == types.TK_REF && tab.a_of(pt) == 0 && tab.tag_of(tab.b_of(pt)) == types.TK_STR);
+                if !str { found = self.t_ref_str; }
+            } else if kj == L_CHAR {
+                if tag != types.TK_CHAR { found = self.t_char; }
+            } else if tag != types.TK_BOOL {
+                found = self.t_bool;
+            }
+            if found != NONE {
+                self.report(201, tc_rows.C_PENDING, lj as% u32, pt, found, NONE);
+                self.rejected(slot);
+                return;
+            }
         }
         if !scalar_eq(tab, pt) {
             self.no_eq_pattern(tab, n, pt);
             self.rejected(slot);
             return;
         }
-        if k0 == L_INT {
-            for j in 0..nl {
-                if kind[j] == L_INT && !tc_rows.int_fits(tab, pt, mag[j], big[j], neg[j]) { self.report(203, 0, (self.base + ks[j] as usize) as% u32, pt, NONE, NONE); }
+        if nl == 2 && tag != types.TK_INT && tag != types.TK_CHAR {
+            let _ = self.e0206(tab, tree.tok_end.as_slice()[l0], pt);
+            self.rejected(slot);
+            return;
+        }
+        let k0 = kind[0];
+        for j in 0..nl {
+            let lj = (self.base + ks[j] as usize) as% u32;
+            if kind[j] == L_INT && !tc_rows.int_fits(tab, pt, mag[j], big[j], neg[j]) {
+                self.report(203, 0, lj, pt, NONE, NONE);
+            } else if kind[j] == L_FLOAT {
+                let b = consteval.tok_text(t, set, cut, self.it, ltok[j], true);
+                let fits = if int_f[j] then consteval.int_float_fits(b, tab.a_of(pt)) else consteval.float_fits(b, tab.a_of(pt));
+                if !fits { self.report(203, tc_rows.C_FLOAT_RANGE, lj, pt, NONE, NONE); }
             }
         }
         if k0 == L_INT || k0 == L_CHAR {
-            let inclusive = nl == 2 && consteval.tk(t, tree.tok_end.as_slice()[l0]) == terminals.T_DOT_DOT_EQ;
-            let (hh, hl) = if nl == 1 then (vh[0], vl[0]) else if inclusive then (vh[1], vl[1]) else tc_useful.pred(vh[1], vl[1]);
-            if tc_useful.lt(hh, hl, vh[0], vl[0]) {
-                self.set_ctor(slot, tc_useful.C_OPAQUE, 0, tc_useful.ONES, 0, 0);
+            if nl == 1 {
+                self.set_ctor(slot, tc_useful.C_RANGE, vh[0], vl[0], vh[0], vl[0]);
+                return;
+            }
+            let inclusive = consteval.tk(t, tree.tok_end.as_slice()[l0]) == terminals.T_DOT_DOT_EQ;
+            let empty = if inclusive then tc_useful.lt(vh[1], vl[1], vh[0], vl[0]) else !tc_useful.lt(vh[0], vl[0], vh[1], vl[1]);
+            if empty {
+                self.set_ctor(slot, tc_useful.C_RANGE, tc_useful.SIGN, 1, tc_useful.SIGN, 0);
             } else {
+                let (hh, hl) = if inclusive then (vh[1], vl[1]) else tc_useful.pred(vh[1], vl[1]);
                 self.set_ctor(slot, tc_useful.C_RANGE, vh[0], vl[0], hh, hl);
             }
             return;

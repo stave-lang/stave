@@ -1,0 +1,107 @@
+//~ CHECK-ONLY
+import std.cell;
+import std.soa;
+import std.sync;
+
+type M<T> = sync.Mutex<T, 0>;
+type S<T> = soa.Soa<T>;
+
+struct D {
+    pub id: u32,
+}
+
+struct Boxed<T: Copy> {
+    pub v: T,
+}
+
+type BoxA<T> = Boxed<T>;
+
+enum E<T: Sync> {
+    Unit,
+    Val(T),
+}
+
+struct P {
+    pub x: u32,
+}
+
+type AliasP = P;
+type U = u32;
+type Id<T> = T;
+type DropBound<T: Copy> = u32;
+type DropPlain<T> = u32;
+type Weird<T> = DropPlain<Boxed<T>>;
+
+trait Ping {
+    fn ping() -> u32;
+}
+
+impl<X: view> Ping for X {
+    fn ping() -> u32 {
+        return 1;
+    }
+}
+
+impl AliasP {
+    fn clash(&self) -> u32 {
+        return self.x;
+    }
+}
+
+impl P {
+    fn clash(&self) -> u32 { //~ ERROR E0105
+        return self.x;
+    }
+}
+
+impl U { //~ ERROR E0420
+    fn dup_p(&self) -> u32 {
+        return *self;
+    }
+}
+
+impl u32 {                   //~ ERROR E0420
+    fn dup_p(&self) -> u32 { //~ ERROR E0105
+        return *self;
+    }
+}
+
+impl Id<P> {
+    fn dup_g(&self) -> u32 {
+        return self.x;
+    }
+}
+
+impl P {
+    fn dup_g(&self) -> u32 { //~ ERROR E0105
+        return self.x;
+    }
+}
+
+fn bad_mutex(m: &M<&u32>) {} //~ ERROR E0414
+
+fn bad_soa(s: &S<u32>) {} //~ ERROR E0910
+
+fn bad_boxed_sig(b: Boxed<D>) {} //~ ERROR E0901
+
+fn bad_boxed_gen<U>(b: Boxed<U>) {} //~ ERROR E0901
+
+fn bad_drop_bound(x: DropBound<D>) {} //~ ERROR E0901
+
+fn bad_drop_view(x: DropPlain<&u32>) {} //~ ERROR E0414
+
+fn bad_weird(x: Weird<D>) {} //~ ERROR E0901
+
+fn ok_boxed_gen<U: Copy>(b: Boxed<U>) -> U {
+    return b.v;
+}
+
+fn main() -> i32 {
+    let _a = M;                        //~ ERROR E0201
+    let _b = E::<cell.Cell<u32>>.Unit; //~ ERROR E0901
+    let _c = AliasP::<u32>;            //~ ERROR E0201
+    let _p1 = BoxA::<D>.ping();        //~ ERROR E0901
+    let _p2 = M::<&u32>.ping();        //~ ERROR E0414
+    let _p3 = S::<u32>.ping();         //~ ERROR E0910
+    return 0;
+}

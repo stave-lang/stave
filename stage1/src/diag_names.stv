@@ -155,7 +155,7 @@ fn duplicate(d: &mut diag.Diags, rows: &resdiag.Rows, md: &modules.Modules, ds: 
     let c = rows.c.as_slice()[r];
     d.begin(105, "");
     d.arg("name", string_text(nm, rows.a.as_slice()[r]).as_slice());
-    let place = if kind == resdiag.SCOPE_MODULE then module_text(md, c) else if kind == resdiag.SCOPE_DECL then decl_scope(ds, md, nm, c) else if kind == resdiag.SCOPE_IMPL then impl_scope(ds, md, nm, c) else item_scope(ds, md, nm, rows.file.as_slice()[r], c, rows.d.as_slice()[r]);
+    let place = if kind == resdiag.SCOPE_MODULE then module_text(md, c) else if kind == resdiag.SCOPE_DECL then decl_scope(ds, md, nm, c) else if kind == resdiag.SCOPE_IMPL then impl_scope(ds, md, nm, c) else if kind == resdiag.SCOPE_PRIM then string_text(nm, c) else item_scope(ds, md, nm, rows.file.as_slice()[r], c, rows.d.as_slice()[r]);
     d.arg("scope", place.as_slice());
     roles(d, rows, r, "first");
 }

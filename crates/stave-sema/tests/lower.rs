@@ -854,3 +854,87 @@ fn known_items_are_stamped_by_identity() {
         }
     }
 }
+
+#[test]
+fn fn_item_trait_method_receivers_and_bodiless_generic_type_args() {
+    let src = r#"
+import std.debug;
+
+trait Twice {
+    fn by_ref(&self, x: u32) -> u32;
+    fn by_mut(&mut self, x: u32) -> u32;
+}
+
+impl Twice for fn(u32) -> u32 {
+    fn by_ref(&self, x: u32) -> u32 {
+        let f = *self;
+        return f(f(x));
+    }
+
+    fn by_mut(&mut self, x: u32) -> u32 {
+        let f = *self;
+        return f(f(x)) + 1;
+    }
+}
+
+fn inc(x: u32) -> u32 {
+    return x + 1;
+}
+
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+struct Math {}
+
+impl Math {
+    fn triple(x: u32) -> u32 {
+        return x * 3;
+    }
+}
+
+type MathAlias = Math;
+
+struct PhantomOnly {
+    pub v: u64,
+}
+
+fn ext_with_phantom<T>(x: f32x8) -> f32x8 needs(avx2) {
+    return x;
+}
+
+fn main() -> i32 {
+    let a = inc.by_ref(5);
+    let b = inc.by_mut(5);
+    let c = id::<u32>.by_ref(9);
+    let d = Math.triple.by_ref(2);
+    let e_fn = MathAlias.triple;
+    let f = MathAlias.triple.by_ref(2);
+    let _fp = ext_with_phantom::<PhantomOnly>;
+    debug.assert(a == 7 && b == 8 && c == 9 && d == 18 && e_fn(1) == 3 && f == 18, "fn item trait methods");
+    return 0;
+}
+"#;
+    let dir = temp_pkg("fn_item_recv_and_phantom_ext", src);
+    let ma = lowered(&dir, "aarch64-linux", Mode::Debug, None);
+    for f in &ma.funcs {
+        for arg in &f.type_args {
+            if let stave_ir::GenericArg::Type(t) = arg {
+                assert!(
+                    t.index() < ma.types.len(),
+                    "fn `{}` holds unremapped type arg {t:?} (types len {})",
+                    f.path,
+                    ma.types.len()
+                );
+            }
+        }
+    }
+    let ext =
+        ma.funcs.iter().find(|f| f.path.ends_with("ext_with_phantom")).expect("ext_with_phantom lowered");
+    assert!(ext.body.is_none(), "unbuilt wide-vector fn on aarch64 is bodiless");
+    assert_eq!(ext.type_args.len(), 1);
+    let mut m = lowered(&dir, "x86_64-linux", Mode::Debug, None);
+    let out = run(&mut m, SyscallAbi::X86_64, &[]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}

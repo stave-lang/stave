@@ -1,7 +1,7 @@
 //~ CHECK-ONLY
 // A literal pattern tests `==`, so its type must have `==`: `&str` and `str` have none
-// (E0206 case `pattern`, as `s == "a"` is E0206). Int, char, bool, and float literals and their
-// ranges stay patterns.
+// (E0206 case `pattern`, as `s == "a"` is E0206). Int, char, bool, and float literals, and int
+// and char ranges, stay patterns; a float range has no `..` (E0206).
 fn stmt_arm(s: &str) -> u32 {
     match s {
         "a" => { return 1; } //~ ERROR E0206
@@ -39,7 +39,7 @@ fn chars(c: char) -> u32 {
 }
 
 fn floats(x: f64) -> u32 {
-    return match x { 1.5 => 1u32, 2.0..3.0 => 2u32, _ => 3u32 };
+    return match x { 1.5 => 1u32, 2.0..3.0 => 2u32, _ => 3u32 }; //~ ERROR E0206
 }
 
 fn bools(b: bool) -> u32 {
