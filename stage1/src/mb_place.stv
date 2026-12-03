@@ -819,10 +819,26 @@ impl mb.Builder {
                     let member = if called then rk == tc_facts.T_METHOD || (rk == tc_facts.T_BUILTIN && self.value_res(x, self.cw(c, C_U))) else rk == tc_facts.T_FIELD || rk == tc_facts.T_COLUMN;
                     if !member {
                         if rk == tc_facts.T_BUILTIN || (rk == tc_facts.T_FN && !called) {
+                            if rk == tc_facts.T_FN && q > pend {
+                                self.value(mb.V_CONST, 0, 0, 0, NONE);
+                                self.set_cw(c, C_VAL, 1);
+                            }
                             self.set_cw(c, C_NAME, row);
                             self.set_cw(c, C_U, NONE);
                             self.set_cw(c, C_P, q);
                             continue;
+                        }
+                        if !called && q <= pend && row == NONE && ks.len() > 0 {
+                            let pend0 = x.tree.tok_end.as_slice()[self.base + ks[0] as usize];
+                            let fr = x.fx.find(pend0 - 1);
+                            if fr != NONE && x.fx.kind.as_slice()[fr as usize] == tc_facts.T_FN {
+                                self.value(mb.V_CONST, 0, 0, 0, NONE);
+                                self.set_cw(c, C_VAL, 1);
+                                self.set_cw(c, C_NAME, fr);
+                                self.set_cw(c, C_U, NONE);
+                                self.set_cw(c, C_P, q);
+                                continue;
+                            }
                         }
                         self.unknown(if called then mir.Q_METHOD else mir.Q_FIELD);
                         return;
@@ -1024,8 +1040,13 @@ impl mb.Builder {
                 let r = x.fx.find(x.tree.tok_end.as_slice()[prim] - 1);
                 if r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_FN { ty = x.fx.val.as_slice()[r as usize]; }
             }
-        } else if p == x.tree.tok_end.as_slice()[prim] {
-            ty = x.nty[prim];
+        } else {
+            let name = self.cw(c, C_NAME);
+            if name != NONE && x.fx.kind.as_slice()[name as usize] == tc_facts.T_FN {
+                ty = x.fx.val.as_slice()[name as usize];
+            } else if p == x.tree.tok_end.as_slice()[prim] {
+                ty = x.nty[prim];
+            }
         }
         return if mb_core.is_ty(ty) then ty else NONE;
     }

@@ -760,28 +760,6 @@ fn match_const(pk: u32, px: u32, py: u32, xk: u32, xx: u32, xy: u32, bk: &mut ve
     return (pk == xk && px == xx && py == xy) || xk == types.GA_ERROR;
 }
 
-// Generic argument words xs with the params replaced by `args` (3 words each), into out.
-pub fn subst_args(tab: &mut types.Table, xs: &[u32], args: &[u32], out: &mut vec.Vec<u32>) {
-    let mut k: usize = 0;
-    while k + 2 < xs.len() {
-        if xs[k] == types.GA_TYPE {
-            out.push(types.GA_TYPE);
-            out.push(tab.subst(xs[k + 1], args));
-            out.push(0);
-        } else if xs[k] == types.GA_PARAM && 3 * (xs[k + 1] as usize) + 2 < args.len() && args[3 * xs[k + 1] as usize] != types.GA_TYPE {
-            let i = 3 * xs[k + 1] as usize;
-            out.push(args[i]);
-            out.push(args[i + 1]);
-            out.push(args[i + 2]);
-        } else {
-            out.push(xs[k]);
-            out.push(xs[k + 1]);
-            out.push(xs[k + 2]);
-        }
-        k = k + 3;
-    }
-}
-
 impl Traits {
     pub fn goals(&self) -> usize {
         return self.keys.len();
@@ -866,7 +844,7 @@ impl Traits {
             for j in 0..bs.len() {
                 let r = bs[j] as usize;
                 bargs.clear();
-                subst_args(tab, sg.b_args.row(r), args.as_slice(), bargs);
+                sigs.subst_args(tab, sg.b_args.row(r), args.as_slice(), bargs);
                 let g = self.goal(a, sg.b_trait.as_slice()[r], bargs.as_slice());
                 if g != NONE { ms.push(g); }
             }
@@ -947,7 +925,7 @@ impl Traits {
             let r = sg.trait_ref.as_slice()[i as usize];
             if r == NONE { continue; }
             sub.clear();
-            if tr != self.lang.copy_tr { subst_args(tab, sg.b_args.row(r as usize), args.as_slice(), &mut sub); }
+            if tr != self.lang.copy_tr { sigs.subst_args(tab, sg.b_args.row(r as usize), args.as_slice(), &mut sub); }
             if !sub.as_slice().eq(targs) { continue; }
             self.clause(ms.as_slice());
         }

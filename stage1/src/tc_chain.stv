@@ -83,6 +83,11 @@ pub const S_OLD: u8 = 12;
 pub const S_BOUND_M: u8 = 13;
 const SELF_VAR: u32 = tc_rows.SELF_VAR;
 
+// Receiver coercion modes of `step_recv_val` on non-value states.
+const RV_ERR: u8 = 0;
+const RV_SILENT: u8 = 1;
+const RV_KEEP_TYPE: u8 = 2;
+
 // The callee of a call through a fn value (on its `Args` row: the fn type in `pos`); no decl or
 // built-in has this id.
 const FN_VALUE: u32 = 0xffff_feff;
@@ -562,6 +567,7 @@ impl tc_rows.Typeck {
             return (S_VAL, ERR);
         }
         let ty = sg.cx.tab.subst(target_ty, out.as_slice());
+        self.lw.push_dsc_al(d, out.as_slice());
         self.silent_adt_ty(sg, ds, ty);
         return (S_TYPE, ty);
     }
@@ -758,7 +764,7 @@ impl tc_rows.Typeck {
                     }
                     type_rel_bi = true;
                 }
-                self.step_recv_val(sg, ds, tree, r, head, !type_rel_bi);
+                self.step_recv_val(sg, ds, tree, r, head, if type_rel_bi then RV_KEEP_TYPE else RV_SILENT);
                 let st = self.chain.as_slice()[r];
                 if ga != NONE {
                     let recv0 = if st == S_VAL then self.acc.as_slice()[r] else UNK;
@@ -913,7 +919,7 @@ impl tc_rows.Typeck {
             }
             if ty == terminals.T_DOT && tk(t, p + 1) == terminals.T_INT_LIT {
                 self.variant_recv(sg, ds, tree, r, head);
-                self.step_recv_val(sg, ds, tree, r, head, false);
+                self.step_recv_val(sg, ds, tree, r, head, RV_ERR);
                 let recv0 = self.chain_value(r);
                 let recv = self.force_e(recv0);
                 let e = if recv == ERR then ERR else self.tuple_field(&sg.cx.tab, set, t, cut, recv, p + 1);
@@ -1077,7 +1083,7 @@ impl tc_rows.Typeck {
             if ty == terminals.T_L_BRACKET {
                 if c == NONE || !is_expr(kind(tree, c as usize)) { return self.chain_lost(r); }
                 self.variant_recv(sg, ds, tree, r, head);
-                self.step_recv_val(sg, ds, tree, r, head, false);
+                self.step_recv_val(sg, ds, tree, r, head, RV_ERR);
                 let b0 = self.chain_value(r);
                 let b = self.force_e(b0);
                 let bv = if b == ERR || consteval.has_error(&sg.cx.tab, b) then ERR else b;
@@ -1092,7 +1098,7 @@ impl tc_rows.Typeck {
             }
             if ty == terminals.T_QUESTION {
                 self.variant_recv(sg, ds, tree, r, head);
-                self.step_recv_val(sg, ds, tree, r, head, false);
+                self.step_recv_val(sg, ds, tree, r, head, RV_ERR);
                 let b0 = self.chain_value(r);
                 let base = self.force_e(b0);
                 let b_err = base == ERR || consteval.has_error(&sg.cx.tab, base);
@@ -2209,12 +2215,15 @@ impl tc_rows.Typeck {
         return st == S_TYPE || st == S_ADT || (st == S_ERR && self.acc.as_slice()[r] == NONE);
     }
 
+    // Receiver type coercion modes for `step_recv_val`.
+    // RV_ERR: emit E0201 `not-value` on non-value states (`.0`, `[`, `?`).
+    // RV_SILENT: coerce non-value states to `(S_VAL, ERR)` silently (`.Ident` member fallback).
+    // RV_KEEP_TYPE: keep `S_TYPE` intact for a type-relative built-in call (`f32x4.splat(...)`).
     // Converts a non-value chain state before a member/postfix step into a value at `head`,
     // matching stage0's `value_of(st, prim, None)`: `S_FN`/`S_ASSOC` become `S_VAL` with a `T_FN`
     // target at `head`; tuple/record variants, `S_TCALL`, and `S_BOUND_M` emit E0201 `not-value`
-    // and become `(S_VAL, ERR)`; non-value type/module states become `(S_VAL, ERR)` when
-    // `coerce_type` holds (`.Ident` member steps, matching `expr.rs`).
-    fn step_recv_val(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, head: usize, coerce_type: bool) {
+    // and become `(S_VAL, ERR)`; non-value type/module states follow `type_mode`.
+    fn step_recv_val(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, head: usize, type_mode: u8) {
         let st = self.chain.as_slice()[r];
         if st == S_VAL { return; }
         if st == S_FN {
@@ -2240,7 +2249,9 @@ impl tc_rows.Typeck {
             self.set_chain(r, S_VAL, ERR);
             return;
         }
-        if coerce_type && (st == S_NOVAL || st == S_TRAIT || st == S_ADT || st == S_TYPE) {
+        if st == S_NOVAL || st == S_TRAIT || st == S_ADT || st == S_TYPE {
+            if type_mode == RV_KEEP_TYPE { return; }
+            if type_mode == RV_ERR { self.report(201, tc_rows.C_NOT_VALUE, head as% u32, NONE, NONE, NONE); }
             self.set_chain(r, S_VAL, ERR);
         }
     }

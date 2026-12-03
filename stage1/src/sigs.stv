@@ -422,9 +422,15 @@ pub struct Sigs {
     pub trait_ref: vec.Vec<u32>,
     // per generic param row: its bounds (rows of `bounds`)
     pub gp_bounds: ragged.Ragged<u32>,
-    // trait refs: the trait decl, its arguments (3 words each)
+    // per trait ref row: trait decl, its arguments (3 words each)
     pub b_trait: vec.Vec<u32>,
     pub b_args: ragged.Ragged<u32>,
+    // per type alias decl: head of deferred ADT/alias site rows (`NONE`: none), linked by `al_next`
+    pub al_head: vec.Vec<u32>,
+    pub al_next: vec.Vec<u32>,
+    pub al_decl: vec.Vec<u32>,
+    pub al_sargs: ragged.Ragged<u32>,
+    pub al_mask: ragged.Ragged<u8>,
     pub rows: Rows,
 }
 
@@ -460,6 +466,18 @@ pub struct Lw {
     // substituted or discarded type arguments met while lowering outside `counting` (for body
     // silent checks)
     pub dsc_tys: vec.Vec<u32>,
+    // alias applications met while lowering outside `counting` (for body silent checks)
+    pub dsc_al_d: vec.Vec<u32>,
+    dsc_al_lo: vec.Vec<u32>,
+    pub dsc_al_args: vec.Vec<u32>,
+    // deferred ADT/alias sites inside an alias target while lowering in `build_round` step 3
+    rec_alias: bool,
+    raw_owner: vec.Vec<u32>,
+    raw_alias: vec.Vec<bool>,
+    raw_dsc: vec.Vec<bool>,
+    raw_decl: vec.Vec<u32>,
+    raw_lo: vec.Vec<u32>,
+    raw_args: vec.Vec<u32>,
     // per alias decl: the row of `um_bits` telling which of its params its target holds (NONE:
     // not yet); marks for that walk
     um_at: vec.Vec<u32>,
@@ -487,7 +505,39 @@ pub struct Lw {
 
 impl Lw {
     pub fn new() -> Lw {
-        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new() };
+        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new() };
+    }
+
+    pub fn push_dsc_al(&mut self, d: u32, args: &[u32]) {
+        self.dsc_al_d.push(d);
+        self.dsc_al_lo.push(self.dsc_al_args.len() as% u32);
+        self.dsc_al_args.extend_from_slice(args);
+    }
+
+    pub fn dsc_al_range(&self, j: usize) -> (u32, usize, usize) {
+        let lo = self.dsc_al_lo.as_slice()[j] as usize;
+        let hi = if j + 1 < self.dsc_al_lo.len() then self.dsc_al_lo.as_slice()[j + 1] as usize else self.dsc_al_args.len();
+        return (self.dsc_al_d.as_slice()[j], lo, hi);
+    }
+
+    pub fn clear_dsc_al(&mut self) {
+        self.dsc_al_d.clear();
+        self.dsc_al_lo.clear();
+        self.dsc_al_args.clear();
+    }
+
+    pub fn clear_dsc(&mut self) {
+        self.dsc_tys.clear();
+        self.clear_dsc_al();
+    }
+
+    fn push_raw_tmp(&mut self, is_alias: bool, dsc: bool, decl: u32) {
+        self.raw_owner.push(self.cur);
+        self.raw_alias.push(is_alias);
+        self.raw_dsc.push(dsc);
+        self.raw_decl.push(decl);
+        self.raw_lo.push(self.raw_args.len() as% u32);
+        self.raw_args.extend_from_slice(self.tmp.as_slice());
     }
 
     // Alias target `target` with `args`: while the signatures are lowered, the types it creates
@@ -1311,12 +1361,16 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
                 if k % 3 == 0 && w == types.GA_TYPE && lw.tmp.as_slice()[k + 1] == ERR { err = true; }
                 cx.tab.push(w);
             }
-            lw.vals.push(if err then ERR else cx.tab.intern(types.TK_ADT, x, 0));
+            let r = if err then ERR else cx.tab.intern(types.TK_ADT, x, 0);
+            if !lw.counting && lw.discard > 0 && r != ERR && r != NONE { lw.dsc_tys.push(r); }
+            if lw.rec_alias && lw.discard > 0 && args_has_params(&cx.tab, lw.tmp.as_slice()) { lw.push_raw_tmp(false, true, x); }
+            lw.vals.push(r);
             return;
         }
         let target = cx.ty.as_slice()[x as usize];
         // an alias whose target waited for a layout waits too
         if cx.wait.as_slice()[x as usize] { cx.hits = cx.hits + 1; }
+        if lw.rec_alias && args_has_params(&cx.tab, lw.tmp.as_slice()) { lw.push_raw_tmp(true, lw.discard > 0, x); }
         let discarded = lw.discard > 0 && cx.tab.holds_param(target);
         if discarded && lw.counting {
             lw.vals.push(ERR);
@@ -1325,6 +1379,7 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
         let mut args = vec.Vec::<u32>.new();
         args.extend_from_slice(lw.tmp.as_slice());
         if !lw.counting {
+            lw.push_dsc_al(x, args.as_slice());
             let mut k: usize = 0;
             while k + 2 < args.len() {
                 if args.as_slice()[k] == types.GA_TYPE {
@@ -1951,6 +2006,175 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
     return decided;
 }
 
+// Generic argument words xs with the params replaced by `args` (3 words each), into out.
+pub fn subst_args(tab: &mut types.Table, xs: &[u32], args: &[u32], out: &mut vec.Vec<u32>) {
+    let mut k: usize = 0;
+    while k + 2 < xs.len() {
+        if xs[k] == types.GA_TYPE {
+            out.push(types.GA_TYPE);
+            out.push(tab.subst(xs[k + 1], args));
+            out.push(0);
+        } else if xs[k] == types.GA_PARAM && 3 * (xs[k + 1] as usize) + 2 < args.len() && args[3 * (xs[k + 1] as usize)] != types.GA_TYPE {
+            let i = 3 * xs[k + 1] as usize;
+            out.push(args[i]);
+            out.push(args[i + 1]);
+            out.push(args[i + 2]);
+        } else {
+            out.push(xs[k]);
+            out.push(xs[k + 1]);
+            out.push(xs[k + 2]);
+        }
+        k = k + 3;
+    }
+}
+
+fn arg_has_param(tab: &types.Table, k: u32, x: u32) -> bool {
+    return (k == types.GA_TYPE && x != ERR && tab.holds_param(x)) || k == types.GA_PARAM;
+}
+
+fn args_has_params(tab: &types.Table, xs: &[u32]) -> bool {
+    let mut k: usize = 0;
+    while k + 2 < xs.len() {
+        if arg_has_param(tab, xs[k], xs[k + 1]) { return true; }
+        k = k + 3;
+    }
+    return false;
+}
+
+fn push_alias_site(sg: &mut Sigs, owner: u32, decl: u32, args: &[u32], mask: &[u8]) {
+    let mut any_m = false;
+    for i in 0..mask.len() {
+        if mask[i] != 0 {
+            any_m = true;
+            break;
+        }
+    }
+    if !any_m { return; }
+    let mut k = sg.al_head.as_slice()[owner as usize];
+    while k != NONE {
+        let ku = k as usize;
+        if sg.al_decl.as_slice()[ku] == decl && sg.al_sargs.row(ku).eq(args) && sg.al_mask.row(ku).eq(mask) { return; }
+        k = sg.al_next.as_slice()[ku];
+    }
+    let at = sg.al_decl.len() as% u32;
+    sg.al_decl.push(decl);
+    sg.al_sargs.push_row(args);
+    sg.al_mask.push_row(mask);
+    sg.al_next.push(sg.al_head.as_slice()[owner as usize]);
+    sg.al_head.as_mut_slice()[owner as usize] = at;
+}
+
+fn collect_target_adts(sg: &mut Sigs, owner: u32, sub_target: u32, call_args: &[u32]) {
+    if sub_target == ERR || !sg.cx.tab.holds_param(sub_target) { return; }
+    let root = sg.cx.tab.subst(sub_target, call_args);
+    if root == ERR || !sg.cx.tab.holds_param(root) { return; }
+    let mut seen = umap.Map.new();
+    let mut st = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    let mut aargs = vec.Vec::<u32>.new();
+    let mut mask = vec.Vec::<u8>.new();
+    st.push(root);
+    while st.len() > 0 {
+        let u = st.as_slice()[st.len() - 1];
+        st.truncate(st.len() - 1);
+        if u == ERR || !sg.cx.tab.holds_param(u) || seen.get(u as u64) != NONE { continue; }
+        let _ = seen.insert(u as u64, 0);
+        if sg.cx.tab.tag_of(u) == types.TK_ADT {
+            let def = sg.cx.tab.a_of(u);
+            aargs.clear();
+            aargs.extend_from_slice(sg.cx.tab.x(u));
+            mask.clear();
+            let mut i: usize = 0;
+            while 3 * i + 2 < aargs.len() {
+                mask.push(if arg_has_param(&sg.cx.tab, aargs.as_slice()[3 * i], aargs.as_slice()[3 * i + 1]) then 1u8 else 0u8);
+                i = i + 1;
+            }
+            push_alias_site(sg, owner, def, aargs.as_slice(), mask.as_slice());
+        }
+        sg.cx.tab.kids(u, &mut kids);
+        st.extend_from_slice(kids.as_slice());
+    }
+}
+
+fn flatten_aliases(sg: &mut Sigs, lw: &Lw, order: &[u32], n: usize) {
+    let nr = lw.raw_owner.len();
+    if nr == 0 { return; }
+    let mut rhead = col.filled(n, NONE);
+    let mut rnext = col.filled(nr, NONE);
+    for r in 0..nr {
+        let j = nr - 1 - r;
+        let o = lw.raw_owner.as_slice()[j] as usize;
+        rnext.as_mut_slice()[j] = rhead.as_slice()[o];
+        rhead.as_mut_slice()[o] = j as% u32;
+    }
+    let mut rargs = vec.Vec::<u32>.new();
+    let mut mask = vec.Vec::<u8>.new();
+    let mut sub_ids = vec.Vec::<u32>.new();
+    let mut s_raw = vec.Vec::<u32>.new();
+    let mut s_sub = vec.Vec::<u32>.new();
+    let mut s_mask = vec.Vec::<u8>.new();
+    for ok in 0..order.len() {
+        let d = order[ok];
+        let mut r = rhead.as_slice()[d as usize];
+        while r != NONE {
+            let ru = r as usize;
+            r = rnext.as_slice()[ru];
+            let sub = lw.raw_decl.as_slice()[ru];
+            let rlo = lw.raw_lo.as_slice()[ru] as usize;
+            let rhi = if ru + 1 < nr then lw.raw_lo.as_slice()[ru + 1] as usize else lw.raw_args.len();
+            rargs.clear();
+            rargs.extend_from_slice(&lw.raw_args.as_slice()[rlo..rhi]);
+            if !lw.raw_alias.as_slice()[ru] {
+                mask.clear();
+                let mut i: usize = 0;
+                while 3 * i + 2 < rargs.len() {
+                    mask.push(if arg_has_param(&sg.cx.tab, rargs.as_slice()[3 * i], rargs.as_slice()[3 * i + 1]) then 1u8 else 0u8);
+                    i = i + 1;
+                }
+                push_alias_site(sg, d, sub, rargs.as_slice(), mask.as_slice());
+                continue;
+            }
+            let glo = sg.cx.gens.lo.as_slice()[sub as usize] as usize;
+            let ghi = sg.cx.gens.lo.as_slice()[sub as usize + 1] as usize;
+            mask.clear();
+            for i in 0..ghi - glo {
+                let has_b = sg.gp_bounds.row(glo + i).len() > 0;
+                let hp = 3 * i + 2 < rargs.len() && arg_has_param(&sg.cx.tab, rargs.as_slice()[3 * i], rargs.as_slice()[3 * i + 1]);
+                mask.push(if has_b && hp then 1u8 else 0u8);
+            }
+            push_alias_site(sg, d, sub, rargs.as_slice(), mask.as_slice());
+            sub_ids.clear();
+            let mut sk = sg.al_head.as_slice()[sub as usize];
+            while sk != NONE {
+                sub_ids.push(sk);
+                sk = sg.al_next.as_slice()[sk as usize];
+            }
+            for si in 0..sub_ids.len() {
+                let s = sub_ids.as_slice()[sub_ids.len() - 1 - si] as usize;
+                let sd = sg.al_decl.as_slice()[s];
+                s_raw.clear();
+                s_raw.extend_from_slice(sg.al_sargs.row(s));
+                s_sub.clear();
+                subst_args(&mut sg.cx.tab, s_raw.as_slice(), rargs.as_slice(), &mut s_sub);
+                s_mask.clear();
+                s_mask.extend_from_slice(sg.al_mask.row(s));
+                mask.clear();
+                let mut i: usize = 0;
+                while 3 * i + 2 < s_sub.len() {
+                    let m0 = i < s_mask.len() && s_mask.as_slice()[i] != 0;
+                    mask.push(if m0 && arg_has_param(&sg.cx.tab, s_sub.as_slice()[3 * i], s_sub.as_slice()[3 * i + 1]) then 1u8 else 0u8);
+                    i = i + 1;
+                }
+                push_alias_site(sg, d, sd, s_sub.as_slice(), mask.as_slice());
+            }
+            if lw.raw_dsc.as_slice()[ru] {
+                let st = sg.cx.ty.as_slice()[sub as usize];
+                collect_target_adts(sg, d, st, rargs.as_slice());
+            }
+        }
+    }
+}
+
 // Whether type ty names a generic param (type or const) or `Self`.
 pub fn has_params(tab: &types.Table, ty: u32) -> bool {
     return tab.holds_param(ty);
@@ -2049,6 +2273,11 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         gp_bounds: ragged.Ragged::<u32>.new(),
         b_trait: vec.Vec::<u32>.new(),
         b_args: ragged.Ragged::<u32>.new(),
+        al_head: col.filled(n, NONE),
+        al_next: vec.Vec::<u32>.new(),
+        al_decl: vec.Vec::<u32>.new(),
+        al_sargs: ragged.Ragged::<u32>.new(),
+        al_mask: ragged.Ragged::<u8>.new(),
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new() },
     };
     let mut lw = Lw.new();
@@ -2116,6 +2345,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         if in_r3 && decl_row(tree, ds, d) != NONE { pend.push(d as% u32); }
     }
     let mut done = col.filled(n, false);
+    let mut al_order = vec.Vec::<u32>.new();
     let mut round = vec.Vec::<u32>.new();
     let mut seen = col.filled(n, 0u32);
     let mut typed = col.filled(n, false);
@@ -2143,11 +2373,14 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
                 ctor_sig_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, d);
             } else {
                 stamp = stamp + 1;
+                lw.rec_alias = dk == decls.DK_TYPE_ALIAS;
                 ok = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, false);
+                lw.rec_alias = false;
             }
             if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
             if ok {
                 done.as_mut_slice()[d as usize] = true;
+                if ds.kind.as_slice()[d as usize] == decls.DK_TYPE_ALIAS { al_order.push(d); }
                 moved = true;
             }
         }
@@ -2220,6 +2453,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
             sg.gp_bounds.push_row(bs.as_slice());
         }
     }
+    flatten_aliases(&mut sg, &lw, al_order.as_slice(), n);
     // 6. fn signatures, field types, variant payloads
     let empty = vec.Vec::<u32>.new();
     let empty64 = vec.Vec::<u64>.new();

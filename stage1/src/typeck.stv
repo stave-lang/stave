@@ -141,7 +141,8 @@ impl tc_rows.Typeck {
         self.it = it;
         self.base = base;
         self.module = ds.module.as_slice()[d as usize];
-        self.lw.dsc_tys.clear();
+        self.self_row = NONE;
+        self.lw.clear_dsc();
         self.lg_parent.clear();
         self.lg_fixed.clear();
         self.lg_float.clear();
@@ -274,9 +275,11 @@ impl tc_rows.Typeck {
         self.fx.keep_binds(d, self.binds.as_slice(), self.cargs.as_slice());
     }
 
-    // Marks the body `stage0_only` when any type reached by its nodes, bindings, or step facts
-    // holds an ADT application that stage0's bound, `view`, or `Soa` row checks reject.
+    // Marks the body `stage0_only` when any type or type alias reached by its nodes,
+    // bindings, or step facts holds an application that stage0's bound, `view`, or `Soa` checks
+    // reject.
     pub fn silent_adt_ty(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, root: u32) {
+        let h0 = self.walk_silent_aliases(sg, ds);
         let mut seen = umap.Map.new();
         let mut st = vec.Vec::<u32>.new();
         if root != NONE && root != UNK && root != ERR && !is_lit(root) { st.push(root); }
@@ -284,13 +287,14 @@ impl tc_rows.Typeck {
             st.extend_from_slice(self.lw.dsc_tys.as_slice());
             self.lw.dsc_tys.clear();
         }
-        if st.len() == 0 { return; }
-        if self.walk_silent_adts(sg, ds, &mut seen, &mut st) { self.stage0_only(); }
+        let h1 = if st.len() > 0 then self.walk_silent_adts(sg, ds, &mut seen, &mut st) else false;
+        if h0 || h1 { self.stage0_only(); }
     }
 
     fn silent_adt_types(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, lo: usize, g: usize) {
         let dk = ds.kind.as_slice()[self.cur_d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD { return; }
+        let h0 = self.walk_silent_aliases(sg, ds);
         let mut seen = umap.Map.new();
         let mut st = vec.Vec::<u32>.new();
         if self.lw.dsc_tys.len() > 0 {
@@ -309,14 +313,81 @@ impl tc_rows.Typeck {
             let ft = self.fx.ty.as_slice()[r];
             if ft != NONE && ft != UNK && ft != ERR && !is_lit(ft) { st.push(ft); }
         }
-        if self.walk_silent_adts(sg, ds, &mut seen, &mut st) { self.stage0_only(); }
+        let h1 = self.walk_silent_adts(sg, ds, &mut seen, &mut st);
+        if h0 || h1 { self.stage0_only(); }
+    }
+
+    fn silent_decl_args(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, d: u32, args: &[u32], mask: &[u8]) -> bool {
+        let glo = sg.cx.gens.lo.as_slice()[d as usize] as usize;
+        let ghi = sg.cx.gens.lo.as_slice()[d as usize + 1] as usize;
+        let n = ghi - glo;
+        let mut hit = false;
+        let soa_mod = self.soa_mod;
+        if soa_mod != NONE && ds.module.as_slice()[d as usize] == soa_mod && n > 0 && args.len() >= 2 && args[0] == types.GA_TYPE && (mask.len() == 0 || mask[0] != 0) {
+            let a0 = args[1];
+            let ok = a0 == ERR || sg.cx.tab.tag_of(a0) == types.TK_PARAM || (sg.cx.tab.tag_of(a0) == types.TK_ADT && ds.kind.as_slice()[sg.cx.tab.a_of(a0) as usize] == decls.DK_STRUCT);
+            if !ok { hit = true; }
+        }
+        let env = self.tq.env_of(sg, self.sc);
+        for i in 0..n {
+            if mask.len() > 0 && (i >= mask.len() || mask[i] == 0) { continue; }
+            if 3 * i + 1 >= args.len() || args[3 * i] != types.GA_TYPE { continue; }
+            let v = args[3 * i + 1];
+            if v == NONE || v == UNK || v == ERR || consteval.has_error(&sg.cx.tab, v) { continue; }
+            let gp = glo + i;
+            if !sg.cx.gens.is_view.as_slice()[gp] && sigs.is_view_in(&sg.cx, ds, v, self.sc) { hit = true; }
+            let nbs = sg.gp_bounds.row(gp).len();
+            for q in 0..nbs {
+                let bx = sg.gp_bounds.row(gp)[q] as usize;
+                let h = self.tq.bound_holds(sg, env, v, bx, args, NONE);
+                if h != tc_traits.A_YES { hit = true; }
+            }
+        }
+        return hit;
+    }
+
+    fn walk_silent_aliases(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls) -> bool {
+        let count = self.lw.dsc_al_d.len();
+        if count == 0 { return false; }
+        let mut hit = false;
+        let mut call_args = vec.Vec::<u32>.new();
+        let mut site_ids = vec.Vec::<u32>.new();
+        let mut raw_s = vec.Vec::<u32>.new();
+        let mut sub_args = vec.Vec::<u32>.new();
+        let mut smask = vec.Vec::<u8>.new();
+        let empty_mask = vec.Vec::<u8>.new();
+        for j in 0..count {
+            let (al, lo, hi) = self.lw.dsc_al_range(j);
+            call_args.clear();
+            call_args.extend_from_slice(&self.lw.dsc_al_args.as_slice()[lo..hi]);
+            if self.silent_decl_args(sg, ds, al, call_args.as_slice(), empty_mask.as_slice()) { hit = true; }
+            site_ids.clear();
+            let mut sk = sg.al_head.as_slice()[al as usize];
+            while sk != NONE {
+                site_ids.push(sk);
+                sk = sg.al_next.as_slice()[sk as usize];
+            }
+            for si in 0..site_ids.len() {
+                let s = site_ids.as_slice()[site_ids.len() - 1 - si] as usize;
+                let sub = sg.al_decl.as_slice()[s];
+                raw_s.clear();
+                raw_s.extend_from_slice(sg.al_sargs.row(s));
+                sub_args.clear();
+                sigs.subst_args(&mut sg.cx.tab, raw_s.as_slice(), call_args.as_slice(), &mut sub_args);
+                smask.clear();
+                smask.extend_from_slice(sg.al_mask.row(s));
+                if self.silent_decl_args(sg, ds, sub, sub_args.as_slice(), smask.as_slice()) { hit = true; }
+            }
+        }
+        self.lw.clear_dsc_al();
+        return hit;
     }
 
     fn walk_silent_adts(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, seen: &mut umap.Map, st: &mut vec.Vec<u32>) -> bool {
         let mut hit = false;
         let mut kids = vec.Vec::<u32>.new();
         let mut adt_args = vec.Vec::<u32>.new();
-        let soa_mod = self.soa_mod;
+        let empty_mask = vec.Vec::<u8>.new();
         while st.len() > 0 {
             let x = st.as_slice()[st.len() - 1];
             st.truncate(st.len() - 1);
@@ -325,30 +396,9 @@ impl tc_rows.Typeck {
             let _ = seen.insert(x as u64, 0);
             if sg.cx.tab.tag_of(x) == types.TK_ADT {
                 let d = sg.cx.tab.a_of(x);
-                let glo = sg.cx.gens.lo.as_slice()[d as usize] as usize;
-                let ghi = sg.cx.gens.lo.as_slice()[d as usize + 1] as usize;
-                let n = ghi - glo;
                 adt_args.clear();
                 adt_args.extend_from_slice(sg.cx.tab.x(x));
-                if soa_mod != NONE && ds.module.as_slice()[d as usize] == soa_mod && n > 0 && adt_args.len() >= 2 && adt_args.as_slice()[0] == types.GA_TYPE {
-                    let a0 = adt_args.as_slice()[1];
-                    let ok = a0 == ERR || sg.cx.tab.tag_of(a0) == types.TK_PARAM || (sg.cx.tab.tag_of(a0) == types.TK_ADT && ds.kind.as_slice()[sg.cx.tab.a_of(a0) as usize] == decls.DK_STRUCT);
-                    if !ok { hit = true; }
-                }
-                for i in 0..n {
-                    if 3 * i + 1 >= adt_args.len() || adt_args.as_slice()[3 * i] != types.GA_TYPE { continue; }
-                    let v = adt_args.as_slice()[3 * i + 1];
-                    if v == NONE || v == UNK || v == ERR || consteval.has_error(&sg.cx.tab, v) { continue; }
-                    let gp = glo + i;
-                    if !sg.cx.gens.is_view.as_slice()[gp] && sigs.is_view_in(&sg.cx, ds, v, self.sc) { hit = true; }
-                    let env = self.tq.env_of(sg, self.sc);
-                    let nbs = sg.gp_bounds.row(gp).len();
-                    for q in 0..nbs {
-                        let bx = sg.gp_bounds.row(gp)[q] as usize;
-                        let h = self.tq.bound_holds(sg, env, v, bx, adt_args.as_slice(), NONE);
-                        if h != tc_traits.A_YES { hit = true; }
-                    }
-                }
+                if self.silent_decl_args(sg, ds, d, adt_args.as_slice(), empty_mask.as_slice()) { hit = true; }
             }
             sg.cx.tab.kids(x, &mut kids);
             st.extend_from_slice(kids.as_slice());

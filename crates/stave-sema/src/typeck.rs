@@ -3264,30 +3264,11 @@ impl sigs::LowerHost for Ck<'_> {
         self.check_bounds(span, d, &gens, args, None);
     }
 
-    fn alias_site(&mut self, span: Span, target: TypeId, args: &[GArg]) {
-        let mut sites = Vec::new();
-        sigs::visit_alias_adts(&mut self.tys, target, args, |_, def, sub_args, mask, _| {
-            sites.push((def, sub_args, mask));
-        });
+    fn alias_site(&mut self, span: Span, alias: DeclId, _target: TypeId, args: &[GArg]) {
         let genv = self.generics;
-        for (def, sub_args, mask) in sites {
-            let gens = self.sigs.generics(def);
-            let ds = crate::expr::check_generic_bounds(
-                &self.w,
-                &mut self.tys,
-                genv,
-                genv,
-                span,
-                def,
-                gens,
-                &sub_args,
-                None,
-                Some(&mask),
-                false,
-            );
-            for d in ds {
-                Ck::report(self, Some(d));
-            }
+        let (ds, _) = check_alias_site(&self.w, &mut self.tys, genv, genv, span, alias, args, false, false);
+        for d in ds {
+            Ck::report(self, Some(d));
         }
     }
 }
@@ -3339,6 +3320,105 @@ fn check_alias_inherent_dups(prog: &Program, sigs_table: &Sigs) -> Vec<Diagnosti
     out
 }
 
+/// Checks one instantiation of `type` alias `alias` with `args` at `at`: its own generic
+/// parameter bounds and non-`view` rules first (substituting `ERROR` for failing parameters before
+/// inspecting expanded sites to avoid duplicate diagnostics), then ADTs inside its expanded target
+/// (`defer_root` returns the root ADT site instead of checking it immediately), and finally its
+/// deferred ADT/alias sites.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn check_alias_site<I: crate::types::Interner + ?Sized>(
+    w: &crate::traits::World<'_>,
+    tys: &mut I,
+    view_env: &[GenericParam],
+    bound_env: &[GenericParam],
+    at: Span,
+    alias: DeclId,
+    args: &[GArg],
+    skip_param_bounds: bool,
+    defer_root: bool,
+) -> (Vec<Diagnostic>, Option<(DeclId, Vec<GArg>, Vec<bool>)>) {
+    let sigs::DeclSig::Alias(al) = w.sigs.get(alias) else {
+        return (Vec::new(), None);
+    };
+    let mut out = Vec::new();
+    let mut eff_args = args.to_vec();
+    let mut any_failed = false;
+    if !al.generics.is_empty() {
+        let mut single = vec![false; al.generics.len()];
+        for i in 0..al.generics.len() {
+            single[i] = true;
+            let before = out.len();
+            out.extend(crate::expr::check_generic_bounds(
+                w,
+                tys,
+                view_env,
+                bound_env,
+                at,
+                alias,
+                &al.generics,
+                args,
+                None,
+                Some(&single),
+                skip_param_bounds,
+            ));
+            single[i] = false;
+            if out.len() > before {
+                any_failed = true;
+                if let Some(a) = eff_args.get_mut(i) {
+                    *a = match *a {
+                        GArg::Type(_) => GArg::Type(ids::ERROR),
+                        GArg::Const(_) => GArg::Const(crate::types::ConstArg::Error),
+                    };
+                }
+            }
+        }
+    }
+    let site_args = if any_failed { &eff_args[..] } else { args };
+    let mut sites = Vec::new();
+    let mut root_site = None;
+    sigs::visit_alias_adts(tys, al.target, site_args, |_, def, sub_args, mask, is_root| {
+        if defer_root && is_root {
+            root_site = Some((def, sub_args, mask));
+        } else {
+            sites.push((def, sub_args, mask));
+        }
+    });
+    for (def, sub_args, mask) in sites {
+        let gens = w.sigs.generics(def);
+        out.extend(crate::expr::check_generic_bounds(
+            w,
+            tys,
+            view_env,
+            bound_env,
+            at,
+            def,
+            gens,
+            &sub_args,
+            None,
+            Some(&mask),
+            skip_param_bounds,
+        ));
+    }
+    for s in &al.deferred {
+        let sub_args: Vec<GArg> = s.args.iter().map(|&ga| sigs::subst_ga(tys, ga, site_args, None)).collect();
+        let gens = w.sigs.generics(s.decl);
+        out.extend(crate::expr::check_generic_bounds(
+            w,
+            tys,
+            view_env,
+            bound_env,
+            at,
+            s.decl,
+            gens,
+            &sub_args,
+            None,
+            Some(&s.mask),
+            skip_param_bounds,
+        ));
+    }
+    (out, root_site)
+}
+
 fn check_sig_type_uses(
     prog: &Program,
     sigs_table: &Sigs,
@@ -3349,11 +3429,9 @@ fn check_sig_type_uses(
     let mut out = Vec::new();
     for u in uses {
         match u {
-            sigs::SigTypeUse::Adt { span, def, args, owner } => {
+            sigs::SigTypeUse::Adt { span, def, args, owner, in_alias_target } => {
                 let gens = sigs_table.generics(*def);
                 let bound_env = owner.get().map_or(&[][..], |o| sigs_table.generics(o));
-                let skip_param_bounds =
-                    owner.get().and_then(|o| prog.decl(o)).is_some_and(|x| x.kind == DeclKind::TypeAlias);
                 out.extend(crate::expr::check_generic_bounds(
                     &w,
                     tys,
@@ -3365,33 +3443,23 @@ fn check_sig_type_uses(
                     args,
                     None,
                     None,
-                    skip_param_bounds,
+                    *in_alias_target,
                 ));
             }
-            sigs::SigTypeUse::Alias { span, target, args, owner } => {
+            sigs::SigTypeUse::Alias { span, alias, args, owner, in_alias_target } => {
                 let bound_env = owner.get().map_or(&[][..], |o| sigs_table.generics(o));
-                let skip_param_bounds =
-                    owner.get().and_then(|o| prog.decl(o)).is_some_and(|x| x.kind == DeclKind::TypeAlias);
-                let mut sites = Vec::new();
-                sigs::visit_alias_adts(tys, *target, args, |_, def, sub_args, mask, _| {
-                    sites.push((def, sub_args, mask));
-                });
-                for (def, sub_args, mask) in sites {
-                    let gens = sigs_table.generics(def);
-                    out.extend(crate::expr::check_generic_bounds(
-                        &w,
-                        tys,
-                        bound_env,
-                        bound_env,
-                        *span,
-                        def,
-                        gens,
-                        &sub_args,
-                        None,
-                        Some(&mask),
-                        skip_param_bounds,
-                    ));
-                }
+                let (ds, _) = check_alias_site(
+                    &w,
+                    tys,
+                    bound_env,
+                    bound_env,
+                    *span,
+                    *alias,
+                    args,
+                    *in_alias_target,
+                    false,
+                );
+                out.extend(ds);
             }
         }
     }

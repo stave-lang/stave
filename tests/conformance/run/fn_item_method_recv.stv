@@ -42,6 +42,8 @@ impl Math {
     }
 }
 
+type Alias = Math;
+
 fn main() -> i32 {
     let a = inc.by_ref(5);
     let b = inc.by_mut(5);
@@ -49,6 +51,9 @@ fn main() -> i32 {
     let d = (inc).by_ref(5);
     let e = id::<u32>.by_ref(9);
     let f = Math.triple.by_ref(2);
-    io.print(f"{a} {b} {c} {d} {e} {f}\n");
+    let g_fn = Alias.triple;
+    let h = Alias.triple.by_ref(2);
+    let g = g_fn(1);
+    io.print(f"{a} {b} {c} {d} {e} {f} {g} {h}\n");
     return 0;
 }

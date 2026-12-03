@@ -1,20 +1,57 @@
 // Tests of `typeck`, `sigs`, and `tc_builtins` parity for non-plain identity casts, malformed
 // and mismatched-suffix slice alignments and const generic args, Adt error propagation,
 // `mask.to_vec` size exclusion, and `bf16`/float-suffixed int literal checks.
+import consteval;
+import decls;
 import diag;
 import diag_sigs;
 import diag_tc;
 import dump;
+import generated.node_kinds;
+import generated.terminals;
 import intern;
 import kinds;
 import sigs;
 import tc_builtins;
+import tc_facts;
+import tc_rows;
 import test_kit;
 import typeck;
 import ir.types;
 import std.debug;
 import std.mem;
 import std.vec;
+
+fn check_tc_full(src: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck, diag.Diags) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    k.file(s, "core", "pub enum Option<T: view> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Flat {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Display {\n    fn fmt(&self);\n}\n");
+    k.file(s, "soa", "import core;\npub struct Soa<T: core.Flat> {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\n");
+    k.file(s, "sync", "pub struct Mutex<T, const N: usize> { v: T }\n");
+    k.file(s, "vec", "pub struct Vec<T: view> {\n    ptr: *mut T,\n    len: usize,\n    cap: usize,\n}\nimpl<T: view> Vec<T> {\n    pub fn new() -> Vec<T> { loop {} }\n}\n");
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    diag_sigs.eval_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    debug.assert(!d.bad.get(), "valid diagnostic rows");
+    return (o, sg, tc, d);
+}
+
+fn fn_named(o: &test_kit.Out, name: &str) -> u32 {
+    let want = mem.str_bytes(name);
+    for d in 0..o.ds.decls() {
+        if o.ds.kind.as_slice()[d] == decls.DK_FN && o.nm.tab.text(o.ds.name.as_slice()[d] as usize).eq(want) { return d as% u32; }
+    }
+    return tc_rows.NONE;
+}
 
 fn check_diags(src: &str) -> (diag.Diags, vec.Vec<u8>) {
     let mut k = test_kit.kit();
@@ -144,4 +181,68 @@ test fn alias_turbofish_pattern_ranges_and_const_subpatterns() {
 
     let (d_pat, _) = check_diags("const K: u8 = 3;\nfn f(x: u8, y: f64, b: bool) -> u32 {\n    let r1 = match x {\n        1u64 => 1u32,\n        0..='a' => 2u32,\n        K(z) => 4u32,\n        0..=255 => 5u32,\n    };\n    let r_empty = match x {\n        5..5 => 1u32,\n        0..=255 => 2u32,\n    };\n    let r2 = match y {\n        1.0..=2.0 => 1u32,\n        _ => 0u32,\n    };\n    let r3 = match b {\n        false..=true => 1u32,\n        _ => 0u32,\n    };\n    return r1 + r_empty + r2 + r3;\n}\nfn main() {}\n");
     debug.assert(d_pat.len() == 6, "suffix, end kind, empty range, const subpattern, and float/bool range");
+}
+
+test fn self_row_reset_step_recv_not_val_blanket_and_alias_bounds() {
+    // 1. `self_row` resets at each body: a package sorting before `main` checks `&self` first,
+    // yet standalone `fn bad_self` still sees `self_row == NONE` (`self` stays UNK and silent).
+    let mut k_self = test_kit.kit();
+    let a_pkg = k_self.package("aaa", true, false, false);
+    let m_pkg = k_self.package("main", false, true, false);
+    let s_pkg = k_self.package("std", true, false, false);
+    k_self.dep(m_pkg, "aaa", a_pkg);
+    k_self.dep(m_pkg, "std", s_pkg);
+    k_self.file(a_pkg, "aaa", "pub struct Prior { pub x: u32 }\nimpl Prior {\n    pub fn m(&self) -> u32 {\n        return self.x;\n    }\n}\n");
+    k_self.file(s_pkg, "core", "pub enum Option<T: view> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Display {\n    fn fmt(&self);\n}\n");
+    k_self.file(s_pkg, "string", "pub struct String {}\n");
+    k_self.file(m_pkg, "main", "import aaa;\nstruct S { pub x: u32 }\nimpl S {\n    fn m(&self) -> u32 {\n        return self.x;\n    }\n}\nfn bad_self() {\n    let _a = self;\n    let _b = f\"{self}\";\n}\nfn main() {}\n");
+    let o_self = k_self.run();
+    let mut d_self = diag.Diags.new();
+    let mut sg_self = sigs.build(&o_self.fl, &o_self.md, &o_self.ds, &o_self.nm, &o_self.set, &o_self.toks, &o_self.cut, &o_self.tree, &o_self.res);
+    diag_sigs.sigs_diags(&mut d_self, &sg_self, &o_self.ds, &o_self.nm, &o_self.lx, &o_self.set, &o_self.toks, &o_self.cut);
+    let (_, ord_self) = dump.sigs_order(&sg_self, &o_self.ds);
+    let _ = kinds.build(&mut sg_self, &o_self.ds, &o_self.fl, &o_self.md, &o_self.nm, ord_self.as_slice());
+    let tc_self = typeck.build(&mut sg_self, &o_self.ds, &o_self.fl, &o_self.md, &o_self.nm, &o_self.set, &o_self.toks, &o_self.cut, &o_self.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d_self, &tc_self, &sg_self, &o_self.ds, &o_self.md, &o_self.nm, &o_self.lx, &o_self.set, &o_self.toks, &o_self.tree);
+    debug.assert(!d_self.bad.get(), "valid self_row diagnostic rows");
+    debug.assert(d_self.len() == 0, "stale self_row must not emit Display failure on bad_self");
+    let bad_d = fn_named(&o_self, "bad_self");
+    debug.assert(bad_d != tc_rows.NONE, "bad_self decl found");
+    let bad_it = o_self.ds.item.as_slice()[bad_d as usize];
+    let bad_base = o_self.tree.item_node.as_slice()[bad_it as usize] as usize;
+    let bad_g = bad_base + o_self.ds.node.as_slice()[bad_d as usize] as usize;
+    let bad_lo = bad_g - o_self.tree.size.as_slice()[bad_g] as usize;
+    let mut saw_unk_self = false;
+    for r in bad_lo..bad_g + 1 {
+        if o_self.tree.kind.as_slice()[r] == node_kinds.KIND_PRIMARY && consteval.tk(&o_self.toks, o_self.tree.tok.as_slice()[r]) == terminals.T_KW_SELF {
+            debug.assert(tc_self.nty.as_slice()[r] == tc_rows.UNK, "stale self_row must not type `self` outside methods");
+            saw_unk_self = true;
+        }
+    }
+    debug.assert(saw_unk_self, "saw self primary in bad_self");
+
+    // 2. `step_recv_val` emits E0201 `not-value` on `.0`, `[0]`, and `?` over ADT/type values.
+    let (d_nv, _) = check_diags("struct MyS { a: u32 }\nfn f() {\n    let _t = MyS.0;\n    let _i = MyS[0];\n    let _q = MyS?;\n}\nfn main() {}\n");
+    debug.assert(d_nv.len() == 3, "MyS.0, MyS[0], and MyS? emit 3x E0201 not-value");
+    for i in 0..d_nv.len() {
+        debug.assert(d_nv.code.as_slice()[i] == 201, "E0201 expected on non-value postfix receivers");
+    }
+
+    // 3. Blanket impls on aliases (`BoxA`, `M`, `S`), own alias bounds & discarded nested aliases,
+    // and valid generic bounds with type args (`bound_holds` when `ba.len() > 0`).
+    let src = "import std.soa;\nimport std.sync;\nimport std.vec;\nstruct Owns { v: vec.Vec<u8> }\nstruct FlatRow { v: u32 }\nimpl Copy for FlatRow {}\nstruct Boxed<T: Copy> { v: T }\nimpl<T: Copy> Boxed<T> { fn make() -> u32 { return 1; } }\ntype BoxA<T> = Boxed<T>;\ntype M<T> = sync.Mutex<T, 0>;\ntype S<T> = soa.Soa<T>;\ntrait Ping { fn ping() -> u32; }\nimpl<X: view> Ping for X { fn ping() -> u32 { return 1; } }\ntype DropBound<T: Copy> = u32;\ntype DropPlain<T> = u32;\ntype WrapOpt<T: Copy> = Option<T>;\ntype Weird<T> = DropPlain<Boxed<T>>;\ntype WeirdA<T> = DropPlain<BoxA<T>>;\ntype P2<T> = (T, T);\ntype P4<T> = P2<P2<T>>;\ntype P8<T> = P4<P4<T>>;\ntype P12<T> = P8<P4<T>>;\ntrait Tr<A> {}\nstruct Ok {}\nimpl Tr<u32> for Ok {}\nstruct BoxTr<T: Tr<u32>> { v: T }\ntype WrapTr<T: Tr<u32>> = T;\nfn b_box_ping() { let _ = BoxA::<Owns>.ping(); }\nfn b_mut_ping() { let _ = M::<&u32>.ping(); }\nfn b_soa_ping() { let _ = S::<u32>.ping(); }\nfn b_box_make() { let _ = BoxA::<Owns>.make(); }\nfn b_drop_bound() { let _x: DropBound<Owns> = 0u32; }\nfn b_drop_view() { let _x: DropPlain<&u32> = 0u32; }\nfn b_wrap_opt() { let _x: WrapOpt<Owns> = Option.None; }\nfn b_weird() { let _x: Weird<Owns> = 0u32; }\nfn b_weird_a() { let _x: WeirdA<Owns> = 0u32; }\nfn b_vec_bound() { let _x = vec.Vec::<DropBound<Owns>>.new(); }\nfn ok_ping() { let _a = BoxA::<u32>.ping(); let _b = M::<u32>.ping(); let _c = S::<FlatRow>.ping(); }\nfn ok_deep() { let _x: DropPlain<P12<u32>> = 0u32; let _y: WrapTr<Ok> = Ok.{}; let _z = BoxTr::<Ok>.{ v: Ok.{} }; }\nfn ok_wrap<U: Copy>(x: WrapOpt<U>) { let _y: WrapOpt<U> = x; }\nfn main() {}\n";
+    let (o, _, tc, _) = check_tc_full(src);
+    let bad_fns = ["b_box_ping", "b_mut_ping", "b_soa_ping", "b_box_make", "b_drop_bound", "b_drop_view", "b_wrap_opt", "b_weird", "b_weird_a", "b_vec_bound"];
+    for i in 0..bad_fns.len() {
+        let d = fn_named(&o, bad_fns[i]);
+        debug.assert(d != tc_rows.NONE, "bad fn exists");
+        debug.assert(tc.fx.body.as_slice()[d as usize] & tc_facts.B_ERROR_UNK != 0, "bad blanket/alias bound sets B_ERROR_UNK");
+    }
+    let ok_fns = ["ok_ping", "ok_deep", "ok_wrap"];
+    for i in 0..ok_fns.len() {
+        let d = fn_named(&o, ok_fns[i]);
+        debug.assert(d != tc_rows.NONE, "ok fn exists");
+        let fl = tc.fx.body.as_slice()[d as usize];
+        debug.assert(fl & (tc_facts.B_ERROR | tc_facts.B_UNKNOWN | tc_facts.B_ERROR_UNK) == 0, "valid blanket, deep discarded, and arg-bearing trait bounds pass cleanly");
+    }
 }

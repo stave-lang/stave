@@ -1651,8 +1651,8 @@ fn alias_expansion_bounds_and_missing_turbofish() {
     assert_eq!(
         codes,
         vec![
-            "E0414", "E0414", "E0910", "E1407", "E0901", "E0901", "E0901", "E0414", "E0901", "E0414",
-            "E0201", "E0201", "E0201", "E0901", "E0901", "E0901", "E0901",
+            "E0414", "E0414", "E0910", "E1407", "E0901", "E0901", "E0901", "E0414", "E0414", "E0901",
+            "E0414", "E0201", "E0201", "E0201", "E0901", "E0901", "E0901", "E0901",
         ],
         "{:?}",
         describe(&p, &tc)
@@ -1789,6 +1789,118 @@ fn pattern_literal_suffixes_ranges_and_const_subpatterns() {
         codes,
         vec![
             "E0201", "E0201", "E0201", "E0201", "E0301", "E0301", "E0301", "E0203", "E0203", "E0206", "E0206"
+        ],
+        "{:?}",
+        describe(&p, &tc)
+    );
+}
+
+#[test]
+fn alias_blanket_own_bounds_view_env_and_discarded_nesting() {
+    let ok_src = "\
+        import std.soa;\n\
+        import std.sync;\n\
+        struct FlatRow { pub x: u32 }\n\
+        struct Boxed<T: Copy> { pub v: T }\n\
+        impl<T: Copy> Boxed<T> { fn make() -> u32 { return 1; } }\n\
+        type BoxA<T> = Boxed<T>;\n\
+        type M<T> = sync.Mutex<T, 0>;\n\
+        type S<T> = soa.Soa<T>;\n\
+        trait Ping { fn ping() -> u32; }\n\
+        impl<X: view> Ping for X { fn ping() -> u32 { return 1; } }\n\
+        type DropBound<T: Copy> = u32;\n\
+        type DropPlain<T> = u32;\n\
+        type WrapOpt<T: Copy> = Option<T>;\n\
+        type P2<T> = (T, T);\n\
+        type P4<T> = P2<P2<T>>;\n\
+        type P8<T> = P4<P4<T>>;\n\
+        type P12<T> = P8<P4<T>>;\n\
+        fn sig_deep_ok(x: DropPlain<P12<u32>>) {}\n\
+        fn sig_nonview_param<U>(x: &M<U>) {}\n\
+        fn sig_wrap_ok<U: Copy>(x: WrapOpt<U>) {}\n\
+        fn main() -> i32 {\n\
+            let _a = BoxA::<u32>.ping();\n\
+            let _b = BoxA::<u32>.make();\n\
+            let _c = M::<u32>.ping();\n\
+            let _d = S::<FlatRow>.ping();\n\
+            let _e: DropPlain<P12<u32>> = 0u32;\n\
+            return 0;\n\
+        }\n";
+    let (pok, tcok) = mem(ok_src);
+    assert!(describe(&pok, &tcok).is_empty(), "{:?}", describe(&pok, &tcok));
+
+    let bad_src = "\
+        import std.soa;\n\
+        import std.sync;\n\
+        import std.vec;\n\
+        struct Owns { pub v: vec.Vec<u8> }\n\
+        struct Boxed<T: Copy> { pub v: T }\n\
+        impl<T: Copy> Boxed<T> { fn make() -> u32 { return 1; } }\n\
+        type BoxA<T> = Boxed<T>;\n\
+        type M<T> = sync.Mutex<T, 0>;\n\
+        type S<T> = soa.Soa<T>;\n\
+        trait Ping { fn ping() -> u32; }\n\
+        impl<X: view> Ping for X { fn ping() -> u32 { return 1; } }\n\
+        trait Tr<T> {}\n\
+        type DropBound<T: Copy> = u32;\n\
+        type DropPlain<T> = u32;\n\
+        type WrapOpt<T: Copy> = Option<T>;\n\
+        type Weird<T> = DropPlain<Boxed<T>>;\n\
+        type WeirdA<T> = DropPlain<BoxA<T>>;\n\
+        type BadAliasBound<T: Tr<Boxed<T>>> = u32;\n\
+        fn sig_view_env<U: view>(x: &M<U>) {}\n\
+        fn sig_bound(x: DropBound<Owns>) {}\n\
+        fn sig_view(x: DropPlain<&u32>) {}\n\
+        fn sig_wrap(x: WrapOpt<Owns>) {}\n\
+        fn sig_weird(x: Weird<Owns>) {}\n\
+        fn sig_weird_a(x: WeirdA<Owns>) {}\n\
+        fn sig_vec_bound(x: vec.Vec<DropBound<Owns>>) {}\n\
+        fn bad_calls() {\n\
+            let _p1 = BoxA::<Owns>.ping();\n\
+            let _p2 = M::<&u32>.ping();\n\
+            let _p3 = S::<u32>.ping();\n\
+            let _p4 = S::<Owns>.ping();\n\
+            let _mk = BoxA::<Owns>.make();\n\
+            let _lit = BoxA::<Owns>.{ v: Owns.{ v: vec.Vec::<u8>.new() } };\n\
+            let _b1: DropBound<Owns> = 0u32;\n\
+            let _b2: DropPlain<&u32> = 0u32;\n\
+            let _b3: WrapOpt<Owns> = Option.None;\n\
+            let _b4: Weird<Owns> = 0u32;\n\
+            let _b5: WeirdA<Owns> = 0u32;\n\
+            let _b6 = vec.Vec::<DropBound<Owns>>.new();\n\
+        }\n\
+        fn main() -> i32 { return 0; }\n";
+    let (p, tc) = mem(bad_src);
+    let codes: Vec<&str> = tc
+        .all_diagnostics(&p)
+        .into_iter()
+        .filter(|d| d.severity() == stave_diag::Severity::Error)
+        .map(|d| d.code())
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            "E0901", // BadAliasBound
+            "E0414", // sig_view_env (SigTypeUse::Alias view_env)
+            "E0901", // sig_bound
+            "E0414", // sig_view
+            "E0901", // sig_wrap
+            "E0901", // sig_weird
+            "E0901", // sig_weird_a
+            "E0901", // sig_vec_bound
+            "E0901", // BoxA::<Owns>.ping()
+            "E0414", // M::<&u32>.ping()
+            "E0910", // S::<u32>.ping()
+            "E1407", // S::<Owns>.ping()
+            "E0901", // BoxA::<Owns>.make() (single E0901 from root ADT)
+            "E0208", // impl<T: Copy> Boxed<T>.make() rejected for Owns
+            "E0901", // BoxA::<Owns>.{ ... } (single E0901 from struct_lit)
+            "E0901", // _b1 DropBound<Owns>
+            "E0414", // _b2 DropPlain<&u32>
+            "E0901", // _b3 WrapOpt<Owns>
+            "E0901", // _b4 Weird<Owns>
+            "E0901", // _b5 WeirdA<Owns>
+            "E0901", // _b6 Vec<DropBound<Owns>>
         ],
         "{:?}",
         describe(&p, &tc)

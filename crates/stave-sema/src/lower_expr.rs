@@ -1009,6 +1009,26 @@ impl<'a> FnCx<'a> {
 
     // ---------- paths ----------
 
+    fn fn_item_target(&mut self, tok: u32, node: u32) -> E {
+        let end = self.icx.end_tok(node);
+        let tgt = self.target(end).or_else(|| self.target(tok)).cloned();
+        match tgt {
+            Some(Target::Fn { decl, args }) => {
+                let args: Vec<GArg> = args.iter().map(|a| self.sub_garg(*a)).collect();
+                let ty = match self.nty(node) {
+                    t if !t.is_none() => t,
+                    _ => self
+                        .tb
+                        .and_then(|b| b.fn_item_ty(end).or_else(|| b.fn_item_ty(tok)))
+                        .map_or(TypeId::NONE, |t| self.sub(t)),
+                };
+                let f = self.req(Req::Inst(InstKey { decl, args }));
+                E::V(Operand::Func(f), ty)
+            }
+            _ => self.fail_at(Some(tok), "fn value without a target"),
+        }
+    }
+
     /// The value of a path that ends at `tok` (the chain's node `node`).
     fn path_val(&mut self, res: Res, tok: u32, node: u32) -> E {
         let icx = self.icx;
@@ -1032,23 +1052,7 @@ impl<'a> FnCx<'a> {
                 Some(crate::decls::DeclKind::Const) => self.const_use(d, tok),
                 Some(crate::decls::DeclKind::Static) => self.static_place(d, tok),
                 Some(crate::decls::DeclKind::Fn | crate::decls::DeclKind::Method) => {
-                    let end = icx.end_tok(node);
-                    let tgt = self.target(end).or_else(|| self.target(tok)).cloned();
-                    match tgt {
-                        Some(Target::Fn { decl, args }) => {
-                            let args: Vec<GArg> = args.iter().map(|a| self.sub_garg(*a)).collect();
-                            let ty = match self.nty(node) {
-                                t if !t.is_none() => t,
-                                _ => self
-                                    .tb
-                                    .and_then(|b| b.fn_item_ty(end).or_else(|| b.fn_item_ty(tok)))
-                                    .map_or(TypeId::NONE, |t| self.sub(t)),
-                            };
-                            let f = self.req(Req::Inst(InstKey { decl, args }));
-                            E::V(Operand::Func(f), ty)
-                        }
-                        _ => self.fail_at(Some(tok), "fn value without a target"),
-                    }
+                    self.fn_item_target(tok, node)
                 }
                 Some(crate::decls::DeclKind::Variant) => {
                     // the enum type the type checker gave the value: the chain's node has the
@@ -1290,7 +1294,15 @@ impl<'a> FnCx<'a> {
         match cur {
             Cur::Val(e) => e,
             Cur::Path(res, tok) => self.path_val(res, tok, if only { prim } else { n }),
-            Cur::TypeRel => self.fail(n, "type-relative path is not a value"),
+            Cur::TypeRel => {
+                let node = if only { prim } else { n };
+                let end = icx.end_tok(node);
+                if matches!(self.target(end), Some(Target::Fn { .. })) {
+                    self.fn_item_target(end, node)
+                } else {
+                    self.fail(n, "type-relative path is not a value")
+                }
+            }
         }
     }
 
@@ -1298,7 +1310,14 @@ impl<'a> FnCx<'a> {
         match cur {
             Cur::Val(e) => e,
             Cur::Path(res, tok) => self.path_val(res, tok, prim),
-            Cur::TypeRel => self.fail(prim, "type-relative path is not a value"),
+            Cur::TypeRel => {
+                let end = self.icx.end_tok(prim);
+                if matches!(self.target(end), Some(Target::Fn { .. })) {
+                    self.fn_item_target(end, prim)
+                } else {
+                    self.fail(prim, "type-relative path is not a value")
+                }
+            }
         }
     }
 

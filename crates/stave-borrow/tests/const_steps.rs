@@ -23,6 +23,9 @@ const KW: W = W.{ inner: P.{ a: 2 }, ps: [P.{ a: 3 }, P.{ a: 4 }] };
 const KO: Option<u32> = Option.Some(5);
 
 fn inc(x: u32) -> u32 { return x + 1; }
+struct Math {}
+impl Math { fn triple(x: u32) -> u32 { return x * 3; } }
+type MathAlias = Math;
 trait Twice { fn twice(&self, x: u32) -> u32; }
 impl Twice for fn(u32) -> u32 { fn twice(&self, x: u32) -> u32 { let f = *self; return f(f(x)); } }
 
@@ -33,6 +36,8 @@ fn query() -> u32 { return size_of::<u64>().pk(); }
 fn try_step() -> Option<u32> { let x = KO?; return Option.Some(x); }
 fn fn_value() -> u32 { return (inc)(1); }
 fn fn_item_method() -> u32 { return inc.twice(1); }
+fn alias_assoc_value() -> fn(u32) -> u32 { let f = MathAlias.triple; return f; }
+fn alias_assoc_method() -> u32 { return MathAlias.triple.twice(2); }
 
 fn main() -> i32 { return 0; }
 ";
@@ -95,7 +100,10 @@ fn a_constant_a_step_takes_has_its_own_type_and_key() {
         ("try_step", "adt", "int u 32"),
         ("fn_value", "fntype", "int u 32"),
         ("fn_item_method", "fntype", "int u 32"),
+        ("alias_assoc_method", "fntype", "int u 32"),
     ];
+    let v_mir = &mir[&root_fn(&p, "alias_assoc_value")];
+    assert!(v_mir.contains(" ok"), "alias_assoc_value should lower cleanly:\n{v_mir}");
     for (name, recv, made) in cases {
         let text = &mir[&root_fn(&p, name)];
         let ts = temps(text);

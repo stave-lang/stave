@@ -47,6 +47,16 @@ pub(crate) enum St {
         args: Option<Vec<GArg>>,
     },
     TypeVal(TypeId),
+    /// A parameterized `type` alias instantiation whose root is an ADT, carrying that root ADT's
+    /// deferred bound/`: view`/`Soa` check until the next step reveals whether a specific `impl`
+    /// already covers it or a blanket/missing/trait lookup requires checking the root ADT here.
+    AliasRoot {
+        ty: TypeId,
+        span: Span,
+        def: DeclId,
+        sub_args: Vec<GArg>,
+        mask: Vec<bool>,
+    },
     Variant {
         decl: DeclId,
         adt: DeclId,
@@ -1807,7 +1817,7 @@ impl<'a> Ck<'a> {
                         let adt = decl.parent;
                         let args = match prev {
                             Some(St::Adt { def, args }) if *def == adt => args.clone(),
-                            Some(St::TypeVal(t)) => match self.tys.kind(*t) {
+                            Some(St::TypeVal(t) | St::AliasRoot { ty: t, .. }) => match self.tys.kind(*t) {
                                 TypeKind::Adt { def, args } if *def == adt => Some(args.to_vec()),
                                 _ => None,
                             },
@@ -1822,7 +1832,9 @@ impl<'a> Ck<'a> {
                                 let t = self.tys.mk_adt(*def, args.clone());
                                 self.impl_args_for(impl_decl, t)
                             }
-                            Some(St::TypeVal(t)) => self.impl_args_for(impl_decl, *t),
+                            Some(St::TypeVal(t) | St::AliasRoot { ty: t, .. }) => {
+                                self.impl_args_for(impl_decl, *t)
+                            }
                             _ => None,
                         };
                         let ga = targs.and_then(|g| {
@@ -1888,38 +1900,27 @@ impl<'a> Ck<'a> {
                                             self.report(d);
                                             return St::Err;
                                         }
-                                        let mut sites = Vec::new();
-                                        crate::sigs::visit_alias_adts(
-                                            &mut self.tys,
-                                            target,
-                                            &args,
-                                            |_, def, sub_args, mask, is_root| {
-                                                if !is_root {
-                                                    sites.push((def, sub_args, mask));
-                                                }
-                                            },
-                                        );
                                         let genv = self.generics;
-                                        for (def, sub_args, mask) in sites {
-                                            let gens = self.sigs.generics(def);
-                                            let ds = check_generic_bounds(
-                                                &self.w,
-                                                &mut self.tys,
-                                                genv,
-                                                genv,
-                                                icx.tok_span(tok),
-                                                def,
-                                                gens,
-                                                &sub_args,
-                                                None,
-                                                Some(&mask),
-                                                false,
-                                            );
-                                            for d in ds {
-                                                self.report(Some(d));
-                                            }
+                                        let (ds, root_site) = crate::typeck::check_alias_site(
+                                            &self.w,
+                                            &mut self.tys,
+                                            genv,
+                                            genv,
+                                            icx.tok_span(tok),
+                                            d,
+                                            &args,
+                                            false,
+                                            true,
+                                        );
+                                        for diag in ds {
+                                            self.report(Some(diag));
                                         }
-                                        St::TypeVal(self.tys.subst(target, &args, None))
+                                        let ty = self.tys.subst(target, &args, None);
+                                        if let Some((def, sub_args, mask)) = root_site {
+                                            St::AliasRoot { ty, span: icx.tok_span(tok), def, sub_args, mask }
+                                        } else {
+                                            St::TypeVal(ty)
+                                        }
                                     }
                                     None => St::Err,
                                 }
@@ -1989,7 +1990,9 @@ impl<'a> Ck<'a> {
                 }
             }
             St::Fn { decl, targs } => self.fn_item_value(n, decl, targs, hint),
-            St::NoVal | St::Adt { .. } | St::TypeVal(_) | St::Trait { .. } => self.not_value(n),
+            St::NoVal | St::Adt { .. } | St::TypeVal(_) | St::AliasRoot { .. } | St::Trait { .. } => {
+                self.not_value(n)
+            }
             St::Assoc { method, impl_args, targs } => {
                 let Some(sig) = self.sigs.fn_sig(method) else { return Ty::ERR };
                 let mut args: Vec<GArg> = impl_args.unwrap_or_default();
@@ -2136,7 +2139,10 @@ impl<'a> Ck<'a> {
                 }
                 // a member of a value (a step after a type the resolver left unresolved: already
                 // diagnosed, or a method of a dropped impl)
-                if matches!(st, St::Adt { .. } | St::TypeVal(_) | St::NoVal | St::Trait { .. }) {
+                if matches!(
+                    st,
+                    St::Adt { .. } | St::TypeVal(_) | St::AliasRoot { .. } | St::NoVal | St::Trait { .. }
+                ) {
                     st = St::Err;
                 }
                 let recv = self.value_of(st, prim, None);
@@ -2264,11 +2270,12 @@ impl<'a> Ck<'a> {
 
     pub(crate) fn type_rel(&mut self, st: St, seg: u32, targs: Option<u32>) -> St {
         let icx = self.icx;
-        let base = match st {
-            St::TypeVal(t) => t,
-            St::Adt { def, args: Some(a) } => self.tys.mk_adt(def, a),
+        let (base, root_site) = match st {
+            St::TypeVal(t) => (t, None),
+            St::AliasRoot { ty, span, def, sub_args, mask } => (ty, Some((span, def, sub_args, mask))),
+            St::Adt { def, args: Some(a) } => (self.tys.mk_adt(def, a), None),
             St::Adt { def, args: None } if self.sigs.generics(def).is_empty() => {
-                self.tys.mk_adt(def, Vec::new())
+                (self.tys.mk_adt(def, Vec::new()), None)
             }
             St::Err => return St::Err,
             _ => return St::Err,
@@ -2298,7 +2305,53 @@ impl<'a> Ck<'a> {
         let genv = self.genv();
         // trait `Self` in a trait body: methods of the trait itself
         let from = self.package();
-        match self.w.lookup_method(&mut self.tys, base, name, genv, from) {
+        let res = self.w.lookup_method(&mut self.tys, base, name, genv, from);
+        if let Some((rspan, def, sub_args, mask)) = root_site {
+            let covered_by_impl = matches!(
+                &res,
+                Lookup::Found { m: MethodRef::Impl { impl_decl, .. }, level: 0, .. }
+                if self.sigs.impl_def(*impl_decl).is_some_and(|imp| {
+                    if imp.head != Some(crate::TypeHead::Adt(def)) {
+                        return false;
+                    }
+                    if def != self.sigs.lang.soa
+                        || self.prog.decl(*impl_decl).map(|d| d.module)
+                            == self.prog.decl(def).map(|d| d.module)
+                    {
+                        return true;
+                    }
+                    matches!(
+                        sub_args.first().copied(),
+                        Some(GArg::Type(t))
+                            if matches!(
+                                self.tys.kind(t),
+                                TypeKind::Adt { def: sd, .. }
+                                    if self.sigs.adt(*sd).is_some_and(|ad| !ad.is_enum)
+                            ) || matches!(self.tys.kind(t), TypeKind::Param(_))
+                    )
+                })
+            );
+            if !covered_by_impl {
+                let gens = self.sigs.generics(def);
+                let ds = check_generic_bounds(
+                    &self.w,
+                    &mut self.tys,
+                    genv,
+                    genv,
+                    rspan,
+                    def,
+                    gens,
+                    &sub_args,
+                    None,
+                    Some(&mask),
+                    false,
+                );
+                for diag in ds {
+                    self.report(Some(diag));
+                }
+            }
+        }
+        match res {
             Lookup::Found { m: MethodRef::Impl { method, impl_args, .. }, level: 0, .. } => {
                 let ga = targs.and_then(|g| {
                     let sig = self.sigs.fn_sig(method);
@@ -4030,7 +4083,7 @@ impl<'a> Ck<'a> {
         let (adt, vidx, preset): (DeclId, Option<u32>, Option<Vec<GArg>>) = match st {
             St::Adt { def, args } => (def, None, args),
             St::Variant { adt, index, args, .. } => (adt, Some(index), args),
-            St::TypeVal(t) => match self.tys.kind(t).clone() {
+            St::TypeVal(t) | St::AliasRoot { ty: t, .. } => match self.tys.kind(t).clone() {
                 TypeKind::Adt { def, args } => (def, None, Some(args.to_vec())),
                 _ => {
                     self.not_value(n);

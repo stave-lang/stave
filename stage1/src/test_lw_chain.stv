@@ -1818,3 +1818,56 @@ test fn unary_builtin_op_multi_step_and_guard() {
     lo.state = lw.S_OK;
     let _ = m4;
 }
+
+test fn alias_assoc_fn_value_and_method_recv() {
+    let src = "struct Math {}\nimpl Math { fn triple(x: u32) -> u32 { return x * 3; } }\ntype Alias = Math;\ntrait Twice { fn by_ref(&self, x: u32) -> u32; }\nimpl Twice for fn(u32) -> u32 {\n    fn by_ref(&self, x: u32) -> u32 {\n        let f = *self;\n        return f(f(x));\n    }\n}\nfn alias_val() -> fn(u32) -> u32 {\n    let f = Alias.triple;\n    return f;\n}\nfn alias_recv() -> u32 {\n    return Alias.triple.by_ref(2);\n}\nfn math_recv() -> u32 {\n    return Math.triple.by_ref(2);\n}\nfn main() {}\n";
+    let (mut c, mut lo) = build_std_cx(src);
+    // 1. MIR builder accepts type-alias and concrete associated fn values/receivers (`S_OK`).
+    let mr_fns = ["alias_val", "alias_recv", "math_recv"];
+    for i in 0..mr_fns.len() {
+        let d = find_fn(&c, mr_fns[i]);
+        debug.assert(d != NONE, "mir fn exists");
+        let b = c.mr.of_decl.as_slice()[d as usize];
+        debug.assert(b != NONE && c.mr.state.as_slice()[b as usize] == mir.S_OK, "assoc fn value and method receiver lower cleanly in mir");
+    }
+
+    // 2. LIR lowers `Alias.triple` (`CUR_TYPE_REL` end) and `Alias.triple.by_ref(2)` cleanly.
+    let u32t = lo.t_u32();
+    let empty = vec.Vec::<u32>.new();
+    start_fn(&c, &mut lo, "alias_recv");
+    seed_locals(&c, &mut lo);
+    let posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    debug.assert(posts.len() >= 1, "postfix node in alias_recv");
+    let x = mk_in(&c);
+    let mut m = model.Module.new();
+    lo.fresh_fs(empty.as_slice(), u32t);
+    lo.b_new(empty.as_slice());
+    lo.enter_chain(&x, posts.as_slice()[posts.len() - 1], u32t);
+    lo.run(&x, &mut m);
+    debug.assert(lo.going() && lo.values() == 1, "Alias.triple.by_ref(2) lowers without error");
+    let rv = lo.operand_of(&x, 0);
+    lo.ret(rv);
+    lo.pop_values(lo.values());
+    let out = finish_ir(&mut lo, m, empty.as_slice(), u32t);
+    debug.assert(test_kit.has(out.as_slice(), "  store () ") && test_kit.has(out.as_slice(), " = call "), "Alias.triple.by_ref(2) spills fn item and calls by_ref");
+
+    start_fn(&c, &mut lo, "alias_val");
+    seed_locals(&c, &mut lo);
+    let posts_v = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+    debug.assert(posts_v.len() >= 1, "postfix node in alias_val");
+    let f_node = posts_v.as_slice()[posts_v.len() - 1];
+    let xv = mk_in(&c);
+    let ft = lo.nty(&xv, f_node);
+    debug.assert(ft != NONE && lo.tab.tag_of(ft) == types.TK_FN, "Alias.triple has fn type");
+    let mut mv = model.Module.new();
+    lo.fresh_fs(empty.as_slice(), ft);
+    lo.b_new(empty.as_slice());
+    lo.enter_chain(&xv, f_node, ft);
+    lo.run(&xv, &mut mv);
+    debug.assert(lo.going() && lo.values() == 1, "Alias.triple lowers without error");
+    let rv_v = lo.operand_of(&xv, 0);
+    lo.ret(rv_v);
+    lo.pop_values(lo.values());
+    let out_v = finish_ir(&mut lo, mv, empty.as_slice(), ft);
+    debug.assert(test_kit.has(out_v.as_slice(), "ret @"), "Alias.triple lowers to fn item reference");
+}

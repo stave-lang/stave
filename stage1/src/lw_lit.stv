@@ -450,30 +450,7 @@ impl lw.Lower {
             let end = x.tree.tok_end.as_slice()[n as usize] - 1;
             let mut r = x.fx.find(end);
             if r == NONE { r = x.fx.find(tok); }
-            if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_FN {
-                self.internal(tok, "fn value without a target");
-                self.never_value();
-                return;
-            }
-            let fd = x.fx.decl.as_slice()[r as usize];
-            if !self.row_args(x, r, fd, false) {
-                self.never_value();
-                return;
-            }
-            let cargs = mem.replace(&mut self.cargs, vec.Vec::<u32>.new());
-            let mut ty = self.nty(x, n);
-            if ty == NONE && self.going() {
-                let ft = x.fx.val.as_slice()[r as usize];
-                if self.is_type(ft) { ty = self.sub(x, ft); }
-            }
-            if !self.going() {
-                self.cargs = cargs;
-                self.never_value();
-                return;
-            }
-            let f = self.req_inst(x, fd, cargs.as_slice());
-            self.cargs = cargs;
-            self.value(lw.opnd(model.O_FUNC, f), ty);
+            self.fn_item_fact(x, r, tok, n);
         } else if dk == decls.DK_VARIANT {
             let end = x.tree.tok_end.as_slice()[n as usize] - 1;
             let r = x.fx.find(end);
@@ -500,6 +477,34 @@ impl lw.Lower {
             self.internal(tok, "not a value");
             self.never_value();
         }
+    }
+
+    // Lowers a resolved `T_FN` target row `r` as a fn-item value of `ty_node`'s type.
+    pub fn fn_item_fact(&mut self, x: &lw.In, r: u32, tok: u32, ty_node: u32) {
+        if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_FN {
+            self.internal(tok, "fn value without a target");
+            self.never_value();
+            return;
+        }
+        let fd = x.fx.decl.as_slice()[r as usize];
+        if !self.row_args(x, r, fd, false) {
+            self.never_value();
+            return;
+        }
+        let cargs = mem.replace(&mut self.cargs, vec.Vec::<u32>.new());
+        let mut ty = self.nty(x, ty_node);
+        if ty == NONE && self.going() {
+            let ft = x.fx.val.as_slice()[r as usize];
+            if self.is_type(ft) { ty = self.sub(x, ft); }
+        }
+        if !self.going() {
+            self.cargs = cargs;
+            self.never_value();
+            return;
+        }
+        let f = self.req_inst(x, fd, cargs.as_slice());
+        self.cargs = cargs;
+        self.value(lw.opnd(model.O_FUNC, f), ty);
     }
 
     // Pushes the place of static d, used at token tok.

@@ -893,6 +893,8 @@ impl Math {
     }
 }
 
+type MathAlias = Math;
+
 struct PhantomOnly {
     pub v: u64,
 }
@@ -906,8 +908,10 @@ fn main() -> i32 {
     let b = inc.by_mut(5);
     let c = id::<u32>.by_ref(9);
     let d = Math.triple.by_ref(2);
+    let e_fn = MathAlias.triple;
+    let f = MathAlias.triple.by_ref(2);
     let _fp = ext_with_phantom::<PhantomOnly>;
-    debug.assert(a == 7 && b == 8 && c == 9 && d == 18, "fn item trait methods");
+    debug.assert(a == 7 && b == 8 && c == 9 && d == 18 && e_fn(1) == 3 && f == 18, "fn item trait methods");
     return 0;
 }
 "#;
