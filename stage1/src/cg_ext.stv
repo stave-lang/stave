@@ -363,9 +363,27 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
     cg_flow.scan_body_flow(g, ix, tc, st, flow, &c_map, r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), n, d, it, base, lo, top, pos.as_mut_slice(), &mut ft_s, &mut fr_s, &mut fc_s);
 
     let mut cl_vecs = vec.Vec::<vec.Vec<u32>>.new();
+    let scope_spawn_d = kn.find("runtime.thread.scope_spawn");
     for j in 0..r_node.len() {
-        acc.cl_nodes.push(r_node.as_slice()[j]);
+        let cn = r_node.as_slice()[j];
+        acc.cl_nodes.push(cn);
         cl_vecs.push(vec.Vec::<u32>.new());
+        let ca = r_lo.as_slice()[j];
+        if scope_spawn_d != NONE && ix.tk(ca) == terminals.T_KW_SPAWN {
+            let up_j = r_up.as_slice()[j];
+            let po = if up_j == NONE then n else r_node.as_slice()[up_j as usize];
+            if !cg_flow.is_dead_at(d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), po, ca) {
+                let elo = g.lo.as_slice()[po as usize] as usize;
+                let ehi = g.lo.as_slice()[po as usize + 1] as usize;
+                for ei in elo..ehi {
+                    let to = g.to.as_slice()[ei];
+                    if (to as usize) < g.nodes() && g.kind.as_slice()[to as usize] == callgraph.NK_FN && g.decl.as_slice()[to as usize] == scope_spawn_d {
+                        acc.raw.push_at(po, to, EK_CALL, NONE, 0u8, true, ca);
+                        acc.calls.push((po, ca, to));
+                    }
+                }
+            }
+        }
     }
 
     let empty_ga = vec.Vec::<u32>.new();
@@ -478,7 +496,12 @@ fn sort_raw_by_tok(raw: &RawEdges) -> RawEdges {
         }
         return cp;
     }
-    let perm = sort.sort_perm(raw.tok.as_slice());
+    let mut keys = vec.Vec::<u64>.with_capacity(n);
+    for i in 0..n {
+        let rank = if raw.kind.as_slice()[i] == EK_INDIRECT then 1u32 else 0u32;
+        keys.push(search.pair(rank, raw.tok.as_slice()[i]));
+    }
+    let perm = sort.sort_perm(keys.as_slice());
     let mut out = RawEdges.new();
     for k in 0..n {
         let i = perm.as_slice()[k] as usize;
@@ -531,7 +554,7 @@ pub fn finish_edges(g: &callgraph.Graph, raw: &RawEdges, ix_tk: &[u8], ce: &mut 
             } else if uk == callgraph.NK_GLUE || vk == callgraph.NK_GLUE {
                 ce.e_kind.as_mut_slice()[ei] = EK_DROP;
                 seen_live.as_mut_slice()[ei] = true;
-            } else if vk == callgraph.NK_CLOSURE && vt < ix_tk.len() && ix_tk[vt] == terminals.T_KW_SPAWN {
+            } else if (ei < g.e_spawn.len() && g.e_spawn.as_slice()[ei]) || (vk == callgraph.NK_CLOSURE && vt < ix_tk.len() && ix_tk[vt] == terminals.T_KW_SPAWN) {
                 ce.e_kind.as_mut_slice()[ei] = EK_SPAWN;
                 seen_live.as_mut_slice()[ei] = true;
             }

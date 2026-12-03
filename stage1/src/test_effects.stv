@@ -18,6 +18,7 @@ import kinds;
 import lw;
 import lw_known;
 import mb;
+import recursion;
 import sigs;
 import stmts;
 import tc_rows;
@@ -36,7 +37,7 @@ const RT_ALLOC: &str = "import runtime.atomic;\nimport runtime.os;\npub fn alloc
 const RT_ATOMIC: &str = "import runtime.os;\npub fn lock() {}\nrec fn try_helper(n: usize) -> bool { if n > 10 { let _ = os.read(); } if n == 0 { return true; } return try_lock(); }\npub rec fn try_lock() -> bool { return try_helper(0); }\n";
 const RT_OS: &str = "pub fn read() -> i32 { return 0; }\npub fn write() -> i32 { return 0; }\n";
 const RT_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
-const RT_THREAD: &str = "pub fn start() {}\npub fn join() {}\n";
+const RT_THREAD: &str = "pub unsafe(\"ok\") fn entry(t: usize) {}\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\npub fn start() {}\npub fn join() {}\n";
 
 struct FxRun {
     o: test_kit.Out,
@@ -47,6 +48,10 @@ struct FxRun {
 }
 
 fn run_fx(main_src: &str) -> FxRun {
+    return run_fx_target(main_src, true);
+}
+
+fn run_fx_target(main_src: &str, x86: bool) -> FxRun {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let r = k.package("runtime", true, false, false);
@@ -68,13 +73,14 @@ fn run_fx(main_src: &str) -> FxRun {
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
-    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
-    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let tname = if x86 then "x86_64-linux" else "aarch64-linux";
+    let base = sigs.baseline(mem.str_bytes(tname));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let cg = callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
-    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let cg = callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, x86, &o.set);
     let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
 
     let mut d = diag.Diags.new();
@@ -89,9 +95,10 @@ fn run_fx(main_src: &str) -> FxRun {
         let ps = text.string_of(ptxt.as_slice());
         debug.assert(false, f"test harness setup error: {ps}".as_str());
     }
+    recursion.check(&mut d, &cg, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut lo_opt: Option<lw.Lower> = Option.None;
     let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
-    let (status, emsg) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, true, 0, base);
+    let (status, emsg) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, x86, 0, base);
 
     let ft = diag_out.file_table(&o.fl, "");
     let rows = d.order(ft.rank.as_slice());
@@ -341,4 +348,115 @@ test fn whole_program_const_generic_impl_and_dispatch() {
     debug.assert(count_code(&r.d, 1401) == 2, "lock_fail and call_dispatch each emit E1401");
     debug.assert(test_kit.has(r.rendered.as_slice(), "`main.lock_fail` denies `lock`"), "Mutex/LockBox const-generic impl resolved");
     debug.assert(test_kit.has(r.rendered.as_slice(), "`main.call_dispatch` denies `block`"), "dispatch fn arm effect propagated");
+}
+
+test fn nested_closure_effects_preorder_and_uncalled_inner() {
+    // Uncalled inner closures and called inner closures must both attribute outer effects to the outer closure.
+    let uncalled = [
+        "fn need_no_unsafe(f: fn() without(unsafe)) { f(); }",
+        "fn need_no_block(f: fn() without(block)) { f(); }",
+        "fn need_no_io(f: fn() without(io)) { f(); }",
+        "fn main() -> i32 {",
+        "    need_no_unsafe(fn() {",
+        "        unsafe(\"ok\") { let _x: u32 = 1; }",
+        "        let _c = fn() {};",
+        "    });",
+        "    need_no_unsafe(fn() {",
+        "        let _c = fn() {};",
+        "        unsafe(\"ok\") { let _x: u32 = 2; }",
+        "    });",
+        "    need_no_block(fn() {",
+        "        scope { let _x: u32 = 3; }",
+        "        let _c = fn() {};",
+        "    });",
+        "    need_no_io(fn() {",
+        "        let _c = fn() {};",
+        "        scope { spawn {} }",
+        "    });",
+        "    return 0;",
+        "}",
+    ];
+    let ru = run_fx(test_cg_scc.join_lines(&uncalled).as_str());
+    debug.assert(ru.st == effects_ir.ST_OK && count_code(&ru.d, 1403) == 4, "all four outer closures report E1403 with uncalled inner");
+    debug.assert(test_kit.has(ru.rendered.as_slice(), "`main.main.0` cannot be used"), "outer closure 0 attributed");
+    debug.assert(test_kit.has(ru.rendered.as_slice(), "`main.main.2` cannot be used"), "outer closure 2 attributed");
+    debug.assert(test_kit.has(ru.rendered.as_slice(), "`main.main.4` cannot be used"), "outer closure 4 waits for other threads");
+    debug.assert(test_kit.has(ru.rendered.as_slice(), "`main.main.6` cannot be used"), "outer closure 6 starts a thread");
+    debug.assert(!test_kit.has(ru.rendered.as_slice(), "`main.main.1`") && !test_kit.has(ru.rendered.as_slice(), "`main.main.3`"), "inner closures not flagged");
+
+    let called = [
+        "fn need_no_unsafe(f: fn() without(unsafe)) { f(); }",
+        "fn need_no_block(f: fn() without(block)) { f(); }",
+        "fn need_no_io(f: fn() without(io)) { f(); }",
+        "fn main() -> i32 {",
+        "    need_no_unsafe(fn() {",
+        "        unsafe(\"ok\") { let _x: u32 = 1; }",
+        "        let c = fn() {}; c();",
+        "    });",
+        "    need_no_unsafe(fn() {",
+        "        let c = fn() {}; c();",
+        "        unsafe(\"ok\") { let _x: u32 = 2; }",
+        "    });",
+        "    need_no_block(fn() {",
+        "        scope { let _x: u32 = 3; }",
+        "        let c = fn() {}; c();",
+        "    });",
+        "    need_no_io(fn() {",
+        "        let c = fn() {}; c();",
+        "        scope { spawn {} }",
+        "    });",
+        "    return 0;",
+        "}",
+    ];
+    let rc = run_fx(test_cg_scc.join_lines(&called).as_str());
+    debug.assert(rc.st == effects_ir.ST_OK && count_code(&rc.d, 1403) == 4, "all four outer closures report E1403 with called inner");
+    debug.assert(test_kit.has(rc.rendered.as_slice(), "`main.main.4` cannot be used"), "block scope not dropped with called inner");
+    debug.assert(!test_kit.has(rc.rendered.as_slice(), "`main.main.1`") && !test_kit.has(rc.rendered.as_slice(), "`main.main.3`"), "called inner closures not misattributed");
+}
+
+test fn spec_limit_16_keeps_pure_closures_isolated() {
+    let lines = [
+        "import runtime.os;",
+        "fn apply(f: fn() -> i32) -> i32 { return f(); }",
+        "fn take_pure(g: fn() -> i32 without(io, block)) -> i32 { return g(); }",
+        "fn bad() -> i32 { let _ = os.read(); return 99; }",
+        "fn main() -> i32 {",
+        "    let r = take_pure(fn() -> i32 {",
+        "        let a = apply(fn() -> i32 { return 0; }) + apply(fn() -> i32 { return 1; }) + apply(fn() -> i32 { return 2; });",
+        "        let b = apply(fn() -> i32 { return 3; }) + apply(fn() -> i32 { return 4; }) + apply(fn() -> i32 { return 5; });",
+        "        let c = apply(fn() -> i32 { return 6; }) + apply(fn() -> i32 { return 7; }) + apply(fn() -> i32 { return 8; });",
+        "        return a + b + c;",
+        "    });",
+        "    let _ = apply(bad);",
+        "    return r;",
+        "}",
+    ];
+    let r = run_fx(test_cg_scc.join_lines(&lines).as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(count_code(&r.d, 1401) == 0 && count_code(&r.d, 1403) == 0, "SPEC_LIMIT 16 keeps 9 pure closures isolated from impure call");
+}
+
+test fn dispatch_skips_foreign_arch_arms_and_stale_rec_per_decl() {
+    let disp_lines = [
+        "import runtime.os;",
+        "fn arm_plain_io() -> bool { let _ = os.read(); return true; }",
+        "fn arm_plain_pure() -> bool { return false; }",
+        "dispatch fn pick() -> bool { sve => arm_plain_io, _ => arm_plain_pure, }",
+        "fn caller_pure() -> bool without(io, block) { return pick(); }",
+        "fn take_pure(f: fn() -> bool without(io, block)) -> bool { return f(); }",
+        "fn main() -> i32 { let _ = caller_pure(); let _ = take_pure(pick); return 0; }",
+    ];
+    let rx = run_fx_target(test_cg_scc.join_lines(&disp_lines).as_str(), true);
+    debug.assert(rx.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(count_code(&rx.d, 1401) == 0 && count_code(&rx.d, 1403) == 0, "x86 target skips foreign sve arm");
+
+    let rec_lines = [
+        "rec fn call_rec(f: fn(u32) -> u32, n: u32) -> u32 { return f(n); }",
+        "rec fn again_rec(n: u32) -> u32 { if n == 0 { return 0; } return call_rec(fn(x: u32) -> u32 { return again_rec(x - 1); }, n); }",
+        "rec fn leaf() -> u32 { return 1; }",
+        "fn main() -> u32 { return again_rec(1) + leaf(); }",
+    ];
+    let rr = run_fx(test_cg_scc.join_lines(&rec_lines).as_str());
+    debug.assert(count_code(&rr.d, 1409) == 1 && count_code(&rr.d, 1411) == 1, "E1411 checked per decl: leaf warns, specialized call_rec does not");
+    debug.assert(!test_kit.has(rr.rendered.as_slice(), "`rec fn main.call_rec`"), "call_rec plain node does not emit false E1411");
 }

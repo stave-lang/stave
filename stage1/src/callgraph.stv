@@ -164,9 +164,17 @@ pub struct Graph {
     pub ord: vec.Vec<bool>,
     // per node: an instance of a built-in package's fn or method
     pub lib: vec.Vec<bool>,
+    // per node: an unspecialized fn node (or non-generic/closure/glue/table node)
+    pub plain: vec.Vec<bool>,
+    // per node: non-generic user fn whose body was checked cleanly within limits
+    pub sure_fn: vec.Vec<bool>,
+    // per CSR edge in `to`: true for `spawn` / `thread.start` spawn edges
+    pub e_spawn: vec.Vec<bool>,
+    pub x86: bool,
     pub whole: bool,
     // the first reason `whole` is false (`W_*`)
     pub why: u8,
+    pub truncated: bool,
 }
 
 // Why no answer holds for a program: a user generic fn, method, or type, a type too tall or a
@@ -182,6 +190,9 @@ pub const W_STD: u8 = 5;
 // cannot make: stage0's instantiation depth check (E0902) or its graph's chain limit may cut the
 // graph short
 pub const W_DEEP: u8 = 6;
+
+// The most instances of one generic on a single discovery chain (`whole_builtins`).
+const CHAIN_LIMIT: u32 = 256;
 
 // The most instances of one generic this graph makes: a chain of instances of one generic is
 // never longer than its instances, and stage0 rejects one of 65 (E0902).
@@ -218,6 +229,8 @@ impl Graph {
         self.keys.add_node();
         self.ord.push(false);
         self.lib.push(false);
+        self.plain.push(d != NONE);
+        self.sure_fn.push(false);
         return (self.decl.len() - 1) as% u32;
     }
 
@@ -249,6 +262,7 @@ view struct In {
     nm: &intern.Interned,
     // the tables the instance facts read
     ix: inst.In,
+    x86: bool,
     whole_builtins: bool,
 }
 
@@ -258,6 +272,8 @@ struct St {
     e_from: vec.Vec<u32>,
     e_to: vec.Vec<u32>,
     e_site: vec.Vec<u32>,
+    e_spawn: vec.Vec<bool>,
+    node_from: vec.Vec<u32>,
     // ranges of the body: first token, end token (exclusive), node, enclosing range (NONE),
     // ordered by first token
     r_lo: vec.Vec<u32>,
@@ -477,6 +493,22 @@ impl In {
     }
 }
 
+fn ensure_node_from(st: &mut St, n: usize) {
+    while st.node_from.len() < n {
+        st.node_from.push(NONE);
+    }
+}
+
+fn chain_count(st: &St, decls: &[u32], start: u32, c: u32) -> u32 {
+    let mut cur = start;
+    let mut n: u32 = 0;
+    while cur != NONE && (cur as usize) < decls.len() && (cur as usize) < st.node_from.len() {
+        if decls[cur as usize] == c { n = n + 1; }
+        cur = st.node_from.as_slice()[cur as usize];
+    }
+    return n;
+}
+
 fn ensure_spec_cap(st: &mut St, n: usize) {
     while st.node_spec_off.len() < n {
         st.node_spec_off.push(0);
@@ -517,9 +549,12 @@ fn inst_node(x: &In, g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -
         }
         if g.nodes() >= 200000 || g.keys.count_of(c) >= INST_MAX {
             g.unknown(W_DEEP);
+            g.truncated = true;
             return NONE;
         }
         let v = g.add(c, NONE);
+        ensure_node_from(st, g.nodes());
+        st.node_from.as_mut_slice()[v as usize] = st.cur;
         g.keys.insert(v, c, w);
         g.ord.as_mut_slice()[v as usize] = !st.phase2;
         g.lib.as_mut_slice()[v as usize] = lib;
@@ -562,16 +597,20 @@ fn inst_node(x: &In, g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -
             }
         }
     }
-    if g.nodes() >= 200000 {
+    if g.nodes() >= 200000 || (w.len() > 0 && chain_count(st, g.decl.as_slice(), st.cur, c) >= CHAIN_LIMIT) {
         g.unknown(W_DEEP);
+        g.truncated = true;
         return NONE;
     }
     let v = g.add(c, NONE);
+    ensure_node_from(st, g.nodes());
+    st.node_from.as_mut_slice()[v as usize] = st.cur;
     g.keys.insert(v, c, w);
     g.ord.as_mut_slice()[v as usize] = !st.phase2;
     g.lib.as_mut_slice()[v as usize] = lib;
     ensure_spec_cap(st, g.nodes());
     if use_spec {
+        g.plain.as_mut_slice()[v as usize] = false;
         let soff = st.sp_p_lo.len() as% u32;
         let sn = st.hint_n.len() as% u32;
         st.node_spec_off.as_mut_slice()[v as usize] = soff;
@@ -667,7 +706,7 @@ pub fn build_all(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
 
 fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, whole_builtins: bool) -> Graph {
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
-    let x = In.{ sg: sg, ds: ds, tree: tree, t: t, fx: &tc.fx, loc: tc.loc.as_slice(), nty: tc.nty.as_slice(), bk: bk, pa: &tc.tq.pa, nm: nm, ix: ix, whole_builtins: whole_builtins };
+    let x = In.{ sg: sg, ds: ds, tree: tree, t: t, fx: &tc.fx, loc: tc.loc.as_slice(), nty: tc.nty.as_slice(), bk: bk, pa: &tc.tq.pa, nm: nm, ix: ix, x86: x86, whole_builtins: whole_builtins };
     let nd = ds.decls();
     let nt = sg.cx.tab.len();
     let mut g = Graph.{
@@ -688,13 +727,20 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         keys: inst.Keys.new(nd),
         ord: vec.Vec::<bool>.new(),
         lib: vec.Vec::<bool>.new(),
+        plain: vec.Vec::<bool>.new(),
+        sure_fn: vec.Vec::<bool>.new(),
+        e_spawn: vec.Vec::<bool>.new(),
+        x86: x86,
         whole: true,
         why: W_NONE,
+        truncated: false,
     };
     let mut st = St.{
         e_from: vec.Vec::<u32>.new(),
         e_to: vec.Vec::<u32>.new(),
         e_site: vec.Vec::<u32>.new(),
+        e_spawn: vec.Vec::<bool>.new(),
+        node_from: vec.Vec::<u32>.new(),
         r_lo: vec.Vec::<u32>.new(),
         r_hi: vec.Vec::<u32>.new(),
         r_node: vec.Vec::<u32>.new(),
@@ -1029,9 +1075,7 @@ fn body_drops(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32], sure: bo
         let ty = st.d_ty.as_slice()[i0];
         let gn = glue_node(g, st, ty);
         if site != NONE {
-            st.e_from.push(o);
-            st.e_to.push(gn);
-            st.e_site.push(site);
+            push_edge(st, o, gn, site, false);
         }
         if st.gsite.as_slice()[ty as usize] == NONE {
             st.gsite.as_mut_slice()[ty as usize] = if sure && !st.poison && !st.phase2 then first else SITE_UNKNOWN;
@@ -1111,9 +1155,7 @@ fn expand_glue(x: &In, g: &mut Graph, st: &mut St, gn: u32) {
                 if m == NONE || m == TWO {
                     ok = false;
                 } else {
-                    st.e_from.push(gn);
-                    st.e_to.push(m);
-                    st.e_site.push(site);
+                    push_edge(st, gn, m, site, false);
                 }
             } else if pk != PK_BUILTIN {
                 ok = false;
@@ -1123,9 +1165,7 @@ fn expand_glue(x: &In, g: &mut Graph, st: &mut St, gn: u32) {
                 if m == NONE {
                     std_code = true;
                 } else {
-                    st.e_from.push(gn);
-                    st.e_to.push(m);
-                    st.e_site.push(site);
+                    push_edge(st, gn, m, site, false);
                 }
             } else {
                 // std's `Drop` code over built-in types
@@ -1149,9 +1189,7 @@ fn expand_glue(x: &In, g: &mut Graph, st: &mut St, gn: u32) {
             ok = false;
         } else if pb & bkinds.B_DROP != 0 {
             let pg = glue_node(g, st, p);
-            st.e_from.push(gn);
-            st.e_to.push(pg);
-            st.e_site.push(site);
+            push_edge(st, gn, pg, site, false);
         }
     }
     g.open.as_mut_slice()[i] = !ok || std_code;
@@ -1494,10 +1532,15 @@ fn push_unique_sort_u32(xs: &mut vec.Vec<u32>, v: u32) {
     }
 }
 
-fn emit_edge(st: &mut St, src_n: u32, to: u32, site: u32, is_whole: bool, cov: u8) {
+fn push_edge(st: &mut St, src_n: u32, to: u32, site: u32, is_spawn: bool) {
     st.e_from.push(src_n);
     st.e_to.push(to);
     st.e_site.push(site);
+    st.e_spawn.push(is_spawn);
+}
+
+fn emit_edge(st: &mut St, src_n: u32, to: u32, site: u32, is_spawn: bool, is_whole: bool, cov: u8) {
+    push_edge(st, src_n, to, site, is_spawn);
     if is_whole {
         st.cov_from.push(src_n);
         st.cov_to.push(to);
@@ -1517,7 +1560,7 @@ fn node_for_call(x: &In, g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: boo
     out.clear();
     if x.whole_builtins && c != NONE && (c as usize) < x.ds.decls() && (x.ds.flags.as_slice()[c as usize] & decls.F_DISPATCH) != 0 {
         let mut arms = vec.Vec::<u32>.new();
-        cg_whole.dispatch_arm_decls(x.ds, x.tree, &x.sg.cx.uses, c, &mut arms);
+        cg_whole.dispatch_arm_decls(x.sg, x.ds, x.tree, x.nm, c, x.x86, &mut arms);
         let empty_w = vec.Vec::<u32>.new();
         for ai in 0..arms.len() {
             let a = arms.as_slice()[ai];
@@ -1681,7 +1724,10 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut Fl, tc: &tc_rows.Typec
     let first = g.nodes();
     let (mut pos, f_tok, f_row, f_called) = read_body(x, g, st, fw, n, rows);
     if sure {
-        if !inst && !x.whole_builtins { g.root.as_mut_slice()[n as usize] = true; }
+        if !inst {
+            if !x.whole_builtins { g.root.as_mut_slice()[n as usize] = true; }
+            if x.pkg_kind(d) == PK_USER { g.sure_fn.as_mut_slice()[n as usize] = true; }
+        }
     } else {
         // stage0's body may have an error (no edges) or not (these), and a kernel's calls are
         // not followed: its fn values are among the rows, its edges unknown
@@ -2298,9 +2344,19 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, fw: &mut Fl, n: u32, rows: &[u3
                     st.dead_hi.push(tree.tok_end.as_slice()[e]);
                 }
             }
-        } else if k == node_kinds.KIND_POSTFIX {
-            call_steps(x, g, st, n, base, r);
         }
+    }
+    // Type and const-arg subtrees are evaluated by consteval, not body calls.
+    let mut pr = top;
+    while pr > lo {
+        pr = pr - 1;
+        let pk = tree.kind.as_slice()[pr];
+        if pk == node_kinds.KIND_TYPE || pk == node_kinds.KIND_GENERIC_ARGS || pk == node_kinds.KIND_GENERIC_ARG {
+            let sz = tree.size.as_slice()[pr] as usize;
+            if pr >= lo + sz { pr = pr - sz; }
+            continue;
+        }
+        if pk == node_kinds.KIND_POSTFIX { call_steps(x, g, st, n, base, pr); }
     }
     let need_pos = x.whole_builtins || g.args(n).len() == 0;
     let mut pos = if need_pos then col.filled(top + 1 - lo, 0u8) else vec.Vec::<u8>.new();
@@ -2321,7 +2377,7 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, fw: &mut Fl, n: u32, rows: &[u3
             if fw.thr_roots.get(a as u64) != NONE { g.root.as_mut_slice()[c as usize] = true; }
             if x.dead(st, h, a) { continue; }
             let is_sp = cl_spawn.as_slice()[j];
-            if is_sp || fw.thr_started.get(a as u64) != NONE { emit_edge(st, h, c, a, true, cg_whole.COVER_NONE); }
+            if is_sp || fw.thr_started.get(a as u64) != NONE { emit_edge(st, h, c, a, true, true, cg_whole.COVER_NONE); }
             if is_sp && st.kn_scope_spawn != NONE {
                 clear_hints(st);
                 st.hint_lo.push(0);
@@ -2334,7 +2390,7 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, fw: &mut Fl, n: u32, rows: &[u3
                 let ss = inst_node(x, g, st, kn_ss, empty_w.as_slice(), true);
                 clear_hints(st);
                 if ss != NONE {
-                    emit_edge(st, h, ss, a, true, cg_whole.COVER_ALL);
+                    emit_edge(st, h, ss, a, false, true, cg_whole.COVER_ALL);
                     let ps = param_slot_of(x, g, fw, ss, 1);
                     if ps != NONE { fw.take(ps, SRC_NODE, c); }
                 }
@@ -2347,7 +2403,7 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, fw: &mut Fl, n: u32, rows: &[u3
             let kn_as = st.kn_as_str;
             if kn_as != NONE && !x.dead(st, o, tok) {
                 let to = inst_node(x, g, st, kn_as, empty_w.as_slice(), true);
-                if to != NONE { emit_edge(st, o, to, tok, true, cg_whole.COVER_NONE); }
+                if to != NONE { emit_edge(st, o, to, tok, false, true, cg_whole.COVER_NONE); }
             }
         }
         for ti in 0..fmt_toks.len() {
@@ -2357,12 +2413,12 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, fw: &mut Fl, n: u32, rows: &[u3
             let kn_sn = st.kn_str_new;
             if kn_sn != NONE {
                 let to = inst_node(x, g, st, kn_sn, empty_w.as_slice(), true);
-                if to != NONE { emit_edge(st, o, to, tok, true, cg_whole.COVER_NONE); }
+                if to != NONE { emit_edge(st, o, to, tok, false, true, cg_whole.COVER_NONE); }
             }
             let kn_sp = st.kn_str_push;
             if kn_sp != NONE {
                 let to = inst_node(x, g, st, kn_sp, empty_w.as_slice(), true);
-                if to != NONE { emit_edge(st, o, to, tok, true, cg_whole.COVER_NONE); }
+                if to != NONE { emit_edge(st, o, to, tok, false, true, cg_whole.COVER_NONE); }
             }
         }
         init_consts_whole(x, g, st, fw, n, d, it, base, lo, top, pos.as_slice());
@@ -2664,7 +2720,7 @@ fn target(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u3
     }
     let cov = st.cur_cover;
     for ti in 0..tos.len() {
-        emit_edge(st, o, tos.as_slice()[ti], site, x.whole_builtins, cov);
+        emit_edge(st, o, tos.as_slice()[ti], site, false, x.whole_builtins, cov);
     }
 }
 
@@ -3583,18 +3639,14 @@ fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut Fl) {
                 if uk != NONE {
                     let mut j = search.lower_bound(sorted.as_slice(), search.pair(uk, 0));
                     while j < sorted.len() && (sorted.as_slice()[j] >> 32) as% u32 == uk {
-                        st.e_from.push(v as% u32);
-                        st.e_to.push((sorted.as_slice()[j] & 0xffff_ffff) as% u32);
-                        st.e_site.push(SITE_UNKNOWN);
+                        push_edge(st, v as% u32, (sorted.as_slice()[j] & 0xffff_ffff) as% u32, SITE_UNKNOWN, true);
                         j = j + 1;
                     }
                 }
             } else if (ps as usize) < sets.len() {
                 let vs = sets.as_slice()[ps as usize].as_slice();
                 for q in 0..vs.len() {
-                    st.e_from.push(v as% u32);
-                    st.e_to.push(vs[q]);
-                    st.e_site.push(SITE_UNKNOWN);
+                    push_edge(st, v as% u32, vs[q], SITE_UNKNOWN, true);
                 }
             }
         }
@@ -3627,9 +3679,7 @@ fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut Fl) {
             }
             if x.whole_builtins && k == NONE { continue; }
             let tn = table_node(x, g, st, fl, sorted.as_slice(), k);
-            st.e_from.push(o);
-            st.e_to.push(tn);
-            st.e_site.push(site);
+            push_edge(st, o, tn, site, false);
             continue;
         }
         // a cast may have made stage0's site call the table
@@ -3638,26 +3688,20 @@ fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut Fl) {
             continue;
         }
         if src == SRC_NODE {
-            st.e_from.push(o);
-            st.e_to.push(val);
-            st.e_site.push(site);
+            push_edge(st, o, val, site, false);
             continue;
         }
         if src == SRC_NODES {
             let lo = fl.cn_lo.as_slice()[val as usize] as usize;
             let cn = fl.cn_n.as_slice()[val as usize] as usize;
             for q in 0..cn {
-                st.e_from.push(o);
-                st.e_to.push(fl.cn_vals.as_slice()[lo + q]);
-                st.e_site.push(site);
+                push_edge(st, o, fl.cn_vals.as_slice()[lo + q], site, false);
             }
             continue;
         }
         let vs = sets.as_slice()[val as usize].as_slice();
         for q in 0..vs.len() {
-            st.e_from.push(o);
-            st.e_to.push(vs[q]);
-            st.e_site.push(site);
+            push_edge(st, o, vs[q], site, false);
         }
     }
 }
@@ -3673,9 +3717,7 @@ fn table_node(x: &In, g: &mut Graph, st: &mut St, fl: &mut Fl, members: &[u64], 
     fl.k_table.as_mut_slice()[k as usize] = tn;
     let mut j = search.lower_bound(members, search.pair(k, 0));
     while j < members.len() && (members[j] >> 32) as% u32 == k {
-        st.e_from.push(tn);
-        st.e_to.push((members[j] & 0xffff_ffff) as% u32);
-        st.e_site.push(if x.whole_builtins then fl.m_site_sorted.as_slice()[j] else SITE_UNKNOWN);
+        push_edge(st, tn, (members[j] & 0xffff_ffff) as% u32, if x.whole_builtins then fl.m_site_sorted.as_slice()[j] else SITE_UNKNOWN, false);
         j = j + 1;
     }
     return tn;
@@ -3836,6 +3878,7 @@ fn finish(g: &mut Graph, st: &mut St) {
         let f = st.e_from.as_slice()[i] as usize;
         g.to.push(st.e_to.as_slice()[i]);
         g.site.push(st.e_site.as_slice()[i]);
+        g.e_spawn.push(st.e_spawn.as_slice()[i]);
         let c = g.lo.as_slice()[f + 1] + 1;
         g.lo.as_mut_slice()[f + 1] = c;
     }

@@ -127,10 +127,6 @@ const K_STMT_ARM: u8 = node_kinds.KIND_STMT_ARM;
 const K_EXPR_ARM: u8 = node_kinds.KIND_EXPR_ARM;
 const K_ARM_PATTERN: u8 = node_kinds.KIND_ARM_PATTERN;
 const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
-// Target features owned by one architecture (the `sigs` feature bits): x86-64 0..=16, AArch64
-// 17..=22; `cuda` (23) belongs to both.
-const X86_FEATS: u64 = 0x1ffff;
-const A64_FEATS: u64 = 0x7e_0000;
 
 impl tc_rows.Typeck {
     fn body(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32) {
@@ -2067,11 +2063,6 @@ fn is_shift(op: u8) -> bool {
     return op == terminals.T_LT_LT || op == terminals.T_GT_GT || op == terminals.T_LT_LT_PERCENT;
 }
 
-// Whether a fn needing feature bits `feats` is built for the target.
-fn built_on(feats: u64, x86: bool) -> bool {
-    return if x86 then feats & A64_FEATS == 0 else feats & X86_FEATS == 0;
-}
-
 // Whether decl d has a body the checker visits.
 pub fn is_body(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, x86: bool) -> bool {
     let k = ds.kind.as_slice()[d];
@@ -2081,7 +2072,7 @@ pub fn is_body(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, x86: 
     if k != decls.DK_FN && k != decls.DK_METHOD { return false; }
     let f = ds.flags.as_slice()[d];
     if f & (decls.F_EXTERN_IMPORT | decls.F_DISPATCH) != 0 { return false; }
-    return built_on(sg.feats.as_slice()[d], x86);
+    return sigs.built_on(sg.feats.as_slice()[d], x86);
 }
 
 // Whether decl d is a body the borrow checker builds a CFG for: a fn or method body the checker

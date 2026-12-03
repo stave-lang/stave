@@ -114,7 +114,7 @@ fn partial_from(lo: &lw.Lower) -> SubLower {
 }
 
 // Whether `NK_FN` node `fn_n` in `cg` has a checked source body eligible to be lowered as a root.
-fn node_has_body(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, x86: bool) -> bool {
+pub fn node_has_body(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, x86: bool) -> bool {
     let d = cg.decl.as_slice()[fn_n as usize] as usize;
     if d >= ds.decls() { return false; }
     let dk = ds.kind.as_slice()[d];
