@@ -6,7 +6,6 @@ import generated.node_kinds;
 import generated.terminals;
 import lw;
 import lw_closure_st;
-import resolve;
 import sigs;
 import ir.generated.ir_text_terminals as irt;
 import ir.model;
@@ -95,21 +94,6 @@ fn vec_binop_op(o: u16, mask: bool) -> u16 {
     if o == irt.IR_T_KW_OR { return irt.IR_T_VEC_DOT_OR; }
     if o == irt.IR_T_KW_XOR { return irt.IR_T_VEC_DOT_XOR; }
     return 0xffffu16;
-}
-
-fn copy_u32s(dst: &mut vec.Vec<u32>, src: &[u32]) {
-    dst.clear();
-    dst.extend_from_slice(src);
-}
-
-fn copy_u64s(dst: &mut vec.Vec<u64>, src: &[u64]) {
-    dst.clear();
-    dst.extend_from_slice(src);
-}
-
-fn copy_bools(dst: &mut vec.Vec<bool>, src: &[bool]) {
-    dst.clear();
-    dst.extend_from_slice(src);
 }
 
 impl lw.Lower {
@@ -580,115 +564,47 @@ impl lw.Lower {
         return true;
     }
 
-    fn sync_simd_ev(&mut self, x: &lw.In) {
-        let src = &x.sg.cx;
-        let ev = &mut self.s_core.ev;
-        if self.s_core.ev_ready && ev.parent.len() == src.parent.len() && ev.ty.len() == src.ty.len() && ev.uses.key.len() == src.uses.key.len() && ev.consts.pmag.len() == src.consts.pmag.len() { return; }
-        self.s_core.ev_ready = true;
-        copy_u64s(&mut ev.uses.key, src.uses.key.as_slice());
-        copy_u32s(&mut ev.uses.off, src.uses.off.as_slice());
-        ev.uses.tag.clear();
-        ev.uses.tag.extend_from_slice(src.uses.tag.as_slice());
-        copy_u32s(&mut ev.uses.target, src.uses.target.as_slice());
-        copy_u64s(&mut ev.uses.unres, src.uses.unres.as_slice());
-        copy_u64s(&mut ev.uses.lost, src.uses.lost.as_slice());
-        copy_u32s(&mut ev.parent, src.parent.as_slice());
-        copy_u32s(&mut ev.gens.lo, src.gens.lo.as_slice());
-        copy_u32s(&mut ev.gens.name, src.gens.name.as_slice());
-        copy_u32s(&mut ev.gens.node, src.gens.node.as_slice());
-        copy_bools(&mut ev.gens.is_const, src.gens.is_const.as_slice());
-        copy_u32s(&mut ev.gens.cty, src.gens.cty.as_slice());
-        copy_bools(&mut ev.gens.is_view, src.gens.is_view.as_slice());
-        ev.consts.state.clear();
-        ev.consts.state.extend_from_slice(src.consts.state.as_slice());
-        copy_u32s(&mut ev.consts.ty, src.consts.ty.as_slice());
-        copy_bools(&mut ev.consts.neg, src.consts.neg.as_slice());
-        copy_u64s(&mut ev.consts.mag, src.consts.mag.as_slice());
-        copy_u32s(&mut ev.consts.alo, src.consts.alo.as_slice());
-        copy_u32s(&mut ev.consts.an, src.consts.an.as_slice());
-        copy_bools(&mut ev.consts.arep, src.consts.arep.as_slice());
-        copy_bools(&mut ev.consts.pneg, src.consts.pneg.as_slice());
-        copy_u64s(&mut ev.consts.pmag, src.consts.pmag.as_slice());
-        ev.consts.at_lo = NONE;
-        ev.consts.at_n = 0;
-        ev.consts.at_rep = false;
-        copy_u32s(&mut ev.ty, src.ty.as_slice());
-        copy_bools(&mut ev.ready, src.ready.as_slice());
-        copy_u32s(&mut ev.lay.row, src.lay.row.as_slice());
-        ev.lay.st.clear();
-        ev.lay.st.extend_from_slice(src.lay.st.as_slice());
-        copy_u64s(&mut ev.lay.size, src.lay.size.as_slice());
-        copy_u64s(&mut ev.lay.aln, src.lay.aln.as_slice());
-        copy_u32s(&mut ev.lay.it, src.lay.it.as_slice());
-        ev.lay.sc.clear();
-        ev.lay.sc.extend_from_slice(src.lay.sc.as_slice());
-        copy_bools(&mut ev.lay.met, src.lay.met.as_slice());
-        copy_u64s(&mut ev.leaf_memo, src.leaf_memo.as_slice());
-        copy_u32s(&mut ev.sf_lo, src.sf_lo.as_slice());
-        copy_u32s(&mut ev.sf_n, src.sf_n.as_slice());
-        copy_u32s(&mut ev.sf_pool, src.sf_pool.as_slice());
-        copy_u32s(&mut ev.fpos, src.fpos.as_slice());
-    }
-
     fn eval_div_const(&mut self, x: &lw.In, seg: u32, lane: u32, args_node: u32) -> (bool, u64) {
         if args_node == NONE || x.tree.kids.row(args_node as usize).len() < 1 {
             self.internal(seg, "div_const divisor");
             return (false, lw.NO);
         }
         let arg = self.base + x.tree.kids.row(args_node as usize)[0] as usize;
-        // Handle bare const generic parameter before falling back to consteval.eval.
-        if x.tree.kind.as_slice()[arg] == node_kinds.KIND_PRIMARY && consteval.tk(x.t, x.tree.tok.as_slice()[arg]) == terminals.T_IDENT && x.tree.tok_end.as_slice()[arg] == x.tree.tok.as_slice()[arg] + 1 {
-            let (ulo, uhi) = x.sg.cx.uses.range(self.it, (arg - self.base) as% u32);
-            if ulo < uhi && x.sg.cx.uses.tag.as_slice()[ulo] == resolve.TAG_LOCAL {
-                let gp = self.base + x.sg.cx.uses.target.as_slice()[ulo] as usize;
-                if x.tree.kind.as_slice()[gp] == node_kinds.KIND_GENERIC_PARAM && consteval.tk(x.t, x.tree.tok.as_slice()[gp]) == terminals.T_KW_CONST {
-                    let sc = if self.decl != NONE then sigs.scope_of(&x.sg.cx, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
-                    let (idx, _, _) = consteval.generic_index(&x.sg.cx, x.tree, x.t, x.ds, self.it, gp, sc);
-                    if idx != NONE && (3 * idx as usize + 2) < self.args.len() {
-                        let lo = 3 * idx as usize;
-                        if self.args.as_slice()[lo] == types.GA_VALUE {
-                            let v = ((self.args.as_slice()[lo + 1] as u64) << 32) | (self.args.as_slice()[lo + 2] as u64);
-                            return (true, self.int_wide(0, v));
-                        }
-                    }
-                    self.unsupported(lw.U_CONST_VALUE, "div_const");
-                    return (false, lw.NO);
-                }
-            }
-        }
-        self.sync_simd_ev(x);
+        self.lt_sync_ev(x);
         let sc = if self.decl != NONE then sigs.scope_of(&self.s_core.ev, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
         let lay0 = self.s_core.ev.lay.len();
-        let pm0 = self.s_core.ev.consts.pmag.len();
-        self.s_core.ev.sc = sc;
-        self.s_core.ev.skip = consteval.CV_NONE;
-        self.s_core.ev.hits = 0;
-        self.s_core.ev.rep.truncate(0);
-        mem.swap(&mut self.tab, &mut self.s_core.ev.tab);
-        let (st, _, neg, mag) = consteval.eval(&mut self.s_core.ev, x.tree, x.t, x.nm, x.set, x.cut, x.ds, self.it, arg, lane);
-        mem.swap(&mut self.tab, &mut self.s_core.ev.tab);
-        if self.s_core.ev.lay.len() > lay0 {
-            self.s_core.ev.lay.row.truncate(lay0);
-            self.s_core.ev.lay.st.truncate(lay0);
-            self.s_core.ev.lay.size.truncate(lay0);
-            self.s_core.ev.lay.aln.truncate(lay0);
-            self.s_core.ev.lay.it.truncate(lay0);
-            self.s_core.ev.lay.sc.truncate(lay0);
-            self.s_core.ev.lay.met.truncate(lay0);
+        let vk0 = self.s_core.ev.consts.v_kind.len();
+        let kids0 = self.s_core.ev.consts.v_kids.len();
+        let str0 = self.s_core.ev.consts.v_str.len();
+        let mut st = consteval.CV_FAIL;
+        let mut neg = false;
+        let mut mag: u64 = 0;
+        loop {
+            self.s_core.ev.sc = sc;
+            self.s_core.ev.skip = consteval.CV_NONE;
+            self.s_core.ev.hits = 0;
+            self.s_core.ev.rep.truncate(0);
+            mem.swap(&mut self.tab, &mut self.s_core.ev.tab);
+            let r = consteval.eval(&mut self.s_core.ev, x.tree, x.t, x.nm, x.set, x.cut, x.ds, self.it, arg, lane);
+            mem.swap(&mut self.tab, &mut self.s_core.ev.tab);
+            st = r.0;
+            neg = r.2;
+            mag = r.3;
+            if st != consteval.CV_LAYOUT || !self.settle_ev_layouts(x, lay0) { break; }
         }
-        if self.s_core.ev.consts.pmag.len() > pm0 {
-            self.s_core.ev.consts.pneg.truncate(pm0);
-            self.s_core.ev.consts.pmag.truncate(pm0);
-        }
-        self.s_core.ev.consts.at_lo = NONE;
-        self.s_core.ev.consts.at_n = 0;
-        self.s_core.ev.consts.at_rep = false;
+        self.lt_restore_ev(lay0, vk0, kids0, str0);
         if st == consteval.CV_OK {
-            if neg && mag != 0 { return (true, self.int_wide(0xffff_ffff_ffff_ffffu64, 0u64 -% mag)); }
+            if mag == 0 {
+                self.unsupported(lw.U_NOT_CHECKED, "div_const");
+                return (false, lw.NO);
+            }
+            if neg { return (true, self.int_wide(0xffff_ffff_ffff_ffffu64, 0u64 -% mag)); }
             return (true, self.int_wide(0, mag));
         }
         if st == consteval.CV_UNSUP || st == consteval.CV_LAYOUT {
             self.unsupported(lw.U_CONST_VALUE, "div_const");
+        } else if st == consteval.CV_FAIL {
+            self.unsupported(lw.U_NOT_CHECKED, "div_const");
         } else {
             self.internal(seg, "div_const divisor");
         }

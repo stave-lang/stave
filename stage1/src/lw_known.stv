@@ -10,7 +10,6 @@ import modules;
 import sigs;
 import tc_rows;
 import ir.known;
-import prims.search;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -65,17 +64,6 @@ pub struct Known {
     pub cpu_word: u32,
     pub cpu_init: u32,
     pub cpu_trace: u32,
-}
-
-// The position of the variant named name in enum e (NONE: none).
-fn variant(ds: &decls.Decls, nm: &intern.Interned, e: u32, name: &str) -> u32 {
-    if e == NONE { return NONE; }
-    let s = modules.lookup(&nm.tab, mem.str_bytes(name));
-    if s == NONE { return NONE; }
-    let key = search.pair(e, s);
-    let j = search.lower_bound(ds.mem_key.as_slice(), key);
-    if j >= ds.mem_key.len() || ds.mem_key.as_slice()[j] != key { return NONE; }
-    return ds.index.as_slice()[ds.mem_decl.as_slice()[j] as usize];
 }
 
 impl Known {
@@ -148,10 +136,10 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     kn.t_vec = kn.find("std.vec.Vec");
     kn.t_soa = kn.find("std.soa.Soa");
     kn.t_cell = kn.find("std.cell.UnsafeCell");
-    kn.opt_none = variant(ds, nm, kn.t_option, "None");
-    kn.opt_some = variant(ds, nm, kn.t_option, "Some");
-    kn.res_ok = variant(ds, nm, kn.t_result, "Ok");
-    kn.res_err = variant(ds, nm, kn.t_result, "Err");
+    kn.opt_none = sigs.enum_variant_pos(ds, nm, kn.t_option, "None");
+    kn.opt_some = sigs.enum_variant_pos(ds, nm, kn.t_option, "Some");
+    kn.res_ok = sigs.enum_variant_pos(ds, nm, kn.t_result, "Ok");
+    kn.res_err = sigs.enum_variant_pos(ds, nm, kn.t_result, "Err");
     kn.string_new = kn.find("std.string.String.new");
     kn.string_push_str = kn.find("std.string.String.push_str");
     kn.string_as_str = kn.find("std.string.String.as_str");

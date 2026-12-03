@@ -449,6 +449,14 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("from", buf.as_slice());
             ty_text(&mut buf, sg, ds, nm, sc, g.b.as_slice()[k]);
             d.arg("to", buf.as_slice());
+        } else if code == 607 {
+            d.begin(607, if case == tc_rows.C_ZERO then "zero" else "");
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
+        } else if code == 911 {
+            d.begin(911, "");
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
         } else {
             debug.assert(false, "a type error row with no diagnostic");
             continue;

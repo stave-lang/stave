@@ -620,11 +620,11 @@ test fn a_frame_reaches_its_file() {
 }
 
 test fn every_body_is_a_job_with_its_reason() {
-    let r = lowered("struct P { a: u32 }\n\nconst C_UNIT: () = ();\n\nfn get(p: &P) -> u32 {\n    return p.a;\n}\n\nfn id<T>(x: T) -> T {\n    return x;\n}\n\nfn main() {\n    let p = P.{ a: 1 };\n    let _ = C_UNIT;\n    let _ = id::<u32>(get(&p));\n}\n");
+    let r = lowered("struct P { a: u32 }\n\nconst C_BAD: u32 = 1 << 40;\n\nfn get(p: &P) -> u32 {\n    return p.a;\n}\n\nfn id<T>(x: T) -> T {\n    return x;\n}\n\nfn main() {\n    let p = P.{ a: 1 };\n    let _ = C_BAD;\n    let _ = id::<u32>(get(&p));\n}\n");
     debug.assert(r.done && r.partial, "the run ends, partial at unlowered constant");
-    debug.assert(r.jobs == 2 && r.refused == 1, "get lowers cleanly while main stops at C_UNIT");
+    debug.assert(r.jobs == 2 && r.refused == 1, "get lowers cleanly while main stops at C_BAD");
     debug.assert(test_kit.has(r.text.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" debug lowered ?\n"), "the first line is marked");
-    debug.assert(count(r.text.as_slice(), "\njob d") == 0 && count(r.text.as_slice(), " ? const-value const\n") == 1, "only main refuses at const_use");
+    debug.assert(count(r.text.as_slice(), "\njob d") == 0 && count(r.text.as_slice(), " ? not-checked const\n") == 1, "only main refuses at const_use");
     debug.assert(count(r.text.as_slice(), "\nfn @") == 2 && test_kit.has(r.text.as_slice(), "addr.field "), "get body lowered and both root fn headers assembled");
 }
 

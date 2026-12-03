@@ -370,17 +370,25 @@ test fn refusal_paths_and_direct_frame_guards() {
 test fn direct_simd_const_permute_and_trace_fallback() {
     let empty = vec.Vec::<u32>.new();
 
-    // 1. Bare const-generic `div_const(K)` reconstructs 64-bit `GA_VALUE`.
-    let (mut ed, mut lod) = make_env("fn div_k<const K: u64>(v: u64x2) -> u64x2 { return v.div_const(K); }\nfn main() -> i32 { return 0; }\n", true, 0);
+    // 1. Generic const param `div_const(K)` reports E0607 and refuses lowering; a 64-bit `const` item lowers cleanly.
+    let (ed_bad, mut lod_bad) = make_env("fn div_k<const K: u64>(v: u64x2) -> u64x2 { return v.div_const(K); }\nfn main() -> i32 { return 0; }\n", true, 0);
+    debug.assert(ed_bad.tc.dg.len() == 1 && ed_bad.tc.dg.code.as_slice()[0] == 607, "const-generic div_const(K) reports E0607");
+    let mut md_bad = new_module(0);
+    let d_badk = find_fn_decl(&ed_bad, "div_k");
+    let j_badk = lod_bad.inst_job(d_badk, &[types.GA_VALUE, 1u32, 7u32], NONE) as usize;
+    let xd_bad = make_in(&ed_bad, true, 0);
+    debug.assert(lod_bad.lower_job(&xd_bad, &mut md_bad, j_badk) && lod_bad.jobs.done.as_slice()[j_badk] == lw_job_st.D_REFUSED, "const-generic div_const(K) refuses lowering");
+
+    let (ed, mut lod) = make_env("const K64: u64 = 4294967303;\nfn div_k(v: u64x2) -> u64x2 { return v.div_const(K64); }\nfn main() -> i32 { return 0; }\n", true, 0);
     let mut md = new_module(0);
     let d_dk = find_fn_decl(&ed, "div_k");
-    let j_dk = lod.inst_job(d_dk, &[types.GA_VALUE, 1u32, 7u32], NONE) as usize;
+    let j_dk = lod.inst_job(d_dk, empty.as_slice(), NONE) as usize;
     let xd = make_in(&ed, true, 0);
-    debug.assert(lod.lower_job(&xd, &mut md, j_dk) && lod.jobs.done.as_slice()[j_dk] == lw_job_st.D_LOWERED, "const-generic div_const lowers");
+    debug.assert(lod.lower_job(&xd, &mut md, j_dk) && lod.jobs.done.as_slice()[j_dk] == lw_job_st.D_LOWERED, "64-bit const div_const lowers");
     let (ok_dk, part_dk, sdk_ir) = assemble_ir(&mut lod, &xd, &mut md);
     debug.assert(ok_dk && !part_dk, "div_k dump is complete");
     debug.assert(test_kit.has(sdk_ir.as_slice(), "vec.div_const "), "div_k emits vec.div_const");
-    debug.assert(test_kit.has(sdk_ir.as_slice(), " 4294967303 !"), "eval_div_const reconstructs 64-bit GA_VALUE");
+    debug.assert(test_kit.has(sdk_ir.as_slice(), " 4294967303 !"), "eval_div_const emits 64-bit const divisor");
 
     // 2. `collect_permute` accepts suffixed integer lane indices.
     let (mut ep, mut lop) = make_env("fn perm_suf(v: u32x4) -> u32x4 { return v.permute::<[3usize, 2usize, 1usize, 0usize]>(); }\nfn main() -> i32 { return 0; }\n", true, 0);

@@ -140,17 +140,7 @@ pub fn word(words: &str, k: usize) -> (usize, usize) {
 
 // The index of word b in `words`, or NONE.
 fn word_index(words: &str, b: &[u8]) -> u32 {
-    let w = mem.str_bytes(words);
-    let mut at: usize = 0;
-    let mut seen: u32 = 0;
-    for i in 0..w.len() + 1 {
-        if i == w.len() || w[i] == 32 {
-            if w[at..i].eq(b) { return seen; }
-            seen = seen + 1;
-            at = i + 1;
-        }
-    }
-    return NONE;
+    return consteval.word_index(words, b);
 }
 
 // Appends feature f's name.
@@ -672,9 +662,7 @@ fn child(tree: &ast.Ast, base: usize, g: usize, k: u8) -> u32 {
 }
 
 fn first_child(tree: &ast.Ast, base: usize, g: usize) -> u32 {
-    let ks = tree.kids.row(g);
-    if ks.len() == 0 { return NONE; }
-    return (base + ks[0] as usize) as% u32;
+    return consteval.first_child(tree, base, g);
 }
 
 fn sym_text(nm: &intern.Interned, t: u32) -> &[u8] from nm {
@@ -685,8 +673,7 @@ fn sym_text(nm: &intern.Interned, t: u32) -> &[u8] from nm {
 
 // The matching bracket of global token tok.
 fn close_of(cut: &items.Items, tok: u32) -> u32 {
-    let m = cut.mate.as_slice()[tok as usize];
-    return if m == NONE then tok else m;
+    return consteval.close_of(cut, tok);
 }
 
 // The value of the int literal at token tok, saturating at `u128::MAX`: (suffix tag, high word,
@@ -1141,12 +1128,7 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
 
 // The first expression child row of row g, or NONE.
 fn expr_child(tree: &ast.Ast, base: usize, g: usize) -> u32 {
-    let ks = tree.kids.row(g);
-    for j in 0..ks.len() {
-        let c = base + ks[j] as usize;
-        if consteval.is_expr_kind(kind(tree, c)) { return c as% u32; }
-    }
-    return NONE;
+    return consteval.expr_child(tree, base, g);
 }
 
 // An array type of element `elem` written at row g (a `Type` or `ArrOrIdx` starting with `[`
@@ -1929,12 +1911,8 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
         let mut aln: u64 = 0;
         if ga != NONE && tree.kids.row(ga as usize).len() == 1 {
             let h0 = sg.cx.hits;
-            let n_rep = sg.cx.rep.len();
             let arg = base + tree.kids.row(ga as usize)[0] as usize;
             let ty = lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, arg, sc);
-            // a static's value is evaluated silently, its requests too
-            let od = ds.item_decl.as_slice()[it as usize];
-            if od != NONE && ds.kind.as_slice()[od as usize] == decls.DK_STATIC { sg.cx.rep.truncate(n_rep); }
             if sg.cx.hits > h0 { continue; }
             if !consteval.has_error(&sg.cx.tab, ty) && !has_params(&sg.cx.tab, ty) {
                 let mut pa = layout.Parts.new();
@@ -1977,9 +1955,73 @@ pub fn lower_garg_ty(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex
 
 fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, res: &resolve.Names, lay: consteval.Lay) -> Sigs {
     let n = ds.decls();
+    let kt = known.Table.new();
+    let mut t_opt = known_by_path(fl, md, ds, nm, &kt, "std.core.Option");
+    if t_opt == NONE && md.core_mod != NONE {
+        let oname = modules.lookup(&nm.tab, mem.str_bytes("Option"));
+        if oname != NONE { t_opt = ds.module_item(md.core_mod, oname); }
+    }
+    let opt_none = enum_variant_pos(ds, nm, t_opt, "None");
+    let opt_some = enum_variant_pos(ds, nm, t_opt, "Some");
+    let ctor_paths = [
+        "std.cell.UnsafeCell.new",
+        "std.atomic.U32.new",
+        "std.atomic.U64.new",
+        "std.atomic.Usize.new",
+        "std.atomic.Bool.new",
+        "std.sync.Mutex.new",
+        "std.sync.Once.new",
+    ];
+    let mut ctor_decl = vec.Vec::<u32>.new();
+    for k in 0..ctor_paths.len() {
+        let cd = known_by_path(fl, md, ds, nm, &kt, ctor_paths[k]);
+        if cd != NONE { ctor_decl.push(cd); }
+    }
+    let nct = ctor_decl.len();
     let gens = consteval.Gens.{ lo: vec.Vec::<u32>.new(), name: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), is_const: vec.Vec::<bool>.new(), cty: vec.Vec::<u32>.new(), is_view: vec.Vec::<bool>.new() };
     let consts = consteval.Consts.new(n);
-    let cx = consteval.Cx.{ tab: types.Table.new(), uses: consteval.Uses.new(res), parent: consteval.parents(tree), gens: gens, consts: consts, ty: col.filled(n, ERR), ready: col.filled(n, false), skip: consteval.CV_NONE, lay: lay, sc: consteval.no_scope(), hits: 0, wait: col.filled(n, false), rep: consteval.Reports.new(), dfr: consteval.no_defer(), typing_only: false, stop: NONE, leaf_memo: vec.Vec::<u64>.new(), sf_lo: vec.Vec::<u32>.new(), sf_n: vec.Vec::<u32>.new(), sf_pool: vec.Vec::<u32>.new(), fpos: vec.Vec::<u32>.new() };
+    let cx = consteval.Cx.{
+        tab: types.Table.new(),
+        uses: consteval.Uses.new(res),
+        parent: consteval.parents(tree),
+        gens: gens,
+        consts: consts,
+        ty: col.filled(n, ERR),
+        ready: col.filled(n, false),
+        skip: consteval.CV_NONE,
+        lay: lay,
+        sc: consteval.no_scope(),
+        hits: 0,
+        wait: col.filled(n, false),
+        rep: consteval.Reports.new(),
+        dfr: consteval.no_defer(),
+        typing_only: false,
+        sigs_done: false,
+        stop: NONE,
+        sf_lo: vec.Vec::<u32>.new(),
+        sf_n: vec.Vec::<u32>.new(),
+        sf_pool: vec.Vec::<u32>.new(),
+        fpos: vec.Vec::<u32>.new(),
+        adt_vlo: col.filled(n, NONE),
+        adt_vn: col.filled(n, 0u32),
+        var_decl: vec.Vec::<u32>.new(),
+        var_shape: vec.Vec::<u8>.new(),
+        var_flo: vec.Vec::<u32>.new(),
+        var_fn: vec.Vec::<u32>.new(),
+        fld_name: vec.Vec::<u32>.new(),
+        fld_ty: vec.Vec::<u32>.new(),
+        t_option: t_opt,
+        opt_none: opt_none,
+        opt_some: opt_some,
+        ctor_decl: ctor_decl,
+        ctor_ret: col.filled(nct, NONE),
+        ctor_plo: col.filled(nct, 0u32),
+        ctor_pn: col.filled(nct, 0u32),
+        ctor_ptys: vec.Vec::<u32>.new(),
+        lay_st: vec.Vec::<u8>.new(),
+        lay_sz: vec.Vec::<u64>.new(),
+        lay_al: vec.Vec::<u64>.new(),
+    };
     let mut sg = Sigs.{
         cx: cx,
         sflags: col.filled(n, 0u16),
@@ -2045,25 +2087,32 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
             }
         }
     }
-    // 3. aliases, consts, statics, and the field types of structs without generic params in
-    // dependency rounds (a const's value needs the field types of the structs it holds by value)
+    // 3. aliases, consts, statics, structs, enums, and const constructors in dependency rounds
+    // (a const's or static's value needs the field and variant types of the ADTs it constructs
+    // or projects, and the signatures of the const constructors it calls)
+    let (m_keys, m_ids) = layout.members(ds);
+    let mut tup_lo = col.filled(n, NONE);
+    let mut tup_n = col.filled(n, 0u32);
+    let mut tup_pool = vec.Vec::<u32>.new();
     let mut pend = vec.Vec::<u32>.new();
     for d in 0..n {
         let k = ds.kind.as_slice()[d];
-        let plain = k == decls.DK_STRUCT && sg.cx.gens.lo.as_slice()[d] == sg.cx.gens.lo.as_slice()[d + 1];
-        if (k == decls.DK_TYPE_ALIAS || k == decls.DK_CONST || k == decls.DK_STATIC || plain) && decl_row(tree, ds, d) != NONE { pend.push(d as% u32); }
+        let in_r3 = k == decls.DK_TYPE_ALIAS || k == decls.DK_CONST || k == decls.DK_STATIC || k == decls.DK_STRUCT || k == decls.DK_ENUM || sg.cx.is_const_ctor(d as% u32);
+        if in_r3 && decl_row(tree, ds, d) != NONE { pend.push(d as% u32); }
     }
     let mut done = col.filled(n, false);
     let mut round = vec.Vec::<u32>.new();
     let mut seen = col.filled(n, 0u32);
     let mut typed = col.filled(n, false);
+    let mut bad_view = col.filled(n, false);
     let mut stamp: u32 = 0;
     loop {
         round.clear();
         for j in 0..pend.len() {
             let d = pend.as_slice()[j];
             if done.as_slice()[d as usize] { continue; }
-            if deps_done(&sg.cx, ds, done.as_slice(), ds.item.as_slice()[d as usize]) { round.push(d); }
+            let ready = if sg.cx.is_const_ctor(d) then ctor_deps_done(&sg.cx, tree, ds, done.as_slice(), d) else deps_done(&sg.cx, ds, done.as_slice(), ds.item.as_slice()[d as usize]);
+            if ready { round.push(d); }
         }
         if round.len() == 0 { break; }
         let mut moved = false;
@@ -2071,12 +2120,15 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
             let d = round.as_slice()[j];
             let h0 = sg.cx.hits;
             let mut ok = true;
+            let dk = ds.kind.as_slice()[d as usize];
             lw.cur = d;
-            if ds.kind.as_slice()[d as usize] == decls.DK_STRUCT {
-                struct_fields_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, d);
+            if dk == decls.DK_STRUCT || dk == decls.DK_ENUM {
+                adt_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, m_keys.as_slice(), m_ids.as_slice(), &mut tup_lo, &mut tup_n, &mut tup_pool, d);
+            } else if sg.cx.is_const_ctor(d) {
+                ctor_sig_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, d);
             } else {
                 stamp = stamp + 1;
-                ok = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), stamp, d, false);
+                ok = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, false);
             }
             if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
             if ok {
@@ -2095,11 +2147,11 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     for j in 0..pend.len() {
         let d = pend.as_slice()[j];
         let k = ds.kind.as_slice()[d as usize];
-        if done.as_slice()[d as usize] || k == decls.DK_TYPE_ALIAS || k == decls.DK_STRUCT { continue; }
+        if done.as_slice()[d as usize] || k == decls.DK_TYPE_ALIAS || k == decls.DK_STRUCT || k == decls.DK_ENUM || sg.cx.is_const_ctor(d) { continue; }
         let h0 = sg.cx.hits;
         stamp = stamp + 1;
         lw.cur = d;
-        let _ = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), stamp, d, true);
+        let _ = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, true);
         if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
         if has_value(ds.kind.as_slice()[d as usize]) { sg.cx.consts.state.as_mut_slice()[d as usize] = consteval.CV_FAIL; }
     }
@@ -2165,7 +2217,15 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
             continue;
         }
         lw.cur = owner_adt(ds, d as% u32);
-        let early = k == decls.DK_FIELD && sg.sflags.as_slice()[d] & SF_BUILT != 0;
+        let early = (k == decls.DK_FIELD || k == decls.DK_VARIANT) && sg.sflags.as_slice()[d] & SF_BUILT != 0;
+        if early && k == decls.DK_VARIANT && ds.flags.as_slice()[d] & decls.F_TUPLE != 0 {
+            let tlo = tup_lo.as_slice()[d] as usize;
+            let tn = tup_n.as_slice()[d] as usize;
+            sg.params.push_row(&tup_pool.as_slice()[tlo..tlo + tn]);
+            sg.rfrom.push_row(empty64.as_slice());
+            sg.pfrom.push_row(empty64.as_slice());
+            continue;
+        }
         if g != NONE && (k == decls.DK_FIELD || k == decls.DK_VARIANT) && !early {
             let h0 = sg.cx.hits;
             field_or_variant(&mut sg, &mut lw, ds, nm, set, t, cut, tree, d, g);
@@ -2417,37 +2477,228 @@ fn owner_adt(ds: &decls.Decls, d: u32) -> u32 {
     return d;
 }
 
-fn struct_fields_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32) {
-    let (lo, hi) = consteval.fields_of(&mut sg.cx, ds, d);
-    for k in lo..hi {
-        let f = sg.cx.sf_pool.as_slice()[k] as usize;
-        let g = decl_row(tree, ds, f);
-        if g == NONE || sg.sflags.as_slice()[f] & SF_BUILT != 0 { continue; }
-        let h0 = sg.cx.hits;
-        field_or_variant(sg, lw, ds, nm, set, t, cut, tree, f, g);
-        if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[f] = true; }
-    }
+fn known_by_path(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, kt: &known.Table, path: &str) -> u32 {
+    let k = kt.find(mem.str_bytes(path));
+    if k == NONE { return NONE; }
+    return known_decl(fl, md, ds, nm, kt, k as usize);
 }
 
-// Whether the value of a const of type ty with initializer row e (item it) needs the field types
-// of a struct not done yet: one it holds by value (through arrays, tuples, and fields), from its
-// type or a struct literal it writes, as the evaluator reads them. `seen` marks the structs
-// walked with `stamp`.
-fn waits_on_struct(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, done: &[bool], seen: &mut [u32], stamp: u32, it: u32, e: usize, ty: u32) -> bool {
+pub fn enum_variant_pos(ds: &decls.Decls, nm: &intern.Interned, e: u32, name: &str) -> u32 {
+    if e == NONE { return NONE; }
+    let s = modules.lookup(&nm.tab, mem.str_bytes(name));
+    if s == NONE { return NONE; }
+    let key = search.pair(e, s);
+    let j = search.lower_bound(ds.mem_key.as_slice(), key);
+    if j >= ds.mem_key.len() || ds.mem_key.as_slice()[j] != key { return NONE; }
+    return ds.index.as_slice()[ds.mem_decl.as_slice()[j] as usize];
+}
+
+fn ctor_deps_done(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done: &[bool], d: u32) -> bool {
+    let it = ds.item.as_slice()[d as usize];
+    let dn = ds.node.as_slice()[d as usize];
+    if it == NONE || dn == NONE { return true; }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let hi_n = dn as usize;
+    let lo_n = hi_n - tree.size.as_slice()[base + hi_n] as usize;
+    if !range_deps_done(cx, ds, done, it, lo_n as% u32, hi_n as% u32, true) { return false; }
+    let p = ds.parent.as_slice()[d as usize];
+    if p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_IMPL {
+        let sn = ds.impl_self_ty.as_slice()[p as usize];
+        if sn != NONE {
+            let shi = sn as usize;
+            let slo = shi - tree.size.as_slice()[base + shi] as usize;
+            if !range_deps_done(cx, ds, done, it, slo as% u32, shi as% u32, true) { return false; }
+        }
+    }
+    return true;
+}
+
+fn range_deps_done(cx: &consteval.Cx, ds: &decls.Decls, done: &[bool], it: u32, lo_n: u32, hi_n: u32, check_adts: bool) -> bool {
+    let lo = search.lower_bound(cx.uses.key.as_slice(), search.pair(it, lo_n));
+    let hi = search.upper_bound(cx.uses.key.as_slice(), search.pair(it, hi_n));
+    for k in lo..hi {
+        if cx.uses.tag.as_slice()[k] != resolve.TAG_DECL { continue; }
+        let u = cx.uses.target.as_slice()[k] as usize;
+        let dk = ds.kind.as_slice()[u];
+        if (dk == decls.DK_TYPE_ALIAS || dk == decls.DK_CONST) && !done[u] { return false; }
+        if check_adts {
+            if (dk == decls.DK_STRUCT || dk == decls.DK_ENUM) && !done[u] { return false; }
+            if dk == decls.DK_VARIANT {
+                let par = ds.parent.as_slice()[u];
+                if par != NONE && !done[par as usize] { return false; }
+            }
+            if cx.is_const_ctor(u as% u32) && !done[u] { return false; }
+        }
+    }
+    return true;
+}
+
+fn ctor_sig_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32) {
+    let ci = sg.cx.find_ctor(d);
+    if ci == NONE { return; }
+    let it = ds.item.as_slice()[d as usize];
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let g = base + ds.node.as_slice()[d as usize] as usize;
+    let save_cnt = lw.counting;
+    lw.counting = false;
+    let mut st = NONE;
+    let par = ds.parent.as_slice()[d as usize];
+    if par != NONE && ds.kind.as_slice()[par as usize] == decls.DK_IMPL {
+        let sn = ds.impl_self_ty.as_slice()[par as usize];
+        let psc = scope_of(&sg.cx, ds, par, NONE);
+        st = if sn == NONE then ERR else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, base + sn as usize, false, psc);
+    }
+    let sc = scope_of(&sg.cx, ds, d, st);
+    let plo = sg.cx.ctor_ptys.len() as% u32;
+    let mut pn_cnt: u32 = 0;
+    let pn = child(tree, base, g, K_PARAMS);
+    if pn != NONE {
+        let ks = tree.kids.row(pn as usize);
+        for j in 0..ks.len() {
+            let c = base + ks[j] as usize;
+            if kind(tree, c) != K_PARAM { continue; }
+            let tn = child(tree, base, c, K_TYPE);
+            let pty = if tn == NONE then ERR else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, tn as usize, false, sc);
+            sg.cx.ctor_ptys.push(pty);
+            pn_cnt = pn_cnt + 1;
+        }
+    }
+    let rc = child(tree, base, g, K_RET_CLAUSE);
+    let ret_n = if rc == NONE then NONE else child(tree, base, rc as usize, K_TYPE);
+    let ret = if ret_n == NONE then sg.cx.tab.unit() else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, ret_n as usize, true, sc);
+    lw.counting = save_cnt;
+    sg.cx.ctor_plo.as_mut_slice()[ci as usize] = plo;
+    sg.cx.ctor_pn.as_mut_slice()[ci as usize] = pn_cnt;
+    sg.cx.ctor_ret.as_mut_slice()[ci as usize] = ret;
+}
+
+fn adt_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, m_keys: &[u64], m_ids: &[u32], tup_lo: &mut vec.Vec<u32>, tup_n: &mut vec.Vec<u32>, tup_pool: &mut vec.Vec<u32>, d: u32) {
+    let dk = ds.kind.as_slice()[d as usize];
+    let vlo = sg.cx.var_decl.len() as% u32;
+    if dk == decls.DK_STRUCT {
+        let (lo, hi) = consteval.fields_of(&mut sg.cx, ds, d);
+        let flo = sg.cx.fld_ty.len() as% u32;
+        for k in lo..hi {
+            let f = sg.cx.sf_pool.as_slice()[k] as usize;
+            let g = decl_row(tree, ds, f);
+            if g != NONE && sg.sflags.as_slice()[f] & SF_BUILT == 0 {
+                let h0 = sg.cx.hits;
+                field_or_variant(sg, lw, ds, nm, set, t, cut, tree, f, g);
+                if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[f] = true; }
+                if sg.cx.wait.as_slice()[f] { sg.cx.wait.as_mut_slice()[d as usize] = true; }
+            }
+            sg.cx.fld_name.push(ds.name.as_slice()[f]);
+            sg.cx.fld_ty.push(sg.cx.ty.as_slice()[f]);
+        }
+        sg.cx.var_decl.push(d);
+        sg.cx.var_shape.push(consteval.VS_RECORD);
+        sg.cx.var_flo.push(flo);
+        sg.cx.var_fn.push((hi - lo) as% u32);
+        sg.cx.adt_vlo.as_mut_slice()[d as usize] = vlo;
+        sg.cx.adt_vn.as_mut_slice()[d as usize] = 1;
+        return;
+    }
+    let sc = scope_of(&sg.cx, ds, d, NONE);
+    let (lo, hi) = layout.run_of(m_keys, d);
+    let mut nv: u32 = 0;
+    for j in lo..hi {
+        let v = m_ids[j];
+        let vu = v as usize;
+        if ds.kind.as_slice()[vu] != decls.DK_VARIANT { continue; }
+        let flo = sg.cx.fld_ty.len() as% u32;
+        let mut fn_cnt: u32 = 0;
+        let vf = ds.flags.as_slice()[vu];
+        let mut vshape = consteval.VS_UNIT;
+        if vf & decls.F_TUPLE != 0 {
+            vshape = consteval.VS_TUPLE;
+            let vg = decl_row(tree, ds, vu);
+            let tlo = tup_pool.len() as% u32;
+            if vg != NONE {
+                let it = ds.item.as_slice()[vu];
+                let base = tree.item_node.as_slice()[it as usize] as usize;
+                let ks = tree.kids.row(vg as usize);
+                let h0 = sg.cx.hits;
+                for q in 0..ks.len() {
+                    let c = base + ks[q] as usize;
+                    if kind(tree, c) != K_TYPE { continue; }
+                    let ty = lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, c, false, sc);
+                    tup_pool.push(ty);
+                    sg.cx.fld_name.push(NONE);
+                    sg.cx.fld_ty.push(ty);
+                    fn_cnt = fn_cnt + 1;
+                    if ds.flags.as_slice()[d as usize] & decls.F_VIEW == 0 && ty != ERR && is_view_in(&sg.cx, ds, ty, consteval.no_scope()) {
+                        let (slo, shi) = span_of(tree, t, cut, c);
+                        sg.rows.add(D_E0410, it, slo, shi, NONE, d, ty, sc);
+                    }
+                }
+                if sg.cx.hits > h0 {
+                    sg.cx.wait.as_mut_slice()[vu] = true;
+                    sg.cx.wait.as_mut_slice()[d as usize] = true;
+                }
+            }
+            tup_lo.as_mut_slice()[vu] = tlo;
+            tup_n.as_mut_slice()[vu] = fn_cnt;
+            sg.sflags.as_mut_slice()[vu] = SF_BUILT;
+        } else {
+            let (a, b) = layout.run_of(m_keys, v);
+            let mut has_rec = vf & decls.F_RECORD != 0;
+            for x in a..b {
+                let f = m_ids[x] as usize;
+                if ds.kind.as_slice()[f] != decls.DK_FIELD { continue; }
+                has_rec = true;
+                let fg = decl_row(tree, ds, f);
+                if fg != NONE && sg.sflags.as_slice()[f] & SF_BUILT == 0 {
+                    let h0 = sg.cx.hits;
+                    field_or_variant(sg, lw, ds, nm, set, t, cut, tree, f, fg);
+                    if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[f] = true; }
+                    if sg.cx.wait.as_slice()[f] { sg.cx.wait.as_mut_slice()[d as usize] = true; }
+                }
+                sg.cx.fld_name.push(ds.name.as_slice()[f]);
+                sg.cx.fld_ty.push(sg.cx.ty.as_slice()[f]);
+                fn_cnt = fn_cnt + 1;
+            }
+            if has_rec { vshape = consteval.VS_RECORD; }
+        }
+        sg.cx.var_decl.push(v);
+        sg.cx.var_shape.push(vshape);
+        sg.cx.var_flo.push(flo);
+        sg.cx.var_fn.push(fn_cnt);
+        nv = nv + 1;
+    }
+    sg.cx.adt_vlo.as_mut_slice()[d as usize] = vlo;
+    sg.cx.adt_vn.as_mut_slice()[d as usize] = nv;
+}
+
+fn waits_on_adt(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, done: &[bool], seen: &mut [u32], stamp: u32, it: u32, e: usize, ty: u32) -> bool {
     let cx = &sg.cx;
     let base = tree.item_node.as_slice()[it as usize] as usize;
+    let elo = (e - tree.size.as_slice()[e] as usize - base) as% u32;
+    let ehi = (e - base) as% u32;
+    let ulo = search.lower_bound(cx.uses.key.as_slice(), search.pair(it, elo));
+    let uhi = search.upper_bound(cx.uses.key.as_slice(), search.pair(it, ehi));
     let mut stack = vec.Vec::<u32>.new();
     let mut adts = vec.Vec::<u32>.new();
+    let mut seen_ty = umap.Map.new();
     stack.push(ty);
-    for r in e - tree.size.as_slice()[e] as usize..e + 1 {
-        if kind(tree, r) != K_STRUCT_LIT { continue; }
-        let p = cx.parent.as_slice()[r] as usize;
-        let head = base + tree.kids.row(p)[0] as usize;
-        // the struct the path before `.{` names
-        let last = tree.tok.as_slice()[r] - 1;
-        let u = cx.uses.at_end(it, (head - base) as% u32, t.start.as_slice()[last as usize]);
-        if u == NONE || cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { continue; }
-        adts.push(cx.uses.target.as_slice()[u as usize]);
+    if cx.t_option != NONE && !done[cx.t_option as usize] {
+        for r in e - tree.size.as_slice()[e] as usize..e + 1 {
+            if kind(tree, r) == node_kinds.KIND_CAST { adts.push(cx.t_option); }
+        }
+    }
+    for k in ulo..uhi {
+        if cx.uses.tag.as_slice()[k] != resolve.TAG_DECL { continue; }
+        let u = cx.uses.target.as_slice()[k];
+        let uk = ds.kind.as_slice()[u as usize];
+        if cx.is_const_ctor(u) {
+            if !done[u as usize] { return true; }
+            continue;
+        }
+        if uk == decls.DK_STRUCT || uk == decls.DK_ENUM {
+            adts.push(u);
+        } else if uk == decls.DK_VARIANT {
+            let par = ds.parent.as_slice()[u as usize];
+            if par != NONE { adts.push(par); }
+        }
     }
     loop {
         let mut sd = NONE;
@@ -2457,7 +2708,8 @@ fn waits_on_struct(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, 
         } else if stack.len() > 0 {
             let x = stack.as_slice()[stack.len() - 1];
             stack.truncate(stack.len() - 1);
-            if x == ERR || x == NONE { continue; }
+            if x == ERR || x == NONE || seen_ty.get(x as u64) != NONE { continue; }
+            let _ = seen_ty.insert(x as u64, 1);
             let tag = cx.tab.tag_of(x);
             if tag == types.TK_ARRAY {
                 stack.push(cx.tab.a_of(x));
@@ -2467,29 +2719,36 @@ fn waits_on_struct(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, 
                 stack.extend_from_slice(cx.tab.x(x));
                 continue;
             }
-            if tag != types.TK_ADT || cx.tab.x(x).len() != 0 { continue; }
+            if tag != types.TK_ADT { continue; }
+            for q in 0..cx.tab.x(x).len() {
+                if q % 3 == 0 && cx.tab.x(x)[q] == types.GA_TYPE { stack.push(cx.tab.x(x)[q + 1]); }
+            }
             sd = cx.tab.a_of(x);
         } else {
             return false;
         }
-        if ds.kind.as_slice()[sd as usize] != decls.DK_STRUCT || cx.gens.lo.as_slice()[sd as usize] != cx.gens.lo.as_slice()[sd as usize + 1] || seen[sd as usize] == stamp { continue; }
+        let sdk = ds.kind.as_slice()[sd as usize];
+        if (sdk != decls.DK_STRUCT && sdk != decls.DK_ENUM) || seen[sd as usize] == stamp { continue; }
         seen[sd as usize] = stamp;
         if !done[sd as usize] { return true; }
-        let lo = cx.sf_lo.as_slice()[sd as usize] as usize;
-        for k in lo..lo + cx.sf_n.as_slice()[sd as usize] as usize {
-            stack.push(cx.ty.as_slice()[cx.sf_pool.as_slice()[k] as usize]);
+        let vlo = cx.adt_vlo.as_slice()[sd as usize];
+        if vlo == NONE { continue; }
+        let vn = cx.adt_vn.as_slice()[sd as usize];
+        for v in 0..vn {
+            let flo = cx.var_flo.as_slice()[vlo as usize + v as usize] as usize;
+            let fn_ = cx.var_fn.as_slice()[vlo as usize + v as usize] as usize;
+            for f in 0..fn_ {
+                stack.push(cx.fld_ty.as_slice()[flo + f]);
+            }
         }
     }
 }
 
-// Whether a decl of kind k has a value its initializer gives: a const or a static.
 fn has_value(k: u8) -> bool {
     return k == decls.DK_CONST || k == decls.DK_STATIC;
 }
 
-// An alias target, or a const's or static's type and value: false when the value waits on a
-// struct (`waits_on_struct`, unless `force`: a cycle's leftovers), nothing kept.
-fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, done: &[bool], seen: &mut [u32], typed: &mut [bool], stamp: u32, d: u32, force: bool) -> bool {
+fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, done: &[bool], seen: &mut [u32], typed: &mut [bool], bad_view: &mut [bool], stamp: u32, d: u32, force: bool) -> bool {
     let du = d as usize;
     let it = ds.item.as_slice()[du];
     let base = tree.item_node.as_slice()[it as usize] as usize;
@@ -2504,45 +2763,36 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
         return true;
     }
     let e = expr_child(tree, base, g);
-    // the type once (a const that waits keeps it for its next round)
     if !typed[du] {
         typed[du] = true;
         let ty = if tn == NONE then ERR else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, tn as usize, false, consteval.no_scope());
         sg.cx.ty.as_mut_slice()[du] = ty;
         sg.cx.consts.ty.as_mut_slice()[du] = ty;
-        // E0413: no reference or view, but a `&str` a string literal or such a const gives
         if ty != ERR && is_view_in(&sg.cx, ds, ty, consteval.no_scope()) && !(is_ref_str(&sg.cx.tab, ty) && e != NONE && static_str(&sg.cx, tree, t, nm, ds, it, base, e as usize)) {
             let (lo, hi) = span_of(tree, t, cut, tn as usize);
             sg.rows.add(D_E0413, it, lo, hi, NONE, d, ty, consteval.no_scope());
+            bad_view[du] = true;
         }
     }
     let ty = sg.cx.ty.as_slice()[du];
     if !has_value(k) { return true; }
-    if e == NONE || consteval.has_error(&sg.cx.tab, ty) {
+    if e == NONE || consteval.has_error(&sg.cx.tab, ty) || bad_view[du] {
         sg.cx.consts.state.as_mut_slice()[du] = consteval.CV_FAIL;
         return true;
     }
-    if !force && waits_on_struct(sg, ds, tree, t, done, seen, stamp, it, e as usize, ty) { return false; }
-    if !consteval.evaluable(&mut sg.cx, ds, ty) {
-        sg.cx.consts.state.as_mut_slice()[du] = consteval.CV_UNSUP;
-        return true;
-    }
+    if !force && waits_on_adt(sg, ds, tree, done, seen, stamp, it, e as usize, ty) { return false; }
     sg.cx.sc = consteval.no_scope();
     let n_rep = sg.cx.rep.len();
-    let (st, _, neg, mag) = consteval.eval(&mut sg.cx, tree, t, nm, set, cut, ds, it, e as usize, ty);
-    if k == decls.DK_STATIC {
-        sg.cx.rep.truncate(n_rep);
-    } else if st == consteval.CV_LAYOUT {
+    let (st, _, neg, mag, vid) = consteval.eval_keep(&mut sg.cx, tree, t, nm, set, cut, ds, it, e as usize, ty);
+    if st == consteval.CV_LAYOUT {
         sg.cx.hits = sg.cx.hits + 1;
     }
+    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && sg.cx.dfr.code == consteval.EV_DATA_SIZE then sg.cx.dfr else consteval.no_defer();
     let c = &mut sg.cx.consts;
     c.state.as_mut_slice()[du] = st;
     c.neg.as_mut_slice()[du] = neg;
     c.mag.as_mut_slice()[du] = mag;
-    if st == consteval.CV_OK && c.at_lo != NONE {
-        c.alo.as_mut_slice()[du] = c.at_lo;
-        c.an.as_mut_slice()[du] = c.at_n;
-        c.arep.as_mut_slice()[du] = c.at_rep;
-    }
+    c.val.as_mut_slice()[du] = vid;
+    c.dfr.as_mut_slice()[du] = dfr;
     return true;
 }

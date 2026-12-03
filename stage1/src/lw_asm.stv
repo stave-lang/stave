@@ -20,6 +20,7 @@
 //
 // Nothing is written into the module until every answer of another part (a path, features,
 // a header, an ADT's fields) is in: a part not written leaves the module unassembled.
+import consteval;
 import decls;
 import diag_kinds;
 import lw;
@@ -366,7 +367,7 @@ impl lw.Lower {
             first.as_mut_slice()[j] = nf;
             nf = nf + (if done == lw_job_st.D_REFUSED then 1u32 else (hi - lo) as% u32);
         }
-        let str_map = string_table(m, &self.jobs);
+        let str_map = string_table(m, &self.jobs, x, self.st_decl.as_slice());
         let intr_map = intrinsic_rows(m, &self.jobs);
         let names = file_names(x);
         // the fns, in columns of their own until they replace the raw fns
@@ -1122,27 +1123,74 @@ fn inst_order(a: &Asm, jobs: &lw_job_st.Jobs) -> vec.Vec<u32> {
     return out;
 }
 
-// The module's strings: every string of the jobs, sorted by (xxHash32, bytes), each once. Per
-// row of the jobs' string pool its row in the module.
-fn string_table(m: &mut model.Module, jobs: &lw_job_st.Jobs) -> vec.Vec<u32> {
-    let n = jobs.st_lo.len();
-    let mut h = vec.Vec::<u32>.with_capacity(n);
-    for k in 0..n {
+// The module's strings: every string of the jobs and static initializers, sorted by
+// (xxHash32, bytes), each once. Per row of the jobs' string pool its row in the module.
+fn string_table(m: &mut model.Module, jobs: &lw_job_st.Jobs, x: &lw.In, st_decl: &[u32]) -> vec.Vec<u32> {
+    let nj = jobs.st_lo.len();
+    let pool = &x.sg.cx.consts;
+    let mut static_vids = vec.Vec::<u32>.new();
+    if pool.v_kind.len() > 0 && st_decl.len() > 0 {
+        let mut seen = col.filled(pool.v_kind.len(), false);
+        let mut stk = vec.Vec::<u32>.new();
+        for s in 0..st_decl.len() {
+            let root = consteval.const_val_id(&x.sg.cx, st_decl[s]);
+            if root != NONE && (root as usize) < pool.v_kind.len() { stk.push(root); }
+        }
+        while stk.len() > 0 {
+            let top = stk.len() - 1;
+            let v = stk.as_slice()[top];
+            stk.truncate(top);
+            if v == NONE || (v as usize) >= pool.v_kind.len() { continue; }
+            let k = pool.kind_of(v);
+            if k == consteval.VK_STR {
+                static_vids.push(v);
+                continue;
+            }
+            if seen.as_slice()[v as usize] { continue; }
+            seen.as_mut_slice()[v as usize] = true;
+            if k == consteval.VK_REP {
+                let (el, _) = pool.rep_parts(v);
+                if el != NONE { stk.push(el); }
+            } else if k == consteval.VK_AGG {
+                let kids = pool.agg_kids(v);
+                let mut q = kids.len();
+                while q > 0 {
+                    q = q - 1;
+                    stk.push(kids[q]);
+                }
+            } else if k == consteval.VK_VARIANT {
+                let (_, kids) = pool.variant_parts(v);
+                let mut q = kids.len();
+                while q > 0 {
+                    q = q - 1;
+                    stk.push(kids[q]);
+                }
+            }
+        }
+    }
+    let total = nj + static_vids.len();
+    let mut h = vec.Vec::<u32>.with_capacity(total);
+    for k in 0..nj {
         h.push(xxhash.hash32(jobs.str_of(k), 0));
     }
-    let order = text.sorted(n, fn(p: u32, q: u32) -> bool {
+    for k in 0..static_vids.len() {
+        h.push(xxhash.hash32(pool.str_bytes(static_vids.as_slice()[k]), 0));
+    }
+    let order = text.sorted(total, fn(p: u32, q: u32) -> bool {
         let hp = h.as_slice()[p as usize];
         let hq = h.as_slice()[q as usize];
         if hp != hq { return hp < hq; }
-        return text.cmp(jobs.str_of(p as usize), jobs.str_of(q as usize)) < 0;
+        let bp = if (p as usize) < nj then jobs.str_of(p as usize) else pool.str_bytes(static_vids.as_slice()[p as usize - nj]);
+        let bq = if (q as usize) < nj then jobs.str_of(q as usize) else pool.str_bytes(static_vids.as_slice()[q as usize - nj]);
+        return text.cmp(bp, bq) < 0;
     });
-    let mut map = col.filled(n, NONE);
+    let mut map = col.filled(nj, NONE);
     for k in 0..order.len() {
         let s = order.as_slice()[k] as usize;
-        let b = jobs.str_of(s);
+        let b = if s < nj then jobs.str_of(s) else pool.str_bytes(static_vids.as_slice()[s - nj]);
         let r = m.strs.rows();
         if r == 0 || !m.strs.row(r - 1).eq(b) { m.strs.push_row(b); }
-        map.as_mut_slice()[s] = (m.strs.rows() - 1) as% u32;
+        if s < nj { map.as_mut_slice()[s] = (m.strs.rows() - 1) as% u32; }
     }
     return map;
 }

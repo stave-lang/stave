@@ -165,8 +165,7 @@ impl lw.Lower {
         }
         if dk == decls.DK_CONST {
             let (cst, cty, neg, mag) = consteval.const_value(&x.sg.cx, d);
-            let (alo, _, _) = consteval.const_leaves(&x.sg.cx, d);
-            if cst != consteval.CV_OK || alo != NONE || !mb_core.is_ty(cty) || (cty as usize) >= self.tab.len() {
+            if cst != consteval.CV_OK || !mb_core.is_ty(cty) || (cty as usize) >= self.tab.len() {
                 return (lw_pat_st.TOP_COMPLEX, 0, 0);
             }
             let ctag = self.tab.tag_of(cty);

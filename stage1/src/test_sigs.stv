@@ -210,11 +210,11 @@ test fn float_and_char_values() {
     debug.assert(value_is(&o, &sg, "C1", false, 122) && value_is(&o, &sg, "C2", false, 98) && value_is(&o, &sg, "N1", false, 2), "chars and their casts");
     debug.assert(value_is(&o, &sg, "N2", false, 0) && value_is(&o, &sg, "N3", false, 127) && value_is(&o, &sg, "N4", true, 2), "`as|` from a float saturates and truncates");
     debug.assert(value_is(&o, &sg, "N5", false, 2) && value_is(&o, &sg, "B1", false, 1) && value_is(&o, &sg, "B2", false, 1), "`bool` to int, NaN != NaN, char order");
-    let (lo, n, _) = consteval.const_leaves(&sg.cx, o.item(o.module("main"), "AG"));
-    debug.assert(lo != NONE && n == 2 && sg.cx.consts.pmag.as_slice()[lo as usize] == 0x3fc0_0000 && sg.cx.consts.pmag.as_slice()[lo as usize + 1] == 113, "a tuple of a float and a char");
+    let ag_v = consteval.const_val_id(&sg.cx, o.item(o.module("main"), "AG"));
+    let ag_kids = sg.cx.consts.agg_kids(ag_v);
+    debug.assert(ag_v != NONE && ag_kids.len() == 2 && sg.cx.consts.scalar_of(ag_kids[0]).1 == 0x3fc0_0000 && sg.cx.consts.scalar_of(ag_kids[1]).1 == 113, "a tuple of a float and a char");
     debug.assert(fails(&o, &sg, "BAD1") && fails(&o, &sg, "BAD2") && fails(&o, &sg, "BAD3") && fails(&o, &sg, "BAD4"), "an infinite literal, an operator floats lack, a lossy `as`, an int literal for a float");
-    let (st, _, _) = const_of(&o, &sg, "U16");
-    debug.assert(st == consteval.CV_UNSUP, "an `f16` value is not held");
+    debug.assert(value_is(&o, &sg, "U16", false, 0x3c00), "an `f16` value is its IEEE bits");
     let (_, lg) = build("fn f(a: [u8; 1.0], b: [u8; (true + true) as usize], c: [u8; 1e400f64 as| usize]) {}\nfn main() -> i32 { return 0; }\n");
     let r = &lg.cx.rep;
     debug.assert(r.len() == 3 && r.code.as_slice()[0] == consteval.EV_MISMATCH && r.x.as_slice()[0] == consteval.LIT_FLOAT, "a float literal where a length is expected");
@@ -235,20 +235,23 @@ test fn float_literal_checks() {
 }
 
 test fn static_values() {
-    let src = "struct T2 { x: u32 }\nstruct P { a: u8, b: u16 }\nconst C: u32 = 5;\nconst OVER: u8 = 255 + 1;\nstatic S1: u32 = 7;\nstatic S2: u32 = C * 2;\nstatic S3: u32 = S1;\nstatic OV: u8 = 255 + 1;\nstatic OPT: Option<u32> = Option.None;\nstatic SZ: usize = size_of::<T2>();\nstatic AG: P = P.{ a: 1, b: 2 };\nstatic REP: [u32; 3] = [C; 3];\nfn main() -> i32 { return 0; }\n";
+    let src = "struct T2 { x: u32 }\nstruct P { a: u8, b: u16 }\nconst C: u32 = 5;\nconst OVER: u8 = 255 + 1;\nconst A: [u8; 2] = [1, 2];\nstatic S1: u32 = 7;\nstatic S2: u32 = C * 2;\nstatic S3: u32 = S1;\nstatic OV: u8 = 255 + 1;\nstatic BAD: u8 = A[3];\nstatic OPT: Option<u32> = Option.None;\nstatic SZ: usize = size_of::<T2>();\nstatic AG: P = P.{ a: 1, b: 2 };\nstatic REP: [u32; 3] = [C; 3];\nfn main() -> i32 { return 0; }\n";
     let (o, sg) = build(src);
     debug.assert(value_is(&o, &sg, "S1", false, 7) && value_is(&o, &sg, "S2", false, 10), "a static's value, also of a const");
     debug.assert(fails(&o, &sg, "S3"), "a static is no const operand");
     debug.assert(fails(&o, &sg, "OV") && fails(&o, &sg, "OVER"), "an overflow has no value");
     let (st, _, _) = const_of(&o, &sg, "OPT");
-    debug.assert(st == consteval.CV_UNSUP, "a value the evaluator holds none of");
+    let opt_v = consteval.const_val_id(&sg.cx, o.item(o.module("main"), "OPT"));
+    debug.assert(st == consteval.CV_OK && sg.cx.consts.kind_of(opt_v) == consteval.VK_VARIANT && sg.cx.consts.variant_parts(opt_v).1.len() == 0, "an enum unit variant value");
     debug.assert(value_is(&o, &sg, "SZ", false, 4) && sg.cx.skip == consteval.CV_NONE, "a static's layout request is decided");
-    let (lo, n, rep) = consteval.const_leaves(&sg.cx, o.item(o.module("main"), "AG"));
-    debug.assert(lo != NONE && n == 2 && !rep && sg.cx.consts.pmag.as_slice()[lo as usize + 1] == 2, "a struct value's leaves");
-    let (rl, rn, rr) = consteval.const_leaves(&sg.cx, o.item(o.module("main"), "REP"));
-    debug.assert(rl != NONE && rn == 1 && rr && sg.cx.consts.pmag.as_slice()[rl as usize] == 5, "a repeat keeps one element");
-    // the const's overflow is reported, the static's is not
-    debug.assert(sg.cx.rep.len() == 1 && sg.cx.rep.code.as_slice()[0] == consteval.EV_RANGE, "a static's evaluation reports nothing");
+    let ag_v = consteval.const_val_id(&sg.cx, o.item(o.module("main"), "AG"));
+    let ag_kids = sg.cx.consts.agg_kids(ag_v);
+    debug.assert(ag_v != NONE && ag_kids.len() == 2 && sg.cx.consts.scalar_of(ag_kids[1]).1 == 2, "a struct value's fields");
+    let rep_v = consteval.const_val_id(&sg.cx, o.item(o.module("main"), "REP"));
+    let (rep_el, rep_n) = sg.cx.consts.rep_parts(rep_v);
+    debug.assert(rep_v != NONE && sg.cx.consts.kind_of(rep_v) == consteval.VK_REP && rep_n == 3 && sg.cx.consts.scalar_of(rep_el).1 == 5, "a repeat keeps one element");
+    // const and static overflows and out-of-bounds indices are reported
+    debug.assert(sg.cx.rep.len() == 3 && sg.cx.rep.code.as_slice()[0] == consteval.EV_RANGE && sg.cx.rep.code.as_slice()[1] == consteval.EV_RANGE && sg.cx.rep.code.as_slice()[2] == consteval.EV_INDEX, "const and static E0203 reported");
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
