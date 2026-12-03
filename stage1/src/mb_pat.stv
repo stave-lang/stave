@@ -34,6 +34,7 @@
 // `Frozen`, which no row answers.
 import bkinds;
 import consteval;
+import decls;
 import generated.node_kinds;
 import generated.terminals;
 import mb;
@@ -41,6 +42,7 @@ import mb_core;
 import mb_place;
 import mir;
 import pat_shape;
+import resolve;
 import tc_facts;
 import tc_rows;
 import ir.types;
@@ -320,7 +322,7 @@ impl mb.Builder {
             let a = x.tree.tok.as_slice()[q];
             let ak = consteval.tk(x.t, a);
             if ak == terminals.T_UNDERSCORE { continue; }
-            let (name, pe) = self.name_or_path(x, q);
+            let (name, pe) = pat_shape.name_or_path(x.tree, x.t, q);
             if name {
                 if self.bind_name(x, m, q, pl, md, top, flags) { took = true; }
                 continue;
@@ -755,7 +757,7 @@ impl mb.Builder {
             let a = x.tree.tok.as_slice()[q];
             let ak = consteval.tk(x.t, a);
             if ak == terminals.T_UNDERSCORE { continue; }
-            let (name, pe) = self.name_or_path(x, q);
+            let (name, pe) = pat_shape.name_or_path(x.tree, x.t, q);
             if name { return true; }
             let ks = x.tree.kids.row(q);
             if ks.len() > 0 && consteval.kind(x.tree, self.base + ks[0] as usize) == K_LITERAL { return true; }
