@@ -40,6 +40,7 @@ pub struct St {
     // Cached const-evaluation context populated from `x.sg.cx` for non-generic type constants.
     pub ev: consteval.Cx,
     pub ev_ready: bool,
+    pub lt_lay_wait: bool,
 }
 
 fn empty_ev() -> consteval.Cx {
@@ -76,11 +77,29 @@ fn empty_ev() -> consteval.Cx {
         dfr: consteval.no_defer(),
         typing_only: false,
         stop: consteval.NONE,
-        leaf_memo: vec.Vec::<u64>.new(),
         sf_lo: vec.Vec::<u32>.new(),
         sf_n: vec.Vec::<u32>.new(),
         sf_pool: vec.Vec::<u32>.new(),
         fpos: vec.Vec::<u32>.new(),
+        adt_vlo: vec.Vec::<u32>.new(),
+        adt_vn: vec.Vec::<u32>.new(),
+        var_decl: vec.Vec::<u32>.new(),
+        var_shape: vec.Vec::<u8>.new(),
+        var_flo: vec.Vec::<u32>.new(),
+        var_fn: vec.Vec::<u32>.new(),
+        fld_name: vec.Vec::<u32>.new(),
+        fld_ty: vec.Vec::<u32>.new(),
+        t_option: consteval.NONE,
+        opt_none: consteval.NONE,
+        opt_some: consteval.NONE,
+        ctor_decl: vec.Vec::<u32>.new(),
+        ctor_ret: vec.Vec::<u32>.new(),
+        ctor_plo: vec.Vec::<u32>.new(),
+        ctor_pn: vec.Vec::<u32>.new(),
+        ctor_ptys: vec.Vec::<u32>.new(),
+        lay_st: vec.Vec::<u8>.new(),
+        lay_sz: vec.Vec::<u64>.new(),
+        lay_al: vec.Vec::<u64>.new(),
     };
 }
 
@@ -91,6 +110,7 @@ pub fn new() -> St {
         env_st: vec.Vec::<u8>.new(),
         ev: empty_ev(),
         ev_ready: false,
+        lt_lay_wait: false,
     };
 }
 

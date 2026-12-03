@@ -1,7 +1,10 @@
-// Tests of `consteval`: saturating addition sign at i64/isize MIN, saturating multiplication
-// zero sign, IEEE-754 bf16/f16 finite limits and float-suffixed int literals, non-plain
-// identity cast rules, fat raw pointer casts, ADT ConstArg.Error detection, and type DAG
-// error/param checks.
+// Unit tests of `consteval`: saturating addition/multiplication edge cases, IEEE-754 `f16`/`bf16`
+// finite limits and rounding/arithmetic/comparisons/casts, float-suffixed int literals, non-plain
+// identity cast rules, fat raw pointer casts, checked casts (`as?`), ADT `ConstArg.Error` and type
+// DAG error/param checks, `&str` literals/escapes/const chains, unit `()`, generic structs with
+// turbofish and chained projections, unit/tuple/record enum variants (plain and generic), all seven
+// compiler-known const constructors (`UnsafeCell.new`, `atomic.{U32,U64,Usize,Bool}.new`,
+// `sync.{Mutex,Once}.new`), DAG value sharing, and `MAX_DATA_BYTES` enforcement.
 import consteval;
 import diag;
 import diag_sigs;
@@ -15,8 +18,27 @@ import test_kit;
 import typeck;
 import ir.types;
 import std.debug;
+import std.idx;
 import std.mem;
 import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+fn build_single(src: &str) -> (test_kit.Out, sigs.Sigs) {
+    let o = test_kit.single(src);
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    return (o, sg);
+}
+
+fn decl_of(o: &test_kit.Out, name: &str) -> u32 {
+    return o.item(o.module("main"), name);
+}
+
+fn int_is(o: &test_kit.Out, sg: &sigs.Sigs, name: &str, neg: bool, mag: u64) -> bool {
+    let d = decl_of(o, name);
+    let (st, _, n, m) = consteval.const_value(&sg.cx, d);
+    return st == consteval.CV_OK && n == neg && m == mag;
+}
 
 fn eval_src(src: &str) -> (test_kit.Out, sigs.Sigs, diag.Diags, vec.Vec<u8>) {
     let o = test_kit.single(src);
@@ -40,7 +62,7 @@ fn check_diags(src: &str) -> (test_kit.Out, sigs.Sigs, diag.Diags) {
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
     k.file(m, "main", src);
-    k.file(s, "core", "pub enum Option<T> { Some(T), None }\npub trait Copy {}\n");
+    k.file(s, "core", "pub enum Option<T> { None, Some(T) }\npub trait Copy {}\n");
     let o = k.run();
     let mut d = diag.Diags.new();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -208,4 +230,123 @@ test fn nonplain_identity_casts_and_error_adt() {
     for i in 0..d_sig_c.len() {
         debug.assert(d_sig_c.code.as_slice()[i] == 204, "E0204 cast error in consteval");
     }
+}
+
+test fn strings_units_variants_and_generic_projections() {
+    let src = "enum Tag<T> { Empty, One(T), Pair { a: T, b: u8 } }\nstruct W<T> { v: T }\nconst S0: &str = \"ab\\n\\x41\\u{e9}\";\nconst S1: &str = S0;\nconst U0: () = ();\nconst T_UNIT: ((), u32) = ((), 9);\nconst V0: Tag<u16> = Tag.Empty;\nconst V1: Tag<u16> = Tag.One(513);\nconst V2: Tag<u16> = Tag.Pair.{ b: 7, a: 1024 };\nconst V3: Tag<u32> = Tag::<u32>.One(77);\nconst TURBO: u16 = W::<u16>.{ v: 65535 }.v;\nconst CHAIN: u32 = ([W::<u32>.{ v: 10 }, W::<u32>.{ v: 20 }], 99u8).0[1].v;\nstatic ST_STR: &str = S1;\nfn main() -> i32 { return 0; }\n";
+    let (o, sg) = build_single(src);
+    let pool = &sg.cx.consts;
+
+    let vs0 = consteval.const_val_id(&sg.cx, decl_of(&o, "S0"));
+    let vs1 = consteval.const_val_id(&sg.cx, decl_of(&o, "S1"));
+    let vst = consteval.const_val_id(&sg.cx, decl_of(&o, "ST_STR"));
+    let want_s = [97u8, 98, 10, 65, 0xc3, 0xa9];
+    debug.assert(pool.kind_of(vs0) == consteval.VK_STR && pool.str_bytes(vs0).eq(&want_s), "decoded UTF-8 string const");
+    debug.assert(vs1 == vs0 && vst == vs0, "const and static &str share S0's DAG node");
+
+    let vu0 = consteval.const_val_id(&sg.cx, decl_of(&o, "U0"));
+    debug.assert(pool.kind_of(vu0) == consteval.VK_AGG && pool.agg_kids(vu0).len() == 0, "unit const is empty VK_AGG");
+    let vtu = consteval.const_val_id(&sg.cx, decl_of(&o, "T_UNIT"));
+    debug.assert(pool.agg_kids(vtu).len() == 2 && pool.scalar_of(pool.agg_kids(vtu)[1]).1 == 9, "tuple holding unit and scalar");
+
+    let vv0 = consteval.const_val_id(&sg.cx, decl_of(&o, "V0"));
+    let (i0, k0) = pool.variant_parts(vv0);
+    debug.assert(pool.kind_of(vv0) == consteval.VK_VARIANT && i0 == 0 && k0.len() == 0, "unit enum variant");
+
+    let vv1 = consteval.const_val_id(&sg.cx, decl_of(&o, "V1"));
+    let (i1, k1) = pool.variant_parts(vv1);
+    debug.assert(pool.kind_of(vv1) == consteval.VK_VARIANT && i1 == 1 && k1.len() == 1 && pool.scalar_of(k1[0]).1 == 513, "tuple enum variant");
+
+    let vv2 = consteval.const_val_id(&sg.cx, decl_of(&o, "V2"));
+    let (i2, k2) = pool.variant_parts(vv2);
+    debug.assert(pool.kind_of(vv2) == consteval.VK_VARIANT && i2 == 2 && k2.len() == 2 && pool.scalar_of(k2[0]).1 == 1024 && pool.scalar_of(k2[1]).1 == 7, "record enum variant reorders fields to declaration order");
+
+    let vv3 = consteval.const_val_id(&sg.cx, decl_of(&o, "V3"));
+    let (i3, k3) = pool.variant_parts(vv3);
+    debug.assert(i3 == 1 && k3.len() == 1 && pool.scalar_of(k3[0]).1 == 77, "turbofish tuple enum variant");
+
+    debug.assert(int_is(&o, &sg, "TURBO", false, 65535), "generic struct turbofish + field projection");
+    debug.assert(int_is(&o, &sg, "CHAIN", false, 20), "chained tuple + array index + generic struct field projection");
+}
+
+test fn small_floats_and_checked_casts() {
+    let src = "const H1: f16 = 1.5;\nconst H2: f16 = H1 + 2.25;\nconst HN: f16 = -H1;\nconst B1: bf16 = 1.5;\nconst B2: bf16 = B1 * 2.0;\nconst CMP_H: bool = H2 == 3.75f16;\nconst RT_H: f32 = H2 as f32;\nconst RT_B: f64 = B2 as f64;\nconst TRY_OK_U64: Option<u64> = 9223372036854775808.0f64 as? u64;\nconst TRY_BAD_U64: Option<u64> = 18446744073709551616.0f64 as? u64;\nconst TRY_BAD_I64: Option<i64> = 9223372036854775808.0f64 as? i64;\nconst TRY_OK_I64: Option<i64> = -9223372036854775808.0f64 as? i64;\nconst TRY_FRAC: Option<i32> = 1.5f64 as? i32;\nconst TRY_NZERO: Option<u32> = -0.0f64 as? u32;\nconst TRY_CH_OK: Option<char> = 0x1f600u32 as? char;\nconst TRY_CH_SUR: Option<char> = 0xd800u32 as? char;\nconst TRY_IF_OK: Option<f32> = 16777216u32 as? f32;\nconst TRY_IF_BAD: Option<f32> = 16777217u32 as? f32;\nconst TRY_ID: Option<i16> = -7i16 as? i16;\nfn main() -> i32 { return 0; }\n";
+    let (o, sg) = build_single(src);
+    let pool = &sg.cx.consts;
+    let some_i = sg.cx.opt_some;
+    let none_i = sg.cx.opt_none;
+
+    debug.assert(int_is(&o, &sg, "H1", false, 0x3e00) && int_is(&o, &sg, "H2", false, 0x4380) && int_is(&o, &sg, "HN", false, 0xbe00), "f16 literal, arithmetic, unary minus");
+    debug.assert(int_is(&o, &sg, "B1", false, 0x3fc0) && int_is(&o, &sg, "B2", false, 0x4040), "bf16 literal and mul");
+    debug.assert(int_is(&o, &sg, "CMP_H", false, 1), "f16 comparison");
+    debug.assert(int_is(&o, &sg, "RT_H", false, 0x4070_0000) && int_is(&o, &sg, "RT_B", false, 0x4008_0000_0000_0000), "f16/bf16 widening casts");
+
+    let v_ok_u64 = consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_OK_U64"));
+    debug.assert(pool.variant_parts(v_ok_u64).0 == some_i && pool.scalar_of(pool.variant_parts(v_ok_u64).1[0]).1 == (1u64 << 63), "2^63 fits u64 via as?");
+
+    let v_bad_u64 = consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_BAD_U64"));
+    debug.assert(pool.variant_parts(v_bad_u64).0 == none_i, "2^64 overflows u64 via as? -> None");
+
+    let v_bad_i64 = consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_BAD_I64"));
+    debug.assert(pool.variant_parts(v_bad_i64).0 == none_i, "+2^63 overflows i64 via as? -> None");
+
+    let v_ok_i64 = consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_OK_I64"));
+    let sc_i64 = pool.scalar_of(pool.variant_parts(v_ok_i64).1[0]);
+    debug.assert(pool.variant_parts(v_ok_i64).0 == some_i && sc_i64.0 && sc_i64.1 == (1u64 << 63), "-2^63 fits i64 via as?");
+
+    debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_FRAC"))).0 == none_i, "fractional float as? int -> None");
+    let v_nz = consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_NZERO"));
+    debug.assert(pool.variant_parts(v_nz).0 == some_i && pool.scalar_of(pool.variant_parts(v_nz).1[0]).1 == 0, "-0.0 as? u32 -> Some(0)");
+
+    debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_CH_OK"))).0 == some_i, "valid scalar value as? char -> Some");
+    debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_CH_SUR"))).0 == none_i, "surrogate 0xd800 as? char -> None");
+    debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_IF_OK"))).0 == some_i, "2^24 exact in f32 -> Some");
+    debug.assert(pool.variant_parts(consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_IF_BAD"))).0 == none_i, "2^24 + 1 inexact in f32 -> None");
+    let v_id = consteval.const_val_id(&sg.cx, decl_of(&o, "TRY_ID"));
+    debug.assert(pool.variant_parts(v_id).0 == some_i && pool.scalar_of(pool.variant_parts(v_id).1[0]).0 && pool.scalar_of(pool.variant_parts(v_id).1[0]).1 == 7, "identity as? -> Some");
+}
+
+test fn const_ctors_dag_sharing_and_max_data_bytes() {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(s, "core", "pub enum Option<T> { None, Some(T) }\npub trait Copy {}\npub trait Send {}\npub trait Sync {}\n");
+    k.file(s, "cell", "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n}\n");
+    k.file(s, "atomic", "import std.cell;\npub struct U32 { v: cell.UnsafeCell<u32> }\nimpl U32 { pub fn new(v: u32) -> U32 { return U32.{ v: cell.UnsafeCell::<u32>.new(v) }; } }\npub struct U64 { v: cell.UnsafeCell<u64> }\nimpl U64 { pub fn new(v: u64) -> U64 { return U64.{ v: cell.UnsafeCell::<u64>.new(v) }; } }\npub struct Usize { v: U64 }\nimpl Usize { pub fn new(v: usize) -> Usize { return Usize.{ v: U64.new(v as u64) }; } }\npub struct Bool { v: U32 }\nimpl Bool { pub fn new(v: bool) -> Bool { return Bool.{ v: U32.new(if v then 1 else 0) }; } }\n");
+    k.file(s, "sync", "import std.cell;\nimport std.core;\npub struct Mutex<T, const R: u32> { word: cell.UnsafeCell<u32>, v: cell.UnsafeCell<T> }\nimpl<T, const R: u32> Mutex<T, R> {\n    pub fn new(v: T) -> Mutex<T, R> { return Mutex::<T, R>.{ word: cell.UnsafeCell::<u32>.new(0), v: cell.UnsafeCell::<T>.new(v) }; }\n}\npub struct Once<T, const R: u32> { state: cell.UnsafeCell<u32>, owner: cell.UnsafeCell<u64>, v: cell.UnsafeCell<core.Option<T>> }\nimpl<T, const R: u32> Once<T, R> {\n    pub fn new() -> Once<T, R> { return Once::<T, R>.{ state: cell.UnsafeCell::<u32>.new(0), owner: cell.UnsafeCell::<u64>.new(0), v: cell.UnsafeCell::<core.Option<T>>.new(core.Option.None) }; }\n}\n");
+    k.file(m, "main", "import std.atomic;\nimport std.cell;\nimport std.sync;\nstatic S_CELL: cell.UnsafeCell<u16> = cell.UnsafeCell.new(9);\nstatic S_U32: atomic.U32 = atomic.U32.new(42);\nstatic S_U64: atomic.U64 = atomic.U64.new(100);\nstatic S_USZ: atomic.Usize = atomic.Usize.new(77);\nstatic S_BOOL: atomic.Bool = atomic.Bool.new(true);\nstatic S_MTX: sync.Mutex<(u32, u32), 1> = sync.Mutex.new((3, 4));\nstatic S_ONCE: sync.Once<u64, 2> = sync.Once.new();\nconst C0: u8 = 5;\nconst C1: (u8, u8) = (C0, C0);\nconst C2: ((u8, u8), (u8, u8)) = (C1, C1);\nconst C3: (((u8, u8), (u8, u8)), ((u8, u8), (u8, u8))) = (C2, C2);\nconst TOO_BIG: [u8; 67108865] = [0u8; 67108865];\nconst MAX_OK: [u8; 67108864] = [1u8; 67108864];\nfn main() -> i32 { return 0; }\n");
+    let o = k.run();
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let pool = &sg.cx.consts;
+
+    let names = ["S_CELL", "S_U32", "S_U64", "S_USZ", "S_BOOL", "S_MTX", "S_ONCE", "C3", "MAX_OK"];
+    for idx in 0..names.len() {
+        let d = o.item(o.module("main"), names[idx]);
+        debug.assert(d != NONE && pool.state.as_slice()[d as usize] == consteval.CV_OK && pool.val.as_slice()[d as usize] != NONE, "const/static ctor & DAG value succeeds");
+    }
+
+    // Verify S_BOOL nested `U32.new(if v then 1 else 0)` evaluated to 1, S_USZ to 77, S_ONCE slot to Option.None
+    let vb = pool.val.as_slice()[o.item(o.module("main"), "S_BOOL") as usize];
+    let vb_u32 = pool.agg_kids(vb)[0];
+    let vb_cell = pool.agg_kids(vb_u32)[0];
+    debug.assert(pool.scalar_of(pool.agg_kids(vb_cell)[0]).1 == 1, "Bool.new(true) stores 1u32");
+
+    let vu = pool.val.as_slice()[o.item(o.module("main"), "S_USZ") as usize];
+    let vu_u64 = pool.agg_kids(vu)[0];
+    let vu_cell = pool.agg_kids(vu_u64)[0];
+    debug.assert(pool.scalar_of(pool.agg_kids(vu_cell)[0]).1 == 77, "Usize.new(77) chains through U64.new + UnsafeCell.new");
+
+    let vo = pool.val.as_slice()[o.item(o.module("main"), "S_ONCE") as usize];
+    let vo_slot = pool.agg_kids(pool.agg_kids(vo)[2])[0];
+    debug.assert(pool.kind_of(vo_slot) == consteval.VK_VARIANT && pool.variant_parts(vo_slot).0 == 0, "Once.new initializes Option<T> slot to None");
+
+    // Verify DAG sharing: C3 shares C2 twice (same ValId)
+    let vc2 = pool.val.as_slice()[o.item(o.module("main"), "C2") as usize];
+    let vc3 = pool.val.as_slice()[o.item(o.module("main"), "C3") as usize];
+    debug.assert(pool.agg_kids(vc3)[0] == vc2 && pool.agg_kids(vc3)[1] == vc2, "DAG pool shares C2 node without duplicating subtree");
+
+    // Verify MAX_DATA_BYTES (64 MiB = 67_108_864): 67_108_864 succeeds, 67_108_865 fails
+    let d_big = o.item(o.module("main"), "TOO_BIG");
+    debug.assert(pool.state.as_slice()[d_big as usize] == consteval.CV_FAIL, "array > MAX_DATA_BYTES rejected");
 }

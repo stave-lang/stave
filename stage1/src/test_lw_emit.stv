@@ -832,23 +832,24 @@ test fn static_unsup_and_missing_type_rejected() {
         }
     }
     debug.assert(d_msg != NONE && d_ok != NONE, "both statics found");
-    // MSG (&str) is CV_UNSUP: returns false, marks m_static, prints with `?`, never zeros
+    // MSG (&str) emits DataRef + length; forcing CV_UNSUP on OK tests `?` partial static behavior
     let r_msg = p.lo.static_image(&x, &mut m, d_msg);
-    debug.assert(!r_msg && p.lo.going(), "unsup static returns false without internal error");
-    debug.assert(m.st_data_n.as_slice()[0] == 0 && p.lo.jobs.m_static.as_slice()[0] == lw.U_CONST_VALUE, "marked const-value, no data");
-    let r_ok = p.lo.static_image(&x, &mut m, d_ok);
-    debug.assert(r_ok && p.lo.going() && p.lo.jobs.m_static.as_slice()[1] == 0, "int static succeeds");
+    debug.assert(r_msg && p.lo.going() && m.st_ref_n.as_slice()[0] == 1 && m.ref_off.as_slice()[0] == 0 && m.ref_to.as_slice()[0] == 0 && m.strs.row(0).eq(mem.str_bytes("hi")), "static &str emits string ref + length");
+    p.sg.cx.consts.state.as_mut_slice()[d_ok as usize] = consteval.CV_UNSUP;
+    let x_u = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let r_unsup = p.lo.static_image(&x_u, &mut m, d_ok);
+    debug.assert(!r_unsup && p.lo.going() && m.st_data_n.as_slice()[1] == 0 && p.lo.jobs.m_static.as_slice()[1] == lw.U_CONST_VALUE, "unsup static returns false and marks m_static");
     debug.assert(dump_lir.partial(&p.lo), "module with unsup static is partial");
     let txt = dump_lir.lir_txt(&m, &p.lo);
-    debug.assert(has_sub(txt.as_slice(), "main.MSG ?\n"), "unsup static printed with ?");
-    debug.assert(has_sub(txt.as_slice(), "main.OK\ndata 1 0 x2a\n"), "ok static has exact data");
+    debug.assert(has_sub(txt.as_slice(), "main.MSG\ndata 0 8 x02\nref 0 0 s0 0\n"), "static &str printed with length and ref");
+    debug.assert(has_sub(txt.as_slice(), "main.OK ?\n"), "unsup static printed with ?");
 
     // missing type in fin -> internal error, returns false without partial row or data
     let st_n0 = m.st_ty.len();
     let d_n0 = m.data_off.len();
     let ms_n0 = p.lo.jobs.m_static.len();
     p.lo.s_emit.fin.clear();
-    let r_bad = p.lo.static_image(&x, &mut m, d_ok);
+    let r_bad = p.lo.static_image(&x_u, &mut m, d_ok);
     debug.assert(!r_bad && p.lo.state == lw.S_INTERNAL, "unmapped static type returns false with internal error");
     debug.assert(m.st_ty.len() == st_n0 && m.st_data_n.len() == st_n0 && m.data_off.len() == d_n0 && p.lo.jobs.m_static.len() == ms_n0, "unmapped static type writes no row or data");
 }
@@ -894,41 +895,90 @@ test fn static_shape_mismatch_and_edge_cases() {
     debug.assert(has_sub(b, "main.S_65B\n") && has_sub(b, " 64 x02\n"), "65th byte in second chunk");
 
     // f16 scalar leaf refuses cleanly
-    let tf16 = p.lo.tab.key(types.TK_FLOAT, 0, 0);
-    if (tf16 as usize) < p.lo.s_emit.fin.len() { p.lo.s_emit.fin.as_mut_slice()[tf16 as usize] = tf16; }
-    p.sg.cx.consts.state.as_mut_slice()[d_f16 as usize] = consteval.CV_OK;
-    p.sg.cx.consts.ty.as_mut_slice()[d_f16 as usize] = tf16;
-    p.sg.cx.consts.alo.as_mut_slice()[d_f16 as usize] = NONE;
-    let x2 = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
-    let r_f16 = p.lo.static_image(&x2, &mut m, d_f16);
-    debug.assert(!r_f16 && p.lo.state == lw.S_REFUSED && has_sub(p.lo.err_msg.as_slice(), "f16/bf16"), "f16 leaf triggers S_REFUSED");
+    let r_f16 = p.lo.static_image(&lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base }, &mut m, d_f16);
+    debug.assert(!r_f16 && p.lo.state == lw.S_REFUSED && has_sub(p.lo.err_msg.as_slice(), "f16/bf16"), "f16 static triggers S_REFUSED");
 
-    // shape mismatch: leaf >= n without pool truncation, lo == NONE with multi-leaf struct, and pool truncation at end
+    // shape mismatch: wrong agg child count, scalar vid on struct, and out-of-bounds ValId
     let p_src = "struct Pair { a: u32, b: u32 }\nstatic P1: Pair = Pair.{ a: 1, b: 2 };\nstatic P2: Pair = Pair.{ a: 3, b: 4 };\nstatic P3: Pair = Pair.{ a: 5, b: 6 };\nfn main() {}\n";
     let mut pm = prog(p_src);
     fill_fin_identity(&mut pm.lo);
     let d1 = find_static(&pm.o, "P1");
     let d2 = find_static(&pm.o, "P2");
     let d3 = find_static(&pm.o, "P3");
-    let alo3 = pm.sg.cx.consts.alo.as_slice()[d3 as usize];
-    debug.assert(d1 != NONE && d2 != NONE && d3 != NONE && alo3 != NONE, "pair statics found");
-    // P1: leaf >= n while pool is still longer
-    pm.sg.cx.consts.an.as_mut_slice()[d1 as usize] = 1;
-    // P2: lo == NONE with 2-leaf struct (leaf > 0)
-    pm.sg.cx.consts.alo.as_mut_slice()[d2 as usize] = NONE;
-    // P3: last aggregate in pool, an = 1 and pool truncated to alo3 + 1
-    pm.sg.cx.consts.an.as_mut_slice()[d3 as usize] = 1;
-    pm.sg.cx.consts.pneg.truncate(alo3 as usize + 1);
-    pm.sg.cx.consts.pmag.truncate(alo3 as usize + 1);
+    let v1 = consteval.const_val_id(&pm.sg.cx, d1);
+    debug.assert(d1 != NONE && d2 != NONE && d3 != NONE && v1 != NONE, "pair statics found");
+    // P1: VK_AGG with 1 child instead of 2
+    pm.sg.cx.consts.v_b.as_mut_slice()[v1 as usize] = 1;
+    // P2: scalar VK_INT instead of VK_AGG on struct
+    let bad_sc = pm.sg.cx.consts.push_int(false, 99);
+    pm.sg.cx.consts.val.as_mut_slice()[d2 as usize] = bad_sc;
+    // P3: ValId past end of v_kind pool
+    pm.sg.cx.consts.val.as_mut_slice()[d3 as usize] = 999999;
     let xm = lw.In.{ tree: &pm.o.tree, t: &pm.o.toks, mate: pm.o.cut.mate.as_slice(), cut: &pm.o.cut, set: &pm.o.set, file: pm.o.cut.file.as_slice(), fl: &pm.o.fl, md: &pm.o.md, ds: &pm.o.ds, nm: &pm.o.nm, sg: &pm.sg, nty: pm.tc.nty.as_slice(), loc: pm.tc.loc.as_slice(), fx: &pm.tc.fx, st: &pm.st, cp: &pm.cp, mr: &pm.m, kn: &pm.kn, x86: true, target: 0, base: pm.base };
     let mut mm = model.Module.new();
     mm.level = model.LEVEL_LOWERED;
     pm.lo.state = lw.S_OK;
-    debug.assert(!pm.lo.static_image(&xm, &mut mm, d1) && pm.lo.state == lw.S_INTERNAL, "leaf >= n returns false with S_INTERNAL");
+    debug.assert(!pm.lo.static_image(&xm, &mut mm, d1) && pm.lo.state == lw.S_INTERNAL, "wrong agg child count returns false with S_INTERNAL");
     pm.lo.state = lw.S_OK;
-    debug.assert(!pm.lo.static_image(&xm, &mut mm, d2) && pm.lo.state == lw.S_INTERNAL, "lo == NONE on multi-leaf returns false with S_INTERNAL");
+    debug.assert(!pm.lo.static_image(&xm, &mut mm, d2) && pm.lo.state == lw.S_INTERNAL, "scalar vid on struct returns false with S_INTERNAL");
     pm.lo.state = lw.S_OK;
-    debug.assert(!pm.lo.static_image(&xm, &mut mm, d3) && pm.lo.state == lw.S_INTERNAL, "truncated pool fails closed without Bounds panic");
+    debug.assert(!pm.lo.static_image(&xm, &mut mm, d3) && pm.lo.state == lw.S_INTERNAL, "out-of-bounds ValId fails closed without Bounds panic");
+}
+
+test fn static_variants_and_repeated_string_refs() {
+    let src = "enum Entry { None, Tag(u16), Pair { flags: u8, code: u32 } }\nconst C_OK: &str = \"ok\";\nstatic S_STR1: &str = C_OK;\nstatic S_STR2: &str = \"go\";\nstatic S_STR3: &str = \"ok\";\nstatic S_ENUMS: [Entry; 3] = [Entry.None, Entry.Tag(0x1234), Entry.Pair.{ code: 7, flags: 3 }];\nconst BIG_TBL: [u32; 65] = [0x55aa; 65];\nfn main() {}\n";
+    let mut p = prog(src);
+    {
+        let x = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+        p.lo.static_list(&x);
+        debug.assert(p.lo.st_decl.len() == 5, "four statics plus >64-cell BIG_TBL const promoted to static_list");
+        let mut m = model.Module.new();
+        m.level = model.LEVEL_LOWERED;
+        p.lo.begin_assembly();
+        p.lo.assemble(&x, &mut m);
+        debug.assert(p.lo.end_assembly() && !dump_lir.partial(&p.lo), "variants, &str statics, and promoted const assemble with 0 partial items");
+        debug.assert(m.strs.rows() == 2, "static strings ok and go collected and deduplicated into m.strs");
+        debug.assert(m.ref_off.len() == 3, "three static string DataRefs emitted");
+        let txt = dump_lir.lir_txt(&m, &p.lo);
+        debug.assert(!has_sub(txt.as_slice(), " ?") && has_sub(txt.as_slice(), "main.BIG_TBL\n") && has_sub(txt.as_slice(), "main.S_ENUMS\n"), "assembled LIR includes S_ENUMS and BIG_TBL with no ?");
+    }
+
+    // Also verify repeated `DataRef` duplication in `WI_REP_FIN` (`[&str; 3]` at offsets 0, 16, 32)
+    let d_s1 = find_static(&p.o, "S_STR1");
+    let str_ty = p.lo.tab.key(types.TK_STR, 0, 0);
+    let ref_str = p.lo.tab.mk_ref(false, str_ty);
+    p.lo.tab.begin();
+    p.lo.tab.push_garg(types.GA_VALUE, 0, 3);
+    let arr3_str = p.lo.tab.intern(types.TK_ARRAY, ref_str, 0);
+    fill_fin_identity(&mut p.lo);
+    let sv = p.sg.cx.consts.push_str(mem.str_bytes("rep"));
+    let rv = p.sg.cx.consts.push_rep(sv, 3);
+    p.sg.cx.consts.ty.as_mut_slice()[d_s1 as usize] = arr3_str;
+    p.sg.cx.consts.val.as_mut_slice()[d_s1 as usize] = rv;
+    let xr = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let mut mr = model.Module.new();
+    mr.level = model.LEVEL_LOWERED;
+    debug.assert(p.lo.static_image(&xr, &mut mr, d_s1) && p.lo.going(), "repeated &str static_image succeeds");
+    debug.assert(mr.st_ref_n.as_slice()[0] == 3 && mr.ref_off.as_slice()[0] == 0 && mr.ref_off.as_slice()[1] == 16 && mr.ref_off.as_slice()[2] == 32, "WI_REP_FIN duplicates DataRef at 0, 16, 32");
+
+    // Verify `WI_DAG_FIN` memoizes shared tuple DAG subtrees (`2^16` bytes in 16 DAG nodes)
+    let mut dag_ty = p.lo.t_int(false, types.W_8);
+    let mut dag_v = p.sg.cx.consts.push_int(false, 0x3cu64);
+    for _lvl in 0..16usize {
+        p.lo.tab.begin();
+        p.lo.tab.push(dag_ty);
+        p.lo.tab.push(dag_ty);
+        dag_ty = p.lo.tab.intern(types.TK_TUPLE, 0, 0);
+        let pair_v = [dag_v, dag_v];
+        dag_v = p.sg.cx.consts.push_agg(&pair_v);
+    }
+    fill_fin_identity(&mut p.lo);
+    p.sg.cx.consts.ty.as_mut_slice()[d_s1 as usize] = dag_ty;
+    p.sg.cx.consts.val.as_mut_slice()[d_s1 as usize] = dag_v;
+    let xd = lw.In.{ tree: &p.o.tree, t: &p.o.toks, mate: p.o.cut.mate.as_slice(), cut: &p.o.cut, set: &p.o.set, file: p.o.cut.file.as_slice(), fl: &p.o.fl, md: &p.o.md, ds: &p.o.ds, nm: &p.o.nm, sg: &p.sg, nty: p.tc.nty.as_slice(), loc: p.tc.loc.as_slice(), fx: &p.tc.fx, st: &p.st, cp: &p.cp, mr: &p.m, kn: &p.kn, x86: true, target: 0, base: p.base };
+    let mut mdag = model.Module.new();
+    mdag.level = model.LEVEL_LOWERED;
+    debug.assert(p.lo.static_image(&xd, &mut mdag, d_s1) && p.lo.going() && mdag.st_data_n.as_slice()[0] == 1024, "WI_DAG_FIN emits 1024 64B blocks from 16-level shared DAG");
 }
 
 // ---------- lw_asm ----------
@@ -952,7 +1002,7 @@ test fn asm_assembles_types_and_statics_without_jobs() {
     let b = txt.as_slice();
     debug.assert(has_sub(b, "main.A\ndata ") && has_sub(b, " 0 x3412\n"), "assembled static A");
     debug.assert(has_sub(b, "main.B\ndata ") && has_sub(b, " 0 x01020304\n"), "assembled static B");
-    debug.assert(has_sub(b, "main.C ?\n"), "assembled unsup static C marked ?");
+    debug.assert(has_sub(b, "main.C\ndata ") && has_sub(b, " 8 x01\nref ") && has_sub(b, " 0 s0 0\n"), "assembled static C with string ref and length");
 }
 
 test fn asm_rejects_unrun_jobs_and_assembles_refused_header() {

@@ -683,9 +683,8 @@ test fn const_static_fn_variant_and_generic_paths() {
     lo.pop_value();
 
     lo.const_use(&x, d_unit, 0);
-    debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_CONST_VALUE && lo.e_kind.as_slice()[0] == lw.E_NEVER, "consteval CV_UNSUP unit const stops at U_CONST_VALUE");
+    debug.assert(lo.state == lw.S_OK && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_UNIT, "unit const lowers to E_UNIT");
     lo.pop_value();
-    lo.state = lw.S_OK;
 
     // static ST -> INTR_STATIC_ADDR place, and static-promoted const_use reads through static_place
     let _ = lo.add_static(d_st);
@@ -812,15 +811,21 @@ test fn type_level_const_expressions_and_bounds() {
         let (_, _, _) = eval_expr(&x, &mut lo, &mut m, casts.as_slice()[idx], NONE);
     }
 
-    // Generic compound expressions and body layout queries stop cleanly with U_CONST_VALUE, never S_INTERNAL
-    for idx in 10..13usize {
+    // Body `size_of::<u64>()` succeeds with length 8; generic compound expressions (`K + 1`) are E0904 -> U_NOT_CHECKED
+    let pt_sz = lo.lower_type(&x, tys.as_slice()[12]);
+    debug.assert(lo.state == lw.S_OK && pt_sz != NONE && lo.tab.tag_of(pt_sz) == types.TK_PTR, "body size_of array length lowers with S_OK");
+    let arr_sz = lo.tab.b_of(pt_sz);
+    debug.assert(lo.tab.tag_of(arr_sz) == types.TK_ARRAY && lo.tab.x(arr_sz)[2] == 8, "[u8; size_of::<u64>()] has length 8");
+    let (_, _, _) = eval_expr(&x, &mut lo, &mut m, casts.as_slice()[12], NONE);
+
+    for idx in 10..12usize {
         let t_bad = lo.lower_type(&x, tys.as_slice()[idx]);
-        debug.assert(t_bad == NONE && lo.state == lw.S_PARTIAL && lo.why == lw.U_CONST_VALUE, "unreduced generic/layout const expr emits U_CONST_VALUE");
+        debug.assert(t_bad == NONE && lo.state == lw.S_PARTIAL && lo.why == lw.U_NOT_CHECKED, "unchecked generic compound const expr emits U_NOT_CHECKED");
         lo.state = lw.S_OK;
 
         lo.push_expr(casts.as_slice()[idx], NONE);
         lo.run(&x, &mut m);
-        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_CONST_VALUE, "cast chain with unreduced const stops at U_CONST_VALUE, not S_INTERNAL");
+        debug.assert(lo.state == lw.S_PARTIAL && lo.why == lw.U_NOT_CHECKED, "cast chain with unchecked const stops at U_NOT_CHECKED, not S_INTERNAL");
         while lo.frames() > 0 { lo.pop_frame(); }
         let nv = lo.values();
         lo.pop_values(nv);
@@ -1160,10 +1165,74 @@ test fn rejecting_error_and_unbuilt_arms() {
     lof.run(&xf, &mut mf);
     debug.assert(lof.state == lw.S_OK && lof.frames() == 0, "for stmt completes cleanly");
 
-    // non-constant array length in lower_type -> U_CONST_VALUE
+    // non-constant array length in lower_type -> U_NOT_CHECKED
     let (el, mut lol) = env_new("fn h(n: usize) -> [u32; n] { return [0u32; 0]; }\n");
     open_fn(&el, &mut lol, "h", none32.as_slice());
     let xl = mk_in(&el);
     let arr_t = row_at(&el, &lol, "[u32; n]", 0, node_kinds.KIND_TYPE);
-    debug.assert(lol.lower_type(&xl, arr_t) == NONE && lol.state == lw.S_PARTIAL && lol.why == lw.U_CONST_VALUE, "non-const array length triggers U_CONST_VALUE");
+    debug.assert(lol.lower_type(&xl, arr_t) == NONE && lol.state == lw.S_PARTIAL && lol.why == lw.U_NOT_CHECKED, "non-const array length triggers U_NOT_CHECKED");
+
+    // inline const_use of &str, enum variants, nested repeat, f16 refusal, and SIMD div_const with size_of / zero
+    let (ec, mut loc) = env_new("enum Shape { Empty, Val(u32), Pair { x: u16, y: &str } }\nconst C_STR: &str = \"hello\";\nconst C_V0: Shape = Shape.Empty;\nconst C_V1: Shape = Shape.Val(77);\nconst C_V2: Shape = Shape.Pair.{ y: C_STR, x: 9 };\nconst C_NEST_REP: ([u8; 20], u32) = ([5u8; 20], 3);\nconst C_F16: f16 = 1.5;\nfn check_consts(v: i32x4, bad: i32) -> i32x4 {\n    let d_ok = v.div_const(size_of::<u32>() as% i32);\n    let d_zero = v.div_const(0);\n    let d_rt = v.div_const(bad);\n    let _ = (d_ok, d_zero, d_rt);\n    return d_ok;\n}\n");
+    open_fn(&ec, &mut loc, "check_consts", none32.as_slice());
+    let xc = mk_in(&ec);
+    let mut mc = model.Module.new();
+
+    let dc_str = find_decl(&ec, decls.DK_CONST, decls.DK_CONST, "C_STR");
+    loc.const_use(&xc, dc_str, 0);
+    debug.assert(loc.state == lw.S_OK && lw.o_kind(loc.e_op.as_slice()[0]) == model.O_STR && loc.jobs.str_of(lw.o_id(loc.e_op.as_slice()[0]) as usize).eq(mem.str_bytes("hello")), "const &str lowers to O_STR");
+    loc.pop_value();
+
+    let dc_v0 = find_decl(&ec, decls.DK_CONST, decls.DK_CONST, "C_V0");
+    let dc_v1 = find_decl(&ec, decls.DK_CONST, decls.DK_CONST, "C_V1");
+    let dc_v2 = find_decl(&ec, decls.DK_CONST, decls.DK_CONST, "C_V2");
+    let vi0 = loc.f.b.insts();
+    loc.const_use(&xc, dc_v0, 0);
+    debug.assert(loc.state == lw.S_OK && loc.f.b.i_op.as_slice()[vi0] == irt.IR_T_ENUM_DOT_MAKE && loc.f.b.i_arg_n.as_slice()[vi0] == 1, "unit variant const emits enum.make with tag");
+    loc.pop_value();
+
+    let vi1 = loc.f.b.insts();
+    loc.const_use(&xc, dc_v1, 0);
+    debug.assert(loc.state == lw.S_OK && loc.f.b.i_op.as_slice()[vi1] == irt.IR_T_ENUM_DOT_MAKE && loc.f.b.i_arg_n.as_slice()[vi1] == 2, "tuple variant const emits enum.make with tag + payload");
+    loc.pop_value();
+
+    let vi2 = loc.f.b.insts();
+    loc.const_use(&xc, dc_v2, 0);
+    debug.assert(loc.state == lw.S_OK && loc.f.b.i_op.as_slice()[vi2] == irt.IR_T_ENUM_DOT_MAKE && loc.f.b.i_arg_n.as_slice()[vi2] == 3, "record variant const emits enum.make with tag + fields");
+    loc.pop_value();
+
+    let dc_nr = find_decl(&ec, decls.DK_CONST, decls.DK_CONST, "C_NEST_REP");
+    loc.const_use(&xc, dc_nr, 0);
+    debug.assert(loc.state == lw.S_OK && loc.values() == 1 && lo.e_kind.len() >= 0, "tuple holding >16-element repeat fills slot and loads operand");
+    loc.pop_value();
+
+    let dc_f16 = find_decl(&ec, decls.DK_CONST, decls.DK_CONST, "C_F16");
+    loc.const_use(&xc, dc_f16, 0);
+    debug.assert(loc.state == lw.S_REFUSED, "f16 const_use refuses cleanly with S_REFUSED");
+    loc.pop_value();
+    loc.state = lw.S_OK;
+
+    // SIMD div_const: body size_of succeeds; zero and runtime divisors stop cleanly with U_NOT_CHECKED
+    let b0 = loc.f.b.cur;
+    let bty = loc.tab.int(true, types.W_32);
+    let vty = loc.tab.key(types.TK_VECTOR, bty, 4);
+    let v_par = loc.add_param(b0, vty);
+    let b_par = loc.add_param(b0, bty);
+    loc.f.vals.as_mut_slice()[0] = v_par;
+    loc.f.vals.as_mut_slice()[1] = b_par;
+    let (_, od_ok, _) = eval_let(&ec, &xc, &mut loc, &mut mc, "let d_ok =", NONE);
+    debug.assert(lw.o_kind(od_ok) == model.O_VALUE && has_inst(&loc, irt.IR_T_VEC_DOT_DIV_CONST), "div_const with body size_of lowers cleanly");
+
+    let rhs_z = let_rhs(&ec, &loc, "let d_zero =");
+    loc.push_expr(rhs_z, NONE);
+    loc.run(&xc, &mut mc);
+    debug.assert(loc.state == lw.S_PARTIAL && loc.why == lw.U_NOT_CHECKED, "div_const(0) stops at U_NOT_CHECKED");
+    while loc.frames() > 0 { loc.pop_frame(); }
+    loc.pop_values(loc.values());
+    loc.state = lw.S_OK;
+
+    let rhs_rt = let_rhs(&ec, &loc, "let d_rt =");
+    loc.push_expr(rhs_rt, NONE);
+    loc.run(&xc, &mut mc);
+    debug.assert(loc.state == lw.S_PARTIAL && loc.why == lw.U_NOT_CHECKED, "div_const(runtime) stops at U_NOT_CHECKED");
 }

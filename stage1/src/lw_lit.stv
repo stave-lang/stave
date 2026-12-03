@@ -23,53 +23,8 @@ const REPEAT_MAKE_MAX: u64 = 16;
 // Const aggregate rebuild tasks (explicit non-recursive stack in `const_use`).
 const CU_BUILD: u8 = 0;
 const CU_MAKE: u8 = 1;
-
-// Decodes escaped string literal body `b` (quotes excluded) into `out` per grammar rule
-// `Escape`.
-fn decode_str_bytes(b: &[u8], out: &mut vec.Vec<u8>) -> bool {
-    let mut i: usize = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c != 92 {
-            out.push(c);
-            i = i + 1;
-            continue;
-        }
-        if i + 1 >= b.len() { return false; }
-        let e = b[i + 1];
-        let mut end = i + 2;
-        if e == 120 {
-            end = i + 4;
-        } else if e == 117 {
-            if end >= b.len() || b[end] != 123 { return false; }
-            while end < b.len() && b[end] != 125 {
-                end = end + 1;
-            }
-            if end >= b.len() { return false; }
-            end = end + 1;
-        }
-        if end > b.len() { return false; }
-        let (cnt, u) = consteval.unescape(&b[i..end]);
-        if cnt != 1 { return false; }
-        i = end;
-        if u <= 0x7f {
-            out.push(u as% u8);
-        } else if u <= 0x7ff {
-            out.push((0xc0 | (u >> 6)) as% u8);
-            out.push((0x80 | (u & 0x3f)) as% u8);
-        } else if u <= 0xffff {
-            out.push((0xe0 | (u >> 12)) as% u8);
-            out.push((0x80 | ((u >> 6) & 0x3f)) as% u8);
-            out.push((0x80 | (u & 0x3f)) as% u8);
-        } else {
-            out.push((0xf0 | (u >> 18)) as% u8);
-            out.push((0x80 | ((u >> 12) & 0x3f)) as% u8);
-            out.push((0x80 | ((u >> 6) & 0x3f)) as% u8);
-            out.push((0x80 | (u & 0x3f)) as% u8);
-        }
-    }
-    return true;
-}
+const CU_ENUM: u8 = 2;
+const CU_REP: u8 = 3;
 
 impl lw.Lower {
     pub fn lit_frame(&mut self, x: &lw.In, top: usize, op: u8) {
@@ -128,7 +83,7 @@ impl lw.Lower {
                 return;
             }
             let mut bytes = vec.Vec::<u8>.with_capacity(q.len());
-            if !decode_str_bytes(&q[1..q.len() - 1], &mut bytes) {
+            if !consteval.decode_str_bytes(&q[1..q.len() - 1], &mut bytes) {
                 self.internal(a, "malformed string");
                 self.never_value();
                 return;
@@ -573,7 +528,7 @@ impl lw.Lower {
 
     // A use of const d at token tok: its value made in place. Pushes 1 value.
     pub fn const_use(&mut self, x: &lw.In, d: u32, tok: u32) {
-        let (st, raw_ty, neg, mag) = consteval.const_value(&x.sg.cx, d);
+        let (st, raw_ty, _, _) = consteval.const_value(&x.sg.cx, d);
         if st == consteval.CV_NONE || st == consteval.CV_UNSUP || st == consteval.CV_LAYOUT {
             self.unsupported(lw.U_CONST_VALUE, "const");
             self.never_value();
@@ -606,35 +561,27 @@ impl lw.Lower {
             }
             return;
         }
-        let (alo, an, arep) = consteval.const_leaves(&x.sg.cx, d);
-        if alo == NONE {
-            let (ok, o) = self.const_scalar_opnd(x, tok, ty, neg, mag, false);
-            if !ok {
-                self.never_value();
-                return;
-            }
-            self.value(o, ty);
+        let vid = consteval.const_val_id(&x.sg.cx, d);
+        if vid == NONE {
+            self.internal(tok, "const without a value");
+            self.never_value();
             return;
         }
-        if self.is_unit(ty) && an == 0 {
+        let pool = &x.sg.cx.consts;
+        let vk = pool.kind_of(vid);
+        if self.is_unit(ty) && vk == consteval.VK_AGG && pool.agg_kids(vid).len() == 0 {
             self.unit_value();
             return;
         }
-        if arep {
+        if vk == consteval.VK_REP {
             if self.tab.tag_of(ty) != types.TK_ARRAY {
                 self.internal(tok, "const repeat of a type that is not an array");
                 self.never_value();
                 return;
             }
             let elem = self.tab.a_of(ty);
-            let lx = self.tab.x(ty);
-            if lx.len() != 3 || lx[0] != types.GA_VALUE {
-                self.internal(tok, "const repeat array length");
-                self.never_value();
-                return;
-            }
-            let len = ((lx[1] as u64) << 32) | (lx[2] as u64);
-            let (ok, elem_op) = self.const_build_agg(x, tok, elem, alo, an);
+            let (elem_vid, len) = pool.rep_parts(vid);
+            let (ok, elem_op) = self.const_build_val(x, tok, elem, elem_vid);
             if !ok {
                 self.never_value();
                 return;
@@ -642,7 +589,7 @@ impl lw.Lower {
             self.repeat_fill(x, elem_op, elem, ty, len, lw.NO);
             return;
         }
-        let (ok, o) = self.const_build_agg(x, tok, ty, alo, an);
+        let (ok, o) = self.const_build_val(x, tok, ty, vid);
         if !ok {
             self.never_value();
             return;
@@ -670,112 +617,200 @@ impl lw.Lower {
             let hi = if neg && mag != 0 then 0xffff_ffff_ffff_ffffu64 else 0u64;
             return (true, self.int_wide(hi, lo));
         }
-        self.unsupported(lw.U_CONST_VALUE, "const");
+        self.internal(tok, "const scalar type");
         return (false, lw.NO);
     }
 
-    fn const_build_agg(&mut self, x: &lw.In, tok: u32, root_ty: u32, alo: u32, an: u32) -> (bool, u64) {
+    fn const_build_val(&mut self, x: &lw.In, tok: u32, root_ty: u32, root_vid: u32) -> (bool, u64) {
         let mut act = vec.Vec::<u8>.new();
         let mut wty = vec.Vec::<u32>.new();
-        let mut wcnt = vec.Vec::<u32>.new();
+        let mut wvid = vec.Vec::<u32>.new();
+        let mut waux = vec.Vec::<u64>.new();
         let mut vals = vec.Vec::<u64>.new();
         act.push(CU_BUILD);
         wty.push(root_ty);
-        wcnt.push(0);
-        let mut pos = alo as usize;
-        let end = pos + an as usize;
-        let pneg = x.sg.cx.consts.pneg.as_slice();
-        let pmag = x.sg.cx.consts.pmag.as_slice();
+        wvid.push(root_vid);
+        waux.push(0);
+        let pool = &x.sg.cx.consts;
         while act.len() > 0 && self.going() {
             let top = act.len() - 1;
             let a = act.as_slice()[top];
             let ty = wty.as_slice()[top];
-            let cnt = wcnt.as_slice()[top] as usize;
+            let vid = wvid.as_slice()[top];
+            let aux = waux.as_slice()[top];
             act.truncate(top);
             wty.truncate(top);
-            wcnt.truncate(top);
+            wvid.truncate(top);
+            waux.truncate(top);
             if a == CU_MAKE {
+                let cnt = vid as usize;
                 let lo = vals.len() - cnt;
                 let made = self.opn(ir_text_terminals.IR_T_KW_MAKE, ty, &vals.as_slice()[lo..vals.len()]);
                 vals.truncate(lo);
                 vals.push(made);
                 continue;
             }
-            let tag = self.tab.tag_of(ty);
-            if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR {
-                if pos >= end {
-                    self.internal(tok, "const aggregate leaf mismatch");
-                    return (false, lw.NO);
-                }
-                let (ok, o) = self.const_scalar_opnd(x, tok, ty, pneg[pos], pmag[pos], true);
-                if !ok { return (false, lw.NO); }
-                pos = pos + 1;
+            if a == CU_ENUM {
+                let cnt = vid as usize;
+                let vi = aux;
+                let lo = vals.len() - cnt;
+                let mut ops = vec.Vec::<u64>.with_capacity(cnt + 1);
+                ops.push(self.int(vi));
+                ops.extend_from_slice(&vals.as_slice()[lo..vals.len()]);
+                vals.truncate(lo);
+                let made = self.opn(ir_text_terminals.IR_T_ENUM_DOT_MAKE, ty, ops.as_slice());
+                vals.push(made);
+                continue;
+            }
+            if a == CU_REP {
+                let elem_ty = vid;
+                let elem_op = vals.as_slice()[vals.len() - 1];
+                vals.truncate(vals.len() - 1);
+                self.repeat_fill(x, elem_op, elem_ty, ty, aux, lw.NO);
+                if !self.going() { return (false, lw.NO); }
+                let e = self.values() - 1;
+                let o = self.operand_of(x, e);
+                self.pop_value();
+                if o == lw.NO { return (false, lw.NO); }
                 vals.push(o);
                 continue;
             }
-            if self.is_unit(ty) {
-                vals.push(self.unit_val());
+            let vk = pool.kind_of(vid);
+            if vk == consteval.VK_INT || vk == consteval.VK_FLOAT || vk == consteval.VK_BOOL || vk == consteval.VK_CHAR {
+                let (neg, mag) = pool.scalar_of(vid);
+                let (ok, o) = self.const_scalar_opnd(x, tok, ty, neg, mag, true);
+                if !ok { return (false, lw.NO); }
+                vals.push(o);
                 continue;
             }
-            if tag == types.TK_TUPLE {
-                let n = self.tab.x(ty).len();
-                act.push(CU_MAKE);
-                wty.push(ty);
-                wcnt.push(n as% u32);
-                for j in 0..n {
-                    let ft = self.tab.x(ty)[n - 1 - j];
-                    act.push(CU_BUILD);
-                    wty.push(ft);
-                    wcnt.push(0);
-                }
+            if vk == consteval.VK_STR {
+                let s = self.string(x, pool.str_bytes(vid));
+                vals.push(lw.opnd(model.O_STR, s));
                 continue;
             }
-            if tag == types.TK_ARRAY {
-                let elem = self.tab.a_of(ty);
-                let lx = self.tab.x(ty);
-                if lx.len() != 3 || lx[0] != types.GA_VALUE {
-                    self.internal(tok, "const aggregate array length");
-                    return (false, lw.NO);
+            if vk == consteval.VK_AGG {
+                let kids = pool.agg_kids(vid);
+                if self.is_unit(ty) && kids.len() == 0 {
+                    vals.push(self.unit_val());
+                    continue;
                 }
-                let n = (((lx[1] as u64) << 32) | (lx[2] as u64)) as usize;
-                act.push(CU_MAKE);
-                wty.push(ty);
-                wcnt.push(n as% u32);
-                for _ in 0..n {
-                    act.push(CU_BUILD);
-                    wty.push(elem);
-                    wcnt.push(0);
+                let tag = self.tab.tag_of(ty);
+                if tag == types.TK_TUPLE {
+                    let n = self.tab.x(ty).len();
+                    if kids.len() != n {
+                        self.internal(tok, "const tuple shape");
+                        return (false, lw.NO);
+                    }
+                    act.push(CU_MAKE);
+                    wty.push(ty);
+                    wvid.push(n as% u32);
+                    waux.push(0);
+                    for j in 0..n {
+                        act.push(CU_BUILD);
+                        wty.push(self.tab.x(ty)[n - 1 - j]);
+                        wvid.push(kids[n - 1 - j]);
+                        waux.push(0);
+                    }
+                    continue;
                 }
-                continue;
+                if tag == types.TK_ARRAY {
+                    let elem = self.tab.a_of(ty);
+                    let lx = self.tab.x(ty);
+                    if lx.len() != 3 || lx[0] != types.GA_VALUE {
+                        self.internal(tok, "const aggregate array length");
+                        return (false, lw.NO);
+                    }
+                    let n = (((lx[1] as u64) << 32) | (lx[2] as u64)) as usize;
+                    if kids.len() != n {
+                        self.internal(tok, "const array shape");
+                        return (false, lw.NO);
+                    }
+                    act.push(CU_MAKE);
+                    wty.push(ty);
+                    wvid.push(n as% u32);
+                    waux.push(0);
+                    for j in 0..n {
+                        act.push(CU_BUILD);
+                        wty.push(elem);
+                        wvid.push(kids[n - 1 - j]);
+                        waux.push(0);
+                    }
+                    continue;
+                }
+                if tag == types.TK_ADT {
+                    if !self.adt_fields(x, ty) || self.fields_lo.len() != 2 {
+                        if self.going() { self.internal(tok, "const struct shape"); }
+                        return (false, lw.NO);
+                    }
+                    let flo = self.fields_lo.as_slice()[0] as usize;
+                    let fhi = self.fields_lo.as_slice()[1] as usize;
+                    let n = fhi - flo;
+                    if kids.len() != n {
+                        self.internal(tok, "const struct field count");
+                        return (false, lw.NO);
+                    }
+                    act.push(CU_MAKE);
+                    wty.push(ty);
+                    wvid.push(n as% u32);
+                    waux.push(0);
+                    for j in 0..n {
+                        act.push(CU_BUILD);
+                        wty.push(self.fields.as_slice()[fhi - 1 - j]);
+                        wvid.push(kids[n - 1 - j]);
+                        waux.push(0);
+                    }
+                    continue;
+                }
+                self.internal(tok, "const aggregate type");
+                return (false, lw.NO);
             }
-            if tag == types.TK_ADT {
-                if !self.adt_fields(x, ty) {
-                    if self.going() { self.internal(tok, "const aggregate type"); }
+            if vk == consteval.VK_VARIANT {
+                let (vi, kids) = pool.variant_parts(vid);
+                if self.tab.tag_of(ty) != types.TK_ADT || !self.adt_fields(x, ty) || (vi as usize) + 1 >= self.fields_lo.len() {
+                    if self.going() { self.internal(tok, "const variant type"); }
                     return (false, lw.NO);
                 }
-                if self.fields_lo.len() != 2 {
-                    self.unsupported(lw.U_CONST_VALUE, "const");
-                    return (false, lw.NO);
-                }
-                let flo = self.fields_lo.as_slice()[0] as usize;
-                let fhi = self.fields_lo.as_slice()[1] as usize;
+                let flo = self.fields_lo.as_slice()[vi as usize] as usize;
+                let fhi = self.fields_lo.as_slice()[vi as usize + 1] as usize;
                 let n = fhi - flo;
-                act.push(CU_MAKE);
+                if kids.len() != n {
+                    self.internal(tok, "const variant field count");
+                    return (false, lw.NO);
+                }
+                act.push(CU_ENUM);
                 wty.push(ty);
-                wcnt.push(n as% u32);
+                wvid.push(n as% u32);
+                waux.push(vi as u64);
                 for j in 0..n {
-                    let ft = self.fields.as_slice()[fhi - 1 - j];
                     act.push(CU_BUILD);
-                    wty.push(ft);
-                    wcnt.push(0);
+                    wty.push(self.fields.as_slice()[fhi - 1 - j]);
+                    wvid.push(kids[n - 1 - j]);
+                    waux.push(0);
                 }
                 continue;
             }
-            self.unsupported(lw.U_CONST_VALUE, "const");
+            if vk == consteval.VK_REP {
+                let (elem_vid, len) = pool.rep_parts(vid);
+                if self.tab.tag_of(ty) != types.TK_ARRAY {
+                    self.internal(tok, "const repeat type");
+                    return (false, lw.NO);
+                }
+                let elem = self.tab.a_of(ty);
+                act.push(CU_REP);
+                wty.push(ty);
+                wvid.push(elem);
+                waux.push(len);
+                act.push(CU_BUILD);
+                wty.push(elem);
+                wvid.push(elem_vid);
+                waux.push(0);
+                continue;
+            }
+            self.internal(tok, "const value kind");
             return (false, lw.NO);
         }
-        if !self.going() || vals.len() != 1 || pos != end {
-            if self.going() { self.internal(tok, "const aggregate leaf mismatch"); }
+        if !self.going() || vals.len() != 1 {
+            if self.going() { self.internal(tok, "const aggregate stack"); }
             return (false, lw.NO);
         }
         return (true, vals.as_slice()[0]);

@@ -774,3 +774,17 @@ test fn pat_cv_fail_const_and_invalid_chunk_loops_refuse_cleanly() {
         debug.assert(found, "found invalid chunk loop job");
     }
 }
+
+test fn const_patterns_switch_and_linear_projected_consts() {
+    let csrc = "pub struct W<T> { pub v: T }\npub const K_NEG: i32 = -7;\npub const K_PROJ: i32 = W::<i32>.{ v: 42 }.v;\npub const K_CH: char = 'x';\npub const K_FLT: f64 = 1.5;\n";
+    let src = "import consts;\n\nfn match_int(x: i32) -> i32 {\n    return match x {\n        consts.K_NEG => 10,\n        consts.K_PROJ => 20,\n        _ => 30,\n    };\n}\n\nfn match_ch(c: char) -> i32 {\n    return match c {\n        consts.K_CH => 1,\n        _ => 0,\n    };\n}\n\nfn match_flt(f: f64) -> i32 {\n    return match f {\n        consts.K_FLT => 1,\n        _ => 0,\n    };\n}\n\nfn main() -> i32 {\n    return match_int(42) + match_ch('x') + match_flt(1.5);\n}\n";
+    let (_, _, _, txt) = compile_prog_mod(src, "consts", csrc);
+    let b = txt.as_slice();
+    debug.assert(!test_kit.has(b, " ?"), "const pattern fns lower with 0 ? refusals");
+    let int_ir = fn_slice(b, " main.match_int(");
+    debug.assert(test_kit.has(int_ir, "switch ") && test_kit.has(int_ir, "-7:") && test_kit.has(int_ir, "42:"), "negative and turbofish-projected int const patterns compile into switch");
+    let ch_ir = fn_slice(b, " main.match_ch(");
+    debug.assert(test_kit.has(ch_ir, "switch ") && test_kit.has(ch_ir, "120:"), "char const pattern compiles into switch");
+    let flt_ir = fn_slice(b, " main.match_flt(");
+    debug.assert(test_kit.has(flt_ir, " = eq "), "float const pattern compiles into linear eq test");
+}
