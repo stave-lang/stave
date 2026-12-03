@@ -1,0 +1,433 @@
+// Shared lock-part collection (`LockProg`, `PartBuf`, `lock_parts_concrete`, `lock_parts_ro`) and
+// source span recovery helpers for `mir_locks` and `ranks`.
+import ast;
+import bkinds;
+import bkinds_ext;
+import consteval;
+import decls;
+import diag_sigs;
+import diag_tc;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import items;
+import layout;
+import lex;
+import mir;
+import mir_ext;
+import modules;
+import sigs;
+import source;
+import tc_traits;
+import ir.types;
+import ir.umap;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+pub const LP_GUARD_VAL: u8 = bkinds_ext.LP_GUARD_VAL;
+pub const LP_GUARD_PARAM: u8 = bkinds_ext.LP_GUARD_PARAM;
+pub const LP_PARAM: u8 = bkinds_ext.LP_PARAM;
+
+const EMPTY_U8: [u8; 0] = [];
+const E_LOOP: u8 = 8;
+
+// Temporary storage for interned lock part entries inside one body scan or rank check.
+pub struct PartBuf {
+    pub kind: vec.Vec<u8>,
+    pub data: vec.Vec<u64>,
+    pub ty: vec.Vec<u32>,
+    pub tlo: vec.Vec<u32>,
+    pub bytes: vec.Vec<u8>,
+}
+
+impl PartBuf {
+    pub fn new() -> PartBuf {
+        let mut tlo = vec.Vec::<u32>.new();
+        tlo.push(0);
+        return PartBuf.{ kind: vec.Vec::<u8>.new(), data: vec.Vec::<u64>.new(), ty: vec.Vec::<u32>.new(), tlo: tlo, bytes: vec.Vec::<u8>.new() };
+    }
+
+    pub fn clear(&mut self) {
+        self.kind.clear();
+        self.data.clear();
+        self.ty.clear();
+        self.tlo.truncate(1);
+        self.bytes.clear();
+    }
+
+    pub fn text(&self, i: usize) -> &[u8] from self {
+        return &self.bytes.as_slice()[self.tlo.as_slice()[i] as usize..self.tlo.as_slice()[i + 1] as usize];
+    }
+
+    pub fn same(&self, a: usize, b: usize) -> bool {
+        if self.kind.as_slice()[a] != self.kind.as_slice()[b] || self.data.as_slice()[a] != self.data.as_slice()[b] { return false; }
+        return if self.kind.as_slice()[a] == LP_PARAM then true else self.text(a).eq(self.text(b));
+    }
+
+    fn push(&mut self, k: u8, d: u64, ty: u32, txt: &[u8]) {
+        self.kind.push(k);
+        self.data.push(d);
+        self.ty.push(ty);
+        self.bytes.extend_from_slice(txt);
+        self.tlo.push(self.bytes.len() as% u32);
+    }
+}
+
+fn push_guard_if(pb: &mut PartBuf, tab: &types.Table, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], t: u32, txt: &mut vec.Vec<u8>) {
+    let xs = tab.x(t);
+    if xs.len() >= 6 && (xs[3] == types.GA_VALUE || xs[3] == types.GA_PARAM) {
+        let iv = xs[3] == types.GA_VALUE;
+        txt.clear();
+        diag_sigs.display(txt, sg, ds, nm, sc, t);
+        pb.push(if iv then LP_GUARD_VAL else LP_GUARD_PARAM, if iv then ((xs[4] as u64) << 32) | (xs[5] as u64) else xs[4] as u64, t, txt.as_slice());
+    }
+}
+
+fn push_ek_parts(pb: &mut PartBuf, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], ek: &bkinds_ext.ExtKinds, lo: usize, hi: usize, txt: &mut vec.Vec<u8>) {
+    for k in lo..hi {
+        let pk = ek.lp_kind.as_slice()[k];
+        let pd = ek.lp_data.as_slice()[k];
+        let pt = ek.lp_ty.as_slice()[k];
+        txt.clear();
+        if pk != LP_PARAM && pt != NONE && (pt as usize) < sg.cx.tab.len() {
+            diag_sigs.display(txt, sg, ds, nm, sc, pt);
+        }
+        pb.push(pk, pd, pt, txt.as_slice());
+    }
+}
+
+// Appends lock parts (`kind`, `data`, `ty`) of concrete type `t0` into `pb`, returning `lo..hi`.
+pub fn lock_parts_concrete(tab: &mut types.Table, tq: &mut tc_traits.Tq, guard: u32, t0: u32, pb: &mut PartBuf) -> (usize, usize) {
+    let start = pb.kind.len();
+    if guard == NONE || t0 == NONE || t0 == types.ERR || (t0 as usize) >= tab.len() { return (start, start); }
+    let mut seen = umap.Map.new();
+    let mut work = vec.Vec::<u32>.new();
+    work.push(t0);
+    while work.len() > 0 {
+        let t = work.as_slice()[work.len() - 1];
+        work.truncate(work.len() - 1);
+        if t == NONE || t == types.ERR || (t as usize) >= tab.len() || seen.get(t as u64) != NONE { continue; }
+        let _ = seen.insert(t as u64, 1);
+        let tag = tab.tag_of(t);
+        if tag == types.TK_ADT {
+            let def = tab.a_of(t);
+            if def == guard {
+                let xs = tab.x(t);
+                if xs.len() >= 6 && (xs[3] == types.GA_VALUE || xs[3] == types.GA_PARAM) {
+                    let iv = xs[3] == types.GA_VALUE;
+                    pb.push(if iv then LP_GUARD_VAL else LP_GUARD_PARAM, if iv then ((xs[4] as u64) << 32) | (xs[5] as u64) else xs[4] as u64, t, &EMPTY_U8);
+                }
+                continue;
+            }
+            if tq.sh.kind_of(def) != layout.SK_NONE {
+                tq.pa.make(tab, &tq.sh, t);
+                let fs = tq.pa.fields(t);
+                for j in 0..fs.len() {
+                    let f = fs[j];
+                    if f != NONE && f != types.ERR && (f as usize) < tab.len() && tab.tag_of(f) == types.TK_PTR { work.push(tab.b_of(f)); }
+                    work.push(f);
+                }
+            }
+        } else if tag == types.TK_TUPLE {
+            work.extend_from_slice(tab.x(t));
+        } else if tag == types.TK_ARRAY {
+            work.push(tab.a_of(t));
+        }
+    }
+    return (start, pb.kind.len());
+}
+
+pub fn lock_parts_ro(ek: &bkinds_ext.ExtKinds, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, guard: u32, e: u32, sc: &[u32], t0: u32, pb: &mut PartBuf) -> (usize, usize) {
+    let start = pb.kind.len();
+    if guard == NONE || t0 == NONE || t0 == types.ERR || (t0 as usize) >= sg.cx.tab.len() { return (start, start); }
+    let mut txt = vec.Vec::<u8>.new();
+    let bk_r = bkinds_ext.bk_row_or_free(&ek.bk, e, t0);
+    if bk_r != NONE {
+        let (lo, hi) = ek.lp_range(e, t0);
+        push_ek_parts(pb, sg, ds, nm, sc, ek, lo, hi, &mut txt);
+        return (start, pb.kind.len());
+    }
+    let tab = &sg.cx.tab;
+    let mut seen = umap.Map.new();
+    let mut work = vec.Vec::<u32>.new();
+    work.push(t0);
+    while work.len() > 0 {
+        let t = work.as_slice()[work.len() - 1];
+        work.truncate(work.len() - 1);
+        if t == NONE || t == types.ERR || (t as usize) >= tab.len() || seen.get(t as u64) != NONE { continue; }
+        let _ = seen.insert(t as u64, 1);
+        if bkinds_ext.bk_row_or_free(&ek.bk, e, t) != NONE {
+            let (lo, hi) = ek.lp_range(e, t);
+            push_ek_parts(pb, sg, ds, nm, sc, ek, lo, hi, &mut txt);
+            continue;
+        }
+        let tag = tab.tag_of(t);
+        if tag == types.TK_ADT {
+            let def = tab.a_of(t);
+            if def == guard {
+                push_guard_if(pb, tab, sg, ds, nm, sc, t, &mut txt);
+            } else if tq.sh.kind_of(def) != layout.SK_NONE && tq.pa.made(t) {
+                let fs = tq.pa.fields(t);
+                for j in 0..fs.len() {
+                    let f = fs[j];
+                    if f != NONE && f != types.ERR && (f as usize) < tab.len() && tab.tag_of(f) == types.TK_PTR { work.push(tab.b_of(f)); }
+                    work.push(f);
+                }
+            }
+        } else if tag == types.TK_TUPLE {
+            work.extend_from_slice(tab.x(t));
+        } else if tag == types.TK_ARRAY {
+            work.push(tab.a_of(t));
+        } else if tag == types.TK_PARAM && tq.tr.env_view(e, tab.a_of(t)) {
+            pb.push(LP_PARAM, tab.a_of(t) as u64, NONE, &EMPTY_U8);
+        }
+    }
+    return (start, pb.kind.len());
+}
+
+pub view struct ScanEnv {
+    pub m: &mir.Mir,
+    pub dg: &mir_ext.MirDiag,
+    pub sg: &sigs.Sigs,
+    pub ds: &decls.Decls,
+    pub nm: &intern.Interned,
+    pub tree: &ast.Ast,
+    pub t: &lex.Tokens,
+    pub cut: &items.Items,
+    pub lx: &lex.Lexer,
+    pub set: &source.SourceSet,
+    pub bk: &bkinds.BKinds,
+    pub ek: &bkinds_ext.ExtKinds,
+    pub tq: &tc_traits.Tq,
+    pub guard: u32,
+}
+
+pub fn tok_span(se: &ScanEnv, tok: u32) -> (u32, u32, u32) {
+    return modules.tok_span(se.lx, se.set, se.t, tok);
+}
+
+fn node_span(se: &ScanEnv, n: u32) -> (u32, u32, u32) {
+    let a = se.tree.tok.as_slice()[n as usize];
+    let mut e = se.tree.tok_end.as_slice()[n as usize];
+    if e > a { e = e - 1; }
+    if se.tree.kind.as_slice()[n as usize] == node_kinds.KIND_STMT && e > a && se.t.kind.as_slice()[e as usize] == terminals.T_SEMI {
+        e = e - 1;
+    }
+    return diag_tc.tok_range(se.lx, se.set, se.t, a, e);
+}
+
+fn close_span_of_block(se: &ScanEnv, blk: u32) -> (u32, u32, u32) {
+    let a = se.tree.tok.as_slice()[blk as usize];
+    return tok_span(se, se.cut.mate.as_slice()[a as usize]);
+}
+
+fn body_end_span(se: &ScanEnv, base: usize, fn_or_cl: u32) -> (u32, u32, u32) {
+    let b = consteval.child(se.tree, base, fn_or_cl as usize, node_kinds.KIND_BLOCK);
+    if b != NONE { return close_span_of_block(se, b); }
+    return node_span(se, fn_or_cl);
+}
+
+fn stmt_node_span(se: &ScanEnv, base: usize, b: usize, s: usize) -> (u32, u32, u32) {
+    let sa = se.m.stm.sa.as_slice()[s];
+    if sa != NONE {
+        let sb = se.m.stm.sb.as_slice()[s];
+        return diag_tc.tok_range(se.lx, se.set, se.t, sa, if sb == NONE then sa else sb);
+    }
+    let nd = se.m.stm.node.as_slice()[s];
+    if nd != NONE { return node_span(se, nd); }
+    return body_end_span(se, base, se.m.node.as_slice()[b]);
+}
+
+pub fn call_span(se: &ScanEnv, base: usize, b: usize, s: usize) -> (u32, u32, u32) {
+    let sa = se.m.stm.sa.as_slice()[s];
+    if sa != NONE {
+        let sb = se.m.stm.sb.as_slice()[s];
+        return diag_tc.tok_range(se.lx, se.set, se.t, sa, if sb == NONE then sa else sb);
+    }
+    let nd = se.m.stm.node.as_slice()[s];
+    let tok = se.m.stm.x.as_slice()[s];
+    if nd != NONE && se.tree.kind.as_slice()[nd as usize] == node_kinds.KIND_POSTFIX && tok != NONE {
+        let mut lp = NONE;
+        if se.t.kind.as_slice()[tok as usize] == terminals.T_L_PAREN {
+            lp = tok;
+        } else {
+            let lim = se.tree.tok_end.as_slice()[nd as usize];
+            let mut p = tok + 1;
+            while p < lim {
+                let k = se.t.kind.as_slice()[p as usize];
+                if k == terminals.T_L_BRACE || k == terminals.T_L_BRACKET {
+                    p = se.cut.mate.as_slice()[p as usize] + 1;
+                    continue;
+                }
+                if k == terminals.T_L_PAREN {
+                    lp = p;
+                    break;
+                }
+                if k == terminals.T_SEMI || k == terminals.T_R_BRACE { break; }
+                p = p + 1;
+            }
+        }
+        if lp != NONE {
+            let a = se.tree.tok.as_slice()[nd as usize];
+            let cl = se.cut.mate.as_slice()[lp as usize];
+            return diag_tc.tok_range(se.lx, se.set, se.t, a, cl);
+        }
+    }
+    return stmt_node_span(se, base, b, s);
+}
+
+pub fn local_span(se: &ScanEnv, base: usize, b: usize, l: u32) -> (u32, u32, u32) {
+    let row = se.m.lo(b, mir.P_LOCAL) + l as usize;
+    let role = se.m.l_role.as_slice()[row];
+    let nd = se.m.l_node.as_slice()[row];
+    if role == mir.R_TEMP || role == mir.R_STATIC || role == mir.R_JOIN {
+        let mf = se.m.l_mfrom.as_slice()[row];
+        let made_tok = role == mir.R_TEMP && mf != NONE && mf == se.m.l_mto.as_slice()[row] && (se.t.kind.as_slice()[mf as usize] == terminals.T_KW_FOR || (nd != NONE && mf > se.tree.tok.as_slice()[nd as usize]));
+        if mf != NONE && !made_tok { return diag_tc.tok_range(se.lx, se.set, se.t, mf, se.m.l_mto.as_slice()[row]); }
+        if nd != NONE {
+            let slo = se.m.lo(b, mir.P_STMT);
+            let shi = se.m.hi(b, mir.P_STMT);
+            for s in slo..shi {
+                if se.m.stm.kind.as_slice()[s] == mir.K_ASSIGN && se.m.stm.local.as_slice()[s] == l && se.m.stm.rv.as_slice()[s] == mir.RV_CALL && se.m.stm.node.as_slice()[s] == nd {
+                    return call_span(se, base, b, s);
+                }
+            }
+            return node_span(se, nd);
+        }
+        return body_end_span(se, base, se.m.node.as_slice()[b]);
+    }
+    if role == mir.R_PARAM && nd != NONE {
+        let sp = if se.tree.kind.as_slice()[nd as usize] == node_kinds.KIND_SELF_PARAM then nd else consteval.child(se.tree, base, nd as usize, node_kinds.KIND_SELF_PARAM);
+        if sp != NONE { return node_span(se, sp); }
+        return tok_span(se, se.tree.tok.as_slice()[nd as usize]);
+    }
+    if role == mir.R_RESULT && nd != NONE {
+        return tok_span(se, se.tree.tok.as_slice()[nd as usize]);
+    }
+    if nd != NONE && (role == mir.R_BIND || role == mir.R_CAPTURE) {
+        let a = se.tree.tok.as_slice()[nd as usize];
+        let e = se.tree.tok_end.as_slice()[nd as usize];
+        for g in a..e {
+            let tk = se.t.kind.as_slice()[g as usize];
+            if tk == terminals.T_IDENT || tk == terminals.T_KW_SELF { return tok_span(se, g); }
+            if tk != terminals.T_KW_MUT && tk != terminals.T_AMP { break; }
+        }
+        return node_span(se, nd);
+    }
+    return if nd != NONE then node_span(se, nd) else body_end_span(se, base, se.m.node.as_slice()[b]);
+}
+
+fn find_kw_stmt_span(se: &ScanEnv, bnode: u32, start_tok: u32) -> (u32, u32, u32) {
+    let top = bnode as usize;
+    let lo = top - se.tree.size.as_slice()[top] as usize;
+    for r in lo..top + 1 {
+        if se.tree.kind.as_slice()[r] == node_kinds.KIND_STMT && se.tree.tok.as_slice()[r] == start_tok {
+            return node_span(se, r as% u32);
+        }
+    }
+    return tok_span(se, start_tok);
+}
+
+pub fn drop_span(se: &ScanEnv, base: usize, b: usize, s: usize, bnode: u32, is_kdrop: bool) -> (u32, u32, u32) {
+    if !is_kdrop { return stmt_node_span(se, base, b, s); }
+    let drow = se.m.stm.drow.as_slice()[s];
+    if drow == NONE { return stmt_node_span(se, base, b, s); }
+    let dr = se.m.lo(b, mir.P_DROP) + drow as usize;
+    let dp = se.m.d_point.as_slice()[dr];
+    let da = se.m.d_at.as_slice()[dr];
+    if dp == mir.DP_BIND || dp == mir.DP_ASSIGN { return node_span(se, da); }
+    if dp == mir.DP_TRY { return tok_span(se, da); }
+    if dp == mir.DP_RETURN || dp == mir.DP_JUMP { return find_kw_stmt_span(se, bnode, da); }
+    let l = se.m.stm.local.as_slice()[s];
+    let lrow = se.m.lo(b, mir.P_LOCAL) + l as usize;
+    let role = se.m.l_role.as_slice()[lrow];
+    if role == mir.R_PARAM { return body_end_span(se, base, bnode); }
+    if role == mir.R_TEMP || role == mir.R_STATIC || role == mir.R_JOIN {
+        if se.m.l_end.as_slice()[lrow] == E_LOOP {
+            let nd = se.m.l_node.as_slice()[lrow];
+            let mut cur = if nd != NONE then se.sg.cx.parent.as_slice()[nd as usize] else NONE;
+            while cur != NONE {
+                if se.tree.kind.as_slice()[cur as usize] == node_kinds.KIND_FOR_STMT {
+                    return node_span(se, cur);
+                }
+                cur = se.sg.cx.parent.as_slice()[cur as usize];
+            }
+        }
+        return local_span(se, base, b, l);
+    }
+    let mut cur = se.m.l_node.as_slice()[lrow];
+    while cur != NONE {
+        let ck = se.tree.kind.as_slice()[cur as usize];
+        if ck == node_kinds.KIND_BLOCK { return close_span_of_block(se, cur); }
+        if ck == node_kinds.KIND_STMT_ARM || ck == node_kinds.KIND_EXPR_ARM { return node_span(se, cur); }
+        if ck == node_kinds.KIND_FOR_STMT || ck == node_kinds.KIND_TAIL_CLAUSE {
+            let blk = consteval.child(se.tree, base, cur as usize, node_kinds.KIND_BLOCK);
+            return if blk != NONE then close_span_of_block(se, blk) else node_span(se, cur);
+        }
+        cur = se.sg.cx.parent.as_slice()[cur as usize];
+    }
+    return body_end_span(se, base, bnode);
+}
+
+fn return_stmt_ancestor(se: &ScanEnv, base: usize, nd: u32, bnode: u32) -> (u32, u32, u32) {
+    if nd == NONE || nd == bnode { return body_end_span(se, base, bnode); }
+    let mut cur = nd;
+    while cur != NONE {
+        if se.tree.kind.as_slice()[cur as usize] == node_kinds.KIND_STMT && se.t.kind.as_slice()[se.tree.tok.as_slice()[cur as usize] as usize] == terminals.T_KW_RETURN {
+            return node_span(se, cur);
+        }
+        cur = se.sg.cx.parent.as_slice()[cur as usize];
+    }
+    return (NONE, 0, 0);
+}
+
+pub fn join_span(se: &ScanEnv, base: usize, b: usize, blk: usize, si: usize, s: usize, bnode: u32) -> (u32, u32, u32) {
+    let nd = se.m.stm.node.as_slice()[s];
+    if nd != NONE {
+        let sb = consteval.child(se.tree, base, nd as usize, node_kinds.KIND_BLOCK);
+        if sb != NONE { return close_span_of_block(se, sb); }
+        return node_span(se, nd);
+    }
+    let blk_row = se.m.lo(b, mir.P_BLOCK) + blk;
+    let s0 = se.m.lo(b, mir.P_STMT) + se.m.b_stm.as_slice()[blk_row] as usize;
+    let nstm = se.m.b_nstm.as_slice()[blk_row] as usize;
+    for k in si + 1..nstm {
+        let sj = s0 + k;
+        if se.m.stm.kind.as_slice()[sj] == mir.K_DROP && se.m.stm.drow.as_slice()[sj] != NONE {
+            return drop_span(se, base, b, sj, bnode, true);
+        }
+    }
+    let lbase = se.m.lo(b, mir.P_LOCAL);
+    for k in 0..nstm {
+        let sj = s0 + k;
+        let sk = se.m.stm.kind.as_slice()[sj];
+        if sk == mir.K_RETURN {
+            if se.m.stm.sa.as_slice()[sj] != NONE { return tok_span(se, se.m.stm.sa.as_slice()[sj]); }
+            let rn = se.m.stm.node.as_slice()[sj];
+            if rn != NONE && rn != bnode {
+                let sp = return_stmt_ancestor(se, base, rn, bnode);
+                if sp.0 != NONE { return sp; }
+            }
+            if se.m.stm.opd_n.as_slice()[sj] > 0 {
+                let oi = se.m.lo(b, mir.P_OPND) + se.m.stm.opd_lo.as_slice()[sj] as usize;
+                let osa = se.m.o_sa.as_slice()[oi];
+                if osa != NONE { return diag_tc.tok_range(se.lx, se.set, se.t, osa, se.m.o_sb.as_slice()[oi]); }
+            }
+            return body_end_span(se, base, bnode);
+        } else if sk == mir.K_ASSIGN {
+            let dl = se.m.stm.local.as_slice()[sj];
+            if se.m.l_role.as_slice()[lbase + dl as usize] == mir.R_RESULT {
+                if se.m.stm.opd_n.as_slice()[sj] > 0 {
+                    let oi = se.m.lo(b, mir.P_OPND) + se.m.stm.opd_lo.as_slice()[sj] as usize;
+                    let osa = se.m.o_sa.as_slice()[oi];
+                    if osa != NONE { return diag_tc.tok_range(se.lx, se.set, se.t, osa, se.m.o_sb.as_slice()[oi]); }
+                }
+                let sp = return_stmt_ancestor(se, base, se.m.stm.node.as_slice()[sj], bnode);
+                if sp.0 != NONE { return sp; }
+            }
+        }
+    }
+    return body_end_span(se, base, bnode);
+}
