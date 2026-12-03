@@ -456,19 +456,23 @@ impl lw.Lower {
         return subst_safe(&mut self.tab, x.sg.cx.ty.as_slice()[decl as usize], args);
     }
 
-    // Whether any non-test fn body in the program has a checked `requires` clause
-    // (`lower.rs` `any_requires`).
+    // Whether any fn body in the program has a checked `requires` clause
+    // (`lower.rs` `any_requires`; parameterized `test fn`s filter inputs instead).
     pub fn has_checked_requires(&self, x: &lw.In) -> bool {
         for d in 0..x.ds.decls() {
             let k = x.ds.kind.as_slice()[d];
             if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
-            if x.ds.flags.as_slice()[d] & decls.F_TEST != 0 { continue; }
             let fl = x.fx.body.as_slice()[d];
             if fl & tc_facts.B_CHECKED == 0 { continue; }
             let it = x.ds.item.as_slice()[d];
             let nd = x.ds.node.as_slice()[d];
             if it == NONE || nd == NONE { continue; }
-            let g = x.tree.item_node.as_slice()[it as usize] + nd;
+            let base = x.tree.item_node.as_slice()[it as usize] as usize;
+            let g = (base + nd as usize) as% u32;
+            if x.ds.flags.as_slice()[d] & decls.F_TEST != 0 {
+                let ps = consteval.child(x.tree, base, g as usize, node_kinds.KIND_PARAMS);
+                if ps != NONE && x.tree.kids.row(ps as usize).len() > 0 { continue; }
+            }
             let c = x.st.contract(g);
             if c != NONE && x.st.req.row(c as usize).len() > 0 { return true; }
         }

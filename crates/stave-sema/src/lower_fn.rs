@@ -1127,6 +1127,15 @@ impl<'a> FnCx<'a> {
         Place { base: Base::Val(v, t), proj: Vec::new(), ty: t, root: Some(l), shared: false }
     }
 
+    /// Whether the innermost open statement already materialized a temporary under `made`.
+    pub fn has_stmt_temp(&self, made: Made) -> bool {
+        let stmt = self.f.open.last().copied().unwrap_or(crate::temps::NONE);
+        let from = self.f.stmts.last().copied().unwrap_or(0);
+        self.f.temps.get(from..).unwrap_or(&[]).iter().any(|&l| {
+            self.locals.get(l).and_then(|x| x.temp).is_some_and(|t| t.stmt == stmt && t.made == made)
+        })
+    }
+
     /// A value the drop schedule may name as a temporary (`made`, of the innermost open
     /// statement) gets none here: its type has no drop glue in this instance, so its scheduled
     /// drops are decided ([`FnCx::check_asked`]).

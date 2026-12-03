@@ -1186,15 +1186,21 @@ impl<'a> Cx<'a> {
             }
             Some(Op::Call) => {
                 let (p, cond) = self.contract(q).ok_or(Reject::NotACheck)?;
-                let (rel, x, y) = self.compare(cond, true)?;
-                let (x, y, _) = self.pair(x, y)?;
-                let goals = match rel {
-                    Rel::Lt => Goals::one(le(x, y, 1)?),
-                    Rel::Le => Goals::one(le(x, y, 0)?),
-                    Rel::Gt => Goals::one(le(y, x, 1)?),
-                    Rel::Ge => Goals::one(le(y, x, 0)?),
-                    Rel::Eq => Goals { n: 2, at: [le(x, y, 0)?, le(y, x, 0)?] },
-                    Rel::Ne => return Err(Reject::Goal),
+                let goals = match self.bool_const(cond) {
+                    Some(true) => Goals::one(Goal { a: Node::Zero, b: Node::Zero, w: 0 }),
+                    Some(false) => Goals::one(Goal { a: Node::Zero, b: Node::Zero, w: -1 }),
+                    None => {
+                        let (rel, x, y) = self.compare(cond, true)?;
+                        let (x, y, _) = self.pair(x, y)?;
+                        match rel {
+                            Rel::Lt => Goals::one(le(x, y, 1)?),
+                            Rel::Le => Goals::one(le(x, y, 0)?),
+                            Rel::Gt => Goals::one(le(y, x, 1)?),
+                            Rel::Ge => Goals::one(le(y, x, 0)?),
+                            Rel::Eq => Goals { n: 2, at: [le(x, y, 0)?, le(y, x, 0)?] },
+                            Rel::Ne => return Err(Reject::Goal),
+                        }
+                    }
                 };
                 Ok((At { block: p, inst: END }, goals, Some(p)))
             }
@@ -1832,6 +1838,27 @@ impl<'a> Cx<'a> {
     fn equal(&self, a: Node, (node, k): (Node, i128), c: i128, stated: &mut Stated) {
         stated.push(a, node, k + c);
         stated.push(node, a, -(k + c));
+    }
+
+    /// The value of `cond` when it is a bool constant (`0` or `1`) under `not`s.
+    fn bool_const(&self, cond: Operand) -> Option<bool> {
+        let (mut o, mut flip) = (cond, false);
+        for _ in 0..=NOT_DEPTH {
+            if let Operand::Const(_) = o {
+                let c = self.konst(o).filter(|c| (0..=1).contains(c))?;
+                return Some((c != 0) != flip);
+            }
+            let Operand::Value(v) = o else { return None };
+            let d = self.def(v)?;
+            match (self.op(d), self.b.args(d)) {
+                (Some(Op::Not), &[x]) => {
+                    o = x;
+                    flip = !flip;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The compare `bool` `cond` tests under its `not`s, as it reads when `cond` is `holds`.

@@ -352,7 +352,7 @@ impl<'a> FnCx<'a> {
         self.try_toks = (icx.a(root)..=icx.end_tok(root)).filter(|&t| icx.tk(t) == q).collect();
     }
 
-    fn fresh_env(&mut self, params: &[Ty], ret: Ty) {
+    pub(crate) fn fresh_env(&mut self, params: &[Ty], ret: Ty) {
         self.f = FnState::new(params, ret);
         let n = self.locals.len();
         self.f.slot = vec![None; n];
@@ -361,7 +361,7 @@ impl<'a> FnCx<'a> {
     }
 
     /// Slots of the mem locals owned by `owner` (`None`: the fn itself), in local order.
-    fn make_slots(&mut self, owner: Option<u32>) {
+    pub(crate) fn make_slots(&mut self, owner: Option<u32>) {
         for l in 0..self.locals.len() {
             let li = self.locals[l].clone();
             if li.mem && self.owner(li.node) == owner {
@@ -371,7 +371,7 @@ impl<'a> FnCx<'a> {
         }
     }
 
-    fn bind_params(&mut self, params_node: Option<u32>) {
+    pub(crate) fn bind_params(&mut self, params_node: Option<u32>) {
         let Some(ps) = params_node else { return };
         let kids = self.icx.kids_vec(ps);
         for (i, &p) in kids.iter().enumerate() {
@@ -430,7 +430,7 @@ impl<'a> FnCx<'a> {
         let icx = self.icx;
         self.bind_params(icx.child(fn_node, NodeKind::Params));
         let block = icx.child(fn_node, NodeKind::Block);
-        self.contract_entry(block.map(|b| icx.close(icx.a(b))));
+        self.contract_entry(fn_node, block.map(|b| icx.close(icx.a(b))));
         if let Some(b) = block {
             self.block(b);
         }
@@ -512,12 +512,19 @@ impl<'a> FnCx<'a> {
 
     /// At entry, after the params are bound: the `requires` checks in order, then the `old(e)`
     /// snapshots. `end`: the body's closing `}` (where a unit body ends).
-    fn contract_entry(&mut self, end: Option<u32>) {
+    fn contract_entry(&mut self, fn_node: u32, end: Option<u32>) {
         if self.tb().test_domain.is_some() {
             self.test_entry();
         }
         let Some(c) = self.contracts() else { return };
         let checked = c.checked_requires();
+        if !checked.is_empty()
+            && self.g.prog.decl(self.tb().decl).is_some_and(|d| d.flags.has(crate::decls::DeclFlags::TEST))
+        {
+            // A parameterless `test fn` is invoked directly as an entry point with no caller
+            // storing `user_site`: seed the test's own declaration site before `trace_save`.
+            self.user_site(self.icx.a(fn_node));
+        }
         let calls = checked.iter().any(|cl| self.clause_runs_code(cl.expr))
             || c.olds.iter().any(|&(_, e)| self.clause_runs_code(e));
         let trace = if calls { self.trace_save() } else { None };
@@ -1205,9 +1212,23 @@ impl<'a> FnCx<'a> {
         self.borrowed(p, rt)
     }
 
-    /// The type of a binding pattern (a single name), for the coercion site of its initializer.
-    fn binding_ty(&self, pat: u32) -> Option<Ty> {
+    /// The type of a binding pattern (a single name, through parentheses), for the coercion site
+    /// of its initializer.
+    fn binding_ty(&self, mut pat: u32) -> Option<Ty> {
         let icx = self.icx;
+        for _ in 0..1000 {
+            let a = icx.a(pat);
+            if !icx.is(a, Term::LParen) {
+                break;
+            }
+            let close = icx.close(a);
+            let kids = icx.kids_vec(pat);
+            if kids.len() == 1 && !icx.is(close - 1, Term::Comma) {
+                pat = kids[0];
+                continue;
+            }
+            return None;
+        }
         let a = icx.a(pat);
         let single = icx.is(a, Term::KwMut)
             || (icx.is(a, Term::Ident)
@@ -1220,11 +1241,17 @@ impl<'a> FnCx<'a> {
         self.by_node.get(&pat).map(|&l| self.locals[l].ty)
     }
 
+    fn let_want(&mut self, kids: &[u32], pat: u32) -> Option<Ty> {
+        let icx = self.icx;
+        let ty_node = kids.iter().copied().find(|&c| icx.kind(c) == Some(NodeKind::Type));
+        self.binding_ty(pat).or_else(|| ty_node.map(|tn| self.lower_type(tn)))
+    }
+
     fn let_stmt(&mut self, kids: &[u32]) {
         let icx = self.icx;
         let Some(&pat) = kids.first() else { return };
         let Some(init) = kids.iter().copied().find(|&c| icx.is_expr(c)) else { return };
-        let want = self.binding_ty(pat);
+        let want = self.let_want(kids, pat);
         // a name bound to a local in a slot: an array repeat initializer fills that slot
         self.f.fill_into = self
             .by_node
@@ -1252,7 +1279,7 @@ impl<'a> FnCx<'a> {
             {
                 if self.needs_drop(t) {
                     let _ = self.slot_temp(v, t, made);
-                } else {
+                } else if !self.has_stmt_temp(made) {
                     self.no_temp(made);
                 }
             }
@@ -1280,7 +1307,9 @@ impl<'a> FnCx<'a> {
                 if self.needs_drop(t) {
                     return self.value_temp(v, t, scoped, made);
                 }
-                self.no_temp(made);
+                if !self.has_stmt_temp(made) {
+                    self.no_temp(made);
+                }
                 p
             }
             _ => p,
@@ -3020,4 +3049,380 @@ fn lit_int(icx: crate::itemcx::ItemCx<'_>, l: u32) -> Option<i128> {
         return Some(0);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use rustc_hash::FxHashMap;
+    use stave_ir::interp::{Config as IConfig, Interp, Outcome, Val};
+    use stave_ir::{BufferHost, Module, Op, SyscallAbi, TypeKey};
+    use stave_syntax::{NodeKind, Term};
+
+    use crate::drops::{Head, Owner, Point, Row, Runs, Schedule, Schedules};
+    use crate::ids::DeclId;
+    use crate::itemcx::{Brackets, ItemCx};
+    use crate::lower_fn::FnCx;
+    use crate::temps::{StmtEnds, conjuncts};
+    use crate::{Config, Fs, Mode, Program, TypeKind};
+
+    fn load_test_prog(src: &str) -> (Program, crate::Typeck) {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut m = BTreeMap::new();
+        m.insert(PathBuf::from("/m/stave.toml"), b"name = \"m\"\nkind = \"bin\"\n".to_vec());
+        m.insert(PathBuf::from("/m/src/main.stv"), src.as_bytes().to_vec());
+        for e in std::fs::read_dir(repo.join("std")).unwrap() {
+            let e = e.unwrap().path();
+            if e.extension().is_some_and(|x| x == "stv") {
+                m.insert(PathBuf::from("/std").join(e.file_name().unwrap()), std::fs::read(&e).unwrap());
+            }
+        }
+        for sub in ["", "x86_64", "aarch64"] {
+            for e in std::fs::read_dir(repo.join("runtime").join(sub)).unwrap() {
+                let e = e.unwrap().path();
+                if e.is_file() {
+                    let rel = if sub.is_empty() {
+                        PathBuf::from(e.file_name().unwrap())
+                    } else {
+                        Path::new(sub).join(e.file_name().unwrap())
+                    };
+                    m.insert(PathBuf::from("/runtime").join(rel), std::fs::read(&e).unwrap());
+                }
+            }
+        }
+        let mut c = Config::new("/m").with_shipped("/std", "/runtime");
+        c.fs = Fs::Mem(m);
+        c.target = stave_target::Triple::parse("x86_64-linux").ok();
+        let p = Program::load(&c);
+        let tc = crate::check(&p);
+        let errs: Vec<_> = tc
+            .all_diagnostics(&p)
+            .into_iter()
+            .filter(|d| d.severity() != stave_diag::Severity::Warning)
+            .collect();
+        assert!(
+            errs.is_empty(),
+            "diagnostics:\n{}",
+            stave_diag::emit_human(&errs, &p.source_map).unwrap_or_default()
+        );
+        (p, tc)
+    }
+
+    fn run_fn_as_main(m: &mut Module, path: &str) -> (i32, String) {
+        let stub = crate::lower::interp_main_stub(m, path).expect("stub");
+        let entry = m.find_func("runtime.start.entry").expect("runtime.start.entry");
+        let mut host = BufferHost::new(SyscallAbi::X86_64);
+        host.values.insert(stave_ir::intrinsics::Kind::MainAddr, stave_ir::fn_word(stub));
+        host.values.insert(stave_ir::intrinsics::Kind::SignalHandlerAddr, 0);
+        let cfg = IConfig { max_steps: 20_000_000, max_depth: 2000, ..IConfig::default() };
+        let m_ref: &Module = m;
+        let mut it = Interp::new(m_ref, host, cfg).expect("interp");
+        let st_bytes_len = crate::lower::site_table_bytes(m_ref, 0).len().max(8) as u64;
+        let st = it.mem.alloc(st_bytes_len, 8).expect("site table");
+        let st_bytes = crate::lower::site_table_bytes(m_ref, st);
+        it.mem.write(st, &st_bytes).expect("site table write");
+        let pc = it.mem.alloc(8, 8).expect("pc table");
+        it.host.values.insert(stave_ir::intrinsics::Kind::SiteTable, st);
+        it.host.values.insert(stave_ir::intrinsics::Kind::PcTable, pc);
+        let sp = it.process_stack(&[b"prog"], &[]).expect("stack");
+        let out = it.run(entry, vec![Val::S(sp)]).expect("run");
+        let code = match out {
+            Outcome::Exit(c) => c,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        let h = it.into_host();
+        (code, String::from_utf8_lossy(&h.stderr).into_owned())
+    }
+
+    #[test]
+    fn parameterless_test_fn_checks_requires_and_decides_clause_temp_drops() {
+        let src = r#"
+struct Tok { n: i32 }
+
+impl Drop for Tok {
+    fn drop(&mut self) {}
+}
+
+fn make_tok(v: i32) -> Tok {
+    return Tok.{ n: v };
+}
+
+test fn pass_req() requires(make_tok(7).n == 7) {}
+
+test fn fail_req() requires(make_tok(0).n == 7) {}
+
+fn main() -> i32 {
+    return 0;
+}
+"#;
+        let (p, tc) = load_test_prog(src);
+        let tok_decl = (0..p.decls.len())
+            .map(|i| DeclId(i as u32))
+            .find(|&d| p.decl_path(d) == "main.Tok")
+            .expect("Tok decl");
+        let mut schedules: Schedules = FxHashMap::default();
+        for name in ["main.pass_req", "main.fail_req"] {
+            let decl =
+                (0..p.decls.len()).map(|i| DeclId(i as u32)).find(|&d| p.decl_path(d) == name).unwrap();
+            let tb = tc.body(decl).expect("body");
+            let it = p.item(tb.item).expect("item");
+            let file = p.file(it.file).expect("file");
+            let info = &file.parsed.items[it.index as usize];
+            let br = Brackets::new(&file.parsed.tokens, info.start, info.end);
+            let icx = ItemCx::new(&p, tb.item, &br).expect("icx");
+            let c = tb.contracts.as_deref().expect("contracts");
+            assert!(c.check_requires);
+            let conj = conjuncts(&icx, c.requires[0].expr)[0];
+            let expr_node = (tb.lo..=conj)
+                .find(|&n| {
+                    icx.kind(n) == Some(NodeKind::Postfix)
+                        && icx.is(icx.a(n), Term::Ident)
+                        && icx.tok_str(icx.a(n)) == "make_tok"
+                })
+                .expect("make_tok call");
+            let from = icx.a(expr_node);
+            let close = icx.close(from + 1);
+            let ends = StmtEnds::new(&icx, tb.node, tb.lo, Some(c));
+            let stmt = ends.of(expr_node);
+            assert_eq!(stmt, conj);
+            let owner = Owner::Temp(stmt, crate::drops::Made { from, to: close });
+            let mut sched = Schedule::default();
+            sched.add(Row { point: Point::End, owner, head: Head::Adt(tok_decl) });
+            sched.require(Point::End, owner);
+            sched.set_runs(Point::End, owner, Runs::Flag, owner);
+            sched.seal();
+            schedules.insert(decl, sched);
+        }
+
+        let (res, _) = crate::lower_mapped(&p, &tc, Mode::Test, false, Some(&schedules));
+        let (mut m, _) = res.unwrap_or_else(|es| {
+            panic!("lowering failed:\n{}", es.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"));
+        });
+        stave_ir::verify_module(&m).expect("IR verifies");
+
+        let drop_id = m.find_func("main.Tok.drop").expect("Tok.drop");
+        let req_fail = m.find_func("runtime.panic.requires_failed").expect("requires_failed");
+        let fail_id = m.find_func("main.fail_req").expect("fail_req");
+        let fail_body = m.func(fail_id).unwrap().body.as_ref().unwrap();
+        let has_call = |target| {
+            fail_body.insts.op.iter().enumerate().any(|(i, op)| {
+                *op == Op::Call
+                    && matches!(fail_body.args(i as u32).first().copied(), Some(stave_ir::Operand::Func(d)) if d == target)
+            })
+        };
+        assert!(has_call(drop_id), "fail_req must drop its requires() temporary");
+        assert!(has_call(req_fail), "fail_req must call requires_failed");
+
+        let (pass_code, pass_err) = run_fn_as_main(&mut m.clone(), "main.pass_req");
+        assert_eq!(pass_code, 0, "pass_req stderr: {pass_err}");
+        let (fail_code, fail_err) = run_fn_as_main(&mut m, "main.fail_req");
+        assert_eq!(fail_code, 101, "fail_req should fail contract, stderr: {fail_err}");
+        assert!(fail_err.contains("Contract"), "expected Contract panic: {fail_err}");
+        assert!(
+            fail_err.contains("src/main.stv:") && fail_err.contains("in main.fail_req"),
+            "expected test fn site in panic, got: {fail_err}"
+        );
+        assert!(!fail_err.contains("runtime/os.stv"), "must not report default site 0: {fail_err}");
+    }
+
+    #[test]
+    fn let_fmt_to_str_wild_and_paren_wild_do_not_double_register_temp() {
+        let src = r#"
+import std.string;
+
+fn main() -> i32 {
+    let k: usize = 3;
+    let _: &str = f"hello {k}";
+    let _: &str = (f"world {k}");
+    let (_): &str = f"again {k}";
+    let (_): &str = (f"paren {k}");
+    return 0;
+}
+"#;
+        let (p, tc) = load_test_prog(src);
+        let str_decl = tc.sigs.lang.string;
+        let decl =
+            (0..p.decls.len()).map(|i| DeclId(i as u32)).find(|&d| p.decl_path(d) == "main.main").unwrap();
+        let tb = tc.body(decl).expect("body");
+        let it = p.item(tb.item).expect("item");
+        let file = p.file(it.file).expect("file");
+        let info = &file.parsed.items[it.index as usize];
+        let br = Brackets::new(&file.parsed.tokens, info.start, info.end);
+        let icx = ItemCx::new(&p, tb.item, &br).expect("icx");
+        let ends = StmtEnds::new(&icx, tb.node, tb.lo, None);
+        let mut sched = Schedule::default();
+        let mut fmt_count = 0usize;
+        for &(n, ref c) in &tb.coercions {
+            if *c == crate::typeck::Coercion::FmtToStr {
+                fmt_count += 1;
+                let stmt = ends.of(n);
+                let owner = Owner::Temp(stmt, crate::drops::value_key(&icx, n));
+                sched.add(Row { point: Point::End, owner, head: Head::Adt(str_decl) });
+                sched.require(Point::End, owner);
+                sched.set_runs(Point::End, owner, Runs::Always, owner);
+            }
+        }
+        assert_eq!(fmt_count, 4, "expected 4 FmtToStr lets");
+        sched.seal();
+        let mut schedules: Schedules = FxHashMap::default();
+        schedules.insert(decl, sched);
+
+        let (res, _) = crate::lower_mapped(&p, &tc, Mode::Debug, false, Some(&schedules));
+        let (mut m, _) = res.unwrap_or_else(|es| {
+            panic!("lowering failed:\n{}", es.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"));
+        });
+        stave_ir::verify_module(&m).expect("IR verifies");
+        let (code, err) = run_fn_as_main(&mut m, "main.main");
+        assert_eq!(code, 0, "stderr: {err}");
+    }
+
+    #[test]
+    fn let_stmt_uses_paren_and_explicit_type_want() {
+        let src = r#"
+fn coerce_array(a: &mut [u32; 3]) -> u32 {
+    let (s1): &[u32] = a;
+    let _: &[u32] = a;
+    return s1[0];
+}
+
+fn coerce_unalign(al: &mut [u32 align 16]) -> u32 {
+    let (s2): &[u32] = al;
+    let _: &[u32] = al;
+    return s2[0];
+}
+
+fn main() -> i32 {
+    let mut x: [u32; 3] = [1, 2, 3];
+    if coerce_array(&mut x) == 1 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+        let (p, tc) = load_test_prog(src);
+        let m = crate::lower(&p, &tc, Mode::Debug).expect("lowers");
+        for fname in ["main.coerce_array", "main.coerce_unalign"] {
+            let fid = m.find_func(fname).unwrap_or_else(|| panic!("missing {fname}"));
+            let body = m.func(fid).unwrap().body.as_ref().unwrap();
+            let mut_slice = body.insts.op.iter().enumerate().any(|(i, op)| {
+                (*op == Op::SliceMake || *op == Op::Cast(stave_ir::CastKind::Exact))
+                    && body.insts.result[i].is_some_and(|v| {
+                        matches!(
+                            m.types.key(body.values[v.index()].ty),
+                            Some(TypeKey::Ref { mutable: true, .. })
+                        )
+                    })
+            });
+            assert!(!mut_slice, "{fname}: slice coercions in let statements must produce shared refs");
+        }
+
+        let helper_src = r#"
+struct Tok { v: u32 }
+
+impl Drop for Tok {
+    fn drop(&mut self) {}
+}
+
+fn binding_and_fallback(s_in: &[u32], a: &mut [u32; 3]) -> usize {
+    let (s) = s_in;
+    let ((mut s2)) = s;
+    let (d) = Tok.{ v: 1 };
+    let _: &[u32] = a;
+    let (_): &[u32] = a;
+    let _ = d.v;
+    s2 = s;
+    return s2.len();
+}
+
+fn main() -> i32 {
+    return 0;
+}
+"#;
+        let (hp, htc) = load_test_prog(helper_src);
+        let decl = (0..hp.decls.len())
+            .map(|i| DeclId(i as u32))
+            .find(|&d| hp.decl_path(d) == "main.binding_and_fallback")
+            .unwrap();
+        let tb = htc.body(decl).expect("body");
+        let brackets: Vec<Brackets> = hp
+            .items
+            .iter()
+            .map(|it| match hp.file(it.file) {
+                Some(f) => {
+                    let info = &f.parsed.items[it.index as usize];
+                    Brackets::new(&f.parsed.tokens, info.start, info.end)
+                }
+                None => Brackets::new(&[], 0, 0),
+            })
+            .collect();
+        let lang = crate::mono::LangFns::find(&hp);
+        let statics = FxHashMap::default();
+        let builtin_pkg: Vec<bool> =
+            hp.packages.iter().map(|pk| pk.kind == crate::package::PackageKind::Builtin).collect();
+        let inherited = FxHashMap::default();
+        let taken = FxHashMap::default();
+        let g = crate::lower_fn::G {
+            prog: &hp,
+            tc: &htc,
+            sigs: &htc.sigs,
+            table: &htc.types,
+            brackets: &brackets,
+            lang: &lang,
+            statics: &statics,
+            builtin_pkg: &builtin_pkg,
+            opt_none: 0,
+            opt_some: 1,
+            res_ok: 0,
+            res_err: 1,
+            any_requires: false,
+            borrows: false,
+            inherited: &inherited,
+            taken: &taken,
+            drops: None,
+        };
+        let icx = ItemCx::new(&hp, tb.item, &brackets[tb.item.idx()]).expect("icx");
+        let fn_node = hp.decl(decl).unwrap().node;
+        let mut cx = FnCx::new(&g, icx, "main.binding_and_fallback".into());
+        cx.has_body = true;
+        cx.tb = Some(tb);
+        cx.user = true;
+        cx.setup(fn_node);
+
+        let block = icx.child(fn_node, NodeKind::Block).expect("block");
+        let stmts: Vec<u32> =
+            icx.kids_vec(block).into_iter().filter(|&s| icx.is(icx.a(s), Term::KwLet)).collect();
+        assert_eq!(stmts.len(), 6);
+
+        // `let (s) = s_in;` and `let ((mut s2)) = s;` have no `: Type` node: `binding_ty` and
+        // `let_want` must unwrap parentheses to find `&[u32]`.
+        for &ls in &stmts[..2] {
+            let kids = icx.kids_vec(ls);
+            let pat = kids[0];
+            assert!(kids.iter().all(|&c| icx.kind(c) != Some(NodeKind::Type)), "expected unannotated let");
+            let bt = cx.binding_ty(pat).expect("binding_ty must unwrap parenthesized binding");
+            let lw = cx.let_want(&kids, pat).expect("let_want from parenthesized binding");
+            assert_eq!(bt, lw);
+            assert!(matches!(cx.kind(bt), TypeKind::Ref { mutable: false, .. }));
+        }
+
+        // `let _: &[u32] = a;` and `let (_): &[u32] = a;` have `binding_ty == None`: `let_want`
+        // must fall back to the explicit `NodeKind::Type` annotation.
+        for &ls in &stmts[3..5] {
+            let kids = icx.kids_vec(ls);
+            let pat = kids[0];
+            assert!(cx.binding_ty(pat).is_none());
+            let lw = cx.let_want(&kids, pat).expect("let_want must fall back to explicit type node");
+            assert!(matches!(cx.kind(lw), TypeKind::Ref { mutable: false, .. }));
+        }
+
+        let (ps, ret) = cx.inst_sig(&crate::mono::InstKey { decl, args: Vec::new() }).expect("sig");
+        let _ = cx.lower_body(fn_node, &ps, ret);
+        assert!(cx.err.is_none(), "unexpected lower error: {:?}", cx.err);
+        assert!(
+            cx.locals.iter().all(|l| l.temp.is_none()),
+            "`let (d) = Tok.{{ v: 1 }}` must bind directly without allocating a value_temp"
+        );
+    }
 }

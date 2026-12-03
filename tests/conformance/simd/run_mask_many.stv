@@ -1,0 +1,62 @@
+//~ CHECK-ONLY
+// Functions with 8 and 10 mask parameters in registers and on the stack, including across control
+// flow, pass and combine every mask without losing lanes or exhausting mask registers.
+// crates/stave-driver/tests/interp_vs_native.rs runs this program in the IR interpreter and
+// natively against run_mask_many.stdout.
+import std.io;
+
+fn xor8(
+    pick: bool,
+    m0: mask32x4,
+    m1: mask32x4,
+    m2: mask32x4,
+    m3: mask32x4,
+    m4: mask32x4,
+    m5: mask32x4,
+    m6: mask32x4,
+    m7: mask32x4,
+) -> mask32x4 {
+    let mut acc = m4 ^ m5 ^ m6 ^ m7;
+    if pick {
+        acc = acc ^ m0 ^ m2;
+    } else {
+        acc = acc ^ m1 ^ m3;
+    }
+    return acc;
+}
+
+fn xor10(
+    pick: bool,
+    m0: mask32x4,
+    m1: mask32x4,
+    m2: mask32x4,
+    m3: mask32x4,
+    m4: mask32x4,
+    m5: mask32x4,
+    m6: mask32x4,
+    m7: mask32x4,
+    m8: mask32x4,
+    m9: mask32x4,
+) -> u8 {
+    let mut acc = m2 ^ m3 ^ m4 ^ m5 ^ m6 ^ m7;
+    if pick {
+        acc = acc ^ m0 ^ m8;
+    } else {
+        acc = acc ^ m1 ^ m9;
+    }
+    return acc.to_bits();
+}
+
+fn main() -> i32 {
+    let a = mask32x4.first_n(1);
+    let b = mask32x4.first_n(2);
+    let c = mask32x4.first_n(3);
+    let d = mask32x4.all();
+    let e = mask32x4.none();
+    let r8a = xor8(true, a, b, c, d, e, a, b, c).to_bits();
+    let r8b = xor8(false, a, b, c, d, e, a, b, c).to_bits();
+    let r10a = xor10(true, a, b, c, d, e, a, b, c, d, e);
+    let r10b = xor10(false, a, b, c, d, e, a, b, c, d, e);
+    io.print(f"{r8a} {r8b} {r10a} {r10b}\n");
+    return 0;
+}

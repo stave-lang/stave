@@ -309,15 +309,8 @@ impl mb.Builder {
             self.pop_value();
             return;
         }
-        let mut up = pat;
-        loop {
-            let ua = x.tree.tok.as_slice()[up];
-            if consteval.tk(x.t, ua) != terminals.T_L_PAREN { break; }
-            let uks = x.tree.kids.row(up);
-            if uks.len() != 1 || consteval.tk(x.t, x.mate[ua as usize] - 1) == terminals.T_COMMA { break; }
-            up = self.base + uks[0] as usize;
-        }
-        if consteval.tk(x.t, x.tree.tok.as_slice()[up]) == terminals.T_UNDERSCORE {
+        let inner = consteval.peel_parens(x.tree, x.t, x.mate, self.base, pat);
+        if consteval.tk(x.t, x.tree.tok.as_slice()[inner]) == terminals.T_UNDERSCORE {
             if tag == mb.V_PLACE {
                 let i = self.v_tag.len() - 1;
                 self.read_resolved(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], false, init);
@@ -332,9 +325,9 @@ impl mb.Builder {
         let pn = self.v_pn.as_slice()[i];
         let ty = self.v_ty.as_slice()[i];
         self.pop_value();
-        let a = x.tree.tok.as_slice()[pat];
+        let a = x.tree.tok.as_slice()[inner];
         let ak = consteval.tk(x.t, a);
-        if ak != terminals.T_KW_MUT && (ak != terminals.T_IDENT || x.tree.tok_end.as_slice()[pat] != a + 1) {
+        if ak != terminals.T_KW_MUT && (ak != terminals.T_IDENT || x.tree.tok_end.as_slice()[inner] != a + 1) {
             let s0 = self.stm.len();
             self.bind_pattern(x, m, pat, local, plo, pn, ty, init);
             if self.stm.len() == s0 {
@@ -346,11 +339,11 @@ impl mb.Builder {
             self.unsupported(mir.U_PAT_DEEP);
             return;
         }
-        // one name: the value moves into its local
-        let l = self.binding_local(x, m, pat, false);
+        // one name (through parentheses): the value moves into its local
+        let l = self.binding_local(x, m, inner, false);
         let lt = self.local_ty(m, l);
-        self.op_of_place(x, m, local, plo, pn, ty, pat as% u32, true);
-        let _ = self.assign(m, pat as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+        self.op_of_place(x, m, local, plo, pn, ty, inner as% u32, true);
+        let _ = self.assign(m, inner as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
     }
 
     // Whether the operator at token tok is a user one (its target row), which is not built: the

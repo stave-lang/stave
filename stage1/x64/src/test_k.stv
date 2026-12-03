@@ -397,3 +397,90 @@ test fn k_malformed_and_fault_arms() {
         }
     }
 }
+
+test fn k_many_mask_params() {
+    let lines = [
+        "type t0 bool",
+        "type t1 mask 32 8",
+        "type t2 mask 64 8",
+        "fn @0 kmask.four_vec(t0, t1, t1, t1, t1) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t0, %1: t1, %2: t1, %3: t1, %4: t1):",
+        "  cbr %0 b1(%1, %2) b1(%3, %4)",
+        "b1(%5: t1, %6: t1):",
+        "  %7 = mask.xor t1 %5 %6",
+        "  %8 = mask.xor t1 %7 %1",
+        "  ret %8",
+        "}",
+        "fn @1 kmask.eight_vec(t0, t1, t1, t1, t1, t1, t1, t1, t1) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t0, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1, %8: t1):",
+        "  cbr %0 b1(%1, %2) b1(%3, %4)",
+        "b1(%9: t1, %10: t1):",
+        "  %11 = mask.xor t1 %9 %10",
+        "  %12 = mask.xor t1 %11 %5",
+        "  %13 = mask.xor t1 %12 %6",
+        "  %14 = mask.xor t1 %13 %7",
+        "  %15 = mask.xor t1 %14 %8",
+        "  ret %15",
+        "}",
+        "fn @2 kmask.ten_vec_with_stack(t0, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t0, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1, %8: t1, %9: t1, %10: t1):",
+        "  cbr %0 b1(%1, %9) b1(%2, %10)",
+        "b1(%11: t1, %12: t1):",
+        "  %13 = mask.xor t1 %11 %12",
+        "  %14 = mask.xor t1 %13 %3",
+        "  %15 = mask.xor t1 %14 %4",
+        "  %16 = mask.xor t1 %15 %5",
+        "  %17 = mask.xor t1 %16 %6",
+        "  %18 = mask.xor t1 %17 %7",
+        "  %19 = mask.xor t1 %18 %8",
+        "  ret %19",
+        "}",
+        "fn @3 kmask.ten_reg_mixed(t0, t2, t2, t2, t2, t2, t1, t1, t1, t1) -> t2 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t0, %1: t2, %2: t2, %3: t2, %4: t2, %5: t2, %6: t1, %7: t1, %8: t1, %9: t1):",
+        "  cbr %0 b1(%1) b1(%2)",
+        "b1(%10: t2):",
+        "  %11 = mask.xor t2 %10 %3",
+        "  %12 = mask.xor t2 %11 %4",
+        "  %13 = mask.xor t2 %12 %5",
+        "  %14 = mask.xor t1 %6 %7",
+        "  %15 = mask.xor t1 %14 %8",
+        "  %16 = mask.xor t1 %15 %9",
+        "  %17 = mask.rewiden t2 %16",
+        "  %18 = mask.xor t2 %13 %17",
+        "  ret %18",
+        "}",
+        "fn @4 kmask.sixteen_vec_eight_stack(t0, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1, t1) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t0, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1, %8: t1, %9: t1, %10: t1, %11: t1, %12: t1, %13: t1, %14: t1, %15: t1, %16: t1):",
+        "  cbr %0 b1(%1, %9) b1(%2, %16)",
+        "b1(%17: t1, %18: t1):",
+        "  %19 = mask.xor t1 %17 %18",
+        "  %20 = mask.xor t1 %19 %3",
+        "  %21 = mask.xor t1 %20 %4",
+        "  %22 = mask.xor t1 %21 %5",
+        "  %23 = mask.xor t1 %22 %6",
+        "  %24 = mask.xor t1 %23 %7",
+        "  %25 = mask.xor t1 %24 %8",
+        "  %26 = mask.xor t1 %25 %10",
+        "  %27 = mask.xor t1 %26 %11",
+        "  %28 = mask.xor t1 %27 %12",
+        "  %29 = mask.xor t1 %28 %13",
+        "  %30 = mask.xor t1 %29 %14",
+        "  %31 = mask.xor t1 %30 %15",
+        "  ret %31",
+        "}",
+    ];
+    let ld = load_k_ir("x86_64-linux-v2", true, &lines);
+    let cx_rel = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    for f in 0u32..5u32 {
+        let c_dbg = compile_k_fn(&ld.m, f);
+        let mut c_rel = func.Compiled.{
+            code: asm.FuncCode.{ code: vec.Vec::<u8>.new(), relocs: vec.Vec::<asm.Reloc>.new(), lines: vec.Vec::<asm.LineRow>.new() },
+            stack: cg.StackUse.{ frame: 0, traps: false },
+        };
+        match func.compile(&ld.m, &cx_rel, f) {
+            Result.Ok(c) => { c_rel = c; }
+            Result.Err(_) => { debug.assert(false, "many mask params release compiles"); }
+        }
+        debug.assert(!c_rel.code.code.as_slice().eq(c_dbg.code.code.as_slice()), "release mode does not fall back to debug for >=4 mask params");
+    }
+}

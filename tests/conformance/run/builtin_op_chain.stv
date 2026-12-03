@@ -1,0 +1,37 @@
+//~ STDOUT builtin_op_chain.stdout
+//~ EXIT 0
+// A generic operator-trait method call chained into further postfix steps lowers with the step's
+// own receiver type rather than the enclosing chain's result type, and `bool.select` at `()`
+// handles its non-droppable placeholder cleanly.
+import std.io;
+
+trait Tag {
+    fn tag(self) -> u64;
+}
+
+impl Tag for i32 {
+    fn tag(self) -> u64 {
+        return (self as% u64) + 100;
+    }
+}
+
+fn add_then_tag<T: Add + Tag + Copy>(a: T, b: T, c: T) -> u64 {
+    return a.add(b).add(c).tag();
+}
+
+fn pick<T>(c: bool, a: T, b: T) -> T {
+    return c.select(a, b);
+}
+
+fn pick_copy<T: Copy>(c: bool, a: T, b: T) -> T {
+    return c.select(a, b);
+}
+
+fn main() -> i32 {
+    true.select((), ());
+    pick::<()>(true, (), ());
+    pick_copy::<()>(false, (), ());
+    let v = add_then_tag::<i32>(10, 20, 30);
+    io.print(f"{v}\n");
+    return 0;
+}

@@ -569,7 +569,12 @@ test fn has_checked_requires_distinguishes_test_fn() {
     let mut e_test = single_env("test fn t(x: u32) requires(x > 0) {}\nfn main() {}\n");
     {
         let x = mk_in(&e_test);
-        debug.assert(!e_test.lo.has_checked_requires(&x), "test fn requires are not checked requires");
+        debug.assert(!e_test.lo.has_checked_requires(&x), "parameterized test fn requires filter inputs");
+    }
+    let mut e_test0 = single_env("test fn t0() requires(1u32 > 0) {}\nfn main() {}\n");
+    {
+        let x = mk_in(&e_test0);
+        debug.assert(e_test0.lo.has_checked_requires(&x), "parameterless test fn requires are checked");
     }
     let mut e_req = single_env("fn f(x: u32) -> u32 requires(x > 0) { return x; }\nfn main() {}\n");
     {

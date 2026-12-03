@@ -412,4 +412,26 @@ mod tests {
         });
         assert!(res.is_ok());
     }
+
+    #[test]
+    fn check_reports_e0215_for_parameterless_test_fn_requires_false() {
+        let dir = std::env::temp_dir().join(format!("stave_test_e0215_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("stave.toml"), "name = \"t\"\nkind = \"bin\"\nversion = \"0.1.0\"\n")
+            .unwrap();
+        std::fs::write(
+            dir.join("src/main.stv"),
+            "test fn static_false() requires(false) {}\nfn main() -> i32 { return 0; }\n",
+        )
+        .unwrap();
+        let opts = Options::new(Goal::Check).threads(Some(1));
+        let out = pipeline::run(&dir, &Library::in_dir(repo()), &opts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.diagnostics.iter().any(|d| d.code() == "E0215"),
+            "expected E0215 on parameterless test fn requires(false), got: {:?}",
+            out.diagnostics
+        );
+    }
 }

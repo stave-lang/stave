@@ -115,6 +115,35 @@ impl lw.Lower {
             return;
         }
         let ty = self.ty_of(x, e);
+        let rest_from = self.f_b.as_slice()[top];
+        let rest_to = self.f_c.as_slice()[top];
+        let will_hold = rest_from != NONE && self.try_between(x, rest_from, rest_to);
+        if will_hold && (x.fx.co.as_slice()[n as usize] & tc_facts.C_KIND) == tc_facts.C_FMT_STR {
+            // `C_FMT_STR` already made the `String` temporary under `n`'s key; the resulting `&str`
+            // needs no drop of its own.
+            let v = self.operand_of(x, e);
+            if v == lw.NO {
+                self.set_never(e);
+                self.pop_frame();
+                return;
+            }
+            self.set_value(e, v, ty);
+            self.pop_frame();
+            return;
+        }
+        let owner = if will_hold then self.stmt_temp_owner(e) else NONE;
+        if owner != NONE {
+            let v = self.peek(x, e);
+            if v == lw.NO {
+                self.set_never(e);
+                self.pop_frame();
+                return;
+            }
+            self.set_value(e, v, ty);
+            self.f.holds.push(owner);
+            self.pop_frame();
+            return;
+        }
         let v = self.operand_of(x, e);
         if v == lw.NO {
             self.set_never(e);
@@ -122,9 +151,7 @@ impl lw.Lower {
             return;
         }
         self.set_value(e, v, ty);
-        let rest_from = self.f_b.as_slice()[top];
-        let rest_to = self.f_c.as_slice()[top];
-        if rest_from != NONE && self.try_between(x, rest_from, rest_to) {
+        if will_hold {
             let (fk0, fk1) = self.value_key(x, n);
             self.hold(x, v, ty, fk0, fk1);
         }
@@ -611,7 +638,7 @@ impl lw.Lower {
             self.s_chain.ch_args.as_mut_slice()[cid] = args_node;
             self.s_chain.ch_has_recv.as_mut_slice()[cid] = true;
             self.s_chain.ch_step_tok.as_mut_slice()[cid] = seg;
-            self.enter_builtin(x, r, seg);
+            self.enter_builtin_at(x, r, seg, rk0, rk1);
             return self.frames() - 1 > top;
         }
         if kind != tc_facts.T_METHOD {
@@ -637,31 +664,53 @@ impl lw.Lower {
             }
             let by_value = adj & tc_facts.A_AUTOREF == 0;
             let p0 = if self.sig.len() > 0 then self.sig.as_slice()[0] else NONE;
-            let rv = self.receiver(x, vb, adj, derefs, p0, rk0, rk1);
-            self.pop_values(self.values() - vb);
-            if rv == lw.NO {
-                self.s_chain.gargs.truncate(glo);
-                self.never_value();
-                return false;
-            }
             if args_node == NONE {
+                let rv0 = self.receiver(x, vb, adj, derefs, p0, rk0, rk1);
+                self.pop_values(self.values() - vb);
+                if rv0 == lw.NO {
+                    self.s_chain.gargs.truncate(glo);
+                    self.never_value();
+                    return false;
+                }
                 let mut ga = vec.Vec::<u32>.new();
                 ga.extend_from_slice(&self.s_chain.gargs.as_slice()[glo..glo + gn]);
                 self.s_chain.gargs.truncate(glo);
-                self.call_inst(x, m, ga.as_slice(), &[rv], seg);
+                self.call_inst(x, m, ga.as_slice(), &[rv0], seg);
                 return false;
             }
             let mark = self.f.holds.len();
             let ks = x.tree.kids.row(args_node as usize);
-            if by_value && ks.len() > 0 && p0 != NONE {
+            let mut hold_recv = false;
+            if by_value && ks.len() > 0 {
                 let alo = x.tree.tok.as_slice()[self.base + ks[0] as usize];
                 let ahi = x.tree.tok_end.as_slice()[self.base + ks[ks.len() - 1] as usize] - 1;
-                if self.try_between(x, alo, ahi) {
-                    self.hold(x, rv, p0, rk0, rk1);
-                }
-                if !self.going() {
+                hold_recv = self.try_between(x, alo, ahi);
+            }
+            let owner = if hold_recv && derefs == 0 then self.stmt_temp_owner(vb) else NONE;
+            let mut rv = lw.NO;
+            if owner != NONE {
+                rv = self.peek(x, vb);
+                self.pop_values(self.values() - vb);
+                if rv == lw.NO {
                     self.s_chain.gargs.truncate(glo);
+                    self.never_value();
                     return false;
+                }
+                self.f.holds.push(owner);
+            } else {
+                rv = self.receiver(x, vb, adj, derefs, p0, rk0, rk1);
+                self.pop_values(self.values() - vb);
+                if rv == lw.NO {
+                    self.s_chain.gargs.truncate(glo);
+                    self.never_value();
+                    return false;
+                }
+                if hold_recv && p0 != NONE {
+                    self.hold(x, rv, p0, rk0, rk1);
+                    if !self.going() {
+                        self.s_chain.gargs.truncate(glo);
+                        return false;
+                    }
                 }
             }
             // Remove receiver type from `self.sig`, leaving only explicit call argument types.
@@ -818,13 +867,17 @@ impl lw.Lower {
         return ty;
     }
 
-    pub fn receiver(&mut self, x: &lw.In, e: usize, adj: u8, derefs: u32, want: u32, rk0: u32, rk1: u32) -> u64 {
-        if !self.place_of(x, e) { return lw.NO; }
+    pub fn receiver_place(&mut self, x: &lw.In, e: usize, adj: u8, derefs: u32, rk0: u32, rk1: u32) -> bool {
+        if !self.place_of(x, e) { return false; }
         if adj & tc_facts.A_AUTOREF != 0 {
             self.own_temp(x, e, rk0, rk1);
-            if !self.going() { return lw.NO; }
+            if !self.going() { return false; }
         }
-        if !self.derefs(x, e, derefs) { return lw.NO; }
+        return self.derefs(x, e, derefs);
+    }
+
+    pub fn receiver(&mut self, x: &lw.In, e: usize, adj: u8, derefs: u32, want: u32, rk0: u32, rk1: u32) -> u64 {
+        if !self.receiver_place(x, e, adj, derefs, rk0, rk1) { return lw.NO; }
         if adj & tc_facts.A_AUTOREF != 0 {
             let m = adj & tc_facts.A_MUT != 0;
             let pty = self.e_ty.as_slice()[e];
