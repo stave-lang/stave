@@ -24,6 +24,7 @@
 import bkinds;
 import mir;
 import mir_set;
+import ir.types;
 import prims.col;
 import prims.ragged;
 import prims.sort;
@@ -497,11 +498,12 @@ pub fn tracked(m: &mir.Mir, b: usize, bk: &bkinds.BKinds) -> Option<vec.Vec<u32>
     let tys = &m.l_ty.as_slice()[l0..l1];
     // consecutive locals mostly have one type: the last one's bits are not looked up again
     let mut last = NONE;
-    let mut bits: u16 = 0;
+    let mut bits: u16 = bkinds.B_KNOWN | bkinds.B_REF;
     for l in 0..tys.len() {
-        if tys[l] != last {
-            last = tys[l];
-            bits = bk.at(env, last);
+        let t = tys[l];
+        if t != last {
+            last = t;
+            bits = if t == NONE || t == types.ERR then bkinds.B_KNOWN | bkinds.B_REF else bk.at(env, t);
         }
         if bits & bkinds.B_KNOWN == 0 { return Option.None; }
         if bits & bkinds.B_REF != 0 {

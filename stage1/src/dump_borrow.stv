@@ -1,0 +1,113 @@
+// `borrow` dump formatter: prints deduplicated, canonically sorted access verdict lines matching stage0's `dump/borrow.rs`.
+import ast;
+import decls;
+import dump_mir;
+import lex;
+import mir;
+import mir_check;
+import mir_ext;
+import ir.bytes;
+import std.vec;
+import text;
+
+const NONE: u32 = mir.NONE;
+
+pub fn borrow_txt_diag(m: &mir.Mir, md: &mir_ext.MirDiag, out: &[mir_check.CheckOut], ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens) -> vec.Vec<u8> {
+    let nbodies = m.bodies();
+    let mut bad_decl = vec.Vec::<u32>.new();
+    for b in 0..nbodies {
+        if out[b].trace.unsolved || (m.k.as_slice()[b] == NONE && m.state.as_slice()[b] != mir.S_OK) {
+            bad_decl.push(m.decl.as_slice()[b]);
+        }
+    }
+    let mut li_item = vec.Vec::<u32>.new();
+    let mut li_node = vec.Vec::<u32>.new();
+    let mut li_kind = vec.Vec::<u8>.new();
+    let mut li_verd = vec.Vec::<u8>.new();
+    let mut li_has_ln = vec.Vec::<u8>.new();
+    let mut li_loan = vec.Vec::<u32>.new();
+    for b in 0..nbodies {
+        if m.state.as_slice()[b] != mir.S_OK { continue; }
+        let acc = &out[b].accesses;
+        if acc.node.len() == 0 { continue; }
+        let d = m.decl.as_slice()[b];
+        let mut skip = false;
+        for bi in 0..bad_decl.len() {
+            if bad_decl.as_slice()[bi] == d {
+                skip = true;
+                break;
+            }
+        }
+        if skip { continue; }
+        let it = ds.item.as_slice()[d as usize];
+        let base = if (it as usize) < tree.item_node.len() then tree.item_node.as_slice()[it as usize] else 0u32;
+        let (_, _, ln_num) = dump_mir.body_num(m, md, t, b);
+        for r in 0..acc.node.len() {
+            let raw_nd = acc.node.as_slice()[r];
+            let rel_nd = if raw_nd >= base then raw_nd - base else raw_nd;
+            let raw_ln = acc.loan.as_slice()[r];
+            li_item.push(it);
+            li_node.push(rel_nd);
+            li_kind.push(acc.kind.as_slice()[r]);
+            li_verd.push(acc.verdict.as_slice()[r]);
+            if raw_ln == NONE {
+                li_has_ln.push(0);
+                li_loan.push(0);
+            } else {
+                li_has_ln.push(1);
+                li_loan.push(ln_num.as_slice()[raw_ln as usize]);
+            }
+        }
+    }
+    let ord = text.sorted(li_item.len(), fn(p: u32, q: u32) -> bool {
+        let (a, c) = (p as usize, q as usize);
+        if li_item.as_slice()[a] != li_item.as_slice()[c] { return li_item.as_slice()[a] < li_item.as_slice()[c]; }
+        if li_node.as_slice()[a] != li_node.as_slice()[c] { return li_node.as_slice()[a] < li_node.as_slice()[c]; }
+        if li_kind.as_slice()[a] != li_kind.as_slice()[c] { return li_kind.as_slice()[a] < li_kind.as_slice()[c]; }
+        if li_verd.as_slice()[a] != li_verd.as_slice()[c] { return li_verd.as_slice()[a] < li_verd.as_slice()[c]; }
+        if li_has_ln.as_slice()[a] != li_has_ln.as_slice()[c] { return li_has_ln.as_slice()[a] < li_has_ln.as_slice()[c]; }
+        return li_loan.as_slice()[a] < li_loan.as_slice()[c];
+    });
+    let kinds = ["read", "write", "move", "drop", "storage-dead"];
+    let verdicts = ["ok", "E0501", "E0502"];
+    let mut buf = vec.Vec::<u8>.new();
+    let mut prev = NONE as usize;
+    for j in 0..ord.len() {
+        let r = ord.as_slice()[j] as usize;
+        if prev != (NONE as usize)
+            && li_item.as_slice()[r] == li_item.as_slice()[prev]
+            && li_node.as_slice()[r] == li_node.as_slice()[prev]
+            && li_kind.as_slice()[r] == li_kind.as_slice()[prev]
+            && li_verd.as_slice()[r] == li_verd.as_slice()[prev]
+            && li_has_ln.as_slice()[r] == li_has_ln.as_slice()[prev]
+            && li_loan.as_slice()[r] == li_loan.as_slice()[prev] {
+            continue;
+        }
+        prev = r;
+        bytes.push_u32(&mut buf, li_item.as_slice()[r]);
+        buf.push(32);
+        bytes.push_u32(&mut buf, li_node.as_slice()[r]);
+        buf.push(32);
+        bytes.push_str(&mut buf, kinds[li_kind.as_slice()[r] as usize]);
+        buf.push(32);
+        bytes.push_str(&mut buf, verdicts[li_verd.as_slice()[r] as usize]);
+        if li_has_ln.as_slice()[r] == 0 {
+            bytes.push_str(&mut buf, " -\n");
+        } else {
+            let ln = li_loan.as_slice()[r];
+            if ln == NONE {
+                bytes.push_str(&mut buf, " L?\n");
+            } else {
+                bytes.push_str(&mut buf, " L");
+                bytes.push_u32(&mut buf, ln);
+                buf.push(10);
+            }
+        }
+    }
+    return buf;
+}
+
+pub fn borrow_txt(m: &mir.Mir, out: &[mir_check.CheckOut], ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens) -> vec.Vec<u8> {
+    let empty = mir_ext.new();
+    return borrow_txt_diag(m, &empty, out, ds, tree, t);
+}

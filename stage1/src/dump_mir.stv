@@ -30,6 +30,7 @@ import prims.col;
 import prims.search;
 import prims.sort;
 import std.debug;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = mir.NONE;
@@ -472,7 +473,7 @@ impl Num {
     // A type as its line in the body's table; `-` for none, the error type, and a type the
     // table lacks.
     fn put_ty(&self, buf: &mut vec.Vec<u8>, t: u32) {
-        let j = if is_ty(t) then self.ty.as_slice()[t as usize] else NONE;
+        let j = if (t as usize) < self.ty.len() && is_ty(t) then self.ty.as_slice()[t as usize] else NONE;
         if j == NONE {
             buf.push(45);
         } else {
@@ -983,10 +984,7 @@ fn refusal(state: u8, w: u8) -> &str {
     return "";
 }
 
-// The scratch of the numbers, for the types of table tab.
-fn numbers(tab: &types.Table) -> Num {
-    let all = col.iota(tab.len());
-    let (rank, _) = tab.rank(all.as_slice());
+fn raw_numbers(ty: vec.Vec<u32>, rank: vec.Vec<u32>) -> Num {
     return Num.{
         block: vec.Vec::<u32>.new(),
         blocks: vec.Vec::<u32>.new(),
@@ -1000,7 +998,7 @@ fn numbers(tab: &types.Table) -> Num {
         locals: vec.Vec::<u32>.new(),
         loan: vec.Vec::<u32>.new(),
         loans: vec.Vec::<u32>.new(),
-        ty: col.filled(tab.len(), NONE),
+        ty: ty,
         tys: vec.Vec::<u32>.new(),
         rank: rank,
         place_tys: vec.Vec::<u32>.new(),
@@ -1019,6 +1017,26 @@ fn numbers(tab: &types.Table) -> Num {
         base: 0,
         tok0: 0,
     };
+}
+
+// The scratch of the numbers, for the types of table tab.
+fn numbers(tab: &types.Table) -> Num {
+    let all = col.iota(tab.len());
+    let (rank, _) = tab.rank(all.as_slice());
+    return raw_numbers(col.filled(tab.len(), NONE), rank);
+}
+
+// Canonical `(block, local, loan)` numbering of built body `b`, matching its `mir` section.
+pub fn body_num(m: &mir.Mir, dg: &mir_ext.MirDiag, t: &lex.Tokens, b: usize) -> (vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u32>) {
+    let mut nu = raw_numbers(vec.Vec::<u32>.new(), vec.Vec::<u32>.new());
+    nu.begin(m, b, 0, 0);
+    nu.number_blocks(m);
+    nu.number_rows(m);
+    let _ = find_order(&mut nu, m, dg, t, b);
+    let blk = mem.replace(&mut nu.block, vec.Vec::<u32>.new());
+    let loc = mem.replace(&mut nu.local, vec.Vec::<u32>.new());
+    let ln = mem.replace(&mut nu.loan, vec.Vec::<u32>.new());
+    return (blk, loc, ln);
 }
 
 // Place (local, plo, pn, ty) of body b as a line prints it before any row of the body is

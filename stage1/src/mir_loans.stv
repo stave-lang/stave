@@ -208,6 +208,12 @@ impl FlowState {
         self.log.clear();
         self.recording = true;
     }
+    pub fn recorded(&self) -> &[u64] from self {
+        return self.log.as_slice();
+    }
+    pub fn held_locals(&self) -> &[u32] from self {
+        return self.held.as_slice();
+    }
     pub fn undo(&mut self) {
         self.recording = false;
         let mut i = self.log.len();
@@ -327,6 +333,12 @@ impl Flow {
         return m.n_flags.as_slice()[self.n0 + loan] & mir.NF_MUT != 0 && self.is_local_ref_loan(m, ek, loan);
     }
 
+    pub fn is_lent(&self, t: u32) -> bool {
+        return (t as usize) < self.lent.len() && self.lent.as_slice()[t as usize];
+    }
+    pub fn read_local(&self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, loan: usize) -> u32 {
+        return if self.grown && self.is_local_ref_loan(m, ek, loan) then m.n_local.as_slice()[self.n0 + loan] else NONE;
+    }
     pub fn loan_holds(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, st: &FlowState, loan: usize) -> u32 {
         if self.grown && loan < self.atoms.loans() && self.is_local_ref_loan(m, ek, loan) {
             let now = self.local_o(st, m.n_local.as_slice()[self.n0 + loan]);
@@ -604,7 +616,7 @@ impl Flow {
         }
     }
 
-    fn rv_origins(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, st: &FlowState, stm_idx: usize) -> (u32, bool) {
+    pub fn rv_origins(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, st: &FlowState, stm_idx: usize) -> (u32, bool) {
         let mut changed = false;
         let (rv, o_lo, o_n, mut s) = (m.stm.rv.as_slice()[stm_idx], self.o0 + m.stm.opd_lo.as_slice()[stm_idx] as usize, m.stm.opd_n.as_slice()[stm_idx] as usize, 0u32);
         if rv == mir.RV_USE {
@@ -850,6 +862,14 @@ impl Flow {
             if !changed { self.unsolved = false; }
         }
         self.watch = false;
+    }
+
+    pub fn stateless(&self, m: &mir.Mir) -> bool {
+        if self.ntracked != 0 || self.atoms.loans() != 0 { return false; }
+        for o in self.o0..m.hi(self.b, mir.P_OPND) {
+            if m.o_mode.as_slice()[o] == mir.O_MOVE { return false; }
+        }
+        return true;
     }
 
     pub fn solve(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds) {

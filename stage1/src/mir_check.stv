@@ -1,0 +1,720 @@
+// Per-body borrow checking (mir/check): incremental live-loan lists (`holders`, `first`/`next`/`prev`),
+// closure-grown origin propagation (`grown` stamped BFS), access verification (`E0501`/`E0502`),
+// mutability (`E0503`), view stores (`E0513`), returns (`E0510`/`E0512`), `DumpAccesses`, and `FlowTrace`.
+import ast;
+import bkinds_ext;
+import lex;
+import mir;
+import mir_check_sub;
+import mir_ext;
+import mir_live;
+import mir_loans;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = mir_check_sub.NONE;
+
+pub const ACC_READ: u8 = mir_check_sub.ACC_READ;
+pub const ACC_SHARED_BORROW: u8 = mir_check_sub.ACC_SHARED_BORROW;
+pub const ACC_RESERVE: u8 = mir_check_sub.ACC_RESERVE;
+pub const ACC_MUT_BORROW: u8 = mir_check_sub.ACC_MUT_BORROW;
+pub const ACC_ACTIVATE: u8 = mir_check_sub.ACC_ACTIVATE;
+pub const ACC_WRITE: u8 = mir_check_sub.ACC_WRITE;
+pub const ACC_MOVE: u8 = mir_check_sub.ACC_MOVE;
+pub const ACC_DROP: u8 = mir_check_sub.ACC_DROP;
+pub const ACC_DEEP_DROP: u8 = mir_check_sub.ACC_DEEP_DROP;
+pub const ACC_STORAGE_DEAD: u8 = mir_check_sub.ACC_STORAGE_DEAD;
+
+pub const FK_CONFLICT: u8 = 0;
+pub const FK_MOVED: u8 = 1;
+pub const FK_IMMUTABLE: u8 = 2;
+pub const FK_ESCAPE: u8 = 3;
+pub const FK_UNCOVERED: u8 = 4;
+pub const FK_MOVE_OUT: u8 = 5;
+pub const FK_GUARD_EFFECT: u8 = 6;
+pub const FK_TEMP_WRITE: u8 = 7;
+pub const FK_VIEW_WRITE: u8 = 8;
+
+pub const UF_ORIGINS: u8 = 0;
+pub const UF_SEVERAL: u8 = 1;
+pub const UF_CLAUSE: u8 = 2;
+
+pub const DK_READ: u8 = 0;
+pub const DK_WRITE: u8 = 1;
+pub const DK_MOVE: u8 = 2;
+pub const DK_DROP: u8 = 3;
+pub const DK_DEAD: u8 = 4;
+
+pub const VER_OK: u8 = 0;
+pub const VER_E0501: u8 = 1;
+pub const VER_E0502: u8 = 2;
+
+pub struct CheckOut {
+    pub findings: mir_check_sub.Findings,
+    pub accesses: mir_check_sub.DumpAccesses,
+    pub trace: mir_check_sub.FlowTrace,
+}
+
+pub fn empty_check(want_flow: bool, unsolved: bool) -> CheckOut {
+    return CheckOut.{ findings: mir_check_sub.Findings.new(), accesses: mir_check_sub.DumpAccesses.new(), trace: mir_check_sub.FlowTrace.new(want_flow, false, unsolved, 0, 0) };
+}
+
+pub fn pick_loan(m: &mir.Mir, b: usize, t: &lex.Tokens, tree: &ast.Ast, loans: &[u32]) -> u32 {
+    let off = mir_check_sub.loan_offsets(m, b, t.start.as_slice(), tree.tok.as_slice(), tree.tok_end.as_slice(), t.start.len() > 0 && tree.tok.len() > 0);
+    return mir_check_sub.pick_loan(m, b, off.as_slice(), loans);
+}
+
+fn is_singleton(pool: &mir_loans.RowPool, row: u32, atom: u32) -> bool {
+    if row == 0 || atom == NONE { return false; }
+    return pool.next(row, 0) == atom && pool.next(row, atom + 1) == NONE;
+}
+
+fn sort_dedup_u32(xs: &mut vec.Vec<u32>) {
+    if xs.len() <= 1 { return; }
+    let perm = sort.sort_perm(xs.as_slice());
+    let mut out = vec.Vec::<u32>.with_capacity(xs.len());
+    for i in 0..perm.len() {
+        let v = xs.as_slice()[perm.as_slice()[i] as usize];
+        if out.len() == 0 || out.as_slice()[out.len() - 1] != v { out.push(v); }
+    }
+    *xs = out;
+}
+
+struct Cx {
+    b: usize,
+    nl: usize,
+    nt: usize,
+    nloans: usize,
+    l0: usize,
+    n0: usize,
+    j0: usize,
+    k0: usize,
+    st0: usize,
+    o0: usize,
+    want_dump: bool,
+    loan_off: vec.Vec<u32>,
+    op_off: vec.Vec<u32>,
+    pend_l: vec.Vec<u32>,
+    pend_s: vec.Vec<u32>,
+    moved_now: vec.Vec<u32>,
+    returned: vec.Vec<u32>,
+    holders: vec.Vec<u32>,
+    grown: bool,
+    leads: vec.Vec<bool>,
+    roots: vec.Vec<u32>,
+    root_at: vec.Vec<u32>,
+    reached: vec.Vec<bool>,
+    reached_list: vec.Vec<u32>,
+    met: vec.Vec<u32>,
+    read_at: vec.Vec<u32>,
+    searches: u32,
+    stale: bool,
+    counted_id: vec.Vec<u32>,
+    counted: vec.Vec<u32>,
+    in_counted: vec.Vec<bool>,
+    first: vec.Vec<u32>,
+    next: vec.Vec<u32>,
+    prev: vec.Vec<u32>,
+    block: usize,
+    block_no: u32,
+    live: vec.Vec<bool>,
+    known_at: vec.Vec<u32>,
+    trace: mir_check_sub.FlowTrace,
+    tracing: bool,
+    t_was: vec.Vec<u8>,
+    t_changed: vec.Vec<u32>,
+    findings: mir_check_sub.Findings,
+    f_blk: vec.Vec<u32>,
+    accesses: mir_check_sub.DumpAccesses,
+    a_blk: vec.Vec<u32>,
+}
+
+impl Cx {
+    fn chain(&self, m: &mir.Mir, l: usize) -> usize {
+        let fl = m.n_flags.as_slice()[self.n0 + l];
+        return 2 * m.n_local.as_slice()[self.n0 + l] as usize + (if fl & mir.NF_MUT != 0 && fl & mir.NF_RESERVED == 0 then 1usize else 0usize);
+    }
+
+    fn link(&mut self, m: &mir.Mir, l: usize) {
+        let c = self.chain(m, l);
+        let head = self.first.as_slice()[c];
+        self.next.as_mut_slice()[l] = head;
+        self.prev.as_mut_slice()[l] = NONE;
+        if head != NONE { self.prev.as_mut_slice()[head as usize] = l as% u32; }
+        self.first.as_mut_slice()[c] = l as% u32;
+    }
+
+    fn unlink(&mut self, m: &mir.Mir, l: usize) {
+        let nx = self.next.as_slice()[l];
+        let pv = self.prev.as_slice()[l];
+        if nx != NONE { self.prev.as_mut_slice()[nx as usize] = pv; }
+        if pv != NONE {
+            self.next.as_mut_slice()[pv as usize] = nx;
+        } else {
+            let c = self.chain(m, l);
+            self.first.as_mut_slice()[c] = nx;
+        }
+    }
+
+    fn note(&mut self, l: usize, was: bool) {
+        if self.t_was.as_slice()[l] == 0 {
+            self.t_was.as_mut_slice()[l] = if was then 2u8 else 1u8;
+            self.t_changed.push(l as% u32);
+        }
+    }
+
+    fn hold(&mut self, m: &mir.Mir, l: usize) {
+        let h = self.holders.as_slice()[l] + 1;
+        self.holders.as_mut_slice()[l] = h;
+        if h > 1 { return; }
+        if self.tracing { self.note(l, false); }
+        if self.grown && self.leads.as_slice()[l] {
+            self.roots.push(l as% u32);
+            self.root_at.as_mut_slice()[l] = self.roots.len() as% u32;
+            self.stale = true;
+        }
+        if !(self.grown && self.reached.as_slice()[l]) { self.link(m, l); }
+    }
+
+    fn release(&mut self, m: &mir.Mir, l: usize) {
+        let h = self.holders.as_slice()[l] - 1;
+        self.holders.as_mut_slice()[l] = h;
+        if h > 0 { return; }
+        if self.tracing { self.note(l, true); }
+        if self.grown && self.leads.as_slice()[l] {
+            let at = self.root_at.as_slice()[l] as usize - 1;
+            let last_idx = self.roots.len() - 1;
+            let last = self.roots.as_slice()[last_idx];
+            self.roots.truncate(last_idx);
+            if at < self.roots.len() {
+                self.roots.as_mut_slice()[at] = last;
+                self.root_at.as_mut_slice()[last as usize] = (at + 1) as% u32;
+            }
+            self.root_at.as_mut_slice()[l] = 0;
+            self.stale = true;
+        }
+        if !(self.grown && self.reached.as_slice()[l]) { self.unlink(m, l); }
+    }
+
+    fn search(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mir_loans.FlowState) {
+        self.stale = false;
+        self.searches = self.searches + 1;
+        let searches = self.searches;
+        let nn = self.nloans as% u32;
+        let mut found = vec.Vec::<u32>.new();
+        let mut todo = vec.Vec::<u32>.with_capacity(self.roots.len());
+        todo.extend_from_slice(self.roots.as_slice());
+        while todo.len() > 0 {
+            let l = todo.as_slice()[todo.len() - 1];
+            todo.truncate(todo.len() - 1);
+            let x = fl.read_local(m, ek, l as usize);
+            if x != NONE {
+                if self.read_at.as_slice()[x as usize] == searches { continue; }
+                self.read_at.as_mut_slice()[x as usize] = searches;
+            }
+            let held = fl.loan_holds(m, ek, st, l as usize);
+            let mut cur: u32 = 0;
+            while cur < nn {
+                let a = fl.pool.next(held, cur);
+                if a == NONE || a >= nn { break; }
+                cur = a + 1;
+                let la = fl.atoms.loan.as_slice()[a as usize];
+                if self.met.as_slice()[la as usize] == searches { continue; }
+                self.met.as_mut_slice()[la as usize] = searches;
+                found.push(la);
+                if self.leads.as_slice()[la as usize] && self.holders.as_slice()[la as usize] == 0 { todo.push(la); }
+            }
+        }
+        for i in 0..found.len() {
+            let l = found.as_slice()[i] as usize;
+            if !self.reached.as_slice()[l] {
+                self.reached.as_mut_slice()[l] = true;
+                if self.holders.as_slice()[l] == 0 { self.link(m, l); }
+            }
+        }
+        for i in 0..self.reached_list.len() {
+            let l = self.reached_list.as_slice()[i] as usize;
+            if self.met.as_slice()[l] != searches {
+                self.reached.as_mut_slice()[l] = false;
+                if self.holders.as_slice()[l] == 0 { self.unlink(m, l); }
+            }
+        }
+        self.reached_list = found;
+    }
+
+    fn count(&mut self, m: &mir.Mir, fl: &mir_loans.Flow, t: u32, id: u32) {
+        let old = self.counted_id.as_slice()[t as usize];
+        if old == id { return; }
+        let nn = self.nloans as% u32;
+        let mut cur: u32 = 0;
+        while cur < nn {
+            let a = fl.pool.next(id, cur);
+            if a == NONE || a >= nn { break; }
+            cur = a + 1;
+            self.hold(m, fl.atoms.loan.as_slice()[a as usize] as usize);
+        }
+        cur = 0;
+        while cur < nn {
+            let a = fl.pool.next(old, cur);
+            if a == NONE || a >= nn { break; }
+            cur = a + 1;
+            self.release(m, fl.atoms.loan.as_slice()[a as usize] as usize);
+        }
+        self.counted_id.as_mut_slice()[t as usize] = id;
+        if id != 0 && !self.in_counted.as_slice()[t as usize] {
+            self.in_counted.as_mut_slice()[t as usize] = true;
+            self.counted.push(t);
+        }
+    }
+
+    fn alive(&mut self, fl: &mir_loans.Flow, t: u32) -> bool {
+        if self.nt == 0 { return false; }
+        if self.known_at.as_slice()[t as usize] != self.block_no {
+            self.known_at.as_mut_slice()[t as usize] = self.block_no;
+            let loc = fl.tracked_local.as_slice()[t as usize];
+            self.live.as_mut_slice()[t as usize] = fl.live.ins.find(self.block as% u32, loc) != NONE;
+        }
+        return self.live.as_slice()[t as usize];
+    }
+
+    fn recount(&mut self, m: &mir.Mir, fl: &mir_loans.Flow, st: &mir_loans.FlowState, blk: usize) {
+        if self.nt == 0 { return; }
+        let fresh = !fl.carried.as_slice()[blk];
+        if !fresh {
+            let before = fl.cfg.preds(blk as% u32)[0] as usize;
+            if m.b_nsucc.as_slice()[self.k0 + before] == 1 { return; }
+        }
+        if self.grown && fresh { self.stale = true; }
+        let mut k: usize = 0;
+        for i in 0..self.counted.len() {
+            let t = self.counted.as_slice()[i];
+            let live = (fresh && !fl.is_lent(t)) || self.alive(fl, t);
+            let id = if live then st.o.as_slice()[t as usize] else 0u32;
+            self.count(m, fl, t, id);
+            if id == 0 {
+                self.in_counted.as_mut_slice()[t as usize] = false;
+            } else {
+                self.counted.as_mut_slice()[k] = t;
+                k = k + 1;
+            }
+        }
+        self.counted.truncate(k);
+        let held = st.held_locals();
+        for i in 0..held.len() {
+            let t = held[i];
+            if self.counted_id.as_slice()[t as usize] == 0 && ((fresh && !fl.is_lent(t)) || self.alive(fl, t)) {
+                self.count(m, fl, t, st.o.as_slice()[t as usize]);
+            }
+        }
+    }
+
+    fn trace_entry(&mut self, m: &mir.Mir, fl: &mir_loans.Flow, blk: usize) {
+        if !self.trace.enabled || self.trace.grown { return; }
+        for l in 0..self.nl {
+            let t = fl.tracked.as_slice()[l];
+            if t == NONE { continue; }
+            let id = self.counted_id.as_slice()[t as usize];
+            if id == 0 && !self.alive(fl, t) { continue; }
+            let p = m.l_param.as_slice()[self.l0 + l];
+            let is_def = if p != NONE then is_singleton(&fl.pool, id, fl.atoms.p.as_slice()[l]) else id == 0;
+            if !is_def { self.trace.push_entry_item(fl, blk as% u32, l as% u32, id); }
+        }
+    }
+
+    fn trace_stmt(&mut self, m: &mir.Mir, fl: &mir_loans.Flow, st: &mir_loans.FlowState, s_abs: usize, idx: usize) {
+        let mut has_set = false;
+        let mut sloc = NONE;
+        let mut srow = 0u32;
+        let k = m.stm.kind.as_slice()[s_abs];
+        let mut check_loc = NONE;
+        let mut is_act = false;
+        if k == mir.K_ASSIGN && !mir_check_sub.proj_has_deref(m, self.j0, m.stm.plo.as_slice()[s_abs], m.stm.pn.as_slice()[s_abs]) {
+            check_loc = m.stm.local.as_slice()[s_abs];
+        } else if k == mir.K_ACTIVATE {
+            check_loc = m.stm.local.as_slice()[s_abs];
+            is_act = true;
+        }
+        if check_loc != NONE {
+            let t = fl.tracked.as_slice()[check_loc as usize];
+            if t != NONE && self.alive(fl, t) {
+                let row = st.o.as_slice()[t as usize];
+                let mut left_out = false;
+                if !is_act {
+                    let rv = m.stm.rv.as_slice()[s_abs];
+                    if rv == mir.RV_REF || rv == mir.RV_REF_MUT {
+                        left_out = is_singleton(&fl.pool, row, fl.atoms.of_loan.as_slice()[m.stm.loan.as_slice()[s_abs] as usize]);
+                    } else {
+                        left_out = row == 0;
+                    }
+                }
+                if !left_out {
+                    has_set = true;
+                    sloc = check_loc;
+                    srow = row;
+                }
+            }
+        }
+        let mut plus = vec.Vec::<u32>.new();
+        let mut minus = vec.Vec::<u32>.new();
+        for i in 0..self.t_changed.len() {
+            let l = self.t_changed.as_slice()[i];
+            let was = self.t_was.as_slice()[l as usize] == 2;
+            let now = self.holders.as_slice()[l as usize] > 0;
+            self.t_was.as_mut_slice()[l as usize] = 0;
+            if !was && now {
+                plus.push(l);
+            } else if was && !now {
+                minus.push(l);
+            }
+        }
+        self.t_changed.clear();
+        self.trace.record_stmt(fl, self.block as% u32, idx as% u32, has_set, sloc, srow, plus.as_slice(), minus.as_slice());
+    }
+
+    fn step_stmt(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mut mir_loans.FlowState, s_abs: usize, idx: usize, d_lo: u32, d_hi: u32, dies_sl: &[u32], born_loc: u32) {
+        self.tracing = self.trace.enabled && !self.trace.grown;
+        st.record();
+        let _ = fl.apply(m, ek, s_abs, st);
+        if self.nt > 0 {
+            for di in d_lo as usize..d_hi as usize {
+                let t = fl.tracked.as_slice()[dies_sl[di] as usize];
+                self.known_at.as_mut_slice()[t as usize] = self.block_no;
+                self.live.as_mut_slice()[t as usize] = false;
+            }
+            if born_loc != NONE {
+                let bt = fl.tracked.as_slice()[born_loc as usize];
+                self.known_at.as_mut_slice()[bt as usize] = self.block_no;
+                self.live.as_mut_slice()[bt as usize] = true;
+            }
+            let rlen = st.recorded().len();
+            for ri in 0..rlen {
+                let t = (st.recorded()[ri] >> 32) as% u32;
+                let id = if self.alive(fl, t) then st.o.as_slice()[t as usize] else 0u32;
+                self.count(m, fl, t, id);
+                if self.grown && fl.is_lent(t) { self.stale = true; }
+            }
+            for di in d_lo as usize..d_hi as usize {
+                let t = fl.tracked.as_slice()[dies_sl[di] as usize];
+                self.count(m, fl, t, 0);
+            }
+            if born_loc != NONE {
+                let bt = fl.tracked.as_slice()[born_loc as usize];
+                self.count(m, fl, bt, st.o.as_slice()[bt as usize]);
+            }
+        }
+        if self.tracing {
+            self.tracing = false;
+            self.trace_stmt(m, fl, st, s_abs, idx);
+        }
+    }
+
+    fn access_in(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mir_loans.FlowState, blk: u32, stm_i: u32, kind: u8, loc: u32, plo: u32, pn: u32, ty: u32, sa: u32, sb: u32, node: u32, ex1: u32, ex2: u32, resolving: bool) {
+        if self.stale { self.search(m, ek, fl, st); }
+        let mut loans = vec.Vec::<u32>.new();
+        for pass in 0..2usize {
+            let of_mut = pass == 0;
+            if !of_mut && !mir_check_sub.acc_exclusive(kind) { break; }
+            let mut l = self.first.as_slice()[2 * loc as usize + (if of_mut then 1usize else 0usize)];
+            while l != NONE {
+                let lr = self.n0 + l as usize;
+                let qloc = m.n_local.as_slice()[lr];
+                let qplo = m.n_plo.as_slice()[lr];
+                let qpn = m.n_pn.as_slice()[lr];
+                let rsv = m.n_flags.as_slice()[lr] & mir.NF_RESOLVED != 0;
+                if l != ex1 && l != ex2 && mir_ext.places_conflict(m, self.b, loc, plo, pn, qloc, qplo, qpn, mir_check_sub.acc_to_ext(kind)) && !(rsv && mir_ext.behind_place(m, self.b, loc, plo, pn, qloc, qplo, qpn)) && !(resolving && mir_ext.behind_place(m, self.b, qloc, qplo, qpn, loc, plo, pn)) {
+                    loans.push(l);
+                }
+                l = self.next.as_slice()[l as usize];
+            }
+        }
+        if kind == ACC_DEEP_DROP {
+            for ri in 0..self.returned.len() {
+                let l = self.returned.as_slice()[ri];
+                let lr = self.n0 + l as usize;
+                let qloc = m.n_local.as_slice()[lr];
+                let qplo = m.n_plo.as_slice()[lr];
+                let qpn = m.n_pn.as_slice()[lr];
+                if l != ex1 && l != ex2 && mir_ext.places_conflict(m, self.b, loc, plo, pn, qloc, qplo, qpn, mir_ext.ACC_DEEP_DROP) && !mir_ext.places_conflict(m, self.b, loc, plo, pn, qloc, qplo, qpn, mir_ext.ACC_SHALLOW_WRITE) {
+                    loans.push(l);
+                }
+            }
+        }
+        sort_dedup_u32(&mut loans);
+        let mut kept = vec.Vec::<u32>.with_capacity(loans.len());
+        for i in 0..loans.len() {
+            let l = loans.as_slice()[i];
+            if !mir_check_sub.detached(m, fl, self.b, blk, stm_i, kind, l) { kept.push(l); }
+        }
+        let mut verdict = VER_OK;
+        let mut reported = NONE;
+        if kept.len() > 0 {
+            verdict = VER_E0501;
+            reported = mir_check_sub.pick_loan(m, self.b, self.loan_off.as_slice(), kept.as_slice());
+            self.findings.push_conflict(sa, sb, node, loc, plo, pn, ty, blk, stm_i, kind, kept.as_slice());
+            self.f_blk.push(blk);
+        }
+        if !mir_check_sub.acc_ends(kind) && (st.moved.as_slice()[loc as usize] || mir_check_sub.contains_u32(self.moved_now.as_slice(), loc)) && !(kind == ACC_WRITE && pn == 0) {
+            let site = mir_check_sub.move_site(m, fl, self.b, self.pend_l.as_slice(), self.pend_s.as_slice(), blk, stm_i, loc, self.op_off.as_slice());
+            if site != NONE {
+                if verdict == VER_OK { verdict = VER_E0502; }
+                self.findings.push_moved(sa, sb, node, loc, plo, pn, ty, site);
+                self.f_blk.push(blk);
+            }
+        }
+        if self.want_dump && node != NONE {
+            self.accesses.push(node, mir_check_sub.acc_dump_kind(kind), verdict, reported);
+            self.a_blk.push(blk);
+        }
+    }
+
+    fn operand(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mir_loans.FlowState, blk: u32, stm_i: u32, op: usize) {
+        let md = m.o_mode.as_slice()[op];
+        if md == mir.O_CONST { return; }
+        let kind = if md == mir.O_COPY then ACC_READ else ACC_MOVE;
+        self.access_in(m, ek, fl, st, blk, stm_i, kind, m.o_local.as_slice()[op], m.o_plo.as_slice()[op], m.o_pn.as_slice()[op], m.o_ty.as_slice()[op], m.o_sa.as_slice()[op], m.o_sb.as_slice()[op], m.o_node.as_slice()[op], NONE, NONE, false);
+    }
+
+    fn stmt(&mut self, m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mut mir_loans.FlowState, blk: u32, idx: usize, s_abs: usize, d_lo: u32, d_hi: u32, dies_sl: &[u32], born_loc: u32) {
+        let stm_i = idx as% u32;
+        let k = m.stm.kind.as_slice()[s_abs];
+        let ssa = m.stm.sa.as_slice()[s_abs];
+        let ssb = m.stm.sb.as_slice()[s_abs];
+        let snd = m.stm.node.as_slice()[s_abs];
+        if k == mir.K_ASSIGN {
+            let rv = m.stm.rv.as_slice()[s_abs];
+            if rv == mir.RV_REF || rv == mir.RV_REF_MUT {
+                let l = m.stm.loan.as_slice()[s_abs];
+                let lr = self.n0 + l as usize;
+                let lf = m.n_flags.as_slice()[lr];
+                let qloc = m.n_local.as_slice()[lr];
+                let qplo = m.n_plo.as_slice()[lr];
+                let qpn = m.n_pn.as_slice()[lr];
+                let qty = m.n_ty.as_slice()[lr];
+                let ak = if lf & mir.NF_RESERVED != 0 then ACC_RESERVE else if rv == mir.RV_REF_MUT then ACC_MUT_BORROW else ACC_SHARED_BORROW;
+                self.access_in(m, ek, fl, st, blk, stm_i, ak, qloc, qplo, qpn, qty, ssa, ssb, snd, NONE, NONE, lf & mir.NF_RESOLVED != 0);
+                if rv == mir.RV_REF_MUT && lf & mir.NF_CAPTURE == 0 {
+                    let why = mir_ext.mutability(m, self.b, qloc, qplo, qpn);
+                    if why != mir_ext.FIX_OK {
+                        self.findings.push_immutable(ssa, ssb, snd, qloc, qplo, qpn, qty, qloc, why, lf & mir.NF_CAST != 0);
+                        self.f_blk.push(blk);
+                    }
+                }
+            } else {
+                let o_lo = self.o0 + m.stm.opd_lo.as_slice()[s_abs] as usize;
+                for op in o_lo..o_lo + m.stm.opd_n.as_slice()[s_abs] as usize {
+                    self.operand(m, ek, fl, st, blk, stm_i, op);
+                    if m.o_mode.as_slice()[op] == mir.O_MOVE {
+                        self.moved_now.push(m.o_local.as_slice()[op]);
+                        self.pend_l.push(m.o_local.as_slice()[op]);
+                        self.pend_s.push((op - self.o0) as% u32);
+                    }
+                }
+            }
+            let mut stores = mir_check_sub.Findings.new();
+            mir_check_sub.collect_stores(m, ek, fl, st, self.b, s_abs, &mut stores);
+            self.step_stmt(m, ek, fl, st, s_abs, idx, d_lo, d_hi, dies_sl, born_loc);
+            if m.stm.flags.as_slice()[s_abs] & mir.SF_INIT == 0 {
+                if rv != mir.RV_REF && rv != mir.RV_REF_MUT {
+                    let o_lo = self.o0 + m.stm.opd_lo.as_slice()[s_abs] as usize;
+                    for op in o_lo..o_lo + m.stm.opd_n.as_slice()[s_abs] as usize {
+                        if m.o_mode.as_slice()[op] == mir.O_MOVE {
+                            self.moved_now.push(m.o_local.as_slice()[op]);
+                            self.pend_l.push(m.o_local.as_slice()[op]);
+                            self.pend_s.push((op - self.o0) as% u32);
+                        }
+                    }
+                }
+                let dloc = m.stm.local.as_slice()[s_abs];
+                let dplo = m.stm.plo.as_slice()[s_abs];
+                let dpn = m.stm.pn.as_slice()[s_abs];
+                let dty = m.stm.ty.as_slice()[s_abs];
+                if mir_check_sub.proj_has_deref(m, self.j0, dplo, dpn) && mir_check_sub.is_deep_drop(m, self.b, dty) {
+                    self.access_in(m, ek, fl, st, blk, stm_i, ACC_DEEP_DROP, dloc, dplo, dpn, dty, ssa, ssb, snd, NONE, NONE, false);
+                }
+                self.access_in(m, ek, fl, st, blk, stm_i, ACC_WRITE, dloc, dplo, dpn, dty, ssa, ssb, snd, NONE, NONE, false);
+                let why = mir_ext.mutability(m, self.b, dloc, dplo, dpn);
+                if why != mir_ext.FIX_OK {
+                    self.findings.push_immutable(ssa, ssb, snd, dloc, dplo, dpn, dty, dloc, why, false);
+                    self.f_blk.push(blk);
+                }
+            }
+            for ri in 0..stores.len() {
+                self.findings.append_from(&stores, ri);
+                self.f_blk.push(blk);
+            }
+            return;
+        }
+        if k == mir.K_ACTIVATE {
+            let res = m.stm.loan.as_slice()[s_abs];
+            let act = m.stm.x.as_slice()[s_abs];
+            let lr = self.n0 + res as usize;
+            self.access_in(m, ek, fl, st, blk, stm_i, ACC_ACTIVATE, m.n_local.as_slice()[lr], m.n_plo.as_slice()[lr], m.n_pn.as_slice()[lr], m.n_ty.as_slice()[lr], ssa, ssb, snd, res, act, false);
+        } else if k == mir.K_READ {
+            let op = self.o0 + m.stm.opd_lo.as_slice()[s_abs] as usize;
+            if m.stm.flags.as_slice()[s_abs] & mir.SF_PREFIX != 0 {
+                if m.o_mode.as_slice()[op] != mir.O_CONST {
+                    self.access_in(m, ek, fl, st, blk, stm_i, ACC_READ, m.o_local.as_slice()[op], m.o_plo.as_slice()[op], m.o_pn.as_slice()[op], m.o_ty.as_slice()[op], m.o_sa.as_slice()[op], m.o_sb.as_slice()[op], m.o_node.as_slice()[op], NONE, NONE, true);
+                }
+            } else {
+                self.operand(m, ek, fl, st, blk, stm_i, op);
+            }
+        } else if k == mir.K_DROP {
+            let dty = m.stm.ty.as_slice()[s_abs];
+            let kind = if mir_check_sub.is_deep_drop(m, self.b, dty) then ACC_DEEP_DROP else ACC_DROP;
+            self.access_in(m, ek, fl, st, blk, stm_i, kind, m.stm.local.as_slice()[s_abs], m.stm.plo.as_slice()[s_abs], m.stm.pn.as_slice()[s_abs], dty, ssa, ssb, snd, NONE, NONE, false);
+        } else if k == mir.K_DEAD {
+            let loc = m.stm.local.as_slice()[s_abs];
+            self.access_in(m, ek, fl, st, blk, stm_i, ACC_STORAGE_DEAD, loc, 0, 0, m.l_ty.as_slice()[self.l0 + loc as usize], ssa, ssb, snd, NONE, NONE, false);
+        } else if k == mir.K_RETURN {
+            let op = self.o0 + m.stm.opd_lo.as_slice()[s_abs] as usize;
+            self.operand(m, ek, fl, st, blk, stm_i, op);
+            let so = fl.op_origins(m, ek, st, op);
+            let held = if fl.grown then fl.reach(m, ek, st, so) else so;
+            let nn = self.nloans as% u32;
+            let mut cur: u32 = 0;
+            while cur < nn {
+                let a = fl.pool.next(held, cur);
+                if a == NONE || a >= nn { break; }
+                cur = a + 1;
+                self.returned.push(fl.atoms.loan.as_slice()[a as usize]);
+            }
+            if mir_check_sub.ret_check(m, md, ek, fl, st, self.b, op, self.loan_off.as_slice(), &mut self.findings) {
+                self.f_blk.push(blk);
+            }
+        }
+        self.step_stmt(m, ek, fl, st, s_abs, idx, d_lo, d_hi, dies_sl, born_loc);
+    }
+
+    fn run_block(&mut self, m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mut mir_loans.FlowState, blk: usize) {
+        self.block = blk;
+        self.returned.clear();
+        self.block_no = self.block_no + 1;
+        let s0 = self.st0 + m.b_stm.as_slice()[self.k0 + blk] as usize;
+        let nstm = m.b_nstm.as_slice()[self.k0 + blk] as usize;
+        let bd = if self.nt > 0 then mir_live.block_deltas(m, self.b, fl.tracked.as_slice(), blk, fl.live.outs.of(blk as% u32)) else mir_live.BlockDeltas.{ dies: vec.Vec::<u32>.new(), last_lo: vec.Vec::<u32>.new(), last_hi: vec.Vec::<u32>.new(), born: vec.Vec::<u32>.new() };
+        self.recount(m, fl, st, blk);
+        if self.trace.enabled && !self.trace.grown { self.trace_entry(m, fl, blk); }
+        let bu32 = blk as% u32;
+        for idx in 0..nstm {
+            self.pend_l.clear();
+            self.pend_s.clear();
+            self.moved_now.clear();
+            let dlo = if idx < bd.last_lo.len() then bd.last_lo.as_slice()[idx] else 0u32;
+            let dhi = if idx < bd.last_hi.len() then bd.last_hi.as_slice()[idx] else 0u32;
+            let brn = if idx < bd.born.len() then bd.born.as_slice()[idx] else NONE;
+            self.stmt(m, md, ek, fl, st, bu32, idx, s0 + idx, dlo, dhi, bd.dies.as_slice(), brn);
+        }
+    }
+}
+
+fn reorder_findings(src: &mir_check_sub.Findings, blks: &[u32], nb: usize) -> mir_check_sub.Findings {
+    let n = src.len();
+    if n == 0 { return mir_check_sub.Findings.new(); }
+    let mut keys = vec.Vec::<u64>.with_capacity(n);
+    for i in 0..n { keys.push(search.pair(blks[i], i as% u32)); }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut out = mir_check_sub.Findings.new();
+    for i in 0..perm.len() { out.append_from(src, perm.as_slice()[i] as usize); }
+    let _ = nb;
+    return out;
+}
+
+fn reorder_accesses(src: &mir_check_sub.DumpAccesses, blks: &[u32], nb: usize) -> mir_check_sub.DumpAccesses {
+    let n = src.node.len();
+    if n == 0 { return mir_check_sub.DumpAccesses.new(); }
+    let mut keys = vec.Vec::<u64>.with_capacity(n);
+    for i in 0..n { keys.push(search.pair(blks[i], i as% u32)); }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut out = mir_check_sub.DumpAccesses.new();
+    for i in 0..perm.len() { out.append_row(src, perm.as_slice()[i] as usize); }
+    let _ = nb;
+    return out;
+}
+
+pub fn check_body(m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, want_dump: bool, want_flow: bool) -> CheckOut {
+    let empty = vec.Vec::<u32>.new();
+    let es = empty.as_slice();
+    return check_body_slices(m, md, ek, fl, es, es, es, false, want_dump, want_flow);
+}
+
+pub fn check_body_at(m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, t: &lex.Tokens, tree: &ast.Ast, want_dump: bool, want_flow: bool) -> CheckOut {
+    return check_body_slices(m, md, ek, fl, t.start.as_slice(), tree.tok.as_slice(), tree.tok_end.as_slice(), true, want_dump, want_flow);
+}
+
+fn check_body_slices(m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, t_start: &[u32], tree_tok: &[u32], tree_end: &[u32], has_pos: bool, want_dump: bool, want_flow: bool) -> CheckOut {
+    let b = fl.b;
+    if b >= m.bodies() || m.state.as_slice()[b] != mir.S_OK { return empty_check(false, false); }
+    if fl.unsolved { return empty_check(want_flow, true); }
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let nl = m.hi(b, mir.P_LOCAL) - l0;
+    let n0 = m.lo(b, mir.P_LOAN);
+    let nloans = m.hi(b, mir.P_LOAN) - n0;
+    let j0 = m.lo(b, mir.P_PROJ);
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let nb = m.hi(b, mir.P_BLOCK) - k0;
+    let st0 = m.lo(b, mir.P_STMT);
+    let o0 = m.lo(b, mir.P_OPND);
+    if fl.stateless(m) && !want_dump {
+        let mut findings = mir_check_sub.Findings.new();
+        for blk in 0..nb {
+            if !fl.cfg.reached(blk as% u32) { continue; }
+            let s0 = st0 + m.b_stm.as_slice()[k0 + blk] as usize;
+            let ns = m.b_nstm.as_slice()[k0 + blk] as usize;
+            for s in s0..s0 + ns {
+                if m.stm.kind.as_slice()[s] == mir.K_ASSIGN && m.stm.flags.as_slice()[s] & mir.SF_INIT == 0 {
+                    let (dloc, dplo, dpn, dty) = (m.stm.local.as_slice()[s], m.stm.plo.as_slice()[s], m.stm.pn.as_slice()[s], m.stm.ty.as_slice()[s]);
+                    let why = mir_ext.mutability(m, b, dloc, dplo, dpn);
+                    if why != mir_ext.FIX_OK {
+                        findings.push_immutable(m.stm.sa.as_slice()[s], m.stm.sb.as_slice()[s], m.stm.node.as_slice()[s], dloc, dplo, dpn, dty, dloc, why, false);
+                    }
+                }
+            }
+        }
+        mir_check_sub.append_static_findings(m, md, b, &mut findings);
+        return CheckOut.{ findings: findings, accesses: mir_check_sub.DumpAccesses.new(), trace: mir_check_sub.FlowTrace.new(want_flow, false, false, nl as% u32, nloans as% u32) };
+    }
+    let nt = fl.ntracked;
+    let grown = fl.grown;
+    let per_loan = if grown then nloans else 0usize;
+    let mut leads = vec.Vec::<bool>.new();
+    if grown {
+        leads = col.filled(nloans, false);
+        for l in 0..nloans {
+            if fl.read_local(m, ek, l) != NONE || fl.contents.as_slice()[l] != 0 { leads.as_mut_slice()[l] = true; }
+        }
+    }
+    let tracing = want_flow && !grown;
+    let mut cx = Cx.{
+        b: b, nl: nl, nt: nt, nloans: nloans, l0: l0, n0: n0, j0: j0, k0: k0, st0: st0, o0: o0, want_dump: want_dump,
+        loan_off: mir_check_sub.loan_offsets(m, b, t_start, tree_tok, tree_end, has_pos),
+        op_off: mir_check_sub.op_offsets(m, b, t_start, tree_tok, has_pos),
+        pend_l: vec.Vec::<u32>.new(), pend_s: vec.Vec::<u32>.new(), moved_now: vec.Vec::<u32>.new(), returned: vec.Vec::<u32>.new(),
+        holders: col.filled(nloans, 0u32), grown: grown, leads: leads, roots: vec.Vec::<u32>.new(), root_at: col.filled(per_loan, 0u32),
+        reached: col.filled(per_loan, false), reached_list: vec.Vec::<u32>.new(), met: col.filled(per_loan, 0u32),
+        read_at: col.filled(if grown then nl else 0usize, 0u32), searches: 0, stale: false,
+        counted_id: col.filled(nt, 0u32), counted: vec.Vec::<u32>.new(), in_counted: col.filled(nt, false),
+        first: col.filled(2 * nl, NONE), next: col.filled(nloans, NONE), prev: col.filled(nloans, NONE),
+        block: 0, block_no: 0, live: col.filled(nt, false), known_at: col.filled(nt, 0u32),
+        trace: mir_check_sub.FlowTrace.new(want_flow, grown, false, nl as% u32, nloans as% u32),
+        tracing: false, t_was: col.filled(if tracing then nloans else 0usize, 0u8), t_changed: vec.Vec::<u32>.new(),
+        findings: mir_check_sub.Findings.new(), f_blk: vec.Vec::<u32>.new(), accesses: mir_check_sub.DumpAccesses.new(), a_blk: vec.Vec::<u32>.new(),
+    };
+    let mut st = mir_loans.FlowState.new(nt, nl);
+    let mut have = false;
+    for oi in 0..fl.cfg.order.len() {
+        let blk = fl.cfg.order.as_slice()[oi] as usize;
+        if !fl.carried.as_slice()[blk] { have = fl.load(blk, &mut st); }
+        if !have { continue; }
+        cx.run_block(m, md, ek, fl, &mut st, blk);
+        if m.b_nsucc.as_slice()[k0 + blk] > 1 { fl.prune(blk, &mut st); }
+    }
+    if tracing { cx.trace.record_contents(fl); }
+    let mut sorted_f = reorder_findings(&cx.findings, cx.f_blk.as_slice(), nb);
+    mir_check_sub.append_static_findings(m, md, b, &mut sorted_f);
+    let sorted_a = reorder_accesses(&cx.accesses, cx.a_blk.as_slice(), nb);
+    let tr = mem.replace(&mut cx.trace, mir_check_sub.FlowTrace.new(false, false, false, 0, 0));
+    return CheckOut.{ findings: sorted_f, accesses: sorted_a, trace: tr };
+}
