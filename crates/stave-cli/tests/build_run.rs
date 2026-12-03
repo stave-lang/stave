@@ -622,6 +622,9 @@ fn ir_emit_refuses_lib_package() {
     std::fs::write(d.join("stave.toml"), "name = \"mylib\"\nkind = \"lib\"\n").unwrap();
     std::fs::write(d.join("src/lib.stv"), "pub fn add(a: i32, b: i32) -> i32 {\n    return a +% b;\n}\n")
         .unwrap();
+    let (c, out, err) = stave_in(&d, &["check", "."]);
+    assert_eq!(c, 0, "check: {err}");
+    assert!(out.is_empty(), "check stdout: {out}");
     for extra in [&[][..], &["--release"][..]] {
         let mut args = vec!["ir", "emit", "."];
         args.extend_from_slice(extra);

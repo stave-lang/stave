@@ -45,6 +45,69 @@ export STAVE_STD_DIR="$ROOT"
 lim() { s="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
 # ins FILE: the body lines that are no terminator.
 ins() { grep '^  ' "$1" | grep -cvE '^  (br|cbr|switch|ret|unreachable)( |$)' || true; }
+# check_expect ANN EXP_EXIT BIN_ERR PLAIN_ERR BS PS: verifies expected exit and STDERR-CONTAINS.
+check_expect() {
+  perl -e '
+    use strict;
+    use warnings;
+    my ($ann, $exp_exit, $bin_err, $plain_err, $bs, $ps) = @ARGV;
+    open my $fh, "<:raw", $ann or die "cannot read $ann: $!\n";
+    my @pats;
+    while (my $line = <$fh>) {
+      $line =~ s/\r?\n$//;
+      my ($body, $st) = (undef, 0);
+      for (my $i = 0; $i < length($line); $i++) {
+        my $c = substr($line, $i, 1);
+        if ($st == 0) {
+          if (substr($line, $i, 2) eq "//") { $body = substr($line, $i + 2); last; }
+          $st = 1 if $c eq q(");
+          $st = 2 if $c eq q(\x27);
+        } elsif ($st == 1) {
+          if ($c eq "\\") { $i++; } elsif ($c eq q(")) { $st = 0; }
+        } else {
+          if ($c eq "\\") { $i++; } elsif ($c eq q(\x27)) { $st = 0; }
+        }
+      }
+      next unless defined $body && $body =~ s/^~ //;
+      $body =~ s/\s+$//;
+      if ($body =~ /^EXIT\s+([0-9]+)$/) {
+        $exp_exit = $1 + 0;
+      } elsif ($body =~ /^STDERR-CONTAINS\s+"((?:\\.|[^"\\])*)"$/) {
+        my $raw = $1;
+        my $pat = "";
+        while ($raw =~ /\G(?:([^\\]+)|\\([\\"nt]))/gc) {
+          if (defined $1) { $pat .= $1; }
+          elsif ($2 eq "n") { $pat .= "\n"; }
+          elsif ($2 eq "t") { $pat .= "\t"; }
+          else { $pat .= $2; }
+        }
+        push @pats, $pat;
+      }
+    }
+    close $fh;
+    if ($bs != $exp_exit) {
+      print "exit $bs, expected $exp_exit; plain build ", ($ps == $exp_exit ? "equal" : "exits $ps too"), "\n";
+      exit 1;
+    }
+    my $read_raw = sub {
+      open my $f, "<:raw", $_[0] or die "cannot read $_[0]: $!\n";
+      local $/;
+      my $d = <$f>;
+      close $f;
+      defined $d ? $d : "";
+    };
+    my $berr = $read_raw->($bin_err);
+    my $perr = $read_raw->($plain_err);
+    for my $p (@pats) {
+      if (index($berr, $p) < 0) {
+        my $disp = $p;
+        $disp =~ s/\\/\\\\/g; $disp =~ s/"/\\"/g; $disp =~ s/\n/\\n/g; $disp =~ s/\t/\\t/g;
+        print "stderr does not contain \"$disp\"; plain build ", (index($perr, $p) >= 0 ? "contains it" : "misses it too"), "\n";
+        exit 1;
+      }
+    }
+  ' "$@"
+}
 
 if [ "${1:-}" = "--one" ]; then
   n="$2"; kind="$3"; src="$4"; target="$5"; want="$6"
@@ -68,10 +131,23 @@ if [ "${1:-}" = "--one" ]; then
   fi
   # shellcheck disable=SC2086
   lim "$LIMIT" "$S0" build --release $tflag "$src" -o "$d/plain" > /dev/null 2> "$d/plain.err" || { echo "FAIL $name: plain release build refused ($(head -c 200 "$d/plain.err" | tr '\n' ' '))"; exit 0; }
-  inl=$("$S1" ir opt --dump=inline "$d/in.ir" | grep -c ' inline$' || true)
+  lim "$LIMIT" "$S1" ir opt --dump=inline "$d/in.ir" > "$d/inline.txt" 2> "$d/inline.err" || { echo "FAIL $name: stage1 ir opt --dump=inline exit $? ($(head -c 300 "$d/inline.err" | tr '\n' ' '))"; exit 0; }
+  inl=$(grep -c ' inline$' "$d/inline.txt" || true)
   ps=0; bs=0
   cwd="$src"
-  [ "$kind" = pkg ] || cwd=$(dirname "$src")
+  ann="$src"
+  exp_exit=0
+  if [ "$kind" = pkg ]; then
+    cwd="$src"
+    ann="$src/src/main.stv"
+    [ -f "$ann" ] || ann="$src/main.stv"
+    [ -f "$ann" ] || ann="$src/src/lib.stv"
+    if [ -f "$src/expected.exit" ]; then
+      exp_exit=$(tr -d ' \t\r\n' < "$src/expected.exit")
+    fi
+  else
+    cwd=$(dirname "$src")
+  fi
   run=""
   [ "$target" = aarch64-linux ] && run=qemu-aarch64
   # shellcheck disable=SC2086
@@ -82,6 +158,8 @@ if [ "${1:-}" = "--one" ]; then
     echo "FAIL $name: stdout differs from $(basename "$want") (first: $(cmp "$want" "$d/bin.out" 2>&1 | head -1)); plain build $(if cmp -s "$want" "$d/plain.out"; then echo equal; else echo differs too; fi)"
   elif [ "$want" = "-" ] && ! cmp -s "$d/plain.out" "$d/bin.out"; then
     echo "FAIL $name: stdout differs from the plain release build's (first: $(cmp "$d/plain.out" "$d/bin.out" 2>&1 | head -1))"
+  elif ! msg=$(check_expect "$ann" "$exp_exit" "$d/bin.errout" "$d/plain.errout" "$bs" "$ps"); then
+    printf '%s\n' "FAIL $name: $msg"
   elif [ "$ps" != "$bs" ]; then
     echo "FAIL $name: exit $bs, plain release build $ps"
   elif ! cmp -s "$d/plain.errout" "$d/bin.errout"; then
