@@ -412,18 +412,22 @@ impl mb.Builder {
             let count = self.cw(c, C_COUNT) as usize;
             let val = x.fx.val.as_slice()[row];
             let ret = if close == pend then x.nty[n] else val;
+            let s0 = self.stm.len();
             if ph == PH_CALL {
                 self.call_finish(x, m, n, row, count, ret, NONE);
                 self.drop_env(x, ret);
+                self.finish_call_span(x, n, s0, close);
             } else if ph == PH_LIT {
                 if !mb_core.is_ty(val) {
                     self.unknown(mir.Q_TARGET);
                     return;
                 }
                 let _ = self.put_temp(x, m, mir.RV_AGG, count, val, n);
+                if close != pend { self.set_last_local_span(m, x.tree.tok.as_slice()[n], close); }
             } else {
                 let all = mb_core.is_ty(ret) && self.ref_like(x, ret);
                 self.plain_call(x, m, n, count, ret, p, row as% u32, if all then mir.SF_ALL else 0u8);
+                self.finish_call_span(x, n, s0, close);
             }
             self.set_cw(c, C_VAL, 1);
             self.set_cw(c, C_P, close + 1);
@@ -572,6 +576,7 @@ impl mb.Builder {
                             }
                             self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
                             let _ = self.put_temp(x, m, mir.RV_USE, 1, qt, n);
+                            self.set_last_local_span(m, x.tree.tok.as_slice()[n], close);
                         }
                         self.set_cw(c, C_VAL, 1);
                         self.set_cw(c, C_P, close + 1);
@@ -673,6 +678,7 @@ impl mb.Builder {
         let row = m.lo(self.body, mir.P_LOCAL) + self.v_local.as_slice()[i] as usize;
         m.l_mfrom.as_mut_slice()[row] = k0;
         m.l_mto.as_mut_slice()[row] = k1;
+        self.set_last_local_span(m, x.tree.tok.as_slice()[n], p - 1);
         return self.state != mir.S_UNKNOWN;
     }
 
@@ -772,7 +778,7 @@ impl mb.Builder {
             return;
         }
         let mut holds: u32 = 0;
-        if may_write(self, x, ie) { holds = self.hold_resolved(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], n); }
+        if may_write(self, x, ie) { holds = self.hold_resolved_span(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], n, x.tree.tok.as_slice()[n], p - 1); }
         self.set_cw(c, C_ROW, row);
         self.set_cw(c, C_HOLDS, holds);
         self.f_ph.as_mut_slice()[top] = PH_INDEX;
@@ -789,9 +795,10 @@ impl mb.Builder {
             self.chain_never(c, true);
             return false;
         }
-        self.release(m, holds);
+        let cl = x.mate[p as usize];
+        self.release_span(m, holds, cl, cl);
         self.project(m, mir.PJ_INDEX, 0, x.fx.val.as_slice()[row]);
-        self.set_cw(c, C_P, x.mate[p as usize] + 1);
+        self.set_cw(c, C_P, cl + 1);
         return true;
     }
 
@@ -839,10 +846,13 @@ impl mb.Builder {
         self.switch_to(err);
         let top = self.f_op.len() - 1;
         if !err_ref {
-            if bt_ref { self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE); }
+            if bt_ref {
+                self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
+                if self.cur != NONE { self.stmt_span((self.stm.len() - 1) as% u32, p, p); }
+            }
             self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
             self.pending_span(p, p);
-            self.leave(x, m, mir.DP_TRY, p);
+            self.leave(x, m, mir.DP_TRY, p, p, p);
         } else {
             let plo = self.extend(m, 0, 0, mir.PJ_ENUM_FIELD, err_idx, 0, et);
             let kc = x.st.contract(self.g as% u32);
@@ -855,15 +865,19 @@ impl mb.Builder {
                 let node = self.p_node.as_slice()[self.p_node.len() - 1];
                 self.use_stmt(m, mir.K_RETURN, node);
                 self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
-                self.exit_path(x, m, 0, 0, 0, 0, true, mir.DP_TRY, p);
+                if self.cur != NONE { self.stmt_span((self.stm.len() - 1) as% u32, p, p); }
+                self.exit_path_span(x, m, 0, 0, 0, 0, true, mir.DP_TRY, p, p, p);
                 self.terminate(mir.T_RETURN, NONE, NONE);
             } else {
                 let ev = self.named_local(m, et, mir.R_ANON, NONE, 0);
-                let _ = self.assign(m, NONE, ev, 0, 0, et, true, mir.RV_USE, 1);
+                self.diag.set_local_span(self.body, ev, p, p);
+                let st = self.assign(m, NONE, ev, 0, 0, et, true, mir.RV_USE, 1);
+                self.stmt_span(st, p, p);
                 self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
+                if self.cur != NONE { self.stmt_span((self.stm.len() - 1) as% u32, p, p); }
                 self.op_of_place(x, m, ev, 0, 0, et, n as% u32, true);
                 self.pending_span(p, p);
-                self.leave(x, m, mir.DP_TRY, p);
+                self.leave(x, m, mir.DP_TRY, p, p, p);
             }
         }
         self.set_cw(c, C_T, cont);
@@ -938,17 +952,14 @@ impl mb.Builder {
                 let _ = self.deref_top(x, m);
                 mutable = true;
             }
-            let s0 = self.stm.len();
-            let (res, act) = self.borrow(x, m, n, mutable, mutable);
+            let r_sa = x.tree.tok.as_slice()[n];
+            let r_sb = seg - 2;
+            let (res, act) = self.borrow_span(x, m, n, mutable, mutable, r_sa, r_sb);
             if self.state == mir.S_UNKNOWN { return false; }
             let i = self.v_tag.len() - 1;
             if self.v_tag.as_slice()[i] != mb.V_PLACE {
                 self.chain_never(c, true);
                 return false;
-            }
-            // the borrow is at the receiver's span
-            for s in s0..self.stm.len() {
-                self.stmt_span(s as% u32, x.tree.tok.as_slice()[n], seg - 2);
             }
             if act != NONE {
                 self.set_cw(c, C_T, self.v_local.as_slice()[i]);
@@ -991,13 +1002,16 @@ impl mb.Builder {
         }
         let last = close == x.tree.tok_end.as_slice()[n] - 1;
         let ret = if last then x.nty[n] else x.fx.val.as_slice()[row];
+        let s0 = self.stm.len();
         if x.fx.kind.as_slice()[row] == tc_facts.T_METHOD {
             self.call_finish(x, m, n, row, count + 1, ret, NONE);
             self.drop_env(x, ret);
+            self.finish_call_span(x, n, s0, close);
         } else {
             let all = mb_core.is_ty(ret) && self.ref_like(x, ret);
             self.plain_call(x, m, n, count + 1, ret, x.fx.tok.as_slice()[row], row as% u32, if all then mir.SF_ALL else 0u8);
-            if count == 2 { self.select_drop_copy(x, m, n, row, ret); }
+            self.finish_call_span(x, n, s0, close);
+            if count == 2 { self.select_drop_copy(x, m, n, row, ret, close); }
         }
         self.set_cw(c, C_VAL, 1);
         self.set_cw(c, C_P, close + 1);
@@ -1016,10 +1030,11 @@ impl mb.Builder {
             return false;
         }
         self.set_cw(c, C_T, ft);
-        let _ = self.operand(x, m, n, false);
+        let close = x.mate[self.cw(c, C_P) as usize];
+        if self.operand(x, m, n, false) { self.pending_span(x.tree.tok.as_slice()[n], close); }
         self.set_cw(c, C_VAL, 0);
         if count > 0 {
-            self.hold_named(x, m, k0, k1, x.mate[self.cw(c, C_P) as usize]);
+            self.hold_named(x, m, k0, k1, close);
             self.f_ph.as_mut_slice()[top] = PH_FN_VALUE;
             self.operands(n, list, count, mb_core.OM_LIST, NONE);
             return false;
@@ -1051,7 +1066,9 @@ impl mb.Builder {
                 }
             }
         }
+        let s0 = self.stm.len();
         self.plain_call(x, m, n, count + 1, ret, p, self.cw(c, C_ROW), mode);
+        self.finish_call_span(x, n, s0, close);
         self.set_cw(c, C_VAL, 1);
         self.set_cw(c, C_P, close + 1);
         return self.state != mir.S_UNKNOWN;

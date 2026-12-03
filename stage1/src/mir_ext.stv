@@ -58,7 +58,9 @@ pub const DP_STATIC_BORROW: usize = 7;
 pub const DP_JOIN: usize = 8;
 pub const DP_EXIT: usize = 9;
 pub const DP_STMT_WORD: usize = 10;
-const DIAG_POOLS: usize = 11;
+pub const DP_LOCAL_SPAN: usize = 11;
+pub const DP_LOAN_SPAN: usize = 12;
+const DIAG_POOLS: usize = 13;
 
 pub struct MirDiag {
     pub decl: vec.Vec<u32>,
@@ -130,6 +132,12 @@ pub struct MirDiag {
     // DP_STMT_WORD
     pub sw_node: vec.Vec<u32>,
     pub sw_word: vec.Vec<u8>,
+    // DP_LOCAL_SPAN
+    pub loc_sa: vec.Vec<u32>,
+    pub loc_sb: vec.Vec<u32>,
+    // DP_LOAN_SPAN
+    pub ln_sa: vec.Vec<u32>,
+    pub ln_sb: vec.Vec<u32>,
     // Transient state while building the open body
     pub in_guard: u32,
     pub owned_elem: u32,
@@ -137,9 +145,13 @@ pub struct MirDiag {
     pub guard_binds: vec.Vec<u32>,
     pub gb_marks: vec.Vec<u32>,
     pub last_bm_op: u32,
+    pub last_bm_pi: u32,
     pub last_ge_op: u32,
+    pub last_ge_pi: u32,
     pub last_ge_stm: u32,
     pub last_ge_row: u32,
+    pub ens_sa: vec.Vec<u32>,
+    pub ens_sb: vec.Vec<u32>,
 }
 
 pub fn new() -> MirDiag {
@@ -204,15 +216,23 @@ pub fn new() -> MirDiag {
         ex_node: vec.Vec::<u32>.new(),
         sw_node: vec.Vec::<u32>.new(),
         sw_word: vec.Vec::<u8>.new(),
+        loc_sa: vec.Vec::<u32>.new(),
+        loc_sb: vec.Vec::<u32>.new(),
+        ln_sa: vec.Vec::<u32>.new(),
+        ln_sb: vec.Vec::<u32>.new(),
         in_guard: 0,
         owned_elem: NONE,
         guard_scruts: vec.Vec::<u32>.new(),
         guard_binds: vec.Vec::<u32>.new(),
         gb_marks: vec.Vec::<u32>.new(),
         last_bm_op: NONE,
+        last_bm_pi: NONE,
         last_ge_op: NONE,
+        last_ge_pi: NONE,
         last_ge_stm: NONE,
         last_ge_row: NONE,
+        ens_sa: vec.Vec::<u32>.new(),
+        ens_sb: vec.Vec::<u32>.new(),
     };
 }
 
@@ -232,7 +252,9 @@ impl MirDiag {
         if p == DP_STATIC_BORROW { return self.sb_sa.len(); }
         if p == DP_JOIN { return self.jn_local.len(); }
         if p == DP_EXIT { return self.ex_sa.len(); }
-        return self.sw_node.len();
+        if p == DP_STMT_WORD { return self.sw_node.len(); }
+        if p == DP_LOCAL_SPAN { return self.loc_sa.len(); }
+        return self.ln_sa.len();
     }
 
     pub fn lo(&self, b: usize, p: usize) -> usize { return self.off.as_slice()[b * DIAG_POOLS + p] as usize; }
@@ -267,9 +289,24 @@ impl MirDiag {
         self.guard_binds.clear();
         self.gb_marks.clear();
         self.last_bm_op = NONE;
+        self.last_bm_pi = NONE;
         self.last_ge_op = NONE;
+        self.last_ge_pi = NONE;
         self.last_ge_stm = NONE;
         self.last_ge_row = NONE;
+        self.ens_sa.clear();
+        self.ens_sb.clear();
+    }
+
+    pub fn clear_pending(&mut self, n: usize) {
+        if self.last_bm_pi != NONE && (self.last_bm_pi as usize) >= n {
+            self.last_bm_op = NONE;
+            self.last_bm_pi = NONE;
+        }
+        if self.last_ge_pi != NONE && (self.last_ge_pi as usize) >= n {
+            self.last_ge_op = NONE;
+            self.last_ge_pi = NONE;
+        }
     }
 
     pub fn keep(&mut self, n: usize) {
@@ -332,6 +369,12 @@ impl MirDiag {
         let sw = self.lo(b, DP_STMT_WORD);
         self.sw_node.truncate(sw);
         self.sw_word.truncate(sw);
+        let lcs = self.lo(b, DP_LOCAL_SPAN);
+        self.loc_sa.truncate(lcs);
+        self.loc_sb.truncate(lcs);
+        let lns = self.lo(b, DP_LOAN_SPAN);
+        self.ln_sa.truncate(lns);
+        self.ln_sb.truncate(lns);
         self.reset_scratch();
     }
 
@@ -372,6 +415,40 @@ impl MirDiag {
         self.jn_sa.push(sa);
         self.jn_sb.push(sb);
         self.jn_node.push(node);
+    }
+    pub fn push_local_span(&mut self, sa: u32, sb: u32) {
+        self.loc_sa.push(sa);
+        self.loc_sb.push(sb);
+    }
+    pub fn set_local_span(&mut self, b: usize, l: u32, sa: u32, sb: u32) {
+        let r = self.lo(b, DP_LOCAL_SPAN) + l as usize;
+        if r < self.loc_sa.len() {
+            self.loc_sa.as_mut_slice()[r] = sa;
+            self.loc_sb.as_mut_slice()[r] = sb;
+        }
+    }
+    pub fn local_span_of(&self, b: usize, l: u32) -> (u32, u32) {
+        if b >= self.decl.len() { return (NONE, NONE); }
+        let r = self.lo(b, DP_LOCAL_SPAN) + l as usize;
+        if r >= self.hi(b, DP_LOCAL_SPAN) { return (NONE, NONE); }
+        return (self.loc_sa.as_slice()[r], self.loc_sb.as_slice()[r]);
+    }
+    pub fn push_loan_span(&mut self, sa: u32, sb: u32) {
+        self.ln_sa.push(sa);
+        self.ln_sb.push(sb);
+    }
+    pub fn set_loan_span(&mut self, b: usize, loan: u32, sa: u32, sb: u32) {
+        let r = self.lo(b, DP_LOAN_SPAN) + loan as usize;
+        if r < self.ln_sa.len() {
+            self.ln_sa.as_mut_slice()[r] = sa;
+            self.ln_sb.as_mut_slice()[r] = sb;
+        }
+    }
+    pub fn loan_span_of(&self, b: usize, loan: u32) -> (u32, u32) {
+        if b >= self.decl.len() { return (NONE, NONE); }
+        let r = self.lo(b, DP_LOAN_SPAN) + loan as usize;
+        if r >= self.hi(b, DP_LOAN_SPAN) { return (NONE, NONE); }
+        return (self.ln_sa.as_slice()[r], self.ln_sb.as_slice()[r]);
     }
 }
 

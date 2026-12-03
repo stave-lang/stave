@@ -1,0 +1,616 @@
+// Support helpers for borrow diagnostic reporting: spans, local/place naming, paired drop/write
+// detection, temporary borrow fix formatting, and iterative Dijkstra `later_use` search over `Flow`.
+import ast;
+import bkinds_ext;
+import consteval;
+import decls;
+import diag;
+import diag_tc;
+import generated.node_kinds;
+import intern;
+import layout;
+import lex;
+import mir;
+import mir_check_sub;
+import mir_ext;
+import mir_loans;
+import modules;
+import prims.col;
+import source;
+import stmts;
+import ir.types;
+import std.idx;
+import std.mem;
+import std.vec;
+import text;
+
+pub const NONE: u32 = idx.NONE;
+
+const E_LOOP: u8 = 8;
+
+pub view struct Src {
+    pub m: &mir.Mir,
+    pub md: &mir_ext.MirDiag,
+    pub ek: &bkinds_ext.ExtKinds,
+    pub ds: &decls.Decls,
+    pub nm: &intern.Interned,
+    pub tab: &types.Table,
+    pub mem_k: &[u64],
+    pub mem_d: &[u32],
+    pub tree: &ast.Ast,
+    pub t: &lex.Tokens,
+    pub mate: &[u32],
+    pub lx: &lex.Lexer,
+    pub set: &source.SourceSet,
+}
+
+pub fn top_body(m: &mir.Mir, b_in: usize) -> usize {
+    let mut b = b_in;
+    while m.k.as_slice()[b] != NONE {
+        b = m.parent.as_slice()[b] as usize;
+    }
+    return b;
+}
+
+pub fn span_eq(a: (u32, u32, u32), b: (u32, u32, u32)) -> bool {
+    return a.0 == b.0 && a.1 == b.1 && a.2 == b.2;
+}
+
+// Resolves a `(sa, sb, off, len, node)` span tuple, handling f-string byte offsets (`off != NONE`).
+pub fn span_of(s: &Src, sa: u32, sb: u32, off: u32, len: u32, node: u32) -> (u32, u32, u32) {
+    if sa != NONE {
+        if off != NONE {
+            return (modules.file_of(s.t, sa), off, len);
+        }
+        let end = if sb != NONE && sb >= sa && modules.file_of(s.t, sb) == modules.file_of(s.t, sa) then sb else sa;
+        return diag_tc.tok_range(s.lx, s.set, s.t, sa, end);
+    }
+    if node != NONE {
+        let a = s.tree.tok.as_slice()[node as usize];
+        return diag_tc.tok_range(s.lx, s.set, s.t, a, stmts.end_tok(s.tree, s.t, s.mate, node));
+    }
+    return (0, 0, 0);
+}
+
+pub fn stmt_span(s: &Src, st_abs: usize) -> (u32, u32, u32) {
+    return span_of(s, s.m.stm.sa.as_slice()[st_abs], s.m.stm.sb.as_slice()[st_abs], s.m.stm.off.as_slice()[st_abs], s.m.stm.len.as_slice()[st_abs], s.m.stm.node.as_slice()[st_abs]);
+}
+
+pub fn opnd_span(s: &Src, o_abs: usize) -> (u32, u32, u32) {
+    return span_of(s, s.m.o_sa.as_slice()[o_abs], s.m.o_sb.as_slice()[o_abs], s.m.o_off.as_slice()[o_abs], s.m.o_len.as_slice()[o_abs], s.m.o_node.as_slice()[o_abs]);
+}
+
+pub fn finding_span(s: &Src, f: &mir_check_sub.Findings, r: usize) -> (u32, u32, u32) {
+    return span_of(s, f.sa.as_slice()[r], f.sb.as_slice()[r], f.off.as_slice()[r], f.len.as_slice()[r], f.node.as_slice()[r]);
+}
+
+pub fn local_span(s: &Src, b: usize, loc: u32) -> (u32, u32, u32) {
+    let (sa, sb) = s.md.local_span_of(b, loc);
+    if sa != NONE {
+        return span_of(s, sa, sb, NONE, 0, NONE);
+    }
+    let nd = s.m.l_node.as_slice()[s.m.lo(b, mir.P_LOCAL) + loc as usize];
+    return span_of(s, NONE, NONE, NONE, 0, nd);
+}
+
+pub fn loan_span(s: &Src, b: usize, loan: u32) -> (u32, u32, u32) {
+    let (sa, sb) = s.md.loan_span_of(b, loan);
+    let nd = s.m.n_node.as_slice()[s.m.lo(b, mir.P_LOAN) + loan as usize];
+    return span_of(s, sa, sb, NONE, 0, nd);
+}
+
+pub fn collapsed_span(s: &Src, sp: (u32, u32, u32), out: &mut vec.Vec<u8>) {
+    out.clear();
+    if sp.2 == 0 || (sp.0 as usize) >= s.set.files() { return; }
+    let fbytes = s.set.file(sp.0 as usize);
+    let lo = sp.1 as usize;
+    let hi = lo + sp.2 as usize;
+    if hi <= fbytes.len() { diag.push_collapsed(out, &fbytes[lo..hi]); }
+}
+
+// Local identifier or collapsed source text (capped at 60 UTF-8 bytes as stage0's `local_name`).
+pub fn local_name(s: &Src, b: usize, loc: u32, out: &mut vec.Vec<u8>) {
+    out.clear();
+    let l0 = s.m.lo(b, mir.P_LOCAL);
+    let hi = s.m.hi(b, mir.P_LOCAL);
+    if (loc as usize) >= hi - l0 {
+        out.push(95);
+        return;
+    }
+    let lr = l0 + loc as usize;
+    let role = s.m.l_role.as_slice()[lr];
+    let lnode = s.m.l_node.as_slice()[lr];
+    if role == mir.R_RESULT {
+        out.extend_from_slice(mem.str_bytes("result"));
+        return;
+    }
+    if role == mir.R_PARAM && lnode != NONE {
+        let tb = top_body(s.m, b);
+        let it = s.ds.item.as_slice()[s.m.decl.as_slice()[tb] as usize] as usize;
+        let base = s.tree.item_node.as_slice()[it] as usize;
+        if consteval.child(s.tree, base, lnode as usize, node_kinds.KIND_SELF_PARAM) != NONE {
+            out.extend_from_slice(mem.str_bytes("self"));
+            return;
+        }
+    }
+    if role == mir.R_CAPTURE && lnode != NONE && consteval.kind(s.tree, lnode as usize) == node_kinds.KIND_SELF_PARAM {
+        out.extend_from_slice(mem.str_bytes("self"));
+        return;
+    }
+    collapsed_span(s, local_span(s, b, loc), out);
+    if out.len() == 0 {
+        out.push(95);
+        return;
+    }
+    if out.len() > 60 {
+        let mut cut: usize = 57;
+        while cut > 0 && (out.as_slice()[cut] & 192u8) == 128u8 {
+            cut = cut - 1;
+        }
+        out.truncate(cut);
+        out.extend_from_slice(mem.str_bytes("..."));
+    }
+}
+
+pub fn param_name(s: &Src, b: usize, param: u32, out: &mut vec.Vec<u8>) {
+    let l0 = s.m.lo(b, mir.P_LOCAL);
+    let nl = s.m.hi(b, mir.P_LOCAL) - l0;
+    for l in 0..nl {
+        if s.m.l_param.as_slice()[l0 + l] == param {
+            local_name(s, b, l as% u32, out);
+            return;
+        }
+    }
+    out.clear();
+    out.push(95);
+}
+
+fn member_decl(s: &Src, p: u32, i: u32) -> u32 {
+    let (lo, hi) = layout.run_of(s.mem_k, p);
+    for k in lo..hi {
+        let d = s.mem_d[k];
+        if s.ds.index.as_slice()[d as usize] == i { return d; }
+    }
+    return NONE;
+}
+
+fn push_field(s: &Src, out: &mut vec.Vec<u8>, f: u32, i: u32) {
+    out.push(46);
+    let nm = if f == NONE then NONE else s.ds.name.as_slice()[f as usize];
+    if nm == NONE {
+        text.push_u32(out, i);
+    } else {
+        out.extend_from_slice(s.nm.tab.text(nm as usize));
+    }
+}
+
+pub fn place_text(s: &Src, b: usize, local: u32, plo: u32, pn: u32, out: &mut vec.Vec<u8>) {
+    local_name(s, b, local, out);
+    let l0 = s.m.lo(b, mir.P_LOCAL);
+    let nl = s.m.hi(b, mir.P_LOCAL) - l0;
+    if (local as usize) >= nl { return; }
+    let mut ty = s.m.l_ty.as_slice()[l0 + local as usize];
+    let mut derefs: usize = 0;
+    let j0 = s.m.lo(b, mir.P_PROJ) + plo as usize;
+    for j in j0..j0 + pn as usize {
+        let k = s.m.j_kind.as_slice()[j];
+        let a = s.m.j_a.as_slice()[j];
+        if k <= mir.PJ_DEREF_RAW {
+            derefs = derefs + 1;
+        } else if k == mir.PJ_FIELD {
+            let mut fd = NONE;
+            if ty != NONE && (ty as usize) < s.tab.len() && s.tab.tag_of(ty) == types.TK_ADT {
+                fd = member_decl(s, s.tab.a_of(ty), a);
+            }
+            push_field(s, out, fd, a);
+        } else if k == mir.PJ_ENUM_FIELD {
+            let f = s.m.j_b.as_slice()[j];
+            let mut fd = NONE;
+            if ty != NONE && (ty as usize) < s.tab.len() && s.tab.tag_of(ty) == types.TK_ADT {
+                let v = member_decl(s, s.tab.a_of(ty), a);
+                if v != NONE { fd = member_decl(s, v, f); }
+            }
+            push_field(s, out, fd, f);
+        } else if k == mir.PJ_INDEX {
+            out.extend_from_slice(mem.str_bytes("[_]"));
+        } else if k == mir.PJ_COLUMN {
+            let mut row_ty = NONE;
+            if ty != NONE && (ty as usize) < s.tab.len() && s.tab.tag_of(ty) == types.TK_ADT {
+                let xs = s.tab.x(ty);
+                if xs.len() >= 2 && xs[0] == types.GA_TYPE { row_ty = xs[1]; }
+            }
+            let mut fd = NONE;
+            if row_ty != NONE && (row_ty as usize) < s.tab.len() && s.tab.tag_of(row_ty) == types.TK_ADT {
+                fd = member_decl(s, s.tab.a_of(row_ty), a);
+            }
+            push_field(s, out, fd, a);
+        }
+        ty = s.m.j_ty.as_slice()[j];
+    }
+    if derefs > 0 {
+        let mut stars = vec.Vec::<u8>.with_capacity(derefs + out.len());
+        for _i in 0..derefs {
+            stars.push(42);
+        }
+        stars.extend_from_slice(out.as_slice());
+        out.clear();
+        out.extend_from_slice(stars.as_slice());
+    }
+}
+
+pub fn temp_case(end: u8) -> (&str, &str) {
+    if end == E_LOOP { return ("temporary-loop", "loop"); }
+    if end == stmts.B_BRANCH { return ("temporary-branch", "branch"); }
+    if end == stmts.B_ARM { return ("temporary-arm", "arm"); }
+    if end == stmts.B_CHECK { return ("temporary-clause", "check"); }
+    if end == stmts.B_OLD { return ("temporary-old", "check"); }
+    if end == stmts.B_COND { return ("temporary", "condition"); }
+    if end == stmts.B_GUARD { return ("temporary", "guard"); }
+    return ("temporary", "statement");
+}
+
+pub fn access_verb(acc: u8) -> &str {
+    if acc <= mir_check_sub.ACC_RESERVE { return "borrow"; }
+    if acc <= mir_check_sub.ACC_ACTIVATE { return "borrow mutably"; }
+    if acc == mir_check_sub.ACC_WRITE { return "assign to"; }
+    if acc == mir_check_sub.ACC_MOVE { return "move"; }
+    return "drop";
+}
+
+pub fn stmt_word_str(w: u8) -> &str {
+    if w == mir_ext.SW_MATCH { return "the `match`"; }
+    if w == mir_ext.SW_FOR { return "the `for`"; }
+    if w == mir_ext.SW_LET { return "the `let`"; }
+    return "the statement";
+}
+
+fn ws_skip(b: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < b.len() && (b[i] == 32 || (b[i] >= 9 && b[i] <= 13)) { i = i + 1; }
+    return i;
+}
+
+fn starts_with_word(b: &[u8], w: &str) -> bool {
+    let wb = mem.str_bytes(w);
+    if b.len() < wb.len() { return false; }
+    for i in 0..wb.len() {
+        if b[i] != wb[i] { return false; }
+    }
+    return true;
+}
+
+// Rewrites a temporary loan source snippet around `t` (`&t`, `&mut t`, or `t`) plus any trailing
+// suffix inside `loan` (`[1]`, `.a`, ...), stripping wrapping parens matched across `before`/`after`.
+pub fn temp_borrow(s: &Src, loan: (u32, u32, u32), temp: (u32, u32, u32), mutable: bool, tail_out: &mut vec.Vec<u8>) -> &str {
+    tail_out.clear();
+    if loan.0 != temp.0 || temp.1 < loan.1 || (loan.0 as usize) >= s.set.files() { return "t"; }
+    let lo = loan.1 as usize;
+    let hi = (loan.1 + loan.2) as usize;
+    let fr_off = temp.1 as usize;
+    let to = (temp.1 + temp.2) as usize;
+    let fbytes = s.set.file(loan.0 as usize);
+    if to > hi || hi > fbytes.len() || fr_off < lo { return "t"; }
+    let mut before = &fbytes[lo + ws_skip(&fbytes[lo..fr_off])..fr_off];
+    let after = &fbytes[to..hi];
+    let mut tref = "t";
+    if before.len() > 0 && before[0] == 38 {
+        let rest = &before[1..before.len()];
+        before = &rest[ws_skip(rest)..rest.len()];
+        if starts_with_word(before, "mut") {
+            let r = &before[3..before.len()];
+            if r.len() > 0 && (r[0] == 40 || r[0] == 32 || (r[0] >= 9 && r[0] <= 13)) { before = r; }
+        }
+        tref = if mutable then "&mut t" else "&t";
+    }
+    let mut opened: usize = 0;
+    for i in 0..before.len() {
+        let c = before[i];
+        if c == 32 || (c >= 9 && c <= 13) { continue; }
+        if c == 40 {
+            opened = opened + 1;
+        } else {
+            return "t";
+        }
+    }
+    let mut rest_a = after;
+    for _i in 0..opened {
+        let s_idx = ws_skip(rest_a);
+        if s_idx >= rest_a.len() || rest_a[s_idx] != 41 { return "t"; }
+        rest_a = &rest_a[s_idx + 1..rest_a.len()];
+    }
+    diag.push_collapsed(tail_out, rest_a);
+    return tref;
+}
+
+fn places_eq(m: &mir.Mir, b: usize, l1: u32, p1: u32, n1: u32, l2: u32, p2: u32, n2: u32) -> bool {
+    if l1 != l2 || n1 != n2 { return false; }
+    let j0 = m.lo(b, mir.P_PROJ);
+    for i in 0..n1 as usize {
+        let a = j0 + p1 as usize + i;
+        let c = j0 + p2 as usize + i;
+        if m.j_kind.as_slice()[a] != m.j_kind.as_slice()[c] || m.j_a.as_slice()[a] != m.j_a.as_slice()[c] || m.j_b.as_slice()[a] != m.j_b.as_slice()[c] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Finds an assignment overwrite (`true`) or destructuring move (`false`) paired with a drop at `(blk, stm)`.
+pub fn paired_access(m: &mir.Mir, b: usize, blk: u32, stm: u32, loc: u32, plo: u32, pn: u32) -> (bool, u32, bool) {
+    let k0 = m.lo(b, mir.P_BLOCK);
+    if (blk as usize) >= m.hi(b, mir.P_BLOCK) - k0 { return (false, 0, false); }
+    let nstm = m.b_nstm.as_slice()[k0 + blk as usize] as usize;
+    let s0 = m.lo(b, mir.P_STMT) + m.b_stm.as_slice()[k0 + blk as usize] as usize;
+    let base_i = stm as usize + 1;
+    let mut skip: usize = 0;
+    while base_i + skip < nstm {
+        let si = s0 + base_i + skip;
+        if m.stm.kind.as_slice()[si] == mir.K_DROP && m.stm.local.as_slice()[si] == loc && m.stm.pn.as_slice()[si] > 0 {
+            skip = skip + 1;
+        } else {
+            break;
+        }
+    }
+    let j = base_i + skip;
+    if j >= nstm { return (false, 0, false); }
+    let sj = s0 + j;
+    let sk = m.stm.kind.as_slice()[sj];
+    if skip == 0 && sk == mir.K_ASSIGN && (m.stm.flags.as_slice()[sj] & mir.SF_INIT) == 0 && places_eq(m, b, m.stm.local.as_slice()[sj], m.stm.plo.as_slice()[sj], m.stm.pn.as_slice()[sj], loc, plo, pn) {
+        return (true, j as% u32, true);
+    }
+    if sk == mir.K_READ && m.stm.opd_n.as_slice()[sj] > 0 && pn > 0 {
+        let op = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[sj] as usize;
+        if m.o_mode.as_slice()[op] == mir.O_MOVE && m.o_local.as_slice()[op] == loc {
+            return (true, j as% u32, false);
+        }
+    }
+    return (false, 0, false);
+}
+
+fn in_loop(m: &mir.Mir, lp_abs: usize, blk: u32) -> bool {
+    let hd = m.lp_head.as_slice()[lp_abs];
+    let ex = m.lp_exit.as_slice()[lp_abs];
+    let ed = m.lp_end.as_slice()[lp_abs];
+    return blk >= hd && blk < ed && blk != ex;
+}
+
+fn back_edge(m: &mir.Mir, b: usize, from_blk: u32, to_blk: u32) -> u32 {
+    let lo = m.lo(b, mir.P_LOOP);
+    let hi = m.hi(b, mir.P_LOOP);
+    for r in lo..hi {
+        if to_blk == m.lp_head.as_slice()[r] && in_loop(m, r, from_blk) { return (r - lo) as% u32; }
+    }
+    return NONE;
+}
+
+struct Heap {
+    d: vec.Vec<u32>,
+    ag: vec.Vec<u32>,
+    b: vec.Vec<u32>,
+    f: vec.Vec<u32>,
+}
+
+impl Heap {
+    fn new() -> Heap {
+        return Heap.{ d: vec.Vec::<u32>.new(), ag: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), f: vec.Vec::<u32>.new() };
+    }
+
+    fn less(&self, i: usize, j: usize) -> bool {
+        if self.d.as_slice()[i] != self.d.as_slice()[j] { return self.d.as_slice()[i] < self.d.as_slice()[j]; }
+        if self.ag.as_slice()[i] != self.ag.as_slice()[j] { return self.ag.as_slice()[i] < self.ag.as_slice()[j]; }
+        if self.b.as_slice()[i] != self.b.as_slice()[j] { return self.b.as_slice()[i] < self.b.as_slice()[j]; }
+        return self.f.as_slice()[i] < self.f.as_slice()[j];
+    }
+
+    fn swap(&mut self, i: usize, j: usize) {
+        let (da, aa, ba, fa) = (self.d.as_slice()[i], self.ag.as_slice()[i], self.b.as_slice()[i], self.f.as_slice()[i]);
+        let (dc, ac, bc, fc) = (self.d.as_slice()[j], self.ag.as_slice()[j], self.b.as_slice()[j], self.f.as_slice()[j]);
+        self.d.as_mut_slice()[i] = dc;
+        self.ag.as_mut_slice()[i] = ac;
+        self.b.as_mut_slice()[i] = bc;
+        self.f.as_mut_slice()[i] = fc;
+        self.d.as_mut_slice()[j] = da;
+        self.ag.as_mut_slice()[j] = aa;
+        self.b.as_mut_slice()[j] = ba;
+        self.f.as_mut_slice()[j] = fa;
+    }
+
+    fn push(&mut self, d: u32, ag: u32, b: u32, f: u32) {
+        let mut i = self.d.len();
+        self.d.push(d);
+        self.ag.push(ag);
+        self.b.push(b);
+        self.f.push(f);
+        while i > 0 {
+            let p = (i - 1) / 2;
+            if !self.less(i, p) { break; }
+            self.swap(i, p);
+            i = p;
+        }
+    }
+
+    fn pop(&mut self) -> (u32, u32, u32, u32) {
+        let res = (self.d.as_slice()[0], self.ag.as_slice()[0], self.b.as_slice()[0], self.f.as_slice()[0]);
+        let last = self.d.len() - 1;
+        if last > 0 { self.swap(0, last); }
+        self.d.truncate(last);
+        self.ag.truncate(last);
+        self.b.truncate(last);
+        self.f.truncate(last);
+        let n = last;
+        let mut i: usize = 0;
+        loop {
+            let l = 2 * i + 1;
+            if l >= n { break; }
+            let mut sm = l;
+            let r = l + 1;
+            if r < n && self.less(r, l) { sm = r; }
+            if !self.less(sm, i) { break; }
+            self.swap(i, sm);
+            i = sm;
+        }
+        return res;
+    }
+}
+
+fn consider_use(fl: &mut mir_loans.Flow, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, st: &mir_loans.FlowState, loan: u32, loc: u32, sp: (u32, u32, u32), has_here: &mut bool, here: &mut (u32, u32, u32)) {
+    if loc == NONE || !fl.holds(m, ek, st, loc, loan) { return; }
+    if !*has_here || sp.1 < here.1 {
+        *has_here = true;
+        *here = sp;
+    }
+}
+
+fn stmt_first_use(s: &Src, fl: &mut mir_loans.Flow, st: &mir_loans.FlowState, b: usize, st_abs: usize, loan: u32) -> (bool, (u32, u32, u32)) {
+    let m = s.m;
+    let ek = s.ek;
+    let k = m.stm.kind.as_slice()[st_abs];
+    let mut has_here = false;
+    let mut here = (0u32, 0u32, 0u32);
+    if k == mir.K_ASSIGN {
+        let rv = m.stm.rv.as_slice()[st_abs];
+        if rv == mir.RV_REF || rv == mir.RV_REF_MUT {
+            let ln = m.stm.loan.as_slice()[st_abs];
+            let lloc = m.n_local.as_slice()[m.lo(b, mir.P_LOAN) + ln as usize];
+            consider_use(fl, m, ek, st, loan, lloc, stmt_span(s, st_abs), &mut has_here, &mut here);
+        } else {
+            let o0 = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[st_abs] as usize;
+            for op in o0..o0 + m.stm.opd_n.as_slice()[st_abs] as usize {
+                if m.o_mode.as_slice()[op] != mir.O_CONST {
+                    consider_use(fl, m, ek, st, loan, m.o_local.as_slice()[op], opnd_span(s, op), &mut has_here, &mut here);
+                }
+            }
+        }
+        if mir_check_sub.proj_has_deref(m, m.lo(b, mir.P_PROJ), m.stm.plo.as_slice()[st_abs], m.stm.pn.as_slice()[st_abs]) {
+            consider_use(fl, m, ek, st, loan, m.stm.local.as_slice()[st_abs], stmt_span(s, st_abs), &mut has_here, &mut here);
+        }
+    } else if k == mir.K_ACTIVATE || k == mir.K_DROP {
+        consider_use(fl, m, ek, st, loan, m.stm.local.as_slice()[st_abs], stmt_span(s, st_abs), &mut has_here, &mut here);
+    } else if (k == mir.K_READ || k == mir.K_RETURN) && m.stm.opd_n.as_slice()[st_abs] > 0 {
+        let op = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[st_abs] as usize;
+        if m.o_mode.as_slice()[op] != mir.O_CONST {
+            consider_use(fl, m, ek, st, loan, m.o_local.as_slice()[op], opnd_span(s, op), &mut has_here, &mut here);
+        }
+    }
+    return (has_here, here);
+}
+
+fn is_exit_span(s: &Src, b: usize, sp: (u32, u32, u32)) -> bool {
+    if b >= s.md.bodies() { return false; }
+    for r in s.md.lo(b, mir_ext.DP_EXIT)..s.md.hi(b, mir_ext.DP_EXIT) {
+        let es = span_of(s, s.md.ex_sa.as_slice()[r], s.md.ex_sb.as_slice()[r], NONE, 0, s.md.ex_node.as_slice()[r]);
+        if span_eq(es, sp) { return true; }
+    }
+    return false;
+}
+
+pub fn is_join_span(s: &Src, b: usize, sp: (u32, u32, u32)) -> bool {
+    if b >= s.md.bodies() { return false; }
+    for r in s.md.lo(b, mir_ext.DP_JOIN)..s.md.hi(b, mir_ext.DP_JOIN) {
+        let js = span_of(s, s.md.jn_sa.as_slice()[r], s.md.jn_sb.as_slice()[r], NONE, 0, s.md.jn_node.as_slice()[r]);
+        if span_eq(js, sp) { return true; }
+    }
+    return false;
+}
+
+// Shortest reachable use after `(at_blk, at_stm)` of a local holding `loan`:
+// returns `(found, use_span, in_next_iteration, holder_or_NONE)`.
+pub fn later_use(s: &Src, fl: &mut mir_loans.Flow, b: usize, at_blk: u32, at_stm: u32, loan: u32) -> (bool, (u32, u32, u32), bool, u32) {
+    let m = s.m;
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let nb = m.hi(b, mir.P_BLOCK) - k0;
+    let st0 = m.lo(b, mir.P_STMT);
+    if (at_blk as usize) >= nb { return (false, (0, 0, 0), false, NONE); }
+    let mut at_sp = (0u32, 0u32, 0u32);
+    let mut exit_match = false;
+    if at_stm < m.b_nstm.as_slice()[k0 + at_blk as usize] {
+        at_sp = stmt_span(s, st0 + m.b_stm.as_slice()[k0 + at_blk as usize] as usize + at_stm as usize);
+        exit_match = is_exit_span(s, b, at_sp);
+    }
+    let mut seen = col.filled(nb, false);
+    let mut has_handed = col.filled(nb, false);
+    let mut handed = vec.Vec::<mir_loans.Saved>.with_capacity(nb);
+    for _i in 0..nb { handed.push(mir_loans.Saved.{ o: vec.Vec::<u64>.new(), moved: vec.Vec::<u32>.new() }); }
+    let mut work = Heap.new();
+    work.push(0, NONE, at_blk, at_stm);
+    let mut has_best = false;
+    let mut best_d: u32 = 0;
+    let mut best_sp = (0u32, 0u32, 0u32);
+    let mut best_ag = false;
+    let mut best_h = NONE;
+    let nl = m.hi(b, mir.P_LOCAL) - m.lo(b, mir.P_LOCAL);
+    let mut st = mir_loans.FlowState.new(fl.ntracked, nl);
+    while work.d.len() > 0 {
+        let (d, again, blk, fr_i) = work.pop();
+        if has_best && best_d < d { break; }
+        let bu = blk as usize;
+        if fr_i == 0 {
+            if seen.as_slice()[bu] { continue; }
+            seen.as_mut_slice()[bu] = true;
+        }
+        let mut ready = false;
+        if has_handed.as_slice()[bu] {
+            has_handed.as_mut_slice()[bu] = false;
+            if fr_i == 0 {
+                fl.restore(&handed.as_slice()[bu], &mut st);
+                ready = true;
+            } else {
+                ready = fl.enter(m, s.ek, bu, &mut st);
+            }
+        } else {
+            ready = fl.enter(m, s.ek, bu, &mut st);
+        }
+        if !ready { continue; }
+        let s_start = st0 + m.b_stm.as_slice()[k0 + bu] as usize;
+        let nstm = m.b_nstm.as_slice()[k0 + bu] as usize;
+        let mut found = false;
+        let mut fd_d: u32 = 0;
+        let mut fd_sp = (0u32, 0u32, 0u32);
+        let mut fd_h = NONE;
+        for i in 0..nstm {
+            let si = s_start + i;
+            if i >= (fr_i as usize) {
+                let (hh, sp0) = stmt_first_use(s, fl, &st, b, si, loan);
+                if hh {
+                    let mut h = NONE;
+                    let mut sp = sp0;
+                    if exit_match && m.stm.kind.as_slice()[si] == mir.K_DROP && span_eq(stmt_span(s, si), at_sp) {
+                        h = m.stm.local.as_slice()[si];
+                        sp = local_span(s, b, h);
+                    }
+                    found = true;
+                    fd_d = d + (i as% u32) - fr_i;
+                    fd_sp = sp;
+                    fd_h = h;
+                    break;
+                }
+            }
+            let _ = fl.apply(m, s.ek, si, &mut st);
+        }
+        if found {
+            let ag = again != NONE && in_loop(m, m.lo(b, mir.P_LOOP) + again as usize, blk);
+            let better = if !has_best then true else if fd_d != best_d then fd_d < best_d else if ag != best_ag then !ag else fd_sp.1 < best_sp.1;
+            if better {
+                has_best = true;
+                best_d = fd_d;
+                best_sp = fd_sp;
+                best_ag = ag;
+                best_h = fd_h;
+            }
+            continue;
+        }
+        let len = if nstm > fr_i as usize then (nstm - fr_i as usize) as% u32 else 0u32;
+        let su_lo = m.lo(b, mir.P_SUCC) + m.b_succ.as_slice()[k0 + bu] as usize;
+        let su_n = m.b_nsucc.as_slice()[k0 + bu] as usize;
+        for j in 0..su_n {
+            let succ = m.succ.as_slice()[su_lo + j];
+            let next_ag = if again == NONE then back_edge(m, b, blk, succ) else again;
+            if fl.carried_at(succ as usize) && !seen.as_slice()[succ as usize] {
+                fl.keep(succ as usize, &st, &mut handed.as_mut_slice()[succ as usize]);
+                has_handed.as_mut_slice()[succ as usize] = true;
+            }
+            work.push(d + len + 1, next_ag, succ, 0);
+        }
+    }
+    return (has_best, best_sp, best_ag, best_h);
+}

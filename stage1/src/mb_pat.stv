@@ -147,8 +147,8 @@ impl mb.Builder {
 
     // `dest = &p` (`&mut p`) at row `node` under a loan made at row at (`mb_place.lend_into`):
     // the statement's row in `stm` (NONE: the path is closed).
-    fn borrow_into(&mut self, m: &mut mir.Mir, node: u32, dest: u32, ty: u32, p: Place, mutable: bool, at: u32) -> u32 {
-        let (_, s) = self.lend_into(m, node, at, dest, ty, p.local, p.plo, p.pn, p.ty, mutable, if mutable then mir.NF_MUT else 0u8);
+    fn borrow_into_span(&mut self, m: &mut mir.Mir, node: u32, dest: u32, ty: u32, p: Place, mutable: bool, at: u32, sa: u32, sb: u32) -> u32 {
+        let (_, s) = self.lend_into_span(m, node, at, dest, ty, p.local, p.plo, p.pn, p.ty, mutable, if mutable then mir.NF_MUT else 0u8, sa, sb);
         return s;
     }
 
@@ -272,7 +272,10 @@ impl mb.Builder {
             j = j - 1;
         }
         self.temps.as_mut_slice()[at] = src.local;
-        if !took && self.open() { self.place_stmt(mir.K_DEAD, NONE, src.local, 0, 0, NONE); }
+        if !took && self.open() {
+            self.place_stmt(mir.K_DEAD, NONE, src.local, 0, 0, NONE);
+            if self.cur != NONE { self.stmt_span((self.stm.len() - 1) as% u32, x.tree.tok.as_slice()[n], self.last_tok(x, n)); }
+        }
     }
 
     // Binds pattern row p against place src outside a destructuring: every name takes its part
@@ -402,6 +405,7 @@ impl mb.Builder {
         }
         let l = self.binding_local(x, m, b, flags & D_MATCHED != 0);
         let lt = self.local_ty(m, l);
+        let (sa, sb) = self.bind_tok(x, b);
         if !mb_core.is_ty(lt) {
             self.unknown(mir.Q_TYPE);
             return false;
@@ -412,7 +416,7 @@ impl mb.Builder {
                 self.unknown(mir.Q_SELF_CHECK);
                 return false;
             }
-            let _ = self.borrow_into(m, b as% u32, l, lt, src, mutable, b as% u32);
+            let _ = self.borrow_into_span(m, b as% u32, l, lt, src, mutable, b as% u32, sa, sb);
             return false;
         }
         if lt != src.ty {
@@ -425,7 +429,7 @@ impl mb.Builder {
             // once the pattern is bound
             if !self.is_copy(x, lt) {
                 if self.part_stays(x, m, src, flags) {
-                    let _ = self.check_move_out(x, m, src.local, src.plo, src.pn, src.ty, b as% u32, x.tree.tok.as_slice()[b], self.last_tok(x, b), true);
+                    let _ = self.check_move_out(x, m, src.local, src.plo, src.pn, src.ty, b as% u32, sa, sb, true);
                 } else {
                     took = true;
                 }
@@ -434,7 +438,9 @@ impl mb.Builder {
         } else {
             self.take_whole(x, m, src, b as% u32, flags);
         }
-        let _ = self.assign(m, b as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+        self.pending_span(sa, sb);
+        let st = self.assign(m, b as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+        self.stmt_span(st, sa, sb);
         return took;
     }
 
@@ -451,9 +457,12 @@ impl mb.Builder {
             self.unknown(mir.Q_TYPE);
             return;
         }
+        let (sa, sb) = self.bind_tok(x, b);
         let mut g = self.by_node.as_slice()[first - self.lo];
         if first == b || g == NONE {
             g = self.named_local(m, ty, mir.R_BIND, first as% u32, mir.LF_GUARD);
+            let (gsa, gsb) = self.bind_tok(x, first);
+            self.diag.set_local_span(self.body, g, gsa, gsb);
             self.by_node.as_mut_slice()[first - self.lo] = g;
             self.diag.guard_binds.push(first as% u32);
         }
@@ -467,14 +476,16 @@ impl mb.Builder {
                 self.guard_bind_frozen(x, g, ty, b);
             }
             self.op_of_place(x, m, src.local, src.plo, src.pn, src.ty, b as% u32, false);
-            let _ = self.assign(m, b as% u32, g, 0, 0, ty, true, mir.RV_USE, 1);
+            self.pending_span(sa, sb);
+            let st = self.assign(m, b as% u32, g, 0, 0, ty, true, mir.RV_USE, 1);
+            self.stmt_span(st, sa, sb);
             return;
         }
         if bm == tc_facts.BM_NONE || tab.tag_of(ty) != types.TK_REF || tab.b_of(ty) != src.ty {
             self.unknown(mir.Q_SELF_CHECK);
             return;
         }
-        let _ = self.borrow_into(m, b as% u32, g, ty, src, false, b as% u32);
+        let _ = self.borrow_into_span(m, b as% u32, g, ty, src, false, b as% u32, sa, sb);
     }
 
     // The parts of src that pattern row p, which moves it, does not bind by value are dropped,
@@ -611,6 +622,7 @@ impl mb.Builder {
                 return;
             }
             self.op_of_place(x, m, self.stm.local.as_slice()[hs as usize], 0, 0, self.stm.ty.as_slice()[hs as usize], NONE, false);
+            self.pending_span(x.tree.tok.as_slice()[g], self.last_tok(x, g));
             self.use_stmt(m, mir.K_READ, NONE);
             // the guard's view of the names ends with it: the arm binds them again
             let first = ap - x.tree.size.as_slice()[ap] as usize;
@@ -636,7 +648,7 @@ impl mb.Builder {
         }
         // the arm ends: its scope, on a path that is open
         if self.open() {
-            self.pop_scope(x, m);
+            self.pop_scope_span(x, m, x.tree.tok.as_slice()[arm], self.last_tok(x, arm));
             let w1 = self.f_ph.as_slice()[top];
             self.f_ph.as_mut_slice()[top] = w1 | M_REACHED;
         } else {
@@ -695,8 +707,11 @@ impl mb.Builder {
             self.unknown(mir.Q_TYPE);
             return;
         }
+        let ssa = x.tree.tok.as_slice()[scrut];
+        let ssb = self.last_tok(x, scrut);
         let h = self.temp(x, m, rt, scrut as% u32, NONE);
-        let hs = self.borrow_into(m, NONE, h, rt, sp, false, scrut as% u32);
+        self.diag.set_local_span(self.body, h, ssa, ssb);
+        let hs = self.borrow_into_span(m, NONE, h, rt, sp, false, scrut as% u32, ssa, ssb);
         self.f_c.as_mut_slice()[top] = hs;
         self.push_guard_scrut(sp.local, sp.plo, sp.pn, sp.ty);
         self.bind_alts(x, m, self.base + ak[0] as usize, sp, PM_PEEK, scrut, 0);

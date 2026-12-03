@@ -100,6 +100,8 @@ impl mb.Builder {
         let r = x.st.result.as_slice()[c];
         if r != NONE && self.f_b.as_slice()[top] == 0 {
             let l = self.named_local(m, x.sg.cx.ty.as_slice()[self.d as usize], mir.R_RESULT, r, 0);
+            let rt = x.tree.tok.as_slice()[r as usize];
+            self.diag.set_local_span(self.body, l, rt, rt);
             self.by_node.as_mut_slice()[r as usize - self.lo] = l;
         }
         self.pop_frame();
@@ -142,24 +144,36 @@ impl mb.Builder {
     pub fn end_with_result(&mut self, x: &mb.In, m: &mut mir.Mir, g: usize) -> bool {
         if self.result_local(x) == NONE { return false; }
         self.pending(mir.O_CONST, 0, 0, 0, NONE, g as% u32);
-        self.leave(x, m, mir.DP_END, NONE);
+        let end = self.body_end_tok(x, g);
+        self.leave(x, m, mir.DP_END, NONE, end, end);
         return true;
     }
 
-    // The return of the last waiting operand at exit (point, at) through `result`: false when the
-    // body has none. The `ensures` checks follow in a frame of their own, so the caller makes
-    // nothing after this before that frame ends (a `?` goes on in its chain's frame).
-    pub fn leave_result(&mut self, x: &mb.In, m: &mut mir.Mir, point: u8, at: u32) -> bool {
+    pub fn end_void_body(&mut self, x: &mb.In, m: &mut mir.Mir, g: usize) {
+        let end = self.body_end_tok(x, g);
+        self.exit_path_span(x, m, 0, 0, 0, 0, true, mir.DP_END, NONE, end, end);
+        self.pending(mir.O_CONST, 0, 0, 0, NONE, g as% u32);
+        self.use_stmt(m, mir.K_RETURN, g as% u32);
+        self.terminate(mir.T_RETURN, NONE, NONE);
+    }
+
+    pub fn leave_result(&mut self, x: &mb.In, m: &mut mir.Mir, point: u8, at: u32, usa: u32, usb: u32) -> bool {
         let r = self.result_local(x);
         if r == NONE { return false; }
-        let node = self.p_node.as_slice()[self.p_node.len() - 1];
+        let pi = self.p_node.len() - 1;
+        let node = self.p_node.as_slice()[pi];
+        let osa = self.p_sa.as_slice()[pi];
+        let osb = self.p_sb.as_slice()[pi];
         let ty = self.local_ty(m, r);
-        let _ = self.assign(m, node, r, 0, 0, ty, true, mir.RV_USE, 1);
-        self.exit_path(x, m, 0, 0, 0, 0, true, point, at);
+        let st = self.assign(m, node, r, 0, 0, ty, true, mir.RV_USE, 1);
+        if osa != NONE && osb != NONE { self.stmt_span(st, osa, osb); }
+        self.exit_path_span(x, m, 0, 0, 0, 0, true, point, at, usa, usb);
         self.frame(F_ENS, self.g);
         let top = self.f_op.len() - 1;
         self.f_b.as_mut_slice()[top] = (m.l_ty.len() - m.lo(self.body, mir.P_LOCAL)) as% u32;
         self.f_c.as_mut_slice()[top] = node;
+        self.diag.ens_sa.push(osa);
+        self.diag.ens_sb.push(osb);
         return true;
     }
 
@@ -192,11 +206,19 @@ impl mb.Builder {
             return;
         }
         let node = self.f_c.as_slice()[top];
+        let n_ens = self.diag.ens_sa.len();
+        let osa = if n_ens > 0 then self.diag.ens_sa.as_slice()[n_ens - 1] else NONE;
+        let osb = if n_ens > 0 then self.diag.ens_sb.as_slice()[n_ens - 1] else NONE;
+        if n_ens > 0 {
+            self.diag.ens_sa.truncate(n_ens - 1);
+            self.diag.ens_sb.truncate(n_ens - 1);
+        }
         self.pop_frame();
         if !self.open() { return; }
         let r = self.result_local(x);
         let ty = self.local_ty(m, r);
         self.op_of_place(x, m, r, 0, 0, ty, node, true);
+        if osa != NONE && osb != NONE { self.pending_span(osa, osb); }
         self.use_stmt(m, mir.K_RETURN, node);
         self.terminate(mir.T_RETURN, NONE, NONE);
     }
@@ -394,8 +416,8 @@ impl mb.Builder {
 
     // ---------- statics ----------
 
-    // The value of the path at row n that names static d: a fresh local for its storage.
-    pub fn static_value(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, d: u32) {
+    // The value of the path at row n that names static d at token tok: a fresh local for its storage.
+    pub fn static_value(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, d: u32, tok: u32) {
         if !self.open() {
             self.value(mb.V_CONST, 0, 0, 0, NONE);
             return;
@@ -407,11 +429,14 @@ impl mb.Builder {
         }
         let root = x.ds.flags.as_slice()[d as usize] & decls.F_MUT == 0;
         let l = m.local(ty, mir.R_STATIC, NONE, if root then mir.LF_STATIC_ROOT else 0u16);
+        self.diag.push_local_span(tok, tok);
         let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
         m.l_stmt.as_mut_slice()[row] = if self.os_node.len() == 0 then NONE else self.os_node.as_slice()[self.os_node.len() - 1];
         self.lent.push(false);
         self.pending(mir.O_CONST, 0, 0, 0, NONE, NONE);
-        let _ = self.assign(m, NONE, l, 0, 0, ty, true, mir.RV_USE, 1);
+        self.pending_span(tok, tok);
+        let s = self.assign(m, NONE, l, 0, 0, ty, true, mir.RV_USE, 1);
+        self.stmt_span(s, tok, tok);
         self.value(mb.V_PLACE, l, 0, 0, ty);
     }
 
@@ -436,10 +461,14 @@ impl mb.Builder {
 
     // The `&` of an immutable static's storage at row n: a constant of type rty in a temporary,
     // which goes on the value stack. No loan.
-    pub fn const_ref(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, rty: u32) -> (u32, u32) {
+    pub fn const_ref_span(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, rty: u32, sa: u32, sb: u32) -> (u32, u32) {
+        let (lsa, lsb) = self.span_or_node(x, n, sa, sb);
         let t = self.temp(x, m, rty, n as% u32, NONE);
+        if lsa != NONE { self.diag.set_local_span(self.body, t, lsa, lsb); }
         self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
-        let _ = self.assign(m, n as% u32, t, 0, 0, rty, true, mir.RV_USE, 1);
+        if sa != NONE { self.pending_span(sa, sb); }
+        let s = self.assign(m, n as% u32, t, 0, 0, rty, true, mir.RV_USE, 1);
+        if sa != NONE { self.stmt_span(s, sa, sb); }
         self.value(mb.V_PLACE, t, 0, 0, rty);
         return (NONE, NONE);
     }

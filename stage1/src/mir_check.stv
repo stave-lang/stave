@@ -67,6 +67,11 @@ pub fn pick_loan(m: &mir.Mir, b: usize, t: &lex.Tokens, tree: &ast.Ast, loans: &
     return mir_check_sub.pick_loan(m, b, off.as_slice(), loans);
 }
 
+pub fn pick_loan_diag(m: &mir.Mir, md: &mir_ext.MirDiag, b: usize, t: &lex.Tokens, tree: &ast.Ast, loans: &[u32]) -> u32 {
+    let off = mir_check_sub.loan_offsets_diag(m, md, b, t.start.as_slice(), tree.tok.as_slice(), tree.tok_end.as_slice(), t.start.len() > 0 && tree.tok.len() > 0);
+    return mir_check_sub.pick_loan(m, b, off.as_slice(), loans);
+}
+
 fn is_singleton(pool: &mir_loans.RowPool, row: u32, atom: u32) -> bool {
     if row == 0 || atom == NONE { return false; }
     return pool.next(row, 0) == atom && pool.next(row, atom + 1) == NONE;
@@ -457,7 +462,7 @@ impl Cx {
             if off != NONE { self.findings.set_last_byte_span(off, len); }
             self.f_blk.push(blk);
         }
-        if !mir_check_sub.acc_ends(kind) && (st.moved.as_slice()[loc as usize] || mir_check_sub.contains_u32(self.moved_now.as_slice(), loc)) && !(kind == ACC_WRITE && pn == 0) {
+        if !mir_check_sub.acc_ends(kind) && (st.moved.as_slice()[loc as usize] || mir_check_sub.index_of(self.moved_now.as_slice(), loc) != NONE) && !(kind == ACC_WRITE && pn == 0) {
             let site = mir_check_sub.move_site(m, fl, self.b, self.pend_l.as_slice(), self.pend_s.as_slice(), blk, stm_i, loc, self.op_off.as_slice());
             if site != NONE {
                 if verdict == VER_OK { verdict = VER_E0502; }
@@ -691,7 +696,7 @@ fn check_body_slices(m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds
     let tracing = want_flow && !grown;
     let mut cx = Cx.{
         b: b, nl: nl, nt: nt, nloans: nloans, l0: l0, n0: n0, j0: j0, k0: k0, st0: st0, o0: o0, want_dump: want_dump,
-        loan_off: mir_check_sub.loan_offsets(m, b, t_start, tree_tok, tree_end, has_pos),
+        loan_off: mir_check_sub.loan_offsets_diag(m, md, b, t_start, tree_tok, tree_end, has_pos),
         op_off: mir_check_sub.op_offsets(m, b, t_start, tree_tok, has_pos),
         pend_l: vec.Vec::<u32>.new(), pend_s: vec.Vec::<u32>.new(), moved_now: vec.Vec::<u32>.new(), returned: vec.Vec::<u32>.new(),
         holders: col.filled(nloans, 0u32), grown: grown, leads: leads, roots: vec.Vec::<u32>.new(), root_at: col.filled(per_loan, 0u32),
