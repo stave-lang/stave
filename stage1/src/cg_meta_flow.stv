@@ -1,0 +1,379 @@
+// Fixed-point fn-value slot solver and final CSR graph assembly for `cg_meta`.
+import callgraph;
+import cg_ext;
+import cg_flow;
+import cg_meta_st;
+import cg_scc;
+import decls;
+import inst;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = cg_meta_st.NONE;
+const UNK: u32 = cg_meta_st.UNK;
+const ERR: u32 = cg_meta_st.ERR;
+const TABLE_BIT: u32 = cg_meta_st.TABLE_BIT;
+
+fn param_slot_of(s: &mut cg_meta_st.State, n: u32, idx: u32) -> u32 {
+    if (n as usize) >= s.ag.nodes() || (idx as usize) >= s.node_pbinds.as_slice()[n as usize].len() { return NONE; }
+    let owner = cg_flow.fn_of_node(&s.ag, n);
+    return if owner == NONE then NONE else s.flow.local_slot(owner, s.node_pbinds.as_slice()[n as usize].as_slice()[idx as usize]);
+}
+
+fn param_holds_fn(s: &mut cg_meta_st.State, ix: &inst.In, loc: &[u32], tab: &mut types.Table, n: u32, idx: u32) -> bool {
+    if (n as usize) >= s.ag.nodes() || (idx as usize) >= s.node_pbinds.as_slice()[n as usize].len() { return false; }
+    let owner = cg_flow.fn_of_node(&s.ag, n);
+    if owner == NONE { return false; }
+    let mut args = vec.Vec::<u32>.new();
+    args.extend_from_slice(s.ag.args(owner));
+    s.st.enter(args.as_slice());
+    let bn = s.node_pbinds.as_slice()[n as usize].as_slice()[idx as usize] as usize;
+    let raw = if bn < loc.len() then loc[bn] else NONE;
+    if raw == NONE || raw == UNK || raw == ERR { return false; }
+    let sub = ix.sub_in(tab, &mut s.st, raw);
+    if sub == NONE || sub == UNK || sub == ERR {
+        return ((raw as usize) < tab.len() && tab.tag_of(raw) == types.TK_PARAM) || sub == NONE;
+    }
+    let tag = tab.tag_of(sub);
+    return tag == types.TK_FN || tag == types.TK_PARAM || tag == types.TK_SELF;
+}
+
+fn mark_undelivered(s: &mut cg_meta_st.State, ix: &inst.In, loc: &[u32], tab: &mut types.Table, t: u32, cover: u8, done: &mut umap.Map) -> bool {
+    if cover == cg_meta_st.COVER_ALL || (t as usize) >= s.ag.nodes() { return false; }
+    let np = s.node_pbinds.as_slice()[t as usize].len();
+    let mut added = false;
+    for p in 0..np {
+        if cover == cg_meta_st.COVER_ARGS && p > 0 { break; }
+        let k = search.pair(t, p as% u32);
+        if done.get(k) != NONE || !param_holds_fn(s, ix, loc, tab, t, p as% u32) { continue; }
+        let _ = done.insert(k, 1);
+        let sl = param_slot_of(s, t, p as% u32);
+        if sl != NONE && !s.flow.s_top.as_slice()[sl as usize] {
+            s.flow.s_top.as_mut_slice()[sl as usize] = true;
+            added = true;
+        }
+    }
+    return added;
+}
+
+fn site_targets(s: &cg_meta_st.State, si: usize, sets: &vec.Vec<vec.Vec<u32>>, top: &[bool], members: &vec.Vec<vec.Vec<u32>>, out: &mut vec.Vec<u32>) {
+    out.clear();
+    let vs = &s.sites.as_slice()[si];
+    if vs.vk == cg_meta_st.VK_NODES {
+        out.extend_from_slice(vs.nodes.as_slice());
+    } else if vs.vk == cg_meta_st.VK_SLOT && !top[vs.vid as usize] {
+        out.extend_from_slice(sets.as_slice()[vs.vid as usize].as_slice());
+    } else if vs.table != NONE && (vs.table as usize) < members.len() {
+        out.extend_from_slice(members.as_slice()[vs.table as usize].as_slice());
+    }
+}
+
+pub fn solve_flow(s: &mut cg_meta_st.State, ix: &inst.In, loc: &[u32], tab: &mut types.Table) {
+    let nt = s.tables.len();
+    let mut members = vec.Vec::<vec.Vec<u32>>.with_capacity(nt);
+    for _ in 0..nt { members.push(vec.Vec::<u32>.new()); }
+    for i in 0..s.members.len() {
+        let m = s.members.as_slice()[i];
+        let _ = cg_flow.push_unique_u32(&mut members.as_mut_slice()[m.0 as usize], m.1);
+    }
+    for ti in 0..nt {
+        let p = sort.sort_perm(members.as_slice()[ti].as_slice());
+        let mut sorted = vec.Vec::<u32>.with_capacity(p.len());
+        for j in 0..p.len() { sorted.push(members.as_slice()[ti].as_slice()[p.as_slice()[j] as usize]); }
+        members.as_mut_slice()[ti] = sorted;
+    }
+    let mut cover_map = umap.Map.new();
+    for i in 0..s.covers.len() {
+        let cv = s.covers.as_slice()[i];
+        let k = search.pair(cv.0, cv.1);
+        let was = cover_map.get(k);
+        let mn = if was == NONE || cv.2 < (was as% u8) then cv.2 else was as% u8;
+        let _ = cover_map.insert(k, mn as u32);
+    }
+    let mut done_undel = umap.Map.new();
+    for i in 0..s.e_from.len() {
+        let ek = s.e_kind.as_slice()[i];
+        let to = s.e_to.as_slice()[i];
+        if ek == cg_ext.EK_INDIRECT || ek == cg_ext.EK_MEMBER || (to & TABLE_BIT) != 0 { continue; }
+        let cv = cover_map.get(search.pair(s.e_from.as_slice()[i], to));
+        let _ = mark_undelivered(s, ix, loc, tab, to, if cv == NONE then cg_meta_st.COVER_NONE else cv as% u8, &mut done_undel);
+    }
+    for si in 0..s.sites.len() {
+        let tb = s.sites.as_slice()[si].table;
+        if tb != NONE && (tb as usize) < s.poisoned.len() && s.poisoned.as_slice()[tb as usize] {
+            s.sites.as_mut_slice()[si].vk = cg_meta_st.VK_TOP;
+        }
+    }
+    let mut sets = vec.Vec::<vec.Vec<u32>>.new();
+    let mut top = vec.Vec::<bool>.new();
+    let mut done_c: usize = 0;
+    let mut passed = umap.Map.new();
+    let mut tgts = vec.Vec::<u32>.new();
+    let mut src_vals = vec.Vec::<u32>.new();
+    loop {
+        let ns = s.flow.s_top.len();
+        while sets.len() < ns { sets.push(vec.Vec::<u32>.new()); }
+        while top.len() < ns { top.push(false); }
+        let mut work = vec.Vec::<u32>.new();
+        let mut queued = col.filled(ns, false);
+        while done_c < s.flow.c_slot.len() {
+            let sl = s.flow.c_slot.as_slice()[done_c] as usize;
+            let _ = cg_flow.push_unique_u32(&mut sets.as_mut_slice()[sl], s.flow.c_node.as_slice()[done_c]);
+            if !queued.as_slice()[sl] {
+                queued.as_mut_slice()[sl] = true;
+                work.push(sl as% u32);
+            }
+            done_c = done_c + 1;
+        }
+        for i in 0..ns {
+            if s.flow.s_top.as_slice()[i] && !top.as_slice()[i] {
+                top.as_mut_slice()[i] = true;
+                if !queued.as_slice()[i] {
+                    queued.as_mut_slice()[i] = true;
+                    work.push(i as% u32);
+                }
+            }
+        }
+        let mut clo = col.filled(ns + 1, 0u32);
+        for i in 0..s.flow.p_from.len() {
+            let a = s.flow.p_from.as_slice()[i] as usize;
+            let cv = clo.as_slice()[a + 1] + 1;
+            clo.as_mut_slice()[a + 1] = cv;
+        }
+        for i in 0..ns {
+            let cv = clo.as_slice()[i + 1] + clo.as_slice()[i];
+            clo.as_mut_slice()[i + 1] = cv;
+        }
+        let mut fill = col.filled(ns, 0u32);
+        let mut cto = col.filled(s.flow.p_from.len(), 0u32);
+        for i in 0..s.flow.p_from.len() {
+            let a = s.flow.p_from.as_slice()[i] as usize;
+            let fv = fill.as_slice()[a];
+            cto.as_mut_slice()[(clo.as_slice()[a] + fv) as usize] = s.flow.p_to.as_slice()[i];
+            fill.as_mut_slice()[a] = fv + 1;
+            if !queued.as_slice()[a] {
+                queued.as_mut_slice()[a] = true;
+                work.push(a as% u32);
+            }
+        }
+        while work.len() > 0 {
+            let u = work.as_slice()[work.len() - 1] as usize;
+            work.truncate(work.len() - 1);
+            queued.as_mut_slice()[u] = false;
+            let utop = top.as_slice()[u];
+            src_vals.clear();
+            src_vals.extend_from_slice(sets.as_slice()[u].as_slice());
+            for e in clo.as_slice()[u] as usize..clo.as_slice()[u + 1] as usize {
+                let d_sl = cto.as_slice()[e] as usize;
+                let mut chg = utop && !top.as_slice()[d_sl];
+                if chg { top.as_mut_slice()[d_sl] = true; }
+                for q in 0..src_vals.len() {
+                    if cg_flow.push_unique_u32(&mut sets.as_mut_slice()[d_sl], src_vals.as_slice()[q]) { chg = true; }
+                }
+                if chg && !queued.as_slice()[d_sl] {
+                    queued.as_mut_slice()[d_sl] = true;
+                    work.push(d_sl as% u32);
+                }
+            }
+        }
+        let mut added = false;
+        for si in 0..s.sites.len() {
+            let full = s.sites.as_slice()[si].full;
+            site_targets(s, si, &sets, top.as_slice(), &members, &mut tgts);
+            if !full {
+                for ti in 0..tgts.len() {
+                    if mark_undelivered(s, ix, loc, tab, tgts.as_slice()[ti], cg_meta_st.COVER_NONE, &mut done_undel) { added = true; }
+                }
+                continue;
+            }
+            let na = s.sites.as_slice()[si].args.len();
+            if na == 0 { continue; }
+            for ti in 0..tgts.len() {
+                let tn = tgts.as_slice()[ti];
+                let pk = search.pair(si as% u32, tn);
+                if passed.get(pk) != NONE { continue; }
+                let _ = passed.insert(pk, 1);
+                for ai in 0..na {
+                    let arg_idx = s.sites.as_slice()[si].args.as_slice()[ai].idx;
+                    let avk = s.sites.as_slice()[si].args.as_slice()[ai].vk;
+                    let avid = s.sites.as_slice()[si].args.as_slice()[ai].vid;
+                    let mut an_copy = vec.Vec::<u32>.new();
+                    an_copy.extend_from_slice(s.sites.as_slice()[si].args.as_slice()[ai].nodes.as_slice());
+                    let sl = param_slot_of(s, tn, arg_idx);
+                    if sl != NONE {
+                        s.flow.add_rhs(sl, avk, avid, an_copy.as_slice());
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added { break; }
+    }
+    if s.locks.thread_start != NONE {
+        for u in 0..s.ag.nodes() {
+            if s.ag.kind.as_slice()[u] != callgraph.NK_FN || s.ag.decl.as_slice()[u] != s.locks.thread_start { continue; }
+            let p = param_slot_of(s, u as% u32, 0);
+            if p == NONE { continue; }
+            let d_u = s.ag.decl.as_slice()[u] as usize;
+            let it_u = ix.ds.item.as_slice()[d_u];
+            let nd_u = ix.ds.node.as_slice()[d_u];
+            let ds_tok = if it_u != NONE && nd_u != NONE && ix.tree.ok(it_u as usize) then ix.tree.tok.as_slice()[ix.tree.item_node.as_slice()[it_u as usize] as usize + nd_u as usize] else callgraph.SITE_UNKNOWN;
+            tgts.clear();
+            if (p as usize) < top.len() && top.as_slice()[p as usize] {
+                let uty = tab.unit();
+                let sfty = cg_meta_st.mk_fn_ty(tab, &cg_meta_st.EMPTY_U32, uty);
+                let tb = cg_meta_st.table_for(s, tab, sfty);
+                if tb != NONE && (tb as usize) < members.len() { tgts.extend_from_slice(members.as_slice()[tb as usize].as_slice()); }
+            } else if (p as usize) < sets.len() {
+                tgts.extend_from_slice(sets.as_slice()[p as usize].as_slice());
+            }
+            for ti in 0..tgts.len() { cg_meta_st.push_edge(s, u as% u32, tgts.as_slice()[ti], cg_ext.EK_SPAWN, ds_tok); }
+        }
+    }
+    for si in 0..s.sites.len() {
+        let src = s.sites.as_slice()[si].src;
+        let tok = s.sites.as_slice()[si].tok;
+        let site = s.sites.as_slice()[si].site;
+        let vk = s.sites.as_slice()[si].vk;
+        let vid = s.sites.as_slice()[si].vid;
+        let tb = s.sites.as_slice()[si].table;
+        let untracked = vk == cg_meta_st.VK_TOP || (vk == cg_meta_st.VK_SLOT && top.as_slice()[vid as usize]) || (vk == cg_meta_st.VK_NODES && s.sites.as_slice()[si].nodes.len() == 0);
+        if untracked {
+            if tb != NONE {
+                cg_meta_st.push_edge(s, src, TABLE_BIT | tb, cg_ext.EK_INDIRECT, site);
+                s.calls.push((src, tok, TABLE_BIT | tb));
+            }
+            continue;
+        }
+        site_targets(s, si, &sets, top.as_slice(), &members, &mut tgts);
+        for ti in 0..tgts.len() {
+            let tg = tgts.as_slice()[ti];
+            cg_meta_st.push_edge(s, src, tg, cg_ext.EK_INDIRECT, site);
+            s.calls.push((src, tok, tg));
+        }
+    }
+}
+
+pub fn finish_graph(s: &mut cg_meta_st.State) -> cg_meta_st.RankGraph {
+    let n_fn = s.ag.nodes() as% u32;
+    let nt = s.tables.len();
+    let mut table_site = col.filled(nt, callgraph.SITE_UNKNOWN);
+    for i in 0..s.members.len() {
+        let m = s.members.as_slice()[i];
+        if table_site.as_slice()[m.0 as usize] == callgraph.SITE_UNKNOWN { table_site.as_mut_slice()[m.0 as usize] = m.2; }
+    }
+    for i in 0..s.e_to.len() {
+        let t = s.e_to.as_slice()[i];
+        if (t & TABLE_BIT) != 0 {
+            let tb = (t & ~TABLE_BIT) as usize;
+            if table_site.as_slice()[tb] == callgraph.SITE_UNKNOWN { table_site.as_mut_slice()[tb] = s.e_site.as_slice()[i]; }
+        }
+    }
+    for ti in 0..nt {
+        let t_site = table_site.as_slice()[ti];
+        let t_ty = s.tables.as_slice()[ti];
+        let _ = cg_meta_st.push_node(s, ti as% u32, t_site, callgraph.NK_TABLE, NONE, t_ty, NONE, false, &cg_meta_st.EMPTY_U32, NONE, &cg_meta_st.EMPTY_U32);
+    }
+    let n = s.ag.nodes();
+    for i in 0..s.e_to.len() {
+        let t = s.e_to.as_slice()[i];
+        if (t & TABLE_BIT) != 0 { s.e_to.as_mut_slice()[i] = n_fn + (t & ~TABLE_BIT); }
+    }
+    for i in 0..s.calls.len() {
+        let c = s.calls.as_slice()[i];
+        if (c.2 & TABLE_BIT) != 0 { s.calls.as_mut_slice()[i] = (c.0, c.1, n_fn + (c.2 & ~TABLE_BIT)); }
+    }
+    for i in 0..s.members.len() {
+        let m = s.members.as_slice()[i];
+        cg_meta_st.push_edge(s, n_fn + m.0, m.1, cg_ext.EK_MEMBER, m.2);
+    }
+    let nc = s.calls.len();
+    let mut ck1 = vec.Vec::<u64>.with_capacity(nc);
+    for i in 0..nc { ck1.push(search.pair(s.calls.as_slice()[i].1, s.calls.as_slice()[i].2)); }
+    let cp1 = sort.sort_perm(ck1.as_slice());
+    let mut mid_c = vec.Vec::<(u32, u32, u32)>.with_capacity(nc);
+    let mut ck2 = vec.Vec::<u64>.with_capacity(nc);
+    for i in 0..nc {
+        let c = s.calls.as_slice()[cp1.as_slice()[i] as usize];
+        mid_c.push(c);
+        ck2.push(c.0 as u64);
+    }
+    let cp2 = sort.sort_perm(ck2.as_slice());
+    let mut clean_calls = vec.Vec::<(u32, u32, u32)>.with_capacity(nc);
+    for i in 0..nc {
+        let c = mid_c.as_slice()[cp2.as_slice()[i] as usize];
+        if clean_calls.len() > 0 {
+            let p = clean_calls.as_slice()[clean_calls.len() - 1];
+            if p.0 == c.0 && p.1 == c.1 && p.2 == c.2 { continue; }
+        }
+        clean_calls.push(c);
+    }
+    let ne = s.e_from.len();
+    let mut bkt_lo = col.filled(n + 1, 0u32);
+    for i in 0..ne {
+        let f = s.e_from.as_slice()[i] as usize;
+        let bv = bkt_lo.as_slice()[f + 1] + 1;
+        bkt_lo.as_mut_slice()[f + 1] = bv;
+    }
+    for i in 0..n {
+        let bv = bkt_lo.as_slice()[i + 1] + bkt_lo.as_slice()[i];
+        bkt_lo.as_mut_slice()[i + 1] = bv;
+    }
+    let mut fill = vec.Vec::<u32>.with_capacity(n + 1);
+    fill.extend_from_slice(bkt_lo.as_slice());
+    let mut slots = col.filled(ne, 0u32);
+    for i in 0..ne {
+        let f = s.e_from.as_slice()[i] as usize;
+        let fv = fill.as_slice()[f];
+        slots.as_mut_slice()[fv as usize] = i as% u32;
+        fill.as_mut_slice()[f] = fv + 1;
+    }
+    let mut lo = col.filled(n + 1, 0u32);
+    let mut to = vec.Vec::<u32>.new();
+    let mut site = vec.Vec::<u32>.new();
+    let mut ek = vec.Vec::<u8>.new();
+    let mut v_keys = vec.Vec::<u64>.new();
+    for v in 0..n {
+        lo.as_mut_slice()[v] = to.len() as% u32;
+        let a = bkt_lo.as_slice()[v] as usize;
+        let b = bkt_lo.as_slice()[v + 1] as usize;
+        v_keys.clear();
+        for pos in a..b { v_keys.push(search.pair(s.e_to.as_slice()[slots.as_slice()[pos] as usize], (pos - a) as% u32)); }
+        let vp = sort.sort_perm(v_keys.as_slice());
+        let mut last = NONE;
+        for q in 0..vp.len() {
+            let ei = slots.as_slice()[a + vp.as_slice()[q] as usize] as usize;
+            let tg = s.e_to.as_slice()[ei];
+            if tg == last { continue; }
+            last = tg;
+            to.push(tg);
+            site.push(s.e_site.as_slice()[ei]);
+            ek.push(s.e_kind.as_slice()[ei]);
+        }
+    }
+    lo.as_mut_slice()[n] = to.len() as% u32;
+    s.ag.lo = lo;
+    s.ag.to = to;
+    s.ag.site = site;
+    let mut taken = ragged.Ragged::<bool>.new();
+    for i in 0..n { taken.push_row(s.taken_rows.as_slice()[i].as_slice()); }
+    let sd = cg_scc.condense(&s.ag);
+    let (in_lo, in_from) = callgraph.transpose(n, s.ag.lo.as_slice(), s.ag.to.as_slice());
+    let mut in_edge = col.filled(in_from.len(), 0u32);
+    for k in 0..n {
+        for q in in_lo.as_slice()[k] as usize..in_lo.as_slice()[k + 1] as usize {
+            in_edge.as_mut_slice()[q] = cg_flow.edge_slot(&s.ag, in_from.as_slice()[q], k as% u32).1 as% u32;
+        }
+    }
+    return cg_meta_st.RankGraph.{
+        ag: mem.replace(&mut s.ag, cg_meta_st.empty_graph(0)), e_kind: ek, calls: clean_calls, taken: taken,
+        sd: sd, locks: s.locks, glue_of: mem.replace(&mut s.glue_of, umap.Map.new()),
+        in_lo: in_lo, in_from: in_from, in_edge: in_edge, cl_index: mem.replace(&mut s.cl_idx, vec.Vec::<u32>.new()),
+    };
+}

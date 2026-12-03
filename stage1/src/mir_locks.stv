@@ -1,0 +1,726 @@
+// Per-body lock-rank dataflow scanner (`crates/stave-borrow/src/locks.rs` equivalent): tracks
+// local initialization and held lock-holding parts across calls, `scope` joins, and drops,
+// returning `BodyLocks` and `BodyDrops` tables in `LockProg`.
+import ast;
+import bkinds;
+import bkinds_ext;
+import decls;
+import diag_tc;
+import intern;
+import items;
+import lex;
+import mir;
+import mir_ext;
+import mir_locks_st;
+import mir_set;
+import sigs;
+import source;
+import tc_traits;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.ragged;
+import prims.sort;
+import std.vec;
+
+pub const NONE: u32 = mir_locks_st.NONE;
+
+pub const LP_GUARD_VAL: u8 = mir_locks_st.LP_GUARD_VAL;
+pub const LP_GUARD_PARAM: u8 = mir_locks_st.LP_GUARD_PARAM;
+pub const LP_PARAM: u8 = mir_locks_st.LP_PARAM;
+
+pub const AT_CALL: u8 = 0;
+pub const AT_JOIN: u8 = 1;
+pub const AT_DROP: u8 = 2;
+
+// Whole-program lock-scanner result (`BodyLocks` and `BodyDrops` across all checked bodies).
+pub struct LockProg {
+    // Parts per Held entry: `hp_lo[h] .. hp_lo[h + 1]`
+    pub part_kind: vec.Vec<u8>,
+    pub part_data: vec.Vec<u64>,
+    pub part_ty: vec.Vec<u32>,
+    pub part_text_lo: vec.Vec<u32>,
+    pub part_text_bytes: vec.Vec<u8>,
+    // Held entries (`Held`): parts range + binding span
+    pub h_file: vec.Vec<u32>,
+    pub h_start: vec.Vec<u32>,
+    pub h_size: vec.Vec<u32>,
+    pub hp_lo: vec.Vec<u32>,
+    // HeldAt sites (`sites`): `bl_site_lo[i] .. bl_site_lo[i + 1]`
+    pub s_kind: vec.Vec<u8>,
+    pub s_val: vec.Vec<u32>,
+    pub s_jfile: vec.Vec<u32>,
+    pub s_jstart: vec.Vec<u32>,
+    pub s_jsize: vec.Vec<u32>,
+    pub s_file: vec.Vec<u32>,
+    pub s_start: vec.Vec<u32>,
+    pub s_size: vec.Vec<u32>,
+    pub sh_lo: vec.Vec<u32>,
+    pub sh_hi: vec.Vec<u32>,
+    pub s_has_own: vec.Vec<bool>,
+    pub s_own_file: vec.Vec<u32>,
+    pub s_own_start: vec.Vec<u32>,
+    pub s_own_size: vec.Vec<u32>,
+    // BodyLocks per holding decl
+    pub locks_of_decl: umap.Map,
+    pub bl_decl: vec.Vec<u32>,
+    pub bl_site_lo: vec.Vec<u32>,
+    pub bl_site_hi: vec.Vec<u32>,
+    pub bl_any_lo: vec.Vec<u32>,
+    pub bl_any_hi: vec.Vec<u32>,
+    pub bl_calls: ragged.Ragged<u32>,
+    // BodyDrops per OK fn decl (all bodies S_OK)
+    pub drops_of_decl: umap.Map,
+    pub bd_decl: vec.Vec<u32>,
+    pub bd_ok: vec.Vec<bool>,
+    pub bd_types: ragged.Ragged<u32>,
+    pub cl_lo: vec.Vec<u32>,
+    pub cl_file: vec.Vec<u32>,
+    pub cl_start: vec.Vec<u32>,
+    pub cl_types: ragged.Ragged<u32>,
+}
+
+pub fn empty_prog() -> LockProg {
+    let mut pt = vec.Vec::<u32>.new();
+    pt.push(0);
+    let mut hp = vec.Vec::<u32>.new();
+    hp.push(0);
+    let mut cl = vec.Vec::<u32>.new();
+    cl.push(0);
+    return LockProg.{
+        part_kind: vec.Vec::<u8>.new(), part_data: vec.Vec::<u64>.new(), part_ty: vec.Vec::<u32>.new(),
+        part_text_lo: pt, part_text_bytes: vec.Vec::<u8>.new(),
+        h_file: vec.Vec::<u32>.new(), h_start: vec.Vec::<u32>.new(), h_size: vec.Vec::<u32>.new(), hp_lo: hp,
+        s_kind: vec.Vec::<u8>.new(), s_val: vec.Vec::<u32>.new(),
+        s_jfile: vec.Vec::<u32>.new(), s_jstart: vec.Vec::<u32>.new(), s_jsize: vec.Vec::<u32>.new(),
+        s_file: vec.Vec::<u32>.new(), s_start: vec.Vec::<u32>.new(), s_size: vec.Vec::<u32>.new(),
+        sh_lo: vec.Vec::<u32>.new(), sh_hi: vec.Vec::<u32>.new(),
+        s_has_own: vec.Vec::<bool>.new(), s_own_file: vec.Vec::<u32>.new(), s_own_start: vec.Vec::<u32>.new(), s_own_size: vec.Vec::<u32>.new(),
+        locks_of_decl: umap.Map.new(), bl_decl: vec.Vec::<u32>.new(),
+        bl_site_lo: vec.Vec::<u32>.new(), bl_site_hi: vec.Vec::<u32>.new(),
+        bl_any_lo: vec.Vec::<u32>.new(), bl_any_hi: vec.Vec::<u32>.new(),
+        bl_calls: ragged.Ragged::<u32>.new(), drops_of_decl: umap.Map.new(), bd_decl: vec.Vec::<u32>.new(),
+        bd_ok: vec.Vec::<bool>.new(), bd_types: ragged.Ragged::<u32>.new(), cl_lo: cl,
+        cl_file: vec.Vec::<u32>.new(), cl_start: vec.Vec::<u32>.new(), cl_types: ragged.Ragged::<u32>.new(),
+    };
+}
+
+fn push_part(lp: &mut LockProg, kind: u8, data: u64, ty: u32, txt: &[u8]) {
+    lp.part_kind.push(kind);
+    lp.part_data.push(data);
+    lp.part_ty.push(ty);
+    lp.part_text_bytes.extend_from_slice(txt);
+    lp.part_text_lo.push(lp.part_text_bytes.len() as% u32);
+}
+
+fn push_held(lp: &mut LockProg, sp: (u32, u32, u32)) {
+    lp.h_file.push(sp.0);
+    lp.h_start.push(sp.1);
+    lp.h_size.push(sp.2);
+    lp.hp_lo.push(lp.part_kind.len() as% u32);
+}
+
+struct BodyCx {
+    idx: vec.Vec<u32>,
+    p_lo: vec.Vec<u32>,
+    p_hi: vec.Vec<u32>,
+    local_of: vec.Vec<u32>,
+    base: vec.Vec<usize>,
+    ncand: usize,
+    n: usize,
+    nparts: usize,
+    memo_t: vec.Vec<u32>,
+    memo_lo: vec.Vec<u32>,
+    memo_hi: vec.Vec<u32>,
+    pb: mir_locks_st.PartBuf,
+}
+
+impl BodyCx {
+    fn own_range(&mut self, se: &mir_locks_st.ScanEnv, env: u32, sc: &[u32], t: u32) -> (u32, u32) {
+        if t == NONE || t == types.ERR || (t as usize) >= se.sg.cx.tab.len() { return (0, 0); }
+        for i in 0..self.memo_t.len() {
+            if self.memo_t.as_slice()[i] == t { return (self.memo_lo.as_slice()[i], self.memo_hi.as_slice()[i]); }
+        }
+        let (lo, hi) = mir_locks_st.lock_parts_ro(se.ek, se.tq, se.sg, se.ds, se.nm, se.guard, env, sc, t, &mut self.pb);
+        self.memo_t.push(t);
+        self.memo_lo.push(lo as% u32);
+        self.memo_hi.push(hi as% u32);
+        return (lo as% u32, hi as% u32);
+    }
+
+    fn cand(&self, l: u32) -> usize {
+        if (l as usize) >= self.idx.len() { return NONE as usize; }
+        let i = self.idx.as_slice()[l as usize];
+        return if i != NONE && (i as usize) < self.ncand then i as usize else NONE as usize;
+    }
+
+    fn clear_held(&self, rows: &mut mir_set.Rows, st: u32, i: usize) {
+        let len = (self.p_hi.as_slice()[i] - self.p_lo.as_slice()[i]) as usize;
+        let b = self.n + self.base.as_slice()[i];
+        for k in 0..len { let _ = rows.remove(st, (b + k) as% u32); }
+    }
+
+    fn end_local(&self, rows: &mut mir_set.Rows, st: u32, l: u32) {
+        if (l as usize) >= self.idx.len() { return; }
+        let i = self.idx.as_slice()[l as usize];
+        if i == NONE { return; }
+        let _ = rows.remove(st, i);
+        if (i as usize) < self.ncand { self.clear_held(rows, st, i as usize); }
+    }
+
+    fn set_mask(&self, rows: &mut mir_set.Rows, st: u32, offset: usize, i: usize, mask: &[bool]) {
+        let b = offset + self.base.as_slice()[i];
+        for d in 0..mask.len() {
+            if mask[d] { let _ = rows.insert(st, (b + d) as% u32); }
+        }
+    }
+
+    fn mark_mask(&mut self, se: &mir_locks_st.ScanEnv, env: u32, sc: &[u32], dest: usize, has_ty: bool, ty: u32, out: &mut [bool]) {
+        if !has_ty || ty == NONE || ty == types.ERR || (ty as usize) >= se.sg.cx.tab.len() {
+            for i in 0..out.len() { out[i] = true; }
+            return;
+        }
+        let (mlo, mhi) = self.own_range(se, env, sc, ty);
+        let dlo = self.p_lo.as_slice()[dest] as usize;
+        let dhi = self.p_hi.as_slice()[dest] as usize;
+        for d in 0..dhi - dlo {
+            for q in mlo as usize..mhi as usize {
+                if self.pb.same(dlo + d, q) {
+                    out[d] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn mark_ty(&mut self, se: &mir_locks_st.ScanEnv, env: u32, sc: &[u32], rows: &mut mir_set.Rows, st: u32, offset: usize, i: usize, has_ty: bool, ty: u32) {
+        let n = (self.p_hi.as_slice()[i] - self.p_lo.as_slice()[i]) as usize;
+        let mut mask = col.filled(n, false);
+        self.mark_mask(se, env, sc, i, has_ty, ty, mask.as_mut_slice());
+        self.set_mask(rows, st, offset, i, mask.as_slice());
+    }
+
+    fn op_has_deref(&self, se: &mir_locks_st.ScanEnv, b: usize, op: usize) -> bool {
+        let j0 = se.m.lo(b, mir.P_PROJ) + se.m.o_plo.as_slice()[op] as usize;
+        let jn = se.m.o_pn.as_slice()[op] as usize;
+        for k in j0..j0 + jn {
+            if se.m.j_kind.as_slice()[k] <= mir.PJ_DEREF_RAW { return true; }
+        }
+        return false;
+    }
+
+    fn stm_has_deref(&self, se: &mir_locks_st.ScanEnv, b: usize, s: usize) -> bool {
+        let j0 = se.m.lo(b, mir.P_PROJ) + se.m.stm.plo.as_slice()[s] as usize;
+        let jn = se.m.stm.pn.as_slice()[s] as usize;
+        for k in j0..j0 + jn {
+            if se.m.j_kind.as_slice()[k] <= mir.PJ_DEREF_RAW { return true; }
+        }
+        return false;
+    }
+
+    fn mark_from_op(&mut self, se: &mir_locks_st.ScanEnv, b: usize, env: u32, sc: &[u32], rows: &mir_set.Rows, st: u32, op: usize, dest: usize, out: &mut [bool]) {
+        if se.m.o_mode.as_slice()[op] == mir.O_CONST { return; }
+        let ol = se.m.o_local.as_slice()[op];
+        if !self.op_has_deref(se, b, op) {
+            let j = self.cand(ol);
+            if j != NONE as usize {
+                let has_proj = se.m.o_pn.as_slice()[op] > 0;
+                let mut slo: u32 = 0;
+                let mut shi: u32 = 0;
+                let mut has_sub = false;
+                if has_proj {
+                    let oty = se.m.o_ty.as_slice()[op];
+                    if oty != NONE && oty != types.ERR && (oty as usize) < se.sg.cx.tab.len() {
+                        let (alo, ahi) = self.own_range(se, env, sc, oty);
+                        slo = alo;
+                        shi = ahi;
+                        has_sub = true;
+                    }
+                }
+                let jlo = self.p_lo.as_slice()[j] as usize;
+                let jhi = self.p_hi.as_slice()[j] as usize;
+                let dlo = self.p_lo.as_slice()[dest] as usize;
+                let dhi = self.p_hi.as_slice()[dest] as usize;
+                for k in 0..jhi - jlo {
+                    if !rows.has(st, (self.n + self.base.as_slice()[j] + k) as% u32) { continue; }
+                    let mut keep = !has_proj || !has_sub;
+                    if !keep {
+                        for q in slo as usize..shi as usize {
+                            if self.pb.same(jlo + k, q) {
+                                keep = true;
+                                break;
+                            }
+                        }
+                    }
+                    if keep {
+                        for d in 0..dhi - dlo {
+                            if self.pb.same(dlo + d, jlo + k) { out[d] = true; }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.mark_mask(se, env, sc, dest, true, se.m.o_ty.as_slice()[op], out);
+    }
+
+    fn holding(&self, rows: &mir_set.Rows, st: u32) -> bool {
+        return self.nparts > 0 && rows.next(st, self.n as% u32) != NONE;
+    }
+
+    fn live(&self, rows: &mir_set.Rows, st: u32, l: u32) -> bool {
+        if (l as usize) >= self.idx.len() { return true; }
+        let i = self.idx.as_slice()[l as usize];
+        return i == NONE || rows.has(st, i);
+    }
+
+    fn step(&mut self, se: &mir_locks_st.ScanEnv, b: usize, env: u32, sc: &[u32], rows: &mut mir_set.Rows, st: u32, s: usize) {
+        let m = se.m;
+        let k = m.stm.kind.as_slice()[s];
+        let o0 = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[s] as usize;
+        let on = m.stm.opd_n.as_slice()[s] as usize;
+        if k == mir.K_RETURN && on > 0 {
+            let op = o0;
+            if m.o_mode.as_slice()[op] != mir.O_CONST && !self.op_has_deref(se, b, op) {
+                let ci = self.cand(m.o_local.as_slice()[op]);
+                if ci != NONE as usize {
+                    let plen = (self.p_hi.as_slice()[ci] - self.p_lo.as_slice()[ci]) as usize;
+                    let mut mask = col.filled(plen, false);
+                    self.mark_from_op(se, b, env, sc, rows, st, op, ci, mask.as_mut_slice());
+                    self.set_mask(rows, st, self.n + self.nparts, ci, mask.as_slice());
+                }
+            }
+        }
+        let mut assign_dest = NONE;
+        let mut assign_pn: u32 = 0;
+        let mut assign_deref = false;
+        let mut assign_mask = vec.Vec::<bool>.new();
+        let mut has_mask = false;
+        if k == mir.K_ASSIGN {
+            assign_dest = m.stm.local.as_slice()[s];
+            assign_pn = m.stm.pn.as_slice()[s];
+            assign_deref = self.stm_has_deref(se, b, s);
+            let ci = self.cand(assign_dest);
+            if ci != NONE as usize {
+                has_mask = true;
+                let plen = (self.p_hi.as_slice()[ci] - self.p_lo.as_slice()[ci]) as usize;
+                assign_mask = col.filled(plen, false);
+                let rv = m.stm.rv.as_slice()[s];
+                if rv == mir.RV_USE && on > 0 {
+                    self.mark_from_op(se, b, env, sc, rows, st, o0, ci, assign_mask.as_mut_slice());
+                } else if rv == mir.RV_AGG || rv == mir.RV_PURE {
+                    for o in o0..o0 + on { self.mark_from_op(se, b, env, sc, rows, st, o, ci, assign_mask.as_mut_slice()); }
+                } else if rv == mir.RV_CALL || rv == mir.RV_REF || rv == mir.RV_REF_MUT {
+                    self.mark_mask(se, env, sc, ci, assign_pn > 0, m.stm.ty.as_slice()[s], assign_mask.as_mut_slice());
+                }
+            }
+        }
+        // Ended locals: whole Move operands (except RV_REF/RV_REF_MUT), whole K_DROP, K_DEAD.
+        let rv_a = if k == mir.K_ASSIGN then m.stm.rv.as_slice()[s] else mir.RV_NONE;
+        if k == mir.K_READ || k == mir.K_RETURN || (k == mir.K_ASSIGN && rv_a != mir.RV_REF && rv_a != mir.RV_REF_MUT) {
+            for o in o0..o0 + on {
+                if m.o_mode.as_slice()[o] == mir.O_MOVE && m.o_pn.as_slice()[o] == 0 {
+                    self.end_local(rows, st, m.o_local.as_slice()[o]);
+                }
+            }
+        } else if k == mir.K_DROP && m.stm.pn.as_slice()[s] == 0 {
+            self.end_local(rows, st, m.stm.local.as_slice()[s]);
+        } else if k == mir.K_DEAD {
+            self.end_local(rows, st, m.stm.local.as_slice()[s]);
+        }
+        if k == mir.K_ASSIGN {
+            if (assign_dest as usize) < self.idx.len() && self.idx.as_slice()[assign_dest as usize] != NONE {
+                let _ = rows.insert(st, self.idx.as_slice()[assign_dest as usize]);
+                if has_mask {
+                    let ci = self.idx.as_slice()[assign_dest as usize] as usize;
+                    if assign_pn == 0 && !assign_deref { self.clear_held(rows, st, ci); }
+                    self.set_mask(rows, st, self.n, ci, assign_mask.as_slice());
+                }
+            }
+            if rv_a == mir.RV_REF_MUT && on > 0 {
+                let pj = self.cand(m.o_local.as_slice()[o0]);
+                if pj != NONE as usize {
+                    self.mark_ty(se, env, sc, rows, st, self.n, pj, m.o_pn.as_slice()[o0] > 0, m.o_ty.as_slice()[o0]);
+                }
+            }
+        }
+    }
+}
+
+fn push_held_from_bits(lp: &mut LockProg, se: &mir_locks_st.ScanEnv, cx: &BodyCx, base: usize, b: usize, rows: &mir_set.Rows, st: u32) -> (u32, u32) {
+    let hlo = lp.h_file.len() as% u32;
+    for i in 0..cx.ncand {
+        let plo = cx.p_lo.as_slice()[i] as usize;
+        let phi = cx.p_hi.as_slice()[i] as usize;
+        let pbase = lp.part_kind.len();
+        for k in 0..phi - plo {
+            if rows.has(st, (cx.n + cx.base.as_slice()[i] + k) as% u32) || rows.has(st, (cx.n + cx.nparts + cx.base.as_slice()[i] + k) as% u32) {
+                push_part(lp, cx.pb.kind.as_slice()[plo + k], cx.pb.data.as_slice()[plo + k], cx.pb.ty.as_slice()[plo + k], cx.pb.text(plo + k));
+            }
+        }
+        if lp.part_kind.len() > pbase {
+            push_held(lp, mir_locks_st.local_span(se, base, b, cx.local_of.as_slice()[i]));
+        }
+    }
+    return (hlo, lp.h_file.len() as% u32);
+}
+
+fn push_site(lp: &mut LockProg, kind: u8, val: u32, jsp: (u32, u32, u32), sp: (u32, u32, u32), hlo: u32, hhi: u32, has_own: bool, osp: (u32, u32, u32)) {
+    lp.s_kind.push(kind);
+    lp.s_val.push(val);
+    lp.s_jfile.push(jsp.0);
+    lp.s_jstart.push(jsp.1);
+    lp.s_jsize.push(jsp.2);
+    lp.s_file.push(sp.0);
+    lp.s_start.push(sp.1);
+    lp.s_size.push(sp.2);
+    lp.sh_lo.push(hlo);
+    lp.sh_hi.push(hhi);
+    lp.s_has_own.push(has_own);
+    lp.s_own_file.push(osp.0);
+    lp.s_own_start.push(osp.1);
+    lp.s_own_size.push(osp.2);
+}
+
+fn later_parts(m: &mir.Mir, b: usize, end_s: usize, si_s: usize, local: u32, out: &mut vec.Vec<u32>) -> bool {
+    out.clear();
+    for sj in si_s + 1..end_s {
+        let k = m.stm.kind.as_slice()[sj];
+        if k == mir.K_DROP && m.stm.local.as_slice()[sj] == local && m.stm.pn.as_slice()[sj] > 0 {
+            out.push(m.stm.ty.as_slice()[sj]);
+        } else if k == mir.K_READ && m.stm.opd_n.as_slice()[sj] > 0 {
+            let op = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[sj] as usize;
+            return m.o_local.as_slice()[op] == local && m.o_pn.as_slice()[op] == 0;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn bk_needs_drop(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
+    if t == NONE || t == types.ERR { return false; }
+    let r = bkinds_ext.bk_row_or_free(bk, e, t);
+    if r == NONE { return false; }
+    let bits = bk.bits.as_slice()[r as usize];
+    return (bits & bkinds.B_KNOWN) != 0 && (bits & bkinds.B_DROP) != 0;
+}
+
+fn bk_ref_like(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
+    if t == NONE || t == types.ERR { return false; }
+    let r = bkinds_ext.bk_row_or_free(bk, e, t);
+    if r == NONE { return true; }
+    let bits = bk.bits.as_slice()[r as usize];
+    return (bits & bkinds.B_KNOWN) == 0 || (bits & bkinds.B_REF) != 0;
+}
+
+// Scans single MIR body `b` (`m.state[b] == mir.S_OK`), appending calls, sites, holding flag, and
+// deduplicated dropped types into per-top-decl accumulators.
+fn scan_body(se: &mir_locks_st.ScanEnv, lp: &mut LockProg, base: usize, b: usize, env: u32, sc: &[u32], bnode: u32, holds_out: &mut bool, calls_out: &mut vec.Vec<u32>, dropped_out: &mut vec.Vec<u32>, any_held_out: &mut vec.Vec<u32>) {
+    let m = se.m;
+    let s0 = m.lo(b, mir.P_STMT);
+    let s1 = m.hi(b, mir.P_STMT);
+    let mut drops_any = false;
+    for s in s0..s1 {
+        let sk = m.stm.kind.as_slice()[s];
+        if sk == mir.K_ASSIGN && m.stm.rv.as_slice()[s] == mir.RV_CALL {
+            let x = m.stm.x.as_slice()[s];
+            if x != NONE { calls_out.push(x); }
+        }
+        if sk == mir.K_DROP || (sk == mir.K_ASSIGN && (m.stm.flags.as_slice()[s] & mir.SF_INIT) == 0) {
+            drops_any = true;
+        }
+    }
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let l1 = m.hi(b, mir.P_LOCAL);
+    let nl = l1 - l0;
+    let mut cx = BodyCx.{
+        idx: col.filled(nl, NONE), p_lo: vec.Vec::<u32>.new(), p_hi: vec.Vec::<u32>.new(),
+        local_of: vec.Vec::<u32>.new(), base: vec.Vec::<usize>.new(), ncand: 0, n: 0, nparts: 0,
+        memo_t: vec.Vec::<u32>.new(), memo_lo: vec.Vec::<u32>.new(), memo_hi: vec.Vec::<u32>.new(),
+        pb: mir_locks_st.PartBuf.new(),
+    };
+    for i in 0..nl {
+        let ty = m.l_ty.as_slice()[l0 + i];
+        if ty == NONE || ty == types.ERR || !bk_ref_like(se.bk, env, ty) { continue; }
+        let (plo, phi) = cx.own_range(se, env, sc, ty);
+        if phi > plo {
+            cx.idx.as_mut_slice()[i] = cx.p_lo.len() as% u32;
+            cx.p_lo.push(plo);
+            cx.p_hi.push(phi);
+        }
+    }
+    cx.ncand = cx.p_lo.len();
+    let mut body_holds = cx.ncand > 0;
+    if !body_holds && !drops_any { return; }
+    for i in 0..nl {
+        let ty = m.l_ty.as_slice()[l0 + i];
+        if cx.idx.as_slice()[i] == NONE && ty != NONE && bk_needs_drop(se.bk, env, ty) {
+            cx.idx.as_mut_slice()[i] = cx.p_lo.len() as% u32;
+            cx.p_lo.push(0);
+            cx.p_hi.push(0);
+        }
+    }
+    cx.n = cx.p_lo.len();
+    cx.local_of = col.filled(cx.n, 0u32);
+    for l in 0..nl {
+        let i = cx.idx.as_slice()[l];
+        if i != NONE { cx.local_of.as_mut_slice()[i as usize] = l as% u32; }
+    }
+    for i in 0..cx.ncand {
+        cx.base.push(cx.nparts);
+        cx.nparts = cx.nparts + (cx.p_hi.as_slice()[i] - cx.p_lo.as_slice()[i]) as usize;
+    }
+    let w = cx.n + 2 * cx.nparts;
+    let cfg = mir_set.of_body(m, b);
+    let nb = cfg.blocks();
+    if nb == 0 { return; }
+    let mut rows = mir_set.rows(if w == 0 then 1usize else w);
+    let mut entry = col.filled(nb, NONE);
+    let init = rows.add();
+    if w > 0 {
+        for i in 0..nl {
+            let role = m.l_role.as_slice()[l0 + i];
+            let ti = cx.idx.as_slice()[i];
+            if (role == mir.R_PARAM || role == mir.R_CAPTURE) && ti != NONE {
+                let _ = rows.insert(init, ti);
+                if (ti as usize) < cx.ncand { cx.mark_ty(se, env, sc, &mut rows, init, cx.n, ti as usize, false, NONE); }
+            }
+        }
+    }
+    entry.as_mut_slice()[0] = init;
+    let scratch = rows.add();
+    let st_work = rows.add();
+    loop {
+        let mut changed = false;
+        for ri in 0..cfg.order.len() {
+            let bk_i = cfg.order.as_slice()[ri] as usize;
+            let er = entry.as_slice()[bk_i];
+            if er == NONE { continue; }
+            rows.copy_row(st_work, er);
+            let bs = s0 + m.b_stm.as_slice()[m.lo(b, mir.P_BLOCK) + bk_i] as usize;
+            let bn = m.b_nstm.as_slice()[m.lo(b, mir.P_BLOCK) + bk_i] as usize;
+            if w > 0 {
+                for s in bs..bs + bn { cx.step(se, b, env, sc, &mut rows, st_work, s); }
+            }
+            let su = cfg.succs(bk_i as% u32);
+            for k in 0..su.len() {
+                let sc_b = su[k] as usize;
+                let sr = entry.as_slice()[sc_b];
+                if sr == NONE {
+                    entry.as_mut_slice()[sc_b] = rows.dup(st_work);
+                    changed = true;
+                } else if rows.union_into(sr, st_work) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    let any_r = rows.add();
+    let jlo = se.dg.lo(b, mir_ext.DP_JOIN);
+    let jhi = se.dg.hi(b, mir_ext.DP_JOIN);
+    let mut later_ts = vec.Vec::<u32>.new();
+    for ri in 0..cfg.order.len() {
+        let bk_i = cfg.order.as_slice()[ri] as usize;
+        let er = entry.as_slice()[bk_i];
+        if er == NONE { continue; }
+        rows.copy_row(st_work, er);
+        let bs = s0 + m.b_stm.as_slice()[m.lo(b, mir.P_BLOCK) + bk_i] as usize;
+        let bn = m.b_nstm.as_slice()[m.lo(b, mir.P_BLOCK) + bk_i] as usize;
+        for si in 0..bn {
+            let s = bs + si;
+            if w > 0 { let _ = rows.union_into(any_r, st_work); }
+            let sk = m.stm.kind.as_slice()[s];
+            let o0 = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[s] as usize;
+            let on = m.stm.opd_n.as_slice()[s] as usize;
+            let mut is_drop = false;
+            let mut drop_ty = NONE;
+            let mut drop_whole = false;
+            if sk == mir.K_DROP && cx.live(&rows, st_work, m.stm.local.as_slice()[s]) {
+                is_drop = true;
+                drop_ty = m.stm.ty.as_slice()[s];
+                drop_whole = true;
+            } else if sk == mir.K_ASSIGN && (m.stm.flags.as_slice()[s] & mir.SF_INIT) == 0 && cx.stm_has_deref(se, b, s) && cx.live(&rows, st_work, m.stm.local.as_slice()[s]) && bk_needs_drop(se.bk, env, m.stm.ty.as_slice()[s]) {
+                is_drop = true;
+                drop_ty = m.stm.ty.as_slice()[s];
+            }
+            if is_drop { dropped_out.push(drop_ty); }
+            if cx.holding(&rows, st_work) {
+                if sk == mir.K_ASSIGN && m.stm.rv.as_slice()[s] == mir.RV_CALL {
+                    rows.copy_row(scratch, st_work);
+                    for o in o0..o0 + on {
+                        if m.o_mode.as_slice()[o] == mir.O_MOVE && m.o_pn.as_slice()[o] == 0 {
+                            let ci = cx.cand(m.o_local.as_slice()[o]);
+                            if ci != NONE as usize { cx.clear_held(&mut rows, scratch, ci); }
+                        }
+                    }
+                    if cx.holding(&rows, scratch) {
+                        let (hlo, hhi) = push_held_from_bits(lp, se, &cx, base, b, &rows, scratch);
+                        let tok = m.stm.x.as_slice()[s];
+                        push_site(lp, AT_CALL, tok, (NONE, 0, 0), mir_locks_st.call_span(se, base, b, s), hlo, hhi, false, (NONE, 0, 0));
+                    }
+                } else if sk == mir.K_READ && on > 0 && m.o_pn.as_slice()[o0] == 0 {
+                    let jl = m.o_local.as_slice()[o0];
+                    for ji in jlo..jhi {
+                        if se.dg.jn_local.as_slice()[ji] == jl {
+                            let (hlo, hhi) = push_held_from_bits(lp, se, &cx, base, b, &rows, st_work);
+                            let scp = diag_tc.tok_range(se.lx, se.set, se.t, se.dg.jn_sa.as_slice()[ji], se.dg.jn_sb.as_slice()[ji]);
+                            let sp = mir_locks_st.join_span(se, base, b, bk_i, si, s, bnode);
+                            push_site(lp, AT_JOIN, NONE, scp, sp, hlo, hhi, false, (NONE, 0, 0));
+                            break;
+                        }
+                    }
+                }
+            }
+            if is_drop {
+                let (ilo, ihi) = cx.own_range(se, env, sc, drop_ty);
+                let inner = ihi > ilo;
+                rows.copy_row(scratch, st_work);
+                let dl = m.stm.local.as_slice()[s];
+                let dpn = m.stm.pn.as_slice()[s];
+                let is_later = drop_whole && dpn > 0 && later_parts(m, b, bs + bn, s, dl, &mut later_ts);
+                if drop_whole && (dpn == 0 || is_later) {
+                    let ci = cx.cand(dl);
+                    if ci != NONE as usize { cx.clear_held(&mut rows, scratch, ci); }
+                }
+                let (d_hlo, mut d_hhi) = push_held_from_bits(lp, se, &cx, base, b, &rows, scratch);
+                let mut has_more = false;
+                if drop_whole && is_later {
+                    let d_cand = cx.cand(dl);
+                    let lsp = mir_locks_st.local_span(se, base, b, dl);
+                    for qi in 0..later_ts.len() {
+                        let (qlo, qhi) = cx.own_range(se, env, sc, later_ts.as_slice()[qi]);
+                        if qhi == qlo { continue; }
+                        let pbase = lp.part_kind.len();
+                        for qk in qlo as usize..qhi as usize {
+                            let mut keep = d_cand == NONE as usize;
+                            if !keep {
+                                let clo = cx.p_lo.as_slice()[d_cand] as usize;
+                                let chi = cx.p_hi.as_slice()[d_cand] as usize;
+                                for ck in 0..chi - clo {
+                                    if rows.has(st_work, (cx.n + cx.base.as_slice()[d_cand] + ck) as% u32) && cx.pb.same(clo + ck, qk) {
+                                        keep = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if keep {
+                                push_part(lp, cx.pb.kind.as_slice()[qk], cx.pb.data.as_slice()[qk], cx.pb.ty.as_slice()[qk], cx.pb.text(qk));
+                            }
+                        }
+                        if lp.part_kind.len() > pbase {
+                            has_more = true;
+                            push_held(lp, lsp);
+                        }
+                    }
+                    d_hhi = lp.h_file.len() as% u32;
+                }
+                if cx.holding(&rows, scratch) || inner || has_more {
+                    let dsp = mir_locks_st.drop_span(se, base, b, s, bnode, drop_whole);
+                    let osp = if drop_whole then mir_locks_st.local_span(se, base, b, dl) else dsp;
+                    push_site(lp, AT_DROP, drop_ty, (NONE, 0, 0), dsp, d_hlo, d_hhi, inner, osp);
+                    body_holds = true;
+                }
+            }
+            if w > 0 { cx.step(se, b, env, sc, &mut rows, st_work, s); }
+        }
+    }
+    if cx.holding(&rows, any_r) {
+        let (alo, ahi) = push_held_from_bits(lp, se, &cx, base, b, &rows, any_r);
+        for h in alo..ahi { any_held_out.push(h); }
+    }
+    if body_holds { *holds_out = true; }
+}
+
+// Scans every MIR fn decl (including all its nested closures/spawn bodies) in `m`, returning
+// `LockProg` with `BodyLocks` and `BodyDrops` matching Stage0.
+pub fn scan_program(m: &mir.Mir, dg: &mir_ext.MirDiag, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, lx: &lex.Lexer, set: &source.SourceSet, bk: &bkinds.BKinds, ek: &bkinds_ext.ExtKinds, tq: &tc_traits.Tq, guard: u32) -> LockProg {
+    let mut lp = empty_prog();
+    let se = mir_locks_st.ScanEnv.{ m: m, dg: dg, sg: sg, ds: ds, nm: nm, tree: tree, t: t, cut: cut, lx: lx, set: set, bk: bk, ek: ek, tq: tq, guard: guard };
+    let nb = m.bodies();
+    let mut calls = vec.Vec::<u32>.new();
+    let mut dropped = vec.Vec::<u32>.new();
+    let mut any_held = vec.Vec::<u32>.new();
+    let mut cl_tmp = vec.Vec::<u32>.new();
+    let mut b: usize = 0;
+    while b < nb {
+        let top = b;
+        let mut end = b + 1;
+        while end < nb && m.k.as_slice()[end] != NONE { end = end + 1; }
+        b = end;
+        let mut all_ok = true;
+        for x in top..end {
+            if m.state.as_slice()[x] != mir.S_OK { all_ok = false; }
+        }
+        if !all_ok { continue; }
+        let d = m.decl.as_slice()[top];
+        let env = if (d as usize) < bk.env.len() then bk.env.as_slice()[d as usize] else 0u32;
+        if env == NONE { continue; }
+        let it = ds.item.as_slice()[d as usize];
+        let base = if it != NONE && tree.ok(it as usize) then tree.item_node.as_slice()[it as usize] as usize else 0usize;
+        let gs = sigs.scope_of(&sg.cx, ds, d, types.ERR);
+        let sc = [gs.par_lo, gs.par_hi, gs.own_lo, gs.own_hi];
+        let mut holds = false;
+        calls.clear();
+        any_held.clear();
+        let bd_i = lp.bd_decl.len() as% u32;
+        lp.bd_decl.push(d);
+        lp.bd_ok.push(true);
+        let _ = lp.drops_of_decl.insert(d as u64, bd_i);
+        let site_lo = lp.s_kind.len() as% u32;
+        let mut root_drops = vec.Vec::<u32>.new();
+        for x in top..end {
+            dropped.clear();
+            let bnode = m.node.as_slice()[x];
+            scan_body(&se, &mut lp, base, x, env, &sc, bnode, &mut holds, &mut calls, &mut dropped, &mut any_held);
+            let dp = sort.sort_perm(dropped.as_slice());
+            cl_tmp.clear();
+            for j in 0..dp.len() {
+                let dt = dropped.as_slice()[dp.as_slice()[j] as usize];
+                if cl_tmp.len() == 0 || cl_tmp.as_slice()[cl_tmp.len() - 1] != dt { cl_tmp.push(dt); }
+            }
+            if m.k.as_slice()[x] == NONE {
+                root_drops.extend_from_slice(cl_tmp.as_slice());
+            } else {
+                let (cf, cs, _) = mir_locks_st.tok_span(&se, tree.tok.as_slice()[bnode as usize]);
+                lp.cl_file.push(cf);
+                lp.cl_start.push(cs);
+                lp.cl_types.push_row(cl_tmp.as_slice());
+            }
+        }
+        lp.bd_types.push_row(root_drops.as_slice());
+        lp.cl_lo.push(lp.cl_file.len() as% u32);
+        if holds {
+            let bl_i = lp.bl_decl.len() as% u32;
+            lp.bl_decl.push(d);
+            lp.bl_site_lo.push(site_lo);
+            lp.bl_site_hi.push(lp.s_kind.len() as% u32);
+            let any_lo = lp.h_file.len() as% u32;
+            for ai in 0..any_held.len() {
+                let hi = any_held.as_slice()[ai] as usize;
+                let p0 = lp.hp_lo.as_slice()[hi] as usize;
+                let p1 = lp.hp_lo.as_slice()[hi + 1] as usize;
+                for pk_i in p0..p1 {
+                    let tl0 = lp.part_text_lo.as_slice()[pk_i] as usize;
+                    let tl1 = lp.part_text_lo.as_slice()[pk_i + 1] as usize;
+                    let mut tb = vec.Vec::<u8>.new();
+                    tb.extend_from_slice(&lp.part_text_bytes.as_slice()[tl0..tl1]);
+                    let pk_k = lp.part_kind.as_slice()[pk_i];
+                    let pk_d = lp.part_data.as_slice()[pk_i];
+                    let pk_t = lp.part_ty.as_slice()[pk_i];
+                    push_part(&mut lp, pk_k, pk_d, pk_t, tb.as_slice());
+                }
+                let hf = lp.h_file.as_slice()[hi];
+                let hs = lp.h_start.as_slice()[hi];
+                let hz = lp.h_size.as_slice()[hi];
+                push_held(&mut lp, (hf, hs, hz));
+            }
+            lp.bl_any_lo.push(any_lo);
+            lp.bl_any_hi.push(lp.h_file.len() as% u32);
+            lp.bl_calls.push_row(calls.as_slice());
+            let _ = lp.locks_of_decl.insert(d as u64, bl_i);
+        }
+    }
+    return lp;
+}
