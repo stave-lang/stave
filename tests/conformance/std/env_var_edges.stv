@@ -1,0 +1,35 @@
+//~ STDOUT env_var_edges.stdout
+// std.env.var rejects empty names, `=`, and NUL bytes without substring matching against
+// `NAME=val=rest`, and std.env.arg handles bounds cleanly.
+import std.env;
+import std.io;
+
+fn main() -> i32 {
+    let bad_empty = env.var("").is_none();
+    let bad_eq = env.var("=").is_none()
+        && env.var("==").is_none()
+        && env.var("A=B").is_none()
+        && env.var("=PATH").is_none()
+        && env.var("PATH=").is_none();
+    let bad_nul = env.var("\0").is_none()
+        && env.var("A\0B").is_none()
+        && env.var("A=\0").is_none()
+        && env.var("PATH\0").is_none();
+    let n = env.count();
+    let args_ok = n >= 1 && env.arg(0).is_some() && env.arg(n).is_none() && env.arg(0xFFFF_FFFF_FFFF_FFFF).is_none();
+    let mut path_eq_rejected = true;
+    match env.var("PATH") {
+        Option.Some(v) => {
+            let vp = v.as_str();
+            let q = f"PATH={vp}";
+            path_eq_rejected = env.var(q.as_str()).is_none();
+        }
+        Option.None => {}
+    }
+    io.print(f"empty {bad_empty}\n");
+    io.print(f"eq {bad_eq}\n");
+    io.print(f"nul {bad_nul}\n");
+    io.print(f"args {args_ok}\n");
+    io.print(f"path_eq_rejected {path_eq_rejected}\n");
+    return 0;
+}

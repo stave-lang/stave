@@ -1,0 +1,93 @@
+//~ STDOUT errtrace_io_env.stdout
+// Non-Result std.io and std.env helpers (including failing FdWriter writes) and Ok write_all
+// calls leave the caller's error trace intact; public Err-returning std.io calls restart it at
+// the caller.
+import std.debug;
+import std.env;
+import std.io;
+import std.mem;
+
+fn same_site(a: debug.Site, b: debug.Site) -> bool {
+    return a.line() == b.line()
+        && a.col() == b.col()
+        && mem.str_bytes(a.file()).eq(mem.str_bytes(b.file()))
+        && mem.str_bytes(a.func()).eq(mem.str_bytes(b.func()));
+}
+
+fn same_trace(a: &debug.ErrTrace, b: &debug.ErrTrace) -> bool {
+    match (a.origin(), b.origin()) {
+        (Option.Some(sa), Option.Some(sb)) => {
+            if !same_site(sa, sb) { return false; }
+        }
+        (Option.None, Option.None) => {}
+        _ => { return false; }
+    }
+    if a.len() != b.len() || a.skipped() != b.skipped() { return false; }
+    for i in 0..a.len() {
+        if !same_site(a.via(i), b.via(i)) { return false; }
+    }
+    return true;
+}
+
+fn fail_leaf(x: u32) -> Result<u32, u32> {
+    if x > 0 { return Result.Err(x); }
+    return Result.Ok(0);
+}
+
+fn step_one(x: u32) -> Result<u32, u32> {
+    let v = fail_leaf(x)?;
+    return Result.Ok(v);
+}
+
+fn step_two(x: u32) -> Result<u32, u32> {
+    let v = step_one(x)?;
+    return Result.Ok(v);
+}
+
+fn main() -> i32 {
+    let seed = step_two(9u32);
+    let _ = seed.is_err();
+    let base = debug.err_trace();
+    let seed_ok = base.origin().is_some() && base.len() == 2 && base.skipped() == 0;
+
+    io.print("io print ok\n");
+    let mut out_w = io.stdout();
+    out_w.write_str("writer ok\n");
+    let mut bad_w = io.FdWriter.{ fd: -1 };
+    bad_w.write_str("ignored write failure\n");
+    let after_write = same_trace(&base, &debug.err_trace());
+
+    let _ = env.count();
+    let _ = env.arg(0);
+    let _ = env.arg(999999);
+    let _ = env.var("PATH");
+    let _ = env.var("STAVE_MISSING_ENV_TRACE_KEY");
+    let _ = env.var("");
+    let _ = env.var("A=B");
+    let _ = env.var("PATH\0");
+    let after_env = same_trace(&base, &debug.err_trace());
+
+    let empty: [u8; 0] = [];
+    let empty_ok = io.write_all(1, &empty).is_ok() && io.write_all(-1, &empty).is_ok();
+    let after_io_ok = same_trace(&base, &debug.err_trace());
+
+    let write_err = match io.write_all(-1, &[65u8]) {
+        Result.Ok(_) => false,
+        Result.Err(e) => match e {
+            io.Error.Os(code) => code == 9,
+            _ => false,
+        },
+    };
+    let restarted = debug.err_trace();
+    let restarted_ok = match restarted.origin() {
+        Option.Some(s) => restarted.len() == 0 && mem.str_bytes(s.func()).eq(mem.str_bytes("main.main")),
+        Option.None => false,
+    };
+
+    io.print(f"seed {seed_ok}\n");
+    io.print(f"after_write {after_write}\n");
+    io.print(f"after_env {after_env}\n");
+    io.print(f"empty_ok {empty_ok} after_io_ok {after_io_ok}\n");
+    io.print(f"write_err {write_err} restarted {restarted_ok}\n");
+    return 0;
+}

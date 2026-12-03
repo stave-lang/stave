@@ -1,0 +1,27 @@
+//~ STDERR-CONTAINS "panic: StackOverflow at src/main.stv:6:8 in main.deep"
+// Reused thread-registry slots advance their odd/even generation across waves of spawned threads
+// and still classify a guard-page fault on a later thread as StackOverflow.
+import std.io;
+
+rec fn deep(n: u64) -> u64 {
+    let pad: [u64; 32] = [n; 32];
+    return deep(n +% 1) +% pad[(n % 32) as usize];
+}
+
+fn main() {
+    let mut acc: u64 = 0;
+    for w in 0..3u64 {
+        let mut a: u64 = 0;
+        let mut b: u64 = 0;
+        scope {
+            spawn { a = w + 1; }
+            spawn { b = w + 2; }
+        }
+        acc = acc +% a +% b;
+    }
+    let mut out: u64 = 0;
+    scope {
+        spawn { out = deep(0u64); }
+    }
+    io.print(f"{acc} {out}\n");
+}

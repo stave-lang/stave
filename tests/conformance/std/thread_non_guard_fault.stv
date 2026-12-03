@@ -1,0 +1,48 @@
+//~ EXIT 139
+//~ INTERP-REPORT out-of-bounds
+// A non-guard SIGSEGV alongside concurrent thread registration/unregistration (including slots
+// populated by earlier threads and since unregistered) is killed by SIGSEGV (128 + 11 = 139),
+// never misclassified as StackOverflow (101).
+import std.atomic;
+import std.io;
+
+static STOP: atomic.Bool = atomic.Bool.new(false);
+
+fn churn() {
+    let mut i: u32 = 0;
+    while i < 16 && !STOP.load() {
+        let mut x: u32 = 0;
+        scope {
+            spawn { x = i + 1; }
+        }
+        i = x;
+    }
+}
+
+fn fault() {
+    unsafe("deliberate wild write to test non-guard SIGSEGV delivery") {
+        *(16usize as *mut u64) = 1u64;
+    }
+}
+
+fn main() {
+    let mut a: u32 = 0;
+    let mut b: u32 = 0;
+    let mut c: u32 = 0;
+    let mut d: u32 = 0;
+    scope {
+        spawn { a = 1; }
+        spawn { b = 2; }
+        spawn { c = 3; }
+        spawn { d = 4; }
+    }
+    let _ = a + b + c + d;
+    scope {
+        spawn { churn(); }
+        spawn {
+            fault();
+            STOP.store(true);
+        }
+    }
+    io.print("unreachable\n");
+}
