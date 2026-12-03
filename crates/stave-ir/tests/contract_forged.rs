@@ -162,6 +162,46 @@ fn a_row_that_does_not_read_its_check_is_refused() {
     let mut ws = good.clone();
     ws[0].summary.pre[0].entry = 0;
     assert_eq!(whys(&m, &ws), [Reject::Summary]);
+
+    // diverging functions have zero reachable returns: conditional `requires` is not certified
+    for loops in [false, true] {
+        let mut m = Module::new();
+        let fail = failure(&mut m);
+        let (t, bt) = (m.types.u32(), m.types.bool());
+        let div = define(&mut m, &[1], "app.diverge", &[t], Some(t), |b, _| {
+            let x = b.param(0).unwrap();
+            let (fifty, hundred) = (b.int(50), b.int(100));
+            let skip = b.cmp(Op::Lt, bt, x, fifty);
+            let (spin, check_blk) = (b.create_block(), b.create_block());
+            b.cbr(skip, spin, &[], check_blk, &[]);
+            b.switch_to(check_blk);
+            let c = b.cmp(Op::Gt, bt, x, hundred);
+            require(b, fail, c);
+            b.br(spin, &[]);
+            b.switch_to(spin);
+            if loops {
+                b.br(spin, &[]);
+            } else {
+                b.inst(Op::Panic(PanicKind::Assert), None, &[]);
+                b.unreachable();
+            }
+        });
+        let caller = define(&mut m, &[2], "app.caller", &[], Some(t), |b, _| {
+            let zero = b.int(0);
+            let r = b.call(div, Some(t), &[zero]).unwrap();
+            b.ret(Some(r.into()));
+        });
+        verify_module(&m).unwrap_or_else(|e| panic!("{e:?}"));
+        let good = witnesses(&m, &[div]);
+        assert_eq!(good[0].summary.pre.iter().map(|p| p.entry).collect::<Vec<_>>(), [NO_BLOCK]);
+        assert!(
+            prove_func(&m, caller).is_none_or(|p| p.witness.calls.refuted.is_empty()),
+            "diverging call must not falsely refute"
+        );
+        let mut ws = good.clone();
+        ws[0].summary.pre[0].entry = 0;
+        assert_eq!(whys(&m, &ws), [Reject::Summary]);
+    }
 }
 
 /// The entry names every reachable `requires` check, in order, and nothing else; a `Requires`

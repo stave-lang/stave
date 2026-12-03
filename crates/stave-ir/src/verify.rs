@@ -1440,7 +1440,7 @@ impl<'a> FnVerifier<'a> {
                     for (k, &o) in extra.iter().enumerate() {
                         // the C-passable variadic args (E0813); an int constant is typed by context
                         let ok = match self.operand_cls(b, o) {
-                            None => matches!(o, Operand::Const(_)),
+                            None => b.int_const(o).is_some_and(fits_word),
                             Some(Cls::Int(it)) => it.bits == 32 || it.bits == 64,
                             Some(c) => matches!(c, Cls::Float(FloatBits::F64) | Cls::Ptr),
                         };

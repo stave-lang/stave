@@ -1246,7 +1246,7 @@ impl<'a> Cx<'a> {
     /// Whether `lim` is `sub.sat n N-1` with `n` the length of what `p` points to.
     fn is_vec_lim(&self, lim: Operand, p: Operand, len: Option<u64>, lanes: u64) -> bool {
         if let (Some(l), Some(k)) = (len, self.konst(lim)) {
-            return k.saturating_add(lanes - 1) <= l;
+            return k.checked_add(lanes - 1).is_some_and(|e| e <= l);
         }
         let Operand::Value(v) = lim else { return false };
         self.def(v).is_some_and(|d| {
@@ -2392,6 +2392,35 @@ mod tests {
             m.define(f, b.finish().unwrap());
             crate::verify_module(&m).unwrap();
             assert_eq!(audit(&m).unwrap_err().len(), 1, "slice_start={slice_start}");
+        }
+    }
+
+    #[test]
+    fn vec_lim_constant_overflow_is_rejected() {
+        for (lim_k, expect_ok) in [(u64::MAX - 2, false), (u64::MAX - 3, true)] {
+            let mut m = Module::new();
+            let us = m.types.usize();
+            let u8t = m.types.u8();
+            let arr = m.types.array(u8t, u64::MAX);
+            let pa = m.types.ref_(false, arr);
+            let vec_t = m.types.intern(TypeKey::Vec { lane: u8t, n: crate::Lanes(4) });
+            let f = m.declare(InstanceId(vec![0]), "app.vec_max", vec![pa, us], Some(vec_t));
+            let mut b = FuncBuilder::new(&[pa, us]);
+            let (a, i) = (b.param(0).unwrap(), b.param(1).unwrap());
+            let lim = b.int(i128::from(lim_k));
+            b.inst(Op::BoundsCheck, None, &[i.into(), lim]);
+            let v = b.inst(Op::Vec(VecOp::Load), Some(vec_t), &[a.into(), i.into()]).unwrap();
+            b.ret(Some(v.into()));
+            m.define(f, b.finish().unwrap());
+            crate::verify_module(&m).unwrap();
+            let r = audit(&m);
+            if expect_ok {
+                let acc = r.expect("u64::MAX - 3 + 3 == u64::MAX");
+                assert_eq!(acc.len(), 1);
+                assert!(matches!(acc[0].guard, Guard::Check(_)));
+            } else {
+                assert_eq!(r.unwrap_err().len(), 1);
+            }
         }
     }
 }

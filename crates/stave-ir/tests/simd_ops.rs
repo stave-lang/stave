@@ -236,6 +236,344 @@ fn no_contraction_but_fma_is_fused() {
     assert!(f64::from_bits(l[1]).is_nan());
 }
 
+/// Independent bit-exact IEEE-754 RNE fused multiply-add oracle for 16-bit formats (f16: 5/10,
+/// bf16: 8/7) over a 576-bit unsigned integer lattice (`2^(2 * emin_sub)`).
+fn exact_fma_16(f: FloatBits, a: u16, b: u16, c: u16) -> Option<u16> {
+    #[derive(Clone, Copy)]
+    enum Dec {
+        NaN,
+        Inf(bool),
+        Zero(bool),
+        Fin { neg: bool, mant: u32, exp: i32 },
+    }
+    let (exp_bits, man_bits) = match f {
+        FloatBits::F16 => (5u32, 10u32),
+        FloatBits::B16 => (8u32, 7u32),
+        _ => unreachable!(),
+    };
+    let emax = (1u32 << exp_bits) - 1;
+    let bias = (emax >> 1) as i32;
+    let emin_sub = 1 - bias - man_bits as i32;
+    let dec = |u: u16| -> Dec {
+        let neg = (u >> 15) == 1;
+        let e = ((u as u32) >> man_bits) & emax;
+        let m = (u as u32) & ((1 << man_bits) - 1);
+        if e == emax {
+            if m == 0 { Dec::Inf(neg) } else { Dec::NaN }
+        } else if e == 0 {
+            if m == 0 { Dec::Zero(neg) } else { Dec::Fin { neg, mant: m, exp: emin_sub } }
+        } else {
+            Dec::Fin { neg, mant: m | (1 << man_bits), exp: e as i32 - bias - man_bits as i32 }
+        }
+    };
+    let sign_of = |d: Dec| match d {
+        Dec::Inf(s) | Dec::Zero(s) => s,
+        Dec::Fin { neg, .. } => neg,
+        Dec::NaN => false,
+    };
+    let (da, db, dc) = (dec(a), dec(b), dec(c));
+    if matches!(da, Dec::NaN) || matches!(db, Dec::NaN) || matches!(dc, Dec::NaN) {
+        return None;
+    }
+    if (matches!(da, Dec::Zero(_)) && matches!(db, Dec::Inf(_)))
+        || (matches!(da, Dec::Inf(_)) && matches!(db, Dec::Zero(_)))
+    {
+        return None;
+    }
+    let sp = sign_of(da) ^ sign_of(db);
+    if matches!(da, Dec::Inf(_)) || matches!(db, Dec::Inf(_)) {
+        if let Dec::Inf(sc) = dc
+            && sc != sp
+        {
+            return None;
+        }
+        return Some(((sp as u16) << 15) | ((emax as u16) << man_bits));
+    }
+    if let Dec::Inf(sc) = dc {
+        return Some(((sc as u16) << 15) | ((emax as u16) << man_bits));
+    }
+    if matches!(da, Dec::Zero(_)) || matches!(db, Dec::Zero(_)) {
+        return Some(match dc {
+            Dec::Zero(sc) => ((sp && sc) as u16) << 15,
+            _ => c,
+        });
+    }
+    let (Dec::Fin { mant: ma, exp: ea, .. }, Dec::Fin { mant: mb, exp: eb, .. }) = (da, db) else {
+        unreachable!()
+    };
+    let base_exp = 2 * emin_sub;
+    let put = |val: u64, sh: u32| -> [u64; 9] {
+        let mut w = [0u64; 9];
+        let idx = (sh / 64) as usize;
+        let rem = sh % 64;
+        w[idx] = val << rem;
+        if rem != 0 {
+            w[idx + 1] = val >> (64 - rem);
+        }
+        w
+    };
+    let mut mag = put((ma as u64) * (mb as u64), (ea + eb - base_exp) as u32);
+    let mut res_neg = sp;
+    if let Dec::Fin { neg: sc, mant: mc, exp: ec } = dc {
+        let wc = put(mc as u64, (ec - base_exp) as u32);
+        if sp == sc {
+            let mut carry = 0u128;
+            for i in 0..9 {
+                let s = (mag[i] as u128) + (wc[i] as u128) + carry;
+                mag[i] = s as u64;
+                carry = s >> 64;
+            }
+        } else {
+            let cmp = (0..9).rev().map(|i| mag[i].cmp(&wc[i])).find(|o| !o.is_eq());
+            let Some(ord) = cmp else {
+                return Some(0);
+            };
+            let (hi, lo) = if ord.is_gt() {
+                (mag, wc)
+            } else {
+                res_neg = sc;
+                (wc, mag)
+            };
+            let mut borrow = 0i128;
+            for i in 0..9 {
+                let d = (hi[i] as i128) - (lo[i] as i128) - borrow;
+                mag[i] = d as u64;
+                borrow = i128::from(d < 0);
+            }
+        }
+    }
+    let top = (0..9).rev().find(|&i| mag[i] != 0).unwrap();
+    let msb = (top as i32) * 64 + (63 - mag[top].leading_zeros() as i32);
+    let ue = msb + base_exp;
+    let q = ue.max(1 - bias) - man_bits as i32;
+    let shift = (q - base_exp) as u32;
+    let bit = |k: u32| -> bool {
+        let wi = (k / 64) as usize;
+        wi < 9 && ((mag[wi] >> (k % 64)) & 1) != 0
+    };
+    let mut keep = 0u64;
+    for b in 0..=(man_bits + 2) {
+        if bit(shift + b) {
+            keep |= 1u64 << b;
+        }
+    }
+    let half = bit(shift - 1);
+    let sticky = {
+        let h = shift - 1;
+        let wi = (h / 64) as usize;
+        let rem = h % 64;
+        mag[..wi].iter().any(|&w| w != 0) || (rem > 0 && (mag[wi] & ((1u64 << rem) - 1)) != 0)
+    };
+    let mut r = keep + u64::from(half && (sticky || (keep & 1) == 1));
+    let mut q = q;
+    if (r >> (man_bits + 1)) != 0 {
+        r >>= 1;
+        q += 1;
+    }
+    let sign_u16 = (res_neg as u16) << 15;
+    if r < (1u64 << man_bits) {
+        return Some(sign_u16 | (r as u16));
+    }
+    let biased = q + man_bits as i32 + bias;
+    if biased >= emax as i32 {
+        return Some(sign_u16 | ((emax as u16) << man_bits));
+    }
+    Some(sign_u16 | ((biased as u16) << man_bits) | ((r as u16) & ((1 << man_bits) - 1)))
+}
+
+#[test]
+fn f16_and_bf16_fma_are_single_rounded() {
+    let is_qnan16 = |f: FloatBits, u: u16| -> bool {
+        let (eb, mb, qbit) = match f {
+            FloatBits::F16 => (5u32, 10u32, 1u16 << 9),
+            FloatBits::B16 => (8u32, 7u32, 1u16 << 6),
+            _ => unreachable!(),
+        };
+        let emax = (1u16 << eb) - 1;
+        ((u >> mb) & emax) == emax && (u & ((1 << mb) - 1)) != 0 && (u & qbit) != 0
+    };
+    let check_case = |f: FloatBits, a: u16, b: u16, c: u16| {
+        let got = stave_ir::simd::float_fma(f, a as u64, b as u64, c as u64).expect("16-bit fma");
+        assert!(got <= 0xffff, "{f:?} ({a:#06x}, {b:#06x}, {c:#06x}) -> {got:#x}");
+        let got16 = got as u16;
+        match exact_fma_16(f, a, b, c) {
+            None => assert!(is_qnan16(f, got16), "{f:?} ({a:#06x}, {b:#06x}, {c:#06x}) -> {got16:#06x}"),
+            Some(want) => {
+                assert_eq!(got16, want, "{f:?} ({a:#06x}, {b:#06x}, {c:#06x})");
+                if f == FloatBits::F16 {
+                    // Pure i128 cross-check at 2^-48 for finite non-Inf F16 inputs.
+                    let to_k = |u: u16| -> Option<(bool, i128)> {
+                        let neg = (u >> 15) == 1;
+                        let e = (u >> 10) & 0x1f;
+                        let m = (u & 0x3ff) as i128;
+                        if e == 31 {
+                            return None;
+                        }
+                        let k = if e == 0 { m } else { (m | 1024) << (e - 1) };
+                        Some((neg, if neg { -k } else { k }))
+                    };
+                    if let (Some((sa, ka)), Some((sb, kb)), Some((sc, kc))) = (to_k(a), to_k(b), to_k(c)) {
+                        let sum = ka * kb + (kc << 24);
+                        if sum == 0 {
+                            let want_neg = ka == 0 || kb == 0;
+                            let z = if want_neg && (sa ^ sb) && sc { 0x8000 } else { 0x0000 };
+                            assert_eq!(got16, z);
+                        } else {
+                            let expected = stave_ir::arith::round_to_format(
+                                sum < 0,
+                                sum.unsigned_abs() as u64,
+                                -48,
+                                5,
+                                10,
+                            ) as u16;
+                            if sum.unsigned_abs() < (1u128 << 64) {
+                                assert_eq!(got16, expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Double-rounding trap in B16: prod = (7 * 2^60) * (73 * 2^59) = 511 * 2^119 sits on the exact
+    // halfway threshold between B16::MAX (0x7f7f) and +Inf (0x7f80). Adding c = -2^-133 (261 bits
+    // below prod, far past f64's 53 bits) pulls the exact sum strictly below the tie -> 0x7f7f.
+    let b16_7_2p60: u16 = ((62 + 127) << 7) | 0x60; // 1.75 * 2^62 = 7 * 2^60
+    let b16_73_2p59: u16 = ((65 + 127) << 7) | 0x12; // (64 + 9)/64 * 2^65 = 73 * 2^59
+    check_case(FloatBits::B16, b16_7_2p60, b16_73_2p59, 0x0000);
+    assert_eq!(
+        stave_ir::simd::float_fma(FloatBits::B16, b16_7_2p60 as u64, b16_73_2p59 as u64, 0),
+        Some(0x7f80)
+    );
+    check_case(FloatBits::B16, b16_7_2p60, b16_73_2p59, 0x8001);
+    assert_eq!(
+        stave_ir::simd::float_fma(FloatBits::B16, b16_7_2p60 as u64, b16_73_2p59 as u64, 0x8001),
+        Some(0x7f7f)
+    );
+
+    // Double-rounding traps on B16 halfway ties with |z| > 53 bits below |prod|:
+    // - 0x3fc0 * 0x3f81 = (1 + 65 * 2^-7) + 2^-8 (odd keep 65, tie at 2^-8); c = -2^-133 -> 0x3fc1.
+    // - 0x3fa0 * 0x3f82 = (1 + 34 * 2^-7) + 2^-8 (even keep 34, tie at 2^-8); c = +2^-133 -> 0x3fa3.
+    assert_eq!(stave_ir::simd::float_fma(FloatBits::B16, 0x3fc0, 0x3f81, 0x8001), Some(0x3fc1));
+    assert_eq!(stave_ir::simd::float_fma(FloatBits::B16, 0x3fa0, 0x3f82, 0x0001), Some(0x3fa3));
+
+    // Power-of-two f64 boundary: prod = 2.0 (0x4000), z = -2^-133 (0x8001) -> s = 2.0 in f64 with
+    // all-zero fraction bits and err < 0; nudging s down crosses the exponent boundary cleanly.
+    check_case(FloatBits::B16, 0x4000, 0x3f80, 0x8001);
+    check_case(FloatBits::B16, 0xc000, 0x3f80, 0x0001);
+
+    // F16 overflow tie: 144 * 455 = 65520 -> +Inf (0x7c00), plus -2^-24 (0x8001) -> 65504 (0x7bff).
+    let f16_144: u16 = ((7 + 15) << 10) | (1 << 7); // 1.125 * 128 = 144
+    let f16_455: u16 = ((8 + 15) << 10) | ((455 - 256) << 2);
+    assert_eq!(stave_ir::simd::float_fma(FloatBits::F16, f16_144 as u64, f16_455 as u64, 0), Some(0x7c00));
+    assert_eq!(
+        stave_ir::simd::float_fma(FloatBits::F16, f16_144 as u64, f16_455 as u64, 0x8001),
+        Some(0x7bff)
+    );
+
+    let f16_vals: &[u16] = &[
+        0x0000, 0x8000, 0x0001, 0x8001, 0x0002, 0x0003, 0x03ff, 0x83ff, 0x0400, 0x8400, 0x0401, 0x3555,
+        0x3800, 0x3bff, 0x3c00, 0xbc00, 0x3c01, 0x3c02, 0x3e00, 0x3d00, 0x4000, 0xc000, f16_144, f16_455,
+        0x7bfe, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7c01, 0xfc01, 0x7e00, 0xfe00,
+    ];
+    for &a in f16_vals {
+        for &b in f16_vals {
+            for &c in f16_vals {
+                check_case(FloatBits::F16, a, b, c);
+            }
+        }
+    }
+
+    let b16_vals: &[u16] = &[
+        0x0000,
+        0x8000,
+        0x0001,
+        0x8001,
+        0x0002,
+        0x007f,
+        0x807f,
+        0x0080,
+        0x8080,
+        0x0081,
+        0x3f7f,
+        0x3f80,
+        0xbf80,
+        0x3f81,
+        0x3f82,
+        0x3fa0,
+        0x3fc0,
+        0x4000,
+        0xc000,
+        b16_7_2p60,
+        b16_73_2p59,
+        0x7f7e,
+        0x7f7f,
+        0xff7f,
+        0x7f80,
+        0xff80,
+        0x7f81,
+        0xff81,
+        0x7fc0,
+        0xffc0,
+    ];
+    for &a in b16_vals {
+        for &b in b16_vals {
+            for &c in b16_vals {
+                check_case(FloatBits::B16, a, b, c);
+            }
+        }
+    }
+
+    // Interpreter end-to-end check on f16x8 and bf16x8 `vec.fma`.
+    let fma_f16 = same(
+        F16,
+        8,
+        3,
+        VecOp::Fma,
+        vec![
+            lanes(&[0x3c01, f16_144 as u64, 0x8000, 0x8000, 0x0000, 0x7c01, 0x3c00, 0x0001]),
+            lanes(&[0x3c01, f16_455 as u64, 0x3c00, 0x3c00, 0x7c00, 0x3c00, 0x3c00, 0x8001]),
+            lanes(&[0xbc02, 0x8001, 0x8000, 0x0000, 0x3c00, 0x3c00, 0xbc00, 0x0000]),
+        ],
+    )
+    .unwrap();
+    let got_f16 = out_lanes(&fma_f16);
+    // (1 + 2^-10)^2 - (1 + 2^-9) = 2^-20 (subnormal 16 * 2^-24 = 0x0010 in f16), whereas mul-then-add gives 0.
+    assert_eq!(got_f16[0], 0x0010);
+    assert_eq!(got_f16[1], 0x7bff);
+    assert_eq!(got_f16[2], 0x8000, "-0.0 * 1.0 + -0.0 = -0.0");
+    assert_eq!(got_f16[3], 0x0000, "-0.0 * 1.0 + +0.0 = +0.0");
+    assert!(is_qnan16(FloatBits::F16, got_f16[4] as u16), "0 * Inf + 1 = qNaN");
+    assert!(is_qnan16(FloatBits::F16, got_f16[5] as u16), "sNaN quieted");
+    assert_eq!(got_f16[6], 0x0000, "1.0 * 1.0 + -1.0 = +0.0");
+    assert_eq!(got_f16[7], 0x8000, "-2^-48 + +0.0 underflows to -0.0");
+
+    let b16 = TypeKey::Float(FloatBits::B16);
+    let fma_b16 = same(
+        b16,
+        8,
+        3,
+        VecOp::Fma,
+        vec![
+            lanes(&[0x3fc0, 0x3fa0, b16_7_2p60 as u64, 0x8000, 0x8000, 0x7f80, 0x7f81, 0x3f81]),
+            lanes(&[0x3f81, 0x3f82, b16_73_2p59 as u64, 0x3f80, 0x3f80, 0x4000, 0x3f80, 0x3f81]),
+            lanes(&[0x8001, 0x0001, 0x8001, 0x8000, 0x0000, 0xff80, 0x3f80, 0xbf82]),
+        ],
+    )
+    .unwrap();
+    let got_b16 = out_lanes(&fma_b16);
+    assert_eq!(got_b16[0], 0x3fc1);
+    assert_eq!(got_b16[1], 0x3fa3);
+    assert_eq!(got_b16[2], 0x7f7f);
+    assert_eq!(got_b16[3], 0x8000);
+    assert_eq!(got_b16[4], 0x0000);
+    assert!(is_qnan16(FloatBits::B16, got_b16[5] as u16), "+Inf * 2 + -Inf = qNaN");
+    assert!(is_qnan16(FloatBits::B16, got_b16[6] as u16), "sNaN quieted");
+    // (1 + 2^-7)^2 - (1 + 2^-6) = 2^-14 (0x3880 in bf16)
+    assert_eq!(got_b16[7], 0x3880);
+}
+
 #[test]
 fn round_is_ties_to_even() {
     let r = same(F32, 8, 1, VecOp::Round, vec![f32s(&[0.5, 1.5, 2.5, -2.5, -0.5, 3.7, -3.2, 1e30])]).unwrap();
@@ -1151,6 +1489,15 @@ fn verifier_rejects_mistyped_vector_ops() {
             let k = vk(m, int(false, 32), 4);
             let t = m.types.intern(k);
             (vec![t], Some(t))
+        }),
+        // vec.fma requires float vector lanes
+        (VecOp::Fma, |m| {
+            let t = i32x4(m);
+            (vec![t, t, t], Some(t))
+        }),
+        (VecOp::Fma, |m| {
+            let mt = m.types.intern(mk(32, 4));
+            (vec![mt, mt, mt], Some(mt))
         }),
         // compare into a mask of the wrong width
         (VecOp::Lt, |m| {

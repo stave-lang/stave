@@ -241,12 +241,15 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     let mut off = EHDR + PHDR * nphdr;
     if has_ro {
         off = align_up(base + off, ro_align) - base;
+        if off > MAX_SIZE { return Result.Err(too_large()); }
         let start = off;
         for i in 0..n {
             if img.kind(i) != image.S_RODATA { continue; }
             off = align_up(base + off, img.alignment(i) as u64) - base;
+            if off > MAX_SIZE { return Result.Err(too_large()); }
             addr.as_mut_slice()[i] = base + off;
             off = off + img.size(i);
+            if off > MAX_SIZE { return Result.Err(too_large()); }
         }
         p.ro = Sec.{ on: true, offset: start, addr: base + start, size: off - start, alignment: ro_align };
     }
@@ -255,6 +258,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     // Segment 1: .text.
     let text_align = max64(falign, 16);
     off = align_up(off, text_align);
+    if off > MAX_SIZE { return Result.Err(too_large()); }
     let text_off = off;
     let text_addr = align_up(base + seg0_end, page) + text_off % page;
     let mut cur = text_addr;
@@ -277,6 +281,9 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     if o.jump_table {
         text_end = max64(align_up(cur, falign) + (o.text_reserve as u64), cur);
     }
+    if text_end - text_addr > MAX_SIZE || text_off + (text_end - text_addr) > MAX_SIZE {
+        return Result.Err(too_large());
+    }
     p.text = Sec.{ on: true, offset: text_off, addr: text_addr, size: text_end - text_addr, alignment: text_align };
     off = text_off + p.text.size;
 
@@ -285,27 +292,36 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         let mut al = max64(max64(data_align, bss_align), 1);
         if al > page { al = page; }
         off = align_up(off, al);
+        if off > MAX_SIZE { return Result.Err(too_large()); }
         let seg_off = off;
-        let seg_addr = align_up(text_addr + p.text.size, page) + seg_off % page;
+        // File offsets stay aligned to at most a page; alignment beyond a page shifts `seg_addr`.
+        let va_al = max64(if data_align != 0 then data_align else bss_align, page);
+        let seg_addr = align_up(text_addr + p.text.size, va_al) + seg_off % page;
         let mut a = seg_addr;
         if data_align != 0 {
             for i in 0..n {
                 if img.kind(i) != image.S_DATA { continue; }
                 a = align_up(a, img.alignment(i) as u64);
+                if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
                 addr.as_mut_slice()[i] = a;
                 a = a + img.size(i);
+                if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
             }
             p.data = Sec.{ on: true, offset: seg_off, addr: seg_addr, size: a - seg_addr, alignment: data_align };
         }
         let filesz = a - seg_addr;
+        if seg_off + filesz > MAX_SIZE { return Result.Err(too_large()); }
         if bss_align != 0 {
             a = align_up(a, bss_align);
+            if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
             let bstart = a;
             for i in 0..n {
                 if img.kind(i) != image.S_BSS { continue; }
                 a = align_up(a, img.alignment(i) as u64);
+                if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
                 addr.as_mut_slice()[i] = a;
                 a = a + img.size(i);
+                if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
             }
             p.bss = Sec.{ on: true, offset: seg_off + filesz, addr: bstart, size: a - bstart, alignment: bss_align };
         }

@@ -1395,7 +1395,15 @@ impl V {
                 if !self.check_args(m, ol + 1, gp.len(), gp) { return false; }
                 for k in ol + 1 + gp.len()..ol + n {
                     let c = self.opnd_cls(m, k);
-                    let ok = if c.k == vtypes.K_CONST then true else if c.k == vtypes.K_INT then c.bits == 32 || c.bits == 64 else (c.k == vtypes.K_FLOAT && c.fmt == vtypes.F64) || c.k == vtypes.K_PTR;
+                    let mut ok = false;
+                    if c.k == vtypes.K_CONST {
+                        let (ic, hi, lo) = self.int_const(m, k);
+                        ok = ic && vtypes.fits_word(hi, lo);
+                    } else if c.k == vtypes.K_INT {
+                        ok = c.bits == 32 || c.bits == 64;
+                    } else {
+                        ok = (c.k == vtypes.K_FLOAT && c.fmt == vtypes.F64) || c.k == vtypes.K_PTR;
+                    }
                     if !ok { return self.fail("variadic argument: not a C variadic type"); }
                 }
                 return true;
