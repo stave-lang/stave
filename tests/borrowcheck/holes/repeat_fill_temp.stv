@@ -1,0 +1,10 @@
+//~ BORROWCHECK use-after-referent 7 6
+// A `&` of a `[v; N]` (`N > 16`) temporary read after its statement ends: the temporary slot
+// ended with its statement.
+fn main() -> i32 {
+    let z: u8 = 0u8;
+    let r: &u8 = &[z; 32][0];
+    let v: u8 = *r;
+    if v == 0u8 { return 0; }
+    return 1;
+}

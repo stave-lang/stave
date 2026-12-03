@@ -1093,7 +1093,7 @@ impl<'a> FnCx<'a> {
 
     /// A temporary of the innermost open statement is made: that must be the statement the
     /// table gives the node being lowered, the one whose end ends it.
-    fn made_at(&mut self) {
+    pub(crate) fn made_at(&mut self) {
         let open = self.f.open.last().copied().unwrap_or(crate::temps::NONE);
         if self.tb().stmt_ends.of(self.f.cur) != open {
             self.fail_at(None, "a temporary outside the statement that ends it");

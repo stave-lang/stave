@@ -1,0 +1,14 @@
+//~ BORROWCHECK ok
+// A `[v; N]` (`N > 16`) temporary read within its statement, and one bound to a local read
+// across statements, both satisfy borrow tracking.
+fn peek(p: &u8) -> u8 { return *p; }
+
+fn main() -> i32 {
+    let z: u8 = 1u8;
+    let a: u8 = peek(&[z; 32][0]);
+    let arr: [u8; 32] = [z; 32];
+    let r: &u8 = &arr[0];
+    let b: u8 = *r;
+    if a == 1u8 && b == 1u8 { return 0; }
+    return 1;
+}
