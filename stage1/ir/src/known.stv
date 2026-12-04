@@ -29,6 +29,32 @@ pub fn is_contract_failed(p: PanicIds, kn: u32) -> bool {
     return kn != NONE && (kn == p.req_fail || kn == p.ens_fail);
 }
 
+pub struct SiteIds {
+    pub ens_fail: u32,
+    pub user_site: u32,
+    pub err_push: u32,
+    pub err_restart: u32,
+}
+
+impl Copy for SiteIds {}
+
+pub fn site_ids(kt: &Table) -> SiteIds {
+    return SiteIds.{
+        ens_fail: kt.find(mem.str_bytes("runtime.panic.ensures_failed")),
+        user_site: kt.find(mem.str_bytes("runtime.panic.set_user_site")),
+        err_push: kt.find(mem.str_bytes("runtime.errtrace.push")),
+        err_restart: kt.find(mem.str_bytes("runtime.errtrace.restart")),
+    };
+}
+
+// The param index a call passes a site row in, or NONE.
+pub fn site_param(s: SiteIds, kn: u32) -> u32 {
+    if kn != NONE && (kn == s.ens_fail || kn == s.user_site || kn == s.err_push || kn == s.err_restart) {
+        return 0;
+    }
+    return NONE;
+}
+
 pub struct Table {
     path_off: vec.Vec<u32>,
     path: vec.Vec<u8>,

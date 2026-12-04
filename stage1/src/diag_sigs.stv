@@ -6,6 +6,7 @@ import ast;
 import consteval;
 import decls;
 import diag;
+import diag_kinds;
 import diag_names;
 import generated.terminals;
 import intern;
@@ -201,8 +202,8 @@ pub fn fn_clauses(out: &mut vec.Vec<u8>, tab: &types.Table, t: u32) {
     }
 }
 
-// The Stave spelling of type t (stage0's `types::display`).
-pub fn display(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], t: u32) {
+// The Stave spelling of type t (stage0's `types::display`), spelling ADTs by bare name or full path.
+fn display_with(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: Option<&modules.Modules>, nm: &intern.Interned, sc: &[u32], t: u32) {
     let tab = &sg.cx.tab;
     let mut st = Disp.{ kind: vec.Vec::<u8>.new(), val: vec.Vec::<u32>.new(), depth: vec.Vec::<u32>.new() };
     st.ty(t, 0);
@@ -272,8 +273,13 @@ pub fn display(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
                 if n - 1 - j > 0 { st.piece(COMMA_SP); }
             }
         } else if tag == types.TK_ADT {
-            let s = ds.name.as_slice()[a as usize];
-            if s != NONE { out.extend_from_slice(nm.tab.text(s as usize)); } else { out.push(95); }
+            match md {
+                Option.Some(m) => { diag_kinds.decl_path(out, ds, m, nm, a); }
+                Option.None => {
+                    let s = ds.name.as_slice()[a as usize];
+                    if s != NONE { out.extend_from_slice(nm.tab.text(s as usize)); } else { out.push(95); }
+                }
+            }
             let n = xs.len() / 3;
             if n > 0 {
                 push_piece(out, LT);
@@ -330,6 +336,16 @@ pub fn display(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
             push_piece(out, SELF_T);
         }
     }
+}
+
+// The Stave spelling of type t (stage0's `types::display`).
+pub fn display(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], t: u32) {
+    display_with(out, sg, ds, Option.None, nm, sc, t);
+}
+
+// The Stave spelling of type t with ADTs spelled by their full declaration path.
+pub fn display_full(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, sc: &[u32], t: u32) {
+    display_with(out, sg, ds, Option.Some(md), nm, sc, t);
 }
 
 // The end offset of global token x in its file f.

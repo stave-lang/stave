@@ -10,7 +10,7 @@ import std.mem;
 import std.string;
 import std.vec;
 
-fn opt_args(xs: &[&str]) -> vec.Vec<Option<string.String>> {
+pub fn opt_args(xs: &[&str]) -> vec.Vec<Option<string.String>> {
     let mut out = vec.Vec::<Option<string.String>>.new();
     for i in 0..xs.len() {
         out.push(Option.Some(string.String.from_str(xs[i])));
@@ -18,7 +18,7 @@ fn opt_args(xs: &[&str]) -> vec.Vec<Option<string.String>> {
     return out;
 }
 
-fn contains_str(hay: &[u8], needle: &str) -> bool {
+pub fn contains_str(hay: &[u8], needle: &str) -> bool {
     let nd = mem.str_bytes(needle);
     if nd.len() == 0 { return true; }
     if hay.len() < nd.len() { return false; }

@@ -1,0 +1,130 @@
+// Unit tests for `form`: structural equivalence of canonical SSA bodies, commutative vs
+// non-commutative ops, constants, types (`SelfTypes`), block params, terminators, closures,
+// site-parameter elision, `same_code` fixpoint, and non-equal mutants.
+import canon;
+import form;
+import model;
+import read;
+import test_wcheck;
+import prims.ragged;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn load(src: &str) -> model.Module {
+    let ld = read.read(mem.str_bytes(src));
+    debug.assert(ld.errs.len() == 0, "test_form: input rejected");
+    return ld.m;
+}
+
+fn load_canon(src: &str) -> model.Module {
+    let mut m = load(src);
+    canon.canon(&mut m);
+    return m;
+}
+
+fn plain(m: &model.Module, f: u32) -> vec.Vec<u8> {
+    let s = form.no_self_types();
+    let cx = form.empty_callees();
+    return form.form(m, f, &s, &cx).unwrap().text;
+}
+
+fn has(hay: &[u8], needle: &str) -> bool {
+    return test_wcheck.contains_bytes(hay, mem.str_bytes(needle));
+}
+
+const CALLS: &str = "stave.ir 4 \"x86_64-linux-v2\" debug checked\ntype t0 int s 64\nsite 0 \"src/a.stv\" 1 1 app.a\nsite 1 \"src/b.stv\" 7 3 app.b\nfn @0 app.a(t0) -> t0 site 0 {\nb0(%0: t0):\n  %1 = add t0 %0 1 !0\n  %2 = call t0 @2 %1 !0\n  ret %2\n}\nfn @1 app.b(t0) -> t0 site 1 {\nb0(%0: t0):\n  %1 = add t0 %0 1 !1\n  %2 = call t0 @2 %1 !1\n  ret %2\n}\nfn @2 app.c(t0) -> t0 {\nb0(%0: t0):\n  %1 = add t0 %0 2 !0\n  %2 = call t0 @2 %1 !0\n  ret %2\n}\nfn @3 app.d(t0) -> t0 {\nb0(%0: t0):\n  %1 = add t0 %0 1 !0\n  %2 = call t0 @3 %1 !0\n  ret %2\n}\nfn @4 app.e(t0) -> t0 {\nb0(%0: t0):\n  %1 = add t0 %0 1 !0\n  %2 = call t0 @4 %1 !0\n  ret %2\n}\nfn @5 app.f(t0) -> t0 {\nb0(%0: t0):\n  %1 = add t0 %0 1 !0\n  %2 = call t0 @0 %1 !0\n  ret %2\n}\n";
+
+test fn name_instance_and_sites_are_omitted() {
+    let m = load(CALLS);
+    let t0 = plain(&m, 0);
+    let t1 = plain(&m, 1);
+    debug.assert(t0.as_slice().eq(t1.as_slice()), "same body with different names and sites");
+    debug.assert(!has(t0.as_slice(), "app.a") && !has(t0.as_slice(), "!"), "no name or site");
+    let head = mem.str_bytes("fn(t0) -> t0\n");
+    debug.assert(t0.as_slice()[0..head.len()].eq(head), "header");
+    debug.assert(!t0.as_slice().eq(plain(&m, 2).as_slice()), "different literal");
+    debug.assert(!t0.as_slice().eq(plain(&m, 5).as_slice()), "different callee");
+    let t3 = plain(&m, 3);
+    debug.assert(t3.as_slice().eq(plain(&m, 4).as_slice()), "self calls match");
+    debug.assert(has(t3.as_slice(), "call t0 @self %1"), "@self spelled");
+}
+
+test fn alpha_equivalent_ssa_bodies_and_block_params() {
+    let src = "stave.ir 4 \"x86_64-linux-v2\" debug checked\ntype t0 int s 64\ntype t1 bool\nfn @0 app.p(t0, t0) -> t0 {\nb0(%10: t0, %20: t0):\n  %30 = lt t1 %10 %20\n  cbr %30 b5(%10) b9(%20)\nb9(%40: t0):\n  %50 = add.wrap t0 %40 7\n  br b7(%50)\nb5(%60: t0):\n  %70 = add.wrap t0 %60 7\n  br b7(%70)\nb7(%80: t0):\n  ret %80\n}\nfn @1 app.q(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 %1\n  cbr %2 b2(%0) b1(%1)\nb1(%3: t0):\n  %4 = add.wrap t0 %3 7\n  br b3(%4)\nb2(%5: t0):\n  %6 = add.wrap t0 %5 7\n  br b3(%6)\nb3(%7: t0):\n  ret %7\n}\nfn @2 app.mut_param(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 %1\n  cbr %2 b2(%1) b1(%0)\nb1(%3: t0):\n  %4 = add.wrap t0 %3 7\n  br b3(%4)\nb2(%5: t0):\n  %6 = add.wrap t0 %5 7\n  br b3(%6)\nb3(%7: t0):\n  ret %7\n}\n";
+    let m = load_canon(src);
+    debug.assert(plain(&m, 0).as_slice().eq(plain(&m, 1).as_slice()), "alpha-equivalent after canon");
+    debug.assert(!plain(&m, 0).as_slice().eq(plain(&m, 2).as_slice()), "swapped branch args differ");
+}
+
+test fn operand_order_ops_constants_and_terminators() {
+    let src = "stave.ir 4 \"x86_64-linux-v2\" debug checked\ntype t0 int s 64\ntype t1 float 64\ntype t2 float b16\nstr s0 \"hi\"\nstr s1 \"lo\"\nfn @0 app.add_xy(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add t0 %0 %1\n  ret %2\n}\nfn @1 app.add_yx(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add t0 %1 %0\n  ret %2\n}\nfn @2 app.sub_xy(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = sub t0 %0 %1\n  ret %2\n}\nfn @3 app.sub_yx(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = sub t0 %1 %0\n  ret %2\n}\nfn @4 app.consts_a(t0) -> t1 {\nb0(%0: t0):\n  switch %0 0:b1() -1:b2() _:b3()\nb1():\n  %1 = add t1 0x3ff0000000000000 0x4000000000000000\n  ret %1\nb2():\n  %2 = cast.round t1 bf16 0x3f80\n  ret %2\nb3():\n  unreachable\n}\nfn @5 app.consts_b(t0) -> t1 {\nb0(%0: t0):\n  switch %0 0:b1() -1:b2() _:b3()\nb1():\n  %1 = add t1 0x3ff0000000000000 0x4000000000000000\n  ret %1\nb2():\n  %2 = cast.round t1 bf16 0x3f80\n  ret %2\nb3():\n  unreachable\n}\nfn @6 app.consts_mut(t0) -> t1 {\nb0(%0: t0):\n  switch %0 0:b1() -2:b2() _:b3()\nb1():\n  %1 = add t1 0x3ff0000000000000 0x4000000000000000\n  ret %1\nb2():\n  %2 = cast.round t1 bf16 0x3f80\n  ret %2\nb3():\n  unreachable\n}\n";
+    let m = load_canon(src);
+    debug.assert(!plain(&m, 0).as_slice().eq(plain(&m, 1).as_slice()), "swapped add operands differ in form");
+    debug.assert(!plain(&m, 2).as_slice().eq(plain(&m, 3).as_slice()), "non-commutative sub differs");
+    debug.assert(!plain(&m, 0).as_slice().eq(plain(&m, 2).as_slice()), "add vs sub differs");
+    debug.assert(plain(&m, 4).as_slice().eq(plain(&m, 5).as_slice()), "switch + float/bf16/unreachable match");
+    debug.assert(!plain(&m, 4).as_slice().eq(plain(&m, 6).as_slice()), "mutated switch case differs");
+}
+
+test fn closures_headers_and_site_param() {
+    let src = "stave.ir 4 \"x86_64-linux-v2\" debug lowered\ntype t0 int s 64\ntype t1 int u 32\nsite 0 \"src/a.stv\" 2 1 app.a\nsite 1 \"src/b.stv\" 9 1 app.b\nfn @0 runtime.panic.set_user_site(t1) known\nfn @1 app.a(t0) -> t0 needs(avx2) {\nb0(%0: t0):\n  call () @0 0 !0\n  %1 = call t0 @1.0 %0 !0\n  ret %1\n}\nfn @1.0 app.a(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul.wrap t0 %0 2\n  ret %1\n}\nfn @2 app.b(t0) -> t0 needs(avx2) {\nb0(%0: t0):\n  call () @0 1 !1\n  %1 = call t0 @2.0 %0 !1\n  ret %1\n}\nfn @2.0 app.b(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul.wrap t0 %0 2\n  ret %1\n}\nfn @3 app.c(t0) -> t0 {\nb0(%0: t0):\n  call () @0 1 !1\n  %1 = call t0 @3.0 %0 !1\n  ret %1\n}\nfn @3.0 app.c(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul.wrap t0 %0 2\n  ret %1\n}\n";
+    let m = load(src);
+    let cls = form.closures_of(&m, 1);
+    debug.assert(cls.len() == 1 && cls.as_slice()[0] == 2, "closures_of");
+    let e = form.env();
+    let s = form.no_self_types();
+    let cx = form.empty_callees();
+    debug.assert(form.form_in(&e, &m, 0, &s, &cx).is_none(), "bodiless fn has no form");
+    let f1 = form.form_in(&e, &m, 1, &s, &cx).unwrap();
+    let f2 = form.form_in(&e, &m, 3, &s, &cx).unwrap();
+    let f3 = form.form_in(&e, &m, 5, &s, &cx).unwrap();
+    debug.assert(f1.text.as_slice().eq(f2.text.as_slice()), "site arg elided and closures match");
+    debug.assert(f1.size == 5, "size counts blocks and instructions of fn and closure");
+    debug.assert(has(f1.text.as_slice(), "call () @0 site\n"), "site param spelled site");
+    debug.assert(has(f1.text.as_slice(), "@self.0") && has(f1.text.as_slice(), "closure 0(t0) -> t0\n"), "closure relative");
+    debug.assert(!f1.text.as_slice().eq(f3.text.as_slice()), "needs(avx2) header distinguishes form");
+}
+
+test fn self_types_and_methods_up_to_self() {
+    let src = "stave.ir 4 \"x86_64-linux-v2\" debug checked\ndecl d0 struct app.A\ndecl d1 struct app.B\ntype t0 int s 64\ntype t1 adt d0\ntype t2 adt d1\ntype t3 ref t1\ntype t4 ref t2\nshape t1 struct t0\nshape t2 struct t0\nfn @0 app.A.get(t3) -> t0 {\nb0(%0: t3):\n  %1 = load t1 %0\n  %2 = get t0 %1 0\n  ret %2\n}\nfn @1 app.A.twice<t0>(t3) -> t0 {\nb0(%0: t3):\n  %1 = call t0 @0 %0\n  %2 = add t0 %1 %1\n  ret %2\n}\nfn @2 app.B.get(t4) -> t0 {\nb0(%0: t4):\n  %1 = load t2 %0\n  %2 = get t0 %1 0\n  ret %2\n}\nfn @3 app.B.twice<t0>(t4) -> t0 {\nb0(%0: t4):\n  %1 = call t0 @2 %0\n  %2 = add t0 %1 %1\n  ret %2\n}\nfn @4 app.B.other(t3) -> t0 {\nb0(%0: t3):\n  %1 = call t0 @0 %0\n  %2 = add t0 %1 %1\n  ret %2\n}\n";
+    let m = load(src);
+    debug.assert(!plain(&m, 0).as_slice().eq(plain(&m, 2).as_slice()), "concrete forms differ");
+    let mut cx = form.empty_callees();
+    cx.self_ty.extend_from_slice(&[1u32, 1, 2, 2, 2]);
+    cx.impl_args.extend_from_slice(&[0u32, 0, 0, 0, 0]);
+    cx.label.push_row(mem.str_bytes("-.get"));
+    cx.label.push_row(mem.str_bytes("-.twice"));
+    cx.label.push_row(mem.str_bytes("-.get"));
+    cx.label.push_row(mem.str_bytes("-.twice"));
+    cx.label.push_row(mem.str_bytes("-.other"));
+    let sa = form.SelfTypes.new(&m, 1);
+    let sb = form.SelfTypes.new(&m, 2);
+    let a0 = form.form(&m, 0, &sa, &cx).unwrap().text;
+    let b0 = form.form(&m, 2, &sb, &cx).unwrap().text;
+    debug.assert(a0.as_slice().eq(b0.as_slice()), "ref Self methods match");
+    debug.assert(has(a0.as_slice(), "fn((ref Self)) -> t0\n"), "(ref Self) spelled");
+    let a1 = form.form(&m, 1, &sa, &cx).unwrap().text;
+    let b1 = form.form(&m, 3, &sb, &cx).unwrap().text;
+    let b4 = form.form(&m, 4, &sb, &cx).unwrap().text;
+    debug.assert(a1.as_slice().eq(b1.as_slice()), "Self method calls match");
+    debug.assert(has(a1.as_slice(), "@Self.-.get"), "@Self.-.get spelled");
+    debug.assert(!a1.as_slice().eq(b4.as_slice()), "method of another type differs");
+}
+
+test fn same_code_joins_equal_callee_chains() {
+    let src = "stave.ir 4 \"x86_64-linux-v2\" debug checked\ntype t0 int s 64\nfn @0 app.f1(t0) -> t0 {\nb0(%0: t0):\n  %1 = call t0 @2 %0\n  ret %1\n}\nfn @1 app.f2(t0) -> t0 {\nb0(%0: t0):\n  %1 = call t0 @3 %0\n  ret %1\n}\nfn @2 app.g1(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul t0 %0 3\n  ret %1\n}\nfn @3 app.g2(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul t0 %0 3\n  ret %1\n}\nfn @4 app.f3(t0) -> t0 {\nb0(%0: t0):\n  %1 = call t0 @5 %0\n  ret %1\n}\nfn @5 app.g3(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul t0 %0 4\n  ret %1\n}\n";
+    let m = load(src);
+    debug.assert(!plain(&m, 0).as_slice().eq(plain(&m, 1).as_slice()), "plain forms differ before same_code");
+    let all = [0u32, 1, 2, 3, 4, 5];
+    let same = form.same_code(&m, &all);
+    debug.assert(same.as_slice().eq(&[0u32, 0, 2, 2, 4, 5]), "same_code classes");
+    let mut cx = form.empty_callees();
+    cx.same = same;
+    let s = form.no_self_types();
+    let w0 = form.form(&m, 0, &s, &cx).unwrap().text;
+    let w1 = form.form(&m, 1, &s, &cx).unwrap().text;
+    let w4 = form.form(&m, 4, &s, &cx).unwrap().text;
+    debug.assert(w0.as_slice().eq(w1.as_slice()), "equal after same_code");
+    debug.assert(!w0.as_slice().eq(w4.as_slice()), "distinct leaf callee stays distinct");
+}

@@ -8,6 +8,7 @@ import grammar;
 import model;
 import types;
 import generated.ir_text_terminals;
+import prims.ragged;
 import std.idx;
 import std.vec;
 
@@ -142,7 +143,7 @@ pub fn push_inst(o: &mut vec.Vec<u8>, parts: &[u32]) {
     }
 }
 
-fn push_features(o: &mut vec.Vec<u8>, set: u64, sep: &str) {
+pub fn push_features(o: &mut vec.Vec<u8>, set: u64, sep: &str) {
     let gen = features.maximal(set);
     let mut first = true;
     for f in 0..features.COUNT {
@@ -153,8 +154,18 @@ fn push_features(o: &mut vec.Vec<u8>, set: u64, sep: &str) {
     }
 }
 
-// The TypeKey text of type t.
-pub fn key_text(m: &model.Module, t: u32, o: &mut vec.Vec<u8>) {
+pub fn spell_ty(map: &[u32], text: &ragged.Ragged<u8>, t: u32, o: &mut vec.Vec<u8>) {
+    let ti = t as usize;
+    if ti < map.len() && map[ti] != NONE {
+        o.extend_from_slice(text.row(map[ti] as usize));
+    } else {
+        o.push(116);
+        bytes.push_u32(o, t);
+    }
+}
+
+// The TypeKey text of type t, spelling component types from `map`/`text` when mapped.
+pub fn key_text_with(m: &model.Module, t: u32, map: &[u32], text: &ragged.Ragged<u8>, o: &mut vec.Vec<u8>) {
     let tab = &m.types;
     let tag = tab.tag_of(t);
     let a = tab.a_of(t);
@@ -172,26 +183,29 @@ pub fn key_text(m: &model.Module, t: u32, o: &mut vec.Vec<u8>) {
     } else if tag == types.TK_STR {
         bytes.push_str(o, "str");
     } else if tag == types.TK_REF {
-        bytes.push_str(o, if a == 1 then "ref mut t" else "ref t");
-        bytes.push_u32(o, b);
+        bytes.push_str(o, if a == 1 then "ref mut " else "ref ");
+        spell_ty(map, text, b, o);
     } else if tag == types.TK_PTR {
-        bytes.push_str(o, if a == 1 then "ptr mut t" else "ptr const t");
-        bytes.push_u32(o, b);
+        bytes.push_str(o, if a == 1 then "ptr mut " else "ptr const ");
+        spell_ty(map, text, b, o);
     } else if tag == types.TK_ARRAY {
-        bytes.push_str(o, "array t");
-        bytes.push_u32(o, a);
+        bytes.push_str(o, "array ");
+        spell_ty(map, text, a, o);
         o.push(32);
         bytes.push_u64(o, ((xs[1] as u64) << 32) | (xs[2] as u64));
     } else if tag == types.TK_SLICE {
-        bytes.push_str(o, "slice t");
-        bytes.push_u32(o, a);
+        bytes.push_str(o, "slice ");
+        spell_ty(map, text, a, o);
         if b != 0 || xs.len() > 0 {
             bytes.push_str(o, " align ");
             bytes.push_u32(o, b);
         }
     } else if tag == types.TK_TUPLE {
         bytes.push_str(o, "tuple");
-        push_types(o, xs);
+        for i in 0..xs.len() {
+            o.push(32);
+            spell_ty(map, text, xs[i], o);
+        }
     } else if tag == types.TK_ADT {
         bytes.push_str(o, "adt d");
         bytes.push_u32(o, a);
@@ -199,8 +213,7 @@ pub fn key_text(m: &model.Module, t: u32, o: &mut vec.Vec<u8>) {
         while k + 2 < xs.len() {
             o.push(32);
             if xs[k] == types.GA_TYPE {
-                o.push(116);
-                bytes.push_u32(o, xs[k + 1]);
+                spell_ty(map, text, xs[k + 1], o);
             } else if xs[k] == types.GA_VALUE {
                 bytes.push_u64(o, ((xs[k + 1] as u64) << 32) | (xs[k + 2] as u64));
             } else {
@@ -212,17 +225,20 @@ pub fn key_text(m: &model.Module, t: u32, o: &mut vec.Vec<u8>) {
     } else if tag == types.TK_FN {
         bytes.push_str(o, "fntype");
         let np = a as usize;
-        push_types(o, &xs[0..np]);
-        bytes.push_str(o, " -> t");
-        bytes.push_u32(o, xs[np]);
+        for i in 0..np {
+            o.push(32);
+            spell_ty(map, text, xs[i], o);
+        }
+        bytes.push_str(o, " -> ");
+        spell_ty(map, text, xs[np], o);
         let set = ((xs[np + 1] as u64) << 32) | (xs[np + 2] as u64);
         if features.maximal(set) != 0 {
             o.push(32);
             push_features(o, set, " ");
         }
     } else if tag == types.TK_VECTOR {
-        bytes.push_str(o, "vec t");
-        bytes.push_u32(o, a);
+        bytes.push_str(o, "vec ");
+        spell_ty(map, text, a, o);
         o.push(32);
         bytes.push_u32(o, b);
     } else {
@@ -231,6 +247,12 @@ pub fn key_text(m: &model.Module, t: u32, o: &mut vec.Vec<u8>) {
         o.push(32);
         bytes.push_u32(o, b);
     }
+}
+
+// The TypeKey text of type t.
+pub fn key_text(m: &model.Module, t: u32, o: &mut vec.Vec<u8>) {
+    let empty = ragged.Ragged::<u8>.new();
+    key_text_with(m, t, &[], &empty, o);
 }
 
 fn stack(m: &model.Module, o: &mut vec.Vec<u8>) {

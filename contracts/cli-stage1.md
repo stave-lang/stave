@@ -44,6 +44,18 @@ The stage1 fmt gate (`tools/ci-step/run.sh stage1-fmt-gate`) holds both runs, `-
 writing, to stage0's stdout, stderr, exit status, and written bytes over every `.stv` file of
 `std`, `runtime`, `stage1`, `tests`, and `bench`, and the written trees to a fixed point.
 
+**`stage1 dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE |
+--write-baseline FILE]`** (the stage1 binary's duplicate detector, run directly; `stave dup` stays
+stage0's): [cli.md](cli.md) `stave dup`, byte for byte. Checks the program as `stave check` does,
+lowers every fn instance with a checked body to canonical `lowered` IR, groups fns by exact and
+up-to-`Self` duplicate forms (`stage1/ir` `form`: `same_code` callee fixpoint, closures included,
+conflicting generic fns and `test fn`s excluded, default `--min-size 5`, `--all` keeping built-in
+classes), and collects re-declared `const`s and `const` aliases (`stage1/src/dup.stv`). `--json`,
+`--baseline FILE`, and `--write-baseline FILE` exclude each other; `-h`/`--help` prints a usage
+line; messages use the `stage1:` prefix as `stage1 fmt` does; exit codes are 0 ok / baseline
+written, 1 compile diagnostics or new duplicates not in `FILE`, 2 bad command line / I/O /
+unsupported target or construct, 3 internal compiler error.
+
 **`stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
 [--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer, run directly; `stave ir opt` stays
 stage0's base passes): loads FILE with stage1's IR library (checked-ir.md "Loading" steps 1–3 and step 5, the bounds audit below level `opt`);

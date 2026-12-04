@@ -38,6 +38,7 @@ import diag_tc;
 import dump;
 import dump_lir;
 import dump_mir;
+import dup_cmd;
 import effects_ir;
 import files;
 import fmt_cmd;
@@ -104,10 +105,7 @@ struct Cli {
 }
 
 fn arg(i: usize) -> string.String {
-    return match env.arg(i) {
-        Option.Some(s) => s,
-        Option.None => string.String.new(),
-    };
+    return dup_cmd.arg(i);
 }
 
 // Splits `--flag=value` into the flag and Some(value).
@@ -204,73 +202,6 @@ fn parse_args(cli: &mut Cli) -> Result<(), string.String> {
     return Result.Ok(());
 }
 
-// The target's name and arch table, or None if stage1 cannot build it.
-fn target_of(t: &str) -> Option<files.Target> {
-    let b = mem.str_bytes(t);
-    let x86 = "x86_64-linux";
-    let a64 = "aarch64-linux";
-    let name = if text.eq_str(b, "x86_64-linux") || text.eq_str(b, "x86_64-linux-v2") then "x86_64-linux-v2" else if text.eq_str(b, "x86_64-linux-v3") then "x86_64-linux-v3" else if text.eq_str(b, "x86_64-linux-v4") then "x86_64-linux-v4" else if text.eq_str(b, "aarch64-linux") then "aarch64-linux" else if text.eq_str(b, "aarch64-linux+sve") then "aarch64-linux+sve" else if text.eq_str(b, "aarch64-linux+sve2") then "aarch64-linux+sve2" else "";
-    let nb = mem.str_bytes(name);
-    if nb.len() == 0 { return Option.None; }
-    let alias = if nb[0] == 120 then x86 else a64;
-    return Option.Some(files.Target.{ name: string.String.from_str(name), alias: string.String.from_str(alias) });
-}
-
-fn is_library_dir(d: &str) -> bool {
-    let s = paths.join(d, "std");
-    let core = paths.join(s.as_str(), "core.stv");
-    let rt = paths.join(d, "runtime");
-    return files.is_file(core.as_str()) && files.is_dir(rt.as_str());
-}
-
-// The library directory: `$STAVE_STD_DIR` when set and not empty, else `<prefix>/lib/stave`
-// for a binary in `<prefix>/bin`, else the nearest ancestor of the binary's directory that holds
-// a `Cargo.toml` and is a library directory.
-fn library_dir() -> Result<string.String, string.String> {
-    match env.var("STAVE_STD_DIR") {
-        Option.Some(v) => {
-            if v.len() > 0 {
-                if is_library_dir(v.as_str()) { return Result.Ok(v); }
-                return Result.Err(f"STAVE_STD_DIR={v}: not a Stave library directory (needs std/core.stv and runtime/)");
-            }
-        }
-        Option.None => {}
-    }
-    let exe = arg(0);
-    let exe_dir = paths.parent(exe.as_str());
-    if exe_dir.len() > 0 {
-        let prefix = paths.parent(exe_dir.as_str());
-        let lib = paths.join(prefix.as_str(), "lib");
-        let d = paths.join(lib.as_str(), "stave");
-        if is_library_dir(d.as_str()) { return Result.Ok(d); }
-    }
-    let mut a = exe_dir;
-    loop {
-        let cargo = paths.join(a.as_str(), "Cargo.toml");
-        if files.is_file(cargo.as_str()) && is_library_dir(a.as_str()) { return Result.Ok(a); }
-        let ab = a.as_bytes();
-        if ab.len() == 0 || (ab.len() == 1 && ab[0] == 47) { break; }
-        a = paths.parent(a.as_str());
-    }
-    return Result.Err(string.String.from_str("cannot find the shipped std and runtime (set STAVE_STD_DIR=DIR with DIR/std and DIR/runtime)"));
-}
-
-// stage0's root rule: a `.stv` file, or a directory with a `stave.toml`.
-fn check_root(root: &str) -> Result<(), string.String> {
-    match io.kind(root) {
-        Result.Ok(k) => {
-            if k.is_file() {
-                if paths.has_extension(root, "stv") { return Result.Ok(()); }
-                return Result.Err(f"{root}: not a .stv file");
-            }
-            let m = paths.join(root, "stave.toml");
-            if files.is_file(m.as_str()) { return Result.Ok(()); }
-            return Result.Err(f"{root}: not a package (no stave.toml)");
-        }
-        Result.Err(e) => { return Result.Err(f"{root}: {e}"); }
-    }
-}
-
 fn write_dump(dir: &str, name: &str, bytes: &[u8]) -> i32 {
     let path = paths.join(dir, name);
     match io.write_file(path.as_str(), bytes) {
@@ -280,35 +211,29 @@ fn write_dump(dir: &str, name: &str, bytes: &[u8]) -> i32 {
     return EXIT_OK;
 }
 
-// The directory diagnostic paths are relative to: the root package's, or the parent of a root
-// `.stv` file.
-fn root_dir(root: &str) -> string.String {
-    if paths.has_extension(root, "stv") && files.is_file(root) { return paths.parent(root); }
-    return string.String.from_str(root);
-}
-
 fn main() -> i32 {
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "ir") { return ir_cmd.run(); }
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "fmt") { return fmt_cmd.run(); }
+    if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "dup") { return dup_cmd.run(); }
     let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_lir: false, want_diags: false };
     match parse_args(&mut cli) {
         Result.Ok(_) => {}
         Result.Err(m) => { return usage(m.as_str()); }
     }
     let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
-    match target_of(cli.target.as_str()) {
+    match dup_cmd.target_of(cli.target.as_str()) {
         Option.Some(t) => { target = t; }
         Option.None => {
             let t = cli.target.as_str();
             return usage(f"target {t} is not supported by stage1");
         }
     }
-    match check_root(cli.root.as_str()) {
+    match dup_cmd.check_root(cli.root.as_str()) {
         Result.Ok(_) => {}
         Result.Err(m) => { return usage(m.as_str()); }
     }
     let mut lib = string.String.new();
-    match library_dir() {
+    match dup_cmd.library_dir() {
         Result.Ok(d) => { lib = d; }
         Result.Err(m) => { return usage(m.as_str()); }
     }
@@ -376,7 +301,7 @@ fn main() -> i32 {
         holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree, typing.as_slice());
         diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, &set, &toks, &cut);
     }
-    let ft = diag_out.file_table(&fl, root_dir(cli.root.as_str()).as_str());
+    let ft = diag_out.file_table(&fl, dup_cmd.root_dir(cli.root.as_str()).as_str());
     if cli.dump_dir.len() > 0 {
         match io.create_dir_all(cli.dump_dir.as_str()) {
             Result.Ok(_) => {}
