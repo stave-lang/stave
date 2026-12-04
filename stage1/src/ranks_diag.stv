@@ -9,6 +9,7 @@ import cg_meta_st;
 import consteval;
 import decls;
 import diag;
+import diag_borrow_sub;
 import diag_sigs;
 import files;
 import generated.node_kinds;
@@ -379,10 +380,6 @@ fn held_text(out: &mut vec.Vec<u8>, lp: &mir_locks.LockProg, sg: &sigs.Sigs, ds:
     }
 }
 
-fn same_span(a: (u32, u32, u32), b: (u32, u32, u32)) -> bool {
-    return a.0 == b.0 && a.1 == b.1 && a.2 == b.2;
-}
-
 pub fn emit_report(d: &mut diag.Diags, g: &cg_meta_st.RankGraph, lp: &mir_locks.LockProg, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, at_node: u32, primary: (u32, u32, u32), has_inner: bool, lock_ty: u32, rank: u64, held: &HeldLock, edges: &[u32], callers: &[u32], join: bool, case_name: &str) {
     let sc = [0u32, 0u32, 0u32, 0u32];
     let mut fn_buf = vec.Vec::<u8>.new();
@@ -401,7 +398,7 @@ pub fn emit_report(d: &mut diag.Diags, g: &cg_meta_st.RankGraph, lp: &mir_locks.
     d.arg("rank", rank_buf.as_slice());
     d.arg("held", held_buf.as_slice());
     d.arg("held_rank", hrank_buf.as_slice());
-    if !same_span(held.span, primary) && !has_inner {
+    if !diag_borrow_sub.span_eq(held.span, primary) && !has_inner {
         d.role("held", held.span.0, held.span.1, held.span.2);
     }
     for j in 0..edges.len() {
@@ -429,7 +426,7 @@ pub fn emit_opaque(d: &mut diag.Diags, g: &cg_meta_st.RankGraph, lp: &mir_locks.
     d.arg("rank", mem.str_bytes("0"));
     d.arg("held", held_buf.as_slice());
     d.arg("held_rank", hrank_buf.as_slice());
-    if !same_span(held.span, primary) && !has_inner {
+    if !diag_borrow_sub.span_eq(held.span, primary) && !has_inner {
         d.role("held", held.span.0, held.span.1, held.span.2);
     }
     d.end(primary.0, primary.1, primary.2);
