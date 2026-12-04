@@ -20,6 +20,7 @@ import intern;
 import items;
 import kinds;
 import lex;
+import main;
 import mb;
 import mir;
 import mir_ext;
@@ -62,7 +63,7 @@ struct Run {
     json: vec.Vec<u8>,
 }
 
-fn compile_and_check_target(src: &str, x86: bool) -> Run {
+fn make_rank_kit(src: &str) -> test_kit.Out {
     let mut k = test_kit.kit();
     let mp = k.package("main", false, true, false);
     let rp = k.package("runtime", true, false, true);
@@ -82,7 +83,11 @@ fn compile_and_check_target(src: &str, x86: bool) -> Run {
     k.file(sp, "sync", STD_SYNC);
     k.file(sp, "thread", STD_THREAD);
     k.file(sp, "vec", STD_VEC);
-    let o = k.run();
+    return k.run();
+}
+
+fn compile_and_check_target(src: &str, x86: bool) -> Run {
+    let o = make_rank_kit(src);
     let mut d = diag.Diags.new();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
@@ -369,4 +374,60 @@ test fn dispatch_arch_unused_drops_spec_limit_cover_and_own_order() {
     let r17 = compile_and_check(p17);
     let exp17 = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":16,\"col\":5,\"len\":8,\"offset\":484},\"related\":[{\"span\":{\"file\":\"main\",\"line\":16,\"col\":5,\"len\":8,\"offset\":484},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":15,\"col\":9,\"len\":2,\"offset\":464},\"label\":\"`MutexGuard<u32, 2>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":9,\"col\":39,\"len\":7,\"offset\":321},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":6,\"col\":23,\"len\":1,\"offset\":210},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":5,\"col\":28,\"len\":4,\"offset\":178},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
     debug.assert(r17.eq_json(exp17), "p17 cover_map overwrite + T_KW_SELF matches Stage0 JSON exactly");
+}
+
+fn full_check_kit(src: &str, target: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
+    let o = make_rank_kit(src);
+    return main.check_loaded(&o.fl, &o.set, "", target, is_build, true);
+}
+
+fn full_check_disk(prefix: &str, rel: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
+    let std_p = f"{prefix}std";
+    let rt_p = f"{prefix}runtime";
+    let path = f"{prefix}{rel}";
+    let tgt = files.Target.{ name: string.String.from_str("x86_64-linux-v2"), alias: string.String.from_str("x86_64-linux") };
+    let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let root = paths.parent(path.as_str());
+    return main.check_loaded(&fl, &set, root.as_str(), "x86_64-linux", is_build, true);
+}
+
+test fn end_to_end_pipeline_ranks_and_borrow_parity() {
+    let both_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nfn main() {\n    let g = HI.lock();\n    let _a = LO.lock();\n    scope { spawn { let _b = LO.lock(); } }\n    let _v = *g.get();\n}\n";
+    let exp_both = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":6,\"col\":14,\"len\":9,\"offset\":187},\"related\":[{\"span\":{\"file\":\"main\",\"line\":6,\"col\":14,\"len\":9,\"offset\":187},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":5,\"col\":9,\"len\":1,\"offset\":159},\"label\":\"`MutexGuard<u32, 2>` held from here\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n{\"kind\":\"diagnostic\",\"code\":\"E1406\",\"severity\":\"error\",\"message\":\"`main.main` waits for threads that acquire `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2)\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":7,\"col\":43,\"len\":1,\"offset\":240},\"related\":[{\"span\":{\"file\":\"main\",\"line\":7,\"col\":43,\"len\":1,\"offset\":240},\"label\":\"threads joined here\"},{\"span\":{\"file\":\"main\",\"line\":5,\"col\":9,\"len\":1,\"offset\":159},\"label\":\"`MutexGuard<u32, 2>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":33,\"len\":4,\"offset\":230},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before the join, or give `Mutex<u32, 1>` a rank above 2\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    let (c_chk, j_chk) = full_check_kit(both_src, "x86_64-linux", false);
+    let (c_bld, j_bld) = full_check_kit(both_src, "x86_64-linux", true);
+    debug.assert(c_chk == 1 && j_chk.as_slice().eq(mem.str_bytes(exp_both)), "check pipeline emits exact Stage0 JSON for E1405 + E1406");
+    debug.assert(c_bld == 1 && j_bld.as_slice().eq(mem.str_bytes(exp_both)), "build pipeline emits exact Stage0 JSON for E1405 + E1406");
+
+    let arch_src = "import std.sync;\nstatic M4: sync.Mutex<u32, 4> = sync.Mutex::<u32, 4>.new(1);\nfn arm_locks(x: u32) -> u32 { let g = M4.lock(); return x + *g.get(); }\nfn arm_base(x: u32) -> u32 { return x + 2; }\ndispatch fn half(x: u32) -> u32 { sve => arm_locks, _ => arm_base, }\nfn main() -> u32 { let g = M4.lock(); return half(10) + *g.get(); }\n";
+    let (c_x86, j_x86) = full_check_kit(arch_src, "x86_64-linux", false);
+    let (c_a64, j_a64) = full_check_kit(arch_src, "aarch64-linux", false);
+    debug.assert(c_x86 == 0 && j_x86.len() == 0, "main pipeline passes x86=true to ranks and skips sve arm");
+    debug.assert(c_a64 == 1 && test_kit.has(j_a64.as_slice(), "\"code\":\"E1405\""), "main pipeline passes x86=false on aarch64 and flags sve arm");
+
+    let e0501_and_rank = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nfn escape(m: &sync.Mutex<u32, 1>) -> u32 {\n    let zero: u32 = 0;\n    let mut p: &u32 = &zero;\n    {\n        let r = m.lock();\n        p = r.get();\n    }\n    return *p;\n}\nfn main() {\n    let g = HI.lock();\n    let _a = LO.lock();\n    let _v = *g.get();\n}\n";
+    let (c_bor, j_bor) = full_check_kit(e0501_and_rank, "x86_64-linux", false);
+    debug.assert(c_bor == 1 && test_kit.has(j_bor.as_slice(), "\"code\":\"E0501\"") && !test_kit.has(j_bor.as_slice(), "\"code\":\"E1405\""), "borrow E0501 emits and gates cascading E1405 as in Stage0");
+
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let (c_ge, j_ge) = full_check_disk(prefix, "tests/conformance/borrow/neg_e0501_guard_escape.stv", false);
+    let golden_path = f"{prefix}tests/conformance/borrow/_json/neg_e0501_guard_escape.json";
+    let mut golden = vec.Vec::<u8>.new();
+    match io.read_file(golden_path.as_str()) {
+        Result.Ok(b) => { golden = b; }
+        Result.Err(_) => { debug.assert(false, "failed to read neg_e0501_guard_escape.json"); }
+    }
+    debug.assert(c_ge == 1 && j_ge.as_slice().eq(golden.as_slice()), "full check pipeline matches Stage0 golden JSON on neg_e0501_guard_escape.stv");
+
+    let (c_vg_chk, j_vg_chk) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", false);
+    let (c_vg_bld, j_vg_bld) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", true);
+    debug.assert(c_vg_chk == 1 && test_kit.has(j_vg_chk.as_slice(), "\"code\":\"E1405\""), "check mode runs ranks without fn main");
+    debug.assert(c_vg_bld == 0 && j_vg_bld.len() == 0, "build mode skips ranks when root binary lacks fn main");
+
+    let (c_once, j_once) = full_check_disk(prefix, "tests/conformance/effects/fn_value_writes/once_ptr_store.stv", true);
+    debug.assert(c_once == 0 && !test_kit.has(j_once.as_slice(), "\"code\":\"E1405\""), "unmarked indirect Once cycle skips cascading E1405");
+
+    let (c_ok, j_ok) = full_check_disk(prefix, "tests/conformance/borrow/rank_ok.stv", true);
+    debug.assert(c_ok == 0 && j_ok.len() == 0, "clean rank_ok.stv exits 0 with zero diagnostics");
 }
