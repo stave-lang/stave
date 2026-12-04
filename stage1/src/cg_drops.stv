@@ -44,7 +44,7 @@ pub view struct In {
     pub nty: &[u32],
     pub bk: &bkinds.BKinds,
     pub pa: &layout.Parts,
-    pub ix: inst.In,
+    pub ix: &inst.In,
     pub whole_builtins: bool,
 }
 
@@ -258,7 +258,7 @@ pub fn collect_body_drops(x: &In, ds: &mut DropSt, st_ix: &mut inst.St, ranges: 
     }
     for j in 0..rows.len() {
         let r = rows[j] as usize;
-        let (ty, site) = made_value(x.fx, &x.ix, r);
+        let (ty, site) = made_value(x.fx, x.ix, r);
         if ty == NONE { continue; }
         let tok = x.fx.tok.as_slice()[r];
         let o = cg_whole.owner_of(ranges, n, tok);
@@ -362,7 +362,7 @@ pub fn plan_glue(x: &In, ds: &mut DropSt, ty: u32) -> GluePlan {
                 }
             } else if pk != PK_BUILTIN {
                 ok = false;
-            } else if x.whole_builtins || user_drop(x.sg, x.bk, &x.ix, ds, ty) {
+            } else if x.whole_builtins || user_drop(x.sg, x.bk, x.ix, ds, ty) {
                 need_drop_inst = true;
             } else {
                 set_exit = true;
@@ -400,7 +400,7 @@ pub fn held_entries(x: &In, ds: &mut DropSt, g_open: &[bool], g_gty: &[u32], g_k
     let mut kids = vec.Vec::<u32>.new();
     for i in 0..n {
         let t = i as% u32;
-        if tab.tag_of(t) != types.TK_ADT || x.ix.pkg_kind(tab.a_of(t)) != PK_BUILTIN || std_only(x.sg, &x.ix, ds, t) { continue; }
+        if tab.tag_of(t) != types.TK_ADT || x.ix.pkg_kind(tab.a_of(t)) != PK_BUILTIN || std_only(x.sg, x.ix, ds, t) { continue; }
         let b = x.bk.at(0, t);
         if b & bkinds.B_KNOWN != 0 && b & bkinds.B_DROP_IMPL == 0 { continue; }
         let gn = ds.glue.as_slice()[i];
