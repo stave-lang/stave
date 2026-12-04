@@ -1,0 +1,662 @@
+// Drop-glue collection, type/hold-depth checks, and value/frame byte-bound helpers for
+// `callgraph`.
+import ast;
+import bkinds;
+import cg_whole;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import layout;
+import lex;
+import sigs;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+// The deepest a built-in generic type may hold its type param for that bound to hold.
+const STD_HOLD_MAX: u32 = 3;
+// stage0's byte limits: a value a fn holds, and the sum of a fn's frame.
+const MAX_VALUE_BYTES: u64 = 268435456;
+const MAX_FRAME_BYTES: u64 = 704643072;
+const NO_SIZE: u64 = 0xffff_ffff_ffff_ffff;
+const SITE_UNKNOWN: u32 = 0xffff_fffe;
+const TWO: u32 = inst.TWO;
+const PK_USER: u8 = inst.PK_USER;
+pub const PK_BUILTIN: u8 = inst.PK_BUILTIN;
+
+pub view struct In {
+    pub sg: &sigs.Sigs,
+    pub ds: &decls.Decls,
+    pub tree: &ast.Ast,
+    pub t: &lex.Tokens,
+    pub fx: &tc_facts.Facts,
+    pub loc: &[u32],
+    pub nty: &[u32],
+    pub bk: &bkinds.BKinds,
+    pub pa: &layout.Parts,
+    pub ix: inst.In,
+    pub whole_builtins: bool,
+}
+
+pub struct GluePlan {
+    pub ok: bool,
+    pub std_code: bool,
+    pub set_exit: bool,
+    pub need_drop_inst: bool,
+    pub impl_node: u32,
+}
+
+pub struct DropSt {
+    pub memo: vec.Vec<u8>,
+    pub seen: vec.Vec<u32>,
+    pub stamp: u32,
+    pub stk: vec.Vec<u32>,
+    pub kids: vec.Vec<u32>,
+    pub drop_of: vec.Vec<u32>,
+    pub d_own: vec.Vec<u32>,
+    pub d_ty: vec.Vec<u32>,
+    pub d_site: vec.Vec<u32>,
+    pub d_gty: vec.Vec<u32>,
+    pub d_dead: vec.Vec<bool>,
+    pub glue: vec.Vec<u32>,
+    pub gsite: vec.Vec<u32>,
+    pub poison: bool,
+    pub grp_own: vec.Vec<u32>,
+    pub grp_ty: vec.Vec<u32>,
+    pub grp_site: vec.Vec<u32>,
+    pub grp_first: vec.Vec<u32>,
+    pub part_tys: vec.Vec<u32>,
+}
+
+impl DropSt {
+    pub fn new(nd: usize, nt: usize) -> DropSt {
+        return DropSt.{
+            memo: col.filled(nt, 0u8),
+            seen: col.filled(nt, 0u32),
+            stamp: 0,
+            stk: vec.Vec::<u32>.new(),
+            kids: vec.Vec::<u32>.new(),
+            drop_of: col.filled(nd, NONE),
+            d_own: vec.Vec::<u32>.new(),
+            d_ty: vec.Vec::<u32>.new(),
+            d_site: vec.Vec::<u32>.new(),
+            d_gty: vec.Vec::<u32>.new(),
+            d_dead: vec.Vec::<bool>.new(),
+            glue: col.filled(nt, NONE),
+            gsite: col.filled(nt, NONE),
+            poison: false,
+            grp_own: vec.Vec::<u32>.new(),
+            grp_ty: vec.Vec::<u32>.new(),
+            grp_site: vec.Vec::<u32>.new(),
+            grp_first: vec.Vec::<u32>.new(),
+            part_tys: vec.Vec::<u32>.new(),
+        };
+    }
+}
+
+// Whether type ty names only built-in types and types of built-in packages: no type of a user
+// package, no generic param or `Self`, nothing unknown.
+pub fn std_only(sg: &sigs.Sigs, ix: &inst.In, ds: &mut DropSt, ty: u32) -> bool {
+    let tab = &sg.cx.tab;
+    if ty == NONE || ty == UNK || ty == ERR || ty as usize >= tab.len() { return false; }
+    let m = ds.memo.as_slice()[ty as usize];
+    if m != 0 { return m == 1; }
+    ds.stamp = ds.stamp + 1;
+    ds.stk.clear();
+    ds.stk.push(ty);
+    ds.seen.as_mut_slice()[ty as usize] = ds.stamp;
+    let mut ok = true;
+    while ok && ds.stk.len() > 0 {
+        let x = ds.stk.as_slice()[ds.stk.len() - 1];
+        ds.stk.truncate(ds.stk.len() - 1);
+        let tag = tab.tag_of(x);
+        if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF {
+            ok = false;
+        } else if tag == types.TK_ADT && ix.pkg_kind(tab.a_of(x)) != PK_BUILTIN {
+            ok = false;
+        } else if tag == types.TK_ADT || tag == types.TK_ARRAY {
+            let xs = tab.x(x);
+            let mut k: usize = 0;
+            while k + 3 <= xs.len() {
+                if xs[k] == types.GA_PARAM || xs[k] == types.GA_ERROR { ok = false; }
+                k = k + 3;
+            }
+        }
+        if !ok { break; }
+        tab.kids(x, &mut ds.kids);
+        for j in 0..ds.kids.len() {
+            let c = ds.kids.as_slice()[j];
+            if c as usize >= tab.len() {
+                ok = false;
+            } else if ds.seen.as_slice()[c as usize] != ds.stamp {
+                ds.seen.as_mut_slice()[c as usize] = ds.stamp;
+                ds.stk.push(c);
+            }
+        }
+    }
+    ds.memo.as_mut_slice()[ty as usize] = if ok then 1u8 else 2u8;
+    return ok;
+}
+
+// Whether type ty reaches, through its components and type arguments, a user type that needs
+// dropping, a generic param, or a type whose kinds are not known.
+pub fn user_drop(sg: &sigs.Sigs, bk: &bkinds.BKinds, ix: &inst.In, ds: &mut DropSt, ty: u32) -> bool {
+    let tab = &sg.cx.tab;
+    ds.stamp = ds.stamp + 1;
+    ds.stk.clear();
+    ds.stk.push(ty);
+    ds.seen.as_mut_slice()[ty as usize] = ds.stamp;
+    while ds.stk.len() > 0 {
+        let t = ds.stk.as_slice()[ds.stk.len() - 1];
+        ds.stk.truncate(ds.stk.len() - 1);
+        let tag = tab.tag_of(t);
+        if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF { return true; }
+        if tag == types.TK_ADT && ix.pkg_kind(tab.a_of(t)) != PK_BUILTIN {
+            let b = bk.at(0, t);
+            if b & bkinds.B_KNOWN == 0 || b & bkinds.B_DROP != 0 { return true; }
+        }
+        tab.kids(t, &mut ds.kids);
+        for j in 0..ds.kids.len() {
+            let c = ds.kids.as_slice()[j];
+            if c as usize >= tab.len() { return true; }
+            if ds.seen.as_slice()[c as usize] != ds.stamp {
+                ds.seen.as_mut_slice()[c as usize] = ds.stamp;
+                ds.stk.push(c);
+            }
+        }
+    }
+    return false;
+}
+
+// Whether every `Drop` impl of a built-in package (trait drop_tr) bounds its generic params only
+// by traits that declare no method: then the generic code its `drop` runs cannot call a user
+// trait method, and reaches user code only through drop glue.
+pub fn std_drops_plain(ds: &decls.Decls, sg: &sigs.Sigs, ix: &inst.In, drop_tr: u32) -> bool {
+    let nd = ds.decls();
+    let mut has_m = col.filled(nd, false);
+    for e in 0..nd {
+        let p = ds.parent.as_slice()[e];
+        if ds.kind.as_slice()[e] == decls.DK_TRAIT_METHOD && p != NONE { has_m.as_mut_slice()[p as usize] = true; }
+    }
+    let lo = sg.cx.gens.lo.as_slice();
+    for d in 0..nd {
+        if ds.kind.as_slice()[d] != decls.DK_IMPL || ds.impl_trait.as_slice()[d] != drop_tr || ix.pkg_kind(d as% u32) != PK_BUILTIN { continue; }
+        for r in lo[d]..lo[d + 1] {
+            let bs = sg.gp_bounds.row(r as usize);
+            for j in 0..bs.len() {
+                let tr = sg.b_trait.as_slice()[bs[j] as usize];
+                if tr == NONE || tr as usize >= nd || has_m.as_slice()[tr as usize] { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+// Whether node kind k (first token a) binds a local of a type that may need dropping, as
+// stage0's checker records one: a param (also `self`), a pattern that is a bare name (`x`, `mut
+// x`), a shorthand field pattern.
+pub fn binds(t: &lex.Tokens, k: u8, a: u32) -> bool {
+    if k == node_kinds.KIND_PARAM || k == node_kinds.KIND_SELF_PARAM { return true; }
+    let tk = t.kind.as_slice();
+    if k == node_kinds.KIND_FIELD_PAT { return tk[a as usize] == terminals.T_IDENT && tk[(a + 1) as usize] != terminals.T_COLON; }
+    if k != node_kinds.KIND_PATTERN { return false; }
+    if tk[a as usize] == terminals.T_KW_MUT { return tk[(a + 1) as usize] == terminals.T_IDENT; }
+    if tk[a as usize] != terminals.T_IDENT { return false; }
+    let e = consteval.path_end(t, a);
+    return e == a && tk[(e + 1) as usize] != terminals.T_L_PAREN && tk[(e + 1) as usize] != terminals.T_DOT_L_BRACE;
+}
+
+// The type of the value target row r makes, as stage0's checker records a value the body owns:
+// a call's result, a struct or variant literal; NONE: the row makes none; UNK: not known. And
+// its site: the row's token, for a `(` stage0's callee token (`callee_name`; not found:
+// `SITE_UNKNOWN`).
+pub fn made_value(fx: &tc_facts.Facts, ix: &inst.In, r: usize) -> (u32, u32) {
+    let k = fx.kind.as_slice()[r];
+    let tok = fx.tok.as_slice()[r];
+    let paren = ix.tk(tok) == terminals.T_L_PAREN;
+    let call = (k == tc_facts.T_FN && paren) || k == tc_facts.T_METHOD || k == tc_facts.T_TRAIT || k == tc_facts.T_OP || k == tc_facts.T_BUILTIN || k == tc_facts.T_FN_VALUE || k == tc_facts.T_NEXT;
+    if !call && k != tc_facts.T_VARIANT && k != tc_facts.T_STRUCT { return (NONE, NONE); }
+    let v = fx.val.as_slice()[r];
+    let ty = if v == NONE then UNK else v;
+    if !paren { return (ty, tok); }
+    let c = cg_whole.callee_name(ix, tok);
+    return (ty, if c == NONE then SITE_UNKNOWN else c);
+}
+
+// Collects and groups the drops of fn node n's body into `ds.grp_*`; returns whether any drop
+// had an unknown type (`unk`).
+pub fn collect_body_drops(x: &In, ds: &mut DropSt, st_ix: &mut inst.St, ranges: &cg_whole.BodyRanges, open: &mut [bool], d: u32, n: u32, rows: &[u32]) -> bool {
+    let tree = x.tree;
+    let top = tree.item_node.as_slice()[x.ds.item.as_slice()[d as usize] as usize] as usize + x.ds.node.as_slice()[d as usize] as usize;
+    let lo = top - tree.size.as_slice()[top] as usize;
+    ds.d_own.clear();
+    ds.d_ty.clear();
+    ds.d_site.clear();
+    ds.d_gty.clear();
+    ds.d_dead.clear();
+    ds.grp_own.clear();
+    ds.grp_ty.clear();
+    ds.grp_site.clear();
+    ds.grp_first.clear();
+    let mut unk = false;
+    for r in lo..top {
+        let a = tree.tok.as_slice()[r];
+        if !binds(x.t, tree.kind.as_slice()[r], a) { continue; }
+        let o = cg_whole.owner_of(ranges, n, a);
+        let dead = cg_whole.is_dead(ranges, o, a);
+        if !owned(x, ds, st_ix, open, o, x.loc[r], a, dead) { unk = true; }
+    }
+    for j in 0..rows.len() {
+        let r = rows[j] as usize;
+        let (ty, site) = made_value(x.fx, &x.ix, r);
+        if ty == NONE { continue; }
+        let tok = x.fx.tok.as_slice()[r];
+        let o = cg_whole.owner_of(ranges, n, tok);
+        let dead = cg_whole.is_dead(ranges, o, if site == SITE_UNKNOWN then tok else site);
+        if !owned(x, ds, st_ix, open, o, ty, site, dead) { unk = true; }
+    }
+    // by (owner, type, site): an owner's first site of a type, and the first owner of each type
+    // (the fn before its closures, which are numbered in source order)
+    let m = ds.d_own.len();
+    let mut keys = vec.Vec::<u64>.with_capacity(m);
+    for i in 0..m {
+        keys.push(ds.d_site.as_slice()[i] as u64);
+    }
+    let p1 = sort.sort_perm(keys.as_slice());
+    keys.clear();
+    for j in 0..m {
+        let i = p1.as_slice()[j] as usize;
+        keys.push(search.pair(ds.d_own.as_slice()[i], ds.d_ty.as_slice()[i]));
+    }
+    let p2 = sort.sort_perm(keys.as_slice());
+    let mut j: usize = 0;
+    while j < m {
+        let i0 = p1.as_slice()[p2.as_slice()[j] as usize] as usize;
+        let key = keys.as_slice()[p2.as_slice()[j] as usize];
+        // the first live site; an unknown site sorts last: the group's first site is not known
+        // then
+        let mut site = NONE;
+        let mut gty = NONE;
+        let mut first = ds.d_site.as_slice()[i0];
+        let mut k = j;
+        while k < m && keys.as_slice()[p2.as_slice()[k] as usize] == key {
+            let i = p1.as_slice()[p2.as_slice()[k] as usize] as usize;
+            if ds.d_site.as_slice()[i] == SITE_UNKNOWN { first = SITE_UNKNOWN; }
+            if !ds.d_dead.as_slice()[i] {
+                let s = ds.d_site.as_slice()[i];
+                let gt = ds.d_gty.as_slice()[i];
+                if site == NONE { site = s; }
+                if s == SITE_UNKNOWN || (gty != NONE && gt != gty) { site = SITE_UNKNOWN; }
+                gty = gt;
+            }
+            k = k + 1;
+        }
+        ds.grp_own.push(ds.d_own.as_slice()[i0]);
+        ds.grp_ty.push(ds.d_ty.as_slice()[i0]);
+        ds.grp_site.push(site);
+        ds.grp_first.push(first);
+        j = k;
+    }
+    return unk;
+}
+
+// Records that owner o may drop a value of type gty (as written; in the instance being read) at
+// site (dead: in an arm the instance never runs): false when ty is not known (o is open then).
+fn owned(x: &In, ds: &mut DropSt, st_ix: &mut inst.St, open: &mut [bool], o: u32, gty: u32, site: u32, dead: bool) -> bool {
+    let tab = &x.sg.cx.tab;
+    let gtag = tab.tag_of(gty);
+    if (gty as usize) < tab.len() && gtag != types.TK_ADT && gtag != types.TK_TUPLE && gtag != types.TK_ARRAY && gtag != types.TK_PARAM { return true; }
+    let ty = x.ix.sub(&x.sg.cx.tab, st_ix, gty);
+    if ty == UNK || ty == ERR || ty == NONE || ty as usize >= tab.len() {
+        open[o as usize] = true;
+        return false;
+    }
+    let tag = tab.tag_of(ty);
+    if tag != types.TK_ADT && tag != types.TK_TUPLE && tag != types.TK_ARRAY && tag != types.TK_PARAM { return true; }
+    let b = x.bk.at(0, ty);
+    if b & bkinds.B_KNOWN == 0 {
+        open[o as usize] = true;
+        return false;
+    }
+    if b & bkinds.B_DROP == 0 { return true; }
+    ds.d_own.push(o);
+    ds.d_ty.push(ty);
+    ds.d_site.push(site);
+    ds.d_gty.push(gty);
+    ds.d_dead.push(dead);
+    return true;
+}
+
+// Plans the `Drop` impl edge and part glue types (recorded into `ds.part_tys`) for glue type
+// `ty`.
+pub fn plan_glue(x: &In, ds: &mut DropSt, ty: u32) -> GluePlan {
+    let tab = &x.sg.cx.tab;
+    let b = x.bk.at(0, ty);
+    let tag = tab.tag_of(ty);
+    let mut parts = vec.Vec::<u32>.new();
+    let mut ok = b & bkinds.B_KNOWN != 0;
+    let mut set_exit = false;
+    let mut need_drop_inst = false;
+    let mut impl_node = NONE;
+    ds.part_tys.clear();
+    if ok && tag == types.TK_ADT {
+        let a = tab.a_of(ty);
+        if b & bkinds.B_DROP_IMPL != 0 {
+            let pk = x.ix.pkg_kind(a);
+            if pk == PK_USER {
+                let m = ds.drop_of.as_slice()[a as usize];
+                if m == NONE || m == TWO {
+                    ok = false;
+                } else {
+                    impl_node = m;
+                }
+            } else if pk != PK_BUILTIN {
+                ok = false;
+            } else if x.whole_builtins || user_drop(x.sg, x.bk, &x.ix, ds, ty) {
+                need_drop_inst = true;
+            } else {
+                set_exit = true;
+            }
+        }
+        if x.pa.made(ty) {
+            parts.extend_from_slice(x.pa.fields(ty));
+        } else {
+            ok = false;
+        }
+    } else if ok && (tag == types.TK_TUPLE || tag == types.TK_ARRAY) {
+        tab.kids(ty, &mut parts);
+    } else {
+        ok = false;
+    }
+    for k in 0..parts.len() {
+        let p = parts.as_slice()[k];
+        let pb = if p as usize >= tab.len() then 0u16 else x.bk.at(0, p);
+        if pb & bkinds.B_KNOWN == 0 {
+            ok = false;
+        } else if pb & bkinds.B_DROP != 0 {
+            ds.part_tys.push(p);
+        }
+    }
+    return GluePlan.{ ok: ok, std_code: false, set_exit: set_exit, need_drop_inst: need_drop_inst, impl_node: impl_node };
+}
+
+// Marks entries the glue of every type a built-in package's generic code may hold.
+pub fn held_entries(x: &In, ds: &mut DropSt, g_open: &[bool], g_gty: &[u32], g_keys: &inst.Keys, g_entry: &mut [bool], modelled: &[bool], rows: &[u32]) {
+    let tab = &x.sg.cx.tab;
+    let n = tab.len();
+    let nn = g_open.len();
+    let mut held = col.filled(n, false);
+    let mut stk = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    for i in 0..n {
+        let t = i as% u32;
+        if tab.tag_of(t) != types.TK_ADT || x.ix.pkg_kind(tab.a_of(t)) != PK_BUILTIN || std_only(x.sg, &x.ix, ds, t) { continue; }
+        let b = x.bk.at(0, t);
+        if b & bkinds.B_KNOWN != 0 && b & bkinds.B_DROP_IMPL == 0 { continue; }
+        let gn = ds.glue.as_slice()[i];
+        if gn != NONE && !g_open[gn as usize] { continue; }
+        tab.kids(t, &mut kids);
+        stk.extend_from_slice(kids.as_slice());
+    }
+    for v in 0..nn {
+        let w = g_keys.args_of(v as% u32);
+        if w.len() == 0 || !g_open[v] { continue; }
+        let mut k: usize = 0;
+        while k + 2 < w.len() {
+            if w[k] == types.GA_TYPE { stk.push(w[k + 1]); }
+            k = k + 3;
+        }
+    }
+    for j in 0..rows.len() {
+        let r = rows[j] as usize;
+        let c = x.fx.decl.as_slice()[r];
+        let k = x.fx.kind.as_slice()[r];
+        if modelled[r] || c == NONE || c as usize >= x.ds.decls() || x.ix.pkg_kind(c) != PK_BUILTIN { continue; }
+        if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_NEXT && k != tc_facts.T_OP && k != tc_facts.T_DISPLAY { continue; }
+        if k != tc_facts.T_FN { stk.push(x.fx.ty.as_slice()[r]); }
+        let (par, own) = x.ix.gens(c);
+        for i in 0..(par + own) as usize {
+            let (gk, gt, _) = x.fx.binding(r, i);
+            if gk == types.GA_TYPE { stk.push(gt); }
+        }
+    }
+    while stk.len() > 0 {
+        let t = stk.as_slice()[stk.len() - 1];
+        stk.truncate(stk.len() - 1);
+        if t as usize >= n || held.as_slice()[t as usize] { continue; }
+        held.as_mut_slice()[t as usize] = true;
+        tab.kids(t, &mut kids);
+        stk.extend_from_slice(kids.as_slice());
+        if tab.tag_of(t) == types.TK_ADT && x.pa.made(t) { stk.extend_from_slice(x.pa.fields(t)); }
+    }
+    for v in 0..nn {
+        let ty = g_gty[v];
+        if ty != NONE && held.as_slice()[ty as usize] { g_entry[v] = true; }
+    }
+}
+
+// The deepest a generic struct or enum of a built-in package holds one of its type params.
+pub fn std_hold_depth(ds: &decls.Decls, sg: &sigs.Sigs, ix: &inst.In, tab: &types.Table) -> u32 {
+    let n = tab.len();
+    let mut hold = col.filled(ds.decls(), 0u32);
+    let mut dep = col.filled(n, NONE);
+    let mut kids = vec.Vec::<u32>.new();
+    loop {
+        for i in 0..n {
+            let t = i as% u32;
+            let tag = tab.tag_of(t);
+            if tag == types.TK_PARAM {
+                dep.as_mut_slice()[i] = 0;
+                continue;
+            }
+            tab.kids(t, &mut kids);
+            let mut m = NONE;
+            for k in 0..kids.len() {
+                let c = kids.as_slice()[k];
+                if c >= t { return NONE; }
+                let dc = dep.as_slice()[c as usize];
+                if dc != NONE && (m == NONE || dc > m) { m = dc; }
+            }
+            if m != NONE && tag == types.TK_ADT {
+                let a = tab.a_of(t) as usize;
+                m = m + 1 + (if a < hold.len() then hold.as_slice()[a] else 0);
+            }
+            dep.as_mut_slice()[i] = m;
+        }
+        let mut most: u32 = 0;
+        let mut grew = false;
+        for e in 0..ds.decls() {
+            let k = ds.kind.as_slice()[e];
+            if k != decls.DK_FIELD && k != decls.DK_VARIANT { continue; }
+            let mut owner = ds.parent.as_slice()[e];
+            if owner != NONE && ds.kind.as_slice()[owner as usize] == decls.DK_VARIANT { owner = ds.parent.as_slice()[owner as usize]; }
+            if owner == NONE || ix.pkg_kind(owner) != PK_BUILTIN { continue; }
+            let (_, own) = ix.gens(owner);
+            if own == 0 { continue; }
+            let mut d: u32 = 0;
+            if k == decls.DK_FIELD {
+                d = deeper(dep.as_slice(), sg.cx.ty.as_slice()[e], d);
+            } else {
+                let ts = sg.params.row(e);
+                for j in 0..ts.len() {
+                    d = deeper(dep.as_slice(), ts[j], d);
+                }
+            }
+            if d > hold.as_slice()[owner as usize] {
+                hold.as_mut_slice()[owner as usize] = d;
+                grew = true;
+            }
+            if d > most { most = d; }
+        }
+        if !grew || most > STD_HOLD_MAX { return most; }
+    }
+}
+
+// The larger of most and the hold depth `dep` gives type t (none for no type or no param).
+fn deeper(dep: &[u32], t: u32, most: u32) -> u32 {
+    if t as usize >= dep.len() { return most; }
+    let d = dep[t as usize];
+    return if d != NONE && d > most then d else most;
+}
+
+// Builds the by-value parts graph `(lo, to)` over `tab` for `max_part_depth`.
+pub fn build_part_graph(ds: &decls.Decls, sg: &sigs.Sigs, ix: &inst.In, tab: &types.Table) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let n = tab.len();
+    let nopend = col.filled(ds.decls(), false);
+    let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
+    let mut lo = vec.Vec::<u32>.with_capacity(n + 1);
+    let mut to = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    for i in 0..n {
+        lo.push(to.len() as% u32);
+        let t = i as% u32;
+        let tag = tab.tag_of(t);
+        if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN { continue; }
+        tab.kids(t, &mut kids);
+        for k in 0..kids.len() {
+            if (kids.as_slice()[k] as usize) < n { to.push(kids.as_slice()[k]); }
+        }
+        if tag != types.TK_ADT { continue; }
+        let d = tab.a_of(t);
+        let (par, own) = ix.gens(d);
+        if sh.kind_of(d) == layout.SK_NONE || par + own > 0 { continue; }
+        for v in sh.v_lo.as_slice()[d as usize]..sh.v_lo.as_slice()[d as usize + 1] {
+            let fs = sh.fields.row(v as usize);
+            for k in 0..fs.len() {
+                if (fs[k] as usize) < n { to.push(fs[k]); }
+            }
+        }
+    }
+    lo.push(to.len() as% u32);
+    return (lo, to);
+}
+
+// The most types on a chain of parts over `(lo, to)` using precomputed SCCs `(comp, count)`.
+pub fn max_part_depth(n: usize, lo: &[u32], to: &[u32], comp: &[u32], count: u32) -> u32 {
+    let mut keys = vec.Vec::<u64>.with_capacity(n);
+    let mut size = col.filled(count as usize, 0u32);
+    for i in 0..n {
+        let c = comp[i];
+        keys.push(search.pair(c, i as% u32));
+        let s = size.as_slice()[c as usize] + 1;
+        size.as_mut_slice()[c as usize] = s;
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut below = col.filled(count as usize, 0u32);
+    let mut most: u32 = 0;
+    for j in 0..perm.len() {
+        let u = perm.as_slice()[j] as usize;
+        let c = comp[u] as usize;
+        for e in lo[u]..lo[u + 1] {
+            let w = comp[to[e as usize] as usize] as usize;
+            if w == c { continue; }
+            let h = size.as_slice()[w] + below.as_slice()[w];
+            if h > below.as_slice()[c] { below.as_mut_slice()[c] = h; }
+        }
+        let h = size.as_slice()[c] + below.as_slice()[c];
+        if h > most { most = h; }
+    }
+    return most;
+}
+
+// An upper bound of the bytes of each type of the table.
+pub fn byte_bounds(tab: &types.Table, sizes: &[u64], aligns: &[u64], parts: &layout.Parts) -> vec.Vec<u64> {
+    let n = tab.len();
+    let mut ub = col.filled(n, NO_SIZE);
+    let mut ua = col.filled(n, NO_SIZE);
+    for i in 0..n {
+        if i < sizes.len() && sizes[i] != NO_SIZE && i < aligns.len() {
+            ub.as_mut_slice()[i] = sizes[i];
+            ua.as_mut_slice()[i] = aligns[i];
+            continue;
+        }
+        let t = i as% u32;
+        let tag = tab.tag_of(t);
+        let a = tab.a_of(t);
+        let b = tab.b_of(t);
+        let part = if a < t then ub.as_slice()[a as usize] else NO_SIZE;
+        let pa = if a < t then ua.as_slice()[a as usize] else NO_SIZE;
+        let mut v = NO_SIZE;
+        let mut al = NO_SIZE;
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR {
+            v = 8;
+            al = 8;
+        } else if tag == types.TK_NEVER || tag == types.TK_STR {
+            v = 0;
+            al = 1;
+        } else if tag == types.TK_SLICE {
+            v = 0;
+            al = pa;
+        } else if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN {
+            v = 16;
+            al = 8;
+        } else if tag == types.TK_MASK {
+            v = (a as u64 / 8 + 1) *| (b as u64);
+            al = v;
+        } else if tag == types.TK_VECTOR && part != NO_SIZE {
+            v = part *| (b as u64);
+            al = v;
+        } else if tag == types.TK_RANGE && part != NO_SIZE && pa != NO_SIZE {
+            v = (part *| 2) +| pa;
+            al = pa;
+        } else if tag == types.TK_ARRAY && part != NO_SIZE && pa != NO_SIZE {
+            let xs = tab.x(t);
+            if xs[0] == types.GA_VALUE { v = part *| (((xs[1] as u64) << 32) | (xs[2] as u64)); }
+            al = pa;
+        } else if tag == types.TK_TUPLE || (tag == types.TK_ADT && parts.made(t)) {
+            let xs = if tag == types.TK_TUPLE then tab.x(t) else parts.fields(t);
+            v = if tag == types.TK_TUPLE then 0u64 else 16u64;
+            al = if tag == types.TK_TUPLE then 1u64 else 8u64;
+            for k in 0..xs.len() {
+                let p = if xs[k] < t then ub.as_slice()[xs[k] as usize] else NO_SIZE;
+                let q = if xs[k] < t then ua.as_slice()[xs[k] as usize] else NO_SIZE;
+                v = if p == NO_SIZE || q == NO_SIZE || v == NO_SIZE then NO_SIZE else v +| (p +| q);
+                if q > al { al = q; }
+            }
+            v = if v == NO_SIZE || al == NO_SIZE then NO_SIZE else v +| al;
+        }
+        ub.as_mut_slice()[i] = if al == NO_SIZE then NO_SIZE else v;
+        ua.as_mut_slice()[i] = al;
+    }
+    return ub;
+}
+
+// Whether the body of fn decl d stays within stage0's byte limits by bound ub.
+pub fn within_limits(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, ix: &inst.In, st_ix: &mut inst.St, loc: &[u32], nty: &[u32], ub: &[u64], d: u32) -> bool {
+    let (par, own) = ix.gens(d);
+    let generic = par + own > 0;
+    let top = tree.item_node.as_slice()[ds.item.as_slice()[d as usize] as usize] as usize + ds.node.as_slice()[d as usize] as usize;
+    let lo = top - tree.size.as_slice()[top] as usize;
+    let mut sum = concrete_bytes(sg, ix, st_ix, ub, sg.cx.ty.as_slice()[d as usize], generic);
+    for r in lo..top + 1 {
+        sum = sum +| concrete_bytes(sg, ix, st_ix, ub, nty[r], generic);
+        sum = sum +| concrete_bytes(sg, ix, st_ix, ub, loc[r], generic);
+        // a call's receiver taken by reference: a pointer no node has as its type
+        sum = sum +| 16;
+    }
+    return sum != NO_SIZE && sum *| 4 <= MAX_FRAME_BYTES;
+}
+
+// `value_bytes` of type t, 0 for a type with generic params in a generic body.
+fn concrete_bytes(sg: &sigs.Sigs, ix: &inst.In, st_ix: &mut inst.St, ub: &[u64], t: u32, generic: bool) -> u64 {
+    if generic && ix.has_params(&sg.cx.tab, st_ix, t) { return 0; }
+    return value_bytes(ub, t);
+}
+
+// The bound of a value of type t (`NONE`: no value; `UNK`: no binding, as a node of a body with
+// one is not decided), `NO_SIZE` when it may pass MAX_VALUE_BYTES.
+fn value_bytes(ub: &[u64], t: u32) -> u64 {
+    if t == NONE || t == UNK { return 0; }
+    if t as usize >= ub.len() || ub[t as usize] > MAX_VALUE_BYTES { return NO_SIZE; }
+    return ub[t as usize];
+}
