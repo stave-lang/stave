@@ -254,7 +254,7 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
     if g.entry.as_slice()[n as usize] {
         for j in 0..own_params.len() {
             let pr = own_params.as_slice()[j] as usize;
-            if cg_flow.is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[pr])) {
+            if cg_whole.is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[pr])) {
                 let ps = flow.local_slot(n, pr as% u32);
                 flow.s_top.as_mut_slice()[ps as usize] = true;
             }
@@ -295,7 +295,7 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
         let r_own = cg_flow.owner_at(r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), n, r_tok);
         if cg_flow.is_dead_at(d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), r_own, r_tok) { continue; }
         let want_ty = ix.sub(tab, st, want_raw);
-        if !cg_flow.is_fn_ty(tab, want_ty) { continue; }
+        if !cg_whole.is_fn_ty(tab, want_ty) { continue; }
         let wdeny = fn_deny(tab, want_ty);
         cg_flow.collect_value_arms(ix, base, r, &mut arms);
         for ai in 0..arms.len() {

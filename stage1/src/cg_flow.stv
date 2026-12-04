@@ -162,12 +162,8 @@ pub fn fn_of_node(g: &callgraph.Graph, n: u32) -> u32 {
     return if k == callgraph.NK_FN then n else if k == callgraph.NK_CLOSURE then g.up.as_slice()[n as usize] else NONE;
 }
 
-pub fn is_fn_ty(tab: &types.Table, ty: u32) -> bool {
-    return ty != NONE && ty != UNK && ty != ERR && (ty as usize) < tab.len() && tab.tag_of(ty) == types.TK_FN;
-}
-
 pub fn fn_ty_deny(tab: &types.Table, ty: u32) -> u8 {
-    if !is_fn_ty(tab, ty) { return 0; }
+    if !cg_whole.is_fn_ty(tab, ty) { return 0; }
     let np = tab.a_of(ty) as usize;
     let xs = tab.x(ty);
     return if xs.len() <= np + 3 then 0u8 else xs[np + 3] as% u8;
@@ -248,7 +244,7 @@ pub fn build_table_sigs(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St) -> 
             let fn_n = fn_of_node(g, caller as% u32);
             if fn_n != NONE { st.enter(g.args(fn_n)); } else { st.leave(); }
             let ft = ix.sub(tab, st, ix.fx.ty.as_slice()[vr as usize]);
-            if is_fn_ty(tab, ft) {
+            if cg_whole.is_fn_ty(tab, ft) {
                 let np = tab.a_of(ft) as usize;
                 let xs = tab.x(ft);
                 if xs.len() > np { row.extend_from_slice(&xs[0..np + 1]); }
@@ -272,7 +268,7 @@ pub fn build_table_sigs(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St) -> 
 }
 
 pub fn match_table_for(g: &callgraph.Graph, ts: &TableSigs, tab: &types.Table, caller: u32, fn_ty: u32) -> u32 {
-    if !is_fn_ty(tab, fn_ty) { return NONE; }
+    if !cg_whole.is_fn_ty(tab, fn_ty) { return NONE; }
     let np = tab.a_of(fn_ty) as usize;
     let xs = tab.x(fn_ty);
     if xs.len() <= np { return NONE; }
@@ -443,14 +439,14 @@ fn find_struct_field(ix: &inst.In, flow: &FlowState, sd: u32, name_tok: u32) -> 
 pub fn classify_field(ix: &inst.In, flow: &mut FlowState, sd: u32, idx: u32) -> (u8, u32) {
     if sd == NONE || (sd as usize) >= ix.ds.decls() || ix.pkg_kind(sd) != inst.PK_USER { return (VK_TOP, NONE); }
     let fd = flow.field_map.get(search.pair(sd, idx));
-    if fd == NONE || !is_fn_ty(&ix.sg.cx.tab, ix.sg.cx.ty.as_slice()[fd as usize]) { return (VK_TOP, NONE); }
+    if fd == NONE || !cg_whole.is_fn_ty(&ix.sg.cx.tab, ix.sg.cx.ty.as_slice()[fd as usize]) { return (VK_TOP, NONE); }
     return (VK_SLOT, flow.field_slot(fd));
 }
 
 fn is_tracked_field(ix: &inst.In, flow: &FlowState, sd: u32, idx: u32) -> bool {
     if sd == NONE || (sd as usize) >= ix.ds.decls() || ix.pkg_kind(sd) != inst.PK_USER { return false; }
     let fd = flow.field_map.get(search.pair(sd, idx));
-    return fd != NONE && is_fn_ty(&ix.sg.cx.tab, ix.sg.cx.ty.as_slice()[fd as usize]);
+    return fd != NONE && cg_whole.is_fn_ty(&ix.sg.cx.tab, ix.sg.cx.ty.as_slice()[fd as usize]);
 }
 
 fn resolve_local_bind(ix: &inst.In, it: u32, base: usize, c: usize) -> u32 {
@@ -607,7 +603,7 @@ pub fn scan_body_flow(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st
             let pat = base + ks[0] as usize;
             let init = base + ks[ks.len() - 1] as usize;
             if ks.len() >= 2 { mark_pos(ix, base, lo, pos, init, POS_READ); }
-            if is_simple_let_pat(ix, pat) && is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[pat])) {
+            if is_simple_let_pat(ix, pat) && cg_whole.is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[pat])) {
                 simple_lets.push(pat as% u32);
                 let dst = flow.local_slot(n, pat as% u32);
                 if ks.len() >= 2 {
@@ -621,7 +617,7 @@ pub fn scan_body_flow(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st
             let rhs = base + ks[2] as usize;
             mark_pos(ix, base, lo, pos, lhs, POS_TARGET);
             mark_pos(ix, base, lo, pos, rhs, POS_READ);
-            if !is_fn_ty(tab, ix.sub(tab, st, tc.nty.as_slice()[rhs])) { continue; }
+            if !cg_whole.is_fn_ty(tab, ix.sub(tab, st, tc.nty.as_slice()[rhs])) { continue; }
             let (lvk, lslot) = classify_val(g, ix, st, flow, n, c_map, it, base, lhs, &mut nodes_buf);
             if lvk == VK_SLOT {
                 let (rvk, rvid) = classify_val(g, ix, st, flow, n, c_map, it, base, rhs, &mut nodes_buf);
@@ -634,7 +630,7 @@ pub fn scan_body_flow(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st
             for j in 0..ks.len() {
                 let e = base + ks[j] as usize;
                 mark_pos(ix, base, lo, pos, e, POS_READ);
-                if !is_fn_ty(tab, ix.sub(tab, st, tc.nty.as_slice()[e])) { continue; }
+                if !cg_whole.is_fn_ty(tab, ix.sub(tab, st, tc.nty.as_slice()[e])) { continue; }
                 let et = tree.tok.as_slice()[e];
                 if et < 2 || ix.tk(et - 1) != terminals.T_COLON { continue; }
                 let idx = find_struct_field(ix, flow, sd, et - 2);
@@ -724,7 +720,7 @@ pub fn scan_body_flow(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st
                             for j in 0..aks.len() {
                                 if j + off >= c_params.len() { break; }
                                 let ae = base + aks[j] as usize;
-                                if !is_fn_ty(tab, ix.sub(tab, st, tc.nty.as_slice()[ae])) { continue; }
+                                if !cg_whole.is_fn_ty(tab, ix.sub(tab, st, tc.nty.as_slice()[ae])) { continue; }
                                 let dst = flow.local_slot(to, c_params.as_slice()[j + off]);
                                 let (avk, avid) = classify_val(g, ix, st, flow, n, c_map, it, base, ae, &mut nodes_buf);
                                 flow.add_rhs(dst, avk, avid, nodes_buf.as_slice());
@@ -743,7 +739,7 @@ pub fn scan_body_flow(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st
         let b = base + ix.sg.cx.uses.target.as_slice()[u] as usize;
         let bk = tree.kind.as_slice()[b];
         if bk != node_kinds.KIND_PARAM && bk != node_kinds.KIND_SELF_PARAM && bk != node_kinds.KIND_PATTERN && bk != node_kinds.KIND_FIELD_PAT { continue; }
-        if !is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[b])) { continue; }
+        if !cg_whole.is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[b])) { continue; }
         let mut un = base + (ix.sg.cx.uses.key.as_slice()[u] & 0xffff_ffff) as usize;
         if tree.kind.as_slice()[un] == node_kinds.KIND_POSTFIX && tree.kids.row(un).len() > 0 {
             let h = base + tree.kids.row(un)[0] as usize;
@@ -781,7 +777,7 @@ pub fn scan_body_flow(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st
         let rt = tree.tok.as_slice()[r];
         let ro = owner_at(r_lo, r_hi, r_node, r_up, n, rt);
         if is_dead_at(d_owner, d_lo, d_hi, ro, rt) { continue; }
-        if !is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[r])) { continue; }
+        if !cg_whole.is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[r])) { continue; }
         if search.contains(simple_sorted.as_slice(), r as% u32) { continue; }
         let slot = flow.local_slot(n, r as% u32);
         flow.s_top.as_mut_slice()[slot as usize] = true;
@@ -853,14 +849,14 @@ pub fn finish_flow_sites(g: &callgraph.Graph, tab: &types.Table, ts: &TableSigs,
         let vk = flow.vs_kind.as_slice()[si];
         let val = flow.vs_val.as_slice()[si] as usize;
         let mut poisoned = false;
-        if flow.poison_tys.len() > 0 && is_fn_ty(tab, ft) {
+        if flow.poison_tys.len() > 0 && cg_whole.is_fn_ty(tab, ft) {
             let np = tab.a_of(ft) as usize;
             let fxs = tab.x(ft);
             if fxs.len() > np {
                 let want = &fxs[0..np + 1];
                 for pi in 0..flow.poison_tys.len() {
                     let pt = flow.poison_tys.as_slice()[pi];
-                    if is_fn_ty(tab, pt) && (tab.a_of(pt) as usize) == np && tab.x(pt).len() > np && tab.x(pt)[0..np + 1].eq(want) {
+                    if cg_whole.is_fn_ty(tab, pt) && (tab.a_of(pt) as usize) == np && tab.x(pt).len() > np && tab.x(pt)[0..np + 1].eq(want) {
                         poisoned = true;
                         break;
                     }

@@ -1,7 +1,6 @@
 // Whole-program fn-value flow solver (`Fl`) for `callgraph`.
 import ast;
 import cg_drops;
-import cg_flow;
 import cg_whole;
 import consteval;
 import decls;
@@ -252,16 +251,16 @@ impl Fl {
 
 // Returns `true` if `t` (substituted in `whole_builtins` mode) is a fn type.
 pub fn fnish_sub(tab: &types.Table, ix: &inst.In, st_ix: &mut inst.St, whole_builtins: bool, t: u32) -> bool {
-    if !whole_builtins { return cg_flow.is_fn_ty(tab, t); }
+    if !whole_builtins { return cg_whole.is_fn_ty(tab, t); }
     if t == NONE || t == UNK || t == ERR { return false; }
     let s = ix.sub(tab, st_ix, t);
-    return cg_flow.is_fn_ty(tab, s);
+    return cg_whole.is_fn_ty(tab, s);
 }
 
 // The key of fn type t: one per params and result (NONE: no fn type; a type param in it leaves
 // no value call decided).
 pub fn fn_key(tab: &types.Table, fl: &mut Fl, t: u32) -> u32 {
-    if !cg_flow.is_fn_ty(tab, t) { return NONE; }
+    if !cg_whole.is_fn_ty(tab, t) { return NONE; }
     let np = tab.a_of(t) as usize;
     let xs = tab.x(t);
     if xs.len() < np + 1 {
@@ -461,7 +460,7 @@ pub fn field_src(x: &In, fl: &Fl, d: u32, idx: u32) -> (u8, u32) {
     if d == NONE || d as usize >= x.ds.decls() || (!x.whole_builtins && x.ix.pkg_kind(d) != PK_USER) { return (SRC_UNSUP, NONE); }
     let f = fl.fields.get(search.pair(d, idx));
     if f == NONE { return (SRC_UNSUP, NONE); }
-    if !cg_flow.is_fn_ty(&x.sg.cx.tab, x.sg.cx.ty.as_slice()[f as usize]) { return (SRC_TOP, NONE); }
+    if !cg_whole.is_fn_ty(&x.sg.cx.tab, x.sg.cx.ty.as_slice()[f as usize]) { return (SRC_TOP, NONE); }
     return (SRC_FIELD, f);
 }
 
@@ -989,7 +988,7 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
             if args != NONE as usize {
                 let aks = tree.kids.row(args);
                 for j in 0..aks.len() {
-                    if cg_flow.is_fn_ty(tab, x.nty[base + aks[j] as usize]) { fn_arg = true; }
+                    if cg_whole.is_fn_ty(tab, x.nty[base + aks[j] as usize]) { fn_arg = true; }
                 }
             }
             if fn_arg && !direct { g_exit[o as usize] = true; }
