@@ -81,7 +81,6 @@
 import ast;
 import bkinds;
 import cg_drops;
-import cg_flow;
 import cg_vflow;
 import cg_whole;
 import decls;
@@ -1186,7 +1185,7 @@ fn generic_params(x: &In, g: &Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32) 
     for j in 0..binds.len() {
         if j >= sig_ps.len() { break; }
         let orig = sig_ps[j];
-        if !cg_flow.is_fn_ty(tab, orig) && fnish_sub(x, st, orig) {
+        if !cg_whole.is_fn_ty(tab, orig) && fnish_sub(x, st, orig) {
             let slot = fw.slot(search.pair(n, binds.as_slice()[j]), false);
             fw.top.as_mut_slice()[slot as usize] = true;
         }
@@ -1203,7 +1202,7 @@ fn generic_params(x: &In, g: &Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32) 
         for j in 0..binds.len() {
             if j >= np { break; }
             let orig = orig_ps[j];
-            if !cg_flow.is_fn_ty(tab, orig) && fnish_sub(x, st, orig) {
+            if !cg_whole.is_fn_ty(tab, orig) && fnish_sub(x, st, orig) {
                 let slot = fw.slot(search.pair(n, binds.as_slice()[j]), false);
                 fw.top.as_mut_slice()[slot as usize] = true;
             }
@@ -1750,7 +1749,7 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, r
         // known may be one unless it makes a fn value)
         let ck = x.fx.co.as_slice()[r] & tc_facts.C_KIND;
         let fmt = k == node_kinds.KIND_PRIMARY && x.tk(tree.tok.as_slice()[r]) == terminals.T_FMT_LIT;
-        let unk_str = ck == tc_facts.C_UNK && !cg_flow.is_fn_ty(&x.sg.cx.tab, x.nty[r]);
+        let unk_str = ck == tc_facts.C_UNK && !cg_whole.is_fn_ty(&x.sg.cx.tab, x.nty[r]);
         if x.whole_builtins {
             if ck == tc_facts.C_STRING_STR || ck == tc_facts.C_FMT_STR { as_str_toks.push(tree.tok.as_slice()[r]); }
             if fmt { fmt_toks.push(tree.tok.as_slice()[r]); }

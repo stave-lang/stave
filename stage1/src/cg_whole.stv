@@ -10,6 +10,7 @@ import intern;
 import layout;
 import resolve;
 import sigs;
+import tc_rows;
 import ir.types;
 import ir.umap;
 import prims.search;
@@ -17,6 +18,12 @@ import std.idx;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+pub fn is_fn_ty(tab: &types.Table, ty: u32) -> bool {
+    return ty != NONE && ty != UNK && ty != ERR && (ty as usize) < tab.len() && tab.tag_of(ty) == types.TK_FN;
+}
 
 pub const COVER_NONE: u8 = 0;
 pub const COVER_ARGS: u8 = 1;
