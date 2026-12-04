@@ -1,0 +1,756 @@
+// Loop classification, indexed-source discovery, and loop report collection
+// (stage0's `stave_sema::loops`, contracts/cli.md `stave loops`).
+//
+// Each checked fn or method body contributes one row per loop statement (`for`, `while`, `loop`)
+// in canonical `(file, offset)` order. For `range` loops (`for i in a..b` / `a..=b`),
+// `indexed_access` finds the slice, array, and column places that stay fixed through the loop and
+// are used in the body only as element `[i]`, and `lanecheck.range_verdict` decides the lane
+// verdict (`ready`, `blocked`, or `sequential`).
+import ast;
+import captures;
+import consteval;
+import decls;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import items;
+import lanecheck;
+import lanecheck_sub;
+import lex;
+import modules;
+import recursion;
+import resolve;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import text;
+import typeck;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+const UNK: u32 = tc_rows.UNK;
+const LOCAL_BIT: u32 = 0x8000_0000;
+
+pub const FORM_CHUNK: u8 = 0;
+pub const FORM_RANGE: u8 = 1;
+pub const FORM_ELEMENT: u8 = 2;
+pub const FORM_ITER: u8 = 3;
+pub const FORM_WHILE: u8 = 4;
+pub const FORM_LOOP: u8 = 5;
+pub const FORM_NONE: u8 = 255;
+
+const CLS_FIELD: u8 = 0;
+const CLS_AT_LIT: u8 = 1;
+const CLS_AT_LOCAL: u8 = 2;
+const CLS_AT_GLOBAL: u8 = 3;
+const CLS_VIEW: u8 = 4;
+const CLS_VAR: u8 = 5;
+const CLS_OTHER: u8 = 6;
+
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
+const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_STMT: u8 = node_kinds.KIND_STMT;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+
+pub fn form_name(form: u8) -> &str {
+    return match form {
+        0 => "chunk",
+        1 => "range",
+        2 => "element",
+        3 => "iter",
+        4 => "while",
+        5 => "loop",
+        _ => "",
+    };
+}
+
+pub struct LoopSource {
+    pub place: string.String,
+    pub written: bool,
+    pub opens: vec.Vec<u32>,
+}
+
+pub struct IndexedAccess {
+    pub indexed: bool,
+    pub sources: vec.Vec<LoopSource>,
+}
+
+pub struct LoopInfo {
+    pub file: u32,
+    pub offset: u32,
+    pub tok: u32,
+    pub func: string.String,
+    pub form: u8,
+    pub access: IndexedAccess,
+    pub has_verdict: bool,
+    pub verdict: lanecheck.LaneVerdict,
+}
+
+struct RawLoop {
+    decl: u32,
+    node: u32,
+    form: u8,
+    file: u32,
+    offset: u32,
+}
+
+impl Copy for RawLoop {}
+
+struct ClassStep {
+    cls: u8,
+    a: u32,
+    b: u32,
+}
+
+impl Copy for ClassStep {}
+
+struct Edge {
+    cls: u8,
+    a: u32,
+    b: u32,
+    to: u32,
+}
+
+impl Copy for Edge {}
+
+struct Found {
+    written: bool,
+    first_open: u32,
+    shown_open: u32,
+    shown_from: u32,
+    at: usize,
+}
+
+impl Copy for Found {}
+
+struct Places {
+    whole: vec.Vec<bool>,
+    non_fields: vec.Vec<u32>,
+    has_elem: vec.Vec<bool>,
+    elem_open: vec.Vec<u32>,
+    elem_from: vec.Vec<u32>,
+    has_writ: vec.Vec<bool>,
+    writ_open: vec.Vec<u32>,
+    writ_from: vec.Vec<u32>,
+    edges: vec.Vec<vec.Vec<Edge>>,
+    var_opens: vec.Vec<vec.Vec<u32>>,
+}
+
+impl Places {
+    fn new() -> Places {
+        return Places.{
+            whole: vec.Vec::<bool>.new(),
+            non_fields: vec.Vec::<u32>.new(),
+            has_elem: vec.Vec::<bool>.new(),
+            elem_open: vec.Vec::<u32>.new(),
+            elem_from: vec.Vec::<u32>.new(),
+            has_writ: vec.Vec::<bool>.new(),
+            writ_open: vec.Vec::<u32>.new(),
+            writ_from: vec.Vec::<u32>.new(),
+            edges: vec.Vec::<vec.Vec<Edge>>.new(),
+            var_opens: vec.Vec::<vec.Vec<u32>>.new(),
+        };
+    }
+
+    fn alloc(&mut self) -> usize {
+        let i = self.whole.len();
+        self.whole.push(false);
+        self.non_fields.push(0);
+        self.has_elem.push(false);
+        self.elem_open.push(0);
+        self.elem_from.push(0);
+        self.has_writ.push(false);
+        self.writ_open.push(0);
+        self.writ_from.push(0);
+        self.edges.push(vec.Vec::<Edge>.new());
+        self.var_opens.push(vec.Vec::<u32>.new());
+        return i;
+    }
+
+    fn child(&mut self, src: &[u8], at: usize, s: ClassStep) -> usize {
+        let es = self.edges.get_ref(at).as_slice();
+        for k in 0..es.len() {
+            let e = es[k];
+            if same_step(src, e, s) { return e.to as usize; }
+        }
+        let next = self.alloc();
+        self.edges.get_mut(at).push(Edge.{ cls: s.cls, a: s.a, b: s.b, to: next as% u32 });
+        if s.cls != CLS_FIELD {
+            let nf = self.non_fields.as_slice()[at] + 1;
+            self.non_fields.as_mut_slice()[at] = nf;
+        }
+        return next;
+    }
+}
+
+fn same_step(src: &[u8], e: Edge, s: ClassStep) -> bool {
+    if e.cls != s.cls { return false; }
+    if s.cls == CLS_FIELD || s.cls == CLS_AT_LIT {
+        return src[(e.a as usize)..(e.b as usize)].eq(&src[(s.a as usize)..(s.b as usize)]);
+    }
+    return e.a == s.a && e.b == s.b;
+}
+
+fn empty_verdict() -> lanecheck.LaneVerdict {
+    return lanecheck.LaneVerdict.{
+        class: lanecheck.CLASS_SEQUENTIAL,
+        reason: lanecheck.REASON_NONE,
+        at: 0,
+        detail: string.String.new(),
+        folds: vec.Vec::<lanecheck.LaneFold>.new(),
+    };
+}
+
+// Inherent method `name` of `std.vec.Vec`, or `NONE`.
+pub fn vec_method(tc: &tc_rows.Typeck, ds: &decls.Decls, nm: &intern.Interned, name: &str) -> u32 {
+    let v = tc.vec_item;
+    let s = modules.lookup(&nm.tab, mem.str_bytes(name));
+    if v == NONE || s == NONE { return NONE; }
+    let key = search.pair(v, s);
+    let k = search.lower_bound(ds.inh_key.as_slice(), key);
+    if k == ds.inh_key.len() || ds.inh_key.as_slice()[k] != key { return NONE; }
+    return ds.inh_decl.as_slice()[k];
+}
+
+// Form of a checked `ForStmt` row `f` (`FORM_*`, `FORM_NONE` when its source is no `for` source).
+pub fn for_form(tab: &types.Table, tc: &tc_rows.Typeck, tree: &ast.Ast, base: usize, f: usize) -> u8 {
+    let fk = tc.fx.fk.as_slice()[f];
+    if fk != tc_facts.FK_NONE {
+        if fk & tc_facts.FK_CHUNK != 0 { return FORM_CHUNK; }
+        let kk = fk & tc_facts.FK_KIND;
+        if kk == tc_facts.FK_RANGE { return FORM_RANGE; }
+        if kk == tc_facts.FK_ITER || kk == tc_facts.FK_ITER_MUT { return FORM_ITER; }
+        return FORM_ELEMENT;
+    }
+    let iter = consteval.expr_child(tree, base, f);
+    if iter == NONE { return FORM_NONE; }
+    let src = tc.nty.as_slice()[iter as usize];
+    if src == NONE || src == UNK || src == ERR || tc_rows.is_lit(src) || consteval.has_error(tab, src) {
+        return FORM_NONE;
+    }
+    let chunk = typeck.chunk_vec(tab, tc.acc.as_slice()[f]) != NONE;
+    let tag = tab.tag_of(src);
+    if tag == types.TK_RANGE {
+        if tab.tag_of(tab.a_of(src)) != types.TK_INT { return FORM_NONE; }
+        return if chunk then FORM_CHUNK else FORM_RANGE;
+    }
+    if tag == types.TK_ARRAY {
+        return if chunk then FORM_CHUNK else FORM_ELEMENT;
+    }
+    if tag == types.TK_ADT {
+        if tc.vec_item != NONE && tab.a_of(src) == tc.vec_item { return FORM_NONE; }
+        return if chunk then FORM_CHUNK else FORM_ITER;
+    }
+    if tag == types.TK_PARAM {
+        return if chunk then FORM_CHUNK else FORM_ITER;
+    }
+    if tag == types.TK_REF {
+        let mutable = tab.a_of(src) == 1;
+        let inner = tab.b_of(src);
+        let it = tab.tag_of(inner);
+        if it == types.TK_ARRAY || it == types.TK_SLICE {
+            return if chunk then FORM_CHUNK else FORM_ELEMENT;
+        }
+        if it == types.TK_ADT && tc.vec_item != NONE && tab.a_of(inner) == tc.vec_item {
+            let xs = tab.x(inner);
+            if xs.len() >= 3 && xs[0] == types.GA_TYPE {
+                return if chunk then FORM_CHUNK else FORM_ELEMENT;
+            }
+            return FORM_NONE;
+        }
+        if (it == types.TK_ADT || it == types.TK_PARAM) && mutable {
+            return if chunk then FORM_CHUNK else FORM_ITER;
+        }
+    }
+    return FORM_NONE;
+}
+
+pub fn report(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, all: bool) -> vec.Vec<LoopInfo> {
+    let as_slice = vec_method(tc, ds, nm, "as_slice");
+    let as_mut_slice = vec_method(tc, ds, nm, "as_mut_slice");
+    let push = vec_method(tc, ds, nm, "push");
+    let mut raw = vec.Vec::<RawLoop>.new();
+    for d in 0..ds.decls() {
+        if tc.fx.body.as_slice()[d] & tc_facts.B_CHECKED == 0 { continue; }
+        let dk = ds.kind.as_slice()[d];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD { continue; }
+        let it = ds.item.as_slice()[d];
+        if it == NONE || !tree.ok(it as usize) { continue; }
+        let file = cut.file.as_slice()[it as usize];
+        let pkg = fl.file_pkg.as_slice()[file as usize] as usize;
+        if !all && !fl.pkg_root.as_slice()[pkg] { continue; }
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let fn_row = base + (ds.node.as_slice()[d] as usize);
+        let body = consteval.child(tree, base, fn_row, K_BLOCK);
+        if body == NONE { continue; }
+        let bhi = body as usize;
+        let blo = bhi - (tree.size.as_slice()[bhi] as usize);
+        for n in blo..bhi + 1 {
+            let nk = consteval.kind(tree, n);
+            let mut form = FORM_NONE;
+            if nk == K_FOR_STMT {
+                form = for_form(&sg.cx.tab, tc, tree, base, n);
+            } else if nk == K_STMT {
+                let tk_a = consteval.tk(t, tree.tok.as_slice()[n]);
+                if tk_a == terminals.T_KW_WHILE {
+                    form = FORM_WHILE;
+                } else if tk_a == terminals.T_KW_LOOP {
+                    form = FORM_LOOP;
+                }
+            }
+            if form == FORM_NONE { continue; }
+            let tok = tree.tok.as_slice()[n];
+            let off = t.start.as_slice()[tok as usize];
+            raw.push(RawLoop.{ decl: d as% u32, node: n as% u32, form: form, file: file, offset: off });
+        }
+    }
+    let order = text.sorted(raw.len(), fn(a: u32, b: u32) -> bool {
+        let ra = raw.as_slice()[a as usize];
+        let rb = raw.as_slice()[b as usize];
+        if ra.file != rb.file { return ra.file < rb.file; }
+        return ra.offset < rb.offset;
+    });
+    let mut out = vec.Vec::<LoopInfo>.with_capacity(order.len());
+    let mut fbuf = vec.Vec::<u8>.new();
+    let mut all_opens = vec.Vec::<u32>.new();
+    let mut last_decl = NONE;
+    let mut last_func = string.String.new();
+    for k in 0..order.len() {
+        let rl = raw.as_slice()[order.as_slice()[k] as usize];
+        let d = rl.decl as usize;
+        if rl.decl != last_decl {
+            fbuf.clear();
+            let _ = recursion.fn_path(&mut fbuf, sg, ds, md, nm, rl.decl);
+            last_func = text.string_of(fbuf.as_slice());
+            last_decl = rl.decl;
+        }
+        let func = string.String.from_str(last_func.as_str());
+        let it = ds.item.as_slice()[d];
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let fn_row = base + (ds.node.as_slice()[d] as usize);
+        let file = rl.file;
+        let flo = t.file_tok.as_slice()[file as usize] as usize;
+        let fhi = t.file_tok.as_slice()[file as usize + 1] as usize;
+        let cx = lanecheck_sub.BodyCx.{
+            sg: sg,
+            ds: ds,
+            md: md,
+            nm: nm,
+            lx: lx,
+            src: set.file(file as usize),
+            t: t,
+            cut: cut,
+            tree: tree,
+            tc: tc,
+            file: file,
+            flo: flo,
+            fhi: fhi,
+            it: it,
+            base: base,
+            self_b: captures.self_param(tree, base, fn_row),
+        };
+        let row_n = rl.node as usize;
+        let tok = tree.tok.as_slice()[row_n];
+        if rl.form == FORM_RANGE {
+            let access = indexed_access(&cx, row_n, as_slice, as_mut_slice);
+            all_opens.clear();
+            for j in 0..access.sources.len() {
+                all_opens.extend_from_slice(access.sources.get_ref(j).opens.as_slice());
+            }
+            let verdict = lanecheck.range_verdict(&cx, row_n, access.indexed, all_opens.as_slice(), push);
+            out.push(LoopInfo.{
+                file: file,
+                offset: rl.offset,
+                tok: tok,
+                func: func,
+                form: rl.form,
+                access: access,
+                has_verdict: true,
+                verdict: verdict,
+            });
+        } else {
+            out.push(LoopInfo.{
+                file: file,
+                offset: rl.offset,
+                tok: tok,
+                func: func,
+                form: rl.form,
+                access: IndexedAccess.{ indexed: false, sources: vec.Vec::<LoopSource>.new() },
+                has_verdict: false,
+                verdict: empty_verdict(),
+            });
+        }
+    }
+    return out;
+}
+
+fn is_fixed_global(ds: &decls.Decls, d: u32) -> bool {
+    let dk = ds.kind.as_slice()[d as usize];
+    if dk == decls.DK_CONST { return true; }
+    if dk == decls.DK_STATIC { return ds.flags.as_slice()[d as usize] & decls.F_MUT == 0; }
+    return false;
+}
+
+fn calls_mut_method(fx: &tc_facts.Facts, after: &[lanecheck_sub.RawStep]) -> bool {
+    for i in 0..after.len() {
+        let s = after[i];
+        if s.kind == lanecheck_sub.STEP_FIELD || s.kind == lanecheck_sub.STEP_INDEX { continue; }
+        if s.kind == lanecheck_sub.STEP_METHOD {
+            let tr = fx.find(s.tok);
+            if tr == NONE { return false; }
+            let tk_f = fx.kind.as_slice()[tr as usize];
+            if tk_f != tc_facts.T_METHOD && tk_f != tc_facts.T_BUILTIN { return false; }
+            let adj = fx.adj.as_slice()[tr as usize];
+            return adj & (tc_facts.A_AUTOREF | tc_facts.A_MUT) == (tc_facts.A_AUTOREF | tc_facts.A_MUT);
+        }
+        return false;
+    }
+    return false;
+}
+
+fn paren_head(cx: &lanecheck_sub.BodyCx, n: usize, steps: &mut vec.Vec<lanecheck_sub.RawStep>) -> usize {
+    let ks = cx.tree.kids.row(n);
+    if ks.len() == 0 { return NONE as usize; }
+    let head = cx.base + (ks[0] as usize);
+    if consteval.tk(cx.t, cx.tree.tok.as_slice()[head]) != terminals.T_L_PAREN { return NONE as usize; }
+    cx.chain_steps(cx.tree.tok_end.as_slice()[head], cx.tree.tok_end.as_slice()[n], steps);
+    return head;
+}
+
+fn mark_written(cx: &lanecheck_sub.BodyCx, n0: usize, nodes_lo: usize, nodes_hi: usize, written: &mut [bool], scratch: &mut vec.Vec<lanecheck_sub.RawStep>) {
+    let mut n = n0;
+    loop {
+        if n >= nodes_lo && n <= nodes_hi {
+            written[n - nodes_lo] = true;
+        }
+        let a = cx.tree.tok.as_slice()[n];
+        let nk = consteval.kind(cx.tree, n);
+        let ks = cx.tree.kids.row(n);
+        let mut inner = NONE as usize;
+        if nk == K_PRIMARY && consteval.tk(cx.t, a) == terminals.T_L_PAREN {
+            if ks.len() == 1 { inner = cx.base + (ks[0] as usize); }
+        } else if nk == K_UNARY {
+            let ak = consteval.tk(cx.t, a);
+            if (ak == terminals.T_STAR || ak == terminals.T_KW_UNSAFE) && ks.len() > 0 {
+                inner = cx.base + (ks[ks.len() - 1] as usize);
+            }
+        } else if nk == K_POSTFIX {
+            let head = paren_head(cx, n, scratch);
+            if head != (NONE as usize) {
+                let mut all_parts = true;
+                let st = scratch.as_slice();
+                for i in 0..st.len() {
+                    if st[i].kind != lanecheck_sub.STEP_FIELD && st[i].kind != lanecheck_sub.STEP_INDEX {
+                        all_parts = false;
+                    }
+                }
+                if all_parts { inner = head; }
+            }
+        }
+        if inner == (NONE as usize) { return; }
+        n = inner;
+    }
+}
+
+fn root_key(rk: u8, rid: u32) -> u64 {
+    return ((rk as u64) << 32) | (rid as u64);
+}
+
+fn get_or_root(places: &mut Places, roots: &mut umap.Map, rk_list: &mut vec.Vec<u8>, rid_list: &mut vec.Vec<u32>, at_list: &mut vec.Vec<usize>, rk: u8, rid: u32) -> usize {
+    let key = root_key(rk, rid);
+    let have = roots.get(key);
+    if have != NONE { return have as usize; }
+    let at = places.alloc();
+    let _ = roots.insert(key, at as% u32);
+    rk_list.push(rk);
+    rid_list.push(rid);
+    at_list.push(at);
+    return at;
+}
+
+fn step_at(cx: &lanecheck_sub.BodyCx, open: u32, var: u32, nodes_lo: usize, nodes_hi: usize, by_token: &umap.Map) -> ClassStep {
+    let tr = cx.tc.fx.find(open);
+    if tr == NONE || cx.tc.fx.kind.as_slice()[tr as usize] != tc_facts.T_INDEX {
+        return ClassStep.{ cls: CLS_OTHER, a: 0, b: 0 };
+    }
+    let close = consteval.close_of(cx.cut, open);
+    if close == 0 { return ClassStep.{ cls: CLS_OTHER, a: 0, b: 0 }; }
+    let mut lo = open + 1;
+    let mut hi = close - 1;
+    while lo < hi && consteval.tk(cx.t, lo) == terminals.T_L_PAREN && consteval.close_of(cx.cut, lo) == hi {
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    if lo != hi { return ClassStep.{ cls: CLS_OTHER, a: 0, b: 0 }; }
+    if consteval.tk(cx.t, lo) == terminals.T_INT_LIT {
+        let (s, e) = cx.tok_span(lo);
+        return ClassStep.{ cls: CLS_AT_LIT, a: s as% u32, b: e as% u32 };
+    }
+    let v = by_token.get(lo as u64);
+    if v == NONE { return ClassStep.{ cls: CLS_OTHER, a: 0, b: 0 }; }
+    if v & LOCAL_BIT != 0 {
+        let b = v & ~LOCAL_BIT;
+        if b == var { return ClassStep.{ cls: CLS_VAR, a: 0, b: 0 }; }
+        let bg = b as usize;
+        if (bg < nodes_lo || bg > nodes_hi) && !cx.is_mut_local(b) {
+            return ClassStep.{ cls: CLS_AT_LOCAL, a: b, b: 0 };
+        }
+        return ClassStep.{ cls: CLS_OTHER, a: 0, b: 0 };
+    }
+    if is_fixed_global(cx.ds, v) {
+        return ClassStep.{ cls: CLS_AT_GLOBAL, a: v, b: 0 };
+    }
+    return ClassStep.{ cls: CLS_OTHER, a: 0, b: 0 };
+}
+
+pub fn indexed_access(cx: &lanecheck_sub.BodyCx, f: usize, as_slice: u32, as_mut_slice: u32) -> IndexedAccess {
+    let mut out = IndexedAccess.{ indexed: false, sources: vec.Vec::<LoopSource>.new() };
+    let ks = cx.tree.kids.row(f);
+    if ks.len() == 0 { return out; }
+    let pat = cx.base + (ks[0] as usize);
+    if cx.tc.fx.bm.as_slice()[pat] == tc_facts.BM_NONE { return out; }
+    let var = cx.canon_local(pat);
+    let var_mut = cx.is_mut_local(var);
+    let block = consteval.child(cx.tree, cx.base, f, K_BLOCK);
+    if block == NONE { return out; }
+    let nodes_hi = block as usize;
+    let nodes_lo = nodes_hi - (cx.tree.size.as_slice()[nodes_hi] as usize);
+    let nlen = nodes_hi + 1 - nodes_lo;
+
+    let uses = &cx.sg.cx.uses;
+    let keys = uses.key.as_slice();
+    let ulo = search.lower_bound(keys, search.pair(cx.it, (nodes_lo - cx.base) as% u32));
+    let uhi = search.lower_bound(keys, search.pair(cx.it, (nodes_hi + 1 - cx.base) as% u32));
+
+    let mut by_token = umap.Map.new();
+    for u in ulo..uhi {
+        let key = cx.base + ((keys[u] & 0xffff_ffff) as usize);
+        if consteval.tk(cx.t, cx.tree.tok.as_slice()[key]) == terminals.T_FMT_LIT { continue; }
+        let utok = cx.use_tok(key, uses.off.as_slice()[u]);
+        if uses.tag.as_slice()[u] == resolve.TAG_LOCAL {
+            let bg = cx.base + (uses.target.as_slice()[u] as usize);
+            if cx.is_local_node(bg) {
+                let _ = by_token.insert(utok as u64, LOCAL_BIT | cx.canon_local(bg));
+            }
+        } else {
+            let _ = by_token.insert(utok as u64, uses.target.as_slice()[u]);
+        }
+    }
+
+    let mut heads = col.filled(nlen, false);
+    let mut written = col.filled(nlen, false);
+    let mut scratch = vec.Vec::<lanecheck_sub.RawStep>.new();
+    let mut mark_steps = vec.Vec::<lanecheck_sub.RawStep>.new();
+    for n in nodes_lo..nodes_hi + 1 {
+        let a = cx.tree.tok.as_slice()[n];
+        let nk = consteval.kind(cx.tree, n);
+        if nk == K_PRIMARY && consteval.tk(cx.t, a) == terminals.T_KW_SELF && cx.self_b != NONE {
+            let _ = by_token.insert(a as u64, LOCAL_BIT | cx.self_b);
+        } else if nk == K_POSTFIX {
+            let nks = cx.tree.kids.row(n);
+            if nks.len() > 0 {
+                let ch0 = cx.base + (nks[0] as usize);
+                if ch0 >= nodes_lo && ch0 <= nodes_hi {
+                    heads.as_mut_slice()[ch0 - nodes_lo] = true;
+                }
+            }
+            let phead = paren_head(cx, n, &mut scratch);
+            if phead != (NONE as usize) && calls_mut_method(&cx.tc.fx, scratch.as_slice()) {
+                mark_written(cx, phead, nodes_lo, nodes_hi, written.as_mut_slice(), &mut mark_steps);
+            }
+        } else if nk == K_EXPR_STMT {
+            let nks = cx.tree.kids.row(n);
+            if nks.len() >= 3 {
+                mark_written(cx, cx.base + (nks[0] as usize), nodes_lo, nodes_hi, written.as_mut_slice(), &mut mark_steps);
+            }
+        } else if nk == K_UNARY {
+            let ak = consteval.tk(cx.t, a);
+            if (ak == terminals.T_AMP || ak == terminals.T_AMP_AMP) && consteval.tk(cx.t, a + 1) == terminals.T_KW_MUT {
+                let nks = cx.tree.kids.row(n);
+                if nks.len() > 0 {
+                    mark_written(cx, cx.base + (nks[nks.len() - 1] as usize), nodes_lo, nodes_hi, written.as_mut_slice(), &mut mark_steps);
+                }
+            }
+        }
+    }
+
+    let mut places = Places.new();
+    let mut roots = umap.Map.new();
+    let mut rk_list = vec.Vec::<u8>.new();
+    let mut rid_list = vec.Vec::<u32>.new();
+    let mut at_list = vec.Vec::<usize>.new();
+
+    for u in ulo..uhi {
+        let (rk, rid) = cx.root_of_use(u);
+        if rk == lanecheck_sub.ROOT_NONE { continue; }
+        let key = cx.base + ((keys[u] & 0xffff_ffff) as usize);
+        let in_fmt = consteval.tk(cx.t, cx.tree.tok.as_slice()[key]) == terminals.T_FMT_LIT;
+        let headed = key >= nodes_lo && key <= nodes_hi && heads.as_slice()[key - nodes_lo];
+        if in_fmt || consteval.kind(cx.tree, key) != K_PRIMARY || !headed {
+            let at = get_or_root(&mut places, &mut roots, &mut rk_list, &mut rid_list, &mut at_list, rk, rid);
+            places.whole.as_mut_slice()[at] = true;
+        }
+    }
+    if cx.self_b != NONE {
+        for n in nodes_lo..nodes_hi + 1 {
+            if consteval.kind(cx.tree, n) != K_PRIMARY { continue; }
+            let a = cx.tree.tok.as_slice()[n];
+            let ak = consteval.tk(cx.t, a);
+            if ak == terminals.T_KW_SELF && !heads.as_slice()[n - nodes_lo] {
+                let at = get_or_root(&mut places, &mut roots, &mut rk_list, &mut rid_list, &mut at_list, lanecheck_sub.ROOT_LOCAL, cx.self_b);
+                places.whole.as_mut_slice()[at] = true;
+            } else if ak == terminals.T_FMT_LIT && captures.self_hole(cx.src, cx.t.start.as_slice()[a as usize] as usize) {
+                let at = get_or_root(&mut places, &mut roots, &mut rk_list, &mut rid_list, &mut at_list, lanecheck_sub.ROOT_LOCAL, cx.self_b);
+                places.whole.as_mut_slice()[at] = true;
+            }
+        }
+    }
+
+    let mut steps = vec.Vec::<lanecheck_sub.RawStep>.new();
+    let mut classes = vec.Vec::<ClassStep>.new();
+    for n in nodes_lo..nodes_hi + 1 {
+        if consteval.kind(cx.tree, n) != K_POSTFIX { continue; }
+        let nks = cx.tree.kids.row(n);
+        if nks.len() == 0 { continue; }
+        let prim = cx.base + (nks[0] as usize);
+        let (htok, hrk, hrid) = cx.chain_head_root(prim);
+        let start = if hrk == lanecheck_sub.ROOT_NONE then cx.tree.tok_end.as_slice()[prim] else htok + 1;
+        cx.chain_steps(start, cx.tree.tok_end.as_slice()[n], &mut steps);
+        classes.clear();
+        for i in 0..steps.len() {
+            let s = steps.as_slice()[i];
+            if s.kind == lanecheck_sub.STEP_FIELD {
+                let (bs, be) = cx.tok_span(s.tok);
+                classes.push(ClassStep.{ cls: CLS_FIELD, a: bs as% u32, b: be as% u32 });
+            } else if s.kind == lanecheck_sub.STEP_INDEX {
+                classes.push(step_at(cx, s.open, var, nodes_lo, nodes_hi, &by_token));
+            } else if s.kind == lanecheck_sub.STEP_METHOD {
+                let tr = cx.tc.fx.find(s.tok);
+                let mut is_view = false;
+                if tr != NONE && cx.tc.fx.kind.as_slice()[tr as usize] == tc_facts.T_METHOD {
+                    let md_id = cx.tc.fx.decl.as_slice()[tr as usize];
+                    is_view = md_id != NONE && (md_id == as_slice || md_id == as_mut_slice);
+                }
+                classes.push(ClassStep.{ cls: if is_view then CLS_VIEW else CLS_OTHER, a: 0, b: 0 });
+            } else {
+                classes.push(ClassStep.{ cls: CLS_OTHER, a: 0, b: 0 });
+            }
+        }
+        for i in 0..classes.len() {
+            if classes.as_slice()[i].cls == CLS_VAR { out.indexed = true; }
+        }
+        if hrk == lanecheck_sub.ROOT_NONE { continue; }
+        let mut at = get_or_root(&mut places, &mut roots, &mut rk_list, &mut rid_list, &mut at_list, hrk, hrid);
+        let mut ends_here = true;
+        let prim_tok = cx.tree.tok.as_slice()[prim];
+        for k in 0..steps.len() {
+            let step = steps.as_slice()[k];
+            let class = classes.as_slice()[k];
+            let next = places.child(cx.src, at, class);
+            if class.cls == CLS_VAR && step.kind == lanecheck_sub.STEP_INDEX {
+                let open = step.open;
+                let writes = written.as_slice()[n - nodes_lo] || tc_facts.taken(cx.tc.fx.co.as_slice()[n]) == tc_facts.TAKE_MUT || calls_mut_method(&cx.tc.fx, &steps.as_slice()[k + 1..steps.len()]);
+                places.var_opens.get_mut(at).push(open);
+                if !places.has_elem.as_slice()[at] || open < places.elem_open.as_slice()[at] || (open == places.elem_open.as_slice()[at] && prim_tok < places.elem_from.as_slice()[at]) {
+                    places.has_elem.as_mut_slice()[at] = true;
+                    places.elem_open.as_mut_slice()[at] = open;
+                    places.elem_from.as_mut_slice()[at] = prim_tok;
+                }
+                if writes {
+                    if !places.has_writ.as_slice()[at] || open < places.writ_open.as_slice()[at] || (open == places.writ_open.as_slice()[at] && prim_tok < places.writ_from.as_slice()[at]) {
+                        places.has_writ.as_mut_slice()[at] = true;
+                        places.writ_open.as_mut_slice()[at] = open;
+                        places.writ_from.as_mut_slice()[at] = prim_tok;
+                    }
+                }
+            }
+            at = next;
+            if class.cls == CLS_VAR || class.cls == CLS_OTHER {
+                ends_here = false;
+                break;
+            }
+        }
+        if ends_here { places.whole.as_mut_slice()[at] = true; }
+    }
+
+    if var_mut { return out; }
+
+    let mut stack = vec.Vec::<usize>.new();
+    for i in 0..rk_list.len() {
+        let rk = rk_list.as_slice()[i];
+        let rid = rid_list.as_slice()[i];
+        let keep = if rk == lanecheck_sub.ROOT_LOCAL then rid != var && ((rid as usize) < nodes_lo || (rid as usize) > nodes_hi) else is_fixed_global(cx.ds, rid);
+        if keep { stack.push(at_list.as_slice()[i]); }
+    }
+
+    let mut found = vec.Vec::<Found>.new();
+    while stack.len() > 0 {
+        let at = stack.as_slice()[stack.len() - 1];
+        stack.truncate(stack.len() - 1);
+        if places.whole.as_slice()[at] { continue; }
+        let es = places.edges.get_ref(at).as_slice();
+        let only = es.len() == 1;
+        let nf = places.non_fields.as_slice()[at];
+        for i in 0..es.len() {
+            let e = es[i];
+            if e.cls == CLS_VAR {
+                if only && places.has_elem.as_slice()[at] {
+                    let is_w = places.has_writ.as_slice()[at];
+                    let f_open = places.elem_open.as_slice()[at];
+                    let s_open = if is_w then places.writ_open.as_slice()[at] else f_open;
+                    let s_from = if is_w then places.writ_from.as_slice()[at] else places.elem_from.as_slice()[at];
+                    found.push(Found.{ written: is_w, first_open: f_open, shown_open: s_open, shown_from: s_from, at: at });
+                }
+            } else if e.cls == CLS_FIELD {
+                if only || nf == 0 { stack.push(e.to as usize); }
+            } else if e.cls != CLS_OTHER && only {
+                stack.push(e.to as usize);
+            }
+        }
+    }
+
+    let ford = text.sorted(found.len(), fn(a: u32, b: u32) -> bool {
+        let fa = found.as_slice()[a as usize];
+        let fb = found.as_slice()[b as usize];
+        if fa.written != fb.written { return !fa.written && fb.written; }
+        return fa.first_open < fb.first_open;
+    });
+
+    let mut pbytes = vec.Vec::<u8>.new();
+    for i in 0..ford.len() {
+        let fd = found.as_slice()[ford.as_slice()[i] as usize];
+        let raw_opens = places.var_opens.get_ref(fd.at).as_slice();
+        let operm = sort.sort_perm(raw_opens);
+        let mut opens = vec.Vec::<u32>.with_capacity(raw_opens.len());
+        for j in 0..operm.len() {
+            opens.push(raw_opens[operm.as_slice()[j] as usize]);
+        }
+        pbytes.clear();
+        let mut tok = fd.shown_from;
+        while tok < fd.shown_open {
+            let (ts, te) = cx.tok_span(tok);
+            pbytes.extend_from_slice(&cx.src[ts..te]);
+            tok = tok + 1;
+        }
+        out.sources.push(LoopSource.{
+            place: text.string_of(pbytes.as_slice()),
+            written: fd.written,
+            opens: opens,
+        });
+    }
+    return out;
+}

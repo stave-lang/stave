@@ -2024,7 +2024,7 @@ fn tuple_elem_hint(tab: &types.Table, h: u32, n: usize, k: usize) -> u32 {
 }
 
 // The vector of a chunk loop's binding type b (a vector or a reference to one), else NONE.
-fn chunk_vec(tab: &types.Table, b: u32) -> u32 {
+pub fn chunk_vec(tab: &types.Table, b: u32) -> u32 {
     if b == NONE || b == UNK { return NONE; }
     let v = if tab.tag_of(b) == types.TK_REF then tab.b_of(b) else b;
     return if tab.tag_of(v) == types.TK_VECTOR then v else NONE;

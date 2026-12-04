@@ -22,10 +22,10 @@ import std.mem;
 import std.string;
 import std.vec;
 
-const EXIT_OK: i32 = 0;
-const EXIT_USER: i32 = 1;
-const EXIT_USAGE: i32 = 2;
-const EXIT_BUG: i32 = 3;
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_USER: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_BUG: i32 = 3;
 
 // Whether f is a flag stage0's command line knows: another is "unknown", one of these but
 // `--check` is one `fmt` "does not take".
@@ -37,12 +37,12 @@ pub fn known_flag(f: &[u8]) -> bool {
     return false;
 }
 
-fn usage_error(msg: &str) -> i32 {
+pub fn usage_error(msg: &str) -> i32 {
     io.eprint(f"stage1: {msg}\nrun `stave --help` for usage\n");
     return EXIT_USAGE;
 }
 
-fn internal_error(msg: &str) -> i32 {
+pub fn internal_error(msg: &str) -> i32 {
     io.eprint(f"stage1: internal compiler error: {msg}\nnote: this is a bug in Stave (exit status 3), never in your program.\n");
     return EXIT_BUG;
 }

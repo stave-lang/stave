@@ -1,0 +1,907 @@
+// The lane check (stage0's `stave_sema::lanecheck`, contracts/cli.md `stave loops`): whether a
+// range loop's body stays inside the lane subset when every element access `s[i]` of a source
+// place stands for that source's binding (`&mut` where written), and if not, what keeps it out.
+//
+// One walk of the typed body with an explicit worklist, no fixpoint: the range head, then the
+// body statements in source order, keeping where each statement stands relative to exit blocks (a
+// block whose last statement is `break;`), the first fold statement of each outer local, and the
+// non-fold writes of outer locals. A sequential reason wins over a blocked one; within a class,
+// the first in token order wins.
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import lanecheck_sub;
+import resolve;
+import tc_builtins;
+import tc_facts;
+import tc_rows;
+import text;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+const UNK: u32 = tc_rows.UNK;
+
+pub const CLASS_READY: u8 = 0;
+pub const CLASS_BLOCKED: u8 = 1;
+pub const CLASS_SEQUENTIAL: u8 = 2;
+
+pub const REASON_NONE: u8 = 0;
+pub const REASON_SOURCE: u8 = 1;
+pub const REASON_CALL: u8 = 2;
+pub const REASON_MATCH: u8 = 3;
+pub const REASON_LOOP: u8 = 4;
+pub const REASON_RETURN: u8 = 5;
+pub const REASON_BORROW: u8 = 6;
+pub const REASON_TYPE: u8 = 7;
+pub const REASON_BLOCK: u8 = 8;
+pub const REASON_INDEX_WRITE: u8 = 9;
+pub const REASON_NOT_FOLD: u8 = 10;
+pub const REASON_TWICE: u8 = 11;
+pub const REASON_READ: u8 = 12;
+pub const REASON_BINDING: u8 = 13;
+pub const REASON_NEIGHBOR: u8 = 14;
+pub const REASON_PUSH: u8 = 15;
+pub const REASON_CARRIED: u8 = 16;
+pub const REASON_NOT_INDEXED: u8 = 17;
+pub const REASON_ELEMENT_TYPE: u8 = 18;
+
+pub const FOLD_ADD: u8 = 0;
+pub const FOLD_ADD_WRAP: u8 = 1;
+pub const FOLD_AND: u8 = 2;
+pub const FOLD_OR: u8 = 3;
+pub const FOLD_XOR: u8 = 4;
+pub const FOLD_MIN: u8 = 5;
+pub const FOLD_MAX: u8 = 6;
+
+const POS_BODY: u8 = 0;
+const POS_EXIT: u8 = 1;
+const POS_IN_EXIT: u8 = 2;
+
+const ST_ELEM: u8 = 0;
+const ST_VALUE: u8 = 1;
+const ST_PLACE: u8 = 2;
+const ST_PATH: u8 = 3;
+const ST_OTHER: u8 = 4;
+
+const K_ADD: u8 = node_kinds.KIND_ADD;
+const K_ARGS: u8 = node_kinds.KIND_ARGS;
+const K_BIT_AND: u8 = node_kinds.KIND_BIT_AND;
+const K_BIT_OR: u8 = node_kinds.KIND_BIT_OR;
+const K_BIT_XOR: u8 = node_kinds.KIND_BIT_XOR;
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
+const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+const K_MATCH: u8 = node_kinds.KIND_MATCH_EXPR;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_RANGE: u8 = node_kinds.KIND_RANGE_EXPR;
+const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+
+pub fn reason_name(r: u8) -> &str {
+    return match r {
+        1 => "source",
+        2 => "call",
+        3 => "match",
+        4 => "loop",
+        5 => "return",
+        6 => "borrow",
+        7 => "type",
+        8 => "block",
+        9 => "index-write",
+        10 => "not-fold",
+        11 => "twice",
+        12 => "read",
+        13 => "binding",
+        14 => "neighbor",
+        15 => "push",
+        16 => "carried",
+        17 => "not-indexed",
+        18 => "element-type",
+        _ => "",
+    };
+}
+
+pub fn reason_class(r: u8) -> u8 {
+    if r == REASON_CARRIED || r == REASON_NOT_INDEXED || r == REASON_ELEMENT_TYPE {
+        return CLASS_SEQUENTIAL;
+    }
+    return CLASS_BLOCKED;
+}
+
+pub struct LaneFold {
+    pub local: u32,
+    pub name: string.String,
+    pub op: u8,
+    pub negate: bool,
+    pub stmt: u32,
+}
+
+pub struct LaneVerdict {
+    pub class: u8,
+    pub reason: u8,
+    pub at: u32,
+    pub detail: string.String,
+    pub folds: vec.Vec<LaneFold>,
+}
+
+struct OuterWrite {
+    local: u32,
+    stmt: u32,
+    cond: u32,
+    at: u32,
+}
+
+impl Copy for OuterWrite {}
+
+struct Cond {
+    lo: u32,
+    hi: u32,
+    parent: u32,
+}
+
+impl Copy for Cond {}
+
+struct WorkItem {
+    stmt: u32,
+    pos: u8,
+    cond: u32,
+}
+
+impl Copy for WorkItem {}
+
+struct Assign {
+    stmt: u32,
+    lhs: usize,
+    op: u8,
+    rhs: usize,
+    pos: u8,
+    cond: u32,
+}
+
+impl Copy for Assign {}
+
+struct Ck {
+    var: u32,
+    nodes_lo: usize,
+    nodes_hi: usize,
+    ulo: usize,
+    uhi: usize,
+    sources: umap.Map,
+    push: u32,
+    heads: vec.Vec<bool>,
+    flags: u32,
+    has_seq: bool,
+    seq_at: u32,
+    seq_r: u8,
+    seq_detail: string.String,
+    has_blk: bool,
+    blk_at: u32,
+    blk_r: u8,
+    blk_detail: string.String,
+    folds: vec.Vec<LaneFold>,
+    writes: vec.Vec<OuterWrite>,
+    own: umap.Map,
+    conds: vec.Vec<Cond>,
+}
+
+pub fn range_verdict(cx: &lanecheck_sub.BodyCx, f: usize, indexed: bool, src_opens: &[u32], push: u32) -> LaneVerdict {
+    let at = cx.tree.tok.as_slice()[f];
+    if !indexed {
+        return LaneVerdict.{ class: CLASS_SEQUENTIAL, reason: REASON_NOT_INDEXED, at: at, detail: string.String.new(), folds: vec.Vec::<LaneFold>.new() };
+    }
+    let ks = cx.tree.kids.row(f);
+    let pat = if ks.len() > 0 then cx.base + (ks[0] as usize) else NONE as usize;
+    let has_var = pat != (NONE as usize) && cx.tc.fx.bm.as_slice()[pat] != tc_facts.BM_NONE;
+    let iter = consteval.expr_child(cx.tree, cx.base, f);
+    let block = consteval.child(cx.tree, cx.base, f, K_BLOCK);
+    if !has_var || iter == NONE || block == NONE {
+        return LaneVerdict.{ class: CLASS_SEQUENTIAL, reason: REASON_NOT_INDEXED, at: at, detail: string.String.new(), folds: vec.Vec::<LaneFold>.new() };
+    }
+    let var = cx.canon_local(pat);
+    let blk = block as usize;
+    let nodes_lo = blk - (cx.tree.size.as_slice()[blk] as usize);
+    let nodes_hi = blk;
+    let keys = cx.sg.cx.uses.key.as_slice();
+    let ulo = search.lower_bound(keys, search.pair(cx.it, (nodes_lo - cx.base) as% u32));
+    let uhi = search.lower_bound(keys, search.pair(cx.it, (nodes_hi + 1 - cx.base) as% u32));
+    let mut sources = umap.Map.new();
+    for i in 0..src_opens.len() {
+        let _ = sources.insert(src_opens[i] as u64, 1);
+    }
+    let mut ck = Ck.{
+        var: var,
+        nodes_lo: nodes_lo,
+        nodes_hi: nodes_hi,
+        ulo: ulo,
+        uhi: uhi,
+        sources: sources,
+        push: push,
+        heads: col.filled(nodes_hi + 1 - nodes_lo, false),
+        flags: 0,
+        has_seq: false,
+        seq_at: 0,
+        seq_r: REASON_NONE,
+        seq_detail: string.String.new(),
+        has_blk: false,
+        blk_at: 0,
+        blk_r: REASON_NONE,
+        blk_detail: string.String.new(),
+        folds: vec.Vec::<LaneFold>.new(),
+        writes: vec.Vec::<OuterWrite>.new(),
+        own: umap.Map.new(),
+        conds: vec.Vec::<Cond>.new(),
+    };
+    ck.head(cx, iter as usize);
+    ck.walk(cx, blk);
+    ck.finish(cx);
+    let folds = mem.replace(&mut ck.folds, vec.Vec::<LaneFold>.new());
+    if ck.has_seq {
+        let d = mem.replace(&mut ck.seq_detail, string.String.new());
+        return LaneVerdict.{ class: CLASS_SEQUENTIAL, reason: ck.seq_r, at: ck.seq_at, detail: d, folds: folds };
+    }
+    if ck.has_blk {
+        let d = mem.replace(&mut ck.blk_detail, string.String.new());
+        return LaneVerdict.{ class: CLASS_BLOCKED, reason: ck.blk_r, at: ck.blk_at, detail: d, folds: folds };
+    }
+    return LaneVerdict.{ class: CLASS_READY, reason: REASON_NONE, at: at, detail: string.String.new(), folds: folds };
+}
+
+impl Ck {
+    fn flag(&mut self, r: u8, at: u32, detail: string.String) {
+        self.flags = self.flags + 1;
+        if reason_class(r) == CLASS_SEQUENTIAL {
+            if !self.has_seq || at < self.seq_at {
+                self.has_seq = true;
+                self.seq_at = at;
+                self.seq_r = r;
+                self.seq_detail = detail;
+            }
+        } else if !self.has_blk || at < self.blk_at {
+            self.has_blk = true;
+            self.blk_at = at;
+            self.blk_r = r;
+            self.blk_detail = detail;
+        }
+    }
+
+    fn flag_plain(&mut self, r: u8, at: u32) {
+        self.flag(r, at, string.String.new());
+    }
+
+    fn inside(&self, b: u32) -> bool {
+        let bg = b as usize;
+        return bg >= self.nodes_lo && bg <= self.nodes_hi;
+    }
+
+    fn head(&mut self, cx: &lanecheck_sub.BodyCx, iter: usize) {
+        let r = lanecheck_sub.peel_expr(cx, iter);
+        let mut half_open = false;
+        if consteval.kind(cx.tree, r) == K_RANGE {
+            let ks = cx.tree.kids.row(r);
+            if ks.len() >= 2 {
+                let hi = cx.base + (ks[1] as usize);
+                let hi_tok = cx.tree.tok.as_slice()[hi];
+                half_open = hi_tok > 0 && consteval.tk(cx.t, hi_tok - 1) == terminals.T_DOT_DOT;
+            }
+        }
+        if !half_open {
+            self.flag_plain(REASON_SOURCE, cx.tree.tok.as_slice()[iter]);
+        }
+    }
+
+    fn walk(&mut self, cx: &lanecheck_sub.BodyCx, block: usize) {
+        let mut work = vec.Vec::<WorkItem>.new();
+        self.push_block(cx, &mut work, block, POS_BODY, NONE);
+        while work.len() > 0 {
+            let w = work.as_slice()[work.len() - 1];
+            work.truncate(work.len() - 1);
+            self.stmt(cx, w.stmt as usize, w.pos, w.cond, &mut work);
+        }
+    }
+
+    fn push_block(&self, cx: &lanecheck_sub.BodyCx, work: &mut vec.Vec<WorkItem>, b: usize, around: u8, cond: u32) {
+        let stmts = cx.tree.kids.row(b);
+        let mut ends_break = false;
+        if stmts.len() > 0 {
+            let last = cx.base + (stmts[stmts.len() - 1] as usize);
+            ends_break = consteval.tk(cx.t, cx.tree.tok.as_slice()[last]) == terminals.T_KW_BREAK;
+        }
+        let pos = if ends_break then POS_EXIT else if around == POS_BODY then POS_BODY else POS_IN_EXIT;
+        let mut j = stmts.len();
+        while j > 0 {
+            j = j - 1;
+            work.push(WorkItem.{ stmt: (cx.base + (stmts[j] as usize)) as% u32, pos: pos, cond: cond });
+        }
+    }
+
+    fn stmt(&mut self, cx: &lanecheck_sub.BodyCx, s: usize, pos: u8, cond: u32, work: &mut vec.Vec<WorkItem>) {
+        let a = cx.tree.tok.as_slice()[s];
+        let t = consteval.tk(cx.t, a);
+        let ks = cx.tree.kids.row(s);
+        if t == terminals.T_KW_LET {
+            self.let_stmt(cx, s);
+        } else if t == terminals.T_KW_IF {
+            if ks.len() > 0 {
+                self.if_chain(cx, cx.base + (ks[0] as usize), pos, cond, work);
+            }
+        } else if t == terminals.T_KW_WHILE || t == terminals.T_KW_LOOP || t == terminals.T_KW_FOR {
+            self.flag_plain(REASON_LOOP, a);
+        } else if t == terminals.T_KW_MATCH {
+            self.flag_plain(REASON_MATCH, a);
+        } else if t == terminals.T_KW_RETURN {
+            self.flag_plain(REASON_RETURN, a);
+        } else if t == terminals.T_KW_BREAK || t == terminals.T_KW_CONTINUE {} else if t == terminals.T_KW_UNSAFE || t == terminals.T_KW_STRICT || t == terminals.T_KW_EMULATE || t == terminals.T_KW_SCOPE || t == terminals.T_KW_SPAWN {
+            self.flag_plain(REASON_BLOCK, a);
+        } else if t == terminals.T_L_BRACE {
+            if ks.len() > 0 {
+                self.push_block(cx, work, cx.base + (ks[0] as usize), pos, cond);
+            }
+        } else if ks.len() > 0 && consteval.kind(cx.tree, cx.base + (ks[0] as usize)) == K_EXPR_STMT {
+            self.expr_stmt(cx, cx.base + (ks[0] as usize), pos, cond);
+        } else {
+            self.flag_plain(REASON_BLOCK, a);
+        }
+    }
+
+    fn let_stmt(&mut self, cx: &lanecheck_sub.BodyCx, s: usize) {
+        let ks = cx.tree.kids.row(s);
+        if ks.len() == 0 { return; }
+        let pat = cx.base + (ks[0] as usize);
+        let before = self.flags;
+        let e = consteval.expr_child(cx.tree, cx.base, s);
+        if e != NONE { self.expr(cx, e as usize); }
+        let bound = cx.tc.fx.bm.as_slice()[pat] != tc_facts.BM_NONE;
+        let b = cx.canon_local(pat);
+        let lane = bound && cx.is_lane(cx.tc.loc.as_slice()[b as usize]);
+        if self.flags == before && !lane {
+            self.flag_plain(REASON_TYPE, cx.tree.tok.as_slice()[pat]);
+        }
+    }
+
+    fn if_chain(&mut self, cx: &lanecheck_sub.BodyCx, first: usize, pos: u8, cond0: u32, work: &mut vec.Vec<WorkItem>) {
+        let mut blk_node = vec.Vec::<u32>.new();
+        let mut blk_cond = vec.Vec::<u32>.new();
+        let mut cond = cond0;
+        let mut n = first;
+        loop {
+            let ks = cx.tree.kids.row(n);
+            if ks.len() == 0 { break; }
+            let c = cx.base + (ks[0] as usize);
+            self.expr(cx, c);
+            let clo = (c - (cx.tree.size.as_slice()[c] as usize)) as% u32;
+            self.conds.push(Cond.{ lo: clo, hi: (c + 1) as% u32, parent: cond });
+            cond = (self.conds.len() - 1) as% u32;
+            if ks.len() >= 2 {
+                blk_node.push((cx.base + (ks[1] as usize)) as% u32);
+                blk_cond.push(cond);
+            }
+            if ks.len() < 3 { break; }
+            let el = cx.base + (ks[2] as usize);
+            if consteval.kind(cx.tree, el) == K_IF_STMT {
+                n = el;
+            } else {
+                blk_node.push(el as% u32);
+                blk_cond.push(cond);
+                break;
+            }
+        }
+        let mut j = blk_node.len();
+        while j > 0 {
+            j = j - 1;
+            self.push_block(cx, work, blk_node.as_slice()[j] as usize, pos, blk_cond.as_slice()[j]);
+        }
+    }
+
+    fn expr_stmt(&mut self, cx: &lanecheck_sub.BodyCx, es: usize, pos: u8, cond: u32) {
+        let ks = cx.tree.kids.row(es);
+        if ks.len() >= 3 {
+            let lhs = cx.base + (ks[0] as usize);
+            let op_node = cx.base + (ks[1] as usize);
+            let rhs = cx.base + (ks[2] as usize);
+            let op = consteval.tk(cx.t, cx.tree.tok.as_slice()[op_node]);
+            self.assign(cx, Assign.{ stmt: es as% u32, lhs: lhs, op: op, rhs: rhs, pos: pos, cond: cond });
+        } else if ks.len() >= 1 {
+            self.expr(cx, cx.base + (ks[0] as usize));
+        }
+    }
+
+    fn assign(&mut self, cx: &lanecheck_sub.BodyCx, a: Assign) {
+        let l = lanecheck_sub.peel_expr(cx, a.lhs);
+        let lk = consteval.kind(cx.tree, l);
+        if lk == K_PRIMARY && cx.is_path_head(l) {
+            let (rk, b) = cx.name_res(l);
+            if rk == lanecheck_sub.RES_LOCAL && b == self.var {
+                self.flag_plain(REASON_BINDING, cx.tree.tok.as_slice()[l]);
+            } else if rk == lanecheck_sub.RES_LOCAL && self.inside(b) {} else if rk == lanecheck_sub.RES_LOCAL {
+                self.outer_write(cx, Assign.{ stmt: a.stmt, lhs: l, op: a.op, rhs: a.rhs, pos: a.pos, cond: a.cond }, b);
+                return;
+            } else {
+                self.flag_plain(REASON_BINDING, cx.tree.tok.as_slice()[l]);
+            }
+        } else if lk == K_POSTFIX {
+            self.chain(cx, l, true);
+            self.scan(cx, l, true);
+        } else {
+            self.flag_plain(REASON_BINDING, cx.tree.tok.as_slice()[l]);
+        }
+        self.expr(cx, a.rhs);
+    }
+
+    fn outer_write(&mut self, cx: &lanecheck_sub.BodyCx, a: Assign, b: u32) {
+        let at = cx.tree.tok.as_slice()[a.lhs];
+        let _ = self.own.insert(at as u64, 1);
+        let ty = cx.local_ty(b, cx.tc.nty.as_slice()[a.lhs]);
+        if a.pos != POS_BODY {
+            if a.pos != POS_EXIT || a.op != terminals.T_EQ || !cx.is_lane(ty) {
+                self.flag_plain(REASON_NOT_FOLD, at);
+            }
+            self.expr(cx, a.rhs);
+            return;
+        }
+        let (ok, fop, neg, e, head_tok) = self.fold_form(cx, b, ty, a.op, a.rhs);
+        if ok {
+            if head_tok != NONE {
+                let _ = self.own.insert(head_tok as u64, 1);
+            }
+            let mut dup = false;
+            for i in 0..self.folds.len() {
+                if self.folds.get_ref(i).local == b { dup = true; }
+            }
+            if dup {
+                self.flag_plain(REASON_TWICE, at);
+            } else {
+                let name = cx.local_name(b);
+                self.folds.push(LaneFold.{ local: b, name: name, op: fop, negate: neg, stmt: a.stmt });
+            }
+            self.expr(cx, e);
+        } else {
+            self.writes.push(OuterWrite.{ local: b, stmt: a.stmt, cond: a.cond, at: at });
+            self.expr(cx, a.rhs);
+        }
+    }
+
+    fn fold_op(&self, o: u8, int: bool, boolean: bool, float: bool) -> (bool, u8, bool) {
+        if (o == terminals.T_PLUS || o == terminals.T_PLUS_EQ) && (int || float) {
+            return (true, FOLD_ADD, false);
+        }
+        if (o == terminals.T_MINUS || o == terminals.T_MINUS_EQ) && float {
+            return (true, FOLD_ADD, true);
+        }
+        if (o == terminals.T_PLUS_PERCENT || o == terminals.T_PLUS_PERCENT_EQ) && int {
+            return (true, FOLD_ADD_WRAP, false);
+        }
+        if (o == terminals.T_AMP || o == terminals.T_AMP_EQ) && (int || boolean) {
+            return (true, FOLD_AND, false);
+        }
+        if (o == terminals.T_PIPE || o == terminals.T_PIPE_EQ) && (int || boolean) {
+            return (true, FOLD_OR, false);
+        }
+        if (o == terminals.T_CARET || o == terminals.T_CARET_EQ) && (int || boolean) {
+            return (true, FOLD_XOR, false);
+        }
+        return (false, 0, false);
+    }
+
+    fn fold_form(&self, cx: &lanecheck_sub.BodyCx, b: u32, ty: u32, op: u8, rhs: usize) -> (bool, u8, bool, usize, u32) {
+        if !cx.is_lane(ty) { return (false, 0, false, 0, NONE); }
+        let tag = cx.sg.cx.tab.tag_of(ty);
+        let int = tag == types.TK_INT;
+        let boolean = tag == types.TK_BOOL;
+        let float = tag == types.TK_FLOAT;
+        if op != terminals.T_EQ {
+            let (ok, fop, neg) = self.fold_op(op, int, boolean, float);
+            return (ok, fop, neg, rhs, NONE);
+        }
+        let r = lanecheck_sub.peel_expr(cx, rhs);
+        let rk = consteval.kind(cx.tree, r);
+        if rk == K_ADD || rk == K_BIT_AND || rk == K_BIT_OR || rk == K_BIT_XOR {
+            let ks = cx.tree.kids.row(r);
+            if ks.len() != 2 { return (false, 0, false, 0, NONE); }
+            let x = cx.base + (ks[0] as usize);
+            let y = cx.base + (ks[1] as usize);
+            let xp = lanecheck_sub.peel_expr(cx, x);
+            if !cx.names(xp, b) { return (false, 0, false, 0, NONE); }
+            let (ok, fop, neg) = self.fold_op(consteval.tk(cx.t, cx.tree.tok_end.as_slice()[x]), int, boolean, float);
+            if !ok { return (false, 0, false, 0, NONE); }
+            return (true, fop, neg, y, cx.tree.tok.as_slice()[xp]);
+        }
+        if rk == K_POSTFIX && !boolean {
+            let ks = cx.tree.kids.row(r);
+            if ks.len() == 0 { return (false, 0, false, 0, NONE); }
+            let prim = cx.base + (ks[0] as usize);
+            if !cx.names(prim, b) { return (false, 0, false, 0, NONE); }
+            let mut steps = vec.Vec::<lanecheck_sub.RawStep>.new();
+            cx.chain_steps(cx.tree.tok_end.as_slice()[prim], cx.tree.tok_end.as_slice()[r], &mut steps);
+            if steps.len() != 1 || steps.as_slice()[0].kind != lanecheck_sub.STEP_METHOD {
+                return (false, 0, false, 0, NONE);
+            }
+            let st = steps.as_slice()[0];
+            let tr = cx.call_target(prim, st.tok, st.open);
+            if tr == NONE || cx.tc.fx.kind.as_slice()[tr as usize] != tc_facts.T_BUILTIN {
+                return (false, 0, false, 0, NONE);
+            }
+            let bd = cx.tc.fx.decl.as_slice()[tr as usize];
+            let is_min = tc_builtins.is_min(bd);
+            if !is_min && !tc_builtins.is_max(bd) { return (false, 0, false, 0, NONE); }
+            let args_node = consteval.child(cx.tree, cx.base, r, K_ARGS);
+            if args_node == NONE { return (false, 0, false, 0, NONE); }
+            let args = cx.tree.kids.row(args_node as usize);
+            if args.len() != 1 { return (false, 0, false, 0, NONE); }
+            let fop = if is_min then FOLD_MIN else FOLD_MAX;
+            return (true, fop, false, cx.base + (args[0] as usize), cx.tree.tok.as_slice()[prim]);
+        }
+        return (false, 0, false, 0, NONE);
+    }
+
+    fn finish(&mut self, cx: &lanecheck_sub.BodyCx) {
+        let mut fold_locals = vec.Vec::<u32>.with_capacity(self.folds.len());
+        for i in 0..self.folds.len() {
+            fold_locals.push(self.folds.get_ref(i).local);
+        }
+        for i in 0..fold_locals.len() {
+            let t = self.read_elsewhere(cx, fold_locals.as_slice()[i], false, OuterWrite.{ local: 0, stmt: 0, cond: 0, at: 0 });
+            if t != NONE { self.flag_plain(REASON_READ, t); }
+        }
+        let writes = mem.replace(&mut self.writes, vec.Vec::<OuterWrite>.new());
+        for i in 0..writes.len() {
+            let w = writes.as_slice()[i];
+            let mut is_fold = false;
+            for j in 0..fold_locals.len() {
+                if fold_locals.as_slice()[j] == w.local { is_fold = true; }
+            }
+            if is_fold {
+                self.flag_plain(REASON_TWICE, w.at);
+            } else {
+                let t = self.read_elsewhere(cx, w.local, true, w);
+                if t != NONE {
+                    self.flag_plain(REASON_CARRIED, t);
+                } else {
+                    self.flag_plain(REASON_NOT_FOLD, w.at);
+                }
+            }
+        }
+    }
+
+    fn read_elsewhere(&self, cx: &lanecheck_sub.BodyCx, b: u32, has_w: bool, w: OuterWrite) -> u32 {
+        let uses = &cx.sg.cx.uses;
+        let keys = uses.key.as_slice();
+        for u in self.ulo..self.uhi {
+            if uses.tag.as_slice()[u] != resolve.TAG_LOCAL { continue; }
+            let bg = cx.base + (uses.target.as_slice()[u] as usize);
+            if !cx.is_local_node(bg) || cx.canon_local(bg) != b { continue; }
+            let key = cx.base + ((keys[u] & 0xffff_ffff) as usize);
+            let utok = cx.use_tok(key, uses.off.as_slice()[u]);
+            if self.own.get(utok as u64) != NONE { continue; }
+            if has_w {
+                let ws = w.stmt as usize;
+                let wlo = ws - (cx.tree.size.as_slice()[ws] as usize);
+                let own_stmt = key >= wlo && key <= ws;
+                if own_stmt || self.in_conds(w.cond, key as% u32) { continue; }
+            }
+            return utok;
+        }
+        return NONE;
+    }
+
+    fn in_conds(&self, c0: u32, node: u32) -> bool {
+        let mut c = c0;
+        while (c as usize) < self.conds.len() {
+            let x = self.conds.as_slice()[c as usize];
+            if node >= x.lo && node < x.hi { return true; }
+            c = x.parent;
+        }
+        return false;
+    }
+
+    fn expr(&mut self, cx: &lanecheck_sub.BodyCx, e: usize) {
+        self.scan(cx, e, false);
+    }
+
+    fn scan(&mut self, cx: &lanecheck_sub.BodyCx, e: usize, skip_root: bool) {
+        let lo = e - (cx.tree.size.as_slice()[e] as usize);
+        let mut next = e + 1;
+        while next > lo {
+            let n = next - 1;
+            let descend = (skip_root && n == e) || self.node(cx, n);
+            next = if descend then n else n - (cx.tree.size.as_slice()[n] as usize);
+        }
+    }
+
+    fn node(&mut self, cx: &lanecheck_sub.BodyCx, n: usize) -> bool {
+        let a = cx.tree.tok.as_slice()[n];
+        let k = consteval.kind(cx.tree, n);
+        if k == K_MATCH {
+            self.flag_plain(REASON_MATCH, a);
+            return false;
+        }
+        if k == K_PRIMARY && consteval.tk(cx.t, a) == terminals.T_KW_FN {
+            self.flag_plain(REASON_TYPE, a);
+            return false;
+        }
+        if k == K_PRIMARY {
+            if !self.heads.as_slice()[n - self.nodes_lo] {
+                let (rk, d) = cx.name_res(n);
+                if rk == lanecheck_sub.RES_DECL && !cx.is_const(d) {
+                    self.flag_plain(REASON_TYPE, a);
+                } else {
+                    self.value(cx, n);
+                }
+            }
+            return true;
+        }
+        if k == K_POSTFIX {
+            self.chain(cx, n, false);
+            return true;
+        }
+        if k == K_UNARY {
+            let ak = consteval.tk(cx.t, a);
+            if ak == terminals.T_AMP || ak == terminals.T_AMP_AMP {
+                self.flag_plain(REASON_BORROW, a);
+                return true;
+            }
+            if ak == terminals.T_KW_UNSAFE {
+                self.flag_plain(REASON_BLOCK, a);
+                return true;
+            }
+        }
+        if k == K_ARGS || k == K_STRUCT_LIT { return true; }
+        if consteval.is_expr_kind(k) {
+            self.value(cx, n);
+            return true;
+        }
+        return false;
+    }
+
+    fn value(&mut self, cx: &lanecheck_sub.BodyCx, n: usize) {
+        if !cx.is_lane(cx.tc.nty.as_slice()[n]) {
+            self.flag_plain(REASON_TYPE, cx.tree.tok.as_slice()[n]);
+        }
+    }
+
+    fn chain(&mut self, cx: &lanecheck_sub.BodyCx, n: usize, write: bool) {
+        let ks = cx.tree.kids.row(n);
+        if ks.len() == 0 { return; }
+        let prim = cx.base + (ks[0] as usize);
+        self.heads.as_mut_slice()[prim - self.nodes_lo] = true;
+        let (htok, hrk, hrid) = cx.chain_head_root(prim);
+        let start = if hrk == lanecheck_sub.ROOT_NONE then cx.tree.tok_end.as_slice()[prim] else htok + 1;
+        let mut steps = vec.Vec::<lanecheck_sub.RawStep>.new();
+        cx.chain_steps(start, cx.tree.tok_end.as_slice()[n], &mut steps);
+        let before = self.flags;
+        let mut src_pos = steps.len();
+        for i in 0..steps.len() {
+            let s = steps.as_slice()[i];
+            if s.kind == lanecheck_sub.STEP_INDEX && self.sources.get(s.open as u64) != NONE {
+                src_pos = i;
+                break;
+            }
+        }
+        let head_ty = cx.tc.nty.as_slice()[prim];
+        let mut st = ST_OTHER;
+        if src_pos < steps.len() {
+            st = ST_ELEM;
+        } else if hrk == lanecheck_sub.ROOT_LOCAL {
+            let t = cx.local_ty(hrid, head_ty);
+            if cx.is_lane(t) {
+                st = ST_VALUE;
+            } else if hrid == self.var || self.inside(hrid) {
+                st = ST_OTHER;
+            } else {
+                st = ST_PLACE;
+            }
+        } else if hrk == lanecheck_sub.ROOT_GLOBAL {
+            if !write && !cx.is_const(hrid) {
+                self.flag_plain(REASON_TYPE, htok);
+                return;
+            }
+            st = if cx.is_lane(head_ty) then ST_VALUE else ST_PLACE;
+        } else if cx.is_lane(head_ty) {
+            st = ST_VALUE;
+        } else if head_ty == NONE && cx.is_path_head(prim) {
+            st = ST_PATH;
+        }
+        let mut field = false;
+        let mut gathered = false;
+        let skip = if src_pos < steps.len() then src_pos + 1 else 0;
+        for i in skip..steps.len() {
+            let step = steps.as_slice()[i];
+            let mut ok = false;
+            if st == ST_ELEM {
+                if step.kind == lanecheck_sub.STEP_METHOD {
+                    let (m_ok, ns) = self.elem_method(cx, prim, step.tok, step.open);
+                    ok = m_ok;
+                    st = ns;
+                } else {
+                    self.flag_plain(REASON_ELEMENT_TYPE, step.tok);
+                }
+            } else if st == ST_VALUE {
+                if step.kind == lanecheck_sub.STEP_METHOD {
+                    let (m_ok, ns) = self.scalar_method(cx, prim, step.tok, step.open);
+                    ok = m_ok;
+                    st = ns;
+                } else {
+                    self.flag_plain(REASON_TYPE, step.tok);
+                }
+            } else if st == ST_OTHER {
+                self.flag_plain(REASON_TYPE, step.tok);
+            } else if st == ST_PLACE {
+                if step.kind == lanecheck_sub.STEP_FIELD {
+                    if gathered {
+                        self.flag_plain(REASON_TYPE, step.tok);
+                    } else {
+                        field = true;
+                        ok = true;
+                    }
+                } else if step.kind == lanecheck_sub.STEP_METHOD {
+                    let (m_ok, ns) = self.place_method(cx, prim, step.tok, step.open);
+                    ok = m_ok;
+                    st = ns;
+                } else if step.kind == lanecheck_sub.STEP_INDEX {
+                    gathered = true;
+                    let (g_ok, ns) = self.gather(cx, n, step.open, write);
+                    ok = g_ok;
+                    st = ns;
+                } else {
+                    self.other_step(cx, prim, step.tok);
+                }
+            } else if step.kind == lanecheck_sub.STEP_FIELD {
+                ok = true;
+            } else if step.kind == lanecheck_sub.STEP_METHOD {
+                self.call_step(cx, prim, step.tok, step.open, step.tok);
+            } else if step.kind == lanecheck_sub.STEP_INDEX {
+                self.flag_plain(REASON_TYPE, step.open);
+            } else {
+                self.other_step(cx, prim, step.tok);
+            }
+            if !ok { return; }
+        }
+        if self.flags != before { return; }
+        let at = cx.tree.tok.as_slice()[n];
+        let lane = cx.is_lane(cx.tc.nty.as_slice()[n]);
+        if st == ST_ELEM {
+            if !lane { self.flag_plain(REASON_ELEMENT_TYPE, at); }
+        } else if write {
+            self.flag_plain(REASON_BINDING, at);
+        } else if st == ST_PLACE && field && !gathered {
+            self.flag_plain(REASON_TYPE, at);
+        } else if !lane {
+            self.flag_plain(REASON_TYPE, at);
+        }
+    }
+
+    fn elem_method(&mut self, cx: &lanecheck_sub.BodyCx, prim: usize, t: u32, open: u32) -> (bool, u8) {
+        let tr = cx.call_target(prim, t, open);
+        if tr != NONE && cx.tc.fx.kind.as_slice()[tr as usize] == tc_facts.T_BUILTIN {
+            let recv = cx.tc.fx.ty.as_slice()[tr as usize];
+            let bd = cx.tc.fx.decl.as_slice()[tr as usize];
+            if !cx.is_lane(recv) {
+                self.flag_plain(REASON_ELEMENT_TYPE, t);
+            } else if tc_builtins.is_scalar_lane(bd) {
+                return (true, ST_VALUE);
+            } else {
+                self.flag(REASON_CALL, t, text.string_of(tc_builtins.name(bd)));
+            }
+            return (false, ST_OTHER);
+        }
+        let mut on_scalar = false;
+        if tr != NONE {
+            let tk_f = cx.tc.fx.kind.as_slice()[tr as usize];
+            let decl = cx.tc.fx.decl.as_slice()[tr as usize];
+            if tk_f == tc_facts.T_METHOD && decl != NONE && cx.ds.kind.as_slice()[decl as usize] == decls.DK_METHOD {
+                let imp = cx.ds.parent.as_slice()[decl as usize];
+                if imp != NONE {
+                    on_scalar = cx.is_lane(cx.sg.cx.ty.as_slice()[imp as usize]);
+                }
+            } else if (tk_f == tc_facts.T_METHOD && decl != NONE && cx.ds.kind.as_slice()[decl as usize] == decls.DK_TRAIT_METHOD) || tk_f == tc_facts.T_TRAIT {
+                on_scalar = cx.is_lane(cx.tc.fx.ty.as_slice()[tr as usize]);
+            }
+        }
+        if on_scalar {
+            let d = cx.callee(prim, t, open);
+            self.flag(REASON_CALL, t, d);
+        } else {
+            self.flag_plain(REASON_ELEMENT_TYPE, t);
+        }
+        return (false, ST_OTHER);
+    }
+
+    fn scalar_method(&mut self, cx: &lanecheck_sub.BodyCx, prim: usize, t: u32, open: u32) -> (bool, u8) {
+        let tr = cx.call_target(prim, t, open);
+        if tr != NONE && cx.tc.fx.kind.as_slice()[tr as usize] == tc_facts.T_BUILTIN && tc_builtins.is_scalar_lane(cx.tc.fx.decl.as_slice()[tr as usize]) {
+            return (true, ST_VALUE);
+        }
+        let d = cx.callee(prim, t, open);
+        self.flag(REASON_CALL, t, d);
+        return (false, ST_OTHER);
+    }
+
+    fn place_method(&mut self, cx: &lanecheck_sub.BodyCx, prim: usize, t: u32, open: u32) -> (bool, u8) {
+        let tr = cx.call_target(prim, t, open);
+        if tr != NONE {
+            let tk_f = cx.tc.fx.kind.as_slice()[tr as usize];
+            let decl = cx.tc.fx.decl.as_slice()[tr as usize];
+            if tk_f == tc_facts.T_BUILTIN && tc_builtins.is_len(decl) {
+                let recv = cx.tc.fx.ty.as_slice()[tr as usize];
+                if recv != NONE && recv != ERR && recv != UNK && !tc_rows.is_lit(recv) {
+                    let rtag = cx.sg.cx.tab.tag_of(recv);
+                    if rtag == types.TK_SLICE || rtag == types.TK_ARRAY {
+                        return (true, ST_VALUE);
+                    }
+                }
+            }
+            if tk_f == tc_facts.T_METHOD && self.push != NONE && decl == self.push {
+                self.flag_plain(REASON_PUSH, t);
+                return (false, ST_OTHER);
+            }
+        }
+        let d = cx.callee(prim, t, open);
+        self.flag(REASON_CALL, t, d);
+        return (false, ST_OTHER);
+    }
+
+    fn gather(&mut self, cx: &lanecheck_sub.BodyCx, n: usize, open: u32, write: bool) -> (bool, u8) {
+        let tr = cx.tc.fx.find(open);
+        if tr == NONE {
+            self.flag(REASON_CALL, open, cx.tok_string(open));
+            return (false, ST_OTHER);
+        }
+        let tk_f = cx.tc.fx.kind.as_slice()[tr as usize];
+        if tk_f == tc_facts.T_SLICE {
+            self.flag_plain(REASON_TYPE, open);
+            return (false, ST_OTHER);
+        }
+        if tk_f != tc_facts.T_INDEX {
+            let (has_name, tname) = cx.target_name(tr);
+            let d = if has_name then tname else cx.tok_string(open);
+            self.flag(REASON_CALL, open, d);
+            return (false, ST_OTHER);
+        }
+        if write {
+            self.flag_plain(REASON_INDEX_WRITE, open);
+            return (false, ST_OTHER);
+        }
+        let ks = cx.tree.kids.row(n);
+        for j in 0..ks.len() {
+            let c = cx.base + (ks[j] as usize);
+            if cx.tree.tok.as_slice()[c] == open + 1 && consteval.is_expr_kind(consteval.kind(cx.tree, c)) {
+                if cx.neighbor(c, self.var, self.nodes_lo, self.nodes_hi) {
+                    self.flag_plain(REASON_NEIGHBOR, open);
+                    return (false, ST_OTHER);
+                }
+                break;
+            }
+        }
+        return (true, ST_PLACE);
+    }
+
+    fn call_step(&mut self, cx: &lanecheck_sub.BodyCx, prim: usize, t: u32, open: u32, name_tok: u32) {
+        let tr = cx.call_target(prim, name_tok, open);
+        if tr != NONE && cx.tc.fx.kind.as_slice()[tr as usize] == tc_facts.T_VARIANT {
+            self.flag_plain(REASON_TYPE, t);
+        } else {
+            let d = cx.callee(prim, name_tok, open);
+            self.flag(REASON_CALL, t, d);
+        }
+    }
+
+    fn other_step(&mut self, cx: &lanecheck_sub.BodyCx, prim: usize, t: u32) {
+        let tk_t = consteval.tk(cx.t, t);
+        if tk_t == terminals.T_QUESTION {
+            self.flag_plain(REASON_RETURN, t);
+        } else if tk_t == terminals.T_L_PAREN {
+            self.call_step(cx, prim, t, t, NONE);
+        } else {
+            self.flag_plain(REASON_TYPE, t);
+        }
+    }
+}

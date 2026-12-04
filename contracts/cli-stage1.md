@@ -44,6 +44,18 @@ The stage1 fmt gate (`tools/ci-step/run.sh stage1-fmt-gate`) holds both runs, `-
 writing, to stage0's stdout, stderr, exit status, and written bytes over every `.stv` file of
 `std`, `runtime`, `stage1`, `tests`, and `bench`, and the written trees to a fixed point.
 
+**`stage1 loops [PKG_DIR] [--target T] [--json] [--all]`** (the stage1 binary's loop-classification
+report, run directly; `stave loops` stays stage0's): [cli.md](cli.md) `stave loops` over stage1's
+front end, with `--target T` (default `x86_64-linux`) selecting the target's package tables,
+`needs(...)` availability, and baseline SIMD widths (an unsupported target exits 2). Prints one row
+per loop of the root package (`--all`: of every package) in canonical `(file, offset)` order, then
+the `loops:` summary line (`--json`: `{"summary":true,...}`), with the same forms (`chunk`, `range`,
+`element`, `iter`, `while`, `loop`), classes (`chunk`, `ready`, `blocked`, `sequential`, `unread`),
+lane-check reasons, `call` details, indexed `sources`, and `folds`. `-h`/`--help` prints a usage
+line and exits 0; messages start `stage1:` where stage0's start `stave:`; error diagnostics go to
+stderr (in `--json` or human form) with nothing on stdout and exit 1; bad arguments, missing or
+invalid root/library paths, or an unsupported signature const form exit 2; internal errors exit 3.
+
 **`stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
 [--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer, run directly; `stave ir opt` stays
 stage0's base passes): loads FILE with stage1's IR library (checked-ir.md "Loading" steps 1–3 and step 5, the bounds audit below level `opt`);
