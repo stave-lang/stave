@@ -42,7 +42,7 @@ usage line, an unknown flag or `--` is exit 2. Messages are stage0's with `stage
 is not valid UTF-8`, N its position); a directory entry whose name is not UTF-8 is skipped.
 The stage1 fmt gate (`tools/ci-step/run.sh stage1-fmt-gate`) holds both runs, `--check` and
 writing, to stage0's stdout, stderr, exit status, and written bytes over every `.stv` file of
-`std`, `runtime`, `stage1/src`, `tests`, and `bench`, and the written trees to a fixed point.
+`std`, `runtime`, `stage1`, `tests`, and `bench`, and the written trees to a fixed point.
 
 **`stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
 [--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer, run directly; `stave ir opt` stays

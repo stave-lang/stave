@@ -443,12 +443,24 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             }
             d.arg("missing", buf.as_slice());
             d.arg("added", added.as_slice());
-        } else if code == 204 {
-            d.begin(204, "");
+        } else if code == 204 || code == 707 {
+            d.begin(code, "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("from", buf.as_slice());
             ty_text(&mut buf, sg, ds, nm, sc, g.b.as_slice()[k]);
             d.arg("to", buf.as_slice());
+        } else if code == 1403 {
+            d.begin(1403, "");
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("from", buf.as_slice());
+            ty_text(&mut buf, sg, ds, nm, sc, g.b.as_slice()[k]);
+            d.arg("to", buf.as_slice());
+            let w = g.why.as_slice()[k];
+            let mut e: usize = 0;
+            while e < 8 && (w >> e as% u32) & 1 == 0 { e = e + 1; }
+            buf.clear();
+            sigs.push_effect(&mut buf, e);
+            d.arg("effect", buf.as_slice());
         } else if code == 607 {
             d.begin(607, if case == tc_rows.C_ZERO then "zero" else "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);

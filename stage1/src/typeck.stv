@@ -1695,7 +1695,7 @@ impl tc_rows.Typeck {
         let tab = &sg.cx.tab;
         if both && tab.tag_of(at) == types.TK_FN && tab.tag_of(bt) == types.TK_FN && tc_rows.fn_same(tab, at, bt) {
             self.fn_arms(&mut sg.cx.tab, at, bt, h, an, bn);
-            return UNK;
+            return ERR;
         }
         return self.unify(&sg.cx.tab, at, bt, bn as% u32);
     }
@@ -1712,7 +1712,10 @@ impl tc_rows.Typeck {
             let ty = if y_ok then x else y;
             let ft = (tab.x(ty)[n + 1] as u64) << 32 | tab.x(ty)[n + 2] as u64;
             let fh = (tab.x(h)[n + 1] as u64) << 32 | tab.x(h)[n + 2] as u64;
-            if ft & ~(fh | self.proven) != 0 { return; }
+            if ft & ~(fh | self.proven) != 0 {
+                self.report(707, 0u8, row, ty, h, NONE);
+                return;
+            }
             self.report(201, tc_rows.C_FN_ARMS_WANTED, row, h, ty, NONE);
             return;
         }

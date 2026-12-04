@@ -737,3 +737,32 @@ test fn fence_stream_turbofish() {
     debug.assert(test_kit.has(ms, "`<u8, 3>` takes 0 generic arguments, found 2\n"), "two arguments");
     debug.assert(d.len() == 2, "the arguments are not lowered: no E0101 `not-type`");
 }
+
+test fn fn_value_deny_widening_is_e1403_base() {
+    let (d, _) = check("fn quiet() {}\nfn mk() -> fn() {\n    return quiet;\n}\nfn single(f: fn(u32) -> u32, f2: fn(u32) -> u32 without(alloc), p: fn()) {\n    let g1: fn(u32) -> u32 without(trap) = f;\n    let g2: fn(u32) -> u32 without(alloc, io) = f2;\n    let g3: fn(u32) -> u32 without(io, alloc) = f;\n    let g4: fn(u32) -> u32 without(block) = f;\n    let g5: fn(u32) -> u32 without(park) = f;\n    let g6: fn() without(io) = (p);\n    let g7: fn() without(io) = fn() {};\n    let g8: fn() without(io) = quiet;\n}\nfn arms(c: bool, n: u32, p: fn()) {\n    let a: fn() without(io) = if c then mk() else quiet;\n    let b: fn() without(io) = match n {\n        0u32 => mk(),\n        _ => p,\n    };\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 8, "five single/paren plus three non-made arm E1403 errors without duplicates");
+    for i in 0..d.len() {
+        debug.assert(d.code.as_slice()[i] == 1403, "every diagnostic is E1403");
+        debug.assert(d.shape.as_slice()[i] == d.reg.shape(d.reg.row(1403), mem.str_bytes("")) as% u32, "base E1403 shape");
+    }
+    debug.assert(occurrences(ms, "`fn(u32) -> u32` cannot be used as `fn(u32) -> u32 without(trap)`: it does not deny `trap`\n") == 1, "trap widened");
+    debug.assert(occurrences(ms, "`fn(u32) -> u32 without(alloc)` cannot be used as `fn(u32) -> u32 without(alloc, io)`: it does not deny `io`\n") == 1, "io widened beyond alloc");
+    debug.assert(occurrences(ms, "`fn(u32) -> u32` cannot be used as `fn(u32) -> u32 without(alloc, io)`: it does not deny `alloc`\n") == 1, "lowest effect bit reported");
+    debug.assert(occurrences(ms, "`fn(u32) -> u32` cannot be used as `fn(u32) -> u32 without(block)`: it does not deny `block`\n") == 1, "block widened");
+    debug.assert(occurrences(ms, "`fn()` cannot be used as `fn() without(io)`: it does not deny `io`\n") == 4, "paren param, if call arm, and two match non-made arms");
+}
+
+test fn fn_value_feature_drop_is_e0707() {
+    let (d, _) = check("fn sum_v3(i: usize) needs(avx2) {}\nfn sum_v4(i: usize) needs(avx512f) {}\nfn plain(i: usize) {}\nfn apply(f: fn(usize)) {\n    f(0);\n}\nview struct Holder {\n    f: fn(usize),\n}\nfn base(c: bool, n: u32) -> fn(usize) {\n    apply(sum_v3);\n    let a: fn(usize) = sum_v3;\n    let h = Holder.{ f: sum_v3 };\n    let b: fn(usize) needs(fma) = sum_v3;\n    let p: fn(usize) = (sum_v3);\n    let u: fn(usize) = if c then sum_v3 else sum_v3;\n    let v: fn(usize) = if c then sum_v3 else plain;\n    let w: fn(usize) = match n {\n        0u32 => plain,\n        _ => sum_v3,\n    };\n    return sum_v3;\n}\nfn k() needs(avx2) {\n    apply(sum_v3);\n    let c: fn(usize) needs(avx2) = sum_v4;\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 11, "five single, one paren, two same-type arms, two fn-arms, and one avx512f->avx2 E0707 without duplicates");
+    for i in 0..d.len() {
+        debug.assert(d.code.as_slice()[i] == 707, "every diagnostic is E0707");
+    }
+    debug.assert(occurrences(ms, "`fn(usize) needs(avx2)` cannot be used as `fn(usize)`: its required features would be dropped\n") == 9, "every avx2 -> plain site and arm");
+    debug.assert(occurrences(ms, "`fn(usize) needs(avx2)` cannot be used as `fn(usize) needs(fma)`: its required features would be dropped\n") == 1, "avx2 -> fma");
+    debug.assert(occurrences(ms, "`fn(usize) needs(avx512f)` cannot be used as `fn(usize) needs(avx2)`: its required features would be dropped\n") == 1, "avx512f -> avx2");
+}
