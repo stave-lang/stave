@@ -717,14 +717,43 @@ pub fn check_with(d: &mut diag.Diags, lp: &mir_locks.LockProg, g: &cg_meta_st.Ra
     mem.swap(&mut tc.tq, &mut tq);
 }
 
+// Whether `g` holds an unmarked call cycle (`E1402`) or closure cycle (`E1409`) that stops
+// the pipeline before the lock-rank pass.
+fn has_cycle_error(g: &cg_meta_st.RankGraph, ds: &decls.Decls) -> bool {
+    for s in 0..g.sd.scc_count() {
+        if !g.sd.is_cycle.as_slice()[s] || g.sd.scc_drop.as_slice()[s] { continue; }
+        let ms = g.sd.scc(s as% u32);
+        let mut glue = false;
+        for j in 0..ms.len() {
+            let k = g.ag.kind.as_slice()[ms[j] as usize];
+            if k == callgraph.NK_CLOSURE { return true; }
+            if k == callgraph.NK_GLUE { glue = true; }
+        }
+        for j in 0..ms.len() {
+            let v = ms[j] as usize;
+            if g.ag.kind.as_slice()[v] != callgraph.NK_FN || (glue && g.ag.lib.as_slice()[v]) { continue; }
+            let d = g.ag.decl.as_slice()[v];
+            if d != NONE && ds.flags.as_slice()[d as usize] & decls.F_REC == 0 { return true; }
+        }
+    }
+    return false;
+}
+
+// Runs module-wide lock-rank checking over pre-scanned `lp` (`mir_locks.scan_program`).
+pub fn check_locks(d: &mut diag.Diags, lp: &mir_locks.LockProg, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) {
+    let g = cg_meta.build(sg, ds, fl, md, nm, t, cut, tree, tc, bk, x86);
+    if !has_cycle_error(&g, ds) {
+        check_with(d, lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk);
+    }
+}
+
 // Runs whole-program lock-rank checking over built MIR (`m`, `dg`) and borrow-checker `bk`/`ek`.
 pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, ek: &bkinds_ext.ExtKinds, m: &mir.Mir, dg: &mir_ext.MirDiag, x86: bool) {
     let kt = known_guard(fl, md, ds, nm);
     let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, kt);
-    let g = cg_meta.build(sg, ds, fl, md, nm, t, cut, tree, tc, bk, x86);
-    check_with(d, &lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk);
+    check_locks(d, &lp, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk, x86);
 }
 
-fn known_guard(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> u32 {
+pub fn known_guard(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> u32 {
     return cg_meta_st.find_locks(fl, md, ds, nm).guard;
 }
