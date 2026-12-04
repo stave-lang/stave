@@ -25,6 +25,7 @@ import captures;
 import consteval;
 import decls;
 import diag;
+import diag_effects;
 import diag_lex;
 import diag_manifest;
 import diag_moved;
@@ -37,6 +38,7 @@ import diag_tc;
 import dump;
 import dump_lir;
 import dump_mir;
+import effects_ir;
 import files;
 import fmt_cmd;
 import holds;
@@ -47,6 +49,7 @@ import kinds;
 import lex;
 import lw;
 import lw_known;
+import lw_sub;
 import mb;
 import modules;
 import parse;
@@ -455,22 +458,50 @@ fn main() -> i32 {
             let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
             let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
             // the call graph reads the kinds of the bodies' types (drop glue)
-            let cg = callgraph.build(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+            let cg = callgraph.build_all(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
             recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);
             let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
             let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
             undecided = diag_moved.moved_diags(&mut d, &src);
             if cli.want_mir { mir_out = Option.Some(dump_mir.mir_txt(&m, &sg, &ds, &cut, &toks, &tree)); }
             let so_far = d.order(ft.rank.as_slice());
-            if cli.want_lir && !d.has_errors(so_far.as_slice()) {
+            let mut kn_opt: Option<lw_known.Known> = Option.None;
+            let mut lo_opt: Option<lw.Lower> = Option.None;
+            let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
+            let target_row = bytes.target_row(target.name.as_bytes());
+            let base = sigs.baseline(target.name.as_bytes());
+            if !d.has_errors(so_far.as_slice()) && !effects_ir.any_body_error(c) {
+                let kn0 = lw_known.build(&fl, &md, &ds, &nm, c);
+                let (st_fx, msg_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, &fl, &md, &nm, &set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
+                kn_opt = Option.Some(kn0);
+                if st_fx == effects_ir.ST_INTERNAL {
+                    lir_state = lw.S_INTERNAL;
+                    lir_msg = msg_fx;
+                } else if st_fx == effects_ir.ST_UNSUPPORTED {
+                    lir_state = lw.S_REFUSED;
+                    lir_msg = msg_fx;
+                }
+            }
+            let after_fx = d.order(ft.rank.as_slice());
+            if cli.want_lir && lir_state == lw.S_OK && !d.has_errors(after_fx.as_slice()) {
                 // lowering owns the type table and the solver while it runs: both go back after
-                let kn = lw_known.build(&fl, &md, &ds, &nm, c);
-                let spare = tc_traits.new(&sg, &ds, &fl, &md, &nm);
-                let tq = mem.replace(&mut c.tq, spare);
-                let mut lo = lw.new(tq, bk, &ds, sg.cx.tab.len());
+                let kn = match kn_opt {
+                    Option.Some(k) => k,
+                    Option.None => lw_known.build(&fl, &md, &ds, &nm, c),
+                };
+                let had_lo = match &lo_opt { Option.Some(_) => true, Option.None => false };
+                let mut lo = match lo_opt {
+                    Option.Some(prev) => prev,
+                    Option.None => match bk_opt {
+                        Option.Some(b) => lw.new(tc_traits.new(&sg, &ds, &fl, &md, &nm), b, &ds, sg.cx.tab.len()),
+                        Option.None => lw.new(tc_traits.new(&sg, &ds, &fl, &md, &nm), bkinds.build(c, &mut sg, &ds, &md, &tree), &ds, sg.cx.tab.len()),
+                    },
+                };
+                if had_lo { lw_sub.reset_run(&mut lo, &ds); }
                 lo.adopt(&mut sg.cx.tab);
+                mem.swap(&mut c.tq, &mut lo.tq);
                 let mut module = model.Module.new();
-                let done = lw.lower(&mut lo, &mut module, &sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, c, &st, &cp, &m, &kn, x86, bytes.target_row(target.name.as_bytes()), sigs.baseline(target.name.as_bytes()));
+                let done = lw.lower(&mut lo, &mut module, &sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, c, &st, &cp, &m, &kn, x86, target_row, base);
                 lo.adopt(&mut sg.cx.tab);
                 mem.swap(&mut c.tq, &mut lo.tq);
                 if done {

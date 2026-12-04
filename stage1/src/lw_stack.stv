@@ -331,7 +331,7 @@ pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgEx
     m.has_stack = true;
     m.has_runstack = has_run;
     m.runstack = if has_run then run_stack else 0u64;
-    m.truncated = !cg.whole && cg.why == callgraph.W_DEEP;
+    m.truncated = cg.truncated || (!cg.whole && cg.why == callgraph.W_DEEP);
 
     m.node_rec.clear();
     for u in 0..nn {

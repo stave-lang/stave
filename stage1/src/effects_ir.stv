@@ -1,0 +1,987 @@
+// Effects pass IR driver, selective lowering, contract-finding extraction (`E0215`..`E0218`),
+// and deny-check planning (`Plan`).
+import ast;
+import bkinds;
+import callgraph;
+import captures;
+import cg_ext;
+import decls;
+import files;
+import generated.node_kinds;
+import intern;
+import items;
+import lex;
+import lw;
+import lw_known;
+import lw_sub;
+import mir;
+import modules;
+import recursion;
+import sigs;
+import source;
+import stmts;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import ir.bfindings;
+import ir.bprove;
+import ir.canon;
+import ir.load;
+import ir.model;
+import ir.print;
+import ir.traps;
+import ir.umap;
+import ir.witness;
+import prims.col;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+pub const WHY_CLAUSE: u8 = 0;
+pub const WHY_MADE: u8 = 1;
+pub const WHY_VALUE: u8 = 2;
+
+pub const ST_OK: u8 = 0;
+pub const ST_UNSUPPORTED: u8 = 1;
+pub const ST_INTERNAL: u8 = 2;
+
+// Source span `(file, start, size)` for call-graph node `n` matching stage0 `Node::span`.
+pub fn node_span(cg: &callgraph.Graph, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, n: u32) -> (u32, u32, u32) {
+    if (n as usize) >= cg.nodes() { return (0, 0, 0); }
+    let k = cg.kind.as_slice()[n as usize];
+    if k == callgraph.NK_FN {
+        let d = cg.decl.as_slice()[n as usize];
+        if d != NONE && (d as usize) < ds.decls() {
+            return decls.span(ds, md, lx, set, t, d);
+        }
+        return (0, 0, 0);
+    }
+    if k == callgraph.NK_CLOSURE || k == callgraph.NK_GLUE {
+        let tok = cg.tok.as_slice()[n as usize];
+        if tok != NONE && tok != callgraph.SITE_UNKNOWN && (tok as usize) < t.start.len() {
+            return modules.tok_span(lx, set, t, tok);
+        }
+    }
+    return (0, 0, 0);
+}
+
+// Whether any checked body recorded a hard type error (`B_ERROR`).
+pub fn any_body_error(tc: &tc_rows.Typeck) -> bool {
+    let b = tc.fx.body.as_slice();
+    for i in 0..b.len() {
+        if (b[i] & tc_facts.B_ERROR) != 0 { return true; }
+    }
+    return false;
+}
+
+// Whether declaration `d` has a hard type error in its checked body.
+pub fn decl_has_error(tc: &tc_rows.Typeck, d: u32) -> bool {
+    if d == NONE || (d as usize) >= tc.fx.body.len() { return false; }
+    return (tc.fx.body.as_slice()[d as usize] & tc_facts.B_ERROR) != 0;
+}
+
+pub struct Plan {
+    pub node: vec.Vec<u32>,
+    pub deny: vec.Vec<u8>,
+    pub why: vec.Vec<u8>,
+    pub site_f: vec.Vec<u32>,
+    pub site_s: vec.Vec<u32>,
+    pub site_z: vec.Vec<u32>,
+}
+
+impl Plan {
+    pub fn len(&self) -> usize {
+        return self.node.len();
+    }
+
+    pub fn needs_ir(&self) -> bool {
+        let d = self.deny.as_slice();
+        for i in 0..d.len() {
+            if (d[i] & 2u8) != 0 { return true; }
+        }
+        return false;
+    }
+
+    // Reachable non-table, non-glue call-graph nodes needed to decide `trap` checks (or all
+    // non-table, non-glue nodes when `all` is true), in ascending node-id order.
+    pub fn ir_nodes(&self, cg: &callgraph.Graph, all: bool) -> vec.Vec<u32> {
+        let n = cg.nodes();
+        let mut seen = col.filled(n, all);
+        if !all {
+            let mut stack = vec.Vec::<u32>.new();
+            for i in 0..self.node.len() {
+                if (self.deny.as_slice()[i] & 2u8) == 0 { continue; }
+                let u = self.node.as_slice()[i];
+                if (u as usize) < n && !seen.as_slice()[u as usize] {
+                    seen.as_mut_slice()[u as usize] = true;
+                    stack.push(u);
+                }
+            }
+            while stack.len() > 0 {
+                let m = stack.as_slice()[stack.len() - 1];
+                stack.truncate(stack.len() - 1);
+                let lo = cg.lo.as_slice()[m as usize] as usize;
+                let hi = cg.lo.as_slice()[m as usize + 1] as usize;
+                for ei in lo..hi {
+                    let v = cg.to.as_slice()[ei];
+                    if (v as usize) < n && !seen.as_slice()[v as usize] {
+                        seen.as_mut_slice()[v as usize] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+        let mut out = vec.Vec::<u32>.new();
+        for i in 0..n {
+            if !seen.as_slice()[i] { continue; }
+            let k = cg.kind.as_slice()[i];
+            if k != callgraph.NK_TABLE && k != callgraph.NK_GLUE {
+                out.push(i as% u32);
+            }
+        }
+        return out;
+    }
+}
+
+pub fn tok_span_range(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, lo: u32, hi_excl: u32) -> (u32, u32, u32) {
+    if lo == NONE || lo == callgraph.SITE_UNKNOWN || (lo as usize) >= t.start.len() { return (0, 0, 0); }
+    let hi = if hi_excl > lo && (hi_excl as usize - 1) < t.start.len() then hi_excl - 1 else lo;
+    let (f, s, _) = modules.tok_span(lx, set, t, lo);
+    let (f2, s2, z2) = modules.tok_span(lx, set, t, hi);
+    if f2 != f || s2 + z2 < s { return modules.tok_span(lx, set, t, lo); }
+    return (f, s, s2 + z2 - s);
+}
+
+// Plans all clause checks and fn-value coercion checks matching stage0 `effects.plan`.
+pub fn plan(cg: &callgraph.Graph, ce: &cg_ext.CgExt, sg: &sigs.Sigs, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> Plan {
+    let mut out = Plan.{
+        node: vec.Vec::<u32>.new(),
+        deny: vec.Vec::<u8>.new(),
+        why: vec.Vec::<u8>.new(),
+        site_f: vec.Vec::<u32>.new(),
+        site_s: vec.Vec::<u32>.new(),
+        site_z: vec.Vec::<u32>.new(),
+    };
+    let nn = cg.nodes();
+    for i in 0..nn {
+        if cg.kind.as_slice()[i] != callgraph.NK_FN { continue; }
+        let d = cg.decl.as_slice()[i];
+        if d == NONE || (d as usize) >= sg.deny.len() { continue; }
+        let deny = sg.deny.as_slice()[d as usize];
+        if deny == 0 { continue; }
+        out.node.push(i as% u32);
+        out.deny.push(deny);
+        out.why.push(WHY_CLAUSE);
+        out.site_f.push(0);
+        out.site_s.push(0);
+        out.site_z.push(0);
+    }
+    let mut tgts = vec.Vec::<u32>.new();
+    for i in 0..ce.co_owner.len() {
+        let tgt = ce.co_target.as_slice()[i];
+        let deny = ce.co_deny.as_slice()[i];
+        if tgt == NONE || deny == 0 { continue; }
+        let (f, s, z) = tok_span_range(lx, set, t, ce.co_tok.as_slice()[i], ce.co_tok_end.as_slice()[i]);
+        let why_v = if ce.co_valued.as_slice()[i] then WHY_VALUE else WHY_MADE;
+        if (tgt as usize) < nn && cg.kind.as_slice()[tgt as usize] == callgraph.NK_FN {
+            let td = cg.decl.as_slice()[tgt as usize];
+            let targs = cg.args(tgt);
+            cg.keys.find_all(cg.decl.as_slice(), td, targs, &mut tgts);
+            if targs.len() == 0 && (td as usize) < cg.of_decl.len() {
+                let plain = cg.of_decl.as_slice()[td as usize];
+                if plain != NONE {
+                    let mut has = false;
+                    for ti in 0..tgts.len() {
+                        if tgts.as_slice()[ti] == plain {
+                            has = true;
+                            break;
+                        }
+                    }
+                    if !has { tgts.push(plain); }
+                }
+            }
+        } else {
+            tgts.clear();
+            tgts.push(tgt);
+        }
+        for ti in 0..tgts.len() {
+            out.node.push(tgts.as_slice()[ti]);
+            out.deny.push(deny);
+            out.why.push(why_v);
+            out.site_f.push(f);
+            out.site_s.push(s);
+            out.site_z.push(z);
+        }
+    }
+    return out;
+}
+
+fn may_call(k: u8) -> bool {
+    return k == cg_ext.EK_CALL || k == cg_ext.EK_DISPATCH || k == cg_ext.EK_INDIRECT;
+}
+
+// Contract clause flags `(has_checked_requires, has_ensures)` for declaration `d`.
+pub fn decl_contracts(ds: &decls.Decls, st: &stmts.Stmts, tree: &ast.Ast, tc: &tc_rows.Typeck, d: u32) -> (bool, bool) {
+    if d == NONE || (d as usize) >= ds.decls() || decl_has_error(tc, d) { return (false, false); }
+    let it = ds.item.as_slice()[d as usize];
+    let nd = ds.node.as_slice()[d as usize];
+    if it == NONE || nd == NONE || !tree.ok(it as usize) { return (false, false); }
+    let g = tree.item_node.as_slice()[it as usize] + nd;
+    let c = st.contract(g);
+    if c == NONE { return (false, false); }
+    let mut has_req = st.req.row_len(c as usize) > 0;
+    if has_req && (ds.flags.as_slice()[d as usize] & decls.F_TEST) != 0 {
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let ps = consteval_params_count(tree, base, g as usize);
+        if ps > 0 { has_req = false; }
+    }
+    let has_ens = st.ens.row_len(c as usize) > 0;
+    return (has_req, has_ens);
+}
+
+fn consteval_params_count(tree: &ast.Ast, base: usize, g: usize) -> usize {
+    let ks = tree.kids.row(g);
+    for j in 0..ks.len() {
+        let ch = base + ks[j] as usize;
+        if tree.kind.as_slice()[ch] == node_kinds.KIND_PARAMS {
+            return tree.kids.row(ch).len();
+        }
+    }
+    return 0;
+}
+
+// Call-graph nodes whose checked IR decides contract diagnostics or caller `requires` proofs.
+pub fn contract_nodes(cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, st: &stmts.Stmts, tree: &ast.Ast, tc: &tc_rows.Typeck) -> vec.Vec<u32> {
+    let nn = cg.nodes();
+    let mut has_req = col.filled(nn, false);
+    let mut has_ens = col.filled(nn, false);
+    for i in 0..nn {
+        if cg.kind.as_slice()[i] != callgraph.NK_FN { continue; }
+        let d = cg.decl.as_slice()[i];
+        if d == NONE || (d as usize) >= ds.decls() { continue; }
+        let it = ds.item.as_slice()[d as usize];
+        let nd = ds.node.as_slice()[d as usize];
+        if it == NONE || nd == NONE || !tree.ok(it as usize) { continue; }
+        let dk = ds.kind.as_slice()[d as usize];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD { continue; }
+        if (ds.flags.as_slice()[d as usize] & decls.F_DISPATCH) != 0 { continue; }
+        let (r, e) = decl_contracts(ds, st, tree, tc, d);
+        has_req.as_mut_slice()[i] = r;
+        has_ens.as_mut_slice()[i] = e;
+    }
+    let mut out = vec.Vec::<u32>.new();
+    for i in 0..nn {
+        let mut keep = has_req.as_slice()[i] || has_ens.as_slice()[i];
+        if !keep {
+            let k = cg.kind.as_slice()[i];
+            if k != callgraph.NK_TABLE && k != callgraph.NK_GLUE {
+                let lo = cg.lo.as_slice()[i] as usize;
+                let hi = cg.lo.as_slice()[i + 1] as usize;
+                for ei in lo..hi {
+                    let ek = ce.e_kind.as_slice()[ei];
+                    let to = cg.to.as_slice()[ei] as usize;
+                    if may_call(ek) && to < nn && has_req.as_slice()[to] {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if keep { out.push(i as% u32); }
+    }
+    return out;
+}
+
+pub struct NodeIr {
+    pub trap_ok: vec.Vec<bool>,
+    pub trap_f: vec.Vec<u32>,
+    pub trap_s: vec.Vec<u32>,
+    pub trap_z: vec.Vec<u32>,
+    pub oom_ok: vec.Vec<bool>,
+    pub oom_f: vec.Vec<u32>,
+    pub oom_s: vec.Vec<u32>,
+    pub oom_z: vec.Vec<u32>,
+    pub entry_ok: vec.Vec<bool>,
+    pub entry_f: vec.Vec<u32>,
+    pub entry_s: vec.Vec<u32>,
+    pub entry_z: vec.Vec<u32>,
+}
+
+pub fn empty_node_ir(nn: usize) -> NodeIr {
+    return NodeIr.{
+        trap_ok: col.filled(nn, false),
+        trap_f: col.filled(nn, 0u32),
+        trap_s: col.filled(nn, 0u32),
+        trap_z: col.filled(nn, 0u32),
+        oom_ok: col.filled(nn, false),
+        oom_f: col.filled(nn, 0u32),
+        oom_s: col.filled(nn, 0u32),
+        oom_z: col.filled(nn, 0u32),
+        entry_ok: col.filled(nn, false),
+        entry_f: col.filled(nn, 0u32),
+        entry_s: col.filled(nn, 0u32),
+        entry_z: col.filled(nn, 0u32),
+    };
+}
+
+pub struct ContractDiags {
+    pub code: vec.Vec<u16>,
+    pub node: vec.Vec<u32>,
+    pub fallback_path: ragged.Ragged<u8>,
+    pub pf: vec.Vec<u32>,
+    pub ps: vec.Vec<u32>,
+    pub pz: vec.Vec<u32>,
+    pub has_clause: vec.Vec<bool>,
+    pub cf: vec.Vec<u32>,
+    pub cs: vec.Vec<u32>,
+    pub cz: vec.Vec<u32>,
+    pub fact_f: ragged.Ragged<u32>,
+    pub fact_s: ragged.Ragged<u32>,
+    pub fact_z: ragged.Ragged<u32>,
+}
+
+pub fn empty_cdiags() -> ContractDiags {
+    return ContractDiags.{
+        code: vec.Vec::<u16>.new(),
+        node: vec.Vec::<u32>.new(),
+        fallback_path: ragged.Ragged::<u8>.new(),
+        pf: vec.Vec::<u32>.new(),
+        ps: vec.Vec::<u32>.new(),
+        pz: vec.Vec::<u32>.new(),
+        has_clause: vec.Vec::<bool>.new(),
+        cf: vec.Vec::<u32>.new(),
+        cs: vec.Vec::<u32>.new(),
+        cz: vec.Vec::<u32>.new(),
+        fact_f: ragged.Ragged::<u32>.new(),
+        fact_s: ragged.Ragged::<u32>.new(),
+        fact_z: ragged.Ragged::<u32>.new(),
+    };
+}
+
+pub struct RunOut {
+    pub status: u8,
+    pub err_msg: vec.Vec<u8>,
+    pub has_ir: bool,
+    pub ir: NodeIr,
+    pub proved: vec.Vec<u64>,
+    pub cdiags: ContractDiags,
+}
+
+pub fn empty_run(nn: usize) -> RunOut {
+    return RunOut.{
+        status: ST_OK,
+        err_msg: vec.Vec::<u8>.new(),
+        has_ir: false,
+        ir: empty_node_ir(nn),
+        proved: vec.Vec::<u64>.new(),
+        cdiags: empty_cdiags(),
+    };
+}
+
+struct NodeIrRes {
+    status: u8,
+    err_msg: vec.Vec<u8>,
+    ir: NodeIr,
+    proved: vec.Vec<u64>,
+    cdiags: ContractDiags,
+}
+
+fn fail_nir(status: u8, msg: &[u8], nn: usize) -> NodeIrRes {
+    let mut m = vec.Vec::<u8>.new();
+    m.extend_from_slice(msg);
+    return NodeIrRes.{
+        status: status,
+        err_msg: m,
+        ir: empty_node_ir(nn),
+        proved: vec.Vec::<u64>.new(),
+        cdiags: empty_cdiags(),
+    };
+}
+
+fn span_of_site(sub: &lw_sub.SubLower, s: u32, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, ff: u32, fs: u32, fz: u32) -> (u32, u32, u32) {
+    if s == NONE || (s as usize) >= sub.site_fid.len() { return (ff, fs, fz); }
+    let fid = sub.site_fid.as_slice()[s as usize];
+    if fid == NONE || (fid as usize) >= set.files() { return (ff, fs, fz); }
+    let off = sub.site_off.as_slice()[s as usize];
+    let lo = t.file_tok.as_slice()[fid as usize] as usize;
+    let hi = t.file_tok.as_slice()[fid as usize + 1] as usize;
+    let starts = &t.start.as_slice()[lo..hi];
+    let idx = search.lower_bound(starts, off);
+    if idx >= starts.len() { return (fid, off, 0); }
+    let end = lx.token_end(set.file(fid as usize), &t.kind.as_slice()[lo..hi], starts, idx) as% u32;
+    let len = if end > off then end - off else 0;
+    return (fid, off, len);
+}
+
+// Extracts post-removal IR trap/OOM/entry summaries, proved edges, and `E0215`..`E0218` findings
+// from selective lowering of `nodes`.
+fn node_ir(
+    lo: &mut lw.Lower,
+    cg: &callgraph.Graph,
+    nodes: &[u32],
+    sg: &mut sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    set: &source.SourceSet,
+    lx: &lex.Lexer,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    tc: &mut tc_rows.Typeck,
+    st: &stmts.Stmts,
+    cp: &captures.Captures,
+    mr: &mir.Mir,
+    kn: &lw_known.Known,
+    x86: bool,
+    target_row: u32,
+    baseline: u64,
+) -> NodeIrRes {
+    let nn = cg.nodes();
+    let mut m = model.Module.new();
+    lo.adopt(&mut sg.cx.tab);
+    mem.swap(&mut tc.tq, &mut lo.tq);
+    let sub = lw_sub.lower_nodes(lo, &mut m, cg, nodes, sg, ds, fl, md, nm, set, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
+    lo.adopt(&mut sg.cx.tab);
+    mem.swap(&mut tc.tq, &mut lo.tq);
+    if sub.status != lw_sub.SUB_OK {
+        let st_code = if sub.status == lw_sub.SUB_UNSUPPORTED then ST_UNSUPPORTED else ST_INTERNAL;
+        return fail_nir(st_code, sub.err_msg.as_slice(), nn);
+    }
+
+    let txt = print.print(&m);
+    let re = load.load_no_audit(txt.as_slice());
+    if !re.ok() {
+        let mut msg = vec.Vec::<u8>.new();
+        msg.extend_from_slice(mem.str_bytes("IR verifier: "));
+        if re.errs.msg.rows() > 0 { msg.extend_from_slice(re.errs.msg.row(0)); }
+        return fail_nir(ST_INTERNAL, msg.as_slice(), nn);
+    }
+
+    let remap = canon.canon_remap(&mut m);
+    // Keep fn_nodes outside `m.fn_nodes` so whole=false `@g.u` clones never overwrite original node facts.
+    let fn_nodes = lw_sub.permute_fn_nodes(&sub.fn_nodes, remap.as_slice(), m.fns());
+    let orig_fns = m.fns();
+
+    let mut rem = bfindings.CheckRemoval.{
+        proved: vec.Vec::<bprove.Proved>.new(),
+        found: bfindings.findings_new(),
+        calls: bfindings.call_findings_new(),
+        removal: witness.Removal.{
+            refused: NONE,
+            unchecked_from: vec.Vec::<u32>.new(),
+            unchecked_to: vec.Vec::<u32>.new(),
+            proved_caller: vec.Vec::<u32>.new(),
+            proved_callee: vec.Vec::<u32>.new(),
+            entry_fn: vec.Vec::<u32>.new(),
+            entry_quiet: ragged.Ragged::<u32>.new(),
+            edited: vec.Vec::<bool>.new(),
+        },
+        remap: vec.Vec::<u32>.new(),
+    };
+    match bfindings.remove_proven_checks(&mut m, false) {
+        Result.Ok(r) => { rem = r; }
+        Result.Err(msg) => { return fail_nir(ST_INTERNAL, msg.as_slice(), nn); }
+    }
+
+    let (kr, ke) = traps.contract_known();
+    let mut entry_map = col.filled(orig_fns, NONE);
+    for ei in 0..rem.removal.entry_fn.len() {
+        let ef = rem.removal.entry_fn.as_slice()[ei] as usize;
+        if ef < orig_fns { entry_map.as_mut_slice()[ef] = ei as% u32; }
+    }
+
+    let mut ir = empty_node_ir(nn);
+    let mut covered = col.filled(nn, false);
+    let mut quiet = vec.Vec::<u32>.new();
+    for f in 0..orig_fns {
+        if f >= fn_nodes.rows() { continue; }
+        let ns = fn_nodes.row(f);
+        if ns.len() == 0 { continue; }
+        let reqs = traps.requires_checks(&m, f, kr);
+        quiet.clear();
+        quiet.extend_from_slice(reqs.as_slice());
+        let eq = entry_map.as_slice()[f];
+        if eq != NONE { quiet.extend_from_slice(rem.removal.entry_quiet.row(eq as usize)); }
+        sort_dedup_u32(&mut quiet);
+        let tr = traps.scan_without(&m, f, quiet.as_slice(), kr, ke);
+        let (has_ent, ent_site) = traps.first_trap(&m, f, quiet.as_slice(), kr, ke);
+        for k in 0..ns.len() {
+            let node = ns[k] as usize;
+            if node >= nn { continue; }
+            covered.as_mut_slice()[node] = true;
+            let (at_f, at_s, at_z) = node_span(cg, ds, md, lx, set, t, ns[k]);
+            if tr.has_trap {
+                ir.trap_ok.as_mut_slice()[node] = true;
+                let (tf, ts, tz) = span_of_site(&sub, tr.trap_site, lx, set, t, at_f, at_s, at_z);
+                ir.trap_f.as_mut_slice()[node] = tf;
+                ir.trap_s.as_mut_slice()[node] = ts;
+                ir.trap_z.as_mut_slice()[node] = tz;
+            }
+            if tr.has_oom {
+                ir.oom_ok.as_mut_slice()[node] = true;
+                let (of, os, oz) = span_of_site(&sub, tr.oom_site, lx, set, t, at_f, at_s, at_z);
+                ir.oom_f.as_mut_slice()[node] = of;
+                ir.oom_s.as_mut_slice()[node] = os;
+                ir.oom_z.as_mut_slice()[node] = oz;
+            }
+            if has_ent {
+                ir.entry_ok.as_mut_slice()[node] = true;
+                let (ef, es, ez) = span_of_site(&sub, ent_site, lx, set, t, at_f, at_s, at_z);
+                ir.entry_f.as_mut_slice()[node] = ef;
+                ir.entry_s.as_mut_slice()[node] = es;
+                ir.entry_z.as_mut_slice()[node] = ez;
+            }
+        }
+    }
+
+    let mut proved = vec.Vec::<u64>.new();
+    for pi in 0..rem.removal.proved_caller.len() {
+        let cf = rem.removal.proved_caller.as_slice()[pi] as usize;
+        let tf = rem.removal.proved_callee.as_slice()[pi] as usize;
+        if cf >= fn_nodes.rows() || tf >= fn_nodes.rows() { continue; }
+        let xs = fn_nodes.row(cf);
+        let ys = fn_nodes.row(tf);
+        for xi in 0..xs.len() {
+            for yi in 0..ys.len() {
+                proved.push(search.pair(xs[xi], ys[yi]));
+            }
+        }
+    }
+    sort_dedup_u64(&mut proved);
+
+    // Every lowered non-`u` closure body maps to a closure node of its enclosing instance, and
+    // every requested non-glue/non-table/non-bodyless node maps unless it is an unreached closure.
+    let mut inst_map = umap.Map.new();
+    for f in 0..orig_fns {
+        let inst = m.fn_inst.row(f);
+        if inst.len() == 1 && f < fn_nodes.rows() && fn_nodes.row_len(f) > 0 {
+            let _ = inst_map.insert(inst[0] as u64, fn_nodes.row(f)[0]);
+        }
+    }
+    for f in 0..orig_fns {
+        let inst = m.fn_inst.row(f);
+        if inst.len() == 2 && inst[1] != model.UNCHECKED_ENTRY {
+            let enc = inst_map.get(inst[0] as u64);
+            if enc != NONE && (f >= fn_nodes.rows() || fn_nodes.row_len(f) == 0) {
+                let mut msg = vec.Vec::<u8>.new();
+                msg.extend_from_slice(mem.str_bytes("a lowered closure body maps to no closure node of `"));
+                append_diag_name(&mut msg, cg, &m, &fn_nodes, f, sg, ds, md, nm);
+                msg.push(96);
+                return fail_nir(ST_INTERNAL, msg.as_slice(), nn);
+            }
+        }
+    }
+    for i in 0..nodes.len() {
+        let u = nodes[i] as usize;
+        if u >= nn || covered.as_slice()[u] { continue; }
+        let uk = cg.kind.as_slice()[u];
+        if uk == callgraph.NK_GLUE || uk == callgraph.NK_TABLE { continue; }
+        if uk == callgraph.NK_FN && !lw_sub.node_has_body(cg, sg, ds, tree, tc, u as% u32, x86) { continue; }
+        if uk == callgraph.NK_CLOSURE {
+            let p = cg.up.as_slice()[u] as usize;
+            if p < nn && covered.as_slice()[p] { continue; }
+            let mut msg = vec.Vec::<u8>.new();
+            msg.extend_from_slice(mem.str_bytes("no lowered function for closure"));
+            return fail_nir(ST_INTERNAL, msg.as_slice(), nn);
+        }
+        let mut msg = vec.Vec::<u8>.new();
+        msg.extend_from_slice(mem.str_bytes("no lowered function for fn"));
+        return fail_nir(ST_INTERNAL, msg.as_slice(), nn);
+    }
+
+    let cdiags = collect_contract_diags(&m, &rem.found, &rem.calls, &fn_nodes, &sub, cg, ds, md, lx, set, t);
+    return NodeIrRes.{
+        status: ST_OK,
+        err_msg: vec.Vec::<u8>.new(),
+        ir: ir,
+        proved: proved,
+        cdiags: cdiags,
+    };
+}
+
+fn append_diag_name(out: &mut vec.Vec<u8>, cg: &callgraph.Graph, m: &model.Module, fn_nodes: &ragged.Ragged<u32>, f: usize, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned) {
+    if f < fn_nodes.rows() && fn_nodes.row_len(f) > 0 {
+        let u = fn_nodes.row(f)[0];
+        if (u as usize) < cg.nodes() && cg.kind.as_slice()[u as usize] == callgraph.NK_FN {
+            let _ = recursion.fn_path(out, sg, ds, md, nm, cg.decl.as_slice()[u as usize]);
+            return;
+        }
+    }
+    if f < m.fn_path.rows() {
+        out.extend_from_slice(m.fn_path.row(f));
+    }
+}
+
+fn collect_contract_diags(
+    m: &model.Module,
+    found: &bfindings.Findings,
+    calls: &bfindings.CallFindings,
+    fn_nodes: &ragged.Ragged<u32>,
+    sub: &lw_sub.SubLower,
+    cg: &callgraph.Graph,
+    ds: &decls.Decls,
+    md: &modules.Modules,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    t: &lex.Tokens,
+) -> ContractDiags {
+    let mut out = empty_cdiags();
+    let orig_fns = m.fns();
+    let mut seen_code = vec.Vec::<u16>.new();
+    let mut seen_pf = vec.Vec::<u32>.new();
+    let mut seen_ps = vec.Vec::<u32>.new();
+    let mut seen_co = vec.Vec::<u32>.new();
+    let mut ff_tmp = vec.Vec::<u32>.new();
+    let mut fs_tmp = vec.Vec::<u32>.new();
+    let mut fz_tmp = vec.Vec::<u32>.new();
+
+    for i in 0..found.func.len() {
+        let f = found.func.as_slice()[i] as usize;
+        if f >= orig_fns || m.fn_targ.row_len(f) > 0 { continue; }
+        let cl = found.clause.as_slice()[i];
+        let refuted = found.refuted.as_slice()[i];
+        let mut code: u16 = 0;
+        let mut site_p = found.site.as_slice()[i];
+        let mut site_c = NONE;
+        if cl == bprove.CL_REQ && refuted {
+            code = 215;
+        } else if cl == bprove.CL_REQ && !refuted && !found.traps.as_slice()[i] {
+            code = 216;
+        } else if cl == bprove.CL_ENS && refuted {
+            code = 217;
+            let rs = found.ret_site.as_slice()[i];
+            site_p = if rs != NONE then rs else found.site.as_slice()[i];
+            site_c = found.site.as_slice()[i];
+        } else {
+            continue;
+        }
+        let node = if f < fn_nodes.rows() && fn_nodes.row_len(f) > 0 then fn_nodes.row(f)[0] else NONE;
+        let (fb_f, fb_s, fb_z) = if node != NONE then node_span(cg, ds, md, lx, set, t, node) else (0u32, 0u32, 0u32);
+        let (pf, ps, pz) = span_of_site(sub, site_p, lx, set, t, fb_f, fb_s, fb_z);
+        let mut has_cl = false;
+        let mut cf = 0u32;
+        let mut cs = 0u32;
+        let mut cz = 0u32;
+        let mut coff = NONE;
+        if site_c != NONE {
+            has_cl = true;
+            let sp = span_of_site(sub, site_c, lx, set, t, fb_f, fb_s, fb_z);
+            cf = sp.0;
+            cs = sp.1;
+            cz = sp.2;
+            coff = cs;
+        }
+        if !mark_seen(&mut seen_code, &mut seen_pf, &mut seen_ps, &mut seen_co, code, pf, ps, coff) { continue; }
+        ff_tmp.clear();
+        fs_tmp.clear();
+        fz_tmp.clear();
+        let frow = found.fact_sites.row(i);
+        for k in 0..frow.len() {
+            let (rf, rs, rz) = span_of_site(sub, frow[k], lx, set, t, fb_f, fb_s, fb_z);
+            ff_tmp.push(rf);
+            fs_tmp.push(rs);
+            fz_tmp.push(rz);
+        }
+        out.code.push(code);
+        out.node.push(node);
+        out.fallback_path.push_row(if f < m.fn_path.rows() then m.fn_path.row(f) else &m.fn_path.data()[0..0]);
+        out.pf.push(pf);
+        out.ps.push(ps);
+        out.pz.push(pz);
+        out.has_clause.push(has_cl);
+        out.cf.push(cf);
+        out.cs.push(cs);
+        out.cz.push(cz);
+        out.fact_f.push_row(ff_tmp.as_slice());
+        out.fact_s.push_row(fs_tmp.as_slice());
+        out.fact_z.push_row(fz_tmp.as_slice());
+    }
+
+    let mut uncallable = col.filled(orig_fns, false);
+    for i in 0..found.func.len() {
+        if !found.refuted.as_slice()[i] || found.clause.as_slice()[i] != bprove.CL_REQ { continue; }
+        let f = found.func.as_slice()[i] as usize;
+        if f < orig_fns && m.fn_targ.row_len(f) == 0 {
+            uncallable.as_mut_slice()[f] = true;
+        }
+    }
+    let mut generic_ranks = vec.Vec::<u32>.new();
+    for f in 0..orig_fns {
+        let inst = m.fn_inst.row(f);
+        if inst.len() == 1 && m.fn_targ.row_len(f) > 0 {
+            generic_ranks.push(inst[0]);
+        }
+    }
+    sort_dedup_u32(&mut generic_ranks);
+
+    for i in 0..calls.func.len() {
+        let caller = calls.func.as_slice()[i] as usize;
+        let callee = calls.callee.as_slice()[i] as usize;
+        if caller >= orig_fns || callee >= orig_fns { continue; }
+        if uncallable.as_slice()[callee] || m.fn_targ.row_len(caller) > 0 { continue; }
+        let inst = m.fn_inst.row(caller);
+        if inst.len() > 0 && search.contains(generic_ranks.as_slice(), inst[0]) { continue; }
+
+        let c_node = if caller < fn_nodes.rows() && fn_nodes.row_len(caller) > 0 then fn_nodes.row(caller)[0] else NONE;
+        let (fb_f, fb_s, fb_z) = if c_node != NONE then node_span(cg, ds, md, lx, set, t, c_node) else (0u32, 0u32, 0u32);
+        let (pf, ps, pz) = span_of_site(sub, calls.site.as_slice()[i], lx, set, t, fb_f, fb_s, fb_z);
+        let cs_site = calls.clause_site.as_slice()[i];
+        let mut has_cl = false;
+        let mut cf = 0u32;
+        let mut cs = 0u32;
+        let mut cz = 0u32;
+        let mut coff = NONE;
+        if cs_site != NONE {
+            has_cl = true;
+            let sp = span_of_site(sub, cs_site, lx, set, t, fb_f, fb_s, fb_z);
+            cf = sp.0;
+            cs = sp.1;
+            cz = sp.2;
+            coff = cs;
+        }
+        if !mark_seen(&mut seen_code, &mut seen_pf, &mut seen_ps, &mut seen_co, 218u16, pf, ps, coff) { continue; }
+        let t_node = if callee < fn_nodes.rows() && fn_nodes.row_len(callee) > 0 then fn_nodes.row(callee)[0] else NONE;
+        ff_tmp.clear();
+        fs_tmp.clear();
+        fz_tmp.clear();
+        let frow = calls.fact_sites.row(i);
+        for k in 0..frow.len() {
+            let (rf, rs, rz) = span_of_site(sub, frow[k], lx, set, t, fb_f, fb_s, fb_z);
+            ff_tmp.push(rf);
+            fs_tmp.push(rs);
+            fz_tmp.push(rz);
+        }
+        out.code.push(218u16);
+        out.node.push(t_node);
+        out.fallback_path.push_row(if callee < m.fn_path.rows() then m.fn_path.row(callee) else &m.fn_path.data()[0..0]);
+        out.pf.push(pf);
+        out.ps.push(ps);
+        out.pz.push(pz);
+        out.has_clause.push(has_cl);
+        out.cf.push(cf);
+        out.cs.push(cs);
+        out.cz.push(cz);
+        out.fact_f.push_row(ff_tmp.as_slice());
+        out.fact_s.push_row(fs_tmp.as_slice());
+        out.fact_z.push_row(fz_tmp.as_slice());
+    }
+    return out;
+}
+
+fn mark_seen(sc: &mut vec.Vec<u16>, sf: &mut vec.Vec<u32>, ss: &mut vec.Vec<u32>, so: &mut vec.Vec<u32>, code: u16, f: u32, s: u32, coff: u32) -> bool {
+    for i in 0..sc.len() {
+        if sc.as_slice()[i] == code && sf.as_slice()[i] == f && ss.as_slice()[i] == s && so.as_slice()[i] == coff {
+            return false;
+        }
+    }
+    sc.push(code);
+    sf.push(f);
+    ss.push(s);
+    so.push(coff);
+    return true;
+}
+
+fn append_cdiags(dst: &mut ContractDiags, src: &ContractDiags, sf: &mut vec.Vec<u16>, spf: &mut vec.Vec<u32>, sps: &mut vec.Vec<u32>, sco: &mut vec.Vec<u32>) {
+    for i in 0..src.code.len() {
+        let code = src.code.as_slice()[i];
+        let pf = src.pf.as_slice()[i];
+        let ps = src.ps.as_slice()[i];
+        let has_cl = src.has_clause.as_slice()[i];
+        let coff = if has_cl then src.cs.as_slice()[i] else NONE;
+        if !mark_seen(sf, spf, sps, sco, code, pf, ps, coff) { continue; }
+        dst.code.push(code);
+        dst.node.push(src.node.as_slice()[i]);
+        dst.fallback_path.push_row(src.fallback_path.row(i));
+        dst.pf.push(pf);
+        dst.ps.push(ps);
+        dst.pz.push(src.pz.as_slice()[i]);
+        dst.has_clause.push(has_cl);
+        dst.cf.push(src.cf.as_slice()[i]);
+        dst.cs.push(src.cs.as_slice()[i]);
+        dst.cz.push(src.cz.as_slice()[i]);
+        dst.fact_f.push_row(src.fact_f.row(i));
+        dst.fact_s.push_row(src.fact_s.row(i));
+        dst.fact_z.push_row(src.fact_z.row(i));
+    }
+}
+
+pub fn sort_dedup_u32(xs: &mut vec.Vec<u32>) {
+    if xs.len() < 2 { return; }
+    let perm = sort.sort_perm(xs.as_slice());
+    let mut out = vec.Vec::<u32>.with_capacity(xs.len());
+    for i in 0..perm.len() {
+        let v = xs.as_slice()[perm.as_slice()[i] as usize];
+        if out.len() == 0 || out.as_slice()[out.len() - 1] != v { out.push(v); }
+    }
+    *xs = out;
+}
+
+pub fn sort_dedup_u64(xs: &mut vec.Vec<u64>) {
+    if xs.len() < 2 { return; }
+    let perm = sort.sort_perm(xs.as_slice());
+    let mut out = vec.Vec::<u64>.with_capacity(xs.len());
+    for i in 0..perm.len() {
+        let v = xs.as_slice()[perm.as_slice()[i] as usize];
+        if out.len() == 0 || out.as_slice()[out.len() - 1] != v { out.push(v); }
+    }
+    *xs = out;
+}
+
+// Runs selective IR lowering for traps and contracts (with Stage0's per-contract `Unsupported`
+// fallback loop) and prepares inputs for `effects.solve_with`.
+pub fn run(
+    lo_opt: &mut Option<lw.Lower>,
+    bk_opt: &mut Option<bkinds.BKinds>,
+    pl: &Plan,
+    cg: &callgraph.Graph,
+    ce: &cg_ext.CgExt,
+    sg: &mut sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    set: &source.SourceSet,
+    lx: &lex.Lexer,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    tc: &mut tc_rows.Typeck,
+    st: &stmts.Stmts,
+    cp: &captures.Captures,
+    mr: &mir.Mir,
+    kn: &lw_known.Known,
+    x86: bool,
+    target_row: u32,
+    baseline: u64,
+    all: bool,
+) -> RunOut {
+    let nn = cg.nodes();
+    let traps_need = pl.needs_ir();
+    let contracts = contract_nodes(cg, ce, ds, st, tree, tc);
+    if !traps_need && contracts.len() == 0 {
+        return empty_run(nn);
+    }
+
+    match lo_opt {
+        Option.Some(_) => {}
+        Option.None => {
+            let mut bk = mem.replace(bk_opt, Option.None);
+            match bk {
+                Option.Some(b) => {
+                    let spare = tc_traits.new(sg, ds, fl, md, nm);
+                    let built = lw.new(spare, b, ds, sg.cx.tab.len());
+                    *lo_opt = Option.Some(built);
+                }
+                Option.None => {
+                    let mut msg = vec.Vec::<u8>.new();
+                    msg.extend_from_slice(mem.str_bytes("missing bkinds for effects IR"));
+                    let mut out = empty_run(nn);
+                    out.status = ST_INTERNAL;
+                    out.err_msg = msg;
+                    return out;
+                }
+            }
+        }
+    }
+
+    let mut lo = mem.replace(lo_opt, Option.None);
+    match &mut lo {
+        Option.None => { return empty_run(nn); }
+        Option.Some(lw_ref) => {
+            let planned = if traps_need then pl.ir_nodes(cg, all) else vec.Vec::<u32>.new();
+            let mut nodes = vec.Vec::<u32>.new();
+            nodes.extend_from_slice(planned.as_slice());
+            nodes.extend_from_slice(contracts.as_slice());
+            sort_dedup_u32(&mut nodes);
+
+            let r1 = node_ir(lw_ref, cg, nodes.as_slice(), sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
+            let NodeIrRes.{ status: r1_st, err_msg: r1_msg, ir: r1_ir, proved: r1_proved, cdiags: r1_cd } = r1;
+            if r1_st == ST_OK {
+                *lo_opt = lo;
+                return RunOut.{
+                    status: ST_OK,
+                    err_msg: vec.Vec::<u8>.new(),
+                    has_ir: true,
+                    ir: r1_ir,
+                    proved: r1_proved,
+                    cdiags: r1_cd,
+                };
+            }
+            if r1_st != ST_UNSUPPORTED || contracts.len() == 0 {
+                *lo_opt = lo;
+                return RunOut.{
+                    status: r1_st,
+                    err_msg: r1_msg,
+                    has_ir: false,
+                    ir: empty_node_ir(nn),
+                    proved: vec.Vec::<u64>.new(),
+                    cdiags: empty_cdiags(),
+                };
+            }
+
+            let mut cdiags = empty_cdiags();
+            let mut sf = vec.Vec::<u16>.new();
+            let mut spf = vec.Vec::<u32>.new();
+            let mut sps = vec.Vec::<u32>.new();
+            let mut sco = vec.Vec::<u32>.new();
+            for ci in 0..contracts.len() {
+                let single = [contracts.as_slice()[ci]];
+                let rc = node_ir(lw_ref, cg, &single, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
+                let NodeIrRes.{ status: rc_st, err_msg: rc_msg, ir: _, proved: _, cdiags: rc_cd } = rc;
+                if rc_st == ST_INTERNAL {
+                    *lo_opt = lo;
+                    return RunOut.{
+                        status: ST_INTERNAL,
+                        err_msg: rc_msg,
+                        has_ir: false,
+                        ir: empty_node_ir(nn),
+                        proved: vec.Vec::<u64>.new(),
+                        cdiags: empty_cdiags(),
+                    };
+                }
+                if rc_st == ST_UNSUPPORTED { continue; }
+                append_cdiags(&mut cdiags, &rc_cd, &mut sf, &mut spf, &mut sps, &mut sco);
+            }
+
+            if traps_need {
+                let rt = node_ir(lw_ref, cg, planned.as_slice(), sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
+                let NodeIrRes.{ status: rt_st, err_msg: rt_msg, ir: rt_ir, proved: rt_proved, cdiags: _ } = rt;
+                *lo_opt = lo;
+                if rt_st != ST_OK {
+                    return RunOut.{
+                        status: rt_st,
+                        err_msg: rt_msg,
+                        has_ir: false,
+                        ir: empty_node_ir(nn),
+                        proved: vec.Vec::<u64>.new(),
+                        cdiags: empty_cdiags(),
+                    };
+                }
+                return RunOut.{
+                    status: ST_OK,
+                    err_msg: vec.Vec::<u8>.new(),
+                    has_ir: true,
+                    ir: rt_ir,
+                    proved: rt_proved,
+                    cdiags: cdiags,
+                };
+            }
+            *lo_opt = lo;
+            return RunOut.{
+                status: ST_OK,
+                err_msg: vec.Vec::<u8>.new(),
+                has_ir: false,
+                ir: empty_node_ir(nn),
+                proved: vec.Vec::<u64>.new(),
+                cdiags: cdiags,
+            };
+        }
+    }
+}

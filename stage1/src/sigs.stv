@@ -155,12 +155,21 @@ pub fn push_effect(buf: &mut vec.Vec<u8>, e: usize) {
 }
 
 // The feature set a `needs` name stands for (closed), or none.
-fn feature_of(b: &[u8]) -> (bool, u64) {
+pub fn feature_of(b: &[u8]) -> (bool, u64) {
     let f = features.index(b);
     if f != NONE { return (true, feature_closure(1u64 << f as u64)); }
     if b.eq(mem.str_bytes("v3")) { return (true, feature_closure(V3 as u64)); }
     if b.eq(mem.str_bytes("v4")) { return (true, feature_closure((V3 | V4) as u64)); }
     return (false, 0);
+}
+
+// Target features owned by one architecture: x86-64 0..=16, AArch64 17..=22 (`cuda` 23 belongs to both).
+const X86_FEATS: u64 = 0x1ffff;
+const A64_FEATS: u64 = 0x7e_0000;
+
+// Whether a fn needing feature bits `feats` is owned by the build target architecture.
+pub fn built_on(feats: u64, x86: bool) -> bool {
+    return if x86 then feats & A64_FEATS == 0 else feats & X86_FEATS == 0;
 }
 
 // The features every program built for target `name` may assume (closed): `sse42` on x86-64 v2,

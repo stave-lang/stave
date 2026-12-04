@@ -486,13 +486,20 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         keys: inst.Keys.new(0),
         ord: vec.Vec::<bool>.new(),
         lib: vec.Vec::<bool>.new(),
+        plain: vec.Vec::<bool>.new(),
+        sure_fn: vec.Vec::<bool>.new(),
+        e_spawn: vec.Vec::<bool>.new(),
+        x86: true,
         whole: true,
         why: callgraph.W_NONE,
+        truncated: false,
     };
     for i in 0..n {
         g.keys.add_node();
         g.ord.push(true);
         g.lib.push(false);
+        g.plain.push(true);
+        g.sure_fn.push(true);
         g.decl.push(i as% u32);
         g.tok.push(NONE);
         g.kind.push(callgraph.NK_FN);
@@ -507,9 +514,11 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         if i + 1 < n {
             g.to.push((i + 1) as% u32);
             g.site.push(i as% u32);
+            g.e_spawn.push(false);
         } else if closed {
             g.to.push(0);
             g.site.push(i as% u32);
+            g.e_spawn.push(false);
         }
     }
     g.lo.push(g.to.len() as% u32);
