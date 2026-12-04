@@ -173,6 +173,15 @@ impl Run {
         }
         return false;
     }
+
+    fn primary_span(&self, code: u16, pat: &str, k: usize, len: u32) -> bool {
+        let off = self.o.at(0, pat, k);
+        for i in 0..self.rows.len() {
+            let r = self.rows.as_slice()[i] as usize;
+            if self.d.code.as_slice()[r] == code && self.d.start.as_slice()[r] == off && self.d.size.as_slice()[r] == len { return true; }
+        }
+        return false;
+    }
 }
 
 test fn inversions_relocks_mem_drop_and_lock_pair() {
@@ -430,4 +439,13 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
 
     let (c_ok, j_ok) = full_check_disk(prefix, "tests/conformance/borrow/rank_ok.stv", true);
     debug.assert(c_ok == 0 && j_ok.len() == 0, "clean rank_ok.stv exits 0 with zero diagnostics");
+
+    let exit_join_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nfn exit_break(flag: bool) {\n    let g = HI.lock();\n    loop {\n        scope {\n            spawn { let _a = LO.lock(); }\n            if flag { break; }\n        }\n        break;\n    }\n    let _v = *g.get();\n}\nfn exit_ret_val(flag: bool) -> u32 {\n    let g = HI.lock();\n    scope {\n        spawn { let _b = LO.lock(); }\n        if flag { return 1; }\n    }\n    return *g.get();\n}\nfn exit_ret_guard(m: &sync.Mutex<u32, 2>, flag: bool) -> Option<sync.MutexGuard<u32, 2>> from m {\n    scope {\n        spawn { let _c = LO.lock(); }\n        if flag { return Option.Some(m.lock()); }\n    }\n    return Option.None;\n}\nfn main() {\n    exit_break(true);\n    let _x = exit_ret_val(true);\n    let _y = exit_ret_guard(&HI, true);\n}\n";
+    let r_ex = compile_and_check(exit_join_src);
+    let (c_ex, j_ex) = full_check_kit(exit_join_src, "x86_64-linux", false);
+    debug.assert(r_ex.count(1406) == 5 && r_ex.total() == 5, "five E1406 across early break, early return 1, early return Some(guard), and two scope ends");
+    debug.assert(r_ex.primary_span(1406, "break;", 0, 5), "early break out of scope reports E1406 on break token (len 5)");
+    debug.assert(r_ex.primary_span(1406, "return 1;", 0, 8), "early return 1 out of scope reports E1406 on return 1 (len 8)");
+    debug.assert(r_ex.primary_span(1406, "return Option.Some(m.lock());", 0, 28), "early return guard out of scope reports E1406 on full return expr (len 28)");
+    debug.assert(c_ex == 1 && j_ex.as_slice().eq(r_ex.json.as_slice()), "full check pipeline matches early-exit E1406 spans byte-for-byte");
 }

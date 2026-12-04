@@ -390,6 +390,11 @@ pub fn join_span(se: &ScanEnv, base: usize, b: usize, blk: usize, si: usize, s: 
         if sb != NONE { return close_span_of_block(se, sb); }
         return node_span(se, nd);
     }
+    let sa = se.m.stm.sa.as_slice()[s];
+    if sa != NONE {
+        let sb = se.m.stm.sb.as_slice()[s];
+        return diag_tc.tok_range(se.lx, se.set, se.t, sa, if sb == NONE then sa else sb);
+    }
     let blk_row = se.m.lo(b, mir.P_BLOCK) + blk;
     let s0 = se.m.lo(b, mir.P_STMT) + se.m.b_stm.as_slice()[blk_row] as usize;
     let nstm = se.m.b_nstm.as_slice()[blk_row] as usize;
