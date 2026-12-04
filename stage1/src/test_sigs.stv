@@ -12,6 +12,8 @@ import files;
 import sigs;
 import test_kit;
 import text;
+import ir.bytes;
+import ir.features;
 import ir.types;
 import std.debug;
 import std.idx;
@@ -327,4 +329,18 @@ test fn slice_alignment_cases() {
     b.push(32);
     text.push_u128(&mut b, ones, ones);
     debug.assert(b.as_slice().eq(mem.str_bytes("0 18446744073709551615 18446744073709551616 340282366920938463463374607431768211455")), "128-bit decimal text");
+}
+
+test fn target_baselines_match_ir_table() {
+    let x86_v2 = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    debug.assert(x86_v2 == features.baseline(0) && x86_v2 == 0x1, "x86_64-linux alias");
+    let names = ["x86_64-linux-v2", "x86_64-linux-v3", "x86_64-linux-v4", "aarch64-linux", "aarch64-linux+sve", "aarch64-linux+sve2", "gpu-sm86"];
+    let want: [u64; 7] = [0x1, 0x3f, 0x7ff, 0x2_0000, 0x26_0000, 0x66_0000, 0x80_0000];
+    for t in 0..7usize {
+        let b = mem.str_bytes(names[t]);
+        debug.assert(bytes.target_row(b) == t as% u32, "target row matches bytes.TARGETS");
+        let got = sigs.baseline(b);
+        debug.assert(got == features.baseline(t as% u32) && got == want[t], "target baseline matches closed features");
+    }
+    debug.assert(sigs.baseline(mem.str_bytes("unknown-target")) == 0, "unknown target baseline is 0");
 }
