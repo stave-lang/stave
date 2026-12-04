@@ -1,0 +1,451 @@
+// Tests of the lock-rank scanner (`mir_locks`) and whole-program lock-rank checker
+// (`cg_meta`, `ranks`, `ranks_diag`) over programs with a stand-in `std` and `runtime`:
+// rank inversions and relocks, generic const ranks, `Once.get_or_init`, `with_lock` /
+// `lock_pair`, fn-value indirect edges, constant-condition dead arm filtering, `BodyDrops`
+// `EK_DROP` narrowing, drops at scope/statement/overwrite/pattern/`Vec` sites (`E1405`
+// `drop`), `own` field and `Drop` destructor ordering, `E1405` `opaque`, `E1406`
+// `scope`/`spawn`/`thread.join`/`par_for`/`par_for_mut` joins, `try_lock`, and returned
+// guards across exit drops and joins.
+import bkinds;
+import bkinds_ext;
+import captures;
+import decls;
+import diag;
+import diag_out;
+import diag_sigs;
+import diag_tc;
+import dump;
+import files;
+import intern;
+import items;
+import kinds;
+import lex;
+import main;
+import mb;
+import mir;
+import mir_ext;
+import modules;
+import parse;
+import paths;
+import resolve;
+import resdiag;
+import sigs;
+import source;
+import stmts;
+import ranks;
+import test_kit;
+import text;
+import typeck;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+const RT_CPU: &str = "static mut WORD: u64 = 0;\npub fn features() -> u64 { return 0; }\npub fn init() {}\npub fn trace(line: &str) {}\n";
+const RT_ERRTRACE: &str = "pub struct Trace { origin: u32, count: u32 }\npub fn push(site: u32) {}\npub fn restart(site: u32) {}\npub fn save() -> Trace { return Trace.{ origin: 0, count: 0 }; }\npub fn restore(t: &Trace) {}\n";
+const RT_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
+const RT_THREAD: &str = "pub unsafe(\"ok\") fn entry(t: usize) {}\npub unsafe(\"ok\") fn start(f: fn()) -> usize { return 0; }\npub unsafe(\"ok\") fn join(h: usize) {}\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\npub fn run_queued() {}\n";
+
+const STD_CELL: &str = "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n    pub fn get(&self) -> *mut T { return self as *const UnsafeCell<T> as *mut T; }\n}\n";
+const STD_CORE: &str = "pub trait Copy {}\npub trait Drop { fn drop(&mut self); }\npub trait Send {}\npub trait Sync {}\npub trait Flat {}\npub trait Frozen {}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\nimpl<T: view> Option<T> {\n    pub fn unwrap(self) -> T from self {\n        match self { Option.Some(v) => { return v; } Option.None => {} }\n        loop {}\n    }\n}\npub enum Result<T: view, E: view> { Ok(T), Err(E) }\nimpl<T: Copy + view, E: Copy + view> Copy for Result<T, E> {}\n";
+const STD_MEM: &str = "import std.core;\npub fn drop<T: view>(x: T) {}\npub fn forget<T>(x: T) {\n    let p = 0usize as *mut T;\n    unsafe(\"f\") { p.write(x); }\n}\npub fn swap<T: view>(a: &mut T from copy b, b: &mut T from copy a) {}\n";
+const STD_STRING: &str = "import std.core;\npub struct String { n: usize }\nimpl String {\n    pub fn new() -> String { return String.{ n: 0 }; }\n    pub fn as_str(&self) -> &str from self { return \"\"; }\n    pub fn push_str(&mut self, s: &str) {}\n}\n";
+const STD_SYNC: &str = "import std.cell;\nimport std.core;\npub struct Mutex<T, const R: u32> { v: cell.UnsafeCell<T> }\nunsafe(\"s\") impl<T: core.Send, const R: u32> core.Send for Mutex<T, R> {}\nunsafe(\"s\") impl<T: core.Send, const R: u32> core.Sync for Mutex<T, R> {}\nimpl<T, const R: u32> Mutex<T, R> {\n    pub fn new(v: T) -> Mutex<T, R> { return Mutex::<T, R>.{ v: cell.UnsafeCell::<T>.new(v) }; }\n    pub fn lock(&self) -> MutexGuard<T, R> from self { return MutexGuard::<T, R>.{ m: self, marker: 0usize as *const u8 }; }\n    pub fn try_lock(&self) -> Option<MutexGuard<T, R>> from self { return Option.Some(MutexGuard::<T, R>.{ m: self, marker: 0usize as *const u8 }); }\n    pub fn with_lock<U>(&self, f: fn(&mut T) -> U) -> U { let mut g = self.lock(); return f(g.get_mut()); }\n}\npub fn lock_pair<A, B, const R: u32>(a: &Mutex<A, R>, b: &Mutex<B, R>) -> (MutexGuard<A, R>, MutexGuard<B, R>) from a + b {\n    return (MutexGuard::<A, R>.{ m: a, marker: 0usize as *const u8 }, MutexGuard::<B, R>.{ m: b, marker: 0usize as *const u8 });\n}\npub view struct MutexGuard<T, const R: u32> { m: &Mutex<T, R>, marker: *const u8 }\nunsafe(\"s\") impl<T: core.Sync, const R: u32> core.Sync for MutexGuard<T, R> {}\nimpl<T, const R: u32> MutexGuard<T, R> {\n    pub fn get(&self) -> &T from self { return unsafe(\"g\") &*self.m.v.get(); }\n    pub fn get_mut(&mut self) -> &mut T from self { return unsafe(\"g\") &mut *self.m.v.get(); }\n}\nimpl<T, const R: u32> core.Drop for MutexGuard<T, R> { fn drop(&mut self) {} }\npub struct Once<T, const R: u32> { v: cell.UnsafeCell<Option<T>> }\nunsafe(\"s\") impl<T: core.Send + core.Sync, const R: u32> core.Sync for Once<T, R> {}\nimpl<T, const R: u32> Once<T, R> {\n    pub fn new() -> Once<T, R> { return Once::<T, R>.{ v: cell.UnsafeCell::<Option<T>>.new(Option.None) }; }\n    pub fn get_or_init(&self, f: fn() -> T) -> &T from self {\n        let val = f();\n        let p = self.v.get();\n        unsafe(\"o\") { *p = Option.Some(val); }\n        let slot: &Option<T> = unsafe(\"o\") &*p;\n        match slot { Option.Some(r) => { return r; } Option.None => {} }\n        loop {}\n    }\n}\n";
+const STD_THREAD: &str = "import runtime.thread;\nimport std.core;\npub fn join<A: core.Send, B: core.Send>(a: fn() -> A, b: fn() -> B) -> (A, B) { return (a(), b()); }\npub fn par_for(lo: usize, hi: usize, body: fn(usize)) { body(lo); }\npub fn par_for_mut<T: core.Send>(xs: &mut [T], body: fn(usize, &mut T)) { body(0, &mut xs[0]); }\n";
+const STD_VEC: &str = "import std.core;\npub struct Vec<T: view> { ptr: *mut T, len: usize, cap: usize }\nunsafe(\"v\") impl<T: core.Send + view> core.Send for Vec<T> {}\nunsafe(\"v\") impl<T: core.Sync + view> core.Sync for Vec<T> {}\nimpl<T: view> Vec<T> {\n    pub fn new() -> Vec<T> { return Vec::<T>.{ ptr: 0usize as *mut T, len: 0, cap: 0 }; }\n    pub fn push(&mut self from x, x: T) { unsafe(\"p\") { self.ptr.write(x); } self.len = self.len + 1; }\n    pub fn pop(&mut self) -> Option<T> from copy self {\n        if self.len == 0 { return Option.None; }\n        self.len = self.len - 1;\n        return Option.Some(unsafe(\"p\") self.ptr.read());\n    }\n    pub fn clear(&mut self) {\n        if needs_drop::<T>() {\n            while self.len > 0 { self.len = self.len - 1; let dead = unsafe(\"p\") self.ptr.read(); }\n        } else { self.len = 0; }\n    }\n}\nimpl<T: view> core.Drop for Vec<T> { fn drop(&mut self) { self.clear(); } }\n";
+
+struct Run {
+    o: test_kit.Out,
+    d: diag.Diags,
+    rows: vec.Vec<u32>,
+    human: vec.Vec<u8>,
+    json: vec.Vec<u8>,
+}
+
+fn make_rank_kit(src: &str) -> test_kit.Out {
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let rp = k.package("runtime", true, false, true);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "runtime", rp);
+    k.dep(mp, "std", sp);
+    k.dep(sp, "runtime", rp);
+    k.file(mp, "main", src);
+    k.file(rp, "cpu", RT_CPU);
+    k.file(rp, "errtrace", RT_ERRTRACE);
+    k.file(rp, "panic", RT_PANIC);
+    k.file(rp, "thread", RT_THREAD);
+    k.file(sp, "cell", STD_CELL);
+    k.file(sp, "core", STD_CORE);
+    k.file(sp, "mem", STD_MEM);
+    k.file(sp, "string", STD_STRING);
+    k.file(sp, "sync", STD_SYNC);
+    k.file(sp, "thread", STD_THREAD);
+    k.file(sp, "vec", STD_VEC);
+    return k.run();
+}
+
+fn compile_and_check_target(src: &str, x86: bool) -> Run {
+    let o = make_rank_kit(src);
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let base = sigs.baseline(mem.str_bytes(if x86 then "x86_64-linux" else "aarch64-linux"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let (m, dg) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, x86, &o.set);
+    let mut pre = diag.Diags.new();
+    diag_sigs.sigs_diags(&mut pre, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    diag_tc.typeck_diags(&mut pre, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
+    ranks.check(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, &ek, &m, &dg, x86);
+    let ft = diag_out.file_table(&o.fl, "");
+    if pre.len() > 0 {
+        let prows = pre.order(ft.rank.as_slice());
+        let ptxt = diag_out.render(&pre, prows.as_slice(), &ft, &o.set, false);
+        io.eprint("PRE-DIAGS:\n");
+        let _ = io.write_all(2, ptxt.as_slice());
+    }
+    let rows = d.order(ft.rank.as_slice());
+    let human = diag_out.render(&d, rows.as_slice(), &ft, &o.set, false);
+    let json = diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
+    debug.assert(pre.len() == 0, "no pre-rank frontend diagnostics in rank unit test");
+    debug.assert(!d.bad.get(), "diagnostics built validly against registry templates");
+    return Run.{ o: o, d: d, rows: rows, human: human, json: json };
+}
+
+fn compile_and_check(src: &str) -> Run {
+    return compile_and_check_target(src, true);
+}
+
+impl Run {
+    fn count(&self, code: u16) -> usize {
+        let mut c: usize = 0;
+        for i in 0..self.rows.len() {
+            let r = self.rows.as_slice()[i] as usize;
+            if self.d.code.as_slice()[r] == code { c = c + 1; }
+        }
+        return c;
+    }
+
+    fn total(&self) -> usize {
+        return self.rows.len();
+    }
+
+    fn eq_json(&self, want: &str) -> bool {
+        return self.json.as_slice().eq(mem.str_bytes(want));
+    }
+
+    fn has_json(&self, sub: &str) -> bool {
+        return test_kit.has(self.json.as_slice(), sub);
+    }
+
+    fn has_human(&self, sub: &str) -> bool {
+        return test_kit.has(self.human.as_slice(), sub);
+    }
+
+    fn has_role(&self, code: u16, role: &str, pat: &str, k: usize) -> bool {
+        let off = self.o.at(0, pat, k);
+        let rb = mem.str_bytes(role);
+        for i in 0..self.rows.len() {
+            let r = self.rows.as_slice()[i] as usize;
+            if self.d.code.as_slice()[r] != code { continue; }
+            let lo = self.d.rel_lo.as_slice()[r] as usize;
+            let hi = self.d.rel_hi.as_slice()[r] as usize;
+            for j in lo..hi {
+                if self.d.arg_value(self.d.rel_name.as_slice()[j] as usize).eq(rb) && self.d.rel_start.as_slice()[j] == off {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn primary_at(&self, code: u16, pat: &str, k: usize) -> bool {
+        let off = self.o.at(0, pat, k);
+        for i in 0..self.rows.len() {
+            let r = self.rows.as_slice()[i] as usize;
+            if self.d.code.as_slice()[r] == code && self.d.start.as_slice()[r] == off { return true; }
+        }
+        return false;
+    }
+
+    fn primary_span(&self, code: u16, pat: &str, k: usize, len: u32) -> bool {
+        let off = self.o.at(0, pat, k);
+        for i in 0..self.rows.len() {
+            let r = self.rows.as_slice()[i] as usize;
+            if self.d.code.as_slice()[r] == code && self.d.start.as_slice()[r] == off && self.d.size.as_slice()[r] == len { return true; }
+        }
+        return false;
+    }
+}
+
+test fn inversions_relocks_mem_drop_and_lock_pair() {
+    let src = "import std.mem;\nimport std.sync;\n\nconst DB: u32 = 10;\nconst CACHE: u32 = DB + 10;\n\nfn read_a(a: &sync.Mutex<u32, 1>) -> u32 {\n    let g = a.lock();\n    return *g.get();\n}\n\nfn through(a: &sync.Mutex<u32, 1>) -> u32 {\n    return read_a(a);\n}\n\nfn ordered(a: &sync.Mutex<u32, DB>, b: &sync.Mutex<u32, CACHE>) -> u32 {\n    let ga = a.lock();\n    let gb = b.lock();\n    return *ga.get() + *gb.get();\n}\n\nfn released(lo: &sync.Mutex<u32, 1>, hi: &sync.Mutex<u32, 2>) -> u32 {\n    let gh = hi.lock();\n    let x = *gh.get();\n    mem.drop(gh);\n    let gl = lo.lock();\n    return x + *gl.get();\n}\n\nfn try_under_guard(a: &sync.Mutex<u32, 1>, b: &sync.Mutex<u32, 2>) -> u32 {\n    let gb = b.lock();\n    match a.try_lock() {\n        Option.Some(ga) => { return *ga.get() + *gb.get(); }\n        Option.None => { return *gb.get(); }\n    }\n}\n\nfn inverted(a: &sync.Mutex<u32, 1>, b: &sync.Mutex<u32, 2>) -> u32 {\n    let gb = b.lock();\n    let ga = a.lock();\n    return *ga.get() + *gb.get();\n}\n\nfn relock(a: &sync.Mutex<u32, 1>) -> u32 {\n    let g = a.lock();\n    let again = a.lock();\n    return *g.get() + *again.get();\n}\n\nfn chain(a: &sync.Mutex<u32, 1>, b: &sync.Mutex<u32, 2>) -> u32 {\n    let gb = b.lock();\n    let x = through(a);\n    return x + *gb.get();\n}\n\nfn maybe_drop(lo: &sync.Mutex<u32, 1>, hi: &sync.Mutex<u32, 2>, c: bool) -> u32 {\n    let gh = hi.lock();\n    if c { mem.drop(gh); }\n    let gl = lo.lock();\n    return *gl.get();\n}\n\nfn pair_bad(a: &sync.Mutex<u32, 1>, b: &sync.Mutex<u32, 1>, hi: &sync.Mutex<u32, 2>) -> u32 {\n    let g = hi.lock();\n    let (x, y) = sync.lock_pair(a, b);\n    return *x.get() + *y.get() + *g.get();\n}\n\nfn try_hold_bad(a: &sync.Mutex<u32, 1>, b: &sync.Mutex<u32, 2>) {\n    match b.try_lock() {\n        Option.Some(_) => { let _ga = a.lock(); }\n        Option.None => {}\n    }\n}\n\nfn main() -> u32 {\n    let a = sync.Mutex::<u32, 1>.new(1);\n    let b = sync.Mutex::<u32, 2>.new(2);\n    let db = sync.Mutex::<u32, DB>.new(3);\n    let cc = sync.Mutex::<u32, CACHE>.new(4);\n    let _ok = ordered(&db, &cc) + released(&a, &b) + try_under_guard(&a, &b);\n    let _bad = inverted(&a, &b) + relock(&a) + chain(&a, &b) + maybe_drop(&a, &b, true) + pair_bad(&a, &a, &b);\n    try_hold_bad(&a, &b);\n    return 0;\n}\n";
+    let r = compile_and_check(src);
+    debug.assert(r.count(1405) == 6 && r.total() == 6, "six E1405 violations across direct, relock, chain, maybe_drop, lock_pair, try_lock held");
+    debug.assert(r.primary_at(1405, "a.lock();", 2), "direct inversion reported at lower lock");
+    debug.assert(r.primary_at(1405, "a.lock();", 4), "relock reported at second lock");
+    debug.assert(r.primary_at(1405, "through(a)", 0), "indirect chain reported at call in main.chain");
+    debug.assert(r.primary_at(1405, "lo.lock();", 1), "maybe_drop keeps guard rank across conditional drop");
+    debug.assert(r.primary_at(1405, "sync.lock_pair(a, b)", 0), "lock_pair under higher guard reported");
+    debug.assert(r.primary_at(1405, "a.lock();", 5), "unbound match Some(_) scrutinee keeps try_lock guard held");
+    debug.assert(r.has_role(1405, "held", "gb = b.lock();", 2), "held role points to lock holding site");
+    debug.assert(r.has_role(1405, "call", "read_a(a)", 0), "call role highlights intermediate edge in chain");
+    debug.assert(r.has_json("\"code\":\"E1405\""), "JSON output includes E1405 code");
+}
+
+test fn once_generics_and_fn_values() {
+    let src = "import std.sync;\n\nstatic LOW: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(7);\nstatic CFG: sync.Once<u32, 3> = sync.Once::<u32, 3>.new();\n\nfn read_low() -> u32 {\n    return LOW.with_lock(fn(v: &mut u32) -> u32 { return *v; });\n}\n\nfn under_low(low: &sync.Mutex<u32, 1>) -> u32 {\n    let g = low.lock();\n    return *CFG.get_or_init(fn() -> u32 { return 1u32; }) + *g.get();\n}\n\nfn init_takes_low() -> u32 {\n    return *CFG.get_or_init(read_low);\n}\n\nfn under_high(high: &sync.Mutex<u32, 5>) -> u32 {\n    let g = high.lock();\n    return *CFG.get_or_init(fn() -> u32 { return 2u32; }) + *g.get();\n}\n\nfn nested<const R: u32, const S: u32>(outer: &sync.Mutex<u32, R>, inner: &sync.Mutex<u32, S>) -> u32 {\n    let g = outer.lock();\n    let h = inner.lock();\n    return *g.get() + *h.get();\n}\n\nfn via_param(high: &sync.Mutex<u32, 5>, f: fn() -> u32) -> u32 {\n    let g = high.lock();\n    return f() + *g.get();\n}\n\nview struct Cb { pub f: fn() -> u32 }\n\nfn via_field(high: &sync.Mutex<u32, 5>, c: Cb) -> u32 {\n    let g = high.lock();\n    let p = c.f;\n    return p() + *g.get();\n}\n\nfn main() -> u32 {\n    let lo = sync.Mutex::<u32, 1>.new(0);\n    let hi = sync.Mutex::<u32, 5>.new(0);\n    let a = under_low(&lo);\n    let b = init_takes_low();\n    let c = under_high(&hi);\n    let d = nested::<1, 5>(&lo, &hi);\n    let e = nested::<5, 1>(&hi, &lo);\n    let f = via_param(&hi, read_low);\n    let h = via_field(&hi, Cb.{ f: read_low });\n    return a + b + c + d + e + f + h;\n}\n";
+    let r = compile_and_check(src);
+    debug.assert(r.count(1405) == 5 && r.total() == 5, "five E1405 across Once init, Once under high, generic <5, 1>, fn param, and struct field fn value");
+    debug.assert(r.primary_at(1405, "get_or_init(read_low)", 0), "Once.get_or_init implicitly holds rank 3 over init call");
+    debug.assert(r.primary_at(1405, "CFG.get_or_init(fn() -> u32 { return 2u32; })", 0), "Once.get_or_init acquires rank 3 under rank 5 guard");
+    debug.assert(r.primary_at(1405, "inner.lock();", 0), "generic instance <5, 1> flagged at inner.lock(), not <1, 5>");
+    debug.assert(r.primary_at(1405, "f() + *g.get()", 0), "fn value call through param");
+    debug.assert(r.primary_at(1405, "p() + *g.get()", 0), "fn value call loaded from struct field");
+}
+
+test fn const_cond_dead_and_unused_drops_narrowing() {
+    let src = "import std.sync;\n\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\n\nstruct Flush { pub k: u32 }\nimpl Drop for Flush {\n    fn drop(&mut self) { let _g = LO.lock(); }\n}\n\nfn take_lo() { let _g = LO.lock(); }\n\nfn drop_dead_arm(k: u32) -> u32 {\n    let g = HI.lock();\n    if false { let _f = Flush.{ k: k }; }\n    return *g.get();\n}\n\nfn drop_dead_generic<T>(k: u32) -> u32 {\n    let g = HI.lock();\n    if needs_drop::<T>() { let _f = Flush.{ k: k }; }\n    return *g.get();\n}\n\nfn call_and_join_dead() -> u32 {\n    let g = HI.lock();\n    if false {\n        take_lo();\n        scope { spawn { take_lo(); } }\n    }\n    scope {\n        if !true { spawn { take_lo(); } }\n    }\n    return *g.get();\n}\n\n// Only drops `u32` (Flush is in dead arm), while also dropping a benign type.\nstruct Benign { pub v: u32 }\nimpl Drop for Benign { fn drop(&mut self) {} }\n\nfn only_benign() -> u32 {\n    if false { let _f = Flush.{ k: 1 }; }\n    let _b = Benign.{ v: 1 };\n    return 0;\n}\n\nfn caller_under_hi() -> u32 {\n    let g = HI.lock();\n    return only_benign() + *g.get();\n}\n\nfn main() -> u32 {\n    return drop_dead_arm(1) + drop_dead_generic::<u32>(2) + call_and_join_dead() + caller_under_hi();\n}\n";
+    let r = compile_and_check(src);
+    debug.assert(r.total() == 0, "dead constant-if arms and BodyDrops EK_DROP narrowing suppress dead drops/calls/joins cleanly");
+
+    let live_src = "import std.sync;\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstruct Flush { pub k: u32 }\nimpl Drop for Flush { fn drop(&mut self) { let _g = LO.lock(); } }\nfn drop_live_generic<T>(k: u32) -> u32 {\n    let g = HI.lock();\n    if needs_drop::<T>() { let _f = Flush.{ k: k }; }\n    return *g.get();\n}\nfn main() -> u32 { return drop_live_generic::<Flush>(1); }\n";
+    let r2 = compile_and_check(live_src);
+    debug.assert(r2.count(1405) == 1 && r2.total() == 1, "needs_drop::<Flush>() arm is live and reports E1405 drop");
+}
+
+test fn drops_own_vec_pattern_and_joins() {
+    let src = "import std.sync;\nimport std.thread;\nimport std.vec;\n\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\n\nstruct Flush { pub n: u32 }\nimpl Drop for Flush {\n    fn drop(&mut self) { let _g = LO.lock(); }\n}\n\nview struct OwnBad { pub f: Flush, pub g: sync.MutexGuard<u32, 1> }\nview struct OwnGood { pub g: sync.MutexGuard<u32, 1>, pub f: Flush }\nview struct SelfDrop { pub g: sync.MutexGuard<u32, 1> }\nimpl Drop for SelfDrop { fn drop(&mut self) { let _g = LO.lock(); } }\nview struct ArrItem { pub f: Flush, pub g: Option<sync.MutexGuard<u32, 1>> }\n\nfn take_lo() -> u32 { let g = LO.lock(); return *g.get(); }\n\nfn drop_scope_end(hi: &sync.Mutex<u32, 2>) -> u32 {\n    let g = hi.lock();\n    let _x = Flush.{ n: 1 };\n    return *g.get();\n}\n\nfn drop_overwrite_ref(hi: &sync.Mutex<u32, 2>) -> u32 {\n    let mut x = Flush.{ n: 1 };\n    let g = hi.lock();\n    let r = &mut x;\n    *r = Flush.{ n: 2 };\n    return *g.get();\n}\n\nfn drop_vec(hi: &sync.Mutex<u32, 2>) -> u32 {\n    let mut v = vec.Vec::<Flush>.new();\n    v.push(Flush.{ n: 1 });\n    let g = hi.lock();\n    v.clear();\n    return *g.get();\n}\n\nfn vec_guard_order() {\n    let g = HI.lock();\n    let mut gs = vec.Vec::<sync.MutexGuard<u32, 2>>.new();\n    gs.push(g);\n    let _bad = LO.lock();\n}\n\nfn pattern_drop() {\n    let (g, _) = (LO.lock(), Flush.{ n: 1 });\n}\n\nfn own_tuple() {\n    let _a = (Flush.{ n: 1 }, LO.lock());\n}\n\nfn own_struct() {\n    let _b = OwnBad.{ f: Flush.{ n: 1 }, g: LO.lock() };\n}\n\nfn own_drop_impl() {\n    let _c = SelfDrop.{ g: LO.lock() };\n}\n\nfn own_good() {\n    let _ok = OwnGood.{ g: LO.lock(), f: Flush.{ n: 2 } };\n}\n\nfn joins(hi: &sync.Mutex<u32, 2>) -> u32 {\n    let g = hi.lock();\n    scope { spawn { let _x = take_lo(); } }\n    let (x, y) = thread.join(fn() -> u32 { return take_lo(); }, fn() -> u32 { return 1; });\n    thread.par_for(0, 2, fn(i: usize) { let _z = take_lo(); });\n    return x + y + *g.get();\n}\n\nfn for_arr_exit() -> u32 {\n    for x in [ArrItem.{ f: Flush.{ n: 1 }, g: Option.None }, ArrItem.{ f: Flush.{ n: 2 }, g: LO.try_lock() }] {\n        let _l = Flush.{ n: 3 };\n        return 1;\n    }\n    return 0;\n}\n\nfn main() -> u32 {\n    let _a = drop_scope_end(&HI) + drop_overwrite_ref(&HI) + drop_vec(&HI);\n    vec_guard_order();\n    pattern_drop();\n    own_tuple();\n    own_struct();\n    own_drop_impl();\n    own_good();\n    let _j = joins(&HI);\n    return for_arr_exit();\n}\n";
+    let r = compile_and_check(src);
+    debug.assert(r.count(1406) == 3, "three E1406: scope join, thread.join, and thread.par_for");
+    debug.assert(r.count(1405) == 10 && r.total() == 13, "expected ten E1405 across scope drop, *r overwrite, vec.clear drop, Vec<MutexGuard>, pattern destructure, three own cases, and for-array exit");
+    debug.assert(r.primary_at(1405, "*r = Flush.{ n: 2 };", 0), "deref overwrite emits E1405 at *r assignment");
+    debug.assert(r.primary_at(1405, "v.clear();", 0), "Vec<Flush>.clear() emits E1405 drop");
+    debug.assert(r.primary_at(1405, "LO.lock();", 3), "Vec<MutexGuard<u32, 2>> preserves held guard rank");
+    debug.assert(r.primary_at(1405, "(g, _) =", 0), "pattern destructure drop checked against bound guard");
+    debug.assert(r.has_json("while the value itself still holds") || r.has_human("while the value itself still holds"), "E1405 own case rendered");
+}
+
+test fn returned_locks_rejects_and_valids() {
+    let bad_src = "import std.mem;\nimport std.sync;\n\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic MID: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstruct FlushLo { n: u32 }\nimpl Drop for FlushLo { fn drop(&mut self) { let _g = LO.lock(); } }\nview struct Holder { g: sync.MutexGuard<u32, 2> }\n\nfn ret_local_drop(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m {\n    let _f = FlushLo.{ n: 1 };\n    let g = m.lock();\n    return g;\n}\nfn ret_try_drop(m: &sync.Mutex<u32, 1>) -> Result<u32, sync.MutexGuard<u32, 1>> from m {\n    let _f = FlushLo.{ n: 1 };\n    let _x = Result::<u32, sync.MutexGuard<u32, 1>>.Err(m.lock())?;\n    loop {}\n}\nfn ret_ensures_drop(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m ensures(true) {\n    let _f = FlushLo.{ n: 1 };\n    return m.lock();\n}\nfn ret_scope_join(m: &sync.Mutex<u32, 1>) -> sync.MutexGuard<u32, 1> from m {\n    scope { spawn { let _g = LO.lock(); } return m.lock(); }\n}\nfn generic_view_drop<T: view>(v: T) -> T from v {\n    let _f = FlushLo.{ n: 1 };\n    return v;\n}\nfn call_generic_drop(m: &sync.Mutex<u32, 2>) -> sync.MutexGuard<u32, 2> from m {\n    return generic_view_drop::<sync.MutexGuard<u32, 2>>(m.lock());\n}\nfn mut_opt_ref_drop(m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {\n    let mut opt: Option<sync.MutexGuard<u32, 2>> = Option.None;\n    let g = m.lock();\n    { let r = &mut opt; *r = Option.Some(g); }\n    let _f = FlushLo.{ n: 1 };\n    return opt;\n}\nfn holder_scope(m: &sync.Mutex<u32, 2>) -> Holder from m {\n    scope { spawn { let _g = LO.lock(); } return Holder.{ g: m.lock() }; }\n}\nfn main() {}\n";
+    let rb = compile_and_check(bad_src);
+    debug.assert(rb.count(1405) == 5 && rb.count(1406) == 2 && rb.total() == 7, "returned locks held across exit drops, try?, ensures, view generic LP_PARAM, *r = Some(g), and scope joins");
+
+    let ok_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic MID: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstatic HI: sync.Mutex<u32, 3> = sync.Mutex::<u32, 3>.new(0);\nstruct FlushLo { n: u32 }\nimpl Drop for FlushLo { fn drop(&mut self) { let _g = LO.lock(); } }\nstruct FlushHi { n: u32 }\nimpl Drop for FlushHi { fn drop(&mut self) { let _g = HI.lock(); } }\nview struct Bundle { g: sync.MutexGuard<u32, 2>, f: FlushHi }\n\nfn make_bundle(m: &sync.Mutex<u32, 2>) -> Bundle from m {\n    let b = Bundle.{ g: m.lock(), f: FlushHi.{ n: 1 } };\n    return b;\n}\nfn early_none(ready: bool, m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {\n    if !ready { let _f = FlushLo.{ n: 1 }; return Option.None; }\n    return Option.Some(m.lock());\n}\nfn early_ok_scope(ready: bool, m: &sync.Mutex<u32, 2>) -> Result<u32, sync.MutexGuard<u32, 2>> from m {\n    if !ready { scope { spawn { let _g = LO.lock(); } return Result.Ok(0); } }\n    return Result.Err(m.lock());\n}\nfn mut_opt_stays_none(ready: bool, m: &sync.Mutex<u32, 2>) -> Option<sync.MutexGuard<u32, 2>> from m {\n    let mut opt: Option<sync.MutexGuard<u32, 2>> = Option.None;\n    if !ready { let _f = FlushLo.{ n: 1 }; return opt; }\n    opt = Option.Some(m.lock());\n    return opt;\n}\nfn res_both_guards_ordered(res: Result<sync.MutexGuard<u32, 3>, sync.MutexGuard<u32, 1>>) -> Result<u32, sync.MutexGuard<u32, 1>> from res {\n    let _f = FlushMid.{ n: 1 };\n    let _g = res?;\n    return Result.Ok(1);\n}\nfn main() {}\n";
+    let ro = compile_and_check(ok_src);
+    debug.assert(ro.total() == 0, "valid returned guards and guard-free early exit paths report zero lock-rank errors");
+}
+
+test fn opaque_drop_beyond_depth() {
+    let src = "import std.sync;\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstatic FLAG: bool = false;\nview struct Trap<T> { x: T, g: sync.MutexGuard<u32, 2> }\nimpl<T> Drop for Trap<T> {\n    fn drop(&mut self) {\n        if FLAG {\n            let _n: Option<Trap<(T, u8)>> = Option.None;\n        }\n    }\n}\nfn main() {\n    let _t = Trap::<u32>.{ x: 1, g: HI.lock() };\n}\n";
+    let r = compile_and_check(src);
+    debug.assert(r.count(1405) == 1 && r.has_human("and whose drop the lock check cannot follow"), "unfollowable drop glue triggers E1405 opaque");
+}
+
+fn check_disk(prefix: &str, rel: &str) -> (usize, vec.Vec<u8>, vec.Vec<u8>) {
+    let std_p = f"{prefix}std";
+    let rt_p = f"{prefix}runtime";
+    let path = f"{prefix}{rel}";
+    let tgt = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64") };
+    let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let lx = lex.Lexer.new();
+    let mut toks = lex.Tokens.new();
+    for f in 0..set.files() { lx.lex_file(set.file(f), &mut toks); }
+    let cut = items.build(&lx, &set, &toks);
+    let tree = parse.build(&set, &toks, &cut);
+    let nm = intern.build(&set, &toks, &fl);
+    let mut rows = resdiag.Rows.new();
+    let md = modules.build(&fl, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
+    let ds = decls.build(&md, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
+    let res = resolve.build(&md, &ds, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
+    let mut sg = sigs.build(&fl, &md, &ds, &nm, &set, &toks, &cut, &tree, &res);
+    let (_, order) = dump.sigs_order(&sg, &ds);
+    let _ = kinds.build(&mut sg, &ds, &fl, &md, &nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&nm, &toks, &cut, &tree);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &ds, &md, &tree);
+    let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, &tc);
+    let (m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, &tc, &st, &cp, &bk, true, &set);
+    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &ds, &nm);
+    let mut d = diag.Diags.new();
+    ranks.check(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, &mut tc, &mut bk, &ek, &m, &dg, true);
+    debug.assert(!d.bad.get(), f"registry valid on {rel}");
+    let root = paths.parent(path.as_str());
+    let ft = diag_out.file_table(&fl, root.as_str());
+    let ord = d.order(ft.rank.as_slice());
+    let human = diag_out.render(&d, ord.as_slice(), &ft, &set, false);
+    let json = diag_out.render(&d, ord.as_slice(), &ft, &set, true);
+    return (ord.len(), human, json);
+}
+
+test fn conformance_rank_corpus() {
+    let prefix = if files.is_file("std/src/core.stv") then "" else "../";
+    let specs: [(&str, usize); 47] = [
+        ("tests/conformance/borrow/rank_ok.stv", 0),
+        ("tests/conformance/borrow/rank_named_type.stv", 0),
+        ("tests/conformance/borrow/rank_const_cond_dead.stv", 0),
+        ("tests/conformance/borrow/rank_const_cond_taken.stv", 3),
+        ("tests/conformance/borrow/rank_inversion.stv", 3),
+        ("tests/conformance/borrow/rank_named.stv", 2),
+        ("tests/conformance/borrow/rank_generic.stv", 1),
+        ("tests/conformance/borrow/rank_once.stv", 2),
+        ("tests/conformance/borrow/rank_fn_value.stv", 3),
+        ("tests/conformance/borrow/rank_turbofish.stv", 2),
+        ("tests/conformance/borrow/rank_join.stv", 3),
+        ("tests/conformance/borrow/rank_try_lock.stv", 13),
+        ("tests/conformance/borrow/rank_try_precision.stv", 1),
+        ("tests/conformance/borrow/rank_vec_guards.stv", 3),
+        ("tests/conformance/borrow/rank_return_guard.stv", 13),
+        ("tests/conformance/borrow/rank_drop.stv", 7),
+        ("tests/conformance/borrow/rank_drop_guard.stv", 2),
+        ("tests/conformance/borrow/rank_drop_std.stv", 7),
+        ("tests/conformance/borrow/rank_drop_closure_body.stv", 2),
+        ("tests/conformance/borrow/rank_drop_for_array_exit.stv", 4),
+        ("tests/conformance/borrow/rank_drop_match_scrutinee.stv", 2),
+        ("tests/conformance/borrow/rank_drop_own_guard.stv", 9),
+        ("tests/conformance/borrow/rank_drop_own_guard_temp.stv", 5),
+        ("tests/conformance/borrow/rank_drop_pattern_part.stv", 10),
+        ("tests/conformance/borrow/rank_drop_select.stv", 2),
+        ("tests/conformance/borrow/rank_drop_try_operand.stv", 4),
+        ("tests/conformance/effects/fn_value_writes/rank_ptr_store.stv", 1),
+        ("tests/conformance/effects/fn_value_writes/rank_ptr_store_join.stv", 1),
+        ("tests/conformance/effects/fn_value_writes/rank_ptr_store_relock.stv", 1),
+        ("tests/conformance/effects/fn_value_writes/rank_ptr_store_static.stv", 1),
+        ("tests/conformance/effects/fn_value_writes/scope_ptr_store_join.stv", 1),
+        ("tests/conformance/effects/fn_value_writes/callee_call_result_rank.stv", 1),
+        ("tests/conformance/effects/fn_value_writes/generic_trait_caller_rank.stv", 1),
+        ("tests/conformance/effects/fn_value_writes/op_assign_lock.stv", 1),
+        ("tests/conformance/effects/fn_value_writes/op_assign_closure_join.stv", 1),
+        ("tests/conformance/effects/fn_value_writes/op_param_rank.stv", 1),
+        ("tests/conformance/effects/lock_ok.stv", 0),
+        ("tests/conformance/borrow/threads_join_run.stv", 0),
+        ("tests/conformance/borrow/threads_mutex_join.stv", 0),
+        ("tests/conformance/borrow/threads_once_race.stv", 0),
+        ("tests/conformance/borrow/threads_panic_id.stv", 0),
+        ("tests/conformance/borrow/threads_par_for_capture_reads.stv", 0),
+        ("tests/conformance/borrow/threads_par_for_run.stv", 0),
+        ("tests/conformance/borrow/threads_scope_run.stv", 0),
+        ("tests/conformance/borrow/threads_std_send_sync.stv", 0),
+        ("tests/conformance/borrow/threads_strided_join.stv", 0),
+        ("tests/conformance/borrow/threads_user_site.stv", 0),
+    ];
+    let mut mismatches: usize = 0;
+    for i in 0..specs.len() {
+        let p = specs[i].0;
+        let exp = specs[i].1;
+        let (n, human, json) = check_disk(prefix, p);
+        if n != exp {
+            mismatches = mismatches + 1;
+            io.eprint(f"MISMATCH {p}: got={n} exp={exp}\n");
+            let _ = io.write_all(2, human.as_slice());
+        } else {
+            let _ = json.len();
+        }
+    }
+    debug.assert(mismatches == 0, "all 47 conformance rank tests match expected E1405/E1406 diagnostic counts");
+}
+
+test fn dispatch_arch_unused_drops_spec_limit_cover_and_own_order() {
+    let p14c = "import std.sync;\nstatic M4: sync.Mutex<u32, 4> = sync.Mutex::<u32, 4>.new(1);\nfn arm_plain_locks(x: u32) -> u32 { let g = M4.lock(); return x + *g.get(); }\nfn arm_base(x: u32) -> u32 { return x + 2; }\ndispatch fn half(x: u32) -> u32 { sve => arm_plain_locks, _ => arm_base, }\nfn main() -> u32 { let g = M4.lock(); return half(10) + *g.get(); }\n";
+    let r14c_x86 = compile_and_check_target(p14c, true);
+    debug.assert(r14c_x86.total() == 0 && r14c_x86.eq_json(""), "cross-arch plain dispatch arm emits 0 diagnostics on x86_64");
+    let r14c_a64 = compile_and_check_target(p14c, false);
+    debug.assert(r14c_a64.count(1405) == 1 && r14c_a64.total() == 1, "sve plain dispatch arm emits E1405 on aarch64");
+
+    let p14_avx2 = "import std.sync;\nstatic M4: sync.Mutex<u32, 4> = sync.Mutex::<u32, 4>.new(1);\nfn arm_plain_locks(x: u32) -> u32 needs(avx2) { let g = M4.lock(); return x + *g.get(); }\nfn arm_base(x: u32) -> u32 { return x + 2; }\ndispatch fn half(x: u32) -> u32 { avx2 => arm_plain_locks, _ => arm_base, }\nfn main() -> u32 { let g = M4.lock(); return half(10) + *g.get(); }\n";
+    let r14_avx2 = compile_and_check_target(p14_avx2, true);
+    let exp14 = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 4>` (rank 4) while it holds `MutexGuard<u32, 4>` (rank 4): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":6,\"col\":46,\"len\":8,\"offset\":334},\"related\":[{\"span\":{\"file\":\"main\",\"line\":6,\"col\":46,\"len\":8,\"offset\":334},\"label\":\"acquires rank 4 here\"},{\"span\":{\"file\":\"main\",\"line\":6,\"col\":24,\"len\":1,\"offset\":312},\"label\":\"`MutexGuard<u32, 4>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":3,\"col\":60,\"len\":4,\"offset\":137},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 4>` a rank above 4, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r14_avx2.eq_json(exp14), "x86 avx2 dispatch arm matches Stage0 JSON exactly");
+
+    let p16b = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstruct EvilA { pub x: u32 }\nstruct BenignB { pub x: u32 }\nstruct BenignC { pub x: u32 }\nimpl Drop for EvilA { fn drop(&mut self) { let _g = LO.lock(); } }\nimpl Drop for BenignB { fn drop(&mut self) {} }\nimpl Drop for BenignC { fn drop(&mut self) {} }\nfn step1_c() { let _c = BenignC.{ x: 1 }; }\nfn step2_b() { let _b = BenignB.{ x: 1 }; }\nfn step3_abc() { let _a = EvilA.{ x: 1 }; let _b = BenignB.{ x: 2 }; let _c = BenignC.{ x: 3 }; }\nfn main() { step1_c(); step2_b(); let g = HI.lock(); step3_abc(); }\n";
+    let r16b = compile_and_check(p16b);
+    let exp16b = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":13,\"col\":54,\"len\":11,\"offset\":629},\"related\":[{\"span\":{\"file\":\"main\",\"line\":13,\"col\":54,\"len\":11,\"offset\":629},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":13,\"col\":39,\"len\":1,\"offset\":614},\"label\":\"`MutexGuard<u32, 2>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":56,\"len\":4,\"offset\":282},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":22,\"len\":2,\"offset\":499},\"label\":\"drop on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r16b.eq_json(exp16b), "p16b unused_drops matches Stage0 JSON exactly");
+
+    let p18 = "import std.sync;\nstatic M1: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nfn apply(f: fn()) { f(); }\nfn n01() {} fn n02() {} fn n03() {} fn n04() {} fn n05() {} fn n06() {}\nfn n07() {} fn n08() {} fn n09() {} fn n10() {} fn n11() {} fn n12() {}\nfn n13() {} fn n14() {} fn n15() {} fn n16() {} fn n17() {} fn n18() {}\nfn take_lo() { let _g = M1.lock(); }\nfn main() {\n    apply(n01); apply(n02); apply(n03); apply(n04); apply(n05); apply(n06);\n    apply(n07); apply(n08); apply(n09); apply(n10); apply(n11); apply(n12);\n    apply(n13); apply(n14); apply(n15); apply(n16); apply(n17);\n    let _g = M1.lock();\n    apply(take_lo);\n    apply(n18);\n}\n";
+    let r18 = compile_and_check(p18);
+    let exp18 = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 1>` (rank 1): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":13,\"col\":5,\"len\":14,\"offset\":614},\"related\":[{\"span\":{\"file\":\"main\",\"line\":13,\"col\":5,\"len\":14,\"offset\":614},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":9,\"len\":2,\"offset\":594},\"label\":\"`MutexGuard<u32, 1>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":3,\"col\":21,\"len\":1,\"offset\":98},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":28,\"len\":4,\"offset\":348},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 1, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 1>` (rank 1): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":14,\"col\":5,\"len\":10,\"offset\":634},\"related\":[{\"span\":{\"file\":\"main\",\"line\":14,\"col\":5,\"len\":10,\"offset\":634},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":9,\"len\":2,\"offset\":594},\"label\":\"`MutexGuard<u32, 1>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":3,\"col\":21,\"len\":1,\"offset\":98},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":28,\"len\":4,\"offset\":348},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 1, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r18.eq_json(exp18), "p18 SPEC_LIMIT matches Stage0 JSON exactly");
+
+    let p19 = "import std.sync;\nstatic M10: sync.Mutex<u32, 10> = sync.Mutex::<u32, 10>.new(0);\nstatic M5: sync.Mutex<u32, 5> = sync.Mutex::<u32, 5>.new(0);\nstruct Flush10 { pub n: u32 }\nimpl Drop for Flush10 { fn drop(&mut self) { let _g = M10.lock(); } }\nstruct Flush5 { pub n: u32 }\nimpl Drop for Flush5 { fn drop(&mut self) { let _g = M5.lock(); } }\nview struct SubA { pub f: Flush10, pub g: sync.MutexGuard<u32, 10> }\nview struct SubB { pub f: Flush5, pub g: sync.MutexGuard<u32, 5> }\nview struct Both { pub a: SubA, pub b: SubB }\nfn main() {\n    let _x = Both.{ a: SubA.{ f: Flush10.{ n: 1 }, g: M10.lock() }, b: SubB.{ f: Flush5.{ n: 2 }, g: M5.lock() } };\n}\n";
+    let r19 = compile_and_check(p19);
+    let exp19 = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 5>` (rank 5) while it holds `MutexGuard<u32, 10>` (rank 10): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":12,\"col\":102,\"len\":9,\"offset\":634},\"related\":[{\"span\":{\"file\":\"main\",\"line\":12,\"col\":102,\"len\":9,\"offset\":634},\"label\":\"acquires rank 5 here\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":24,\"len\":43,\"offset\":556},\"label\":\"`MutexGuard<u32, 10>` held from here\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 5>` a rank above 10, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` drops a value whose drop acquires `Mutex<u32, 5>` (rank 5) while the value itself still holds `MutexGuard<u32, 5>` (rank 5)\",\"case\":\"own\",\"primary\":{\"file\":\"main\",\"line\":13,\"col\":1,\"len\":1,\"offset\":649},\"related\":[{\"span\":{\"file\":\"main\",\"line\":13,\"col\":1,\"len\":1,\"offset\":649},\"label\":\"dropped here\"},{\"span\":{\"file\":\"main\",\"line\":12,\"col\":9,\"len\":2,\"offset\":541},\"label\":\"the value holding `MutexGuard<u32, 5>`\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":57,\"len\":4,\"offset\":327},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"let the guard be dropped first: put it before the part whose drop takes the lock (a type's `drop` runs first, then its fields in declaration order), or give `Mutex<u32, 5>` a rank above 5\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r19.eq_json(exp19), "p19 own_conflict matches Stage0 JSON exactly");
+
+    let p17 = "import std.sync;\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nfn nop() {}\nfn take_lo() { let _g = LO.lock(); }\nfn call_it(g: fn()) { g(); }\nview struct Holder { pub f: fn() }\ntrait Runner { fn run(self); }\nimpl Runner for fn() { fn run(self) { call_it(self); } }\nfn main() {\n    let _p: fn() = take_lo;\n    let h = Holder.{ f: nop };\n    Runner.run(h.f);\n    let f2: fn() = nop;\n    let _g = HI.lock();\n    f2.run();\n}\n";
+    let r17 = compile_and_check(p17);
+    let exp17 = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":16,\"col\":5,\"len\":8,\"offset\":484},\"related\":[{\"span\":{\"file\":\"main\",\"line\":16,\"col\":5,\"len\":8,\"offset\":484},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":15,\"col\":9,\"len\":2,\"offset\":464},\"label\":\"`MutexGuard<u32, 2>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":9,\"col\":39,\"len\":7,\"offset\":321},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":6,\"col\":23,\"len\":1,\"offset\":210},\"label\":\"call on the way\"},{\"span\":{\"file\":\"main\",\"line\":5,\"col\":28,\"len\":4,\"offset\":178},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    debug.assert(r17.eq_json(exp17), "p17 cover_map overwrite + T_KW_SELF matches Stage0 JSON exactly");
+}
+
+fn full_check_kit(src: &str, target: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
+    let o = make_rank_kit(src);
+    return main.check_loaded(&o.fl, &o.set, "", target, is_build, true);
+}
+
+fn full_check_disk(prefix: &str, rel: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
+    let std_p = f"{prefix}std";
+    let rt_p = f"{prefix}runtime";
+    let path = f"{prefix}{rel}";
+    let tgt = files.Target.{ name: string.String.from_str("x86_64-linux-v2"), alias: string.String.from_str("x86_64-linux") };
+    let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let root = paths.parent(path.as_str());
+    return main.check_loaded(&fl, &set, root.as_str(), "x86_64-linux", is_build, true);
+}
+
+test fn end_to_end_pipeline_ranks_and_borrow_parity() {
+    let both_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nfn main() {\n    let g = HI.lock();\n    let _a = LO.lock();\n    scope { spawn { let _b = LO.lock(); } }\n    let _v = *g.get();\n}\n";
+    let exp_both = "{\"kind\":\"diagnostic\",\"code\":\"E1405\",\"severity\":\"error\",\"message\":\"`main.main` acquires `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2): locks are taken in increasing rank order\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":6,\"col\":14,\"len\":9,\"offset\":187},\"related\":[{\"span\":{\"file\":\"main\",\"line\":6,\"col\":14,\"len\":9,\"offset\":187},\"label\":\"acquires rank 1 here\"},{\"span\":{\"file\":\"main\",\"line\":5,\"col\":9,\"len\":1,\"offset\":159},\"label\":\"`MutexGuard<u32, 2>` held from here\"}],\"fix\":{\"description\":\"release the guard before this call, give `Mutex<u32, 1>` a rank above 2, or take two mutexes of one rank together with `sync.lock_pair`\",\"applicability\":\"placeholder\",\"edits\":[]}}\n{\"kind\":\"diagnostic\",\"code\":\"E1406\",\"severity\":\"error\",\"message\":\"`main.main` waits for threads that acquire `Mutex<u32, 1>` (rank 1) while it holds `MutexGuard<u32, 2>` (rank 2)\",\"case\":\"\",\"primary\":{\"file\":\"main\",\"line\":7,\"col\":43,\"len\":1,\"offset\":240},\"related\":[{\"span\":{\"file\":\"main\",\"line\":7,\"col\":43,\"len\":1,\"offset\":240},\"label\":\"threads joined here\"},{\"span\":{\"file\":\"main\",\"line\":5,\"col\":9,\"len\":1,\"offset\":159},\"label\":\"`MutexGuard<u32, 2>` held from here\"},{\"span\":{\"file\":\"main\",\"line\":7,\"col\":33,\"len\":4,\"offset\":230},\"label\":\"call on the way\"}],\"fix\":{\"description\":\"release the guard before the join, or give `Mutex<u32, 1>` a rank above 2\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
+    let (c_chk, j_chk) = full_check_kit(both_src, "x86_64-linux", false);
+    let (c_bld, j_bld) = full_check_kit(both_src, "x86_64-linux", true);
+    debug.assert(c_chk == 1 && j_chk.as_slice().eq(mem.str_bytes(exp_both)), "check pipeline emits exact Stage0 JSON for E1405 + E1406");
+    debug.assert(c_bld == 1 && j_bld.as_slice().eq(mem.str_bytes(exp_both)), "build pipeline emits exact Stage0 JSON for E1405 + E1406");
+
+    let arch_src = "import std.sync;\nstatic M4: sync.Mutex<u32, 4> = sync.Mutex::<u32, 4>.new(1);\nfn arm_locks(x: u32) -> u32 { let g = M4.lock(); return x + *g.get(); }\nfn arm_base(x: u32) -> u32 { return x + 2; }\ndispatch fn half(x: u32) -> u32 { sve => arm_locks, _ => arm_base, }\nfn main() -> u32 { let g = M4.lock(); return half(10) + *g.get(); }\n";
+    let (c_x86, j_x86) = full_check_kit(arch_src, "x86_64-linux", false);
+    let (c_a64, j_a64) = full_check_kit(arch_src, "aarch64-linux", false);
+    debug.assert(c_x86 == 0 && j_x86.len() == 0, "main pipeline passes x86=true to ranks and skips sve arm");
+    debug.assert(c_a64 == 1 && test_kit.has(j_a64.as_slice(), "\"code\":\"E1405\""), "main pipeline passes x86=false on aarch64 and flags sve arm");
+
+    let e0501_and_rank = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nfn escape(m: &sync.Mutex<u32, 1>) -> u32 {\n    let zero: u32 = 0;\n    let mut p: &u32 = &zero;\n    {\n        let r = m.lock();\n        p = r.get();\n    }\n    return *p;\n}\nfn main() {\n    let g = HI.lock();\n    let _a = LO.lock();\n    let _v = *g.get();\n}\n";
+    let (c_bor, j_bor) = full_check_kit(e0501_and_rank, "x86_64-linux", false);
+    debug.assert(c_bor == 1 && test_kit.has(j_bor.as_slice(), "\"code\":\"E0501\"") && !test_kit.has(j_bor.as_slice(), "\"code\":\"E1405\""), "borrow E0501 emits and gates cascading E1405 as in Stage0");
+
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let (c_ge, j_ge) = full_check_disk(prefix, "tests/conformance/borrow/neg_e0501_guard_escape.stv", false);
+    let golden_path = f"{prefix}tests/conformance/borrow/_json/neg_e0501_guard_escape.json";
+    let mut golden = vec.Vec::<u8>.new();
+    match io.read_file(golden_path.as_str()) {
+        Result.Ok(b) => { golden = b; }
+        Result.Err(_) => { debug.assert(false, "failed to read neg_e0501_guard_escape.json"); }
+    }
+    debug.assert(c_ge == 1 && j_ge.as_slice().eq(golden.as_slice()), "full check pipeline matches Stage0 golden JSON on neg_e0501_guard_escape.stv");
+
+    let (c_vg_chk, j_vg_chk) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", false);
+    let (c_vg_bld, j_vg_bld) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", true);
+    debug.assert(c_vg_chk == 1 && test_kit.has(j_vg_chk.as_slice(), "\"code\":\"E1405\""), "check mode runs ranks without fn main");
+    debug.assert(c_vg_bld == 0 && j_vg_bld.len() == 0, "build mode skips ranks when root binary lacks fn main");
+
+    let (c_once, j_once) = full_check_disk(prefix, "tests/conformance/effects/fn_value_writes/once_ptr_store.stv", true);
+    debug.assert(c_once == 0 && !test_kit.has(j_once.as_slice(), "\"code\":\"E1405\""), "unmarked indirect Once cycle skips cascading E1405");
+
+    let (c_ok, j_ok) = full_check_disk(prefix, "tests/conformance/borrow/rank_ok.stv", true);
+    debug.assert(c_ok == 0 && j_ok.len() == 0, "clean rank_ok.stv exits 0 with zero diagnostics");
+
+    let exit_join_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nfn exit_break(flag: bool) {\n    let g = HI.lock();\n    loop {\n        scope {\n            spawn { let _a = LO.lock(); }\n            if flag { break; }\n        }\n        break;\n    }\n    let _v = *g.get();\n}\nfn exit_ret_val(flag: bool) -> u32 {\n    let g = HI.lock();\n    scope {\n        spawn { let _b = LO.lock(); }\n        if flag { return 1; }\n    }\n    return *g.get();\n}\nfn exit_ret_guard(m: &sync.Mutex<u32, 2>, flag: bool) -> Option<sync.MutexGuard<u32, 2>> from m {\n    scope {\n        spawn { let _c = LO.lock(); }\n        if flag { return Option.Some(m.lock()); }\n    }\n    return Option.None;\n}\nfn main() {\n    exit_break(true);\n    let _x = exit_ret_val(true);\n    let _y = exit_ret_guard(&HI, true);\n}\n";
+    let r_ex = compile_and_check(exit_join_src);
+    let (c_ex, j_ex) = full_check_kit(exit_join_src, "x86_64-linux", false);
+    debug.assert(r_ex.count(1406) == 5 && r_ex.total() == 5, "five E1406 across early break, early return 1, early return Some(guard), and two scope ends");
+    debug.assert(r_ex.primary_span(1406, "break;", 0, 5), "early break out of scope reports E1406 on break token (len 5)");
+    debug.assert(r_ex.primary_span(1406, "return 1;", 0, 8), "early return 1 out of scope reports E1406 on return 1 (len 8)");
+    debug.assert(r_ex.primary_span(1406, "return Option.Some(m.lock());", 0, 28), "early return guard out of scope reports E1406 on full return expr (len 28)");
+    debug.assert(c_ex == 1 && j_ex.as_slice().eq(r_ex.json.as_slice()), "full check pipeline matches early-exit E1406 spans byte-for-byte");
+}

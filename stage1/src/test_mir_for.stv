@@ -259,5 +259,6 @@ test fn loop_patterns() {
 
 test fn refused_loops() {
     let r = build_loops(SRC);
-    debug.assert(refused_for(&r, "r_chunk_unused", mir.Q_TYPE), "`_: T` binds no local: the annotation's type is not stored");
+    let b = r.m.of_decl.as_slice()[decl_of(&r, "r_chunk_unused") as usize] as usize;
+    debug.assert(r.m.state.as_slice()[b] == mir.S_OK && text.starts_with(lines_of(&r, "r_chunk_unused").as_slice(), mem.str_bytes("ok\n")), "`_: T` builds with stored annotation type");
 }

@@ -1,0 +1,230 @@
+// `flow` dump formatter: prints canonical `flow d<D>[.<k>]` sections matching stage0's `dump::flow_sections`.
+import decls;
+import dump_mir;
+import lex;
+import mir;
+import mir_check;
+import mir_check_sub;
+import mir_ext;
+import ir.bytes;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.vec;
+import text;
+
+const NONE: u32 = mir.NONE;
+
+fn push_opt(buf: &mut vec.Vec<u8>, n: u32) {
+    if n == NONE {
+        buf.push(63);
+    } else {
+        bytes.push_u32(buf, n);
+    }
+}
+
+fn push_header(buf: &mut vec.Vec<u8>, d: u32, k: u32, state: &str) {
+    bytes.push_str(buf, "flow d");
+    bytes.push_u32(buf, d);
+    if k != NONE {
+        buf.push(46);
+        bytes.push_u32(buf, k);
+    }
+    buf.push(32);
+    bytes.push_str(buf, state);
+    buf.push(10);
+}
+
+fn push_set(buf: &mut vec.Vec<u8>, kinds: &[u8], ids: &[u32], lo: usize, hi: usize, ln_num: &[u32], loc_num: &[u32]) {
+    let n = hi - lo;
+    let mut grp = vec.Vec::<u8>.with_capacity(n);
+    let mut num = vec.Vec::<u32>.with_capacity(n);
+    let mut cpy = vec.Vec::<u8>.with_capacity(n);
+    for i in lo..hi {
+        let k = kinds[i];
+        let raw = ids[i];
+        if k == 0 {
+            grp.push(0);
+            num.push(ln_num[raw as usize]);
+            cpy.push(0);
+        } else {
+            grp.push(1);
+            num.push(if raw == NONE then NONE else loc_num[raw as usize]);
+            cpy.push(if k == 2 then 1u8 else 0u8);
+        }
+    }
+    let ord = text.sorted(n, fn(p: u32, q: u32) -> bool {
+        let (a, c) = (p as usize, q as usize);
+        if grp.as_slice()[a] != grp.as_slice()[c] { return grp.as_slice()[a] < grp.as_slice()[c]; }
+        if num.as_slice()[a] != num.as_slice()[c] { return num.as_slice()[a] < num.as_slice()[c]; }
+        return cpy.as_slice()[a] < cpy.as_slice()[c];
+    });
+    buf.push(123);
+    for j in 0..ord.len() {
+        if j > 0 { buf.push(32); }
+        let idx = ord.as_slice()[j] as usize;
+        let ch = if grp.as_slice()[idx] == 0 then 76u8 else if cpy.as_slice()[idx] == 1 then 99u8 else 112u8;
+        buf.push(ch);
+        push_opt(buf, num.as_slice()[idx]);
+    }
+    buf.push(125);
+}
+
+fn push_loan_delta(buf: &mut vec.Vec<u8>, sign: u8, raw_loans: &[u32], ln_num: &[u32]) {
+    if raw_loans.len() == 0 { return; }
+    let mut keys = vec.Vec::<u64>.with_capacity(raw_loans.len());
+    for i in 0..raw_loans.len() {
+        let c = ln_num[raw_loans[i] as usize];
+        keys.push(search.pair(c, i as% u32));
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    for i in 0..perm.len() {
+        let idx = perm.as_slice()[i] as usize;
+        buf.push(32);
+        buf.push(sign);
+        buf.push(76);
+        push_opt(buf, ln_num[raw_loans[idx] as usize]);
+    }
+}
+
+// Buckets row indices `0..raw_blks.len()` by `blk_num[raw_blks[i]]` into CSR `(boff, items)`.
+fn group_by_canon_block(raw_blks: &[u32], blk_num: &[u32], nb: usize) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut cnt = col.filled(nb + 1, 0u32);
+    for i in 0..raw_blks.len() {
+        let jb = blk_num[raw_blks[i] as usize] as usize;
+        let next = cnt.as_slice()[jb + 1] + 1;
+        cnt.as_mut_slice()[jb + 1] = next;
+    }
+    for jb in 0..nb {
+        let next = cnt.as_slice()[jb] + cnt.as_slice()[jb + 1];
+        cnt.as_mut_slice()[jb + 1] = next;
+    }
+    let mut fill = vec.Vec::<u32>.with_capacity(nb);
+    for jb in 0..nb { fill.push(cnt.as_slice()[jb]); }
+    let mut items = col.filled(raw_blks.len(), 0u32);
+    for i in 0..raw_blks.len() {
+        let jb = blk_num[raw_blks[i] as usize] as usize;
+        let at = fill.as_slice()[jb];
+        fill.as_mut_slice()[jb] = at + 1;
+        items.as_mut_slice()[at as usize] = i as% u32;
+    }
+    return (cnt, items);
+}
+
+fn emit_body_flow(buf: &mut vec.Vec<u8>, m: &mir.Mir, md: &mir_ext.MirDiag, t: &lex.Tokens, tr: &mir_check_sub.FlowTrace, d: u32, b: usize) {
+    let k = m.k.as_slice()[b];
+    if tr.grown {
+        push_header(buf, d, k, "grown");
+        return;
+    }
+    push_header(buf, d, k, "ok");
+    let (blk_num, loc_num, ln_num) = dump_mir.body_num(m, md, t, b);
+    let ak = tr.atom_kind.as_slice();
+    let ai = tr.atom_id.as_slice();
+    let mut ls = vec.Vec::<u64>.new();
+    for l in 0..tr.nloans as usize {
+        if tr.cont_hi.as_slice()[l] > tr.cont_lo.as_slice()[l] {
+            ls.push(search.pair(ln_num.as_slice()[l], l as% u32));
+        }
+    }
+    let lperm = sort.sort_perm(ls.as_slice());
+    for i in 0..lperm.len() {
+        let l = ls.as_slice()[lperm.as_slice()[i] as usize] as% u32;
+        bytes.push_str(buf, "loan L");
+        push_opt(buf, ln_num.as_slice()[l as usize]);
+        buf.push(32);
+        push_set(buf, ak, ai, tr.cont_lo.as_slice()[l as usize] as usize, tr.cont_hi.as_slice()[l as usize] as usize, ln_num.as_slice(), loc_num.as_slice());
+        buf.push(10);
+    }
+    let nb = m.hi(b, mir.P_BLOCK) - m.lo(b, mir.P_BLOCK);
+    let (ent_off, ent_items) = group_by_canon_block(tr.ent_blk.as_slice(), blk_num.as_slice(), nb);
+    let (stm_off, stm_items) = group_by_canon_block(tr.stm_blk.as_slice(), blk_num.as_slice(), nb);
+    for jb in 0..nb {
+        let elo = ent_off.as_slice()[jb] as usize;
+        let ehi = ent_off.as_slice()[jb + 1] as usize;
+        if elo < ehi {
+            let mut ekeys = vec.Vec::<u64>.with_capacity(ehi - elo);
+            for p in elo..ehi {
+                let r = ent_items.as_slice()[p] as usize;
+                let loc = tr.ent_local.as_slice()[r];
+                ekeys.push(search.pair(loc_num.as_slice()[loc as usize], r as% u32));
+            }
+            let eperm = sort.sort_perm(ekeys.as_slice());
+            bytes.push_str(buf, "in b");
+            bytes.push_u32(buf, jb as% u32);
+            for i in 0..eperm.len() {
+                let r = ekeys.as_slice()[eperm.as_slice()[i] as usize] as% u32;
+                let loc = tr.ent_local.as_slice()[r as usize];
+                bytes.push_str(buf, " l");
+                push_opt(buf, loc_num.as_slice()[loc as usize]);
+                push_set(buf, ak, ai, tr.ent_lo.as_slice()[r as usize] as usize, tr.ent_hi.as_slice()[r as usize] as usize, ln_num.as_slice(), loc_num.as_slice());
+            }
+            buf.push(10);
+        }
+        let slo = stm_off.as_slice()[jb] as usize;
+        let shi = stm_off.as_slice()[jb + 1] as usize;
+        for p in slo..shi {
+            let r = stm_items.as_slice()[p] as usize;
+            buf.push(98);
+            bytes.push_u32(buf, jb as% u32);
+            buf.push(46);
+            bytes.push_u32(buf, tr.stm_idx.as_slice()[r]);
+            if tr.stm_has_set.as_slice()[r] {
+                let loc = tr.stm_local.as_slice()[r];
+                bytes.push_str(buf, " l");
+                push_opt(buf, loc_num.as_slice()[loc as usize]);
+                push_set(buf, ak, ai, tr.stm_alo.as_slice()[r as usize] as usize, tr.stm_ahi.as_slice()[r as usize] as usize, ln_num.as_slice(), loc_num.as_slice());
+            }
+            let pm = tr.pm_loans.as_slice();
+            push_loan_delta(buf, 43, &pm[tr.stm_plo.as_slice()[r] as usize..tr.stm_phi.as_slice()[r] as usize], ln_num.as_slice());
+            push_loan_delta(buf, 45, &pm[tr.stm_mlo.as_slice()[r] as usize..tr.stm_mhi.as_slice()[r] as usize], ln_num.as_slice());
+            buf.push(10);
+        }
+    }
+}
+
+pub fn flow_txt_diag(m: &mir.Mir, md: &mir_ext.MirDiag, out: &[mir_check.CheckOut], ds: &decls.Decls, t: &lex.Tokens) -> vec.Vec<u8> {
+    let _ = ds;
+    let mut buf = vec.Vec::<u8>.new();
+    let nbodies = m.bodies();
+    let mut top_keys = vec.Vec::<u64>.new();
+    for b in 0..nbodies {
+        if m.k.as_slice()[b] == NONE && m.state.as_slice()[b] == mir.S_OK {
+            top_keys.push(search.pair(m.decl.as_slice()[b], b as% u32));
+        }
+    }
+    let tperm = sort.sort_perm(top_keys.as_slice());
+    let mut nested = vec.Vec::<u64>.new();
+    for ti in 0..tperm.len() {
+        let kv = top_keys.as_slice()[tperm.as_slice()[ti] as usize];
+        let d = (kv >> 32) as% u32;
+        let top = kv as% u32 as usize;
+        nested.clear();
+        for b in top + 1..nbodies {
+            if m.decl.as_slice()[b] == d && m.k.as_slice()[b] != NONE {
+                nested.push(search.pair(m.k.as_slice()[b], b as% u32));
+            }
+        }
+        let nperm = sort.sort_perm(nested.as_slice());
+        let mut any_unsolved = out[top].trace.unsolved;
+        for ni in 0..nperm.len() {
+            let nb_i = nested.as_slice()[nperm.as_slice()[ni] as usize] as% u32 as usize;
+            if out[nb_i].trace.unsolved { any_unsolved = true; }
+        }
+        if any_unsolved {
+            push_header(&mut buf, d, NONE, "internal \"the origin sets reach no fixpoint within the round bound\"");
+            continue;
+        }
+        emit_body_flow(&mut buf, m, md, t, &out[top].trace, d, top);
+        for ni in 0..nperm.len() {
+            let nb_i = nested.as_slice()[nperm.as_slice()[ni] as usize] as% u32 as usize;
+            emit_body_flow(&mut buf, m, md, t, &out[nb_i].trace, d, nb_i);
+        }
+    }
+    return buf;
+}
+
+pub fn flow_txt(m: &mir.Mir, out: &[mir_check.CheckOut], ds: &decls.Decls, t: &lex.Tokens) -> vec.Vec<u8> {
+    let empty = mir_ext.new();
+    return flow_txt_diag(m, &empty, out, ds, t);
+}

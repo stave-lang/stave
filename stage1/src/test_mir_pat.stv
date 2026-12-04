@@ -6,6 +6,7 @@
 // value `match`, a temporary scrutinee a name takes whole; and the bodies refused for what
 // stage0 reports as a finding or for a kind no row answers.
 import mir;
+import mir_ext;
 import test_mir_build;
 import std.debug;
 
@@ -51,7 +52,8 @@ test fn values_and_temporaries() {
 
 test fn refused_patterns() {
     let r = test_mir_build.run_src(SRC);
-    debug.assert(test_mir_build.refused(&r, "r_finding", mir.Q_FINDING), "a part moved out of a value with a `Drop` impl");
-    debug.assert(test_mir_build.refused(&r, "r_guard_move", mir.Q_KIND), "a guarded arm that binds a non-Copy value by value");
-    debug.assert(test_mir_build.refused(&r, "r_guard_use", mir.Q_FINDING), "a by-value use of a non-Copy value in a guard");
+    debug.assert(test_mir_build.has_bm(&r, "r_finding", mir_ext.BM_DROP), "a part moved out of a value with a `Drop` impl");
+    let bg = r.m.of_decl.as_slice()[test_mir_build.decl(&r, "r_guard_move") as usize] as usize;
+    debug.assert(test_mir_build.built_ok(&r, "r_guard_move") && r.diag.hi(bg, mir_ext.DP_GUARD_EFF) == r.diag.lo(bg, mir_ext.DP_GUARD_EFF), "a guarded arm that binds a Frozen value by value builds with no E0505");
+    debug.assert(test_mir_build.has_ge(&r, "r_guard_use", mir_ext.GE_MOVE), "a by-value use of a non-Copy value in a guard");
 }

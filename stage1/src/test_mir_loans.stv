@@ -1,0 +1,608 @@
+// Unit tests for extended borrow-checker foundations: `bkinds_ext`, `mir_live`
+// (`mlive_of`, `block_deltas`), `mb_diag` / `mir_ext`, and `mir_loans` (`RowPool`,
+// two-phase activation, self-borrowing `cannot_hold`, call `store_fits`, and two-pass
+// `exact` re-solver).
+import bkinds;
+import bkinds_ext;
+import captures;
+import decls;
+import dump;
+import kinds;
+import mb;
+import mir;
+import mir_ext;
+import mir_live;
+import mir_loans;
+import mir_set;
+import sigs;
+import stmts;
+import tc_rows;
+import test_kit;
+import test_mir_live;
+import text;
+import typeck;
+import ir.types;
+import prims.col;
+import prims.search;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = mir_set.NONE;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\n";
+const CELL: &str = "pub struct UnsafeCell<T> {\n    pub v: T,\n}\n";
+const SYNC: &str = "import std.core;\npub struct Mutex<T, const R: u32> {\n    data: T,\n}\npub view struct MutexGuard<T, const R: u32> {\n    m: &Mutex<T, R>,\n    marker: *const u8,\n}\nimpl<T, const R: u32> Mutex<T, R> {\n    pub fn lock(&self) -> MutexGuard<T, R> from self {\n        return MutexGuard::<T, R>.{ m: self, marker: 0usize as *const u8 };\n    }\n}\n";
+
+struct Prog {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    bk: bkinds.BKinds,
+    ek: bkinds_ext.ExtKinds,
+    m: mir.Mir,
+    diag: mir_ext.MirDiag,
+}
+
+fn compile(src: &str) -> Prog {
+    let mut k = test_kit.kit();
+    let pm = k.package("main", false, true, false);
+    let ps = k.package("std", true, false, false);
+    k.dep(pm, "std", ps);
+    k.file(pm, "main", src);
+    k.file(ps, "core", CORE);
+    k.file(ps, "cell", CELL);
+    k.file(ps, "sync", SYNC);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let (m, diag) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
+    return Prog.{ o: o, sg: sg, bk: bk, ek: ek, m: m, diag: diag };
+}
+
+fn item(p: &Prog, name: &str) -> u32 {
+    return p.o.item(p.o.module("main"), name);
+}
+
+fn fn_env(p: &Prog, name: &str) -> u32 {
+    return p.ek.bk.env.as_slice()[item(p, name) as usize];
+}
+
+fn param_ty(p: &Prog, name: &str, idx: usize) -> u32 {
+    return p.sg.params.row(item(p, name) as usize)[idx];
+}
+
+fn empty_diag(nb: usize) -> mir_ext.MirDiag {
+    let mut md = mir_ext.new();
+    for b in 0..nb { md.begin(b as% u32, NONE); }
+    return md;
+}
+
+// Synthetic `ExtKinds` with types:
+// 0: u32, 1: &u32, 2: &mut u32, 3: &mut &u32, 4: & &mut &u32, 5: *mut &u32, 6: *const &mut &u32.
+fn synth_ek() -> bkinds_ext.ExtKinds {
+    let mut key = vec.Vec::<u64>.new();
+    let mut bits = vec.Vec::<u16>.new();
+    let mut b_ext = vec.Vec::<u16>.new();
+    let kf = bkinds.B_KNOWN | bkinds.B_FREE;
+    let kr = kf | bkinds.B_REF;
+    let kc = kr | bkinds.B_COPY;
+    // type 0: u32 (non-ref Copy)
+    key.push(search.pair(0, 0));
+    bits.push(kf | bkinds.B_COPY);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_FROZEN);
+    // type 1: &u32
+    key.push(search.pair(0, 1));
+    bits.push(kc);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_REF_PARAM | bkinds_ext.BE_FROZEN);
+    // type 2: &mut u32 (mutable ref to non-ref)
+    key.push(search.pair(0, 2));
+    bits.push(kr);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_REF_PARAM | bkinds_ext.BE_FROZEN);
+    // type 3: &mut &u32 (mutable ref to ref-like -> clause param)
+    key.push(search.pair(0, 3));
+    bits.push(kr);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_REF_PARAM | bkinds_ext.BE_CLAUSE_PARAM | bkinds_ext.BE_HOLDS_MUT | bkinds_ext.BE_FROZEN);
+    // type 4: & &mut &u32 (shared ref holding inner mut ref)
+    key.push(search.pair(0, 4));
+    bits.push(kc);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_REF_PARAM | bkinds_ext.BE_HOLDS_MUT | bkinds_ext.BE_HOLDS_INNER_MUT | bkinds_ext.BE_FROZEN);
+    // type 5: *mut &u32 (raw ptr)
+    key.push(search.pair(0, 5));
+    bits.push(kf | bkinds.B_COPY);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_HOLDS_INNER_MUT | bkinds_ext.BE_FROZEN);
+    // type 6: *const &mut &u32 (raw ptr holding inner mut)
+    key.push(search.pair(0, 6));
+    bits.push(kf | bkinds.B_COPY);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_HOLDS_INNER_MUT | bkinds_ext.BE_FROZEN);
+
+    let wit_row = col.filled(7, NONE);
+    let lp_lo = col.filled(8, 0u32);
+    return bkinds_ext.ExtKinds.{
+        bk: bkinds.BKinds.{ env: col.filled(4, 0u32), key: key, bits: bits },
+        b_ext: b_ext,
+        wit_row: wit_row,
+        wit_why: vec.Vec::<u8>.new(),
+        wit_part: vec.Vec::<u32>.new(),
+        wit_off: col.filled(1, 0u32),
+        wit_bytes: vec.Vec::<u8>.new(),
+        lp_lo: lp_lo,
+        lp_kind: vec.Vec::<u8>.new(),
+        lp_data: vec.Vec::<u64>.new(),
+        lp_ty: vec.Vec::<u32>.new(),
+    };
+}
+
+fn add_field_proj(m: &mut mir.Mir, f_idx: u32, ty: u32) -> u32 {
+    let plo = m.j_kind.len() as% u32;
+    m.j_kind.push(mir.PJ_FIELD);
+    m.j_a.push(f_idx);
+    m.j_b.push(0);
+    m.j_ty.push(ty);
+    return plo;
+}
+
+fn add_deref_proj(m: &mut mir.Mir, kind: u8, ty: u32) -> u32 {
+    let plo = m.j_kind.len() as% u32;
+    m.j_kind.push(kind);
+    m.j_a.push(0);
+    m.j_b.push(0);
+    m.j_ty.push(ty);
+    return plo;
+}
+
+fn push_loan_proj(m: &mut mir.Mir, x: u32, plo: u32, pn: u32, ty: u32, whole: u32, flags: u8) -> u32 {
+    let id = m.n_local.len() as% u32;
+    m.n_local.push(x);
+    m.n_plo.push(plo);
+    m.n_pn.push(pn);
+    m.n_ty.push(ty);
+    m.n_node.push(0);
+    m.n_whole.push(whole);
+    m.n_flags.push(flags);
+    return id;
+}
+
+fn assign_t(h: &mut test_mir_live.H, d: u32, rv: u8, modes: &[u8], xs: &[u32], op_tys: &[u32], d_ty: u32) -> usize {
+    let s = h.assign(d, rv, modes, xs);
+    h.m.stm.ty.as_mut_slice()[s] = d_ty;
+    let o0 = h.m.stm.opd_lo.as_slice()[s] as usize;
+    for i in 0..op_tys.len() { h.m.o_ty.as_mut_slice()[o0 + i] = op_tys[i]; }
+    return s;
+}
+
+test fn row_pool_interning_and_ops() {
+    let mut p = mir_loans.RowPool.new(130);
+    debug.assert(p.rows.len() == 1, "empty row is row 0");
+    debug.assert(!p.has(0, 0) && p.subset(0, 0) && p.next(0, 0) == NONE, "empty row queries");
+    let a = p.singleton(5);
+    let b = p.singleton(70);
+    debug.assert(a != 0 && b != 0 && a != b, "distinct atoms");
+    debug.assert(p.singleton(5) == a && p.has(a, 5) && !p.has(a, 70) && p.has(b, 70), "dedup and bit lookup");
+    let ab = p.union(a, b);
+    debug.assert(p.union(b, a) == ab && p.union(a, a) == a && p.union(ab, 0) == ab, "commutative idempotent union");
+    debug.assert(p.subset(a, ab) && p.subset(b, ab) && !p.subset(ab, a), "subset relations");
+    debug.assert(p.subtract(ab, a) == b && p.subtract(ab, ab) == 0 && p.subtract(a, b) == a, "subtract ops");
+    // `tweak` sets `set_x` even when `clear_x` is absent from the input row.
+    let c = p.tweak(a, 99, 70);
+    debug.assert(c == ab, "tweak sets target when clear bit is absent");
+    let d = p.tweak(c, 5, 128);
+    debug.assert(!p.has(d, 5) && p.has(d, 70) && p.has(d, 128) && p.next(d, 0) == 70 && p.next(d, 71) == 128, "tweak clear and high-word set");
+    debug.assert(p.tweak(a, 5, NONE) == 0, "clearing last bit returns row 0");
+    // Rehash beyond initial 64-slot hash table capacity.
+    let mut acc: u32 = 0;
+    for k in 0..90u32 {
+        let sk = p.singleton(k);
+        debug.assert(p.singleton(k) == sk && p.has(sk, k), "stable singleton across rehash");
+        acc = p.union(acc, sk);
+    }
+    debug.assert(p.next(acc, 89) == 89 && p.next(acc, 90) == NONE, "all 90 bits retained");
+}
+
+test fn mir_live_mlive_and_block_deltas() {
+    // 5 locals:
+    // l0: moved then only `drop`/`dead` follow -> mvar NONE (not live-tested).
+    // l1: moved then partial overwrite (`!init && pn > 0`) in b1 -> mvar != NONE.
+    // l2: moved then `K_ACTIVATE` on reservation loan borrowing l2 (stm.local is l3) -> mvar != NONE.
+    // l4: moved then `RV_REF` (both operand and loan-only form) -> mvar != NONE.
+    let mut h = test_mir_live.body(5, 1);
+    let fproj = add_field_proj(&mut h.m, 0, 0);
+    h.block(mir.T_BRANCH, &[1u32, 2]);
+    let s_m0 = h.assign(3, mir.RV_USE, &[mir.O_MOVE], &[0u32]);
+    let s_m1 = h.assign(3, mir.RV_USE, &[mir.O_MOVE], &[1u32]);
+    let res2 = h.loan(2, mir.NF_MUT | mir.NF_RESERVED);
+    let act2 = h.loan(2, mir.NF_MUT);
+    let _ = s_m0;
+    let _ = s_m1;
+    let _ = h.assign(3, mir.RV_USE, &[mir.O_MOVE], &[2u32]);
+    let _ = h.assign(3, mir.RV_USE, &[mir.O_MOVE], &[4u32]);
+    h.block(mir.T_GOTO, &[2u32]);
+    h.drop(0);
+    h.dead(0);
+    // Partial non-init assign tests dest l1.
+    let pw = h.stmt(mir.K_ASSIGN, 1);
+    h.m.stm.rv.as_mut_slice()[pw] = mir.RV_USE;
+    h.m.stm.plo.as_mut_slice()[pw] = fproj;
+    h.m.stm.pn.as_mut_slice()[pw] = 1;
+    h.ops(pw, &[mir.O_CONST], &[NONE]);
+    // Activation tests reservation's borrowed local `n_local[res2]` (l2), even though stm.local == l3.
+    h.activate(3, res2, act2);
+    // Zero-operand RV_REF borrowing l4 via loan record.
+    let l4_loan = h.loan(4, 0);
+    let r4 = h.stmt(mir.K_ASSIGN, 3);
+    h.m.stm.rv.as_mut_slice()[r4] = mir.RV_REF;
+    h.m.stm.flags.as_mut_slice()[r4] = mir.SF_INIT;
+    h.m.stm.loan.as_mut_slice()[r4] = l4_loan;
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    h.ret(NONE);
+
+    let cfg = mir_set.of_body(&h.m, 0);
+    let (mvar, mlv) = mir_live.mlive_of(&h.m, 0, &cfg);
+    debug.assert(mvar.as_slice()[0] == NONE, "drop and dead do not test moved mark");
+    debug.assert(mvar.as_slice()[1] != NONE, "non-init partial write tests moved mark");
+    debug.assert(mvar.as_slice()[2] != NONE, "K_ACTIVATE tests reserved loan place local");
+    debug.assert(mvar.as_slice()[4] != NONE, "RV_REF tests borrowed place local");
+    debug.assert(mlv.outs.find(0, 1) != NONE && mlv.outs.find(0, 2) != NONE && mlv.outs.find(0, 4) != NONE, "tested marks live out of b0");
+    debug.assert(mlv.ins.find(1, 0) == NONE && mlv.ins.find(1, 1) != NONE && mlv.ins.find(1, 2) != NONE, "b1 entry live set");
+
+    // `block_deltas` exact ordering (`born` recorded after `stmt_uses`):
+    // b0:
+    //  s0: l1 = pure[copy l0]        (l0 dies, l1 born)
+    //  s1: l1 = pure[copy l1, copy l1] (`x = f(x)` while l1 live after -> neither dies nor born)
+    //  s2: l2 = pure[copy l1]        (l1 dies, l2 NOT live after -> born NONE)
+    //  s3: l2 = pure[copy l2]        (l2 NOT live after -> l2 dies at s3, born NONE)
+    //  s4: return const
+    let mut g = test_mir_live.body(4, 1);
+    g.block(mir.T_RETURN, &[0u32; 0]);
+    let _ = g.set(1, &[0u32]);
+    let _ = g.set(1, &[1u32, 1]);
+    let _ = g.set(2, &[1u32]);
+    let _ = g.set(2, &[2u32]);
+    g.ret(NONE);
+    let trk = test_mir_live.trk_of(4, &[0u32, 1, 2]);
+    let bd = mir_live.block_deltas(&g.m, 0, trk.as_slice(), 0, &[0u32; 0]);
+    // s3 (`l2 = f(l2)`, l2 dead after): l2 dies, NONE born.
+    let n3 = bd.last_hi.as_slice()[3] - bd.last_lo.as_slice()[3];
+    debug.assert(n3 == 1 && bd.dies.as_slice()[bd.last_lo.as_slice()[3] as usize] == 2 && bd.born.as_slice()[3] == NONE, "x = f(x) dead after dies");
+    // s2 (`l2 = f(l1)`): s3 makes l2 live entering s3 (`after = true`), `def` clears it and `uses` does not set it, so l1 dies and l2 is born.
+    debug.assert(bd.born.as_slice()[2] == 2, "l2 becomes live before s3");
+    let n2 = bd.last_hi.as_slice()[2] - bd.last_lo.as_slice()[2];
+    debug.assert(n2 == 1 && bd.dies.as_slice()[bd.last_lo.as_slice()[2] as usize] == 1, "l1 dies at s2");
+    // s1 (`l1 = f(l1, l1)`, l1 live after s1): neither dies nor born!
+    let n1 = bd.last_hi.as_slice()[1] - bd.last_lo.as_slice()[1];
+    debug.assert(n1 == 0 && bd.born.as_slice()[1] == NONE, "x = f(x) while x live after is neither dies nor born");
+    // s0 (`l1 = f(l0)`, l1 live after s0): l0 dies, l1 born.
+    let n0 = bd.last_hi.as_slice()[0] - bd.last_lo.as_slice()[0];
+    debug.assert(n0 == 1 && bd.dies.as_slice()[bd.last_lo.as_slice()[0] as usize] == 0 && bd.born.as_slice()[0] == 1, "normal def/use delta");
+}
+
+test fn bkinds_ext_queries_and_witnesses() {
+    let src = "import std.cell;\nimport std.core;\nimport std.sync;\nstruct C { pub n: u32 }\nimpl Copy for C {}\nview struct ViewMut { pub r: &mut &u32 }\nstruct Wrap<T> { pub v: T }\nstruct MutCell { pub c: cell.UnsafeCell<u32> }\nenum WitEnum {\n    Ok(u32),\n    Bad { pub f: fn(u32) -> u32 },\n}\nstruct ArrRef { pub a: [(&u32, u32); 2] }\nfn q_refs(a: &u32, b: &mut u32, c: &mut &u32, d: &ViewMut, e: *const &u32, f: *const &mut &u32, g: fn() -> &mut &u32, h: [u32], s: &str, w: Wrap<&u32>) {}\nfn q_frozen(ok: ArrRef, wc: Wrap<MutCell>, en: WitEnum) {}\nfn q_gen<T, V: view, F: Frozen, Fl: Flat>(a: T, b: V, c: F, d: Fl) {}\nfn q_locks<T: view, const K: u32>(gv: sync.MutexGuard<u32, 7>, gp: sync.MutexGuard<T, K>, tv: T, r: &sync.MutexGuard<u32, 7>) {}\nfn main() -> i32 { return 0; }\n";
+    let p = compile(src);
+    let eq = fn_env(&p, "q_refs");
+    // `&ViewMut`: crosses `&`, finds `&mut &u32` inside `view` ADT -> both `holds_mut` and `holds_inner_mut`.
+    let t_vm = param_ty(&p, "q_refs", 3);
+    debug.assert(p.ek.holds_mut(eq, t_vm) && p.ek.holds_inner_mut(eq, t_vm), "`reaches_mut` crosses `&` into view fields");
+    debug.assert(!p.ek.holds_mut(eq, param_ty(&p, "q_refs", 0)) && !p.ek.holds_inner_mut(eq, param_ty(&p, "q_refs", 0)), "`&u32` holds no mut");
+    debug.assert(!p.ek.holds_mut(eq, param_ty(&p, "q_refs", 1)), "`&mut u32` pointee is not ref-like");
+    let t_mmu = param_ty(&p, "q_refs", 2);
+    debug.assert(p.ek.holds_mut(eq, t_mmu) && !p.ek.holds_inner_mut(eq, t_mmu), "`&mut &u32` holds mut, not inner mut");
+    debug.assert(p.ek.is_ref_param(eq, t_mmu) && p.ek.is_clause_param(eq, t_mmu), "`&mut &u32` is ref + clause param");
+    let t_p1 = param_ty(&p, "q_refs", 4);
+    let t_p2 = param_ty(&p, "q_refs", 5);
+    debug.assert(p.ek.holds_mut(eq, t_p1) && !p.ek.holds_inner_mut(eq, t_p1), "`*const &u32` stands for `&mut &u32`");
+    debug.assert(p.ek.holds_mut(eq, t_p2) && p.ek.holds_inner_mut(eq, t_p2), "`*const &mut &u32` has inner mut");
+    debug.assert(!p.ek.is_ref_param(eq, t_p1) && !p.ek.is_clause_param(eq, t_p1), "raw ptr is neither ref nor clause param");
+    debug.assert(p.ek.holds_mut(eq, param_ty(&p, "q_refs", 6)), "`fn() -> &mut &u32` walks Fn.ret");
+
+    // `deref_info` handles ONLY Ref and Ptr (`DK_NONE` for slice, `&str` checked via slice inner `str`, ADT).
+    let tab = &p.sg.cx.tab;
+    debug.assert(bkinds_ext.deref_info(tab, param_ty(&p, "q_refs", 0)).0 == bkinds_ext.DK_SHARED, "`&u32` deref");
+    debug.assert(bkinds_ext.deref_info(tab, param_ty(&p, "q_refs", 1)).0 == bkinds_ext.DK_MUT, "`&mut u32` deref");
+    debug.assert(bkinds_ext.deref_info(tab, t_p1).0 == bkinds_ext.DK_RAW, "`*const` deref");
+    debug.assert(bkinds_ext.deref_info(tab, param_ty(&p, "q_refs", 7)).0 == bkinds_ext.DK_NONE, "slice not derefed");
+    let str_inner = bkinds_ext.deref_info(tab, param_ty(&p, "q_refs", 8)).1;
+    debug.assert(bkinds_ext.deref_info(tab, str_inner).0 == bkinds_ext.DK_NONE, "`str` not derefed");
+    debug.assert(bkinds_ext.deref_info(tab, param_ty(&p, "q_refs", 9)).0 == bkinds_ext.DK_NONE, "ADT not derefed");
+
+    // `Frozen` + `FlatWitness`:
+    let ef = fn_env(&p, "q_frozen");
+    debug.assert(p.ek.is_frozen(ef, param_ty(&p, "q_frozen", 0)), "`[(&u32, u32); 2]` is Frozen");
+    let t_wc = param_ty(&p, "q_frozen", 1);
+    debug.assert(!p.ek.is_frozen(ef, t_wc), "`Wrap<MutCell>` is not Frozen");
+    let w_wc = p.ek.witness_of(ef, t_wc);
+    debug.assert(w_wc != NONE && p.ek.wit_why.as_slice()[w_wc as usize] == bkinds_ext.NF_UNSAFE_CELL, "UnsafeCell reason");
+    debug.assert(text.eq_str(p.ek.wit_path(w_wc), "v.c"), "UnsafeCell path `v.c`");
+    let t_en = param_ty(&p, "q_frozen", 2);
+    let w_en = p.ek.witness_of(ef, t_en);
+    debug.assert(w_en != NONE && p.ek.wit_why.as_slice()[w_en as usize] == bkinds_ext.NF_FN_VALUE, "FnValue reason");
+    debug.assert(text.eq_str(p.ek.wit_path(w_en), "Bad.f"), "Enum variant field path `Bad.f`");
+
+    // Generic bounds in `q_gen`:
+    let eg = fn_env(&p, "q_gen");
+    debug.assert(!p.ek.is_frozen(eg, param_ty(&p, "q_gen", 0)), "unbounded param not Frozen");
+    debug.assert(!p.ek.holds_mut(eg, param_ty(&p, "q_gen", 0)), "unbounded param does not reach mut");
+    debug.assert(p.ek.holds_mut(eg, param_ty(&p, "q_gen", 1)) && p.ek.holds_inner_mut(eg, param_ty(&p, "q_gen", 1)), "view param reaches mut");
+    debug.assert(p.ek.is_frozen(eg, param_ty(&p, "q_gen", 2)), "`T: Frozen` is Frozen");
+    debug.assert(p.ek.is_frozen(eg, param_ty(&p, "q_gen", 3)), "`T: Flat` implies Frozen");
+
+    // `lock_parts`: const value vs const param vs `T: view` param vs behind `&`:
+    let el = fn_env(&p, "q_locks");
+    let (gv_lo, gv_hi) = p.ek.lp_range(el, param_ty(&p, "q_locks", 0));
+    debug.assert(gv_hi - gv_lo == 1 && p.ek.lp_kind.as_slice()[gv_lo] == bkinds_ext.LP_GUARD_VAL && p.ek.lp_data.as_slice()[gv_lo] == 7, "MutexGuard value rank 7");
+    let (gp_lo, gp_hi) = p.ek.lp_range(el, param_ty(&p, "q_locks", 1));
+    debug.assert(gp_hi - gp_lo == 1 && p.ek.lp_kind.as_slice()[gp_lo] == bkinds_ext.LP_GUARD_PARAM && p.ek.lp_data.as_slice()[gp_lo] == 1, "MutexGuard param rank index 1");
+    let (tp_lo, tp_hi) = p.ek.lp_range(el, param_ty(&p, "q_locks", 2));
+    debug.assert(tp_hi - tp_lo == 1 && p.ek.lp_kind.as_slice()[tp_lo] == bkinds_ext.LP_PARAM && p.ek.lp_data.as_slice()[tp_lo] == 0, "`T: view` lock part");
+    let (rp_lo, rp_hi) = p.ek.lp_range(el, param_ty(&p, "q_locks", 3));
+    debug.assert(rp_hi == rp_lo, "reference behind `&` yields no direct lock part");
+}
+
+test fn mir_loans_two_phase_self_borrow_and_cannot_hold() {
+    // Part 1: two-phase activation swaps reserved atom -> active atom and transfers contents/made.
+    // Locals: p0 (&u32), l1 (&mut &u32 view container), l2 (&mut &u32 outer), l3 (&mut &u32 reserved).
+    let mut h = test_mir_live.body(4, 1);
+    for l in 0..4usize { h.m.l_ty.as_mut_slice()[l] = if l == 0 then 1u32 else 3u32; }
+    let d_mut = add_deref_proj(&mut h.m, mir.PJ_DEREF_MUT, 1);
+    let _ = add_deref_proj(&mut h.m, mir.PJ_FIELD, 1);
+    let res0 = push_loan_proj(&mut h.m, 0, 0, 0, 1, NONE, mir.NF_MUT | mir.NF_RESERVED);
+    let res1 = push_loan_proj(&mut h.m, 1, d_mut, 1, 1, NONE, mir.NF_MUT | mir.NF_RESERVED);
+    let act0 = push_loan_proj(&mut h.m, 0, 0, 0, 1, NONE, mir.NF_MUT);
+    let act1 = push_loan_proj(&mut h.m, 1, d_mut, 1, 1, NONE, mir.NF_MUT);
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    // l1 = &mut[RES] l0  -> contents[res0] = {Pb(0)}
+    let s0 = assign_t(&mut h, 1, mir.RV_REF_MUT, &[mir.O_COPY], &[0u32], &[1u32], 3);
+    h.m.stm.loan.as_mut_slice()[s0] = res0;
+    // l3 = &mut[RES] *l1 -> made[res1] = {res0}, contents[res1] = {Pb(0)}
+    let s1 = assign_t(&mut h, 3, mir.RV_REF_MUT, &[mir.O_COPY], &[1u32], &[3u32], 3);
+    h.m.stm.loan.as_mut_slice()[s1] = res1;
+    // Activate res0 -> act0 on l1, res1 -> act1 on l3, and ignore l2 which does not hold res0.
+    h.activate(1, res0, act0);
+    h.activate(3, res1, act1);
+    h.activate(2, res0, act0);
+    h.ret(NONE);
+
+    let ek = synth_ek();
+    let md = empty_diag(1);
+    let mut flow = mir_loans.solve_body(&h.m, &md, &ek, 0, mir_loans.MAX_ROUNDS);
+    debug.assert(!flow.unsolved, "two-phase body solved");
+    let mut st = mir_loans.FlowState.new(flow.ntracked, 4);
+    debug.assert(flow.enter(&h.m, &ek, 0, &mut st), "enter b0");
+    // Step statements sequentially to inspect l1, l2, l3 after activation.
+    for si in 0..5usize { let _ = flow.apply(&h.m, &ek, si, &mut st); }
+    debug.assert(!flow.pool.has(flow.local_o(&st, 1), flow.atoms.of_loan.as_slice()[res0 as usize]), "reserved loan replaced");
+    debug.assert(flow.holds(&h.m, &ek, &st, 1, act0), "active loan held after Activate");
+    debug.assert(!flow.holds(&h.m, &ek, &st, 2, act0), "Activate skips local not holding reserved loan");
+    debug.assert(flow.pool.has(flow.contents.as_slice()[act0 as usize], flow.pb(0)), "Activate copies contents[res] -> contents[act]");
+    debug.assert(flow.pool.has(flow.made.as_slice()[act1 as usize], flow.atoms.of_loan.as_slice()[res0 as usize]), "Activate copies made[res] -> made[act]");
+
+    // Part 2: self-borrowing view stores & `cannot_hold` overlap filtering.
+    // Locals: p0 (&u32), p1 (&mut &u32 view container `o`), l2 (&mut &u32 `o.f0`), l3 (&u32 `o.f1`), l4 (&u32 `o.f0`), l5 (&u32 `*r`).
+    let mut g = test_mir_live.body(6, 2);
+    g.m.l_ty.as_mut_slice()[0] = 1;
+    g.m.l_ty.as_mut_slice()[1] = 3;
+    g.m.l_ty.as_mut_slice()[2] = 3;
+    g.m.l_ty.as_mut_slice()[3] = 1;
+    g.m.l_ty.as_mut_slice()[4] = 1;
+    g.m.l_ty.as_mut_slice()[5] = 1;
+    let pf0 = add_field_proj(&mut g.m, 0, 1);
+    let pf1 = add_field_proj(&mut g.m, 1, 1);
+    let pdr = add_deref_proj(&mut g.m, mir.PJ_DEREF, 1);
+    let pdm = add_deref_proj(&mut g.m, mir.PJ_DEREF_MUT, 1);
+    let mut_o = push_loan_proj(&mut g.m, 1, pf0, 1, 1, NONE, mir.NF_MUT);
+    let disj_o = push_loan_proj(&mut g.m, 1, pf1, 1, 1, NONE, 0);
+    let ovl_o = push_loan_proj(&mut g.m, 1, pf0, 1, 1, NONE, 0);
+    let sub_r = push_loan_proj(&mut g.m, 4, pdr, 1, 1, NONE, 0);
+    g.block(mir.T_RETURN, &[0u32; 0]);
+    let s_mo = assign_t(&mut g, 2, mir.RV_REF_MUT, &[mir.O_COPY], &[1u32], &[3u32], 3);
+    g.m.stm.loan.as_mut_slice()[s_mo] = mut_o;
+    let s_do = assign_t(&mut g, 3, mir.RV_REF, &[mir.O_COPY], &[1u32], &[3u32], 1);
+    g.m.stm.loan.as_mut_slice()[s_do] = disj_o;
+    let s_oo = assign_t(&mut g, 4, mir.RV_REF, &[mir.O_COPY], &[1u32], &[3u32], 1);
+    g.m.stm.loan.as_mut_slice()[s_oo] = ovl_o;
+    let s_sr = assign_t(&mut g, 5, mir.RV_REF, &[mir.O_COPY], &[4u32], &[1u32], 1);
+    g.m.stm.loan.as_mut_slice()[s_sr] = sub_r;
+    // *l2 = agg[l3 (disjoint -> kept), l4 (overlapping -> stripped)]
+    let st_w = assign_t(&mut g, 2, mir.RV_AGG, &[mir.O_COPY, mir.O_COPY], &[3u32, 4], &[1u32, 1], 1);
+    g.m.stm.plo.as_mut_slice()[st_w] = pdm;
+    g.m.stm.pn.as_mut_slice()[st_w] = 1;
+    g.ret(5);
+
+    let fl2 = mir_loans.solve_body(&g.m, &md, &ek, 0, mir_loans.MAX_ROUNDS);
+    let c_mut = fl2.contents.as_slice()[mut_o as usize];
+    debug.assert(fl2.pool.has(c_mut, fl2.atoms.of_loan.as_slice()[disj_o as usize]), "disjoint field borrow kept (self-borrowing)");
+    debug.assert(!fl2.pool.has(c_mut, fl2.atoms.of_loan.as_slice()[ovl_o as usize]), "overlapping field borrow stripped by cannot_hold");
+
+    // Part 3: when `val` also carries `sub_r` (`made[sub_r] = {ovl_o}`, `whole != ovl_o`), `ovl_o` is kept.
+    let o_w = g.m.stm.opd_lo.as_slice()[st_w] as usize;
+    g.m.o_local.as_mut_slice()[o_w] = 4;
+    g.m.o_local.as_mut_slice()[o_w + 1] = 5;
+    let fl3 = mir_loans.solve_body(&g.m, &md, &ek, 0, mir_loans.MAX_ROUNDS);
+    debug.assert(fl3.pool.has(fl3.contents.as_slice()[mut_o as usize], fl3.atoms.of_loan.as_slice()[ovl_o as usize]), "reborrow via made retains overlapping base loan");
+}
+
+test fn mir_loans_store_fits_and_call_reach_val() {
+    // l0: p0 (&mut &u32, clause param), l1: p1 (&u32), l2: &mut l3, l3: &mut &u32 (grown to Pb(0)),
+    // *l2 = p0 sets grown = true and puts Pb(0) into l3; then l4 = &*l2 (passive &* of l2) captures {Pb(0)}
+    // in contents[ln_pas_read]. Call store_fits(ptr=l6 {ln_sh}, val=l4|Pb(1)) strips passive ln_pas_read
+    // from `held`, leaving held={Pb(1)}, while reach(val) traverses ln_pas_read -> Pb(0), flagging MF_CLAUSE(0, [1]).
+    let mut k = test_mir_live.body(9, 2);
+    k.m.l_ty.as_mut_slice()[0] = 3; // p0: &mut &u32 (clause)
+    k.m.l_ty.as_mut_slice()[1] = 1; // p1: &u32
+    k.m.l_ty.as_mut_slice()[2] = 3; // l2: &mut l3
+    k.m.l_ty.as_mut_slice()[3] = 3; // l3: &mut &u32 (starts empty!)
+    k.m.l_ty.as_mut_slice()[4] = 3; // l4: &*l2 (passive borrow capturing Pb(0))
+    k.m.l_ty.as_mut_slice()[5] = 0; // l5: u32
+    k.m.l_ty.as_mut_slice()[6] = 1; // l6: &l5 (ptr with empty contents)
+    k.m.l_ty.as_mut_slice()[7] = 1; // l7: &*p1 (passive)
+    k.m.l_ty.as_mut_slice()[8] = 3; // l8: &l3 created BEFORE grow (only holds ln_read!)
+    let k_dm = add_deref_proj(&mut k.m, mir.PJ_DEREF_MUT, 3);
+    let k_dr = add_deref_proj(&mut k.m, mir.PJ_DEREF, 3);
+    let ln_mut = push_loan_proj(&mut k.m, 3, 0, 0, 3, NONE, mir.NF_MUT);
+    let ln_read = push_loan_proj(&mut k.m, 3, 0, 0, 3, NONE, 0);
+    let ln_pas_read = push_loan_proj(&mut k.m, 2, k_dr, 1, 3, NONE, 0);
+    let ln_sh = push_loan_proj(&mut k.m, 5, 0, 0, 0, NONE, 0);
+    let ln_pas = push_loan_proj(&mut k.m, 1, k_dr, 1, 1, NONE, 0);
+    k.block(mir.T_RETURN, &[0u32; 0]);
+    let s_k = k.konst(3); // 0: l3 = empty
+    k.m.stm.ty.as_mut_slice()[s_k] = 3;
+    let sa = assign_t(&mut k, 2, mir.RV_REF_MUT, &[mir.O_COPY], &[3u32], &[3u32], 3); // 1: l2 = &mut l3
+    k.m.stm.loan.as_mut_slice()[sa] = ln_mut;
+    let sb = assign_t(&mut k, 8, mir.RV_REF, &[mir.O_COPY], &[3u32], &[3u32], 3); // 2: l8 = &l3 (only holds ln_read)
+    k.m.stm.loan.as_mut_slice()[sb] = ln_read;
+    // Grow l3 with Pb(0) AFTER l8 was created: *l2 = copy p0!
+    let sg_w = assign_t(&mut k, 2, mir.RV_USE, &[mir.O_COPY], &[0u32], &[3u32], 3); // 3
+    k.m.stm.plo.as_mut_slice()[sg_w] = k_dm;
+    k.m.stm.pn.as_mut_slice()[sg_w] = 1;
+    // Create passive borrow l4 = &*l2 reading {Pb(0)} through *l2 into contents[ln_pas_read].
+    let sb2 = assign_t(&mut k, 4, mir.RV_REF, &[mir.O_COPY], &[2u32], &[3u32], 3); // 4: l4 = &*l2
+    k.m.stm.loan.as_mut_slice()[sb2] = ln_pas_read;
+    let sc = assign_t(&mut k, 6, mir.RV_REF, &[mir.O_COPY], &[5u32], &[0u32], 1); // 5: l6 = &l5 (ln_sh)
+    k.m.stm.loan.as_mut_slice()[sc] = ln_sh;
+    let sd = assign_t(&mut k, 7, mir.RV_REF, &[mir.O_COPY], &[1u32], &[1u32], 1); // 6: l7 = &*p1 (ln_pas)
+    k.m.stm.loan.as_mut_slice()[sd] = ln_pas;
+    // Add a call reading l4, l6, l7, l8 so all stay live through the block.
+    let _ = assign_t(&mut k, 5, mir.RV_CALL, &[mir.O_COPY, mir.O_COPY, mir.O_COPY, mir.O_COPY], &[4u32, 6, 7, 8], &[3u32, 1, 1, 3], 0);
+    k.ret(5);
+
+    let ek = synth_ek();
+    let md = empty_diag(1);
+    let mut fl = mir_loans.solve_body(&k.m, &md, &ek, 0, mir_loans.MAX_ROUNDS);
+    let mut st = mir_loans.FlowState.new(fl.ntracked, 9);
+    debug.assert(fl.enter(&k.m, &ek, 0, &mut st), "enter k b0");
+    for si in 0..7usize { let _ = fl.apply(&k.m, &ek, si, &mut st); }
+    debug.assert(fl.grown, "deref store grew l3");
+    // 1) CALL_NO_VIEW with ptr=l6 ({ln_sh}) and val=l8 ({ln_read}): only `reach(val)` traverses
+    // grown local `l3 -> Pb(0)`, flagging `MF_OBJECT` instead of `MF_OK`.
+    let ptr_s = fl.local_o(&st, 6);
+    let mf_nv_reach = fl.store_fits(&k.m, &ek, &st, ptr_s, fl.local_o(&st, 8), NONE, mir_loans.CALL_NO_VIEW);
+    debug.assert(mf_nv_reach.kind == mir_loans.MF_OBJECT, "CALL_NO_VIEW reaches grown Pb(0) via reach(val)");
+    // 2) CALL_INTO_VIEW with ptr=l6 and val={ln_pas_read, Pb(1)} strips passive ln_pas_read
+    // from held and traverses `reach(val) -> contents[ln_pas_read] = {Pb(0)}`, yielding `MF_CLAUSE(0, [1])`.
+    let a_pas = fl.atoms.of_loan.as_slice()[ln_pas_read as usize];
+    let sg_p = fl.pool.singleton(a_pas);
+    let pb1 = fl.pb(1);
+    let val_s = fl.pool.tweak(sg_p, NONE, pb1);
+    let mf = fl.store_fits(&k.m, &ek, &st, ptr_s, val_s, NONE, mir_loans.CALL_INTO_VIEW);
+    debug.assert(mf.kind == mir_loans.MF_CLAUSE && mf.param == 0 && mf.add.len() == 1 && (mf.add.as_slice()[0] >> 1) == 1, "call store_fits traverses reach(val) to flag param 0 clause");
+    // Compare CALL_NO_VIEW with only passive loan in `val`: `held` becomes empty after stripping passive, still `MF_OK`!
+    let pas_v = fl.local_o(&st, 7);
+    let mf_p = fl.store_fits(&k.m, &ek, &st, ptr_s, pas_v, NONE, mir_loans.CALL_NO_VIEW);
+    debug.assert(mf_p.kind == mir_loans.MF_OK, "passive & loan stripped from held in store_fits");
+    // Raw pointer target fails with `MF_OBJECT` on non-empty `val`.
+    let raw_v = fl.pool.singleton(pb1);
+    let mf_raw = fl.store_fits(&k.m, &ek, &st, 0, raw_v, NONE, mir_loans.CALL_INTO_VIEW);
+    debug.assert(mf_raw.kind == mir_loans.MF_OBJECT, "unplaced raw pointer target rejects origin");
+}
+
+test fn mir_loans_exact_resolver_on_nonmonotone_shrink() {
+    // Construct CFG `b0 -> b1 (carried) -> b2 (carried)` with loop back `b1 -> b1`? Even simpler:
+    // b0: l2 = copy p0 ({Pb(0)}); l3 = &mut l2 (loan L0); l2 = copy p1 ({Pb(1)}); goto b1 (carried!).
+    // b1: l4 = copy *l3; *l3 = copy p1; goto b2 (carried!).
+    // b2: return l4.
+    // Pass 1 Round 1 (`!grown`): at `l4 = *l3`, `loan_holds(L0)` reads `contents[L0] = {Pb(0)}`, then `*l3 = copy p1` sets `pre[L0] = {Pb(0)}` & `grown = true`, growing `contents[L0]` -> `{Pb(1)}` (`changed = true`).
+    // Pass 1 Round 2 (`grown && watch`): b0 puts `{Pb(1)}` in `l2`, b1 reads `loan_holds(L0) = st.o[l2] = {Pb(1)}`!
+    // Since `!subset(pre[L0]={Pb(0)}, {Pb(1)})`, `short = true`! And since b2 is `carried` in Pass 1, Pass 1 overwrites `l4` to `{Pb(1)}` losing `{Pb(0)}`!
+    // `solve()` re-runs with `exact = true` (`carried` all false), so `b2.entry` accumulates `{Pb(0)}` from Round 1 AND `{Pb(1)}` from Round 2!
+    let mut h = test_mir_live.body(5, 2);
+    for l in 0..5usize { h.m.l_ty.as_mut_slice()[l] = if l == 3 then 3u32 else 1u32; }
+    let dr = add_deref_proj(&mut h.m, mir.PJ_DEREF, 1);
+    let dm = add_deref_proj(&mut h.m, mir.PJ_DEREF_MUT, 1);
+    let _ = dr;
+    let l0 = push_loan_proj(&mut h.m, 2, 0, 0, 1, NONE, mir.NF_MUT);
+    // b0
+    h.block(mir.T_GOTO, &[1u32]);
+    let _ = assign_t(&mut h, 2, mir.RV_USE, &[mir.O_COPY], &[0u32], &[1u32], 1);      // l2 = p0
+    let sr = assign_t(&mut h, 3, mir.RV_REF_MUT, &[mir.O_COPY], &[2u32], &[1u32], 3); // l3 = &mut l2
+    h.m.stm.loan.as_mut_slice()[sr] = l0;
+    let _ = assign_t(&mut h, 2, mir.RV_USE, &[mir.O_COPY], &[1u32], &[1u32], 1); // l2 = p1 (shrink wrt L0's pre!)
+    // b1
+    h.block(mir.T_GOTO, &[2u32]);
+    let s_rd = assign_t(&mut h, 4, mir.RV_USE, &[mir.O_COPY], &[3u32], &[1u32], 1); // l4 = *l3
+    h.m.o_plo.as_mut_slice()[h.m.stm.opd_lo.as_slice()[s_rd] as usize] = dm;
+    h.m.o_pn.as_mut_slice()[h.m.stm.opd_lo.as_slice()[s_rd] as usize] = 1;
+    let s_wr = assign_t(&mut h, 3, mir.RV_USE, &[mir.O_COPY], &[1u32], &[1u32], 1); // *l3 = p1
+    h.m.stm.plo.as_mut_slice()[s_wr] = dm;
+    h.m.stm.pn.as_mut_slice()[s_wr] = 1;
+    // b2
+    h.block(mir.T_RETURN, &[0u32; 0]);
+    h.ret(4);
+
+    let ek = synth_ek();
+    let md = empty_diag(1);
+    let mut fl = mir_loans.solve_body(&h.m, &md, &ek, 0, mir_loans.MAX_ROUNDS);
+    debug.assert(!fl.unsolved && fl.grown && fl.is_exact, "non-monotone shrink triggers two-pass exact solver");
+    let mut st = mir_loans.FlowState.new(fl.ntracked, 5);
+    debug.assert(fl.enter(&h.m, &ek, 2, &mut st), "enter b2");
+    let o4 = fl.local_o(&st, 4);
+    debug.assert(fl.pool.has(o4, fl.pb(0)) && fl.pool.has(o4, fl.pb(1)), "b2 entry joins Round 1 {Pb(0)} and Round 2 {Pb(1)}");
+}
+
+test fn mb_diag_records_e0503_e0504_e0505_and_ret() {
+    let src = "import std.cell;\nimport std.core;\nstruct D { pub id: u32 }\nimpl Drop for D { fn drop(&mut self) {} }\nstruct Pair { pub a: D, pub b: D }\nstruct OwnDrop { pub d: D }\nimpl Drop for OwnDrop { fn drop(&mut self) {} }\nenum Choice { One(D), Num(u32) }\nstruct CellWrap { pub c: cell.UnsafeCell<u32> }\nstatic SD: D = D.{ id: 1 };\nstatic SI: u32 = 1;\nfn take(d: D) -> u32 { return 1; }\nfn mk(id: u32) -> D { return D.{ id: id }; }\nfn ret_from(a: &u32, b: & &u32) -> &u32 from a + copy b { return a; }\nfn p_from(dst: &mut &u32 from src, src: &u32) { *dst = src; }\nfn temp_and_static() -> u32 {\n    let r: &mut u32 = &mut SI;\n    *r = 2;\n    mk(1).id = 3;\n    return *r;\n}\nfn move_findings(p: Pair, o: OwnDrop, e: &Choice) -> u32 {\n    let x = p.a;\n    let y = o.d;\n    let c = SD;\n    let f = fn() -> u32 { return take(mk(1)); };\n    let z = e;\n    return take(x) + take(y) + take(c) + f();\n}\nfn move_behind_cap() {\n    let d = mk(1);\n    let r = &d;\n    let g = fn() -> u32 { return take(*r); };\n    let _ = g();\n}\nfn move_cap_whole() {\n    let d = mk(1);\n    let g = fn() -> u32 { return take(d); };\n    let _ = g();\n}\nfn mut_take(r: &mut u32) -> bool { *r = 3; return true; }\nfn guard_effs(c: Choice, cw: CellWrap) -> u32 {\n    let mut x: u32 = 1;\n    match cw {\n        CellWrap.{ c: _v } if true => {}\n        _ => {}\n    }\n    match c {\n        Choice.Num(n) if (fn() -> bool { x = 2; return true; })() => {}\n        Choice.Num(n) if mut_take(&mut x) => {}\n        _ => {}\n    }\n    return 0;\n}\nfn guard_try_fn(o: Option<bool>) -> Option<u32> {\n    match o {\n        Option.Some(v) if o? => { return Option.Some(1); }\n        _ => { return Option.None; }\n    }\n}\nfn guard_frozen_wit() -> u32 {\n    let cw = CellWrap.{ c: cell.UnsafeCell.{ v: 5 } };\n    match cw {\n        CellWrap.{ c } if true => { return 0; }\n        _ => { return 1; }\n    }\n}\nfn main() -> i32 { return 0; }\n";
+    let p = compile(src);
+    debug.assert(p.diag.bodies() == p.m.bodies(), "diag bodies equal mir bodies");
+    // Ret + declared `from`:
+    let b_ret = p.m.of_decl.as_slice()[item(&p, "ret_from") as usize] as usize;
+    debug.assert(b_ret < p.diag.bodies(), "b_ret ok");
+    debug.assert(p.diag.ret_kind.as_slice()[b_ret] == mir_ext.RET_FROM && p.diag.ret_has_clause.as_slice()[b_ret], "RET_FROM recorded");
+    debug.assert(p.diag.hi(b_ret, mir_ext.DP_RET_FROM) - p.diag.lo(b_ret, mir_ext.DP_RET_FROM) == 2, "two ret_from entries");
+    let b_pf = p.m.of_decl.as_slice()[item(&p, "p_from") as usize] as usize;
+    debug.assert(b_pf < p.diag.bodies(), "b_pf ok");
+    let dc0 = p.diag.lo(b_pf, mir_ext.DP_DECLARED);
+    debug.assert(p.diag.hi(b_pf, mir_ext.DP_DECLARED) == dc0 + 1 && p.diag.dc_target.as_slice()[dc0] == 0 && p.diag.dc_source.as_slice()[dc0] == 1 && !p.diag.dc_copy.as_slice()[dc0], "declared param store clause");
+
+    // E0503 temp_writes + static_borrows:
+    let b_ts = p.m.of_decl.as_slice()[item(&p, "temp_and_static") as usize] as usize;
+    debug.assert(b_ts < p.diag.bodies(), "b_ts ok");
+    debug.assert(p.m.state.as_slice()[b_ts] == mir.S_OK, "temp_and_static builds");
+    debug.assert(p.diag.hi(b_ts, mir_ext.DP_STATIC_BORROW) > p.diag.lo(b_ts, mir_ext.DP_STATIC_BORROW), "static borrow recorded");
+    debug.assert(p.diag.hi(b_ts, mir_ext.DP_TEMP_WRITE) > p.diag.lo(b_ts, mir_ext.DP_TEMP_WRITE), "temporary write recorded");
+
+    // E0504 BM_PART (PF_PATTERN), BM_DROP, BM_STATIC, BM_BEHIND, BM_CAPTURE:
+    let b_mf = p.m.of_decl.as_slice()[item(&p, "move_findings") as usize] as usize;
+    debug.assert(b_mf < p.diag.bodies(), "b_mf ok");
+    debug.assert(p.m.state.as_slice()[b_mf] == mir.S_OK, "move_findings builds");
+    let (bm_lo, bm_hi) = (p.diag.lo(b_mf, mir_ext.DP_BAD_MOVE), p.diag.hi(b_mf, mir_ext.DP_BAD_MOVE));
+    debug.assert(bm_hi - bm_lo == 3, "part + drop + static recorded");
+    debug.assert(p.diag.bm_why.as_slice()[bm_lo] == mir_ext.BM_PART && p.diag.bm_fix.as_slice()[bm_lo] == mir_ext.PF_PATTERN, "Pair.a suggests PF_PATTERN");
+    debug.assert(p.diag.bm_why.as_slice()[bm_lo + 1] == mir_ext.BM_DROP, "OwnDrop.d records BM_DROP");
+    debug.assert(p.diag.bm_why.as_slice()[bm_lo + 2] == mir_ext.BM_STATIC, "SD records BM_STATIC");
+
+    let mut seen_behind = false;
+    let mut seen_cap = false;
+    for b in 0..p.m.bodies() {
+        for r in p.diag.lo(b, mir_ext.DP_BAD_MOVE)..p.diag.hi(b, mir_ext.DP_BAD_MOVE) {
+            if p.diag.bm_why.as_slice()[r] == mir_ext.BM_BEHIND { seen_behind = true; }
+            if p.diag.bm_why.as_slice()[r] == mir_ext.BM_CAPTURE { seen_cap = true; }
+        }
+    }
+    debug.assert(seen_behind && seen_cap, "BM_BEHIND and BM_CAPTURE recorded in closure bodies");
+
+    // E0505 GE_ASSIGN, GE_MUT_BORROW, GE_TRY, GE_BIND + UnsafeCell witness:
+    let b_ge = p.m.of_decl.as_slice()[item(&p, "guard_effs") as usize] as usize;
+    let b_gt = p.m.of_decl.as_slice()[item(&p, "guard_try_fn") as usize] as usize;
+    debug.assert(b_ge < p.diag.bodies() && b_gt < p.diag.bodies(), "b_ge b_gt ok");
+    let mut g_asg = false;
+    let mut g_mut = false;
+    let mut g_try = false;
+    for b in 0..p.m.bodies() {
+        for r in p.diag.lo(b, mir_ext.DP_GUARD_EFF)..p.diag.hi(b, mir_ext.DP_GUARD_EFF) {
+            let k = p.diag.ge_kind.as_slice()[r];
+            if k == mir_ext.GE_ASSIGN { g_asg = true; }
+            if k == mir_ext.GE_MUT_BORROW { g_mut = true; }
+            if k == mir_ext.GE_TRY { g_try = true; }
+        }
+    }
+    debug.assert(g_asg && g_mut && g_try, "guard effects recorded");
+
+    let b_gw = p.m.of_decl.as_slice()[item(&p, "guard_frozen_wit") as usize] as usize;
+    debug.assert(b_gw < p.diag.bodies(), "b_gw ok");
+    let gl = p.diag.lo(b_gw, mir_ext.DP_GUARD_EFF);
+    debug.assert(p.diag.hi(b_gw, mir_ext.DP_GUARD_EFF) > gl && p.diag.ge_kind.as_slice()[gl] == mir_ext.GE_BIND && p.diag.ge_wit_why.as_slice()[gl] == bkinds_ext.NF_UNSAFE_CELL, "GE_BIND carries UnsafeCell witness");
+}

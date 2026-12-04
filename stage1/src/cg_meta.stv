@@ -1,0 +1,973 @@
+// Rank-oriented whole-program call graph builder (`RankGraph`): expands user and built-in
+// bodies, specializes fn-value calls, propagates fn values to fixed point, and condenses SCCs.
+import ast;
+import bkinds;
+import callgraph;
+import cg_ext;
+import cg_flow;
+import cg_meta_flow;
+import cg_meta_st;
+import consteval;
+import decls;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import intern;
+import items;
+import lex;
+import modules;
+import resolve;
+import sigs;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import ir.types;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = cg_meta_st.NONE;
+const UNK: u32 = cg_meta_st.UNK;
+const ERR: u32 = cg_meta_st.ERR;
+
+fn find_local_bind(ix: &inst.In, it: u32, base: usize, c: usize) -> u32 {
+    let off = ix.t.start.as_slice()[ix.tree.tok.as_slice()[c] as usize];
+    let p = ix.sg.cx.parent.as_slice()[c];
+    let mut nodes = [c as% u32, NONE];
+    if p != NONE && ix.tree.kind.as_slice()[p as usize] == node_kinds.KIND_POSTFIX && ix.tree.kids.row(p as usize).len() > 0 && base + ix.tree.kids.row(p as usize)[0] as usize == c {
+        nodes[1] = p;
+    }
+    for pass in 0..2usize {
+        if nodes[pass] == NONE { break; }
+        let (lo, hi) = ix.sg.cx.uses.range(it, (nodes[pass] as usize - base) as% u32);
+        for q in lo..hi {
+            if ix.sg.cx.uses.off.as_slice()[q] != off { continue; }
+            if ix.sg.cx.uses.tag.as_slice()[q] != resolve.TAG_LOCAL { return NONE; }
+            let b = base + ix.sg.cx.uses.target.as_slice()[q] as usize;
+            let bk = ix.tree.kind.as_slice()[b];
+            return if bk == node_kinds.KIND_PARAM || bk == node_kinds.KIND_SELF_PARAM || bk == node_kinds.KIND_PATTERN || bk == node_kinds.KIND_FIELD_PAT then b as% u32 else NONE;
+        }
+    }
+    return NONE;
+}
+
+fn is_paren_wrap(ix: &inst.In, c: usize) -> bool {
+    if ix.tree.kind.as_slice()[c] != node_kinds.KIND_PRIMARY { return false; }
+    let a = ix.tree.tok.as_slice()[c];
+    let z = ix.tree.tok_end.as_slice()[c];
+    return ix.tk(a) == terminals.T_L_PAREN && ix.tree.kids.row(c).len() == 1 && z >= 2 && ix.mate(a) == z - 1 && ix.tk(z - 2) != terminals.T_COMMA;
+}
+
+fn unwrap_core(ix: &inst.In, base: usize, e0: usize) -> usize {
+    let mut cur = e0;
+    loop {
+        let mut c = cur;
+        loop {
+            let ck = ix.tree.kind.as_slice()[c];
+            let cks = ix.tree.kids.row(c);
+            if (ck != node_kinds.KIND_UNARY && ck != node_kinds.KIND_POSTFIX) || cks.len() != 1 { break; }
+            let kid = base + cks[0] as usize;
+            if ix.tree.tok.as_slice()[kid] != ix.tree.tok.as_slice()[c] { break; }
+            c = kid;
+        }
+        if !is_paren_wrap(ix, c) { return c; }
+        cur = base + ix.tree.kids.row(c)[0] as usize;
+    }
+}
+
+fn classify_expr(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, inst_n: u32, cl_lo: &[u32], cl_node: &[u32], it: u32, base: usize, e0: usize, out_nodes: &mut vec.Vec<u32>) -> (u8, u32) {
+    out_nodes.clear();
+    let mut cur = e0;
+    loop {
+        let mut c = cur;
+        loop {
+            let z_end = ix.tree.tok_end.as_slice()[c];
+            if z_end > 0 {
+                let z = z_end - 1;
+                if (ix.fx.co.as_slice()[c] & tc_facts.C_KIND) == tc_facts.C_FN_ITEM {
+                    let fr = inst.row_at(ix, z, tc_facts.T_FN);
+                    if fr != NONE && ix.tk(z) != terminals.T_L_PAREN {
+                        let decl = ix.fx.decl.as_slice()[fr as usize];
+                        let (par, own) = ix.gens(decl);
+                        if par + own == 0 || inst.callee_args_in(ix, tab, &mut s.st, fr as usize, decl, false) {
+                            let mut cargs = vec.Vec::<u32>.new();
+                            if par + own > 0 { cargs.extend_from_slice(s.st.cargs.as_slice()); }
+                            cg_meta_st.fn_targets(s, ix, decl, cargs.as_slice(), &cg_meta_st.EMPTY_U32, inst_n, out_nodes);
+                        }
+                        return if out_nodes.len() > 0 then (cg_meta_st.VK_NODES, 0) else (cg_meta_st.VK_TOP, NONE);
+                    }
+                }
+                if ix.tree.kind.as_slice()[c] == node_kinds.KIND_POSTFIX {
+                    let fr = inst.row_at(ix, z, tc_facts.T_FIELD);
+                    if fr != NONE { return cg_meta_st.classify_field(ix, tab, &mut s.flow, ix.fx.decl.as_slice()[fr as usize], ix.fx.idx.as_slice()[fr as usize]); }
+                }
+            }
+            let ck = ix.tree.kind.as_slice()[c];
+            let cks = ix.tree.kids.row(c);
+            if (ck != node_kinds.KIND_UNARY && ck != node_kinds.KIND_POSTFIX) || cks.len() != 1 { break; }
+            let kid = base + cks[0] as usize;
+            if ix.tree.tok.as_slice()[kid] != ix.tree.tok.as_slice()[c] { break; }
+            c = kid;
+        }
+        let a = ix.tree.tok.as_slice()[c];
+        if ix.tree.kind.as_slice()[c] != node_kinds.KIND_PRIMARY { return (cg_meta_st.VK_TOP, NONE); }
+        if ix.tk(a) == terminals.T_KW_FN {
+            let p = search.lower_bound(cl_lo, a);
+            if p < cl_lo.len() && cl_lo[p] == a {
+                out_nodes.push(cl_node[p]);
+                return (cg_meta_st.VK_NODES, 0);
+            }
+            return (cg_meta_st.VK_TOP, NONE);
+        }
+        if (ix.tk(a) == terminals.T_IDENT || ix.tk(a) == terminals.T_KW_SELF) && ix.tree.tok_end.as_slice()[c] == a + 1 {
+            let b = find_local_bind(ix, it, base, c);
+            if b == NONE { return (cg_meta_st.VK_TOP, NONE); }
+            for ci in 0..s.consts_b.len() {
+                if s.consts_b.as_slice()[ci] == b {
+                    out_nodes.extend_from_slice(s.consts_ns.as_slice()[ci].as_slice());
+                    return (cg_meta_st.VK_NODES, 0);
+                }
+            }
+            return (cg_meta_st.VK_SLOT, s.flow.local_slot(inst_n, b));
+        }
+        if !is_paren_wrap(ix, c) { return (cg_meta_st.VK_TOP, NONE); }
+        cur = base + ix.tree.kids.row(c)[0] as usize;
+    }
+}
+
+fn mark_read_pos(ix: &inst.In, base: usize, lo: usize, pos: &mut [u8], m0: usize, bit: u8) {
+    let mut c = m0;
+    loop {
+        if c >= lo && c - lo < pos.len() { pos[c - lo] = pos[c - lo] | bit; }
+        let ck = ix.tree.kind.as_slice()[c];
+        let cks = ix.tree.kids.row(c);
+        if (ck == node_kinds.KIND_UNARY || ck == node_kinds.KIND_POSTFIX) && cks.len() == 1 {
+            let kid = base + cks[0] as usize;
+            if ix.tree.tok.as_slice()[kid] == ix.tree.tok.as_slice()[c] {
+                c = kid;
+                continue;
+            }
+        }
+        if !is_paren_wrap(ix, c) { break; }
+        c = base + cks[0] as usize;
+    }
+}
+
+fn pack_hint(hint: &vec.Vec<vec.Vec<u32>>, out: &mut vec.Vec<u32>) {
+    out.clear();
+    for p in 0..hint.len() {
+        let row = hint.as_slice()[p].as_slice();
+        if row.len() == 0 { continue; }
+        out.push(p as% u32);
+        out.push(row.len() as% u32);
+        out.extend_from_slice(row);
+    }
+}
+
+fn call_builtin_decl(s: &mut cg_meta_st.State, ix: &inst.In, src: u32, inst_n: u32, decl: u32, tok: u32) {
+    if decl == NONE || (decl as usize) >= ix.ds.decls() { return; }
+    let to = cg_meta_st.get_node(s, ix, decl, &cg_meta_st.EMPTY_U32, &cg_meta_st.EMPTY_U32, inst_n);
+    if to == NONE { return; }
+    cg_meta_st.push_edge(s, src, to, cg_ext.EK_CALL, tok);
+    s.covers.push((src, to, cg_meta_st.COVER_NONE));
+    s.calls.push((src, tok, to));
+}
+
+fn is_binds_drop(ix: &inst.In, k: u8, a: u32) -> bool {
+    if k == node_kinds.KIND_PARAM || k == node_kinds.KIND_SELF_PARAM { return true; }
+    if k == node_kinds.KIND_FIELD_PAT { return ix.tk(a) == terminals.T_IDENT && ix.tk(a + 1) != terminals.T_COLON; }
+    if k != node_kinds.KIND_PATTERN { return false; }
+    if ix.tk(a) == terminals.T_KW_MUT { return ix.tk(a + 1) == terminals.T_IDENT; }
+    if ix.tk(a) != terminals.T_IDENT { return false; }
+    let e = consteval.path_end(ix.t, a);
+    return e == a && ix.tk(e + 1) != terminals.T_L_PAREN && ix.tk(e + 1) != terminals.T_DOT_L_BRACE;
+}
+
+fn made_drop_row(ix: &inst.In, r: usize) -> (u32, u32) {
+    let k = ix.fx.kind.as_slice()[r];
+    let tok = ix.fx.tok.as_slice()[r];
+    let paren = ix.tk(tok) == terminals.T_L_PAREN;
+    let call = (k == tc_facts.T_FN && paren) || k == tc_facts.T_METHOD || k == tc_facts.T_TRAIT || k == tc_facts.T_OP || k == tc_facts.T_BUILTIN || k == tc_facts.T_FN_VALUE || k == tc_facts.T_NEXT;
+    if !call && k != tc_facts.T_VARIANT && k != tc_facts.T_STRUCT { return (NONE, NONE); }
+    let v = ix.fx.val.as_slice()[r];
+    return (if v == NONE then UNK else v, if paren then cg_meta_st.callee_tok(ix, tok) else tok);
+}
+
+fn record_drop_cand(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, o: u32, gty: u32, site: u32, dead: bool, d_own: &mut vec.Vec<u32>, d_ty: &mut vec.Vec<u32>, d_site: &mut vec.Vec<u32>, d_dead: &mut vec.Vec<bool>) {
+    if gty == NONE || gty == UNK || gty == ERR { return; }
+    let gtag = tab.tag_of(gty);
+    if (gty as usize) < tab.len() && gtag != types.TK_ADT && gtag != types.TK_TUPLE && gtag != types.TK_ARRAY && gtag != types.TK_PARAM { return; }
+    let ty = ix.sub_in(tab, &mut s.st, gty);
+    if ty == UNK || ty == ERR || ty == NONE || (ty as usize) >= tab.len() { return; }
+    let tag = tab.tag_of(ty);
+    if tag != types.TK_ADT && tag != types.TK_TUPLE && tag != types.TK_ARRAY && tag != types.TK_PARAM { return; }
+    let b = inst.kinds_in(ix.sg, ix.ds, md, tab, tq, bk, ty);
+    if (b & bkinds.B_KNOWN) == 0 || (b & bkinds.B_DROP) == 0 { return; }
+    d_own.push(o);
+    d_ty.push(ty);
+    d_site.push(site);
+    d_dead.push(dead);
+}
+
+fn collect_closures(s: &mut cg_meta_st.State, ix: &inst.In, nty: &[u32], n: u32, base: usize, lo: usize, top: usize, cl_lo: &mut vec.Vec<u32>, cl_hi: &mut vec.Vec<u32>, cl_node: &mut vec.Vec<u32>, cl_up: &mut vec.Vec<u32>, cl_fty: &mut vec.Vec<u32>) {
+    let mut keys = vec.Vec::<u64>.new();
+    let mut his = vec.Vec::<u32>.new();
+    let mut cl_rows = vec.Vec::<u32>.new();
+    let mut is_sp = vec.Vec::<bool>.new();
+    for r in lo..top {
+        let k = ix.tree.kind.as_slice()[r];
+        let a = ix.tree.tok.as_slice()[r];
+        let lit = k == node_kinds.KIND_PRIMARY && ix.tk(a) == terminals.T_KW_FN;
+        let sp = k == node_kinds.KIND_STMT && ix.tk(a) == terminals.T_KW_SPAWN;
+        if !lit && !sp { continue; }
+        let z = ix.tree.tok_end.as_slice()[r];
+        keys.push(search.pair(a, 0xffff_ffff - z));
+        his.push(z);
+        cl_rows.push(r as% u32);
+        is_sp.push(sp);
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let lib = s.ag.lib.as_slice()[n as usize];
+    let mut tmp_p = vec.Vec::<u32>.new();
+    for j in 0..perm.len() {
+        let i = perm.as_slice()[j] as usize;
+        let a = (keys.as_slice()[i] >> 32) as% u32;
+        let row_r = cl_rows.as_slice()[i] as usize;
+        let sp = is_sp.as_slice()[i];
+        if !sp { cg_meta_st.ast_params_of(ix, base, row_r, &mut tmp_p); } else { tmp_p.clear(); }
+        let cn = cg_meta_st.push_node(s, NONE, a, callgraph.NK_CLOSURE, n, NONE, n, lib, &cg_meta_st.EMPTY_U32, j as% u32, tmp_p.as_slice());
+        let mut up = if j == 0 then NONE else (j - 1) as% u32;
+        while up != NONE && cl_hi.as_slice()[up as usize] <= a { up = cl_up.as_slice()[up as usize]; }
+        cl_lo.push(a);
+        cl_hi.push(his.as_slice()[i]);
+        cl_node.push(cn);
+        cl_up.push(up);
+        cl_fty.push(if sp then NONE else nty[row_r]);
+    }
+}
+
+fn eval_const_ifs(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, n: u32, base: usize, lo: usize, top: usize, cl_lo: &[u32], cl_hi: &[u32], cl_node: &[u32], cl_up: &[u32], d_own: &mut vec.Vec<u32>, d_lo: &mut vec.Vec<u32>, d_hi: &mut vec.Vec<u32>) {
+    let mut tk_ans = vec.Vec::<bool>.new();
+    let mut unk = false;
+    for r in lo..top {
+        let k = ix.tree.kind.as_slice()[r];
+        let ks = ix.tree.kids.row(r);
+        if (k != node_kinds.KIND_IF_STMT && k != node_kinds.KIND_IF_EXPR) || ks.len() < 2 { continue; }
+        let (form, neg, qr) = inst.cond_form(ix, base, base + ks[0] as usize);
+        if form == inst.CF_NONE { continue; }
+        let mut tv = form == inst.CF_TRUE;
+        if form == inst.CF_DROP {
+            let dr_t = ix.sub_in(tab, &mut s.st, ix.fx.ty.as_slice()[qr as usize]);
+            if dr_t == NONE || dr_t == ERR || dr_t == UNK {
+                unk = true;
+                continue;
+            }
+            let b = inst.kinds_in(ix.sg, ix.ds, md, tab, tq, bk, dr_t);
+            if b & bkinds.B_KNOWN == 0 {
+                unk = true;
+                continue;
+            }
+            tv = (b & bkinds.B_DROP) != 0;
+        }
+        let ans = tv != neg;
+        tk_ans.push(ans);
+        let dead_arm = if ans then 2usize else 1usize;
+        if dead_arm < ks.len() {
+            let arm_r = base + ks[dead_arm] as usize;
+            d_own.push(cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, ix.tree.tok.as_slice()[r]));
+            d_lo.push(ix.tree.tok.as_slice()[arm_r]);
+            d_hi.push(ix.tree.tok_end.as_slice()[arm_r]);
+        }
+    }
+    if unk {
+        tk_ans.clear();
+        d_own.clear();
+        d_lo.clear();
+        d_hi.clear();
+    }
+    s.taken_rows.as_mut_slice()[n as usize].extend_from_slice(tk_ans.as_slice());
+}
+
+fn mark_nonfn_becomes_fn(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, owner: u32, holder_node: usize, ps: &[u32]) {
+    let mut binds = vec.Vec::<u32>.new();
+    binds.extend_from_slice(s.node_pbinds.as_slice()[holder_node].as_slice());
+    for j in 0..ps.len() {
+        if j >= binds.len() { break; }
+        let pt = ps[j];
+        if (pt as usize) < tab.len() && tab.tag_of(pt) != types.TK_FN {
+            let sub = ix.sub_in(tab, &mut s.st, pt);
+            if cg_flow.is_fn_ty(tab, sub) {
+                let slot = s.flow.local_slot(owner, binds.as_slice()[j]);
+                s.flow.s_top.as_mut_slice()[slot as usize] = true;
+            }
+        }
+    }
+}
+
+fn fill_pos(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, loc: &[u32], lo: usize, top: usize, base: usize, n: u32, cl_lo: &[u32], cl_hi: &[u32], cl_node: &[u32], cl_up: &[u32], d_own: &[u32], d_lo: &[u32], d_hi: &[u32], pos: &mut [u8], simple_lets: &mut vec.Vec<u32>) {
+    for r in lo..top + 1 {
+        let tok = ix.tree.tok.as_slice()[r];
+        let o = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, tok);
+        let dead = cg_flow.is_dead_at(d_own, d_lo, d_hi, o, tok);
+        if dead { continue; }
+        let k = ix.tree.kind.as_slice()[r];
+        let ks = ix.tree.kids.row(r);
+        if k == node_kinds.KIND_STMT && ix.tk(tok) == terminals.T_KW_RETURN && ks.len() > 0 {
+            mark_read_pos(ix, base, lo, pos, base + ks[ks.len() - 1] as usize, cg_meta_st.POS_READ);
+        } else if k == node_kinds.KIND_STMT && ix.tk(tok) == terminals.T_KW_LET && ks.len() > 0 {
+            let pat = base + ks[0] as usize;
+            let init = base + ks[ks.len() - 1] as usize;
+            if ks.len() >= 2 { mark_read_pos(ix, base, lo, pos, init, cg_meta_st.POS_READ); }
+            if ix.tree.kind.as_slice()[pat] == node_kinds.KIND_PATTERN {
+                let pa = ix.tree.tok.as_slice()[pat];
+                let pz = ix.tree.tok_end.as_slice()[pat];
+                let id_tok = if ix.tk(pa) == terminals.T_KW_MUT then pa + 1 else pa;
+                if pz == id_tok + 1 && ix.tk(id_tok) == terminals.T_IDENT && cg_meta_st.fnish_ty(s, ix, tab, loc[pat]) {
+                    simple_lets.push(pat as% u32);
+                }
+            }
+        } else if k == node_kinds.KIND_EXPR_STMT && ks.len() >= 3 && ix.tk(ix.tree.tok.as_slice()[base + ks[1] as usize]) == terminals.T_EQ {
+            mark_read_pos(ix, base, lo, pos, base + ks[0] as usize, cg_meta_st.POS_TARGET);
+            mark_read_pos(ix, base, lo, pos, base + ks[2] as usize, cg_meta_st.POS_READ);
+        } else if k == node_kinds.KIND_STRUCT_LIT && inst.row_at(ix, tok, tc_facts.T_STRUCT) != NONE {
+            for j in 0..ks.len() { mark_read_pos(ix, base, lo, pos, base + ks[j] as usize, cg_meta_st.POS_READ); }
+        } else if k == node_kinds.KIND_POSTFIX && ks.len() > 0 {
+            let prim = base + ks[0] as usize;
+            let prim_end = ix.tree.tok_end.as_slice()[prim] - 1;
+            let end = ix.tree.tok_end.as_slice()[r] - 1;
+            let mut p = prim_end + 1;
+            while p <= end {
+                let tkp = ix.tk(p);
+                if tkp == terminals.T_L_BRACKET || tkp == terminals.T_DOT_L_BRACE {
+                    p = ix.mate(p) + 1;
+                    continue;
+                }
+                if tkp != terminals.T_L_PAREN {
+                    p = p + 1;
+                    continue;
+                }
+                let lp = p;
+                p = ix.mate(lp) + 1;
+                let lp_own = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, lp);
+                if cg_flow.is_dead_at(d_own, d_lo, d_hi, lp_own, lp) { continue; }
+                for j in 1..ks.len() {
+                    let ak = base + ks[j] as usize;
+                    if ix.tree.tok.as_slice()[ak] == lp + 1 && ix.tree.kind.as_slice()[ak] == node_kinds.KIND_ARGS {
+                        let aks = ix.tree.kids.row(ak);
+                        for ai in 0..aks.len() { mark_read_pos(ix, base, lo, pos, base + aks[ai] as usize, cg_meta_st.POS_READ); }
+                    }
+                }
+                if lp == prim_end + 1 && inst.row_at(ix, lp, tc_facts.T_FN_VALUE) != NONE && s.ag.decl.as_slice()[n as usize] != s.locks.run_queued {
+                    mark_read_pos(ix, base, lo, pos, prim, cg_meta_st.POS_READ);
+                }
+            }
+        }
+    }
+}
+
+fn local_use_escapable(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, loc: &[u32], n: u32, it: u32, base: usize, lo: usize, cl_lo: &[u32], cl_hi: &[u32], cl_node: &[u32], cl_up: &[u32], d_own: &[u32], d_lo: &[u32], d_hi: &[u32], pos: &[u8], u: usize) -> u32 {
+    if ix.sg.cx.uses.tag.as_slice()[u] != resolve.TAG_LOCAL { return NONE; }
+    let b = base + ix.sg.cx.uses.target.as_slice()[u] as usize;
+    let bk_u = ix.tree.kind.as_slice()[b];
+    if (bk_u != node_kinds.KIND_PARAM && bk_u != node_kinds.KIND_SELF_PARAM && bk_u != node_kinds.KIND_PATTERN && bk_u != node_kinds.KIND_FIELD_PAT) || !cg_meta_st.fnish_ty(s, ix, tab, loc[b]) { return NONE; }
+    let mut un = base + (ix.sg.cx.uses.key.as_slice()[u] & 0xffff_ffff) as usize;
+    if ix.tree.kind.as_slice()[un] == node_kinds.KIND_POSTFIX && ix.tree.kids.row(un).len() > 0 {
+        let h = base + ix.tree.kids.row(un)[0] as usize;
+        if ix.t.start.as_slice()[ix.tree.tok.as_slice()[h] as usize] == ix.sg.cx.uses.off.as_slice()[u] { un = h; }
+    }
+    let ua = ix.tree.tok.as_slice()[un];
+    if cg_flow.is_dead_at(d_own, d_lo, d_hi, cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, ua), ua) { return NONE; }
+    let plain = ix.tree.kind.as_slice()[un] == node_kinds.KIND_PRIMARY && ix.t.start.as_slice()[ua as usize] == ix.sg.cx.uses.off.as_slice()[u] && ix.tree.tok_end.as_slice()[un] == ua + 1 && ix.tk(ua) != terminals.T_FMT_LIT;
+    if plain && un >= lo && pos[un - lo] != 0 { return NONE; }
+    return b as% u32;
+}
+
+fn add_set(set_b: &mut vec.Vec<u32>, set_e: &mut vec.Vec<u32>, set_cnt: &mut vec.Vec<u32>, lb: u32, re: u32, delta: u32) {
+    for x in 0..set_b.len() {
+        if set_b.as_slice()[x] == lb {
+            let cv = set_cnt.as_slice()[x] + delta;
+            set_cnt.as_mut_slice()[x] = cv;
+            return;
+        }
+    }
+    set_b.push(lb);
+    set_e.push(re);
+    set_cnt.push(delta);
+}
+
+fn seed_consts(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, loc: &[u32], nty: &[u32], n: u32, it: u32, base: usize, lo: usize, top: usize, cl_lo: &[u32], cl_node: &[u32], d_own: &[u32], d_lo: &[u32], d_hi: &[u32], cl_hi: &[u32], cl_up: &[u32], pos: &[u8], simple_sorted: &[u32]) {
+    s.consts_b.clear();
+    s.consts_ns.clear();
+    let mut sp_slice = vec.Vec::<u32>.new();
+    sp_slice.extend_from_slice(s.ss.row(n as usize));
+    let mut si: usize = 0;
+    while si + 1 < sp_slice.len() {
+        let p = sp_slice.as_slice()[si] as usize;
+        let cnt = sp_slice.as_slice()[si + 1] as usize;
+        if p < s.node_pbinds.as_slice()[n as usize].len() && cnt > 0 && si + 2 + cnt <= sp_slice.len() {
+            let pbind = s.node_pbinds.as_slice()[n as usize].as_slice()[p];
+            cg_meta_st.set_const(s, pbind, &sp_slice.as_slice()[si + 2..si + 2 + cnt]);
+        }
+        si = si + 2 + cnt;
+    }
+    let mut set_b = vec.Vec::<u32>.new();
+    let mut set_e = vec.Vec::<u32>.new();
+    let mut set_cnt = vec.Vec::<u32>.new();
+    for r in lo..top + 1 {
+        let tok = ix.tree.tok.as_slice()[r];
+        let o = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, tok);
+        if cg_flow.is_dead_at(d_own, d_lo, d_hi, o, tok) { continue; }
+        let k = ix.tree.kind.as_slice()[r];
+        let ks = ix.tree.kids.row(r);
+        let mut lb = NONE;
+        let mut re = NONE;
+        if k == node_kinds.KIND_STMT && ix.tk(tok) == terminals.T_KW_LET && ks.len() >= 1 && search.contains(simple_sorted, (base + ks[0] as usize) as% u32) {
+            lb = (base + ks[0] as usize) as% u32;
+            if ks.len() >= 2 { re = (base + ks[ks.len() - 1] as usize) as% u32; }
+        } else if k == node_kinds.KIND_EXPR_STMT && ks.len() >= 3 && ix.tk(ix.tree.tok.as_slice()[base + ks[1] as usize]) == terminals.T_EQ && cg_meta_st.fnish_ty(s, ix, tab, nty[base + ks[2] as usize]) {
+            let c = unwrap_core(ix, base, base + ks[0] as usize);
+            if ix.tree.kind.as_slice()[c] == node_kinds.KIND_PRIMARY && (ix.tk(ix.tree.tok.as_slice()[c]) == terminals.T_IDENT || ix.tk(ix.tree.tok.as_slice()[c]) == terminals.T_KW_SELF) && ix.tree.tok_end.as_slice()[c] == ix.tree.tok.as_slice()[c] + 1 {
+                lb = find_local_bind(ix, it, base, c);
+                re = (base + ks[2] as usize) as% u32;
+            }
+        }
+        if lb != NONE { add_set(&mut set_b, &mut set_e, &mut set_cnt, lb, re, 1); }
+    }
+    let ulo = search.lower_bound(ix.sg.cx.uses.key.as_slice(), search.pair(it, (lo - base) as% u32));
+    let uhi = search.lower_bound(ix.sg.cx.uses.key.as_slice(), search.pair(it, (top + 1 - base) as% u32));
+    for u in ulo..uhi {
+        let esc = local_use_escapable(s, ix, tab, loc, n, it, base, lo, cl_lo, cl_hi, cl_node, cl_up, d_own, d_lo, d_hi, pos, u);
+        if esc != NONE { add_set(&mut set_b, &mut set_e, &mut set_cnt, esc, NONE, 2); }
+    }
+    for r in lo..top {
+        let k = ix.tree.kind.as_slice()[r];
+        if (k != node_kinds.KIND_PATTERN && k != node_kinds.KIND_FIELD_PAT) || ix.fx.bm.as_slice()[r] == tc_facts.BM_NONE { continue; }
+        let rt = ix.tree.tok.as_slice()[r];
+        if cg_flow.is_dead_at(d_own, d_lo, d_hi, cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, rt), rt) || !cg_meta_st.fnish_ty(s, ix, tab, loc[r]) { continue; }
+        if !search.contains(s.node_pbinds.as_slice()[n as usize].as_slice(), r as% u32) && !search.contains(simple_sorted, r as% u32) {
+            add_set(&mut set_b, &mut set_e, &mut set_cnt, r as% u32, NONE, 2);
+        }
+    }
+    let mut nodes_buf = vec.Vec::<u32>.new();
+    for x in 0..set_b.len() {
+        let lb = set_b.as_slice()[x];
+        cg_meta_st.drop_const(s, lb);
+        if set_cnt.as_slice()[x] == 1 && set_e.as_slice()[x] != NONE {
+            let e = set_e.as_slice()[x] as usize;
+            let c = unwrap_core(ix, base, e);
+            let ze = ix.tree.tok_end.as_slice()[c];
+            let a = ix.tree.tok.as_slice()[c];
+            let is_cl = ix.tree.kind.as_slice()[c] == node_kinds.KIND_PRIMARY && ix.tk(a) == terminals.T_KW_FN;
+            let is_fn = ze > 0 && (ix.fx.co.as_slice()[c] & tc_facts.C_KIND) == tc_facts.C_FN_ITEM && ix.tk(ze - 1) != terminals.T_L_PAREN;
+            if (is_cl || is_fn) && classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, e, &mut nodes_buf).0 == cg_meta_st.VK_NODES && nodes_buf.len() > 0 {
+                cg_meta_st.set_const(s, lb, nodes_buf.as_slice());
+            }
+        }
+    }
+}
+
+fn scan_postfix_calls(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, tq: &tc_traits.Tq, nty: &[u32], n: u32, it: u32, base: usize, r: usize, cl_lo: &[u32], cl_hi: &[u32], cl_node: &[u32], cl_up: &[u32], d_own: &[u32], d_lo: &[u32], d_hi: &[u32], started_toks: &mut vec.Vec<u32>, field_toks: &mut vec.Vec<u32>, field_rows: &mut vec.Vec<u32>, field_called: &mut vec.Vec<bool>) {
+    let ks = ix.tree.kids.row(r);
+    if ks.len() == 0 { return; }
+    let prim = base + ks[0] as usize;
+    let prim_end = ix.tree.tok_end.as_slice()[prim] - 1;
+    let end = ix.tree.tok_end.as_slice()[r] - 1;
+    let mut p = prim_end + 1;
+    let mut hint = vec.Vec::<vec.Vec<u32>>.new();
+    let mut packed_hint = vec.Vec::<u32>.new();
+    let mut vs_args = vec.Vec::<cg_meta_st.SiteArg>.new();
+    let mut nodes_buf = vec.Vec::<u32>.new();
+    let mut targets_buf = vec.Vec::<u32>.new();
+    let mut an = vec.Vec::<u32>.new();
+    while p <= end {
+        let tkp = ix.tk(p);
+        if tkp == terminals.T_L_BRACKET || tkp == terminals.T_DOT_L_BRACE {
+            p = ix.mate(p) + 1;
+            continue;
+        }
+        if tkp != terminals.T_L_PAREN {
+            let fr = inst.row_at(ix, p, tc_facts.T_FIELD);
+            let p_dead = cg_flow.is_dead_at(d_own, d_lo, d_hi, cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, p), p);
+            if !p_dead && fr != NONE && cg_meta_st.classify_field(ix, tab, &mut s.flow, ix.fx.decl.as_slice()[fr as usize], ix.fx.idx.as_slice()[fr as usize]).0 == cg_meta_st.VK_SLOT {
+                field_toks.push(p);
+                field_rows.push(r as% u32);
+                field_called.push(ix.tk(p + 1) == terminals.T_L_PAREN && inst.row_at(ix, p + 1, tc_facts.T_FN_VALUE) != NONE);
+            }
+            p = p + 1;
+            continue;
+        }
+        let lp = p;
+        p = ix.mate(lp) + 1;
+        let lp_own = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, lp);
+        let dead = cg_flow.is_dead_at(d_own, d_lo, d_hi, lp_own, lp);
+        let mut args_node = NONE as usize;
+        for j in 1..ks.len() {
+            let ak = base + ks[j] as usize;
+            if ix.tree.tok.as_slice()[ak] == lp + 1 && ix.tree.kind.as_slice()[ak] == node_kinds.KIND_ARGS { args_node = ak; }
+        }
+        let r_fn = inst.row_at(ix, lp, tc_facts.T_FN);
+        if !dead && args_node != NONE as usize {
+            let aks = ix.tree.kids.row(args_node);
+            if r_fn != NONE && ix.fx.decl.as_slice()[r_fn as usize] == s.locks.thread_start && s.locks.thread_start != NONE {
+                if aks.len() > 0 {
+                    let a0 = unwrap_core(ix, base, base + aks[0] as usize);
+                    let a0_t = ix.tree.tok.as_slice()[a0];
+                    if ix.tree.kind.as_slice()[a0] == node_kinds.KIND_PRIMARY && ix.tk(a0_t) == terminals.T_KW_FN {
+                        let _ = cg_flow.push_unique_u32(started_toks, a0_t);
+                    }
+                }
+            }
+        }
+        let seg = cg_meta_st.callee_tok(ix, lp);
+        let vr = inst.row_at(ix, lp, tc_facts.T_FN_VALUE);
+        if vr != NONE {
+            if dead || s.ag.decl.as_slice()[n as usize] == s.locks.run_queued { continue; }
+            let fr = if lp > 0 then inst.row_at(ix, lp - 1, tc_facts.T_FIELD) else NONE;
+            let mut cvk = cg_meta_st.VK_TOP;
+            let mut cvid = NONE;
+            nodes_buf.clear();
+            if fr != NONE {
+                let (rk, rid) = cg_meta_st.classify_field(ix, tab, &mut s.flow, ix.fx.decl.as_slice()[fr as usize], ix.fx.idx.as_slice()[fr as usize]);
+                cvk = rk;
+                cvid = rid;
+            } else if seg == prim_end {
+                let (rk, rid) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, prim, &mut nodes_buf);
+                cvk = rk;
+                cvid = rid;
+            }
+            let vty = ix.sub_in(tab, &mut s.st, ix.fx.ty.as_slice()[vr as usize]);
+            let tb = cg_meta_st.table_for(s, tab, vty);
+            vs_args.clear();
+            if args_node != NONE as usize {
+                let aks = ix.tree.kids.row(args_node);
+                for j in 0..aks.len() {
+                    let ae = base + aks[j] as usize;
+                    if !cg_meta_st.fnish_ty(s, ix, tab, nty[ae]) { continue; }
+                    let (avk, avid) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, ae, &mut an);
+                    let mut cp_n = vec.Vec::<u32>.with_capacity(an.len());
+                    cp_n.extend_from_slice(an.as_slice());
+                    vs_args.push(cg_meta_st.SiteArg.{ idx: j as% u32, vk: avk, vid: avid, nodes: cp_n });
+                }
+            }
+            let mut vc_n = vec.Vec::<u32>.with_capacity(nodes_buf.len());
+            vc_n.extend_from_slice(nodes_buf.as_slice());
+            s.sites.push(cg_meta_st.ValueSite.{ src: lp_own, table: tb, vk: cvk, vid: cvid, nodes: vc_n, args: vs_args, site: seg, tok: lp, full: true });
+            vs_args = vec.Vec::<cg_meta_st.SiteArg>.new();
+            continue;
+        }
+        if inst.row_at(ix, lp, tc_facts.T_VARIANT) != NONE { continue; }
+        let mut dr = r_fn;
+        let mut dt = lp;
+        let mut cover = cg_meta_st.COVER_ALL;
+        let mut offset: u32 = 0;
+        let mut recv = false;
+        let mut is_builtin = false;
+        if dr == NONE {
+            dr = inst.row_at(ix, lp, tc_facts.T_TRAIT);
+            if dr != NONE { cover = if ix.tk(lp) == terminals.T_L_PAREN then cg_meta_st.COVER_ALL else cg_meta_st.COVER_NONE; }
+        }
+        if dr == NONE && seg != lp {
+            dr = inst.row_at(ix, seg, tc_facts.T_METHOD);
+            if dr != NONE {
+                dt = seg;
+                cover = cg_meta_st.COVER_ARGS;
+                offset = 1;
+                recv = true;
+            } else if inst.row_at(ix, seg, tc_facts.T_BUILTIN) != NONE || inst.row_at(ix, lp, tc_facts.T_BIFN) != NONE {
+                dt = if inst.row_at(ix, seg, tc_facts.T_BUILTIN) != NONE then seg else lp;
+                is_builtin = true;
+            }
+        } else if dr == NONE && inst.row_at(ix, lp, tc_facts.T_BIFN) != NONE {
+            is_builtin = true;
+        }
+        if dr != NONE && !is_builtin {
+            hint.clear();
+            vs_args.clear();
+            if !dead && args_node != NONE as usize {
+                let aks = ix.tree.kids.row(args_node);
+                for j in 0..aks.len() {
+                    let ae = base + aks[j] as usize;
+                    if !cg_meta_st.fnish_ty(s, ix, tab, nty[ae]) { continue; }
+                    let idx_a = (j as% u32) + offset;
+                    let (avk, avid) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, ae, &mut an);
+                    if avk == cg_meta_st.VK_NODES && an.len() > 0 {
+                        while hint.len() <= idx_a as usize { hint.push(vec.Vec::<u32>.new()); }
+                        let p_h = sort.sort_perm(an.as_slice());
+                        let slot_h = &mut hint.as_mut_slice()[idx_a as usize];
+                        for x in 0..p_h.len() { let _ = cg_flow.push_unique_u32(slot_h, an.as_slice()[p_h.as_slice()[x] as usize]); }
+                    }
+                    let mut cp_n = vec.Vec::<u32>.with_capacity(an.len());
+                    cp_n.extend_from_slice(an.as_slice());
+                    vs_args.push(cg_meta_st.SiteArg.{ idx: idx_a, vk: avk, vid: avid, nodes: cp_n });
+                }
+            }
+            pack_hint(&hint, &mut packed_hint);
+            let cd = ix.fx.decl.as_slice()[dr as usize];
+            let no_u32 = cg_meta_st.EMPTY_U32;
+            cg_meta_st.resolve_and_emit_call(s, ix, tab, tq, n, lp_own, dr as usize, cd, dt, seg, recv, true, if dead then &no_u32 else packed_hint.as_slice(), cover, dead, &mut targets_buf);
+            if !dead {
+                for ti in 0..targets_buf.len() {
+                    let tn = targets_buf.as_slice()[ti];
+                    let np = s.node_pbinds.as_slice()[tn as usize].len();
+                    for ai in 0..vs_args.len() {
+                        let sa = &vs_args.as_slice()[ai];
+                        if (sa.idx as usize) < np {
+                            let pslot = s.flow.local_slot(tn, s.node_pbinds.as_slice()[tn as usize].as_slice()[sa.idx as usize]);
+                            s.flow.add_rhs(pslot, sa.vk, sa.vid, sa.nodes.as_slice());
+                        }
+                    }
+                }
+            }
+        } else if !dead && (is_builtin || dr == NONE) && args_node != NONE as usize {
+            let aks = ix.tree.kids.row(args_node);
+            for j in 0..aks.len() {
+                let ae = base + aks[j] as usize;
+                let aty = ix.sub_in(tab, &mut s.st, nty[ae]);
+                if !cg_meta_st.fnish_ty(s, ix, tab, nty[ae]) { continue; }
+                let (avk, avid) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, ae, &mut an);
+                let mut cp_n = vec.Vec::<u32>.with_capacity(an.len());
+                cp_n.extend_from_slice(an.as_slice());
+                let tb_f = cg_meta_st.table_for(s, tab, aty);
+                s.sites.push(cg_meta_st.ValueSite.{ src: lp_own, table: tb_f, vk: avk, vid: avid, nodes: cp_n, args: vec.Vec::<cg_meta_st.SiteArg>.new(), site: dt, tok: dt, full: false });
+            }
+        }
+    }
+}
+
+fn emit_spawn(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, n: u32, cn: u32, maker: u32, tok: u32) {
+    cg_meta_st.push_edge(s, maker, cn, cg_ext.EK_SPAWN, tok);
+    let sp_d = s.locks.scope_spawn;
+    if sp_d != NONE {
+        let hint = [1u32, 1u32, cn];
+        let ss = cg_meta_st.get_node(s, ix, sp_d, &cg_meta_st.EMPTY_U32, &hint, n);
+        if ss != NONE {
+            cg_meta_st.push_edge(s, maker, ss, cg_ext.EK_CALL, tok);
+            s.covers.push((maker, ss, cg_meta_st.COVER_ALL));
+            if s.node_pbinds.as_slice()[ss as usize].len() > 1 {
+                let ps = s.flow.local_slot(ss, s.node_pbinds.as_slice()[ss as usize].as_slice()[1]);
+                s.flow.c_slot.push(ps);
+                s.flow.c_node.push(cn);
+            }
+        }
+    }
+    let uty = tab.unit();
+    let sfty = cg_meta_st.mk_fn_ty(tab, &cg_meta_st.EMPTY_U32, uty);
+    let tb = cg_meta_st.table_for(s, tab, sfty);
+    if tb != NONE { s.members.push((tb, cn, tok)); }
+}
+
+fn field_slot_named(s: &mut cg_meta_st.State, ix: &inst.In, tab: &types.Table, sd: u32, want: u32) -> (u8, u32) {
+    let mut idx_f: u32 = 0;
+    while want != NONE {
+        let fd = s.flow.field_map.get(search.pair(sd, idx_f));
+        if fd == NONE { break; }
+        if ix.ds.name.as_slice()[fd as usize] == want { return cg_meta_st.classify_field(ix, tab, &mut s.flow, sd, idx_f); }
+        idx_f = idx_f + 1;
+    }
+    return (cg_meta_st.VK_TOP, NONE);
+}
+
+fn scan_body_ast(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, tq: &mut tc_traits.Tq, loc: &[u32], nty: &[u32], d: usize, n: u32, it: u32, base: usize, lo: usize, top: usize, cl_lo: &[u32], cl_hi: &[u32], cl_node: &[u32], cl_up: &[u32], cl_fty: &[u32], d_own: &[u32], d_lo: &[u32], d_hi: &[u32], s_sorted: &[u32], field_toks: &mut vec.Vec<u32>, field_rows: &mut vec.Vec<u32>, field_called: &mut vec.Vec<bool>) {
+    let mut nodes_buf = vec.Vec::<u32>.new();
+    let mut started_toks = vec.Vec::<u32>.new();
+    for r in lo..top + 1 {
+        let tok = ix.tree.tok.as_slice()[r];
+        let o = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, tok);
+        let dead = cg_flow.is_dead_at(d_own, d_lo, d_hi, o, tok);
+        let k = ix.tree.kind.as_slice()[r];
+        let ks = ix.tree.kids.row(r);
+        let ck = ix.fx.co.as_slice()[r] & tc_facts.C_KIND;
+        if !dead && (ck == tc_facts.C_STRING_STR || ck == tc_facts.C_FMT_STR) {
+            let sd = s.locks.str_as_str;
+            call_builtin_decl(s, ix, o, n, sd, tok);
+        }
+        if !dead && k == node_kinds.KIND_PRIMARY && ix.tk(tok) == terminals.T_FMT_LIT {
+            let sn = s.locks.str_new;
+            let sp_d = s.locks.str_push_str;
+            call_builtin_decl(s, ix, o, n, sn, tok);
+            call_builtin_decl(s, ix, o, n, sp_d, tok);
+        }
+        if !dead && k == node_kinds.KIND_PRIMARY && ix.tk(tok) == terminals.T_KW_FN {
+            let clp = search.lower_bound(cl_lo, tok);
+            if clp < cl_lo.len() && cl_lo[clp] == tok {
+                let fsub = ix.sub_in(tab, &mut s.st, cl_fty[clp]);
+                let tb = cg_meta_st.table_for(s, tab, fsub);
+                if tb != NONE { s.members.push((tb, cl_node[clp], tok)); }
+            }
+        } else if !dead && k == node_kinds.KIND_STMT && ix.tk(tok) == terminals.T_KW_SPAWN {
+            let clp = search.lower_bound(cl_lo, tok);
+            if clp < cl_lo.len() && cl_lo[clp] == tok {
+                let maker = if cl_up[clp] == NONE then n else cl_node[cl_up[clp] as usize];
+                emit_spawn(s, ix, tab, n, cl_node[clp], maker, tok);
+            }
+        }
+        if k == node_kinds.KIND_POSTFIX && ks.len() > 0 {
+            scan_postfix_calls(s, ix, tab, tq, nty, n, it, base, r, cl_lo, cl_hi, cl_node, cl_up, d_own, d_lo, d_hi, &mut started_toks, field_toks, field_rows, field_called);
+            continue;
+        }
+        if dead { continue; }
+        if k == node_kinds.KIND_CAST && ix.pkg_kind(d as% u32) == cg_meta_st.PK_USER && ks.len() > 0 {
+            let sf = ix.sub_in(tab, &mut s.st, nty[base + ks[0] as usize]);
+            let st_to = ix.sub_in(tab, &mut s.st, nty[r]);
+            cg_meta_st.cast_poison(s, tab, tq, sf, st_to);
+        } else if k == node_kinds.KIND_PATTERN && ix.tk(tok) == terminals.T_IDENT && ix.tk(consteval.path_end(ix.t, tok) + 1) == terminals.T_DOT_L_BRACE {
+            let (ulo, uhi) = ix.sg.cx.uses.range(it, (r - base) as% u32);
+            if uhi > ulo && ix.sg.cx.uses.tag.as_slice()[uhi - 1] == resolve.TAG_DECL {
+                let sd = ix.sg.cx.uses.target.as_slice()[uhi - 1];
+                if (sd as usize) < ix.ds.decls() && ix.ds.kind.as_slice()[sd as usize] == decls.DK_STRUCT {
+                    for j in 0..ks.len() {
+                        let fp = base + ks[j] as usize;
+                        if ix.tree.kind.as_slice()[fp] != node_kinds.KIND_FIELD_PAT { continue; }
+                        let ft = ix.tree.tok.as_slice()[fp];
+                        let fid = if (ft as usize) < ix.nm.tok_str.len() then ix.nm.tok_str.as_slice()[ft as usize] else NONE;
+                        let (fvk, fslot) = field_slot_named(s, ix, tab, sd, fid);
+                        if fvk == cg_meta_st.VK_SLOT { s.flow.s_top.as_mut_slice()[fslot as usize] = true; }
+                    }
+                }
+            }
+        } else if k == node_kinds.KIND_STMT && ix.tk(tok) == terminals.T_KW_LET && ks.len() > 0 {
+            let pat = base + ks[0] as usize;
+            let init = base + ks[ks.len() - 1] as usize;
+            if search.contains(s_sorted, pat as% u32) {
+                let dst = s.flow.local_slot(n, pat as% u32);
+                if ks.len() >= 2 {
+                    let (vk, vid) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, init, &mut nodes_buf);
+                    s.flow.add_rhs(dst, vk, vid, nodes_buf.as_slice());
+                }
+            }
+        } else if k == node_kinds.KIND_EXPR_STMT && ks.len() >= 3 && ix.tk(ix.tree.tok.as_slice()[base + ks[1] as usize]) == terminals.T_EQ {
+            let lhs = base + ks[0] as usize;
+            let rhs = base + ks[2] as usize;
+            if cg_meta_st.fnish_ty(s, ix, tab, nty[rhs]) {
+                let (lvk, lslot) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, lhs, &mut nodes_buf);
+                if lvk == cg_meta_st.VK_SLOT {
+                    let (rvk, rvid) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, rhs, &mut nodes_buf);
+                    s.flow.add_rhs(lslot, rvk, rvid, nodes_buf.as_slice());
+                }
+            }
+        } else if k == node_kinds.KIND_STRUCT_LIT {
+            let sr = inst.row_at(ix, tok, tc_facts.T_STRUCT);
+            if sr != NONE {
+                let sd = ix.fx.decl.as_slice()[sr as usize];
+                for j in 0..ks.len() {
+                    let e = base + ks[j] as usize;
+                    if !cg_meta_st.fnish_ty(s, ix, tab, nty[e]) { continue; }
+                    let et = ix.tree.tok.as_slice()[e];
+                    if et < 2 || ix.tk(et - 1) != terminals.T_COLON { continue; }
+                    let want = if ((et - 2) as usize) < ix.nm.tok_str.len() then ix.nm.tok_str.as_slice()[(et - 2) as usize] else NONE;
+                    let (fvk, fslot) = field_slot_named(s, ix, tab, sd, want);
+                    if fvk == cg_meta_st.VK_SLOT {
+                        let (evk, evid) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, e, &mut nodes_buf);
+                        s.flow.add_rhs(fslot, evk, evid, nodes_buf.as_slice());
+                    }
+                }
+            }
+        }
+    }
+    for si2 in 0..started_toks.len() {
+        let st_tok = started_toks.as_slice()[si2];
+        let clp = search.lower_bound(cl_lo, st_tok);
+        if clp < cl_lo.len() && cl_lo[clp] == st_tok {
+            let maker = if cl_up[clp] == NONE then n else cl_node[cl_up[clp] as usize];
+            if !cg_flow.is_dead_at(d_own, d_lo, d_hi, maker, st_tok) { cg_meta_st.push_edge(s, maker, cl_node[clp], cg_ext.EK_SPAWN, st_tok); }
+        }
+    }
+}
+
+fn finish_fn_body(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, loc: &[u32], d: usize, n: u32, it: u32, base: usize, lo: usize, top: usize, cl_lo: &[u32], cl_hi: &[u32], cl_node: &[u32], cl_up: &[u32], d_own: &[u32], d_lo: &[u32], d_hi: &[u32], pos: &[u8], field_toks: &[u32], field_rows: &[u32], field_called: &[bool], s_sorted: &[u32]) {
+    let mut targets_buf = vec.Vec::<u32>.new();
+    for j in s.rlo.as_slice()[d] as usize..s.rlo.as_slice()[d + 1] as usize {
+        let r = s.rows.as_slice()[j] as usize;
+        let tok = ix.fx.tok.as_slice()[r];
+        let rk = ix.fx.kind.as_slice()[r];
+        let o = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, tok);
+        let dead = cg_flow.is_dead_at(d_own, d_lo, d_hi, o, tok);
+        if rk == tc_facts.T_FIELD && !dead {
+            let (fvk, fslot) = cg_meta_st.classify_field(ix, tab, &mut s.flow, ix.fx.decl.as_slice()[r], ix.fx.idx.as_slice()[r]);
+            if fvk == cg_meta_st.VK_SLOT {
+                let p = search.lower_bound(field_toks, tok);
+                let ok_use = p < field_toks.len() && field_toks[p] == tok && (field_called[p] || (tok + 1 == ix.tree.tok_end.as_slice()[field_rows[p] as usize] && pos[field_rows[p] as usize - lo] != 0));
+                if !ok_use { s.flow.s_top.as_mut_slice()[fslot as usize] = true; }
+            }
+        } else if rk == tc_facts.T_FN && ix.tk(tok) != terminals.T_L_PAREN {
+            let decl = ix.fx.decl.as_slice()[r];
+            let (par, own) = ix.gens(decl);
+            if par + own == 0 || inst.callee_args_in(ix, tab, &mut s.st, r, decl, false) {
+                let mut ga = vec.Vec::<u32>.new();
+                if par + own > 0 { ga.extend_from_slice(s.st.cargs.as_slice()); }
+                let vty = ix.sub_in(tab, &mut s.st, ix.fx.val.as_slice()[r]);
+                let tb = cg_meta_st.table_for(s, tab, vty);
+                cg_meta_st.fn_targets(s, ix, decl, ga.as_slice(), &cg_meta_st.EMPTY_U32, n, &mut targets_buf);
+                if !dead && tb != NONE {
+                    for ti in 0..targets_buf.len() { s.members.push((tb, targets_buf.as_slice()[ti], tok)); }
+                }
+            }
+        } else if rk == tc_facts.T_OP {
+            cg_meta_st.resolve_and_emit_call(s, ix, tab, tq, n, o, r, ix.fx.meth.as_slice()[r], tok, tok, true, true, &cg_meta_st.EMPTY_U32, cg_meta_st.COVER_NONE, dead, &mut targets_buf);
+        } else if rk == tc_facts.T_NEXT || rk == tc_facts.T_DISPLAY {
+            cg_meta_st.resolve_and_emit_call(s, ix, tab, tq, n, o, r, ix.fx.decl.as_slice()[r], tok, tok, rk == tc_facts.T_NEXT, rk == tc_facts.T_NEXT, &cg_meta_st.EMPTY_U32, cg_meta_st.COVER_NONE, dead, &mut targets_buf);
+        }
+    }
+    let ulo = search.lower_bound(ix.sg.cx.uses.key.as_slice(), search.pair(it, (lo - base) as% u32));
+    let uhi = search.lower_bound(ix.sg.cx.uses.key.as_slice(), search.pair(it, (top + 1 - base) as% u32));
+    for u in ulo..uhi {
+        let esc = local_use_escapable(s, ix, tab, loc, n, it, base, lo, cl_lo, cl_hi, cl_node, cl_up, d_own, d_lo, d_hi, pos, u);
+        if esc == NONE { continue; }
+        let slot = s.flow.local_slot(n, esc);
+        s.flow.s_top.as_mut_slice()[slot as usize] = true;
+    }
+    for r in lo..top {
+        let k = ix.tree.kind.as_slice()[r];
+        if (k != node_kinds.KIND_PATTERN && k != node_kinds.KIND_FIELD_PAT) || ix.fx.bm.as_slice()[r] == tc_facts.BM_NONE { continue; }
+        let rt = ix.tree.tok.as_slice()[r];
+        if cg_flow.is_dead_at(d_own, d_lo, d_hi, cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, rt), rt) || !cg_meta_st.fnish_ty(s, ix, tab, loc[r]) { continue; }
+        if search.contains(s.node_pbinds.as_slice()[n as usize].as_slice(), r as% u32) || search.contains(s_sorted, r as% u32) { continue; }
+        let slot = s.flow.local_slot(n, r as% u32);
+        s.flow.s_top.as_mut_slice()[slot as usize] = true;
+    }
+    let mut dr_own = vec.Vec::<u32>.new();
+    let mut dr_ty = vec.Vec::<u32>.new();
+    let mut dr_site = vec.Vec::<u32>.new();
+    let mut dr_dead = vec.Vec::<bool>.new();
+    for r in lo..top {
+        let a = ix.tree.tok.as_slice()[r];
+        if !is_binds_drop(ix, ix.tree.kind.as_slice()[r], a) { continue; }
+        let o = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, a);
+        record_drop_cand(s, ix, md, tab, tq, bk, o, loc[r], a, cg_flow.is_dead_at(d_own, d_lo, d_hi, o, a), &mut dr_own, &mut dr_ty, &mut dr_site, &mut dr_dead);
+    }
+    for j in s.rlo.as_slice()[d] as usize..s.rlo.as_slice()[d + 1] as usize {
+        let r = s.rows.as_slice()[j] as usize;
+        let (vty, vsite) = made_drop_row(ix, r);
+        if vty == NONE { continue; }
+        let tok = ix.fx.tok.as_slice()[r];
+        let o = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, tok);
+        let dead = cg_flow.is_dead_at(d_own, d_lo, d_hi, o, if vsite == callgraph.SITE_UNKNOWN then tok else vsite);
+        record_drop_cand(s, ix, md, tab, tq, bk, o, vty, vsite, dead, &mut dr_own, &mut dr_ty, &mut dr_site, &mut dr_dead);
+    }
+    let dm = dr_own.len();
+    let mut dkeys = vec.Vec::<u64>.with_capacity(dm);
+    for i in 0..dm { dkeys.push(dr_site.as_slice()[i] as u64); }
+    let dp1 = sort.sort_perm(dkeys.as_slice());
+    dkeys.clear();
+    for j in 0..dm { dkeys.push(search.pair(dr_own.as_slice()[dp1.as_slice()[j] as usize], dr_ty.as_slice()[dp1.as_slice()[j] as usize])); }
+    let dp2 = sort.sort_perm(dkeys.as_slice());
+    let mut j: usize = 0;
+    while j < dm {
+        let i0 = dp1.as_slice()[dp2.as_slice()[j] as usize] as usize;
+        let key = dkeys.as_slice()[dp2.as_slice()[j] as usize];
+        let mut live_site = NONE;
+        let mut first = dr_site.as_slice()[i0];
+        let mut k = j;
+        while k < dm && dkeys.as_slice()[dp2.as_slice()[k] as usize] == key {
+            let i = dp1.as_slice()[dp2.as_slice()[k] as usize] as usize;
+            if dr_site.as_slice()[i] == callgraph.SITE_UNKNOWN { first = callgraph.SITE_UNKNOWN; }
+            if !dr_dead.as_slice()[i] && live_site == NONE { live_site = dr_site.as_slice()[i]; }
+            k = k + 1;
+        }
+        let gn = cg_meta_st.glue_node(s, dr_ty.as_slice()[i0], n, first);
+        if gn != NONE && live_site != NONE { cg_meta_st.push_edge(s, dr_own.as_slice()[i0], gn, cg_ext.EK_DROP, live_site); }
+        j = k;
+    }
+}
+
+fn expand_fn(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, loc: &[u32], nty: &[u32], tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, n: u32) {
+    let d = s.ag.decl.as_slice()[n as usize] as usize;
+    if d >= ix.ds.decls() || !s.body_ok.as_slice()[d] { return; }
+    let it = ix.ds.item.as_slice()[d];
+    let nd = ix.ds.node.as_slice()[d];
+    if it == NONE || nd == NONE || !ix.tree.ok(it as usize) { return; }
+    let base = ix.tree.item_node.as_slice()[it as usize] as usize;
+    let top = base + nd as usize;
+    let lo = top - ix.tree.size.as_slice()[top] as usize;
+    let mut args_copy = vec.Vec::<u32>.new();
+    args_copy.extend_from_slice(s.ag.args(n));
+    s.st.enter(args_copy.as_slice());
+
+    let mut cl_lo = vec.Vec::<u32>.new();
+    let mut cl_hi = vec.Vec::<u32>.new();
+    let mut cl_node = vec.Vec::<u32>.new();
+    let mut cl_up = vec.Vec::<u32>.new();
+    let mut cl_fty = vec.Vec::<u32>.new();
+    collect_closures(s, ix, nty, n, base, lo, top, &mut cl_lo, &mut cl_hi, &mut cl_node, &mut cl_up, &mut cl_fty);
+
+    let mut d_own = vec.Vec::<u32>.new();
+    let mut d_lo = vec.Vec::<u32>.new();
+    let mut d_hi = vec.Vec::<u32>.new();
+    eval_const_ifs(s, ix, md, tab, tq, bk, n, base, lo, top, cl_lo.as_slice(), cl_hi.as_slice(), cl_node.as_slice(), cl_up.as_slice(), &mut d_own, &mut d_lo, &mut d_hi);
+
+    if args_copy.len() > 0 {
+        let mut p_raw = vec.Vec::<u32>.new();
+        p_raw.extend_from_slice(ix.sg.params.row(d));
+        mark_nonfn_becomes_fn(s, ix, tab, n, n as usize, p_raw.as_slice());
+        for ci in 0..cl_node.len() {
+            let ft = cl_fty.as_slice()[ci];
+            if ft == NONE || (ft as usize) >= tab.len() || tab.tag_of(ft) != types.TK_FN { continue; }
+            let mut cps = vec.Vec::<u32>.new();
+            cps.extend_from_slice(&tab.x(ft)[0..tab.a_of(ft) as usize]);
+            mark_nonfn_becomes_fn(s, ix, tab, n, cl_node.as_slice()[ci] as usize, cps.as_slice());
+        }
+    }
+
+    let mut pos = col.filled(top + 1 - lo, 0u8);
+    let mut simple_lets = vec.Vec::<u32>.new();
+    fill_pos(s, ix, tab, loc, lo, top, base, n, cl_lo.as_slice(), cl_hi.as_slice(), cl_node.as_slice(), cl_up.as_slice(), d_own.as_slice(), d_lo.as_slice(), d_hi.as_slice(), pos.as_mut_slice(), &mut simple_lets);
+    let sp_s = sort.sort_perm(simple_lets.as_slice());
+    let mut s_sorted = vec.Vec::<u32>.with_capacity(sp_s.len());
+    for j in 0..sp_s.len() { s_sorted.push(simple_lets.as_slice()[sp_s.as_slice()[j] as usize]); }
+    seed_consts(s, ix, tab, loc, nty, n, it, base, lo, top, cl_lo.as_slice(), cl_node.as_slice(), d_own.as_slice(), d_lo.as_slice(), d_hi.as_slice(), cl_hi.as_slice(), cl_up.as_slice(), pos.as_slice(), s_sorted.as_slice());
+    let mut field_toks = vec.Vec::<u32>.new();
+    let mut field_rows = vec.Vec::<u32>.new();
+    let mut field_called = vec.Vec::<bool>.new();
+    scan_body_ast(s, ix, tab, tq, loc, nty, d, n, it, base, lo, top, cl_lo.as_slice(), cl_hi.as_slice(), cl_node.as_slice(), cl_up.as_slice(), cl_fty.as_slice(), d_own.as_slice(), d_lo.as_slice(), d_hi.as_slice(), s_sorted.as_slice(), &mut field_toks, &mut field_rows, &mut field_called);
+    let fp = sort.sort_perm(field_toks.as_slice());
+    let mut ft_s = vec.Vec::<u32>.with_capacity(fp.len());
+    let mut fr_s = vec.Vec::<u32>.with_capacity(fp.len());
+    let mut fc_s = vec.Vec::<bool>.with_capacity(fp.len());
+    for j in 0..fp.len() {
+        let fi = fp.as_slice()[j] as usize;
+        ft_s.push(field_toks.as_slice()[fi]);
+        fr_s.push(field_rows.as_slice()[fi]);
+        fc_s.push(field_called.as_slice()[fi]);
+    }
+    finish_fn_body(s, ix, md, tab, tq, bk, loc, d, n, it, base, lo, top, cl_lo.as_slice(), cl_hi.as_slice(), cl_node.as_slice(), cl_up.as_slice(), d_own.as_slice(), d_lo.as_slice(), d_hi.as_slice(), pos.as_slice(), ft_s.as_slice(), fr_s.as_slice(), fc_s.as_slice(), s_sorted.as_slice());
+}
+
+fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &mut bkinds.BKinds, bk_ro: &bkinds.BKinds, tab: &mut types.Table, tq: &mut tc_traits.Tq, lang_drop: u32, drop_name: u32, x86: bool) -> cg_meta_st.RankGraph {
+    let ix = inst.In.make(sg, ds, md, fl, tree, t, &tc.fx, bk_ro, nm, cut, lang_drop, drop_name);
+    let mut s = cg_meta_st.new_state(ds, fl, md, nm, &tc.fx, tab.len(), x86);
+    for d in 0..ds.decls() {
+        let dk = ds.kind.as_slice()[d];
+        if (dk != decls.DK_FN && dk != decls.DK_METHOD) || !s.body_ok.as_slice()[d] { continue; }
+        let (par, own) = ix.gens(d as% u32);
+        if par + own > 0 || (ds.flags.as_slice()[d] & decls.F_DISPATCH) != 0 { continue; }
+        let _ = cg_meta_st.get_node(&mut s, &ix, d as% u32, &cg_meta_st.EMPTY_U32, &cg_meta_st.EMPTY_U32, NONE);
+    }
+    let mut i: usize = 0;
+    while i < s.ag.nodes() {
+        let k = s.ag.kind.as_slice()[i];
+        if k == callgraph.NK_FN {
+            expand_fn(&mut s, &ix, md, tc.loc.as_slice(), tc.nty.as_slice(), tab, tq, bk, i as% u32);
+        } else if k == callgraph.NK_GLUE {
+            cg_meta_st.expand_glue_node(&mut s, &ix, md, tab, tq, bk, i as% u32);
+        }
+        i = i + 1;
+    }
+    cg_meta_flow.solve_flow(&mut s, &ix, tc.loc.as_slice(), tab);
+    return cg_meta_flow.finish_graph(&mut s);
+}
+
+// Builds the rank-oriented whole-program call graph, extending `sg.cx.tab`, `tc.tq`, and `bk`
+// with concrete instantiated types.
+pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> cg_meta_st.RankGraph {
+    let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
+    let mut tq = mem.replace(&mut tc.tq, tc_traits.new(sg, ds, fl, md, nm));
+    let bk_ro = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    let (lang_drop, drop_name) = inst.drop_words(ds, tc);
+    let rg = build_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, &bk_ro, &mut tab, &mut tq, lang_drop, drop_name, x86);
+    mem.swap(&mut sg.cx.tab, &mut tab);
+    mem.swap(&mut tc.tq, &mut tq);
+    return rg;
+}

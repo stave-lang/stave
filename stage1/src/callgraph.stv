@@ -1946,9 +1946,10 @@ fn classify(x: &In, g: &Graph, st: &St, it: u32, base: usize, e: usize) -> (u8, 
         // the chain down from cur
         let mut c = cur;
         loop {
+            let k = tree.kind.as_slice()[c];
             let ck = x.fx.co.as_slice()[c] & tc_facts.C_KIND;
             let z = tree.tok_end.as_slice()[c] - 1;
-            if ck == tc_facts.C_FN_ITEM {
+            if ck == tc_facts.C_FN_ITEM && (k == node_kinds.KIND_PRIMARY || k == node_kinds.KIND_POSTFIX) {
                 let (lo, hi) = x.fx.at(z);
                 if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FN {
                     let d = x.fx.decl.as_slice()[lo];
@@ -1956,7 +1957,6 @@ fn classify(x: &In, g: &Graph, st: &St, it: u32, base: usize, e: usize) -> (u8, 
                     return if to == NONE then (SRC_UNSUP, NONE) else (SRC_NODE, to);
                 }
             }
-            let k = tree.kind.as_slice()[c];
             if k == node_kinds.KIND_POSTFIX {
                 let (lo, hi) = x.fx.at(z);
                 if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FIELD { return field_src(x, st, x.fx.decl.as_slice()[lo], x.fx.idx.as_slice()[lo]); }
