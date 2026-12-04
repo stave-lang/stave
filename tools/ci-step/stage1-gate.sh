@@ -484,11 +484,21 @@ borrow_keyed() {
     }' "$1/0/borrow.txt" || return 1
 }
 
-# filter_err_diags DIR: drops borrow diagnostics (`E0501`-`E0513`) in DIR/0/diags.in and
+# filter_err_diags DIR ROOT: drops borrow diagnostics (`E0501`-`E0513`) in DIR/0/diags.in and
 # DIR/1/diags.txt whose primary offset lies inside a body that stage0's mir marked `error`
-# (stage0 skipped borrowck on that body, and may have emitted `typeck`'s E0503 there).
+# (stage0 skipped borrowck on that body, and may have emitted `typeck`'s E0503 there). Each
+# error item's FileId is bound to at most one candidate path verified against module metadata
+# and the on-disk file's size and token stream so sibling files never collide by byte offset.
 filter_err_diags() {
-  awk -v m0="$1/0/mir.txt" -v it0="$1/0/items.txt" -v ast0="$1/0/ast.txt" -v tok0="$1/0/tokens.txt" -v d0="$1/0/diags.txt" -v in0="$1/0/diags.in" -v d1="$1/1/diags.txt" -v o0="$1/0/diags.in.f" -v o1="$1/1/diags.f" '
+  fed_rdir="$2"
+  fed_sfile=0
+  fed_sbase=""
+  if [ -f "$2" ]; then
+    fed_rdir="$(dirname "$2")"
+    fed_sfile=1
+    fed_sbase="$(basename "$2")"
+  fi
+  FED_DIR="$1" FED_RDIR="$fed_rdir" FED_SFILE="$fed_sfile" FED_SBASE="$fed_sbase" LC_ALL=C awk '
     function get_file(l,    p, r, q) {
       p = index(l, "\"primary\":{\"file\":\"")
       if (p == 0) return ""
@@ -500,7 +510,97 @@ filter_err_diags() {
       p = index(l, "\"offset\":")
       return p > 0 ? substr(l, p + 9) + 0 : -1
     }
+    function unesc_json(s,    out, p, c) {
+      out = ""
+      while ((p = index(s, "\\")) > 0) {
+        out = out substr(s, 1, p - 1)
+        c = substr(s, p + 1, 1)
+        if (c == "\"" || c == "\\" || c == "/") out = out c
+        else out = out "\\" c
+        s = substr(s, p + 2)
+      }
+      return out s
+    }
+    function stem_ok(f, raw_fn,    u, n, parts, base, seg) {
+      if (!(f in mod_last) || !(mod_last[f] in sval)) return 1
+      seg = sval[mod_last[f]]
+      u = unesc_json(raw_fn)
+      n = split(u, parts, "/")
+      base = parts[n]
+      if (sfile == 1) {
+        if (mod_depth[f] == 1 && seg == "main") return (u == sbase || base == sbase)
+        return (base == seg ".stv")
+      }
+      if (base == seg ".stv") return 1
+      if (mod_depth[f] == 1 && (base == "lib.stv" || base == "main.stv")) return 1
+      return 0
+    }
+    function disk_ok(f, raw_fn,    u, disk, dl, nlines, pos, lstart, ltxt, llen, ntok, idx, ln, o, col0, k, kl, nxt, m, tail_s) {
+      u = unesc_json(raw_fn)
+      disk = (substr(u, 1, 1) == "/" ? u : rdir "/" u)
+      nlines = 0
+      pos = 0
+      while ((getline dl < disk) > 0) {
+        nlines++
+        lstart[nlines] = pos
+        ltxt[nlines] = dl
+        llen[nlines] = length(dl)
+        pos += llen[nlines] + 1
+      }
+      close(disk)
+      if (nlines == 0 || f_max_hi[f] > pos) return 0
+      ntok = ftc[f] + 0
+      if (ntok == 0) return 0
+      ln = 1
+      for (idx = 0; idx < ntok; idx++) {
+        o = toff_all[f, idx]
+        while (ln <= nlines && lstart[ln] + llen[ln] <= o) ln++
+        if (ln > nlines || o < lstart[ln]) return 0
+        col0 = o - lstart[ln]
+        k = tkind_all[f, idx]
+        if (k == "Ident") {
+          if (substr(ltxt[ln], col0 + 1, 1) !~ /[A-Za-z_]/) return 0
+        } else if (k == "IntLit" || k == "FloatLit") {
+          if (substr(ltxt[ln], col0 + 1, 1) !~ /[0-9]/) return 0
+        } else if (k == "StrLit") {
+          if (substr(ltxt[ln], col0 + 1, 1) != "\"") return 0
+        } else if (k == "CharLit") {
+          if (substr(ltxt[ln], col0 + 1, 1) != "\047") return 0
+        } else if (k == "FmtLit") {
+          if (substr(ltxt[ln], col0 + 1, 2) != "f\"") return 0
+        } else if (k != "ERROR") {
+          kl = length(k)
+          if (substr(ltxt[ln], col0 + 1, kl) != k) return 0
+          if (k ~ /^[a-z]+$/) {
+            nxt = substr(ltxt[ln], col0 + kl + 1, 1)
+            if (nxt != "" && nxt ~ /[A-Za-z0-9_]/) return 0
+          }
+        }
+      }
+      for (m = ln; m <= nlines; m++) {
+        if (lstart[m] + llen[m] <= f_max_hi[f]) continue
+        tail_s = (lstart[m] < f_max_hi[f] ? substr(ltxt[m], (f_max_hi[f] - lstart[m]) + 1) : ltxt[m])
+        sub(/\/\/.*$/, "", tail_s)
+        if (tail_s ~ /[^ \t\r]/) return 0
+      }
+      return 1
+    }
     BEGIN {
+      dir = ENVIRON["FED_DIR"]
+      rdir = ENVIRON["FED_RDIR"]
+      sfile = ENVIRON["FED_SFILE"] + 0
+      sbase = ENVIRON["FED_SBASE"]
+      m0 = dir "/0/mir.txt"
+      it0 = dir "/0/items.txt"
+      ast0 = dir "/0/ast.txt"
+      tok0 = dir "/0/tokens.txt"
+      sig0 = dir "/0/sigs.txt"
+      str0 = dir "/0/strings.txt"
+      d0 = dir "/0/diags.txt"
+      in0 = dir "/0/diags.in"
+      d1 = dir "/1/diags.txt"
+      o0 = dir "/0/diags.in.f"
+      o1 = dir "/1/diags.f"
       while ((getline l < m0) > 0) {
         split(l, w, " ")
         if (w[1] == "body" && w[2] !~ /\./) {
@@ -513,10 +613,12 @@ filter_err_diags() {
       close(m0)
       while ((getline l < it0) > 0) {
         split(l, w, " ")
+        hi_n = w[4] + 0
+        if (hi_n > f_max_hi[w[2]]) f_max_hi[w[2]] = hi_n
         if (w[1] in err_it) {
           it_file[w[1]] = w[2]
           it_lo[w[1]] = w[3] + 0
-          it_hi[w[1]] = w[4] + 0
+          it_hi[w[1]] = hi_n
           need_f[w[2]] = 1
         }
       }
@@ -536,21 +638,70 @@ filter_err_diags() {
         if (f in need_f) {
           idx = ftc[f] + 0
           ftc[f] = idx + 1
+          toff_all[f, idx] = w[2] + 0
+          tkind_all[f, idx] = w[3]
           if ((f, idx) in need_tok) toff[f, idx] = w[2] + 0
         }
       }
       close(tok0)
-      while ((getline l < d0) > 0) {
-        if (index(l, "\"severity\":\"error\"") > 0) {
-          fn = get_file(l); off = get_off(l)
-          if (fn != "" && off >= 0) {
-            for (it in err_it) {
-              if (off >= it_lo[it] && off < it_hi[it]) fname[it_file[it]] = fn
+      while ((getline l < sig0) > 0) {
+        split(l, w, " ")
+        if (w[2] == "module" && w[10] == "file" && (w[11] in need_f)) {
+          mf = w[11]
+          p0 = index(l, " path[")
+          if (p0 > 0) {
+            ps = substr(l, p0 + 6)
+            sub(/\].*$/, "", ps)
+            np = split(ps, pw, " ")
+            if (np >= 1) {
+              mod_depth[mf] = np
+              mod_last[mf] = pw[np]
+              need_s[pw[np]] = 1
             }
           }
         }
       }
-      close(d0)
+      close(sig0)
+      while ((getline l < str0) > 0) {
+        q1 = index(l, " ")
+        if (q1 > 0) {
+          sid = substr(l, 1, q1 - 1)
+          if (sid in need_s) {
+            q2 = index(l, "\"")
+            if (q2 > 0 && index(substr(l, q2 + 1), "\\") == 0) {
+              sval[sid] = substr(l, q2 + 1, length(l) - q2 - 1)
+            }
+          }
+        }
+      }
+      close(str0)
+      nc = 0
+      for (cpass = 1; cpass <= 2; cpass++) {
+        csrc = (cpass == 1 ? d0 : d1)
+        while ((getline l < csrc) > 0) {
+          fn = get_file(l)
+          if (fn != "" && !(fn in seen_cand)) {
+            seen_cand[fn] = 1
+            cands[++nc] = fn
+          }
+        }
+        close(csrc)
+      }
+      for (f in need_f) {
+        hits = 0
+        hit_fn = ""
+        for (ci = 1; ci <= nc; ci++) {
+          fn = cands[ci]
+          if (stem_ok(f, fn) && disk_ok(f, fn)) {
+            hits++
+            hit_fn = fn
+          }
+        }
+        if (hits == 1 && !(hit_fn in used_fn)) {
+          fname[f] = hit_fn
+          used_fn[hit_fn] = 1
+        }
+      }
       nr = 0
       for (it in err_it) {
         f = it_file[it]; fn = fname[f]
@@ -786,7 +937,7 @@ if [ "${1:-}" = "--one" ]; then
     ours=$(wc -l < "$d/1/diags.txt")
     all=$(wc -l < "$d/0/diags.txt")
     if [ "$over" = 0 ] && grep -q ' error$' "$d/0/mir.txt" && { grep -qE '"code":"E05(0[12345]|1[023])"' "$d/0/diags.in" || grep -qE '"code":"E05(0[12345]|1[023])"' "$d/1/diags.txt"; }; then
-      filter_err_diags "$d"
+      filter_err_diags "$d" "$root"
     fi
     priv='^{"kind":"diagnostic","code":"E0106"'
     grep -v "$priv" "$d/0/diags.in" > "$d/0/diags.rest" || true
