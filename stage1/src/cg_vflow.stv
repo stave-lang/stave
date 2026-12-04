@@ -8,6 +8,7 @@ import generated.node_kinds;
 import generated.terminals;
 import inst;
 import intern;
+import layout;
 import lex;
 import resolve;
 import sigs;
@@ -52,7 +53,7 @@ pub view struct In {
     pub nty: &[u32],
     pub pa: &layout.Parts,
     pub nm: &intern.Interned,
-    pub ix: inst.In,
+    pub ix: &inst.In,
     pub whole_builtins: bool,
     pub kn_run_queued: u32,
 }
@@ -345,7 +346,7 @@ pub fn collect_non_plain_local_binds(x: &In, ranges: &cg_whole.BodyRanges, st_ix
         let b = base + x.sg.cx.uses.target.as_slice()[u] as usize;
         let bk = tree.kind.as_slice()[b];
         if bk != node_kinds.KIND_PARAM && bk != node_kinds.KIND_SELF_PARAM && bk != node_kinds.KIND_PATTERN && bk != node_kinds.KIND_FIELD_PAT { continue; }
-        if !fnish_sub(&x.sg.cx.tab, &x.ix, st_ix, x.whole_builtins, x.loc[b]) { continue; }
+        if !fnish_sub(&x.sg.cx.tab, x.ix, st_ix, x.whole_builtins, x.loc[b]) { continue; }
         let mut un = base + (x.sg.cx.uses.key.as_slice()[u] & 0xffff_ffff) as usize;
         // a chain's head is keyed at its `Postfix`: the use is its first `Primary`
         if tree.kind.as_slice()[un] == node_kinds.KIND_POSTFIX && tree.kids.row(un).len() > 0 {
@@ -513,7 +514,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
             let init = base + ks[ks.len() - 1] as usize;
             let pt = tree.tok.as_slice()[pat];
             if x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, pt), pt) { continue; }
-            if cg_drops.binds(x.t, tree.kind.as_slice()[pat], pt) && fnish_sub(tab, &x.ix, st_ix, x.whole_builtins, x.loc[pat]) {
+            if cg_drops.binds(x.t, tree.kind.as_slice()[pat], pt) && fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.loc[pat]) {
                 simple.push(pat as% u32);
                 let (s, v) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, init, true);
                 let (s2, v2) = src_slot_for(fl, x, n, s, v);
@@ -526,7 +527,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
             if dead { continue; }
             let lhs = base + ks[0] as usize;
             let rhs = base + ks[2] as usize;
-            if !fnish_sub(tab, &x.ix, st_ix, x.whole_builtins, x.nty[rhs]) { continue; }
+            if !fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.nty[rhs]) { continue; }
             let (s, v) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, rhs, true);
             let (s2, v2) = src_slot_for(fl, x, n, s, v);
             let (ts, tv) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, lhs, false);
@@ -538,11 +539,11 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
             }
         } else if k == node_kinds.KIND_STRUCT_LIT {
             if dead { continue; }
-            let sr = inst.row_at(&x.ix, a, tc_facts.T_STRUCT);
+            let sr = inst.row_at(x.ix, a, tc_facts.T_STRUCT);
             if sr == NONE { continue; }
             for j in 0..ks.len() {
                 let e = base + ks[j] as usize;
-                if !fnish_sub(tab, &x.ix, st_ix, x.whole_builtins, x.nty[e]) { continue; }
+                if !fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.nty[e]) { continue; }
                 let sd = x.fx.decl.as_slice()[sr as usize];
                 let idx = field_index(x, fl, sd, tree.tok.as_slice()[e] - 2);
                 if idx == NONE {
@@ -616,7 +617,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
         let rt = tree.tok.as_slice()[r];
         if k != node_kinds.KIND_PATTERN && k != node_kinds.KIND_FIELD_PAT { continue; }
         if x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, rt), rt) { continue; }
-        if !cg_drops.binds(x.t, k, rt) || !fnish_sub(tab, &x.ix, st_ix, x.whole_builtins, x.loc[r]) { continue; }
+        if !cg_drops.binds(x.t, k, rt) || !fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.loc[r]) { continue; }
         if search.contains(simple_s.as_slice(), r as% u32) { continue; }
         let (_, slot) = src_slot_for(fl, x, n, SRC_LOCAL, r as% u32);
         ev_slot.push(slot);
@@ -949,14 +950,14 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
         }
         let o = cg_whole.owner_of(ranges, n, lp);
         let dead = x.whole_builtins && cg_whole.is_dead(ranges, o, lp);
-        let vr = inst.row_at(&x.ix, lp, tc_facts.T_FN_VALUE);
+        let vr = inst.row_at(x.ix, lp, tc_facts.T_FN_VALUE);
         if vr != NONE {
             if dead || (x.whole_builtins && x.kn_run_queued != NONE && d == x.kn_run_queued) { continue; }
-            let fr = inst.row_at(&x.ix, lp - 1, tc_facts.T_FIELD);
+            let fr = inst.row_at(x.ix, lp - 1, tc_facts.T_FIELD);
             let (s, v) = if fr != NONE then field_src(x, fl, x.fx.decl.as_slice()[fr as usize], x.fx.idx.as_slice()[fr as usize]) else if lp - 1 == prim_end then classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, prim, true) else (SRC_TOP, NONE);
             let (s2, v2) = src_slot_for(fl, x, n, s, v);
             let b = x.ix.tk(lp - 1);
-            let cname = cg_whole.callee_name(&x.ix, lp);
+            let cname = cg_whole.callee_name(x.ix, lp);
             let site = if x.whole_builtins then (if cname != NONE then cname else lp) else (if b == terminals.T_GT || b == terminals.T_GT_GT then SITE_UNKNOWN else lp - 1);
             let fty = if x.whole_builtins then x.ix.sub(tab, st_ix, x.fx.ty.as_slice()[vr as usize]) else x.fx.ty.as_slice()[vr as usize];
             let key = fn_key(tab, fl, fty);
@@ -966,7 +967,7 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
                 let aks = tree.kids.row(args);
                 for j in 0..aks.len() {
                     let e = base + aks[j] as usize;
-                    if !fnish_sub(tab, &x.ix, st_ix, x.whole_builtins, x.nty[e]) { continue; }
+                    if !fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.nty[e]) { continue; }
                     let (as0, av0) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, e, true);
                     let (as2, av2) = src_slot_for(fl, x, n, as0, av0);
                     fl.sa_idx.push(j as% u32);
@@ -985,8 +986,8 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
             fl.sa_n.push(sa_n);
             continue;
         }
-        let cname = cg_whole.callee_name(&x.ix, lp);
-        let direct = inst.row_at(&x.ix, lp, tc_facts.T_FN) != NONE || inst.row_at(&x.ix, lp, tc_facts.T_TRAIT) != NONE || inst.row_at(&x.ix, lp, tc_facts.T_VARIANT) != NONE || inst.row_at(&x.ix, lp - 1, tc_facts.T_METHOD) != NONE || (x.whole_builtins && cname != NONE && inst.row_at(&x.ix, cname, tc_facts.T_METHOD) != NONE);
+        let cname = cg_whole.callee_name(x.ix, lp);
+        let direct = inst.row_at(x.ix, lp, tc_facts.T_FN) != NONE || inst.row_at(x.ix, lp, tc_facts.T_TRAIT) != NONE || inst.row_at(x.ix, lp, tc_facts.T_VARIANT) != NONE || inst.row_at(x.ix, lp - 1, tc_facts.T_METHOD) != NONE || (x.whole_builtins && cname != NONE && inst.row_at(x.ix, cname, tc_facts.T_METHOD) != NONE);
         if !x.whole_builtins {
             let mut fn_arg = false;
             if args != NONE as usize {
@@ -1001,7 +1002,7 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
             let usite = if cname != NONE then cname else lp;
             for j in 0..aks.len() {
                 let e = base + aks[j] as usize;
-                if !fnish_sub(tab, &x.ix, st_ix, x.whole_builtins, x.nty[e]) { continue; }
+                if !fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.nty[e]) { continue; }
                 let (as0, av0) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, e, true);
                 let (as2, av2) = src_slot_for(fl, x, n, as0, av0);
                 let ft = x.ix.sub(tab, st_ix, x.nty[e]);
