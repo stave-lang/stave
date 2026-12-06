@@ -72,6 +72,7 @@ import tc_facts;
 import tc_ops;
 import tc_pat;
 import tc_rows;
+import tc_shift;
 import tc_silent;
 import tc_traits;
 import tc_useful;
@@ -157,6 +158,8 @@ impl tc_rows.Typeck {
         self.dc_row.clear();
         self.dc_ty.clear();
         self.dc_vec.clear();
+        self.sh_row.clear();
+        self.sh_ty.clear();
         self.pats.truncate(1);
         self.mr_pat.clear();
         self.mr_node.clear();
@@ -220,6 +223,7 @@ impl tc_rows.Typeck {
         self.lit_sites(tree, t, lo, g);
         self.int_ranges(&sg.cx.tab, sg.cx.parent.as_slice(), set, t, cut, tree, lo, g);
         self.float_ranges(&sg.cx.tab, sg.cx.parent.as_slice(), set, t, cut, tree, lo, g);
+        self.shift_ends(sg, ds, set, t, cut, tree);
         // literal values take their group's type
         for r in lo..g + 1 {
             let v = self.nty.as_slice()[r];
@@ -1001,6 +1005,7 @@ impl tc_rows.Typeck {
                 let n0 = self.dg.len();
                 self.coerce_acc(&sg.cx.tab, rhs, r, lhs as% u32);
                 let lt = self.acc.as_slice()[r];
+                if op == terminals.T_LT_LT_EQ || op == terminals.T_GT_GT_EQ { self.note_shift(rhs, lt); }
                 // a right side that does not convert is of the error type: the operator is not
                 // checked (stage0's `compound_assign`)
                 if op != terminals.T_EQ && self.dg.len() == n0 { self.compound(sg, op, lt, first_tok(tree, self.base + ks[1] as usize)); }
@@ -1584,10 +1589,12 @@ impl tc_rows.Typeck {
         }
         if is_shift(op) && is_lit(rt) && !is_lit(lt) && lt != NONE && tab.tag_of(lt) == types.TK_VECTOR {
             if !self.fix(tab, rt, tab.a_of(lt)) { return ERR; }
+            if op != terminals.T_LT_LT_PERCENT { self.note_shift(c, lt); }
             return self.op_on(tab, op, lt, optok);
         }
         let u = self.unify(tab, lt, rt, c as% u32);
         if u == UNK || u == ERR { return u; }
+        if op == terminals.T_LT_LT || op == terminals.T_GT_GT { self.note_shift(c, u); }
         if is_lit(u) {
             let float = self.lit_kind(u) == tc_rows.LIT_FLOAT;
             if float && !is_shift(op) && (is_wrap_sat(op) || is_bit(op)) {
@@ -2275,6 +2282,8 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         dc_row: vec.Vec::<u32>.new(),
         dc_ty: vec.Vec::<u32>.new(),
         dc_vec: vec.Vec::<u32>.new(),
+        sh_row: vec.Vec::<u32>.new(),
+        sh_ty: vec.Vec::<u32>.new(),
         tq: tc_traits.new(sg, ds, fl, md, nm),
         opt: opt,
         res: res,

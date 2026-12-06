@@ -109,7 +109,8 @@
 # status, a refusal that wrote a `lir.txt`.
 #
 # The recursion check's codes (S1_SOME: E1402 E1409 E1411) stage1 reports only where its call
-# graph over source items decides them (stage1 `recursion`): each such line of stage1 must be one
+# graph over source items decides them (stage1 `recursion`), and E0205, which it reports in fn
+# and method bodies, not in const or static initializers: each such line of stage1 must be one
 # of stage0's lines, and stage1's lines keep stage0's order and count among the lines compared
 # (those lines of stage0 stage1 has are kept, as the plain E0208 lines); stage0's lines it lacks
 # are counted. A ratchet, moved only toward
@@ -168,11 +169,11 @@ LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
-REC_MATCH_MIN=41
+REC_MATCH_MIN=45
 MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
-S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
+S1_SOME='^\{"kind":"diagnostic","code":"(E0205|E14(02|09|11))"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
 # e0904_some FILE: its E0904 error lines but case `size`, selected by the case field
 e0904_some() {

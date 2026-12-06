@@ -502,6 +502,14 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             text.push_u128(&mut buf, h, l);
             d.arg("index", buf.as_slice());
             num_arg(d, &mut buf, "lanes", g.a.as_slice()[k]);
+        } else if code == 205 {
+            d.begin(205, "");
+            buf.clear();
+            text.push_u64(&mut buf, ((g.b.as_slice()[k] as u64) << 32) | g.x.as_slice()[k] as u64);
+            d.arg("amount", buf.as_slice());
+            num_arg(d, &mut buf, "bits", sg.cx.tab.int_bits(g.a.as_slice()[k]));
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
         } else if code == 607 {
             d.begin(607, if case == tc_rows.C_ZERO then "zero" else "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);

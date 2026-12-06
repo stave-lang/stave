@@ -1,0 +1,105 @@
+// The body checker's E0205 (types/check, see `typeck`): a shift `<<` / `>>` (also `<<=` / `>>=`;
+// never `<<%`, which masks its amount) whose amount is an int literal (through parentheses) or a
+// plain path naming an int const or static, of a value no smaller than the bits of the int type,
+// or vector lane type, the amount has there. Each shift step records its amount row and that
+// type (`note_shift`); a literal group is read when the body's check ends, so a group its
+// context fixes later is decided as one fixed at once. Reported in fn and method bodies; a const
+// or static initializer is the evaluator's.
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import items;
+import lex;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import ir.types;
+
+const NONE: u32 = tc_rows.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+const U64_MAX: u64 = 0xffff_ffff_ffff_ffff;
+
+// The amount of a shift step: no constant one, a value, a const whose value this stage lacks.
+const AMT_NONE: u8 = 0;
+const AMT_VALUE: u8 = 1;
+const AMT_UNKNOWN: u8 = 2;
+
+impl tc_rows.Typeck {
+    // A shift step with amount row c, whose amount has type (or literal group) v there.
+    pub fn note_shift(&mut self, c: usize, v: u32) {
+        self.sh_row.push(c as% u32);
+        self.sh_ty.push(v);
+    }
+
+    // E0205 at each recorded amount out of range (a = the int or lane type, b and x the amount's
+    // high and low words).
+    pub fn shift_ends(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+        let dk = ds.kind.as_slice()[self.cur_d as usize];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD { return; }
+        let tab = &sg.cx.tab;
+        for j in 0..self.sh_row.len() {
+            let c = self.sh_row.as_slice()[j] as usize;
+            let v = self.sh_ty.as_slice()[j];
+            let x = self.resolve_e(v);
+            if x == NONE || x == UNK || x == ERR || tc_rows.is_lit(x) { continue; }
+            let el = if tab.tag_of(x) == types.TK_VECTOR then tab.a_of(x) else x;
+            if tab.tag_of(el) != types.TK_INT { continue; }
+            // a literal group's amount is a literal: no path has one
+            let (st, amt) = self.shift_amount(sg, ds, set, t, cut, tree, c, !tc_rows.is_lit(v));
+            if st == AMT_UNKNOWN {
+                self.stage0_only();
+                continue;
+            }
+            if st == AMT_NONE || amt < tab.int_bits(el) as u64 { continue; }
+            self.report(205, 0u8, c as% u32, el, (amt >> 32) as% u32, NONE);
+            let k = self.dg.x.len() - 1;
+            self.dg.x.as_mut_slice()[k] = amt as% u32;
+        }
+    }
+
+    // The constant amount of row c: an int literal through parentheses (a 1-tuple is none), its
+    // magnitude capped at the largest u64; with `paths`, a plain path (`K`, `m.K`) naming a const
+    // or static of a non-negative int value.
+    fn shift_amount(&self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, c: usize, paths: bool) -> (u8, u64) {
+        let mut x = c;
+        while consteval.kind(tree, x) == node_kinds.KIND_PRIMARY && tk(t, tree.tok.as_slice()[x]) == terminals.T_L_PAREN && tree.kids.row(x).len() == 1 && tk(t, tree.tok_end.as_slice()[x] - 2) != terminals.T_COMMA {
+            x = self.base + tree.kids.row(x)[0] as usize;
+        }
+        let a = tree.tok.as_slice()[x];
+        if consteval.kind(tree, x) == node_kinds.KIND_PRIMARY && tk(t, a) == terminals.T_INT_LIT {
+            let (mag, big, suf) = consteval.parse_int(consteval.tok_text(t, set, cut, self.it, a, false));
+            if suf == 255 { return (AMT_NONE, 0); }
+            return (AMT_VALUE, if big then U64_MAX else mag);
+        }
+        if !paths { return (AMT_NONE, 0); }
+        let lo = tree.tok.as_slice()[c];
+        let hi = tree.tok_end.as_slice()[c];
+        // `Ident (. Ident)*`, nothing else
+        let mut p = lo;
+        while p < hi {
+            if tk(t, p) != terminals.T_IDENT { return (AMT_NONE, 0); }
+            if p + 1 < hi && (tk(t, p + 1) != terminals.T_DOT || p + 2 >= hi) { return (AMT_NONE, 0); }
+            p = p + 2;
+        }
+        for r in self.fx_lo..self.fx.rows() {
+            let tok = self.fx.tok.as_slice()[r];
+            if self.fx.kind.as_slice()[r] != tc_facts.T_GLOBAL || tok < lo || tok >= hi { continue; }
+            let d = self.fx.decl.as_slice()[r];
+            if d == NONE || d as usize >= ds.decls() { return (AMT_NONE, 0); }
+            let (st, ty, neg, mag) = consteval.const_value(&sg.cx, d);
+            if st == consteval.CV_FAIL { return (AMT_NONE, 0); }
+            if st != consteval.CV_OK { return (AMT_UNKNOWN, 0); }
+            if ty == NONE || ty == ERR || sg.cx.tab.tag_of(ty) != types.TK_INT || (neg && mag != 0) { return (AMT_NONE, 0); }
+            return (AMT_VALUE, mag);
+        }
+        return (AMT_NONE, 0);
+    }
+}
+
+fn tk(t: &lex.Tokens, tok: u32) -> u8 {
+    return consteval.tk(t, tok);
+}
