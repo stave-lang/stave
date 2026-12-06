@@ -15,10 +15,10 @@
 // checker's row at the step's token; a step without the row its form needs refuses the body.
 //
 // Not built (the body is refused): a by-value use of a part of a non-Copy value and an
-// assignment to a value no binding holds (findings), a step on a unit variant's value or on a
-// constant with no type of its own, a name found through a type that no call takes, a
-// `bool.select` of a type with drop glue, a coercion the type checker leaves undecided, and
-// what the other modules own (statics, `old`, f-strings).
+// assignment to a value no binding holds (findings), a step on a variant's value the checker
+// stored no row for or on a constant with no type of its own, a name found through a type that
+// no call takes, a `bool.select` of a type with drop glue, a coercion the type checker leaves
+// undecided, and what the other modules own (statics, `old`, f-strings).
 import consteval;
 import decls;
 import generated.node_kinds;
@@ -667,7 +667,7 @@ impl mb.Builder {
             self.unknown(mir.Q_PATH);
             return false;
         }
-        // a unit variant's value before a step: the checker's row at the head's last token
+        // a variant head's value before a step: the checker's row at the head's last token
         let mut at = NONE;
         if x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_LOCAL && x.ds.kind.as_slice()[x.sg.cx.uses.target.as_slice()[u as usize] as usize] == decls.DK_VARIANT {
             at = x.tree.tok_end.as_slice()[self.base + x.tree.kids.row(n)[0] as usize] - 1;
@@ -1025,7 +1025,7 @@ impl mb.Builder {
     }
 
     // The type of the constant that the step at token p of chain row n takes (see
-    // `step_place`), or NONE. A unit variant's is its enum's, at the head's last token as
+    // `step_place`), or NONE. A variant head's is its enum's, at the head's last token as
     // `chain_value` takes it; no step makes a constant a later step takes.
     fn const_ty(&self, x: &mb.In, n: usize, c: usize, p: u32) -> u32 {
         let u = self.cw(c, C_U);
