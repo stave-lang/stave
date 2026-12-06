@@ -268,9 +268,11 @@ fn lanes_ok(n: u32) -> bool {
     return n == 2 || n == 4 || n == 8 || n == 16 || n == 32 || n == 64;
 }
 
-// The bits of lane type t.
+// The bits of lane type t; 0 for a lane that is no int or float (a generic param's, after its
+// E0609), as stage0's `lane_bits`.
 fn lane_bits(tab: &types.Table, t: u32) -> u32 {
     if tab.tag_of(t) == types.TK_INT { return tab.int_bits(t); }
+    if tab.tag_of(t) != types.TK_FLOAT { return 0; }
     let f = tab.a_of(t);
     return if f == 1 then 32u32 else if f == 2 then 64u32 else 16u32;
 }

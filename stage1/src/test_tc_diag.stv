@@ -666,6 +666,38 @@ test fn generic_vector_spellings() {
     debug.assert(occurrences(ms, "`vec<P, 4>` has the lane type `P`, which no vector has\n") == 1 && occurrences(ms, "`vec<bool, 2>` has the lane type `bool`, which no vector has\n") == 1, "case `lane-type`");
 }
 
+test fn permute_not_called_decides_no_index() {
+    let (d, tc) = check("fn f(a: u32x4) {\n    let x = a.permute::<[9, 1, 2, 3]>;\n    let y = a.permute::<[0, 1]>;\n}\nfn main() {}\n");
+    for k in 0..tc.dg.len() {
+        let c = tc.dg.code.as_slice()[k];
+        debug.assert(c != 608 && c != 201, "a `permute` not followed by `(` is no call: its indices are not checked");
+    }
+    for i in 0..d.len() {
+        debug.assert(d.code.as_slice()[i] != 608, "no E0608 without a call");
+    }
+}
+
+test fn generic_vector_spellings_in_const_exprs() {
+    let (d, _) = check("const N: usize = size_of::<vec<u32, 4>>();\nconst M: usize = align_of::<mask<16, 8>>();\nconst B: usize = size_of::<vec<bool, 2>>();\nstruct S { a: [u8; size_of::<vec<f64, 2>>()] }\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "write `u32x4`\n") == 1, "a request's E0609 names the vector of its own lowering");
+    debug.assert(occurrences(ms, "write `mask16x8`\n") == 1, "a mask in a request");
+    debug.assert(occurrences(ms, "write `f64x2`\n") == 1, "an array length of a field");
+    debug.assert(occurrences(ms, "has the lane type `bool`, which no vector has\n") == 1, "case `lane-type` in a request");
+}
+
+test fn mask_select_on_a_generic_lane() {
+    let (_, tc) = check("fn h<T: Copy>(v: vec<T, 4>, m: mask32x4) {\n    let x = m.select(v, v);\n}\nfn main() {}\n");
+    let mut n: u32 = 0;
+    for k in 0..tc.dg.len() {
+        if tc.dg.code.as_slice()[k] != 605 { continue; }
+        n = n + 1;
+        debug.assert(tc.dg.x.as_slice()[k] == 0, "a generic param's lane has 0 bits (the fix names `rewiden::<0>`)");
+    }
+    debug.assert(n == 1, "E0605 at the select");
+}
+
 // The number of times needle occurs in hay.
 fn occurrences(hay: &[u8], needle: &str) -> u32 {
     let n = mem.str_bytes(needle);

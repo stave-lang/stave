@@ -991,7 +991,7 @@ impl Typeck {
 
     // A built-in method m on c called with generic arguments (`GenericArgs` row ga) and the `()`
     // right after them: its value; NONE when m is no built-in or the call is not that form (then
-    // an error if m is one); `ERR` after an error in `permute`'s indices, whatever follows them.
+    // an error if m is one); `ERR` after an error in the indices of a `permute` call.
     pub fn bi_targs(&mut self, tab: &mut types.Table, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, tree: &ast.Ast, m: u32, c: u32, ga: u32, seg: u32, xs: &[u32]) -> u32 {
         if !tc_builtins.is_builtin(m) { return NONE; }
         let lo = tree.tok.as_slice()[ga as usize];
@@ -1010,10 +1010,11 @@ impl Typeck {
             let v = self.bt.targs_ret(tab, m, c, xs);
             return v;
         }
-        // `permute::<[i0, ..]>` on a vector: its lane indices are decided before the call's
-        // parentheses are read (`permute_indices`); an error makes the call of the error type
+        // `permute::<[i0, ..]>` on a vector called (a `(` follows, whatever its arguments): its
+        // lane indices are decided before the arguments (`permute_indices`); an error makes the
+        // call of the error type. Not followed by `(` it is no call: nothing is decided here.
         if tab.tag_of(c) != types.TK_VECTOR { return if unit then self.err() else NONE; }
-        if self.permute_indices(t, set, cut, tree, ga as usize, tab.b_of(c)) { return ERR; }
+        if consteval.tk(t, q) == terminals.T_L_PAREN && self.permute_indices(t, set, cut, tree, ga as usize, tab.b_of(c)) { return ERR; }
         if !unit { return NONE; }
         return self.bt.ret(tab, m, c);
     }

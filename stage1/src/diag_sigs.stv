@@ -128,9 +128,11 @@ fn param_name(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, nm: &intern.Interned, sc: &
 }
 
 fn scalar_name(out: &mut vec.Vec<u8>, tab: &types.Table, t: u32) {
-    let tag = tab.tag_of(t);
-    let a = tab.a_of(t);
-    let b = tab.b_of(t);
+    scalar_text(out, tab.tag_of(t), tab.a_of(t), tab.b_of(t));
+}
+
+// The scalar type of tag, a, b as written.
+fn scalar_text(out: &mut vec.Vec<u8>, tag: u8, a: u32, b: u32) {
     if tag == types.TK_INT {
         out.push(if a == 1 then 105u8 else 117u8);
         out.extend_from_slice(mem.str_bytes(if b == types.W_8 then "8" else if b == types.W_16 then "16" else if b == types.W_32 then "32" else if b == types.W_64 then "64" else "size"));
@@ -517,8 +519,21 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             d.begin(609, if code == consteval.EV_VEC_LANES then "lanes" else if code == consteval.EV_VEC_GENERIC_LANE then "generic-lane" else if code == consteval.EV_VEC_LANE_TYPE then "lane-type" else "");
             d.arg("spelled", src);
             if code == consteval.EV_VEC_SPELLED || code == consteval.EV_VEC_LANE_TYPE {
+                // ty a `consteval.vec_word` (y = 1) or a type of this table (`sigs.vec_spelling`)
                 buf.clear();
-                display(&mut buf, sg, ds, nm, &sc, ty);
+                let tag = (ty >> 16) as% u8;
+                if r.y.as_slice()[k] == 0 {
+                    display(&mut buf, sg, ds, nm, &sc, ty);
+                } else if tag == types.TK_MASK {
+                    buf.extend_from_slice(mem.str_bytes("mask"));
+                    text.push_u32(&mut buf, (ty >> 8) & 0xff);
+                } else {
+                    scalar_text(&mut buf, tag, (ty >> 8) & 0xff, ty & 0xff);
+                }
+                if code == consteval.EV_VEC_SPELLED {
+                    buf.push(120);
+                    text.push_u32(&mut buf, x);
+                }
                 d.arg(if code == consteval.EV_VEC_SPELLED then "concrete" else "lane", buf.as_slice());
             }
             if code == consteval.EV_VEC_LANE_TYPE {

@@ -598,6 +598,15 @@ pub fn from_lowering(c: u8) -> bool {
 pub fn is_vec_spelling(c: u8) -> bool {
     return c >= EV_VEC_SPELLED && c <= EV_VEC_LANE_TYPE;
 }
+
+// Scalar or mask type t as one word, `(tag << 16) | (a << 8) | b`, that names it without a type
+// table; NONE for any other type.
+pub fn vec_word(tab: &types.Table, t: u32) -> u32 {
+    if t == types.ERR { return NONE; }
+    let tag = tab.tag_of(t);
+    if tag != types.TK_INT && tag != types.TK_FLOAT && tag != types.TK_BOOL && tag != types.TK_CHAR && tag != types.TK_STR && tag != types.TK_MASK { return NONE; }
+    return ((tag as u32) << 16) | (tab.a_of(t) << 8) | tab.b_of(t);
+}
 pub const LIT_INT: u32 = 0xffff_fff0;
 pub const LIT_FLOAT: u32 = 0xffff_fff1;
 
