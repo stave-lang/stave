@@ -8,6 +8,7 @@ import diag_out;
 import dump;
 import dup;
 import dup_cmd;
+import dup_out;
 import kinds;
 import mb;
 import sigs;
@@ -93,33 +94,33 @@ fn golden_kit(extra_src: &str, main_src: &str) -> test_kit.Kit {
 
 test fn golden_report_json_and_baseline_parity() {
     let r = run_dup_kit(golden_kit("", GOLDEN_MAIN), dup.default_options());
-    let human = dup.render_human(&r);
+    let human = dup_out.render_human(&r);
     debug.assert(human.as_slice().eq(mem.str_bytes(GOLDEN_HUMAN)), "human report matches Stage0 expected.txt byte-for-byte");
 
-    let btxt = dup.baseline_text(&r);
+    let btxt = dup_out.baseline_text(&r);
     debug.assert(btxt.as_slice().eq(mem.str_bytes(GOLDEN_BASELINE)), "baseline_text matches Stage0 baseline.txt byte-for-byte");
 
-    let json = dup.render_json(&r);
+    let json = dup_out.render_json(&r);
     debug.assert(test_ir_build.contains_str(json.as_slice(), "{\"kind\":\"class\",\"form\":\"self\",\"size\":17,\"saving\":17,\"members\":[{\"fn\":\"geo.Feet.grow\",\"instances\":[],\"file\":\"src/geo.stv\",\"line\":39,\"marks\":[\"pub\"]},{\"fn\":\"geo.Meters.grow\",\"instances\":[],\"file\":\"src/geo.stv\",\"line\":19,\"marks\":[\"pub\"]}]}\n"), "json self class");
     debug.assert(test_ir_build.contains_str(json.as_slice(), "{\"kind\":\"class\",\"form\":\"exact\",\"size\":11,\"saving\":11,\"members\":[{\"fn\":\"main.last_or\",\"instances\":[\"main.last_or<u32>\"],\"file\":\"src/main.stv\",\"line\":18,\"marks\":[\"pub\"]},{\"fn\":\"util.first_or\",\"instances\":[\"util.first_or<u32>\"],\"file\":\"src/util.stv\",\"line\":75,\"marks\":[\"pub\"]}]}\n"), "json generic class");
     debug.assert(test_ir_build.contains_str(json.as_slice(), "{\"kind\":\"const\",\"name\":\"NONE\",\"type\":\"u32\",\"value\":\"4294967295\",\"members\":["), "json const group");
     debug.assert(test_ir_build.contains_str(json.as_slice(), "{\"kind\":\"alias\",\"of\":\"util.NONE\",\"members\":["), "json alias group");
 
-    let parsed = dup.parse_baseline(btxt.as_slice()).unwrap();
-    let v_ok = dup.check(&r, &parsed);
+    let parsed = dup_out.parse_baseline(btxt.as_slice()).unwrap();
+    let v_ok = dup_out.check(&r, &parsed);
     debug.assert(v_ok.new.rows() == 0 && v_ok.stale == 0, "baseline from same report passes cleanly");
 
     // Planted new duplicate names callable `util.sum_mix` rather than private `main.checksum`.
     let extra = "pub fn fold31(ws: &[u32]) -> u32 {\n    let mut r: u32 = 0;\n    for j in 0..ws.len() {\n        r = r *% 31u32 +% ws[j];\n    }\n    return r;\n}\n";
     let r_planted = run_dup_kit(golden_kit(extra, GOLDEN_MAIN), dup.default_options());
-    let v_new = dup.check(&r_planted, &parsed);
+    let v_new = dup_out.check(&r_planted, &parsed);
     debug.assert(v_new.new.rows() == 1 && v_new.stale == 0, "planted duplicate flagged");
     let want_new = "src/extra.stv:1: new duplicate (exact, size 13): `extra.fold31` is the same code as `util.sum_mix` (src/util.stv:7): call it instead";
     debug.assert(v_new.new.row(0).eq(mem.str_bytes(want_new)), "planted duplicate message matches Stage0");
 
     // Removing a duplicate class passes with stale = 1 (ratchet).
     let r_min1 = run_dup_kit(golden_kit("", GOLDEN_MAIN), dup.Options.{ all: false, min_size: 1 });
-    let min1_human = dup.render_human(&r_min1);
+    let min1_human = dup_out.render_human(&r_min1);
     debug.assert(test_ir_build.contains_str(min1_human.as_slice(), "geo.Meters.get"), "min_size 1 includes getters");
     debug.assert(!test_ir_build.contains_str(min1_human.as_slice(), "util.t_a"), "test fns excluded");
     debug.assert(!test_ir_build.contains_str(min1_human.as_slice(), "util.size_plus"), "conflicting generic fns excluded");
@@ -127,8 +128,8 @@ test fn golden_report_json_and_baseline_parity() {
     let mut extra_base = vec.Vec::<u8>.new();
     extra_base.extend_from_slice(btxt.as_slice());
     bytes.push_str(&mut extra_base, "exact gone.alpha gone.beta\n");
-    let parsed_stale = dup.parse_baseline(extra_base.as_slice()).unwrap();
-    let v_stale = dup.check(&r, &parsed_stale);
+    let parsed_stale = dup_out.parse_baseline(extra_base.as_slice()).unwrap();
+    let v_stale = dup_out.check(&r, &parsed_stale);
     debug.assert(v_stale.new.rows() == 0 && v_stale.stale == 1, "stale baseline class counted");
 }
 
@@ -144,7 +145,7 @@ test fn all_flag_const_values_and_cli_parsing() {
     add_file(&mut k1, app1, "b", "src/b.stv", "/app/src/b.stv", app_b);
     add_file(&mut k1, app1, "main", "src/main.stv", "/app/src/main.stv", app_a);
     let r_user = run_dup_kit(k1, dup.default_options());
-    let h_user = dup.render_human(&r_user);
+    let h_user = dup_out.render_human(&r_user);
     debug.assert(!test_ir_build.contains_str(h_user.as_slice(), "runtime.empty.rt_a"), "builtin dup hidden without --all");
     debug.assert(test_ir_build.contains_str(h_user.as_slice(), "...: 2 modules\n"), "long const value truncated at 80 bytes");
     debug.assert(test_ir_build.contains_str(h_user.as_slice(), "alias of b.SMALL: 1\n"), "casted const alias detected");
@@ -156,11 +157,11 @@ test fn all_flag_const_values_and_cli_parsing() {
     add_file(&mut k2, app2, "b", "src/b.stv", "/app/src/b.stv", app_b);
     add_file(&mut k2, app2, "main", "src/main.stv", "/app/src/main.stv", app_a);
     let r_all = run_dup_kit(k2, dup.Options.{ all: true, min_size: 5 });
-    let h_all = dup.render_human(&r_all);
+    let h_all = dup_out.render_human(&r_all);
     debug.assert(test_ir_build.contains_str(h_all.as_slice(), "runtime/empty.stv:2: runtime.empty.rt_a (pub)"), "builtin dup shown with --all and <pkg>/<rel> path");
 
-    debug.assert(dup.parse_baseline(mem.str_bytes("bogus a.f b.g\n")).is_err(), "invalid form name rejected");
-    debug.assert(dup.parse_baseline(mem.str_bytes("exact only.one\n")).is_err(), "single path class rejected");
+    debug.assert(dup_out.parse_baseline(mem.str_bytes("bogus a.f b.g\n")).is_err(), "invalid form name rejected");
+    debug.assert(dup_out.parse_baseline(mem.str_bytes("exact only.one\n")).is_err(), "single path class rejected");
 
     let mut args = dup_cmd.default_args();
     let ok_help = dup_cmd.parse_slice(test_ir_build.opt_args(&["stage1", "dup", "--help"]).as_slice(), &mut args);

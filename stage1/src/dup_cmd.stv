@@ -19,6 +19,7 @@ import diag_syn;
 import diag_tc;
 import dump;
 import dup;
+import dup_out;
 import files;
 import fmt_cmd;
 import holds;
@@ -311,7 +312,7 @@ pub fn run() -> i32 {
             return EXIT_USAGE;
         }
     }
-    let mut base_parsed: Option<dup.Baseline> = Option.None;
+    let mut base_parsed: Option<dup_out.Baseline> = Option.None;
     if a.has_baseline {
         let bp = a.baseline.as_str();
         match io.read_file(bp) {
@@ -322,7 +323,7 @@ pub fn run() -> i32 {
                     io.eprint(f"stage1: baseline {bp}: {m}\n");
                     return EXIT_USAGE;
                 }
-                match dup.parse_baseline(raw.as_slice()) {
+                match dup_out.parse_baseline(raw.as_slice()) {
                     Result.Ok(b) => { base_parsed = Option.Some(b); }
                     Result.Err(e) => {
                         io.eprint(f"stage1: baseline {bp}: {e}\n");
@@ -453,7 +454,7 @@ pub fn run() -> i32 {
     }
     if a.has_write_baseline {
         let wp = a.write_baseline.as_str();
-        let btxt = dup.baseline_text(&outc.report);
+        let btxt = dup_out.baseline_text(&outc.report);
         match io.write_file(wp, btxt.as_slice()) {
             Result.Ok(_) => { return EXIT_OK; }
             Result.Err(e) => {
@@ -465,7 +466,7 @@ pub fn run() -> i32 {
     }
     match &base_parsed {
         Option.Some(b) => {
-            let v = dup.check(&outc.report, b);
+            let v = dup_out.check(&outc.report, b);
             for k in 0..v.new.rows() {
                 let _ = io.write_all(1, v.new.row(k));
                 io.print("\n");
@@ -483,7 +484,7 @@ pub fn run() -> i32 {
         }
         Option.None => {}
     }
-    let rendered = if a.json then dup.render_json(&outc.report) else dup.render_human(&outc.report);
+    let rendered = if a.json then dup_out.render_json(&outc.report) else dup_out.render_human(&outc.report);
     let _ = io.write_all(1, rendered.as_slice());
     return EXIT_OK;
 }

@@ -1,0 +1,422 @@
+// The `const`s of a `stage1 dup` report (`dup`): one name, type, and value declared in more than
+// one module, and the aliases `const X: T = m.Y;` grouped by the const they name; with the
+// places (file as reports print it, line) of decls that both reports name.
+import consteval;
+import decls;
+import diag_out;
+import diag_sigs;
+import files;
+import generated.terminals;
+import intern;
+import lex;
+import modules;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import text;
+import ir.bytes;
+import ir.form;
+import prims.col;
+import prims.hindex;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub struct ConstSite {
+    pub path: vec.Vec<u8>,
+    pub file: vec.Vec<u8>,
+    pub line: u32,
+}
+
+pub struct ConstGroup {
+    pub name: vec.Vec<u8>,
+    pub ty: vec.Vec<u8>,
+    pub value: vec.Vec<u8>,
+    pub members: vec.Vec<ConstSite>,
+}
+
+pub struct AliasGroup {
+    pub of: vec.Vec<u8>,
+    pub members: vec.Vec<ConstSite>,
+}
+
+pub struct Places {
+    disp: ragged.Ragged<u8>,
+    nl_lo: vec.Vec<u32>,
+    nl: vec.Vec<u32>,
+}
+
+impl Places {
+    pub fn build(fl: &files.FileList, ft: &diag_out.FileTable, set: &source.SourceSet) -> Places {
+        let nf = fl.abs_path.len();
+        let mut disp = ragged.Ragged::<u8>.new();
+        let mut nl_lo = vec.Vec::<u32>.with_capacity(nf + 1);
+        let mut nl = vec.Vec::<u32>.new();
+        let mut buf = vec.Vec::<u8>.new();
+        for f in 0..nf {
+            let dp = ft.path.get(f);
+            if dp.len() > 0 && dp[0] == 47 {
+                buf.clear();
+                buf.extend_from_slice(fl.package.get_ref(f).as_bytes());
+                buf.push(47);
+                buf.extend_from_slice(fl.rel_path.get_ref(f).as_bytes());
+                disp.push_row(buf.as_slice());
+            } else {
+                disp.push_row(dp);
+            }
+            nl_lo.push(nl.len() as% u32);
+            let src = set.file(f);
+            for k in 0..src.len() {
+                if src[k] == 10 { nl.push(k as% u32); }
+            }
+        }
+        nl_lo.push(nl.len() as% u32);
+        return Places.{ disp: disp, nl_lo: nl_lo, nl: nl };
+    }
+
+    pub fn locate(&self, f: u32, off: u32) -> (vec.Vec<u8>, u32) {
+        let mut file = vec.Vec::<u8>.new();
+        let fu = f as usize;
+        if fu >= self.disp.rows() { return (file, 1); }
+        file.extend_from_slice(self.disp.row(fu));
+        let lo = self.nl_lo.as_slice()[fu] as usize;
+        let hi = self.nl_lo.as_slice()[fu + 1] as usize;
+        let line = (search.lower_bound(&self.nl.as_slice()[lo..hi], off) as% u32) + 1;
+        return (file, line);
+    }
+}
+
+// The file that declares decl `d`.
+pub fn decl_file(ds: &decls.Decls, md: &modules.Modules, d: u32) -> u32 {
+    let m = ds.module.as_slice()[d as usize];
+    if m == NONE || (m as usize) >= md.mod_file.len() { return NONE; }
+    return md.mod_file.as_slice()[m as usize];
+}
+
+pub fn is_builtin_decl(ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, d: u32) -> bool {
+    let du = d as usize;
+    if du >= ds.decls() { return true; }
+    let m = ds.module.as_slice()[du];
+    if m == NONE || (m as usize) >= md.mod_pkg.len() { return true; }
+    let p = md.mod_pkg.as_slice()[m as usize] as usize;
+    if p >= fl.pkg_builtin.len() { return true; }
+    return fl.pkg_builtin.as_slice()[p];
+}
+
+fn cmp_site(a: &ConstSite, b: &ConstSite) -> i32 {
+    let cp = text.cmp(a.path.as_slice(), b.path.as_slice());
+    if cp != 0 { return cp; }
+    let cf = text.cmp(a.file.as_slice(), b.file.as_slice());
+    if cf != 0 { return cf; }
+    return if a.line < b.line then -1 else if a.line > b.line then 1 else 0;
+}
+
+fn cmp_const_group(a: &ConstGroup, b: &ConstGroup) -> i32 {
+    let na = a.members.len();
+    let nb = b.members.len();
+    if na != nb { return if nb < na then -1 else 1; }
+    let cn = text.cmp(a.name.as_slice(), b.name.as_slice());
+    if cn != 0 { return cn; }
+    for k in 0..na {
+        let cs = cmp_site(a.members.get_ref(k), b.members.get_ref(k));
+        if cs != 0 { return cs; }
+    }
+    return 0;
+}
+
+// Schedules an aggregate's elements for `value_text`: the closing `)`, then the elements with
+// `, ` between them, first element on top.
+fn push_kids(stk_k: &mut vec.Vec<u8>, stk_v: &mut vec.Vec<u32>, kids: &[u32]) {
+    stk_k.push(2);
+    stk_v.push(0);
+    let mut j = kids.len();
+    while j > 0 {
+        j = j - 1;
+        stk_k.push(0);
+        stk_v.push(kids[j]);
+        if j > 0 {
+            stk_k.push(3);
+            stk_v.push(0);
+        }
+    }
+}
+
+// Iterative value formatter matching `stave_driver::dup::value_text`.
+fn value_text(pool: &consteval.Consts, root: u32, out: &mut vec.Vec<u8>) {
+    out.clear();
+    let mut stk_k = vec.Vec::<u8>.new();
+    let mut stk_v = vec.Vec::<u32>.new();
+    stk_k.push(0);
+    stk_v.push(root);
+    while stk_k.len() > 0 {
+        let top = stk_k.len() - 1;
+        let sk = stk_k.as_slice()[top];
+        let v = stk_v.as_slice()[top];
+        stk_k.truncate(top);
+        stk_v.truncate(top);
+        if sk == 1 {
+            out.push(93);
+            continue;
+        }
+        if sk == 2 {
+            out.push(41);
+            continue;
+        }
+        if sk == 3 {
+            bytes.push_str(out, ", ");
+            continue;
+        }
+        let vk = pool.kind_of(v);
+        if vk == consteval.VK_INT {
+            let (neg, mag) = pool.scalar_of(v);
+            if neg { out.push(45); }
+            bytes.push_u64(out, mag);
+        } else if vk == consteval.VK_FLOAT {
+            let fmt = pool.v_a.as_slice()[v as usize];
+            let raw = pool.v_b.as_slice()[v as usize];
+            let bits = mem.f64_bits(consteval.float_of(fmt, raw));
+            out.push(102);
+            bytes.push_hex(out, bits, 16);
+        } else if vk == consteval.VK_BOOL {
+            let (_, b) = pool.scalar_of(v);
+            bytes.push_str(out, if b != 0 then "true" else "false");
+        } else if vk == consteval.VK_CHAR {
+            let (_, c) = pool.scalar_of(v);
+            bytes.push_str(out, "'\\u{");
+            let mut digits: usize = 1;
+            let mut tmp = c;
+            while tmp >= 16 {
+                tmp = tmp >> 4;
+                digits = digits + 1;
+            }
+            bytes.push_hex(out, c, digits);
+            bytes.push_str(out, "}'");
+        } else if vk == consteval.VK_STR {
+            let s = text.lossy(pool.str_bytes(v));
+            diag_out.push_json_string(out, s.as_slice());
+        } else if vk == consteval.VK_REP {
+            let (el, n) = pool.rep_parts(v);
+            out.push(91);
+            bytes.push_u64(out, n);
+            bytes.push_str(out, " x ");
+            stk_k.push(1);
+            stk_v.push(0);
+            stk_k.push(0);
+            stk_v.push(el);
+        } else if vk == consteval.VK_AGG || vk == consteval.VK_VARIANT {
+            if vk == consteval.VK_VARIANT {
+                let (vi, ks) = pool.variant_parts(v);
+                out.push(35);
+                bytes.push_u32(out, vi);
+                push_kids(&mut stk_k, &mut stk_v, ks);
+            } else {
+                push_kids(&mut stk_k, &mut stk_v, pool.agg_kids(v));
+            }
+            out.push(40);
+        }
+    }
+}
+
+fn is_cast_tok(tk: u8) -> bool {
+    return tk == terminals.T_KW_AS || tk == terminals.T_AS_PERCENT || tk == terminals.T_AS_PIPE || tk == terminals.T_AS_TILDE || tk == terminals.T_AS_QUESTION;
+}
+
+fn alias_of(ds: &decls.Decls, md: &modules.Modules, toks: &lex.Tokens, tc: &tc_rows.Typeck, d: u32) -> u32 {
+    let du = d as usize;
+    if du >= ds.decls() { return NONE; }
+    let f = decl_file(ds, md, d) as usize;
+    if f + 1 >= toks.file_tok.len() { return NONE; }
+    let ft_lo = toks.file_tok.as_slice()[f] as usize;
+    let ft_hi = toks.file_tok.as_slice()[f + 1] as usize;
+    let name = ft_lo + search.lower_bound(&toks.start.as_slice()[ft_lo..ft_hi], ds.off.as_slice()[du]);
+    let mut i = name;
+    while i < ft_hi && toks.kind.as_slice()[i] != terminals.T_EQ {
+        if toks.kind.as_slice()[i] == terminals.T_SEMI { return NONE; }
+        i = i + 1;
+    }
+    if i >= ft_hi { return NONE; }
+    let lo = i + 1;
+    let mut j = lo;
+    loop {
+        if j >= ft_hi || toks.kind.as_slice()[j] != terminals.T_IDENT { return NONE; }
+        j = j + 1;
+        if j >= ft_hi || toks.kind.as_slice()[j] != terminals.T_DOT { break; }
+        j = j + 1;
+    }
+    let hi = j;
+    if j >= ft_hi { return NONE; }
+    let next = toks.kind.as_slice()[j];
+    if next != terminals.T_SEMI && !is_cast_tok(next) { return NONE; }
+    if hi - lo < 3 { return NONE; }
+    let mut r = search.lower_bound(tc.fx.tok.as_slice(), lo as% u32);
+    while r < tc.fx.tok.len() && (tc.fx.tok.as_slice()[r] as usize) < hi {
+        if tc.fx.d.as_slice()[r] == d && tc.fx.kind.as_slice()[r] == tc_facts.T_GLOBAL {
+            let s = tc.fx.decl.as_slice()[r];
+            if s != NONE && (s as usize) < ds.decls() && ds.kind.as_slice()[s as usize] == decls.DK_CONST {
+                return s;
+            }
+        }
+        r = r + 1;
+    }
+    return NONE;
+}
+
+fn build_site(pl: &Places, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, d: u32) -> ConstSite {
+    let mut path = vec.Vec::<u8>.new();
+    decls.decl_path(&mut path, ds, md, nm, d);
+    let (file, line) = pl.locate(decl_file(ds, md, d), ds.off.as_slice()[d as usize]);
+    return ConstSite.{ path: path, file: file, line: line };
+}
+
+fn build_sites(pl: &Places, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, list: &[u32]) -> vec.Vec<ConstSite> {
+    let mut raw = vec.Vec::<ConstSite>.with_capacity(list.len());
+    for i in 0..list.len() {
+        raw.push(build_site(pl, ds, md, nm, list[i]));
+    }
+    let ord = text.sorted(raw.len(), fn(a: u32, b: u32) -> bool {
+        return cmp_site(raw.get_ref(a as usize), raw.get_ref(b as usize)) < 0;
+    });
+    let mut out = vec.Vec::<ConstSite>.with_capacity(raw.len());
+    for i in 0..ord.len() {
+        let s = raw.get_ref(ord.as_slice()[i] as usize);
+        let mut p = vec.Vec::<u8>.new();
+        p.extend_from_slice(s.path.as_slice());
+        let mut f = vec.Vec::<u8>.new();
+        f.extend_from_slice(s.file.as_slice());
+        out.push(ConstSite.{ path: p, file: f, line: s.line });
+    }
+    return out;
+}
+
+pub fn collect_consts(pl: &Places, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, toks: &lex.Tokens, tc: &tc_rows.Typeck, all: bool) -> (vec.Vec<ConstGroup>, vec.Vec<AliasGroup>) {
+    let nd = ds.decls();
+    let mut builtin = col.filled(nd, false);
+    let mut c_decl = vec.Vec::<u32>.new();
+    let mut c_sym = vec.Vec::<u32>.new();
+    let mut c_ty = vec.Vec::<u32>.new();
+    let mut c_val = ragged.Ragged::<u8>.new();
+    let mut c_hash = vec.Vec::<u64>.new();
+    let mut al_src = vec.Vec::<u32>.new();
+    let mut al_decl = vec.Vec::<u32>.new();
+    let mut vbuf = vec.Vec::<u8>.new();
+    for k in 0..nd {
+        if ds.kind.as_slice()[k] != decls.DK_CONST { continue; }
+        let d = k as% u32;
+        builtin.as_mut_slice()[k] = is_builtin_decl(ds, md, fl, d);
+        let (st, ty, _, _) = consteval.const_value(&sg.cx, d);
+        let vid = consteval.const_val_id(&sg.cx, d);
+        if st != consteval.CV_OK || vid == NONE { continue; }
+        let sym = ds.name.as_slice()[k];
+        value_text(&sg.cx.consts, vid, &mut vbuf);
+        let hv = form.hash_bytes(vbuf.as_slice()) ^ ((sym as u64) *% 0x9e37_79b9_7f4a_7c15) ^ ((ty as u64) << 17);
+        c_decl.push(d);
+        c_sym.push(sym);
+        c_ty.push(ty);
+        c_val.push_row(vbuf.as_slice());
+        c_hash.push(hv);
+        let s = alias_of(ds, md, toks, tc, d);
+        if s != NONE {
+            al_src.push(s);
+            al_decl.push(d);
+        }
+    }
+    let idx = hindex.HashIndex.build(c_hash.as_slice());
+    let mut seen = col.filled(c_decl.len(), false);
+    let mut raw_groups = vec.Vec::<ConstGroup>.new();
+    let mut members = vec.Vec::<u32>.new();
+    let no_sc = [0u32, 0, 0, 0];
+    for i in 0..c_decl.len() {
+        if seen.as_slice()[i] { continue; }
+        members.clear();
+        let h = c_hash.as_slice()[i];
+        let sym = c_sym.as_slice()[i];
+        let ty = c_ty.as_slice()[i];
+        let val = c_val.row(i);
+        let mut cand = idx.probe(h);
+        while cand != NONE {
+            let cu = cand as usize;
+            if !seen.as_slice()[cu] && c_sym.as_slice()[cu] == sym && c_ty.as_slice()[cu] == ty && c_val.row(cu).eq(val) {
+                seen.as_mut_slice()[cu] = true;
+                members.push(c_decl.as_slice()[cu]);
+            }
+            cand = idx.probe_after(h, cand);
+        }
+        if members.len() < 2 { continue; }
+        let mut keep = all;
+        if !keep {
+            for m in 0..members.len() {
+                if !builtin.as_slice()[members.as_slice()[m] as usize] { keep = true; }
+            }
+        }
+        if !keep { continue; }
+        let mut name = vec.Vec::<u8>.new();
+        if sym != NONE { name.extend_from_slice(nm.tab.text(sym as usize)); }
+        let mut ty_txt = vec.Vec::<u8>.new();
+        diag_sigs.display_full(&mut ty_txt, sg, ds, md, nm, &no_sc, ty);
+        let mut v_txt = vec.Vec::<u8>.new();
+        v_txt.extend_from_slice(val);
+        raw_groups.push(ConstGroup.{
+            name: name,
+            ty: ty_txt,
+            value: v_txt,
+            members: build_sites(pl, ds, md, nm, members.as_slice()),
+        });
+    }
+    let gord = text.sorted(raw_groups.len(), fn(a: u32, b: u32) -> bool {
+        return cmp_const_group(raw_groups.get_ref(a as usize), raw_groups.get_ref(b as usize)) < 0;
+    });
+    let mut groups = vec.Vec::<ConstGroup>.with_capacity(raw_groups.len());
+    for i in 0..gord.len() {
+        groups.push(mem.replace(raw_groups.get_mut(gord.as_slice()[i] as usize), ConstGroup.{
+            name: vec.Vec::<u8>.new(),
+            ty: vec.Vec::<u8>.new(),
+            value: vec.Vec::<u8>.new(),
+            members: vec.Vec::<ConstSite>.new(),
+        }));
+    }
+
+    let ap = sort.sort_perm(al_src.as_slice());
+    let mut raw_aliases = vec.Vec::<AliasGroup>.new();
+    let mut p: usize = 0;
+    while p < ap.len() {
+        let s = al_src.as_slice()[ap.as_slice()[p] as usize];
+        members.clear();
+        while p < ap.len() && al_src.as_slice()[ap.as_slice()[p] as usize] == s {
+            members.push(al_decl.as_slice()[ap.as_slice()[p] as usize]);
+            p = p + 1;
+        }
+        let mut keep = all;
+        if !keep {
+            for m in 0..members.len() {
+                if !builtin.as_slice()[members.as_slice()[m] as usize] { keep = true; }
+            }
+        }
+        if !keep { continue; }
+        let mut of = vec.Vec::<u8>.new();
+        decls.decl_path(&mut of, ds, md, nm, s);
+        raw_aliases.push(AliasGroup.{
+            of: of,
+            members: build_sites(pl, ds, md, nm, members.as_slice()),
+        });
+    }
+    let aord = text.sorted(raw_aliases.len(), fn(a: u32, b: u32) -> bool {
+        let xa = raw_aliases.get_ref(a as usize);
+        let xb = raw_aliases.get_ref(b as usize);
+        if xa.members.len() != xb.members.len() { return xb.members.len() < xa.members.len(); }
+        return text.cmp(xa.of.as_slice(), xb.of.as_slice()) < 0;
+    });
+    let mut aliases = vec.Vec::<AliasGroup>.with_capacity(raw_aliases.len());
+    for i in 0..aord.len() {
+        aliases.push(mem.replace(raw_aliases.get_mut(aord.as_slice()[i] as usize), AliasGroup.{
+            of: vec.Vec::<u8>.new(),
+            members: vec.Vec::<ConstSite>.new(),
+        }));
+    }
+    return (groups, aliases);
+}
