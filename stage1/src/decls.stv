@@ -1067,13 +1067,17 @@ fn raw_span(raw: &Raw, md: &modules.Modules, lx: &lex.Lexer, set: &source.Source
 
 // The name span of canonical decl d.
 pub fn span(ds: &Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, d: u32) -> (u32, u32, u32) {
+    if ds.kind.as_slice()[d as usize] == DK_MODULE { return (md.mod_file.as_slice()[ds.module.as_slice()[d as usize] as usize], 0, 0); }
+    return modules.tok_span(lx, set, t, name_tok(ds, md, t, d));
+}
+
+// The global token of the name of canonical decl d (not a module).
+pub fn name_tok(ds: &Decls, md: &modules.Modules, t: &lex.Tokens, d: u32) -> u32 {
     let f = md.mod_file.as_slice()[ds.module.as_slice()[d as usize] as usize];
     let off = ds.off.as_slice()[d as usize];
-    if ds.kind.as_slice()[d as usize] == DK_MODULE { return (f, 0, 0); }
     let lo = t.file_tok.as_slice()[f as usize];
     let hi = t.file_tok.as_slice()[f as usize + 1];
-    let g = search.lower_bound(&t.start.as_slice()[lo as usize..hi as usize], off) as% u32 + lo;
-    return modules.tok_span(lx, set, t, g);
+    return search.lower_bound(&t.start.as_slice()[lo as usize..hi as usize], off) as% u32 + lo;
 }
 
 // The dotted path of decl d (`main.Area`, `std.core.Copy`, `main.S.impl`).
