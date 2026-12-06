@@ -112,8 +112,8 @@ case "$step" in
            done ;;
   # `check` in parts that need nothing from each other, so each can run on its own machine:
   # `check-test` (whole, or shard 1 with the lints and shards 2 to 4), `check-gates-rest`,
-  # `stage1-ir-gate` (whole or in shards), `stage1-opt-gate`, and `stage1-be-gate` with the units
-  # that compare something.
+  # `stage1-test`, `stage1-ir-gate` (whole or in shards), `stage1-opt-gate`, and `stage1-be-gate`
+  # with the units that compare something.
   check-test)
            case "${1:-}" in
              ''|1) "$0" fmt; "$0" stave-fmt; "$0" clippy ;;
@@ -122,9 +122,9 @@ case "$step" in
            esac
            if [ -n "${1:-}" ]; then "$0" test-shard "$1"; else "$0" test; fi ;;
   check-gates-rest)
-           "$0" stage1-rules; "$0" interp-gate; "$0" stage1-gate; "$0" stage1-fmt-gate; "$0" stage1-test; "$0" gen-check; "$0" lang-budget; "$0" dup-gate ;;
+           "$0" stage1-rules; "$0" interp-gate; "$0" stage1-gate; "$0" stage1-fmt-gate; "$0" gen-check; "$0" lang-budget; "$0" dup-gate ;;
   check-gates)
-           "$0" check-gates-rest; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-be-gate obj plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex ;;
+           "$0" check-gates-rest; "$0" stage1-test; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-be-gate obj plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex ;;
   check)   "$0" check-test; "$0" check-gates ;;
   unsafe-diff) sh tools/ci-step/unsafe-diff.sh ;;
   # Scores a directory of answers (`--answers DIR`, `DIR/<task>/answer.stv`) against
