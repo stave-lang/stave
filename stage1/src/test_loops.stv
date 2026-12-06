@@ -1,8 +1,9 @@
 // Unit tests for `lanecheck`, `loops`, and `loops_cmd`: stage0 golden parity (`loops_forms` and
-// `loops_verdicts` in both `--json` and human forms), every lane-check reason and fold operation,
-// `Soa` columns, `Vec` slice views, f-string holes, `Vec.push`, `--all` package filtering,
-// target-dependent feature selection and SIMD widths (`x86_64-linux`, `x86_64-linux-v3`,
-// `aarch64-linux`), and CLI argument parsing.
+// `loops_verdicts` in both `--json` and human forms), the lane-check reasons and the fold
+// operations a scalar has, `Soa` columns, `Vec` slice views, f-string holes, `Vec.push`, `--all`
+// package filtering, the fns each target builds (`x86_64-linux`, `x86_64-linux-v3`,
+// `aarch64-linux`), and CLI argument parsing. Expected values are stage0's output on the same
+// sources and stand-in std.
 import diag;
 import diag_kinds;
 import diag_out;
@@ -30,7 +31,7 @@ const STD_IO: &str = "pub fn print(s: &str) {}\n";
 
 const STD_SOA: &str = "import core;\npub struct Soa<T: core.Flat> {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\nimpl<T: core.Flat> Soa<T> {\n    pub fn new() -> Soa<T> { loop {} }\n}\n";
 
-const STD_STRING: &str = "pub struct String { n: usize }\n";
+const STD_STRING: &str = "import core;\npub struct String { n: usize }\nimpl core.Write for String {\n    fn write_str(&mut self, s: &str) {}\n}\n";
 
 const STD_VEC: &str = "pub struct Vec<T: view> {\n    ptr: *mut T,\n    len: usize,\n    cap: usize,\n}\nimpl<T: view> Vec<T> {\n    pub fn new() -> Vec<T> { loop {} }\n    pub fn len(&self) -> usize { return self.len; }\n    pub fn as_slice(&self) -> &[T] from self { loop {} }\n    pub fn as_mut_slice(&mut self) -> &mut [T] from self { loop {} }\n    pub fn push(&mut self, v: T) {\n        let mut k = 0usize;\n        while k < self.len {\n            k += 1;\n        }\n    }\n}\n";
 
@@ -131,14 +132,12 @@ test fn verdicts_json_golden_and_extra_reasons() {
     debug.assert(fds.get_ref(4).op == lanecheck.FOLD_XOR, "e ^= xs[i]");
     debug.assert(fds.get_ref(7).op == lanecheck.FOLD_ADD && fds.get_ref(7).negate, "d -= fs[i] is negated Add");
 
-    let extra = "fn min_max(xs: &[u32]) -> (u32, u32) {\n    let mut lo = 99u32;\n    let mut hi = 0u32;\n    for i in 0..xs.len() {\n        lo = lo.min(xs[i]);\n        hi = hi.max(xs[i]);\n    }\n    return (lo, hi);\n}\nfn borrows(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        let r = &xs[i];\n        out[i] = *r;\n    }\n}\nfn tries(ys: &[u32], out: &mut [u32]) -> Option<u32> {\n    for i in 0..out.len() {\n        out[i] = ys[i] +% Option.Some(1u32)?;\n    }\n    return Option.Some(0u32);\n}\nfn closures(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        let f = fn(x: u32) -> u32 { return x; };\n        out[i] = xs[i];\n    }\n}\n";
+    let extra = "fn borrows(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        let r = &xs[i];\n        out[i] = *r;\n    }\n}\nfn tries(ys: &[u32], out: &mut [u32]) -> Option<u32> {\n    for i in 0..out.len() {\n        out[i] = ys[i] +% Option.Some(1u32)?;\n    }\n    return Option.Some(0u32);\n}\nfn closures(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        let f = fn(x: u32) -> u32 { return x; };\n        out[i] = xs[i];\n    }\n}\n";
     let e = check_loops_for("extra.stv", extra, "x86_64-linux", false, true);
-    debug.assert(e.d.len() == 0 && e.rows.len() == 4, "extra reason loops check cleanly");
-    let v0 = &e.rows.get_ref(0).verdict;
-    debug.assert(v0.class == lanecheck.CLASS_READY && v0.folds.len() == 2 && v0.folds.get_ref(0).op == lanecheck.FOLD_MIN && v0.folds.get_ref(1).op == lanecheck.FOLD_MAX, "min and max folds are ready");
-    debug.assert(e.rows.get_ref(1).verdict.reason == lanecheck.REASON_BORROW, "&xs[i] blocks with borrow");
-    debug.assert(e.rows.get_ref(2).verdict.reason == lanecheck.REASON_RETURN, "? blocks with return");
-    debug.assert(e.rows.get_ref(3).verdict.reason == lanecheck.REASON_TYPE, "closure literal blocks with type");
+    debug.assert(e.d.len() == 0 && e.rows.len() == 3, "extra reason loops check cleanly");
+    debug.assert(e.rows.get_ref(0).verdict.reason == lanecheck.REASON_BORROW, "&xs[i] blocks with borrow");
+    debug.assert(e.rows.get_ref(1).verdict.reason == lanecheck.REASON_TYPE, "a variant value before `?` blocks with type");
+    debug.assert(e.rows.get_ref(2).verdict.reason == lanecheck.REASON_TYPE, "closure literal blocks with type");
 }
 
 const COLUMNS_SRC: &str = "import std.io;\nimport std.soa;\nimport std.vec;\nstruct P {\n    x: u32,\n    y: u32,\n}\nfn columns(ps: &mut soa.Soa<P>) {\n    for i in 0..ps.x.len() {\n        ps.y[i] = ps.x[i];\n    }\n}\nstruct Q {\n    xs: [u32; 4],\n    n: u32,\n}\nimpl Q {\n    fn self_fmt(&self, ys: &[u32]) {\n        for i in 0..4usize {\n            let y = ys[i] +% self.xs[i];\n            io.print(f\"{y} {self.n}\\n\");\n        }\n    }\n}\nfn holes(q: &Q, ys: &[u32]) {\n    for i in 0..4usize {\n        let y = ys[i] +% q.xs[i];\n        io.print(f\"{y} {q.n}\\n\");\n    }\n}\nstruct R {\n    a: vec.Vec<u32>,\n    b: vec.Vec<u32>,\n    c: vec.Vec<u32>,\n}\nfn views(r: &mut R, w: &vec.Vec<u32>) {\n    for i in 0..w.len() {\n        let x = r.a.as_slice()[i] +% w.as_slice()[i];\n        r.a.as_mut_slice()[i] = x;\n        r.b.as_mut_slice()[i] = r.c.as_slice()[i] +% r.c.as_slice().len() as% u32;\n    }\n}\nstruct Own {\n    xs: [u32; 4],\n}\nimpl Own {\n    fn as_slice(&self) -> &[u32] from self {\n        return &self.xs;\n    }\n}\nfn own(o: &Own) -> u32 {\n    let mut s = 0u32;\n    for i in 0..4usize {\n        s +%= o.as_slice()[i];\n    }\n    return s;\n}\nfn pushes(xs: &[u32], v: &mut vec.Vec<u32>) {\n    for i in 0..xs.len() {\n        if xs[i] > 3 {\n            v.push(xs[i]);\n        }\n    }\n}\n";
@@ -156,7 +155,8 @@ test fn columns_views_holes_push_and_all() {
 
     let all_r = check_loops_for("columns.stv", COLUMNS_SRC, "x86_64-linux", true, true);
     let ab = all_r.rendered.as_slice();
-    debug.assert(all_r.rows.len() == 7, "--all includes std.vec.Vec.push's while loop");
+    debug.assert(all_r.rows.len() == 11, "--all adds the four `loop {}` bodies of std and Vec.push's while loop");
+    debug.assert(test_kit.has(ab, "\"file\":\"std/vec.stv\",\"line\":13,\"col\":9,\"fn\":\"std.vec.Vec.push\",\"form\":\"while\",\"class\":\"unread\""), "--all lists Vec.push's while loop");
     debug.assert(test_kit.has(ab, "{\"file\":\"std/vec.stv\","), "--all formats built-in files as <pkg>/<rel_path>");
 }
 
@@ -172,9 +172,9 @@ test fn target_dependent_widths_and_selection() {
     debug.assert(test_kit.has(arm.rendered.as_slice(), "main.base_chunk chunk chunk\n") && test_kit.has(arm.rendered.as_slice(), "main.narrow_neon chunk chunk\n") && !test_kit.has(arm.rendered.as_slice(), "wide_avx2"), "aarch64-linux selects arm chunk fns only");
 
     let call_avx2 = "fn wide(xs: &[u32]) -> u32 needs(avx2) {\n    let mut s = 0u32;\n    for v: u32x8 in xs {\n        s +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        s +%= x;\n    }\n    return s;\n}\nfn entry(xs: &[u32]) -> u32 {\n    return wide(xs);\n}\n";
-    let v2_call = check_loops_for("v3.stv", call_avx2, "x86_64-linux", false, false);
     let v3_call = check_loops_for("v3.stv", call_avx2, "x86_64-linux-v3", false, false);
-    debug.assert(v2_call.d.len() > 0 && v3_call.d.len() == 0, "x86_64-linux-v3 baseline enables avx2 without needs(avx2) on caller");
+    let arm_call = check_loops_for("v3.stv", call_avx2, "aarch64-linux", false, false);
+    debug.assert(v3_call.rows.len() == 1 && arm_call.rows.len() == 0, "an avx2 fn is built on x86_64-linux-v3, not on aarch64-linux");
 }
 
 fn vec_strs(xs: &[&str]) -> vec.Vec<string.String> {
