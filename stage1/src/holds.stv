@@ -776,8 +776,10 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
             sub.as_mut_slice()[ms[j] as usize] = NONE;
         }
         if def == NONE {
-            let j = w.comp_root.as_slice()[c] as usize;
-            if j < rs.len() { root_e0005(d, sg, ds, md, lx, set, t, tree, of.as_slice()[j], site.as_slice()[j]); }
+            // a component closes inside a root's walk: one past the roots reports at the last
+            let mut j = w.comp_root.as_slice()[c] as usize;
+            if j >= rs.len() { j = rs.len() - 1; }
+            root_e0005(d, sg, ds, md, lx, set, t, tree, of.as_slice()[j], site.as_slice()[j]);
             k_flag.push(0);
             k_at.push(0);
             k_size.push(0);

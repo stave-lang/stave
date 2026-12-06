@@ -106,8 +106,8 @@ const OP_VECG: u8 = 10;
 // are checked, not substituted (its type is discarded)
 const OP_DSC_IN: u8 = 11;
 const OP_DSC_OUT: u8 = 12;
-// after a type argument lowered outside any written type (a turbofish, a type-relative path): it
-// reports the refusals made inside it (`x` the count before) as `lower` does for a written type
+// after a type path argument lowered outside any written type (a turbofish, a type-relative path):
+// it reports the refusals made inside it (`x` the count before) as `lower` does for a written type
 const OP_CLAIM: u8 = 13;
 
 // `v3`, `v4`: their members.
@@ -1218,8 +1218,8 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
         lw.garg(types.GA_ERROR, 0, 0);
         return;
     }
-    let typed = c != NONE && (kind(tree, c as usize) == K_TYPE_BASE || (kind(tree, c as usize) == K_ARR_OR_IDX && child(tree, base, c as usize, K_TYPE) != NONE));
-    if typed && lw.nest == 0 {
+    // an array or slice argument is no owner: its refusals go to the one around it
+    if c != NONE && kind(tree, c as usize) == K_TYPE_BASE && lw.nest == 0 {
         lw.nest = 1;
         lw.frame(OP_CLAIM, c as usize, cx.tab.refused, 0);
     }
@@ -1449,7 +1449,9 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
         // checked before substituting, a discarded application too
         let tall = lw.alias_height(&cx.tab, x, target, args.as_slice()) > types.MAX_HEIGHT;
         if tall { lw.too_deep(tree, t, cut, it, g); }
-        if discarded && lw.counting {
+        // a discarded application is substituted uncounted (its height known to the ones around
+        // it), unless the budget is passed
+        if discarded && lw.counting && cx.tab.cnt_over {
             lw.vals.push(ERR);
             return;
         }
@@ -2031,15 +2033,20 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
     sg.params.push_row(tys.as_slice());
     sg.rfrom.push_row(ro.as_slice());
     sg.pfrom.push_row(sorted.as_slice());
-    // the refusals no written type reported (a `self` param's reference): the declaration's
-    let r1 = sg.cx.tab.refused;
-    if r1 > r0 && r1 > lw.claimed {
-        lw.claimed = r1;
-        let a = decls.name_tok(ds, md, t, d);
-        lw.td_it.push(it);
-        lw.td_lo.push(a);
-        lw.td_hi.push(a);
-    }
+    // the refusals no written type reported (a `self` param's reference)
+    claim_decl(lw, &sg.cx.tab, ds, md, t, it, d, r0);
+}
+
+// The refusals since the table's count was r0 that no written type reported are decl d's (of
+// item it): E0005 case `type` at its name, as the owner of its signature.
+fn claim_decl(lw: &mut Lw, tab: &types.Table, ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, it: u32, d: u32, r0: u32) {
+    let r1 = tab.refused;
+    if r1 <= r0 || r1 <= lw.claimed { return; }
+    lw.claimed = r1;
+    let a = decls.name_tok(ds, md, t, d);
+    lw.td_it.push(it);
+    lw.td_lo.push(a);
+    lw.td_hi.push(a);
 }
 
 // Builds every decl's signature facts (the passes of the module doc).
@@ -2564,6 +2571,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         let sc = scope_of(&sg.cx, ds, d as% u32, NONE);
         let sn = ds.impl_self_ty.as_slice()[d];
         lw.cur = d as% u32;
+        let r0 = sg.cx.tab.refused;
         let st = if sn == NONE then ERR else lower(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, base + sn as usize, false, sc);
         sg.cx.ty.as_mut_slice()[d] = st;
         let tn = ds.impl_trait_ty.as_slice()[d];
@@ -2574,6 +2582,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
             let r = trait_ref_at(&mut sg, &mut lw, tree, t, nm, set, cut, ds, it, if tb == NONE then tr else tb as usize, sc2);
             sg.trait_ref.as_mut_slice()[d] = r;
         }
+        claim_decl(&mut lw, &sg.cx.tab, ds, md, t, it, d as% u32, r0);
     }
     // 5. bounds
     for d in 0..n {
