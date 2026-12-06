@@ -31,6 +31,7 @@ import ffi_check;
 import files;
 import fmt_cmd;
 import gates;
+import harness;
 import holds;
 import intern;
 import ir_build;
@@ -68,6 +69,7 @@ import ir.bytes;
 import ir.canon;
 import ir.model;
 import std.env;
+import std.idx;
 import std.io;
 import std.mem;
 import std.string;
@@ -93,6 +95,8 @@ const USAGE: &str = "usage: stage1 build|check [PATH] [--release] [-o OUT] [--ta
 
 pub struct Cli {
     pub is_build: bool,
+    // `stage1 test`: lowered with every `test fn` a root, built per test by the harness
+    pub tests: bool,
     pub help: bool,
     pub release: bool,
     pub root: string.String,
@@ -106,7 +110,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0 };
+        return Cli.{ is_build: is_build, tests: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0 };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -114,7 +118,7 @@ impl Cli {
     }
 
     pub fn wants_ir_pipeline(&self) -> bool {
-        return self.is_build || self.wants(D_LIR | D_IR | D_OPT);
+        return self.is_build || self.tests || self.wants(D_LIR | D_IR | D_OPT);
     }
 }
 
@@ -128,14 +132,18 @@ pub struct BuildOut {
     pub ir: Option<vec.Vec<u8>>,
     pub opt: Option<vec.Vec<u8>>,
     pub diags: Option<vec.Vec<u8>>,
+    // the bytes of `err` that are rendered diagnostics (its start)
+    pub shown: usize,
+    pub observed: harness.Observed,
+    pub tests: harness.TestSet,
 }
 
-fn usage(msg: &str) -> i32 {
+pub fn usage(msg: &str) -> i32 {
     io.eprint(f"stage1: {msg}\nrun `stage1 --help` for usage\n");
     return fmt_cmd.EXIT_USAGE;
 }
 
-fn opt_text(o: &Option<string.String>) -> string.String {
+pub fn opt_text(o: &Option<string.String>) -> string.String {
     return match o {
         Option.Some(s) => text.string_of(s.as_bytes()),
         Option.None => string.String.new(),
@@ -158,7 +166,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
         return Result.Ok(h);
     }
     if !text.eq_str(cmd.as_bytes(), "build") && !text.eq_str(cmd.as_bytes(), "check") {
-        return Result.Err(f"unknown command `{cmd}` (stage1 runs build, check, fmt, and ir)");
+        return Result.Err(f"unknown command `{cmd}` (stage1 runs build, check, run, test, fmt, loops, dup, and ir)");
     }
     let mut cli = Cli.defaults(text.eq_str(cmd.as_bytes(), "build"));
     let mut root_set = false;
@@ -368,6 +376,7 @@ fn lower_and_emit(
     out_path: &mut string.String,
     ir_err: &mut vec.Vec<u8>,
     ir_err_code: &mut i32,
+    kept: &mut Option<model.Module>,
 ) {
     mark_finding_bodies(m, dg);
     let kn = match kn_opt {
@@ -383,6 +392,7 @@ fn lower_and_emit(
         },
     };
     if had_lo { lw_sub.reset_run(&mut lo, ds); }
+    lo.s_mono.tests = cli.tests;
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut c.tq, &mut lo.tq);
     let mut module = model.Module.new();
@@ -397,7 +407,7 @@ fn lower_and_emit(
     }
     // `check` that dumps no stage past `lir` stops at lowering: promotion verifies the module,
     // which is a build step (a program stage1 has no diagnostic for yet may fail it).
-    if !cli.is_build && !cli.wants(D_IR | D_OPT) {
+    if !cli.is_build && !cli.tests && !cli.wants(D_IR | D_OPT) {
         if !part {
             if cli.release { module.mode = model.MODE_RELEASE; }
             canon.canon(&mut module);
@@ -411,17 +421,22 @@ fn lower_and_emit(
         return;
     }
     let mut fn_nodes = lw_stack.collect_fn_nodes(&lo, &module, cg);
-    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, cli.is_build || cli.wants(D_OPT), ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, ir_err);
+    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, cli.is_build || cli.tests || cli.wants(D_OPT), ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, ir_err);
     if rc != fmt_cmd.EXIT_OK {
         *ir_err_code = rc;
         return;
     }
-    if !cli.is_build { return; }
+    if !cli.is_build && !cli.tests { return; }
     if !x86 {
         let tn = cli.target.as_str();
         let s = f"stage1: `codegen` is not implemented yet for this program: target `{tn}` is not supported for codegen by stage1\n";
         ir_err.extend_from_slice(s.as_bytes());
         *ir_err_code = fmt_cmd.EXIT_USAGE;
+        return;
+    }
+    // the harness links one executable per test: no stack section (each test's entry is its own)
+    if cli.tests {
+        *kept = Option.Some(module);
         return;
     }
     match resolve_out_path(cli, single, pkg_name) {
@@ -523,6 +538,34 @@ pub fn resolve_status(
     return fmt_cmd.EXIT_OK;
 }
 
+// The listed rows of d as the conformance runner compares them.
+fn observe(d: &diag.Diags, rows: &[u32], ft: &diag_out.FileTable, set: &source.SourceSet) -> harness.Observed {
+    let mut need = vec.Vec::<bool>.with_capacity(ft.rank.len());
+    for _ in 0..ft.rank.len() { need.push(false); }
+    for k in 0..rows.len() {
+        let f = d.file.as_slice()[rows[k] as usize];
+        if f != idx.NONE { need.as_mut_slice()[f as usize] = true; }
+    }
+    let lines = diag_out.Lines.of_needed(set, ft, need.as_slice());
+    let mut ob = harness.Observed.new();
+    for k in 0..rows.len() {
+        let i = rows[k] as usize;
+        let f = d.file.as_slice()[i];
+        ob.sev.push(d.severity(i));
+        ob.code.push(d.code.as_slice()[i]);
+        ob.has_loc.push(f != idx.NONE);
+        if f == idx.NONE {
+            ob.file.push_row(&[0u8][0..0]);
+            ob.line.push(0);
+        } else {
+            let (ln, _) = lines.line_col(f as usize, d.start.as_slice()[i]);
+            ob.file.push_row(ft.path.get(f as usize));
+            ob.line.push(ln);
+        }
+    }
+    return ob;
+}
+
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
 pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &files.Target) -> BuildOut {
     let x86 = target.alias.as_bytes()[0] == 120;
@@ -557,6 +600,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut typing = vec.Vec::<u64>.new();
     let mut sizes = vec.Vec::<u64>.new();
     let mut aligns = vec.Vec::<u64>.new();
+    let mut doms = vec.Vec::<Option<testgen.Domain>>.new();
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
@@ -569,7 +613,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         let mut c = typeck.build(&mut sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, x86, base);
         c.fx.name_errors(&rows, &ds, &toks, &tree);
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
-        testgen.check_tests(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
+        doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         tc = Option.Some(c);
     }
@@ -604,6 +648,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut has_elf = false;
     let mut elf_bytes = vec.Vec::<u8>.new();
     let mut out_path = string.String.new();
+    let mut kept: Option<model.Module> = Option.None;
     match &mut tc {
         Option.Some(c) => {
             let st = stmts.build(&nm, &toks, &cut, &tree);
@@ -662,9 +707,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 }
             }
             let after_ranks = d.order(ft.rank.as_slice());
-            let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !(cli.is_build && mir_unk) && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
+            let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code);
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept);
             }
         }
         Option.None => {
@@ -678,17 +723,45 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
     if d.bad.get() {
         bytes.push_str(&mut err_buf, "stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None };
+        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
     }
+    let n_shown = shown.len();
     err_buf.extend_from_slice(shown.as_slice());
+    let observed = observe(&d, rows.as_slice(), &ft, set);
     let has_errs = d.has_errors(rows.as_slice());
     let diags_dump = if cli.wants(D_DIAGS) then Option.Some(dump.diags(&d, rows.as_slice(), &ft, set)) else Option.None;
     let mut not_run = string.String.new();
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &mut not_run, &mut err_buf) {
-        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump };
+        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
     }
-    let final_code = resolve_status(cli.is_build, is_lib, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
-    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump };
+    let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    let mut tests = harness.TestSet.new();
+    if final_code == fmt_cmd.EXIT_OK {
+        match kept {
+            Option.Some(module) => {
+                let mut decls_of = vec.Vec::<u32>.new();
+                harness.root_test_fns(fl, &md, &ds, &nm, &module, &mut tests.names, &mut tests.fns, &mut decls_of);
+                for k in 0..decls_of.len() {
+                    let dk = decls_of.as_slice()[k] as usize;
+                    tests.doms.push(if dk < doms.len() then mem.replace(&mut doms.as_mut_slice()[dk], Option.None) else Option.None);
+                }
+                tests.module = Option.Some(module);
+            }
+            Option.None => {}
+        }
+    }
+    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, shown: n_shown, observed: observed, tests: tests };
+}
+
+// Discovers the packages and sources of `cli.root` (a checked root) with the library directory's
+// `std` and `runtime`, then runs `execute_set`. Err: the library directory is missing.
+pub fn build_root(cli: &Cli, target: &files.Target) -> Result<BuildOut, string.String> {
+    let lib = loops_cmd.library_dir()?;
+    let std_dir = paths.join(lib.as_str(), "std");
+    let runtime_dir = paths.join(lib.as_str(), "runtime");
+    let fl = files.discover(cli.root.as_str(), std_dir.as_str(), runtime_dir.as_str(), target);
+    let set = source.read_all(&fl);
+    return Result.Ok(execute_set(cli, &fl, &set, target));
 }
 
 pub fn run() -> i32 {
@@ -716,16 +789,11 @@ pub fn run() -> i32 {
         Result.Ok(_) => {}
         Result.Err(m) => { return usage(m.as_str()); }
     }
-    let mut lib = string.String.new();
-    match loops_cmd.library_dir() {
-        Result.Ok(d) => { lib = d; }
+    let mut res = BuildOut.{ code: fmt_cmd.EXIT_OK, err: vec.Vec::<u8>.new(), has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
+    match build_root(&cli, &target) {
+        Result.Ok(r) => { res = r; }
         Result.Err(m) => { return usage(m.as_str()); }
     }
-    let std_dir = paths.join(lib.as_str(), "std");
-    let runtime_dir = paths.join(lib.as_str(), "runtime");
-    let fl = files.discover(cli.root.as_str(), std_dir.as_str(), runtime_dir.as_str(), &target);
-    let set = source.read_all(&fl);
-    let res = execute_set(&cli, &fl, &set, &target);
     let _ = io.write_all(2, res.err.as_slice());
     if res.code != fmt_cmd.EXIT_OK { return res.code; }
     if res.has_elf {

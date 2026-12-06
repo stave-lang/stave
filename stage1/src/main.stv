@@ -1,10 +1,13 @@
 // stage1 CLI dispatcher: `stage1 ir ...` (`ir_cmd`), `stage1 fmt ...` (`fmt_cmd`), `stage1 loops
-// ...` (`loops_cmd`), `stage1 dup ...` (`dup_cmd`), and `stage1 build|check ...` (`build_cmd`).
+// ...` (`loops_cmd`), `stage1 dup ...` (`dup_cmd`), `stage1 run ...` (`run_cmd`), `stage1 test
+// ...` (`test_cmd`), and `stage1 build|check ...` (`build_cmd`).
 import build_cmd;
 import dup_cmd;
 import fmt_cmd;
 import ir_cmd;
 import loops_cmd;
+import run_cmd;
+import test_cmd;
 import text;
 import std.env;
 
@@ -15,6 +18,8 @@ fn main() -> i32 {
         if text.eq_str(cmd.as_bytes(), "fmt") { return fmt_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "loops") { return loops_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "dup") { return dup_cmd.run(); }
+        if text.eq_str(cmd.as_bytes(), "run") { return run_cmd.run(); }
+        if text.eq_str(cmd.as_bytes(), "test") { return test_cmd.run(); }
     }
     return build_cmd.run();
 }

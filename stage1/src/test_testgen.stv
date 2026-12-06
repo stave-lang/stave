@@ -1,4 +1,4 @@
-// Unit tests for `testgen` and `test_harness`: `SplitMix64`, `int_edges`, edge/sample input
+// Unit tests for `testgen` and `harness`: `SplitMix64`, `int_edges`, edge/sample input
 // generation, literals, `E0214` diagnostics, ZST/range edge cases, IR caller emission through
 // `ir.load` (`ir.verify` + `ir.canon`), zero-param `main`, marker stripping, `tail`, reports, and
 // `3 > 1 > 2` exit-code precedence.
@@ -10,7 +10,7 @@ import dump;
 import kinds;
 import sigs;
 import tc_rows;
-import test_harness;
+import harness;
 import test_kit;
 import testgen;
 import text;
@@ -199,8 +199,8 @@ test fn inputs_diagonals_dedup_and_sampling() {
         debug.assert(l <= 17 && kv <= 9, "slice len and k within bounds");
         if l == 0 { hit0 = true; }
         if l == 17 { hit17 = true; }
-        let s1 = test_harness.show_input(&ds, &is1, row);
-        let s2 = test_harness.show_input(&ds, &is2, is2.input(i));
+        let s1 = harness.show_input(&ds, &is1, row);
+        let s2 = harness.show_input(&ds, &is2, is2.input(i));
         debug.assert(text.eq(s1.as_bytes(), s2.as_bytes()), "identical input rendering");
     }
     debug.assert(hit0 && hit17, "edge lengths 0 and 17 generated");
@@ -226,7 +226,7 @@ test fn struct_edge_positions_and_array_of_struct() {
     d.add_param(mem.str_bytes("k"), gk);
     let inp = testgen.generate_inputs(&d);
     let n = testgen.int_edges(testgen.i128_u64(0), testgen.i128_u64(255)).len();
-    let shown = test_harness.show_input(&d, &inp, inp.input(n));
+    let shown = harness.show_input(&d, &inp, inp.input(n));
     debug.assert(text.eq_str(shown.as_bytes(), "o = O.{ s: S.{ a: 0u8, b: 255u8 }, c: false }, k = 255u8"), "anti-diagonal k=0 hits odd flattened positions 1 and 3");
 
     let empty_f = ragged.Ragged::<u8>.new();
@@ -242,47 +242,47 @@ test fn literals_and_float_boundaries() {
     let mut inp = testgen.Inputs.new();
     let gi8 = add_int(&mut d, 0, testgen.i128_i64(-128), testgen.i128_i64(127));
     let vi8 = inp.push_scalar(testgen.VK_INT, 0xffff_ffff_ffff_ffff, (-128i64) as% u64);
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gi8, vi8).as_bytes(), "-128i8"), "-128i8");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gi8, vi8).as_bytes(), "-128i8"), "-128i8");
 
     let gc = add_scalar(&mut d, testgen.GK_CHAR);
     let vc1 = inp.push_scalar(testgen.VK_CHAR, 0, 0x27);
     let vc2 = inp.push_scalar(testgen.VK_CHAR, 0, 0x10_ffff);
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gc, vc1).as_bytes(), "'\\''"), "escaped quote");
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gc, vc2).as_bytes(), "'\\u{10ffff}'"), "max unicode char");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gc, vc1).as_bytes(), "'\\''"), "escaped quote");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gc, vc2).as_bytes(), "'\\u{10ffff}'"), "max unicode char");
 
     let gf32 = add_scalar(&mut d, testgen.GK_F32);
     let vf1 = inp.push_scalar(testgen.VK_F32, 0, 0x3f80_0000);
     let vf0 = inp.push_scalar(testgen.VK_F32, 0, 0x8000_0000);
     let vfnan = inp.push_scalar(testgen.VK_F32, 0, 0x7fc0_0000);
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gf32, vf1).as_bytes(), "1.0f32"), "1.0f32");
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gf32, vf0).as_bytes(), "-0.0f32"), "-0.0f32");
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gf32, vfnan).as_bytes(), "mem.f32_from_bits(0x7fc00000)"), "f32 NaN bits");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gf32, vf1).as_bytes(), "1.0f32"), "1.0f32");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gf32, vf0).as_bytes(), "-0.0f32"), "-0.0f32");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gf32, vfnan).as_bytes(), "mem.f32_from_bits(0x7fc00000)"), "f32 NaN bits");
 
     let gf64 = add_scalar(&mut d, testgen.GK_F64);
     let vdnan = inp.push_scalar(testgen.VK_F64, 0, 0x7ff8_0000_0000_0000);
     let vde5 = inp.push_scalar(testgen.VK_F64, 0, mem.f64_bits(0.00001));
     let vde16 = inp.push_scalar(testgen.VK_F64, 0, mem.f64_bits(10000000000000000.0));
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gf64, vdnan).as_bytes(), "mem.f64_from_bits(0x7ff8000000000000)"), "f64 NaN bits");
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gf64, vde5).as_bytes(), "1e-5f64"), "1e-5 boundary");
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gf64, vde16).as_bytes(), "1e16f64"), "1e16 boundary");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gf64, vdnan).as_bytes(), "mem.f64_from_bits(0x7ff8000000000000)"), "f64 NaN bits");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gf64, vde5).as_bytes(), "1e-5f64"), "1e-5 boundary");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gf64, vde16).as_bytes(), "1e16f64"), "1e16 boundary");
 
     let gb = add_scalar(&mut d, testgen.GK_BOOL);
     let gt1 = d.add_gen(testgen.GK_TUPLE, 0, testgen.i128_u64(0), testgen.i128_u64(0), &[gb]);
     let vt = inp.push_scalar(testgen.VK_BOOL, 0, 1);
     let vtl = inp.push_list(&[vt]);
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gt1, vtl).as_bytes(), "(true,)"), "1-tuple");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gt1, vtl).as_bytes(), "(true,)"), "1-tuple");
 
     let gu8 = add_int(&mut d, 5, testgen.i128_u64(0), testgen.i128_u64(255));
     let gsl = add_sl(&mut d, gu8, testgen.i128_u64(0), testgen.i128_u64(4));
     let v1 = inp.push_scalar(testgen.VK_INT, 0, 1);
     let v2 = inp.push_scalar(testgen.VK_INT, 0, 2);
     let vsl = inp.push_list(&[v1, v2]);
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gsl, vsl).as_bytes(), "&[1u8, 2u8]"), "slice literal");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gsl, vsl).as_bytes(), "&[1u8, 2u8]"), "slice literal");
 
     let ga0 = add_arr(&mut d, gb, 0);
     let empty_u32 = vec.Vec::<u32>.new();
     let va0 = inp.push_list(empty_u32.as_slice());
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, ga0, va0).as_bytes(), "[]"), "empty array literal");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, ga0, va0).as_bytes(), "[]"), "empty array literal");
 
     let mut fn_p = ragged.Ragged::<u8>.new();
     fn_p.push_row(mem.str_bytes("a"));
@@ -291,11 +291,11 @@ test fn literals_and_float_boundaries() {
     let v7 = inp.push_scalar(testgen.VK_INT, 0, 7);
     let vf = inp.push_scalar(testgen.VK_BOOL, 0, 0);
     let vp = inp.push_list(&[v7, vf]);
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, gp, vp).as_bytes(), "geo.Pair::<u8>.{ a: 7u8, b: false }"), "struct literal");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, gp, vp).as_bytes(), "geo.Pair::<u8>.{ a: 7u8, b: false }"), "struct literal");
 
     let empty_fn = ragged.Ragged::<u8>.new();
     let ge = d.add_struct(mem.str_bytes("E"), &empty_fn, empty_u32.as_slice());
-    debug.assert(text.eq_str(test_harness.literal(&d, &inp, ge, va0).as_bytes(), "E.{ }"), "empty struct literal");
+    debug.assert(text.eq_str(harness.literal(&d, &inp, ge, va0).as_bytes(), "E.{ }"), "empty struct literal");
 }
 
 test fn zst_scalars_and_slice_ranges() {
@@ -380,12 +380,12 @@ test fn emit_test_caller_verifies_and_deduplicates_statics() {
     let mut ld = load.load(mem.str_bytes(ir_src));
     debug.assert(ld.ok(), "seed IR loads cleanly");
     let fns_before = ld.m.fns();
-    match test_harness.set_zero_param_main(&mut ld.m, 0) {
+    match harness.set_zero_param_main(&mut ld.m, 0) {
         Result.Ok(_) => {}
         Result.Err(_) => { debug.assert(false, "zero-param main succeeds"); }
     }
     debug.assert(ld.m.main == 0 && ld.m.fns() == fns_before, "zero-param test fn sets module.main directly with no wrapper");
-    debug.assert(test_harness.set_zero_param_main(&mut ld.m, 1).is_err(), "parameterized test fn rejected by set_zero_param_main");
+    debug.assert(harness.set_zero_param_main(&mut ld.m, 1).is_err(), "parameterized test fn rejected by set_zero_param_main");
 
     let z0 = testgen.i128_u64(0);
     let mut dom = testgen.Domain.new();
@@ -422,7 +422,7 @@ test fn emit_test_caller_verifies_and_deduplicates_statics() {
     let inp = testgen.generate_inputs(&dom);
     let picked = [0usize, 1usize, 2usize, 3usize, 0usize];
     let mut caller: u32 = 0;
-    match test_harness.emit_test_caller(&mut ld.m, 1, &dom, &inp, &picked, 5) {
+    match harness.emit_test_caller(&mut ld.m, 1, &dom, &inp, &picked, 5) {
         Result.Ok(fid) => { caller = fid; }
         Result.Err(_) => { debug.assert(false, "emit_test_caller succeeds"); }
     }
@@ -434,31 +434,31 @@ test fn emit_test_caller_verifies_and_deduplicates_statics() {
     canon.canon(&mut ld2.m);
     let txt2 = print.print(&ld2.m);
     debug.assert(txt1.as_slice().eq(txt2.as_slice()), "emitted module is already canonical");
-    debug.assert(test_harness.emit_test_caller(&mut ld.m, 1, &dom, &inp, &[0usize], 3).is_err(), "out-of-order caller tag rejected");
+    debug.assert(harness.emit_test_caller(&mut ld.m, 1, &dom, &inp, &[0usize], 3).is_err(), "out-of-order caller tag rejected");
 }
 
 test fn harness_markers_tail_reports_and_exit_precedence() {
-    debug.assert(test_harness.exit_precedence(true, test_harness.EXIT_BUG) == 3, "3 beats 1");
-    debug.assert(test_harness.exit_precedence(false, test_harness.EXIT_BUG) == 3, "3 beats 0");
-    debug.assert(test_harness.exit_precedence(true, test_harness.EXIT_USAGE) == 1, "1 beats 2");
-    debug.assert(test_harness.exit_precedence(true, test_harness.EXIT_OK) == 1, "1 beats 0");
-    debug.assert(test_harness.exit_precedence(false, test_harness.EXIT_USAGE) == 2, "2 beats 0");
-    debug.assert(test_harness.exit_precedence(false, test_harness.EXIT_OK) == 0, "0 when clean");
+    debug.assert(harness.exit_precedence(true, harness.EXIT_BUG) == 3, "3 beats 1");
+    debug.assert(harness.exit_precedence(false, harness.EXIT_BUG) == 3, "3 beats 0");
+    debug.assert(harness.exit_precedence(true, harness.EXIT_USAGE) == 1, "1 beats 2");
+    debug.assert(harness.exit_precedence(true, harness.EXIT_OK) == 1, "1 beats 0");
+    debug.assert(harness.exit_precedence(false, harness.EXIT_USAGE) == 2, "2 beats 0");
+    debug.assert(harness.exit_precedence(false, harness.EXIT_OK) == 0, "0 when clean");
 
     let mut raw = vec.Vec::<u8>.new();
     raw.push(97);
-    raw.extend_from_slice(mem.str_bytes(test_harness.INPUT_MARKER));
+    raw.extend_from_slice(mem.str_bytes(harness.INPUT_MARKER));
     raw.extend_from_slice(mem.str_bytes("b\n"));
-    raw.extend_from_slice(mem.str_bytes(test_harness.SKIP_MARKER));
-    raw.extend_from_slice(mem.str_bytes(test_harness.INPUT_MARKER));
+    raw.extend_from_slice(mem.str_bytes(harness.SKIP_MARKER));
+    raw.extend_from_slice(mem.str_bytes(harness.INPUT_MARKER));
     raw.push(1);
     raw.push(99);
-    debug.assert(test_harness.count_marker(raw.as_slice(), mem.str_bytes(test_harness.INPUT_MARKER)) == 2, "2 input markers");
-    debug.assert(test_harness.count_marker(raw.as_slice(), mem.str_bytes(test_harness.SKIP_MARKER)) == 1, "1 skip marker");
-    let stripped = test_harness.without_markers(raw.as_slice());
+    debug.assert(harness.count_marker(raw.as_slice(), mem.str_bytes(harness.INPUT_MARKER)) == 2, "2 input markers");
+    debug.assert(harness.count_marker(raw.as_slice(), mem.str_bytes(harness.SKIP_MARKER)) == 1, "1 skip marker");
+    let stripped = harness.without_markers(raw.as_slice());
     debug.assert(stripped.as_slice().eq(mem.str_bytes("ab\n\x01c")), "markers stripped cleanly");
 
-    debug.assert(text.eq_str(test_harness.tail_text(mem.str_bytes("")).as_bytes(), ""), "empty tail");
+    debug.assert(text.eq_str(harness.tail_text(mem.str_bytes("")).as_bytes(), ""), "empty tail");
     let mut all = string.String.new();
     let mut want = string.String.new();
     for i in 0..30u32 {
@@ -466,31 +466,31 @@ test fn harness_markers_tail_reports_and_exit_precedence() {
         all.push_str(line.as_str());
         if i >= 10 { want.push_str(line.as_str()); }
     }
-    debug.assert(text.eq(test_harness.tail_text(all.as_bytes()).as_bytes(), want.as_bytes()), "last 20 lines");
-    debug.assert(text.eq(test_harness.tail_text(&all.as_bytes()[0..all.len() - 1]).as_bytes(), &want.as_bytes()[0..want.len() - 1]), "last 20 lines without trailing newline");
+    debug.assert(text.eq(harness.tail_text(all.as_bytes()).as_bytes(), want.as_bytes()), "last 20 lines");
+    debug.assert(text.eq(harness.tail_text(&all.as_bytes()[0..all.len() - 1]).as_bytes(), &want.as_bytes()[0..want.len() - 1]), "last 20 lines without trailing newline");
 
     let mut utf = vec.Vec::<u8>.new();
-    for _ in 0..test_harness.TAIL_BYTES {
+    for _ in 0..harness.TAIL_BYTES {
         utf.push(0xc3);
         utf.push(0xa9);
     }
     utf.push(120);
-    let ut = test_harness.tail_text(utf.as_slice());
-    debug.assert(ut.len() == test_harness.TAIL_BYTES - 1 && ut.as_bytes()[0] == 0xc3 && ut.as_bytes()[ut.len() - 1] == 120, "UTF-8 continuation byte skipped at tail cut");
+    let ut = harness.tail_text(utf.as_slice());
+    debug.assert(ut.len() == harness.TAIL_BYTES - 1 && ut.as_bytes()[0] == 0xc3 && ut.as_bytes()[ut.len() - 1] == 120, "UTF-8 continuation byte skipped at tail cut");
 
-    let r_def = test_harness.replay_cmd(mem.str_bytes("."), mem.str_bytes("main.t"), 3, false, mem.str_bytes("gpu-sm86"), Option.None, Option.Some(test_harness.DEFAULT_TIMEOUT_SECS));
+    let r_def = harness.replay_cmd(mem.str_bytes("."), mem.str_bytes("main.t"), 3, false, mem.str_bytes("gpu-sm86"), Option.None, Option.Some(harness.DEFAULT_TIMEOUT_SECS));
     debug.assert(text.eq_str(r_def.as_bytes(), "stave test . --filter main.t --exact --input 3 --target gpu-sm86"), "default timeout omitted");
-    let r_lim = test_harness.replay_cmd(mem.str_bytes("."), mem.str_bytes("main.t"), 3, false, mem.str_bytes("gpu-sm86"), Option.None, Option.Some(5));
+    let r_lim = harness.replay_cmd(mem.str_bytes("."), mem.str_bytes("main.t"), 3, false, mem.str_bytes("gpu-sm86"), Option.None, Option.Some(5));
     debug.assert(text.eq_str(r_lim.as_bytes(), "stave test . --filter main.t --exact --input 3 --target gpu-sm86 --timeout 5"), "custom timeout");
-    let r_unlim = test_harness.replay_cmd(mem.str_bytes("."), mem.str_bytes("main.t"), 3, false, mem.str_bytes("gpu-sm86"), Option.None, Option.None);
+    let r_unlim = harness.replay_cmd(mem.str_bytes("."), mem.str_bytes("main.t"), 3, false, mem.str_bytes("gpu-sm86"), Option.None, Option.None);
     debug.assert(text.eq_str(r_unlim.as_bytes(), "stave test . --filter main.t --exact --input 3 --target gpu-sm86 --timeout 0"), "unlimited timeout");
 
-    let mut rep = test_harness.TestFnReport.new();
-    rep.push_simple(mem.str_bytes("main.spin"), test_harness.OUT_FAILED_TIMEOUT, 2, mem.str_bytes("dbg\n"), mem.str_bytes("err\n"), mem.str_bytes(""));
+    let mut rep = harness.TestFnReport.new();
+    rep.push_simple(mem.str_bytes("main.spin"), harness.OUT_FAILED_TIMEOUT, 2, mem.str_bytes("dbg\n"), mem.str_bytes("err\n"), mem.str_bytes(""));
     debug.assert(text.eq_str(rep.render().as_bytes(), "TIMEOUT   test main.spin after 2 s\n    stdout: dbg\n    err\ntest fns: 0 passed, 1 failed, 0 not run\n"), "timeout report");
 
-    let mut rep2 = test_harness.TestFnReport.new();
-    rep2.push_with_inputs(mem.str_bytes("main.sparse"), test_harness.OUT_PASSED, 0, mem.str_bytes(""), mem.str_bytes(""), mem.str_bytes(""), 100, 100, 95, false, 0, mem.str_bytes(""), mem.str_bytes(""));
+    let mut rep2 = harness.TestFnReport.new();
+    rep2.push_with_inputs(mem.str_bytes("main.sparse"), harness.OUT_PASSED, 0, mem.str_bytes(""), mem.str_bytes(""), mem.str_bytes(""), 100, 100, 95, false, 0, mem.str_bytes(""), mem.str_bytes(""));
     debug.assert(test_kit.has(rep2.render().as_bytes(), "note: `requires` skipped 95 of 100 inputs"), "sparse filter note");
 }
 
@@ -506,13 +506,13 @@ test fn conformance_field_ranges_and_filters_domain_parity() {
         } else if text.eq_str(dk.p_names.row(0), "p") {
             let ik = testgen.generate_inputs(dk);
             debug.assert(dk.filters == 0 && ik.len() > 15, "field_ranges narrows without filter");
-            let first0 = test_harness.show_input(dk, &ik, ik.input(0));
+            let first0 = harness.show_input(dk, &ik, ik.input(0));
             debug.assert(text.eq_str(first0.as_bytes(), "p = Point.{ x: -3i32, y: 7i32 }, t = Tag.{ id: 0u8, on: false }"), "exact first input of field_ranges");
-            let anti0 = test_harness.show_input(dk, &ik, ik.input(9));
+            let anti0 = harness.show_input(dk, &ik, ik.input(9));
             debug.assert(text.eq_str(anti0.as_bytes(), "p = Point.{ x: -3i32, y: 7i32 }, t = Tag.{ id: 0u8, on: true }"), "exact anti-diagonal of field_ranges");
         } else {
             let ik = testgen.generate_inputs(dk);
-            let first2 = test_harness.show_input(dk, &ik, ik.input(0));
+            let first2 = harness.show_input(dk, &ik, ik.input(0));
             debug.assert(text.eq_str(first2.as_bytes(), "q = Pair::<u16>.{ a: 0u16, b: 0u16 }, c = geo.Cell.{ row: 0u32, col: 0u32 }"), "generic + imported struct literal path");
         }
     }

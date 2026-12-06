@@ -367,19 +367,22 @@ impl lw.Lower {
             let ii = lw.inst_in(x, &self.bk);
             let marked = marked_entries(x);
             let mut taken = col.filled(n, false);
+            let tests = self.s_mono.tests;
             if !self.s_mono.release {
                 for d in 0..n {
-                    if x.ds.flags.as_slice()[d] & decls.F_TEST != 0 || !root_fn(x, &ii, d) { continue; }
+                    if (x.ds.flags.as_slice()[d] & decls.F_TEST != 0 && !tests) || !root_fn(x, &ii, d) { continue; }
                     if ii.pkg_kind(d as% u32) == inst.PK_BUILTIN { continue; }
                     own.push(d as% u32);
                     taken.as_mut_slice()[d] = true;
                 }
             }
-            // a `test fn` is the test harness's entry, whatever else it is
+            // a `test fn` is the test harness's entry, whatever else it is: a root only when
+            // lowering for `stage1 test`
             for d in 0..n {
                 let f = x.ds.flags.as_slice()[d];
-                if taken.as_slice()[d] || f & decls.F_TEST != 0 { continue; }
-                if f & decls.F_EXTERN_EXPORT == 0 && !marked.as_slice()[d] { continue; }
+                let is_test = f & decls.F_TEST != 0;
+                if taken.as_slice()[d] || (is_test && !tests) { continue; }
+                if !is_test && f & decls.F_EXTERN_EXPORT == 0 && !marked.as_slice()[d] { continue; }
                 if !root_fn(x, &ii, d) { continue; }
                 fixed.push(d as% u32);
                 taken.as_mut_slice()[d] = true;

@@ -865,6 +865,14 @@ pub fn check_test_decl(diags: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut
     if !ok && reported { tc.fx.body.as_mut_slice()[d as usize] = bf | tc_facts.B_ERROR; }
     return if ok then Option.Some(dom) else Option.None;
 }
+// Per decl: the input domain of a `test fn` with parameters that passes its checks (`E0214`),
+// None for every other decl.
+pub fn test_domains(diags: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> vec.Vec<Option<Domain>> {
+    let mut out = vec.Vec::<Option<Domain>>.with_capacity(ds.kind.len());
+    for d in 0..ds.kind.len() { out.push(check_test_decl(diags, tc, sg, ds, md, nm, lx, set, t, cut, tree, d as% u32)); }
+    return out;
+}
+
 pub fn check_tests(diags: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
-    for d in 0..ds.kind.len() { let _ = check_test_decl(diags, tc, sg, ds, md, nm, lx, set, t, cut, tree, d as% u32); }
+    let _ = test_domains(diags, tc, sg, ds, md, nm, lx, set, t, cut, tree);
 }

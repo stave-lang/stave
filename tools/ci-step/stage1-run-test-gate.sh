@@ -1,0 +1,177 @@
+#!/bin/sh
+# stage1's `run` and `test` against stage0's (contracts/cli-stage1.md):
+#
+# 1. Build `stage1` with stage0 (`timeout 1800`).
+# 2. `stage1 test` and `stave test` on library packages of stage1 and on small packages written
+#    here (passing, failing, trapping, timed-out, and parameterized `test fn`s, a dependency's
+#    `test fn`, `--filter`, `--input`, `--release`): stdout byte-equal (the conformance line, every
+#    result line in order, the `test fns:` summary) and the same exit status.
+# 3. `stage1 run` and `stave run` on conformance run programs (also `--release` and with ARGS):
+#    stdout byte-equal and the same exit status.
+# Every compiler and program run is under `timeout`.
+#
+#   tools/ci-step/run.sh stage1-run-test-gate
+set -eu
+cd "$(dirname "$0")/../.."
+ROOT="$PWD"
+OUT="$ROOT/target/stage1-run-test-gate"
+PROFILE="${STAVE_GATE_PROFILE:-debug}"
+S0="$ROOT/target/$PROFILE/stave"
+export STAVE_STD_DIR="$ROOT"
+
+if [ "$PROFILE" = release ]; then
+  cargo build -q --locked --release -p stave-cli
+else
+  cargo build -q --locked -p stave-cli
+fi
+
+rm -rf "$OUT"
+mkdir -p "$OUT/pkg" "$OUT/cmp"
+S1="$OUT/stage1"
+timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+  cat "$OUT/build.log" >&2
+  exit 1
+}
+
+# Packages with every kind of `test fn` result.
+pkg() {
+  mkdir -p "$OUT/pkg/$1/src"
+  printf 'name = "%s"\nkind = "%s"\nversion = "0.1.0"\n%s' "$1" "$2" "$3" >"$OUT/pkg/$1/stave.toml"
+}
+pkg outcomes bin ""
+cat >"$OUT/pkg/outcomes/src/main.stv" <<'EOF'
+import std.debug;
+import std.io;
+import std.vec;
+
+fn main() -> i32 {
+    return 0;
+}
+
+fn at(v: &vec.Vec<u32>, i: usize) -> u32 { return v.as_slice()[i]; }
+
+fn grow(a: u8, b: u8) -> u8 { return a + b; }
+
+test fn passes() {
+    debug.assert(io.kind("stave.toml").is_ok(), "runs in the package directory");
+}
+
+test fn asserts() {
+    io.print("line one\n");
+    io.eprint("to stderr\n");
+    let one: u32 = 1;
+    debug.assert(one + 1 == 3, "arithmetic");
+}
+
+test fn traps_bounds() {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1);
+    let x = at(&v, 5);
+    io.print(f"never {x}\n");
+}
+
+test fn traps_overflow() {
+    let x = grow(200, 100);
+    io.print(f"never {x}\n");
+}
+
+test fn many_lines() {
+    for i in 0u32..30 { io.print(f"out {i}\n"); }
+    debug.assert(false, "after thirty lines");
+}
+
+test fn spins() {
+    io.print("before the loop\n");
+    let mut n: u64 = 0;
+    loop { n = n +% 1; }
+}
+
+test fn inputs_pass(a: u8, b: u8) requires(a < 100 && b < 100) {
+    debug.assert((a as u32) + (b as u32) < 200, "sum");
+}
+
+test fn inputs_fail(x: u32) requires(x < 1000) {
+    debug.assert(x < 500, "x below 500");
+}
+
+test fn inputs_skipped(x: u32) requires(x % 1000 == 7) {
+    debug.assert(x % 1000 == 7, "filtered");
+}
+EOF
+pkg withdep bin '
+[dependencies]
+dep = { path = "dep" }
+'
+mkdir -p "$OUT/pkg/withdep/dep/src"
+printf 'name = "dep"\nkind = "lib"\nversion = "0.1.0"\n' >"$OUT/pkg/withdep/dep/stave.toml"
+cat >"$OUT/pkg/withdep/dep/src/lib.stv" <<'EOF'
+import std.debug;
+
+pub fn twice(x: u32) -> u32 { return x * 2; }
+
+test fn not_run_by_the_root() {
+    debug.assert(false, "a dependency's test fn belongs to its own package");
+}
+EOF
+cat >"$OUT/pkg/withdep/src/main.stv" <<'EOF'
+import std.debug;
+import dep;
+
+fn main() -> i32 {
+    return dep.twice(0) as i32;
+}
+
+test fn uses_dep() {
+    debug.assert(dep.twice(4) == 8, "twice");
+}
+EOF
+
+fail=0
+n=0
+# same LABEL DIR ARGS...: stage0 and stage1 give the same stdout and exit status for `ARGS`, run
+# in DIR.
+same() {
+  label="$1"
+  dir="$2"
+  shift 2
+  d="$OUT/cmp/$label"
+  mkdir -p "$d"
+  r0=0
+  r1=0
+  (cd "$dir" && timeout 600 "$S0" "$@" </dev/null >"$d/out0" 2>"$d/err0") || r0=$?
+  (cd "$dir" && PATH="/bin:/usr/bin" timeout 600 "$S1" "$@" </dev/null >"$d/out1" 2>"$d/err1") || r1=$?
+  n=$((n + 1))
+  if [ "$r0" != "$r1" ] || ! cmp -s "$d/out0" "$d/out1"; then
+    echo "stage1-run-test-gate: DIFF $label: $* (exit stage0=$r0 stage1=$r1)"
+    diff "$d/out0" "$d/out1" | head -n 20 || true
+    tail -n 5 "$d/err1"
+    fail=1
+  fi
+}
+
+for t in prims/seq obj x64; do
+  same "test-$(echo "$t" | tr / _)" "$ROOT" test "stage1/$t"
+done
+P="$OUT/pkg"
+same test-outcomes "$P" test outcomes --timeout 2
+same test-outcomes-release "$P" test outcomes --timeout 2 --release
+same test-filter "$P" test outcomes --filter inputs
+same test-filter-none "$P" test outcomes --filter nothing_matches
+same test-exact "$P" test outcomes --filter main.passes --exact
+same test-input "$P" test outcomes --filter main.inputs_fail --exact --input 24
+same test-input-past "$P" test outcomes --filter main.inputs_fail --exact --input 99999
+same test-input-several "$P" test outcomes --input 0
+same test-dep "$P" test withdep
+
+R="$ROOT/tests/conformance/run"
+for name in bounds_ok arena atomic_ops assign_target_roots bounds_empty arena_full; do
+  same "run-$name" "$R" run "$name.stv"
+  same "run-$name-release" "$R" run "$name.stv" --release
+done
+same run-args "$R" run bounds_ok.stv one "two words" -- --three
+
+if [ "$fail" != 0 ]; then
+  echo "stage1-run-test-gate: FAILED" >&2
+  exit 1
+fi
+echo "stage1-run-test-gate: ok ($n comparisons)"

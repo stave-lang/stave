@@ -182,6 +182,15 @@ pub fn single(src: &str) -> Out {
     return k.run();
 }
 
+// A command line as the process arguments give it (every one valid UTF-8).
+pub fn arg_vec(xs: &[&str]) -> vec.Vec<Option<string.String>> {
+    let mut v = vec.Vec::<Option<string.String>>.with_capacity(xs.len());
+    for i in 0..xs.len() {
+        v.push(Option.Some(string.String.from_str(xs[i])));
+    }
+    return v;
+}
+
 // Whether the bytes of `needle` occur in `hay`.
 pub fn has(hay: &[u8], needle: &str) -> bool {
     let n = mem.str_bytes(needle);
