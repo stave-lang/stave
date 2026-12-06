@@ -437,13 +437,11 @@ pub fn run() -> i32 {
         let _ = io.write_all(2, shown.as_slice());
         return EXIT_USER;
     }
-    let outc = match out_rep {
-        Option.Some(r) => r,
-        Option.None => {
-            io.eprint("stage1: not supported: const evaluation\n");
-            return EXIT_USAGE;
-        }
-    };
+    if out_rep.is_none() {
+        io.eprint("stage1: not supported: const evaluation\n");
+        return EXIT_USAGE;
+    }
+    let outc = out_rep.unwrap();
     if outc.status == dup.REP_INTERNAL {
         let m = text.string_of(outc.msg.as_slice());
         return fmt_cmd.internal_error(f"lowering: {m}");

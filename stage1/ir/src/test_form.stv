@@ -14,7 +14,8 @@ import std.vec;
 fn load(src: &str) -> model.Module {
     let ld = read.read(mem.str_bytes(src));
     debug.assert(ld.errs.len() == 0, "test_form: input rejected");
-    return ld.m;
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
 }
 
 fn load_canon(src: &str) -> model.Module {
@@ -23,10 +24,15 @@ fn load_canon(src: &str) -> model.Module {
     return m;
 }
 
+fn text_of(m: &model.Module, f: u32, s: &form.SelfTypes, cx: &form.Callees) -> vec.Vec<u8> {
+    let form.Form.{ text, size: _ } = form.form(m, f, s, cx).unwrap();
+    return text;
+}
+
 fn plain(m: &model.Module, f: u32) -> vec.Vec<u8> {
     let s = form.no_self_types();
     let cx = form.empty_callees();
-    return form.form(m, f, &s, &cx).unwrap().text;
+    return text_of(m, f, &s, &cx);
 }
 
 fn has(hay: &[u8], needle: &str) -> bool {
@@ -100,13 +106,13 @@ test fn self_types_and_methods_up_to_self() {
     cx.label.push_row(mem.str_bytes("-.other"));
     let sa = form.SelfTypes.new(&m, 1);
     let sb = form.SelfTypes.new(&m, 2);
-    let a0 = form.form(&m, 0, &sa, &cx).unwrap().text;
-    let b0 = form.form(&m, 2, &sb, &cx).unwrap().text;
+    let a0 = text_of(&m, 0, &sa, &cx);
+    let b0 = text_of(&m, 2, &sb, &cx);
     debug.assert(a0.as_slice().eq(b0.as_slice()), "ref Self methods match");
     debug.assert(has(a0.as_slice(), "fn((ref Self)) -> t0\n"), "(ref Self) spelled");
-    let a1 = form.form(&m, 1, &sa, &cx).unwrap().text;
-    let b1 = form.form(&m, 3, &sb, &cx).unwrap().text;
-    let b4 = form.form(&m, 4, &sb, &cx).unwrap().text;
+    let a1 = text_of(&m, 1, &sa, &cx);
+    let b1 = text_of(&m, 3, &sb, &cx);
+    let b4 = text_of(&m, 4, &sb, &cx);
     debug.assert(a1.as_slice().eq(b1.as_slice()), "Self method calls match");
     debug.assert(has(a1.as_slice(), "@Self.-.get"), "@Self.-.get spelled");
     debug.assert(!a1.as_slice().eq(b4.as_slice()), "method of another type differs");
@@ -122,9 +128,9 @@ test fn same_code_joins_equal_callee_chains() {
     let mut cx = form.empty_callees();
     cx.same = same;
     let s = form.no_self_types();
-    let w0 = form.form(&m, 0, &s, &cx).unwrap().text;
-    let w1 = form.form(&m, 1, &s, &cx).unwrap().text;
-    let w4 = form.form(&m, 4, &s, &cx).unwrap().text;
+    let w0 = text_of(&m, 0, &s, &cx);
+    let w1 = text_of(&m, 1, &s, &cx);
+    let w4 = text_of(&m, 4, &s, &cx);
     debug.assert(w0.as_slice().eq(w1.as_slice()), "equal after same_code");
     debug.assert(!w0.as_slice().eq(w4.as_slice()), "distinct leaf callee stays distinct");
 }

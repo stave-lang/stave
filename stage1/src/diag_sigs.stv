@@ -6,7 +6,6 @@ import ast;
 import consteval;
 import decls;
 import diag;
-import diag_kinds;
 import diag_names;
 import generated.terminals;
 import intern;
@@ -274,7 +273,7 @@ fn display_with(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: Opt
             }
         } else if tag == types.TK_ADT {
             match md {
-                Option.Some(m) => { diag_kinds.decl_path(out, ds, m, nm, a); }
+                Option.Some(m) => { decls.decl_path(out, ds, m, nm, a); }
                 Option.None => {
                     let s = ds.name.as_slice()[a as usize];
                     if s != NONE { out.extend_from_slice(nm.tab.text(s as usize)); } else { out.push(95); }

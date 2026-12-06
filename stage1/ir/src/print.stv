@@ -251,8 +251,9 @@ pub fn key_text_with(m: &model.Module, t: u32, map: &[u32], text: &ragged.Ragged
 
 // The TypeKey text of type t.
 pub fn key_text(m: &model.Module, t: u32, o: &mut vec.Vec<u8>) {
+    let no_map = vec.Vec::<u32>.new();
     let empty = ragged.Ragged::<u8>.new();
-    key_text_with(m, t, &[], &empty, o);
+    key_text_with(m, t, no_map.as_slice(), &empty, o);
 }
 
 fn stack(m: &model.Module, o: &mut vec.Vec<u8>) {
