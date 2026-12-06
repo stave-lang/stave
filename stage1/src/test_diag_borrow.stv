@@ -26,6 +26,9 @@ import std.mem;
 import std.vec;
 
 const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\n";
+// `CORE` with `Display` for `u32`: an f-string hole with a field path needs the checker's
+// `Display` row for its type.
+const CORE_FMT: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\npub trait Write {\n    fn write_str(&mut self, s: &str);\n}\npub trait Display {\n    fn fmt<W: Write>(&self, w: &mut W);\n}\nimpl Display for u32 {\n    fn fmt<W: Write>(&self, w: &mut W) {}\n}\n";
 const CELL: &str = "pub struct UnsafeCell<T> {\n    pub v: T,\n}\n";
 const MEM_MOD: &str = "pub struct PrivBox<T> {\n    pub d: T,\n    hidden: u32,\n}\npub fn replace<T: view>(dst: &mut T, src: T) -> T { return src; }\n";
 const VEC_MOD: &str = "import std.core;\npub struct Vec<T: view> { ptr: *mut T, len: usize, cap: usize }\nimpl<T: view> Vec<T> {\n    pub fn new() -> Vec<T> { return Vec::<T>.{ ptr: 0usize as *mut T, len: 0, cap: 0 }; }\n    pub fn len(&self) -> usize { return self.len; }\n    pub fn push(&mut self, v: T) {}\n    pub fn get_ref(&self, i: usize) -> &T from self { return &(*self.ptr); }\n}\nimpl<T: view> Drop for Vec<T> {\n    fn drop(&mut self) {}\n}\n";
@@ -40,7 +43,7 @@ fn run_json_opts(src: &str, with_extras: bool, with_string: bool, check_clause: 
     let ps = k.package("std", true, false, false);
     k.dep(pm, "std", ps);
     k.file(pm, "main", src);
-    k.file(ps, "core", CORE);
+    k.file(ps, "core", if with_string then CORE_FMT else CORE);
     if with_string { k.file(ps, "string", STRING_MOD); }
     if with_extras {
         k.file(ps, "cell", CELL);
