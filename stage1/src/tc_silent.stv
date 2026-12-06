@@ -11,8 +11,8 @@
 //   unknown whether the path ends (`typeck.body_end`, `never_return`, marked there);
 // - E0210: an expression statement without assignment whose type is not decided (`tc_discard`);
 // - E0801 / E0808: a `spawn` with no `scope` around it in its fn, closure, or `spawn` body;
-// - E0219, E0503, E0601: a `for` loop of no decided kind, a chunk loop without a tail clause,
-//   or one that binds `&mut` lanes from a source that is not a `&mut` sequence;
+// - E0219, E0503, E0601, E0201: a `for` loop whose source rules, iterator `next`, or annotated
+//   element is not decided (`tc_for`, marked at the loop);
 // - E0205: a shift by a const or static this stage has no value of (`tc_shift`);
 // - E0418: an array repeat `[e; n]` whose element's Copy question is still open (`tc_repeat`);
 // - a fn item made a value that is `unsafe`, `extern`, has a param `from` clause or a fn-typed
@@ -22,8 +22,6 @@
 // - a node, binding, param, or return whose type holds a vector, mask, aligned slice, or fn type
 //   that needs a feature (the SIMD rule of the checker this stage does not report, E0606 at an
 //   aligned access, and its lowering gates E0700 to E0704);
-//   a `for` loop with a type annotation that is no chunk loop, or with a tail clause (E0601,
-//   E0609);
 // - a field, column, struct literal, or inherent method without `pub` of another module
 //   (E0106, which this stage reports for patterns only);
 // - a `from` clause or a feature name inside the block (a closure's or a fn type's: E0514,
@@ -57,12 +55,9 @@ const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
 const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
 const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
 const K_FN_DECL: u8 = node_kinds.KIND_FN_DECL;
-const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
 const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
 const K_STMT: u8 = node_kinds.KIND_STMT;
-const K_TAIL_CLAUSE: u8 = node_kinds.KIND_TAIL_CLAUSE;
-const K_TYPE: u8 = node_kinds.KIND_TYPE;
 const K_FROM: u8 = node_kinds.KIND_FROM;
 const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
 const K_PARAM_FROM: u8 = node_kinds.KIND_PARAM_FROM;
@@ -112,24 +107,9 @@ impl tc_rows.Typeck {
                 if ks.len() == 1 && v == UNK { return true; }
             } else if k == K_STMT && tk(t, a) == terminals.T_KW_SPAWN {
                 if !in_scope(sg, t, tree, r) { return true; }
-            } else if k == K_FOR_STMT {
-                if self.silent_for(tab, tree, base, r) { return true; }
             }
         }
         return false;
-    }
-
-    // `for` row r: no kind decided, or a chunk loop stage0 may refuse.
-    fn silent_for(&self, tab: &types.Table, tree: &ast.Ast, base: usize, r: usize) -> bool {
-        let fk = self.fx.fk.as_slice()[r];
-        if fk & tc_facts.FK_KIND == tc_facts.FK_NONE { return true; }
-        let tl = consteval.child(tree, base, r, K_TAIL_CLAUSE) != NONE;
-        if fk & tc_facts.FK_CHUNK == 0 { return tl || consteval.child(tree, base, r, K_TYPE) != NONE; }
-        if !tl { return true; }
-        let b = self.acc.as_slice()[r];
-        let mb = b != NONE && b != UNK && b != ERR && tab.tag_of(b) == types.TK_REF && tab.a_of(b) == 1;
-        let kk = fk & tc_facts.FK_KIND;
-        return mb && kk != tc_facts.FK_SEQ_MUT && kk != tc_facts.FK_VEC_SEQ_MUT;
     }
 
     // The steps of the check: a callee stage0 refuses or gates at a call or as a value.
@@ -268,7 +248,7 @@ impl tc_rows.Typeck {
     // Whether a value of type v may be a view: it holds a reference, a fn value, a view struct or
     // enum, or a generic param of the body's with `view`, at any depth; any type this does not
     // take apart.
-    fn may_view(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> bool {
+    pub fn may_view(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> bool {
         let tab = &sg.cx.tab;
         // each distinct type once: components are shared, so a type of n distinct parts may
         // hold 2^n leaves
