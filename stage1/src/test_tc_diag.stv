@@ -698,6 +698,19 @@ test fn mask_select_on_a_generic_lane() {
     debug.assert(n == 1, "E0605 at the select");
 }
 
+test fn mask_lane_keeps_its_lanes() {
+    let (d, _) = check("const N: usize = size_of::<vec<mask16x8, 2>>();\nfn f(v: vec<mask32x4, 2>) {}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "has the lane type `mask32x4`, which no vector has\n") == 1, "a mask lane in a signature");
+    debug.assert(occurrences(ms, "has the lane type `mask16x8`, which no vector has\n") == 1, "a mask lane in a request");
+}
+
+test fn compare_on_a_generic_lane() {
+    let (_, _, ty) = run("fn h<T: Copy>(v: vec<T, 4>) {\n    let m = v < v;\n}\nfn main() {}\n");
+    debug.assert(test_kit.has(ty.as_slice(), " mask 0 4\n"), "a generic param's lane has 0 bits: the compare is `mask0x4`");
+}
+
 // The number of times needle occurs in hay.
 fn occurrences(hay: &[u8], needle: &str) -> u32 {
     let n = mem.str_bytes(needle);

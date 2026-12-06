@@ -525,12 +525,15 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
                 if r.y.as_slice()[k] == 0 {
                     display(&mut buf, sg, ds, nm, &sc, ty);
                 } else if tag == types.TK_MASK {
+                    // the mask's width and lanes: the concrete type, or a mask lane
                     buf.extend_from_slice(mem.str_bytes("mask"));
                     text.push_u32(&mut buf, (ty >> 8) & 0xff);
+                    buf.push(120);
+                    text.push_u32(&mut buf, ty & 0xff);
                 } else {
                     scalar_text(&mut buf, tag, (ty >> 8) & 0xff, ty & 0xff);
                 }
-                if code == consteval.EV_VEC_SPELLED {
+                if code == consteval.EV_VEC_SPELLED && tag != types.TK_MASK {
                     buf.push(120);
                     text.push_u32(&mut buf, x);
                 }

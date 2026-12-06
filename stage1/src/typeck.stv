@@ -1832,7 +1832,7 @@ impl tc_rows.Typeck {
         if eq_only && (tag == types.TK_PTR || tag == types.TK_FN) { return self.t_bool; }
         if tag == types.TK_VECTOR {
             let lane = tab.a_of(u);
-            let w = lane_bits(tab, lane);
+            let w = tc_builtins.lane_bits(tab, lane);
             return tab.key(types.TK_MASK, w, tab.b_of(u));
         }
         if tag == types.TK_MASK && eq_only { return u; }
@@ -1956,7 +1956,7 @@ impl tc_rows.Typeck {
         }
         let lane = tab.a_of(v);
         let mode = tk(t, first_tok(tree, c) + 1);
-        let mask = tab.key(types.TK_MASK, lane_bits(tab, lane), tab.b_of(v));
+        let mask = tab.key(types.TK_MASK, tc_builtins.lane_bits(tab, lane), tab.b_of(v));
         let ks = tree.kids.row(c);
         let mut i: usize = 0;
         for j in 0..ks.len() {
@@ -2407,13 +2407,6 @@ fn plain_ty(tab: &types.Table, ty: u32, ptrs: bool) -> bool {
         st.extend_from_slice(tab.x(x));
     }
     return true;
-}
-
-// The bits of a vector lane type (an int or float type).
-fn lane_bits(tab: &types.Table, lane: u32) -> u32 {
-    if tab.tag_of(lane) == types.TK_INT { return tab.int_bits(lane); }
-    let f = tab.a_of(lane);
-    return if f == 1 then 32u32 else if f == 2 then 64u32 else 16u32;
 }
 
 // Whether `Unary` row u is `-` folded into the number literal (token kind lit) it negates (its

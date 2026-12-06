@@ -270,7 +270,7 @@ fn lanes_ok(n: u32) -> bool {
 
 // The bits of lane type t; 0 for a lane that is no int or float (a generic param's, after its
 // E0609), as stage0's `lane_bits`.
-fn lane_bits(tab: &types.Table, t: u32) -> u32 {
+pub fn lane_bits(tab: &types.Table, t: u32) -> u32 {
     if tab.tag_of(t) == types.TK_INT { return tab.int_bits(t); }
     if tab.tag_of(t) != types.TK_FLOAT { return 0; }
     let f = tab.a_of(t);
