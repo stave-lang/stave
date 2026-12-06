@@ -11,13 +11,21 @@
 // Where a fn's written types are gated by width: its generic params always; its params and return
 // unless it writes `needs(...)` (also one E0709 rejects); its body and contract clauses, where the
 // body checker visits them (`typeck.is_body`), unless its features are some. Every other written
-// type (fields, payloads, aliases, consts, statics, impl and trait headers, bounds) is gated. A
-// type path's generic arguments are visited only where lowering visits them: the path names a
-// struct, an enum, or a ready alias with as many params, a trait as a bound or an impl's trait,
-// or `vec<T, N>` / `mask<W, N>` with two; anything else is not lowered and not gated.
+// type (fields, payloads, aliases, consts, statics, impl and trait headers, bounds) is gated.
+// A written type is gated where it is lowered as a type. A generic argument list is lowered only
+// against the params of what it resolved to, given as many arguments as those (a type param
+// lowers an argument written as a type, a const param evaluates one written as a constant, with
+// the types in it): a struct, enum, or ready alias in a type (a trait in a bound or an impl's
+// trait slot), `vec<T, N>`, `mask<W, N>`; in an expression, a fn, struct, enum, trait, method,
+// or generic alias the resolver named, a built-in fn (type params only), a built-in method that
+// reads its arguments by their form, or a method the checker found and that is called with as
+// many arguments as its params. Anything else (a wrong count, a type at a const param, a local,
+// an unresolved name, a struct as a bound) lowers no argument. A value path names a type only in
+// an expression of a body the checker visits (not in an array length or a const argument).
 //
-// Not here: E0700 and E0701 (they take an op's class from the lowering table), and the E0702 of
-// a value a body with `needs(...)` or a generic instance holds.
+// Not here: E0700 and E0701 (they take an op's class from the lowering table); the E0702 of a
+// value a body holds that is not written as a type (`inherit`: in any body, with or without
+// `needs(...)`, and in generic instances); the E0702 of an f-string hole naming a vector type.
 import ast;
 import consteval;
 import decls;
@@ -58,16 +66,22 @@ const M_SIG_NEEDS: u8 = 1;
 const M_BODY_FEATS: u8 = 2;
 const M_WHERE: u8 = 3;
 const M_TRAIT: u8 = 4;
+// An expression of a body the checker visits, where a value path is checked.
+const M_BODY: u8 = 8;
 
+const K_ARGS: u8 = node_kinds.KIND_ARGS;
+const K_ARR_OR_IDX: u8 = node_kinds.KIND_ARR_OR_IDX;
 const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
 const K_BOUND_ITEM: u8 = node_kinds.KIND_BOUND_ITEM;
 const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
+const K_GENERIC_ARG: u8 = node_kinds.KIND_GENERIC_ARG;
 const K_GENERIC_ARGS: u8 = node_kinds.KIND_GENERIC_ARGS;
 const K_GENERICS: u8 = node_kinds.KIND_GENERICS;
 const K_IMPL_DECL: u8 = node_kinds.KIND_IMPL_DECL;
 const K_NEEDS: u8 = node_kinds.KIND_NEEDS;
 const K_PARAM: u8 = node_kinds.KIND_PARAM;
 const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
 const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
 const K_RET_CLAUSE: u8 = node_kinds.KIND_RET_CLAUSE;
@@ -277,7 +291,7 @@ fn node_toks(tree: &ast.Ast, g: usize) -> (u32, u32) {
 // closed baseline features `base`.
 pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, base: u64) {
     let mut g = Gate.{ x86: x86, base: base, max: mono.max_vector_bits(base), seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new() };
-    written(d, &mut g, sg, ds, nm, lx, set, t, cut, tree);
+    written(d, &mut g, sg, tc, ds, nm, lx, set, t, cut, tree);
     match tc {
         Option.Some(c) => { results(d, &mut g, sg, c, ds, nm, lx, set, t); }
         Option.None => {}
@@ -307,6 +321,16 @@ fn results(d: &mut diag.Diags, g: &mut Gate, sg: &sigs.Sigs, c: &tc_rows.Typeck,
     }
 }
 
+// How a generic argument list's params are known (`Walk.typed_args`).
+const A_PARAMS: u8 = 0;
+const A_TYPES: u8 = 1;
+const A_FORM: u8 = 2;
+
+// Whether generic argument row c is written as a type.
+fn written_type(tree: &ast.Ast, base: usize, c: usize) -> bool {
+    return consteval.child(tree, base, c, K_TYPE_BASE) != NONE || consteval.child(tree, base, c, K_ARR_OR_IDX) != NONE;
+}
+
 // The walk's stack: node rows, where each is (`M_*`), and the fn decl around it (NONE: none).
 struct Walk {
     row: vec.Vec<u32>,
@@ -322,7 +346,9 @@ impl Walk {
     }
 
     // The children of row r, each at m, with `M_TRAIT` for the first type of an impl that has a
-    // trait (`impl Tr for T`) and for a type's own path there.
+    // trait (`impl Tr for T`) and for a type's own path there. A type, a generic argument, or an
+    // array length is no expression of the body (its paths are evaluated, not checked), and a
+    // generic argument list is lowered only through its callee or type (`typed_args`).
     fn kids(&mut self, tree: &ast.Ast, base: usize, r: usize, m: u8, fd: u32) {
         let ks = tree.kids.row(r);
         let k = tree.kind.as_slice()[r];
@@ -332,10 +358,13 @@ impl Walk {
                 if tree.kind.as_slice()[base + ks[j] as usize] == K_TYPE { types_n = types_n + 1; }
             }
         }
+        let typed = k == K_TYPE || k == K_TYPE_BASE || k == K_GENERIC_ARG || k == K_ARR_OR_IDX;
         let mut first_type = true;
         for j in 0..ks.len() {
             let c = base + ks[j] as usize;
-            let mut cm = m & M_WHERE;
+            if tree.kind.as_slice()[c] == K_GENERIC_ARGS { continue; }
+            let mut cm = m & (M_WHERE | M_BODY);
+            if typed { cm = cm & M_WHERE; }
             if k == K_IMPL_DECL && types_n == 2 && first_type && tree.kind.as_slice()[c] == K_TYPE {
                 cm = cm | M_TRAIT;
                 first_type = false;
@@ -345,20 +374,38 @@ impl Walk {
             self.push(c, cm, fd);
         }
     }
+
+    // The arguments of `GenericArgs` row ga that lowering lowers, pushed at m (not as body
+    // expressions): at a type param, one written as a type (a path, reference, tuple, fn type, or
+    // array type); at a const param, one written as a constant (its expression is evaluated, and a
+    // type in it lowered). The params by `how`: those of `sigs` rows gl..gh, which ga gives as many
+    // of (`A_PARAMS`); any number of type params (`A_TYPES`: a built-in fn); one per argument, of
+    // the kind the argument is written as (`A_FORM`: a built-in method that reads them so).
+    fn typed_args(&mut self, tree: &ast.Ast, sg: &sigs.Sigs, base: usize, ga: usize, gl: u32, gh: u32, how: u8, m: u8, fd: u32) {
+        let ks = tree.kids.row(ga);
+        if how == A_PARAMS && ks.len() != (gh - gl) as usize { return; }
+        for j in 0..ks.len() {
+            let c = base + ks[j] as usize;
+            let typed = written_type(tree, base, c);
+            let type_slot = if how == A_PARAMS then !sg.cx.gens.is_const.as_slice()[gl as usize + j] else how == A_TYPES || typed;
+            if typed == type_slot { self.push(c, m & M_WHERE, fd); }
+        }
+    }
 }
 
 // E0702 and E0703 of every written type and closure, each item's nodes from its root.
-fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, tc: &Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
     let inode = tree.item_node.as_slice();
-    // the fn decl at each node row
-    let mut fns = umap.Map.new();
+    // the fn, const, or static decl at each node row
+    let mut at = umap.Map.new();
     for x in 0..ds.decls() {
         let k = ds.kind.as_slice()[x];
-        if k != decls.DK_FN && k != decls.DK_METHOD && k != decls.DK_TRAIT_METHOD { continue; }
+        let f = k == decls.DK_FN || k == decls.DK_METHOD || k == decls.DK_TRAIT_METHOD;
+        if !f && k != decls.DK_CONST && k != decls.DK_STATIC { continue; }
         let it = ds.item.as_slice()[x];
         let n = ds.node.as_slice()[x];
         if it == NONE || n == NONE { continue; }
-        let _ = fns.insert((inode[it as usize] + n) as u64, x as% u32);
+        let _ = at.insert((inode[it as usize] + n) as u64, x as% u32);
     }
     // the `needs` clauses E0709 rejects, by (item, first token)
     let mut rejected = umap.Map.new();
@@ -381,9 +428,14 @@ fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, ds: &decls.Decl
             w.row.truncate(top);
             w.mode.truncate(top);
             w.fd.truncate(top);
-            let x = fns.get(r as u64);
+            let x = at.get(r as u64);
             if x != NONE {
-                fn_decl(d, g, &mut w, sg, ds, nm, lx, set, t, cut, tree, &rejected, it, base, r, x);
+                let xk = ds.kind.as_slice()[x as usize];
+                if xk == decls.DK_CONST || xk == decls.DK_STATIC {
+                    global_decl(&mut w, sg, ds, tree, base, r, x, g.x86);
+                } else {
+                    fn_decl(d, g, &mut w, sg, ds, nm, lx, set, t, cut, tree, &rejected, it, base, r, x);
+                }
                 continue;
             }
             let k = tree.kind.as_slice()[r];
@@ -391,22 +443,106 @@ fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, ds: &decls.Decl
             let ta = consteval.tk(t, a);
             let where_ = m & M_WHERE;
             if (k == K_TYPE_BASE || k == K_BOUND_ITEM) && ta == terminals.T_IDENT {
-                let trait_ok = k == K_BOUND_ITEM || m & M_TRAIT != 0;
-                let ga = path_args(d, g, sg, ds, nm, lx, set, t, tree, it, base, r, where_, trait_ok);
-                if ga != NONE { w.push(ga as usize, where_, fd); }
+                let trait_pos = k == K_BOUND_ITEM || m & M_TRAIT != 0;
+                path(d, g, &mut w, sg, ds, nm, lx, set, t, tree, it, base, r, where_, trait_pos, fd);
                 continue;
             }
             if k == K_BOUND_ITEM { continue; }
             if k == K_TYPE_BASE && ta == terminals.T_KW_FN && where_ != M_GATED {
                 fn_type(d, g, sg, ds, nm, lx, set, t, cut, tree, it, base, r, fd);
-            } else if k == K_PRIMARY && ta == terminals.T_IDENT && where_ == M_GATED {
+            } else if k == K_PRIMARY && ta == terminals.T_IDENT && where_ == M_GATED && m & M_BODY != 0 {
                 type_head(d, g, sg, ds, nm, lx, set, t, tree, it, base, r);
             } else if k == K_PRIMARY && ta == terminals.T_KW_FN && where_ == M_BODY_FEATS {
                 closure(d, g, sg, ds, nm, lx, set, t, cut, tree, it, base, r, fd);
             }
+            if k == K_PRIMARY || k == K_POSTFIX { turbofish(&mut w, sg, tc, ds, nm, t, tree, it, base, r, where_, fd); }
             w.kids(tree, base, r, m, fd);
         }
     }
+}
+
+// Const or static x at row r: its type gated; its initializer, a body the checker visits.
+fn global_decl(w: &mut Walk, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, base: usize, r: usize, x: u32, x86: bool) {
+    let checked = typeck.is_body(sg, ds, tree, x as usize, x86);
+    let ks = tree.kids.row(r);
+    for j in 0..ks.len() {
+        let c = base + ks[j] as usize;
+        if tree.kind.as_slice()[c] == K_TYPE {
+            w.push(c, M_GATED, NONE);
+        } else if checked {
+            w.push(c, M_GATED | M_BODY, NONE);
+        }
+    }
+}
+
+// The generic argument lists written in the steps of expression row r (a path head or a postfix
+// chain, at `where_`): each pushed as `Walk.typed_args` takes it for the callee or type its step
+// resolved to. A step the resolver decided names a fn, struct, enum, trait, method, or generic
+// alias; a head no use takes may be a built-in fn (all its arguments are types; `fence_stream`
+// takes none); a value step the checker decided is a built-in that reads its arguments by form,
+// or a method called with as many arguments as its params. Anything else lowers no argument.
+fn turbofish(w: &mut Walk, sg: &sigs.Sigs, tc: &Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, r: usize, where_: u8, fd: u32) {
+    let ks = tree.kids.row(r);
+    let prim = tree.kind.as_slice()[r] == K_PRIMARY;
+    if ks.len() == 0 { return; }
+    let head = if prim then r else base + ks[0] as usize;
+    let hkey = (head - base) as% u32;
+    let uses = &sg.cx.uses;
+    let gl = sg.cx.gens.lo.as_slice();
+    for j in 0..ks.len() {
+        let ga = base + ks[j] as usize;
+        if tree.kind.as_slice()[ga] != K_GENERIC_ARGS { continue; }
+        let nt = if prim then tree.tok.as_slice()[r] else tree.tok.as_slice()[ga] - 2;
+        if consteval.tk(t, nt) != terminals.T_IDENT { continue; }
+        let (lo, hi) = uses.range(it, hkey);
+        let off = t.start.as_slice()[nt as usize];
+        let mut u = NONE;
+        for q in lo..hi {
+            if uses.off.as_slice()[q] == off { u = q as% u32; }
+        }
+        if u != NONE {
+            if uses.tag.as_slice()[u as usize] == resolve.TAG_LOCAL { continue; }
+            let x = uses.target.as_slice()[u as usize] as usize;
+            let dk = ds.kind.as_slice()[x];
+            let callee = dk == decls.DK_FN || dk == decls.DK_STRUCT || dk == decls.DK_ENUM || dk == decls.DK_TRAIT || dk == decls.DK_METHOD || dk == decls.DK_TRAIT_METHOD;
+            if callee || (dk == decls.DK_TYPE_ALIAS && gl[x + 1] > gl[x]) { w.typed_args(tree, sg, base, ga, gl[x], gl[x + 1], A_PARAMS, where_, fd); }
+            continue;
+        }
+        if nt == tree.tok.as_slice()[head] {
+            let s = nm.tok_str.as_slice()[nt as usize];
+            if uses.unresolved(it, hkey) || !ds.builtin_fn(s, false) || text.eq_str(nm.tab.text(s as usize), "fence_stream") { continue; }
+            w.typed_args(tree, sg, base, ga, 0, 0, A_TYPES, where_, fd);
+            continue;
+        }
+        match tc {
+            Option.Some(c) => {
+                let f = c.fx.find(nt);
+                if f == NONE { continue; }
+                let fk = c.fx.kind.as_slice()[f as usize];
+                let m = c.fx.decl.as_slice()[f as usize];
+                if fk == tc_facts.T_BUILTIN && c.bt.shaped_targs(m) {
+                    w.typed_args(tree, sg, base, ga, 0, 0, A_FORM, where_, fd);
+                } else if fk == tc_facts.T_METHOD && called_with(sg, ds, t, tree, base, ks, j, m) {
+                    w.typed_args(tree, sg, base, ga, gl[m as usize], gl[m as usize + 1], A_PARAMS, where_, fd);
+                }
+            }
+            Option.None => {}
+        }
+    }
+}
+
+// Whether method m, named with the generic arguments of child j of postfix kids ks, is called
+// with as many arguments as its params after `self`.
+fn called_with(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, base: usize, ks: &[u32], j: usize, m: u32) -> bool {
+    if ds.flags.as_slice()[m as usize] & decls.F_HAS_SELF == 0 { return false; }
+    let paren = tree.tok_end.as_slice()[base + ks[j] as usize];
+    if consteval.tk(t, paren) != terminals.T_L_PAREN { return false; }
+    let mut given: usize = 0;
+    if consteval.tk(t, paren + 1) != terminals.T_R_PAREN {
+        if j + 1 >= ks.len() || tree.kind.as_slice()[base + ks[j + 1] as usize] != K_ARGS { return false; }
+        given = tree.kids.row(base + ks[j + 1] as usize).len();
+    }
+    return sg.params.row(m as usize).len() == given + 1;
 }
 
 // Fn decl x at row r: E0703 of its signature where it applies, and its children where they are.
@@ -427,7 +563,7 @@ fn fn_decl(d: &mut diag.Diags, g: &mut Gate, w: &mut Walk, sg: &mut sigs.Sigs, d
         if k == K_GENERICS {
             w.push(c, M_GATED, x);
         } else if k == K_BLOCK || k == K_REQUIRES || k == K_ENSURES {
-            if checked { w.push(c, body, x); }
+            if checked { w.push(c, body | M_BODY, x); }
         } else {
             w.push(c, sig, x);
         }
@@ -460,19 +596,20 @@ fn signature(d: &mut diag.Diags, g: &mut Gate, sg: &sigs.Sigs, ds: &decls.Decls,
     g.sig_type(d, sg, ds, nm, lx, set, t, sg.cx.ty.as_slice()[x as usize], feats, lo, hi);
 }
 
-// Path type or bound r (at `where_`): E0702 for a vector or mask it names; the row of its generic
-// arguments when lowering visits them (NONE: not).
-fn path_args(d: &mut diag.Diags, g: &mut Gate, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, r: usize, where_: u8, trait_ok: bool) -> u32 {
+// Path type or bound r (at `where_`; `trait_pos`: a bound or an impl's trait): E0702 for a
+// vector or mask it names as a type, and its arguments pushed where lowering lowers them as types
+// (`Walk.typed_args`): of a struct, enum, or ready alias (a trait in a trait position), and of
+// `vec<T, N>` / `mask<W, N>`. Nothing in a trait position names a type.
+fn path(d: &mut diag.Diags, g: &mut Gate, w: &mut Walk, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, r: usize, where_: u8, trait_pos: bool, fd: u32) {
     let ga = consteval.child(tree, base, r, K_GENERIC_ARGS);
-    let n = if ga == NONE then 0usize else tree.kids.row(ga as usize).len();
     let key = (r - base) as% u32;
     let uses = &sg.cx.uses;
-    if uses.unresolved(it, key) { return NONE; }
+    if uses.unresolved(it, key) { return; }
     let (lo, hi) = uses.range(it, key);
     if lo == hi {
         let a = tree.tok.as_slice()[r];
         let s = nm.tok_str.as_slice()[a as usize];
-        if s == NONE || !ds.is_prim.as_slice()[s as usize] { return NONE; }
+        if trait_pos || s == NONE || !ds.is_prim.as_slice()[s as usize] { return; }
         let name = nm.tab.text(s as usize);
         let bits = named_bits(name);
         if bits != 0 {
@@ -480,18 +617,25 @@ fn path_args(d: &mut diag.Diags, g: &mut Gate, sg: &sigs.Sigs, ds: &decls.Decls,
                 let (_, b) = node_toks(tree, r);
                 g.too_wide(d, lx, set, t, a, b, name, bits);
             }
-            return NONE;
+            return;
         }
         let (pk, _, _) = sigs.prim_of(name);
-        return if (pk == 4 || pk == 5) && n == 2 then ga else NONE;
+        if (pk != 4 && pk != 5) || ga == NONE || tree.kids.row(ga as usize).len() != 2 { return; }
+        // `vec<T, N>`: T a type, N a constant; `mask<W, N>`: two constants
+        let ks = tree.kids.row(ga as usize);
+        for j in 0..2usize {
+            let c = base + ks[j] as usize;
+            if written_type(tree, base, c) == (pk == 4 && j == 0) { w.push(c, where_, fd); }
+        }
+        return;
     }
-    if uses.tag.as_slice()[hi - 1] == resolve.TAG_LOCAL { return NONE; }
+    if uses.tag.as_slice()[hi - 1] == resolve.TAG_LOCAL { return; }
     let x = uses.target.as_slice()[hi - 1] as usize;
     let dk = ds.kind.as_slice()[x];
-    let ok = dk == decls.DK_STRUCT || dk == decls.DK_ENUM || (dk == decls.DK_TYPE_ALIAS && sg.cx.ready.as_slice()[x]) || (dk == decls.DK_TRAIT && trait_ok);
+    let ok = if trait_pos then dk == decls.DK_TRAIT else dk == decls.DK_STRUCT || dk == decls.DK_ENUM || (dk == decls.DK_TYPE_ALIAS && sg.cx.ready.as_slice()[x]);
+    if !ok || ga == NONE { return; }
     let gl = sg.cx.gens.lo.as_slice();
-    if !ok || n != (gl[x + 1] - gl[x]) as usize { return NONE; }
-    return ga;
+    w.typed_args(tree, sg, base, ga as usize, gl[x], gl[x + 1], A_PARAMS, where_, fd);
 }
 
 // Primary r whose head may name a built-in vector or mask type as a value path (`f32x8.splat`):

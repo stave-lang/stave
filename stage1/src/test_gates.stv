@@ -85,6 +85,15 @@ test fn arguments_lowering_never_visits() {
     debug.assert(n == 0, "a wrong argument count, a param's or scalar's arguments, a local");
 }
 
+const TURBOFISH: &str = "trait Tr {\n    fn m(&self) -> u32;\n}\nstruct S {\n    n: u32,\n}\nstruct A<const N: usize> {\n    n: u32,\n}\nimpl f32x8 for S {\n    fn m(&self) -> u32 {\n        return 0;\n    }\n}\nfn plain() -> u32 {\n    return 0;\n}\nfn id<T>(x: T) -> T {\n    return x;\n}\nfn bound<T: u8x32>(x: T) {\n}\nfn konst(a: A<f32x8>) {\n}\nfn f(a: f32x4) -> u32 {\n    let c = fn() -> u32 { return 0; };\n    let x = c::<f32x8>();\n    let y = plain::<f32x8>();\n    let z = id::<u32, f32x8>(1u32);\n    let s = a.split::<f32x8>();\n    let w = id::<i64x4>(i64x4.splat(1i64));\n    return x;\n}\nfn main() {}\n";
+
+test fn turbofish_where_the_callee_lowers_it() {
+    let (n, m) = gate_messages(TURBOFISH, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(n == 2, "only `id::<i64x4>` and the path `i64x4.splat`");
+    debug.assert(test_kit.has(ms, "`i64x4` is 256 bits wide") && !test_kit.has(ms, "f32x8") && !test_kit.has(ms, "u8x32"), "a closure local, a non-generic fn, a wrong count, a built-in without params, a const param, a vector as a bound or an impl's trait lower no type");
+}
+
 test fn width_and_feature_rules() {
     debug.assert(features.index(mem.str_bytes("avx2")) == 2 && gates.AVX2 == 4, "`avx2` is bit 2");
     let names = "avx512f avx512bw avx512vl avx512dq avx512cd";
