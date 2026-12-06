@@ -141,13 +141,16 @@ pub fn check_root(root: &str) -> Result<(), string.String> {
         Result.Ok(k) => {
             if k.is_file() {
                 if paths.has_extension(root, "stv") { return Result.Ok(()); }
-                return Result.Err(f"{root}: not a .stv file");
+                return Result.Err(f"{root}: not a .stv file or package directory");
             }
             let m = paths.join(root, "stave.toml");
             if files.is_file(m.as_str()) { return Result.Ok(()); }
-            return Result.Err(f"{root}: not a package (no stave.toml)");
+            return Result.Err(f"{root}: not a package (no stave.toml) and not a .stv file");
         }
-        Result.Err(e) => { return Result.Err(f"{root}: {e}"); }
+        Result.Err(e) => {
+            let m = fmt_cmd.os_message(e);
+            return Result.Err(f"{root}: {m}");
+        }
     }
 }
 
