@@ -11,21 +11,11 @@
 # stage0's
 # restricted to the codes of the stages stage1 has (S1_CODES: read, lex, item cut, parse, modules,
 # decls, resolve, manifests, signatures, impl checks, types that hold themselves by value (E0423),
-<<<<<<< HEAD
 # and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0214 E0413 E0707, its pattern checks E0300
-# E0301 E0302, its nesting limit E0005 `expr`, the init dataflow's E0502) and the shapes of other
-=======
-# and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0214 E0413, its pattern checks E0300
-<<<<<<< HEAD
-# E0301 E0302, its nesting limit E0005 `expr`, borrow checking's E0501-E0505 E0510 E0512 E0513) and the shapes of other
->>>>>>> 5dc84800 (Implement stage1 borrow diagnostics, flow/borrow dumps, and E0501-E0513 gate promotion)
-=======
 # E0301 E0302, its nesting limit E0005 `expr`, borrow checking's E0501-E0505 E0510 E0512 E0513,
 # and lock ranks E1405 E1406) and the shapes of other
->>>>>>> 41e762b6 (stage1, ci: wire lock-rank pass in main pipeline and promote E1405-E1406 gates)
 # codes it has (S1_SHAPES). Every dump covers the whole program, so each root also compares std,
 # runtime, and the arch package.
-#
 #
 # Stage0 raises some of those codes in other stages too (a trait expected: E0101; a field
 # given twice in a struct literal: E0105; a private field or column: E0106; a view argument for a
