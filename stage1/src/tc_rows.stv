@@ -244,10 +244,6 @@ pub struct Typeck {
     // and the pairs the rows of the code name (`x` of a row: the start of its words)
     pub amb_c: vec.Vec<u32>,
     pub amb: vec.Vec<u32>,
-    // the coercion sites of a fn type, their coercions decided when the body's check ends
-    // (`tc_closure.fn_coercions`): node, wanted type
-    pub fq_node: vec.Vec<u32>,
-    pub fq_want: vec.Vec<u32>,
 }
 
 pub const LIT_INT: u32 = 0xffff_fff0;
@@ -761,32 +757,28 @@ impl Typeck {
             return;
         }
         if consteval.has_error(tab, v) { return; }
-        let fns = tab.tag_of(v) == types.TK_FN && tab.tag_of(want) == types.TK_FN;
-        if fns {
-            self.fq_node.push(e as% u32);
-            self.fq_want.push(want);
-        }
         if v == want { return; }
         if v == self.t_never {
             self.fx.set_co(e, tc_facts.C_NEVER);
             return;
         }
-        // a reference through arms: each arm converts (`tc_closure.node_coercions`)
-        if v != NONE && self.armed.as_slice()[e] && tab.tag_of(v) == types.TK_REF && tab.tag_of(want) == types.TK_REF {
+        let refs = v != NONE && tab.tag_of(v) == types.TK_REF && tab.tag_of(want) == types.TK_REF;
+        let fns = v != NONE && tab.tag_of(v) == types.TK_FN && tab.tag_of(want) == types.TK_FN;
+        // a reference or fn value through arms: each arm converts (`tc_closure.node_coercions`)
+        if self.armed.as_slice()[e] && (refs || fns) {
             self.fc_node.push(e as% u32);
             self.fc_want.push(want);
             self.fc_why.push(why);
             return;
         }
         if self.coercible(tab, v, want) {
-            if !fns { self.fx.set_co(e, tc_facts.coercion(tab, v, want, self.string)); }
+            self.fx.set_co(e, tc_facts.coercion(tab, v, want, self.string));
             return;
         }
         if consteval.has_error(tab, want) { return; }
         let fstr = want == self.t_ref_str && self.string != NONE && tab.tag_of(v) == types.TK_ADT && tab.a_of(v) == self.string;
         if fns || fstr {
-            // fn types: decided from the node's arms and how its value was made; `String` to
-            // `&str`: an f-string's
+            // fn types: decided from how its value was made; `String` to `&str`: an f-string's
             self.fc_node.push(e as% u32);
             self.fc_want.push(want);
             self.fc_why.push(why);

@@ -200,6 +200,36 @@ pub const NK_GLUE: u8 = 2;
 pub const NK_TABLE: u8 = 3;
 
 impl Graph {
+    // A graph with no nodes over nd decls for the x86 (else AArch64) target.
+    pub fn empty(nd: usize, x86: bool) -> Graph {
+        return Graph.{
+            decl: vec.Vec::<u32>.new(),
+            tok: vec.Vec::<u32>.new(),
+            kind: vec.Vec::<u8>.new(),
+            up: vec.Vec::<u32>.new(),
+            gty: vec.Vec::<u32>.new(),
+            open: vec.Vec::<bool>.new(),
+            narrow: vec.Vec::<bool>.new(),
+            root: vec.Vec::<bool>.new(),
+            entry: vec.Vec::<bool>.new(),
+            exit: vec.Vec::<bool>.new(),
+            lo: vec.Vec::<u32>.new(),
+            to: vec.Vec::<u32>.new(),
+            site: vec.Vec::<u32>.new(),
+            of_decl: col.filled(nd, NONE),
+            keys: inst.Keys.new(nd),
+            ord: vec.Vec::<bool>.new(),
+            lib: vec.Vec::<bool>.new(),
+            plain: vec.Vec::<bool>.new(),
+            sure_fn: vec.Vec::<bool>.new(),
+            e_spawn: vec.Vec::<bool>.new(),
+            x86: x86,
+            whole: true,
+            why: W_NONE,
+            truncated: false,
+        };
+    }
+
     pub fn nodes(&self) -> usize {
         return self.decl.len();
     }
@@ -624,32 +654,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     let x = In.{ sg: sg, ds: ds, tree: tree, t: t, fx: &tc.fx, loc: tc.loc.as_slice(), nty: tc.nty.as_slice(), bk: bk, pa: &tc.tq.pa, nm: nm, ix: ix, x86: x86, whole_builtins: whole_builtins };
     let nd = ds.decls();
     let nt = sg.cx.tab.len();
-    let mut g = Graph.{
-        decl: vec.Vec::<u32>.new(),
-        tok: vec.Vec::<u32>.new(),
-        kind: vec.Vec::<u8>.new(),
-        up: vec.Vec::<u32>.new(),
-        gty: vec.Vec::<u32>.new(),
-        open: vec.Vec::<bool>.new(),
-        narrow: vec.Vec::<bool>.new(),
-        root: vec.Vec::<bool>.new(),
-        entry: vec.Vec::<bool>.new(),
-        exit: vec.Vec::<bool>.new(),
-        lo: vec.Vec::<u32>.new(),
-        to: vec.Vec::<u32>.new(),
-        site: vec.Vec::<u32>.new(),
-        of_decl: col.filled(nd, NONE),
-        keys: inst.Keys.new(nd),
-        ord: vec.Vec::<bool>.new(),
-        lib: vec.Vec::<bool>.new(),
-        plain: vec.Vec::<bool>.new(),
-        sure_fn: vec.Vec::<bool>.new(),
-        e_spawn: vec.Vec::<bool>.new(),
-        x86: x86,
-        whole: true,
-        why: W_NONE,
-        truncated: false,
-    };
+    let mut g = Graph.empty(nd, x86);
     let mut st = St.{
         e_from: vec.Vec::<u32>.new(),
         e_to: vec.Vec::<u32>.new(),
@@ -1317,13 +1322,13 @@ fn thread_arg_tok(x: &In, base: usize, arg: usize) -> (bool, u32) {
     let mut c = arg;
     let mut first_fn_item = NONE;
     loop {
+        let k = tree.kind.as_slice()[c];
         let ck = x.fx.co.as_slice()[c] & tc_facts.C_KIND;
-        if ck == tc_facts.C_FN_ITEM && first_fn_item == NONE {
+        if ck == tc_facts.C_FN_ITEM && (k == node_kinds.KIND_PRIMARY || k == node_kinds.KIND_POSTFIX) && first_fn_item == NONE {
             let z = tree.tok_end.as_slice()[c] - 1;
             let (lo, hi) = x.fx.at(z);
             if hi > lo && x.fx.kind.as_slice()[lo] == tc_facts.T_FN { first_fn_item = z; }
         }
-        let k = tree.kind.as_slice()[c];
         if k != node_kinds.KIND_UNARY && k != node_kinds.KIND_POSTFIX { break; }
         let ks = tree.kids.row(c);
         if ks.len() != 1 || tree.tok.as_slice()[base + ks[0] as usize] != tree.tok.as_slice()[c] { break; }

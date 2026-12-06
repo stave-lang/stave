@@ -310,6 +310,7 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
     }
     // the closure: components, then ADT fields
     let mut kids = vec.Vec::<u32>.new();
+    let no_args = [0u32; 0];
     while ps.todo.len() > 0 {
         let i = ps.todo.as_slice()[ps.todo.len() - 1];
         ps.todo.truncate(ps.todo.len() - 1);
@@ -318,6 +319,12 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
         let hr = bk.row(e, t);
         ps.have.as_mut_slice()[i as usize] = hr;
         if hr != NONE { continue; }
+        if refs {
+            for mf in 0..2u32 {
+                let r = tab.find(types.TK_REF, mf, t, &no_args);
+                if in_table(tab, r) { let _ = ps.add(&mut tq.tr, tab, e, r); }
+            }
+        }
         let tag = tab.tag_of(t);
         tab.kids(t, &mut kids);
         let ke = kid_edges(tag);

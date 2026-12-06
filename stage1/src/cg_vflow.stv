@@ -375,9 +375,10 @@ pub fn classify_raw(x: &In, fl: &mut Fl, r_lo: &[u32], r_node: &[u32], of_decl: 
         let end = tree.tok_end.as_slice()[cur] - 1;
         let mut c = cur;
         loop {
+            let k = tree.kind.as_slice()[c];
             let ck = x.fx.co.as_slice()[c] & tc_facts.C_KIND;
             let z = tree.tok_end.as_slice()[c] - 1;
-            if ck == tc_facts.C_FN_ITEM {
+            if ck == tc_facts.C_FN_ITEM && (k == node_kinds.KIND_PRIMARY || k == node_kinds.KIND_POSTFIX) {
                 let (lo, hi) = x.fx.at(z);
                 if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FN {
                     if !x.whole_builtins {
@@ -391,7 +392,6 @@ pub fn classify_raw(x: &In, fl: &mut Fl, r_lo: &[u32], r_node: &[u32], of_decl: 
                     return fl.push_nodes_from(false, flo, fcnt);
                 }
             }
-            let k = tree.kind.as_slice()[c];
             if k == node_kinds.KIND_POSTFIX {
                 let (lo, hi) = x.fx.at(z);
                 if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FIELD { return field_src(x, fl, x.fx.decl.as_slice()[lo], x.fx.idx.as_slice()[lo]); }

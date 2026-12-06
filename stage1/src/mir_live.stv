@@ -24,6 +24,7 @@
 import bkinds;
 import mir;
 import mir_set;
+import ir.types;
 import prims.col;
 import prims.ragged;
 import prims.sort;
@@ -59,44 +60,74 @@ pub struct Live {
     pub visits: u32,
 }
 
-// The statement, operand, and projection columns of one body, read by `stmt_uses`.
+// Per-statement backward liveness deltas over one basic block (`block_deltas`), in block statement
+// order: `dies[last_lo[i]..last_hi[i]]` are locals whose last use is statement `i` (empty-suppressed
+// when redefined whole by `i` and live after, so `x = f(x)` is neither `dies` nor `born`), and
+// `born[i]` is the local newly born after statement `i` (`NONE` when none).
+pub struct BlockDeltas {
+    pub dies: vec.Vec<u32>,
+    pub last_lo: vec.Vec<u32>,
+    pub last_hi: vec.Vec<u32>,
+    pub born: vec.Vec<u32>,
+}
+
+// The statement, operand, projection, and loan columns of one body, read by `stmt_uses` / `moved_tests`.
 pub view struct Cols {
     kind: &[u8],
+    flags: &[u8],
+    rv: &[u8],
     local: &[u32],
     plo: &[u32],
     pn: &[u32],
     opd_lo: &[u32],
     opd_n: &[u32],
-    // the body's operands and projections, from its first
+    loan: &[u32],
+    // the body's operands, projections, and loans, from its first
     o_mode: &[u8],
     o_local: &[u32],
     j_kind: &[u8],
+    n_local: &[u32],
 }
 
 pub fn cols(m: &mir.Mir, b: usize) -> Cols from m {
     return Cols.{
         kind: m.stm.kind.as_slice(),
+        flags: m.stm.flags.as_slice(),
+        rv: m.stm.rv.as_slice(),
         local: m.stm.local.as_slice(),
         plo: m.stm.plo.as_slice(),
         pn: m.stm.pn.as_slice(),
         opd_lo: m.stm.opd_lo.as_slice(),
         opd_n: m.stm.opd_n.as_slice(),
+        loan: m.stm.loan.as_slice(),
         o_mode: &m.o_mode.as_slice()[m.lo(b, mir.P_OPND)..m.hi(b, mir.P_OPND)],
         o_local: &m.o_local.as_slice()[m.lo(b, mir.P_OPND)..m.hi(b, mir.P_OPND)],
         j_kind: &m.j_kind.as_slice()[m.lo(b, mir.P_PROJ)..m.hi(b, mir.P_PROJ)],
+        n_local: &m.n_local.as_slice()[m.lo(b, mir.P_LOAN)..m.hi(b, mir.P_LOAN)],
     };
 }
 
-// Appends to out the locals statement row s uses (a local may come more than once). False for a
-// statement kind this pass does not know: its body is not analysed.
-pub fn stmt_uses(c: &Cols, s: usize, out: &mut vec.Vec<u32>) -> bool {
+// Appends to out the locals statement row s uses (`move_tests`: accesses that test a local's moved mark).
+fn collect_stmt_uses(c: &Cols, s: usize, move_tests: bool, out: &mut vec.Vec<u32>) -> bool {
     let k = c.kind[s];
     if k == mir.K_ASSIGN || k == mir.K_READ || k == mir.K_RETURN {
         let o0 = c.opd_lo[s] as usize;
+        let mut ref_op = false;
         for o in o0..o0 + c.opd_n[s] as usize {
-            if c.o_mode[o] != mir.O_CONST { out.push(c.o_local[o]); }
+            if c.o_mode[o] != mir.O_CONST {
+                out.push(c.o_local[o]);
+                ref_op = true;
+            }
         }
         if k == mir.K_ASSIGN {
+            if (c.rv[s] == mir.RV_REF || c.rv[s] == mir.RV_REF_MUT) && !ref_op {
+                let l = c.loan[s] as usize;
+                if l < c.n_local.len() { out.push(c.n_local[l]); }
+            }
+            if move_tests {
+                if c.flags[s] & mir.SF_INIT == 0 && c.pn[s] != 0 { out.push(c.local[s]); }
+                return true;
+            }
             let j0 = c.plo[s] as usize;
             for j in j0..j0 + c.pn[s] as usize {
                 let p = c.j_kind[j];
@@ -108,11 +139,37 @@ pub fn stmt_uses(c: &Cols, s: usize, out: &mut vec.Vec<u32>) -> bool {
         }
         return true;
     }
-    if k == mir.K_ACTIVATE || k == mir.K_DROP {
-        out.push(c.local[s]);
+    if k == mir.K_ACTIVATE {
+        if move_tests {
+            let l = c.loan[s] as usize;
+            if l < c.n_local.len() { out.push(c.n_local[l]); }
+        } else {
+            out.push(c.local[s]);
+        }
+        return true;
+    }
+    if k == mir.K_DROP {
+        if !move_tests { out.push(c.local[s]); }
         return true;
     }
     return k == mir.K_DEAD;
+}
+
+pub fn stmt_uses(c: &Cols, s: usize, out: &mut vec.Vec<u32>) -> bool {
+    return collect_stmt_uses(c, s, false, out);
+}
+
+pub fn stmt_moved_tests(c: &Cols, s: usize, out: &mut vec.Vec<u32>) -> bool {
+    return collect_stmt_uses(c, s, true, out);
+}
+
+pub fn stmt_moves(c: &Cols, s: usize, out: &mut vec.Vec<u32>) {
+    let k = c.kind[s];
+    if k != mir.K_ASSIGN && k != mir.K_READ && k != mir.K_RETURN { return; }
+    let o0 = c.opd_lo[s] as usize;
+    for o in o0..o0 + c.opd_n[s] as usize {
+        if c.o_mode[o] == mir.O_MOVE { out.push(c.o_local[o]); }
+    }
 }
 
 // The local statement row s redefines whole (NONE: none).
@@ -122,9 +179,7 @@ pub fn stmt_def(c: &Cols, s: usize) -> u32 {
     return NONE;
 }
 
-// The uses and definitions of the blocks of body b, for the locals trk tracks (none: a
-// statement of a kind `stmt_uses` does not know).
-pub fn uses_of(m: &mir.Mir, b: usize, trk: &[u32]) -> Option<Uses> {
+fn uses_with(m: &mir.Mir, b: usize, trk: &[u32], move_tests: bool) -> Option<Uses> {
     let k0 = m.lo(b, mir.P_BLOCK);
     let nb = m.hi(b, mir.P_BLOCK) - k0;
     let st0 = m.lo(b, mir.P_STMT);
@@ -145,7 +200,7 @@ pub fn uses_of(m: &mir.Mir, b: usize, trk: &[u32]) -> Option<Uses> {
         let s0 = st0 + first[x] as usize;
         for s in s0..s0 + count[x] as usize {
             scratch.clear();
-            if !stmt_uses(&c, s, &mut scratch) { return Option.None; }
+            if !collect_stmt_uses(&c, s, move_tests, &mut scratch) { return Option.None; }
             let sc = scratch.as_slice();
             for i in 0..sc.len() {
                 let l = sc[i] as usize;
@@ -163,6 +218,62 @@ pub fn uses_of(m: &mir.Mir, b: usize, trk: &[u32]) -> Option<Uses> {
         }
     }
     return Option.Some(Uses.{ u: by_block(uk.as_slice(), nb), d: by_block(dk.as_slice(), nb) });
+}
+
+// The uses and definitions of the blocks of body b, for the locals trk tracks (none: a
+// statement of a kind `stmt_uses` does not know).
+pub fn uses_of(m: &mir.Mir, b: usize, trk: &[u32]) -> Option<Uses> {
+    return uses_with(m, b, trk, false);
+}
+
+// Backward per-statement liveness transitions of block `blk` of body `b` for tracked locals (`trk[l] != NONE`).
+// `live_out` is the sorted slice of tracked local ids live at the end of `blk`.
+pub fn block_deltas(m: &mir.Mir, b: usize, trk: &[u32], blk: usize, live_out: &[u32]) -> BlockDeltas {
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let st0 = m.lo(b, mir.P_STMT);
+    let s0 = st0 + m.b_stm.as_slice()[k0 + blk] as usize;
+    let n = m.b_nstm.as_slice()[k0 + blk] as usize;
+    let c = cols(m, b);
+    let nl = trk.len();
+    let mut live_now = col.filled(nl, false);
+    for i in 0..live_out.len() {
+        let l = live_out[i] as usize;
+        if l < nl && trk[l] != NONE { live_now.as_mut_slice()[l] = true; }
+    }
+    let lv = live_now.as_mut_slice();
+    let mut dies = vec.Vec::<u32>.new();
+    let mut last_lo = col.filled(n, 0u32);
+    let mut last_hi = col.filled(n, 0u32);
+    let mut born = col.filled(n, NONE);
+    let mut scratch = vec.Vec::<u32>.new();
+    let mut i = n;
+    while i > 0 {
+        i = i - 1;
+        let s = s0 + i;
+        let raw_def = stmt_def(&c, s);
+        let def = if raw_def != NONE && (raw_def as usize) < nl && trk[raw_def as usize] != NONE then raw_def else NONE;
+        let mut after = false;
+        if def != NONE {
+            after = lv[def as usize];
+            lv[def as usize] = false;
+        }
+        let lo = dies.len() as% u32;
+        scratch.clear();
+        let _ = stmt_uses(&c, s, &mut scratch);
+        let sc = scratch.as_slice();
+        for j in 0..sc.len() {
+            let l = sc[j] as usize;
+            if l >= nl || trk[l] == NONE { continue; }
+            if !lv[l] {
+                lv[l] = true;
+                if !(after && def == sc[j]) { dies.push(sc[j]); }
+            }
+        }
+        last_lo.as_mut_slice()[i] = lo;
+        last_hi.as_mut_slice()[i] = dies.len() as% u32;
+        if def != NONE && after && !lv[def as usize] { born.as_mut_slice()[i] = def; }
+    }
+    return BlockDeltas.{ dies: dies, last_lo: last_lo, last_hi: last_hi, born: born };
 }
 
 fn key(x: usize, l: usize) -> u64 {
@@ -387,11 +498,12 @@ pub fn tracked(m: &mir.Mir, b: usize, bk: &bkinds.BKinds) -> Option<vec.Vec<u32>
     let tys = &m.l_ty.as_slice()[l0..l1];
     // consecutive locals mostly have one type: the last one's bits are not looked up again
     let mut last = NONE;
-    let mut bits: u16 = 0;
+    let mut bits: u16 = bkinds.B_KNOWN | bkinds.B_REF;
     for l in 0..tys.len() {
-        if tys[l] != last {
-            last = tys[l];
-            bits = bk.at(env, last);
+        let t = tys[l];
+        if t != last {
+            last = t;
+            bits = if t == NONE || t == types.ERR then bkinds.B_KNOWN | bkinds.B_REF else bk.at(env, t);
         }
         if bits & bkinds.B_KNOWN == 0 { return Option.None; }
         if bits & bkinds.B_REF != 0 {
@@ -402,4 +514,106 @@ pub fn tracked(m: &mir.Mir, b: usize, bk: &bkinds.BKinds) -> Option<vec.Vec<u32>
         }
     }
     return Option.Some(trk);
+}
+
+// Numbers locals whose moved mark is tested along some path after a move of that local.
+pub fn tested_after_move(m: &mir.Mir, b: usize, c: &mir_set.Cfg) -> vec.Vec<u32> {
+    let nl = m.hi(b, mir.P_LOCAL) - m.lo(b, mir.P_LOCAL);
+    let n = c.order.len();
+    let mut back = col.filled(n + 1, NONE);
+    let mut i = n;
+    while i > 0 {
+        i = i - 1;
+        let mut bm = back.as_slice()[i + 1];
+        let ss = c.succs(c.order.as_slice()[i]);
+        for j in 0..ss.len() {
+            let to = c.at.as_slice()[ss[j] as usize];
+            if to <= i as% u32 && to < bm { bm = to; }
+        }
+        back.as_mut_slice()[i] = bm;
+    }
+    let none64: u64 = 0xffff_ffff_ffff_ffff;
+    let mut first_move = col.filled(nl, none64);
+    let mut last_test = col.filled(nl, none64);
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let st0 = m.lo(b, mir.P_STMT);
+    let first = m.b_stm.as_slice();
+    let count = m.b_nstm.as_slice();
+    let cs = cols(m, b);
+    let mut scratch = vec.Vec::<u32>.new();
+    for pos in 0..n {
+        let blk = c.order.as_slice()[pos] as usize;
+        let s0 = st0 + first[k0 + blk] as usize;
+        let ns = count[k0 + blk] as usize;
+        for k in 0..ns {
+            let s = s0 + k;
+            let at = ((pos as u64) << 32) | (k as u64);
+            scratch.clear();
+            stmt_moves(&cs, s, &mut scratch);
+            for j in 0..scratch.len() {
+                let l = scratch.as_slice()[j] as usize;
+                if at < first_move.as_slice()[l] { first_move.as_mut_slice()[l] = at; }
+            }
+            scratch.clear();
+            let _ = stmt_moved_tests(&cs, s, &mut scratch);
+            for j in 0..scratch.len() {
+                let l = scratch.as_slice()[j] as usize;
+                let prev = last_test.as_slice()[l];
+                if prev == none64 || at > prev { last_test.as_mut_slice()[l] = at; }
+            }
+        }
+    }
+    let mut mvar = col.filled(nl, NONE);
+    let mut nm: u32 = 0;
+    for l in 0..nl {
+        let mv = first_move.as_slice()[l];
+        let lt = last_test.as_slice()[l];
+        if mv == none64 || lt == none64 { continue; }
+        let mp = (mv >> 32) as usize;
+        let mut fr = mp as% u32;
+        while back.as_slice()[fr as usize] < fr {
+            fr = back.as_slice()[fr as usize];
+        }
+        let again = back.as_slice()[mp] <= mp as% u32;
+        if lt > mv || (again && ((lt >> 32) as% u32) >= fr) {
+            mvar.as_mut_slice()[l] = nm;
+            nm = nm + 1;
+        }
+    }
+    return mvar;
+}
+
+// Computes moved-mark liveness (`tested_after_move` + backward liveness on `stmt_moved_tests`).
+pub fn mlive_of(m: &mir.Mir, b: usize, c: &mir_set.Cfg) -> (vec.Vec<u32>, Live) {
+    let mvar = tested_after_move(m, b, c);
+    let mut any = false;
+    for l in 0..mvar.len() {
+        if mvar.as_slice()[l] != NONE {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        let mut ins = mir_set.pairs();
+        let mut outs = mir_set.pairs();
+        for _blk in 0..c.blocks() {
+            ins.end_block();
+            outs.end_block();
+        }
+        return (mvar, Live.{ ins: ins, outs: outs, rounds: 0, visits: 0 });
+    }
+    let uses = uses_with(m, b, mvar.as_slice(), true);
+    let order = postorder(c);
+    match uses {
+        Option.Some(us) => { return (mvar, solve(c, &us, order.as_slice())); }
+        Option.None => {
+            let mut ins = mir_set.pairs();
+            let mut outs = mir_set.pairs();
+            for _blk in 0..c.blocks() {
+                ins.end_block();
+                outs.end_block();
+            }
+            return (mvar, Live.{ ins: ins, outs: outs, rounds: 0, visits: 0 });
+        }
+    }
 }

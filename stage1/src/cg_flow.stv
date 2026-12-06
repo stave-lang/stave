@@ -483,10 +483,11 @@ fn classify_val(g: &callgraph.Graph, ix: &inst.In, st: &mut inst.St, flow: &mut 
     loop {
         let mut c = cur;
         loop {
+            let ck = tree.kind.as_slice()[c];
             let z_end = tree.tok_end.as_slice()[c];
             if z_end > 0 {
                 let z = z_end - 1;
-                if (ix.fx.co.as_slice()[c] & tc_facts.C_KIND) == tc_facts.C_FN_ITEM {
+                if (ix.fx.co.as_slice()[c] & tc_facts.C_KIND) == tc_facts.C_FN_ITEM && (ck == node_kinds.KIND_PRIMARY || ck == node_kinds.KIND_POSTFIX) {
                     let fr = inst.row_at(ix, z, tc_facts.T_FN);
                     if fr != NONE && ix.tk(z) != terminals.T_L_PAREN {
                         resolve_fn_targets(g, ix, st, fr as usize, nodes_out);

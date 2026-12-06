@@ -141,12 +141,7 @@ impl Parts {
 // The position among its fields of the field of struct or record variant `d` named by token
 // `tok`, or `NONE`.
 pub fn field_at(nm: &intern.Interned, ds: &decls.Decls, mem_k: &[u64], mem_d: &[u32], d: u32, tok: u32) -> u32 {
-    return field_sym(ds, mem_k, mem_d, d, nm.tok_str.as_slice()[tok as usize]);
-}
-
-// The position among its fields of the field of struct or record variant `d` named by string
-// `s` (NONE: no string), or `NONE`.
-pub fn field_sym(ds: &decls.Decls, mem_k: &[u64], mem_d: &[u32], d: u32, s: u32) -> u32 {
+    let s = nm.tok_str.as_slice()[tok as usize];
     if s == NONE { return NONE; }
     let key = search.pair(d, s);
     let k = search.lower_bound(ds.mem_key.as_slice(), key);
@@ -396,12 +391,15 @@ fn push_ig(st: &mut vec.Vec<u32>, row: u32, kind: u32, ty: u32, plen: u32, varia
 
 // Builds into `out` the paths of the parts of a value of type `ty` that pattern `p`, which
 // moves it, leaves behind (in field declaration order, a nested part in place of its field).
-// Empty when `p` does not move the value. Returns `PS_OK` or the first anomaly encountered.
+// Empty when `p` does not move the value. Skips any subtree whose type has a `Drop` impl while
+// continuing sibling subtrees, returning `PS_DROP_IMPL` if any `Drop` impl was seen, `PS_OK`
+// otherwise, or the first other anomaly encountered.
 pub fn ignored_parts(out: &mut Parts, tree: &ast.Ast, t: &lex.Tokens, mate: &[u32], nm: &intern.Interned, uses: &consteval.Uses, ds: &decls.Decls, tab: &types.Table, tq: &tc_traits.Tq, bk: &bkinds.BKinds, fx: &tc_facts.Facts, loc: &[u32], it: u32, base: usize, def_env: u32, ty_env: u32, p: usize, ty: u32) -> u8 {
     out.clear();
     let (mst, top_moves) = pattern_moves(tree, fx, loc, bk, def_env, p);
     if mst != PS_OK { return mst; }
     if !top_moves { return PS_OK; }
+    let mut saw_drop_impl = false;
     let mut st = vec.Vec::<u32>.new();
     let mut pv = vec.Vec::<u32>.new();
     let mut pf = vec.Vec::<u32>.new();
@@ -444,7 +442,10 @@ pub fn ignored_parts(out: &mut Parts, tree: &ast.Ast, t: &lex.Tokens, mate: &[u3
         if step.mode != PM_MOVE { return PS_SELF; }
         let kb = bk.at(ty_env, step.ty);
         if kb & bkinds.B_KNOWN == 0 { return PS_KIND; }
-        if kb & bkinds.B_DROP_IMPL != 0 { return PS_DROP_IMPL; }
+        if kb & bkinds.B_DROP_IMPL != 0 {
+            saw_drop_impl = true;
+            continue;
+        }
         let next_plen = pv.len() as% u32;
         let vtag = if step.is_variant then step.variant else NONE;
         let mut fi = step.sub_row.len();
@@ -453,5 +454,5 @@ pub fn ignored_parts(out: &mut Parts, tree: &ast.Ast, t: &lex.Tokens, mate: &[u3
             push_ig(&mut st, step.sub_row.as_slice()[fi], step.sub_kind.as_slice()[fi], step.sub_ty.as_slice()[fi], next_plen, vtag, fi as% u32, 1);
         }
     }
-    return PS_OK;
+    return if saw_drop_impl then PS_DROP_IMPL else PS_OK;
 }

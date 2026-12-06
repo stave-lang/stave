@@ -1,0 +1,527 @@
+// Borrow diagnostic formatting (`E0501`–`E0505`, `E0510`, `E0512`, `E0513`) from checked MIR
+// findings (`mir_check`), matching stage0's `crates/stave-borrow/src/report.rs`.
+import bkinds_ext;
+import decls;
+import diag;
+import diag_borrow_sub;
+import diag_sigs;
+import mir;
+import mir_check;
+import mir_check_sub;
+import mir_ext;
+import mir_loans;
+import modules;
+import prims.col;
+import sigs;
+import ir.types;
+import std.mem;
+import std.vec;
+import text;
+
+const NONE: u32 = diag_borrow_sub.NONE;
+
+fn is_resolving_stmt(m: &mir.Mir, b: usize, blk: u32, stm: u32) -> bool {
+    let k0 = m.lo(b, mir.P_BLOCK);
+    if (blk as usize) >= m.hi(b, mir.P_BLOCK) - k0 { return false; }
+    if stm >= m.b_nstm.as_slice()[k0 + blk as usize] { return false; }
+    let s_abs = m.lo(b, mir.P_STMT) + m.b_stm.as_slice()[k0 + blk as usize] as usize + stm as usize;
+    if m.stm.kind.as_slice()[s_abs] != mir.K_ASSIGN { return false; }
+    let rv = m.stm.rv.as_slice()[s_abs];
+    if rv != mir.RV_REF && rv != mir.RV_REF_MUT { return false; }
+    let ln = m.stm.loan.as_slice()[s_abs];
+    let n0 = m.lo(b, mir.P_LOAN);
+    if (ln as usize) >= m.hi(b, mir.P_LOAN) - n0 { return false; }
+    return m.n_flags.as_slice()[n0 + ln as usize] & mir.NF_RESOLVED != 0;
+}
+
+fn contains_pair(blks: &[u32], stms: &[u32], blk: u32, stm: u32) -> bool {
+    for i in 0..blks.len() {
+        if blks[i] == blk && stms[i] == stm { return true; }
+    }
+    return false;
+}
+
+fn emit_e0502(d: &mut diag.Diags, s: &diag_borrow_sub.Src, b: usize, f: &mir_check_sub.Findings) {
+    let mut m_site = vec.Vec::<u32>.new();
+    let mut m_loc = vec.Vec::<u32>.new();
+    let mut m_plo = vec.Vec::<u32>.new();
+    let mut m_pn = vec.Vec::<u32>.new();
+    let mut m_f = vec.Vec::<u32>.new();
+    let mut m_s = vec.Vec::<u32>.new();
+    let mut m_z = vec.Vec::<u32>.new();
+    for r in 0..f.len() {
+        if f.kind.as_slice()[r] != mir_check_sub.FK_MOVED { continue; }
+        let site = f.blk.as_slice()[r];
+        let sp = diag_borrow_sub.finding_span(s, f, r);
+        let found = mir_check_sub.index_of(m_site.as_slice(), site);
+        if found == NONE {
+            m_site.push(site);
+            m_loc.push(f.local.as_slice()[r]);
+            m_plo.push(f.plo.as_slice()[r]);
+            m_pn.push(f.pn.as_slice()[r]);
+            m_f.push(sp.0);
+            m_s.push(sp.1);
+            m_z.push(sp.2);
+        } else if sp.1 < m_s.as_slice()[found as usize] {
+            let at = found as usize;
+            m_loc.as_mut_slice()[at] = f.local.as_slice()[r];
+            m_plo.as_mut_slice()[at] = f.plo.as_slice()[r];
+            m_pn.as_mut_slice()[at] = f.pn.as_slice()[r];
+            m_f.as_mut_slice()[at] = sp.0;
+            m_s.as_mut_slice()[at] = sp.1;
+            m_z.as_mut_slice()[at] = sp.2;
+        }
+    }
+    if m_site.len() == 0 { return; }
+    let ord = text.sorted(m_site.len(), fn(p: u32, q: u32) -> bool {
+        let (a, c) = (p as usize, q as usize);
+        if m_s.as_slice()[a] != m_s.as_slice()[c] { return m_s.as_slice()[a] < m_s.as_slice()[c]; }
+        return m_site.as_slice()[a] < m_site.as_slice()[c];
+    });
+    let mut used_offs = vec.Vec::<u32>.new();
+    let mut moved_buf = vec.Vec::<u8>.new();
+    let mut use_buf = vec.Vec::<u8>.new();
+    let m = s.m;
+    let o0 = m.lo(b, mir.P_OPND);
+    for oi in 0..ord.len() {
+        let i = ord.as_slice()[oi] as usize;
+        let off = m_s.as_slice()[i];
+        if mir_check_sub.index_of(used_offs.as_slice(), off) != NONE { continue; }
+        used_offs.push(off);
+        let site = m_site.as_slice()[i];
+        let sa = o0 + site as usize;
+        let sp = (m_f.as_slice()[i], off, m_z.as_slice()[i]);
+        let mv_sp = diag_borrow_sub.opnd_span(s, sa);
+        diag_borrow_sub.place_text(s, b, m.o_local.as_slice()[sa], m.o_plo.as_slice()[sa], m.o_pn.as_slice()[sa], &mut moved_buf);
+        let wend = m.o_whole.as_slice()[sa];
+        let mut case_op = false;
+        if wend != NONE && sp.0 == mv_sp.0 && sp.1 > mv_sp.1 {
+            let (wf, ws, wz) = modules.tok_span(s.lx, s.set, s.t, wend);
+            case_op = wf == sp.0 && sp.1 + sp.2 <= ws + wz;
+        }
+        if case_op {
+            diag_borrow_sub.place_text(s, b, m_loc.as_slice()[i], m_plo.as_slice()[i], m_pn.as_slice()[i], &mut use_buf);
+            d.begin(502, "operand");
+            d.arg("place", use_buf.as_slice());
+            d.arg("moved", moved_buf.as_slice());
+        } else {
+            d.begin(502, "");
+            d.arg("place", moved_buf.as_slice());
+        }
+        d.role("move", mv_sp.0, mv_sp.1, mv_sp.2);
+        d.end(sp.0, sp.1, sp.2);
+    }
+}
+
+fn emit_conflict(d: &mut diag.Diags, s: &diag_borrow_sub.Src, fl: &mut mir_loans.Flow, b: usize, f: &mir_check_sub.Findings, r: usize, acc: u8, l: u32) {
+    let m = s.m;
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let n0 = m.lo(b, mir.P_LOAN);
+    let lr = n0 + l as usize;
+    let lflags = m.n_flags.as_slice()[lr];
+    let mut_loan = (lflags & mir.NF_MUT != 0) && (lflags & mir.NF_RESERVED == 0);
+    let resolved = lflags & mir.NF_RESOLVED != 0;
+    let kind_s = if mut_loan then "`&mut`" else "`&`";
+    let acc_s = diag_borrow_sub.access_verb(acc);
+    let loc = f.local.as_slice()[r];
+    let plo = f.plo.as_slice()[r];
+    let pn = f.pn.as_slice()[r];
+    let blk = f.blk.as_slice()[r];
+    let stm = f.stm.as_slice()[r];
+    let mut text_buf = vec.Vec::<u8>.new();
+    let mut loaned_buf = vec.Vec::<u8>.new();
+    let mut tail_buf = vec.Vec::<u8>.new();
+    let mut holder_buf = vec.Vec::<u8>.new();
+    diag_borrow_sub.place_text(s, b, loc, plo, pn, &mut text_buf);
+    diag_borrow_sub.place_text(s, b, m.n_local.as_slice()[lr], m.n_plo.as_slice()[lr], m.n_pn.as_slice()[lr], &mut loaned_buf);
+    let f_sp = diag_borrow_sub.finding_span(s, f, r);
+    let l_sp = diag_borrow_sub.loan_span(s, b, l);
+    let (has_later, u_sp, again, holder) = diag_borrow_sub.later_use(s, fl, b, blk, stm, l);
+    let later_s = if again then "here, in the next iteration" else "later here";
+    let tloc = l0 + loc as usize;
+    let trole = m.l_role.as_slice()[tloc];
+    let tflag = m.l_flags.as_slice()[tloc];
+    let is_temp = acc >= mir_check_sub.ACC_DROP && pn == 0 && mir_check_sub.is_temp_role(trole) && (tflag & mir.LF_STATIC_ROOT) == 0;
+    if resolved {
+        d.begin(501, "place");
+        d.arg("access", mem.str_bytes(acc_s));
+        d.arg("place", text_buf.as_slice());
+        d.arg("loan", mem.str_bytes(kind_s));
+        d.arg("loaned", loaned_buf.as_slice());
+        d.arg("later", mem.str_bytes(later_s));
+        d.role("loan", l_sp.0, l_sp.1, l_sp.2);
+        if has_later { d.role("use", u_sp.0, u_sp.1, u_sp.2); }
+        d.end(f_sp.0, f_sp.1, f_sp.2);
+        return;
+    }
+    if is_temp {
+        let t_sp = diag_borrow_sub.local_span(s, b, loc);
+        let (kcase, kstmt) = diag_borrow_sub.temp_case(m.l_end.as_slice()[tloc]);
+        let tref = diag_borrow_sub.temp_borrow(s, l_sp, t_sp, mut_loan, &mut tail_buf);
+        d.begin(501, kcase);
+        d.arg("access", mem.str_bytes(acc_s));
+        d.arg("place", text_buf.as_slice());
+        d.arg("loan", mem.str_bytes(kind_s));
+        d.arg("loaned", loaned_buf.as_slice());
+        d.arg("later", mem.str_bytes(later_s));
+        d.arg("stmt", mem.str_bytes(kstmt));
+        d.arg("bind", mem.str_bytes(if mut_loan then "let mut t" else "let t"));
+        d.arg("tref", mem.str_bytes(tref));
+        d.arg("tail", tail_buf.as_slice());
+        d.role("loan", l_sp.0, l_sp.1, l_sp.2);
+        if has_later { d.role("use", u_sp.0, u_sp.1, u_sp.2); }
+        d.end(t_sp.0, t_sp.1, t_sp.2);
+        return;
+    }
+    if holder != NONE {
+        diag_borrow_sub.local_name(s, b, holder, &mut holder_buf);
+        let hrow = l0 + holder as usize;
+        let htemp = mir_check_sub.is_temp_role(m.l_role.as_slice()[hrow]);
+        let matched = (tflag & mir.LF_MATCHED) != 0;
+        let kcase = if htemp then (if matched then "exit-temp-binding" else "exit-temp") else (if matched then "exit-local-binding" else "exit-local");
+        d.begin(501, kcase);
+        d.arg("access", mem.str_bytes(acc_s));
+        d.arg("place", text_buf.as_slice());
+        d.arg("loan", mem.str_bytes(kind_s));
+        d.arg("loaned", loaned_buf.as_slice());
+        d.arg("later", mem.str_bytes(later_s));
+        d.arg("holder", holder_buf.as_slice());
+        if htemp { d.arg("before", mem.str_bytes(diag_borrow_sub.stmt_word_str(s.md.stmt_word_of(b, m.l_stmt.as_slice()[hrow])))); }
+        d.role("loan", l_sp.0, l_sp.1, l_sp.2);
+        if has_later { d.role("use", u_sp.0, u_sp.1, u_sp.2); }
+        d.end(f_sp.0, f_sp.1, f_sp.2);
+        return;
+    }
+    if has_later && diag_borrow_sub.is_join_span(s, b, u_sp) {
+        d.begin(501, "thread");
+        d.arg("access", mem.str_bytes(acc_s));
+        d.arg("place", text_buf.as_slice());
+        d.arg("loan", mem.str_bytes(kind_s));
+        d.arg("loaned", loaned_buf.as_slice());
+        d.arg("later", mem.str_bytes(later_s));
+        d.role("loan", l_sp.0, l_sp.1, l_sp.2);
+        d.end(f_sp.0, f_sp.1, f_sp.2);
+        return;
+    }
+    d.begin(501, "");
+    d.arg("access", mem.str_bytes(acc_s));
+    d.arg("place", text_buf.as_slice());
+    d.arg("loan", mem.str_bytes(kind_s));
+    d.arg("loaned", loaned_buf.as_slice());
+    d.arg("later", mem.str_bytes(later_s));
+    d.role("loan", l_sp.0, l_sp.1, l_sp.2);
+    if has_later { d.role("use", u_sp.0, u_sp.1, u_sp.2); }
+    d.end(f_sp.0, f_sp.1, f_sp.2);
+}
+
+fn emit_guard_binding(d: &mut diag.Diags, s: &diag_borrow_sub.Src, sg: &sigs.Sigs, b: usize, row: usize, sp: (u32, u32, u32)) {
+    let md = s.md;
+    let why = md.ge_wit_why.as_slice()[row];
+    if why == bkinds_ext.NF_UNKNOWN { return; }
+    let mut name_buf = vec.Vec::<u8>.new();
+    diag_borrow_sub.place_text(s, b, md.ge_local.as_slice()[row], md.ge_plo.as_slice()[row], md.ge_pn.as_slice()[row], &mut name_buf);
+    let ty = md.ge_ty.as_slice()[row];
+    if ty == NONE || ty == types.ERR || (ty as usize) >= s.tab.len() {
+        d.begin(505, "");
+        d.arg("place", name_buf.as_slice());
+        d.end(sp.0, sp.1, sp.2);
+        return;
+    }
+    let top = diag_borrow_sub.top_body(s.m, b);
+    let top_d = s.m.decl.as_slice()[top];
+    let dk = s.ds.kind.as_slice()[top_d as usize];
+    let mut sc_arr = [0u32, 0u32, 0u32, 0u32];
+    if dk == decls.DK_FN || dk == decls.DK_METHOD {
+        let sc = sigs.scope_of(&sg.cx, s.ds, top_d, NONE);
+        sc_arr[0] = sc.par_lo;
+        sc_arr[1] = sc.par_hi;
+        sc_arr[2] = sc.own_lo;
+        sc_arr[3] = sc.own_hi;
+    }
+    let mut tn_buf = vec.Vec::<u8>.new();
+    diag_sigs.display(&mut tn_buf, sg, s.ds, s.nm, &sc_arr, ty);
+    let reason = if why == bkinds_ext.NF_DEPTH then "nested deeper than the limit of the `Frozen` check" else if why == bkinds_ext.NF_UNSAFE_CELL then "`UnsafeCell` (interior mutability)" else if why == bkinds_ext.NF_FN_VALUE then "a fn value (its captures are not in its type)" else "a generic parameter without a `Frozen` bound";
+    let wlo = md.ge_wit_lo.as_slice()[row] as usize;
+    let whi = md.ge_wit_hi.as_slice()[row] as usize;
+    if why == bkinds_ext.NF_DEPTH || wlo == whi {
+        d.begin(505, "binding-self");
+        d.arg("place", name_buf.as_slice());
+        d.arg("type", tn_buf.as_slice());
+        d.arg("reason", mem.str_bytes(reason));
+        d.end(sp.0, sp.1, sp.2);
+        return;
+    }
+    let part = md.ge_wit_part.as_slice()[row];
+    if part == NONE || part == types.ERR || (part as usize) >= s.tab.len() {
+        d.begin(505, "");
+        d.arg("place", name_buf.as_slice());
+        d.end(sp.0, sp.1, sp.2);
+        return;
+    }
+    let mut pn_buf = vec.Vec::<u8>.new();
+    diag_sigs.display(&mut pn_buf, sg, s.ds, s.nm, &sc_arr, part);
+    d.begin(505, "binding");
+    d.arg("place", name_buf.as_slice());
+    d.arg("type", tn_buf.as_slice());
+    d.arg("path", &md.wit_bytes.as_slice()[wlo..whi]);
+    d.arg("part", pn_buf.as_slice());
+    d.arg("reason", mem.str_bytes(reason));
+    d.end(sp.0, sp.1, sp.2);
+}
+
+fn emit_other(d: &mut diag.Diags, s: &diag_borrow_sub.Src, sg: &sigs.Sigs, b: usize, f: &mir_check_sub.Findings, r: usize) {
+    let m = s.m;
+    let md = s.md;
+    let k = f.kind.as_slice()[r];
+    let sp = diag_borrow_sub.finding_span(s, f, r);
+    let loc = f.local.as_slice()[r];
+    let plo = f.plo.as_slice()[r];
+    let pn = f.pn.as_slice()[r];
+    let mut buf1 = vec.Vec::<u8>.new();
+    let mut buf2 = vec.Vec::<u8>.new();
+    if k == mir_check_sub.FK_IMMUTABLE {
+        let why = f.stm.as_slice()[r] as% u8;
+        if why == mir_ext.FIX_STATIC {
+            diag_borrow_sub.local_name(s, b, loc, &mut buf1);
+            d.begin(503, "static");
+            d.arg("place", buf1.as_slice());
+            d.end(sp.0, sp.1, sp.2);
+            return;
+        }
+        diag_borrow_sub.place_text(s, b, loc, plo, pn, &mut buf1);
+        let bsp = diag_borrow_sub.local_span(s, b, f.blk.as_slice()[r]);
+        let cast = f.aux.as_slice()[r] != 0;
+        let kcase = if why == mir_ext.FIX_SHARED then (if cast then "shared-ref-cast" else "shared-ref") else "";
+        d.begin(503, kcase);
+        d.arg("place", buf1.as_slice());
+        d.role("binding", bsp.0, bsp.1, bsp.2);
+        d.end(sp.0, sp.1, sp.2);
+    } else if k == mir_check_sub.FK_TEMP_WRITE {
+        diag_borrow_sub.collapsed_span(s, sp, &mut buf1);
+        d.begin(503, "temporary");
+        d.arg("place", buf1.as_slice());
+        d.end(sp.0, sp.1, sp.2);
+    } else if k == mir_check_sub.FK_ESCAPE {
+        let lr = m.lo(b, mir.P_LOAN) + f.blk.as_slice()[r] as usize;
+        let lloc = m.n_local.as_slice()[lr];
+        let lrow = m.lo(b, mir.P_LOCAL) + lloc as usize;
+        let role = m.l_role.as_slice()[lrow];
+        if role == mir.R_CAPTURE {
+            diag_borrow_sub.place_text(s, b, lloc, m.n_plo.as_slice()[lr], m.n_pn.as_slice()[lr], &mut buf1);
+            let cn = m.node.as_slice()[b];
+            let csp = modules.tok_span(s.lx, s.set, s.t, s.tree.tok.as_slice()[cn as usize]);
+            d.begin(512, "mut-capture");
+            d.arg("place", buf1.as_slice());
+            d.role("capture", csp.0, csp.1, csp.2);
+            d.end(sp.0, sp.1, sp.2);
+        } else if role == mir.R_ENV {
+            let esp = diag_borrow_sub.local_span(s, b, lloc);
+            d.begin(512, "env");
+            d.role("closure", esp.0, esp.1, esp.2);
+            d.end(sp.0, sp.1, sp.2);
+        } else {
+            diag_borrow_sub.place_text(s, b, lloc, m.n_plo.as_slice()[lr], m.n_pn.as_slice()[lr], &mut buf1);
+            let lsp = diag_borrow_sub.local_span(s, b, lloc);
+            d.begin(512, "");
+            d.arg("place", buf1.as_slice());
+            d.role("local", lsp.0, lsp.1, lsp.2);
+            d.end(sp.0, sp.1, sp.2);
+        }
+    } else if k == mir_check_sub.FK_UNCOVERED {
+        diag_borrow_sub.param_name(s, b, f.blk.as_slice()[r], &mut buf1);
+        let has_clause = f.stm.as_slice()[r] != 0;
+        let cpy = f.aux.as_slice()[r] != 0;
+        let kcase = if !has_clause then "no-from" else if cpy then "copy" else "";
+        let fsp = diag_borrow_sub.span_of(s, f.from_sa.as_slice()[r], f.from_sb.as_slice()[r], NONE, 0, NONE);
+        d.begin(510, kcase);
+        d.arg("origin", buf1.as_slice());
+        d.role("from", fsp.0, fsp.1, fsp.2);
+        d.end(sp.0, sp.1, sp.2);
+    } else if k == mir_check_sub.FK_MOVE_OUT {
+        let row = f.diag_row.as_slice()[r] as usize;
+        diag_borrow_sub.place_text(s, b, loc, plo, pn, &mut buf1);
+        let why = md.bm_why.as_slice()[row];
+        if why == mir_ext.BM_CAPTURE {
+            let csp = diag_borrow_sub.span_of(s, md.bm_cap_sa.as_slice()[row], md.bm_cap_sb.as_slice()[row], NONE, 0, NONE);
+            d.begin(504, "capture");
+            d.arg("place", buf1.as_slice());
+            d.role("capture", csp.0, csp.1, csp.2);
+            d.end(sp.0, sp.1, sp.2);
+        } else if why == mir_ext.BM_DROP {
+            diag_borrow_sub.place_text(s, b, loc, plo, md.bm_own_pn.as_slice()[row], &mut buf2);
+            d.begin(504, "drop");
+            d.arg("place", buf1.as_slice());
+            d.arg("owner", buf2.as_slice());
+            d.end(sp.0, sp.1, sp.2);
+        } else if why == mir_ext.BM_STATIC {
+            d.begin(504, "static");
+            d.arg("place", buf1.as_slice());
+            d.end(sp.0, sp.1, sp.2);
+        } else if why == mir_ext.BM_PART {
+            diag_borrow_sub.place_text(s, b, loc, plo, md.bm_own_pn.as_slice()[row], &mut buf2);
+            let fix = md.bm_fix.as_slice()[row];
+            if fix == mir_ext.PF_REBORROW {
+                d.begin(504, "part-reborrow");
+            } else if fix == mir_ext.PF_PATTERN {
+                d.begin(504, "part");
+                let plo_b = md.bm_pat_lo.as_slice()[row] as usize;
+                let phi_b = md.bm_pat_hi.as_slice()[row] as usize;
+                d.arg("pattern", &md.pat_bytes.as_slice()[plo_b..phi_b]);
+            } else {
+                d.begin(504, "part-replace");
+            }
+            d.arg("place", buf1.as_slice());
+            d.arg("owner", buf2.as_slice());
+            d.end(sp.0, sp.1, sp.2);
+        } else {
+            d.begin(504, "");
+            d.arg("place", buf1.as_slice());
+            d.end(sp.0, sp.1, sp.2);
+        }
+    } else if k == mir_check_sub.FK_GUARD_EFFECT {
+        let row = f.diag_row.as_slice()[r] as usize;
+        let gk = md.ge_kind.as_slice()[row];
+        if gk == mir_ext.GE_BIND {
+            emit_guard_binding(d, s, sg, b, row, sp);
+            return;
+        }
+        if gk == mir_ext.GE_TRY {
+            d.begin(505, "try");
+            d.end(sp.0, sp.1, sp.2);
+            return;
+        }
+        diag_borrow_sub.place_text(s, b, md.ge_local.as_slice()[row], md.ge_plo.as_slice()[row], md.ge_pn.as_slice()[row], &mut buf1);
+        let kcase = if gk == mir_ext.GE_MOVE then "move" else if gk == mir_ext.GE_ASSIGN then "assign" else "mut-borrow";
+        d.begin(505, kcase);
+        d.arg("place", buf1.as_slice());
+        d.end(sp.0, sp.1, sp.2);
+    } else if k == mir_check_sub.FK_VIEW_WRITE {
+        diag_borrow_sub.place_text(s, b, loc, plo, pn, &mut buf1);
+        if f.aux.as_slice()[r] != 0 {
+            let mut stars = vec.Vec::<u8>.with_capacity(1 + buf1.len());
+            stars.push(42);
+            stars.extend_from_slice(buf1.as_slice());
+            buf1 = stars;
+        }
+        let uk = f.blk.as_slice()[r] as% u8;
+        if uk == mir_check_sub.UF_ORIGINS {
+            d.begin(513, "");
+            d.arg("place", buf1.as_slice());
+        } else if uk == mir_check_sub.UF_SEVERAL {
+            d.begin(513, "several");
+            d.arg("place", buf1.as_slice());
+        } else {
+            diag_borrow_sub.param_name(s, b, f.stm.as_slice()[r], &mut buf2);
+            let mut clause = vec.Vec::<u8>.new();
+            let mut pbuf = vec.Vec::<u8>.new();
+            let alo = f.add_lo.as_slice()[r] as usize;
+            let ahi = f.add_hi.as_slice()[r] as usize;
+            for ai in alo..ahi {
+                if ai > alo { clause.extend_from_slice(mem.str_bytes(" + ")); }
+                let w = f.clause_adds.as_slice()[ai];
+                if (w & 1) != 0 { clause.extend_from_slice(mem.str_bytes("copy ")); }
+                diag_borrow_sub.param_name(s, b, (w >> 1) as% u32, &mut pbuf);
+                clause.extend_from_slice(pbuf.as_slice());
+            }
+            d.begin(513, "param");
+            d.arg("place", buf1.as_slice());
+            d.arg("param", buf2.as_slice());
+            d.arg("clause", clause.as_slice());
+        }
+        d.end(sp.0, sp.1, sp.2);
+    }
+}
+
+// Emits all borrow diagnostics for a solved, non-unsolved `S_OK` body `b` into `d`.
+pub fn borrow_body(d: &mut diag.Diags, s: &diag_borrow_sub.Src, sg: &sigs.Sigs, b: usize, fl: &mut mir_loans.Flow, ck: &mir_check.CheckOut) {
+    let f = &ck.findings;
+    if f.len() == 0 { return; }
+    let m = s.m;
+    emit_e0502(d, s, b, f);
+    let nloans = m.hi(b, mir.P_LOAN) - m.lo(b, mir.P_LOAN);
+    let mut hit_blk = vec.Vec::<u32>.new();
+    let mut hit_stm = vec.Vec::<u32>.new();
+    let mut named = col.filled(nloans, false);
+    for r in 0..f.len() {
+        if f.kind.as_slice()[r] != mir_check_sub.FK_CONFLICT { continue; }
+        let acc = f.aux.as_slice()[r] as% u8;
+        let blk = f.blk.as_slice()[r];
+        let stm = f.stm.as_slice()[r];
+        if acc == mir_check_sub.ACC_WRITE || acc == mir_check_sub.ACC_MOVE {
+            hit_blk.push(blk);
+            hit_stm.push(stm);
+        }
+        if !is_resolving_stmt(m, b, blk, stm) {
+            for li in f.loan_lo.as_slice()[r] as usize..f.loan_hi.as_slice()[r] as usize {
+                let ln = f.conflict_loans.as_slice()[li] as usize;
+                if ln < nloans { named.as_mut_slice()[ln] = true; }
+            }
+        }
+    }
+    for r in 0..f.len() {
+        let k = f.kind.as_slice()[r];
+        if k == mir_check_sub.FK_MOVED { continue; }
+        if k == mir_check_sub.FK_CONFLICT {
+            let blk = f.blk.as_slice()[r];
+            let stm = f.stm.as_slice()[r];
+            let llo = f.loan_lo.as_slice()[r] as usize;
+            let lhi = f.loan_hi.as_slice()[r] as usize;
+            let loans = &f.conflict_loans.as_slice()[llo..lhi];
+            let resv = is_resolving_stmt(m, b, blk, stm);
+            if resv {
+                let mut skip = false;
+                for li in 0..loans.len() {
+                    let ln = loans[li] as usize;
+                    if ln < nloans && named.as_slice()[ln] { skip = true; }
+                }
+                if skip { continue; }
+                for li in 0..loans.len() {
+                    let ln = loans[li] as usize;
+                    if ln < nloans { named.as_mut_slice()[ln] = true; }
+                }
+            }
+            let mut acc = f.aux.as_slice()[r] as% u8;
+            if acc == mir_check_sub.ACC_DROP || acc == mir_check_sub.ACC_DEEP_DROP {
+                let (hp, j, ow) = diag_borrow_sub.paired_access(m, b, blk, stm, f.local.as_slice()[r], f.plo.as_slice()[r], f.pn.as_slice()[r]);
+                if hp && contains_pair(hit_blk.as_slice(), hit_stm.as_slice(), blk, j) { continue; }
+                if hp && ow { acc = mir_check_sub.ACC_WRITE; }
+            }
+            let picked = mir_check.pick_loan_diag(m, s.md, b, s.t, s.tree, loans);
+            if picked == NONE { continue; }
+            emit_conflict(d, s, fl, b, f, r, acc, picked);
+            continue;
+        }
+        emit_other(d, s, sg, b, f, r);
+    }
+}
+
+// Emits borrow diagnostics for every fn whose bodies are all `S_OK` and solved; returns whether
+// any body failed dataflow convergence (`unsolved`).
+pub fn borrow_diags(d: &mut diag.Diags, s: &diag_borrow_sub.Src, sg: &sigs.Sigs, ck: &[mir_check.CheckOut]) -> bool {
+    let m = s.m;
+    let nb = m.bodies();
+    let mut unsolved = false;
+    let mut b: usize = 0;
+    while b < nb {
+        let top = b;
+        let mut end = b + 1;
+        while end < nb && m.k.as_slice()[end] != NONE {
+            end = end + 1;
+        }
+        b = end;
+        let mut bad_fn = false;
+        for x in top..end {
+            if ck[x].trace.unsolved { bad_fn = true; }
+        }
+        if bad_fn {
+            unsolved = true;
+            continue;
+        }
+        for x in top..end {
+            if m.state.as_slice()[x] != mir.S_OK || ck[x].findings.len() == 0 { continue; }
+            let mut fl = mir_loans.solve_body(m, s.md, s.ek, x, mir_loans.MAX_ROUNDS);
+            borrow_body(d, s, sg, x, &mut fl, &ck[x]);
+        }
+    }
+    return unsolved;
+}

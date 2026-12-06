@@ -267,8 +267,9 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
     let mut v_fr = vec.Vec::<u32>.new();
     let mut v_deny = vec.Vec::<u8>.new();
     for r in lo..top {
+        let rk = tree.kind.as_slice()[r];
         let z_end = tree.tok_end.as_slice()[r];
-        if (ix.fx.co.as_slice()[r] & tc_facts.C_KIND) != tc_facts.C_FN_ITEM || z_end == 0 { continue; }
+        if (ix.fx.co.as_slice()[r] & tc_facts.C_KIND) != tc_facts.C_FN_ITEM || (rk != node_kinds.KIND_PRIMARY && rk != node_kinds.KIND_POSTFIX) || z_end == 0 { continue; }
         let end_tok = z_end - 1;
         if v_map.get(end_tok as u64) != NONE { continue; }
         let fr = inst.row_at(ix, end_tok, tc_facts.T_FN);
@@ -318,7 +319,7 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
                     break;
                 }
                 let cz = tree.tok_end.as_slice()[cur];
-                if cz > 0 && (ix.fx.co.as_slice()[cur] & tc_facts.C_KIND) == tc_facts.C_FN_ITEM {
+                if cz > 0 && (ix.fx.co.as_slice()[cur] & tc_facts.C_KIND) == tc_facts.C_FN_ITEM && (ck == node_kinds.KIND_PRIMARY || ck == node_kinds.KIND_POSTFIX) {
                     let vi = v_map.get((cz - 1) as u64);
                     if vi != NONE {
                         v_deny.as_mut_slice()[vi as usize] = wdeny;
