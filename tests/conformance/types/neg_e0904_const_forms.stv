@@ -1,0 +1,56 @@
+//~ CHECK-ONLY
+// A form outside the const-expr list is E0904 where const evaluation meets it, in an arm that is
+// not taken too: a call (also of a name with its own error), a static, a fn, a local, a `match`,
+// `&` / `*`, a closure ("a loop"); in a const, a static, an array length, a const argument, and a
+// `[e; n]` count. Evaluation stops there: a later form gets no second report.
+import std.mem;
+
+fn f() -> usize { return 1; }
+static S: usize = 2;
+struct P { pub a: usize }
+
+const CALL: usize = f(); //~ ERROR E0904
+const UNTAKEN: usize = if true then 1 else f(); //~ ERROR E0904
+const SHORT: bool = false && f() == 1; //~ ERROR E0904
+const STATIC: usize = S; //~ ERROR E0904
+static STATIC_S: usize = S + 1; //~ ERROR E0904
+const FN_NAME: bool = f == f; //~ ERROR E0904
+const MATCH: u32 = match 1u32 { _ => 2 }; //~ ERROR E0904
+const DEREF: u32 = *&1u32; //~ ERROR E0904
+const CLOSURE: u32 = fn() -> u32 { return 1; }; //~ ERROR E0904
+//~^ ERROR E0201
+const IN_STRUCT: P = P.{ a: f() }; //~ ERROR E0904
+const IN_SOME: Option<usize> = Option.Some(S); //~ ERROR E0904
+const FIRST_ONLY: usize = f() + S; //~ ERROR E0904
+const UNRESOLVED: usize = mem.nope(); //~ ERROR E0904
+//~^ ERROR E0101
+const LEN: [u8; S] = [0u8; 2]; //~ ERROR E0904
+
+fn sig(a: [u8; f()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn g<const N: usize>() -> usize {
+    let a = [0u8; N + 1]; //~ ERROR E0904
+    return a.len();
+}
+
+fn body() -> usize {
+    let n: usize = 1;
+    let a: [u8; f()] = [0u8; 1]; //~ ERROR E0904
+    let b = [0u8; S]; //~ ERROR E0904
+    return a.len() + b.len() + g::<{n}>(); //~ ERROR E0904
+}
+
+// Stay accepted: a const param alone, consts, variants, size_of, and the const constructors.
+const K: usize = 2;
+const V: Option<usize> = Option.Some(K + size_of::<P>());
+
+fn h<const N: usize>() -> usize {
+    let a = [0u8; N];
+    return a.len() + g::<{K + 1}>();
+}
+
+fn main() -> i32 {
+    return 0;
+}

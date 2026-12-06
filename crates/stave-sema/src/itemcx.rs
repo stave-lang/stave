@@ -482,6 +482,8 @@ impl<'p> ItemCx<'p> {
             }
             NodeKind::Block | NodeKind::StructLit => At(self.close(a)),
             NodeKind::GenericArgs => At(self.angle_end(a).0.saturating_sub(1)),
+            // `[` ArrOrIdx `]`: an array type or an index list ends at its `]`
+            NodeKind::GenericArg if self.is(a, Term::LBracket) => At(self.close(a)),
             NodeKind::Literal => At(if self.is(a, Term::Minus) { a + 1 } else { a }),
             NodeKind::Pattern => {
                 let t = self.tk(a);

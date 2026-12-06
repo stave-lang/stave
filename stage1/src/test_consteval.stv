@@ -4,7 +4,8 @@
 // DAG error/param checks, `&str` literals/escapes/const chains, unit `()`, generic structs with
 // turbofish and chained projections, unit/tuple/record enum variants (plain and generic), all seven
 // compiler-known const constructors (`UnsafeCell.new`, `atomic.{U32,U64,Usize,Bool}.new`,
-// `sync.{Mutex,Once}.new`), DAG value sharing, and `MAX_DATA_BYTES` enforcement.
+// `sync.{Mutex,Once}.new`), DAG value sharing, `MAX_DATA_BYTES` enforcement, and E0904 for the
+// forms outside the const-expr list and for const cycles.
 import consteval;
 import diag;
 import diag_sigs;
@@ -459,8 +460,27 @@ test fn type_pos_field_vis_duplicate_fields_and_ctor_projection() {
         d.message(i, &mut msg);
         msg.push(10);
     }
-    debug.assert(d.len() == 5 && n105 == 1 && n106 == 4, "exact 1 E0105 and 4 E0106 diagnostics");
+    debug.assert(d.len() == 6 && n105 == 1 && n106 == 4, "exact 1 E0105, 4 E0106, and the method call's E0904");
+    debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a call\n"), "a method call in a length is E0904");
     debug.assert(test_kit.has(msg.as_slice(), "field `a` of `main.Pub` is given twice in one struct literal\n"), "E0105 literal-field message");
     debug.assert(test_kit.has(msg.as_slice(), "`priv_f` is private to module `dep`\n"), "E0106 dep module message");
     debug.assert(test_kit.has(msg.as_slice(), "`value` is private to module `std.cell`\n"), "E0106 std.cell module message");
+}
+
+test fn e0904_forms_and_cycles() {
+    let src = "fn f() -> u32 { return 1; }\nstatic S: u32 = 1;\nconst A: u32 = if true then 1 else f();\nconst B: u32 = S;\nconst C: u32 = D + 1;\nconst D: u32 = C;\nconst E: u32 = match 1u32 { _ => 2 };\nconst F: u32 = fn() -> u32 { return 1; };\nconst G: u32 = 7;\nfn main() -> i32 { return 0; }\n";
+    let (o, sg, d, msg) = eval_src(src);
+    let mut n904: usize = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 904 { n904 = n904 + 1; }
+    }
+    debug.assert(n904 == 5, "one E0904 per form and one per cycle");
+    debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a call\n"), "a call in an arm not taken");
+    debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a non-const item\n"), "a static and a `match`");
+    debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a loop\n"), "a closure");
+    debug.assert(test_kit.has(msg.as_slice(), "depends on itself\n"), "the cycle of C and D");
+    let m = o.module("main");
+    let c = &sg.cx.consts;
+    debug.assert(c.state.as_slice()[o.item(m, "C") as usize] == consteval.CV_FAIL && c.state.as_slice()[o.item(m, "D") as usize] == consteval.CV_FAIL, "a cycle leaves no value");
+    debug.assert(int_is(&o, &sg, "G", false, 7), "a const beside them keeps its value");
 }

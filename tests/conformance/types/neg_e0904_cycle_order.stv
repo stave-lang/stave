@@ -1,0 +1,32 @@
+//~ CHECK-ONLY
+// A const cycle is E0904 `cycle` once, at its smallest decl id, with the next consts of the cycle
+// in the order their values demand them, wherever the walk enters it (a const that only depends
+// on a cycle, or the type of a static, is no part of it), also through an arm that is not taken.
+// Each const of a cycle and each that depends on one has no value.
+const B1: u32 = A1 + 1; //~ ERROR E0904
+const A1: u32 = B1 + 1;
+
+const X2: u32 = A2 + 1;
+const A2: u32 = C2;
+const B2: u32 = A2; //~ ERROR E0904
+const C2: u32 = B2;
+
+const A3: u32 = B3 + C3;
+const B3: u32 = A3; //~ ERROR E0904
+const C3: u32 = A3;
+
+const A4: u32 = if true then 1 else B4; //~ ERROR E0904
+const B4: u32 = A4;
+
+static S5: [u8; A5] = [0; 1];
+//~^ ERROR E0202
+const A5: usize = B5; //~ ERROR E0904
+const B5: usize = A5;
+
+const T6: u32 = U6;
+const U6: u32 = V6;
+const V6: u32 = U6; //~ ERROR E0904
+
+fn main() -> i32 {
+    return 0;
+}
