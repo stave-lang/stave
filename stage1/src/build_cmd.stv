@@ -64,6 +64,7 @@ import tc_traits;
 import testgen;
 import text;
 import threads;
+import typedepth;
 import typeck;
 import unsafety;
 import ir.bytes;
@@ -615,6 +616,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         c.fx.name_errors(&rows, &ds, &toks, &tree);
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
         diag_forget.forget_views(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
+        typedepth.body_types(&mut d, &c, &lx, set, &toks);
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         tc = Option.Some(c);

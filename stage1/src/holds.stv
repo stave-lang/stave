@@ -64,6 +64,7 @@ import resolve;
 import sigs;
 import source;
 import tc_rows;
+import typedepth;
 import ir.types;
 import prims.col;
 import prims.ragged;
@@ -109,10 +110,18 @@ struct Walk {
     f_self: vec.Vec<bool>,
     parts: vec.Vec<u32>,
     kids: vec.Vec<u32>,
-    // the components with a cycle as they close, members in preorder
+    // the components with a cycle as they close, members in preorder, and the root whose walk
+    // closed each
     comps: ragged.Ragged<u32>,
+    comp_root: vec.Vec<u32>,
+    root: u32,
     // a field substitution passed the type budget: the walk is over
     over: bool,
+    // per type: too deep (E0005 case `type`) while its parts and components are not; how many;
+    // per frame: a part measured so far is too deep
+    cause: vec.Vec<bool>,
+    n_causes: u32,
+    f_ptd: vec.Vec<bool>,
 }
 
 fn new_walk() -> Walk {
@@ -139,7 +148,12 @@ fn new_walk() -> Walk {
         parts: vec.Vec::<u32>.new(),
         kids: vec.Vec::<u32>.new(),
         comps: ragged.Ragged::<u32>.new(),
+        comp_root: vec.Vec::<u32>.new(),
+        root: NONE,
         over: false,
+        cause: vec.Vec::<bool>.new(),
+        n_causes: 0,
+        f_ptd: vec.Vec::<bool>.new(),
     };
 }
 
@@ -152,7 +166,14 @@ impl Walk {
             self.active.push(false);
             self.open.push(false);
             self.index.push(NONE);
+            self.cause.push(false);
         }
+    }
+
+    fn mark_cause(&mut self, t: u32) {
+        if self.cause.as_slice()[t as usize] { return; }
+        self.cause.as_mut_slice()[t as usize] = true;
+        self.n_causes = self.n_causes + 1;
     }
 
     // The top frame's type holds a part of depth pd.
@@ -160,6 +181,7 @@ impl Walk {
         let top = self.f_t.len() - 1;
         let up = if pd >= NONE - 1 then pd else pd + 1;
         if up > self.f_d.as_slice()[top] { self.f_d.as_mut_slice()[top] = up; }
+        if pd > MAX_DEPTH { self.f_ptd.as_mut_slice()[top] = true; }
     }
 
     fn pop_frame(&mut self) {
@@ -173,6 +195,26 @@ impl Walk {
         self.f_index.truncate(n);
         self.f_low.truncate(n);
         self.f_self.truncate(n);
+        self.f_ptd.truncate(n);
+    }
+}
+
+// The component of t (or t) whose height is just past the limit, along the first component
+// past it (heights fall by one at least per step: the walk ends).
+fn term_cause(tab: &types.Table, t0: u32, kids: &mut vec.Vec<u32>) -> u32 {
+    let mut t = t0;
+    loop {
+        tab.kids(t, kids);
+        let mut next = NONE;
+        for k in 0..kids.len() {
+            let c = kids.as_slice()[k];
+            if kinds.real(c) && tab.height.as_slice()[c as usize] > MAX_DEPTH {
+                next = c;
+                break;
+            }
+        }
+        if next == NONE { return t; }
+        t = next;
     }
 }
 
@@ -187,6 +229,12 @@ fn enter(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layou
         return known;
     }
     let h = tab.height.as_slice()[i];
+    if h > MAX_DEPTH {
+        w.dep.as_mut_slice()[i] = h;
+        let c = term_cause(tab, t, &mut w.kids);
+        w.mark_cause(c);
+        return h;
+    }
     if w.active.as_slice()[i] {
         w.met = true;
         return h;
@@ -232,13 +280,15 @@ fn enter(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layou
     w.f_index.push(ix);
     w.f_low.push(ix);
     w.f_self.push(false);
+    w.f_ptd.push(false);
     return NONE;
 }
 
 // Ends the measure of t once its parts are measured: closes its component if it roots one,
 // records its depth and whether it reaches a cycle, and queues its components unless it is too
-// deep without reaching a cycle.
-fn leave(w: &mut Walk, tab: &types.Table, t: u32, d: u32, outer: bool, ix: u32, low: u32, self_part: bool) {
+// deep without reaching a cycle (then it is a cause unless a part of it is too deep: a type
+// that reaches a cycle has no depth, its cycle has its report).
+fn leave(w: &mut Walk, tab: &types.Table, t: u32, d: u32, outer: bool, ix: u32, low: u32, self_part: bool, ptd: bool) {
     let i = t as usize;
     w.active.as_mut_slice()[i] = false;
     if low == ix {
@@ -258,6 +308,7 @@ fn leave(w: &mut Walk, tab: &types.Table, t: u32, d: u32, outer: bool, ix: u32, 
                 w.comps.push(m);
             }
             w.comps.end_row();
+            w.comp_root.push(w.root);
         }
         w.stack.truncate(at);
     }
@@ -265,7 +316,10 @@ fn leave(w: &mut Walk, tab: &types.Table, t: u32, d: u32, outer: bool, ix: u32, 
     let c = w.met;
     if c { w.cyc.as_mut_slice()[i] = true; }
     w.met = c || outer;
-    if d > MAX_DEPTH && !c { return; }
+    if d > MAX_DEPTH && !c {
+        if !ptd { w.mark_cause(t); }
+        return;
+    }
     tab.kids(t, &mut w.kids);
     for k in 0..w.kids.len() {
         let x = w.kids.as_slice()[k];
@@ -302,10 +356,11 @@ fn measure(w: &mut Walk, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut lay
         let ix = w.f_index.as_slice()[top];
         let low = w.f_low.as_slice()[top];
         let self_part = w.f_self.as_slice()[top];
+        let ptd = w.f_ptd.as_slice()[top];
         let lo = w.f_lo.as_slice()[top] as usize;
         w.pop_frame();
         w.parts.truncate(lo);
-        leave(w, tab, t, d, outer, ix, low, self_part);
+        leave(w, tab, t, d, outer, ix, low, self_part, ptd);
         if w.f_t.len() == 0 { return; }
         let up = w.f_t.len() - 1;
         if low < w.f_low.as_slice()[up] { w.f_low.as_mut_slice()[up] = low; }
@@ -357,7 +412,7 @@ fn parsed(ds: &decls.Decls, tree: &ast.Ast, d: usize) -> bool {
 }
 
 // The roots of the walk, in the order of their spans (module docs).
-fn roots(tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast, of: &mut vec.Vec<u32>) -> vec.Vec<u32> {
+fn roots(tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast, of: &mut vec.Vec<u32>, site: &mut vec.Vec<u32>) -> vec.Vec<u32> {
     let mut keys = vec.Vec::<u64>.new();
     let mut ids = vec.Vec::<u32>.new();
     for d in 0..ds.decls() {
@@ -376,17 +431,32 @@ fn roots(tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, ds: &decls.D
         let du = d as usize;
         let k = ds.kind.as_slice()[du];
         if dump.is_fn(k) {
-            if du < sg.params.rows() { out.extend_from_slice(sg.params.row(du)); }
+            if du < sg.params.rows() {
+                let ps = sg.params.row(du);
+                out.extend_from_slice(ps);
+                for j in 0..ps.len() {
+                    site.push(typedepth.S_PARAM | j as% u32);
+                }
+            }
             out.push(sg.cx.ty.as_slice()[du]);
+            site.push(typedepth.S_RET);
         } else if k == decls.DK_STRUCT || k == decls.DK_ENUM {
             out.push(own_type(tab, sg, d, &mut args));
+            site.push(typedepth.S_NAME);
             let vlo = sh.v_lo.as_slice()[du] as usize;
             let vhi = sh.v_lo.as_slice()[du + 1] as usize;
+            let mut x: u32 = 0;
             for v in vlo..vhi {
-                out.extend_from_slice(sh.fields.row(v));
+                let fs = sh.fields.row(v);
+                out.extend_from_slice(fs);
+                for _ in 0..fs.len() {
+                    site.push(typedepth.S_FIELD | x);
+                    x = x + 1;
+                }
             }
         } else {
             out.push(sg.cx.ty.as_slice()[du]);
+            site.push(typedepth.S_NAME);
         }
         while of.len() < out.len() {
             of.push(d);
@@ -603,6 +673,18 @@ fn field_span(ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &sour
     return decls.span(ds, md, lx, set, t, def);
 }
 
+// E0005 case `type` at root `site` (`typedepth.S_*`) of decl dj.
+fn root_e0005(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, dj: u32, site: u32) {
+    let (f, s, z) = if site & typedepth.S_KIND == typedepth.S_FIELD then field_at(ds, md, lx, set, t, tree, &sg.params, dj, site & ~typedepth.S_KIND) else typedepth.root_span(ds, md, lx, set, t, tree, dj, site);
+    typedepth.report(d, f, s, z);
+}
+
+// The span of flat field k of struct or enum def (`field_span`).
+fn field_at(ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, params: &ragged.Ragged<u32>, def: u32, k: u32) -> (u32, u32, u32) {
+    let (mkeys, mids) = layout.members(ds);
+    return field_span(ds, md, lx, set, t, tree, params, mkeys.as_slice(), mids.as_slice(), def, k);
+}
+
 // E0423 for every struct or enum cycle (module docs). The type table grows (own types, fields
 // after substitution) and is put back.
 // E0902 case `types` at decl dj.
@@ -642,18 +724,34 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
     let mut pa = layout.Parts.new();
     let mut of = vec.Vec::<u32>.new();
-    let rs = roots(tab, sg, &sh, ds, md, tree, &mut of);
+    let mut site = vec.Vec::<u32>.new();
+    let rs = roots(tab, sg, &sh, ds, md, tree, &mut of, &mut site);
     let mut w = new_walk();
+    // E0005 case `type` once per declaration, at its first root that reaches a type too deep no
+    // root before reached
+    let mut deep = vec.Vec::<u32>.new();
+    let mut reported = col.filled(ds.decls(), false);
     // The type budget: past it at a signature, or at the root of the declaration that created the
-    // type past it. Reported once; the walk stops there.
+    // type past it. Reported once (alone); the walk stops there.
     for j in 0..rs.len() {
         let r = rs.as_slice()[j];
         if !kinds.real(r) { continue; }
+        let before = w.n_causes;
+        w.root = j as% u32;
         check_root(&mut w, tab, &sh, &mut pa, r);
         if w.over {
             report_over(d, ds, md, nm, lx, set, t, of.as_slice()[j]);
             return true;
         }
+        let dj = of.as_slice()[j] as usize;
+        if w.n_causes > before && !reported.as_slice()[dj] {
+            reported.as_mut_slice()[dj] = true;
+            deep.push(j as% u32);
+        }
+    }
+    for k in 0..deep.len() {
+        let j = deep.as_slice()[k] as usize;
+        root_e0005(d, sg, ds, md, lx, set, t, tree, of.as_slice()[j], site.as_slice()[j]);
     }
     let nc = w.comps.rows();
     if nc == 0 { return false; }
@@ -662,8 +760,8 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
     let mut pos = col.filled(n, NONE);
     let mut cut = col.filled(sh.fields.data().len(), false);
     let mut mk = Marks.{ stamp: col.filled(n, 0u32), epoch: 0, stack: vec.Vec::<u32>.new(), kids: vec.Vec::<u32>.new() };
-    // the place of each whole component; components without a struct or enum first (E0005, a
-    // later stage's)
+    // the place of each whole component; components without a struct or enum first (E0005 at the
+    // root whose walk closed it)
     let mut k_flag = vec.Vec::<u64>.with_capacity(nc);
     let mut k_at = vec.Vec::<u64>.with_capacity(nc);
     let mut k_size = vec.Vec::<u64>.with_capacity(nc);
@@ -678,6 +776,8 @@ fn holds_in(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decl
             sub.as_mut_slice()[ms[j] as usize] = NONE;
         }
         if def == NONE {
+            let j = w.comp_root.as_slice()[c] as usize;
+            if j < rs.len() { root_e0005(d, sg, ds, md, lx, set, t, tree, of.as_slice()[j], site.as_slice()[j]); }
             k_flag.push(0);
             k_at.push(0);
             k_size.push(0);
