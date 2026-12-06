@@ -185,6 +185,11 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
         } else if code == 201 && case == tc_rows.C_NOT_VALUE {
             d.begin(201, "not-value");
             d.arg("operand", &set.file(f as usize)[s as usize..(s + z) as usize]);
+        } else if code == 201 && case == tc_rows.C_NOT_CALLABLE {
+            d.begin(201, "not-callable");
+            let (_, s0, z0) = node_span(tree, lx, set, t, n);
+            d.arg("operand", &set.file(f as usize)[s0 as usize..(s0 + z0) as usize]);
+            d.arg("found", mem.str_bytes("_"));
         } else if code == 201 && case == tc_rows.C_TYPE_ARGS {
             // the operand: a built-in method's name (its token in x), else the span's text
             d.begin(201, "type-args");

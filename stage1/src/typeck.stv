@@ -680,12 +680,16 @@ impl tc_rows.Typeck {
                 self.set_hint_in(c, r, h);
             } else {
                 let ks = tree.kids.row(r);
-                let at = self.resolve_e_at(self.base + ks[1] as usize);
-                // a then arm not decided gives the else arm an undecided context, not the `if`'s
-                if at == UNK {
+                let a = self.base + ks[1] as usize;
+                let tv = self.nty.as_slice()[a];
+                let at = self.resolve_e(tv);
+                // a then arm not decided gives the else arm an undecided context, not the `if`'s; a
+                // literal without a suffix is a pending group in stage0 also where it is unknown
+                // here, so it gives the `if`'s
+                if at == UNK && !is_lit(tv) && !self.bare_lit(t, tree, a) {
                     self.set_hint(c, UNK);
                 } else {
-                    let bh = if is_lit(at) || at == NONE || at == self.t_never || at == ERR then h else at;
+                    let bh = if is_lit(at) || at == UNK || at == NONE || at == self.t_never || at == ERR then h else at;
                     self.set_hint_in(c, r, bh);
                 }
             }
@@ -949,6 +953,24 @@ impl tc_rows.Typeck {
         if kind(tree, c) != K_PRIMARY || first_tok(tree, c) != a + 1 { return false; }
         let lt = tk(t, a + 1);
         return lt == terminals.T_INT_LIT || lt == terminals.T_FLOAT_LIT;
+    }
+
+    // Whether row c is a number literal (in parens, negated by a folded minus): unknown only
+    // without a suffix, where its context is.
+    fn bare_lit(&self, t: &lex.Tokens, tree: &ast.Ast, c: usize) -> bool {
+        let mut x = c;
+        loop {
+            let a = first_tok(tree, x);
+            let k = kind(tree, x);
+            let ks = tree.kids.row(x);
+            if k == K_UNARY && tk(t, a) == terminals.T_MINUS && ks.len() > 0 { return self.folds(t, tree, a, self.base + ks[ks.len() - 1] as usize); }
+            if k != K_PRIMARY { return false; }
+            let ft = tk(t, a);
+            if ft == terminals.T_INT_LIT || ft == terminals.T_FLOAT_LIT { return tree.tok_end.as_slice()[x] == a + 1; }
+            let close = tree.tok_end.as_slice()[x] - 1;
+            if ft != terminals.T_L_PAREN || ks.len() != 1 || tk(t, close - 1) == terminals.T_COMMA { return false; }
+            x = self.base + ks[0] as usize;
+        }
     }
 
     fn finish(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize) {
@@ -1287,7 +1309,14 @@ impl tc_rows.Typeck {
             if self.self_row == NONE { return UNK; }
             return self.loc.as_slice()[self.self_row as usize];
         }
-        if ft == terminals.T_KW_SELF_TYPE { return NONE; }
+        if ft == terminals.T_KW_SELF_TYPE {
+            // `Self` alone names a type, no value (E0201); a chain's head takes its state there
+            let p = sg.cx.parent.as_slice()[r];
+            let head = p != NONE && kind(tree, p as usize) == K_POSTFIX && self.base + tree.kids.row(p as usize)[0] as usize == r;
+            if head || tree.kids.row(r).len() != 0 { return NONE; }
+            self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
+            return ERR;
+        }
         if ft == terminals.T_IDENT { return self.path_head(sg, ds, nm, set, t, cut, tree, r); }
         if ft == terminals.T_L_PAREN { return self.paren(sg, t, tree, r); }
         if ft == terminals.T_L_BRACKET { return self.array_lit(sg, ds, nm, set, t, cut, tree, r, h); }
@@ -1311,8 +1340,16 @@ impl tc_rows.Typeck {
             // no decl, local, generic param, built-in type, or built-in fn takes the name: the
             // resolver's E0101 / E0103, a value of the error type
             let s = nm.tok_str.as_slice()[first_tok(tree, r) as usize];
-            if tree.kids.row(r).len() == 0 && s != NONE && ds.is_prim.as_slice()[s as usize] && !sg.cx.uses.unresolved(self.it, n) {
-                // a built-in type name alone is no value (E0201), whatever it names
+            let ks = tree.kids.row(r);
+            let named = ks.len() == 0 || (ks.len() == 1 && kind(tree, self.base + ks[0] as usize) == node_kinds.KIND_GENERIC_ARGS);
+            if named && s != NONE && ds.is_prim.as_slice()[s as usize] && !sg.cx.uses.unresolved(self.it, n) {
+                // a built-in type name alone is no value (E0201), whatever it names; generic
+                // arguments after it are not read
+                self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
+                return ERR;
+            }
+            if named && s != self.old_s && ds.builtin_fn(s, self.module == self.soa_mod) && !sg.cx.uses.unresolved(self.it, n) && (ks.len() == 0 || !self.bt.is_fence(s)) {
+                // a built-in fn is called, never a value (E0201)
                 self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
                 return ERR;
             }
@@ -1327,11 +1364,22 @@ impl tc_rows.Typeck {
             if kind(tree, b) == K_GENERIC_PARAM {
                 let (ty, is_const) = self.generic_param(sg, ds, t, tree, b);
                 if ty == UNK || is_const { return ty; }
-                return if head then NONE else UNK;
+                if head { return NONE; }
+                let ks = tree.kids.row(r);
+                if ks.len() > 1 || (ks.len() == 1 && kind(tree, self.base + ks[0] as usize) != node_kinds.KIND_GENERIC_ARGS) { return UNK; }
+                // a type param alone is no value (E0201); generic arguments after it are not read
+                self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
+                return ERR;
             }
             return self.loc.as_slice()[b];
         }
         let dk = ds.kind.as_slice()[target as usize];
+        if !head && (dk == decls.DK_STRUCT || dk == decls.DK_ENUM || dk == decls.DK_TRAIT || dk == decls.DK_MODULE) {
+            let ks = tree.kids.row(r);
+            let ga = if ks.len() == 1 && kind(tree, self.base + ks[0] as usize) == node_kinds.KIND_GENERIC_ARGS then (self.base + ks[0] as usize) as% u32 else NONE;
+            if ks.len() != 0 && ga == NONE { return UNK; }
+            return self.named_no_value(sg, ds, nm, set, t, cut, tree, r, target, ga);
+        }
         if dk == decls.DK_CONST || dk == decls.DK_STATIC {
             let ty = sg.cx.ty.as_slice()[target as usize];
             let v = if ty == ERR || ty == NONE then UNK else ty;
