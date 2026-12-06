@@ -680,12 +680,16 @@ impl tc_rows.Typeck {
                 self.set_hint_in(c, r, h);
             } else {
                 let ks = tree.kids.row(r);
-                let at = self.resolve_e_at(self.base + ks[1] as usize);
-                // a then arm not decided gives the else arm an undecided context, not the `if`'s
-                if at == UNK {
+                let a = self.base + ks[1] as usize;
+                let tv = self.nty.as_slice()[a];
+                let at = self.resolve_e(tv);
+                // a then arm not decided gives the else arm an undecided context, not the `if`'s; a
+                // literal without a suffix is a pending group in stage0 also where it is unknown
+                // here, so it gives the `if`'s
+                if at == UNK && !is_lit(tv) && !self.bare_lit(t, tree, a) {
                     self.set_hint(c, UNK);
                 } else {
-                    let bh = if is_lit(at) || at == NONE || at == self.t_never || at == ERR then h else at;
+                    let bh = if is_lit(at) || at == UNK || at == NONE || at == self.t_never || at == ERR then h else at;
                     self.set_hint_in(c, r, bh);
                 }
             }
@@ -949,6 +953,24 @@ impl tc_rows.Typeck {
         if kind(tree, c) != K_PRIMARY || first_tok(tree, c) != a + 1 { return false; }
         let lt = tk(t, a + 1);
         return lt == terminals.T_INT_LIT || lt == terminals.T_FLOAT_LIT;
+    }
+
+    // Whether row c is a number literal (in parens, negated by a folded minus): unknown only
+    // without a suffix, where its context is.
+    fn bare_lit(&self, t: &lex.Tokens, tree: &ast.Ast, c: usize) -> bool {
+        let mut x = c;
+        loop {
+            let a = first_tok(tree, x);
+            let k = kind(tree, x);
+            let ks = tree.kids.row(x);
+            if k == K_UNARY && tk(t, a) == terminals.T_MINUS && ks.len() > 0 { return self.folds(t, tree, a, self.base + ks[ks.len() - 1] as usize); }
+            if k != K_PRIMARY { return false; }
+            let ft = tk(t, a);
+            if ft == terminals.T_INT_LIT || ft == terminals.T_FLOAT_LIT { return tree.tok_end.as_slice()[x] == a + 1; }
+            let close = tree.tok_end.as_slice()[x] - 1;
+            if ft != terminals.T_L_PAREN || ks.len() != 1 || tk(t, close - 1) == terminals.T_COMMA { return false; }
+            x = self.base + ks[0] as usize;
+        }
     }
 
     fn finish(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize) {

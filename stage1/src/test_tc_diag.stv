@@ -529,6 +529,17 @@ test fn infer_under_error_context() {
     debug.assert(n == 6, "one E0202 per call or variant");
 }
 
+// An `if`'s then arm that is a literal without a suffix gives its else arm the `if`'s context of
+// the error type (E0202 there); one with a suffix gives its type.
+test fn literal_then_arm_keeps_error_context() {
+    let (d, _) = check("fn mk<T>() -> T {\n    loop {}\n}\nfn f(c: bool) {\n    let a: Nope = if c then 1 else mk();\n    let b: Nope = if c then (-1.5) else mk();\n    let e: Nope = if c then 1u32 else mk();\n}\nfn main() {}\n");
+    let mut n: u32 = 0;
+    for k in 0..d.len() {
+        if d.code.as_slice()[k] == 202 { n = n + 1; }
+    }
+    debug.assert(n == 2, "E0202 after the two literals without a suffix");
+}
+
 // A tuple variant called with `()` under a context of the error type is E0201 `arity`, as under
 // any other context.
 test fn variant_without_payload_under_error_context() {

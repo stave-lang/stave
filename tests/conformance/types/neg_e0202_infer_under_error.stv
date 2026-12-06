@@ -3,7 +3,8 @@
 // of a generic enum whose params nothing else binds is E0202 `infer` there as without a context
 // (an element after one of the error type, the right operand of an operator or comparison, an
 // assigned value, an annotation that names no type). An `if`'s else arm takes the then arm's
-// type, not that context: after a then arm of a type the else arm's value fits, no E0202.
+// type, not that context: after a then arm of a type the else arm's value fits, no E0202; a
+// literal without a suffix has no type of its own there, so the else arm takes that context.
 import std.vec;
 
 fn mk<T>() -> T {
@@ -48,6 +49,18 @@ fn else_arms(c: bool, w: u32) {
     let b: Nope = if c then [w, w] else mk(); //~ ERROR E0101
     let d: Nope = if c then Option.Some(w) else Option.None; //~ ERROR E0101
     let e: Nope = if c then G.B(w) else G.A; //~ ERROR E0101
+}
+
+fn literal_then_arms(c: bool) {
+    let a: Nope = if c then 1 else mk(); //~ ERROR E0101
+    //~^ ERROR E0202
+    let b: Nope = if c then (-1.5) else mk(); //~ ERROR E0101
+    //~^ ERROR E0202
+    let d: Nope = if c then 1u32 else mk(); //~ ERROR E0101
+}
+
+fn literal_then_return(c: bool) -> Nope { //~ ERROR E0101
+    return if c then 1 else mk(); //~ ERROR E0202
 }
 
 fn main() -> i32 {
