@@ -1,0 +1,249 @@
+// The rules of `extern "C"` fns: their signature types and symbols (E0804, E0812), checked once
+// the signatures are built, and the arguments a call passes through `...` (E0813), read from the
+// body checker's facts.
+// - E0804: a param or written return type of a C import or export that is not C-safe. C-safe:
+//   ints, `bool`, `f32`, `f64`, a raw pointer whose pointee is not `[T]` or `str` (those are two
+//   words), and as a return also `()` and `never`. Case `vector-view`: a vector, mask,
+//   reference, fn type, or any type that is or holds a view; case `struct`: a struct by value
+//   (the AArch64 Stave convention passes every aggregate by reference); any other type the plain
+//   case.
+// - E0812: the symbol of a C import or export is its fn name, one namespace for the whole program,
+//   decls in order: a name the compiler defines (`_start`, `__stave*`, case `reserved`, and the
+//   decl takes no part in the rest); a second export of a name (plain case, `first` the first
+//   export); a declaration whose signature (params, return, `...`; type ids are interned, so
+//   equal ids are equal types) differs from the name's first declaration (case `signature`).
+// - E0813: an argument past the params of a variadic import's call whose argument count the
+//   checker accepted, of a type C's default promotions do not leave as written: only `i32`,
+//   `u32`, `i64`, `u64`, `isize`, `usize`, `f64`, and a raw pointer whose pointee is not `[T]` or
+//   `str` pass. An argument of the error type has its own diagnostic. A body with a report has an
+//   error; one with an argument the checker did not type is left in an unknown state.
+import ast;
+import consteval;
+import decls;
+import diag;
+import diag_sigs;
+import diag_tc;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import lex;
+import modules;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import text;
+import unsafety;
+import ir.types;
+import ir.umap;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+const K_PARAM: u8 = node_kinds.KIND_PARAM;
+const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
+const K_X_PARAMS: u8 = node_kinds.KIND_X_PARAMS;
+const K_RET_CLAUSE: u8 = node_kinds.KIND_RET_CLAUSE;
+const K_TYPE: u8 = node_kinds.KIND_TYPE;
+
+// E0804 verdicts: C-safe, and the cases.
+const CS_OK: u8 = 0;
+const CS_PLAIN: u8 = 1;
+const CS_VIEW: u8 = 2;
+const CS_STRUCT: u8 = 3;
+
+// E0804 and E0812 over every C import and export of the program.
+pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    // per symbol: its row of `fd` (the first declaration) and `fe` (the first export, NONE)
+    let mut first = umap.Map.new();
+    let mut fd = vec.Vec::<u32>.new();
+    let mut fe = vec.Vec::<u32>.new();
+    let mut buf = vec.Vec::<u8>.new();
+    for k in 0..ds.decls() {
+        let c = k as% u32;
+        if ds.kind.as_slice()[k] != decls.DK_FN || ds.flags.as_slice()[k] & (decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT) == 0 || sg.sflags.as_slice()[k] & sigs.SF_ABI_C == 0 { continue; }
+        sig_types(d, &mut buf, sg, ds, nm, lx, set, t, tree, c);
+        let s = ds.name.as_slice()[k];
+        let name = nm.tab.text(s as usize);
+        let (nf, ns, nz) = decls.span(ds, md, lx, set, t, c);
+        if text.eq_str(name, "_start") || text.starts_with(name, mem.str_bytes("__stave")) {
+            d.begin(812, "reserved");
+            d.arg("name", name);
+            d.end(nf, ns, nz);
+            continue;
+        }
+        let export = ds.flags.as_slice()[k] & decls.F_EXTERN_EXPORT != 0;
+        let i = first.get(s as u64);
+        if i == NONE {
+            let _ = first.insert(s as u64, fd.len() as% u32);
+            fd.push(c);
+            fe.push(if export then c else NONE);
+            continue;
+        }
+        let f = fd.as_slice()[i as usize];
+        let x = fe.as_slice()[i as usize];
+        if export && x != NONE {
+            let (xf, xs, xz) = decls.span(ds, md, lx, set, t, x);
+            d.begin(812, "");
+            d.arg("name", name);
+            d.role("first", xf, xs, xz);
+            d.end(nf, ns, nz);
+            continue;
+        }
+        if export { fe.as_mut_slice()[i as usize] = c; }
+        if !same_sig(sg, f, c) {
+            let (ff, fs, fz) = decls.span(ds, md, lx, set, t, f);
+            d.begin(812, "signature");
+            d.arg("name", name);
+            d.role("first", ff, fs, fz);
+            d.end(nf, ns, nz);
+        }
+    }
+}
+
+// Whether C fns a and b have one signature: params, return, and `...`.
+fn same_sig(sg: &sigs.Sigs, a: u32, b: u32) -> bool {
+    let pa = sg.params.row(a as usize);
+    let pb = sg.params.row(b as usize);
+    if pa.len() != pb.len() || sg.cx.ty.as_slice()[a as usize] != sg.cx.ty.as_slice()[b as usize] { return false; }
+    if sg.sflags.as_slice()[a as usize] & sigs.SF_VARIADIC != sg.sflags.as_slice()[b as usize] & sigs.SF_VARIADIC { return false; }
+    for j in 0..pa.len() {
+        if pa[j] != pb[j] { return false; }
+    }
+    return true;
+}
+
+// E0804 at each param type and the written return type of C fn c that is not C-safe.
+fn sig_types(d: &mut diag.Diags, buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, c: u32) {
+    let it = ds.item.as_slice()[c as usize];
+    let n = ds.node.as_slice()[c as usize];
+    if it == NONE || n == NONE { return; }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let g = base + n as usize;
+    // the param rows: an export's `Params`, an import's nested `XParams`
+    let mut ps = vec.Vec::<u32>.new();
+    let pn = consteval.child(tree, base, g, K_PARAMS);
+    if pn != NONE {
+        let ks = tree.kids.row(pn as usize);
+        for j in 0..ks.len() {
+            let p = base + ks[j] as usize;
+            if tree.kind.as_slice()[p] == K_PARAM { ps.push(p as% u32); }
+        }
+    }
+    let mut xp = consteval.child(tree, base, g, K_X_PARAMS);
+    while xp != NONE {
+        let p = consteval.child(tree, base, xp as usize, K_PARAM);
+        if p != NONE { ps.push(p); }
+        xp = consteval.child(tree, base, xp as usize, K_X_PARAMS);
+    }
+    let tys = sg.params.row(c as usize);
+    for j in 0..ps.len() {
+        let tn = consteval.child(tree, base, ps.as_slice()[j] as usize, K_TYPE);
+        if j < tys.len() && tn != NONE { not_c(d, buf, sg, ds, nm, lx, set, t, tree, tys[j], false, tn); }
+    }
+    let rc = consteval.child(tree, base, g, K_RET_CLAUSE);
+    let k = tree.kind.as_slice()[g];
+    let rn = if rc != NONE then consteval.child(tree, base, rc as usize, K_TYPE) else if k == node_kinds.KIND_EXTERN_FN || k == node_kinds.KIND_EXTERN_ITEM then consteval.child(tree, base, g, K_TYPE) else NONE;
+    if rn != NONE { not_c(d, buf, sg, ds, nm, lx, set, t, tree, sg.cx.ty.as_slice()[c as usize], true, rn); }
+}
+
+// E0804 at type node tn when type ty (a return: ret) is not C-safe.
+fn not_c(d: &mut diag.Diags, buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ty: u32, ret: bool, tn: u32) {
+    let v = c_safe(sg, ds, ty, ret);
+    if v == CS_OK { return; }
+    d.begin(804, if v == CS_VIEW then "vector-view" else if v == CS_STRUCT then "struct" else "");
+    buf.clear();
+    let sc = [0u32, 0, 0, 0];
+    diag_sigs.display(buf, sg, ds, nm, &sc, ty);
+    d.arg("type", buf.as_slice());
+    let (f, s, z) = diag_tc.node_span(tree, lx, set, t, tn);
+    d.end(f, s, z);
+}
+
+// The E0804 verdict of type ty in a C signature (a return: ret).
+fn c_safe(sg: &sigs.Sigs, ds: &decls.Decls, ty: u32, ret: bool) -> u8 {
+    if ty == ERR || ty == NONE { return CS_OK; }
+    let tab = &sg.cx.tab;
+    let tag = tab.tag_of(ty);
+    if tag == types.TK_INT || tag == types.TK_BOOL { return CS_OK; }
+    // f32, f64
+    if tag == types.TK_FLOAT && (tab.a_of(ty) == 1 || tab.a_of(ty) == 2) { return CS_OK; }
+    if tag == types.TK_PTR { return if wide_ptr(tab, ty) then CS_PLAIN else CS_OK; }
+    if ret && (tag == types.TK_NEVER || (tag == types.TK_TUPLE && tab.x(ty).len() == 0)) { return CS_OK; }
+    if tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_REF || tag == types.TK_FN { return CS_VIEW; }
+    if sigs.is_view_in(&sg.cx, ds, ty, consteval.no_scope()) { return CS_VIEW; }
+    if tag == types.TK_ADT && ds.kind.as_slice()[tab.a_of(ty) as usize] == decls.DK_STRUCT { return CS_STRUCT; }
+    return CS_PLAIN;
+}
+
+// Whether raw pointer type p points to a `[T]` or a `str` (two words).
+fn wide_ptr(tab: &types.Table, p: u32) -> bool {
+    let i = tab.b_of(p);
+    if i == ERR { return false; }
+    let k = tab.tag_of(i);
+    return k == types.TK_SLICE || k == types.TK_STR;
+}
+
+// Whether C passes a variadic argument of type v as written.
+fn variadic_ok(tab: &types.Table, v: u32) -> bool {
+    let tag = tab.tag_of(v);
+    if tag == types.TK_INT {
+        let w = tab.b_of(v);
+        return w == types.W_32 || w == types.W_64 || w == types.W_SIZE;
+    }
+    // f64
+    if tag == types.TK_FLOAT { return tab.a_of(v) == 2; }
+    return tag == types.TK_PTR && !wide_ptr(tab, v);
+}
+
+// E0813 over the calls of variadic imports of every checked body.
+pub fn variadic_diags(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    let refused = unsafety.refused_calls(tc);
+    let tab = &sg.cx.tab;
+    let mut err = vec.Vec::<u32>.new();
+    let mut unk = vec.Vec::<u32>.new();
+    let mut buf = vec.Vec::<u8>.new();
+    for dd in 0..ds.decls() {
+        let b = unsafety.body_of(tc, ds, tree, dd as% u32);
+        if b.d == NONE { continue; }
+        let sc0 = sigs.scope_of(&sg.cx, ds, b.d, NONE);
+        let sc = [sc0.par_lo, sc0.par_hi, sc0.own_lo, sc0.own_hi];
+        let mut reported = false;
+        let mut open = false;
+        let (rlo, rhi) = unsafety.steps(&tc.fx, b);
+        for x in rlo..rhi {
+            let tok = tc.fx.tok.as_slice()[x];
+            let c = tc.fx.decl.as_slice()[x];
+            if tc.fx.d.as_slice()[x] != b.d || tc.fx.kind.as_slice()[x] != tc_facts.T_FN || consteval.tk(t, tok) != terminals.T_L_PAREN { continue; }
+            if c == NONE || c as usize >= ds.decls() || sg.sflags.as_slice()[c as usize] & sigs.SF_VARIADIC == 0 || search.contains(refused.as_slice(), tok) { continue; }
+            let args = unsafety.args_at(tree, b, tok);
+            if args == NONE { continue; }
+            let ks = tree.kids.row(args as usize);
+            for j in sg.params.row(c as usize).len()..ks.len() {
+                let a = b.base + ks[j] as usize;
+                let v = tc.nty.as_slice()[a];
+                if v == NONE || v == UNK || tc_rows.is_lit(v) {
+                    open = true;
+                    continue;
+                }
+                if v == ERR || variadic_ok(tab, v) { continue; }
+                d.begin(813, "");
+                buf.clear();
+                diag_sigs.display(&mut buf, sg, ds, nm, &sc, v);
+                d.arg("type", buf.as_slice());
+                let (f, s, z) = diag_tc.node_span(tree, lx, set, t, a as% u32);
+                d.end(f, s, z);
+                reported = true;
+            }
+        }
+        if reported { err.push(b.d); }
+        if open { unk.push(b.d); }
+    }
+    unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+    unsafety.mark(tc, unk.as_slice(), tc_facts.B_ERROR_UNK);
+}

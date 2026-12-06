@@ -20,8 +20,8 @@
 //   the body's environment;
 // - a fn item made a value that is `unsafe`, `extern`, has a param `from` clause or a fn-typed
 //   param (`thread.join`, `par_for`, `par_for_mut` among those: E0807); a step whose callee is
-//   variadic (E0813), a `Drop` method (E0909), or needs a target feature the body has not
-//   proven (E0704), or a call through a fn value whose type needs one (E0704).
+//   a `Drop` method (E0909), or needs a target feature the body has not proven (E0704), or a
+//   call through a fn value whose type needs one (E0704).
 // - a node, binding, param, or return whose type holds a vector, mask, aligned slice, or fn type
 //   that needs a feature (the SIMD rules and lowering gates of the checker: E0601 to E0609,
 //   E0701 to E0704);
@@ -33,7 +33,8 @@
 //   E0515, E0708);
 // - a `static` named (E0809);
 // - a step binding generic params (`silent_bounds`).
-// The unsafe operations outside `unsafe(..)` (E0803) are `unsafety`'s, after the checker.
+// The unsafe operations outside `unsafe(..)` (E0803) are `unsafety`'s, after the checker; the
+// arguments passed through `...` (E0813) are `ffi_check`'s.
 // Not covered (bodies that may still differ): see `tc_facts.B_ERROR_UNK`.
 import ast;
 import decls;
@@ -229,7 +230,6 @@ impl tc_rows.Typeck {
             let fl = sg.sflags.as_slice()[ci];
             let value = k == tc_facts.T_FN && tk(t, tok) != terminals.T_L_PAREN;
             if value && (fl & (sigs.SF_UNSAFE | sigs.SF_ABI_C) != 0 || sg.pfrom.row(ci).len() > 0 || in_thread(sg, c)) { return true; }
-            if fl & sigs.SF_VARIADIC != 0 { return true; }
             if sg.feats.as_slice()[ci] & ~self.proven != 0 { return true; }
             let p = ds.parent.as_slice()[ci];
             let drop = self.tq.tr.lang.drop;
