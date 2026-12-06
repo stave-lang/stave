@@ -1,0 +1,556 @@
+// The SIMD lowering gates that need no op class (stage0's `gates`, contracts/simd-ops.md):
+// - E0702: a vector or mask wider than the target's vector registers (128 bits; 256 on
+//   `x86_64-linux-v3`, 512 on `x86_64-linux-v4`) where a type is written or a path names one,
+//   and where a built-in returns a value wider than its receiver; not where features hold it;
+// - E0703: a vector in a signature whose features with the target baseline do not hold it, naming
+//   the missing features (those no other one implies); E0702 where no feature of the target's
+//   arch is that wide. The signatures: of a fn with `needs(...)` built for this target (not one
+//   E0709 rejects), of a fn type written in the signature of a fn with `needs(...)` or in a body
+//   with features, of a closure in such a body (a closure has its fn's features).
+//
+// Where a fn's written types are gated by width: its generic params always; its params and return
+// unless it writes `needs(...)` (also one E0709 rejects); its body and contract clauses, where the
+// body checker visits them (`typeck.is_body`), unless its features are some. Every other written
+// type (fields, payloads, aliases, consts, statics, impl and trait headers, bounds) is gated. A
+// type path's generic arguments are visited only where lowering visits them: the path names a
+// struct, an enum, or a ready alias with as many params, a trait as a bound or an impl's trait,
+// or `vec<T, N>` / `mask<W, N>` with two; anything else is not lowered and not gated.
+//
+// Not here: E0700 and E0701 (they take an op's class from the lowering table), and the E0702 of
+// a value a body with `needs(...)` or a generic instance holds.
+import ast;
+import consteval;
+import decls;
+import diag;
+import diag_sigs;
+import diag_tc;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import items;
+import lex;
+import mono;
+import resolve;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import text;
+import typeck;
+import ir.types;
+import ir.umap;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// Feature bits: `avx2`; the AVX-512 part of `v4` (`avx512f/bw/vl/dq/cd`), which 512-bit vectors
+// and masks take (`avx512f` alone does not).
+pub const AVX2: u64 = 0x4;
+pub const AVX512: u64 = 0x7c0;
+
+// Where a node is (`M_WHERE` bits): gated by width, in the signature of a fn with `needs(...)`,
+// in a body with features; and whether a path there may name a trait.
+const M_GATED: u8 = 0;
+const M_SIG_NEEDS: u8 = 1;
+const M_BODY_FEATS: u8 = 2;
+const M_WHERE: u8 = 3;
+const M_TRAIT: u8 = 4;
+
+const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
+const K_BOUND_ITEM: u8 = node_kinds.KIND_BOUND_ITEM;
+const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
+const K_GENERIC_ARGS: u8 = node_kinds.KIND_GENERIC_ARGS;
+const K_GENERICS: u8 = node_kinds.KIND_GENERICS;
+const K_IMPL_DECL: u8 = node_kinds.KIND_IMPL_DECL;
+const K_NEEDS: u8 = node_kinds.KIND_NEEDS;
+const K_PARAM: u8 = node_kinds.KIND_PARAM;
+const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
+const K_RET_CLAUSE: u8 = node_kinds.KIND_RET_CLAUSE;
+const K_SELF_PARAM: u8 = node_kinds.KIND_SELF_PARAM;
+const K_TYPE: u8 = node_kinds.KIND_TYPE;
+const K_TYPE_BASE: u8 = node_kinds.KIND_TYPE_BASE;
+const K_WITHOUT: u8 = node_kinds.KIND_WITHOUT;
+
+// The features whose registers hold a `bits`-wide vector or mask beyond 128 bits on an x86-64
+// (`x86`) or AArch64 target; 0 where no feature of the arch is that wide.
+pub fn width_features(x86: bool, bits: u32) -> u64 {
+    if !x86 || bits > 512 { return 0; }
+    return if bits <= 256 then AVX2 else AVX512;
+}
+
+// The bits of a lane of scalar code `l` (`sigs.prim_of`).
+fn code_bits(l: u32) -> u32 {
+    if l < 10 { return 8u32 << (l % 5); }
+    if l == 12 { return 32; }
+    if l == 13 { return 64; }
+    return 16;
+}
+
+// The bits of a vector or mask named `name` (0 for any other name).
+pub fn named_bits(name: &[u8]) -> u32 {
+    let (pk, x, n) = sigs.prim_of(name);
+    if pk == 2 { return code_bits(x) * n; }
+    if pk == 3 { return x * n; }
+    return 0;
+}
+
+// The bits of vector or mask type x (0 for any other type, and for a vector of a generic lane).
+pub fn type_bits(tab: &types.Table, x: u32) -> u32 {
+    if x as usize >= tab.len() { return 0; }
+    let tag = tab.tag_of(x);
+    if tag == types.TK_MASK { return tab.a_of(x) * tab.b_of(x); }
+    if tag != types.TK_VECTOR { return 0; }
+    let l = tab.a_of(x);
+    let lt = tab.tag_of(l);
+    let fb = [16u32, 32, 64, 16];
+    let lane = if lt == types.TK_INT then tab.int_bits(l) else if lt == types.TK_FLOAT then fb[tab.a_of(l) as usize] else 0u32;
+    return lane * tab.b_of(x);
+}
+
+// The first vector or mask of type t0 wider than `max` bits, and its bits ((NONE, 0): none).
+// Looks through references, pointers, arrays, slices, tuples, and generic arguments, not into fn
+// types (each fn type is checked where it is written). Each distinct type once.
+pub fn wide_part(tab: &types.Table, t0: u32, max: u32) -> (u32, u32) {
+    let mut seen = umap.Map.new();
+    let mut st = vec.Vec::<u32>.new();
+    st.push(t0);
+    while st.len() > 0 {
+        let x = st.as_slice()[st.len() - 1];
+        st.truncate(st.len() - 1);
+        if x as usize >= tab.len() || seen.get(x as u64) != NONE { continue; }
+        let _ = seen.insert(x as u64, 1);
+        let tag = tab.tag_of(x);
+        if tag == types.TK_VECTOR || tag == types.TK_MASK {
+            let b = type_bits(tab, x);
+            if b > max { return (x, b); }
+        } else if tag == types.TK_REF || tag == types.TK_PTR {
+            st.push(tab.b_of(x));
+        } else if tag == types.TK_ARRAY || tag == types.TK_SLICE {
+            st.push(tab.a_of(x));
+        } else if tag == types.TK_TUPLE {
+            let xs = tab.x(x);
+            let mut j = xs.len();
+            while j > 0 {
+                j = j - 1;
+                st.push(xs[j]);
+            }
+        } else if tag == types.TK_ADT {
+            let xs = tab.x(x);
+            let mut j = xs.len() / 3;
+            while j > 0 {
+                j = j - 1;
+                if xs[3 * j] == types.GA_TYPE { st.push(xs[3 * j + 1]); }
+            }
+        }
+    }
+    return (NONE, 0);
+}
+
+// The gates' state: the target, the spans reported (a type node may be lowered more than once),
+// the lowering of the types read again, scratch text.
+struct Gate {
+    x86: bool,
+    base: u64,
+    max: u32,
+    seen: umap.Map,
+    lw: sigs.Lw,
+    buf: vec.Vec<u8>,
+    num: vec.Vec<u8>,
+}
+
+// What lowering a written type again records, kept to be dropped after: the checker has it.
+struct Snap {
+    rep: usize,
+    lay: usize,
+    hits: u32,
+    skip: u8,
+    sc: consteval.Scope,
+}
+
+fn snap(cx: &consteval.Cx) -> Snap {
+    return Snap.{ rep: cx.rep.len(), lay: cx.lay.row.len(), hits: cx.hits, skip: cx.skip, sc: cx.sc };
+}
+
+fn drop_since(cx: &mut consteval.Cx, s: Snap) {
+    let n = s.lay;
+    cx.rep.truncate(s.rep);
+    cx.lay.row.truncate(n);
+    cx.lay.st.truncate(n);
+    cx.lay.size.truncate(n);
+    cx.lay.aln.truncate(n);
+    cx.lay.it.truncate(n);
+    cx.lay.sc.truncate(n);
+    cx.lay.met.truncate(n);
+    cx.hits = s.hits;
+    cx.skip = s.skip;
+    cx.sc = s.sc;
+}
+
+impl Gate {
+    // Whether the span of tokens lo..=hi is new; it is not after.
+    fn first(&mut self, lo: u32, hi: u32) -> bool {
+        let k = search.pair(lo, hi);
+        if self.seen.get(k) != NONE { return false; }
+        let _ = self.seen.insert(k, 1);
+        return true;
+    }
+
+    // E0702 at tokens lo..=hi for the `bits`-wide vector or mask spelled `ty`, if wider than the
+    // target's registers.
+    fn too_wide(&mut self, d: &mut diag.Diags, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, lo: u32, hi: u32, ty: &[u8], bits: u32) {
+        if bits <= self.max || !self.first(lo, hi) { return; }
+        d.begin(702, "");
+        d.arg("type", ty);
+        self.num.clear();
+        text.push_u64(&mut self.num, bits as u64);
+        d.arg("bits", self.num.as_slice());
+        self.num.clear();
+        text.push_u64(&mut self.num, self.max as u64);
+        d.arg("max", self.num.as_slice());
+        let (f, s, z) = diag_tc.tok_range(lx, set, t, lo, hi);
+        d.end(f, s, z);
+    }
+
+    // E0703 (or E0702) at tokens lo..=hi for signature type ty of a signature with the closed
+    // features `feats`.
+    fn sig_type(&mut self, d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, ty: u32, feats: u64, lo: u32, hi: u32) {
+        let have = self.base | feats;
+        let (v, bits) = wide_part(&sg.cx.tab, ty, mono.max_vector_bits(have));
+        if v == NONE { return; }
+        let missing = sigs.feature_maximal(width_features(self.x86, bits) & ~have);
+        let mut name = vec.Vec::<u8>.new();
+        let none = vec.Vec::<u32>.new();
+        diag_sigs.display(&mut name, sg, ds, nm, none.as_slice(), v);
+        if missing == 0 {
+            self.too_wide(d, lx, set, t, lo, hi, name.as_slice(), bits);
+            return;
+        }
+        if !self.first(lo, hi) { return; }
+        self.buf.clear();
+        for f in 0..64usize {
+            if (missing >> f as u64) & 1 == 0 { continue; }
+            if self.buf.len() > 0 { self.buf.extend_from_slice(mem.str_bytes(", ")); }
+            sigs.push_feature(&mut self.buf, f);
+        }
+        d.begin(703, "");
+        d.arg("type", name.as_slice());
+        d.arg("feature", self.buf.as_slice());
+        let (f, s, z) = diag_tc.tok_range(lx, set, t, lo, hi);
+        d.end(f, s, z);
+    }
+}
+
+// The scope types of decl fd's signature and body are lowered in (none outside a fn).
+fn lowering_scope(cx: &mut consteval.Cx, ds: &decls.Decls, fd: u32) -> consteval.Scope {
+    if fd == NONE { return consteval.no_scope(); }
+    let st = sigs.self_of(cx, ds, fd);
+    return sigs.scope_of(cx, ds, fd, st);
+}
+
+// The type written at row g of item it (`rp`: a return type), lowered again in decl fd's scope.
+fn lower_again(g: &mut Gate, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, row: usize, rp: bool, fd: u32) -> u32 {
+    let s = snap(&sg.cx);
+    let sc = lowering_scope(&mut sg.cx, ds, fd);
+    sg.cx.sc = sc;
+    let ty = sigs.lower(&mut sg.cx, &mut g.lw, tree, t, nm, set, cut, ds, it, row, rp, sc);
+    drop_since(&mut sg.cx, s);
+    g.lw.clear_dsc();
+    g.lw.clear_dsc_al();
+    g.lw.clear_type_args();
+    return ty;
+}
+
+// The first and last token of the span stage0 gives row g (a `self` param: its first token).
+fn node_toks(tree: &ast.Ast, g: usize) -> (u32, u32) {
+    let a = tree.tok.as_slice()[g];
+    if tree.kind.as_slice()[g] == K_SELF_PARAM { return (a, a); }
+    let e = tree.tok_end.as_slice()[g];
+    return (a, if e > a then e - 1 else a);
+}
+
+// The gates of the program (after the body checker, when it ran: `tc`) for target `x86` with the
+// closed baseline features `base`.
+pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, base: u64) {
+    let mut g = Gate.{ x86: x86, base: base, max: mono.max_vector_bits(base), seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new() };
+    written(d, &mut g, sg, ds, nm, lx, set, t, cut, tree);
+    match tc {
+        Option.Some(c) => { results(d, &mut g, sg, c, ds, nm, lx, set, t); }
+        Option.None => {}
+    }
+}
+
+// E0702 for each built-in called in a body without features whose value is a vector or mask
+// wider than its receiver (or the type it is named through), at its name.
+fn results(d: &mut diag.Diags, g: &mut Gate, sg: &sigs.Sigs, c: &tc_rows.Typeck, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+    let fx = &c.fx;
+    let tab = &sg.cx.tab;
+    let mut name = vec.Vec::<u8>.new();
+    let none = vec.Vec::<u32>.new();
+    for r in 0..fx.rows() {
+        if fx.kind.as_slice()[r] != tc_facts.T_BUILTIN { continue; }
+        let x = fx.d.as_slice()[r] as usize;
+        let dk = ds.kind.as_slice()[x];
+        if (dk == decls.DK_FN || dk == decls.DK_METHOD) && sg.feats.as_slice()[x] != 0 { continue; }
+        let rb = type_bits(tab, fx.ty.as_slice()[r]);
+        let v = fx.val.as_slice()[r];
+        let vb = type_bits(tab, v);
+        if rb == 0 || vb <= rb { continue; }
+        name.clear();
+        diag_sigs.display(&mut name, sg, ds, nm, none.as_slice(), v);
+        let tok = fx.tok.as_slice()[r];
+        g.too_wide(d, lx, set, t, tok, tok, name.as_slice(), vb);
+    }
+}
+
+// The walk's stack: node rows, where each is (`M_*`), and the fn decl around it (NONE: none).
+struct Walk {
+    row: vec.Vec<u32>,
+    mode: vec.Vec<u8>,
+    fd: vec.Vec<u32>,
+}
+
+impl Walk {
+    fn push(&mut self, r: usize, m: u8, fd: u32) {
+        self.row.push(r as% u32);
+        self.mode.push(m);
+        self.fd.push(fd);
+    }
+
+    // The children of row r, each at m, with `M_TRAIT` for the first type of an impl that has a
+    // trait (`impl Tr for T`) and for a type's own path there.
+    fn kids(&mut self, tree: &ast.Ast, base: usize, r: usize, m: u8, fd: u32) {
+        let ks = tree.kids.row(r);
+        let k = tree.kind.as_slice()[r];
+        let mut types_n: usize = 0;
+        if k == K_IMPL_DECL {
+            for j in 0..ks.len() {
+                if tree.kind.as_slice()[base + ks[j] as usize] == K_TYPE { types_n = types_n + 1; }
+            }
+        }
+        let mut first_type = true;
+        for j in 0..ks.len() {
+            let c = base + ks[j] as usize;
+            let mut cm = m & M_WHERE;
+            if k == K_IMPL_DECL && types_n == 2 && first_type && tree.kind.as_slice()[c] == K_TYPE {
+                cm = cm | M_TRAIT;
+                first_type = false;
+            } else if k == K_TYPE && m & M_TRAIT != 0 {
+                cm = cm | M_TRAIT;
+            }
+            self.push(c, cm, fd);
+        }
+    }
+}
+
+// E0702 and E0703 of every written type and closure, each item's nodes from its root.
+fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+    let inode = tree.item_node.as_slice();
+    // the fn decl at each node row
+    let mut fns = umap.Map.new();
+    for x in 0..ds.decls() {
+        let k = ds.kind.as_slice()[x];
+        if k != decls.DK_FN && k != decls.DK_METHOD && k != decls.DK_TRAIT_METHOD { continue; }
+        let it = ds.item.as_slice()[x];
+        let n = ds.node.as_slice()[x];
+        if it == NONE || n == NONE { continue; }
+        let _ = fns.insert((inode[it as usize] + n) as u64, x as% u32);
+    }
+    // the `needs` clauses E0709 rejects, by (item, first token)
+    let mut rejected = umap.Map.new();
+    for r in 0..sg.rows.len() {
+        if sg.rows.code.as_slice()[r] != sigs.D_E0709 { continue; }
+        let _ = rejected.insert(search.pair(sg.rows.item.as_slice()[r], sg.rows.lo.as_slice()[r]), 1);
+    }
+    let mut w = Walk.{ row: vec.Vec::<u32>.new(), mode: vec.Vec::<u8>.new(), fd: vec.Vec::<u32>.new() };
+    for i in 0..tree.items() {
+        let base = inode[i] as usize;
+        let end = inode[i + 1] as usize;
+        if end == base { continue; }
+        let it = i as% u32;
+        w.push(end - 1, M_GATED, NONE);
+        while w.row.len() > 0 {
+            let top = w.row.len() - 1;
+            let r = w.row.as_slice()[top] as usize;
+            let m = w.mode.as_slice()[top];
+            let fd = w.fd.as_slice()[top];
+            w.row.truncate(top);
+            w.mode.truncate(top);
+            w.fd.truncate(top);
+            let x = fns.get(r as u64);
+            if x != NONE {
+                fn_decl(d, g, &mut w, sg, ds, nm, lx, set, t, cut, tree, &rejected, it, base, r, x);
+                continue;
+            }
+            let k = tree.kind.as_slice()[r];
+            let a = tree.tok.as_slice()[r];
+            let ta = consteval.tk(t, a);
+            let where_ = m & M_WHERE;
+            if (k == K_TYPE_BASE || k == K_BOUND_ITEM) && ta == terminals.T_IDENT {
+                let trait_ok = k == K_BOUND_ITEM || m & M_TRAIT != 0;
+                let ga = path_args(d, g, sg, ds, nm, lx, set, t, tree, it, base, r, where_, trait_ok);
+                if ga != NONE { w.push(ga as usize, where_, fd); }
+                continue;
+            }
+            if k == K_BOUND_ITEM { continue; }
+            if k == K_TYPE_BASE && ta == terminals.T_KW_FN && where_ != M_GATED {
+                fn_type(d, g, sg, ds, nm, lx, set, t, cut, tree, it, base, r, fd);
+            } else if k == K_PRIMARY && ta == terminals.T_IDENT && where_ == M_GATED {
+                type_head(d, g, sg, ds, nm, lx, set, t, tree, it, base, r);
+            } else if k == K_PRIMARY && ta == terminals.T_KW_FN && where_ == M_BODY_FEATS {
+                closure(d, g, sg, ds, nm, lx, set, t, cut, tree, it, base, r, fd);
+            }
+            w.kids(tree, base, r, m, fd);
+        }
+    }
+}
+
+// Fn decl x at row r: E0703 of its signature where it applies, and its children where they are.
+fn fn_decl(d: &mut diag.Diags, g: &mut Gate, w: &mut Walk, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, rejected: &umap.Map, it: u32, base: usize, r: usize, x: u32) {
+    let nd = consteval.child(tree, base, r, K_NEEDS);
+    let feats = sg.feats.as_slice()[x as usize];
+    if nd != NONE && rejected.get(search.pair(it, tree.tok.as_slice()[nd as usize])) == NONE && sigs.built_on(feats, g.x86) {
+        signature(d, g, sg, ds, nm, lx, set, t, tree, base, r, x, feats);
+    }
+    let sig = if nd == NONE then M_GATED else M_SIG_NEEDS;
+    let checked = typeck.is_body(sg, ds, tree, x as usize, g.x86);
+    let body = if feats == 0 then M_GATED else M_BODY_FEATS;
+    let ks = tree.kids.row(r);
+    for j in 0..ks.len() {
+        let c = base + ks[j] as usize;
+        let k = tree.kind.as_slice()[c];
+        if k == K_NEEDS || k == K_WITHOUT { continue; }
+        if k == K_GENERICS {
+            w.push(c, M_GATED, x);
+        } else if k == K_BLOCK || k == K_REQUIRES || k == K_ENSURES {
+            if checked { w.push(c, body, x); }
+        } else {
+            w.push(c, sig, x);
+        }
+    }
+}
+
+// E0703 of the params and return of fn x (decl row r) with the closed features `feats`.
+fn signature(d: &mut diag.Diags, g: &mut Gate, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, base: usize, r: usize, x: u32, feats: u64) {
+    let ps = sg.params.row(x as usize);
+    let pn = consteval.child(tree, base, r, K_PARAMS);
+    if pn != NONE {
+        let ks = tree.kids.row(pn as usize);
+        let mut j: usize = 0;
+        for q in 0..ks.len() {
+            let p = base + ks[q] as usize;
+            if tree.kind.as_slice()[p] != K_PARAM || j >= ps.len() { continue; }
+            let sp = consteval.child(tree, base, p, K_SELF_PARAM);
+            let tn = consteval.child(tree, base, p, K_TYPE);
+            let at = if sp != NONE then sp as usize else if tn != NONE then tn as usize else p;
+            let (lo, hi) = node_toks(tree, at);
+            g.sig_type(d, sg, ds, nm, lx, set, t, ps[j], feats, lo, hi);
+            j = j + 1;
+        }
+    }
+    let rc = consteval.child(tree, base, r, K_RET_CLAUSE);
+    if rc == NONE { return; }
+    let rn = consteval.child(tree, base, rc as usize, K_TYPE);
+    if rn == NONE { return; }
+    let (lo, hi) = node_toks(tree, rn as usize);
+    g.sig_type(d, sg, ds, nm, lx, set, t, sg.cx.ty.as_slice()[x as usize], feats, lo, hi);
+}
+
+// Path type or bound r (at `where_`): E0702 for a vector or mask it names; the row of its generic
+// arguments when lowering visits them (NONE: not).
+fn path_args(d: &mut diag.Diags, g: &mut Gate, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, r: usize, where_: u8, trait_ok: bool) -> u32 {
+    let ga = consteval.child(tree, base, r, K_GENERIC_ARGS);
+    let n = if ga == NONE then 0usize else tree.kids.row(ga as usize).len();
+    let key = (r - base) as% u32;
+    let uses = &sg.cx.uses;
+    if uses.unresolved(it, key) { return NONE; }
+    let (lo, hi) = uses.range(it, key);
+    if lo == hi {
+        let a = tree.tok.as_slice()[r];
+        let s = nm.tok_str.as_slice()[a as usize];
+        if s == NONE || !ds.is_prim.as_slice()[s as usize] { return NONE; }
+        let name = nm.tab.text(s as usize);
+        let bits = named_bits(name);
+        if bits != 0 {
+            if where_ == M_GATED {
+                let (_, b) = node_toks(tree, r);
+                g.too_wide(d, lx, set, t, a, b, name, bits);
+            }
+            return NONE;
+        }
+        let (pk, _, _) = sigs.prim_of(name);
+        return if (pk == 4 || pk == 5) && n == 2 then ga else NONE;
+    }
+    if uses.tag.as_slice()[hi - 1] == resolve.TAG_LOCAL { return NONE; }
+    let x = uses.target.as_slice()[hi - 1] as usize;
+    let dk = ds.kind.as_slice()[x];
+    let ok = dk == decls.DK_STRUCT || dk == decls.DK_ENUM || (dk == decls.DK_TYPE_ALIAS && sg.cx.ready.as_slice()[x]) || (dk == decls.DK_TRAIT && trait_ok);
+    let gl = sg.cx.gens.lo.as_slice();
+    if !ok || n != (gl[x + 1] - gl[x]) as usize { return NONE; }
+    return ga;
+}
+
+// Primary r whose head may name a built-in vector or mask type as a value path (`f32x8.splat`):
+// E0702 at the head when it does and is too wide.
+fn type_head(d: &mut diag.Diags, g: &mut Gate, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, r: usize) {
+    let a = tree.tok.as_slice()[r];
+    let key = (r - base) as% u32;
+    let uses = &sg.cx.uses;
+    // the uses keyed at the Primary are by offset: a use of its head is a decl, local, or param
+    let (lo, hi) = uses.range(it, key);
+    if lo < hi && uses.off.as_slice()[lo] == t.start.as_slice()[a as usize] { return; }
+    let s = nm.tok_str.as_slice()[a as usize];
+    if s == NONE || !ds.is_prim.as_slice()[s as usize] || uses.unresolved(it, key) { return; }
+    let name = nm.tab.text(s as usize);
+    g.too_wide(d, lx, set, t, a, a, name, named_bits(name));
+}
+
+// Fn type r written where signatures have features (decl fd around it): E0703 of each of its
+// params and its return against its own features. A fn type that lowers to the error type is
+// not checked.
+fn fn_type(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, r: usize, fd: u32) {
+    let ty = lower_again(g, sg, ds, nm, set, t, cut, tree, it, r, false, fd);
+    if ty as usize >= sg.cx.tab.len() || sg.cx.tab.tag_of(ty) != types.TK_FN { return; }
+    let np = sg.cx.tab.a_of(ty) as usize;
+    let mut parts = vec.Vec::<u32>.new();
+    parts.extend_from_slice(&sg.cx.tab.x(ty)[0..np + 3]);
+    let feats = ((parts.as_slice()[np + 1] as u64) << 32) | (parts.as_slice()[np + 2] as u64);
+    // the written params, then the return when one is written
+    let ks = tree.kids.row(r);
+    let mut j: usize = 0;
+    for q in 0..ks.len() {
+        let c = base + ks[q] as usize;
+        if tree.kind.as_slice()[c] != K_TYPE || j > np { continue; }
+        let (lo, hi) = node_toks(tree, c);
+        g.sig_type(d, sg, ds, nm, lx, set, t, parts.as_slice()[j], feats, lo, hi);
+        j = j + 1;
+    }
+}
+
+// Closure r in a body with features (of fn fd, which the closure has): E0703 of each written
+// param type and of its written return type.
+fn closure(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, r: usize, fd: u32) {
+    let feats = sg.feats.as_slice()[fd as usize];
+    let pn = consteval.child(tree, base, r, K_PARAMS);
+    if pn != NONE {
+        let ks = tree.kids.row(pn as usize);
+        for q in 0..ks.len() {
+            let p = base + ks[q] as usize;
+            if tree.kind.as_slice()[p] != K_PARAM { continue; }
+            let tn = consteval.child(tree, base, p, K_TYPE);
+            if tn == NONE { continue; }
+            let ty = lower_again(g, sg, ds, nm, set, t, cut, tree, it, tn as usize, false, fd);
+            let (lo, hi) = node_toks(tree, tn as usize);
+            g.sig_type(d, sg, ds, nm, lx, set, t, ty, feats, lo, hi);
+        }
+    }
+    let rn = consteval.child(tree, base, r, K_TYPE);
+    if rn == NONE { return; }
+    let ty = lower_again(g, sg, ds, nm, set, t, cut, tree, it, rn as usize, true, fd);
+    let (lo, hi) = node_toks(tree, rn as usize);
+    g.sig_type(d, sg, ds, nm, lx, set, t, ty, feats, lo, hi);
+}

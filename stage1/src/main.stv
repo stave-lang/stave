@@ -43,6 +43,7 @@ import dup_cmd;
 import effects_ir;
 import files;
 import fmt_cmd;
+import gates;
 import holds;
 import intern;
 import ir_cmd;
@@ -298,6 +299,7 @@ fn main() -> i32 {
     if !over {
         holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree, typing.as_slice());
         diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, &set, &toks, &cut);
+        gates.check(&mut d, &mut sg, &tc, &ds, &nm, &lx, &set, &toks, &cut, &tree, target.alias.as_bytes()[0] == 120, sigs.baseline(target.name.as_bytes()));
     }
     let ft = diag_out.file_table(&fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
     if cli.dump_dir.len() > 0 {
