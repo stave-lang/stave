@@ -86,7 +86,7 @@ impl mb.Builder {
         let top = m.bodies() - 1;
         let (lo, hi) = x.cp.bodies(self.d);
         self.cl.begin_fn(lo as% u32, hi as% u32);
-        self.begin_body(x, m, NONE, 0, 0);
+        self.begin_body(x, m, NONE, 0, 0, g);
         self.frame(mb.F_BODY, g);
         self.run(x, m);
         if self.state != mir.S_OK {
@@ -94,6 +94,7 @@ impl mb.Builder {
             // change what it says of the fn
             if self.state == mir.S_UNSUPPORTED && self.cl.next_reached() != NONE { self.unknown(mir.Q_CLOSURE); }
             m.refuse(self.state, self.why);
+            self.diag.refuse();
             return;
         }
         let mut ok = self.finish_body(x, m);
@@ -104,6 +105,7 @@ impl mb.Builder {
             } else if self.state == mir.S_UNSUPPORTED {
                 self.cl.unsupported = true;
                 m.refuse(self.state, self.why);
+                self.diag.refuse();
             } else {
                 break;
             }
@@ -114,7 +116,9 @@ impl mb.Builder {
             self.why = mir.U_NESTED;
         }
         m.keep(top + 1);
+        self.diag.keep(top + 1);
         m.refuse(self.state, self.why);
+        self.diag.refuse();
     }
 
     // Lays the built body out and takes the init dataflow's answers for its drops and moved
@@ -124,11 +128,13 @@ impl mb.Builder {
         let b = m.bodies() - 1;
         let mut okey = vec.Vec::<u32>.new();
         for o in m.lo(b, mir.P_OPND)..m.hi(b, mir.P_OPND) {
-            okey.push(span_key(x, m.o_node.as_slice()[o], m.o_sa.as_slice()[o]));
+            let off = m.o_off.as_slice()[o];
+            okey.push(if off != NONE then off else span_key(x, m.o_node.as_slice()[o], m.o_sa.as_slice()[o]));
         }
         let mut skey = vec.Vec::<u32>.new();
         for s in m.lo(b, mir.P_STMT)..m.hi(b, mir.P_STMT) {
-            skey.push(span_key(x, m.stm.node.as_slice()[s], m.stm.sa.as_slice()[s]));
+            let off = m.stm.off.as_slice()[s];
+            skey.push(if off != NONE then off else span_key(x, m.stm.node.as_slice()[s], m.stm.sa.as_slice()[s]));
         }
         if mir_init.decide(m, b, okey.as_slice(), skey.as_slice()) { return true; }
         self.unknown(mir.Q_INIT);
@@ -145,12 +151,18 @@ impl mb.Builder {
         let node = x.cp.node.as_slice()[row] as usize;
         let depth = self.cl.depth.as_slice()[k as usize];
         let around = self.cl.around.as_slice()[k as usize];
+        let in_g = self.cl.in_guard.as_slice()[k as usize];
+        let gblo = self.cl.gb_lo.as_slice()[k as usize] as usize;
+        let gbhi = self.cl.gb_hi.as_slice()[k as usize] as usize;
         let self_row = self.self_row;
         let _ = m.begin(self.d, k, around, node as% u32);
+        self.diag.begin(self.d, k);
         self.reset(x, m, self.d, self.it, self.base, self.g);
         self.depth = depth;
         self.self_row = self_row;
-        self.begin_body(x, m, row as% u32, (node - x.tree.size.as_slice()[node] as usize) as% u32, node as% u32);
+        self.diag.in_guard = in_g;
+        self.diag.guard_binds.extend_from_slice(&self.cl.gb_data.as_slice()[gblo..gbhi]);
+        self.begin_body(x, m, row as% u32, (node - x.tree.size.as_slice()[node] as usize) as% u32, node as% u32, node);
         self.frame(F_NESTED, node);
         return true;
     }
@@ -158,9 +170,10 @@ impl mb.Builder {
     // The closure scratch of the body begun (capture row `row`, NONE: the fn's own; a closure
     // body's rows first..=last), and the environments of the closure literals it evaluates:
     // those with captures whose smallest body around is this one, each with its two loans.
-    fn begin_body(&mut self, x: &mb.In, m: &mut mir.Mir, row: u32, first: u32, last: u32) {
+    fn begin_body(&mut self, x: &mb.In, m: &mut mir.Mir, row: u32, first: u32, last: u32, body_node: usize) {
         self.cl.begin_body(row, first, last);
         let mut unit = NONE;
+        let end = self.body_end_tok(x, body_node);
         for c in self.cl.lo as usize..self.cl.hi as usize {
             if x.cp.kind.as_slice()[c] != captures.CK_LITERAL || x.cp.parent.as_slice()[c] != row || x.cp.caps.row_len(c) == 0 { continue; }
             if unit == NONE {
@@ -173,12 +186,16 @@ impl mb.Builder {
             }
             let node = x.cp.node.as_slice()[c];
             let local = self.named_local(m, unit, mir.R_ENV, node, 0);
+            let ntok = x.tree.tok.as_slice()[node as usize];
+            self.diag.set_local_span(self.body, local, ntok, ntok);
             let loan = self.new_loan(m, local, 0, 0, unit, node, 0);
+            self.diag.set_loan_span(self.body, loan, end, end);
             self.value(mb.V_PLACE, local, 0, 0, unit);
             self.project(m, mir.PJ_DEREF, 0, unit);
             let plo = self.v_plo.as_slice()[self.v_tag.len() - 1];
             self.pop_value();
             let passive = self.new_loan(m, local, plo, 1, unit, node, 0);
+            self.diag.set_loan_span(self.body, passive, end, end);
             self.cl.envs.push(node);
             self.cl.envs.push(local);
             self.cl.envs.push(loan);
@@ -192,6 +209,7 @@ impl mb.Builder {
         let n = self.f_n.as_slice()[top] as usize;
         if self.f_ph.as_slice()[top] == 0 {
             self.f_ph.as_mut_slice()[top] = 1;
+            self.init_body_diag(x, n, true, x.cp.kind.as_slice()[self.cl.row as usize] == captures.CK_LITERAL);
             self.push_scope();
             let mut blk = NONE;
             if x.cp.kind.as_slice()[self.cl.row as usize] == captures.CK_LITERAL {
@@ -211,6 +229,8 @@ impl mb.Builder {
                             return;
                         }
                         let l = self.named_local(m, ty, mir.R_PARAM, p as% u32, 0);
+                        let ptok = x.tree.tok.as_slice()[p];
+                        self.diag.set_local_span(self.body, l, ptok, ptok);
                         let lr = m.lo(self.body, mir.P_LOCAL) + l as usize;
                         m.l_param.as_mut_slice()[lr] = i as% u32;
                         self.by_node.as_mut_slice()[p - self.lo] = l;
@@ -226,12 +246,15 @@ impl mb.Builder {
                 self.unknown(mir.Q_CLOSURE);
                 return;
             }
+            self.f_a.as_mut_slice()[top] = blk;
             self.frame(mb.F_BLOCK, blk as usize);
             return;
         }
+        let blk = self.f_a.as_slice()[top] as usize;
         self.pop_frame();
         if self.open() {
-            self.exit_path(x, m, 0, 0, 0, 0, true, mir.DP_END, NONE);
+            let end = self.last_tok(x, blk);
+            self.exit_path_span(x, m, 0, 0, 0, 0, true, mir.DP_END, NONE, end, end);
             self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
             self.use_stmt(m, mir.K_RETURN, n as% u32);
             self.terminate(mir.T_RETURN, NONE, NONE);
@@ -298,8 +321,25 @@ impl mb.Builder {
             return NONE;
         }
         let mutable = consteval.kind(x.tree, bg) == K_PATTERN && consteval.tk(x.t, x.tree.tok.as_slice()[bg]) == terminals.T_KW_MUT;
-        let fl = (if mutable then mir.LF_MUT else 0u16) | (if mode == captures.M_MUT then mir.LF_CAPTURE_MUT else 0u16);
+        let mut is_guard = false;
+        for gbi in 0..self.diag.guard_binds.len() {
+            if self.diag.guard_binds.as_slice()[gbi] == bg as% u32 { is_guard = true; }
+        }
+        let fl = (if mutable then mir.LF_MUT else 0u16) | (if mode == captures.M_MUT then mir.LF_CAPTURE_MUT else 0u16) | (if is_guard then mir.LF_GUARD else 0u16);
+        let l0 = m.lo(self.body, mir.P_LOCAL);
+        let mut np: u32 = 0;
+        for k in l0..m.hi(self.body, mir.P_LOCAL) {
+            if m.l_param.as_slice()[k] != NONE { np = np + 1; }
+        }
         let l = self.named_local(m, ty, mir.R_CAPTURE, bg as% u32, fl);
+        if consteval.kind(x.tree, bg) == node_kinds.KIND_SELF_PARAM {
+            let tk = x.tree.tok.as_slice()[bg];
+            self.diag.set_local_span(self.body, l, tk, tk);
+        } else {
+            let (csa, csb) = self.bind_tok(x, bg);
+            self.diag.set_local_span(self.body, l, csa, csb);
+        }
+        m.l_param.as_mut_slice()[l0 + l as usize] = np;
         self.by_node.as_mut_slice()[bg - self.lo] = l;
         if mode == captures.M_REF { self.cl.shared.push(l); }
         return l;
@@ -315,6 +355,10 @@ impl mb.Builder {
         self.cl.reached.as_mut_slice()[k] = true;
         self.cl.depth.as_mut_slice()[k] = self.depth;
         self.cl.around.as_mut_slice()[k] = self.body as% u32;
+        self.cl.in_guard.as_mut_slice()[k] = self.diag.in_guard;
+        self.cl.gb_lo.as_mut_slice()[k] = self.cl.gb_data.len() as% u32;
+        self.cl.gb_data.extend_from_slice(self.diag.guard_binds.as_slice());
+        self.cl.gb_hi.as_mut_slice()[k] = self.cl.gb_data.len() as% u32;
     }
 
     // One capture loan per captured local of the closure body of row `row`, made at row n, in
@@ -331,6 +375,7 @@ impl mb.Builder {
                 return k;
             }
             self.value(mb.V_PLACE, l, 0, 0, self.local_ty(m, l));
+            let ge0 = self.diag.ge_sa.len();
             let before = m.n_local.len();
             let _ = self.borrow(x, m, n, cap.mode == captures.M_MUT, false);
             if m.n_local.len() > before {
@@ -339,6 +384,7 @@ impl mb.Builder {
             }
             if self.state == mir.S_UNKNOWN { return k; }
             if self.operand(x, m, n, true) { k = k + 1; }
+            self.diag.ge_truncate(ge0);
         }
         return k;
     }
@@ -350,13 +396,6 @@ impl mb.Builder {
         if row == NONE || !x.cp.known.as_slice()[row as usize] || consteval.child(x.tree, self.base, n, K_BLOCK) == NONE {
             self.unknown(mir.Q_CLOSURE);
             return;
-        }
-        // a closure written in a guard is held to what a guard may do: its body is not built
-        for i in 0..self.os_node.len() {
-            if x.st.bound.as_slice()[self.os_node.as_slice()[i] as usize] == stmts.B_GUARD {
-                self.unknown(mir.Q_CLOSURE);
-                return;
-            }
         }
         self.reach(row);
         let mut k = self.capture_ops(x, m, row, n);
@@ -388,12 +427,13 @@ impl mb.Builder {
 
     // Local l holds a value of type ty: when the type carries origins and can reach no fn value,
     // each environment loan in them is swapped for that environment's loan of `*env`.
-    fn env_swap(&mut self, x: &mb.In, l: u32, ty: u32) {
+    fn env_swap(&mut self, x: &mb.In, l: u32, ty: u32, sa: u32, sb: u32) {
         let b = self.bits(x, ty);
         if b & bkinds.B_REF == 0 || b & bkinds.B_FN != 0 || self.cur == NONE { return; }
         let mut e: usize = 0;
         while e < self.cl.envs.len() {
             let s = self.stm.add(mir.K_ACTIVATE, NONE, self.cur);
+            if sa != NONE { self.stmt_span(s as% u32, sa, sb); }
             self.stm.local.as_mut_slice()[s] = l;
             self.stm.loan.as_mut_slice()[s] = self.cl.envs.as_slice()[e + mb_closure_st.E_LOAN];
             self.stm.x.as_mut_slice()[s] = self.cl.envs.as_slice()[e + mb_closure_st.E_PASSIVE];
@@ -407,7 +447,7 @@ impl mb.Builder {
         if self.cl.envs.len() == 0 || self.state == mir.S_UNKNOWN { return; }
         let i = self.v_tag.len() - 1;
         if self.v_tag.as_slice()[i] != mb.V_PLACE { return; }
-        self.env_swap(x, self.v_local.as_slice()[i], ty);
+        self.env_swap(x, self.v_local.as_slice()[i], ty, NONE, NONE);
     }
 
     // The last waiting operand is returned: without environment loans where its type cannot
@@ -419,15 +459,27 @@ impl mb.Builder {
         let ty = self.p_ty.as_slice()[i];
         let b = self.bits(x, ty);
         if b & bkinds.B_REF == 0 || b & bkinds.B_FN != 0 { return; }
+        let mut psa = self.p_sa.as_slice()[i];
+        let mut psb = self.p_sb.as_slice()[i];
+        if psa == NONE {
+            let nd = self.p_node.as_slice()[i];
+            if nd != NONE {
+                psa = x.tree.tok.as_slice()[nd as usize];
+                psb = self.last_tok(x, nd as usize);
+            }
+        }
         let local = self.p_local.as_slice()[i];
         if self.p_pn.as_slice()[i] == 0 {
-            self.env_swap(x, local, ty);
+            self.env_swap(x, local, ty, psa, psb);
             return;
         }
         let l = self.named_local(m, ty, mir.R_ANON, NONE, 0);
-        let _ = self.assign(m, NONE, l, 0, 0, ty, true, mir.RV_USE, 1);
-        self.env_swap(x, l, ty);
+        if psa != NONE { self.diag.set_local_span(self.body, l, psa, psb); }
+        let st = self.assign(m, NONE, l, 0, 0, ty, true, mir.RV_USE, 1);
+        if psa != NONE { self.stmt_span(st, psa, psb); }
+        self.env_swap(x, l, ty, psa, psb);
         self.pending(mir.O_COPY, l, 0, 0, ty, NONE);
+        if psa != NONE { self.pending_span(psa, psb); }
     }
 
     // ---------- `scope` and `spawn` ----------
@@ -467,7 +519,9 @@ impl mb.Builder {
             let j = self.temp(x, m, NONE, s as% u32, s as% u32);
             let jr = m.lo(self.body, mir.P_LOCAL) + j as usize;
             m.l_role.as_mut_slice()[jr] = mir.R_JOIN;
-            let _ = self.assign(m, NONE, j, 0, 0, NONE, true, mir.RV_AGG, 0);
+            self.diag.push_join(j, x.tree.tok.as_slice()[s], self.last_tok(x, s), s as% u32);
+            let st = self.assign(m, NONE, j, 0, 0, NONE, true, mir.RV_AGG, 0);
+            self.stmt_span(st, x.tree.tok.as_slice()[s], self.last_tok(x, s));
             self.cl.joins.push(self.sc_lo.len() as% u32);
             self.cl.joins.push(j);
             self.cl.joins.push((m.lp_head.len() - m.lo(self.body, mir.P_LOOP)) as% u32);
@@ -489,20 +543,27 @@ impl mb.Builder {
         let nj = self.cl.joins.len() - JW;
         let loops = self.cl.joins.as_slice()[nj + mb_closure_st.J_LOOPS] as usize;
         self.cl.joins.truncate(nj);
-        self.hold_spawns(m, j, entry, first, loops);
+        self.hold_spawns(x, m, j, entry, first, loops, s);
+        let close = self.last_tok(x, b);
         self.pending(mir.O_COPY, j, 0, 0, NONE, s as% u32);
+        self.pending_span(close, close);
         self.use_stmt(m, mir.K_READ, s as% u32);
-        self.pop_scope(x, m);
+        self.pop_scope_span(x, m, close, close);
     }
 
     // The joins of the `scope` statements whose scope is s, left by an exit: a read of each
     // join local, before the scope's locals are dropped.
     pub fn exit_joins(&mut self, m: &mut mir.Mir, s: usize) {
+        self.exit_joins_span(m, s, NONE, NONE);
+    }
+
+    pub fn exit_joins_span(&mut self, m: &mut mir.Mir, s: usize, sa: u32, sb: u32) {
         let mut i: usize = 0;
         while i < self.cl.joins.len() {
             if self.cl.joins.as_slice()[i + mb_closure_st.J_DEPTH] as usize == s + 1 {
                 let j = self.cl.joins.as_slice()[i + mb_closure_st.J_LOCAL];
                 self.pending(mir.O_COPY, j, 0, 0, NONE, NONE);
+                if sa != NONE { self.pending_span(sa, sb); }
                 self.use_stmt(m, mir.K_READ, NONE);
             }
             i = i + JW;
@@ -514,12 +575,14 @@ impl mb.Builder {
     // and those from `first` on, the open one apart) that stops, or that leads to the head of a
     // loop of the body (those from `loops` on) whose head does not reach its exit, uses the
     // join local j at its end: the local assigned to itself, which is no join.
-    fn hold_spawns(&mut self, m: &mut mir.Mir, j: u32, entry: u32, first: usize, loops: usize) {
+    fn hold_spawns(&mut self, x: &mb.In, m: &mut mir.Mir, j: u32, entry: u32, first: usize, loops: usize, s_node: usize) {
         self.tmp.clear();
         for r in m.lo(self.body, mir.P_LOOP) + loops..m.lp_head.len() {
             let head = m.lp_head.as_slice()[r];
             if !self.reaches(head, m.lp_exit.as_slice()[r]) { self.tmp.push(head); }
         }
+        let ssa = x.tree.tok.as_slice()[s_node];
+        let ssb = self.last_tok(x, s_node);
         let cur = self.cur;
         let nb = self.k_term.len();
         let mut b = entry as usize;
@@ -535,7 +598,9 @@ impl mb.Builder {
             if uses && b as% u32 != cur {
                 self.cur = b as% u32;
                 self.pending(mir.O_COPY, j, 0, 0, NONE, NONE);
-                let _ = self.assign(m, NONE, j, 0, 0, NONE, true, mir.RV_USE, 1);
+                self.pending_span(ssa, ssb);
+                let st = self.assign(m, NONE, j, 0, 0, NONE, true, mir.RV_USE, 1);
+                self.stmt_span(st, ssa, ssb);
             }
             b = if b < first then first else b + 1;
         }

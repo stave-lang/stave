@@ -1,0 +1,490 @@
+// Unit tests for `mir_check`, `dump_flow`, and `dump_borrow`: live-loan conflict
+// checks, two-phase `Activate` exclusion, `DeepDrop` overwrite ordering, `detached`
+// redefinition suppression, `returned` exit-drop conflict filtering, `stateless` dump mode,
+// E0510/E0512/E0513, `grown` closure propagation, and canonical `flow`/`borrow` formatting.
+import ast;
+import bkinds;
+import bkinds_ext;
+import captures;
+import decls;
+import dump;
+import dump_borrow;
+import dump_flow;
+import kinds;
+import mb;
+import mir;
+import mir_check;
+import mir_check_sub;
+import mir_ext;
+import mir_loans;
+import mir_set;
+import sigs;
+import stmts;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import text;
+import typeck;
+import prims.col;
+import prims.search;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = mir_check.NONE;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\n";
+const CORE_FMT: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub trait Display {\n    fn fmt(&self);\n}\nimpl Display for i32 {\n    fn fmt(&self) {}\n}\n";
+const STD_STRING: &str = "pub struct String {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\nimpl Drop for String {\n    fn drop(&mut self) {}\n}\n";
+
+struct Prog {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    bk: bkinds.BKinds,
+    ek: bkinds_ext.ExtKinds,
+    m: mir.Mir,
+    diag: mir_ext.MirDiag,
+}
+
+fn compile_tc_with(src: &str, core_src: &str, str_src: &str) -> (Prog, tc_rows.Typeck) {
+    let mut k = test_kit.kit();
+    let pm = k.package("main", false, true, false);
+    let ps = k.package("std", true, false, false);
+    k.dep(pm, "std", ps);
+    k.file(pm, "main", src);
+    k.file(ps, "core", core_src);
+    if str_src.len() > 0 { k.file(ps, "string", str_src); }
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let (m, diag) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
+    return (Prog.{ o: o, sg: sg, bk: bk, ek: ek, m: m, diag: diag }, tc);
+}
+
+fn compile(src: &str) -> Prog {
+    let (p, _) = compile_tc_with(src, CORE, "");
+    return p;
+}
+
+fn body_of(p: &Prog, name: &str) -> usize {
+    let d = p.o.item(p.o.module("main"), name);
+    debug.assert(d != NONE && (d as usize) < p.m.of_decl.len(), "missing decl");
+    let b = p.m.of_decl.as_slice()[d as usize];
+    debug.assert(b != NONE && p.m.state.as_slice()[b as usize] == mir.S_OK, "body not built");
+    return b as usize;
+}
+
+fn check_compiled(p: &Prog, b: usize, want_dump: bool, want_flow: bool) -> mir_check.CheckOut {
+    let mut fl = mir_loans.solve_body(&p.m, &p.diag, &p.ek, b, mir_loans.MAX_ROUNDS);
+    debug.assert(!fl.unsolved, "expected solved body");
+    return mir_check.check_body_at(&p.m, &p.diag, &p.ek, &mut fl, &p.o.toks, &p.o.tree, want_dump, want_flow);
+}
+
+fn count_kind(f: &mir_check_sub.Findings, k: u8) -> usize {
+    let mut c: usize = 0;
+    for i in 0..f.len() {
+        if f.kind.as_slice()[i] == k { c = c + 1; }
+    }
+    return c;
+}
+
+fn synth_ek() -> bkinds_ext.ExtKinds {
+    let mut key = vec.Vec::<u64>.new();
+    let mut bits = vec.Vec::<u16>.new();
+    let mut b_ext = vec.Vec::<u16>.new();
+    let kf = bkinds.B_KNOWN | bkinds.B_FREE;
+    let kr = kf | bkinds.B_REF;
+    let kc = kr | bkinds.B_COPY;
+    // type 0: u32, type 1: &u32, type 2: &mut u32, type 3: &mut &u32, type 4: DropWrap(&mut &u32)
+    key.push(search.pair(0, 0));
+    bits.push(kf | bkinds.B_COPY);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_FROZEN);
+    key.push(search.pair(0, 1));
+    bits.push(kc);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_REF_PARAM | bkinds_ext.BE_FROZEN);
+    key.push(search.pair(0, 2));
+    bits.push(kr);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_REF_PARAM | bkinds_ext.BE_FROZEN);
+    key.push(search.pair(0, 3));
+    bits.push(kr);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_REF_PARAM | bkinds_ext.BE_CLAUSE_PARAM | bkinds_ext.BE_HOLDS_MUT | bkinds_ext.BE_FROZEN);
+    key.push(search.pair(0, 4));
+    bits.push(kr | bkinds.B_DROP_IMPL);
+    b_ext.push(bkinds_ext.BE_KNOWN | bkinds_ext.BE_HOLDS_INNER_MUT);
+    return bkinds_ext.ExtKinds.{
+        bk: bkinds.BKinds.{ env: col.filled(1, 0u32), key: key, bits: bits },
+        b_ext: b_ext, wit_row: col.filled(5, NONE),
+        wit_why: vec.Vec::<u8>.new(), wit_part: vec.Vec::<u32>.new(),
+        wit_off: col.filled(1, 0u32), wit_bytes: vec.Vec::<u8>.new(),
+        lp_lo: col.filled(6, 0u32), lp_kind: vec.Vec::<u8>.new(), lp_data: vec.Vec::<u64>.new(), lp_ty: vec.Vec::<u32>.new(),
+    };
+}
+
+fn add_loan(m: &mut mir.Mir, loc: u32, plo: u32, pn: u32, ty: u32, node: u32, flags: u8) -> u32 {
+    let id = m.n_local.len() as% u32;
+    m.n_local.push(loc);
+    m.n_plo.push(plo);
+    m.n_pn.push(pn);
+    m.n_ty.push(ty);
+    m.n_node.push(node);
+    m.n_whole.push(NONE);
+    m.n_flags.push(flags);
+    return id;
+}
+
+fn run_synth(m: &mir.Mir, ek: &bkinds_ext.ExtKinds, want_dump: bool) -> mir_check.CheckOut {
+    let mut md = mir_ext.new();
+    md.begin(0, NONE);
+    let mut fl = mir_loans.solve_body(m, &md, ek, 0, mir_loans.MAX_ROUNDS);
+    return mir_check.check_body(m, &md, ek, &mut fl, want_dump, false);
+}
+
+fn add_deref_mut(m: &mut mir.Mir, ty: u32) -> u32 {
+    let id = m.j_kind.len() as% u32;
+    m.j_kind.push(mir.PJ_DEREF_MUT);
+    m.j_a.push(0);
+    m.j_b.push(0);
+    m.j_ty.push(ty);
+    return id;
+}
+
+fn add_op(m: &mut mir.Mir, mode: u8, loc: u32, plo: u32, pn: u32, ty: u32, node: u32) -> u32 {
+    let id = m.o_mode.len() as% u32;
+    m.o_mode.push(mode);
+    m.o_local.push(loc);
+    m.o_plo.push(plo);
+    m.o_pn.push(pn);
+    m.o_ty.push(ty);
+    m.o_node.push(node);
+    m.o_sa.push(NONE);
+    m.o_sb.push(NONE);
+    m.o_off.push(NONE);
+    m.o_len.push(0);
+    m.o_whole.push(NONE);
+    return id;
+}
+
+fn add_ref_stmt(m: &mut mir.Mir, node: u32, dst: u32, ty: u32, loan: u32, op: u32, mut_b: bool) {
+    let s = m.stm.add(mir.K_ASSIGN, node, 0);
+    m.stm.flags.as_mut_slice()[s] = mir.SF_INIT;
+    m.stm.local.as_mut_slice()[s] = dst;
+    m.stm.ty.as_mut_slice()[s] = ty;
+    m.stm.rv.as_mut_slice()[s] = if mut_b then mir.RV_REF_MUT else mir.RV_REF;
+    m.stm.loan.as_mut_slice()[s] = loan;
+    m.stm.opd_lo.as_mut_slice()[s] = op;
+    m.stm.opd_n.as_mut_slice()[s] = 1;
+}
+
+test fn mir_check_shared_and_mut_conflicts() {
+    let p = compile("fn main() {\n    let mut x: i32 = 1;\n    let r = &x;\n    let _a = *r;\n    x = 2;\n    let _b = *r;\n    let m = &mut x;\n    let _c = x;\n    *m = 3;\n}\n");
+    let b = body_of(&p, "main");
+    let out = check_compiled(&p, b, true, true);
+    debug.assert(count_kind(&out.findings, mir_check.FK_CONFLICT) == 2, "expected 2 E0501 conflicts");
+    let mut reads: usize = 0;
+    let mut writes: usize = 0;
+    for i in 0..out.findings.len() {
+        if out.findings.kind.as_slice()[i] == mir_check.FK_CONFLICT {
+            let acc = out.findings.aux.as_slice()[i] as% u8;
+            if acc == mir_check.ACC_WRITE { writes = writes + 1; }
+            if acc == mir_check.ACC_READ { reads = reads + 1; }
+        }
+    }
+    debug.assert(writes == 1 && reads == 1, "expected 1 write conflict and 1 read conflict");
+    debug.assert(out.accesses.node.len() > 0, "expected borrow dump lines");
+}
+
+test fn mir_check_activate_excludes_reserved_and_active() {
+    let ek = synth_ek();
+    let mut m = mir.new(1);
+    let _ = m.begin(0, NONE, NONE, 1);
+    let x = m.local(0, mir.R_BIND, 10, mir.LF_MUT);
+    let t = m.local(2, mir.R_TEMP, 11, 0);
+    let res = add_loan(&mut m, x, 0, 0, 0, 20, mir.NF_RESERVED);
+    let act = add_loan(&mut m, x, 0, 0, 0, 21, mir.NF_MUT);
+    m.block(mir.T_RETURN, &[0u32; 0], 3);
+    let op_r = add_op(&mut m, mir.O_COPY, x, 0, 0, 0, 20);
+    add_ref_stmt(&mut m, 20, t, 2, res, op_r, true);
+    let s_act = m.stm.add(mir.K_ACTIVATE, 21, 0);
+    m.stm.local.as_mut_slice()[s_act] = t;
+    m.stm.loan.as_mut_slice()[s_act] = res;
+    m.stm.x.as_mut_slice()[s_act] = act;
+    let op_use = add_op(&mut m, mir.O_COPY, t, 0, 0, 2, 22);
+    let s_use = m.stm.add(mir.K_READ, 22, 0);
+    m.stm.opd_lo.as_mut_slice()[s_use] = op_use;
+    m.stm.opd_n.as_mut_slice()[s_use] = 1;
+
+    let out = run_synth(&m, &ek, true);
+    debug.assert(out.findings.len() == 0, "Activate must exclude both reserved and active loans");
+    let mut act_ok = false;
+    for i in 0..out.accesses.node.len() {
+        if out.accesses.node.as_slice()[i] == 21 && out.accesses.verdict.as_slice()[i] == mir_check.VER_OK {
+            act_ok = true;
+        }
+    }
+    debug.assert(act_ok, "Activate dump verdict should be ok");
+}
+
+test fn mir_check_deref_overwrite_deep_drop_before_write() {
+    let ek = synth_ek();
+    let mut m = mir.new(1);
+    let _ = m.begin(0, NONE, NONE, 1);
+    let x = m.local(0, mir.R_BIND, 10, mir.LF_MUT);
+    let p = m.local(2, mir.R_BIND, 11, mir.LF_MUT);
+    let r = m.local(1, mir.R_BIND, 12, 0);
+    m.deep.push(4);
+    let j_deref = add_deref_mut(&mut m, 4);
+    let loan_x = add_loan(&mut m, x, 0, 0, 0, 20, mir.NF_MUT);
+    m.block(mir.T_RETURN, &[0u32; 0], 4);
+    let op_x = add_op(&mut m, mir.O_COPY, x, 0, 0, 0, 20);
+    add_ref_stmt(&mut m, 20, p, 2, loan_x, op_x, true);
+    let loan_dp = add_loan(&mut m, p, j_deref, 1, 4, 21, 0);
+    let op_dp = add_op(&mut m, mir.O_COPY, p, j_deref, 1, 4, 21);
+    add_ref_stmt(&mut m, 21, r, 1, loan_dp, op_dp, false);
+    let op_val = add_op(&mut m, mir.O_CONST, 0, 0, 0, 4, 22);
+    let s_wr = m.stm.add(mir.K_ASSIGN, 22, 0);
+    m.stm.flags.as_mut_slice()[s_wr] = 0;
+    m.stm.local.as_mut_slice()[s_wr] = p;
+    m.stm.plo.as_mut_slice()[s_wr] = j_deref;
+    m.stm.pn.as_mut_slice()[s_wr] = 1;
+    m.stm.ty.as_mut_slice()[s_wr] = 4;
+    m.stm.rv.as_mut_slice()[s_wr] = mir.RV_USE;
+    m.stm.opd_lo.as_mut_slice()[s_wr] = op_val;
+    m.stm.opd_n.as_mut_slice()[s_wr] = 1;
+    let op_use = add_op(&mut m, mir.O_COPY, r, 0, 0, 1, 23);
+    let s_use = m.stm.add(mir.K_READ, 23, 0);
+    m.stm.opd_lo.as_mut_slice()[s_use] = op_use;
+    m.stm.opd_n.as_mut_slice()[s_use] = 1;
+
+    let out = run_synth(&m, &ek, true);
+    debug.assert(out.findings.len() == 2, "deref overwrite must check both DeepDrop and Write");
+    debug.assert(out.findings.aux.as_slice()[0] as% u8 == mir_check.ACC_DEEP_DROP, "DeepDrop must come before Write");
+    debug.assert(out.findings.aux.as_slice()[1] as% u8 == mir_check.ACC_WRITE, "Write must follow DeepDrop");
+}
+
+test fn mir_check_detached_redefinition_suppression() {
+    let src = "fn main() {\n    let mut a: i32 = 1;\n    let mut b: i32 = 2;\n    let mut x: &mut i32 = &mut a;\n    let r: &i32 = &(*x);\n    x = &mut b;\n    *x = 10;\n    let _v = *r;\n}\n";
+    let p = compile(src);
+    let b = body_of(&p, "main");
+    let out = check_compiled(&p, b, true, false);
+    debug.assert(count_kind(&out.findings, mir_check.FK_CONFLICT) == 0, "redefining x before *x = 10 must detach old loan");
+}
+
+test fn mir_check_returned_exit_drop_filter() {
+    let ek = synth_ek();
+    let mut m = mir.new(1);
+    let _ = m.begin(0, NONE, NONE, 1);
+    let p = m.local(3, mir.R_PARAM, 10, 0);
+    m.l_param.as_mut_slice()[0] = 0;
+    let x = m.local(4, mir.R_BIND, 11, 0);
+    let r = m.local(2, mir.R_TEMP, 12, 0);
+    let r2 = m.local(2, mir.R_TEMP, 13, 0);
+    m.deep.push(4);
+    let j_dm = add_deref_mut(&mut m, 2);
+    // `x` initialized from param; `r = &mut *x` (conflicts with DeepDrop & !Drop); `r2 = &mut x` (conflicts with Drop too)
+    m.block(mir.T_RETURN, &[0u32; 0], 4);
+    let op_p = add_op(&mut m, mir.O_MOVE, p, 0, 0, 4, 20);
+    let s_init = m.stm.add(mir.K_ASSIGN, 20, 0);
+    m.stm.flags.as_mut_slice()[s_init] = mir.SF_INIT;
+    m.stm.local.as_mut_slice()[s_init] = x;
+    m.stm.ty.as_mut_slice()[s_init] = 4;
+    m.stm.rv.as_mut_slice()[s_init] = mir.RV_USE;
+    m.stm.opd_lo.as_mut_slice()[s_init] = op_p;
+    m.stm.opd_n.as_mut_slice()[s_init] = 1;
+
+    let loan_deep = add_loan(&mut m, x, j_dm, 1, 2, 21, mir.NF_MUT);
+    let op_ld = add_op(&mut m, mir.O_COPY, x, j_dm, 1, 2, 21);
+    add_ref_stmt(&mut m, 21, r, 2, loan_deep, op_ld, true);
+    let op_ret = add_op(&mut m, mir.O_MOVE, r, 0, 0, 2, 22);
+    let s_ret = m.stm.add(mir.K_RETURN, 22, 0);
+    m.stm.opd_lo.as_mut_slice()[s_ret] = op_ret;
+    m.stm.opd_n.as_mut_slice()[s_ret] = 1;
+    let s_drop = m.stm.add(mir.K_DROP, 23, 0);
+    m.stm.local.as_mut_slice()[s_drop] = x;
+    m.stm.ty.as_mut_slice()[s_drop] = 4;
+    let _ = r2;
+
+    let out = run_synth(&m, &ek, false);
+    debug.assert(count_kind(&out.findings, mir_check.FK_CONFLICT) == 1, "returned behind &mut conflicts with DeepDrop on exit");
+
+    // Now test direct loan (without deref): conflicts with Drop AND DeepDrop -> must be filtered out of `returned`
+    let mut m2 = mir.new(1);
+    let _ = m2.begin(0, NONE, NONE, 1);
+    let x2 = m2.local(4, mir.R_BIND, 11, 0);
+    let r3 = m2.local(2, mir.R_TEMP, 12, 0);
+    m2.deep.push(4);
+    m2.block(mir.T_RETURN, &[0u32; 0], 3);
+    let loan_direct = add_loan(&mut m2, x2, 0, 0, 4, 21, mir.NF_MUT);
+    let op_ld2 = add_op(&mut m2, mir.O_COPY, x2, 0, 0, 4, 21);
+    add_ref_stmt(&mut m2, 21, r3, 2, loan_direct, op_ld2, true);
+    let op_ret2 = add_op(&mut m2, mir.O_MOVE, r3, 0, 0, 2, 22);
+    let s_ret2 = m2.stm.add(mir.K_RETURN, 22, 0);
+    m2.stm.opd_lo.as_mut_slice()[s_ret2] = op_ret2;
+    m2.stm.opd_n.as_mut_slice()[s_ret2] = 1;
+    let s_drop2 = m2.stm.add(mir.K_DROP, 23, 0);
+    m2.stm.local.as_mut_slice()[s_drop2] = x2;
+    m2.stm.ty.as_mut_slice()[s_drop2] = 4;
+    let out2 = run_synth(&m2, &ek, false);
+    debug.assert(count_kind(&out2.findings, mir_check.FK_CONFLICT) == 0, "direct local return loan must be filtered out by !places_conflict(Drop)");
+}
+
+test fn mir_check_stateless_want_dump() {
+    let p = compile("fn main() -> i32 {\n    let a: i32 = 1;\n    let b: i32 = a + 2;\n    return b;\n}\n");
+    let b = body_of(&p, "main");
+    let out0 = check_compiled(&p, b, false, true);
+    debug.assert(out0.accesses.node.len() == 0, "want_dump=false skips accesses");
+    let out1 = check_compiled(&p, b, true, true);
+    debug.assert(out1.accesses.node.len() > 0, "want_dump=true on stateless body must still dump accesses");
+}
+
+test fn mir_check_e0510_e0512_e0513_and_grown() {
+    let p = compile("fn esc() -> &i32 {\n    let x: i32 = 1;\n    return &x;\n}\nfn uncov(a: &i32, b: &i32) -> &i32 from a {\n    return b;\n}\nfn cap_esc() {\n    let x: i32 = 1;\n    let mut y: i32 = 2;\n    let f = fn() -> &i32 { return &x; };\n    let g = fn() -> &i32 { y = y + 1; return &y; };\n    let _f = f;\n    let _g = g;\n}\nfn store_bad(a: &mut &i32, b: &i32) {\n    *a = b;\n}\nfn grown_clo() {\n    let mut a: i32 = 1;\n    let mut b: i32 = 2;\n    let mut v: &i32 = &a;\n    let q = &mut v;\n    *q = &b;\n    b = 3;\n    let _x = **q;\n}\n");
+    let c_esc = check_compiled(&p, body_of(&p, "esc"), false, false);
+    debug.assert(count_kind(&c_esc.findings, mir_check.FK_ESCAPE) == 1, "expected E0512 local escape");
+    let c_unc = check_compiled(&p, body_of(&p, "uncov"), false, false);
+    debug.assert(count_kind(&c_unc.findings, mir_check.FK_UNCOVERED) == 1, "expected E0510 uncovered");
+    let c_cap = check_compiled(&p, body_of(&p, "cap_esc"), false, false);
+    debug.assert(count_kind(&c_cap.findings, mir_check.FK_ESCAPE) == 0, "top body should not report nested E0512");
+    // Closure 0 (shared capture `&x` returned from closure without `from`!) vs closure 1 (`&mut` capture `&y` returned -> E0512!)
+    let mut cap_esc_b: usize = 0;
+    let d_cap = p.o.item(p.o.module("main"), "cap_esc");
+    let mut nested_escs: usize = 0;
+    for b in 0..p.m.bodies() {
+        if p.m.decl.as_slice()[b] == d_cap && p.m.k.as_slice()[b] != NONE {
+            let co = check_compiled(&p, b, false, false);
+            nested_escs = nested_escs + count_kind(&co.findings, mir_check.FK_ESCAPE);
+        }
+        cap_esc_b = cap_esc_b + 1;
+    }
+    let _ = cap_esc_b;
+    debug.assert(nested_escs == 1, "expected 1 E0512 from mut-capture closure and 0 from shared-capture closure");
+    let c_str = check_compiled(&p, body_of(&p, "store_bad"), false, false);
+    debug.assert(count_kind(&c_str.findings, mir_check.FK_VIEW_WRITE) == 1, "expected E0513 view write");
+    let b_gr = body_of(&p, "grown_clo");
+    let mut fl_gr = mir_loans.solve_body(&p.m, &p.diag, &p.ek, b_gr, mir_loans.MAX_ROUNDS);
+    let c_gr = mir_check.check_body_at(&p.m, &p.diag, &p.ek, &mut fl_gr, &p.o.toks, &p.o.tree, true, true);
+    debug.assert(fl_gr.grown && c_gr.trace.grown, "expected deref store to set grown");
+    debug.assert(count_kind(&c_gr.findings, mir_check.FK_CONFLICT) == 1, "grown BFS propagates stored loan into live sets for E0501");
+}
+
+test fn mir_check_flow_and_borrow_formatting() {
+    let p = compile("fn main() {\n    let mut x: i32 = 1;\n    let r = &x;\n    x = 2;\n    let _a = *r;\n}\n");
+    let nb = p.m.bodies();
+    let mut ck = vec.Vec::<mir_check.CheckOut>.new();
+    for b in 0..nb {
+        if p.m.state.as_slice()[b] == mir.S_OK {
+            let mut fl = mir_loans.solve_body(&p.m, &p.diag, &p.ek, b, mir_loans.MAX_ROUNDS);
+            ck.push(mir_check.check_body_at(&p.m, &p.diag, &p.ek, &mut fl, &p.o.toks, &p.o.tree, true, true));
+        } else {
+            ck.push(mir_check.empty_check(false, false));
+        }
+    }
+    let fl_bytes = dump_flow.flow_txt_diag(&p.m, &p.diag, ck.as_slice(), &p.o.ds, &p.o.toks);
+    let br_bytes = dump_borrow.borrow_txt_diag(&p.m, &p.diag, ck.as_slice(), &p.o.ds, &p.o.tree, &p.o.toks);
+    debug.assert(test_kit.has(fl_bytes.as_slice(), "flow d"), "expected flow header");
+    debug.assert(test_kit.has(fl_bytes.as_slice(), " ok\n"), "expected ok state");
+    debug.assert(test_kit.has(br_bytes.as_slice(), " write E0501 L"), "expected E0501 line in borrow.txt");
+    debug.assert(test_kit.has(br_bytes.as_slice(), " ok -"), "expected ok - line in borrow.txt");
+}
+
+test fn mir_check_drop_pat_with_moved_sibling() {
+    let src = "import std.string;\nstruct DropPart { pub a: string.String, pub b: string.String }\nimpl Drop for DropPart {\n    fn drop(&mut self) {}\n}\nstruct Outer { pub s: DropPart, pub y: string.String, pub x: string.String }\nfn pat_drop_only(o: Outer) {\n    let Outer.{ s: DropPart.{ a, b: _ }, y: _, x } = o;\n}\n";
+    let (p, _) = compile_tc_with(src, CORE, STD_STRING);
+    let b = body_of(&p, "pat_drop_only");
+    let bm_lo = p.diag.lo(b, mir_ext.DP_BAD_MOVE);
+    let bm_hi = p.diag.hi(b, mir_ext.DP_BAD_MOVE);
+    debug.assert(bm_hi == bm_lo + 1 && p.diag.bm_why.as_slice()[bm_lo] == mir_ext.BM_DROP, "expected BM_DROP finding on partial move out of Drop struct");
+    let mut part_drops: usize = 0;
+    let s0 = p.m.lo(b, mir.P_STMT);
+    let s1 = p.m.hi(b, mir.P_STMT);
+    let j0 = p.m.lo(b, mir.P_PROJ);
+    for s in s0..s1 {
+        if p.m.stm.kind.as_slice()[s] == mir.K_DROP && p.m.stm.drow.as_slice()[s] != NONE {
+            let dr = p.m.lo(b, mir.P_DROP) + p.m.stm.drow.as_slice()[s] as usize;
+            if p.m.d_point.as_slice()[dr] == mir.DP_BIND && p.m.d_owner.as_slice()[dr] == mir.DO_PART {
+                debug.assert(p.m.d_oa.as_slice()[dr] == 0, "sibling ignored field is part 0");
+                debug.assert(p.m.stm.pn.as_slice()[s] == 1 && p.m.j_a.as_slice()[j0 + p.m.stm.plo.as_slice()[s] as usize] == 1, "sibling ignored drop targets Outer field 1 (`y`)");
+                part_drops = part_drops + 1;
+            }
+        }
+    }
+    debug.assert(part_drops == 1, "expected sibling ignored field drop to be emitted");
+    let out = check_compiled(&p, b, true, true);
+    debug.assert(out.accesses.node.len() > 0, "expected borrow accesses on destructuring body");
+}
+
+test fn mir_check_coerced_multi_arm_fn_values() {
+    let src = "fn top_if(c: bool) -> fn() -> u64 {\n    let x: u64 = 1;\n    let y: u64 = 2;\n    return if c then fn() -> u64 { return x; } else fn() -> u64 { return y; };\n}\nfn top_match(c: bool) -> fn() -> u64 {\n    let x: u64 = 1;\n    let y: u64 = 2;\n    return match c { true => fn() -> u64 { return x; }, false => (fn() -> u64 { return y; }) };\n}\nfn top_eff(c: bool) -> (fn() -> u64 without(alloc)) {\n    let x: u64 = 1;\n    let y: u64 = 2;\n    return if c then fn() -> u64 { return x; } else fn() -> u64 { return y; };\n}\n";
+    let (p, tc) = compile_tc_with(src, CORE, "");
+    for i in 0..tc.fx.co.len() {
+        debug.assert((tc.fx.co.as_slice()[i] & tc_facts.C_KIND) != tc_facts.C_UNK, "multi-arm fn coercions must never stamp C_UNK");
+    }
+    let names = ["top_if", "top_match", "top_eff"];
+    for ni in 0..names.len() {
+        let d = p.o.item(p.o.module("main"), names[ni]);
+        let mut built_for_d: usize = 0;
+        for b in 0..p.m.bodies() {
+            if p.m.decl.as_slice()[b] == d {
+                debug.assert(p.m.state.as_slice()[b] == mir.S_OK, "expected body and nested closures to build S_OK");
+                built_for_d = built_for_d + 1;
+            }
+        }
+        debug.assert(built_for_d == 3, "expected outer body plus 2 closure bodies");
+    }
+    let c_if = check_compiled(&p, body_of(&p, "top_if"), false, false);
+    debug.assert(count_kind(&c_if.findings, mir_check.FK_ESCAPE) >= 1, "expected E0512 closure env escape finding from coerced `if`");
+    let c_ma = check_compiled(&p, body_of(&p, "top_match"), false, false);
+    debug.assert(count_kind(&c_ma.findings, mir_check.FK_ESCAPE) >= 1, "expected E0512 closure env escape finding from coerced `match`");
+    let c_ef = check_compiled(&p, body_of(&p, "top_eff"), false, false);
+    debug.assert(count_kind(&c_ef.findings, mir_check.FK_ESCAPE) >= 1, "expected E0512 closure env escape finding from effect-coerced `if`");
+}
+
+test fn mir_check_fstring_hole_byte_spans() {
+    let src = "import std.string;\nstruct Boxed { pub v: i32 }\nfn hole_conflict() -> string.String {\n    let mut first: i32 = 1;\n    let mut second = Boxed.{ v: 2 };\n    let m1 = &mut first;\n    let m2 = &mut second.v;\n    let s = f\"{first} {second.v}\";\n    *m1 = 3;\n    *m2 = 4;\n    return s;\n}\nfn hole_moved(alpha: string.String, beta: string.String) -> string.String {\n    let _a = alpha;\n    let _b = beta;\n    return f\"{alpha} {beta}\";\n}\n";
+    let (p, _) = compile_tc_with(src, CORE_FMT, STD_STRING);
+    let b_cf = body_of(&p, "hole_conflict");
+    let out_cf = check_compiled(&p, b_cf, false, false);
+    debug.assert(count_kind(&out_cf.findings, mir_check.FK_CONFLICT) == 2, "expected 2 E0501 conflicts on f-string holes");
+    let f_off = p.o.at(0, "first}", 0);
+    let s_off = p.o.at(0, "second.v}", 0);
+    let mut saw_first = false;
+    let mut saw_second = false;
+    for i in 0..out_cf.findings.len() {
+        if out_cf.findings.kind.as_slice()[i] != mir_check.FK_CONFLICT { continue; }
+        let off = out_cf.findings.off.as_slice()[i];
+        let len = out_cf.findings.len.as_slice()[i];
+        if off == f_off && len == 5 { saw_first = true; }
+        if off == s_off && len == 6 { saw_second = true; }
+    }
+    debug.assert(saw_first && saw_second, "expected individual hole byte offsets and head lengths on FK_CONFLICT findings");
+
+    let b_mv = body_of(&p, "hole_moved");
+    let a_off = p.o.at(0, "alpha}", 0);
+    let b_off = p.o.at(0, "beta}", 0);
+    let out_mv = check_compiled(&p, b_mv, false, false);
+    debug.assert(count_kind(&out_mv.findings, mir_check.FK_MOVED) == 2, "expected 2 FK_MOVED findings on moved f-string holes");
+    let mut saw_alpha = false;
+    let mut saw_beta = false;
+    for i in 0..out_mv.findings.len() {
+        if out_mv.findings.kind.as_slice()[i] != mir_check.FK_MOVED { continue; }
+        let off = out_mv.findings.off.as_slice()[i];
+        let len = out_mv.findings.len.as_slice()[i];
+        if off == a_off && len == 5 { saw_alpha = true; }
+        if off == b_off && len == 4 { saw_beta = true; }
+    }
+    debug.assert(saw_alpha && saw_beta, "expected individual hole byte offsets and head lengths on FK_MOVED findings");
+
+    let offs = mir_check_sub.op_offsets(&p.m, b_mv, p.o.toks.start.as_slice(), p.o.tree.tok.as_slice(), true);
+    let mut found_a = false;
+    let mut found_b = false;
+    for i in 0..offs.len() {
+        if offs.as_slice()[i] == a_off { found_a = true; }
+        if offs.as_slice()[i] == b_off { found_b = true; }
+    }
+    debug.assert(found_a && found_b && a_off != b_off, "op_offsets must distinguish multiple holes inside one f-string token");
+}

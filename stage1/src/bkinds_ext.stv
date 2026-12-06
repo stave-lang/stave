@@ -1,0 +1,588 @@
+// Extended borrow-checker type queries built over `bkinds.BKinds`: deep mutability
+// reachability (`holds_mut`, `holds_inner_mut`), reference/clause param classification,
+// coinductive `Frozen` truth with `FlatWitness` paths, and `MutexGuard`/view-param lock parts.
+// All rows align 1-to-1 with `bk.key` (`search.pair(env, T)`), with environment-independent rows
+// inheriting `(0, T)` when `B_FREE` is set.
+import bkinds;
+import decls;
+import intern;
+import layout;
+import sigs;
+import tc_traits;
+import traits;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+import text;
+
+pub const NONE: u32 = idx.NONE;
+
+pub const BE_HOLDS_MUT: u16 = 1;
+pub const BE_HOLDS_INNER_MUT: u16 = 2;
+pub const BE_REF_PARAM: u16 = 4;
+pub const BE_CLAUSE_PARAM: u16 = 8;
+pub const BE_FROZEN: u16 = 16;
+pub const BE_KNOWN: u16 = 32;
+
+// Why a type fails `Frozen` (`FlatWitness.why`).
+pub const NF_NONE: u8 = 0;
+pub const NF_UNSAFE_CELL: u8 = 1;
+pub const NF_FN_VALUE: u8 = 2;
+pub const NF_PARAM: u8 = 3;
+pub const NF_UNKNOWN: u8 = 4;
+pub const NF_DEPTH: u8 = 5;
+
+// Lock-part entry kinds (`lp_kind`).
+pub const LP_GUARD_VAL: u8 = 0;
+pub const LP_GUARD_PARAM: u8 = 1;
+pub const LP_PARAM: u8 = 2;
+
+// Direct dereference kinds (`deref_info`, Reference and raw pointer only).
+pub const DK_NONE: u8 = 0;
+pub const DK_SHARED: u8 = 1;
+pub const DK_MUT: u8 = 2;
+pub const DK_RAW: u8 = 3;
+
+const FRZ_OK: u8 = 0;
+const FRZ_PARTS: u8 = 1;
+const FRZ_BAD: u8 = 2;
+
+// Structural segments pushed when walking a `Frozen` counterexample path.
+const SEG_DEREF: u8 = 0;
+const SEG_ELEM: u8 = 1;
+const SEG_START: u8 = 2;
+const SEG_INDEX: u8 = 3;
+const SEG_FIELD: u8 = 4;
+const SEG_VFIELD: u8 = 5;
+const SEG_ARG: u8 = 6;
+
+struct FParts {
+    ct: vec.Vec<u32>,
+    sk: vec.Vec<u8>,
+    sd: vec.Vec<u32>,
+    sa: vec.Vec<u32>,
+    sb: vec.Vec<u32>,
+}
+
+impl FParts {
+    fn new() -> FParts {
+        return FParts.{ ct: vec.Vec::<u32>.new(), sk: vec.Vec::<u8>.new(), sd: vec.Vec::<u32>.new(), sa: vec.Vec::<u32>.new(), sb: vec.Vec::<u32>.new() };
+    }
+
+    fn clear(&mut self) {
+        self.ct.clear();
+        self.sk.clear();
+        self.sd.clear();
+        self.sa.clear();
+        self.sb.clear();
+    }
+
+    fn push(&mut self, c: u32, k: u8, d: u32, a: u32, b: u32) {
+        self.ct.push(c);
+        self.sk.push(k);
+        self.sd.push(d);
+        self.sa.push(a);
+        self.sb.push(b);
+    }
+}
+
+pub struct ExtKinds {
+    pub bk: bkinds.BKinds,
+    pub b_ext: vec.Vec<u16>,
+    pub wit_row: vec.Vec<u32>,
+    pub wit_why: vec.Vec<u8>,
+    pub wit_part: vec.Vec<u32>,
+    pub wit_off: vec.Vec<u32>,
+    pub wit_bytes: vec.Vec<u8>,
+    pub lp_lo: vec.Vec<u32>,
+    pub lp_kind: vec.Vec<u8>,
+    pub lp_data: vec.Vec<u64>,
+    pub lp_ty: vec.Vec<u32>,
+}
+
+impl ExtKinds {
+    pub fn ext_at(&self, e: u32, t: u32) -> u16 {
+        let i = bk_row_or_free(&self.bk, e, t);
+        if i == NONE { return BE_HOLDS_MUT | BE_HOLDS_INNER_MUT; }
+        return self.b_ext.as_slice()[i as usize];
+    }
+
+    pub fn holds_mut(&self, e: u32, t: u32) -> bool {
+        return self.ext_at(e, t) & BE_HOLDS_MUT != 0;
+    }
+
+    pub fn holds_inner_mut(&self, e: u32, t: u32) -> bool {
+        return self.ext_at(e, t) & BE_HOLDS_INNER_MUT != 0;
+    }
+
+    pub fn is_ref_param(&self, e: u32, t: u32) -> bool {
+        return self.ext_at(e, t) & BE_REF_PARAM != 0;
+    }
+
+    pub fn is_clause_param(&self, e: u32, t: u32) -> bool {
+        return self.ext_at(e, t) & BE_CLAUSE_PARAM != 0;
+    }
+
+    pub fn is_frozen(&self, e: u32, t: u32) -> bool {
+        return self.ext_at(e, t) & BE_FROZEN != 0;
+    }
+
+    pub fn witness_of(&self, e: u32, t: u32) -> u32 {
+        let i = bk_row_or_free(&self.bk, e, t);
+        if i == NONE { return NONE; }
+        return self.wit_row.as_slice()[i as usize];
+    }
+
+    pub fn wit_path(&self, w: u32) -> &[u8] from self {
+        let a = self.wit_off.as_slice()[w as usize] as usize;
+        let b = self.wit_off.as_slice()[w as usize + 1] as usize;
+        return &self.wit_bytes.as_slice()[a..b];
+    }
+
+    pub fn lp_range(&self, e: u32, t: u32) -> (usize, usize) {
+        let i = bk_row_or_free(&self.bk, e, t);
+        if i == NONE { return (0, 0); }
+        let lo = self.lp_lo.as_slice()[i as usize] as usize;
+        let hi = self.lp_lo.as_slice()[i as usize + 1] as usize;
+        return (lo, hi);
+    }
+}
+
+// Pointee and reference kind for `&T`, `&mut T`, `*const T`, `*mut T` only.
+pub fn deref_info(tab: &types.Table, t: u32) -> (u8, u32) {
+    let tag = tab.tag_of(t);
+    if tag == types.TK_REF { return (if tab.a_of(t) == 1 then DK_MUT else DK_SHARED, tab.b_of(t)); }
+    if tag == types.TK_PTR { return (DK_RAW, tab.b_of(t)); }
+    return (DK_NONE, types.ERR);
+}
+
+pub fn bk_row_or_free(bk: &bkinds.BKinds, e: u32, t: u32) -> u32 {
+    let i = bk.row(e, t);
+    if i != NONE { return i; }
+    if e == 0 { return NONE; }
+    let j = bk.row(0, t);
+    if j != NONE && bk.bits.as_slice()[j as usize] & bkinds.B_FREE != 0 { return j; }
+    return NONE;
+}
+
+fn row_ref_like(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
+    let r = bk_row_or_free(bk, e, t);
+    if r == NONE { return true; }
+    let b = bk.bits.as_slice()[r as usize];
+    return b & bkinds.B_KNOWN == 0 || b & bkinds.B_REF != 0;
+}
+
+fn edge(src: &mut vec.Vec<u32>, dst: &mut vec.Vec<u32>, u: u32, v: u32) {
+    src.push(u);
+    dst.push(v);
+}
+
+fn mark_both(marked: &mut [bool], r: usize) {
+    marked[2 * r] = true;
+    marked[2 * r + 1] = true;
+}
+
+fn link_reach(bk: &bkinds.BKinds, e: u32, r: usize, c: u32, marked: &mut [bool], src: &mut vec.Vec<u32>, dst: &mut vec.Vec<u32>) {
+    let v0 = (2 * r) as% u32;
+    let cr = bk_row_or_free(bk, e, c);
+    if cr != NONE {
+        edge(src, dst, v0, 2 * cr);
+        edge(src, dst, v0 + 1, 2 * cr + 1);
+    } else {
+        mark_both(marked, r);
+    }
+}
+
+// Reaches-mut pass over 2 * n states `(row, below)`: state `2 * r` is `below = false`, `2 * r + 1` is `below = true`.
+fn compute_reaches_mut(bk: &bkinds.BKinds, tr: &traits.Traits, pa: &layout.Parts, tab: &types.Table, ds: &decls.Decls) -> vec.Vec<bool> {
+    let n = bk.rows();
+    let mut marked = col.filled(2 * n, false);
+    let mut src = vec.Vec::<u32>.new();
+    let mut dst = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    for r in 0..n {
+        let k = bk.key.as_slice()[r];
+        let e = (k >> 32) as% u32;
+        let t = k as% u32;
+        let b = bk.bits.as_slice()[r];
+        let v0 = (2 * r) as% u32;
+        if b & bkinds.B_KNOWN == 0 {
+            mark_both(marked.as_mut_slice(), r);
+            continue;
+        }
+        let tag = tab.tag_of(t);
+        if tag == types.TK_PTR {
+            let inner = tab.b_of(t);
+            if row_ref_like(bk, e, inner) {
+                marked.as_mut_slice()[2 * r + 1] = true;
+                let ir = bk_row_or_free(bk, e, inner);
+                if ir != NONE { edge(&mut src, &mut dst, v0, 2 * ir + 1); } else { marked.as_mut_slice()[2 * r] = true; }
+            }
+            continue;
+        }
+        if b & bkinds.B_REF == 0 { continue; }
+        if tag == types.TK_REF {
+            let inner = tab.b_of(t);
+            if tab.a_of(t) == 1 && row_ref_like(bk, e, inner) { marked.as_mut_slice()[2 * r + 1] = true; }
+            let ir = bk_row_or_free(bk, e, inner);
+            if ir != NONE {
+                edge(&mut src, &mut dst, v0, 2 * ir + 1);
+                edge(&mut src, &mut dst, v0 + 1, 2 * ir + 1);
+            } else {
+                mark_both(marked.as_mut_slice(), r);
+            }
+        } else if tag == types.TK_PARAM {
+            if tr.env_view(e, tab.a_of(t)) { mark_both(marked.as_mut_slice(), r); }
+        } else if tag == types.TK_FN {
+            link_reach(bk, e, r, tab.x(t)[tab.a_of(t) as usize], marked.as_mut_slice(), &mut src, &mut dst);
+        } else if tag == types.TK_ADT {
+            let xs = tab.x(t);
+            let mut xk: usize = 0;
+            while xk + 2 < xs.len() {
+                if xs[xk] == types.GA_TYPE { link_reach(bk, e, r, xs[xk + 1], marked.as_mut_slice(), &mut src, &mut dst); }
+                xk = xk + 3;
+            }
+            if ds.flags.as_slice()[tab.a_of(t) as usize] & decls.F_VIEW != 0 {
+                let fs = pa.fields(t);
+                for j in 0..fs.len() { link_reach(bk, e, r, fs[j], marked.as_mut_slice(), &mut src, &mut dst); }
+            }
+        } else {
+            tab.kids(t, &mut kids);
+            for j in 0..kids.len() { link_reach(bk, e, r, kids.as_slice()[j], marked.as_mut_slice(), &mut src, &mut dst); }
+        }
+    }
+    return layout.reach(2 * n, src.as_slice(), dst.as_slice(), marked.as_slice());
+}
+
+fn push_name_or(out: &mut vec.Vec<u8>, nm: &intern.Interned, s: u32, fallback: u32) {
+    if s != NONE { out.extend_from_slice(nm.tab.text(s as usize)); } else { text.push_u32(out, fallback); }
+}
+
+// Appends one segment of a `Frozen` failure path in `traits::World::push_seg` format.
+fn push_witness_seg(out: &mut vec.Vec<u8>, ds: &decls.Decls, sg: &sigs.Sigs, nm: &intern.Interned, mem_k: &[u64], mem_d: &[u32], sk: u8, def: u32, va: u32, fb: u32) {
+    if sk == SEG_ELEM {
+        out.extend_from_slice(mem.str_bytes("[_]"));
+        return;
+    }
+    if sk == SEG_ARG {
+        out.push(60);
+        let lo = sg.cx.gens.lo.as_slice()[def as usize] as usize;
+        let hi = sg.cx.gens.lo.as_slice()[def as usize + 1] as usize;
+        let gs = if lo + (fb as usize) < hi then sg.cx.gens.name.as_slice()[lo + fb as usize] else NONE;
+        push_name_or(out, nm, gs, fb);
+        out.push(62);
+        return;
+    }
+    if out.len() > 0 { out.push(46); }
+    if sk == SEG_DEREF {
+        out.push(42);
+    } else if sk == SEG_START {
+        out.extend_from_slice(mem.str_bytes("start"));
+    } else if sk == SEG_INDEX {
+        text.push_u32(out, va);
+    } else if sk == SEG_FIELD {
+        let (lo, hi) = layout.run_of(mem_k, def);
+        let fd = if lo + (fb as usize) < hi then mem_d[lo + fb as usize] else NONE;
+        let fs = if fd != NONE && ds.kind.as_slice()[fd as usize] == decls.DK_FIELD then ds.name.as_slice()[fd as usize] else NONE;
+        push_name_or(out, nm, fs, fb);
+    } else {
+        let (vlo, vhi) = layout.run_of(mem_k, def);
+        let vd = if vlo + (va as usize) < vhi then mem_d[vlo + va as usize] else NONE;
+        let vs = if vd != NONE && ds.kind.as_slice()[vd as usize] == decls.DK_VARIANT then ds.name.as_slice()[vd as usize] else NONE;
+        push_name_or(out, nm, vs, va);
+        out.push(46);
+        let mut fs = NONE;
+        if vd != NONE && ds.flags.as_slice()[vd as usize] & decls.F_TUPLE == 0 {
+            let (flo, fhi) = layout.run_of(mem_k, vd);
+            let fd = if flo + (fb as usize) < fhi then mem_d[flo + fb as usize] else NONE;
+            if fd != NONE && ds.kind.as_slice()[fd as usize] == decls.DK_FIELD { fs = ds.name.as_slice()[fd as usize]; }
+        }
+        push_name_or(out, nm, fs, fb);
+    }
+}
+
+// Inspects `t` for `Frozen` root outcome and pushes its structural child edges/segments.
+fn inspect_frozen(tq: &tc_traits.Tq, tab: &types.Table, ds: &decls.Decls, e: u32, t: u32, fp: &mut FParts) -> (u8, u8) {
+    fp.clear();
+    if t == types.ERR || t == NONE || t >= tab.len() as% u32 { return (FRZ_OK, NF_NONE); }
+    let tag = tab.tag_of(t);
+    let a = tab.a_of(t);
+    if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_STR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_NEVER {
+        return (FRZ_OK, NF_NONE);
+    }
+    if tag == types.TK_FN { return (FRZ_BAD, NF_FN_VALUE); }
+    if tag == types.TK_CONSTPARAM || tag == types.TK_SELF { return (FRZ_BAD, NF_PARAM); }
+    if tag == types.TK_PARAM { return if tq.tr.env_frozen(e, a) then (FRZ_OK, NF_NONE) else (FRZ_BAD, NF_PARAM); }
+    if tag == types.TK_REF || tag == types.TK_PTR {
+        fp.push(tab.b_of(t), SEG_DEREF, 0, 0, 0);
+        return (FRZ_PARTS, NF_NONE);
+    }
+    if tag == types.TK_ARRAY || tag == types.TK_SLICE {
+        fp.push(a, SEG_ELEM, 0, 0, 0);
+        return (FRZ_PARTS, NF_NONE);
+    }
+    if tag == types.TK_RANGE {
+        fp.push(a, SEG_START, 0, 0, 0);
+        return (FRZ_PARTS, NF_NONE);
+    }
+    if tag == types.TK_TUPLE {
+        let xs = tab.x(t);
+        for i in 0..xs.len() { fp.push(xs[i], SEG_INDEX, 0, i as% u32, 0); }
+        return (FRZ_PARTS, NF_NONE);
+    }
+    if tag != types.TK_ADT { return (FRZ_BAD, NF_UNKNOWN); }
+    if tq.tr.lang.unsafe_cell != NONE && a == tq.tr.lang.unsafe_cell { return (FRZ_BAD, NF_UNSAFE_CELL); }
+    if tq.sh.kind_of(a) == layout.SK_NONE { return (FRZ_BAD, NF_UNKNOWN); }
+    let sk = if ds.kind.as_slice()[a as usize] == decls.DK_ENUM then SEG_VFIELD else SEG_FIELD;
+    if tq.pa.made(t) {
+        let vs = tq.pa.variants(t);
+        let fs = tq.pa.fields(t);
+        let mut p: usize = 0;
+        for vi in 0..vs.len() {
+            for fi in 0..vs[vi] as usize {
+                fp.push(fs[p], sk, a, vi as% u32, fi as% u32);
+                p = p + 1;
+            }
+        }
+    } else if tab.x(t).len() == 0 {
+        let vlo = tq.sh.v_lo.as_slice()[a as usize] as usize;
+        let vhi = tq.sh.v_lo.as_slice()[a as usize + 1] as usize;
+        for vi in 0..vhi - vlo {
+            let fs = tq.sh.fields.row(vlo + vi);
+            for fi in 0..fs.len() { fp.push(fs[fi], sk, a, vi as% u32, fi as% u32); }
+        }
+    } else {
+        return (FRZ_BAD, NF_UNKNOWN);
+    }
+    let xs = tab.x(t);
+    let mut k: usize = 0;
+    let mut ai: u32 = 0;
+    while k + 2 < xs.len() {
+        if xs[k] == types.GA_TYPE { fp.push(xs[k + 1], SEG_ARG, a, 0, ai); }
+        ai = ai + 1;
+        k = k + 3;
+    }
+    return (FRZ_PARTS, NF_NONE);
+}
+
+// Walks from `(e, start_t)` along the first non-Frozen child at each level (up to `MAX_DEPTH`).
+fn walk_witness(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, bk: &bkinds.BKinds, bad: &[bool], local_bad: &[bool], local_map: &umap.Map, e: u32, start_t: u32, fp: &mut FParts, path: &mut vec.Vec<u8>) -> (u8, u32) {
+    let tab = &sg.cx.tab;
+    path.clear();
+    let mut cur = start_t;
+    for _step in 0..layout.MAX_DEPTH + 1 {
+        let (st, why) = inspect_frozen(tq, tab, ds, e, cur, fp);
+        if st == FRZ_BAD { return (why, cur); }
+        let mut next = NONE;
+        let mut pick: usize = 0;
+        for j in 0..fp.ct.len() {
+            let c = fp.ct.as_slice()[j];
+            if c == types.ERR || c == NONE || c >= tab.len() as% u32 { continue; }
+            let mut is_bad = false;
+            if bad.len() > 0 {
+                let cr = bk_row_or_free(bk, e, c);
+                is_bad = cr == NONE || bad[cr as usize];
+            } else {
+                let id = local_map.get(c as u64);
+                is_bad = id != NONE && local_bad[id as usize];
+            }
+            if is_bad {
+                next = c;
+                pick = j;
+                break;
+            }
+        }
+        if next == NONE { break; }
+        push_witness_seg(path, ds, sg, nm, tq.mem_k.as_slice(), tq.mem_d.as_slice(), fp.sk.as_slice()[pick], fp.sd.as_slice()[pick], fp.sa.as_slice()[pick], fp.sb.as_slice()[pick]);
+        cur = next;
+    }
+    return (NF_DEPTH, cur);
+}
+
+// Standalone read-only check whether `t` satisfies `Frozen` in `e`: `(frozen, NF_*, part_ty, path)`.
+pub fn check_frozen_at(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, e: u32, start_t: u32) -> (bool, u8, u32, vec.Vec<u8>) {
+    let mut path = vec.Vec::<u8>.new();
+    let tab = &sg.cx.tab;
+    if tq.tr.lang.frozen == NONE || start_t == NONE || start_t == types.ERR || start_t >= tab.len() as% u32 {
+        return (true, NF_NONE, start_t, path);
+    }
+    let mut map = umap.Map.new();
+    let mut tys = vec.Vec::<u32>.new();
+    let mut todo = vec.Vec::<u32>.new();
+    let _ = map.insert(start_t as u64, 0);
+    tys.push(start_t);
+    todo.push(0);
+    let mut marked = vec.Vec::<bool>.new();
+    let mut src = vec.Vec::<u32>.new();
+    let mut dst = vec.Vec::<u32>.new();
+    let mut fp = FParts.new();
+    while todo.len() > 0 {
+        let u = todo.as_slice()[todo.len() - 1];
+        todo.truncate(todo.len() - 1);
+        while marked.len() < tys.len() { marked.push(false); }
+        let (st, _) = inspect_frozen(tq, tab, ds, e, tys.as_slice()[u as usize], &mut fp);
+        if st == FRZ_BAD {
+            marked.as_mut_slice()[u as usize] = true;
+            continue;
+        }
+        for j in 0..fp.ct.len() {
+            let c = fp.ct.as_slice()[j];
+            if c == types.ERR || c == NONE || c >= tab.len() as% u32 { continue; }
+            let n = tys.len() as% u32;
+            let v = map.insert(c as u64, n);
+            if v == n {
+                tys.push(c);
+                marked.push(false);
+                todo.push(n);
+            }
+            edge(&mut src, &mut dst, u, v);
+        }
+    }
+    let bad = layout.reach(tys.len(), src.as_slice(), dst.as_slice(), marked.as_slice());
+    if !bad.as_slice()[0] { return (true, NF_NONE, start_t, path); }
+    let empty_bk = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    let no_bools = vec.Vec::<bool>.new();
+    let (why, part) = walk_witness(tq, sg, ds, nm, &empty_bk, no_bools.as_slice(), bad.as_slice(), &map, e, start_t, &mut fp, &mut path);
+    return (false, why, part, path);
+}
+
+fn fill_lock_parts(bk: &bkinds.BKinds, tr: &traits.Traits, sh: &layout.Shapes, pa: &layout.Parts, tab: &types.Table) -> (vec.Vec<u32>, vec.Vec<u8>, vec.Vec<u64>, vec.Vec<u32>) {
+    let n = bk.rows();
+    let mut lp_lo = vec.Vec::<u32>.with_capacity(n + 1);
+    let mut lp_kind = vec.Vec::<u8>.new();
+    let mut lp_data = vec.Vec::<u64>.new();
+    let mut lp_ty = vec.Vec::<u32>.new();
+    let guard = tr.lang.guard;
+    let mut seen = col.filled(tab.len(), 0u32);
+    let mut work = vec.Vec::<u32>.new();
+    for r in 0..n {
+        lp_lo.push(lp_kind.len() as% u32);
+        if guard == NONE || bk.bits.as_slice()[r] & bkinds.B_KNOWN == 0 { continue; }
+        let k = bk.key.as_slice()[r];
+        let e = (k >> 32) as% u32;
+        let mark = (r + 1) as% u32;
+        work.clear();
+        work.push(k as% u32);
+        while work.len() > 0 {
+            let t = work.as_slice()[work.len() - 1];
+            work.truncate(work.len() - 1);
+            if t == NONE || t == types.ERR || t as usize >= seen.len() || seen.as_slice()[t as usize] == mark { continue; }
+            seen.as_mut_slice()[t as usize] = mark;
+            let tag = tab.tag_of(t);
+            if tag == types.TK_ADT {
+                let def = tab.a_of(t);
+                if def == guard {
+                    let xs = tab.x(t);
+                    if xs.len() >= 6 && (xs[3] == types.GA_VALUE || xs[3] == types.GA_PARAM) {
+                        let iv = xs[3] == types.GA_VALUE;
+                        lp_kind.push(if iv then LP_GUARD_VAL else LP_GUARD_PARAM);
+                        lp_data.push(if iv then ((xs[4] as u64) << 32) | (xs[5] as u64) else xs[4] as u64);
+                        lp_ty.push(t);
+                    }
+                    continue;
+                }
+                if sh.kind_of(def) != layout.SK_NONE && pa.made(t) {
+                    let fs = pa.fields(t);
+                    for j in 0..fs.len() {
+                        let f = fs[j];
+                        if f != NONE && f != types.ERR && (f as usize) < tab.len() && tab.tag_of(f) == types.TK_PTR { work.push(tab.b_of(f)); }
+                        work.push(f);
+                    }
+                }
+            } else if tag == types.TK_TUPLE {
+                work.extend_from_slice(tab.x(t));
+            } else if tag == types.TK_ARRAY {
+                work.push(tab.a_of(t));
+            } else if tag == types.TK_PARAM && tr.env_view(e, tab.a_of(t)) {
+                lp_kind.push(LP_PARAM);
+                lp_data.push(tab.a_of(t) as u64);
+                lp_ty.push(NONE);
+            }
+        }
+    }
+    lp_lo.push(lp_kind.len() as% u32);
+    return (lp_lo, lp_kind, lp_data, lp_ty);
+}
+
+// Builds `ExtKinds` over all `(env, T)` rows present in `bk`.
+pub fn build_ext(bk: &bkinds.BKinds, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned) -> ExtKinds {
+    let n = bk.rows();
+    let tab = &sg.cx.tab;
+    let rm = compute_reaches_mut(bk, &tq.tr, &tq.pa, tab, ds);
+    let mut marked = col.filled(n, false);
+    let mut src = vec.Vec::<u32>.new();
+    let mut dst = vec.Vec::<u32>.new();
+    let mut fp = FParts.new();
+    let no_frozen = tq.tr.lang.frozen == NONE;
+    if !no_frozen {
+        for r in 0..n {
+            let k = bk.key.as_slice()[r];
+            let e = (k >> 32) as% u32;
+            let (st, _) = inspect_frozen(tq, tab, ds, e, k as% u32, &mut fp);
+            if st == FRZ_BAD {
+                marked.as_mut_slice()[r] = true;
+                continue;
+            }
+            for j in 0..fp.ct.len() {
+                let c = fp.ct.as_slice()[j];
+                if c == types.ERR || c == NONE || c >= tab.len() as% u32 { continue; }
+                let cr = bk_row_or_free(bk, e, c);
+                if cr == NONE { marked.as_mut_slice()[r] = true; } else { edge(&mut src, &mut dst, r as% u32, cr); }
+            }
+        }
+    }
+    let bad = if no_frozen then col.filled(n, false) else layout.reach(n, src.as_slice(), dst.as_slice(), marked.as_slice());
+
+    let mut b_ext = col.filled(n, 0u16);
+    let mut wit_row = col.filled(n, NONE);
+    let mut wit_why = vec.Vec::<u8>.new();
+    let mut wit_part = vec.Vec::<u32>.new();
+    let mut wit_off = vec.Vec::<u32>.new();
+    wit_off.push(0);
+    let mut wit_bytes = vec.Vec::<u8>.new();
+    let empty_map = umap.Map.new();
+    let no_bools = vec.Vec::<bool>.new();
+    let mut wpath = vec.Vec::<u8>.new();
+    for r in 0..n {
+        let k = bk.key.as_slice()[r];
+        let e = (k >> 32) as% u32;
+        let t = k as% u32;
+        let known = bk.bits.as_slice()[r] & bkinds.B_KNOWN != 0;
+        let mut eb: u16 = if known then BE_KNOWN else 0u16;
+        if rm.as_slice()[2 * r + 1] { eb = eb | BE_HOLDS_MUT; }
+        if rm.as_slice()[2 * r] { eb = eb | BE_HOLDS_INNER_MUT; }
+        if known {
+            let (dk, inner) = deref_info(tab, t);
+            if dk == DK_SHARED || dk == DK_MUT { eb = eb | BE_REF_PARAM; }
+            if dk == DK_MUT && row_ref_like(bk, e, inner) { eb = eb | BE_CLAUSE_PARAM; }
+        }
+        if !bad.as_slice()[r] {
+            eb = eb | BE_FROZEN;
+        } else {
+            let (why, part) = walk_witness(tq, sg, ds, nm, bk, bad.as_slice(), no_bools.as_slice(), &empty_map, e, t, &mut fp, &mut wpath);
+            wit_row.as_mut_slice()[r] = wit_why.len() as% u32;
+            wit_why.push(why);
+            wit_part.push(part);
+            wit_bytes.extend_from_slice(wpath.as_slice());
+            wit_off.push(wit_bytes.len() as% u32);
+        }
+        b_ext.as_mut_slice()[r] = eb;
+    }
+
+    let mut env = vec.Vec::<u32>.new();
+    env.extend_from_slice(bk.env.as_slice());
+    let mut key = vec.Vec::<u64>.new();
+    key.extend_from_slice(bk.key.as_slice());
+    let mut obits = vec.Vec::<u16>.new();
+    obits.extend_from_slice(bk.bits.as_slice());
+    let (lp_lo, lp_kind, lp_data, lp_ty) = fill_lock_parts(bk, &tq.tr, &tq.sh, &tq.pa, tab);
+    return ExtKinds.{
+        bk: bkinds.BKinds.{ env: env, key: key, bits: obits }, b_ext: b_ext, wit_row: wit_row,
+        wit_why: wit_why, wit_part: wit_part, wit_off: wit_off, wit_bytes: wit_bytes,
+        lp_lo: lp_lo, lp_kind: lp_kind, lp_data: lp_data, lp_ty: lp_ty,
+    };
+}

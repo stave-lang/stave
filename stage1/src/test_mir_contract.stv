@@ -16,6 +16,7 @@ import dump_mir;
 import kinds;
 import mb;
 import mir;
+import mir_ext;
 import sigs;
 import stmts;
 import test_kit;
@@ -66,6 +67,7 @@ const FIELD_SRC: &str = "import std.string;\n\nstruct P {\n    pub x: u32,\n    
 struct Built {
     o: test_kit.Out,
     m: mir.Mir,
+    diag: mir_ext.MirDiag,
     txt: vec.Vec<u8>,
 }
 
@@ -98,9 +100,9 @@ fn build_core(src: &str, cfg: &str, core: &str) -> Built {
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
-    let m = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let (m, diag) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
     let txt = dump_mir.mir_txt(&m, &sg, &o.ds, &o.cut, &o.toks, &o.tree);
-    return Built.{ o: o, m: m, txt: txt };
+    return Built.{ o: o, m: m, diag: diag, txt: txt };
 }
 
 // The decl named `name` in the program or its std, else the first method of that name.
@@ -247,5 +249,8 @@ test fn contracts() {
 test fn refused() {
     let r = build_with(SRC);
     debug.assert(refused_as(&r, "r_field_hole", mir.Q_FSTRING), "a field path whose type the checker does not give (no `Display` here)");
-    debug.assert(refused_as(&r, "r_static_move", mir.Q_FINDING), "a move out of a static is a finding");
+    let bm = r.m.of_decl.as_slice()[decl_named(&r, "r_static_move") as usize] as usize;
+    let lo = r.diag.lo(bm, mir_ext.DP_BAD_MOVE);
+    let hi = r.diag.hi(bm, mir_ext.DP_BAD_MOVE);
+    debug.assert(r.m.state.as_slice()[bm] == mir.S_OK && hi > lo && r.diag.bm_why.as_slice()[lo] == mir_ext.BM_STATIC, "a move out of a static is a BM_STATIC finding");
 }

@@ -1,0 +1,759 @@
+// Whole-program lock-rank checker (`crates/stave-sema/src/ranks.rs` equivalent): verifies
+// lock acquisition ordering across calls, fn values, `Once.get_or_init`, `scope` joins,
+// drops, and own-guard destructors (`E1405`, `E1406`).
+import ast;
+import bkinds;
+import bkinds_ext;
+import callgraph;
+import cg_ext;
+import cg_flow;
+import cg_meta;
+import cg_meta_st;
+import decls;
+import diag;
+import files;
+import generated.terminals;
+import inst;
+import intern;
+import items;
+import layout;
+import lex;
+import mir;
+import mir_ext;
+import mir_locks;
+import mir_locks_st;
+import modules;
+import ranks_diag;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+const NO_RANK: u64 = 0xffff_ffff_ffff_ffff;
+
+fn own_rank(sg: &sigs.Sigs, ds: &decls.Decls, l: &cg_meta_st.LockItems, decl: u32, args: &[u32]) -> (bool, u64) {
+    if decl == NONE || (decl != l.lock && decl != l.get_or_init && decl != l.lock_pair) { return (false, 0u64); }
+    let sc = sigs.scope_of(&sg.cx, ds, decl, types.ERR);
+    let par = (sc.par_hi - sc.par_lo) as usize;
+    let own = (sc.own_hi - sc.own_lo) as usize;
+    let mut k = NONE as usize;
+    for i in 0..par + own {
+        let r = if i < par then (sc.par_lo as usize) + i else (sc.own_lo as usize) + (i - par);
+        if sg.cx.gens.is_const.as_slice()[r] {
+            k = i;
+            break;
+        }
+    }
+    if k == NONE as usize || 3 * k + 2 >= args.len() { return (false, 0u64); }
+    if args[3 * k] != types.GA_VALUE { return (false, 0u64); }
+    return (true, ((args[3 * k + 1] as u64) << 32) | (args[3 * k + 2] as u64));
+}
+
+fn unused_drops(g: &cg_meta_st.RankGraph, lp: &mir_locks.LockProg, tab: &mut types.Table, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> vec.Vec<bool> {
+    let mut skip = col.filled(g.ag.to.len(), false);
+    let mut edge_ei = vec.Vec::<usize>.new();
+    let mut edge_to = vec.Vec::<u32>.new();
+    let mut used = vec.Vec::<u32>.new();
+    let mut used_s = vec.Vec::<u32>.new();
+    let mut dts = vec.Vec::<u32>.new();
+    for v in 0..g.ag.nodes() {
+        let p = cg_flow.fn_of_node(&g.ag, v as% u32);
+        if p == NONE || g.ag.kind.as_slice()[p as usize] != callgraph.NK_FN { continue; }
+        let decl = g.ag.decl.as_slice()[p as usize];
+        let bd_i = lp.drops_of_decl.get(decl as u64);
+        if bd_i == NONE || !lp.bd_ok.as_slice()[bd_i as usize] { continue; }
+        dts.clear();
+        let bi = bd_i as usize;
+        if (v as% u32) == p {
+            dts.extend_from_slice(lp.bd_types.row(bi));
+        } else {
+            let tok = g.ag.tok.as_slice()[v];
+            if tok == NONE { continue; }
+            let (vf, vs, _) = modules.tok_span(lx, set, t, tok);
+            let c0 = lp.cl_lo.as_slice()[bi] as usize;
+            let c1 = lp.cl_lo.as_slice()[bi + 1] as usize;
+            let mut hit = NONE as usize;
+            let mut cnt: u32 = 0;
+            for c in c0..c1 {
+                if lp.cl_file.as_slice()[c] == vf && lp.cl_start.as_slice()[c] == vs {
+                    hit = c;
+                    cnt = cnt + 1;
+                }
+            }
+            if cnt != 1 { continue; }
+            dts.extend_from_slice(lp.cl_types.row(hit));
+        }
+        edge_ei.clear();
+        edge_to.clear();
+        let e0 = g.ag.lo.as_slice()[v] as usize;
+        let e1 = g.ag.lo.as_slice()[v + 1] as usize;
+        for ei in e0..e1 {
+            if g.e_kind.as_slice()[ei] == cg_ext.EK_DROP {
+                edge_ei.push(ei);
+                edge_to.push(g.ag.to.as_slice()[ei]);
+            }
+        }
+        used.clear();
+        let args = g.ag.args(p);
+        let mut all_mapped = true;
+        for j in 0..dts.len() {
+            let dt = dts.as_slice()[j];
+            let st = if args.len() > 0 then tab.subst(dt, args) else dt;
+            if st == types.ERR || st == NONE {
+                all_mapped = false;
+                break;
+            }
+            let gn = g.glue_of.get(st as u64);
+            if gn == NONE || !search.contains(edge_to.as_slice(), gn) {
+                all_mapped = false;
+                break;
+            }
+            used.push(gn);
+        }
+        if !all_mapped { continue; }
+        used_s.clear();
+        let up = sort.sort_perm(used.as_slice());
+        for ui in 0..up.len() {
+            let val = used.as_slice()[up.as_slice()[ui] as usize];
+            if used_s.len() == 0 || used_s.as_slice()[used_s.len() - 1] != val { used_s.push(val); }
+        }
+        for k in 0..edge_ei.len() {
+            if !search.contains(used_s.as_slice(), edge_to.as_slice()[k]) {
+                skip.as_mut_slice()[edge_ei.as_slice()[k]] = true;
+            }
+        }
+    }
+    return skip;
+}
+
+fn lowest(g: &cg_meta_st.RankGraph, own: &[u64], skip: &[bool]) -> vec.Vec<u64> {
+    let mut low = col.filled(g.ag.nodes(), NO_RANK);
+    for lv in 0..g.sd.level_count() {
+        let (sa, sb) = g.sd.level_range(lv);
+        for s in sa..sb {
+            let members = g.sd.scc(s);
+            let mut m = NO_RANK;
+            for j in 0..members.len() {
+                let v = members[j] as usize;
+                if own[v] < m { m = own[v]; }
+                let e0 = g.ag.lo.as_slice()[v] as usize;
+                let e1 = g.ag.lo.as_slice()[v + 1] as usize;
+                for ei in e0..e1 {
+                    let to = g.ag.to.as_slice()[ei] as usize;
+                    if g.sd.scc_of.as_slice()[to] != s && !skip[ei] && low.as_slice()[to] < m {
+                        m = low.as_slice()[to];
+                    }
+                }
+            }
+            for j in 0..members.len() { low.as_mut_slice()[members[j] as usize] = m; }
+        }
+    }
+    return low;
+}
+
+view struct RankEnv {
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    tree: &ast.Ast,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    fx: &tc_facts.Facts,
+    lang_drop: u32,
+    drop_name: u32,
+}
+
+fn subst_or_none(tab: &mut types.Table, t: u32, args: &[u32]) -> u32 {
+    if t == NONE || t == types.ERR || (t as usize) >= tab.len() { return NONE; }
+    let r = tab.subst(t, args);
+    return if r == types.ERR || r == NONE || (r as usize) >= tab.len() then NONE else r;
+}
+
+fn intern_acquired_ty(tab: &mut types.Table, l: &cg_meta_st.LockItems, ag: &callgraph.Graph, n: u32) -> u32 {
+    if (n as usize) >= ag.nodes() || ag.kind.as_slice()[n as usize] != callgraph.NK_FN { return NONE; }
+    let def = if ag.decl.as_slice()[n as usize] == l.get_or_init then l.once else l.mutex;
+    if def == NONE { return NONE; }
+    let args = ag.args(n);
+    let mut ty = NONE;
+    let mut rk = 0usize;
+    let mut has_rk = false;
+    let mut k: usize = 0;
+    while k + 2 < args.len() {
+        if args[k] == types.GA_TYPE && ty == NONE { ty = args[k + 1]; }
+        if args[k] != types.GA_TYPE && !has_rk {
+            rk = k;
+            has_rk = true;
+        }
+        k = k + 3;
+    }
+    if ty == NONE || !has_rk { return NONE; }
+    tab.begin();
+    tab.push(types.GA_TYPE);
+    tab.push(ty);
+    tab.push(0);
+    tab.push(args[rk]);
+    tab.push(args[rk + 1]);
+    tab.push(args[rk + 2]);
+    let res = tab.intern(types.TK_ADT, def, 0);
+    return if res == types.ERR then NONE else res;
+}
+
+fn drop_method_step(re: &RankEnv, g: &cg_meta_st.RankGraph, low: &[u64], tab: &types.Table, bk: &bkinds.BKinds, st: &mut inst.St, t: u32, margs: &mut vec.Vec<u32>) -> (bool, u64, u32) {
+    let ix = inst.In.make(re.sg, re.ds, re.md, re.fl, re.tree, re.t, re.fx, bk, re.nm, re.cut, re.lang_drop, re.drop_name);
+    let (dok, dm) = inst.drop_method_in(&ix, tab, st, t, margs);
+    if !dok { return (true, 0u64, NONE); }
+    if dm == NONE { return (false, NO_RANK, NONE); }
+    let mn = g.ag.keys.find(g.ag.decl.as_slice(), dm, margs.as_slice());
+    if mn == NONE { return (true, 0u64, NONE); }
+    return (true, low[mn as usize], mn);
+}
+
+fn drop_low(re: &RankEnv, g: &cg_meta_st.RankGraph, low: &[u64], tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, st: &mut inst.St, root: u32) -> (u64, u32) {
+    let mut best_rank = NO_RANK;
+    let mut best_node = NONE;
+    let mut stk_t = vec.Vec::<u32>.new();
+    let mut stk_d = vec.Vec::<u32>.new();
+    let mut fs = vec.Vec::<u32>.new();
+    let mut lo = vec.Vec::<u32>.new();
+    let mut margs = vec.Vec::<u32>.new();
+    stk_t.push(root);
+    stk_d.push(0);
+    while stk_t.len() > 0 {
+        let last = stk_t.len() - 1;
+        let u = stk_t.as_slice()[last];
+        let depth = stk_d.as_slice()[last];
+        stk_t.truncate(last);
+        stk_d.truncate(last);
+        if u == NONE || u == types.ERR || (u as usize) >= tab.len() { continue; }
+        if u == layout.TALL {
+            best_rank = 0;
+            best_node = NONE;
+            break;
+        }
+        let gn = g.glue_of.get(u as u64);
+        if gn != NONE {
+            let lr = low[gn as usize];
+            if lr < best_rank {
+                best_rank = lr;
+                best_node = gn;
+                if best_rank == 0 { break; }
+            }
+            continue;
+        }
+        let kb = inst.kinds_in(re.sg, re.ds, re.md, tab, tq, bk, u);
+        let tag = tab.tag_of(u);
+        if (kb & bkinds.B_KNOWN) == 0 {
+            if tag == types.TK_ADT || tag == types.TK_TUPLE || tag == types.TK_ARRAY {
+                best_rank = 0;
+                best_node = NONE;
+                break;
+            }
+            continue;
+        }
+        if (kb & bkinds.B_DROP) == 0 { continue; }
+        if depth > layout.MAX_DEPTH {
+            if 0u64 < best_rank {
+                best_rank = 0;
+                best_node = NONE;
+            }
+            break;
+        }
+        if tag == types.TK_ADT && (kb & bkinds.B_DROP_IMPL) != 0 {
+            let (has_step, mlow, mnode) = drop_method_step(re, g, low, tab, bk, st, u, &mut margs);
+            if has_step {
+                if mlow < best_rank {
+                    best_rank = mlow;
+                    best_node = mnode;
+                }
+                if mnode == NONE {
+                    if best_rank == 0 { break; }
+                    continue;
+                }
+            }
+        }
+        fs.clear();
+        if tag == types.TK_ADT {
+            if inst.fields_in(tab, tq, u, &mut fs, &mut lo) != inst.FL_MADE {
+                best_rank = 0;
+                best_node = NONE;
+                break;
+            }
+        } else if tag == types.TK_TUPLE {
+            fs.extend_from_slice(tab.x(u));
+        } else if tag == types.TK_ARRAY {
+            fs.push(tab.a_of(u));
+        }
+        let mut i = fs.len();
+        while i > 0 {
+            i = i - 1;
+            stk_t.push(fs.as_slice()[i]);
+            stk_d.push(depth + 1);
+        }
+    }
+    return (best_rank, best_node);
+}
+
+fn top_lock_in(tab: &mut types.Table, tq: &mut tc_traits.Tq, guard: u32, ts: &[u32], from_sp: (u32, u32, u32), pb: &mut mir_locks_st.PartBuf) -> (bool, ranks_diag.HeldLock) {
+    let mut found = false;
+    let mut best = ranks_diag.HeldLock.{ rank: 0, ty: NONE, lp_part: NONE, span: from_sp };
+    for j in 0..ts.len() {
+        pb.clear();
+        let _ = mir_locks_st.lock_parts_concrete(tab, tq, guard, ts[j], pb);
+        for q in 0..pb.kind.len() {
+            if pb.kind.as_slice()[q] != mir_locks.LP_GUARD_VAL { continue; }
+            let r = pb.data.as_slice()[q];
+            if !found || r > best.rank {
+                found = true;
+                best.rank = r;
+                best.ty = pb.ty.as_slice()[q];
+            }
+        }
+    }
+    return (found, best);
+}
+
+fn own_conflict(re: &RankEnv, g: &cg_meta_st.RankGraph, low: &[u64], tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, st: &mut inst.St, root: u32, from_sp: (u32, u32, u32), pb: &mut mir_locks_st.PartBuf) -> (bool, u32, ranks_diag.HeldLock) {
+    let mut seen = umap.Map.new();
+    let mut work = vec.Vec::<u32>.new();
+    let mut fs = vec.Vec::<u32>.new();
+    let mut lo = vec.Vec::<u32>.new();
+    let mut margs = vec.Vec::<u32>.new();
+    let empty_lock = ranks_diag.HeldLock.{ rank: 0, ty: NONE, lp_part: NONE, span: from_sp };
+    work.push(root);
+    while work.len() > 0 {
+        let last = work.len() - 1;
+        let t = work.as_slice()[last];
+        work.truncate(last);
+        if t == NONE || t == types.ERR || t == layout.TALL || (t as usize) >= tab.len() || seen.get(t as u64) != NONE { continue; }
+        let _ = seen.insert(t as u64, 1);
+        let kb = inst.kinds_in(re.sg, re.ds, re.md, tab, tq, bk, t);
+        if (kb & bkinds.B_KNOWN) == 0 || (kb & bkinds.B_DROP) == 0 { continue; }
+        let tag = tab.tag_of(t);
+        if tag == types.TK_ADT && (kb & bkinds.B_DROP_IMPL) != 0 {
+            let (has_step, mlow, mnode) = drop_method_step(re, g, low, tab, bk, st, t, &mut margs);
+            if has_step {
+                let (has_top, lk) = top_lock_in(tab, tq, g.locks.guard, &[t], from_sp, pb);
+                if has_top && mlow <= lk.rank { return (true, mnode, lk); }
+            }
+        }
+        fs.clear();
+        lo.clear();
+        if tag == types.TK_ADT {
+            let fl = inst.fields_in(tab, tq, t, &mut fs, &mut lo);
+            if fl != inst.FL_MADE { continue; }
+        } else if tag == types.TK_TUPLE {
+            let xs = tab.x(t);
+            fs.extend_from_slice(xs);
+            lo.push(0);
+            lo.push(fs.len() as% u32);
+        } else if tag == types.TK_ARRAY {
+            let elem = tab.a_of(t);
+            let xs = tab.x(t);
+            let cnt = if xs.len() >= 3 && (xs[0] == types.GA_WIDE || (xs[0] == types.GA_VALUE && (xs[1] > 0 || xs[2] >= 2))) then 2usize else if xs.len() >= 3 && xs[0] == types.GA_VALUE then xs[2] as usize else 0usize;
+            for _ in 0..cnt { fs.push(elem); }
+            lo.push(0);
+            lo.push(fs.len() as% u32);
+        } else {
+            lo.push(0);
+        }
+        for v in 0..lo.len() - 1 {
+            let a = lo.as_slice()[v] as usize;
+            let b = lo.as_slice()[v + 1] as usize;
+            for i in a..b {
+                let (has_top, lk) = top_lock_in(tab, tq, g.locks.guard, &fs.as_slice()[i + 1..b], from_sp, pb);
+                if !has_top { continue; }
+                let (dlow, dnode) = drop_low(re, g, low, tab, tq, bk, st, fs.as_slice()[i]);
+                if dlow <= lk.rank { return (true, dnode, lk); }
+            }
+            for j in a..b {
+                work.push(fs.as_slice()[j]);
+            }
+        }
+    }
+    return (false, NONE, empty_lock);
+}
+
+fn resolve_held(lp: &mir_locks.LockProg, g: &cg_meta_st.RankGraph, tab: &mut types.Table, tq: &mut tc_traits.Tq, args: &[u32], hlo: usize, hhi: usize, pb: &mut mir_locks_st.PartBuf, out: &mut vec.Vec<ranks_diag.HeldLock>) {
+    out.clear();
+    for hi in hlo..hhi {
+        let hsp = (lp.h_file.as_slice()[hi], lp.h_start.as_slice()[hi], lp.h_size.as_slice()[hi]);
+        let p0 = lp.hp_lo.as_slice()[hi] as usize;
+        let p1 = lp.hp_lo.as_slice()[hi + 1] as usize;
+        for pi in p0..p1 {
+            let pk = lp.part_kind.as_slice()[pi];
+            let pd = lp.part_data.as_slice()[pi];
+            let pt = lp.part_ty.as_slice()[pi];
+            if pk == mir_locks.LP_GUARD_VAL {
+                let st_ty = if args.len() > 0 then subst_or_none(tab, pt, args) else NONE;
+                out.push(ranks_diag.HeldLock.{ rank: pd, ty: st_ty, lp_part: pi as% u32, span: hsp });
+            } else if pk == mir_locks.LP_GUARD_PARAM {
+                let off = 3 * (pd as usize);
+                if off + 2 < args.len() && args[off] == types.GA_VALUE {
+                    let rk = ((args[off + 1] as u64) << 32) | (args[off + 2] as u64);
+                    let st_ty = if args.len() > 0 then subst_or_none(tab, pt, args) else NONE;
+                    out.push(ranks_diag.HeldLock.{ rank: rk, ty: st_ty, lp_part: pi as% u32, span: hsp });
+                }
+            } else {
+                let off = 3 * (pd as usize);
+                if off + 2 < args.len() && args[off] == types.GA_TYPE {
+                    pb.clear();
+                    let _ = mir_locks_st.lock_parts_concrete(tab, tq, g.locks.guard, args[off + 1], pb);
+                    for q in 0..pb.kind.len() {
+                        if pb.kind.as_slice()[q] == mir_locks.LP_GUARD_VAL {
+                            out.push(ranks_diag.HeldLock.{ rank: pb.data.as_slice()[q], ty: pb.ty.as_slice()[q], lp_part: NONE, span: hsp });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn max_lock(held: &[ranks_diag.HeldLock]) -> usize {
+    let mut best = NONE as usize;
+    for i in 0..held.len() {
+        if best == NONE as usize || held[i].rank >= held[best].rank { best = i; }
+    }
+    return best;
+}
+
+fn is_thread_call(g: &cg_meta_st.RankGraph, targets: &[u32]) -> bool {
+    for i in 0..targets.len() {
+        let u = targets[i] as usize;
+        if u >= g.ag.nodes() || g.ag.kind.as_slice()[u] != callgraph.NK_FN { continue; }
+        let d = g.ag.decl.as_slice()[u];
+        if d != NONE && (d == g.locks.threads[0] || d == g.locks.threads[1] || d == g.locks.threads[2]) { return true; }
+    }
+    return false;
+}
+
+fn emit_violation(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, g: &cg_meta_st.RankGraph, lp: &mir_locks.LockProg, own: &[u64], low: &[u64], skip: &[bool], tab: &mut types.Table, bfs: &mut ranks_diag.BfsScratch, seen: &mut ranks_diag.Seen, edges: &mut vec.Vec<u32>, callers: &mut vec.Vec<u32>, p: u32, sp: (u32, u32, u32), held: &ranks_diag.HeldLock, targets: &[u32], join: bool, case_name: &str) {
+    if targets.len() == 0 { return; }
+    let mut target = targets[0];
+    let mut best_low = low[target as usize];
+    for i in 1..targets.len() {
+        let tn = targets[i];
+        if low[tn as usize] < best_low {
+            best_low = low[tn as usize];
+            target = tn;
+        }
+    }
+    let (ok, end) = ranks_diag.chain(g, own, low, skip, bfs, target, held.rank, edges, callers);
+    if !ok { return; }
+    let rank = own[end as usize];
+    let (at_node, primary, has_inner) = ranks_diag.user_site(g, ds, md, lx, set, t, bfs, p, sp);
+    if !seen.insert(primary.0, primary.1, rank, held.rank) { return; }
+    let lock_ty = intern_acquired_ty(tab, &g.locks, &g.ag, end);
+    mem.swap(&mut sg.cx.tab, tab);
+    ranks_diag.emit_report(d, g, lp, sg, ds, md, nm, lx, set, t, at_node, primary, has_inner, lock_ty, rank, held, edges.as_slice(), callers.as_slice(), join, case_name);
+    mem.swap(&mut sg.cx.tab, tab);
+}
+
+fn emit_opaque(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, g: &cg_meta_st.RankGraph, lp: &mir_locks.LockProg, tab: &mut types.Table, bfs: &mut ranks_diag.BfsScratch, seen: &mut ranks_diag.Seen, p: u32, sp: (u32, u32, u32), held: &ranks_diag.HeldLock) {
+    let (at_node, primary, has_inner) = ranks_diag.user_site(g, ds, md, lx, set, t, bfs, p, sp);
+    if !seen.insert(primary.0, primary.1, 0u64, held.rank) { return; }
+    mem.swap(&mut sg.cx.tab, tab);
+    ranks_diag.emit_opaque(d, g, lp, sg, ds, md, nm, at_node, primary, has_inner, held);
+    mem.swap(&mut sg.cx.tab, tab);
+}
+
+fn call_tok_span(g: &cg_meta_st.RankGraph, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, p: u32, tok: u32) -> (u32, u32, u32) {
+    if tok != NONE && (tok as usize) < t.kind.len() { return modules.tok_span(lx, set, t, tok); }
+    return ranks_diag.node_decl_span(g, ds, md, lx, set, t, p);
+}
+
+fn drop_low_step(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, lx: &lex.Lexer, set: &source.SourceSet, fx: &tc_facts.Facts, lang_drop: u32, drop_name: u32, g: &cg_meta_st.RankGraph, low: &[u64], tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, st: &mut inst.St, root: u32) -> (u64, u32) {
+    let re = RankEnv.{ sg: sg, ds: ds, fl: fl, md: md, nm: nm, tree: tree, t: t, cut: cut, lx: lx, set: set, fx: fx, lang_drop: lang_drop, drop_name: drop_name };
+    return drop_low(&re, g, low, tab, tq, bk, st, root);
+}
+
+fn own_conflict_step(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, lx: &lex.Lexer, set: &source.SourceSet, fx: &tc_facts.Facts, lang_drop: u32, drop_name: u32, g: &cg_meta_st.RankGraph, low: &[u64], tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, st: &mut inst.St, root: u32, from_sp: (u32, u32, u32), pb: &mut mir_locks_st.PartBuf) -> (bool, u32, ranks_diag.HeldLock) {
+    let re = RankEnv.{ sg: sg, ds: ds, fl: fl, md: md, nm: nm, tree: tree, t: t, cut: cut, lx: lx, set: set, fx: fx, lang_drop: lang_drop, drop_name: drop_name };
+    return own_conflict(&re, g, low, tab, tq, bk, st, root, from_sp, pb);
+}
+
+pub fn check_with(d: &mut diag.Diags, lp: &mir_locks.LockProg, g: &cg_meta_st.RankGraph, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds) {
+    let n = g.ag.nodes();
+    let mut own = col.filled(n, NO_RANK);
+    let mut any_own = false;
+    for v in 0..n {
+        if g.ag.kind.as_slice()[v] != callgraph.NK_FN { continue; }
+        let (ok, r) = own_rank(sg, ds, &g.locks, g.ag.decl.as_slice()[v], g.ag.args(v as% u32));
+        if ok {
+            own.as_mut_slice()[v] = r;
+            any_own = true;
+        }
+    }
+    if !any_own { return; }
+
+    let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
+    let mut tq = mem.replace(&mut tc.tq, tc_traits.new(sg, ds, fl, md, nm));
+    let (lang_drop, drop_name) = inst.drop_words(ds, tc);
+    let skip = unused_drops(g, lp, &mut tab, lx, set, t);
+    let low = lowest(g, own.as_slice(), skip.as_slice());
+
+    let mut c_p = vec.Vec::<u32>.new();
+    let mut c_tok = vec.Vec::<u32>.new();
+    let mut c_to = vec.Vec::<u32>.new();
+    let mut tk_keys = vec.Vec::<u64>.new();
+    for ci in 0..g.calls.len() {
+        let c = g.calls.as_slice()[ci];
+        let p = cg_flow.fn_of_node(&g.ag, c.0);
+        if p == NONE || g.ag.kind.as_slice()[p as usize] != callgraph.NK_FN { continue; }
+        let decl = g.ag.decl.as_slice()[p as usize];
+        if lp.locks_of_decl.get(decl as u64) == NONE && decl != g.locks.get_or_init { continue; }
+        c_p.push(p);
+        c_tok.push(c.1);
+        c_to.push(c.2);
+        tk_keys.push(search.pair(c.1, c.2));
+    }
+    let pk1 = sort.sort_perm(tk_keys.as_slice());
+    let mut p_keys = vec.Vec::<u64>.with_capacity(pk1.len());
+    for i in 0..pk1.len() { p_keys.push(c_p.as_slice()[pk1.as_slice()[i] as usize] as u64); }
+    let pk2 = sort.sort_perm(p_keys.as_slice());
+    let mut sc_p = vec.Vec::<u32>.with_capacity(pk2.len());
+    let mut sc_tok = vec.Vec::<u32>.with_capacity(pk2.len());
+    let mut sc_to = vec.Vec::<u32>.with_capacity(pk2.len());
+    for i in 0..pk2.len() {
+        let idx_c = pk1.as_slice()[pk2.as_slice()[i] as usize] as usize;
+        sc_p.push(c_p.as_slice()[idx_c]);
+        sc_tok.push(c_tok.as_slice()[idx_c]);
+        sc_to.push(c_to.as_slice()[idx_c]);
+    }
+
+    let mut nodes_raw = vec.Vec::<u64>.new();
+    for i in 0..sc_p.len() {
+        if i == 0 || sc_p.as_slice()[i] != sc_p.as_slice()[i - 1] { nodes_raw.push(sc_p.as_slice()[i] as u64); }
+    }
+    for i in 0..n {
+        if g.ag.kind.as_slice()[i] == callgraph.NK_FN && lp.locks_of_decl.get(g.ag.decl.as_slice()[i] as u64) != NONE {
+            nodes_raw.push(i as u64);
+        }
+    }
+    let np = sort.sort_perm(nodes_raw.as_slice());
+    let mut nodes = vec.Vec::<u32>.with_capacity(np.len());
+    for i in 0..np.len() {
+        let v = nodes_raw.as_slice()[np.as_slice()[i] as usize] as% u32;
+        if nodes.len() == 0 || nodes.as_slice()[nodes.len() - 1] != v { nodes.push(v); }
+    }
+
+    let mut st = inst.St.new(tab.len(), ds);
+    let mut bfs = ranks_diag.BfsScratch.new(n);
+    let mut seen = ranks_diag.Seen.new();
+    let mut edges = vec.Vec::<u32>.new();
+    let mut callers = vec.Vec::<u32>.new();
+    let mut pb = mir_locks_st.PartBuf.new();
+    let mut held = vec.Vec::<ranks_diag.HeldLock>.new();
+    let mut any_locks = vec.Vec::<ranks_diag.HeldLock>.new();
+    let mut site_map = umap.Map.new();
+    let mut known_calls = umap.Map.new();
+    let mut tgts = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    let mut ci_pos: usize = 0;
+
+    for ni in 0..nodes.len() {
+        let p = nodes.as_slice()[ni];
+        let decl = g.ag.decl.as_slice()[p as usize];
+        let args = g.ag.args(p);
+        let bl_i = lp.locks_of_decl.get(decl as u64);
+        site_map.reset();
+        known_calls.reset();
+        any_locks.clear();
+        if bl_i != NONE {
+            let bi = bl_i as usize;
+            let s0 = lp.bl_site_lo.as_slice()[bi] as usize;
+            let s1 = lp.bl_site_hi.as_slice()[bi] as usize;
+            // Reverse so the last AT_CALL for a token wins, matching Stage0 collect.
+            let mut si = s1;
+            while si > s0 {
+                si = si - 1;
+                if lp.s_kind.as_slice()[si] == mir_locks.AT_CALL {
+                    let _ = site_map.insert(lp.s_val.as_slice()[si] as u64, si as% u32);
+                }
+            }
+            let kc = lp.bl_calls.row(bi);
+            for ki in 0..kc.len() { let _ = known_calls.insert(kc[ki] as u64, 1); }
+            let a0 = lp.bl_any_lo.as_slice()[bi] as usize;
+            let a1 = lp.bl_any_hi.as_slice()[bi] as usize;
+            resolve_held(lp, g, &mut tab, &mut tq, args, a0, a1, &mut pb, &mut any_locks);
+        }
+        let has_once = decl == g.locks.get_or_init && g.locks.get_or_init != NONE && own.as_slice()[p as usize] != NO_RANK;
+        let once_lock = if has_once then ranks_diag.HeldLock.{
+            rank: own.as_slice()[p as usize],
+            ty: intern_acquired_ty(&mut tab, &g.locks, &g.ag, p),
+            lp_part: NONE,
+            span: decls.span(ds, md, lx, set, t, decl),
+        } else ranks_diag.HeldLock.{ rank: 0, ty: NONE, lp_part: NONE, span: (NONE, 0, 0) };
+
+        while ci_pos < sc_p.len() && sc_p.as_slice()[ci_pos] < p { ci_pos = ci_pos + 1; }
+        while ci_pos < sc_p.len() && sc_p.as_slice()[ci_pos] == p {
+            let tok = sc_tok.as_slice()[ci_pos];
+            tgts.clear();
+            let mut min_low = NO_RANK;
+            while ci_pos < sc_p.len() && sc_p.as_slice()[ci_pos] == p && sc_tok.as_slice()[ci_pos] == tok {
+                let tg = sc_to.as_slice()[ci_pos];
+                tgts.push(tg);
+                if low.as_slice()[tg as usize] < min_low { min_low = low.as_slice()[tg as usize]; }
+                ci_pos = ci_pos + 1;
+            }
+            if min_low == NO_RANK { continue; }
+            let mut sp = (NONE, 0u32, 0u32);
+            held.clear();
+            if has_once {
+                held.push(once_lock);
+                sp = call_tok_span(g, ds, md, lx, set, t, p, tok);
+            } else {
+                let si_val = site_map.get(tok as u64);
+                if si_val != NONE {
+                    let si = si_val as usize;
+                    resolve_held(lp, g, &mut tab, &mut tq, args, lp.sh_lo.as_slice()[si] as usize, lp.sh_hi.as_slice()[si] as usize, &mut pb, &mut held);
+                    sp = (lp.s_file.as_slice()[si], lp.s_start.as_slice()[si], lp.s_size.as_slice()[si]);
+                } else if known_calls.get(tok as u64) != NONE {
+                    continue;
+                } else {
+                    for ai in 0..any_locks.len() { held.push(any_locks.as_slice()[ai]); }
+                    sp = call_tok_span(g, ds, md, lx, set, t, p, tok);
+                }
+            }
+            let top_i = max_lock(held.as_slice());
+            if top_i == NONE as usize { continue; }
+            let top = held.as_slice()[top_i];
+            if min_low > top.rank { continue; }
+            let join = is_thread_call(g, tgts.as_slice());
+            emit_violation(d, sg, ds, md, nm, lx, set, t, g, lp, own.as_slice(), low.as_slice(), skip.as_slice(), &mut tab, &mut bfs, &mut seen, &mut edges, &mut callers, p, sp, &top, tgts.as_slice(), join, "");
+        }
+
+        if bl_i == NONE { continue; }
+        let bi = bl_i as usize;
+        let dead = ranks_diag.build_dead_sites(sg, ds, md, fl, nm, tree, lx, set, t, cut, &tc.fx, decl, g.taken.row(p as usize));
+        let s0 = lp.bl_site_lo.as_slice()[bi] as usize;
+        let s1 = lp.bl_site_hi.as_slice()[bi] as usize;
+
+        for si in s0..s1 {
+            if lp.s_kind.as_slice()[si] != mir_locks.AT_JOIN { continue; }
+            let scp = (lp.s_jfile.as_slice()[si], lp.s_jstart.as_slice()[si], lp.s_jsize.as_slice()[si]);
+            if dead.holds(scp) { continue; }
+            resolve_held(lp, g, &mut tab, &mut tq, args, lp.sh_lo.as_slice()[si] as usize, lp.sh_hi.as_slice()[si] as usize, &mut pb, &mut held);
+            let top_i = max_lock(held.as_slice());
+            if top_i == NONE as usize { continue; }
+            let top = held.as_slice()[top_i];
+            kids.clear();
+            let mut min_low = NO_RANK;
+            for c in 0..n {
+                if g.ag.kind.as_slice()[c] != callgraph.NK_CLOSURE || g.ag.up.as_slice()[c] != p { continue; }
+                let ctok = g.ag.tok.as_slice()[c];
+                if ctok == NONE || t.kind.as_slice()[ctok as usize] != terminals.T_KW_SPAWN { continue; }
+                let csp = modules.tok_span(lx, set, t, ctok);
+                if csp.0 == scp.0 && csp.1 >= scp.1 && csp.1 < scp.1 + scp.2 && !dead.holds(csp) {
+                    kids.push(c as% u32);
+                    if low.as_slice()[c] < min_low { min_low = low.as_slice()[c]; }
+                }
+            }
+            if min_low <= top.rank {
+                let jsp = (lp.s_file.as_slice()[si], lp.s_start.as_slice()[si], lp.s_size.as_slice()[si]);
+                emit_violation(d, sg, ds, md, nm, lx, set, t, g, lp, own.as_slice(), low.as_slice(), skip.as_slice(), &mut tab, &mut bfs, &mut seen, &mut edges, &mut callers, p, jsp, &top, kids.as_slice(), true, "");
+            }
+        }
+
+        for si in s0..s1 {
+            if lp.s_kind.as_slice()[si] != mir_locks.AT_DROP { continue; }
+            let dsp = (lp.s_file.as_slice()[si], lp.s_start.as_slice()[si], lp.s_size.as_slice()[si]);
+            if dead.holds(dsp) { continue; }
+            let raw_ty = lp.s_val.as_slice()[si];
+            let ty = if raw_ty == NONE || raw_ty == types.ERR then NONE else if args.len() > 0 then subst_or_none(&mut tab, raw_ty, args) else raw_ty;
+
+            resolve_held(lp, g, &mut tab, &mut tq, args, lp.sh_lo.as_slice()[si] as usize, lp.sh_hi.as_slice()[si] as usize, &mut pb, &mut held);
+            let top_i = max_lock(held.as_slice());
+            if top_i != NONE as usize {
+                let top = held.as_slice()[top_i];
+                let (dlow, dnode) = if ty != NONE then drop_low_step(sg, ds, fl, md, nm, tree, t, cut, lx, set, &tc.fx, lang_drop, drop_name, g, low.as_slice(), &mut tab, &mut tq, bk, &mut st, ty) else (0u64, NONE);
+                if dlow <= top.rank {
+                    if dnode != NONE {
+                        let darr = [dnode];
+                        emit_violation(d, sg, ds, md, nm, lx, set, t, g, lp, own.as_slice(), low.as_slice(), skip.as_slice(), &mut tab, &mut bfs, &mut seen, &mut edges, &mut callers, p, dsp, &top, &darr, false, "drop");
+                    } else {
+                        emit_opaque(d, sg, ds, md, nm, lx, set, t, g, lp, &mut tab, &mut bfs, &mut seen, p, dsp, &top);
+                    }
+                }
+            }
+
+            if !lp.s_has_own.as_slice()[si] { continue; }
+            let fsp = (lp.s_own_file.as_slice()[si], lp.s_own_start.as_slice()[si], lp.s_own_size.as_slice()[si]);
+            if ty == NONE {
+                let any_i = max_lock(any_locks.as_slice());
+                if any_i != NONE as usize {
+                    let top_a = any_locks.as_slice()[any_i];
+                    emit_opaque(d, sg, ds, md, nm, lx, set, t, g, lp, &mut tab, &mut bfs, &mut seen, p, dsp, &top_a);
+                }
+                continue;
+            }
+            let (found, step_n, lk) = own_conflict_step(sg, ds, fl, md, nm, tree, t, cut, lx, set, &tc.fx, lang_drop, drop_name, g, low.as_slice(), &mut tab, &mut tq, bk, &mut st, ty, fsp, &mut pb);
+            if found {
+                if step_n != NONE {
+                    let sarr = [step_n];
+                    emit_violation(d, sg, ds, md, nm, lx, set, t, g, lp, own.as_slice(), low.as_slice(), skip.as_slice(), &mut tab, &mut bfs, &mut seen, &mut edges, &mut callers, p, dsp, &lk, &sarr, false, "own");
+                } else {
+                    emit_opaque(d, sg, ds, md, nm, lx, set, t, g, lp, &mut tab, &mut bfs, &mut seen, p, dsp, &lk);
+                }
+            }
+        }
+    }
+
+    mem.swap(&mut sg.cx.tab, &mut tab);
+    mem.swap(&mut tc.tq, &mut tq);
+}
+
+// Whether `g` holds an unmarked call cycle (`E1402`) or closure cycle (`E1409`) that stops
+// the pipeline before the lock-rank pass.
+fn has_cycle_error(g: &cg_meta_st.RankGraph, ds: &decls.Decls) -> bool {
+    for s in 0..g.sd.scc_count() {
+        if !g.sd.is_cycle.as_slice()[s] || g.sd.scc_drop.as_slice()[s] { continue; }
+        let ms = g.sd.scc(s as% u32);
+        let mut glue = false;
+        for j in 0..ms.len() {
+            let k = g.ag.kind.as_slice()[ms[j] as usize];
+            if k == callgraph.NK_CLOSURE { return true; }
+            if k == callgraph.NK_GLUE { glue = true; }
+        }
+        for j in 0..ms.len() {
+            let v = ms[j] as usize;
+            if g.ag.kind.as_slice()[v] != callgraph.NK_FN || (glue && g.ag.lib.as_slice()[v]) { continue; }
+            let d = g.ag.decl.as_slice()[v];
+            if d != NONE && ds.flags.as_slice()[d as usize] & decls.F_REC == 0 { return true; }
+        }
+    }
+    return false;
+}
+
+// Runs module-wide lock-rank checking over pre-scanned `lp` (`mir_locks.scan_program`).
+pub fn check_locks(d: &mut diag.Diags, lp: &mir_locks.LockProg, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) {
+    let g = cg_meta.build(sg, ds, fl, md, nm, t, cut, tree, tc, bk, x86);
+    if !has_cycle_error(&g, ds) {
+        check_with(d, lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk);
+    }
+}
+
+// Runs whole-program lock-rank checking over built MIR (`m`, `dg`) and borrow-checker `bk`/`ek`.
+pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, ek: &bkinds_ext.ExtKinds, m: &mir.Mir, dg: &mir_ext.MirDiag, x86: bool) {
+    let kt = known_guard(fl, md, ds, nm);
+    let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, kt);
+    check_locks(d, &lp, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk, x86);
+}
+
+pub fn known_guard(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> u32 {
+    return cg_meta_st.find_locks(fl, md, ds, nm).guard;
+}

@@ -9,6 +9,7 @@
 // at every exit, the uses on paths that never leave; closures with statics and `match`
 // bindings; and a fn still refused (a closure in a guard), with its reason.
 import mir;
+import test_kit;
 import test_mir_for;
 import text;
 import std.debug;
@@ -169,5 +170,9 @@ test fn closures_with_other_forms() {
 
 test fn refused_closures() {
     let r = test_mir_for.build_loops(SRC);
-    debug.assert(test_mir_for.refused_for(&r, "r_guard_closure", mir.Q_CLOSURE), "a closure in a guard refuses the fn");
+    let d = test_mir_for.decl_of(&r, "r_guard_closure");
+    let b = r.m.of_decl.as_slice()[d as usize] as usize;
+    let s = sections_of(&r, d);
+    debug.assert(r.m.state.as_slice()[b] == mir.S_OK && test_kit.has(s.as_slice(), " ok\n"), "a closure in a guard builds its own body");
+    debug.assert(test_kit.has(s.as_slice(), ".0 ") && test_kit.has(s.as_slice(), " ok\n"), "a closure in a guard builds its nested body");
 }

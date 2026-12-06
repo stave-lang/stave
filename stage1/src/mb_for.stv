@@ -262,7 +262,8 @@ impl mb.Builder {
 
     // The loop leaves its scope; the frame is done.
     fn for_end(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        self.pop_scope(x, m);
+        let f = self.f_n.as_slice()[top] as usize;
+        self.pop_scope_span(x, m, x.tree.tok.as_slice()[f], self.last_tok(x, f));
         self.fs.w.truncate(self.f_a.as_slice()[top] as usize);
         self.pop_frame();
     }
@@ -445,7 +446,7 @@ impl mb.Builder {
             let _ = self.put_temp(x, m, mir.RV_USE, 1, et, iter);
             self.bind_top(x, m, pat, iter, false, false);
         } else if is_elems(kind) && chunk && fl & FL_REF != 0 {
-            if self.chunk_ref_bind(x, m, top, fl & FL_MUT != 0, self.fw(top, W_VT), n) { self.bind_top(x, m, pat, iter, false, true); }
+            if self.chunk_ref_bind_span(x, m, top, fl & FL_MUT != 0, self.fw(top, W_VT), n, x.tree.tok.as_slice()[pat], self.last_tok(x, pat)) { self.bind_top(x, m, pat, iter, false, true); }
         } else if is_elems(kind) && self.fw(top, W_DK) != DK_NONE && !chunk {
             // an element of a reference source is borrowed
             self.put_place(top, W_EL);
@@ -462,7 +463,10 @@ impl mb.Builder {
             // an element of the owned array: the binding takes it; one the pattern does not
             // move is this iteration's value, dropped where the body ends or is left
             self.put_place(top, W_EL);
+            let prev_oe = self.diag.owned_elem;
+            self.diag.owned_elem = self.fw(top, W_EL);
             self.bind_top(x, m, pat, iter, true, false);
+            self.diag.owned_elem = prev_oe;
             let et = self.fw(top, W_EL + 3);
             if self.open() && self.needs_drop(x, et) && !self.pattern_moves(x, pat) { let _ = self.own_item(x, m, top, et, n, false); }
         } else {
@@ -515,9 +519,9 @@ impl mb.Builder {
     // A reference chunk binding over the element place (`&mut`: mutable; vt the vector type) at
     // row n: the element borrowed, the chunk behind it loaded into a local of the innermost
     // scope, which is borrowed; that borrow goes on the value stack. False when it never comes.
-    fn chunk_ref_bind(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, mutable: bool, vt: u32, n: u32) -> bool {
+    fn chunk_ref_bind_span(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, mutable: bool, vt: u32, n: u32, sa: u32, sb: u32) -> bool {
         self.put_place(top, W_EL);
-        let _ = self.borrow(x, m, n as usize, mutable, false);
+        let _ = self.borrow_span(x, m, n as usize, mutable, false, sa, sb);
         let j = self.v_tag.len() - 1;
         if self.v_tag.as_slice()[j] != mb.V_PLACE {
             self.pop_value();
@@ -532,21 +536,28 @@ impl mb.Builder {
         let (cl, cp, cn, ct) = (self.v_local.as_slice()[j], self.v_plo.as_slice()[j], self.v_pn.as_slice()[j], self.v_ty.as_slice()[j]);
         self.pop_value();
         let c = self.named_local(m, vt, mir.R_ANON, NONE, if mutable then mir.LF_MUT else 0u16);
+        self.diag.set_local_span(self.body, c, sa, sb);
         self.sc_local.push(c);
         self.op_of_place(x, m, cl, cp, cn, ct, n, false);
-        let _ = self.assign(m, n, c, 0, 0, vt, true, mir.RV_USE, 1);
+        self.pending_span(sa, sb);
+        let st = self.assign(m, n, c, 0, 0, vt, true, mir.RV_USE, 1);
+        self.stmt_span(st, sa, sb);
         let words = [c, cl, cp, cn, ct, if mutable then 1u32 else 0u32, n];
         self.fs.chunks.extend_from_slice(&words[0..CB]);
         self.value(mb.V_PLACE, c, 0, 0, vt);
-        let _ = self.borrow(x, m, n as usize, mutable, false);
+        let _ = self.borrow_span(x, m, n as usize, mutable, false, sa, sb);
         if self.v_tag.as_slice()[self.v_tag.len() - 1] == mb.V_PLACE { return true; }
         self.pop_value();
         return false;
     }
 
+    pub fn chunk_write_back(&mut self, m: &mut mir.Mir, l: u32) {
+        self.chunk_write_back_span(m, l, NONE, NONE);
+    }
+
     // Local l's block is left: when l holds a reference chunk binding's chunk, a `&mut` one is
     // stored back into the sequence, a `&` one read there (its loan lasts the block).
-    pub fn chunk_write_back(&mut self, m: &mut mir.Mir, l: u32) {
+    pub fn chunk_write_back_span(&mut self, m: &mut mir.Mir, l: u32, sa: u32, sb: u32) {
         let mut k: usize = 0;
         while k < self.fs.chunks.len() && self.fs.chunks.as_slice()[k] != l {
             k = k + CB;
@@ -556,9 +567,12 @@ impl mb.Builder {
         let (cl, cp, cn, ct, mutable, n) = (w[k + 1], w[k + 2], w[k + 3], w[k + 4], w[k + 5] == 1, w[k + 6]);
         if mutable {
             self.pending(mir.O_CONST, 0, 0, 0, NONE, n);
-            let _ = self.assign(m, n, cl, cp, cn, ct, false, mir.RV_USE, 1);
+            if sa != NONE { self.pending_span(sa, sb); }
+            let st = self.assign(m, n, cl, cp, cn, ct, false, mir.RV_USE, 1);
+            if sa != NONE { self.stmt_span(st, sa, sb); }
         } else {
             self.pending(mir.O_COPY, cl, cp, cn, ct, n);
+            if sa != NONE { self.pending_span(sa, sb); }
             self.use_stmt(m, mir.K_READ, n);
         }
     }
@@ -566,7 +580,8 @@ impl mb.Builder {
     // The body is done: the binding's scope ends, the loop closes, and the tail clause (over
     // elements only) starts at the exit; it may run or not.
     fn for_exit(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        self.pop_scope(x, m);
+        let close = self.last_tok(x, self.fw(top, W_BODY) as usize);
+        self.pop_scope_span(x, m, close, close);
         let head = self.fw(top, W_HEAD);
         let exit = self.fw(top, W_EXIT);
         self.goto(head);
@@ -611,15 +626,22 @@ impl mb.Builder {
             if consteval.kind(x.tree, b) != K_TAIL_BIND { continue; }
             let l = self.binding_local(x, m, b, true);
             let lt = self.local_ty(m, l);
+            let tsa = x.tree.tok.as_slice()[b];
+            let tsb = self.last_tok(x, b);
             if i == 0 && referent(x, lt) != NONE {
-                if self.chunk_ref_bind(x, m, top, is_mut_ref(x, lt), referent(x, lt), n) && self.operand(x, m, n as usize, true) { let _ = self.assign(m, b as% u32, l, 0, 0, lt, true, mir.RV_USE, 1); }
+                if self.chunk_ref_bind_span(x, m, top, is_mut_ref(x, lt), referent(x, lt), n, tsa, tsb) && self.operand(x, m, n as usize, true) {
+                    let st = self.assign(m, b as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+                    self.stmt_span(st, tsa, tsb);
+                }
             } else {
                 if i == 0 {
                     self.place_operand(x, m, top, W_EL, n, false);
+                    self.pending_span(tsa, tsb);
                     self.use_stmt(m, mir.K_READ, n);
                 }
                 self.pending(mir.O_CONST, 0, 0, 0, NONE, b as% u32);
-                let _ = self.assign(m, b as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+                let st = self.assign(m, b as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+                self.stmt_span(st, tsa, tsb);
             }
             i = i + 1;
         }
@@ -630,7 +652,9 @@ impl mb.Builder {
 
     // The tail's block is done: its scope ends, a `tail scalar` loop closes, the paths meet.
     fn tail_end(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        self.pop_scope(x, m);
+        let tb = consteval.child(x.tree, self.base, self.fw(top, W_TAIL) as usize, K_BLOCK);
+        let close = if tb != NONE then self.last_tok(x, tb as usize) else NONE;
+        self.pop_scope_span(x, m, close, close);
         if self.fw(top, W_FLAGS) & FL_SCALAR != 0 {
             let th = self.fw(top, W_THEAD);
             let tx = self.fw(top, W_TEXIT);

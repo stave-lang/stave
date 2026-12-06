@@ -3,7 +3,7 @@
 // it keeps on the GPU.
 //
 // Command line (a subset of stage0's): `stage1 build|check [PATH]
-// [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,lir,diags --dump-dir DIR] [--diagnostics human|json]
+// [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,lir,diags --dump-dir DIR] [--diagnostics human|json]
 // [--target T] [-o OUT]`, `stage1 fmt [PATH...] [--check]` (`fmt_cmd`), `stage1 loops [PKG_DIR]
 // [--target T] [--json] [--all]` (`loops_cmd`), `stage1 ir check|fmt FILE`, and
 // `stage1 ir opt --dump=inline [--limit NAME=N]... FILE` (`ir_cmd`). PATH (default `.`) is a
@@ -11,25 +11,26 @@
 // covers it, its path dependencies, and the shipped `std` and `runtime` from the library
 // directory (`$STAVE_STD_DIR`, else next to the binary as for stage0). It writes the requested dumps as `DIR/STAGE.txt` (contracts/stage-gates.md), byte for
 // byte stage0's for the stages stage1 has, and prints its diagnostics to stderr in stage0's text
-// (or JSON lines); with the `diags` dump it also writes `DIR/diags.undecided`, the fns whose
-// E0502 reports it does not decide (`diag_moved`). `-o` is accepted and unused: no code is
+// (or JSON lines). `-o` is accepted and unused: no code is
 // generated yet. A `sigs` or `kinds`
 // dump whose signatures need a const form stage1 does not evaluate yet is not written; one line
 // on stderr says so. The `lir` dump lowers the program (only it does; `lw`): not written when
 // the program has an error diagnostic, and while lowering is partial the fns it does not lower
 // are marked `?` in it (`dump_lir`). Exit codes: 0 done,
 // 1 an error diagnostic, 2 usage (or a valid program lowering refuses), 3 internal error (a
-// diagnostic the registry cannot build, a fault of lowering).
+// diagnostic the registry cannot build, a borrowck dataflow failure, a fault of lowering).
 import bkinds;
+import bkinds_ext;
 import callgraph;
 import captures;
 import consteval;
 import decls;
 import diag;
+import diag_borrow;
+import diag_borrow_sub;
 import diag_effects;
 import diag_lex;
 import diag_manifest;
-import diag_moved;
 import diag_names;
 import diag_kinds;
 import diag_sigs;
@@ -37,6 +38,8 @@ import diag_out;
 import diag_syn;
 import diag_tc;
 import dump;
+import dump_borrow;
+import dump_flow;
 import dump_lir;
 import dump_mir;
 import dup_cmd;
@@ -54,9 +57,15 @@ import lw;
 import lw_known;
 import lw_sub;
 import mb;
+import mir;
+import mir_check;
+import mir_ext;
+import mir_loans;
+import mir_locks;
 import modules;
 import parse;
 import paths;
+import ranks;
 import recursion;
 import resdiag;
 import resolve;
@@ -87,6 +96,7 @@ struct Cli {
     dump: string.String,
     dump_dir: string.String,
     target: string.String,
+    is_build: bool,
     json: bool,
     want_tokens: bool,
     want_items: bool,
@@ -97,8 +107,14 @@ struct Cli {
     want_kinds: bool,
     want_types: bool,
     want_mir: bool,
+    want_flow: bool,
+    want_borrow: bool,
     want_lir: bool,
     want_diags: bool,
+}
+
+fn default_cli(target: &str, is_build: bool, json: bool) -> Cli {
+    return Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str(target), is_build: is_build, json: json, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_flow: false, want_borrow: false, want_lir: false, want_diags: false };
 }
 
 fn arg(i: usize) -> string.String {
@@ -118,9 +134,11 @@ fn parse_args(cli: &mut Cli) -> Result<(), string.String> {
     let n = env.count();
     if n < 2 { return Result.Err(string.String.from_str("usage: stage1 build|check [PATH] [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,lir,diags --dump-dir DIR]")); }
     let cmd = arg(1);
-    if !text.eq_str(cmd.as_bytes(), "build") && !text.eq_str(cmd.as_bytes(), "check") {
+    let is_build = text.eq_str(cmd.as_bytes(), "build");
+    if !is_build && !text.eq_str(cmd.as_bytes(), "check") {
         return Result.Err(f"unknown command `{cmd}` (stage1 runs build and check)");
     }
+    cli.is_build = is_build;
     let mut root_set = false;
     let mut i: usize = 2;
     while i < n {
@@ -186,6 +204,10 @@ fn parse_args(cli: &mut Cli) -> Result<(), string.String> {
                 cli.want_types = true;
             } else if text.eq_str(st.as_bytes(), "mir") {
                 cli.want_mir = true;
+            } else if text.eq_str(st.as_bytes(), "flow") {
+                cli.want_flow = true;
+            } else if text.eq_str(st.as_bytes(), "borrow") {
+                cli.want_borrow = true;
             } else if text.eq_str(st.as_bytes(), "lir") {
                 cli.want_lir = true;
             } else if text.eq_str(st.as_bytes(), "diags") {
@@ -208,12 +230,406 @@ fn write_dump(dir: &str, name: &str, bytes: &[u8]) -> i32 {
     return fmt_cmd.EXIT_OK;
 }
 
+fn mir_refused(m: &mir.Mir) -> bool {
+    for b in 0..m.bodies() {
+        let st = m.state.as_slice()[b];
+        if st == mir.S_ERROR || st == mir.S_UNSUPPORTED || st == mir.S_INTERNAL { return true; }
+    }
+    return false;
+}
+
+// Whether the root package is a binary whose root module lacks `fn main` (`E0108`).
+fn missing_main(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> bool {
+    for p in 0..fl.pkg_root.len() {
+        if !fl.pkg_root.as_slice()[p] { continue; }
+        if fl.pkg_lib.as_slice()[p] || fl.pkg_builtin.as_slice()[p] { return false; }
+        if p >= md.pkg_root_mod.len() { return false; }
+        let rm = md.pkg_root_mod.as_slice()[p];
+        if rm == modules.NONE { return false; }
+        let sym = modules.lookup(&nm.tab, mem.str_bytes("main"));
+        if sym == modules.NONE { return true; }
+        let d = ds.module_item(rm, sym);
+        return d == modules.NONE || ds.kind.as_slice()[d as usize] != decls.DK_FN;
+    }
+    return false;
+}
+
+fn compile_loaded(cli: &Cli, target: &files.Target, fl: &files.FileList, set: &source.SourceSet, rdir: &str, emit_stderr: bool) -> (i32, vec.Vec<u8>) {
+    let lx = lex.Lexer.new();
+    let mut toks = lex.Tokens.new();
+    for f in 0..set.files() {
+        lx.lex_file(set.file(f), &mut toks);
+    }
+    let mut d = diag.Diags.new();
+    diag_lex.unreadable(&mut d, set);
+    diag_manifest.manifests(&mut d, fl, set.files());
+    diag_lex.lexical(&mut d, &toks, set);
+    let cut = items.build(&lx, set, &toks);
+    let tree = parse.build(set, &toks, &cut);
+    diag_syn.syntactic(&mut d, &lx, set, &toks, &cut, &tree);
+    let nm = intern.build(set, &toks, fl);
+    let mut rows = resdiag.Rows.new();
+    let md = modules.build(fl, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
+    let ds = decls.build(&md, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
+    let res = resolve.build(&md, &ds, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
+    diag_names.names(&mut d, &rows, &md, &ds, &nm, set);
+    let mut sg = sigs.build(fl, &md, &ds, &nm, set, &toks, &cut, &tree, &res);
+    // past the type budget nothing after the signatures runs (no `kinds`, `types`, `mir` dump;
+    // no `sigs` when it passed in the signatures, cut there), and no diagnostic of the signatures
+    // is reported: only the E0902
+    let past = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
+    let over = past != holds.OVER_NONE;
+    if !over {
+        diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, set, &toks, &cut);
+        diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, fl, &lx, set, &toks, &tree);
+    }
+    // Kinds, then the body checker (it extends the kinds' type table), when every signature's
+    // const forms are evaluated. The body checker evaluates const forms of its own, so whether
+    // the signatures need one stage1 does not evaluate is read before it runs.
+    let sigs_ok = sg.cx.skip == consteval.CV_NONE;
+    let mut kd: Option<kinds.Kinds> = Option.None;
+    let mut tc: Option<tc_rows.Typeck> = Option.None;
+    let mut typing = vec.Vec::<u64>.new();
+    // the bytes and alignment of each type `kinds` laid out, for the call graph
+    let mut sizes = vec.Vec::<u64>.new();
+    let mut aligns = vec.Vec::<u64>.new();
+    if sigs_ok && !over {
+        let (_, order) = dump.sigs_order(&sg, &ds);
+        let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
+        diag_kinds.const_drops(&mut d, &k, order.as_slice(), &sg, &ds, &nm, &lx, set, &toks, &tree);
+        let (sz, al) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+        sizes = sz;
+        aligns = al;
+        kd = Option.Some(k);
+        let x86 = target.alias.as_bytes()[0] == 120;
+        let base = sigs.baseline(target.name.as_bytes());
+        let mut c = typeck.build(&mut sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, x86, base);
+        c.fx.name_errors(&rows, &ds, &toks, &tree);
+        diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
+        testgen.check_tests(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
+        typing = holds.typing_errors(&c, &ds, &tree);
+        tc = Option.Some(c);
+    }
+    // after the body checker: it evaluates const forms too
+    if !over {
+        holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree, typing.as_slice());
+        diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
+    }
+    let ft = diag_out.file_table(fl, rdir);
+    if cli.dump_dir.len() > 0 {
+        match io.create_dir_all(cli.dump_dir.as_str()) {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                let dir = cli.dump_dir.as_str();
+                return (usage(f"cannot create {dir}: {e}"), vec.Vec::<u8>.new());
+            }
+        }
+        if cli.want_tokens {
+            let out = dump.tokens(&lx, &toks);
+            let code = write_dump(cli.dump_dir.as_str(), "tokens.txt", out.as_slice());
+            if code != fmt_cmd.EXIT_OK { return (code, vec.Vec::<u8>.new()); }
+        }
+        if cli.want_items {
+            let out = dump.items_txt(&cut, &tree);
+            let code = write_dump(cli.dump_dir.as_str(), "items.txt", out.as_slice());
+            if code != fmt_cmd.EXIT_OK { return (code, vec.Vec::<u8>.new()); }
+        }
+        if cli.want_ast {
+            let out = dump.ast_txt(&cut, &tree, &toks);
+            let code = write_dump(cli.dump_dir.as_str(), "ast.txt", out.as_slice());
+            if code != fmt_cmd.EXIT_OK { return (code, vec.Vec::<u8>.new()); }
+        }
+        if cli.want_strings {
+            let out = dump.strings_txt(&nm.tab);
+            let code = write_dump(cli.dump_dir.as_str(), "strings.txt", out.as_slice());
+            if code != fmt_cmd.EXIT_OK { return (code, vec.Vec::<u8>.new()); }
+        }
+        if cli.want_names {
+            let out = dump.names_txt(&res);
+            let code = write_dump(cli.dump_dir.as_str(), "names.txt", out.as_slice());
+            if code != fmt_cmd.EXIT_OK { return (code, vec.Vec::<u8>.new()); }
+        }
+        // past the type budget in the signatures they are cut where the count passed: not written
+        if cli.want_sigs && past != holds.OVER_SIGS {
+            if !sigs_ok {
+                if emit_stderr { io.eprint("stage1: sigs.txt not written: a signature needs a const form stage1 does not evaluate\n"); }
+            } else {
+                let out = dump.sigs_txt(&sg, &ds, &md);
+                let code = write_dump(cli.dump_dir.as_str(), "sigs.txt", out.as_slice());
+                if code != fmt_cmd.EXIT_OK { return (code, vec.Vec::<u8>.new()); }
+            }
+        }
+        if cli.want_kinds {
+            match &kd {
+                Option.Some(k) => {
+                    let out = dump.kinds_txt(k);
+                    let code = write_dump(cli.dump_dir.as_str(), "kinds.txt", out.as_slice());
+                    if code != fmt_cmd.EXIT_OK { return (code, vec.Vec::<u8>.new()); }
+                }
+                Option.None => {}
+            }
+        }
+        if cli.want_types {
+            match &tc {
+                Option.Some(c) => {
+                    let out = dump.types_txt(c, &sg.cx.tab, &tree);
+                    let code = write_dump(cli.dump_dir.as_str(), "types.txt", out.as_slice());
+                    if code != fmt_cmd.EXIT_OK { return (code, vec.Vec::<u8>.new()); }
+                }
+                Option.None => {}
+            }
+        }
+    }
+    // The MIR, borrow checking, and the lowered module's text (`lw`: when asked for and the
+    // program has no error diagnostic). The kinds of the bodies' types grow the type table, so
+    // it is built after every dump that numbers types.
+    let mut mir_out: Option<vec.Vec<u8>> = Option.None;
+    let mut flow_out: Option<vec.Vec<u8>> = Option.None;
+    let mut borrow_out: Option<vec.Vec<u8>> = Option.None;
+    let mut lir_out: Option<vec.Vec<u8>> = Option.None;
+    let mut lir_state = lw.S_OK;
+    let mut lir_msg = vec.Vec::<u8>.new();
+    let mut borrow_unsolved = false;
+    match &mut tc {
+        Option.Some(c) => {
+            let x86 = target.alias.as_bytes()[0] == 120;
+            let st = stmts.build(&nm, &toks, &cut, &tree);
+            let cp = captures.build(&sg, &ds, set, &toks, &cut, &tree, c);
+            let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
+            // the call graph reads the kinds of the bodies' types (drop glue)
+            let cg = callgraph.build_all(&sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+            recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
+            let (mut m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, set);
+            if cli.want_mir { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
+            let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
+            let want_dumps = cli.want_flow || cli.want_borrow;
+            let nbodies = m.bodies();
+            let mut ck = if want_dumps then vec.Vec::<mir_check.CheckOut>.with_capacity(nbodies) else vec.Vec::<mir_check.CheckOut>.new();
+            let bsrc = diag_borrow_sub.Src.{ m: &m, md: &dg, ek: &ek, ds: &ds, nm: &nm, tab: &sg.cx.tab, mem_k: c.tq.mem_k.as_slice(), mem_d: c.tq.mem_d.as_slice(), tree: &tree, t: &toks, mate: cut.mate.as_slice(), lx: &lx, set: set };
+            let mut b_i: usize = 0;
+            while b_i < nbodies {
+                let top = b_i;
+                let mut end = b_i + 1;
+                while end < nbodies && m.k.as_slice()[end] != mir.NONE {
+                    end = end + 1;
+                }
+                b_i = end;
+                if end == top + 1 {
+                    if m.state.as_slice()[top] == mir.S_OK {
+                        let mut fl_b = mir_loans.solve_body(&m, &dg, &ek, top, mir_loans.MAX_ROUNDS);
+                        let ck_b = mir_check.check_body_at(&m, &dg, &ek, &mut fl_b, &toks, &tree, cli.want_borrow, cli.want_flow);
+                        if fl_b.unsolved {
+                            borrow_unsolved = true;
+                        } else {
+                            diag_borrow.borrow_body(&mut d, &bsrc, &sg, top, &mut fl_b, &ck_b);
+                        }
+                        if want_dumps { ck.push(ck_b); }
+                    } else if want_dumps {
+                        ck.push(mir_check.empty_check(false, false));
+                    }
+                } else {
+                    let mut fn_fls = vec.Vec::<mir_loans.Flow>.with_capacity(end - top);
+                    let mut fn_cks = vec.Vec::<mir_check.CheckOut>.with_capacity(end - top);
+                    let mut fn_bad = false;
+                    for x in top..end {
+                        if m.state.as_slice()[x] == mir.S_OK {
+                            let mut fl_x = mir_loans.solve_body(&m, &dg, &ek, x, mir_loans.MAX_ROUNDS);
+                            let ck_x = mir_check.check_body_at(&m, &dg, &ek, &mut fl_x, &toks, &tree, cli.want_borrow, cli.want_flow);
+                            if fl_x.unsolved { fn_bad = true; }
+                            fn_fls.push(fl_x);
+                            fn_cks.push(ck_x);
+                        } else {
+                            fn_fls.push(mir_loans.solve_body(&m, &dg, &ek, x, 0));
+                            fn_cks.push(mir_check.empty_check(false, false));
+                        }
+                    }
+                    if fn_bad {
+                        borrow_unsolved = true;
+                    } else {
+                        for idx in 0..(end - top) {
+                            let x = top + idx;
+                            if m.state.as_slice()[x] == mir.S_OK {
+                                diag_borrow.borrow_body(&mut d, &bsrc, &sg, x, &mut fn_fls.as_mut_slice()[idx], &fn_cks.as_slice()[idx]);
+                            }
+                        }
+                    }
+                    if want_dumps {
+                        for idx in 0..(end - top) {
+                            ck.push(mem.replace(&mut fn_cks.as_mut_slice()[idx], mir_check.empty_check(false, false)));
+                        }
+                    }
+                }
+            }
+            if cli.want_flow { flow_out = Option.Some(dump_flow.flow_txt_diag(&m, &dg, ck.as_slice(), &ds, &toks)); }
+            if cli.want_borrow { borrow_out = Option.Some(dump_borrow.borrow_txt_diag(&m, &dg, ck.as_slice(), &ds, &tree, &toks)); }
+            for b in 0..m.bodies() {
+                if dg.has_finding(b) {
+                    let mut p = b;
+                    while p < m.bodies() {
+                        if m.state.as_slice()[p] == mir.S_OK {
+                            m.state.as_mut_slice()[p] = mir.S_UNKNOWN;
+                            m.why.as_mut_slice()[p] = mir.Q_FINDING;
+                        }
+                        if m.k.as_slice()[p] == mir.NONE { break; }
+                        p = m.parent.as_slice()[p] as usize;
+                    }
+                }
+            }
+            let mut kn_opt: Option<lw_known.Known> = Option.None;
+            let mut lo_opt: Option<lw.Lower> = Option.None;
+            let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
+            let target_row = bytes.target_row(target.name.as_bytes());
+            let base = sigs.baseline(target.name.as_bytes());
+            let can_post_bc = !borrow_unsolved && typing.len() == 0 && !mir_refused(&m) && !(cli.is_build && missing_main(fl, &md, &ds, &nm));
+            let pre_fx = d.order(ft.rank.as_slice());
+            if can_post_bc && !d.has_errors(pre_fx.as_slice()) && !effects_ir.any_body_error(c) {
+                let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
+                let (st_fx, msg_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
+                kn_opt = Option.Some(kn0);
+                if st_fx == effects_ir.ST_INTERNAL {
+                    lir_state = lw.S_INTERNAL;
+                    lir_msg = msg_fx;
+                } else if st_fx == effects_ir.ST_UNSUPPORTED {
+                    lir_state = lw.S_REFUSED;
+                    lir_msg = msg_fx;
+                }
+            }
+            let pre_ranks = d.order(ft.rank.as_slice());
+            if can_post_bc && lir_state == lw.S_OK && !d.has_errors(pre_ranks.as_slice()) {
+                let guard = ranks.known_guard(fl, &md, &ds, &nm);
+                match &mut bk_opt {
+                    Option.Some(b) => {
+                        let lp = mir_locks.scan_program(&m, &dg, &sg, &ds, &nm, &tree, &toks, &cut, &lx, set, b, &ek, &c.tq, guard);
+                        ranks.check_locks(&mut d, &lp, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, b, x86);
+                    }
+                    Option.None => {
+                        match &mut lo_opt {
+                            Option.Some(lo) => {
+                                let lp = mir_locks.scan_program(&m, &dg, &sg, &ds, &nm, &tree, &toks, &cut, &lx, set, &lo.bk, &ek, &c.tq, guard);
+                                ranks.check_locks(&mut d, &lp, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &mut lo.bk, x86);
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+            }
+            let so_far = d.order(ft.rank.as_slice());
+            if cli.want_lir && !borrow_unsolved && lir_state == lw.S_OK && !d.has_errors(so_far.as_slice()) {
+                // lowering owns the type table and the solver while it runs: both go back after
+                let kn = match kn_opt {
+                    Option.Some(k) => k,
+                    Option.None => lw_known.build(fl, &md, &ds, &nm, c),
+                };
+                let had_lo = match &lo_opt { Option.Some(_) => true, Option.None => false };
+                let mut lo = match lo_opt {
+                    Option.Some(prev) => prev,
+                    Option.None => match bk_opt {
+                        Option.Some(b) => lw.new(tc_traits.new(&sg, &ds, fl, &md, &nm), b, &ds, sg.cx.tab.len()),
+                        Option.None => lw.new(tc_traits.new(&sg, &ds, fl, &md, &nm), bkinds.build(c, &mut sg, &ds, &md, &tree), &ds, sg.cx.tab.len()),
+                    },
+                };
+                if had_lo { lw_sub.reset_run(&mut lo, &ds); }
+                lo.adopt(&mut sg.cx.tab);
+                mem.swap(&mut c.tq, &mut lo.tq);
+                let mut module = model.Module.new();
+                let done = lw.lower(&mut lo, &mut module, &sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, c, &st, &cp, &m, &kn, x86, target_row, base);
+                lo.adopt(&mut sg.cx.tab);
+                mem.swap(&mut c.tq, &mut lo.tq);
+                if done {
+                    if !dump_lir.partial(&lo) { canon.canon(&mut module); }
+                    lir_out = Option.Some(dump_lir.lir_txt(&module, &lo));
+                } else {
+                    lir_state = lo.state;
+                    lir_msg.extend_from_slice(lo.err_msg.as_slice());
+                }
+            }
+        }
+        Option.None => {
+            if over {
+                if cli.want_flow { flow_out = Option.Some(vec.Vec::<u8>.new()); }
+                if cli.want_borrow { borrow_out = Option.Some(vec.Vec::<u8>.new()); }
+            }
+        }
+    }
+    let rows = d.order(ft.rank.as_slice());
+    let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
+    if d.bad.get() {
+        if emit_stderr { io.eprint("stage1: internal compiler error: a diagnostic could not be built from its registry template\n"); }
+        return (fmt_cmd.EXIT_BUG, shown);
+    }
+    if emit_stderr {
+        let _ = io.write_all(2, shown.as_slice());
+    }
+    if cli.dump_dir.len() > 0 {
+        match &lir_out {
+            Option.Some(out) => {
+                let code = write_dump(cli.dump_dir.as_str(), "lir.txt", out.as_slice());
+                if code != fmt_cmd.EXIT_OK { return (code, shown); }
+            }
+            Option.None => {}
+        }
+        match &mir_out {
+            Option.Some(out) => {
+                let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
+                if code != fmt_cmd.EXIT_OK { return (code, shown); }
+            }
+            Option.None => {}
+        }
+        match &flow_out {
+            Option.Some(out) => {
+                let code = write_dump(cli.dump_dir.as_str(), "flow.txt", out.as_slice());
+                if code != fmt_cmd.EXIT_OK { return (code, shown); }
+            }
+            Option.None => {}
+        }
+        match &borrow_out {
+            Option.Some(out) => {
+                let code = write_dump(cli.dump_dir.as_str(), "borrow.txt", out.as_slice());
+                if code != fmt_cmd.EXIT_OK { return (code, shown); }
+            }
+            Option.None => {}
+        }
+        if cli.want_diags {
+            let out = dump.diags(&d, rows.as_slice(), &ft, set);
+            let code = write_dump(cli.dump_dir.as_str(), "diags.txt", out.as_slice());
+            if code != fmt_cmd.EXIT_OK { return (code, shown); }
+        }
+    }
+    if borrow_unsolved {
+        if emit_stderr { io.eprint("stage1: internal compiler error: borrowck: the origin sets reach no fixpoint within the round bound\n"); }
+        return (fmt_cmd.EXIT_BUG, shown);
+    }
+    // a program lowering refuses, or a fault of lowering: every other dump is written, no
+    // `lir.txt`
+    if lir_state != lw.S_OK {
+        let msg = text.string_of(lir_msg.as_slice());
+        if lir_state == lw.S_INTERNAL {
+            if emit_stderr { io.eprint(f"stage1: internal compiler error: lowering: {msg}\n"); }
+            return (fmt_cmd.EXIT_BUG, shown);
+        }
+        if emit_stderr { io.eprint(f"stage1: not supported: {msg}\n"); }
+        return (fmt_cmd.EXIT_USAGE, shown);
+    }
+    if d.has_errors(rows.as_slice()) { return (fmt_cmd.EXIT_USER, shown); }
+    return (fmt_cmd.EXIT_OK, shown);
+}
+
+// Runs the full check/build front-end, borrow checker, and lock-rank pipeline over pre-loaded
+// sources without writing stderr or dumps, returning `(exit_code, rendered_diagnostics)`.
+pub fn check_loaded(fl: &files.FileList, set: &source.SourceSet, rdir: &str, target_str: &str, is_build: bool, json: bool) -> (i32, vec.Vec<u8>) {
+    let cli = default_cli(target_str, is_build, json);
+    return match loops_cmd.target_of(cli.target.as_str()) {
+        Option.Some(t) => compile_loaded(&cli, &t, fl, set, rdir, false),
+        Option.None => (fmt_cmd.EXIT_USAGE, vec.Vec::<u8>.new()),
+    };
+}
+
 fn main() -> i32 {
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "ir") { return ir_cmd.run(); }
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "fmt") { return fmt_cmd.run(); }
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "loops") { return loops_cmd.run(); }
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "dup") { return dup_cmd.run(); }
-    let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_lir: false, want_diags: false };
+    let mut cli = default_cli("x86_64-linux", false, false);
     match parse_args(&mut cli) {
         Result.Ok(_) => {}
         Result.Err(m) => { return usage(m.as_str()); }
@@ -239,247 +655,7 @@ fn main() -> i32 {
     let runtime_dir = paths.join(lib.as_str(), "runtime");
     let fl = files.discover(cli.root.as_str(), std_dir.as_str(), runtime_dir.as_str(), &target);
     let set = source.read_all(&fl);
-    let lx = lex.Lexer.new();
-    let mut toks = lex.Tokens.new();
-    for f in 0..set.files() {
-        lx.lex_file(set.file(f), &mut toks);
-    }
-    let mut d = diag.Diags.new();
-    diag_lex.unreadable(&mut d, &set);
-    diag_manifest.manifests(&mut d, &fl, set.files());
-    diag_lex.lexical(&mut d, &toks, &set);
-    let cut = items.build(&lx, &set, &toks);
-    let tree = parse.build(&set, &toks, &cut);
-    diag_syn.syntactic(&mut d, &lx, &set, &toks, &cut, &tree);
-    let nm = intern.build(&set, &toks, &fl);
-    let mut rows = resdiag.Rows.new();
-    let md = modules.build(&fl, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
-    let ds = decls.build(&md, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
-    let res = resolve.build(&md, &ds, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
-    diag_names.names(&mut d, &rows, &md, &ds, &nm, &set);
-    let mut sg = sigs.build(&fl, &md, &ds, &nm, &set, &toks, &cut, &tree, &res);
-    // past the type budget nothing after the signatures runs (no `kinds`, `types`, `mir` dump;
-    // no `sigs` when it passed in the signatures, cut there), and no diagnostic of the signatures
-    // is reported: only the E0902
-    let past = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
-    let over = past != holds.OVER_NONE;
-    if !over {
-        diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &cut);
-        diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, &fl, &lx, &set, &toks, &tree);
-    }
-    // Kinds, then the body checker (it extends the kinds' type table), when every signature's
-    // const forms are evaluated. The body checker evaluates const forms of its own, so whether
-    // the signatures need one stage1 does not evaluate is read before it runs.
-    let sigs_ok = sg.cx.skip == consteval.CV_NONE;
-    let mut kd: Option<kinds.Kinds> = Option.None;
-    let mut tc: Option<tc_rows.Typeck> = Option.None;
-    let mut typing = vec.Vec::<u64>.new();
-    // the bytes and alignment of each type `kinds` laid out, for the call graph
-    let mut sizes = vec.Vec::<u64>.new();
-    let mut aligns = vec.Vec::<u64>.new();
-    if sigs_ok && !over {
-        let (_, order) = dump.sigs_order(&sg, &ds);
-        let k = kinds.build(&mut sg, &ds, &fl, &md, &nm, order.as_slice());
-        diag_kinds.const_drops(&mut d, &k, order.as_slice(), &sg, &ds, &nm, &lx, &set, &toks, &tree);
-        let (sz, al) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
-        sizes = sz;
-        aligns = al;
-        kd = Option.Some(k);
-        let x86 = target.alias.as_bytes()[0] == 120;
-        let base = sigs.baseline(target.name.as_bytes());
-        let mut c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
-        c.fx.name_errors(&rows, &ds, &toks, &tree);
-        diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
-        testgen.check_tests(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
-        typing = holds.typing_errors(&c, &ds, &tree);
-        tc = Option.Some(c);
-    }
-    // after the body checker: it evaluates const forms too
-    if !over {
-        holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree, typing.as_slice());
-        diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, &set, &toks, &cut);
-    }
-    let ft = diag_out.file_table(&fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
-    if cli.dump_dir.len() > 0 {
-        match io.create_dir_all(cli.dump_dir.as_str()) {
-            Result.Ok(_) => {}
-            Result.Err(e) => {
-                let dir = cli.dump_dir.as_str();
-                return usage(f"cannot create {dir}: {e}");
-            }
-        }
-        if cli.want_tokens {
-            let out = dump.tokens(&lx, &toks);
-            let code = write_dump(cli.dump_dir.as_str(), "tokens.txt", out.as_slice());
-            if code != fmt_cmd.EXIT_OK { return code; }
-        }
-        if cli.want_items {
-            let out = dump.items_txt(&cut, &tree);
-            let code = write_dump(cli.dump_dir.as_str(), "items.txt", out.as_slice());
-            if code != fmt_cmd.EXIT_OK { return code; }
-        }
-        if cli.want_ast {
-            let out = dump.ast_txt(&cut, &tree, &toks);
-            let code = write_dump(cli.dump_dir.as_str(), "ast.txt", out.as_slice());
-            if code != fmt_cmd.EXIT_OK { return code; }
-        }
-        if cli.want_strings {
-            let out = dump.strings_txt(&nm.tab);
-            let code = write_dump(cli.dump_dir.as_str(), "strings.txt", out.as_slice());
-            if code != fmt_cmd.EXIT_OK { return code; }
-        }
-        if cli.want_names {
-            let out = dump.names_txt(&res);
-            let code = write_dump(cli.dump_dir.as_str(), "names.txt", out.as_slice());
-            if code != fmt_cmd.EXIT_OK { return code; }
-        }
-        // past the type budget in the signatures they are cut where the count passed: not written
-        if cli.want_sigs && past != holds.OVER_SIGS {
-            if !sigs_ok {
-                io.eprint("stage1: sigs.txt not written: a signature needs a const form stage1 does not evaluate\n");
-            } else {
-                let out = dump.sigs_txt(&sg, &ds, &md);
-                let code = write_dump(cli.dump_dir.as_str(), "sigs.txt", out.as_slice());
-                if code != fmt_cmd.EXIT_OK { return code; }
-            }
-        }
-        if cli.want_kinds {
-            match &kd {
-                Option.Some(k) => {
-                    let out = dump.kinds_txt(k);
-                    let code = write_dump(cli.dump_dir.as_str(), "kinds.txt", out.as_slice());
-                    if code != fmt_cmd.EXIT_OK { return code; }
-                }
-                Option.None => {}
-            }
-        }
-        if cli.want_types {
-            match &tc {
-                Option.Some(c) => {
-                    let out = dump.types_txt(c, &sg.cx.tab, &tree);
-                    let code = write_dump(cli.dump_dir.as_str(), "types.txt", out.as_slice());
-                    if code != fmt_cmd.EXIT_OK { return code; }
-                }
-                Option.None => {}
-            }
-        }
-    }
-    // The MIR, when the body checker ran (as stage0's borrow checker runs), and the reports of
-    // its init dataflow (E0502). The kinds of the bodies' types grow the type table, so it is
-    // built after every dump that numbers types.
-    let mut mir_out: Option<vec.Vec<u8>> = Option.None;
-    // The lowered module's text, when asked for and the program has no error diagnostic; else
-    // the state lowering ended in (`lw.S_*`) with its message.
-    let mut lir_out: Option<vec.Vec<u8>> = Option.None;
-    let mut lir_state = lw.S_OK;
-    let mut lir_msg = vec.Vec::<u8>.new();
-    let mut undecided = vec.Vec::<(u32, u32, u32)>.new();
-    match &mut tc {
-        Option.Some(c) => {
-            let x86 = target.alias.as_bytes()[0] == 120;
-            let st = stmts.build(&nm, &toks, &cut, &tree);
-            let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
-            let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
-            // the call graph reads the kinds of the bodies' types (drop glue)
-            let cg = callgraph.build_all(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
-            recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);
-            let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
-            let src = diag_moved.Src.{ m: &m, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
-            undecided = diag_moved.moved_diags(&mut d, &src);
-            if cli.want_mir { mir_out = Option.Some(dump_mir.mir_txt(&m, &sg, &ds, &cut, &toks, &tree)); }
-            let so_far = d.order(ft.rank.as_slice());
-            let mut kn_opt: Option<lw_known.Known> = Option.None;
-            let mut lo_opt: Option<lw.Lower> = Option.None;
-            let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
-            let target_row = bytes.target_row(target.name.as_bytes());
-            let base = sigs.baseline(target.name.as_bytes());
-            if !d.has_errors(so_far.as_slice()) && !effects_ir.any_body_error(c) {
-                let kn0 = lw_known.build(&fl, &md, &ds, &nm, c);
-                let (st_fx, msg_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, &fl, &md, &nm, &set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
-                kn_opt = Option.Some(kn0);
-                if st_fx == effects_ir.ST_INTERNAL {
-                    lir_state = lw.S_INTERNAL;
-                    lir_msg = msg_fx;
-                } else if st_fx == effects_ir.ST_UNSUPPORTED {
-                    lir_state = lw.S_REFUSED;
-                    lir_msg = msg_fx;
-                }
-            }
-            let after_fx = d.order(ft.rank.as_slice());
-            if cli.want_lir && lir_state == lw.S_OK && !d.has_errors(after_fx.as_slice()) {
-                // lowering owns the type table and the solver while it runs: both go back after
-                let kn = match kn_opt {
-                    Option.Some(k) => k,
-                    Option.None => lw_known.build(&fl, &md, &ds, &nm, c),
-                };
-                let had_lo = match &lo_opt { Option.Some(_) => true, Option.None => false };
-                let mut lo = match lo_opt {
-                    Option.Some(prev) => prev,
-                    Option.None => match bk_opt {
-                        Option.Some(b) => lw.new(tc_traits.new(&sg, &ds, &fl, &md, &nm), b, &ds, sg.cx.tab.len()),
-                        Option.None => lw.new(tc_traits.new(&sg, &ds, &fl, &md, &nm), bkinds.build(c, &mut sg, &ds, &md, &tree), &ds, sg.cx.tab.len()),
-                    },
-                };
-                if had_lo { lw_sub.reset_run(&mut lo, &ds); }
-                lo.adopt(&mut sg.cx.tab);
-                mem.swap(&mut c.tq, &mut lo.tq);
-                let mut module = model.Module.new();
-                let done = lw.lower(&mut lo, &mut module, &sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, c, &st, &cp, &m, &kn, x86, target_row, base);
-                lo.adopt(&mut sg.cx.tab);
-                mem.swap(&mut c.tq, &mut lo.tq);
-                if done {
-                    if !dump_lir.partial(&lo) { canon.canon(&mut module); }
-                    lir_out = Option.Some(dump_lir.lir_txt(&module, &lo));
-                } else {
-                    lir_state = lo.state;
-                    lir_msg.extend_from_slice(lo.err_msg.as_slice());
-                }
-            }
-        }
-        Option.None => {}
-    }
-    let rows = d.order(ft.rank.as_slice());
-    let shown = diag_out.render(&d, rows.as_slice(), &ft, &set, cli.json);
-    if d.bad.get() {
-        io.eprint("stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return fmt_cmd.EXIT_BUG;
-    }
-    let _ = io.write_all(2, shown.as_slice());
-    if cli.dump_dir.len() > 0 {
-        match &lir_out {
-            Option.Some(out) => {
-                let code = write_dump(cli.dump_dir.as_str(), "lir.txt", out.as_slice());
-                if code != fmt_cmd.EXIT_OK { return code; }
-            }
-            Option.None => {}
-        }
-        match &mir_out {
-            Option.Some(out) => {
-                let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
-                if code != fmt_cmd.EXIT_OK { return code; }
-            }
-            Option.None => {}
-        }
-        if cli.want_diags {
-            let out = dump.diags(&d, rows.as_slice(), &ft, &set);
-            let code = write_dump(cli.dump_dir.as_str(), "diags.txt", out.as_slice());
-            if code != fmt_cmd.EXIT_OK { return code; }
-            let und = diag_out.undecided_txt(&ft, undecided.as_slice());
-            let code2 = write_dump(cli.dump_dir.as_str(), "diags.undecided", und.as_slice());
-            if code2 != fmt_cmd.EXIT_OK { return code2; }
-        }
-    }
-    // a program lowering refuses, or a fault of lowering: every other dump is written, no
-    // `lir.txt`
-    if lir_state != lw.S_OK {
-        let msg = text.string_of(lir_msg.as_slice());
-        if lir_state == lw.S_INTERNAL {
-            io.eprint(f"stage1: internal compiler error: lowering: {msg}\n");
-            return fmt_cmd.EXIT_BUG;
-        }
-        io.eprint(f"stage1: not supported: {msg}\n");
-        return fmt_cmd.EXIT_USAGE;
-    }
-    if d.has_errors(rows.as_slice()) { return fmt_cmd.EXIT_USER; }
-    return fmt_cmd.EXIT_OK;
+    let rdir = loops_cmd.root_dir(cli.root.as_str());
+    let (code, _) = compile_loaded(&cli, &target, &fl, &set, rdir.as_str(), true);
+    return code;
 }

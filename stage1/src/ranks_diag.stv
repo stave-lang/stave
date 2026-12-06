@@ -1,0 +1,433 @@
+// Diagnostics, constant-if dead-arm filtering, acquisition BFS chains, and built-in site
+// backtracing for `ranks` (`E1405`, `E1406`).
+import ast;
+import bkinds;
+import callgraph;
+import cg_ext;
+import cg_flow;
+import cg_meta_st;
+import consteval;
+import decls;
+import diag;
+import diag_borrow_sub;
+import diag_sigs;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import intern;
+import items;
+import lex;
+import mir_locks;
+import modules;
+import recursion;
+import sigs;
+import source;
+import tc_facts;
+import text;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+pub struct HeldLock {
+    pub rank: u64,
+    pub ty: u32,
+    pub lp_part: u32,
+    pub span: (u32, u32, u32),
+}
+
+impl Copy for HeldLock {}
+
+// Dead constant-`if` arms of one fn instance (crates/stave-sema/src/constcond.rs `DeadSites`).
+pub struct DeadSites {
+    pub file: u32,
+    cl_t0: vec.Vec<u32>,
+    cl_t1: vec.Vec<u32>,
+    cl_b0: vec.Vec<u32>,
+    cl_b1: vec.Vec<u32>,
+    a_own: vec.Vec<u32>,
+    a_t0: vec.Vec<u32>,
+    a_t1: vec.Vec<u32>,
+    a_b0: vec.Vec<u32>,
+    a_b1: vec.Vec<u32>,
+}
+
+fn tok_end_byte(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tok: u32) -> u32 {
+    let (_, s, z) = modules.tok_span(lx, set, t, tok);
+    return s + z;
+}
+
+impl DeadSites {
+    pub fn empty() -> DeadSites {
+        return DeadSites.{
+            file: NONE,
+            cl_t0: vec.Vec::<u32>.new(), cl_t1: vec.Vec::<u32>.new(), cl_b0: vec.Vec::<u32>.new(), cl_b1: vec.Vec::<u32>.new(),
+            a_own: vec.Vec::<u32>.new(), a_t0: vec.Vec::<u32>.new(), a_t1: vec.Vec::<u32>.new(), a_b0: vec.Vec::<u32>.new(), a_b1: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn owner_byte(&self, off: u32) -> u32 {
+        let mut best: u32 = 0;
+        for k in 0..self.cl_b0.len() {
+            if self.cl_b0.as_slice()[k] < off && off < self.cl_b1.as_slice()[k] { best = (k + 1) as% u32; }
+        }
+        return best;
+    }
+
+    fn owner_tok(&self, tok: u32) -> u32 {
+        let mut best: u32 = 0;
+        for k in 0..self.cl_t0.len() {
+            if self.cl_t0.as_slice()[k] < tok && tok <= self.cl_t1.as_slice()[k] { best = (k + 1) as% u32; }
+        }
+        return best;
+    }
+
+    pub fn holds(&self, sp: (u32, u32, u32)) -> bool {
+        if self.a_own.len() == 0 || sp.0 != self.file { return false; }
+        let owner = self.owner_byte(sp.1);
+        for i in 0..self.a_own.len() {
+            if self.a_b0.as_slice()[i] <= sp.1 && sp.1 < self.a_b1.as_slice()[i] && self.a_own.as_slice()[i] == owner { return true; }
+        }
+        return false;
+    }
+}
+
+pub fn build_dead_sites(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, fx: &tc_facts.Facts, decl: u32, taken: &[bool]) -> DeadSites {
+    if taken.len() == 0 || decl == NONE || (decl as usize) >= ds.decls() { return DeadSites.empty(); }
+    let it = ds.item.as_slice()[decl as usize];
+    let nd = ds.node.as_slice()[decl as usize];
+    if it == NONE || nd == NONE || !tree.ok(it as usize) { return DeadSites.empty(); }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let top = base + nd as usize;
+    let lo = top - tree.size.as_slice()[top] as usize;
+    let file = cut.file.as_slice()[it as usize];
+    let mut keys = vec.Vec::<u64>.new();
+    let mut his = vec.Vec::<u32>.new();
+    for r in lo..top {
+        let k = tree.kind.as_slice()[r];
+        let a = tree.tok.as_slice()[r];
+        let tk = t.kind.as_slice()[a as usize];
+        if !((k == node_kinds.KIND_PRIMARY && tk == terminals.T_KW_FN) || (k == node_kinds.KIND_STMT && tk == terminals.T_KW_SPAWN)) { continue; }
+        let blk = consteval.child(tree, base, r, node_kinds.KIND_BLOCK);
+        let z = tree.tok_end.as_slice()[r];
+        let hi = if blk != NONE then cut.mate.as_slice()[tree.tok.as_slice()[blk as usize] as usize] else if z > a then z - 1 else a;
+        keys.push(search.pair(a, hi));
+        his.push(hi);
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut out = DeadSites.empty();
+    out.file = file;
+    for j in 0..perm.len() {
+        let i = perm.as_slice()[j] as usize;
+        let t0 = (keys.as_slice()[i] >> 32) as% u32;
+        let t1 = his.as_slice()[i];
+        out.cl_t0.push(t0);
+        out.cl_t1.push(t1);
+        out.cl_b0.push(t.start.as_slice()[t0 as usize]);
+        out.cl_b1.push(tok_end_byte(lx, set, t, t1));
+    }
+    let bk_empty = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    let ix = inst.In.make(sg, ds, md, fl, tree, t, fx, &bk_empty, nm, cut, NONE, NONE);
+    let mut ci: usize = 0;
+    for r in lo..top {
+        let k = tree.kind.as_slice()[r];
+        let ks = tree.kids.row(r);
+        if (k != node_kinds.KIND_IF_STMT && k != node_kinds.KIND_IF_EXPR) || ks.len() < 2 { continue; }
+        if inst.cond_form(&ix, base, base + ks[0] as usize).0 == inst.CF_NONE { continue; }
+        if ci >= taken.len() { break; }
+        let arm_idx = if taken[ci] then 2usize else 1usize;
+        let tok_if = tree.tok.as_slice()[r];
+        ci = ci + 1;
+        if arm_idx >= ks.len() { continue; }
+        let arm_r = base + ks[arm_idx] as usize;
+        let alo = tree.tok.as_slice()[arm_r];
+        let z = tree.tok_end.as_slice()[arm_r];
+        let ahi = if z > alo then z - 1 else alo;
+        out.a_own.push(out.owner_tok(tok_if));
+        out.a_t0.push(alo);
+        out.a_t1.push(ahi);
+        out.a_b0.push(t.start.as_slice()[alo as usize]);
+        out.a_b1.push(tok_end_byte(lx, set, t, ahi));
+    }
+    return out;
+}
+
+pub struct Seen {
+    map: umap.Map,
+    heads: vec.Vec<u32>,
+    next: vec.Vec<u32>,
+    file: vec.Vec<u32>,
+    off: vec.Vec<u32>,
+    r1: vec.Vec<u64>,
+    r2: vec.Vec<u64>,
+}
+
+impl Seen {
+    pub fn new() -> Seen {
+        return Seen.{
+            map: umap.Map.new(), heads: vec.Vec::<u32>.new(), next: vec.Vec::<u32>.new(),
+            file: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(),
+            r1: vec.Vec::<u64>.new(), r2: vec.Vec::<u64>.new(),
+        };
+    }
+
+    pub fn insert(&mut self, f: u32, o: u32, a: u64, b: u64) -> bool {
+        let mut h: u64 = ((f as u64) *% 0x9e3779b97f4a7c15) ^ (o as u64);
+        h = (h ^ a) *% 0x100000001b3;
+        h = (h ^ b) *% 0x517cc1b727220a95;
+        let bkt = self.map.insert(h, self.heads.len() as% u32);
+        if (bkt as usize) == self.heads.len() { self.heads.push(NONE); }
+        let mut i = self.heads.as_slice()[bkt as usize];
+        while i != NONE {
+            let ui = i as usize;
+            if self.file.as_slice()[ui] == f && self.off.as_slice()[ui] == o && self.r1.as_slice()[ui] == a && self.r2.as_slice()[ui] == b { return false; }
+            i = self.next.as_slice()[ui];
+        }
+        let id = self.file.len() as% u32;
+        self.file.push(f);
+        self.off.push(o);
+        self.r1.push(a);
+        self.r2.push(b);
+        self.next.push(self.heads.as_slice()[bkt as usize]);
+        self.heads.as_mut_slice()[bkt as usize] = id;
+        return true;
+    }
+}
+
+pub struct BfsScratch {
+    vis: vec.Vec<u32>,
+    stamp: u32,
+    pnode: vec.Vec<u32>,
+    pedge: vec.Vec<u32>,
+    q: vec.Vec<u32>,
+}
+
+impl BfsScratch {
+    pub fn new(n: usize) -> BfsScratch {
+        return BfsScratch.{
+            vis: col.filled(n, 0u32), stamp: 1u32,
+            pnode: col.filled(n, NONE), pedge: col.filled(n, NONE),
+            q: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn next_stamp(&mut self) -> u32 {
+        let s = self.stamp;
+        self.stamp = self.stamp + 1;
+        if self.stamp == 0 {
+            for i in 0..self.vis.len() { self.vis.as_mut_slice()[i] = 0; }
+            self.stamp = 1;
+            return 1;
+        }
+        return s;
+    }
+}
+
+pub fn chain(g: &cg_meta_st.RankGraph, own: &[u64], low: &[u64], skip: &[bool], sc: &mut BfsScratch, start_n: u32, rank: u64, edges_out: &mut vec.Vec<u32>, callers_out: &mut vec.Vec<u32>) -> (bool, u32) {
+    edges_out.clear();
+    callers_out.clear();
+    let st = sc.next_stamp();
+    sc.q.clear();
+    sc.vis.as_mut_slice()[start_n as usize] = st;
+    sc.pedge.as_mut_slice()[start_n as usize] = NONE;
+    sc.pnode.as_mut_slice()[start_n as usize] = NONE;
+    sc.q.push(start_n);
+    let mut head: usize = 0;
+    while head < sc.q.len() {
+        let m = sc.q.as_slice()[head];
+        head = head + 1;
+        if own[m as usize] <= rank {
+            let mut cur = m;
+            while sc.pedge.as_slice()[cur as usize] != NONE {
+                edges_out.push(sc.pedge.as_slice()[cur as usize]);
+                let p = sc.pnode.as_slice()[cur as usize];
+                callers_out.push(p);
+                cur = p;
+            }
+            let len = edges_out.len();
+            for j in 0..len / 2 {
+                edges_out.swap(j, len - 1 - j);
+                callers_out.swap(j, len - 1 - j);
+            }
+            return (true, m);
+        }
+        let a = g.ag.lo.as_slice()[m as usize] as usize;
+        let b = g.ag.lo.as_slice()[m as usize + 1] as usize;
+        for ei in a..b {
+            let to = g.ag.to.as_slice()[ei];
+            if low[to as usize] > rank || skip[ei] || sc.vis.as_slice()[to as usize] == st { continue; }
+            sc.vis.as_mut_slice()[to as usize] = st;
+            sc.pnode.as_mut_slice()[to as usize] = m;
+            sc.pedge.as_mut_slice()[to as usize] = ei as% u32;
+            sc.q.push(to);
+        }
+    }
+    return (false, NONE);
+}
+
+pub fn has_non_builtin_decl(g: &cg_meta_st.RankGraph, n: u32) -> bool {
+    let f = cg_flow.fn_of_node(&g.ag, n);
+    return f != NONE && !g.ag.lib.as_slice()[f as usize];
+}
+
+fn is_builtin_fn(g: &cg_meta_st.RankGraph, n: u32) -> bool {
+    let f = cg_flow.fn_of_node(&g.ag, n);
+    return f != NONE && g.ag.lib.as_slice()[f as usize];
+}
+
+pub fn node_decl_span(g: &cg_meta_st.RankGraph, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, n: u32) -> (u32, u32, u32) {
+    let k = g.ag.kind.as_slice()[n as usize];
+    if k == callgraph.NK_FN { return decls.span(ds, md, lx, set, t, g.ag.decl.as_slice()[n as usize]); }
+    let tok = g.ag.tok.as_slice()[n as usize];
+    if tok != NONE && (tok as usize) < t.kind.len() { return modules.tok_span(lx, set, t, tok); }
+    let f = cg_flow.fn_of_node(&g.ag, n);
+    return if f != NONE then decls.span(ds, md, lx, set, t, g.ag.decl.as_slice()[f as usize]) else (NONE, 0, 0);
+}
+
+pub fn user_site(g: &cg_meta_st.RankGraph, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, sc: &mut BfsScratch, p: u32, sp: (u32, u32, u32)) -> (u32, (u32, u32, u32), bool) {
+    if !is_builtin_fn(g, p) { return (p, sp, false); }
+    let st = sc.next_stamp();
+    sc.q.clear();
+    sc.vis.as_mut_slice()[p as usize] = st;
+    sc.q.push(p);
+    let mut head: usize = 0;
+    while head < sc.q.len() {
+        let m = sc.q.as_slice()[head];
+        head = head + 1;
+        let q0 = g.in_lo.as_slice()[m as usize] as usize;
+        let q1 = g.in_lo.as_slice()[m as usize + 1] as usize;
+        for q in q0..q1 {
+            let c = g.in_from.as_slice()[q];
+            let ei = g.in_edge.as_slice()[q] as usize;
+            if g.e_kind.as_slice()[ei] == cg_ext.EK_MEMBER || sc.vis.as_slice()[c as usize] == st { continue; }
+            sc.vis.as_mut_slice()[c as usize] = st;
+            if has_non_builtin_decl(g, c) {
+                let cf = cg_flow.fn_of_node(&g.ag, c);
+                let at_node = if cf != NONE then cf else c;
+                let etok = g.ag.site.as_slice()[ei];
+                let esp = if etok != NONE && (etok as usize) < t.kind.len() then modules.tok_span(lx, set, t, etok) else node_decl_span(g, ds, md, lx, set, t, at_node);
+                return (at_node, esp, true);
+            }
+            sc.q.push(c);
+        }
+    }
+    return (p, sp, false);
+}
+
+fn node_source_name(out: &mut vec.Vec<u8>, g: &cg_meta_st.RankGraph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, n: u32) {
+    out.clear();
+    let mut cls = vec.Vec::<u32>.new();
+    let mut cur = n;
+    while cur != NONE && (cur as usize) < g.ag.nodes() && g.ag.kind.as_slice()[cur as usize] == callgraph.NK_CLOSURE {
+        cls.push(g.cl_index.as_slice()[cur as usize]);
+        cur = g.ag.up.as_slice()[cur as usize];
+    }
+    if cur == NONE || (cur as usize) >= g.ag.nodes() {
+        out.push(63);
+        return;
+    }
+    let sc = [0u32, 0u32, 0u32, 0u32];
+    if g.ag.kind.as_slice()[cur as usize] == callgraph.NK_FN {
+        let _ = recursion.fn_path(out, sg, ds, md, nm, g.ag.decl.as_slice()[cur as usize]);
+        let w = g.ag.args(cur);
+        if w.len() > 0 {
+            out.push(60);
+            let mut k: usize = 0;
+            while k + 2 < w.len() {
+                if k > 0 { out.extend_from_slice(mem.str_bytes(", ")); }
+                if w[k] == types.GA_TYPE {
+                    diag_sigs.display(out, sg, ds, nm, &sc, w[k + 1]);
+                } else if w[k] == types.GA_VALUE {
+                    text.push_u64(out, ((w[k + 1] as u64) << 32) | (w[k + 2] as u64));
+                } else {
+                    out.push(95);
+                }
+                k = k + 3;
+            }
+            out.push(62);
+        }
+    } else if g.ag.kind.as_slice()[cur as usize] == callgraph.NK_GLUE {
+        out.extend_from_slice(mem.str_bytes("drop_glue "));
+        diag_sigs.display(out, sg, ds, nm, &sc, g.ag.gty.as_slice()[cur as usize]);
+    } else {
+        out.push(63);
+    }
+    let mut j = cls.len();
+    while j > 0 {
+        j = j - 1;
+        out.push(46);
+        text.push_u32(out, cls.as_slice()[j]);
+    }
+}
+
+fn held_text(out: &mut vec.Vec<u8>, lp: &mir_locks.LockProg, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, held: &HeldLock) {
+    out.clear();
+    if held.ty != NONE && (held.ty as usize) < sg.cx.tab.len() {
+        let sc = [0u32, 0u32, 0u32, 0u32];
+        diag_sigs.display(out, sg, ds, nm, &sc, held.ty);
+    } else if held.lp_part != NONE {
+        let pi = held.lp_part as usize;
+        let a = lp.part_text_lo.as_slice()[pi] as usize;
+        let b = lp.part_text_lo.as_slice()[pi + 1] as usize;
+        out.extend_from_slice(&lp.part_text_bytes.as_slice()[a..b]);
+    }
+}
+
+pub fn emit_report(d: &mut diag.Diags, g: &cg_meta_st.RankGraph, lp: &mir_locks.LockProg, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, at_node: u32, primary: (u32, u32, u32), has_inner: bool, lock_ty: u32, rank: u64, held: &HeldLock, edges: &[u32], callers: &[u32], join: bool, case_name: &str) {
+    let sc = [0u32, 0u32, 0u32, 0u32];
+    let mut fn_buf = vec.Vec::<u8>.new();
+    let mut lock_buf = vec.Vec::<u8>.new();
+    let mut rank_buf = vec.Vec::<u8>.new();
+    let mut held_buf = vec.Vec::<u8>.new();
+    let mut hrank_buf = vec.Vec::<u8>.new();
+    node_source_name(&mut fn_buf, g, sg, ds, md, nm, at_node);
+    if lock_ty != NONE && (lock_ty as usize) < sg.cx.tab.len() { diag_sigs.display(&mut lock_buf, sg, ds, nm, &sc, lock_ty); }
+    text.push_u64(&mut rank_buf, rank);
+    held_text(&mut held_buf, lp, sg, ds, nm, held);
+    text.push_u64(&mut hrank_buf, held.rank);
+    d.begin(if join then 1406u16 else 1405u16, if join then "" else case_name);
+    d.arg("fn", fn_buf.as_slice());
+    d.arg("lock", lock_buf.as_slice());
+    d.arg("rank", rank_buf.as_slice());
+    d.arg("held", held_buf.as_slice());
+    d.arg("held_rank", hrank_buf.as_slice());
+    if !diag_borrow_sub.span_eq(held.span, primary) && !has_inner {
+        d.role("held", held.span.0, held.span.1, held.span.2);
+    }
+    for j in 0..edges.len() {
+        let caller = callers[j];
+        if !has_non_builtin_decl(g, caller) { continue; }
+        let ei = edges[j] as usize;
+        let etok = g.ag.site.as_slice()[ei];
+        let esp = if etok != NONE && (etok as usize) < t.kind.len() then modules.tok_span(lx, set, t, etok) else node_decl_span(g, ds, md, lx, set, t, caller);
+        let role = if g.e_kind.as_slice()[ei] == cg_ext.EK_DROP then "drop" else "call";
+        d.role(role, esp.0, esp.1, esp.2);
+    }
+    d.end(primary.0, primary.1, primary.2);
+}
+
+pub fn emit_opaque(d: &mut diag.Diags, g: &cg_meta_st.RankGraph, lp: &mir_locks.LockProg, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, at_node: u32, primary: (u32, u32, u32), has_inner: bool, held: &HeldLock) {
+    let mut fn_buf = vec.Vec::<u8>.new();
+    let mut held_buf = vec.Vec::<u8>.new();
+    let mut hrank_buf = vec.Vec::<u8>.new();
+    node_source_name(&mut fn_buf, g, sg, ds, md, nm, at_node);
+    held_text(&mut held_buf, lp, sg, ds, nm, held);
+    text.push_u64(&mut hrank_buf, held.rank);
+    d.begin(1405u16, "opaque");
+    d.arg("fn", fn_buf.as_slice());
+    d.arg("lock", mem.str_bytes(""));
+    d.arg("rank", mem.str_bytes("0"));
+    d.arg("held", held_buf.as_slice());
+    d.arg("held_rank", hrank_buf.as_slice());
+    if !diag_borrow_sub.span_eq(held.span, primary) && !has_inner {
+        d.role("held", held.span.0, held.span.1, held.span.2);
+    }
+    d.end(primary.0, primary.1, primary.2);
+}
