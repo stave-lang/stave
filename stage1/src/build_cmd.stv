@@ -14,6 +14,7 @@ import decls;
 import diag;
 import diag_borrow;
 import diag_effects;
+import diag_forget;
 import diag_kinds;
 import diag_lex;
 import diag_manifest;
@@ -613,6 +614,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         let mut c = typeck.build(&mut sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, x86, base);
         c.fx.name_errors(&rows, &ds, &toks, &tree);
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
+        diag_forget.forget_views(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         tc = Option.Some(c);
