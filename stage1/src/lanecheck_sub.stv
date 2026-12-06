@@ -114,10 +114,13 @@ impl BodyCx {
         return self.tok_string(if self.is_mut_local(b) then tok + 1 else tok);
     }
 
+    // The token of the use at byte `off` keyed at node `key`: a path's later segments
+    // (`m.C` keyed at the `Primary` `m`) lie past the node's own tokens, so the search runs to the
+    // end of the file; an f-string's uses are its token.
     pub fn use_tok(&self, key: usize, off: u32) -> u32 {
         let a = self.tree.tok.as_slice()[key];
         if consteval.tk(self.t, a) == terminals.T_FMT_LIT { return a; }
-        let e = self.tree.tok_end.as_slice()[key];
+        let e = self.fhi as% u32;
         if a >= e { return a; }
         let starts = &self.t.start.as_slice()[(a as usize)..(e as usize)];
         let k = search.lower_bound(starts, off);

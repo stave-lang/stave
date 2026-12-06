@@ -27,7 +27,7 @@ import std.vec;
 
 const STD_CORE: &str = "pub enum Option<T: view> { None, Some(T) }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Flat {}\npub trait Write {\n    fn write_str(&mut self, s: &str);\n}\npub trait Display {\n    fn fmt<W: Write>(&self, w: &mut W);\n}\nimpl Display for u32 {\n    fn fmt<W: Write>(&self, w: &mut W) {}\n}\nimpl Display for str {\n    fn fmt<W: Write>(&self, w: &mut W) {\n        w.write_str(self);\n    }\n}\n";
 
-const STD_IO: &str = "pub fn print(s: &str) {}\n";
+const STD_IO: &str = "pub const MAX: u32 = 9u32;\npub fn print(s: &str) {}\n";
 
 const STD_SOA: &str = "import core;\npub struct Soa<T: core.Flat> {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\nimpl<T: core.Flat> Soa<T> {\n    pub fn new() -> Soa<T> { loop {} }\n}\n";
 
@@ -158,6 +158,15 @@ test fn columns_views_holes_push_and_all() {
     debug.assert(all_r.rows.len() == 11, "--all adds the four `loop {}` bodies of std and Vec.push's while loop");
     debug.assert(test_kit.has(ab, "\"file\":\"std/vec.stv\",\"line\":13,\"col\":9,\"fn\":\"std.vec.Vec.push\",\"form\":\"while\",\"class\":\"unread\""), "--all lists Vec.push's while loop");
     debug.assert(test_kit.has(ab, "{\"file\":\"std/vec.stv\","), "--all formats built-in files as <pkg>/<rel_path>");
+}
+
+// A const named through its module (`io.MAX`) is a uniform like a const of the fn's own module.
+const QUALIFIED_SRC: &str = "import std.io;\nfn f(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = if xs[i] > io.MAX then io.MAX else xs[i];\n    }\n}\n";
+
+test fn qualified_const_is_uniform() {
+    let r = check_loops_for("q.stv", QUALIFIED_SRC, "x86_64-linux", false, false);
+    debug.assert(r.d.len() == 0, "q.stv checks cleanly");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "q.stv:3:5 main.f range ready\n"), "a const reached through its module is uniform");
 }
 
 const TARGET_LOOPS_SRC: &str = "fn base_chunk(xs: &[u32]) -> u32 {\n    let mut s = 0u32;\n    for v: u32x4 in xs {\n        s +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        s +%= x;\n    }\n    return s;\n}\nfn wide_avx2(xs: &[u32]) -> u32 needs(avx2) {\n    let mut s = 0u32;\n    for v: u32x8 in xs {\n        s +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        s +%= x;\n    }\n    return s;\n}\nfn narrow_neon(xs: &[u32]) -> u32 needs(neon) {\n    let mut s = 0u32;\n    for v: u32x4 in xs {\n        s +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        s +%= x;\n    }\n    return s;\n}\n";
