@@ -4,7 +4,8 @@
 //
 // Command line (a subset of stage0's): `stage1 build|check [PATH]
 // [--dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,lir,diags --dump-dir DIR] [--diagnostics human|json]
-// [--target T] [-o OUT]`, `stage1 fmt [PATH...] [--check]` (`fmt_cmd`), `stage1 ir check|fmt FILE`, and
+// [--target T] [-o OUT]`, `stage1 fmt [PATH...] [--check]` (`fmt_cmd`), `stage1 loops [PKG_DIR]
+// [--target T] [--json] [--all]` (`loops_cmd`), `stage1 ir check|fmt FILE`, and
 // `stage1 ir opt --dump=inline [--limit NAME=N]... FILE` (`ir_cmd`). PATH (default `.`) is a
 // `.stv` file or a package directory; the build
 // covers it, its path dependencies, and the shipped `std` and `runtime` from the library
@@ -47,6 +48,7 @@ import ir_cmd;
 import items;
 import kinds;
 import lex;
+import loops_cmd;
 import lw;
 import lw_known;
 import lw_sub;
@@ -74,14 +76,9 @@ import std.mem;
 import std.string;
 import std.vec;
 
-const EXIT_OK: i32 = 0;
-const EXIT_USER: i32 = 1;
-const EXIT_USAGE: i32 = 2;
-const EXIT_BUG: i32 = 3;
-
 fn usage(msg: &str) -> i32 {
     io.eprint(f"stage1: {msg}\n");
-    return EXIT_USAGE;
+    return fmt_cmd.EXIT_USAGE;
 }
 
 struct Cli {
@@ -104,10 +101,7 @@ struct Cli {
 }
 
 fn arg(i: usize) -> string.String {
-    return match env.arg(i) {
-        Option.Some(s) => s,
-        Option.None => string.String.new(),
-    };
+    return loops_cmd.arg_or_empty(i);
 }
 
 // Splits `--flag=value` into the flag and Some(value).
@@ -204,111 +198,38 @@ fn parse_args(cli: &mut Cli) -> Result<(), string.String> {
     return Result.Ok(());
 }
 
-// The target's name and arch table, or None if stage1 cannot build it.
-fn target_of(t: &str) -> Option<files.Target> {
-    let b = mem.str_bytes(t);
-    let x86 = "x86_64-linux";
-    let a64 = "aarch64-linux";
-    let name = if text.eq_str(b, "x86_64-linux") || text.eq_str(b, "x86_64-linux-v2") then "x86_64-linux-v2" else if text.eq_str(b, "x86_64-linux-v3") then "x86_64-linux-v3" else if text.eq_str(b, "x86_64-linux-v4") then "x86_64-linux-v4" else if text.eq_str(b, "aarch64-linux") then "aarch64-linux" else if text.eq_str(b, "aarch64-linux+sve") then "aarch64-linux+sve" else if text.eq_str(b, "aarch64-linux+sve2") then "aarch64-linux+sve2" else "";
-    let nb = mem.str_bytes(name);
-    if nb.len() == 0 { return Option.None; }
-    let alias = if nb[0] == 120 then x86 else a64;
-    return Option.Some(files.Target.{ name: string.String.from_str(name), alias: string.String.from_str(alias) });
-}
-
-fn is_library_dir(d: &str) -> bool {
-    let s = paths.join(d, "std");
-    let core = paths.join(s.as_str(), "core.stv");
-    let rt = paths.join(d, "runtime");
-    return files.is_file(core.as_str()) && files.is_dir(rt.as_str());
-}
-
-// The library directory: `$STAVE_STD_DIR` when set and not empty, else `<prefix>/lib/stave`
-// for a binary in `<prefix>/bin`, else the nearest ancestor of the binary's directory that holds
-// a `Cargo.toml` and is a library directory.
-fn library_dir() -> Result<string.String, string.String> {
-    match env.var("STAVE_STD_DIR") {
-        Option.Some(v) => {
-            if v.len() > 0 {
-                if is_library_dir(v.as_str()) { return Result.Ok(v); }
-                return Result.Err(f"STAVE_STD_DIR={v}: not a Stave library directory (needs std/core.stv and runtime/)");
-            }
-        }
-        Option.None => {}
-    }
-    let exe = arg(0);
-    let exe_dir = paths.parent(exe.as_str());
-    if exe_dir.len() > 0 {
-        let prefix = paths.parent(exe_dir.as_str());
-        let lib = paths.join(prefix.as_str(), "lib");
-        let d = paths.join(lib.as_str(), "stave");
-        if is_library_dir(d.as_str()) { return Result.Ok(d); }
-    }
-    let mut a = exe_dir;
-    loop {
-        let cargo = paths.join(a.as_str(), "Cargo.toml");
-        if files.is_file(cargo.as_str()) && is_library_dir(a.as_str()) { return Result.Ok(a); }
-        let ab = a.as_bytes();
-        if ab.len() == 0 || (ab.len() == 1 && ab[0] == 47) { break; }
-        a = paths.parent(a.as_str());
-    }
-    return Result.Err(string.String.from_str("cannot find the shipped std and runtime (set STAVE_STD_DIR=DIR with DIR/std and DIR/runtime)"));
-}
-
-// stage0's root rule: a `.stv` file, or a directory with a `stave.toml`.
-fn check_root(root: &str) -> Result<(), string.String> {
-    match io.kind(root) {
-        Result.Ok(k) => {
-            if k.is_file() {
-                if paths.has_extension(root, "stv") { return Result.Ok(()); }
-                return Result.Err(f"{root}: not a .stv file");
-            }
-            let m = paths.join(root, "stave.toml");
-            if files.is_file(m.as_str()) { return Result.Ok(()); }
-            return Result.Err(f"{root}: not a package (no stave.toml)");
-        }
-        Result.Err(e) => { return Result.Err(f"{root}: {e}"); }
-    }
-}
-
 fn write_dump(dir: &str, name: &str, bytes: &[u8]) -> i32 {
     let path = paths.join(dir, name);
     match io.write_file(path.as_str(), bytes) {
         Result.Ok(_) => {}
         Result.Err(e) => { return usage(f"cannot write {path}: {e}"); }
     }
-    return EXIT_OK;
-}
-
-// The directory diagnostic paths are relative to: the root package's, or the parent of a root
-// `.stv` file.
-fn root_dir(root: &str) -> string.String {
-    if paths.has_extension(root, "stv") && files.is_file(root) { return paths.parent(root); }
-    return string.String.from_str(root);
+    return fmt_cmd.EXIT_OK;
 }
 
 fn main() -> i32 {
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "ir") { return ir_cmd.run(); }
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "fmt") { return fmt_cmd.run(); }
+    if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "loops") { return loops_cmd.run(); }
     let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_lir: false, want_diags: false };
     match parse_args(&mut cli) {
         Result.Ok(_) => {}
         Result.Err(m) => { return usage(m.as_str()); }
     }
     let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
-    match target_of(cli.target.as_str()) {
+    match loops_cmd.target_of(cli.target.as_str()) {
         Option.Some(t) => { target = t; }
         Option.None => {
             let t = cli.target.as_str();
             return usage(f"target {t} is not supported by stage1");
         }
     }
-    match check_root(cli.root.as_str()) {
+    match loops_cmd.check_root(cli.root.as_str()) {
         Result.Ok(_) => {}
         Result.Err(m) => { return usage(m.as_str()); }
     }
     let mut lib = string.String.new();
-    match library_dir() {
+    match loops_cmd.library_dir() {
         Result.Ok(d) => { lib = d; }
         Result.Err(m) => { return usage(m.as_str()); }
     }
@@ -376,7 +297,7 @@ fn main() -> i32 {
         holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree, typing.as_slice());
         diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, &set, &toks, &cut);
     }
-    let ft = diag_out.file_table(&fl, root_dir(cli.root.as_str()).as_str());
+    let ft = diag_out.file_table(&fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
     if cli.dump_dir.len() > 0 {
         match io.create_dir_all(cli.dump_dir.as_str()) {
             Result.Ok(_) => {}
@@ -388,27 +309,27 @@ fn main() -> i32 {
         if cli.want_tokens {
             let out = dump.tokens(&lx, &toks);
             let code = write_dump(cli.dump_dir.as_str(), "tokens.txt", out.as_slice());
-            if code != EXIT_OK { return code; }
+            if code != fmt_cmd.EXIT_OK { return code; }
         }
         if cli.want_items {
             let out = dump.items_txt(&cut, &tree);
             let code = write_dump(cli.dump_dir.as_str(), "items.txt", out.as_slice());
-            if code != EXIT_OK { return code; }
+            if code != fmt_cmd.EXIT_OK { return code; }
         }
         if cli.want_ast {
             let out = dump.ast_txt(&cut, &tree, &toks);
             let code = write_dump(cli.dump_dir.as_str(), "ast.txt", out.as_slice());
-            if code != EXIT_OK { return code; }
+            if code != fmt_cmd.EXIT_OK { return code; }
         }
         if cli.want_strings {
             let out = dump.strings_txt(&nm.tab);
             let code = write_dump(cli.dump_dir.as_str(), "strings.txt", out.as_slice());
-            if code != EXIT_OK { return code; }
+            if code != fmt_cmd.EXIT_OK { return code; }
         }
         if cli.want_names {
             let out = dump.names_txt(&res);
             let code = write_dump(cli.dump_dir.as_str(), "names.txt", out.as_slice());
-            if code != EXIT_OK { return code; }
+            if code != fmt_cmd.EXIT_OK { return code; }
         }
         // past the type budget in the signatures they are cut where the count passed: not written
         if cli.want_sigs && past != holds.OVER_SIGS {
@@ -417,7 +338,7 @@ fn main() -> i32 {
             } else {
                 let out = dump.sigs_txt(&sg, &ds, &md);
                 let code = write_dump(cli.dump_dir.as_str(), "sigs.txt", out.as_slice());
-                if code != EXIT_OK { return code; }
+                if code != fmt_cmd.EXIT_OK { return code; }
             }
         }
         if cli.want_kinds {
@@ -425,7 +346,7 @@ fn main() -> i32 {
                 Option.Some(k) => {
                     let out = dump.kinds_txt(k);
                     let code = write_dump(cli.dump_dir.as_str(), "kinds.txt", out.as_slice());
-                    if code != EXIT_OK { return code; }
+                    if code != fmt_cmd.EXIT_OK { return code; }
                 }
                 Option.None => {}
             }
@@ -435,7 +356,7 @@ fn main() -> i32 {
                 Option.Some(c) => {
                     let out = dump.types_txt(c, &sg.cx.tab, &tree);
                     let code = write_dump(cli.dump_dir.as_str(), "types.txt", out.as_slice());
-                    if code != EXIT_OK { return code; }
+                    if code != fmt_cmd.EXIT_OK { return code; }
                 }
                 Option.None => {}
             }
@@ -519,31 +440,31 @@ fn main() -> i32 {
     let shown = diag_out.render(&d, rows.as_slice(), &ft, &set, cli.json);
     if d.bad.get() {
         io.eprint("stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return EXIT_BUG;
+        return fmt_cmd.EXIT_BUG;
     }
     let _ = io.write_all(2, shown.as_slice());
     if cli.dump_dir.len() > 0 {
         match &lir_out {
             Option.Some(out) => {
                 let code = write_dump(cli.dump_dir.as_str(), "lir.txt", out.as_slice());
-                if code != EXIT_OK { return code; }
+                if code != fmt_cmd.EXIT_OK { return code; }
             }
             Option.None => {}
         }
         match &mir_out {
             Option.Some(out) => {
                 let code = write_dump(cli.dump_dir.as_str(), "mir.txt", out.as_slice());
-                if code != EXIT_OK { return code; }
+                if code != fmt_cmd.EXIT_OK { return code; }
             }
             Option.None => {}
         }
         if cli.want_diags {
             let out = dump.diags(&d, rows.as_slice(), &ft, &set);
             let code = write_dump(cli.dump_dir.as_str(), "diags.txt", out.as_slice());
-            if code != EXIT_OK { return code; }
+            if code != fmt_cmd.EXIT_OK { return code; }
             let und = diag_out.undecided_txt(&ft, undecided.as_slice());
             let code2 = write_dump(cli.dump_dir.as_str(), "diags.undecided", und.as_slice());
-            if code2 != EXIT_OK { return code2; }
+            if code2 != fmt_cmd.EXIT_OK { return code2; }
         }
     }
     // a program lowering refuses, or a fault of lowering: every other dump is written, no
@@ -552,11 +473,11 @@ fn main() -> i32 {
         let msg = text.string_of(lir_msg.as_slice());
         if lir_state == lw.S_INTERNAL {
             io.eprint(f"stage1: internal compiler error: lowering: {msg}\n");
-            return EXIT_BUG;
+            return fmt_cmd.EXIT_BUG;
         }
         io.eprint(f"stage1: not supported: {msg}\n");
-        return EXIT_USAGE;
+        return fmt_cmd.EXIT_USAGE;
     }
-    if d.has_errors(rows.as_slice()) { return EXIT_USER; }
-    return EXIT_OK;
+    if d.has_errors(rows.as_slice()) { return fmt_cmd.EXIT_USER; }
+    return fmt_cmd.EXIT_OK;
 }

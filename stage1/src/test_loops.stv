@@ -1,0 +1,238 @@
+// Unit tests for `lanecheck`, `loops`, and `loops_cmd`: stage0 golden parity (`loops_forms` and
+// `loops_verdicts` in both `--json` and human forms), the lane-check reasons and the fold
+// operations a scalar has, `Soa` columns, `Vec` slice views, f-string holes, `Vec.push`, `--all`
+// package filtering, the fns each target builds (`x86_64-linux`, `x86_64-linux-v3`,
+// `aarch64-linux`), and CLI argument parsing. Expected values are stage0's output on the same
+// sources and stand-in std.
+import diag;
+import diag_kinds;
+import diag_out;
+import diag_sigs;
+import diag_tc;
+import dump;
+import files;
+import kinds;
+import lanecheck;
+import loops;
+import loops_cmd;
+import sigs;
+import tc_rows;
+import test_kit;
+import text;
+import typeck;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const STD_CORE: &str = "pub enum Option<T: view> { None, Some(T) }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Flat {}\npub trait Write {\n    fn write_str(&mut self, s: &str);\n}\npub trait Display {\n    fn fmt<W: Write>(&self, w: &mut W);\n}\nimpl Display for u32 {\n    fn fmt<W: Write>(&self, w: &mut W) {}\n}\nimpl Display for str {\n    fn fmt<W: Write>(&self, w: &mut W) {\n        w.write_str(self);\n    }\n}\n";
+
+const STD_IO: &str = "pub const MAX: u32 = 9u32;\npub fn print(s: &str) {}\n";
+
+const STD_SOA: &str = "import core;\npub struct Soa<T: core.Flat> {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\nimpl<T: core.Flat> Soa<T> {\n    pub fn new() -> Soa<T> { loop {} }\n}\n";
+
+const STD_STRING: &str = "import core;\npub struct String { n: usize }\nimpl core.Write for String {\n    fn write_str(&mut self, s: &str) {}\n}\n";
+
+const STD_VEC: &str = "pub struct Vec<T: view> {\n    ptr: *mut T,\n    len: usize,\n    cap: usize,\n}\nimpl<T: view> Vec<T> {\n    pub fn new() -> Vec<T> { loop {} }\n    pub fn len(&self) -> usize { return self.len; }\n    pub fn as_slice(&self) -> &[T] from self { loop {} }\n    pub fn as_mut_slice(&mut self) -> &mut [T] from self { loop {} }\n    pub fn push(&mut self, v: T) {\n        let mut k = 0usize;\n        while k < self.len {\n            k += 1;\n        }\n    }\n}\n";
+
+struct LoopsRun {
+    o: test_kit.Out,
+    d: diag.Diags,
+    rows: vec.Vec<loops.LoopInfo>,
+    rendered: vec.Vec<u8>,
+}
+
+fn check_loops_for(fname: &str, src: &str, target_s: &str, all: bool, json: bool) -> LoopsRun {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    *k.fl.rel_path.get_mut(0) = string.String.from_str(fname);
+    *k.fl.abs_path.get_mut(0) = string.String.from_str(fname);
+    k.file(s, "core", STD_CORE);
+    *k.fl.rel_path.get_mut(1) = string.String.from_str("core.stv");
+    *k.fl.abs_path.get_mut(1) = string.String.from_str("/lib/std/core.stv");
+    k.file(s, "io", STD_IO);
+    *k.fl.rel_path.get_mut(2) = string.String.from_str("io.stv");
+    *k.fl.abs_path.get_mut(2) = string.String.from_str("/lib/std/io.stv");
+    k.file(s, "soa", STD_SOA);
+    *k.fl.rel_path.get_mut(3) = string.String.from_str("soa.stv");
+    *k.fl.abs_path.get_mut(3) = string.String.from_str("/lib/std/soa.stv");
+    k.file(s, "string", STD_STRING);
+    *k.fl.rel_path.get_mut(4) = string.String.from_str("string.stv");
+    *k.fl.abs_path.get_mut(4) = string.String.from_str("/lib/std/string.stv");
+    k.file(s, "vec", STD_VEC);
+    *k.fl.rel_path.get_mut(5) = string.String.from_str("vec.stv");
+    *k.fl.abs_path.get_mut(5) = string.String.from_str("/lib/std/vec.stv");
+    let o = k.run();
+    let target = match loops_cmd.target_of(target_s) {
+        Option.Some(t) => t,
+        Option.None => files.Target.{ name: string.String.from_str("x86_64-linux-v2"), alias: string.String.from_str("x86_64-linux") },
+    };
+    let x86 = target.alias.as_bytes()[0] == 120;
+    let base = sigs.baseline(target.name.as_bytes());
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    let ft = diag_out.file_table(&o.fl, ".");
+    let rows = loops.report(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &tc, all);
+    let rendered = loops_cmd.render(rows.as_slice(), &o.fl, &ft, &o.set, json);
+    return LoopsRun.{ o: o, d: d, rows: rows, rendered: rendered };
+}
+
+const LOOPS_FORMS_SRC: &str = "//~ CHECK-ONLY\n// Loop forms and indexed-source classification.\n//\n//\n\nconst WEIGHTS: [u32; 4] = [1u32, 2u32, 3u32, 4u32];\n\nstruct Cols {\n    xs: [u32; 8],\n    ys: [u32; 8],\n    n: u32,\n}\n\nstruct Counter {\n    at: u32,\n}\n\nimpl Counter {\n    fn next(&mut self) -> Option<u32> {\n        if self.at == 3 {\n            return Option.None;\n        }\n        self.at += 1;\n        return Option.Some(self.at);\n    }\n\n    fn bump(&mut self) {\n        self.at += 1;\n    }\n\n    fn peek(&self) -> u32 {\n        return self.at;\n    }\n}\n\nimpl Cols {\n    //\n    fn total(&self) -> u32 {\n        let mut s = 0u32;\n        for i in 0..8usize {\n            s +%= self.xs[i] +% self.ys[i] +% self.first();\n        }\n        for i in 0..8usize {\n            s +%= self.xs[i] +% self.n;\n        }\n        return s;\n    }\n\n    fn first(&self) -> u32 {\n        return self.xs[0];\n    }\n}\n\n//\nfn product(xs: &[f32], ys: &[f32], out: &mut [f32]) {\n    for i in 0..out.len() {\n        out[i] = xs[i] * ys[i];\n    }\n}\n\n//\nfn neighbor(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = xs[i + 1] -% xs[i];\n    }\n}\n\n//\nfn plain(xs: &[u32]) -> u32 {\n    let mut s = 0u32;\n    for i in 0..xs.len() - 1 {\n        s +%= xs[i + 1];\n    }\n    for _ in 0..3u32 {\n        s +%= 1;\n    }\n    for i in 0..4u32 {\n        s +%= i;\n    }\n    return s;\n}\n\n//\nfn whole(xs: &[u32], ys: &[u32]) -> u32 {\n    let mut s = 0u32;\n    for i in 0..xs.len() {\n        s +%= xs[i] +% xs.len() as% u32 +% ys[(i)];\n    }\n    return s;\n}\n\n//\nfn writes(a: &mut [u32], b: &mut [u32], c: &mut [Counter], d: &mut [Counter], e: &mut Cols) -> u32 {\n    let mut s = 0u32;\n    for i in 0..a.len() {\n        let p = &mut a[i];\n        *p +%= 1;\n        b[i] += 1;\n        c[i].bump();\n        s +%= d[i].peek();\n    }\n    for i in 0..8usize {\n        e.ys[i] = e.xs[i] +% e.n;\n    }\n    for i in 0..d.len() {\n        d[i].at = 0;\n    }\n    return s;\n}\n\n//\nfn prefixes(grid: &[[u32; 4]], row: usize) -> u32 {\n    let mut s = 0u32;\n    for i in 0..4usize {\n        s +%= WEIGHTS[i] +% grid[row][i];\n    }\n    let mut r = 0usize;\n    for i in 0..4usize {\n        s +%= grid[r][i];\n        r = 1 - r;\n    }\n    for i in 0..2usize {\n        for j in 0..4usize {\n            s +%= grid[i][j];\n        }\n    }\n    for i in 0..2usize {\n        let line = &grid[i];\n        s +%= line[i];\n    }\n    for i in 0..=3usize {\n        s +%= WEIGHTS[i];\n    }\n    return s;\n}\n\n//\nfn moved(xs: &[u32]) -> u32 {\n    let mut s = 0u32;\n    for mut i in 0..xs.len() {\n        s +%= xs[i];\n        i = 0;\n        s +%= i as% u32;\n    }\n    return s;\n}\n\nfn others(xs: &[u32]) -> u32 {\n    let mut s = 0u32;\n    let mut k = 0usize;\n    while k < xs.len() {\n        k += 1;\n    }\n    loop {\n        break;\n    }\n    for x in xs {\n        s +%= *x;\n    }\n    for x in WEIGHTS {\n        s +%= x;\n    }\n    let c = Counter.{ at: 0u32 };\n    for x in c {\n        s +%= x;\n    }\n    for v: u32x4 in xs {\n        s +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        s +%= x;\n    }\n    return s;\n}\n\nfn in_closure(xs: &[u32]) -> u32 {\n    let sum = fn(ys: &[u32]) -> u32 {\n        let mut s = 0u32;\n        for k in 0..ys.len() {\n            s +%= ys[k];\n        }\n        return s;\n    };\n    return sum(xs);\n}\n\n//\nfn copy_all<T: Copy>(src: &[T], dst: &mut [T]) {\n    for i in 0..dst.len() {\n        dst[i] = src[i];\n    }\n}\n\nfn instances(a: &[u32], b: &mut [u32], c: &[f32], d: &mut [f32]) {\n    copy_all(a, b);\n    copy_all(c, d);\n}\n";
+
+const LOOPS_FORMS_JSON: &str = "{\"file\":\"loops_forms.stv\",\"line\":40,\"col\":9,\"fn\":\"main.Cols.total\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"call\",\"detail\":\"main.Cols.first\",\"sources\":[],\"folds\":[\"s\"]}\n{\"file\":\"loops_forms.stv\",\"line\":43,\"col\":9,\"fn\":\"main.Cols.total\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"type\",\"detail\":\"\",\"sources\":[\"self.xs\"],\"folds\":[\"s\"]}\n{\"file\":\"loops_forms.stv\",\"line\":56,\"col\":5,\"fn\":\"main.product\",\"form\":\"range\",\"class\":\"ready\",\"reason\":\"\",\"detail\":\"\",\"sources\":[\"xs\",\"ys\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":63,\"col\":5,\"fn\":\"main.neighbor\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"neighbor\",\"detail\":\"\",\"sources\":[\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":71,\"col\":5,\"fn\":\"main.plain\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"not-indexed\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":74,\"col\":5,\"fn\":\"main.plain\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"not-indexed\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":77,\"col\":5,\"fn\":\"main.plain\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"not-indexed\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":86,\"col\":5,\"fn\":\"main.whole\",\"form\":\"range\",\"class\":\"ready\",\"reason\":\"\",\"detail\":\"\",\"sources\":[\"ys\"],\"folds\":[\"s\"]}\n{\"file\":\"loops_forms.stv\",\"line\":95,\"col\":5,\"fn\":\"main.writes\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"element-type\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":102,\"col\":5,\"fn\":\"main.writes\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"type\",\"detail\":\"\",\"sources\":[\"e.xs\",\"&mut e.ys\"],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":105,\"col\":5,\"fn\":\"main.writes\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"element-type\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":114,\"col\":5,\"fn\":\"main.prefixes\",\"form\":\"range\",\"class\":\"ready\",\"reason\":\"\",\"detail\":\"\",\"sources\":[\"WEIGHTS\",\"grid[row]\"],\"folds\":[\"s\"]}\n{\"file\":\"loops_forms.stv\",\"line\":118,\"col\":5,\"fn\":\"main.prefixes\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"carried\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":122,\"col\":5,\"fn\":\"main.prefixes\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"loop\",\"detail\":\"\",\"sources\":[\"grid\"],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":123,\"col\":9,\"fn\":\"main.prefixes\",\"form\":\"range\",\"class\":\"ready\",\"reason\":\"\",\"detail\":\"\",\"sources\":[\"grid[i]\"],\"folds\":[\"s\"]}\n{\"file\":\"loops_forms.stv\",\"line\":127,\"col\":5,\"fn\":\"main.prefixes\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"element-type\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":131,\"col\":5,\"fn\":\"main.prefixes\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"source\",\"detail\":\"\",\"sources\":[\"WEIGHTS\"],\"folds\":[\"s\"]}\n{\"file\":\"loops_forms.stv\",\"line\":140,\"col\":5,\"fn\":\"main.moved\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"binding\",\"detail\":\"\",\"sources\":[],\"folds\":[\"s\"]}\n{\"file\":\"loops_forms.stv\",\"line\":151,\"col\":5,\"fn\":\"main.others\",\"form\":\"while\",\"class\":\"unread\",\"reason\":\"\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":154,\"col\":5,\"fn\":\"main.others\",\"form\":\"loop\",\"class\":\"unread\",\"reason\":\"\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":157,\"col\":5,\"fn\":\"main.others\",\"form\":\"element\",\"class\":\"sequential\",\"reason\":\"not-indexed\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":160,\"col\":5,\"fn\":\"main.others\",\"form\":\"element\",\"class\":\"sequential\",\"reason\":\"not-indexed\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":164,\"col\":5,\"fn\":\"main.others\",\"form\":\"iter\",\"class\":\"unread\",\"reason\":\"\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":167,\"col\":5,\"fn\":\"main.others\",\"form\":\"chunk\",\"class\":\"chunk\",\"reason\":\"\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_forms.stv\",\"line\":178,\"col\":9,\"fn\":\"main.in_closure\",\"form\":\"range\",\"class\":\"ready\",\"reason\":\"\",\"detail\":\"\",\"sources\":[\"ys\"],\"folds\":[\"s\"]}\n{\"file\":\"loops_forms.stv\",\"line\":188,\"col\":5,\"fn\":\"main.copy_all\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"element-type\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"summary\":true,\"chunk\":1,\"ready\":5,\"blocked\":7,\"sequential\":10,\"unread\":3}\n";
+
+test fn forms_json_and_human_golden() {
+    let r = check_loops_for("loops_forms.stv", LOOPS_FORMS_SRC, "x86_64-linux", false, true);
+    debug.assert(r.d.len() == 0, "loops_forms checks cleanly");
+    debug.assert(r.rows.len() == 26, "26 loops in loops_forms");
+    debug.assert(text.eq_str(r.rendered.as_slice(), LOOPS_FORMS_JSON), "exact JSON parity on loops_forms");
+
+    let h = check_loops_for("loops_forms.stv", LOOPS_FORMS_SRC, "x86_64-linux", false, false);
+    let hb = h.rendered.as_slice();
+    debug.assert(test_kit.has(hb, "loops_forms.stv:40:9 main.Cols.total range blocked call main.Cols.first\n"), "human call detail");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:56:5 main.product range ready\n"), "human ready");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:63:5 main.neighbor range blocked neighbor\n"), "human neighbor");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:71:5 main.plain range sequential not-indexed\n"), "human not-indexed");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:151:5 main.others while unread\n"), "human while");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:154:5 main.others loop unread\n"), "human loop");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:157:5 main.others element sequential not-indexed\n"), "human slice element");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:160:5 main.others element sequential not-indexed\n"), "human const-array element");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:164:5 main.others iter unread\n"), "human iter");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:167:5 main.others chunk chunk\n"), "human chunk");
+    debug.assert(test_kit.has(hb, "loops_forms.stv:188:5 main.copy_all range sequential element-type\n"), "one row for generic fn");
+    debug.assert(test_kit.has(hb, "loops: 1 chunk, 5 ready, 7 blocked, 10 sequential, 3 unread\n"), "human summary line");
+}
+
+const LOOPS_VERDICTS_SRC: &str = "//~ CHECK-ONLY\n// Verdict rules, fold forms, and exit blocks.\n//\n//\n//\n\nconst K: u32 = 3u32;\n\nstruct Pt {\n    x: f32,\n    y: f32,\n}\n\nstruct Lim {\n    hi: u32,\n}\n\nfn helper(x: u32) -> u32 {\n    return x +% 1;\n}\n\n//\n//\nfn map(xs: &[u32], ys: &[u32], t: &[u32], out: &mut [u32], k: u32) {\n    for i in 0..out.len() {\n        let x = xs[i] +% k;\n        let y = if ys[i] > K then ys[i] else 0u32;\n        let g = t[(x % 4u32) as usize];\n        let c = (x > y).select(x, y);\n        out[i] = (x +% y +% g +% c).popcount() +% (t.len() as% u32);\n    }\n}\n\n//\nfn folds(xs: &[u32], fs: &[f32], bs: &[bool]) -> u32 {\n    let mut a = 0u32;\n    let mut w = 0u32;\n    let mut m = 0u32;\n    let mut o = 0u32;\n    let mut e = 0u32;\n    let mut all = true;\n    let mut s: f32 = -0.0;\n    let mut d: f32 = 0.0;\n    for i in 0..xs.len() {\n        a += xs[i];\n        w = w +% xs[i];\n        m &= xs[i];\n        o = o | xs[i];\n        e ^= xs[i];\n        all = all & bs[i];\n        if fs[i] > 0.0 {\n            s = s + fs[i];\n        }\n        d -= fs[i];\n    }\n    if all && s > d {\n        return a +% w +% m +% o +% e;\n    }\n    return 0;\n}\n\n//\nfn find(xs: &[u32], k: u32) -> usize {\n    let mut at = xs.len();\n    let mut hits = 0u32;\n    for i in 0..xs.len() {\n        if xs[i] == k {\n            at = i;\n            break;\n        }\n        if xs[i] == 0 {\n            continue;\n        }\n        hits += 1;\n    }\n    return at + (hits as usize);\n}\n\n//\nfn heads(xs: &mut [u32]) {\n    for i in 0..=1usize {\n        xs[i] = 0;\n    }\n    let r = 0..xs.len();\n    for i in r {\n        xs[i] = 1;\n    }\n}\n\nfn calls(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = helper(xs[i]);\n    }\n}\n\nfn matches(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = match xs[i] {\n            0 => 1u32,\n            _ => 2u32,\n        };\n    }\n}\n\nfn nested(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        let mut v = xs[i];\n        while v > 9 {\n            v = v / 10;\n        }\n        out[i] = v;\n    }\n}\n\nfn returns(xs: &[u32]) -> u32 {\n    for i in 0..xs.len() {\n        if xs[i] == 0 {\n            return 1;\n        }\n    }\n    return 0;\n}\n\n//\nfn fields(lim: &Lim, xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = if xs[i] > lim.hi then lim.hi else xs[i];\n    }\n}\n\nfn blocks(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        strict {\n            out[i] = xs[i];\n        }\n    }\n}\n\nfn scatter(idx: &[u32], hist: &mut [u32]) {\n    for i in 0..idx.len() {\n        hist[idx[i] as usize] +%= 1;\n    }\n}\n\n//\nfn maxes(xs: &[u32]) -> u32 {\n    let mut m = 0u32;\n    for i in 0..xs.len() {\n        m = if xs[i] > m then xs[i] else m;\n    }\n    let mut b = 0u32;\n    for i in 0..xs.len() {\n        if xs[i] > b {\n            b = xs[i];\n        }\n    }\n    return m +% b;\n}\n\nfn twice(xs: &[u32]) -> u32 {\n    let mut s = 0u32;\n    for i in 0..xs.len() {\n        if xs[i] > 4 {\n            s += xs[i];\n        } else {\n            s += 1;\n        }\n    }\n    return s;\n}\n\nfn prefix(xs: &[u32], out: &mut [u32]) {\n    let mut s = 0u32;\n    for i in 0..out.len() {\n        s += xs[i];\n        out[i] = s;\n    }\n}\n\nfn bindings(xs: &[u32], lim: &mut Lim) {\n    for i in 0..xs.len() {\n        lim.hi = xs[i];\n    }\n}\n\nfn diffs(xs: &[u32], out: &mut [u32]) {\n    for i in 1..xs.len() {\n        out[i] = xs[i] -% xs[i - 1];\n    }\n}\n\n//\nfn exits(xs: &[u32]) -> u32 {\n    let mut n = 0u32;\n    for i in 0..xs.len() {\n        if xs[i] == 0 {\n            n += 1;\n            break;\n        }\n    }\n    return n;\n}\n\nfn deltas(xs: &[u32], out: &mut [u32]) {\n    let mut prev = 0u32;\n    for i in 0..out.len() {\n        out[i] = xs[i] -% prev;\n        prev = xs[i];\n    }\n}\n\nfn norms(ps: &[Pt], out: &mut [f32]) {\n    for i in 0..out.len() {\n        out[i] = ps[i].x * ps[i].x + ps[i].y * ps[i].y;\n    }\n}\n\n//\nenum Tag {\n    Hit(u32),\n    Miss,\n}\n\nfn variants(xs: &[u32]) {\n    for i in 0..xs.len() {\n        let t = Tag.Hit(xs[i]);\n    }\n}\n\n//\nstatic LIMIT: u32 = 7u32;\nstatic TABLE: [u32; 4] = [1u32, 2u32, 3u32, 4u32];\n\nfn static_name(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = xs[i] +% LIMIT;\n    }\n}\n\nfn static_index(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = TABLE[(xs[i] % 4u32) as usize];\n    }\n}\n\n//\n//\nfn nested_exit(xs: &[u32], k: u32) -> usize {\n    let mut at = xs.len();\n    for i in 0..xs.len() {\n        if xs[i] == k {\n            if k > 2u32 {\n                at = i;\n            }\n            break;\n        }\n    }\n    let mut n = 0usize;\n    for i in 0..xs.len() {\n        if xs[i] == k {\n            if k > 2u32 {\n                n += 1;\n            }\n            break;\n        }\n    }\n    return at + n;\n}\n\n//\n//\nenum Opt<T> {\n    Some(T),\n    None,\n}\n\nstruct Pick {\n    n: u32,\n}\n\nimpl Pick {\n    fn one<T: Copy>(x: T) -> T {\n        return x;\n    }\n}\n\nfn path_turbofish(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = Pick.one::<u32>(xs[i]);\n    }\n}\n\nfn nested_turbofish(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = (xs[i] > 3u32).select(Pick.one::<u32>(xs[i]), xs[i]);\n    }\n}\n\nfn variant_turbofish(xs: &[u32]) {\n    for i in 0..xs.len() {\n        let t = Opt.Some::<u32>(xs[i]);\n    }\n}\n";
+
+const LOOPS_VERDICTS_JSON: &str = "{\"file\":\"loops_verdicts.stv\",\"line\":25,\"col\":5,\"fn\":\"main.map\",\"form\":\"range\",\"class\":\"ready\",\"reason\":\"\",\"detail\":\"\",\"sources\":[\"xs\",\"ys\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":44,\"col\":5,\"fn\":\"main.folds\",\"form\":\"range\",\"class\":\"ready\",\"reason\":\"\",\"detail\":\"\",\"sources\":[\"xs\",\"bs\",\"fs\"],\"folds\":[\"a\",\"w\",\"m\",\"o\",\"e\",\"all\",\"s\",\"d\"]}\n{\"file\":\"loops_verdicts.stv\",\"line\":66,\"col\":5,\"fn\":\"main.find\",\"form\":\"range\",\"class\":\"ready\",\"reason\":\"\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[\"hits\"]}\n{\"file\":\"loops_verdicts.stv\",\"line\":81,\"col\":5,\"fn\":\"main.heads\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"source\",\"detail\":\"\",\"sources\":[\"&mut xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":85,\"col\":5,\"fn\":\"main.heads\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"source\",\"detail\":\"\",\"sources\":[\"&mut xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":91,\"col\":5,\"fn\":\"main.calls\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"call\",\"detail\":\"main.helper\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":97,\"col\":5,\"fn\":\"main.matches\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"match\",\"detail\":\"\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":106,\"col\":5,\"fn\":\"main.nested\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"loop\",\"detail\":\"\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":108,\"col\":9,\"fn\":\"main.nested\",\"form\":\"while\",\"class\":\"unread\",\"reason\":\"\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":116,\"col\":5,\"fn\":\"main.returns\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"return\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":126,\"col\":5,\"fn\":\"main.fields\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"type\",\"detail\":\"\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":132,\"col\":5,\"fn\":\"main.blocks\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"block\",\"detail\":\"\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":140,\"col\":5,\"fn\":\"main.scatter\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"index-write\",\"detail\":\"\",\"sources\":[\"idx\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":148,\"col\":5,\"fn\":\"main.maxes\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"not-fold\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":152,\"col\":5,\"fn\":\"main.maxes\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"not-fold\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":162,\"col\":5,\"fn\":\"main.twice\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"twice\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[\"s\"]}\n{\"file\":\"loops_verdicts.stv\",\"line\":174,\"col\":5,\"fn\":\"main.prefix\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"read\",\"detail\":\"\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[\"s\"]}\n{\"file\":\"loops_verdicts.stv\",\"line\":181,\"col\":5,\"fn\":\"main.bindings\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"binding\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":187,\"col\":5,\"fn\":\"main.diffs\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"neighbor\",\"detail\":\"\",\"sources\":[\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":195,\"col\":5,\"fn\":\"main.exits\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"not-fold\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":206,\"col\":5,\"fn\":\"main.deltas\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"carried\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":213,\"col\":5,\"fn\":\"main.norms\",\"form\":\"range\",\"class\":\"sequential\",\"reason\":\"element-type\",\"detail\":\"\",\"sources\":[],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":225,\"col\":5,\"fn\":\"main.variants\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"type\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":235,\"col\":5,\"fn\":\"main.static_name\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"type\",\"detail\":\"\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":241,\"col\":5,\"fn\":\"main.static_index\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"type\",\"detail\":\"\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":250,\"col\":5,\"fn\":\"main.nested_exit\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"not-fold\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":259,\"col\":5,\"fn\":\"main.nested_exit\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"not-fold\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":288,\"col\":5,\"fn\":\"main.path_turbofish\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"call\",\"detail\":\"main.Pick.one\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":294,\"col\":5,\"fn\":\"main.nested_turbofish\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"call\",\"detail\":\"main.Pick.one\",\"sources\":[\"xs\",\"&mut out\"],\"folds\":[]}\n{\"file\":\"loops_verdicts.stv\",\"line\":300,\"col\":5,\"fn\":\"main.variant_turbofish\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"type\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]}\n{\"summary\":true,\"chunk\":0,\"ready\":3,\"blocked\":24,\"sequential\":2,\"unread\":1}\n";
+
+test fn verdicts_json_golden_and_extra_reasons() {
+    let r = check_loops_for("loops_verdicts.stv", LOOPS_VERDICTS_SRC, "x86_64-linux", false, true);
+    debug.assert(r.d.len() == 0, "loops_verdicts checks cleanly");
+    debug.assert(r.rows.len() == 30, "30 loops in loops_verdicts");
+    debug.assert(text.eq_str(r.rendered.as_slice(), LOOPS_VERDICTS_JSON), "exact JSON parity on loops_verdicts");
+
+    let fds = &r.rows.get_ref(1).verdict.folds;
+    debug.assert(fds.len() == 8, "8 folds in main.folds");
+    debug.assert(fds.get_ref(0).op == lanecheck.FOLD_ADD && !fds.get_ref(0).negate, "a += xs[i]");
+    debug.assert(fds.get_ref(1).op == lanecheck.FOLD_ADD_WRAP, "w = w +% xs[i]");
+    debug.assert(fds.get_ref(2).op == lanecheck.FOLD_AND, "m &= xs[i]");
+    debug.assert(fds.get_ref(3).op == lanecheck.FOLD_OR, "o = o | xs[i]");
+    debug.assert(fds.get_ref(4).op == lanecheck.FOLD_XOR, "e ^= xs[i]");
+    debug.assert(fds.get_ref(7).op == lanecheck.FOLD_ADD && fds.get_ref(7).negate, "d -= fs[i] is negated Add");
+
+    let extra = "fn borrows(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        let r = &xs[i];\n        out[i] = *r;\n    }\n}\nfn tries(ys: &[u32], out: &mut [u32]) -> Option<u32> {\n    for i in 0..out.len() {\n        out[i] = ys[i] +% Option.Some(1u32)?;\n    }\n    return Option.Some(0u32);\n}\nfn closures(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        let f = fn(x: u32) -> u32 { return x; };\n        out[i] = xs[i];\n    }\n}\n";
+    let e = check_loops_for("extra.stv", extra, "x86_64-linux", false, true);
+    debug.assert(e.d.len() == 0 && e.rows.len() == 3, "extra reason loops check cleanly");
+    debug.assert(e.rows.get_ref(0).verdict.reason == lanecheck.REASON_BORROW, "&xs[i] blocks with borrow");
+    debug.assert(e.rows.get_ref(1).verdict.reason == lanecheck.REASON_TYPE, "a variant value before `?` blocks with type");
+    debug.assert(e.rows.get_ref(2).verdict.reason == lanecheck.REASON_TYPE, "closure literal blocks with type");
+}
+
+const COLUMNS_SRC: &str = "import std.io;\nimport std.soa;\nimport std.vec;\nstruct P {\n    x: u32,\n    y: u32,\n}\nfn columns(ps: &mut soa.Soa<P>) {\n    for i in 0..ps.x.len() {\n        ps.y[i] = ps.x[i];\n    }\n}\nstruct Q {\n    xs: [u32; 4],\n    n: u32,\n}\nimpl Q {\n    fn self_fmt(&self, ys: &[u32]) {\n        for i in 0..4usize {\n            let y = ys[i] +% self.xs[i];\n            io.print(f\"{y} {self.n}\\n\");\n        }\n    }\n}\nfn holes(q: &Q, ys: &[u32]) {\n    for i in 0..4usize {\n        let y = ys[i] +% q.xs[i];\n        io.print(f\"{y} {q.n}\\n\");\n    }\n}\nstruct R {\n    a: vec.Vec<u32>,\n    b: vec.Vec<u32>,\n    c: vec.Vec<u32>,\n}\nfn views(r: &mut R, w: &vec.Vec<u32>) {\n    for i in 0..w.len() {\n        let x = r.a.as_slice()[i] +% w.as_slice()[i];\n        r.a.as_mut_slice()[i] = x;\n        r.b.as_mut_slice()[i] = r.c.as_slice()[i] +% r.c.as_slice().len() as% u32;\n    }\n}\nstruct Own {\n    xs: [u32; 4],\n}\nimpl Own {\n    fn as_slice(&self) -> &[u32] from self {\n        return &self.xs;\n    }\n}\nfn own(o: &Own) -> u32 {\n    let mut s = 0u32;\n    for i in 0..4usize {\n        s +%= o.as_slice()[i];\n    }\n    return s;\n}\nfn pushes(xs: &[u32], v: &mut vec.Vec<u32>) {\n    for i in 0..xs.len() {\n        if xs[i] > 3 {\n            v.push(xs[i]);\n        }\n    }\n}\n";
+
+test fn columns_views_holes_push_and_all() {
+    let r = check_loops_for("columns.stv", COLUMNS_SRC, "x86_64-linux", false, true);
+    debug.assert(r.d.len() == 0 && r.rows.len() == 6, "6 loops in columns.stv");
+    let jb = r.rendered.as_slice();
+    debug.assert(test_kit.has(jb, "\"fn\":\"main.columns\",\"form\":\"range\",\"class\":\"ready\",\"reason\":\"\",\"detail\":\"\",\"sources\":[\"ps.x\",\"&mut ps.y\"],\"folds\":[]"), "SoA columns ready");
+    debug.assert(test_kit.has(jb, "\"fn\":\"main.Q.self_fmt\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"call\",\"detail\":\"std.io.print\",\"sources\":[\"ys\"],\"folds\":[]"), "self f-string hole invalidates self.xs");
+    debug.assert(test_kit.has(jb, "\"fn\":\"main.holes\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"call\",\"detail\":\"std.io.print\",\"sources\":[\"ys\"],\"folds\":[]"), "f-string hole invalidates q.xs");
+    debug.assert(test_kit.has(jb, "\"fn\":\"main.views\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"call\",\"detail\":\"std.vec.Vec.as_slice\",\"sources\":[\"w.as_slice()\",\"&mut r.a.as_mut_slice()\",\"&mut r.b.as_mut_slice()\"],\"folds\":[]"), "Vec views unified and spelled as write");
+    debug.assert(test_kit.has(jb, "\"fn\":\"main.own\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"call\",\"detail\":\"main.Own.as_slice\",\"sources\":[],\"folds\":[\"s\"]"), "user as_slice is a normal call");
+    debug.assert(test_kit.has(jb, "\"fn\":\"main.pushes\",\"form\":\"range\",\"class\":\"blocked\",\"reason\":\"push\",\"detail\":\"\",\"sources\":[\"xs\"],\"folds\":[]"), "Vec.push is blocked push");
+
+    let all_r = check_loops_for("columns.stv", COLUMNS_SRC, "x86_64-linux", true, true);
+    let ab = all_r.rendered.as_slice();
+    debug.assert(all_r.rows.len() == 11, "--all adds the four `loop {}` bodies of std and Vec.push's while loop");
+    debug.assert(test_kit.has(ab, "\"file\":\"std/vec.stv\",\"line\":13,\"col\":9,\"fn\":\"std.vec.Vec.push\",\"form\":\"while\",\"class\":\"unread\""), "--all lists Vec.push's while loop");
+    debug.assert(test_kit.has(ab, "{\"file\":\"std/vec.stv\","), "--all formats built-in files as <pkg>/<rel_path>");
+}
+
+// A const named through its module (`io.MAX`) is a uniform like a const of the fn's own module.
+const QUALIFIED_SRC: &str = "import std.io;\nfn f(xs: &[u32], out: &mut [u32]) {\n    for i in 0..out.len() {\n        out[i] = if xs[i] > io.MAX then io.MAX else xs[i];\n    }\n}\n";
+
+test fn qualified_const_is_uniform() {
+    let r = check_loops_for("q.stv", QUALIFIED_SRC, "x86_64-linux", false, false);
+    debug.assert(r.d.len() == 0, "q.stv checks cleanly");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "q.stv:3:5 main.f range ready\n"), "a const reached through its module is uniform");
+}
+
+const TARGET_LOOPS_SRC: &str = "fn base_chunk(xs: &[u32]) -> u32 {\n    let mut s = 0u32;\n    for v: u32x4 in xs {\n        s +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        s +%= x;\n    }\n    return s;\n}\nfn wide_avx2(xs: &[u32]) -> u32 needs(avx2) {\n    let mut s = 0u32;\n    for v: u32x8 in xs {\n        s +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        s +%= x;\n    }\n    return s;\n}\nfn narrow_neon(xs: &[u32]) -> u32 needs(neon) {\n    let mut s = 0u32;\n    for v: u32x4 in xs {\n        s +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        s +%= x;\n    }\n    return s;\n}\n";
+
+test fn target_dependent_widths_and_selection() {
+    let x86_v2 = check_loops_for("targets.stv", TARGET_LOOPS_SRC, "x86_64-linux", false, false);
+    debug.assert(x86_v2.d.len() == 0 && x86_v2.rows.len() == 2, "x86_64-linux checks base + avx2 fn, skips neon fn");
+    debug.assert(test_kit.has(x86_v2.rendered.as_slice(), "main.base_chunk chunk chunk\n") && test_kit.has(x86_v2.rendered.as_slice(), "main.wide_avx2 chunk chunk\n") && !test_kit.has(x86_v2.rendered.as_slice(), "narrow_neon"), "x86_64-linux selects x86 chunk fns only");
+
+    let arm = check_loops_for("targets.stv", TARGET_LOOPS_SRC, "aarch64-linux", false, false);
+    debug.assert(arm.d.len() == 0 && arm.rows.len() == 2, "aarch64-linux checks base + neon fn, skips avx2 fn");
+    debug.assert(test_kit.has(arm.rendered.as_slice(), "main.base_chunk chunk chunk\n") && test_kit.has(arm.rendered.as_slice(), "main.narrow_neon chunk chunk\n") && !test_kit.has(arm.rendered.as_slice(), "wide_avx2"), "aarch64-linux selects arm chunk fns only");
+
+    let call_avx2 = "fn wide(xs: &[u32]) -> u32 needs(avx2) {\n    let mut s = 0u32;\n    for v: u32x8 in xs {\n        s +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        s +%= x;\n    }\n    return s;\n}\nfn entry(xs: &[u32]) -> u32 {\n    return wide(xs);\n}\n";
+    let v3_call = check_loops_for("v3.stv", call_avx2, "x86_64-linux-v3", false, false);
+    let arm_call = check_loops_for("v3.stv", call_avx2, "aarch64-linux", false, false);
+    debug.assert(v3_call.rows.len() == 1 && arm_call.rows.len() == 0, "an avx2 fn is built on x86_64-linux-v3, not on aarch64-linux");
+}
+
+fn vec_strs(xs: &[&str]) -> vec.Vec<string.String> {
+    let mut out = vec.Vec::<string.String>.with_capacity(xs.len());
+    for i in 0..xs.len() {
+        out.push(string.String.from_str(xs[i]));
+    }
+    return out;
+}
+
+test fn cli_arg_parsing_and_targets() {
+    let mut root = string.String.from_str(".");
+    let mut target = string.String.from_str("x86_64-linux");
+    let mut json = false;
+    let mut all = false;
+    let ok = loops_cmd.parse_loops_args(vec_strs(&["pkg", "--target", "x86_64-linux-v3", "--json", "--all"]).as_slice(), &mut root, &mut target, &mut json, &mut all);
+    match ok {
+        Result.Ok(help) => {
+            debug.assert(!help && text.eq_str(root.as_bytes(), "pkg") && text.eq_str(target.as_bytes(), "x86_64-linux-v3") && json && all, "parsed positional + flags");
+        }
+        Result.Err(_) => { debug.assert(false, "expected valid loops args"); }
+    }
+
+    let mut r2 = string.String.from_str(".");
+    let mut t2 = string.String.from_str("x86_64-linux");
+    let mut j2 = false;
+    let mut a2 = false;
+    match loops_cmd.parse_loops_args(vec_strs(&["--target=aarch64-linux"]).as_slice(), &mut r2, &mut t2, &mut j2, &mut a2) {
+        Result.Ok(help) => {
+            debug.assert(!help && text.eq_str(t2.as_bytes(), "aarch64-linux"), "--target=value");
+        }
+        Result.Err(_) => { debug.assert(false, "expected --target=aarch64-linux to parse"); }
+    }
+
+    match loops_cmd.parse_loops_args(vec_strs(&["-h"]).as_slice(), &mut r2, &mut t2, &mut j2, &mut a2) {
+        Result.Ok(help) => { debug.assert(help, "-h requests help"); }
+        Result.Err(_) => { debug.assert(false, "-h should succeed"); }
+    }
+
+    debug.assert(loops_cmd.parse_loops_args(vec_strs(&["--"]).as_slice(), &mut r2, &mut t2, &mut j2, &mut a2).is_err(), "rejects --");
+    debug.assert(loops_cmd.parse_loops_args(vec_strs(&["a", "b"]).as_slice(), &mut r2, &mut t2, &mut j2, &mut a2).is_err(), "rejects second path");
+    debug.assert(loops_cmd.parse_loops_args(vec_strs(&["--bogus"]).as_slice(), &mut r2, &mut t2, &mut j2, &mut a2).is_err(), "rejects unknown flag");
+    debug.assert(loops_cmd.parse_loops_args(vec_strs(&["--release"]).as_slice(), &mut r2, &mut t2, &mut j2, &mut a2).is_err(), "rejects --release");
+    debug.assert(loops_cmd.parse_loops_args(vec_strs(&["--target"]).as_slice(), &mut r2, &mut t2, &mut j2, &mut a2).is_err(), "rejects missing target value");
+    debug.assert(loops_cmd.parse_loops_args(vec_strs(&["--target="]).as_slice(), &mut r2, &mut t2, &mut j2, &mut a2).is_err(), "rejects empty target value");
+    debug.assert(loops_cmd.parse_loops_args(vec_strs(&["--json=1"]).as_slice(), &mut r2, &mut t2, &mut j2, &mut a2).is_err(), "rejects --json=value");
+
+    let mut j3 = false;
+    let mut a3 = false;
+    debug.assert(loops_cmd.parse_loops_args(vec_strs(&["--json", "--json"]).as_slice(), &mut r2, &mut t2, &mut j3, &mut a3).is_err(), "rejects duplicate --json");
+    debug.assert(loops_cmd.target_of("x86_64-linux").is_some() && loops_cmd.target_of("x86_64-linux-v3").is_some() && loops_cmd.target_of("aarch64-linux").is_some() && loops_cmd.target_of("riscv64-linux").is_none(), "supported and unsupported targets");
+}

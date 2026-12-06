@@ -79,8 +79,8 @@ fn newlines(src: &[u8]) -> vec.Vec<bool> {
     return flags;
 }
 
-// The newline offsets of the files that diagnostics point into.
-struct Lines {
+// The newline offsets of the files that diagnostics or reports point into.
+pub struct Lines {
     first: vec.Vec<u32>,
     nl: vec.Vec<u32>,
 }
@@ -96,10 +96,14 @@ impl Lines {
         for r in 0..d.rel_file.len() {
             need.as_mut_slice()[d.rel_file.as_slice()[r] as usize] = true;
         }
+        return Lines.of_needed(set, ft, need.as_slice());
+    }
+
+    pub fn of_needed(set: &source.SourceSet, ft: &FileTable, need: &[bool]) -> Lines {
         let mut l = Lines.{ first: vec.Vec::<u32>.new(), nl: vec.Vec::<u32>.new() };
-        for f in 0..n {
+        for f in 0..need.len() {
             l.first.push(l.nl.len() as% u32);
-            if !need.as_slice()[f] { continue; }
+            if !need[f] { continue; }
             let flags = if f < ft.nsrc then newlines(set.file(f)) else newlines(ft.manifest(f - ft.nsrc));
             let at = select.indices(flags.as_slice());
             l.nl.extend_from_slice(at.as_slice());
@@ -109,7 +113,7 @@ impl Lines {
     }
 
     // The 1-based (line, column) of a byte offset of file f.
-    fn line_col(&self, f: usize, off: u32) -> (u32, u32) {
+    pub fn line_col(&self, f: usize, off: u32) -> (u32, u32) {
         let lo = self.first.as_slice()[f] as usize;
         let hi = self.first.as_slice()[f + 1] as usize;
         let nl = &self.nl.as_slice()[lo..hi];
@@ -125,7 +129,7 @@ fn push_str(out: &mut vec.Vec<u8>, s: &str) {
 
 // A JSON string literal: `"` `\` and the controls `\n` `\r` `\t` escaped, other bytes below 0x20
 // and DEL as `\u00xx`, everything else as is.
-fn push_json_string(out: &mut vec.Vec<u8>, s: &[u8]) {
+pub fn push_json_string(out: &mut vec.Vec<u8>, s: &[u8]) {
     let hex = "0123456789abcdef";
     out.push(34);
     for i in 0..s.len() {

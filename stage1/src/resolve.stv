@@ -521,11 +521,10 @@ fn context(c: &Cols, rules: &[u8], base: usize, end: usize, cx: &mut Ctx) {
 
 // The end of the generic argument list opening at global token lt (a `<`): (next token,
 // whether the list ended inside a split token such as `>>`).
-fn angle_end(c: &Cols, lt: usize) -> (usize, bool) {
+pub fn angle_end(tks: &[u8], lt: usize) -> (usize, bool) {
     let mut angle: i64 = 0;
     let mut bracket: i64 = 0;
     let mut i = lt;
-    let tks = c.tkind;
     let n = tks.len();
     while i < n {
         let k = tks[i];
@@ -617,7 +616,7 @@ fn primary(u: &mut Uses, su: &mut SelfUses, it: Item, c: &Cols, x: &CtxV, t: &le
     let call = c.tk(a + 1) == terminals.T_L_PAREN;
     let mut pos = a + 1;
     if k == terminals.T_IDENT && c.tk(a + 1) == terminals.T_COLON_COLON {
-        let (e, partial) = angle_end(c, a + 2);
+        let (e, partial) = angle_end(c.tkind, a + 2);
         if partial {
             tok_seg(u, c, a);
             u.end(it.i, n, n, NS_VALUE, uflags(true, false, ens, call), rc);
@@ -641,7 +640,7 @@ fn primary(u: &mut Uses, su: &mut SelfUses, it: Item, c: &Cols, x: &CtxV, t: &le
         tok_seg(u, c, pos + 1);
         pos = pos + 2;
         if c.tk(pos) == terminals.T_COLON_COLON {
-            let (e, partial) = angle_end(c, pos + 1);
+            let (e, partial) = angle_end(c.tkind, pos + 1);
             if partial { break; }
             pos = e;
         }

@@ -381,7 +381,7 @@ fn note(ws: &mut Work, b: u32, tok: u32, v: u32) {
 
 // Whether the f-string whose token starts at byte start of src has a hole (`{` names `.`-separated
 // `}`) whose first name is `self`.
-fn self_hole(src: &[u8], start: usize) -> bool {
+pub fn self_hole(src: &[u8], start: usize) -> bool {
     let n = src.len();
     let mut j = start + 2;
     while j < n {
@@ -419,6 +419,20 @@ fn self_hole(src: &[u8], start: usize) -> bool {
     return false;
 }
 
+// The `SelfParam` row of fn row `fn_row` (item base `base`), NONE: none.
+pub fn self_param(tree: &ast.Ast, base: usize, fn_row: usize) -> u32 {
+    let ps = consteval.child(tree, base, fn_row, K_PARAMS);
+    if ps == NONE { return NONE; }
+    let ks = tree.kids.row(ps as usize);
+    for j in 0..ks.len() {
+        let p = base + ks[j] as usize;
+        if tree.kind.as_slice()[p] != K_PARAM { continue; }
+        let sp = consteval.child(tree, base, p, K_SELF_PARAM);
+        if sp != NONE { return sp; }
+    }
+    return NONE;
+}
+
 impl In {
     fn kind(&self, g: usize) -> u8 {
         return self.tree.kind.as_slice()[g];
@@ -439,16 +453,7 @@ impl In {
 
     // The `SelfParam` row of the body's fn, NONE: none.
     fn self_binding(&self) -> u32 {
-        let ps = consteval.child(self.tree, self.base, self.hi, K_PARAMS);
-        if ps == NONE { return NONE; }
-        let ks = self.tree.kids.row(ps as usize);
-        for j in 0..ks.len() {
-            let p = self.base + ks[j] as usize;
-            if self.kind(p) != K_PARAM { continue; }
-            let sp = consteval.child(self.tree, self.base, p, K_SELF_PARAM);
-            if sp != NONE { return sp; }
-        }
-        return NONE;
+        return self_param(self.tree, self.base, self.hi);
     }
 
     // The token of the use keyed at row key whose identifier starts at byte off (an f-string

@@ -132,6 +132,43 @@ pub fn is_div_const(b: u32) -> bool {
     return b == B_BASE + K_DIV_CONST;
 }
 
+pub fn is_len(b: u32) -> bool {
+    return b == B_BASE + K_LEN;
+}
+
+pub fn is_min(b: u32) -> bool {
+    return b == B_BASE + K_MIN;
+}
+
+pub fn is_max(b: u32) -> bool {
+    return b == B_BASE + K_MAX;
+}
+
+// Whether built-in callee b is one of the scalar methods allowed in a lane loop body.
+pub fn is_scalar_lane(b: u32) -> bool {
+    if !is_builtin(b) { return false; }
+    let k = b - B_BASE;
+    return k == K_POPCOUNT || k == K_CLZ || k == K_CTZ || k == K_MUL_HI || k == K_SELECT;
+}
+
+// The name of built-in callee b.
+pub fn name(b: u32) -> &[u8] {
+    if !is_builtin(b) { return mem.str_bytes(""); }
+    let mut k = b - B_BASE;
+    if k >= K_PF0 + K_SPF && k <= K_PF1 + K_SPF { k = k - K_SPF; }
+    let w = mem.str_bytes(NAMES);
+    let mut at: usize = 0;
+    let mut seen: u32 = 0;
+    for i in 0..w.len() + 1 {
+        if i == w.len() || w[i] == 32 {
+            if seen == k { return &w[at..i]; }
+            seen = seen + 1;
+            at = i + 1;
+        }
+    }
+    return mem.str_bytes("");
+}
+
 // The built-in fns, in this order (stage0's `prim.Builtin`); which of them a name is, the
 // resolver decides (`decls.builtin_fn`).
 const FNS: &str = "size_of align_of needs_drop fence_stream soa_row_size soa_read soa_write";

@@ -1,0 +1,340 @@
+// Shared syntax, resolution, type, and postfix-chain helpers for `lanecheck` and `loops`:
+// token spans, canonical local bindings, postfix step splitting, grouping-parenthesis peeling,
+// scalar lane types, callee naming, and neighbor-index (`i + k`, `i - k`) detection.
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import items;
+import lex;
+import modules;
+import recursion;
+import resolve;
+import sigs;
+import tc_builtins;
+import tc_facts;
+import tc_rows;
+import text;
+import ir.types;
+import prims.search;
+import std.idx;
+import std.string;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+const UNK: u32 = tc_rows.UNK;
+
+pub const ROOT_NONE: u8 = 0;
+pub const ROOT_LOCAL: u8 = 1;
+pub const ROOT_GLOBAL: u8 = 2;
+
+pub const STEP_FIELD: u8 = 0;
+pub const STEP_METHOD: u8 = 1;
+pub const STEP_INDEX: u8 = 2;
+pub const STEP_OTHER: u8 = 3;
+
+pub const RES_NONE: u8 = 0;
+pub const RES_LOCAL: u8 = 1;
+pub const RES_DECL: u8 = 2;
+pub const RES_OTHER: u8 = 3;
+
+const K_ADD: u8 = node_kinds.KIND_ADD;
+const K_FIELD_PAT: u8 = node_kinds.KIND_FIELD_PAT;
+const K_PARAM: u8 = node_kinds.KIND_PARAM;
+const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_SELF_PARAM: u8 = node_kinds.KIND_SELF_PARAM;
+const K_TAIL_BIND: u8 = node_kinds.KIND_TAIL_BIND;
+
+// One step of a postfix chain, as written.
+pub struct RawStep {
+    pub kind: u8,
+    pub tok: u32,
+    pub open: u32,
+}
+
+impl Copy for RawStep {}
+
+// Syntax, resolution, and typeck columns of one checked fn or method body.
+pub view struct BodyCx {
+    pub sg: &sigs.Sigs,
+    pub ds: &decls.Decls,
+    pub md: &modules.Modules,
+    pub nm: &intern.Interned,
+    pub lx: &lex.Lexer,
+    pub src: &[u8],
+    pub t: &lex.Tokens,
+    pub cut: &items.Items,
+    pub tree: &ast.Ast,
+    pub tc: &tc_rows.Typeck,
+    pub file: u32,
+    pub flo: usize,
+    pub fhi: usize,
+    pub it: u32,
+    pub base: usize,
+    pub self_b: u32,
+}
+
+impl BodyCx {
+    // Byte range (start, end) in `src` of global token `tok`.
+    pub fn tok_span(&self, tok: u32) -> (usize, usize) {
+        let tk_i = (tok as usize) - self.flo;
+        let fkind = &self.t.kind.as_slice()[self.flo..self.fhi];
+        let fstart = &self.t.start.as_slice()[self.flo..self.fhi];
+        let s = fstart[tk_i] as usize;
+        let e = self.lx.token_end(self.src, fkind, fstart, tk_i);
+        return (s, e);
+    }
+
+    pub fn tok_string(&self, tok: u32) -> string.String {
+        let (s, e) = self.tok_span(tok);
+        return text.string_of(&self.src[s..e]);
+    }
+
+    pub fn canon_local(&self, raw_b: usize) -> u32 {
+        let c = self.tc.fx.canon.as_slice()[raw_b];
+        return if c == NONE then raw_b as% u32 else c;
+    }
+
+    pub fn is_local_node(&self, bg: usize) -> bool {
+        let bk = consteval.kind(self.tree, bg);
+        return bk == K_PARAM || bk == K_SELF_PARAM || bk == K_PATTERN || bk == K_FIELD_PAT || bk == K_TAIL_BIND;
+    }
+
+    pub fn is_mut_local(&self, b: u32) -> bool {
+        let bg = b as usize;
+        return consteval.kind(self.tree, bg) == K_PATTERN && consteval.tk(self.t, self.tree.tok.as_slice()[bg]) == terminals.T_KW_MUT;
+    }
+
+    pub fn local_name(&self, b: u32) -> string.String {
+        let tok = self.tree.tok.as_slice()[b as usize];
+        return self.tok_string(if self.is_mut_local(b) then tok + 1 else tok);
+    }
+
+    // The token of the use at byte `off` keyed at node `key`: a path's later segments
+    // (`m.C` keyed at the `Primary` `m`) lie past the node's own tokens, so the search runs to the
+    // end of the file; an f-string's uses are its token.
+    pub fn use_tok(&self, key: usize, off: u32) -> u32 {
+        let a = self.tree.tok.as_slice()[key];
+        if consteval.tk(self.t, a) == terminals.T_FMT_LIT { return a; }
+        let e = self.fhi as% u32;
+        if a >= e { return a; }
+        let starts = &self.t.start.as_slice()[(a as usize)..(e as usize)];
+        let k = search.lower_bound(starts, off);
+        if k < starts.len() && starts[k] == off { return a + (k as% u32); }
+        return a;
+    }
+
+    pub fn root_of_use(&self, u: usize) -> (u8, u32) {
+        let uses = &self.sg.cx.uses;
+        let target = uses.target.as_slice()[u];
+        if uses.tag.as_slice()[u] == resolve.TAG_LOCAL {
+            let bg = self.base + (target as usize);
+            if self.is_local_node(bg) { return (ROOT_LOCAL, self.canon_local(bg)); }
+            return (ROOT_NONE, NONE);
+        }
+        let dk = self.ds.kind.as_slice()[target as usize];
+        if dk == decls.DK_CONST || dk == decls.DK_STATIC {
+            return (ROOT_GLOBAL, target);
+        }
+        return (ROOT_NONE, NONE);
+    }
+
+    // Last resolved root on `Primary` `prim` outside f-strings: `(tok, root_kind, root_id)`.
+    pub fn chain_head_root(&self, prim: usize) -> (u32, u8, u32) {
+        let a = self.tree.tok.as_slice()[prim];
+        let ak = consteval.tk(self.t, a);
+        if ak == terminals.T_KW_SELF && self.self_b != NONE {
+            return (a, ROOT_LOCAL, self.self_b);
+        }
+        if ak == terminals.T_FMT_LIT { return (NONE, ROOT_NONE, NONE); }
+        let (lo, hi) = self.sg.cx.uses.range(self.it, (prim - self.base) as% u32);
+        let mut u = hi;
+        while u > lo {
+            u = u - 1;
+            let (rk, rid) = self.root_of_use(u);
+            if rk != ROOT_NONE {
+                let ut = self.use_tok(prim, self.sg.cx.uses.off.as_slice()[u]);
+                return (ut, rk, rid);
+            }
+        }
+        return (NONE, ROOT_NONE, NONE);
+    }
+
+    // Appends the raw postfix steps from token `p0` through `end_excl - 1`.
+    pub fn chain_steps(&self, p0: u32, end_excl: u32, out: &mut vec.Vec<RawStep>) {
+        out.clear();
+        let tks = self.t.kind.as_slice();
+        let mut p = p0;
+        while p < end_excl {
+            let k = consteval.tk(self.t, p);
+            if k == terminals.T_DOT && consteval.tk(self.t, p + 1) == terminals.T_IDENT {
+                let mut q = p + 2;
+                let turbofish = consteval.tk(self.t, q) == terminals.T_COLON_COLON;
+                if turbofish {
+                    let (e, partial) = resolve.angle_end(tks, (q + 1) as usize);
+                    q = (if partial then e - 1 else e) as% u32;
+                }
+                if consteval.tk(self.t, q) == terminals.T_L_PAREN {
+                    out.push(RawStep.{ kind: STEP_METHOD, tok: p + 1, open: q });
+                    p = consteval.close_of(self.cut, q) + 1;
+                } else {
+                    out.push(RawStep.{ kind: if turbofish then STEP_OTHER else STEP_FIELD, tok: p + 1, open: NONE });
+                    p = q;
+                }
+            } else if k == terminals.T_DOT && consteval.tk(self.t, p + 1) == terminals.T_INT_LIT {
+                out.push(RawStep.{ kind: STEP_FIELD, tok: p + 1, open: NONE });
+                p = p + 2;
+            } else if k == terminals.T_L_BRACKET {
+                out.push(RawStep.{ kind: STEP_INDEX, tok: p, open: p });
+                p = consteval.close_of(self.cut, p) + 1;
+            } else if k == terminals.T_L_PAREN || k == terminals.T_DOT_L_BRACE {
+                out.push(RawStep.{ kind: STEP_OTHER, tok: p, open: p });
+                p = consteval.close_of(self.cut, p) + 1;
+            } else {
+                out.push(RawStep.{ kind: STEP_OTHER, tok: p, open: NONE });
+                p = p + 1;
+            }
+        }
+    }
+
+    pub fn is_path_head(&self, p: usize) -> bool {
+        let ak = consteval.tk(self.t, self.tree.tok.as_slice()[p]);
+        return ak == terminals.T_IDENT || ak == terminals.T_KW_SELF_TYPE;
+    }
+
+    // Callee token for the call whose `(` is `open` in a chain with head `prim`.
+    pub fn callee_tok(&self, prim: usize, name_tok: u32, open: u32) -> u32 {
+        if name_tok != NONE { return name_tok; }
+        let pa = self.tree.tok.as_slice()[prim];
+        let pend = self.tree.tok_end.as_slice()[prim];
+        if open == pend && consteval.tk(self.t, pa) == terminals.T_IDENT { return pa; }
+        return if open > 0 then open - 1 else open;
+    }
+
+    // Target row of the call whose `(` is `open` (method name `name_tok`, NONE for a direct call).
+    pub fn call_target(&self, prim: usize, name_tok: u32, open: u32) -> u32 {
+        let r = self.tc.fx.find(open);
+        if r != NONE { return r; }
+        let c = self.callee_tok(prim, name_tok, open);
+        return self.tc.fx.find(c);
+    }
+
+    pub fn is_lane(&self, t: u32) -> bool {
+        if t == NONE || t == ERR || t == UNK || tc_rows.is_lit(t) { return false; }
+        let tab = &self.sg.cx.tab;
+        let tag = tab.tag_of(t);
+        if tag == types.TK_INT || tag == types.TK_BOOL { return true; }
+        return tag == types.TK_FLOAT && (tab.a_of(t) == 1 || tab.a_of(t) == 2);
+    }
+
+    pub fn is_const(&self, d: u32) -> bool {
+        return self.ds.kind.as_slice()[d as usize] == decls.DK_CONST;
+    }
+
+    pub fn local_ty(&self, b: u32, fallback: u32) -> u32 {
+        let lt = self.tc.loc.as_slice()[b as usize];
+        return if lt == UNK then fallback else lt;
+    }
+
+    pub fn name_res(&self, p: usize) -> (u8, u32) {
+        let t = self.tree.tok.as_slice()[p];
+        if consteval.tk(self.t, t) == terminals.T_FMT_LIT { return (RES_NONE, NONE); }
+        let (lo, hi) = self.sg.cx.uses.range(self.it, (p - self.base) as% u32);
+        for u in lo..hi {
+            if self.use_tok(p, self.sg.cx.uses.off.as_slice()[u]) != t { continue; }
+            if self.sg.cx.uses.tag.as_slice()[u] == resolve.TAG_LOCAL {
+                let bg = self.base + (self.sg.cx.uses.target.as_slice()[u] as usize);
+                if self.is_local_node(bg) { return (RES_LOCAL, self.canon_local(bg)); }
+                return (RES_OTHER, NONE);
+            }
+            return (RES_DECL, self.sg.cx.uses.target.as_slice()[u]);
+        }
+        return (RES_NONE, NONE);
+    }
+
+    pub fn names(&self, p: usize, b: u32) -> bool {
+        if consteval.kind(self.tree, p) != K_PRIMARY || !self.is_path_head(p) { return false; }
+        let (rk, rid) = self.name_res(p);
+        return rk == RES_LOCAL && rid == b;
+    }
+
+    pub fn target_name(&self, tr: u32) -> (bool, string.String) {
+        let r = tr as usize;
+        let tk_f = self.tc.fx.kind.as_slice()[r];
+        let decl = self.tc.fx.decl.as_slice()[r];
+        if tk_f == tc_facts.T_FN || tk_f == tc_facts.T_TRAIT || tk_f == tc_facts.T_METHOD {
+            if decl == NONE { return (false, string.String.new()); }
+            let mut out = vec.Vec::<u8>.new();
+            let _ = recursion.fn_path(&mut out, self.sg, self.ds, self.md, self.nm, decl);
+            return (true, text.string_of(out.as_slice()));
+        }
+        if tk_f == tc_facts.T_BUILTIN {
+            return (true, text.string_of(tc_builtins.name(decl)));
+        }
+        if tk_f == tc_facts.T_BIFN && decl != NONE {
+            return (true, text.string_of(self.nm.tab.text(decl as usize)));
+        }
+        return (false, string.String.new());
+    }
+
+    pub fn callee(&self, prim: usize, name_tok: u32, open: u32) -> string.String {
+        let tr = self.call_target(prim, name_tok, open);
+        if tr != NONE {
+            let (ok, s) = self.target_name(tr);
+            if ok { return s; }
+        }
+        let c = self.callee_tok(prim, name_tok, open);
+        return self.tok_string(c);
+    }
+
+    pub fn uniform(&self, c0: usize, var: u32, nodes_lo: usize, nodes_hi: usize) -> bool {
+        let c = peel_expr(self, c0);
+        if consteval.kind(self.tree, c) != K_PRIMARY { return false; }
+        if consteval.tk(self.t, self.tree.tok.as_slice()[c]) == terminals.T_INT_LIT { return true; }
+        if !self.is_path_head(c) { return false; }
+        let (rk, rid) = self.name_res(c);
+        if rk == RES_LOCAL {
+            let rg = rid as usize;
+            return rid != var && (rg < nodes_lo || rg > nodes_hi);
+        }
+        return rk == RES_DECL;
+    }
+
+    // Whether `e0` is `var + k`, `var - k`, or `k + var` (plain or `+%` / `-%`) for a uniform `k`.
+    pub fn neighbor(&self, e0: usize, var: u32, nodes_lo: usize, nodes_hi: usize) -> bool {
+        let e = peel_expr(self, e0);
+        if consteval.kind(self.tree, e) != K_ADD { return false; }
+        let ks = self.tree.kids.row(e);
+        if ks.len() != 2 { return false; }
+        let x = self.base + (ks[0] as usize);
+        let y = self.base + (ks[1] as usize);
+        let op = consteval.tk(self.t, self.tree.tok_end.as_slice()[x]);
+        let plus = op == terminals.T_PLUS || op == terminals.T_PLUS_PERCENT;
+        let minus = op == terminals.T_MINUS || op == terminals.T_MINUS_PERCENT;
+        let vx = self.names(peel_expr(self, x), var);
+        let vy = self.names(peel_expr(self, y), var);
+        let ux = self.uniform(x, var, nodes_lo, nodes_hi);
+        let uy = self.uniform(y, var, nodes_lo, nodes_hi);
+        return ((plus || minus) && vx && uy) || (plus && ux && vy);
+    }
+}
+
+// `n0` without grouping parentheses `(e)` around it (1-tuples `(e,)` stay).
+pub fn peel_expr(cx: &BodyCx, n0: usize) -> usize {
+    let mut n = n0;
+    loop {
+        if consteval.kind(cx.tree, n) != K_PRIMARY { break; }
+        let a = cx.tree.tok.as_slice()[n];
+        if consteval.tk(cx.t, a) != terminals.T_L_PAREN { break; }
+        let ks = cx.tree.kids.row(n);
+        if ks.len() != 1 { break; }
+        let c = cx.base + (ks[0] as usize);
+        if consteval.close_of(cx.cut, a) != cx.tree.tok_end.as_slice()[c] { break; }
+        n = c;
+    }
+    return n;
+}
